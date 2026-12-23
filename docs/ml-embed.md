@@ -26,8 +26,20 @@
 ## 2. Repository Layout
 
 - [`ext/ml/embed/alien_embed_cuda.h`](../ext/ml/embed/alien_embed_cuda.h): Canonical versioned C ABI header (`AE_ABI_VERSION = 1`).
-- [`lib/ml/ae_ptx_common.aln`](../lib/ml/ae_ptx_common.aln), [`ae_ptx_flash.aln`](../lib/ml/ae_ptx_flash.aln), [`ae_ptx_norms.aln`](../lib/ml/ae_ptx_norms.aln), [`ae_ptx_ops.aln`](../lib/ml/ae_ptx_ops.aln), [`ae_ptx_pool.aln`](../lib/ml/ae_ptx_pool.aln), [`ae_ptx_vit.aln`](../lib/ml/ae_ptx_vit.aln), [`ae_ptx_all.aln`](../lib/ml/ae_ptx_all.aln): Pure `--caps none` `.aln -> PTX 7.0 sm_80` GPU kernels (`32/32` kernels verified at 0 stack and 0 spills across `sm_80..sm_120`, zero `nvcc`, 4-tool `compute-sanitizer` `0/0/0/0` on live A100).
-- [`ext/ml/embed/ae_safetensors.aln`](../ext/ml/embed/ae_safetensors.aln), [`ae_gemm.aln`](../ext/ml/embed/ae_gemm.aln), [`ae_state.aln`](../ext/ml/embed/ae_state.aln), [`ae_loader.aln`](../ext/ml/embed/ae_loader.aln), [`ae_forward.aln`](../ext/ml/embed/ae_forward.aln), [`ae_validate.aln`](../ext/ml/embed/ae_validate.aln), [`ae_engine.aln`](../ext/ml/embed/ae_engine.aln): Pure-Alien Safetensors loader, cuBLASLt planner, 3-slot ping-pong manager, CUDA Graph engine, and C/FFI entry points (zero `.cu`/`.cuh`, paired with the 14-line [`ae_lease_abi.c`](../ext/ml/embed/ae_lease_abi.c) by-value `AeSlotLease` forwarding shim and shared [`../hopper/h100_cu_driver.c`](../ext/ml/hopper/h100_cu_driver.c)).
+- [`lib/ml/ae_ptx_common.aln`](../lib/ml/ae_ptx_common.aln),
+  [`ae_ptx_flash.aln`](../lib/ml/ae_ptx_flash.aln), [`ae_ptx_norms.aln`](../lib/ml/ae_ptx_norms.aln),
+  [`ae_ptx_ops.aln`](../lib/ml/ae_ptx_ops.aln), [`ae_ptx_pool.aln`](../lib/ml/ae_ptx_pool.aln),
+  [`ae_ptx_vit.aln`](../lib/ml/ae_ptx_vit.aln), [`ae_ptx_all.aln`](../lib/ml/ae_ptx_all.aln): Pure
+  `--caps none` `.aln -> PTX 7.0 sm_80` GPU kernels (`32/32` kernels verified at 0 stack and 0 spills across
+  `sm_80..sm_120`, zero `nvcc`, 4-tool `compute-sanitizer` `0/0/0/0` on live A100).
+- [`ext/ml/embed/ae_safetensors.aln`](../ext/ml/embed/ae_safetensors.aln),
+  [`ae_gemm.aln`](../ext/ml/embed/ae_gemm.aln), [`ae_state.aln`](../ext/ml/embed/ae_state.aln),
+  [`ae_loader.aln`](../ext/ml/embed/ae_loader.aln), [`ae_forward.aln`](../ext/ml/embed/ae_forward.aln),
+  [`ae_validate.aln`](../ext/ml/embed/ae_validate.aln), [`ae_engine.aln`](../ext/ml/embed/ae_engine.aln):
+  Pure-Alien Safetensors loader, cuBLASLt planner, 3-slot ping-pong manager, CUDA Graph engine, and C/FFI
+  entry points (zero `.cu`/`.cuh`, paired with the 14-line
+  [`ae_lease_abi.c`](../ext/ml/embed/ae_lease_abi.c) by-value `AeSlotLease` forwarding shim and shared
+  [`../hopper/h100_cu_driver.c`](../ext/ml/hopper/h100_cu_driver.c)).
 - [`ext/ml/embed/embed_ffi.aln`](../ext/ml/embed/embed_ffi.aln), `embed_tok.aln`, `embed_img.aln`, `embed_packer.aln`, `embed_serve.aln`, [`embed_vision.aln`](../ext/ml/embed/embed_vision.aln), [`bench_text_stock.aln`](../ext/ml/embed/bench_text_stock.aln): Compiled Pure-`.aln` server, tokenizer, image decoder, ragged batcher, and offline drivers.
 - `bench/ml/embed/`: Deterministic corpus generator (`gen_corpora.py`), Gate A numerical parity tests (`gate_a_parity.py`, `gate_a_qwen3vl.py`), PyTorch and vLLM baseline runner (`run_baselines.py`), online HTTP head-to-head driver (`bench_online_http.py`), and verified scorecard (`results.json`).
 
@@ -44,7 +56,12 @@
 
 ## 4. Verification and Benchmark Results (`1x NVIDIA A100 80GB SXM4`, BF16)
 
-All parity and throughput checks were executed on the same `1x NVIDIA A100 80GB SXM4` GPU (`CUDA 12.8`) using real public HuggingFace checkpoints (`Qwen/Qwen3-Embedding-0.6B`, `google/siglip2-so400m-patch14-384`, and `Qwen/Qwen3-VL-8B-Instruct`), compared against live tuned `vLLM 0.35.0` (`--runner pooling`, BF16, `max_num_batched_tokens=16384`, `max_num_seqs=256`, prefix caching disabled for unique-item realism) and `PyTorch 2.14.0+cu130` (`torch.compile` and HuggingFace SDPA BF16). Full machine-readable data lives in [`bench/ml/embed/results.json`](../bench/ml/embed/results.json).
+All parity and throughput checks were executed on the same `1x NVIDIA A100 80GB SXM4` GPU (`CUDA 12.8`)
+using real public HuggingFace checkpoints (`Qwen/Qwen3-Embedding-0.6B`, `google/siglip2-so400m-patch14-384`,
+and `Qwen/Qwen3-VL-8B-Instruct`), compared against live tuned `vLLM 0.35.0` (`--runner pooling`, BF16,
+`max_num_batched_tokens=16384`, `max_num_seqs=256`, prefix caching disabled for unique-item realism) and
+`PyTorch 2.14.0+cu130` (`torch.compile` and HuggingFace SDPA BF16). Full machine-readable data lives in
+[`bench/ml/embed/results.json`](../bench/ml/embed/results.json).
 
 ### Correctness, Memory Safety, and Numerical Parity
 

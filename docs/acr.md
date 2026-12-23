@@ -115,15 +115,94 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
   - 224-byte descriptors recycle only when all scheduler, lookup, and link references drop. Local ids are never reused while their actor lives: the 32-bit id wraps to 2 after about 4.29 billion allocations (see Local id wrap below). They live in a 262,144-bucket table (2 MiB demand-zero) behind 256 stripe locks.
   - `rt_acr_pid_alive` (`rt_acr_tbl_alive_lf`) checks liveness lock-free via acquire loads and a per-stripe even/odd unlink sequence counter, falling back to the locked path only on concurrent stripe unlinks. `ALIEN_ACR_MAX_LIVE` bounds live actors, while `ALIEN_ACR_MAX_MBOX` bounds ordinary queued messages (including user-initiated trapped `exit-actor` notices, which raise mailbox capacity exceeded at cap; runtime-generated linked `EXIT` and local/remote monitor `DOWN` notices are cap-exempt).
 - **Lifecycle guarantees under overload ([Issue #7](https://github.com/alienlang/alien/issues/7), reported by `@nshkrdotcom`; [`LifecycleWave2Safety.lean`](../bench/verify/acr/LifecycleWave2Safety.lean), [`t76_acr_wave2_lifecycle`](../tests/acr/t76_acr_wave2_lifecycle.aln)):**
-  - **Atomic `spawn-link`:** `(spawn-link thunk)` (`rt_acr_spawn_link`) links the child to the caller before the child is published or runnable. `rt_acr_spawn_impl` takes both link nodes with a non-raising allocator before the descriptor; if either allocation fails it rolls back everything it took (live count, stack/TC region, capture, argument message) and only then raises out of memory, so no child exists. It installs both link halves under the two mailbox locks before publishing the child. Neither side can exit in a spawn-to-link window, so a crashing parent always reaches every child it started. `lib/acr_supervisor.aln` starts every child with it (the old spawn, `link`, `'start` handshake is gone).
-  - **Dead-watcher cleanup:** a local monitor registration names its watcher by the watcher's descriptor, pinned for as long as the registration exists, so it can never alias a later actor that reuses the watcher's local id. The inline slot (`act+240`) is reused once its watcher has exited. Spilled registrations (`act+96`: a header node holding the threshold and length, then one node per watcher) are pushed in O(1) and swept of exited watchers whenever the list reaches a doubling threshold `2^k >= max(64, 2 x live watchers at that sweep)`. Without `demonitor`, the list stays below that threshold, which is at most `2 x max(64, 2 x live watchers at the last sweep)`, at amortized O(1) per `monitor` call, and every live watcher still receives its `DOWN`. Remote monitor records pin their watcher's descriptor the same way, and an exiting actor purges its remote monitors before its id leaves the actor table.
-  - **Remote `pid-alive`:** reports node-incarnation reachability, never per-actor liveness. It returns `nil` without an authenticated `node-connect` connection to the pid's node id, and `nil` for every pid of that node after the connection received an invalid HELLO (wrong node id, zero creation). For a pid that carries a creation it returns `t` only once the current connection's HELLO named that same creation; a creation-0 pid (`make-pid`, or a pid from a node that had not called `node-listen`) returns `t` while the connection exists. Use `monitor` for remote actor liveness.
-  - **Remote `exit-actor`:** forwarded over the node connection as one `ACR_CTRL_EXIT` frame (kind kill, normal, or other) and applied on the receiver with local semantics (`'kill` forces exit, a `trap-exit` target receives `(exit sender reason)` subject to `ALIEN_ACR_MAX_MBOX` and the pending-byte budget, `normal` is ignored by a non-trapping target, any other reason forces exit). It returns `t` once the frame is written to the peer socket: delivery is asynchronous, and remote mailbox overflow is not reported back. The frame is written under the peer lock only after re-checking that the connection generation and its HELLO did not change. It raises when the sending node never called `node-listen` (`exit-actor: a remote exit signal needs node-listen on the sending node`), without a connection (`exit-actor: no node-connect connection to the destination node`), when the destination sent no valid HELLO (a pre-Wave-2 or mismatched node), when the notice cannot be encoded or exceeds 4 KiB encoded, or when the write fails. The receiver reads the notice into a fixed scratch buffer with no allocation, accepts only the exact 3-element list `(exit sender reason)` whose frame kind agrees with the reason (kill, normal, other), drops a well-formed notice whose sender has no node id, and requires the sender's node field to name another node and to match the node that first spoke on that connection.
-  - **Trust boundary:** `ACR_CTRL_EXIT`, HELLO, and monitor frames ride the `ALIEN_NODE_COOKIE`-authenticated TCP connection, like Erlang distribution. The cookie is one shared cluster secret, so every cookie holder is the same trust principal: the per-connection sender check enforces sender-node consistency (no node 0, no spoofing of the receiving node, no switching node ids mid-connection), not a cryptographic per-node identity between different cookie holders. The connection is not encrypted, so use a TLS or other encrypted tunnel on untrusted networks.
-  - **Protocol compatibility:** an ACR listener sends HELLO (`ACR_CTRL_HELLO`) on every authenticated connection, and `node-connect` waits up to 2 s for it (returning at once if the connection drops). Both nodes must run this version for remote `exit-actor` and creation checks. A pre-Wave-2 ACR dialer drops the connection when it sees HELLO. Against a pre-Wave-2 listener (no HELLO), `node-connect` still succeeds after the wait, and the missing HELLO is cached for that connection (a late valid HELLO still replaces it) so later calls do not wait again; plain sends and monitors keep working, remote `exit-actor` raises, and `pid-alive` is `t` only for creation-0 pids.
-  - **Per-actor node overflow isolation:** before reserving any connection bytes, the node reader looks up the frame's target once, and keeps that pinned descriptor for delivery. A frame for a dead or stale pid, for a mailbox already at `ALIEN_ACR_MAX_MBOX`, or one that does not fit the pending-byte budget without waiting is read into a fixed 4 KiB scratch buffer and discarded, with no allocation and no reservation. The budget is a hard 16 MiB per connection (never exceeded, even by the first frame) and 256 MiB globally (288 MiB while the connection holds at most 256 KiB). Past 12 MiB on the connection, only a target with an empty mailbox may add a frame, and only one of at most half the remaining budget: a single remote frame above 12 MiB is dropped on arrival, and no non-draining actor can take the last 4 MiB that healthy actors need. The empty-mailbox test counts the messages waiting in the mailbox (the quantity `ALIEN_ACR_MAX_MBOX` bounds). A message that an actor has already scanned and set aside during a selective receive is decoded into that actor's heap and its wire node is freed, so it no longer holds any connection bytes and is not counted. The per-connection counter lives in a 255-slot table with a 13-bit generation, inherited from the shared transport. Each inbound connection prefers a slot with no bytes still charged by an earlier connection; only when every free slot still has charged bytes is one reused with a new generation, as the stock claim does, so connections that leave unread messages behind never lock out new ones. If a slot is reused while an old message stays unread across 8,192 later reuses of that slot, a late free of that message can undercount that one connection's counter, so its real pending bytes can then exceed 16 MiB by that message's size; the global pending-byte budget (256 MiB, or 288 MiB) stays exact and unaffected. Only capacity overflow (message cap, byte budget, or a full mailbox at delivery) is counted (`acr_node_ovf_drops`). The reader never sleeps and never closes the shared peer connection (the former up to 2 s `nanosleep` retry, the 30 s reservation wait, and the teardown are gone), so other actors behind the same link keep receiving in order.
-  - **Incarnation epochs:** after `node-listen`, the 32-bit pid node field is `(creation << 16) | node id`. The creation (1..65535) is drawn from `getrandom`, with a clock, pid, and counter fallback, and always differs from any earlier listener's creation in the same process. Peers learn it from HELLO, and node ids are 1..65534. A pid minted by an earlier incarnation of this node maps to local id 0 and is never delivered, linked, or signalled, even when its local id is live again (`DOWN` `noproc`, `pid-alive` `nil`). The 16-bit space means two incarnations of one node id from different process runs collide with probability about 1/65535 per pair; it is not an unconditional guarantee. Creation 0 (pre-listen pids and `make-pid`) matches any incarnation of that node, but such a pid is not `equal` to the real pid; compare node id and local id (`acr_supervisor` `pid-node-field` and `pid-local-id`) instead.
-  - **Local id wrap:** the id word packs `(wrap epoch << 32) | next id`, so one 64-bit CAS hands out an id or wraps it back to 2 and increments the epoch. Worker id magazines are refilled by the same CAS and never cross the ceiling. After the first wrap, allocation skips ids held by live actors, and publication checks for a duplicate and inserts in one step under the actor-table bucket lock, retrying with a fresh id. So two in-flight spawns can never publish the same id. The `lid_seed` and `test_mon_fail` regression hooks fail closed unless `ALIEN_ACR_TEST_HOOKS=1`.
+  - **Atomic `spawn-link`:** `(spawn-link thunk)` (`rt_acr_spawn_link`) links the child to the caller before
+    the child is published or runnable. `rt_acr_spawn_impl` takes both link nodes with a non-raising
+    allocator before the descriptor; if either allocation fails it rolls back everything it took (live
+    count, stack/TC region, capture, argument message) and only then raises out of memory, so no child
+    exists. It installs both link halves under the two mailbox locks before publishing the child.
+    Neither side can exit in a spawn-to-link window, so a crashing parent always reaches every child it
+    started. `lib/acr_supervisor.aln` starts every child with it (the old spawn, `link`, `'start` handshake
+    is gone).
+  - **Dead-watcher cleanup:** a local monitor registration names its watcher by the watcher's descriptor,
+    pinned for as long as the registration exists, so it can never alias a later actor that reuses the
+    watcher's local id. The inline slot (`act+240`) is reused once its watcher has exited. Spilled
+    registrations (`act+96`: a header node holding the threshold and length, then one node per watcher) are
+    pushed in O(1) and swept of exited watchers whenever the list reaches a doubling threshold
+    `2^k >= max(64, 2 x live watchers at that sweep)`. Without `demonitor`, the list stays below that
+    threshold, which is at most `2 x max(64, 2 x live watchers at the last sweep)`, at amortized O(1) per
+    `monitor` call, and every live watcher still receives its `DOWN`. Remote monitor records pin their
+    watcher's descriptor the same way, and an exiting actor purges its remote monitors before its id leaves
+    the actor table.
+  - **Remote `pid-alive`:** reports node-incarnation reachability, never per-actor liveness. It returns
+    `nil` without an authenticated `node-connect` connection to the pid's node id, and `nil` for every pid
+    of that node after the connection received an invalid HELLO (wrong node id, zero creation).
+    For a pid that carries a creation it returns `t` only once the current connection's HELLO named that
+    same creation; a creation-0 pid (`make-pid`, or a pid from a node that had not called `node-listen`)
+    returns `t` while the connection exists. Use `monitor` for remote actor liveness.
+  - **Remote `exit-actor`:** forwarded over the node connection as one `ACR_CTRL_EXIT` frame (kind kill,
+    normal, or other) and applied on the receiver with local semantics (`'kill` forces exit, a `trap-exit`
+    target receives `(exit sender reason)` subject to `ALIEN_ACR_MAX_MBOX` and the pending-byte budget,
+    `normal` is ignored by a non-trapping target, any other reason forces exit). It returns `t` once the
+    frame is written to the peer socket: delivery is asynchronous, and remote mailbox overflow is not
+    reported back. The frame is written under the peer lock only after re-checking that the connection
+    generation and its HELLO did not change. It raises when the sending node never called `node-listen`
+    (`exit-actor: a remote exit signal needs node-listen on the sending node`), without a connection
+    (`exit-actor: no node-connect connection to the destination node`), when the destination sent no valid
+    HELLO (a pre-Wave-2 or mismatched node), when the notice cannot be encoded or exceeds 4 KiB encoded, or
+    when the write fails. The receiver reads the notice into a fixed scratch buffer with no allocation,
+    accepts only the exact 3-element list `(exit sender reason)` whose frame kind agrees with the reason
+    (kill, normal, other), drops a well-formed notice whose sender has no node id, and requires the sender's
+    node field to name another node and to match the node that first spoke on that connection.
+  - **Trust boundary:** `ACR_CTRL_EXIT`, HELLO, and monitor frames ride the
+    `ALIEN_NODE_COOKIE`-authenticated TCP connection, like Erlang distribution. The cookie is one shared
+    cluster secret, so every cookie holder is the same trust principal: the per-connection sender check
+    enforces sender-node consistency (no node 0, no spoofing of the receiving node, no switching node ids
+    mid-connection), not a cryptographic per-node identity between different cookie holders. The connection
+    is not encrypted, so use a TLS or other encrypted tunnel on untrusted networks.
+  - **Protocol compatibility:** an ACR listener sends HELLO (`ACR_CTRL_HELLO`) on every authenticated
+    connection, and `node-connect` waits up to 2 s for it (returning at once if the connection drops).
+    Both nodes must run this version for remote `exit-actor` and creation checks. A pre-Wave-2 ACR dialer
+    drops the connection when it sees HELLO. Against a pre-Wave-2 listener (no HELLO), `node-connect` still
+    succeeds after the wait, and the missing HELLO is cached for that connection (a late valid HELLO still
+    replaces it) so later calls do not wait again; plain sends and monitors keep working, remote
+    `exit-actor` raises, and `pid-alive` is `t` only for creation-0 pids.
+  - **Per-actor node overflow isolation:** before reserving any connection bytes, the node reader looks up
+    the frame's target once, and keeps that pinned descriptor for delivery. A frame for a dead or stale pid,
+    for a mailbox already at `ALIEN_ACR_MAX_MBOX`, or one that does not fit the pending-byte budget without
+    waiting is read into a fixed 4 KiB scratch buffer and discarded, with no allocation and no reservation.
+    The budget is a hard 16 MiB per connection (never exceeded, even by the first frame) and 256 MiB
+    globally (288 MiB while the connection holds at most 256 KiB). Past 12 MiB on the connection, only a
+    target with an empty mailbox may add a frame, and only one of at most half the remaining budget: a
+    single remote frame above 12 MiB is dropped on arrival, and no non-draining actor can take the last 4
+    MiB that healthy actors need. The empty-mailbox test counts the messages waiting in the mailbox (the
+    quantity `ALIEN_ACR_MAX_MBOX` bounds). A message that an actor has already scanned and set aside during
+    a selective receive is decoded into that actor's heap and its wire node is freed, so it no longer holds
+    any connection bytes and is not counted. The per-connection counter lives in a 255-slot table with a
+    13-bit generation, inherited from the shared transport. Each inbound connection prefers a slot with no
+    bytes still charged by an earlier connection; only when every free slot still has charged bytes is one
+    reused with a new generation, as the stock claim does, so connections that leave unread messages behind
+    never lock out new ones. If a slot is reused while an old message stays unread across 8,192 later reuses
+    of that slot, a late free of that message can undercount that one connection's counter, so its real
+    pending bytes can then exceed 16 MiB by that message's size; the global pending-byte budget (256 MiB, or
+    288 MiB) stays exact and unaffected. Only capacity overflow (message cap, byte budget, or a full mailbox
+    at delivery) is counted (`acr_node_ovf_drops`). The reader never sleeps and never closes the shared peer
+    connection (the former up to 2 s `nanosleep` retry, the 30 s reservation wait, and the teardown are
+    gone), so other actors behind the same link keep receiving in order.
+  - **Incarnation epochs:** after `node-listen`, the 32-bit pid node field is `(creation << 16) | node id`.
+    The creation (1..65535) is drawn from `getrandom`, with a clock, pid, and counter fallback, and always
+    differs from any earlier listener's creation in the same process. Peers learn it from HELLO, and node
+    ids are 1..65534. A pid minted by an earlier incarnation of this node maps to local id 0 and is never
+    delivered, linked, or signalled, even when its local id is live again (`DOWN` `noproc`, `pid-alive`
+    `nil`). The 16-bit space means two incarnations of one node id from different process runs collide with
+    probability about 1/65535 per pair; it is not an unconditional guarantee. Creation 0 (pre-listen pids
+    and `make-pid`) matches any incarnation of that node, but such a pid is not `equal` to the real pid;
+    compare node id and local id (`acr_supervisor` `pid-node-field` and `pid-local-id`) instead.
+  - **Local id wrap:** the id word packs `(wrap epoch << 32) | next id`, so one 64-bit CAS hands out an id
+    or wraps it back to 2 and increments the epoch. Worker id magazines are refilled by the same CAS and
+    never cross the ceiling. After the first wrap, allocation skips ids held by live actors, and publication
+    checks for a duplicate and inserts in one step under the actor-table bucket lock, retrying with a fresh
+    id. So two in-flight spawns can never publish the same id. The `lid_seed` and `test_mon_fail` regression
+    hooks fail closed unless `ALIEN_ACR_TEST_HOOKS=1`.
 - **Distinct `ST_WAITING_IO` (state 5):**
   - Separates in-flight I/O parks from mailbox/exit wakes: reactor waiters (`+56`), dirty jobs (`+120`), and future waiters (`+16`) loop on release-published completion words while pinning the actor descriptor, and `rt_acr_park_wait_io` consumes `act.io_done` (`+216`) as a one-shot token.
   - Forced exits (`exit-actor` `'kill` or linked crash) let dirty file jobs finish, SIGKILL and reap direct children of in-flight subprocess jobs (`sys-exec`, `proc-*`), and cancel pending `epoll` waits (`nil`). Subprocesses remain in the caller's process group.
@@ -228,7 +307,17 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 - **`ALIEN_ACR_MAX_MBOX`:**
   - **Range:** `1..100000000`
   - **Default:** `1000000`
-  - **Purpose:** Maximum queued ordinary application messages per actor mailbox (strictly enforced across both locked delivery and concurrent lock-free fan-in lanes via near-cap lane freezing; includes user-initiated `(exit-actor target reason)` notices delivered to `trap-exit` actors, which raise mailbox capacity exceeded at cap, while `'kill` bypasses the mailbox and terminates immediately). Runtime-generated lifecycle notices (linked process `(exit pid normal|error|noproc)`, local monitor `(down pid normal|error|noproc)`, and remote monitor `(:down ref pid normal|error|noproc|:noconnection)`) are exempt from `ALIEN_ACR_MAX_MBOX` so supervisors and monitors receive crash/exit notifications even at a saturated mailbox. Cap-exempt notices remain subject to host memory limits and are dropped on allocation failure (`-2` OOM) or if an actor's queued signal counter reaches its `2^31 - 1` ceiling; adversarial churn of many linked/monitored deaths into a non-draining actor grows memory proportionally to the queued notices.
+  - **Purpose:** Maximum queued ordinary application messages per actor mailbox (strictly enforced across
+    both locked delivery and concurrent lock-free fan-in lanes via near-cap lane freezing; includes
+    user-initiated `(exit-actor target reason)` notices delivered to `trap-exit` actors, which raise mailbox
+    capacity exceeded at cap, while `'kill` bypasses the mailbox and terminates immediately).
+    Runtime-generated lifecycle notices (linked process `(exit pid normal|error|noproc)`, local monitor
+    `(down pid normal|error|noproc)`, and remote monitor
+    `(:down ref pid normal|error|noproc|:noconnection)`) are exempt from `ALIEN_ACR_MAX_MBOX` so supervisors
+    and monitors receive crash/exit notifications even at a saturated mailbox. Cap-exempt notices remain
+    subject to host memory limits and are dropped on allocation failure (`-2` OOM) or if an actor's queued
+    signal counter reaches its `2^31 - 1` ceiling; adversarial churn of many linked/monitored deaths into a
+    non-draining actor grows memory proportionally to the queued notices.
 - **`ALIEN_ACR_FSGSBASE`:**
   - **Range:** `0..1`
   - **Default:** `1` (auto)
@@ -351,7 +440,12 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 
 - Slab actors start at `ALIEN_ACR_NURSERY_KB` (default 16 KiB). Under pressure, minor GC doubles the empty nursery.
 - When a medium allocation (`<= 128 KiB`) exceeds half the nursery on an unsandboxed green actor (modes `0`/`3`; Tier-1 sandboxes never grow external nurseries), `rt_alloc_slow` jumps to the smallest power-of-two `>= 2 * sz` within the active cap and `acr_nur_grown` budget.
-- Automatic growth scales up to 64 KiB for small-object churn and up to 256 KiB when medium requests, live-actor estimates (`4 MiB`), or `>= 1/6` promotion rates fit the `acr_nur_grown` budget (32 MiB, or 4 MiB/worker from 8 workers up). An explicit `ALIEN_ACR_NURSERY_MAX` replaces this policy (honoring smaller `--gc-size`, rounded to 16 KiB). Freed grown nurseries beyond per-worker magazines (two 32 KiB slabs plus one per larger bucket) and a 1 MiB global warm floor drop their tail pages (`[p + pg, p + sz)`) via `MADV_DONTNEED` while keeping page 0 mapped for the freelist link.
+- Automatic growth scales up to 64 KiB for small-object churn and up to 256 KiB when medium requests,
+  live-actor estimates (`4 MiB`), or `>= 1/6` promotion rates fit the `acr_nur_grown` budget (32 MiB, or 4
+  MiB/worker from 8 workers up). An explicit `ALIEN_ACR_NURSERY_MAX` replaces this policy (honoring smaller
+  `--gc-size`, rounded to 16 KiB). Freed grown nurseries beyond per-worker magazines (two 32 KiB slabs plus
+  one per larger bucket) and a 1 MiB global warm floor drop their tail pages (`[p + pg, p + sz)`) via
+  `MADV_DONTNEED` while keeping page 0 mapped for the freelist link.
 - Oversubscription-aware spin: on Linux, `rt_acr_ensure_sched` records `min(allowed, online)` CPUs from `/proc/thread-self/status` (`0` when unavailable). While awake workers (`nw - acr_w_asleep`) saturate all allowed CPUs, native main parks immediately on `futex` (and caps spin at 128 probes when `nw >= allowed` with sleeping workers to bound spin latency while workers wake), and idle workers skip post-run spinning whenever native main is awake or has pending mail.
 - Detaching `recv` parks keep grown nurseries warm while within budget and shrink back to slab size past budget so 10k..100k idle actors still compact. Actor exit releases any external nursery.
 - Global slab reclamation retains up to 64 warm spilled slots at pool caps `> 16` (none at `<= 16`), discarding idle pages while keeping slab addresses reusable.
@@ -379,8 +473,21 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
     - Core & scheduling: `A64PreemptSafe.lean`, `ChaseLevDequeSafety.lean`, `PreemptSafe.lean`, `DirectHandoff.lean`, `SlabDetachment.lean`, `GcSemiSpaceSafety.lean`, `DirtyIoOffloadSafety.lean`, `LifecycleWave2Safety.lean`.
     - Protocols & networking: `AcrProtocols.lean`, `CrdtSec.lean`, `QuicH2Safety.lean`, `RaftSafety.lean`, `RaftWalMembershipSafety.lean`, `SessionSafety.lean`, `UringPbufSafety.lean`, `UringSendZcSafety.lean`.
     - Pruning, pools & HTTP/3: `TemplateDeltaLaneSafety.lean`, `TreeShakePoolSafety.lean`, `AdaptiveNurseryEpollH3Safety.lean`.
-  - `ChaseLevDequeSafety.lean` verifies an atomic-step SC transition model of the per-worker 256-slot Split Chase-Lev work-stealing deque (`CL_TOP <= CL_SPLIT <= CL_BOT`), locked overflow FIFO spill/drain conservation, zero duplicate pops/steals under stalled thief snapshots, exact sequential deque linearizability, owner `cachedTop` fast-empty soundness, both unconditional and napper-gated Dekker publish-on-idle-sleeper wakeup protocols (including departing-prober `CL_TOP < CL_SPLIT` rescue and `ran == 0` consumed-wake pass-on), and mutated-transition negative controls (`MutBatchCas2Step`, `MutNoFenceReclaimStep`, `MutDropOnFullStep`, `MutDekNoFenceStep`, `MutNapperNoClScanStep`); hardware x86-64 and AArch64 barriers are verified separately via `objdump`.
-  - `LifecycleWave2Safety.lean` (39 public theorems, `design-spec`) verifies the Issue #7 lifecycle guarantees: atomic spawn-link leaves no orphan after a parent crash and resolves every linked child by exit reason and trap flag, the dead-watcher sweep bounds monitor registrations at amortized O(1) and descriptor-keyed registrations never alias a reused id, stale-incarnation pids are never delivered, the packed (epoch, id) allocator with check-and-insert publication keeps live ids distinct across wraps and in-flight spawns, and node overflow is isolated per actor without consuming the connection byte budget. Each part has a negative control that reproduces the old defect.
+  - `ChaseLevDequeSafety.lean` verifies an atomic-step SC transition model of the per-worker 256-slot Split
+    Chase-Lev work-stealing deque (`CL_TOP <= CL_SPLIT <= CL_BOT`), locked overflow FIFO spill/drain
+    conservation, zero duplicate pops/steals under stalled thief snapshots, exact sequential deque
+    linearizability, owner `cachedTop` fast-empty soundness, both unconditional and napper-gated Dekker
+    publish-on-idle-sleeper wakeup protocols (including departing-prober `CL_TOP < CL_SPLIT` rescue and
+    `ran == 0` consumed-wake pass-on), and mutated-transition negative controls (`MutBatchCas2Step`,
+    `MutNoFenceReclaimStep`, `MutDropOnFullStep`, `MutDekNoFenceStep`, `MutNapperNoClScanStep`);
+    hardware x86-64 and AArch64 barriers are verified separately via `objdump`.
+  - `LifecycleWave2Safety.lean` (39 public theorems, `design-spec`) verifies the Issue #7 lifecycle
+    guarantees: atomic spawn-link leaves no orphan after a parent crash and resolves every linked child by
+    exit reason and trap flag, the dead-watcher sweep bounds monitor registrations at amortized O(1) and
+    descriptor-keyed registrations never alias a reused id, stale-incarnation pids are never delivered, the
+    packed (epoch, id) allocator with check-and-insert publication keeps live ids distinct across wraps and
+    in-flight spawns, and node overflow is isolated per actor without consuming the connection byte budget.
+    Each part has a negative control that reproduces the old defect.
   - `TemplateDeltaLaneSafety.lean` verifies the template-delta codec, class-hint non-ratchet, Dekker wakeups, and bounded `ALIEN_ACR_MAX_MBOX` accounting across the fan-in lane and `act+224` private batch.
   - `TreeShakePoolSafety.lean` verifies compile-time subsystem pruning bisimulation across 14 `acr-no-reactor` and 4 `acr-no-node` sites, open-world descriptor safety, HTTP pool network partitioning (`FixedHash` collision bounds over `tlsScopeHashInputs`/`dialHashInputs`), ticket-strip isolation, and lease conservation.
   - `AdaptiveNurseryEpollH3Safety.lean` verifies adaptive slab nursery growth, `TC+122904` park-evacuation suppression, Linux `EPOLLET` shared-listener readiness-epoch zero-lost-wakeup, and HTTP/3 streaming byte-cap enforcement (`261`/`264`/`262` precedence over `268`, GREASE bounding, RFC 9000 FIN abort, and zero-`MAX_STREAM_DATA` drain).

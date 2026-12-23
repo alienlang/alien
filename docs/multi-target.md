@@ -92,13 +92,62 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   - **Accepted Aliases:** `wasm32-unknown-none`
   - **Object Format:** `WebAssembly` relocatable `.o` (`linking` v2 `WASM_SYMBOL_TABLE` + `WASM_SEGMENT_INFO` + `reloc.CODE` + `target_features`)
   - **Symbol Prefix:** *(none; optional `--sym-prefix`)*
-  - **Default Mode & Target Restrictions:** Typed Alien-S only (`--target wasm32-none` or `--alien-s --target wasm32-none [--lib --freestanding] --out-obj <path.o>`); zero Wasm host/WASI imports, zero GC, zero `memory.grow`, zero TC overhead; exact Clang Wasm32 C-ABI parity for scalar and memory signatures (pointers = `i32`, slices = `(i32, i64)`, `i64`/`u64` = `i64`, opt-in scalar `f32` = `0x7D` and `f64` = `0x7C` with up to 8 FP parameters; `v128` = `0x7B` values are SIMD128 locals/computations only and cross the C/Wasm boundary via memory rather than ABI parameters or returns; `env.__stack_pointer` imported only for `local-buf` frames, leaf `local-buf` frames do not mutate `__stack_pointer` and non-leaf `local-buf` frames restore it before direct explicit traps, per-constant `.rodata.<sym>` segments); hosts catching traps from any callee (even one call level deep) inside a non-leaf `local-buf` frame or from engine-level memory faults must follow standard Wasm C ABI `__stack_pointer` reset semantics (and use `slice-null?` for NULL-base slices since linear address `0` is mapped); compiler-checked bounds, NULL-ptr, arithmetic, and 32-bit address-wraparound traps (literal and dynamic offsets) route through `--trap-mode`, `(/ INT64_MIN -1)` wraps to `INT64_MIN` and `(mod INT64_MIN -1)` returns `0`, `f64->i64` / `f32->i64` return `INT64_MIN` on NaN/Inf/overflow without engine traps, sign and payload bits of NaN arithmetic results are engine- and host-defined per the WebAssembly spec (so TurboFan NaN bit patterns may differ from Liftoff or x86-64 while non-NaN IEEE-754 results, Liftoff on x86-64 hosts, conversions, compares, min/max, neg/abs, and loads/stores match bit-for-bit), and functions exceeding 50,000 Wasm locals fail closed at compile time; linkable directly with `wasm-ld --gc-sections` alongside Clang/Rust `.o` files (including `-msimd128` objects via `+simd128` in `target_features` when `v128` is used); supports `--hidden`, `--emit-header`, `--emit-symmap`, `--trap-mode`, `--quoted-def`, `--allow-fp-simd` (`popcnt`, unboxed `f32`/`f64` scalars, and portable `v128` SIMD128 locals; fails closed without `--allow-fp-simd`), `-O1`/`-O2`/`-Os`, and `--verify-ir` (independent [`--verify-wasm-fs`](cli-and-tooling.md#freestanding-wasm32-verification) audit of the staged `.o`: imports, tables, frames, call graph, and relocations under CLI policy); fails closed on `--out-elf`, `--out-bin`, `--section`, `--leaf-align`, `--header-size-t`, `--allow-priv-isa`, `--allow-crc32`, `--emit-mir`, MMIO, atomics, hardware I/O fences, and `(attrs isr)`
+  - **Default Mode & Target Restrictions:** Typed Alien-S only (`--target wasm32-none` or
+    `--alien-s --target wasm32-none [--lib --freestanding] --out-obj <path.o>`); zero Wasm host/WASI
+    imports, zero GC, zero `memory.grow`, zero TC overhead; exact Clang Wasm32 C-ABI parity for scalar and
+    memory signatures (pointers = `i32`, slices = `(i32, i64)`, `i64`/`u64` = `i64`, opt-in scalar `f32` =
+    `0x7D` and `f64` = `0x7C` with up to 8 FP parameters; `v128` = `0x7B` values are SIMD128
+    locals/computations only and cross the C/Wasm boundary via memory rather than ABI parameters or returns;
+    `env.__stack_pointer` imported only for `local-buf` frames, leaf `local-buf` frames do not mutate
+    `__stack_pointer` and non-leaf `local-buf` frames restore it before direct explicit traps, per-constant
+    `.rodata.<sym>` segments); hosts catching traps from any callee (even one call level deep) inside a
+    non-leaf `local-buf` frame or from engine-level memory faults must follow standard Wasm C ABI
+    `__stack_pointer` reset semantics (and use `slice-null?` for NULL-base slices since linear address `0`
+    is mapped); compiler-checked bounds, NULL-ptr, arithmetic, and 32-bit address-wraparound traps (literal
+    and dynamic offsets) route through `--trap-mode`, `(/ INT64_MIN -1)` wraps to `INT64_MIN` and
+    `(mod INT64_MIN -1)` returns `0`, `f64->i64` / `f32->i64` return `INT64_MIN` on NaN/Inf/overflow without
+    engine traps, sign and payload bits of NaN arithmetic results are engine- and host-defined per the
+    WebAssembly spec (so TurboFan NaN bit patterns may differ from Liftoff or x86-64 while non-NaN IEEE-754
+    results, Liftoff on x86-64 hosts, conversions, compares, min/max, neg/abs, and loads/stores match
+    bit-for-bit), and functions exceeding 50,000 Wasm locals fail closed at compile time; linkable directly
+    with `wasm-ld --gc-sections` alongside Clang/Rust `.o` files (including `-msimd128` objects via
+    `+simd128` in `target_features` when `v128` is used); supports `--hidden`, `--emit-header`,
+    `--emit-symmap`, `--trap-mode`, `--quoted-def`, `--allow-fp-simd` (`popcnt`, unboxed `f32`/`f64`
+    scalars, and portable `v128` SIMD128 locals; fails closed without `--allow-fp-simd`), `-O1`/`-O2`/`-Os`,
+    and `--verify-ir` (independent [`--verify-wasm-fs`](cli-and-tooling.md#freestanding-wasm32-verification)
+    audit of the staged `.o`: imports, tables, frames, call graph, and relocations under CLI policy);
+    fails closed on `--out-elf`, `--out-bin`, `--section`, `--leaf-align`, `--header-size-t`,
+    `--allow-priv-isa`, `--allow-crc32`, `--emit-mir`, MMIO, atomics, hardware I/O fences, and `(attrs isr)`
 
 **Freestanding & native Typed Alien-S targets (`x86-64-none`, `aarch64-none`, `aarch64-apple-none`, `wasm32-none`, and `--alien-s --out-obj`):**
 - Compile [Typed Alien-S](alien-s.md) leaf modules (`(slice u8 [mut])` and `(ptr u8|u16|u32|u64|i64 [mut])`) directly (`--file` or `--quoted-def <d1,d2,...>`) with zero hosted runtime, zero libc, zero GC, zero TLS (`gs:` / `x28`), zero Apple `x18`, and zero external assembler or linker.
 - Combine `--alien-s --out-obj` with hosted Apple (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim` with `--minos`/`--sdk-version`), Android (`aarch64-linux-android` with `--android-api`), or Linux (`aarch64-linux`, `x86-64-linux`) targets to emit linkable zero-UND Mach-O64 or ELF64 `.o` objects plus C99/C++20 headers (`--emit-header`).
-- Combine supported outputs in one invocation: relocatable ELF64 or Mach-O64 `.o` (`--out-obj`; optional `--section` on ELF64 only; immutable `const-table`/`const-bytes`/`(bytes ...)` payloads placed in `.rodata` or `__TEXT,__const` with PC-relative / `ADRP+ADD` relocations and zero writable `.data`), standalone W^X callable ELF64 leaf container (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry` on ELF64 `*-none` targets only), position-independent flat machine code (`--out-bin` on `*-none` targets only), freestanding C99/C11/C++20 header (`--emit-header`, `#include <stdint.h>` and `#include <stddef.h>`, emitting `const uint8_t *<name>_base, int64_t <name>_len` for `(slice u8)` and `uint8_t *<name>_base, int64_t <name>_len` for `(slice u8 mut)`, plus opt-in `--header-size-t` to emit `size_t <name>_len` with `+0 B` object-file parity for `-Wconversion`/`-Wsign-conversion` C11/C++20 callers passing lengths in `0..INT64_MAX`, where values `> INT64_MAX` are reinterpreted as negative `int64_t` so checked accesses trap fail-closed with zero OOB reads/writes while `(len s)` is negative and `(< i (len s))` loops run 0 times), deterministic JSON/S-exp symbol/relocation/SHA-256 manifest (`--emit-symmap`), and post-RA MIR dump (`--emit-mir`), supporting `-O1`, `-O2`, and `-Os`. Mach-O targets (`aarch64-apple-none` and hosted `--alien-s --target aarch64-apple-{darwin,ios,ios-sim}`) emit Mach-O64 `.o` via `--out-obj` (rejecting `--out-elf`, and rejecting `--out-bin` on hosted `--alien-s` targets).
-- Enforce fail-closed safety by default: GPR-only integer baseline (`--allow-fp-simd` opts into non-ISR unboxed `f32`/`f64` scalars with up to 8 FP parameters uniformly across x86-64, AArch64, and `wasm32-none`, portable baseline SSE2/NEON/Wasm SIMD128 `v128` SIMD locals/computations only, and hardware `popcnt`; `--allow-crc32` opts into SSE4.2 / ARMv8.1 HW CRC32C on generic `x86-64-none` and `aarch64-none`, while Apple ARM64 targets enable ARMv8.1 CRC32 architecturally), unprivileged AIR/MIR (`--allow-priv-isa` opts into target-matching `l.isa` intrinsics), configurable `--leaf-align` and `--trap-mode inline|extern|sym:NAME`, and full Tier-B MIR verification via `--verify-ir` (`build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32]`; `wasm32-none` audits the staged object with `--verify-wasm-fs`; see [CLI & Tooling](cli-and-tooling.md#freestanding-typed-alien-s----lean---alien-s-flags)).
+- Combine supported outputs in one invocation: relocatable ELF64 or Mach-O64 `.o` (`--out-obj`;
+  optional `--section` on ELF64 only; immutable `const-table`/`const-bytes`/`(bytes ...)` payloads placed in
+  `.rodata` or `__TEXT,__const` with PC-relative / `ADRP+ADD` relocations and zero writable `.data`),
+  standalone W^X callable ELF64 leaf container (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry` on
+  ELF64 `*-none` targets only), position-independent flat machine code (`--out-bin` on `*-none` targets
+  only), freestanding C99/C11/C++20 header (`--emit-header`, `#include <stdint.h>` and
+  `#include <stddef.h>`, emitting `const uint8_t *<name>_base, int64_t <name>_len` for `(slice u8)` and
+  `uint8_t *<name>_base, int64_t <name>_len` for `(slice u8 mut)`, plus opt-in `--header-size-t` to emit
+  `size_t <name>_len` with `+0 B` object-file parity for `-Wconversion`/`-Wsign-conversion` C11/C++20
+  callers passing lengths in `0..INT64_MAX`, where values `> INT64_MAX` are reinterpreted as negative
+  `int64_t` so checked accesses trap fail-closed with zero OOB reads/writes while `(len s)` is negative and
+  `(< i (len s))` loops run 0 times), deterministic JSON/S-exp symbol/relocation/SHA-256 manifest
+  (`--emit-symmap`), and post-RA MIR dump (`--emit-mir`), supporting `-O1`, `-O2`, and `-Os`.
+  Mach-O targets (`aarch64-apple-none` and hosted `--alien-s --target aarch64-apple-{darwin,ios,ios-sim}`)
+  emit Mach-O64 `.o` via `--out-obj` (rejecting `--out-elf`, and rejecting `--out-bin` on hosted `--alien-s`
+  targets).
+- Enforce fail-closed safety by default: GPR-only integer baseline (`--allow-fp-simd` opts into non-ISR
+  unboxed `f32`/`f64` scalars with up to 8 FP parameters uniformly across x86-64, AArch64, and
+  `wasm32-none`, portable baseline SSE2/NEON/Wasm SIMD128 `v128` SIMD locals/computations only, and hardware
+  `popcnt`; `--allow-crc32` opts into SSE4.2 / ARMv8.1 HW CRC32C on generic `x86-64-none` and
+  `aarch64-none`, while Apple ARM64 targets enable ARMv8.1 CRC32 architecturally), unprivileged AIR/MIR
+  (`--allow-priv-isa` opts into target-matching `l.isa` intrinsics), configurable `--leaf-align` and
+  `--trap-mode inline|extern|sym:NAME`, and full Tier-B MIR verification via `--verify-ir`
+  (`build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32]`;
+  `wasm32-none` audits the staged object with `--verify-wasm-fs`; see
+  [CLI & Tooling](cli-and-tooling.md#freestanding-typed-alien-s----lean---alien-s-flags)).
 
 **What stays untouched by default:**
 - `alien --file app.aln --out-elf app` on `x86-64-linux` and `aarch64-linux` remains 100% static, zero-libc, and zero-`as`/`ld`/`cc` with unchanged runtime speed ([`src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln`](../src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln) serves this fast path).
@@ -127,20 +176,49 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   - Values (`1..4294967296`; runtime `0..4294967296`) clamp to 64 KiB to 1 GiB (4 KiB aligned; 64 KiB on AArch64) and scale old-gen VA reservations (`clamp(semi * 16, 4 MiB, 1 GiB)`, override via `ALIEN_OLD_VA_CAP=<bytes|0>`).
   - Does not resize library-thread heaps; on `wasm32`, overrides the default nursery (including under `--wasm-compact`).
 - `-O0`, `-O1` *(default)*, `-O2`, `-Os`: Optimization level for native ELF64, `--out-obj`, `--lib`, and WebAssembly targets (`-O0` skips AIR-H/AIR-L optimization passes and `--lib` leaf C-ABI clone search for fastest dev builds; `-O2` enables full loop/IPA passes; `-Os` minimizes code size while preserving `--lib` leaf C-ABI fast paths).
-- `--lib`: Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and `--link-staticlib`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL code, forbids mutable `defvar` globals, and exports only user `(export-c ...)` symbols plus the 6 core lifecycle functions (plus 13 R2 `ext-bytes` host-mapping exports on hosted POSIX native targets, tree-shaken at `-Os` when `ext-bytes` is unused; `--emit-header` always declares all 13 on hosted POSIX native targets, and `<pfx>alien_otel_after_fork` when built with `--otel`).
-- `--lib-prefix <ident>`: Optional ASCII C identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). Applies **only** to the emitted lifecycle exports (the 6 core `<pfx>alien_*` functions on all targets, the 13 hosted POSIX native R2 `<pfx>alien_ext_bytes_*` functions, and `<pfx>alien_otel_after_fork` when built with `--otel`), letting multiple Alien static libraries link into one host binary without symbol collisions. User `(export-c "c_name" ...)` and `(extern-c ...)` names are never prefixed.
+- `--lib`: Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and
+  `--link-staticlib`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL
+  code, forbids mutable `defvar` globals, and exports only user `(export-c ...)` symbols plus the 6 core
+  lifecycle functions (plus 13 R2 `ext-bytes` host-mapping exports on hosted POSIX native targets,
+  tree-shaken at `-Os` when `ext-bytes` is unused; `--emit-header` always declares all 13 on hosted POSIX
+  native targets, and `<pfx>alien_otel_after_fork` when built with `--otel`).
+- `--lib-prefix <ident>`: Optional ASCII C identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`).
+  Applies **only** to the emitted lifecycle exports (the 6 core `<pfx>alien_*` functions on all targets, the
+  13 hosted POSIX native R2 `<pfx>alien_ext_bytes_*` functions, and `<pfx>alien_otel_after_fork` when built
+  with `--otel`), letting multiple Alien static libraries link into one host binary without symbol
+  collisions. User `(export-c "c_name" ...)` and `(extern-c ...)` names are never prefixed.
 - `--lib-tc=gs|r15`: Optional Thread Context base-register mode for `x86-64-linux --lib` objects (default: `gs`).
   - `gs` keeps `%gs:` as the TC base (freeing `r15` as an extra GPR for register-heavy loops; uses `wrgsbase` or `arch_prctl(ARCH_SET_GS)` on entry/exit, skipping both when `old_gs == tc`).
   - `r15` emits a closed-bundle object pinning `r15` as the TC base with zero `%gs:` operands, zero `rdgsbase`/`wrgsbase`, and zero `arch_prctl(ARCH_GET_GS/ARCH_SET_GS)` syscalls (matching Android x86-64 TLS hygiene and lowering non-leaf call overhead, at the cost of one fewer GPR on long loops).
   - `--lib-tc=r15` rejects `!jit` at compile time, and `--acr --lib` rejects any explicit `--lib-tc` value (`gs` or `r15`). Separate `--lib-tc=gs` and `--lib-tc=r15` libraries coexist cleanly in the same host process when built with distinct `--lib-prefix` values.
 - `--lib-shared-rt` / `--emit-lib-rt` / `--rt-from <m1.o,m2.o,...>`: Shared-runtime multi-module `--lib` linking on Linux/Android ELF64 and Apple Mach-O64.
   - Compile each module with `--lib --lib-prefix=<pfx> --lib-shared-rt --out-obj <m.o>` (emitting zero `rt_*` bodies and a local `xa_lib_mod_desc` descriptor) and emit one shared runtime object via `--lib --emit-lib-rt [--rt-from m1.o,m2.o,...] --out-obj alien_rt.o` (shaken to the exact transitive closure of undefined `rt_*` symbols with `STV_HIDDEN` / `N_PEXT` linkage and multi-module GC root registration).
-- `--hidden`: Two-tier object symbol visibility for ELF64 and Mach-O64 `--out-obj` builds (`--lib`, `--lib --freestanding`, `*-none`, and `--alien-s`). Every defined global symbol emits `STV_HIDDEN` (ELF64) or `N_SECT | N_EXT | N_PEXT` private external (Mach-O64), keeping undefined imports `STV_DEFAULT` / `N_UNDF | N_EXT` and local/helper symbols `STB_LOCAL` / non-external `N_SECT` so linking into a shared library (`.so` / app binary) exports zero Alien symbols into `.dynsym` or the Mach-O export trie; `--emit-header` wraps declared prototypes in collision-free GCC/Clang `#pragma GCC visibility push(hidden)` / `pop` pragmas automatically. Rejected without `--out-obj`, on Windows COFF or Wasm32, and with `--emit-lib-rt`.
+- `--hidden`: Two-tier object symbol visibility for ELF64 and Mach-O64 `--out-obj` builds (`--lib`,
+  `--lib --freestanding`, `*-none`, and `--alien-s`). Every defined global symbol emits `STV_HIDDEN` (ELF64)
+  or `N_SECT | N_EXT | N_PEXT` private external (Mach-O64), keeping undefined imports `STV_DEFAULT` /
+  `N_UNDF | N_EXT` and local/helper symbols `STB_LOCAL` / non-external `N_SECT` so linking into a shared
+  library (`.so` / app binary) exports zero Alien symbols into `.dynsym` or the Mach-O export trie;
+  `--emit-header` wraps declared prototypes in collision-free GCC/Clang
+  `#pragma GCC visibility push(hidden)` / `pop` pragmas automatically. Rejected without `--out-obj`, on
+  Windows COFF or Wasm32, and with `--emit-lib-rt`.
   - Non-allocating pure-leaf `--lib` modules automatically shake all dead GC/TC/PAL runtime code without extra flags (at `-O2`, they still export the 13 `<pfx>alien_ext_bytes_*` symbols for link-time header parity with no-op `registry_init`/`bind_registry`/`disable_host_reg`/`set_va_cap`/`force_revoke_*` and fail-closed `-1` on allocation/token ops, because the shaken unit owns no ext-bytes runtime; any module using `ext-bytes`/`c-bytes` retains the full runtime).
   - `--emit-lib-rt --out-obj` requires a trusted, stable output directory: pre- and post-scan alias and symlink checks reject accidental input/output aliasing, but Stage-0 lacks directory-FD `openat`/`O_DIRECTORY`/`renameat` syscalls and does not guard against concurrent external path mutations during publication.
   - When unloading a shared library (`dlclose` / `FreeLibrary`), hosts must join/quiesce all worker threads/fibers that called into the library before invoking `alien_lib_shutdown()` and unloading.
-- `--strict-c-abi`: Reject narrow 61-bit `i64`/`fixnum` Alien target parameters when a C `i64` (`int64_t`) parameter is declared on `(export-c ...)` or `(ffi-callback ...)`, requiring full 64-bit `int` (or narrowing the C ABI parameter to `i32`/`u32`). Still permits `i64`/`fixnum` return values and C `i32`/`u32` parameters. Also sets fail-closed default `:on-error` sentinels when `:on-error` is omitted on `(export-c ...)`: `-1` for `i32`/`i64`, `UINT32_MAX` (`4294967295`) for `u32`, `UINT64_MAX` (`18446744073709551615`) for `u64`, and `0` (`NULL`/zero/`false`) for `c-ptr`/fp/`bool`/void (an explicit `:on-error <const-int>` on integer/pointer returns, including `:on-error 0`, or `:on-error t|true|nil|false` on `bool` returns always overrides).
-- `--emit-header <path>`: Emit a deterministic C99/C11/C++20-guarded header with lifecycle declarations, callback typedefs, and user exports (guarding `<stdbool.h>` to C only and checking export/parameter identifiers against a built-in C99/C11/C23/C++20/GNU denylist covering keywords, `std`, `linux`/`unix`, C23 `unreachable`, standard-library functions including `<math.h>`/`<complex.h>` `f`/`l` variants, common standard-header macros/types such as `assert`/`EOF`/`FILE`/`INT_MAX`, and `__` -- portable consumers should use a module prefix or `--sym-prefix` against platform/third-party headers; `--header-size-t` opts Typed Alien-S slice length parameters into `size_t` with `+0 B` object parity).
+- `--strict-c-abi`: Reject narrow 61-bit `i64`/`fixnum` Alien target parameters when a C `i64` (`int64_t`)
+  parameter is declared on `(export-c ...)` or `(ffi-callback ...)`, requiring full 64-bit `int` (or
+  narrowing the C ABI parameter to `i32`/`u32`). Still permits `i64`/`fixnum` return values and C
+  `i32`/`u32` parameters. Also sets fail-closed default `:on-error` sentinels when `:on-error` is omitted on
+  `(export-c ...)`: `-1` for `i32`/`i64`, `UINT32_MAX` (`4294967295`) for `u32`, `UINT64_MAX`
+  (`18446744073709551615`) for `u64`, and `0` (`NULL`/zero/`false`) for `c-ptr`/fp/`bool`/void (an explicit
+  `:on-error <const-int>` on integer/pointer returns, including `:on-error 0`, or
+  `:on-error t|true|nil|false` on `bool` returns always overrides).
+- `--emit-header <path>`: Emit a deterministic C99/C11/C++20-guarded header with lifecycle declarations,
+  callback typedefs, and user exports (guarding `<stdbool.h>` to C only and checking export/parameter
+  identifiers against a built-in C99/C11/C23/C++20/GNU denylist covering keywords, `std`, `linux`/`unix`,
+  C23 `unreachable`, standard-library functions including `<math.h>`/`<complex.h>` `f`/`l` variants, common
+  standard-header macros/types such as `assert`/`EOF`/`FILE`/`INT_MAX`, and `__` -- portable consumers
+  should use a module prefix or `--sym-prefix` against platform/third-party headers; `--header-size-t` opts
+  Typed Alien-S slice length parameters into `size_t` with `+0 B` object parity).
 - `--emit-modulemap <path>`: Emit a Clang/Swift modulemap for the generated header. Requires `--emit-header`.
 - `--a64-lse` / `--no-a64-lse`: Force ARMv8.1-A LSE atomics or ARMv8.0 LL/SC atomics on any AArch64 target (overrides `ALIEN_A64_LSE`).
   - LSE auto-enables on macOS, iOS Simulator, and iOS `>= 26` (A12+ floor matching Apple Clang); iOS `< 26` (including default `16.0` and `17.x`/`18.x`) uses LL/SC for A9/A10 iPadOS compatibility.
@@ -229,7 +307,19 @@ Static validation rules:
   - Win64: 4 positional register slots plus 32-byte shadow space and 8-byte stack slots (`[rsp+32]`, `[rsp+40]`, ...) in a single 16-byte-aligned call frame.
   - Wasm32: 0 to 64 typed `env` import parameters passed directly on the Wasm operand stack.
 - `export-c` targets must be monomorphic, non-variadic, single-return top-level `def`/`def-` functions with no affine `!T` parameters.
-- Optional fail-closed error sentinel: `(export-c "c_sym" fn ((p ty) ...) -> ret-ty :on-error <const-int|bool>)` overrides the default error return sentinel (`0`/`false` normally; under `--strict-c-abi`, `-1` for `i32`/`i64`, `UINT32_MAX` for `u32`, `UINT64_MAX` for `u64`, `0`/`NULL` for `c-ptr`, and `false` for `bool`) on caught Alien errors and library attach/init failures for integer, pointer, and `bool` return types (`i64`, `int`, `u64`, `i32`, `u32`, `c-ptr`, `bool`). Integer and pointer sentinels require a compile-time integer literal range-checked against the C return width (`u32` range for `wasm32` `c-ptr`); `bool` sentinels require a compile-time boolean literal (`nil`/`false` -> C `false` `0`, `t`/`true` -> C `true` `1`, rejecting non-boolean values). Non-zero/`true` sentinels are documented in `--emit-header` output on lifecycle-bearing paths that can return sentinels (omitted on zero-lifecycle `--freestanding`, `--wasm-no-eh`, and `--wasm-minimal-abi` headers, where uncaught Wasm errors trap and `--wasm-minimal-abi` omits `alien_*` lifecycle helpers), and explicit `:on-error 0` (or `:on-error nil`/`false`) overrides any default.
+- Optional fail-closed error sentinel:
+  `(export-c "c_sym" fn ((p ty) ...) -> ret-ty :on-error <const-int|bool>)` overrides the default error
+  return sentinel (`0`/`false` normally; under `--strict-c-abi`, `-1` for `i32`/`i64`, `UINT32_MAX` for
+  `u32`, `UINT64_MAX` for `u64`, `0`/`NULL` for `c-ptr`, and `false` for `bool`) on caught Alien errors and
+  library attach/init failures for integer, pointer, and `bool` return types (`i64`, `int`, `u64`, `i32`,
+  `u32`, `c-ptr`, `bool`). Integer and pointer sentinels require a compile-time integer literal
+  range-checked against the C return width (`u32` range for `wasm32` `c-ptr`); `bool` sentinels require a
+  compile-time boolean literal (`nil`/`false` -> C `false` `0`, `t`/`true` -> C `true` `1`, rejecting
+  non-boolean values). Non-zero/`true` sentinels are documented in `--emit-header` output on
+  lifecycle-bearing paths that can return sentinels (omitted on zero-lifecycle `--freestanding`,
+  `--wasm-no-eh`, and `--wasm-minimal-abi` headers, where uncaught Wasm errors trap and `--wasm-minimal-abi`
+  omits `alien_*` lifecycle helpers), and explicit `:on-error 0` (or `:on-error nil`/`false`) overrides any
+  default.
 - Zero-copy borrowed byte slices on `export-c` parameters: `c-mut-bytes` (`uint8_t *p, size_t p_len`) and read-only `c-bytes-view` (`const uint8_t *p, size_t p_len`) pass bounded borrowed views (`mut-bytes`) with zero GC heap copy and automatic LIFO revocation on `export-c` return or caught trap (under `--wasm-no-eh`, post-trap cleanup runs on the next managed entry or `alien_wasm_reset()`; mutating a `c-bytes-view` traps fail-closed).
 
 **TC-free leaf entry equivalence scope (`--lib`):** an eligible export may enter a verified TC-free leaf clone instead of the general trampoline ([design](designs/compiler/alien-leaf-cabi-design.md#2-design-principles-and-architectural-scope)).
@@ -239,7 +329,12 @@ Static validation rules:
 - Any verification failure declines cleanly and emits the unchanged general trampoline, as does an export whose clone exceeds `96` blocks or `640` AIR-L instructions, or `2048` MIR instructions after frame expansion.
 - Layout: every leaf export emits three contiguous symbols ([design](designs/compiler/alien-leaf-cabi-design.md#36-canonical-framed-leaf-layout-win64-seh-dwarf-cfi-mach-o-and-tier-2-save-plan)): the global frameless `c-sym` guard, then the local `xa_lf_fast_<c-sym>` fast body and `xa_lf_slow_<c-sym>` general trampoline.
   - Tier 1 (no surviving bailout) runs frameless when register allocation fits the volatile registers, and otherwise inside the canonical frame-pointer-first frame (callee-saved registers and private spill slots).
-  - Tier 2 (a pre-effect guard that cannot be folded, such as the `l.add.ovf` of `(+ x 1)` or a `write_i32` range check) saves the raw C arguments in the frame, and its bailout restores them and jumps to `xa_lf_slow_<c-sym>` before any foreign memory or floating-point effect. Win64 uses Tier 2 only with `--win64-leaf-tier2` (frames up to `1024 B`). Its bailout is then an SEH epilogue form that the Windows unwinder recognizes: the jump leaves the fast body's `.pdata` range, so the Windows unwinder recovers the caller at every PC. Without the flag, Win64 Tier 2 declines to the general trampoline.
+  - Tier 2 (a pre-effect guard that cannot be folded, such as the `l.add.ovf` of `(+ x 1)` or a `write_i32`
+    range check) saves the raw C arguments in the frame, and its bailout restores them and jumps to
+    `xa_lf_slow_<c-sym>` before any foreign memory or floating-point effect. Win64 uses Tier 2 only with
+    `--win64-leaf-tier2` (frames up to `1024 B`). Its bailout is then an SEH epilogue form that the Windows
+    unwinder recognizes: the jump leaves the fast body's `.pdata` range, so the Windows unwinder recovers
+    the caller at every PC. Without the flag, Win64 Tier 2 declines to the general trampoline.
   - `--lib` objects carry the leaf metadata (tier, frame size, callee-saved and raw-argument slots, epilogue PCs) in a non-allocated section (ELF `.note.alien.leaf`, COFF `.alienlf`); `-g` emits each framed fast body's CFI (and `same_value` rows for the frameless guard) from that record, and Win64 framed leaves get `PUSH_NONVOL` + `ALLOC` unwind records.
   - Win64 leaf frames take XMM lowering temporaries only from `xmm0..xmm5`, so no Win64 leaf touches the nonvolatile `xmm6..xmm15`; every other frame keeps its existing XMM temporary list.
 
@@ -266,7 +361,15 @@ Safety, capability, and cross-target ABI contract:
 - Cross-target lowering via AIR `call.ext.ind`:
   - **x86-64 SysV & Win64:** full 0..16-arg register + 16B-aligned stack/shadow frame, host `gs:` swap on default Linux `--lib` (`--lib-tc=r15`, Android x86-64, and Win64 emit zero `%gs:`), FP-segment chaining and `hp`/`hl` flush/reload for GC-safe reentrant C-to-Alien callbacks, invoked via `call *%r11`.
   - **AArch64 Linux & Apple Darwin/iOS:** full 0..16-arg register + 16B-aligned stack frame (naturally aligned packed `sturb`/`sturh`/`stur w` fixed stack args on Apple arm64; zero `x18` touches), FP-segment chaining and `x27`/`x26` flush/reload, invoked via `blr x16`.
-  - **Wasm32:** exports a growable funcref table 0 as `__indirect_function_table` when `call-c-fn` is present (shared with internal closure slots; hosts must `table.grow` and populate their own slots rather than overwriting reserved entries), checks `ptr != 0` (`"FFI: null function pointer"`) and `ptr <= 0xFFFFFFFF` (trapping with `"Memory access out of bounds"` on `> 0xFFFFFFFF`), spills/reloads shadow-stack GC roots, wraps host re-entry state (`$g_act` / `$g_pages`), and invokes `call_indirect <sig> 0` (leaving non-`call-c-fn` modules byte-for-byte unchanged). Supplying a valid nonzero table index matching the declared Wasm signature is a host precondition; an engine signature-mismatch or uninitialized-slot trap throws a host `WebAssembly.RuntimeError` (distinct from Alien's null-pointer error).
+  - **Wasm32:** exports a growable funcref table 0 as `__indirect_function_table` when `call-c-fn` is
+    present (shared with internal closure slots; hosts must `table.grow` and populate their own slots rather
+    than overwriting reserved entries), checks `ptr != 0` (`"FFI: null function pointer"`) and
+    `ptr <= 0xFFFFFFFF` (trapping with `"Memory access out of bounds"` on `> 0xFFFFFFFF`), spills/reloads
+    shadow-stack GC roots, wraps host re-entry state (`$g_act` / `$g_pages`), and invokes
+    `call_indirect <sig> 0` (leaving non-`call-c-fn` modules byte-for-byte unchanged). Supplying a valid
+    nonzero table index matching the declared Wasm signature is a host precondition; an engine
+    signature-mismatch or uninitialized-slot trap throws a host `WebAssembly.RuntimeError` (distinct from
+    Alien's null-pointer error).
 
 **x86-64 host `gs:` around `extern-c` / `call-c-fn` calls and standalone callbacks:**
 
@@ -293,7 +396,14 @@ Alien's source `i64` type is a **61-bit signed fixnum** (`[-2^60, 2^60 - 1]`), w
   - **C99 Type (`--emit-header`):** `int64_t`
   - **Permitted Alien Type(s):** `int` *(full 64-bit)* or `i64` *(61-bit checked; rejected for `export-c`/`ffi-callback` parameters under `--strict-c-abi`)*
   - **Positions:** param, return
-  - **Marshaling Contract:** `int`: exact signed 64-bit (fixnum or 2-limb BigInt; outbound traps outside `[-2^63, 2^63-1]`). Under `--lib --freestanding`, `int`-typed `i64` and `u64` parameters, returns, and 64-bit wrapping word operations (`u64+`, `u64-`, `u64*`, `u64-and`/`or`/`xor`/`shl`/`shr`/`sar`/`rotl`/`rotr`/`bswap`, `u64->i64`, `u64=`/`u64<`/`u64<=`/`u64>`/`u64>=`) unbox directly to raw 64-bit registers with zero GC/BigInt scratch while preserving signed/unsigned boundary traps (e.g. negative `i64` returning `-> u64`, or `u64 >= 2^63` returning `-> i64`). `i64`: 61-bit fixnum; inbound outside `[-2^60, 2^60-1]` traps cleanly.
+  - **Marshaling Contract:** `int`: exact signed 64-bit (fixnum or 2-limb BigInt; outbound traps outside
+    `[-2^63, 2^63-1]`). Under `--lib --freestanding`, `int`-typed `i64` and `u64` parameters, returns, and
+    64-bit wrapping word operations (`u64+`, `u64-`, `u64*`,
+    `u64-and`/`or`/`xor`/`shl`/`shr`/`sar`/`rotl`/`rotr`/`bswap`, `u64->i64`,
+    `u64=`/`u64<`/`u64<=`/`u64>`/`u64>=`) unbox directly to raw 64-bit registers with zero GC/BigInt scratch
+    while preserving signed/unsigned boundary traps (e.g. negative `i64` returning `-> u64`, or
+    `u64 >= 2^63` returning `-> i64`). `i64`: 61-bit fixnum; inbound outside `[-2^60, 2^60-1]` traps
+    cleanly.
 - **`u64`:**
   - **C99 Type (`--emit-header`):** `uint64_t`
   - **Permitted Alien Type(s):** `int`
@@ -411,7 +521,12 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 - **`(ffi-atomic-xadd-u32! ptr off delta)`:**
   - **Signature:** `int int int -> i64`
   - **Cap:** `!ffi`
-  - **Behavior:** Null-checked, wrap-checked, 4-byte-aligned seq-cst 32-bit atomic fetch-and-add at `ptr + off` (`lock xadd` dword on x86-64, LSE `ldaddal w` + `dmb ish` or LL/SC `ldaxr w`/`add`/`stlxr w` + `dmb ish` on AArch64, single-threaded checked RMW on Wasm32). Adds signed 64-bit `delta` (`[-2^63, 2^63-1]`) modulo `2^32` (signed negative deltas such as `-1` decrement cleanly) and returns the previous `0..2^32-1` value; traps on `NULL`, `(addr & 3) != 0`, or `delta` outside `[-2^63, 2^63-1]`.
+  - **Behavior:** Null-checked, wrap-checked, 4-byte-aligned seq-cst 32-bit atomic fetch-and-add at
+    `ptr + off` (`lock xadd` dword on x86-64, LSE `ldaddal w` + `dmb ish` or LL/SC
+    `ldaxr w`/`add`/`stlxr w` + `dmb ish` on AArch64, single-threaded checked RMW on Wasm32).
+    Adds signed 64-bit `delta` (`[-2^63, 2^63-1]`) modulo `2^32` (signed negative deltas such as `-1`
+    decrement cleanly) and returns the previous `0..2^32-1` value; traps on `NULL`, `(addr & 3) != 0`, or
+    `delta` outside `[-2^63, 2^63-1]`.
 - **`(ffi-atomic-load-acq-i64 ptr off)`:**
   - **Signature:** `int int -> int`
   - **Cap:** `!ffi`
@@ -503,7 +618,15 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 - **`(ffi-aes128-gcm-seal ...)` / `(ffi-aes128-gcm-open ...)` / `(ffi-aes256-gcm-seal ...)` / `(ffi-aes256-gcm-open ...)` / `(ffi-chacha20-poly1305-seal ...)` / `(ffi-chacha20-poly1305-open ...)` / `(ffi-sha256 ...)` / `(ffi-hmac-sha256 ...)` / `(ffi-chacha20-block ...)` / `(ffi-chacha20-hp-mask ...)` / `(ffi-chacha20-xor ...)`:**
   - **Signature:** 12 `int` arguments (AEAD), 4/6 `int` arguments (SHA-256 / HMAC-SHA256 / ChaCha20 QUIC HP mask), 7 `int` arguments (`ffi-chacha20-block`), or 9 `int` arguments (`ffi-chacha20-xor`) `-> i64` (tagged fixnum subtype of `int`, exported in C as `int64_t`)
   - **Cap:** `!ffi`
-  - **Behavior:** Zero-copy borrowed-buffer cryptographic operations packaged for C callers in [`lib/crypto_cabi.aln`](../lib/crypto_cabi.aln) with companion header [`lib/crypto_cabi.h`](../lib/crypto_cabi.h). Direct `(c-ptr, i64)` forwarder `export-c` wrappers compile to TC-free leaf fast paths (`alien_*` -> `xa_lf_fast_alien_*` -> `rt_zc_*`, with `.note.alien.leaf` metadata and `-g` DWARF CFI) on x86-64 SysV (`--lib-tc=gs` and `--lib-tc=r15`, Linux/Android) and AArch64 (Linux, Android, Apple Darwin/iOS); Windows x64 (`x86-64-pc-windows-msvc`) and `wasm32` fall back cleanly through their general export trampolines (with live linear-memory span bounds checks on `wasm32`). Full contract: [`docs/cryptography.md#8-zero-copy-c-abi-static-library-libcrypto_cabialn`](cryptography.md#8-zero-copy-c-abi-static-library-libcrypto_cabialn).
+  - **Behavior:** Zero-copy borrowed-buffer cryptographic operations packaged for C callers in
+    [`lib/crypto_cabi.aln`](../lib/crypto_cabi.aln) with companion header
+    [`lib/crypto_cabi.h`](../lib/crypto_cabi.h). Direct `(c-ptr, i64)` forwarder `export-c` wrappers compile
+    to TC-free leaf fast paths (`alien_*` -> `xa_lf_fast_alien_*` -> `rt_zc_*`, with `.note.alien.leaf`
+    metadata and `-g` DWARF CFI) on x86-64 SysV (`--lib-tc=gs` and `--lib-tc=r15`, Linux/Android) and
+    AArch64 (Linux, Android, Apple Darwin/iOS); Windows x64 (`x86-64-pc-windows-msvc`) and `wasm32` fall
+    back cleanly through their general export trampolines (with live linear-memory span bounds checks on
+    `wasm32`). Full contract:
+    [`docs/cryptography.md#8-zero-copy-c-abi-static-library-libcrypto_cabialn`](cryptography.md#8-zero-copy-c-abi-static-library-libcrypto_cabialn).
 - **`(ffi-find-json-special ptr start end)`:**
   - **Signature:** `int i64 i64 -> i64`
   - **Cap:** `!ffi`
@@ -571,7 +694,13 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 - **`(ffi-crc32c-update seed ptr n)`:**
   - **Signature:** `int int i64 -> i64`
   - **Cap:** `!ffi`
-  - **Behavior:** Seeded streaming zero-copy Castagnoli CRC32C over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`, `ptr == 0` traps, `n == 0` returns `seed & 0xffffffff`), taking low-32-bit `seed` (`0` matches `ffi-crc32c`, and chaining `(ffi-crc32c-update (ffi-crc32c-update s ptr k) (ffi-ptr-add ptr k) (- n k))` equals `(ffi-crc32c-update s ptr n)` for all `0 <= k <= n`); uses inline hardware `<= 64 B` and bulk hardware paths on x86-64 and AArch64, and a software slice-by-4 linear-memory loop on Wasm32, with zero-GC TC-free `--lib` leaf support across all three targets.
+  - **Behavior:** Seeded streaming zero-copy Castagnoli CRC32C over foreign `ptr[0..n)`
+    (`0 <= n <= 256 MiB`, `ptr == 0` traps, `n == 0` returns `seed & 0xffffffff`), taking low-32-bit `seed`
+    (`0` matches `ffi-crc32c`, and chaining
+    `(ffi-crc32c-update (ffi-crc32c-update s ptr k) (ffi-ptr-add ptr k) (- n k))` equals
+    `(ffi-crc32c-update s ptr n)` for all `0 <= k <= n`); uses inline hardware `<= 64 B` and bulk hardware
+    paths on x86-64 and AArch64, and a software slice-by-4 linear-memory loop on Wasm32, with zero-GC
+    TC-free `--lib` leaf support across all three targets.
 - **`(ffi-xxh64 ptr n seed)`:**
   - **Signature:** `int i64 int -> int`
   - **Cap:** `!ffi`
@@ -639,7 +768,13 @@ The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows T
   - **Async-signal reentry is excluded:** invoking any Alien `export-c` symbol, callback trampoline, or lifecycle function from an asynchronous signal handler (especially on a thread already inside the library) is unsupported and Undefined Behavior.
 - **Fault containment:**
   - Alien traps never unwind across C/C++/Swift frames or call `_exit`. Instead, the trampoline cleans up arenas and temp buffers, saves the UTF-8 error for `<pfx>alien_last_error()`, and returns the export's `:on-error` sentinel (default `0`, `false`, `0.0`, or `NULL`).
-  - Nested lexical `(defer cleanup...)` and `(unwind-protect body cleanup...)` handlers lower linearly (`O(N)`) and run deterministically in LIFO order before the `export-c :on-error` boundary returns its sentinel (across x86-64 Linux/Win64/Android, AArch64 Linux/Darwin, and Wasm32 EH / `--wasm-no-eh`, preserving multi-value results and GC roots without requiring `!try` or an external C trampoline, with `+0 B` overhead when unused; note `catch-return`/`return-val` is native, `alien-air-eval`, and `alien-eval` only; see [`tests/multi_target/lib_defer_cleanup_test.aln`](../tests/multi_target/lib_defer_cleanup_test.aln)).
+  - Nested lexical `(defer cleanup...)` and `(unwind-protect body cleanup...)` handlers lower linearly
+    (`O(N)`) and run deterministically in LIFO order before the `export-c :on-error` boundary returns its
+    sentinel (across x86-64 Linux/Win64/Android, AArch64 Linux/Darwin, and Wasm32 EH / `--wasm-no-eh`,
+    preserving multi-value results and GC roots without requiring `!try` or an external C trampoline, with
+    `+0 B` overhead when unused; note `catch-return`/`return-val` is native, `alien-air-eval`, and
+    `alien-eval` only; see
+    [`tests/multi_target/lib_defer_cleanup_test.aln`](../tests/multi_target/lib_defer_cleanup_test.aln)).
   - Throwing C++ exceptions, calling `longjmp()`, or POSIX thread cancellation across active Alien frames is Undefined Behavior.
 - **Idle memory trimming (`<pfx>alien_lib_thread_trim()`):**
   - Intended as an idle-boundary or memory-pressure hook (e.g. between requests, on app backgrounding, or OS trim callbacks), not inside tight per-microsecond loops.
@@ -755,12 +890,27 @@ make test-mt
 - **BSD userland & cross-linking:**
   - Without `/proc`, `build/alien` and `build/alien-run` resolve sibling tools from `argv[0]`. Symlink guards allow only root-owned `/tmp -> private/tmp` and `/var -> private/var`; shell helpers auto-select GNU vs BSD flags ([`tests/multi_target/macos_host_test.aln`](../tests/multi_target/macos_host_test.aln) verifies them under `bwrap` with [`tests/multi_target/bsd_userland/`](../tests/multi_target/bsd_userland/)).
   - `alien-link` cross-links Linux ELF natively on macOS without GNU coreutils (`--xao-cache`/`--auto-xao` require an explicit Linux target), and also supports `--target aarch64-apple-darwin` (aliases `arm64-darwin`, `macos-arm64`), `--target aarch64-apple-ios` (aliases `arm64-ios`, `arm64-apple-ios`), `--target aarch64-apple-ios-sim` (aliases `arm64-ios-sim`, `arm64-apple-ios-sim`), and `--target x86_64-pc-windows-msvc` (aliases `x86-64-windows`, `x86_64-windows`, `win64`).
-    - Under `aarch64-apple-darwin`, `alien-link` caches per-module import metadata plus the topologically ordered whole-program `MH_SUBSECTIONS_VIA_SYMBOLS` ARM64 Mach-O `.o` object keyed by compiler snapshot SHA-256, target, optimization/typecheck/LSE/fp-contract flags, `-g` / ordered `--debug-prefix-map` flags (plus working directory and source paths when `-g` is active), and source hashes (`--acr`/`--acr-coop` are rejected); on macOS it links directly with `clang -arch arm64 -Wl,-dead_strip` (staging the `.o`, executable, and `dsymutil` `<out>.dSYM` bundle inside a private `mkdtemp` directory before publishing under `-g`), while on Linux (or `.a` outputs) it writes a deterministic 8-byte aligned Apple/BSD `ar` archive with a `__.SYMDEF SORTED` table of contents (preserving all `__DWARF` sections under `-g`) alongside a `<out>.darwin-link.json` link plan (`"debug": true|false`).
+    - Under `aarch64-apple-darwin`, `alien-link` caches per-module import metadata plus the topologically
+      ordered whole-program `MH_SUBSECTIONS_VIA_SYMBOLS` ARM64 Mach-O `.o` object keyed by compiler snapshot
+      SHA-256, target, optimization/typecheck/LSE/fp-contract flags, `-g` / ordered `--debug-prefix-map`
+      flags (plus working directory and source paths when `-g` is active), and source hashes
+      (`--acr`/`--acr-coop` are rejected); on macOS it links directly with
+      `clang -arch arm64 -Wl,-dead_strip` (staging the `.o`, executable, and `dsymutil` `<out>.dSYM` bundle
+      inside a private `mkdtemp` directory before publishing under `-g`), while on Linux (or `.a` outputs)
+      it writes a deterministic 8-byte aligned Apple/BSD `ar` archive with a `__.SYMDEF SORTED` table of
+      contents (preserving all `__DWARF` sections under `-g`) alongside a `<out>.darwin-link.json` link plan
+      (`"debug": true|false`).
     - Under `aarch64-apple-ios` and `aarch64-apple-ios-sim`, `alien-link` caches per-module import metadata plus the whole-program `--lib` ARM64 Mach-O `.o` object (supporting `-g` and `--debug-prefix-map` with isolated cache keys and intact `__DWARF` + `LC_BUILD_VERSION`) and writes an 8-byte aligned Apple/BSD `__.SYMDEF SORTED` `.a` archive alongside `<out>.ios-link.json` (`"debug": true|false`).
     - Under `x86_64-pc-windows-msvc`, `alien-link` caches per-module import metadata plus the whole-program Win64 COFF `.obj` object (supporting `-g` and `--debug-prefix-map` with all eight discardable `.debug_*` sections intact) and writes a standard COFF `.lib` archive (with `/` linker member TOC) alongside `<out>.win64-link.json` (`"debug": true|false`, including `/debug:dwarf` in `link_cmd` under `-g`).
     - Under Linux ELF64 (`x86_64-linux`, `aarch64-linux`), `alien-link -g` / `--debug-prefix-map` caches whole-program DWARF ELF64 binaries (including `--acr` and `--acr-coop`) and keeps both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` synchronized whenever `--bss-size >= 180224` extends `.bss` (Apple Silicon and Win64 reject `--acr`/`--acr-coop` with or without `-g`).
     - Use a non-group-writable parent (e.g. mode `0700`) for CLI import bundles on macOS.
-  - **All-target `--mod-cache [dir]`:** Passing `--mod-cache [dir]` (or setting `ALIEN_MOD_CACHE=<dir>`) enables a private mode-`0700` content-addressed module frontend (per-module import metadata and parsed compiler input forms on `--out-obj` builds) and single-output build cache (verified on Linux ELF, Apple Silicon Mach-O `.o`, and Wasm32 targets). It keys entries on verified CLI and compiler SHA-256 digests, exact source byte hashes, and a deny-by-default allowlist of output-affecting flags (including `--opt` binary and `--opt-laws` content digests), with key-bound SHA-256 integrity checks, atomic staged writes, and bounded pruning.
+  - **All-target `--mod-cache [dir]`:** Passing `--mod-cache [dir]` (or setting `ALIEN_MOD_CACHE=<dir>`)
+    enables a private mode-`0700` content-addressed module frontend (per-module import metadata and parsed
+    compiler input forms on `--out-obj` builds) and single-output build cache (verified on Linux ELF, Apple
+    Silicon Mach-O `.o`, and Wasm32 targets). It keys entries on verified CLI and compiler SHA-256 digests,
+    exact source byte hashes, and a deny-by-default allowlist of output-affecting flags (including `--opt`
+    binary and `--opt-laws` content digests), with key-bound SHA-256 integrity checks, atomic staged writes,
+    and bounded pruning.
 - **Render & test scope:** `make render-src` uses a private stamp directory, `sh/rand-hex` uses the OS CSPRNG, the BSD env fallback preserves renderer vars without `env -0`, and [`sync-doc-links.aln`](../tools/scripts/sync-doc-links.aln) needs no GNU `sed`/`stat`.
 - **Native verification:**
   - `make test-darwin-full` runs a cold bootstrap, checks byte-for-byte Stage-2 == Stage-3 Mach-O parity, and runs `build/alien-test --only 0`, `make render-src`, and `build/alien-test`.
@@ -871,15 +1021,47 @@ cc -O2 host.c -L. -lcalc -Wl,-rpath,'$ORIGIN' -pthread -o host_shared
 
 Wasm direct calls pass typed scalar operands and native stack results for fixed multi-value functions with explicit returns (including IPA return-SROA clones), while closure thunks and tail forwarding keep the multi-value convention and `export-c` signatures stay unchanged.
 
-The emitter ([`src/be/wasm/xa_be_wasm_diet.aln`](../src/be/wasm/xa_be_wasm_diet.aln), [`src/be/wasm/xa_be_wasm_vec.aln`](../src/be/wasm/xa_be_wasm_vec.aln), [`src/be/wasm/xa_be_wasm_media_leaf.aln`](../src/be/wasm/xa_be_wasm_media_leaf.aln), [`src/be/wasm/xa_be_wasm_cfg.aln`](../src/be/wasm/xa_be_wasm_cfg.aln)) performs automatic AIR-level user shaking (disable with `--no-shake` for unshaken closure audits), deferred thunk slot pruning, flow-sensitive string-print and `str` specialization (rewriting all-string `print`/`print-err` calls to non-allocating helpers, string `str` calls to identity moves, and fixnum/guarded-fixnum `str` calls to `rt_b_number_to_string`, shrinking `hello.wasm` to `3,568 B` raw / `1,962 B` gzipped under `--wasm-compact --wasm-strip --wasm-no-eh`), compact zero-formatter `rt_err_vsz` and subtype-pruned `rt_err_i64_msg` error reporting, and single-pass pre-lowering closed-world runtime shaking (deriving BigInt and `f64` needs from shaken constructors and recursive quote scans, omitting unreferenced runtime/user functions, unused signatures, and dead `xa_exports_table` entries, and using a compact single-threaded interner/HAMT and lazy BSS CRC32C). Eligible quoted cons-cell DAGs (`>= 16` cons cells) pack into an 8-byte/cell hash-consed table (`xqp_all`) unpacked at startup into zero-file-byte GC-scanned static cells (`xa_qs_cells`) with zero nursery allocations, while eager quotes (large quoted vectors and deeply nested literals) size the startup shadow frame dynamically with no 256-slot cap. The emitter outputs a `name` custom section by default (omit with `--wasm-strip`) and accepts `-g` / `--debug-info` (including with `--wasm-compact`) to emit DWARF v4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`) with 32-bit `Code`-section-relative PCs, statement-level lines, and zero `Code`-section byte drift (see [docs/debug-info.md](debug-info.md)).
+The emitter ([`src/be/wasm/xa_be_wasm_diet.aln`](../src/be/wasm/xa_be_wasm_diet.aln),
+[`src/be/wasm/xa_be_wasm_vec.aln`](../src/be/wasm/xa_be_wasm_vec.aln),
+[`src/be/wasm/xa_be_wasm_media_leaf.aln`](../src/be/wasm/xa_be_wasm_media_leaf.aln),
+[`src/be/wasm/xa_be_wasm_cfg.aln`](../src/be/wasm/xa_be_wasm_cfg.aln)) performs automatic AIR-level user
+shaking (disable with `--no-shake` for unshaken closure audits), deferred thunk slot pruning, flow-sensitive
+string-print and `str` specialization (rewriting all-string `print`/`print-err` calls to non-allocating
+helpers, string `str` calls to identity moves, and fixnum/guarded-fixnum `str` calls to
+`rt_b_number_to_string`, shrinking `hello.wasm` to `3,568 B` raw / `1,962 B` gzipped under
+`--wasm-compact --wasm-strip --wasm-no-eh`), compact zero-formatter `rt_err_vsz` and subtype-pruned
+`rt_err_i64_msg` error reporting, and single-pass pre-lowering closed-world runtime shaking (deriving BigInt
+and `f64` needs from shaken constructors and recursive quote scans, omitting unreferenced runtime/user
+functions, unused signatures, and dead `xa_exports_table` entries, and using a compact single-threaded
+interner/HAMT and lazy BSS CRC32C). Eligible quoted cons-cell DAGs (`>= 16` cons cells) pack into an
+8-byte/cell hash-consed table (`xqp_all`) unpacked at startup into zero-file-byte GC-scanned static cells
+(`xa_qs_cells`) with zero nursery allocations, while eager quotes (large quoted vectors and deeply nested
+literals) size the startup shadow frame dynamically with no 256-slot cap. The emitter outputs a `name`
+custom section by default (omit with `--wasm-strip`) and accepts `-g` / `--debug-info` (including with
+`--wasm-compact`) to emit DWARF v4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`,
+`.debug_str`) with 32-bit `Code`-section-relative PCs, statement-level lines, and zero `Code`-section byte
+drift (see [docs/debug-info.md](debug-info.md)).
 
 ### WebAssembly Structured Control Flow & Loop Tightening
 
 The Wasm32 backend lowers reducible CFGs (`src/be/wasm/xa_be_wasm_cfg.aln`) directly to native structured WebAssembly control flow without a `$pc` local or `br_table` loop dispatcher:
 
 - **Loop-Contiguous RPO & Nested Loops:** Computes exact dominators and natural loop bodies, orders every natural loop contiguously in reverse post-order, and wraps arbitrarily nested single-header loops in native Wasm `loop` / `block` / `br` / `br_if` scopes. Single-predecessor 1-block acyclic diamonds inline directly into Wasm `if` / `end` with zero taken branches on the fallthrough path. Irreducible CFGs and catch-handler functions fail closed to the `$pc` `br_table` dispatcher.
-- **Loop Bounds-Check & Spill Tightening:** Forward-meet redundant bounds-check elimination (covering both fixed-offset `l.load`/`l.store` and indexed `l.loadx`/`l.storex` read-modify-write accesses) and pure intra-block same-base load-span coalescing preserve full recoverable `rt_wasm_oob_trap` memory safety while dropping duplicate checks, folding `0..4096` offsets directly into Wasm `i32` memargs, and cancelling redundant `i64.extend_i32_{s,u}` + `i32.wrap_i64` round-trips. Inside non-compact hot loops, linear-memory bounds checks inline biased checks using a hoisted `$lim8` local (refreshed after any memory-growing call), `rt_w1d_vec_writable` / `rt_w1d_in_nursery` probes inline directly against fixed thread-context slots, proven fixnums (`(fix)` / `l.fix.word`) skip GC shadow slots, and cold-block safepoints no longer evict hot loop pointers to shadow-stack memory.
-- [`tests/multi_target/p3_wasm_cfg_loop_test.aln`](../tests/multi_target/p3_wasm_cfg_loop_test.aln) and [`tests/multi_target/p4_wasm_quotes_dwarf_test.aln`](../tests/multi_target/p4_wasm_quotes_dwarf_test.aln) verify structured CFG emission (zero `br_table` on reducible loops and `bench_kernels.wasm`), irreducible CFG fallback, GC/OOB/arena/shared-vector safety across target flag combinations, closed-world formatter diet, 8B/cell static-quote DAGs, dynamic startup shadow slots, and `-g` DWARF v4 custom sections in Node, Bun, and `llvm-dwarfdump --verify`.
+- **Loop Bounds-Check & Spill Tightening:** Forward-meet redundant bounds-check elimination (covering both
+  fixed-offset `l.load`/`l.store` and indexed `l.loadx`/`l.storex` read-modify-write accesses) and pure
+  intra-block same-base load-span coalescing preserve full recoverable `rt_wasm_oob_trap` memory safety
+  while dropping duplicate checks, folding `0..4096` offsets directly into Wasm `i32` memargs, and
+  cancelling redundant `i64.extend_i32_{s,u}` + `i32.wrap_i64` round-trips. Inside non-compact hot loops,
+  linear-memory bounds checks inline biased checks using a hoisted `$lim8` local (refreshed after any
+  memory-growing call), `rt_w1d_vec_writable` / `rt_w1d_in_nursery` probes inline directly against fixed
+  thread-context slots, proven fixnums (`(fix)` / `l.fix.word`) skip GC shadow slots, and cold-block
+  safepoints no longer evict hot loop pointers to shadow-stack memory.
+- [`tests/multi_target/p3_wasm_cfg_loop_test.aln`](../tests/multi_target/p3_wasm_cfg_loop_test.aln) and
+  [`tests/multi_target/p4_wasm_quotes_dwarf_test.aln`](../tests/multi_target/p4_wasm_quotes_dwarf_test.aln)
+  verify structured CFG emission (zero `br_table` on reducible loops and `bench_kernels.wasm`), irreducible
+  CFG fallback, GC/OOB/arena/shared-vector safety across target flag combinations, closed-world formatter
+  diet, 8B/cell static-quote DAGs, dynamic startup shadow slots, and `-g` DWARF v4 custom sections in Node,
+  Bun, and `llvm-dwarfdump --verify`.
 
 ### WebAssembly Freestanding & Embedded Output Flags
 
@@ -905,12 +1087,77 @@ All eleven `--wasm-*` flags (along with `--freestanding` and `--gc-max-heap`) ar
   - Fails closed if `--lib` or `--wasm-no-eh` is omitted, if the module declares `extern-c` host imports (requiring `alien_wasm_reset()`), or if a non-WASI module writes to stdout/stderr (`print`/`write-stdout`, requiring `alien_out_ptr`/`alien_out_len`/`alien_out_reset`).
 - `--wasm-reloc`:
   - `wasm32-unknown-unknown --lib --wasm-embedded --out-obj <path.o>` only; emits a standard LLVM WebAssembly Object File Linking v2 relocatable `.o` directly linkable with C11 `.o` files via `wasm-ld`.
-  - Imports `env.__linear_memory` (and `env.__indirect_function_table` when needed), omits Memory/Export sections, emits a custom `linking` v2 section (`WASM_SYMBOL_TABLE` marking `export-c` functions `WASM_SYM_EXPORTED`, internal helpers `WASM_SYM_BINDING_LOCAL`, and `extern-c` imports `WASM_SYM_UNDEFINED`, plus 16-byte-aligned `WASM_SEGMENT_INFO` when static data is present), a custom `reloc.CODE` section with 5-byte padded LEB128 relocations (`R_WASM_FUNCTION_INDEX_LEB`, `R_WASM_MEMORY_ADDR_SLEB`, `R_WASM_TYPE_INDEX_LEB`, `R_WASM_TABLE_INDEX_SLEB`, `R_WASM_TABLE_NUMBER_LEB`), and a custom `reloc.DATA` section (`R_WASM_MEMORY_ADDR_I32`, `R_WASM_TABLE_INDEX_I32`) when static data contains pointer or table-slot cells.
-  - Supports strictly zero-global, zero-GC leaf modules with bidirectional C11 <-> Alien calls (`export-c` + `extern-c` with `i32`/`u32`/`i64`/`u64`/`f32`/`f64`/`c-ptr`/`void` returns, unboxed `f64`/`f32`; note `extern-c` `i64`/`u64` returns use 61-bit signed fixnums and trap on overflow) and shared linear-memory `c-ptr` FFI loads/stores; fails closed without `--lib`/`--wasm-embedded`, on `wasm32-wasi`, with `--wasm-import-memory`/`--wasm-minimal-abi`/`-g`, on stdout/stderr print I/O, on GC-allocating modules, or on unrelocated constant linear-memory addresses (the 4-bit provenance lattice models all single-operation integer/float constant annihilators and open-world `call_indirect` targets while preserving dynamic addresses with small non-negative bitmasks `< 4096`, whereas relational self-cancellation such as `x - x` and multi-step value-range collapse remain out of scope by design).
-- `--wasm-embedded`: Enables the six embedded flags above with `--wasm-min-pages 1`, targeting baseline Wasm runtimes that do not implement the exception-handling, SIMD128, or tail-call proposals. On proven zero-allocation, zero-GC, zero-memory pure-scalar `--lib` modules, the Wasm32 dead-runtime shaker drops the GC/symtab/BigInt/float stack, `__wasm_rt_init`, `rt_wasm_reset_state`, and 8 dead globals while preserving all 15 ABI-v1 runtime exports (`alien_abi_version() == 1`), inline 61-bit fixnum scalar marshaling, and a **1-page (`64 KiB` RAM)** MCU layout (`840-1,347 B` raw at `-Os` / `1,003-2,277 B` raw at `-O2`, `1` global, `--wasm-max-pages 1`, zero nursery growth on `alien_lib_init()`; add `--wasm-minimal-abi` at `-Os` for `282-789 B` full-kit / `166-366 B` per-kernel with `0` globals and `0` data segments).
+  - Imports `env.__linear_memory` (and `env.__indirect_function_table` when needed), omits Memory/Export
+    sections, emits a custom `linking` v2 section (`WASM_SYMBOL_TABLE` marking `export-c` functions
+    `WASM_SYM_EXPORTED`, internal helpers `WASM_SYM_BINDING_LOCAL`, and `extern-c` imports
+    `WASM_SYM_UNDEFINED`, plus 16-byte-aligned `WASM_SEGMENT_INFO` when static data is present), a custom
+    `reloc.CODE` section with 5-byte padded LEB128 relocations (`R_WASM_FUNCTION_INDEX_LEB`,
+    `R_WASM_MEMORY_ADDR_SLEB`, `R_WASM_TYPE_INDEX_LEB`, `R_WASM_TABLE_INDEX_SLEB`,
+    `R_WASM_TABLE_NUMBER_LEB`), and a custom `reloc.DATA` section (`R_WASM_MEMORY_ADDR_I32`,
+    `R_WASM_TABLE_INDEX_I32`) when static data contains pointer or table-slot cells.
+  - Supports strictly zero-global, zero-GC leaf modules with bidirectional C11 <-> Alien calls (`export-c` +
+    `extern-c` with `i32`/`u32`/`i64`/`u64`/`f32`/`f64`/`c-ptr`/`void` returns, unboxed `f64`/`f32`;
+    note `extern-c` `i64`/`u64` returns use 61-bit signed fixnums and trap on overflow) and shared
+    linear-memory `c-ptr` FFI loads/stores; fails closed without `--lib`/`--wasm-embedded`, on
+    `wasm32-wasi`, with `--wasm-import-memory`/`--wasm-minimal-abi`/`-g`, on stdout/stderr print I/O, on
+    GC-allocating modules, or on unrelocated constant linear-memory addresses (the 4-bit provenance lattice
+    models all single-operation integer/float constant annihilators and open-world `call_indirect` targets
+    while preserving dynamic addresses with small non-negative bitmasks `< 4096`, whereas relational
+    self-cancellation such as `x - x` and multi-step value-range collapse remain out of scope by design).
+- `--wasm-embedded`: Enables the six embedded flags above with `--wasm-min-pages 1`, targeting baseline Wasm
+  runtimes that do not implement the exception-handling, SIMD128, or tail-call proposals. On proven
+  zero-allocation, zero-GC, zero-memory pure-scalar `--lib` modules, the Wasm32 dead-runtime shaker drops
+  the GC/symtab/BigInt/float stack, `__wasm_rt_init`, `rt_wasm_reset_state`, and 8 dead globals while
+  preserving all 15 ABI-v1 runtime exports (`alien_abi_version() == 1`), inline 61-bit fixnum scalar
+  marshaling, and a **1-page (`64 KiB` RAM)** MCU layout (`840-1,347 B` raw at `-Os` / `1,003-2,277 B` raw
+  at `-O2`, `1` global, `--wasm-max-pages 1`, zero nursery growth on `alien_lib_init()`; add
+  `--wasm-minimal-abi` at `-Os` for `282-789 B` full-kit / `166-366 B` per-kernel with `0` globals and `0`
+  data segments).
   - Passing the exact unstripped 5-flag preset (`--wasm-min-pages 1 --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact`) activates the same embedded runtime profile (16 KiB default nursery, compact TC/stack, lazy FFI arena) while retaining the custom `name` section.
   - To keep standard stack or GC sizing with those flags, pass explicit `--wasm-stack-size <KiB>` or `--gc-size <bytes>` (or set `--wasm-min-pages 2`).
-- `--freestanding`: Opt-in zero-GC, zero-libc, `0`-undefined-symbol dead-GC shaking for native ELF64 and Mach-O64 `--lib --out-obj` (`x86-64-linux`, `x86-64-linux-android`, `aarch64-linux`, `aarch64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`). Proves fail-closed that all `export-c` roots and transitive callees are zero-GC and zero-TC (rejecting heap allocation, `c-str`/`c-bytes` FFI, `extern-c` imports, `xa-try`, IO, mutable globals, and non-trivial top-level init). Pure-scalar modules emit a single-load linearizable atomic `rt_lib_fs_guard` fast path plus freestanding lifecycle exports (`966 to 2,782 B` x86-64 `.text`, `916 to 2,164 B` AArch64 `.text`, `nm -u == 0`, directly linkable with `clang -nostdlib -static`). Modules exporting `c-ptr`, `u64`, full-64-bit `int`-typed `i64`, `f32`, `f64`, C struct-by-value `(c-struct [Name] (field type) ...)`, or stack-passed (`>6` GPR / `>8` FP) signatures (without non-zero `:on-error` lifecycle sentinels), or calling zero-GC `ffi-*` / FP16 / IEEE-754 bit-cast helpers emit zero-lifecycle directly callable leaf trampolines (with `--emit-header` omitting the absent lifecycle declarations and `alien_last_error()` notes and emitting deduplicated C11 `typedef struct` declarations), strict tag/range return checks (`ud2`/`brk #0` trap sinks), 16-byte `-O2` alignment, and mandatory post-codegen MIR audits (zero `%gs:`/syscall/TC/`x28` instructions). Freestanding exports accept `0..16` total parameters (`>6` SysV GPR, `>8` AAPCS64 GPR, `>8` FP on both targets, including internal and self-recursive callers via a zero-TC `fs-stack` Tier-2 ABI with `O(1)` self-recursion; mutual tailcall cycles involving a stack-arg function are rejected fail-closed identically across `-O1`/`-O2`/`-Os`). C struct-by-value parameters and returns (`(c-struct ["Name"] (field ty) ...)` with `i8`/`u8`/`bool`/`i16`/`u16`/`i32`/`u32`/`i64`/`u64`/`f32`/`f64`/`c-ptr` fields, exact C11 natural alignment and tail padding; Alien targets receive each struct param as a `c-ptr` and, for struct returns, a leading zeroed `out` `c-ptr`) implement exact SysV AMD64 eightbyte classification (`<=16B` GPR/XMM/mixed with atomic stack spill, `>16B` hidden `sret` in `rdi`/`rax` and stack params) and AAPCS64 HFA (`1..4` homogeneous `f32`/`f64` fields in `s0..s3`/`d0..d3`), `<=16B` GPR composite (`x0..x1`), and `>16B` `x8` `sret` + indirect pointer params. Freestanding IEEE-754 helpers lower `f64->bits` and `bits->f64` directly to unboxed `l.bitcast` (`movq`/`fmov`) preserving all 64-bit patterns (`-0.0`, subnormals, `+/-Inf`, sNaN/qNaN) with zero allocation, `f64->int` to exact range-checked `cvttsd2si`/`fcvtzs` (returning full 64-bit `i64` including `INT64_MIN` and trapping on NaN/`+/-Inf`/out-of-range), and x86-64 `f64-floor`/`f64-ceil`/`f64-trunc` to zero-TC SSE2-portable bit-exact `rt_fs_f64_round` (matching AArch64 hardware `frint{m,p,z}` bit for bit with `0` `UND`; `f64-fma` remains AArch64 hardware-only in freestanding). Supported freestanding FFI operations are `ffi-read-u8`, `ffi-read-u16`, `ffi-read-i32`, `ffi-read-u32`, `ffi-read-u32-be`, `ffi-read-i64-fx`, `ffi-read-i64`, `ffi-read-u64`, `ffi-read-u64-be`, `ffi-read-ptr`, `ffi-read-f32`, `ffi-read-f64`, `ffi-write-u8`, `ffi-write-u16`, `ffi-write-i32`, `ffi-write-u32-be`, `ffi-write-i64`, `ffi-write-u64`, `ffi-write-u64-be`, `ffi-write-ptr`, `ffi-write-f32`, `ffi-write-f64`, `ffi-ptr-null?`, `ffi-null-ptr`, `ffi-ptr-add`, `ffi-memcpy`, `ffi-memmove`, `ffi-memset`, `ffi-memeq`, `ffi-copy-at`, `ffi-find-byte`, `ffi-f64-dot-ptr`, `ffi-crc32`, and `ffi-crc32c`. Closed-world raw 64-bit `c-ptr`/`u64` unboxing runs unbounded `ffi-ptr-add` loops on full 64-bit / Android TBI `>= 2^60` pointers with zero scratch when the pointer flow has non-conflicting `c-ptr`/`u64` export signatures and only supported pointer/FFI operations; conflicting duplicate `export-c` signatures, boxed-tag predicates (`fixnump`), or passing a non-`c-ptr` value into a shared pointer helper keeps that helper's parameter boxed for all callers and falls back safely to boxed `val` using a 32-slot (1,024-byte) per-call stack scratch area that fails closed with a trap if more than 32 distinct `>= 2^60` boxed pointers are allocated in one call.
+- `--freestanding`: Opt-in zero-GC, zero-libc, `0`-undefined-symbol dead-GC shaking for native ELF64 and
+  Mach-O64 `--lib --out-obj` (`x86-64-linux`, `x86-64-linux-android`, `aarch64-linux`,
+  `aarch64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`).
+  Proves fail-closed that all `export-c` roots and transitive callees are zero-GC and zero-TC (rejecting
+  heap allocation, `c-str`/`c-bytes` FFI, `extern-c` imports, `xa-try`, IO, mutable globals, and non-trivial
+  top-level init). Pure-scalar modules emit a single-load linearizable atomic `rt_lib_fs_guard` fast path
+  plus freestanding lifecycle exports (`966 to 2,782 B` x86-64 `.text`, `916 to 2,164 B` AArch64 `.text`,
+  `nm -u == 0`, directly linkable with `clang -nostdlib -static`). Modules exporting `c-ptr`, `u64`,
+  full-64-bit `int`-typed `i64`, `f32`, `f64`, C struct-by-value `(c-struct [Name] (field type) ...)`, or
+  stack-passed (`>6` GPR / `>8` FP) signatures (without non-zero `:on-error` lifecycle sentinels), or
+  calling zero-GC `ffi-*` / FP16 / IEEE-754 bit-cast helpers emit zero-lifecycle directly callable leaf
+  trampolines (with `--emit-header` omitting the absent lifecycle declarations and `alien_last_error()`
+  notes and emitting deduplicated C11 `typedef struct` declarations), strict tag/range return checks
+  (`ud2`/`brk #0` trap sinks), 16-byte `-O2` alignment, and mandatory post-codegen MIR audits (zero
+  `%gs:`/syscall/TC/`x28` instructions). Freestanding exports accept `0..16` total parameters (`>6` SysV
+  GPR, `>8` AAPCS64 GPR, `>8` FP on both targets, including internal and self-recursive callers via a
+  zero-TC `fs-stack` Tier-2 ABI with `O(1)` self-recursion; mutual tailcall cycles involving a stack-arg
+  function are rejected fail-closed identically across `-O1`/`-O2`/`-Os`). C struct-by-value parameters and
+  returns (`(c-struct ["Name"] (field ty) ...)` with
+  `i8`/`u8`/`bool`/`i16`/`u16`/`i32`/`u32`/`i64`/`u64`/`f32`/`f64`/`c-ptr` fields, exact C11 natural
+  alignment and tail padding; Alien targets receive each struct param as a `c-ptr` and, for struct returns,
+  a leading zeroed `out` `c-ptr`) implement exact SysV AMD64 eightbyte classification (`<=16B` GPR/XMM/mixed
+  with atomic stack spill, `>16B` hidden `sret` in `rdi`/`rax` and stack params) and AAPCS64 HFA (`1..4`
+  homogeneous `f32`/`f64` fields in `s0..s3`/`d0..d3`), `<=16B` GPR composite (`x0..x1`), and `>16B` `x8`
+  `sret` + indirect pointer params. Freestanding IEEE-754 helpers lower `f64->bits` and `bits->f64` directly
+  to unboxed `l.bitcast` (`movq`/`fmov`) preserving all 64-bit patterns (`-0.0`, subnormals, `+/-Inf`,
+  sNaN/qNaN) with zero allocation, `f64->int` to exact range-checked `cvttsd2si`/`fcvtzs` (returning full
+  64-bit `i64` including `INT64_MIN` and trapping on NaN/`+/-Inf`/out-of-range), and x86-64
+  `f64-floor`/`f64-ceil`/`f64-trunc` to zero-TC SSE2-portable bit-exact `rt_fs_f64_round` (matching AArch64
+  hardware `frint{m,p,z}` bit for bit with `0` `UND`; `f64-fma` remains AArch64 hardware-only in
+  freestanding). Supported freestanding FFI operations are `ffi-read-u8`, `ffi-read-u16`, `ffi-read-i32`,
+  `ffi-read-u32`, `ffi-read-u32-be`, `ffi-read-i64-fx`, `ffi-read-i64`, `ffi-read-u64`, `ffi-read-u64-be`,
+  `ffi-read-ptr`, `ffi-read-f32`, `ffi-read-f64`, `ffi-write-u8`, `ffi-write-u16`, `ffi-write-i32`,
+  `ffi-write-u32-be`, `ffi-write-i64`, `ffi-write-u64`, `ffi-write-u64-be`, `ffi-write-ptr`,
+  `ffi-write-f32`, `ffi-write-f64`, `ffi-ptr-null?`, `ffi-null-ptr`, `ffi-ptr-add`, `ffi-memcpy`,
+  `ffi-memmove`, `ffi-memset`, `ffi-memeq`, `ffi-copy-at`, `ffi-find-byte`, `ffi-f64-dot-ptr`, `ffi-crc32`,
+  and `ffi-crc32c`. Closed-world raw 64-bit `c-ptr`/`u64` unboxing runs unbounded `ffi-ptr-add` loops on
+  full 64-bit / Android TBI `>= 2^60` pointers with zero scratch when the pointer flow has non-conflicting
+  `c-ptr`/`u64` export signatures and only supported pointer/FFI operations; conflicting duplicate
+  `export-c` signatures, boxed-tag predicates (`fixnump`), or passing a non-`c-ptr` value into a shared
+  pointer helper keeps that helper's parameter boxed for all callers and falls back safely to boxed `val`
+  using a 32-slot (1,024-byte) per-call stack scratch area that fails closed with a trap if more than 32
+  distinct `>= 2^60` boxed pointers are allocated in one call.
 - `--gc-max-heap <bytes>` / `ALIEN_MAX_HEAP=<bytes>`: Opt-in hard old-gen heap ceiling (`1..4294967296` bytes) for standalone native x86-64 and AArch64 ELF executables (not `--lib` shared libraries), baked in at compile time (`--gc-max-heap`) or overridden at runtime via `ALIEN_MAX_HEAP` (`ALIEN_MAX_HEAP=0` explicitly unlocks uncapped mode). Exceeding the cap raises a recoverable `Out of memory` error.
 
 ### WebAssembly Diagnostics, `xa-try`, and GC Telemetry Exports
@@ -921,7 +1168,16 @@ All eleven `--wasm-*` flags (along with `--freestanding` and `--gc-max-heap`) ar
   - Inside `with-arena`, in-arena nursery allocations count toward `bytes_alloc` and `bytes_live` (clamped at `0` only if `$hp` is outside nursery bounds); clean arena-exit rewinds free them without GC, so `bytes_peak` tracks GC-cycle peaks and live `alien_gc_stats` samples (not unsampled arena peaks).
 - **`<pfx>alien_last_error() -> i32`:** Returns a linear-memory pointer to the NUL-terminated UTF-8 diagnostic string (or `0` when clear). Fatal user `(error ...)` messages omit the trailing newline (e.g. `"LispError: x"`), built-in runtime traps retain theirs, and `print-err` routes separately from `alien_last_error()`.
 
-[`tests/multi_target/wasm32_embedded_test.aln`](../tests/multi_target/wasm32_embedded_test.aln) decodes emitted modules instruction by instruction and verifies every variant in Node and Bun; [`tests/multi_target/wasm_embedded_example_test.aln`](../tests/multi_target/wasm_embedded_example_test.aln), [`tests/multi_target/embedded_maturity_security_test.aln`](../tests/multi_target/embedded_maturity_security_test.aln), and [`tests/multi_target/freestanding_lib_and_air_opt_test.aln`](../tests/multi_target/freestanding_lib_and_air_opt_test.aln) verify the 4-module zero-drift embedded safety-critical kit ([`examples/wasm_embedded/`](../examples/wasm_embedded/README.md)), 1-page (`64 KiB`) Wasm32 execution, bare-metal `-nostdlib -static` freestanding x86-64 and AArch64 (`qemu-aarch64`) execution with `0` undefined symbols, hostile 64-bit boundary fuzzing, and hard heap-cap OOM enforcement.
+[`tests/multi_target/wasm32_embedded_test.aln`](../tests/multi_target/wasm32_embedded_test.aln) decodes
+emitted modules instruction by instruction and verifies every variant in Node and Bun;
+[`tests/multi_target/wasm_embedded_example_test.aln`](../tests/multi_target/wasm_embedded_example_test.aln),
+[`tests/multi_target/embedded_maturity_security_test.aln`](../tests/multi_target/embedded_maturity_security_test.aln),
+and
+[`tests/multi_target/freestanding_lib_and_air_opt_test.aln`](../tests/multi_target/freestanding_lib_and_air_opt_test.aln)
+verify the 4-module zero-drift embedded safety-critical kit
+([`examples/wasm_embedded/`](../examples/wasm_embedded/README.md)), 1-page (`64 KiB`) Wasm32 execution,
+bare-metal `-nostdlib -static` freestanding x86-64 and AArch64 (`qemu-aarch64`) execution with `0` undefined
+symbols, hostile 64-bit boundary fuzzing, and hard heap-cap OOM enforcement.
 
 ### Embedded Safety-Critical Reference Kit, Benchmarks & Zero-Drift Lean 4 Proofs (`make verify-interlock`)
 
@@ -930,11 +1186,48 @@ All eleven `--wasm-*` flags (along with `--freestanding` and `--gc-max-heap`) ar
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded/embedded-wasm-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded/embedded-wasm-light.svg"><img src="assets/bench/embedded/embedded-wasm-light.svg" alt="Alien Wasm32 Embedded 1-Page MCU and V8 Throughput vs Clang" width="390"></picture>
 </p>
 
-- **4-module single-source reference kit** ([`examples/wasm_embedded/`](../examples/wasm_embedded/README.md)): [`dsp_signal.aln`](../examples/wasm_embedded/dsp_signal.aln), `interlock_fsm.aln`, [`crc8_frame.aln`](../examples/wasm_embedded/crc8_frame.aln), and [`power_budget.aln`](../examples/wasm_embedded/power_budget.aln) compile cleanly to 1-page (`64 KiB` RAM) freestanding zero-GC Wasm32 (`--wasm-embedded --wasm-max-pages 1 --verify-ir`: `840-1,347 B` raw at `-Os` / `1,003-2,277 B` at `-O2` with full 15-export ABI v1; or `282-789 B` full-kit / `166-366 B` per-kernel with `-Os --wasm-minimal-abi`, `0` globals, `0` data, `0` imports, no EH tag) as well as zero-libc freestanding native x86-64 (`966 to 2,766 B` `.text`, `0` undefs) and AArch64 (`916 to 2,164 B` `.text`, `0` undefs) C-ABI `--lib --freestanding` objects.
+- **4-module single-source reference kit**
+  ([`examples/wasm_embedded/`](../examples/wasm_embedded/README.md)):
+  [`dsp_signal.aln`](../examples/wasm_embedded/dsp_signal.aln), `interlock_fsm.aln`,
+  [`crc8_frame.aln`](../examples/wasm_embedded/crc8_frame.aln), and
+  [`power_budget.aln`](../examples/wasm_embedded/power_budget.aln) compile cleanly to 1-page (`64 KiB` RAM)
+  freestanding zero-GC Wasm32 (`--wasm-embedded --wasm-max-pages 1 --verify-ir`: `840-1,347 B` raw at `-Os`
+  / `1,003-2,277 B` at `-O2` with full 15-export ABI v1; or `282-789 B` full-kit / `166-366 B` per-kernel
+  with `-Os --wasm-minimal-abi`, `0` globals, `0` data, `0` imports, no EH tag) as well as zero-libc
+  freestanding native x86-64 (`966 to 2,766 B` `.text`, `0` undefs) and AArch64 (`916 to 2,164 B` `.text`,
+  `0` undefs) C-ABI `--lib --freestanding` objects.
 - **Native & Wasm32 benchmarks** ([`bench/embedded/README.md`](../bench/embedded/README.md), [`bench/embedded/results.json`](../bench/embedded/results.json)):
   - **x86-64 `--lib --freestanding -O2` (`4/4 #1`, 7 rotated rounds):** Alien leads both `clang 23.1.3 -O3` and `rustc 1.99.1 no_std -O3` on all 4 kernels (`dsp_ring_fold` `1.08x`/`1.08x`, `interlock_step` `1.15x`/`1.16x`, `crc8_pack_verify` `1.14x`/`1.13x`, `power_duty_admit` `1.04x`/`1.36x`).
-  - **Wasm32 V8 (`Node.js v24.19.0`, 7 rotated rounds, `3/4 #1` + `1` measured 61-bit/ABI guard ceiling):** Both `-O2` and 1-page `--wasm-embedded` beat `clang 23.1.3 wasm32 -O3`/`-Oz` on `wasm_dsp_ring_fold` (`1.30x`/`1.53x`), `wasm_crc8_pack_verify` (`1.26x`/`1.32x`), and `wasm_interlock_step` (`-O2` `1.08x`/`1.09x`; 1-page `1.08x`/`1.10x`). On `wasm_power_duty_admit` (`-O2` `10.5 ms`, `0.97x` `-O3` `10.2 ms`, `0.96x` `-Oz` `10.1 ms`, `+0.33/+0.44 ns/pair`; 1-page `10.5 ms`, `+0.27/+0.38 ns/pair`), V8 TurboFan compiles Alien's pair to `47 + 50 = 97` x86-64 instructions (5x 61-bit fixnum range checks + `$g_leaf_err` ABI guard + cold trap blocks) vs Clang `-O3`'s `30 + 25 = 55` unchecked instructions. On matched 1-page MCU footprints (`-Os --wasm-embedded --wasm-minimal-abi --wasm-max-pages 1`, `0` globals, `0` data, 100% 61-bit overflow traps), Alien beats Clang `-O3` on 3/4 per-kernel and 3/4 full-kit modules and beats Clang `-Oz` on `interlock_fsm` (`310 B` / `228 B` gz9 vs `391 B` / `241 B` gz9; `dsp_signal` `166 B` vs `-O3` `273 B` / `-Oz` `134 B`, `power_budget` `225 B` vs `204 B`, `crc8_frame` `366 B` vs `-O3` `1,286 B` / `-Oz` `284 B`; full-kit `282-789 B` vs `-O3` `284-1,584 B` / `-Oz` `209-726 B`; ABI-v1 `-Os` `840-1,347 B`); remaining `-Oz` gap on `crc8_frame` and full-kit modules remains **Active WIP**.
-- **Zero-drift Lean 4 proofs across all 4 modules** (`make verify-interlock`): `build/alien-lean --import-prelude` extracts [`DspSignalExtracted.lean`](../bench/verify/interlock/DspSignalExtracted.lean) (`dsp-ema-step`, `dsp-clamp`), [`InterlockExtracted.lean`](../bench/verify/interlock/InterlockExtracted.lean) (`interlock-pack`, `interlock-step`, `interlock-is-safe`), [`Crc8FrameExtracted.lean`](../bench/verify/interlock/Crc8FrameExtracted.lean) (`crc8-byte`, `crc8-hdr24`, `frame-pack-hdr`, `frame-verify-hdr`, `replay-window-accept`), and [`PowerBudgetExtracted.lean`](../bench/verify/interlock/PowerBudgetExtracted.lean) (`power-clamp`, `power-ewma-step`, `power-duty-limit`, `power-budget-admit`) directly from the shipped `examples/wasm_embedded/*.aln` sources. [`bench/verify/interlock/EmbeddedKitProofs.lean`](../bench/verify/interlock/EmbeddedKitProofs.lean) + [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean) verify 24 public safety theorems (including universal 32-bit frame single-bit flip detection and in-window anti-replay iff soundness/completeness for 32-bit masks; `-DwarningAsError=true` on every module, audited via `bench/verify/run_verify.aln --verify-acr-file`, `0 sorry`, strict standard kernel axioms only) alongside a SHA-256 fail-closed ELF tamper check.
+  - **Wasm32 V8 (`Node.js v24.19.0`, 7 rotated rounds, `3/4 #1` + `1` measured 61-bit/ABI guard ceiling):**
+    Both `-O2` and 1-page `--wasm-embedded` beat `clang 23.1.3 wasm32 -O3`/`-Oz` on `wasm_dsp_ring_fold`
+    (`1.30x`/`1.53x`), `wasm_crc8_pack_verify` (`1.26x`/`1.32x`), and `wasm_interlock_step` (`-O2`
+    `1.08x`/`1.09x`; 1-page `1.08x`/`1.10x`). On `wasm_power_duty_admit` (`-O2` `10.5 ms`, `0.97x` `-O3`
+    `10.2 ms`, `0.96x` `-Oz` `10.1 ms`, `+0.33/+0.44 ns/pair`; 1-page `10.5 ms`, `+0.27/+0.38 ns/pair`), V8
+    TurboFan compiles Alien's pair to `47 + 50 = 97` x86-64 instructions (5x 61-bit fixnum range checks +
+    `$g_leaf_err` ABI guard + cold trap blocks) vs Clang `-O3`'s `30 + 25 = 55` unchecked instructions.
+    On matched 1-page MCU footprints (`-Os --wasm-embedded --wasm-minimal-abi --wasm-max-pages 1`, `0`
+    globals, `0` data, 100% 61-bit overflow traps), Alien beats Clang `-O3` on 3/4 per-kernel and 3/4
+    full-kit modules and beats Clang `-Oz` on `interlock_fsm` (`310 B` / `228 B` gz9 vs `391 B` / `241 B`
+    gz9; `dsp_signal` `166 B` vs `-O3` `273 B` / `-Oz` `134 B`, `power_budget` `225 B` vs `204 B`,
+    `crc8_frame` `366 B` vs `-O3` `1,286 B` / `-Oz` `284 B`; full-kit `282-789 B` vs `-O3` `284-1,584 B` /
+    `-Oz` `209-726 B`; ABI-v1 `-Os` `840-1,347 B`); remaining `-Oz` gap on `crc8_frame` and full-kit modules
+    remains **Active WIP**.
+- **Zero-drift Lean 4 proofs across all 4 modules** (`make verify-interlock`):
+  `build/alien-lean --import-prelude` extracts
+  [`DspSignalExtracted.lean`](../bench/verify/interlock/DspSignalExtracted.lean) (`dsp-ema-step`,
+  `dsp-clamp`), [`InterlockExtracted.lean`](../bench/verify/interlock/InterlockExtracted.lean)
+  (`interlock-pack`, `interlock-step`, `interlock-is-safe`),
+  [`Crc8FrameExtracted.lean`](../bench/verify/interlock/Crc8FrameExtracted.lean) (`crc8-byte`, `crc8-hdr24`,
+  `frame-pack-hdr`, `frame-verify-hdr`, `replay-window-accept`), and
+  [`PowerBudgetExtracted.lean`](../bench/verify/interlock/PowerBudgetExtracted.lean) (`power-clamp`,
+  `power-ewma-step`, `power-duty-limit`, `power-budget-admit`) directly from the shipped
+  `examples/wasm_embedded/*.aln` sources.
+  [`bench/verify/interlock/EmbeddedKitProofs.lean`](../bench/verify/interlock/EmbeddedKitProofs.lean) +
+  [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean) verify 24 public
+  safety theorems (including universal 32-bit frame single-bit flip detection and in-window anti-replay iff
+  soundness/completeness for 32-bit masks; `-DwarningAsError=true` on every module, audited via
+  `bench/verify/run_verify.aln --verify-acr-file`, `0 sorry`, strict standard kernel axioms only) alongside
+  a SHA-256 fail-closed ELF tamper check.
 
 ### WebAssembly SIMD128 Auto-Vectorization
 
@@ -946,7 +1239,12 @@ All eleven `--wasm-*` flags (along with `--freestanding` and `--gc-max-heap`) ar
 
 ### Direct Native ARM64 AOT Mobile & `wasm32-web` Interactive Demos
 
-- **Direct Native ARM64 AOT Mobile Mach-O / ELF64:** [`lib/touch/aot_arm64.aln`](../lib/touch/aot_arm64.aln) and [`examples/touch/touch_cli.aln`](../examples/touch/touch_cli.aln) (`build --target ios-arm64|ios-sim|android-arm64 --profile legacy|wave3|ui-v1 --direct-arm64`) emit standalone AArch64 Mach-O (`arm64-apple-ios17.0` `PLATFORM_IOS=2` and `arm64-apple-ios17.0-simulator` `PLATFORM_IOSSIMULATOR=7`) and ELF64 (`aarch64-linux-android29`) objects directly from AlienTouch apps without a C compiler.
+- **Direct Native ARM64 AOT Mobile Mach-O / ELF64:** [`lib/touch/aot_arm64.aln`](../lib/touch/aot_arm64.aln)
+  and [`examples/touch/touch_cli.aln`](../examples/touch/touch_cli.aln)
+  (`build --target ios-arm64|ios-sim|android-arm64 --profile legacy|wave3|ui-v1 --direct-arm64`) emit
+  standalone AArch64 Mach-O (`arm64-apple-ios17.0` `PLATFORM_IOS=2` and `arm64-apple-ios17.0-simulator`
+  `PLATFORM_IOSSIMULATOR=7`) and ELF64 (`aarch64-linux-android29`) objects directly from AlienTouch apps
+  without a C compiler.
 - **`wasm32-web` Interactive Demos:**
   - **AlienOS Microkernel Demo** ([`examples/alien_os/`](../examples/alien_os/README.md)): compiles the capability microkernel via `--target wasm32-web -O2 --out-obj` ([`examples/alien_os/build_os_wasm.aln`](../examples/alien_os/build_os_wasm.aln)) into a browser/Node demo ([`examples/alien_os/test_os_wasm.aln`](../examples/alien_os/test_os_wasm.aln)).
   - **AlienPic Cross-Platform UI & Web Playground** ([`examples/touch/alienpic.aln`](../examples/touch/alienpic.aln), [Alien-UI Design](designs/touch/alien-ui-design.md)): runs the single-source AlienPic app natively on iOS UIKit, Android Views, and in the browser via `wasm32-web` (`AMBP v1` DOM host).
