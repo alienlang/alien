@@ -67,6 +67,10 @@ final class TextMeasureCache {
 
     static {
         loadNative();
+        // Probe IMAGE_FIT on scratch state: require both valid (256) and apply-fit (128) before using this DSO.
+        if (styleOp(new long[NODE_WORDS], 18, 1, 1f, new long[2]) != 384) {
+            throw new UnsatisfiedLinkError("Incompatible SDK style plan");
+        }
     }
 
     @SuppressWarnings("restricted")
@@ -151,6 +155,11 @@ final class TextMeasureCache {
 
     static int bgClipPlan(long[] st, int dirty, int inFlags, long[] out) {
         return stateOp(3, st, dirty, inFlags, 0, 0, 0, 0, out);
+    }
+
+    static int styleOp(long[] st, int propId, int val, float density, long[] out) {
+        long tagged = 0x100000000L | Integer.toUnsignedLong(Float.floatToRawIntBits(density));
+        return stateOp(4, st, propId, val, tagged, 0, 0, 0, out);
     }
 
     static int propIntOp(long[] st, int propId, int val, int extra, long[] out) {

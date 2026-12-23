@@ -1606,19 +1606,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (rec == null) return;
         View v = rec.view;
         switch (propId) {
-            case AmProtocol.PROP_BG_RGBA:
-            case AmProtocol.PROP_RADIUS_Q4:
-            case AmProtocol.PROP_BORDER_W_Q4:
-            case AmProtocol.PROP_BORDER_RGBA: {
-                int extra = (propId == AmProtocol.PROP_RADIUS_Q4)
-                    ? Float.floatToRawIntBits((float) q4ToPx(value))
-                    : ((propId == AmProtocol.PROP_BORDER_W_Q4) ? q4ToPx(value) : 0);
-                long[] pOut = (propId == AmProtocol.PROP_BG_RGBA) ? this.propOut : null;
-                int act = TextMeasureCache.propIntOp(rec.state, propId, value, extra, pOut);
-                if ((act & 2) != 0) syncSystemBarsForTheme(pOut != null && pOut[1] != 0L);
-                if ((act & 1) != 0) markBackgroundDirty(id, rec);
-                break;
-            }
             case AmProtocol.PROP_FG_RGBA: {
                 rec.fgColorArgb = (int) TextMeasureCache.colorMathOp(0, value, 0);
                 rec.hasFgColor = true;
@@ -1664,49 +1651,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             }
-            case AmProtocol.PROP_Z_INDEX:
-                TextMeasureCache.propIntOp(rec.state, propId, value, 0, null);
-                if (v.getZ() != (float) value) v.setZ(value);
-                AndroidViewChromeStyle.updateZDirty(rec);
-                break;
             case AmProtocol.PROP_MAX_LINES:
                 AndroidViewTypes.applyTypo(v, 14, (int) TextMeasureCache.colorMathOp(8, value, 0), scaledDensity);
                 break;
             case AmProtocol.PROP_TEXT_ALIGN:
                 AndroidViewTypes.applyTypo(v, 15, (int) TextMeasureCache.colorMathOp(9, value, 0), scaledDensity);
                 break;
-            case AmProtocol.PROP_IMAGE_FIT: {
-                TextMeasureCache.propIntOp(rec.state, propId, value, 0, propOut);
-                if (v instanceof ImageView && !rec.isIcon) applyImageFit(rec, null);
-                break;
-            }
-            case AmProtocol.PROP_IMAGE_ASPECT_Q4:
-            case AmProtocol.PROP_REFRESHING:
-            case AmProtocol.PROP_NAV_TRANSITION:
-            case AmProtocol.PROP_A11Y_TRAITS:
-            case AmProtocol.PROP_SCALE_Q8:
-            case AmProtocol.PROP_TRANSLATE_X_Q4:
-            case AmProtocol.PROP_TRANSLATE_Y_Q4:
-            case AmProtocol.PROP_ROTATE_Q4:
-            case AmProtocol.PROP_ANIM_DURATION_MS:
-            case AmProtocol.PROP_ANIM_CURVE:
-            case AmProtocol.PROP_SHEET_DETENT: {
-                int act = TextMeasureCache.propIntOp(rec.state, propId, value, 0, null);
-                if ((act & 64) != 0) AndroidViewChromeStyle.updateRefreshSpinner(context, rec, q4ToPx(24 * 16));
-                if ((act & 8) != 0) AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
-                if ((act & 4) != 0) AndroidViewChromeStyle.applyCompositorTransform(rec, density);
-                break;
-            }
-            default:
-                applyPropIntControl(rec, propId, value);
-                break;
-        }
-    }
-
-    /** setPropInt's control, clip, scroll, and text field props (checked, enabled, input type, IME, focus). */
-    private void applyPropIntControl(NodeRecord rec, int propId, int value) {
-        View v = rec.view;
-        switch (propId) {
             case AmProtocol.PROP_CHECKED:
                 setCommittedToggle(rec, value != 0, true);
                 break;
@@ -1754,25 +1704,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             case AmProtocol.PROP_INPUT_TYPE:
-                if (v instanceof EditText) {
-                    EditText et = (EditText) v;
-                    TextMeasureCache.propIntOp(rec.state, propId, value, et.getInputType(), propOut);
-                    int it = (int) propOut[0];
-                    if (et.getInputType() != it) {
-                        int s0 = et.getSelectionStart();
-                        int s1 = et.getSelectionEnd();
-                        TextFieldState st = rec.textField;
-                        boolean prevSup = st != null && st.suppressCallback;
-                        if (st != null) st.suppressCallback = true;
-                        try {
-                            et.setInputType(it);
-                        } finally {
-                            if (st != null) st.suppressCallback = prevSup;
-                        }
-                        int n = et.getText().length();
-                        if (s0 >= 0 && s1 >= 0) et.setSelection(Math.min(s0, n), Math.min(s1, n));
-                    }
-                }
+                if (v instanceof EditText) applyInputType(rec, (EditText) v, value);
                 break;
             case AmProtocol.PROP_RETURN_KEY:
                 if (v instanceof EditText) {
@@ -1800,8 +1732,39 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             default:
-                break;
+                if (propId < 1 || propId > AmProtocol.PROP_SHEET_DETENT || propId == AmProtocol.PROP_FIELD_ID) return;
+                long[] out = propId == AmProtocol.PROP_BG_RGBA || propId == AmProtocol.PROP_IMAGE_FIT ? propOut : null;
+                int act = TextMeasureCache.styleOp(rec.state, propId, value, density, out);
+                if ((act & ~255) != 256) throw new UnsatisfiedLinkError("Invalid SDK style plan");
+                if ((act & 2) != 0) syncSystemBarsForTheme(propOut[1] != 0L);
+                if ((act & 1) != 0) markBackgroundDirty(id, rec);
+                if ((act & 16) != 0) {
+                    if (v.getZ() != (float) value) v.setZ(value);
+                    AndroidViewChromeStyle.updateZDirty(rec);
+                }
+                if ((act & 128) != 0 && v instanceof ImageView && !rec.isIcon) applyImageFit(rec, null);
+                if ((act & 64) != 0) AndroidViewChromeStyle.updateRefreshSpinner(context, rec, q4ToPx(24 * 16));
+                if ((act & 8) != 0) AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
+                if ((act & 4) != 0) AndroidViewChromeStyle.applyCompositorTransform(rec, density);
         }
+    }
+
+    private void applyInputType(NodeRecord rec, EditText et, int value) {
+        TextMeasureCache.propIntOp(rec.state, AmProtocol.PROP_INPUT_TYPE, value, et.getInputType(), propOut);
+        int it = (int) propOut[0];
+        if (et.getInputType() == it) return;
+        int s0 = et.getSelectionStart();
+        int s1 = et.getSelectionEnd();
+        TextFieldState st = rec.textField;
+        boolean prevSup = st != null && st.suppressCallback;
+        if (st != null) st.suppressCallback = true;
+        try {
+            et.setInputType(it);
+        } finally {
+            if (st != null) st.suppressCallback = prevSup;
+        }
+        int n = et.getText().length();
+        if (s0 >= 0 && s1 >= 0) et.setSelection(Math.min(s0, n), Math.min(s1, n));
     }
 
     /** Reapply PROP_IMAGE_FIT (1 CENTER_CROP, 2 FIT_XY, else FIT_CENTER), or `dflt` while no fit is set. */
