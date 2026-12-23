@@ -69,7 +69,7 @@ Every cold compile runs with `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MAC
   - Stdlib hot paths (`quick`, [`hot.aln`](hot.aln)): `hot_json`, `hot_hpack`, `hot_sha256`.
   - Copy kernel (`quick`, [`copy_kern.aln`](copy_kern.aln)): `copy_concat`.
   - Live AMDP v1 patch-to-delta latency (`quick`, [`amdp_guard.aln`](amdp_guard.aln)): `amdp_patch`.
-  - Domain and SciComp kernels (`full`): `dom_fft`, `dom_html5`, `dom_png`, `dom_jpeg` ([`domain.aln`](domain.aln)), plus `dom_scicomp` (80x80 2D Poisson Jacobi PCG + CSR SpMV in [`scicomp.aln`](scicomp.aln)).
+  - Domain, Browser, and SciComp kernels (`full`): `dom_fft`, `dom_html5`, `dom_png`, `dom_jpeg` ([`domain.aln`](domain.aln)), `dom_browser` (200-card 1280x720 RGBA alternating-frame swapchain paint kernel with per-iteration live pixel probe & dual full-frame 3,686,400-byte CRC32C oracle in [`browser_rt.aln`](browser_rt.aln)), plus `dom_scicomp` (80x80 2D Poisson Jacobi PCG + CSR SpMV in [`scicomp.aln`](scicomp.aln)).
   - Actor workloads (`full`, `--acr`, [`actors.aln`](actors.aln)): `acr_pingpong` and `acr_spawn` (`ALIEN_ACR_WORKERS=1`) plus `acr_ring_mw` (4 concurrent 16-actor rings x 200 laps under `ALIEN_ACR_WORKERS=4`).
   - Enforced startup latency (`quick`): `startup.hello` and `startup.eval`.
   - Leaf C-ABI overhead ([`leaf_call.aln`](leaf_call.aln) + [`leaf_call.c`](leaf_call.c)): `runtime.leaf_cabi.insns`, `.alien_insns`, `.cycles`, `.branches`, `.branch_misses`, `.ps_per_call`, `.add1_ps`, `.mix_ps`.
@@ -106,11 +106,11 @@ Every cold compile runs with `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MAC
 ## Files
 
 - [`budgets.json`](budgets.json): schema `alien-perf-guard/v3` budgets, tolerances, `abs_limit_bytes`, `workloads` SHA-256 map, `debts`, `raises`, `goals`, `sizes`, and per-host `profiles`.
-- [`tradeoff.json`](tradeoff.json): schema `alien-tradeoff-policy/v1` declarative Rational Non-Pareto Tradeoff policy (961-ID classification rules, profile hurdle/cap matrices, Debt-Bank thresholds, and `rival_roster`).
+- [`tradeoff.json`](tradeoff.json): schema `alien-tradeoff-policy/v1` declarative Rational Non-Pareto Tradeoff policy (966-ID classification rules, profile hurdle/cap matrices, Debt-Bank thresholds, and `rival_roster`).
 - [`../../tools/scripts/check_perf_guard.aln`](../../tools/scripts/check_perf_guard.aln): CLI entrypoint and orchestrator (`--quick`, `--full`, `--check-budget-diff`, `--compare`, `--score-tradeoff`).
-- [`../../lib/devtools/perf_guard_tradeoff.aln`](../../lib/devtools/perf_guard_tradeoff.aln): shared Pure-Alien policy loader/tamper-diff, exhaustive 961-ID classifier, and fail-closed trailer/rounding-interval validator (also imported by `tools/scripts/check_pre_push.aln`).
+- [`../../lib/devtools/perf_guard_tradeoff.aln`](../../lib/devtools/perf_guard_tradeoff.aln): shared Pure-Alien policy loader/tamper-diff, exhaustive 966-ID classifier, and fail-closed trailer/rounding-interval validator (also imported by `tools/scripts/check_pre_push.aln`).
 - [`../../tools/scripts/perf_guard/tradeoff_score.aln`](../../tools/scripts/perf_guard/tradeoff_score.aln): Layer 1-5 `--score-tradeoff` evaluator, catalog-semantics parity verifier, and canonical trailer/JSON serializer.
-- [`../../tools/scripts/perf_guard/tradeoff_selftest.aln`](../../tools/scripts/perf_guard/tradeoff_selftest.aln): Wave 2 self-tests covering 961-ID catalog parity, canonical Tier A + companion rows, waiver-only Gate 2 non-masking, `0->1` `.loc` transitions, monotonicity, and trailer gates.
+- [`../../tools/scripts/perf_guard/tradeoff_selftest.aln`](../../tools/scripts/perf_guard/tradeoff_selftest.aln): Wave 2 self-tests covering 966-ID catalog parity, canonical Tier A + companion rows, waiver-only Gate 2 non-masking, `0->1` `.loc` transitions, monotonicity, and trailer gates.
 - [`../../tools/scripts/perf_guard/catalog.aln`](../../tools/scripts/perf_guard/catalog.aln): declarative compile, cross-target, codec, pillar, runtime, RSS, Cachegrind, and dev-loop catalogs.
 - [`../../tools/scripts/perf_guard/formats.aln`](../../tools/scripts/perf_guard/formats.aln): pure-Alien ELF64, Mach-O64, COFF/PE64, Wasm32, AMBC, symbol-table leak, disassembly, and file-cap checks.
 - [`../../tools/scripts/perf_guard/measure.aln`](../../tools/scripts/perf_guard/measure.aln): 32-core dynamic per-CPU actor queue, 4-counter PMU and Cachegrind runners, and `env -i` isolation.
