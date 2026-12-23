@@ -964,9 +964,16 @@
     ((if (pairp op) (equal (car ir) op) (equal (car (car ir)) op)) t)
     (t (xa-os-s-ir-op-in-p (cdr ir) op))))
 
-;; Code generation facts of the Layer-0 tuning: a slice loop needing `len >= 0` is versioned (the bounds trap stays
-;; only in the slow copy), a guarded ctz is a bare tzcnt (189) while an unguarded one keeps bsf (78), the bitmap
-;; free is one read-modify-write (190) with SIB loads/stores (187/188), and `pte_check` returns eager 0/1 bits.
+;; True when function nm of rs lowers its ctz to a bare bsf (78): no cmov zero fix-up (76)
+;; and no BMI1 tzcnt (189), which x86-64 emits only inside BMI2 clones.
+(def xa-os-s-bare-bsf-p (rs nm)
+  (and (xa-os-s-ir-has-op-p rs nm 78) (not (xa-os-s-ir-has-op-p rs nm 76))
+       (not (xa-os-s-ir-has-op-p rs nm 189))))
+
+;; Code generation facts of the Layer-0 tuning: a slice loop needing `len >= 0` is versioned
+;; (the bounds trap stays only in the slow copy), a guarded ctz is a bare bsf while an
+;; unguarded one keeps bsf (78) with its zero fix-up, the bitmap free is one read-modify-write
+;; (190) with SIB loads/stores (187/188), and `pte_check` returns eager 0/1 bits.
 (def xa-os-s-check-p1c-codegen ()
   (let* ((rs (xa-air-rt-s-expand-mod (xa-os-s-p1c-src)))
          (fns (xa-air-mod-funcs (xa-os-s-lower-and-verify rs "x86-64")))
@@ -977,9 +984,8 @@
       ((not (and (fx= (xa-os-s-count-op scan "l.load") 2)
                  (fx= (xa-os-s-count-traps (xa-air-fn-blocks scan) 0 (xa-air-v-nblks (xa-air-fn-blocks scan)) 0) 1)))
        (error "Alien-S P1c: scan_words should be versioned with one guarded copy"))
-      ((not (and (xa-os-s-ir-has-op-p rs "ctz_guard" 189) (not (xa-os-s-ir-has-op-p rs "ctz_guard" 78))
-                 (xa-os-s-ir-has-op-p rs "ctz_notm1" 189)))
-       (error "Alien-S P1c: guarded ctz should lower to a bare tzcnt"))
+      ((not (and (xa-os-s-bare-bsf-p rs "ctz_guard") (xa-os-s-bare-bsf-p rs "ctz_notm1")))
+       (error "Alien-S P1c: guarded ctz should lower to a bare bsf"))
       ((not (and (xa-os-s-ir-has-op-p rs "ctz_plain" 78) (not (xa-os-s-ir-has-op-p rs "ctz_plain" 189))))
        (error "Alien-S P1c: unguarded ctz must keep the zero-safe bsf/cmov form"))
       ((not (and (xa-os-s-ir-has-op-p rs "rmw_and" 190) (xa-os-s-ir-has-op-p rs "rmw_shl" 190) (xa-os-s-ir-has-op-p krs "phys_free_frame" 190)
@@ -1688,7 +1694,8 @@
       (def fb ((x i64)) -> i64 (return (call-leaf fa x)))) "recursive call-leaf cycle")
   (xa-os-s-assert-reject "ro-to-mut"
     '((def mutf ((s (slice u8 mut))) -> i64 (return (len s)))
-      (def caller ((s (slice u8))) -> i64 (return (call-leaf mutf s)))) "requires a (slice u8 mut)")
+      (def caller ((s (slice u8))) -> i64 (return (call-leaf mutf s))))
+    "call-leaf requires a mutable slice")
   (xa-os-s-assert-reject "double-mut-same-var"
     '((def two ((a (slice u8 mut)) (b (slice u8))) -> i64 (return (+ (len a) (len b))))
       (def caller ((s (slice u8 mut))) -> i64 (return (call-leaf two s s)))) "same slice twice")
