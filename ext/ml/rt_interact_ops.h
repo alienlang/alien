@@ -3,6 +3,10 @@
 
 #include "rt_common.h"
 
+#ifndef ALIEN_ML_HAVE_C7B_LEAVES
+#error "ext/ml/rt_interact_ops.h requires -DALIEN_ML_HAVE_C7B_LEAVES + rt_c7b_interact_leaves.o"
+#endif
+
 #ifndef ALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES
 #error "ext/ml/rt_interact_ops.h requires freestanding Alien-S leaf object rt_w7_interact_leaves.o (-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES)"
 #endif
@@ -37,19 +41,9 @@ extern int64_t w7in_compute_dims(int64_t nb, int64_t nt_f, int64_t nd, int64_t i
 extern int64_t w7in_choose_threads(int64_t nb, int64_t out_dim, int64_t nd, int64_t pool_nt, int64_t max_nt);
 extern int64_t w7in_batch_range(int64_t nb, int64_t tid, int64_t nt, uint8_t *out_range, int64_t out_range_len);
 
-static inline bool rt_interact_compute_dims(int64_t B, int64_t T, int64_t D,
-                                            int64_t *out_P, int64_t *out_dim,
-                                            int64_t *out_dense_n, int64_t *out_sparse_n,
-                                            int64_t *out_fwd_n) {
-    int64_t dims[6] = {0};
-    if (!w7in_compute_dims(B, T, D, 0, (uint8_t *)dims, (int64_t)sizeof(dims))) return false;
-    *out_P = dims[0];
-    *out_dim = dims[1];
-    *out_dense_n = dims[2];
-    *out_sparse_n = dims[3];
-    *out_fwd_n = dims[4];
-    return true;
-}
+extern int64_t c7b_interact_validate_op(int64_t, int64_t, int64_t, int64_t, int64_t,
+                                       int64_t, int64_t, int64_t, const uint8_t *, int64_t);
+extern int64_t c7b_interact_format_err(int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);
 
 typedef struct {
     const float *dense;
@@ -561,25 +555,18 @@ static void rt_interact_dot_fwd_worker(void *vctx, int tid, int nthreads) {
 static int rt_interact_prep(RtState *st, const RtSlot *dout, const RtSlot *dense, const RtSlot *sparse,
                             int64_t B, int64_t T, int64_t D, bool is_bwd, int64_t dims[6],
                             uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    const char *op = is_bwd ? "INTERACT_DOT_BWD" : "INTERACT_DOT_FWD";
-    if (st->is_cuda || (dout && dout->is_cuda) || (dense && dense->is_cuda) || (sparse && sparse->is_cuda)) {
-        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU %s not supported on CUDA backend", op);
-        return -1;
-    }
-    if ((is_bwd && !dout) || !dense || !sparse) {
-        rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale %s handle", op);
-        return -1;
-    }
-    if ((is_bwd && dout->dtype != DT_F32) || dense->dtype != DT_F32 || sparse->dtype != DT_F32) {
-        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "%s requires f32 inputs", op);
-        return -1;
-    }
-    if (!w7in_compute_dims(B, T, D, is_bwd ? 1 : 0, (uint8_t *)dims, (int64_t)(6 * sizeof(int64_t)))) {
-        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "%s invalid or overflowing dims", op);
-        return -1;
-    }
-    if ((is_bwd && dout->numel < dims[4]) || dense->numel < dims[2] || sparse->numel < dims[3]) {
-        rt_op_errf(errcode, errbuf, errsz, "ERR_RANGE", "%s input tensor too small", op);
+    bool cuda = st->is_cuda || (dout && dout->is_cuda) || (dense && dense->is_cuda) || (sparse && sparse->is_cuda);
+    bool present = dense && sparse && (!is_bwd || dout);
+    bool f32 = present && dense->dtype == DT_F32 && sparse->dtype == DT_F32 && (!is_bwd || dout->dtype == DT_F32);
+    int64_t bytes = 6 * sizeof(*dims);
+    int64_t valid = w7in_compute_dims(B, T, D, is_bwd, (uint8_t *)dims, bytes);
+    int64_t error = c7b_interact_validate_op(is_bwd, cuda, present, f32, valid, dense ? dense->numel : 0,
+                                             sparse ? sparse->numel : 0, dout ? dout->numel : 0,
+                                             (const uint8_t *)dims, bytes);
+    if (error) {
+        uint8_t code[24] = "ERR_INVALID_ARG", msg[64] = "INTERACT_DOT validation failed";
+        c7b_interact_format_err(is_bwd, error, code, sizeof(code), msg, sizeof(msg));
+        rt_op_err(errcode, errbuf, errsz, (const char *)code, (const char *)msg);
         return -1;
     }
     int slot = rt_alloc_slot_ex(st, DT_F32, is_bwd ? dims[5] : dims[4], false, out_h, errbuf, errsz);

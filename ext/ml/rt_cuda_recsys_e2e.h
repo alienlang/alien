@@ -379,8 +379,8 @@ static bool rs_capture(RsApi *a, RsRank *r, const RsConfig *c, const RsPlan *p) 
 
 static bool rs_engine_open(RsEngine *e, const RsConfig *c) {
     RsApi *a = &e->api;
-    if (!rs_api_cuda(a, c->graph) || !rs_api_lt(a)) return false;
-    if (c->gpu_count > 1 && c->train && !rs_api_nccl(a)) return false;
+    if (!rs_api_open(a, c->graph, c->train, c->gpu_count))
+        return false;
     e->fp8 = c->fp8;
     for (uint32_t i = 0; i < c->gpu_count; ++i) {
         if (!rs_rank_prepare(a, &e->rank[i], c, &e->plan, i)) return false;

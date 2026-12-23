@@ -1,7 +1,12 @@
 #ifndef ALIEN_RT_RECSYS_E2E_CUDA_H
 #define ALIEN_RT_RECSYS_E2E_CUDA_H
 
+#ifndef ALIEN_ML_HAVE_C7B_LEAVES
+#error "ext/ml/rt_recsys_e2e_cuda.h requires -DALIEN_ML_HAVE_C7B_LEAVES + rt_c7b_recsys_e2e_leaves.o"
+#endif
+
 #include <dlfcn.h>
+#include <stddef.h>
 #include "rt_device_abi.h"
 
 /* The driver, Lt and NCCL are optional runtime dependencies, not link inputs. */
@@ -11,74 +16,86 @@ typedef struct RsLtLayout *RsLayout;
 typedef struct RsLtPref *RsPref;
 typedef struct { uint64_t words[8]; } RsAlgo;
 typedef struct { RsAlgo algo; size_t workspace; int state; float waves; int reserved[4]; } RsHeuristic;
-_Static_assert(sizeof(RsHeuristic) == 96, "cuBLASLt heuristic ABI");
 
+_Static_assert(sizeof(size_t) == 8u && sizeof(int) == 4u && sizeof(int64_t) == 8u &&
+               sizeof(RsAlgo) == 64u && sizeof(RsHeuristic) == 96u &&
+               offsetof(RsHeuristic, workspace) == 64u && offsetof(RsHeuristic, state) == 72u &&
+               CUBLAS_OP_N == 0 && CUBLAS_OP_T == 1, "cuBLASLt heuristic ABI");
+
+extern int64_t c7b_rs_api_load_plan(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t c7b_rs_gemm_layout_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t c7b_rs_gemm_select_heuristic(const uint8_t *, int64_t, int64_t, int64_t);
+
+/* One registry for the typed fields and dlsym targets, in load-plan order. */
+#define RS_API(X) \
+    X(init, cuInit, unsigned) \
+    X(device, cuDeviceGet, CUdevice *, int) \
+    X(attribute, cuDeviceGetAttribute, int *, int, CUdevice) \
+    X(retain, cuDevicePrimaryCtxRetain, CUcontext *, CUdevice) \
+    X(release, cuDevicePrimaryCtxRelease_v2, CUdevice) \
+    X(current, cuCtxSetCurrent, CUcontext) \
+    X(sync_ctx, cuCtxSynchronize, void) \
+    X(stream_create, cuStreamCreate, CUstream *, unsigned) \
+    X(stream_destroy, cuStreamDestroy_v2, CUstream) \
+    X(sync, cuStreamSynchronize, CUstream) \
+    X(event_create, cuEventCreate, CUevent *, unsigned) \
+    X(event_destroy, cuEventDestroy_v2, CUevent) \
+    X(record, cuEventRecord, CUevent, CUstream) \
+    X(wait, cuStreamWaitEvent, CUstream, CUevent, unsigned) \
+    X(alloc, cuMemAlloc_v2, CUdeviceptr *, size_t) \
+    X(free_dev, cuMemFree_v2, CUdeviceptr) \
+    X(alloc_host, cuMemHostAlloc, void **, size_t, unsigned) \
+    X(free_host, cuMemFreeHost, void *) \
+    X(memset32, cuMemsetD32Async, CUdeviceptr, unsigned, size_t, CUstream) \
+    X(upload, cuMemcpyHtoD_v2, CUdeviceptr, const void *, size_t) \
+    X(download, cuMemcpyDtoH_v2, void *, CUdeviceptr, size_t) \
+    X(h2d, cuMemcpyHtoDAsync_v2, CUdeviceptr, const void *, size_t, CUstream) \
+    X(d2h, cuMemcpyDtoHAsync_v2, void *, CUdeviceptr, size_t, CUstream) \
+    X(module, cuModuleLoadDataEx, CUmodule *, const void *, unsigned, CUjit_option *, void **) \
+    X(unload, cuModuleUnload, CUmodule) \
+    X(function, cuModuleGetFunction, CUfunction *, CUmodule, const char *) \
+    X(launch, cuLaunchKernel, CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, \
+      unsigned, CUstream, void **, void **) \
+    X(capture, cuStreamBeginCapture_v2, CUstream, CUstreamCaptureMode) \
+    X(end_capture, cuStreamEndCapture, CUstream, CUgraph *) \
+    X(graph_destroy, cuGraphDestroy, CUgraph) \
+    X(instantiate, cuGraphInstantiateWithFlags, CUgraphExec *, CUgraph, unsigned long long) \
+    X(exec_destroy, cuGraphExecDestroy, CUgraphExec) \
+    X(replay, cuGraphLaunch, CUgraphExec, CUstream) \
+    X(lt_create, cublasLtCreate, RsLt *) \
+    X(lt_destroy, cublasLtDestroy, RsLt) \
+    X(op_create, cublasLtMatmulDescCreate, RsOp *, cublasComputeType_t, cudaDataType_t) \
+    X(op_destroy, cublasLtMatmulDescDestroy, RsOp) \
+    X(op_set, cublasLtMatmulDescSetAttribute, RsOp, int, const void *, size_t) \
+    X(layout, cublasLtMatrixLayoutCreate, RsLayout *, cudaDataType_t, uint64_t, uint64_t, int64_t) \
+    X(layout_destroy, cublasLtMatrixLayoutDestroy, RsLayout) \
+    X(pref_create, cublasLtMatmulPreferenceCreate, RsPref *) \
+    X(pref_destroy, cublasLtMatmulPreferenceDestroy, RsPref) \
+    X(pref_set, cublasLtMatmulPreferenceSetAttribute, RsPref, int, const void *, size_t) \
+    X(heuristic, cublasLtMatmulAlgoGetHeuristic, RsLt, RsOp, RsLayout, RsLayout, RsLayout, RsLayout, \
+      RsPref, int, RsHeuristic *, int *) \
+    X(matmul, cublasLtMatmul, RsLt, RsOp, const void *, const void *, RsLayout, const void *, RsLayout, \
+      const void *, const void *, RsLayout, void *, RsLayout, const RsAlgo *, void *, size_t, CUstream) \
+    X(init_all, ncclCommInitAll, ncclComm_t *, int, const int *) \
+    X(comm_destroy, ncclCommDestroy, ncclComm_t) \
+    X(comm_abort, ncclCommAbort, ncclComm_t) \
+    X(group_start, ncclGroupStart, void) \
+    X(group_end, ncclGroupEnd, void) \
+    X(all_reduce, ncclAllReduce, const void *, void *, size_t, ncclDataType_t, ncclRedOp_t, ncclComm_t, CUstream)
+
+_Static_assert(_Generic((CUresult)0, int: 1, default: 0) && _Generic((cublasStatus_t)0, int: 1, default: 0) &&
+               _Generic((ncclResult_t)0, int: 1, default: 0), "driver status ABI");
+#define RS_FIELD(field, symbol, ...) int (*field)(__VA_ARGS__);
 typedef struct {
     void *cuda, *lt, *nccl;
-    CUresult (*init)(unsigned);
-    CUresult (*device)(CUdevice *, int);
-    CUresult (*attribute)(int *, int, CUdevice);
-    CUresult (*retain)(CUcontext *, CUdevice);
-    CUresult (*release)(CUdevice);
-    CUresult (*current)(CUcontext);
-    CUresult (*sync_ctx)(void);
-    CUresult (*stream_create)(CUstream *, unsigned);
-    CUresult (*stream_destroy)(CUstream);
-    CUresult (*sync)(CUstream);
-    CUresult (*event_create)(CUevent *, unsigned);
-    CUresult (*event_destroy)(CUevent);
-    CUresult (*record)(CUevent, CUstream);
-    CUresult (*wait)(CUstream, CUevent, unsigned);
-    CUresult (*alloc)(CUdeviceptr *, size_t);
-    CUresult (*free_dev)(CUdeviceptr);
-    CUresult (*alloc_host)(void **, size_t, unsigned);
-    CUresult (*free_host)(void *);
-    CUresult (*memset32)(CUdeviceptr, unsigned, size_t, CUstream);
-    CUresult (*upload)(CUdeviceptr, const void *, size_t);
-    CUresult (*download)(void *, CUdeviceptr, size_t);
-    CUresult (*h2d)(CUdeviceptr, const void *, size_t, CUstream);
-    CUresult (*d2h)(void *, CUdeviceptr, size_t, CUstream);
-    CUresult (*module)(CUmodule *, const void *, unsigned, CUjit_option *, void **);
-    CUresult (*unload)(CUmodule);
-    CUresult (*function)(CUfunction *, CUmodule, const char *);
-    CUresult (*launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
-                       unsigned, CUstream, void **, void **);
-    CUresult (*capture)(CUstream, CUstreamCaptureMode);
-    CUresult (*end_capture)(CUstream, CUgraph *);
-    CUresult (*graph_destroy)(CUgraph);
-    CUresult (*instantiate)(CUgraphExec *, CUgraph, unsigned long long);
-    CUresult (*exec_destroy)(CUgraphExec);
-    CUresult (*replay)(CUgraphExec, CUstream);
-    cublasStatus_t (*lt_create)(RsLt *);
-    cublasStatus_t (*lt_destroy)(RsLt);
-    cublasStatus_t (*op_create)(RsOp *, cublasComputeType_t, cudaDataType_t);
-    cublasStatus_t (*op_destroy)(RsOp);
-    cublasStatus_t (*op_set)(RsOp, int, const void *, size_t);
-    cublasStatus_t (*layout)(RsLayout *, cudaDataType_t, uint64_t, uint64_t, int64_t);
-    cublasStatus_t (*layout_destroy)(RsLayout);
-    cublasStatus_t (*pref_create)(RsPref *);
-    cublasStatus_t (*pref_destroy)(RsPref);
-    cublasStatus_t (*pref_set)(RsPref, int, const void *, size_t);
-    cublasStatus_t (*heuristic)(RsLt, RsOp, RsLayout, RsLayout, RsLayout, RsLayout, RsPref, int, RsHeuristic *, int *);
-    cublasStatus_t (*matmul)(RsLt, RsOp, const void *, const void *, RsLayout, const void *, RsLayout,
-                            const void *, const void *, RsLayout, void *, RsLayout, const RsAlgo *,
-                            void *, size_t, CUstream);
-    ncclResult_t (*init_all)(ncclComm_t *, int, const int *);
-    ncclResult_t (*comm_destroy)(ncclComm_t);
-    ncclResult_t (*comm_abort)(ncclComm_t);
-    ncclResult_t (*group_start)(void);
-    ncclResult_t (*group_end)(void);
-    ncclResult_t (*all_reduce)(const void *, void *, size_t, ncclDataType_t, ncclRedOp_t, ncclComm_t, CUstream);
+    RS_API(RS_FIELD)
 } RsApi;
+#undef RS_FIELD
 
 static bool rs_status(const char *call, int result) {
     if (!result) return true;
     fprintf(stderr, "%s failed (status %d)\n", call, result);
     return false;
-}
-
-static void *rs_library(const char *name) {
-    return dlopen(name, RTLD_NOW | RTLD_LOCAL);
 }
 
 static void rs_api_close(RsApi *a) {
@@ -88,85 +105,51 @@ static void rs_api_close(RsApi *a) {
 }
 
 #define RS_CALL(call) do { if (!rs_status(#call, (call))) return false; } while (0)
-#define RS_LOAD(lib, field, name) do { \
-    void *symbol = dlsym(a->lib, name); \
-    if (!symbol) { fprintf(stderr, "missing symbol: %s\n", name); return false; } \
-    _Static_assert(sizeof(symbol) == sizeof(a->field), "dynamic symbol ABI"); \
-    memcpy(&a->field, &symbol, sizeof(symbol)); \
-} while (0)
 
-static bool rs_api_cuda(RsApi *a, bool graph) {
-    a->cuda = rs_library("libcuda.so.1");
-    if (!a->cuda) { fprintf(stderr, "cannot load libcuda.so.1: %s\n", dlerror()); return false; }
-    RS_LOAD(cuda, init, "cuInit");
-    RS_LOAD(cuda, device, "cuDeviceGet");
-    RS_LOAD(cuda, attribute, "cuDeviceGetAttribute");
-    RS_LOAD(cuda, retain, "cuDevicePrimaryCtxRetain");
-    RS_LOAD(cuda, release, "cuDevicePrimaryCtxRelease_v2");
-    RS_LOAD(cuda, current, "cuCtxSetCurrent");
-    RS_LOAD(cuda, sync_ctx, "cuCtxSynchronize");
-    RS_LOAD(cuda, stream_create, "cuStreamCreate");
-    RS_LOAD(cuda, stream_destroy, "cuStreamDestroy_v2");
-    RS_LOAD(cuda, sync, "cuStreamSynchronize");
-    RS_LOAD(cuda, event_create, "cuEventCreate");
-    RS_LOAD(cuda, event_destroy, "cuEventDestroy_v2");
-    RS_LOAD(cuda, record, "cuEventRecord");
-    RS_LOAD(cuda, wait, "cuStreamWaitEvent");
-    RS_LOAD(cuda, alloc, "cuMemAlloc_v2");
-    RS_LOAD(cuda, free_dev, "cuMemFree_v2");
-    RS_LOAD(cuda, alloc_host, "cuMemHostAlloc");
-    RS_LOAD(cuda, free_host, "cuMemFreeHost");
-    RS_LOAD(cuda, memset32, "cuMemsetD32Async");
-    RS_LOAD(cuda, upload, "cuMemcpyHtoD_v2");
-    RS_LOAD(cuda, download, "cuMemcpyDtoH_v2");
-    RS_LOAD(cuda, h2d, "cuMemcpyHtoDAsync_v2");
-    RS_LOAD(cuda, d2h, "cuMemcpyDtoHAsync_v2");
-    RS_LOAD(cuda, module, "cuModuleLoadDataEx");
-    RS_LOAD(cuda, unload, "cuModuleUnload");
-    RS_LOAD(cuda, function, "cuModuleGetFunction");
-    RS_LOAD(cuda, launch, "cuLaunchKernel");
-    if (graph) {
-        RS_LOAD(cuda, capture, "cuStreamBeginCapture_v2");
-        RS_LOAD(cuda, end_capture, "cuStreamEndCapture");
-        RS_LOAD(cuda, graph_destroy, "cuGraphDestroy");
-        RS_LOAD(cuda, instantiate, "cuGraphInstantiateWithFlags");
-        RS_LOAD(cuda, exec_destroy, "cuGraphExecDestroy");
-        RS_LOAD(cuda, replay, "cuGraphLaunch");
+static bool rs_api_open(RsApi *a, bool graph, bool train, uint32_t gpus) {
+    static const char *const libs[] = {
+        "libcuda.so.1", "libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so", "libnccl.so.2"
+    };
+    void **slots[] = {&a->cuda, &a->lt, &a->nccl};
+#define RS_BIND(field, symbol, ...) {offsetof(RsApi, field), #symbol},
+    static const struct {
+        size_t offset;
+        const char *name;
+    } bindings[] = {RS_API(RS_BIND)};
+#undef RS_BIND
+#define RS_CHECK(field, symbol, ...) _Static_assert(sizeof(a->field) == sizeof(void *), #symbol);
+    RS_API(RS_CHECK)
+#undef RS_CHECK
+#undef RS_API
+    enum { n = sizeof(bindings) / sizeof(*bindings) };
+    _Static_assert(n == 51, "RecSys load plan ABI");
+    for (int kind = 0; kind < 3; ++kind) {
+        int64_t p[4];
+        int64_t count = c7b_rs_api_load_plan(kind, graph, train, gpus, n, (uint8_t *)p, sizeof(p));
+        if (count < 0)
+            return false;
+        if (!count)
+            continue;
+        void **lib = slots[kind];
+        for (int64_t i = 0; i < p[3] && !*lib; ++i)
+            *lib = dlopen(libs[p[2] + i], RTLD_NOW | RTLD_LOCAL);
+        if (!*lib) {
+            fprintf(stderr, "cannot load %s: %s\n", kind == 1 ? "cuBLASLt" : libs[p[2]], dlerror());
+            return false;
+        }
+        for (int64_t i = p[0]; i < p[0] + count; ++i) {
+            void *symbol = dlsym(*lib, bindings[i].name);
+            if (!symbol) {
+                fprintf(stderr, "missing symbol: %s\n", bindings[i].name);
+                return false;
+            }
+            memcpy((uint8_t *)a + bindings[i].offset, &symbol, sizeof(symbol));
+        }
+        if (!kind && !rs_status("cuInit", a->init(0)))
+            return false;
     }
-    return rs_status("cuInit", a->init(0));
-}
-
-static bool rs_api_lt(RsApi *a) {
-    const char *const names[] = {"libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"};
-    for (size_t i = 0; i < sizeof(names) / sizeof(*names) && !a->lt; ++i) a->lt = rs_library(names[i]);
-    if (!a->lt) { fprintf(stderr, "cannot load cuBLASLt: %s\n", dlerror()); return false; }
-    RS_LOAD(lt, lt_create, "cublasLtCreate");
-    RS_LOAD(lt, lt_destroy, "cublasLtDestroy");
-    RS_LOAD(lt, op_create, "cublasLtMatmulDescCreate");
-    RS_LOAD(lt, op_destroy, "cublasLtMatmulDescDestroy");
-    RS_LOAD(lt, op_set, "cublasLtMatmulDescSetAttribute");
-    RS_LOAD(lt, layout, "cublasLtMatrixLayoutCreate");
-    RS_LOAD(lt, layout_destroy, "cublasLtMatrixLayoutDestroy");
-    RS_LOAD(lt, pref_create, "cublasLtMatmulPreferenceCreate");
-    RS_LOAD(lt, pref_destroy, "cublasLtMatmulPreferenceDestroy");
-    RS_LOAD(lt, pref_set, "cublasLtMatmulPreferenceSetAttribute");
-    RS_LOAD(lt, heuristic, "cublasLtMatmulAlgoGetHeuristic");
-    RS_LOAD(lt, matmul, "cublasLtMatmul");
     return true;
 }
-
-static bool rs_api_nccl(RsApi *a) {
-    a->nccl = rs_library("libnccl.so.2");
-    if (!a->nccl) { fprintf(stderr, "cannot load libnccl.so.2: %s\n", dlerror()); return false; }
-    RS_LOAD(nccl, init_all, "ncclCommInitAll");
-    RS_LOAD(nccl, comm_destroy, "ncclCommDestroy");
-    RS_LOAD(nccl, comm_abort, "ncclCommAbort");
-    RS_LOAD(nccl, group_start, "ncclGroupStart");
-    RS_LOAD(nccl, group_end, "ncclGroupEnd");
-    RS_LOAD(nccl, all_reduce, "ncclAllReduce");
-    return true;
-}
-#undef RS_LOAD
 
 #define RS_WORKSPACE (4u * 1024 * 1024)
 typedef struct { RsOp op; RsLayout a, b, c; RsAlgo algo; size_t workspace; } RsGemm;
@@ -183,23 +166,26 @@ static void rs_gemm_close(RsApi *a, RsGemm *g) {
  * The first eligible heuristic owns at most the reserved workspace. */
 static bool rs_gemm_prepare(RsApi *a, RsLt lt, RsPref pref, RsGemm *g, uint32_t m, uint32_t n,
                             uint32_t k, bool ta, bool tb, cudaDataType_t dtype) {
-    uint64_t ar = ta ? k : m, br = tb ? n : k;
-    cublasOperation_t at = ta ? CUBLAS_OP_T : CUBLAS_OP_N, bt = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+    uint64_t pl[8];
+    if (!c7b_rs_gemm_layout_plan(m, n, k, (ta ? 1 : 0) | (tb ? 2 : 0), (uint8_t *)pl, (int64_t)sizeof(pl)))
+        return false;
+    cublasOperation_t at = (cublasOperation_t)pl[0], bt = (cublasOperation_t)pl[1];
     if (a->op_create(&g->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) ||
         a->op_set(g->op, 3, &at, sizeof(at)) || a->op_set(g->op, 4, &bt, sizeof(bt)) ||
-        a->layout(&g->a, dtype, ar, ta ? m : k, (int64_t)ar) ||
-        a->layout(&g->b, dtype, br, tb ? k : n, (int64_t)br) ||
-        a->layout(&g->c, CUDA_R_32F, m, n, m)) return false;
+        a->layout(&g->a, dtype, pl[2], pl[3], (int64_t)pl[2]) ||
+        a->layout(&g->b, dtype, pl[4], pl[5], (int64_t)pl[4]) ||
+        a->layout(&g->c, CUDA_R_32F, pl[6], pl[7], (int64_t)pl[6]))
+        return false;
     RsHeuristic results[8];
     int count = 0;
-    if (a->heuristic(lt, g->op, g->a, g->b, g->c, g->c, pref, 8, results, &count) ||
-        count < 0 || count > 8) return false;
-    for (int i = 0; i < count; ++i) if (!results[i].state && results[i].workspace <= RS_WORKSPACE) {
-        g->algo = results[i].algo;
-        g->workspace = results[i].workspace;
-        return true;
-    }
-    return false;
+    if (a->heuristic(lt, g->op, g->a, g->b, g->c, g->c, pref, 8, results, &count))
+        return false;
+    int64_t idx = c7b_rs_gemm_select_heuristic((const uint8_t *)results, sizeof(results), count, RS_WORKSPACE);
+    if (idx < 0)
+        return false;
+    g->algo = results[idx].algo;
+    g->workspace = results[idx].workspace;
+    return true;
 }
 
 static void *rs_ptr(CUdeviceptr x) { return (void *)(uintptr_t)x; }

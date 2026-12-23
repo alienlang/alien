@@ -1,14 +1,19 @@
 #define _POSIX_C_SOURCE 200809L
 
+#ifndef ALIEN_ML_HAVE_C7B_LEAVES
+#error "ext/ml/alien_recsys_e2e.c requires -DALIEN_ML_HAVE_C7B_LEAVES + rt_c7b_recsys_e2e_leaves.o"
+#endif
+
 #include <pthread.h>
 #include <time.h>
 #include "rt_cuda_recsys_e2e.h"
 #include "rt_recsys_e2e_shard.h"
 
 /* Producer owns each ring slot until published; consumer holds it through sync
- * and metric collection. Pure synthetic generation, hardware IEEE-754 metrics, and
- * O(N) Introselect telemetry stats run in freestanding Typed Alien-S
- * (rt_recsys_e2e_leaves.aln + kernels/rt_recsys_math_leaves.aln). */
+ * and metric collection. Pure synthetic generation, hardware IEEE-754 metrics,
+ * O(N) Introselect telemetry stats, and report/path/run leaves run in freestanding
+ * Typed Alien-S (rt_recsys_e2e_leaves.aln + kernels/rt_recsys_math_leaves.aln +
+ * kernels/rt_c7b_recsys_e2e_leaves.aln). */
 typedef struct {
     const RsConfig *cfg;
     RsEngine *engine;
@@ -21,10 +26,11 @@ typedef struct {
 } RsInput;
 
 typedef struct { double losses, weight, predicted, observed, classes[RS_CLASSES]; } RsMetric;
-typedef struct { double loss, ne, cal, ctr; } RsValues;
+typedef double RsValues[4];
 
 _Static_assert(RS_TASKS == 3 && RS_CLASSES == 7 && RS_OUTPUTS == 9 && RS_RING == 3 &&
-               sizeof(float) == 4 && sizeof(double) == 8, "RecSys E2E scalar/dim ABI pin");
+               sizeof(float) == 4 && sizeof(double) == 8 && sizeof(size_t) == 8 && sizeof(int) == 4,
+               "RecSys E2E scalar/dim ABI pin");
 _Static_assert(offsetof(RsConfig, dense) == 0u && offsetof(RsConfig, seed) == 28u &&
                offsetof(RsConfig, batch) == 32u && offsetof(RsConfig, gpu_count) == 44u, "RsConfig ABI pin");
 _Static_assert(offsetof(RsPlan, ids) == 320u && offsetof(RsPlan, batch_bytes) == 352u &&
@@ -33,8 +39,7 @@ _Static_assert(offsetof(RsPlan, ids) == 320u && offsetof(RsPlan, batch_bytes) ==
 _Static_assert(sizeof(RsMetric) == 88u && offsetof(RsMetric, losses) == 0u && offsetof(RsMetric, weight) == 8u &&
                offsetof(RsMetric, predicted) == 16u && offsetof(RsMetric, observed) == 24u &&
                offsetof(RsMetric, classes) == 32u, "RsMetric ABI pin");
-_Static_assert(sizeof(RsValues) == 32u && offsetof(RsValues, loss) == 0u && offsetof(RsValues, ne) == 8u &&
-               offsetof(RsValues, cal) == 16u && offsetof(RsValues, ctr) == 24u, "RsValues ABI pin");
+_Static_assert(sizeof(double[19]) == sizeof(double[7]) + sizeof(RsValues[RS_TASKS]), "RsReport all[] ABI pin");
 
 extern int64_t rs_as_synthetic(uint8_t *buf, int64_t blen, const uint8_t *params, int64_t plen);
 extern int64_t rs_as_metrics(uint8_t *m, int64_t mlen, const uint8_t *logits, int64_t llen,
@@ -42,6 +47,9 @@ extern int64_t rs_as_metrics(uint8_t *m, int64_t mlen, const uint8_t *logits, in
 extern int64_t rs_as_metric_values(const uint8_t *m, int64_t mlen, uint8_t *out, int64_t olen);
 extern int64_t rs_as_report_stats(uint8_t *samples, int64_t slen, const uint8_t *meta, int64_t mlen,
                                   uint8_t *out, int64_t olen);
+extern int64_t c7b_rs_run_validate(int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t c7b_rs_same_path(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t c7b_rs_report_format_json(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 
 static void *rs_produce(void *arg) {
     RsInput *in = arg;
@@ -119,40 +127,31 @@ static double rs_time(clockid_t clock) {
     return clock_gettime(clock, &ts) == 0 ? (double)ts.tv_sec * 1000 + (double)ts.tv_nsec / 1e6 : NAN;
 }
 
-static void rs_json_number(FILE *f, double x) {
-    if (isfinite(x)) fprintf(f, "%.9g", x);
-    else fputs("null", f);
-}
-
 static bool rs_report(const RsEngine *e, const RsConfig *c, double start, double wall, double cpu,
                       const RsMetric m[RS_TASKS], double *samples) {
-    uint64_t meta[7];
-    memcpy(&meta[0], &start, 8); memcpy(&meta[1], &wall, 8); memcpy(&meta[2], &cpu, 8);
-    meta[3] = c->steps; meta[4] = c->batch; meta[5] = c->gpu_count; meta[6] = e->plan.bytes;
-    double vals[7];
-    RsValues v[RS_TASKS];
+    uint64_t meta[7] = { 0, 0, 0, c->steps, c->batch, c->gpu_count, e->plan.bytes };
+    double dmeta[3] = { start, wall, cpu };
+    memcpy(meta, dmeta, sizeof(dmeta));
+    double all[19];
     if (!rs_as_report_stats((uint8_t *)samples, (int64_t)((size_t)c->steps * sizeof(*samples)),
-                            (const uint8_t *)meta, (int64_t)sizeof(meta), (uint8_t *)vals, (int64_t)sizeof(vals)) ||
-        !rs_as_metric_values((const uint8_t *)m, (int64_t)(sizeof(*m) * RS_TASKS), (uint8_t *)v, (int64_t)sizeof(v)))
+                            (const uint8_t *)meta, (int64_t)sizeof(meta),
+                            (uint8_t *)all, (int64_t)sizeof(double[7])) ||
+        !rs_as_metric_values((const uint8_t *)m, (int64_t)(sizeof(*m) * RS_TASKS),
+                             (uint8_t *)(all + 7), (int64_t)sizeof(RsValues[RS_TASKS])))
+        return false;
+    char nums[19][32] = {{0}};
+    char jbuf[1536];
+    for (unsigned i = 0; i < 19; ++i) {
+        if (isfinite(all[i]))
+            snprintf(nums[i], sizeof(nums[i]), "%.9g", all[i]);
+    }
+    int64_t jlen = c7b_rs_report_format_json((const uint8_t *)nums, (int64_t)sizeof(nums), e->fp8,
+                                             c->gpu_count, (uint8_t *)jbuf, (int64_t)sizeof(jbuf));
+    if (jlen < 0)
         return false;
     FILE *f = c->out_json ? fopen(c->out_json, "wx") : stdout;
     if (!f) { perror("telemetry output"); return false; }
-    static const char *const keys[] = {"compile_startup_ms", "steady_step_ms", "p50_ms", "p95_ms", "qps_global",
-                                       "peak_hbm_gb", "cpu_util_cores"};
-    static const char *const mkeys[] = {"per_task_loss", "per_task_ne", "per_task_cal", "per_task_ctr"};
-    fputs("{\n", f);
-    for (unsigned i = 0; i < 7; ++i) { fprintf(f, "  \"%s\": ", keys[i]); rs_json_number(f, vals[i]); fputs(",\n", f); }
-    for (unsigned i = 0; i < 4; ++i) {
-        fprintf(f, "  \"%s\": [", mkeys[i]);
-        for (unsigned j = 0; j < RS_TASKS; ++j) {
-            if (j) fputs(", ", f);
-            const double fields[] = {v[j].loss, v[j].ne, v[j].cal, v[j].ctr};
-            rs_json_number(f, fields[i]);
-        }
-        fputs("],\n", f);
-    }
-    fprintf(f, "  \"fp8_active\": %s,\n  \"world_size\": %u\n}\n", e->fp8 ? "true" : "false", c->gpu_count);
-    bool ok = !ferror(f);
+    bool ok = fwrite(jbuf, 1, (size_t)jlen, f) == (size_t)jlen && !ferror(f);
     return (f == stdout ? fflush(f) : fclose(f)) == 0 && ok;
 }
 
@@ -193,8 +192,10 @@ static bool rs_loop(RsInput *in, double startup, double *samples) {
 
 static bool rs_same_path(const char *a, const char *b) {
     if (!a || !b) return false;
-    struct stat x, y;
-    return !strcmp(a, b) || (!stat(a, &x) && !stat(b, &y) && x.st_dev == y.st_dev && x.st_ino == y.st_ino);
+    bool equal = strcmp(a, b) == 0;
+    struct stat x = {0}, y = {0};
+    bool found = !equal && !stat(a, &x) && !stat(b, &y);
+    return c7b_rs_same_path(equal, found, x.st_dev, x.st_ino, y.st_dev, y.st_ino) != 0;
 }
 
 static bool rs_paths_safe(const RsConfig *c) {
@@ -207,11 +208,29 @@ static bool rs_paths_safe(const RsConfig *c) {
 static bool rs_run(const RsConfig *c) {
     double start = rs_time(CLOCK_MONOTONIC);
     RsEngine e = {0};
-    if (!rs_paths_safe(c)) { fprintf(stderr, "output paths conflict or telemetry path already exists\n"); return false; }
-    if (!rs_plan(&e.plan, c)) { fprintf(stderr, "invalid or oversized model/batch\n"); return false; }
-    if (c->graph && c->gpu_count > 1) { fprintf(stderr, "CUDA Graph mode requires one GPU\n"); return false; }
+    const uint32_t endian = 1;
+    int64_t rv = c7b_rs_run_validate(c->graph, c->gpu_count, c->steps, c->warmup, *(const unsigned char *)&endian);
+    if (rv == 1) {
+        fprintf(stderr, "little-endian host required\n");
+        return false;
+    }
+    if (!rs_paths_safe(c)) {
+        fprintf(stderr, "output paths conflict or telemetry path already exists\n");
+        return false;
+    }
+    if (!rs_plan(&e.plan, c) || rv == 3) {
+        fprintf(stderr, "invalid or oversized model/batch\n");
+        return false;
+    }
+    if (rv == 2) {
+        fprintf(stderr, "CUDA Graph mode requires one GPU\n");
+        return false;
+    }
     FILE *file = c->shard ? rs_shard_open(c->shard) : NULL;
-    if (c->shard && !file) { fprintf(stderr, "cannot open ALDW shard\n"); return false; }
+    if (c->shard && !file) {
+        fprintf(stderr, "cannot open ALDW shard\n");
+        return false;
+    }
     double *samples = calloc(c->steps, sizeof(*samples));
     RsInput in;
     bool ok = false;
@@ -243,7 +262,5 @@ int main(int argc, char **argv) {
         printf("[%s] CPU config/checkpoint/ALDW smoke (full suite: tests/ml/m18_recsys_e2e_ffi_test.aln)\n", ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }
-    const uint32_t endian = 1;
-    if (*(const unsigned char *)&endian != 1) { fprintf(stderr, "little-endian host required\n"); return 1; }
     return rs_run(&c) ? 0 : 1;
 }
