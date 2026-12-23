@@ -78,12 +78,16 @@
   (def- row-key-loop ((row (vec dbt/DbVal)) (cs (list i64)) (acc (list str))) -> str
     (if (null cs) (string-join (reverse acc) "|") (row-key-loop row (cdr cs) (cons (group-key-one (col-at row (car cs))) acc))))
 
-  ;; Join key over columns cs, or nil when any component is NULL or NaN.
+  ;; Column value at i, NULL when out of range (compact def- keeps Wasm32 code size small; hot loops inline directly).
+  (def- col-at ((row (vec dbt/DbVal)) (i i64)) -> dbt/DbVal
+    (if (and (fx>= i 0) (fx< i (len row))) (at row i) (dbt/DbNull)))
+
+  ;; Join key over columns cs, or nil when any component is NULL or NaN (1-column fast path skips list/string-join).
   (def- join-key ((row (vec dbt/DbVal)) (cs (list i64)) (acc (list str))) -> (? str)
-    (if (null cs)
-      (string-join (reverse acc) "|")
-      (let ((k (aql-key-str (col-at row (car cs)))))
-        (if (null k) nil (join-key row (cdr cs) (cons k acc))))))
+    (cond
+      ((null cs) (string-join (reverse acc) "|"))
+      ((and (null acc) (null (cdr cs))) (aql-key-str (col-at row (car cs))))
+      (t (let ((k (aql-key-str (col-at row (car cs))))) (if (null k) nil (join-key row (cdr cs) (cons k acc)))))))
 
   ;; Lexicographic row comparison on (col . desc) sort keys.
   (def aql-rows-cmp ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (ks (list (pair i64 bool)))) -> i64
@@ -104,9 +108,11 @@
   (def- rev-vals ((v (vec dbt/DbVal)) (i i64) (n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
     (if (fx>= i n) acc (rev-vals v (fx+ i 1) n (cons (at v i) acc))))
 
-  ;; Concatenation of rows l and r.
+  ;; Concatenation of rows l and r (fast-paths 2+2 rows without cons/reverse or extra Wasm32 runtime imports).
   (def- row-concat ((l (vec dbt/DbVal)) (r (vec dbt/DbVal))) -> (vec dbt/DbVal)
-    (apply vec (reverse (rev-vals r 0 (len r) (rev-vals l 0 (len l) nil)))))
+    (if (and (fx= (len l) 2) (fx= (len r) 2))
+      (vec (at l 0) (at l 1) (at r 0) (at r 1))
+      (apply vec (reverse (rev-vals r 0 (len r) (rev-vals l 0 (len l) nil))))))
 
   ;; Vector of n NULLs (LEFT join padding).
   (def- nulls ((n i64) (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
@@ -249,10 +255,6 @@
   (def- or3 ((a i64) (b i64)) -> i64
     (cond ((or (fx= a 1) (fx= b 1)) 1) ((and (fx= a 0) (fx= b 0)) 0) (t -1)))
 
-  ;; Column value at i, NULL when out of range.
-  (def- col-at ((row (vec dbt/DbVal)) (i i64)) -> dbt/DbVal
-    (if (and (fx>= i 0) (fx< i (len row))) (at row i) (dbt/DbNull)))
-
   ;; Evaluate one simple leaf AqlPred over row: 1 true, 0 false, -1 unknown, or -2 for compound/AqlIn nodes.
   (def- pred-eval-leaf ((p AqlPred) (row (vec dbt/DbVal))) -> i64
     (match p
@@ -344,9 +346,9 @@
   (def aql-pred-eval ((p AqlPred) (row (vec dbt/DbVal))) -> i64
     (eval-pred-with p row nil))
 
-  ;; All rows of table tid in ascending pk order.
+  ;; All rows of table tid in ascending pk order (zero intermediate DbRow list / reverse).
   (def aql-scan ((snap st/DbSnap) (tid i64)) -> (list (vec dbt/DbVal))
-    (vals-of (st/db-snap-all-rows snap tid) nil))
+    (st/db-snap-all-vals snap tid))
 
   ;; Fast accumulator loop for top-level big AqlIn with hoisted hash set (zero per-row predicate/map dispatch).
   (def- filter-in-big-loop ((rows (list (vec dbt/DbVal))) (col i64) (vals (map str bool))
@@ -358,14 +360,14 @@
         (filter-in-big-loop (cdr rows) col vals
                             (if (and (not (null k)) (has vals k)) (cons r acc) acc)))))
 
-  ;; Fast single-column DbInt predicate filter (delegates non-DbInt cells to exact cmp3 for full 3VL/type parity).
+  ;; Fast single-column DbInt predicate filter (inlines bounds check and delegates non-DbInt cells to exact cmp3).
   ;; @opt-hot
   (def- filter-int-cmp ((rows (list (vec dbt/DbVal))) (col i64) (op i64) (tv i64) (target dbt/DbVal)
                         (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (if (null rows)
       (reverse acc)
       (let* ((r (car rows))
-             (cell (col-at r col))
+             (cell (if (and (fx>= col 0) (fx< col (len r))) (at r col) (dbt/DbNull)))
              (ok (match cell
                    ((dbt/DbInt x)
                     (case op
@@ -399,23 +401,25 @@
                    (dbt/DbNull nil)
                    (_ (fx= (cmp3 cell target op) 1)))))
         (where-int-cmp (cdr rows) col op tv target (if ok (cons vs acc) acc)))))
-
   ;; Rows where p evaluates to true (unknown rows are dropped); compiles large AqlIn lists into O(1) hash sets.
   (def aql-filter ((rows (list (vec dbt/DbVal))) (p AqlPred)) -> (list (vec dbt/DbVal))
-    (if (or (null rows) (null (cdr rows)))
-      (filter-loop rows p nil nil)
-      (match p
-        ((AqlEq c (dbt/DbInt tv)) (filter-int-cmp rows c 0 tv (dbt/DbInt tv) nil))
-        ((AqlNe c (dbt/DbInt tv)) (filter-int-cmp rows c 1 tv (dbt/DbInt tv) nil))
-        ((AqlLt c (dbt/DbInt tv)) (filter-int-cmp rows c 2 tv (dbt/DbInt tv) nil))
-        ((AqlLe c (dbt/DbInt tv)) (filter-int-cmp rows c 3 tv (dbt/DbInt tv) nil))
-        ((AqlGt c (dbt/DbInt tv)) (filter-int-cmp rows c 4 tv (dbt/DbInt tv) nil))
-        ((AqlGe c (dbt/DbInt tv)) (filter-int-cmp rows c 5 tv (dbt/DbInt tv) nil))
-        ((AqlIn c vs)
-         (if (list-gt-p vs 16)
-           (filter-in-big-loop rows c (car (build-in-set vs (make-map) nil)) nil)
-           (filter-loop rows p nil nil)))
-        (_ (filter-loop rows p (collect-big-ins (list p) 0 nil) nil)))))
+    (match p
+      ((AqlTrue) rows)
+      (_
+       (if (or (null rows) (null (cdr rows)))
+         (filter-loop rows p nil nil)
+         (match p
+           ((AqlEq c (dbt/DbInt tv)) (filter-int-cmp rows c 0 tv (dbt/DbInt tv) nil))
+           ((AqlNe c (dbt/DbInt tv)) (filter-int-cmp rows c 1 tv (dbt/DbInt tv) nil))
+           ((AqlLt c (dbt/DbInt tv)) (filter-int-cmp rows c 2 tv (dbt/DbInt tv) nil))
+           ((AqlLe c (dbt/DbInt tv)) (filter-int-cmp rows c 3 tv (dbt/DbInt tv) nil))
+           ((AqlGt c (dbt/DbInt tv)) (filter-int-cmp rows c 4 tv (dbt/DbInt tv) nil))
+           ((AqlGe c (dbt/DbInt tv)) (filter-int-cmp rows c 5 tv (dbt/DbInt tv) nil))
+           ((AqlIn c vs)
+            (if (list-gt-p vs 16)
+              (filter-in-big-loop rows c (car (build-in-set vs (make-map) nil)) nil)
+              (filter-loop rows p nil nil)))
+           (_ (filter-loop rows p (collect-big-ins (list p) 0 nil) nil)))))))
 
   ;; Accumulator loop behind aql-filter.
   (def- filter-loop ((rows (list (vec dbt/DbVal))) (p AqlPred)
@@ -426,17 +430,9 @@
       (filter-loop (cdr rows) p in-sets
                    (if (fx= (eval-pred-with p (car rows) in-sets) 1) (cons (car rows) acc) acc))))
 
-  ;; Scan table tid and keep rows satisfying p (single-pass over DbRow list for common DbInt predicates).
+  ;; Scan table tid and keep rows satisfying p (direct db-snap-all-vals skips intermediate DbRow list).
   (def aql-where ((snap st/DbSnap) (tid i64) (p AqlPred)) -> (list (vec dbt/DbVal))
-    (let ((raw (st/db-snap-all-rows snap tid)))
-      (match p
-        ((AqlEq c (dbt/DbInt tv)) (where-int-cmp raw c 0 tv (dbt/DbInt tv) nil))
-        ((AqlNe c (dbt/DbInt tv)) (where-int-cmp raw c 1 tv (dbt/DbInt tv) nil))
-        ((AqlLt c (dbt/DbInt tv)) (where-int-cmp raw c 2 tv (dbt/DbInt tv) nil))
-        ((AqlLe c (dbt/DbInt tv)) (where-int-cmp raw c 3 tv (dbt/DbInt tv) nil))
-        ((AqlGt c (dbt/DbInt tv)) (where-int-cmp raw c 4 tv (dbt/DbInt tv) nil))
-        ((AqlGe c (dbt/DbInt tv)) (where-int-cmp raw c 5 tv (dbt/DbInt tv) nil))
-        (_ (aql-filter (vals-of raw nil) p)))))
+    (aql-filter (st/db-snap-all-vals snap tid) p))
 
   ;; Project every row onto columns cs (out-of-range columns read as NULL).
   (def aql-project ((rows (list (vec dbt/DbVal))) (cs (list i64))) -> (list (vec dbt/DbVal))
@@ -940,9 +936,38 @@
           (hj-build (cdr rows) ks ht)
           (hj-build (cdr rows) ks (put ht k (cons (car rows) (get-or ht k nil))))))))
 
+  ;; Fast 1-column DbInt hash build into (map i64 ...); returns nil on any non-DbInt/non-DbNull key to fall back.
+  (def- hj-build-i64 ((rows (list (vec dbt/DbVal))) (col i64) (ht (map i64 (list (vec dbt/DbVal)))))
+      -> (? (map i64 (list (vec dbt/DbVal))))
+    (if (null rows)
+      ht
+      (let ((r (car rows)))
+        (match (col-at r col)
+          ((dbt/DbInt x) (hj-build-i64 (cdr rows) col (put ht x (cons r (get-or ht x nil)))))
+          (dbt/DbNull (hj-build-i64 (cdr rows) col ht))
+          (_ nil)))))
+
   ;; Emit l ++ r for every r in rs onto acc.
   (def- emit-pairs ((l (vec dbt/DbVal)) (rs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (if (null rs) acc (emit-pairs l (cdr rs) (cons (row-concat l (car rs)) acc))))
+
+  ;; Shared hit/outer-pad emitter for hash probe loops.
+  (def- emit-hit ((l (vec dbt/DbVal)) (hits (list (vec dbt/DbVal))) (outer bool) (pad (vec dbt/DbVal))
+                  (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (cond ((not (null hits)) (emit-pairs l (reverse hits) acc))
+          (outer (cons (row-concat l pad) acc))
+          (t acc)))
+
+  ;; Fast 1-column DbInt hash probe against an i64-keyed build map (zero string conversion / join-key allocs).
+  (def- hj-probe-i64 ((ls (list (vec dbt/DbVal))) (col i64) (ht (map i64 (list (vec dbt/DbVal)))) (outer bool)
+                      (pad (vec dbt/DbVal)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null ls)
+      (reverse acc)
+      (let* ((l (car ls))
+             (hits (match (if (and (fx>= col 0) (fx< col (len l))) (at l col) (dbt/DbNull))
+                     ((dbt/DbInt x) (get-or ht x nil))
+                     (_ nil))))
+        (hj-probe-i64 (cdr ls) col ht outer pad (emit-hit l hits outer pad acc)))))
 
   ;; Probe each left row in order, emitting matches in right arrival order (and LEFT padding).
   (def- hj-probe ((ls (list (vec dbt/DbVal))) (ks (list i64)) (ht (map str (list (vec dbt/DbVal)))) (outer bool)
@@ -950,10 +975,7 @@
     (if (null ls)
       (reverse acc)
       (let* ((l (car ls)) (k (join-key l ks nil)) (hits (if (null k) nil (get-or ht k nil))))
-        (hj-probe (cdr ls) ks ht outer pad
-                  (cond ((not (null hits)) (emit-pairs l (reverse hits) acc))
-                        (outer (cons (row-concat l pad) acc))
-                        (t acc))))))
+        (hj-probe (cdr ls) ks ht outer pad (emit-hit l hits outer pad acc)))))
 
   ;; O(N+M) equi hash join on lkeys = rkeys; rwidth is the right row width used for LEFT padding.
   (def aql-hash-join ((kind AqlJoinKind) (left (list (vec dbt/DbVal))) (right (list (vec dbt/DbVal)))
@@ -961,7 +983,10 @@
     (let ((pad (nulls rwidth nil)) (outer (left-p kind)))
       (if (not (fx= (len lkeys) (len rkeys)))
         (if outer (reverse (pad-all left pad nil)) nil)
-        (hj-probe left lkeys (hj-build right rkeys (map)) outer pad nil))))
+        (let ((ht-i (if (and (not (null lkeys)) (null (cdr lkeys))) (hj-build-i64 right (car rkeys) (map)) nil)))
+          (if (not (null ht-i))
+            (hj-probe-i64 left (car lkeys) ht-i outer pad nil)
+            (hj-probe left lkeys (hj-build right rkeys (map)) outer pad nil))))))
 
   ;; Compare the join keys of l (columns lk) and r (columns rk).
   (def- jk-cmp ((l (vec dbt/DbVal)) (lk (list i64)) (r (vec dbt/DbVal)) (rk (list i64))) -> i64
