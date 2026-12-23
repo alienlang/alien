@@ -7,6 +7,8 @@
 (import acr_net :as net)
 (import acr_supervisor :as sup)
 (import str :as s)
+(import acr_actor_helpers :only (sleep-ms))
+(import acr_pure_helpers :only (repeat-to))
 
 ;; Fail at the first invariant violation with a fixture-specific diagnostic.
 (def- assert-ok ((label str) (ok any)) -> bool
@@ -40,17 +42,9 @@
     nil
     (env-scan (read-file "/proc/self/environ") (cat key "=") 0)))
 
-;; Yield long enough for the owning reactor to drain completion task work.
-(def- nap ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
-
 ;; Generate position-dependent bytes, including embedded NUL and non-ASCII bytes.
 (def- payload ((n i64) (seed i64)) -> str
   (repeat-to (cat (str seed) (bytes-concat (list (bytes-byte 0) (bytes-byte 255) (bytes-byte 1) (bytes-byte 128))) "0123456789abcdef") n))
-
-;; Double a nonempty string until the desired byte count is available.
-(def- repeat-to ((s str) (n i64)) -> str
-  (if (fx>= (len s) n) (sub s 0 n) (repeat-to (cat s s) n)))
 
 ;; Bind loopback on an ephemeral port, failing before dereferencing a missing socket.
 (def- bind-udp ((host str)) -> (pair i64 i64) !io
@@ -117,7 +111,7 @@
   (let* ((rx (bind-udp host)) (a (bind-udp host)) (b (bind-udp host)) (fd (car rx)))
     (assert-ok "idle UDP timeout" (null (net/acr-udp-recv-from-opt fd 4096 10)))
     (send-sequence a b host (cdr rx) 0 16)
-    (nap 50)
+    (sleep-ms 50)
     (recv-sequence fd a b host 0 16)
     (udp-many rx a b host (if (equal host "127.0.0.1") 96 6))
     (send-udp (car a) host (cdr rx) "")
@@ -129,7 +123,7 @@
     (check-datagram (net/acr-udp-recv-from-opt fd 0 5000) "" host (cdr a))
     (assert-ok "truncation consumes the whole datagram" (null (net/acr-udp-recv-from-opt fd 4096 10)))
     (assert-ok "UDP batch send" (fx= (net/udp-send-batch (car b) host (cdr rx) (list "batch-0" "batch-1" "batch-2") 5000) 3))
-    (nap 50)
+    (sleep-ms 50)
     ;; A single receive must consume the same FIFO as a subsequent batch receive.
     (check-datagram (net/acr-udp-recv-from-opt fd 4096 5000) "batch-0" host (cdr b))
     (let ((rs (net/udp-recv-batch fd 4096 2 5000)))
@@ -189,7 +183,7 @@
           (assert-ok "populated idle FIFO disarms" (await-clean 500)))
         nil)
       (send-sequence tx tx host (cdr rx) 0 32)
-      (nap 50)
+      (sleep-ms 50)
       (assert-ok "idle burst stays in the kernel without runtime drops"
         (and (fx= (stat 44) (fx+ stashed (if enabled 1 0))) (fx= (stat 45) drops))))
     (check-datagram (net/acr-udp-recv-from-opt fd 4096 0) "stash" host (cdr tx))
@@ -222,7 +216,7 @@
     (recv-match ('burst-ready t) ((:after 5000) (error "UDP burst reader did not start")))
     (if enabled
       (assert-ok "parked UDP burst reader armed multishot" (await-counter 43 (fx+ arms 1) 500))
-      (nap 25))
+      (sleep-ms 25))
     (assert-ok "UDP burst fully sent" (fx= (net/udp-send-batch (car tx) host (cdr rx) packets 5000) n))
     (recv-match ((list 'burst-first r) (check-datagram r (car packets) host (cdr tx)))
                 ((:after 5000) (error "parked UDP burst reader did not finish")))
@@ -246,7 +240,7 @@
     t
     (progn
       (send-udp fd "127.0.0.1" port body)
-      (nap 2)
+      (sleep-ms 2)
       (flood-large fd port body (fx- left 1)))))
 
 ;; Send the same paced flood to each primed socket without allocating per packet.
@@ -302,7 +296,7 @@
     (let* ((bp (bind-udp "127.0.0.1")) (fd (car bp))
            (victim (spawn udp-victim (list fd (self)))))
       (recv-match ((list 'udp-ready p) :when (equal p victim) t) ((:after 5000) (error "UDP victim did not start")))
-      (nap 20)
+      (sleep-ms 20)
       (if (fx= (fxmod n 2) 0)
         (progn
           (monitor victim) (sup/exit-actor victim 'kill)
@@ -359,7 +353,7 @@
   (let ((fd (net/acr-tcp-connect "127.0.0.1" port 10000)))
     (assert-ok "ZC client connect" (not (null fd)))
     (assert-ok "ZC request" (equal (net/acr-tcp-write fd (str cid) 5000) 1))
-    (nap 30)
+    (sleep-ms 30)
     (zc-read-rounds fd cid 0)
     (assert-ok "ZC orderly EOF after all bytes" (equal (net/acr-tcp-read fd 1 5000) ""))
     (net/acr-tcp-close fd)
@@ -452,7 +446,7 @@
   (let* ((pair (tcp-pair)) (before (stat 48)) (victim (spawn blocked-writer (list (at pair 0) (self)))))
     (recv-match ((list 'write-ready p) :when (equal p victim) t) ((:after 5000) (error "close writer did not start")))
     (if zc (assert-ok "closing writer submitted SEND_ZC" (await-counter 48 (fx+ before 1) 500)) nil)
-    (nap 30)
+    (sleep-ms 30)
     (recv-match ((list 'write-ended p _) :when (equal p victim) (error "writer returned before peer close"))
                 ((:after 0) t))
     (net/acr-tcp-close (at pair 1))
@@ -463,7 +457,7 @@
     (monitor victim)
     (recv-match ((list 'write-ready p) :when (equal p victim) t) ((:after 5000) (error "kill writer did not start")))
     (if zc (assert-ok "killed writer submitted SEND_ZC" (await-counter 48 (fx+ before 1) 500)) nil)
-    (nap 30)
+    (sleep-ms 30)
     (recv-match ((list 'write-ended p _) :when (equal p victim) (error "writer returned before actor kill"))
                 ((:after 0) t))
     (sup/exit-actor victim 'kill)
@@ -477,7 +471,7 @@
   (cond
     ((and (fx= (stat 46) 0) (fx= (stat 47) 0) (fx= (stat 51) 0)) t)
     ((fx<= tries 0) nil)
-    (t (nap 10) (await-clean (fx- tries 1)))))
+    (t (sleep-ms 10) (await-clean (fx- tries 1)))))
 
 ;; Render every contracted counter for integration diagnostics.
 (def- counters ((i i64)) -> str !io
@@ -516,21 +510,21 @@
   (cond
     ((fx<= (fd-count) base) t)
     ((fx<= left 0) nil)
-    (t (nap 5) (await-fds base (fx- left 1)))))
+    (t (sleep-ms 5) (await-fds base (fx- left 1)))))
 
 ;; Poll a monotonically increasing counter without touching the socket under test.
 (def- await-counter ((selector i64) (target i64) (left i64)) -> bool (!io !actors)
   (cond
     ((fx>= (stat selector) target) t)
     ((fx<= left 0) nil)
-    (t (nap 5) (await-counter selector target (fx- left 1)))))
+    (t (sleep-ms 5) (await-counter selector target (fx- left 1)))))
 
 ;; Wait until every issuer completes migration, without touching the retired sockets.
 (def- await-no-rings ((left i64)) -> bool (!io !actors)
   (cond
     ((fx= (net/acr-net-uring-shards) 0) t)
     ((fx<= left 0) nil)
-    (t (nap 5) (await-no-rings (fx- left 1)))))
+    (t (sleep-ms 5) (await-no-rings (fx- left 1)))))
 
 ;; In the failure-injection tier, spill a harvested FIFO and consume it before the raw socket.
 (def- retire-with-stash ((selector i64)) -> bool (!io !actors)
@@ -569,7 +563,7 @@
   (cond
     ((and (fx> (stat 52) 0) (fx= (stat 51) (stat 52))) t)
     ((fx<= tries 0) nil)
-    (t (nap 10) (await-quarantine (fx- tries 1)))))
+    (t (sleep-ms 10) (await-quarantine (fx- tries 1)))))
 
 ;; Connect on the writer's own worker shard so native-main routing cannot send it through epoll.
 (def- retire-zc-writer ((port i64) (parent pid)) (!io !actors)
@@ -644,7 +638,7 @@
     (net/acr-tcp-close (car lp))
     (send writer 'retire-zc-go)
     (assert-ok "stalled writer submitted SEND_ZC" (await-counter 48 (fx+ sent 1) 500))
-    (nap 200)
+    (sleep-ms 200)
     (assert-ok "stalled retirement requested" (fx> (stat 26) 0))
     (assert-ok "stalled result reaped during retirement" (await-counter 56 (fx+ results 1) 500))
     (assert-ok "stalled writer rings retired before peer drains" (await-no-rings 500))

@@ -15,6 +15,8 @@
 (import acr_tls :as tls)
 (import acr_grpc :as grpc)
 (import acr_grpc_tls :as gt)
+(import acr_https_helpers :only (tls-fd))
+(import acr_actor_helpers :only (sleep-ms))
 
 ;; Abort with a diagnostic when ok is false, printing each passing check.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -23,10 +25,6 @@
 ;; Unwrap a required value or fail with label.
 (def- (need v) ((label str) (value (? v))) -> v
   (if (null value) (error (cat "t_m4_tls_hardening FAIL: " label)) value))
-
-;; Park the calling actor for ms milliseconds.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
 
 ;; Wait for the next (tag value) report from a helper server.
 (def- expect-srv ((label str)) -> str (!io !actors)
@@ -53,10 +51,6 @@
         (send parent (list (if (null c2) "fail" "ok") (if (null got) "read" (cdr got))))
         (sleep-ms 1500)
         (net/acr-tcp-close (tls-fd conn))))))
-
-;; Raw descriptor of a connection (every TLSConnection field is listed, fd first).
-(def- tls-fd ((c tls/TLSConnection)) -> i64
-  (match c ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)))
 
 ;; A write, KeyUpdate or close_notify through a superseded state is refused before sealing; the peer sees only the
 ;; live state's records. A second read through a state whose record was already delivered returns nil even though

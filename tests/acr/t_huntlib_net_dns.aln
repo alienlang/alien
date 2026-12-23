@@ -6,32 +6,8 @@
 ;;;   4. Compression pointers targeting the 12-byte DNS header (offset < 12, e.g. 0xC0 0x08) are rejected.
 
 (import acr_net :as net)
-
-;; Record a check failure without aborting early so every failure is visible before fixing.
-(def- check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
-  (if ok
-    fails
-    (progn
-      (print (cat "FAIL: " label))
-      (fx+ fails 1))))
-
-;; Encode unsigned 16-bit big-endian integer.
-(def- u16-be ((v i64)) -> str
-  (bytes-concat (list (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
-
-;; Encode unsigned 32-bit big-endian integer.
-(def- u32-be ((v i64)) -> str
-  (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255))
-                      (bytes-byte (fxand (fxshr v 16) 255))
-                      (bytes-byte (fxand (fxshr v 8) 255))
-                      (bytes-byte (fxand v 255)))))
-
-;; Skip uncompressed QNAME in request starting at off.
-(def- skip-qname ((pkt str) (off i64) (plen i64)) -> i64
-  (if (fx>= off plen)
-    -1
-    (let ((b (char-code-at pkt off)))
-      (if (fx= b 0) (fx+ off 1) (skip-qname pkt (fx+ (fx+ off 1) b) plen)))))
+(import acr_pure_helpers :only (u16-be u32-be skip-qname))
+(import acr_test_helpers :only (check-ok))
 
 ;; Build one valid A-record RR pointing to name-ptr with IPv4 a.b.c.d.
 (def- mk-a-rr ((name-ptr str) (a i64) (b i64) (c i64) (d i64)) -> str

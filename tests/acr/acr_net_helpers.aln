@@ -1,0 +1,15 @@
+;;; tests/acr/acr_net_helpers.aln -- Shared TCP read helpers for ACR fixtures (not a fixture itself)
+;;; Fixtures import the names they need unqualified, e.g. `(import acr_net_helpers :only (read-all))`. Helpers here need
+;;; only !io socket access through lib/acr_net.aln: no actors, links, monitors or subprocesses.
+
+(module acr_net_helpers
+  (import acr_net :as net)
+  (export read-all)
+
+  ;; Everything fd sends until EOF or a 3 s read stall, read in chunks of at most cap bytes and appended to the
+  ;; reversed chunks in acc (each fixture keeps the per-read cap it always used).
+  (def read-all ((fd i64) (cap i64) (acc (list str))) -> str !io
+    (let ((c (net/acr-tcp-read-opt fd cap 3000)))
+      (if (or (null c) (fx= (len c) 0))
+        (bytes-concat (reverse acc))
+        (read-all fd cap (cons c acc))))))

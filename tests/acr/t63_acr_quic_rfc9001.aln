@@ -85,38 +85,27 @@
          (mpn (fxxor 1 (byte mask 1))))
     (cons (cat (qw/b1 mb0) (sub hdr 1 pnoff) (qw/b1 mpn) ct) pnoff)))
 
+;; True when the packet craft-b0-pkt builds for b0 opens under k through unprotect-raw (any: the reserved-bit
+;; agnostic unprotect-raw-any).
+(def- rsv-opens ((b0 i64) (long bool) (k q/QKeys) (any bool)) -> bool
+  (let* ((p (craft-b0-pkt b0 long k))
+         (pkt (car p)))
+    (if any
+      (not (null (qc/unprotect-raw-any pkt (cdr p) (len pkt) long (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1)))
+      (not (null (qc/unprotect-raw pkt (cdr p) (len pkt) long (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1))))))
+
 ;; Verify unprotect-raw rejects non-zero reserved bits on BOTH long and short headers fail-closed.
 (def- test-reserved-bits () -> i64
-  (let* ((k (q/quic-derive-aes128-keys (sha256 "t63-rsv-keys")))
-         (l-ok (craft-b0-pkt 192 t k))
-         (l-r1 (craft-b0-pkt 196 t k))
-         (l-r2 (craft-b0-pkt 200 t k))
-         (l-r3 (craft-b0-pkt 204 t k))
-         (s-ok (craft-b0-pkt 64 nil k))
-         (s-r1 (craft-b0-pkt 72 nil k))
-         (s-r2 (craft-b0-pkt 80 nil k))
-         (s-r3 (craft-b0-pkt 88 nil k))
-         (s-kp (craft-b0-pkt 68 nil k)))
-    (check "long header clean b0 accepted"
-      (not (null (qc/unprotect-raw (car l-ok) (cdr l-ok) (len (car l-ok)) t (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1))))
-    (check "long header reserved bit2 rejected"
-      (and (not (null (qc/unprotect-raw-any (car l-r1) (cdr l-r1) (len (car l-r1)) t (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1)))
-           (null (qc/unprotect-raw (car l-r1) (cdr l-r1) (len (car l-r1)) t (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1))))
-    (check "long header reserved bit3 rejected"
-      (null (qc/unprotect-raw (car l-r2) (cdr l-r2) (len (car l-r2)) t (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1)))
-    (check "long header reserved bits 2..3 rejected"
-      (null (qc/unprotect-raw (car l-r3) (cdr l-r3) (len (car l-r3)) t (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1)))
-    (check "short header clean b0 accepted"
-      (not (null (qc/unprotect-raw (car s-ok) (cdr s-ok) (len (car s-ok)) nil (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1))))
-    (check "short header reserved bit3 rejected"
-      (and (not (null (qc/unprotect-raw-any (car s-r1) (cdr s-r1) (len (car s-r1)) nil (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1)))
-           (null (qc/unprotect-raw (car s-r1) (cdr s-r1) (len (car s-r1)) nil (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1))))
-    (check "short header reserved bit4 rejected"
-      (null (qc/unprotect-raw (car s-r2) (cdr s-r2) (len (car s-r2)) nil (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1)))
-    (check "short header reserved bits 3..4 rejected"
-      (null (qc/unprotect-raw (car s-r3) (cdr s-r3) (len (car s-r3)) nil (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1)))
-    (check "short header key phase bit2 rejected"
-      (null (qc/unprotect-raw (car s-kp) (cdr s-kp) (len (car s-kp)) nil (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) -1)))
+  (let ((k (q/quic-derive-aes128-keys (sha256 "t63-rsv-keys"))))
+    (check "long header clean b0 accepted" (rsv-opens 192 t k nil))
+    (check "long header reserved bit2 rejected" (and (rsv-opens 196 t k t) (not (rsv-opens 196 t k nil))))
+    (check "long header reserved bit3 rejected" (not (rsv-opens 200 t k nil)))
+    (check "long header reserved bits 2..3 rejected" (not (rsv-opens 204 t k nil)))
+    (check "short header clean b0 accepted" (rsv-opens 64 nil k nil))
+    (check "short header reserved bit3 rejected" (and (rsv-opens 72 nil k t) (not (rsv-opens 72 nil k nil))))
+    (check "short header reserved bit4 rejected" (not (rsv-opens 80 nil k nil)))
+    (check "short header reserved bits 3..4 rejected" (not (rsv-opens 88 nil k nil)))
+    (check "short header key phase bit2 rejected" (not (rsv-opens 68 nil k nil)))
     9))
 
 ;; Encode 16-bit big-endian integer for TLS negative test construction.
@@ -129,6 +118,10 @@
 (def- mk-many-exts ((i i64) (n i64) (acc (list str))) -> str
   (if (fx>= i n) (bytes-concat (reverse acc))
     (mk-many-exts (fx+ i 1) n (cons (mk-ext (fx+ 1000 i) "") acc))))
+
+;; ClientHello body with random rnd offering only AES-128-GCM, compression-method bytes comp and extensions exts.
+(def- mk-ch-body ((rnd str) (comp str) (exts str)) -> str
+  (cat (u16 771) rnd (bytes-byte 0) (u16 2) (u16 (qc/cipher-aes-128-gcm)) comp (u16 (len exts)) exts))
 
 ;; Time k calls to tls-parse-ch on body and return average microseconds.
 (def- bench-parse-ch ((body str) (k i64)) -> i64 !io
@@ -167,20 +160,12 @@
          (e-tp (mk-ext 57 ""))
          (e-sig-noed (mk-ext 13 (cat (u16 2) (u16 1027))))
          (ch-bad-cm-exts (cat e-ver e-ks e-alpn e-tp))
-         (ch-bad-cm1 (cat (u16 771) rnd (bytes-byte 0) (u16 2) (u16 (qc/cipher-aes-128-gcm))
-                          (bytes-byte 1) (bytes-byte 1) (u16 (len ch-bad-cm-exts)) ch-bad-cm-exts))
-         (ch-bad-cm2 (cat (u16 771) rnd (bytes-byte 0) (u16 2) (u16 (qc/cipher-aes-128-gcm))
-                          (bytes-byte 2) (bytes-byte 0) (bytes-byte 1) (u16 (len ch-bad-cm-exts)) ch-bad-cm-exts))
-         (ch-noed-exts (cat e-ver e-sig-noed e-ks e-alpn e-tp))
-         (ch-noed (cat (u16 771) rnd (bytes-byte 0) (u16 2) (u16 (qc/cipher-aes-128-gcm))
-                       (bytes-byte 1) (bytes-byte 0) (u16 (len ch-noed-exts)) ch-noed-exts))
-         (ch-dup-exts (cat e-ver e-ks e-alpn e-tp e-tp))
-         (ch-dup (cat (u16 771) rnd (bytes-byte 0) (u16 2) (u16 (qc/cipher-aes-128-gcm))
-                      (bytes-byte 1) (bytes-byte 0) (u16 (len ch-dup-exts)) ch-dup-exts))
+         (ch-bad-cm1 (mk-ch-body rnd (cat (bytes-byte 1) (bytes-byte 1)) ch-bad-cm-exts))
+         (ch-bad-cm2 (mk-ch-body rnd (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 1)) ch-bad-cm-exts))
+         (ch-noed (mk-ch-body rnd (cat (bytes-byte 1) (bytes-byte 0)) (cat e-ver e-sig-noed e-ks e-alpn e-tp)))
+         (ch-dup (mk-ch-body rnd (cat (bytes-byte 1) (bytes-byte 0)) (cat e-ver e-ks e-alpn e-tp e-tp)))
          ;; M1: 16 KB hostile CH with 4000 distinct empty extensions
-         (ch-4k-exts (cat (mk-many-exts 0 4000 nil) e-ver e-ks e-alpn e-tp))
-         (ch-4k (cat (u16 771) rnd (bytes-byte 0) (u16 2) (u16 (qc/cipher-aes-128-gcm))
-                     (bytes-byte 1) (bytes-byte 0) (u16 (len ch-4k-exts)) ch-4k-exts))
+         (ch-4k (mk-ch-body rnd (cat (bytes-byte 1) (bytes-byte 0)) (cat (mk-many-exts 0 4000 nil) e-ver e-ks e-alpn e-tp)))
          (us-4k (bench-parse-ch ch-4k 10))
          ;; Duplicate extension and > 64 extensions in EncryptedExtensions
          (ee-dup-exts (cat (mk-ext 16 (cat (u16 3) (bytes-byte 2) "h3")) (mk-ext 57 "") (mk-ext 57 "")))
@@ -393,31 +378,27 @@
          (s1 (sha256 "t63-mig-seed-A"))
          (s2 (sha256 "t63-mig-seed-B"))
          (p-probe (mig-pkt 1 (list (q/FPing))))
+         (probe2 (cons p-probe (cons "10.0.0.2" 5000)))
+         (spoof (cons p-probe (cons "10.0.0.99" 9999)))
          ;; 1. Unpredictable challenge tokens: different secrets yield different tokens and never match public hash
-         (r1 (q/quic-debug-mig cfg s1 (list (cons p-probe (cons "10.0.0.2" 5000)))))
-         (r2 (q/quic-debug-mig cfg s2 (list (cons p-probe (cons "10.0.0.2" 5000)))))
+         (r1 (q/quic-debug-mig cfg s1 (list probe2)))
+         (r2 (q/quic-debug-mig cfg s2 (list probe2)))
          (chal1 (nth 4 r1))
          (chal2 (nth 4 r2))
          (pub-guess (sub (sha256 (cat "ourscid1" "10.0.0.2" "5000" "1000")) 0 8))
          ;; 2. Forged/guessed PATH_RESPONSE must NOT promote the candidate path
          (p-forged (mig-pkt 2 (list (q/FPathResponse pub-guess))))
-         (r-forged (q/quic-debug-mig cfg s1 (list (cons p-probe (cons "10.0.0.2" 5000))
-                                                  (cons p-forged (cons "10.0.0.2" 5000)))))
+         (r-forged (q/quic-debug-mig cfg s1 (list probe2 (cons p-forged (cons "10.0.0.2" 5000)))))
          ;; 3. Port-only NAT rebind (10.0.0.1:4433 -> 10.0.0.1:5555): promotes path and PRESERVES cwnd=60000 & srtt=20ms
          (r-nat0 (q/quic-debug-mig cfg s1 (list (cons p-probe (cons "10.0.0.1" 5555)))))
          (p-nat-ok (mig-pkt 2 (list (q/FPathResponse (nth 4 r-nat0)))))
-         (r-nat1 (q/quic-debug-mig cfg s1 (list (cons p-probe (cons "10.0.0.1" 5555))
-                                                (cons p-nat-ok (cons "10.0.0.1" 5555)))))
+         (r-nat1 (q/quic-debug-mig cfg s1 (list (cons p-probe (cons "10.0.0.1" 5555)) (cons p-nat-ok (cons "10.0.0.1" 5555)))))
          ;; 4. IP address change (10.0.0.1:4433 -> 10.0.0.2:5000): promotes path and RESETS cwnd=12000 & srtt=333ms
          (p-ip-ok (mig-pkt 2 (list (q/FPathResponse chal1))))
-         (r-ip1 (q/quic-debug-mig cfg s1 (list (cons p-probe (cons "10.0.0.2" 5000))
-                                               (cons p-ip-ok (cons "10.0.0.2" 5000)))))
+         (r-ip1 (q/quic-debug-mig cfg s1 (list probe2 (cons p-ip-ok (cons "10.0.0.2" 5000)))))
          ;; 5. L2: Replayed 1-RTT packet (dup PN=1) from spoofed address MUST NOT overwrite active probe
-         (r-replay (q/quic-debug-mig cfg s1 (list (cons p-probe (cons "10.0.0.2" 5000))
-                                                  (cons p-probe (cons "10.0.0.99" 9999)))))
-         (r-replay-ok (q/quic-debug-mig cfg s1 (list (cons p-probe (cons "10.0.0.2" 5000))
-                                                     (cons p-probe (cons "10.0.0.99" 9999))
-                                                     (cons p-ip-ok (cons "10.0.0.2" 5000)))))
+         (r-replay (q/quic-debug-mig cfg s1 (list probe2 spoof)))
+         (r-replay-ok (q/quic-debug-mig cfg s1 (list probe2 spoof (cons p-ip-ok (cons "10.0.0.2" 5000)))))
          ;; 6. L3: 1200-byte migration packet receives a 1200-byte padded PATH_CHALLENGE probe
          (p-pad (mig-pkt 1 (list (q/FPing) (q/FPadding 1170))))
          (r-pad (q/quic-debug-mig cfg s1 (list (cons p-pad (cons "10.0.0.3" 6000)))))

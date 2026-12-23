@@ -28,6 +28,8 @@
 (import acr_qos :as qos)
 (import acr_supervisor :as sup)
 (import result :as res)
+(import acr_actor_helpers :only (sleep-ms))
+(import acr_test_helpers :only (nul-str ms-since))
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Helpers
@@ -37,15 +39,6 @@
 (def- assert-ok ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t46_acr_rt_qos FAIL: " label))))
 
-;; Sleep for ms milliseconds using recv-match :after.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match
-    ((:after ms) t)))
-
-;; Elapsed whole milliseconds since t0 (sys-time-ns).
-(def- ms-since ((t0 i64)) -> i64 !io
-  (fx/ (fx- (sys-time-ns) t0) 1000000))
-
 ;; CPU-bound spin that keeps a data dependency so it cannot be folded away.
 (def- spin-loop ((n i64) (acc i64)) -> i64
   (if (fx<= n 0) acc (spin-loop (fx- n 1) (fxxor (fx+ acc n) 7))))
@@ -53,6 +46,12 @@
 ;; Scheduler worker function: the spin result for n iterations; a negative n crashes the worker.
 (def- work ((n i64)) -> i64
   (if (fx< n 0) (error "t46 deliberate worker crash") (spin-loop n 0)))
+
+;; Require the scheduler stop to be confirmed (label), then print the phase summary msg.
+(def- (finish-sched a) ((label str) (s (pid (qos/QosCmd a i64))) (msg str)) -> bool (!io !actors)
+  (assert-ok label (qos/qos-sched-stop s))
+  (print msg)
+  t)
 
 ;; Spin iterations that take roughly ms milliseconds on this host (measured once in main); the probe
 ;; result is checked so the timed spin is never dead code.
@@ -94,10 +93,6 @@
 ;; Build a raw environ image with NUL separators: the three records of recs joined by NUL bytes.
 (def- environ-of ((a str) (b str) (c str)) -> str
   (bytes-patch-u32 (bytes-patch-u32 (cat a "...." b "...." c) (len a) 0) (fx+ (len a) (fx+ 4 (len b))) 0))
-
-;; One NUL byte as a string.
-(def- nul-str () -> str
-  (sub (bytes-patch-u32 "...." 0 0) 0 1))
 
 ;; Value of NAME in this process's environment, or "" (exact NUL-delimited record match).
 (def- getenv ((name str)) -> str !fs-ro
@@ -314,10 +309,9 @@
       (if (and (qos/qosconfig-pin-workers (qos/qos-config)) (not (null (qos/qos-pin-tool))))
         (fx> (get-or st "pinned" 0) 0)
         (fx= (get-or st "pinned" -1) 0)))
-    (assert-ok "latency sched stop" (qos/qos-sched-stop s))
-    (print (cat "  lanes ok (high p50=" (str (fx/ p50h 1000)) "us p99=" (str (fx/ p99 1000))
-                "us, low p50=" (str (fx/ p50l 1000)) "us under " (str nl) "x:low flood, pinned=" (str (get-or st "pinned" 0)) ")"))
-    t))
+    (finish-sched "latency sched stop" s
+      (cat "  lanes ok (high p50=" (str (fx/ p50h 1000)) "us p99=" (str (fx/ p99 1000))
+           "us, low p50=" (str (fx/ p50l 1000)) "us under " (str nl) "x:low flood, pinned=" (str (get-or st "pinned" 0)) ")"))))
 
 ;; With one general worker, a continuous :high flood still lets every :low task through (burst share),
 ;; and under a :normal flood an aged :low head alternates with :normal (aging).
@@ -341,10 +335,9 @@
     (assert-ok "all low done under normal flood" (fx= (len (lane-lat got2 ':low nil)) 10))
     (assert-ok "low not starved by normal flood" (fx>= lows-early2 5))
     (assert-ok "aging used" (fx> (get-or st2 "aged" 0) 0))
-    (assert-ok "starvation sched stop" (qos/qos-sched-stop s))
-    (print (cat "  anti-starvation ok (" (str lows-early) "/10 low before last high, " (str lows-early2)
-                "/10 before last normal, burst=" (str (get-or st2 "burst" 0)) " aged=" (str (get-or st2 "aged" 0)) ")"))
-    t))
+    (finish-sched "starvation sched stop" s
+      (cat "  anti-starvation ok (" (str lows-early) "/10 low before last high, " (str lows-early2)
+           "/10 before last normal, burst=" (str (get-or st2 "burst" 0)) " aged=" (str (get-or st2 "aged" 0)) ")"))))
 
 ;; Summarize an optional reply as (id . lane); lane :failed for QosFailed and :none for timeouts.
 (def- rep-id-lane ((rep (? (qos/QosReply i64)))) -> (pair i64 sym)
@@ -381,9 +374,7 @@
       (assert-ok "workers kept" (fx= (get-or st "workers" 0) 1))
       (assert-ok "dedicated :low lane added" (fx= (qos/qos-spawn-lane s ':low 1) 2))
       (assert-ok "dedicated lane serves" (equal (qos/qos-call s ':low 77777 30000) (work 77777)))
-      (assert-ok "reprio sched stop" (qos/qos-sched-stop s))
-      (print "  reprioritize + crash isolation + lane growth ok")
-      t)))
+      (finish-sched "reprio sched stop" s "  reprioritize + crash isolation + lane growth ok"))))
 
 ;; Promoting a queued :low task to :high runs it at once on the idle reserved :high worker while the
 ;; only general worker is still busy with a long blocker.
@@ -404,9 +395,8 @@
     (assert-ok "promoted task runs before blocker" (equal (rep-id-lane first) (cons lo ':high)))
     (assert-ok "promoted task dispatched immediately" (fx< el 200))
     (assert-ok "blocker completes" (equal (rep-id-lane rest) (cons blk ':normal)))
-    (assert-ok "wakeup sched stop" (qos/qos-sched-stop s))
-    (print (cat "  reprioritize wakeup ok (promoted task done in " (str el) " ms on idle reserved worker)"))
-    t))
+    (finish-sched "wakeup sched stop" s
+      (cat "  reprioritize wakeup ok (promoted task done in " (str el) " ms on idle reserved worker)"))))
 
 ;; The lane cap bounds both submission and reprioritization into a full lane.
 (def- test-lane-cap ((ms-spin i64)) -> bool (!io !fs-ro !exec !try !actors)
@@ -428,9 +418,7 @@
     (assert-ok "submit into full lane rejected" (equal (rep-id-lane rej) (cons h3 ':failed)))
     (assert-ok "rejected counted" (fx= (get-or st "rejected" 0) 1))
     (assert-ok "other tasks complete once each" (equal ids (sort-asc (list blk h1 h2 lo) nil)))
-    (assert-ok "cap sched stop" (qos/qos-sched-stop s))
-    (print "  lane cap ok (submit + reprioritize bounded)")
-    t))
+    (finish-sched "cap sched stop" s "  lane cap ok (submit + reprioritize bounded)")))
 
 ;; Messages from helper submitters.
 (data SubRep
@@ -659,8 +647,8 @@
       ((qos/QosGot v) (recv-n ch (fx- n 1) (cons v acc)))
       (_ (reverse acc)))))
 
-;; Poll channel stats until key reaches want (or about 10 s pass).
-(def- wait-stat ((ch Chan) (key str) (want i64) (tries i64)) -> bool (!io !actors)
+;; Poll channel stats (of any item type) until key reaches want (or about 10 s pass).
+(def- (wait-stat a) ((ch (pid (qos/QosChanCmd a))) (key str) (want i64) (tries i64)) -> bool (!io !actors)
   (cond
     ((fx= (get-or (qos/qos-chan-stats ch) key -1) want) t)
     ((fx<= tries 0) nil)
@@ -673,13 +661,10 @@
     ((list 'down p _) :when (equal p ch) t)
     ((:after ms) nil)))
 
-;; Producer helper: fill to the high watermark, then block on one more send and report.
+;; Producer helper: fill to the high watermark, then block on one more send (999) and report.
 (def- blocked-producer ((ch Chan) (boss (pid ChanRep)) (tag sym) (timeout-ms i64)) -> bool (!io !actors)
   (fill-until-full ch 100 0)
-  (send boss (ChanReady tag))
-  (let* ((t0 (sys-time-ns))
-         (r (qos/qos-send-backpressure ch 999 timeout-ms)))
-    (send boss (ChanSendRep tag r (ms-since t0)))))
+  (parked-producer ch boss tag 999 timeout-ms))
 
 ;; Producer helper that only blocks (the channel is already full) and reports.
 (def- parked-producer ((ch Chan) (boss (pid ChanRep)) (tag sym) (v i64) (timeout-ms i64)) -> bool (!io !actors)
@@ -922,7 +907,7 @@
 
 ;; Kill the guard of a quota actor spawned with body; the actor must die (its pid monitored) and exactly
 ;; one :guard_down QosDown with the last usage must follow.
-(def- guard-kill-case ((me (pid qos/QosNotice)) (id sym) (body (fn (qos/QosMeter) i64 (!actors !try))) (used i64)) -> bool (!io !fs-ro !actors !try)
+(def- guard-kill-case ((me (pid qos/QosNotice)) (id sym) (body (fn (qos/QosMeter) i64 (!actors !try))) (used i64) (what str)) -> bool (!io !fs-ro !actors !try)
   (let* (((h (qos/QosHandle sym)) (qos/qos-spawn-quota me id 65536 body))
          (w (qos/qoshandle-worker h))
          (_m (monitor w))
@@ -932,7 +917,7 @@
          (dead (recv-match ((list 'down p _) :when (equal p w) t) ((:after 10000) nil))))
     (assert-ok "guard kill still notifies" (eq (get-or (downs-why d) id ':none) ':guard_down))
     (assert-ok "guard kill reports the last usage" (fx= (get-or (downs-used d) id -1) used))
-    (assert-ok "guard kill kills the guarded actor" dead)
+    (assert-ok (cat "guard kill kills the " what) dead)
     (recv-match
       ((qos/QosDown _ _ _ _ _) (assert-ok "exactly one notice after a guard kill" nil))
       ((:after 50) t))
@@ -941,22 +926,10 @@
 ;; Killing the guard fails closed: through its link for a plain actor, and through the hidden notifier's
 ;; untrappable kill for an actor that traps exits; exactly one :guard_down reaches the supervisor.
 (def- test-guard-kill ((me (pid qos/QosNotice))) -> bool (!io !fs-ro !actors !try)
-  (guard-kill-case me 'plain plain-sleeper 4096)
-  (let* (((h (qos/QosHandle sym)) (qos/qos-spawn-quota me 'trap 65536 trapper))
-         (w (qos/qoshandle-worker h))
-         (_m (monitor w))
-         (_s (sleep-ms 50))
-         (_k (sup/exit-actor (qos/qoshandle-guard h) 'kill))
-         (d (gather-downs 1 (no-downs)))
-         (dead (recv-match ((list 'down p _) :when (equal p w) t) ((:after 10000) nil))))
-    (assert-ok "guard kill still notifies" (eq (get-or (downs-why d) 'trap ':none) ':guard_down))
-    (assert-ok "guard kill reports the last usage" (fx= (get-or (downs-used d) 'trap -1) 2048))
-    (assert-ok "guard kill kills the exit-trapping actor" dead)
-    (recv-match
-      ((qos/QosDown _ _ _ _ _) (assert-ok "exactly one notice after a guard kill" nil))
-      ((:after 50) t))
-    (print "  guard kill fails closed (plain + exit-trapping actor killed, :guard_down delivered once)")
-    t))
+  (guard-kill-case me 'plain plain-sleeper 4096 "guarded actor")
+  (guard-kill-case me 'trap trapper 2048 "exit-trapping actor")
+  (print "  guard kill fails closed (plain + exit-trapping actor killed, :guard_down delivered once)")
+  t)
 
 ;; Value of a QosDone reply, or -1.
 (def- rep-val ((rep (? (qos/QosReply i64)))) -> i64
@@ -984,9 +957,7 @@
     (assert-ok "other scheduler's reply kept for its own await" (fx= (rep-val rep2) 7000005))
     (assert-ok "any-id await stays per scheduler" (and (fx= (rep-val a1) (work 9)) (fx= (rep-val a2) 7000009)))
     (assert-ok "cross sched stop 1" (qos/qos-sched-stop s1))
-    (assert-ok "cross sched stop 2" (qos/qos-sched-stop s2))
-    (print "  colliding ids across schedulers never cross (qos-call + qos-await)")
-    t))
+    (finish-sched "cross sched stop 2" s2 "  colliding ids across schedulers never cross (qos-call + qos-await)")))
 
 ;; Result of a helper's untimed qos-call (-1 for nil) and how long it took.
 (data CallRep
@@ -1031,9 +1002,7 @@
     (assert-ok "the submitter can reprioritize" mine)
     (assert-ok "task ran on the owner's lane" (not (null (member (cons lo ':normal) outs))))
     (assert-ok "blocker done" (not (null (member (cons blk ':normal) outs))))
-    (assert-ok "owner reprio sched stop" (qos/qos-sched-stop s))
-    (print "  reprioritization is owner-only")
-    t))
+    (finish-sched "owner reprio sched stop" s "  reprioritization is owner-only")))
 
 ;; A submit stamped ahead of the dispatcher's clock still runs (its head wait clamps to 0 instead of
 ;; reading as an empty lane) and reports a non-negative wait.
@@ -1050,9 +1019,7 @@
     (assert-ok "future-stamped task runs" (fx= (rep-val rep) (work 321)))
     (assert-ok "reported wait never negative" (fx>= (rep-wait rep) 0))
     (assert-ok "blocker completes" (fx= (rep-val b) (work (fx* ms-spin 50))))
-    (assert-ok "future stamp sched stop" (qos/qos-sched-stop s))
-    (print "  future submit stamp clamped (task served, wait >= 0)")
-    t))
+    (finish-sched "future stamp sched stop" s "  future submit stamp clamped (task served, wait >= 0)")))
 
 ;; Arbitrarily deep payload for the wire-depth regressions.
 (data Nest
@@ -1107,7 +1074,7 @@
          ((boss (pid CallRep)) (self))
          (_w (spawn (lambda () (deep-waiter ch2 boss)) nil))
          (_r (recv-match ((CallDone 0 0) t) ((:after 30000) nil)))
-         (_p (wait-stat-nest ch2 "waiting" 1 2000))
+         (_p (wait-stat ch2 "waiting" 1 2000))
          (sent2 (qos/qos-try-send ch2 (nest k (NLeaf))))
          (got2 (recv-match ((CallDone d 1) d) ((:after 30000) -2))))
     (sup/exit-actor sink 'kill)
@@ -1122,16 +1089,8 @@
     (assert-ok "deep item handed straight to a blocked consumer"
       (and (match sent2 ((qos/QosAccepted _) t) (_ nil)) (fx= got2 k)))
     (assert-ok "deep payload chan close" (and (qos/qos-chan-close ch) (qos/qos-chan-close ch2)))
-    (assert-ok "deep payload sched stop" (qos/qos-sched-stop s))
-    (print (cat "  wire-depth payloads (" (str k) " levels) fail closed; dispatcher + broker survive"))
-    t))
-
-;; Poll a Nest channel's stats until key reaches want.
-(def- wait-stat-nest ((ch NestChan) (key str) (want i64) (tries i64)) -> bool (!io !actors)
-  (cond
-    ((fx= (get-or (qos/qos-chan-stats ch) key -1) want) t)
-    ((fx<= tries 0) nil)
-    (t (progn (sleep-ms 5) (wait-stat-nest ch key want (fx- tries 1))))))
+    (finish-sched "deep payload sched stop" s
+      (cat "  wire-depth payloads (" (str k) " levels) fail closed; dispatcher + broker survive"))))
 
 ;; Local id of a pid printed as "#<pid:N.L>".
 (def- pid-local ((s str) (i i64) (acc i64)) -> i64

@@ -8,6 +8,7 @@
 
 (import acr_tls :as tls)
 (import acr_net :as net)
+(import acr_pure_helpers :only (hex))
 
 ;; ============================================================================
 ;; Helpers
@@ -20,24 +21,6 @@
 ;; Convert an expected success into a checked, nonnullable test value.
 (def- (need v) ((label str) (value (? v))) -> v
   (if (null value) (error (cat "t34 FAIL (nil): " label)) value))
-
-;; Convert one hexadecimal digit to a nibble.
-(def- hex-digit ((c i64)) -> i64
-  (cond
-    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-    (t 0)))
-
-;; Decode a hexadecimal fixture from right to left.
-(def- hex-loop ((s str) (i i64) (acc (list str))) -> str
-  (if (fx< i 0) (bytes-concat acc)
-    (hex-loop s (fx- i 2)
-      (cons (bytes-byte (fxor (fxshl (hex-digit (byte s i)) 4) (hex-digit (byte s (fx+ i 1))))) acc))))
-
-;; Decode an even-length hexadecimal fixture.
-(def- hex ((s str)) -> str
-  (hex-loop s (fx- (len s) 2) nil))
 
 ;; Flip the lowest bit of byte i without changing the length.
 (def- flip-at ((s str) (i i64)) -> str
@@ -217,6 +200,10 @@
               (if (equal curve-oid "") "" (d-wrap 160 (d-oid curve-oid)))
               (if (equal pub "") "" (d-wrap 161 (d-bits pub))))))
 
+;; Require that the key parser rejects der wrapped as an "EC PRIVATE KEY" PEM block.
+(def- ec-key-rejected ((label str) (der str)) -> bool
+  (assert-ok label (null (tls/acr-tls-parse-ec-key (pem "EC PRIVATE KEY" der)))))
+
 ;; RFC 6979 vectors, round trips, invalid scalars, and SEC 1 / PKCS #8 parsing edge cases.
 (def- test-ecdsa () -> bool !io
   (print "[ECDSA-P256 RFC 6979 and EC keys]")
@@ -266,27 +253,17 @@
       (assert-ok "SEC1 kind and scalar" (and (eq (car k1) 'p256) (equal (cdr k1) d)))
       (assert-ok "PKCS8 P-256" (and (eq (car k2) 'p256) (equal (cdr k2) d)))
       (assert-ok "PKCS8 Ed25519" (and (eq (car k3) 'ed25519) (equal (cdr k3) seed)))
-      (assert-ok "SEC1 without public key" (not (null (tls/acr-tls-parse-ec-key
-                                                       (pem "EC PRIVATE KEY" (sec1-der d "2a8648ce3d030107" ""))))))
-      (assert-ok "SEC1 without curve rejected"
-        (null (tls/acr-tls-parse-ec-key (pem "EC PRIVATE KEY" (sec1-der d "" pub)))))
-      (assert-ok "secp256k1 curve rejected"
-        (null (tls/acr-tls-parse-ec-key (pem "EC PRIVATE KEY" (sec1-der d "2b8104000a" "")))))
-      (assert-ok "mismatched public key rejected"
-        (null (tls/acr-tls-parse-ec-key (pem "EC PRIVATE KEY" (sec1-der d "2a8648ce3d030107" (flip-at pub 40))))))
-      (assert-ok "zero scalar rejected"
-        (null (tls/acr-tls-parse-ec-key (pem "EC PRIVATE KEY" (sec1-der (hex (repeat-str "00" 32 nil)) "2a8648ce3d030107" "")))))
-      (assert-ok "scalar = n rejected"
-        (null (tls/acr-tls-parse-ec-key (pem "EC PRIVATE KEY" (sec1-der (hex n-hex) "2a8648ce3d030107" "")))))
-      (assert-ok "trailing garbage rejected"
-        (null (tls/acr-tls-parse-ec-key (pem "EC PRIVATE KEY" (cat good (hex "00"))))))
-      (assert-ok "inner trailing garbage rejected"
-        (null (tls/acr-tls-parse-ec-key
-                (pem "EC PRIVATE KEY" (d-seq (cat (hex "020101") (d-wrap 4 d) (d-wrap 160 (d-oid "2a8648ce3d030107"))
-                                                  (hex "0500")))))))
-      (assert-ok "version 2 rejected"
-        (null (tls/acr-tls-parse-ec-key (pem "EC PRIVATE KEY" (d-seq (cat (hex "020102") (d-wrap 4 d)
-                                                                      (d-wrap 160 (d-oid "2a8648ce3d030107"))))))))
+      (assert-ok "SEC1 without public key"
+        (not (null (tls/acr-tls-parse-ec-key (pem "EC PRIVATE KEY" (sec1-der d "2a8648ce3d030107" ""))))))
+      (ec-key-rejected "SEC1 without curve rejected" (sec1-der d "" pub))
+      (ec-key-rejected "secp256k1 curve rejected" (sec1-der d "2b8104000a" ""))
+      (ec-key-rejected "mismatched public key rejected" (sec1-der d "2a8648ce3d030107" (flip-at pub 40)))
+      (ec-key-rejected "zero scalar rejected" (sec1-der (hex (repeat-str "00" 32 nil)) "2a8648ce3d030107" ""))
+      (ec-key-rejected "scalar = n rejected" (sec1-der (hex n-hex) "2a8648ce3d030107" ""))
+      (ec-key-rejected "trailing garbage rejected" (cat good (hex "00")))
+      (ec-key-rejected "inner trailing garbage rejected"
+        (d-seq (cat (hex "020101") (d-wrap 4 d) (d-wrap 160 (d-oid "2a8648ce3d030107")) (hex "0500"))))
+      (ec-key-rejected "version 2 rejected" (d-seq (cat (hex "020102") (d-wrap 4 d) (d-wrap 160 (d-oid "2a8648ce3d030107")))))
       (assert-ok "unterminated PEM rejected"
         (null (tls/acr-tls-parse-ec-key (cat "-----BEGIN EC PRIVATE KEY-----\n" (b64-loop good 0 nil)))))
       (assert-ok "encrypted PEM rejected"
@@ -311,35 +288,23 @@
 (def- test-ecdsa-ct () -> bool !io
   (print "[ECDSA-P256 constant-time fixed-limb signing]")
   (ct-vector "one" "0000000000000000000000000000000000000000000000000000000000000001"
-    (cat "304502200CFAA95E1794AD8D3AA1CA8E5D27EBD40CF8DE2CA18503B0D1A6C8F70AB8347"
-         "7022100B1AF3C730B7519B7ADB70981555978CA965313034BEEE3AC0D3F9B07A0C197BB")
-    (cat "046B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C29"
-         "64FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5"))
+    "304502200CFAA95E1794AD8D3AA1CA8E5D27EBD40CF8DE2CA18503B0D1A6C8F70AB83477022100B1AF3C730B7519B7ADB70981555978CA965313034BEEE3AC0D3F9B07A0C197BB"
+    "046B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C2964FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5")
   (ct-vector "nm1" "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632550"
-    (cat "304502205F1E9C424A539E5959E47D99FAF8E47959D506D81FD87BE3D87D7E7B0AB0C6D"
-         "D022100DA19E0727CD707A2E64555B29AD2F1838383176F680845CC5BAC2C2947F54827")
-    (cat "046B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C29"
-         "6B01CBD1C01E58065711814B583F061E9D431CCA994CEA1313449BF97C840AE0A"))
+    "304502205F1E9C424A539E5959E47D99FAF8E47959D506D81FD87BE3D87D7E7B0AB0C6DD022100DA19E0727CD707A2E64555B29AD2F1838383176F680845CC5BAC2C2947F54827"
+    "046B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296B01CBD1C01E58065711814B583F061E9D431CCA994CEA1313449BF97C840AE0A")
   (ct-vector "top" "8000000000000000000000000000000000000000000000000000000000000000"
-    (cat "304402206FF977AE0310DDC387BE4C0B46FBDE06EE3DF6A8634162A1AB02F0D385DCD6"
-         "D5022006B57114FA41C2B0CAAAD5ECB19886CC8FB3013FD2B2DBD1A01AD407C73AC6A3")
-    (cat "0477B20A912E6B23135066E911891524BC4EFE3560E3E92350B52DEC8F375F2B5"
-         "4A3DC291825CEA3F7F7B10BFCDD038A72DF623DA1E850E0F1CAA801FCD6CC67FF"))
+    "304402206FF977AE0310DDC387BE4C0B46FBDE06EE3DF6A8634162A1AB02F0D385DCD6D5022006B57114FA41C2B0CAAAD5ECB19886CC8FB3013FD2B2DBD1A01AD407C73AC6A3"
+    "0477B20A912E6B23135066E911891524BC4EFE3560E3E92350B52DEC8F375F2B54A3DC291825CEA3F7F7B10BFCDD038A72DF623DA1E850E0F1CAA801FCD6CC67FF")
   (ct-vector "small" "0000000000000000000000000000000000000000000000000000000100000001"
-    (cat "304502202F9A03A04136F22014E5CFA1B4F97ED9629073C31050F943EA72733EEE438EB"
-         "B022100CEA35C2AE1D6EE7CD2160040E43A76236888B0DF1D01C4F280FE8E89D11C118E")
-    (cat "04E35798220CEDC02A608548C24AA7358F830895E4FCCC3AC216FC51FF8101E6E"
-         "4700F948E1F433A2DF3E4B396768A3299F0570BEDC523E6EFAAD2B99852C392C3"))
+    "304502202F9A03A04136F22014E5CFA1B4F97ED9629073C31050F943EA72733EEE438EBB022100CEA35C2AE1D6EE7CD2160040E43A76236888B0DF1D01C4F280FE8E89D11C118E"
+    "04E35798220CEDC02A608548C24AA7358F830895E4FCCC3AC216FC51FF8101E6E4700F948E1F433A2DF3E4B396768A3299F0570BEDC523E6EFAAD2B99852C392C3")
   (ct-vector "nibbles" "0123456789ABCDEFFEDCBA9876543210F0E1D2C3B4A5968778695A4B3C2D1E0F"
-    (cat "3045022009BE31F0B9A3EF95B373FBD680B5C349E396C8923FDD049C37F7AA505A97932"
-         "60221008B8B90A83D1AE0F76582B565DD072DD29625674BC622C11EE3E38472348E353F")
-    (cat "049D2DBCDE0267166BDDE8A93EC3F1CB17D307ACB3D35CD1E0923D67A38F068F4"
-         "AC7C145D38658D1271BC74C8267C2BDCCD76F24B7ABC857B1C1C8FC9E3E41A383"))
+    "3045022009BE31F0B9A3EF95B373FBD680B5C349E396C8923FDD049C37F7AA505A9793260221008B8B90A83D1AE0F76582B565DD072DD29625674BC622C11EE3E38472348E353F"
+    "049D2DBCDE0267166BDDE8A93EC3F1CB17D307ACB3D35CD1E0923D67A38F068F4AC7C145D38658D1271BC74C8267C2BDCCD76F24B7ABC857B1C1C8FC9E3E41A383")
   (ct-vector "nm2p" "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E83F3B9CAC2FC632551"
-    (cat "3044022018125CAC465C05EDA627BB6CEEF47F282F29340BE1BC6C26166F8504E2D724"
-         "28022030A955A17A1473D402B3A4C7534E0E032E03D3848A48885C773136373BF05E0D")
-    (cat "040FA822BC2811AAA58492592E326E25DE29493BAAAD651F7E90E75CB48E14DB6"
-         "3400BB5160A2457F390B52B434C20E774CB4E59B0AF017D0A1BEEDBABA0B9D118"))
+    "3044022018125CAC465C05EDA627BB6CEEF47F282F29340BE1BC6C26166F8504E2D72428022030A955A17A1473D402B3A4C7534E0E032E03D3848A48885C773136373BF05E0D"
+    "040FA822BC2811AAA58492592E326E25DE29493BAAAD651F7E90E75CB48E14DB63400BB5160A2457F390B52B434C20E774CB4E59B0AF017D0A1BEEDBABA0B9D118")
   (assert-ok "ct d = n + 1 rejected"
     (null (tls/ecdsa-p256-public-key (hex "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632552"))))
   (assert-ok "ct 33-byte d rejected" (null (tls/ecdsa-p256-sign (cat (hex "00") (rfc6979-d)) "x")))
@@ -371,7 +336,7 @@
 
 ;; Run one loopback handshake, optionally sending a KeyUpdate (requesting the peer's) before "ping".
 ;; Returns (client-result . server-result) where client-result is the reply text or a failure tag.
-(def- loopback-ku ((cert str) (key str) (sopts (map sym str)) (copts (map sym str)) (ku bool)) -> (pair str (list str))
+(def- loopback ((cert str) (key str) (sopts (map sym str)) (copts (map sym str)) (ku bool)) -> (pair str (list str))
   (!io !fs-ro !actors)
   (let* ((lr (need "listen" (net/acr-tcp-listen 0)))
          (lfd (car lr)) (port (cdr lr)) (parent (self))
@@ -390,10 +355,9 @@
     (net/acr-tcp-close lfd)
     (cons client server)))
 
-;; Run one loopback handshake without KeyUpdate.
-(def- loopback ((cert str) (key str) (sopts (map sym str)) (copts (map sym str))) -> (pair str (list str))
-  (!io !fs-ro !actors)
-  (loopback-ku cert key sopts copts nil))
+;; Client options base plus a certificate (under field 'client-cert-der or 'client-cert-pem), its key and key kind.
+(def- with-id ((base (map sym str)) (field sym) (cert str) (key str) (kind str)) -> (map sym str)
+  (put (put (put base field cert) 'client-key key) 'client-key-kind kind))
 
 ;; Pure-Alien PKI: an Ed25519 root and intermediates, a P-256 server leaf, and client leaves for every
 ;; acceptance and rejection path.
@@ -401,9 +365,9 @@
   (print "[Pure-Alien TLS 1.3: AES-128-GCM, P-256, ALPN, mTLS]")
   (let* ((root (ed-ident "t34-Root")) (other (ed-ident "t34-Other"))
          (inter (ed-ident "t34-Client-Int")) (bad-inter (ed-ident "t34-Server-Only-Int"))
-         (srv (p256-ident (rfc6979-d) "localhost"))
+         (srv (p256-ident (rfc6979-d) "localhost")) (sk (ident-key srv))
          (cli-p (p256-ident (hex "0101010101010101010101010101010101010101010101010101010101010101") "client-p256"))
-         (cli-e (ed-ident "client-ed"))
+         (cli-e (ed-ident "client-ed")) (pk (ident-key cli-p)) (ek (ident-key cli-e))
          (root-pem (pem "CERTIFICATE" (issue 1 root root (ca-exts nil))))
          (srv-der (issue 2 root srv (leaf-exts (list (kp-server)) "localhost")))
          (cli-p-der (issue 3 root cli-p (leaf-exts (list (kp-client)) "")))
@@ -417,39 +381,34 @@
          (sopts (map 'key-kind "p256" 'alpn "h2,http/1.1" 'cipher-pref "aes128gcm"
                      'client-ca-pem root-pem 'require-client-cert "1"))
          (base (map 'ca-pem root-pem 'alpn "http/1.1,h2" 'cipher-pref "aes128gcm"))
-         (with-p (put (put (put base 'client-cert-der cli-p-der) 'client-key (ident-key cli-p)) 'client-key-kind "p256"))
-         (r1 (loopback srv-der (ident-key srv) sopts with-p)))
+         (with-p (with-id base 'client-cert-der cli-p-der pk "p256"))
+         (r1 (loopback srv-der sk sopts with-p nil)))
     ;; Valid P-256 client: server preference picks h2 although the client lists http/1.1 first.
     (assert-ok "mTLS P-256 client reply" (equal (car r1) "pong h2 4865"))
     (assert-ok "mTLS P-256 server result" (equal (car (cdr r1)) "ok"))
     (assert-ok "server saw h2 + AES-128-GCM" (equal (cdr (cdr r1)) (list "h2" "4865" cli-p-der)))
     ;; KeyUpdate in both directions under AES-128-GCM keys (16-byte traffic keys after rotation).
-    (assert-ok "AES-128-GCM KeyUpdate" (equal (car (loopback-ku srv-der (ident-key srv) sopts with-p t)) "pong h2 4865"))
+    (assert-ok "AES-128-GCM KeyUpdate" (equal (car (loopback srv-der sk sopts with-p t)) "pong h2 4865"))
     ;; Valid Ed25519 client given as PEM.
     (let* ((with-e (put (put base 'client-cert-pem (pem "CERTIFICATE" cli-e-der))
                      'client-key-pem (pem "PRIVATE KEY" (d-seq (cat (hex "020100") (d-seq (d-oid "2b6570"))
-                                                                     (d-wrap 4 (d-wrap 4 (ident-key cli-e))))))))
-           (r (loopback srv-der (ident-key srv) sopts with-e)))
+                                                                     (d-wrap 4 (d-wrap 4 ek)))))))
+           (r (loopback srv-der sk sopts with-e nil)))
       (assert-ok "mTLS Ed25519 PEM client" (and (equal (car r) "pong h2 4865") (equal (nth 3 (cdr r)) cli-e-der))))
     ;; Client chain through a clientAuth intermediate.
-    (let* ((chain-pem (cat (pem "CERTIFICATE" via-inter) (pem "CERTIFICATE" inter-der)))
-           (with-chain (put (put (put base 'client-cert-pem chain-pem) 'client-key (ident-key cli-e))
-                         'client-key-kind "ed25519"))
-           (r (loopback srv-der (ident-key srv) sopts with-chain)))
-      (assert-ok "mTLS via intermediate" (equal (car (cdr r)) "ok")))
+    (let ((chain-pem (cat (pem "CERTIFICATE" via-inter) (pem "CERTIFICATE" inter-der))))
+      (assert-ok "mTLS via intermediate"
+        (equal (car (cdr (loopback srv-der sk sopts (with-id base 'client-cert-pem chain-pem ek "ed25519") nil))) "ok")))
     ;; Fail-closed client authentication.
-    (let ((r (loopback srv-der (ident-key srv) sopts base)))
+    (let ((r (loopback srv-der sk sopts base nil)))
       (assert-ok "missing client cert rejected" (and (equal (car (cdr r)) "fail") (not (fx= (string-find (car r) "pong" 0) 0)))))
-    (let ((r (loopback srv-der (ident-key srv) sopts
-               (put (put (put base 'client-cert-der untrusted) 'client-key (ident-key cli-p)) 'client-key-kind "p256"))))
+    (let ((r (loopback srv-der sk sopts (with-id base 'client-cert-der untrusted pk "p256") nil)))
       (assert-ok "untrusted client rejected" (and (equal (car (cdr r)) "fail") (not (fx= (string-find (car r) "pong" 0) 0)))))
-    (let ((r (loopback srv-der (ident-key srv) sopts
-               (put (put (put base 'client-cert-der wrong-eku) 'client-key (ident-key cli-p)) 'client-key-kind "p256"))))
-      (assert-ok "serverAuth-only client rejected" (equal (car (cdr r)) "fail")))
-    (let* ((bad-chain (cat (pem "CERTIFICATE" via-bad) (pem "CERTIFICATE" bad-inter-der)))
-           (r (loopback srv-der (ident-key srv) sopts
-                (put (put (put base 'client-cert-pem bad-chain) 'client-key (ident-key cli-e)) 'client-key-kind "ed25519"))))
-      (assert-ok "serverAuth-only intermediate rejected" (equal (car (cdr r)) "fail")))
+    (assert-ok "serverAuth-only client rejected"
+      (equal (car (cdr (loopback srv-der sk sopts (with-id base 'client-cert-der wrong-eku pk "p256") nil))) "fail"))
+    (let ((bad-chain (cat (pem "CERTIFICATE" via-bad) (pem "CERTIFICATE" bad-inter-der))))
+      (assert-ok "serverAuth-only intermediate rejected"
+        (equal (car (cdr (loopback srv-der sk sopts (with-id base 'client-cert-pem bad-chain ek "ed25519") nil))) "fail")))
     ;; Four cross-signing self-issued CAs sharing one key would allow 4^16 paths without cycle pruning;
     ;; the untrusted chain must be rejected promptly, and over-long client chains are refused outright.
     (let* ((loop-ca (ed-ident "t34-Loop"))
@@ -459,50 +418,46 @@
                        (pem "CERTIFICATE" (issue 24 loop-ca loop-ca (ca-exts nil)))))
            (leaf (pem "CERTIFICATE" (issue 25 loop-ca cli-e (leaf-exts (list (kp-client)) ""))))
            (t0 (sys-time-ns))
-           (r (loopback srv-der (ident-key srv) sopts
-                (put (put (put base 'client-cert-pem (cat leaf loops)) 'client-key (ident-key cli-e))
-                  'client-key-kind "ed25519")))
+           (r (loopback srv-der sk sopts (with-id base 'client-cert-pem (cat leaf loops) ek "ed25519") nil))
            (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
       (assert-ok "cross-signed CA loop rejected" (equal (car (cdr r)) "fail"))
       (assert-ok "cross-signed CA loop bounded" (fx< ms 20000)))
-    (let* ((long (cat (pem "CERTIFICATE" via-inter) (repeat-str (pem "CERTIFICATE" inter-der) 5 nil)))
-           (r (loopback srv-der (ident-key srv) sopts
-                (put (put (put base 'client-cert-pem long) 'client-key (ident-key cli-e)) 'client-key-kind "ed25519"))))
-      (assert-ok "over-long client chain rejected" (equal (car (cdr r)) "fail")))
-    (let ((r (loopback srv-der (ident-key srv) sopts
-               (put (put (put base 'client-cert-der cli-p-der) 'client-key (ident-key cli-e)) 'client-key-kind "ed25519"))))
-      (assert-ok "key not matching certificate rejected" (equal (car (cdr r)) "fail")))
+    (let ((long (cat (pem "CERTIFICATE" via-inter) (repeat-str (pem "CERTIFICATE" inter-der) 5 nil))))
+      (assert-ok "over-long client chain rejected"
+        (equal (car (cdr (loopback srv-der sk sopts (with-id base 'client-cert-pem long ek "ed25519") nil))) "fail")))
+    (assert-ok "key not matching certificate rejected"
+      (equal (car (cdr (loopback srv-der sk sopts (with-id base 'client-cert-der cli-p-der ek "ed25519") nil))) "fail"))
     ;; Optional client authentication accepts an anonymous client but still verifies a presented one.
     (let* ((optional (put (put (put (map 'key-kind "p256") 'alpn "h2") 'client-ca-pem root-pem) 'cipher-pref ""))
-           (r (loopback srv-der (ident-key srv) optional (map 'ca-pem root-pem))))
+           (r (loopback srv-der sk optional (map 'ca-pem root-pem) nil)))
       (assert-ok "optional mTLS anonymous" (and (equal (car (cdr r)) "ok") (equal (nth 3 (cdr r)) ""))))
     ;; Plain server: ChaCha20 default order, no ALPN agreed when only the client offers it.
-    (let ((r (loopback srv-der (ident-key srv) (map 'key-kind "p256") (map 'ca-pem root-pem 'alpn "h2"))))
-      (assert-ok "default suite and no ALPN" (equal (car r) "pong  4867")))
+    (assert-ok "default suite and no ALPN"
+      (equal (car (loopback srv-der sk (map 'key-kind "p256") (map 'ca-pem root-pem 'alpn "h2") nil)) "pong  4867"))
     ;; ALPN mismatch fails closed (RFC 7301 no_application_protocol).
-    (let ((r (loopback srv-der (ident-key srv) (map 'key-kind "p256" 'alpn "h2") (map 'ca-pem root-pem 'alpn "spdy/3"))))
+    (let ((r (loopback srv-der sk (map 'key-kind "p256" 'alpn "h2") (map 'ca-pem root-pem 'alpn "spdy/3") nil)))
       (assert-ok "ALPN mismatch rejected" (and (equal (car (cdr r)) "fail") (equal (car r) "connect-fail"))))
     ;; Suite restriction mismatch fails closed.
-    (let ((r (loopback srv-der (ident-key srv) (map 'key-kind "p256" 'cipher-pref "chacha20")
-               (map 'ca-pem root-pem 'cipher-pref "aes128gcm"))))
-      (assert-ok "suite mismatch rejected" (equal (car r) "connect-fail")))
+    (assert-ok "suite mismatch rejected"
+      (equal (car (loopback srv-der sk (map 'key-kind "p256" 'cipher-pref "chacha20")
+                    (map 'ca-pem root-pem 'cipher-pref "aes128gcm") nil)) "connect-fail"))
     ;; Server identity is still verified: wrong CA bundle fails.
-    (let ((r (loopback srv-der (ident-key srv) (map 'key-kind "p256")
-               (map 'ca-pem (pem "CERTIFICATE" (issue 11 other other (ca-exts nil)))))))
-      (assert-ok "untrusted server rejected" (equal (car r) "connect-fail")))
+    (assert-ok "untrusted server rejected"
+      (equal (car (loopback srv-der sk (map 'key-kind "p256")
+                    (map 'ca-pem (pem "CERTIFICATE" (issue 11 other other (ca-exts nil)))) nil)) "connect-fail"))
     ;; Invalid options are refused before any socket I/O.
     (assert-ok "bad ALPN option" (null (tls/acr-tls-connect-opts "127.0.0.1" 1 "localhost" (map 'alpn "h2,,x"))))
     (assert-ok "bad suite option" (null (tls/acr-tls-connect-opts "127.0.0.1" 1 "localhost" (map 'cipher-pref "rc4"))))
     (assert-ok "incomplete identity" (null (tls/acr-tls-connect-opts "127.0.0.1" 1 "localhost" (map 'client-cert-der cli-p-der))))
     (assert-ok "bad timeout" (null (tls/acr-tls-connect-opts "127.0.0.1" 1 "localhost" (map 'timeout-ms "1s"))))
-    (let ((lr (need "listen2" (net/acr-tcp-listen 0))))
-      (assert-ok "require without CA" (null (tls/acr-tls-accept-opts (car lr) srv-der (ident-key srv)
-                                               (map 'key-kind "p256" 'require-client-cert "1"))))
-      (assert-ok "unknown key kind" (null (tls/acr-tls-accept-opts (car lr) srv-der (ident-key srv) (map 'key-kind "rsa"))))
-      (assert-ok "bad server ALPN" (null (tls/acr-tls-accept-opts (car lr) srv-der (ident-key srv) (map 'alpn ","))))
-      (assert-ok "out-of-range P-256 key" (null (tls/acr-tls-accept-opts (car lr) srv-der (hex (repeat-str "FF" 32 nil))
-                                                  (map 'key-kind "p256"))))
-      (net/acr-tcp-close (car lr)))
+    (let ((lfd (car (need "listen2" (net/acr-tcp-listen 0)))))
+      (assert-ok "require without CA"
+        (null (tls/acr-tls-accept-opts lfd srv-der sk (map 'key-kind "p256" 'require-client-cert "1"))))
+      (assert-ok "unknown key kind" (null (tls/acr-tls-accept-opts lfd srv-der sk (map 'key-kind "rsa"))))
+      (assert-ok "bad server ALPN" (null (tls/acr-tls-accept-opts lfd srv-der sk (map 'alpn ","))))
+      (assert-ok "out-of-range P-256 key"
+        (null (tls/acr-tls-accept-opts lfd srv-der (hex (repeat-str "FF" 32 nil)) (map 'key-kind "p256"))))
+      (net/acr-tcp-close lfd))
     (print "  AES-128-GCM + P-256 + ALPN h2 + mTLS pass; missing/untrusted/wrong-EKU clients fail closed: PASS") t))
 
 ;; ============================================================================
@@ -590,7 +545,7 @@
 
 ;; Alien client against openssl s_server -www with extra arguments, optionally sending a KeyUpdate that
 ;; requests OpenSSL's own first: (list reply suite alpn peer-leaf), reply "" when the exchange failed.
-(def- client-vs-s-server-ku ((dir str) (extra (list str)) (opts (map sym str)) (ku bool)) -> (list str) (!io !fs-ro !exec)
+(def- client-vs-s-server ((dir str) (extra (list str)) (opts (map sym str)) (ku bool)) -> (list str) (!io !fs-ro !exec)
   (let* ((args (append (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_server" "-accept" "127.0.0.1:0"
                              "-cert" (cat dir "/srv.pem") "-key" (cat dir "/srv.key") "-tls1_3"
                              "-naccept" "1" "-www")
@@ -610,14 +565,13 @@
     (proc-wait srv)
     res))
 
-;; Alien client against openssl s_server without a KeyUpdate.
-(def- client-vs-s-server ((dir str) (extra (list str)) (opts (map sym str))) -> (list str) (!io !fs-ro !exec)
-  (client-vs-s-server-ku dir extra opts nil))
-
 ;; File descriptor of a connection for cleanup after a failed read (pattern match over all 11 fields).
 (def- tls-fd ((conn tls/TLSConnection)) -> i64
   (match conn
     ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)))
+
+;; True when an s_server exchange returned the "HTTP/1.0 200 ok" status page.
+(def- www-ok ((r (list str))) -> bool (fx= (string-find (car r) "HTTP/1.0 200 ok" 0) 0))
 
 ;; The Alien client negotiates AES-128-GCM + ALPN with OpenSSL, verifies its P-256 chain and presents
 ;; P-256 client certificates; a missing certificate is refused by OpenSSL.
@@ -625,22 +579,18 @@
   (let* ((ca (cat dir "/root.pem"))
          (aes (list "-ciphersuites" "TLS_AES_128_GCM_SHA256" "-alpn" "h2"))
          (mtls (append aes (list "-Verify" "2" "-CAfile" ca)))
-         (r1 (client-vs-s-server dir aes (map 'ca-pem ca 'alpn "http/1.1,h2"))))
-    (assert-ok "s_server AES-128-GCM reply" (fx= (string-find (car r1) "HTTP/1.0 200 ok" 0) 0))
-    (assert-ok "s_server metadata"
-      (equal (cdr r1) (list "4865" "h2" (pem-file-der (cat dir "/srv.pem")))))
-    (assert-ok "s_server AES-128-GCM KeyUpdate"
-      (fx= (string-find (car (client-vs-s-server-ku dir aes (map 'ca-pem ca) t)) "HTTP/1.0 200 ok" 0) 0))
+         (r1 (client-vs-s-server dir aes (map 'ca-pem ca 'alpn "http/1.1,h2") nil)))
+    (assert-ok "s_server AES-128-GCM reply" (www-ok r1))
+    (assert-ok "s_server metadata" (equal (cdr r1) (list "4865" "h2" (pem-file-der (cat dir "/srv.pem")))))
+    (assert-ok "s_server AES-128-GCM KeyUpdate" (www-ok (client-vs-s-server dir aes (map 'ca-pem ca) t)))
     (assert-ok "s_server suite mismatch fails closed"
       (equal (car (client-vs-s-server dir (list "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256")
-                    (map 'ca-pem ca 'cipher-pref "aes128gcm"))) ""))
+                    (map 'ca-pem ca 'cipher-pref "aes128gcm") nil)) ""))
     (assert-ok "s_server mTLS P-256 accepted"
-      (fx= (string-find (car (client-vs-s-server dir mtls (map 'ca-pem ca 'client-cert-pem (cat dir "/cli.pem")
-                                                            'client-key-pem (cat dir "/cli.key")))) "HTTP/1.0 200 ok" 0) 0))
+      (www-ok (client-vs-s-server dir mtls (map 'ca-pem ca 'client-cert-pem (cat dir "/cli.pem") 'client-key-pem (cat dir "/cli.key")) nil)))
     (assert-ok "s_server mTLS Ed25519 accepted"
-      (fx= (string-find (car (client-vs-s-server dir mtls (map 'ca-pem ca 'client-cert-pem (cat dir "/cli-ed.pem")
-                                                            'client-key-pem (cat dir "/cli-ed.key")))) "HTTP/1.0 200 ok" 0) 0))
-    (assert-ok "s_server refuses missing client cert" (equal (car (client-vs-s-server dir mtls (map 'ca-pem ca))) ""))
+      (www-ok (client-vs-s-server dir mtls (map 'ca-pem ca 'client-cert-pem (cat dir "/cli-ed.pem") 'client-key-pem (cat dir "/cli-ed.key")) nil)))
+    (assert-ok "s_server refuses missing client cert" (equal (car (client-vs-s-server dir mtls (map 'ca-pem ca) nil)) ""))
     (print "  Alien client vs openssl s_server (AES-128-GCM, P-256, ALPN h2, mTLS): PASS") t))
 
 ;; openssl s_client (AES-128-GCM, ALPN, client certificate) against the Alien P-256 server; returns
@@ -683,11 +633,9 @@
     (assert-ok "s_client Ed25519 mTLS" (and (equal (car (car e)) "ok") (equal (cdr e) "alien")))
     (assert-ok "s_client anonymous rejected" (equal (car (car (s-client-vs-alien dir nil sopts))) "fail"))
     (assert-ok "s_client foreign root rejected"
-      (equal (car (car (s-client-vs-alien dir (list "-cert" (cat dir "/cli-other.pem") "-key" (cat dir "/cli.key")) sopts)))
-             "fail"))
+      (equal (car (car (s-client-vs-alien dir (list "-cert" (cat dir "/cli-other.pem") "-key" (cat dir "/cli.key")) sopts))) "fail"))
     (assert-ok "s_client serverAuth-only rejected"
-      (equal (car (car (s-client-vs-alien dir (list "-cert" (cat dir "/cli-srvonly.pem") "-key" (cat dir "/cli.key")) sopts)))
-             "fail"))
+      (equal (car (car (s-client-vs-alien dir (list "-cert" (cat dir "/cli-srvonly.pem") "-key" (cat dir "/cli.key")) sopts))) "fail"))
     (let ((plain (s-client-vs-alien dir nil (map 'key-kind "p256" 'alpn "h2")))
           (hrr (s-client-vs-alien dir (list "-groups" "P-256:X25519") (map 'key-kind "p256" 'cipher-pref "aes128gcm"))))
       (assert-ok "s_client without mTLS" (and (equal (car (car plain)) "ok") (equal (cdr plain) "alien")))

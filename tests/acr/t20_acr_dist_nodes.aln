@@ -8,19 +8,7 @@
 ;;; Every listener retries on a fresh port when its bind fails, so concurrent runs cannot collide.
 
 (import acr_net :as net)
-
-;; Parse a non-negative decimal integer string into an i64.
-(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n)
-    acc
-    (let ((c (byte s i)))
-      (if (and (fx>= c 48) (fx<= c 57))
-        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
-        acc))))
-
-;; Parse decimal string s into i64.
-(def- parse-dec ((s str)) -> i64
-  (parse-dec-loop s 0 (len s) 0))
+(import acr_pure_helpers :only (parse-dec))
 
 ;; Return t if needle occurs in haystack.
 (def- has-sub ((haystack str) (needle str)) -> bool

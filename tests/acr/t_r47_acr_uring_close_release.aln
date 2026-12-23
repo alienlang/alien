@@ -272,25 +272,19 @@
     ((fx= tries 0) nil)
     (t (recv-match ((:after 1) t)) (await-no-drain-request (fx- tries 1)))))
 
+;; Print the PASS line of a single-phase run and return its exit status.
+(def- pass-only ((what str)) -> i64 !io
+  (print (cat "PASS t_r47_acr_uring_close_release: " what))
+  0)
+
 ;; Run every phase and report the backend, or only phase a, b, e or f with "-- foreign", "-- backlog",
 ;; "-- rehome" or "-- kill".
 (def xa-cli-main () -> i64 (!io !actors)
   (cond
-    ((equal (cli-args) (list "foreign"))
-     (check-foreign)
-     (print "PASS t_r47_acr_uring_close_release: foreign")
-     0)
-    ((equal (cli-args) (list "backlog"))
-     (check-backlog)
-     (print "PASS t_r47_acr_uring_close_release: backlog")
-     0)
-    ((equal (cli-args) (list "rehome"))
-     (check-rehome)
-     (print "PASS t_r47_acr_uring_close_release: rehome")
-     0)
-    ((equal (cli-args) (list "kill"))
-     (print (cat "PASS t_r47_acr_uring_close_release: kill pinned=" (str (check-kill)) "/20"))
-     0)
+    ((equal (cli-args) (list "foreign")) (check-foreign) (pass-only "foreign"))
+    ((equal (cli-args) (list "backlog")) (check-backlog) (pass-only "backlog"))
+    ((equal (cli-args) (list "rehome")) (check-rehome) (pass-only "rehome"))
+    ((equal (cli-args) (list "kill")) (pass-only (cat "kill pinned=" (str (check-kill)) "/20")))
     (t
      (check-foreign)
      (check-backlog)
@@ -301,9 +295,7 @@
        (if (fx>= (cdr stuck) 600000) (fail (cat "close waited on a stuck owner for us " (str (cdr stuck)))) nil)
        (if (not (await-no-drain-request 3000)) (fail "a ring kept a close drain request pending") nil)
        (print (cat "PASS t_r47_acr_uring_close_release: ring_shards=" (str (uring-stat 0))
-                   " defer_shards=" (str (uring-stat 11))
-                   " foreign_cancels=" (str (uring-stat 9))
-                   " busy_close_us=" (str (cdr busy))
-                   " kill_pinned=" (str pinned) "/20"
+                   " defer_shards=" (str (uring-stat 11)) " foreign_cancels=" (str (uring-stat 9))
+                   " busy_close_us=" (str (cdr busy)) " kill_pinned=" (str pinned) "/20"
                    " stuck_close_us=" (str (cdr stuck))))
        0))))

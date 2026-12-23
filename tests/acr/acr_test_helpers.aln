@@ -1,9 +1,11 @@
 ;;; tests/acr/acr_test_helpers.aln -- Shared host-probe helpers for ACR regression fixtures (not a fixture itself)
-;;; Fixtures import it as `(import acr_test_helpers :as th)` to parse /proc/self counters, read their own environment
-;;; without !exec, and locate qemu-aarch64 for a self re-exec on hosts without a binfmt_misc entry.
+;;; Fixtures import it as `(import acr_test_helpers :as th)` (or `:only (...)`) to parse /proc/self counters, read their
+;;; own environment without !exec, and locate qemu-aarch64 for a self re-exec on hosts without a binfmt_misc entry.
 
 (module acr_test_helpers
-  (export first-int read-status-kb exec-file-p nul-str env-of private-exec-p find-qemu)
+  (import acr_pure_helpers :only (env-scan tok-at))
+  (export first-int read-status-kb exec-file-p nul-str env-of private-exec-p find-qemu env-get env-get-direct minflt now-ms
+          ms-since spin-until check-ok self-exec-prefix)
 
   ;; Parse the first non-negative decimal integer in s[i..n), or -1 when absent.
   (def first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
@@ -62,4 +64,59 @@
         ((not (and (fx> (len home) 0) (fx= (byte home 0) 47))) nil)
         ((private-exec-p (cat home "/.local/bin") "qemu-aarch64") (cat home "/.local/bin/qemu-aarch64"))
         ((private-exec-p (cat home "/bin") "qemu-aarch64") (cat home "/bin/qemu-aarch64"))
-        (t nil)))))
+        (t nil))))
+
+  ;; Value of name read straight from /proc/self/environ, or nil when unset; a read failure raises as read-file does.
+  (def env-get-direct ((name str)) -> (? str) !fs-ro
+    (let ((env (read-file "/proc/self/environ")))
+      (env-scan env (cat name "=") 0 (len env))))
+
+  ;; Like env-get-direct, but nil when /proc/self/environ does not exist (no /proc mounted). The stat only guards a
+  ;; missing file: any other read failure still raises.
+  (def env-get ((name str)) -> (? str) !fs-ro
+    (if (null (sys-stat "/proc/self/environ")) nil (env-get-direct name)))
+
+  ;; Minor page faults of this process (/proc/self/stat field 10), or -1 when the stat line has no ") " after the comm;
+  ;; the file is read directly, so a read failure raises.
+  (def minflt () -> i64 !fs-ro
+    (let* ((st (read-file "/proc/self/stat"))
+           (p (string-find st ") " 0)))
+      (if (fx< p 0) -1 (first-int st (tok-at st (fx+ p 2) 7) (len st) 0 nil))))
+
+  ;; Monotonic milliseconds (sys-time-ns reads CLOCK_MONOTONIC): for deadlines and elapsed time, not wall-clock dates.
+  (def now-ms () -> i64 !io
+    (fx/ (sys-time-ns) 1000000))
+
+  ;; Monotonic milliseconds elapsed since the sys-time-ns timestamp t0.
+  (def ms-since ((t0 i64)) -> i64 !io
+    (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+  ;; Busy-wait without yielding until sys-time-ns reaches deadline-ns.
+  (def spin-until ((deadline-ns i64)) -> bool !io
+    (if (fx>= (sys-time-ns) deadline-ns) t (spin-until deadline-ns)))
+
+  ;; Count a failed check without aborting, printing `FAIL: label`, so every failure of a run is visible at once.
+  (def check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
+    (if ok
+      fails
+      (progn
+        (print (cat "FAIL: " label))
+        (fx+ fails 1))))
+
+  ;; Argv prefix that re-execs exe: (exe) natively, or (qemu exe) for an AArch64 ELF (e_machine 183), preferring
+  ;; $QEMU_AARCH64, then the usual qemu-aarch64(-static) install paths, then a bare qemu-aarch64.
+  (def self-exec-prefix ((exe str)) -> (list str) (!fs-ro !try)
+    (let* ((r (xa-try (lambda () (read-file exe))))
+           (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
+                        (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183)))
+           (qenv (if is-a64 (env-of "QEMU_AARCH64") "")))
+      (if is-a64
+        (list (cond
+                ((fx> (len qenv) 0) qenv)
+                ((not (null (sys-stat "/usr/bin/qemu-aarch64"))) "/usr/bin/qemu-aarch64")
+                ((not (null (sys-stat "/usr/local/bin/qemu-aarch64"))) "/usr/local/bin/qemu-aarch64")
+                ((not (null (sys-stat "/usr/bin/qemu-aarch64-static"))) "/usr/bin/qemu-aarch64-static")
+                ((not (null (sys-stat "/usr/local/bin/qemu-aarch64-static"))) "/usr/local/bin/qemu-aarch64-static")
+                (t "qemu-aarch64"))
+              exe)
+        (list exe)))))

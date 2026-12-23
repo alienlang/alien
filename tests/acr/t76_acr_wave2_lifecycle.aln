@@ -21,14 +21,11 @@
 ;;;         a forwarded kill never reaches the new actor that reuses the old local id.
 
 (import acr_supervisor :as sup)
+(import acr_test_helpers :only (nul-str self-exec-prefix spin-until))
 
 ;; Assert that ok is truthy, aborting with a clear diagnostic otherwise.
 (def- assert-ok ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t76 FAIL: " label))))
-
-;; Wait until the monotonic clock reaches target-ns without reading the caller's mailbox.
-(def- spin-until ((target-ns i64)) -> bool !io
-  (if (>= (sys-time-ns) target-ns) t (spin-until target-ns)))
 
 ;; Hook stub rewritten by xa_acr_pass.aln to rt_acr_pid_alive (lock-free liveness without touching the mailbox).
 (def- __acr_rt_pid_alive ((p pid)) -> bool !actors
@@ -294,15 +291,11 @@
 (def- spawn-echoes ((n i64) (acc (list pid))) -> (list pid) !actors
   (if (fx<= n 0) acc (spawn-echoes (fx- n 1) (cons (spawn echo-loop nil) acc))))
 
-;; Return t iff lid appears in m (a map keyed by lid).
-(def- lid-seen ((m (map i64 bool)) (lid i64)) -> bool
-  (has m lid))
-
 ;; Insert every pid's lid into seen, returning nil on a duplicate.
 (def- lids-unique ((ps (list pid)) (seen (map i64 bool))) -> bool
   (cond
     ((null ps) t)
-    ((lid-seen seen (pid-lid (car ps))) nil)
+    ((has seen (pid-lid (car ps))) nil)
     (t (lids-unique (cdr ps) (put seen (pid-lid (car ps)) t)))))
 
 ;; Count pids whose lid is below lim (ids handed out after the wrap).
@@ -330,14 +323,18 @@
 (def- wrap-phase ((label str) (n-old i64) (back i64) (n-new i64)) -> bool (!io !actors !try !dyn)
   (let* ((olds (spawn-echoes n-old nil))
          (_seed (__acr_rt_lid_seed (fx- 4294967230 back)))
-         (news (spawn-echoes n-new nil))
-         (all (append olds news)))
-    (assert-ok (cat label "-wrapped") (fx> (count-low news 100000 0) 0))
-    (assert-ok (cat label "-unique") (lids-unique all (make-map)))
-    (assert-ok (cat label "-below-ceiling") (fx= (count-low all 4294967231 0) (len all)))
-    (ping-all all)
-    (stop-all all)
-    (assert-ok (cat label "-stopped") (all-dead all (+ (sys-time-ns) 10000000000)))))
+         (news (spawn-echoes n-new nil)))
+    (check-wrapped label news (append olds news))))
+
+;; After a wrap: some new ids are low, every id in all is unique and below the ceiling, each actor answers its own
+;; ping, and all of them stop.
+(def- check-wrapped ((label str) (news (list pid)) (all (list pid))) -> bool (!io !actors !try)
+  (assert-ok (cat label "-wrapped") (fx> (count-low news 100000 0) 0))
+  (assert-ok (cat label "-unique") (lids-unique all (make-map)))
+  (assert-ok (cat label "-below-ceiling") (fx= (count-low all 4294967231 0) (len all)))
+  (ping-all all)
+  (stop-all all)
+  (assert-ok (cat label "-stopped") (all-dead all (+ (sys-time-ns) 10000000000))))
 
 ;; Green spawner: spawns n echo actors from a scheduler worker (the worker id-magazine path once more than 256 actors
 ;; are live) and reports their pids to parent.
@@ -363,14 +360,8 @@
          (_seed (__acr_rt_lid_seed (fx- 4294967230 back)))
          (me (self))
          (_sp (start-spawners k per me))
-         (news (collect-spawned k nil))
-         (all (append olds news)))
-    (assert-ok (cat label "-wrapped") (fx> (count-low news 100000 0) 0))
-    (assert-ok (cat label "-unique") (lids-unique all (make-map)))
-    (assert-ok (cat label "-below-ceiling") (fx= (count-low all 4294967231 0) (len all)))
-    (ping-all all)
-    (stop-all all)
-    (assert-ok (cat label "-stopped") (all-dead all (+ (sys-time-ns) 10000000000)))))
+         (news (collect-spawned k nil)))
+    (check-wrapped label news (append olds news))))
 
 ;; Both id allocation paths wrap without exhausting and skip ids held by live actors.
 (def- test-lid-wrap () -> bool (!io !actors !try !dyn)
@@ -385,10 +376,6 @@
 ;; Shared cookie for the self-contained two-node phase.
 (def- t76-cookie () -> str "acr_t76_gh7_wave2_cookie_0123456789")
 
-;; Return a single NUL byte string for /proc/self/environ scanning.
-(def- nul-str () -> str
-  (sub (bytes-patch-u32 "...." 0 0) 0 1))
-
 ;; Return the value of env var name in /proc/self/environ, or "" if unset.
 (def- env-get ((name str)) -> str !fs-ro
   (let* ((env (read-file "/proc/self/environ"))
@@ -400,23 +387,6 @@
       (let* ((st (fx+ p (len pfx)))
              (e (string-find env (nul-str) st)))
         (sub env st (if (fx< e 0) (len env) e))))))
-
-;; Build the argv prefix that re-executes this binary (through qemu-aarch64 for an AArch64 ELF on x86-64).
-(def- self-exec-prefix ((exe str)) (!fs-ro !try)
-  (let* ((r (xa-try (lambda () (read-file exe))))
-         (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
-                      (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183)))
-         (qenv (if is-a64 (env-get "QEMU_AARCH64") "")))
-    (if is-a64
-      (list (cond
-              ((fx> (len qenv) 0) qenv)
-              ((not (null (sys-stat "/usr/bin/qemu-aarch64"))) "/usr/bin/qemu-aarch64")
-              ((not (null (sys-stat "/usr/local/bin/qemu-aarch64"))) "/usr/local/bin/qemu-aarch64")
-              ((not (null (sys-stat "/usr/bin/qemu-aarch64-static"))) "/usr/bin/qemu-aarch64-static")
-              ((not (null (sys-stat "/usr/local/bin/qemu-aarch64-static"))) "/usr/local/bin/qemu-aarch64-static")
-              (t "qemu-aarch64"))
-        exe)
-      (list exe))))
 
 ;; Listen as node nid on a pseudo-random port in [base, base + 2048), retrying on bind collisions.
 (def- listen-any-port ((nid i64) (base i64) (tries i64)) -> i64 (!io !net !try)
@@ -646,13 +616,7 @@
       (assert-ok "dist-slots-no-lockout" (fx= (ping-seq w-echo 0 10 0) 10))
       (dist-exit-phase n2)
       ;; A dial-only node (never listened) is refused locally instead of sending a notice receivers must drop.
-      (let* ((argv (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" (t76-cookie)) "ALIEN_ACR_WORKERS=1")
-                           (append (self-exec-prefix exe) (list "--" "dial-only" (str p1)))))
-             (h (proc-spawn argv))
-             (out (drain-out h ""))
-             (rc (proc-wait h)))
-        (assert-ok (cat "dist-dial-only-exit rc=" (str rc) " out=" out)
-          (and (fx= rc 0) (fx>= (string-find out "DIAL_ONLY_REFUSED" 0) 0))))
+      (run-child "dist-dial-only-exit" exe "1" (list "dial-only" (str p1)) "DIAL_ONLY_REFUSED")
       ;; Restart node 2: same node id, same spawn order, a freshly drawn incarnation creation.
       (stop-node2 g1)
       (let* ((g2 (restart-distinct exe p1 sig (at n2 7)))
@@ -697,14 +661,18 @@
     (print "DIST_OK")
     0))
 
-;; Run the two-node phase in a child process that carries the node cookie.
-(def- test-dist ((exe str)) -> bool (!io !fs-ro !exec !try)
-  (let* ((argv (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" (t76-cookie)) "ALIEN_ACR_WORKERS=4")
-                       (append (self-exec-prefix exe) (list "--" "dist-parent"))))
+;; Re-run this binary as a cookie-carrying child with workers and role args, requiring exit 0 and want on stdout.
+(def- run-child ((label str) (exe str) (workers str) (role (list str)) (want str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((argv (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" (t76-cookie)) (cat "ALIEN_ACR_WORKERS=" workers))
+                       (append (self-exec-prefix exe) (cons "--" role))))
          (h (proc-spawn argv))
          (out (drain-out h ""))
          (rc (proc-wait h)))
-    (assert-ok (cat "dist phase rc=" (str rc) " out=" out) (and (fx= rc 0) (fx>= (string-find out "DIST_OK" 0) 0)))))
+    (assert-ok (cat label " rc=" (str rc) " out=" out) (and (fx= rc 0) (fx>= (string-find out want 0) 0)))))
+
+;; Run the two-node phase in a child process that carries the node cookie.
+(def- test-dist ((exe str)) -> bool (!io !fs-ro !exec !try)
+  (run-child "dist phase" exe "4" (list "dist-parent") "DIST_OK"))
 
 ;; Read a child's stdout until EOF.
 (def- drain-out ((h any) (acc str)) -> str (!io !exec)

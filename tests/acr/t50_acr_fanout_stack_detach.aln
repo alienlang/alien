@@ -15,6 +15,7 @@
 ;;; Build: build/alien --acr --lib-dir lib --file tests/acr/t50_acr_fanout_stack_detach.aln --bin <out>
 
 (import acr_supervisor :as sup)
+(import acr_test_helpers :only (exec-file-p))
 
 ;; Abort with a test-specific diagnostic unless cond-ok is truthy.
 (def- assert-ok ((label str) cond-ok)
@@ -188,10 +189,7 @@
           (send rv me)
           (let ((rr (recv-tag 'remset-detach-ok)))
             (assert-ok "remset detach ok" (equal rr (list 'remset-detach-ok 42 42 (fx* 3000 2999)))))
-          (send rp1 'stop)
-          (send rp2 'stop)
-          (send rp3 'stop)
-          (send rp4 'stop)))
+          (send-all (list rp1 rp2 rp3 rp4) 'stop)))
       (print "RELOCATE-OK")
       0)))
 
@@ -345,11 +343,6 @@
 (def- run-mode ((pre (list str)) (exe str) (env (list str)) (mode str)) !exec
   (sys-exec (append (list "/usr/bin/timeout" "120" "/usr/bin/env") env pre (list exe "--" mode)) ""))
 
-;; True when path names an executable regular file.
-(def- exec-file-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
-
 ;; Return the absolute qemu-aarch64 path (checking QEMU_AARCH64, PATH, and standard dirs), or nil.
 (def- qemu-path () (!fs-ro !exec)
   (let ((via-sh (if (exec-file-p "/bin/sh")
@@ -383,6 +376,10 @@
 (def- try-send-ok ((dst pid) v) -> bool (!actors !try)
   (eq (at (xa-try (lambda () (send dst v))) 0) 'ok))
 
+;; try-send-ok every value of vs to dst in order, returning the results in order.
+(def- try-sends ((dst pid) (vs (list i64)) (acc (list bool))) -> (list bool) (!actors !try)
+  (if (null vs) (reverse acc) (try-sends dst (cdr vs) (cons (try-send-ok dst (car vs)) acc))))
+
 ;; Drain up to n messages using a short timeout, returning them in arrival order.
 (def- drain-short ((n i64) acc) !actors
   (if (fx<= n 0)
@@ -404,21 +401,13 @@
 (def- run-max-mbox () -> i64 (!io !actors !exec !try)
   (let* ((me (self))
          (r (spawn max-mbox-reader (list me)))
-         (s1 (try-send-ok r 10))
-         (s2 (try-send-ok r 20))
-         (s3 (try-send-ok r 30))
-         (s4 (try-send-ok r 40))
-         (s5 (try-send-ok r 50)))
-    (assert-ok "initial 4 fill cap and 5th rejects" (equal (list s1 s2 s3 s4 s5) (list t t t t nil)))
+         (ss (try-sends r (list 10 20 30 40 50) nil)))
+    (assert-ok "initial 4 fill cap and 5th rejects" (equal ss (list t t t t nil)))
     (assert-ok "reader took first two" (equal (recv-tag 'mm-read) (list 'mm-read 10 20)))
     ;; Two unread messages (30 40) sit in act+232: at most two more sends may succeed under MAX_MBOX=4.
-    (let* ((e1 (try-send-ok r 50))
-           (e2 (try-send-ok r 60))
-           (e3 (try-send-ok r 70))
-           (e4 (try-send-ok r 80))
+    (let* ((es (try-sends r (list 50 60 70 80) nil))
            (dr (recv-tag 'mm-drained)))
-      (assert-ok (cat "private batch enforces cap got=" (format-sexp (list e1 e2 e3 e4)))
-        (equal (list e1 e2 e3 e4) (list t t nil nil)))
+      (assert-ok (cat "private batch enforces cap got=" (format-sexp es)) (equal es (list t t nil nil)))
       (assert-ok (cat "exact FIFO drained got=" (format-sexp dr))
         (equal dr (list 'mm-drained (list 30 40 50 60))))))
   (print "MAX-MBOX-OK")

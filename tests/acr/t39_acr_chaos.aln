@@ -197,18 +197,14 @@
   (let ((k (chaos/simevent-kind ev)) (p (chaos/simevent-payload ev)))
     (cond
       ((eq k 'crash)
-       (cons (make-CrashNodeState "" (crashnodestate-saw-pre-crash-timer st) t (crashnodestate-saw-restart st)
-               (crashnodestate-saw-post-timer st)) w))
+       (cons (crashnodestate-with-saw-crash (crashnodestate-with-volatile-token st "") t) w))
       ((eq k 'restart)
-       (cons (make-CrashNodeState "fresh" (crashnodestate-saw-pre-crash-timer st) (crashnodestate-saw-crash st) t
-               (crashnodestate-saw-post-timer st))
+       (cons (crashnodestate-with-saw-restart (crashnodestate-with-volatile-token st "fresh") t)
          (chaos/sim-world-schedule-timer w 5 "n1" "post-restart-timer")))
       ((and (eq k 'timer) (equal p "pre-crash-timer"))
-       (cons (make-CrashNodeState (crashnodestate-volatile-token st) t (crashnodestate-saw-crash st)
-               (crashnodestate-saw-restart st) (crashnodestate-saw-post-timer st)) w))
+       (cons (crashnodestate-with-saw-pre-crash-timer st t) w))
       ((and (eq k 'timer) (equal p "post-restart-timer"))
-       (cons (make-CrashNodeState (crashnodestate-volatile-token st) (crashnodestate-saw-pre-crash-timer st)
-               (crashnodestate-saw-crash st) (crashnodestate-saw-restart st) t) w))
+       (cons (crashnodestate-with-saw-post-timer st t) w))
       (t (cons st w)))))
 
 ;; Run crash workload until queue drains, verifying pre-crash timers never fire after restart.
