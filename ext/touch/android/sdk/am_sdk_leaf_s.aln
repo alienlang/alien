@@ -1075,6 +1075,32 @@
     (if (!= new_id 0) (set! m (bit-or m 64)))
     (return m)))
 
+;; M3 tint walk plan for one view: in = mode (0 tint, 1 restore, 2 app fg) | view/record/tint facts (b2..b12, see
+;; AndroidViewChromeStyle.m3ViewColor); returns b0 clear filter, b1 set tint (b2 fg), b3 reset button, b4/b5 text color.
+(def am_sdk_s_m3_tint_plan ((in i64)) -> i64
+  (if (or (< in 0) (> in 8191) (= (bit-and in 3) 3)) (return 0))
+  (let* ((mode i64 (bit-and in 3))
+         (img i64 (bit-and in 8))
+         (owned i64 (if (or (= (bit-and in 64) 0) (!= (bit-and in 128) 0)) 1 0))
+         (icon_fg i64 (if (= (bit-and in 448) 448) 1 0))
+         (filt i64 (if (!= (bit-and in 512) 0) 1 0)))
+    (if (= mode 1)
+      (progn
+        (if (!= img 0)
+          (return
+            (cond
+              ((!= icon_fg 0) 6)
+              ((!= (bit-and in 2048) 0) 2)
+              (t 0))))
+        (if (and (!= (bit-and in 32) 0) (!= (bit-and in 320) 320)) (return 8))
+        (if (!= (bit-and in 48) 0) (return 16))
+        (return (if (!= (bit-and in 4) 0) 32 0))))
+    (if (!= (bit-and in 4) 0) (return 16))
+    (if (= img 0) (return 0))
+    (if (= mode 0) (return (if (!= owned 0) (bit-or filt (if (= (bit-and in 1024) 0) 2 0)) 0)))
+    (if (!= (bit-and in 192) 192) (return 0))
+    (return (bit-or filt (if (or (!= filt 0) (= (bit-and in 4096) 0)) 6 0)))))
+
 ;; AlienLayoutViewGroup pure geometry planner (setChildFrame lives in am_sdk_s_child_frame_plan):
 ;; op 1=onMeasureChild(rawW, rawH, flags[b0=isAlienLp,b1=hasLp,b2=layoutRequested], 0, measW, measH, childMeasW,
 ;;      childMeasH) -> out[0]=cw, out[1]=ch; ret 1=child.measure needed, 0=skip (already measured at cw x ch);
