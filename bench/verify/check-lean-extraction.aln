@@ -540,7 +540,7 @@
       "./build/alien-lean --alien-s --file bench/alien_os/alienfs_s2_leaves.aln --quoted-def afs-s2-src --import-prelude --module AlienOS.ExtractedAlienFsS2 --out bench/verify/alien_s/ExtractedAlienFsS2.lean")
     (script-entry "os-extract-s1" "tools/os_lean_extract.aln" (list "--check")
       (list "bench/verify/os/extract/ExtractedS1.lean")
-      (list "tests/alien_s_os_selftest.aln")
+      (list "tests/alien_s_os_selftest.aln" "tools/scripts/os_lean_extract_core.aln")
       (list "bench/verify/os/extract/S1RefinementProofs.lean")
       "build/alien-run --lib-dir lib tools/os_lean_extract.aln")
     (script-entry "os-extract-unified" "tools/os_unified_extract.aln" (list "--check")
@@ -549,13 +549,14 @@
             "examples/alien_os/unified_x64/capstone_leaves.aln" "examples/alien_os/unified_x64/capstone_net_leaves.aln"
             "examples/alien_os/unified_x64/capstone_v21_leaves.aln"
             "examples/alien_os/unified_a64/a64_platform_leaves.aln"
-            "tests/alien_s_os_selftest.aln" "examples/alien_os/smp_net_x64/net_emit.aln")
+            "tests/alien_s_os_selftest.aln" "examples/alien_os/smp_net_x64/net_emit.aln"
+            "tools/scripts/os_lean_extract_core.aln")
       (list "bench/verify/os/extract/UnifiedRefinementProofs.lean" "bench/verify/os/OsCapstoneBridge.lean")
       "build/alien-run --lib-dir lib tools/os_unified_extract.aln")
     (rv-entry "os-extract-net-freestanding" "ExtractedOsNetFreestanding"
       "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
       (list "lib/os/net_freestanding.aln" "lib/os_net_freestanding.aln"
-            "tools/os_unified_extract.aln"
+            "tools/os_unified_extract.aln" "tools/scripts/os_lean_extract_core.aln"
             "examples/alien_os/unified_x64/capstone_net_leaves.aln")
       (list "bench/verify/os/OsNetFreestandingBridge.lean")
       "build/alien-run --lib-dir lib tools/os_unified_extract.aln --os-net-freestanding")
