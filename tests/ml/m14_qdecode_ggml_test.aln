@@ -28,6 +28,7 @@
 (import ml.static_plan :as sp)
 (import ml.static_gen :as sg)
 (import ml.gguf :as gg)
+(import ml_root_test_helpers :only (drop-runtime-flags reject-rt-bin-eq! resolve-rt-env-opt!))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and f32 emulation
@@ -647,27 +648,6 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; Rejects any --rt-bin=* equals-form token in raw argv before runtime-flag stripping.
-(def- reject-rt-bin-eq! ((args (list str))) -> bool
-  (cond
-    ((null args) t)
-    ((strx/starts-with (car args) "--rt-bin=") (error (cat "unknown argument: " (car args))))
-    (t (reject-rt-bin-eq! (cdr args)))))
-
-;; Drops Alien runtime flags (--call, --args, --gc-size, --bench, --gc-stats, --profile) before parsing.
-(def- drop-runtime-flags ((args (list str)) (acc (list str))) -> (list str)
-  (cond
-    ((null args) (reverse acc))
-    ((equal (car args) "--") (append (reverse acc) (cdr args)))
-    ((and (or (equal (car args) "--call") (equal (car args) "--args")
-              (equal (car args) "--gc-size") (equal (car args) "--bench"))
-          (pairp (cdr args))
-          (fx> (len (car (cdr args))) 0)
-          (not (strx/starts-with (car (cdr args)) "-")))
-     (drop-runtime-flags (cdr (cdr args)) acc))
-    ((or (equal (car args) "--gc-stats") (equal (car args) "--profile")) (drop-runtime-flags (cdr args) acc))
-    (t (drop-runtime-flags (cdr args) (cons (car args) acc)))))
-
 ;; Strictly parses optional --rt-bin from argv, rejecting duplicates, empty/flag-like values, and unknown flags.
 (def- parse-test-rt-flag ((args (list str)) (seen (? str))) -> (? str)
   (cond
@@ -679,16 +659,6 @@
         (error "--rt-bin requires a non-empty executable path"))
        (t (parse-test-rt-flag (cdr (cdr args)) (car (cdr args))))))
     (t (error (cat "unknown argument: " (car args))))))
-
-;; Reads the highest-precedence set runtime env var; nil if all 3 are unset, or raises if explicitly empty.
-(def- resolve-rt-env-opt! () -> (? str) !exec
-  (let* ((a (sh/getenv "ALIEN_ML_RT"))
-         (b (if (stringp a) a (sh/getenv "ALIEN_TEST_RT_BIN")))
-         (v (if (stringp b) b (sh/getenv "ALIEN_ML_RT_BIN"))))
-    (cond
-      ((null v) nil)
-      ((fx= (len v) 0) (error "explicit runtime env override is empty"))
-      (t v))))
 
 ;; Resolves and validates --rt-bin or env overrides (failing closed on bad flags, empty env, or unusable path).
 (def- resolve-rt-env! () -> str (!io !fs-ro !exec)

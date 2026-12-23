@@ -26,16 +26,11 @@
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
 (import ml.fuse_rt :as frt)
+(import ml_core_test_helpers :only (assert-true))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
 ;; ---------------------------------------------------------------------------
-
-;; Asserts that cond-val is truthy, raising a descriptive error otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Asserts that expected equals actual structurally, raising a formatted error otherwise.
 (def assert-eq (name expected actual)

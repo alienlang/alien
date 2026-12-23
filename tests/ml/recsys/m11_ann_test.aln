@@ -9,32 +9,15 @@
 (import ml.runtime :as rt)
 (import ml.ann :as ann)
 (import ml.ann_rt :as art)
+(import ml_recsys_test_helpers :only (assert-eq assert-err-contains assert-ok cli-flag-or))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and data helpers
 ;; ---------------------------------------------------------------------------
 
-;; Returns the payload of (ok . v) or raises with the failing step name.
-(def assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAILED in " name ": " (format-sexp res)))))
-
-;; Asserts (err . msg) whose message contains needle.
-(def assert-err-contains (name res needle)
-  (if (and (pairp res) (eq (car res) 'err) (strx/contains (str (cdr res)) needle))
-    t
-    (error (cat "EXPECTED ERR (" needle ") in " name ", got: " (format-sexp res)))))
-
 ;; Asserts that a value is truthy.
 (def assert-true (name v)
   (if v t (error (cat "ASSERTION FAILED: " name))))
-
-;; Asserts structural equality.
-(def assert-eq (name expected actual)
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED: " name " expected=" (format-sexp expected) " actual=" (format-sexp actual)))))
 
 ;; Fills out[i] with MINSTD-driven values k/250 - 2 in [-2, 2).
 (def rand-loop ((i i64) (n i64) (s i64) (out !f32-vec)) -> !f32-vec
@@ -745,13 +728,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Main
 ;; ---------------------------------------------------------------------------
-
-;; Returns the value after key in argv, or default.
-(def cli-flag-or (argv key default-val)
-  (cond
-    ((or (null argv) (null (cdr argv))) default-val)
-    ((equal (car argv) key) (car (cdr argv)))
-    (t (cli-flag-or (cdr argv) key default-val))))
 
 ;; Builds (or reuses) the daemon, runs every gate, and prints the pass marker.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)

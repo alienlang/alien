@@ -13,12 +13,10 @@
 (import ml.runtime :as rt)
 (import ml.cuda_gbdt_oblivious :as go)
 (import ml.cuda_gbdt_multitask :as mt)
+(import ml_recsys_test_helpers :only (assert-true))
 
 (def- unwrap ((who str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat who ": " (format-sexp r)))))
-
-(def- assert-true ((msg str) (ok bool)) -> bool
-  (if ok t (error (cat "ASSERT_FAIL: " msg))))
 
 (def- count-sub-loop ((hay str) (ndl str) (pos i64) (acc i64)) -> i64
   (let ((idx (string-find hay ndl pos)))

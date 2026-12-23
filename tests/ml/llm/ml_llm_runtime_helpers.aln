@@ -1,0 +1,51 @@
+;;; ML llm tests: runtime command and session helpers.
+
+(module ml_llm_runtime_helpers
+  (export
+    expect-err! free-list! info-int rpc! upload-bf16! upload-f32! upload-i32!)
+
+  (import ml.runtime :as rt)
+  (import str :as s)
+  (import ml_llm_test_helpers :only (fill-f32 fill-i32 must rid!))
+
+  ;; Checks if RPC returns error (expected for negative tests).
+  (def expect-err! ((sess rt/RtSession) (cmd str) (label str)) -> bool (!io !net !try)
+    (let ((r (rpc! sess cmd)))
+      (if (eq (car r) 'err)
+        (progn (print-err (cat "  OK negative: " label)) t)
+        (error (cat "Expected error for " label ", got ok: " (str (cdr r)))))))
+
+  ;; Free all handles in list.
+  (def free-list! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-list! sess (cdr hs)))))
+
+  ;; Device memory handles currently alive (INFO).
+  (def info-int (sess key) (!io !net !try)
+    (let* ((m (must "info" (rt/rt-info sess))) (v (map-get-or m key nil)))
+      (if (null v) -1 (s/parse-int-strict v))))
+
+  ;; V1 raw RPC helper.
+  (def rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (rid!))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+      (if (eq (car rr) 'err) rr
+        (let* ((resp (cdr rr)) (pfx (cat "OK " rid)))
+          (cond ((equal resp pfx) (cons 'ok ""))
+                ((s/starts-with resp (cat pfx " "))
+                 (cons 'ok (sub resp (fx+ (len pfx) 1) (len resp))))
+                (t (cons 'err resp)))))))
+
+  ;; Uploads a list of f64 as bf16 device slot.
+  (def upload-bf16! (sess xs) (!io !fs !net !try)
+    (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
+      (must "upload bf16" (rt/rt-upload-bf16 sess (fill-f32 xs v 0)))))
+
+  ;; Uploads a list of f64 values as an f32 device tensor.
+  (def upload-f32! (sess xs) (!io !fs !net !try)
+    (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
+      (must "upload f32" (rt/rt-upload-f32 sess (fill-f32 xs v 0)))))
+
+  ;; Uploads a list of i64 values as an i32 device tensor.
+  (def upload-i32! (sess xs) (!io !fs !net !try)
+    (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
+      (must "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0))))))

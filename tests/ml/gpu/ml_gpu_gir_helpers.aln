@@ -1,0 +1,15 @@
+;;; ML gpu tests: GIR frontend and verifier helpers.
+
+(module ml_gpu_gir_helpers
+  (export
+    parse-and-verify)
+
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (import ml_gpu_test_helpers :only (assert-ok))
+
+  ;; Parse a quoted Alien-S-GPU kernel AST and run static verification, returning the verified GirKernel.
+  (def parse-and-verify (name ast)
+    (let* ((k0 (assert-ok (cat name " parse") (fe/parse-kernel ast)))
+           (k1 (assert-ok (cat name " verify") (gv/verify-kernel k0))))
+      k1)))

@@ -1,0 +1,23 @@
+;;; ML top-level tests: runtime command and session helpers.
+
+(module ml_root_runtime_helpers
+  (export
+    check-no-leaks gpu-count)
+
+  (import ml.runtime :as rt)
+  (import ml_root_test_helpers :only (check must))
+
+  ;; Zero live handles, blobs and graphs.
+  (def check-no-leaks ((sess rt/RtSession) (what str)) -> bool (!io !net !try)
+    (let ((info (must "info" (rt/rt-info sess))))
+      (check (cat what ": runtime leaked handles, blobs or graphs (" (get-or info "active_handles" "?") "/"
+                  (get-or info "active_blobs" "?") "/" (get-or info "live_graphs" "?") ")")
+             (and (equal (get-or info "active_handles" "") "0") (equal (get-or info "active_blobs" "") "0")
+                  (equal (get-or info "live_graphs" "") "0")))))
+
+  ;; Number of CUDA devices that start a daemon (stops at the first failure, at most 8).
+  (def gpu-count ((runtime str) (d i64)) -> i64 (!io !fs !net !exec !try)
+    (if (fx>= d 8)
+      8
+      (let ((r (rt/rt-start-device runtime "cuda" d)))
+        (if (eq (car r) 'ok) (progn (rt/rt-stop (cdr r)) (gpu-count runtime (fx+ d 1))) d)))))

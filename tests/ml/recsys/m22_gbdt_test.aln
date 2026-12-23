@@ -4,8 +4,7 @@
 
 (import ml.gbdt :as gb)
 (import ml.eval_recsys :as ev)
-
-(def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(import ml_recsys_test_helpers :only (abs-f64))
 
 (def assert-true ((cond bool) (msg str)) -> i64
   (if cond 0 (error (cat "FAIL: " msg))))

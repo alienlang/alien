@@ -17,6 +17,7 @@
 (import ml.cuda_graph :as cg)
 (import ml.cuda_quant :as qnt)
 (import ml.cuda_quant_w4_turbo :as w4t)
+(import ml_cpu_test_helpers :only (fabs))
 
 ;; Unwraps an (ok . v) RPC result or fails the test with context.
 (def- must ((ctx str) (r (pair sym any))) -> any
@@ -123,9 +124,6 @@
              (mag (f64+ (cdr d) (f64+ (fabs b) (fabs r)))))
         (check-outputs q x y bias res m (fx+ i 1)
                        (if (close-p (f32-vec-ref y i) ref mag) bad (fx+ bad 1)))))))
-
-;; Absolute value.
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Larger of two values (NaN in b propagates).
 (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))

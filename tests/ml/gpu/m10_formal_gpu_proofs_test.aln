@@ -14,19 +14,13 @@
 (import ml.ops :as ops)
 (import ml.tbe :as tbe)
 (import ml.flash_hstu :as hstu)
+(import ml_gpu_test_helpers :only (assert-eq))
 
 ;; Assert cond-val is truthy, raising a contextual error otherwise.
 (def- assert-true ((name str) (cond-val any)) -> bool
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Assert structural equality of expected and actual.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
-                " got " (format-sexp actual)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: verify_mem_plan (16 Lean 4 theorems) <-> cuda_mem_plan live parity

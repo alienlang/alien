@@ -22,6 +22,7 @@
 (import ml.simt_sim :as sim)
 (import ml.ptx_emit :as pe)
 (import ml.ptx_interp :as pi)
+(import ml_recsys_test_helpers :only (f64-abs))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and numeric helpers
@@ -50,10 +51,6 @@
   (if (and (stringp haystack) (strx/contains haystack needle))
     t
     (error (cat "ASSERTION FAILED in " name ": missing substring " needle))))
-
-;; Computes absolute value of an f64.
-(def f64-abs (x)
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Converts numeric value to f64.
 (def num-to-f64 (v)

@@ -25,16 +25,11 @@
 (import ml.runtime :as rt)
 (import ml.plan_opt_rt :as popt)
 (import ml.exec_rt :as ex)
+(import ml_cpu_test_helpers :only (assert-eq assert-true))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, bit helpers, and deterministic generators
 ;; ---------------------------------------------------------------------------
-
-;; Asserts cond-val is truthy or raises an error with name.
-(def assert-true ((name str) (cond-val bool)) -> bool
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Asserts res is (ok . val) and returns val.
 (def assert-ok ((name str) (res (pair sym any))) -> any
@@ -47,12 +42,6 @@
   (if (and (pairp res) (eq (car res) 'err) (stringp (cdr res)) (strx/contains (cdr res) needle))
     t
     (error (cat "ASSERTION FAILED in " name ": expected err containing '" needle "', got " (format-sexp res)))))
-
-;; Asserts expected equals actual structurally.
-(def assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
 
 ;; Returns the absolute value of an f64.
 (def f64-abs ((x f64)) -> f64

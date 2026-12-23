@@ -31,6 +31,7 @@
 (import ml.ckpt :as ckpt)
 (import ml.gpu_fe :as fe)
 (import ml.gpu_bank_check :as gbc)
+(import ml_core_test_helpers :only (assert-eq assert-ok))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -41,18 +42,6 @@
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Raises unless expected and actual are structurally equal.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
-
-;; Returns the payload of an (ok . val) result, raising on anything else.
-(def- assert-ok ((name str) (res any)) -> any
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
 
 ;; Asserts res is an (err . msg) result whose message contains needle.
 (def- assert-err-sub ((name str) (res any) (needle str)) -> bool

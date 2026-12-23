@@ -30,15 +30,11 @@
 (import ml.exec_rt :as xrt)
 (import ml.fuse_rt :as frt)
 (import ml.cuda_graph :as cg)
+(import ml_gpu_test_helpers :only (abs-f64 assert-err assert-ok assert-true))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions & numeric utilities
 ;; ---------------------------------------------------------------------------
-
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 (def assert-eq (name expected actual)
   (if (equal expected actual)
@@ -46,21 +42,8 @@
     (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
                 " got " (format-sexp actual)))))
 
-(def assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
-
-(def assert-err (name res)
-  (if (and (pairp res) (eq (car res) 'err))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
-
 (def to-f64 (x) -> f64
   (if (f64p x) x (f64 x)))
-
-(def abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 (def max-abs-diff-go (xs ys acc) -> f64
   (if (or (null xs) (null ys))

@@ -27,16 +27,7 @@
 (import ml.llama3_scheduler :as sv)
 (import ml.llama3_lora_serve :as lr)
 (import ml.bin_codec :as bc)
-
-;; Unwraps an (ok . v) result or raises a labelled failure.
-(def must (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAILED [" name "]: " (format-sexp res)))))
-
-;; Raises unless the condition holds; prints a PASS line otherwise.
-(def check! (name ok) !io
-  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
+(import ml_llm_test_helpers :only (all-true check! has-str jn-strs must pow2 range))
 
 ;; Raw command that must succeed.
 (def x!! (sess cmd) (!io !net !try !dyn)
@@ -48,24 +39,14 @@
 
 ;; Space-joined tokens.
 (def jn (xs) (string-join (jn-strs xs nil) " "))
-;; Stringifies tokens (reversed accumulator).
-(def jn-strs (xs acc)
-  (if (null xs) (reverse acc) (jn-strs (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
 ;; Comma-joined tokens.
 (def csv (xs) (string-join (jn-strs xs nil) ","))
 
-;; Integers lo..hi-1.
-(def range (lo hi) (range-acc lo (fx- hi 1) nil))
-;; Accumulates i down to lo onto acc.
-(def range-acc (lo i acc) (if (fx< i lo) acc (range-acc lo (fx- i 1) (cons i acc))))
 
 ;; Applies f to every element of xs.
 (def lmap (f xs) !dyn (reverse (lmap-acc f xs nil)))
 ;; Accumulates (f x) in reverse.
 (def lmap-acc (f xs acc) !dyn (if (null xs) acc (lmap-acc f (cdr xs) (cons (funcall f (car xs)) acc))))
-
-;; True when every element is t.
-(def all-true (xs) (cond ((null xs) t) ((car xs) (all-true (cdr xs))) (t nil)))
 
 ;; Sum of a list of integers.
 (def isum (xs acc) (if (null xs) acc (isum (cdr xs) (fx+ acc (car xs)))))
@@ -82,12 +63,6 @@
   (let* ((m (must "info" (rt/rt-info sess))) (v (map-get-or m key nil)))
     (if (null v) -1 (s/parse-int-strict v))))
 
-;; 2^e for small integer e.
-(def pow2 (e)
-  (cond
-    ((fx< e 0) (f64/ 1.0 (pow2 (fx- 0 e))))
-    ((fx= e 0) 1.0)
-    (t (f64* 2.0 (pow2 (fx- e 1))))))
 ;; Absolute value of an f64.
 (def fabs (x) (if (f64< x 0.0) (f64- 0.0 x) x))
 
@@ -551,9 +526,6 @@
 ;; A/B handles of one adapter record map.
 (def rec-handles (ad tgs acc)
   (if (null tgs) acc (rec-handles ad (cdr tgs) (cons (nth 5 (get ad (car tgs))) (cons (nth 6 (get ad (car tgs))) acc)))))
-
-;; True when the argument list contains x.
-(def has-str (xs x) (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
 
 ;; Runs sections A-C and prints M11_SERVE_V2_PASSED.
 (def main () (!io !fs !fs-ro !net !exec !try !dyn)

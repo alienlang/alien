@@ -21,6 +21,7 @@
 (import ml.num :as num)
 (import ml.ann :as ann)
 (import ml.ann_rt :as art)
+(import ml_recsys_runtime_helpers :only (free-all!))
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (ok bool)) -> bool
@@ -106,10 +107,6 @@
 ;; Uploads an i64 list and returns its handle.
 (def- up-i64 ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
   (expect-ok "upload i64" (rt/rt-upload-i64 sess (i64-vec-from-list xs))))
-
-;; Frees every handle in hs.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
 
 ;; Gate 3: a tiny-gradient row (squares underflow to 0) still updates by w -= g * (lr / eps) in f32.
 (def- gate-tiny-grad! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)

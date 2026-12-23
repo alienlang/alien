@@ -26,6 +26,8 @@
 (import ml.cuda_recsys_adamw_fused :as faw)
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
+(import ml_recsys_test_helpers :only (param-refs))
+(import ml_recsys_numeric_helpers :only (bit-eq-lp))
 
 ;; Fail immediately with message if cond is nil.
 (def- assert-true ((msg str) (cond bool)) -> bool
@@ -38,10 +40,6 @@
 ;; True when calling pure thunk raises a Lisp error.
 (def- raises-p ((th (fn () any))) -> bool !try
   (eq (at (xa-try th) 0) 'err))
-
-;; Map key list to positional PLAN_CREATE input references "p:0", "p:1", ...
-(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
 
 ;; Deterministic pseudo-random f32-vec via LCG in [-scale, +scale].
 (def- det-f32-lp ((i i64) (n i64) (st i64) (sc f64) (v !f32-vec)) -> f32-vec
@@ -251,14 +249,6 @@
   (let ((n (f32-vec-len gpu)))
     (assert-true "max-abs len" (fx= n (f64-vec-len ref)))
     (max-abs-lp gpu ref 0 n 0.0)))
-
-;; Check bit-exact f32-vec equality across all elements.
-(def- bit-eq-lp ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((fx= (bc/f32-to-bits (f32-vec-ref a i)) (bc/f32-to-bits (f32-vec-ref b i)))
-     (bit-eq-lp a b (fx+ i 1) n))
-    (t nil)))
 
 ;; True iff two f32-vec values are bit-for-bit identical.
 (def- bit-eq-p ((a f32-vec) (b f32-vec)) -> bool

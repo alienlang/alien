@@ -8,12 +8,7 @@
 (import vlm_ptx_all :as va)
 (import vlm_ptx_bench_sm80 :as vb)
 (import vlm_ptx_sm90_ext :as ve)
-
-(def- has-flag ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag (cdr args) flag))))
+(import ml_llm_test_helpers :only (has-flag))
 
 (def- count-substr-lines ((lines (list str)) (needle str) (acc i64)) -> i64
   (if (null lines) acc

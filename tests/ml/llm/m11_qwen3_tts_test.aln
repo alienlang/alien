@@ -15,20 +15,11 @@
 (import ml.safetensors :as st)
 (import ml.cuda_graph :as cg)
 (import ml.qwen3_tts_serve :as q)
+(import ml_llm_test_helpers :only (arg-has arg-opt))
 
 ;; Asserts cond-ok, printing PASS or raising on failure.
 (def check! ((name str) (cond-ok bool)) -> bool !io
   (if cond-ok (let ((_p (print (cat "[PASS] " name)))) t) (error (cat "[FAIL] " name))))
-
-;; Value of "--flag val" in args, or defv.
-(def arg-opt ((args (list str)) (flag str) (defv str)) -> str
-  (cond ((or (null args) (null (cdr args))) defv)
-        ((equal (car args) flag) (car (cdr args)))
-        (t (arg-opt (cdr args) flag defv))))
-
-;; True when args contains flag.
-(def arg-has ((args (list str)) (flag str)) -> bool
-  (cond ((null args) nil) ((equal (car args) flag) t) (t (arg-has (cdr args) flag))))
 
 ;; The three live utterances (speaker, text).
 (def utterances () -> (list any)

@@ -11,15 +11,7 @@
 (import ml.runtime :as rt)
 (import ml.bin_codec :as bc)
 (import ml.cuda_recsys_mmoe :as mm)
-
-(def- unwrap ((lbl str) (r any)) -> any
-  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
-
-(def- assert-true ((msg str) (ok bool)) -> bool
-  (if ok t (error (cat "ASSERT_FAIL: " msg))))
-
-(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+(import ml_recsys_test_helpers :only (assert-true find-ptxas param-refs unwrap))
 
 (def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
   (let* ((kl (rt/rt-kernel-list sess))
@@ -466,15 +458,6 @@
 
 (def- verify-all-guards ((ks (list mm/RmmoeKSpec))) -> bool
   (if (null ks) t (progn (verify-kernel-guards (car ks)) (verify-all-guards (cdr ks)))))
-
-;; Finds ptxas on PATH or standard CUDA directories.
-(def- find-ptxas () -> str (!fs !exec !try)
-  (let ((p0 (sh/which "ptxas")))
-    (cond
-      ((and (not (null p0)) (fx> (len p0) 0)) p0)
-      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
-      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
-      (t ""))))
 
 ;; Verifies one kernel under ptxas -v (0 errors, 0 stack, 0 spills, 0 warnings).
 (def- check-ptxas-one! ((ptxas str) (arch str) (k mm/RmmoeKSpec) (dir str)) -> bool (!fs !exec !try)

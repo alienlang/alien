@@ -18,6 +18,7 @@
 (import ml.runtime :as rt)
 (import ml.triton :as tr)
 (import ml.triton_autotune :as ta)
+(import ml_core_test_helpers :only (assert-eq assert-ok))
 
 ;; ---------------------------------------------------------------------------
 ;; Staged (deftile ...) macro kernel definitions (tested at compile & run time)
@@ -381,19 +382,6 @@
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Assert expected equals actual structurally.
-(def assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
-                " got " (format-sexp actual)))))
-
-;; Assert res is (ok . val) and return val.
-(def assert-ok ((name str) (res any)) -> any
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
 
 ;; Assert haystack contains needle substring.
 (def assert-contains ((name str) (haystack str) (needle str)) -> bool
