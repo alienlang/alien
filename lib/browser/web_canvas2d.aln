@@ -177,34 +177,31 @@
     (cons (fx/v16-div-floor (fx+ (fx+ (fx* (fx/mat2d-a m) x) (fx* (fx/mat2d-b m) y)) (fx/mat2d-tx m)) 65536)
           (fx/v16-div-floor (fx+ (fx+ (fx* (fx/mat2d-c m) x) (fx* (fx/mat2d-d m) y)) (fx/mat2d-ty m)) 65536)))
 
-  ;; Blends or clears one RGBA pixel at byte offset off using single u32 stores and exact division-free div255.
+  ;; Blends or clears one RGBA pixel at canvas byte offset off (single u32 load + opaque-dst div-free fast path).
   (def- put-blend-off! ((buf !u8-vec) (off i64) (sr i64) (sg i64) (sb i64) (sa i64) (clear? bool)) -> !u8-vec
     (cond
       (clear? (u8-vec-set-u32 buf off 0))
       ((fx>= sa 255) (u8-vec-set-u32 buf off (pack-rgba32 sr sg sb 255)))
       (t
-       (let* ((dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1)))
-              (db (u8-vec-ref buf (fx+ off 2))) (da (u8-vec-ref buf (fx+ off 3)))
-              (ta (fx+ (fx* da (fx- 255 sa)) 128))
-              (na (fx+ sa (fxshr (fx+ ta (fxshr ta 8)) 8)))
-              (wa (if (fx<= na 0) 0 (_cu/imin 255 (fx/ (fx* sa 255) na))))
-              (nr (if (fx<= na 0) 0 (blend255 sr dr wa)))
-              (ng (if (fx<= na 0) 0 (blend255 sg dg wa)))
-              (nb (if (fx<= na 0) 0 (blend255 sb db wa))))
-         (u8-vec-set-u32 buf off (pack-rgba32 nr ng nb na))))))
+       (let* ((dp (u8-vec-u32-at buf off)) (dr (fxand dp 255)) (dg (fxand (fxshr dp 8) 255))
+              (db (fxand (fxshr dp 16) 255)) (da (fxand (fxshr dp 24) 255)))
+         (if (fx= da 255)
+           (u8-vec-set-u32 buf off (pack-rgba32 (blend255 sr dr sa) (blend255 sg dg sa) (blend255 sb db sa) 255))
+           (let* ((ta (fx+ (fx* da (fx- 255 sa)) 128)) (na (fx+ sa (fxshr (fx+ ta (fxshr ta 8)) 8)))
+                  (wa (if (fx<= na 0) 0 (_cu/imin 255 (fx/ (fx* sa 255) na)))))
+             (u8-vec-set-u32 buf off
+               (if (fx<= na 0) 0 (pack-rgba32 (blend255 sr dr wa) (blend255 sg dg wa) (blend255 sb db wa) na)))))))))
 
   ;; Blends or clears one RGBA pixel at canvas coordinate (x, y) by computing its byte offset for put-blend-off!.
   (def- put-blend-px! ((buf !u8-vec) (w i64) (x i64) (y i64) (sr i64) (sg i64) (sb i64) (sa i64) (clear? bool)) -> !u8-vec
     (put-blend-off! buf (fxshl (fx+ (fx* y w) x) 2) sr sg sb sa clear?))
 
-  ;; Fills contiguous u32 pixel words across [off, end) in 4-pixel unrolled steps plus scalar tail.
+  ;; Fills contiguous u32 pixel words across [off, end) in 4-pixel (2x u64) unrolled steps plus scalar tail.
   (def- fill-u32-row! ((buf !u8-vec) (off i64) (end i64) (px i64)) -> !u8-vec
     (cond
       ((fx<= (fx+ off 16) end)
-       (let* (((b0 !u8-vec) (u8-vec-set-u32 buf off px))
-              ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ off 4) px))
-              ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ off 8) px)))
-         (fill-u32-row! (u8-vec-set-u32 b2 (fx+ off 12) px) (fx+ off 16) end px)))
+       (let ((px64 (u64-or (u64-and px 4294967295) (u64-shl px 32))))
+         (fill-u32-row! (u8-vec-set-u64 (u8-vec-set-u64 buf off px64) (fx+ off 8) px64) (fx+ off 16) end px)))
       ((fx< off end) (fill-u32-row! (u8-vec-set-u32 buf off px) (fx+ off 4) end px))
       (t buf)))
 

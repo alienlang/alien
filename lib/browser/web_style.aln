@@ -19,8 +19,8 @@
   (import browser.web_v17 :as w17)
   ;; Cross-scope `var()` cache entry holding exact effective budget `cap` (`min(cap, 16384)`), `1..4` non-IACVT `(name . raw-val)` pointer-`eq` guards, and resolved result `rv`.
   (struct DcEnt (cap i64) (deps (list (pair str str))) (rv str))
-  ;; Out-of-line monomorphic `(map str DcEnt)` lookup helper.
-  (def- gs-dc ((m (map str DcEnt)) (k str)) -> DcEnt (get-or m k (make-dcent 0 nil "")))
+  ;; Out-of-line monomorphic `(map str DcEnt)` single-lookup helper (avoids double has+get in get-or).
+  (def- gs-dc ((m (map str DcEnt)) (k str)) -> DcEnt (let ((v (get m k))) (if (null v) (make-dcent 0 nil "") v)))
   ;; Insert `DcEnt` `v` under key `k` in `m`.
   (def- ps-dc ((m (map str DcEnt)) (k str) (v DcEnt)) -> (map str DcEnt) (put m k v))
   ;; Bounded content-keyed `(map str str)` cache `(bytes . map)` shared across `bg` (prefix `1`/`2`) and `sh` (prefix `3`).
@@ -116,16 +116,16 @@
   (def imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
   ;; Clamp `v` below at `0` (`max(0, v)`).
   (def pos0 ((v i64)) -> i64 (if (fx> v 0) v 0))
-  ;; Out-of-line `(map str str)` lookup defaulting to `""`.
-  (def gs ((m (map str str)) (k str)) -> str (get-or m k ""))
-  ;; Out-of-line monomorphic `(map str str)` lookup with explicit default `d`.
-  (def gs-or ((m (map str str)) (k str) (d str)) -> str (get-or m k d))
+  ;; Out-of-line `(map str str)` single-lookup defaulting to `""` (zero has+get double traversal).
+  (def gs ((m (map str str)) (k str)) -> str (let ((v (get m k))) (if (null v) "" v)))
+  ;; Out-of-line monomorphic `(map str str)` single-lookup with explicit default `d`.
+  (def gs-or ((m (map str str)) (k str) (d str)) -> str (let ((v (get m k))) (if (null v) d v)))
   ;; Out-of-line `(has (map str str) k)` membership test.
   (def hs ((m (map str str)) (k str)) -> bool (has m k))
   ;; Out-of-line `(del (map str str) k)` key deletion.
   (def ds ((m (map str str)) (k str)) -> (map str str) (del m k))
-  ;; Out-of-line `(get-or (map str i64) k d)` lookup.
-  (def gi ((m (map str i64)) (k str) (d i64)) -> i64 (get-or m k d))
+  ;; Out-of-line `(map str i64)` single-lookup defaulting to `d` (zero has+get double traversal).
+  (def gi ((m (map str i64)) (k str) (d i64)) -> i64 (let ((v (get m k))) (if (null v) d v)))
   ;; Out-of-line `(has (map str i64) k)` membership test.
   (def hi ((m (map str i64)) (k str)) -> bool (has m k))
   ;; Out-of-line indexed lookup on `(vec i64)` delegated to shared `w17/v17-vi`.
@@ -138,10 +138,15 @@
   (def clampi ((v i64) (lo i64) (hi i64)) -> i64 (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
   ;; Helper to set or clear a single bit in flags.
   (def- set-bit ((fl i64) (bit i64) (v i64)) -> i64 (if (fx= v 0) (fxand fl (fx- -1 bit)) (fxor fl bit)))
-  ;; Zero-alloc hot-field code for `sg`/`sp`: 1..7 flag bit index (bit = 1<<(k-1)), 8..14 direct Sty fields, 0 = box map.
-  (def- hot-key ((k str)) -> i64 (let ((c (lim/tbl-u8 ";bold=01;mono=02;ul=03;pre=04;upper=05;link=06;shadow=07;fg=08;fs=09;lh=10;disp=11;align=12;list=13;op=14;" k))) (if (fx< c 0) 0 c)))
-  ;; Style value lookup with default (direct struct load for hot keys; O(1) short-circuit when box map is empty).
-  (def sg ((st Sty) (k str) (d i64)) -> i64 (let ((hk (hot-key k))) (cond ((fx= hk 0) (if (sty-has-box st) (gi (sty-s st) k d) d)) ((fx<= hk 7) (if (fx= (fxand (sty-flags st) (fxshl 1 (fx- hk 1))) 0) 0 1))
+  ;; Zero-alloc O(1) word-compare hot-field code for `sg`/`sp`: 1..7 flag bit, 8..14 direct Sty fields, 0 = box map.
+  (def- hot-key ((k str)) -> i64
+    (case (len k) (2 (case (bytes-u16-at k 0) (26470 8) (29542 9) (26732 10) (28783 14) (27765 3) (else 0)))
+      (3 (if (and (fx= (bytes-u16-at k 0) 29296) (fx= (byte k 2) 101)) 4 0))
+      (4 (case (bytes-u32-at k 0) (1684828002 1) (1869508461 2) (1802398060 6) (1886611812 11) (1953720684 13) (else 0)))
+      (5 (let ((w (bytes-u32-at k 0))) (cond ((and (fx= w 1701867637) (fx= (byte k 4) 114)) 5) ((and (fx= w 1734962273) (fx= (byte k 4) 110)) 12) (t 0))))
+      (6 (if (and (fx= (bytes-u32-at k 0) 1684105331) (fx= (bytes-u16-at k 4) 30575)) 7 0)) (else 0)))
+  ;; Style value lookup with default (direct struct load for hot keys; inline single-lookup box map when non-empty).
+  (def sg ((st Sty) (k str) (d i64)) -> i64 (let ((hk (hot-key k))) (cond ((fx= hk 0) (if (sty-has-box st) (let ((v (get (sty-s st) k))) (if (null v) d v)) d)) ((fx<= hk 7) (if (fx= (fxand (sty-flags st) (fxshl 1 (fx- hk 1))) 0) 0 1))
             ((fx= hk 8) (sty-fg st)) ((fx= hk 9) (sty-fs st)) ((fx= hk 10) (sty-lh st)) ((fx= hk 11) (sty-disp st)) ((fx= hk 12) (sty-align st)) ((fx= hk 13) (sty-list-ty st)) (t (sty-op st)))))
   ;; Style value lookup with default `0` (shorter 2-arg call for zero-default hot properties).
   (def sg0 ((st Sty) (k str)) -> i64 (sg st k 0))
@@ -777,8 +782,8 @@
   ;; camelCase -> kebab-case (`backgroundColor` -> `background-color`).
   (def- kebab ((s str)) -> str (kebab-go s 0 (len s) (strbuf-new (fx+ (len s) 4))))
 
-  ;; Out-of-line `(get-or (map str (list css/CssDecl)) k nil)` lookup.
-  (def- sd-g ((m (map str (list css/CssDecl))) (k str)) -> (list css/CssDecl) (get-or m k nil))
+  ;; Out-of-line `(map str (list css/CssDecl))` single lookup.
+  (def- sd-g ((m (map str (list css/CssDecl))) (k str)) -> (list css/CssDecl) (let ((v (get m k))) (if (null v) nil v)))
   ;; Index `a:<key>\x01style.<camelProp>` overrides threading caller's bounded `z-index` memo `zm`, returning `(acc . zm1)`.
   (def style-index-m ((ov (map str str)) (ks (list str)) (acc (map str (list css/CssDecl))) (zm (map str i64))) -> (pair (map str (list css/CssDecl)) (map str i64)) (if (null ks) (cons acc zm)
       (let* ((k (car ks)) (kn (len k)) (sep (bytes-find-byte k 0 1))) (if (and (fx> sep 2) (pfx? k "a:") (fx> (fx- kn sep) 7) (string-eq-at k (fx+ sep 1) "style."))
@@ -808,7 +813,7 @@
               (make-ruleentry (if (fx= (lim/lim-b-at sel e) 46) 5 6) (css/css-fast-lo (sub sel 0 e)) cr)) (t (make-ruleentry 0 "" cr))))) (t (make-ruleentry 0 "" cr)))))
 
   ;; Out-of-line lookup and insertion helpers on rule-bucket maps `(map str (list RuleEntry))`.
-  (def- rb-get ((bm (map str (list RuleEntry))) (k str)) -> (list RuleEntry) (get-or bm k nil))
+  (def- rb-get ((bm (map str (list RuleEntry))) (k str)) -> (list RuleEntry) (let ((v (get bm k))) (if (null v) nil v)))
   ;; Prepend `ent` onto bucket `k` in `bm`.
   (def- rb-add ((bm (map str (list RuleEntry))) (k str) (ent RuleEntry)) -> (map str (list RuleEntry)) (put bm k (cons ent (rb-get bm k))))
   ;; Insert `ent` under `k` in bucket map `bm` (plus lowercase NUL-prefixed quirks key if `k` has ASCII uppercase).

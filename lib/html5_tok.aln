@@ -73,12 +73,35 @@
                  ((not (cont? s (fx+ i 3) n 128 191)) -3) (t 4))))
         (t -1))))
 
-  ;; Single-function self-tail-recursive UTF-8 validator: skips ASCII runs via AVX2 bytes-find-non-ascii and
-  ;; validates each non-ASCII sequence with utf8-seq.
+  ;; Single-function self-tail-recursive UTF-8 validator: inline fast path for consecutive multi-byte UTF-8
+  ;; sequences and 7-byte ASCII runs before invoking AVX2 bytes-find-non-ascii.
   (def- utf8-valid-at ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
-      (let ((k (utf8-seq s i n)))
-        (and (fx> k 0) (utf8-valid-at s (bytes-find-non-ascii s (fx+ i k)) n)))))
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128)
+           (if (fx<= (fx+ i 7) n)
+             (let ((hi (fxand (bytes-u56-at s i) 36170086419038336)))
+               (if (not (fx= hi 0))
+                 (utf8-valid-at s (fx+ i (fxshr (i64-ctz hi) 3)) n)
+                 (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 7)) n)))
+             (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 1)) n)))
+          ((and (fx>= b 194) (fx<= b 223))
+           (and (fx< (fx+ i 1) n) (fx= (fxand (byte s (fx+ i 1)) 192) 128)
+                (utf8-valid-at s (fx+ i 2) n)))
+          ((and (fx>= b 224) (fx<= b 239))
+           (and (fx< (fx+ i 2) n)
+                (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+                  (and (fx>= b1 (if (fx= b 224) 160 128)) (fx<= b1 (if (fx= b 237) 159 191))
+                       (fx= (fxand b2 192) 128)))
+                (utf8-valid-at s (fx+ i 3) n)))
+          ((and (fx>= b 240) (fx<= b 244))
+           (and (fx< (fx+ i 3) n)
+                (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+                  (and (fx>= b1 (if (fx= b 240) 144 128)) (fx<= b1 (if (fx= b 244) 143 191))
+                       (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)))
+                (utf8-valid-at s (fx+ i 4) n)))
+          (t nil)))))
 
   ;; True when s[i..n) is well-formed UTF-8, launching directly at the first SIMD non-ASCII byte.
   (def- utf8-valid? ((s str) (i i64) (n i64)) -> bool

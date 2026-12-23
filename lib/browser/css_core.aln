@@ -420,26 +420,27 @@
   (def- all-digits? ((s str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((_cu/digit? (lim/lim-b-at s i)) (all-digits? s (fx+ i 1) n)) (t nil)))
   ;; Out-of-line monomorphic HAMT helpers for `css_core` `(map str i64)` / `(map str str)` / `(map str (list CssRule))`.
-  (def- mi-g ((m (map str i64)) (k str) (d i64)) -> i64 (get-or m k d))
+  (def- mi-g ((m (map str i64)) (k str) (d i64)) -> i64 (let ((v (get m k))) (if (null v) d v)))
   ;; Out-of-line `(has (map str i64) k)` membership test.
   (def- mi-h ((m (map str i64)) (k str)) -> bool (has m k))
   ;; Out-of-line `(put (map str i64) k v)` insertion.
   (def- mi-p ((m (map str i64)) (k str) (v i64)) -> (map str i64) (put m k v))
-  ;; Out-of-line `(get-or (map str str) k d)` lookup.
-  (def- ms-g ((m (map str str)) (k str) (d str)) -> str (get-or m k d))
+  ;; Out-of-line `(map str str)` single-lookup helper.
+  (def- ms-g ((m (map str str)) (k str) (d str)) -> str (let ((v (get m k))) (if (null v) d v)))
   ;; Out-of-line `(has (map str str) k)` membership test.
   (def- ms-h ((m (map str str)) (k str)) -> bool (has m k))
-  ;; Out-of-line `(get-or (map str (list CssRule)) k nil)` lookup.
-  (def- cr-g ((m (map str (list CssRule))) (k str)) -> (list CssRule) (get-or m k nil))
+  ;; Out-of-line `(map str (list CssRule))` single-lookup helper.
+  (def- cr-g ((m (map str (list CssRule))) (k str)) -> (list CssRule) (let ((v (get m k))) (if (null v) nil v)))
   ;; Evaluate `z-index` math expression `rv` with bounded (`<= 256` active entries, `<= 256 KiB` weighted evaluated bytes) memo `zm`, preserving `" __vb"` on eviction.
   (def css-z-eval-memo ((rv str) (zm (map str i64))) -> (pair i64 (map str i64))
-    (if (mi-h zm rv) (cons (mi-g zm rv 0) zm)
-      (let* ((zb (mi-g zm " __zb" 0)) (n (len rv))
-             (w (if (and (fx<= n 32) (fx< (bytes-find-byte rv 0 101) 0) (fx< (bytes-find-byte rv 0 69) 0)) (_cu/imax (fxshr n 2) 1) n)))
-        (if (fx> (fx+ zb w) 262144) (cons (c4/C4-INT-NONE) zm)
-          (let* ((zv (c4/c4-eval-css-int rv))
-                 (m0 (if (fx>= (len zm) 256) (let ((vb (mi-g zm " __vb" 0))) (if (fx> vb 0) (mi-p (map) " __vb" vb) (map))) zm)))
-            (cons zv (mi-p (mi-p m0 " __zb" (fx+ zb w)) rv zv)))))))
+    (let ((hit (get zm rv)))
+      (if (not (null hit)) (cons hit zm)
+        (let* ((zb (mi-g zm " __zb" 0)) (n (len rv))
+               (w (if (and (fx<= n 32) (fx< (bytes-find-byte rv 0 101) 0) (fx< (bytes-find-byte rv 0 69) 0)) (_cu/imax (fxshr n 2) 1) n)))
+          (if (fx> (fx+ zb w) 262144) (cons (c4/C4-INT-NONE) zm)
+            (let* ((zv (c4/c4-eval-css-int rv))
+                   (m0 (if (fx>= (len zm) 256) (let ((vb (mi-g zm " __vb" 0))) (if (fx> vb 0) (mi-p (map) " __vb" vb) (map))) zm)))
+              (cons zv (mi-p (mi-p m0 " __zb" (fx+ zb w)) rv zv))))))))
   ;; True when raw CSSOM string `raw` is a syntactically valid `z-index` value (strips comments; rejects top-level `!` or `;`, malformed `var()`, and invalid math).
   (def css-z-index-valid? ((raw str)) -> bool
     (let* ((s (css-trim (css-strip-comments raw))) (n (len s)))

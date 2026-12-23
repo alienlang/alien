@@ -1006,7 +1006,7 @@
   ;; True when any `PaintClip` in `cs[k..nc)` requires a rendered scrollbar.
   (def any-sb? ((cs (vec w12/PaintClip)) (k i64) (nc i64)) -> bool (cond ((fx>= k nc) nil) ((w12/clip-needs-scrollbar? (w12/at-c cs k)) t) (t (any-sb? cs (fx+ k 1) nc))))
   ;; Out-of-line `(get-or (map i64 (list i64)) k nil)` lookup for scrollbar ownership maps.
-  (def sbm-g ((m (map i64 (list i64))) (k i64)) -> (list i64) (get-or m k nil))
+  (def sbm-g ((m (map i64 (list i64))) (k i64)) -> (list i64) (let ((v (get m k))) (if (null v) nil v)))
   ;; Map each owning `AbsLayer` index (or `-1` for normal flow) to its list of scrollbar-bearing clip indices.
   (def build-sb-map ((cs (vec w12/PaintClip)) (k i64) (lm (map i64 i64)) (mp (map i64 (list i64)))) -> (map i64 (list i64))
     (if (fx< k 0) mp (let ((c (w12/at-c cs k))) (build-sb-map cs (fx- k 1) lm (if (not (w12/clip-needs-scrollbar? c)) mp (let* ((lid (w12/paintclip-owner-lid c)) (ow (if (fx< lid 0) -1 (get-or lm lid -1)))) (put mp ow (cons k (sbm-g mp ow)))))))))
