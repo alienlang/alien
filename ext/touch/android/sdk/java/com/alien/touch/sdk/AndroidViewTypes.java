@@ -2,8 +2,10 @@ package com.alien.touch.sdk;
 
 import android.animation.StateListAnimator;
 import android.animation.ValueAnimator;
+import android.app.Activity;
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -11,27 +13,40 @@ import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import com.alien.touch.AlienImageLruCache;
+import com.alien.touch.AlienJniBridge;
+import com.alien.touch.AlienTouchHost;
 import com.alien.touch.AlienViewBackend;
 import com.alien.touch.AmProtocol;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.Arrays;
 
 /**
- * Package-private state records, pooled views, dirty-flag masks, and pure helpers
- * shared across AndroidViewBackend and its presentation/chrome helpers.
+ * Package-private state records, pooled views, dirty-flag masks, pure helpers, and the shared sample-Activity
+ * host base shared across AndroidViewBackend, its presentation/chrome helpers, and the SDK Activities.
  */
 final class AndroidViewTypes {
 
@@ -568,11 +583,6 @@ final class AndroidViewTypes {
         return (fontSizeQ4 / 16.0f) * scaledDensity;
     }
 
-    /** Single-line LTR fast-measure gate (ASCII + precomposed Latin-1/Ext-A/B + General Punctuation). */
-    static boolean isSimplePrintableAscii(String s) {
-        return TextMeasureCache.isSimpleSingleLineLtr(s);
-    }
-
     /** Return the primary interactive/scrollable View for accessibility, test-id, and tap binding. */
     static View semanticView(NodeRecord rec) {
         return (rec.scrollView != null) ? rec.scrollView : rec.view;
@@ -875,6 +885,246 @@ final class AndroidViewTypes {
                 int n = (int) counts[p];
                 if (n > 0) Arrays.fill(buckets[p], 0, n, null);
                 counts[p] = 0L;
+            }
+        }
+    }
+
+    /**
+     * Shared lifecycle of the sample Activities: root container, backend/host wiring, Back dispatch,
+     * configuration changes, teardown, and the coalesced viewport/insets pipeline. Its state machine
+     * (pending layout size, post coalescing, env-invalidate latch, inset clamping, change detection and
+     * px -> q4) runs in Typed Alien-S (am_sdk_s_viewport_op); Java only reads platform values and sends.
+     */
+    abstract static class HostActivity extends Activity {
+        /* am_sdk_s_viewport_op state: [0..4] pending safe top/bot/left/right/ime px, [5..11] last committed
+         * w/h/top/bot/left/right/ime px (-1 = never sent), [12..18] candidate, [19..20] pending layout w/h
+         * (-1 = none), [21] b0 = update posted, b1 = env invalidate latched. */
+        final long[] viewport = {0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0};
+        private final long[] viewportQ4 = new long[8];
+        FrameLayout rootContainer;
+        AndroidViewBackend backend;
+        AlienTouchHost host;
+        private OnBackInvokedCallback backCallback;
+        private final Runnable applyViewportRunnable = new Runnable() {
+            @Override
+            public void run() {
+                applyPendingViewport();
+            }
+        };
+        private final View.OnLayoutChangeListener layoutChangeListener = new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or_, int ob) {
+                if (TextMeasureCache.viewportOp(viewport, 2, r - l, b - t, 0, 0f, viewportQ4) == 1) {
+                    rootContainer.post(applyViewportRunnable);
+                }
+            }
+        };
+
+        /** App name used in failure messages (for example "Counter"). */
+        abstract String label();
+
+        /** AlienJniBridge.SLAB_TIER_* for this app's engine host. */
+        abstract int slabTier();
+
+        /** Load the app module into {@link #host}; runs once in onCreate before listeners are attached. */
+        abstract void onHostCreated();
+
+        /** Store the current safe-area/IME insets (px) into viewport[0..4]; the leaf clamps negatives to 0. */
+        abstract void readInsets(WindowInsets insets);
+
+        /** am_sdk_s_viewport_op flags: 0 = backend density, 2 = AlienInsetsTracker rational px -> q4. */
+        int viewportFlags() {
+            return 0;
+        }
+
+        float viewportDensity() {
+            return backend.getDensity();
+        }
+
+        /** Send a planned viewport (q = scale, w, h, top, bot, left, right, ime in q4); returns host status. */
+        int sendViewport(boolean invalidate, long[] q) {
+            int s = (int) q[0], w = (int) q[1], h = (int) q[2], top = (int) q[3], bot = (int) q[4];
+            return invalidate ? host.invalidateMeasureEnv(s, w, h, top, bot) : host.sendViewport(s, w, h, top, bot);
+        }
+
+        /** Hook after a viewport was sent and committed. */
+        void onViewportCommitted() {}
+
+        void checkUiThread() {
+            Looper main = Looper.getMainLooper();
+            if (main == null || main.getThread() != Thread.currentThread()) {
+                throw new IllegalStateException(getClass().getSimpleName() + " must run on the Android main UI thread");
+            }
+        }
+
+        /** Register the first available AOT module when preferred, else run assets/{name}.ambc; true = AOT. */
+        boolean loadApp(boolean preferAot, String name, String... aotNames) {
+            int loaded = AmProtocol.AM_ERR_INVALID;
+            for (int i = 0; preferAot && loaded != AmProtocol.AM_OK && i < aotNames.length; i++) {
+                loaded = host.registerAot(aotNames[i]);
+            }
+            if (loaded == AmProtocol.AM_OK) {
+                return true;
+            }
+            loaded = host.loadBytecode(readAssetBytes(name + ".ambc"));
+            if (loaded != AmProtocol.AM_OK) {
+                host.close();
+                throw new IllegalStateException("Failed to load " + name + " bytecode: " + loaded);
+            }
+            return false;
+        }
+
+        private void scheduleViewportUpdate(boolean forceEnvInvalidate) {
+            int s = TextMeasureCache.viewportOp(viewport, 3, forceEnvInvalidate ? 1 : 0, rootContainer != null ? 1 : 0,
+                0, 0f, viewportQ4);
+            if (s == 1) {
+                rootContainer.post(applyViewportRunnable);
+            } else if (s == 2) {
+                int rc = host.invalidateMeasureEnv();
+                if (rc != AmProtocol.AM_OK) {
+                    throw new IllegalStateException(label() + " config invalidation failed: " + rc);
+                }
+            }
+        }
+
+        private void applyPendingViewport() {
+            checkUiThread();
+            long[] q = viewportQ4;
+            if (host == null || host.isClosed() || isDestroyed()) {
+                TextMeasureCache.viewportOp(viewport, 0, 0, 0, 4, 0f, q);
+                return;
+            }
+            WindowInsets rootInsets = rootContainer.getRootWindowInsets();
+            if (rootInsets != null) {
+                readInsets(rootInsets);
+            }
+            int plan = TextMeasureCache.viewportOp(viewport, 0, rootContainer.getWidth(), rootContainer.getHeight(),
+                viewportFlags(), viewportDensity(), q);
+            if (plan == -1) {
+                throw new IllegalArgumentException(label() + " viewport exceeds the q4 envelope: " + viewport[12] + "x"
+                    + viewport[13]);
+            }
+            if (plan <= 0) {
+                return;
+            }
+            int rc = sendViewport(plan == 3, q);
+            if (rc != AmProtocol.AM_OK) {
+                throw new IllegalStateException(label() + " viewport failed: " + rc);
+            }
+            TextMeasureCache.viewportOp(viewport, 1, 0, 0, 0, 0f, q);
+            onViewportCommitted();
+        }
+
+        @Override
+        protected void onCreate(Bundle savedInstanceState) {
+            checkUiThread();
+            super.onCreate(savedInstanceState);
+            rootContainer = new FrameLayout(this);
+            rootContainer.setLayoutParams(new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            setContentView(rootContainer);
+            if (Build.VERSION.SDK_INT >= 30) {
+                Window window = getWindow();
+                View decor = (window != null) ? window.getDecorView() : null;
+                WindowInsetsController ctrl = (decor != null) ? decor.getWindowInsetsController() : null;
+                if (ctrl != null) {
+                    int lightMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    ctrl.setSystemBarsAppearance(lightMask, lightMask);
+                }
+            }
+            AlienJniBridge.loadLibrary();
+            backend = new AndroidViewBackend(this, rootContainer);
+            host = new AlienTouchHost(0, backend, slabTier());
+            onHostCreated();
+            rootContainer.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    if (insets != null) {
+                        readInsets(insets);
+                    }
+                    scheduleViewportUpdate(false);
+                    return insets;
+                }
+            });
+            rootContainer.addOnLayoutChangeListener(layoutChangeListener);
+            rootContainer.requestApplyInsets();
+            if (Build.VERSION.SDK_INT >= 33) {
+                backCallback = new OnBackInvokedCallback() {
+                    @Override
+                    public void onBackInvoked() {
+                        if (backend == null || host == null || host.isClosed() || !backend.handleBackPressed()) {
+                            finish();
+                        }
+                    }
+                };
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+            }
+        }
+
+        @Override
+        protected void onStop() {
+            checkUiThread();
+            if (backend != null) {
+                backend.cancelNavTransitionOverlay();
+            }
+            super.onStop();
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public void onBackPressed() {
+            checkUiThread();
+            if (backend != null && host != null && !host.isClosed() && backend.handleBackPressed()) {
+                return;
+            }
+            super.onBackPressed();
+        }
+
+        @Override
+        public void onConfigurationChanged(Configuration newConfig) {
+            checkUiThread();
+            super.onConfigurationChanged(newConfig);
+            if (backend != null && host != null && !host.isClosed() && backend.refreshConfiguration(newConfig)) {
+                scheduleViewportUpdate(true);
+            }
+        }
+
+        @Override
+        protected void onDestroy() {
+            checkUiThread();
+            if (rootContainer != null) {
+                rootContainer.removeCallbacks(applyViewportRunnable);
+                rootContainer.removeOnLayoutChangeListener(layoutChangeListener);
+                rootContainer.setOnApplyWindowInsetsListener(null);
+            }
+            if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+                backCallback = null;
+            }
+            if (host != null) {
+                host.close();
+                host = null;
+            }
+            if (backend != null) {
+                backend.destroy();
+                backend = null;
+            }
+            super.onDestroy();
+        }
+
+        private byte[] readAssetBytes(String assetName) {
+            try (InputStream in = getAssets().open(assetName);
+                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                return out.toByteArray();
+            } catch (IOException e) {
+                throw new IllegalStateException("Failed to load bundled asset: " + assetName, e);
             }
         }
     }

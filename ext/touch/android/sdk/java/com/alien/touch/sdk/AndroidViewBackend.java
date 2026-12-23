@@ -2364,14 +2364,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         int maxPx = (maxWidthQ4 > 0) ? Math.max(1, q4ToPx(maxWidthQ4)) : Integer.MAX_VALUE;
         if (s.isEmpty()) {
-            return new MeasuredSize(0, (int) TextMeasureCache.colorMathOp(5, pxToQ4(cachedSingleLineHeightPx), 0));
+            return measuredQ4(0, cachedSingleLineHeightPx, 0);
         }
-        if (AndroidViewTypes.isSimplePrintableAscii(s)) {
+        if (TextMeasureCache.isSimpleSingleLineLtr(s)) {
             int desiredPx = (int) Math.ceil(paint.measureText(s));
             if (desiredPx <= maxPx) {
-                int measuredW = (int) TextMeasureCache.colorMathOp(5, pxToQ4(Math.max(1, desiredPx)), maxWidthQ4);
-                int measuredH = (int) TextMeasureCache.colorMathOp(5, pxToQ4(cachedSingleLineHeightPx), 0);
-                return new MeasuredSize(measuredW, measuredH);
+                return measuredQ4(Math.max(1, desiredPx), cachedSingleLineHeightPx, maxWidthQ4);
             }
         }
         int desiredPx = (int) Math.ceil(Layout.getDesiredWidth(s, paint));
@@ -2382,9 +2380,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
             .setIncludePad(true)
             .setMaxLines(maxLines == 0 ? Integer.MAX_VALUE : maxLines)
             .build();
-        int measuredW = (int) TextMeasureCache.colorMathOp(5, pxToQ4(layoutWidthPx), maxWidthQ4);
-        int measuredH = (int) TextMeasureCache.colorMathOp(5, pxToQ4(layout.getHeight()), 0);
-        return new MeasuredSize(measuredW, measuredH);
+        return measuredQ4(layoutWidthPx, layout.getHeight(), maxWidthQ4);
+    }
+
+    /** Width (capped at maxWidthQ4 when positive) and height px -> clamped q4 in one am_sdk_s_measured_q4 call. */
+    private MeasuredSize measuredQ4(int wPx, int hPx, int maxWidthQ4) {
+        long p = TextMeasureCache.scalarOp(7, wPx, hPx, maxWidthQ4, Float.floatToRawIntBits(density), 0);
+        return new MeasuredSize((int) p, (int) (p >>> 32));
     }
 
     @Override
