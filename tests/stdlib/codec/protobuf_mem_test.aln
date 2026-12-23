@@ -11,7 +11,7 @@
 ;;; string each (404 MB for 8M empty literals). main runs every case in one process as a
 ;;; plain functional check. Compile with `--strict-types --caps none`.
 
-(import protobuf :as pb)
+(import data.protobuf :as pb)
 (import result :as res)
 
 ;; Repeats string x k times by doubling.

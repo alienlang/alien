@@ -23,7 +23,10 @@ ALIEN_PARQUET_CORES=8 ./bench/parquet/run.aln --out-json bench/parquet/results.j
 
 Pass `-` for an omitted before library, Python executable, or Go binary. The
 PyArrow arm is optional once the fixtures and golden hashes have been generated.
-The before and after Alien workers use the same `-O2` compiler and driver. The
+The before and after Alien workers use the same `-O2` compiler and driver. A
+flat pre-Wave-3J before library (`parquet.aln` at its top level) gets a scratch
+copy of the driver with `(import data.<mod>` spelled `(import <mod>`; a tree with
+both or neither layout is rejected before anything is timed. The
 1c runs use the first CPU and the 16c runs use the 16 contiguous CPUs starting
 there. The 16c label describes affinity, not a promise that every CPU is active:
 Alien uses `read-parallel` and its runtime-managed worker pool; PyArrow uses

@@ -2,14 +2,14 @@
 ;;; tests/data/parquet/README.md) is dumped level entry by level entry and compared byte for byte with the expected
 ;;; dump recorded from the reference reader, through both the sequential and the pmap-vec parallel path; then the
 ;;; schema, logical types, statistics, projection, selection, limits, row iterator and LIST/MAP flattening APIs.
-(import parquet :as pq)
-(import parquet_bits :as pb)
-(import parquet_meta :as m)
-(import parquet_delta :as pdel)
-(import parquet_pages :as pp)
-(import parquet_write :as pw)
-(import parquet_dump :as pd)
-(import thrift_compact :as tc)
+(import data.parquet :as pq)
+(import data.parquet_bits :as pb)
+(import data.parquet_meta :as m)
+(import data.parquet_delta :as pdel)
+(import data.parquet_pages :as pp)
+(import data.parquet_write :as pw)
+(import data.parquet_dump :as pd)
+(import data.thrift_compact :as tc)
 (import snappy :as sn)
 (import lz4 :as lz4)
 (import result :as r)
@@ -520,8 +520,8 @@
 (def- bytes4-eq? ((s str) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool
   (and (fx= (len s) 4) (fx= (byte s 0) b0) (fx= (byte s 1) b1) (fx= (byte s 2) b2) (fx= (byte s 3) b3)))
 
-;; Verifies Hadoop LZ4 (codec 5) 0-row required pages emit empty 0-byte payloads accepted by parquet_pages/scan-chunk
-;; and that parquet_bits/hybrid-encode preserves exact output on unaligned constant runs across widths and lengths.
+;; Verifies Hadoop LZ4 (codec 5) 0-row required pages emit empty 0-byte payloads accepted by data.parquet_pages/scan-chunk
+;; and that data.parquet_bits/hybrid-encode preserves exact output on unaligned constant runs across widths and lengths.
 (def- hadoop-lz4-empty-and-hybrid-enc-ok? () -> bool
   (let* ((c0 (pw/int32-column "a" (i64-vec-make 0 0) nil))
          (c1 (pw/int32-column "a" (i64-vec-from-list (list 42)) nil))

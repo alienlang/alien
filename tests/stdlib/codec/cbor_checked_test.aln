@@ -1,12 +1,12 @@
 ;;; tests/stdlib/codec/cbor_checked_test.aln -- Compact conformance, RFC 8949 Appendix A, deterministic
-;;; negative, and differential parity suite for lib/cbor_checked.aln vs lib/cbor.aln
+;;; negative, and differential parity suite for lib/cbor_checked.aln vs lib/data/cbor.aln
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
 (import result :as res)
 (import cbor_checked :as cc)
-(import cbor :as cb)
+(import data.cbor :as cb)
 
 (def- hex-nib ((c i64)) -> i64
   (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
@@ -88,7 +88,7 @@
             "a282f90000010182f980000202" "a2a101f9000001a102f9800002" "a281f9000001a1f980000102"
             "a2c1f9000001c2f9800002" "a281f93c000281f9800001" "a243f900000043f9800000"
             "a4830100f9000000830200f9800000830300f9000000830400f9800000"))
-    ;; Duplicate & signed-zero equivalent map keys MUST REJECT in det mode (-8) matching lib/cbor.
+    ;; Duplicate & signed-zero equivalent map keys MUST REJECT in det mode (-8) matching lib/data/cbor.
     (check-err-list t
       (list (cons "a201020103" -8) (cons "a2f9000000f9800000" -8) (cons "a281f900000181f9800002" -8)
             (cons "a2c1f9000001c1f9800002" -8)

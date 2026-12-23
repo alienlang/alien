@@ -1,7 +1,7 @@
 (import crypto :as crypto)
 (import sjson :as json)
 (import deflate :as zip)
-(import csv :as csv)
+(import data.csv :as csv)
 (import result :as r)
 
 ;; Repeat a fragment in logarithmic concatenation steps to keep the fixtures generated in-process.

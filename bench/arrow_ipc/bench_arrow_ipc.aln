@@ -10,10 +10,10 @@
 ;;; Exits non-zero on any error without printing a RESULT line.
 ;;; Usage: build/alien-run -O2 bench/arrow_ipc/bench_arrow_ipc.aln <mode> <file.arrow> [iterations]
 
-(import arrow_ipc :as a)
-(import arrow_ipc_file :as af)
-(import arrow_ipc_meta :as m)
-(import arrow_ipc_write :as w)
+(import data.arrow_ipc :as a)
+(import data.arrow_ipc_file :as af)
+(import data.arrow_ipc_meta :as m)
+(import data.arrow_ipc_write :as w)
 (import str :as s)
 (import result :as r)
 

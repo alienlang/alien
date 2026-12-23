@@ -2,15 +2,15 @@
 ;;; charging, footer count caps, byte-budget charging of materialized data, read-parallel budget fallback, DELTA
 ;;; widths on FIXED_LEN_BYTE_ARRAY and unsigned logical integers; writer checks cover FLOAT rounding, signed-zero
 ;;; statistics, RowGroup sizes and null-row placeholders. Every case must return Ok or a clean Err.
-(import parquet :as pq)
-(import parquet_meta :as m)
-(import parquet_delta :as pd)
-(import parquet_bits :as pb_bits)
-(import parquet_bytes :as pby)
-(import parquet_pages :as pp)
-(import parquet_write :as pw)
-(import thrift_compact :as tc)
-(import columnar_wire :as w)
+(import data.parquet :as pq)
+(import data.parquet_meta :as m)
+(import data.parquet_delta :as pd)
+(import data.parquet_bits :as pb_bits)
+(import data.parquet_bytes :as pby)
+(import data.parquet_pages :as pp)
+(import data.parquet_write :as pw)
+(import data.thrift_compact :as tc)
+(import data.columnar_wire :as w)
 (import deflate :as z)
 (import result :as r)
 
@@ -381,7 +381,7 @@
          (fx= (m/chunk-end c) end)))
       ((r/Err _) nil))))
 
-;; Regression: parquet_bytes/dict-seg and bss-seg must reject 61-bit k*wd wraparound without raising.
+;; Regression: data.parquet_bytes/dict-seg and bss-seg must reject 61-bit k*wd wraparound without raising.
 (def- bytes-mul-wrap-ok? () -> bool
   (let ((z (i64-vec-make 0 0)))
     (and (r/err-p (pby/dict-seg "abcd" 0 4 1073741824 2147483648))
@@ -814,7 +814,7 @@
                             (cons 8 dph2)) (map)))
          body)))
 
-;; Verifies parquet_bits/bits-at, bits-at-in, and little-n handle 5-byte, 4-byte, tail, and OOB/FX_MAX inputs.
+;; Verifies data.parquet_bits/bits-at, bits-at-in, and little-n handle 5-byte, 4-byte, tail, and OOB/FX_MAX inputs.
 (def- bits-at-oob-guard-ok? () -> bool
   (let* ((s4 (bytes-u32 2520537765))
          (s5 (cat s4 (bytes-byte 240)))

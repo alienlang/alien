@@ -45,11 +45,11 @@
 (import dw.codec_arrow)
 (import dw.codec_parquet)
 (import dw.parquet_footer_fast)
-(import parquet_meta :as pqm)
-(import parquet_pages :as pqp)
+(import data.parquet_meta :as pqm)
+(import data.parquet_pages :as pqp)
 (import dw.parquet_scan)
 (import dw.htap_delta)
-(import thrift_compact)
+(import data.thrift_compact)
 (import dw.ml_bridge)
 (import dw.multimodal)
 (import ml.gpu_ir)
@@ -2171,35 +2171,35 @@
     ok))
 
 ;; R63: ColumnChunk whose ColumnMetaData.encoding_stats claim one RLE_DICTIONARY data page (the pages stay PLAIN).
-(def- w8b-r63-claim-dict ((cc thrift_compact/Compact)) -> thrift_compact/Compact
+(def- w8b-r63-claim-dict ((cc data.thrift_compact/Compact)) -> data.thrift_compact/Compact
   (match cc
-    ((thrift_compact/Fields m)
-     (match (get-or m 3 (thrift_compact/Missing))
-       ((thrift_compact/Fields mm)
-        (let ((pes (thrift_compact/Fields (put (put (put (map) 1 (thrift_compact/Number 5 0))
-                                                         2 (thrift_compact/Number 5 8))
-                                                    3 (thrift_compact/Number 5 1)))))
-          (thrift_compact/Fields (put m 3 (thrift_compact/Fields (put mm 13 (thrift_compact/Seq 9 12 (list pes))))))))
+    ((data.thrift_compact/Fields m)
+     (match (get-or m 3 (data.thrift_compact/Missing))
+       ((data.thrift_compact/Fields mm)
+        (let ((pes (data.thrift_compact/Fields (put (put (put (map) 1 (data.thrift_compact/Number 5 0))
+                                                         2 (data.thrift_compact/Number 5 8))
+                                                    3 (data.thrift_compact/Number 5 1)))))
+          (data.thrift_compact/Fields (put m 3 (data.thrift_compact/Fields (put mm 13 (data.thrift_compact/Seq 9 12 (list pes))))))))
        (_ cc)))
     (_ cc)))
 
 ;; R63: applies w8b-r63-claim-dict to every ColumnChunk in xs.
-(def- w8b-r63-claim-ccs ((xs (list thrift_compact/Compact)) (acc (list thrift_compact/Compact)))
-    -> (list thrift_compact/Compact)
+(def- w8b-r63-claim-ccs ((xs (list data.thrift_compact/Compact)) (acc (list data.thrift_compact/Compact)))
+    -> (list data.thrift_compact/Compact)
   (if (null xs) (reverse acc) (w8b-r63-claim-ccs (cdr xs) (cons (w8b-r63-claim-dict (car xs)) acc))))
 
 ;; R63: applies w8b-r63-claim-dict to every ColumnChunk (RowGroup field 1) of every RowGroup in xs.
-(def- w8b-r63-claim-rgs ((xs (list thrift_compact/Compact)) (acc (list thrift_compact/Compact)))
-    -> (list thrift_compact/Compact)
+(def- w8b-r63-claim-rgs ((xs (list data.thrift_compact/Compact)) (acc (list data.thrift_compact/Compact)))
+    -> (list data.thrift_compact/Compact)
   (if (null xs)
     (reverse acc)
     (w8b-r63-claim-rgs
       (cdr xs)
       (cons (match (car xs)
-              ((thrift_compact/Fields m)
-               (match (get-or m 1 (thrift_compact/Missing))
-                 ((thrift_compact/Seq k e ccs)
-                  (thrift_compact/Fields (put m 1 (thrift_compact/Seq k e (w8b-r63-claim-ccs ccs nil)))))
+              ((data.thrift_compact/Fields m)
+               (match (get-or m 1 (data.thrift_compact/Missing))
+                 ((data.thrift_compact/Seq k e ccs)
+                  (data.thrift_compact/Fields (put m 1 (data.thrift_compact/Seq k e (w8b-r63-claim-ccs ccs nil)))))
                  (_ (car xs))))
               (_ (car xs)))
             acc))))
@@ -2207,15 +2207,15 @@
 ;; R63: Parquet bytes whose re-encoded footer claims dictionary-only data pages for every chunk.
 (def- w8b-r63-lie-dict-only ((pq str)) -> str
   (let* ((n (len pq)) (foff (fx- (fx- n 8) (bytes-u32-at pq (fx- n 8))))
-         (fmd (match (thrift_compact/decode (sub pq foff (fx- n 8))) ((result/Ok v) v) ((result/Err e) (error e))))
+         (fmd (match (data.thrift_compact/decode (sub pq foff (fx- n 8))) ((result/Ok v) v) ((result/Err e) (error e))))
          (fmd2 (match fmd
-                 ((thrift_compact/Fields m)
-                  (match (get-or m 4 (thrift_compact/Missing))
-                    ((thrift_compact/Seq k e rgs)
-                     (thrift_compact/Fields (put m 4 (thrift_compact/Seq k e (w8b-r63-claim-rgs rgs nil)))))
+                 ((data.thrift_compact/Fields m)
+                  (match (get-or m 4 (data.thrift_compact/Missing))
+                    ((data.thrift_compact/Seq k e rgs)
+                     (data.thrift_compact/Fields (put m 4 (data.thrift_compact/Seq k e (w8b-r63-claim-rgs rgs nil)))))
                     (_ (error "w8b r63: no row groups"))))
                  (_ (error "w8b r63: bad footer"))))
-         (f2 (match (thrift_compact/encode fmd2) ((result/Ok b) b) ((result/Err e) (error e)))))
+         (f2 (match (data.thrift_compact/encode fmd2) ((result/Ok b) b) ((result/Err e) (error e)))))
     (bytes-concat (list (sub pq 0 foff) f2 (bytes-u32 (len f2)) "PAR1"))))
 
 ;; R63: a footer claiming dictionary-only pages promotes a string column to DwStrDict while its pages decode PLAIN;
@@ -2502,31 +2502,31 @@
          (dl-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk
                          (dw.schema/DwI64) (cat (w10-mk-ph 12 12 1) dl-body) ch-opt 1)))
          ;; 5. Hostile footer ColumnMetaData with total_compressed_size = DW-I61-MAX rejected cleanly.
-         (root-se (thrift_compact/Fields
-                    (map-put (map-put (make-map) 4 (thrift_compact/Binary "r"))
-                             5 (thrift_compact/Number 5 1))))
-         (col-se (thrift_compact/Fields
-                   (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2))
-                                     3 (thrift_compact/Number 5 0))
-                            4 (thrift_compact/Binary "x"))))
-         (cm (thrift_compact/Fields
+         (root-se (data.thrift_compact/Fields
+                    (map-put (map-put (make-map) 4 (data.thrift_compact/Binary "r"))
+                             5 (data.thrift_compact/Number 5 1))))
+         (col-se (data.thrift_compact/Fields
+                   (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 2))
+                                     3 (data.thrift_compact/Number 5 0))
+                            4 (data.thrift_compact/Binary "x"))))
+         (cm (data.thrift_compact/Fields
                (map-put (map-put (map-put (map-put (map-put (map-put (make-map)
-                          1 (thrift_compact/Number 5 2))
-                          4 (thrift_compact/Number 5 0))
-                          5 (thrift_compact/Number 6 1))
-                          6 (thrift_compact/Number 6 8))
-                          7 (thrift_compact/Number 6 i61-max))
-                        9 (thrift_compact/Number 6 4))))
-         (cc (thrift_compact/Fields (map-put (make-map) 3 cm)))
-         (rg (thrift_compact/Fields
-               (map-put (map-put (make-map) 1 (thrift_compact/Seq 9 12 (list cc)))
-                        3 (thrift_compact/Number 6 1))))
-         (fmd (match (thrift_compact/encode
-                       (thrift_compact/Fields
+                          1 (data.thrift_compact/Number 5 2))
+                          4 (data.thrift_compact/Number 5 0))
+                          5 (data.thrift_compact/Number 6 1))
+                          6 (data.thrift_compact/Number 6 8))
+                          7 (data.thrift_compact/Number 6 i61-max))
+                        9 (data.thrift_compact/Number 6 4))))
+         (cc (data.thrift_compact/Fields (map-put (make-map) 3 cm)))
+         (rg (data.thrift_compact/Fields
+               (map-put (map-put (make-map) 1 (data.thrift_compact/Seq 9 12 (list cc)))
+                        3 (data.thrift_compact/Number 6 1))))
+         (fmd (match (data.thrift_compact/encode
+                       (data.thrift_compact/Fields
                          (map-put (map-put (map-put (make-map)
-                                    1 (thrift_compact/Number 5 1))
-                                    2 (thrift_compact/Seq 9 12 (list root-se col-se)))
-                                  4 (thrift_compact/Seq 9 12 (list rg)))))
+                                    1 (data.thrift_compact/Number 5 1))
+                                    2 (data.thrift_compact/Seq 9 12 (list root-se col-se)))
+                                  4 (data.thrift_compact/Seq 9 12 (list rg)))))
                 ((result/Ok b) b) ((result/Err _) "")))
          (ft-rej (null (dw.parquet_footer_fast/dw-pq-open-footer-fast fmd 64))))
     (and benign-ok rows-wrap-rej rows-cap-rej dl-rej ft-rej)))
@@ -2670,24 +2670,24 @@
 
 ;; Helper: encode a synthetic single-column FileMetaData for fast vs reference footer parity checks.
 (def- w10-mk-fmd ((nv i64) (rwsz i64) (dict i64) (gr i64) (with-enc bool) (path-nm (? str))
-                  (with-frows bool) (cc-extra-id i64) (cc-extra-val thrift_compact/Compact)) -> str
-  (let* ((root-se (thrift_compact/Fields (map-put (map-put (make-map) 4 (thrift_compact/Binary "r")) 5 (thrift_compact/Number 5 1))))
-         (col-se (thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x"))))
+                  (with-frows bool) (cc-extra-id i64) (cc-extra-val data.thrift_compact/Compact)) -> str
+  (let* ((root-se (data.thrift_compact/Fields (map-put (map-put (make-map) 4 (data.thrift_compact/Binary "r")) 5 (data.thrift_compact/Number 5 1))))
+         (col-se (data.thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 2)) 3 (data.thrift_compact/Number 5 0)) 4 (data.thrift_compact/Binary "x"))))
          (cm0 (map-put (map-put (map-put (map-put (map-put (map-put (make-map)
-                 1 (thrift_compact/Number 5 2)) 4 (thrift_compact/Number 5 0))
-                 5 (thrift_compact/Number 6 nv)) 6 (thrift_compact/Number 6 rwsz))
-                 7 (thrift_compact/Number 6 16)) 9 (thrift_compact/Number 6 4)))
-         (cm1 (if with-enc (map-put cm0 2 (thrift_compact/Seq 9 5 (list (thrift_compact/Number 5 0)))) cm0))
-         (cm2 (if (null path-nm) cm1 (map-put cm1 3 (thrift_compact/Seq 9 8 (list (thrift_compact/Binary path-nm))))))
-         (cm (thrift_compact/Fields (if (fx>= dict 0) (map-put cm2 11 (thrift_compact/Number 6 dict)) cm2)))
+                 1 (data.thrift_compact/Number 5 2)) 4 (data.thrift_compact/Number 5 0))
+                 5 (data.thrift_compact/Number 6 nv)) 6 (data.thrift_compact/Number 6 rwsz))
+                 7 (data.thrift_compact/Number 6 16)) 9 (data.thrift_compact/Number 6 4)))
+         (cm1 (if with-enc (map-put cm0 2 (data.thrift_compact/Seq 9 5 (list (data.thrift_compact/Number 5 0)))) cm0))
+         (cm2 (if (null path-nm) cm1 (map-put cm1 3 (data.thrift_compact/Seq 9 8 (list (data.thrift_compact/Binary path-nm))))))
+         (cm (data.thrift_compact/Fields (if (fx>= dict 0) (map-put cm2 11 (data.thrift_compact/Number 6 dict)) cm2)))
          (cc0 (map-put (make-map) 3 cm))
-         (cc (thrift_compact/Fields (if (fx> cc-extra-id 0) (map-put cc0 cc-extra-id cc-extra-val) cc0)))
-         (rg (thrift_compact/Fields (map-put (map-put (make-map) 1 (thrift_compact/Seq 9 12 (list cc))) 3 (thrift_compact/Number 6 gr))))
-         (f0 (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 1))
-                2 (thrift_compact/Seq 9 12 (list root-se col-se)))
-                4 (thrift_compact/Seq 9 12 (list rg))))
-         (f1 (if with-frows (map-put f0 3 (thrift_compact/Number 6 gr)) f0)))
-    (match (thrift_compact/encode (thrift_compact/Fields f1))
+         (cc (data.thrift_compact/Fields (if (fx> cc-extra-id 0) (map-put cc0 cc-extra-id cc-extra-val) cc0)))
+         (rg (data.thrift_compact/Fields (map-put (map-put (make-map) 1 (data.thrift_compact/Seq 9 12 (list cc))) 3 (data.thrift_compact/Number 6 gr))))
+         (f0 (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 1))
+                2 (data.thrift_compact/Seq 9 12 (list root-se col-se)))
+                4 (data.thrift_compact/Seq 9 12 (list rg))))
+         (f1 (if with-frows (map-put f0 3 (data.thrift_compact/Number 6 gr)) f0)))
+    (match (data.thrift_compact/encode (data.thrift_compact/Fields f1))
       ((result/Ok b) b) ((result/Err _) ""))))
 
 ;; Regressions for Parquet fast PLAIN RLE def-level verification and fast == reference footer parity.
@@ -2711,11 +2711,11 @@
          (bp-ok (not (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI64) (cat (w10-mk-ph 46 46 5) bp-ok-body) ch-opt 5))))
          (bp-null-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI64) (cat (w10-mk-ph 46 46 5) bp-null-body) ch-opt 5)))
          ;; Footer parity: fast == reference on valid footers (incl. fid 7 column_index_length) & malformed rejections.
-         (no-x (thrift_compact/Missing))
+         (no-x (data.thrift_compact/Missing))
          (good-b (w10-mk-fmd 10 16 -1 10 t "x" t 0 no-x))
          (good-ok (and (not (null (dw.parquet_footer_fast/dw-pq-open-footer-fast good-b 200)))
                        (result/ok-p (pqm/open-footer-bytes good-b 200 4000000))))
-         (fid7-b (w10-mk-fmd 10 16 -1 10 t "x" t 7 (thrift_compact/Number 5 40)))
+         (fid7-b (w10-mk-fmd 10 16 -1 10 t "x" t 7 (data.thrift_compact/Number 5 40)))
          (fid7-ok (and (not (null (dw.parquet_footer_fast/dw-pq-open-footer-fast fid7-b 200)))
                        (result/ok-p (pqm/open-footer-bytes fid7-b 200 4000000))))
          (both-rej (lambda ((b str))
@@ -2726,57 +2726,57 @@
          (noenc-rej (both-rej (w10-mk-fmd 10 16 -1 10 nil "x" t 0 no-x)))
          (badpath-rej (both-rej (w10-mk-fmd 10 16 -1 10 t "y" t 0 no-x)))
          (nofrows-rej (both-rej (w10-mk-fmd 10 16 -1 10 t "x" nil 0 no-x)))
-         (fid9-rej (both-rej (w10-mk-fmd 10 16 -1 10 t "x" t 9 (thrift_compact/Binary "enc"))))
+         (fid9-rej (both-rej (w10-mk-fmd 10 16 -1 10 t "x" t 9 (data.thrift_compact/Binary "enc"))))
          (dict-rej (and (null (dw.parquet_footer_fast/dw-pq-open-footer-fast (w10-mk-fmd 10 16 100 10 t "x" t 0 no-x) 200))
                         (null (dw.parquet_footer_fast/dw-pq-open-footer-fast (w10-mk-fmd 10 16 10 10 t "x" t 0 no-x) 200)))))
     (and rle-ok rle-null-rej rle-bad-rej rle-empty-rej bp-ok bp-null-rej
          good-ok fid7-ok nv-rej rwsz-rej noenc-rej badpath-rej nofrows-rej fid9-rej dict-rej)))
 
 ;; Helper: build `n` Thrift Compact flat SchemaElements (optionally duplicating "col_0" at the last leaf).
-(def- w10-wide-leaves ((i i64) (n i64) (dup-last bool) (acc (list thrift_compact/Compact)))
-                      -> (list thrift_compact/Compact)
+(def- w10-wide-leaves ((i i64) (n i64) (dup-last bool) (acc (list data.thrift_compact/Compact)))
+                      -> (list data.thrift_compact/Compact)
   (if (fx>= i n)
     (reverse acc)
     (let ((nm (if (and dup-last (fx= (fx+ i 1) n)) "col_0" (cat "col_" (str i)))))
       (w10-wide-leaves (fx+ i 1) n dup-last
-                       (cons (thrift_compact/Fields
-                               (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2))
-                                                 3 (thrift_compact/Number 5 0))
-                                        4 (thrift_compact/Binary nm)))
+                       (cons (data.thrift_compact/Fields
+                               (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 2))
+                                                 3 (data.thrift_compact/Number 5 0))
+                                        4 (data.thrift_compact/Binary nm)))
                              acc)))))
 
 ;; Helper: build `n` matching Thrift Compact ColumnChunks for a wide-schema footer (mirroring dup-last path name).
-(def- w10-wide-ccs ((i i64) (n i64) (dup-last bool) (acc (list thrift_compact/Compact))) -> (list thrift_compact/Compact)
+(def- w10-wide-ccs ((i i64) (n i64) (dup-last bool) (acc (list data.thrift_compact/Compact))) -> (list data.thrift_compact/Compact)
   (if (fx>= i n)
     (reverse acc)
     (let* ((off (fx+ 4 (fx* i 16)))
            (nm (if (and dup-last (fx= (fx+ i 1) n)) "col_0" (cat "col_" (str i))))
-           (cm (thrift_compact/Fields
+           (cm (data.thrift_compact/Fields
                  (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (make-map)
-                   1 (thrift_compact/Number 5 2))
-                   2 (thrift_compact/Seq 9 5 (list (thrift_compact/Number 5 0))))
-                   3 (thrift_compact/Seq 9 8 (list (thrift_compact/Binary nm))))
-                   4 (thrift_compact/Number 5 0))
-                   5 (thrift_compact/Number 6 1))
-                   6 (thrift_compact/Number 6 16))
-                   7 (thrift_compact/Number 6 16))
-                   9 (thrift_compact/Number 6 off)))))
+                   1 (data.thrift_compact/Number 5 2))
+                   2 (data.thrift_compact/Seq 9 5 (list (data.thrift_compact/Number 5 0))))
+                   3 (data.thrift_compact/Seq 9 8 (list (data.thrift_compact/Binary nm))))
+                   4 (data.thrift_compact/Number 5 0))
+                   5 (data.thrift_compact/Number 6 1))
+                   6 (data.thrift_compact/Number 6 16))
+                   7 (data.thrift_compact/Number 6 16))
+                   9 (data.thrift_compact/Number 6 off)))))
       (w10-wide-ccs (fx+ i 1) n dup-last
-                    (cons (thrift_compact/Fields (map-put (map-put (make-map) 2 (thrift_compact/Number 6 off)) 3 cm))
+                    (cons (data.thrift_compact/Fields (map-put (map-put (make-map) 2 (data.thrift_compact/Number 6 off)) 3 cm))
                           acc)))))
 
 ;; Helper: encode an `n`-column flat Parquet FileMetaData footer for wide-schema testing.
 (def- w10-wide-footer ((n i64) (dup-last bool)) -> str
-  (let* ((root (thrift_compact/Fields (map-put (map-put (make-map) 4 (thrift_compact/Binary "r")) 5 (thrift_compact/Number 5 n))))
-         (rg (thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (thrift_compact/Seq 9 12 (w10-wide-ccs 0 n dup-last nil)))
-                                                      2 (thrift_compact/Number 6 (fx* 16 n)))
-                                             3 (thrift_compact/Number 6 1)))))
-    (match (thrift_compact/encode
-             (thrift_compact/Fields
-               (map-put (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 1))
-                                          2 (thrift_compact/Seq 9 12 (cons root (w10-wide-leaves 0 n dup-last nil))))
-                                 3 (thrift_compact/Number 6 1))
-                        4 (thrift_compact/Seq 9 12 (list rg)))))
+  (let* ((root (data.thrift_compact/Fields (map-put (map-put (make-map) 4 (data.thrift_compact/Binary "r")) 5 (data.thrift_compact/Number 5 n))))
+         (rg (data.thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Seq 9 12 (w10-wide-ccs 0 n dup-last nil)))
+                                                      2 (data.thrift_compact/Number 6 (fx* 16 n)))
+                                             3 (data.thrift_compact/Number 6 1)))))
+    (match (data.thrift_compact/encode
+             (data.thrift_compact/Fields
+               (map-put (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 1))
+                                          2 (data.thrift_compact/Seq 9 12 (cons root (w10-wide-leaves 0 n dup-last nil))))
+                                 3 (data.thrift_compact/Number 6 1))
+                        4 (data.thrift_compact/Seq 9 12 (list rg)))))
       ((result/Ok b) b) ((result/Err _) ""))))
 
 ;; Regression for O(N) map-based duplicate-leaf detection on a 10,000-column wide Parquet footer.
@@ -2831,7 +2831,7 @@
                           (result/err-p (pqp/scan-chunk ph-b1 ch-b1 bg))
                           (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI32) ph-b2 ch-b2 1))
                           (result/err-p (pqp/scan-chunk ph-b2 ch-b2 bg))))
-         ;; 5. Overlong 6-byte RLE varint in nullable V1 def-levels must fall back (matching parquet_pages/fill-levels u32 reject).
+         ;; 5. Overlong 6-byte RLE varint in nullable V1 def-levels must fall back (matching data.parquet_pages/fill-levels u32 reject).
          (rle6 (w10-hex-bytes "1500151e151e2c1502150015061506000007000000828080808000012a000000"))
          (ch-rle6 (pqm/make-chunk lf-opt 0 1 0 (len rle6) 0 -1 (len rle6) (pqm/no-stats) nil -1))
          (rle6-ok (and (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI32) rle6 ch-rle6 1))
@@ -2849,50 +2849,50 @@
     (and nc60-ok nc59-ok doff-ok ph-bool-ok rle6-ok rle-good cap-ok)))
 
 (def- w10-audit-parquet-htap-parity-ok () -> bool
-  (let* ((enc-fmd (lambda ((root thrift_compact/Compact) (leaf thrift_compact/Compact) (cm thrift_compact/Compact))
-                    (let* ((cc (thrift_compact/Fields (map-put (make-map) 3 cm)))
-                           (rg (thrift_compact/Fields
-                                 (map-put (map-put (make-map) 1 (thrift_compact/Seq 9 12 (list cc)))
-                                          3 (thrift_compact/Number 6 1)))))
-                      (match (thrift_compact/encode
-                               (thrift_compact/Fields
+  (let* ((enc-fmd (lambda ((root data.thrift_compact/Compact) (leaf data.thrift_compact/Compact) (cm data.thrift_compact/Compact))
+                    (let* ((cc (data.thrift_compact/Fields (map-put (make-map) 3 cm)))
+                           (rg (data.thrift_compact/Fields
+                                 (map-put (map-put (make-map) 1 (data.thrift_compact/Seq 9 12 (list cc)))
+                                          3 (data.thrift_compact/Number 6 1)))))
+                      (match (data.thrift_compact/encode
+                               (data.thrift_compact/Fields
                                  (map-put (map-put (map-put (map-put (make-map)
-                                            1 (thrift_compact/Number 5 1))
-                                            2 (thrift_compact/Seq 9 12 (list root leaf)))
-                                          3 (thrift_compact/Number 6 1))
-                                          4 (thrift_compact/Seq 9 12 (list rg)))))
+                                            1 (data.thrift_compact/Number 5 1))
+                                            2 (data.thrift_compact/Seq 9 12 (list root leaf)))
+                                          3 (data.thrift_compact/Number 6 1))
+                                          4 (data.thrift_compact/Seq 9 12 (list rg)))))
                         ((result/Ok b) b) ((result/Err _) "")))))
-         (mk-cm (lambda ((pt i64) (extra-id i64) (extra-v thrift_compact/Compact))
+         (mk-cm (lambda ((pt i64) (extra-id i64) (extra-v data.thrift_compact/Compact))
                   (let ((m0 (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (make-map)
-                              1 (thrift_compact/Number 5 pt))
-                              2 (thrift_compact/Seq 9 5 (list (thrift_compact/Number 5 0))))
-                              3 (thrift_compact/Seq 9 8 (list (thrift_compact/Binary "x"))))
-                              4 (thrift_compact/Number 5 0))
-                              5 (thrift_compact/Number 6 1))
-                              6 (thrift_compact/Number 6 8))
-                              7 (thrift_compact/Number 6 8))
-                              9 (thrift_compact/Number 6 4))))
-                    (thrift_compact/Fields (if (fx> extra-id 0) (map-put m0 extra-id extra-v) m0)))))
-         (no-x (thrift_compact/Missing))
-         (root-ok (thrift_compact/Fields (map-put (map-put (make-map) 4 (thrift_compact/Binary "r")) 5 (thrift_compact/Number 5 1))))
-         (leaf-ok (thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x"))))
+                              1 (data.thrift_compact/Number 5 pt))
+                              2 (data.thrift_compact/Seq 9 5 (list (data.thrift_compact/Number 5 0))))
+                              3 (data.thrift_compact/Seq 9 8 (list (data.thrift_compact/Binary "x"))))
+                              4 (data.thrift_compact/Number 5 0))
+                              5 (data.thrift_compact/Number 6 1))
+                              6 (data.thrift_compact/Number 6 8))
+                              7 (data.thrift_compact/Number 6 8))
+                              9 (data.thrift_compact/Number 6 4))))
+                    (data.thrift_compact/Fields (if (fx> extra-id 0) (map-put m0 extra-id extra-v) m0)))))
+         (no-x (data.thrift_compact/Missing))
+         (root-ok (data.thrift_compact/Fields (map-put (map-put (make-map) 4 (data.thrift_compact/Binary "r")) 5 (data.thrift_compact/Number 5 1))))
+         (leaf-ok (data.thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 2)) 3 (data.thrift_compact/Number 5 0)) 4 (data.thrift_compact/Binary "x"))))
          (cm-ok (mk-cm 2 0 no-x))
          (both-rej (lambda ((b str))
                      (and (null (dw.parquet_footer_fast/dw-pq-open-footer-fast b 64))
                           (result/err-p (pqm/open-footer-bytes b 64 4000000)))))
          ;; 1. Missing name on root or leaf, pt=8, FLBA without width, negative converted_type, non-struct stats, fake 0x10 STOP, dup field ID.
-         (r-noname (both-rej (enc-fmd (thrift_compact/Fields (map-put (make-map) 5 (thrift_compact/Number 5 1))) leaf-ok cm-ok)))
-         (l-noname (both-rej (enc-fmd root-ok (thrift_compact/Fields (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2)) 3 (thrift_compact/Number 5 0))) cm-ok)))
-         (l-pt8 (both-rej (enc-fmd root-ok (thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 8)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x"))) (mk-cm 8 0 no-x))))
-         (l-flba0 (both-rej (enc-fmd root-ok (thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 7)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x"))) (mk-cm 7 0 no-x))))
-         (l-negct (both-rej (enc-fmd root-ok (thrift_compact/Fields (map-put (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x")) 6 (thrift_compact/Number 5 -5))) cm-ok)))
-         (bad-stats (both-rej (enc-fmd root-ok leaf-ok (mk-cm 2 12 (thrift_compact/Number 5 0)))))
+         (r-noname (both-rej (enc-fmd (data.thrift_compact/Fields (map-put (make-map) 5 (data.thrift_compact/Number 5 1))) leaf-ok cm-ok)))
+         (l-noname (both-rej (enc-fmd root-ok (data.thrift_compact/Fields (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 2)) 3 (data.thrift_compact/Number 5 0))) cm-ok)))
+         (l-pt8 (both-rej (enc-fmd root-ok (data.thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 8)) 3 (data.thrift_compact/Number 5 0)) 4 (data.thrift_compact/Binary "x"))) (mk-cm 8 0 no-x))))
+         (l-flba0 (both-rej (enc-fmd root-ok (data.thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 7)) 3 (data.thrift_compact/Number 5 0)) 4 (data.thrift_compact/Binary "x"))) (mk-cm 7 0 no-x))))
+         (l-negct (both-rej (enc-fmd root-ok (data.thrift_compact/Fields (map-put (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 2)) 3 (data.thrift_compact/Number 5 0)) 4 (data.thrift_compact/Binary "x")) 6 (data.thrift_compact/Number 5 -5))) cm-ok)))
+         (bad-stats (both-rej (enc-fmd root-ok leaf-ok (mk-cm 2 12 (data.thrift_compact/Number 5 0)))))
          (good-f (enc-fmd root-ok leaf-ok cm-ok))
          (fake-stop (both-rej (cat (sub good-f 0 (fx- (len good-f) 1)) (bytes-byte 16))))
          ;; Duplicate fid 1 (explicit delta=0, tag=5, zz(1)=2, zz(1)=2) prepended before STOP:
          (dup-fid (both-rej (cat (sub good-f 0 (fx- (len good-f) 1)) (bytes-byte 5) (bytes-byte 2) (bytes-byte 2) (bytes-byte 0))))
          ;; Valid FLBA (pt=7, wd=16) + missing RowGroup total_byte_size (-1) + negative dict_page_offset (-1) parity!
-         (flba-f (enc-fmd root-ok (thrift_compact/Fields (map-put (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 7)) 2 (thrift_compact/Number 5 16)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x"))) (mk-cm 7 11 (thrift_compact/Number 6 -4))))
+         (flba-f (enc-fmd root-ok (data.thrift_compact/Fields (map-put (map-put (map-put (map-put (make-map) 1 (data.thrift_compact/Number 5 7)) 2 (data.thrift_compact/Number 5 16)) 3 (data.thrift_compact/Number 5 0)) 4 (data.thrift_compact/Binary "x"))) (mk-cm 7 11 (data.thrift_compact/Number 6 -4))))
          (flba-fast (dw.parquet_footer_fast/dw-pq-open-footer-fast flba-f 64))
          (flba-ok (and (not (null flba-fast))
                        (fx= (pqm/leaf-width (vec-ref (pqm/file-leaves flba-fast) 0)) 16)
@@ -5317,16 +5317,16 @@
          (t9 (dw.column/dw-table-from-stripes sc9 (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc9 (mk-q9-2row-chunks 0 2500 (pvec-empty)) 0))))
          (q9-ok (result/ok-p (dw.exec_agg/dw-exec-q9-multi-nullable-group t9 0 1 2 3 50 4 16)))
          ;; Snappy >32x impossible-expansion bomb page: declares raw=16 MiB (4,194,304 i32s) in a 5-byte compressed payload.
-         (bomb-hdr (match (thrift_compact/encode
-                            (thrift_compact/Fields
-                              (put (put (put (put (map) 1 (thrift_compact/Number 5 0))
-                                             2 (thrift_compact/Number 5 16777216))
-                                        3 (thrift_compact/Number 5 5))
-                                   5 (thrift_compact/Fields
-                                       (put (put (put (put (map) 1 (thrift_compact/Number 5 4194304))
-                                                      2 (thrift_compact/Number 5 0))
-                                                 3 (thrift_compact/Number 5 3))
-                                            4 (thrift_compact/Number 5 3))))))
+         (bomb-hdr (match (data.thrift_compact/encode
+                            (data.thrift_compact/Fields
+                              (put (put (put (put (map) 1 (data.thrift_compact/Number 5 0))
+                                             2 (data.thrift_compact/Number 5 16777216))
+                                        3 (data.thrift_compact/Number 5 5))
+                                   5 (data.thrift_compact/Fields
+                                       (put (put (put (put (map) 1 (data.thrift_compact/Number 5 4194304))
+                                                      2 (data.thrift_compact/Number 5 0))
+                                                 3 (data.thrift_compact/Number 5 3))
+                                            4 (data.thrift_compact/Number 5 3))))))
                      ((result/Ok h) h) (_ "")))
          (bomb-pay (cat (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 8) (bytes-byte 0)))
          (bomb-raw (cat bomb-hdr bomb-pay))

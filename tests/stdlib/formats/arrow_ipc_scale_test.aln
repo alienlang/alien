@@ -4,11 +4,11 @@
 ;;; 4,096-chunk delta dictionary cap, a 64 MiB LZ4 bomb and the vector-cap traps (rejected without allocating).
 ;;; Prints ARROW_SCALE_OK with timings.
 ;;; Usage: build/alien -O2 --strict-types --caps io --lib-dir lib --file tests/stdlib/formats/arrow_ipc_scale_test.aln --run main
-(import arrow_ipc :as a)
-(import arrow_ipc_meta :as m)
-(import arrow_ipc_write :as w)
-(import arrow_ipc_lz4 :as z4)
-(import flatbuffers :as fb)
+(import data.arrow_ipc :as a)
+(import data.arrow_ipc_meta :as m)
+(import data.arrow_ipc_write :as w)
+(import data.arrow_ipc_lz4 :as z4)
+(import data.flatbuffers :as fb)
 (import result :as r)
 
 ;; The Ok payload of an array result, or an empty null array.

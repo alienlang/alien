@@ -4,11 +4,11 @@
 ;;; dictionary deltas and replacements, random access with projection, limits, writer refusals, the incremental
 ;;; stream cursor, footer metadata and the LZ4 frame encoder against the lz4 decoder.
 ;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro --lib-dir lib --file tests/stdlib/formats/arrow_ipc_test.aln --run main
-(import arrow_ipc :as a)
-(import arrow_ipc_meta :as m)
-(import arrow_ipc_write :as w)
-(import arrow_ipc_dump :as d)
-(import arrow_ipc_lz4 :as z4)
+(import data.arrow_ipc :as a)
+(import data.arrow_ipc_meta :as m)
+(import data.arrow_ipc_write :as w)
+(import data.arrow_ipc_dump :as d)
+(import data.arrow_ipc_lz4 :as z4)
 (import lz4 :as lz4)
 (import result :as r)
 

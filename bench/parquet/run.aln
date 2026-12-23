@@ -17,10 +17,25 @@
     (if (= (at r 0) 0) (s/trim (at r 1))
       (error (cat (car argv) " failed: " (at r 1) " " (at r 2))))))
 
-;; Uses the same compiler and same driver source for both library revisions.
-(def- compile-worker ((bin str) (src str) (lib str) (out str)) -> str !exec
+;; The driver for a library tree: driver.aln as is for a nested lib/data/ tree, or a scratch copy with its
+;; (import data.<mod> lines spelled (import <mod> for a flat pre-Wave-3J tree, written under dir. Fails closed
+;; unless exactly one of data/parquet.aln and parquet.aln exists under lib.
+(def- driver-for-lib ((src str) (lib str) (dir str)) -> str (!fs-ro !fs)
+  (let ((nested (sh/file-p (cat lib "/data/parquet.aln")))
+        (flat (sh/file-p (cat lib "/parquet.aln")))
+        (out (cat dir "/driver.aln")))
+    (cond
+      ((and nested (not flat)) (cat src "/driver.aln"))
+      ((and flat (not nested))
+       (progn (sh/mkdir-p dir)
+         (write-file out (s/replace-all (read-file (cat src "/driver.aln")) "(import data." "(import "))
+         out))
+      (t (error (cat "library tree " lib ": expected exactly one of data/parquet.aln (nested) or parquet.aln (flat)"))))))
+
+;; Uses the same compiler and the same driver source (import spelling matched to the tree) for both revisions.
+(def- compile-worker ((bin str) (src str) (lib str) (out str)) -> str (!exec !fs-ro !fs)
   (checked (list bin "-O2" "--strict-types" "--caps" "io,fs-ro" "--lib-dir" lib
-                 "--file" (cat src "/driver.aln") "--bin" out))
+                 "--file" (driver-for-lib src lib (cat out "-src")) "--bin" out))
   out)
 
 ;; Runs either the sequential reader or the row-group/column parallel reader with par-cores workers.

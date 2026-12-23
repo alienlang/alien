@@ -8,8 +8,8 @@
 ;;; 3-byte input sweeps whose acceptance counts come from an independent Python decoder. The real 64 MiB
 ;;; boundaries and wall-clock guards live in tests/stdlib/codec/cbor_scale_test.aln.
 
-(import cbor :as c)
-(import cbor_tape :as ct)
+(import data.cbor :as c)
+(import data.cbor_tape :as ct)
 (import result :as res)
 (import json :as json)
 
@@ -1077,8 +1077,8 @@
          (tag-id (raw-tag (val (c/cbor-tag 1 nilval))))
          (bad-tag (vec tag-id 'cbor-record 0 1 bad-int 1 1))
          (truncated-tag (vec tag-id 'cbor-record 0 1 (vec it) 1 1))
-         (fake-o (car (parse-lisp "#(__struct_cbor/rawcboropts 65 200001 67108865 1 0 1)")))
-         (in-range (car (parse-lisp "#(__struct_cbor/rawcboropts 64 200000 16777216 1 0 1)"))))
+         (fake-o (car (parse-lisp "#(__struct_data.cbor/rawcboropts 65 200001 67108865 1 0 1)")))
+         (in-range (car (parse-lisp "#(__struct_data.cbor/rawcboropts 64 200000 16777216 1 0 1)"))))
     (->> tl
       (ck "reader vectors cannot spoof raw options" (not (or (c/cboropts-p fake-o) (c/cboropts-p in-range))))
       (ck "bad options accessors fail closed"
@@ -1456,7 +1456,7 @@
                    ((res/Ok cv) (res/ok-p (c/cbor-to-json cv)))
                    (_ nil))))))))
 
-;; Checks cbor_tape/cbor-tape-skip against negative indices, out-of-range tlen, and 61-bit i+1 wraparound.
+;; Checks data.cbor_tape/cbor-tape-skip against negative indices, out-of-range tlen, and 61-bit i+1 wraparound.
 (def- t-tape-skip-bounds ((tl Tally)) -> Tally
   (let ((fxmax 1152921504606846975)
         (tv (i64-vec-set (i64-vec-make 4 0) 0 8)))

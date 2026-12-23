@@ -4,9 +4,9 @@
 
 (import result :as res)
 (import str :as s)
-(import yaml :as yaml)
+(import data.yaml :as yaml)
 (import toml :as toml)
-(import xml :as xml)
+(import data.xml :as xml)
 (import doc.markdown :as md)
 
 ;; Appends 64 evenly spaced bytes of text plus its decimal length as a fast timed signature.

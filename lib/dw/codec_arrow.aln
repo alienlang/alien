@@ -12,9 +12,9 @@
     dw-arrow-array-slice->colchunk)
 
   (import result :as res)
-  (import arrow_ipc :as aipc)
-  (import arrow_ipc_meta :as am)
-  (import arrow_ipc_write :as aw)
+  (import data.arrow_ipc :as aipc)
+  (import data.arrow_ipc_meta :as am)
+  (import data.arrow_ipc_write :as aw)
   (import dw.schema :as s)
   (import dw.column :as c)
 
@@ -57,11 +57,11 @@
       ((fx>= i n) (reverse acc))
       (t (valid-bitmap->list bm (fx+ i 1) n (cons (c/dw-valid-get bm i) acc)))))
 
-  ;; Widen i32-vec into i64-vec for arrow_ipc_write/int-array-vec (TInt 32 t).
+  ;; Widen i32-vec into i64-vec for data.arrow_ipc_write/int-array-vec (TInt 32 t).
   (def- i32-vec->i64-vec ((v i32-vec) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
     (if (fx>= i n) dst (i32-vec->i64-vec v (fx+ i 1) n (i64-vec-set dst i (i32-vec-ref v i)))))
 
-  ;; Widen f32-vec into f64-vec for arrow_ipc_write/float-array-vec (TFloat 1).
+  ;; Widen f32-vec into f64-vec for data.arrow_ipc_write/float-array-vec (TFloat 1).
   (def- f32-vec->f64-vec ((v f32-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (f32-vec->f64-vec v (fx+ i 1) n (f64-vec-set dst i (f32-vec-ref v i)))))
 
