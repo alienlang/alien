@@ -426,6 +426,11 @@
     "  ag_gatez_cupti_inject_rc(0,0,0,0);\n"
     "  return 0;\n}\n"))
 
+;; Returns the alien --target of the host the C9D leaf object links into.
+(def- host-leaf-target () -> str !exec
+  (let ((r (sh/exec-cmd (list "uname" "-sm") "")))
+    (cond ((has? (at r 1) "Darwin") "aarch64-apple-darwin") ((has? (at r 1) "aarch64") "aarch64-linux") (t "x86-64-linux"))))
+
 ;; Compile, link, inspect ELF exports, and execute dynamic mock-driver ABI suite.
 (def- verify-dso ((alien str) (cc str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((eng-o (sh/path-join dir "dw_engine.o"))
@@ -435,6 +440,10 @@
          (so-p (sh/path-join dir "libalien_dw_gpu_cuda.so"))
          (abi-c (sh/path-join dir "test_dw_abi.c"))
          (abi-bin (sh/path-join dir "test_dw_abi"))
+         (leaf-o (sh/path-join dir "c9d_leaves.o"))
+         (r0 (sh/exec-timeout 60 nil
+               (list alien "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" (host-leaf-target)
+                     "--file" "ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln" "--out-obj" leaf-o) ""))
          (r1 (sh/exec-timeout 180 nil
                (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "dw_"
                      "--lib-dir" "ext/ml/dw_gpu" "--lib-dir" "lib"
@@ -442,6 +451,7 @@
          (r2 (sh/exec-timeout 60 nil
                (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-pedantic"
                      "-DDW_ABI18_SHIM_ONLY" "-Iext/ml/dw_gpu" "-c" "ext/ml/dw_gpu/dw_gate_z_preload.c" "-o" shim-o) "")))
+    (check! (cat "compile c9d_leaves.o: " (at r0 2)) (fx= (at r0 0) 0))
     (check! (cat "compile dw_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
     (check! (cat "compile dw_abi18_shim.o: " (at r2 2)) (fx= (at r2 0) 0))
     (write-file mock-c (mock-drv-c-src))
@@ -475,8 +485,8 @@
                     (list cc "-O2" "-shared" "-fPIC" "ext/ml/dw_gpu/dw_gate_z_preload.c" "-ldl" "-o" gz-so) ""))
              (_ (check! (cat "build libdw_gate_z_preload.so: " (at rgz 2)) (fx= (at rgz 0) 0)))
              (rbn (sh/exec-timeout 60 nil
-                    (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Iext/ml/dw_gpu"
-                          abi-c (cat "-L" dir) (cat "-Wl,-rpath," dir)
+                    (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES" "-Iext/ml/dw_gpu"
+                          abi-c leaf-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
                           "-lalien_dw_gpu_cuda" "-ldw_mock_drv" "-ldw_gate_z_preload"
                           "-lpthread" "-ldl" "-lm" "-o" abi-bin) ""))
              (_ (check! (cat "build test_dw_abi: " (at rbn 2)) (fx= (at rbn 0) 0)))
