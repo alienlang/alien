@@ -2746,43 +2746,44 @@
 
 ;; Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion).
 (def- xa-air-opt-l-af-sink-brcmp-blk (blk)
-  (let* ((insts (xa-air-blk-insts blk)) (ni (vec-len insts))
-         (tm (xa-air-blk-term blk))
-         (top (if (null tm) "" (str (xa-air-term-op tm))))
-         (ta (if (null tm) nil (xa-air-term-args tm))))
-    (if (not (and (fx>= ni 2) (equal top "br") (fx= (xa-list-len ta) 3) (eq (xa-air-v-op-tag (nth 0 ta)) 'var)))
-      nil
-      (let* ((cn (xa-air-v-op-arg1 (nth 0 ta)))
-             (last-i (vec-ref insts (fx- ni 1)))
-             (lds (xa-air-inst-dsts last-i)))
-        (if (and (pairp lds) (null (cdr lds)) (equal (xa-air-v-dst-name (car lds)) cn))
+  (let* ((insts (vec-ref blk 4)) (ni (vec-len insts)) (tm (vec-ref blk 5)))
+    (if (or (fx< ni 2) (null tm)) nil
+      (let* ((to (vec-ref tm 1)) (top (if (stringp to) to (str to))) (ta (vec-ref tm 2)))
+        (if (not (and (fx= (len top) 2) (fx= (byte top 0) 98) (fx= (byte top 1) 114)
+                      (pairp ta) (pairp (cdr ta)) (pairp (cddr ta)) (null (cdr (cddr ta)))
+                      (pairp (car ta)) (eq (car (car ta)) 'var)))
           nil
-          (let ((ci (xa-air-opt-l-af-find-cmp-idx insts 0 (fx- ni 1) cn)))
-            (if (or (fx< ci 0) (not (xa-air-opt-l-af-tail-pure-no-use-p insts (fx+ ci 1) ni cn)))
+          (let* ((cn (cadr (car ta))) (last-i (vec-ref insts (fx- ni 1))) (lds (vec-ref last-i 1)))
+            (if (and (pairp lds) (null (cdr lds)) (equal (car (car lds)) cn))
               nil
-              (let* ((cins (vec-ref insts ci))
-                     (pre (xa-air-l-small-vec-push insts 0 ci nil))
-                     (mid (xa-air-l-small-vec-push insts (fx+ ci 1) ni pre))
-                     (nvec (xa-air-list-to-vec (reverse (cons cins mid)))))
-                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                  nvec tm (xa-air-blk-attrs blk))))))))))
+              (let ((ci (xa-air-opt-l-af-find-cmp-idx insts 0 (fx- ni 1) cn)))
+                (if (or (fx< ci 0) (not (xa-air-opt-l-af-tail-pure-no-use-p insts (fx+ ci 1) ni cn)))
+                  nil
+                  (let* ((cins (vec-ref insts ci))
+                         (pre (xa-air-l-small-vec-push insts 0 ci nil))
+                         (mid (xa-air-l-small-vec-push insts (fx+ ci 1) ni pre))
+                         (nvec (xa-air-list-to-vec (reverse (cons cins mid)))))
+                    (xa-air-mk-blk (vec-ref blk 1) (vec-ref blk 2) (vec-ref blk 3) nvec tm (vec-ref blk 6))))))))))))
 
-(def- xa-air-opt-l-af-find-cmp-idx (insts i lim cn)
+(def- xa-air-opt-l-af-find-cmp-idx ((insts vec) (i i64) (lim i64) cn)
   (if (fx>= i lim) -1
-    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
-      (if (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) cn) (xa-air-opt-l-cmp-op-p (str (xa-air-inst-op ins))))
+    (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1)))
+      (if (and (pairp ds) (null (cdr ds)) (equal (car (car ds)) cn)
+               (let ((o (vec-ref ins 2))) (xa-air-opt-l-cmp-op-p (if (stringp o) o (str o)))))
         i (xa-air-opt-l-af-find-cmp-idx insts (fx+ i 1) lim cn)))))
 
-(def- xa-air-opt-l-af-tail-pure-no-use-p (insts i n cn)
+(def- xa-air-opt-l-af-tail-pure-no-use-p ((insts vec) (i i64) (n i64) cn)
   (if (fx>= i n) t
-    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))))
-      (if (and (xa-air-opt-l-ic-op-ok-p op) (not (xa-air-uiv-ops-mention-p (xa-air-inst-args ins) cn "__none__")))
+    (let* ((ins (vec-ref insts i)) (o (vec-ref ins 2)) (op (if (stringp o) o (str o))))
+      (if (and (xa-air-opt-l-ic-op-ok-p op) (not (xa-air-uiv-ops-mention-p (vec-ref ins 3) cn "__none__")))
         (xa-air-opt-l-af-tail-pure-no-use-p insts (fx+ i 1) n cn) nil))))
 
-(def- xa-air-opt-l-af-sink-blks (blks b nb acc chg)
-  (if (fx>= b nb) (cons (xa-air-list-to-vec (reverse acc)) chg)
+(def- xa-air-opt-l-af-sink-blks ((blks vec) (b i64) (nb i64) acc chg)
+  (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blks) chg)
     (let* ((blk (vec-ref blks b)) (nb1 (xa-air-opt-l-af-sink-brcmp-blk blk)))
-      (xa-air-opt-l-af-sink-blks blks (fx+ b 1) nb (cons (if (null nb1) blk nb1) acc) (or chg (not (null nb1)))))))
+      (if (null nb1)
+        (xa-air-opt-l-af-sink-blks blks (fx+ b 1) nb (if chg (cons blk acc) nil) chg)
+        (xa-air-opt-l-af-sink-blks blks (fx+ b 1) nb (cons nb1 (if chg acc (xa-air-opt-gvn-prefix blks 0 b nil))) t)))))
 
 ;; Public AIR-L pass body: algebraic folds (OR-mask merge, shifted bit-test, bool select + sign-bit OR,
 ;; two-const `l.*.ovf`, `sext i32` + `l.shl 3` cancellation, disjoint bit-test & signed-range branch fusion, balanced binary
