@@ -1,12 +1,12 @@
-;;; lib/datalog_parse.aln -- Datalog surface syntax parser, arity/range-restriction
+;;; lib/query/datalog_parse.aln -- Datalog surface syntax parser, arity/range-restriction
 ;;; safety validator, and iterative Tarjan SCC stratification planner for datalog.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
 
-(module datalog_parse
+(module query.datalog_parse
   (import result :as r)
   (import common_util :as _cu)
-  (import datalog_ast :as ast)
+  (import query.datalog_ast :as ast)
   (export dl-parse dl-parse-limits dl-validate dl-stratify rule-has-agg?)
 
   ;; ---------------------------------------------------------------------------

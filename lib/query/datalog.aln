@@ -1,15 +1,15 @@
-;;; lib/datalog.aln -- Pure Stratified Semi-Naive Bottom-Up Datalog Engine public facade:
+;;; lib/query/datalog.aln -- Pure Stratified Semi-Naive Bottom-Up Datalog Engine public facade:
 ;;; programmatic builder API, surface syntax parser, range-restriction safety & Tarjan SCC
 ;;; stratification, hash-indexed semi-naive evaluator, stratified aggregations, and queries.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
 ;;; Imports only `result`, `datalog_ast`, `datalog_parse`, and `datalog_eval`.
 
-(module datalog
+(module query.datalog
   (import result :as r)
-  (import datalog_ast :as ast)
-  (import datalog_parse :as par)
-  (import datalog_eval :as ev)
+  (import query.datalog_ast :as ast)
+  (import query.datalog_parse :as par)
+  (import query.datalog_eval :as ev)
   (export DatalogLimits make-dataloglimits dataloglimits-p
           dataloglimits-max-source-bytes dataloglimits-max-rules dataloglimits-max-preds
           dataloglimits-max-arity dataloglimits-max-body-lits dataloglimits-max-tuples

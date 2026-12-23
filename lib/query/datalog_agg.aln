@@ -1,13 +1,13 @@
-;;; lib/datalog_agg.aln -- Value comparison table, zero-copy in-arena stratified grouping
+;;; lib/query/datalog_agg.aln -- Value comparison table, zero-copy in-arena stratified grouping
 ;;; aggregations (count, sum, min, max), and textbook unindexed naive fixpoint oracle.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
 
-(module datalog_agg
+(module query.datalog_agg
   (import result :as r)
-  (import datalog_ast :as ast)
-  (import datalog_parse :as par)
-  (import datalog_arena :as ar)
+  (import query.datalog_ast :as ast)
+  (import query.datalog_parse :as par)
+  (import query.datalog_arena :as ar)
   (export ValTable make-valtable valtable-kinds valtable-ivals valtable-svals valtable-count
           build-val-table cmp-ids eval-cmp cmp-ids-m! eval-cmp-m! cmp-op-code
           CCond make-ccond ccond-op ccond-lhs ccond-rhs

@@ -13,7 +13,7 @@
 (import jsonpath :as jp)
 (import jsonpatch :as jpt)
 (import jsonschema :as js)
-(import jmespath :as jm)
+(import query.jmespath :as jm)
 (import result :as res)
 (import formats_test_helpers :as th)
 

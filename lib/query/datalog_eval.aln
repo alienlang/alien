@@ -1,15 +1,15 @@
-;;; lib/datalog_eval.aln -- Indexed stratified semi-naive bottom-up fixpoint evaluator,
+;;; lib/query/datalog_eval.aln -- Indexed stratified semi-naive bottom-up fixpoint evaluator,
 ;;; join-order planner, cache-line [a+1, b] FastBin2/FastBin3 equi-join kernels, and queries.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
 
-(module datalog_eval
+(module query.datalog_eval
   (import result :as r)
-  (import datalog_ast :as ast)
-  (import datalog_parse :as par)
-  (import datalog_arena :as ar)
-  (import datalog_agg :as agg)
-  (import datalog_bm :as bm)
+  (import query.datalog_ast :as ast)
+  (import query.datalog_parse :as par)
+  (import query.datalog_arena :as ar)
+  (import query.datalog_agg :as agg)
+  (import query.datalog_bm :as bm)
   (export dl-eval dl-eval-limits dl-eval-plan
           dl-eval-naive dl-eval-naive-limits
           dl-query dl-query-rel dl-rel-count dl-rel-tuples)
@@ -1123,7 +1123,7 @@
                      (fast-bin3-mid m mc b1 kv1 c0 c1 -1 0 rem))))))
          (fast-bin3-scan m1 mc (fx+ r0 1) end0 d0 ks1 heads1 hmask1)))))
 
-  ;; Executes a FastBin3 plan directly against arena m (dense single-predicate 3-way chains run in datalog_bm/try-chain3-bm).
+  ;; Executes a FastBin3 plan directly against arena m (dense single-predicate 3-way chains run in query.datalog_bm/try-chain3-bm).
   (def- exec-fast-bin3 ((m !i32-vec) (fb FastBin3)) -> !i32-vec
     (let* ((d0 (ar/rdesc m (fastbin3-p0 fb)))
            (dstart0 (i32-vec-ref m (fx+ d0 7)))
