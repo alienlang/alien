@@ -144,11 +144,8 @@ final class AndroidViewTypes {
             surface.setSurfaceBounds((int) scrollOut[0], (int) scrollOut[1], scrollOut[2], scrollOut[3]);
         }
 
-        /**
-         * Deterministically abort any active OverScroller fling across Android API 29-35.
-         * Calling smoothScrollBy(0, 0) twice guarantees the second call hits
-         * duration <= ANIMATED_SCROLL_GAP and executes mScroller.abortAnimation().
-         */
+        /** Abort any active OverScroller fling (API 29-35): a second smoothScrollBy(0, 0) hits duration <=
+         * ANIMATED_SCROLL_GAP and runs mScroller.abortAnimation(). */
         private void abortActiveFlingLocked() {
             if (getChildCount() > 0) {
                 smoothScrollBy(0, 0);
@@ -165,10 +162,8 @@ final class AndroidViewTypes {
             }
         }
 
-        /**
-         * Under scroll-callback suppression: optionally install the planned surface bounds (before any row
-         * reprojection), then, for physYPx >= 0, optionally abort an active fling and position the scroll offset.
-         */
+        /** Under scroll-callback suppression: optionally install the planned surface bounds (before any row
+         * reprojection), then, for physYPx >= 0, optionally abort an active fling and position the scroll offset. */
         void scrollPhysicalSuppressed(int physYPx, boolean abortFling, boolean installBounds) {
             suppressScrollCallback = true;
             try {
@@ -268,6 +263,10 @@ final class AndroidViewTypes {
         String loadedAssetId;
         AlienImageLruCache.Key committedImageKey;
         AlienImageLruCache.Key pendingImageKey;
+        int dirtyImageSlot;
+        int imageDrawableEpoch;
+        int imageTintEpoch;
+        int assetSeq;
         Runnable pendingLongPressRunnable;
         View.OnTouchListener gestureListener;
         ProgressBar refreshSpinner;
@@ -293,6 +292,10 @@ final class AndroidViewTypes {
         void setFlag(long bit, boolean on) {
             long f = state[TextMeasureCache.NS_FLAGS];
             state[TextMeasureCache.NS_FLAGS] = on ? (f | bit) : (f & ~bit);
+        }
+
+        boolean staleAsset(long inc, int seq) {
+            return incarnation != inc || assetSeq != seq;
         }
 
         int chromeRoleId() {
@@ -324,6 +327,10 @@ final class AndroidViewTypes {
             loadedAssetId = "";
             committedImageKey = null;
             pendingImageKey = null;
+            dirtyImageSlot = -1;
+            imageDrawableEpoch = 0;
+            imageTintEpoch = 0;
+            assetSeq = 0;
             pendingLongPressRunnable = null;
             gestureListener = null;
             refreshSpinner = null;
@@ -342,24 +349,6 @@ final class AndroidViewTypes {
         @Override
         public void getOutline(View view, Outline outline) {
             outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
-        }
-    }
-
-    static final class DirtyImageCommit {
-        final long nodeId;
-        final NodeRecord rec;
-        final AlienImageLruCache.Key oldKey;
-        final AlienImageLruCache.Key newKey;
-        final boolean wasPinned;
-        boolean hitCache;
-
-        DirtyImageCommit(long nodeId, NodeRecord rec, AlienImageLruCache.Key oldKey,
-                         AlienImageLruCache.Key newKey, boolean wasPinned) {
-            this.nodeId = nodeId;
-            this.rec = rec;
-            this.oldKey = oldKey;
-            this.newKey = newKey;
-            this.wasPinned = wasPinned;
         }
     }
 
@@ -601,27 +590,37 @@ final class AndroidViewTypes {
         sv.cancelFlingForDestroy();
     }
 
+    /* Dirty first, so a re-entrant destroyView in the setter still clears the drawable before pooling. */
     static void setNodeImageBitmap(NodeRecord rec, Bitmap bitmap) {
-        ((ImageView) rec.view).setImageBitmap(bitmap);
+        ++rec.imageDrawableEpoch;
         rec.dirtyFlags |= DIRTY_IMAGE_DRAWABLE;
+        ((ImageView) rec.view).setImageBitmap(bitmap);
     }
 
     static void setNodeImageResource(NodeRecord rec, int resId) {
-        ((ImageView) rec.view).setImageResource(resId);
+        ++rec.imageDrawableEpoch;
         rec.dirtyFlags |= DIRTY_IMAGE_DRAWABLE;
+        ((ImageView) rec.view).setImageResource(resId);
     }
 
+    /* Undirty only if no setter re-entered this incarnation: a throwing or re-entered clear stays dirty. */
     static void clearNodeImage(NodeRecord rec) {
         if ((rec.dirtyFlags & DIRTY_IMAGE_DRAWABLE) != 0) {
+            long inc = rec.incarnation;
+            final int ep = ++rec.imageDrawableEpoch;
             ((ImageView) rec.view).setImageDrawable(null);
-            rec.dirtyFlags &= ~DIRTY_IMAGE_DRAWABLE;
+            if (rec.incarnation == inc && rec.imageDrawableEpoch == ep) rec.dirtyFlags &= ~DIRTY_IMAGE_DRAWABLE;
         }
     }
 
+    /* Dirty first, so a plain asset nested in the setter still clears the tint. */
     static void setNodeImageTint(NodeRecord rec, ColorStateList tint) {
         if (tint != null || (rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0) {
+            long inc = rec.incarnation;
+            final int ep = ++rec.imageTintEpoch;
+            rec.dirtyFlags |= DIRTY_IMAGE_TINT;
             ((ImageView) rec.view).setImageTintList(tint);
-            rec.setDirty(DIRTY_IMAGE_TINT, tint != null);
+            if (tint == null && rec.incarnation == inc && rec.imageTintEpoch == ep) rec.dirtyFlags &= ~DIRTY_IMAGE_TINT;
         }
     }
 
@@ -704,86 +703,55 @@ final class AndroidViewTypes {
             if ((rec.dirtyFlags & DIRTY_OUTLINE) != 0) resetOutline(v, this);
         }
 
-        PooledTextView obtainTextView(Context context, int defaultFontSizeQ4, float scaledDensity) {
-            PooledTextView tv = (PooledTextView) pop(P_TEXT);
-            if (tv == null) tv = new PooledTextView(context);
-            applyTypo(tv, 11, defaultFontSizeQ4, scaledDensity);
-            return tv;
-        }
-
-        boolean recycleTextView(NodeRecord rec) {
-            if ((int) counts[P_TEXT] >= buckets[P_TEXT].length) return false;
-            PooledTextView tv = (PooledTextView) rec.view;
-            resetPooledView(rec, this);
-            tv.resetText();
-            return push(P_TEXT, tv);
-        }
-
-        AlienLayoutViewGroup obtainLayoutGroup(Context context) {
-            AlienLayoutViewGroup vg = (AlienLayoutViewGroup) pop(P_BOX);
-            return (vg != null) ? vg : new AlienLayoutViewGroup(context);
-        }
-
-        boolean recycleLayoutGroup(NodeRecord rec) {
-            AlienLayoutViewGroup vg = (AlienLayoutViewGroup) rec.view;
-            if ((int) counts[P_BOX] >= buckets[P_BOX].length || vg.getChildCount() != 0) return false;
-            resetPooledView(rec, this);
-            vg.resetSurfaceBoundsForPool();
-            return push(P_BOX, vg);
-        }
-
-        ImageView obtainImageView(Context context) {
-            ImageView iv = (ImageView) pop(P_IMG);
-            if (iv != null) return iv;
-            iv = new ImageView(context);
-            iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-            return iv;
-        }
-
-        boolean recycleImageView(NodeRecord rec) {
-            if ((int) counts[P_IMG] >= buckets[P_IMG].length) {
-                return false;
-            }
-            ImageView iv = (ImageView) rec.view;
-            resetPooledView(rec, this);
-            /* Always clear imageTintList & colorFilter because tintM3Children may tint child ImageViews
-             * without toggling the child's own DIRTY_IMAGE_TINT flag. */
-            if ((rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0 || iv.getImageTintList() != null) {
-                iv.setImageTintList(null);
-            }
-            if (iv.getColorFilter() != null) {
-                iv.clearColorFilter();
-            }
-            if (iv.getScaleType() != ImageView.ScaleType.CENTER_INSIDE) {
+        /* Pop (or build) a pooled kind's view: am_sdk_s_pool_typo_op 5 pops the kind's pool,
+         * returning pool | (slot + 1) << 3 (slot -1 = empty). */
+        View obtainView(Context context, int kind, int defaultFontSizeQ4, float scaledDensity) {
+            int r = TextMeasureCache.poolTypoOp(counts, 5, kind, 0, 0);
+            if (r < 0) throw new IllegalStateException("am_sdk_s_pool_typo_op 5 rejected kind " + kind);
+            int p = r & 7, slot = (r >> 3) - 1;
+            View v = (slot >= 0) ? (View) buckets[p][slot] : null;
+            if (slot >= 0) buckets[p][slot] = null;
+            if (v == null && p == P_IMG) {
+                ImageView iv = new ImageView(context);
                 iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                v = iv;
+            } else if (v == null) {
+                v = (p == P_TEXT) ? new PooledTextView(context) : (p == P_BTN) ? new PooledButton(context)
+                    : (p == P_SPACER) ? new View(context) : new AlienLayoutViewGroup(context);
             }
-            return push(P_IMG, iv);
+            if (p == P_TEXT || p == P_BTN) applyTypo(v, 11, defaultFontSizeQ4, scaledDensity);
+            return v;
         }
 
-        PooledButton obtainButton(Context context, int defaultFontSizeQ4, float scaledDensity) {
-            PooledButton b = (PooledButton) pop(P_BTN);
-            if (b == null) b = new PooledButton(context);
-            applyTypo(b, 11, defaultFontSizeQ4, scaledDensity);
-            return b;
-        }
-
-        boolean recycleButton(NodeRecord rec) {
-            if ((int) counts[P_BTN] >= buckets[P_BTN].length) return false;
-            PooledButton b = (PooledButton) rec.view;
+        /* Reset and pool a detached rec.view. am_sdk_s_pool_typo_op 4 picks its kind's pool (boxes only as an empty,
+         * synth-child-free AlienLayoutViewGroup), or -1 when unpooled or full. */
+        boolean recycleView(NodeRecord rec) {
+            View v = rec.view;
+            boolean emptyGroup = v instanceof AlienLayoutViewGroup && ((ViewGroup) v).getChildCount() == 0
+                && !rec.hasFlag(TextMeasureCache.NF_HAS_SYNTH_CHILD);
+            int p = TextMeasureCache.poolTypoOp(counts, 4, rec.kind, emptyGroup ? 1 : 0, 0);
+            if (p < 0) return false;
             resetPooledView(rec, this);
-            b.resetText();
-            return push(P_BTN, b);
-        }
-
-        View obtainSpacerView(Context context) {
-            View sp = (View) pop(P_SPACER);
-            return (sp != null) ? sp : new View(context);
-        }
-
-        boolean recycleSpacerView(NodeRecord rec) {
-            if ((int) counts[P_SPACER] >= buckets[P_SPACER].length) return false;
-            resetPooledView(rec, this);
-            return push(P_SPACER, rec.view);
+            if (v instanceof PooledTextView) {
+                ((PooledTextView) v).resetText();
+            } else if (v instanceof PooledButton) {
+                ((PooledButton) v).resetText();
+            } else if (v instanceof AlienLayoutViewGroup) {
+                ((AlienLayoutViewGroup) v).resetSurfaceBoundsForPool();
+            } else if (v instanceof ImageView) {
+                ImageView iv = (ImageView) v;
+                /* Always clear tint & filter: tintM3Children may tint a child without its DIRTY_IMAGE_TINT. */
+                if ((rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0 || iv.getImageTintList() != null) {
+                    iv.setImageTintList(null);
+                }
+                if (iv.getColorFilter() != null) {
+                    iv.clearColorFilter();
+                }
+                if (iv.getScaleType() != ImageView.ScaleType.CENTER_INSIDE) {
+                    iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                }
+            }
+            return push(p, v);
         }
 
         NodeRecord obtainRecord(View view, int kind) {
@@ -840,18 +808,10 @@ final class AndroidViewTypes {
         AndroidViewBackend backend;
         AlienTouchHost host;
         private OnBackInvokedCallback backCallback;
-        private final Runnable applyViewportRunnable = new Runnable() {
-            @Override
-            public void run() {
-                applyPendingViewport();
-            }
-        };
-        private final View.OnLayoutChangeListener layoutChangeListener = new View.OnLayoutChangeListener() {
-            @Override
-            public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or_, int ob) {
-                if (TextMeasureCache.viewportOp(viewport, 2, r - l, b - t, 0, 0f, viewportQ4) == 1) {
-                    rootContainer.post(applyViewportRunnable);
-                }
+        private final Runnable applyViewportRunnable = this::applyPendingViewport;
+        private final View.OnLayoutChangeListener layoutChangeListener = (v, l, t, r, b, ol, ot, or_, ob) -> {
+            if (TextMeasureCache.viewportOp(viewport, 2, r - l, b - t, 0, 0f, viewportQ4) == 1) {
+                rootContainer.post(applyViewportRunnable);
             }
         };
 
@@ -972,25 +932,19 @@ final class AndroidViewTypes {
             backend = new AndroidViewBackend(this, rootContainer);
             host = new AlienTouchHost(0, backend, slabTier());
             onHostCreated();
-            rootContainer.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
-                @Override
-                public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                    if (insets != null) {
-                        readInsets(insets);
-                    }
-                    scheduleViewportUpdate(false);
-                    return insets;
+            rootContainer.setOnApplyWindowInsetsListener((v, insets) -> {
+                if (insets != null) {
+                    readInsets(insets);
                 }
+                scheduleViewportUpdate(false);
+                return insets;
             });
             rootContainer.addOnLayoutChangeListener(layoutChangeListener);
             rootContainer.requestApplyInsets();
             if (Build.VERSION.SDK_INT >= 33) {
-                backCallback = new OnBackInvokedCallback() {
-                    @Override
-                    public void onBackInvoked() {
-                        if (backend == null || host == null || host.isClosed() || !backend.handleBackPressed()) {
-                            finish();
-                        }
+                backCallback = () -> {
+                    if (backend == null || host == null || host.isClosed() || !backend.handleBackPressed()) {
+                        finish();
                     }
                 };
                 getOnBackInvokedDispatcher().registerOnBackInvokedCallback(

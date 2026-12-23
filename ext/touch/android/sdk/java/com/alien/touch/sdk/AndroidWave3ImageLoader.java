@@ -161,17 +161,21 @@ final class AndroidWave3ImageLoader {
         release(key, true, false);
     }
 
-    /** Cancel the in-flight/waiting job and/or drop one pin for `key`, then admit waiting descriptors. */
+    /** Cancel `key`'s job and/or (even if that throws) unpin it, evicting a stale-policy orphan; then admit waiters. */
     void release(AlienImageLruCache.Key key, boolean cancel, boolean unpin) {
         if (key == null || (!cancel && !unpin)) return;
         List<AlienImageLruCache.Key> admitted;
         synchronized (cache) {
-            if (cancel) {
-                cache.cancelInFlight(key);
-                cache.removeWaiting(key);
-                waiters.remove(key);
+            try {
+                if (cancel) {
+                    cache.cancelInFlight(key);
+                    cache.removeWaiting(key);
+                    waiters.remove(key);
+                }
+            } finally {
+                if (unpin) cache.unpin(key);
+                if (unpin && key.policyGeneration != policyGen) cache.releaseCacheEntry(key);
             }
-            if (unpin) cache.unpin(key);
             admitted = collectAdmittedWaitingLocked();
         }
         startWorkers(admitted);
