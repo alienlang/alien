@@ -1245,22 +1245,21 @@
     (if (fx>= i n) y
       (fir-sym-init (f64-vec-set y (fx+ j0 i) (f64* h0 (f64-vec-ref x (fx+ off i)))) x j0 off h0 (fx+ i 1) n)))
 
-  ;; Fuses 8 symmetric tap pairs (16 taps: k..k+7 and nt-1-k..nt-8-k) into y[j0..j0+n) with balanced depth-3 tree (8-wide %zmm).
+  ;; Fuses 8 symmetric tap pairs (16 taps: k..k+7 and nt-1-k..nt-8-k) into y[j0..j0+n) with 2-acc chain (8-wide %zmm).
   (def- fir-sym-tap8 ((y !f64-vec) (x f64-vec) (j0 i64) (pb i64) (qb i64)
                       (h0 f64) (h1 f64) (h2 f64) (h3 f64) (h4 f64) (h5 f64) (h6 f64) (h7 f64)
                       (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) y
       (let* ((p (fx+ pb i)) (q (fx+ qb i)) (ji (fx+ j0 i))
-             (t0 (f64* h0 (f64+ (f64-vec-ref x (fx+ p 7)) (f64-vec-ref x q))))
-             (t1 (f64* h1 (f64+ (f64-vec-ref x (fx+ p 6)) (f64-vec-ref x (fx+ q 1)))))
-             (t2 (f64* h2 (f64+ (f64-vec-ref x (fx+ p 5)) (f64-vec-ref x (fx+ q 2)))))
-             (t3 (f64* h3 (f64+ (f64-vec-ref x (fx+ p 4)) (f64-vec-ref x (fx+ q 3)))))
-             (t4 (f64* h4 (f64+ (f64-vec-ref x (fx+ p 3)) (f64-vec-ref x (fx+ q 4)))))
-             (t5 (f64* h5 (f64+ (f64-vec-ref x (fx+ p 2)) (f64-vec-ref x (fx+ q 5)))))
-             (t6 (f64* h6 (f64+ (f64-vec-ref x (fx+ p 1)) (f64-vec-ref x (fx+ q 6)))))
-             (t7 (f64* h7 (f64+ (f64-vec-ref x p) (f64-vec-ref x (fx+ q 7)))))
-             (acc (f64+ (f64-vec-ref y ji) (f64+ (f64+ (f64+ t0 t1) (f64+ t2 t3)) (f64+ (f64+ t4 t5) (f64+ t6 t7))))))
-        (fir-sym-tap8 (f64-vec-set y ji acc) x j0 pb qb h0 h1 h2 h3 h4 h5 h6 h7 (fx+ i 1) n))))
+             (s0 (f64+ (f64-vec-ref y ji) (f64* h0 (f64+ (f64-vec-ref x (fx+ p 7)) (f64-vec-ref x q)))))
+             (s1 (f64* h1 (f64+ (f64-vec-ref x (fx+ p 6)) (f64-vec-ref x (fx+ q 1)))))
+             (s0 (f64+ s0 (f64* h2 (f64+ (f64-vec-ref x (fx+ p 5)) (f64-vec-ref x (fx+ q 2))))))
+             (s1 (f64+ s1 (f64* h3 (f64+ (f64-vec-ref x (fx+ p 4)) (f64-vec-ref x (fx+ q 3))))))
+             (s0 (f64+ s0 (f64* h4 (f64+ (f64-vec-ref x (fx+ p 3)) (f64-vec-ref x (fx+ q 4))))))
+             (s1 (f64+ s1 (f64* h5 (f64+ (f64-vec-ref x (fx+ p 2)) (f64-vec-ref x (fx+ q 5))))))
+             (s0 (f64+ s0 (f64* h6 (f64+ (f64-vec-ref x (fx+ p 1)) (f64-vec-ref x (fx+ q 6))))))
+             (s1 (f64+ s1 (f64* h7 (f64+ (f64-vec-ref x p) (f64-vec-ref x (fx+ q 7)))))))
+        (fir-sym-tap8 (f64-vec-set y ji (f64+ s0 s1)) x j0 pb qb h0 h1 h2 h3 h4 h5 h6 h7 (fx+ i 1) n))))
 
   ;; Accumulates one symmetric tap pair (k and nt-1-k) directly into y[j0..j0+n) (8-wide %zmm).
   (def- fir-sym-tap1 ((y !f64-vec) (x f64-vec) (j0 i64) (pb i64) (qb i64) (hk f64) (i i64) (n i64)) -> !f64-vec
