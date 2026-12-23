@@ -189,14 +189,14 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **261-module** compiler (**241** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,406 modules across 147+ benchmark suites):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,413 modules across 147+ benchmark suites):**
   - **Overall ([`stdlib_summary.json`](bench/stdlib_summary.json)):**
-    - **2.57x** faster equal-suite geomean than the fastest native rival (`min(C, Rust, Go)`)
-    - **2.72x** faster than C `-O3`
-    - **2.91x** faster than Rust `-O`
-    - **4.53x** faster than Go
-    - **9.54x** faster than Node V8
-    - **41.6x** faster than Python / NumPy / SciPy
+    - **2.62x** faster equal-suite geomean than the fastest native rival (`min(C, Rust, Go)`)
+    - **2.77x** faster than C `-O3`
+    - **2.96x** faster than Rust `-O`
+    - **4.61x** faster than Go
+    - **9.71x** faster than Node V8
+    - **42.5x** faster than Python / NumPy / SciPy
   - **Cryptography ([Guide](docs/cryptography.md) | [Benchmarks](bench/crypto/README.md)):** Constant-time PQC, ECC, AEAD, hashing, RSA/ModExp, and TLS 1.3/QUIC with `SecretSlot` slabs (*not externally audited or FIPS 140-3 validated*, [Audit Scope](docs/designs/crypto/crypto-audit-scope.md)):
     - **1.56x** geomean faster than OpenSSL `3.5.9`
     - **2.00x** geomean faster than Go `1.27`
@@ -239,12 +239,12 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
 
 - **Methodology ([`bench/stdlib_summary.json`](bench/stdlib_summary.json)):** Equal-suite geometric mean of `rival_time / alien_time` across all **147** checked-in non-pillar `bench/*/results.json` stdlib suites (`1.00x` = parity; higher = Alien faster; zero suites cherry-picked, zero outliers removed), plus exact geometric means of dedicated production C/C++ library suites.
 - **Language baselines (suite geomean · median · workload IQR · faster count):**
-  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **2.57x** (`2.40x` med, IQR `1.36x-3.70x`, faster on `476` of `498` workloads across `143` suites; `142` of `143` suite geomeans)
-  - **C (`-O3`):** **2.72x** (`2.56x` med, IQR `1.45x-4.05x`, `143` suites / `485` workloads)
-  - **Rust (`-O`):** **2.91x** (`2.81x` med, IQR `1.56x-4.25x`, `125` suites / `411` workloads)
-  - **Go (`1.27`):** **4.53x** (`4.46x` med, IQR `2.41x-6.92x`, `141` suites / `477` workloads)
-  - **Node.js (`V8`):** **9.54x** (`9.67x` med, IQR `4.68x-16.85x`, `139` suites / `460` workloads)
-  - **Python / NumPy / SciPy (`105` suites using NumPy/SciPy):** **41.6x** (`39.6x` med, `144` suites / `494` workloads)
+  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **2.62x** (`2.40x` med, IQR `1.37x-3.80x`, faster on `478` of `498` workloads across `143` suites; `142` of `143` suite geomeans)
+  - **C (`-O3`):** **2.77x** (`2.56x` med, IQR `1.45x-4.21x`, `143` suites / `485` workloads)
+  - **Rust (`-O`):** **2.96x** (`2.81x` med, IQR `1.56x-4.38x`, `125` suites / `411` workloads)
+  - **Go (`1.27`):** **4.61x** (`4.46x` med, IQR `2.44x-7.06x`, `141` suites / `477` workloads)
+  - **Node.js (`V8`):** **9.71x** (`9.72x` med, IQR `4.71x-17.32x`, `139` suites / `460` workloads)
+  - **Python / NumPy / SciPy (`105` suites using NumPy/SciPy):** **42.5x** (`39.7x` med, `144` suites / `494` workloads)
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.56x** geomean
   - **Image codecs (`23` rows, `23/23 #1`):** **1.42x** geomean vs fastest rival:
