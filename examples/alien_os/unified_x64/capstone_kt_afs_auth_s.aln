@@ -1,0 +1,1073 @@
+;;; examples/alien_os/unified_x64/capstone_kt_afs_auth_s.aln
+;;; Freestanding MIR-verified Typed Alien-S Section 2.2 kernel authority
+;;; helpers, descriptor gate, reservation refusal matrix FSM, V2.1 plan
+;;; matrix, and receive-pinned helpers for kcapstone_fs_tests.inc.
+;;; Linked ONLY into k_kcapstone_test.o and k_kcapstone_pq_test.o.
+;;; Compiled with --target x86-64-none / aarch64-none --alien-s -Os --verify-ir.
+
+;; Copy n bytes from src[soff..soff+n) into dst[doff..doff+n).
+(def- kauth_copy ((dst (slice u8 mut)) (doff i64) (src (slice u8))
+                  (soff i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (put! dst (+ doff i) (at src (+ soff i)))
+      (set! i (+ i 1)))
+    (return n)))
+
+;; Zero n bytes in dst[off..off+n).
+(def- kauth_zero ((dst (slice u8 mut)) (off i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (put! dst (+ off i) 0)
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Return 1 iff a[aoff..aoff+n) equals b[boff..boff+n).
+(def- kauth_eq ((a (slice u8)) (aoff i64) (b (slice u8)) (boff i64)
+                (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (if (!= (at a (+ aoff i)) (at b (+ boff i)))
+        (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Copy the id-th '|'-delimited entry of tbl into dst[0..) with trailing NUL.
+(def- kauth_nth_nul ((dst (slice u8 mut)) (tbl (slice u8)) (id i64)) -> i64
+  (let ((n i64 (len tbl))
+        (i i64 0)
+        (cur i64 0)
+        (out i64 0))
+    (while (< i n)
+      (let ((c i64 (at tbl i)))
+        (if (= c 124)
+          (progn
+            (if (= cur id)
+              (progn (put! dst out 0) (return out)))
+            (set! cur (+ cur 1)))
+          (if (= cur id)
+            (progn (put! dst out c) (set! out (+ out 1))))))
+      (set! i (+ i 1)))
+    (put! dst out 0)
+    (return out)))
+
+;; Write reservation-matrix/auth fail tag id (0..48) NUL-terminated into tag_buf[0..).
+(def- kauth_resv_tag ((tag_buf (slice u8 mut)) (id i64)) -> i64
+  (if (< id 22)
+    (return (call-leaf kauth_nth_nul tag_buf
+      (bytes "afs_resv_rtok|afs_resv_mask|afs_resv_sid|afs_resv_opcode|afs_resv_digest|afs_resv_base|afs_resv_grant_ver|afs_resv_base_root|afs_resv_new_root|afs_resv_over_class|afs_resv_write_down|afs_resv_sinks|afs_resv_deadline|afs_resv_fence|afs_resv_cut1_halt|afs_resv_netbroker|afs_resv_ticketed_begin|afs_resv_grant|afs_resv_end_nores|afs_resv_end_mask|afs_resv_end_abort|afs_resv_end_issued_abort")
+      id)))
+  (if (< id 43)
+    (return (call-leaf kauth_nth_nul tag_buf
+      (bytes "afs_resv_end_no_device|afs_resv_end_inflight|afs_resv_end_unflushed|afs_resv_end_dev_failed|afs_resv_end_omitted_write|afs_resv_end_omitted_flush|afs_resv_single_block_cut|afs_resv_drv_fake_ok|afs_resv_end_gen|afs_resv_end_expired|afs_resv_end_commit|afs_resv_recover_open|afs_resv_recover_fenced_gen|afs_resv_recover_partial|afs_resv_recover_frontier|afs_resv_recover_ok|afs_resv_recover_single_block_cut|afs_resv_recover_repeat_inflight|afs_resv_recover_repeat_unflushed|afs_resv_recover_dev_err_fenced|afs_tdev_durable")
+      (- id 22))))
+  (return (call-leaf kauth_nth_nul tag_buf
+    (bytes "afs_auth_cut1_serial|afs_auth_resv_lost_flag|afs_auth_orphan_drain|afs_auth_devgate|afs_auth_freeze|afs_auth_plen_digest_bypass")
+    (- id 43))))
+
+;; Encode cap_msg_rep_env(op, err, plen, 0).
+(def- kauth_rep_env ((op i64) (err i64) (plen i64)) -> i64
+  (return
+    (bit-or 0x4000000000000000
+      (bit-or (bit-and op 0xffff)
+        (bit-or (shl (bit-and err 0xffff) 16)
+          (shl (bit-and plen 0xffff) 32))))))
+
+;; Encode afs_desc(op, cls, foreign, sinks).
+(def- kauth_afs_desc ((op i64) (cls i64) (fgn i64) (sinks i64)) -> i64
+  (return
+    (bit-or (shl 1 63)
+      (bit-or (shl (bit-and op 0xffff) 32)
+        (bit-or (shl (bit-and sinks 63) 8)
+          (bit-or (shl (bit-and fgn 1) 2)
+            (bit-and cls 3)))))))
+
+;; Save live AlienFS kernel state (resv[184], meta[96], sp[36], mut_own[32], flags_cut1) into ks[368].
+(def kt_afs_kstate_save ((ks (slice u8 mut)) (resv (slice u8)) (meta (slice u8))
+                         (sp (slice u8)) (mut_own (slice u8))
+                         (flags_cut1 i64)) -> i64
+  (if (or (slice-null? ks) (< (len ks) 368) (slice-null? resv) (< (len resv) 184)
+          (slice-null? meta) (< (len meta) 96) (slice-null? sp) (< (len sp) 36)
+          (slice-null? mut_own) (< (len mut_own) 32))
+    (return 0))
+  (call-leaf kauth_copy ks 0 resv 0 184)
+  (call-leaf kauth_copy ks 184 meta 0 96)
+  (call-leaf kauth_copy ks 280 sp 0 36)
+  (call-leaf kauth_copy ks 316 mut_own 0 32)
+  (put-u64! ks 352 flags_cut1)
+  (return 1))
+
+;; Restore saved AlienFS kernel state from ks[368] and return saved flags_cut1 word.
+(def kt_afs_kstate_restore ((ks (slice u8)) (resv (slice u8 mut))
+                            (meta (slice u8 mut)) (sp (slice u8 mut))
+                            (mut_own (slice u8 mut))) -> i64
+  (if (or (slice-null? ks) (< (len ks) 368) (slice-null? resv) (< (len resv) 184)
+          (slice-null? meta) (< (len meta) 96) (slice-null? sp) (< (len sp) 36)
+          (slice-null? mut_own) (< (len mut_own) 32))
+    (return 0))
+  (call-leaf kauth_copy resv 0 ks 0 184)
+  (call-leaf kauth_copy meta 0 ks 184 96)
+  (call-leaf kauth_copy sp 0 ks 280 36)
+  (call-leaf kauth_copy mut_own 0 ks 316 32)
+  (return (load-u64 ks 352)))
+
+;; Initialize synthetic live ticket tk[208] for requester (rs_id_op_sid = id | op<<16 | sid<<32).
+(def- kauth_tticket_i ((tk (slice u8 mut)) (rs_id_op_sid i64) (rs_gen i64)
+                       (fs_gen i64) (sep i64) (sgen i64) (exp_ns i64)) -> i64
+  (call-leaf kauth_zero tk 0 208)
+  (put! tk 0 1)
+  (put-u16! tk 2 (bit-and (shr rs_id_op_sid 16) 0xffff))
+  (put-u32! tk 8 (bit-and rs_id_op_sid 0xffff))
+  (put-u32! tk 12 3)
+  (put-u64! tk 24 rs_gen)
+  (put-u64! tk 32 fs_gen)
+  (put-u64! tk 56 exp_ns)
+  (put! tk 80 (bit-and (shr rs_id_op_sid 32) 0xff))
+  (put! tk 88 1)
+  (put-u64! tk 104 sep)
+  (put-u64! tk 112 sgen)
+  (return 1))
+
+;; Exported synthetic live ticket initializer for tk[208].
+(def kt_afs_tticket_init ((tk (slice u8 mut)) (rs_id_op_sid i64) (rs_gen i64)
+                          (fs_gen i64) (sep i64) (sgen i64) (exp_ns i64)) -> i64
+  (if (or (slice-null? tk) (< (len tk) 208))
+    (return 0))
+  (return (call-leaf kauth_tticket_i tk rs_id_op_sid rs_gen fs_gen sep sgen exp_ns)))
+
+;; Initialize valid SPACE_MUT_PLAN plan[176] from ticket tk[208] and kernel meta[96].
+(def- kauth_tplan_i ((plan (slice u8 mut)) (tk (slice u8)) (meta (slice u8))) -> i64
+  (call-leaf kauth_zero plan 0 176)
+  (put-u64! plan 0 (load-u64 tk 40))
+  (put-u64! plan 8 (load-u64 meta 8))
+  (put-u32! plan 16 1)
+  (put-u16! plan 20 (load-u16 tk 2))
+  (put! plan 22 1)
+  (put! plan 24 31)
+  (put-u16! plan 26 48)
+  (put! plan 128 9)
+  (call-leaf kauth_copy plan 32 tk 128 32)
+  (call-leaf kauth_copy plan 64 meta 64 32)
+  (call-leaf kauth_copy plan 96 meta 64 32)
+  (put! plan 96 (bit-xor (at plan 96) 0x5a))
+  (return 1))
+
+;; Exported SPACE_MUT_PLAN initializer for plan[176].
+(def kt_afs_tplan_init ((plan (slice u8 mut)) (tk (slice u8)) (meta (slice u8))) -> i64
+  (if (or (slice-null? plan) (< (len plan) 176) (slice-null? tk) (< (len tk) 208)
+          (slice-null? meta) (< (len meta) 96))
+    (return 0))
+  (return (call-leaf kauth_tplan_i plan tk meta)))
+
+;; Fill g_afs_tpage[4096] as a Files reply envelope with optional 48-byte rep (rep_b0 = 7 or 8, or 0 for none).
+(def- kauth_tpage_i ((pg (slice u8 mut)) (op i64) (err i64) (oc i64)
+                     (rep_b0 i64)) -> i64
+  (call-leaf kauth_zero pg 0 4096)
+  (put-u64! pg 0 0x3143504943534f41)
+  (put-u16! pg 8 1)
+  (put-u16! pg 10 (bit-and op 0xffff))
+  (put-u16! pg 12 (bit-and err 0xffff))
+  (put-u64! pg 40 oc)
+  (if (!= rep_b0 0)
+    (progn
+      (put! pg 72 rep_b0)
+      (put! pg 80 1)))
+  (return 1))
+
+;; Helper: configure descriptor-gate steps 0..11 in tk/tpage/cfg.
+(def- kauth_dg_p1 ((step i64) (tk (slice u8 mut)) (tpage (slice u8 mut))
+                   (sp (slice u8)) (meta (slice u8)) (cfg (slice u8 mut))
+                   (gens (slice u8))) -> i64
+  (let ((init_g i64 (load-u64 gens 0))
+        (fs_g i64 (load-u64 gens 24))
+        (exp_ns i64 (load-u64 gens 32))
+        (sep3 i64 (load-u64 sp 24))
+        (sgen i64 (load-u64 meta 8)))
+    (put-u64! cfg 0 0) (put-u64! cfg 8 0) (put-u64! cfg 32 0) (put-u64! cfg 40 -1)
+    (cond
+      ((<= step 6)
+       (call-leaf kauth_tticket_i tk (bit-or 2 (bit-or (shl 0x0101 16) (shl 3 32)))
+                  init_g fs_g sep3 sgen exp_ns)
+       (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0101 (if (= step 5) 10 0) (if (= step 5) 0 8)))
+       (cond
+         ((= step 0) (put-u64! cfg 24 (call-leaf kauth_afs_desc 0x0101 1 0 31)))
+         ((= step 1) (put-u64! cfg 24 (call-leaf kauth_afs_desc 0x0101 2 0 31)))
+         ((= step 2) (put-u64! cfg 24 (call-leaf kauth_afs_desc 0x0101 1 0 63)))
+         ((= step 3) (put-u64! cfg 24 (call-leaf kauth_afs_desc 0x0100 1 0 31)))
+         ((= step 4) (put-u64! cfg 24 0))
+         ((= step 5) (put-u64! cfg 24 (call-leaf kauth_afs_desc 0x0101 1 0 31)))
+         (else
+          (put-u64! tk 112 (- sgen 1))
+          (put-u64! cfg 24 (call-leaf kauth_afs_desc 0x0101 1 0 31)))))
+      (else
+       (call-leaf kauth_tticket_i tk (bit-or 2 (bit-or (shl 0x0102 16) (shl 3 32)))
+                  init_g fs_g sep3 sgen exp_ns)
+       (if (>= step 8)
+         (progn
+           (put! tk 81 1) (put-u16! tk 98 48) (put! tk 160 7) (put! tk 168 1)))
+       (put-u64! cfg 24 0) (put-u64! cfg 32 1)
+       (cond
+         ((= step 7)
+          (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0102 0 48))
+          (call-leaf kauth_tpage_i tpage 0x0102 0 1 7))
+         ((= step 8)
+          (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0102 0 48))
+          (call-leaf kauth_tpage_i tpage 0x0102 0 1 7))
+         ((= step 9)
+          (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0102 0 48))
+          (call-leaf kauth_tpage_i tpage 0x0102 0 1 8))
+         ((= step 10)
+          (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0102 5 0))
+          (call-leaf kauth_tpage_i tpage 0x0102 5 0 0))
+         (else
+          (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0102 24 0))
+          (call-leaf kauth_tpage_i tpage 0x0102 24 3 0)))))
+    (return 1)))
+
+;; Prepare step 0..19 of afs_check_descriptor_gate; writes cfg[0..48) (kind, role, msg, desc, use_pg, fence).
+(def kt_afs_desc_gate_prep ((step i64) (tk (slice u8 mut)) (tpage (slice u8 mut))
+                            (sp (slice u8)) (meta (slice u8)) (cfg (slice u8 mut))
+                            (gens (slice u8))) -> i64
+  (if (or (slice-null? tk) (< (len tk) 208) (slice-null? tpage) (< (len tpage) 4096)
+          (slice-null? sp) (< (len sp) 36) (slice-null? meta) (< (len meta) 96)
+          (slice-null? cfg) (< (len cfg) 48) (slice-null? gens) (< (len gens) 40))
+    (return 0))
+  (if (<= step 11)
+    (return (call-leaf kauth_dg_p1 step tk tpage sp meta cfg gens)))
+  (let ((init_g i64 (load-u64 gens 0))
+        (ap_g i64 (load-u64 gens 8))
+        (disp_g i64 (load-u64 gens 16))
+        (fs_g i64 (load-u64 gens 24))
+        (exp_ns i64 (load-u64 gens 32))
+        (sep2 i64 (load-u64 sp 16))
+        (sep3 i64 (load-u64 sp 24))
+        (sgen i64 (load-u64 meta 8)))
+    (put-u64! cfg 0 0) (put-u64! cfg 8 0) (put-u64! cfg 24 0)
+    (put-u64! cfg 32 0) (put-u64! cfg 40 -1)
+    (cond
+      ((= step 12)
+       (call-leaf kauth_tticket_i tk (bit-or 6 (bit-or (shl 0x0101 16) (shl 2 32)))
+                  ap_g fs_g sep2 sgen exp_ns)
+       (put-u64! cfg 8 1) (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0101 0 8))
+       (put-u64! cfg 24 (call-leaf kauth_afs_desc 0x0101 1 0 31)))
+      ((= step 13)
+       (call-leaf kauth_tticket_i tk (bit-or 6 (bit-or (shl 0x010a 16) (shl 2 32)))
+                  ap_g fs_g sep2 sgen exp_ns)
+       (put-u64! cfg 8 1) (put-u64! cfg 16 (call-leaf kauth_rep_env 0x010a 0 8))
+       (put-u64! cfg 24 (call-leaf kauth_afs_desc 0x010a 1 0 31)))
+      ((= step 14)
+       (call-leaf kauth_tticket_i tk (bit-or 2 (bit-or (shl 0x0106 16) (shl 2 32)))
+                  init_g fs_g sep2 sgen exp_ns)
+       (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0106 0 24)))
+      ((= step 15)
+       (call-leaf kauth_tticket_i tk (bit-or 14 (bit-or (shl 0x0106 16) (shl 3 32)))
+                  disp_g fs_g sep3 sgen exp_ns)
+       (put-u64! cfg 8 2) (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0106 0 24)))
+      ((= step 16)
+       (call-leaf kauth_tticket_i tk (bit-or 14 (bit-or (shl 0x0106 16) (shl 2 32)))
+                  disp_g fs_g sep2 sgen exp_ns)
+       (put-u64! cfg 8 2) (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0106 0 24)))
+      ((= step 17)
+       (put-u64! cfg 0 1) (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0105 0 28))
+       (put-u64! cfg 40 1))
+      ((= step 18)
+       (put-u64! cfg 0 1) (put-u64! cfg 16 (call-leaf kauth_rep_env 0x0105 5 0)))
+      (else
+       (put-u64! cfg 0 2) (put-u64! cfg 16 0x0401) (put-u64! cfg 40 0)))
+    (return 1)))
+
+;; Return 1 iff rc matches the expected result for descriptor-gate step 0..19.
+(def kt_afs_desc_gate_check ((step i64) (rc i64)) -> i64
+  (cond
+    ((or (= step 0) (= step 8) (= step 11) (= step 16) (= step 18))
+     (return (if (= rc 0) 1 0)))
+    ((or (= step 6) (= step 17)) (return (if (= rc -117) 1 0)))
+    ((or (= step 7) (= step 9) (= step 10) (= step 19))
+     (return (if (= rc -1) 1 0)))
+    (else (return (if (= rc -22) 1 0)))))
+
+;; Return 1 iff rc matches expected result for afs_check_dev_gate step 0..11.
+(def kt_afs_dev_gate_check ((step i64) (rc i64)) -> i64
+  (cond
+    ((or (= step 2) (= step 5) (= step 9)) (return (if (= rc 0) 1 0)))
+    ((= step 10) (return (if (= rc -118) 1 0)))
+    (else (return (if (= rc -1) 1 0)))))
+
+;; Emit RM_FAIL (1) with tag id and current case number n (or 0 if use_zero!=0).
+(def- rm_fail ((st (slice u8 mut)) (act (slice u8 mut)) (tag_buf (slice u8 mut))
+               (tid i64) (use_zero i64)) -> i64
+  (call-leaf kauth_resv_tag tag_buf tid)
+  (put-u64! act 0 1)
+  (put-u64! act 8 (if (!= use_zero 0) 0 (load-u64 st 8)))
+  (return 1))
+
+;; Finish one reservation-matrix case: pass -> increment n, set next_pc, return RM_RESTORE (14); else RM_FAIL (1).
+(def- rm_case_end ((st (slice u8 mut)) (act (slice u8 mut))
+                   (tag_buf (slice u8 mut)) (ok i64) (tid i64)
+                   (next_pc i64)) -> i64
+  (if (= ok 0)
+    (return (call-leaf rm_fail st act tag_buf tid 0)))
+  (put-u64! st 8 (+ (load-u64 st 8) 1))
+  (put-u64! st 0 next_pc)
+  (return 14))
+
+;; Emit RM_PLAN(mask) (2), RM_BEGIN(mask, tok) (3), RM_END(mask, aux) (4), or RM_RECOVER(mask) (5).
+(def- rm_op2 ((st (slice u8 mut)) (act (slice u8 mut)) (op i64) (a1 i64)
+              (a2 i64) (next_pc i64)) -> i64
+  (put-u64! st 0 next_pc)
+  (put-u64! act 0 op) (put-u64! act 8 a1) (put-u64! act 16 a2)
+  (return op))
+
+;; Emit RM_TDEV(slot_idx, op, lba) (8) or RM_TDEV_COMPLETE(slot_idx, ok, reached) (10) or RM_NB_TX (12).
+(def- rm_op3 ((st (slice u8 mut)) (act (slice u8 mut)) (op i64) (a1 i64)
+              (a2 i64) (a3 i64) (next_pc i64)) -> i64
+  (put-u64! st 0 next_pc)
+  (put-u64! act 0 op) (put-u64! act 8 a1) (put-u64! act 16 a2) (put-u64! act 24 a3)
+  (return op))
+
+;; Reservation matrix phase 1 (pc 0..37): PLAN/BEGIN/END basic refusals (cases 0..20).
+(def- rm_phase1 ((st (slice u8 mut)) (act (slice u8 mut)) (plan (slice u8 mut))
+                 (tk (slice u8 mut)) (meta (slice u8 mut))
+                 (resv (slice u8 mut)) (tag_buf (slice u8 mut))) -> i64
+  (let ((pc i64 (load-u64 st 0))
+        (rc i64 (load-u64 act 64))
+        (fn i64 (load-u64 act 72)))
+    (cond
+      ((= pc 0)
+       (call-leaf kauth_tplan_i plan tk meta) (put-u64! plan 0 0x7fffffff)
+       (return (call-leaf rm_op2 st act 2 8 0 1)))
+      ((= pc 1) (return (call-leaf rm_case_end st act tag_buf (if (= rc -118) 1 0) 0 2)))
+      ((= pc 2) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 2 0 3)))
+      ((= pc 3) (return (call-leaf rm_case_end st act tag_buf (if (= rc -22) 1 0) 1 4)))
+      ((= pc 4) (call-leaf kauth_tplan_i plan tk meta) (put! tk 80 1) (return (call-leaf rm_op2 st act 2 8 0 5)))
+      ((= pc 5) (put! tk 80 3) (return (call-leaf rm_case_end st act tag_buf (if (= rc -22) 1 0) 2 6)))
+      ((= pc 6) (call-leaf kauth_tplan_i plan tk meta) (put-u16! plan 20 0x0103) (return (call-leaf rm_op2 st act 2 8 0 7)))
+      ((= pc 7) (return (call-leaf rm_case_end st act tag_buf (if (= rc -117) 1 0) 3 8)))
+      ((= pc 8) (call-leaf kauth_tplan_i plan tk meta) (put! plan 32 (bit-xor (at plan 32) 1)) (return (call-leaf rm_op2 st act 2 8 0 9)))
+      ((= pc 9) (return (call-leaf rm_case_end st act tag_buf (if (= rc -22) 1 0) 4 10)))
+      ((= pc 10) (call-leaf kauth_tplan_i plan tk meta) (put-u64! plan 8 (+ (load-u64 meta 8) 1)) (return (call-leaf rm_op2 st act 2 8 0 11)))
+      ((= pc 11) (return (call-leaf rm_case_end st act tag_buf (if (= rc -117) 1 0) 5 12)))
+      ((= pc 12) (call-leaf kauth_tplan_i plan tk meta) (put-u32! plan 16 2) (return (call-leaf rm_op2 st act 2 8 0 13)))
+      ((= pc 13) (return (call-leaf rm_case_end st act tag_buf (if (= rc -117) 1 0) 6 14)))
+      ((= pc 14) (call-leaf kauth_tplan_i plan tk meta) (put! plan 64 (bit-xor (at plan 64) 1)) (return (call-leaf rm_op2 st act 2 8 0 15)))
+      ((= pc 15) (return (call-leaf rm_case_end st act tag_buf (if (= rc -117) 1 0) 7 16)))
+      ((= pc 16) (call-leaf kauth_tplan_i plan tk meta) (call-leaf kauth_copy plan 96 meta 64 32) (return (call-leaf rm_op2 st act 2 8 0 17)))
+      ((= pc 17) (return (call-leaf rm_case_end st act tag_buf (if (= rc -22) 1 0) 8 18)))
+      ((= pc 18) (call-leaf kauth_tplan_i plan tk meta) (put! plan 22 2) (return (call-leaf rm_op2 st act 2 8 0 19)))
+      ((= pc 19) (return (call-leaf rm_case_end st act tag_buf (if (= rc -1) 1 0) 9 20)))
+      ((= pc 20)
+       (call-leaf kauth_tplan_i plan tk meta)
+       (let ((hwm i64 (load-u64 st 24)))
+         (if (= hwm 0) (return (call-leaf rm_case_end st act tag_buf 1 10 22)))
+         (put! plan 22 (- hwm 1)) (return (call-leaf rm_op2 st act 2 8 0 21))))
+      ((= pc 21) (return (call-leaf rm_case_end st act tag_buf (if (= rc -1) 1 0) 10 22)))
+      ((= pc 22) (call-leaf kauth_tplan_i plan tk meta) (put! plan 24 63) (return (call-leaf rm_op2 st act 2 8 0 23)))
+      ((= pc 23) (return (call-leaf rm_case_end st act tag_buf (if (= rc -1) 1 0) 11 24)))
+      ((= pc 24)
+       (call-leaf kauth_tplan_i plan tk meta)
+       (put-u64! tk 56 (+ (load-u64 st 56) 100000000))
+       (return (call-leaf rm_op2 st act 2 8 0 25)))
+      ((= pc 25)
+       (put-u64! tk 56 (load-u64 st 64))
+       (return (call-leaf rm_case_end st act tag_buf (if (= rc -117) 1 0) 12 26)))
+      ((= pc 26) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 13 1 0 27)))
+      ((= pc 27) (return (call-leaf rm_op2 st act 2 8 0 28)))
+      ((= pc 28) (return (call-leaf rm_case_end st act tag_buf (if (= rc -16) 1 0) 13 29)))
+      ((= pc 29) (return (call-leaf rm_op2 st act 13 -1 (shl 1 (load-u64 st 16)) 30)))
+      ((= pc 30) (return (call-leaf rm_op2 st act 2 8 0 31)))
+      ((= pc 31) (return (call-leaf rm_case_end st act tag_buf (if (= rc -16) 1 0) 14 32)))
+      ((= pc 32) (return (call-leaf rm_op3 st act 12 2 (load-u64 st 32) 1 33)))
+      ((= pc 33) (return (call-leaf rm_op2 st act 2 8 0 34)))
+      ((= pc 34) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 12 0 0 0 35)))
+      ((= pc 35) (return (call-leaf rm_case_end st act tag_buf (if (= (load-u64 st 72) -16) 1 0) 15 36)))
+      ((= pc 36) (return (call-leaf rm_op2 st act 3 8 (load-u64 tk 40) 37)))
+      (else (return (call-leaf rm_case_end st act tag_buf (if (= rc -22) 1 0) 16 38))))))
+
+;; Reservation matrix phase 2 (pc 38..74): grant, end_nores..end_dev_failed (cases 17..25).
+(def- rm_phase2 ((st (slice u8 mut)) (act (slice u8 mut)) (plan (slice u8 mut))
+                 (tk (slice u8 mut)) (meta (slice u8 mut))
+                 (resv (slice u8 mut)) (tag_buf (slice u8 mut))) -> i64
+  (let ((pc i64 (load-u64 st 0))
+        (rc i64 (load-u64 act 64))
+        (fn i64 (load-u64 act 72)))
+    (cond
+      ((= pc 38)
+       (call-leaf kauth_tplan_i plan tk meta) (put-u32! tk 8 14) (put-u64! tk 24 (load-u64 st 40))
+       (return (call-leaf rm_op2 st act 2 8 0 39)))
+      ((= pc 39)
+       (put-u32! tk 8 2) (put-u64! tk 24 (load-u64 st 32))
+       (return (call-leaf rm_case_end st act tag_buf (if (= rc -1) 1 0) 17 40)))
+      ((= pc 40) (return (call-leaf rm_op2 st act 4 8 0 41)))
+      ((= pc 41) (return (call-leaf rm_case_end st act tag_buf (if (= rc -22) 1 0) 18 42)))
+      ((= pc 42) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 43)))
+      ((= pc 43) (put-u64! st 72 rc) (return (call-leaf rm_op2 st act 4 14 0 44)))
+      ((= pc 44)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= rc -22) (= fn 0)) 1 0) 19 45)))
+      ((= pc 45) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 46)))
+      ((= pc 46) (put-u64! st 72 rc) (return (call-leaf rm_op2 st act 4 8 0 47)))
+      ((= pc 47)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= rc 0) (= (at tk 81) 0) (= fn 0)) 1 0) 20 48)))
+      ((= pc 48) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 49)))
+      ((= pc 49) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 50)))
+      ((= pc 50) (put-u64! st 80 (at resv 1)) (return (call-leaf rm_op2 st act 4 8 0 51)))
+      ((= pc 51)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (!= (load-u64 st 80) 0) (= rc -1) (!= fn 0)) 1 0) 21 52)))
+      ((= pc 52) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 53)))
+      ((= pc 53) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 54)))
+      ((= pc 54) (return (call-leaf rm_op2 st act 4 8 (+ (load-u64 meta 8) 1) 55)))
+      ((= pc 55)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= rc -1) (!= fn 0) (= (at tk 81) 0)) 1 0) 22 56)))
+      ((= pc 56) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 57)))
+      ((= pc 57) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 58)))
+      ((= pc 58) (return (call-leaf rm_op2 st act 9 0 -1 59)))
+      ((= pc 59) (put-u64! st 80 rc) (return (call-leaf rm_op2 st act 4 8 (+ (load-u64 meta 8) 1) 60)))
+      ((= pc 60)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= (load-u64 st 80) 0) (= rc -1) (!= fn 0)) 1 0) 23 61)))
+      ((= pc 61) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 62)))
+      ((= pc 62) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 63)))
+      ((= pc 63) (return (call-leaf rm_op2 st act 9 0 1 64)))
+      ((= pc 64) (put-u64! st 80 rc) (return (call-leaf rm_op2 st act 4 8 (+ (load-u64 meta 8) 1) 65)))
+      ((= pc 65)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= (load-u64 st 80) 0) (= rc -1) (!= fn 0)) 1 0) 24 66)))
+      ((= pc 66) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 67)))
+      ((= pc 67) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 68)))
+      ((= pc 68) (return (call-leaf rm_op2 st act 9 0 0 69)))
+      ((= pc 69) (put-u64! st 80 rc) (return (call-leaf rm_op3 st act 8 1 0x0402 0 70)))
+      ((= pc 70) (return (call-leaf rm_op2 st act 9 1 1 71)))
+      ((= pc 71) (put-u64! st 88 rc) (return (call-leaf rm_op2 st act 4 8 (+ (load-u64 meta 8) 1) 72)))
+      (else
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= (load-u64 st 80) 0)
+                          (= (load-u64 st 88) 0) (= rc -1) (!= fn 0)) 1 0) 25 75))))))
+
+;; Reservation matrix phase 3 (pc 75..124): omitted write/flush, single-block cut, drv fake, end_gen/expired/commit.
+(def- rm_phase3 ((st (slice u8 mut)) (act (slice u8 mut)) (plan (slice u8 mut))
+                 (tk (slice u8 mut)) (meta (slice u8 mut))
+                 (resv (slice u8 mut)) (tag_buf (slice u8 mut))) -> i64
+  (let ((pc i64 (load-u64 st 0))
+        (rc i64 (load-u64 act 64))
+        (fn i64 (load-u64 act 72)))
+    (cond
+      ((= pc 75) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 76)))
+      ((= pc 76) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 2 0x0401 1101 77)))
+      ((= pc 77) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 78)))
+      ((= pc 78) (return (call-leaf rm_op3 st act 8 1 0x0402 0 79)))
+      ((= pc 79) (return (call-leaf rm_op2 st act 9 0 1 80)))
+      ((= pc 80)
+       (if (!= rc 0) (return (call-leaf rm_fail st act tag_buf 42 1)))
+       (return (call-leaf rm_op2 st act 9 1 1 81)))
+      ((= pc 81)
+       (if (!= rc 0) (return (call-leaf rm_fail st act tag_buf 42 1)))
+       (return (call-leaf rm_op2 st act 4 8 (+ (load-u64 meta 8) 1) 82)))
+      ((= pc 82)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= rc -1) (!= fn 0) (= (at tk 81) 0)) 1 0) 26 83)))
+      ((= pc 83) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 84)))
+      ((= pc 84) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 2 0x0402 0 85)))
+      ((= pc 85) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 86)))
+      ((= pc 86) (return (call-leaf rm_op3 st act 8 1 0x0402 0 87)))
+      ((= pc 87) (return (call-leaf rm_op2 st act 9 0 1 88)))
+      ((= pc 88)
+       (if (!= rc 0) (return (call-leaf rm_fail st act tag_buf 42 1)))
+       (return (call-leaf rm_op2 st act 9 1 1 89)))
+      ((= pc 89)
+       (if (!= rc 0) (return (call-leaf rm_fail st act tag_buf 42 1)))
+       (return (call-leaf rm_op2 st act 4 8 (+ (load-u64 meta 8) 1) 90)))
+      ((= pc 90)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= rc -1) (!= fn 0) (= (at tk 81) 0)) 1 0) 27 91)))
+      ((= pc 91) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 92)))
+      ((= pc 92) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 93)))
+      ((= pc 93) (return (call-leaf rm_op3 st act 8 2 0x0401 1101 94)))
+      ((= pc 94) (return (call-leaf rm_op2 st act 9 0 1 95)))
+      ((= pc 95) (put-u64! st 80 rc) (return (call-leaf rm_op2 st act 9 2 -1 96)))
+      ((= pc 96)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= (load-u64 st 80) 0) (= rc -1)) 1 0) 28 97)))
+      ((= pc 97) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 98)))
+      ((= pc 98) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 99)))
+      ((= pc 99) (return (call-leaf rm_op2 st act 11 0 0 100)))
+      ((= pc 100)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= rc -1)) 1 0) 29 101)))
+      ((= pc 101) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 102)))
+      ((= pc 102) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 103)))
+      ((= pc 103) (return (call-leaf rm_op3 st act 8 1 0x0402 0 104)))
+      ((= pc 104) (return (call-leaf rm_op2 st act 9 0 1 105)))
+      ((= pc 105)
+       (if (!= rc 0) (return (call-leaf rm_fail st act tag_buf 42 1)))
+       (return (call-leaf rm_op2 st act 9 1 1 106)))
+      ((= pc 106)
+       (if (!= rc 0) (return (call-leaf rm_fail st act tag_buf 42 1)))
+       (return (call-leaf rm_op2 st act 4 8 (+ (load-u64 meta 8) 2) 107)))
+      ((= pc 107)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= rc -1) (!= fn 0)) 1 0) 30 108)))
+      ((= pc 108) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 109)))
+      ((= pc 109) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 110)))
+      ((= pc 110) (return (call-leaf rm_op3 st act 8 1 0x0402 0 111)))
+      ((= pc 111) (return (call-leaf rm_op2 st act 9 0 1 112)))
+      ((= pc 112)
+       (if (!= rc 0) (return (call-leaf rm_fail st act tag_buf 42 1)))
+       (return (call-leaf rm_op2 st act 9 1 1 113)))
+      ((= pc 113)
+       (if (!= rc 0) (return (call-leaf rm_fail st act tag_buf 42 1)))
+       (put-u64! tk 56 1) (return (call-leaf rm_op2 st act 4 8 (+ (load-u64 meta 8) 1) 114)))
+      ((= pc 114)
+       (put-u64! tk 56 (load-u64 st 64))
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= rc -1) (!= fn 0) (= (at tk 81) 0)) 1 0) 31 115)))
+      ((= pc 115) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 116)))
+      ((= pc 116) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 117)))
+      ((= pc 117) (return (call-leaf rm_op3 st act 8 1 0x0402 0 118)))
+      ((= pc 118) (return (call-leaf rm_op2 st act 9 0 1 119)))
+      ((= pc 119)
+       (if (!= rc 0) (return (call-leaf rm_fail st act tag_buf 42 1)))
+       (return (call-leaf rm_op2 st act 9 1 1 120)))
+      ((= pc 120)
+       (if (!= rc 0) (return (call-leaf rm_fail st act tag_buf 42 1)))
+       (put-u64! st 80 (load-u64 meta 8))
+       (return (call-leaf rm_op2 st act 4 8 (+ (load-u64 meta 8) 1) 121)))
+      (else
+       (let* ((sg i64 (load-u64 st 80))
+              (bnd i64 (if (and (!= (at tk 81) 0) (= (load-u16 tk 98) 48) (= (at tk 160) 9)
+                                (= (load-u64 meta 8) (+ sg 1))
+                                (= (call-leaf kauth_eq meta 64 plan 96 32) 1)) 1 0)))
+         (put! tk 81 0)
+         (return (call-leaf rm_case_end st act tag_buf
+                   (if (and (= (load-u64 st 72) 0) (= rc 0) (= bnd 1) (= fn 0)) 1 0) 32 125)))))))
+
+;; Reservation matrix phase 4 (pc 125..160): RECOVER refusals, single-block cut, repeat inflight/unflushed.
+(def- rm_phase4 ((st (slice u8 mut)) (act (slice u8 mut)) (meta (slice u8 mut))
+                 (tag_buf (slice u8 mut))) -> i64
+  (let ((pc i64 (load-u64 st 0))
+        (rc i64 (load-u64 act 64))
+        (fg i64 (load-u64 st 48)))
+    (cond
+      ((= pc 125) (return (call-leaf rm_op2 st act 5 14 0 126)))
+      ((= pc 126) (return (call-leaf rm_case_end st act tag_buf (if (= rc -22) 1 0) 33 127)))
+      ((= pc 127) (return (call-leaf rm_op2 st act 7 fg 0 128)))
+      ((= pc 128) (return (call-leaf rm_op2 st act 5 14 0 129)))
+      ((= pc 129) (return (call-leaf rm_case_end st act tag_buf (if (= rc -1) 1 0) 34 130)))
+      ((= pc 130) (return (call-leaf rm_op2 st act 7 0 0 131)))
+      ((= pc 131) (put-u64! meta 0 0) (put-u64! meta 24 fg) (return (call-leaf rm_op2 st act 5 8 0 132)))
+      ((= pc 132) (return (call-leaf rm_case_end st act tag_buf (if (= rc -22) 1 0) 35 133)))
+      ((= pc 133) (return (call-leaf rm_op2 st act 7 0 0 134)))
+      ((= pc 134) (put-u64! meta 0 0) (return (call-leaf rm_op2 st act 5 14 0 135)))
+      ((= pc 135) (return (call-leaf rm_case_end st act tag_buf (if (= rc -11) 1 0) 36 136)))
+      ((= pc 136) (return (call-leaf rm_op2 st act 7 0 0 137)))
+      ((= pc 137) (put-u64! meta 0 0) (put-u64! meta 24 fg) (return (call-leaf rm_op2 st act 5 14 0 138)))
+      ((= pc 138)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= rc 0) (= (load-u64 meta 16) fg)) 1 0) 37 139)))
+      ((= pc 139) (return (call-leaf rm_op2 st act 7 0 0 140)))
+      ((= pc 140) (put-u64! meta 0 0) (put-u64! meta 24 fg) (return (call-leaf rm_op2 st act 5 14 0 141)))
+      ((= pc 141) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 142)))
+      ((= pc 142) (return (call-leaf rm_op3 st act 8 1 0x0401 1101 143)))
+      ((= pc 143) (return (call-leaf rm_op3 st act 8 2 0x0402 0 144)))
+      ((= pc 144) (return (call-leaf rm_op2 st act 9 0 1 145)))
+      ((= pc 145) (put-u64! st 80 rc) (return (call-leaf rm_op2 st act 9 1 -1 146)))
+      ((= pc 146) (put-u64! st 88 rc) (return (call-leaf rm_op2 st act 6 0 0 147)))
+      ((= pc 147) (put-u64! st 96 rc) (return (call-leaf rm_op2 st act 9 2 1 148)))
+      ((= pc 148) (put-u64! st 104 rc) (return (call-leaf rm_op2 st act 9 1 1 149)))
+      ((= pc 149)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= (load-u64 st 80) 0) (= (load-u64 st 88) -1)
+                          (= (load-u64 st 96) 0) (= (load-u64 st 104) 0) (= rc 0)
+                          (= (at meta 61) 1)) 1 0) 38 150)))
+      ((= pc 150) (return (call-leaf rm_op2 st act 7 0 0 151)))
+      ((= pc 151) (put-u64! meta 0 0) (put-u64! meta 24 fg) (return (call-leaf rm_op2 st act 5 14 0 152)))
+      ((= pc 152) (put-u64! st 72 rc) (put-u64! st 80 (load-u64 meta 40)) (return (call-leaf rm_op3 st act 8 0 0x0401 1102 153)))
+      ((= pc 153) (return (call-leaf rm_op2 st act 9 0 -1 154)))
+      ((= pc 154) (put-u64! st 88 rc) (return (call-leaf rm_op2 st act 5 14 0 155)))
+      ((= pc 155) (put-u64! st 96 rc) (return (call-leaf rm_op2 st act 6 0 0 156)))
+      ((= pc 156)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= (load-u64 st 88) 0) (= (load-u64 st 96) -16)
+                          (= (load-u64 meta 40) (load-u64 st 80)) (= (load-u32 meta 56) 1)
+                          (= rc 0)) 1 0) 39 157)))
+      ((= pc 157) (return (call-leaf rm_op2 st act 7 0 0 158)))
+      ((= pc 158) (put-u64! meta 0 0) (put-u64! meta 24 fg) (return (call-leaf rm_op2 st act 5 14 0 159)))
+      ((= pc 159) (put-u64! st 72 rc) (put-u64! st 80 (load-u64 meta 40)) (return (call-leaf rm_op3 st act 8 0 0x0401 1103 160)))
+      (else (return (call-leaf rm_op2 st act 9 0 1 161))))))
+
+;; Reservation matrix phase 5 (pc 161..183): repeat unflushed check + recover_dev_err_fenced.
+(def- rm_phase5 ((st (slice u8 mut)) (act (slice u8 mut)) (meta (slice u8 mut))
+                 (tag_buf (slice u8 mut))) -> i64
+  (let ((pc i64 (load-u64 st 0))
+        (rc i64 (load-u64 act 64))
+        (fg i64 (load-u64 st 48)))
+    (cond
+      ((= pc 161) (put-u64! st 88 rc) (return (call-leaf rm_op2 st act 5 14 0 162)))
+      ((= pc 162)
+       (return (call-leaf rm_case_end st act tag_buf
+                 (if (and (= (load-u64 st 72) 0) (= (load-u64 st 88) 0) (= rc -16)
+                          (= (load-u64 meta 40) (load-u64 st 80)) (= (load-u32 meta 56) 0)
+                          (= (at meta 61) 1)) 1 0) 40 163)))
+      ((= pc 163) (return (call-leaf rm_op2 st act 7 0 0 164)))
+      ((= pc 164) (put-u64! meta 0 0) (put-u64! meta 24 fg) (return (call-leaf rm_op2 st act 5 14 0 165)))
+      ((= pc 165) (put-u64! st 72 rc) (return (call-leaf rm_op3 st act 8 0 0x0401 1104 166)))
+      ((= pc 166) (return (call-leaf rm_op2 st act 9 0 -1 167)))
+      ((= pc 167) (put-u64! st 80 rc) (return (call-leaf rm_op3 st act 10 0 0 0 168)))
+      ((= pc 168)
+       (put-u64! st 88 (if (and (= (load-u32 meta 56) 0) (= (at meta 61) 0) (= (at meta 62) 0)) 1 0))
+       (return (call-leaf rm_op3 st act 8 1 0x0401 1105 169)))
+      ((= pc 169) (return (call-leaf rm_op3 st act 8 2 0x0401 1106 170)))
+      ((= pc 170) (return (call-leaf rm_op3 st act 8 3 0x0402 0 171)))
+      ((= pc 171) (return (call-leaf rm_op3 st act 8 4 0x0401 1107 172)))
+      ((= pc 172) (return (call-leaf rm_op2 st act 9 1 0 173)))
+      ((= pc 173) (put-u64! st 96 rc) (return (call-leaf rm_op2 st act 9 2 -1 174)))
+      ((= pc 174) (put-u64! st 104 rc) (return (call-leaf rm_op2 st act 5 14 0 175)))
+      ((= pc 175) (put-u64! st 112 rc) (return (call-leaf rm_op2 st act 6 0 0 176)))
+      ((= pc 176)
+       (put-u64! st 120 rc)
+       (put-u64! st 128 (if (and (= (load-u32 meta 56) 0) (= (at meta 61) 1) (= (at meta 62) 1)) 1 0))
+       (return (call-leaf rm_op2 st act 9 3 1 177)))
+      ((= pc 177)
+       (put-u64! st 136 rc)
+       (put-u64! st 144 (if (and (= (load-u32 meta 56) 0) (= (at meta 61) 0) (= (at meta 62) 1)) 1 0))
+       (return (call-leaf rm_op2 st act 9 4 -1 178)))
+      ((= pc 178) (put-u64! st 152 rc) (return (call-leaf rm_op2 st act 6 0 0 179)))
+      ((= pc 179) (put-u64! st 160 rc) (put-u64! meta 16 0) (return (call-leaf rm_op2 st act 5 14 0 180)))
+      ((= pc 180)
+       (let ((ok i64
+               (if (and (= (load-u64 st 72) 0) (= (load-u64 st 80) 0) (= (load-u64 st 88) 1)
+                        (= (load-u64 st 96) 0) (= (load-u64 st 128) 1) (= (load-u64 st 104) -1)
+                        (= (load-u64 st 112) -16) (= (load-u64 st 120) 0) (= (load-u64 st 136) 0)
+                        (= (load-u64 st 144) 1) (= (load-u64 st 152) -1) (= rc -16)
+                        (= (load-u64 st 160) 0)) 1 0)))
+         (return (call-leaf rm_case_end st act tag_buf ok 41 181))))
+      (else
+       (put-u64! act 8 (load-u64 st 8))
+       (return 0)))))
+
+;; Emit RM_AUTH_OP (15) with subop, a1, a2, a3 and next_pc.
+(def- rm_aop ((st (slice u8 mut)) (act (slice u8 mut)) (sub i64) (a1 i64)
+              (a2 i64) (a3 i64) (next_pc i64)) -> i64
+  (put-u64! st 0 next_pc)
+  (put-u64! act 0 15) (put-u64! act 8 sub) (put-u64! act 16 a1)
+  (put-u64! act 24 a2) (put-u64! act 32 a3)
+  (return 15))
+
+;; Emit RM_FAIL (1) with explicit fail tag id and explicit detail code.
+(def- rm_fail_code ((act (slice u8 mut)) (tag_buf (slice u8 mut)) (tid i64)
+                    (code i64)) -> i64
+  (call-leaf kauth_resv_tag tag_buf tid)
+  (put-u64! act 0 1) (put-u64! act 8 code)
+  (return 1))
+
+;; Suite 1 (afs_check_cut1_serial): Cut-1 halt vs ready commit, serialized check, and device submission.
+(def- rm_cut1_serial ((st (slice u8 mut)) (act (slice u8 mut))
+                      (meta (slice u8 mut)) (tag_buf (slice u8 mut))) -> i64
+  (let ((pc i64 (load-u64 st 0))
+        (rc i64 (load-u64 act 64)))
+    (cond
+      ((= pc 0) (return (call-leaf rm_aop st act 0 0 0 0 1)))
+      ((= pc 1) (put-u64! meta 16 (load-u64 st 48)) (return (call-leaf rm_op2 st act 6 0 0 2)))
+      ((= pc 2) (put-u64! st 72 rc) (return (call-leaf rm_aop st act 2 0 0 0 3)))
+      ((= pc 3) (put-u64! st 80 rc) (put-u64! st 0 4) (return 14))
+      ((= pc 4) (return (call-leaf rm_aop st act 1 14 -1 0 5)))
+      ((= pc 5) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 6)))
+      ((= pc 6) (return (call-leaf rm_op3 st act 8 1 0x0402 0 7)))
+      ((= pc 7) (return (call-leaf rm_aop st act 0 0 0 0 8)))
+      ((= pc 8) (return (call-leaf rm_op2 st act 9 0 -1 9)))
+      ((= pc 9) (put-u64! st 88 rc) (return (call-leaf rm_op2 st act 9 1 -1 10)))
+      ((= pc 10) (put-u64! st 96 rc) (put-u64! st 0 11) (return 14))
+      ((= pc 11) (return (call-leaf rm_aop st act 2 0 0 0 12)))
+      (else
+       (let* ((rdy i64 (load-u64 st 72))
+              (ss i64 (load-u64 st 80))
+              (still i64 (bit-and ss 0xff))
+              (ser i64 (bit-and (shr ss 8) 0xff))
+              (after_ser i64 (bit-and (shr rc 8) 0xff)))
+         (if (or (!= rdy 0) (= still 0) (= ser 0) (!= (load-u64 st 88) -1)
+                 (!= (load-u64 st 96) -1) (!= after_ser 0))
+           (return (call-leaf rm_fail_code act tag_buf 43 (bit-or (shl rdy 8) (bit-or (shl still 4) ser)))))
+         (return 0))))))
+
+;; Check one dev-gate step result against kt_afs_dev_gate_check; fails with afs_auth_devgate on mismatch.
+(def- rm_dg_chk ((act (slice u8 mut)) (tag_buf (slice u8 mut)) (idx i64)
+                 (rc i64)) -> i64
+  (if (= (call-leaf kt_afs_dev_gate_check idx rc) 0)
+    (return (call-leaf rm_fail_code act tag_buf 46 (bit-or (shl idx 8) (bit-and (- 0 rc) 0xffffffff)))))
+  (return 0))
+
+;; Suite 2 (afs_check_dev_gate) phase 1 (pc 0..14): tokenless/unknown/probe/old-resv/other-lba/once/orphan.
+(def- rm_dev_gate_p1 ((st (slice u8 mut)) (act (slice u8 mut))
+                      (resv (slice u8 mut)) (tag_buf (slice u8 mut))) -> i64
+  (let ((pc i64 (load-u64 st 0))
+        (rc i64 (load-u64 act 64)))
+    (cond
+      ((= pc 0) (return (call-leaf rm_aop st act 3 1 8800 0 1)))
+      ((= pc 1)
+       (if (!= (call-leaf rm_dg_chk act tag_buf 0 rc) 0) (return 1))
+       (return (call-leaf rm_aop st act 3 1 8800 0x7ffff 2)))
+      ((= pc 2)
+       (if (!= (call-leaf rm_dg_chk act tag_buf 1 rc) 0) (return 1))
+       (return (call-leaf rm_aop st act 3 0 8208 0 3)))
+      ((= pc 3)
+       (if (!= (call-leaf rm_dg_chk act tag_buf 2 rc) 0) (return 1))
+       (return (call-leaf rm_aop st act 1 14 -1 0 4)))
+      ((= pc 4) (return (call-leaf rm_op3 st act 8 0 0x0401 1100 5)))
+      ((= pc 5) (put! resv 0 0) (return (call-leaf rm_aop st act 1 14 -1 0 6)))
+      ((= pc 6) (return (call-leaf rm_op2 st act 9 0 -1 7)))
+      ((= pc 7)
+       (if (!= (call-leaf rm_dg_chk act tag_buf 3 rc) 0) (return 1))
+       (return (call-leaf rm_aop st act 4 0 0 0 8)))
+      ((= pc 8) (return (call-leaf rm_op3 st act 8 1 0x0401 1100 9)))
+      ((= pc 9) (return (call-leaf rm_aop st act 4 1 5 8808 10)))
+      ((= pc 10)
+       (if (!= (call-leaf rm_dg_chk act tag_buf 4 rc) 0) (return 1))
+       (return (call-leaf rm_op2 st act 9 1 -1 11)))
+      ((= pc 11)
+       (if (!= (call-leaf rm_dg_chk act tag_buf 5 rc) 0) (return 1))
+       (return (call-leaf rm_op2 st act 9 1 -1 12)))
+      ((= pc 12)
+       (if (!= (call-leaf rm_dg_chk act tag_buf 6 rc) 0) (return 1))
+       (return (call-leaf rm_aop st act 4 1 1 0 13)))
+      ((= pc 13) (return (call-leaf rm_op2 st act 9 1 -1 14)))
+      (else
+       (if (!= (call-leaf rm_dg_chk act tag_buf 7 rc) 0) (return 1))
+       (return (call-leaf rm_aop st act 4 1 0 0 15))))))
+
+;; Suite 2 (afs_check_dev_gate) phase 2 (pc 15..27): unreserved, expired client resv, orphan read drain.
+(def- rm_dev_gate_p2 ((st (slice u8 mut)) (act (slice u8 mut))
+                      (resv (slice u8 mut)) (tag_buf (slice u8 mut))) -> i64
+  (let ((pc i64 (load-u64 st 0))
+        (rc i64 (load-u64 act 64)))
+    (cond
+      ((= pc 15) (put! resv 0 0) (return (call-leaf rm_op3 st act 8 1 0x0401 1100 16)))
+      ((= pc 16) (return (call-leaf rm_op2 st act 9 1 -1 17)))
+      ((= pc 17)
+       (if (!= (call-leaf rm_dg_chk act tag_buf 8 rc) 0) (return 1))
+       (return (call-leaf rm_aop st act 4 1 0 0 18)))
+      ((= pc 18) (return (call-leaf rm_aop st act 4 2 2 0 19)))
+      ((= pc 19) (return (call-leaf rm_aop st act 1 8 2 0 20)))
+      ((= pc 20) (return (call-leaf rm_op3 st act 8 1 0x0401 1100 21)))
+      ((= pc 21) (return (call-leaf rm_aop st act 4 2 3 0 22)))
+      ((= pc 22) (return (call-leaf rm_aop st act 4 1 5 8800 23)))
+      ((= pc 23)
+       (if (!= (load-u64 act 80) 1) (return (call-leaf rm_fail_code act tag_buf 44 (load-u64 act 80))))
+       (put-u64! st 72 rc)
+       (return (call-leaf rm_aop st act 4 1 0 0 24)))
+      ((= pc 24) (return (call-leaf rm_aop st act 4 2 0 0 25)))
+      ((= pc 25) (return (call-leaf rm_aop st act 4 3 4 0 26)))
+      ((= pc 26) (return (call-leaf rm_op2 st act 9 3 -1 27)))
+      ((= pc 27)
+       (if (!= (call-leaf rm_dg_chk act tag_buf 9 rc) 0) (return 1))
+       (return (call-leaf rm_aop st act 5 3 0 0 28)))
+      (else
+       (if (= (load-u64 act 80) 0) (return (call-leaf rm_fail_code act tag_buf 45 (load-u64 act 88))))
+       (if (!= (call-leaf rm_dg_chk act tag_buf 10 rc) 0) (return 1))
+       (if (!= (call-leaf rm_dg_chk act tag_buf 11 (load-u64 st 72)) 0) (return 1))
+       (return 0)))))
+
+;; Suite 3 (afs_check_writer_freeze): reserved writer egress deferred (EAGAIN), then released by END.
+(def- rm_writer_freeze ((st (slice u8 mut)) (act (slice u8 mut))
+                        (plan (slice u8 mut)) (tk (slice u8 mut))
+                        (meta (slice u8 mut)) (tag_buf (slice u8 mut))) -> i64
+  (let ((pc i64 (load-u64 st 0))
+        (rc i64 (load-u64 act 64)))
+    (cond
+      ((= pc 0) (call-leaf kauth_tplan_i plan tk meta) (return (call-leaf rm_op2 st act 2 8 0 1)))
+      ((= pc 1) (put-u64! st 72 rc) (return (call-leaf rm_aop st act 6 0 0 0 2)))
+      ((= pc 2) (put-u64! st 80 rc) (put-u64! st 88 (load-u64 act 80)) (return (call-leaf rm_op2 st act 4 8 0 3)))
+      ((= pc 3) (put-u64! st 96 rc) (return (call-leaf rm_aop st act 6 1 0 0 4)))
+      (else
+       (let ((pr i64 (load-u64 st 72))
+             (eg i64 (load-u64 st 80))
+             (frz i64 (load-u64 st 88))
+             (en i64 (load-u64 st 96)))
+         (if (or (!= pr 0) (= frz 0) (!= eg -11) (!= en 0) (= rc 0))
+           (return (call-leaf rm_fail_code act tag_buf 47
+                     (bit-or (shl (- 0 pr) 24) (bit-or (shl (- 0 eg) 8) frz)))))
+         (return 0))))))
+
+;; Suite 4 (afs_check_digest_plen_bypass): plen > 4024 zero-digest admission must fail SPACE_MUT_PLAN closed.
+(def- rm_digest_plen ((st (slice u8 mut)) (act (slice u8 mut))
+                      (plan (slice u8 mut)) (tk (slice u8 mut))
+                      (meta (slice u8 mut)) (resv (slice u8 mut))
+                      (tag_buf (slice u8 mut))) -> i64
+  (let ((pc i64 (load-u64 st 0))
+        (rc i64 (load-u64 act 64)))
+    (cond
+      ((= pc 0) (return (call-leaf rm_aop st act 7 0 0 0 1)))
+      ((= pc 1)
+       (call-leaf kauth_tplan_i plan tk meta)
+       (call-leaf kauth_zero plan 32 32)
+       (return (call-leaf rm_op2 st act 2 8 0 2)))
+      ((= pc 2)
+       (put-u64! st 72 rc) (put-u64! st 80 (at resv 0))
+       (put-u64! st 0 3) (return 14))
+      (else
+       (let ((pr i64 (load-u64 st 72))
+             (ron i64 (load-u64 st 80)))
+         (if (or (!= pr -22) (!= ron 0))
+           (return (call-leaf rm_fail_code act tag_buf 48 (bit-or (shl (- 0 pr) 4) ron))))
+         (return 0))))))
+
+;; Dispatch one step of afs_check_resv_matrix (suite 0) or locked auth sub-suites (st[248] = suite 0..4).
+(def kt_afs_resv_matrix_step ((st (slice u8 mut)) (act (slice u8 mut))
+                              (plan (slice u8 mut)) (tk (slice u8 mut))
+                              (meta (slice u8 mut)) (resv (slice u8 mut))
+                              (tag_buf (slice u8 mut))) -> i64
+  (if (or (slice-null? st) (< (len st) 256) (slice-null? act) (< (len act) 128)
+          (slice-null? plan) (< (len plan) 176) (slice-null? tk) (< (len tk) 208)
+          (slice-null? meta) (< (len meta) 96) (slice-null? resv) (< (len resv) 184)
+          (slice-null? tag_buf) (< (len tag_buf) 64))
+    (return 1))
+  (let ((suite i64 (load-u64 st 248))
+        (pc i64 (load-u64 st 0)))
+    (cond
+      ((= suite 1) (return (call-leaf rm_cut1_serial st act meta tag_buf)))
+      ((= suite 2)
+       (if (<= pc 14) (return (call-leaf rm_dev_gate_p1 st act resv tag_buf)))
+       (return (call-leaf rm_dev_gate_p2 st act resv tag_buf)))
+      ((= suite 3) (return (call-leaf rm_writer_freeze st act plan tk meta tag_buf)))
+      ((= suite 4) (return (call-leaf rm_digest_plen st act plan tk meta resv tag_buf)))
+      ((<= pc 37) (return (call-leaf rm_phase1 st act plan tk meta resv tag_buf)))
+      ((<= pc 74) (return (call-leaf rm_phase2 st act plan tk meta resv tag_buf)))
+      ((<= pc 124) (return (call-leaf rm_phase3 st act plan tk meta resv tag_buf)))
+      ((<= pc 160) (return (call-leaf rm_phase4 st act meta tag_buf)))
+      (else (return (call-leaf rm_phase5 st act meta tag_buf))))))
+
+;; Prepare V2.1 direct SPACE_MUT_PLAN check step 0..6 (write-down, sinks, zero sinks, digest, gen, committed, resv).
+(def kt_afs_v21_plan_prep ((step i64) (plan (slice u8 mut)) (tk (slice u8 mut))
+                           (meta (slice u8)) (dom (slice u8 mut))) -> i64
+  (if (or (slice-null? plan) (< (len plan) 176) (slice-null? tk) (< (len tk) 208)
+          (slice-null? meta) (< (len meta) 96) (slice-null? dom) (< (len dom) 1256))
+    (return 0))
+  (put! tk 81 0)
+  (put! tk 82 0)
+  (call-leaf kauth_tplan_i plan tk meta)
+  (cond
+    ((= step 0)
+     (put-u32! dom 424 2) (put-u32! dom 432 31)
+     (put! tk 85 2) (put! tk 87 31)
+     (put! plan 22 1) (put! plan 24 5))
+    ((= step 1)
+     (put-u32! dom 424 1) (put-u32! dom 432 5)
+     (put! tk 85 1) (put! tk 87 5)
+     (put! plan 22 1) (put! plan 24 31))
+    ((= step 2)
+     (put-u32! dom 424 1) (put-u32! dom 432 0)
+     (put! tk 85 1) (put! tk 87 0)
+     (put! plan 22 1) (put! plan 24 1))
+    ((= step 3)
+     (put-u32! dom 424 1) (put-u32! dom 432 5)
+     (put! tk 85 1) (put! tk 87 5)
+     (put! plan 22 1) (put! plan 24 5)
+     (put! plan 32 (bit-xor (at plan 32) 1)))
+    ((= step 4)
+     (put-u32! dom 424 1) (put-u32! dom 432 5)
+     (put! tk 85 1) (put! tk 87 5)
+     (put! plan 22 1) (put! plan 24 5)
+     (put-u64! plan 8 (- (load-u64 meta 8) 1)))
+    ((= step 5)
+     (put-u32! dom 424 1) (put-u32! dom 432 5)
+     (put! tk 85 1) (put! tk 87 5)
+     (put! plan 22 1) (put! plan 24 5)
+     (put! tk 81 1))
+    (else
+     (put-u32! dom 424 1) (put-u32! dom 432 5)
+     (put! tk 85 1) (put! tk 87 5)
+     (put! plan 22 1) (put! plan 24 5)
+     (put! tk 82 1)))
+  (return 1))
+
+;; Return 1 iff rc matches expected result for V2.1 direct SPACE_MUT_PLAN step 0..6.
+(def kt_afs_v21_plan_check ((step i64) (rc i64)) -> i64
+  (cond
+    ((<= step 2) (return (if (= rc -1) 1 0)))
+    ((= step 3) (return (if (= rc -22) 1 0)))
+    (else (return (if (= rc -117) 1 0)))))
+
+;; Prepare step 0..3 of afs_check_recv_pinned (sets tk state/flags/expires and desc[0..32]).
+(def kt_afs_recv_pinned_prep ((step i64) (tk (slice u8 mut)) (desc (slice u8 mut))
+                              (dom (slice u8 mut)) (fs_gen i64)) -> i64
+  (if (or (slice-null? tk) (< (len tk) 208) (slice-null? desc) (< (len desc) 32)
+          (slice-null? dom) (< (len dom) 1256))
+    (return 0))
+  (call-leaf kauth_zero desc 0 32)
+  (put-u32! desc 8 3)
+  (put-u64! desc 16 fs_gen)
+  (put! tk 0 4)
+  (put-u64! desc 24 (load-u64 tk 40))
+  (cond
+    ((= step 0) (put-u64! desc 0 (call-leaf kauth_rep_env 0x0102 0 48)))
+    ((= step 1)
+     (put-u64! tk 56 1)
+     (put-u64! desc 0 (call-leaf kauth_rep_env 0x0101 0 8)))
+    ((= step 2)
+     (put! tk 81 1)
+     (put-u64! desc 0 (call-leaf kauth_rep_env 0x0102 0 48)))
+    (else
+     (put! tk 81 1)
+     (put-u32! dom 424 (+ (at tk 85) 1))
+     (put-u64! desc 0 (call-leaf kauth_rep_env 0x0102 0 48))))
+  (return 1))
+
+;; Return 1 iff all 4 receive-pinned results and fti match Section 2.2 expectations.
+(def kt_afs_recv_pinned_check ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (fti i64)) -> i64
+  (if (or (!= (bit-and (shr r0 16) 0xffff) 5)
+          (!= (bit-and r0 0xffff) 0x0101)
+          (!= (bit-and (shr r0 33) 0xf) 0)
+          (!= (bit-and (shr r1 16) 0xffff) 5)
+          (!= (bit-and (shr r2 16) 0xffff) 24)
+          (!= (bit-and (shr r2 33) 0xf) 3)
+          (!= (bit-and (shr r3 16) 0xffff) 24)
+          (!= (bit-and (shr r3 33) 0xf) 3)
+          (!= fti -1))
+    (return 0))
+  (return 1))
+
+;; Fill 8 free shared ticket slots for afs_check_backpressure; writes indices into idx_out[64] and returns new next_tok.
+(def kt_afs_tickets_bp_fill ((tickets (slice u8 mut)) (files_gen i64) (exp_ns i64)
+                             (next_tok i64) (idx_out (slice u8 mut))) -> i64
+  (if (or (slice-null? tickets) (< (len tickets) 11648) (slice-null? idx_out) (< (len idx_out) 64))
+    (return next_tok))
+  (let ((i i64 0)
+        (k i64 0)
+        (tok i64 next_tok))
+    (while (and (< i 56) (< k 8))
+      (let ((off i64 (* i 208)))
+        (if (= (at tickets off) 0)
+          (progn
+            (call-leaf kauth_zero tickets off 208)
+            (set! tok (+ tok 1))
+            (put! tickets off 1)
+            (put-u32! tickets (+ off 8) 6)
+            (put-u32! tickets (+ off 12) 3)
+            (put-u64! tickets (+ off 32) files_gen)
+            (put-u64! tickets (+ off 40) tok)
+            (put-u64! tickets (+ off 56) exp_ns)
+            (put-u64! idx_out (* k 8) i)
+            (set! k (+ k 1)))))
+      (set! i (+ i 1)))
+    (return tok)))
+
+;; Free the 8 shared ticket slots saved in idx_in[64] and increment their slot_ep entries.
+(def kt_afs_tickets_bp_free ((tickets (slice u8 mut)) (slot_ep (slice u8 mut))
+                             (idx_in (slice u8))) -> i64
+  (if (or (slice-null? tickets) (< (len tickets) 11648) (slice-null? slot_ep) (< (len slot_ep) 448)
+          (slice-null? idx_in) (< (len idx_in) 64))
+    (return 0))
+  (let ((k i64 0))
+    (while (< k 8)
+      (let ((idx i64 (load-u64 idx_in (* k 8))))
+        (if (and (>= idx 0) (< idx 56))
+          (progn
+            (put! tickets (* idx 208) 0)
+            (put-u64! slot_ep (* idx 8) (+ (load-u64 slot_ep (* idx 8)) 1)))))
+      (set! k (+ k 1)))
+    (return 1)))
+
+;; Prepare/restore step 0..3 of afs_check_recv_dep (desc[32], dom[1256], saved[16]).
+(def kt_afs_recv_dep_prep ((step i64) (desc (slice u8 mut)) (dom (slice u8 mut))
+                           (saved (slice u8 mut)) (msg i64) (blk_gen i64)) -> i64
+  (if (or (slice-null? desc) (< (len desc) 32) (slice-null? dom) (< (len dom) 1256)
+          (slice-null? saved) (< (len saved) 16))
+    (return 0))
+  (cond
+    ((= step 0)
+     (call-leaf kauth_zero desc 0 32)
+     (put-u64! desc 0 msg) (put-u32! desc 8 40)
+     (put-u64! desc 16 blk_gen) (put-u64! desc 24 0x7ffffff))
+    ((= step 1) (put-u64! desc 16 (+ blk_gen 1000)))
+    ((= step 2)
+     (call-leaf kauth_copy saved 0 dom 1112 16)
+     (let ((k i64 0)
+           (n i64 0))
+       (while (and (< k 16) (< n 8))
+         (if (= (at dom (+ 1112 k)) 0)
+           (progn (put! dom (+ 1112 k) 1) (set! n (+ n 1))))
+         (set! k (+ k 1)))))
+    (else (call-leaf kauth_copy dom 1112 saved 0 16)))
+  (return 1))
+
+;; Return 1 iff afs_check_recv_dep results satisfy Section 2.2 backpressure and driver-gen contracts.
+(def kt_afs_recv_dep_check ((live i64) (stale i64) (pinned i64) (eighth i64)
+                            (eighth_pre i64) (free_ok i64)) -> i64
+  (if (or (!= live 0)
+          (!= (bit-and (shr stale 16) 0xffff) 24)
+          (!= (bit-and (shr stale 33) 0xf) 3)
+          (!= pinned -12) (!= eighth 0) (!= eighth_pre -12) (!= free_ok 0))
+    (return 0))
+  (return 1))
+
+;; Prepare step 0..1 of Opus L-4 attach-queue check; returns rep_msg on step 0.
+(def kt_afs_l4_attach_prep ((step i64) (tk (slice u8 mut)) (desc (slice u8 mut))
+                            (init_gen i64) (fs_gen i64) (exp_ns i64)) -> i64
+  (if (or (slice-null? tk) (< (len tk) 208) (slice-null? desc) (< (len desc) 32))
+    (return 0))
+  (let ((rep_msg i64 (call-leaf kauth_rep_env 0x0107 0 0)))
+    (if (= step 0)
+      (progn
+        (call-leaf kauth_tticket_i tk (bit-or 2 (shl 0x0107 16)) init_gen fs_gen 0 0 exp_ns)
+        (put-u64! tk 40 0xfeedface0004) (put! tk 84 1)
+        (return rep_msg)))
+    (put! tk 0 4) (put! tk 84 1)
+    (call-leaf kauth_zero desc 0 32)
+    (put-u64! desc 0 rep_msg) (put-u32! desc 8 3)
+    (put-u64! desc 16 fs_gen) (put-u64! desc 24 (load-u64 tk 40))
+    (return rep_msg)))
+
+;; Return 1 iff Opus L-4 attach-queue fold and receive-time fence checks pass.
+(def kt_afs_l4_attach_check ((grc i64) (fo (slice u8)) (fs_gen i64) (syn i64)) -> i64
+  (if (or (slice-null? fo) (< (len fo) 48))
+    (return 0))
+  (if (and (= grc 0) (= (load-u32 fo 40) 1) (= (load-u32 fo 44) 1)
+           (= (load-u64 fo 32) fs_gen) (!= syn 0)
+           (= (bit-and (shr syn 16) 0xffff) 5))
+    (return 1))
+  (return 0))
+
+;; Save/setup/restore dom provenance and frozen resv for afs_check_ipc_sinks_ceil (step 0=setup, 1=unfreeze, 2=restore).
+(def kt_afs_ipc_sinks_prep ((step i64) (ap_dom (slice u8 mut)) (disp_dom (slice u8 mut))
+                            (resv (slice u8 mut)) (saved (slice u8 mut))
+                            (disp_slot i64)) -> i64
+  (if (or (slice-null? ap_dom) (< (len ap_dom) 1256) (slice-null? disp_dom) (< (len disp_dom) 1256)
+          (slice-null? resv) (< (len resv) 184) (slice-null? saved) (< (len saved) 256))
+    (return 0))
+  (cond
+    ((= step 0)
+     (call-leaf kauth_copy saved 0 resv 0 184)
+     (call-leaf kauth_copy saved 184 ap_dom 424 12)
+     (call-leaf kauth_copy saved 196 disp_dom 424 12)
+     (put-u32! ap_dom 424 0) (put-u32! ap_dom 428 0) (put-u32! ap_dom 432 5)
+     (put-u32! disp_dom 424 0) (put-u32! disp_dom 428 0) (put-u32! disp_dom 432 31)
+     (call-leaf kauth_zero resv 0 184)
+     (put! resv 0 1) (put-u32! resv 24 0xffffffff)
+     (put-u32! resv 40 (bit-and disp_slot 0xffffffff))
+     (put-u64! resv 48 (load-u64 disp_dom 400)))
+    ((= step 1) (call-leaf kauth_copy resv 0 saved 0 184))
+    (else
+     (call-leaf kauth_copy ap_dom 424 saved 184 12)
+     (call-leaf kauth_copy disp_dom 424 saved 196 12)))
+  (return 1))
+
+;; Initialize a synthetic block-driver ticket tk[208] (state_op_lba = state | op<<8 | lba<<24).
+(def kt_afs_tdev_init ((tk (slice u8 mut)) (state_op_lba i64) (req_id_dst_id i64)
+                       (req_gen i64) (dst_gen i64) (tok i64) (slot_ep i64)
+                       (exp_ns i64)) -> i64
+  (if (or (slice-null? tk) (< (len tk) 208))
+    (return 0))
+  (call-leaf kauth_zero tk 0 208)
+  (put! tk 0 (bit-and state_op_lba 0xff))
+  (put-u16! tk 2 (bit-and (shr state_op_lba 8) 0xffff))
+  (put-u32! tk 8 (bit-and req_id_dst_id 0xffffffff))
+  (put-u32! tk 12 (bit-and (shr req_id_dst_id 32) 0xffffffff))
+  (put-u64! tk 24 req_gen)
+  (put-u64! tk 32 dst_gen)
+  (put-u64! tk 40 tok)
+  (put-u64! tk 48 slot_ep)
+  (put-u64! tk 56 exp_ns)
+  (let ((lba i64 (bit-and (shr state_op_lba 24) 0xffffffff)))
+    (if (!= lba 0) (put-u32! tk 100 lba)))
+  (return 1))

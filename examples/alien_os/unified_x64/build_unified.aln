@@ -732,6 +732,13 @@
         "capstone-ufiles-rpc-s.o" "capstone-ufiles-rpc-s.a64.o"
         "capstone-ufiles-v21-s.o" "capstone-ufiles-v21-s.a64.o"
         "capstone-kafs-s.o" "capstone-kafs-s.a64.o"
+        "capstone-kt-w1-s.o" "capstone-kt-w1-s.a64.o"
+        "capstone-kt-w2-s.o" "capstone-kt-w2-s.a64.o"
+        "capstone-kt-w3-s.o" "capstone-kt-w3-s.a64.o"
+        "capstone-kt-w3b-s.o" "capstone-kt-w3b-s.a64.o"
+        "capstone-kt-afs-ops-s.o" "capstone-kt-afs-ops-s.a64.o"
+        "capstone-kt-afs-v21-s.o" "capstone-kt-afs-v21-s.a64.o"
+        "capstone-kt-afs-auth-s.o" "capstone-kt-afs-auth-s.a64.o"
         "x64_fspol.o" "x64_kvm_shims.o" "x64_kcore_shims.o" "x64_kcap_shims.o"
         "x64_kcap2.o" "x64_kcap_test2.o" "x64_kcap3.o" "x64_kcap_test3.o"
         "x64_kks_shims.o" "x64_kks_test_shims.o" "x64_kks_v21_test.o"
@@ -1597,7 +1604,10 @@
          (ktest/emit-kks-v21-test-obj (cat work "/x64_kks_v21_test.o"))
          (build-unit-with-leaves work cc ld "kcapstone" "k_kcapstone_c_test.o"
                                  (list "x64_kcap_test_shims.o" "x64_kcap_test2.o" "x64_kcap_test3.o"
-                                       "capstone-kcap-test-leaves.o")
+                                       "capstone-kcap-test-leaves.o" "capstone-kt-w1-s.o" "capstone-kt-w2-s.o"
+                                       "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o"
+                                       "capstone-kt-afs-ops-s.o" "capstone-kt-afs-v21-s.o"
+                                       "capstone-kt-afs-auth-s.o")
                                  "k_kcapstone_test.o" (list "-DCAPSTONE_W1_TESTS"))
          (build-unit-with-leaves work cc ld "knetbroker" "k_knetbroker_c_test.o"
                                  (list "x64_knb_test_shims.o" "x64_knb_fsm_test.o"
@@ -2030,7 +2040,10 @@
          (link-reloc work ld (list "x64_ktpm.o" "capstone-tpm-leaves.o") "k_ktpm_pq.o")
          (build-unit-with-leaves work cc ld "kcapstone" "k_kcapstone_c_pq_test.o"
                                  (list "x64_kcap_test_shims.o" "x64_kcap_test2.o" "x64_kcap_test3.o"
-                                       "capstone-kcap-test-leaves.o")
+                                       "capstone-kcap-test-leaves.o" "capstone-kt-w1-s.o" "capstone-kt-w2-s.o"
+                                       "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o"
+                                       "capstone-kt-afs-ops-s.o" "capstone-kt-afs-v21-s.o"
+                                       "capstone-kt-afs-auth-s.o")
                                  "k_kcapstone_pq_test.o" (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
          (link-reloc work ld (list "x64_ktpm_pq_test.o" "capstone-tpm-leaves.o" "capstone-tpm-test-leaves.o")
                      "k_ktpm_pq_test.o")
@@ -2199,13 +2212,20 @@
                  120)
          (check-zero-simd-target x64-o "" scope t req-simd))))
 
-;; Build and dual-arch MIR-verify all standalone Typed Alien-S modules linked into cap_files.elf and k_kdomain.o.
+;; Build and dual-arch MIR-verify all standalone Typed Alien-S modules linked into cap_files.elf, k_kdomain.o, and test kernels.
 (def- build-typed-s-mods ((work str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
   (and (build-typed-s-one work "capstone_ufiles_store_s.aln" "capstone-ufiles-store-s" "ufiles.store.s" req-simd)
        (build-typed-s-one work "capstone_ufiles_mount_s.aln" "capstone-ufiles-mount-s" "ufiles.mount.s" req-simd)
        (build-typed-s-one work "capstone_ufiles_rpc_s.aln" "capstone-ufiles-rpc-s" "ufiles.rpc.s" req-simd)
        (build-typed-s-one work "capstone_ufiles_v21_s.aln" "capstone-ufiles-v21-s" "ufiles.v21.s" req-simd)
-       (build-typed-s-one work "capstone_kafs_s.aln" "capstone-kafs-s" "kafs.s" req-simd)))
+       (build-typed-s-one work "capstone_kafs_s.aln" "capstone-kafs-s" "kafs.s" req-simd)
+       (build-typed-s-one work "capstone_kt_w1_s.aln" "capstone-kt-w1-s" "kt.w1.s" req-simd)
+       (build-typed-s-one work "capstone_kt_w2_s.aln" "capstone-kt-w2-s" "kt.w2.s" req-simd)
+       (build-typed-s-one work "capstone_kt_w3_s.aln" "capstone-kt-w3-s" "kt.w3.s" req-simd)
+       (build-typed-s-one work "capstone_kt_w3b_s.aln" "capstone-kt-w3b-s" "kt.w3b.s" req-simd)
+       (build-typed-s-one work "capstone_kt_afs_ops_s.aln" "capstone-kt-afs-ops-s" "kt.afs.ops.s" req-simd)
+       (build-typed-s-one work "capstone_kt_afs_v21_s.aln" "capstone-kt-afs-v21-s" "kt.afs.v21.s" req-simd)
+       (build-typed-s-one work "capstone_kt_afs_auth_s.aln" "capstone-kt-afs-auth-s" "kt.afs.auth.s" req-simd)))
 
 ;; Clears every stale output first (including stale or unverified pq_leaf/), skips (exit 77) only on a missing
 ;; prerequisite, and cleans partial outputs (including pq_leaf/) again when any build, emission or gate fails.
