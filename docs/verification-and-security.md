@@ -505,7 +505,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **384** Lean 4 proof files prove **14,452 public / 20,440 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **384** Lean 4 proof files prove **14,452 public / 20,443 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 127 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
@@ -566,7 +566,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/web/`](../bench/verify/web/) ([`AlienWebSafety.lean`](../bench/verify/web/AlienWebSafety.lean), [`AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean), `AlienWebWave7Safety.lean`, `AlienWebWave75Safety.lean`, `AlienWebWave8Safety.lean`)
   - **Files:** 5
   - **Public Theorems:** 925
-  - **Total Theorems:** 1,167
+  - **Total Theorems:** 1,170
   - **Make Target / Notes:** `make verify-web-core`, `make verify-wave6`, `make verify-wave7`, `make verify-wave75`, `make verify-wave8` (via `verify-domains`)
 - **Alien-ML:**
   - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `PureAlnGpuProofs`, `PureAlnGpuSm90aProofs`)
@@ -1133,7 +1133,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **384**
   - **Public Theorems:** **14,452**
-  - **Total Theorems:** **20,440**
+  - **Total Theorems:** **20,443**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
@@ -1141,7 +1141,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - [`AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean) covers BREACH-aware compression, conditional responses, GCRA rate limits, bounded S3-FIFO cache eviction (by induction over get, put, and namespace purge, including busy-put states), canonical cache keys, and OpenAPI secret exclusion.
   - `make verify-wave7` checks the pinned model prefix, required theorem names, generated vectors, and `#print axioms` on every public theorem (logical models, not runtime allocation/mailboxes).
 - **Range requests & `103 Early Hints` (`make verify-wave75`):** [`AlienWebWave75Safety.lean`](../bench/verify/web/AlienWebWave75Safety.lean) proves RFC 9110 `HEAD` framing across H1/H2/H3, single byte-range / `If-Range` / bounded pread slicing across LocalFs/Memory/S3, and RFC 8297 `103 Early Hints` injection freedom and protocol suppression (**49 public / 50 total theorems**).
-- **LivePatch, auth replay, admin disclosure, redirects & Brotli (`make verify-wave8`):** [`AlienWebWave8Safety.lean`](../bench/verify/web/AlienWebWave8Safety.lean) proves five Init-only Lean 4.36.0 safety models (`W8-M1 LivePatchSafety`, `W8-M2 AuthReplaySafety`, `W8-M3 AdminDisclosureSafety`, `W8-M4 ClientRedirectSafety`, `W8-M5 BrotliStreamSafety`) totaling **294 public / 379 total theorems** (193 headline obligations, 57 joint non-vacuity witnesses, and 44 kernel-checked vectors from [`tests/web/w8_vectors.sexp`](../tests/web/w8_vectors.sexp)).
+- **LivePatch, auth replay, admin disclosure, redirects & Brotli (`make verify-wave8`):** [`AlienWebWave8Safety.lean`](../bench/verify/web/AlienWebWave8Safety.lean) proves five Init-only Lean 4.36.0 safety models (`W8-M1 LivePatchSafety`, `W8-M2 AuthReplaySafety`, `W8-M3 AdminDisclosureSafety`, `W8-M4 ClientRedirectSafety`, `W8-M5 BrotliStreamSafety`) totaling **294 public / 380 total theorems** (193 headline obligations, 57 joint non-vacuity witnesses, and 44 kernel-checked vectors from [`tests/web/w8_vectors.sexp`](../tests/web/w8_vectors.sexp)).
   - `make verify-wave8` enforces canonical path/marker line, Init-only imports, explicit `#print axioms` on every public theorem, witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; rejection paths are tested by [`tests/web/w8_verify_neg_test.aln`](../tests/web/w8_verify_neg_test.aln).
 
 **Library-local Lean 4 proofs:**
