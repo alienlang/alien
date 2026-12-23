@@ -527,7 +527,7 @@
   (def os-plan-re-revokes ((caps (map str any)) (revoked-keys (vec any)) (dom-filter str)) -> (map str any)
     (let* ((rev-set (vec-to-set revoked-keys 0 (map)))
            (ids (find-re-revokes-lp (map-keys caps) caps rev-set dom-filter nil)))
-      (put (put (map) "ok" (j/json-true))
+      (sk/ok1
            "slotIds" (if (null ids) (vec) (list-to-vec ids 0 (vec-make (len ids) nil))))))
 
   ;; Index valid unflagged live capabilities by "owner:obj" -> list of per-slot rights ints in O(C).
@@ -573,7 +573,7 @@
   (def os-plan-restore-defaults ((dcaps (vec any)) (live-caps (map str any))) -> (map str any)
     (let* ((live-r (index-live-rights (map-keys live-caps) live-caps (map)))
            (items (plan-restore-lp dcaps 0 live-r nil)))
-      (put (put (map) "ok" (j/json-true))
+      (sk/ok1
            "toMint" (if (null items) (vec) (list-any-to-vec items 0 (vec-make (len items) nil))))))
 
   ;; Format 4-line Use-After-Move linear IPC proof report and verify ERR_MOVED trap invariant.
@@ -598,7 +598,7 @@
   ;; Format kernel shell action execution result into canonical {ok, output} response.
   (def os-format-shell-result ((cmd str) (a1 str) (res-ok bool) (res-val any) (res-err str)) -> (map str any)
     (if (not res-ok)
-      (put (put (map) "ok" (j/json-false)) "output" (if (fx> (len res-err) 0) res-err (cat "ERR_" cmd)))
+      (put (sk/fail-map) "output" (if (fx> (len res-err) 0) res-err (cat "ERR_" cmd)))
       (let ((out (cond
                    ((equal cmd "ls") (if (vecp res-val) (join-2sp-lp res-val 0 (strbuf-new 64)) ""))
                    ((equal cmd "cat") (if (stringp res-val) (str res-val) ""))
