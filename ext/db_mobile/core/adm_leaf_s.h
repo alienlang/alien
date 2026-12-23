@@ -1,6 +1,6 @@
 /*
  * Private internal prototypes for Typed Alien-S zero-GC native leaves
- * (`lib/db_mobile/adm_{core,store}_leaf_s.aln` and `ext/db_mobile/core/adm_store_posix_leaf_s.aln`,
+ * (`lib/db_mobile/adm_{core,store}_leaf_s.aln` and `ext/db_mobile/core/adm_{store_posix_leaf,core}_s.aln`,
  * compiled via `--alien-s --hidden --out-obj`).
  * NOT exposed in public iOS/SwiftPM module headers (`adm_types.h`/`adm_store.h`/`adm_core.h`).
  * Verified 1:1 against `--emit-header` under strict C11 in `tests/db_mobile/c_core_test.aln`.
@@ -138,6 +138,9 @@ int64_t adm_s_store_policy(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_ckpt_meta_plan(const uint8_t *man, const uint8_t *seg, const uint8_t *reg, const int64_t *vals, int64_t *out);
 int64_t adm_s_core_lifecycle_plan(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_seal_lookup_seg_meta(const uint8_t *segs_base, int64_t segs_len, const uint32_t *ht, const uint8_t *name_base, int64_t name_len, int64_t *io);
+/* ext/db_mobile/core/adm_core_s.aln */
+int64_t adm_s_adrs_walk(int64_t *ws, int64_t rc, int64_t *rq);
+int64_t adm_s_hc_adrs_io(int64_t dir, int64_t m, uint8_t *io_base, int64_t io_len, const int64_t *ab, int64_t *v);
 
 #ifdef __cplusplus
 }

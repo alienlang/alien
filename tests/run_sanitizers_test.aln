@@ -182,6 +182,14 @@
              "--out-obj" (sh/path-join wd "adm_store_posix_leaf_s.o"))
        nil nil 300))
 
+;; Compile job for the Typed Alien-S db_mobile ext adm_core_s.o walker leaves (shared across sanitizer tiers).
+(def- dbm-core-s-spec ((wd str)) -> any !exec
+  (vec "db_mobile adm_core_s.o build"
+       (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir"
+             "--file" "ext/db_mobile/core/adm_core_s.aln"
+             "--out-obj" (sh/path-join wd "adm_core_s.o"))
+       nil nil 300))
+
 ;; Compile job for one freestanding Typed Alien-S ml_mobile leaf object (shared across sanitizer tiers).
 (def- mlm-fs-leaf-spec ((wd str) (label str) (src str) (qdef str) (out-name str)) -> any !exec
   (vec label
@@ -295,7 +303,8 @@
         (sh/path-join wd "host_codec_native.o")
         (sh/path-join wd "adm_core_leaf_s.o")
         (sh/path-join wd "adm_store_leaf_s.o")
-        (sh/path-join wd "adm_store_posix_leaf_s.o")))
+        (sh/path-join wd "adm_store_posix_leaf_s.o")
+        (sh/path-join wd "adm_core_s.o")))
 
 ;; Write the container, plan, runtime, tokenizer, speech and vision fixtures into
 ;; wd/mlm-{format,plan,runtime,tok,speech,vision};
@@ -950,6 +959,7 @@
                                (cons (dbm-leaf-s-spec wd)
                                (cons (dbm-sleaf-s-spec wd)
                                (cons (dbm-pleaf-s-spec wd)
+                               (cons (dbm-core-s-spec wd)
                                (cons (dbm-conf-spec wd)
                                (cons (mlm-fs-leaf-spec wd "ml_mobile open_native_fits.o build"
                                                        "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src"
@@ -973,7 +983,7 @@
                                (cons (touch-str-pool-emit-spec wd)
                                (cons (touch-str-pool-aln-spec wd)
                                (touch-aln-specs wd (touch-harnesses)
-                                     (tier-jobs wd tiers 'compile nil))))))))))))))))))))))))))))
+                                     (tier-jobs wd tiers 'compile nil)))))))))))))))))))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))

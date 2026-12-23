@@ -330,6 +330,7 @@
          (hc-o (sh/path-join wd "hc.o"))
          (cl-o (sh/path-join wd "cleaf.o"))
          (sl-o (sh/path-join wd "sleaf.o"))
+         (cs-o (sh/path-join wd "core_s.o"))
          (sp-o (sh/path-join wd "sp.o"))
          (pl-o (sh/path-join wd "adm_store_posix_leaf_s.o"))
          (co-o (sh/path-join wd "core.o"))
@@ -357,16 +358,20 @@
                 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
                                    "--file" (sh/path-join core-dir "adm_store_posix_leaf_s.aln")
                                    "--out-obj" pl-o) "") r4))
-         (r5 (if (fx= (at r4b 0) 0)
-               (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-o)) "") r4b))
+         (r4c (if (fx= (at r4b 0) 0)
+                (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
+                                   "--file" (sh/path-join core-dir "adm_core_s.aln")
+                                   "--out-obj" cs-o) "") r4b))
+         (r5 (if (fx= (at r4c 0) 0)
+               (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-o)) "") r4c))
          (r6 (if (fx= (at r5 0) 0)
                (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_core.c") "-o" co-o)) "") r5))
          (r7 (if (fx= (at r6 0) 0)
                (sh/exec-cmd (append cf (list "-c" (sh/path-join root "ext/db_mobile/android/adm_jni.c") "-o" jn-o)) "") r6))
          ;; Link WITHOUT --version-script to prove header visibility("hidden") + --hidden objects hide all adm_jni_s_*!
          (r8 (if (fx= (at r7 0) 0)
-               (sh/exec-cmd (list cc "-shared" "-fPIC" "-o" so eng-o hc-o cl-o sl-o pl-o jleaf-o shleaf-o sp-o co-o jn-o
-                                 "-lm" "-pthread") "")
+               (sh/exec-cmd (list cc "-shared" "-fPIC" "-o" so eng-o hc-o cl-o sl-o pl-o cs-o jleaf-o shleaf-o sp-o co-o
+                                  jn-o "-lm" "-pthread") "")
                r7)))
     (if (not (fx= (at r8 0) 0))
       (progn (print-err (cat "[FAIL] real libaliendb_mobile.so build:\n" (at r8 1) (at r8 2))) -1)

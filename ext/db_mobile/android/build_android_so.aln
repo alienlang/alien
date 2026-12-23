@@ -156,6 +156,7 @@
          (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
          (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
          (pleaf-aln (sh/path-join core-dir "adm_store_posix_leaf_s.aln"))
+         (cs-aln (sh/path-join core-dir "adm_core_s.aln"))
          (jleaf-aln (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln"))
          (shleaf-aln (sh/path-join android-dir "adm_jni_shell_leaf_s.aln"))
          (seal-aln (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
@@ -164,6 +165,7 @@
          (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
          (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
          (pleaf-obj (sh/path-join wd "adm_store_posix_leaf_s.o"))
+         (cs-obj (sh/path-join wd "adm_core_s.o"))
          (jleaf-obj (sh/path-join wd "adm_jni_leaf_s.o"))
          (shleaf-obj (sh/path-join wd "adm_jni_shell_leaf_s.o"))
          (seal-obj (sh/path-join wd "adm_seal.o"))
@@ -195,11 +197,16 @@
                    (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
                          "-O2" "--verify-ir" "--file" pleaf-aln "--out-obj" pleaf-obj))
                  r2c))
-         (r2d (if (fx= r2c2 0)
+         (r2c3 (if (fx= r2c2 0)
+                 (run-step "compile adm_core_s"
+                   (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
+                         "-O2" "--verify-ir" "--file" cs-aln "--out-obj" cs-obj))
+                 r2c2))
+         (r2d (if (fx= r2c3 0)
                 (run-step "compile adm_jni_leaf_s"
                   (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
                         "-O2" "--verify-ir" "--file" jleaf-aln "--out-obj" jleaf-obj))
-                r2c2))
+                r2c3))
          (r2e (if (fx= r2d 0)
                 (run-step "compile adm_jni_shell_leaf_s"
                   (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
@@ -230,7 +237,7 @@
                r5)))
     (if (not (fx= r6 0))
       r6
-      (let ((objs (append (list eng-obj hc-obj leaf-obj sleaf-obj pleaf-obj jleaf-obj shleaf-obj)
+      (let ((objs (append (list eng-obj hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj jleaf-obj shleaf-obj)
                           (append (if with-seal (list seal-obj) nil)
                                   (list sp-obj core-obj jni-obj)))))
         (link-android-so wd ndk-clang profile api with-seal out-so objs)))))
@@ -286,6 +293,7 @@
                       (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
                       (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
                       (pleaf-aln (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln"))
+                      (cs-aln (sh/path-join root "ext/db_mobile/core/adm_core_s.aln"))
                       (jleaf-aln (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln"))
                       (shleaf-aln (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln")))
                   (cond
@@ -317,6 +325,9 @@
                      1)
                     ((not (sh/file-p pleaf-aln))
                      (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S POSIX leaf module " pleaf-aln))
+                     1)
+                    ((not (sh/file-p cs-aln))
+                     (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S core walker module " cs-aln))
                      1)
                     ((not (sh/file-p jleaf-aln))
                      (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S JNI leaf module " jleaf-aln))
