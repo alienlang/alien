@@ -1,0 +1,195 @@
+#!/usr/bin/env alien-run
+;;; Run from the repository root with build/alien-run --lib-dir lib.
+;;; Tests real AArch64 instructions in Linux-user QEMU, not EL1, UART, or networking.
+;;; Pass --require-live-a64 to fail rather than skip when qemu-aarch64 is missing.
+
+(import crypto :as crypto)
+(import sh :as sh)
+(import str :as s)
+
+;; Directory of the shared AlienOS linker and AArch64 fixture components.
+(def- fixture-dir () -> str "bench/alien_os/uk_web/")
+
+;; Abort at the first failed requirement instead of running downstream gates on stale output.
+(def- require ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "AArch64 AlienWeb: " what))))
+
+;; Run one build or audit command, preserving diagnostics and returning stdout.
+(def- command ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") " failed: " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; Check ELF identity and header fields common to executable and relocatable files.
+(def- elf-head ((raw str) (kind i64)) -> bool
+  (and (fx>= (len raw) 64) (fx= (bytes-u32-at raw 0) 1179403647)
+       (fx= (bytes-u32-at raw 4) 65794) (fx= (bytes-u16-at raw 16) kind)
+       (fx= (bytes-u16-at raw 18) 183)))
+
+;; Read a small nonnegative ELF64 field, rejecting high bits before any indexing.
+(def- small-u64 ((raw str) (at-off i64)) -> i64
+  (require (fx= (bytes-u32-at raw (fx+ at-off 4)) 0) "ELF field exceeds 32 bits")
+  (bytes-u32-at raw at-off))
+
+;; Audit every aligned A64 instruction word. Only the linked Linux shim may have its two exact SVC #0 words.
+(def- clean-text ((raw str) (off i64) (end i64) (shim i64)) -> bool
+  (if (fx= off end)
+    t
+    (let* ((word (bytes-u32-at raw off))
+           (svc (fx= (fxand word 4292870175) 3556769793))
+           (tp (fxand word 4294967264)))
+      (and (not (or (fx= tp 3577466944) (fx= tp 3575369792)))
+           (if (and (fx>= shim 0) (or (fx= off (fx+ shim 64)) (fx= off (fx+ shim 96))))
+             (fx= word 3556769793)
+             (not svc))
+           (clean-text raw (fx+ off 4) end shim)))))
+
+;; Check a nonempty, aligned, file-backed code span before decoding it.
+(def- check-span ((raw str) (off i64) (size i64) (shim i64)) -> bool
+  (and (fx> size 0) (fx= (fxand (fxor off size) 3) 0)
+       (fx<= (fx+ off size) (len raw)) (clean-text raw off (fx+ off size) shim)))
+
+;; Visit every SHF_EXECINSTR section of an ET_REL from the compiler.
+(def- audit-sections ((raw str) (h i64) (left i64) (seen bool)) -> bool
+  (cond
+    ((fx= left 0) seen)
+    ((fx= (fxand (bytes-u32-at raw (fx+ h 8)) 4) 0)
+     (audit-sections raw (fx+ h 64) (fx- left 1) seen))
+    (t
+     (and (fx= (bytes-u32-at raw (fx+ h 4)) 1)
+          (check-span raw (small-u64 raw (fx+ h 24)) (small-u64 raw (fx+ h 32)) -1)
+          (audit-sections raw (fx+ h 64) (fx- left 1) t)))))
+
+;; The HTTP and Typed Alien-S PAL objects must each have 0 SVC and 0 TPIDR_EL0 instructions.
+(def- audit-object ((path str)) -> bool !fs-ro
+  (let ((raw (read-file path)))
+    (require (elf-head raw 1) "expected little-endian AArch64 ET_REL")
+    (let ((h (small-u64 raw 40)) (n (bytes-u16-at raw 60)))
+      (and (fx= (bytes-u16-at raw 58) 64) (fx> n 0) (fx>= h 64)
+           (fx<= (fx+ h (fx* n 64)) (len raw)) (audit-sections raw h n nil)))))
+
+;; Check each static link segment against the expected flags and validate its file extent.
+(def- load-segment ((raw str) (h i64) (flags i64)) -> bool
+  (and (fx= (bytes-u32-at raw h) 1) (fx= (bytes-u32-at raw (fx+ h 4)) flags)
+       (fx<= (fx+ (small-u64 raw (fx+ h 8)) (small-u64 raw (fx+ h 32))) (len raw))
+       (fx<= (small-u64 raw (fx+ h 32)) (small-u64 raw (fx+ h 40)))))
+
+;; Verify all executable PT_LOAD bytes and the exact two-syscall Linux launcher exception.
+(def- audit-executable ((raw str)) -> bool
+  (and (elf-head raw 2) (fx= (bytes-u16-at raw 54) 56) (fx= (bytes-u16-at raw 56) 3)
+       (let ((h (small-u64 raw 32)))
+         (and (fx>= h 64) (fx<= (fx+ h 168) (len raw))
+              (load-segment raw h 5) (load-segment raw (fx+ h 56) 4) (load-segment raw (fx+ h 112) 6)
+              (fx= (small-u64 raw 24) (small-u64 raw (fx+ h 16)))
+              (let ((off (small-u64 raw (fx+ h 8))) (sz (small-u64 raw (fx+ h 32))))
+                (and (fx>= sz 104) (check-span raw off sz off)))))))
+
+;; Reject compiler imports outside the 13-function PAL ABI, including libc and pthread.
+(def- pal-imports-only ((lines (list str)) (symbols (list str))) -> bool
+  (if (null lines)
+    t
+    (let ((words (s/split-ws (car lines))))
+      (and (or (null words) (and (fx= (len words) 2) (equal (car words) "U") (member (nth 1 words) symbols)))
+           (pal-imports-only (cdr lines) symbols)))))
+
+;; The only allowed compiler-side imports on an AlienOS target.
+(def- pal-symbols () -> (list str)
+  (list "alienos_pal_mmap" "alienos_pal_munmap" "alienos_pal_mprotect" "alienos_pal_clock_ns"
+    "alienos_pal_realtime_ns" "alienos_pal_getrandom" "alienos_pal_write" "alienos_pal_exit"
+    "alienos_pal_yield" "alienos_pal_tid" "alienos_pal_stack_limit" "alienos_pal_tc_get" "alienos_pal_tc_set"))
+
+;; Compare the complete on-wire response to a fixed x86-64 oracle, including headers and CRLF framing.
+(def- check-reply ((wire str) (off i64) (n i64) (name str) (expected str)) -> bool !io
+  (let* ((reply (sub wire off (fx+ off n)))
+         (hash (crypto/sha256-hex reply)))
+    (require (and (string-eq-at reply 0 "HTTP/1.1 200 OK\r\n") (equal hash expected))
+      (cat name " unexpectedly has SHA-256 " hash))
+    (print (cat "[PASS] " name " HTTP/1.1 200 OK, " (str n) " bytes, SHA-256 " hash))
+    t))
+
+;; Give Alien errors a nonzero result at the C-ABI boundary, whose default is success (zero).
+(def- build-alienos-export ((src str) (payload str) (obj str)) -> bool (!fs !exec)
+  (write-file src (cat payload "\n(export-c \"uk_a64_run\" uk-a64-http-run ((ctx i64)) -> i64 :on-error 1)\n"))
+  (command (list "build/alien" "--lib-dir" "lib" "--target" "aarch64-alienos" "--lib" "--gc-size" "65536"
+             "-O2" "--strict-types" "--verify-ir" "--file" src "--out-obj" obj))
+  t)
+
+;; Link with the existing pure-Alien linker; only the launcher is Linux-specific.
+(def- link-elf ((shim str) (pal str) (app str) (elf str)) -> str !exec
+  (command (list "build/alien-run" "--lib-dir" "lib" (cat (fixture-dir) "uk_elf_link.aln")
+             "--entry" "_start" "--out" elf shim pal app)))
+
+;; An uncaught Alien error must become a failing process exit, not the default export-c success.
+(def- check-error-exit ((work str) (qemu str) (shim str) (pal str)) -> bool (!fs !exec !io)
+  (let ((obj (cat work "/error.o")) (elf (cat work "/error.elf")))
+    (build-alienos-export (cat work "/error.aln")
+      "(def uk-a64-http-run ((ctx i64)) -> i64 !try (error \"deliberate AlienWeb fixture error\"))" obj)
+    (link-elf shim pal obj elf)
+    (let ((r (sh/exec-cmd (list "timeout" "60" qemu elf) "")))
+      (require (and (fx= (at r 0) 1) (equal (at r 1) "") (equal (at r 2) ""))
+        (cat "uncaught Alien error did not become process exit 1, rc=" (str (at r 0)) ": " (at r 2)))
+      (print "[PASS] uncaught Alien error becomes process exit 1")
+      t)))
+
+;; Build the same ordinary code for the native byte oracle and the AlienOS export.
+(def- build-http ((work str) (payload str) (native str) (obj str)) -> bool (!fs !exec)
+  (let ((src (cat work "/http.aln")))
+    (write-file (cat work "/bench_web_handlers.aln") (read-file "bench/web/bench_web_handlers.aln"))
+    (write-file src (cat payload "\n(def xa-cli-main () -> i64 (!io !ffi !try) (uk-a64-http-run 0))\n"))
+    (command (list "build/alien" "--lib-dir" "lib" "--target" "x86-64-linux" "-O2" "--strict-types" "--file" src "--bin" native))
+    (build-alienos-export src payload obj)))
+
+;; Fail-closed regression for the disassembler-independent opcode masks and wrapper allowlist.
+(def- check-audit-oracle () -> bool
+  (and (check-span (bytes-u32 3573751839) 0 4 -1)
+       (not (check-span (bytes-u32 3558866913) 0 4 -1)) ;; svc #65535
+       (not (check-span (bytes-u32 3577466945) 0 4 -1)) ;; mrs x1, tpidr_el0
+       (not (check-span (bytes-u32 3575369807) 0 4 -1)) ;; msr tpidr_el0, x15
+       (not (check-span (bytes-u32 3573751839) 0 3 -1))))
+
+;; Build and link with the existing pure-Alien linker, then execute the closed AArch64 ELF.
+(def- run-test ((work str) (qemu str) (nm str)) -> i64 (!io !fs !exec)
+  (let* ((native (cat work "/native.elf")) (app (cat work "/http.o")) (pal (cat work "/pal.o"))
+         (shim (cat work "/linux-entry.o")) (elf (cat work "/http.elf")))
+    (require (check-audit-oracle) "opcode audit self-test failed")
+    (build-http work (read-file (cat (fixture-dir) "uk_a64_http.aln")) native app)
+    (command (list "build/alien" "--target" "aarch64-none" "-O2" "--verify-ir"
+               "--file" (cat (fixture-dir) "uk_a64_pal.aln") "--out-obj" pal))
+    (command (list "build/alien-run" "--lib-dir" "lib" (cat (fixture-dir) "uk_a64_linux_entry.aln") shim))
+    (require (and (audit-object app) (audit-object pal)) "forbidden SVC or TPIDR_EL0 in the app or PAL object")
+    (require (pal-imports-only (s/split-lines (command (list nm "-u" app))) (pal-symbols)) "unexpected AlienOS object import")
+    (require (equal (s/trim (command (list nm "-u" pal))) "") "unexpected PAL object import")
+    (link-elf shim pal app elf)
+    (let ((raw (read-file elf)))
+      (require (audit-executable raw) "invalid linked AArch64 ELF, unexpected SVC, or TPIDR_EL0")
+      (require (equal (s/trim (command (list nm "-u" elf))) "") "linked ELF has unresolved imports")
+      (print (cat "[PASS] static AArch64 ELF: " (str (len raw)) " bytes; 0 SVC in HTTP+PAL, 2 in Linux launcher; 0 TPIDR_EL0 or unresolved symbols")))
+    (let* ((ref (command (list native)))
+           (live (sh/exec-cmd (list "timeout" "60" qemu elf) ""))
+           (wire (at live 1))
+           (evidence (s/trim (at live 2))))
+      (require (fx= (at live 0) 0) (cat "QEMU failed, rc=" (str (at live 0)) ": " evidence))
+      (require (and (fx= (len wire) 14448) (equal wire ref)) "wire bytes differ from native x86-64 AlienWeb")
+      (require (s/starts-with evidence "GC stress: nursery=65536 ") "missing live GC evidence")
+      (check-reply wire 0 209 "W1" "15f625b9e9e81374f6a3c75af876ea48c1d79f6a2ad765d81cf5c7cb2bc309d6")
+      (check-reply wire 209 169 "W8a" "dc7e0d59b4b03c8b13214311a44b2cf8d49ab82893d6df641812103325b84831")
+      (check-reply wire 378 14070 "W4" "3ba3789305c467455148803380b7741e81c195237ff54037f635a0f7f2fd5132")
+      (print (cat "[PASS] " evidence))
+      (check-error-exit work qemu shim pal)
+      (print "[PASS] Live qemu-aarch64 Linux-user execution; EL1 and UART not tested")
+      0)))
+
+;; Discover the emulator without silently substituting system emulation.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (qemu (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static")))
+         (nm (sh/which "nm"))
+         (timeout-bin (sh/which "timeout"))
+         (host (s/trim (command (list "uname" "-m")))))
+    (cond
+      ((and (not (null args)) (not (equal args (list "--require-live-a64"))))
+       (print-err "Usage: run_os_a64_alienweb_test.aln [--require-live-a64]") 1)
+      ((or (null qemu) (null nm) (null timeout-bin) (not (equal host "x86_64")))
+       (let ((msg "AArch64 AlienWeb live parity requires qemu-aarch64, nm, timeout, and an x86-64 native oracle"))
+         (if (null args) (progn (print (cat "[SKIP] " msg)) 0) (progn (print-err msg) 1))))
+      (t (sh/with-temp-dir "uk-a64-alienweb" (lambda ((wd str)) (run-test wd qemu nm)))))))

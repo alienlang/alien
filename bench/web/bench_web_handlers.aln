@@ -29,17 +29,19 @@
   (def- push-zeros ((k i64) (sb !strbuf)) -> !strbuf
     (if (fx<= k 0) sb (push-zeros (fx- k 1) (strbuf-push-byte! sb 0))))
 
-  ;; Append KV records i..n-1 ("val-<i>-tier<i&7>") as length-prefixed, zero-padded fixed-width slots.
-  (def- build-kv-loop ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  ;; Append KV records i..n-1 ("val-<i>-tier<i&7>") as length-prefixed fixed-width slots, each zero-padded with one
+  ;; bulk copy from z (kv-rec - 1 zero bytes).
+  (def- build-kv-loop ((i i64) (n i64) (z str) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       sb
       (let* ((v (cat "val-" (str i) "-tier" (str (fxand i 7))))
              ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb (len v)) v)))
-        (build-kv-loop (fx+ i 1) n (push-zeros (fx- (fx- (kv-rec) 1) (len v)) sb1)))))
+        (build-kv-loop (fx+ i 1) n z (strbuf-push-slice! sb1 z 0 (fx- (fx- (kv-rec) 1) (len v)))))))
 
   ;; Build the n-entry 32-byte-stride flat immutable KV table purely with zero actor or I/O dependencies.
   (def build-kv-table-pure ((n i64)) -> str
-    (strbuf-to-str (build-kv-loop 0 n (strbuf-new (fx* n (kv-rec))))))
+    (let ((z (strbuf-to-str (push-zeros (fx- (kv-rec) 1) (strbuf-new (kv-rec))))))
+      (strbuf-to-str (build-kv-loop 0 n z (strbuf-new (fx* n (kv-rec)))))))
 
   ;; Response header lists built once at startup so each connection validates and serializes them only once.
   (def w1-sec-hdrs () -> (list (pair str str))
@@ -110,16 +112,12 @@
         (wt/RespBytes (cat "{\"id\":" id-canon ",\"slug\":\"" slug "\",\"fmt\":\"" fmt "\",\"ok\":true}"))
         nil)))
 
-  ;; W4: auto-escaped 100-row table page for the :page capture.
+  ;; W4: auto-escaped 100-row SafeHtml table page for the :page capture (zero closures, zero raw-HTML bypass).
   (def w4-page-resp ((hh (list (pair str str))) (ps (vec (pair str str)))) -> wt/WebResp
     (let* ((pg0 (wt/parse-nonneg-i64-strict (cdr (at ps 0))))
            (pg (if (null pg0) 0 pg0))
-           (base (fx* pg 100))
-           (doc (wh/html-render-table-page-safe (cat "Page " (str pg)) base 100
-                  (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
-                  (lambda ((uid i64)) -> str
-                    (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
-                  "profile")))
+           (doc (wh/html-render-id-table-safe "Page " pg (fx* pg 100) 100
+                  "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")))
       (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)))
 
   ;; W8a: JSON lookup of the :id capture in the flat KV table (canonical decimal integer key).
