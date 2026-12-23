@@ -10,15 +10,11 @@
 (import wav :as wav)
 (import flac :as flac)
 (import audio_rt.manifest :as mf)
+(import audio_rt_host_helpers :only (repo-root))
 
 ;; Fail loudly when `ok` is false.
 (def- assert-true ((ok bool) (msg str)) -> i64
   (if ok 0 (error (cat "[FAIL] studio_test: " msg))))
-
-;; Resolve Alien repository root.
-(def- repo-root () -> str (!fs-ro !exec)
-  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
 
 ;; Run an executable Alien script inside `root` via `build/alien-run --lib-dir lib`.
 (def- run-script ((root str) (script-rel str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)

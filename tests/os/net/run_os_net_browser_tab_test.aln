@@ -20,6 +20,7 @@
 ;;;      CloseRetireReceipt lifecycle on live os_net_core_v2 / os_net_mock.
 ;;;   6. T3-Wasm browser-live V2 TabFetchTicket fail-closed ERR_NOSYS and ipc_send_move_gen race tests.
 
+(import net_test_helpers :only (ck section sum-at))
 (import result :as res)
 (import os_sys :as y)
 (import os_access :as oacc)
@@ -43,29 +44,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 1. Test Harness & Fixture Helpers
 ;; ---------------------------------------------------------------------------
-
-;; Build a named boolean check entry.
-(def- ck ((name str) (okp bool)) -> (pair str bool)
-  (cons name okp))
-
-;; Print failures and return failure count for a section.
-(def- tally ((sect str) (cs-list (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond
-    ((null cs-list) fails)
-    ((cdr (car cs-list)) (tally sect (cdr cs-list) fails))
-    (t (progn
-         (print-err (cat "[FAIL] " sect ": " (car (car cs-list))))
-         (tally sect (cdr cs-list) (fx+ fails 1))))))
-
-;; Report one section summary and return (vec total failed).
-(def- section ((name str) (cs-list (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs-list 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs-list)) " checks, " (str f) " failed"))
-    (vec (length cs-list) f)))
-
-;; Sum element idx across section result vectors.
-(def- sum-at ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
-  (if (null rs) acc (sum-at (cdr rs) idx (fx+ acc (at (car rs) idx)))))
 
 ;; Helper to admit a standard HTTPS tab into slot with configurable cap_mask and origin lists.
 (def- admit-tab ((st svc/BrowserNetSvcState) (slot str) (url str) (cap-mask i64)

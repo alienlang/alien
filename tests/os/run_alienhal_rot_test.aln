@@ -16,6 +16,7 @@
 ;;;   5. Runtime tpm_drv (dom=37): MMIO-only policy rejecting installed DMA grants, R+W perm enforcement,
 ;;;      opaque session-bound TpmOp rejecting foreign ops, per-op BusOp validation, and 128-round fuzz.
 
+(import os_test_helpers :only (ck lcg section sum-sections))
 (import result :as res)
 (import os_dev_access :as acc)
 (import os_hal_types :as ht)
@@ -29,22 +30,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 1. Test Harness and Byte/TPM Helpers
 ;; ---------------------------------------------------------------------------
-
-;; One named check.
-(def- ck ((name str) (okp bool)) -> (pair str bool)
-  (cons name okp))
-
-;; Print failures of checks cs and return failure count.
-(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond ((null cs) fails)
-        ((cdr (car cs)) (tally sect (cdr cs) fails))
-        (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs)))) (tally sect (cdr cs) (fx+ fails 1))))))
-
-;; Run one section, print summary, and return (vec checks fails).
-(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
 
 ;; Encode unsigned 16-bit big-endian integer.
 (def- u16-be ((v i64)) -> str
@@ -87,10 +72,6 @@
 (def- mk-getcap-props-rsp ((n i64) (rc i64)) -> str
   (mk-tpm-frame 32769 rc
                 (bytes-concat (list (bytes-byte 0) (u32-be 6) (u32-be n) (mk-prop-pairs n 0 nil)))))
-
-;; Deterministic LCG step (31-bit modulus).
-(def- lcg ((s i64)) -> i64
-  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
 
 ;; True iff byte string b contains byte value v.
 (def- has-byte-p ((b str) (v i64) (i i64)) -> bool
@@ -1241,18 +1222,18 @@
 ;; Run all Root-of-Trust & BOOT-STAGE1 verification sections.
 (def xa-cli-main () -> i64 !io
   (let* ((pg-fuzz (mk-pages-range 0 65536 170 (map)))
-         (s1a (section "tis-core" (test-tis-core)))
-         (s1b (section "tis-retire" (test-tis-retire)))
-         (s2a (section "crb-core" (test-crb-core)))
-         (s2b (section "crb-retire" (test-crb-retire)))
-         (s3r (section "otp-counters" (append (test-otp-counters) (test-otp-rot-hardening))))
-         (s4r (section "otp-slots-uds" (test-otp-slots-and-uds)))
-         (s5r (section "stage1-handoff" (test-stage1)))
-         (s6r (section "rot-drv" (test-rot-drv)))
-         (s7r (section "rot-fuzz-128" (list (ck "deterministic-fuzz-128-rounds" (fuzz-loop 1337 0 128 pg-fuzz)))))
-         (tot (fx+ (at s1a 0) (fx+ (at s1b 0) (fx+ (at s2a 0) (fx+ (at s2b 0) (fx+ (at s3r 0)
-                   (fx+ (at s4r 0) (fx+ (at s5r 0) (fx+ (at s6r 0) (at s7r 0))))))))))
-         (fails (fx+ (at s1a 1) (fx+ (at s1b 1) (fx+ (at s2a 1) (fx+ (at s2b 1) (fx+ (at s3r 1)
-                     (fx+ (at s4r 1) (fx+ (at s5r 1) (fx+ (at s6r 1) (at s7r 1)))))))))))
+         (summary (sum-sections
+                 (list
+                   (section "tis-core" (test-tis-core))
+                   (section "tis-retire" (test-tis-retire))
+                   (section "crb-core" (test-crb-core))
+                   (section "crb-retire" (test-crb-retire))
+                   (section "otp-counters" (append (test-otp-counters) (test-otp-rot-hardening)))
+                   (section "otp-slots-uds" (test-otp-slots-and-uds))
+                   (section "stage1-handoff" (test-stage1))
+                   (section "rot-drv" (test-rot-drv))
+                   (section "rot-fuzz-128" (list (ck "deterministic-fuzz-128-rounds" (fuzz-loop 1337 0 128 pg-fuzz)))))))
+         (tot (at summary 0))
+         (fails (at summary 1)))
     (print (cat (if (fx= fails 0) "[PASS]" "[FAIL]") " alienhal_rot: " (str tot) " checks, " (str fails) " failed"))
     (if (fx= fails 0) 0 1)))

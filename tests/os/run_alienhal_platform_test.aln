@@ -15,6 +15,7 @@
 ;;;   6. Deterministic random mutation fuzzing of both DTB and ACPI fixtures (never crash, never accept
 ;;;      structurally invalid blobs).
 
+(import os_test_helpers :only (bytes-to-hex lcg))
 (import result :as res)
 (import sh :as sh)
 (import os_hal_types :as ht)
@@ -71,19 +72,6 @@
 (def- pfdt-prop ((sb !strbuf) (noff i64) (val str)) -> !strbuf
   (pad4 (strbuf-push-str! (pu32be (pu32be (pu32be sb 3) (len val)) noff) val) (len val)))
 
-;; Encode one hex nibble 0..15 to lowercase ASCII.
-(def- hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
-;; Convert raw bytes to lowercase hex.
-(def- bytes-hex-loop ((raw str) (i i64) (sb !strbuf)) -> str
-  (if (fx>= i (len raw))
-    (strbuf-to-str sb)
-    (let ((b (byte raw i)))
-      (bytes-hex-loop raw (fx+ i 1) (pb (pb sb (hex-nib (fxand (fxshr b 4) 15))) (hex-nib (fxand b 15)))))))
-
-;; Return lowercase hex string for raw bytes.
-(def- bytes-to-hex ((raw str)) -> str (bytes-hex-loop raw 0 (strbuf-new (fx* (len raw) 2))))
-
 ;; Decode one ASCII hex digit.
 (def- hex-val ((c i64)) -> i64
   (cond
@@ -126,9 +114,6 @@
 
 ;; Build a NUL-terminated C string.
 (def- cstr ((s str)) -> str (strbuf-to-str (pb (strbuf-push-str! (strbuf-new (fx+ (len s) 1)) s) 0)))
-
-;; Deterministic LCG step modulo 2^31.
-(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
 
 ;; Record pass/fail count: returns (pair pass fail).
 (def- chk ((st (pair i64 i64)) (ok bool) (label str)) -> (pair i64 i64) !io
@@ -4924,6 +4909,21 @@
 (def- res-text ((r (res/Result bool str))) -> str
   (match r ((res/Ok _v) "OK") ((res/Err e) e)))
 
+;; Check ordered FADT rows: PM1a, PM1b, length, then the optional GAS field index (-1 means none).
+(def- fadt-aperture-rows-ok-p ((rows (list (pair (vec i64) str))) (hdr acpi/AcpiSdtHeader)
+                              (aps (vec acpi/AcpiAperture)) (io-gas acpi/AcpiGas)) -> bool
+  (if (null rows) t
+    (let* ((row (car rows))
+           (args (car row))
+           (slot (at args 3))
+           (no (res/None))
+           (gas (res/Some io-gas))
+           (fadt (acpi/make-acpifadt hdr (at args 0) (at args 1) (at args 2) 0 nil t
+                     (if (fx= slot 0) gas no) 6 (if (fx= slot 1) gas no)
+                     (if (fx= slot 2) gas no) (if (fx= slot 3) gas no))))
+      (and (equal (res-text (acpi/acpi-fadt-check-apertures fadt aps)) (cdr row))
+           (fadt-aperture-rows-ok-p (cdr rows) hdr aps io-gas)))))
+
 ;; Pin each MCFG/FADT aperture-check clause and its exact error text (single-clause revert mutants).
 (def- test-acpi-aperture-pins ((st (pair i64 i64))) -> (pair i64 i64) !io
   (let* ((mhdr (acpi/make-acpisdtheader "MCFG" 60 1 0 "OEM   " "TABLE   " 1 1 1))
@@ -4962,24 +4962,17 @@
          (fhdr (acpi/make-acpisdtheader "FACP" 116 1 0 "OEM   " "TABLE   " 1 1 1))
          (io (vec (acpi/make-acpiaperture (acpi/ACPI-SPACE-IO) 1024 64)))
          (io-gas (acpi/make-acpigas 1 8 0 1 3321))
-         (fc (lambda ((pm1a i64) (pm1b i64) (plen i64) (rst (res/Option acpi/AcpiGas)) (xa (res/Option acpi/AcpiGas))
-                      (xb (res/Option acpi/AcpiGas)) (sl (res/Option acpi/AcpiGas))) -> str
-               (res-text (acpi/acpi-fadt-check-apertures (acpi/make-acpifadt fhdr pm1a pm1b plen 0 nil t rst 6 xa xb sl) io))))
          (leg "ERR_CORRUPT: acpi: legacy PM1 control block exceeds 16-bit I/O space")
-         (s2 (chk s1b (and (equal (funcall fc 1024 -4 2 (res/None) (res/None) (res/None) (res/None)) leg)
-                          (equal (funcall fc 1024 65535 2 (res/None) (res/None) (res/None) (res/None)) leg)
-                          (equal (funcall fc 0 0 0 (res/None) (res/None) (res/None) (res/None)) "OK")
-                          (equal (funcall fc 1024 1056 2 (res/None) (res/None) (res/None) (res/None)) "OK")
-                          (equal (funcall fc 1024 2048 2 (res/None) (res/None) (res/None) (res/None))
-                                 "ERR_ARG: acpi: FADT PM1b_CNT_BLK outside permitted apertures")
-                          (equal (funcall fc 1024 0 2 (res/Some io-gas) (res/None) (res/None) (res/None))
-                                 "ERR_ARG: acpi: FADT RESET_REG outside permitted apertures")
-                          (equal (funcall fc 1024 0 2 (res/None) (res/Some io-gas) (res/None) (res/None))
-                                 "ERR_ARG: acpi: FADT X_PM1a_CNT_BLK outside permitted apertures")
-                          (equal (funcall fc 1024 0 2 (res/None) (res/None) (res/Some io-gas) (res/None))
-                                 "ERR_ARG: acpi: FADT X_PM1b_CNT_BLK outside permitted apertures")
-                          (equal (funcall fc 1024 0 2 (res/None) (res/None) (res/None) (res/Some io-gas))
-                                 "ERR_ARG: acpi: FADT SLEEP_CONTROL_REG outside permitted apertures"))
+         (rows (list (cons (vec 1024 -4 2 -1) leg)
+                     (cons (vec 1024 65535 2 -1) leg)
+                     (cons (vec 0 0 0 -1) "OK")
+                     (cons (vec 1024 1056 2 -1) "OK")
+                     (cons (vec 1024 2048 2 -1) "ERR_ARG: acpi: FADT PM1b_CNT_BLK outside permitted apertures")
+                     (cons (vec 1024 0 2 0) "ERR_ARG: acpi: FADT RESET_REG outside permitted apertures")
+                     (cons (vec 1024 0 2 1) "ERR_ARG: acpi: FADT X_PM1a_CNT_BLK outside permitted apertures")
+                     (cons (vec 1024 0 2 2) "ERR_ARG: acpi: FADT X_PM1b_CNT_BLK outside permitted apertures")
+                     (cons (vec 1024 0 2 3) "ERR_ARG: acpi: FADT SLEEP_CONTROL_REG outside permitted apertures")))
+         (s2 (chk s1b (fadt-aperture-rows-ok-p rows fhdr io io-gas)
                   "acpi-pins: FADT PM1b bounds, absent PM1a, PM1b aperture and each optional GAS aperture")))
     s2))
 

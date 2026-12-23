@@ -13,6 +13,7 @@
 ;;;   9. Deterministic fuzz across all 7 transducers (asserting !harness-err, MMIO clean, 0 forbidden ops).
 ;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 6.1-6.4, 7.1, 11).
 
+(import os_test_helpers :only (ck lcg section sum-sections))
 (import result :as res)
 (import os_hal_types :as ht)
 (import os_hal_core :as core)
@@ -28,23 +29,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Helpers
 ;; ---------------------------------------------------------------------------
-
-;; One named check.
-(def- ck ((name str) (okp bool)) -> (pair str bool)
-  (cons name okp))
-
-;; Count failures of checks cs, printing each failing name.
-(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond
-    ((null cs) fails)
-    ((cdr (car cs)) (tally sect (cdr cs) fails))
-    (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs)))) (tally sect (cdr cs) (fx+ fails 1))))))
-
-;; Run one section, print its summary and return (vec checks fails).
-(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
 
 ;; True iff bus recorded zero MMIO width, permission and readback violations.
 (def- mmio-clean-p ((bus sim/SimBus)) -> bool
@@ -1331,10 +1315,6 @@
 ;; 9. Deterministic fuzz across all 7 transducers (semantic oracle + !harness-err)
 ;; ---------------------------------------------------------------------------
 
-;; Linear congruential generator step (31-bit deterministic state).
-(def- lcg ((s i64)) -> i64
-  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
-
 ;; True iff fault-cut outcome o matches expected fault classification (Ok if cut not reached, else exact exp-tag + ERR_DEV_FAULT).
 (def- fuzz-flt-ok-p ((r sim/SimRunRes) (flt i64) (exp-tag i64)) -> bool
   (let ((o (sim/simrunres-out r)))
@@ -1629,17 +1609,19 @@
 
 ;; Run all bus and read-only raw-flash sections and exit non-zero on any failure.
 (def xa-cli-main () -> i64 !io
-  (let* ((s1 (section "UART (PL011, 16550 w1/w4)" (append (test-uart) (test-uart-extra))))
-         (s2 (section "GPIO (PL061, BCM2835)" (test-gpio)))
-         (s3 (section "SPI (PL022+GPIO CS, DW, BCM2835)" (append (test-spi) (append (test-spi-extra) (test-spi-r5)))))
-         (s4 (section "I2C (DesignWare, BCM2835 BSC)" (append (test-i2c) (append (test-i2c-extra) (test-i2c-r5)))))
-         (s5 (section "DMA (ARM PL080 PrimeCell DMAC)" (append (test-dma) (append (test-dma-extra) (append (test-dma-r5) (append (test-dma-scale) (test-forged-bus-drvstates)))))))
-         (s6 (section "SPI-NOR (read-only v1)" (append (test-spinor) (test-spinor-extra))))
-         (s7 (section "SPI-NAND (read-only v1)" (append (test-spinand) (append (test-spinand-extra) (append (test-flash-r5) (append (test-flash-r6) (test-forged-spinand-spinor-guards)))))))
-         (s8 (section "MMIO contract & fault-cut probes" (test-mmio-probes)))
-         (s9 (section "Deterministic fuzz" (test-fuzz)))
-         (tot (fx+ (at s1 0) (fx+ (at s2 0) (fx+ (at s3 0) (fx+ (at s4 0) (fx+ (at s5 0) (fx+ (at s6 0) (fx+ (at s7 0) (fx+ (at s8 0) (at s9 0))))))))))
-         (fails (fx+ (at s1 1) (fx+ (at s2 1) (fx+ (at s3 1) (fx+ (at s4 1) (fx+ (at s5 1) (fx+ (at s6 1) (fx+ (at s7 1) (fx+ (at s8 1) (at s9 1)))))))))))
+  (let* ((summary (sum-sections
+                 (list
+                   (section "UART (PL011, 16550 w1/w4)" (append (test-uart) (test-uart-extra)))
+                   (section "GPIO (PL061, BCM2835)" (test-gpio))
+                   (section "SPI (PL022+GPIO CS, DW, BCM2835)" (append (test-spi) (append (test-spi-extra) (test-spi-r5))))
+                   (section "I2C (DesignWare, BCM2835 BSC)" (append (test-i2c) (append (test-i2c-extra) (test-i2c-r5))))
+                   (section "DMA (ARM PL080 PrimeCell DMAC)" (append (test-dma) (append (test-dma-extra) (append (test-dma-r5) (append (test-dma-scale) (test-forged-bus-drvstates))))))
+                   (section "SPI-NOR (read-only v1)" (append (test-spinor) (test-spinor-extra)))
+                   (section "SPI-NAND (read-only v1)" (append (test-spinand) (append (test-spinand-extra) (append (test-flash-r5) (append (test-flash-r6) (test-forged-spinand-spinor-guards))))))
+                   (section "MMIO contract & fault-cut probes" (test-mmio-probes))
+                   (section "Deterministic fuzz" (test-fuzz)))))
+         (tot (at summary 0))
+         (fails (at summary 1)))
     (print (cat "OS_HAL_BUS_CHECKS=" (str tot) " FAILURES=" (str fails)))
     (if (fx= fails 0)
       (progn (print (cat "[PASS] run_alienhal_bus_test: " (str tot) " checks")) 0)

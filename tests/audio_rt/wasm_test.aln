@@ -14,10 +14,8 @@
 (import audio_rt.wasm_layout :as wl)
 (import audio_rt.wasm_dec :as wd)
 (import audio_rt.emit_wasm :as ew)
-
-;; Unwrap a lowered graph (raises on error).
-(def- must-lower ((g gr/Graph)) -> sc/Program
-  (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error m))))
+(import audio_rt_test_helpers :only (has any-has))
+(import audio_rt_lower_helpers :only (must-lower))
 
 ;; Check exact byte sequence equality between string `s` and expected byte list `bs`.
 (def- bytes-eq ((s str) (bs (list i64)) (i i64)) -> bool
@@ -26,9 +24,6 @@
     ((fx>= i (len s)) nil)
     ((not (fx= (byte s i) (car bs))) nil)
     (t (bytes-eq s (cdr bs) (fx+ i 1)))))
-
-;; True when substring `needle` occurs in `hay`.
-(def- has ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
 
 ;; True when two half-open intervals `[a0, a1)` and `[b0, b1)` are disjoint.
 (def- iv-disjoint ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> bool (or (fx<= a1 b0) (fx<= b1 a0)))
@@ -217,10 +212,6 @@
     (and (not (null wvs))
          (has (car wvs) needle)
          (match (ew/emit-wasm p-bad nil) ((res/Err _) t) ((res/Ok _) nil)))))
-
-;; True when any string in `xs` contains `needle`.
-(def- any-has ((xs (list str)) (needle str)) -> bool
-  (and (not (null xs)) (or (has (car xs) needle) (any-has (cdr xs) needle))))
 
 ;; Return the function index exported under `name`, or -1 when absent.
 (def- find-export-fn ((es (list we/WasmExport)) (name str)) -> i64

@@ -8,6 +8,7 @@
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
 (import audio_rt.gain_kernel :as gk)
+(import audio_rt_test_helpers :only (first-fail any-has))
 
 ;; True when two f32 values (as f64) have identical binary32 bit patterns.
 (def- same32 ((a f64) (b f64)) -> bool (fx= (fe/f32-bits a) (fe/f32-bits b)))
@@ -316,12 +317,6 @@
 (def- wire-ins ((i i64) (n i64) (acc (list sc/Wire))) -> (list sc/Wire)
   (if (fx>= i n) (reverse acc) (wire-ins (fx+ i 1) n (cons (sc/WireIn i) acc))))
 
-;; True when any string in `vs` contains substring `needle`.
-(def- any-has ((vs (list str)) (needle str)) -> bool
-  (cond ((null vs) nil)
-        ((fx>= (string-find (car vs) needle 0) 0) t)
-        (t (any-has (cdr vs) needle))))
-
 ;; Group 5: review regressions covering program-derived work ceilings, exact f32 initializers, counter bounds,
 ;; aliased template/block storage, unsupported SKEvent/custom events, recurrence guards (self-loop, cross-region,
 ;; conditional write, 3-iteration loop chain, state BitsIF) + finite recovery, and 64-bit stats.
@@ -599,10 +594,6 @@
                     (sc/make-event 4 2 (fx+ b0 2) 0 0 0.0)
                     (sc/make-event 4 2 (fx+ b0 3) 0 0 0.0))))
     (not (sc/validate-batch p evs))))
-
-;; Return the 1-based index of the first failing test group, or 0 when all pass.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64

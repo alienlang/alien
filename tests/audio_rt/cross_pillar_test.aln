@@ -30,6 +30,7 @@
 (import browser.web_audio_dsp :as wad)
 (import audio_pcm :as pcm)
 (import wav :as wav)
+(import audio_rt_host_helpers :only (repo-root tok-at first-defined-dynsym))
 
 ;; Abort test immediately with diagnostic message if condition `ok` is false.
 (def- need ((ok bool) (msg str)) -> i64
@@ -510,11 +511,6 @@
       (progn (print (cat "  [OK] " label ": zero __atomic_* libcalls")) 0))
     (progn (print (cat "  [SKIP] " label ": nm not found")) 0)))
 
-;; Resolve repository root via `ALIEN_AUDIO_RT_ROOT` (set by parallel test runner) or current working directory.
-(def- repo-root () -> str (!fs-ro !exec)
-  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
-
 ;; Expected 13 hidden Typed Alien-S leaves in `adsp_os_media_gate_s.aln`.
 (def- gate-s-expected-syms () -> (list str)
   (list "adsp_s_omg_permit_init" "adsp_s_omg_permit_pub" "adsp_s_omg_permit_snap" "adsp_s_omg_permit_check"
@@ -547,27 +543,6 @@
     ((null want) "")
     ((not (has-hidden-sym-line lines (car want))) (car want))
     (t (first-missing-hidden-sym lines (cdr want)))))
-
-;; Return token `i` of whitespace-split `toks`, or "" when `toks` is shorter.
-(def- tok-at ((toks (list str)) (i i64)) -> str
-  (cond
-    ((null toks) "")
-    ((fx= i 0) (car toks))
-    (t (tok-at (cdr toks) (fx- i 1)))))
-
-;; True when `toks` is a `readelf` symbol row (first token is a decimal index like `12:`).
-(def- dynsym-row-p ((toks (list str))) -> bool
-  (let ((t0 (tok-at toks 0)))
-    (and (fx> (len t0) 1) (s/ends-with t0 ":") (fx>= (byte t0 0) 48) (fx<= (byte t0 0) 57))))
-
-;; Return first `readelf --dyn-syms -W` row whose exact `Ndx` column (token 6) is not `UND`, or "" if none.
-(def- first-defined-dynsym ((lines (list str))) -> str
-  (cond
-    ((null lines) "")
-    ((let ((toks (s/split-ws (car lines))))
-       (and (dynsym-row-p toks) (not (equal (tok-at toks 6) "UND"))))
-     (car lines))
-    (t (first-defined-dynsym (cdr lines)))))
 
 ;; Verify `readelf -sW` lists every expected `adsp_s_*` symbol as exact `GLOBAL HIDDEN` (0 DEFAULT/PROTECTED/missing).
 (def- audit-hidden-syms ((label str) (obj-path str) (want (list str))) -> i64 (!io !fs-ro !exec)

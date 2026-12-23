@@ -6,17 +6,11 @@
 (import audio_rt.a64_enc :as enc)
 (import audio_rt.obj_elf :as oe)
 (import audio_rt.obj_macho :as om)
+(import audio_rt_test_helpers :only (first-fail u32-at))
 
 ;; Read unsigned 16-bit LE integer from byte string `bs` at `off`.
 (def- u16-at ((bs str) (off i64)) -> i64
   (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
-
-;; Read unsigned 32-bit LE integer from byte string `bs` at `off`.
-(def- u32-at ((bs str) (off i64)) -> i64
-  (fxor (byte bs off)
-        (fxor (fxshl (byte bs (fx+ off 1)) 8)
-              (fxor (fxshl (byte bs (fx+ off 2)) 16)
-                    (fxshl (byte bs (fx+ off 3)) 24)))))
 
 ;; Read unsigned 64-bit LE integer at `off`.
 (def- u64-at ((bs str) (off i64)) -> i64
@@ -398,10 +392,6 @@
          (chk-plat (om/PLAT-IOS) (om/MINOS-IOS-12))
          (chk-plat (om/PLAT-IOSSIM) (om/MINOS-IOS-14))
          neg-plat neg-al neg-dup-rel neg-loc-txt neg-ovl neg-no0 neg-oob-pair neg-xatom neg-svc neg-frsq ok-fmsub)))
-
-;; Return 0 when all groups pass, else 1-based failing group index.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64

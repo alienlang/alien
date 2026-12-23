@@ -1,0 +1,66 @@
+;;; tests/audio_rt/audio_rt_test_helpers.aln -- Shared pure helpers for tests/audio_rt suites (not a suite itself)
+;;; Suites import it as `(import audio_rt_test_helpers :only (...))`; every helper is pure, so it compiles under the
+;;; pure suites' --caps none --strict-types, and keeps the exact behavior of the local copies it replaced.
+
+(module audio_rt_test_helpers
+  (export first-fail rep-f hex32 hex64 mini-model u32-at has any-has fabs take-n c-io-prelude)
+
+  ;; Return 0 when all checks pass, else the 1-based index of the first false result (counting from i).
+  (def first-fail ((xs (list bool)) (i i64)) -> i64
+    (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
+
+  ;; Repeat f64 `v` `n` times onto acc.
+  (def rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
+
+  ;; Format 32-bit unsigned integer as 8-char lowercase hex.
+  (def hex32 ((u i64)) -> str
+    (let* ((hx "0123456789abcdef")
+           (d (lambda ((sh i64)) -> str (let ((v (fxand (fxshr u sh) 15))) (sub hx v (fx+ v 1))))))
+      (cat (d 28) (d 24) (d 20) (d 16) (d 12) (d 8) (d 4) (d 0))))
+
+  ;; Format exact 64-bit unsigned integer as 16-char lowercase hex.
+  (def hex64 ((u int)) -> str
+    (let* ((lo-i (mod u 4294967296))
+           (hi-i (mod (/ (- u lo-i) 4294967296) 4294967296))
+           (lo (if (fixnump lo-i) lo-i 0))
+           (hi (if (fixnump hi-i) hi-i 0)))
+      (cat (hex32 hi) (hex32 lo))))
+
+  ;; Minimal valid Lean model text for pure bundle manifest tests.
+  (def mini-model () -> str
+    (cat "namespace AdspCertificates\n" "theorem stub_ok : True := by\n" "  trivial\n" "end AdspCertificates\n"))
+
+  ;; Read unsigned 32-bit LE integer from byte string `bs` at `off`.
+  (def u32-at ((bs str) (off i64)) -> i64
+    (fxor (byte bs off)
+          (fxor (fxshl (byte bs (fx+ off 1)) 8)
+                (fxor (fxshl (byte bs (fx+ off 2)) 16) (fxshl (byte bs (fx+ off 3)) 24)))))
+
+  ;; True when `needle` occurs in `hay`.
+  (def has ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; True when any string in `xs` contains `needle`.
+  (def any-has ((xs (list str)) (needle str)) -> bool
+    (and (not (null xs)) (or (has (car xs) needle) (any-has (cdr xs) needle))))
+
+  ;; Absolute value in f64.
+  (def fabs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Take the first `n` elements of list `xs` (reversed onto acc, then restored).
+  (def take-n ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; C driver I/O prelude: raw AArch64 Linux write/exit syscalls and `puts0` when `a64-p`, else stdio `puts0`.
+  (def c-io-prelude ((a64-p bool)) -> str
+    (if a64-p
+      (cat
+        "static void raw_w(const char *p,uint64_t n){register long x0 __asm__(\"x0\")=1;"
+        "register long x1 __asm__(\"x1\")=(long)p;register long x2 __asm__(\"x2\")=(long)n;"
+        "register long x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
+        "static void raw_x(int c){register long x0 __asm__(\"x0\")=c;register long x8 __asm__(\"x8\")=93;"
+        "__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n"
+        "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n")
+      "#include <stdio.h>\nstatic void puts0(const char *s){fputs(s,stdout);}\n")))

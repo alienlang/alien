@@ -3,6 +3,7 @@
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import audio_rt.f32_exact :as fx)
+(import audio_rt_test_helpers :only (first-fail))
 
 ;; True when a and b are the same f64, bit for bit (so signed zeros differ and equal NaNs match).
 (def- same ((a f64) (b f64)) -> bool (= (f64->bits a) (f64->bits b)))
@@ -168,12 +169,6 @@
          (same (fx/pmin -0.0 0.0) -0.0) (same (fx/pmin 0.0 -0.0) 0.0) (same (fx/pmin 1.0 nan) 1.0) (nan-p (fx/pmin nan 1.0))
          (same (fx/pmax 0.0 -0.0) 0.0) (same (fx/pmax 1.0 2.0) 2.0) (same (fx/pmax 1.0 nan) 1.0)
          (same (fx/f-neg 0.0) -0.0) (same (fx/f-abs -0.0) 0.0) (same (fx/f-abs -2.5) 2.5))))
-
-;; Return the 1-based index of the first false result, or 0 when all are true.
-(def- first-fail ((rs (list bool)) (i i64)) -> i64
-  (cond ((null rs) 0)
-        ((car rs) (first-fail (cdr rs) (fx+ i 1)))
-        (t i)))
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64

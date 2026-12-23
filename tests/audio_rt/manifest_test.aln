@@ -3,6 +3,7 @@
 
 (import result :as res)
 (import audio_rt.manifest :as man)
+(import audio_rt_test_helpers :only (mini-model))
 
 ;; Fail with a message when ok is false.
 (def- assert-true ((ok bool) (msg str)) -> i64
@@ -10,14 +11,6 @@
 
 ;; True iff needle occurs in hay.
 (def- has-p ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
-
-;; Minimal valid `AdspCertificates` model snippet for pure unit tests (full AdspModel.lean.in is verified
-;; end-to-end in linux_rt_test.aln via emit_kernel.aln + run_verify.aln --verify-acr-file).
-(def- mini-model () -> str
-  (cat "namespace AdspCertificates\n"
-       "theorem stub_ok : True := by\n"
-       "  trivial\n"
-       "end AdspCertificates\n"))
 
 ;; Verify NIST SHA-256 hex vectors, 60-bit hex formatter, and RFC 8259 control-char escaping.
 (def- t-primitives () -> i64

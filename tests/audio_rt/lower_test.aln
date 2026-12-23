@@ -26,6 +26,7 @@
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.cert :as cert)
 (import audio_rt.cert_emit :as ce)
+(import audio_rt_test_helpers :only (first-fail has))
 
 ;; True when |a - b| < tol and both are finite.
 (def- near ((a f64) (b f64) (tol f64)) -> bool
@@ -34,9 +35,6 @@
 ;; True when every value in `xs` is finite.
 (def- all-finite ((xs (list f64))) -> bool
   (or (null xs) (and (f64= (f64- (car xs) (car xs)) 0.0) (all-finite (cdr xs)))))
-
-;; True when needle occurs in hay.
-(def- has ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
 
 ;; Build a simple 1-node test graph.
 (def- single-node-graph ((nm str) (ci i64) (co i64) (fused bool) (ps (list gr/GParam)) (bs (list gr/GBank))
@@ -431,10 +429,6 @@
          (match c-nostep ((res/Ok s) (and (null (cert/cert-source-violations s)) (not (has s "simp only [staticBound")) (has s "zero_st_work_bound"))) (_ nil))
          (match c-br ((res/Ok s) (and (null (cert/cert-source-violations s)) (has s "have hs0 : staticBound br_k_step_0_prog =") (has s ":= by decide +kernel"))) (_ nil))
          (match (ce/cert-for-program bad-p) ((res/Err _) t) (_ nil)))))
-
-;; Return the 1-based index of the first failing group, or 0.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64

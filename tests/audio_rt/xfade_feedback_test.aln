@@ -32,10 +32,8 @@
 (import audio_rt.wasm_audit :as wa)
 (import audio_rt.opt_licm :as licm)
 (import audio_rt.xfade :as xf)
-
-;; Unwrap lowered graph.
-(def- must-lower ((g gr/Graph)) -> sc/Program
-  (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error m))))
+(import audio_rt_test_helpers :only (first-fail rep-f))
+(import audio_rt_lower_helpers :only (must-lower))
 
 ;; Assert `(status . state)` returned 0.
 (def- ok-st ((pr (pair i64 sc/SchedState))) -> sc/SchedState
@@ -61,10 +59,6 @@
 
 ;; True when string `hay` contains `ndl`.
 (def- has-sub ((hay str) (ndl str)) -> bool (has-sub-at hay ndl 0 (len hay) (len ndl)))
-
-;; Repeat float `v` `n` times.
-(def- rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
 
 ;; Non-constant slow ramp + oscillation signal in `[0.6, 1.0]` of length `n`.
 (def- nonconst-sig ((i i64) (n i64) (acc (list f64))) -> (list f64)
@@ -519,10 +513,6 @@
            ((ir/XIBin _ _ _ (ir/XVar nm)) (if (or (equal nm "i") (equal nm "ai")) nil (r426-sset-ok (cdr ss) (fx+ seen 1))))
            (_ nil))))
       (_ (r426-sset-ok (cdr ss) seen)))))
-
-;; Return 0 when all groups pass, else 1-based failing group index.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Adversarial check: xf-blend-f32 must avoid div-by-zero on fade-len <= 0, 61-bit wrap at FX_MAX, and negative prog extrapolation.
 (def- t-xf-blend-bounds () -> bool

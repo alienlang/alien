@@ -22,6 +22,7 @@
 ;;;      ticket checks, planned net-quiesce superseding fault restart and T1/native-vmm disabling auto-reattach.
 ;;;   8. 128-round deterministic fuzz over CQEs, Identify buffers, PRP plans and power-cut reorder masks.
 
+(import os_test_helpers :only (bytes-to-hex ck lcg section sum-sections))
 (import str :as s)
 (import sh :as sh)
 (import result :as res)
@@ -41,47 +42,11 @@
 ;; 1. Test Harness & Hex Helpers
 ;; ---------------------------------------------------------------------------
 
-;; One named check.
-(def- ck ((name str) (okp bool)) -> (pair str bool)
-  (cons name okp))
-
-;; Print failures of checks cs and return failure count.
-(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond ((null cs) fails)
-        ((cdr (car cs)) (tally sect (cdr cs) fails))
-        (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs)))) (tally sect (cdr cs) (fx+ fails 1))))))
-
-;; Run one section, print summary and return (vec total failed).
-(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
-
-;; Hex digit for nibble 0..15.
-(def- hex-nib ((n i64)) -> i64
-  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
-
-;; Encode raw byte string s to lowercase hex.
-(def- to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (let ((b (byte s i)))
-      (to-hex-loop s (fx+ i 1) n
-        (strbuf-push-byte! (strbuf-push-byte! sb (hex-nib (fxand (fxshr b 4) 15)))
-          (hex-nib (fxand b 15)))))))
-
-;; Lowercase hex encoding of byte string s.
-(def- to-hex ((s str)) -> str
-  (to-hex-loop s 0 (len s) (strbuf-new (fx* 2 (len s)))))
-
 ;; True iff every byte in s equals val.
 (def- all-byte-p ((s str) (val i64) (i i64)) -> bool
   (cond ((fx>= i (len s)) t)
         ((not (fx= (byte s i) val)) nil)
         (t (all-byte-p s val (fx+ i 1)))))
-
-;; True iff a 64-bit LCG step produces the next pseudo-random 31-bit integer.
-(def- lcg-next ((seed i64)) -> i64
-  (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Section 1: Register Table & Init / Shutdown / Reset Transducers
@@ -434,8 +399,8 @@
                      (sim/sim-fill-bytes 64 0) 0 (fxor 2 (fxshl 3 16))) 4 1) 24 65536) 38 16))
          (sim-prp2-hi (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 rd-p2-hi nil)))
     (list
-      (ck "appendix-c5-read-exact" (match rd-sqe ((res/Ok b) (equal (to-hex b) exp-rd)) (_ nil)))
-      (ck "appendix-c5-write-fua-exact" (match wr-sqe ((res/Ok b) (equal (to-hex b) exp-wr)) (_ nil)))
+      (ck "appendix-c5-read-exact" (match rd-sqe ((res/Ok b) (equal (bytes-to-hex b) exp-rd)) (_ nil)))
+      (ck "appendix-c5-write-fua-exact" (match wr-sqe ((res/Ok b) (equal (bytes-to-hex b) exp-wr)) (_ nil)))
       (ck "flush-sqe-64b" (match fl-sqe ((res/Ok b) (and (fx= (len b) 64) (fx= (byte b 0) 0))) (_ nil)))
       (ck "root7-rejects-oob-lba" (match r7-oob ((res/Err c) (equal c "ERR_RIGHTS")) (_ nil)))
       (ck "root7-rejects-zero-count" (match r7-zero ((res/Err c) (equal c "ERR_ARG")) (_ nil)))
@@ -1895,10 +1860,10 @@
 (def- fuzz-loop ((seed i64) (i i64) (n i64)) -> bool
   (if (fx>= i n)
     t
-    (let* ((s1 (lcg-next seed))
-           (s2 (lcg-next s1))
-           (s3 (lcg-next s2))
-           (s4 (lcg-next s3))
+    (let* ((s1 (lcg seed))
+           (s2 (lcg s1))
+           (s3 (lcg s2))
+           (s4 (lcg s3))
            ;; Fuzz CQE matching: unmatched CID/SQID always yields CAUSE-UNMATCHED-COMPLETION when phase matches.
            (q0 (nvme/nvme-q-init 1 8))
            (q1 (match (nvme/nvme-q-submit q0 1 1 1 0) ((res/Ok x) x) ((res/Err _) q0)))
@@ -2069,34 +2034,25 @@
 ;; ---------------------------------------------------------------------------
 ;; Run all NVMe, overwritable FsBackend and joint NIC LinkBackend verification sections.
 (def run-nvme-nic-tests () -> (vec i64) (!io !fs !fs-ro !exec)
-  (let* ((s1 (section "nvme-reg-and-bringup" (test-nvme-bringup)))
-         (s2 (section "nvme-identify-and-qual" (test-nvme-identify-qual)))
-         (s3 (section "nvme-prp-sqe-root7" (test-nvme-prp-sqe-root7)))
-         (s4 (section "nvme-fs-cuts-and-erase" (test-nvme-fs-cuts-and-erase)))
-         (s5 (section "nvme-mount-wipe-flush" (test-nvme-mount-wipe-flush)))
-         (s6 (section "nvme-cqe-quarantine-dma" (test-nvme-cqe-and-dma)))
-         (s7 (section "nic-linkbackend-fault-join" (test-nic-linkbackend-fault-join)))
-         (s8 (section "drivers-fuzz-128"
-               (list (ck "deterministic-fuzz-128-rounds" (fuzz-loop 4242 0 128))
-                     (ck "affine-nvme-queue-alloc-double-use-statically-rejected"
-                         (check-nvme-q-alloc-affine-refused)))))
-         (s9 (section "nvme-prp-init-verify-regressions" (test-nvme-prp-init-verify-regressions)))
-         (s10 (section "nvme-retire-and-prp-wrap-regressions" (test-nvme-retire-and-prp-wrap-regressions)))
-         (tot (fx+ (at s1 0) (fx+ (at s2 0) (fx+ (at s3 0) (fx+ (at s4 0)
-                (fx+ (at s5 0) (fx+ (at s6 0) (fx+ (at s7 0) (fx+ (at s8 0) (fx+ (at s9 0) (at s10 0)))))))))))
-         (fails (fx+ (at s1 1) (fx+ (at s2 1) (fx+ (at s3 1) (fx+ (at s4 1)
-                  (fx+ (at s5 1) (fx+ (at s6 1) (fx+ (at s7 1) (fx+ (at s8 1) (fx+ (at s9 1) (at s10 1))))))))))))
-    (vec tot fails)))
+  (sum-sections
+    (list
+      (section "nvme-reg-and-bringup" (test-nvme-bringup))
+      (section "nvme-identify-and-qual" (test-nvme-identify-qual))
+      (section "nvme-prp-sqe-root7" (test-nvme-prp-sqe-root7))
+      (section "nvme-fs-cuts-and-erase" (test-nvme-fs-cuts-and-erase))
+      (section "nvme-mount-wipe-flush" (test-nvme-mount-wipe-flush))
+      (section "nvme-cqe-quarantine-dma" (test-nvme-cqe-and-dma))
+      (section "nic-linkbackend-fault-join" (test-nic-linkbackend-fault-join))
+      (section "drivers-fuzz-128"
+           (list (ck "deterministic-fuzz-128-rounds" (fuzz-loop 4242 0 128))
+                 (ck "affine-nvme-queue-alloc-double-use-statically-rejected"
+        (check-nvme-q-alloc-affine-refused))))
+      (section "nvme-prp-init-verify-regressions" (test-nvme-prp-init-verify-regressions))
+      (section "nvme-retire-and-prp-wrap-regressions" (test-nvme-retire-and-prp-wrap-regressions)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 11. Ring-3 USB (xHCI), HID, inputd, and Sensor Driver Sections
 ;; ---------------------------------------------------------------------------
-
-;; Run one section, print its summary line, and return (checks fails).
-(def- run-section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
 
 ;; Build a binary string from a list of byte values 0..255.
 (def- bytes-of ((bs (list i64))) -> str
@@ -2720,10 +2676,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 5. Deterministic fuzz across xHCI rings, HID recovery, inputd & sensors
 ;; ---------------------------------------------------------------------------
-
-;; Deterministic LCG step (mod 2^31 - 1).
-(def- lcg ((seed i64)) -> i64
-  (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
 
 ;; Fuzz xHCI producer ring over n steps: verifies free-slots + used <= size-1 and no Link overwrites.
 (def- fuzz-xhci-ring ((r xhci/XhciProdRing) (seed i64) (n i64)) -> bool
@@ -3803,36 +3755,27 @@
 
 ;; Self-contained USB/HID/inputd/Sensor test entrypoint (unions cleanly with ahal-6-nvme).
 (def run-usb-sensor-tests () -> (vec i64) !io
-  (let* ((s1 (run-section "xhci-bringup" (test-xhci-bringup)))
-         (s2 (run-section "xhci-rings" (test-xhci-rings)))
-         (s3 (run-section "xhci-enum-recovery" (test-xhci-enum-and-recovery)))
-         (s4 (run-section "hid-decoders-coalesce" (test-hid-decoders)))
-         (s5 (run-section "inputd-routing-buckets" (test-inputd-routing-and-buckets)))
-         (s6 (run-section "inputd-snapshots-reset" (test-inputd-snapshots-and-reset)))
-         (s7 (run-section "sensor-aoscp1-speaker" (test-sensor-and-speaker)))
-         (s8 (run-section "xhci-regressions" (test-xhci-regressions)))
-         (s9 (run-section "inputd-sensor-regressions" (test-inputd-sensor-regressions)))
-         (s10 (run-section "hardening-regressions" (test-hardening-regressions)))
-         (s11 (run-section "final-polish-regressions" (test-final-polish-regressions)))
-         (s12 (run-section "real-ring-and-flush-regressions" (test-real-ring-and-flush-regressions)))
-         (s13 (run-section "erst-replug-order-regressions" (test-erst-replug-order-regressions)))
-         (s14 (run-section "xhci-1seg-contract" (test-xhci-1seg-contract-regression)))
-         (s15 (run-section "drivers-fuzz" (test-drivers-fuzz)))
-         (s16 (run-section "r429-nvme-inputd" (test-r429-nvme-inputd-regressions)))
-         (s17 (run-section "xhci-ep-nvme-stack" (test-xhci-ep-and-nvme-stack-regressions)))
-         (s18 (run-section "sensor-seqlock-epoch" (test-sensor-seqlock-and-epoch-regressions)))
-         (s19 (run-section "forged-xhci-nvme-guards" (test-forged-xhci-nvme-guards)))
-         (tot (fx+ (fx+ (fx+ (fx+ (at s1 0) (at s2 0)) (fx+ (at s3 0) (at s4 0)))
-                        (fx+ (fx+ (at s5 0) (at s6 0)) (fx+ (at s7 0) (at s8 0))))
-                   (fx+ (fx+ (fx+ (at s9 0) (at s10 0)) (fx+ (at s11 0) (at s12 0)))
-                        (fx+ (fx+ (at s13 0) (at s14 0))
-                             (fx+ (fx+ (at s15 0) (at s16 0)) (fx+ (fx+ (at s17 0) (at s18 0)) (at s19 0)))))))
-         (fls (fx+ (fx+ (fx+ (fx+ (at s1 1) (at s2 1)) (fx+ (at s3 1) (at s4 1)))
-                        (fx+ (fx+ (at s5 1) (at s6 1)) (fx+ (at s7 1) (at s8 1))))
-                   (fx+ (fx+ (fx+ (at s9 1) (at s10 1)) (fx+ (at s11 1) (at s12 1)))
-                        (fx+ (fx+ (at s13 1) (at s14 1))
-                             (fx+ (fx+ (at s15 1) (at s16 1)) (fx+ (fx+ (at s17 1) (at s18 1)) (at s19 1))))))))
-    (vec tot fls)))
+  (sum-sections
+    (list
+      (section "xhci-bringup" (test-xhci-bringup))
+      (section "xhci-rings" (test-xhci-rings))
+      (section "xhci-enum-recovery" (test-xhci-enum-and-recovery))
+      (section "hid-decoders-coalesce" (test-hid-decoders))
+      (section "inputd-routing-buckets" (test-inputd-routing-and-buckets))
+      (section "inputd-snapshots-reset" (test-inputd-snapshots-and-reset))
+      (section "sensor-aoscp1-speaker" (test-sensor-and-speaker))
+      (section "xhci-regressions" (test-xhci-regressions))
+      (section "inputd-sensor-regressions" (test-inputd-sensor-regressions))
+      (section "hardening-regressions" (test-hardening-regressions))
+      (section "final-polish-regressions" (test-final-polish-regressions))
+      (section "real-ring-and-flush-regressions" (test-real-ring-and-flush-regressions))
+      (section "erst-replug-order-regressions" (test-erst-replug-order-regressions))
+      (section "xhci-1seg-contract" (test-xhci-1seg-contract-regression))
+      (section "drivers-fuzz" (test-drivers-fuzz))
+      (section "r429-nvme-inputd" (test-r429-nvme-inputd-regressions))
+      (section "xhci-ep-nvme-stack" (test-xhci-ep-and-nvme-stack-regressions))
+      (section "sensor-seqlock-epoch" (test-sensor-seqlock-and-epoch-regressions))
+      (section "forged-xhci-nvme-guards" (test-forged-xhci-nvme-guards)))))
 
 ;; Run both NVMe/FsBackend/NIC and xHCI/HID/inputd/Sensor driver suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
