@@ -1,43 +1,20 @@
 # Alien-ML Mobile: On-Device Quantized Inference Design (`ml_mobile`)
 
-- **Status**: Approved (v38, 2026-12-08, maintainer decision after escalation under the [design review guide](../../design-review.md)). Benchmark verdicts live in [`alien-ml-mobile-bench-design.md`](alien-ml-mobile-bench-design.md).
-- **Baseline**: `origin/main` at `69b03b567`.
+- **Status**: Approved (v38, 2026-12-08, maintainer decision after escalation under the [design review guide](../../design-review.md)). Benchmark verdicts live in [`alien-ml-mobile-bench-design.md`](alien-ml-mobile-bench-design.md). **Baseline**: `origin/main` at `69b03b567`.
 - **Scope**: `lib/ml_mobile/`, `ext/ml_mobile/`, `tests/ml_mobile/`, `bench/ml_mobile/`, `bench/verify/ml_mobile/`, `examples/ml_mobile/`, and documentation (shared allowlist in Section 13).
 - **Related**: [Alien-ML architecture](ml-architecture-design.md), [M9 inference design](ml-infer.md), [Alien-ML guide](../../ml.md), [Multi-target guide](../../multi-target.md), [AlienTouch](../../touch.md), [AIR Wave 13 design](../compiler/air-pareto-w13-design.md).
 
 ## Contents
 
-- [0. Decision Summary](#0-decision-summary)
-- [1. Goals, Non-Goals and Honest Boundaries](#1-goals-non-goals-and-honest-boundaries)
-- [2. Ground Truth: What Exists Today](#2-ground-truth-what-exists-today)
-- [3. Architecture](#3-architecture)
-- [4. The AMPK v1 Package Format](#4-the-ampk-v1-package-format)
-- [5. Numerics Contract (CPU Tiers)](#5-numerics-contract-cpu-tiers)
-- [6. Static Plan and Memory Plan](#6-static-plan-and-memory-plan)
-- [7. The Executor](#7-the-executor)
-- [8. Kernels per Tier](#8-kernels-per-tier)
-- [9. Models](#9-models)
-- [10. Verification and Testing](#10-verification-and-testing)
-- [11. Benchmark Protocol](#11-benchmark-protocol)
-- [12. Waves and Exit Criteria](#12-waves-and-exit-criteria)
-- [13. Ownership, Integration Allowlist and Gates](#13-ownership-integration-allowlist-and-gates)
-- [14. Risks](#14-risks)
-- [Appendix A. Byte Layouts](#appendix-a-byte-layouts)
-- [Appendix B. Lean Theorem Inventory](#appendix-b-lean-theorem-inventory)
-- [Appendix C. Benchmark Result Schema](#appendix-c-benchmark-result-schema)
+Sections 0-14, then [Appendix A. Byte Layouts](#appendix-a-byte-layouts), [Appendix B. Lean Theorem Inventory](#appendix-b-lean-theorem-inventory), [Appendix C. Benchmark Result Schema](#appendix-c-benchmark-result-schema).
 
 ## 0. Decision Summary
 
-- **D1. AOT packer + validating executor:** Pure Alien packer (`lib/ml_mobile/`) converts GGUF, `ggml`, and `.safetensors` into one `AMPK` package; a small C11 + Typed Alien-S executor (`ext/ml_mobile/`) validates and runs it.
-- **D2. Data-only packages:** Zero code or shaders in `.ampk`; packages reference executor-owned op enums and bounded immediates.
-- **D3. Explicit ISA tiers:** Portable scalar, NEON, NEON+DotProd (`sdot`), NEON+I8MM (`smmla`), Wasm32 SIMD128, Wasm32 relaxed SIMD; bit-identical across all CPU tiers.
-- **D4. Pre-allocation admission:** `ampk_open` reads the 1,152-byte prefix onto the stack, computes exact budget `B`, checks headroom under a process lock, allocates one 64 KiB-aligned slab + fixed pool, and does zero allocations between `ampk_open` and `ampk_close`.
-- **D5. Bounded memory contract:** Enforces owned executor allocations exactly; platform overhead and Metal framework allocations are measured and reported separately.
-- **D6. Formats:** GGUF-compatible weights (`F32`, `F16`, `BF16`->`F32`, `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`) paired with AMPK activation blocks (`A8_32`, `A8_256`).
-- **D7. Scoped Lean 4 proofs (`0 sorry`):** Prove integer bounds, alignment, layout index bijections, derived liveness/non-aliasing, initialization, and row-preserving dataflow; differential tests bridge to C.
-- **D8. Footprint cap:** Both `text` and `full` deployment profiles stay strictly `< 200,000 B` per target.
-- **D9. Alien-native kernels (Wave 7):** Evaluates pure-`.aln` kernels over landed AIR W13-D `v.sdot` / `l.f16.widen` without modifying `src/`.
-- **D10. Honest physical-device benchmarks:** One timing adapter per platform against llama.cpp, MLX, ExecuTorch, and whisper.cpp under [`alien-ml-mobile-bench-design.md`](alien-ml-mobile-bench-design.md).
+- **D1-D2:** pure Alien AOT packer (`lib/ml_mobile/`) turns GGUF, `ggml`, and `.safetensors` into one data-only `AMPK` package (zero code or shaders; executor-owned op enums and bounded immediates), validated and run by a small C11 + Typed Alien-S executor (`ext/ml_mobile/`).
+- **D3:** explicit ISA tiers (scalar, NEON, NEON+DotProd `sdot`, NEON+I8MM `smmla`, Wasm32 SIMD128, Wasm32 relaxed SIMD), bit-identical across all CPU tiers (Section 5).
+- **D4-D5:** pre-allocation admission and bounded memory (Section 7): owned executor allocations enforced exactly; platform overhead and Metal framework allocations measured and reported separately.
+- **D6-D8:** GGUF-compatible weights with AMPK activation blocks (Section 5); scoped Lean 4 proofs (`0 sorry`: integer bounds, alignment, layout index bijections, derived liveness/non-aliasing, initialization, row-preserving dataflow) bridged to C by differential tests (Section 10.1); `text` and `full` profiles strictly `< 200,000 B` per target.
+- **D9-D10:** Wave 7 pure-`.aln` kernels over landed AIR W13-D `v.sdot` / `l.f16.widen` without modifying `src/`; honest physical-device benchmarks against llama.cpp, MLX, ExecuTorch, and whisper.cpp (Section 11).
 
 ## 1. Goals, Non-Goals and Honest Boundaries
 
@@ -47,97 +24,85 @@
 
 ## 2. Ground Truth: What Exists Today
 
-- **x86 GGUF baseline:** [`ext/ml/rt_qdecode.h`](../../../ext/ml/rt_qdecode.h) (`rt_qd_quant_row`) runs `Q8_0`/`Q4_0` bit-identically across AVX-512 VNNI/AVX2/scalar ([`docs/ml.md`](../../ml.md#gguf-q8_0--q4_0-llama-inference-head-to-head-with-llamacpp): `Q8_0` decode `1.15x-1.49x`, prefill `3.05x-3.97x`; `Q4_0` decode `1.06x-1.76x`, prefill `1.86x-2.05x`, ~half RSS).
-- **Existing mobile & GPU artifacts:** [`ext/ml/rt_neon_ops.h`](../../../ext/ml/rt_neon_ops.h) (datacenter formats), [`tests/multi_target/mobile_ml_e2e_test.aln`](../../../tests/multi_target/mobile_ml_e2e_test.aln), [`lib/ml/runtime_ffi.aln`](../../../lib/ml/runtime_ffi.aln), [`ext/ml/rt_metal_ops.m`](../../../ext/ml/rt_metal_ops.m), and [`tests/ml/llm/m13_metal_msl_emu_test.aln`](../../../tests/ml/llm/m13_metal_msl_emu_test.aln).
-- **Reusable pure Alien modules & limits:**
-  - [`lib/ml/gguf.aln`](../../../lib/ml/gguf.aln) (needs streaming `fd-pread` + string arrays), [`lib/ml/safetensors.aln`](../../../lib/ml/safetensors.aln), [`lib/ml/llama3_tokenizer.aln`](../../../lib/ml/llama3_tokenizer.aln), [`lib/ml/sampling.aln`](../../../lib/ml/sampling.aln).
-  - Oracles & proofs: [`lib/num/fft.aln`](../../../lib/num/fft.aln), [`lib/dsp_spectral.aln`](../../../lib/dsp_spectral.aln), [`bench/verify/ml/ArenaPlanProofs.lean`](../../../bench/verify/ml/ArenaPlanProofs.lean).
-- **Compiler SIMD:** 128-bit `(vec T N)` ([AIR spec](../../air.md)) + landed [AIR Wave 13 design](../compiler/air-pareto-w13-design.md#8-track-w13-d-portable-vector-fma-dot-and-fp16) (`v.sdot`, `v.fma`, `--fp-contract off`, `l.f16.widen`, `u8-vec -> v.sdot`).
+- **x86 GGUF baseline:** [`ext/ml/rt_qdecode.h`](../../../ext/ml/rt_qdecode.h) (`rt_qd_quant_row`) runs `Q8_0`/`Q4_0` bit-identically across AVX-512 VNNI/AVX2/scalar ([`docs/ml.md`](../../ml.md#gguf-q8_0--q4_0-llama-inference-head-to-head-with-llamacpp): `Q8_0` decode `1.15x-1.49x`, `Q4_0` decode `1.06x-1.76x` vs llama.cpp).
+- **Existing artifacts:** [`ext/ml/rt_neon_ops.h`](../../../ext/ml/rt_neon_ops.h) (datacenter formats), [`tests/multi_target/mobile_ml_e2e_test.aln`](../../../tests/multi_target/mobile_ml_e2e_test.aln), [`lib/ml/runtime_ffi.aln`](../../../lib/ml/runtime_ffi.aln), [`ext/ml/rt_metal_ops.m`](../../../ext/ml/rt_metal_ops.m), [`tests/ml/llm/m13_metal_msl_emu_test.aln`](../../../tests/ml/llm/m13_metal_msl_emu_test.aln).
+- **Reusable pure modules:** [`lib/ml/gguf.aln`](../../../lib/ml/gguf.aln) (needs streaming `fd-pread` + string arrays), [`lib/ml/safetensors.aln`](../../../lib/ml/safetensors.aln), [`lib/ml/llama3_tokenizer.aln`](../../../lib/ml/llama3_tokenizer.aln), [`lib/ml/sampling.aln`](../../../lib/ml/sampling.aln).
+- **Oracles & proofs:** [`lib/num/fft.aln`](../../../lib/num/fft.aln), [`lib/dsp_spectral.aln`](../../../lib/dsp_spectral.aln), [`bench/verify/ml/ArenaPlanProofs.lean`](../../../bench/verify/ml/ArenaPlanProofs.lean).
+- **Compiler SIMD:** 128-bit `(vec T N)` ([AIR spec](../../air.md)) + landed [AIR Wave 13](../compiler/air-pareto-w13-design.md#8-track-w13-d-portable-vector-fma-dot-and-fp16) (`v.sdot`, `v.fma`, `--fp-contract off`, `l.f16.widen`, `u8-vec -> v.sdot`).
 
 ## 3. Architecture
 
-- **Packer (`lib/ml_mobile/`, `--caps none` core):** Streams checkpoints, repacks weights to target layout, emits `PLAN` + `MEMPLAN`, and runs the pure checker before writing `.ampk`.
-- **Executor (`ext/ml_mobile/`, C11 + freestanding Typed Alien-S leaves):** Validates untrusted `.ampk`, admits and zero-fills one slab, runs static thread pool; public API in `ext/ml_mobile/ampk.h`.
-- **Bindings (`lib/ml_mobile/rt.aln`):** `!ffi` `extern-c` wrappers over small integer handles.
-- **References (`lib/ml_mobile/ref_*.aln`, `--caps none`):** Bit-exact executable specification of Sections 5 and 7.7.
+- **Packer (`lib/ml_mobile/`, `--caps none` core):** streams checkpoints, repacks weights to target layout, emits `PLAN` + `MEMPLAN`, runs the pure checker before writing `.ampk`.
+- **Executor (`ext/ml_mobile/`, C11 + freestanding Typed Alien-S leaves):** validates untrusted `.ampk`, admits and zero-fills one slab, runs a static thread pool; public API in `ext/ml_mobile/ampk.h`. **Bindings** `lib/ml_mobile/rt.aln`: `!ffi` `extern-c` wrappers over small integer handles.
+- **References (`lib/ml_mobile/ref_*.aln`, `--caps none`):** bit-exact executable specification of Sections 5 and 7.7.
 
 ## 4. The AMPK v1 Package Format
 
-Full byte layouts live in [Appendix A](#appendix-a-byte-layouts).
+Byte layouts: [Appendix A](#appendix-a-byte-layouts).
 
-- **Container & limits:** Little-endian; 1,152-byte prefix (`128 B` header + `16 x 32 B` descriptors + `512 B` `META` fixed prefix). `META` is first; `WEIGHTS` follows all known structural sections (`align_up(prev_end, 2^align)`, zero gaps). All span checks use subtraction form (`size <= limit && offset <= limit - size`). File size `< 2^40` (`< 2^32` on Wasm32), offsets `< 2^48`, tensor dims `1..2^31-1`, reduction `<= 2^20`.
-- **Sections:** Required `META`, `TENSORS`, `WEIGHTS`, `PLAN`, `MEMPLAN`; optional `TOKENIZER`. Unknown sections require the optional flag (`<= 16 MiB` total). On-demand whole-file XXH64 via `ampk_verify_hash`.
-- **Weight layouts (`WEIGHTS` 64 KiB-aligned, disjoint 16 KiB-aligned spans `<= 1 GiB`):**
-  - Layout `0`: unchanged GGUF row-major blocks.
-  - Layouts `1` `(R=4, C=Bq)` & `2` `(R=8, C=8)` (`Q4_0`/`Q8_0`): interleaved row groups with separate `f16` scale array; `Q4_0` quant bytes XOR `0x88`.
-  - Layout `3` (`Q4_K`/`Q6_K`): split header array (`16 B`/`18 B`) and quant array (`128 B`/`192 B`), GGUF-identical total bytes.
-- **Safe opening:** Single `fd` for reads and `mmap`. `AMPK_WEIGHTS_COPY` (default, required on reader/Wasm32) copies into region 5; `AMPK_WEIGHTS_MAP` maps read-only (`NSFileProtectionCompleteUntilFirstUserAuthentication` on iOS for locked access). Major versions fail closed; minor versions only add optional kinds/flags/layouts.
+- **Container & limits:** little-endian; 1,152-byte prefix (`128 B` header + `16 x 32 B` descriptors + `512 B` `META` fixed prefix). `META` is first; `WEIGHTS` follows all known structural sections (`align_up(prev_end, 2^align)`, zero gaps). All span checks use subtraction form (`size <= limit && offset <= limit - size`). File size `< 2^40` (`< 2^32` on Wasm32), offsets `< 2^48`, tensor dims `1..2^31-1`, reduction `<= 2^20`.
+- **Sections:** required `META`, `TENSORS`, `WEIGHTS`, `PLAN`, `MEMPLAN`; optional `TOKENIZER`. Unknown sections require the optional flag (`<= 16 MiB` total). On-demand whole-file XXH64 via `ampk_verify_hash`.
+- **Weights (`WEIGHTS` 64 KiB-aligned, disjoint 16 KiB-aligned spans `<= 1 GiB`):** layouts `0..3` per Appendix A; layouts `1` `(R=4, C=Bq)` / `2` `(R=8, C=8)` (`Q4_0`/`Q8_0`) interleave row groups with a separate `f16` scale array; layout `3` (`Q4_K`/`Q6_K`) keeps GGUF-identical total bytes.
+- **Safe opening:** single `fd` for reads and `mmap`. `AMPK_WEIGHTS_COPY` (default, required on reader/Wasm32) copies into region 5; `AMPK_WEIGHTS_MAP` maps read-only (`NSFileProtectionCompleteUntilFirstUserAuthentication` on iOS for locked access). Major versions fail closed; minor versions only add optional kinds/flags/layouts.
 
 ## 5. Numerics Contract (CPU Tiers)
 
 All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 
 - **FP environment (`ampk_fenv.c`, `-frounding-math`, `-fno-lto`):** IEEE-754 binary32 (binary64 in sampler), RNE, no FMA (`-ffp-contract=off -fno-fast-math`, `#pragma STDC FP_CONTRACT OFF`). Every entry/worker saves, forces (`FPCR = 0`, `MXCSR = 0x1F80`), and restores FP control/status registers; exact `sqrt`/`div` only (no `frecpe`/`frsqrte`).
-- **Comparisons & elementary ops:** Checked-finite `max`/`min`/`relu` with fixed signed-zero bits; libm-free fixed binary32 polynomials for `exp`/`log`/`tanh`/`erf`/`sigmoid`; overflow-safe `expdiff(a, b)` for `a <= b`; packer-precomputed RoPE/trig tables; exact integer `f32 -> f16` RNE routine.
+- **Comparisons & elementary ops:** checked-finite `max`/`min`/`relu` with fixed signed-zero bits; libm-free fixed binary32 polynomials for `exp`/`log`/`tanh`/`erf`/`sigmoid`; overflow-safe `expdiff(a, b)` for `a <= b`; packer-precomputed RoPE/trig tables; exact integer `f32 -> f16` RNE routine.
 - **Weights & activations:** GGUF `Q8_0` (`34 B`/32), `Q4_0` (`18 B`/32), `Q4_K` (`144 B`/256), `Q6_K` (`210 B`/256), `F16`, `F32`. AMPK activation blocks:
   - `A8_32` (`36 B`: `f16 d`, `i16 s`, `i8 q[32]`, for `Q4_0`/`Q8_0`/`Q8_0` KV): any NaN/inf input -> `AMPK_ERR_NONFINITE`; `amax = max |x|`, `h = f16(amax / 127)` via the integer narrowing routine (`h` infinite -> `AMPK_ERR_RANGE`; `h == 0` -> all-zero block, `d = 0`, every `q = 0`). Otherwise `d = f32(h)` and the exact `s = sum q[j]` (int32) is recorded.
   - `A8_256` (`276 B`: `f32 d`, `i16 bsum[8]`, `i8 q[256]`, for `Q4_K`/`Q6_K`): same finiteness check; `amax > 2^64` -> `AMPK_ERR_RANGE`; `amax < 2^-80` -> all-zero block (`d = 0`); otherwise `d = f32(amax / 127)` and eight exact int32 group sums `bsum[g]`, one per 32 quants.
   - **Exact quantization order (both formats):** first `id = f32(127.0 / amax)` as its own correctly rounded binary32 division (finite: `h != 0` implies `amax > 127 * 2^-25`, and `A8_256` has `amax >= 2^-80`), then `q[j] = clamp(rne(x[j] * id), -127, 127)` with one rounded multiply. Never fold it into `x * 127 / amax` (multiply-first rounds differently).
-- **Exact accumulation order:** Exact `i32` block dots (`|S| <= 133,169,152` for `Q6_K`); `Q4_0`/`Q8_0` accumulate `f32(isum) * (dw * da)` across 2 interleaved lanes (`acc[0] + acc[1]`); `Q4_K`/`Q6_K` fold super-blocks identically; `F16`/`F32` and all `f32` reductions use 8 interleaved lanes folded in fixed binary tree order -- independent of tier, thread count, or batch chunk.
-- **Attention:** Static work item = `(query_pos, kv_head, sharing q_heads)`, tiled in ascending 64-key blocks (`expdiff` online softmax fold with 8-lane `l_t` and ascending `o_t[d]`), finishing with `O[d] / L` (`L >= 1`).
-- **Non-finite checkpoints (`AMPK_ERR_NONFINITE`):** Every `A8` input, every attention score, every comparison/elementary op input, `KV_WRITE`/`F16` narrowing, host audio input, and all API outputs / persistent role buffers before reporting success.
-- **Reference (`ref_*.aln`):** Executes binary32 via `f64` + bit-level RNE narrowing (never `f32-vec-dot`/`f32-vec-sum` per [language guide](../../language-guide.md#numeric--vector-semantics)).
+- **Exact accumulation order:** exact `i32` block dots (`|S| <= 133,169,152` for `Q6_K`); `Q4_0`/`Q8_0` accumulate `f32(isum) * (dw * da)` across 2 interleaved lanes (`acc[0] + acc[1]`); `Q4_K`/`Q6_K` fold super-blocks identically; `F16`/`F32` and all `f32` reductions use 8 interleaved lanes folded in fixed binary tree order, independent of tier, thread count, or batch chunk.
+- **Attention:** static work item `(query_pos, kv_head, sharing q_heads)`, tiled in ascending 64-key blocks (`expdiff` online softmax fold with 8-lane `l_t` and ascending `o_t[d]`), finishing with `O[d] / L` (`L >= 1`).
+- **Non-finite checkpoints (`AMPK_ERR_NONFINITE`):** every `A8` input, attention score, comparison/elementary op input, `KV_WRITE`/`F16` narrowing, host audio input, and all API outputs / persistent role buffers before reporting success.
+- **Reference (`ref_*.aln`):** executes binary32 via `f64` + bit-level RNE narrowing (never `f32-vec-dot`/`f32-vec-sum` per [language guide](../../language-guide.md#numeric--vector-semantics)).
 
 ## 6. Static Plan and Memory Plan
 
-- **Programs & ops (`STEP` `1 <= n <= P`, `AUDIO_ENCODE`, `VAD_STEP`, `IMAGE_ENCODE`, 64 B records):**
-  - Shared: `EMBED`, `RMSNORM`, `LAYERNORM`, `HEAD_RMSNORM`, `QUANT_A8`, `MATMUL`, `ADD`, `MUL`.
-  - Text: `ROPE`, `KV_WRITE`, `ATTN`, `LOGITS`, `LOGIT_RULES`, fused norm+quant / QKV / gate+up+`SWIGLU`.
-  - Speech & Vision: `STFT_POWER`, `MEL_LOG`, `CONV1D`, `MAGNITUDE`, `REFLECT_PAD`, `CROSS_KV`, `CROSS_ATTN`, `CONCAT`, `COPY`, `LSTM`, `RELU`, `SIGMOID`; `IMAGE_NORM`, `PATCH_EMBED`, `CLS_PREPEND`, `POOL`, `L2_NORM`.
+- **Programs & ops (`STEP` `1 <= n <= P`, `AUDIO_ENCODE`, `VAD_STEP`, `IMAGE_ENCODE`, 64 B records):** shared `EMBED`, `RMSNORM`, `LAYERNORM`, `HEAD_RMSNORM`, `QUANT_A8`, `MATMUL`, `ADD`, `MUL`; text `ROPE`, `KV_WRITE`, `ATTN`, `LOGITS`, `LOGIT_RULES`, fused norm+quant / QKV / gate+up+`SWIGLU`.
+  - Speech & vision: `STFT_POWER`, `MEL_LOG`, `CONV1D`, `MAGNITUDE`, `REFLECT_PAD`, `CROSS_KV`, `CROSS_ATTN`, `CONCAT`, `COPY`, `LSTM`, `RELU`, `SIGMOID`, `IMAGE_NORM`, `PATCH_EMBED`, `CLS_PREPEND`, `POOL`, `L2_NORM`.
 - **Views & footprints:** 32 B view records (`buffer` or read-only whole `tensor`, row mode `const`/`n`/`one`, aligned `offset`/`stride`/`row_bytes`, overflow-checked bounds). Strict representation typing (`F32`/`F16`/`I32`/`U8`/`A8_32`/`A8_256`), non-overlapping read/write views unless declared identical in-place, and direct region-3/role access for `KV_WRITE`, `ATTN`, `CROSS_KV`, `CROSS_ATTN`, `LOGITS`, `LOGIT_RULES`.
-- **Six-region 64 KiB-aligned slab:** (0) State + 64 KiB bounce buffer, (1) Structure + rank bitmap + special-token trie + checker workspace, (2) Static `MEMPLAN` buffers (16 KiB-aligned), (3) KV cache `2 * layers * kv_heads * eff_ctx * kv_row_bytes` (text/Whisper only), (4) Scratch `eff_threads * per_thread_bytes`, (5) Weights copy (`COPY` mode).
-- **Roles & derived-liveness checker:**
-  - Persistent buffers map 1:1 to roles (`TOKENS_IN`, `PCM_IN`, `RGB_IN`, `LOGITS_OUT`, `EMBEDDING_OUT`, `VAD_PROB_OUT`, `TOKEN_HISTORY`, `ENCODER_KV`, `VAD_STATE`, `VAD_STAGE`, `SAMPLER_SCRATCH`, `TOKENIZER_SCRATCH`, `LOGIT_MASK`).
-  - Checker predicates: (1) static alignment/bounds, (2) role sizes & complete writes, (3) latest-writer initialization coverage (`<= 256` refs/buf, `<= 16` recent writes), (4) pairwise disjointness of overlapping live intervals, (5) view/footprint/scratch rules, (6) region 3/4 & `ENCODER_KV` bounds, (7) `STEP` row-preserving dataflow (`prefill(n) == n x append`).
+- **Six-region 64 KiB-aligned slab:** (0) state + 64 KiB bounce buffer, (1) structure + rank bitmap + special-token trie + checker workspace, (2) static `MEMPLAN` buffers (16 KiB-aligned), (3) KV cache `2 * layers * kv_heads * eff_ctx * kv_row_bytes` (text/Whisper only), (4) scratch `eff_threads * per_thread_bytes`, (5) weights copy (`COPY` mode).
+- **Roles:** persistent buffers map 1:1 to roles (`TOKENS_IN`, `PCM_IN`, `RGB_IN`, `LOGITS_OUT`, `EMBEDDING_OUT`, `VAD_PROB_OUT`, `TOKEN_HISTORY`, `ENCODER_KV`, `VAD_STATE`, `VAD_STAGE`, `SAMPLER_SCRATCH`, `TOKENIZER_SCRATCH`, `LOGIT_MASK`).
+- **Derived-liveness checker predicates:** (1) static alignment/bounds, (2) role sizes & complete writes, (3) latest-writer initialization coverage (`<= 256` refs/buf, `<= 16` recent writes), (4) pairwise disjointness of overlapping live intervals, (5) view/footprint/scratch rules, (6) region 3/4 & `ENCODER_KV` bounds, (7) `STEP` row-preserving dataflow (`prefill(n) == n x append`).
 - **Sizing example:** Llama 3.2 1B (`16` layers, `8` KV heads, `head_dim = 64`, `T_max = 4096`): KV `128 MiB` (`F16`) or `68 MiB` (`Q8_0`).
 
 ## 7. The Executor
 
-- **Source layout & freestanding Typed Alien-S leaves:**
-  - C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,ffi,run,pool,sample,tok,audio,image,wasm,wasi}.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`.
+- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,ffi,run,pool,sample,tok,audio,image,wasm,wasi}.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`.
   - 6 hidden zero-libc/zero-reloc Typed Alien-S leaves (`open_native_{fits,proc}.o`, `metal_meta_native.o`, `metal_e3_native.o`, `host_e3_native.o`, Apple `metal_apple_e3_native.o`) from `lib/ml_mobile/{open,metal}_native.aln` and `lib/ml_mobile_{host,metal}_native.aln` built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`).
-- **ISA flags & dispatch:** Exact per-unit `-march` flags; runtime feature gating via `getauxval(AT_HWCAP/2)` (Linux/Android) and `sysctl` (Apple); Android linked with `-Wl,-z,max-page-size=16384` ([multi-target guide](../../multi-target.md#2-object-emission-library-mode--host-link-flags)).
-- **Public API & state machines (`ampk.h`):**
-  - Lifecycle: `ampk_open_{path,fd,reader}`, `ampk_budget`, `ampk_verify_hash`, `ampk_close`. Errors populate `ampk_err` (`AMPK_ERR_{FORMAT,ARG,UNSUPPORTED,MEMORY,NONFINITE,RANGE,BACKEND,MAP,MASKED}`).
-  - Text machine (`EMPTY` / `READY` / `NO_LOGITS` / `POISONED` ): `ampk_prefill`, `ampk_append`, `ampk_sample`, `ampk_logits`, `ampk_reset(keep_pos)`. Whisper gates decoder behind `ENC_NONE` /`ENC_VALID` (`ampk_audio_encode`) and enforces Whisper prompt grammar. VAD stages into `VAD_STAGE` and commits to `VAD_STATE` only on success (`ampk_vad_step`). Vision validates `1 <= w, h <= 4096` (`ampk_image_embed`). Tokenizer caps input at
-    `65,536 B` (`ampk_tokenize`, `AMPK_TOK_PARSE_SPECIAL` ).
-- **Open & admission sequence:**
-  - Steps 1-4: open single `fd`, stack-read `1,152 B` prefix, compute `B_cpu`/`B_metal`, and under process lock verify `available` and cgroup `memory.max - memory.current` against `reserved + B + margin(B)` (`margin = max(32 MiB, B/20, host_margin)`), selecting Metal or CPU without credit double-counting.
-  - Steps 5-10: reserve 64 KiB-aligned slab, single-cursor read + full validation (canonical views, tight buffers/region, kind sets) + zero-fill regions 2-4, copy or `mmap` `WEIGHTS`, spawn `eff_threads` OS-guarded stacks, init Metal if admitted, and retain `B` in ledger until `ampk_close`.
-- **Hot-interval zero-alloc & threads:** Zero `malloc`/`mmap`/thread/`memory.grow` between `ampk_open` and `ampk_close` (audited via interposition, `strace`, and single-`memory.grow` Wasm decode); sense-reversing spin+futex/condvar pool with `cpufreq` big-core pinning (Android) or user-interactive QoS (Apple).
-- **Sampler (`ampk_sample.c`, oracle `ref_sample.aln`):** Deterministic binary64 pipeline (repetition penalty -> greedy if `temp == 0` -> descending sort + `top_k` -> max-shifted `exp` softmax -> `top_p` -> `min_p` -> Philox-4x32-10 draw) entirely inside `SAMPLER_SCRATCH`.
-- **Tokenizer (`ampk_tok.c`):** Family-specific byte-level BPE scanners (Llama 3, Qwen2/3 NFC, SmolLM2, Whisper decode-only) over package-embedded Unicode tables, binary-searched `(left, right)` merges, special-token trie (`<= 1,024` specials), bounded heap in `TOKENIZER_SCRATCH`.
-- **Wasm32 host interface & bindings:** Two-stage async open (`ampk_wasm_open_{begin,write,finish,abort}`, `8 MiB` staging buffer, single `memory.grow`, reused linear memory across opens; separate SIMD128 & relaxed-SIMD `.wasm` modules). `lib/ml_mobile/rt.aln` exposes fixnum-handle `!ffi` bindings with zero Alien-heap per-token allocation.
-- **Footprint budget:** Profiles `text`, `speech`, `vision`, `full` strictly `< 200,000 B` across Apple (`-dead_strip` segment delta), Android/Linux (stripped `.so` + JNI), browser (`.wasm` + minified JS), and WASI.
+- **ISA flags & dispatch:** exact per-unit `-march` flags; runtime gating via `getauxval(AT_HWCAP/2)` (Linux/Android) and `sysctl` (Apple); Android linked with `-Wl,-z,max-page-size=16384` ([multi-target guide](../../multi-target.md#2-object-emission-library-mode--host-link-flags)).
+- **Public API & state machines (`ampk.h`):** lifecycle `ampk_open_{path,fd,reader}`, `ampk_budget`, `ampk_verify_hash`, `ampk_close`; errors populate `ampk_err` (`AMPK_ERR_{FORMAT,ARG,UNSUPPORTED,MEMORY,NONFINITE,RANGE,BACKEND,MAP,MASKED}`).
+  - Text machine (`EMPTY` / `READY` / `NO_LOGITS` / `POISONED`): `ampk_prefill`, `ampk_append`, `ampk_sample`, `ampk_logits`, `ampk_reset(keep_pos)`. Whisper gates the decoder behind `ENC_NONE` / `ENC_VALID` (`ampk_audio_encode`) and enforces Whisper prompt grammar.
+  - VAD stages into `VAD_STAGE` and commits to `VAD_STATE` only on success (`ampk_vad_step`). Vision validates `1 <= w, h <= 4096` (`ampk_image_embed`). Tokenizer caps input at `65,536 B` (`ampk_tokenize`, `AMPK_TOK_PARSE_SPECIAL`).
+- **Open & admission:** steps 1-4 open a single `fd`, stack-read the `1,152 B` prefix, compute `B_cpu`/`B_metal`, and under a process lock verify `available` and cgroup `memory.max - memory.current` against `reserved + B + margin(B)` (`margin = max(32 MiB, B/20, host_margin)`), selecting Metal or CPU without credit double-counting.
+  - Steps 5-10 reserve the 64 KiB-aligned slab, single-cursor read + full validation (canonical views, tight buffers/region, kind sets) + zero-fill regions 2-4, copy or `mmap` `WEIGHTS`, spawn `eff_threads` OS-guarded stacks, init Metal if admitted, and retain `B` in the ledger until `ampk_close`.
+- **Hot-interval zero-alloc & threads:** zero `malloc`/`mmap`/thread/`memory.grow` between `ampk_open` and `ampk_close` (audited via interposition, `strace`, and single-`memory.grow` Wasm decode); sense-reversing spin+futex/condvar pool with `cpufreq` big-core pinning (Android) or user-interactive QoS (Apple).
+- **Sampler (`ampk_sample.c`, oracle `ref_sample.aln`):** deterministic binary64 pipeline (repetition penalty -> greedy if `temp == 0` -> descending sort + `top_k` -> max-shifted `exp` softmax -> `top_p` -> `min_p` -> Philox-4x32-10 draw) entirely inside `SAMPLER_SCRATCH`.
+- **Tokenizer (`ampk_tok.c`):** family-specific byte-level BPE scanners (Llama 3, Qwen2/3 NFC, SmolLM2, Whisper decode-only) over package-embedded Unicode tables, binary-searched `(left, right)` merges, special-token trie (`<= 1,024` specials), bounded heap in `TOKENIZER_SCRATCH`.
+- **Wasm32 host interface:** two-stage async open (`ampk_wasm_open_{begin,write,finish,abort}`, `8 MiB` staging buffer, single `memory.grow`, linear memory reused across opens; separate SIMD128 & relaxed-SIMD `.wasm` modules). `lib/ml_mobile/rt.aln` exposes fixnum-handle `!ffi` bindings with zero Alien-heap per-token allocation.
+- **Footprint budget:** profiles `text`, `speech`, `vision`, `full` strictly `< 200,000 B` across Apple (`-dead_strip` segment delta), Android/Linux (stripped `.so` + JNI), browser (`.wasm` + minified JS), and WASI.
 
 ## 8. Kernels per Tier
 
-- **Decode (GEMV):** Memory-bound; NEON widening `smull`/`sadalp`, DotProd `sdot` over layout 1 (4-row reuse), Wasm SIMD128 `extmul`/`dot_i16x8_s`, Wasm relaxed SIMD `i32x4.relaxed_dot_i8x16_i7x16_add_s` with unsigned `Q4_0` nibbles and `-8 * s` correction. Interleaved `Q4_0` XOR-`0x88` enables sign-extended `16 * q` shifts. I8MM unused for 1-row decode.
-- **Prefill (GEMM):** Compute-bound; I8MM `smmla` 8x4 tiles over layout 2, NEON/DotProd 4x4 tiles, the exact Section 5 attention contract across call boundaries.
+- **Decode (GEMV):** memory-bound; NEON widening `smull`/`sadalp`, DotProd `sdot` over layout 1 (4-row reuse), Wasm SIMD128 `extmul`/`dot_i16x8_s`, Wasm relaxed SIMD `i32x4.relaxed_dot_i8x16_i7x16_add_s` with unsigned `Q4_0` nibbles and `-8 * s` correction. Interleaved `Q4_0` XOR-`0x88` enables sign-extended `16 * q` shifts. I8MM unused for 1-row decode.
+- **Prefill (GEMM):** compute-bound; I8MM `smmla` 8x4 tiles over layout 2, NEON/DotProd 4x4 tiles, the exact Section 5 attention contract across call boundaries.
 - **KV cache:** `[layer][kv_head][pos][head_dim]`; `Q8_0` KV requires `head_dim % 32 == 0` and `<= 1%` PPL delta + `>= 99%` top-1 agreement vs `F16`.
 - **8.4 Metal (text `STEP`, strict profile `metal-strict-v1`):** Exact CPU-matching set (norms, attention, quant, KV, RoPE, embed, add/mul/act) + bounded matrix set (decode/prefill, including `MATMUL` and `LOGITS`).
-  Pre-bias dot-product bound (for reduction length `K <= 2^20`, block count `nb`, `g(n) = n * 2^-24 / (1 - n * 2^-24)`, and `T` = sum of absolute values of exact product terms, counting `Q4_K` scale and minimum terms separately before cancellation): `|y_gpu - y_cpu| <= (g(K+4) + g(nb+4)) * T + K * 2^-126`.
-  Post-bias allowance: adding bias rounds once per backend, allowing up to `2^-24 * (|y_gpu_b| + |y_cpu_b|)` additional difference on the finite, rounded post-bias outputs `y_gpu_b`, `y_cpu_b` (plus `2^-149` if a biased result is subnormal).
-  Each `+`, `-`, `*` rounds once without contraction or subnormal flushing (`metal-strict-v1` rejects families that fail the offline subnormal suite or flush subnormals; bounded-FTZ Apple Silicon GPUs are qualified separately under `metal-ftz-v1` in [`alien-ml-mobile-metal-ftz-addendum.md`](alien-ml-mobile-metal-ftz-addendum.md)).
-  Device/OS qualification table + open-time contraction/div/sqrt/randomized probe; greedy argmax on GPU; one synchronous command buffer per step; C++ dual-compile shim for Linux CI.
+  - Pre-bias dot-product bound (for reduction length `K <= 2^20`, block count `nb`, `g(n) = n * 2^-24 / (1 - n * 2^-24)`, and `T` = sum of absolute values of exact product terms, counting `Q4_K` scale and minimum terms separately before cancellation): `|y_gpu - y_cpu| <= (g(K+4) + g(nb+4)) * T + K * 2^-126`.
+  - Post-bias allowance: adding bias rounds once per backend, allowing up to `2^-24 * (|y_gpu_b| + |y_cpu_b|)` additional difference on the finite, rounded post-bias outputs `y_gpu_b`, `y_cpu_b` (plus `2^-149` if a biased result is subnormal).
+  - Each `+`, `-`, `*` rounds once without contraction or subnormal flushing (`metal-strict-v1` rejects families that fail the offline subnormal suite or flush subnormals; bounded-FTZ Apple Silicon GPUs are qualified separately under `metal-ftz-v1` in [`alien-ml-mobile-metal-ftz-addendum.md`](alien-ml-mobile-metal-ftz-addendum.md)).
+  - Device/OS qualification table + open-time contraction/div/sqrt/randomized probe; greedy argmax on GPU; one synchronous command buffer per step; C++ dual-compile shim for Linux CI.
 
 ## 9. Models
 
-- **Text (`bench/ml_mobile/models.json`):** Mandatory Wave 1 artifact Llama 3.2 1B `Q4_0` (`--pure`); Llama 3.2 1B/3B, Qwen2.5 0.5B/1.5B, Qwen3 0.6B/1.7B, SmolLM2 360M (`F32`/`F16`/`BF16`->`F32`/`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`).
-- **Whisper (`AUDIO_ENCODE` + `STEP`):** tiny/base (`F16`/`Q8_0` `ggml`); log-mel `<= 1e-3` max abs error and identical `LOGIT_RULES` masks vs whisper.cpp.
-- **Silero VAD v5 (`VAD_STEP`):** 64-sample context + 512-sample chunk @ 16 kHz; speech prob within `1e-3` of whisper.cpp.
+- **Text (`bench/ml_mobile/models.json`):** mandatory Wave 1 artifact Llama 3.2 1B `Q4_0` (`--pure`); Llama 3.2 1B/3B, Qwen2.5 0.5B/1.5B, Qwen3 0.6B/1.7B, SmolLM2 360M (`F32`/`F16`/`BF16`->`F32`/`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`).
+- **Whisper (`AUDIO_ENCODE` + `STEP`):** tiny/base (`F16`/`Q8_0` `ggml`); log-mel `<= 1e-3` max abs error and identical `LOGIT_RULES` masks vs whisper.cpp. **Silero VAD v5 (`VAD_STEP`):** 64-sample context + 512-sample chunk @ 16 kHz; speech prob within `1e-3` of whisper.cpp.
 - **Vision (`IMAGE_ENCODE`):** SigLIP base-patch16-224 & CLIP ViT-B/32 (`.safetensors` `F16`/`Q8_0`); cosine `>= 0.999` (`Q8_0`) / `>= 0.9999` (`F16`) vs FP32 over 100 pinned images.
-- **Licenses:** Zero committed weights or comparator binaries; CI uses synthetic fixed-seed models.
+- **Licenses:** zero committed weights or comparator binaries; CI uses synthetic fixed-seed models.
 
 ## 10. Verification and Testing
 
@@ -146,7 +111,6 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 - **Extracted contracts:** `lib/ml_mobile/verify_{quant,layout,plan}.aln` (pure `requires`/`ensures` over `i64`/`int`, mirroring [`lib/ml/verify_infer.aln`](../../../lib/ml/verify_infer.aln)) extract via `alien-lean` to `bench/verify/ml_mobile/MlMobile{Quant,Layout,Plan}Contracts.lean`.
 - **Hand-written Init-only proofs:** `bench/verify/ml_mobile/MlMobile{Quant,Layout,Plan}Proofs.lean` prove nonlinear products, block sums, inductions, and layout bijections with zero external imports.
 - **Fail-closed gate (`make verify-ml-mobile`):** Fails without `lean`, checks byte-exact extraction freshness (`check_manifest.aln`), verifies `0 sorry`, audits `#print axioms _root_.<name>` across all 6 files against `bench/verify/ml_mobile/theorems.txt` via `./bench/verify/run_verify.aln --verify-acr-file`. Differential tests bridge the Lean models to the C validator.
-
 - **Tests (`tests/ml_mobile/run_ml_mobile_tests.aln`, `--fast`/`--full`, parallel):**
   - Bit-exact kernels (`qemu-aarch64`), CPU feature dispatch (`cortex-a53`/`a76`), FP env save/restore, signed-zero checks, whole-model `prefill(n) == n x append` parity across `1..8` threads.
   - Plan/dataflow/nonfinite/alignment negatives, positive plans per model kind, Whisper prompt grammar & `P > 1`, state-machine poison/rollback, hostile package fuzzing + mutating files, Wasm memory ceiling/reuse, sampler/tokenizer/Metal oracles.
@@ -156,23 +120,18 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 
 Measurements follow this section; verdict rules live in [`alien-ml-mobile-bench-design.md`](alien-ml-mobile-bench-design.md).
 
-- **Classes:** Format-matched (`llama.cpp` same GGUF, `whisper.cpp` same `ggml`) vs system (MLX 4-bit g64, ExecuTorch 8a4w, `mlx-whisper`, vision).
-- **Arms & timing:** One timing adapter per platform (`C`/`Python`, iOS/Android host apps, per-engine browser context) timing prompt submission to token callback; free-running (mandatory for decode headlines) and fixed-continuation; explicit lookahead uncertainty (`<= 5%` for equal-work rows); `matched` and `best` configs; pinned core affinity/QoS; 10 interleaved runs after 2 warmups (fresh process/app per run, 60 s phone cooldown).
-- **Metrics:** Decode tok/s (`128` gen after `128`/`1024` prompt), prefill tok/s & warm/cold TTFT (empty & warm shader cache), `rss_peak` (`VmHWM`/`ru_maxrss`) & `charged_peak` (`phys_footprint` / `RssAnon+swap`), weight traffic, profile footprint, and fixed 4,096-token sliding-window perplexity/top-1 quality.
-- **Release matrix & reporting:** Physical Mac, iPhone, Android 15 ARM64 phone, and Linux/Android Chrome (`bench/ml_mobile/results_<platform>.json`, [Appendix C](#appendix-c-benchmark-result-schema)); Light/Dark SVGs rendered by `bench/ml_mobile/gen_charts.aln --check` into `docs/assets/bench/ml/ml-mobile-*.svg` ([writing style guide](../../writing-style-guide.md#5-visual-assets-banners--svg-chart-grids)).
+- **Classes:** format-matched (`llama.cpp` same GGUF, `whisper.cpp` same `ggml`) vs system (MLX 4-bit g64, ExecuTorch 8a4w, `mlx-whisper`, vision).
+- **Arms & timing:** one timing adapter per platform (`C`/`Python`, iOS/Android host apps, per-engine browser context) timing prompt submission to token callback; free-running (mandatory for decode headlines) and fixed-continuation; explicit lookahead uncertainty (`<= 5%` for equal-work rows); `matched` and `best` configs; pinned core affinity/QoS; 10 interleaved runs after 2 warmups (fresh process/app per run, 60 s phone cooldown).
+- **Metrics:** decode tok/s (`128` gen after `128`/`1024` prompt), prefill tok/s & warm/cold TTFT (empty & warm shader cache), `rss_peak` (`VmHWM`/`ru_maxrss`) & `charged_peak` (`phys_footprint` / `RssAnon+swap`), weight traffic, profile footprint, and fixed 4,096-token sliding-window perplexity/top-1 quality.
+- **Release matrix & reporting:** physical Mac, iPhone, Android 15 ARM64 phone, and Linux/Android Chrome (`bench/ml_mobile/results_<platform>.json`, [Appendix C](#appendix-c-benchmark-result-schema)); Light/Dark SVGs rendered by `bench/ml_mobile/gen_charts.aln --check` into `docs/assets/bench/ml/ml-mobile-*.svg` ([writing style guide](../../writing-style-guide.md#5-visual-assets-banners--svg-chart-grids)).
 
 ## 12. Waves and Exit Criteria
 
-- **Wave 1 (foundations):** GGUF streaming reader, `Q4_0`/`Q8_0` layouts 0-1, references, plan/memplan/checker, `W1` proofs, scalar/NEON/DotProd tiers, Mac `Q4_0` llama.cpp parity & size prototype.
-- **Wave 2 (CPU perf & mobile builds):** I8MM layout 2, `Q4_K`/`Q6_K` layout 3, `Q8_0` KV, pool & fusions, BPE tokenizer, iOS/Android builds + JNI + `rt.aln`, CPU resource gates.
-- **Wave 3 (Wasm32):** SIMD128 + relaxed-SIMD modules, two-stage async open, browser/WASI loaders & timing page.
-- **Wave 4 (Metal):** Text `STEP` kernels, single command buffer, qualification/probe, Mac & iPhone Metal rows + memory stress.
-- **Wave 5 (Whisper & Silero VAD):** `ggml` reader, STFT/mel/encoder/decoder/logit rules, VAD state machine.
-- **Wave 6 (Vision):** `.safetensors` reader, SigLIP & CLIP programs.
-- **Wave 7 (Alien-native kernels):**
-  - Pure-`.aln` `Q8_0` kernels in [`lib/ml_mobile/kernels_q8.aln`](../../../lib/ml_mobile/kernels_q8.aln) (`--caps none --strict-types`), linked via [`tests/ml_mobile/w7_lib_entry.aln`](../../../tests/ml_mobile/w7_lib_entry.aln), [`tests/ml_mobile/rt_w7_harness.aln`](../../../tests/ml_mobile/rt_w7_harness.aln), and [`tests/ml_mobile/w7_bridge.c`](../../../tests/ml_mobile/w7_bridge.c).
-  - Wasm & bit-exact harnesses: [`tests/ml_mobile/w7_wasm_test.aln`](../../../tests/ml_mobile/w7_wasm_test.aln), [`tests/ml_mobile/w7_wasm_shim.mjs`](../../../tests/ml_mobile/w7_wasm_shim.mjs), and [`tests/ml_mobile/test_kernels_bitexact.aln`](../../../tests/ml_mobile/test_kernels_bitexact.aln).
-  - Measurements in [`bench/ml_mobile/w7_kernel_measurements.json`](../../../bench/ml_mobile/w7_kernel_measurements.json); 6 compiler-gap reproducers in [`tests/ml_mobile/w7_compiler_gaps.aln`](../../../tests/ml_mobile/w7_compiler_gaps.aln) tracked in [`docs/internals.md`](../../internals.md#correctness--parity-open).
+- **Waves 1-6:** (1) foundations: GGUF streaming reader, `Q4_0`/`Q8_0` layouts 0-1, references, plan/memplan/checker, `W1` proofs, scalar/NEON/DotProd tiers, Mac `Q4_0` llama.cpp parity & size prototype; (2) CPU perf & mobile builds: I8MM layout 2, `Q4_K`/`Q6_K` layout 3, `Q8_0` KV, pool & fusions, BPE tokenizer, iOS/Android builds + JNI + `rt.aln`, CPU resource gates; (3) Wasm32: SIMD128 + relaxed-SIMD modules, two-stage async open, browser/WASI loaders & timing page;
+  - (4) Metal: text `STEP` kernels, single command buffer, qualification/probe, Mac & iPhone Metal rows + memory stress; (5) Whisper & Silero VAD: `ggml` reader, STFT/mel/encoder/decoder/logit rules, VAD state machine; (6) Vision: `.safetensors` reader, SigLIP & CLIP programs.
+- **Wave 7 (Alien-native kernels):** pure-`.aln` `Q8_0` kernels in [`lib/ml_mobile/kernels_q8.aln`](../../../lib/ml_mobile/kernels_q8.aln) (`--caps none --strict-types`), linked via [`tests/ml_mobile/w7_lib_entry.aln`](../../../tests/ml_mobile/w7_lib_entry.aln), [`tests/ml_mobile/rt_w7_harness.aln`](../../../tests/ml_mobile/rt_w7_harness.aln), and [`tests/ml_mobile/w7_bridge.c`](../../../tests/ml_mobile/w7_bridge.c).
+  - Wasm & bit-exact harnesses: [`tests/ml_mobile/w7_wasm_test.aln`](../../../tests/ml_mobile/w7_wasm_test.aln), [`tests/ml_mobile/w7_wasm_shim.mjs`](../../../tests/ml_mobile/w7_wasm_shim.mjs), [`tests/ml_mobile/test_kernels_bitexact.aln`](../../../tests/ml_mobile/test_kernels_bitexact.aln).
+  - Measurements: [`bench/ml_mobile/w7_kernel_measurements.json`](../../../bench/ml_mobile/w7_kernel_measurements.json); 6 compiler-gap reproducers in [`tests/ml_mobile/w7_compiler_gaps.aln`](../../../tests/ml_mobile/w7_compiler_gaps.aln) tracked in [`docs/internals.md`](../../internals.md#correctness--parity-open).
   - Gap status: `gap-q8-u8-vsdot` and Wasm32 arena-LOS writability resolved; `gap-q4-0-nibble-dot`, `gap-q4-k-nibble-dot`, `gap-i8mm-smmla-tile`, `gap-wasm-relaxed-u4s8-dot`, `gap-runtime-dispatch-q8` tracked.
 
 ## 13. Ownership, Integration Allowlist and Gates
@@ -203,8 +162,7 @@ Measurements follow this section; verdict rules live in [`alien-ml-mobile-bench-
 
 35 target statements (`[E]` extracted `<name>_spec`, `[M]` hand-written Init-only):
 
-- **Quantization & kernels (`verify_quant.aln`, `MlMobileQuantProofs.lean`, 1-13):** `q8_0_block_dot_bound` (`<= 520,192`), `q4_0_block_dot_bound` (`<= 32,512`), `q4_0_xor_identity`, `q4_0_shifted_dot_bound`, `q4_k_subblock_dot_bound` (`<= 60,960`), `q4_k_superblock_bound` (`<= 30,723,840`), `q4_k_min_bound` (`<= 2,048,256`), `q4_k_scale_decode_range`, `q6_k_superblock_bound` (`<= 133,169,152`), `smmla_lane_bound`,
-  `relaxed_dot_correction`, `a8_bsum_bound` (`<= 4,064`), `[E] kv-row-index-bound`.
+- **Quantization & kernels (`verify_quant.aln`, `MlMobileQuantProofs.lean`, 1-13):** `q8_0_block_dot_bound` (`<= 520,192`), `q4_0_block_dot_bound` (`<= 32,512`), `q4_0_xor_identity`, `q4_0_shifted_dot_bound`, `q4_k_subblock_dot_bound` (`<= 60,960`), `q4_k_superblock_bound` (`<= 30,723,840`), `q4_k_min_bound` (`<= 2,048,256`), `q4_k_scale_decode_range`, `q6_k_superblock_bound` (`<= 133,169,152`), `smmla_lane_bound`, `relaxed_dot_correction`, `a8_bsum_bound` (`<= 4,064`), `[E] kv-row-index-bound`.
 - **Layouts (`verify_layout.aln`, `MlMobileLayoutProofs.lean`, 14-20):** `interleave_injective`, `interleave_extent`, `interleave_inverse`, `[E] scale-index-bound`, `layout_size_formula`, `row_partition_cover`, `span_cover`.
 - **Plan & memory (`verify_plan.aln`, `MlMobilePlanProofs.lean`, 21-35):** `range_disjoint_correct`, `derived_interval_correct`, `check_pairs_sound`, `affine_rows_endpoints`, `init_coverage_sound`, `view_in_bounds`, `[E] bounds-check-no-overflow`, `[E] align-up-correct`, `[E] regions-fit`, `tile_cover`, `[E] context-guard`, `role_writes_complete`, `step_row_equivalence`, `[E] scratch-fits`, `[E] encoder-kv-index-bound`.
 
