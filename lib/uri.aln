@@ -248,13 +248,13 @@
   ;; Find the first '%' or ASCII uppercase byte in s[i..n).
   (def- normalize-next-fold ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n (let ((b (byte s i))) (if (or (fx= b 37) (and (fx>= b 65) (fx<= b 90))) i (normalize-next-fold s (fx+ i 1) n)))))
-  ;; Lowercase and push a percent-free pure-ASCII slice s[i..hi) into out via inline 7B u56 + 4B u32 SWAR stores.
+  ;; Lowercase and push a percent-free pure-ASCII slice s[i..hi) into out via inline 8B u64 + 4B u32 SWAR stores.
   (def- push-lower-ascii! ((s str) (i i64) (hi i64) (out !strbuf)) -> !strbuf
     (cond
-      ((fx<= (fx+ i 7) hi)
-       (let* ((w (bytes-u56-at s i))
-              (up (fxand (fxxor (fx+ w 17802464409370431) (fx+ w 10455415605503269)) 36170086419038336)))
-         (push-lower-ascii! s (fx+ i 7) hi (strbuf-push-u56! out (fxor w (fxshr up 2))))))
+      ((fx<= (fx+ i 8) hi)
+       (let* ((w (bytes-u64-at s i))
+              (up (u64-and (u64-xor (u64+ w 4557430888798830399) (u64+ w 2676586395008836901)) 9259542123273814144)))
+         (push-lower-ascii! s (fx+ i 8) hi (strbuf-push-u64! out (u64-or w (u64-shr up 2))))))
       ((fx<= (fx+ i 4) hi)
        (let* ((w (bytes-u32-at s i))
               (up (fxand (fxxor (fx+ w 1061109567) (fx+ w 623191333)) 2155905152)))
@@ -656,7 +656,10 @@
           (let* ((b8 (fx- hi 8)) (bad (u64-shr (swar8-uri-bad (bytes-u64-at s b8) 1) (fxshl (fx- i b8) 3))))
             (if (u64= bad 0)
               (let ((fl (fxand st 16776975))) (if (not (fx= (fxand st 32) 0)) (values t rlo hi fl) (values t rlo rlo fl)))
-              (let ((j (fx+ i (fxshr (i64-ctz bad) 3)))) (rel-qf-stop! s rlo j hi st (byte s j))))))
+              (let* ((j (fx+ i (fxshr (i64-ctz bad) 3))) (b (byte s j)))
+                (if (and (fx= b 35) (fx= (fxand st 64) 0) (u64= (u64-and bad (u64- bad 1)) 0))
+                  (let ((fl (fxand st 16776975))) (if (not (fx= (fxand st 32) 0)) (values t rlo hi fl) (values t rlo rlo fl)))
+                  (rel-qf-stop! s rlo j hi st b))))))
          (t (rel-qf-stop! s rlo i hi st (byte s i)))))
       ((and (not (fx= (fxand st 16) 0)) (fx<= (fx+ i 8) hi))
        (let ((bad (swar8-uri-bad (bytes-u64-at s i) 0)))
@@ -675,7 +678,8 @@
                ((and (fx= __b 58) (fx<= (fx+ ,h 5) ,hi)
                      (let ((__pw (bytes-u32-at ,s (fx+ ,h 1)))) (fx= (fxand (fxor (fx- __pw 808464432) (fx+ __pw 1179010630)) 2155905152) 0))
                      (let ((__pb (if (fx< (fx+ ,h 5) ,hi) (byte ,s (fx+ ,h 5)) -1))) (or (fx= __pb 47) (fx= __pb -1) (fx= __pb 63) (fx= __pb 35))))
-                (scan-qf-base ,s (fx+ ,h 5) (fx+ ,h 5) ,hi -2))
+                (let ((__h5 (fx+ ,h 5)))
+                  (scan-qf-base ,s __h5 (if (and (fx< __h5 ,hi) (fx= (byte ,s __h5) 47)) (fx+ __h5 1) __h5) ,hi -2)))
                ((fx= __b -1) (values t ,h ,h ,h))
                ((fx= __b 63) (scan-qf-base ,s ,h (fx+ ,h 1) ,hi -1))
                ((fx= __b 35) (scan-qf-base ,s ,h (fx+ ,h 1) ,hi ,h))
@@ -724,6 +728,8 @@
                       ((fx= b 35) (scan-qf-base s (fxor aebq (fxshl (fx- j aebq) 40)) (fx+ j 1) hi j))
                       (t (values nil 0 0 0)))))))
          ((fx>= i hi) (values t aebq hi hi))
+         ((and (fx>= hi 8) (u64= (u64-shr (swar8-uri-bad (bytes-u64-at s (fx- hi 8)) 0) (fxshl (fx- i (fx- hi 8)) 3)) 0))
+          (values t aebq hi hi))
          (t (let ((b (byte s i)))
               (cond ((not (fx= (fxand (fast-lut! b) 2) 0)) (scan-qf-base s aebq (fx+ i 1) hi -2))
                     ((fx= b 63) (scan-qf-base s (fxor aebq (fxshl (fx- i aebq) 40)) (fx+ i 1) hi -1))
@@ -1186,9 +1192,9 @@
                                (cond
                                  (oclean (strbuf-push-slice! out s 0 aend))
                                  ((and (fx= hflags 0) (not (fx= port 443)))
-                                  (strbuf-push-slice! (strbuf-push-u32! (strbuf-push-u32! out 1886680168) 791624307) s 8 aend))
+                                  (strbuf-push-slice! (strbuf-push-u64! out (u64-or 3400000511170344040 0)) s 8 aend))
                                  (t
-                                  (let* (((out !strbuf) (strbuf-push-u32! (strbuf-push-u32! out 1886680168) 791624307))
+                                  (let* (((out !strbuf) (strbuf-push-u64! out (u64-or 3400000511170344040 0)))
                                          ((out !strbuf) (if (fx= (fxand hflags 1) 0) (strbuf-push-slice! out s 8 hend)
                                                           (push-lower-ascii! s 8 hend out))))
                                     (cond ((or (fx< port 0) (fx= port 443)) out)
