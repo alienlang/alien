@@ -2477,7 +2477,7 @@
     xs
     (xat-sort-bu-loop (xat-sort-bu-wrap xs nil))))
 
-;; Split NUL-delimited `find -P <darg> -mindepth 1 -print0` output into root-relative paths in tail-recursive O(N).
+;; Split NUL-delimited `find -P <darg> -print0` output into root-relative paths in tail-recursive O(N) (skipping `<darg>` itself).
 (def- xat-split-nul-rels (out pfx-len i n acc)
   (if (fx>= i n)
     (reverse acc)
@@ -2488,13 +2488,13 @@
         (xat-split-nul-rels out pfx-len nxt n (cons (sub out (fx+ i pfx-len) end) acc))
         (xat-split-nul-rels out pfx-len nxt n acc)))))
 
-;; Checked recursive directory enumeration via `find -P <darg> -mindepth 1 -print0`: distinguishes confirmed empty
-;; subdirectories (rc=0) from unreadable dirs (EACCES) and partial-read EIO (rc!=0) without following symlinks.
+;; Checked recursive directory enumeration via portable POSIX/BSD+GNU `find -P <darg> -print0`: distinguishes confirmed
+;; empty subdirectories (rc=0) from unreadable dirs (EACCES) and partial-read EIO (rc!=0) without following symlinks.
 ;; Returns `(cons t rel-paths)` or `(cons nil err-msg)`.
 (def xat-checked-find-tree (norm-root) (!fs-ro !exec !try)
   (let* ((darg (if (or (xat-startswith norm-root "/") (xat-startswith norm-root "./")) norm-root (cat "./" norm-root)))
          (pfx-len (if (equal darg "/") 1 (fx+ (len darg) 1)))
-         (tr (xa-try (lambda () (sys-exec (list "find" "-P" darg "-mindepth" "1" "-print0") "")))))
+         (tr (xa-try (lambda () (sys-exec (list "find" "-P" darg "-print0") "")))))
     (cond
       ((not (eq (at tr 0) 'ok)) (cons nil (cat "find exec failed on " norm-root)))
       ((not (fx= (nth 0 (at tr 1)) 0))
@@ -2504,15 +2504,33 @@
       (t (let ((out (nth 1 (at tr 1))))
            (cons t (xat-split-nul-rels out pfx-len 0 (len out) nil)))))))
 
-;; Checked bounded immediate-child directory emptiness probe (`find -P <darg> -mindepth 1 -maxdepth 1 -print -quit`):
-;; captures at most one path entry and returns 'empty, 'nonempty, or 'bad (EACCES/EIO/exec error).
+;; Escape POSIX `find -path` fnmatch metacharacters (`\`, `*`, `?`, `[`) in `s` in tail-recursive O(N).
+(def- xat-escape-find-glob ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let* ((c (byte s i))
+           (ch (sub s i (fx+ i 1)))
+           (esc (if (or (fx= c 92) (fx= c 42) (fx= c 63) (fx= c 91)) (cat "\\" ch) ch)))
+      (xat-escape-find-glob s (fx+ i 1) n (cons esc acc)))))
+
+;; Checked immediate-child directory emptiness probe (`lstat` non-symlink dir guard + bounded `find -P`):
+;; uses GNU `find -P <darg> -mindepth 1 -maxdepth 1 -print -quit` (stopping at the first entry) when supported, and falls
+;; back to portable POSIX/BSD one-level `find -P <darg> ! -path <escaped> -prune -print0` without GNU flags or sorting.
 (def xat-checked-dir-empty-state (norm-root) (!fs-ro !exec !try)
-  (let* ((darg (if (or (xat-startswith norm-root "/") (xat-startswith norm-root "./")) norm-root (cat "./" norm-root)))
-         (tr (xa-try (lambda () (sys-exec (list "find" "-P" darg "-mindepth" "1" "-maxdepth" "1" "-print" "-quit") "")))))
-    (cond
-      ((or (not (eq (at tr 0) 'ok)) (not (fx= (nth 0 (at tr 1)) 0))) 'bad)
-      ((equal (nth 1 (at tr 1)) "") 'empty)
-      (t 'nonempty))))
+  (if (not (xat-lstat-dir-p norm-root))
+    'bad
+    (let* ((darg (if (or (xat-startswith norm-root "/") (xat-startswith norm-root "./")) norm-root (cat "./" norm-root)))
+           (pr (xa-try (lambda () (sys-exec (list "find" "-P" "/dev/null" "-mindepth" "1" "-maxdepth" "1" "-print" "-quit") ""))))
+           (has-quit (and (eq (at pr 0) 'ok) (fx= (nth 0 (at pr 1)) 0)))
+           (cmd (if has-quit
+                  (list "find" "-P" darg "-mindepth" "1" "-maxdepth" "1" "-print" "-quit")
+                  (let ((pat (xat-escape-find-glob darg 0 (len darg) nil)))
+                    (list "find" "-P" darg "!" "-path" pat "-prune" "-print0"))))
+           (tr (xa-try (lambda () (sys-exec cmd "")))))
+      (cond
+        ((or (not (eq (at tr 0) 'ok)) (not (fx= (nth 0 (at tr 1)) 0))) 'bad)
+        ((equal (nth 1 (at tr 1)) "") 'empty)
+        (t 'nonempty)))))
 
 ;; True iff any relative path in `rels` starts with `pfx`.
 (def xat-rels-has-prefix-p (rels pfx)

@@ -767,8 +767,9 @@
                 "--symlink" "private/var" "/var" "--ro-bind" "/etc" "/private/etc" "--symlink" "private/etc" "/etc"
                 "--dir" "/System/Library/CoreServices" "--ro-bind" (cat tdir "/SystemVersion.plist")
                 "/System/Library/CoreServices/SystemVersion.plist")
+          ;; Include `mkfifo` (standard macOS `/usr/bin/mkfifo`) for Phase 0 `xat-phase0-walk-selfcheck`'s FIFO fixtures.
           (mh-emu-tools (list "sh" "bash" "awk" "cat" "cmp" "cp" "cut" "dirname" "git" "grep" "head" "id" "ln" "ls" "make"
-                              "mkdir" "mktemp" "od" "perl" "printenv" "readlink" "rm" "rmdir" "sed" "shasum" "sort" "tail" "touch" "tr" "true" "uname" "wc") nil)
+                              "mkdir" "mkfifo" "mktemp" "od" "perl" "printenv" "readlink" "rm" "rmdir" "sed" "shasum" "sort" "tail" "touch" "tr" "true" "uname" "wc") nil)
           (mh-emu-stub-args repo (list "stat" "mv" "chmod" "realpath" "dd" "find" "env") nil)
           (list "--ro-bind" (cat repo "/tests/multi_target/bsd_userland/dscl") "/usr/bin/dscl"
                 "--ro-bind" (cat repo "/tests/multi_target/bsd_userland/sha256sum") "/usr/bin/sha256sum"
