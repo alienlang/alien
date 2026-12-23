@@ -5,43 +5,17 @@
   (export wh-delta-append wh-delta-reset wh-delta-filter wh-admit-reply wh-table-field
           app-db-cards app-db-card-trees app-ssr-doc app-ui-status app-vfs-tab app-vfs-files app-tab-vfs-path app-tab-stack
           app-subtabs app-stack-open
-          app-rank-posts app-ml-eval-line app-val-eval-line app-wh-stats-line app-agent-ro-plan app-share-diff
+          app-rank-posts app-rank-commit app-ml-eval-line app-val-eval-line app-wh-stats-line app-agent-ro-plan
+          app-share-diff
           app-net-row-model app-table-meta app-ml-train-plan app-ml-epoch-line
           app-ml-commit-status app-ml-config-line app-ai-qa-line app-parse-route
           app-share-status app-share-restore-plan app-tab-meta app-ui-reload-err app-table-tree
-          app-confirm-card app-static-ui app-mdot)
+          app-confirm-card app-static-ui)
   (import sjson :as j)
   (import pg_step_kit :as sk)
   (import str :as s)
   (import pg_os_core :as osc)
   (import pg_view_tree :as vt)
-
-  ;; Construct UTF-8 middle dot (U+00B7 = C2 B7) from pure ASCII source.
-  (def- mdot () -> str
-    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 183)))
-
-  ;; Format arbitrary f64 (including negative, NaN, +/-Inf, and large magnitudes) to fixed 1..3 decimals without trapping.
-  (def- fmt-fixed ((v f64) (dp i64)) -> str
-    (if (not (f64= v v))
-      "NaN"
-      (let* ((neg (f64< v 0.0))
-             (av (if neg (f64- 0.0 v) v)))
-        (cond
-          ((not (f64= (f64- av av) 0.0)) (if neg "-Infinity" "Infinity"))
-          ((f64> av 1.0e14) (str v))
-          (t
-           (let* ((mul (cond ((fx= dp 1) 10) ((fx= dp 2) 100) (t 1000)))
-                  (sc (f64->int (f64+ (f64* av (f64 mul)) 0.5)))
-                  (whole (fx/ sc mul))
-                  (frac (fxmod sc mul))
-                  (sgn (if neg "-" ""))
-                  (fstr (cond
-                          ((fx= dp 1) (str frac))
-                          ((fx= dp 2) (if (fx< frac 10) (cat "0" (str frac)) (str frac)))
-                          (t (cond ((fx< frac 10) (cat "00" (str frac)))
-                                   ((fx< frac 100) (cat "0" (str frac)))
-                                   (t (str frac)))))))
-             (cat sgn (str whole) "." fstr)))))))
 
   ;; Format arbitrary f64 rounded to 0 decimal places safely without trapping on NaN, Inf, negative, or huge values.
   (def- fmt-f0 ((v f64)) -> str
@@ -54,22 +28,6 @@
           ((f64> av 1.0e14) (str v))
           (t (let ((n (f64->int (f64+ av 0.5))))
                (cat (if neg "-" "") (str n))))))))
-
-  ;; Format f64 to fixed 1 decimal place safely.
-  (def- fmt-f1 ((v f64)) -> str (fmt-fixed v 1))
-
-  ;; Public UTF-8 middle dot separator for status-bar metrics.
-  (def app-mdot () -> str (mdot))
-
-  ;; Format f64 to fixed 2 decimal places safely.
-  (def- fmt-f2 ((v f64)) -> str (fmt-fixed v 2))
-
-  ;; Format f64 to fixed 3 decimal places safely.
-  (def- fmt-f3 ((v f64)) -> str (fmt-fixed v 3))
-
-  ;; Convert reversed list to vector in O(N).
-  (def- rev-to-vec ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
-    (if (null xs) v (rev-to-vec (cdr xs) (fx- i 1) (put v i (car xs)))))
 
   ;; ---------------------------------------------------------------------------
   ;; AlienDW Warehouse Delta State Machine
@@ -87,12 +45,8 @@
   ;; Take last max-rows items from reversed list (the head of rev-list is the newest item!).
   (def- take-newest ((rev-xs (list any)) (rem i64) (acc (list any)) (cnt i64)) -> (vec any)
     (if (or (null rev-xs) (fx<= rem 0))
-      (if (fx= cnt 0) (vec) (fill-fwd acc 0 (vec-make cnt nil)))
+      (if (fx= cnt 0) (vec) (sk/list-vec acc))
       (take-newest (cdr rev-xs) (fx- rem 1) (cons (car rev-xs) acc) (fx+ cnt 1))))
-
-  ;; Fill vector forward from list in O(N).
-  (def- fill-fwd ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
-    (if (null xs) v (fill-fwd (cdr xs) (fx+ i 1) (put v i (car xs)))))
 
   ;; Filter delta array to matching epoch and keep at most max-rows newest entries.
   (def- keep-epoch-tail ((rows (vec any)) (ep i64) (max-rows i64)) -> (vec any)
@@ -209,13 +163,14 @@
                        (cat "<!doctype html><html><head><meta charset=\"utf-8\"><title>AlienWeb Plain Response</title></head><body><pre>"
                             (esc-html-lp body 0 (len body) (strbuf-new (fx+ (len body) 16)))
                             "</pre></body></html>")))
-           (meta-txt (cat "GET /p/" (str pid) " -> HTTP " (str status) " (" (fmt-f1 ms) " ms) via web.html SafeHtml")))
+           (meta-txt (cat "GET /p/" (str pid) " -> HTTP " (str status) " (" (sk/fmt-f1 ms)
+                          " ms) via web.html SafeHtml")))
       (put (sk/ok1 "meta" meta-txt) "html" doc-html)))
 
   ;; Build status label and metrics string for live Alien-UI hot reload.
   (def app-ui-status ((tape-turns i64) (schema-chg bool) (delta-used bool)
                       (amdp-len i64) (recomp-fns i64) (ambc-len i64) (ms f64) (shash str)) -> (map str any)
-    (let* ((md (mdot))
+    (let* ((md (sk/mdot))
            (sh8 (osc/clamp-utf8 shash 8))
            (label (cond
                     ((fx> tape-turns 0) (cat "Replayed " (str tape-turns) " gesture turns on live edit!"))
@@ -225,7 +180,7 @@
            (wire (if delta-used
                    (cat (str amdp-len) " B AMDP delta (" (str recomp-fns) " fn)")
                    (cat (str ambc-len) " B AMBC")))
-           (metrics (cat (fmt-f2 ms) " ms " md " " wire " " md " schema " sh8)))
+           (metrics (cat (sk/fmt-f2 ms) " ms " md " " wire " " md " schema " sh8)))
       (put (sk/ok1 "label" label) "metrics" metrics)))
 
   ;; The five editor tab IDs that own a canonical /apps/alienpic/ VFS file.
@@ -336,23 +291,32 @@
                         (strip-scores-lp sorted 0 n (vec-make n nil))))))
       (put (sk/ok1 "posts" ordered) "scoreMap" smap)))
 
+  ;; Online rank commit re-check: a refused AlienOS ML read gate (strict ok === true) denies, then a superseded
+  ;; worker / checkpoint (fresh = false) is stale; else {ok: true}.
+  (def app-rank-commit ((gate any) (fresh bool)) -> (map str any)
+    (cond
+      ((not (sk/r-ok gate)) (put (sk/err-map (sk/r-err gate "ERR_CAP_DENIED")) "denied" (j/json-true)))
+      ((not fresh) (put (sk/err-map "stale scoring checkpoint") "denied" (j/json-false)))
+      (t (sk/ok-map))))
+
   ;; Format Alien-ML evaluation summary banner text.
   (def app-ml-eval-line ((ev (map str any))) -> str
-    (let ((md (mdot)))
+    (let ((md (sk/mdot)))
       (cat "arch=" (j/jget-str ev "arch" "")
-           " " md " Eng AUC=" (fmt-f3 (j/jget-f64 ev "eng_auc" 0.0))
-           " (base " (fmt-f3 (j/jget-f64 ev "base_eng_auc" 0.0)) ")"
-           " " md " Vir AUC=" (fmt-f3 (j/jget-f64 ev "vir_auc" 0.0))
-           " (base " (fmt-f3 (j/jget-f64 ev "base_vir_auc" 0.0)) ")")))
+           " " md " Eng AUC=" (sk/fmt-f3 (j/jget-f64 ev "eng_auc" 0.0))
+           " (base " (sk/fmt-f3 (j/jget-f64 ev "base_eng_auc" 0.0)) ")"
+           " " md " Vir AUC=" (sk/fmt-f3 (j/jget-f64 ev "vir_auc" 0.0))
+           " (base " (sk/fmt-f3 (j/jget-f64 ev "base_vir_auc" 0.0)) ")")))
 
   ;; ML eval button status "Val Eval: Eng AUC=x.xxx, Vir AUC=y.yyy" (3-decimal fmt-fixed) for EVAL_SPLIT reply ev.
   (def app-val-eval-line ((ev any)) -> str
     (let ((d (if (and (mapp ev) (mapp (get-or ev "data" nil))) (get ev "data") (map))))
-      (cat "Val Eval: Eng AUC=" (fmt-f3 (j/jget-f64 d "eng_auc" 0.0)) ", Vir AUC=" (fmt-f3 (j/jget-f64 d "vir_auc" 0.0)))))
+      (cat "Val Eval: Eng AUC=" (sk/fmt-f3 (j/jget-f64 d "eng_auc" 0.0))
+           ", Vir AUC=" (sk/fmt-f3 (j/jget-f64 d "vir_auc" 0.0)))))
 
   ;; Format AlienDW Warehouse summary stats line.
   (def app-wh-stats-line ((sum (map str any)) (delta-cnt i64) (reset-ep i64)) -> str
-    (let ((md (mdot)))
+    (let ((md (sk/mdot)))
       (cat "users=" (str (j/jget-int sum "users_rows" 0))
            " " md " acct=" (str (j/jget-int sum "account_rows" 0))
            " " md " eng=" (str (j/jget-int sum "engagement_rows" 0))
@@ -402,7 +366,7 @@
   ;; Compute network inspector row badge class, latency label, detail header line, and row view tree.
   (def app-net-row-model ((method str) (path str) (status i64) (route str) (tx-id i64) (ms f64)) -> (map str any)
     (let* ((cls (cond ((fx< status 300) "pg-code-2xx") ((fx< status 500) "pg-code-4xx") (t "pg-code-5xx")))
-           (ms1 (fmt-f1 ms))
+           (ms1 (sk/fmt-f1 ms))
            (hdr (cat method " " path "  [" (str status) "]  route=" route
                      "  tx=#" (str tx-id) "  (" ms1 " ms)"))
            (row (vt/tnode "div" "pg-net-row" nil
@@ -412,15 +376,6 @@
                      "msText" (cat ms1 "ms"))
                 "detailHeader" hdr)
            "row" row)))
-
-  ;; Join string vector with comma-space separator.
-  (def- join-comma-lp ((xs (vec any)) (i i64) (sb !strbuf)) -> str
-    (if (fx>= i (len xs))
-      (strbuf-to-str sb)
-      (join-comma-lp xs (fx+ i 1)
-        (if (fx= i 0)
-          (strbuf-push-str! sb (str (at xs i)))
-          (strbuf-push-str! (strbuf-push-str! sb ", ") (str (at xs i)))))))
 
   ;; Replace LF newlines with " -> " for compact single-line query plan metadata.
   (def- flatten-plan-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -435,10 +390,10 @@
   (def app-table-meta ((params (vec any)) (explain str)) -> str
     (let* ((has-p (fx> (len params) 0))
            (has-e (fx> (len explain) 0))
-           (ps (if has-p (cat "params=[" (join-comma-lp params 0 (strbuf-new 32)) "]") ""))
+           (ps (if has-p (cat "params=[" (sk/join-vec params 0 ", ") "]") ""))
            (es (if has-e (cat "plan: " (flatten-plan-lp explain 0 (len explain) (strbuf-new (len explain)))) "")))
       (cond
-        ((and has-p has-e) (cat ps " " (mdot) " " es))
+        ((and has-p has-e) (cat ps " " (sk/mdot) " " es))
         (has-p ps)
         (has-e es)
         (t ""))))
@@ -478,23 +433,19 @@
         (let ((meta (app-table-meta (j/jget-vec parsed "rendered_params" (vec)) (j/jget-str parsed "explain" ""))))
           (vec tbl
                (vt/tnode "details" "pg-sql-export" nil
-                         (vt/vec-of-list
+                         (sk/list-vec
                            (cons (vt/tnode "summary" "" "Rendered SQL (Export Only via sql_render)" (vec))
                                  (cons (vt/tnode "pre" "pg-sql-export-code" sql (vec))
                                        (if (equal meta "") nil (list (vt/tnode "div" "pg-sql-export-meta" meta (vec)))))))))))))
-
-  ;; Clamp integer v into [lo, hi].
-  (def- clamp-i ((v i64) (lo i64) (hi i64)) -> i64
-    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
 
   ;; Clamp ML training hyperparameters from model.aln config and format start log line.
   (def app-ml-train-plan ((cfg (map str any)) (tr-rows i64)) -> (map str any)
     (let* ((arch (j/jget-str cfg "arch" ""))
            (opt (j/jget-str cfg "optimizer" "adamw"))
            (lr (j/jget-f64 cfg "lr" 0.035))
-           (max-tr (clamp-i (let ((r (j/jget-int cfg "train_rows" 480))) (if (fx= r 0) 480 r)) 100 1200))
-           (epochs (clamp-i (let ((e (j/jget-int cfg "epochs" 1))) (if (fx= e 0) 1 e)) 1 30))
-           (bsz (clamp-i (let ((b (j/jget-int cfg "batch_size" 48))) (if (fx= b 0) 48 b)) 16 64))
+           (max-tr (sk/clamp-i (let ((r (j/jget-int cfg "train_rows" 480))) (if (fx= r 0) 480 r)) 100 1200))
+           (epochs (sk/clamp-i (let ((e (j/jget-int cfg "epochs" 1))) (if (fx= e 0) 1 e)) 1 30))
+           (bsz (sk/clamp-i (let ((b (j/jget-int cfg "batch_size" 48))) (if (fx= b 0) 48 b)) 16 64))
            (hdr (cat "Training " arch " (lr=" (str lr) ", opt=" opt ", " (str epochs)
                      " epoch(s), " (str tr-rows) " rows, batch=" (str bsz) ")...")))
       (put (put (put (sk/ok1 "maxTrain" max-tr)
@@ -506,16 +457,16 @@
     (let ((pfx (cat "epoch " (str ep) "/" (str epochs) " (" (str batches) " batches, step=" (str step) "): ")))
       (if (fx> (len skip-reason) 0)
         (cat pfx skip-reason)
-        (let ((md (mdot)))
-          (cat pfx "eng_loss=" (fmt-f3 avg-loss) " " md " val_eng_auc=" (fmt-f3 eng-auc)
-               " " md " val_vir_auc=" (fmt-f3 vir-auc) " (" (fmt-f0 ep-ms) " ms)")))))
+        (let ((md (sk/mdot)))
+          (cat pfx "eng_loss=" (sk/fmt-f3 avg-loss) " " md " val_eng_auc=" (sk/fmt-f3 eng-auc)
+               " " md " val_vir_auc=" (sk/fmt-f3 vir-auc) " (" (fmt-f0 ep-ms) " ms)")))))
 
   ;; Format ML training commit status banner and fallback metrics text.
   (def app-ml-commit-status ((arch str) (epochs i64) (steps i64) (fresh bool) (dg-ok bool)
                              (dg-err str) (eng-auc f64) (base-auc f64)) -> (map str any)
-    (let* ((md (mdot))
+    (let* ((md (sk/mdot))
            (tail (cond
-                   (fresh (cat "val Eng AUC=" (fmt-f3 eng-auc) " vs base " (fmt-f3 base-auc)))
+                   (fresh (cat "val Eng AUC=" (sk/fmt-f3 eng-auc) " vs base " (sk/fmt-f3 base-auc)))
                    (dg-ok "validation unavailable")
                    (t "metrics hidden (ML read revoked)")))
            (status (cat "Trained " arch " in browser (" (str epochs) " epoch(s), " (str steps) " batches): " tail))
@@ -578,7 +529,7 @@
 
   ;; Format UI hot-reload rollback/fallback status messages safely.
   (def app-ui-reload-err ((kind str) (rc i64) (failed-turn i64) (ms f64) (ambc-len i64) (shash str)) -> (map str any)
-    (let* ((md (mdot))
+    (let* ((md (sk/mdot))
            (sh8 (osc/clamp-utf8 shash 8))
            (msg (cond
                   ((equal kind "noop") "No-op edit (0 fns recompiled)")
@@ -590,9 +541,9 @@
                   ((equal kind "fallback") "Hot-reloaded alienpic.aln (state preserved!)")
                   (t "Recompiled & remounted alienpic.aln (new State schema)")))
            (metrics (cond
-                      ((equal kind "noop") (cat (fmt-f2 ms) " ms " md " 0 B delta " md " schema " sh8))
-                      ((or (equal kind "tape") (equal kind "rollback")) (cat (fmt-f2 ms) " ms"))
-                      (t (cat (fmt-f1 ms) " ms " md " " (str ambc-len) " B AMBC " md " schema " sh8)))))
+                      ((equal kind "noop") (cat (sk/fmt-f2 ms) " ms " md " 0 B delta " md " schema " sh8))
+                      ((or (equal kind "tape") (equal kind "rollback")) (cat (sk/fmt-f2 ms) " ms"))
+                      (t (cat (sk/fmt-f1 ms) " ms " md " " (str ambc-len) " B AMBC " md " schema " sh8)))))
       (put (sk/ok1 "label" msg) "metrics" metrics)))
 
   ;; Build the AlienAI mutating-tool Confirm card view tree (summary + canonical args, Confirm / Cancel buttons).
@@ -684,7 +635,7 @@
 
   ;; Prepend the editor file pill (e.g. console.aql) to a toolbar button row.
   (def- with-pill ((name str) (btns (vec any))) -> (vec any)
-    (vt/vec-of-list (cons (vt/tnode "span" "pg-file-pill" name (vec)) (vec-to-list-lp btns (fx- (len btns) 1) nil))))
+    (sk/list-vec (cons (vt/tnode "span" "pg-file-pill" name (vec)) (vec-to-list-lp btns (fx- (len btns) 1) nil))))
 
   ;; Convert xs[0..i] into a list in order (walking backwards from i).
   (def- vec-to-list-lp ((xs (vec any)) (i i64) (acc (list any))) -> (list any)

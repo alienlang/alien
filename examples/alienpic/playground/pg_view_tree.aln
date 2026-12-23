@@ -3,7 +3,7 @@
 ;;; web/playground_core_bridge.mjs (zero innerHTML), keeping playground view generation in Pure Alien.
 
 (module pg_view_tree
-  (export tnode tbtn vec-of-list)
+  (export tnode tbtn)
 
   ;; Build one view-tree node (text omitted when nil, kids omitted when empty).
   (def tnode ((tag str) (cls str) (text any) (kids (vec any))) -> (map str any)
@@ -13,12 +13,4 @@
 
   ;; Build a clickable button node whose click dispatches act/arg back to the JS shell.
   (def tbtn ((cls str) (text str) (act str) (arg str) (disabled any)) -> (map str any)
-    (put (put (put (tnode "button" cls text (vec)) "act" act) "arg" arg) "disabled" disabled))
-
-  ;; Fill out[i..] from list xs in order.
-  (def- fill-lp ((xs (list any)) (i i64) (out (!vec any))) -> (vec any)
-    (if (null xs) out (fill-lp (cdr xs) (fx+ i 1) (put out i (car xs)))))
-
-  ;; Convert list xs into a vector in O(N).
-  (def vec-of-list ((xs (list any))) -> (vec any)
-    (fill-lp xs 0 (vec-make (len xs) nil))))
+    (put (put (put (tnode "button" cls text (vec)) "act" act) "arg" arg) "disabled" disabled)))

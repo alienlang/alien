@@ -20,6 +20,7 @@
 (import pg_app_script :as aps)
 (import pg_host_script :as hss)
 (import pg_ml_worker_core :as mlw)
+(import pg_step_kit :as sk)
 
 ;; Assert predicate ok or fail with message msg.
 (def- ok ((cond-v bool) (msg str)) -> bool
@@ -652,8 +653,11 @@
          (wl (put (map) "whReady" (j/json-true)))
          (w0 (start ap "apply_tab" (put (put (map) "tab" "wh") "framed" (j/json-false)) wl))
          (w3 (resume ap (get (resume ap (get (resume ap (get w0 "k") nil wl) "k") nil wl) "k") nil wl))
-         (w4 (resume ap (get w3 "k") (put (map) "res" (put (put (map) "ok" (j/json-true)) "ms" 5.55)) wl)))
-    (ok (equal (j/encode (at (j/jget-vec w4 "step" (vec)) 3)) "\"5.5 ms\"") "exact toFixed(1) ms metrics")))
+         (w4 (resume ap (get w3 "k") (put (map) "res" (put (put (map) "ok" (j/json-true)) "ms" 5.55)) wl))
+         (_ (ok (equal (step-of w4) "[\"table\",\"pg-wh-out\",{\"ms\":5.55,\"ok\":true}]")
+                "warehouse table step before status"))
+         (w5 (resume ap (get w4 "k") nil wl)))
+    (ok (equal (j/encode (at (j/jget-vec w5 "step" (vec)) 3)) "\"5.5 ms\"") "exact toFixed(1) ms metrics")))
 
 ;; Map {id: i} (a feed post or ranking candidate).
 (def- pid ((i any)) -> (map str any) (put (map) "id" i))
@@ -997,7 +1001,8 @@
          (u0 (start "app" "apply_tab" (put (put (map) "tab" "ui") "framed" (j/json-false)) (map)))
          (ud (resume "app" (get u0 "k") (put (fail-m) "error" "ERR_RO") (map)))
          (u1 (resume "app" (get u0 "k") (put (map) "ok" (j/json-true)) (map)))
-         (_ (ok (and (equal (step-of u0) "[\"vfs\",true]")
+         (uf (start "app" "apply_tab" (put (put (map) "tab" "ui") "framed" (j/json-true)) (map)))
+         (_ (ok (and (equal (step-of u0) "[\"vfs\",\"/apps/alienpic/ui.aln\"]") (equal (step-of uf) "[\"vfs\",\"\"]")
                      (equal (step-at ud 2) "AlienOS VFS denied ui.aln write: ERR_RO") (equal (step-of u1) "[\"ui\"]")
                      (j/jget-bool (result-of (resume "app" (get u1 "k") (j/json-true) (map))) "ok" nil)
                      (equal (j/jget-str (result-of (resume "app" (get ud "k") nil (map))) "error" "")
@@ -1043,6 +1048,46 @@
              (equal (step-of sp) "[\"status\",\"ok\",\"Loaded shared workspace link (review code and click Run)\"]"))
         "share_restore success line only after the syntax switch (or without one)")))
 
+;; Cap row {id, owner, obj} for the slot index tests ("-" owner: the owner key is absent).
+(def- cap-row ((id str) (owner str) (obj str)) -> (map str any)
+  (let ((m (put (put (map) "id" id) "obj" obj))) (if (equal owner "-") m (put m "owner" owner))))
+
+;; Test the owner:obj slot index: O(n) [key, rows] pairs, row order kept, aliasing / empty / missing keys skipped.
+(def- test-w12c-index () -> bool
+  (let* ((caps (vec (cap-row "c1" "init" "o_db") 7 (cap-row "c3" "shell" "o_vfs") (cap-row "c2" "init" "o_db")
+                    (cap-row "x1" "a:b" "c") (cap-row "x2" "a" "b:c") (cap-row "x3" "" "o_db") (cap-row "x4" "-" "o_db")
+                    (cap-row "x5" "init" "")))
+         (row (lambda ((id str) (o str) (b str)) -> str
+                (cat "{\"id\":\"" id "\",\"obj\":\"" b "\",\"owner\":\"" o "\"}"))))
+    (ok (and (equal (j/encode (osc/os-slot-index caps))
+                    (cat "[[\"init:o_db\",[" (funcall row "c1" "init" "o_db") "," (funcall row "c2" "init" "o_db") "]],"
+                         "[\"shell:o_vfs\",[" (funcall row "c3" "shell" "o_vfs") "]]]"))
+             (equal (j/encode (osc/os-slot-index (vec))) "[]")
+             (equal (j/encode (osc/os-slot-index (vec (cap-row "y" "a:b" "c") (cap-row "z" "a" "b:c")))) "[]"))
+        "slot index: row order kept, non-objects and ambiguous / empty / missing owner:obj keys skipped")))
+
+;; Test W12C shared kit helpers and the online rank commit re-check.
+(def- test-w12c () -> bool
+  (let* ((yes (put (map) "ok" (j/json-true)))
+         (rc (lambda ((g any) (fresh bool)) -> str (j/encode (wac/app-rank-commit g fresh))))
+         (_ (test-w12c-index))
+         (e0 (start "app" "effect4" (put (map) "text" "POST /api/posts/3/like") (map)))
+         (e1 (resume "app" (get e0 "k") (put (put (map) "status" 200) "body" (s/repeat "x" 5000)) (map)))
+         (_ (ok (and (equal (step-at e1 0) "complete") (equal (step-at e1 1) -1) (fx<= (len (str (step-at e1 2))) 120)
+                     (s/starts-with (str (step-at e1 2)) "like failed: xxx"))
+                "effect4 clamps a huge malformed reply detail to 120 bytes"))
+         (_ (ok (and (equal (funcall rc yes t) "{\"ok\":true}")
+                     (equal (funcall rc (put (map) "ok" 1) t)
+                            "{\"denied\":true,\"error\":\"ERR_CAP_DENIED\",\"ok\":false}")
+                     (equal (funcall rc yes nil)
+                            "{\"denied\":false,\"error\":\"stale scoring checkpoint\",\"ok\":false}"))
+                "rank commit: strict gate first, then fences")))
+    (ok (and (equal (sk/join-vec (vec "a" 1 "b") 1 ", ") "1, b") (equal (sk/join-vec (vec) 0 ",") "")
+             (equal (j/encode (sk/rev-vec (list 3 2 1) 3)) "[1,2,3]") (equal (j/encode (sk/rev-vec nil 0)) "[]")
+             (equal (j/encode (sk/rev-vec nil -1)) "[]")
+             (osc/crashable-p "alienml") (not (osc/crashable-p "kernel")) (equal (sk/fmt-f2 -0.004) "-0.00"))
+        "shared kit join / reverse / crashable / fixed")))
+
 ;; Pure entrypoint returning 42 when all 15 Pure-Alien Playground core module suites pass.
 (def main () -> i64
   (test-share)
@@ -1065,4 +1110,5 @@
   (test-host-wb)
   (test-host-ai-load)
   (test-host-share)
+  (test-w12c)
   42)

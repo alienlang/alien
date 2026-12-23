@@ -118,14 +118,11 @@ function createOsKernelRuntime(st) {
         for (const row of (Array.isArray(res.output?.rows) ? res.output.rows : [])) acc[table].push(row);
         return { ok: true, next: typeof res.output?.next === "string" ? res.output.next : "" };
       },
-      index: () => {
-        const idx = new Map();
-        for (const c of acc.caps) {
-          const k = `${c.owner}:${c.obj}`;
-          if (!idx.has(k)) idx.set(k, []);
-          idx.get(k).push(c);
-        }
-        st.slotIndex = idx;
+      index: () => { // Pure-Alien owner:obj [key, rows] pairs; any failure keeps the working index (fail closed)
+        let x;
+        try { x = pgCoreCall("os_slot_index", { caps: acc.caps }, 262144); } catch (e) { x = { error: errText(e) }; }
+        if (!x?.ok || !Array.isArray(x.idx)) return { ok: false, error: x?.error || "ERR_SLOT_INDEX" };
+        st.slotIndex = new Map(x.idx); return { ok: true };
       },
       build: (tick, vfsRedacted) => {
         const s = pgCoreCall("os_snapshot", { bootId: st.bootId, tick, roLatched: st.roLatched, vfsRedacted,

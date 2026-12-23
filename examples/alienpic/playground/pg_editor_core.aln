@@ -26,16 +26,13 @@
   (def- kw-fill ((ks (list str)) (m (map str bool))) -> (map str bool)
     (if (null ks) m (kw-fill (cdr ks) (put m (car ks) t))))
 
-  ;; True when ASCII byte c is a digit [0-9].
-  (def- digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
-
   ;; True when ASCII byte c is a letter [A-Za-z].
   (def- alpha-p ((c i64)) -> bool
     (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
 
   ;; True when byte c can immediately follow ':' in a keyword token [a-zA-Z0-9_-].
   (def- key-start-p ((c i64)) -> bool
-    (or (alpha-p c) (digit-p c) (fx= c 95) (fx= c 45)))
+    (or (alpha-p c) (sk/digit-p c) (fx= c 95) (fx= c 45)))
 
   ;; True when byte c continues a ':' keyword token [a-zA-Z0-9_?!/-].
   (def- key-cont-p ((c i64)) -> bool
@@ -48,7 +45,7 @@
 
   ;; True when byte c continues a symbol/identifier [a-zA-Z0-9_?!*+/<>=:.-].
   (def- sym-cont-p ((c i64)) -> bool
-    (or (sym-start-p c) (digit-p c) (fx= c 58) (fx= c 46) (fx= c 45)))
+    (or (sym-start-p c) (sk/digit-p c) (fx= c 58) (fx= c 46) (fx= c 45)))
 
   ;; Advance index past an escaped double-quoted string starting after opening '"'.
   (def- scan-str-end ((text str) (j i64) (n i64)) -> i64
@@ -68,7 +65,7 @@
 
   ;; Advance index while bytes are [0-9.].
   (def- scan-num-end ((text str) (j i64) (n i64)) -> i64
-    (if (and (fx< j n) (let ((c (byte text j))) (or (digit-p c) (fx= c 46))))
+    (if (and (fx< j n) (let ((c (byte text j))) (or (sk/digit-p c) (fx= c 46))))
       (scan-num-end text (fx+ j 1) n)
       j))
 
@@ -85,22 +82,16 @@
       (let ((c (byte text j)))
         (if (or (fx= c 59) (fx= c 34) (fx= c 40) (fx= c 41)
                 (and (fx= c 58) (fx< (fx+ j 1) n) (key-start-p (byte text (fx+ j 1))))
-                (digit-p c)
-                (and (fx= c 45) (fx< (fx+ j 1) n) (digit-p (byte text (fx+ j 1))))
+                (sk/digit-p c)
+                (and (fx= c 45) (fx< (fx+ j 1) n) (sk/digit-p (byte text (fx+ j 1))))
                 (sym-start-p c))
           j
           (scan-plain-end text (fx+ j 1) n)))))
 
-  ;; Convert reversed list of token vectors into an ordered JSON vector in O(N).
-  (def- rev-to-vec-lp ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
-    (if (null xs)
-      v
-      (rev-to-vec-lp (cdr xs) (fx- i 1) (put v i (car xs)))))
-
   ;; Tokenize Alien/AQL source text into reversed list of [cls, slice] 2-element vectors.
   (def- tok-loop ((text str) (i i64) (n i64) (kws (map str bool)) (acc (list any)) (cnt i64)) -> (vec any)
     (if (fx>= i n)
-      (if (fx= cnt 0) (vec) (rev-to-vec-lp acc (fx- cnt 1) (vec-make cnt nil)))
+      (sk/rev-vec acc cnt)
       (let ((c (byte text i)))
         (cond
           ((fx= c 59)
@@ -115,7 +106,7 @@
           ((and (fx= c 58) (fx< (fx+ i 1) n) (key-start-p (byte text (fx+ i 1))))
            (let ((end (scan-key-end text (fx+ i 1) n)))
              (tok-loop text end n kws (cons (vec "tok-key" (sub text i end)) acc) (fx+ cnt 1))))
-          ((or (digit-p c) (and (fx= c 45) (fx< (fx+ i 1) n) (digit-p (byte text (fx+ i 1)))))
+          ((or (sk/digit-p c) (and (fx= c 45) (fx< (fx+ i 1) n) (sk/digit-p (byte text (fx+ i 1)))))
            (let ((end (scan-num-end text (fx+ i 1) n)))
              (tok-loop text end n kws (cons (vec "tok-num" (sub text i end)) acc) (fx+ cnt 1))))
           ((sym-start-p c)
@@ -171,11 +162,11 @@
   ;; True when text[j] starts a highlighted Alien-H token (comment, string, backtick, bracket, digit, word).
   (def- al-tok-start-p ((text str) (j i64) (n i64)) -> bool
     (let ((c (byte text j)))
-      (or (al-cmt-p text j n) (fx= c 34) (fx= c 96) (al-par-p c) (digit-p c) (alpha-p c) (fx= c 95))))
+      (or (al-cmt-p text j n) (fx= c 34) (fx= c 96) (al-par-p c) (sk/digit-p c) (alpha-p c) (fx= c 95))))
 
   ;; Advance index while bytes are Alien-H identifier bytes [A-Za-z0-9_].
   (def- scan-al-id ((text str) (j i64) (n i64)) -> i64
-    (if (and (fx< j n) (let ((c (byte text j))) (or (alpha-p c) (digit-p c) (fx= c 95))))
+    (if (and (fx< j n) (let ((c (byte text j))) (or (alpha-p c) (sk/digit-p c) (fx= c 95))))
       (scan-al-id text (fx+ j 1) n)
       j))
 
@@ -199,7 +190,7 @@
         ((fx= c 34) (scan-str-end text (fx+ i 1) n))
         ((fx= c 96) (scan-tick-end text (fx+ i 1) n))
         ((al-par-p c) (fx+ i 1))
-        ((digit-p c) (scan-num-end text (fx+ i 1) n))
+        ((sk/digit-p c) (scan-num-end text (fx+ i 1) n))
         ((or (alpha-p c) (fx= c 95)) (scan-al-id text (fx+ i 1) n))
         (t (scan-al-plain text (fx+ i 1) n)))))
 
@@ -210,7 +201,7 @@
         ((al-cmt-p text i n) "tok-cmt")
         ((fx= c 34) "tok-str")
         ((al-par-p c) "tok-par")
-        ((digit-p c) "tok-num")
+        ((sk/digit-p c) "tok-num")
         ((not (or (fx= c 96) (alpha-p c) (fx= c 95))) "")
         ((has kws (sub text i end)) "tok-kw")
         ((and (fx< end n) (fx= (byte text end) 40)) "tok-fn")
@@ -219,7 +210,7 @@
   ;; Tokenize Alien-H (.al) source into an ordered vector of [cls, slice] pairs.
   (def- al-tok-loop ((text str) (i i64) (n i64) (kws (map str bool)) (acc (list any)) (cnt i64)) -> (vec any)
     (if (fx>= i n)
-      (if (fx= cnt 0) (vec) (rev-to-vec-lp acc (fx- cnt 1) (vec-make cnt nil)))
+      (sk/rev-vec acc cnt)
       (let ((end (al-tok-end text i n)))
         (al-tok-loop text end n kws (cons (vec (al-tok-cls text i end n kws) (sub text i end)) acc) (fx+ cnt 1)))))
 
