@@ -1,0 +1,583 @@
+;;; Pure, zero-alloc, bounded SQLite3 File Format v3 100-Byte Database Header,
+;;; Page-1 B-Tree Header, Freeblock-Chain & Cell-Pointer Non-Overlap Anti-CVE
+;;; Checked Validator + Canonical 1-Page Empty SQLite3 Encoder
+;;; (`--caps none --strict-types`, ZERO imports, 100% tail-recursive, Wasm32
+;;; `--wasm-no-tail-call` safe).
+;;;
+;;; Honest Framing Scope:
+;;;   `sqlite_checked` validates the 100-byte SQLite3 database header
+;;;   ("SQLite format 3\0" magic, power-of-two page size 512..65536, usable
+;;;   size >= 480, rollback/WAL format versions, payload fractions 64/32/32,
+;;;   schema format 0..4, text encoding 1..3 [or 0 when schema_format == 0],
+;;;   version_valid_for / sqlite_version consistency, optional strict zero
+;;;   reserved [72..92) region, SQLite spec 1.3.4 in-header db_size validity
+;;;   rule [use db_size only when db_size > 0 and change_counter ==
+;;;   version_valid_for; otherwise derive pages = avail / page_size requiring
+;;;   exact page-size multiple], freelist consistency, and trailing-byte
+;;;   policy), plus Page-1 table B-tree header (0x0D leaf or 0x05 interior
+;;;   with rightmost child pointer in 2..pages, cell_count <= max-cells,
+;;;   cell_ptr_end <= cell_content_start <= usable, frag_free_bytes <= 60),
+;;;   strictly increasing cycle-free freeblock chain with minimum gap >= 4
+;;;   (rejected on empty Page-1 with cell_count == 0), cell-pointer array
+;;;   bounds [cell_content_start, usable - 4], and O(usable + cells) linear-time
+;;;   cell-start-offset vs freeblock-interval non-overlap using a caller-reusable
+;;;   65,536-bit bitmap in `meta[10..2058)` (0 B GC delta on reuse).
+;;;   Honest overlap scope: validates cell start offsets against freeblock
+;;;   intervals (does not check duplicate cell pointers, cell body overlap, or
+;;;   fragmented free-byte sum accuracy). Full multi-page B-tree scans, record
+;;;   decoding, SQL schema parsing, and WAL overlay remain in `lib/sqlite.aln`.
+;;;
+;;; Error codes:
+;;;   -1  bad args, bounds, flags, caps (`max-page-size` not in `512..65536`,
+;;;       `max-pages` not in `1..1073741823`, `max-cells` not in `0..32768`),
+;;;       or undersized `< 2058`-slot `meta` (slots `< 10` cleared via
+;;;       `clear-short-meta`; `10..2057` cleared in `[0..9]` to `-1`),
+;;;   -2  truncated (`< 100` B) or invalid 16-byte `"SQLite format 3\0"` magic,
+;;;   -3  invalid `page_size` (not power of 2 in `512..65536`, `> max-page-size`,
+;;;       or `avail < page_size`) or `usable_size = page_size - reserved < 480`,
+;;;   -4  invalid format write/read version (`1`, or `1..2` with `FLAG-ALLOW-WAL`)
+;;;       or invalid payload fractions (`max != 64`, `min != 32`, `leaf != 32`),
+;;;   -5  invalid DB header fields (`schema_format > 4`, invalid `text_encoding`,
+;;;       `version_valid_for > 0` with `sqlite_version == 0`, or non-zero
+;;;       reserved bytes `[72..92)` under `FLAG-STRICT-ZERO-RESERVED`),
+;;;   -6  `db_size_pages` / file-size / page-count or freelist inconsistency
+;;;       (`pages < 1` or `> max-pages`, `db_size_pages * page_size > avail`,
+;;;       non-multiple file size when deriving `pages` from `avail`,
+;;;       `freelist_trunk > pages`, `freelist_count >= pages`,
+;;;       `freelist_count == 0 && freelist_trunk != 0`, or
+;;;       `freelist_count > 0 && freelist_trunk < 2`),
+;;;   -7  Page-1 B-tree header (`off 100`) invalid (not `0x0D`/`0x05`, interior
+;;;       `rightmost_ptr` not in `2..pages`, `cell_count > max-cells`,
+;;;       `cell_ptr_end > usable`, `cell_content_start` outside
+;;;       `[cell_ptr_end, usable]`, `first_freeblock` outside
+;;;       `0` or `[cell_content_start, usable - 4]` [checked before empty-page
+;;;       freeblock rejection, so out-of-range `first_freeblock` returns `-7`
+;;;       regardless of `cell_count`], or `frag_free_bytes > 60`),
+;;;   -8  `FLAG-FORBID-FREELIST` violated (`freelist_count > 0 || freelist_trunk > 0`),
+;;;   -9  Page-1 cell-pointer OOB (outside `[cell_content_start, usable - 4]`),
+;;;       in-range non-zero freeblock on empty Page-1 (`cell_count == 0 &&
+;;;       first_fb != 0` with `first_fb` in `[cell_content_start, usable - 4]`),
+;;;       or corrupt/cyclic/overlapping/gap<4/OOB freeblock chain,
+;;;   -10 cell-pointer start offset overlaps a freeblock `[fb, fb + fb_size)`,
+;;;   -11 trailing bytes past `pages * page_size` under `FLAG-FORBID-TRAILING`,
+;;;   -12 encoder destination buffer too small (`dst` untouched).
+;;;
+;;; Flags (`0..15`):
+;;;   1=FLAG-ALLOW-WAL, 2=FLAG-FORBID-FREELIST, 4=FLAG-FORBID-TRAILING,
+;;;   8=FLAG-STRICT-ZERO-RESERVED.
+;;;
+;;; Meta `!i64-vec` layout (length 2058: 10 metadata slots + 2048 32-bit scratch
+;;; bitmap words = 65,536 bits for O(usable + cells) Page-1 freeblock overlap
+;;; verification with 0 B GC delta on reuse; all 10 metadata slots overwritten
+;;; on ok/err, and undersized `< 10`-slot `meta` is cleared to all `-1` on err):
+;;;   [0]=rc/next_pos (`pos + pages * page_size` on ok, `< 0` on err),
+;;;   [1]=page_size (`512..65536`), [2]=usable_size (`480..65536`),
+;;;   [3]=pages (`1..max-pages`), [4]=text_encoding (`0..3`),
+;;;   [5]=schema_format (`0..4`), [6]=page1_type (`5` or `13`),
+;;;   [7]=cell_count (`0..max-cells`), [8]=cell_content_start (`108..65536`),
+;;;   [9]=freelist_count (`0..pages-1`),
+;;;   [10..2057]=reusable 65,536-bit freeblock scratch bitmap (32 bits/word).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module sqlite_checked
+  (export sqlite-flags-valid? sqlite-has-magic? sqlite-meta-new sqlite-meta-rc
+          sqlite-validate-into sqlite-validate sqlite-valid?
+          sqlite-encode-empty-size sqlite-encode-empty-check
+          sqlite-encode-empty-into sqlite-err-msg)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & Metadata Helpers
+  ;; True iff `0 <= pos <= end <= n` for non-negative buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Read big-endian unsigned 16-bit integer at `buf[p..p+2)`.
+  (def- get-be16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+
+  ;; Read big-endian unsigned 32-bit integer at `buf[p..p+4)`.
+  (def- get-be32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+       (+ (* (get-u8 buf (+ p 2)) 256) (get-u8 buf (+ p 3)))))
+
+  ;; Write big-endian unsigned 16-bit integer `v` at `out[wp..wp+2)`.
+  (def- put-be16 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 out wp (mod (/ v 256) 256)) (+ wp 1) (mod v 256)))
+
+  ;; Write big-endian unsigned 32-bit integer `v` at `out[wp..wp+4)`.
+  (def- put-be32 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8 (put-u8 out wp (mod (/ v 16777216) 256))
+                (+ wp 1) (mod (/ v 65536) 256))
+        (+ wp 2) (mod (/ v 256) 256))
+      (+ wp 3) (mod v 256)))
+
+  ;; True when `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
+  (def sqlite-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  ;; True iff `ps` is one of the 8 legal SQLite3 power-of-two page sizes (`512..65536`).
+  (def- valid-page-size? ((ps i64)) -> bool
+    (case ps
+      (512 t)
+      (1024 t)
+      (2048 t)
+      (4096 t)
+      (8192 t)
+      (16384 t)
+      (32768 t)
+      (65536 t)
+      (else nil)))
+
+  ;; Exact floor division `avail / ps` for a valid power-of-two SQLite3 page size.
+  (def- div-page-size ((avail i64) (ps i64)) -> i64
+    (case ps
+      (512 (/ avail 512))
+      (1024 (/ avail 1024))
+      (2048 (/ avail 2048))
+      (4096 (/ avail 4096))
+      (8192 (/ avail 8192))
+      (16384 (/ avail 16384))
+      (32768 (/ avail 32768))
+      (65536 (/ avail 65536))
+      (else 0)))
+
+  ;; Allocate a 2058-slot `-1`-initialized metadata + scratch bitmap buffer (non-simp wrapper for Lean).
+  (def- alloc-meta-buf ((step i64)) -> !i64-vec
+    (requires (>= step 0))
+    (decreases step)
+    (if (<= step 0) (i64-vec-make 2058 -1) (alloc-meta-buf 0)))
+
+  ;; Allocate a fresh reusable 2058-slot `!i64-vec` metadata + 65,536-bit scratch bitmap buffer.
+  (def sqlite-meta-new () -> !i64-vec
+    (alloc-meta-buf 0))
+
+  ;; Read status / `next_pos` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def sqlite-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Tail-recursive helper clearing slots `i..len(meta)-1` to `-1` for undersized `< 10`-slot `meta`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every slot of an undersized `meta` (`0..len(meta)-1`) to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. Header Magic, Reserved-Region, Freeblock-Chain & Cell-Pointer Validators
+  ;; True iff `buf[pos..end)` has valid bounds, at least 100 bytes, and begins with
+  ;; the 16-byte SQLite3 magic `"SQLite format 3\0"`.
+  (def sqlite-has-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (not (check-bounds (u8-vec-len buf) pos end)) (< (- end pos) 100))
+      nil
+      (and (= (get-u8 buf pos) 83)
+           (= (get-u8 buf (+ pos 1)) 81)
+           (= (get-u8 buf (+ pos 2)) 76)
+           (= (get-u8 buf (+ pos 3)) 105)
+           (= (get-u8 buf (+ pos 4)) 116)
+           (= (get-u8 buf (+ pos 5)) 101)
+           (= (get-u8 buf (+ pos 6)) 32)
+           (= (get-u8 buf (+ pos 7)) 102)
+           (= (get-u8 buf (+ pos 8)) 111)
+           (= (get-u8 buf (+ pos 9)) 114)
+           (= (get-u8 buf (+ pos 10)) 109)
+           (= (get-u8 buf (+ pos 11)) 97)
+           (= (get-u8 buf (+ pos 12)) 116)
+           (= (get-u8 buf (+ pos 13)) 32)
+           (= (get-u8 buf (+ pos 14)) 51)
+           (= (get-u8 buf (+ pos 15)) 0))))
+
+  ;; True iff every byte in `buf[p..p+rem)` is `0x00`.
+  (def- all-zero-loop ((buf &u8-vec) (p i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (= (get-u8 buf p) 0)) nil)
+      (t (all-zero-loop buf (+ p 1) (- rem 1)))))
+
+  ;; True iff version byte `v` is allowed under `flags` (`1`, or `1..2` with `FLAG-ALLOW-WAL`).
+  (def- version-ok? ((v i64) (flags i64)) -> bool
+    (if (flag-set? flags 1)
+      (or (= v 1) (= v 2))
+      (= v 1)))
+
+  ;; Clear bitmap words `meta[10 + i .. 10 + i + rem)` to `0`.
+  (def- clear-bitmap-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      meta
+      (clear-bitmap-loop (put-i64 meta (+ 10 i) 0) (+ i 1) (- rem 1))))
+
+  ;; Power-of-two `2^r` for `0 <= r <= 7` (`0` otherwise).
+  (def- pow2-lo8 ((r i64)) -> i64
+    (case r
+      (0 1)
+      (1 2)
+      (2 4)
+      (3 8)
+      (4 16)
+      (5 32)
+      (6 64)
+      (7 128)
+      (else 0)))
+
+  ;; Byte-lane scale `2^(8*q)` for `0 <= q <= 3` (`0` otherwise).
+  (def- pow2-hi4 ((q i64)) -> i64
+    (case q
+      (0 1)
+      (1 256)
+      (2 65536)
+      (3 16777216)
+      (else 0)))
+
+  ;; Power-of-two bit mask `2^r` for `0 <= r <= 31` (`0` otherwise).
+  (def- bit-mask32 ((r i64)) -> i64
+    (if (or (< r 0) (>= r 32))
+      0
+      (* (pow2-lo8 (mod r 8)) (pow2-hi4 (/ r 8)))))
+
+  ;; Total bounds-checked bit-set `i64-vec` update setting bit `mask = 2^r` (`mask > 0`) in `m[i]`.
+  (def- set-bit-i64 ((m !i64-vec) (i i64) (mask i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m)) (> mask 0))
+      (let ((w (i64-vec-ref m i)))
+        (if (= (mod (/ w mask) 2) 1) m (put-i64 m i (+ w mask))))
+      m))
+
+  ;; True iff bit `idx` (`0..65535`) is set in the 65,536-bit scratch bitmap `meta[10..2058)`.
+  (def- fb-bit-set? ((meta &i64-vec) (idx i64) (step i64)) -> bool
+    (requires (>= step 0))
+    (decreases step)
+    (if (<= step 0)
+      (let ((w (get-i64 meta (+ 10 (/ idx 32))))
+            (m (bit-mask32 (mod idx 32))))
+        (if (<= m 0) nil (= (mod (/ w m) 2) 1)))
+      (fb-bit-set? meta idx 0)))
+
+  ;; Set bit `idx` (`0..65535`) in the 65,536-bit scratch bitmap `meta[10..2058)`.
+  (def- fb-bit-mark ((meta !i64-vec) (idx i64)) -> !i64-vec
+    (set-bit-i64 meta (+ 10 (/ idx 32)) (bit-mask32 (mod idx 32))))
+
+  ;; Mark bits `[p .. p + rem)` in the 65,536-bit scratch bitmap `meta[10..2058)`.
+  (def- mark-fb-bits-loop ((meta !i64-vec) (p i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      meta
+      (mark-fb-bits-loop (fb-bit-mark meta p) (+ p 1) (- rem 1))))
+
+  ;; Validate strictly increasing, cycle-free, gap >= 4, in-bounds freeblock chain starting
+  ;; at `fb`, marking bits `[fb .. fb + fb_size)` in `meta[10..2058)`.
+  ;; Writes `0` to `meta[0]` on success, or `-9` on any OOB, size < 4, gap < 4, overlap, or cycle.
+  (def- mark-freeblocks-loop ((buf &u8-vec) (pos i64) (usable i64) (ccs i64)
+                              (fb i64) (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (put-i64 meta 0 -9))
+      ((or (< fb ccs) (> fb (- usable 4))) (put-i64 meta 0 -9))
+      (t
+       (let ((next-fb (get-be16 buf (+ pos fb)))
+             (fb-size (get-be16 buf (+ pos (+ fb 2)))))
+         (cond
+           ((or (< fb-size 4) (> fb-size (- usable fb))) (put-i64 meta 0 -9))
+           ((= next-fb 0) (put-i64 (mark-fb-bits-loop meta fb fb-size) 0 0))
+           ((or (< next-fb (+ fb (+ fb-size 4))) (> next-fb (- usable 4)))
+            (put-i64 meta 0 -9))
+           (t
+            (mark-freeblocks-loop buf pos usable ccs next-fb (- rem 1)
+                                  (mark-fb-bits-loop meta fb fb-size))))))))
+
+  ;; Validate all Page-1 cell pointers `0..rem-1` at `ptr-base` in O(cells):
+  ;; returns `-9` if any `cptr` is outside `[ccs, usable - 4]`, `-10` if `check-fb` is true
+  ;; and `cptr` hits a marked freeblock bit in `meta[10..2058)`, or `0` on success.
+  (def- check-cells-loop ((buf &u8-vec) (meta &i64-vec) (ptr-base i64) (ccs i64)
+                          (usable i64) (check-fb bool) (i i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      0
+      (let ((cptr (get-be16 buf (+ ptr-base (* 2 i)))))
+        (cond
+          ((or (< cptr ccs) (> cptr (- usable 4))) -9)
+          ((and check-fb (fb-bit-set? meta cptr 0)) -10)
+          (t (check-cells-loop buf meta ptr-base ccs usable check-fb (+ i 1) (- rem 1)))))))
+
+  ;; 3. Page-1 B-Tree Header & Top-Level Database Header Validators
+  ;; Validate Page-1 freeblock chain (`-9`), cell pointers (`-9`), and O(usable + cells)
+  ;; bitmap non-overlap (`-10`). Writes `0`, `-9`, or `-10` into `meta[0]`.
+  (def- validate-page1-cells ((buf &u8-vec) (pos i64) (ptr-base i64) (usable i64)
+                              (ccs i64) (first-fb i64) (cells i64) (fb-fuel i64)
+                              (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (< fb-fuel 0) (< cells 0) (< usable 480) (> usable 65536) (< (i64-vec-len meta) 2058))
+       (put-i64 meta 0 -9))
+      ((and (= cells 0) (not (= first-fb 0)))
+       (put-i64 meta 0 -9))
+      ((= first-fb 0)
+       (let ((rc (check-cells-loop buf meta ptr-base ccs usable nil 0 cells)))
+         (put-i64 meta 0 rc)))
+      (t
+       (let* (((m0 !i64-vec) (clear-bitmap-loop meta 0 (/ (+ usable 31) 32)))
+              ((m1 !i64-vec) (mark-freeblocks-loop buf pos usable ccs first-fb fb-fuel m0)))
+         (if (< (get-i64 m1 0) 0)
+           m1
+           (let ((rc (check-cells-loop buf m1 ptr-base ccs usable t 0 cells)))
+             (put-i64 m1 0 rc)))))))
+
+  ;; Validate Page-1 B-tree header (`off 100`), freeblock chain, cell pointers, and non-overlap.
+  (def- validate-page1 ((buf &u8-vec) (pos i64) (page-size i64) (usable i64) (pages i64)
+                        (enc i64) (schema-fmt i64) (fl-cnt i64) (max-cells i64)
+                        (meta !i64-vec)) -> !i64-vec
+    (let* ((ptype (get-u8 buf (+ pos 100)))
+           (hdr-len (if (= ptype 13) 8 12))
+           (first-fb (get-be16 buf (+ pos 101)))
+           (cells (get-be16 buf (+ pos 103)))
+           (raw-ccs (get-be16 buf (+ pos 105)))
+           (ccs (if (= raw-ccs 0) 65536 raw-ccs))
+           (frag (get-u8 buf (+ pos 107)))
+           (ptr-base (+ pos (+ 100 hdr-len)))
+           (ptr-end (+ (+ 100 hdr-len) (* 2 cells)))
+           (rmost (if (= ptype 5) (get-be32 buf (+ pos 108)) 2)))
+      (cond
+        ((and (not (= ptype 13)) (not (= ptype 5))) (meta-fail meta -7))
+        ((and (= ptype 5) (or (< rmost 2) (> rmost pages))) (meta-fail meta -7))
+        ((or (< usable 480) (< cells 0) (> cells max-cells) (> ptr-end usable)) (meta-fail meta -7))
+        ((or (< ccs ptr-end) (> ccs usable) (> frag 60)) (meta-fail meta -7))
+        ((and (not (= first-fb 0))
+              (or (< first-fb ccs) (> first-fb (- usable 4))))
+         (meta-fail meta -7))
+        (t
+         (let* (((m1 !i64-vec)
+                 (validate-page1-cells buf pos ptr-base usable ccs first-fb cells (/ usable 4) meta))
+                (rc (get-i64 m1 0)))
+           (if (< rc 0)
+             (meta-fail m1 rc)
+             (meta-write m1 (+ pos (* pages page-size)) page-size usable pages
+                         enc schema-fmt ptype cells ccs fl-cnt)))))))
+
+  ;; Validate DB header fields (`-5`), SQLite spec 1.3.4 in-header db_size rule & freelist
+  ;; (`-6`, `-8`), trailing bytes (`-11`), and dispatch to `validate-page1`.
+  (def- validate-db-fields ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                            (page-size i64) (usable i64) (max-pages i64) (max-cells i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (let* ((avail (- end pos))
+           (chg (get-be32 buf (+ pos 24)))
+           (db-pages (get-be32 buf (+ pos 28)))
+           (fl-trunk (get-be32 buf (+ pos 32)))
+           (fl-cnt (get-be32 buf (+ pos 36)))
+           (schema-fmt (get-be32 buf (+ pos 44)))
+           (enc (get-be32 buf (+ pos 56)))
+           (vvf (get-be32 buf (+ pos 92)))
+           (sver (get-be32 buf (+ pos 96)))
+           (avail-pages (div-page-size avail page-size))
+           (use-hdr-pages (and (> db-pages 0) (= chg vvf)))
+           (pages (if use-hdr-pages db-pages avail-pages)))
+      (cond
+        ((or (> schema-fmt 4)
+             (and (not (= enc 1)) (not (= enc 2)) (not (= enc 3))
+                  (not (and (= enc 0) (= schema-fmt 0))))
+             (and (> vvf 0) (= sver 0))
+             (and (flag-set? flags 8) (not (all-zero-loop buf (+ pos 72) 20))))
+         (meta-fail meta -5))
+        ((or (< pages 1) (> pages max-pages) (> pages avail-pages)
+             (and (not use-hdr-pages) (not (= avail (* avail-pages page-size))))
+             (> fl-trunk pages) (>= fl-cnt pages)
+             (and (= fl-cnt 0) (not (= fl-trunk 0)))
+             (and (> fl-cnt 0) (< fl-trunk 2)))
+         (meta-fail meta -6))
+        ((and (flag-set? flags 2) (or (> fl-cnt 0) (> fl-trunk 0)))
+         (meta-fail meta -8))
+        ((and (flag-set? flags 4) (> avail (* pages page-size)))
+         (meta-fail meta -11))
+        (t
+         (validate-page1 buf pos page-size usable pages enc schema-fmt fl-cnt max-cells meta)))))
+
+  ;; Zero-alloc SQLite3 database header + Page-1 B-tree anti-CVE validator writing all 10
+  ;; metadata slots of `meta` and using `meta[10..2058)` as a reusable 65,536-bit scratch bitmap.
+  ;; Undersized `< 10`-slot `meta` has slots `0..len(meta)-1` cleared to `-1`; `10..2057`-slot
+  ;; `meta` fails with `-1` in `meta[0..9]`.
+  (def sqlite-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                             (max-page-size i64) (max-pages i64) (max-cells i64)
+                             (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((< (i64-vec-len meta) 2058) (meta-fail meta -1))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (sqlite-flags-valid? flags))
+           (< max-page-size 512) (> max-page-size 65536)
+           (< max-pages 1) (> max-pages 1073741823)
+           (< max-cells 0) (> max-cells 32768))
+       (meta-fail meta -1))
+      ((not (sqlite-has-magic? buf pos end)) (meta-fail meta -2))
+      (t
+       (let* ((raw-ps (get-be16 buf (+ pos 16)))
+              (ps (if (= raw-ps 1) 65536 raw-ps))
+              (resv (get-u8 buf (+ pos 20)))
+              (usable (- ps resv))
+              (wv (get-u8 buf (+ pos 18)))
+              (rv (get-u8 buf (+ pos 19))))
+         (cond
+           ((or (not (valid-page-size? ps))
+                (> ps max-page-size)
+                (< (- end pos) ps)
+                (< usable 480))
+            (meta-fail meta -3))
+           ((or (not (version-ok? wv flags))
+                (not (version-ok? rv flags))
+                (not (= (get-u8 buf (+ pos 21)) 64))
+                (not (= (get-u8 buf (+ pos 22)) 32))
+                (not (= (get-u8 buf (+ pos 23)) 32)))
+            (meta-fail meta -4))
+           (t
+            (validate-db-fields buf pos end flags ps usable max-pages max-cells meta)))))))
+
+  ;; Convenience SQLite3 validator returning `next_pos > 0` or exact error `-1..-11`.
+  (def sqlite-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                        (max-page-size i64) (max-pages i64) (max-cells i64)) -> i64
+    (sqlite-meta-rc
+      (sqlite-validate-into buf pos end flags max-page-size max-pages
+                            max-cells (sqlite-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[pos..end)` passes SQLite3 validation.
+  (def sqlite-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                      (max-page-size i64) (max-pages i64) (max-cells i64)) -> bool
+    (> (sqlite-validate buf pos end flags max-page-size max-pages max-cells) 0))
+
+  ;; 4. Zero-Alloc Canonical 1-Page Empty SQLite3 Encoder & Error Diagnostics
+  ;; Exact encoded byte length of a canonical 1-page empty SQLite3 DB, or `-1` on invalid `page-size`.
+  (def sqlite-encode-empty-size ((page-size i64)) -> i64
+    (if (valid-page-size? page-size) page-size -1))
+
+  ;; Validate `page-size` (`512..65536` power of 2) and `dst[wp..dst-len)` capacity BEFORE encoding.
+  ;; Returns `page-size` on success, `-1` on invalid `page-size`/bounds, or `-12` if `dst` is too small.
+  (def sqlite-encode-empty-check ((page-size i64) (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (not (valid-page-size? page-size)) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)
+      ((< (- dst-len wp) page-size) -12)
+      (t page-size)))
+
+  ;; Tail-recursive zero-fill loop writing `0x00` to `dst[p..p+rem)`.
+  (def- zero-fill-loop ((dst !u8-vec) (p i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (zero-fill-loop (put-u8 dst p 0) (+ p 1) (- rem 1))))
+
+  ;; Write the 16-byte SQLite3 magic `"SQLite format 3\0"` at `dst[wp..wp+16)`.
+  (def- write-magic ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec)
+            (put-u8 (put-u8 (put-u8 (put-u8 dst wp 83) (+ wp 1) 81) (+ wp 2) 76) (+ wp 3) 105))
+           ((d1 !u8-vec)
+            (put-u8 (put-u8 (put-u8 (put-u8 d0 (+ wp 4) 116) (+ wp 5) 101) (+ wp 6) 32) (+ wp 7) 102))
+           ((d2 !u8-vec)
+            (put-u8 (put-u8 (put-u8 (put-u8 d1 (+ wp 8) 111) (+ wp 9) 114) (+ wp 10) 109) (+ wp 11) 97)))
+      (put-u8 (put-u8 (put-u8 (put-u8 d2 (+ wp 12) 116) (+ wp 13) 32) (+ wp 14) 51) (+ wp 15) 0)))
+
+  ;; Zero-alloc canonical 1-page empty SQLite3 encoder writing into `dst[wp..wp+page-size)`.
+  ;; Opens cleanly in `lib/sqlite.aln` and host `sqlite3`. Leaves `dst` untouched on `-1` or `-12`.
+  (def sqlite-encode-empty-into ((page-size i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (< page-size 0) (< (sqlite-encode-empty-check page-size (u8-vec-len dst) wp) 0))
+      dst
+      (let* (((d0 !u8-vec) (zero-fill-loop dst wp page-size))
+             ((d1 !u8-vec) (write-magic d0 wp))
+             (raw-ps (if (= page-size 65536) 1 page-size))
+             (raw-ccs (if (= page-size 65536) 0 page-size))
+             ((d2 !u8-vec)
+              (put-u8
+                (put-u8
+                  (put-u8
+                    (put-u8
+                      (put-u8 (put-be16 d1 (+ wp 16) raw-ps) (+ wp 18) 1)
+                      (+ wp 19) 1)
+                    (+ wp 21) 64)
+                  (+ wp 22) 32)
+                (+ wp 23) 32))
+             ((d3 !u8-vec)
+              (put-be32
+                (put-be32
+                  (put-be32
+                    (put-be32
+                      (put-be32
+                        (put-be32 d2 (+ wp 24) 1)
+                        (+ wp 28) 1)
+                      (+ wp 44) 4)
+                    (+ wp 56) 1)
+                  (+ wp 92) 1)
+                (+ wp 96) 3045000)))
+        (put-be16 (put-u8 d3 (+ wp 100) 13) (+ wp 105) raw-ccs))))
+
+  ;; Human-readable diagnostic message for SQLite3 checked-codec error codes `-1..-12`.
+  (def sqlite-err-msg ((r i64)) -> str
+    (case r
+      (-1 "sqlite: bad args, bounds, flags, caps, or undersized meta")
+      (-2 "sqlite: truncated (< 100 B) or invalid SQLite format 3 magic")
+      (-3 "sqlite: invalid page_size or usable_size < 480")
+      (-4 "sqlite: invalid format write/read version or payload fractions")
+      (-5 "sqlite: invalid DB header fields or non-zero reserved bytes")
+      (-6 "sqlite: invalid db_size_pages, page count, or freelist metadata")
+      (-7 "sqlite: invalid Page-1 B-tree header")
+      (-8 "sqlite: freelist forbidden by FLAG-FORBID-FREELIST")
+      (-9 "sqlite: Page-1 cell pointer OOB or invalid/cyclic/gap<4 freeblock chain")
+      (-10 "sqlite: cell pointer start offset overlaps freeblock")
+      (-11 "sqlite: trailing bytes past db_size_pages * page_size")
+      (-12 "sqlite: destination buffer too small")
+      (else "sqlite: malformed"))))
