@@ -672,7 +672,7 @@
        (fx+ cp 8))
       (t -1)))
 
-  ;; 7-byte (bytes-u56-at) streaming active uppercasing loop over mixed 3x2-byte, 8/7/4-byte ASCII, ß->SS, and 3-byte
+  ;; 7-byte (bytes-u56-at) streaming active uppercasing loop over mixed 3x2-byte, 8/7/4-byte ASCII, U+00DF->SS, and 3-byte
   ;; fast-up3 runs directly into out (4 params, 0 per-step max-bytes checks; caller bounds lim for exact 64 MiB limit).
   (def- up-run ((s str) (lim i64) (j i64) (out !strbuf)) -> !strbuf
     (if (fx> (fx+ j 7) lim)
