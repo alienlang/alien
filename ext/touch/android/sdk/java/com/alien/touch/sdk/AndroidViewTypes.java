@@ -99,17 +99,22 @@ final class AndroidViewTypes {
             this.bindIncarnation = bindIncarnation;
             this.ss[TextMeasureCache.SS_FLAGS] = isLazyList ? TextMeasureCache.SF_LAZY : 0L;
             this.surface = new AlienLayoutViewGroup(ctx);
-            this.surface.setClipChildren(true);
-            this.surface.setClipToPadding(true);
-            setClipChildren(true);
-            setClipToPadding(true);
-            setOutlineProvider(ViewOutlineProvider.BOUNDS);
-            setClipToOutline(true);
+            pinViewportClip();
             setFillViewport(false);
             setVerticalScrollBarEnabled(true);
             addView(surface, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        /** AlienScrollView always clips its scrolled viewport (and its surface) to its own bounds. */
+        void pinViewportClip() {
+            setClipChildren(true);
+            setClipToPadding(true);
+            setOutlineProvider(ViewOutlineProvider.BOUNDS);
+            setClipToOutline(true);
+            surface.setClipChildren(true);
+            surface.setClipToPadding(true);
         }
 
         @Override
@@ -160,25 +165,18 @@ final class AndroidViewTypes {
             }
         }
 
-        /** Cancel active OverScroller fling and position scroll offset (caller holds suppress flag). */
-        void cancelFlingAndScrollToPhysicalLocked(int physYPx) {
-            abortActiveFlingLocked();
-            applyPhysicalScrollLocked(physYPx);
-        }
-
-        void scrollToPhysicalSuppressed(int physYPx) {
+        /**
+         * Under scroll-callback suppression: optionally install the planned surface bounds (before any row
+         * reprojection), then, for physYPx >= 0, optionally abort an active fling and position the scroll offset.
+         */
+        void scrollPhysicalSuppressed(int physYPx, boolean abortFling, boolean installBounds) {
             suppressScrollCallback = true;
             try {
-                cancelFlingAndScrollToPhysicalLocked(physYPx);
-            } finally {
-                suppressScrollCallback = false;
-            }
-        }
-
-        void syncPhysicalSuppressed(int physYPx) {
-            suppressScrollCallback = true;
-            try {
-                applyPhysicalScrollLocked(physYPx);
+                if (installBounds) applySurfaceBounds();
+                if (physYPx >= 0) {
+                    if (abortFling) abortActiveFlingLocked();
+                    applyPhysicalScrollLocked(physYPx);
+                }
             } finally {
                 suppressScrollCallback = false;
             }
@@ -225,10 +223,8 @@ final class AndroidViewTypes {
     }
 
     static final class TextFieldState {
-        long maxSeenRev;
-        boolean hasPendingRev;
-        long pendingRev;
-        boolean hasPendingText;
+        /* am_sdk_s_text_rev_op: [0] max seen rev, [1] pending rev, [2] b0 = rev staged, b1 = text staged. */
+        final long[] rev = new long[3];
         String pendingText;
         String committedText = "";
         boolean suppressCallback;
@@ -311,18 +307,6 @@ final class AndroidViewTypes {
 
         int chromeRoleId() {
             return (int) state[TextMeasureCache.NS_CHROME_ROLE];
-        }
-
-        int loadedBucketPx() {
-            return (int) state[TextMeasureCache.NS_ASSET_BUCKETS];
-        }
-
-        int pendingBucketPx() {
-            return (int) (state[TextMeasureCache.NS_ASSET_BUCKETS] >>> 32);
-        }
-
-        void setAssetBuckets(int loaded, int pending) {
-            state[TextMeasureCache.NS_ASSET_BUCKETS] = (loaded & 0xFFFFFFFFL) | ((pending & 0xFFFFFFFFL) << 32);
         }
 
         void reset(View nextView, int nextKind) {
@@ -570,14 +554,7 @@ final class AndroidViewTypes {
             v.setBackground(b != null ? b.defaultBackground : null);
         }
         if (oldBg != null && pool != null) pool.recycleBgDrawable(oldBg);
-        if ((flags & DIRTY_OUTLINE) != 0) {
-            ViewOutlineProvider oldOutline = v.getOutlineProvider();
-            v.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
-            v.setClipToOutline(false);
-            if (pool != null && oldOutline instanceof RoundRectOutlineProvider) {
-                pool.recycleOutlineProvider((RoundRectOutlineProvider) oldOutline);
-            }
-        }
+        if ((flags & DIRTY_OUTLINE) != 0) resetOutline(v, pool);
         if ((flags & DIRTY_GROUP_CLIP) != 0) {
             ((ViewGroup) v).setClipChildren(false);
             ((ViewGroup) v).setClipToPadding(false);
@@ -599,6 +576,21 @@ final class AndroidViewTypes {
         if ((flags & DIRTY_DESCRIPTION) != 0) v.setContentDescription(null);
         if ((flags & DIRTY_A11Y_IMPORTANCE) != 0) v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         if ((flags & DIRTY_TAG) != 0) v.setTag(null);
+    }
+
+    /** Restore the default BACKGROUND outline (no outline clip), recycling a pooled rounded-rect provider. */
+    static void resetOutline(View v, ViewPool pool) {
+        ViewOutlineProvider old = v.getOutlineProvider();
+        v.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        v.setClipToOutline(false);
+        if (pool != null && old instanceof RoundRectOutlineProvider) {
+            pool.recycleOutlineProvider((RoundRectOutlineProvider) old);
+        }
+    }
+
+    /** Remove `v` from its current ViewGroup parent, if any. */
+    static void detach(View v) {
+        if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
     }
 
     static void resetButtonZ(PooledButton b, int flags) {
@@ -726,14 +718,7 @@ final class AndroidViewTypes {
                 v.setBackground(null);
                 recycleBgDrawable(oldBg);
             }
-            if ((rec.dirtyFlags & DIRTY_OUTLINE) != 0) {
-                ViewOutlineProvider oldOutline = v.getOutlineProvider();
-                v.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
-                v.setClipToOutline(false);
-                if (oldOutline instanceof RoundRectOutlineProvider) {
-                    recycleOutlineProvider((RoundRectOutlineProvider) oldOutline);
-                }
-            }
+            if ((rec.dirtyFlags & DIRTY_OUTLINE) != 0) resetOutline(v, this);
         }
 
         PooledTextView obtainTextView(Context context, int defaultFontSizeQ4, float scaledDensity) {
