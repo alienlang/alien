@@ -1510,14 +1510,23 @@
          (match (car items)
            ((sx/SSym hd)
             (case (if (fx> (len hd) 0) (byte hd 0) 0)
-              ((102 108 100 109 112 103 104 115 119 114 120 101 116 106 105 99 97 111)
+              (105
+               (if (equal hd "if")
+                 (let ((n (len items)))
+                   (if (and (not (fx= n 3)) (not (fx= n 4)))
+                     (LsErr (p/AM-ERR-INVALID) "if expects 2 or 3 arguments")
+                     (LsEval (nth 1 items) locals nil
+                       (cons (LfIfCond (nth 2 items) (if (fx= n 4) (nth 3 items) nil) locals in-tail) stk))))
+                 (start-list 3 hd (cdr items) env locals in-tail stk)))
+              (99
                (cond
-                 ((or (equal hd "fn") (equal hd "lambda"))
-                  (LsErr (p/AM-ERR-INVALID) "closures/lambdas are forbidden in Touch Pure Profile"))
-                 ((equal hd "defmacro") (LsErr (p/AM-ERR-INVALID) "defmacro is forbidden in Touch Pure Profile"))
-                 ((bi/forbidden-float-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "float op forbidden in Touch Pure Profile: " hd)))
-                 ((bi/forbidden-map-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Touch Pure Profile: " hd)))
-                 ((bi/forbidden-effect-op? hd) (LsErr (p/AM-ERR-CAP-DENIED) (cat "effectful op forbidden in Touch Pure Profile: " hd)))
+                 ((equal hd "cond") (step-cond (cdr items) locals in-tail 0 nil stk))
+                 ((equal hd "case")
+                  (if (fx< (len items) 3) (LsErr (p/AM-ERR-INVALID) "case requires scrutinee and arms")
+                    (LsEval (nth 1 items) locals nil (cons (LfCaseSc (cdr (cdr items)) locals in-tail) stk))))
+                 (t (start-list 3 hd (cdr items) env locals in-tail stk))))
+              (108
+               (cond
                  ((equal hd "let*")
                   (if (fx< (len items) 3) (LsErr (p/AM-ERR-INVALID) "let* requires bindings and body")
                     (match (car (cdr items))
@@ -1530,23 +1539,50 @@
                       ((sx/SNil) (step-body (cdr (cdr items)) locals in-tail stk))
                       ((sx/SList bs) (step-let-par bs (cdr (cdr items)) locals locals in-tail 0 nil nil stk))
                       (_ (LsErr (p/AM-ERR-INVALID) "let bindings must be a list")))))
-                 ((equal hd "if")
-                  (let ((n (len items)))
-                    (if (and (not (fx= n 3)) (not (fx= n 4)))
-                      (LsErr (p/AM-ERR-INVALID) "if expects 2 or 3 arguments")
-                      (LsEval (nth 1 items) locals nil
-                        (cons (LfIfCond (nth 2 items) (if (fx= n 4) (nth 3 items) nil) locals in-tail) stk)))))
-                 ((equal hd "cond") (step-cond (cdr items) locals in-tail 0 nil stk))
-                 ((equal hd "case")
-                  (if (fx< (len items) 3) (LsErr (p/AM-ERR-INVALID) "case requires scrutinee and arms")
-                    (LsEval (nth 1 items) locals nil (cons (LfCaseSc (cdr (cdr items)) locals in-tail) stk))))
+                 ((equal hd "lambda") (LsErr (p/AM-ERR-INVALID) "closures/lambdas are forbidden in Touch Pure Profile"))
+                 (t (start-list 3 hd (cdr items) env locals in-tail stk))))
+              (109
+               (cond
                  ((equal hd "match")
                   (if (fx< (len items) 3) (LsErr (p/AM-ERR-INVALID) "match requires scrutinee and arms")
                     (LsEval (nth 1 items) locals nil (cons (LfMatchSc (cdr (cdr items)) locals in-tail) stk))))
-                 ((equal hd "and") (start-list 1 "" (cdr items) env locals nil stk))
-                 ((equal hd "or") (start-list 2 "" (cdr items) env locals nil stk))
-                 ((equal hd "progn") (step-body (cdr items) locals in-tail stk))
+                 ((bi/forbidden-map-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Touch Pure Profile: " hd)))
                  (t (start-list 3 hd (cdr items) env locals in-tail stk))))
+              (97
+               (if (equal hd "and") (start-list 1 "" (cdr items) env locals nil stk)
+                 (start-list 3 hd (cdr items) env locals in-tail stk)))
+              (111
+               (if (equal hd "or") (start-list 2 "" (cdr items) env locals nil stk)
+                 (start-list 3 hd (cdr items) env locals in-tail stk)))
+              (112
+               (cond
+                 ((equal hd "progn") (step-body (cdr items) locals in-tail stk))
+                 ((bi/forbidden-map-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Touch Pure Profile: " hd)))
+                 ((bi/forbidden-effect-op? hd) (LsErr (p/AM-ERR-CAP-DENIED) (cat "effectful op forbidden in Touch Pure Profile: " hd)))
+                 (t (start-list 3 hd (cdr items) env locals in-tail stk))))
+              (102
+               (cond
+                 ((equal hd "fn") (LsErr (p/AM-ERR-INVALID) "closures/lambdas are forbidden in Touch Pure Profile"))
+                 ((bi/forbidden-float-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "float op forbidden in Touch Pure Profile: " hd)))
+                 (t (start-list 3 hd (cdr items) env locals in-tail stk))))
+              (100
+               (cond
+                 ((equal hd "defmacro") (LsErr (p/AM-ERR-INVALID) "defmacro is forbidden in Touch Pure Profile"))
+                 ((bi/forbidden-map-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Touch Pure Profile: " hd)))
+                 (t (start-list 3 hd (cdr items) env locals in-tail stk))))
+              ((103 104)
+               (if (bi/forbidden-map-op? hd)
+                 (LsErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Touch Pure Profile: " hd))
+                 (start-list 3 hd (cdr items) env locals in-tail stk)))
+              (116
+               (cond
+                 ((bi/forbidden-float-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "float op forbidden in Touch Pure Profile: " hd)))
+                 ((bi/forbidden-effect-op? hd) (LsErr (p/AM-ERR-CAP-DENIED) (cat "effectful op forbidden in Touch Pure Profile: " hd)))
+                 (t (start-list 3 hd (cdr items) env locals in-tail stk))))
+              ((115 119 114 120 101 106)
+               (if (bi/forbidden-effect-op? hd)
+                 (LsErr (p/AM-ERR-CAP-DENIED) (cat "effectful op forbidden in Touch Pure Profile: " hd))
+                 (start-list 3 hd (cdr items) env locals in-tail stk)))
               (else (start-list 3 hd (cdr items) env locals in-tail stk))))
            (_ (LsErr (p/AM-ERR-INVALID) "dynamic/higher-order call head forbidden in Touch Pure Profile")))))))
 

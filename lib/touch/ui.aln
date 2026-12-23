@@ -628,16 +628,18 @@
   ;; True iff every Style field is in the range am_vm.c vn_parse_style admits (else the node is INVALID): sizes in
   ;; [0, 2^29-1] (AM_Q4_COORD_MAX), with -1 (auto) also allowed for w, h and basis, flex weights in [0, 4096],
   ;; align-items 0..3, justify 0..5, and align-self 0..3 or auto (255 as in C, or -1, which layout also accepts).
-  ;; One destructuring match reads every field; the nine plain sizes are in range iff their bitwise OR has no bit
-  ;; at or above bit 29 set.
+  ;; One destructuring match reads every field; bitwise OR masks prove non-negativity and upper bounds in minimal branches.
   (def style-ok? ((s Style)) -> bool
     (match s
       ((Style w h mnw mnh mxw mxh g k b gp pt pr pb pl a j sf)
        (and (fx= (fxand (fxor (fxor (fxor mnw mnh) (fxor mxw mxh)) (fxor (fxor pt pr) (fxor (fxor pb pl) gp)))
                         -536870912)
                  0)
-            (fx>= w -1) (fx<= w 536870911) (fx>= h -1) (fx<= h 536870911) (fx>= b -1) (fx<= b 536870911)
-            (fx>= g 0) (fx<= g 4096) (fx>= k 0) (fx<= k 4096) (fx>= a 0) (fx<= a 3) (fx>= j 0) (fx<= j 5)
+            (fx= (fxand (fxor (fxor g k) (fxor a j)) -8192) 0)
+            (fx<= g 4096) (fx<= k 4096) (fx<= a 3) (fx<= j 5)
+            (or (fx= (fxand w -536870912) 0) (fx= w -1))
+            (or (fx= (fxand h -536870912) 0) (fx= h -1))
+            (or (fx= (fxand b -536870912) 0) (fx= b -1))
             (or (fx= sf 255) (and (fx>= sf -1) (fx<= sf 3)))))))
 
   ;; Pack Layout v2 flags: bits[1:0]=wrap(0..2), [4:2]=align-content(0..5), [5]=rtl(0..1).

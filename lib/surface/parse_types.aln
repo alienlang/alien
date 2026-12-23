@@ -22,147 +22,131 @@
   (import surface.lex :as lx)
   (import surface.emit :as em)
 
-  ;; ---- Parser stream & O(1) contextual token splitting ----
+  ;; ---- Typed 8-field ParseState stream (caches len and current Tok for O(1) 1-load access) ----
+
+  ;; Typed parser stream struct caching token vector, length, and current Tok (cur = pend when split, else toks[idx]).
+  (struct ParseState
+    (toks any)
+    (n i64)
+    (idx i64)
+    (cur lx/Tok)
+    (pend (? lx/Tok))
+    (depth i64)
+    (in-loop bool)
+    (src str))
 
   ;; Creates a parser stream over token vector toks at index 0 with depth 0, in-loop nil, and empty raw source.
-  (def ps-new ((toks any)) -> any
-    (vec toks 0 nil 0 nil ""))
+  (def ps-new ((toks any)) -> ParseState
+    (let ((n (len toks)))
+      (make-parsestate toks n 0 (if (fx> n 0) (at toks 0) (lx/make-tok 'eof "" 0 0 1 1 nil nil)) nil 0 nil "")))
 
   ;; Creates a parser stream over token vector toks retaining original raw source src for exact token spans.
-  (def ps-new-with-src ((toks any) (src str)) -> any
-    (vec toks 0 nil 0 nil src))
+  (def ps-new-with-src ((toks any) (src str)) -> ParseState
+    (let ((n (len toks)))
+      (make-parsestate toks n 0 (if (fx> n 0) (at toks 0) (lx/make-tok 'eof "" 0 0 1 1 nil nil)) nil 0 nil src)))
 
   ;; Returns the current recursion nesting depth tracked on ps.
-  (def ps-depth ((ps any)) -> i64
-    (at ps 3))
+  (def ps-depth ((ps ParseState)) -> i64
+    (parsestate-depth ps))
 
   ;; Returns a copy of ps with updated recursion nesting depth d.
-  (def ps-with-depth ((ps any) (d i64)) -> any
-    (vec (at ps 0) (at ps 1) (at ps 2) d (at ps 4) (at ps 5)))
+  (def ps-with-depth ((ps ParseState) (d i64)) -> ParseState
+    (make-parsestate (parsestate-toks ps) (parsestate-n ps) (parsestate-idx ps)
+                     (parsestate-cur ps) (parsestate-pend ps) d (parsestate-in-loop ps) (parsestate-src ps)))
 
   ;; Returns t iff ps is currently parsing inside a liftable v1 loop body.
-  (def ps-in-loop ((ps any)) -> bool
-    (at ps 4))
+  (def ps-in-loop ((ps ParseState)) -> bool
+    (parsestate-in-loop ps))
 
   ;; Returns a copy of ps with updated in-loop flag.
-  (def ps-with-in-loop ((ps any) (in-l bool)) -> any
-    (vec (at ps 0) (at ps 1) (at ps 2) (at ps 3) in-l (at ps 5)))
+  (def ps-with-in-loop ((ps ParseState) (in-l bool)) -> ParseState
+    (make-parsestate (parsestate-toks ps) (parsestate-n ps) (parsestate-idx ps)
+                     (parsestate-cur ps) (parsestate-pend ps) (parsestate-depth ps) in-l (parsestate-src ps)))
 
-  ;; Returns the token kind of the current stream head, honoring any split pending token.
-  (def ps-kind ((ps any)) -> sym
-    (let ((pend (at ps 2)))
-      (if pend
-        (at pend 0)
-        (lx/tok-kind (at (at ps 0) (at ps 1))))))
+  ;; Returns the token kind of the current stream head, honoring any split pending token in 1 struct load.
+  (def ps-kind ((ps ParseState)) -> sym
+    (lx/tok-kind (parsestate-cur ps)))
 
   ;; Returns the text payload of the current stream head.
-  (def ps-text ((ps any)) -> str
-    (let ((pend (at ps 2)))
-      (if pend
-        (at pend 1)
-        (lx/tok-text (at (at ps 0) (at ps 1))))))
+  (def ps-text ((ps ParseState)) -> str
+    (lx/tok-text (parsestate-cur ps)))
 
   ;; Returns the byte start offset of the current stream head.
-  (def ps-start ((ps any)) -> i64
-    (let ((pend (at ps 2)))
-      (if pend
-        (at pend 2)
-        (lx/tok-start (at (at ps 0) (at ps 1))))))
+  (def ps-start ((ps ParseState)) -> i64
+    (lx/tok-start (parsestate-cur ps)))
 
   ;; Returns the byte end offset of the current stream head.
-  (def ps-end ((ps any)) -> i64
-    (let ((pend (at ps 2)))
-      (if pend
-        (at pend 3)
-        (lx/tok-end (at (at ps 0) (at ps 1))))))
+  (def ps-end ((ps ParseState)) -> i64
+    (lx/tok-end (parsestate-cur ps)))
 
   ;; Returns the 1-based line number of the current stream head.
-  (def ps-line ((ps any)) -> i64
-    (let ((pend (at ps 2)))
-      (if pend
-        (at pend 4)
-        (lx/tok-line (at (at ps 0) (at ps 1))))))
+  (def ps-line ((ps ParseState)) -> i64
+    (lx/tok-line (parsestate-cur ps)))
 
   ;; Returns the 1-based column number of the current stream head.
-  (def ps-col ((ps any)) -> i64
-    (let ((pend (at ps 2)))
-      (if pend
-        (at pend 5)
-        (lx/tok-col (at (at ps 0) (at ps 1))))))
+  (def ps-col ((ps ParseState)) -> i64
+    (lx/tok-col (parsestate-cur ps)))
 
   ;; Returns leading trivia attached to the current stream head.
-  (def ps-lead ((ps any)) -> any
-    (if (at ps 2) nil (lx/tok-lead (at (at ps 0) (at ps 1)))))
+  (def ps-lead ((ps ParseState)) -> any
+    (if (parsestate-pend ps) nil (lx/tok-lead (parsestate-cur ps))))
 
   ;; Returns trailing trivia attached to the current stream head.
-  (def ps-trail ((ps any)) -> any
-    (if (at ps 2) nil (lx/tok-trail (at (at ps 0) (at ps 1)))))
+  (def ps-trail ((ps ParseState)) -> any
+    (if (parsestate-pend ps) nil (lx/tok-trail (parsestate-cur ps))))
 
-  ;; Advances the stream by one token in O(1) without copying the token vector.
-  (def ps-next ((ps any)) -> any
-    (let ((toks (at ps 0))
-          (idx (at ps 1))
-          (pend (at ps 2))
-          (d (at ps 3))
-          (inl (at ps 4))
-          (src (at ps 5)))
-      (if pend
-        (vec toks idx nil d inl src)
-        (let ((n (len toks)))
-          (vec toks (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx) nil d inl src)))))
+  ;; Advances the stream by one token in O(1) without copying the token vector (inline 8-field struct alloc).
+  (def ps-next ((ps ParseState)) -> ParseState
+    (let ((toks (parsestate-toks ps))
+          (n (parsestate-n ps))
+          (idx (parsestate-idx ps)))
+      (if (parsestate-pend ps)
+        (make-parsestate toks n idx (at toks idx) nil
+                         (parsestate-depth ps) (parsestate-in-loop ps) (parsestate-src ps))
+        (let ((ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx)))
+          (make-parsestate toks n ni (at toks ni) nil
+                           (parsestate-depth ps) (parsestate-in-loop ps) (parsestate-src ps))))))
 
   ;; Peeks the token kind at offset off (0 = current, 1 = next) accounting for pending split tokens.
-  (def ps-peek-kind ((ps any) (off i64)) -> sym
-    (let ((toks (at ps 0))
-          (idx (at ps 1))
-          (pend (at ps 2)))
-      (if pend
-        (if (fx= off 0)
-          (at pend 0)
-          (let* ((ti (fx+ idx (fx- off 1)))
-                 (n (len toks)))
-            (lx/tok-kind (at toks (if (fx< ti n) ti (fx- n 1))))))
-        (let* ((ti (fx+ idx off))
-               (n (len toks)))
-          (lx/tok-kind (at toks (if (fx< ti n) ti (fx- n 1))))))))
+  (def ps-peek-kind ((ps ParseState) (off i64)) -> sym
+    (if (fx= off 0)
+      (lx/tok-kind (parsestate-cur ps))
+      (let* ((toks (parsestate-toks ps))
+             (n (parsestate-n ps))
+             (ti (fx+ (parsestate-idx ps) (if (parsestate-pend ps) (fx- off 1) off))))
+        (lx/tok-kind (at toks (if (fx< ti n) ti (fx- n 1)))))))
 
   ;; Peeks the token text at offset off accounting for pending split tokens.
-  (def ps-peek-text ((ps any) (off i64)) -> str
-    (let ((toks (at ps 0))
-          (idx (at ps 1))
-          (pend (at ps 2)))
-      (if pend
-        (if (fx= off 0)
-          (at pend 1)
-          (let* ((ti (fx+ idx (fx- off 1)))
-                 (n (len toks)))
-            (lx/tok-text (at toks (if (fx< ti n) ti (fx- n 1))))))
-        (let* ((ti (fx+ idx off))
-               (n (len toks)))
-          (lx/tok-text (at toks (if (fx< ti n) ti (fx- n 1))))))))
+  (def ps-peek-text ((ps ParseState) (off i64)) -> str
+    (if (fx= off 0)
+      (lx/tok-text (parsestate-cur ps))
+      (let* ((toks (parsestate-toks ps))
+             (n (parsestate-n ps))
+             (ti (fx+ (parsestate-idx ps) (if (parsestate-pend ps) (fx- off 1) off))))
+        (lx/tok-text (at toks (if (fx< ti n) ti (fx- n 1)))))))
 
   ;; Peeks the byte start offset at offset off accounting for pending split tokens.
-  (def ps-peek-start ((ps any) (off i64)) -> i64
-    (let ((toks (at ps 0))
-          (idx (at ps 1))
-          (pend (at ps 2)))
-      (if pend
-        (if (fx= off 0)
-          (at pend 2)
-          (let* ((ti (fx+ idx (fx- off 1)))
-                 (n (len toks)))
-            (lx/tok-start (at toks (if (fx< ti n) ti (fx- n 1))))))
-        (let* ((ti (fx+ idx off))
-               (n (len toks)))
-          (lx/tok-start (at toks (if (fx< ti n) ti (fx- n 1))))))))
+  (def ps-peek-start ((ps ParseState) (off i64)) -> i64
+    (if (fx= off 0)
+      (lx/tok-start (parsestate-cur ps))
+      (let* ((toks (parsestate-toks ps))
+             (n (parsestate-n ps))
+             (ti (fx+ (parsestate-idx ps) (if (parsestate-pend ps) (fx- off 1) off))))
+        (lx/tok-start (at toks (if (fx< ti n) ti (fx- n 1)))))))
 
-  ;; Returns t iff the current token is an unescaped identifier equal to kw.
-  (def ps-is-kw ((ps any) (kw str)) -> bool
-    (and (eq (ps-kind ps) 'ident) (equal (ps-text ps) kw)))
+  ;; Returns t iff the current token is an unescaped identifier equal to kw (O(1) length + first-byte pre-filter).
+  (def ps-is-kw ((ps ParseState) (kw str)) -> bool
+    (let ((c (parsestate-cur ps)))
+      (if (not (eq (lx/tok-kind c) 'ident))
+        nil
+        (let ((t (lx/tok-text c))
+              (nk (len kw)))
+          (and (fx= (len t) nk)
+               (or (fx= nk 0) (and (fx= (byte t 0) (byte kw 0)) (equal t kw))))))))
 
   ;; Returns t iff the current token is end-of-file.
-  (def ps-eof-p ((ps any)) -> bool
-    (eq (ps-kind ps) 'eof))
+  (def ps-eof-p ((ps ParseState)) -> bool
+    (eq (lx/tok-kind (parsestate-cur ps)) 'eof))
 
   ;; True iff v is a pure parser error vector #(err msg).
   (def p-err-p ((v any)) -> bool
@@ -200,80 +184,58 @@
       (p-fail ps (cat "expected '" kw "'"))))
 
   ;; Consumes closing '>' in angle-bracket context, splitting '>>' or '>=' in O(1).
-  (def ps-expect-gt ((ps any)) -> any
-    (let ((k (ps-kind ps))
-          (d (at ps 3))
-          (inl (at ps 4))
-          (src (at ps 5)))
+  (def ps-expect-gt ((ps ParseState)) -> any
+    (let ((c (parsestate-cur ps))
+          (k (lx/tok-kind (parsestate-cur ps))))
       (cond
         ((eq k 'gt) (ps-next ps))
-        ((eq k 'shr)
-         (let* ((toks (at ps 0))
-                (idx (at ps 1))
-                (s (ps-start ps))
-                (e (ps-end ps))
-                (ln (ps-line ps))
-                (cl (ps-col ps))
-                (n (len toks))
-                (ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx)))
-           (vec toks ni (vec 'gt ">" (fx+ s 1) e ln (fx+ cl 1)) d inl src)))
-        ((eq k 'ge)
-         (let* ((toks (at ps 0))
-                (idx (at ps 1))
-                (s (ps-start ps))
-                (e (ps-end ps))
-                (ln (ps-line ps))
-                (cl (ps-col ps))
-                (n (len toks))
-                (ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx)))
-           (vec toks ni (vec 'eq "=" (fx+ s 1) e ln (fx+ cl 1)) d inl src)))
+        ((or (eq k 'shr) (eq k 'ge))
+         (let* ((toks (parsestate-toks ps))
+                (n (parsestate-n ps))
+                (idx (parsestate-idx ps))
+                (ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx))
+                (pt (lx/make-tok (if (eq k 'shr) 'gt 'eq) (if (eq k 'shr) ">" "=")
+                                 (fx+ (lx/tok-start c) 1) (lx/tok-end c) (lx/tok-line c) (fx+ (lx/tok-col c) 1) nil nil)))
+           (make-parsestate toks n ni pt pt (parsestate-depth ps) (parsestate-in-loop ps) (parsestate-src ps))))
         (t (p-fail ps "expected '>' to close generic argument list")))))
 
   ;; Consumes closing '|' of a lambda parameter list, splitting '||' into '|' + pending '|'.
-  (def ps-split-lambda-bar ((ps any)) -> any
-    (let ((k (ps-kind ps))
-          (d (at ps 3))
-          (inl (at ps 4))
-          (src (at ps 5)))
+  (def ps-split-lambda-bar ((ps ParseState)) -> any
+    (let ((c (parsestate-cur ps))
+          (k (lx/tok-kind (parsestate-cur ps))))
       (cond
         ((eq k 'pipe) (ps-next ps))
         ((eq k 'or-or)
-         (let* ((toks (at ps 0))
-                (idx (at ps 1))
-                (s (ps-start ps))
-                (e (ps-end ps))
-                (ln (ps-line ps))
-                (cl (ps-col ps))
-                (n (len toks))
-                (ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx)))
-           (vec toks ni (vec 'pipe "|" (fx+ s 1) e ln (fx+ cl 1)) d inl src)))
+         (let* ((toks (parsestate-toks ps))
+                (n (parsestate-n ps))
+                (idx (parsestate-idx ps))
+                (ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx))
+                (pt (lx/make-tok 'pipe "|" (fx+ (lx/tok-start c) 1) (lx/tok-end c) (lx/tok-line c) (fx+ (lx/tok-col c) 1) nil nil)))
+           (make-parsestate toks n ni pt pt (parsestate-depth ps) (parsestate-in-loop ps) (parsestate-src ps))))
         (t (p-fail ps "expected '|' to close lambda parameters")))))
 
   ;; True when current token is ':' or a ':ident' keyword that can split into ':' + ident.
-  (def ps-is-colon-p ((ps any)) -> bool
-    (let ((k (ps-kind ps)))
+  (def ps-is-colon-p ((ps ParseState)) -> bool
+    (let ((k (lx/tok-kind (parsestate-cur ps))))
       (or (eq k 'colon) (eq k 'kw))))
 
   ;; Consumes ':' in type/field annotation context, splitting ':ident' or ':`raw`' into ':' + pending ident in O(1).
-  (def ps-split-colon ((ps any) (msg str)) -> any
-    (let ((k (ps-kind ps))
-          (d (at ps 3))
-          (inl (at ps 4))
-          (src (at ps 5)))
+  (def ps-split-colon ((ps ParseState) (msg str)) -> any
+    (let ((c (parsestate-cur ps))
+          (k (lx/tok-kind (parsestate-cur ps))))
       (cond
         ((eq k 'colon) (ps-next ps))
         ((eq k 'kw)
-         (let* ((toks (at ps 0))
-                (idx (at ps 1))
-                (txt (ps-text ps))
-                (s (ps-start ps))
-                (e (ps-end ps))
-                (ln (ps-line ps))
-                (cl (ps-col ps))
-                (n (len toks))
+         (let* ((toks (parsestate-toks ps))
+                (n (parsestate-n ps))
+                (idx (parsestate-idx ps))
+                (txt (lx/tok-text c))
+                (s (lx/tok-start c))
+                (e (lx/tok-end c))
                 (ni (if (fx< (fx+ idx 1) n) (fx+ idx 1) idx))
-                (rk (if (fx= (fx- e s) (fx+ 1 (len txt))) 'ident 'raw-ident)))
-           (vec toks ni (vec rk txt (fx+ s 1) e ln (fx+ cl 1)) d inl src)))
+                (rk (if (fx= (fx- e s) (fx+ 1 (len txt))) 'ident 'raw-ident))
+                (pt (lx/make-tok rk txt (fx+ s 1) e (lx/tok-line c) (fx+ (lx/tok-col c) 1) nil nil)))
+           (make-parsestate toks n ni pt pt (parsestate-depth ps) (parsestate-in-loop ps) (parsestate-src ps))))
         (t (p-fail ps msg)))))
 
   ;; Encodes bytes of s into an .aln string literal compatible with stock parse-lisp.
@@ -304,14 +266,15 @@
       (t (scan-raw-end-lc src (fx+ i 1) end ln (fx+ cl 1)))))
 
   ;; Returns positive-width end (line, col) for the current token using raw byte spans (never decoded string text).
-  (def tok-end-lc ((ps any)) -> (vec i64)
-    (let* ((ln (ps-line ps))
-           (cl (ps-col ps))
-           (s (ps-start ps))
-           (e (ps-end ps))
+  (def tok-end-lc ((ps ParseState)) -> (vec i64)
+    (let* ((c (parsestate-cur ps))
+           (ln (lx/tok-line c))
+           (cl (lx/tok-col c))
+           (s (lx/tok-start c))
+           (e (lx/tok-end c))
            (w (fx- e s))
-           (src (at ps 5)))
-      (if (and (eq (ps-kind ps) 'str) (fx> (len src) 0) (fx>= s 0) (fx<= e (len src)) (fx> w 0))
+           (src (parsestate-src ps)))
+      (if (and (eq (lx/tok-kind c) 'str) (fx> (len src) 0) (fx>= s 0) (fx<= e (len src)) (fx> w 0))
         (scan-raw-end-lc src s e ln cl)
         (vec ln (fx+ cl (if (fx> w 0) w 1))))))
 
