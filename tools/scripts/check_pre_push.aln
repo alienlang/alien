@@ -1873,6 +1873,19 @@
 ;; ===========================================================================
 ;; Top-level gate orchestration: `--staged` (pre-commit) & `<base>..<head>` (pre-push)
 ;; ===========================================================================
+;; Non-blocking post-pass LOC-hygiene advisory hook (runs sibling loc_hygiene.aln --advisory-diff under 5s timeout; strictly requires absolute ALIEN_SCRIPT_PATH + explicit ALIEN_TRUSTED_RUN or ALIEN_TRUSTED_BIN_DIR/alien-run with zero PATH/WT fallback; always returns 0).
+(def- loc-advisory-step ((base-sha str) (head-sha str) (staged bool)) -> i64 (!io !fs-ro !exec !try)
+  (let ((_ (xa-try (lambda () -> i64
+                     (let* ((sp (sh/getenv-or "ALIEN_SCRIPT_PATH" "")) (sdir (if (and (fx> (len sp) 0) (fx= (at sp 0) 47)) (sh/dirname sp) ""))
+                            (sroot (if (fx> (len sdir) 0) (sh/dirname (sh/dirname sdir)) "")) (loc-sc (if (fx> (len sdir) 0) (cat sdir "/loc_hygiene.aln") ""))
+                            (lib-d (if (fx> (len sroot) 0) (cat sroot "/lib") "")) (tr (sh/getenv-or "ALIEN_TRUSTED_RUN" ""))
+                            (tdir (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" ""))
+                            (run (cond ((fx> (len tr) 0) tr) ((fx> (len tdir) 0) (cat tdir "/alien-run")) (t ""))))
+                       (if (and (fx> (len sdir) 0) (fx> (len run) 0) (fx= (at run 0) 47) (sh/file-p run) (sh/exec-p run)
+                                (sh/file-p loc-sc) (not (sh/symlink-p loc-sc)) (sh/dir-p lib-d) (not (sh/symlink-p lib-d)))
+                         (let* ((args (if staged (list "--advisory-diff" "--staged") (list "--advisory-diff" "--base" base-sha "--head" head-sha)))
+                                (r (sh/exec-timeout 5 nil (append (list run "--lib-dir" lib-d loc-sc) args) "")) (out (s/trim-right (at r 1))))
+                           (if (and (fx= (at r 0) 0) (fx> (len out) 0)) (print out) nil) 0) 0)))))) 0))
 ;; Prints every error line prefixed with "[FAIL] " and returns 1.
 (def- print-errs ((errs (list str))) -> i64 !io (if (null errs) 1 (progn (print (cat "  [FAIL] " (car errs))) (print-errs (cdr errs)))))
 ;; Fast fail-closed pre-commit gate over staged index changes (`git diff --cached`). Resolves `--trusted-ref` (default `refs/remotes/origin/main`) UPFRONT before any success path or waiver, then batches `--literal-pathspecs` mode+SHA lookup (1 call) and SHA-verified `cat-file --batch` (1 call).
@@ -1909,7 +1922,7 @@
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
                      (e6 (check-staged-tradeoff-policy tr-sha del-paths all-paths e5))
                      (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6)) (errs (reverse e7))) (if (null errs)
-                  (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) 0)
+                  (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) (loc-advisory-step "" "" t))
                   (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len errs)) " violation(s):")) (print-errs errs)))))))))))
 ;; Complete fail-closed pre-push gate over `<base>..<head>`. Pins validator code strictly via `--trusted-ref` (default `refs/remotes/origin/main`, FAILS CLOSED if unresolved -- never falls back to `--base` or candidate code!), batches mode+SHA & blob reads, and runs history/trailer checks first.
 (def- run-pre-push-gate ((base-rev str) (head-rev str) (trusted-ref str) (skip-review bool) (require-ff bool) (force-3 bool) (verify-lean-flag bool) (pg-hook bool) (remote str)) -> i64 (!io !fs-ro !fs !exec !try)
@@ -1968,6 +1981,7 @@
                        (e5 (run-committed-tool-checks trusted-sha bud-base head-sha check-paths del-paths all-paths blobs layout run-legacy-bud verify-lean e4b))
                        (errs (reverse e5))) (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len all-paths)) " changed file(s), 0 violations"))
+                                (loc-advisory-step mb-sha head-sha nil)
                                 (if pg-hook (playground-step head-sha all-paths skip-review trusted-sha remote) 0))
                     (progn (print (cat "[FAIL] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len errs)) " violation(s):")) (print-errs errs)))))))))))))

@@ -1,0 +1,329 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/loc_hygiene.aln -- Non-blocking advisory LOC-hygiene telemetry.
+;;; Usage: loc_hygiene.aln [--summary [--root DIR] | --advisory-diff [--base REV --head REV | --staged] [--root DIR] | --self-test]
+(import sh :as sh)
+(import str :as s)
+;; Lowercases ASCII A..Z in s0 in O(N) using !strbuf.
+(def- ascii-lower-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (let ((b (at s0 i)))
+      (ascii-lower-loop s0 (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+;; Escapes control and non-ASCII bytes (< 0x20 or >= 0x7F) as \xHH in O(N) using !strbuf so printed paths/dirs never emit raw terminal escapes.
+(def- sanitize-path-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (at s0 i)))
+      (if (or (fx< b 32) (fx>= b 127))
+        (let ((hx "0123456789abcdef"))
+          (sanitize-path-loop s0 (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 92) 120)
+            (at hx (fxand (fxshr b 4) 15))) (at hx (fxand b 15)))))
+        (sanitize-path-loop s0 (fx+ i 1) n (strbuf-push-byte! sb b))))))
+;; Splits NUL-delimited git output into exact raw entries in strictly O(N).
+(def- split-nul ((s0 str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (let ((z (bytes-find-byte-in s0 i n 0)))
+      (if (fx< z 0) (reverse (cons (sub s0 i n) acc)) (split-nul s0 (fx+ z 1) n (cons (sub s0 i z) acc))))))
+;; Deduplicates non-empty path list preserving order in O(N) (handles unmerged git ls-files stages).
+(def- dedup-paths ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (let ((p (car xs)))
+      (if (or (fx= (len p) 0) (has seen p)) (dedup-paths (cdr xs) seen acc) (dedup-paths (cdr xs) (put seen p t) (cons p acc))))))
+;; Parses non-negative decimal integer via str/parse-uint, returning -1 on "-" or invalid input.
+(def- parse-nonneg ((s0 str)) -> i64 (let ((v (s/parse-uint s0))) (if (null v) -1 v)))
+;; Extracts lowercased extension (including '.') after last '/', or "".
+(def- file-ext-loop ((p str) (i i64)) -> str
+  (cond ((or (fx< i 0) (fx= (at p i) 47)) "") ((fx= (at p i) 46) (ascii-lower-loop (sub p i (len p)) 0 (fx- (len p) i) (strbuf-new (fx- (len p) i)))) (t (file-ext-loop p (fx- i 1)))))
+;; Builds the canonical O(1) binary-extension skip set for --summary.
+(def- build-bin-set ((xs (list str)) (m (map str bool))) -> (map str bool) (if (null xs) m (build-bin-set (cdr xs) (put m (car xs) t))))
+;; Counts logical lines in text blob s0 in strictly O(N) using SIMD bytes-find-byte-in.
+(def- count-lines-loop ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (let ((nl (bytes-find-byte-in s0 i n 10))) (if (fx< nl 0) (fx+ acc 1) (count-lines-loop s0 (fx+ nl 1) n (fx+ acc 1))))))
+;; Computes #(lines max-line-bytes) for text blob s0 in one O(N) pass (stripping trailing CR).
+(def- scan-text-metrics ((s0 str) (i i64) (n i64) (lines i64) (mx i64)) -> (vec i64)
+  (if (fx>= i n) (vec lines mx)
+    (let* ((nl (bytes-find-byte-in s0 i n 10)) (end (if (fx< nl 0) n nl)) (ll0 (fx- end i))
+           (ll (if (and (fx> ll0 0) (fx= (at s0 (fx- end 1)) 13)) (fx- ll0 1) ll0)) (mx1 (if (fx> ll mx) ll mx)))
+      (if (fx< nl 0) (vec (fx+ lines 1) mx1) (scan-text-metrics s0 (fx+ nl 1) n (fx+ lines 1) mx1)))))
+;; Formats ratio as 1-decimal string: rounded percentage when pct=t, else truncated floor ratio.
+(def- fmt-ratio1 ((num i64) (den i64) (pct bool)) -> str
+  (if (fx<= den 0) (if pct "0.0%" "0.0")
+    (let ((t10 (if pct (/ (fx+ (fx* num 1000) (/ den 2)) den) (/ (fx* num 10) den)))) (cat (str (/ t10 10)) "." (str (mod t10 10)) (if pct "%" "")))))
+;; Appends s0 and LF to linear !strbuf sb in O(|s0|).
+(def- push-line! ((sb !strbuf) (s0 str)) -> !strbuf (strbuf-push-byte! (strbuf-push-str! sb s0) 10))
+;; Classifies repo path p into 0 (effective hand-written) or 1..6 (separated generated/data/fixture buckets).
+(def- classify-gen-bucket ((p str)) -> i64
+  (let ((lo (ascii-lower-loop p 0 (len p) (strbuf-new (len p)))))
+    (cond ((equal p "src/xa_compiler_all.aln") 1)
+          ((and (s/starts-with p "src/xa_air_rt_x64_tmpl_") (fx< (bytes-find-byte-in p 4 (len p) 47) 0) (s/ends-with p ".aln")) 2)
+          ((and (s/starts-with p "bench/") (s/ends-with lo ".json")) 3) ((s/ends-with p "Extracted.lean") 4)
+          ((and (s/starts-with p "docs/rendered/") (not (equal p "docs/rendered/README.md"))) 5) ((s/starts-with p "tests/data/") 6) (t 0))))
+;; True when path p counts toward 72h organic git net endpoint delta (excludes ext/ and src/xa_compiler_all.aln).
+(def- organic-72h-path-p ((p str)) -> bool (and (not (s/starts-with p "ext/")) (not (equal p "src/xa_compiler_all.aln"))))
+;; Classifies path p for per-file advisory checks: 1 = bench json (excl perf_guard), 2 = tests aln, 3 = docs/designs md, 0 = none.
+(def- advisory-blob-kind ((p str)) -> i64
+  (let ((lo (ascii-lower-loop p 0 (len p) (strbuf-new (len p)))))
+    (cond ((and (s/starts-with p "bench/") (not (s/starts-with p "bench/perf_guard/")) (s/ends-with lo ".json")) 1)
+          ((and (s/starts-with p "tests/") (s/ends-with lo ".aln")) 2) ((and (s/starts-with p "docs/designs/") (s/ends-with lo ".md")) 3) (t 0))))
+;; Parses NUL-delimited `--numstat` records in O(N): mode 'diff -> #(tests-net designs-net file-net-map), mode 'org72 -> #(added deleted map).
+(def- parse-numstat-acc ((recs (list str)) (mode sym) (v1 i64) (v2 i64) (fmap (map str i64))) -> (vec any)
+  (if (null recs) (vec v1 v2 fmap)
+    (let* ((ln (car recs)) (n (len ln)) (t1 (bytes-find-byte-in ln 0 n 9)) (t2 (if (fx>= t1 0) (bytes-find-byte-in ln (fx+ t1 1) n 9) -1)))
+      (if (fx< t2 0) (parse-numstat-acc (cdr recs) mode v1 v2 fmap)
+        (let ((a (parse-nonneg (sub ln 0 t1))) (d (parse-nonneg (sub ln (fx+ t1 1) t2))) (p (sub ln (fx+ t2 1) n)))
+          (cond ((or (fx< a 0) (fx< d 0)) (parse-numstat-acc (cdr recs) mode v1 v2 fmap))
+                ((eq mode 'diff) (let ((net (fx- a d)))
+                   (parse-numstat-acc (cdr recs) mode (if (s/starts-with p "tests/") (fx+ v1 net) v1)
+                     (if (s/starts-with p "docs/designs/") (fx+ v2 net) v2) (if (fx> (advisory-blob-kind p) 0) (put fmap p net) fmap))))
+                ((organic-72h-path-p p) (parse-numstat-acc (cdr recs) mode (fx+ v1 a) (fx+ v2 d) fmap))
+                (t (parse-numstat-acc (cdr recs) mode v1 v2 fmap))))))))
+;; Emits rule (a) [LOC-ADVISORY] hints when net additions in tests/ or docs/designs/ exceed 1,500 LOC.
+(def- advisory-net-hints ((t-net i64) (d-net i64)) -> (list str)
+  (let ((h1 (if (fx> d-net 1500) (list (cat "[LOC-ADVISORY] docs/designs/: net +" (s/fmt-commas d-net) " LOC (> 1,500) in single diff; keep design docs concise")) nil)))
+    (if (fx> t-net 1500) (cons (cat "[LOC-ADVISORY] tests/: net +" (s/fmt-commas t-net) " LOC (> 1,500) in single diff; consider table-driven tests or splitting") h1) h1)))
+;; Classifies one regular non-binary blob against rules (b), (c), and (d) with terminal-safe sanitized path; returns "" when clean.
+(def- advisory-file-hint ((p str) (blob str)) -> str
+  (let ((k (advisory-blob-kind p)) (bn (len blob)))
+    (if (or (fx= k 0) (fx>= (bytes-find-byte-in blob 0 bn 0) 0)) ""
+      (let* ((sp (sanitize-path-loop p 0 (len p) (strbuf-new (len p)))) (m (scan-text-metrics blob 0 bn 0 0)) (lines (at m 0)) (mx (at m 1)))
+        (cond ((and (fx= k 1) (fx> lines 500) (fx< bn (fx* lines 45)))
+               (cat "[LOC-ADVISORY] " sp ": " (s/fmt-commas lines) " LOC, avg " (fmt-ratio1 bn lines nil) " B/line (< 45 B/line, > 500 LOC); pretty-printed scalar array smell"))
+              ((and (fx= k 2) (fx> lines 2500)) (cat "[LOC-ADVISORY] " sp ": " (s/fmt-commas lines) " LOC (> 2,500 LOC); consider splitting or factoring shared test helpers"))
+              ((and (fx= k 3) (fx> mx 500)) (cat "[LOC-ADVISORY] " sp ": max line " (s/fmt-commas mx) " B (> 500 B); inline review-log bloat smell")) (t ""))))))
+;; Runs sys-lstat safely under xa-try and returns #(S_IFMT size), or #(0 0) on error (sys-lstat layout: (size mtime mode is-dir)).
+(def- lstat-info ((p str)) -> (vec i64) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> any (sys-lstat p)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (vec (fxand (nth 2 (at r 1)) 61440) (car (at r 1))) (vec 0 0))))
+;; Verifies every ancestor directory of relative path p inside root is a real non-symlink directory (O(1) amortized via dcache).
+(def- parents-safe-loop ((root str) (p str) (pos i64) (n i64) (dcache (map str bool))) -> (pair bool (map str bool)) (!fs-ro !try)
+  (let ((sl (bytes-find-byte-in p pos n 47)))
+    (if (fx< sl 0) (cons t dcache)
+      (let ((seg (sub p pos sl)) (dp (sub p 0 sl)))
+        (cond ((or (fx= (len seg) 0) (equal seg "..")) (cons nil dcache))
+              ((has dcache dp) (if (get dcache dp) (parents-safe-loop root p (fx+ sl 1) n dcache) (cons nil dcache)))
+              (t (let ((ok (fx= (at (lstat-info (sh/path-join root dp)) 0) 16384)))
+                   (if ok (parents-safe-loop root p (fx+ sl 1) n (put dcache dp t)) (cons nil (put dcache dp nil))))))))))
+;; Recursively walks non-git directories (pruning .git, build, .build_cache, node_modules, symlinks) in O(N).
+(def- walk-dir-entries ((root str) (rel str) (ents (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null ents) acc (let ((e (car ents)))
+      (if (or (equal e ".") (equal e "..") (equal e ".git") (equal e "build") (equal e ".build_cache") (equal e "node_modules"))
+        (walk-dir-entries root rel (cdr ents) acc)
+        (let* ((crel (if (fx= (len rel) 0) e (cat rel "/" e))) (cabs (sh/path-join root crel)) (k (at (lstat-info cabs) 0)))
+          (cond ((fx= k 16384) (let ((rd (xa-try (lambda () -> (list str) (sys-readdir cabs)))))
+                   (walk-dir-entries root rel (cdr ents) (if (eq (at rd 0) 'ok) (walk-dir-entries root crel (at rd 1) acc) acc))))
+                ((fx= k 32768) (walk-dir-entries root rel (cdr ents) (cons crel acc))) (t (walk-dir-entries root rel (cdr ents) acc))))))))
+;; Enumerates deduplicated repo-relative files via `git ls-files -z` (or pruned walk for non-git roots), returning #(ok files err-note).
+(def- list-repo-files ((root str)) -> (vec any) (!io !fs-ro !exec !try)
+  (if (sh/exists-p (sh/path-join root ".git"))
+    (let ((r (sh/exec-cmd (list "git" "-C" root "-c" "core.quotepath=false" "ls-files" "-z") "")))
+      (if (fx= (at r 0) 0) (vec t (dedup-paths (split-nul (at r 1) 0 (len (at r 1)) nil) (make-map) nil) "") (vec nil nil "git ls-files failed")))
+    (let ((rd (xa-try (lambda () -> (list str) (sys-readdir root)))))
+      (if (eq (at rd 0) 'ok) (vec t (reverse (walk-dir-entries root "" (at rd 1) nil)) "") (vec nil nil "directory read failed")))))
+;; Scans a file list once in O(N) (parent-symlink-safe, <=128 MiB regular files, full-file NUL check) accumulating raw/eff/bucket/dir stats.
+(def- scan-summary-loop ((root str) (files (list str)) (bset (map str bool)) (dcache (map str bool)) (raw i64) (fcnt i64)
+                         (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (draw (map str i64)) (deff (map str i64))) -> (vec any) (!fs-ro !try)
+  (if (null files) (vec raw fcnt b1 b2 b3 b4 b5 b6 draw deff)
+    (let* ((p (car files)) (pn (len p)) (ext (if (fx= pn 0) "" (file-ext-loop p (fx- pn 1)))))
+      (if (or (fx= pn 0) (fx= (at p 0) 47) (equal p "..") (and (fx> (len ext) 0) (has bset ext)))
+        (scan-summary-loop root (cdr files) bset dcache raw fcnt b1 b2 b3 b4 b5 b6 draw deff)
+        (let* ((ps (parents-safe-loop root p 0 pn dcache)) (dc1 (cdr ps)) (full (sh/path-join root p)) (li (if (car ps) (lstat-info full) (vec 0 0)))
+               (rr (if (and (fx= (at li 0) 32768) (fx<= (at li 1) 134217728)) (xa-try (lambda () -> str (read-file full))) (vec 'err "")))
+               (txt (if (eq (at rr 0) 'ok) (at rr 1) "")) (tn (len txt)))
+          (if (or (not (eq (at rr 0) 'ok)) (fx>= (bytes-find-byte-in txt 0 tn 0) 0))
+            (scan-summary-loop root (cdr files) bset dc1 raw fcnt b1 b2 b3 b4 b5 b6 draw deff)
+            (let* ((nloc (count-lines-loop txt 0 tn 0)) (bk (classify-gen-bucket p)) (sl (bytes-find-byte-in p 0 pn 47))
+                   (td (if (fx<= sl 0) "(root)" (sub p 0 sl))) (draw1 (put draw td (fx+ (map-get-or draw td 0) nloc)))
+                   (deff1 (if (fx= bk 0) (put deff td (fx+ (map-get-or deff td 0) nloc)) deff)))
+              (scan-summary-loop root (cdr files) bset dc1 (fx+ raw nloc) (fx+ fcnt 1)
+                (if (fx= bk 1) (fx+ b1 nloc) b1) (if (fx= bk 2) (fx+ b2 nloc) b2) (if (fx= bk 3) (fx+ b3 nloc) b3)
+                (if (fx= bk 4) (fx+ b4 nloc) b4) (if (fx= bk 5) (fx+ b5 nloc) b5) (if (fx= bk 6) (fx+ b6 nloc) b6) draw1 deff1))))))))
+;; Adds all entries of int map src into dst in O(|src|).
+(def- merge-int-map ((ks (list str)) (src (map str i64)) (dst (map str i64))) -> (map str i64)
+  (if (null ks) dst (let ((k (car ks))) (merge-int-map (cdr ks) src (put dst k (fx+ (map-get-or dst k 0) (map-get-or src k 0)))))))
+;; Merges two partial summary vectors #(raw fcnt b1..b6 draw deff) into one.
+(def- merge-summary ((a (vec any)) (b (vec any))) -> (vec any)
+  (vec (fx+ (at a 0) (at b 0)) (fx+ (at a 1) (at b 1)) (fx+ (at a 2) (at b 2)) (fx+ (at a 3) (at b 3))
+       (fx+ (at a 4) (at b 4)) (fx+ (at a 5) (at b 5)) (fx+ (at a 6) (at b 6)) (fx+ (at a 7) (at b 7))
+       (merge-int-map (map-keys (at b 8)) (at b 8) (at a 8)) (merge-int-map (map-keys (at b 9)) (at b 9) (at a 9))))
+;; Distributes files round-robin across k shards in O(N) using in-place !vec updates.
+(def- shard-files-loop ((files (list str)) (idx i64) (k i64) (v (!vec any))) -> (!vec any)
+  (if (null files) v (let ((slot (mod idx k))) (shard-files-loop (cdr files) (fx+ idx 1) k (vec-set v slot (cons (car files) (at v slot)))))))
+;; Worker actor scanning one file shard (no fork/exec inside actors) and sending #(scan pid ok summary) to parent.
+(def- scan-worker (parent (root str) (files (list str)) (bset (map str bool))) -> bool (!fs-ro !actors !try)
+  (let ((tr (xa-try (lambda () -> (vec any) (scan-summary-loop root files bset (make-map) 0 0 0 0 0 0 0 0 (make-map) (make-map))))))
+    (send parent (vec 'scan (self) (eq (at tr 0) 'ok) (if (eq (at tr 0) 'ok) (at tr 1) nil))) t))
+;; Spawns monitored scan-worker actors for non-empty shards and returns count spawned.
+(def- spawn-scan-workers (parent (root str) (shards any) (i i64) (k i64) (bset (map str bool)) (sent i64)) -> i64 (!fs-ro !actors !try)
+  (if (fx>= i k) sent (let ((shd (at shards i))) (if (null shd) (spawn-scan-workers parent root shards (fx+ i 1) k bset sent)
+      (let ((pid (spawn scan-worker (list parent root shd bset)))) (monitor pid) (spawn-scan-workers parent root shards (fx+ i 1) k bset (fx+ sent 1)))))))
+;; Receives all monitored scan worker replies and down notices under a bounded deadline; returns #(summary shard-errors).
+(def- recv-scans ((rem-res i64) (rem-dn i64) (got (map any bool)) (acc (vec any)) (errs i64) (dl-ns i64)) -> (vec any) (!io !actors)
+  (if (and (fx<= rem-res 0) (fx<= rem-dn 0)) (vec acc errs)
+    (let* ((rem-ms (/ (fx- dl-ns (sys-time-ns)) 1000000)) (r (if (fx> rem-ms 0) (recv-timeout rem-ms) nil)))
+      (if (null r) (vec acc (fx+ errs (if (fx> rem-res 0) rem-res 0)))
+        (let ((msg (cdr r)))
+          (cond ((and (vecp msg) (eq (at msg 0) 'scan))
+                 (recv-scans (fx- rem-res 1) rem-dn (put got (at msg 1) t) (if (at msg 2) (merge-summary acc (at msg 3)) acc) (if (at msg 2) errs (fx+ errs 1)) dl-ns))
+                ((and (pairp msg) (eq (car msg) 'down)) (let* ((wp (nth 1 msg)) (cr (and (not (eq (nth 2 msg) 'normal)) (not (has got wp)))))
+                   (recv-scans (if cr (fx- rem-res 1) rem-res) (fx- rem-dn 1) got acc (if cr (fx+ errs 1) errs) dl-ns)))
+                (t (recv-scans rem-res rem-dn got acc errs dl-ns))))))))
+;; Builds descending-raw sort keys "<inv-raw-12>:<dir>" for O(K log K) sorting via str/sort-strings.
+(def- dir-sort-keys ((ks (list str)) (draw (map str i64)) (acc (list str))) -> (list str)
+  (if (null ks) acc (let* ((k (car ks)) (rv (map-get-or draw k 0)) (cl (if (fx> rv 999999999999) 999999999999 rv)))
+      (dir-sort-keys (cdr ks) draw (cons (cat (s/pad-left (str (fx- 999999999999 cl)) 12 "0") ":" k) acc)))))
+;; Appends sanitized per-top-level-dir breakdown lines into linear !strbuf sb in O(K).
+(def- append-dir-lines ((skeys (list str)) (draw (map str i64)) (deff (map str i64)) (sb !strbuf)) -> !strbuf
+  (if (null skeys) sb (let* ((sk (car skeys)) (k (sub sk 13 (len sk))) (sk-safe (sanitize-path-loop k 0 (len k) (strbuf-new (len k)))))
+      (append-dir-lines (cdr skeys) draw deff (push-line! sb (cat "    " (s/pad-right sk-safe 12 " ") " : " (s/pad-left (s/fmt-commas (map-get-or deff k 0)) 10 " ")
+                                                                  " eff / " (s/pad-left (s/fmt-commas (map-get-or draw k 0)) 10 " ") " raw"))))))
+;; Returns #(nonempty-count last-nonempty-str) for a list of lines in one O(N) pass.
+(def- count-and-last ((xs (list str)) (cnt i64) (last str)) -> (vec any)
+  (if (null xs) (vec cnt last) (let ((x (s/trim (car xs)))) (if (fx= (len x) 0) (count-and-last (cdr xs) cnt last) (count-and-last (cdr xs) (fx+ cnt 1) x)))))
+;; Computes 1-line 72h organic git net endpoint delta (excluding ext/ and src/xa_compiler_all.aln) from one first-parent traversal (shallow-safe).
+(def- compute-72h-delta ((root str)) -> str (!io !fs-ro !exec !try)
+  (if (not (sh/exists-p (sh/path-join root ".git"))) "n/a (not a git repo)"
+    (let ((rl (sh/exec-cmd (list "git" "-C" root "rev-list" "--first-parent" "--since=72 hours ago" "HEAD") "")))
+      (if (not (fx= (at rl 0) 0)) "n/a (git rev-list unavailable)"
+        (let* ((cl (count-and-last (s/split-lines (at rl 1)) 0 "")) (nc (at cl 0)) (old (at cl 1)))
+          (if (fx= nc 0) "+0 / -0 (net 0 LOC across 0 first-parent commits)"
+            (let* ((rp (sh/exec-cmd (list "git" "-C" root "rev-parse" "--verify" "--quiet" (cat old "^")) ""))
+                   (rs (if (fx= (at rp 0) 0) (vec 1 "" "") (sh/exec-cmd (list "git" "-C" root "rev-parse" "--is-shallow-repository") ""))))
+              (if (and (fx= (at rs 0) 0) (equal (s/trim (at rs 1)) "true")) "unavailable (shallow clone)"
+                (let* ((base (if (fx= (at rp 0) 0) (s/trim (at rp 1)) (let ((et (sh/exec-cmd (list "git" "-C" root "hash-object" "-t" "tree" "--stdin") ""))) (if (fx= (at et 0) 0) (s/trim (at et 1)) ""))))
+                       (rd (if (fx> (len base) 0) (sh/exec-cmd (list "git" "-C" root "-c" "diff.renames=false" "-c" "core.quotepath=false"
+                             "diff" "--no-renames" "--no-ext-diff" "--no-textconv" "-z" "--numstat" base "HEAD" "--" "." ":(exclude)ext/" ":(exclude)src/xa_compiler_all.aln") "") (vec 1 "" ""))))
+                  (if (not (fx= (at rd 0) 0)) "n/a (git diff unavailable)"
+                    (let* ((ad (parse-numstat-acc (split-nul (at rd 1) 0 (len (at rd 1)) nil) 'org72 0 0 (make-map))) (a (at ad 0)) (d (at ad 1)) (net (fx- a d)))
+                      (cat "+" (s/fmt-commas a) " / -" (s/fmt-commas d) " (net " (if (fx> net 0) "+" "") (s/fmt-commas net) " LOC across " (s/fmt-commas nc) " first-parent commits)"))))))))))))
+;; Formats the concise 1-block Effective-LOC scorecard into one linear !strbuf (annotating incomplete header when inc-note is non-empty).
+(def- format-summary-block ((st (vec any)) (delta-line str) (inc-note str)) -> str
+  (let* ((raw (at st 0)) (fcnt (at st 1)) (b1 (at st 2)) (b2 (at st 3)) (b3 (at st 4)) (b4 (at st 5)) (b5 (at st 6)) (b6 (at st 7))
+         (draw (at st 8)) (deff (at st 9)) (gen (fx+ b1 (fx+ b2 (fx+ b3 (fx+ b4 (fx+ b5 b6)))))) (eff (fx- raw gen))
+         (hdr (if (fx> (len inc-note) 0) (cat "=== Alien Effective-LOC Scorecard [incomplete: " inc-note "] ===") "=== Alien Effective-LOC Scorecard ==="))
+         ((sb0 !strbuf) (push-line! (push-line! (push-line! (push-line! (strbuf-new 1024) hdr)
+           (cat "  Raw LOC (tracked text)      : " (s/fmt-commas raw) " (" (s/fmt-commas fcnt) " files)"))
+           (cat "  Effective Hand-Written LOC  : " (s/fmt-commas eff) " (" (fmt-ratio1 eff raw t) " of raw)"))
+           (cat "  Generated/Data/Fixture LOC  : " (s/fmt-commas gen) " (" (fmt-ratio1 gen raw t) " of raw)")))
+         ((sb1 !strbuf) (push-line! (push-line! (push-line! (push-line! (push-line! (push-line! sb0
+           (cat "    - src/xa_compiler_all.aln     : " (s/fmt-commas b1))) (cat "    - src/xa_air_rt_x64_tmpl_*.aln: " (s/fmt-commas b2)))
+           (cat "    - bench/**/*.json             : " (s/fmt-commas b3))) (cat "    - *Extracted.lean             : " (s/fmt-commas b4)))
+           (cat "    - docs/rendered/              : " (s/fmt-commas b5))) (cat "    - tests/data/                 : " (s/fmt-commas b6))))
+         ((sb2 !strbuf) (append-dir-lines (s/sort-strings (dir-sort-keys (map-keys draw) draw nil)) draw deff (push-line! sb1 "  By top-level directory (effective / raw):"))))
+    (strbuf-to-str (strbuf-push-str! sb2 (cat "  72h organic net endpoint delta (excl. ext/, src/xa_compiler_all.aln): " delta-line)))))
+;; Runs --summary on opt-root (8 monitored parallel scan actors with 30s deadline on >256 files; marks incomplete on ls-files/shard errors); always returns 0.
+(def- run-summary ((opt-root str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((rt0 (if (fx> (len opt-root) 0) opt-root (let ((r (sh/exec-cmd (list "git" "rev-parse" "--show-toplevel") "")))
+                  (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0)) (s/trim (at r 1)) (let ((cw (sh/cwd))) (if (stringp cw) cw "."))))))
+         (lr (list-repo-files rt0)) (files (at lr 1)) (delta (compute-72h-delta rt0)) (empty-st (vec 0 0 0 0 0 0 0 0 (make-map) (make-map)))
+         (bset (build-bin-set (s/split-ws ".png .jpg .jpeg .gif .webp .bmp .ico .wasm .gz .tar .zip .zst .lz4 .bz2 .xz .pdf .mp4 .wav .flac .ttf .otf .arrow .arrows .parquet .sqlite .db .db-wal .alndw .bin .o .a .so .aosw1 .snappy .raw .yuv .dict .exe .dylib") (make-map)))
+         (res (cond ((not (at lr 0)) (vec empty-st (at lr 2))) ((fx<= (len files) 256) (vec (scan-summary-loop rt0 files bset (make-map) 0 0 0 0 0 0 0 0 (make-map) (make-map)) ""))
+                    (t (let* ((n-scan (spawn-scan-workers (self) rt0 (shard-files-loop files 0 8 (vec-make 8 nil)) 0 8 bset 0))
+                              (rc (recv-scans n-scan n-scan (make-map) empty-st 0 (fx+ (sys-time-ns) 30000000000))))
+                         (vec (at rc 0) (if (fx> (at rc 1) 0) (cat (str (at rc 1)) " shard error(s)") "")))))))
+    (print (format-summary-block (at res 0) delta (at res 1))) 0))
+;; Parses NUL-delimited `git diff --raw --no-abbrev -z` into #(path sha) candidates (regular 100644/100755 only; added OR net>0).
+(def- parse-raw-candidates ((recs (list str)) (fnet (map str i64)) (acc (list any))) -> (list any)
+  (cond ((or (null recs) (null (cdr recs))) (reverse acc))
+        ((or (fx< (len (car recs)) 30) (not (fx= (at (car recs) 0) 58))) (parse-raw-candidates (cdr recs) fnet acc))
+        (t (let* ((meta (car recs)) (p (cadr recs)) (ml (len meta)) (nm (sub meta 8 14)) (sp3 (bytes-find-byte-in meta 15 ml 32))
+                  (sp4 (if (fx> sp3 15) (bytes-find-byte-in meta (fx+ sp3 1) ml 32) -1))
+                  (sha (if (fx> sp4 (fx+ sp3 1)) (sub meta (fx+ sp3 1) sp4) "")) (st (if (fx> (fx- ml sp4) 1) (sub meta (fx+ sp4 1) ml) ""))
+                  (keep (and (or (equal nm "100644") (equal nm "100755")) (or (fx= (len sha) 40) (fx= (len sha) 64)) (fx> (advisory-blob-kind p) 0)
+                             (or (s/starts-with st "A") (fx> (map-get-or fnet p 0) 0)))))
+             (parse-raw-candidates (cddr recs) fnet (if keep (cons (vec p sha) acc) acc))))))
+;; Parses "<sha> <type> <size>" object header from git cat-file into #(sha type size) (size=-1 on malformed line).
+(def- parse-obj-hdr ((ln str)) -> (vec any)
+  (let* ((n (len ln)) (sp1 (bytes-find-byte-in ln 0 n 32)) (sp2 (if (fx>= sp1 0) (bytes-find-byte-in ln (fx+ sp1 1) n 32) -1)))
+    (if (fx<= sp2 (fx+ sp1 1)) (vec "" "" -1) (vec (sub ln 0 sp1) (sub ln (fx+ sp1 1) sp2) (parse-nonneg (sub ln (fx+ sp2 1) n))))))
+;; Builds `<sha>\n` stdin for `git cat-file` batch commands in O(N) using !strbuf.
+(def- build-sha-stdin ((items (list any)) (sb !strbuf)) -> str
+  (if (null items) (strbuf-to-str sb) (build-sha-stdin (cdr items) (push-line! sb (at (car items) 1)))))
+;; Filters #(path sha) items against `git cat-file --batch-check` lines, keeping regular blobs <= 8 MiB as #(path sha size).
+(def- filter-sized-blobs ((items (list any)) (lns (list str)) (acc (list any))) -> (list any)
+  (if (or (null items) (null lns)) (reverse acc)
+    (let* ((it (car items)) (h (parse-obj-hdr (car lns))) (sz (at h 2)))
+      (filter-sized-blobs (cdr items) (cdr lns)
+        (if (and (equal (at h 0) (at it 1)) (equal (at h 1) "blob") (fx>= sz 0) (fx<= sz 8388608)) (cons (vec (at it 0) (at h 0) sz) acc) acc)))))
+;; Takes the longest prefix of #(path sha size) items totaling <= 8 MiB (at least 1 item) into #(chunk rest).
+(def- take-byte-chunk ((items (list any)) (tot i64) (acc (list any))) -> (vec any)
+  (if (null items) (vec (reverse acc) nil)
+    (let ((sz (at (car items) 2))) (if (and (pairp acc) (fx> (fx+ tot sz) 8388608)) (vec (reverse acc) items) (take-byte-chunk (cdr items) (fx+ tot sz) (cons (car items) acc))))))
+;; Streams one `git cat-file --batch` chunk verifying SHA headers, emitting non-empty hints immediately without retaining blobs.
+(def- stream-batch-hints ((chunk (list any)) (out str) (pos i64) (n i64)) -> i64 !io
+  (if (or (null chunk) (fx>= pos n)) 0
+    (let* ((it (car chunk)) (nl (bytes-find-byte-in out pos n 10)))
+      (if (fx< nl 0) 0
+        (let* ((h (parse-obj-hdr (sub out pos nl))) (sz (at h 2)) (d0 (fx+ nl 1)))
+          (if (or (not (equal (at h 0) (at it 1))) (not (equal (at h 1) "blob")) (fx< sz 0) (fx> (fx+ d0 sz) n)) 0
+            (let* ((d1 (fx+ d0 sz)) (np (if (and (fx< d1 n) (fx= (at out d1) 10)) (fx+ d1 1) d1)) (msg (advisory-file-hint (at it 0) (sub out d0 d1))))
+              (if (fx> (len msg) 0) (print msg) nil) (stream-batch-hints (cdr chunk) out np n))))))))
+;; Processes sized blob candidates in bounded <=8 MiB chunks via `git cat-file --batch` and returns 0.
+(def- process-blob-chunks ((gp (list str)) (items (list any))) -> i64 (!io !exec)
+  (if (null items) 0 (let* ((ck (take-byte-chunk items 0 nil)) (ch (at ck 0))
+         (rb (sh/exec-cmd (append gp (list "cat-file" "--batch")) (build-sha-stdin ch (strbuf-new (fx* (len ch) 42))))))
+      (if (fx= (at rb 0) 0) (stream-batch-hints ch (at rb 1) 0 (len (at rb 1))) 0) (process-blob-chunks gp (at ck 1)))))
+;; Prints list of strings and returns 0.
+(def- print-lines ((xs (list str))) -> i64 !io (if (null xs) 0 (progn (print (car xs)) (print-lines (cdr xs)))))
+;; Runs --advisory-diff over staged index or merge-base(base, head)..head; bounded RAM, regular-blob verified, strictly exit 0.
+(def- run-advisory-diff ((root-opt str) (staged bool) (base str) (head str)) -> i64 (!io !fs-ro !exec !try)
+  (if (and (not staged) (or (s/starts-with base "-") (s/starts-with head "-"))) 0
+    (let* ((cw (sh/cwd)) (root (cond ((fx> (len root-opt) 0) root-opt) ((stringp cw) cw) (t ".")))
+           (gp (list "git" "-C" root "-c" "core.quotepath=false"))
+           (mb (if staged "" (let ((rm (sh/exec-cmd (append gp (list "merge-base" base head)) ""))) (if (fx= (at rm 0) 0) (s/trim (at rm 1)) base))))
+           (df (if staged (list "diff" "--cached" "--no-ext-diff" "--no-textconv" "--no-renames" "-z") (list "diff" "--no-ext-diff" "--no-textconv" "--no-renames" "-z")))
+           (tl (if staged (list "--") (list mb head "--")))
+           (r-st (sh/exec-cmd (append gp (append df (cons "--numstat" tl))) ""))
+           (r-rw (sh/exec-cmd (append gp (append df (cons "--raw" (cons "--no-abbrev" tl)))) "")))
+      (if (not (and (fx= (at r-st 0) 0) (fx= (at r-rw 0) 0))) 0
+        (let* ((ns (parse-numstat-acc (split-nul (at r-st 1) 0 (len (at r-st 1)) nil) 'diff 0 0 (make-map)))
+               (_p (print-lines (advisory-net-hints (at ns 0) (at ns 1))))
+               (cands (parse-raw-candidates (split-nul (at r-rw 1) 0 (len (at r-rw 1)) nil) (at ns 2) nil))
+               (rc (if (null cands) (vec 1 "" "") (sh/exec-cmd (append gp (list "cat-file" "--batch-check=%(objectname) %(objecttype) %(objectsize)"))
+                     (build-sha-stdin cands (strbuf-new (fx* (len cands) 42)))))))
+          (if (fx= (at rc 0) 0) (process-blob-chunks gp (filter-sized-blobs cands (s/split-lines (at rc 1)) nil)) 0))))))
+;; Records one self-test check and returns updated failure count.
+(def- st-chk ((ok bool) (msg str) (fails i64)) -> i64 !io (if ok (progn (print (cat "  [PASS] " msg)) fails) (progn (print (cat "  [FAIL] " msg)) (fx+ fails 1))))
+;; Exercises all 4 advisory rules, sanitization, symlink/growth filtering, bucket rules, dedup, shard-error header, and --summary.
+(def- run-self-test () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((n-ok (parse-numstat-acc (list "1600\t100\ttests/a.aln" "1500\t0\tdocs/designs/a.md" "2000\t0\tlib/x.aln") 'diff 0 0 (make-map)))
+         (n-hi (parse-numstat-acc (list "1501\t0\ttests/a.aln" "1601\t100\tdocs/designs/a.md" "-\t-\ttests/bin.png") 'diff 0 0 (make-map)))
+         (j-sm (s/repeat "  12,\n" 501)) (j-dn (s/repeat (cat (s/repeat "a" 44) "\n") 501)) (s40 "1111111111111111111111111111111111111111")
+         (f1 (st-chk (and (null (advisory-net-hints (at n-ok 0) (at n-ok 1))) (fx= (len (advisory-net-hints (at n-hi 0) (at n-hi 1))) 2)) "rule (a): net > 1,500 LOC in tests/ & docs/designs/" 0))
+         (f2 (st-chk (and (fx> (len (advisory-file-hint "bench/ml/results.json" j-sm)) 0) (equal (advisory-file-hint "bench/ml/results.json" j-dn) "")
+                          (equal (advisory-file-hint "bench/ml/results.json" (s/repeat "  12,\n" 500)) "") (equal (advisory-file-hint "bench/perf_guard/budgets.json" j-sm) "")
+                          (equal (advisory-file-hint "bench/ml/nul.json" (cat j-sm (s/hex-to-bytes "00"))) "")) "rule (b): bench json >500 LOC & <45 B/line (excl dense/perf_guard/NUL)" f1))
+         (f3 (st-chk (and (equal (advisory-file-hint "tests/a_test.aln" (s/repeat ";\n" 2500)) "") (fx> (len (advisory-file-hint "tests/sub/a_test.aln" (s/repeat ";\n" 2501))) 0)
+                          (equal (advisory-file-hint "lib/big.aln" (s/repeat ";\n" 2600)) "")) "rule (c): tests/**/*.aln > 2,500 LOC" f2))
+         (f4 (st-chk (and (equal (advisory-file-hint "docs/designs/x.md" (cat (s/repeat "x" 500) "\r\n")) "") (fx> (len (advisory-file-hint "docs/designs/compiler/x.md" (cat "ok\n" (s/repeat "x" 501) "\n"))) 0)
+                          (equal (advisory-file-hint "docs/guide.md" (s/repeat "x" 600)) "") (equal (sanitize-path-loop (cat "a" (s/hex-to-bytes "1b0a7fc29b") "b") 0 7 (strbuf-new 16)) "a\\x1b\\x0a\\x7f\\xc2\\x9bb")) "rule (d) & sanitize-path: >500 B & <0x20/>=0x7F bytes escaped" f3))
+         (rc (parse-raw-candidates (list (cat ":000000 120000 " s40 " " s40 " A") "tests/sym.aln" (cat ":100644 100644 " s40 " " s40 " M") "tests/shrink.aln"
+                                         (cat ":100644 100644 " s40 " " s40 " M") "tests/grow.aln" (cat ":000000 100644 " s40 " " s40 " A") "tests/new.aln")
+                                   (put (put (make-map) "tests/shrink.aln" -5) "tests/grow.aln" 2) nil))
+         (b-ok (and (fx= (len rc) 2) (fx= (len (dedup-paths (list "a" "b" "a" "") (make-map) nil)) 2) (fx= (classify-gen-bucket "src/xa_compiler_all.aln") 1)
+                    (fx= (classify-gen-bucket "src/xa_air_rt_x64_tmpl.aln") 0) (fx= (classify-gen-bucket "src/nested/xa_air_rt_x64_tmpl_core.aln") 0)
+                    (fx= (classify-gen-bucket "src/xa_air_rt_x64_tmpl_core.aln") 2) (fx= (classify-gen-bucket "bench/ml/results.json") 3)
+                    (fx= (classify-gen-bucket "bench/verify/x/FooExtracted.lean") 4) (fx= (classify-gen-bucket "docs/rendered/README.md") 0) (fx= (classify-gen-bucket "docs/rendered/cpp/a.cpp") 5)
+                    (fx= (classify-gen-bucket "tests/data/u.txt") 6) (not (organic-72h-path-p "ext/ml/a.c")) (not (organic-72h-path-p "src/xa_compiler_all.aln"))))
+         (sb (sh/with-temp-dir "loc-hyg-st-" (lambda ((td str)) -> (vec any)
+               (let* ((wr (lambda ((rel str) (txt str)) -> bool (progn (sh/mkdir-p (sh/dirname (cat td "/" rel))) (sh/write-atomic (cat td "/" rel) txt nil))))
+                      (_w (list (wr "src/xa_compiler_all.aln" "a\nb\nc\nd\n") (wr "src/xa_air_rt_x64_tmpl_core.aln" "t1\nt2\n") (wr "src/xa_air_rt_x64_tmpl.aln" "h1\n") (wr "lib/foo.aln" "1\n2\n3\n4\n5\n")
+                                (wr "bench/sub/r.json" "{\n\"x\":1\n}\n") (wr "bench/sub/AExtracted.lean" "l1\n") (wr "docs/rendered/README.md" "m1\n") (wr "docs/rendered/a.txt" "r1\nr2\n") (wr "tests/data/f.txt" "d1\nd2\nd3\n")))
+                      (st (scan-summary-loop td (at (list-repo-files td) 1) (build-bin-set (list ".png") (make-map)) (make-map) 0 0 0 0 0 0 0 0 (make-map) (make-map)))
+                      (bad-d (put (make-map) (cat "d" (s/hex-to-bytes "c29b")) 1)))
+                 (vec st (format-summary-block st "+0 / -0 (net 0 LOC across 0 first-parent commits)" "")
+                      (format-summary-block (vec 1 1 0 0 0 0 0 0 bad-d bad-d) "+0 / -0" "2 shard error(s)"))))))
+         (st (at sb 0))
+         (f5 (st-chk (and b-ok (fx= (at st 0) 22) (fx= (at st 1) 9) (fx= (at st 2) 4) (fx= (at st 3) 2) (fx= (at st 4) 3) (fx= (at st 5) 1) (fx= (at st 6) 2) (fx= (at st 7) 3)
+                          (s/contains (at sb 1) "Effective Hand-Written LOC  : 7 (31.8% of raw)") (s/contains (at sb 1) "72h organic net endpoint delta")
+                          (s/contains (at sb 2) "[incomplete: 2 shard error(s)]") (s/contains (at sb 2) "d\\xc2\\x9b")) "buckets, dedup, symlink/growth filter, incomplete-shard & sanitized dir header pass" f4)))
+    (print (if (fx= f5 0) "loc_hygiene self-test: ALL PASSED" (cat "loc_hygiene self-test: " (str f5) " FAILED"))) (if (fx= f5 0) 0 1)))
+;; Parses CLI flags into #(mode base head staged root); unknown flags are ignored safely.
+(def- parse-cli ((args (list str)) (mode sym) (base str) (head str) (staged bool) (root str)) -> (vec any)
+  (let ((a (if (null args) "" (car args))) (more (and (pairp args) (pairp (cdr args)))))
+    (cond ((null args) (vec mode base head staged root)) ((equal a "--summary") (parse-cli (cdr args) 'summary base head staged root))
+          ((equal a "--advisory-diff") (parse-cli (cdr args) 'diff base head staged root)) ((equal a "--self-test") (parse-cli (cdr args) 'self-test base head staged root))
+          ((equal a "--staged") (parse-cli (cdr args) mode base head t root)) ((or (equal a "-h") (equal a "--help")) (vec 'help base head staged root))
+          ((and (equal a "--base") more) (parse-cli (cddr args) mode (cadr args) head staged root)) ((and (equal a "--head") more) (parse-cli (cddr args) mode base (cadr args) staged root))
+          ((and (equal a "--root") more) (parse-cli (cddr args) mode base head staged (cadr args))) (t (parse-cli (cdr args) mode base head staged root)))))
+;; Main CLI entry point (operational modes are strictly WARN-only and always exit 0).
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
+  (let* ((o (parse-cli (cdr (sys-argv)) 'summary "origin/main" "HEAD" nil "")) (mode (at o 0)))
+    (cond ((eq mode 'self-test) (run-self-test))
+          ((eq mode 'help) (progn (print "Usage: loc_hygiene.aln [--summary [--root DIR] | --advisory-diff [--base REV --head REV | --staged] [--root DIR] | --self-test]") 0))
+          ((eq mode 'diff) (let ((_ (xa-try (lambda () -> i64 (run-advisory-diff (at o 4) (at o 3) (at o 1) (at o 2)))))) 0))
+          (t (let ((_ (xa-try (lambda () -> i64 (run-summary (at o 4)))))) 0)))))
