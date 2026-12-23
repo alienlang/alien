@@ -6,7 +6,7 @@
 ;;; all, and time and RSS bounds (GNU time) on nested-list shrinking with zero and default shrink budgets.
 ;;; Prints "PROP_CLI_TESTS_PASSED <n> checks" when every check holds, otherwise "FAIL: <labels>".
 
-(import prop :as p)
+(import devtools.prop :as p)
 (import sh :as sh)
 (import sjson :as j)
 (import str :as s)
