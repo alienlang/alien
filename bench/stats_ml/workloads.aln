@@ -4,7 +4,7 @@
 (import stats.trees_num :as geo)
 (import stats.trees :as tml)
 (import stats.trees_kmeans :as km)
-(import optim :as o)
+(import num.optim :as o)
 
 ;; Turns an algorithm failure into a failed arm rather than a misleading time.
 (def (unwrap a) ((r (res/Result a str))) -> a

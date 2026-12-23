@@ -1,7 +1,7 @@
 ;;; Numerical pins from Python math, NumPy, and SciPy, plus optimizer and rejection tests.
 (import result :as res)
 (import stats.core :as s)
-(import optim :as o)
+(import num.optim :as o)
 (import stats.num :as n)
 
 ;; Unwraps a checked result or reports the API failure that broke a fixture.

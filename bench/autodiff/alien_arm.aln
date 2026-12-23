@@ -1,7 +1,7 @@
 ;;; Native arm for the reproducible AD and nonlinear least-squares workloads.
 (import num.autodiff :as ad)
 (import num.autodiff_vec :as vrev)
-(import nlsq :as lm)
+(import num.nlsq :as lm)
 (import ml.math_pure :as math)
 (import result :as res)
 

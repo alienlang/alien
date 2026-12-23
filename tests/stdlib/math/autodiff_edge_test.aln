@@ -1,8 +1,8 @@
 ;;; Deterministic randomized validation of domain, shape, budget, and recording errors.
 (import num.autodiff :as ad)
 (import num.autodiff_rev :as rev)
-(import nlsq :as lm)
-(import nlsq_linear :as lin)
+(import num.nlsq :as lm)
+(import num.nlsq_linear :as lin)
 (import num.autodiff_rules :as r)
 (import ml.math_pure :as math)
 (import result :as res)
@@ -135,7 +135,7 @@
        (and (eq (lm/nlsqresult-status out) 'gtol) (fx> (lm/nlsqresult-evals out) 100)
             (f64< (let ((d (f64- (at (lm/nlsqresult-x out) 0) 1.0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-8))))))
 
-;; Verifies nlsq_linear public entrypoints guard bounds, 61-bit dimension overflow, and NaN propagation.
+;; Verifies num.nlsq_linear public entrypoints guard bounds, 61-bit dimension overflow, and NaN propagation.
 (def- nlsq-linear-guard-check () -> bool
   (let* ((nan (f64/ 0.0 0.0))
          (v1 (f64-vec-from-list (list 1.0)))

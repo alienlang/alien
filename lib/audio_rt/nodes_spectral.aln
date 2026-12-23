@@ -4,7 +4,7 @@
 ;;;      2-in-1 stereo 256-pt SIMD128 FFT/IFFT, transposed `[j][slot]` FDL & `[j][p]` H with register-held
 ;;;      TF32x4 stereo complex FMA accumulators),
 ;;;   3. Log-mel filterbank feature extractor (`logmel-program`, periodic Hann + mixed-radix FFT + banded
-;;;      Slaney/HTK triangular mel filterbank matching `dsp_spectral` + pure IEEE-754 log).
+;;;      Slaney/HTK triangular mel filterbank matching `num.dsp_spectral` + pure IEEE-754 log).
 ;;; Pure (`--caps none --strict-types`), zero libm, zero allocations, 100% bounds/check/audit clean.
 (module audio_rt.nodes_spectral
   (export
@@ -19,7 +19,7 @@
   (import common_util :as _cu)
   (import ml.math_pure :as mp)
   (import num.fft :as fft)
-  (import dsp_spectral :as dsx)
+  (import num.dsp_spectral :as dsx)
   (import audio_rt.ir :as ir)
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
@@ -387,7 +387,7 @@
   (def w4-conv-reverb-table-program ((kname str) (n-parts i64) (fused bool)) -> sc/Program
     (build-w4-conv-program kname nil nil n-parts t fused))
 
-  ;; ---- 3. Log-Mel Filterbank Feature Extractor (`N = 512`, `B = 128`/`256`, `M` mels, matching `dsp_spectral`) ----
+  ;; ---- 3. Log-Mel Filterbank Feature Extractor (`N = 512`, `B = 128`/`256`, `M` mels, matching `num.dsp_spectral`) ----
 
   ;; Find first and last non-zero bin of mel row `m` inside `DspFrames` `fb` (`rows = n-mels`, `cols = n-bins`).
   (def- mel-row-span ((data f64-vec) (row-off i64) (k i64) (n-bins i64) (first i64) (last i64)) -> (pair i64 i64)
