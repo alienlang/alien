@@ -1920,6 +1920,7 @@
       (xrt-mk-job 'verify-selftest "run_verify --summary-selftest" "" (vec repo need-cd script-path))
       (xrt-mk-job 'dup-defs "no-duplicate-toplevel-defs" "" repo)
       (xrt-cmd-job "cli-flag-handling" "" (xrt-aln-script repo "tests/tooling/t2_cli_flags.aln" nil) env-s wd nil)
+      (xrt-cmd-job "lib-dir-search-order" "" (xrt-aln-script repo "tests/tooling/lib_dir_search_test.aln" nil) env-s wd nil)
       (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap" "" (vec repo need-cd script-path "wire" "x86-64"))
       (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (aarch64)" "" (vec repo need-cd script-path "wire" "aarch64"))
       (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth" "" (vec repo need-cd script-path "auth" "x86-64"))

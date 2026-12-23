@@ -2563,36 +2563,36 @@
 (def- xac-on-rev-prepend-s ((xs xac-StrList) (acc xac-StrList)) -> xac-StrList
   (if (null xs) acc (xac-on-rev-prepend-s (cdr xs) (cons (car xs) acc))))
 ;; Scan `(snap . orig)` manifest pairs for `;; @opt-hot` annotations (reading immutable `snap`, reporting `orig` path, skipping `--lib-dir`).
-(def- xac-on-scan-files-loop ((pairs list) (lib-dir any) (hot-rev xac-StrList) (defs-acc map)) -> (xac-Result any) (!fs-ro !try)
+(def- xac-on-scan-files-loop ((pairs list) (lib-dirs xac-StrList) (hot-rev xac-StrList) (defs-acc map)) -> (xac-Result any) (!fs-ro !try)
   (if (null pairs)
     (cons t (cons (reverse hot-rev) defs-acc))
     (let* ((pr (car pairs)) (sp (car pr)) (op (cdr pr)) (rop (or (xac-realpath op) op))
-           (is-lib (xac-on-under-dir-p rop lib-dir)))
+           (is-lib (xac-on-under-dir-p rop lib-dirs)))
       (if is-lib
-        (xac-on-scan-files-loop (cdr pairs) lib-dir hot-rev defs-acc)
+        (xac-on-scan-files-loop (cdr pairs) lib-dirs hot-rev defs-acc)
         (let ((rr (xa-try (lambda () (read-file sp)))))
           (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
-            (xac-on-scan-files-loop (cdr pairs) lib-dir hot-rev defs-acc)
+            (xac-on-scan-files-loop (cdr pairs) lib-dirs hot-rev defs-acc)
             (let ((sr (xac-on-scan-hot-file (at rr 1) op defs-acc)))
               (if (null (car sr))
                 sr
-                (xac-on-scan-files-loop (cdr pairs) lib-dir (xac-on-rev-prepend-s (car (cdr sr)) hot-rev) (cdr (cdr sr)))))))))))
+                (xac-on-scan-files-loop (cdr pairs) lib-dirs (xac-on-rev-prepend-s (car (cdr sr)) hot-rev) (cdr (cdr sr)))))))))))
 ;; Repeat line `tok\n` `n` times.
 (def- xac-on-repeat-lines ((tok str) (n i64) (acc xac-StrList)) -> str
   (if (fx<= n 0) (bytes-concat acc) (xac-on-repeat-lines tok (fx- n 1) (cons (cat tok "\n") acc))))
-;; True when canonical path `p` lies under directory `dir`.
-(def- xac-on-under-dir-p ((p str) (dir any)) -> bool
-  (and (stringp dir) (fx> (len dir) 0)
-       (or (xac-starts-with-p p (cat dir "/")) (equal p dir))))
-;; Build pure per-form `u`/`l` origins text from `(orig-path . src)` pairs (entry `--file` is last and always `"u"`; imports under `--lib-dir` are `"l"`).
-(def xac-on-build-pair-origs ((pairs list) (lib-dir any) (acc xac-StrList)) -> str (!fs-ro !try)
+;; True when canonical path `p` lies under any directory prefix in `prefixes` (each already ends in "/").
+(def- xac-on-under-dir-p ((p str) (prefixes xac-StrList)) -> bool
+  (and (pairp prefixes)
+       (or (xac-starts-with-p p (car prefixes)) (xac-on-under-dir-p p (cdr prefixes)))))
+;; Build pure per-form `u`/`l` origins text from `(orig-path . src)` pairs (entry `--file` is last and always `"u"`; imports under any `--lib-dir` are `"l"`).
+(def xac-on-build-pair-origs ((pairs list) (lib-dirs xac-StrList) (acc xac-StrList)) -> str (!fs-ro !try)
   (if (null pairs)
     (bytes-concat (reverse acc))
     (let* ((pr (car pairs)) (p (car pr)) (rp (or (xac-realpath p) p)) (src (cdr pr))
-           (tok (if (and (not (null (cdr pairs))) (xac-on-under-dir-p rp lib-dir)) "l" "u"))
+           (tok (if (and (not (null (cdr pairs))) (xac-on-under-dir-p rp lib-dirs)) "l" "u"))
            (sc (xac-wu-scan-with-comments src))
            (chunk (if (null sc) "" (xac-on-repeat-lines tok (len (car sc)) nil))))
-      (xac-on-build-pair-origs (cdr pairs) lib-dir (cons chunk acc)))))
+      (xac-on-build-pair-origs (cdr pairs) lib-dirs (cons chunk acc)))))
 ;; Rebind cached 0-based input-form ordinals `ords-txt` against live input-form origins `in-orig-txt`, failing closed on mismatch!
 (def xac-on-rebind-ords ((in-orig-txt str) (ords-txt str)) -> (xac-Result str)
   (let* ((in-ls (xac-on-nonempty-lines (xac-on-split-lf in-orig-txt 0 (len in-orig-txt) nil) nil))
@@ -2616,7 +2616,7 @@
             (cons nil (cat "opt-notes: out-of-range macro cache origin ordinal: " s))
             (xac-on-rebind-ords-loop (cdr ol) om nv (cons (cat (get om k) "\n") acc))))))))
 ;; Build pure per-form `u`/`l` origins text from `(snap . orig)` file pairs (reading bytes from `snap`, classifying `u`/`l` from `orig`).
-(def- xac-on-build-snap-origins ((pairs list) (lib-dir any) (acc xac-StrList)) -> any (!fs-ro !try)
+(def- xac-on-build-snap-origins ((pairs list) (lib-dirs xac-StrList) (acc xac-StrList)) -> any (!fs-ro !try)
   (if (null pairs)
     (bytes-concat (reverse acc))
     (let* ((pr (car pairs)) (sp (car pr)) (op (cdr pr)) (rop (or (xac-realpath op) op))
@@ -2626,8 +2626,8 @@
         (let ((sc (xac-wu-scan-with-comments (at rr 1))))
           (if (null sc)
             nil
-            (let ((tok (if (xac-on-under-dir-p rop lib-dir) "l" "u")))
-              (xac-on-build-snap-origins (cdr pairs) lib-dir (cons (xac-on-repeat-lines tok (len (car sc)) nil) acc)))))))))
+            (let ((tok (if (xac-on-under-dir-p rop lib-dirs) "l" "u")))
+              (xac-on-build-snap-origins (cdr pairs) lib-dirs (cons (xac-on-repeat-lines tok (len (car sc)) nil) acc)))))))))
 ;; Unlink any uncommitted staged sidecar files (`--emit-header-out` / `--emit-modulemap-out`).
 (def xac-on-cleanup-sidecars ((opts xac-Opts)) (!fs !try)
   (let ((hs (get opts "_on-hdr-stage"))
@@ -2635,29 +2635,27 @@
     (if (stringp hs) (xac-safe-unlink hs) nil)
     (if (stringp ms) (xac-safe-unlink ms) nil)))
 ;; Scan immutable `(orig-path . src)` pairs for resolved paths, `@opt-hot`, user defs, and pure per-form `u`/`l` origins!
-(def- xac-on-scan-dep-pairs ((pairs list) (lib-dir any) (paths-acc xac-StrList) (hot-rev xac-StrList) (defs-acc map)
+(def- xac-on-scan-dep-pairs ((pairs list) (lib-dirs xac-StrList) (paths-acc xac-StrList) (hot-rev xac-StrList) (defs-acc map)
                              (orig-acc xac-StrList)) -> (xac-Result any) (!fs-ro !exec !try)
   (if (null pairs)
     (cons t (vec (reverse paths-acc) (reverse hot-rev) defs-acc (bytes-concat (reverse orig-acc))))
     (let* ((pr (car pairs)) (p (car pr)) (rp (or (xac-realpath p) p)) (src (cdr pr))
-           (is-lib (and (not (null (cdr pairs))) (xac-on-under-dir-p rp lib-dir)))
+           (is-lib (and (not (null (cdr pairs))) (xac-on-under-dir-p rp lib-dirs)))
            (sc (xac-wu-scan-with-comments src)))
       (if (null sc)
-        (xac-on-scan-dep-pairs (cdr pairs) lib-dir (cons p paths-acc) hot-rev defs-acc orig-acc)
+        (xac-on-scan-dep-pairs (cdr pairs) lib-dirs (cons p paths-acc) hot-rev defs-acc orig-acc)
         (let* ((tok (if is-lib "l" "u"))
                (otxt (xac-on-repeat-lines tok (len (car sc)) nil))
                (sr (if is-lib (cons t (cons nil defs-acc)) (xac-on-scan-hot-file src p defs-acc))))
           (if (null (car sr))
             sr
-            (xac-on-scan-dep-pairs (cdr pairs) lib-dir (cons p paths-acc)
+            (xac-on-scan-dep-pairs (cdr pairs) lib-dirs (cons p paths-acc)
               (xac-on-rev-prepend-s (car (cdr sr)) hot-rev) (cdr (cdr sr)) (cons otxt orig-acc))))))))
 ;; Populate `_on-resolved-inputs`, `_on-dep-hot`, `_on-dep-defs`, and `_on-dep-orig-txt` from immutable `(path . src)` pairs.
 (def xac-on-attach-dep-pairs ((opts xac-Opts) (pairs list)) -> (xac-Result any) (!fs-ro !exec !try)
   (if (or (not (xac-on-active-p opts)) (null pairs))
     (cons t opts)
-    (let* ((ld0 (or (get opts "lib-dir") "lib"))
-           (ld (or (xac-realpath ld0) ld0))
-           (r (xac-on-scan-dep-pairs pairs ld nil nil (map) nil)))
+    (let ((r (xac-on-scan-dep-pairs pairs (xac-on-lib-roots opts) nil nil (map) nil)))
       (if (null (car r))
         r
         (let ((v (cdr r)))
@@ -2865,7 +2863,7 @@
              (w2 (xa-try (lambda () (write-file dman (bytes-concat (xac-on-lines-lf d-snaps nil)))))))
         (if (not (and (eq (at w1 0) 'ok) (eq (at w2 0) 'ok)))
           (progn (xac-rm-temp-dir sdir) (cons nil "opt-notes: cannot write snapshotted manifests"))
-          (let* ((ld0 (or (get opts "lib-dir") "lib")) (ld (or (xac-realpath ld0) ld0))
+          (let* ((ld (xac-on-lib-roots opts))
                  (sr (xac-on-scan-files-loop c-pairs ld nil (map))))
             (if (null (car sr))
               (progn (xac-rm-temp-dir sdir) sr)
