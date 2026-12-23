@@ -1,0 +1,18 @@
+;;; tests/tv/oss_wide_abi_lib.aln -- Wide-arity (7..10 `i64`) C-ABI library (`--caps none`)
+;;; Parameters beyond the six SysV integer registers arrive on the caller stack (`[rsp + 8 + 8*j]`).
+
+;; Seven-argument weighted sum.
+(def oss-wide7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
+  (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx* g 3))))
+
+;; Eight-argument alternating difference.
+(def oss-wide8 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64
+  (fx+ (fx- a b) (fx+ (fx- c d) (fx+ (fx- e f) (fx- (fx* g 5) h)))))
+
+;; Ten-argument mixed digest.
+(def oss-wide10 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> i64
+  (fx- (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx* g 3))) (fx+ (fx* h 5) (fx- i j))))
+
+(export-c "oss_wide7" oss-wide7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)
+(export-c "oss_wide8" oss-wide8 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64)
+(export-c "oss_wide10" oss-wide10 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> i64)

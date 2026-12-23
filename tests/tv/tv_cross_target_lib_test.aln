@@ -1,0 +1,785 @@
+#!/usr/bin/env alien-run
+;;; tests/tv/tv_cross_target_lib_test.aln -- Cross-Target `--lib --out-obj` TV Parity & Wasm32 Tamper Suite
+;;; Certifies BOTH `tests/tv/oss_cross_target_lib.aln` (7 exports, SCOPE=FULL) and
+;;; `tests/tv/oss_pure_leaf_lib.aln` (5 exports) across ALL 3 targets:
+;;;   1. x86-64 ELF64 `.o` (`-O2` and `-O1`),
+;;;   2. AArch64 ELF64 `.o` (`--target aarch64-linux -O2`),
+;;;   3. Wasm32 `.wasm` (`-O2`, `-O1`, `--wasm-no-eh`, `--wasm-compact`, `--wasm-strip`, and combined).
+;;; Executes live x86-64 `cc` C-ABI AND live Wasm32 `node` (BigInt i64) on the EXACT certified output
+;;; binaries asserting bit-for-bit identical return values across 168 edge-case vectors (1,008 live
+;;; comparisons), verifies 61-bit fixnum boundary overflow traps on `--wasm-no-eh`, and runs 11
+;;; fail-closed Wasm32 `--lib` binary tamper mutants (code section byte flip, export name/index tamper,
+;;; global mutability bit flip, memory limit tamper) confirming `tv_wasm_validate` & Lean 4.36.0 reject all 11.
+
+(import sh :as sh)
+(import str :as s)
+(import crypto :as cr)
+
+;; Resolve repository root from CWD.
+(def- detect-root () -> str (!fs-ro !exec !try)
+  (let ((c (sh/cwd))) (if (null c) "." c)))
+
+;; Search PATH directories for an executable matching `cmd`.
+(def- find-on-path-loop ((dirs (list str)) (cmd str)) -> (? str) (!fs-ro !try)
+  (if (null dirs)
+    nil
+    (let* ((d (car dirs))
+           (cand (if (equal d "") cmd (sh/path-join d cmd)))
+           (st (sys-stat cand)))
+      (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))
+        cand
+        (find-on-path-loop (cdr dirs) cmd)))))
+
+;; Locate an executable on PATH without spawning a subshell.
+(def- find-on-path ((cmd str)) -> (? str) (!fs-ro !exec !try)
+  (let ((p (sh/getenv "PATH")))
+    (if (or (null p) (equal p "")) nil (find-on-path-loop (s/split-str p ":") cmd))))
+
+;; Fail-closed Lean 4.36.0 binary discovery (`TV_LEAN` -> `PATH` -> elan toolchain).
+(def- must-find-lean () -> str (!fs-ro !exec !try)
+  (let* ((ev (sh/getenv "TV_LEAN"))
+         (l (cond
+              ((and (not (null ev)) (not (equal ev ""))) ev)
+              ((not (null (find-on-path "lean"))) (find-on-path "lean"))
+              (t (sh/find-lean)))))
+    (if (not (null l)) l (error "Lean 4.36.0 is required for tv_cross_target_lib_test (fail-closed)"))))
+
+;; Discover optional host C compiler (`cc`/`gcc`) for live x86-64 C-ABI execution.
+(def- find-optional-cc () -> str (!fs-ro !exec !try)
+  (let ((c1 (find-on-path "cc")))
+    (if (not (null c1))
+      c1
+      (let ((c2 (find-on-path "gcc"))) (if (not (null c2)) c2 "")))))
+
+;; Discover optional host Node.js binary for live Wasm32 BigInt execution.
+(def- find-optional-node () -> str (!fs-ro !exec !try)
+  (let ((n (find-on-path "node"))) (if (not (null n)) n "")))
+
+;; Execute command `argv` and raise a descriptive error on non-zero exit status.
+(def- must-exec ((label str) (argv (list str))) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (progn
+        (print-err (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 2) (at r 1)))
+        (error (cat "command failed: " label))))))
+
+;; Compute the exact content-addressed `.olean` cache directory matching `tv_native_bind.aln`'s `v4` key (fail-closed!).
+(def- tv-olean-key-parts ((tv-dir str) (mods (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null mods) (reverse acc)
+    (let* ((f (car mods)) (t0 (read-file (sh/path-join tv-dir f))))
+      (tv-olean-key-parts tv-dir (cdr mods) (cons (cat f ":" (str (len t0)) ":" t0 "\n") acc)))))
+
+(def- find-tv-olean-path ((root str) (lean str)) -> str (!fs-ro !exec !try)
+  (let* ((vr (sh/exec-cmd (list lean "--version") ""))
+         (lver (if (fx= (at vr 0) 0) (s/trim (at vr 1)) ""))
+         (lsha (cr/sha256-hex (read-file lean)))
+         (rv-sha (cr/sha256-hex (read-file (sh/path-join root "bench/verify/run_verify.aln"))))
+         (tv-dir (sh/path-join root "bench/verify/tv"))
+         (mods (list "TvSemantics.lean" "TvStage1.lean" "TvStage2.lean" "TvWasmDecode.lean"
+                     "TvStage3Wasm.lean" "TvElfObj.lean" "TvCompose.lean"))
+         (key (cr/sha256-hex (cat "v4:" lver ":" lsha ":rv=" rv-sha "\n"
+                                  (string-join (tv-olean-key-parts tv-dir mods nil) ""))))
+         (cdir (sh/path-join (sh/path-join root "build/.tv_olean_cache") key)))
+    (if (sh/file-p (sh/path-join cdir "TvCompose.olean")) cdir
+      (error (cat "missing exact content-addressed .olean cache dir: " cdir)))))
+
+;; Check that one axiom name belongs strictly to Lean 4's 3 standard axioms.
+(def- allowed-axiom-p ((ax str)) -> bool
+  (or (equal ax "propext") (equal ax "Classical.choice") (equal ax "Quot.sound")))
+
+;; Verify every comma-separated axiom token in `items` is standard (rejects `sorryAx` and custom axioms).
+(def- check-axiom-items ((items (list str))) -> bool
+  (if (null items)
+    t
+    (let ((tok (s/trim (car items))))
+      (if (or (equal tok "") (allowed-axiom-p tok))
+        (check-axiom-items (cdr items))
+        nil))))
+
+;; Scan `#print axioms` output ensuring every theorem uses only standard axioms and `tv_cert_main` is present.
+(def- check-axiom-lines ((lns (list str)) (seen bool)) -> bool
+  (if (null lns)
+    seen
+    (let ((ln (s/trim (car lns))))
+      (cond
+        ((equal ln "") (check-axiom-lines (cdr lns) seen))
+        ((fx>= (s/index-of ln "sorryAx") 0) nil)
+        ((fx>= (s/index-of ln "does not depend on any axioms") 0)
+         (check-axiom-lines (cdr lns) (or seen (fx>= (s/index-of ln "tv_cert_main") 0))))
+        ((fx>= (s/index-of ln "depends on axioms: [") 0)
+         (let* ((lb (s/index-of ln "["))
+                (rb (s/index-of ln "]")))
+           (if (or (fx< lb 0) (fx<= rb lb))
+             nil
+             (let ((inside (sub ln (fx+ lb 1) rb)))
+               (if (check-axiom-items (s/split-str inside ","))
+                 (check-axiom-lines (cdr lns) (or seen (fx>= (s/index-of ln "tv_cert_main") 0)))
+                 nil)))))
+        (t nil)))))
+
+;; Independently run `run_verify.aln --audit-lean-file` + Lean 4.36.0 `-DwarningAsError=true` on `TvCert.lean`.
+(def- verify-lean-cert-independent ((root str) (lean str) (cert-dir str) (label str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((cert-p (sh/path-join cert-dir "TvCert.lean"))
+         (arun (sh/path-join root "build/alien-run"))
+         (rv (sh/path-join root "bench/verify/run_verify.aln"))
+         (lib-d (sh/path-join root "lib"))
+         (lp (find-tv-olean-path root lean))
+         (_aud (must-exec (cat label " audit-lean-file") (list arun "--lib-dir" lib-d rv "--audit-lean-file" cert-p)))
+         (r (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" lp) lean "-j" "2" "-DwarningAsError=true" cert-p) "")))
+    (cond
+      ((not (fx= (at r 0) 0))
+       (progn
+         (print-err (cat "[FAIL] " label " Lean 4.36.0 check failed (rc=" (str (at r 0)) "):\n" (at r 2) (at r 1)))
+         (error (cat "independent Lean check failed: " label))))
+      ((not (equal (s/trim (at r 2)) ""))
+       (error (cat label ": unexpected Lean stderr: " (at r 2))))
+      ((not (check-axiom-lines (s/split-lines (at r 1)) nil))
+       (error (cat label ": Lean axiom audit rejected output: " (at r 1))))
+      (t 0))))
+
+;; Assert every filename in `names` exists under `dir`.
+(def- assert-files-exist ((dir str) (names (list str)) (label str)) -> i64 (!fs-ro !try)
+  (if (null names)
+    0
+    (let ((p (sh/path-join dir (car names))))
+      (if (sh/file-p p)
+        (assert-files-exist dir (cdr names) label)
+        (error (cat label ": missing certificate bundle file " p))))))
+
+;; Verify output artifact exists, is a regular file, and has zero execute bits (`mode & 0111 == 0`).
+(def- assert-non-exec-artifact ((path str) (label str)) -> i64 (!fs-ro !try)
+  (let ((st (sys-lstat path)))
+    (cond
+      ((null st) (error (cat label ": missing artifact " path)))
+      ((not (fx= (fxand (nth 2 st) 61440) 32768)) (error (cat label ": artifact is not a regular file " path)))
+      ((not (fx= (fxand (nth 2 st) 73) 0)) (error (cat label ": artifact must not be executable (mode & 0111 != 0)")))
+      (t 0))))
+
+;; Verify complete `--tv-emit-cert` bundle and exact SHA-256 + TCB tag in `tv_report.sexp`.
+(def- assert-cert-bundle ((cert-dir str) (sha str) (tcb-tag str) (is-wasm bool) (label str)) -> i64 (!fs-ro !try)
+  (let* ((extra (if is-wasm "tv_wasm_meta.sexp" "tv_obj_manifest.sexp"))
+         (req (list extra "TvCert.lean" "tv_report.sexp" "tv_hmod_src.sexp" "tv_lmod.sexp" "tv_meta.sexp" "tv_witness.sexp"))
+         (_chk (assert-files-exist cert-dir req label))
+         (rep (read-file (sh/path-join cert-dir "tv_report.sexp"))))
+    (cond
+      ((fx< (s/index-of rep tcb-tag) 0) (error (cat label ": tv_report.sexp missing TCB tag " tcb-tag)))
+      ((fx< (s/index-of rep sha) 0) (error (cat label ": tv_report.sexp missing exact SHA-256 " sha)))
+      (t 0))))
+
+;; Certify one `--lib --out-obj` build (x86-64 `.o`, AArch64 `.o`, or Wasm32 `.wasm`), check `--verify-ir`
+;; byte parity, verify cert bundle, run `--check-wasm-bin` or `--check-obj-cert --integrity-only`, and return artifact path.
+(def- certify-lib-build ((root str) (td str) (lean str) (name str) (src-rel str)
+                         (extra-flags (list str)) (tv-only-flags (list str))
+                         (tcb-tag str) (is-wasm bool)) -> str (!io !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (alien-tv (sh/path-join root "build/alien-tv"))
+         (src-p (sh/path-join root src-rel))
+         (ext (if is-wasm ".wasm" ".o"))
+         (out-v (sh/path-join td (cat name ext)))
+         (out-ir (sh/path-join td (cat name "_ir" ext)))
+         (cert-d (sh/path-join td (cat "cert_" name)))
+         (common (append (list "--lib" "--caps" "none" "--file" src-p) extra-flags))
+         (_tv (must-exec (cat name " --verify-compile")
+                (append (list alien "--verify-compile" "--tv-lean" lean "--tv-timeout" "180")
+                        (append tv-only-flags (append common (list "--out-obj" out-v "--tv-emit-cert" cert-d))))))
+         (_ir (must-exec (cat name " --verify-ir")
+                (append (list alien "--verify-ir") (append common (list "--out-obj" out-ir)))))
+         (_ne (assert-non-exec-artifact out-v name))
+         (sha-v (cr/sha256-hex (read-file out-v)))
+         (sha-ir (cr/sha256-hex (read-file out-ir)))
+         (_eq (if (and (equal sha-v sha-ir) (sh/files-equal-p out-v out-ir))
+                0
+                (error (cat name ": byte parity mismatch between --verify-compile and --verify-ir"))))
+         (_cb (assert-cert-bundle cert-d sha-v tcb-tag is-wasm name))
+         (_post (if is-wasm
+                  (must-exec (cat name " --check-wasm-bin") (list alien-tv "--check-wasm-bin" out-v))
+                  (must-exec (cat name " --check-obj-cert --integrity-only")
+                    (list alien-tv "--check-obj-cert" out-v cert-d "--integrity-only")))))
+    (print (cat "[PASS] " name ": certified (" tcb-tag ", sha256=" (sub sha-v 0 16) "..., "
+                (str (sh/file-size out-v)) " B, byte-parity OK)"))
+    out-v))
+
+;; ============================================================================
+;; Live x86-64 `cc` C-ABI & Live Wasm32 `node` BigInt Parity Harnesses
+;; ============================================================================
+
+;; Build C harness exercising all 7 exports of `oss_cross_target_lib.aln` across 102 edge-case vectors.
+(def- xt-c-harness-src () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n#include <inttypes.h>\n"
+    "extern uint32_t alien_abi_version(void);\n"
+    "extern int32_t alien_lib_init(void);\n"
+    "extern int32_t alien_lib_thread_detach(void);\n"
+    "extern int32_t alien_lib_shutdown(void);\n"
+    "extern int64_t oss_xt_zigzag_encode(int64_t n);\n"
+    "extern int64_t oss_xt_zigzag_decode(int64_t z);\n"
+    "extern int64_t oss_xt_bitops_pack(int64_t a, int64_t b);\n"
+    "extern int64_t oss_xt_mix_hash(int64_t seed, int64_t key);\n"
+    "extern int64_t oss_xt_crc_mix(int64_t crc, int64_t data);\n"
+    "extern int64_t oss_xt_tier_clamped(int64_t v);\n"
+    "extern int64_t oss_xt_weighted_arith(int64_t a, int64_t b);\n"
+    "int main(void) {\n"
+    "  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
+    "  const int64_t u1[18] = {\n"
+    "    0LL, 1LL, -1LL, 2LL, -2LL, 7LL, -7LL, 16LL, -16LL,\n"
+    "    255LL, -256LL, 65535LL, -65536LL, 384307168202282325LL,\n"
+    "    -576460752303423488LL, 576460752303423487LL,\n"
+    "    -1152921504606846976LL, 1152921504606846975LL\n"
+    "  };\n"
+    "  for (int i = 0; i < 18; i++) {\n"
+    "    int64_t e = oss_xt_zigzag_encode(u1[i]);\n"
+    "    int64_t d = oss_xt_zigzag_decode(u1[i]);\n"
+    "    int64_t t = oss_xt_tier_clamped(u1[i]);\n"
+    "    if (i < 16 && oss_xt_zigzag_decode(e) != u1[i]) return 2;\n"
+    "    printf(\"ze:%d=%lld\\nzd:%d=%lld\\ntc:%d=%lld\\n\", i, (long long)e, i, (long long)d, i, (long long)t);\n"
+    "  }\n"
+    "  const int64_t pa[12] = {\n"
+    "    0LL, 0LL, 1LL, -1LL, -1LL, 0x5555LL, 0xF0F0FLL, -42LL,\n"
+    "    1152921504606846975LL, -1152921504606846976LL,\n"
+    "    384307168202282325LL, -576460752303423488LL\n"
+    "  };\n"
+    "  const int64_t pb[12] = {\n"
+    "    0LL, 1LL, 0LL, -1LL, 0LL, 0x3333LL, 0x0F0F0LL, 99991LL,\n"
+    "    -1152921504606846976LL, 1152921504606846975LL,\n"
+    "    768614336404564650LL, 576460752303423487LL\n"
+    "  };\n"
+    "  for (int i = 0; i < 12; i++) {\n"
+    "    printf(\"bp:%d=%lld\\nmh:%d=%lld\\ncm:%d=%lld\\nwa:%d=%lld\\n\",\n"
+    "      i, (long long)oss_xt_bitops_pack(pa[i], pb[i]),\n"
+    "      i, (long long)oss_xt_mix_hash(pa[i], pb[i]),\n"
+    "      i, (long long)oss_xt_crc_mix(pa[i], pb[i]),\n"
+    "      i, (long long)oss_xt_weighted_arith(pa[i], pb[i]));\n"
+    "  }\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 3;\n"
+    "  return 0;\n}\n"))
+
+;; Build Node.js BigInt Wasm32 harness exercising the exact same 102 vectors on `oss_cross_target_lib.aln`.
+(def- xt-node-harness-src () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "(async () => {\n"
+    "  const bytes = fs.readFileSync(process.argv[2]);\n"
+    "  const checkOvf = process.argv[3] === '1';\n"
+    "  const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+    "  const ex = instance.exports;\n"
+    "  const u1 = [\n"
+    "    0n, 1n, -1n, 2n, -2n, 7n, -7n, 16n, -16n,\n"
+    "    255n, -256n, 65535n, -65536n, 384307168202282325n,\n"
+    "    -576460752303423488n, 576460752303423487n,\n"
+    "    -1152921504606846976n, 1152921504606846975n\n"
+    "  ];\n"
+    "  for (let i = 0; i < u1.length; i++) {\n"
+    "    const e = ex.oss_xt_zigzag_encode(u1[i]);\n"
+    "    const d = ex.oss_xt_zigzag_decode(u1[i]);\n"
+    "    const t = ex.oss_xt_tier_clamped(u1[i]);\n"
+    "    if (i < 16 && ex.oss_xt_zigzag_decode(e) !== u1[i]) process.exit(2);\n"
+    "    console.log(`ze:${i}=${e}\\nzd:${i}=${d}\\ntc:${i}=${t}`);\n"
+    "  }\n"
+    "  const pa = [\n"
+    "    0n, 0n, 1n, -1n, -1n, 0x5555n, 0xF0F0Fn, -42n,\n"
+    "    1152921504606846975n, -1152921504606846976n,\n"
+    "    384307168202282325n, -576460752303423488n\n"
+    "  ];\n"
+    "  const pb = [\n"
+    "    0n, 1n, 0n, -1n, 0n, 0x3333n, 0x0F0F0n, 99991n,\n"
+    "    -1152921504606846976n, 1152921504606846975n,\n"
+    "    768614336404564650n, 576460752303423487n\n"
+    "  ];\n"
+    "  for (let i = 0; i < pa.length; i++) {\n"
+    "    console.log(\n"
+    "      `bp:${i}=${ex.oss_xt_bitops_pack(pa[i], pb[i])}\\n` +\n"
+    "      `mh:${i}=${ex.oss_xt_mix_hash(pa[i], pb[i])}\\n` +\n"
+    "      `cm:${i}=${ex.oss_xt_crc_mix(pa[i], pb[i])}\\n` +\n"
+    "      `wa:${i}=${ex.oss_xt_weighted_arith(pa[i], pb[i])}`\n"
+    "    );\n"
+    "  }\n"
+    "  if (checkOvf) {\n"
+    "    for (const bad of [1152921504606846976n, -1152921504606846977n]) {\n"
+    "      let trapped = false;\n"
+    "      try { ex.oss_xt_zigzag_encode(bad); } catch (_) { trapped = true; }\n"
+    "      if (!trapped) { console.error('expected 61-bit overflow trap'); process.exit(4); }\n"
+    "      const ptr = ex.alien_last_error();\n"
+    "      if (ptr === 0) { console.error('expected non-zero alien_last_error'); process.exit(5); }\n"
+    "      const mem = new Uint8Array(ex.memory.buffer);\n"
+    "      let end = ptr;\n"
+    "      while (mem[end] !== 0 && end < ptr + 256) end++;\n"
+    "      const msg = Buffer.from(mem.slice(ptr, end)).toString('utf8');\n"
+    "      if (!msg.includes('i64 overflow')) { console.error('unexpected msg:', msg); process.exit(6); }\n"
+    "    }\n"
+    "  }\n"
+    "})().catch((e) => { console.error(e); process.exit(1); });\n"))
+
+;; Build C harness exercising all 5 exports of `oss_pure_leaf_lib.aln` across 66 edge-case vectors.
+(def- leaf-c-harness-src () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n#include <inttypes.h>\n"
+    "extern uint32_t alien_abi_version(void);\n"
+    "extern int32_t alien_lib_init(void);\n"
+    "extern int32_t alien_lib_thread_detach(void);\n"
+    "extern int32_t alien_lib_shutdown(void);\n"
+    "extern int64_t oss_zigzag_encode(int64_t n);\n"
+    "extern int64_t oss_zigzag_decode(int64_t z);\n"
+    "extern int64_t oss_bitset_popmix(int64_t a, int64_t b);\n"
+    "extern int64_t oss_bitset_clz_ctz(int64_t w);\n"
+    "extern int64_t oss_classify_tier(int64_t v);\n"
+    "int main(void) {\n"
+    "  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
+    "  const int64_t u1[14] = {\n"
+    "    0LL, 1LL, -1LL, 2LL, -2LL, 15LL, 16LL, 255LL, 256LL,\n"
+    "    4095LL, 65536LL, -100000LL, -1152921504606846976LL, 1152921504606846975LL\n"
+    "  };\n"
+    "  for (int i = 0; i < 14; i++) {\n"
+    "    printf(\"ze:%d=%lld\\nzd:%d=%lld\\ncc:%d=%lld\\nct:%d=%lld\\n\",\n"
+    "      i, (long long)oss_zigzag_encode(u1[i]), i, (long long)oss_zigzag_decode(u1[i]),\n"
+    "      i, (long long)oss_bitset_clz_ctz(u1[i]), i, (long long)oss_classify_tier(u1[i]));\n"
+    "  }\n"
+    "  const int64_t pa[10] = {0LL, 1LL, -1LL, 0x5555LL, 0xF0F0FLL, -42LL, 4096LL, 65535LL, -1152921504606846976LL, 1152921504606846975LL};\n"
+    "  const int64_t pb[10] = {0LL, -1LL, 1LL, 0x3333LL, 0x0F0F0LL, 12345LL, 65536LL, -256LL, 1152921504606846975LL, -1152921504606846976LL};\n"
+    "  for (int i = 0; i < 10; i++) {\n"
+    "    printf(\"pm:%d=%lld\\n\", i, (long long)oss_bitset_popmix(pa[i], pb[i]));\n"
+    "  }\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 3;\n"
+    "  return 0;\n}\n"))
+
+;; Build Node.js BigInt Wasm32 harness exercising the exact same 66 vectors on `oss_pure_leaf_lib.aln`.
+(def- leaf-node-harness-src () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "(async () => {\n"
+    "  const bytes = fs.readFileSync(process.argv[2]);\n"
+    "  const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+    "  const ex = instance.exports;\n"
+    "  const u1 = [\n"
+    "    0n, 1n, -1n, 2n, -2n, 15n, 16n, 255n, 256n,\n"
+    "    4095n, 65536n, -100000n, -1152921504606846976n, 1152921504606846975n\n"
+    "  ];\n"
+    "  for (let i = 0; i < u1.length; i++) {\n"
+    "    console.log(\n"
+    "      `ze:${i}=${ex.oss_zigzag_encode(u1[i])}\\n` +\n"
+    "      `zd:${i}=${ex.oss_zigzag_decode(u1[i])}\\n` +\n"
+    "      `cc:${i}=${ex.oss_bitset_clz_ctz(u1[i])}\\n` +\n"
+    "      `ct:${i}=${ex.oss_classify_tier(u1[i])}`\n"
+    "    );\n"
+    "  }\n"
+    "  const pa = [0n, 1n, -1n, 0x5555n, 0xF0F0Fn, -42n, 4096n, 65535n, -1152921504606846976n, 1152921504606846975n];\n"
+    "  const pb = [0n, -1n, 1n, 0x3333n, 0x0F0F0n, 12345n, 65536n, -256n, 1152921504606846975n, -1152921504606846976n];\n"
+    "  for (let i = 0; i < pa.length; i++) {\n"
+    "    console.log(`pm:${i}=${ex.oss_bitset_popmix(pa[i], pb[i])}`);\n"
+    "  }\n"
+    "})().catch((e) => { console.error(e); process.exit(1); });\n"))
+
+;; Compile and run C harness against certified `.o`, returning stdout.
+(def- run-c-parity ((cc str) (td str) (name str) (c-src str) (obj-p str)) -> str (!io !fs !exec !try)
+  (let* ((cp (sh/path-join td (cat name "_c.c")))
+         (ep (sh/path-join td (cat name "_c_run")))
+         (_w (write-file cp c-src))
+         (_b (must-exec (cat name " cc link") (list cc "-O2" cp obj-p "-lpthread" "-o" ep))))
+    (must-exec (cat name " C-ABI exec") (list ep))))
+
+;; Run Node.js Wasm32 harness against certified `.wasm`, asserting bit-for-bit equality with `ref-out`.
+(def- check-node-parity-list ((node str) (js-p str) (ref-out str) (cases (list any)) (cnt i64)) -> i64 (!io !exec !try)
+  (if (null cases)
+    cnt
+    (let* ((c (car cases))
+           (nm (nth 0 c))
+           (wp (nth 1 c))
+           (ovf-s (nth 2 c))
+           (got (must-exec (cat nm " node wasm32 exec") (list node js-p wp ovf-s))))
+      (if (equal got ref-out)
+        (progn
+          (print (cat "  [PARITY OK] " nm ": bit-for-bit identical to x86-64 cc C-ABI"
+                      (if (equal ovf-s "1") " (+ 61-bit overflow trap verified)" "")))
+          (check-node-parity-list node js-p ref-out (cdr cases) (fx+ cnt 1)))
+        (progn
+          (print-err (cat "[DIFF] " nm " expected prefix:\n" (sub ref-out 0 (if (fx< 240 (len ref-out)) 240 (len ref-out)))))
+          (print-err (cat "[DIFF] " nm " got prefix:\n" (sub got 0 (if (fx< 240 (len got)) 240 (len got)))))
+          (error (cat nm ": Node Wasm32 vs x86-64 cc C-ABI output mismatch!")))))))
+
+;; ============================================================================
+;; Pure-Alien Wasm32 Section Parser, ByteTree Serializer & Binary Tamper Engine
+;; ============================================================================
+
+;; Convert one byte value `b` (`0..255`) into a 1-byte string.
+(def- one-byte ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand b 255))))
+
+;; Replace single byte at `off` in `bs` with `nb`.
+(def- set-byte-at ((bs str) (off i64) (nb i64)) -> str
+  (cat (sub bs 0 off) (one-byte nb) (sub bs (fx+ off 1) (len bs))))
+
+;; Read ULEB32 from `bs` at `pos < lim`; returns `(val . next-pos)` or nil.
+(def- rd-uleb-aux ((bs str) (pos i64) (lim i64) (sh i64) (acc i64) (rem i64)) -> any
+  (if (or (fx<= rem 0) (fx>= pos lim))
+    nil
+    (let* ((b (byte bs pos))
+           (acc1 (fxor acc (fxshl (fxand b 127) sh))))
+      (if (fx= (fxand b 128) 0)
+        (cons acc1 (fx+ pos 1))
+        (rd-uleb-aux bs (fx+ pos 1) lim (fx+ sh 7) acc1 (fx- rem 1))))))
+
+;; Read unsigned LEB128 32-bit integer at `pos`.
+(def- rd-uleb ((bs str) (pos i64) (lim i64)) -> any
+  (rd-uleb-aux bs pos lim 0 0 5))
+
+;; Walk Wasm32 binary sections returning `(list (list sid payload-start payload-end) ...)`.
+(def- scan-wasm-secs-loop ((bs str) (pos i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let* ((sid (byte bs pos))
+           (sl (rd-uleb bs (fx+ pos 1) n)))
+      (if (null sl)
+        (reverse acc)
+        (let ((st (cdr sl))
+              (en (fx+ (cdr sl) (car sl))))
+          (scan-wasm-secs-loop bs en n (cons (list sid st en) acc)))))))
+
+;; Find first Wasm section matching `want-sid`.
+(def- find-wasm-sec ((secs (list any)) (want-sid i64) (label str)) -> any (!try)
+  (cond
+    ((null secs) (error (cat label ": missing Wasm section id=" (str want-sid))))
+    ((fx= (nth 0 (car secs)) want-sid) (car secs))
+    (t (find-wasm-sec (cdr secs) want-sid label))))
+
+;; Parse Section 7 exports into `(list (list name name-off kind idx idx-off) ...)`.
+(def- parse-sec7-exps-loop ((bs str) (pos i64) (lim i64) (cnt i64) (acc (list any))) -> (list any)
+  (if (fx<= cnt 0)
+    (reverse acc)
+    (let* ((nl (rd-uleb bs pos lim))
+           (ns (cdr nl))
+           (ne (fx+ ns (car nl)))
+           (nm (sub bs ns ne))
+           (kd (byte bs ne))
+           (ioff (fx+ ne 1))
+           (iv (rd-uleb bs ioff lim)))
+      (parse-sec7-exps-loop bs (cdr iv) lim (fx- cnt 1)
+        (cons (list nm ns kd (car iv) ioff) acc)))))
+
+;; Parse all Section 7 export records from Wasm binary `bs`.
+(def- parse-sec7-exps ((bs str) (secs (list any)) (label str)) -> (list any) (!try)
+  (let* ((s7 (find-wasm-sec secs 7 label))
+         (c (rd-uleb bs (nth 1 s7) (nth 2 s7))))
+    (parse-sec7-exps-loop bs (cdr c) (nth 2 s7) (car c) nil)))
+
+;; Find Section 7 export record by exact name `want`.
+(def- must-find-exp ((exps (list any)) (want str) (label str)) -> any (!try)
+  (cond
+    ((null exps) (error (cat label ": missing Wasm export " want)))
+    ((equal (nth 0 (car exps)) want) (car exps))
+    (t (must-find-exp (cdr exps) want label))))
+
+;; Parse Section 10 code bodies into `(list (list fidx body-start body-end) ...)`.
+(def- parse-sec10-loop ((bs str) (pos i64) (lim i64) (i i64) (cnt i64) (acc (list any))) -> (list any)
+  (if (fx>= i cnt)
+    (reverse acc)
+    (let* ((bl (rd-uleb bs pos lim))
+           (st (cdr bl))
+           (en (fx+ st (car bl))))
+      (parse-sec10-loop bs en lim (fx+ i 1) cnt (cons (list i st en) acc)))))
+
+;; Parse all Section 10 code body slices from Wasm binary `bs`.
+(def- parse-sec10-codes ((bs str) (secs (list any)) (label str)) -> (list any) (!try)
+  (let* ((s10 (find-wasm-sec secs 10 label))
+         (c (rd-uleb bs (nth 1 s10) (nth 2 s10))))
+    (parse-sec10-loop bs (cdr c) (nth 2 s10) 0 (car c) nil)))
+
+;; Find first byte equal to `want-b` inside `[lo, hi)` of `bs`, or `-1`.
+(def- find-byte-in ((bs str) (pos i64) (hi i64) (want-b i64)) -> i64
+  (cond
+    ((fx>= pos hi) -1)
+    ((fx= (byte bs pos) want-b) pos)
+    (t (find-byte-in bs (fx+ pos 1) hi want-b))))
+
+;; Pack `<= 8` bytes little-endian into decimal GMP Nat string for `AlienTV.ByteTree`.
+(def- pack-chunk-nat ((bs str) (lo i64) (hi i64) (i i64) (acc any)) -> str
+  (if (fx< i lo)
+    (str acc)
+    (pack-chunk-nat bs lo hi (fx- i 1) (+ (* acc 256) (byte bs i)))))
+
+;; Split bytes into 8-byte `ByteTree.leaf` nodes.
+(def- split-bt-leaves ((bs str) (pos i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let* ((hi (if (fx< (fx+ pos 8) n) (fx+ pos 8) n))
+           (clen (fx- hi pos)))
+      (split-bt-leaves bs hi n
+        (cons (list 'leaf clen (cat "(ByteTree.leaf " (pack-chunk-nat bs pos hi (fx- hi 1) 0) " " (str clen) ")")) acc)))))
+
+;; Pairwise merge pass for balanced `ByteTree`.
+(def- merge-bt-pass ((xs (list any)) (acc (list any))) -> (list any)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (cdr xs)) (reverse (cons (car xs) acc)))
+    (t
+     (let ((a (car xs)) (b (car (cdr xs))))
+       (merge-bt-pass (cdr (cdr xs))
+         (cons (list 'node (fx+ (nth 1 a) (nth 1 b)) (nth 1 a) a b) acc))))))
+
+;; Build balanced binary `ByteTree` over leaf list `xs`.
+(def- merge-bt-tree ((xs (list any))) -> any
+  (cond
+    ((null xs) (list 'leaf 0 "(ByteTree.leaf 0 0)"))
+    ((null (cdr xs)) (car xs))
+    (t (merge-bt-tree (merge-bt-pass xs nil)))))
+
+;; Explicit-stack linear-time `ByteTree` string flattener.
+(def- flatten-bt-loop ((stk (list any)) (acc (list str))) -> str
+  (if (null stk)
+    (string-join (reverse acc) "")
+    (let ((cur (car stk)) (rest (cdr stk)))
+      (cond
+        ((stringp cur) (flatten-bt-loop rest (cons cur acc)))
+        ((eq (car cur) 'leaf) (flatten-bt-loop rest (cons (nth 2 cur) acc)))
+        (t
+         (flatten-bt-loop
+           (cons (cat "(ByteTree.node " (str (nth 2 cur)) " ")
+             (cons (nth 3 cur) (cons " " (cons (nth 4 cur) (cons ")" rest)))))
+           acc))))))
+
+;; Serialize binary string `bs` into Lean `AlienTV.ByteTree` syntax.
+(def- bytes-to-bytetree-lean ((bs str)) -> str
+  (if (fx= (len bs) 0)
+    "(ByteTree.leaf 0 0)"
+    (flatten-bt-loop (list (merge-bt-tree (split-bt-leaves bs 0 (len bs) nil))) nil)))
+
+;; Substitute `def certWasmBT : ByteTree :=` .. `def certWasmLen : Nat :=` in `cert-txt` with mutated bytes `mut-bs`.
+(def- patch-wasm-cert-bt ((cert-txt str) (mut-bs str)) -> str (!try)
+  (let* ((k1 "def certWasmBT : ByteTree :=")
+         (k2 "def certLayout : WasmLayoutBounds :=")
+         (p1 (s/index-of cert-txt k1))
+         (p2 (s/index-of cert-txt k2)))
+    (if (or (fx< p1 0) (fx<= p2 p1))
+      (error "failed locating certWasmBT / certLayout markers in TvCert.lean")
+      (cat (sub cert-txt 0 p1)
+           "def certWasmBT : ByteTree :=\n  " (bytes-to-bytetree-lean mut-bs) "\n\n"
+           "def certWasmLen : Nat := " (str (len mut-bs)) "\n\n"
+           (sub cert-txt p2 (len cert-txt))))))
+
+;; Verify one Wasm32 tamper mutant is killed by `tv_wasm_validate` (if `expect-val-reject`) AND Lean 4.36.0 replay!
+(def- check-wasm-tamper-mutant ((root str) (td str) (lean str) (lp str) (cert-txt str)
+                                (name str) (mut-bs str) (expect-val-reject bool)) -> i64 (!io !fs !exec !try)
+  (let* ((alien-tv (sh/path-join root "build/alien-tv"))
+         (mp (sh/path-join td (cat name ".wasm")))
+         (cp (sh/path-join td (cat name "_cert.lean")))
+         (_wm (write-file mp mut-bs))
+         (vr (sh/exec-cmd (list alien-tv "--check-wasm-bin" mp) ""))
+         (v-rc (at vr 0))
+         (_vchk (cond
+                  ((and expect-val-reject (fx= v-rc 0))
+                   (error (cat name ": expected tv_wasm_validate (--check-wasm-bin) to reject mutant, but got OK!")))
+                  ((and (not expect-val-reject) (not (fx= v-rc 0)))
+                   (error (cat name ": expected semantically-tampered mutant to remain structurally valid Wasm32, but validator rejected: " (at vr 2))))
+                  (t 0)))
+         (_wc (write-file cp (patch-wasm-cert-bt cert-txt mut-bs)))
+         (lr (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" lp) lean "-j" "2" cp) ""))
+         (l-rc (at lr 0))
+         (l-out (cat (at lr 1) (at lr 2))))
+    (cond
+      ((fx= l-rc 0) (error (cat name ": Lean 4.36.0 replay ACCEPTED tampered Wasm32 mutant!")))
+      ((fx< (s/index-of l-out "is false") 0)
+       (error (cat name ": Lean failed without proving mutated proposition is false (possible infra/reduction failure): " l-out)))
+      (t
+       (progn
+         (print (cat "  [KILLED] " name ": "
+                     (if expect-val-reject "tv_wasm_validate REJECT + " "valid Wasm32, ")
+                     "Lean 4.36.0 TvCert.lean replay REJECT (evaluated to false)"))
+         1)))))
+
+;; Find the internal Wasm user function index for `"oss-xt-zigzag-encode"` from `tv_wasm_meta.sexp`.
+(def- find-fn-name-idx ((nms (list any)) (want str) (i i64)) -> i64
+  (cond
+    ((not (pairp nms)) -1)
+    ((and (stringp (car nms)) (equal (car nms) want)) i)
+    (t (find-fn-name-idx (cdr nms) want (fx+ i 1)))))
+
+;; Locate `oss-xt-zigzag-encode` internal Wasm func index from `cert-dir/tv_wasm_meta.sexp`.
+(def- lookup-wasm-user-fidx ((cert-dir str) (want str)) -> i64 (!fs-ro !try)
+  (let* ((wsx (car (parse-lisp (read-file (sh/path-join cert-dir "tv_wasm_meta.sexp")))))
+         (cl (assoc 'fn-names (cdr wsx)))
+         (idx (if (and (pairp cl) (pairp (cdr cl))) (find-fn-name-idx (nth 1 cl) want 0) -1)))
+    (if (fx< idx 0) (error (cat "missing fn-name in tv_wasm_meta.sexp: " want)) idx)))
+
+;; Advance past one LEB128-encoded integer starting at `pos < lim`.
+(def- skip-leb ((bs str) (pos i64) (lim i64)) -> i64
+  (cond
+    ((fx>= pos lim) lim)
+    ((fx= (fxand (byte bs pos) 128) 0) (fx+ pos 1))
+    (t (skip-leb bs (fx+ pos 1) lim))))
+
+;; Advance past one Wasm Section 6 constant initializer expression (`i32/i64/f32/f64.const` + `0x0b`).
+(def- skip-const-expr ((bs str) (pos i64) (lim i64)) -> i64 (!try)
+  (let ((op (byte bs pos)))
+    (cond
+      ((or (fx= op 65) (fx= op 66)) (fx+ (skip-leb bs (fx+ pos 1) lim) 1))
+      ((fx= op 67) (fx+ pos 6))
+      ((fx= op 68) (fx+ pos 10))
+      (t (error (cat "unexpected Section 6 const-expr opcode: " (str op)))))))
+
+;; Locate the mutability byte offset of global index `target-gi` inside Section 6 `[pos, lim)`.
+(def- find-global-mut-off ((bs str) (pos i64) (lim i64) (gi i64) (target-gi i64)) -> i64 (!try)
+  (cond
+    ((fx>= pos lim) (error (cat "Section 6 missing global index " (str target-gi))))
+    ((fx= gi target-gi) (fx+ pos 1))
+    (t (find-global-mut-off bs (skip-const-expr bs (fx+ pos 2) lim) lim (fx+ gi 1) target-gi))))
+
+;; Run positive control + all 11 Wasm32 `--lib` binary tamper mutants against certified `xt_wasm_o2.wasm` and `xt_wasm_o2_noeh.wasm`.
+(def- run-wasm-tamper-suite ((root str) (td str) (lean str) (w-o2 str) (cert-o2 str)
+                             (w-noeh str) (cert-noeh str)) -> i64 (!io !fs !exec !try)
+  (let* ((lp (find-tv-olean-path root lean))
+         (bs (read-file w-o2))
+         (ct (read-file (sh/path-join cert-o2 "TvCert.lean")))
+         ;; Positive control: identically constructed unmutated replay MUST pass Lean 4.36.0 before testing mutants!
+         (pos-p (sh/path-join td "WM0_positive_control_cert.lean"))
+         (_wp (write-file pos-p (patch-wasm-cert-bt ct bs)))
+         (_pr (must-exec "WM0_positive_control Lean replay" (list "/usr/bin/env" (cat "LEAN_PATH=" lp) lean "-j" "2" pos-p)))
+         (secs (scan-wasm-secs-loop bs 8 (len bs) nil))
+         (s5 (find-wasm-sec secs 5 "o2"))
+         (s6 (find-wasm-sec secs 6 "o2"))
+         (exps (parse-sec7-exps bs secs "o2"))
+         (codes (parse-sec10-codes bs secs "o2"))
+         (ze-u-idx (lookup-wasm-user-fidx cert-o2 "oss-xt-zigzag-encode"))
+         (ze-code (nth ze-u-idx codes))
+         (xor-off (find-byte-in bs (nth 1 ze-code) (nth 2 ze-code) 133))
+         (_chk-xor (if (fx< xor-off 0) (error "WM1: could not locate i64.xor (0x85) in oss-xt-zigzag-encode") 0))
+         ;; WM1: valid Wasm semantic flip i64.xor (0x85) -> i64.or (0x84) in certified user code body
+         (k1 (check-wasm-tamper-mutant root td lean lp ct "WM1_code_semantic_xor_to_or" (set-byte-at bs xor-off 132) nil))
+         ;; WM2: invalid opcode flip (0x85 -> 0xfe) in code section
+         (k2 (check-wasm-tamper-mutant root td lean lp ct "WM2_code_invalid_opcode" (set-byte-at bs xor-off 254) t))
+         ;; WM3: valid Wasm semantic flip inside `--wasm-no-eh` inlined leaf export `oss_xt_zigzag_encode`
+         (bs-ne (read-file w-noeh))
+         (ct-ne (read-file (sh/path-join cert-noeh "TvCert.lean")))
+         (secs-ne (scan-wasm-secs-loop bs-ne 8 (len bs-ne) nil))
+         (exps-ne (parse-sec7-exps bs-ne secs-ne "noeh"))
+         (codes-ne (parse-sec10-codes bs-ne secs-ne "noeh"))
+         (ze-ne-e (must-find-exp exps-ne "oss_xt_zigzag_encode" "noeh"))
+         (ze-ne-c (nth (nth 3 ze-ne-e) codes-ne))
+         (xor-ne-off (find-byte-in bs-ne (nth 1 ze-ne-c) (nth 2 ze-ne-c) 133))
+         (_chk-ne (if (fx< xor-ne-off 0) (error "WM3: could not locate i64.xor in noeh inlined export") 0))
+         (k3 (check-wasm-tamper-mutant root td lean lp ct-ne "WM3_noeh_inlined_code_flip" (set-byte-at bs-ne xor-ne-off 131) nil))
+         ;; WM4: Section 7 export name 1-byte tamper (`oss_xt_zigzag_encode` -> `oss_xt_zigzag_encodf`)
+         (e-ze (must-find-exp exps "oss_xt_zigzag_encode" "o2"))
+         (e-zd (must-find-exp exps "oss_xt_zigzag_decode" "o2"))
+         (nm-last-off (fx+ (nth 1 e-ze) (fx- (len (nth 0 e-ze)) 1)))
+         (k4 (check-wasm-tamper-mutant root td lean lp ct "WM4_export_name_tamper" (set-byte-at bs nm-last-off 102) nil))
+         ;; WM5 & WM6: guard single-byte ULEB128 (< 128) so mutations stay valid 1-byte ULEB indices!
+         (oob-fi (fx+ (length codes) 5))
+         (_uleb-ok (if (and (fx< (nth 3 e-ze) 128) (fx< (nth 3 e-zd) 128) (fx< oob-fi 128)) 0
+                     (error (cat "WM5/WM6 ULEB128 guard failed (indices must be < 128): "
+                                 (str (nth 3 e-ze)) ", " (str (nth 3 e-zd)) ", " (str oob-fi)))))
+         ;; WM5: Section 7 export func index swap (`oss_xt_zigzag_encode` points to `oss_xt_zigzag_decode`)
+         (k5 (check-wasm-tamper-mutant root td lean lp ct "WM5_export_idx_swap" (set-byte-at bs (nth 4 e-ze) (nth 3 e-zd)) nil))
+         ;; WM6: Section 7 export func index out-of-range (`nfuncs + 5`, single-byte ULEB < 128)
+         (k6 (check-wasm-tamper-mutant root td lean lp ct "WM6_export_idx_oob" (set-byte-at bs (nth 4 e-ze) oob-fi) t))
+         ;; WM7..WM9: Section 6 global mutability bit flips (`$hp` valid-Wasm role tamper, `$sh_sp` written global tamper, invalid mut=2)
+         (g-start (cdr (rd-uleb bs (nth 1 s6) (nth 2 s6))))
+         (g0-mut-off (find-global-mut-off bs g-start (nth 2 s6) 0 0))
+         (g3-mut-off (find-global-mut-off bs g-start (nth 2 s6) 0 3))
+         (_chk-g (if (or (not (fx= (byte bs g0-mut-off) 1)) (not (fx= (byte bs g3-mut-off) 1)))
+                   (error "WM7: expected global 0 and global 3 mut bytes == 1")
+                   0))
+         (k7 (check-wasm-tamper-mutant root td lean lp ct "WM7_global0_mut_to_const" (set-byte-at bs g0-mut-off 0) nil))
+         (k8 (check-wasm-tamper-mutant root td lean lp ct "WM8_global3_written_mut_to_const" (set-byte-at bs g3-mut-off 0) t))
+         (k9 (check-wasm-tamper-mutant root td lean lp ct "WM9_global_mut_invalid_tag" (set-byte-at bs g0-mut-off 2) t))
+         ;; WM10 & WM11: Section 5 memory limits (`count(1B), flags(1B), min_pages(uleb), ...`)
+         (m-flg-off (cdr (rd-uleb bs (nth 1 s5) (nth 2 s5))))
+         (m-min-off (fx+ m-flg-off 1))
+         (k10 (check-wasm-tamper-mutant root td lean lp ct "WM10_mem_min_pages_bump" (set-byte-at bs m-min-off (fx+ (byte bs m-min-off) 1)) nil))
+         (k11 (check-wasm-tamper-mutant root td lean lp ct "WM11_mem_limits_invalid_flag" (set-byte-at bs m-flg-off 2) t)))
+    (fx+ k1 (fx+ k2 (fx+ k3 (fx+ k4 (fx+ k5 (fx+ k6 (fx+ k7 (fx+ k8 (fx+ k9 (fx+ k10 k11))))))))))))
+
+;; Run all 9 certifications for `oss_cross_target_lib.aln` and return list of certified artifact paths.
+(def- run-xt-cert-matrix ((root str) (td str) (lean str)) -> (list str) (!io !fs !exec !try)
+  (let* ((src "tests/tv/oss_cross_target_lib.aln")
+         (x64-o2 (certify-lib-build root td lean "xt_x64_o2" src (list "-O2") nil "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         (x64-o1 (certify-lib-build root td lean "xt_x64_o1" src (list "-O1") nil "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         (a64-o2 (certify-lib-build root td lean "xt_a64_o2" src (list "-O2" "--target" "aarch64-linux") nil "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         (w-o2 (certify-lib-build root td lean "xt_wasm_o2" src (list "-O2" "--target" "wasm32") nil "WASM32_LEAN_TCB" t))
+         (w-o1 (certify-lib-build root td lean "xt_wasm_o1" src (list "-O1" "--target" "wasm32") nil "WASM32_LEAN_TCB" t))
+         (w-noeh (certify-lib-build root td lean "xt_wasm_o2_noeh" src (list "-O2" "--target" "wasm32" "--wasm-no-eh") nil "WASM32_LEAN_TCB" t))
+         (w-cmp (certify-lib-build root td lean "xt_wasm_o2_compact" src (list "-O2" "--target" "wasm32" "--wasm-compact") nil "WASM32_LEAN_TCB" t))
+         (w-str (certify-lib-build root td lean "xt_wasm_o2_strip" src (list "-O2" "--target" "wasm32" "--wasm-strip") nil "WASM32_LEAN_TCB" t))
+         (w-all (certify-lib-build root td lean "xt_wasm_o2_all" src (list "-O2" "--target" "wasm32" "--wasm-no-eh" "--wasm-compact" "--wasm-strip") nil "WASM32_LEAN_TCB" t))
+         (_ind1 (verify-lean-cert-independent root lean (sh/path-join td "cert_xt_wasm_o2_all") "xt_wasm_o2_all")))
+    (list x64-o2 x64-o1 a64-o2 w-o2 w-o1 w-noeh w-cmp w-str w-all)))
+
+;; Run all 9 certifications for `oss_pure_leaf_lib.aln` and return list of certified artifact paths.
+(def- run-leaf-cert-matrix ((root str) (td str) (lean str)) -> (list str) (!io !fs !exec !try)
+  (let* ((src "tests/tv/oss_pure_leaf_lib.aln")
+         (fns4 (list "--verify-compile-fn" "oss_zigzag_encode" "--verify-compile-fn" "oss_zigzag_decode"
+                     "--verify-compile-fn" "oss_bitset_popmix" "--verify-compile-fn" "oss_bitset_clz_ctz"))
+         (x64-o2 (certify-lib-build root td lean "leaf_x64_o2" src (list "-O2") nil "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         (x64-o1 (certify-lib-build root td lean "leaf_x64_o1" src (list "-O1") nil "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         (a64-o2 (certify-lib-build root td lean "leaf_a64_o2" src (list "-O2" "--target" "aarch64-linux") nil "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         (w-o1 (certify-lib-build root td lean "leaf_wasm_o1" src (list "-O1" "--target" "wasm32") nil "WASM32_LEAN_TCB" t))
+         (w-o1c (certify-lib-build root td lean "leaf_wasm_o1_compact" src (list "-O1" "--target" "wasm32" "--wasm-compact") nil "WASM32_LEAN_TCB" t))
+         (w-o1s (certify-lib-build root td lean "leaf_wasm_o1_strip" src (list "-O1" "--target" "wasm32" "--wasm-strip") nil "WASM32_LEAN_TCB" t))
+         (w-o2 (certify-lib-build root td lean "leaf_wasm_o2" src (list "-O2" "--target" "wasm32") fns4 "WASM32_LEAN_TCB" t))
+         (w-noeh (certify-lib-build root td lean "leaf_wasm_o2_noeh" src (list "-O2" "--target" "wasm32" "--wasm-no-eh") fns4 "WASM32_LEAN_TCB" t))
+         (w-all (certify-lib-build root td lean "leaf_wasm_o2_all" src (list "-O2" "--target" "wasm32" "--wasm-no-eh" "--wasm-compact" "--wasm-strip") fns4 "WASM32_LEAN_TCB" t)))
+    (list x64-o2 x64-o1 a64-o2 w-o1 w-o1c w-o1s w-o2 w-noeh w-all)))
+
+;; Execute live x86-64 `cc` C-ABI vs live Wasm32 `node` BigInt parity across all certified outputs.
+(def- run-live-parity ((td str) (cc str) (node str) (xt (list str)) (lf (list str))) -> i64 (!io !fs !exec !try)
+  (cond
+    ((or (equal cc "") (equal node ""))
+     (progn
+       (print (cat "[SKIP] live x86-64 cc vs Wasm32 node parity skipped (cc="
+                   (if (equal cc "") "missing" "ok") ", node=" (if (equal node "") "missing" "ok") ")"))
+       0))
+    (t
+     (let* ((xt-ref (run-c-parity cc td "xt_x64_o2" (xt-c-harness-src) (nth 0 xt)))
+            (xt-o1 (run-c-parity cc td "xt_x64_o1" (xt-c-harness-src) (nth 1 xt)))
+            (_xe (if (equal xt-ref xt-o1) 0 (error "oss_cross_target_lib: x86-64 -O2 vs -O1 mismatch")))
+            (xt-js (sh/path-join td "xt_wasm_run.js"))
+            (_wx (write-file xt-js (xt-node-harness-src)))
+            (n1 (check-node-parity-list node xt-js xt-ref
+                  (list (list "xt_wasm_o2" (nth 3 xt) "0")
+                        (list "xt_wasm_o1" (nth 4 xt) "0")
+                        (list "xt_wasm_o2_noeh" (nth 5 xt) "1")
+                        (list "xt_wasm_o2_compact" (nth 6 xt) "0")
+                        (list "xt_wasm_o2_strip" (nth 7 xt) "0")
+                        (list "xt_wasm_o2_all" (nth 8 xt) "1")) 0))
+            (lf-ref (run-c-parity cc td "leaf_x64_o2" (leaf-c-harness-src) (nth 0 lf)))
+            (lf-o1 (run-c-parity cc td "leaf_x64_o1" (leaf-c-harness-src) (nth 1 lf)))
+            (_le (if (equal lf-ref lf-o1) 0 (error "oss_pure_leaf_lib: x86-64 -O2 vs -O1 mismatch")))
+            (lf-js (sh/path-join td "leaf_wasm_run.js"))
+            (_wl (write-file lf-js (leaf-node-harness-src)))
+            (n2 (check-node-parity-list node lf-js lf-ref
+                  (list (list "leaf_wasm_o1" (nth 3 lf) "0")
+                        (list "leaf_wasm_o1_compact" (nth 4 lf) "0")
+                        (list "leaf_wasm_o1_strip" (nth 5 lf) "0")
+                        (list "leaf_wasm_o2" (nth 6 lf) "0")
+                        (list "leaf_wasm_o2_noeh" (nth 7 lf) "0")
+                        (list "leaf_wasm_o2_all" (nth 8 lf) "0")) 0)))
+       (fx+ (fx* n1 102) (fx* n2 66))))))
+
+;; Run the full cross-target certification matrix, live cc-vs-node parity, and Wasm32 tamper suite.
+(def- run-suite ((root str) (td str) (lean str) (cc str) (node str)) -> i64 (!io !fs !exec !try)
+  (let* ((xt (run-xt-cert-matrix root td lean))
+         (lf (run-leaf-cert-matrix root td lean))
+         (par-vecs (run-live-parity td cc node xt lf))
+         (kills (run-wasm-tamper-suite root td lean
+                  (nth 7 xt) (sh/path-join td "cert_xt_wasm_o2_strip")
+                  (nth 8 xt) (sh/path-join td "cert_xt_wasm_o2_all")))
+         (tag (if (fx= par-vecs 0) "[PASSED-WITH-SKIPS]" "[PASS]")))
+    (print (cat tag " tv_cross_target_lib_test: 15/15 full-scope + 3/3 partial-scope (4/5 exports; excludes oss_classify_tier at Wasm32 -O2) "
+                "cross-target certifications (x86-64 + AArch64 + Wasm32), "
+                (str par-vecs) " live Node-vs-cc bit-for-bit runtime parity checks (168 vectors), "
+                "positive control + " (str kills) "/11 Wasm32 binary tamper mutants killed!"))
+    0))
+
+;; CLI entrypoint creating a unique temp dir and cleaning up unconditionally.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((root (detect-root))
+         (lean (must-find-lean))
+         (cc (find-optional-cc))
+         (node (find-optional-node))
+         (rt (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_tv_xt_lib_test_XXXXXX") ""))
+         (td (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (equal td ""))
+      (progn (print-err "ERROR: failed to create temp directory") 1)
+      (let ((res (xa-try (lambda () (run-suite root td lean cc node)))))
+        (sh/rm-rf td)
+        (if (eq (at res 0) 'ok)
+          (at res 1)
+          (progn (print-err (cat "ERROR: " (str (at res 1)))) 1))))))
