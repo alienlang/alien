@@ -16,49 +16,42 @@
   (let ((mg i64 (bit-and gen 2147483647)))
     (return (bit-or (shl (if (= mg 0) 1 mg) 32) (+ idx 1)))))
 
-;; Unpack opaque jlong handle h against [1..limit] into out[0]=idx, out[1]=gen; returns 1 on valid else 0.
-(def adm_jni_s_unpack_handle ((h i64) (limit i64) (out (ptr u32 mut))) -> i64
-  (if (or (<= h 0) (<= limit 0) (> limit 4294967295) (ptr-null? out)) (return 0))
-  (let ((idx1 i64 (bit-and h 4294967295)) (gen i64 (bit-and (shr h 32) 4294967295)))
-    (if (or (= idx1 0) (= gen 0) (!= (bit-and gen 2147483648) 0) (> idx1 limit)) (return 0))
-    (ptr-put-u32! out 0 (- idx1 1)) (ptr-put-u32! out 1 gen) (return 1)))
-
 ;; Strict RFC 3629 UTF-8 validator rejecting NUL, Modified UTF-8 overlong 0xC0 0x80, surrogates, and > U+10FFFF:
-;; each lead byte fixes its continuation count and the [lo, hi] range of its first continuation byte. A NULL base
-;; (any length) or a negative length returns 0; an empty non-NULL string ("", 0) is valid and returns 1.
+;; a one-pass DFA where each lead byte fixes its continuation count and the [lo, hi] range of its first continuation
+;; byte, and a string ending mid-sequence is invalid. A NULL base (any length) or a negative length returns 0; an
+;; empty non-NULL string ("", 0) is valid and returns 1.
 (def adm_jni_s_valid_utf8_no_nul ((s (slice u8))) -> i64
-  (let ((n i64 (len s)) (i i64 0))
+  (let ((n i64 (len s)) (i i64 0) (need i64 0) (lo i64 128) (hi i64 191))
     (if (or (slice-null? s) (< n 0)) (return 0))
     (while (< i n)
-      (let ((b0 i64 (at s i)) (need i64 0) (lo i64 128) (hi i64 191) (j i64 1))
+      (let ((c i64 (at s i)))
         (cond
-          ((= b0 0) (return 0))
-          ((< b0 128) (set! need 0))
-          ((< b0 194) (return 0))
-          ((< b0 224) (set! need 1))
-          ((< b0 240)
+          ((> need 0)
+           (if (or (< c lo) (> c hi)) (return 0))
+           (set! lo 128)
+           (set! hi 191)
+           (set! need (- need 1)))
+          ((= c 0) (return 0))
+          ((< c 128) (set! need 0))
+          ((< c 194) (return 0))
+          ((< c 224) (set! need 1))
+          ((< c 240)
            (set! need 2)
-           (if (= b0 224) (set! lo 160))
-           (if (= b0 237) (set! hi 159)))
-          ((< b0 245)
+           (if (= c 224) (set! lo 160))
+           (if (= c 237) (set! hi 159)))
+          ((< c 245)
            (set! need 3)
-           (if (= b0 240) (set! lo 144))
-           (if (= b0 244) (set! hi 143)))
-          (t (return 0)))
-        (if (<= (- n i) need) (return 0))
-        (while (<= j need)
-          (let ((c i64 (at s (+ i j))))
-            (if (or (< c lo) (> c hi)) (return 0))
-            (set! lo 128)
-            (set! hi 191)
-            (set! j (+ j 1))))
-        (set! i (+ i (+ need 1)))))
-    (return 1)))
+           (if (= c 240) (set! lo 144))
+           (if (= c 244) (set! hi 143)))
+          (t (return 0))))
+      (set! i (+ i 1)))
+    (return (if (= need 0) 1 0))))
 
-;; Validate bridge store_id (allow_tag=0) or query_tag (allow_tag!=0: permits '.' and ':', rejects ".."), 1..64 B.
+;; Validate bridge store_id (allow_tag=0) or query_tag (allow_tag!=0: permits '.' and ':', rejects ".."), 1..64 B;
+;; a NULL base (any length) returns 0.
 (def adm_jni_s_valid_bridge_ident ((s (slice u8)) (allow_tag i64)) -> i64
   (let ((n i64 (len s)) (i i64 0) (prev i64 0))
-    (if (or (<= n 0) (> n 64)) (return 0))
+    (if (or (slice-null? s) (<= n 0) (> n 64)) (return 0))
     (while (< i n)
       (let ((c i64 (at s i)))
         (if (and (!= allow_tag 0) (= c 46) (= prev 46)) (return 0))
@@ -67,6 +60,13 @@
           (return 0))
         (set! prev c) (set! i (+ i 1))))
     (return 1)))
+
+;; copy_jstring_utf8 verdict for mode -1 (a non-empty strict RFC 3629 UTF-8 name without NUL) or 0/1 (a bridge
+;; store_id/query_tag, whose ASCII ident rules imply UTF-8): 1 valid, 0 invalid, -1 for a NULL base or bad mode.
+(def adm_jni_s_valid_jstr ((s (slice u8)) (mode i64)) -> i64
+  (if (or (slice-null? s) (< mode -1) (> mode 1)) (return -1))
+  (if (>= mode 0) (return (call-leaf adm_jni_s_valid_bridge_ident s mode)))
+  (return (if (and (> (len s) 0) (!= (call-leaf adm_jni_s_valid_utf8_no_nul s) 0)) 1 0)))
 
 ;; AdmJniDurLossState (24B: from@0, to@8, rec@16): mode 0=record unsigned [a,b], 1=poll&clear into out[0..1];
 ;; a NULL or short `st` returns -1.
@@ -194,13 +194,23 @@
 
 ;; adm_jni.c slot-table entry over tables `st` (16 shell slots of 24B, then 64 DB slots of 48B; 3,456B): op 0..7 =
 ;; adm_jni_s_shell_op, 8..15 = adm_jni_s_db_op (op - 8), 16..19 = adm_jni_s_pin, 20.. = adm_jni_s_dur_loss_op mode
-;; op - 20 on `dur` (20 record [a0, a1], 21 poll into io[0..1]); a NULL or short `st` gives 0 for ops 0, 1, 12, and
-;; 14 (handles and pointers) and -1 otherwise, and every unknown op fails closed in its callee.
+;; op - 20 on `dur` (20 record [a0, a1], 21 poll into io[0..1]), except that op 12 publishes a DB (db op 4) and on
+;; success moves the pin of shell a1 = (gen << 32) | idx into its open-DB count (shell op 5). That op 12 move
+;; requires the caller to hold g_adm_jni_mu and a matching live shell pin; a stale pack publishes without moving a
+;; pin, matching pre-13G behavior. A NULL or short `st` gives 0 for ops 0, 1, 12, and 14 (handles and pointers) and
+;; -1 otherwise; unknown ops fail closed in their callee.
 (def adm_jni_s_slot_op ((st (slice u8 mut)) (dur (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (io (ptr i64 mut)))
   -> i64
   (if (or (slice-null? st) (< (len st) 3456)) (return (if (or (= op 0) (= op 1) (= op 12) (= op 14)) 0 -1)))
   (if (>= op 20) (return (call-leaf adm_jni_s_dur_loss_op dur (- op 20) a0 a1 io)))
   (if (>= op 16) (return (call-leaf adm_jni_s_pin st op a0 a1 io)))
+  (if (= op 12)
+    (let ((dbs (slice u8 mut) (slice-sub st 384 3072)))
+      (let ((h i64 (call-leaf adm_jni_s_db_op dbs 4 a0 a1 io)))
+        (if (!= h 0)
+          (let ((shells (slice u8 mut) (slice-sub st 0 384)))
+            (call-leaf adm_jni_s_shell_op shells 5 (bit-and a1 4294967295) (bit-and (shr a1 32) 4294967295) io)))
+        (return h))))
   (if (>= op 8)
     (let ((dbs (slice u8 mut) (slice-sub st 384 3072)))
       (return (call-leaf adm_jni_s_db_op dbs (- op 8) a0 a1 io))))
