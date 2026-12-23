@@ -160,28 +160,19 @@ final class AndroidViewModalPresenter {
             return transition;
         }
         PresentationEntry[] prev = activePresentations;
-        int oldLen = prev.length;
-        int newLen = entries.length;
-        if (newLen != oldLen + 1 && oldLen != newLen + 1) {
+        if (entries.length != prev.length + 1 && prev.length != entries.length + 1) {
             return transition;
         }
-        long targetId = (newLen == oldLen + 1)
-            ? entries[oldLen].rootNodeId
-            : prev[oldLen - 1].rootNodeId;
-        NodeRecord rec = host.nodes().get(targetId);
-        int hasTrans = (rec != null && rec.hasFlag(TextMeasureCache.NF_HAS_NAV_TRANS)) ? 1 : 0;
         long[] out = new long[2];
         int kind = TextMeasureCache.modalDiff(
-            packEntries(prev), oldLen, packEntries(entries), newLen, hasTrans, host.activeRootId(), out);
-        if (kind == 1) {
-            return new AlienNavTransition.TransitionPlan(
-                AlienNavTransition.Kind.PUSH, AlienNavTransition.STYLE_SLIDE, out[0], out[1]);
+            packEntries(prev), prev.length, packEntries(entries), entries.length, 0, host.activeRootId(), out);
+        /* The pushed (out[1]) or popped (out[0]) screen root opts out with its own nav transition prop. */
+        NodeRecord rec = (kind != 0) ? host.nodes().get(kind == 1 ? out[1] : out[0]) : null;
+        if (kind == 0 || (rec != null && rec.hasFlag(TextMeasureCache.NF_HAS_NAV_TRANS))) {
+            return transition;
         }
-        if (kind == 2) {
-            return new AlienNavTransition.TransitionPlan(
-                AlienNavTransition.Kind.POP, AlienNavTransition.STYLE_SLIDE, out[0], out[1]);
-        }
-        return transition;
+        return new AlienNavTransition.TransitionPlan(kind == 1 ? AlienNavTransition.Kind.PUSH
+            : AlienNavTransition.Kind.POP, AlienNavTransition.STYLE_SLIDE, out[0], out[1]);
     }
 
     void presentStackWithTransition(PresentationEntry[] entries,
@@ -268,7 +259,7 @@ final class AndroidViewModalPresenter {
             });
             NodeRecord screenRec = nodes.get(entry.rootNodeId);
             if (entry.presKind == AmProtocol.PRES_SHEET && screenRec != null) {
-                /* Pure-View bottom-sheet Dialog (zero Material dep, ALIEN-UI-DESIGN §2.2.G):
+                /* Pure-View bottom-sheet Dialog (zero Material dep, ALIEN-UI-DESIGN s2.2.G):
                  * wraps sheet root in ScrollView for 100% reachability at medium & large detents
                  * and intercepts Back/scrim without pre-dismissing. */
                 final View screenRoot = screenRec.view;

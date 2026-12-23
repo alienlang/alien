@@ -69,17 +69,9 @@ final class AndroidViewChromeStyle {
 
     private static void tintM3View(View c, int color, ColorStateList tintList,
                                    IdentityHashMap<View, NodeRecord> viewIndex) {
-        if (c instanceof PooledTextView) {
-            ((PooledTextView) c).applyColor(color);
-        } else if (c instanceof PooledButton) {
-            ((PooledButton) c).applyColor(color);
-        } else if (c instanceof TextView) {
-            TextView tv = (TextView) c;
-            ColorStateList cur = tv.getTextColors();
-            /* Replace stateful ColorStateLists too so enabled/pressed states cannot override the M3 tint. */
-            if (cur == null || cur.isStateful() || cur.getDefaultColor() != color) {
-                tv.setTextColor(color);
-            }
+        if (c instanceof TextView) {
+            /* Stateful ColorStateLists are replaced too so enabled/pressed states cannot override the M3 tint. */
+            AndroidViewTypes.applyTypo(c, 12, color, 0f);
         } else if (c instanceof ImageView) {
             NodeRecord childRec = findRecordByView(viewIndex, c);
             if (childRec == null || childRec.isIcon) {
@@ -159,15 +151,11 @@ final class AndroidViewChromeStyle {
                     }
                 }
             }
-        } else if (c instanceof PooledTextView) {
-            ((PooledTextView) c).applyColor(
-                (childRec != null && childRec.hasFgColor) ? childRec.fgColorArgb : Color.BLACK);
-        } else if (c instanceof PooledButton) {
-            if (childRec != null && childRec.hasFgColor) {
-                ((PooledButton) c).applyColor(childRec.fgColorArgb);
-            } else {
-                ((PooledButton) c).resetDefaultColor();
-            }
+        } else if (c instanceof PooledButton && (childRec == null || !childRec.hasFgColor)) {
+            ((PooledButton) c).resetDefaultColor();
+        } else if (c instanceof PooledTextView || c instanceof PooledButton) {
+            AndroidViewTypes.applyTypo(c, 12,
+                (childRec != null && childRec.hasFgColor) ? childRec.fgColorArgb : Color.BLACK, 0f);
         } else if (c instanceof TextView) {
             ((TextView) c).setTextColor(
                 (childRec != null && childRec.hasFgColor) ? childRec.fgColorArgb : Color.BLACK);

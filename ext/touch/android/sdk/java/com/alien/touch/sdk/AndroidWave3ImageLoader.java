@@ -235,10 +235,13 @@ final class AndroidWave3ImageLoader {
         list.add(req);
     }
 
-    private static long estimatePixelBytes(AlienImageLruCache.Key key) {
-        return AlienImageLruCache.rgba8Bytes(key.targetLongSide, key.targetLongSide);
+    /** RGBA8 bytes of the square decode target, or 0 outside the decoded pixel budget (Typed Alien-S). */
+    private static long admitPixelBytes(AlienImageLruCache.Key key) {
+        return TextMeasureCache.imgAssetOp(null, 6, key.targetLongSide, key.targetLongSide,
+            (int) AlienImageLruCache.MAX_DECODED_PIXEL_BUDGET_BYTES, null);
     }
 
+    /** Encoded reservation: exactly MAX_ENCODED_PER_REQUEST for HTTPS, 0 for bundled assets. */
     private static int estimateEncodedBytes(AlienImageLruCache.Key key) {
         return key.canonicalSource.startsWith(AlienImageUriValidator.HTTPS_SCHEME)
             ? AlienImageLruCache.MAX_ENCODED_PER_REQUEST : 0;
@@ -249,16 +252,11 @@ final class AndroidWave3ImageLoader {
                               final long nodeId, final long requestGen,
                               final AlienImageLruCache.Key key,
                               final PublishCallback callback) {
-        if (shutDown || key == null || key.targetLongSide <= 0
-                || !isSourceAllowed(key.canonicalSource)) {
+        final long estPixelBytes = (shutDown || key == null) ? 0L : admitPixelBytes(key);
+        if (estPixelBytes <= 0L || !isSourceAllowed(key.canonicalSource)) {
             return false;
         }
-        final long estPixelBytes = estimatePixelBytes(key);
         final int estEncoded = estimateEncodedBytes(key);
-        if (estPixelBytes <= 0L || estPixelBytes > AlienImageLruCache.MAX_DECODED_PIXEL_BUDGET_BYTES
-                || estEncoded < 0 || estEncoded > AlienImageLruCache.MAX_ENCODED_PER_REQUEST) {
-            return false;
-        }
         final PendingRequest req = new PendingRequest(
             codeEpoch, viewEpoch, nodeId, requestGen, key, callback);
         List<AlienImageLruCache.Key> admitted;
@@ -309,11 +307,8 @@ final class AndroidWave3ImageLoader {
                 return null;
             }
             List<PendingRequest> pending = waiters.get(next);
-            long estPx = estimatePixelBytes(next);
-            int estEnc = estimateEncodedBytes(next);
-            if (pending == null || pending.isEmpty() || !isSourceAllowed(next.canonicalSource)
-                    || estPx <= 0L || estPx > AlienImageLruCache.MAX_DECODED_PIXEL_BUDGET_BYTES
-                    || estEnc < 0 || estEnc > AlienImageLruCache.MAX_ENCODED_PER_REQUEST) {
+            long estPx = admitPixelBytes(next);
+            if (pending == null || pending.isEmpty() || !isSourceAllowed(next.canonicalSource) || estPx <= 0L) {
                 cache.dequeueWaiting();
                 waiters.remove(next);
                 continue;
@@ -323,7 +318,7 @@ final class AndroidWave3ImageLoader {
                 continue;
             }
             long reqGen = pending.get(0).requestGen;
-            if (!cache.reserveInFlight(next, estPx, estEnc, reqGen)) {
+            if (!cache.reserveInFlight(next, estPx, estimateEncodedBytes(next), reqGen)) {
                 return null;
             }
             cache.dequeueWaiting();
