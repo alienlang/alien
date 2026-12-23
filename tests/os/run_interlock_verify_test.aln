@@ -4,13 +4,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Word-character predicate for lexical token boundary scanning.
-(def- word-byte-p ((b i64)) -> bool
-  (or (and (fx>= b 48) (fx<= b 57))
-      (and (fx>= b 65) (fx<= b 90))
-      (and (fx>= b 97) (fx<= b 122))
-      (fx= b 95)))
+(import os_test_util :only (ident-byte-p))
 
 ;; True iff exact whole-word token `tok` occurs in `src` starting at or after `pos`.
 (def- has-word-loop ((src str) (tok str) (pos i64) (sn i64) (tn i64)) -> bool
@@ -18,8 +12,8 @@
     (if (fx< hit 0)
       nil
       (let* ((end (fx+ hit tn))
-             (lo-ok (or (fx= hit 0) (not (word-byte-p (byte src (fx- hit 1))))))
-             (hi-ok (or (fx>= end sn) (not (word-byte-p (byte src end))))))
+             (lo-ok (or (fx= hit 0) (not (ident-byte-p (byte src (fx- hit 1))))))
+             (hi-ok (or (fx>= end sn) (not (ident-byte-p (byte src end))))))
         (if (and lo-ok hi-ok) t (has-word-loop src tok (fx+ hit 1) sn tn))))))
 
 (def- has-bad-token ((src str) (toks (list str))) -> bool

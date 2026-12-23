@@ -17,15 +17,9 @@
 (import sh :as sh)
 (import testkit :as tk)
 (import air_fixture_text :only (func-text))
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
+(import compiler_test_util :only (join-path))
+(import compiler_test_io :only (env-or report))
+(import compiler_test_check :only (check-call))
 
 ;; First `n` elements of a list.
 (def- take-n ((xs list) (n i64) (acc list)) -> list
@@ -70,18 +64,6 @@
 ;; Expected output lines of the corpus (computed independently).
 (def- expected-lines () -> (list str)
   (list "13999993000000" "4715550000" "0" "6428450000" "20833333325000" "5400000" "3000000.0" "1000120000000"))
-
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Runs a compiler `--call` self-test and checks that its printed result starts with `(t `.
-(def- check-call ((comp str) (fn-name str)) -> i64 (!io !exec)
-  (let* ((r (sh/exec-cmd (list comp "--call" fn-name) ""))
-         (out (s/rstrip-nl (at r 1))))
-    (report (and (fx= (at r 0) 0) (s/starts-with out "(t ")) fn-name (s/trunc out 400 "..."))))
 
 ;; Extracts the text of block `name` inside function text `ft`, or "".
 (def- blk-text ((ft str) (name str)) -> str

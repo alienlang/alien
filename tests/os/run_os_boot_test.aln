@@ -12,6 +12,9 @@
 (import sjson :as j)
 (import str :as s)
 (import testkit :as tk)
+(import os_test_util :only (has-mod-p))
+(import os_test_io :only (write-fakes))
+(import os_test_text :only (map-off))
 
 ;; ===========================================================================
 ;; Pure Binary, ELF/PVH, Multiboot2, and Readelf Validators
@@ -743,20 +746,13 @@
       ((r/Err e) (r/Err e))
       ((r/Ok _) (validate-req-arms-loop res (cdr names) want-runs)))))
 
-;; True when string x appears in xs.
-(def- str-in-list-p ((x str) (xs (list str))) -> bool
-  (cond
-    ((null xs) nil)
-    ((equal x (car xs)) t)
-    (t (str-in-list-p x (cdr xs)))))
-
 ;; Validate every optional arm key in results; returns (Ok all-optional-ok) or Err.
 (def- validate-opt-arms-loop ((res (map str any)) (keys (list str)) (reqs (list str)) (runs int) (all-ok bool))
   -> (r/Result bool str)
   (if (null keys)
     (r/Ok all-ok)
     (let ((k (car keys)))
-      (if (str-in-list-p k reqs)
+      (if (has-mod-p k reqs)
         (validate-opt-arms-loop res (cdr keys) reqs runs all-ok)
         (match (validate-bench-arm res k runs t)
           ((r/Err e) (r/Err e))
@@ -999,28 +995,8 @@
           (print "[PASS] independent alien-ir-verify (kernel 33/33 + user 3/3 --strict-unpriv x64 & A64; D4a boot-isa 7/7 dual gate)"))
         ok))))
 
-;; Decimal offset of sym in a `name offset` leaf map text, or "" when absent.
-(def- map-off ((m str) (sym str)) -> str
-  (map-off-loop (s/split-lines m) sym))
-
-;; Tail-recursive scan of map lines for an exact first-token match.
-(def- map-off-loop ((lines (list str)) (sym str)) -> str
-  (if (null lines) ""
-    (let ((parts (s/split-ws (car lines))))
-      (if (and (fx= (length parts) 2) (equal (car parts) sym)) (cadr parts) (map-off-loop (cdr lines) sym)))))
-
-;; Writes one executable /bin/sh fake verifier per body.
-(def- write-fake-verifiers ((dir str) (bodies (list str)) (idx i64)) -> (list str) (!fs-ro !fs !exec)
-  (if (null bodies) nil
-    (let ((p (cat dir "/fake-verify-" (str idx))))
-      (write-file p (cat "#!/bin/sh\n" (car bodies) "\n"))
-      (sh/chmod "755" p)
-      (cons p (write-fake-verifiers dir (cdr bodies) (fx+ idx 1))))))
-
-;; Fake verifiers: index 0 is an exact-format control (accepts 33/33 kernel, 3/3 user, 7/7 non-strict ISA,
-;; rejects strict ISA with the privileged-op diagnostic); 1..8 defeat non-anchored PASS checks; 9 accepts
-;; strict ISA; 10 crashes generically on strict ISA without the privileged-op diagnostic; 11 reports wrong
-;; mir_fns=6 on the non-strict ISA check.
+;; Fake verifiers: 0 is the exact-format control (33/33, 3/3, 7/7, strict ISA rejected); 1..8 defeat non-anchored PASS
+;; checks, 9 accepts strict ISA, 10 crashes on it without the privileged-op diagnostic, 11 reports wrong mir_fns=6.
 (def- fake-verifiers ((dir str)) -> (list str) (!fs-ro !fs !exec)
   (let* ((ln "IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=%s mir_insts=7")
          (fail-isa "IR-VERIFY FAIL (1 ms): %s: [x64-alien-s MIR] xfn_boot_in8@3: forbidden privileged ISA op under --strict-unpriv: 227")
@@ -1050,7 +1026,7 @@
                              "else exit 1; fi"))
          (hdr "case \"$3\" in *kernel-leaves*) n=33;; *) n=3;; esac\n")
          (arg " \"$3\" \"$n\""))
-    (write-fake-verifiers dir
+    (write-fakes dir
       (list ctl
             (cat hdr "printf '" ln "\\n'" arg " >&2")
             (cat hdr "printf ' " ln "\\n'" arg)
@@ -2343,7 +2319,7 @@
     (if (not (fx= (at r 0) 0))
       nil
       (let ((flags (status-field (s/split-lines (at r 1)) "flags")))
-        (if (null flags) nil (str-in-list-p want (s/split-ws flags)))))))
+        (if (null flags) nil (has-mod-p want (s/split-ws flags)))))))
 
 ;; Build a 7-byte 32-bit flat-mode port probe: mov $port, %dx; <op>; cli; hlt.
 (def- port-probe-code ((port i64) (op i64)) -> str
@@ -2869,12 +2845,12 @@
              (_ (write-file as-s (bytes-concat (cons base-s (cons "\n" aliases)))))
              (_ (write-file psrc (cat (boot-extra-probe-src-a) (boot-extra-probe-src-b)
                                       (boot-extra-probe-src-d) (boot-extra-probe-src-c))))
-             (rc0 (sh/exec-timeout 30 nil (list "as" "--64" "-I" work "-o" as-o as-s) ""))
+             (rc0 (sh/exec-timeout 30 nil (list (sh/which "as") "--64" "-I" work "-o" as-o as-s) ""))
              (rc1 (if (fx= (at rc0 0) 0)
                     (sh/exec-timeout 60 nil (list "./build/alien" "--file" psrc "-O2" "--out-obj" pobj) "")
                     rc0))
              (rc2 (if (fx= (at rc1 0) 0)
-                    (sh/exec-timeout 30 nil (list "cc" pobj as-o "-lpthread" "-lm" "-o" pbin) "")
+                    (sh/exec-timeout 30 nil (list (sh/which "cc") pobj as-o "-lpthread" "-lm" "-o" pbin) "")
                     rc1))
              (rc3 (if (fx= (at rc2 0) 0) (sh/exec-timeout 15 nil (list pbin) "") rc2)))
         (sh/exec-timeout 10 nil (list "rm" "-f" "--" as-s as-o psrc pobj pbin) "")

@@ -37,6 +37,7 @@
 (import os.net_host_state :as hstmod)
 (import os.net_host_http :as hhttp)
 (import os.net_host_loop :as hloop)
+(import net_test_util :only (has-acr-live-flag-p))
 
 ;; True iff header list contains a header matching want-name (case-insensitive).
 (def- has-hdr-p ((hs (list (pair str str))) (want-lower str)) -> bool
@@ -955,13 +956,6 @@
              (if ok
                (progn (print "[PASS] os_net_proto: live --acr TLS 1.3 redirect, >256 KiB TX/RX, TCP stream & DoH passed") t)
                nil))))))))
-
-;; True iff --acr-live appears in argv.
-(def- has-acr-live-flag-p ((args (list str))) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) "--acr-live") t)
-    (t (has-acr-live-flag-p (cdr args)))))
 
 ;; Consolidated anet-3 protocol & host-loop test runner entry point (Section 13.1 item 4).
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try !actors)

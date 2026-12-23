@@ -1,0 +1,203 @@
+;;; Shared pure text and Lean-audit helpers for AlienOS suites that already import lib/str (typed, no capabilities).
+(module os_test_text
+  (export all-theorems-printed-p audit-codes audit-dig-of bind-hex count-sub error-in-span-p exact-lean-4360-p
+          fenced first-bad-import infra-failure-p last-seg lines-with map-off no-escape-tokens-p once-p
+          only-std-axioms-p q theorem-line-span unhex unhex-all zbytes)
+  (import str :as s)
+  (import os_test_util :only (ident-byte-p keep-lines parse-leading-nat))
+
+  ;; Distinct sorted ERR_WOS_* codes from auditor stdout.
+  (def audit-codes ((out str)) -> (list str)
+    (s/uniq-sorted (s/sort-strings (audit-codes-loop (s/split-lines out) nil))))
+
+  ;; Collect sorted distinct ERR_WOS_* codes printed in auditor stdout.
+  (def- audit-codes-loop ((ls (list str)) (acc (list str))) -> (list str)
+    (if (null ls) acc
+      (let ((l (car ls)))
+        (if (s/starts-with l "[FAIL] ERR_WOS_")
+          (audit-codes-loop (cdr ls) (cons (car (s/split-ws (sub l 7 (len l)))) acc))
+          (audit-codes-loop (cdr ls) acc)))))
+
+  ;; The 64-hex digest printed after key= in auditor stdout, or "" when absent or truncated.
+  (def audit-dig-of ((out str) (key str)) -> str
+    (let* ((pat (cat key "=")) (i (s/index-of out pat)) (off (fx+ i (len pat))))
+      (if (or (fx< i 0) (fx< (len out) (fx+ off 64))) "" (sub out off (fx+ off 64)))))
+
+  ;; True iff every comma-separated axiom token inside a `#print axioms` bracket list is standard Lean.
+  (def- axiom-tokens-ok-p ((toks (list str))) -> bool
+    (if (null toks)
+      t
+      (let ((tk (s/trim (car toks))))
+        (and (or (equal tk "") (equal tk "propext") (equal tk "Classical.choice") (equal tk "Quot.sound"))
+             (axiom-tokens-ok-p (cdr toks))))))
+
+  ;; Compute deterministic 64-lowercase-hex SHA-256 over a tagged live transcript segment.
+  (def bind-hex ((tag str) (blob str)) -> str
+    (s/bytes-to-hex (sha256 (cat tag ":" blob))))
+
+  ;; The number of non-overlapping occurrences of needle in hay in one linear scan; 0 for an empty needle.
+  (def count-sub ((hay str) (needle str)) -> i64
+    (if (fx= (len needle) 0) 0 (count-sub-from hay needle 0 0)))
+
+  ;; Tail-recursive scan for count-sub resuming after each match at pos.
+  (def- count-sub-from ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find hay needle pos)))
+      (if (fx< i 0) acc (count-sub-from hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+  ;; True iff lean --version declares exact Lean 4.36.0.
+  (def exact-lean-4360-p ((out str)) -> bool
+    (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ") (s/contains out "version 4.36.0\n")
+        (s/ends-with (s/trim out) "version 4.36.0")))
+
+  ;; The fenced hex blocks of text in order (each block's lines concatenated, `cur` seeding the open block).
+  (def fenced ((ls (list str)) (in bool) (cur str) (acc (list str))) -> (list str)
+    (fenced-loop ls in (list cur) acc))
+
+  ;; Linear-time body of fenced: the open block's trimmed lines accumulate in reverse and are joined once at its fence.
+  (def- fenced-loop ((ls (list str)) (in bool) (cur (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ls) (reverse acc))
+      ((s/starts-with (s/trim (car ls)) "```")
+       (if in (fenced-loop (cdr ls) nil (list "") (cons (bytes-concat (reverse cur)) acc)) (fenced-loop (cdr ls) t (list "") acc)))
+      (in (fenced-loop (cdr ls) t (cons (s/trim (car ls)) cur) acc))
+      (t (fenced-loop (cdr ls) nil cur acc))))
+
+  ;; Return the first disallowed `import <mod>` found in Lean file text, or "" if all allowed.
+  (def first-bad-import ((lines (list str)) (allowed (list str))) -> str
+    (if (null lines)
+      ""
+      (let ((l (s/trim (car lines))))
+        (if (s/starts-with l "import ")
+          (let* ((rest (s/trim (sub l 7 (len l))))
+                 (sp (s/index-of rest " "))
+                 (mod (if (fx< sp 0) rest (sub rest 0 sp))))
+            (if (null (member mod allowed)) mod (first-bad-import (cdr lines) allowed)))
+          (first-bad-import (cdr lines) allowed)))))
+
+  ;; True iff line l contains whole identifier token tok starting at or after index i (scans by offset).
+  (def- has-ident-at ((l str) (tok str) (i i64)) -> bool
+    (let* ((nl (len l)) (nt (len tok)))
+      (if (fx> (fx+ i nt) nl)
+        nil
+        (let ((pos (string-find l tok i)))
+          (if (fx< pos 0)
+            nil
+            (let* ((end (fx+ pos nt))
+                   (pre-ok (or (fx= pos 0) (not (ident-byte-p (byte l (fx- pos 1))))))
+                   (post-ok (or (fx>= end nl) (not (ident-byte-p (byte l end))))))
+              (if (and pre-ok post-ok) t (has-ident-at l tok (fx+ pos 1)))))))))
+
+  ;; True iff Lean output reports an infrastructure failure rather than a real proof rejection.
+  (def infra-failure-p ((out str)) -> bool
+    (or (s/contains out "unknown module prefix") (s/contains out "object file")
+        (s/contains out "No such file") (s/contains out "does not exist")
+        (s/contains out "unknown package")))
+
+  ;; The last /-separated segment of a path.
+  (def last-seg ((p str)) -> str
+    (car (reverse (s/split-char p 47))))
+
+  ;; Every output line containing `needle`.
+  (def lines-with ((out str) (needle str)) -> (list str)
+    (keep-lines (s/split-lines out) needle))
+
+  ;; Decimal offset recorded for sym in a leaf map text, or "" when absent.
+  (def map-off ((m str) (sym str)) -> str
+    (map-off-loop (s/split-lines m) sym))
+
+  ;; Tail-recursive scan of `name offset` lines for an exact first-token match.
+  (def- map-off-loop ((lines (list str)) (sym str)) -> str
+    (if (null lines) ""
+      (let ((parts (s/split-ws (car lines))))
+        (if (and (fx= (length parts) 2) (equal (car parts) sym)) (cadr parts) (map-off-loop (cdr lines) sym)))))
+
+  ;; True iff Lean source lines contain no proof-escape tokens outside line/block comments.
+  (def no-escape-tokens-p ((lines (list str)) (in-blk bool)) -> bool
+    (if (null lines)
+      t
+      (let ((l (s/trim (car lines))))
+        (cond
+          (in-blk (no-escape-tokens-p (cdr lines) (not (s/contains l "-/"))))
+          ((s/starts-with l "/-") (no-escape-tokens-p (cdr lines) (not (s/contains l "-/"))))
+          ((s/starts-with l "--") (no-escape-tokens-p (cdr lines) nil))
+          ((or (has-ident-at l "sorry" 0) (has-ident-at l "admit" 0)
+               (has-ident-at l "axiom" 0) (has-ident-at l "native_decide" 0))
+           nil)
+          (t (no-escape-tokens-p (cdr lines) nil))))))
+
+  ;; True when needle occurs exactly once in hay.
+  (def once-p ((hay str) (needle str)) -> bool
+    (let ((i (s/index-of hay needle)))
+      (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
+
+  ;; True iff every `[...]` axiom block in Lean's `#print axioms` output uses only standard Lean axioms.
+  (def only-std-axioms-p ((txt str)) -> bool
+    (std-axioms-from-p txt 0))
+
+  ;; Offset-based body of only-std-axioms-p: checks each `[...]` block from pos without copying the suffix.
+  (def- std-axioms-from-p ((txt str) (pos i64)) -> bool
+    (let ((i (string-find txt "[" pos)))
+      (if (fx< i 0)
+        t
+        (let ((j (string-find txt "]" (fx+ i 1))))
+          (cond
+            ((fx< j 0) nil)
+            ((axiom-tokens-ok-p (s/split-str (sub txt (fx+ i 1) j) ","))
+             (std-axioms-from-p txt (fx+ j 1)))
+            (t nil))))))
+
+  ;; A POSIX shell single-quoted word.
+  (def q ((x str)) -> str
+    (cat "'" (s/replace-all x "'" "'\\''") "'"))
+
+  ;; Raw bytes of a hex string ("" when malformed).
+  (def unhex ((h str)) -> str
+    (let ((b (s/hex-to-bytes h)))
+      (if (null b) "" b)))
+
+  ;; Raw bytes of each hex block.
+  (def unhex-all ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (unhex-all (cdr xs) (cons (unhex (car xs)) acc))))
+
+  ;; Fixed-length zero string.
+  (def zbytes ((n i64)) -> str (s/repeat (bytes-byte 0) n))
+
+  ;; True iff every required theorem of Lean namespace `ns` appears in `#print axioms` output.
+  (def all-theorems-printed-p ((out str) (ns str) (names (list str))) -> bool
+    (if (null names)
+      t
+      (let ((hdr1 (cat "'" ns "." (car names) "' depends on axioms:"))
+            (hdr2 (cat "'" ns "." (car names) "' does not depend on any axioms")))
+        (and (or (s/contains out hdr1) (s/contains out hdr2))
+             (all-theorems-printed-p out ns (cdr names))))))
+
+  ;; True iff a Lean `: error` line of `saf-file` reports a line number inside [lo, hi).
+  (def error-in-span-p ((lines (list str)) (saf-file str) (lo i64) (hi i64)) -> bool
+    (if (null lines)
+      nil
+      (let* ((l (car lines))
+             (needle (cat saf-file ":"))
+             (idx (s/index-of l needle))
+             (hit (if (and (fx>= idx 0) (s/contains l ": error"))
+                    (let* ((after (sub l (fx+ idx (len needle)) (len l)))
+                           (err-ln (parse-leading-nat after 0 0)))
+                      (and (fx>= err-ln lo) (fx< err-ln hi)))
+                    nil)))
+        (if hit t (error-in-span-p (cdr lines) saf-file lo hi)))))
+
+  ;; The [start, end) line span of theorem `thm-name` in Lean namespace `ns` (start 0 when absent).
+  (def theorem-line-span ((lines (list str)) (thm-name str) (ln i64) (start i64) (ns str)) -> (pair i64 i64)
+    (if (null lines)
+      (cons start (if (fx> start 0) ln 0))
+      (let ((l (s/trim (car lines))))
+        (cond
+          ((fx= start 0)
+           (if (or (s/starts-with l (cat "theorem " thm-name " "))
+                   (s/starts-with l (cat "theorem " thm-name "("))
+                   (equal l (cat "theorem " thm-name)))
+             (theorem-line-span (cdr lines) thm-name (fx+ ln 1) ln ns)
+             (theorem-line-span (cdr lines) thm-name (fx+ ln 1) 0 ns)))
+          ((or (s/starts-with l "theorem ") (s/starts-with l "private theorem ")
+               (s/starts-with l (cat "end " ns)))
+           (cons start ln))
+          (t (theorem-line-span (cdr lines) thm-name (fx+ ln 1) start ns)))))))

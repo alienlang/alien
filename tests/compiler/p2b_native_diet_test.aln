@@ -6,20 +6,15 @@
 
 (import sh :as sh)
 (import str :as s)
+(import compiler_test_check :only (chk))
 
-;; Discover `qemu-aarch64` via `$HOME/.local/bin` or `PATH` (never hardcodes a user home path).
+;; A vetted `qemu-aarch64`: an absolute-$HOME .local/bin copy passing sh/safe-exe-p, else sh/which.
 (def- find-qemu () -> any (!fs-ro !exec)
   (let* ((home (sh/getenv-or "HOME" ""))
-         (loc (if (equal home "") "" (cat home "/.local/bin/qemu-aarch64"))))
+         (loc (if (s/starts-with home "/") (cat home "/.local/bin/qemu-aarch64") "")))
     (cond
-      ((and (not (equal loc "")) (sh/exec-p loc)) loc)
+      ((sh/safe-exe-p loc) loc)
       (t (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))))
-
-;; Print one `[PASS]`/`[FAIL]` diagnostic and return updated failure count.
-(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " msg)) fail)
-    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 300 "..."))) (fx+ fail 1))))
 
 ;; Run a compiled executable directly on x86-64 or under `qemu-aarch64` on AArch64.
 (def- run-bin ((bin str) (args (list str)) (qemu any)) -> vec !exec

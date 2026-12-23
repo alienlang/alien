@@ -13,81 +13,20 @@
 (import sh :as sh)
 (import str :as s)
 (import os.whole_ceilings :as ceil)
-
-(def- report ((ok bool) (name str) (detail str)) -> sym !io
-  (progn
-    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
-    (if ok 'pass 'fail)))
-
-(def- tally ((st (list sym)) (want sym)) -> i64
-  (cond
-    ((null st) 0)
-    ((eq (car st) want) (fx+ 1 (tally (cdr st) want)))
-    (t (tally (cdr st) want))))
-
-(def- has-sub ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
+(import os_kvm_test_helpers :only (report kvm-available-p))
+(import os_test_util :only (find-work has-sub parse-kv parse-kv-after tally w3-common-args))
+(import os_test_io :only (all-files-p rm-state))
+(import os_test_text :only (audit-codes audit-dig-of bind-hex))
+(import os_test_check :only (make-blank-r3-disk))
 
 (def- why ((r (vec any))) -> str
   (cat "rc=" (str (at r 0)) " " (s/trim (at r 1)) " " (s/trim (at r 2))))
-
-(def- kvm-available-p () -> bool (!fs-ro !exec)
-  (and (sh/exists-p "/dev/kvm")
-       (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
-
-(def- rm-state ((path str)) -> bool (!fs !exec)
-  (progn (sh/exec-timeout 10 nil (list "rm" "-f" path (cat path ".lock") (cat path ".tmp")) "") t))
-
-(def- make-blank-r3-disk ((src-img str) (dst-img str)) -> bool !fs
-  (let* ((raw (read-file src-img))
-         (r3-off (fx* 1026 4096))
-         (r3-len (fx- (len raw) r3-off)))
-    (progn (write-file dst-img (cat (sub raw 0 r3-off) (s/repeat (bytes-byte 0) r3-len))) t)))
-
-(def- parse-digits ((text str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len text))
-    (if seen acc -1)
-    (let ((c (byte text i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-(def- parse-kv ((text str) (key str)) -> i64
-  (let* ((pat (cat key "=")) (i (string-find text pat 0)))
-    (if (fx< i 0) -1 (parse-digits text (fx+ i (len pat)) 0 nil))))
-
-(def- parse-kv-after ((text str) (anchor str) (key str)) -> i64
-  (let ((a (string-find text anchor 0)))
-    (if (fx< a 0) -1
-      (let* ((pat (cat key "=")) (i (string-find text pat a)))
-        (if (fx< i 0) -1 (parse-digits text (fx+ i (len pat)) 0 nil))))))
-
-(def- audit-codes-loop ((ls (list str)) (acc (list str))) -> (list str)
-  (if (null ls) acc
-    (let ((l (car ls)))
-      (if (s/starts-with l "[FAIL] ERR_WOS_")
-        (audit-codes-loop (cdr ls) (cons (car (s/split-ws (sub l 7 (len l)))) acc))
-        (audit-codes-loop (cdr ls) acc)))))
-
-(def- audit-codes ((out str)) -> (list str)
-  (s/uniq-sorted (s/sort-strings (audit-codes-loop (s/split-lines out) nil))))
-
-(def- audit-dig-of ((out str) (key str)) -> str
-  (let* ((pat (cat key "=")) (i (s/index-of out pat)) (off (fx+ i (len pat))))
-    (if (or (fx< i 0) (fx< (len out) (fx+ off 64))) "" (sub out off (fx+ off 64)))))
 
 (def- run-audit ((args (list str))) -> (vec any) (!fs-ro !exec)
   (sh/exec-timeout 60 nil (append (list "build/alien-run" "--lib-dir" "lib" "tools/os_whole_audit.aln") args) ""))
 
 (def- run-vmm ((work str) (args (list str))) -> (vec any) (!fs-ro !exec)
   (sh/exec-timeout 60 nil (cons (cat work "/kvm_unified") args) ""))
-
-(def- bind-hex ((tag str) (blob str)) -> str
-  (s/bytes-to-hex (sha256 (cat tag ":" blob))))
-
-(def- all-files-p ((dir str) (names (list str))) -> bool !fs-ro
-  (or (null names) (and (sh/file-p (cat dir "/" (car names))) (all-files-p dir (cdr names)))))
 
 ;; Build fresh unified.elf, kvm_unified, and all 6 Ring-3 Capstone ELFs into work.
 (def- build-capstone-bins ((work str)) -> sym (!fs !fs-ro !io !exec)
@@ -109,14 +48,6 @@
                    "--alienpic" (cat work "/cap_alienpic.elf") "--nic" (cat work "/cap_nic.elf")
                    "--svn" "2" "--variant" "normal") "")))
     (report (fx= (at r 0) 0) "pack_w3_capstone_disk" (why r))))
-
-(def- w3-common-args ((work str) (disk str)) -> (list str)
-  (list "--kernel" (cat work "/unified.elf") "--disk" disk "--cpus" "4" "--timeout" "45"
-        "--capstone" "--net-udp-peer" "10.42.0.1:4242"
-        "--input-event" "1:18:1" "--input-event" "1:18:0"
-        "--input-event" "1:15:1" "--input-event" "1:15:0"
-        "--input-event" "1:28:1" "--input-event" "1:28:0"
-        "--input-delay-ms" "450" "--script-text" "x"))
 
 ;; Emit canonical AOSW3 manifest (tier 6 T3-HW, x86-64) combining live KVM V2.1 boot/TPM anchor provenance
 ;; with static V3 IPv6/TCP-Srv/Vault-V2/Desktop-V2 policy declarations.
@@ -463,9 +394,6 @@
     (progn
       (print (cat "CAPSTONE-AOSW3 SUMMARY (offline matrix, KVM skipped): pass=" (str npass) " fail=" (str nfail)))
       (if (fx= nfail 0) 0 1))))
-
-(def- find-work ((args (list str))) -> str
-  (cond ((null args) "") ((equal (car args) "--require-kvm") (find-work (cdr args))) (t (car args))))
 
 (def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
   (let* ((args (cdr (sys-argv)))

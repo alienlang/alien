@@ -1256,52 +1256,17 @@
          (ir-sy (nth 2 m4b-irs))
          (tr-ir (xa-be-a64-trampoline-ir))
          (tr-stubs
-           (list
-             (list 'lbl "rt_sigaction_ign_pipe") (list 'ret)
-             (list 'lbl "rt_init_main_stk") (list 'ret)
-             (list 'lbl "rt_w1s_init_heap") (list 'ret)
-             (list 'lbl "rt_intern_buf") (list 'ret)
-             (list 'lbl "rt_intern_init") (list 'ret)
-             (list 'lbl "xa_init_program") (list 'ret)
-             (list 'lbl "rt_freeze_const_globals") (list 'ret)
-             (list 'lbl "rt_w1s_str_from_cstr") (list 'ret)
-             (list 'lbl "rt_b_cons") (list 'ret)
-             (list 'lbl "rt_sandbox_worker_main") (list 'ret)
-             (list 'lbl "rt_find_export") (list 'ret)
-             (list 'lbl "rt_b_string_to_number") (list 'ret)
-             (list 'lbl "rt_b_parse_lisp") (list 'ret)
-             (list 'lbl "rt_cli_args_list") (list 'ret)
-             (list 'lbl "rt_b_car") (list 'ret)
-             (list 'lbl "rt_b_cdr") (list 'ret)
-             (list 'lbl "rt_b_reverse") (list 'ret)
-             (list 'lbl "rt_apply_list") (list 'ret)
-             (list 'lbl "rt_b_format_sexp") (list 'ret)
-             (list 'lbl "rt_write_cstr") (list 'ret)
-             (list 'lbl "rt_gc_run") (list 'ret)
-             (list 'lbl "rt_err_notfn") (list 'ret)
-             (list 'lbl "rt_err_arity") (list 'ret)
-             (list 'lbl "rt_err_arity_clo") (list 'ret)
-             (list 'lbl "rt_err_type") (list 'ret)
-             (list 'lbl "rt_err_i64_val") (list 'ret)
-             (list 'lbl "rt_err_not_vec") (list 'ret)
-             (list 'lbl "rt_sb_stack_err") (list 'ret)
-             (list 'lbl "rt_err_catch_depth") (list 'ret)
-             (list 'lbl "rt_arena_unwind_to") (list 'ret)
-             (list 'lbl "rt_arena_unwind_to_depth") (list 'ret)
-             (list 'lbl "rt_b_vec") (list 'ret)
-             (list 'lbl "rt_b_defer_pop") (list 'ret)
-             (list 'lbl "rt_fatal_str") (list 'ret)
-             (list 'lbl "rt_cli_file_arg") (list 'ret)
-             (list 'lbl "rt_cli_aln_file_arg") (list 'ret)
-             (list 'lbl "rt_cli_aln_manifest") (list 'ret)
-             (list 'lbl "rt_cli_env_telemetry") (list 'ret)
-             (list 'lbl "rt_cli_validate_flags") (list 'ret)
-             (list 'lbl "rt_cli_run_repl") (list 'ret)
-             (list 'lbl "rt_cli_run_comp_daemon") (list 'ret)
-             (list 'lbl "rt_cli_emit_result") (list 'ret)
-             (list 'lbl "rt_print_profile") (list 'ret)
-             (list 'lbl "rt_w2s_jit_cli_exec") (list 'ret)
-             (list 'lbl "rt_w2s_jit_cli_cleanup") (list 'ret))))
+           (xa-be-a64-st-ret-stubs
+             '("rt_sigaction_ign_pipe" "rt_init_main_stk" "rt_w1s_init_heap" "rt_intern_buf" "rt_intern_init"
+               "xa_init_program" "rt_freeze_const_globals" "rt_w1s_str_from_cstr" "rt_b_cons" "rt_sandbox_worker_main"
+               "rt_find_export" "rt_b_string_to_number" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_b_cdr"
+               "rt_b_reverse" "rt_apply_list" "rt_b_format_sexp" "rt_write_cstr" "rt_gc_run" "rt_err_notfn"
+               "rt_err_arity" "rt_err_arity_clo" "rt_err_type" "rt_err_i64_val" "rt_err_not_vec" "rt_sb_stack_err"
+               "rt_err_catch_depth" "rt_arena_unwind_to" "rt_arena_unwind_to_depth" "rt_b_vec" "rt_b_defer_pop"
+               "rt_fatal_str" "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_aln_manifest" "rt_cli_env_telemetry"
+               "rt_cli_validate_flags" "rt_cli_run_repl" "rt_cli_run_comp_daemon" "rt_cli_emit_result"
+               "rt_print_profile" "rt_w2s_jit_cli_exec" "rt_w2s_jit_cli_cleanup")
+             nil)))
     (list bad-chk bad-big bad-stl bad-ord m4b-sys-ok ir-al ir-fl ir-sy tr-ir tr-stubs)))
 
 ;; Check segment of `xa-be-a64-selftest`: Audit backstops, root gating, and reg-offset loadx/storex checks
@@ -1332,16 +1297,9 @@
                 (car (xa-be-a64-check-ir-opts ir-fl nil 0 nil))
                 (xa-be-a64-ir-has-op-p ir-sy 'svc)
                 (car (xa-be-a64-check-ir-opts ir-sy nil 0 nil))
-                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_call_clo")
-                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_tail_guard")
-                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_tail_guard_chk")
-                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_call_clo_vec")
-                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_clone_thread")
-                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_jit_invoke_tramp")
-                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_sb_longjmp")
-                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_b_xa_try")
-                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_try_catch")
-                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_unwind_return")
+                (xa-be-a64-st-all-lbl-def-p tr-ir '("rt_call_clo" "rt_tail_guard" "rt_tail_guard_chk"
+                                                    "rt_call_clo_vec" "rt_clone_thread" "rt_jit_invoke_tramp"
+                                                    "rt_sb_longjmp" "rt_b_xa_try" "rt_try_catch" "rt_unwind_return"))
                 (> (car tr-elf) 176)
                 (nth 3 (xa-be-a64-rt-abi "rt_b_i64_vec_ref"))
                 (equal (nth 1 (xa-be-a64-rt-abi "rt_call_clo_vec")) 2)
@@ -1650,20 +1608,10 @@
                 (xa-be-a64-ir-has-op-p ir-mem 'subs-i)
                 (xa-be-a64-ir-has-op-p ir-mem 'ldr-b)
                 (xa-be-a64-ir-has-op-p ir-mem 'str-b)
-                (xa-be-a64-rt-nogc-p "rt_b_lt")
-                (xa-be-a64-rt-nogc-p "rt_b_gt")
-                (xa-be-a64-rt-nogc-p "rt_b_le")
-                (xa-be-a64-rt-nogc-p "rt_b_ge")
-                (xa-be-a64-rt-nogc-p "rt_b_num_eq")
-                (xa-be-a64-rt-nogc-p "rt_b_nth")
-                (xa-be-a64-rt-nogc-p "rt_f64_both")
-                (xa-be-a64-rt-nogc-p "rt_big_cmp_abs")
-                (xa-be-a64-rt-nogc-p "rt_el_core")
-                (xa-be-a64-rt-nogc-p "rt_ryu_ent_mv")
-                (xa-be-a64-rt-nogc-p "rt_ffi_read_i64_fx")
-                (xa-be-a64-rt-nogc-p "rt_ffi_read_leb128_to")
-                (xa-be-a64-rt-nogc-p "rt_b_f64_vec_dot_u")
-                (xa-be-a64-rt-nogc-p "rt_b_f64_vec_sum_u")
+                (xa-be-a64-st-all-nogc-p '("rt_b_lt" "rt_b_gt" "rt_b_le" "rt_b_ge" "rt_b_num_eq" "rt_b_nth"
+                                           "rt_f64_both" "rt_big_cmp_abs" "rt_el_core" "rt_ryu_ent_mv"
+                                           "rt_ffi_read_i64_fx" "rt_ffi_read_leb128_to" "rt_b_f64_vec_dot_u"
+                                           "rt_b_f64_vec_sum_u"))
                 (not (xa-be-a64-rt-nogc-p "rt_fbip_f64_vec_axpy_u"))
                 (not (xa-be-a64-rt-nogc-p "rt_b_int"))
                 (not (xa-be-a64-rt-nogc-p "rt_b_f64_to_int"))
@@ -2986,3 +2934,17 @@
          (routines (xa-air-rt-s-expand-mod forms))
          (md (xa-air-rt-lower-mod "freestanding" routines "x86-64")))
     (xa-be-wasm-emit-air-mod-file md out-path)))
+
+;; Flat `(lbl name) (ret)` runtime stub pairs for every label in `names`, in order (prepended to reversed `acc`).
+(def- xa-be-a64-st-ret-stubs (names acc)
+  (if (null names)
+    (reverse acc)
+    (xa-be-a64-st-ret-stubs (cdr names) (cons (list 'ret) (cons (list 'lbl (car names)) acc)))))
+
+;; True when every runtime routine in `names` is `nogc` on AArch64 (left to right, stopping at the first miss).
+(def- xa-be-a64-st-all-nogc-p (names)
+  (or (null names) (and (xa-be-a64-rt-nogc-p (car names)) (xa-be-a64-st-all-nogc-p (cdr names)))))
+
+;; True when `ir` defines every label in `names` (left to right, stopping at the first miss).
+(def- xa-be-a64-st-all-lbl-def-p (ir names)
+  (or (null names) (and (xa-be-a64-ir-has-lbl-def-p ir (car names)) (xa-be-a64-st-all-lbl-def-p ir (cdr names)))))

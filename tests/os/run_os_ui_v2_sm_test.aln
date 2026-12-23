@@ -6,12 +6,9 @@
 (import str :as s)
 (import sh :as sh)
 (import os.ui_v2_sm :as v2)
-
-;; Record one boolean check result and print a diagnostic on failure.
-(def- chk ((cond bool) (msg str) (ok bool)) -> bool !io
-  (if cond
-    ok
-    (progn (print-err (cat "[FAIL] " msg)) nil)))
+(import os_test_io :only (chk))
+(import os_test_text :only (error-in-span-p infra-failure-p once-p))
+(import os_test_check :only (find-lean-bin lean-extract-into))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Live Runtime Positive & Negative Witnesses for All 13 V2 Roots
@@ -147,30 +144,13 @@
        "os.ui_v2_sm/os-ui-v2-hw-media-pending-ok,os.ui_v2_sm/os-ui-v2-hw-media-active-ok,"
        "os.ui_v2_sm/os-ui-v2-hw-media-retire-complete-ok"))
 
-;; Expand and extract Alien source text src into dir/OsUiV2SmExtracted.lean.
-(def- extract-v2-into ((root str) (src str) (dir str)) -> bool (!io !fs !exec !try)
-  (let* ((mod (sh/path-join dir "os_ui_v2_sm.aln"))
-         (expanded (sh/path-join dir "os_ui_v2_sm.expanded.aln"))
-         (out (sh/path-join dir "OsUiV2SmExtracted.lean"))
-         (_ (write-file mod src))
-         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod
-                                "--lib-dir" (sh/path-join root "lib") "--out" expanded) ""))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expanded
-                                  "--roots" (v2-sm-roots) "--module" "OsUiV2SmExtracted"
-                                  "--import-prelude" "--out" out) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      t
-      (progn (print-err (cat "[FAIL] alien-lean extraction failed: " (at r2 1) (at r2 2))) nil))))
-
 ;; Gate 2: re-extract lib/os/ui_v2_sm.aln and verify byte-exact match with OsUiV2SmExtracted.lean.
 (def- test-zero-drift ((root str) (tdir str)) -> bool (!io !fs !exec !try)
   (let* ((ed (sh/path-join tdir "drift"))
          (_ (sh/mkdir-p ed))
          (src (read-file (sh/path-join root "lib/os/ui_v2_sm.aln")))
          (chk-txt (read-file (sh/path-join root "bench/verify/os/OsUiV2SmExtracted.lean")))
-         (eok (extract-v2-into root src ed)))
+         (eok (lean-extract-into root src "os_ui_v2_sm" (v2-sm-roots) "OsUiV2SmExtracted" ed)))
     (if (not eok)
       nil
       (let* ((fresh (read-file (sh/path-join ed "OsUiV2SmExtracted.lean")))
@@ -183,37 +163,12 @@
 ;; Gate 3 & 4: Dynamic Lean 4 Verification & 27 Semantic Mutations + Witnesses
 ;; ---------------------------------------------------------------------------
 
-;; Probe PATH and $HOME/.local/bin for a lean executable; returns "" if absent.
-(def- find-lean-bin () -> str (!io !exec !try)
-  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v lean 2>/dev/null || true") "")))
-    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
-      (s/trim (at r 1))
-      (let ((r2 (sh/exec-cmd (list "sh" "-c" "test -x \"$HOME/.local/bin/lean\" && printf '%s' \"$HOME/.local/bin/lean\" || true") "")))
-        (if (and (fx= (at r2 0) 0) (fx> (len (s/trim (at r2 1))) 0)) (s/trim (at r2 1)) "")))))
-
 ;; Query live `lean --version` string dynamically rather than hard-coding a version.
 (def- get-lean-version ((lean-bin str)) -> str (!io !exec !try)
   (let ((r (sh/exec-cmd (list lean-bin "--version") "")))
     (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
       (car (s/split-lines (s/trim (at r 1))))
       "Lean 4")))
-
-;; True iff Lean output reports an infrastructure failure rather than a real proof rejection.
-(def- infra-failure-p ((out str)) -> bool
-  (or (s/contains out "unknown module prefix") (s/contains out "object file")
-      (s/contains out "No such file") (s/contains out "does not exist")
-      (s/contains out "unknown package")))
-
-;; Parse leading decimal digits from string str0 starting at index i, or -1 if none.
-(def- parse-leading-nat ((str0 str) (i i64) (acc i64)) -> i64
-  (if (fx>= i (len str0))
-    (if (fx> i 0) acc -1)
-    (let ((b (byte str0 i)))
-      (cond
-        ((and (fx>= b 48) (fx<= b 57))
-         (parse-leading-nat str0 (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48))))
-        ((fx> i 0) acc)
-        (t -1)))))
 
 ;; Find 1-indexed [start, end) line span of `theorem <thm-name>` inside OsUiV2SmSafety.lean.
 (def- theorem-line-span ((lines (list str)) (thm-name str) (ln i64) (start i64)) -> (pair i64 i64)
@@ -234,25 +189,6 @@
              (s/starts-with l "end OsUiV2SmSafety"))
          (cons start ln))
         (t (theorem-line-span (cdr lines) thm-name (fx+ ln 1) start))))))
-
-;; True iff Lean output contains an `: error` diagnostic on OsUiV2SmSafety.lean within [lo, hi).
-(def- error-in-span-p ((lines (list str)) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let* ((l (car lines))
-           (needle "OsUiV2SmSafety.lean:")
-           (idx (s/index-of l needle))
-           (hit (if (and (fx>= idx 0) (s/contains l ": error"))
-                  (let* ((after (sub l (fx+ idx (len needle)) (len l)))
-                         (err-ln (parse-leading-nat after 0 0)))
-                    (and (fx>= err-ln lo) (fx< err-ln hi)))
-                  nil)))
-      (if hit t (error-in-span-p (cdr lines) lo hi)))))
-
-;; True when needle occurs exactly once in hay.
-(def- once-p ((hay str) (needle str)) -> bool
-  (let ((i (s/index-of hay needle)))
-    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
 
 ;; First 14 semantic mutations (each carries: name, old, new, target-thm, distinguishing-witness-expr).
 (def- v2-mutations-part1 () -> (list (list str))
@@ -441,7 +377,7 @@
            (saf-failed (and (fx= rc 0) (not (s/contains out "__SAF_RC=0")) (s/contains out "__SAF_RC=")))
            (rejected (and saf-failed
                           (not (infra-failure-p out))
-                          (error-in-span-p (s/split-lines out) lo hi)))
+                          (error-in-span-p (s/split-lines out) "OsUiV2SmSafety.lean" lo hi)))
            (ok1 (chk rejected
                   (cat "mutation " (str idx) " (" name ") witness-admitted & rejected at " target-thm
                        " (L" (str lo) "..L" (str hi) ")") ok)))

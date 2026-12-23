@@ -4,6 +4,19 @@
 (def xa-air-verify-fn (fn mod-attrs fn-map)
   (xa-air-v-verify-fn-opts fn mod-attrs fn-map (map) t))
 
+;; Parses AIR-L `txt`, verifies it, maps the per-function pass `f` over every function, re-verifies and prints.
+(def xa-air-st-vmap-text ((txt str) f) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (e0 (xa-air-verify-mod m))
+             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-map-list-loop f (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+             (e1 (xa-air-verify-mod m1))
+             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
+        (xa-air-print-mod m1)))))
+
 ;; True when every `tag0` attr key on instructions in `iv[i..n)` is a string (never a symbol).
 (def- xa-air-r12fs-tag0-str-iv ((iv vec) (i i64) (n i64)) -> bool
   (if (fx>= i n) t
@@ -381,20 +394,15 @@
   (let ((fn (xa-air-opt-licm-st-find-fn m fname)))
     (and (not (null fn)) (has (xa-air-sroa-blkidx (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)) (map)) bname))))
 
-;; Applies `xa-air-opt-sroa-fn` to every function of a module.
-(def xa-air-sroa-st-map (fns acc)
-  (if (null fns) (reverse acc) (xa-air-sroa-st-map (cdr fns) (cons (xa-air-opt-sroa-fn (car fns)) acc))))
-
-;; Runs the SROA self-test: replaced fixtures lose their allocations and dead slow paths, escaping ones keep them, a
-;; function without `loop-opt` is untouched, and the rewritten module passes the AIR verifier; the box-forwarding checks
-;; (`xa-air-sroa-bx-selftest`) run first. Returns nil on success or the failing check names.
+;; SROA self-test (box forwarding first): replaced fixtures lose allocations and dead slow paths, escaping and
+;; non-`loop-opt` ones keep them, and the result passes the AIR verifier; returns nil or the failing check names.
 (def xa-air-sroa-selftest ()
   (let ((pr (xa-air-parse-str (cat "(air-module st_sroa\n" (cat (xa-air-sroa-st-src-a) (cat (xa-air-sroa-st-src-b)
                                    (cat (xa-air-sroa-st-src-d) (cat (xa-air-sroa-st-src-e) (xa-air-sroa-st-src-c)))))))))
     (if (xa-air-err-p pr)
       (list (cat "sroa-parse: " (str (cdr pr))))
       (let* ((m0 (cdr pr))
-             (fns (xa-air-sroa-st-map (xa-air-sroa-clo-fns (xa-air-mod-funcs m0) (map)) nil))
+             (fns (xa-air-map-list-loop xa-air-opt-sroa-fn (xa-air-sroa-clo-fns (xa-air-mod-funcs m0) (map)) nil))
              (m (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) fns (xa-air-mod-attrs m0)))
              (v0 (xa-air-verify-mod m0))
              (v1 (xa-air-verify-mod m)))
@@ -738,9 +746,8 @@
       "  (func use_mixed ((f b1) (a val) (b val)) -> (val)\n" lo
       "    (block entry ((f b1) (a val) (b val))\n      (= (r val) (call (sym mk_mixed) f a b))\n      (ret r))))\n")))
 
-;; Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, `ipa-owner`,
-;; mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier, then the return-slot
-;; fixtures (`xa-air-ipa-ret-selftest`). Returns nil on success or a list of failing check names.
+;; IPA self-test (HOF spec, return SROA, gating, arity, `ipa-owner`, mode attrs, `bmask` strip, verifier, return-slot
+;; fixtures); returns nil on success or a list of failing check names.
 (def xa-air-ipa-selftest ()
   (let ((pr (xa-air-parse-str (cat "(air-module st_ipa\n" (cat (xa-air-ipa-st-src-a) (xa-air-ipa-st-src-b))))))
     (if (xa-air-err-p pr)
@@ -748,7 +755,7 @@
       (let* ((m0 (cdr pr))
              (f1 (xa-air-ipa-spec-hof (xa-air-mod-funcs m0) (map)))
              (f2 (xa-air-ipa-ret-sroa f1 (map)))
-             (f3 (xa-air-sroa-st-map f2 nil))
+             (f3 (xa-air-map-list-loop xa-air-opt-sroa-fn f2 nil))
              (m (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) f3 (xa-air-mod-attrs m0)))
              (v0 (xa-air-verify-mod m0))
              (v1 (xa-air-verify-mod m))
@@ -1009,7 +1016,7 @@
     (if (xa-air-err-p pr)
       (list (cat "bx-parse: " (str (cdr pr))))
       (let* ((m0 (cdr pr))
-             (m (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-air-sroa-st-map (xa-air-mod-funcs m0) nil)
+             (m (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-air-map-list-loop xa-air-opt-sroa-fn (xa-air-mod-funcs m0) nil)
                   (xa-air-mod-attrs m0)))
              (v0 (xa-air-verify-mod m0))
              (v1 (xa-air-verify-mod m)))
@@ -1194,13 +1201,7 @@
 ;; Applies xa-air-opt-licm-fn to every function of an AIR-L module record (verification is the caller's job).
 (def xa-air-opt-licm-mod (lmod)
   (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
-    (xa-air-opt-licm-fns (xa-air-mod-funcs lmod) nil) (xa-air-mod-attrs lmod)))
-
-;; Tail-recursive function-list loop backing xa-air-opt-licm-mod.
-(def xa-air-opt-licm-fns (fns acc)
-  (if (null fns)
-    (reverse acc)
-    (xa-air-opt-licm-fns (cdr fns) (cons (xa-air-opt-licm-fn (car fns)) acc))))
+    (xa-air-map-list-loop xa-air-opt-licm-fn (xa-air-mod-funcs lmod) nil) (xa-air-mod-attrs lmod)))
 
 ;; Self-test assertion: nil on pass, the check name on failure.
 (def xa-air-opt-licm-st-check (ok name)
@@ -1221,13 +1222,7 @@
 ;; Applies xa-air-opt-loop-fn to every function of an AIR-L module record.
 (def xa-air-opt-loop-mod (lmod)
   (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
-    (xa-air-opt-loop-fns (xa-air-mod-funcs lmod) nil) (xa-air-mod-attrs lmod)))
-
-;; Tail-recursive function-list loop backing xa-air-opt-loop-mod.
-(def xa-air-opt-loop-fns (fns acc)
-  (if (null fns)
-    (reverse acc)
-    (xa-air-opt-loop-fns (cdr fns) (cons (xa-air-opt-loop-fn (car fns)) acc))))
+    (xa-air-map-list-loop xa-air-opt-loop-fn (xa-air-mod-funcs lmod) nil) (xa-air-mod-attrs lmod)))
 
 ;; Map fixtures over a loop-carried `dst`: `lp_fcarry` stores on every iteration (vectorized), `lp_fcond` skips the
 ;; store on odd `i` and `lp_fswap` hands another vector back to the header (both must stay scalar).
@@ -2108,10 +2103,6 @@
          (v2 (if (null f2) nil (xa-air-verify-mod (xa-air-mk-mod "r3_ref" nil (list f2) nil)))))
     (and (not (null v1)) (not (null (car v1))) (not (null v2)) (not (null (car v2))))))
 
-;; Applies `xa-air-m4b-opt-l-fn-pre` to each function in `fns` (used by `xa-air-opt-ptw-order-dump`).
-(def- xa-air-opt-r4-m4b-pre-loop (fns acc)
-  (if (null fns) (reverse acc) (xa-air-opt-r4-m4b-pre-loop (cdr fns) (cons (xa-air-m4b-opt-l-fn-pre (car fns)) acc))))
-
 ;; Applies `xa-air-m4b-opt-l-fn-post-ro` to each function in `fns` (used by `xa-air-opt-ptw-order-dump`).
 (def- xa-air-opt-r4-m4b-post-loop (fns ro-fns acc)
   (if (null fns) (reverse acc) (xa-air-opt-r4-m4b-post-loop (cdr fns) ro-fns (cons (xa-air-m4b-opt-l-fn-post-ro (car fns) ro-fns) acc))))
@@ -2124,7 +2115,7 @@
       (let* ((m (cdr pr)) (nm (xa-air-mod-name m)) (md (xa-air-mod-data m)) (at (xa-air-mod-attrs m))
              (fns0 (xa-air-opt-kd-mod-pass (xa-air-mod-funcs m) md))
              (sp (xa-air-opt-l-fns-pre-loop fns0 nil))
-             (mp (xa-air-opt-r4-m4b-pre-loop fns0 nil))
+             (mp (xa-air-map-list-loop xa-air-m4b-opt-l-fn-pre fns0 nil))
              (so (xa-air-ptw-post-fns-data (xa-air-ptw-mod-pass-safe sp md) md))
              (m0 (xa-air-ipa-svnm-promote-x64 (xa-air-opt-l-inline-ro-loop-fns (xa-air-ipa-len-range-l-mod (xa-air-ptw-mod-pass-safe mp md) md))))
              (mo (xa-air-opt-r2-post-mod-data (xa-air-opt-l-inline-straight-mod (xa-air-opt-r4-m4b-post-loop m0 (xa-air-pwf-ro-fns m0 (map)) nil)) md)))
@@ -2262,18 +2253,13 @@
              (f1 (xa-air-opt-r13-scale-guard-fn f)))
         (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (list f1) (xa-air-mod-attrs m)))))))
 
-;; Apply `xa-air-opt-r6-post-fn` to each function in `fns` (used by `xa-air-opt-r6-post-air-str`).
-(def- xa-air-opt-r6-post-fns (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-opt-r6-post-fns (cdr fns) (cons (xa-air-opt-r6-post-fn (car fns)) acc))))
-
 ;; Parse an AIR-L module string, run `xa-air-opt-r6-post-fn` on every function, and return the printed AIR-L text.
 (def xa-air-opt-r6-post-air-str (src)
   (let ((pr (xa-air-parse-str src)))
     (if (xa-air-err-p pr)
       (cat "ERR:" (str (cdr pr)))
       (let* ((m (cdr pr))
-             (fns1 (xa-air-opt-r6-post-fns (xa-air-mod-funcs m) nil)))
+             (fns1 (xa-air-map-list-loop xa-air-opt-r6-post-fn (xa-air-mod-funcs m) nil)))
         (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) fns1 (xa-air-mod-attrs m)))))))
 
 ;; Parse an AIR-L module string, run `xa-air-opt-r10-post-mod-fns` on its functions, and return the printed AIR-L text.
@@ -2291,11 +2277,7 @@
     (if (null (car pr)) (error (cdr pr))
       (let* ((m (cdr pr)) (fns (xa-air-mod-funcs m)))
         (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-          (xa-air-r16ds-map-fns fns nil) (xa-air-mod-attrs m)))))))
-
-(def- xa-air-r16ds-map-fns (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r16ds-map-fns (cdr fns) (cons (xa-air-opt-r16-f64-divsqrt-slp-fn (car fns)) acc))))
+          (xa-air-map-list-loop xa-air-opt-r16-f64-divsqrt-slp-fn fns nil) (xa-air-mod-attrs m)))))))
 
 ;; Tag ONLY functions carrying explicit `private` attr with `mod-local` (leaves public functions genuinely public!).
 (def- xa-air-r7m-tag-priv-ml (fns acc)
@@ -2329,7 +2311,7 @@
     (if (null (car pr)) (error (cdr pr))
       (let* ((m (cdr pr)) (fns (xa-air-mod-funcs m)))
         (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-          (xa-air-r17-map-fns fns nil) (xa-air-mod-attrs m)))))))
+          (xa-air-map-list-loop xa-air-opt-r17-post-mod-fn fns nil) (xa-air-mod-attrs m)))))))
 
 ;; True if x86-64 MIR list `ir` contains an instruction `(op a1 a2 reg ...)` at opcode `op` with value GPR `reg` (index 3).
 (def- xa-be-r6-x64-has-sib-st-p (ir (op i64) (reg i64)) -> bool
@@ -2436,29 +2418,15 @@
                     (pairp (get ma "t1")) (eq (car (get ma "t1")) 'alias) (not (has ma "t2")) (has ma "t3"))))
     (and (car v1) ok-m (xa-be-r6-sib-and-nowrap-selftest))))
 
-(def- xa-air-r17-map-fns (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r17-map-fns (cdr fns) (cons (xa-air-opt-r17-post-mod-fn (car fns)) acc))))
-
-;; Apply `xa-air-opt-r2-memfwd-fn` to each function in `fns`.
-(def- xa-air-s219-memfwd-map (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-s219-memfwd-map (cdr fns) (cons (xa-air-opt-r2-memfwd-fn (car fns)) acc))))
-
 ;; Direct verified AIR-L text wrapper for `xa-air-opt-r2-memfwd-fn` (mixed-width f64/(v f64 2) memfwd + DSE tests).
 (def xa-air-opt-s219-mix-memfwd-text ((txt str)) -> str
   (let ((pr (xa-air-parse-str txt)))
     (if (null (car pr)) (error (cdr pr))
       (let* ((m (cdr pr))
              (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-s219-memfwd-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+                   (xa-air-map-list-loop xa-air-opt-r2-memfwd-fn (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
              (vr (xa-air-verify-mod m1)))
         (if (null (car vr)) (error (str (cdr vr))) (xa-air-print-mod m1))))))
-
-;; Apply `xa-air-r8-cd-strided-bce-fn` to each function in `fns`.
-(def- xa-air-s219-cd-map (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-s219-cd-map (cdr fns) (cons (xa-air-r8-cd-strided-bce-fn (car fns)) acc))))
 
 ;; Direct verified AIR-L text wrapper for `xa-air-r8-cd-strided-bce-fn` (single-edge vs multi-edge preheader tests).
 (def xa-air-r8-cd-strided-bce-text ((txt str)) -> str
@@ -2466,7 +2434,7 @@
     (if (null (car pr)) (error (cdr pr))
       (let* ((m (cdr pr))
              (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-s219-cd-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+                   (xa-air-map-list-loop xa-air-r8-cd-strided-bce-fn (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
              (vr (xa-air-verify-mod m1)))
         (if (null (car vr)) (error (str (cdr vr))) (xa-air-print-mod m1))))))
 
@@ -2699,95 +2667,26 @@
                     (xa-air-opt-licm-st-check ok-be "r5ai-eb-sar-b0-backedge"))
               nil)))))))
 
-;; Direct AIR-L text wrapper applying `xa-air-opt-r2h-loop-bce-fn` to each function in `txt`.
-(def- xa-air-r2h-loop-bce-map (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r2h-loop-bce-map (cdr fns) (cons (xa-air-opt-r2h-loop-bce-fn (car fns)) acc))))
-
 ;; Parse AIR-L text `txt`, verify input & output via `xa-air-verify-mod`, run `xa-air-opt-r2h-loop-bce-fn`, and print.
-(def xa-air-opt-r2h-loop-bce-text ((txt str)) -> str
-  (let ((pr (xa-air-parse-str txt)))
-    (if (null (car pr)) (error (cdr pr))
-      (let* ((m (cdr pr))
-             (e0 (xa-air-verify-mod m))
-             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-r2h-loop-bce-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
-             (e1 (xa-air-verify-mod m1))
-             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
-        (xa-air-print-mod m1)))))
-
-;; Map `xa-air-opt-r3-ml-loop-fn` over a list of AIR-L functions.
-(def- xa-air-r3-ml-loop-map (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r3-ml-loop-map (cdr fns) (cons (xa-air-opt-r3-ml-loop-fn (car fns)) acc))))
+(def xa-air-opt-r2h-loop-bce-text ((txt str)) -> str (xa-air-st-vmap-text txt xa-air-opt-r2h-loop-bce-fn))
 
 ;; Parse AIR-L text `txt`, verify input & output via `xa-air-verify-mod`, run `xa-air-opt-r3-ml-loop-fn`, and print.
-(def xa-air-opt-r3-ml-loop-text ((txt str)) -> str
-  (let ((pr (xa-air-parse-str txt)))
-    (if (null (car pr)) (error (cdr pr))
-      (let* ((m (cdr pr))
-             (e0 (xa-air-verify-mod m))
-             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-r3-ml-loop-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
-             (e1 (xa-air-verify-mod m1))
-             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
-        (xa-air-print-mod m1)))))
-
-;; Map `xa-air-opt-r5-post-fn` over a list of AIR-L functions.
-(def- xa-air-r5-post-map (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r5-post-map (cdr fns) (cons (xa-air-opt-r5-post-fn (car fns)) acc))))
+(def xa-air-opt-r3-ml-loop-text ((txt str)) -> str (xa-air-st-vmap-text txt xa-air-opt-r3-ml-loop-fn))
 
 ;; Parse AIR-L text `txt`, verify input & output via `xa-air-verify-mod`, run `xa-air-opt-r5-post-fn`, and print.
-(def xa-air-opt-r5-post-text ((txt str)) -> str
-  (let ((pr (xa-air-parse-str txt)))
-    (if (null (car pr)) (error (cdr pr))
-      (let* ((m (cdr pr))
-             (e0 (xa-air-verify-mod m))
-             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-r5-post-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
-             (e1 (xa-air-verify-mod m1))
-             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
-        (xa-air-print-mod m1)))))
-
-;; Map `xa-air-opt-r3-sink-dom-fn` over a list of AIR-L functions.
-(def- xa-air-r3-sink-dom-map (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r3-sink-dom-map (cdr fns) (cons (xa-air-opt-r3-sink-dom-fn (car fns)) acc))))
+(def xa-air-opt-r5-post-text ((txt str)) -> str (xa-air-st-vmap-text txt xa-air-opt-r5-post-fn))
 
 ;; Parse AIR-L text `txt`, verify input & output via `xa-air-verify-mod`, run `xa-air-opt-r3-sink-dom-fn`, and print.
-(def xa-air-opt-r3-sink-dom-text ((txt str)) -> str
-  (let ((pr (xa-air-parse-str txt)))
-    (if (null (car pr)) (error (cdr pr))
-      (let* ((m (cdr pr))
-             (e0 (xa-air-verify-mod m))
-             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-r3-sink-dom-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
-             (e1 (xa-air-verify-mod m1))
-             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
-        (xa-air-print-mod m1)))))
+(def xa-air-opt-r3-sink-dom-text ((txt str)) -> str (xa-air-st-vmap-text txt xa-air-opt-r3-sink-dom-fn))
 
-;; Direct AIR-L text wrapper applying `xa-air-opt-r1-sar3-fn` to each function in `txt`.
-(def- xa-air-r1-sar3-map (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r1-sar3-map (cdr fns) (cons (xa-air-opt-r1-sar3-fn (car fns)) acc))))
-
+;; Parse AIR-L text `txt`, run `xa-air-opt-r1-sar3-fn` over every function (without verifying), and print the module.
 (def xa-air-opt-r1-sar3-text ((txt str)) -> str
   (let ((pr (xa-air-parse-str txt)))
     (if (null (car pr)) (error (cdr pr))
       (let* ((m (cdr pr))
              (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-r1-sar3-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m))))
+                   (xa-air-map-list-loop xa-air-opt-r1-sar3-fn (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m))))
         (xa-air-print-mod m1)))))
-
-;; Direct AIR-L text wrapper applying `xa-air-opt-r2-urange-fold-fn` with input & output verification.
-(def- xa-air-r2-urange-fold-map (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r2-urange-fold-map (cdr fns) (cons (xa-air-opt-r2-urange-fold-fn (car fns)) acc))))
 
 ;; Returns the pre-cleanup `xa-air-urf-rpo` edit count on the first function in `txt` (tests guard before rollback).
 (def xa-air-opt-r2-urange-fold-edit-cnt ((txt str)) -> i64
@@ -2805,51 +2704,13 @@
         (map-len ed)))))
 
 ;; Parse AIR-L text `txt`, verify input & output via `xa-air-verify-mod`, run `xa-air-opt-r2-urange-fold-fn`, and print.
-(def xa-air-opt-r2-urange-fold-text ((txt str)) -> str
-  (let ((pr (xa-air-parse-str txt)))
-    (if (null (car pr)) (error (cdr pr))
-      (let* ((m (cdr pr))
-             (e0 (xa-air-verify-mod m))
-             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-r2-urange-fold-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
-             (e1 (xa-air-verify-mod m1))
-             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
-        (xa-air-print-mod m1)))))
+(def xa-air-opt-r2-urange-fold-text ((txt str)) -> str (xa-air-st-vmap-text txt xa-air-opt-r2-urange-fold-fn))
 
 ;; Direct AIR-L text wrapper applying `xa-air-opt-r2-and-zext-fn` with input & output verification.
-(def- xa-air-r2-and-zext-map (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r2-and-zext-map (cdr fns) (cons (xa-air-opt-r2-and-zext-fn (car fns)) acc))))
-
-(def xa-air-opt-r2-and-zext-text ((txt str)) -> str
-  (let ((pr (xa-air-parse-str txt)))
-    (if (null (car pr)) (error (cdr pr))
-      (let* ((m (cdr pr))
-             (e0 (xa-air-verify-mod m))
-             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-r2-and-zext-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
-             (e1 (xa-air-verify-mod m1))
-             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
-        (xa-air-print-mod m1)))))
+(def xa-air-opt-r2-and-zext-text ((txt str)) -> str (xa-air-st-vmap-text txt xa-air-opt-r2-and-zext-fn))
 
 ;; Direct AIR-L text wrapper applying `xa-air-opt-r2-sched-lu-fn` with input & output verification.
-(def- xa-air-r2-sched-lu-map (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r2-sched-lu-map (cdr fns) (cons (xa-air-opt-r2-sched-lu-fn (car fns)) acc))))
-
-(def xa-air-opt-r2-sched-lu-text ((txt str)) -> str
-  (let ((pr (xa-air-parse-str txt)))
-    (if (null (car pr)) (error (cdr pr))
-      (let* ((m (cdr pr))
-             (e0 (xa-air-verify-mod m))
-             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-r2-sched-lu-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
-             (e1 (xa-air-verify-mod m1))
-             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
-        (xa-air-print-mod m1)))))
+(def xa-air-opt-r2-sched-lu-text ((txt str)) -> str (xa-air-st-vmap-text txt xa-air-opt-r2-sched-lu-fn))
 
 ;; Build a synthetic `n`-join-block + 1 loop-header AIR-L module string to verify O(B) `xa-air-opt-uiv2-fn-ex` scaling.
 (def- xa-air-uiv2-scale-blks ((i i64) (n i64) sb) -> str
@@ -7251,14 +7112,6 @@
             (xa-air-opt-licm-st-check ok-r3 "r3-join-val-uiv2-unboxes-two-exit-fix-join"))
       nil)))
 
-;; Map `xa-air-opt-hoist-inv-sel-fn` across AIR-L functions `fns`.
-(def- xa-air-his-map (fns acc)
-  (if (null fns) (reverse acc) (xa-air-his-map (cdr fns) (cons (xa-air-opt-hoist-inv-sel-fn (car fns)) acc))))
-
-;; Map `xa-air-opt-split-packed-phi-fn` across AIR-L functions `fns`.
-(def- xa-air-spp-map (fns acc)
-  (if (null fns) (reverse acc) (xa-air-spp-map (cdr fns) (cons (xa-air-opt-split-packed-phi-fn (car fns)) acc))))
-
 ;; Strip `"mod-local"` from function attrs in `fns` so printed AIR-L re-parses cleanly in `alien-air-eval`.
 (def- xa-air-ipa-lr-drop-ml-at (at acc)
   (cond ((null at) (reverse acc))
@@ -7287,28 +7140,10 @@
                             (xa-air-ipa-lr-strip-ml (xa-air-mod-funcs m1) nil) (xa-air-mod-attrs m1)))))))
 
 ;; Parse AIR-L text `txt`, verify input & output, run `xa-air-opt-hoist-inv-sel-fn`, and print.
-(def xa-air-opt-hoist-inv-sel-text ((txt str)) -> str
-  (let ((pr (xa-air-parse-str txt)))
-    (if (null (car pr)) (error (cdr pr))
-      (let* ((m (cdr pr)) (e0 (xa-air-verify-mod m))
-             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-his-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
-             (e1 (xa-air-verify-mod m1))
-             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
-        (xa-air-print-mod m1)))))
+(def xa-air-opt-hoist-inv-sel-text ((txt str)) -> str (xa-air-st-vmap-text txt xa-air-opt-hoist-inv-sel-fn))
 
 ;; Parse AIR-L text `txt`, verify input & output, run `xa-air-opt-split-packed-phi-fn`, and print.
-(def xa-air-opt-split-packed-phi-text ((txt str)) -> str
-  (let ((pr (xa-air-parse-str txt)))
-    (if (null (car pr)) (error (cdr pr))
-      (let* ((m (cdr pr)) (e0 (xa-air-verify-mod m))
-             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
-                   (xa-air-spp-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
-             (e1 (xa-air-verify-mod m1))
-             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
-        (xa-air-print-mod m1)))))
+(def xa-air-opt-split-packed-phi-text ((txt str)) -> str (xa-air-st-vmap-text txt xa-air-opt-split-packed-phi-fn))
 
 ;;; ============================================================================
 ;;; Lane B Dense AIR-L White-Box Selftests (`xa-air-opt-dense-selftest`)

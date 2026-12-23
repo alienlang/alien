@@ -14,21 +14,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import compiler_test_util :only (join-path))
+(import compiler_test_io :only (env-or report))
 
 ;; Parses a non-negative base-10 integer starting at `i` in `txt`.
 (def- parse-u64-at ((txt str) (i i64) (n i64) (acc i64)) -> i64

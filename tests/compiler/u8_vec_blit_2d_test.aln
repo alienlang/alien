@@ -22,59 +22,9 @@
 (import str :as s)
 (import sh :as sh)
 (import air_fixture_text :only (func-text))
-
-;; Non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Directory and file name joined.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Corpus dir for one bucket: the canonical nested `<root>/<bucket>` when it exists, else `<root>` itself (a flat
-;; REGRESS_DIR override holding the fixtures directly).
-(def- regress-bucket-dir ((root str) (bucket str)) -> str !fs-ro
-  (let ((nested (join-path root bucket)))
-    (if (sh/dir-p nested) nested root)))
-
-;; Prints one PASS/FAIL line (with a short detail on failure) and returns its failure count.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
-
-;; Prints a [SKIP] line for a check whose optional tool is missing; counts as no failure.
-(def- skip ((lbl str) (tool str)) -> i64 !io
-  (print (cat "[SKIP] " (cat lbl (cat ": " (cat tool " not found")))))
-  0)
-
-;; First line of `out` without its line ending.
-(def- first-line ((out str)) -> str
-  (let ((nl (string-find out "\n" 0)))
-    (if (fx< nl 0) out (sub out 0 nl))))
-
-;; Compiles src with `flags` (ending in an output flag) to `out` and runs `pre out args`: `(ok . stdout-or-error)`.
-(def- build-run ((alien str) (flags (list str)) (src str) (out str) (pre (list str)) (args (list str)))
-  -> (pair bool str) !exec
-  (let ((c (sh/exec-cmd (append (list alien "--file" src) (append flags (list out))) "")))
-    (if (not (fx= (at c 0) 0))
-      (cons nil (cat "compile failed: " (cat (at c 1) (at c 2))))
-      (let ((r (sh/exec-cmd (append pre (cons out args)) "")))
-        (if (fx= (at r 0) 0)
-          (cons t (at r 1))
-          (cons nil (cat "run failed rc=" (cat (str (at r 0)) (cat ": " (at r 2))))))))))
-
-;; Checks that a run printed `want` as its first line.
-(def- ck-line ((lbl str) (res (pair bool str)) (want str)) -> i64 !io
-  (ck (and (car res) (equal (first-line (cdr res)) want)) lbl (cdr res)))
-
-;; Node script running a wasm32-wasi module (argv[1]) through the WASI preview1 host, exiting with its exit code.
-(def- wasi-js () -> str
-  (cat "const fs=require('fs'),{WASI}=require('wasi');"
-       "(async()=>{const w=new WASI({version:'preview1',returnOnExit:true});"
-       "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
-       "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
-       "process.exitCode=w.start(i)||0;})().catch(e=>{console.error(String(e));process.exit(2);});"))
+(import compiler_test_util :only (all-found first-line join-path per-op wasi-js))
+(import compiler_test_io :only (alloc-bytes build-run env-or regress-bucket-dir skip trap-ok))
+(import compiler_test_check :only (check-corpus-wasm check-errors check-irv-files ck ck-line))
 
 ;; The corpus parity matrix of check 1 (one corpus, its .expected line `want`).
 (def- check-corpus ((alien str) (ev str) (qemu (? str)) (node (? str)) (src str) (want str) (work str)) -> i64
@@ -101,20 +51,6 @@
          (f8 (check-coff alien src work)))
     (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
 
-;; wasm32-wasi -O1 and -O2 runs of the corpus under node (its main printed at top level), or [SKIP].
-(def- check-corpus-wasm ((alien str) (node (? str)) (src str) (want str) (work str)) -> i64 (!io !fs !exec)
-  (if (null node)
-    (skip "corpus wasm32-wasi" "node")
-    (let* ((wsrc (join-path work "corpus_wasm.aln"))
-           (_w (write-file wsrc (cat (read-file src) "\n(print (main))\n")))
-           (pre (list node "-e" (wasi-js))))
-      (fx+ (ck-line "corpus wasm32-wasi -O1 (node)"
-                    (build-run alien (list "--target" "wasm32-wasi" "-O1" "--out-obj") wsrc (join-path work "c1.wasm") pre nil)
-                    want)
-           (ck-line "corpus wasm32-wasi -O2 (node)"
-                    (build-run alien (list "--target" "wasm32-wasi" "-O2" "--out-obj") wsrc (join-path work "c2.wasm") pre nil)
-                    want)))))
-
 ;; The corpus builds as a Win64 COFF object naming the copying and in-place entries of both builtins.
 (def- check-coff ((alien str) (src str) (work str)) -> i64 (!io !fs !exec)
   (let* ((obj (join-path work "corpus_win64.obj"))
@@ -123,33 +59,6 @@
          (names (list "rt_b_u8_vec_copy_str_2d" "rt_fbip_u8_vec_copy_str_2d" "rt_b_u8_vec_blit_2d" "rt_fbip_u8_vec_blit_2d")))
     (ck (and (fx= (at c 0) 0) (all-found bytes names)) "corpus x86-64-pc-windows-msvc -O2 COFF object"
         (cat (at c 1) (at c 2)))))
-
-;; True when every string of `names` occurs in `text`.
-(def- all-found ((text str) (names (list str))) -> bool
-  (cond
-    ((null names) t)
-    ((fx< (string-find text (car names) 0) 0) nil)
-    (t (all-found text (cdr names)))))
-
-;; The error corpus parity matrix of check 2 (xa-try is not a wasm32 capability, so wasm runs uncaught traps instead).
-(def- check-errors ((alien str) (ev str) (qemu (? str)) (src str) (want str) (work str)) -> i64 (!io !fs !exec)
-  (let* ((b (join-path work "errs"))
-         (f1 (ck-line "errors x86-64 -O1" (build-run alien (list "-O1" "--out-elf") src (cat b "_o1") nil (list "--call" "main"))
-                      want))
-         (f2 (ck-line "errors x86-64 -O2 --verify-ir"
-                      (build-run alien (list "-O2" "--verify-ir" "--out-elf") src (cat b "_o2") nil (list "--call" "main")) want))
-         (f3 (ck-line "errors x86-64 -O2 GC64K"
-                      (build-run alien (list "-O2" "--out-elf") src (cat b "_g") nil (list "--gc-size" "65536" "--call" "main"))
-                      want))
-         (f4 (if (null qemu)
-               (skip "errors aarch64 -O2" "qemu-aarch64")
-               (ck-line "errors aarch64 -O2 (qemu-aarch64)"
-                        (build-run alien (list "--target" "aarch64-linux" "-O2" "--out-elf") src (cat b "_a64") (list qemu)
-                                   (list "--call" "main"))
-                        want)))
-         (er (sh/exec-cmd (list ev "--eval-file" src "--call" "main") ""))
-         (f5 (ck (and (fx= (at er 0) 0) (equal (first-line (at er 1)) want)) "errors alien-eval" (cat (at er 1) (at er 2)))))
-    (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5))))
 
 ;; Uncaught-error programs `(label source message)`: each must fail with `message` on stderr on every target.
 (def- trap-programs () -> list
@@ -169,13 +78,6 @@
     (list "blit-2d wrong source type"
           "(def- h (x) x)\n(print (u8-vec-len (u8-vec-blit-2d (u8-vec-make 64 0) 0 8 (h 7) 0 8 4 4)))\n"
           "u8-vec operation expects a u8-vec, got integer")))
-
-;; Builds and runs one trap program on one target; true when it exits non-zero with `msg` on stderr.
-(def- trap-ok ((alien str) (flags (list str)) (src str) (out str) (pre (list str)) (msg str)) -> bool !exec
-  (let ((c (sh/exec-cmd (append (list alien "--file" src) (append flags (list out))) "")))
-    (and (fx= (at c 0) 0)
-         (let ((r (sh/exec-cmd (append pre (list out)) "")))
-           (and (not (fx= (at r 0) 0)) (fx>= (string-find (cat (at r 1) (at r 2)) msg 0) 0))))))
 
 ;; Uncaught traps of check 2 on x86-64 -O1/-O2, AArch64 -O2 and wasm32-wasi -O2 (each target that is available).
 (def- check-traps ((alien str) (qemu (? str)) (node (? str)) (progs list) (k i64) (work str) (fails i64)) -> i64
@@ -249,19 +151,6 @@
     "          ((equal w \"c\") (u8-vec-ref (spin-c (u8-vec-make 3686400 1) row n) 0))\n"
     "          ((equal w \"x\") (u8-vec-ref (spin-x (u8-vec-make 3686400 1) (u8-vec-make 65536 3) n) 0))\n"
     "          (t (spin-s (u8-vec-make 3686400 1) n 0)))))\n"))
-
-;; `ALLOC_BYTES` reported by `--gc-stats` in a run's output, or -1.
-(def- parse-alloc ((out str)) -> i64
-  (let ((i (string-find out "ALLOC_BYTES=" 0)))
-    (if (fx< i 0)
-      -1
-      (let ((j (string-find out " " (fx+ i 12))))
-        (int (sub out (fx+ i 12) (if (fx< j 0) (len out) j)))))))
-
-;; `ALLOC_BYTES` of one run of workload `w` at `n` iterations, or -1.
-(def- alloc-bytes ((pre (list str)) (bin str) (w str) (n i64)) -> i64 !exec
-  (let ((r (sh/exec-cmd (append pre (list bin "--gc-stats" "--call" "main" "--" w (str n))) "")))
-    (if (fx= (at r 0) 0) (parse-alloc (cat (at r 1) (at r 2))) -1)))
 
 ;; Heap bytes 1000 extra iterations of workload `w` allocate (-1 on a failed run).
 (def- alloc-delta ((pre (list str)) (bin str) (w str)) -> i64 !exec
@@ -407,14 +296,6 @@
               (check-irv-files irv srcs 0)
               (skip "alien-ir-verify --file" irv)))))
 
-;; alien-ir-verify --file on each corpus.
-(def- check-irv-files ((irv str) (srcs (list str)) (fails i64)) -> i64 (!io !exec)
-  (if (null srcs)
-    fails
-    (let ((r (sh/exec-cmd (list "timeout" "900" irv "--file" (car srcs)) "")))
-      (check-irv-files irv (cdr srcs)
-        (fx+ fails (ck (fx= (at r 0) 0) (cat "alien-ir-verify --file " (car srcs)) (cat (at r 1) (at r 2))))))))
-
 ;; The --bench program: argv `(variant iterations)`; prints `ns-per-op checksum`. Every variant writes an affine 1280x720
 ;; RGBA frame in place; the -loop variants are the per-row u8-vec-copy-str code the 2D builtins replace (a scroll row
 ;; loop reads a previous frame, since an affine frame cannot also be read as a string while it is updated).
@@ -458,10 +339,6 @@
     "         (row (bytes-from-tvec (u8-vec-make 256 7) 0 256)) (back (u8-vec-make 294912 5)) (prev (u8-vec-make 3686400 9))\n"
     "         (t0 (sys-time-ns)) (fb (run w n row back prev)) (t1 (sys-time-ns)))\n"
     "    (print (list (fx/ (fx- t1 t0) n) (u8-vec-sum fb)))))\n"))
-
-;; Per-operation difference of two whole-run measurements at n and 2n iterations (setup cancels), or -1.
-(def- per-op ((a i64) (b i64) (n i64)) -> i64
-  (if (or (fx< a 0) (fx< b 0)) -1 (fx/ (fx- b a) n)))
 
 ;; One timed bench run: `(ns-per-op alloc-bytes-per-op instructions-per-op)`, -1 for an unavailable field. Time is
 ;; measured inside the program around the loop; heap bytes and instructions are differences of n and 2n runs.

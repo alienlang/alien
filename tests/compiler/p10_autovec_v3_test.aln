@@ -7,15 +7,8 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
+(import compiler_test_util :only (extract-fn join-path))
+(import compiler_test_io :only (env-or))
 
 ;; Corpus part 1: vector fillers and f32/f64 elementwise & scalar-broadcast maps.
 (def- corpus-float-maps () -> str
@@ -195,15 +188,6 @@
     "  (print (sweep-f sa sb fa ks \"\"))\n"
     "  (print (sweep-i ia ib qa ks \"\"))\n"
     "  (print (nan-suite)))\n"))
-
-;; Extracts the AIR-L text of function `name` from `--emit-air-l` output.
-(def- extract-fn ((air str) (name str)) -> str
-  (let* ((needle (cat "  (func " (cat name " ")))
-         (p (string-find air needle 0)))
-    (if (fx< p 0)
-      ""
-      (let ((q (string-find air "\n  (func " (fx+ p 1))))
-        (sub air p (if (fx< q 0) (len air) q))))))
 
 ;; Checks one AIR-L assertion on function `fnm` (needle must appear) and prints PASS/FAIL.
 (def- chk-ir ((air str) (fnm str) (needle str) (lbl str)) -> i64 !io

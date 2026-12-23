@@ -20,6 +20,7 @@
 (import os.hal_types :as ht)
 (import os.hal_core :as hc)
 (import os.time :as tm)
+(import os_test_util :only (has-flag))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Helpers & Tool Discovery
@@ -30,24 +31,17 @@
   (let ((v (sh/getenv k)))
     (if (and (stringp v) (fx> (len v) 0)) v fb)))
 
-;; Locate a host executable via PATH or $HOME/.local/bin.
+;; Vetted host executable: sh/which, then an absolute-$HOME .local/bin copy passing sh/safe-exe-p; "" if absent.
 (def- find-tool ((name str)) -> str (!fs-ro !exec)
   (let ((p (sh/which name)))
     (if (and (stringp p) (fx> (len p) 0))
       p
       (let* ((home (env-or "HOME" ""))
-             (cand (if (fx> (len home) 0) (cat home "/.local/bin/" name) "")))
-        (if (and (fx> (len cand) 0) (sh/exists-p cand)) cand "")))))
+             (cand (if (s/starts-with home "/") (cat home "/.local/bin/" name) "")))
+        (if (sh/safe-exe-p cand) cand "")))))
 
 ;; Convert bool to 0/1 integer.
 (def- b01 ((b bool)) -> i64 (if b 1 0))
-
-;; Check if flag is present in argv list.
-(def- has-flag-p ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag-p (cdr args) flag))))
 
 ;; Convert a vector to a list preserving element order.
 (def- v2l-loop ((v vec) (i i64) (acc list)) -> list
@@ -760,8 +754,8 @@
 ;; Execute the complete freestanding T0 HAL verification and differential parity suite.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (req-a64 (has-flag-p args "--require-a64"))
-         (req-tools (or req-a64 (has-flag-p args "--require-tools")))
+         (req-a64 (has-flag args "--require-a64"))
+         (req-tools (or req-a64 (has-flag args "--require-tools")))
          (clang (find-tool "clang"))
          (lld (find-tool "ld.lld"))
          (readelf (find-tool "readelf"))

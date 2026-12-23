@@ -6,6 +6,7 @@
 ;; 4) Android aarch64-linux-android & x86-64-linux-android .eh_frame + .rela.eh_frame parity with 0-byte .text/.data/.bss drift
 
 (import sh)
+(import compiler_test_util :only (count-str rd-u-loop))
 
 ;; Run `argv` via sys-exec and return `(rc . combined-stdout-stderr)`.
 (def- run-cmd ((argv (list str))) -> any (!exec !try)
@@ -15,27 +16,27 @@
          (err (nth 2 r)))
     (cons rc (if (fx= (len err) 0) out (cat out "\n" err)))))
 
-;; Probe candidate paths for an optional external binary; return its path or nil.
-(def- find-tool ((cands (list str))) -> any (!fs-ro !try)
+;; First candidate path of an optional external binary that passes sh/safe-exe-p, or nil.
+(def- find-tool ((cands (list str))) -> any (!fs-ro !exec !try)
   (cond
     ((null cands) nil)
-    ((sh/file-p (car cands)) (car cands))
+    ((sh/safe-exe-p (car cands)) (car cands))
     (t (find-tool (cdr cands)))))
 
 ;; Locate `llvm-dwarfdump` if installed.
-(def- find-dwarfdump () -> any (!fs-ro !try)
+(def- find-dwarfdump () -> any (!fs-ro !exec !try)
   (find-tool (list "/opt/llvm/bin/llvm-dwarfdump" "/usr/bin/llvm-dwarfdump" "/usr/local/bin/llvm-dwarfdump")))
 
 ;; Locate `llvm-readobj` if installed.
-(def- find-readobj () -> any (!fs-ro !try)
+(def- find-readobj () -> any (!fs-ro !exec !try)
   (find-tool (list "/opt/llvm/bin/llvm-readobj" "/usr/bin/llvm-readobj" "/usr/local/bin/llvm-readobj")))
 
 ;; Locate `gdb` if installed.
-(def- find-gdb () -> any (!fs-ro !try)
+(def- find-gdb () -> any (!fs-ro !exec !try)
   (find-tool (list "/usr/local/bin/gdb" "/usr/bin/gdb")))
 
 ;; Locate `cc` if installed.
-(def- find-cc () -> any (!fs-ro !try)
+(def- find-cc () -> any (!fs-ro !exec !try)
   (find-tool (list "/usr/bin/cc" "/usr/bin/gcc" "/usr/local/bin/cc")))
 
 ;; Record a pass or fail with diagnostic detail; returns 0 on pass, 1 on fail.
@@ -47,11 +48,6 @@
 ;; True when `hay` contains `needle`.
 (def- has-str ((hay str) (needle str)) -> bool
   (fx>= (string-find hay needle 0) 0))
-
-;; Count non-overlapping occurrences of `needle` in `hay` starting at `pos`.
-(def- count-str ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-str hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; Parse a hex literal starting after `0x` at `pos` in `s`, stopping at the first non-hex character.
 (def- parse-hex-loop ((s str) (pos i64) (n i64) (acc i64)) -> i64
@@ -88,12 +84,6 @@
 ;; Read unsigned little-endian `w`-byte integer at offset `off` in byte string `b`.
 (def- rd-u ((b str) (off i64) (w i64)) -> i64
   (rd-u-loop b off 0 w 0))
-
-;; Tail-recursive accumulator for `rd-u`.
-(def- rd-u-loop ((b str) (off i64) (i i64) (w i64) (acc i64)) -> i64
-  (if (fx>= i w)
-    acc
-    (rd-u-loop b off (fx+ i 1) w (fxor acc (fxshl (char-code-at b (fx+ off i)) (fx* i 8))))))
 
 ;; Read NUL-terminated C string starting at `off` in `b`.
 (def- cstr-at ((b str) (off i64) (lim i64) (i i64)) -> str

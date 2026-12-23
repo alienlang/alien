@@ -38,6 +38,7 @@
 (import os.net_hal_link :as hlink)
 (import os.power :as pwr)
 (import os.power_xn :as pxn)
+(import net_test_util :only (digest32))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Harness & Builders
@@ -66,10 +67,6 @@
 ;; Find first slot ID owned by dom with cap-kind in broker state.
 (def- find-slot ((st cs/NetBrokerState) (dom i64) (kind i64)) -> i64
   (find-slot-loop (map-keys (cs/netbrokerstate-slots st)) (cs/netbrokerstate-slots st) dom kind))
-
-;; Construct a 32-byte non-zero deterministic digest filled with byte b.
-(def- digest32 ((b i64) (i i64) (sb !strbuf)) -> str
-  (if (fx>= i 32) (strbuf-to-str sb) (digest32 b (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ b i) 255)))))
 
 ;; Busy-wait on the real host monotonic clock until now >= target-ms (bounded iterations).
 (def- wait-until-ms ((target-ms i64) (rem i64)) -> i64 !io

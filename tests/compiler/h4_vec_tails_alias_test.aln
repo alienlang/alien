@@ -7,11 +7,7 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
-
-;; Return env var `name` or `fallback` when unset/empty.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+(import compiler_test_io :only (env-or))
 
 ;; Run a command and fail closed on non-zero exit, returning stdout.
 (def- must-exec ((cmd (list str)) (label str)) -> str (!io !exec !try)

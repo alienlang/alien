@@ -22,6 +22,7 @@
 (import os.whole_audit_v3 :as v3)
 (import os.whole_audit_v4 :as v4)
 (import os.net_wl_profiles :as wlp)
+(import os_test_text :only (count-sub))
 
 ;; Assert ok; print [FAIL] with msg and return nil on failure, else passed.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -354,10 +355,6 @@
                       "wos_all_caps_within_ceilings has no ADMIN exemption and every tier pins held to its rows" ok))
              (_ (sh/rm-rf tdir)))
         ok))))
-
-;; The number of occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str)) -> i64
-  (let ((i (s/index-of hay needle))) (if (fx< i 0) 0 (fx+ 1 (count-sub (sub hay (fx+ i (len needle)) (len hay)) needle)))))
 
 ;; Every byte of s from i on is ASCII.
 (def- ascii-p ((x str) (i i64)) -> bool

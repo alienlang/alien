@@ -5,6 +5,7 @@
 (import os_kvm_test_helpers :only (apply-elf-patches field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
 (import sh :as sh)
 (import str :as s)
+(import os_test_check :only (check-rc77-loop run-bad-cli))
 
 ;; Build the K3 multi-domain kernel image and VMM via kvm_md_build.aln, returning #(ok stdout stderr).
 (def- run-k3-build ((work str)) -> (vec any) (!fs-ro !exec)
@@ -324,28 +325,12 @@
     (list "--no-kvm" "witness")
     (list "probe" "extra")))
 
-;; Check every bad CLI vector exits 2 with "Usage:" on stderr; returns "" or first mismatch.
-(def- run-bad-cli ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
-  (if (null cases) ""
-    (let* ((argv (cons exe (car cases)))
-           (r (sh/exec-timeout 15 nil argv nil))
-           (ok (and (fx= (at r 0) 2) (s/contains (at r 2) "Usage:"))))
-      (if ok (run-bad-cli exe (cdr cases) (fx+ idx 1))
-        (cat "cli case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
-
 ;; Verify all 26 invalid CLI invocations exit 2 with Usage: on stderr.
 (def- check-cli-args ((work str)) -> sym (!fs-ro !exec !io)
   (let* ((cases (bad-cli-cases))
          (why (run-bad-cli (cat work "/kvm_md_bench") cases 0)))
     (report (fx= (len why) 0) "kvm_md_bench strict CLI parsing (exit 2 with Usage:)"
             (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " bad CLI cases exit 2") why))))
-
-;; Tail-recursive check verifying each argv returns exit code 77 (EXIT_NO_KVM).
-(def- check-rc77-loop ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
-  (if (null cases) ""
-    (let ((r (sh/exec-timeout 15 nil (cons exe (car cases)) nil)))
-      (if (fx= (at r 0) 77) (check-rc77-loop exe (cdr cases) (fx+ idx 1))
-        (cat "case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
 
 ;; Verify EXIT_NO_KVM (77) propagation for missing, /dev/null, directory, and FIFO KVM devices, plus rc=1 under KMD_REQUIRE_KVM=1.
 (def- check-no-kvm-77 ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
