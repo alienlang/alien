@@ -1230,7 +1230,7 @@
               (c3 (if (fx= (at c2e 0) 0)
                     (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                   (append tgt (list "-DAMPK_A64_BRIDGE_RUNTIME" "-DMLM_A64_SLAB_BYTES=3145728u"
-                                                                    "-DAMPK_NOLIBC_ALIEN_MAIN" "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                                    "-nostdlib" "-static" (cat "--ld-path=" lld))
                                                           (append (a64-c-units)
                                                                   (list (input-of "a64-bridge") (input-of "nolibc")
                                                                         alno mobj m3obj

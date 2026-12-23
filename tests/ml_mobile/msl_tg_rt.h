@@ -261,11 +261,6 @@ struct MslTgRt {
 
 #if defined(MSL_BRIDGE_COMMON_IMPL)
 extern "C" {
-void *msl_calloc(uint64_t n) { return std::calloc(1u, (size_t)n); }
-void msl_free(void *p) { std::free(p); }
-void msl_memset(void *p, int32_t v, uint64_t n) { std::memset(p, v, (size_t)n); }
-void msl_memcpy(void *d, const void *s, uint64_t n) { std::memcpy(d, s, (size_t)n); }
-int32_t msl_memcmp(const void *a, const void *b, uint64_t n) { return std::memcmp(a, b, (size_t)n); }
 uint32_t msl_c_fmaf(uint32_t a, uint32_t b, uint32_t c) { return ampk_f32_bits(std::fmaf(ampk_bits_f32(a), ampk_bits_f32(b), ampk_bits_f32(c))); }
 uint32_t msl_c_div_strict(uint32_t a, uint32_t b) { volatile float va = ampk_bits_f32(a), vb = ampk_bits_f32(b); return ampk_f32_bits(va / vb); }
 uint32_t msl_c_sqrt_f32(uint32_t x) { return ampk_f32_bits(ampk_sqrt_f32(ampk_bits_f32(x))); }
@@ -284,14 +279,6 @@ void msl_c_probe_vecs(void *x, void *y, void *w, void *b, void *wq, void *ct, vo
     ampk_metal_probe_ftz_vectors((float *)x, (float *)y, (float *)w, (float *)b, (uint8_t *)wq, (float *)ct, (float *)st);
 }
 void msl_c_probe_kv_row(uint32_t pos, int32_t q8, void *kv, void *vv) { ampk_metal_probe_ftz_kv_row(pos, q8, (float *)kv, (float *)vv); }
-int32_t msl_c_quant_a8_32(const void *x, uint64_t k, void *o) { return (int32_t)ampk_quant_a8_32_scalar((const float *)x, (size_t)k, (uint8_t *)o); }
-int32_t msl_c_quant_a8_256(const void *x, uint64_t k, void *o) { return (int32_t)ampk_quant_a8_256_scalar((const float *)x, (size_t)k, (uint8_t *)o); }
-uint32_t msl_c_dot_q4_0(const void *w, const void *a, uint64_t nb) { return ampk_f32_bits(ampk_dot_q4_0_a8_32_scalar((const uint8_t *)w, (const uint8_t *)a, (size_t)nb)); }
-uint32_t msl_c_dot_q8_0(const void *w, const void *a, uint64_t nb) { return ampk_f32_bits(ampk_dot_q8_0_a8_32_scalar((const uint8_t *)w, (const uint8_t *)a, (size_t)nb)); }
-uint32_t msl_c_dot_q4_k(const void *w, const void *a, uint64_t nb) { return ampk_f32_bits(ampk_dot_q4_k_a8_256_scalar((const uint8_t *)w, (const uint8_t *)a, (size_t)nb)); }
-uint32_t msl_c_dot_q6_k(const void *w, const void *a, uint64_t nb) { return ampk_f32_bits(ampk_dot_q6_k_a8_256_scalar((const uint8_t *)w, (const uint8_t *)a, (size_t)nb)); }
-uint32_t msl_c_cos_f32(uint32_t u) { return ampk_f32_bits(std::cos(ampk_bits_f32(u))); }
-uint32_t msl_c_sin_f32(uint32_t u) { return ampk_f32_bits(std::sin(ampk_bits_f32(u))); }
 }
 #endif /* MSL_BRIDGE_COMMON_IMPL */
 
