@@ -86,9 +86,9 @@
       (t (let ((nm (if (fx> (i32-vec-ref cnt (fxor (fxshl g 4) j)) 0) (fxor gmask (fxshr 32768 j)) gmask)))
            (store-used-from-cnt cnt g (fx+ j 1) nm top base sa)))))
 
-  ;; Unpacked 6-param backward LMS seeder for interior cur < n1 (no ncns packing, no wrap branch, PTW nogc).
+  ;; Unpacked 6-param backward LMS seeder for interior cur < n1 (no ncns packing, no wrap branch, PTW nogc, 0 tails BCE).
   (def- seed-lms-str-in ((s str) (cur i64) (nc i64) (ns i64) (tails !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx< cur 0)
+    (if (or (fx< (i32-vec-len tails) 256) (fx< cur 0))
       sa
       (let* ((c (byte s cur))
              (cs
@@ -114,9 +114,10 @@
           (seed-lms-str-in s (fx- n1 1) c 0 (i32-vec-set tails c0 p) (i32-vec-set sa p 0)))
         (seed-lms-str-in s (fx- n1 1) c cs tails sa))))
 
-  ;; 2x-MLP L-type cyclic predecessor induction directly from s (overlaps 2 u16 loads on active runs).
+  ;; 2x-MLP L-type cyclic predecessor induction directly from s (overlaps 2 u16 loads on active runs, 0 heads BCE).
   (def- induce-l-str ((s str) (i i64) (n i64) (n1 i64) (heads !i32-vec) (sa !i32-vec)) -> !i32-vec
     (cond
+      ((or (fx< (i32-vec-len heads) 256) (fx< i 0)) sa)
       ((fx<= (fx+ i 2) n)
        (let ((v0 (i32-vec-ref sa i)) (v1 (i32-vec-ref sa (fx+ i 1))))
          (cond
@@ -148,9 +149,10 @@
                     (entry (fxand (if (fx< c0 c1) (fxor j 1073741824) j) 2147483647)))
                (induce-l-str s (fx+ i 1) n n1 (i32-vec-set heads c1 (fxand (fx+ p 1) 16777215)) (i32-vec-set sa p entry))))))))
 
-  ;; 2x-MLP S-type cyclic predecessor induction right-to-left directly from s; tags LMS with bit 29 when tag != 0.
+  ;; 2x-MLP S-type cyclic predecessor induction right-to-left directly from s; tags LMS with bit 29 when tag != 0 (0 tails BCE).
   (def- induce-s-str ((s str) (i i64) (n1 i64) (tag i64) (tails !i32-vec) (sa !i32-vec)) -> !i32-vec
     (cond
+      ((fx< (i32-vec-len tails) 256) sa)
       ((fx>= i 1)
        (let ((v0 (i32-vec-ref sa i)) (v1 (i32-vec-ref sa (fx- i 1))))
          (cond
@@ -193,9 +195,10 @@
                     (entry (fxand (if (fx<= c0 c1) (fxor j 1073741824) (fxor j tag)) 2147483647)))
                (induce-s-str s (fx- i 1) n1 tag (i32-vec-set tails c1 p) (i32-vec-set sa1 p entry))))))))
 
-  ;; Pass-2 2x-MLP L-induce fusing BWT byte c0 into bits 20..27 of sa[p] and recording orig in sa[n] when j == 0.
+  ;; Pass-2 2x-MLP L-induce fusing BWT byte c0 into bits 20..27 of sa[p] and recording orig in sa[n] when j == 0 (0 heads BCE).
   (def- induce-l-bwt ((s str) (i i64) (n i64) (n1 i64) (heads !i32-vec) (sa !i32-vec)) -> !i32-vec
     (cond
+      ((or (fx< (i32-vec-len heads) 256) (fx< i 0)) sa)
       ((fx<= (fx+ i 2) n)
        (let ((v0 (i32-vec-ref sa i)) (v1 (i32-vec-ref sa (fx+ i 1))))
          (cond
@@ -234,9 +237,10 @@
                     ((sa1 !i32-vec) (if (fx= j 0) (i32-vec-set (i32-vec-set sa p entry) n p) (i32-vec-set sa p entry))))
                (induce-l-bwt s (fx+ i 1) n n1 (i32-vec-set heads c1 (fxand (fx+ p 1) 16777215)) sa1)))))))
 
-  ;; Pass-2 2x-MLP S-induce fusing BWT byte c0 into bits 20..27 of sa[p] and recording orig in sa[n1+1] when j == 0.
+  ;; Pass-2 2x-MLP S-induce fusing BWT byte c0 into bits 20..27 of sa[p] and recording orig in sa[n1+1] when j == 0 (0 tails BCE).
   (def- induce-s-bwt ((s str) (i i64) (n1 i64) (tails !i32-vec) (sa !i32-vec)) -> !i32-vec
     (cond
+      ((fx< (i32-vec-len tails) 256) sa)
       ((fx>= i 1)
        (let ((v0 (i32-vec-ref sa i)) (v1 (i32-vec-ref sa (fx- i 1))))
          (cond
@@ -308,27 +312,29 @@
                 ((and seen-l (fx= ta 1)) t)
                 (t (same-lms-str-slow s a1 b1 n (fx= ta 0))))))))
 
-  ;; Carry-byte interior cyclic LMS comparator: loads only 1 new byte per side per step (n1sl packs n1 | seen-l<<24).
+  ;; Carry-byte interior cyclic LMS comparator (st in n1sl>>24: 0=S-block, 1=seen-L, 2=in-L-run; skips repeated equal-run type scans).
   (def- same-lms-str-carry ((s str) (a i64) (b i64) (ca i64) (n1sl i64)) -> bool
-    (let ((n1 (fxand n1sl 16777215)) (seen-l (fxshr n1sl 24)))
+    (let ((n1 (fxand n1sl 16777215)) (st (fxshr n1sl 24)))
       (if (or (fx>= a n1) (fx>= b n1))
-        (same-lms-str-slow s a b (fx+ n1 1) (not (fx= seen-l 0)))
+        (same-lms-str-slow s a b (fx+ n1 1) (not (fx= st 0)))
         (let ((na (byte s (fx+ a 1))) (nb (byte s (fx+ b 1))))
           (cond
             ((not (fx= na nb))
-             (and (not (fx= seen-l 0))
+             (and (fx= st 1)
                   (fx= (cond ((fx< ca na) 1) ((fx> ca na) 0) (t (type-at-str s (fx+ a 1) (fx+ n1 1)))) 1)
                   (fx= (cond ((fx< ca nb) 1) ((fx> ca nb) 0) (t (type-at-str s (fx+ b 1) (fx+ n1 1)))) 1)))
             ((fx< ca na)
-             (if (not (fx= seen-l 0)) t (same-lms-str-carry s (fx+ a 1) (fx+ b 1) na n1)))
+             (if (fx= st 1) t (same-lms-str-carry s (fx+ a 1) (fx+ b 1) na n1)))
             ((fx> ca na)
              (same-lms-str-carry s (fx+ a 1) (fx+ b 1) na (fxor n1 16777216)))
+            ((not (fx= st 1))
+             (same-lms-str-carry s (fx+ a 1) (fx+ b 1) na n1sl))
             (t
              (let ((ta (type-at-str s (fx+ a 1) (fx+ n1 1)))
                    (tb (type-at-str s (fx+ b 1) (fx+ n1 1))))
                (cond ((not (fx= ta tb)) nil)
-                     ((and (not (fx= seen-l 0)) (fx= ta 1)) t)
-                     (t (same-lms-str-carry s (fx+ a 1) (fx+ b 1) na (if (fx= ta 0) (fxor n1 16777216) n1)))))))))))
+                     ((fx= ta 1) t)
+                     (t (same-lms-str-carry s (fx+ a 1) (fx+ b 1) na (fxor n1 33554432)))))))))))
 
   ;; Resolves interior LMS equality given already-loaded matching 3-byte prefix words wa, wb (zero redundant u32 loads!).
   (def- same-lms-str-u32 ((s str) (p i64) (prev i64) (n1 i64) (wa i64) (wb i64)) -> bool
@@ -345,7 +351,7 @@
          (if (not (fx= b3a b3b)) nil (same-lms-str-carry s (fx+ p 2) (fx+ prev 2) b2 n1)))
         (t (same-lms-str-carry s (fx+ p 1) (fx+ prev 1) b1 n1)))))
 
-  ;; Interior LMS naming loop (i >= 1, prev >= 0): single u32 load per side resolves 3-byte diffs inline and passes (wa, wb)!
+  ;; Interior LMS naming loop (i >= 1, prev >= 0): resolves 3-byte diffs AND length-3 LMS matches inline without calling helper!
   (def- name-lms-str-go ((s str) (n1 i64) (m i64) (i i64) (pn i64) (sa !i32-vec)) -> !i32-vec
     (if (fx>= i m)
       (i32-vec-set sa (fx+ n1 1) (fxshr pn 30))
@@ -357,7 +363,10 @@
                      (let ((wa (bytes-u32-at s p)) (wb (bytes-u32-at s prev)))
                        (if (not (fx= (fxand wa 16777215) (fxand wb 16777215)))
                          nil
-                         (same-lms-str-u32 s p prev n1 wa wb)))
+                         (let ((b0 (fxand wa 255)) (b1 (fxand (fxshr wa 8) 255)) (b2 (fxand (fxshr wa 16) 255)))
+                           (if (and (fx< b0 b1) (fx> b1 b2) (fx< b2 (fxshr wa 24)) (fx< b2 (fxshr wb 24)))
+                             t
+                             (same-lms-str-u32 s p prev n1 wa wb)))))
                      (same-lms-str-slow s p prev (fx+ n1 1) nil)))
              (n-new (if same name (fx+ name 1))))
         (name-lms-str-go s n1 m (fx+ i 1) (fxor p (fxshl (fx+ n-new 1) 30))
@@ -406,7 +415,7 @@
             (seed-lms-vec tv (fx- cur 1) c n1 (i32-vec-set (i32-vec-set sa ti p) p (fxand lms 2147483647))))
           (seed-lms-vec tv (fx- cur 1) (fxor c (fxshl cs 30)) n1 sa)))))
 
-  ;; 5-param 2x-MLP L-type cyclic induction for reduced vector tv[0..n) using in-place heads at sa[n+1..n+1+alpha) (0 alloc!).
+  ;; 5-param 2x-MLP L-type cyclic induction for reduced vector tv[0..n) with branchless interior >=2 fast path (0 alloc!).
   (def- induce-l-vec ((tv &i32-vec) (i i64) (n i64) (n1 i64) (sa !i32-vec)) -> !i32-vec
     (let ((bbase (fx+ n 1)))
       (cond
@@ -414,13 +423,10 @@
         ((fx< (fx+ i 1) n)
          (let ((v0 (i32-vec-ref sa i)) (v1 (i32-vec-ref sa (fx+ i 1))))
            (cond
-             ((and (or (fx< v0 0) (fx>= v0 1073741824)) (or (fx< v1 0) (fx>= v1 1073741824)))
-              (induce-l-vec tv (fx+ i 2) n n1 sa))
-             ((and (fx>= v0 0) (fx< v0 1073741824) (fx>= v1 0) (fx< v1 1073741824))
-              (let* ((j0 (if (fx= v0 0) n1 (fx- v0 1))) (j1 (if (fx= v1 0) n1 (fx- v1 1)))
+             ((and (fx>= v0 2) (fx< v0 1073741824) (fx>= v1 2) (fx< v1 1073741824))
+              (let* ((j0 (fx- v0 1)) (j1 (fx- v1 1))
                      (c10 (i32-vec-ref tv j0)) (c11 (i32-vec-ref tv j1))
-                     (c00 (i32-vec-ref tv (if (fx= j0 0) n1 (fx- j0 1))))
-                     (c01 (i32-vec-ref tv (if (fx= j1 0) n1 (fx- j1 1))))
+                     (c00 (i32-vec-ref tv (fx- j0 1))) (c01 (i32-vec-ref tv (fx- j1 1)))
                      (hi0 (fx+ bbase c10)) (p0 (i32-vec-ref sa hi0))
                      (e0 (fxand (if (fx< c00 c10) (fxor j0 1073741824) j0) 2147483647)))
                 (if (fx= p0 (fx+ i 1))
@@ -429,6 +435,8 @@
                          ((sa1 !i32-vec) (i32-vec-set (i32-vec-set sa hi0 (fxand (fx+ p0 1) 16777215)) p0 e0))
                          (hi1 (fx+ bbase c11)) (p1 (i32-vec-ref sa1 hi1)))
                     (induce-l-vec tv (fx+ i 2) n n1 (i32-vec-set (i32-vec-set sa1 hi1 (fxand (fx+ p1 1) 16777215)) p1 e1))))))
+             ((and (or (fx< v0 0) (fx>= v0 1073741824)) (or (fx< v1 0) (fx>= v1 1073741824)))
+              (induce-l-vec tv (fx+ i 2) n n1 sa))
              ((and (fx>= v0 0) (fx< v0 1073741824))
               (let* ((j (if (fx= v0 0) n1 (fx- v0 1))) (c1 (i32-vec-ref tv j))
                      (c0 (i32-vec-ref tv (if (fx= j 0) n1 (fx- j 1)))) (hi (fx+ bbase c1)) (p (i32-vec-ref sa hi))
@@ -447,7 +455,7 @@
                     (entry (fxand (if (fx< c0 c1) (fxor j 1073741824) j) 2147483647)))
                (i32-vec-set sa p entry))))))))
 
-  ;; 5-param 2x-MLP S-type cyclic induction for reduced vector tv[0..n) using in-place tails at sa[n1+2..n1+2+alpha) (0 alloc!).
+  ;; 5-param 2x-MLP S-type cyclic induction for reduced vector tv[0..n) with branchless interior >=2 fast path (0 alloc!).
   (def- induce-s-vec ((tv &i32-vec) (i i64) (n1 i64) (tag i64) (sa !i32-vec)) -> !i32-vec
     (let ((bbase (fx+ n1 2)))
       (cond
@@ -455,15 +463,13 @@
         ((fx> i 0)
          (let ((v0 (i32-vec-ref sa i)) (v1 (i32-vec-ref sa (fx- i 1))))
            (cond
-             ((and (fx< v0 1073741824) (fx< v1 1073741824))
-              (induce-s-vec tv (fx- i 2) n1 tag sa))
-             ((and (fx>= v0 1073741824) (fx>= v1 1073741824))
+             ((and (fx>= v0 1073741824) (fx>= v1 1073741824)
+                   (fx>= (fxand v0 536870911) 2) (fx>= (fxand v1 536870911) 2))
               (let* ((u0 (fxand v0 536870911)) (u1 (fxand v1 536870911))
                      ((sa1 !i32-vec) (i32-vec-set sa i u0))
-                     (j0 (if (fx= u0 0) n1 (fx- u0 1))) (j1 (if (fx= u1 0) n1 (fx- u1 1)))
+                     (j0 (fx- u0 1)) (j1 (fx- u1 1))
                      (c10 (i32-vec-ref tv j0)) (c11 (i32-vec-ref tv j1))
-                     (c00 (i32-vec-ref tv (if (fx= j0 0) n1 (fx- j0 1))))
-                     (c01 (i32-vec-ref tv (if (fx= j1 0) n1 (fx- j1 1))))
+                     (c00 (i32-vec-ref tv (fx- j0 1))) (c01 (i32-vec-ref tv (fx- j1 1)))
                      (ti0 (fx+ bbase c10)) (p0 (fxand (fx- (i32-vec-ref sa1 ti0) 1) 16777215))
                      (e0 (fxand (if (fx<= c00 c10) (fxor j0 1073741824) (fxor j0 tag)) 2147483647)))
                 (if (fx= p0 (fx- i 1))
@@ -472,6 +478,8 @@
                          ((sa2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set sa1 ti0 p0) p0 e0) (fx- i 1) u1))
                          (ti1 (fx+ bbase c11)) (p1 (fxand (fx- (i32-vec-ref sa2 ti1) 1) 16777215)))
                     (induce-s-vec tv (fx- i 2) n1 tag (i32-vec-set (i32-vec-set sa2 ti1 p1) p1 e1))))))
+             ((and (fx< v0 1073741824) (fx< v1 1073741824))
+              (induce-s-vec tv (fx- i 2) n1 tag sa))
              ((fx>= v0 1073741824)
               (let* ((u (fxand v0 536870911)) ((sa1 !i32-vec) (i32-vec-set sa i u))
                      (j (if (fx= u 0) n1 (fx- u 1))) (c1 (i32-vec-ref tv j))
@@ -496,22 +504,23 @@
                     (entry (fxand (if (fx<= c0 c1) (fxor j 1073741824) (fxor j tag)) 2147483647)))
                (i32-vec-set sa1 p entry))))))))
 
-  ;; Compares two cyclic LMS substrings of reduced vector tv[0..n) carrying current symbol ca (1 load/side/step!).
-  (def- same-lms-vec-loop ((tv &i32-vec) (a i64) (b i64) (ca i64) (n i64) (seen-l bool)) -> bool
+  ;; Compares two cyclic LMS substrings of reduced vector tv[0..n) (st: 0=S-block, 1=seen-L, 2=in-L-run; skips repeated equal-run type scans).
+  (def- same-lms-vec-loop ((tv &i32-vec) (a i64) (b i64) (ca i64) (n i64) (st i64)) -> bool
     (let* ((a1 (if (fx= (fx+ a 1) n) 0 (fx+ a 1)))
            (b1 (if (fx= (fx+ b 1) n) 0 (fx+ b 1)))
            (na (i32-vec-ref tv a1)) (nb (i32-vec-ref tv b1)))
       (cond
         ((not (fx= na nb))
-         (and seen-l
+         (and (fx= st 1)
               (fx= (cond ((fx< ca na) 1) ((fx> ca na) 0) (t (type-at-vec tv a1 n))) 1)
               (fx= (cond ((fx< ca nb) 1) ((fx> ca nb) 0) (t (type-at-vec tv b1 n))) 1)))
-        ((fx< ca na) (if seen-l t (same-lms-vec-loop tv a1 b1 na n nil)))
-        ((fx> ca na) (same-lms-vec-loop tv a1 b1 na n t))
+        ((fx< ca na) (if (fx= st 1) t (same-lms-vec-loop tv a1 b1 na n 0)))
+        ((fx> ca na) (same-lms-vec-loop tv a1 b1 na n 1))
+        ((not (fx= st 1)) (same-lms-vec-loop tv a1 b1 na n st))
         (t (let ((ta (type-at-vec tv a1 n)) (tb (type-at-vec tv b1 n)))
              (cond ((not (fx= ta tb)) nil)
-                   ((and seen-l (fx= ta 1)) t)
-                   (t (same-lms-vec-loop tv a1 b1 na n (fx= ta 0)))))))))
+                   ((fx= ta 1) t)
+                   (t (same-lms-vec-loop tv a1 b1 na n 2))))))))
 
   ;; Names sorted LMS substrings in reduced vector tv[0..n), packing (name << 1) | (p & 1) into sa[m + (p >> 1)].
   (def- name-lms-vec ((tv &i32-vec) (n1 i64) (m i64) (i i64) (pn i64) (sa !i32-vec)) -> !i32-vec
@@ -523,7 +532,7 @@
              (cp (i32-vec-ref tv p))
              (same (and (fx>= prev 0)
                         (fx= cp (i32-vec-ref tv prev))
-                        (same-lms-vec-loop tv p prev cp (fx+ n1 1) nil)))
+                        (same-lms-vec-loop tv p prev cp (fx+ n1 1) 0)))
              (n-new (if same name (fx+ name 1))))
         (name-lms-vec tv n1 m (fx+ i 1) (fxor p (fxshl (fx+ n-new 1) 30))
                       (i32-vec-set sa (fx+ m (fxshr p 1)) (fxand (fxor (fxshl n-new 1) (fxand p 1)) 2147483647))))))
@@ -532,9 +541,9 @@
   (def- direct-sa ((tv &i32-vec) (i i64) (m i64) (sa !i32-vec)) -> !i32-vec
     (if (fx>= i m) sa (direct-sa tv (fx+ i 1) m (i32-vec-set sa (i32-vec-ref tv i) i))))
 
-  ;; Scatters sorted LMS indices from sa[0..m) via tbuf[m..2m) into bucket tails of sa[0..n) right-to-left.
+  ;; Scatters sorted LMS indices from sa[0..m) via tbuf[m..2m) into bucket tails of sa[0..n) right-to-left (0 tails BCE).
   (def- scatter-lms-str ((s str) (tbuf &i32-vec) (i i64) (m i64) (tails !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx< i 0) sa
+    (if (or (fx< (i32-vec-len tails) 256) (fx< i 0)) sa
       (let* ((p (i32-vec-ref tbuf (fx+ m (i32-vec-ref sa i))))
              ((sa1 !i32-vec) (i32-vec-set sa i -1))
              (c (byte s p))
