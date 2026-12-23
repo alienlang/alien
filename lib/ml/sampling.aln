@@ -187,6 +187,17 @@
                  (lid-f (f64-vec-ref heap (fx+ l2 1))))
             (topk-heap-drain nsz (topk-sift-down 0 nsz (f64->int lid-f) lid-f lv heap) nacc))))))
 
+  ;; Single-pass zero-alloc 4-param greedy argmax returning raw i64 (>=0 best-id, -1 empty, -2 NaN, -3 +Inf).
+  (def- greedy-scan-fast ((xs (list f64)) (idx i64) (best-id i64) (best-v f64)) -> i64
+    (if (null xs)
+      best-id
+      (let ((x (car xs)))
+        (cond
+          ((f64> x best-v)
+           (if (f64= (f64- x x) 0.0) (greedy-scan-fast (cdr xs) (fx+ idx 1) idx x) -3))
+          ((f64= x x) (greedy-scan-fast (cdr xs) (fx+ idx 1) best-id best-v))
+          (t -2)))))
+
   ;; Unified single-pass stages 1-5: collects all candidates (k=0), tracks greedy argmax (k=1), or maintains a size-k min-heap (k>=2).
   (def- stage123-scan ((logits (list f64)) (mask (? (list bool))) (idx i64)
                        (seen (? (map i64 i64))) (rep f64) (freq f64) (pres f64)
@@ -435,6 +446,7 @@
           scaled))))
 
   ;; Shared 9-stage core with input validation, returning ('onehot . best-id), ('vec . f64-vec), or ('err . msg).
+  ;; Fast-paths unmasked, unpenalized greedy (temp == 0.0) in one 4-param pass (zero heap alloc).
   (def- sample-pipeline-core ((logits (list f64)) (cfg SamplingConfig)
                               (seen (map i64 i64)) (valid-mask (? (list bool)))
                               (vocab-size i64)) -> (pair sym any)
@@ -451,30 +463,37 @@
                   (history (if (or (fx= (len seen) 0)
                                    (and (f64= rep 1.0) (f64= freq 0.0) (f64= pres 0.0)))
                              nil seen))
-                  (temp (samplingconfig-temperature cfg))
-                  (k (samplingconfig-top-k cfg))
-                  (use-heap (or (f64= temp 0.0) (and (fx>= k 1) (fx<= k 512) (fx< k vocab-size)
-                                                     (or (fx> k 1) (f64= temp 1.0)))))
-                  (hk (if (f64= temp 0.0) 1 k))
-                  (ht (if (f64= temp 0.0) 1.0 temp))
-                  (hr (if use-heap
-                        (stage123-scan logits valid-mask 0 history rep freq pres ht hk 0
-                                       (f64-vec-make (fxshl hk 1) 0.0) nil)
-                        (cons 'overflow nil))))
-             (cond
-               ((or (eq (car hr) 'onehot) (eq (car hr) 'err)) hr)
-               ((eq (car hr) 'ok) (cons 'vec (ranked-probs-vec (cdr hr) cfg vocab-size)))
-               (t
-                (let ((s123 (stage123-scan logits valid-mask 0 history rep freq pres 1.0 0 0 (f64-vec-make 0 0.0) nil)))
-                  (if (not (eq (car s123) 'collect))
-                    s123
-                    (let ((scaled (scale-cands (cdr s123) temp)))
-                      (if (or (fx= k 1) (null (cdr scaled)))
-                        (let ((first (car scaled)))
-                          (cons 'onehot (best-candidate-loop (cdr scaled) (car first) (cdr first))))
-                        (let ((after-k (merge-runs-all (make-runs-loop scaled nil)
-                                                       (if (or (fx= k 0) (fx>= k vocab-size)) -1 k))))
-                          (cons 'vec (ranked-probs-vec after-k cfg vocab-size)))))))))))))))
+                  (temp (samplingconfig-temperature cfg)))
+             (if (and (f64= temp 0.0) (null history) (null valid-mask))
+               (let ((gid (greedy-scan-fast logits 0 -1 (num/f64-ninf))))
+                 (cond
+                   ((fx>= gid 0) (cons 'onehot gid))
+                   ((fx= gid -2) (cons 'err "ERR NON_FINITE: NaN in logits"))
+                   ((fx= gid -3) (cons 'err "ERR NON_FINITE: +Inf in logits"))
+                   (t (cons 'err "grammar mask empty"))))
+               (let* ((k (samplingconfig-top-k cfg))
+                      (use-heap (or (f64= temp 0.0) (and (fx>= k 1) (fx<= k 512) (fx< k vocab-size)
+                                                         (or (fx> k 1) (f64= temp 1.0)))))
+                      (hk (if (f64= temp 0.0) 1 k))
+                      (ht (if (f64= temp 0.0) 1.0 temp))
+                      (hr (if use-heap
+                            (stage123-scan logits valid-mask 0 history rep freq pres ht hk 0
+                                           (f64-vec-make (fxshl hk 1) 0.0) nil)
+                            (cons 'overflow nil))))
+                 (cond
+                   ((or (eq (car hr) 'onehot) (eq (car hr) 'err)) hr)
+                   ((eq (car hr) 'ok) (cons 'vec (ranked-probs-vec (cdr hr) cfg vocab-size)))
+                   (t
+                    (let ((s123 (stage123-scan logits valid-mask 0 history rep freq pres 1.0 0 0 (f64-vec-make 0 0.0) nil)))
+                      (if (not (eq (car s123) 'collect))
+                        s123
+                        (let ((scaled (scale-cands (cdr s123) temp)))
+                          (if (or (fx= k 1) (null (cdr scaled)))
+                            (let ((first (car scaled)))
+                              (cons 'onehot (best-candidate-loop (cdr scaled) (car first) (cdr first))))
+                            (let ((after-k (merge-runs-all (make-runs-loop scaled nil)
+                                                           (if (or (fx= k 0) (fx>= k vocab-size)) -1 k))))
+                              (cons 'vec (ranked-probs-vec after-k cfg vocab-size)))))))))))))))))
 
   ;; Execute the canonical 9-stage pipeline and return ('ok . probs) of length vocab_size, or ('err . msg).
   (def sample-probs ((logits (list f64)) (cfg SamplingConfig)
@@ -552,7 +571,9 @@
   (def sample-token ((logits (list f64)) (cfg SamplingConfig)
                      (seen (map i64 i64)) (valid-mask (? (list bool)))
                      (stream-id i64) (step i64)) -> (pair sym any)
-    (let* ((vocab-size (len logits))
+    (let* ((vocab-size (if (and (pairp logits) (null valid-mask) (f64= (samplingconfig-temperature cfg) 0.0)
+                                (fx= (len seen) 0))
+                         1 (len logits)))
            (core (sample-pipeline-core logits cfg seen valid-mask vocab-size)))
       (cond
         ((eq (car core) 'onehot) (cons 'ok (cdr core)))

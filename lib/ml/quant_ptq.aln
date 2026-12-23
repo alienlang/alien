@@ -464,39 +464,63 @@
        (cons 'err (cat where ": bias contains non-finite value")))
       (t (cons 'ok bias))))
 
-  ;; Validates and packs i64-vec qd in [-127, 127] into affine !f64-vec dst in a single pass.
-  ;; Every partial sum of products in [-16129, 16129] over k <= 33,554,432 stays < 2^40 << 2^53 (exact in f64).
-  (def- validate-pack-f64-loop ((where str) (what str) (qd i64-vec) (i i64) (n i64) (dst !f64-vec)) -> (pair sym any)
-    (if (fx>= i n)
-      (cons 'ok dst)
-      (let ((x (i64-vec-ref qd i)))
-        (if (and (fx>= x -127) (fx<= x 127))
-          (validate-pack-f64-loop where what qd (fx+ i 1) n (f64-vec-set dst i (f64 x)))
-          (cons 'err (cat where ": " what " data out of [-127, 127]"))))))
+  ;; Packs pre-validated i64-vec qd in [-127, 127] into affine !f64-vec dst (zero cons/ipa_ret bloat).
+  (def- pack-i8-f64-loop ((qd i64-vec) (i i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx< i 0) dst (pack-i8-f64-loop qd (fx- i 1) (f64-vec-set dst i (f64 (i64-vec-ref qd i))))))
 
-  ;; Validates shape, scale vector, and [-127, 127] range for QuantWeightPC or QuantAct, packing into f64-vec in one pass.
+  ;; Validates shape, scale vector, and [-127, 127] range, packing into u8-vec (pack-u8=t) or f64-vec (pack-u8=nil).
   (def- validate-quant-packed ((where str) (what str) (qd i64-vec) (sc f64-vec)
-                               (rows i64) (cols i64) (need-s i64)) -> (pair sym any)
-    (cond
-      ((not (shape-matches-p (i64-vec-len qd) rows cols))
-       (cons 'err (cat where ": invalid " what " shape")))
-      ((not (fx= (f64-vec-len sc) need-s))
-       (cons 'err (cat where ": " what " scales length mismatch")))
-      ((not (all-pos-finite-p sc 0 need-s))
-       (cons 'err (cat where ": " what " scales must be finite and positive")))
-      (t
-       (validate-pack-f64-loop where what qd 0 (i64-vec-len qd)
-                               (f64-vec-make (i64-vec-len qd) 0.0)))))
+                               (rows i64) (cols i64) (need-s i64) (pack-u8 bool)) -> (pair sym any)
+    (let ((n (i64-vec-len qd)))
+      (cond
+        ((not (shape-matches-p n rows cols))
+         (cons 'err (cat where ": invalid " what " shape")))
+        ((not (fx= (f64-vec-len sc) need-s))
+         (cons 'err (cat where ": " what " scales length mismatch")))
+        ((not (all-pos-finite-p sc 0 need-s))
+         (cons 'err (cat where ": " what " scales must be finite and positive")))
+        ((not (all-i64-in-range-p qd 0 n -127 127))
+         (cons 'err (cat where ": " what " data out of [-127, 127]")))
+        (pack-u8 (cons 'ok (pack-i8-u8-loop qd (fx- n 1) (u8-vec-make n 0))))
+        (t (cons 'ok (pack-i8-f64-loop qd (fx- n 1) (f64-vec-make n 0.0)))))))
 
   ;; Validates a QuantWeightPC operand and packs validated qdata into f64-vec in a single pass.
   (def- validate-quant-weight-f64 ((where str) (qw QuantWeightPC)) -> (pair sym any)
     (validate-quant-packed where "quantized weight" (quantweightpc-qdata qw) (quantweightpc-scales qw)
-                           (quantweightpc-rows qw) (quantweightpc-cols qw) (quantweightpc-rows qw)))
+                           (quantweightpc-rows qw) (quantweightpc-cols qw) (quantweightpc-rows qw) nil))
 
-  ;; Validates a QuantAct operand and packs validated qdata into f64-vec in a single pass.
-  (def- validate-quant-act-f64 ((qa QuantAct)) -> (pair sym any)
-    (validate-quant-packed "matmul-w8a8-ref" "quantized activation" (quantact-qdata qa) (quantact-scales qa)
-                           (quantact-rows qa) (quantact-cols qa) (if (quantact-dynamic-p qa) (quantact-rows qa) 1)))
+  ;; Packs pre-validated i64-vec qd in [-127, 127] into affine !u8-vec dst (zero cons/ipa_ret bloat).
+  (def- pack-i8-u8-loop ((qd i64-vec) (i i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx< i 0) dst (pack-i8-u8-loop qd (fx- i 1) (u8-vec-set dst i (fxand (i64-vec-ref qd i) 255)))))
+
+  ;; Exact signed-int8 dot product over packed u8-vec slices a[ab..ab+k) and w[wb..wb+k) (16-wide v.sdot).
+  (def- dot-s8-u8v ((a u8-vec) (ab i64) (w u8-vec) (wb i64) (j i64) (k i64) (acc i64)) -> i64
+    (if (fx>= j k) acc
+      (let ((sa (fx- (fxxor (u8-vec-ref a (fx+ ab j)) 128) 128))
+            (sw (fx- (fxxor (u8-vec-ref w (fx+ wb j)) 128) 128)))
+        (dot-s8-u8v a ab w wb (fx+ j 1) k (fx+ acc (fx* sa sw))))))
+
+  ;; Computes one raw row of W8A8 integer dots over packed u8-vecs (chunked at 524,272 for overflow safety).
+  (def- matmul-w8a8-u8-cols ((qa u8-vec) (ab i64) (qw u8-vec) (ob i64) (wb i64) (c i64) (n i64) (k i64)
+                             (out !f64-vec)) -> !f64-vec
+    (if (fx>= c n) out
+      (let ((d (if (fx<= k 524272) (dot-s8-u8v qa ab qw wb 0 k 0) (dot-s8-u8v-chunk qa ab qw wb k 0))))
+        (matmul-w8a8-u8-cols qa ab qw ob (fx+ wb k) (fx+ c 1) n k (f64-vec-set out (fx+ ob c) (f64 d))))))
+
+  ;; Rare >524,272-lane chunked wrapper for dot-s8-u8v.
+  (def- dot-s8-u8v-chunk ((a u8-vec) (ab i64) (w u8-vec) (wb i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 524272) (fx+ acc (dot-s8-u8v a ab w wb 0 rem 0))
+      (dot-s8-u8v-chunk a (fx+ ab 524272) w (fx+ wb 524272) (fx- rem 524272)
+                        (fx+ acc (dot-s8-u8v a ab w wb 0 524272 0)))))
+
+  ;; Computes all rows of W8A8 matmul over packed u8-vecs sharing apply-row-post.
+  (def- matmul-w8a8-u8-rows ((qa u8-vec) (as f64-vec) (dyn bool) (qw u8-vec) (ws f64-vec) (bias any)
+                             (r i64) (m i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r m) out
+      (let* ((a-scale (f64-vec-ref as (if dyn r 0)))
+             ((out1 !f64-vec) (matmul-w8a8-u8-cols qa (fx* r k) qw (fx* r n) 0 0 n k out))
+             ((out2 !f64-vec) (apply-row-post out1 (fx* r n) (fx- n 1) a-scale ws bias)))
+        (matmul-w8a8-u8-rows qa as dyn qw ws bias (fx+ r 1) m n k out2))))
 
   ;; Computes dot product of f64 rows a[abase..abase+k) and w[wbase..wbase+k).
   (def- dot-f64-row ((a f64-vec) (abase i64) (w f64-vec) (wbase i64) (j i64) (k i64) (acc f64)) -> f64
@@ -583,50 +607,55 @@
         (t
          (cons 'ok (matmul-f64-rows a w bias 0 m n k (f64-vec-make (fx* m n) 0.0)))))))
 
-  ;; Computes overflow/underflow-safe W8A16 cell dot product over f64-unpacked int8 weights wf.
-  ;; phase=2 checks column extremum weights (hidx, lidx) and dispatches to single-pass phase=3 over row-hl[0..2k) or phase=0/1.
-  (def- w8a16-cell-dot ((a f64-vec) (abase i64) (wf f64-vec) (wbase i64) (ws f64-vec) (c i64) (phase i64)
-                        (j i64) (k i64) (hmax f64) (lmax f64) (hacc f64) (lacc f64)
-                        (hidx i64) (lidx i64) (row-hl f64-vec)) -> f64
+  ;; Fast 2-band W8A16 dot over prescaled row-hl[0..2k) against wf[wb..wb+k) (triggers 4-wide AVX2 lv3, 0 ULP diff).
+  (def- w8a16-dot-hl-fast ((row-hl f64-vec) (wf f64-vec) (wb i64) (j i64) (k i64)
+                           (ha f64) (la f64) (hmax f64) (lmax f64) (wsc f64)) -> f64
+    (if (fx>= j k)
+      (f64+ (if (f64= hmax 0.0) 0.0 (scale-two-f64 ha hmax wsc))
+            (if (f64= lmax 0.0) 0.0 (scale-two-f64 la lmax wsc)))
+      (let ((wv (f64-vec-ref wf (fx+ wb j))))
+        (w8a16-dot-hl-fast row-hl wf wb (fx+ j 1) k
+                           (f64+ ha (f64* (f64-vec-ref row-hl j) wv))
+                           (f64+ la (f64* (f64-vec-ref row-hl (fx+ k j)) wv))
+                           hmax lmax wsc))))
+
+  ;; Slow fallback for W8A16 columns whose row-extremum weight is zero (exact column-specific band extrema).
+  (def- w8a16-cell-dot-slow ((a f64-vec) (abase i64) (wf f64-vec) (wbase i64) (wsc f64) (phase i64)
+                             (j i64) (k i64) (hmax f64) (lmax f64) (hacc f64) (lacc f64)) -> f64
     (cond
-      ((fx= phase 2)
-       (if (and (or (f64= hmax 0.0) (not (f64= (f64-vec-ref wf (fx+ wbase hidx)) 0.0)))
-                (or (f64= lmax 0.0) (not (f64= (f64-vec-ref wf (fx+ wbase lidx)) 0.0))))
-         (w8a16-cell-dot a abase wf wbase ws c 3 0 k hmax lmax 0.0 0.0 hidx lidx row-hl)
-         (w8a16-cell-dot a abase wf wbase ws c 0 0 k 0.0 0.0 0.0 0.0 hidx lidx row-hl)))
       ((fx= phase 0)
        (cond
          ((fx>= j k)
           (if (and (f64= hmax 0.0) (f64= lmax 0.0)) 0.0
-            (w8a16-cell-dot a abase wf wbase ws c 1 0 k hmax lmax 0.0 0.0 hidx lidx row-hl)))
+            (w8a16-cell-dot-slow a abase wf wbase wsc 1 0 k hmax lmax 0.0 0.0)))
          ((f64= (f64-vec-ref wf (fx+ wbase j)) 0.0)
-          (w8a16-cell-dot a abase wf wbase ws c 0 (fx+ j 1) k hmax lmax 0.0 0.0 hidx lidx row-hl))
+          (w8a16-cell-dot-slow a abase wf wbase wsc 0 (fx+ j 1) k hmax lmax 0.0 0.0))
          (t
-          (let* ((v (f64-vec-ref a (fx+ abase j)))
-                 (ab (if (f64< v 0.0) (f64- 0.0 v) v)))
+          (let ((ab (num/f64-abs (f64-vec-ref a (fx+ abase j)))))
             (if (not (f64< ab 1.0))
-              (w8a16-cell-dot a abase wf wbase ws c 0 (fx+ j 1) k (if (f64> ab hmax) ab hmax) lmax 0.0 0.0 hidx lidx row-hl)
-              (w8a16-cell-dot a abase wf wbase ws c 0 (fx+ j 1) k hmax (if (f64> ab lmax) ab lmax) 0.0 0.0 hidx lidx row-hl))))))
+              (w8a16-cell-dot-slow a abase wf wbase wsc 0 (fx+ j 1) k (if (f64> ab hmax) ab hmax) lmax 0.0 0.0)
+              (w8a16-cell-dot-slow a abase wf wbase wsc 0 (fx+ j 1) k hmax (if (f64> ab lmax) ab lmax) 0.0 0.0))))))
       ((fx>= j k)
-       (let ((wsc (f64-vec-ref ws c)))
-         (f64+ (if (f64= hmax 0.0) 0.0 (scale-two-f64 hacc hmax wsc))
-               (if (f64= lmax 0.0) 0.0 (scale-two-f64 lacc lmax wsc)))))
-      ((fx= phase 3)
-       (let ((wv (f64-vec-ref wf (fx+ wbase j))))
-         (w8a16-cell-dot a abase wf wbase ws c 3 (fx+ j 1) k hmax lmax
-                         (f64+ hacc (f64* (f64-vec-ref row-hl j) wv))
-                         (f64+ lacc (f64* (f64-vec-ref row-hl (fx+ k j)) wv)) hidx lidx row-hl)))
+       (f64+ (if (f64= hmax 0.0) 0.0 (scale-two-f64 hacc hmax wsc))
+             (if (f64= lmax 0.0) 0.0 (scale-two-f64 lacc lmax wsc))))
       (t
        (let ((wv (f64-vec-ref wf (fx+ wbase j))))
          (if (f64= wv 0.0)
-           (w8a16-cell-dot a abase wf wbase ws c 1 (fx+ j 1) k hmax lmax hacc lacc hidx lidx row-hl)
+           (w8a16-cell-dot-slow a abase wf wbase wsc 1 (fx+ j 1) k hmax lmax hacc lacc)
            (let* ((av (f64-vec-ref a (fx+ abase j)))
-                  (ab (if (f64< av 0.0) (f64- 0.0 av) av)))
-             (if (not (f64< ab 1.0))
-               (w8a16-cell-dot a abase wf wbase ws c 1 (fx+ j 1) k hmax lmax
-                               (f64+ hacc (f64* (f64/ av hmax) wv)) lacc hidx lidx row-hl)
-               (w8a16-cell-dot a abase wf wbase ws c 1 (fx+ j 1) k hmax lmax
-                               hacc (f64+ lacc (f64* (f64/ av lmax) wv)) hidx lidx row-hl))))))))
+                  (hi (not (f64< (num/f64-abs av) 1.0))))
+             (w8a16-cell-dot-slow a abase wf wbase wsc 1 (fx+ j 1) k hmax lmax
+                                  (if hi (f64+ hacc (f64* (f64/ av hmax) wv)) hacc)
+                                  (if hi lacc (f64+ lacc (f64* (f64/ av lmax) wv))))))))))
+
+  ;; Dispatches overflow/underflow-safe W8A16 cell dot: lv3 2-band path or zero-extremum fallback.
+  (def- w8a16-cell-dot ((a f64-vec) (abase i64) (wf f64-vec) (wbase i64) (ws f64-vec) (c i64)
+                        (k i64) (hmax f64) (lmax f64) (hidx i64) (lidx i64) (row-hl f64-vec)) -> f64
+    (let ((wsc (f64-vec-ref ws c)))
+      (if (and (or (f64= hmax 0.0) (not (f64= (f64-vec-ref wf (fx+ wbase hidx)) 0.0)))
+               (or (f64= lmax 0.0) (not (f64= (f64-vec-ref wf (fx+ wbase lidx)) 0.0))))
+        (w8a16-dot-hl-fast row-hl wf wbase 0 k 0.0 0.0 hmax lmax wsc)
+        (w8a16-cell-dot-slow a abase wf wbase wsc 0 0 k 0.0 0.0 0.0 0.0))))
 
   ;; Scans row A[ab..ab+k) for band extrema (phase 0) and prescales both bands into dst[0..2k) (phase 1).
   (def- w8a16-prep-row ((a f64-vec) (ab i64) (k i64) (phase i64) (j i64)
@@ -659,7 +688,7 @@
                            (r i64) (c i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= c n)
       out
-      (let* ((scaled (w8a16-cell-dot a (fx* r k) wf (fx* c k) ws c 2 0 k hmax lmax 0.0 0.0 hidx lidx row-hl))
+      (let* ((scaled (w8a16-cell-dot a (fx* r k) wf (fx* c k) ws c k hmax lmax hidx lidx row-hl))
              (v (if (null bias) scaled (f64+ scaled (f64-vec-ref bias c)))))
         (matmul-w8a16-cols a wf ws bias hmax hidx lmax lidx row-hl r (fx+ c 1) n k
                            (f64-vec-set out (fx+ (fx* r n) c) v)))))
@@ -700,24 +729,18 @@
          (cons 'ok (matmul-w8a16-rows a (cdr vw) (quantweightpc-scales qw)
                                       bias 0 m n k (f64-vec-make (fx* m n) 0.0)))))))
 
-  ;; Computes all rows of W8A8 matmul over exact f64-packed INT8 arrays using the shared 2-col core.
-  (def- matmul-w8a8-f64-rows ((qa f64-vec) (as f64-vec) (dyn bool) (qw f64-vec) (ws f64-vec) (bias any)
-                              (r i64) (m i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= r m)
-      out
-      (let* ((a-scale (f64-vec-ref as (if dyn r 0)))
-             ((out1 !f64-vec) (matmul-f64-raw-cols qa qw r 0 n k out))
-             ((out2 !f64-vec) (apply-row-post out1 (fx* r n) (fx- n 1) a-scale ws bias)))
-        (matmul-w8a8-f64-rows qa as dyn qw ws bias (fx+ r 1) m n k out2))))
-
-  ;; Pure W8A8 reference matmul: exact integer dot products (exact in f64 for k <= 33M) rescaled by a_scale * w_scale + bias.
+  ;; Pure W8A8 reference matmul: exact integer dot products (16-wide v.sdot u8-vec, chunked at 524,272 for all k).
   (def matmul-w8a8-ref ((qa QuantAct) (qw QuantWeightPC) (bias any)) -> (pair sym any)
     (let* ((m (quantact-rows qa))
            (ka (quantact-cols qa))
            (n (quantweightpc-rows qw))
            (kw (quantweightpc-cols qw))
-           (va (validate-quant-act-f64 qa))
-           (vw (if (eq (car va) 'err) va (validate-quant-weight-f64 "matmul-w8a8-ref" qw)))
+           (va (validate-quant-packed "matmul-w8a8-ref" "quantized activation"
+                                      (quantact-qdata qa) (quantact-scales qa)
+                                      m ka (if (quantact-dynamic-p qa) m 1) t))
+           (vw (if (eq (car va) 'err) va
+                 (validate-quant-packed "matmul-w8a8-ref" "quantized weight"
+                                        (quantweightpc-qdata qw) (quantweightpc-scales qw) n kw n t)))
            (vb (if (eq (car vw) 'err) vw (validate-bias "matmul-w8a8-ref" bias n))))
       (cond
         ((eq (car va) 'err) va)
@@ -728,9 +751,9 @@
         ((not (out-shape-ok-p m n))
          (cons 'err "matmul-w8a8-ref: output size m * n exceeds 33554432 packed-vector limit"))
         (t
-         (cons 'ok (matmul-w8a8-f64-rows (cdr va) (quantact-scales qa) (quantact-dynamic-p qa)
-                                         (cdr vw) (quantweightpc-scales qw)
-                                         bias 0 m n ka (f64-vec-make (fx* m n) 0.0)))))))
+         (cons 'ok (matmul-w8a8-u8-rows (cdr va) (quantact-scales qa) (quantact-dynamic-p qa)
+                                        (cdr vw) (quantweightpc-scales qw)
+                                        bias 0 m n ka (f64-vec-make (fx* m n) 0.0)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Calibration quality metrics (SQNR, cosine similarity, MAE, max abs, RMSE)

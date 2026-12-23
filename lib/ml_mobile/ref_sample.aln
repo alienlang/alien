@@ -13,15 +13,9 @@
     (let ((magic 6755399441055744.0))
       (f64- (f64+ v magic) magic)))
 
-  ;; Exact binary64 power of two 2^n for non-negative n by squaring (every normal power of 2 is exact).
-  (def- pow2-pos ((base f64) (n i64) (acc f64)) -> f64
-    (if (fx<= n 0)
-      acc
-      (pow2-pos (f64* base base) (fxshr n 1) (if (fx= (fxand n 1) 1) (f64* acc base) acc))))
-
-  ;; Build exact binary64 power of two 2^k for k in [-1022, 1023].
+  ;; Build exact binary64 power of two 2^k for k in [-1022, 1023] in O(1) via IEEE-754 exponent bit-shift.
   (def- pow2-f64 ((k i64)) -> f64
-    (if (fx>= k 0) (pow2-pos 2.0 k 1.0) (pow2-pos 0.5 (fx- 0 k) 1.0)))
+    (bits->f64 (u64-shl (fx+ k 1023) 52)))
 
   ;; Scale positive binary64 p in [0.5, 2.0] by 2^k (handles normal and subnormal k in [-1074, 1024]).
   (def- scale-pow2-f64 ((p f64) (k i64)) -> f64
@@ -93,82 +87,6 @@
   (def- finite-f64-p ((x f64)) -> bool
     (and (f64= x x) (f64= (f64- x x) 0.0)))
 
-  ;; Build penalized eligible candidates from f64 logits (each converted from binary32) in O(V) time.
-  ;; Returns (ok-p . cands); ok-p is nil when any eligible logit is non-finite (matches ampk_sample.c AMPK_ERR_NONFINITE).
-  (def- build-cands ((logits (list f64)) (mask (? (list bool))) (hset (map i64 bool)) (rp f64)
-                     (id i64) (acc (list Cand))) -> (pair bool (list Cand))
-    (if (null logits)
-      (cons t (reverse acc))
-      (let* ((el (if (null mask) t (car mask)))
-             (next-mask (if (null mask) nil (cdr mask)))
-             (l0 (car logits)))
-        (cond
-          ((not el) (build-cands (cdr logits) next-mask hset rp (fx+ id 1) acc))
-          ((not (finite-f64-p l0)) (cons nil nil))
-          (t
-           (let ((l1 (if (has hset id)
-                       (if (f64> l0 0.0) (f64/ l0 rp) (f64* l0 rp))
-                       l0)))
-             (if (not (finite-f64-p l1))
-               (cons nil nil)
-               (build-cands (cdr logits) next-mask hset rp (fx+ id 1) (cons (make-cand id l1) acc)))))))))
-
-  ;; Candidate comparator: descending val, lowest id first among ties.
-  (def- cand-before ((a Cand) (b Cand)) -> bool
-    (or (f64> (cand-val a) (cand-val b))
-        (and (f64= (cand-val a) (cand-val b)) (fx< (cand-id a) (cand-id b)))))
-
-  ;; Tail-recursive reverse-append of reversed prefix onto sorted tail.
-  (def- rev-append-cands ((rev (list Cand)) (tail (list Cand))) -> (list Cand)
-    (if (null rev) tail (rev-append-cands (cdr rev) (cons (car rev) tail))))
-
-  ;; Tail-recursive merge of two sorted candidate runs (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- merge-cands-loop ((a (list Cand)) (b (list Cand)) (acc (list Cand))) -> (list Cand)
-    (cond
-      ((null a) (rev-append-cands acc b))
-      ((null b) (rev-append-cands acc a))
-      ((cand-before (car a) (car b)) (merge-cands-loop (cdr a) b (cons (car a) acc)))
-      (t (merge-cands-loop a (cdr b) (cons (car b) acc)))))
-
-  ;; Seed bottom-up merge sort with 2-element ordered runs (O(1) stack).
-  (def- make-cand-runs ((xs (list Cand)) (acc (list (list Cand)))) -> (list (list Cand))
-    (cond
-      ((null xs) acc)
-      ((null (cdr xs)) (cons xs acc))
-      (t (let ((a (car xs)) (b (car (cdr xs))))
-           (make-cand-runs (cdr (cdr xs))
-                           (cons (if (cand-before a b) (list a b) (list b a)) acc))))))
-
-  ;; Pairwise-merge adjacent sorted runs in one bottom-up pass (O(1) stack).
-  (def- merge-cand-pass ((runs (list (list Cand))) (acc (list (list Cand)))) -> (list (list Cand))
-    (cond
-      ((null runs) acc)
-      ((null (cdr runs)) (cons (car runs) acc))
-      (t (merge-cand-pass (cdr (cdr runs))
-                          (cons (merge-cands-loop (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Bottom-up merge sort of candidates by cand-before (strictly O(1) call stack under --wasm-no-tail-call).
-  (def- sort-cands-runs ((runs (list (list Cand)))) -> (list Cand)
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (sort-cands-runs (merge-cand-pass runs nil)))))
-
-  ;; Sort candidates descending by val, ascending by id on ties.
-  (def- sort-cands ((xs (list Cand))) -> (list Cand)
-    (if (or (null xs) (null (cdr xs))) xs (sort-cands-runs (make-cand-runs xs nil))))
-
-  ;; Take at most k elements from list.
-  (def- take-cands ((xs (list Cand)) (k i64) (acc (list Cand))) -> (list Cand)
-    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-cands (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
-  ;; Greedy argmax: lowest id among maximal penalized logits (temperature == 0).
-  (def- argmax-cands ((xs (list Cand)) (best Cand)) -> i64
-    (if (null xs)
-      (cand-id best)
-      (let ((c (car xs)))
-        (argmax-cands (cdr xs) (if (cand-before c best) c best)))))
-
   ;; Compute `e_i = exp((l_i - l_0) / temp)` in sorted order and accumulate `Z`.
   (def- softmax-exps ((xs (list Cand)) (l0 f64) (temp f64) (z f64) (acc (list Cand))) -> (pair f64 (list Cand))
     (if (null xs)
@@ -209,8 +127,91 @@
         (cand-id c)
         (pick-cdf (cdr xs) target s1))))
 
+  ;; Candidate comparator: descending val, lowest id first among ties.
+  (def- cand-before ((a Cand) (b Cand)) -> bool
+    (or (f64> (cand-val a) (cand-val b))
+        (and (f64= (cand-val a) (cand-val b)) (fx< (cand-id a) (cand-id b)))))
+
+  ;; Tail-recursive reverse-append of reversed prefix onto tail (O(1) stack).
+  (def- rev-app-c ((rev (list Cand)) (tail (list Cand))) -> (list Cand)
+    (if (null rev) tail (rev-app-c (cdr rev) (cons (car rev) tail))))
+
+  ;; Inserts Cand c into an ascending-worst list (head = worst of top-k) keeping length <= k (zero f64-vec runtime).
+  (def- topk-ins-asc ((c Cand) (xs (list Cand)) (acc (list Cand))) -> (list Cand)
+    (cond
+      ((null xs) (rev-app-c (cons c acc) nil))
+      ((cand-before (car xs) c) (rev-app-c (cons c acc) xs))
+      (t (topk-ins-asc c (cdr xs) (cons (car xs) acc)))))
+
+  ;; Tail-recursive merge of two descending Cand runs (used only for rare top-k == 0 or top-k > 64).
+  (def- merge-c-loop ((a (list Cand)) (b (list Cand)) (acc (list Cand))) -> (list Cand)
+    (cond
+      ((null a) (rev-app-c acc b))
+      ((null b) (rev-app-c acc a))
+      ((cand-before (car a) (car b)) (merge-c-loop (cdr a) b (cons (car a) acc)))
+      (t (merge-c-loop a (cdr b) (cons (car b) acc)))))
+
+  ;; Bottom-up pairwise merge pass for rare full-vocab sort (O(1) stack).
+  (def- merge-c-pass ((runs (list (list Cand))) (acc (list (list Cand)))) -> (list (list Cand))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-c-pass (cdr (cdr runs)) (cons (merge-c-loop (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Bottom-up merge sort for rare top-k == 0 or top-k > 64.
+  (def- sort-c-runs ((runs (list (list Cand)))) -> (list Cand)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (sort-c-runs (merge-c-pass runs nil)))))
+
+  ;; Seed single-element runs for rare full-vocab sort (strictly typed, O(1) stack).
+  (def- wrap-c-runs ((xs (list Cand)) (acc (list (list Cand)))) -> (list (list Cand))
+    (if (null xs) acc (wrap-c-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Unified single-pass scan (strict-types clean, single tail call): k=0 greedy, 1<=k<=64 threshold top-k, k<0 collect.
+  ;; Returns (status . (best-id . cands)).
+  (def- sample-scan ((logits (list f64)) (mask (? (list bool))) (hset (? (map i64 bool))) (rp f64)
+                     (id i64) (k i64) (sz i64) (best-id i64) (rv f64) (top (list Cand)))
+    -> (pair i64 (pair i64 (list Cand)))
+    (if (null logits)
+      (cond
+        ((fx= k 0) (if (fx< best-id 0) (cons 9 (cons -1 nil)) (cons 0 (cons best-id nil))))
+        ((null top) (cons 9 (cons -1 nil)))
+        ((fx> k 0) (cons 0 (cons -1 (reverse top))))
+        (t (cons 0 (cons -1 (sort-c-runs (wrap-c-runs top nil))))))
+      (let ((el (if (null mask) t (car mask)))
+            (nm (if (null mask) nil (cdr mask))))
+        (if (not el)
+          (sample-scan (cdr logits) nm hset rp (fx+ id 1) k sz best-id rv top)
+          (let* ((l0 (car logits))
+                 (l1 (if (and (not (null hset)) (has hset id))
+                       (if (f64> l0 0.0) (f64/ l0 rp) (f64* l0 rp))
+                       l0)))
+            (if (not (and (finite-f64-p l0) (finite-f64-p l1)))
+              (cons 5 (cons -1 nil))
+              (let* ((ins-p (cond
+                              ((fx= k 0) nil)
+                              ((fx< k 0) t)
+                              ((fx< sz k) t)
+                              ((f64< l1 rv) nil)
+                              (t (cand-before (make-cand id l1) (car top)))))
+                     (ntop (cond
+                             ((not ins-p) top)
+                             ((fx< k 0) (cons (make-cand id l1) top))
+                             (t (topk-ins-asc (make-cand id l1) (if (fx< sz k) top (cdr top)) nil))))
+                     (nsz (if (and ins-p (fx> k 0) (fx< sz k)) (fx+ sz 1) sz))
+                     (take-g (and (fx= k 0) (or (fx< best-id 0) (f64> l1 rv))))
+                     (nbest (if take-g id best-id))
+                     (nrv (cond (take-g l1) ((and ins-p (fx> k 0)) (cand-val (car ntop))) (t rv))))
+                (sample-scan (cdr logits) nm hset rp (fx+ id 1) k nsz nbest nrv ntop))))))))
+
+  ;; Take at most k elements from list (needed when top-k > 64).
+  (def- take-c ((xs (list Cand)) (k i64) (acc (list Cand))) -> (list Cand)
+    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-c (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
   ;; Section 7.7 parameter check + full sampling pipeline.
-  ;; Returns `(status . token-id)`: status 0 = AMPK_OK, 1 = AMPK_ERR_ARG, 9 = AMPK_ERR_MASKED.
+  ;; Returns `(status . token-id)`: status 0 = AMPK_OK, 1 = AMPK_ERR_ARG, 5 = AMPK_ERR_NONFINITE, 9 = AMPK_ERR_MASKED.
   (def sample-step ((logits (list f64)) (mask (? (list bool))) (hist (list i64))
                     (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64)
                     (seed-lo i64) (seed-hi i64) (pos-lo i64) (pos-hi i64)) -> (pair i64 i64)
@@ -225,23 +226,27 @@
              (not (and (f64-ge rp 1.0) (f64-le rp 10.0))))
          (cons 1 -1))
         (t
-         (let* ((hset (history-set hist (map)))
-                (cr (build-cands logits mask hset rp 0 nil))
-                (cands (cdr cr)))
+         (let* ((hset (if (or (null hist) (f64= rp 1.0)) nil (history-set hist (map))))
+                (hk (cond ((f64= temp 0.0) 0) ((and (fx>= top-k 1) (fx<= top-k 64)) top-k) (t -1)))
+                (hr (sample-scan logits mask hset rp 0 hk 0 -1 0.0 nil)))
            (cond
-             ((not (car cr)) (cons 5 -1))
-             ((null cands) (cons 9 -1))
-             ((f64= temp 0.0) (cons 0 (argmax-cands (cdr cands) (car cands))))
+             ((not (fx= (car hr) 0)) (cons (car hr) -1))
+             ((fx= hk 0) (cons 0 (car (cdr hr))))
              (t
-              (let* ((sorted (sort-cands cands))
-                     (kept-k (if (fx= top-k 0) sorted (take-cands sorted top-k nil)))
-                     (l0 (cand-val (car kept-k)))
-                     (sm (softmax-exps kept-k l0 temp 0.0 nil))
-                     (probs (norm-probs (cdr sm) (car sm) nil))
-                     (kept-p (if (f64= top-p 1.0) probs (filter-top-p probs top-p 0.0 nil)))
-                     (p0 (cand-val (car kept-p)))
-                     (kept-m (if (f64= min-p 0.0) kept-p (filter-min-p kept-p (f64* min-p p0) nil)))
-                     (tot (sum-probs kept-m 0.0))
-                     (u (philox-u64-uniform seed-lo seed-hi pos-lo pos-hi)))
-                (cons 0 (pick-cdf kept-m (f64* u tot) 0.0))))))))))
+              (let* ((cands (cdr (cdr hr)))
+                     (kept (if (and (fx< hk 0) (fx> top-k 0)) (take-c cands top-k nil) cands)))
+                (sample-from-kept kept temp top-p min-p seed-lo seed-hi pos-lo pos-hi)))))))))
+
+  ;; Shared post-top-k softmax, top-p, min-p, and Philox CDF sampling stage.
+  (def- sample-from-kept ((kept-k (list Cand)) (temp f64) (top-p f64) (min-p f64)
+                          (seed-lo i64) (seed-hi i64) (pos-lo i64) (pos-hi i64)) -> (pair i64 i64)
+    (let* ((l0 (cand-val (car kept-k)))
+           (sm (softmax-exps kept-k l0 temp 0.0 nil))
+           (probs (norm-probs (cdr sm) (car sm) nil))
+           (kept-p (if (f64= top-p 1.0) probs (filter-top-p probs top-p 0.0 nil)))
+           (p0 (cand-val (car kept-p)))
+           (kept-m (if (f64= min-p 0.0) kept-p (filter-min-p kept-p (f64* min-p p0) nil)))
+           (tot (sum-probs kept-m 0.0))
+           (u (philox-u64-uniform seed-lo seed-hi pos-lo pos-hi)))
+      (cons 0 (pick-cdf kept-m (f64* u tot) 0.0))))
 )
