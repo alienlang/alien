@@ -39,9 +39,6 @@ AM_IOS_LEAF_HIDDEN int64_t am_ios_s_dl_op(uint8_t *fifo_base, int64_t fifo_len, 
 AM_IOS_LEAF_HIDDEN int64_t am_ios_s_amev_write(uint8_t *dst_base, int64_t dst_len, const uint8_t *str_base, int64_t str_len, const int64_t *hdr, const int64_t *rec);
 AM_IOS_LEAF_HIDDEN int64_t am_ios_s_event_op(const uint32_t *nodes, const uint32_t *ids, uint32_t *aux, const uint8_t *str_base, int64_t str_len, int64_t *meta);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_q4(double x);
-AM_IOS_LEAF_HIDDEN double am_uikit_s_clamp_finite(double x, double lo, double hi, double fb);
-AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_clamp_round(double x, double lo, double hi, double fb);
-AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_pinch_q8(double scale, double start, int64_t begin);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_weight_idx(int64_t w);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_rgba_dark(int64_t rgba);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_magic_ok(const uint8_t *d_base, int64_t d_len);
@@ -77,6 +74,13 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_gate(const uint8_t *d_base, int64_t d_
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_prop_state(uint32_t *st, int64_t op, int64_t p, int64_t x);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_slot(uint16_t *hs, int64_t *st, const uint16_t *h, int64_t op);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_press_plan(int64_t phase, int64_t flags, double *out);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_gesture_bind(int64_t ev, int64_t kind, double *out);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_gesture_fire(int64_t slot, int64_t state, double *gv, uint32_t *q);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_list_state(int64_t *st, int64_t op, const int64_t *w,
+                                                 int64_t a, int64_t b, int64_t c);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_z_place(int64_t *zp, int64_t at, int64_t i, int64_t z, int64_t cnt);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_text_state(uint32_t *ts, int64_t op, int64_t a);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_photo_next(int64_t pk, int64_t off, uint8_t *out_base, int64_t out_len);
 #ifdef __cplusplus
 }
 #endif
