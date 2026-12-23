@@ -1652,8 +1652,11 @@
       (list alien "--target" "wasm32-none" "--file" src-f "--out-obj" o "--leaf-align" "16"))
     (w32-fail "4g: reject --allow-priv-isa on wasm32-none" "--allow-priv-isa"
       (list alien "--target" "wasm32-none" "--file" src-f "--out-obj" o "--allow-priv-isa"))
-    (w32-fail "4h: reject --verify-ir on wasm32-none" "--verify-ir"
-      (list alien "--target" "wasm32-none" "--file" src-f "--out-obj" o "--verify-ir"))
+    (w32-fail "4g2: reject --allow-crc32 on wasm32-none (CLI validation, without --verify-ir)"
+      "--allow-crc32 is not supported on wasm32-none"
+      (list alien "--target" "wasm32-none" "--file" src-f "--out-obj" o "--allow-crc32"))
+    (w32-ok "4h: --verify-ir on wasm32-none runs the independent --verify-wasm-fs object audit"
+      (list alien "--target" "wasm32-none" "--file" src-f "--out-obj" (cat d "/verified.o") "--verify-ir"))
     (w32-fail "4i: x86-64-none still rejects --lib" "does not support --lib"
       (list alien "--target" "x86-64-none" "--lib" "--file" src-f "--out-obj" o))
     (let ((f-mmio (cat d "/mmio.aln")) (f-atom (cat d "/atom.aln"))
