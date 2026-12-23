@@ -246,11 +246,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 @implementation AMUIKitDisplayLinkProxy
 - (void)onTick:(CADisplayLink *)link {
   AMUIKitViewController *vc = self.target;
-  if (vc) {
+  if (vc)
     [vc onAnimDisplayLink:link];
-  } else {
+  else
     [link invalidate];
-  }
 }
 @end
 
@@ -309,6 +308,10 @@ static AMUIKitViewController *VC(void *p) {
 }
 static AMUIKitNode *N(AMUIKitViewController *v, uint32_t i) {
   return v ? node_map_get(&v->_nodes, i) : nil;
+}
+/* x as a UIView, else nil (a native sheet's NSNull modalViews entry). */
+static UIView *asView(id x) {
+  return [x isKindOfClass:UIView.class] ? (UIView *)x : nil;
 }
 static char nodeIdKey;
 static AMUIKitNode *nodeForView(AMUIKitViewController *vc, UIView *v) {
@@ -387,7 +390,6 @@ static void mountNativeHostedViewIfReady(AMUIKitViewController *vc, AMUIKitNode 
     hv = f.createBlock(n.nativeKind, n.nativeConfig ?: @"", vc, emit);
   } @catch (NSException *ex) {
     (void)ex;
-    hv = nil;
   }
   if (hv) {
     hv.frame = n.view.bounds;
@@ -463,15 +465,12 @@ static uint64_t cancelImageLoad(AMUIKitViewController *vc, AMUIKitNode *n) {
 /* Dismisses every native sheet, then drops the presentation entries above keep (a native sheet's NSNull entry has no
  * overlay view); am_uikit_s_pres_plan keeps entries only while no native sheet is presented. */
 static void dropModals(AMUIKitViewController *vc, NSUInteger keep) {
-  for (AMUIKitSheetController *sc in vc.presentedSheets) {
+  for (AMUIKitSheetController *sc in vc.presentedSheets)
     if (sc.presentingViewController)
       [sc dismissViewControllerAnimated:NO completion:nil];
-  }
   [vc.presentedSheets removeAllObjects];
   while (vc.modalViews.count > keep) {
-    id top = vc.modalViews.lastObject;
-    if ([top isKindOfClass:UIView.class])
-      [(UIView *)top removeFromSuperview];
+    [asView(vc.modalViews.lastObject) removeFromSuperview];
     [vc.modalViews removeLastObject];
   }
 }
@@ -516,9 +515,8 @@ static void resetPooledView(UIView *v) {
   BOOL clearedContents = (ly.contents != nil);
   if (clearedContents) ly.contents = nil;
   if (ly.cornerRadius != 0.0) ly.cornerRadius = 0.0;
-  if (@available(iOS 13.0, *)) {
-    if (ly.cornerCurve != kCACornerCurveCircular) ly.cornerCurve = kCACornerCurveCircular;
-  }
+  if (ly.cornerCurve != kCACornerCurveCircular)
+    ly.cornerCurve = kCACornerCurveCircular;
   if (ly.borderWidth != 0.0) ly.borderWidth = 0.0;
   if (ly.borderColor != NULL) ly.borderColor = NULL;
   if (ly.shadowOpacity != 0.0f) ly.shadowOpacity = 0.0f;
@@ -533,9 +531,8 @@ static void resetPooledView(UIView *v) {
   v.accessibilityIdentifier = nil;
   v.accessibilityTraits = UIAccessibilityTraitNone;
   if (!CGRectEqualToRect(v.frame, CGRectZero)) v.frame = CGRectZero;
-  if (clearedContents && ![v isKindOfClass:UIImageView.class] && ![v isKindOfClass:UILabel.class]) {
+  if (clearedContents && ![v isKindOfClass:UIImageView.class] && ![v isKindOfClass:UILabel.class])
     [v setNeedsDisplay];
-  }
 }
 /* Reuse the newest pooled view (ui_destroy refills each pool up to 64), else allocate a fresh cls instance. */
 static id popPooled(NSMutableArray *pool, Class cls) {
@@ -805,8 +802,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   case AM_PROP_RADIUS_Q4:
     if (b) {
       v.layer.cornerRadius = pt(x);
-      if (@available(iOS 13.0, *))
-        v.layer.cornerCurve = kCACornerCurveContinuous;
+      v.layer.cornerCurve = kCACornerCurveContinuous;
     }
     if (alt)
       syncChromeLayout(vc, n);
@@ -1156,8 +1152,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
     [b removeTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventTouchUpInside];
     if (hd)
       [b addTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventTouchUpInside];
-  } else if (gb > 0 && ((gb >> 8) & 15) >= 1 && ((gb >> 8) & 15) <= 5 && (gb & 15) + ((gb >> 4) & 15) <= AMG_SLOTS &&
-             ((gb >> 12) & 15) <= AMG_SLOTS) {
+  } else if (gb > 0) { /* leaf-pinned: class 1..5, slots and peer < AMG_SLOTS */
     Class cls[5] = {UITapGestureRecognizer.class, UIPinchGestureRecognizer.class, UIPanGestureRecognizer.class,
                     UILongPressGestureRecognizer.class, UISwipeGestureRecognizer.class};
     int64_t pr = ((gb >> 12) & 15) - 1;
@@ -1185,15 +1180,14 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
     }
   } else if (ev == AM_EV_REFRESH && (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST)) {
     UIScrollView *sv = (UIScrollView *)n.view;
-    if (hd) {
-      if (!n.refreshControl) {
-        UIRefreshControl *rc = [[UIRefreshControl alloc] init];
-        [rc addTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventValueChanged];
-        n.refreshControl = rc;
-        sv.refreshControl = rc;
-        if (n->_ps[AM_PROP_REFRESHING]) [rc beginRefreshing];
-      }
-    } else if (n.refreshControl) {
+    if (hd && !n.refreshControl) {
+      UIRefreshControl *rc = [[UIRefreshControl alloc] init];
+      [rc addTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventValueChanged];
+      n.refreshControl = rc;
+      sv.refreshControl = rc;
+      if (n->_ps[AM_PROP_REFRESHING])
+        [rc beginRefreshing];
+    } else if (!hd && n.refreshControl) {
       [n.refreshControl endRefreshing];
       sv.refreshControl = nil;
       n.refreshControl = nil;
@@ -1418,17 +1412,21 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
              : AM_ERR_INVALID;
 }
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
+/* Hot reload tail: success clears the error HUD and dispatches committed effects. */
+- (int)reloaded:(int)rc {
+  if (rc == AM_OK) {
+    [self clearDevErrorHud];
+    [self dispatchCommittedEffects];
+  }
+  return rc;
+}
 - (int)hotReloadDiffWithBytecodeData:(NSData *)d {
   if (!_alienHost || !d.length) return AM_ERR_INVALID;
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
   int rc = am_ios_host_hot_reload_diff(_alienHost, d.bytes, d.length, NULL, 0);
   [CATransaction commit];
-  if (rc == AM_OK) {
-    [self clearDevErrorHud];
-    [self dispatchCommittedEffects];
-  }
-  return rc;
+  return [self reloaded:rc];
 }
 - (int)hotReloadLiveWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
   if (!_alienHost || !d.length) return AM_ERR_INVALID;
@@ -1437,26 +1435,21 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   [CATransaction setDisableActions:YES];
   int rc = am_ios_host_hot_reload_live(_alienHost, d.bytes, d.length, flags, &rep);
   [CATransaction commit];
-  if (rc == AM_OK) {
-    [self clearDevErrorHud];
-    [self dispatchCommittedEffects];
-  }
-  return rc;
+  return [self reloaded:rc];
 }
 - (int)hotReloadDeltaAmdp:(NSData *)amdp
                  baseAmbc:(NSData *)baseAmbc
                     flags:(uint32_t)flags
                   outAmbc:(NSData **)outAmbc {
-  if (!_alienHost || !amdp.length || !baseAmbc.length) return AM_ERR_INVALID;
-  if (baseAmbc.length > AM_BC_MAX_BYTES || amdp.length > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
-  size_t cap = baseAmbc.length + amdp.length * 2U + 4096U;
-  if (cap > AM_BC_MAX_BYTES) cap = AM_BC_MAX_BYTES;
-  NSMutableData *patched = [NSMutableData dataWithLength:cap];
+  /* Typed Alien-S: base + 2 * delta + 4 KiB, capped; empty / oversized inputs -> -1. */
+  int64_t cap = am_uikit_s_delta_cap((int64_t)baseAmbc.length, (int64_t)amdp.length, AM_BC_MAX_BYTES);
+  if (!_alienHost || cap < 0) return AM_ERR_INVALID;
+  NSMutableData *patched = [NSMutableData dataWithLength:(NSUInteger)cap];
   if (!patched) return AM_ERR_OOM;
   size_t patchedLen = 0;
   int rc = am_bc_apply_delta(baseAmbc.bytes, baseAmbc.length,
                              amdp.bytes, amdp.length,
-                             patched.mutableBytes, cap, &patchedLen);
+                             patched.mutableBytes, (size_t)cap, &patchedLen);
   if (rc != AM_OK) return rc;
   patched.length = patchedLen;
   rc = [self hotReloadLiveWithBytecodeData:patched flags:flags];
@@ -1478,16 +1471,13 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   }
   if (lbl.superview != self.view) [self.view addSubview:lbl];
   lbl.text = [NSString stringWithFormat:@"  AlienTouch: %@", message ?: @"compile error"];
-  CGFloat top = self.view.safeAreaInsets.top + 8.0;
   CGFloat w = MAX(120.0, self.view.bounds.size.width - 24.0);
-  lbl.frame = CGRectMake(12.0, top, w, 46.0);
+  lbl.frame = CGRectMake(12.0, self.view.safeAreaInsets.top + 8.0, w, 46.0);
   [self.view bringSubviewToFront:lbl];
 }
 - (void)clearDevErrorHud {
-  if (_devErrorHudLabel) {
-    [_devErrorHudLabel removeFromSuperview];
-    _devErrorHudLabel = nil;
-  }
+  [_devErrorHudLabel removeFromSuperview];
+  _devErrorHudLabel = nil;
 }
 - (int)startGestureTape {
   return _alienHost ? am_ios_host_tape_start(_alienHost) : AM_ERR_INVALID;
@@ -1501,15 +1491,10 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (int)hotReloadReplayTapeWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
   if (!_alienHost || !d.length) return AM_ERR_INVALID;
   AmTapeReplayReport rep;
-  int rc = am_ios_host_tape_replay_reload(_alienHost, d.bytes, d.length, flags, &rep);
-  if (rc == AM_OK) {
-    [self clearDevErrorHud];
-    [self dispatchCommittedEffects];
-  } else if (rep.failed_turn_idx >= 0) {
-    /* The host rolled back; keep the last good UI and name the trapping turn. */
+  int rc = [self reloaded:am_ios_host_tape_replay_reload(_alienHost, d.bytes, d.length, flags, &rep)];
+  if (rc != AM_OK && rep.failed_turn_idx >= 0) /* rolled back: keep the last good UI, name the turn */
     [self showDevErrorHud:[NSString stringWithFormat:@"gesture replay trapped at turn %d (rc=%d)",
                                                      (int)rep.failed_turn_idx, rc]];
-  }
   return rc;
 }
 #endif
@@ -1730,11 +1715,7 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
     if (!pending) /* A window or jump may have re-anchored; unparked: committed = clamped base + native offset. */
       (void)am_uikit_s_list_state(n->_ls, 5, NULL, q4(s.contentOffset.y), q4(s.bounds.size.height), 0);
   } else {
-    BOOL wasSuppressed = _suppressCallbacks;
-    _suppressCallbacks = YES;
-    stopNativeScroll(s);
-    [s setContentOffset:physicalOffset(n, s, n->_ls[AML_COMMITTED]) animated:NO];
-    _suppressCallbacks = wasSuppressed;
+    snapScroll(self, n, s, n->_ls[AML_COMMITTED], NULL);
   }
 }
 - (void)scrollViewDidScroll:(UIScrollView *)s {
