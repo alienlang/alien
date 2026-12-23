@@ -60,7 +60,7 @@
 
 ;; Concatenates the combined emitter source covering all Wave-19C/20C unified_x64 modules.
 (def- write-emitter-src ((out-path str)) -> bool (!fs-ro !fs !io)
-  (let ((files (list "src/xa_compiler_all.aln"
+  (let ((files (list "build/xa_compiler_all.aln"
                      "tests/alien_s_os_selftest.aln"
                      "bench/alien_os/kvm/kvm_os_inline.aln"
                      "bench/alien_os/kvm/kvm_os_kernels.aln"

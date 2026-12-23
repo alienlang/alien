@@ -331,7 +331,7 @@
   (let* ((src (cat work "/air-selftest.aln"))
          (bin (cat work "/air-selftest")))
     (write-file src
-      (cat (read-file "src/xa_compiler_all.aln")
+      (cat (read-file "build/xa_compiler_all.aln")
            "\n" (read-file "tests/compiler/selftest/xa_air_selftest.aln")
            "\n" (read-file "tests/compiler/selftest/xa_air_opt_selftest_a.aln")
            "\n" (read-file "tests/compiler/selftest/xa_air_opt_selftest_b.aln")

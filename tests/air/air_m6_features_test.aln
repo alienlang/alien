@@ -849,7 +849,7 @@
                       "daemon fixture differs under -- --compiler-host (positive control)"
                       (cat (both rno) (both rhost)) f0b))
              (_ww (write-file wsrc
-                    (cat (read-file (sh/path-join (ctx-repo ctx) "src/xa_compiler_all.aln"))
+                    (cat (read-file (sh/path-join (ctx-repo ctx) "build/xa_compiler_all.aln"))
                          "\n(def xa-bs-daemon-test (forms)\n"
                          "  (if (not (equal (sys-argv) (list \"stage0_vm\" \"--\" \"--compiler-host\")))\n"
                          "    (error (cat \"BAD_S0_ARGV: \" (format-sexp (sys-argv))))\n"
@@ -886,7 +886,7 @@
                         "stage0_vm honours ALIEN_BOOTSTRAP_ENTRY" (both renv) f4))
                (rout (run (list vm "--bootstrap-entry" "foo" dummy "(dummy)")))
                (f6 (chk (fx= (at rout 0) 2) "stage0_vm rejects --bootstrap-entry outside --bootstrap" (both rout) f5))
-               (rmac (run (list vm (sh/path-join (ctx-repo ctx) "src/xa_compiler_all.aln")
+               (rmac (run (list vm (sh/path-join (ctx-repo ctx) "build/xa_compiler_all.aln")
                                 "(xa-expand-user-macros '((defmacro m (x) (list '+ x 1)) (def main () (m 2))))")))
                ;; the cold bootstrap expands the compiler's own defmacros through this sandbox path in the Stage-0 VM
                (f7 (chk (and (fx= (at rmac 0) 0) (s/contains (at rmac 1) "((def main nil (+ 2 1)))"))

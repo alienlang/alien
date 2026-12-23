@@ -3,7 +3,7 @@
  * and cold bootstrapper for Alien (Linux x86-64, and macOS Apple Silicon).
  *
  * Used ONLY once on a fresh machine when no native `build/alien-compiler`
- * exists yet (`make bootstrap`). Compiles src/xa_compiler_all.aln -> Stage-1
+ * exists yet (`make bootstrap`). Compiles build/xa_compiler_all.aln -> Stage-1
  * standalone zero-libc ELF64, then runs Stage-1 -> Stage-2 == Stage-3 natively.
  * After Stage-1 is built, neither C nor Python is ever invoked again. On a macOS
  * arm64 host the Makefile instead evaluates xa-compile-air-obj-opts in runner mode
@@ -11,7 +11,7 @@
  *
  * Build: cc -O3 -std=c11 -Wall -Wextra -o stage0_vm tools/bootstrap/stage0_vm.c -lm
  * Usage:
- *   stage0_vm [--gc-stress] [--verify-stage1] [--jobs N|auto] --bootstrap <src/xa_compiler_all.aln> <out_bin>
+ *   stage0_vm [--gc-stress] [--verify-stage1] [--jobs N|auto] --bootstrap <build/xa_compiler_all.aln> <out_bin>
  *   stage0_vm [--gc-stress] --self-test
  *   stage0_vm [--gc-stress] [--jobs N|auto] <file.aln> [expr] [-- args...]
  */
@@ -12242,13 +12242,13 @@ static bool s0_selftest_wide_params_rejected(bool as_def, bool with_rest) {
     return ok;
 }
 
-/* Self-test helper (cold-bootstrap smoke): load the live compiler aggregate (src/xa_compiler_all.aln, relative to the
+/* Self-test helper (cold-bootstrap smoke): load the live compiler aggregate (build/xa_compiler_all.aln, relative to the
    repo root `make test` runs from) and compile a tiny defmacro program through the default Stage-1 entry. This walks the
    macro-expander sandbox path every cold Stage-1 build takes (xa-jit-sandbox-stats with #(xa-macro-scratch) caps) in
    about a second. Returns "ok" or "FAIL", or "SKIP" (printed on its own line) without the aggregate or under
    --gc-stress. */
 static const char *s0_selftest_cold_compile_smoke(bool gc_stress) {
-    static const char src_path[] = "src/xa_compiler_all.aln";
+    static const char src_path[] = "build/xa_compiler_all.aln";
     static const char prog[] =
         "(xa-compile-air-m4b-elf-packed '((defmacro s0-smoke-twice (x) (list '+ x x)) (def main () (s0-smoke-twice 21))))";
     if (gc_stress) {
@@ -12256,7 +12256,7 @@ static const char *s0_selftest_cold_compile_smoke(bool gc_stress) {
         return "SKIP";
     }
     if (access(src_path, R_OK) != 0) {
-        printf("[SKIP] stage0_vm cold-compile smoke: %s not found (run --self-test from the repo root)\n", src_path);
+        printf("[SKIP] stage0_vm cold-compile smoke: %s not found (run 'make assemble' first and run --self-test from the repo root)\n", src_path);
         return "SKIP";
     }
     VM svm;
@@ -13518,7 +13518,7 @@ int main(int argc, char **argv) {
             else { src_arg = NULL; break; }
         }
         if (!src_arg || !out_arg) {
-            fprintf(stderr, "Usage: stage0_vm [--gc-stress] [--verify-stage1] [--jobs N|auto] [--bootstrap-entry <fn>] --bootstrap <src/xa_compiler_all.aln> <out_bin>\n");
+            fprintf(stderr, "Usage: stage0_vm [--gc-stress] [--verify-stage1] [--jobs N|auto] [--bootstrap-entry <fn>] --bootstrap <build/xa_compiler_all.aln> <out_bin>\n");
             return 2;
         }
         return do_bootstrap(src_arg, out_arg, gc_stress, bootstrap_entry, verify_stage1, pmap_jobs);
@@ -13535,7 +13535,7 @@ int main(int argc, char **argv) {
     if (npos < 1 || npos > 2) {
         fprintf(stderr,
                 "Usage:\n"
-                "  stage0_vm [--gc-stress] [--verify-stage1] [--jobs N|auto] [--bootstrap-entry <fn>] --bootstrap <src/xa_compiler_all.aln> <out_bin>\n"
+                "  stage0_vm [--gc-stress] [--verify-stage1] [--jobs N|auto] [--bootstrap-entry <fn>] --bootstrap <build/xa_compiler_all.aln> <out_bin>\n"
                 "  stage0_vm [--gc-stress] --self-test\n"
                 "  stage0_vm [--gc-stress] [--jobs N|auto] <file.aln> [expr] [-- args...]\n");
         return 2;

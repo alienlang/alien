@@ -571,6 +571,39 @@
         (print (cat "FAIL: hot numeric IR nondeterminism on " arch ": " h1 " vs " h2))
         nil))))
 
+;; Read assembled compiler source for git baseline-ref (historical src/xa_compiler_all.aln, or git archive + make assemble).
+(def- load-baseline-compiler-src ((git-bin str) (baseline-ref str) (work-dir str)) -> (? str) (!io !fs !exec)
+  (let ((gshow (sh/exec-cmd (list git-bin "show" (cat baseline-ref ":src/xa_compiler_all.aln")) "")))
+    (if (fx= (at gshow 0) 0)
+      (at gshow 1)
+      (let* ((bdir (sh/path-join work-dir "baseline_src"))
+             (btar (sh/path-join work-dir "baseline_src.tar"))
+             (_mk (sh/mkdir-p bdir))
+             (ga (sh/exec-cmd (list git-bin "archive" "--format=tar" "-o" btar baseline-ref "--" "Makefile" "src") "")))
+        (if (not (fx= (at ga 0) 0))
+          (progn
+            (print (cat "FAIL: git archive " baseline-ref " Makefile src failed: " (at ga 2)))
+            nil)
+          (let ((tx (sh/exec-cmd (list "tar" "-xf" btar "-C" bdir) "")))
+            (if (not (fx= (at tx 0) 0))
+              (progn
+                (print (cat "FAIL: tar -xf baseline_src.tar failed: " (at tx 2)))
+                nil)
+              (let* ((mk-env (list (cons "MAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "GNUMAKEFLAGS" nil)
+                                   (cons "MAKEFILES" nil) (cons "MAKELEVEL" nil)))
+                     (mk (sh/exec-env mk-env (list "make" "-s" "-C" bdir "assemble") ""))
+                     (out-p (sh/path-join bdir "build/xa_compiler_all.aln")))
+                (if (not (and (fx= (at mk 0) 0) (sh/file-p out-p)))
+                  (progn
+                    (print (cat "FAIL: make -C baseline_src assemble failed: " (at mk 2)))
+                    nil)
+                  (let ((txt (read-file out-p)))
+                    (if (fx> (len txt) 0)
+                      txt
+                      (progn
+                        (print "FAIL: baseline build/xa_compiler_all.aln is empty")
+                        nil))))))))))))
+
 ;; Stage 3: verify 13-routine hot numeric IR SHA-256 determinism or exact match against BASELINE_REF.
 (def stage-3-hot-ir-hash (seed st-bin work-dir baseline-ref) (!io !fs !exec)
   (let* ((_p (print "=== 3. Hot numeric path instruction-list determinism & optional baseline parity (x86-64 + AArch64) ==="))
@@ -578,14 +611,12 @@
          (_w (write-file probe-src (seed-probe-source))))
     (if (and (stringp baseline-ref) (fx> (len baseline-ref) 0))
       (let* ((git-bin (let ((g (sh/which "git"))) (if (null g) "git" g)))
-             (gshow (sh/exec-cmd (list git-bin "show" (cat baseline-ref ":src/xa_compiler_all.aln")) "")))
-        (if (not (fx= (at gshow 0) 0))
-          (progn
-            (print (cat "FAIL: git show " baseline-ref ":src/xa_compiler_all.aln failed: " (at gshow 2)))
-            nil)
+             (base-src (load-baseline-compiler-src git-bin baseline-ref work-dir)))
+        (if (null base-src)
+          nil
           (let* ((seed-all (sh/path-join work-dir "seed_probe_all.aln"))
                  (seed-bin (sh/path-join work-dir "seed_probe"))
-                 (_ws (write-file seed-all (cat (at gshow 1) (read-file probe-src))))
+                 (_ws (write-file seed-all (cat base-src (read-file probe-src))))
                  (cr (tk/compile-aln seed "x86-64" nil seed-all seed-bin)))
             (if (not (fx= (at cr 0) 0))
               (progn

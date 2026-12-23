@@ -1,5 +1,5 @@
 ;;; tests/multi_target/ws4_macho_test.aln -- WS-4 Mach-O 64-bit ARM64 & AArch64 call.ext/Trampoline Test Suite
-;;; Stage-0 compliant. Append to src/xa_compiler_all.aln, compile to /tmp/ws4_macho_test_bin, and run `--call xa-ws4-macho-test`.
+;;; Stage-0 compliant. Append to build/xa_compiler_all.aln, compile to /tmp/ws4_macho_test_bin, and run `--call xa-ws4-macho-test`.
 
 ;; Assert a test condition or fail with a descriptive message.
 (def xa-ws4-assert (cond-val msg)

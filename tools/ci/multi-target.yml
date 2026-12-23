@@ -229,7 +229,7 @@ jobs:
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
         with:
           path: .ci-seed-cache
-          key: alien-seed-linux-x64-${{ hashFiles('src/xa_compiler_all.aln') }}
+          key: alien-seed-linux-x64-${{ hashFiles('src/xa_*.aln', 'Makefile') }}
           restore-keys: |
             alien-seed-linux-x64-
 
@@ -246,13 +246,13 @@ jobs:
             WDIR=$(mktemp -d build/.warm.XXXXXX)
             echo "[warm-bootstrap] Seeding Stage-1 from cached alien-compiler, then proving explicit Stage-2 == Stage-3 on HEAD"
             if .ci-seed-cache/alien-compiler --call xa-compile-air-m4b-elf-packed \
-                 --aln-file-arg src/xa_compiler_all.aln --out-elf "$WDIR/s1" \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s1" \
                && chmod +x "$WDIR/s1" \
                && "$WDIR/s1" --call xa-compile-air-m4b-elf-packed \
-                 --aln-file-arg src/xa_compiler_all.aln --out-elf "$WDIR/s2" \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s2" \
                && chmod +x "$WDIR/s2" \
                && "$WDIR/s2" --call xa-compile-air-m4b-elf-packed \
-                 --aln-file-arg src/xa_compiler_all.aln --out-elf "$WDIR/s3" \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s3" \
                && chmod +x "$WDIR/s3" \
                && cmp -s "$WDIR/s2" "$WDIR/s3"; then
               mv -f "$WDIR/s3" build/alien-compiler
@@ -323,7 +323,7 @@ jobs:
           EOF
 
           # Launch heavy stage1_macos.o cross-compile in parallel with the lightweight Linux/Apple objects.
-          printf '%s\n' src/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > "$A/compiler.manifest"
+          printf '%s\n' build/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > "$A/compiler.manifest"
           build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos 14.0 -O2 \
             --aln-manifest "$A/compiler.manifest" --out-obj "$A/stage1_macos.o" > /dev/null &
           MAC_PID=$!
@@ -398,7 +398,7 @@ jobs:
           s0d=$(mktemp -d build/.stage0.XXXXXX)
           trap 'rm -rf -- "$s0d"' EXIT
           cc -O2 -std=c11 -Wall -Wextra -o "$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm
-          "$s0d/stage0_vm" --bootstrap src/xa_compiler_all.aln build/alien-compiler
+          "$s0d/stage0_vm" --bootstrap build/xa_compiler_all.aln build/alien-compiler
           make -j"$(nproc)" NO_CACHE=1 COMPILER=build/alien-compiler build/alien build/alien-run
           sha256sum build/alien-compiler build/alien build/alien-run | tee cold-sha/cold-toolchain.sha256
           cp -f build/alien-compiler build/alien build/alien-run .ci-docs-tools/
@@ -481,8 +481,8 @@ jobs:
             test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
           done
           gen_srcs=(build/xa_*_all.aln)
-          test "${#gen_srcs[@]}" -gt 0 || { echo "Missing build/xa_*_all.aln in artifact" >&2; exit 1; }
-          touch -c src/xa_compiler_all.aln "${gen_srcs[@]}"
+          test "${#gen_srcs[@]}" -gt 0 && test -f build/xa_compiler_all.aln || { echo "Missing build/xa_compiler_all.aln / build/xa_*_all.aln in artifact" >&2; exit 1; }
+          touch -c "${gen_srcs[@]}"
           sleep 1
           touch -c build/alien-compiler build/alien-compiler-selftest
           sleep 1
@@ -576,8 +576,8 @@ jobs:
             test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
           done
           gen_srcs=(build/xa_*_all.aln)
-          test "${#gen_srcs[@]}" -gt 0 || { echo "Missing build/xa_*_all.aln in artifact" >&2; exit 1; }
-          touch -c src/xa_compiler_all.aln "${gen_srcs[@]}"
+          test "${#gen_srcs[@]}" -gt 0 && test -f build/xa_compiler_all.aln || { echo "Missing build/xa_compiler_all.aln / build/xa_*_all.aln in artifact" >&2; exit 1; }
+          touch -c "${gen_srcs[@]}"
           sleep 1
           touch -c build/alien-compiler build/alien-compiler-selftest
           sleep 1
@@ -634,8 +634,8 @@ jobs:
             test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
           done
           gen_srcs=(build/xa_*_all.aln)
-          test "${#gen_srcs[@]}" -gt 0 || { echo "Missing build/xa_*_all.aln in artifact" >&2; exit 1; }
-          touch -c src/xa_compiler_all.aln "${gen_srcs[@]}"
+          test "${#gen_srcs[@]}" -gt 0 && test -f build/xa_compiler_all.aln || { echo "Missing build/xa_compiler_all.aln / build/xa_*_all.aln in artifact" >&2; exit 1; }
+          touch -c "${gen_srcs[@]}"
           sleep 1
           touch -c build/alien-compiler build/alien-compiler-selftest
           sleep 1
@@ -1051,7 +1051,7 @@ jobs:
             test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
           done
           gen_srcs=(build/xa_*_all.aln)
-          touch -c src/xa_compiler_all.aln "${gen_srcs[@]}"
+          touch -c "${gen_srcs[@]}"
           sleep 1
           touch -c build/alien-compiler build/alien-compiler-selftest
           sleep 1

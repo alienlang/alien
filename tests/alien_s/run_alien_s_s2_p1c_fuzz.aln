@@ -615,7 +615,7 @@
 
 ;;; ---- Mutation-score mode: named compiler mutations the suite must catch ----
 
-;; (name file-text old new): each replaces one exact snippet of src/xa_compiler_all.aln.
+;; (name file-text old new): each replaces one exact snippet of build/xa_compiler_all.aln.
 (def- mutants () -> list
   (list
     (list "mmio-u64-mask" "(let* ((mask (cond ((= w 4) 3) ((= w 8) 7)" "(let* ((mask (cond ((= w 4) 3) ((= w 8) 3)")
@@ -761,7 +761,7 @@
 
 ;; Builds the driver ELF from (possibly mutated) compiler text; returns true on success.
 (def- build-driver ((comp str) (work str) (mutant str)) -> bool (!fs-ro !fs !io !exec)
-  (let* ((src0 (read-file "src/xa_compiler_all.aln"))
+  (let* ((src0 (read-file "build/xa_compiler_all.aln"))
          (src (if (equal mutant "") src0 (apply-mutant src0 mutant)))
          (_w (write-file (cat work "/driver.aln") (bytes-concat (list src "\n" (read-file "tests/alien_s/alien_s_s2_p1c_fuzz.aln")))))
          (r (sh/exec-cmd (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" (cat work "/driver.aln")

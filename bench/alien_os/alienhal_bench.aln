@@ -1157,7 +1157,7 @@
                           (tp-elf str) (nv-elf str) (fdt-elf str) (acpi-elf str) (acpi-probe-elf str)) -> str (!fs-ro !fs !exec)
   (let* ((src (sh/path-join tdir "ahal_s2_emit.aln"))
          (emit-elf (sh/path-join tdir "ahal_s2_emitter"))
-         (combined (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+         (combined (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                        (read-file "tests/alien_s_os_selftest.aln") "\n"
                                        (s2-seqlock-emitter-src tp-raw tp-it tp-exp tp-vu "x86-64") "\n"
                                        (s2-nvme-emitter-src nv-it nv-timed nv-1 nv-2prp nv-70 nv-1000) "\n"

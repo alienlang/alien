@@ -13,7 +13,7 @@
 ;;;      escaped) routed through a
 ;;;      site-tagged guard that reports `alloc_len > 256` through the traced `xa-t2s0-hit`: dense selftests at Stage-0
 ;;;      sizes, real `-O1` / `-O2` compiles byte-identical to native with exact oracles, and the Stage-0-sim self-compile
-;;;      of `src/xa_compiler_all.aln` byte-identical to `build/alien-compiler`. Lane B modules must report zero sites;
+;;;      of `build/xa_compiler_all.aln` byte-identical to `build/alien-compiler`. Lane B modules must report zero sites;
 ;;;      pre-existing RA / x86-64 / object-writer sites must EQUAL the exact pinned sets (24 workload, 36 self-compile).
 ;;;   6. Stage-0 VM hook scoping (only the exact compiler stub is rebound, also under `--gc-stress`) and `--self-test`.
 ;;;   7. A genuine large EH CFG (`catch-return` over a 150-arm dispatch: > 260 AIR-L blocks with an `h.catch.enter`
@@ -339,7 +339,7 @@
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#2" "xa_ir_asm_enc.aln:xa-stream-resolve-rels#0"))
 
 ;; Exact pinned set (30 sites) of pre-existing constructors (outside the Lane B scope) that the Stage-0-sim self-compile
-;; of `src/xa_compiler_all.aln` takes above 256: 23 workload sites (all of `s0-allow-w` but `xa-air-r24-try-disp#0`)
+;; of `build/xa_compiler_all.aln` takes above 256: 23 workload sites (all of `s0-allow-w` but `xa-air-r24-try-disp#0`)
 ;; plus 7 self-compile-only RA / x86-64 / object-writer sites. The observed hit set must EQUAL it.
 (def- s0-allow-s () -> (list str)
   (list "xa_air_ra.aln:xa-air-ra-loop-depths#0" "xa_air_ra.aln:xa-air-ra-loop-depths#1"
@@ -445,15 +445,15 @@
 (def- s0-no-trace (ls acc) -> (list str)
   (cond ((null ls) (reverse acc)) ((s/starts-with (car ls) "TRACE ") (s0-no-trace (cdr ls) acc)) (t (s0-no-trace (cdr ls) (cons (car ls) acc)))))
 
-;; Stage-0-sim self-compile of `src/xa_compiler_all.aln`: must reproduce `build/alien-compiler` byte for byte (every
+;; Stage-0-sim self-compile of `build/xa_compiler_all.aln`: must reproduce `build/alien-compiler` byte for byte (every
 ;; Stage-0 twin on the largest real workload); returns `(cons st hits)` with this run's allocation sites.
 (def- s0-self-row ((st (pair i64 (pair i64 i64))) (s0c str) (td str)) -> (pair (pair i64 (pair i64 i64)) any) (!io !fs-ro !exec !try)
   (let* ((out (cat td "/s0self.elf"))
          (r (sh/exec-cmd (list "env" "ALIEN_POOL_MAX_WORKERS=2" s0c "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg"
-                               "src/xa_compiler_all.aln" "--out-elf" out "--" "--compiler-host") ""))
+                               "build/xa_compiler_all.aln" "--out-elf" out "--" "--compiler-host") ""))
          (ok (and (fx= (at r 0) 0) (sh/files-equal-p out "build/alien-compiler")))
          (ce (s/join-nonempty (s0-no-trace (s/split-lines (at r 2)) nil) "\n")))
-    (cons (t2-chk st "Stage-0-sim self-compile of src/xa_compiler_all.aln == build/alien-compiler (byte-identical fixed point)" ok
+    (cons (t2-chk st "Stage-0-sim self-compile of build/xa_compiler_all.aln == build/alien-compiler (byte-identical fixed point)" ok
             (cat "rc=" (str (at r 0)) " " (sub ce 0 (if (fx< (len ce) 300) (len ce) 300))))
           (s0-hits-of (at r 2) (map)))))
 

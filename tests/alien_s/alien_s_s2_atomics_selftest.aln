@@ -1,5 +1,5 @@
 ;; tests/alien_s/alien_s_s2_atomics_selftest.aln -- Typed Alien-S S2 atomics, popcnt-swar, and ISR calling convention self-test
-;; Appended to src/xa_compiler_all.aln by tests/alien_s/run_alien_s_s2_atomics_test.aln.
+;; Appended to build/xa_compiler_all.aln by tests/alien_s/run_alien_s_s2_atomics_test.aln.
 
 ;; Returns true if any SSA value in `names` has boxed type `"val"`.
 (def xa-s2-has-val-p (names tbl)

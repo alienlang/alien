@@ -44,10 +44,10 @@
   (append (list "examples/alienpic/playground" "examples/alienpic/assets" "examples/alien_os/os_wasm_live.aln"
                 "lib" "ext/touch" "src")
           (pg-toolchain-paths) (pg-brand-svgs)))
-;; Paths archived into the isolated build snapshot: inputs with only the assembled compiler source, plus the E2E suite.
+;; Paths archived into the isolated build snapshot: inputs with modular compiler src/, plus the E2E suite.
 (def- snapshot-paths () -> (list str)
   (append (list "examples/alienpic/playground" "examples/alienpic/assets" "examples/alien_os/os_wasm_live.aln"
-                "lib" "ext/touch" "src/xa_compiler_all.aln" "tests/web")
+                "lib" "ext/touch" "src" "tests/web")
           (pg-toolchain-paths) (pg-brand-svgs)))
 ;; Domain-separation tag prefixed to the raw NUL-delimited ls-tree payload (bump on any format change).
 (def- fp-tag () -> str "alien-oss-playground-inputs-v2\n")
@@ -357,8 +357,10 @@
          (st (equal (uncovered-module (list "tools/run/xa_run_core.aln" "tools/elsewhere/x.aln"))
                     "tools/elsewhere/x.aln")
              "module coverage: a module outside every root is reported")
-         (st (equal (uncovered-module (list "src/xa_air.aln")) "src/xa_air.aln")
-             "module coverage: watched-only src/ module is not snapshotted")
+         (st (equal (uncovered-module (list "src/xa_air.aln")) "")
+             "module coverage: src/ module is both snapshotted and watched")
+         (st (equal (uncovered-module (list "tests/web/a.aln")) "tests/web/a.aln")
+             "module coverage: snapshot-only tests/web/ module is not watched")
          (st (equal (first-uncovered (list "tools/commonx/a.aln") (list "tools/common")) "tools/commonx/a.aln")
              "module coverage: a sibling sharing a root's name prefix is not covered")
          (st (equal (uncovered-module (list "tools/xa_cli.aln" "tools/common/../../tests/web/sample.aln"))
@@ -592,6 +594,10 @@
 ;; (checked BEFORE `s/split-lines`, which would silently drop a CRLF `\r`); nil means fail closed.
 (def- mk-safe-lines ((raw str)) -> (list str)
   (if (or (mk-ctl-ws-p raw) (fx>= (string-find raw ".RECIPEPREFIX" 0) 0)) nil (s/split-lines raw)))
+;; Expands COMPILER_MODULES from the Makefile file at mkp (nil when missing or unsafe).
+(def- mk-compiler-modules ((mkp str)) -> (list str) (!fs-ro !try)
+  (let ((ls (if (sh/file-p mkp) (mk-safe-lines (read-file mkp)) nil)))
+    (expand-mk-list (mk-var-rhs ls "COMPILER_MODULES"))))
 ;; Expands CLI_MODULES / RUN_MODULES from the Makefile file at mkp as `#(cli run)` (nil lists when missing or unsafe).
 (def- mk-file-modules ((mkp str)) -> (vec any) (!fs-ro !try)
   (let ((ls (if (sh/file-p mkp) (mk-safe-lines (read-file mkp)) nil)))
@@ -677,34 +683,43 @@
   (list (cons "MAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MAKEFILES" nil) (cons "MAKELEVEL" nil)))
 ;; PATH pair for build/E2E/make children.
 (def- child-path-env () -> (list (pair str (? str))) !exec (list (cons "PATH" (child-path))))
-;; True when snapshot file rel exists and is non-empty.
+;; True when snapshot file rel exists as a regular file with non-zero byte size (metadata check, zero 40 MB read).
 (def- nonempty-file-p ((snap str) (rel str)) -> bool (!fs-ro !try)
-  (let ((p (sh/path-join snap rel))) (and (sh/file-p p) (fx> (len (read-file p)) 0))))
-;; Assembles `<snap>/build/xa_{cli,run}_all.aln`: the strict fail-closed Pure-Alien CLI_MODULES / RUN_MODULES pre-check runs
-;; FIRST (always), then GNU make's own recipes when `make` is installed, else direct assembly from the parsed lists; both
-;; outputs must exist and be non-empty.
-(def- assemble-snap-modules ((snap str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((mk (sh/sys-which "make")) (outs (list "build/xa_cli_all.aln" "build/xa_run_all.aln"))
-         (mods (mk-file-modules (sh/path-join snap "Makefile"))) (cli (at mods 0)) (run (at mods 1)))
-    (need (and (not (null cli)) (not (null run))) "snapshot toolchain: CLI_MODULES / RUN_MODULES must each have exactly one unconditional `:=` assignment (no overrides, appends, conditionals, includes, .RECIPEPREFIX, or control whitespace)")
-    (let ((miss (uncovered-module (append cli run))))
+  (let* ((p (sh/path-join snap rel)) (st (sys-lstat p)))
+    (and (sh/file-p p) (pairp st) (fx> (car st) 0))))
+;; Assembles `<snap>/build/xa_{cli,run}_all.aln` (plus `build/xa_compiler_all.aln` when the snapshot does not ship a
+;; legacy `src/xa_compiler_all.aln`): strict Pure-Alien Makefile pre-check runs FIRST, then GNU make or direct assembly.
+(def- assemble-snap-modules ((snap str) (legacy-all bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((mk (sh/sys-which "make"))
+         (outs (if legacy-all
+                 (list "build/xa_cli_all.aln" "build/xa_run_all.aln")
+                 (list "build/xa_compiler_all.aln" "build/xa_cli_all.aln" "build/xa_run_all.aln")))
+         (mkp (sh/path-join snap "Makefile")) (mods (mk-file-modules mkp))
+         (cli (at mods 0)) (run (at mods 1)) (comp (if legacy-all nil (mk-compiler-modules mkp))))
+    (need (and (not (null cli)) (not (null run)) (or legacy-all (not (null comp)))) "snapshot toolchain: COMPILER_MODULES / CLI_MODULES / RUN_MODULES must each have exactly one unconditional `:=` assignment (no overrides, appends, conditionals, includes, .RECIPEPREFIX, or control whitespace)")
+    (let ((miss (uncovered-module (append comp (append cli run)))))
       (need (fx= (len miss) 0)
             (cat "snapshot toolchain: module " miss " is outside the build snapshot or watched inputs")))
     (if (null mk)
-      (progn (print "[..] make not found: assembling snapshot CLI/RUN modules from the strict Pure-Alien Makefile parse")
-             (need (and (assemble-modules snap cli (car outs)) (assemble-modules snap run (cadr outs))) "snapshot toolchain: module assembly failed"))
-      (let ((r (progn (print "[..] strict module-list pre-check passed; assembling snapshot CLI/RUN modules with GNU make's own recipes")
+      (progn (print "[..] make not found: assembling snapshot compiler/CLI/RUN modules from the strict Pure-Alien Makefile parse")
+             (need (and (or legacy-all (assemble-modules snap comp "build/xa_compiler_all.aln"))
+                        (assemble-modules snap cli "build/xa_cli_all.aln")
+                        (assemble-modules snap run "build/xa_run_all.aln")) "snapshot toolchain: module assembly failed"))
+      (let ((r (progn (print "[..] strict module-list pre-check passed; assembling snapshot modules with GNU make's own recipes")
                       (sh/exec-in-dir snap (make-env) (append (list mk "-C" snap "--no-print-directory") outs) ""))))
         (need (fx= (at r 0) 0) (cat "snapshot toolchain: make " (string-join outs " ") " failed (exit " (str (at r 0)) ")\n" (at r 1) (at r 2)))))
-    (need (and (nonempty-file-p snap (car outs)) (nonempty-file-p snap (cadr outs))) "snapshot toolchain: assembled CLI/RUN module files are missing or empty")))
-;; Builds the snapshot's own toolchain from its sources: assembles the CLI/RUN module files FIRST (failing closed before
-;; any compilation), then a Stage-1 alien-compiler from `<snap>/src/xa_compiler_all.aln` (bootstrapped by the checkout
-;; compiler), then alien and alien-run.
+    (need (and (or legacy-all (nonempty-file-p snap "build/xa_compiler_all.aln"))
+               (nonempty-file-p snap "build/xa_cli_all.aln") (nonempty-file-p snap "build/xa_run_all.aln"))
+          "snapshot toolchain: assembled compiler/CLI/RUN module files are missing or empty")))
+;; Builds the snapshot's own toolchain from its sources: supports both post-migration (`build/xa_compiler_all.aln`) and
+;; pre-migration (`src/xa_compiler_all.aln`) snapshots cleanly.
 (def- build-snap-toolchain ((root str) (snap str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((comp (sh/path-join snap "build/alien-compiler")))
-    (print "[..] building the snapshot's own toolchain (CLI/RUN modules, Stage-1 alien-compiler from snapshot src/, then alien + alien-run)")
-    (assemble-snap-modules snap)
-    (compile-tool (sh/path-join root "build/alien-compiler") (sh/path-join snap "src/xa_compiler_all.aln") comp
+  (let* ((comp (sh/path-join snap "build/alien-compiler"))
+         (legacy-all (sh/file-p (sh/path-join snap "src/xa_compiler_all.aln")))
+         (comp-src (sh/path-join snap (if legacy-all "src/xa_compiler_all.aln" "build/xa_compiler_all.aln"))))
+    (print "[..] building the snapshot's own toolchain (compiler/CLI/RUN modules, Stage-1 alien-compiler from snapshot src/, then alien + alien-run)")
+    (assemble-snap-modules snap legacy-all)
+    (compile-tool (sh/path-join root "build/alien-compiler") comp-src comp
                   (list "--" "--compiler-host") "alien-compiler (Stage-1)")
     (compile-tool comp (sh/path-join snap "build/xa_cli_all.aln") (sh/path-join snap "build/alien") nil "alien")
     (compile-tool comp (sh/path-join snap "build/xa_run_all.aln") (sh/path-join snap "build/alien-run") nil "alien-run")))
@@ -717,7 +732,7 @@
     (need (git-ok-p root o (append (list "archive" "--format=tar" "-o" tar sha "--") present)) "git archive snapshot failed")
     (need (and (sh/mkdir-p snap) (sh/mkdir-p (sh/path-join snap "build"))) "mkdir snapshot failed")
     (need (fx= (at (sh/exec-cmd (list "/bin/tar" "-xf" tar "-C" snap) "") 0) 0) "tar -x snapshot failed")
-    (if (sh/file-p (sh/path-join snap "src/xa_compiler_all.aln")) (build-snap-toolchain root snap)
+    (if (sh/dir-p (sh/path-join snap "src")) (build-snap-toolchain root snap)
       (progn (print "[..] snapshot has no compiler src/ (stub repo): linking the checkout toolchain")
              (need (link-toolchain root snap (toolchain-bins)) "linking toolchain into snapshot failed")))
     snap))

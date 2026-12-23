@@ -54,7 +54,7 @@
 
 ;; Concatenates the combined emitter source covering all Wave 11C/14C/17C and Wave 8C/16C non-crypto leaves.
 (def- write-emitter-src ((out-path str)) -> bool (!fs-ro !fs !io)
-  (let ((files (list "src/xa_compiler_all.aln"
+  (let ((files (list "build/xa_compiler_all.aln"
                      "tests/alien_s_os_selftest.aln"
                      "bench/alien_os/kvm/kvm_os_inline.aln"
                      "bench/alien_os/kvm/kvm_os_kernels.aln"
