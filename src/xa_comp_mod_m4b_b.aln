@@ -247,7 +247,7 @@
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))
-         (fattr (if (and (xa-ffi-has-foreign-entry-p cmod0) (not (and (pairp mt-opts) (xa-tgt-wasm-p (nth 0 mt-opts))))) "ffi-lib" nil))
+         (tattr (let ((ta (xa-tgt-air-attr (if (pairp mt-opts) (nth 0 mt-opts) nil)))) (if (and (xa-ffi-has-foreign-entry-p cmod0) (not (equal ta "tgt-wasm"))) (cons ta "ffi-lib") ta)))
          (verify-p (or sb (not (null (xa-cmod-caps cmod0)))))
          (par-p (and (null sb) (null verify-p) (fx>= n-f0 160) (null (xa-air-wproof-module-proposals-p cmod0))))
          (res-pr
@@ -262,7 +262,7 @@
                         (nworkers 8)
                         (qd (/ n-defs nworkers))
                         (rd (mod n-defs nworkers))
-                        (tasks (xa-air-split-chunks-loop defs 0 nworkers qd rd 0 1000000 fn-sigs top-fn pure-clo on-p fattr nil))
+                        (tasks (xa-air-split-chunks-loop defs 0 nworkers qd rd 0 1000000 fn-sigs top-fn pure-clo on-p tattr nil))
                         (res-vec (pmap-vec xa-air-m4b-par-vhl-chunk tasks))
                         (mpr (xa-air-merge-lower-chunks-on res-vec 0 nil nil on-p nil))
                         (lfuncs (if on-p (nth 0 mpr) (car mpr)))
@@ -275,8 +275,7 @@
                         (lmod (xa-air-mk-mod "module" mod-data lfuncs (list "target-independent"))))
                    (list fn-lbl-map cmod0b data-map lmod))))
              (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
-                    (hmod0 (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0))
-                    (hmod (if (stringp fattr) (xa-obj-add-fn-attr-mod hmod0 fattr) hmod0))
+                    (hmod (xa-obj-add-fn-attr-mod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0) tattr))
                     (mod-data (xa-air-mod-data hmod))
                     (data-map (xa-air-build-data-map-loop mod-data (map)))
                     (rlmod (xa-air-opt-compile-hmod-cw-on nil hmod nil nil on-p))
@@ -956,8 +955,9 @@
         (car fpr0) (cdr fpr0) top-fn top-task bclo-refs jit-syms jit-note-p id-base rt-off))))
 ;; Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
 ;; overlapping `bclo-tbl`, deferred `chk`, and (at `-O2`) `ipa-hrel` behind user codegen with exact hit recompilation.
-(def xa-air-m4b-finish-hmod-par (cmod0 top-fn prof hfuncs mod-data chk) (!fs-ro !try)
-  (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
+(def xa-air-m4b-finish-hmod-par (cmod0 top-fn prof hfuncs-in mod-data chk) (!fs-ro !try)
+  (let* ((hfuncs (xa-obj-add-fn-attr-fns hfuncs-in "tgt-x64-sysv" nil))
+         (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (dk0 (xa-f64v-tag-dk (xa-air-h2l-build-data-kinds mod-data (map)) hfuncs))
          (hfuncs0 (if (and (xa-air-m4b-rmv-any-p hfuncs) (not (xa-air-m4b-any-raw-mv-p hfuncs)))
                     (xa-air-w13b-promote-mod hfuncs dk0)
@@ -1630,11 +1630,13 @@
                   (xa-on-ret hfuncs0 nil on-p)))
          (hfuncs1 (xa-on-v r-inl on-p))
          (inl-ev (xa-on-e r-inl on-p))
-         (hmod1 (xa-air-hmod-apply-no-shake
-                  (if inline-p
-                    (xa-air-mk-mod (xa-air-mod-name hmod) mod-data hfuncs1 (xa-air-mod-attrs hmod))
-                    hmod)
-                  cmod0))
+         (hmod1 (xa-obj-add-fn-attr-mod
+                  (xa-air-hmod-apply-no-shake
+                    (if inline-p
+                      (xa-air-mk-mod (xa-air-mod-name hmod) mod-data hfuncs1 (xa-air-mod-attrs hmod))
+                      hmod)
+                    cmod0)
+                  "tgt-x64-sysv"))
          (o0-p (eq no-inl 'o0))
          (cw-ok (xa-air-cwclo-cmod-ok-p cmod0))
          (par-small (and (not o0-p) (null verify-ir) (null (xa-cmod-sandbox-p cmod0)) (fx>= (xa-list-len hfuncs1) 4)))
@@ -1805,11 +1807,13 @@
          (pk (if use-m4b-pk (xa-air-m4b-o2-inline-pick cmod00 (xa-air-m4b-inline-plan cmod00) top-fn) nil))
          (cmod0 (if use-m4b-pk (nth 0 pk) cmod00))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-         (hmod (xa-air-hmod-apply-no-shake
-                 (if use-m4b-pk (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent"))
-                   (let ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil))))
-                     (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
-                 cmod0))
+         (hmod (xa-obj-add-fn-attr-mod
+                 (xa-air-hmod-apply-no-shake
+                   (if use-m4b-pk (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent"))
+                     (let ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil))))
+                       (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
+                   cmod0)
+                 "tgt-x64-sysv"))
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (lmod0 (xa-air-opt-compile-hmod-cw-pgo nil hmod use-m4b-pk nil pgo))
