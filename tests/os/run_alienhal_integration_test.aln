@@ -11,6 +11,7 @@
 ;;;   Leg 4: Joint AlienFS Overwritable Storage
 ;;;          (os_hal_nvme + os_hal_sim_dev + os_hal_sim_flash <-> os_fs_wire + os_fs_log + os_fs_store + os_fs_core)
 
+(import os_test_helpers :only (ck section sum-sections))
 (import str :as s)
 (import result :as res)
 (import os_access :as oacc)
@@ -53,28 +54,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 0. Shared Test Harness & Byte Helpers
 ;; ---------------------------------------------------------------------------
-
-;; Construct one named boolean assertion check.
-(def- ck ((name str) (okp bool)) -> (pair str bool)
-  (cons name okp))
-
-;; Print any failing checks in cs and return the failure count.
-(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond ((null cs) fails)
-        ((cdr (car cs)) (tally sect (cdr cs) fails))
-        (t (progn
-             (print-err (cat "[FAIL] " sect ": " (car (car cs))))
-             (tally sect (cdr cs) (fx+ fails 1))))))
-
-;; Run one named section, print summary, and return (vec total failed).
-(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
-
-;; Sum column idx across a list of (vec total failed) section results.
-(def- sum-col ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
-  (if (null rs) acc (sum-col (cdr rs) idx (fx+ acc (at (car rs) idx)))))
 
 ;; Repeat byte b exactly n times as a binary string.
 (def- repeat-byte ((b i64) (n i64)) -> str
@@ -2275,18 +2254,19 @@
 ;; Run all four cross-subsystem integration legs and exit non-zero on any failure.
 (def xa-cli-main () -> i64 !io
   (let* ((l1a (run-leg1-hid-inputd))
-         (r1a (section "Leg 1a. P7 HID -> inputd pipeline" (leg1alive-checks l1a)))
-         (r1b (section "Leg 1b. P7 inputd -> os_input WYSIWYC router" (test-leg1-input-router l1a)))
-         (r1c (section "Leg 1c. P7 os_consent <-> os_power_xn teardown" (test-leg1-consent-power-xn)))
-         (r2a (section "Leg 2a. os_rng <-> os_net_entropy_hal" (test-leg2-rng-entropy)))
-         (r2b (section "Leg 2b. LinkBackend <-> os_net_{virtio,l2l3,core}" (test-leg2-link-backend)))
-         (r3a (section "Leg 3a. os_hal_tpm (TIS+CRB) <-> os_keystore_tpm_s1" (test-leg3-tpm-s1)))
-         (r3b (section "Leg 3b. os_hal_rot_drv <-> os_keystore_tpm + be" (test-leg3-tpm-runtime)))
-         (r3c (section "Leg 3c. os_hal_stage1 + os_hal_otp handoff" (test-leg3-stage1-otp)))
-         (r4a (section "Leg 4a. AlienFS <-> os_hal_sim_flash (RamFs)" (test-leg4-alienfs-ramfs)))
-         (r4b (section "Leg 4b. AlienFS <-> os_hal_nvme + os_hal_sim_dev" (test-leg4-alienfs-nvme)))
-         (rs (list r1a r1b r1c r2a r2b r3a r3b r3c r4a r4b))
-         (tot (sum-col rs 0 0))
-         (fail (sum-col rs 1 0)))
+         (summary (sum-sections
+                 (list
+                   (section "Leg 1a. P7 HID -> inputd pipeline" (leg1alive-checks l1a))
+                   (section "Leg 1b. P7 inputd -> os_input WYSIWYC router" (test-leg1-input-router l1a))
+                   (section "Leg 1c. P7 os_consent <-> os_power_xn teardown" (test-leg1-consent-power-xn))
+                   (section "Leg 2a. os_rng <-> os_net_entropy_hal" (test-leg2-rng-entropy))
+                   (section "Leg 2b. LinkBackend <-> os_net_{virtio,l2l3,core}" (test-leg2-link-backend))
+                   (section "Leg 3a. os_hal_tpm (TIS+CRB) <-> os_keystore_tpm_s1" (test-leg3-tpm-s1))
+                   (section "Leg 3b. os_hal_rot_drv <-> os_keystore_tpm + be" (test-leg3-tpm-runtime))
+                   (section "Leg 3c. os_hal_stage1 + os_hal_otp handoff" (test-leg3-stage1-otp))
+                   (section "Leg 4a. AlienFS <-> os_hal_sim_flash (RamFs)" (test-leg4-alienfs-ramfs))
+                   (section "Leg 4b. AlienFS <-> os_hal_nvme + os_hal_sim_dev" (test-leg4-alienfs-nvme)))))
+         (tot (at summary 0))
+         (fail (at summary 1)))
     (print (cat "=== run_alienhal_integration_test: " (str tot) " checks, " (str fail) " failed ==="))
     (if (fx= fail 0) 0 1)))

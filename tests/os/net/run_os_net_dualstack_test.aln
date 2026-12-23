@@ -9,6 +9,7 @@
 ;;;   D4 -- Pending-only current-epoch NA completion, PTB/RA/RS/Redirect refusal & 1,280 B PMTU / 1,220 B MSS floor.
 ;;;   D5 -- End-to-end V6_1..V6_6 wrapper-to-root refinement, upper-domain & argument-substitute mutant-kills.
 
+(import net_test_helpers :only (ck section sum-at))
 (import str :as s)
 (import result :as res)
 (import dns :as dns)
@@ -32,28 +33,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Harness & Builders
 ;; ---------------------------------------------------------------------------
-
-;; Build a named boolean check pair.
-(def- ck ((name str) (okp bool)) -> (pair str bool) (cons name okp))
-
-;; Count failures in cs, printing each failing check to stderr.
-(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond
-    ((null cs) fails)
-    ((cdr (car cs)) (tally sect (cdr cs) fails))
-    (t (progn
-         (print-err (cat "[FAIL] " sect ": " (car (car cs))))
-         (tally sect (cdr cs) (fx+ fails 1))))))
-
-;; Report one check section and return (vec total failed).
-(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
-
-;; Sum element idx across all vectors in rs.
-(def- sum-at ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
-  (if (null rs) acc (sum-at (cdr rs) idx (fx+ acc (at (car rs) idx)))))
 
 ;; Build a 16-byte raw IPv6 address from 8 big-endian 16-bit hextets.
 (def- mk-v6 ((h0 i64) (h1 i64) (h2 i64) (h3 i64)

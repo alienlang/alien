@@ -11,6 +11,7 @@
 (import audio_rt.wasm_audit :as wa)
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.obj_macho :as om)
+(import audio_rt_test_helpers :only (first-fail))
 
 ;; Zero list of `n` f64 samples.
 (def- zeros-list ((n i64) (acc (list f64))) -> (list f64)
@@ -73,10 +74,6 @@
     (and (f64= (car r8) 0.0) (f64= (cdr r8) 1.0)
          (f64= (car r16) 0.0) (f64= (cdr r16) 1.0)
          (or (f64= yb 0.0) (f64= yb 1.0)))))
-
-;; Return 0 when all groups pass, else 1-based failing group index.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64

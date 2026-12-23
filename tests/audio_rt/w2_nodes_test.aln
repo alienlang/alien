@@ -12,7 +12,7 @@
 ;;;   `rel = 0.0` yielding exact linked `(0.95, 0.2375)` without hard clipping;
 ;;; - NMeter binary64 overflow-free `1e30` RMS and exact `10000 -> 5000` peak decay;
 ;;; - W3 64-voice independent polyphony driven by `audio_rt.voice_alloc/va-pick-voice`;
-;;; - W6 exact `0.95` ceiling on fault block AND §5.5 recovery oracle vs clean control run;
+;;; - W6 exact `0.95` ceiling on fault block AND Section 5.5 recovery oracle vs clean control run;
 ;;; - DAG latency: serial (32), parallel (16), unused lookahead (0), and unequal `NMix`/multi-channel `NGain`/output rejections.
 ;;; Runs under --caps none --strict-types; prints 0 on pass.
 
@@ -26,10 +26,8 @@
 (import audio_rt.emit_c11 :as c11)
 (import audio_rt.emit_wasm :as ew)
 (import audio_rt.wasm_audit :as wa)
-
-;; Unwrap a lowered graph.
-(def- must-lower ((g gr/Graph)) -> sc/Program
-  (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error m))))
+(import audio_rt_test_helpers :only (first-fail rep-f))
+(import audio_rt_lower_helpers :only (must-lower))
 
 ;; Assert a `(pair status SchedState)` returned `0` and return the new state.
 (def- ok-st ((pr (pair i64 sc/SchedState))) -> sc/SchedState
@@ -48,10 +46,6 @@
 ;; True when list `xs` contains at least two distinct values.
 (def- has-variation ((xs (list f64)) (v0 f64)) -> bool
   (if (null xs) nil (or (not (f64= (car xs) v0)) (has-variation (cdr xs) v0))))
-
-;; Build a constant channel of `n` copies of `v`.
-(def- rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
 
 ;; Run `k` settling calls of 128 frames of constant `0.2` through W6.
 (def- settle-w6 ((p sc/Program) (st sc/SchedState) (k i64) (ch (list f64))) -> sc/SchedState
@@ -364,10 +358,6 @@
         (has-sub (car v-vb-dt) "dt_base")
         (not (null v-vb-gt))
         (has-sub (car v-vb-gt) "gate_base")))))
-
-;; Return 0 when all groups pass, or 1-based index of first failing group.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64

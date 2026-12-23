@@ -11,9 +11,7 @@
 (import audio_rt.sched :as sc)
 (import audio_rt.gain_kernel :as gk)
 (import audio_rt.emit_c11 :as c11)
-
-;; True when needle occurs in haystack.
-(def- has ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+(import audio_rt_test_helpers :only (first-fail has))
 
 ;; True when every substring in `ns` occurs in `hay`.
 (def- has-all ((hay str) (ns (list str))) -> bool
@@ -114,10 +112,6 @@
          (fx= (sc/schedout-status ru) (sc/ADSP-OK))
          (fx= bf 1069547521)
          (fx= bu 1069547522))))
-
-;; Return the 1-based index of the first failing group, or 0.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64

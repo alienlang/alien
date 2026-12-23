@@ -5,7 +5,7 @@
 ;;; - Emits 8 live audited wasm32 bundles (`gain_mix`, `gain_mix_r7`, `gain_mix_64`, `biquad8`, `whole_bank`,
 ;;;   `synth64`, `two_bus`, and `duplex`) with explicit manifest `buses` through `audio_rt.manifest`;
 ;;; - Runs the full functional, startup, setup-bounds, SharedRingProducer-vs-Wasm conformance, unshared
-;;;   single-grant, retirement, and §8.5 capture-generation matrix on V8 (Node) and JSC (Bun);
+;;;   single-grant, retirement, and Section 8.5 capture-generation matrix on V8 (Node) and JSC (Bun);
 ;;; - Runs separate-process `node --trace-gc --max-semi-space-size=1` gates over 1,000,000 quanta
 ;;;   (128,000,000 frames) for `shared` and zero-event `unshared`, requiring a positive pre-window GC trace
 ;;;   control, ZERO GC lines from `GC_WINDOW_START` through EOF, and a negative control proving intentional
@@ -22,15 +22,8 @@
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.manifest :as mf)
 (import web_worklet_checks :as wwc)
-
-;; Unwrap a lowered graph.
-(def- must-lower ((g gr/Graph)) -> sc/Program
-  (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error m))))
-
-;; Resolve repository root.
-(def- repo-root () -> str (!fs-ro !exec)
-  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
+(import audio_rt_lower_helpers :only (must-lower))
+(import audio_rt_host_helpers :only (repo-root))
 
 ;; Two-channel independent-gain kernel with configurable `max_frames` and `ring_log2`
 ;; (for layout-mismatch, 64-frame startup rejection, and EV_PARAM_GROUP multi-param tests).
@@ -191,7 +184,7 @@
          (error (cat "web_worklet gc-gate negative control failed to trip GC detector:\n" comb)))
         (t 0)))))
 
-;; Run the §12 10^6-quanta `node --trace-gc` gate for shared, unshared, and the negative allocation control.
+;; Run the Section 12 10^6-quanta `node --trace-gc` gate for shared, unshared, and the negative allocation control.
 (def- run-node-gc-gates ((root str) (spec-path str)) -> i64 (!io !fs-ro !exec)
   (if-some (bin (sh/which "node"))
     (if (equal bin "")

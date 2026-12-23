@@ -15,6 +15,7 @@
 (import audio_rt.wasm_audit :as wa)
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.obj_macho :as om)
+(import audio_rt_test_helpers :only (first-fail))
 
 ;; Deterministic noisy block of length `n` (`rng` state `s0`).
 (def- noise-blk ((i i64) (n i64) (s i64) (acc (list f64))) -> (pair (list f64) i64)
@@ -200,10 +201,6 @@
     (and (f64= (f64- s0 s0) 0.0) (f64> s0 1.0e20)
          (not (f64< e2 0.0)) (f64> e3 0.0)
          (not (null wf)) (wfilt-bounded-p wf 0 0.089))))
-
-;; Return 0 when all groups pass, else 1-based failing group index.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64
