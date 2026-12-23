@@ -1,6 +1,6 @@
-;;; lib/hpack.aln -- Pure RFC 7541 HPACK header compression: encoder, decoder, dynamic table and bomb limits
+;;; lib/http/hpack.aln -- Pure RFC 7541 HPACK header compression: encoder, decoder, dynamic table and bomb limits
 ;;; Usage:
-;;;   (import hpack :as hp)
+;;;   (import http.hpack :as hp)
 ;;;   (bind ((enc hp/HpackEncoder) (block str)) (hp/hpack-encode (hp/hpack-encoder-new) (list (hp/hpack-field ":method" "GET")))
 ;;;     (hp/hpack-decode (hp/hpack-decoder-new) block))   ; (res/Ok (dec . fields)) | (res/Err HpackError)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
@@ -15,7 +15,7 @@
 ;;; sizes; 8x16 encoder chunks with unboxed link chunks and flat hash heads); larger tables (up to 1 MiB) use
 ;;; power-of-two chunked rings of about sqrt(slots) entries.
 
-(module hpack
+(module http.hpack
   (export HpackField make-hpackfield hpackfield-p hpackfield-name hpackfield-value hpackfield-rep
           hpack-field hpack-field-never hpack-field-rep hpack-fields-to-pairs hpack-pairs-to-fields
           hpack-rep-indexed hpack-rep-incremental hpack-rep-without hpack-rep-never hpack-rep-auto
@@ -35,7 +35,7 @@
           hpack-huffman-never hpack-huffman-always hpack-huffman-shorter)
 
   (import result :as res)
-  (import hpack_huff :as hf)
+  (import http.hpack_huff :as hf)
   (import hpack_checked :as hc)
 
   ;; ---------------------------------------------------------------------------

@@ -18,7 +18,7 @@
     gs-idx-empty gs-idx-drop gs-idx-put gs-idx-pop gs-idx-with-dl)
   (import acr_h2 :as h2)
   (import common_util :as _cu)
-  (import http1_lex :as h1x)
+  (import http.http1_lex :as h1x)
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Pure Helpers: Bytes, Percent-Encoding, Base64, Timeouts, Status Mapping
