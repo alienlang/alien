@@ -5,6 +5,7 @@
 
 (module touch.web_bundle
   (import result :as res)
+  (import macros :only (let-result))
   (import touch.web_bundle_lex :as wlex)
   (export strip-js-comments minify-glue-js minify-css
           bundle-core-js-checked bundle-core-js-checked-opts
@@ -192,12 +193,10 @@
             (if (or (equal tln "") (str-starts-with tln "//"))
               (rewrite-lines (cdr lines) nil exports-by-mod keep-am acc)
               (let ((nxt (wlex/scan-backticks raw 0 nil 0)))
-                (match (rewrite-import-line tln exports-by-mod keep-am)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok rw)
-                   (if (equal rw "")
-                     (rewrite-lines (cdr lines) nxt exports-by-mod keep-am acc)
-                     (rewrite-lines (cdr lines) nxt exports-by-mod keep-am (cons rw acc))))))))))))
+                (let-result ((rw (rewrite-import-line tln exports-by-mod keep-am)))
+                  (if (equal rw "")
+                    (rewrite-lines (cdr lines) nxt exports-by-mod keep-am acc)
+                    (rewrite-lines (cdr lines) nxt exports-by-mod keep-am (cons rw acc)))))))))))
   ;; Convert a list of exported identifier names into a lookup set.
   (def- list-to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
     (if (null xs) m (list-to-set (cdr xs) (put m (car xs) t))))

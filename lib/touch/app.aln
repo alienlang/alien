@@ -10,6 +10,7 @@
   (import touch.codec :as cod)
   (import touch.reconcile :as rec)
   (import result :as res)
+  (import macros :only (let-result))
   (export TURN-IDLE TURN-MEASURE-PENDING TURN-PATCH-PENDING
           AppSpec make-appspec appspec-p
           appspec-init-fn appspec-update-fn appspec-view-fn appspec-render-row-fn appspec-measure-fn
@@ -526,15 +527,13 @@
   ;; Invoke app update-fn on ev and merge resulting state and effects into BatchAcc.
   (def- (apply-update s) ((profile i64) (spec (AppSpec s)) (ev cod/AmevRecord) (acc (BatchAcc s))) -> (res/Result (BatchAcc s) i64)
     (let ((ufn (appspec-update-fn spec)))
-      (match (ufn (batchacc-state acc) ev)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (match (register-effects profile (cdr pr) (batchacc-pending-async acc)
-                                  (batchacc-next-async-id acc) (batchacc-emitted-effects acc))
-           ((res/Err e) (res/Err e))
-           ((res/Ok etup)
-            (res/Ok (upd-ba acc state (car pr) state-changed t pending-async (at etup 0)
-                            next-async-id (at etup 1) emitted-effects (at etup 2)))))))))
+      (let-result ((pr (ufn (batchacc-state acc) ev)))
+        (match (register-effects profile (cdr pr) (batchacc-pending-async acc)
+                                 (batchacc-next-async-id acc) (batchacc-emitted-effects acc))
+          ((res/Err e) (res/Err e))
+          ((res/Ok etup)
+           (res/Ok (upd-ba acc state (car pr) state-changed t pending-async (at etup 0)
+                           next-async-id (at etup 1) emitted-effects (at etup 2))))))))
 
   ;; Dispatch a node-targeted event when its binding matches (enforcing AM_VIEW_NATIVE for NATIVE_EVENT
   ;; and SCROLL_VIEW/LAZY_LIST for AM_EV_REFRESH).
@@ -692,9 +691,8 @@
                                  (allow-ui bool) (acc (BatchAcc s))) -> (res/Result (BatchAcc s) i64)
     (if (null evs)
       (res/Ok acc)
-      (match (process-one-event rt (car evs) allow-ui acc)
-        ((res/Err e) (res/Err e))
-        ((res/Ok acc1) (process-events-loop rt (cdr evs) allow-ui acc1)))))
+      (let-result ((acc1 (process-one-event rt (car evs) allow-ui acc)))
+        (process-events-loop rt (cdr evs) allow-ui acc1))))
 
   ;; Return true iff event list contains a record of kind k.
   (def- has-event-kind? ((evs (list cod/AmevRecord)) (k i64)) -> bool
@@ -877,28 +875,26 @@
                  (pend1 (res/some-val (remove-async k id (appruntime-pending-async rt) nil)))
                  (pkt (cod/make-ambppacket 0 (appruntime-committed-view-epoch rt)
                                            (appruntime-committed-frame-seq rt) nil)))
-            (match (cod/encode-ambp-profile (appruntime-profile rt) pkt)
-              ((res/Err e) (res/Err e))
-              ((res/Ok pbytes)
-               (let* ((st (make-stagedturn (appruntime-state rt) nil
-                                           (appruntime-committed-snapshot rt) nil
-                                           (appruntime-committed-view-epoch rt)
-                                           (appruntime-committed-code-epoch rt)
-                                           (appruntime-committed-frame-seq rt)
-                                           (appruntime-committed-measure-env-gen rt)
-                                           (appruntime-display-scale-q4 rt)
-                                           (appruntime-vp-w-q4 rt)
-                                           (appruntime-vp-h-q4 rt)
-                                           (appruntime-insets rt)
-                                           (appruntime-list-states rt)
-                                           (appruntime-scroll-states rt)
-                                           pend1 (appruntime-next-async-id rt)
-                                           "" nil nil))
-                      (rt1 (upd-rt rt turn-state (TURN-PATCH-PENDING) pending-token tok staged (res/Some st)))
-                      (env (make-patchenvelope tok (appruntime-committed-code-epoch rt)
-                                               (appruntime-committed-measure-env-gen rt)
-                                               pbytes pkt (list (cons k id)) nil nil)))
-                 (res/Ok (cons rt1 env))))))))))
+            (let-result ((pbytes (cod/encode-ambp-profile (appruntime-profile rt) pkt)))
+              (let* ((st (make-stagedturn (appruntime-state rt) nil
+                                          (appruntime-committed-snapshot rt) nil
+                                          (appruntime-committed-view-epoch rt)
+                                          (appruntime-committed-code-epoch rt)
+                                          (appruntime-committed-frame-seq rt)
+                                          (appruntime-committed-measure-env-gen rt)
+                                          (appruntime-display-scale-q4 rt)
+                                          (appruntime-vp-w-q4 rt)
+                                          (appruntime-vp-h-q4 rt)
+                                          (appruntime-insets rt)
+                                          (appruntime-list-states rt)
+                                          (appruntime-scroll-states rt)
+                                          pend1 (appruntime-next-async-id rt)
+                                          "" nil nil))
+                     (rt1 (upd-rt rt turn-state (TURN-PATCH-PENDING) pending-token tok staged (res/Some st)))
+                     (env (make-patchenvelope tok (appruntime-committed-code-epoch rt)
+                                              (appruntime-committed-measure-env-gen rt)
+                                              pbytes pkt (list (cons k id)) nil nil)))
+                (res/Ok (cons rt1 env)))))))))
 
   ;; Emit direct zero-layout recovery reset patch from committed snapshot.
   (def (app-emit-recovery-reset s) ((rt (AppRuntime s))) -> (res/Result (pair (AppRuntime s) PatchEnvelope) i64)
@@ -978,10 +974,6 @@
     -> (pair i64 (res/Option rec/MountedNode))
     (find-sole-kind-loop (list mn) nil (p/AM-VIEW-LAZY-LIST) cnt found))
 
-  ;; Tail-recursive reverse-prepend of MountedNode rev-head onto tail.
-  (def- rev-append-mn ((rev-head (list rec/MountedNode)) (tail (list rec/MountedNode))) -> (list rec/MountedNode)
-    (if (null rev-head) tail (rev-append-mn (cdr rev-head) (cons (car rev-head) tail))))
-
   ;; Return a copy of mn with its children replaced by nkids.
   (def- mn-replace-kids ((mn rec/MountedNode) (nkids (list rec/MountedNode))) -> rec/MountedNode
     (rec/make-mountednode (rec/mountednode-node-id mn) (rec/mountednode-kind mn)
@@ -999,7 +991,7 @@
     (if (null stk)
       child
       (let* ((f (car stk))
-             (nkids (rev-append-mn (at f 1) (cons child (at f 2)))))
+             (nkids (rev-append (at f 1) (cons child (at f 2)))))
         (replace-mounted-up (mn-replace-kids (at f 0) nkids) (cdr stk)))))
 
   ;; Explicit-stack zipper updating node-id nid's list-window or scroll-info in O(1) stack.
@@ -1341,69 +1333,65 @@
       ((appruntime-unacked-effects rt)
        (res/Err (p/AM-ERR-EFFECTS-PENDING)))
       (t
-       (match (cod/decode-amev-profile (appruntime-profile rt) amev-bytes)
-         ((res/Err e) (res/Err e))
-         ((res/Ok pkt)
-          (let* ((prof (appruntime-profile rt))
-                 (flags (cod/amevpacket-flags pkt))
-                 (evs (cod/amevpacket-events pkt))
-                 (req-reset (not (= (fxand flags (p/AM-EV-FLAG-REQUEST-RESET)) 0)))
-                 (quar-async (not (= (fxand flags (p/AM-EV-FLAG-QUARANTINE-ASYNC)) 0)))
-                 (in-sync (and (= (cod/amevpacket-view-epoch pkt) (appruntime-committed-view-epoch rt))
-                               (= (cod/amevpacket-last-applied-frame-seq pkt)
-                                  (appruntime-committed-frame-seq rt))))
-                 (has-committed (> (appruntime-committed-view-epoch rt) 0))
-                 (has-vp (has-viewport-event? evs))
-                 (has-insets (has-event-kind? evs (p/AM-EV-INSETS)))
-                 (has-dl (or (has-event-kind? evs (p/AM-EV-DEEP-LINK))
-                             (has-event-kind? evs (p/AM-EV-LIFECYCLE))))
-                 (dl-ok (and (= (len evs) 1) (= flags 0) has-committed in-sync
-                             (= (cod/u32-bits (cod/amevrecord-arg3 (car evs)))
-                                (appruntime-committed-code-epoch rt))))
-                 (pair-req (or (and (= prof (p/AM-PROFILE-WAVE3-V1))
-                                    (or (not has-committed) has-vp has-insets))
-                               (and (= prof (p/AM-PROFILE-UI-V1)) has-insets))))
-            (cond
-              ((and has-dl (not dl-ok))
-               (res/Err (p/AM-ERR-INVALID)))
-              ((and pair-req (not (valid-insets-pair? evs quar-async)))
-               (res/Err (p/AM-ERR-INVALID)))
-              (quar-async
-               (step-quarantine-async rt evs))
-              ((and req-reset in-sync (= (len evs) 0) has-committed)
-               (app-emit-recovery-reset rt))
-              ((and (not in-sync) has-committed (not (and req-reset has-vp)))
-               (app-emit-recovery-reset rt))
-              (t
-               (let* ((allow-ui (or in-sync (not has-committed)))
-                      (b0 (make-batchacc (appruntime-state rt) nil
-                                         (appruntime-display-scale-q4 rt)
-                                         (appruntime-vp-w-q4 rt)
-                                         (appruntime-vp-h-q4 rt)
-                                         (appruntime-insets rt)
-                                         (appruntime-committed-measure-env-gen rt)
-                                         (appruntime-list-states rt)
-                                         (appruntime-scroll-states rt)
-                                         nil nil nil nil
-                                         (appruntime-pending-async rt) nil
-                                         (appruntime-next-async-id rt) nil))
-                      (bres (if pair-req
-                              (process-insets-pair rt (car evs) (car (cdr evs)) has-committed b0)
-                              (process-events-loop rt evs allow-ui b0))))
-                 (match bres
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok b1)
-                    (match (cond
-                             (pair-req (res/None))
-                             ((not (null (batchacc-scroll-acks b1)))
-                              (if (equal (batchacc-scroll-states b1) (appruntime-scroll-states rt))
-                                (try-fast-intra-scroll rt b1 req-reset has-committed has-vp)
-                                (res/None)))
-                             ((has-event-kind? evs (p/AM-EV-SCROLL))
-                              (try-fast-scroll-view rt b1 req-reset has-committed has-vp))
-                             (t (res/None)))
-                      ((res/Some fast-res) fast-res)
-                      ((res/None) (finish-step-turn rt b1 req-reset has-committed))))))))))))))
+       (let-result ((pkt (cod/decode-amev-profile (appruntime-profile rt) amev-bytes)))
+         (let* ((prof (appruntime-profile rt))
+                (flags (cod/amevpacket-flags pkt))
+                (evs (cod/amevpacket-events pkt))
+                (req-reset (not (= (fxand flags (p/AM-EV-FLAG-REQUEST-RESET)) 0)))
+                (quar-async (not (= (fxand flags (p/AM-EV-FLAG-QUARANTINE-ASYNC)) 0)))
+                (in-sync (and (= (cod/amevpacket-view-epoch pkt) (appruntime-committed-view-epoch rt))
+                              (= (cod/amevpacket-last-applied-frame-seq pkt)
+                                 (appruntime-committed-frame-seq rt))))
+                (has-committed (> (appruntime-committed-view-epoch rt) 0))
+                (has-vp (has-viewport-event? evs))
+                (has-insets (has-event-kind? evs (p/AM-EV-INSETS)))
+                (has-dl (or (has-event-kind? evs (p/AM-EV-DEEP-LINK))
+                            (has-event-kind? evs (p/AM-EV-LIFECYCLE))))
+                (dl-ok (and (= (len evs) 1) (= flags 0) has-committed in-sync
+                            (= (cod/u32-bits (cod/amevrecord-arg3 (car evs)))
+                               (appruntime-committed-code-epoch rt))))
+                (pair-req (or (and (= prof (p/AM-PROFILE-WAVE3-V1))
+                                   (or (not has-committed) has-vp has-insets))
+                              (and (= prof (p/AM-PROFILE-UI-V1)) has-insets))))
+           (cond
+             ((and has-dl (not dl-ok))
+              (res/Err (p/AM-ERR-INVALID)))
+             ((and pair-req (not (valid-insets-pair? evs quar-async)))
+              (res/Err (p/AM-ERR-INVALID)))
+             (quar-async
+              (step-quarantine-async rt evs))
+             ((and req-reset in-sync (= (len evs) 0) has-committed)
+              (app-emit-recovery-reset rt))
+             ((and (not in-sync) has-committed (not (and req-reset has-vp)))
+              (app-emit-recovery-reset rt))
+             (t
+              (let* ((allow-ui (or in-sync (not has-committed)))
+                     (b0 (make-batchacc (appruntime-state rt) nil
+                                        (appruntime-display-scale-q4 rt)
+                                        (appruntime-vp-w-q4 rt)
+                                        (appruntime-vp-h-q4 rt)
+                                        (appruntime-insets rt)
+                                        (appruntime-committed-measure-env-gen rt)
+                                        (appruntime-list-states rt)
+                                        (appruntime-scroll-states rt)
+                                        nil nil nil nil
+                                        (appruntime-pending-async rt) nil
+                                        (appruntime-next-async-id rt) nil))
+                     (bres (if pair-req
+                             (process-insets-pair rt (car evs) (car (cdr evs)) has-committed b0)
+                             (process-events-loop rt evs allow-ui b0))))
+                (let-result ((b1 bres))
+                  (match (cond
+                           (pair-req (res/None))
+                           ((not (null (batchacc-scroll-acks b1)))
+                            (if (equal (batchacc-scroll-states b1) (appruntime-scroll-states rt))
+                              (try-fast-intra-scroll rt b1 req-reset has-committed has-vp)
+                              (res/None)))
+                           ((has-event-kind? evs (p/AM-EV-SCROLL))
+                            (try-fast-scroll-view rt b1 req-reset has-committed has-vp))
+                           (t (res/None)))
+                    ((res/Some fast-res) fast-res)
+                    ((res/None) (finish-step-turn rt b1 req-reset has-committed))))))))))))
 
   ;; Commit staged turn atomically in O(1), publishing state, snapshot, epochs, and effects.
   (def (app-commit s) ((rt (AppRuntime s)) (token i64)) -> (res/Result (AppRuntime s) i64)

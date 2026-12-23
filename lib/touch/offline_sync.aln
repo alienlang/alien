@@ -11,6 +11,7 @@
 
 (module touch.offline_sync
   (import result :as res)
+  (import macros :only (let-result))
   (import json :as json)
   (import db.types :as dbt)
   (import db.store :as st)
@@ -71,13 +72,9 @@
 
   ;; Create both offline tables and seed the singleton cursor row (pk=1) inside tx.
   (def offline-init-tables ((tx st/DbTxn) (channel str) (initial-seq i64)) -> (res/Result st/DbTxn dbt/DbErr)
-    (match (st/db-txn-create-table tx (offline-outbox-schema))
-      ((res/Err e) (res/Err e))
-      ((res/Ok t1)
-       (match (st/db-txn-create-table t1 (offline-cursor-schema))
-         ((res/Err e) (res/Err e))
-         ((res/Ok t2)
-          (offline-put-cursor t2 (make-offlinecursor channel initial-seq nil 1)))))))
+    (let-result ((t1 (st/db-txn-create-table tx (offline-outbox-schema))))
+      (let-result ((t2 (st/db-txn-create-table t1 (offline-cursor-schema))))
+        (offline-put-cursor t2 (make-offlinecursor channel initial-seq nil 1)))))
 
   ;; Construct a stable, server-visible deduplication key for a queued mutation.
   (def offline-make-op-id ((device-id str) (client-seq i64) (kind str) (target-id i64)) -> str
@@ -198,12 +195,8 @@
                                            (offlinecursor-last-seq cur)
                                            (offlinecursor-needs-resync cur)
                                            (fx+ cseq 1))))
-             (match (st/db-txn-put tx (TOUCH-TBL-OUTBOX) (op->row op))
-               ((res/Err e) (res/Err e))
-               ((res/Ok t1)
-                (match (offline-put-cursor t1 cur1)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok t2) (res/Ok (cons t2 t))))))))))))
+             (let-result ((t1 (st/db-txn-put tx (TOUCH-TBL-OUTBOX) (op->row op))))
+               (let-result ((t2 (offline-put-cursor t1 cur1))) (res/Ok (cons t2 t))))))))))
 
   ;; Mark an outbox entry synced atomically when the server acknowledges it.
   (def offline-mark-acked ((tx st/DbTxn) (op-id str)) -> (res/Result st/DbTxn dbt/DbErr)
@@ -315,18 +308,14 @@
                               (seqs (map i64 bool)) (ids (map str bool))) -> (res/Result st/DbTxn dbt/DbErr)
     (if (>= i (len rows))
       (res/Ok tx)
-      (match (json->op (at rows i) next)
-        ((res/Err e) (res/Err e))
-        ((res/Ok op)
-         (let ((seq (outboxop-seq op)) (oid (outboxop-op-id op)))
-           (cond
-             ((has seqs seq) (res/Err (dbt/DbErrConstraint "offline_sync: duplicate outbox sequence")))
-             ((has ids oid) (res/Err (dbt/DbErrConstraint "offline_sync: duplicate outbox op-id")))
-             (t
-              (match (st/db-txn-put tx (TOUCH-TBL-OUTBOX) (op->row op))
-                ((res/Err e) (res/Err e))
-                ((res/Ok t1)
-                 (hydrate-ops-loop t1 rows (fx+ i 1) next (put seqs seq t) (put ids oid t)))))))))))
+      (let-result ((op (json->op (at rows i) next)))
+        (let ((seq (outboxop-seq op)) (oid (outboxop-op-id op)))
+          (cond
+            ((has seqs seq) (res/Err (dbt/DbErrConstraint "offline_sync: duplicate outbox sequence")))
+            ((has ids oid) (res/Err (dbt/DbErrConstraint "offline_sync: duplicate outbox op-id")))
+            (t
+             (let-result ((t1 (st/db-txn-put tx (TOUCH-TBL-OUTBOX) (op->row op))))
+               (hydrate-ops-loop t1 rows (fx+ i 1) next (put seqs seq t) (put ids oid t)))))))))
 
   ;; Return the staged cursor and outbox only if the whole snapshot is valid.
   (def- (hydrate-v1 v) ((tx st/DbTxn) (obj (map str v))) -> (res/Result st/DbTxn dbt/DbErr)
@@ -335,12 +324,9 @@
       (let ((rows (get obj "outbox")))
         (if (not (vecp rows))
           (res/Err (dbt/DbErrConstraint "offline_sync: outbox must be array"))
-          (match (json->cursor obj)
-            ((res/Err e) (res/Err e))
-            ((res/Ok cur)
-             (match (hydrate-ops-loop tx (erase rows) 0 (offlinecursor-next-client-seq cur) (map) (map))
-               ((res/Err e) (res/Err e))
-               ((res/Ok t1) (offline-put-cursor t1 cur)))))))))
+          (let-result ((cur (json->cursor obj)))
+            (let-result ((t1 (hydrate-ops-loop tx (erase rows) 0 (offlinecursor-next-client-seq cur) (map) (map))))
+              (offline-put-cursor t1 cur)))))))
 
   ;; Restore a v1 snapshot into freshly initialized local tables or return a typed error.
   (def offline-hydrate-json ((tx st/DbTxn) (raw str)) -> (res/Result st/DbTxn dbt/DbErr)

@@ -21,6 +21,7 @@
           TextMeasure-width-q4 TextMeasure-height-q4 TextMeasure-line-count TextMeasure-truncated TextMeasure-lines
           TextCache-measure A11yNode-id A11yIssue-id A11yIssue-code)
   (import result :as res)
+  (import macros :only (let-result))
   (import common_util :as _cu)
   (import unicode :as uc)
   (import unicode_seg :as seg)
@@ -292,12 +293,9 @@
 
   ;; Expose the canonical metric stream for hosts that have their own line renderer.
   (def text-clusters ((spans (list TextSpan))) -> (res/Result (list TextCluster) str)
-    (match (text-source spans 0 (strbuf-new 64) nil)
-      ((res/Err e) (res/Err e))
-      ((res/Ok src)
-       (match (seg/word-bounds (car src))
-         ((res/Err e) (res/Err e))
-         ((res/Ok words) (res/Ok (clusters (car src) 0 (len (car src)) (cdr src) words -1 nil)))))))
+    (let-result ((src (text-source spans 0 (strbuf-new 64) nil)))
+      (let-result ((words (seg/word-bounds (car src))))
+        (res/Ok (clusters (car src) 0 (len (car src)) (cdr src) words -1 nil)))))
 
   ;; Snapshot the trimmed line and the continuation, which may be after whitespace or a newline.
   (struct Fit (end i64) (width i64) (height i64) (next (list TextCluster)) (break-tail (? TextCluster)))
@@ -375,9 +373,7 @@
 
   ;; Measure styled text with deterministic approximations; UTF-8 errors fail before wrapping.
   (def measure-text ((spans (list TextSpan)) (width i64) (max-lines i64)) -> (res/Result TextMeasure str)
-    (match (text-clusters spans)
-      ((res/Err e) (res/Err e))
-      ((res/Ok cs) (res/Ok (measure-clusters cs width max-lines)))))
+    (let-result ((cs (text-clusters spans))) (res/Ok (measure-clusters cs width max-lines))))
 
   ;; Caller-owned single-entry cache, keyed structurally by all style/run fields and wrapping constraints.
   (struct TextCache (spans (list TextSpan)) (width i64) (max-lines i64) (measure TextMeasure))
@@ -389,9 +385,7 @@
       (if (and (not (null old)) (= (TextCache-width old) w) (= (TextCache-max-lines old) n)
                (equal (TextCache-spans old) spans))
         (res/Ok old)
-        (match (measure-text spans w n)
-          ((res/Err e) (res/Err e))
-          ((res/Ok m) (res/Ok (make-TextCache spans w n m)))))))
+        (let-result ((m (measure-text spans w n))) (res/Ok (make-TextCache spans w n m))))))
 
   ;; Lower three bits hold the phase/detent, upper bits hold a nonnegative Q4 offset.
   (type Gesture i64)
