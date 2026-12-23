@@ -94,7 +94,7 @@ Run the consolidated native codegen gate directly with:
 make test-touch-native-codegen
 ```
 
-The test suite ([`tests/touch/test_native_codegen_parity.aln`](../../../tests/touch/test_native_codegen_parity.aln), wired into [`tests/touch/run_touch_tests.aln`](../../../tests/touch/run_touch_tests.aln) shard 4) verifies:
+The test suite ([`tests/touch/aot/test_native_codegen_parity.aln`](../../../tests/touch/aot/test_native_codegen_parity.aln), wired into [`tests/touch/run_touch_tests.aln`](../../../tests/touch/run_touch_tests.aln) shard 4) verifies:
 
 - **Compiled-C header constant drift check:** `24/24` exact match between `ext/touch/core/am_{protocol,val,runtime,bc_spec}.h` (via `tests/touch/test_native_codegen_oracle.c --print-constants`, including `AM_ROLLOVER_LIMIT` and `AM_MAX_PATCH_OPS`) and [`lib/touch/aot_native_common.aln`](../../../lib/touch/aot_native_common.aln).
 - **Shared `ATOB v2` envelope validation:** `lib/touch/aot_native_common.aln`'s `extract-atob-v2` checks magic, `version == 2`, `engine_id`, expected `turn_count`, and full 64-bit split `(plen_hi, plen_lo)` length; direct negative/positive self-tests exercise `extract-atob-v2` against `ATOB v1`, `2^61 + 3`, `2^63 + 3`, and corrupt `turn_count = 9999`.

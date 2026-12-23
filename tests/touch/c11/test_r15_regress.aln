@@ -1,0 +1,357 @@
+;;; tests/touch/c11/test_r15_regress.aln -- Pure-Alien R15/R16 audit regressions
+;;; for the iOS C11 host adapter (C-2, H-2, M-4/M-6/H-1, MEDIUM-2, R16, HIGH-2).
+
+(import touch_ffi_core :as fc)
+(import touch_ios_ffi :as ios)
+
+(extern-c c-lazy-lbase "am_t_lazy_logical_base" ((sy i64) (lb i64) (ch i64) (sc i32)) -> i64)
+(extern-c c-lazy-phys "am_t_lazy_phys_surface" ((sc i32)) -> i64)
+(extern-c c-lazy-cov "am_t_lazy_covered"
+  ((sy i64) (vh i64) (ih i64) (wb i64) (sp i64) (lb i64) (ch i64)) -> i32)
+
+;; Slots: 4=reentry_host 5=rr_rc 6=ra_rc 7=orig_sf 8=mt_host 9=mt_destroy
+;;        10=mt_rc0 11=mt_rc1 12=mt_rc2 13=mt_rc3 14=orig_mt 15=patch_buf(65536B)
+
+;; Fail-closed check counting total assertions in slot 0.
+(def- need! ((ok bool) (what str)) -> bool (!io !ffi)
+  (fc/require! ok (cat "R15 regress: " what)))
+
+;; Apply raw AMBP patch buffer b[0..n) to iOS host h with measure_env_gen=1.
+(def- apply-raw ((h int) (b int) (n i64)) -> i64 (!io !ffi)
+  (let ((e (fc/xalloc 72)) (rst (fc/xalloc 4)))
+    (ffi-write-ptr e 16 b) (fc/wr-u32! e 24 n) (fc/wr-u32! e 12 1)
+    (let ((rc (ios/c-ios-apply-patch h e rst))) (fc/xfree rst) (fc/xfree e) rc)))
+
+;; Re-initialize mock m and create a fresh default iOS host.
+(def- fresh-host ((m int)) -> int (!io !ffi)
+  (progn
+    (ios/c-mock-init m)
+    (let ((h (ios/c-ios-create 0 m))) (need! (not (= h 0)) "host create") h)))
+
+;; Clamp x to [lo, hi].
+(def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
+  (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+;; C-2 loop: 6 (op, kind, after) cases.
+(def- run-c2-loop ((m int) (pbuf int) (w int) (cs (list (vec i64)))) -> i64 (!io !ffi)
+  (if (null cs)
+    0
+    (let* ((c (car cs)) (op (at c 0)) (k (at c 1)) (aft (at c 2))
+           (h (fresh-host m)))
+      (fc/c-am-pw-begin w pbuf 65536 0) (fc/c-am-pw-create w 1 k)
+      (cond
+        ((fx= op 13) (fc/c-am-pw-list-window w 1 42 10 0 0 640 6400 0 0 0 0))
+        ((fx= op 15) (fc/c-am-pw-scroll-to w 1 320 1))
+        (t (fc/c-am-pw-scroll-restore w 1 160 1)))
+      (fc/c-am-pw-destroy w 1)
+      (if (not (fx= aft 0))
+        (progn (fc/c-am-pw-create w 1 aft) (fc/c-am-pw-set-root w 1) (fc/c-am-pw-frame w 1 0 0 1600 1600) 0)
+        0)
+      (fc/c-am-pw-finish w 1 1 1)
+      (need! (fx= (apply-raw h pbuf (fc/rd-u32 w 12)) 0) "C-2 apply")
+      (let ((v (ios/c-mock-find m 1)))
+        (if (fx= aft 0)
+          (need! (and (fx= (ios/c-ios-live-count h) 0) (or (= v 0) (fx= (ios/c-mock-view-get v 0) 0))) "C-2 dead")
+          (need! (and (fx= (ios/c-ios-live-count h) 1) (not (= v 0)) (fx= (ios/c-mock-view-get v 2) aft)) "C-2 kind")))
+      (ios/c-ios-destroy h)
+      (run-c2-loop m pbuf w (cdr cs)))))
+
+;; Populate rows 0..rows-1 in AmPw w for H-2.
+(def- h2-rows! ((w int) (k i64) (rows i64) (ih i64)) -> i64 !ffi
+  (if (fx>= k rows)
+    0
+    (progn
+      (fc/c-am-pw-create w (fx+ 2 k) 4)
+      (fc/c-am-pw-insert-child w 1 (fx+ 2 k) k)
+      (fc/c-am-pw-frame w (fx+ 2 k) 0 (clamp-i64 (fx* k ih) 0 536870911) 1600 (clamp-i64 ih 0 536870911))
+      (h2-rows! w (fx+ k 1) rows ih))))
+
+;; H-2 case descriptor supporting full signed i64 extremes.
+(struct H2Case (tot i64) (f i64) (e i64) (ih i64) (ch int) (org int))
+
+;; H-2 loop over 10 geometry cases (0..8 invalid, 9 legal).
+(def- run-h2-loop ((m int) (pbuf int) (w int) (cs (list H2Case)) (i i64)) -> i64 (!io !ffi)
+  (if (null cs)
+    0
+    (let* ((c (car cs)) (h (fresh-host m))
+           (f (h2case-f c)) (e (h2case-e c)) (ih (h2case-ih c))
+           (rows (if (and (fx>= e f) (fx<= (fx- e f) 16)) (fx- e f) 0)))
+      (fc/c-am-pw-begin w pbuf 65536 0) (fc/c-am-pw-create w 1 9)
+      (fc/c-am-pw-set-root w 1) (fc/c-am-pw-frame w 1 0 0 1600 1600)
+      (h2-rows! w 0 rows ih)
+      (fc/c-am-pw-list-window w 1 42 (h2case-tot c) f e ih (h2case-ch c) (h2case-org c) 0 0 0)
+      (fc/c-am-pw-finish w 1 1 1)
+      (if (fx< i 9)
+        (need! (and (fx= (apply-raw h pbuf (fc/rd-u32 w 12)) -1) (fx= (ios/c-mock-get m 0) 0)) "H-2 bad")
+        (need! (fx= (apply-raw h pbuf (fc/rd-u32 w 12)) 0) "H-2 legal"))
+      (ios/c-ios-destroy h)
+      (run-h2-loop m pbuf w (cdr cs) (fx+ i 1)))))
+
+;; 7x7x7x7 extreme-value fuzz over am_lazy_logical_base_q4 and am_lazy_is_viewport_covered.
+(def- lazy-ext-d ((ext (vec int)) (sp i64) (a i64) (b i64) (c i64) (d i64)) -> i64 !ffi
+  (if (fx>= d 7)
+    0
+    (progn
+      (c-lazy-cov (at ext a) (at ext b) (at ext c) (at ext d) sp
+                  (at ext (mod (fx+ a d) 7)) (at ext (mod (fx+ b c) 7)))
+      (lazy-ext-d ext sp a b c (fx+ d 1)))))
+
+(def- lazy-ext-loop ((ext (vec int)) (sp i64) (a i64) (b i64) (c i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= a 7) 0)
+    ((fx>= b 7) (lazy-ext-loop ext sp (fx+ a 1) 0 0))
+    ((fx>= c 7) (lazy-ext-loop ext sp a (fx+ b 1) 0))
+    (t (progn
+         (need! (>= (c-lazy-lbase (at ext a) (at ext b) (at ext c) 16) 0) "base>=0")
+         (lazy-ext-d ext sp a b c 0)
+         (lazy-ext-loop ext sp a b (fx+ c 1))))))
+
+;; Test C-2 and H-2.
+(def- test-c2-and-h2 ((m int) (pbuf int)) -> i64 (!io !ffi)
+  (let ((w (fc/xalloc 24))
+        (imin -9223372036854775808) (imax 9223372036854775807))
+    (run-c2-loop m pbuf w
+      (list (vec 13 9 0) (vec 15 9 0) (vec 15 8 0) (vec 16 8 0) (vec 13 9 4) (vec 15 9 0)))
+    (print "[PASS] C-2: Pass 2 skips window/scroll ops on nodes destroyed later in the patch")
+    (run-h2-loop m pbuf w
+      (list (make-h2case 10 0 2 800 imax imin) (make-h2case 10 0 2 800 8000 imin)
+            (make-h2case 10 0 2 800 imin imax) (make-h2case 10 0 2 800 8000 imax)
+            (make-h2case 10 0 2 -2147483648 8000 0) (make-h2case 10 0 2 2147483647 8000 0)
+            (make-h2case 4294967295 0 2 800 imax 0) (make-h2case 10 0 11 800 8000 0)
+            (make-h2case 10 5 7 800 8000 0) (make-h2case 10 0 2 800 8000 0))
+      0)
+    (lazy-ext-loop (vec imin (+ imin 1) -1 0 1 (- imax 1) imax) (c-lazy-phys 48) 0 0 0)
+    (need! (= (c-lazy-lbase 0 0 6400 16) 0) "small base 0")
+    (fc/xfree w)
+    (print "[PASS] H-2: OP_LIST_WINDOW range checks precede the overflow-free lazy-list math")
+    0))
+
+;; Check 32-byte MAC is all zero.
+(def- chk-zero-mac ((p int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 32) 0 (progn (need! (fx= (fc/rd-u8 p i) 0) "zero mac") (chk-zero-mac p (fx+ i 1)))))
+
+;; Re-entrant set_frame callback refusing hot reload with AM_ERR_BUSY.
+(def- reentrant-sf ((ctx int) (id i64) (x i64) (y i64) (w i64) (ht i64)) -> i64 (!io !ffi)
+  (let ((rh (fc/c-slot-get-u64 4)))
+    (if (not (= rh 0))
+      (let ((junk (fc/xalloc 64)) (mac (fc/xalloc 32)))
+        (ffi-memset mac 165 32)
+        (fc/c-slot-set 5 (ios/c-ios-hot-reload rh junk 64 0 0))
+        (fc/c-slot-set 6 (ios/c-ios-hot-reload-auth rh junk 64 mac))
+        (chk-zero-mac mac 0)
+        (fc/xfree mac) (fc/xfree junk)
+        (fc/c-slot-set-u64 4 0))
+      0)
+    (ios/c-call-set-frame (fc/c-slot-get-u64 7) ctx id x y w ht)))
+
+;; Verify committed state struct (text, rev) matches expected string and revision.
+(def- chk-tf-state ((app int) (want-s str) (want-rev int) (msg str)) -> i64 (!io !ffi)
+  (let* ((ctx (fc/c-app-ptr app 3))
+         (st (fc/c-app-u64 app 0))
+         (ep (fc/xalloc 4)) (tp (fc/xalloc 8)) (tlp (fc/xalloc 4))
+         (sv (fc/c-rt-struct-get ctx st 0 ep))
+         (ok-s (not (fx= (fc/c-val-get-str ctx sv tp tlp) 0)))
+         (e1 (fc/rd-i32 ep 0))
+         (rv (fc/c-rt-struct-get ctx st 1 ep))
+         (e2 (fc/rd-i32 ep 0))
+         (rev (fc/val-to-i59 rv))
+         (tl (fc/rd-u32 tlp 0))
+         (got-s (if (and ok-s (fx> tl 0)) (ffi-read-str (ffi-read-ptr tp 0) tl) "")))
+    (need! (and ok-s (fx= e1 0) (fx= e2 0) (fx= tl (len want-s)) (equal got-s want-s) (= rev want-rev)) msg)
+    (fc/xfree tlp) (fc/xfree tp) (fc/xfree ep)
+    0))
+
+;; Test M-4 (re-entrant reload busy + text edits), M-6 (u32 rev > 2^31), and H-1 (viewport insets).
+(def- test-m4-reload-and-text ((m int) (pbuf int) (fixture str)) -> i64 (!io !fs-ro !ffi)
+  (let ((w (fc/xalloc 24)) (osf (fc/xalloc 8)))
+    (if (fx= (fc/c-is-release) 0)
+      (progn
+        (ios/c-mock-init m)
+        (let ((hr (ios/c-ios-create-ops 0 0 m 0 0 0
+                    (ffi-callback reentrant-sf ((ctx c-ptr) (id u32) (x i32) (y i32) (w i32) (ht i32)) -> i32)
+                    osf)))
+          (fc/c-slot-set-u64 7 (ffi-read-ptr osf 0))
+          (need! (not (= hr 0)) "reent host")
+          (fc/c-am-pw-begin w pbuf 65536 0) (fc/c-am-pw-create w 1 0)
+          (fc/c-am-pw-set-root w 1) (fc/c-am-pw-frame w 1 0 0 1600 1600)
+          (fc/c-am-pw-finish w 1 1 1)
+          (fc/c-slot-set-u64 4 hr) (fc/c-slot-set 5 12345) (fc/c-slot-set 6 12345)
+          (need! (and (fx= (apply-raw hr pbuf (fc/rd-u32 w 12)) 0)
+                      (fx= (fc/c-slot-get 5) -21) (fx= (fc/c-slot-get 6) -21)) "M-4 busy")
+          (ios/c-ios-destroy hr)
+          (print "[PASS] M-4: hot reload from a host callback is refused with AM_ERR_BUSY")))
+      (print "[SKIP] M-4 reload busy: hot reload is absent from ALIEN_TOUCH_RELEASE"))
+    (let ((h (fresh-host m)) (empty (fc/alloc-bytes-from-str "")) (sa (fc/alloc-bytes-from-str "a")))
+      (fc/c-am-pw-begin w pbuf 65536 0) (fc/c-am-pw-create w 1 6) (fc/c-am-pw-set-root w 1)
+      (fc/c-am-pw-set-i32 w 1 16 7) (fc/c-am-pw-set-str w 1 100 empty 0) (fc/c-am-pw-set-i32 w 1 13 1)
+      (fc/c-am-pw-bind w 1 4 9) (fc/c-am-pw-frame w 1 0 0 1600 320) (fc/c-am-pw-finish w 1 1 1)
+      (need! (and (fx= (apply-raw h pbuf (fc/rd-u32 w 12)) 0)
+                  (fx= (ios/c-ios-send-text h 1 9 1 2 0 0 0) -1)
+                  (fx= (ios/c-ios-send-text h 1 9 1 2 sa 1 0) -1)
+                  (fx= (ios/c-ios-send-text h 1 9 1 4 0 1 0) -102)) "M-4 refused")
+      (ios/c-ios-destroy h) (fc/xfree sa) (fc/xfree empty))
+    (let* ((sl (fc/slurp-file-bytes fixture)) (bc (car sl)) (n (cdr sl))
+           (h (fresh-host m)) (shi (fc/alloc-bytes-from-str "hi"))
+           (shj (fc/alloc-bytes-from-str "hj")) (sbig (fc/alloc-bytes-from-str "big")))
+      (need! (and (fx= (ios/c-ios-load-bc h bc n) 0)
+                  (fx= (ios/c-ios-send-vp h 6240 13504 0 0 48) 0)) "tf boot")
+      (let ((fid (ios/mock-find-kind m 6)))
+        (need! (not (fx= fid 0)) "tf mounted")
+        (let* ((fv (ios/c-mock-find m fid))
+               (hd (ios/c-mock-view-handler fv 4))
+               (ep (ios/c-mock-view-handler-epoch fv 4))
+               (app (ios/c-ios-app h)))
+          (need! (not (= app 0)) "host app")
+          (need! (fx= (ios/c-ios-send-text h fid hd ep 2 shi 2 1) 0) "edit 2")
+          (chk-tf-state app "hi" 2 "state hi")
+          (need! (and (fx= (ios/c-ios-send-text h fid hd ep 2 shj 2 2) -102)
+                      (fx= (ios/c-ios-send-text h fid hd ep 4 0 0 3) 0)) "burn+clear")
+          (chk-tf-state app "" 4 "cleared")
+          (need! (fx= (ios/c-ios-send-text h fid hd ep 2147483650 sbig 3 4) 0) "big rev")
+          (chk-tf-state app "big" 2147483650 "M-6 u32")
+          (need! (and (fx= (ios/c-ios-send-vp h 6240 13504 536870912 0 48) -1)
+                      (fx= (ios/c-ios-send-vp h 6240 13504 0 2147483647 48) -1)
+                      (fx= (ios/c-ios-send-vp h 6240 13504 64 64 48) 0)) "H-1 insets")))
+      (ios/c-ios-destroy h) (fc/xfree sbig) (fc/xfree shj) (fc/xfree shi) (fc/xfree bc))
+    (fc/xfree osf) (fc/xfree w)
+    (print "[PASS] M-4/M-6/H-1: text edit revisions, empty edits, u32 revs, viewport insets")
+    0))
+
+;; Run one MEDIUM-2 (rec, first) case.
+(def- m2-one ((m int) (pbuf int) (w int) (rec bool) (first i64)) -> i64 (!io !ffi)
+  (let ((h (fresh-host m)) (org (fx* first 800)))
+    (fc/c-am-pw-begin w pbuf 65536 0)
+    (if rec
+      (progn (fc/c-am-pw-create w 1 9) (fc/c-am-pw-list-window w 1 41 10 0 0 800 8000 0 0 0 0) (fc/c-am-pw-destroy w 1) 0)
+      0)
+    (fc/c-am-pw-create w 1 9) (fc/c-am-pw-set-root w 1) (fc/c-am-pw-frame w 1 0 0 1600 1600)
+    (if (not rec) (fc/c-am-pw-list-window w 1 43 10 first (fx+ first 2) 800 8000 org org 0 0) 0)
+    (fc/c-am-pw-create w 2 4) (fc/c-am-pw-create w 3 4)
+    (fc/c-am-pw-insert-child w 1 2 0) (fc/c-am-pw-insert-child w 1 3 1)
+    (fc/c-am-pw-frame w 2 0 0 1600 800) (fc/c-am-pw-frame w 3 0 800 1600 800)
+    (if rec (fc/c-am-pw-list-window w 1 43 10 first (fx+ first 2) 800 8000 org org 0 0) 0)
+    (fc/c-am-pw-finish w 1 1 1)
+    (need! (fx= (apply-raw h pbuf (fc/rd-u32 w 12)) 0) "M-2 apply")
+    (let ((l (ios/c-mock-find m 1)) (r0 (ios/c-mock-find m 2)) (r1 (ios/c-mock-find m 3)))
+      (need! (and (not (= l 0)) (fx= (ios/c-mock-view-get l 2) 9) (fx= (ios/c-mock-view-get l 14) 43)
+                  (fx= (ios/c-mock-view-get l 16) first) (fx= (ios/c-mock-view-get l 17) (fx+ first 2))
+                  (not (= r0 0)) (not (= r1 0))
+                  (fx= (ios/c-mock-view-get r0 6) (fx- org (ios/c-mock-view-get l 23)))
+                  (fx= (ios/c-mock-view-get r1 6) (fx+ (fx- org (ios/c-mock-view-get l 23)) 800))) "M-2 rows"))
+    (ios/c-ios-destroy h) 0))
+
+;; Emit R16 step operations into AmPw w.
+(def- r16-ops! ((w int) (ids (list i64)) (empty bool) (i i64)) -> i64 !ffi
+  (if (null ids)
+    0
+    (let ((id (car ids)))
+      (if empty
+        (progn (fc/c-am-pw-remove-child w 1 id) (fc/c-am-pw-destroy w id) 0)
+        (progn (fc/c-am-pw-create w id 4) (fc/c-am-pw-insert-child w 1 id i)
+               (fc/c-am-pw-frame w id 0 (fx* 160 i) 1600 160) 0))
+      (r16-ops! w (cdr ids) empty (fx+ i 1)))))
+
+;; Run 5 R16 empty/refill steps.
+(def- run-r16-steps ((h int) (m int) (pbuf int) (w int) (seq i64) (steps (list (pair bool (list i64))))) -> i64 (!io !ffi)
+  (if (null steps)
+    0
+    (let* ((st (car steps)) (empty (car st)) (ids (cdr st)) (n (len ids)))
+      (fc/c-am-pw-begin w pbuf 65536 0)
+      (if (fx= seq 1) (progn (fc/c-am-pw-create w 1 1) (fc/c-am-pw-set-root w 1) (fc/c-am-pw-frame w 1 0 0 1600 1600) 0) 0)
+      (r16-ops! w ids empty 0)
+      (fc/c-am-pw-finish w (if (fx= seq 1) 1 0) 1 seq)
+      (need! (fx= (apply-raw h pbuf (fc/rd-u32 w 12)) 0) "R16 step")
+      (let ((r (ios/c-mock-find m 1)))
+        (if empty
+          (need! (and (not (= r 0)) (fx= (ios/c-mock-view-get r 4) 0) (fx= (ios/c-mock-get m 4) 1)) "R16 empty")
+          (need! (and (not (= r 0)) (fx= (ios/c-mock-view-get r 4) n)
+                      (fx= (ios/c-mock-view-child r 0) (car ids)) (fx= (ios/c-mock-get m 4) (fx+ 1 n))) "R16 refilled")))
+      (run-r16-steps h m pbuf w (fx+ seq 1) (cdr steps)))))
+
+;; Test MEDIUM-2 and R16.
+(def- test-m2-and-r16 ((m int) (pbuf int)) -> i64 (!io !ffi)
+  (let ((w (fc/xalloc 24)))
+    (m2-one m pbuf w nil 0) (m2-one m pbuf w nil 5) (m2-one m pbuf w t 0) (m2-one m pbuf w t 5)
+    (let ((h (fresh-host m)))
+      (fc/c-am-pw-begin w pbuf 65536 0) (fc/c-am-pw-create w 1 8) (fc/c-am-pw-scroll-to w 1 160 1)
+      (fc/c-am-pw-destroy w 1) (fc/c-am-pw-create w 1 8) (fc/c-am-pw-set-root w 1)
+      (fc/c-am-pw-frame w 1 0 0 1600 1600) (fc/c-am-pw-finish w 1 1 1)
+      (need! (fx= (apply-raw h pbuf (fc/rd-u32 w 12)) 0) "M-2 scroll rec")
+      (let ((sv (ios/c-mock-find m 1)))
+        (need! (and (not (= sv 0)) (fx= (ios/c-mock-view-get sv 21) 0) (fx= (ios/c-mock-view-get sv 19) 0)) "no stale scroll"))
+      (ios/c-ios-destroy h))
+    (print "[PASS] MEDIUM-2: list windows and scrolls replay at the commit boundary for surviving incarnations")
+    (let ((h (fresh-host m)))
+      (run-r16-steps h m pbuf w 1
+        (list (cons nil (list 2 3 4)) (cons t (list 2 3 4)) (cons nil (list 5))
+              (cons t (list 5)) (cons nil (list 6 7))))
+      (need! (and (fx= (ios/c-ios-live-count h) 3) (fx= (ios/c-mock-view-child (ios/c-mock-find m 1) 1) 7)) "R16 final")
+      (ios/c-ios-destroy h))
+    (fc/xfree w)
+    (print "[PASS] R16: a parent emptied by a committed patch can be refilled")
+    0))
+
+;; Re-entrant measure_text callback testing BUSY refusal and deferred destroy.
+(def- reentrant-mt ((ctx int) (fid i64) (fw i64) (fs i64) (mw i64) (ml i64)
+                    (s int) (sl i64) (ow int) (oh int)) -> i64 (!io !ffi)
+  (let ((host (fc/c-slot-get-u64 8)))
+    (if (not (= host 0))
+      (let ((inner (fc/xalloc 256)) (pw (fc/xalloc 24)) (junk (fc/xalloc 64)) (ev (fc/xalloc 20)))
+        (fc/c-slot-set-u64 8 0)
+        (fc/c-am-pw-begin pw inner 256 0) (fc/c-am-pw-create pw 99 0)
+        (fc/c-am-pw-set-root pw 99) (fc/c-am-pw-frame pw 99 0 0 16 16) (fc/c-am-pw-finish pw 1 9 1)
+        (fc/c-slot-set 10 (apply-raw host inner (fc/rd-u32 pw 12)))
+        (fc/c-slot-set 11 (if (fx= (fc/c-is-release) 0) (ios/c-ios-hot-reload host junk 64 0 0) -21))
+        (fc/c-slot-set 12 (ios/c-ios-send-vp host 6240 13504 0 0 48))
+        (let ((hn (fc/c-am-amev-wr-hdr ev 20 0 0 0 0)))
+          (fc/c-slot-set 13 (if (fx> hn 0) (ios/c-ios-step-raw host ev hn) hn)))
+        (if (not (fx= (fc/c-slot-get 9) 0)) (ios/c-ios-destroy host) 0)
+        (fc/xfree ev) (fc/xfree junk) (fc/xfree pw) (fc/xfree inner))
+      0)
+    (ios/c-call-measure-text (fc/c-slot-get-u64 14) ctx fid fw fs mw ml s sl ow oh)))
+
+;; Test HIGH-2: measure_text re-entry refusal and deferred destroy.
+(def- test-h2-measure-reentry ((m int) (fixture str)) -> i64 (!io !fs-ro !ffi)
+  (let* ((sl (fc/slurp-file-bytes fixture)) (bc (car sl)) (n (cdr sl)) (origs (fc/xalloc 32)))
+    (let ((run-one
+            (lambda ((d i64)) -> i64
+              (ios/c-mock-init m)
+              (let ((h (ios/c-ios-create-ops-ext 0 0 m 0 0 0 0
+                         (ffi-callback reentrant-mt
+                           ((ctx c-ptr) (fid u32) (fw u32) (fs i32) (mw i32) (ml u32)
+                            (s c-ptr) (sl u32) (ow c-ptr) (oh c-ptr)) -> i32)
+                         origs)))
+                (fc/c-slot-set-u64 14 (ffi-read-ptr origs 24))
+                (need! (and (not (= h 0)) (fx= (ios/c-ios-load-bc h bc n) 0)) "mt load")
+                (fc/c-slot-set 10 12345) (fc/c-slot-set 11 12345)
+                (fc/c-slot-set 12 12345) (fc/c-slot-set 13 12345)
+                (fc/c-slot-set 9 d) (fc/c-slot-set-u64 8 h)
+                (let ((rc (ios/c-ios-send-vp h 6240 13504 0 0 48)))
+                  (need! (and (= (fc/c-slot-get-u64 8) 0) (fx> (ios/c-mock-get m 6) 0)
+                              (fx= (fc/c-slot-get 10) -21) (fx= (fc/c-slot-get 11) -21)
+                              (fx= (fc/c-slot-get 12) -21) (fx= (fc/c-slot-get 13) -21)) "HIGH-2 busy")
+                  (if (not (fx= d 0))
+                    (need! (not (fx= rc 0)) "deferred destroy fails")
+                    (progn (need! (and (fx= rc 0) (not (fx= (ios/mock-find-kind m 6) 0))) "turn completes")
+                           (ios/c-ios-destroy h))))
+                0))))
+      (run-one 0) (run-one 1))
+    (fc/xfree origs) (fc/xfree bc)
+    (print "[PASS] HIGH-2: measure_text re-entry is refused and a destroy is deferred past the turn")
+    0))
+
+;; Entrypoint: argv[1] = TEXTFIELD.ambc.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((args (sys-argv)))
+    (if (not (= (len args) 2))
+      (progn (print-err "usage: test_r15_regress TEXTFIELD.ambc") 2)
+      (let ((m (fc/xalloc (ios/c-mock-sizeof)))
+            (pbuf (fc/xalloc 65536)))
+        (fc/test-reset-counts!)
+        (test-c2-and-h2 m pbuf)
+        (test-m4-reload-and-text m pbuf (nth 1 args))
+        (test-m2-and-r16 m pbuf)
+        (test-h2-measure-reentry m (nth 1 args))
+        (fc/xfree pbuf) (fc/xfree m)
+        (print (cat "[PASS] R15 iOS host regressions: " (str (fc/test-checks)) " checks"))
+        0))))
