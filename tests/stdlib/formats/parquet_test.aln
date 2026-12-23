@@ -14,10 +14,18 @@
 (import lz4 :as lz4)
 (import result :as r)
 
+;; Maps a fixture name to its canonical .expected stem (identical tables with different codecs share one dump).
+(def- canonical-expected ((name str)) -> str
+  (cond
+    ((equal name "flat_dict_snappy_v2") "flat_plain_v1")
+    ((equal name "nested_snappy_v1") "nested_v2")
+    ((equal name "lz4_raw_v1") "zstd_v2")
+    (t name)))
+
 ;; Reads a fixture both ways and compares each dump with the expected text.
 (def- fixture-ok? ((name str)) -> bool !fs-ro
   (let ((bytes (read-file (cat "tests/data/parquet/" name ".parquet")))
-        (want (read-file (cat "tests/data/parquet/" name ".expected"))))
+        (want (read-file (cat "tests/data/parquet/" (canonical-expected name) ".expected"))))
     (match (pq/open bytes)
       ((r/Err e) nil)
       ((r/Ok f)

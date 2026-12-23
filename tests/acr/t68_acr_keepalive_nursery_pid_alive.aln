@@ -17,6 +17,7 @@
 ;;;      false-alive answers.
 
 (import acr_supervisor :as sup)
+(import acr_test_helpers :as th)
 
 ;; Abort with label unless ok holds.
 (def- check ((label str) (ok bool)) -> bool
@@ -36,16 +37,6 @@
 ;; /proc readers
 ;; ---------------------------------------------------------------------------
 
-;; First non-negative decimal integer in s[i..n), or -1 when there is none.
-(def- first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i n)
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t (first-int s (fx+ i 1) n acc nil))))))
-
 ;; KiB value of a /proc/self/status field such as "VmRSS:", or -1 if unavailable.
 (def- status-kb ((key str)) -> i64 !fs-ro
   (let* ((s (read-file "/proc/self/status"))
@@ -53,7 +44,7 @@
     (if (fx< i 0)
       -1
       (let ((j (string-find s "\n" i)))
-        (first-int s (fx+ i (len key)) (if (fx> j i) j (len s)) 0 nil)))))
+        (th/first-int s (fx+ i (len key)) (if (fx> j i) j (len s)) 0 nil)))))
 
 ;; Index of the start of the k-th space-separated token of s at or after i (len s when there is none).
 (def- tok-at ((s str) (i i64) (k i64)) -> i64
@@ -71,7 +62,7 @@
 (def- minflt () -> i64 !fs-ro
   (let* ((st (read-file "/proc/self/stat"))
          (p (string-find st ") " 0)))
-    (if (fx< p 0) -1 (first-int st (tok-at st (fx+ p 2) 7) (len st) 0 nil))))
+    (if (fx< p 0) -1 (th/first-int st (tok-at st (fx+ p 2) 7) (len st) 0 nil))))
 
 ;; True when minor faults measure fresh pages here: an x86-64 executable (e_machine 62), no always-on THP (which
 ;; faults per 2 MiB), the old-gen pool on, and no --gc-size on the command line (it caps nursery growth at 64 KiB).
@@ -187,7 +178,7 @@
 ;; Local id of p, parsed from its printed form #<pid:NODE.LID>.
 (def- lid-of ((p pid)) -> i64
   (let ((s (str p)))
-    (first-int s (fx+ (string-find s "." 0) 1) (len s) 0 nil)))
+    (th/first-int s (fx+ (string-find s "." 0) 1) (len s) 0 nil)))
 
 ;; Spawn batches of at most 1,024 ticks, each awaited so few actors are ever live, until a probe tick's local id
 ;; reaches target; returns that id.
