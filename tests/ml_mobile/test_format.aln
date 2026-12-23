@@ -6,7 +6,7 @@
 ;;; refused. Fixtures carry exactly the parts the validator reads (the prefix with an explicit observed file size
 ;;; and target, and the TENSORS bytes), so every limit is reachable: targeted fixtures for every rule at its limit
 ;;; and one past it, generated META field-table cases for every kind, and deterministic random container mutants.
-;;; The C validator (ext/ml_mobile/ampk_validate.c, through tests/ml_mobile/format_harness.c) and the Alien
+;;; The native validator (ampk_validate.c and ampk_view_s.aln, through rt_format_core.aln) and the Alien
 ;;; checker (lib/ml_mobile/ampk_check.aln) must give the same verdict, rule and location for every fixture,
 ;;; natively at every level, under trapping UBSan and ASan+UBSan, on AArch64 under qemu and on wasm32 under node
 ;;; and bun; every source mutation of ext/ml_mobile/ampk_validate.c and ext/ml_mobile/ampk_internal.h in the
@@ -562,35 +562,32 @@
         (cons "if (ampk_le64(sec + 8) != 0) return" "if (0) return") (cons "size % AMPK_SPAN_ALIGN != 0 || " "") (cons "size == 0 || " "")
         (cons "size > AMPK_SPAN_SIZE_MAX ||" "0 ||") (cons "            size > wsize || " "            ") (cons " || off > wsize - size" "")
         (cons " || off != prev_end" "") (cons "if (wsize - prev_end >= 65536u) return" "if (0) return") (cons "if (ampk_le32(e) != i) return" "if (0) return")
-        (cons "if (!ampk_block_geometry(dt, &elems, &bytes) || !layout_allowed(dt, layout)) return" "if ((ampk_block_geometry(dt, &elems, &bytes) && 0) || !layout_allowed(dt, layout)) return")
-        (cons " || !layout_allowed(dt, layout)) return" ") return") (cons "if (ndims < 1 || ndims > 4) return" "if (ndims > 4) return")
-        (cons "if (ndims < 1 || ndims > 4) return" "if (ndims < 1) return") (cons "if (dim < 1 || dim > AMPK_DIM_MAX" "if (dim > AMPK_DIM_MAX")
-        (cons " || dim > AMPK_DIM_MAX ||" " ||") (cons " || (k >= ndims && dim != 1)" "") (cons " || (k == 0 && dim % elems != 0)" "")
-        (cons "if (ampk_mul48(rows, d0) == UINT64_MAX) return" "if (0) return") (cons "if (want_q == UINT64_MAX || " "if (") (cons " || qsize != want_q" "")
-        (cons " || ssize != want_s ||" " ||") (cons " ||\n        (want_s == 0 && soff != 0)) {" ") {") (cons "if (qoff % AMPK_ARRAY_ALIGN != 0 || " "if (")
+        ;; mlm_view mutates type, dimension and size checks in the production Alien-S leaf.
+        (cons "ampk_view_check(e, AMPK_TENSOR_ENTRY, NULL, 0)" "ampk_view_check(e, 63, NULL, 0)")
+        (cons "if (check) return" "if (check && check != AMPK_CHK_TENSOR_TYPE) return")
+        (cons "if (check) return" "if (check && check != AMPK_CHK_TENSOR_DIMS) return")
+        (cons "if (check) return" "if (check && check != AMPK_CHK_TENSOR_SIZE) return")
+        (cons "if (qoff % AMPK_ARRAY_ALIGN != 0 || " "if (")
         (cons " || soff % AMPK_ARRAY_ALIGN != 0) return" ") return") (cons "if (!inside(qoff, qsize, s_off, s_size) || " "if (")
         (cons " || (ssize != 0 && !inside(soff, ssize, s_off, s_size))) {" ") {")
         (cons " && off - s_off <= s_size - size;" ";") (cons "if (ssize != 0 && qoff < soff + ssize && soff < qoff + qsize) return" "if (0) return")
-        (cons "((rows + r - 1) / r) * r" "rows") (cons "bq = dt == AMPK_DT_Q4_0 ? 16 : 32" "bq = 32") (cons "*sc = ampk_mul48(blocks, 2);" "*sc = ampk_mul48(blocks, 4);")
-        (cons "head = dt == AMPK_DT_Q4_K ? 16 : 18" "head = 16") (cons "quant = dt == AMPK_DT_Q4_K ? 128 : 192" "quant = 128")
+        (cons "ampk_reject(d, check, i)" "ampk_reject(d, check, 0)")
         (cons "return v >= r->lo && v <= r->hi;" "return v >= r->lo && v < r->hi;")
-        (cons "return v >= r->lo && v <= r->hi;" "return v > r->lo && v <= r->hi;") (cons "ndims > 4) return" "ndims >= 4) return")
+        (cons "return v >= r->lo && v <= r->hi;" "return v > r->lo && v <= r->hi;")
         (cons "buffers > AMPK_BUFFER_COUNT_MAX" "buffers >= AMPK_BUFFER_COUNT_MAX") (cons "roles > AMPK_ROLE_COUNT_MAX" "roles >= AMPK_ROLE_COUNT_MAX")
         (cons "programs > AMPK_PROGRAM_COUNT_MAX" "programs >= AMPK_PROGRAM_COUNT_MAX") (cons "ops > AMPK_OP_COUNT_MAX" "ops >= AMPK_OP_COUNT_MAX")
         (cons "views > AMPK_VIEW_COUNT_MAX" "views >= AMPK_VIEW_COUNT_MAX") (cons " && v != 256) return 0;" ") return 0;")
         (cons "region > AMPK_STATIC_REGION_MAX" "region >= AMPK_STATIC_REGION_MAX") (cons "size > AMPK_UNKNOWN_OPTIONAL_CAP - unknown" "size >= AMPK_UNKNOWN_OPTIONAL_CAP - unknown")
         (cons "meta->size > AMPK_META_CAP" "meta->size >= AMPK_META_CAP") (cons "ten->size > ten_max" "ten->size >= ten_max")
         (cons "tok->size > AMPK_TOKENIZER_CAP" "tok->size >= AMPK_TOKENIZER_CAP") (cons "size > AMPK_SPAN_SIZE_MAX" "size >= AMPK_SPAN_SIZE_MAX")
-        (cons "wsize - prev_end >= 65536u" "wsize - prev_end > 65536u") (cons "dim > AMPK_DIM_MAX" "dim >= AMPK_DIM_MAX")
+        (cons "wsize - prev_end >= 65536u" "wsize - prev_end > 65536u")
         (cons "count > AMPK_SLOTS" "count >= AMPK_SLOTS") (cons "if (fsize >= (wasm32" "if (fsize > (wasm32")
         (cons "nt > AMPK_TENSOR_COUNT_MAX" "nt >= AMPK_TENSOR_COUNT_MAX") (cons "ns > AMPK_SPAN_COUNT_MAX" "ns >= AMPK_SPAN_COUNT_MAX")
         (cons "return kind == AMPK_KIND_VISION || " "return ")))
 
-;; Source mutations of the shared helpers in ext/ml_mobile/ampk_internal.h exercised by container validation.
+;; A size error must not be reported as a dimension error at the shared diagnostic boundary.
 (def- internal-mutations () -> (list (pair str str))
-  (list (cons "case AMPK_DT_Q6_K: *elems = 256; *bytes = 210;" "case AMPK_DT_Q6_K: *elems = 256; *bytes = 208;")
-        (cons "    if (a != 0 && b > (AMPK_VALUE_LIMIT - 1) / a) return UINT64_MAX;\n" "")
-        (cons "b > (AMPK_VALUE_LIMIT - 1) / a" "b > AMPK_VALUE_LIMIT / a")))
+  (list (cons "d->check = check;" "d->check = check == 64 ? 63 : check;")))
 
 ;; Build and run every container and internal-helper mutation; returns failures.
 (def- run-mutations ((fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)

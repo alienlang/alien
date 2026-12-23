@@ -456,7 +456,7 @@
               (hosted-res (if (fx> hosted-cal 22000) hosted-cal 22000))
               (op-so-sz (if op-ok (link-a64-so lld op-objs (cat dir "/a64_fs_native.so")) -1))
               (_ (if (fx> op-so-sz 0)
-                   (print (cat "[INFO] component linux-aarch64 fs-native (open+metal): "
+                   (print (cat "[INFO] component linux-aarch64 fs-native (open+metal+host+view): "
                                (cat (str op-so-sz) " bytes (stripped .so)")))
                    (print-err (cat "[FAIL] size_report a64 fs-native build: " (at cmtl 2)))))
               (f-op (if (fx> op-so-sz 0) 0 1))
