@@ -235,14 +235,9 @@ final class AndroidViewTypes {
             }
             hasPendingPhysicalScroll = false;
             long nowNs = System.nanoTime();
-            int velocityQ4 = 0;
-            if (hasLastScrollTime) {
-                long dtNs = nowNs - lastScrollTimeNs;
-                if (dtNs > 0L) {
-                    long dtMs = Math.max(1L, dtNs / 1_000_000L);
-                    velocityQ4 = quantizeScrollVelocityQ4((long) t - (long) lastScrollY, dtMs);
-                }
-            }
+            /* dtMs = max(1, dtNs / 1e6) for positive dtNs, then the unsigned-safe bucket quantizer. */
+            int velocityQ4 = hasLastScrollTime
+                ? (int) TextMeasureCache.scalarPlan(6, (long) t - (long) lastScrollY, nowNs - lastScrollTimeNs, 0f) : 0;
             lastScrollY = t;
             lastScrollTimeNs = nowNs;
             hasLastScrollTime = true;
@@ -284,6 +279,7 @@ final class AndroidViewTypes {
     static final class NodeRecord {
         final long[] state = new long[TextMeasureCache.NODE_WORDS];
         final long[] bgClipOut = new long[5];
+        final long[] xformOut = new long[6];
         View view;
         int kind;
         long incarnation;
@@ -643,10 +639,6 @@ final class AndroidViewTypes {
         return TextMeasureCache.colorMathOp(1, argb, 0) != 0L;
     }
 
-    static boolean chromeOwnsBackground(String role) {
-        return (TextMeasureCache.chromeFlags(TextMeasureCache.chromeRoleId(role)) & 1) != 0;
-    }
-
     /** Single-line LTR fast-measure gate (ASCII + precomposed Latin-1/Ext-A/B + General Punctuation). */
     static boolean isSimplePrintableAscii(String s) {
         return TextMeasureCache.isSimpleSingleLineLtr(s);
@@ -947,10 +939,6 @@ final class AndroidViewTypes {
                 int keep = TextMeasureCache.poolTypoOp(counts, 2, p, 0, 0);
                 if (keep >= 0 && keep < old) Arrays.fill(buckets[p], keep, old, null);
             }
-        }
-
-        int totalPooledCount() {
-            return TextMeasureCache.poolTypoOp(counts, 3, 0, 0, 0);
         }
 
         void clear() {

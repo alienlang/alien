@@ -310,7 +310,7 @@
                            "--android-api" "29" "-O2" "--verify-ir"
                            "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o))
                 (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
-                           "--android-api" "29" "-O2" "--verify-ir" "--emit-header" sdk-h
+                           "--android-api" "29" "-O2" "--verify-ir" "--allow-fp-simd" "--emit-header" sdk-h
                            "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--out-obj" sdk-o))
                 (run (list alien-run "--lib-dir" "lib"
                            "ext/touch/android/sdk/gen_sdk_jni.aln" sdk-c))

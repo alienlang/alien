@@ -297,13 +297,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         checkUiThread();
         DisplayMetrics dm = context.getResources().getDisplayMetrics();
         Configuration cfg = (newConfig != null) ? newConfig : context.getResources().getConfiguration();
-        float newDensity;
-        if (newConfig != null && newConfig.densityDpi != Configuration.DENSITY_DPI_UNDEFINED
-                && newConfig.densityDpi > 0) {
-            newDensity = newConfig.densityDpi / (float) DisplayMetrics.DENSITY_DEFAULT;
-        } else {
-            newDensity = (dm.density > 0f) ? dm.density : this.density;
-        }
+        /* densityDpi / 160f when defined, else a positive DisplayMetrics.density, else the current density. */
+        float newDensity = Float.intBitsToFloat((int) TextMeasureCache.scalarPlan(7,
+            (newConfig != null) ? newConfig.densityDpi : 0, Float.floatToRawIntBits(dm.density), this.density));
         float newFontScale = (cfg != null && cfg.fontScale > 0f) ? cfg.fontScale : 1.0f;
         boolean changed = (Float.compare(newDensity, this.density) != 0)
             || (Float.compare(newFontScale, this.fontScale) != 0);
@@ -348,6 +344,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         drawableIdCache.put(iconAssetId, Integer.valueOf(resId));
         return resId;
+    }
+
+    public float getDensity() {
+        checkUiThread();
+        return density;
     }
 
     public float getFontScale() {
@@ -1512,10 +1513,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     }
 
     private int computeAssetBucketPx(NodeRecord rec) {
-        int longPx = Math.max(
-            q4ToPx((int) rec.state[TextMeasureCache.NS_FRAME_W]),
-            q4ToPx((int) rec.state[TextMeasureCache.NS_FRAME_H]));
-        return computeAssetBucketPxForLongPx(longPx);
+        return (int) TextMeasureCache.scalarPlan(5, rec.state[TextMeasureCache.NS_FRAME_W],
+            rec.state[TextMeasureCache.NS_FRAME_H], density);
     }
 
     private static String assetCacheKey(String assetId, int bucketPx) {
@@ -1939,18 +1938,16 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     ((ViewGroup) v).setClipChildren(clip);
                     ((ViewGroup) v).setClipToPadding(clip);
                     rec.setDirty(AndroidViewTypes.DIRTY_GROUP_CLIP, clip);
-                    float curRad = Float.intBitsToFloat((int) rec.state[TextMeasureCache.NS_RADIUS_BITS]);
-                    float appClipRad = Float.intBitsToFloat((int) rec.state[TextMeasureCache.NS_APPLIED_CLIP_RAD]);
-                    if (!(rec.hasFlag(TextMeasureCache.NF_HAS_RAD) && curRad > 0f
-                            && AndroidViewChromeStyle.usesRoundedClip(rec)) && appClipRad <= 0f) {
-                        if (clip) {
-                            v.setOutlineProvider(ViewOutlineProvider.BOUNDS);
-                            v.setClipToOutline(true);
-                            rec.dirtyFlags |= AndroidViewTypes.DIRTY_OUTLINE;
-                        } else if ((rec.dirtyFlags & AndroidViewTypes.DIRTY_OUTLINE) != 0) {
-                            // Disabling clipping leaves the outline in place for shadows until recycle.
-                            v.setClipToOutline(false);
-                        }
+                    /* Skip when a rounded chrome clip or an applied clip radius already owns the outline. */
+                    int ca = TextMeasureCache.clipPlan(rec.state, value,
+                        (rec.dirtyFlags & AndroidViewTypes.DIRTY_OUTLINE) != 0 ? 1 : 0);
+                    if (ca == 1) {
+                        v.setOutlineProvider(ViewOutlineProvider.BOUNDS);
+                        v.setClipToOutline(true);
+                        rec.dirtyFlags |= AndroidViewTypes.DIRTY_OUTLINE;
+                    } else if (ca == 2) {
+                        // Disabling clipping leaves the outline in place for shadows until recycle.
+                        v.setClipToOutline(false);
                     }
                 }
                 break;
@@ -2258,9 +2255,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         checkUiThread();
         NodeRecord rec = nodes.get(id);
         if (rec == null) return;
-        if (propId == AmProtocol.PROP_BG_RGBA || propId == AmProtocol.PROP_BORDER_W_Q4
-                || propId == AmProtocol.PROP_BORDER_RGBA || propId == AmProtocol.PROP_RADIUS_Q4
-                || propId == AmProtocol.PROP_Z_INDEX || propId == AmProtocol.PROP_NAV_TRANSITION) {
+        /* 1 = styled scalar (BG/BORDER/RADIUS/Z/NAV_TRANSITION), 2 = string prop, 0 = other. */
+        long propClass = TextMeasureCache.colorMathOp(10, propId, 0);
+        if (propClass == 1L) {
             long[] uOut = new long[2];
             int act = TextMeasureCache.propIntOp(rec.state, -propId, 0, 0, uOut);
             if ((act & 1) != 0) {
@@ -2277,10 +2274,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
         } else if (AmProtocol.isProfileI32Prop(profile, propId)) {
             setPropInt(id, propId, AmProtocol.i32PropDefault(propId));
-        } else if (propId == AmProtocol.PROP_TEXT || propId == AmProtocol.PROP_PLACEHOLDER
-                || propId == AmProtocol.PROP_A11Y_LABEL || propId == AmProtocol.PROP_A11Y_ROLE
-                || propId == AmProtocol.PROP_ASSET_ID || propId == AmProtocol.PROP_IMAGE_URI
-                || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) {
+        } else if (propClass == 2L) {
             setPropString(id, propId, "");
         } else if (propId == AmProtocol.PROP_TEST_ID && (rec.dirtyFlags & AndroidViewTypes.DIRTY_TAG) != 0) {
             AndroidViewTypes.semanticView(rec).setTag(null);
