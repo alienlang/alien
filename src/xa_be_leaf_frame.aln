@@ -694,7 +694,7 @@
       ((211)
        (if (and (not ro-only) (xa-be-x64-leaf-idx-ok-p (nth 2 ins)) (xa-be-x64-leaf-i32-p (nth 4 ins))
                 (numberp (nth 5 ins)) (not (f64p (nth 5 ins))) (>= (nth 5 ins) 0) (<= (nth 5 ins) 3)
-                (numberp (nth 6 ins)) (not (f64p (nth 6 ins))) (>= (nth 6 ins) 0) (<= (nth 6 ins) 8)
+                (numberp (nth 6 ins)) (not (f64p (nth 6 ins))) (>= (nth 6 ins) 0) (<= (nth 6 ins) 10)
                 (xa-be-x64-leaf-xmms-ok-p ins '(3) win64-p))
          (xa-be-x64-leaf-rbits ins '(1 2) rmask 0) -1))
       (else -1))))
@@ -1218,7 +1218,7 @@
     ((2 3 142 44 45 187 188 95 96 196 342 388) 8)
     ((127 128) 32)
     ((339 340) 64)
-    ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (f64p k) (< k 0) (> k 8)) 0) ((fx= k 8) 16) ((fx>= k 4) 64) ((fx>= k 2) 32) (t 16))))
+    ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (f64p k) (< k 0) (> k (if (fx= op 211) 10 8))) 0) ((fx= k 9) 8) ((fx= k 10) 4) ((fx= k 8) 16) ((fx>= k 4) 64) ((fx>= k 2) 32) (t 16))))
     (else 0)))
 (def- xa-be-leaf-x64-sib-sc (ins op)
   (case op
@@ -1396,7 +1396,7 @@
       (case op
         ((339 340 342 343 372) 2)
         ((105 113 127 128 129 164 165 166 174 250 252 259 273 274 275 387) 1)
-        ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (f64p k) (< k 0) (> k 8)) 0) ((fx= k 8) 1) ((fx>= k 4) 2) ((fx>= k 2) 1) (t 0))))
+        ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (f64p k) (< k 0) (> k (if (fx= op 211) 10 8))) 0) ((fx>= k 9) 0) ((fx= k 8) 1) ((fx>= k 4) 2) ((fx>= k 2) 1) (t 0))))
         (else 0)))))
 ;; True when x86-64 MIR instruction `ins` requires an AVX2 or AVX-512 feature guard.
 (def- xa-be-x64-leaf-avx2-ins-p (ins) (fx> (xa-be-x64-leaf-simd-tier ins) 0))

@@ -2098,15 +2098,15 @@
 (def xa-obj-add-fn-attr-mod (hmod attr)
   (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod)
     (xa-obj-add-fn-attr-fns (xa-air-mod-funcs hmod) attr nil) (xa-air-mod-attrs hmod)))
-;; `xa-obj-add-fn-attr-mod` over a function list, preserving order.
-(def- xa-obj-add-fn-attr-fns (fns attr acc)
+;; `xa-obj-add-fn-attr-mod` over a function list, preserving order (`attr` may be one string or a `(a1 . a2)` pair).
+(def xa-obj-add-fn-attr-fns (fns attr acc)
   (if (null fns)
     (reverse acc)
     (let ((f (car fns)))
       (xa-obj-add-fn-attr-fns (cdr fns) attr
         (cons (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f)
                 (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f)
-                (cons attr (xa-air-fn-attrs f)))
+                (if (pairp attr) (cons (car attr) (cons (cdr attr) (xa-air-fn-attrs f))) (cons attr (xa-air-fn-attrs f))))
               acc)))))
 ;; Stamp `attr` onto module functions whose lowercased name is in `name-set`.
 (def xa-obj-add-fn-attr-set-fns (fns name-set attr acc)

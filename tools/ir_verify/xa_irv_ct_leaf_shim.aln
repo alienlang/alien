@@ -2731,7 +2731,7 @@
     ((69 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 114 115 116 117 118 119
       151 152 153 154 155 168 169 170 179 181 184 185 192 193 194 195 196 197 198 199 200 201 202 203 204 205
       206 208 209 218 219 221 223 224 319 320 362 363 364 411 412) t)
-    ((210 211) (let ((k (if (fx>= (xav-list-len ins) 7) (nth 6 ins) -1))) (and (fixnump k) (or (fx= k 0) (fx= k 1)))))
+    ((210 211) (let ((k (if (fx>= (xav-list-len ins) 7) (nth 6 ins) -1))) (and (fixnump k) (or (fx= k 0) (fx= k 1) (and (fx= (car ins) 211) (or (fx= k 9) (fx= k 10)))))))
     (else nil)))
 
 ;; Scan one x86-64 MIR instruction list enforcing freestanding `--allow-fp-simd`, `(attrs isr)`, and no FP pools.

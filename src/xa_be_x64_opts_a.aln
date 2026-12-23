@@ -1568,12 +1568,16 @@
            131 132 133 134 151 153 154 155 156 157 158 159 160 164 165 166 167 169 170 171 172 173 174 175 176 179 181) 3)
          (else 0)))))
 
+;; Scalar SIB stores (211 ... 9|10) are class 1, else `xa-be-x64-xs-class`.
+(def xa-be-x64-xs-ins-class (ins)
+  (if (and (fx= (car ins) 211) (let ((k (nth 6 ins))) (and (numberp k) (or (fx= k 9) (fx= k 10)))))
+    1 (xa-be-x64-xs-class (car ins))))
 ;; True when `xs` touches XMM registers only through scalar ops, so no instruction reads, stores or moves bits 127:64
 ;; into a low lane, a GPR, memory or RFLAGS, and touches at least one: every XMM register is then a 64-bit scalar.
 (def- xa-be-x64-xs-scalar-ir-p (xs seen)
   (if (null xs)
     seen
-    (case (xa-be-x64-xs-class (car (car xs)))
+    (case (xa-be-x64-xs-ins-class (car xs))
       (3 nil)
       (1 (xa-be-x64-xs-scalar-ir-p (cdr xs) t))
       (else (xa-be-x64-xs-scalar-ir-p (cdr xs) seen)))))
@@ -1584,7 +1588,7 @@
   (case (car ins)
     ((79 92 95 114 180 196 197) (fxshl 1 (fx+ 16 (nth 1 ins))))
     ((80 93) (fxshl 1 (nth 2 ins)))
-    ((96 115) (fxshl 1 (nth 3 ins)))
+    ((96 115 211) (fxshl 1 (nth 3 ins)))
     ((90 94 116 152 262) (fxor (fxshl 1 (fx+ 16 (nth 1 ins))) (fxshl 1 (nth 2 ins))))
     ((86 87 88 89 91 117 118 119 184 185) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
     ((161 162) (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
@@ -1596,7 +1600,7 @@
 ;; Scalar-view XMM liveness before `ins` from the 16-bit mask `live` after it. Branches, calls and returns make every
 ;; XMM register live (their targets and callees are not analysed); labels pass liveness through to the fallthrough.
 (def- xa-be-x64-xs-live-before (ins live)
-  (let ((cls (xa-be-x64-xs-class (car ins))))
+  (let ((cls (xa-be-x64-xs-ins-class ins)))
     (cond
       ((fx= cls 2) 65535)
       ((fx= cls 1)
@@ -1667,7 +1671,7 @@
 (def- xa-be-x64-xs-bwd (rev live out outl)
   (if (null rev)
     out
-    (let* ((ins (car rev)) (op (car ins)) (cls (xa-be-x64-xs-class op)))
+    (let* ((ins (car rev)) (op (car ins)) (cls (xa-be-x64-xs-ins-class ins)))
       (cond
         ((fx= cls 2) (xa-be-x64-xs-bwd (cdr rev) 65535 (cons ins out) (cons live outl)))
         ((not (fx= cls 1)) (xa-be-x64-xs-bwd (cdr rev) live (cons ins out) (cons live outl)))
@@ -1817,7 +1821,7 @@
     (reverse acc)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
-        ((or (fx= op 0) (and (fx= (xa-be-x64-xs-class op) 2) (not (fx= op 5)) (not (fx= op 6))))
+        ((or (fx= op 0) (and (fx= (xa-be-x64-xs-ins-class ins) 2) (not (fx= op 5)) (not (fx= op 6))))
          (xa-be-x64-xs-fwd r1 smin nil nil (cons ins acc)))
         ((and (fx= op 95) (fx= (nth 2 ins) 5) (fx< (nth 3 ins) 0) (fx>= (nth 3 ins) smin))
          (let* ((x (nth 1 ins))
@@ -1891,7 +1895,7 @@
            (m2 (if (and (fx= (fxand m1 2) 0) (or (fx= op 92) (fx= op 90) (fx= op 116) (fx= op 117)))
                  (fxor m1 2) m1))
            (m3 (if (or (not check-scalar-p) (not (fx= (fxand m2 8) 0))) m2
-                 (case (xa-be-x64-xs-class op) (3 (fxor m2 8)) (1 (fxor m2 4)) (else m2)))))
+                 (case (xa-be-x64-xs-ins-class ins) (3 (fxor m2 8)) (1 (fxor m2 4)) (else m2)))))
       (xa-be-x64-xs-prescan r1 m3 check-scalar-p))))
 
 ;; Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
