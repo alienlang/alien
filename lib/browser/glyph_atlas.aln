@@ -545,7 +545,7 @@
   ;; Packed `gid << 16 | advance units` for `cp` (both fit 16 bits in a TrueType font).
   (def- plan-entry ((font ttf/TtfFont) (cp i64)) -> i64
     (let ((gid (ttf/ttf-glyph-id font cp)))
-      (fxor (fxshl (fxand gid 65535) 16) (fxand (ttf/glyphmetrics-advance-width (ttf/ttf-glyph-metrics font gid)) 65535))))
+      (fxor (fxshl (fxand gid 65535) 16) (fxand (ttf/ttf-glyph-advance font gid) 65535))))
 
   ;; Printable ASCII plan entries for `ch..126` prepended in order onto `acc`.
   (def- ascii-plan ((font ttf/TtfFont) (ch i64) (acc (list i64))) -> (list i64)
@@ -682,8 +682,7 @@
   (def- glyph-advance-fallback-q4 ((font ttf/TtfFont) (gid i64) (px i64) (upem i64)) -> i64
     (if (fx<= upem 0)
       (fxshl (fxshr px 1) 4)
-      (let* ((gm (ttf/ttf-glyph-metrics font gid))
-             (adv-u (ttf/glyphmetrics-advance-width gm)))
+      (let ((adv-u (ttf/ttf-glyph-advance font gid)))
         (lim/lim-fxd (fx+ (fx* adv-u (fxshl px 4)) (fxshr upem 1)) upem))))
 
   ;; Row loop for `blit-atlas-glyph!` over pre-clipped visible rows `[sy, sy1)` and columns `[sx0, sx0 + span)`.
