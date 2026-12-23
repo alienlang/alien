@@ -28,7 +28,8 @@ static NSDictionary<NSAttributedStringKey, id> *measureAttrsFor(AMUIKitViewContr
 }
 
 static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n) {
-  UIFont *f = measureAttrsFor(vc, 0, n.fontWeight, n.fontSize)[NSFontAttributeName];
+  UIFont *f = measureAttrsFor(vc, 0, PS_VAL(n, AM_PROP_FONT_WEIGHT),
+                              PS_VAL(n, AM_PROP_FONT_SIZE_Q4))[NSFontAttributeName];
   if (n.kind == AM_VIEW_TEXT) {
     UILabel *lbl = (UILabel *)n.view;
     if (lbl.font != f) lbl.font = f;
@@ -250,7 +251,7 @@ static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c,
 
 /* Restore n's own committed fg color (button title, label text, icon tint); NO for non-colored kinds. */
 static BOOL restoreNodeColor(AMUIKitNode *n) {
-  UIColor *fg = n.hasFgColor ? n.fgColor : UIColor.labelColor;
+  UIColor *fg = PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor;
   if (n.kind == AM_VIEW_BUTTON)
     [(UIButton *)n.view setTitleColor:fg forState:UIControlStateNormal];
   else if (n.kind == AM_VIEW_TEXT)
@@ -364,10 +365,10 @@ static void clearChromeRole(AMUIKitViewController *vc, AMUIKitNode *n) {
   n.chromeTinted = NO;
   if (!oldRole.length) return;
   UIView *v = n.view;
-  v.backgroundColor = n.hasBgRgba ? color(n.lastBgRgba) : nil;
-  v.layer.cornerRadius = n.hasRadiusQ4 ? pt(n.lastRadiusQ4) : 0.0;
-  v.layer.borderWidth = n.hasBorderWQ4 ? pt(n.lastBorderWQ4) : 0.0;
-  v.layer.borderColor = n.hasBorderRgba ? color(n.lastBorderRgba).CGColor : NULL;
+  v.backgroundColor = PS_HAS(n, AM_PROP_BG_RGBA) ? color(PS_VAL(n, AM_PROP_BG_RGBA)) : nil;
+  v.layer.cornerRadius = PS_HAS(n, AM_PROP_RADIUS_Q4) ? pt(PS_VAL(n, AM_PROP_RADIUS_Q4)) : 0.0;
+  v.layer.borderWidth = PS_HAS(n, AM_PROP_BORDER_W_Q4) ? pt(PS_VAL(n, AM_PROP_BORDER_W_Q4)) : 0.0;
+  v.layer.borderColor = PS_HAS(n, AM_PROP_BORDER_RGBA) ? color(PS_VAL(n, AM_PROP_BORDER_RGBA)).CGColor : NULL;
   v.layer.shadowOpacity = 0.0f;
   v.layer.shadowRadius = 0.0;
   v.layer.shadowOffset = CGSizeZero;
@@ -394,8 +395,8 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
     n.chromeTinted = NO;
   }
   applyChromeStyle(vc, n, vc.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
-  if (CHROME_ID(n) == AMC_ROOT && n.hasBgRgba)
-    applyChromeRootTheme(vc, n, am_uikit_s_rgba_dark(n.lastBgRgba) != 0);
+  if (CHROME_ID(n) == AMC_ROOT && PS_HAS(n, AM_PROP_BG_RGBA))
+    applyChromeRootTheme(vc, n, am_uikit_s_rgba_dark(PS_VAL(n, AM_PROP_BG_RGBA)) != 0);
   if (CHROME_ID(n) == AMC_HEART_BURST && n.kind == AM_VIEW_IMAGE) {
     UIImageSymbolConfiguration *cfg =
         [UIImageSymbolConfiguration configurationWithPointSize:68.0 weight:UIImageSymbolWeightSemibold];

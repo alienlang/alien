@@ -32,30 +32,25 @@
     for (uint32_t i = 0U; i < n; ++i) {
       AMUIKitNode *node = node_map_get(&_nodes, outs[i].node_id);
       /* Typed Alien-S tick plan: retires settled slots (handle + hero bit), then 1 alpha / 2 corner radius in dv,
-       * 3 transform fields in xf, 4 hero progress in dv with st[1] = the pre-settle slot handle. */
-      int32_t xf[4] = {node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8};
-      int64_t st[2] = {(int64_t)_animHeroMask, 0};
+       * 3 transform field written straight into node->_ps (xf = {scale, tx, ty, rot}), 4 hero progress in dv with
+       * _animSt[1] = the pre-settle slot handle. A nil / view-less node gets a scratch xf. */
+      uint32_t xz[4] = {0U, 0U, 0U, 0U}, *xf = node.view ? node->_ps + AM_PROP_SCALE_Q8 : xz;
       double dv = 0.0;
       int64_t act = am_uikit_s_anim_out((const uint32_t *)(const void *)&outs[i], (uint16_t *)(void *)_animSlotHandles,
-                                        st, (uint32_t *)(void *)xf, &dv);
-      _animHeroMask = (uint64_t)st[0];
+                                        _animSt, xf, &dv);
       if (!node || !node.view) continue;
       UIView *v = node.view;
       if (act == 1) {
         v.alpha = dv;
-        node.hasOpacityQ8 = NO;
+        (void)am_uikit_s_prop_state(node->_ps, 2, AM_PROP_OPACITY_Q8, 0);
       } else if (act == 2) {
         v.layer.cornerRadius = dv;
-        node.hasRadiusQ4 = NO;
+        (void)am_uikit_s_prop_state(node->_ps, 2, AM_PROP_RADIUS_Q4, 0);
       } else if (act == 3) {
-        node.translateXQ4 = xf[0];
-        node.translateYQ4 = xf[1];
-        node.rotateQ4 = xf[2];
-        node.scaleQ8 = xf[3];
-        v.transform = am_uikit_build_transform(xf[0], xf[1], xf[2], xf[3]);
+        v.transform = am_uikit_build_transform((int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3], (int32_t)xf[0]);
       } else if (act == 4) {
         uint8_t si = outs[i].slot_index;
-        AmAnimHandle slotHandle = {(uint16_t)st[1], (uint16_t)(st[1] >> 16)};
+        AmAnimHandle slotHandle = {(uint16_t)_animSt[1], (uint16_t)(_animSt[1] >> 16)};
         AmHeroRect hr;
         /* Mid-flight: am_anim_hero_get_rect populates hr. Settled tick: am_anim_tick already retired the slot,
          * so am_anim_hero_eval evaluates the final clamped geometry at progress dv. */
@@ -67,8 +62,8 @@
         v.center = CGPointMake(g[2], g[3]);
         v.layer.cornerRadius = g[4];
         v.alpha = g[5];
-        node.hasRadiusQ4 = NO;
-        node.hasOpacityQ8 = NO;
+        (void)am_uikit_s_prop_state(node->_ps, 2, AM_PROP_OPACITY_Q8, 0);
+        (void)am_uikit_s_prop_state(node->_ps, 2, AM_PROP_RADIUS_Q4, 0);
       }
     }
     [CATransaction commit];
@@ -93,8 +88,7 @@
   AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
   AmAnimHandle h = am_anim_spring_start(&_animEngine, nodeId, propKind, valueFormat, pos, vel, target, cfg);
   if (am_anim_handle_valid(h)) {
-    _animSlotHandles[h.slot] = h;
-    _animHeroMask &= ~(1ULL << h.slot);
+    (void)am_uikit_s_anim_slot((uint16_t *)(void *)_animSlotHandles, _animSt, (const uint16_t *)(const void *)&h, 1);
     [self ensureAnimDisplayLink];
   }
   return h;
@@ -109,8 +103,7 @@
   AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_HERO_POS_EPS, AM_ANIM_HERO_VEL_EPS};
   AmAnimHandle h = am_anim_hero_start(&_animEngine, nodeId, fromRect, toRect, 0.0, 0.0, 1.0, cfg);
   if (am_anim_handle_valid(h)) {
-    _animSlotHandles[h.slot] = h;
-    _animHeroMask |= (1ULL << h.slot);
+    (void)am_uikit_s_anim_slot((uint16_t *)(void *)_animSlotHandles, _animSt, (const uint16_t *)(const void *)&h, 2);
     _animHeroFrom[h.slot] = fromRect;
     _animHeroTo[h.slot] = toRect;
     [self ensureAnimDisplayLink];
@@ -123,10 +116,9 @@
 }
 - (void)cancelPhysicsAnimation:(AmAnimHandle)handle {
   NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
-  if (am_anim_cancel(&_animEngine, handle) && handle.slot < AM_ANIM_MAX_SLOTS) {
-    _animSlotHandles[handle.slot] = AM_ANIM_INVALID_HANDLE;
-    _animHeroMask &= ~(1ULL << handle.slot);
-  }
+  if (am_anim_cancel(&_animEngine, handle)) /* Typed Alien-S: slot < 64 -> {0xFFFF, 0}, hero bit cleared */
+    (void)am_uikit_s_anim_slot((uint16_t *)(void *)_animSlotHandles, _animSt,
+                               (const uint16_t *)(const void *)&handle, 3);
   if (am_anim_active_count(&_animEngine) == 0U) {
     [self stopAnimDisplayLink];
   }
