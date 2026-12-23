@@ -1,0 +1,744 @@
+;;; examples/touch/native_eject_fs_core.aln -- Pure-Alien atomic no-replace/exchange
+;;; publisher and component-wise O_NOFOLLOW | O_NONBLOCK asset tree copier for
+;;; AlienTouch native SwiftUI / Jetpack Compose codegen and eject mode.
+;;;
+;;; Threat model: parent-dirfd-pinned (no parent-path symlink TOCTOU, cooperating-writer flock).
+;;; Every directory operation after the initial parent open is anchored to a pinned dirfd
+;;; (fd-fstatat, fd-mkdirat, fd-openat, fd-readdir, fd-renameat2, fd-unlinkat, fd-fsync), so a
+;;; swapped symlink in the parent path cannot redirect later syscalls, and there is no procfs
+;;; dependency on Linux or Darwin. The .<base>.eject.lock flock serializes cooperating writers
+;;; only; like the original C helper, the parent directory itself is assumed trusted, and a
+;;; hostile concurrent writer inside that same directory is out of scope.
+
+(module native_eject_fs_core
+  (export copy-assets
+          publish
+          publish-file
+          write-file-atomic-str
+          write-file-atomic-stdin)
+
+  ;; POSIX AT_FDCWD sentinel for fd-openat and fd-unlinkat.
+  (def- AT-FDCWD () -> i64 -100)
+
+  ;; Open write-only flag (portable fd-openat constants match Alien runtime rt_w1f_flags).
+  (def- O-WRONLY () -> i64 1)
+
+  ;; Open read-write flag.
+  (def- O-RDWR () -> i64 2)
+
+  ;; Create file if missing flag.
+  (def- O-CREAT () -> i64 4)
+
+  ;; Fail if file already exists with O_CREAT flag.
+  (def- O-EXCL () -> i64 8)
+
+  ;; Refuse to follow trailing symlink flag.
+  (def- O-NOFOLLOW () -> i64 64)
+
+  ;; Non-blocking open flag (prevents blocking on writerless FIFOs).
+  (def- O-NONBLOCK () -> i64 128)
+
+  ;; Regular-file-only flag (post-open fstat enforces S_IFREG + O_NOCTTY).
+  (def- O-REGULAR () -> i64 256)
+
+  ;; Directory-only open flag.
+  (def- O-DIRECTORY () -> i64 512)
+
+  ;; fd-unlinkat flag to remove an empty directory.
+  (def- AT-REMOVEDIR () -> i64 512)
+
+  ;; Portable fd-fstatat flag: do not follow a trailing symlink (AT_SYMLINK_NOFOLLOW).
+  (def- AT-SYMLINK-NOFOLLOW () -> i64 1)
+
+  ;; fd-renameat2 flag: fail with -EEXIST instead of replacing the target (RENAME_NOREPLACE).
+  (def- RENAME-NOREPLACE () -> i64 1)
+
+  ;; fd-renameat2 flag: atomically swap source and target (RENAME_EXCHANGE).
+  (def- RENAME-EXCHANGE () -> i64 2)
+
+  ;; Permission bits (0755) for asset and destination directories created via fd-mkdirat.
+  (def- DIR-MODE () -> i64 493)
+
+  ;; fd-flock operation: exclusive non-blocking lock (LOCK_EX | LOCK_NB).
+  (def- LOCK-EX-NB () -> i64 6)
+
+  ;; fd-flock operation: unlock (LOCK_UN).
+  (def- LOCK-UN () -> i64 8)
+
+  ;; Check whether a POSIX st_mode represents a directory (S_IFDIR).
+  (def- is-dir-mode ((mode i64)) -> bool
+    (fx= (fxand mode 61440) 16384))
+
+  ;; Check whether a POSIX st_mode represents a regular file (S_IFREG).
+  (def- is-reg-mode ((mode i64)) -> bool
+    (fx= (fxand mode 61440) 32768))
+
+  ;; Check whether a POSIX st_mode represents a symbolic link (S_IFLNK).
+  (def- is-lnk-mode ((mode i64)) -> bool
+    (fx= (fxand mode 61440) 40960))
+
+  ;; Check whether errno indicates a symlink loop (Linux -40 or Darwin -62).
+  (def- is-eloop ((rc i64)) -> bool
+    (or (fx= rc -40) (fx= rc -62)))
+
+  ;; Render a negative -errno as C strerror text for codes the helper reports, else "errno N".
+  (def- errno-msg ((rc i64)) -> str
+    (cond
+      ((fx= rc -2) "No such file or directory")
+      ((or (fx= rc -36) (fx= rc -63)) "File name too long")
+      ((is-eloop rc) "Too many levels of symbolic links")
+      ((fx= rc -16) "Device or resource busy")
+      ((fx= rc -13) "Permission denied")
+      ((fx= rc -20) "Not a directory")
+      (t (cat "errno " (str rc)))))
+
+  ;; Run body on owned fd and close fd on every exit path, re-raising a trapped error after the close.
+  (def- (with-fd a !e) ((fd i64) (body (fn (i64) a !e))) -> a (!fs !try !e)
+    (let* ((res (xa-try (lambda () (body fd))))
+           (_ (fd-close fd)))
+      (if (eq (at res 0) 'ok) (at res 1) (error (at res 1)))))
+
+  ;; Check whether string contains an embedded NUL byte.
+  (def- has-nul-loop ((txt str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte txt i) 0) t)
+      (t (has-nul-loop txt (fx+ i 1) n))))
+
+  ;; Return true when path string contains an embedded NUL byte.
+  (def- has-nul-p ((txt str)) -> bool
+    (has-nul-loop txt 0 (len txt)))
+
+  ;; Scan backward to find the exclusive end index after stripping trailing slashes (preserving "/").
+  (def- trim-slash-end ((p str) (end i64)) -> i64
+    (if (and (fx> end 1) (fx= (byte p (fx- end 1)) 47))
+      (trim-slash-end p (fx- end 1))
+      end))
+
+  ;; Trim trailing slashes from a path in O(N) while preserving root "/".
+  (def- trim-trailing-slashes ((p str)) -> str
+    (let* ((n (len p))
+           (end (trim-slash-end p n)))
+      (if (fx= end n) p (sub p 0 end))))
+
+  ;; Find the last '/' index in txt scanning backward from idx, or -1 if absent.
+  (def- last-slash-loop ((txt str) (idx i64)) -> i64
+    (cond
+      ((fx< idx 0) -1)
+      ((fx= (byte txt idx) 47) idx)
+      (t (last-slash-loop txt (fx- idx 1)))))
+
+  ;; Split path into (parent . base), rejecting empty paths, root, ".", "..", and NULs.
+  (def- split-parent-base ((path str)) -> (? (pair str str))
+    (if (or (fx<= (len path) 0) (has-nul-p path))
+      nil
+      (let* ((norm (trim-trailing-slashes path))
+             (n (len norm)))
+        (if (fx<= n 0)
+          nil
+          (let* ((slash (last-slash-loop norm (fx- n 1)))
+                 (parent (cond ((fx< slash 0) ".") ((fx= slash 0) "/") (t (sub norm 0 slash))))
+                 (base (if (fx< slash 0) norm (sub norm (fx+ slash 1) n))))
+            (if (or (fx<= (len base) 0) (fx> (len base) 255)
+                    (equal base ".") (equal base ".."))
+              nil
+              (cons parent base)))))))
+
+  ;; Defense in depth for recursive walks: true for "." and ".." (fd-readdir already omits them).
+  (def- dot-entry-p ((name str)) -> bool
+    (or (equal name ".") (equal name "..")))
+
+  ;; Compare (dev, ino) fields of two fd-fstat result vectors.
+  (def- same-inode-p ((st-a any) (st-b any)) -> bool
+    (and (vecp st-a) (vecp st-b)
+         (= (at st-a 0) (at st-b 0))
+         (= (at st-a 1) (at st-b 1))))
+
+  ;; Format a single byte (0..255) as two lowercase hex characters.
+  (def- byte->hex ((b i64)) -> str
+    (let* ((hex "0123456789abcdef")
+           (hi (fxand (fx/ b 16) 15))
+           (lo (fxand b 15)))
+      (cat (sub hex hi (fx+ hi 1))
+           (sub hex lo (fx+ lo 1)))))
+
+  ;; Convert raw byte string into lowercase hex string.
+  (def- bytes->hex-loop ((raw str) (i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n)
+      acc
+      (bytes->hex-loop raw (fx+ i 1) n (cat acc (byte->hex (byte raw i))))))
+
+  ;; Generate a 7-hex-char (28-bit) CSPRNG nonce so .<base>.stage.<nonce>.<seq> is exactly as long
+  ;; as the C helper's .<base>.stage.<pid>.<seq> with a 7-digit pid (O_EXCL still prevents clobbering).
+  (def- rand-nonce-hex () -> str !fs-ro
+    (let ((raw (sys-random-bytes 4)))
+      (sub (bytes->hex-loop raw 0 (len raw) "") 0 7)))
+
+  ;; Stat entry name relative to dirfd without following symlinks; returns the fd-fstatat
+  ;; #[dev ino uid mode size mtime_ns] vector or a negative -errno fixnum.
+  (def- lstat-at ((dirfd i64) (name str)) -> any !fs-ro
+    (fd-fstatat dirfd name (AT-SYMLINK-NOFOLLOW)))
+
+  ;; True when an fd-fstatat result is the -ENOENT (-2) absent-entry code.
+  (def- stat-absent-p ((st any)) -> bool
+    (and (fixnump st) (fx= st -2)))
+
+  ;; True when an fd-fstatat result is a vector whose st_mode is a real directory.
+  (def- stat-dir-p ((st any)) -> bool
+    (and (vecp st) (is-dir-mode (at st 3))))
+
+  ;; True when an fd-fstatat result is a vector whose st_mode is a real regular file.
+  (def- stat-reg-p ((st any)) -> bool
+    (and (vecp st) (is-reg-mode (at st 3))))
+
+  ;; Verify fd mode via fd-fstat, closing fd on mismatch or any trapped allocation error.
+  (def- verify-fd-mode ((fd i64) (want-dir bool) (err-code i64)) -> i64 (!fs !fs-ro !try)
+    (if (fx< fd 0)
+      fd
+      (let ((res (xa-try (lambda ()
+                           (let ((st (fd-fstat fd)))
+                             (if want-dir (stat-dir-p st) (stat-reg-p st)))))))
+        (cond
+          ((not (eq (at res 0) 'ok)) (progn (fd-close fd) (error (at res 1))))
+          ((at res 1) fd)
+          (t (progn (fd-close fd) err-code))))))
+
+  ;; Open an existing parent directory safely (permits OS symlinks like /tmp).
+  (def- open-parent-dir ((dir-path str)) -> i64 (!fs !fs-ro !try)
+    (if (or (fx<= (len dir-path) 0) (has-nul-p dir-path))
+      -22
+      (verify-fd-mode (fd-openat (AT-FDCWD) dir-path (O-DIRECTORY) 0) t -20)))
+
+  ;; Open a child directory under parent-fd without following symlinks.
+  (def- open-dir-nofollow ((parent-fd i64) (name str)) -> i64 (!fs !fs-ro !try)
+    (verify-fd-mode (fd-openat parent-fd name (fx+ (O-DIRECTORY) (O-NOFOLLOW)) 0) t -20))
+
+  ;; Open a regular file under parent-fd without following symlinks or blocking on FIFOs.
+  (def- open-reg-nofollow-nb ((parent-fd i64) (name str)) -> i64 (!fs !fs-ro !try)
+    (verify-fd-mode (fd-openat parent-fd name
+                               (fx+ (O-NOFOLLOW) (fx+ (O-NONBLOCK) (O-REGULAR))) 0)
+                    nil -22))
+
+  ;; Create child directory name inside pinned dst-dir-fd via fd-mkdirat if absent, then open it O_NOFOLLOW.
+  (def- ensure-subdir-nofollow ((dst-dir-fd i64) (name str)) -> i64 (!fs !fs-ro !try)
+    (let ((existing (open-dir-nofollow dst-dir-fd name)))
+      (if (not (fx= existing -2))
+        existing
+        (let ((mrc (fd-mkdirat dst-dir-fd name (DIR-MODE))))
+          (if (or (fx= mrc 0) (fx= mrc -17))
+            (open-dir-nofollow dst-dir-fd name)
+            mrc)))))
+
+  ;; Atomically open a directory leaf relative to its parent without following a leaf symlink.
+  (def- open-dir-leaf-nofollow ((path str) (create-if-missing bool)) -> i64 (!fs !fs-ro !try)
+    (if (or (fx<= (len path) 0) (has-nul-p path))
+      -22
+      (let ((norm (trim-trailing-slashes path)))
+        (if (or (equal norm ".") (equal norm "/") (equal norm ".."))
+          (open-dir-nofollow (AT-FDCWD) norm)
+          (let ((sp (split-parent-base norm)))
+            (if (null sp)
+              -22
+              (let ((pfd (open-parent-dir (car sp))))
+                (if (fx< pfd 0)
+                  pfd
+                  (with-fd pfd
+                    (lambda ((pfd i64))
+                      (if create-if-missing
+                        (ensure-subdir-nofollow pfd (cdr sp))
+                        (open-dir-nofollow pfd (cdr sp)))))))))))))
+
+  ;; Walk parent directories from cur-fd up to 256 steps checking dst is not inside src.
+  (def- walk-parents-not-src ((src-st any) (cur-fd i64) (cur-st any) (step i64)) -> bool (!fs !fs-ro)
+    (if (fx>= step 256)
+      (progn (fd-close cur-fd) t)
+      (let* ((par-fd (fd-openat cur-fd ".." (O-DIRECTORY) 0))
+             (_ (fd-close cur-fd)))
+        (if (fx< par-fd 0)
+          t
+          (let ((par-st (fd-fstat par-fd)))
+            (cond
+              ((not (vecp par-st)) (progn (fd-close par-fd) nil))
+              ((same-inode-p par-st src-st) (progn (fd-close par-fd) nil))
+              ((same-inode-p par-st cur-st) (progn (fd-close par-fd) t))
+              (t (walk-parents-not-src src-st par-fd par-st (fx+ step 1)))))))))
+
+  ;; Verify that dst-fd is neither equal to src-fd nor nested inside src-fd.
+  (def- check-dst-not-inside-src ((src-fd i64) (dst-fd i64)) -> bool (!fs !fs-ro)
+    (let ((sst (fd-fstat src-fd))
+          (dst (fd-fstat dst-fd)))
+      (cond
+        ((or (not (vecp sst)) (not (vecp dst))) nil)
+        ((same-inode-p sst dst) nil)
+        (t
+         (let ((cur-fd (fd-openat dst-fd "." (O-DIRECTORY) 0)))
+           (if (fx< cur-fd 0) nil (walk-parents-not-src sst cur-fd dst 0)))))))
+
+  ;; Copy all bytes from regular src-fd to dst-fd in 64 KiB chunks starting at off.
+  (def- copy-fd-regular-loop ((src-fd i64) (dst-fd i64) (off i64)) -> bool (!fs !fs-ro)
+    (let* ((buf (fd-pread-u8 src-fd 65536 off))
+           (n (u8-vec-len buf)))
+      (if (fx= n 0)
+        t
+        (let ((w (fd-pwrite-u8 dst-fd buf 0 n off)))
+          (if (not (fx= w n))
+            nil
+            (copy-fd-regular-loop src-fd dst-fd (fx+ off n)))))))
+
+  ;; Exception-safe wrapper around copy-fd-regular-loop so callers always close fds.
+  (def- copy-fd-regular ((src-fd i64) (dst-fd i64)) -> bool (!fs !fs-ro !try)
+    (let ((res (xa-try (lambda () (copy-fd-regular-loop src-fd dst-fd 0)))))
+      (and (eq (at res 0) 'ok) (not (null (at res 1))))))
+
+  ;; Copy one regular asset file from src-dir-fd/name to dst-dir-fd/name with fd-fsync durability.
+  (def- copy-one-reg-asset ((src-dir-fd i64) (dst-dir-fd i64) (name str)) -> bool (!io !fs !fs-ro !try)
+    (let ((sfd (open-reg-nofollow-nb src-dir-fd name)))
+      (cond
+        ((is-eloop sfd)
+         (progn (print-err (cat "native_eject_fs: refusing symlink in assets: " name)) nil))
+        ((fx< sfd 0)
+         (progn (print-err (cat "native_eject_fs: refusing non-regular asset: " name)) nil))
+        (t
+         (with-fd sfd
+           (lambda ((sfd i64))
+             (let ((dfd (fd-openat dst-dir-fd name
+                                   (fx+ (O-WRONLY) (fx+ (O-CREAT) (fx+ (O-EXCL) (O-NOFOLLOW)))) 420)))
+               (if (fx< dfd 0)
+                 (progn (print-err (cat "native_eject_fs: cannot create dst asset: " name)) nil)
+                 (let* ((cp-ok (copy-fd-regular sfd dfd))
+                        (sy-ok (if cp-ok (fx= (fd-fsync dfd) 0) nil))
+                        (cl-ok (fx= (fd-close dfd) 0)))
+                   (and cp-ok sy-ok cl-ok))))))))))
+
+  ;; Recurse into asset subdirectory name after rejecting a source that is the destination root itself.
+  (def- copy-one-asset-subdir ((src-dir-fd i64) (dst-dir-fd i64) (name str)
+                               (dst-dev any) (dst-ino any) (depth i64)) -> bool (!io !fs !fs-ro !try)
+    (let ((sub-src (open-dir-nofollow src-dir-fd name)))
+      (if (fx< sub-src 0)
+        (progn (print-err (cat "native_eject_fs: cannot open asset subdir: " name)) nil)
+        (with-fd sub-src
+          (lambda ((sub-src i64))
+            (let ((subst (fd-fstat sub-src)))
+              (if (or (not (vecp subst))
+                      (and (= (at subst 0) dst-dev) (= (at subst 1) dst-ino)))
+                (progn
+                  (print-err (cat "native_eject_fs: refusing recursive copy into destination inside assets root: "
+                                  name))
+                  nil)
+                (let ((sub-dst (ensure-subdir-nofollow dst-dir-fd name)))
+                  (if (fx< sub-dst 0)
+                    nil
+                    (with-fd sub-dst
+                      (lambda ((sub-dst i64))
+                        (let ((ok (copy-tree-fd sub-src sub-dst dst-dev dst-ino (fx+ depth 1))))
+                          (progn (if ok (fd-fsync sub-dst) 0) ok)))))))))))))
+
+  ;; Copy one directory entry under src-dir-fd into dst-dir-fd with pre-open fstatat and post-open fstat guards.
+  (def- copy-one-asset-entry ((src-dir-fd i64) (dst-dir-fd i64) (name str)
+                              (dst-dev any) (dst-ino any) (depth i64)) -> bool (!io !fs !fs-ro !try)
+    (let ((ls (lstat-at src-dir-fd name)))
+      (if (not (vecp ls))
+        (progn (print-err (cat "native_eject_fs: cannot stat asset entry: " name)) nil)
+        (let ((mode (at ls 3)))
+          (cond
+            ((is-lnk-mode mode)
+             (progn (print-err (cat "native_eject_fs: refusing symlink in assets: " name)) nil))
+            ((is-dir-mode mode)
+             (copy-one-asset-subdir src-dir-fd dst-dir-fd name dst-dev dst-ino depth))
+            ((is-reg-mode mode)
+             (copy-one-reg-asset src-dir-fd dst-dir-fd name))
+            (t
+             (progn (print-err (cat "native_eject_fs: refusing special file in assets: " name)) nil)))))))
+
+  ;; Iterate asset entries under src-dir-fd, skipping dotfiles to match the original eject semantics.
+  (def- copy-tree-entries ((ents (list str)) (src-dir-fd i64) (dst-dir-fd i64)
+                           (dst-dev any) (dst-ino any) (depth i64)) -> bool (!io !fs !fs-ro !try)
+    (if (null ents)
+      t
+      (let ((name (car ents)))
+        (cond
+          ((and (fx> (len name) 0) (fx= (byte name 0) 46))
+           (copy-tree-entries (cdr ents) src-dir-fd dst-dir-fd dst-dev dst-ino depth))
+          ((copy-one-asset-entry src-dir-fd dst-dir-fd name dst-dev dst-ino depth)
+           (copy-tree-entries (cdr ents) src-dir-fd dst-dir-fd dst-dev dst-ino depth))
+          (t nil)))))
+
+  ;; Recursively copy an asset tree listed via fd-readdir with depth cap 64 and strict O_NOFOLLOW containment.
+  ;; fd-readdir returns the whole listing of one directory (O(entries in dir) memory per level).
+  (def- copy-tree-fd ((src-dir-fd i64) (dst-dir-fd i64)
+                      (dst-dev any) (dst-ino any) (depth i64)) -> bool (!io !fs !fs-ro !try)
+    (if (fx> depth 64)
+      (progn (print-err "native_eject_fs: asset directory depth exceeds 64") nil)
+      (let ((ents (fd-readdir src-dir-fd)))
+        (if (fixnump ents)
+          (progn (print-err (cat "native_eject_fs: cannot list assets dir: errno " (str ents))) nil)
+          (copy-tree-entries ents src-dir-fd dst-dir-fd dst-dev dst-ino depth)))))
+
+  ;; Fsync one staged entry (real directory or regular file), rejecting symlinks/FIFOs before openat.
+  (def- sync-one-staged-entry ((dir-fd i64) (name str) (depth i64)) -> bool (!io !fs !fs-ro !try)
+    (let ((ls (lstat-at dir-fd name)))
+      (cond
+        ((stat-dir-p ls)
+         (let ((sub (open-dir-nofollow dir-fd name)))
+           (if (fx< sub 0)
+             nil
+             (with-fd sub (lambda ((sub i64)) (sync-tree-fd sub (fx+ depth 1)))))))
+        ((stat-reg-p ls)
+         (let ((ffd (open-reg-nofollow-nb dir-fd name)))
+           (if (fx< ffd 0)
+             (progn (print-err (cat "native_eject_fs: refusing non-regular staged file: " name)) nil)
+             (with-fd ffd (lambda ((ffd i64)) (fx= (fd-fsync ffd) 0))))))
+        ((vecp ls)
+         (progn (print-err (cat "native_eject_fs: refusing symlink or special file in staged dir: " name))
+                nil))
+        (t
+         (progn (print-err (cat "native_eject_fs: cannot stat staged entry: " name)) nil)))))
+
+  ;; Iterate staged directory entries for durability sync.
+  (def- sync-tree-entries ((ents (list str)) (dir-fd i64) (depth i64)) -> bool (!io !fs !fs-ro !try)
+    (cond
+      ((null ents) t)
+      ((dot-entry-p (car ents)) (sync-tree-entries (cdr ents) dir-fd depth))
+      ((sync-one-staged-entry dir-fd (car ents) depth) (sync-tree-entries (cdr ents) dir-fd depth))
+      (t nil)))
+
+  ;; Recursively validate and fsync every file and directory inside staged dir-fd listed via fd-readdir.
+  (def- sync-tree-fd ((dir-fd i64) (depth i64)) -> bool (!io !fs !fs-ro !try)
+    (if (fx> depth 64)
+      nil
+      (let ((ents (fd-readdir dir-fd)))
+        (cond
+          ((fixnump ents) nil)
+          ((sync-tree-entries ents dir-fd depth) (progn (fd-fsync dir-fd) t))
+          (t nil)))))
+
+  ;; Remove all entries in a list relative to open directory fd.
+  (def- remove-tree-entries ((ents (list str)) (dfd i64) (depth i64)) -> bool (!fs !fs-ro !try)
+    (cond
+      ((null ents) t)
+      ((dot-entry-p (car ents)) (remove-tree-entries (cdr ents) dfd depth))
+      ((remove-tree-at dfd (car ents) depth) (remove-tree-entries (cdr ents) dfd depth))
+      (t nil)))
+
+  ;; Recursively remove entry name under parent-fd without following symlinks.
+  (def- remove-tree-at ((parent-fd i64) (name str) (depth i64)) -> bool (!fs !fs-ro !try)
+    (if (fx> depth 64)
+      nil
+      (let ((urc (fd-unlinkat parent-fd name 0)))
+        (cond
+          ((or (fx= urc 0) (fx= urc -2)) t)
+          ((not (or (fx= urc -21) (fx= urc -1))) nil)
+          (t
+           (let ((dfd (open-dir-nofollow parent-fd name)))
+             (cond
+               ((fx= dfd -2) t)
+               ((fx< dfd 0) nil)
+               (t
+                (let ((ok (with-fd dfd
+                            (lambda ((dfd i64))
+                              (let ((ents (fd-readdir dfd)))
+                                (if (fixnump ents) nil (remove-tree-entries ents dfd (fx+ depth 1))))))))
+                  (if (not ok)
+                    nil
+                    (let ((rrc (fd-unlinkat parent-fd name (AT-REMOVEDIR))))
+                      (or (fx= rrc 0) (fx= rrc -2)))))))))))))
+
+  ;; Verify a freshly flocked lock fd still names the same regular inode as lock-name under pfd
+  ;; (one fd-fstatat AT_SYMLINK_NOFOLLOW syscall, zero extra fds).
+  (def- lock-inode-matches-p ((pfd i64) (lfd i64) (lock-name str)) -> bool !fs-ro
+    (let ((fst (fd-fstat lfd))
+          (pst (lstat-at pfd lock-name)))
+      (and (stat-reg-p fst) (stat-reg-p pst) (same-inode-p fst pst))))
+
+  ;; Acquire a non-blocking exclusive flock on lock-name under pfd with pre-open fstatat and inode verification.
+  (def- acquire-flock-loop ((pfd i64) (lock-name str) (tries i64)) -> i64 (!fs !fs-ro !try)
+    (if (fx>= tries 1024)
+      -11
+      (let ((ls (lstat-at pfd lock-name)))
+        (cond
+          ((and (fixnump ls) (not (stat-absent-p ls))) ls)
+          ((not (or (stat-absent-p ls) (stat-reg-p ls))) -22)
+          (t
+           (let ((lfd (fd-openat pfd lock-name
+                                 (fx+ (O-RDWR) (fx+ (O-CREAT) (fx+ (O-NOFOLLOW) (fx+ (O-NONBLOCK) (O-REGULAR)))))
+                                 384)))
+             (if (fx< lfd 0)
+               lfd
+               (let ((fres (xa-try (lambda () (fd-flock lfd (LOCK-EX-NB))))))
+                 (cond
+                   ((not (eq (at fres 0) 'ok)) (progn (fd-close lfd) (error (at fres 1))))
+                   ((fx< (at fres 1) 0)
+                    (progn (fd-close lfd)
+                           (if (or (fx= (at fres 1) -11) (fx= (at fres 1) -35)) -16 (at fres 1))))
+                   (t
+                    (let ((ires (xa-try (lambda () (lock-inode-matches-p pfd lfd lock-name)))))
+                      (cond
+                        ((not (eq (at ires 0) 'ok))
+                         (progn (fd-flock lfd (LOCK-UN)) (fd-close lfd) (error (at ires 1))))
+                        ((at ires 1) lfd)
+                        (t
+                         (progn (fd-flock lfd (LOCK-UN))
+                                (fd-close lfd)
+                                (acquire-flock-loop pfd lock-name (fx+ tries 1))))))))))))))))
+
+  ;; Release flock and unlink lock file relative to pfd.
+  (def- release-flock ((pfd i64) (lfd i64) (lock-name str)) -> i64 !fs
+    (fd-unlinkat pfd lock-name 0)
+    (fd-flock lfd (LOCK-UN))
+    (fd-close lfd))
+
+  ;; Run body with parent dirfd and exclusive .<base>.eject.lock guaranteed to clean up on all paths.
+  (def- with-parent-lock ((t-parent str) (t-base str)
+                          (body (fn (i64) i64 (!io !fs !fs-ro !try)))) -> i64 (!io !fs !fs-ro !try)
+    (let ((lock-name (cat "." t-base ".eject.lock"))
+          (pfd (open-parent-dir t-parent)))
+      (if (fx< pfd 0)
+        (progn (print-err (cat "native_eject_fs: cannot open parent dir " t-parent ": " (errno-msg pfd))) 1)
+        (with-fd pfd
+          (lambda ((pfd i64))
+            (let ((lfd (acquire-flock-loop pfd lock-name 0)))
+              (if (fx< lfd 0)
+                (progn (print-err (cat "native_eject_fs: lock " lock-name " failed: " (errno-msg lfd))) 1)
+                (let* ((res (xa-try (lambda () (body pfd))))
+                       (_ (release-flock pfd lfd lock-name)))
+                  (if (eq (at res 0) 'ok)
+                    (at res 1)
+                    (progn (print-err "native_eject_fs: unexpected internal I/O error") 1))))))))))
+
+  ;; Verify via fd-fstatat (without openat) that t-base under pfd is absent or a real directory.
+  (def- check-target-dir-or-absent ((pfd i64) (t-base str) (target-dir str)) -> bool (!io !fs-ro)
+    (let ((ls (lstat-at pfd t-base)))
+      (cond
+        ((stat-absent-p ls) t)
+        ((stat-dir-p ls) t)
+        ((vecp ls)
+         (progn (print-err (cat "native_eject_fs: refusing symlink or non-directory target: " target-dir)) nil))
+        (t
+         (progn (print-err (cat "native_eject_fs: cannot stat target " target-dir)) nil)))))
+
+  ;; Verify via fd-fstatat (without openat) that t-base under pfd is absent or a real regular file.
+  (def- check-target-reg-or-absent ((pfd i64) (t-base str) (target-file str)) -> bool (!io !fs-ro)
+    (let ((ls (lstat-at pfd t-base)))
+      (cond
+        ((stat-absent-p ls) t)
+        ((stat-reg-p ls) t)
+        ((vecp ls)
+         (progn (print-err (cat "native_eject_fs: refusing symlink or non-regular file target: " target-file)) nil))
+        (t
+         (progn (print-err (cat "native_eject_fs: cannot stat target " target-file)) nil)))))
+
+  ;; Fsync pinned parent dirfd after a successful rename; returns 0, or 3 with a durability diagnostic.
+  (def- fsync-parent-after ((pfd i64) (what str) (target str)) -> i64 (!io !fs)
+    (if (fx= (fd-fsync pfd) 0)
+      0
+      (progn (print-err (cat "native_eject_fs: durability error: " what " succeeded for " target
+                             " but parent fsync failed"))
+             3)))
+
+  ;; Perform atomic no-replace or force-replace publish of an already-fsynced staged file via pinned dirfd.
+  (def- publish-staged-file-locked ((pfd i64) (s-base str) (t-base str)
+                                    (target-file str) (force bool)) -> i64 (!io !fs !fs-ro)
+    (if (not (check-target-reg-or-absent pfd t-base target-file))
+      1
+      (let ((rn (fd-renameat2 pfd s-base pfd t-base (RENAME-NOREPLACE))))
+        (cond
+          ((fx= rn 0) (fsync-parent-after pfd "rename" target-file))
+          ((and (not force) (fx= rn -17))
+           (progn (print-err (cat "native_eject_fs: file already exists (use --force): " target-file)) 1))
+          ((not force)
+           (progn (print-err (cat "native_eject_fs: atomic no-replace publish failed (" target-file
+                                  "): errno " (str rn)))
+                  1))
+          ((not (check-target-reg-or-absent pfd t-base target-file)) 1)
+          (t
+           (let ((rr (fd-renameat2 pfd s-base pfd t-base 0)))
+             (if (fx= rr 0)
+               (fsync-parent-after pfd "replace" target-file)
+               (progn (print-err (cat "native_eject_fs: rename failed (" target-file "): errno " (str rr))) 1))))))))
+
+  ;; Swap staged s-base with existing target t-base via RENAME_EXCHANGE, then remove the swapped-out backup.
+  (def- exchange-dir-locked ((pfd i64) (s-base str) (t-base str) (target-dir str)) -> i64 (!io !fs !fs-ro !try)
+    (if (not (check-target-dir-or-absent pfd t-base target-dir))
+      1
+      (let ((xr (fd-renameat2 pfd s-base pfd t-base (RENAME-EXCHANGE))))
+        (if (not (fx= xr 0))
+          (progn (print-err (cat "native_eject_fs: atomic exchange failed (" target-dir "): errno " (str xr))) 1)
+          (let* ((rc (fsync-parent-after pfd "exchange" target-dir))
+                 (cl-res (xa-try (lambda () (remove-tree-at pfd s-base 0))))
+                 (cl-ok (and (eq (at cl-res 0) 'ok) (not (null (at cl-res 1))))))
+            (if (not cl-ok)
+              (print-err "native_eject_fs: warning: cleanup of swapped backup failed")
+              nil)
+            rc)))))
+
+  ;; Perform atomic directory publish (no-replace default, RENAME_EXCHANGE + guarded cleanup with --force).
+  (def- publish-dir-locked ((pfd i64) (s-base str) (t-base str)
+                            (target-dir str) (force bool)) -> i64 (!io !fs !fs-ro !try)
+    (if (not (check-target-dir-or-absent pfd t-base target-dir))
+      1
+      (let* ((sfd (open-dir-nofollow pfd s-base))
+             (synced (if (fx< sfd 0) nil (with-fd sfd (lambda ((sfd i64)) (sync-tree-fd sfd 0))))))
+        (if (not synced)
+          (progn (print-err "native_eject_fs: staged dir sync failed") 1)
+          (let ((rn (fd-renameat2 pfd s-base pfd t-base (RENAME-NOREPLACE))))
+            (cond
+              ((fx= rn 0) (fsync-parent-after pfd "rename" target-dir))
+              ((not force)
+               (progn (print-err (cat "native_eject_fs: atomic no-replace publish failed (" target-dir
+                                      "): errno " (str rn)))
+                      1))
+              ((fx= rn -17) (exchange-dir-locked pfd s-base t-base target-dir))
+              (t
+               (progn (print-err (cat "native_eject_fs: atomic rename unsupported or failed: errno " (str rn)))
+                      1))))))))
+
+  ;; Copy the pinned assets root sfd into pinned dst root dfd after self/nesting checks (caller owns both fds).
+  (def- copy-assets-fds ((sfd i64) (dfd i64) (dst-root str)) -> i64 (!io !fs !fs-ro !try)
+    (let ((dst-st (fd-fstat dfd)))
+      (if (or (not (vecp dst-st)) (not (check-dst-not-inside-src sfd dfd)))
+        (progn (print-err (cat "native_eject_fs: refusing to copy assets root onto or inside itself: " dst-root))
+               1)
+        (let* ((ok (copy-tree-fd sfd dfd (at dst-st 0) (at dst-st 1) 0))
+               (_ (if ok (fd-fsync dfd) 0)))
+          (if ok 0 1)))))
+
+  ;; Copy an asset directory tree component-wise with strict O_NOFOLLOW/O_NONBLOCK containment.
+  ;; Alien's portable fd-readdir returns each directory's full entry list (O(entries in dir) memory).
+  ;; Entries are then validated and copied in listing order; the first rejected symlink/FIFO/special
+  ;; file fails closed with exit 1 like the C helper's streaming readdir loop. Callers copy into a
+  ;; private staging dir and discard it on rc 1, so a partial copy is never published.
+  (def copy-assets ((src-root str) (dst-root str)) -> i64 (!io !fs !fs-ro !try)
+    (let* ((src-n (trim-trailing-slashes src-root))
+           (dst-n (trim-trailing-slashes dst-root))
+           (sfd (open-dir-leaf-nofollow src-n nil)))
+      (if (fx< sfd 0)
+        (progn (print-err (cat "native_eject_fs: invalid or symlink assets root " src-root ": " (errno-msg sfd)))
+               1)
+        (with-fd sfd
+          (lambda ((sfd i64))
+            (let ((dfd (open-dir-leaf-nofollow dst-n t)))
+              (if (fx< dfd 0)
+                (progn (print-err (cat "native_eject_fs: cannot open dst assets dir " dst-root ": " (errno-msg dfd)))
+                       1)
+                (with-fd dfd (lambda ((dfd i64)) (copy-assets-fds sfd dfd dst-root))))))))))
+
+  ;; Atomically publish staged-dir to target-dir (no-replace default, RENAME_EXCHANGE with force).
+  (def publish ((staged-dir str) (target-dir str) (force bool)) -> i64 (!io !fs !fs-ro !try)
+    (let ((sp (split-parent-base staged-dir))
+          (tp (split-parent-base target-dir)))
+      (cond
+        ((or (null sp) (null tp))
+         (progn (print-err "native_eject_fs: invalid path argument") 2))
+        ((not (equal (car sp) (car tp)))
+         (progn (print-err "native_eject_fs: staged dir and target dir must share parent directory") 2))
+        ((equal (cdr sp) (cdr tp))
+         (progn (print-err "native_eject_fs: staged dir and target dir must be distinct") 2))
+        (t
+         (with-parent-lock (car tp) (cdr tp)
+           (lambda ((pfd i64))
+             (publish-dir-locked pfd (cdr sp) (cdr tp) target-dir force)))))))
+
+  ;; Fsync staged regular file s-base under pfd, then publish it to t-base (caller holds the parent lock).
+  (def- publish-file-locked ((pfd i64) (s-base str) (t-base str) (staged-file str) (target-file str)
+                             (force bool)) -> i64 (!io !fs !fs-ro !try)
+    (let ((ls (lstat-at pfd s-base)))
+      (cond
+        ((fixnump ls)
+         (progn (print-err (cat "native_eject_fs: cannot open staged file " staged-file ": " (errno-msg ls))) 1))
+        ((not (stat-reg-p ls))
+         (progn (print-err (cat "native_eject_fs: refusing symlink or non-regular staged file: " staged-file)) 1))
+        (t
+         (let ((sfd (open-reg-nofollow-nb pfd s-base)))
+           (if (fx< sfd 0)
+             (progn (print-err (cat "native_eject_fs: cannot open staged file " staged-file ": " (errno-msg sfd)))
+                    1)
+             (let ((src (with-fd sfd (lambda ((sfd i64)) (fd-fsync sfd)))))
+               (if (fx= src 0)
+                 (publish-staged-file-locked pfd s-base t-base target-file force)
+                 (progn (print-err (cat "native_eject_fs: staged file fsync failed: " (errno-msg src))) 1)))))))))
+
+  ;; Atomically publish an existing staged regular file to target-file under parent lock.
+  (def publish-file ((staged-file str) (target-file str) (force bool)) -> i64 (!io !fs !fs-ro !try)
+    (let ((sp (split-parent-base staged-file))
+          (tp (split-parent-base target-file)))
+      (cond
+        ((or (null sp) (null tp))
+         (progn (print-err "native_eject_fs: invalid file path argument") 2))
+        ((not (equal (car sp) (car tp)))
+         (progn (print-err "native_eject_fs: staged file and target file must share parent") 2))
+        ((equal (cdr sp) (cdr tp))
+         (progn (print-err "native_eject_fs: staged file and target file must be distinct") 2))
+        (t
+         (with-parent-lock (car tp) (cdr tp)
+           (lambda ((pfd i64))
+             (publish-file-locked pfd (cdr sp) (cdr tp) staged-file target-file force)))))))
+
+  ;; Open an exclusive O_CREAT|O_EXCL|O_NOFOLLOW staging file under pfd; returns (sfd . s-base) or nil.
+  (def- open-stage-file-loop ((pfd i64) (t-base str) (nonce str) (seq i64)) -> (? (pair i64 str)) !fs
+    (if (fx>= seq 256)
+      nil
+      (let ((s-base (cat "." t-base ".stage." nonce "." (str seq))))
+        (if (fx> (len s-base) 255)
+          nil
+          (let ((sfd (fd-openat pfd s-base
+                                (fx+ (O-WRONLY) (fx+ (O-CREAT) (fx+ (O-EXCL) (O-NOFOLLOW)))) 420)))
+            (cond
+              ((fx>= sfd 0) (cons sfd s-base))
+              ((fx= sfd -17) (open-stage-file-loop pfd t-base nonce (fx+ seq 1)))
+              (t nil)))))))
+
+  ;; Stream stdin (fd 0) into open staging fd sfd at byte offset off until EOF.
+  (def- stream-stdin-to-fd-loop ((sfd i64) (off i64)) -> bool (!io !fs !fs-ro)
+    (let* ((chunk (sys-fd-read-bytes 0 16384))
+           (n (u8-vec-len chunk)))
+      (if (fx= n 0)
+        t
+        (let ((w (fd-pwrite-u8 sfd chunk 0 n off)))
+          (if (not (fx= w n))
+            nil
+            (stream-stdin-to-fd-loop sfd (fx+ off n)))))))
+
+  ;; Exception-safe stdin stream into open staging fd.
+  (def- stream-stdin-to-fd ((sfd i64)) -> bool (!io !fs !fs-ro !try)
+    (let ((res (xa-try (lambda () (stream-stdin-to-fd-loop sfd 0)))))
+      (and (eq (at res 0) 'ok) (not (null (at res 1))))))
+
+  ;; Write all bytes of string content into open staging fd sfd at offset 0.
+  (def- write-str-to-fd ((sfd i64) (content str)) -> bool !fs
+    (let ((n (len content)))
+      (if (fx= n 0) t (fx= (fd-pwrite sfd content 0) n))))
+
+  ;; Shared atomic file writer: creates exclusive staging file, runs writer-fn, fsyncs, publishes, cleans up on fail.
+  (def- write-file-atomic-impl ((target-file str) (force bool)
+                                (writer-fn (fn (i64) bool (!io !fs !fs-ro !try)))) -> i64 (!io !fs !fs-ro !try)
+    (let ((tp (split-parent-base target-file)))
+      (if (null tp)
+        (progn (print-err "native_eject_fs: invalid target file path") 2)
+        (with-parent-lock (car tp) (cdr tp)
+          (lambda ((pfd i64))
+            (let ((opened (open-stage-file-loop pfd (cdr tp) (rand-nonce-hex) 0)))
+              (if (null opened)
+                1
+                (let* ((sfd (car opened))
+                       (s-base (cdr opened))
+                       (wr-res (xa-try (lambda () (writer-fn sfd))))
+                       (wr-ok (and (eq (at wr-res 0) 'ok) (not (null (at wr-res 1)))))
+                       (sy-ok (if wr-ok (fx= (fd-fsync sfd) 0) nil))
+                       (cl-ok (fx= (fd-close sfd) 0))
+                       (pub-res (if (and wr-ok sy-ok cl-ok)
+                                  (xa-try (lambda ()
+                                            (publish-staged-file-locked pfd s-base (cdr tp) target-file force)))
+                                  (vec 'ok 1)))
+                       (exit-rc (if (eq (at pub-res 0) 'ok) (at pub-res 1) 1)))
+                  (if (and (not (fx= exit-rc 0)) (not (fx= exit-rc 3)))
+                    (fd-unlinkat pfd s-base 0)
+                    0)
+                  exit-rc))))))))
+
+  ;; Atomically write in-memory string content to target-file with parent lock and fsync durability.
+  (def write-file-atomic-str ((target-file str) (content str) (force bool)) -> i64 (!io !fs !fs-ro !try)
+    (write-file-atomic-impl target-file force (lambda ((sfd i64)) (write-str-to-fd sfd content))))
+
+  ;; Atomically write stdin stream to target-file with parent lock and fsync durability.
+  (def write-file-atomic-stdin ((target-file str) (force bool)) -> i64 (!io !fs !fs-ro !try)
+    (write-file-atomic-impl target-file force (lambda ((sfd i64)) (stream-stdin-to-fd sfd)))))
