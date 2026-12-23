@@ -647,47 +647,35 @@
       (xa-be-x64-emit '(70 0 77368)) (xa-be-x64-emit '(3 11 -24 0)))
     st))
 
-;; Lower l.clz via `bsr` + `xor 63` with an explicit zero branch returning 64 (baseline x86-64, no LZCNT required).
-(def xa-be-x64-emit-clz-clean (dst-xloc op-a loc-map vmap fr data-map st)
-  (let* ((dg (xa-be-x64-op-gpr-id dst-xloc))
-         (r-d (if (fx>= dg 0) dg 11))
+;; Lower l.clz via `bsr` + `xor 63`; proven-nonzero (`nz-p`) skips `cmov`/zero-branch (baseline x86-64, no LZCNT).
+(def xa-be-x64-emit-clz-ex (dst-xloc op-a nz-p loc-map vmap fr data-map st)
+  (let* ((dg (xa-be-x64-op-gpr-id dst-xloc)) (r-d (if (fx>= dg 0) dg 11))
          (ag (if (eq (xa-air-v-op-tag op-a) 'var)
-               (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-a) loc-map vmap fr))
-               -1))
-         (src-r (if (and (fx>= ag 0) (not (fx= ag r-d))) ag 11))
-         (lzero-r (xa-be-x64-new-lbl ".Lclz0_" st))
-         (lzero (car lzero-r))
-         (ldn-r (xa-be-x64-new-lbl ".Lclzd_" (cdr lzero-r)))
-         (ldn (car ldn-r))
-         (st0 (if (fx= src-r ag) (cdr ldn-r) (xa-be-x64-load-op-gpr op-a 11 loc-map vmap fr nil data-map (cdr ldn-r)))))
-    ;; Branch-free when a free register can hold 127: bsr sets ZF for a zero source, cmovz/cmovnz picks 127, and
-    ;; the final xor 63 maps both a bit index to its leading-zero count and 127 to 64.
-    (cond
-      ((and (not (fx= r-d 11)) (not (fx= src-r 11)))
-       (->> st0
-         (xa-be-x64-emit (list 4 11 127))
-         (xa-be-x64-emit (list 139 r-d src-r))
-         (xa-be-x64-emit (list 76 "e" r-d 11))
-         (xa-be-x64-emit (list 33 r-d 63))
-         (xa-be-x64-store-gpr dst-xloc r-d)))
-      ((not (fx= r-d 11))
-       (->> st0
-         (xa-be-x64-emit (list 4 r-d 127))
-         (xa-be-x64-emit (list 139 11 11))
-         (xa-be-x64-emit (list 76 "ne" r-d 11))
-         (xa-be-x64-emit (list 33 r-d 63))
-         (xa-be-x64-store-gpr dst-xloc r-d)))
-      (t
-       (->> st0
-         (xa-be-x64-emit (list 28 src-r src-r))
-         (xa-be-x64-emit (list 5 "e" lzero))
-         (xa-be-x64-emit (list 139 r-d src-r))
-         (xa-be-x64-emit (list 33 r-d 63))
-         (xa-be-x64-emit (list 7 ldn))
-         (xa-be-x64-emit (list 0 lzero))
-         (xa-be-x64-emit (list 4 r-d 64))
-         (xa-be-x64-emit (list 0 ldn))
-         (xa-be-x64-store-gpr dst-xloc r-d))))))
+               (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-a) loc-map vmap fr)) -1)))
+    (if nz-p
+      (let* ((ns (if (fx>= ag 0) ag 11))
+             (s0 (if (fx= ns ag) st (xa-be-x64-load-op-gpr op-a 11 loc-map vmap fr nil data-map st))))
+        (->> (if (fx= r-d ns) s0 (xa-be-x64-emit (list 163 r-d r-d) s0))
+          (xa-be-x64-emit (list 139 r-d ns)) (xa-be-x64-emit (list 33 r-d 63)) (xa-be-x64-store-gpr dst-xloc r-d)))
+      (let* ((src-r (if (and (fx>= ag 0) (not (fx= ag r-d))) ag 11))
+             (lzero-r (xa-be-x64-new-lbl ".Lclz0_" st)) (lzero (car lzero-r))
+             (ldn-r (xa-be-x64-new-lbl ".Lclzd_" (cdr lzero-r))) (ldn (car ldn-r))
+             (st0 (if (fx= src-r ag) (cdr ldn-r) (xa-be-x64-load-op-gpr op-a 11 loc-map vmap fr nil data-map (cdr ldn-r)))))
+        (cond
+          ((and (not (fx= r-d 11)) (not (fx= src-r 11)))
+           (->> st0 (xa-be-x64-emit (list 4 11 127)) (xa-be-x64-emit (list 139 r-d src-r))
+             (xa-be-x64-emit (list 76 "e" r-d 11)) (xa-be-x64-emit (list 33 r-d 63)) (xa-be-x64-store-gpr dst-xloc r-d)))
+          ((not (fx= r-d 11))
+           (->> st0 (xa-be-x64-emit (list 4 r-d 127)) (xa-be-x64-emit (list 139 11 11))
+             (xa-be-x64-emit (list 76 "ne" r-d 11)) (xa-be-x64-emit (list 33 r-d 63)) (xa-be-x64-store-gpr dst-xloc r-d)))
+          (t
+           (->> st0 (xa-be-x64-emit (list 28 src-r src-r)) (xa-be-x64-emit (list 5 "e" lzero))
+             (xa-be-x64-emit (list 139 r-d src-r)) (xa-be-x64-emit (list 33 r-d 63)) (xa-be-x64-emit (list 7 ldn))
+             (xa-be-x64-emit (list 0 lzero)) (xa-be-x64-emit (list 4 r-d 64)) (xa-be-x64-emit (list 0 ldn))
+             (xa-be-x64-store-gpr dst-xloc r-d))))))))
+;; Lower l.clz via `bsr` + `xor 63` with zero guard returning 64 (baseline x86-64, no LZCNT required).
+(def xa-be-x64-emit-clz-clean (dst-xloc op-a loc-map vmap fr data-map st)
+  (xa-be-x64-emit-clz-ex dst-xloc op-a nil loc-map vmap fr data-map st))
 
 ;; Load an operand into an XMM register, pooling `imm-f` constants and narrowing to f32 via cvtsd2ss when ety is "f32".
 (def xa-be-x64-load-op-xmm-typed (op ety xreg loc-map vmap fr data-map st)

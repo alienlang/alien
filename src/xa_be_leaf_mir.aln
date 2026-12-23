@@ -1958,7 +1958,7 @@
                (isf (and (stringp d)
                          (or (numberp k)
                              (xa-fsc-irw-has-fix-fact-p (xa-air-inst-facts ins))
-                             (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0")
+                             (and (equal op "l.fix.word") (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0"))
                              (and (fx>= (len op) 5) (string-eq-at op 0 "h.fx.")
                                   (not (xa-set-has op " h.fx.lt h.fx.gt h.fx.le h.fx.ge h.fx.eq ")))
                              (and (stringp cn)

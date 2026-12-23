@@ -799,7 +799,8 @@
               (append (xa-air-opt-vt-budget-multi-dst-selftest)
                 (append (xa-air-opt-r3-r5-guard-pins-selftest)
                   (append (xa-air-opt-hrefine-prefix-selftest)
-                    (append (xa-air-opt-ptw-fbox-prefix-selftest) (xa-air-opt-split-and-guards-selftest))))))))))))
+                    (append (xa-air-opt-ptw-fbox-prefix-selftest)
+                      (append (xa-air-opt-split-and-guards-selftest) (xa-air-opt-w4j-bitop-selftest)))))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -8576,7 +8577,6 @@
                   (append (xa-air-opt-hrp-r5ua-guards) (xa-air-opt-hrp-r5ua-cursor-hotp))))))))
       nil)))
 
-
 ;;; ---- Return-spec worklist (`xa-air-ipa-spec-fix`) vs the reference round fixpoint ----
 
 ;; Reference common spec of the forwarding sites `fwds` of `nm` (pre-worklist rounds): nil
@@ -9180,3 +9180,56 @@
   (xa-air-opt-licm-st-fails
     (append (xa-air-opt-sag-pos-tests) (append (xa-air-opt-sag-neg-tests) (xa-air-opt-sag-multi-dst-tests)))
     nil))
+
+;; Verify Wave-4J Commit 1 AIR-H `"k1" "fix"` enrichment on all 5 bitop/bitcast callees (positive + negative)
+;; and LICM stripping of flow-sensitive `"tag0"` when hoisting `l.sar` out of a conditional loop body.
+(def xa-air-opt-w4j-bitop-selftest ()
+  (let* ((h-src
+           (cat "(air-module m_w4j_bitop\n"
+                "  (func f ((x val (fix)) (u val)) -> (val)\n"
+                "    (block e ((x val (fix)) (u val))\n"
+                "      (= (r1 val) (call.rt (sym rt_b_i64_ctz) x))\n"
+                "      (= (r2 val) (call.rt (sym rt_b_i64_clz) x))\n"
+                "      (= (r3 val) (call.rt (sym rt_b_i64_popcnt) x))\n"
+                "      (= (r4 val) (call.rt (sym rt_b_f32_bits_to_f64) x))\n"
+                "      (= (r5 val) (call.rt (sym rt_b_bits_to_f64) x))\n"
+                "      (= (r6 val) (call.rt (sym rt_b_i64_clz) u))\n"
+                "      (ret r6))))\n"))
+         (hp (xa-air-parse-str h-src))
+         (hr (if (xa-air-err-p hp) hp (xa-air-opt-h-mod (cdr hp))))
+         (hfn (if (xa-air-err-p hr) nil (car (xa-air-mod-funcs (cdr hr)))))
+         (hiv (if (null hfn) (vec) (xa-air-blk-insts (vec-ref (xa-air-fn-blocks hfn) 0))))
+         (k1-at (lambda (idx)
+                  (if (fx< idx (vec-len hiv)) (xa-air-v-get-attr (xa-air-inst-attrs (vec-ref hiv idx)) "k1") nil)))
+         (k1-ok (and (not (null hfn))
+                     (equal (funcall k1-at 0) (cons t "fix"))
+                     (equal (funcall k1-at 1) (cons t "fix"))
+                     (equal (funcall k1-at 2) (cons t "fix"))
+                     (equal (funcall k1-at 3) (cons t "fix"))
+                     (equal (funcall k1-at 4) (cons t "fix"))
+                     (null (funcall k1-at 5))))
+         (l-src
+           (cat "(air-module m_w4j_licm_sar\n"
+                "  (func f ((w i64) (n i64)) -> (i64)\n"
+                "    (attrs (effects div) loop-opt)\n"
+                "    (block pre ((w i64) (n i64))\n"
+                "      (jump hdr (i 0) (i 0)))\n"
+                "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
+                "      (= (c b1) (l.lt i n))\n"
+                "      (br c body done))\n"
+                "    (block body ()\n"
+                "      (= (u i64) (l.sar w (i 3)) (attr tag0 t))\n"
+                "      (= (acc1 i64) (l.add acc u))\n"
+                "      (= (i1 i64) (l.add i (i 1)))\n"
+                "      (jump hdr i1 acc1))\n"
+                "    (block done ()\n"
+                "      (ret acc))))\n"))
+         (lr (xa-air-opt-hrp-run l-src xa-air-opt-licm-fn nil))
+         (piv (if (car lr) (xa-air-opt-hrp-blk-iv (cdr lr) "pre") (vec)))
+         (sar-hoisted (and (fx> (vec-len piv) 0) (equal (str (xa-air-inst-op (vec-ref piv 0))) "l.sar")))
+         (licm-ok (and (car lr) sar-hoisted
+                       (not (xa-air-v-has-attr-p (xa-air-inst-attrs (vec-ref piv 0)) "tag0")))))
+    (xa-air-opt-licm-st-fails
+      (list (xa-air-opt-licm-st-check k1-ok "w4j-bitop-k1-fix-enrich")
+            (xa-air-opt-licm-st-check licm-ok "w4j-licm-strips-sar-tag0"))
+      nil)))
