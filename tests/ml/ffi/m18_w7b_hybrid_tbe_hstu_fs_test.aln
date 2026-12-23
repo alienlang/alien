@@ -1,0 +1,1589 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m18_w7b_hybrid_tbe_hstu_fs_test.aln
+;;; Certification suite for Wave 7B freestanding Typed Alien-S leaves:
+;;;   - ext/ml/kernels/rt_hybrid_tbe_leaves.aln (13 ht_as_* leaves for ext/ml/rt_hybrid_tbe.h)
+;;;   - ext/ml/kernels/rt_hstu_ops_leaves.aln   (9 hstu_as_* leaves for ext/ml/rt_hstu_ops.h)
+;;;
+;;; Verifies:
+;;;   1. Multi-target --strict-unpriv builds (x86-64-none ELF64, aarch64-none ELF64 & Mach-O 64),
+;;;      0 UND, 0 relocs, exact 13+9=22 GLOBAL HIDDEN exports across host & AArch64 ELF64,
+;;;      batch selector isolation (--batch-w2 w7b vs w1b), mtime freshness on alien-ml-rt &
+;;;      libalien_ml_rt.{so,dylib}, local symbol presence, and 0/22 leaked dynsyms.
+;;;   2. Fail-closed #error guards on rt_hybrid_tbe.h, rt_hstu_ops.h, and alien_ml_rt.c without W7B define.
+;;;   3. Direct Pure-Alien C-ABI exhaustive leaf tests + adversarial negative-length / UINT64_MAX checks
+;;;      covering all 22 ht_as_* and hstu_as_* entrypoints (zero SIGILL traps).
+;;;   4. Full host C11 integration harness exercising rt_hybrid_tbe.h + rt_hstu_ops.h under:
+;;;      - GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 -O2 -Wall -Wextra -Werror
+;;;      - Clang -fsanitize=undefined -fsanitize-trap=undefined -O1 -g -Wall -Wextra -Werror
+;;;      - Valgrind Memcheck (--leak-check=full, 0 errors, 0 definite/indirect leaks)
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import w2_leaf_audit :as wa)
+
+;; Resolves a repo-local tool under build/ or falls back to PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (sh/path-join "build" name)))
+    (if (sh/exec-p local) local (or (sh/which name) name))))
+
+;; Exact expected 13 ht_as_* exported symbol names.
+(def- want-ht-syms () -> (list str)
+  (list "ht_as_build_work" "ht_as_dirty_op" "ht_as_find_table" "ht_as_geom"
+        "ht_as_parse_cmd" "ht_as_parse_splits" "ht_as_plan_batch" "ht_as_prepare_batch"
+        "ht_as_reserve_victims" "ht_as_resolve_commit" "ht_as_slots_init"
+        "ht_as_stats_bytes" "ht_as_verify_qschedule"))
+
+;; Exact expected 9 hstu_as_* exported symbol names.
+(def- want-hstu-syms () -> (list str)
+  (list "hstu_as_build_fwd_tasks" "hstu_as_dense_bwd_plan" "hstu_as_dense_pair_off"
+        "hstu_as_dense_wave_step" "hstu_as_geom" "hstu_as_parse_scratch_budget"
+        "hstu_as_scan_offsets" "hstu_as_transpose_u32_tile32" "hstu_as_validate_meta"))
+
+;; Verifies every symbol in xs is present in ys (set containment).
+(def- all-in-list-p ((xs (list str)) (ys (list str))) -> bool
+  (cond ((null xs) t)
+        ((null (member (car xs) ys)) nil)
+        (t (all-in-list-p (cdr xs) ys))))
+
+;; Verifies got and want contain the exact same set of symbol names (no missing, no extra, no duplicates).
+(def- verify-exact-sym-set! ((label str) (got (list str)) (want (list str))) -> bool
+  (wa/chk! (cat label " symbol count got=" (str (length got)) " want=" (str (length want)))
+           (fx= (length got) (length want)))
+  (wa/chk! (cat label " unexpected exported symbol in " (str got)) (all-in-list-p got want))
+  (wa/chk! (cat label " missing expected exported symbol; got=" (str got)) (all-in-list-p want got)))
+
+;; Reads unsigned 32-bit little-endian integer from raw bytes at offset off.
+(def- u32-le ((raw str) (off i64)) -> i64
+  (fx+ (byte raw off)
+       (fx+ (fxshl (byte raw (fx+ off 1)) 8)
+            (fx+ (fxshl (byte raw (fx+ off 2)) 16)
+                 (fxshl (byte raw (fx+ off 3)) 24)))))
+
+;; Reads NUL-terminated C string from raw starting at off (bounded by end).
+(def- cstr-at ((raw str) (off i64) (end i64) (cur i64)) -> str
+  (if (or (fx>= cur end) (fx= (byte raw cur) 0))
+    (sub raw off cur)
+    (cstr-at raw off end (fx+ cur 1))))
+
+;; Audits all nsyms nlist_64 entries in Mach-O 64 LC_SYMTAB: 0 UND, all external symbols N_PEXT, returns exported names.
+(def- scan-macho-nlist! ((path str) (raw str) (symoff i64) (stroff i64) (strend i64)
+                         (i i64) (nsyms i64) (acc (list str))) -> (list str)
+  (if (fx>= i nsyms)
+    acc
+    (let* ((e (fx+ symoff (fx* i 16)))
+           (strx (u32-le raw e))
+           (nt (byte raw (fx+ e 4)))
+           (is-ext (not (fx= (fxand nt 1) 0)))
+           (is-pext (not (fx= (fxand nt 16) 0)))
+           (ty (fxand nt 14))
+           (soff (fx+ stroff strx))
+           (nm (if (and (fx>= soff stroff) (fx< soff strend)) (cstr-at raw soff strend soff) "")))
+      (wa/chk! (cat path " Mach-O UND symbol: " nm) (not (and is-ext (fx= ty 0))))
+      (if is-ext
+        (let ((clean (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm)))
+          (wa/chk! (cat path " Mach-O external symbol missing N_PEXT: " nm) is-pext)
+          (scan-macho-nlist! path raw symoff stroff strend (fx+ i 1) nsyms (cons clean acc)))
+        (scan-macho-nlist! path raw symoff stroff strend (fx+ i 1) nsyms acc)))))
+
+;; Checks all nsects 80-byte section_64 headers inside LC_SEGMENT_64 have nreloc == 0.
+(def- check-macho-seg-relocs! ((path str) (raw str) (soff i64) (i i64) (nsects i64)) -> bool
+  (if (fx>= i nsects)
+    t
+    (let* ((e (fx+ soff (fx* i 80)))
+           (_b (wa/chk! (cat path " section_64 bounds") (fx<= (fx+ e 80) (len raw))))
+           (nrel (u32-le raw (fx+ e 60))))
+      (wa/chk! (cat path " Mach-O64 section has non-zero nreloc=" (str nrel)) (fx= nrel 0))
+      (check-macho-seg-relocs! path raw soff (fx+ i 1) nsects))))
+
+;; Walks all Mach-O 64 load commands: checks LC_SEGMENT_64 (cmd=25) nreloc == 0 and LC_SYMTAB (cmd=2) exact symset.
+(def- walk-macho-cmds! ((path str) (raw str) (off i64) (rem i64) (want (list str)) (saw-sym bool)) -> bool
+  (if (fx<= rem 0)
+    (wa/chk! (cat path " missing LC_SYMTAB") saw-sym)
+    (let ((cmd (u32-le raw off)) (csz (u32-le raw (fx+ off 4))))
+      (wa/chk! (cat path " invalid Mach-O load command size") (and (fx>= csz 8) (fx<= (fx+ off csz) (len raw))))
+      (cond
+        ((fx= cmd 25)
+         (let ((nsects (u32-le raw (fx+ off 64))))
+           (check-macho-seg-relocs! path raw (fx+ off 72) 0 nsects)
+           (walk-macho-cmds! path raw (fx+ off csz) (fx- rem 1) want saw-sym)))
+        ((fx= cmd 2)
+         (let* ((symoff (u32-le raw (fx+ off 8)))
+                (nsyms (u32-le raw (fx+ off 12)))
+                (stroff (u32-le raw (fx+ off 16)))
+                (strsz (u32-le raw (fx+ off 20)))
+                (_b (wa/chk! (cat path " LC_SYMTAB bounds")
+                             (and (fx<= (fx+ symoff (fx* nsyms 16)) (len raw))
+                                  (fx<= (fx+ stroff strsz) (len raw)))))
+                (got (scan-macho-nlist! path raw symoff stroff (fx+ stroff strsz) 0 nsyms nil)))
+           (verify-exact-sym-set! (cat path " Mach-O64") got want)
+           (walk-macho-cmds! path raw (fx+ off csz) (fx- rem 1) want t)))
+        (t (walk-macho-cmds! path raw (fx+ off csz) (fx- rem 1) want saw-sym))))))
+
+;; Audits Mach-O 64 header, LC_SEGMENT_64 nreloc == 0, and LC_SYMTAB (0 UND, all external N_PEXT, exact names).
+(def- audit-macho64! ((path str) (want (list str))) -> bool (!fs-ro)
+  (let ((raw (read-file path)))
+    (wa/chk! (cat path " Mach-O 64 ARM64 header")
+             (and (fx>= (len raw) 32)
+                  (fx= (u32-le raw 0) 4277009103)
+                  (fx= (u32-le raw 4) 16777228)))
+    (walk-macho-cmds! path raw 32 (u32-le raw 16) want nil)))
+
+;; Returns mtime (integer seconds) of path via sys-stat, or 0 if absent.
+(def- path-mtime ((p str)) -> i64 (!fs-ro)
+  (let ((st (sys-stat p)))
+    (if (and (pairp st) (pairp (cdr st))) (nth 1 st) 0)))
+
+;; Returns true if binary artifact bin is older than any Wave 7B, W3-prelude, or leaf-builder source file.
+(def- artifact-stale-p ((bin str)) -> bool (!fs-ro)
+  (let ((mt (path-mtime bin))
+        (s1 (path-mtime "ext/ml/rt_hybrid_tbe.h"))
+        (s2 (path-mtime "ext/ml/rt_hstu_ops.h"))
+        (s3 (path-mtime "ext/ml/kernels/rt_hybrid_tbe_leaves.aln"))
+        (s4 (path-mtime "ext/ml/kernels/rt_hstu_ops_leaves.aln"))
+        (s5 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln"))
+        (s6 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln")))
+    (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0) (fx<= s6 0)
+        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4) (fx< mt s5) (fx< mt s6))))
+
+;; Collects all GLOBAL HIDDEN symbols from readelf -sW lines and fails closed on any non-HIDDEN GLOBAL.
+(def- collect-elf-globals! ((path str) (lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let ((toks (s/split-ws (s/trim (car lines)))))
+      (if (and (fx>= (length toks) 8) (equal (nth 4 toks) "GLOBAL") (not (equal (nth 6 toks) "UND")))
+        (let ((vis (nth 5 toks)) (sym (nth 7 toks)))
+          (wa/chk! (cat path " non-HIDDEN GLOBAL: " (car lines)) (equal vis "HIDDEN"))
+          (collect-elf-globals! path (cdr lines) (cons sym acc)))
+        (collect-elf-globals! path (cdr lines) acc)))))
+
+;; Builds one W7B leaf with the W3 common prelude for a given target & format and verifies ELF64/Mach-O64 census.
+;; Returns (out-o . audited-p) so callers report exact ELF64 vs Mach-O64 census coverage honestly.
+(def- build-and-audit-target! ((tmp str) (src str) (stem str) (want (list str))
+                               (tgt str) (fmt str)) -> (pair str bool) (!io !fs-ro !exec)
+  (let* ((ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (vf (find-tool "alien-ir-verify"))
+         (out-o (sh/path-join tmp (cat stem "_" tgt "_" fmt ".o")))
+         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
+                               "--src" src "--quoted-def" "auto" "--visibility" "hidden"
+                               "--target" tgt "--format" fmt
+                               "--out" out-o "--alien" al "--verifier" vf) "")))
+    (wa/chk! (cat "build " out-o ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (let ((audited (if (equal fmt "elf64")
+                     (let ((nm (sh/which "nm")) (re (sh/which "readelf")))
+                       (if (not (and (stringp nm) (stringp re)))
+                         (progn (print (cat "[SKIP] ELF64 symbol/reloc census on " out-o ": nm or readelf not found")) nil)
+                         (let* ((nu (sh/exec-cmd (list (str nm) "-u" out-o) ""))
+                                (_u (wa/chk! (cat out-o " has UND: " (at nu 1)) (and (fx= (at nu 0) 0) (fx= (len (s/trim (at nu 1))) 0))))
+                                (rr (sh/exec-cmd (list (str re) "-r" out-o) ""))
+                                (_r (wa/chk! (cat out-o " has relocs: " (at rr 1))
+                                             (and (fx= (at rr 0) 0) (s/contains (at rr 1) "no relocations"))))
+                                (sr (sh/exec-cmd (list (str re) "-sW" out-o) ""))
+                                (_s (wa/chk! (cat "readelf -sW " out-o) (fx= (at sr 0) 0)))
+                                (got (collect-elf-globals! out-o (s/split-lines (at sr 1)) nil)))
+                           (verify-exact-sym-set! (cat out-o " ELF64") got want)
+                           t)))
+                     (progn (audit-macho64! out-o want) t))))
+      (cons out-o audited))))
+
+;; Strips any @version suffix from an ELF symbol name (e.g. foo@@VER -> foo).
+(def- strip-sym-ver ((nm str)) -> str
+  (if (s/contains nm "@") (car (s/split-str nm "@")) nm))
+
+;; Parses readelf -sW into (symtab-matching-map . dynsym-map); is-so=t checks LOCAL (.so), nil checks GLOBAL HIDDEN (daemon).
+(def- collect-elf-rt-syms ((lines (list str)) (sec i64) (is-so bool) (loc-m (map str bool)) (dyn-m (map str bool)))
+    -> (pair (map str bool) (map str bool))
+  (if (null lines)
+    (cons loc-m dyn-m)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((s/contains ln "Symbol table '.dynsym'") (collect-elf-rt-syms (cdr lines) 1 is-so loc-m dyn-m))
+        ((s/contains ln "Symbol table '.symtab'") (collect-elf-rt-syms (cdr lines) 2 is-so loc-m dyn-m))
+        (t
+         (let* ((parts (if (fx> (len ln) 0) (s/split-ws ln) nil))
+                (defd (and (fx>= (length parts) 8) (not (equal (nth 6 parts) "UND"))))
+                (nm (if defd (strip-sym-ver (nth 7 parts)) ""))
+                (nd (if (and defd (fx= sec 1)) (put dyn-m nm t) dyn-m))
+                (bok (and defd (fx= sec 2)
+                          (if is-so (equal (nth 4 parts) "LOCAL")
+                            (and (equal (nth 4 parts) "GLOBAL") (equal (nth 5 parts) "HIDDEN")))))
+                (nl (if bok (put loc-m nm t) loc-m)))
+           (collect-elf-rt-syms (cdr lines) sec is-so nl nd)))))))
+
+;; Verifies every expected symbol is in loc-m and absent from dyn-m.
+(def- assert-present-no-leak! ((path str) (syms (list str)) (loc-m (map str bool)) (dyn-m (map str bool))) -> bool
+  (if (null syms)
+    t
+    (let ((k (car syms)))
+      (wa/chk! (cat path " missing expected .symtab binding for " k) (get-or loc-m k nil))
+      (wa/chk! (cat path " leaked dynsym " k) (not (get-or dyn-m k nil)))
+      (assert-present-no-leak! path (cdr syms) loc-m dyn-m))))
+
+;; Collects defined symbol names from Darwin nm output (stripping leading '_').
+(def- collect-mac-nm-syms ((lines (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null lines)
+    acc
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (collect-mac-nm-syms (cdr lines) acc)
+        (let ((nm (if (fx= (byte ln 0) 95) (sub ln 1 (len ln)) ln)))
+          (collect-mac-nm-syms (cdr lines) (put acc nm t)))))))
+
+;; Audits one built runtime artifact (alien-ml-rt or libalien_ml_rt.{so,dylib}) with tool preflights and exact bindings.
+(def- audit-one-artifact! ((path str) (is-so bool) (is-darwin bool) (all-syms (list str))) -> bool (!io !fs-ro !exec)
+  (wa/chk! (cat path " is older than Wave 7B/prelude sources (rebuild required)") (not (artifact-stale-p path)))
+  (let ((nm (sh/which "nm")) (re (sh/which "readelf")))
+    (cond
+      (is-darwin
+       (if (not (stringp nm))
+         (progn (print (cat "[SKIP] Runtime artifact symbol audit on " path ": nm not found")) t)
+         (let* ((rd (sh/exec-cmd (list (str nm) "-gU" "-j" path) ""))
+                (ra (sh/exec-cmd (list (str nm) "-U" "-j" path) "")))
+           (wa/chk! (cat "dynamic nm failed on " path ": " (at rd 2)) (fx= (at rd 0) 0))
+           (wa/chk! (cat "defined nm failed on " path ": " (at ra 2)) (fx= (at ra 0) 0))
+           (assert-present-no-leak! path all-syms
+             (collect-mac-nm-syms (s/split-lines (at ra 1)) (map))
+             (collect-mac-nm-syms (s/split-lines (at rd 1)) (map)))
+           (print (cat "[OK] Artifact freshness + 22/22 local presence + 0/22 leaked dynsyms verified on " path))
+           t)))
+      ((not (and (stringp nm) (stringp re)))
+       (progn (print (cat "[SKIP] Runtime artifact symbol audit on " path ": nm or readelf not found")) t))
+      (t
+       (let* ((rs (sh/exec-cmd (list (str re) "-sW" path) ""))
+              (_rc (wa/chk! (cat "readelf -sW failed on " path ": " (at rs 2)) (fx= (at rs 0) 0)))
+              (maps (collect-elf-rt-syms (s/split-lines (at rs 1)) 0 is-so (map) (map))))
+         (assert-present-no-leak! path all-syms (car maps) (cdr maps))
+         (print (cat "[OK] Fresh " path ": 22/22 " (if is-so "LOCAL" "GLOBAL HIDDEN")
+                     " in .symtab, 0/22 in .dynsym (version-stripped)"))
+         t)))))
+
+;; Verifies freshness, exact .symtab bindings, and 0/22 dynsym leaks on alien-ml-rt and libalien_ml_rt.{so,dylib}.
+;; Clean-checkout safe: reports [SKIP] if artifacts are not built yet; fails closed if present and stale/missing/leaking.
+(def- verify-artifacts-fresh-and-clean! ((is-darwin bool) (host-objs (list str))) -> bool (!io !fs-ro !exec)
+  (let ((all-syms (append (want-ht-syms) (want-hstu-syms)))
+        (rt-bin "ext/ml/build/alien-ml-rt")
+        (so (cond ((sh/file-p "ext/ml/build/libalien_ml_rt.so") "ext/ml/build/libalien_ml_rt.so")
+                  ((sh/file-p "ext/ml/build/libalien_ml_rt.dylib") "ext/ml/build/libalien_ml_rt.dylib")
+                  (t ""))))
+    (if (sh/file-p rt-bin)
+      (audit-one-artifact! rt-bin nil is-darwin all-syms)
+      (print "[SKIP] Daemon artifact audit: ext/ml/build/alien-ml-rt not built yet"))
+    (if (fx= (len so) 0)
+      (progn (print "[SKIP] Shared-library artifact audit: ext/ml/build/libalien_ml_rt.{so,dylib} not built yet") t)
+      (progn
+        (audit-one-artifact! so t is-darwin all-syms)
+        (if (stringp (sh/which "nm"))
+          (wa/audit-so-leaks! "W7B leaves" host-objs)
+          (print "[SKIP] w2_leaf_audit .so leak cross-check: nm not found"))
+        t))))
+
+;; Verifies fail-closed #error for both W7B headers and alien_ml_rt.c when -DALIEN_ML_HAVE_W7B_LEAVES is omitted.
+(def- check-fail-closed! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d-cmn (list "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                      "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"))
+         (_h1 (wa/audit-fail-closed-hdr! cc tmp "ext/ml/rt_hybrid_tbe.h" "ALIEN_ML_HAVE_W7B_LEAVES" d-cmn))
+         (c2 (sh/path-join tmp "neg_hstu_ops.c"))
+         (_w2 (write-file c2 "#include \"rt_common.h\"\n#include \"rt_cpu_bf16.h\"\n#include \"rt_hstu_ops.h\"\nint x;\n"))
+         (r2 (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-I." "-Iext/ml"
+                                "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                                "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" c2) ""))
+         (_k2 (wa/chk! (cat "rt_hstu_ops.h must fail closed without ALIEN_ML_HAVE_W7B_LEAVES: " (at r2 2))
+                       (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "#error")
+                            (s/contains (at r2 2) "ALIEN_ML_HAVE_W7B_LEAVES"))))
+         (c3 (sh/path-join tmp "neg_rt_no_w7b.c"))
+         (_w3 (write-file c3 "#include \"ext/ml/alien_ml_rt.c\"\n"))
+         (r3 (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-I." "-Iext/ml"
+                                "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+                                "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES"
+                                "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
+                                "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                                "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES"
+                                "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"
+                                "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
+                                "-DALIEN_ML_HAVE_W4B_LEAVES" "-DALIEN_ML_HAVE_W4C_LEAVES"
+                                "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
+                                "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
+                                "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"
+                                "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+                                "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
+                                "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+                                "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
+                                "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
+                                "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
+                                "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" c3) ""))
+         (_k3 (wa/chk! (cat "alien_ml_rt.c must fail closed without ALIEN_ML_HAVE_W7B_LEAVES: " (at r3 2))
+                       (and (not (fx= (at r3 0) 0)) (s/contains (at r3 2) "#error")
+                            (s/contains (at r3 2) "ALIEN_ML_HAVE_W7B_LEAVES")))))
+    (print "[OK] Fail-closed #error verified for rt_hybrid_tbe.h, rt_hstu_ops.h, and alien_ml_rt.c without W7B define")
+    t))
+
+;; Direct Pure-Alien C-ABI driver declarations and helpers for all 22 Wave 7B leaves.
+(def- driver-preamble () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c ht-parse \"ht_as_parse_cmd\" ((v c-ptr) (vl i64) (a c-ptr) (al i64) (na i64) (c c-ptr) (cl i64)) -> i64)"
+      "(extern-c ht-geom \"ht_as_geom\" ((op i64) (a i64) (b i64) (c i64)) -> i64)"
+      "(extern-c ht-find \"ht_as_find_table\" ((t c-ptr) (tl i64) (st i64) (io i64) (cnt i64) (w i64)) -> i64)"
+      "(extern-c ht-pbatch \"ht_as_plan_batch\" ((n i64) (bg i64) (cp i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c ht-stats \"ht_as_stats_bytes\" ((ic i64) (cp i64) (st i64) (bk i64) (sb i64) (wb i64) (ab i64) (ss i64) (hs i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c ht-sinit \"ht_as_slots_init\" ((sl c-ptr) (sll i64) (h c-ptr) (hl i64) (m c-ptr) (ml i64) (cp i64) (bk i64)) -> i64)"
+      "(extern-c ht-prep \"ht_as_prepare_batch\" ((ix c-ptr) (ixl i64) (os c-ptr) (osl i64) (sl c-ptr) (sll i64) (th c-ptr) (thl i64) (u c-ptr) (ul i64) (st c-ptr) (stl i64) (p c-ptr) (pl i64)) -> i64)"
+      "(extern-c ht-resv \"ht_as_reserve_victims\" ((sl c-ptr) (sll i64) (m c-ptr) (ml i64) (u c-ptr) (ul i64) (si c-ptr) (sil i64) (us i64)) -> i64)"
+      "(extern-c ht-comm \"ht_as_resolve_commit\" ((sl c-ptr) (sll i64) (th c-ptr) (thl i64) (m c-ptr) (ml i64) (u c-ptr) (ul i64) (us i64) (ms i64)) -> i64)"
+      "(extern-c ht-dirty \"ht_as_dirty_op\" ((op i64) (sl c-ptr) (sll i64) (m c-ptr) (ml i64) (ax c-ptr) (axl i64) (p0 i64) (p1 i64)) -> i64)"
+      "(extern-c ht-work \"ht_as_build_work\" ((bw i64) (ic i64) (of c-ptr) (ofl i64) (rf c-ptr) (rfl i64) (u c-ptr) (ul i64) (wk c-ptr) (wkl i64) (bg i64) (n i64) (us i64)) -> i64)"
+      "(extern-c ht-spl \"ht_as_parse_splits\" ((s c-ptr) (sl i64) (w i64) (rb i64) (tot i64) (co c-ptr) (cl i64) (oo c-ptr) (ol i64)) -> i64)"
+      "(extern-c ht-qsch \"ht_as_verify_qschedule\" ((a c-ptr) (al i64) (w i64)) -> i64)"
+      "(extern-c hs-val \"hstu_as_validate_meta\" ((r c-ptr) (rl i64) (p c-ptr) (pl i64)) -> i64)"
+      "(extern-c hs-scan \"hstu_as_scan_offsets\" ((ro c-ptr) (rol i64) (oo c-ptr) (ool i64) (r c-ptr) (rl i64) (p c-ptr) (pl i64)) -> i64)"
+      "(extern-c hs-tasks \"hstu_as_build_fwd_tasks\" ((of c-ptr) (ofl i64) (nb i64) (nh i64) (cs i64) (ub i64) (to c-ptr) (tl i64) (nt i64)) -> i64)"
+      "(extern-c hs-bud \"hstu_as_parse_scratch_budget\" ((e c-ptr) (el i64)) -> i64)"
+      "(extern-c hs-dplan \"hstu_as_dense_bwd_plan\" ((of c-ptr) (ofl i64) (nb i64) (nh i64) (bb i64) (hb i64) (cs i64) (bd i64) (lb c-ptr) (lbl i64) (so c-ptr) (sol i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c hs-poff \"hstu_as_dense_pair_off\" ((so c-ptr) (sol i64) (lb c-ptr) (lbl i64) (of c-ptr) (ofl i64) (nl i64) (nh i64) (cs i64) (p i64)) -> i64)"
+      "(extern-c hs-wave \"hstu_as_dense_wave_step\" ((so c-ptr) (sol i64) (lb c-ptr) (lbl i64) (of c-ptr) (ofl i64) (oo c-ptr) (ool i64) (wr c-ptr) (wrl i64)) -> i64)"
+      "(extern-c hs-geom \"hstu_as_geom\" ((op i64) (a i64) (b i64) (c i64) (d i64)) -> i64)"
+      "(extern-c hs-tr32 \"hstu_as_transpose_u32_tile32\" ((s c-ptr) (sl i64) (d c-ptr) (dl i64) (r i64) (c i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"W7B_CABI_FAIL: \" msg))))"
+      "(def- put-str-loop! ((p c-ptr) (off i64) (s str) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) off (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (put-str-loop! p off s (fx+ i 1) n))))"
+      "(def- put-str! ((p c-ptr) (off i64) (s str)) -> i64 !ffi"
+      "  (let ((n (len s))) (put-str-loop! p off s 0 n) n))"
+      "(def- pack-toks-loop! ((p c-ptr) (pos i64) (xs (list str))) -> i64 !ffi"
+      "  (if (null xs) pos"
+      "    (let ((n (put-str! p pos (car xs))))"
+      "      (ffi-write-u8 p (fx+ pos n) 0)"
+      "      (pack-toks-loop! p (fx+ (fx+ pos n) 1) (cdr xs)))))"
+      "(def- wr-i64s! ((p c-ptr) (off i64) (xs (list i64))) -> i64 !ffi"
+      "  (if (null xs) off (progn (ffi-write-i64 p off (car xs)) (wr-i64s! p (fx+ off 8) (cdr xs)))))")
+    "\n"))
+
+;; Direct C-ABI tests for Hybrid-TBE verb parsing, geometry, LRU/hash cache, CSR/dedup, linking, and QComms.
+(def- driver-ht-tests-src () -> str
+  (string-join
+    (list
+      "(def- test-ht-parse-and-geom! () -> bool (!io !ffi)"
+      "  (let ((vb (c-calloc 64 1)) (ab (c-calloc 512 1)) (cm (c-calloc 96 1)) (o6 (c-calloc 48 1)))"
+      "    (let ((vl (put-str! vb 0 \"MATMUL\"))) (chk! \"non-ht verb\" (fx= (ht-parse vb vl ab 0 0 cm 96) -1)))"
+      "    (let ((vl (put-str! vb 0 \"HYBRID_TBE_BOGUS\"))) (chk! \"unknown ht verb\" (and (fx= (ht-parse vb vl ab 0 0 cm 96) 1) (fx= (ffi-read-i64 cm 0) 10))))"
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_CREATE\"))"
+      "           (al (pack-toks-loop! ab 0 (list \"100\" \"64\" \"16\" \"bf16\" \"ram\" \"-\" \"-\"))))"
+      "      (chk! \"create valid\" (fx= (ht-parse vb vl ab al 7 cm 96) 0))"
+      "      (chk! \"create verb=7\" (fx= (ffi-read-i64 cm 0) 7))"
+      "      (chk! \"create row_bytes=128\" (fx= (ffi-read-i64 cm 48) 128))"
+      "      (chk! \"create stride=132\" (fx= (ffi-read-i64 cm 56) 132))"
+      "      (chk! \"create buckets=32\" (fx= (ffi-read-i64 cm 64) 32))"
+      "      (chk! \"create flags=3\" (fx= (ffi-read-i64 cm 88) 3)))"
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_CREATE\"))"
+      "           (al (pack-toks-loop! ab 0 (list \"100\" \"64\" \"16\" \"f16\" \"ram\" \"-\" \"-\"))))"
+      "      (chk! \"create bad dtype err=3\" (fx= (ht-parse vb vl ab al 7 cm 96) 3)))"
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_CREATE\"))"
+      "           (al (pack-toks-loop! ab 0 (list \"10\" \"64\" \"16\" \"f32\" \"ram\" \"-\" \"-\"))))"
+      "      (chk! \"create cap>rows err=4\" (fx= (ht-parse vb vl ab al 7 cm 96) 4)))"
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_FREE\"))"
+      "           (al (pack-toks-loop! ab 0 (list \"42\" \"discard\"))))"
+      "      (chk! \"free discard ok\" (and (fx= (ht-parse vb vl ab al 2 cm 96) 0) (fx= (ffi-read-i64 cm 88) 1))))"
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_FREE\"))"
+      "           (al (pack-toks-loop! ab 0 (list \"42\" \"bogus\"))))"
+      "      (chk! \"free stale-first arg_err=11\" (and (fx= (ht-parse vb vl ab al 2 cm 96) 0) (fx= (ffi-read-i64 cm 8) 0) (fx= (ffi-read-i64 cm 16) 11))))"
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_DENSE\"))"
+      "           (al (pack-toks-loop! ab 0 (list \"1\" \"2\" \"3\" \"8\" \"16\" \"32\" \"4\"))))"
+      "      (chk! \"dense valid\" (and (fx= (ht-parse vb vl ab al 7 cm 96) 0) (fx= (ffi-read-i64 cm 72) 4))))"
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_QCOMMS\"))"
+      "           (al (pack-toks-loop! ab 0 (list \"0\" \"5\" \"11\" \"12\" \"int8\" \"64\" \"0\" \"0\" \"p\" \"p\"))))"
+      "      (chk! \"qcomms int8\" (and (fx= (ht-parse vb vl ab al 10 cm 96) 0) (fx= (ffi-read-i64 cm 56) 9) (fx= (ffi-read-i64 cm 88) 68))))"
+      "    (chk! \"grow_cap fit\" (fx= (ht-geom 0 8192 4096 268435456) 0))"
+      "    (chk! \"grow_cap grow\" (fx= (ht-geom 0 0 5000 268435456) 8192))"
+      "    (chk! \"grow_cap limit\" (fx= (ht-geom 0 0 268435457 268435456) -1))"
+      "    (chk! \"cpu_workers\" (and (fx= (ht-geom 1 1048576 100 0) 4) (fx= (ht-geom 1 100 100 0) 1) (fx= (ht-geom 1 67108864 64 0) 16)))"
+      "    (chk! \"gather_threads\" (and (fx= (ht-geom 2 128 0 0) 32) (fx= (ht-geom 2 132 0 0) 64) (fx= (ht-geom 2 260 0 0) 128)))"
+      "    (chk! \"bwd_threads\" (and (fx= (ht-geom 3 1 0 0) 32) (fx= (ht-geom 3 65 0 0) 96) (fx= (ht-geom 3 256 0 0) 128)))"
+      "    (chk! \"offset_start\" (and (fx= (ht-geom 4 0 0 0) 0) (fx= (ht-geom 4 12 0 0) 16)))"
+      "    (chk! \"next_table_id\" (and (fx= (ht-geom 5 0 7 0) 9) (fx= (ht-geom 5 576460752303423488 0 0) 0)))"
+      "    (chk! \"dead ht_geom ops 6/7 removed\" (and (fx= (ht-geom 6 5 0 0) -1) (fx= (ht-geom 7 5 7 0) -1)))"
+      "    (chk! \"plan_batch\" (and (fx= (ht-pbatch 5 2 4 o6 48) 0) (fx= (ffi-read-i64 o6 0) 4) (fx= (ffi-read-i64 o6 40) 8)))"
+      "    (chk! \"stats_bytes\" (and (fx= (ht-stats 1 4 16 8 4096 100 40 32 4 o6 16) 0) (fx= (ffi-read-i64 o6 0) 4160) (fx= (ffi-read-i64 o6 8) 4396)))"
+      "    (c-free vb) (c-free ab) (c-free cm) (c-free o6)"
+      "    (print \"[OK] Direct C-ABI ht_as_parse_cmd / ht_as_geom / ht_as_plan_batch / ht_as_stats_bytes\") t))"
+      "(def- test-ht-cache-and-qcomms! () -> bool (!io !ffi)"
+      "  (let ((slots (c-calloc 4 32)) (th (c-calloc 8 4)) (meta (c-calloc 48 1))"
+      "        (ix (c-calloc 4 8)) (os (c-calloc 3 8)) (uniq (c-calloc 4 32))"
+      "        (st (c-calloc 32 4)) (p (c-calloc 11 8)) (cache (c-calloc 4 12))"
+      "        (stage (c-calloc 4 16)) (wk (c-calloc 32 4)) (sp (c-calloc 64 1))"
+      "        (cnts (c-calloc 16 8)) (offs (c-calloc 17 8)) (all (c-calloc 2 256)))"
+      "    (chk! \"slots_init\" (and (fx= (ht-sinit slots 128 th 32 meta 48 4 8) 0) (fx= (ffi-read-i32 meta 44) 3)))"
+      "    (wr-i64s! os 0 (list 0 2 4))"
+      "    (wr-i64s! ix 0 (list 10 20 10 30))"
+      "    (wr-i64s! p 0 (list 1 1 1 4 2 100 4 8 8 0 0))"
+      "    (chk! \"prepare_batch ok\" (fx= (ht-prep ix 32 os 24 slots 128 th 32 uniq 128 st 128 p 88) 0))"
+      "    (chk! \"prepare used=3 misses=3\" (and (fx= (ffi-read-i64 p 72) 3) (fx= (ffi-read-i64 p 80) 3)))"
+      "    (chk! \"reserve_victims 0 dirty\" (fx= (ht-resv slots 128 meta 48 uniq 128 stage 64 3) 0))"
+      "    (chk! \"resolve_commit misses=3\" (fx= (ht-comm slots 128 th 32 meta 48 uniq 128 3 3) 0))"
+      "    (chk! \"resolve_commit all-hits fast path\" (fx= (ht-comm slots 128 th 32 meta 48 uniq 128 3 0) 0))"
+      "    (chk! \"dirty mark unique\" (fx= (ht-dirty 3 slots 128 meta 48 uniq 128 3 0) 0))"
+      "    (chk! \"flush plan short buf -> -1\" (fx= (ht-dirty 0 slots 128 meta 48 p 0 12 0) -1))"
+      "    (chk! \"flush plan reserve=1 cpu\" (fx= (ht-dirty 0 slots 128 meta 48 p 88 12 0) 1))"
+      "    (chk! \"flush plan reserve=3 cuda\" (fx= (ht-dirty 0 slots 128 meta 48 p 88 12 1) 3))"
+      "    (let ((cr (ht-dirty 1 slots 128 meta 48 wk 128 0 3)))"
+      "      (chk! \"collect dirty cnt=3\" (fx= (fxand cr 4294967295) 3)))"
+      "    (chk! \"build_work bwd\" (fx= (ht-work 1 1 st 12 (fx+ st 12) 16 uniq 128 wk 128 2 4 3) 0))"
+      "    (chk! \"mark_clean_all\" (and (fx= (ht-dirty 2 slots 128 meta 48 p 88 0 0) 0) (fx= (ffi-read-i64 meta 24) 3)))"
+      "    (let ((sl (put-str! sp 0 \"2,3\")))"
+      "      (chk! \"parse_splits ok\" (and (fx= (ht-spl sp sl 2 8 40 cnts 128 offs 136) 1) (fx= (ffi-read-i64 offs 16) 40)))"
+      "      (chk! \"parse_splits bad total\" (fx= (ht-spl sp sl 2 8 32 cnts 128 offs 136) 0)))"
+      "    (ffi-write-i64 all 8 5) (ffi-write-i64 all 384 5)"
+      "    (chk! \"verify_qschedule ok\" (fx= (ht-qsch all 512 2) 1))"
+      "    (ffi-write-i64 all 384 6)"
+      "    (chk! \"verify_qschedule mismatch\" (fx= (ht-qsch all 512 2) 0))"
+      "    (c-free slots) (c-free th) (c-free meta) (c-free ix) (c-free os) (c-free uniq)"
+      "    (c-free st) (c-free p) (c-free cache) (c-free stage) (c-free wk) (c-free sp)"
+      "    (c-free cnts) (c-free offs) (c-free all)"
+      "    (print \"[OK] Direct C-ABI ht_as cache LRU/dedup/victims/resolve/dirty/link/splits/qschedule\") t))")
+    "\n"))
+
+;; Direct C-ABI tests for HSTU validation, offset scanning, LPT task sorting, dense wave splitting, and geometry.
+(def- driver-hstu-tests-src () -> str
+  (string-join
+    (list
+      "(def- test-hstu-leaves! () -> bool (!io !ffi)"
+      "  (let ((req (c-calloc 192 1)) (pl (c-calloc 176 1)) (raw (c-calloc 8 8)) (offs (c-calloc 8 8))"
+      "        (tasks (c-calloc 64 32)) (env (c-calloc 64 1)) (live (c-calloc 8 8)) (soff (c-calloc 9 8))"
+      "        (dp (c-calloc 24 1)) (ord (c-calloc 16 16)) (wreq (c-calloc 112 1))"
+      "        (tsrc (c-calloc 4096 1)) (tdst (c-calloc 4096 1)))"
+      "    ;; Valid dense fwd request: B=3, total_L=90, H=2, D=32, max_S=40, bias_H=-4 (Bb=B, Hb=H), scale=1.0"
+      "    (wr-i64s! req 0 (list 24 0 0 0 -1 4 0 5760 5760 5760 0 4 9600 3 90 2 32 40 -4 0 1 4607182418800017408 0 0))"
+      "    (chk! \"hstu validate dense ok\" (and (fx= (hs-val req 192 pl 176) 0) (fx= (ffi-read-i64 pl 8) 1) (fx= (ffi-read-i64 pl 24) 3) (fx= (ffi-read-i64 pl 32) 2)))"
+      "    ;; Scale > FLT_MAX (0x47EFFFFFE0000001 = 5183643170566569985) rejected with err=8"
+      "    (ffi-write-i64 req 168 5183643170566569985)"
+      "    (chk! \"hstu scale>FLT_MAX err=8\" (fx= (hs-val req 192 pl 176) 8))"
+      "    (ffi-write-i64 req 168 4607182418800017408)"
+      "    ;; Missing bias with bias_H < 0 -> err=1"
+      "    (ffi-write-i64 req 0 8)"
+      "    (chk! \"hstu dense missing bias err=1\" (fx= (hs-val req 192 pl 176) 1))"
+      "    (ffi-write-i64 req 0 24)"
+      "    (chk! \"hstu re-validate ok\" (fx= (hs-val req 192 pl 176) 0))"
+      "    ;; Scan ragged offsets [0, 10, 50, 90] (L_b = 10, 40, 40)"
+      "    (wr-i64s! raw 0 (list 0 10 50 90))"
+      "    (chk! \"hstu scan ok\" (fx= (hs-scan raw 32 offs 32 req 192 pl 176) 0))"
+      "    (chk! \"hstu n_live=3 n_fwd_tasks=10 fwd_par=1\""
+      "          (and (fx= (ffi-read-i64 pl 88) 3) (fx= (ffi-read-i64 pl 104) 10) (fx= (ffi-read-i64 pl 120) 1)))"
+      "    ;; Non-monotonic offsets -> err=23; L_b > max_S -> err=24"
+      "    (wr-i64s! raw 0 (list 0 30 20 90))"
+      "    (chk! \"hstu non-monotonic err=23\" (fx= (hs-scan raw 32 offs 32 req 192 pl 176) 23))"
+      "    (wr-i64s! raw 0 (list 0 50 50 90))"
+      "    (chk! \"hstu L_b>max_S err=24\" (fx= (hs-scan raw 32 offs 32 req 192 pl 176) 24))"
+      "    (wr-i64s! raw 0 (list 0 10 50 90))"
+      "    (chk! \"hstu rescan ok\" (fx= (hs-scan raw 32 offs 32 req 192 pl 176) 0))"
+      "    ;; Build & LPT-heapsort 10 causal forward tasks; highest work=40 (b=1,h=0,q0=32) comes first"
+      "    (chk! \"hstu build_fwd_tasks=10\" (fx= (hs-tasks offs 32 3 2 1 0 tasks 2048 10) 10))"
+      "    (chk! \"hstu LPT task[0] work=40 b=1 h=0 q0=32\""
+      "          (and (fx= (ffi-read-i64 tasks 24) 40) (fx= (ffi-read-i64 tasks 0) 1)"
+      "               (fx= (ffi-read-i64 tasks 8) 0) (fx= (ffi-read-i64 tasks 16) 32)))"
+      "    (chk! \"hstu LPT task[9] work=10 b=0 h=1 q0=0\""
+      "          (and (fx= (ffi-read-i64 tasks 312) 10) (fx= (ffi-read-i64 tasks 288) 0)"
+      "               (fx= (ffi-read-i64 tasks 296) 1) (fx= (ffi-read-i64 tasks 304) 0)))"
+      "    ;; Scratch budget parser"
+      "    (chk! \"budget empty -> 16Mi\" (fx= (hs-bud env 0) 16777216))"
+      "    (let ((el (put-str! env 0 \"  +4096abc\"))) (chk! \"budget +4096abc\" (fx= (hs-bud env el) 4096)))"
+      "    (let ((el (put-str! env 0 \"-5\"))) (chk! \"budget -5 -> default\" (fx= (hs-bud env el) 16777216)))"
+      "    (let ((el (put-str! env 0 \"99999999999999999999\"))) (chk! \"budget clamp 1<<30\" (fx= (hs-bud env el) 1073741824)))"
+      "    ;; Dense backward plan & multi-wave split (Bb=1, Hb=1 -> broadcast scratch, budget=900)"
+      "    (chk! \"dense_bwd_plan ok\" (fx= (hs-dplan offs 32 3 2 1 1 1 900 live 64 soff 72 dp 24) 0))"
+      "    (chk! \"dense_bwd_plan need=1 mw=900\" (and (fx= (ffi-read-i64 dp 0) 1) (fx= (ffi-read-i64 dp 8) 900)))"
+      "    ;; Wave 0: L_b=10 -> rl=55 (2 heads=110), L_b=40 -> rl=820 -> pairs 0,1,2 total 930 > 900 -> w1=2 (pairs 0,1)"
+      "    (wr-i64s! wreq 0 (list 0 6 3 2 1 1 900 16 1 40 0 0 0 0))"
+      "    (chk! \"dense_wave_step ok\" (fx= (hs-wave soff 72 live 64 offs 32 ord 256 wreq 112) 0))"
+      "    (chk! \"dense_wave w1=2 max_t=2 ord=1\" (and (fx= (ffi-read-i64 wreq 80) 2) (fx= (ffi-read-i64 wreq 88) 2) (fx= (ffi-read-i64 wreq 104) 1)))"
+      "    ;; Geometry & u32 transpose"
+      "    (chk! \"hstu geom dense_row_off\" (and (fx= (hs-geom 0 1 5 10 40) 15) (fx= (hs-geom 0 2 5 10 40) 50) (fx= (hs-geom 0 0 5 10 40) 200)))"
+      "    (chk! \"hstu geom qk_safe boundary\" (and (fx= (hs-geom 3 1593835520 1593835520 128 0) 0) (fx= (hs-geom 3 1543503872 1543503872 128 0) 1)))"
+      "    (chk! \"hstu geom bias_code\" (and (fx= (hs-geom 7 -1 0 0 0) 0) (fx= (hs-geom 7 -4 0 0 0) 3) (fx= (hs-geom 7 -5 0 0 0) -1)))"
+      "    (ffi-write-i32 tsrc 260 12345678)"
+      "    (chk! \"hstu transpose_u32\" (and (fx= (hs-tr32 tsrc 4096 tdst 4096 5 5) 0) (fx= (ffi-read-i32 tdst 136) 12345678) (fx= (ffi-read-i32 tdst 20) 0)))"
+      "    (c-free req) (c-free pl) (c-free raw) (c-free offs) (c-free tasks) (c-free env)"
+      "    (c-free live) (c-free soff) (c-free dp) (c-free ord) (c-free wreq) (c-free tsrc) (c-free tdst)"
+      "    (print \"[OK] Direct C-ABI hstu_as validate/scan/tasks/budget/dense-plan/wave/geom/transpose\") t))")
+    "\n"))
+
+;; Direct C-ABI single-fault adversarial & R2 regression tests for all 13 ht_as_* leaves.
+(def- driver-adv-ht-src () -> str
+  (string-join
+    (list
+      "(def- test-adv-ht! () -> bool (!io !ffi)"
+      "  (let ((vb (c-calloc 64 1)) (ab (c-calloc 256 1)) (cm (c-calloc 96 1))"
+      "        (slots (c-calloc 4 32)) (th (c-calloc 8 4)) (meta (c-calloc 48 1))"
+      "        (ix (c-calloc 4 8)) (os (c-calloc 3 8)) (uniq (c-calloc 4 32))"
+      "        (st (c-calloc 64 4)) (p (c-calloc 18 8)) (cache (c-calloc 4 12))"
+      "        (stage (c-calloc 4096 1)) (wk (c-calloc 32 4)) (sp (c-calloc 64 1))"
+      "        (cnts (c-calloc 16 8)) (offs (c-calloc 17 8)) (all (c-calloc 2 256))"
+      "        (im -9223372036854775808) (ixm 9223372036854775807) (um -1))"
+      "    ;; M1: 21-digit & 60-digit leading-zero decimal parses as 1; true u64 overflow rejects; QComms 21-digit split rejects."
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_STATS\"))"
+      "           (al21 (pack-toks-loop! ab 0 (list \"000000000000000000001\")))"
+      "           (r21 (ht-parse vb vl ab al21 1 cm 96))"
+      "           (v21 (ffi-read-i64 cm 24))"
+      "           (al60 (pack-toks-loop! ab 0 (list \"000000000000000000000000000000000000000000000000000000000001\")))"
+      "           (r60 (ht-parse vb vl ab al60 1 cm 96))"
+      "           (v60 (ffi-read-i64 cm 24))"
+      "           (alov (pack-toks-loop! ab 0 (list \"18446744073709551616\")))"
+      "           (rov (ht-parse vb vl ab alov 1 cm 96)))"
+      "      (chk! \"M1 21-digit leading-zero stats id=1\" (and (fx= r21 0) (fx= v21 1)))"
+      "      (chk! \"M1 60-digit leading-zero stats id=1\" (and (fx= r60 0) (fx= v60 1)))"
+      "      (chk! \"M1 u64 overflow 2^64 rejected\" (fx= rov 8)))"
+      "    (let ((sl (put-str! sp 0 \"000000000000000000002,3\")))"
+      "      (chk! \"M1 QComms split 21-digit token rejected\" (fx= (ht-spl sp sl 2 8 40 cnts 128 offs 136) 0)))"
+      "    ;; ht_tok_span: 6-token buffer with n_args=7 must fail with err=2 (no phantom trailing empty token)."
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_CREATE\"))"
+      "           (al6 (pack-toks-loop! ab 0 (list \"100\" \"64\" \"16\" \"f32\" \"ram\" \"-\"))))"
+      "      (chk! \"ht_tok_span 6-tok buf n_args=7 err=2\" (fx= (ht-parse vb vl ab al6 7 cm 96) 2)))"
+      "    ;; R4 L1 + R5 L1: packed tokens missing trailing NUL (STATS, BWD, QComms), missing opaque tail tokens, and args_len > 0x7fffffff."
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_STATS\")) (_w1 (put-str! ab 0 \"1\")))"
+      "      (chk! \"R4 L1 non-NUL-terminated 1-byte arg rejected\" (fx= (ht-parse vb vl ab 1 1 cm 96) 8))"
+      "      (chk! \"R5 L1 args_len > 0x7fffffff rejected\" (fx= (ht-parse vb vl ab 2147483648 1 cm 96) 8)))"
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_BWD_ADAGRAD\"))"
+      "           (al7 (pack-toks-loop! ab 0 (list \"1\" \"2\" \"3\" \"0\" \"4\" \"0.01\" \"1e-6\")))"
+      "           (al6 (pack-toks-loop! ab 0 (list \"1\" \"2\" \"3\" \"0\" \"4\" \"0.01\"))))"
+      "      (chk! \"R5 L1 BWD unterminated final token -> err=8\" (fx= (ht-parse vb vl ab (fx- al7 1) 7 cm 96) 8))"
+      "      (chk! \"R5 L1 BWD missing 7th token -> arg_err=10\" (and (fx= (ht-parse vb vl ab al6 7 cm 96) 0) (fx= (ffi-read-i64 cm 16) 10))))"
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_QCOMMS\"))"
+      "           (al10 (pack-toks-loop! ab 0 (list \"0\" \"5\" \"11\" \"12\" \"int8\" \"64\" \"0\" \"0\" \"p\" \"p\")))"
+      "           (al9 (pack-toks-loop! ab 0 (list \"0\" \"5\" \"11\" \"12\" \"int8\" \"64\" \"0\" \"0\" \"p\"))))"
+      "      (chk! \"R5 L1 QComms unterminated final token -> err=8\" (fx= (ht-parse vb vl ab (fx- al10 1) 10 cm 96) 8))"
+      "      (chk! \"R5 L1 QComms missing 10th token -> err=6\" (fx= (ht-parse vb vl ab al9 10 cm 96) 6)))"
+      "    ;; R5/R7 M1: overlapping unique_out & storage/bhash via true hardware pointers (no address side-channel) -> -4."
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (wr-i64s! ix 0 (list 8589934593 17179869187)) (wr-i64s! os 0 (list 8589934592 4))"
+      "    (wr-i64s! p 0 (list 1 0 0 4 2 100 4 8 8 0 0))"
+      "    (chk! \"R5 M1 i32 unique_out==bhash -> -4\" (fx= (ht-prep ix 16 os 12 slots 128 th 32 (fx+ st 28) 128 st 128 p 88) -4))"
+      "    (wr-i64s! ix 0 (list 1 2 3 4)) (wr-i64s! os 0 (list 0 2 4))"
+      "    (wr-i64s! p 0 (list 1 1 1 4 2 100 4 8 8 0 0))"
+      "    (chk! \"R5 M1 i64 unique_out==bhash -> -4\" (fx= (ht-prep ix 32 os 24 slots 128 th 32 (fx+ st 28) 128 st 128 p 88) -4))"
+      "    ;; R5 M2: 2-slot tail.prev==tail with 1 miss MUST fail closed on BOTH reserve_victims AND resolve_commit."
+      "    (ht-sinit slots 64 th 16 meta 48 2 4)"
+      "    (ffi-write-i32 meta 40 1) (ffi-write-i32 meta 44 0)"
+      "    (ffi-write-i32 slots 8 0) (ffi-write-i32 slots 12 -1)"
+      "    (ffi-write-i32 slots 40 -1) (ffi-write-i32 slots 44 -1)"
+      "    (ffi-write-i64 uniq 0 10) (ffi-write-i32 uniq 8 -1) (ffi-write-i32 uniq 16 1) (ffi-write-i64 uniq 24 0)"
+      "    (chk! \"R5 M2 2-slot tail.prev==tail 1 miss reserve -> -1\" (fx= (ht-resv slots 64 meta 48 uniq 32 stage 64 1) -1))"
+      "    (ffi-write-i32 uniq 8 0)"
+      "    (chk! \"R5 M2 2-slot tail.prev==tail 1 miss commit -> -1\" (fx= (ht-comm slots 64 th 16 meta 48 uniq 32 1 1) -1))"
+      "    (chk! \"R5 M2 2-slot commit preserved meta head/tail\" (and (fx= (ffi-read-i32 meta 40) 1) (fx= (ffi-read-i32 meta 44) 0)))"
+      "    (ffi-write-i64 uniq 32 20) (ffi-write-i32 uniq 40 1) (ffi-write-i32 uniq 48 0) (ffi-write-i64 uniq 56 0)"
+      "    (chk! \"R5 M2 2-slot tail.prev==tail used==cap commit -> -1\" (fx= (ht-comm slots 64 th 16 meta 48 uniq 64 2 0) -1))"
+      "    ;; R4 L2: ht_as_dirty_op(op=1) rejects out-of-range cursor p0 > cap (e.g. 2^32) and accepts p0 == cap."
+      "    (ht-sinit slots 64 th 16 meta 48 2 4)"
+      "    (chk! \"R4 L2 dirty op=1 p0=2^32 > cap=2 -> -1\" (fx= (ht-dirty 1 slots 64 meta 48 stage 4 4294967296 1) -1))"
+      "    (chk! \"R4 L2 dirty op=1 p0=cap=2 terminal cursor\" (fx= (ht-dirty 1 slots 64 meta 48 stage 4 2 1) (fxshl 2 32)))"
+      "    ;; M2: ht_as_reserve_victims [valid_hit=0, invalid_hit=4] returns -1 AND leaves slot 0 unpinned."
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-i64 uniq 0 10) (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 0)"
+      "    (ffi-write-i64 uniq 32 20) (ffi-write-i32 uniq 40 4) (ffi-write-i32 uniq 48 0)"
+      "    (chk! \"M2 reserve_victims invalid 2nd hit -> -1\" (fx= (ht-resv slots 128 meta 48 uniq 64 stage 64 2) -1))"
+      "    (chk! \"M2 reserve_victims zero partial pin leak\" (fx= (ffi-read-u8 slots 29) 0))"
+      "    ;; R3 M1: 2-slot unpinned self-loop (tail.prev == tail, 2 misses) MUST fail closed with -1 & 0 leaked pins."
+      "    (ht-sinit slots 64 th 16 meta 48 2 4)"
+      "    (ffi-write-i32 slots 40 1)"
+      "    (ffi-write-i64 uniq 0 10) (ffi-write-i32 uniq 8 -1) (ffi-write-i32 uniq 16 1)"
+      "    (ffi-write-i64 uniq 32 20) (ffi-write-i32 uniq 40 -1) (ffi-write-i32 uniq 48 1)"
+      "    (chk! \"R3 M1 unpinned self-loop 2 misses -> -1\" (fx= (ht-resv slots 64 meta 48 uniq 64 stage 64 2) -1))"
+      "    (chk! \"R3 M1 unpinned self-loop zero leaked pins\" (and (fx= (ffi-read-u8 slots 29) 0) (fx= (ffi-read-u8 slots 61) 0)))"
+      "    ;; R3 H1: partial dirty chunk (1 dirty dim=8 row, stride=36, rec=40, 4096 B stage) works with both fp[1]=1 and fp[0]=419430."
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-u8 slots 60 1)"
+      "    (chk! \"R3 H1 flush_plan 1 dirty dim=8\" (and (fx= (ht-dirty 0 slots 128 meta 48 p 88 36 1) 1) (fx= (ffi-read-i64 p 0) 419430) (fx= (ffi-read-i64 p 8) 1) (fx= (ffi-read-i64 p 16) 40)))"
+      "    (let ((r1 (ht-dirty 1 slots 128 meta 48 stage 4096 0 1))"
+      "          (r2 (ht-dirty 1 slots 128 meta 48 stage 4096 0 419430)))"
+      "      (chk! \"R3 H1 collect partial chunk p1=1\" (and (fx= (fxand r1 4294967295) 1) (fx= (ffi-read-i32 stage 0) 1)))"
+      "      (chk! \"R3 H1 collect partial chunk p1=chunk_max clamped\" (and (fx= (fxand r2 4294967295) 1) (fx= (ffi-read-i32 stage 0) 1))))"
+      "    ;; Single-fault negative-length & overflow tests (all other args valid)."
+      "    (let* ((vl (put-str! vb 0 \"HYBRID_TBE_STATS\")) (al (pack-toks-loop! ab 0 (list \"1\"))))"
+      "      (chk! \"neg ht_parse verb=-1\" (fx= (ht-parse vb -1 ab al 1 cm 96) -1))"
+      "      (chk! \"neg ht_parse verb=INT64_MIN\" (fx= (ht-parse vb im ab al 1 cm 96) -1))"
+      "      (chk! \"neg ht_parse args=-1\" (fx= (ht-parse vb vl ab -1 1 cm 96) 1))"
+      "      (chk! \"neg ht_parse cmd=-1\" (fx= (ht-parse vb vl ab al 1 cm -1) 1)))"
+      "    (chk! \"neg ht_find len=-1\" (fx= (ht-find slots -1 32 0 4 10) -1))"
+      "    (chk! \"ovf ht_find id_off=INT64_MAX\" (fx= (ht-find slots 128 32 ixm 1 0) -1))"
+      "    (chk! \"ovf ht_find count*stride\" (fx= (ht-find slots 128 32 0 ixm 0) -1))"
+      "    (chk! \"neg ht_pbatch out=-1\" (fx= (ht-pbatch 4 2 4 p -1) -1))"
+      "    (chk! \"neg ht_stats out=-1\" (fx= (ht-stats 0 4 12 8 64 100 40 32 4 p -1) -1))"
+      "    (chk! \"neg ht_sinit slots=-1\" (fx= (ht-sinit slots -1 th 32 meta 48 4 8) -1))"
+      "    (chk! \"neg ht_sinit hash=-1\" (fx= (ht-sinit slots 128 th -1 meta 48 4 8) -1))"
+      "    (chk! \"neg ht_sinit meta=-1\" (fx= (ht-sinit slots 128 th 32 meta -1 4 8) -1))"
+      "    (chk! \"ovf ht_sinit buckets=1<<62\" (fx= (ht-sinit slots 128 th 32 meta 48 4 4611686018427387904) -1))"
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (wr-i64s! os 0 (list 0 2 4)) (wr-i64s! ix 0 (list 1 2 1 3))"
+      "    (wr-i64s! p 0 (list 1 1 1 4 2 100 4 8 8 0 0))"
+      "    (chk! \"neg ht_prep ix=-1\" (fx= (ht-prep ix -1 os 24 slots 128 th 32 uniq 128 st 128 p 88) -4))"
+      "    (chk! \"neg ht_prep os=-1\" (fx= (ht-prep ix 32 os -1 slots 128 th 32 uniq 128 st 128 p 88) -4))"
+      "    (chk! \"neg ht_prep slots=-1\" (fx= (ht-prep ix 32 os 24 slots -1 th 32 uniq 128 st 128 p 88) -4))"
+      "    (chk! \"neg ht_prep thash=-1\" (fx= (ht-prep ix 32 os 24 slots 128 th -1 uniq 128 st 128 p 88) -4))"
+      "    (chk! \"neg ht_prep uniq=-1\" (fx= (ht-prep ix 32 os 24 slots 128 th 32 uniq -1 st 128 p 88) -4))"
+      "    (chk! \"neg ht_prep storage=-1\" (fx= (ht-prep ix 32 os 24 slots 128 th 32 uniq 128 st -1 p 88) -4))"
+      "    (chk! \"short ht_prep params=80 -> -4\" (fx= (ht-prep ix 32 os 24 slots 128 th 32 uniq 128 st 128 p 80) -4))"
+      "    (wr-i64s! p 0 (list 1 1 1 um 2 100 4 8 8 0 0))"
+      "    (chk! \"ovf ht_prep n=UINT64_MAX\" (fx= (ht-prep ix 32 os 24 slots 128 th 32 uniq 128 st 128 p 88) -4))"
+      "    (wr-i64s! p 0 (list 1 1 1 4 2 100 4 8 8 0 0))"
+      "    (chk! \"valid ht_prep seed\" (fx= (ht-prep ix 32 os 24 slots 128 th 32 uniq 128 st 128 p 88) 0))"
+      "    (chk! \"neg ht_resv slots=-1\" (fx= (ht-resv slots -1 meta 48 uniq 128 stage 64 3) -1))"
+      "    (chk! \"neg ht_resv uniq=-1\" (fx= (ht-resv slots 128 meta 48 uniq -1 stage 64 3) -1))"
+      "    (chk! \"neg ht_resv stage=-1\" (fx= (ht-resv slots 128 meta 48 uniq 128 stage -1 3) -1))"
+      "    (chk! \"valid ht_resv seed\" (fx= (ht-resv slots 128 meta 48 uniq 128 stage 64 3) 0))"
+      "    (chk! \"neg ht_comm slots=-1\" (fx= (ht-comm slots -1 th 32 meta 48 uniq 128 3 3) -1))"
+      "    (chk! \"neg ht_comm thash=-1\" (fx= (ht-comm slots 128 th -1 meta 48 uniq 128 3 3) -1))"
+      "    (chk! \"neg ht_comm meta=-1\" (fx= (ht-comm slots 128 th 32 meta -1 uniq 128 3 3) -1))"
+      "    (chk! \"neg ht_comm uniq=-1\" (fx= (ht-comm slots 128 th 32 meta 48 uniq -1 3 3) -1))"
+      "    (chk! \"neg ht_dirty slots=-1\" (fx= (ht-dirty 0 slots -1 meta 48 p 88 12 0) -1))"
+      "    (chk! \"neg ht_dirty aux=-1\" (fx= (ht-dirty 2 slots 128 meta 48 p -1 0 0) -1))"
+      "    (chk! \"ovf ht_dirty stride=INT64_MAX\" (fx= (ht-dirty 0 slots 128 meta 48 p 88 ixm 0) -1))"
+      "    (chk! \"neg ht_work off=-1\" (fx= (ht-work 0 0 st -1 (fx+ st 12) 16 uniq 128 wk 128 2 4 3) -1))"
+      "    (chk! \"neg ht_work refs=-1\" (fx= (ht-work 0 0 st 12 (fx+ st 12) -1 uniq 128 wk 128 2 4 3) -1))"
+      "    (chk! \"neg ht_work uniq=-1\" (fx= (ht-work 0 0 st 12 (fx+ st 12) 16 uniq -1 wk 128 2 4 3) -1))"
+      "    (chk! \"neg ht_work work=-1\" (fx= (ht-work 0 0 st 12 (fx+ st 12) 16 uniq 128 wk -1 2 4 3) -1))"
+      "    (chk! \"ovf ht_work bags=INT64_MAX\" (fx= (ht-work 0 0 st 12 (fx+ st 12) 16 uniq 128 wk 128 ixm 4 3) -1))"
+      "    (let ((sl (put-str! sp 0 \"2,3\")))"
+      "      (chk! \"neg ht_spl s=-1\" (fx= (ht-spl sp -1 2 8 40 cnts 128 offs 136) 0))"
+      "      (chk! \"neg ht_spl cnts=-1\" (fx= (ht-spl sp sl 2 8 40 cnts -1 offs 136) 0))"
+      "      (chk! \"neg ht_spl offs=-1\" (fx= (ht-spl sp sl 2 8 40 cnts 128 offs -1) 0)))"
+      "    (chk! \"neg ht_qsch len=-1\" (fx= (ht-qsch all -1 2) 0))"
+      "    (chk! \"ovf ht_geom grow_cap=UINT64_MAX\" (fx= (ht-geom 0 0 um 268435456) -1))"
+      "    (c-free vb) (c-free ab) (c-free cm) (c-free slots) (c-free th) (c-free meta)"
+      "    (c-free ix) (c-free os) (c-free uniq) (c-free st) (c-free p) (c-free cache)"
+      "    (c-free stage) (c-free wk) (c-free sp) (c-free cnts) (c-free offs) (c-free all)"
+      "    (print \"[OK] Direct C-ABI ht_as single-fault adversarial + M1/M2/tok_span regressions passed\") t))")
+    "\n"))
+
+;; Direct C-ABI single-fault adversarial & R2 regression tests for all 9 hstu_as_* leaves.
+(def- driver-adv-hstu-src () -> str
+  (string-join
+    (list
+      "(def- test-adv-hstu! () -> bool (!io !ffi)"
+      "  (let ((req (c-calloc 192 1)) (pl (c-calloc 176 1)) (raw (c-calloc 8 8)) (offs (c-calloc 8 8))"
+      "        (tasks (c-calloc 64 32)) (env (c-calloc 64 1)) (live (c-calloc 8 8)) (soff (c-calloc 9 8))"
+      "        (dp (c-calloc 24 1)) (ord (c-calloc 16 16)) (wreq (c-calloc 112 1))"
+      "        (tsrc (c-calloc 4096 1)) (tdst (c-calloc 4096 1))"
+      "        (im -9223372036854775808) (ixm 9223372036854775807))"
+      "    ;; H1 aligned overflow bounds: B=2^28 and n_tasks=2^28 are ACCEPTED (matching parent); true 2^58/2^60 overflows fail closed."
+      "    (wr-i64s! raw 0 (list 0 1))"
+      "    (wr-i64s! req 0 (list 8 0 0 0 -1 4 0 268435456 268435456 268435456 0 2 0 1 1 268435456 1 1 0 1 0 4607182418800017408 0 0))"
+      "    (chk! \"H1 validate n_tasks=2^28 ok\" (fx= (hs-val req 192 pl 176) 0))"
+      "    (chk! \"H1 scan n_tasks=2^28 plans par\" (and (fx= (hs-scan raw 16 offs 16 req 192 pl 176) 0) (fx= (ffi-read-i64 pl 104) 268435456) (fx= (ffi-read-i64 pl 120) 1)))"
+      "    (wr-i64s! req 0 (list 8 0 0 0 -1 4 0 288230376151711744 288230376151711744 288230376151711744 0 2 0 1 1 288230376151711744 1 1 0 1 0 4607182418800017408 0 0))"
+      "    (chk! \"H1 scan n_tasks=2^58 ovf disables fwd_par\" (and (fx= (hs-scan raw 16 offs 16 req 192 pl 176) 0) (fx= (ffi-read-i64 pl 104) 0) (fx= (ffi-read-i64 pl 120) 0)))"
+      "    (chk! \"H1 build_fwd_tasks 2^58 -> -1\" (fx= (hs-tasks offs 16 1 288230376151711744 0 1 tasks 2048 288230376151711744) -1))"
+      "    ;; B=2^28 accepted by validate_meta (parent parity); true onum*8 overflow (B=2^60) rejected with err=21 and 0 heap."
+      "    (wr-i64s! req 0 (list 8 0 0 0 -1 4 0 1 1 1 0 268435457 0 268435456 1 1 1 1 0 1 0 4607182418800017408 0 0))"
+      "    (chk! \"M1-Opus validate_meta B=2^28 ok\" (and (fx= (hs-val req 192 pl 176) 0) (fx= (ffi-read-i64 pl 80) 2147483656)))"
+      "    (wr-i64s! req 0 (list 8 0 0 0 -1 4 0 1 1 1 0 1152921504606846977 0 1152921504606846976 1 1 1 1 0 1 0 4607182418800017408 0 0))"
+      "    (chk! \"M1-Opus validate_meta B=2^60 err=21\" (and (fx= (hs-val req 192 pl 176) 21) (fx= (ffi-read-i64 pl 80) 0)))"
+      "    (chk! \"dead hs_geom op 4 removed\" (fx= (hs-geom 4 5 10 0 0) -1))"
+      "    ;; M3: hstu_as_dense_pair_off exact endpoint vs li>n_live & rem!=0; wave_step n_pairs!=n_live*n_heads."
+      "    (wr-i64s! offs 0 (list 0 4 10)) (wr-i64s! live 0 (list 0 1)) (wr-i64s! soff 0 (list 0 20 62))"
+      "    (chk! \"M3 pair_off exact endpoint p=n_live*H\" (fx= (hs-poff soff 24 live 16 offs 24 2 2 1 4) 62))"
+      "    (chk! \"M3 pair_off p=n_live*H+1 -> -1\" (fx= (hs-poff soff 24 live 16 offs 24 2 2 1 5) -1))"
+      "    (chk! \"M3 pair_off li>n_live -> -1\" (fx= (hs-poff soff 24 live 16 offs 24 2 2 1 6) -1))"
+      "    (wr-i64s! wreq 0 (list 0 3 1 1 1 1 64 8 1 10 0 0 0 0))"
+      "    (chk! \"M3 wave_step n_pairs!=n_live*H -> -1\" (fx= (hs-wave soff 24 live 16 offs 24 ord 256 wreq 112) -1))"
+      "    ;; Single-fault negative-length & overflow tests (all other args valid)."
+      "    (wr-i64s! req 0 (list 8 0 0 0 -1 4 0 10 10 10 0 3 0 2 10 1 1 6 0 1 0 4607182418800017408 0 0))"
+      "    (chk! \"neg hs_val req=-1\" (fx= (hs-val req -1 pl 176) 8))"
+      "    (chk! \"neg hs_val plan=-1\" (fx= (hs-val req 192 pl -1) 8))"
+      "    (wr-i64s! raw 0 (list 0 4 10))"
+      "    (chk! \"neg hs_scan raw=-1\" (fx= (hs-scan raw -1 offs 24 req 192 pl 176) 22))"
+      "    (chk! \"neg hs_scan out=-1\" (fx= (hs-scan raw 24 offs -1 req 192 pl 176) 22))"
+      "    (chk! \"neg hs_tasks offs=-1\" (fx= (hs-tasks offs -1 2 1 0 1 tasks 2048 2) -1))"
+      "    (chk! \"neg hs_tasks out=-1\" (fx= (hs-tasks offs 24 2 1 0 1 tasks -1 2) -1))"
+      "    (chk! \"ovf hs_tasks n_tasks=INT64_MAX\" (fx= (hs-tasks offs 24 2 1 0 1 tasks 2048 ixm) -1))"
+      "    (chk! \"neg hs_bud env=-1\" (fx= (hs-bud env -1) 16777216))"
+      "    (chk! \"neg hs_bud env=INT64_MIN\" (fx= (hs-bud env im) 16777216))"
+      "    (chk! \"neg hs_dplan offs=-1\" (fx= (hs-dplan offs -1 2 2 1 1 1 64 live 16 soff 24 dp 24) -1))"
+      "    (chk! \"neg hs_dplan live=-1\" (fx= (hs-dplan offs 24 2 2 1 1 1 64 live -1 soff 24 dp 24) -1))"
+      "    (chk! \"neg hs_dplan soff=-1\" (fx= (hs-dplan offs 24 2 2 1 1 1 64 live 16 soff -1 dp 24) -1))"
+      "    (chk! \"neg hs_dplan out=-1\" (fx= (hs-dplan offs 24 2 2 1 1 1 64 live 16 soff 24 dp -1) -1))"
+      "    (chk! \"neg hs_poff soff=-1\" (fx= (hs-poff soff -1 live 16 offs 24 2 2 1 0) -1))"
+      "    (chk! \"neg hs_poff live=-1\" (fx= (hs-poff soff 24 live -1 offs 24 2 2 1 0) -1))"
+      "    (chk! \"neg hs_poff offs=-1\" (fx= (hs-poff soff 24 live 16 offs -1 2 2 1 0) -1))"
+      "    (ffi-write-i64 live 0 -1)"
+      "    (chk! \"hostile hs_poff bi=-1\" (fx= (hs-poff soff 24 live 16 offs 24 2 2 1 0) -1))"
+      "    (wr-i64s! wreq 0 (list 0 4 2 2 1 0 64 16 1 10 0 0 0 0))"
+      "    (chk! \"hostile hs_wave bi=-1\" (fx= (hs-wave soff 24 live 16 offs 24 ord 256 wreq 112) -1))"
+      "    (ffi-write-i64 live 0 0)"
+      "    (chk! \"neg hs_wave soff=-1\" (fx= (hs-wave soff -1 live 16 offs 24 ord 256 wreq 112) -1))"
+      "    (chk! \"neg hs_wave live=-1\" (fx= (hs-wave soff 24 live -1 offs 24 ord 256 wreq 112) -1))"
+      "    (chk! \"neg hs_wave offs=-1\" (fx= (hs-wave soff 24 live 16 offs -1 ord 256 wreq 112) -1))"
+      "    (chk! \"neg hs_wave ord=-1\" (fx= (hs-wave soff 24 live 16 offs 24 ord -1 wreq 112) -1))"
+      "    (chk! \"neg hs_wave wreq=-1\" (fx= (hs-wave soff 24 live 16 offs 24 ord 256 wreq -1) -1))"
+      "    (chk! \"neg hs_tr32 src=-1\" (fx= (hs-tr32 tsrc -1 tdst 4096 1 1) -1))"
+      "    (chk! \"neg hs_tr32 dst=-1\" (fx= (hs-tr32 tsrc 4096 tdst -1 1 1) -1))"
+      "    (chk! \"ovf hs_geom scratch_bytes=INT64_MAX*2\" (fx= (hs-geom 6 ixm 2 0 0) -1))"
+      "    (c-free req) (c-free pl) (c-free raw) (c-free offs) (c-free tasks) (c-free env)"
+      "    (c-free live) (c-free soff) (c-free dp) (c-free ord) (c-free wreq) (c-free tsrc) (c-free tdst)"
+      "    (print \"[OK] Direct C-ABI hstu_as single-fault adversarial + H1/M3 regressions passed\") t))")
+    "\n"))
+
+;; Direct C-ABI R6/R7 regressions (true ptr-addr overlap, 1-bucket atomic, pinned<=1, sparse O(used), induced cycle).
+(def- driver-r6-r7-ht-src () -> str
+  (string-join
+    (list
+      "(def- test-r6-ht! () -> bool (!io !ffi)"
+      "  (let ((slots (c-calloc 4 32)) (th (c-calloc 8 4)) (meta (c-calloc 48 1))"
+      "        (ix (c-calloc 4 8)) (os (c-calloc 3 8)) (uniq (c-calloc 4 32))"
+      "        (st (c-calloc 64 4)) (p (c-calloc 11 8)))"
+      "    ;; R6/R7 M1: 4-byte shifted overlap (unique_out = storage + 4) & params overlap on REAL pointers (u64[11], no side-channel)."
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-i64 st 0 368934881474191032) (ffi-write-i64 st 8 368934881474191032)"
+      "    (ffi-write-i64 st 16 368934881474191032) (ffi-write-i64 st 24 368934881474191032)"
+      "    (wr-i64s! ix 0 (list 8589934593 17179869187)) (wr-i64s! os 0 (list 8589934592 4))"
+      "    (wr-i64s! p 0 (list 1 0 0 4 2 100 4 8 8 0 0))"
+      "    (chk! \"R7 M1 i32 unique_out==storage+4 -> -4\" (fx= (ht-prep ix 16 os 12 slots 128 th 32 (fx+ st 4) 128 st 128 p 88) -4))"
+      "    (chk! \"R7 M1 i32 exact alias -> -4\" (fx= (ht-prep ix 16 os 12 slots 128 th 32 st 128 st 128 p 88) -4))"
+      "    (chk! \"R7 M1 exact alias scratch untouched\" (and (fx= (ffi-read-i64 st 0) 368934881474191032) (fx= (ffi-read-i64 st 8) 368934881474191032) (fx= (ffi-read-i64 st 16) 368934881474191032) (fx= (ffi-read-i64 st 24) 368934881474191032)))"
+      "    (wr-i64s! ix 0 (list 1 2 3 4)) (wr-i64s! os 0 (list 0 2 4))"
+      "    (wr-i64s! p 0 (list 1 1 1 4 2 100 4 8 8 0 0))"
+      "    (chk! \"R7 M1 i64 unique_out==storage+4 -> -4\" (fx= (ht-prep ix 32 os 24 slots 128 th 32 (fx+ st 4) 128 st 128 p 88) -4))"
+      "    (wr-i64s! st 8 (list 1 1 1 4 2 100 4 8 8 0 0))"
+      "    (chk! \"R7 M1 params==storage+8 -> -4\" (fx= (ht-prep ix 32 os 24 slots 128 th 32 uniq 128 st 128 (fx+ st 8) 88) -4))"
+      "    (wr-i64s! p 0 (list 0 0 1 4 0 100 4 8 8 0 0))"
+      "    (chk! \"R7 M1 prefetch has_os=0 os=NULL ok\" (fx= (ht-prep ix 32 0 0 slots 128 th 32 uniq 128 st 128 p 88) 0))"
+      "    ;; R6 M2 Case 1: 1-miss commit on corrupt LRU (tail.prev==tail) fails with -1 AND leaves row/hash/meta untouched."
+      "    (ht-sinit slots 64 th 16 meta 48 2 4)"
+      "    (ffi-write-i32 meta 40 1) (ffi-write-i32 meta 44 0)"
+      "    (ffi-write-i32 slots 8 0) (ffi-write-i32 slots 12 -1) (ffi-write-i32 slots 40 -1) (ffi-write-i32 slots 44 -1)"
+      "    (ffi-write-i64 uniq 0 10) (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 1) (ffi-write-i64 uniq 24 12345)"
+      "    (chk! \"R6 M2.1 1-miss corrupt LRU -> -1\" (fx= (ht-comm slots 64 th 16 meta 48 uniq 32 1 1) -1))"
+      "    (chk! \"R6 M2.1 slot0.key & thash untouched\" (and (fx= (ffi-read-i64 slots 0) -1) (fx= (ffi-read-i32 th 0) -1) (fx= (ffi-read-i32 th 4) -1) (fx= (ffi-read-i32 th 8) -1) (fx= (ffi-read-i32 th 12) -1)))"
+      "    (chk! \"R6 M2.1 meta untouched\" (and (fx= (ffi-read-i64 meta 0) 0) (fx= (ffi-read-i64 meta 8) 0) (fx= (ffi-read-i64 meta 16) 0) (fx= (ffi-read-i32 meta 40) 1) (fx= (ffi-read-i32 meta 44) 0)))"
+      "    ;; R6 M2 Case 2: partial commit touching disconnected cycle (0<->1 head..tail, 2<->3 disconnected) -> -1, untouched."
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-i32 meta 40 0) (ffi-write-i32 meta 44 1)"
+      "    (ffi-write-i32 slots 8 -1) (ffi-write-i32 slots 12 1) (ffi-write-i32 slots 40 0) (ffi-write-i32 slots 44 -1)"
+      "    (ffi-write-i32 slots 72 3) (ffi-write-i32 slots 76 3) (ffi-write-i32 slots 104 2) (ffi-write-i32 slots 108 2)"
+      "    (ffi-write-i64 uniq 0 99) (ffi-write-i32 uniq 8 2) (ffi-write-i32 uniq 16 0) (ffi-write-i64 uniq 24 0)"
+      "    (chk! \"R6 M2.2 disconnected cycle commit -> -1\" (fx= (ht-comm slots 128 th 32 meta 48 uniq 32 1 0) -1))"
+      "    (chk! \"R6 M2.2 meta & cycle links untouched\" (and (fx= (ffi-read-i32 meta 40) 0) (fx= (ffi-read-i32 meta 44) 1) (fx= (ffi-read-i32 slots 72) 3) (fx= (ffi-read-i32 slots 76) 3)))"
+      "    ;; R6 M2 Case 3: pre-pinned full-cache commit with duplicate slots -> -1, pinned preserved, LRU untouched."
+      "    (ht-sinit slots 64 th 16 meta 48 2 4)"
+      "    (ffi-write-u8 slots 29 1)"
+      "    (ffi-write-i64 uniq 0 10) (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 0) (ffi-write-i64 uniq 24 0)"
+      "    (ffi-write-i64 uniq 32 20) (ffi-write-i32 uniq 40 0) (ffi-write-i32 uniq 48 0) (ffi-write-i64 uniq 56 0)"
+      "    (chk! \"R6 M2.3 pre-pinned dup commit -> -1\" (fx= (ht-comm slots 64 th 16 meta 48 uniq 64 2 0) -1))"
+      "    (chk! \"R6 M2.3 pre-pinned preserved & LRU intact\" (and (fx= (ffi-read-u8 slots 29) 1) (fx= (ffi-read-i32 slots 8) -1) (fx= (ffi-read-i32 slots 12) 1)))"
+      "    (ffi-write-i32 uniq 40 1)"
+      "    (chk! \"R6 M2.3 valid pre-pinned full commit ok\" (and (fx= (ht-comm slots 64 th 16 meta 48 uniq 64 2 0) 0) (fx= (ffi-read-u8 slots 29) 1) (fx= (ffi-read-i32 meta 40) 1) (fx= (ffi-read-i32 meta 44) 0)))"
+      "    (c-free slots) (c-free th) (c-free meta) (c-free ix) (c-free os) (c-free uniq) (c-free st) (c-free p)"
+      "    (print \"[OK] Direct C-ABI R6/R7 M1 (true ptr-addr overlap) + M2 (atomic LRU/cycle/dup) passed\") t))"
+      "(def- test-r7-ht! () -> bool (!io !ffi)"
+      "  (let ((slots (c-calloc 128 32)) (th (c-calloc 256 4)) (meta (c-calloc 48 1))"
+      "        (uniq (c-calloc 4 32)) (stage (c-calloc 4 4)) (ix (c-calloc 4 8)) (st (c-calloc 32 4)) (p (c-calloc 11 8)))"
+      "    ;; R7 M2-Sol / L1-Neon: buckets=1 rejected in slots_init, prepare_batch, AND 1-bucket/1-miss resolve_commit with 0 mutations."
+      "    (chk! \"R7 L1 slots_init buckets=1 -> -1\" (fx= (ht-sinit slots 32 th 4 meta 48 1 1) -1))"
+      "    (ht-sinit slots 32 th 8 meta 48 1 2)"
+      "    (wr-i64s! ix 0 (list 1 2 3 4)) (wr-i64s! p 0 (list 0 0 1 1 0 100 1 1 2 0 0))"
+      "    (chk! \"R7 L1 prep tb=1 -> -4\" (fx= (ht-prep ix 8 0 0 slots 32 th 4 uniq 32 st 32 p 88) -4))"
+      "    (wr-i64s! p 0 (list 0 0 1 1 0 100 1 2 1 0 0))"
+      "    (chk! \"R7 L1 prep bb=1 -> -4\" (fx= (ht-prep ix 8 0 0 slots 32 th 8 uniq 32 st 32 p 88) -4))"
+      "    (ffi-write-i32 meta 36 1) (ffi-write-u8 slots 28 1) (ffi-write-u8 slots 29 0)"
+      "    (ffi-write-i64 uniq 0 77) (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 1) (ffi-write-i64 uniq 24 12345)"
+      "    (chk! \"R7 M2 1-bucket/1-miss commit -> -1\" (fx= (ht-comm slots 32 th 4 meta 48 uniq 32 1 1) -1))"
+      "    (chk! \"R7 M2 1-bucket dirty/pinned/key untouched\" (and (fx= (ffi-read-u8 slots 28) 1) (fx= (ffi-read-u8 slots 29) 0) (fx= (ffi-read-i64 slots 0) -1)))"
+      "    ;; R7 M3-Sol: strict pinned in {0,1} rejects 0x02 & 0x7f with 0 mutations (dense, sparse, and reserve_victims)."
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-u8 slots 29 2) (ffi-write-u8 slots 28 1)"
+      "    (ffi-write-i64 uniq 0 10) (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 0) (ffi-write-i64 uniq 24 0)"
+      "    (chk! \"R7 M3 dense commit pinned=0x02 -> -1\" (fx= (ht-comm slots 128 th 32 meta 48 uniq 32 1 0) -1))"
+      "    (chk! \"R7 M3 dense reserve pinned=0x02 -> -1\" (fx= (ht-resv slots 128 meta 48 uniq 32 stage 16 1) -1))"
+      "    (chk! \"R7 M3 dense pinned=0x02 untouched\" (and (fx= (ffi-read-u8 slots 29) 2) (fx= (ffi-read-u8 slots 28) 1)))"
+      "    (ffi-write-u8 slots 29 127)"
+      "    (chk! \"R7 M3 dense commit pinned=0x7f -> -1\" (fx= (ht-comm slots 128 th 32 meta 48 uniq 32 1 0) -1))"
+      "    (chk! \"R7 M3 dense reserve pinned=0x7f -> -1\" (fx= (ht-resv slots 128 meta 48 uniq 32 stage 16 1) -1))"
+      "    (chk! \"R7 M3 dense pinned=0x7f untouched\" (fx= (ffi-read-u8 slots 29) 127))"
+      "    ;; R7 H2-Sol / H1-Opus: sparse cap=128 (cap>64, used*4<cap) valid + pinned=0x7f + corrupt tail + induced 3-cycle."
+      "    (ht-sinit slots 4096 th 1024 meta 48 128 256)"
+      "    (ffi-write-i64 uniq 0 55) (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 0) (ffi-write-i64 uniq 24 0)"
+      "    (chk! \"R7 H2 sparse 1-hit at head ok\" (and (fx= (ht-comm slots 4096 th 1024 meta 48 uniq 32 1 0) 0) (fx= (ffi-read-i32 meta 40) 0)))"
+      "    (ffi-write-i32 uniq 8 50)"
+      "    (chk! \"R7 H2 sparse 1-hit move-to-head ok\" (and (fx= (ht-comm slots 4096 th 1024 meta 48 uniq 32 1 0) 0) (fx= (ffi-read-i32 meta 40) 50)))"
+      "    (ffi-write-u8 slots (fx+ (fx* 50 32) 29) 127)"
+      "    (chk! \"R7 M3 sparse commit pinned=0x7f -> -1\" (fx= (ht-comm slots 4096 th 1024 meta 48 uniq 32 1 0) -1))"
+      "    (chk! \"R7 M3 sparse pinned=0x7f untouched\" (fx= (ffi-read-u8 slots (fx+ (fx* 50 32) 29)) 127))"
+      "    (ht-sinit slots 4096 th 1024 meta 48 128 256)"
+      "    (ffi-write-i32 slots (fx+ (fx* 127 32) 8) 127)"
+      "    (ffi-write-i32 uniq 8 5)"
+      "    (chk! \"R7 H2 sparse tail.prev==tail -> -1\" (fx= (ht-comm slots 4096 th 1024 meta 48 uniq 32 1 0) -1))"
+      "    (ht-sinit slots 4096 th 1024 meta 48 128 256)"
+      "    ;; R8 M3-Neon/M1-Opus/M1-Sol: short head chain (0->1->2 & 0<->1) fully covered by unique on cap=65/128 -> -1, 0 bytes mutated."
+      "    (ffi-write-i32 meta 40 0) (ffi-write-i32 meta 44 2)"
+      "    (ffi-write-i32 slots 8 -1) (ffi-write-i32 slots 12 1)"
+      "    (ffi-write-i32 slots 40 0) (ffi-write-i32 slots 44 2)"
+      "    (ffi-write-i32 slots 72 1) (ffi-write-i32 slots 76 -1)"
+      "    (ffi-write-i64 uniq 0 11) (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 1) (ffi-write-i64 uniq 24 0)"
+      "    (ffi-write-i64 uniq 32 22) (ffi-write-i32 uniq 40 1) (ffi-write-i32 uniq 48 1) (ffi-write-i64 uniq 56 0)"
+      "    (ffi-write-i64 uniq 64 33) (ffi-write-i32 uniq 72 2) (ffi-write-i32 uniq 80 1) (ffi-write-i64 uniq 88 0)"
+      "    (chk! \"R8 M1 short 0->1->2 chain covered -> -1\" (fx= (ht-comm slots 4096 th 1024 meta 48 uniq 96 3 3) -1))"
+      "    (chk! \"R8 M1 short chain 0 mutations in slots/thash/meta\" (and (fx= (ffi-read-i64 slots 0) -1) (fx= (ffi-read-u8 slots 29) 0) (fx= (ffi-read-u8 slots 61) 0) (fx= (ffi-read-u8 slots 93) 0) (fx= (ffi-read-i32 th 0) -1) (fx= (ffi-read-i64 meta 8) 0)))"
+      "    ;; R8 M3-Neon: untouched neighbor pinned==0x80 rejected deterministically with 0 mutations."
+      "    (ht-sinit slots 4096 th 1024 meta 48 128 256)"
+      "    (ffi-write-u8 slots (fx+ (fx* 4 32) 29) 128)"
+      "    (ffi-write-i64 uniq 0 55) (ffi-write-i32 uniq 8 5) (ffi-write-i32 uniq 16 0) (ffi-write-i64 uniq 24 0)"
+      "    (chk! \"R8 M3 untouched neighbor pinned=0x80 -> -1\" (fx= (ht-comm slots 4096 th 1024 meta 48 uniq 32 1 0) -1))"
+      "    (chk! \"R8 M3 untouched neighbor 0x80 preserved\" (and (fx= (ffi-read-u8 slots (fx+ (fx* 4 32) 29)) 128) (fx= (ffi-read-i32 meta 40) 0)))"
+      "    (c-free slots) (c-free th) (c-free meta) (c-free uniq) (c-free stage) (c-free ix) (c-free st) (c-free p)"
+      "    (print \"[OK] Direct C-ABI R7/R8 M2/L1/M3/H2 (1-bucket, pinned<=1, sparse short-chain & neighbor 0x80) passed\") t))"
+      "(def- fill-str! ((ix c-ptr) (k i64)) -> i64 !ffi"
+      "  (if (fx>= k 1024) 0 (progn (ffi-write-i32 ix (fx* k 4) (fx* k 832040)) (fill-str! ix (fx+ k 1)))))"
+      "(def- test-r8-ht! () -> bool (!io !ffi)"
+      "  (let ((slots (c-calloc 1024 32)) (th (c-calloc 2048 4)) (meta (c-calloc 48 1))"
+      "        (uniq (c-calloc 1024 32)) (stage (c-calloc 4 4)) (ix (c-calloc 1024 4))"
+      "        (st (c-calloc 4096 4)) (p (c-calloc 11 8)))"
+      "    ;; R8 M1-Neon/M2-Sol: ht_as_reserve_victims rejects tail.pinned==0x80 (hits=0 AND hits=1), restoring every byte."
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-u8 slots (fx+ (fx* 3 32) 29) 128)"
+      "    (ffi-write-i64 uniq 0 10) (ffi-write-i32 uniq 8 -1) (ffi-write-i32 uniq 16 1)"
+      "    (chk! \"R8 M1 reserve hits=0 tail.pinned=0x80 -> -1\" (fx= (ht-resv slots 128 meta 48 uniq 32 stage 16 1) -1))"
+      "    (chk! \"R8 M1 reserve hits=0 tail.pinned=0x80 preserved\" (fx= (ffi-read-u8 slots (fx+ (fx* 3 32) 29)) 128))"
+      "    (ffi-write-i64 uniq 0 10) (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 0)"
+      "    (ffi-write-i64 uniq 32 20) (ffi-write-i32 uniq 40 -1) (ffi-write-i32 uniq 48 1)"
+      "    (chk! \"R8 M1 reserve hits=1 tail.pinned=0x80 -> -1\" (fx= (ht-resv slots 128 meta 48 uniq 64 stage 16 2) -1))"
+      "    (chk! \"R8 M1 reserve hits=1 tail=0x80 & hit=0 preserved\" (and (fx= (ffi-read-u8 slots (fx+ (fx* 3 32) 29)) 128) (fx= (ffi-read-u8 slots 29) 0)))"
+      "    ;; R8 M2-Neon: ht_pin_hits unwind MUST NOT clobber miss slot's pinned byte on error."
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-u8 slots (fx+ (fx* 2 32) 29) 128)"
+      "    (ffi-write-i64 uniq 0 10) (ffi-write-i32 uniq 8 2) (ffi-write-i32 uniq 16 1)"
+      "    (ffi-write-i64 uniq 32 20) (ffi-write-i32 uniq 40 4) (ffi-write-i32 uniq 48 0)"
+      "    (chk! \"R8 M2 pin_hits invalid 2nd hit -> -1\" (fx= (ht-resv slots 128 meta 48 uniq 64 stage 16 2) -1))"
+      "    (chk! \"R8 M2 pin_hits preserved miss slot pinned=0x80\" (fx= (ffi-read-u8 slots (fx+ (fx* 2 32) 29)) 128))"
+      "    ;; R8 H2-Sol: stride 832,040 dedup (1,024 distinct i32 IDs, cap=1024, buckets=2048) -> O(N) exact output."
+      "    (ht-sinit slots 32768 th 8192 meta 48 1024 2048)"
+      "    (fill-str! ix 0)"
+      "    (wr-i64s! p 0 (list 0 0 0 1024 0 1000000000 1024 2048 2048 0 0))"
+      "    (chk! \"R8 H2 stride 832,040 1024 IDs ok\" (and (fx= (ht-prep ix 4096 0 0 slots 32768 th 8192 uniq 32768 st 16384 p 88) 0) (fx= (ffi-read-i64 p 72) 1024) (fx= (ffi-read-i64 p 80) 1024)))"
+      "    (c-free slots) (c-free th) (c-free meta) (c-free uniq) (c-free stage) (c-free ix) (c-free st) (c-free p)"
+      "    (print \"[OK] Direct C-ABI R8 (reserve 0x80 unwind, pin_hits miss unwind, stride 832,040 dedup) passed\") t))")
+    "\n"))
+
+;; Direct C-ABI R9 regressions (cap=1/2/3 used=1 0x80-free commit, SplitMix64 same-bucket=0 O(N log N) fallback,
+;; disconnected 3-cycle {4,5,6} & dual untouched-0x80 neighbors, pre-existing 0xc0 tail.prev, full reserve atomicity).
+(def- driver-r9-ht-src () -> str
+  (string-join
+    (list
+      "(def- sm64-bkt0? ((x i64)) -> bool"
+      "  (let* ((a (u64-xor x (u64-shr x 30)))"
+      "         (b (u64* a 13787848793156543929))"
+      "         (c (u64-xor b (u64-shr b 27)))"
+      "         (d (u64* c 10723151780598845931))"
+      "         (h (u64-xor d (u64-shr d 31))))"
+      "    (u64= (u64-and h 2047) 0)))"
+      "(def- fill-bkt0! ((ix c-ptr) (x i64) (got i64) (want i64)) -> i64 !ffi"
+      "  (if (fx>= got want) got"
+      "    (if (sm64-bkt0? x)"
+      "      (progn (ffi-write-i32 ix (fx* got 4) x) (fill-bkt0! ix (fx+ x 1) (fx+ got 1) want))"
+      "      (fill-bkt0! ix (fx+ x 1) got want))))"
+      "(def- chk-refs! ((ix c-ptr) (uniq c-ptr) (st c-ptr) (j i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= j n) t"
+      "    (let ((u (ffi-read-i32 st (fx* (fx+ 1 j) 4))))"
+      "      (if (and (fx>= u 0) (fx< u n) (fx= (ffi-read-i64 uniq (fx* u 32)) (ffi-read-i32 ix (fx* j 4))))"
+      "        (chk-refs! ix uniq st (fx+ j 1) n) nil))))"
+      "(def- test-r9-ht! () -> bool (!io !ffi)"
+      "  (let ((slots (c-calloc 1024 32)) (th (c-calloc 2048 4)) (meta (c-calloc 48 1))"
+      "        (uniq (c-calloc 1024 32)) (stage (c-calloc 4 4)) (ix (c-calloc 1024 4))"
+      "        (st (c-calloc 4096 4)) (p (c-calloc 11 8)))"
+      "    ;; R9 H1: cap=1, cap=2, cap=3 used=1 commits MUST NEVER leak 0x80 into slots[].pinned."
+      "    (ht-sinit slots 32 th 8 meta 48 1 2)"
+      "    (ffi-write-i64 uniq 0 11) (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 1) (ffi-write-i64 uniq 24 0)"
+      "    (chk! \"R9 H1 cap=1 used=1 miss ok\" (and (fx= (ht-comm slots 32 th 8 meta 48 uniq 32 1 1) 0) (fx= (ffi-read-u8 slots 29) 0)))"
+      "    (ffi-write-i32 uniq 16 0)"
+      "    (chk! \"R9 H1 cap=1 used=1 repeat hit ok\" (and (fx= (ht-comm slots 32 th 8 meta 48 uniq 32 1 0) 0) (fx= (ffi-read-u8 slots 29) 0)))"
+      "    (ht-sinit slots 64 th 16 meta 48 2 4)"
+      "    (ffi-write-i64 uniq 0 21) (ffi-write-i32 uniq 8 1) (ffi-write-i32 uniq 16 1) (ffi-write-i64 uniq 24 0)"
+      "    (chk! \"R9 H1 cap=2 used=1 s0=1 miss ok\" (and (fx= (ht-comm slots 64 th 16 meta 48 uniq 32 1 1) 0) (fx= (ffi-read-u8 slots 61) 0) (fx= (ffi-read-i32 meta 40) 1)))"
+      "    (ffi-write-i32 uniq 16 0)"
+      "    (chk! \"R9 H1 cap=2 used=1 repeat hit ok\" (and (fx= (ht-comm slots 64 th 16 meta 48 uniq 32 1 0) 0) (fx= (ffi-read-u8 slots 61) 0)))"
+      "    (ht-sinit slots 96 th 32 meta 48 3 8)"
+      "    (ffi-write-i64 uniq 0 31) (ffi-write-i32 uniq 8 2) (ffi-write-i32 uniq 16 1) (ffi-write-i64 uniq 24 0)"
+      "    (chk! \"R9 H1 cap=3 used=1 s0=2 miss ok\" (and (fx= (ht-comm slots 96 th 32 meta 48 uniq 32 1 1) 0) (fx= (ffi-read-u8 slots 93) 0) (fx= (ffi-read-i32 meta 40) 2)))"
+      "    (ffi-write-i32 uniq 16 0)"
+      "    (chk! \"R9 H1 cap=3 used=1 repeat hit ok\" (and (fx= (ht-comm slots 96 th 32 meta 48 uniq 32 1 0) 0) (fx= (ffi-read-u8 slots 93) 0)))"
+      "    ;; R9 H2-Sol: SplitMix64 same-bucket=0 colliding IDs (512 & 1024 keys -> O(N log N) fallback)."
+      "    (ht-sinit slots 32768 th 8192 meta 48 1024 2048)"
+      "    (fill-bkt0! ix 0 0 1024)"
+      "    (wr-i64s! p 0 (list 0 0 0 512 0 1000000000 1024 2048 2048 0 0))"
+      "    (chk! \"R9 H2 same-bucket=0 512 IDs ok\" (and (fx= (ht-prep ix 2048 0 0 slots 32768 th 8192 uniq 32768 st 16384 p 88) 0) (fx= (ffi-read-i64 p 72) 512) (fx= (ffi-read-i64 p 80) 512) (chk-refs! ix uniq st 0 512)))"
+      "    (wr-i64s! p 0 (list 0 0 0 1024 0 1000000000 1024 2048 2048 0 0))"
+      "    (chk! \"R9 H2 same-bucket=0 1024 IDs ok\" (and (fx= (ht-prep ix 4096 0 0 slots 32768 th 8192 uniq 32768 st 16384 p 88) 0) (fx= (ffi-read-i64 p 72) 1024) (fx= (ffi-read-i64 p 80) 1024) (chk-refs! ix uniq st 0 1024)))"
+      "    ;; R9 M1-Sol/H3: disconnected 3-cycle {4,5,6} & dual untouched 0x80 neighbors -> -1, 0 mutations."
+      "    (ht-sinit slots 4096 th 1024 meta 48 128 256)"
+      "    (ffi-write-i32 slots (fx+ (fx* 3 32) 12) 7) (ffi-write-i32 slots (fx+ (fx* 7 32) 8) 3)"
+      "    (ffi-write-i32 slots (fx+ (fx* 4 32) 8) 6) (ffi-write-i32 slots (fx+ (fx* 4 32) 12) 5)"
+      "    (ffi-write-i32 slots (fx+ (fx* 5 32) 8) 4) (ffi-write-i32 slots (fx+ (fx* 5 32) 12) 6)"
+      "    (ffi-write-i32 slots (fx+ (fx* 6 32) 8) 5) (ffi-write-i32 slots (fx+ (fx* 6 32) 12) 4)"
+      "    (ffi-write-i32 uniq 8 4) (ffi-write-i32 uniq 16 0) (ffi-write-i32 uniq 40 5) (ffi-write-i32 uniq 48 0) (ffi-write-i32 uniq 72 6) (ffi-write-i32 uniq 80 0)"
+      "    (chk! \"R9 M1 disconnected 3-cycle {4,5,6} -> -1\" (fx= (ht-comm slots 4096 th 1024 meta 48 uniq 96 3 0) -1))"
+      "    (chk! \"R9 M1 3-cycle zero mark leak\" (and (fx= (ffi-read-u8 slots (fx+ (fx* 4 32) 29)) 0) (fx= (ffi-read-u8 slots (fx+ (fx* 5 32) 29)) 0) (fx= (ffi-read-u8 slots (fx+ (fx* 6 32) 29)) 0)))"
+      "    (ht-sinit slots 4096 th 1024 meta 48 128 256)"
+      "    (ffi-write-u8 slots (fx+ (fx* 4 32) 29) 128) (ffi-write-u8 slots (fx+ (fx* 9 32) 29) 128)"
+      "    (ffi-write-i32 uniq 8 2) (ffi-write-i32 uniq 40 3) (ffi-write-i32 uniq 72 10)"
+      "    (chk! \"R9 M1 dual untouched 0x80 neighbors -> -1\" (fx= (ht-comm slots 4096 th 1024 meta 48 uniq 96 3 0) -1))"
+      "    (chk! \"R9 M1 dual untouched 0x80 preserved\" (and (fx= (ffi-read-u8 slots (fx+ (fx* 4 32) 29)) 128) (fx= (ffi-read-u8 slots (fx+ (fx* 9 32) 29)) 128) (fx= (ffi-read-u8 slots (fx+ (fx* 2 32) 29)) 0)))"
+      "    ;; R9 M1-Neon/L1-Opus: pre-existing 0xc0 at tail.prev preserved on -1; M2-Sol: unique & stage_ids byte-unchanged on -1."
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-u8 slots (fx+ (fx* 2 32) 29) 192)"
+      "    (ffi-write-i64 uniq 0 10) (ffi-write-i32 uniq 8 3) (ffi-write-i32 uniq 16 0)"
+      "    (ffi-write-i64 uniq 32 20) (ffi-write-i32 uniq 40 999) (ffi-write-i32 uniq 48 1)"
+      "    (chk! \"R9 M1 pre-existing 0xc0 at tail.prev -> -1\" (fx= (ht-resv slots 128 meta 48 uniq 64 stage 16 2) -1))"
+      "    (chk! \"R9 M1 pre-existing 0xc0 preserved & hit=3 restored\" (and (fx= (ffi-read-u8 slots (fx+ (fx* 2 32) 29)) 192) (fx= (ffi-read-u8 slots (fx+ (fx* 3 32) 29)) 0)))"
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-u8 slots (fx+ (fx* 3 32) 28) 1) (ffi-write-u8 slots (fx+ (fx* 2 32) 29) 2)"
+      "    (ffi-write-i32 uniq 8 999) (ffi-write-i32 uniq 16 1) (ffi-write-i32 uniq 40 888) (ffi-write-i32 uniq 48 1)"
+      "    (ffi-write-i32 stage 0 777)"
+      "    (chk! \"R9 M2 dirty victim before corrupt slot -> -1\" (fx= (ht-resv slots 128 meta 48 uniq 64 stage 16 2) -1))"
+      "    (chk! \"R9 M2 unique & stage_ids 100% byte-unchanged\" (and (fx= (ffi-read-i32 uniq 8) 999) (fx= (ffi-read-i32 uniq 40) 888) (fx= (ffi-read-i32 stage 0) 777)))"
+      "    ;; R10 C1: valid cap=10 unique=[tail,head] & [tail,mid,head] MUST return 0; short hd<->tl chain MUST return -1."
+      "    (ht-sinit slots 320 th 128 meta 48 10 32)"
+      "    (ffi-write-i64 uniq 0 100) (ffi-write-i32 uniq 8 9) (ffi-write-i32 uniq 16 1) (ffi-write-i64 uniq 24 0)"
+      "    (ffi-write-i64 uniq 32 200) (ffi-write-i32 uniq 40 0) (ffi-write-i32 uniq 48 0) (ffi-write-i64 uniq 56 0)"
+      "    (chk! \"R10 C1 cap=10 unique=[tail,head] -> 0\" (and (fx= (ht-comm slots 320 th 128 meta 48 uniq 64 2 1) 0) (fx= (ffi-read-i32 meta 40) 0) (fx= (ffi-read-i32 meta 44) 8) (fx= (ffi-read-i32 slots 12) 9) (fx= (ffi-read-u8 slots 29) 0) (fx= (ffi-read-u8 slots (fx+ (fx* 9 32) 29)) 0)))"
+      "    (ht-sinit slots 320 th 128 meta 48 10 32)"
+      "    (ffi-write-i64 uniq 0 101) (ffi-write-i32 uniq 8 9) (ffi-write-i32 uniq 16 1) (ffi-write-i64 uniq 24 0)"
+      "    (ffi-write-i64 uniq 32 102) (ffi-write-i32 uniq 40 5) (ffi-write-i32 uniq 48 0) (ffi-write-i64 uniq 56 0)"
+      "    (ffi-write-i64 uniq 64 103) (ffi-write-i32 uniq 72 0) (ffi-write-i32 uniq 80 0) (ffi-write-i64 uniq 88 0)"
+      "    (chk! \"R10 C1 cap=10 unique=[tail,mid,head] -> 0\" (and (fx= (ht-comm slots 320 th 128 meta 48 uniq 96 3 1) 0) (fx= (ffi-read-i32 meta 40) 0) (fx= (ffi-read-i32 meta 44) 8) (fx= (ffi-read-u8 slots (fx+ (fx* 5 32) 29)) 0)))"
+      "    (ht-sinit slots 320 th 128 meta 48 10 32)"
+      "    (ffi-write-i32 meta 40 0) (ffi-write-i32 meta 44 9)"
+      "    (ffi-write-i32 slots 8 -1) (ffi-write-i32 slots 12 9) (ffi-write-i32 slots (fx+ (fx* 9 32) 8) 0) (ffi-write-i32 slots (fx+ (fx* 9 32) 12) -1)"
+      "    (ffi-write-i32 uniq 8 9) (ffi-write-i32 uniq 16 0) (ffi-write-i32 uniq 40 0) (ffi-write-i32 uniq 48 0)"
+      "    (chk! \"R10 C1 malformed short hd<->tl chain cap=10 used=2 -> -1\" (and (fx= (ht-comm slots 320 th 128 meta 48 uniq 64 2 0) -1) (fx= (ffi-read-u8 slots 29) 0) (fx= (ffi-read-u8 slots (fx+ (fx* 9 32) 29)) 0)))"
+      "    (c-free slots) (c-free th) (c-free meta) (c-free uniq) (c-free stage) (c-free ix) (c-free st) (c-free p)"
+      "    (print \"[OK] Direct C-ABI R9/R10 (cap=1/2/3 used=1, bkt0 O(N log N), 3-cycle, 0xc0, [tail,head] C1) passed\") t))"
+      "")
+    "\n"))
+
+;; Direct C-ABI R11 regressions (Sol #1 first-occurrence collision fallback + -2/-3 priority; Sol #2 unselected-bridge short chains).
+(def- driver-r11-ht-src () -> str
+  (string-join
+    (list
+      "(def- sm64-m255-0? ((x i64)) -> bool"
+      "  (let* ((a (u64-xor x (u64-shr x 30)))"
+      "         (b (u64* a 13787848793156543929))"
+      "         (c (u64-xor b (u64-shr b 27)))"
+      "         (d (u64* c 10723151780598845931))"
+      "         (h (u64-xor d (u64-shr d 31))))"
+      "    (u64= (u64-and h 255) 0)))"
+      "(def- fill-m255! ((out c-ptr) (x i64) (got i64) (want i64)) -> i64 !ffi"
+      "  (if (fx>= got want) got"
+      "    (if (sm64-m255-0? x)"
+      "      (progn (ffi-write-i64 out (fx* got 8) x) (fill-m255! out (fx+ x 1) (fx+ got 1) want))"
+      "      (fill-m255! out (fx+ x 1) got want))))"
+      "(def- wr-desc-i64! ((dst c-ptr) (asc c-ptr) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) 0"
+      "    (progn (ffi-write-i64 dst (fx* i 8) (ffi-read-i64 asc (fx* (fx- (fx- n 1) i) 8)))"
+      "           (wr-desc-i64! dst asc (fx+ i 1) n))))"
+      "(def- wr-desc-i32! ((dst c-ptr) (asc c-ptr) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) 0"
+      "    (progn (ffi-write-i32 dst (fx* i 4) (ffi-read-i64 asc (fx* (fx- (fx- n 1) i) 8)))"
+      "           (wr-desc-i32! dst asc (fx+ i 1) n))))"
+      "(def- chk-uniq-exact-i64! ((ix c-ptr) (uniq c-ptr) (st c-ptr) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t"
+      "    (if (and (fx= (ffi-read-i64 uniq (fx* i 32)) (ffi-read-i64 ix (fx* i 8)))"
+      "             (fx= (ffi-read-i32 st (fx* (fx+ 1 i) 4)) i))"
+      "      (chk-uniq-exact-i64! ix uniq st (fx+ i 1) n) nil)))"
+      "(def- chk-uniq-exact-i32! ((ix c-ptr) (uniq c-ptr) (st c-ptr) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t"
+      "    (if (and (fx= (ffi-read-i64 uniq (fx* i 32)) (ffi-read-i32 ix (fx* i 4)))"
+      "             (fx= (ffi-read-i32 st (fx* (fx+ 1 i) 4)) i))"
+      "      (chk-uniq-exact-i32! ix uniq st (fx+ i 1) n) nil)))"
+      "(def- find-in-u64 ((buf c-ptr) (k i64) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) -1 (if (fx= (ffi-read-i64 buf (fx* i 8)) k) i (find-in-u64 buf k (fx+ i 1) n))))"
+      "(def- ref-dedup-i64! ((ix c-ptr) (exp-u c-ptr) (exp-r c-ptr) (j i64) (n i64) (used i64)) -> i64 !ffi"
+      "  (if (fx>= j n) used"
+      "    (let* ((k (ffi-read-i64 ix (fx* j 8))) (pos (find-in-u64 exp-u k 0 used)))"
+      "      (if (fx>= pos 0)"
+      "        (progn (ffi-write-i32 exp-r (fx* j 4) pos) (ref-dedup-i64! ix exp-u exp-r (fx+ j 1) n used))"
+      "        (progn (ffi-write-i64 exp-u (fx* used 8) k) (ffi-write-i32 exp-r (fx* j 4) used)"
+      "               (ref-dedup-i64! ix exp-u exp-r (fx+ j 1) n (fx+ used 1)))))))"
+      "(def- chk-ref-parity! ((uniq c-ptr) (st c-ptr) (exp-u c-ptr) (exp-r c-ptr) (i i64) (used i64) (n i64)) -> bool !ffi"
+      "  (if (fx< i used)"
+      "    (if (fx= (ffi-read-i64 uniq (fx* i 32)) (ffi-read-i64 exp-u (fx* i 8)))"
+      "      (chk-ref-parity! uniq st exp-u exp-r (fx+ i 1) used n) nil)"
+      "    (let ((j (fx- i used)))"
+      "      (if (fx>= j n) t"
+      "        (if (fx= (ffi-read-i32 st (fx* (fx+ 1 j) 4)) (ffi-read-i32 exp-r (fx* j 4)))"
+      "          (chk-ref-parity! uniq st exp-u exp-r (fx+ i 1) used n) nil)))))"
+      "(def- fill-mixed! ((dst c-ptr) (asc c-ptr) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) 0"
+      "    (let* ((m (fxmod (fx+ (fx* i 37) 19) 70)) (idx (if (fx= (fxmod i 3) 0) (fx- 69 m) m)))"
+      "      (ffi-write-i64 dst (fx* i 8) (ffi-read-i64 asc (fx* idx 8)))"
+      "      (fill-mixed! dst asc (fx+ i 1) n))))"
+      "(def- test-r11-sol1-ht! () -> bool (!io !ffi)"
+      "  (let ((slots (c-calloc 128 32)) (th (c-calloc 256 4)) (meta (c-calloc 48 1))"
+      "        (uniq (c-calloc 128 32)) (asc (c-calloc 80 8)) (ix64 (c-calloc 200 8))"
+      "        (ix32 (c-calloc 80 4)) (st (c-calloc 1024 4)) (p (c-calloc 11 8))"
+      "        (exp-u (c-calloc 128 8)) (exp-r (c-calloc 200 4)))"
+      "    (fill-m255! asc 1 0 70)"
+      "    (chk! \"R11 Sol#1 asc[0]==143 & asc[64]==13726\" (and (fx= (ffi-read-i64 asc 0) 143) (fx= (ffi-read-i64 asc (fx* 64 8)) 13726)))"
+      "    (ht-sinit slots 4096 th 1024 meta 48 128 256)"
+      "    (wr-desc-i64! ix64 asc 0 65) (wr-desc-i32! ix32 asc 0 65)"
+      "    (wr-i64s! p 0 (list 0 0 1 65 0 30000 128 256 256 0 0))"
+      "    (chk! \"R11 Sol#1 65-desc i64 exact first-occ order\" (and (fx= (ht-prep ix64 520 0 0 slots 4096 th 1024 uniq 4096 st 4096 p 88) 0) (fx= (ffi-read-i64 p 72) 65) (fx= (ffi-read-i64 p 80) 65) (fx= (ffi-read-i64 uniq 0) 13726) (fx= (ffi-read-i64 uniq (fx* 64 32)) 143) (chk-uniq-exact-i64! ix64 uniq st 0 65)))"
+      "    (wr-i64s! p 0 (list 0 0 0 65 0 30000 128 256 256 0 0))"
+      "    (chk! \"R11 Sol#1 65-desc i32 exact first-occ order\" (and (fx= (ht-prep ix32 260 0 0 slots 4096 th 1024 uniq 4096 st 4096 p 88) 0) (fx= (ffi-read-i64 p 72) 65) (fx= (ffi-read-i64 p 80) 65) (fx= (ffi-read-i64 uniq 0) 13726) (fx= (ffi-read-i64 uniq (fx* 64 32)) 143) (chk-uniq-exact-i32! ix32 uniq st 0 65)))"
+      "    (fill-mixed! ix64 asc 0 160)"
+      "    (let ((eu (ref-dedup-i64! ix64 exp-u exp-r 0 160 0)))"
+      "      (wr-i64s! p 0 (list 0 0 1 160 0 30000 128 256 256 0 0))"
+      "      (chk! \"R11 Sol#1 160-mixed-dup colliding batch 100% ref parity\" (and (fx= (ht-prep ix64 1280 0 0 slots 4096 th 1024 uniq 4096 st 4096 p 88) 0) (fx= (ffi-read-i64 p 72) eu) (chk-ref-parity! uniq st exp-u exp-r 0 eu 160))))"
+      "    ;; Error-priority parity (-3 vs -2) in >64-probe fallback."
+      "    (ht-sinit slots 2112 th 1024 meta 48 66 256)"
+      "    (wr-desc-i64! ix64 asc 0 67) (ffi-write-i64 ix64 (fx* 67 8) 99999)"
+      "    (wr-i64s! p 0 (list 0 0 1 68 0 30000 66 256 256 0 0))"
+      "    (chk! \"R11 Sol#1 cap=66 67-valid+oob -> -3 (>cap before oob)\" (fx= (ht-prep ix64 544 0 0 slots 2112 th 1024 uniq 2112 st 4096 p 88) -3))"
+      "    (wr-desc-i64! ix64 asc 0 66) (ffi-write-i64 ix64 (fx* 66 8) 99999) (ffi-write-i64 ix64 (fx* 67 8) (ffi-read-i64 asc (fx* 66 8)))"
+      "    (wr-i64s! p 0 (list 0 0 1 68 0 30000 66 256 256 0 0))"
+      "    (chk! \"R11 Sol#1 cap=66 66-valid+oob+67th -> -2 (oob before >cap)\" (fx= (ht-prep ix64 544 0 0 slots 2112 th 1024 uniq 2112 st 4096 p 88) -2))"
+      "    (c-free slots) (c-free th) (c-free meta) (c-free uniq) (c-free asc) (c-free ix64) (c-free ix32) (c-free st) (c-free p) (c-free exp-u) (c-free exp-r)"
+      "    (print \"[OK] Direct C-ABI R11 Sol#1 (collision fallback first-occ parity + -2/-3 priority) passed\") t))"
+      "(def- test-r11-sol2-ht! () -> bool (!io !ffi)"
+      "  (let ((slots (c-calloc 16 32)) (th (c-calloc 64 4)) (meta (c-calloc 48 1)) (uniq (c-calloc 16 32)))"
+      "    ;; Sol #2 exact repro: cap=10, 0<->5<->9 (7 detached), commit [9, 0] -> -1, 0 mark leaks."
+      "    (ht-sinit slots 320 th 128 meta 48 10 32)"
+      "    (ffi-write-i32 meta 40 0) (ffi-write-i32 meta 44 9)"
+      "    (ffi-write-i32 slots 8 -1) (ffi-write-i32 slots 12 5)"
+      "    (ffi-write-i32 slots (fx+ (fx* 5 32) 8) 0) (ffi-write-i32 slots (fx+ (fx* 5 32) 12) 9)"
+      "    (ffi-write-i32 slots (fx+ (fx* 9 32) 8) 5) (ffi-write-i32 slots (fx+ (fx* 9 32) 12) -1)"
+      "    (ffi-write-i32 uniq 8 9) (ffi-write-i32 uniq 16 0) (ffi-write-i32 uniq 40 0) (ffi-write-i32 uniq 48 0)"
+      "    (chk! \"R11 Sol#2 cap=10 0->5->9 commit [9,0] -> -1\" (and (fx= (ht-comm slots 320 th 128 meta 48 uniq 64 2 0) -1) (fx= (ffi-read-u8 slots 29) 0) (fx= (ffi-read-u8 slots (fx+ (fx* 5 32) 29)) 0) (fx= (ffi-read-u8 slots (fx+ (fx* 9 32) 29)) 0) (fx= (ffi-read-i32 meta 40) 0) (fx= (ffi-read-i32 meta 44) 9)))"
+      "    (ffi-write-i32 uniq 8 5)"
+      "    (chk! \"R11 Sol#2 cap=10 0->5->9 commit [5] used=1 -> -1\" (fx= (ht-comm slots 320 th 128 meta 48 uniq 32 1 0) -1))"
+      "    ;; Length-4 short chain 0<->5<->6<->9 on cap=10, commit [9, 0] -> -1."
+      "    (ht-sinit slots 320 th 128 meta 48 10 32)"
+      "    (ffi-write-i32 meta 40 0) (ffi-write-i32 meta 44 9)"
+      "    (ffi-write-i32 slots 8 -1) (ffi-write-i32 slots 12 5)"
+      "    (ffi-write-i32 slots (fx+ (fx* 5 32) 8) 0) (ffi-write-i32 slots (fx+ (fx* 5 32) 12) 6)"
+      "    (ffi-write-i32 slots (fx+ (fx* 6 32) 8) 5) (ffi-write-i32 slots (fx+ (fx* 6 32) 12) 9)"
+      "    (ffi-write-i32 slots (fx+ (fx* 9 32) 8) 6) (ffi-write-i32 slots (fx+ (fx* 9 32) 12) -1)"
+      "    (ffi-write-i32 uniq 8 9) (ffi-write-i32 uniq 16 0) (ffi-write-i32 uniq 40 0) (ffi-write-i32 uniq 48 0)"
+      "    (chk! \"R11 Sol#2 cap=10 0->5->6->9 commit [9,0] -> -1\" (fx= (ht-comm slots 320 th 128 meta 48 uniq 64 2 0) -1))"
+      "    ;; Length-5 short chain 0<->1<->5<->8<->9 (1 unselected bridge 5) on cap=10, commit [9,8,1,0] -> -1, 0 mark leaks."
+      "    (ht-sinit slots 320 th 128 meta 48 10 32)"
+      "    (ffi-write-i32 meta 40 0) (ffi-write-i32 meta 44 9)"
+      "    (ffi-write-i32 slots 8 -1) (ffi-write-i32 slots 12 1)"
+      "    (ffi-write-i32 slots 40 0) (ffi-write-i32 slots 44 5)"
+      "    (ffi-write-i32 slots (fx+ (fx* 5 32) 8) 1) (ffi-write-i32 slots (fx+ (fx* 5 32) 12) 8)"
+      "    (ffi-write-i32 slots (fx+ (fx* 8 32) 8) 5) (ffi-write-i32 slots (fx+ (fx* 8 32) 12) 9)"
+      "    (ffi-write-i32 slots (fx+ (fx* 9 32) 8) 8) (ffi-write-i32 slots (fx+ (fx* 9 32) 12) -1)"
+      "    (ffi-write-i32 uniq 8 9) (ffi-write-i32 uniq 16 0) (ffi-write-i32 uniq 40 8) (ffi-write-i32 uniq 48 0)"
+      "    (ffi-write-i32 uniq 72 1) (ffi-write-i32 uniq 80 0) (ffi-write-i32 uniq 104 0) (ffi-write-i32 uniq 112 0)"
+      "    (chk! \"R11 Sol#2 cap=10 0->1->5->8->9 bridge commit -> -1\" (and (fx= (ht-comm slots 320 th 128 meta 48 uniq 128 4 0) -1) (fx= (ffi-read-u8 slots 29) 0) (fx= (ffi-read-u8 slots 61) 0) (fx= (ffi-read-u8 slots (fx+ (fx* 8 32) 29)) 0) (fx= (ffi-read-u8 slots (fx+ (fx* 9 32) 29)) 0)))"
+      "    ;; Length-4 short chain 0<->1<->2<->9 on cap=10, commit [0,1,2] (1 unselected tail) -> -1."
+      "    (ht-sinit slots 320 th 128 meta 48 10 32)"
+      "    (ffi-write-i32 meta 40 0) (ffi-write-i32 meta 44 9)"
+      "    (ffi-write-i32 slots (fx+ (fx* 2 32) 12) 9) (ffi-write-i32 slots (fx+ (fx* 9 32) 8) 2) (ffi-write-i32 slots (fx+ (fx* 9 32) 12) -1)"
+      "    (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 0) (ffi-write-i32 uniq 40 1) (ffi-write-i32 uniq 48 0) (ffi-write-i32 uniq 72 2) (ffi-write-i32 uniq 80 0)"
+      "    (chk! \"R11 Sol#2 cap=10 0->1->2->9 commit [0,1,2] -> -1\" (and (fx= (ht-comm slots 320 th 128 meta 48 uniq 96 3 0) -1) (fx= (ffi-read-u8 slots 29) 0) (fx= (ffi-read-u8 slots 61) 0) (fx= (ffi-read-u8 slots 93) 0)))"
+      "    ;; Valid small-cap controls: cap=4 [3,0]/[3,1,0]/[0,1,2], cap=3 [2,0], cap=2 [1]/[1,0] MUST succeed."
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-i32 uniq 8 3) (ffi-write-i32 uniq 16 0) (ffi-write-i32 uniq 40 0) (ffi-write-i32 uniq 48 0)"
+      "    (chk! \"R11 Sol#2 valid cap=4 [3,0] -> 0\" (and (fx= (ht-comm slots 128 th 32 meta 48 uniq 64 2 0) 0) (fx= (ffi-read-i32 meta 40) 0) (fx= (ffi-read-i32 meta 44) 2)))"
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-i32 uniq 8 3) (ffi-write-i32 uniq 16 0) (ffi-write-i32 uniq 40 1) (ffi-write-i32 uniq 48 0) (ffi-write-i32 uniq 72 0) (ffi-write-i32 uniq 80 0)"
+      "    (chk! \"R11 Sol#2 valid cap=4 [3,1,0] -> 0\" (and (fx= (ht-comm slots 128 th 32 meta 48 uniq 96 3 0) 0) (fx= (ffi-read-i32 meta 40) 0) (fx= (ffi-read-i32 meta 44) 2)))"
+      "    (ht-sinit slots 128 th 32 meta 48 4 8)"
+      "    (ffi-write-i32 uniq 8 0) (ffi-write-i32 uniq 16 0) (ffi-write-i32 uniq 40 1) (ffi-write-i32 uniq 48 0) (ffi-write-i32 uniq 72 2) (ffi-write-i32 uniq 80 0)"
+      "    (chk! \"R11 Sol#2 valid cap=4 [0,1,2] -> 0\" (and (fx= (ht-comm slots 128 th 32 meta 48 uniq 96 3 0) 0) (fx= (ffi-read-i32 meta 40) 2) (fx= (ffi-read-i32 meta 44) 3)))"
+      "    (ht-sinit slots 96 th 32 meta 48 3 8)"
+      "    (ffi-write-i32 uniq 8 2) (ffi-write-i32 uniq 16 0) (ffi-write-i32 uniq 40 0) (ffi-write-i32 uniq 48 0)"
+      "    (chk! \"R11 Sol#2 valid cap=3 [2,0] -> 0\" (and (fx= (ht-comm slots 96 th 32 meta 48 uniq 64 2 0) 0) (fx= (ffi-read-i32 meta 40) 0) (fx= (ffi-read-i32 meta 44) 1)))"
+      "    (c-free slots) (c-free th) (c-free meta) (c-free uniq)"
+      "    (print \"[OK] Direct C-ABI R11 Sol#2 (unselected-bridge short chains + small-cap controls) passed\") t))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (test-ht-parse-and-geom!)"
+      "  (test-ht-cache-and-qcomms!)"
+      "  (test-hstu-leaves!)"
+      "  (test-adv-ht!)"
+      "  (test-adv-hstu!)"
+      "  (test-r6-ht!)"
+      "  (test-r7-ht!)"
+      "  (test-r8-ht!)"
+      "  (test-r9-ht!)"
+      "  (test-r11-sol1-ht!)"
+      "  (test-r11-sol2-ht!)"
+      "  (print \"W7B_DIRECT_CABI_OK\") 0)")
+    "\n"))
+
+;; C11 host integration harness exercising both rt_hybrid_tbe.h and rt_hstu_ops.h end-to-end.
+(def- host-harness-src () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <fenv.h>"
+      "#define main alien_ml_rt_disabled_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "static int run_hybrid_tbe_checks(RtState *st) {"
+      "  char payload[256] = {0}, code[64] = {0}, msg[256] = {0};"
+      "  char *c_toks[] = {\"V1\", \"1\", \"HYBRID_TBE_CREATE\", \"16\", \"8\", \"4\", \"f32\", \"ram\", \"-\", \"-\"};"
+      "  if (ht_try_dispatch(st, c_toks[2], c_toks, 10, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 1;"
+      "  char tid[32]; snprintf(tid, sizeof(tid), \"%s\", payload);"
+      "  uint64_t id_h = 0, off_h = 0, gr_h = 0;"
+      "  int id_s = rt_alloc_slot_ex(st, DT_I64, 5, false, &id_h, msg, sizeof(msg));"
+      "  int off_s = rt_alloc_slot_ex(st, DT_I32, 3, false, &off_h, msg, sizeof(msg));"
+      "  int gr_s = rt_alloc_slot_ex(st, DT_F32, 16, false, &gr_h, msg, sizeof(msg));"
+      "  if (id_s < 0 || off_s < 0 || gr_s < 0) return 2;"
+      "  int64_t *ip = (int64_t *)st->slots[id_s].host_ptr;"
+      "  ip[0] = 2; ip[1] = 5; ip[2] = 2; ip[3] = 7; ip[4] = 9;"
+      "  int32_t *op = (int32_t *)st->slots[off_s].host_ptr;"
+      "  op[0] = 0; op[1] = 3; op[2] = 5;"
+      "  float *gp = (float *)st->slots[gr_s].host_ptr;"
+      "  for (int i = 0; i < 16; ++i) gp[i] = 0.25f * (float)(i + 1);"
+      "  char s_id[32], s_off[32], s_gr[32];"
+      "  snprintf(s_id, sizeof(s_id), \"%\" PRIu64, id_h);"
+      "  snprintf(s_off, sizeof(s_off), \"%\" PRIu64, off_h);"
+      "  snprintf(s_gr, sizeof(s_gr), \"%\" PRIu64, gr_h);"
+      "  char *f_toks[] = {\"V1\", \"2\", \"HYBRID_TBE_FWD\", tid, s_id, s_off, \"1\"};"
+      "  if (ht_try_dispatch(st, f_toks[2], f_toks, 7, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 3;"
+      "  char *b_toks[] = {\"V1\", \"3\", \"HYBRID_TBE_BWD_ADAGRAD\", tid, s_id, s_off, \"1\", s_gr, \"0.1\", \"1e-6\"};"
+      "  if (ht_try_dispatch(st, b_toks[2], b_toks, 10, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 4;"
+      "  if (strcmp(payload, \"4\") != 0) return 5;"
+      "  char *st_toks[] = {\"V1\", \"4\", \"HYBRID_TBE_STATS\", tid};"
+      "  if (ht_try_dispatch(st, st_toks[2], st_toks, 4, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 6;"
+      "  if (!strstr(payload, \"hits=4 misses=4\")) return 7;"
+      "  char ztid[96]; memset(ztid, '0', 60); snprintf(ztid + 60, sizeof(ztid) - 60, \"%s\", tid);"
+      "  char *zs_toks[] = {\"V1\", \"4\", \"HYBRID_TBE_STATS\", ztid};"
+      "  if (ht_try_dispatch(st, zs_toks[2], zs_toks, 4, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 12;"
+      "  if (!strstr(payload, \"hits=4 misses=4\")) return 13;"
+      "  /* R6 M1-Opus: HYBRID_TBE_PREFETCH (has_os=0, uninit malloc storage) under Valgrind Memcheck -> 0 errors. */"
+      "  char *pf_toks[] = {\"V1\", \"4\", \"HYBRID_TBE_PREFETCH\", tid, s_id};"
+      "  if (ht_try_dispatch(st, pf_toks[2], pf_toks, 5, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 20;"
+      "#if defined(__SSE2__)"
+      "  /* R7 M4-Sol: FTZ=1, DAZ=0 BWD bit-exact parity on bag=1 negative subnormal gradient (0x00000000). */"
+      "  {"
+      "    char *ftz_c[] = {\"V1\", \"4\", \"HYBRID_TBE_CREATE\", \"16\", \"8\", \"4\", \"f32\", \"ram\", \"-\", \"-\"};"
+      "    if (ht_try_dispatch(st, ftz_c[2], ftz_c, 10, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 21;"
+      "    char ftid[32]; snprintf(ftid, sizeof(ftid), \"%s\", payload);"
+      "    HtTable *ft = ht_lookup(st, strtoull(ftid, NULL, 10));"
+      "    if (!ft) return 22;"
+      "    memset(ft->weights.ptr, 0, ft->weights.bytes);"
+      "    uint64_t fi_h = 0, fo_h = 0, fg_h = 0;"
+      "    int fi_s = rt_alloc_slot_ex(st, DT_I32, 2, false, &fi_h, msg, sizeof(msg));"
+      "    int fo_s = rt_alloc_slot_ex(st, DT_I32, 3, false, &fo_h, msg, sizeof(msg));"
+      "    int fg_s = rt_alloc_slot_ex(st, DT_F32, 16, false, &fg_h, msg, sizeof(msg));"
+      "    if (fi_s < 0 || fo_s < 0 || fg_s < 0) return 23;"
+      "    int32_t *fip = (int32_t *)st->slots[fi_s].host_ptr, *fop = (int32_t *)st->slots[fo_s].host_ptr;"
+      "    fip[0] = 0; fip[1] = 1; fop[0] = 0; fop[1] = 1; fop[2] = 2;"
+      "    uint32_t neg_sub = 0x80000001u; float *fgp = (float *)st->slots[fg_s].host_ptr;"
+      "    for (int i = 0; i < 16; ++i) memcpy(&fgp[i], &neg_sub, 4);"
+      "    char sfi[32], sfo[32], sfg[32];"
+      "    snprintf(sfi, sizeof(sfi), \"%\" PRIu64, fi_h); snprintf(sfo, sizeof(sfo), \"%\" PRIu64, fo_h); snprintf(sfg, sizeof(sfg), \"%\" PRIu64, fg_h);"
+      "    unsigned saved_csr = _mm_getcsr(); _mm_setcsr((saved_csr | 0x8000u) & ~0x0040u);"
+      "    volatile float fz = 0.0f, fs = fgp[0]; float fprobe = fz + fs * 1.0f; uint32_t fpb = 0; memcpy(&fpb, &fprobe, 4);"
+      "    char *ftz_b[] = {\"V1\", \"4\", \"HYBRID_TBE_BWD_ADAGRAD\", ftid, sfi, sfo, \"1\", sfg, \"1.0\", \"1e-6\"};"
+      "    int br = ht_try_dispatch(st, ftz_b[2], ftz_b, 10, payload, sizeof(payload), code, msg, sizeof(msg));"
+      "    char *ftz_fl[] = {\"V1\", \"4\", \"HYBRID_TBE_FLUSH\", ftid};"
+      "    int flr = ht_try_dispatch(st, ftz_fl[2], ftz_fl, 4, payload, sizeof(payload), code, msg, sizeof(msg));"
+      "    _mm_setcsr(saved_csr);"
+      "    uint32_t w0 = 1u, a0 = 1u; memcpy(&w0, ft->weights.ptr, 4); memcpy(&a0, ft->accum.ptr, 4);"
+      "    char *ftz_fr[] = {\"V1\", \"4\", \"HYBRID_TBE_FREE\", ftid};"
+      "    int frr = ht_try_dispatch(st, ftz_fr[2], ftz_fr, 4, payload, sizeof(payload), code, msg, sizeof(msg));"
+      "    if (br != 1 || flr != 1 || frr != 1 || (fpb == 0u && (w0 != 0u || a0 != 0u))) return 24;"
+      "  }"
+      "  /* R8 L1-Opus: ht_bwd_row with grad=+0 & weight=sNaN (0x7fa00001) MUST NOT raise FE_INVALID or quiet sNaN. */"
+      "  {"
+      "    HtTable st_t = {0}; st_t.dim = 8; st_t.stride = 36; st_t.bf16 = false;"
+      "    uint8_t srow[36]; memset(srow, 0, sizeof(srow));"
+      "    uint32_t sn = 0x7fa00001u, one = 0x3f800000u, z = 0u;"
+      "    float sg[8];"
+      "    for (int i = 0; i < 8; ++i) {"
+      "      memcpy(srow + 4 * i, (i == 0 || i == 2 || i == 5) ? &sn : &one, 4);"
+      "      if (i == 0 || i == 2 || i == 5) memcpy(&sg[i], &z, 4); else sg[i] = 0.25f;"
+      "    }"
+      "    feclearexcept(FE_ALL_EXCEPT);"
+      "    ht_bwd_row(&st_t, srow, sg, 0.1f, 1e-6f);"
+      "    uint32_t b0 = 0, b2 = 0, b5 = 0; memcpy(&b0, srow, 4); memcpy(&b2, srow + 8, 4); memcpy(&b5, srow + 20, 4);"
+      "    if (fetestexcept(FE_INVALID) != 0 || b0 != sn || b2 != sn || b5 != sn) return 25;"
+      "  }"
+      "#endif"
+      "  /* R9 H1: cap=2 & cap=3 repeated single-row PREFETCH + FWD + BWD must never brick the table with 0x80. */"
+      "  for (int ccap = 2; ccap <= 3; ++ccap) {"
+      "    char sc[8]; snprintf(sc, sizeof(sc), \"%d\", ccap);"
+      "    char *sc_toks[] = {\"V1\", \"4\", \"HYBRID_TBE_CREATE\", \"16\", \"8\", sc, \"f32\", \"ram\", \"-\", \"-\"};"
+      "    if (ht_try_dispatch(st, sc_toks[2], sc_toks, 10, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 26;"
+      "    char stid[32]; snprintf(stid, sizeof(stid), \"%s\", payload);"
+      "    uint64_t si_h = 0, so_h = 0; int si_s = rt_alloc_slot_ex(st, DT_I32, 1, false, &si_h, msg, sizeof(msg));"
+      "    int so_s = rt_alloc_slot_ex(st, DT_I32, 2, false, &so_h, msg, sizeof(msg));"
+      "    if (si_s < 0 || so_s < 0) return 27;"
+      "    ((int32_t *)st->slots[si_s].host_ptr)[0] = 3;"
+      "    ((int32_t *)st->slots[so_s].host_ptr)[0] = 0; ((int32_t *)st->slots[so_s].host_ptr)[1] = 1;"
+      "    char ssi[32], sso[32]; snprintf(ssi, sizeof(ssi), \"%\" PRIu64, si_h); snprintf(sso, sizeof(sso), \"%\" PRIu64, so_h);"
+      "    for (int rep = 0; rep < 3; ++rep) {"
+      "      ((int32_t *)st->slots[si_s].host_ptr)[0] = 3 + rep;"
+      "      char *spf[] = {\"V1\", \"4\", \"HYBRID_TBE_PREFETCH\", stid, ssi};"
+      "      char *sf[] = {\"V1\", \"4\", \"HYBRID_TBE_FWD\", stid, ssi, sso, \"1\"};"
+      "      if (ht_try_dispatch(st, spf[2], spf, 5, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 28;"
+      "      if (ht_try_dispatch(st, sf[2], sf, 7, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 29;"
+      "    }"
+      "    char *sfr[] = {\"V1\", \"4\", \"HYBRID_TBE_FREE\", stid};"
+      "    if (ht_try_dispatch(st, sfr[2], sfr, 4, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 30;"
+      "  }"
+      "  char *fl_toks[] = {\"V1\", \"5\", \"HYBRID_TBE_FLUSH\", tid};"
+      "  if (ht_try_dispatch(st, fl_toks[2], fl_toks, 4, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 8;"
+      "  char *fr_toks[] = {\"V1\", \"6\", \"HYBRID_TBE_FREE\", tid};"
+      "  if (ht_try_dispatch(st, fr_toks[2], fr_toks, 4, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 9;"
+      "  if (ht_try_dispatch(st, st_toks[2], st_toks, 4, payload, sizeof(payload), code, msg, sizeof(msg)) != -1) return 10;"
+      "  if (strcmp(code, \"ERR_STALE_HANDLE\") != 0) return 11;"
+      "  /* R4 M1: unrelated H* verb returns 0 without touching args; capture precedes arg packing on HYBRID_TBE_*. */"
+      "  char big_arg[1024]; memset(big_arg, '9', sizeof(big_arg) - 1); big_arg[sizeof(big_arg) - 1] = 0;"
+      "  char *h_other[] = {\"V1\", \"7\", \"HSTU_UNRELATED_OP\", big_arg, big_arg};"
+      "  code[0] = 0; msg[0] = 0;"
+      "  if (ht_try_dispatch(st, h_other[2], h_other, 5, payload, sizeof(payload), code, msg, sizeof(msg)) != 0) return 14;"
+      "  if (code[0] != 0) return 15;"
+      "  st->cu.is_capturing = true;"
+      "  char *cap_ok[] = {\"V1\", \"8\", \"HYBRID_TBE_STATS\", big_arg};"
+      "  if (ht_try_dispatch(st, cap_ok[2], cap_ok, 4, payload, sizeof(payload), code, msg, sizeof(msg)) != -1) return 16;"
+      "  if (strcmp(code, \"ERR_CAPTURE\") != 0) return 17;"
+      "  char *cap_unk[] = {\"V1\", \"9\", \"HYBRID_TBE_NO_SUCH\", big_arg};"
+      "  if (ht_try_dispatch(st, cap_unk[2], cap_unk, 4, payload, sizeof(payload), code, msg, sizeof(msg)) != -1) return 18;"
+      "  if (strcmp(code, \"ERR_PARSE\") != 0) return 19;"
+      "  st->cu.is_capturing = false;"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; C11 R10 C1 + R11 Sol#3 end-to-end daemon regressions (RAM PREFETCH [1]->[2,1] cap=4/64 + private-dir rw-backed FWD).
+(def- host-harness-r10-src () -> str
+  (string-join
+    (list
+      "static int run_hybrid_tbe_r10_c1_checks(RtState *st, const char *td) {"
+      "  if (!td || !td[0]) return 39;"
+      "  char payload[256] = {0}, code[64] = {0}, msg[256] = {0};"
+      "  /* RAM cap=4 and cap=64: PREFETCH [1] then PREFETCH [2, 1] (unique=[tail, head]) MUST succeed. */"
+      "  const char *caps[2] = {\"4\", \"64\"};"
+      "  for (int ci = 0; ci < 2; ++ci) {"
+      "    char *cr[] = {\"V1\", \"1\", \"HYBRID_TBE_CREATE\", \"128\", \"8\", (char *)caps[ci], \"f32\", \"ram\", \"-\", \"-\"};"
+      "    if (ht_try_dispatch(st, cr[2], cr, 10, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 40;"
+      "    char tid[32]; snprintf(tid, sizeof(tid), \"%s\", payload);"
+      "    uint64_t h1 = 0, h2 = 0;"
+      "    int s1 = rt_alloc_slot_ex(st, DT_I32, 1, false, &h1, msg, sizeof(msg));"
+      "    int s2 = rt_alloc_slot_ex(st, DT_I32, 2, false, &h2, msg, sizeof(msg));"
+      "    if (s1 < 0 || s2 < 0) return 41;"
+      "    ((int32_t *)st->slots[s1].host_ptr)[0] = 1;"
+      "    ((int32_t *)st->slots[s2].host_ptr)[0] = 2; ((int32_t *)st->slots[s2].host_ptr)[1] = 1;"
+      "    char a1[32], a2[32]; snprintf(a1, sizeof(a1), \"%\" PRIu64, h1); snprintf(a2, sizeof(a2), \"%\" PRIu64, h2);"
+      "    char *p1[] = {\"V1\", \"2\", \"HYBRID_TBE_PREFETCH\", tid, a1};"
+      "    char *p2[] = {\"V1\", \"3\", \"HYBRID_TBE_PREFETCH\", tid, a2};"
+      "    char *fr[] = {\"V1\", \"4\", \"HYBRID_TBE_FREE\", tid};"
+      "    if (ht_try_dispatch(st, p1[2], p1, 5, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 42;"
+      "    if (ht_try_dispatch(st, p2[2], p2, 5, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 43;"
+      "    if (ht_try_dispatch(st, fr[2], fr, 4, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 44;"
+      "    rt_free_slot_idx(st, s1); rt_free_slot_idx(st, s2);"
+      "  }"
+      "  /* File rw-backed cap=4 (rows 0..15 filled with r): warm [1..4], FWD [5,4]->[5,4], FWD [1]->1, FWD [1,2,3]->6. */"
+      "  char wp[512], ap[512];"
+      "  int nw = snprintf(wp, sizeof(wp), \"%s/w7b_r10_w_%d.bin\", td, (int)getpid());"
+      "  int na = snprintf(ap, sizeof(ap), \"%s/w7b_r10_a_%d.bin\", td, (int)getpid());"
+      "  if (nw <= 0 || nw >= (int)sizeof(wp) || na <= 0 || na >= (int)sizeof(ap)) return 45;"
+      "  FILE *fw = fopen(wp, \"wb\"), *fa = fopen(ap, \"wb\");"
+      "  if (!fw || !fa) { if (fw) fclose(fw); if (fa) fclose(fa); return 45; }"
+      "  for (int r = 0; r < 16; ++r) {"
+      "    float v = (float)r, z = 0.0f;"
+      "    for (int j = 0; j < 8; ++j) fwrite(&v, 4, 1, fw);"
+      "    fwrite(&z, 4, 1, fa);"
+      "  }"
+      "  fclose(fw); fclose(fa);"
+      "  setenv(\"ALIEN_ML_ALLOW_ROOT\", td, 1);"
+      "  char *rcr[] = {\"V1\", \"5\", \"HYBRID_TBE_CREATE\", \"16\", \"8\", \"4\", \"f32\", \"rw\", wp, ap};"
+      "  int ok = ht_try_dispatch(st, rcr[2], rcr, 10, payload, sizeof(payload), code, msg, sizeof(msg));"
+      "  if (ok != 1) { unlink(wp); unlink(ap); return 46; }"
+      "  char rtid[32]; snprintf(rtid, sizeof(rtid), \"%s\", payload);"
+      "  uint64_t hi1 = 0, ho1 = 0, hi2 = 0, ho2 = 0, hi3 = 0, ho3 = 0;"
+      "  int si1 = rt_alloc_slot_ex(st, DT_I32, 1, false, &hi1, msg, sizeof(msg));"
+      "  int so1 = rt_alloc_slot_ex(st, DT_I32, 2, false, &ho1, msg, sizeof(msg));"
+      "  int si2 = rt_alloc_slot_ex(st, DT_I32, 2, false, &hi2, msg, sizeof(msg));"
+      "  int so2 = rt_alloc_slot_ex(st, DT_I32, 3, false, &ho2, msg, sizeof(msg));"
+      "  int si3 = rt_alloc_slot_ex(st, DT_I32, 3, false, &hi3, msg, sizeof(msg));"
+      "  int so3 = rt_alloc_slot_ex(st, DT_I32, 2, false, &ho3, msg, sizeof(msg));"
+      "  if (si1 < 0 || so1 < 0 || si2 < 0 || so2 < 0 || si3 < 0 || so3 < 0) { unlink(wp); unlink(ap); return 47; }"
+      "  ((int32_t *)st->slots[so1].host_ptr)[0] = 0; ((int32_t *)st->slots[so1].host_ptr)[1] = 1;"
+      "  ((int32_t *)st->slots[so2].host_ptr)[0] = 0; ((int32_t *)st->slots[so2].host_ptr)[1] = 1; ((int32_t *)st->slots[so2].host_ptr)[2] = 2;"
+      "  ((int32_t *)st->slots[so3].host_ptr)[0] = 0; ((int32_t *)st->slots[so3].host_ptr)[1] = 3;"
+      "  char ai1[32], ao1[32], ai2[32], ao2[32], ai3[32], ao3[32];"
+      "  snprintf(ai1, sizeof(ai1), \"%\" PRIu64, hi1); snprintf(ao1, sizeof(ao1), \"%\" PRIu64, ho1);"
+      "  snprintf(ai2, sizeof(ai2), \"%\" PRIu64, hi2); snprintf(ao2, sizeof(ao2), \"%\" PRIu64, ho2);"
+      "  snprintf(ai3, sizeof(ai3), \"%\" PRIu64, hi3); snprintf(ao3, sizeof(ao3), \"%\" PRIu64, ho3);"
+      "  int rc = 0;"
+      "  for (int r = 1; r <= 4 && rc == 0; ++r) {"
+      "    ((int32_t *)st->slots[si1].host_ptr)[0] = r;"
+      "    char *wf[] = {\"V1\", \"6\", \"HYBRID_TBE_FWD\", rtid, ai1, ao1, \"0\"};"
+      "    if (ht_try_dispatch(st, wf[2], wf, 7, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) rc = 48;"
+      "    else { RtSlot *os = rt_lookup_handle(st, strtoull(payload, NULL, 10)); if (os) rt_free_slot_idx(st, (int)(os - st->slots)); }"
+      "  }"
+      "  if (rc == 0) {"
+      "    ((int32_t *)st->slots[si2].host_ptr)[0] = 5; ((int32_t *)st->slots[si2].host_ptr)[1] = 4;"
+      "    char *f54[] = {\"V1\", \"7\", \"HYBRID_TBE_FWD\", rtid, ai2, ao2, \"0\"};"
+      "    if (ht_try_dispatch(st, f54[2], f54, 7, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) rc = 49;"
+      "    else {"
+      "      RtSlot *os = rt_lookup_handle(st, strtoull(payload, NULL, 10));"
+      "      if (!os) rc = 50; else {"
+      "        const float *fp = (const float *)os->host_ptr;"
+      "        for (int j = 0; j < 8; ++j) if (fp[j] != 5.0f || fp[8 + j] != 4.0f) rc = 51;"
+      "        rt_free_slot_idx(st, (int)(os - st->slots));"
+      "      }"
+      "    }"
+      "  }"
+      "  if (rc == 0) {"
+      "    ((int32_t *)st->slots[si1].host_ptr)[0] = 1;"
+      "    char *f1[] = {\"V1\", \"8\", \"HYBRID_TBE_FWD\", rtid, ai1, ao1, \"0\"};"
+      "    if (ht_try_dispatch(st, f1[2], f1, 7, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) rc = 52;"
+      "    else {"
+      "      RtSlot *os = rt_lookup_handle(st, strtoull(payload, NULL, 10));"
+      "      if (!os) rc = 53; else {"
+      "        const float *fp = (const float *)os->host_ptr;"
+      "        for (int j = 0; j < 8; ++j) if (fp[j] != 1.0f) rc = 54;"
+      "        rt_free_slot_idx(st, (int)(os - st->slots));"
+      "      }"
+      "    }"
+      "  }"
+      "  if (rc == 0) {"
+      "    ((int32_t *)st->slots[si3].host_ptr)[0] = 1; ((int32_t *)st->slots[si3].host_ptr)[1] = 2; ((int32_t *)st->slots[si3].host_ptr)[2] = 3;"
+      "    char *f123[] = {\"V1\", \"9\", \"HYBRID_TBE_FWD\", rtid, ai3, ao3, \"0\"};"
+      "    if (ht_try_dispatch(st, f123[2], f123, 7, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) rc = 55;"
+      "    else {"
+      "      RtSlot *os = rt_lookup_handle(st, strtoull(payload, NULL, 10));"
+      "      if (!os) rc = 56; else {"
+      "        const float *fp = (const float *)os->host_ptr;"
+      "        for (int j = 0; j < 8; ++j) if (fp[j] != 6.0f) rc = 57;"
+      "        rt_free_slot_idx(st, (int)(os - st->slots));"
+      "      }"
+      "    }"
+      "  }"
+      "  char *rfr[] = {\"V1\", \"10\", \"HYBRID_TBE_FREE\", rtid};"
+      "  ht_try_dispatch(st, rfr[2], rfr, 4, payload, sizeof(payload), code, msg, sizeof(msg));"
+      "  rt_free_slot_idx(st, si1); rt_free_slot_idx(st, so1); rt_free_slot_idx(st, si2);"
+      "  rt_free_slot_idx(st, so2); rt_free_slot_idx(st, si3); rt_free_slot_idx(st, so3);"
+      "  unlink(wp); unlink(ap);"
+      "  return rc;"
+      "}")
+    "\n"))
+
+;; C11 R11 Sol#1 end-to-end LRU eviction order parity on >64-probe SplitMix64 descending batch (cap=128).
+(def- host-harness-r11-src () -> str
+  (string-join
+    (list
+      "static uint64_t w7b_sm64(uint64_t x) {"
+      "  x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);"
+      "  x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);"
+      "  return x ^ (x >> 31);"
+      "}"
+      "static int run_hybrid_tbe_r11_sol1_check(RtState *st) {"
+      "  char payload[256] = {0}, code[64] = {0}, msg[256] = {0};"
+      "  char *cr[] = {\"V1\", \"1\", \"HYBRID_TBE_CREATE\", \"30000\", \"8\", \"128\", \"f32\", \"ram\", \"-\", \"-\"};"
+      "  if (ht_try_dispatch(st, cr[2], cr, 10, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) return 60;"
+      "  char tid[32]; snprintf(tid, sizeof(tid), \"%s\", payload);"
+      "  uint64_t tid_num = strtoull(tid, NULL, 10);"
+      "  HtTable *tbl = NULL;"
+      "  for (int i = 0; i < HT_MAX_TABLES; ++i) if (st->hybrid_tbe_state->tables[i].id == tid_num) tbl = &st->hybrid_tbe_state->tables[i];"
+      "  if (!tbl) return 61;"
+      "  uint64_t h1 = 0, h2 = 0, h3 = 0, h4 = 0;"
+      "  int s1 = rt_alloc_slot_ex(st, DT_I64, 65, false, &h1, msg, sizeof(msg));"
+      "  int s2 = rt_alloc_slot_ex(st, DT_I64, 64, false, &h2, msg, sizeof(msg));"
+      "  int s3 = rt_alloc_slot_ex(st, DT_I64, 1, false, &h3, msg, sizeof(msg));"
+      "  int s4 = rt_alloc_slot_ex(st, DT_I64, 1, false, &h4, msg, sizeof(msg));"
+      "  if (s1 < 0 || s2 < 0 || s3 < 0 || s4 < 0) return 62;"
+      "  int64_t asc[65]; int got = 0;"
+      "  for (uint64_t k = 1; got < 65; ++k) if ((w7b_sm64(k) & 255u) == 0u) asc[got++] = (int64_t)k;"
+      "  if (asc[0] != 143 || asc[64] != 13726) return 63;"
+      "  int64_t *p1 = (int64_t *)st->slots[s1].host_ptr;"
+      "  for (int i = 0; i < 65; ++i) p1[i] = asc[64 - i];"
+      "  int64_t *p2 = (int64_t *)st->slots[s2].host_ptr;"
+      "  for (int i = 0; i < 64; ++i) p2[i] = 20000 + i;"
+      "  ((int64_t *)st->slots[s3].host_ptr)[0] = 13726;"
+      "  ((int64_t *)st->slots[s4].host_ptr)[0] = 143;"
+      "  char a1[32], a2[32], a3[32], a4[32];"
+      "  snprintf(a1, sizeof(a1), \"%\" PRIu64, h1); snprintf(a2, sizeof(a2), \"%\" PRIu64, h2);"
+      "  snprintf(a3, sizeof(a3), \"%\" PRIu64, h3); snprintf(a4, sizeof(a4), \"%\" PRIu64, h4);"
+      "  char *pf1[] = {\"V1\", \"2\", \"HYBRID_TBE_PREFETCH\", tid, a1};"
+      "  char *pf2[] = {\"V1\", \"3\", \"HYBRID_TBE_PREFETCH\", tid, a2};"
+      "  char *pf3[] = {\"V1\", \"4\", \"HYBRID_TBE_PREFETCH\", tid, a3};"
+      "  char *pf4[] = {\"V1\", \"5\", \"HYBRID_TBE_PREFETCH\", tid, a4};"
+      "  char *fr[]  = {\"V1\", \"6\", \"HYBRID_TBE_FREE\", tid};"
+      "  int rc = 0;"
+      "  if (ht_try_dispatch(st, pf1[2], pf1, 5, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) rc = 64;"
+      "  if (rc == 0 && tbl->slots[tbl->meta.head].key != UINT64_C(143)) rc = 65;"
+      "  if (rc == 0 && ht_try_dispatch(st, pf2[2], pf2, 5, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) rc = 66;"
+      "  uint64_t hits0 = tbl->meta.hits, miss0 = tbl->meta.misses;"
+      "  if (rc == 0 && ht_try_dispatch(st, pf3[2], pf3, 5, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) rc = 67;"
+      "  if (rc == 0 && (tbl->meta.hits != hits0 || tbl->meta.misses != miss0 + 1)) rc = 68;"
+      "  hits0 = tbl->meta.hits; miss0 = tbl->meta.misses;"
+      "  if (rc == 0 && ht_try_dispatch(st, pf4[2], pf4, 5, payload, sizeof(payload), code, msg, sizeof(msg)) != 1) rc = 69;"
+      "  if (rc == 0 && (tbl->meta.hits != hits0 + 1 || tbl->meta.misses != miss0)) rc = 70;"
+      "  ht_try_dispatch(st, fr[2], fr, 4, payload, sizeof(payload), code, msg, sizeof(msg));"
+      "  rt_free_slot_idx(st, s1); rt_free_slot_idx(st, s2); rt_free_slot_idx(st, s3); rt_free_slot_idx(st, s4);"
+      "  return rc;"
+      "}")
+    "\n"))
+
+;; C11 host integration harness (HSTU checks + main entrypoint).
+(def- host-harness-hstu-src () -> str
+  (string-join
+    (list
+      "static int run_hstu_checks(RtState *st) {"
+      "  char ec[64] = {0}, eb[256] = {0};"
+      "  uint64_t qh = 0, oh = 0, bh = 0, f1 = 0, b1 = 0, bq = 0, bf = 0, bb = 0;"
+      "  int qs = rt_alloc_slot_ex(st, DT_F32, 48 * 2 * 16, false, &qh, eb, sizeof(eb));"
+      "  int os = rt_alloc_slot_ex(st, DT_I64, 4, false, &oh, eb, sizeof(eb));"
+      "  int bs = rt_alloc_slot_ex(st, DT_F32, 24 * 24, false, &bh, eb, sizeof(eb));"
+      "  int bqs = rt_alloc_slot_ex(st, DT_BF16, 48 * 2 * 16, false, &bq, eb, sizeof(eb));"
+      "  if (qs < 0 || os < 0 || bs < 0 || bqs < 0) return 20;"
+      "  float *qp = (float *)st->slots[qs].host_ptr;"
+      "  uint16_t *bqp = (uint16_t *)st->slots[bqs].host_ptr;"
+      "  for (int i = 0; i < 48 * 32; ++i) { qp[i] = 0.05f * (float)((i % 11) - 5); bqp[i] = rt_f32_to_bf16(qp[i]); }"
+      "  int64_t *op = (int64_t *)st->slots[os].host_ptr; op[0] = 0; op[1] = 10; op[2] = 24; op[3] = 48;"
+      "  float *bp = (float *)st->slots[bs].host_ptr; for (int i = 0; i < 576; ++i) bp[i] = 0.01f * (float)(i % 7);"
+      "  setenv(\"ALIEN_ML_HSTU_SCRATCH_FLOATS\", \"64\", 1);"
+      "  if (!rt_op_hstu_attn_fwd(st, &st->slots[qs], &st->slots[qs], &st->slots[qs], &st->slots[os], &st->slots[bs],"
+      "                           3, 48, 2, 16, 24, -1, 0.25, 0, 1, &f1, ec, eb, sizeof(eb))) return 21;"
+      "  if (!rt_op_hstu_attn_bwd(st, &st->slots[qs], &st->slots[qs], &st->slots[qs], &st->slots[qs], &st->slots[os], &st->slots[bs],"
+      "                           3, 48, 2, 16, 24, -1, 0.25, 0, 1, &b1, ec, eb, sizeof(eb))) return 22;"
+      "  if (!rt_op_hstu_attn_fwd(st, &st->slots[bqs], &st->slots[bqs], &st->slots[bqs], &st->slots[os], NULL,"
+      "                           3, 48, 2, 16, 24, 0, 0.25, 1, 1, &bf, ec, eb, sizeof(eb))) return 23;"
+      "  if (!rt_op_hstu_attn_bwd(st, &st->slots[bqs], &st->slots[bqs], &st->slots[bqs], &st->slots[bqs], &st->slots[os], NULL,"
+      "                           3, 48, 2, 16, 24, 0, 0.25, 1, 1, &bb, ec, eb, sizeof(eb))) return 24;"
+      "  if (rt_op_hstu_attn_fwd(st, &st->slots[qs], &st->slots[qs], &st->slots[qs], &st->slots[os], NULL,"
+      "                          3, 48, 2, 16, 24, -1, 0.25, 0, 1, &f1, ec, eb, sizeof(eb))) return 25;"
+      "  uint64_t soh = 0, tbh = 0, sb1 = 0;"
+      "  int sos = rt_alloc_slot_ex(st, DT_I64, 7, false, &soh, eb, sizeof(eb));"
+      "  int tbs = rt_alloc_slot_ex(st, DT_F32, 2 * 47, false, &tbh, eb, sizeof(eb));"
+      "  if (sos < 0 || tbs < 0) return 26;"
+      "  int64_t *sop = (int64_t *)st->slots[sos].host_ptr;"
+      "  sop[0] = 0; sop[1] = 0; sop[2] = 24; sop[3] = 24; sop[4] = 24; sop[5] = 48; sop[6] = 48;"
+      "  float *tbp = (float *)st->slots[tbs].host_ptr; for (int i = 0; i < 94; ++i) tbp[i] = 0.01f * (float)(i % 5);"
+      "  if (!rt_op_hstu_attn_bwd(st, &st->slots[qs], &st->slots[qs], &st->slots[qs], &st->slots[qs], &st->slots[sos], &st->slots[tbs],"
+      "                           6, 48, 2, 16, 24, 2, 0.25, 0, 1, &sb1, ec, eb, sizeof(eb))) return 27;"
+      "  /* R3 H2: B=17 H=1 live={0,1,16} Toeplitz bias cancellation parity (parent chunk 0 cancels 0 & 16, chunk 1 keeps 1 -> exact 256.0f). */"
+      "  uint64_t cqh = 0, cvh = 0, cdh = 0, coh = 0, cbh = 0, crh = 0;"
+      "  int cqs = rt_alloc_slot_ex(st, DT_F32, 96 * 16, true, &cqh, eb, sizeof(eb));"
+      "  int cvs = rt_alloc_slot_ex(st, DT_F32, 96 * 16, false, &cvh, eb, sizeof(eb));"
+      "  int cds = rt_alloc_slot_ex(st, DT_F32, 96 * 16, false, &cdh, eb, sizeof(eb));"
+      "  int cos = rt_alloc_slot_ex(st, DT_I64, 18, false, &coh, eb, sizeof(eb));"
+      "  int cbs = rt_alloc_slot_ex(st, DT_F32, 63, true, &cbh, eb, sizeof(eb));"
+      "  if (cqs < 0 || cvs < 0 || cds < 0 || cos < 0 || cbs < 0) return 28;"
+      "  float *cvp = (float *)st->slots[cvs].host_ptr, *cdp = (float *)st->slots[cds].host_ptr;"
+      "  for (int i = 0; i < 96 * 16; ++i) cvp[i] = 1.0f;"
+      "  for (int i = 0; i < 32 * 16; ++i) { cdp[i] = 16777216.0f; cdp[32 * 16 + i] = 1.0f; cdp[64 * 16 + i] = -16777216.0f; }"
+      "  int64_t *cop = (int64_t *)st->slots[cos].host_ptr;"
+      "  cop[0] = 0; cop[1] = 32; for (int b = 2; b <= 16; ++b) cop[b] = 64; cop[17] = 96;"
+      "  if (!rt_op_hstu_attn_bwd(st, &st->slots[cds], &st->slots[cqs], &st->slots[cqs], &st->slots[cvs], &st->slots[cos], &st->slots[cbs],"
+      "                           17, 96, 1, 16, 32, 1, 1.0, 2, 0, &crh, ec, eb, sizeof(eb))) return 29;"
+      "  RtSlot *cr = rt_lookup_handle(st, crh); if (!cr) return 30;"
+      "  float d_bias_0 = ((const float *)cr->host_ptr)[3 * 96 * 16 + 31];"
+      "  if (d_bias_0 != 256.0f) return 31;"
+      "  return 0;"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  const char *td = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : NULL;"
+      "  RtState *st = (RtState *)calloc(1, sizeof(*st)); if (!st) return 99;"
+      "  st->handle_seed = 17;"
+      "  int rc = run_hybrid_tbe_checks(st);"
+      "  if (rc == 0) rc = run_hybrid_tbe_r10_c1_checks(st, td);"
+      "  if (rc == 0) rc = run_hybrid_tbe_r11_sol1_check(st);"
+      "  if (rc == 0) rc = run_hstu_checks(st);"
+      "  ht_shutdown(st); rt_hstu_scratch_free(st); rt_pool_destroy(&st->pool);"
+      "  for (int i = 0; i < RT_MAX_SLOTS; ++i) if (st->slots[i].in_use) rt_free_slot_idx(st, i);"
+      "  rt_host_pool_drain(st);"
+      "  free(st);"
+      "  if (rc == 0) puts(\"W7B_HOST_HARNESS_OK\");"
+      "  return rc;"
+      "}")
+    "\n"))
+
+;; Compiles and runs the C11 host harness with GCC SSP, Clang trapping UBSan, and Valgrind Memcheck.
+(def- run-host-hardening-gates! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((extra (rb/w2-leaf-flags "." tmp))
+         (csrc (sh/path-join tmp "w7b_host_harness.c"))
+         (_w (write-file csrc (cat (host-harness-src) "\n" (host-harness-r10-src) "\n"
+                                   (host-harness-r11-src) "\n" (host-harness-hstu-src))))
+         (gcc (sh/which "gcc"))
+         (clang (sh/which "clang"))
+         (vg (sh/which "valgrind")))
+    (if (null gcc)
+      (print "[SKIP] GCC -fstack-protector-all host check: gcc not found")
+      (let* ((exe (sh/path-join tmp "w7b_gcc_ssp"))
+             (cr (sh/exec-cmd (append (list (str gcc) "-std=c11" "-O2" "-g" "-fstack-protector-all"
+                                            "-D_FORTIFY_SOURCE=2" "-ffp-contract=off" "-fno-fast-math"
+                                            "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" csrc)
+                                      (append extra (list "-o" exe "-pthread" "-ldl" "-lm"))) ""))
+             (_c (wa/chk! (cat "gcc SSP build failed: " (at cr 2)) (fx= (at cr 0) 0)))
+             (rr (sh/exec-cmd (list exe tmp) ""))
+             (_r (wa/chk! (cat "gcc SSP run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
+                          (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7B_HOST_HARNESS_OK")))))
+        (print "[OK] GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 -O2 -Werror host integration passed")
+        (if (null vg)
+          (print "[SKIP] Valgrind Memcheck: valgrind not found")
+          (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
+                                       "--errors-for-leak-kinds=definite,indirect" exe tmp) "")))
+            (wa/chk! (cat "Valgrind Memcheck failed (rc=" (str (at vr 0)) "): " (at vr 2))
+                     (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7B_HOST_HARNESS_OK")))
+            (print "[OK] Valgrind Memcheck: 0 errors, 0 definite/indirect leaks")))))
+    (if (null clang)
+      (print "[SKIP] Clang trapping UBSan host check: clang not found")
+      (let* ((exe (sh/path-join tmp "w7b_clang_ubsan"))
+             (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                            "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                            "-I." "-Iext/ml" csrc)
+                                      (append extra (list "-o" exe "-pthread" "-ldl" "-lm"))) ""))
+             (_c (wa/chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0)))
+             (rr (sh/exec-cmd (list exe tmp) ""))
+             (_r (wa/chk! (cat "clang UBSan run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
+                          (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7B_HOST_HARNESS_OK")))))
+        (print "[OK] Clang -fsanitize=undefined -fsanitize-trap=undefined host integration passed")))
+    t))
+
+;; CLI entrypoint: runs multi-target leaf audits, .so leak check, #error checks, direct C-ABI, and SSP/UBSan/Valgrind.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((tmp (sh/mktemp-dir "m18_w7b_fs_")))
+    (if (not (stringp tmp))
+      (error "mktemp-dir failed")
+      (let ((res (xa-try (lambda () -> i64
+                           (let* ((ht-x64-r (build-and-audit-target! tmp "ext/ml/kernels/rt_hybrid_tbe_leaves.aln" "ht" (want-ht-syms) "x86-64-none" "elf64"))
+                                  (ht-a64-r (build-and-audit-target! tmp "ext/ml/kernels/rt_hybrid_tbe_leaves.aln" "ht" (want-ht-syms) "aarch64-none" "elf64"))
+                                  (ht-mac-r (build-and-audit-target! tmp "ext/ml/kernels/rt_hybrid_tbe_leaves.aln" "ht" (want-ht-syms) "aarch64-none" "macho64"))
+                                  (hs-x64-r (build-and-audit-target! tmp "ext/ml/kernels/rt_hstu_ops_leaves.aln" "hstu" (want-hstu-syms) "x86-64-none" "elf64"))
+                                  (hs-a64-r (build-and-audit-target! tmp "ext/ml/kernels/rt_hstu_ops_leaves.aln" "hstu" (want-hstu-syms) "aarch64-none" "elf64"))
+                                  (hs-mac-r (build-and-audit-target! tmp "ext/ml/kernels/rt_hstu_ops_leaves.aln" "hstu" (want-hstu-syms) "aarch64-none" "macho64"))
+                                  (elf-all-audited (and (cdr ht-x64-r) (cdr ht-a64-r) (cdr hs-x64-r) (cdr hs-a64-r)))
+                                  (w7b-r (rb/emit-ptx-overlays-into "." tmp "w7b"))
+                                  (_bchk (wa/chk! "--batch-w2 w7b includes -DALIEN_ML_HAVE_W7B_LEAVES + 2 .o files"
+                                                  (and (eq (car w7b-r) 'ok)
+                                                       (fx= (length (cdr w7b-r)) 3)
+                                                       (equal (nth 0 (cdr w7b-r)) "-DALIEN_ML_HAVE_W7B_LEAVES"))))
+                                  (w1b-r (rb/emit-ptx-overlays-into "." tmp "w1b"))
+                                  (_neg-b (wa/chk! "--batch-w2 w1b must NOT emit -DALIEN_ML_HAVE_W7B_LEAVES"
+                                                   (and (eq (car w1b-r) 'ok)
+                                                        (null (member "-DALIEN_ML_HAVE_W7B_LEAVES" (cdr w1b-r))))))
+                                  (_p1 (if elf-all-audited
+                                         (print "[OK] Multi-target --strict-unpriv exact 22-name census passed across x86-64 ELF64, aarch64 ELF64, and aarch64 Mach-O64 (13 ht_as_* + 9 hstu_as_*, 0 UND, 0 relocs)")
+                                         (print "[SKIP] ELF64 exact 22-name census skipped (missing nm/readelf); aarch64 Mach-O64 LC_SYMTAB + LC_SEGMENT_64 audited")))
+                                  (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+                                  (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+                                  (is-a64 (or (equal arch "aarch64") (equal arch "arm64")))
+                                  (is-darwin (equal os "Darwin"))
+                                  (host-objs (cond
+                                               ((and is-a64 is-darwin) (list (car ht-mac-r) (car hs-mac-r)))
+                                               (is-a64 (list (car ht-a64-r) (car hs-a64-r)))
+                                               (t (list (car ht-x64-r) (car hs-x64-r)))))
+                                  (_art (verify-artifacts-fresh-and-clean! is-darwin host-objs))
+                                  (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+                             (if (not (stringp cc))
+                               (print "[SKIP] C-compiler gates (#error, direct C-ABI, GCC SSP, Clang UBSan, Valgrind): C compiler not found")
+                               (progn
+                                 (check-fail-closed! (str cc) tmp)
+                                 (wa/run-direct-cabi! (str cc) tmp "w7b_direct_cabi"
+                                   (cat (driver-preamble) "\n" (driver-ht-tests-src) "\n"
+                                        (driver-hstu-tests-src) "\n" (driver-adv-ht-src) "\n"
+                                        (driver-adv-hstu-src) "\n" (driver-r6-r7-ht-src) "\n"
+                                        (driver-r9-ht-src) "\n" (driver-r11-ht-src) "\n")
+                                   host-objs "W7B_DIRECT_CABI_OK")
+                                 (run-host-hardening-gates! tmp)))
+                             (print "M18_W7B_HYBRID_TBE_HSTU_FS_OK")
+                             0)))))
+        (sh/rm-rf tmp)
+        (if (eq (at res 0) 'ok) (at res 1) (error (str (at res 1))))))))
