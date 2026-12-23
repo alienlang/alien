@@ -277,6 +277,10 @@
     (if (fx= (len ossl) 0)
       (progn (print "[SKIP] x509_crl_test: openssl not found") n0)
       (let* ((dir (cat "/tmp/xa_crl_interop_" (str (sys-time-ns))))
+             (alg-ex (sys-exec (list ossl "list" "-public-key-algorithms") ""))
+             (n0b (chk (fx= (car alg-ex) 0) (cat "openssl list -public-key-algorithms failed: " (nth 2 alg-ex)) n0))
+             (mldsa-ok (fx>= (string-find (cadr alg-ex) "ML-DSA-65" 0) 0))
+             (algs (if mldsa-ok "rsa p256 ed25519 mldsa65" "rsa p256 ed25519"))
              (sh-cmd (cat
                "set -e; rm -rf " dir "; mkdir -p " dir "; cd " dir "\n"
                "cat > ca.cnf <<'CNF'\n"
@@ -289,7 +293,7 @@
                "[dn]\nCN = OpenSSL Test CRL CA\n"
                "[v3_ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n"
                "CNF\n"
-               "for alg in rsa p256 ed25519 mldsa65; do\n"
+               "for alg in " algs "; do\n"
                "  rm -f index.txt crlnumber; touch index.txt; echo 01 > crlnumber\n"
                "  case $alg in\n"
                "    rsa) " ossl " genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out $alg.key 2>/dev/null; RMD='-sha256'; CMD='-md sha256' ;;\n"
@@ -305,7 +309,7 @@
                "  " ossl " ca -config ca.cnf -cert $alg.crt -keyfile $alg.key -gencrl -out $alg.crl.pem $CMD 2>/dev/null\n"
                "done\n"))
              (ex (sys-exec (list "/bin/sh" "-c" sh-cmd) ""))
-             (n (chk (fx= (car ex) 0) (cat "openssl CRL gen failed: " (nth 2 ex)) n0))
+             (n (chk (fx= (car ex) 0) (cat "openssl CRL gen failed: " (nth 2 ex)) n0b))
              (now-ex (sys-exec (list "/bin/date" "+%s") ""))
              (now-raw (cadr now-ex))
              (now-s (int (if (and (fx> (len now-raw) 0) (fx= (byte now-raw (fx- (len now-raw) 1)) 10))
@@ -315,7 +319,9 @@
              (n (verify-ossl-alg dir "rsa" opts n))
              (n (verify-ossl-alg dir "p256" opts n))
              (n (verify-ossl-alg dir "ed25519" opts n))
-             (n (verify-ossl-alg dir "mldsa65" opts n))
+             (n (if mldsa-ok
+                  (verify-ossl-alg dir "mldsa65" opts n)
+                  (progn (print "[SKIP] x509_crl_test: OpenSSL ML-DSA-65 CRL interop (ML-DSA-65 not listed by openssl)") n)))
              ;; Reverse direction: verify Alien-built Ed25519 CRL with `openssl crl -verify`
              (pki (build-test-pki))
              (ca-seed (testpki-seed pki))

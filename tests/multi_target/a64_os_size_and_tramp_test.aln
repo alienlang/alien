@@ -222,7 +222,7 @@
     (if (and (not (null oc)) (not (null clang)) (not (null lld)) (not (null qemu)))
       (let ((ho (cat dir "/host_w4b_a64.o")))
         (os-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
-                      "-nostdlib" "-O2" "-Wall" "-Wextra" "-c" csrc "-o" ho))
+                      "-mno-outline-atomics" "-nostdlib" "-O2" "-Wall" "-Wextra" "-c" csrc "-o" ho))
         (os-run-w4b-variant dir oc lld qemu ho o-llsc "llsc")
         (os-run-w4b-variant dir oc lld qemu ho o-lse "lse")
         (os-run-w4b-variant dir oc lld qemu ho o-gc "gc64k"))
