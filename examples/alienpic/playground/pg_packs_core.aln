@@ -83,7 +83,7 @@
             (pack-err (cat "Invalid byte length in manifest for pack: " key)))
            (t
             (let ((eb (int raw-eb)))
-              (put (put (put (put (put (put (put (map) "ok" (j/json-true))
+              (put (put (put (put (put (sk/ok1
                 "file" file)
                 "url" (cat packs-base file))
                 "cacheKey" (cat key ":" sha ":" (str eb)))
@@ -107,7 +107,7 @@
          (pack-err (cat "Pack " file " SHA-256 mismatch: got "
                         (sub g-lo 0 (if (fx< (len g-lo) 12) (len g-lo) 12))
                         ", expected " (sub e-lo 0 12))))
-        (t (put (map) "ok" (j/json-true))))))
+        (t (sk/ok-map)))))
 
   ;; Validate local .alndw / .alnm import metadata against framed-RO lockout and byte caps.
   (def pack-validate-import ((name str) (size i64) (kind str) (framed-ro bool)) -> (map str any)

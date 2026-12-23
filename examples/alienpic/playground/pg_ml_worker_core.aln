@@ -10,13 +10,13 @@
 
   ;; Request ML Wasm export fn with base64 input b64 (decoded to bytes by the host) and resume at pc.
   (def- call-b64 ((fn str) (b64 str) (pc i64) (r any)) -> (map str any)
-    (put (put (put (map) "ok" (j/json-true))
+    (put (sk/ok1
               "call" (put (put (put (map) "fn" fn) "b64" b64) "cap" 65536))
          "k" (put (put (map) "pc" pc) "r" r)))
 
   ;; Request ML Wasm export fn with UTF-8 text input and output buffer cap, resuming at pc.
   (def- call-text ((fn str) (text str) (cap i64) (pc i64)) -> (map str any)
-    (put (put (put (map) "ok" (j/json-true))
+    (put (sk/ok1
               "call" (put (put (put (map) "fn" fn) "text" text) "cap" cap))
          "k" (put (map) "pc" pc)))
 
@@ -100,9 +100,9 @@
                     "workerGen" (if (fixnump gen) gen 0)))
            (pack (s-or msg "packB64")))
       (cond
-        ((fx= (len pack) 0) (done st (put (map) "ok" (j/json-true))))
+        ((fx= (len pack) 0) (done st (sk/ok-map)))
         ((fx= pc 0) (call-b64 "ml_validate_pack" pack 1 nil))
-        ((valid-p res) (done (commit-active st pack "" 0) (put (map) "ok" (j/json-true))))
+        ((valid-p res) (done (commit-active st pack "" 0) (sk/ok-map)))
         (t (fail st (v-err res "Invalid initial ALNM1 pack") nil)))))
 
   ;; IPC_RELEASE / SET_PACK / BOOTSTRAP_PRETRAINED: validate raw transferred pack bytes, optionally activate.
@@ -242,7 +242,7 @@
         ((equal type "GET_PACK") (done st (sk/ok1 "pack_b64" (j/jget-str st "aPack" ""))))
         ((and (equal type "CHECK_CONFIG") (fx= pc 0)) (call-text "ml_check_config" (s-or msg "modelSrc") 65536 1))
         ((equal type "CHECK_CONFIG") (done st (data-reply res -1)))
-        ((equal type "DISCARD_STAGED") (done (clear-staged st) (put (map) "ok" (j/json-true))))
+        ((equal type "DISCARD_STAGED") (done (clear-staged st) (sk/ok-map)))
         ((equal type "PREPARE_STAGED") (on-prepare st msg pc res))
         ((equal type "INIT_PACK") (on-init-pack st msg pc res r))
         ((equal type "TRAIN_STEP") (on-train st msg pc res r))
