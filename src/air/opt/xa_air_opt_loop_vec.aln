@@ -2727,40 +2727,31 @@
                       ((and (not sub-p) (numberp k0) (xa-air-opt-loop-x-p a1 pn t fx)) k0) (t nil))))
         (if (and (numberp k) (>= k -8388608) (<= k 8388608) (fx= (fxand k 7) 0)) (list 1 nil nil (fxshr k 3)) nil)))))
 
-;; Collect all single-result `i64` SSA instruction defs across every block in the function (excluding block params).
-(def xa-air-s3-collect-defs ((blocks vec) (b i64) (nb i64) def-m)
-  (if (fx>= b nb) def-m
-    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
-      (xa-air-s3-collect-defs blocks (fx+ b 1) nb (xa-air-s3-collect-insts insts 0 (vec-len insts) def-m)))))
-
-(def- xa-air-s3-collect-insts ((insts vec) (i i64) (n i64) def-m)
+;; Collect all single-result `i64` SSA instruction defs across every block in the function (in-place `!map`).
+(def xa-air-s3-collect-defs ((blocks vec) (b i64) (nb i64) (def-m !map)) -> !map
+  (if (fx>= b nb) def-m (let ((insts (vec-ref (vec-ref blocks b) 4))) (xa-air-s3-collect-defs blocks (fx+ b 1) nb (xa-air-s3-collect-insts insts 0 (vec-len insts) def-m)))))
+(def- xa-air-s3-collect-insts ((insts vec) (i i64) (n i64) (def-m !map)) -> !map
   (if (fx>= i n) def-m
-    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
-      (xa-air-s3-collect-insts insts (fx+ i 1) n
-        (if (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64"))
-          (put def-m (xa-air-v-dst-name (car ds)) ins)
-          def-m)))))
-
-;; Bounded 3-round unsigned bit-width propagation over function-wide `def-m` (monotone, no phi cycles).
-(def xa-air-s3-prop-uw ((blocks vec) (rounds i64) uw-m valtbl)
-  (if (fx<= rounds 0) uw-m
-    (xa-air-s3-prop-uw blocks (fx- rounds 1) (xa-air-s3-uw-blks blocks 0 (vec-len blocks) uw-m valtbl) valtbl)))
-
-(def- xa-air-s3-uw-blks ((blocks vec) (b i64) (nb i64) uw-m valtbl)
-  (if (fx>= b nb) uw-m
-    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
-      (xa-air-s3-uw-blks blocks (fx+ b 1) nb (xa-air-s3-uw-insts insts 0 (vec-len insts) uw-m valtbl) valtbl))))
-
-(def- xa-air-s3-uw-insts ((insts vec) (i i64) (n i64) uw-m valtbl)
-  (if (fx>= i n) uw-m
-    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
-      (if (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64"))
-        (let* ((d0 (xa-air-v-dst-name (car ds)))
-               (nw (xa-air-s3-inst-uw (str (xa-air-inst-op ins)) (xa-air-inst-args ins) uw-m valtbl))
-               (cur (get uw-m d0)))
-          (xa-air-s3-uw-insts insts (fx+ i 1) n
-            (if (and (fx>= nw 0) (fx< nw 64) (or (null cur) (fx< nw cur))) (put uw-m d0 nw) uw-m) valtbl))
-        (xa-air-s3-uw-insts insts (fx+ i 1) n uw-m valtbl)))))
+    (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1))
+           (ok (and (pairp ds) (null (cdr ds)) (let ((ty (cadr (car ds)))) (or (eq ty 'i64) (equal (if (stringp ty) ty (str ty)) "i64"))))))
+      (xa-air-s3-collect-insts insts (fx+ i 1) n (if ok (put def-m (car (car ds)) ins) def-m)))))
+;; Bounded 3-round unsigned bit-width propagation over function-wide `def-m` (in-place `!map`, early-exit on fixpoint).
+(def- xa-air-s3-uw-loop ((blocks vec) (nb i64) (rounds i64) (b i64) (iv vec) (i i64) (ni i64) (uw-m !map) valtbl chg) -> !map
+  (cond
+    ((fx< i ni)
+     (let* ((ins (vec-ref iv i)) (ds (vec-ref ins 1)))
+       (if (not (and (pairp ds) (null (cdr ds)) (let ((ty (cadr (car ds)))) (or (eq ty 'i64) (equal (if (stringp ty) ty (str ty)) "i64")))))
+         (xa-air-s3-uw-loop blocks nb rounds b iv (fx+ i 1) ni uw-m valtbl chg)
+         (let* ((d0 (car (car ds))) (o (vec-ref ins 2)) (op (if (stringp o) o (str o))) (as (vec-ref ins 3))
+                (u0 (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var)) (get uw-m (xa-air-v-op-arg1 (car as))) nil))
+                (u1 (if (and (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (cadr as)) 'var)) (get uw-m (xa-air-v-op-arg1 (cadr as))) nil))
+                (nw (xa-air-s3-inst-uw-raw op as u0 u1 valtbl))
+                (upd (and (fx>= nw 0) (fx< nw 64) (let ((cur (get uw-m d0))) (or (null cur) (fx< nw cur))))))
+           (xa-air-s3-uw-loop blocks nb rounds b iv (fx+ i 1) ni (if upd (put uw-m d0 nw) uw-m) valtbl (or chg upd))))))
+    ((fx< b nb) (let ((is (vec-ref (vec-ref blocks b) 4))) (xa-air-s3-uw-loop blocks nb rounds (fx+ b 1) is 0 (vec-len is) uw-m valtbl chg)))
+    ((or (not chg) (fx<= rounds 1)) uw-m) (t (xa-air-s3-uw-loop blocks nb (fx- rounds 1) 0 (vec) 0 0 uw-m valtbl nil))))
+;; Propagate unsigned bit-widths across `blocks` for up to `rounds` iterations into linear `!map` `uw-m`.
+(def xa-air-s3-prop-uw ((blocks vec) (rounds i64) (uw-m !map) valtbl) -> !map (if (fx<= rounds 0) uw-m (xa-air-s3-uw-loop blocks (vec-len blocks) rounds 0 (vec) 0 0 uw-m valtbl nil)))
 
 ;; True when `op` is a signed/equality 64-bit integer comparison safe for `shl 3` cancellation under `fits60`.
 (def xa-air-s3-cmp-op-p (op)

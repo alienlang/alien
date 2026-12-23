@@ -1475,21 +1475,21 @@
         (xa-be-x64-dead-pp-drop (cdr xs) dead-mask (cons ins acc))))))
 
 ;; Scan IR recording positions of all local labels `(0 L)` and collecting targets of compact conditional backward jumps (`<= 32` insts).
-(def- xa-be-x64-bk-tgt-scan (xs (pos i64) lpos bk-m)
+(def- xa-be-x64-bk-tgt-scan (xs (pos i64) (lpos !map) (bk-m !map)) -> !map
   (if (null xs)
     bk-m
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((fx= op 0) (xa-be-x64-bk-tgt-scan (cdr xs) (fx+ pos 1) (put lpos (nth 1 ins) pos) bk-m))
         ((or (fx= op 5) (fx= op 6))
-         (let* ((tgt (nth 2 ins)) (tp (if (has lpos tgt) (get lpos tgt) -1)))
+         (let* ((tgt (nth 2 ins)) (tp (get lpos tgt)))
            (xa-be-x64-bk-tgt-scan (cdr xs) (fx+ pos 1) lpos
-             (if (and (fx>= tp 0) (fx<= (fx- pos tp) 32)) (put bk-m tgt t) bk-m))))
+             (if (and (not (null tp)) (fx<= (fx- pos tp) 32)) (put bk-m tgt t) bk-m))))
         (t (xa-be-x64-bk-tgt-scan (cdr xs) (fx+ pos 1) lpos bk-m))))))
 
 ;; Collect single-mov trampoline stubs `(0 L_stub) (1 d s) (7|8 L_join)` preceded by a non-fallthrough terminator
 ;; (`7|8|21`, never `75` `pause` which falls through) and not self-looping (`L_stub != L_join`).
-(def- xa-be-x64-tm-scan (xs prev-term m)
+(def- xa-be-x64-tm-scan (xs prev-term (m !map)) -> !map
   (cond
     ((or (null xs) (null (cdr xs)) (null (cddr xs))) m)
     ((and prev-term (fx= (car (nth 0 xs)) 0) (numberp (nth 1 (nth 0 xs)))
@@ -1505,13 +1505,13 @@
 
 ;; Find all `(L_stub -> t)` entries in `tm-m` whose target `L_join` is immediately preceded by identical `(1 d s)`,
 ;; and hoist `(0 L_stub)` right before that `(1 d s)` while dropping the dead stub `(0 L_stub) (1 d s) (7|8 L_join)`.
-(def- xa-be-x64-tm-find-hits (xs tm-m hits)
+(def- xa-be-x64-tm-find-hits (xs tm-m (hits !map)) -> !map
   (cond
     ((or (null xs) (null (cdr xs))) hits)
-    ((and (fx= (car (nth 0 xs)) 1) (fx= (car (nth 1 xs)) 0) (has tm-m (nth 1 (nth 1 xs))))
-     (let ((e (get tm-m (nth 1 (nth 1 xs)))))
-       (if (and (fx= (nth 1 (nth 0 xs)) (nth 1 e)) (fx= (nth 2 (nth 0 xs)) (nth 2 e)))
-         (xa-be-x64-tm-find-hits (cdr xs) tm-m (put hits (nth 1 (nth 1 xs)) (nth 0 e)))
+    ((and (fx= (car (nth 0 xs)) 1) (fx= (car (nth 1 xs)) 0))
+     (let* ((lj (nth 1 (nth 1 xs))) (e (get tm-m lj)))
+       (if (and (not (null e)) (fx= (nth 1 (nth 0 xs)) (nth 1 e)) (fx= (nth 2 (nth 0 xs)) (nth 2 e)))
+         (xa-be-x64-tm-find-hits (cdr xs) tm-m (put hits lj (nth 0 e)))
          (xa-be-x64-tm-find-hits (cdr xs) tm-m hits))))
     (t (xa-be-x64-tm-find-hits (cdr xs) tm-m hits))))
 
@@ -1521,12 +1521,13 @@
     ((null xs) (reverse acc))
     ((and (fx= (car (car xs)) 0) (has drop-m (nth 1 (car xs))) (pairp (cdr xs)) (pairp (cddr xs)))
      (xa-be-x64-tm-apply (cdr (cddr xs)) hits drop-m acc))
-    ((and (fx= (car (car xs)) 1) (pairp (cdr xs)) (fx= (car (cadr xs)) 0) (has hits (nth 1 (cadr xs))))
-     (xa-be-x64-tm-apply (cdr xs) hits drop-m (cons (car xs) (cons (list 0 (get hits (nth 1 (cadr xs)))) acc))))
+    ((and (fx= (car (car xs)) 1) (pairp (cdr xs)) (fx= (car (cadr xs)) 0))
+     (let ((h (get hits (nth 1 (cadr xs)))))
+       (xa-be-x64-tm-apply (cdr xs) hits drop-m (if (null h) (cons (car xs) acc) (cons (car xs) (cons (list 0 h) acc))))))
     (t (xa-be-x64-tm-apply (cdr xs) hits drop-m (cons (car xs) acc)))))
 
-;; Invert `{L_join -> L_stub}` into `{L_stub -> t}` set for stub dropping.
-(def- xa-be-x64-tm-drop-set (ks hits m)
+;; Build the set of dead trampoline stub labels matched by `hits` over keys `ks`.
+(def- xa-be-x64-tm-drop-set (ks hits (m !map)) -> !map
   (if (null ks) m (xa-be-x64-tm-drop-set (cdr ks) hits (put m (get hits (car ks)) t))))
 
 ;; Tail-merge single-copy trampolines `(0 L_stub) (1 d s) (7 L_join)` into identical `(1 d s) (0 L_join)` fallthroughs.
@@ -1563,25 +1564,25 @@
            (t (xa-be-x64-tdl-body (cdr xs) (fx+ cnt 1) (cons ins acc))))))))
 
 ;; Collect map `{L_latch -> body-list}` for compact loop latches whose backedge targets an earlier label in `lpos`.
-(def- xa-be-x64-tdl-scan (xs (pos i64) lpos m)
+(def- xa-be-x64-tdl-scan (xs (pos i64) (lpos !map) (m !map)) -> !map
   (if (null xs) m
     (let* ((ins (car xs)) (op (car ins)))
       (if (and (fx= op 0) (numberp (nth 1 ins)))
-        (let* ((lbl (nth 1 ins)) (lpos1 (put lpos lbl pos))
+        (let* ((lbl (nth 1 ins)) ((lpos1 !map) (put lpos lbl pos))
                (bd (xa-be-x64-tdl-body (cdr xs) 0 nil))
                (ok (and (not (null bd))
-                        (let* ((rev (reverse bd)) (jcc (cadr rev)) (tgt (nth 2 jcc)))
-                          (and (has lpos1 tgt) (fx<= (get lpos1 tgt) pos))))))
+                        (let* ((rev (reverse bd)) (jcc (cadr rev)) (tp (get lpos1 (nth 2 jcc))))
+                          (and (not (null tp)) (fx<= tp pos))))))
           (xa-be-x64-tdl-scan (cdr xs) (fx+ pos 1) lpos1 (if ok (put m lbl bd) m)))
         (xa-be-x64-tdl-scan (cdr xs) (fx+ pos 1) lpos m)))))
 
 ;; Count unconditional jumps `(7|8 L)` targeting each latch in `tdl-m`.
-(def- xa-be-x64-tdl-jcnt (xs tdl-m cm)
+(def- xa-be-x64-tdl-jcnt (xs tdl-m (cm !map)) -> !map
   (if (null xs) cm
     (let* ((ins (car xs)) (op (car ins)))
       (if (and (or (fx= op 7) (fx= op 8)) (has tdl-m (nth 1 ins)))
-        (let ((l (nth 1 ins)))
-          (xa-be-x64-tdl-jcnt (cdr xs) tdl-m (put cm l (fx+ (if (has cm l) (get cm l) 0) 1))))
+        (let* ((l (nth 1 ins)) (c0 (get cm l)))
+          (xa-be-x64-tdl-jcnt (cdr xs) tdl-m (put cm l (if (null c0) 1 (fx+ c0 1)))))
         (xa-be-x64-tdl-jcnt (cdr xs) tdl-m cm)))))
 
 ;; Replace `(7|8 L)` with the compact latch body whenever `L` has `<= 4` unconditional jump sites.
@@ -1797,7 +1798,7 @@
 
 ;; Single-pass CFG split for forward MV-known-zero analysis: `(list rev-blks lbl-m bad-m)` with each block
 ;; `(list bid rev-insns succ-lbl ft-p)`. Non-local labels, `ref0` jump-table labels, and address-taken labels enter `bad-m`.
-(def- xa-be-x64-mv-fwd-split (xs bid cur-rev nonlbl lbl-m bad-m acc)
+(def- xa-be-x64-mv-fwd-split (xs bid cur-rev nonlbl (lbl-m !map) bad-m acc)
   (if (null xs)
     (let ((acc1 (if (null cur-rev) acc (cons (list bid cur-rev nil nil) acc)))) (list acc1 lbl-m bad-m))
     (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)))
@@ -1854,14 +1855,14 @@
 ;; Populate dense `eff-v`, `in-v`, `has-pred-v` (length `nb + 1`, slot `nb` is a discard sink), `succs-acc`
 ;; (ascending because `cur` is descending `nb-1..0`), and `clr-m` in one pass over `rev-blks`, then hand
 ;; ownership of `in-v` directly to the O(B+E) downward worklist solver.
-(def- xa-be-x64-mv-fwd-prep (cur rev-blks nb lbl-m bad-m sv-m (eff-v !i64-vec) (in-v !i64-vec) (hp-v !i64-vec) succs-acc clr-m)
+(def- xa-be-x64-mv-fwd-prep (cur rev-blks nb lbl-m bad-m sv-m (eff-v !i64-vec) (in-v !i64-vec) (hp-v !i64-vec) succs-acc (clr-m !map))
   (if (null cur)
     (xa-be-x64-mv-fwd-seed 0 nb rev-blks eff-v in-v hp-v (xa-air-list-to-vec succs-acc) clr-m sv-m nil)
     (let* ((blk (car cur)) (bid (nth 0 blk)) (rins (nth 1 blk)) (slbl (nth 2 blk)) (ft-p (nth 3 blk))
            (sum (xa-be-x64-mv-fwd-rev-sum rins bad-m sv-m 1 nil))
            (eff (nth 1 sum))
            (in0 (if (or (fx= bid 0) (nth 0 sum)) 0 1))
-           (cm1 (if (nth 2 sum) (put clr-m bid t) clr-m))
+           ((cm1 !map) (if (nth 2 sum) (put clr-m bid t) clr-m))
            (ft-bid (if (and ft-p (fx< (fx+ bid 1) nb)) (fx+ bid 1) -1))
            (tb0 (if (null slbl) nil (get lbl-m slbl)))
            (tbid (if (null tb0) -1 tb0))
@@ -2694,83 +2695,84 @@
                    (and (eq (xa-air-v-op-tag a1) 'imm-i) (numberp (xa-air-v-op-arg1 a1))
                         (not (f64p (xa-air-v-op-arg1 a1))) (= (mod (xa-air-v-op-arg1 a1) 8) 0))))))))
 
-;; Count incoming CFG edges into each block ID across `blks[b..nb)` into `!map` `pc`.
-(def- xa-be-x64-scd-pred-args (args bmap (pc !map)) -> !map
-  (if (null args) pc
-    (let* ((a (car args)) (tg (xa-air-v-op-tag a))
-           (bref (cond ((eq tg 'blk-ref) a)
-                       ((and (eq tg 'sw-arm) (eq (xa-air-v-op-tag (nth 2 a)) 'blk-ref)) (nth 2 a))
-                       (t nil)))
-           (tid (if (null bref) nil (get bmap (nth 1 bref)))))
-      (xa-be-x64-scd-pred-args (cdr args) bmap
-        (if (numberp tid) (let ((c (get pc tid))) (put pc tid (if (null c) 1 (fx+ c 1)))) pc)))))
+;; Decode a terminator operand `a` to its target block id in `[0, nb)`, else `-1`.
+(def- xa-be-x64-scd-arg-tid (a bmap (nb i64)) -> i64
+  (let* ((tg (xa-air-v-op-tag a))
+         (bref (cond ((eq tg 'blk-ref) a) ((and (eq tg 'sw-arm) (eq (xa-air-v-op-tag (nth 2 a)) 'blk-ref)) (nth 2 a)) (t nil)))
+         (tid (if (null bref) nil (get bmap (nth 1 bref)))))
+    (if (and (numberp tid) (fx>= tid 0) (fx< tid nb)) tid -1)))
+;; Count incoming CFG edges in terminator `args` into dense `!i64-vec` `pc`.
+(def- xa-be-x64-scd-pred-args (args bmap (nb i64) (pc !i64-vec)) -> !i64-vec
+  (if (null args) pc (let ((tid (xa-be-x64-scd-arg-tid (car args) bmap nb))) (xa-be-x64-scd-pred-args (cdr args) bmap nb (if (fx>= tid 0) (i64-vec-set pc tid (fx+ (i64-vec-ref pc tid) 1)) pc)))))
+;; Count incoming CFG edges in terminator `args` into sparse `!map` `pc`.
+(def- xa-be-x64-scd-pred-args-m (args bmap (nb i64) (pc !map)) -> !map
+  (if (null args) pc (let ((tid (xa-be-x64-scd-arg-tid (car args) bmap nb))) (xa-be-x64-scd-pred-args-m (cdr args) bmap nb (if (fx>= tid 0) (let ((c (get pc tid))) (put pc tid (if (numberp c) (fx+ c 1) 1))) pc)))))
+;; Accumulate per-block incoming CFG edge counts across `blks[b..nb)` into dense `!i64-vec` `pc`.
+(def- xa-be-x64-scd-pred-blks ((blks vec) (b i64) (nb i64) bmap (pc !i64-vec)) -> !i64-vec
+  (if (fx>= b nb) pc (let ((tm (xa-air-blk-term (vec-ref blks b)))) (xa-be-x64-scd-pred-blks blks (fx+ b 1) nb bmap (if (null tm) pc (xa-be-x64-scd-pred-args (xa-air-term-args tm) bmap nb pc))))))
+;; Accumulate per-block incoming CFG edge counts across `blks[b..nb)` into sparse `!map` `pc`.
+(def- xa-be-x64-scd-pred-blks-m ((blks vec) (b i64) (nb i64) bmap (pc !map)) -> !map
+  (if (fx>= b nb) pc (let ((tm (xa-air-blk-term (vec-ref blks b)))) (xa-be-x64-scd-pred-blks-m blks (fx+ b 1) nb bmap (if (null tm) pc (xa-be-x64-scd-pred-args-m (xa-air-term-args tm) bmap nb pc))))))
 
-;; Count predecessor edges targeting each block id across `blks[b..nb)`.
-(def- xa-be-x64-scd-pred-blks ((blks vec) (b i64) (nb i64) bmap (pc !map)) -> !map
-  (if (fx>= b nb) pc
-    (let ((tm (xa-air-blk-term (vec-ref blks b))))
-      (xa-be-x64-scd-pred-blks blks (fx+ b 1) nb bmap
-        (if (null tm) pc (xa-be-x64-scd-pred-args (xa-air-term-args tm) bmap pc))))))
-
-;; True when instruction vector `iv[i..n)` contains any call instruction.
+;; True when instruction vector `iv[i..n)` contains any call instruction (zero `str` allocation).
 (def- xa-be-x64-scd-has-call-p ((iv vec) (i i64) (n i64)) -> bool
   (cond
     ((fx>= i n) nil)
-    ((let ((op (str (xa-air-inst-op (vec-ref iv i)))))
-       (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo"))) t)
+    ((let ((op (xa-air-inst-op (vec-ref iv i))))
+       (if (stringp op) (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo"))
+         (or (eq op 'call) (eq op 'call.u) (eq op 'call.rt) (eq op 'call.clo)))) t)
     (t (xa-be-x64-scd-has-call-p iv (fx+ i 1) n))))
 
 ;; True when block `bid` is a cold/unreachable/trap or tiny early-return sink block.
 (def- xa-be-x64-scd-cold-sink-p ((bid i64) (blks vec)) -> bool
-  (let* ((blk (vec-ref blks bid)) (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))))
-    (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (equal top "trap") (equal top "unreachable")
-        (and (equal top "ret") (fx<= (vec-len (xa-air-blk-insts blk)) 2)))))
+  (let* ((blk (vec-ref blks bid)) (tm (xa-air-blk-term blk)) (top (if (null tm) nil (xa-air-term-op tm))))
+    (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (eq top 'trap) (equal top "trap")
+        (eq top 'unreachable) (equal top "unreachable")
+        (and (or (eq top 'ret) (equal top "ret")) (fx<= (vec-len (xa-air-blk-insts blk)) 2)))))
 ;; When `jid` is a short unconditional jump trampoline `(jump X)` (`<= 2` insts), return block id `X`, else `-1`.
 (def- xa-be-x64-scd-join-next ((jid i64) (blks vec) bmap) -> i64
   (let* ((jb (vec-ref blks jid)) (jtm (xa-air-blk-term jb)))
-    (if (and (not (null jtm)) (equal (str (xa-air-term-op jtm)) "jump") (fx<= (vec-len (xa-air-blk-insts jb)) 2))
+    (if (and (not (null jtm)) (let ((top (xa-air-term-op jtm))) (or (eq top 'jump) (equal top "jump")))
+             (fx<= (vec-len (xa-air-blk-insts jb)) 2))
       (let ((t2 (get bmap (nth 1 (car (xa-air-term-args jtm)))))) (if (and (numberp t2) (not (fx= t2 jid))) t2 -1)) -1)))
 ;; Match a 1..4-block single-pred guarded call chain `rest = [b1 .. b_k b_join ...]` branched from `b0` (`t0`/`f0`).
 (def- xa-be-x64-scd-chain (rest (t0 i64) (f0 i64) (blks vec) bmap pc align-m (step i64) sunk-rev)
-  (if (or (fx> step 4) (null rest) (null (cdr rest)))
-    nil
-    (let* ((bk (car rest))
-           (blk (vec-ref blks bk))
-           (at (xa-air-blk-attrs blk))
-           (tm (xa-air-blk-term blk))
-           (top (if (null tm) "" (str (xa-air-term-op tm))))
-           (iv (xa-air-blk-insts blk))
-           (ni (vec-len iv))
+  (if (or (fx> step 4) (null rest) (null (cdr rest))) nil
+    (let* ((bk (car rest)) (blk (vec-ref blks bk)) (at (xa-air-blk-attrs blk))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) nil (xa-air-term-op tm)))
+           (iv (xa-air-blk-insts blk)) (ni (vec-len iv))
            (hd (car (if (null sunk-rev) rest (reverse sunk-rev))))
            (join-id (cond ((equal hd t0) f0) ((equal hd f0) t0) (t -1)))
-           (cold1-p (and (fx= step 1) (xa-air-v-has-attr-p at "cold") (equal (get pc bk) 1) (fx<= ni 12))))
+           (pb (xa-dense-i64-at pc bk 0))
+           (cold1-p (and (fx= step 1) (xa-air-v-has-attr-p at "cold") (fx= pb 1) (fx<= ni 12))))
       (if (or (fx< join-id 0) (fx<= bk 0) (and (not (null align-m)) (has align-m bk))
               (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks join-id)) "cold")
               (and (not cold1-p) (xa-air-v-has-attr-p at "cold"))
               (xa-air-v-has-attr-p at "handler")
               (xa-air-v-has-attr-p at "loop-header") (fx> ni 16) (and (fx= step 1) (fx<= ni 0))
               (if (fx= step 1)
-                (or (not (equal (get pc bk) 1)) (and (not cold1-p) (not (xa-be-x64-scd-has-call-p iv 0 ni))))
-                (let ((c (get pc bk))) (or (null c) (fx> c 2))))) nil
+                (or (not (fx= pb 1)) (and (not cold1-p) (not (xa-be-x64-scd-has-call-p iv 0 ni))))
+                (or (fx= pb 0) (fx> pb 2)))) nil
         (let* ((nx (cadr rest)) (s1 (cons bk sunk-rev))
                (join2 (xa-be-x64-scd-join-next join-id blks bmap))
-               (at-join (or (equal nx join-id) (and (fx>= join2 0) (equal nx join2)))))
+               (at-join (or (equal nx join-id) (and (fx>= join2 0) (equal nx join2))))
+               (is-br (or (eq top 'br) (equal top "br"))))
           (cond
-            ((and (equal top "jump") at-join
+            ((and (or (eq top 'jump) (equal top "jump")) at-join
                   (let ((jt (get bmap (nth 1 (car (xa-air-term-args tm))))))
                     (or (equal jt join-id) (and (fx>= join2 0) (equal jt join2))))) (cons s1 (cdr rest)))
-            ((and cold1-p (equal top "br") at-join
+            ((and cold1-p is-br at-join
                   (let* ((a1 (xa-air-term-args tm))
                          (x0 (get bmap (nth 1 (nth 1 a1)))) (x1 (get bmap (nth 1 (nth 2 a1)))))
                     (or (and (equal x0 join-id) (xa-be-x64-scd-cold-sink-p x1 blks))
                         (and (equal x1 join-id) (xa-be-x64-scd-cold-sink-p x0 blks))))) (cons s1 (cdr rest)))
-            ((and (not cold1-p) (equal top "ret") (fx> step 1) (fx< step 4) (not at-join) (equal (get pc nx) 1))
+            ((and (not cold1-p) (or (eq top 'ret) (equal top "ret")) (fx> step 1) (fx< step 4) (not at-join) (fx= (xa-dense-i64-at pc nx 0) 1))
              (xa-be-x64-scd-chain (cdr rest) t0 f0 blks bmap pc align-m (fx+ step 1) s1))
-            ((and (not cold1-p) (equal top "br") at-join
+            ((and (not cold1-p) is-br at-join
                   (let* ((a1 (xa-air-term-args tm))
                          (x0 (get bmap (nth 1 (nth 1 a1)))) (x1 (get bmap (nth 1 (nth 2 a1)))))
                     (and (not (equal x0 join-id)) (not (equal x1 join-id))))) (cons s1 (cdr rest)))
-            ((and (not cold1-p) (equal top "br") (fx< step 4)
+            ((and (not cold1-p) is-br (fx< step 4)
                   (let* ((a1 (xa-air-term-args tm)) (nx2 (if (pairp (cddr rest)) (car (cddr rest)) -1))
                          (x0 (get bmap (nth 1 (nth 1 a1)))) (x1 (get bmap (nth 1 (nth 2 a1)))))
                     (or (and (equal x0 nx) (xa-be-x64-scd-cold-sink-p x1 blks))
@@ -2783,7 +2785,8 @@
 (def- xa-be-x64-scd-walk (ord (blks vec) bmap pc align-m hot-rev cold-rev)
   (if (null ord) (xa-rev-prepend hot-rev (reverse cold-rev))
     (let* ((b0 (car ord)) (tm0 (xa-air-blk-term (vec-ref blks b0)))
-           (br0 (and (pairp (cdr ord)) (pairp (cddr ord)) (not (null tm0)) (equal (str (xa-air-term-op tm0)) "br")))
+           (br0 (and (pairp (cdr ord)) (pairp (cddr ord)) (not (null tm0))
+                     (let ((top (xa-air-term-op tm0))) (or (eq top 'br) (equal top "br")))))
            (a0 (if br0 (xa-air-term-args tm0) nil))
            (t0 (if br0 (get bmap (nth 1 (nth 1 a0))) nil)) (f0 (if br0 (get bmap (nth 1 (nth 2 a0))) nil))
            (ch1 (if (and (numberp t0) (numberp f0) (or (equal (cadr ord) t0) (equal (cadr ord) f0)))
@@ -2801,9 +2804,11 @@
 
 ;; Reorder `ord` by sinking 1..3-block single-predecessor guarded call-diamond arms after the hot fall-through.
 (def xa-be-x64-sink-call-diamonds (ord (blks vec) bmap align-m)
-  (if (or (null ord) (null (cdr ord)) (null (cddr ord)))
-    ord
-    (let* (((pc0 !map) (map)) (pc (xa-be-x64-scd-pred-blks blks 0 (vec-len blks) bmap pc0)))
+  (if (or (null ord) (null (cdr ord)) (null (cddr ord))) ord
+    (let* ((nb (vec-len blks))
+           (pc (if (xa-dense-alloc-ok-p nb)
+                 (xa-be-x64-scd-pred-blks blks 0 nb bmap (i64-vec-make nb 0))
+                 (xa-be-x64-scd-pred-blks-m blks 0 nb bmap (map)))))
       (xa-be-x64-scd-walk ord blks bmap pc align-m nil nil))))
 
 ;; Binary-search sorted disjoint range vector `sv` for the largest index `i` in `[lo, hi]` with `(car (at sv i)) <= ts` covering `[ts, te]`; returns index >= 0 or -1.
@@ -2826,7 +2831,7 @@
     (let* ((d (car drs)) (idx (xa-be-x64-sttr-covers-one sv lo hi (car d) (cdr d) -1)))
       (if (fx< idx 0) nil (xa-be-x64-sttr-covers-p sv idx hi (cdr drs))))))
 ;; Build `vid -> range-data` map ONLY for vregs in `want` (`'src` gets `(lo . hi)` for 1-range or `vec` for multi-range; `'dst` gets raw list).
-(def- xa-be-x64-sttr-iv-map (ivs want acc)
+(def- xa-be-x64-sttr-iv-map (ivs want (acc !map)) -> !map
   (if (null ivs) acc
     (let* ((iv (car ivs)) (vid (xa-air-ra-iv-vid iv)) (wk (get want vid)))
       (xa-be-x64-sttr-iv-map (cdr ivs) want
@@ -2837,14 +2842,13 @@
               ((eq wk 'dst) (put acc vid rs))
               ((null (cdr rs)) (put acc vid (car rs)))
               (t (put acc vid (xa-air-list-to-vec rs))))))))))
-;; Collect candidate narrow `l.trunc (type i8|i16|i32) (var src)` defs in `iv[i..n)` into `cand` (`t -> (cons w src)`).
-(def- xa-be-x64-sttr-coll-iv (iv i n valtbl acc)
+;; Collect candidate narrow `l.trunc (type i8|i16|i32) (var src)` defs in `iv[i..n)` into `!map` `cand` (`t -> (cons w src)`).
+(def- xa-be-x64-sttr-coll-iv (iv i n valtbl (acc !map)) -> !map
   (if (fx>= i n) acc
     (let* ((ins (xa-air-v-inst-at iv i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
-           (op (if (and (pairp ds) (null (cdr ds)) (pairp as) (pairp (cdr as)) (null (cdr (cdr as))))
-                 (str (xa-air-inst-op ins)) "")))
+           (raw-op (if (and (pairp ds) (null (cdr ds)) (pairp as) (pairp (cdr as)) (null (cdr (cdr as)))) (xa-air-inst-op ins) nil)))
       (xa-be-x64-sttr-coll-iv iv (fx+ i 1) n valtbl
-        (if (and (equal op "l.trunc") (eq (xa-air-v-op-tag (car as)) 'imm-type) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+        (if (and (or (eq raw-op 'l.trunc) (equal raw-op "l.trunc")) (eq (xa-air-v-op-tag (car as)) 'imm-type) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
           (let* ((d0 (car ds)) (dnm (xa-air-v-dst-name d0)) (dty (str (xa-air-v-param-type d0)))
                  (w (xa-be-x64-zext-width dty)) (mty (str (xa-air-v-op-arg1 (car as))))
                  (src (xa-air-v-op-arg1 (nth 1 as)))
@@ -2853,15 +2857,15 @@
               (put acc dnm (cons w src)) acc))
           acc)))))
 ;; Collect candidate narrow `l.trunc` defs across all blocks `blks[b..nb)`.
-(def- xa-be-x64-sttr-coll-blks (blks b nb valtbl acc)
+(def- xa-be-x64-sttr-coll-blks (blks b nb valtbl (acc !map)) -> !map
   (if (fx>= b nb) acc
     (let ((iv (xa-air-blk-insts (xa-air-v-blk-at blks b))))
       (xa-be-x64-sttr-coll-blks blks (fx+ b 1) nb valtbl (xa-be-x64-sttr-coll-iv iv 0 (xa-air-v-ninsts iv) valtbl acc)))))
 ;; Disqualify any `l.trunc` candidate in `cand` used outside the value slot of a matching-width `l.store`/`l.store.vol`/`l.storex`.
 (def- xa-be-x64-sttr-chk-inst (ins cand bad)
-  (let* ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
-         (is-sx (equal op "l.storex"))
-         (is-st (or is-sx (equal op "l.store") (equal op "l.store.vol"))))
+  (let* ((raw-op (xa-air-inst-op ins)) (as (xa-air-inst-args ins))
+         (is-sx (or (eq raw-op 'l.storex) (equal raw-op "l.storex")))
+         (is-st (or is-sx (eq raw-op 'l.store) (equal raw-op "l.store") (eq raw-op 'l.store.vol) (equal raw-op "l.store.vol"))))
     (if (and is-st (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type))
       (let* ((rem (cdr as)) (nrem (xa-list-len rem))
              (ar-ok (if is-sx (or (fx= nrem 4) (fx= nrem 5)) (fx= nrem 3))))

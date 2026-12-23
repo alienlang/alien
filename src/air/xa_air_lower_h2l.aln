@@ -212,11 +212,22 @@
              (d (if (fx< i (xa-air-v-ninsts insts)) (xa-air-v-inst-at insts i) nil))
              (ds (if (null d) nil (xa-air-inst-dsts d))))
         (if (and (pairp ds) (equal (xa-air-v-dst-name (car ds)) vn)) d nil)))))
-;; True when `ins` may reach a safepoint or a call: a call, an allocation, a barrier store (`l.store.wb`, whose
-;; remembered-set slow path is a call) or any AIR-H op.
+;; True when `ins` may reach a safepoint or a call: a call, an allocation, a barrier store (`l.store.wb`), or any AIR-H op.
 (def xa-air-l-r1w-call-ins-p (ins)
-  (let ((o (str (xa-air-inst-op ins))))
-    (or (xa-air-v-any-call-op-p o) (string-eq-at o 0 "l.alloc") (equal o "l.store.wb") (string-eq-at o 0 "h."))))
+  (let* ((o0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins)))
+         (o (if (stringp o0) o0 (str o0)))
+         (n (len o)))
+    (if (fx< n 2) nil
+      (let ((c0 (byte o 0)))
+        (cond
+          ((fx= c0 108)
+           (if (fx< n 7) nil
+             (let ((c2 (byte o 2)))
+               (or (and (fx= c2 97) (string-eq-at o 0 "l.alloc"))
+                   (and (fx= c2 115) (fx= n 10) (equal o "l.store.wb"))))))
+          ((fx= c0 99) (xa-air-v-any-call-op-p o))
+          ((fx= c0 104) (fx= (byte o 1) 46))
+          (t nil))))))
 ;; True when an instruction of `insts[i..n)` satisfies xa-air-l-r1w-call-ins-p.
 (def- xa-air-l-r1w-calls-p (insts i n)
   (cond
@@ -1993,89 +2004,30 @@
 ;; Populates dense predecessor vector `pv` from `preds-m` over `0..nb-1`.
 (def- xa-air-opt-idom-pv-loop (preds-m (b i64) (nb i64) (pv !vec)) -> !vec
   (if (fx>= b nb) pv (xa-air-opt-idom-pv-loop preds-m (fx+ b 1) nb (vec-set pv b (get preds-m b)))))
-;; 6-register-arg CHK dominator intersection caching `rnv[f1]`/`rnv[f2]` (1 load/step; stores result in `idv[len - 1]`).
-(def- xa-air-opt-idom-d-inter2 ((f1 i64) (f2 i64) (r1 i64) (r2 i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
-  (cond
-    ((fx= f1 f2) (i64-vec-set idv (fx- (i64-vec-len idv) 1) f1))
-    ((or (fx= f1 0) (fx= f2 0)) (i64-vec-set idv (fx- (i64-vec-len idv) 1) 0))
-    ((fx> r1 r2)
-     (let ((nf1 (i64-vec-ref idv f1)))
-       (xa-air-opt-idom-d-inter2 nf1 f2 (i64-vec-ref rnv nf1) r2 idv rnv)))
-    (t
-     (let ((nf2 (i64-vec-ref idv f2)))
-       (xa-air-opt-idom-d-inter2 f1 nf2 r1 (i64-vec-ref rnv nf2) idv rnv)))))
-;; Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
-;; Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur == 0` is absorbing.
-(def- xa-air-opt-idom-d-merge (ps (cur i64) (idv !i64-vec) (rnv i64-vec) (nb i64)) -> !i64-vec
-  (if (or (null ps) (fx= cur 0)) (i64-vec-set idv (fx+ nb 1) cur)
-    (let ((p (car ps)))
-      (if (fx< (i64-vec-ref idv p) 0)
-        (xa-air-opt-idom-d-merge (cdr ps) cur idv rnv nb)
-        (let (((v1 !i64-vec) (xa-air-opt-idom-d-inter2 p cur (i64-vec-ref rnv p) (i64-vec-ref rnv cur) idv rnv)))
-          (xa-air-opt-idom-d-merge (cdr ps) (i64-vec-ref v1 (fx+ nb 1)) v1 rnv nb))))))
-;; Find first processed predecessor in `ps` and merge the rest into `idv[nb + 1]` (-1 if none processed).
-(def- xa-air-opt-idom-d-first (ps (idv !i64-vec) (rnv i64-vec) (nb i64)) -> !i64-vec
-  (cond
-    ((null ps) (i64-vec-set idv (fx+ nb 1) -1))
-    ((fx>= (i64-vec-ref idv (car ps)) 0) (xa-air-opt-idom-d-merge (cdr ps) (car ps) idv rnv nb))
-    (t (xa-air-opt-idom-d-first (cdr ps) idv rnv nb))))
-;; 5-register-arg `!i64-vec` CHK dominator RPO sweep (slot `nb` = changed flag, slot `nb + 1` = scratch result).
-(def- xa-air-opt-idom-d-step (rpo (pv vec) (nb i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
-  (if (null rpo) idv
-    (let* ((nb0 (car rpo)) (ps0 (if (fx= nb0 0) nil (vec-ref pv nb0))))
-      (cond
-        ((null ps0) (xa-air-opt-idom-d-step (cdr rpo) pv nb idv rnv))
-        ((null (cdr ps0))
-         (let ((p0 (car ps0)))
-           (if (or (fx< (i64-vec-ref idv p0) 0) (fx= (i64-vec-ref idv nb0) p0))
-             (xa-air-opt-idom-d-step (cdr rpo) pv nb idv rnv)
-             (xa-air-opt-idom-d-step (cdr rpo) pv nb (i64-vec-set (i64-vec-set idv nb0 p0) nb 1) rnv))))
-        (t
-         (let* (((v1 !i64-vec) (xa-air-opt-idom-d-first ps0 idv rnv nb))
-                (cur (i64-vec-ref v1 (fx+ nb 1))))
-           (if (or (fx< cur 0) (fx= (i64-vec-ref v1 nb0) cur))
-             (xa-air-opt-idom-d-step (cdr rpo) pv nb v1 rnv)
-             (xa-air-opt-idom-d-step (cdr rpo) pv nb (i64-vec-set (i64-vec-set v1 nb0 cur) nb 1) rnv))))))))
-;; Converges dense CHK dominators in place over `idv[0..nb)` (slot `nb` is the per-sweep changed flag).
-(def- xa-air-opt-idom-d-fix (rpo (pv vec) (nb i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
-  (let (((v1 !i64-vec) (xa-air-opt-idom-d-step rpo pv nb (i64-vec-set idv nb 0) rnv)))
-    (if (fx= (i64-vec-ref v1 nb) 0) v1 (xa-air-opt-idom-d-fix rpo pv nb v1 rnv))))
 ;; Materializes converged dense `idv` into a `!map` (`b -> idom(b)`) once at the end of dominator computation.
 (def xa-air-opt-idom-d-tomap (rpo idv (m !map)) -> !map
-  (if (null rpo)
-    m
+  (if (null rpo) m
     (let* ((b (car rpo)) (d (i64-vec-ref idv b)))
       (xa-air-opt-idom-d-tomap (cdr rpo) idv (if (fx>= d 0) (put m b d) m)))))
-;; Computes the exact CHK immediate-dominator table directly as a dense `!i64-vec` (`nb + 2 <= xa-dense-mut-cap`),
-;; falling back to map-based `xa-air-v-compute-idom-loop` when `nb + 2` exceeds the Stage-0 or native cap.
+;; Computes the exact CHK immediate-dominator table directly as a dense `!i64-vec` (`nb + 10 <= xa-dense-mut-cap`), else O(E log V) sparse map.
 (def xa-air-opt-idom-dense-pv-v (rpo (pv vec) (nb i64) rnv)
-  (cond
-    ((fx<= nb 0) (i64-vec-make 0 0))
-    ((not (xa-dense-idom-ok-p nb))
-     (xa-air-v-compute-idom-loop rpo (xa-air-opt-pv-to-map pv 0 nb (map)) (put (map) 0 0)
-       (if (mapp rnv) rnv (xa-air-opt-build-rpo-num rpo 0 (map)))))
-    ((null rpo) (i64-vec-make (fx+ nb 2) -1))
-    ((and (null (cdr rpo)) (fx= (car rpo) 0)) (i64-vec-set (i64-vec-make (fx+ nb 2) -1) 0 0))
-    (t (xa-air-opt-idom-d-fix rpo pv nb (i64-vec-set (i64-vec-make (fx+ nb 2) -1) 0 0) rnv))))
-;; Computes the exact CHK immediate-dominator map directly from dense predecessor vector `pv` (zero `preds-m` copy).
+  (cond ((fx<= nb 0) (i64-vec-make 0 0))
+        ((not (xa-dense-idom-ok-p nb)) (xa-air-opt-idom-s-run rpo pv rnv))
+        ((null rpo) (i64-vec-make (fx+ nb 2) -1))
+        ((and (null (cdr rpo)) (fx= (car rpo) 0)) (i64-vec-set (i64-vec-make (fx+ nb 2) -1) 0 0))
+        (t (xa-air-opt-idom-d-run rpo pv nb rnv))))
+;; Computes the exact CHK immediate-dominator map directly from dense predecessor vector `pv` (O(E log V) both dense & sparse).
 (def xa-air-opt-idom-dense-pv (rpo (pv vec) (nb i64) rnv)
-  (cond
-    ((null rpo) (map))
-    ((and (null (cdr rpo)) (fx= (car rpo) 0)) (put (map) 0 0))
-    ((not (xa-dense-idom-ok-p nb))
-     (xa-air-v-compute-idom-loop rpo (xa-air-opt-pv-to-map pv 0 nb (map)) (put (map) 0 0)
-       (if (mapp rnv) rnv (xa-air-opt-build-rpo-num rpo 0 (map)))))
-    (t
-     (let (((idv !i64-vec) (xa-air-opt-idom-d-fix rpo pv nb (i64-vec-set (i64-vec-make (fx+ nb 2) -1) 0 0) rnv)))
-       (xa-air-opt-idom-d-tomap rpo idv (map))))))
-;; Computes the exact Cooper-Harvey-Kennedy immediate-dominator map using dense `!i64-vec` tables for `nb <= dense-cap`.
+  (cond ((null rpo) (map))
+        ((and (null (cdr rpo)) (fx= (car rpo) 0)) (put (map) 0 0))
+        ((not (xa-dense-idom-ok-p nb)) (xa-air-opt-idom-s-run rpo pv rnv))
+        (t (xa-air-opt-idom-d-tomap rpo (xa-air-opt-idom-d-run rpo pv nb rnv) (map)))))
+;; Computes the exact Cooper-Harvey-Kennedy immediate-dominator map (dense `!i64-vec` natively up to cap, else O(E log V) sparse map).
 (def xa-air-opt-idom-dense (rpo preds-m (nb i64) rnv)
   (cond
     ((null rpo) (map))
     ((and (null (cdr rpo)) (fx= (car rpo) 0)) (put (map) 0 0))
-    ((not (xa-dense-idom-ok-p nb))
-     (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0)
-       (if (mapp rnv) rnv (xa-air-opt-build-rpo-num rpo 0 (map)))))
+    ((or (xa-stage0-p) (not (xa-dense-idom-ok-p nb))) (xa-air-opt-idom-s-run rpo preds-m rnv))
     (t (xa-air-opt-idom-dense-pv rpo (xa-air-opt-idom-pv-loop preds-m 0 nb (xa-air-mk-vec-fill nb nil)) nb rnv))))
 ;; True when every successor in `ss` has strictly greater RPO rank than `ru`.
 (def- xa-air-wproof-dag-succs-p (ss (ru i64) (rnv i64-vec)) -> bool
@@ -2673,19 +2625,26 @@
 ;; Rewrite instructions of one block under `(rm um wm)`, updating `rm` with freshly defined intervals.
 (def- xa-air-r2-dom-insts ((insts vec) (i i64) (n i64) rm um wm len-m def-m vt acc chg)
   (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) insts) rm chg)
-    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins)))
-           (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
-           (one (and (pairp ds) (null (cdr ds))))
-           (dty (if one (str (xa-air-v-param-type (car ds))) ""))
-           (ev (if (and one (equal dty "b1")) (xa-air-r2-eval-cmp op as rm um wm len-m def-m) -1)))
-      (if (fx>= ev 0)
-        (let ((nins (xa-air-mk-inst ds "l.eq"
-                      (if (fx= ev 1) (list (xa-air-iop 0) (xa-air-iop 0)) (list (xa-air-iop 0) (xa-air-iop 1)))
-                      (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
-          (xa-air-r2-dom-insts insts (fx+ i 1) n rm um wm len-m def-m vt (cons nins acc) t))
-        (let* ((iv (if (and one (equal dty "i64")) (xa-air-r2-inst-iv op as rm vt) nil))
-               (rm1 (if (null iv) rm (put rm (xa-air-v-dst-name (car ds)) iv))))
-          (xa-air-r2-dom-insts insts (fx+ i 1) n rm1 um wm len-m def-m vt (cons ins acc) chg))))))
+    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins))
+           (one (and (pairp ds) (null (cdr ds)))))
+      (if (not one)
+        (xa-air-r2-dom-insts insts (fx+ i 1) n rm um wm len-m def-m vt (if chg (cons ins acc) acc) chg)
+        (let* ((dt0 (xa-air-v-param-type (car ds)))
+               (is-b1 (or (eq dt0 'b1) (and (stringp dt0) (equal dt0 "b1"))))
+               (is-i64 (and (not is-b1) (or (eq dt0 'i64) (and (stringp dt0) (equal dt0 "i64"))))))
+          (if (and (not is-b1) (not is-i64))
+            (xa-air-r2-dom-insts insts (fx+ i 1) n rm um wm len-m def-m vt (if chg (cons ins acc) acc) chg)
+            (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (as (xa-air-inst-args ins))
+                   (ev (if is-b1 (xa-air-r2-eval-cmp op as rm um wm len-m def-m) -1)))
+              (if (fx>= ev 0)
+                (let* ((nins (xa-air-mk-inst ds "l.eq"
+                               (if (fx= ev 1) (list (xa-air-iop 0) (xa-air-iop 0)) (list (xa-air-iop 0) (xa-air-iop 1)))
+                               (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+                       (pre (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
+                  (xa-air-r2-dom-insts insts (fx+ i 1) n rm um wm len-m def-m vt (cons nins pre) t))
+                (let* ((iv (if is-i64 (xa-air-r2-inst-iv op as rm vt) nil))
+                       (rm1 (if (null iv) rm (put rm (xa-air-v-dst-name (car ds)) iv))))
+                  (xa-air-r2-dom-insts insts (fx+ i 1) n rm1 um wm len-m def-m vt (if chg (cons ins acc) acc) chg))))))))))
 ;; Multi-predecessor `l.ult` parameter intersection (covers Python-style negative-index wrap joins `els_1 + lb_3 -> lb_2(p0)`):
 ;; if `b` has 1 `i64` param `p0`, is not a loop-header/handler, and EVERY incoming edge `p -> b` comes from the true branch
 ;; of `(br (l.ult a_j L) (blk-ref b (a_j)) _)` with the exact same upper bound `L` (`len-m` or small const), then `p0 <u L`!
@@ -2714,8 +2673,8 @@
         ((equal l1 lim) (xa-air-r2-all-preds-ult (cdr ps) blocks bnm def-m len-m lim))
         (t nil)))))
 
-(def- xa-air-r2-refine-multi (blk (b i64) blocks preds-m def-m len-m st)
-  (let ((bps (xa-air-blk-params blk)) (ps (get preds-m b)))
+(def- xa-air-r2-refine-multi (blk (b i64) blocks pv def-m len-m st)
+  (let ((bps (xa-air-blk-params blk)) (ps (if (vecp pv) (vec-ref pv b) (get pv b))))
     (if (or (null ps) (not (pairp bps)) (pairp (cdr bps))
             (not (equal (str (xa-air-v-param-type (car bps))) "i64"))
             (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))
@@ -2723,41 +2682,61 @@
       (let ((lim (xa-air-r2-all-preds-ult ps blocks (str (xa-air-blk-name blk)) def-m len-m nil)))
         (if (null lim) st
           (xa-air-r2-add-ult (xa-air-v-param-name (car bps)) lim len-m def-m (nth 0 st) (nth 1 st) (nth 2 st)))))))
-;; RPO dominator walk for post-PTW bounds-check & interval folding (resets on handlers & instruction-edge targets).
-(def- xa-air-r2-dom-walk (rpo (blocks vec) idom pred-cnt preds-m inst-tgts len-m def-m vt ex-m edits chg)
+;; Step one block inside R2 post-dominator walk, returning `(list edits chg exv)`.
+(def- xa-air-r2-dom-step ((b i64) (blocks vec) idom pred-cnt pv inst-tgts len-m def-m vt pst edits chg)
+  (let* ((blk (vec-ref blocks b))
+         (is-h (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+                   (and (fx> (map-len inst-tgts) 0) (has inst-tgts (str (xa-air-blk-name blk))))))
+         (pid (if (or (fx= b 0) is-h) nil (xa-air-opt-dp-idom-at idom b)))
+         (pc-b (if (i64-vecp pred-cnt) (i64-vec-ref pred-cnt b) (let ((c (get pred-cnt b))) (if (null c) 0 c))))
+         (st0 (cond
+                ((and (not (null pid)) (fx= pc-b 1))
+                 (xa-air-r2-refine-edge (vec-ref blocks pid) (str (xa-air-blk-name blk)) len-m def-m pst))
+                ((and (not (null pid)) (not is-h))
+                 (xa-air-r2-refine-multi blk b blocks pv def-m len-m pst))
+                (t pst)))
+         (insts (xa-air-blk-insts blk))
+         (ir (xa-air-r2-dom-insts insts 0 (vec-len insts) (nth 0 st0) (nth 1 st0) (nth 2 st0) len-m def-m vt nil nil))
+         (ed1 (if (nth 2 ir)
+                (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
+                               (nth 0 ir) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
+                edits)))
+    (list ed1 (or chg (nth 2 ir)) (list (nth 1 ir) (nth 1 st0) (nth 2 st0)))))
+;; Native affine `!vec` RPO dominator walk (FBIP in-place `vec-set`, zero per-block vector copy).
+(def- xa-air-r2-dom-walk-v (rpo (blocks vec) idom pred-cnt pv inst-tgts len-m def-m vt (ex-m !vec) edits chg)
   (if (null rpo) (cons edits chg)
     (let* ((b (car rpo)) (blk (vec-ref blocks b))
            (is-h (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
-                     (has inst-tgts (str (xa-air-blk-name blk)))))
+                     (and (fx> (map-len inst-tgts) 0) (has inst-tgts (str (xa-air-blk-name blk))))))
+           (pid (if (or (fx= b 0) is-h) nil (xa-air-opt-dp-idom-at idom b)))
+           (pst (if (null pid) (list (map) (map) (map)) (let ((s (vec-ref ex-m pid))) (if (null s) (list (map) (map) (map)) s))))
+           (st (xa-air-r2-dom-step b blocks idom pred-cnt pv inst-tgts len-m def-m vt pst edits chg)))
+      (xa-air-r2-dom-walk-v (cdr rpo) blocks idom pred-cnt pv inst-tgts len-m def-m vt
+        (vec-set ex-m b (nth 2 st)) (nth 0 st) (nth 1 st)))))
+;; Sparse / Stage-0 affine `!map` RPO dominator walk (avoids Stage-0 VM `B_VEC_SET` cloning).
+(def- xa-air-r2-dom-walk-m (rpo (blocks vec) idom pred-cnt pv inst-tgts len-m def-m vt (ex-m !map) edits chg)
+  (if (null rpo) (cons edits chg)
+    (let* ((b (car rpo)) (blk (vec-ref blocks b))
+           (is-h (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+                     (and (fx> (map-len inst-tgts) 0) (has inst-tgts (str (xa-air-blk-name blk))))))
            (pid (if (or (fx= b 0) is-h) nil (xa-air-opt-dp-idom-at idom b)))
            (pst (if (null pid) (list (map) (map) (map)) (let ((s (get ex-m pid))) (if (null s) (list (map) (map) (map)) s))))
-           (st0 (cond
-                  ((and (not (null pid)) (equal (get pred-cnt b) 1))
-                   (xa-air-r2-refine-edge (vec-ref blocks pid) (str (xa-air-blk-name blk)) len-m def-m pst))
-                  ((and (not (null pid)) (not is-h))
-                   (xa-air-r2-refine-multi blk b blocks preds-m def-m len-m pst))
-                  (t pst)))
-           (insts (xa-air-blk-insts blk))
-           (ir (xa-air-r2-dom-insts insts 0 (vec-len insts) (nth 0 st0) (nth 1 st0) (nth 2 st0) len-m def-m vt nil nil))
-           (ed1 (if (nth 2 ir)
-                  (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
-                                 (nth 0 ir) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
-                  edits))
-           (ex1 (put ex-m b (list (nth 1 ir) (nth 1 st0) (nth 2 st0)))))
-      (xa-air-r2-dom-walk (cdr rpo) blocks idom pred-cnt preds-m inst-tgts len-m def-m vt ex1 ed1 (or chg (nth 2 ir))))))
+           (st (xa-air-r2-dom-step b blocks idom pred-cnt pv inst-tgts len-m def-m vt pst edits chg)))
+      (xa-air-r2-dom-walk-m (cdr rpo) blocks idom pred-cnt pv inst-tgts len-m def-m vt
+        (put ex-m b (nth 2 st)) (nth 0 st) (nth 1 st)))))
 ;; Public entry R2-B1: Post-PTW dominator BCE + multi-pred wrap-join BCE + window-interior BCE + s32/non-neg interval folding.
 (def xa-air-opt-r2-post-dom-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
       (if (fx< nb 2) fn
         (let* ((blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-               (pri (xa-air-opt-blks-pri-iv blocks blkidx))
+               (pri (xa-air-opt-blks-pri-v blocks blkidx))
                (len-m (xa-air-bp-objlen-def-blk blocks 0 nb vt (map)))
                (sc (xa-air-r1-scan-blks blocks 0 nb (map) (map) (map) (map)))
-               (pred-cnt (xa-air-opt-l-dp-pred-counts blocks 0 nb blkidx (map)))
-               (preds-m (xa-air-r2u-preds blocks 0 nb blkidx (map)))
-               (inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
-               (wr (xa-air-r2-dom-walk (nth 1 pri) blocks (nth 2 pri) pred-cnt preds-m inst-tgts len-m (nth 0 sc) vt (map) (map) nil)))
+               (pcit (xa-air-opt-l-dp-pc-it-v blocks nb blkidx t))
+               (wr (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb))
+                     (xa-air-r2-dom-walk-v (nth 1 pri) blocks (nth 2 pri) (car pcit) (nth 0 pri) (cdr pcit) len-m (nth 0 sc) vt (xa-air-mk-vec-fill nb nil) (map) nil)
+                     (xa-air-r2-dom-walk-m (nth 1 pri) blocks (nth 2 pri) (car pcit) (nth 0 pri) (cdr pcit) len-m (nth 0 sc) vt (map) (map) nil))))
           (if (not (cdr wr)) fn
             (let ((nblks (xa-air-r2-apply-edits blocks 0 nb (car wr) nil)))
               (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn nblks)))))))))

@@ -332,7 +332,7 @@
 ;; Reverse `xs` only when it has 2+ elements (blocks with 0 or 1 label allocate nothing).
 (def- xa-be-x64-lv-rev-lbls (xs) (if (or (null xs) (null (cdr xs))) xs (reverse xs)))
 
-;; Inner loop of `xa-be-x64-lv-split` packing `mv-p` (1), `has59` (2), `hasll` (4), `lcall9` (8), `has140` (16) into `fl`.
+;; Inner loop of `xa-be-x64-lv-split` packing `mv-p` (1), `has59` (2), `hasll` (4), `lcall9` (8), `has140` (16), `has-bsr` (32) into `fl`.
 (def- xa-be-x64-lv-split-loop (xs ref-m cold-first (bid i64) cur-lbls cur-rev cur-jcc (fl i64) blks-acc (lbl-map !map))
   (if (null xs)
     (let ((b-final (if (and (null cur-lbls) (null cur-rev))
@@ -340,7 +340,8 @@
                      (cons (vec bid (xa-be-x64-lv-rev-lbls cur-lbls) cur-rev nil cur-jcc) blks-acc))))
       (list (reverse b-final) lbl-map (not (fx= (fxand fl 1) 0))
             (or (not (fx= (fxand fl 8) 0)) (fx= (fxand fl 6) 6))
-            (not (fx= (fxand fl 16) 0))))
+            (not (fx= (fxand fl 16) 0))
+            (not (fx= (fxand fl 32) 0))))
     (let* ((ins (car xs)) (op (car ins)))
       (case op
         (0
@@ -372,6 +373,7 @@
         (47
          (let ((fl1 (if (and (fx= (fxand fl 4) 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (fxor fl 4) fl)))
            (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc fl1 blks-acc lbl-map)))
+        ((78 139) (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc (fxor fl 32) blks-acc lbl-map))
         (140 (xa-be-x64-lv-split-loop (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc (fxor fl 16) blks-acc lbl-map))
         (71
          (let ((fl1 (if (or (fx= (nth 1 ins) 216) (fx= (nth 1 ins) 224)) (fxor fl 1) fl)))
@@ -1006,31 +1008,29 @@
       (xa-be-x64-lv-rw-test-elide ins rem live o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
       h)))
 
-;; Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `m`.
-(def- xa-be-x64-lv-nz-lbl-merge (m lbl r)
+;; Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `!map` `m`.
+(def- xa-be-x64-lv-nz-lbl-merge ((m !map) lbl r) -> !map
   (let ((cur (get m lbl))) (cond ((null cur) (put m lbl r)) ((fx= cur r) m) (t (put m lbl -1)))))
 
-;; Scan one block's reversed instructions for `test/cmp r, 0; jne lbl` provenance, poisoning all other label uses;
-;; returns `nil` if an indirect `jmp-r` (op 60) is present.
-(def- xa-be-x64-lv-nz-scan-rev (xs m)
+;; Scan all blocks' reversed instructions for `test/cmp r, 0; jne lbl` provenance in place (`!map`), poisoning all other
+;; label uses; returns `nil` if an indirect `jmp-r` (op 60) is present.
+(def- xa-be-x64-lv-nz-scan-rev (blks i nb xs (m !map))
   (if (null xs)
-    m
+    (let ((ni (fx+ i 1)))
+      (if (fx>= ni nb) m (xa-be-x64-lv-nz-scan-rev blks ni nb (vec-ref (vec-ref blks ni) 2) m)))
     (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs)))
       (case op
         (60 nil)
         ((5 6)
          (let ((r (if (and (equal (nth 1 ins) "ne") (pairp rest)) (xa-be-x64-lv-nz-test-reg (car rest)) -1)))
-           (xa-be-x64-lv-nz-scan-rev rest (xa-be-x64-lv-nz-lbl-merge m (nth 2 ins) r))))
-        ((7 8 9 17 47) (xa-be-x64-lv-nz-scan-rev rest (put m (nth 1 ins) -1)))
-        ((15 16 180) (xa-be-x64-lv-nz-scan-rev rest (put m (nth 2 ins) -1)))
-        (else (xa-be-x64-lv-nz-scan-rev rest m))))))
+           (xa-be-x64-lv-nz-scan-rev blks i nb rest (xa-be-x64-lv-nz-lbl-merge m (nth 2 ins) r))))
+        ((7 8 9 17 47) (xa-be-x64-lv-nz-scan-rev blks i nb rest (put m (nth 1 ins) -1)))
+        ((15 16 180) (xa-be-x64-lv-nz-scan-rev blks i nb rest (put m (nth 2 ins) -1)))
+        (else (xa-be-x64-lv-nz-scan-rev blks i nb rest m))))))
 
 ;; Build a map from local labels to a GPR guaranteed non-zero on every incoming edge, or `nil` if indirect jumps exist.
-(def- xa-be-x64-lv-nz-lbls (blks i nb m)
-  (if (fx>= i nb)
-    m
-    (let ((m1 (xa-be-x64-lv-nz-scan-rev (vec-ref (vec-ref blks i) 2) m)))
-      (if (null m1) nil (xa-be-x64-lv-nz-lbls blks (fx+ i 1) nb m1)))))
+(def- xa-be-x64-lv-nz-lbls (blks i nb (m !map))
+  (if (fx>= i nb) m (xa-be-x64-lv-nz-scan-rev blks i nb (vec-ref (vec-ref blks i) 2) m)))
 
 ;; Per-opcode backward liveness folds for `xa-be-x64-lv-rewrite-blk`, falling through to `xa-be-x64-lv-rw-extra`.
 (def- xa-be-x64-lv-rw-op (ins op rem live o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m)
@@ -1424,7 +1424,7 @@
                 (live-in-m (xa-be-x64-lv-solve blks nb)))
            (if (null live-in-m)
              ir0
-             (let* ((nz-m (if (fx> nb 1) (xa-be-x64-lv-nz-lbls blks 0 nb (map)) nil))
+             (let* ((nz-m (if (and (fx> nb 1) (nth 5 sp)) (xa-be-x64-lv-nz-lbls blks 0 nb (map)) nil))
                     (out-ir (xa-be-x64-lv-emit-blks blks (fx- nb 1) nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-m lslots nil))
                     (s1 (if (nth 4 sp) (xa-be-x64-lv-sink-setcc-cold out-ir cold-first lbl-to-bid live-in-m) out-ir)))
                (xa-be-x64-lv-sink-rot-loops s1 cold-first safe-slot-min lbl-to-bid live-in-m call-arity-m ret-mask)))))))))
@@ -1469,7 +1469,7 @@
 (def xa-be-x64-br-clean (ir) (xa-be-x64-br-clean-loop ir ir nil nil nil))
 
 ;; Scan IR to count direct branch refs to local labels, detect fallthrough/aliased labels, and mark indirect targets.
-(def xa-be-x64-stub-scan (xs prev-term-p ref-cnt fall-m bad-m)
+(def xa-be-x64-stub-scan (xs prev-term-p (ref-cnt !map) (fall-m !map) bad-m)
   (if (null xs)
     (list ref-cnt fall-m bad-m)
     (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)))
@@ -1477,7 +1477,7 @@
         (0
          (let* ((l (nth 1 ins))
                 (next-lbl (and (pairp r1) (fx= (car (car r1)) 0)))
-                (fm1 (if (or (not prev-term-p) next-lbl) (put fall-m l t) fall-m)))
+                ((fm1 !map) (if (or (not prev-term-p) next-lbl) (put fall-m l t) fall-m)))
            (xa-be-x64-stub-scan r1 nil ref-cnt fm1 bad-m)))
         ((5 6)
          (let* ((l (nth 2 ins)) (c (get ref-cnt l)))
