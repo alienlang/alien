@@ -11,7 +11,7 @@ from FDLIBM (SunPro / Sun Microsystems, Inc.), including `exp`, `log`, `sin`,
 - `lib/num/autodiff.aln`
 - `lib/num/autodiff_rev.aln`
 - `lib/db_mobile/search_norm.aln`
-- `lib/dsp_core.aln`
+- `lib/num/dsp_core.aln`
 - `lib/f32_math.aln`
 - `lib/math_tabs.aln`
 - `lib/ml/cuda_ops.aln`

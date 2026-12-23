@@ -1,5 +1,5 @@
 ;;; Strong-Wolfe L-BFGS (3-step lag-blocked ZMM two-loop) and Polak-Ribiere+ nonlinear conjugate gradient.
-(module optim_diff
+(module num.optim_diff
   (import result :as res)
   (import stats.num :as n)
   (export Evaluation make-evaluation Solution make-solution solution-x solution-value solution-iterations
