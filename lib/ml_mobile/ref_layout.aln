@@ -74,120 +74,85 @@
   (def unpack-layout3-q6-k ((wq str) (wh str) (rows i64) (nb i64)) -> str
     (unpack-l3-loop wq wh (check-unpack-l3 wq wh rows nb 18 192) 0 18 192 nil nil))
 
-  ;; Emit `n` zero bytes in O(log n) concatenations.
-  (def- zeros ((n i64)) -> str
-    (cond
-      ((fx<= n 0) "")
-      ((fx= n 1) (bytes-byte 0))
-      (t (let* ((h (zeros (fxshr n 1))) (d (cat h h)))
-           (if (fx= (fxand n 1) 1) (cat d (bytes-byte 0)) d)))))
+  ;; Descending byte-XOR copy from str s[so..so+k] into !u8-vec dst[do..do+k] (compact Wasm32).
+  (def- copy-xor-u8! ((dst !u8-vec) (do i64) (s str) (so i64) (k i64) (mask i64)) -> !u8-vec
+    (if (fx< k 0) dst
+      (copy-xor-u8! (u8-vec-set dst (fx+ do k) (fxxor (byte s (fx+ so k)) mask)) do s so (fx- k 1) mask)))
 
-  ;; XOR every byte of slice `s[off .. off + n)` with `mask`.
-  (def- xor-bytes ((s str) (off i64) (n i64) (mask i64)) -> str
-    (if (fx= mask 0)
-      (sub s off (fx+ off n))
-      (xor-loop s off (fx+ off n) mask nil)))
-
-  ;; Loop for xor-bytes.
-  (def- xor-loop ((s str) (i i64) (e i64) (mask i64) (acc (list str))) -> str
-    (if (fx>= i e)
-      (bytes-concat (reverse acc))
-      (xor-loop s (fx+ i 1) e mask (cons (bytes-byte (fxxor (byte s i) mask)) acc))))
-
-  ;; Generic interleaved packer for `(R, C)` (Section 4.3): byte `(r, b, i)` at
-  ;; `((r / R) * nb + b) * R * Bq + ((i / C) * R + (r mod R)) * C + (i mod C)`.
+  ;; Generic interleaved packer for `(R, C)` using pre-zeroed !u8-vecs (zero strbuf runtime, zero per-byte string alloc).
   (def- pack-interleave ((raw str) (rows i64) (nb i64) (blk-bytes i64) (bq i64) (r-fac i64) (c-wid i64) (xmask i64))
     -> (pair str str)
     (if (or (fx< rows 0) (fx< nb 0) (not (= (len raw) (* (* rows nb) blk-bytes))))
       (error "ref_layout: invalid rows/nb or buffer length")
-      (let ((nrg (if (fx= rows 0) 0 (fx/ (fx+ rows (fx- r-fac 1)) r-fac))))
-        (pack-rg-loop raw rows nb blk-bytes bq r-fac c-wid xmask 0 nrg nil nil))))
+      (let* ((nrg (if (fx= rows 0) 0 (fx/ (fx+ rows (fx- r-fac 1)) r-fac)))
+             (q-cap (fx* (fx* nrg nb) (fx* r-fac bq)))
+             (s-cap (fx* (fx* nrg nb) (fx* r-fac 2)))
+             (nch (fx/ bq c-wid)))
+        (pack-rg-u8 raw rows nb blk-bytes r-fac c-wid xmask nch 0 nrg 0 0 0 q-cap s-cap
+                    (u8-vec-make q-cap 0) (u8-vec-make s-cap 0)))))
 
-  ;; Row-group loop for pack-interleave.
-  (def- pack-rg-loop ((raw str) (rows i64) (nb i64) (blk-bytes i64) (bq i64) (r-fac i64) (c-wid i64) (xmask i64)
-                      (rg i64) (nrg i64) (q-acc (list str)) (s-acc (list str))) -> (pair str str)
-    (if (fx>= rg nrg)
-      (cons (bytes-concat (reverse q-acc)) (bytes-concat (reverse s-acc)))
-      (let ((p (pack-blk-loop raw rows nb blk-bytes bq r-fac c-wid xmask rg 0 q-acc s-acc)))
-        (pack-rg-loop raw rows nb blk-bytes bq r-fac c-wid xmask (fx+ rg 1) nrg (car p) (cdr p)))))
+  ;; Combined chunk & lane loop writing r-fac * nch slices (header-off = 2 for quants, 0 for scales) into pre-zeroed dst.
+  (def- pack-chunks-u8! ((raw str) (rows i64) (nb i64) (blk-bytes i64) (r-fac i64) (c-wid i64) (xmask i64)
+                         (hdr-off i64) (rg i64) (b i64) (ch i64) (nch i64) (lane i64) (qoff i64) (q-v !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= ch nch) q-v)
+      ((fx>= lane r-fac)
+       (pack-chunks-u8! raw rows nb blk-bytes r-fac c-wid xmask hdr-off rg b (fx+ ch 1) nch 0 qoff q-v))
+      (t
+       (let* ((r (fx+ (fx* rg r-fac) lane))
+              ((q1 !u8-vec)
+               (if (fx>= r rows)
+                 q-v
+                 (let ((off (fx+ (fx+ (fx* (fx+ (fx* r nb) b) blk-bytes) hdr-off) (fx* ch c-wid))))
+                   (copy-xor-u8! q-v qoff raw off (fx- c-wid 1) xmask)))))
+         (pack-chunks-u8! raw rows nb blk-bytes r-fac c-wid xmask hdr-off rg b ch nch (fx+ lane 1) (fx+ qoff c-wid) q1)))))
 
-  ;; Block loop inside row group rg.
-  (def- pack-blk-loop ((raw str) (rows i64) (nb i64) (blk-bytes i64) (bq i64) (r-fac i64) (c-wid i64) (xmask i64)
-                       (rg i64) (b i64) (q-acc (list str)) (s-acc (list str))) -> (pair (list str) (list str))
-    (if (fx>= b nb)
-      (cons q-acc s-acc)
-      (let* ((q2 (pack-chunk-loop raw rows nb blk-bytes bq r-fac c-wid xmask rg b 0 (fx/ bq c-wid) q-acc))
-             (s2 (pack-scale-loop raw rows nb blk-bytes r-fac rg b 0 s-acc)))
-        (pack-blk-loop raw rows nb blk-bytes bq r-fac c-wid xmask rg (fx+ b 1) q2 s2))))
+  ;; Combined row-group & block loop filling q-v and s-v in place (merges scale loop to eliminate 2nd __pwf clone).
+  (def- pack-rg-u8 ((raw str) (rows i64) (nb i64) (blk-bytes i64) (r-fac i64) (c-wid i64) (xmask i64)
+                    (nch i64) (rg i64) (nrg i64) (b i64) (qoff i64) (soff i64) (q-cap i64) (s-cap i64)
+                    (q-v !u8-vec) (s-v !u8-vec)) -> (pair str str)
+    (cond
+      ((fx>= rg nrg) (cons (bytes-from-tvec q-v 0 q-cap) (bytes-from-tvec s-v 0 s-cap)))
+      ((fx>= b nb) (pack-rg-u8 raw rows nb blk-bytes r-fac c-wid xmask nch (fx+ rg 1) nrg 0 qoff soff q-cap s-cap q-v s-v))
+      (t
+       (let* (((q1 !u8-vec) (pack-chunks-u8! raw rows nb blk-bytes r-fac c-wid xmask 2 rg b 0 nch 0 qoff q-v))
+              ((s1 !u8-vec) (pack-chunks-u8! raw rows nb blk-bytes r-fac 2 0 0 rg b 0 1 0 soff s-v)))
+         (pack-rg-u8 raw rows nb blk-bytes r-fac c-wid xmask nch rg nrg (fx+ b 1)
+                     (fx+ qoff (fx* nch (fx* r-fac c-wid))) (fx+ soff (fxshl r-fac 1)) q-cap s-cap q1 s1)))))
 
-  ;; Chunk loop `ch in 0 .. (bq / c-wid) - 1` inside `(rg, b)`.
-  (def- pack-chunk-loop ((raw str) (rows i64) (nb i64) (blk-bytes i64) (bq i64) (r-fac i64) (c-wid i64) (xmask i64)
-                         (rg i64) (b i64) (ch i64) (nch i64) (q-acc (list str))) -> (list str)
-    (if (fx>= ch nch)
-      q-acc
-      (pack-chunk-loop raw rows nb blk-bytes bq r-fac c-wid xmask rg b (fx+ ch 1) nch
-                       (pack-lane-chunk raw rows nb blk-bytes r-fac c-wid xmask rg b ch 0 q-acc))))
-
-  ;; Lane loop `lane in 0 .. r-fac - 1` emitting one c-wid-byte chunk.
-  (def- pack-lane-chunk ((raw str) (rows i64) (nb i64) (blk-bytes i64) (r-fac i64) (c-wid i64) (xmask i64)
-                         (rg i64) (b i64) (ch i64) (lane i64) (q-acc (list str))) -> (list str)
-    (if (fx>= lane r-fac)
-      q-acc
-      (let ((r (fx+ (fx* rg r-fac) lane)))
-        (if (fx>= r rows)
-          (pack-lane-chunk raw rows nb blk-bytes r-fac c-wid xmask rg b ch (fx+ lane 1) (cons (zeros c-wid) q-acc))
-          (let ((off (fx+ (fx+ (fx* (fx+ (fx* r nb) b) blk-bytes) 2) (fx* ch c-wid))))
-            (pack-lane-chunk raw rows nb blk-bytes r-fac c-wid xmask rg b ch (fx+ lane 1)
-                             (cons (xor-bytes raw off c-wid xmask) q-acc)))))))
-
-  ;; Lane loop emitting r-fac FP16 scales for `(rg, b)`.
-  (def- pack-scale-loop ((raw str) (rows i64) (nb i64) (blk-bytes i64) (r-fac i64)
-                         (rg i64) (b i64) (lane i64) (s-acc (list str))) -> (list str)
-    (if (fx>= lane r-fac)
-      s-acc
-      (let ((r (fx+ (fx* rg r-fac) lane)))
-        (if (fx>= r rows)
-          (pack-scale-loop raw rows nb blk-bytes r-fac rg b (fx+ lane 1) (cons (zeros 2) s-acc))
-          (let ((off (fx* (fx+ (fx* r nb) b) blk-bytes)))
-            (pack-scale-loop raw rows nb blk-bytes r-fac rg b (fx+ lane 1)
-                             (cons (sub raw off (fx+ off 2)) s-acc)))))))
-
-  ;; Generic interleaved unpacker recovering `rows` layout-0 rows.
+  ;; Generic interleaved unpacker recovering `rows` layout-0 rows via pre-sized !u8-vec.
   (def- unpack-interleave ((wq str) (ws str) (rows i64) (nb i64) (bq i64) (r-fac i64) (c-wid i64) (xmask i64)) -> str
     (let ((padded (if (or (fx< rows 0) (fx< nb 0)) -1 (* (/ (+ rows (- r-fac 1)) r-fac) r-fac))))
       (if (or (< padded 0) (not (= (len wq) (* (* padded nb) bq))) (not (= (len ws) (* (* padded nb) 2))))
         (error "ref_layout: invalid rows/nb or buffer length")
-        (unpack-row-loop wq ws rows nb bq r-fac c-wid xmask 0 nil))))
+        (let ((cap (fx* (fx* rows nb) (fx+ bq 2))))
+          (bytes-from-tvec
+            (unpack-row-u8! wq ws rows nb bq r-fac c-wid xmask (fx/ bq c-wid) 0 0 0 (u8-vec-make cap 0))
+            0 cap)))))
 
-  ;; Row loop for unpack-interleave.
-  (def- unpack-row-loop ((wq str) (ws str) (rows i64) (nb i64) (bq i64) (r-fac i64) (c-wid i64) (xmask i64)
-                         (r i64) (acc (list str))) -> str
-    (if (fx>= r rows)
-      (bytes-concat (reverse acc))
-      (unpack-row-loop wq ws rows nb bq r-fac c-wid xmask (fx+ r 1)
-                       (unpack-blk-loop wq ws nb bq r-fac c-wid xmask r 0 acc))))
-
-  ;; Block loop inside row r for unpack-interleave.
-  (def- unpack-blk-loop ((wq str) (ws str) (nb i64) (bq i64) (r-fac i64) (c-wid i64) (xmask i64)
-                         (r i64) (b i64) (acc (list str))) -> (list str)
-    (if (fx>= b nb)
-      acc
-      (let* ((rg (fx/ r r-fac))
-             (lane (fxmod r r-fac))
-             (sidx (fx+ (fx* (fx+ (fx* rg nb) b) r-fac) lane))
-             (sc (sub ws (fx* sidx 2) (fx+ (fx* sidx 2) 2)))
-             (qbase (fx* (fx+ (fx* rg nb) b) (fx* r-fac bq)))
-             (acc1 (unpack-chunks-loop wq qbase r-fac c-wid xmask lane 0 (fx/ bq c-wid) (cons sc acc))))
-        (unpack-blk-loop wq ws nb bq r-fac c-wid xmask r (fx+ b 1) acc1))))
-
-  ;; Gather all chunks `0..nch-1` of lane `lane` inside one interleaved block group.
-  (def- unpack-chunks-loop ((wq str) (qbase i64) (r-fac i64) (c-wid i64) (xmask i64)
-                            (lane i64) (ch i64) (nch i64) (acc (list str))) -> (list str)
+  ;; Writes all chunks 0..nch-1 of lane `lane` inside one interleaved block group into dst starting at doff.
+  (def- unpack-chunks-u8! ((wq str) (qbase i64) (r-fac i64) (c-wid i64) (xmask i64)
+                           (lane i64) (ch i64) (nch i64) (doff i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= ch nch)
-      acc
+      dst
       (let ((off (fx+ qbase (fx* (fx+ (fx* ch r-fac) lane) c-wid))))
-        (unpack-chunks-loop wq qbase r-fac c-wid xmask lane (fx+ ch 1) nch
-                            (cons (xor-bytes wq off c-wid xmask) acc)))))
+        (unpack-chunks-u8! wq qbase r-fac c-wid xmask lane (fx+ ch 1) nch (fx+ doff c-wid)
+                           (copy-xor-u8! dst doff wq off (fx- c-wid 1) xmask)))))
+
+  ;; Combined row & block loop for unpack-interleave writing directly into !u8-vec dst.
+  (def- unpack-row-u8! ((wq str) (ws str) (rows i64) (nb i64) (bq i64) (r-fac i64) (c-wid i64) (xmask i64)
+                        (nch i64) (r i64) (b i64) (doff i64) (dst !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= r rows) dst)
+      ((fx>= b nb) (unpack-row-u8! wq ws rows nb bq r-fac c-wid xmask nch (fx+ r 1) 0 doff dst))
+      (t
+       (let* ((rg (fx/ r r-fac))
+              (lane (fxmod r r-fac))
+              (sidx (fx+ (fx* (fx+ (fx* rg nb) b) r-fac) lane))
+              (qbase (fx* (fx+ (fx* rg nb) b) (fx* r-fac bq)))
+              ((d1 !u8-vec) (copy-xor-u8! dst doff ws (fxshl sidx 1) 1 0))
+              ((d2 !u8-vec) (unpack-chunks-u8! wq qbase r-fac c-wid xmask lane 0 nch (fx+ doff 2) d1)))
+         (unpack-row-u8! wq ws rows nb bq r-fac c-wid xmask nch r (fx+ b 1) (fx+ doff (fx+ bq 2)) d2)))))
 
   ;; Split super-blocks into `(quant . header)` for Layout 3 (`hdr-first` = t for Q4_K, nil for Q6_K).
   (def- pack-l3-loop ((raw str) (total i64) (i i64) (blk-bytes i64) (h-bytes i64) (q-bytes i64) (hdr-first bool)
