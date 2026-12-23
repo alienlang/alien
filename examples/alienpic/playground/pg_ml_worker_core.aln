@@ -38,15 +38,9 @@
   (def- or-d ((m (map str any)) (key str) (dflt any)) -> any
     (let ((x (get-or m key nil))) (if (truthy x) x dflt)))
 
-  ;; JS `String(m[key] || "")` restricted to string values.
-  (def- s-or ((m (map str any)) (key str)) -> str (j/jget-str m key ""))
-
   ;; True iff key is present with a non-null JSON value (JS `!== undefined` after JSON transport).
   (def- given-p ((m (map str any)) (key str)) -> bool
     (and (has m key) (not (j/json-null-p (get m key)))))
-
-  ;; Integer field of worker state.
-  (def- si ((st (map str any)) (key str)) -> i64 (j/jget-int st key 0))
 
   ;; Fail-closed fence error: stale OS boot / worker generation, superseded staged or replaced active model.
   (def- fence-err ((msg (map str any)) (st (map str any)) (verb str) (chk-st bool) (chk-act bool)) -> str
@@ -54,12 +48,13 @@
                   (let ((x (get-or msg key nil)))
                     (and (has msg key) (not (and (fixnump x) (fx= x want))))))))
       (cond
-        ((funcall mism "expectBootId" (si st "bootId")) (cat verb ": stale OS boot ID."))
-        ((funcall mism "expectWorkerGen" (si st "workerGen")) (cat verb ": stale alienml worker generation."))
-        ((and chk-st (or (fx= (len (j/jget-str st "sPack" "")) 0) (fx= (si st "sGen") 0)
-                         (funcall mism "expectModelGen" (si st "sGen"))))
+        ((funcall mism "expectBootId" (sk/vi st "bootId")) (cat verb ": stale OS boot ID."))
+        ((funcall mism "expectWorkerGen" (sk/vi st "workerGen")) (cat verb ": stale alienml worker generation."))
+        ((and chk-st (or (fx= (len (j/jget-str st "sPack" "")) 0) (fx= (sk/vi st "sGen") 0)
+                         (funcall mism "expectModelGen" (sk/vi st "sGen"))))
          (cat verb ": staged checkpoint was superseded or discarded."))
-        ((and chk-act (funcall mism "expectModelGen" (si st "modelGen"))) (cat verb ": model checkpoint was replaced mid-run."))
+        ((and chk-act (funcall mism "expectModelGen" (sk/vi st "modelGen")))
+         (cat verb ": model checkpoint was replaced mid-run."))
         (t ""))))
 
   ;; Drop the staged checkpoint.
@@ -68,11 +63,12 @@
 
   ;; Commit pack/opt/step as the active checkpoint, drop staging, and bump modelGen.
   (def- commit-active ((st (map str any)) (pack str) (opt str) (step i64)) -> (map str any)
-    (put (put (put (put (clear-staged st) "aPack" pack) "aOpt" opt) "aStep" step) "modelGen" (fx+ (si st "modelGen") 1)))
+    (put (put (put (put (clear-staged st) "aPack" pack) "aOpt" opt) "aStep" step)
+         "modelGen" (fx+ (sk/vi st "modelGen") 1)))
 
   ;; Stage pack/opt/step as a new staged checkpoint generation (++modelGen).
   (def- stage ((st (map str any)) (pack str) (opt str) (step i64)) -> (map str any)
-    (let ((g (fx+ (si st "modelGen") 1)))
+    (let ((g (fx+ (sk/vi st "modelGen") 1)))
       (put (put (put (put (put st "sPack" pack) "sOpt" opt) "sStep" step) "sGen" g) "modelGen" g)))
 
   ;; Reply {ok, data: r, error} (+ modelGen when mg >= 0) for a finished ML Wasm call.
@@ -85,34 +81,27 @@
   (def- packed-p ((r any)) -> bool
     (and (mapp r) (j/jget-bool r "ok" nil) (fx> (len (j/jget-str r "pack_b64" "")) 0)))
 
-  ;; Validation result v accepted (ok=true).
-  (def- valid-p ((v any)) -> bool (and (mapp v) (j/jget-bool v "ok" nil)))
-
-  ;; Validation error of v or dflt.
-  (def- v-err ((v any) (dflt str)) -> str
-    (let ((e (if (mapp v) (j/jget-str v "error" "") ""))) (if (fx= (len e) 0) dflt e)))
-
   ;; INIT: adopt boot/worker generation, optionally validate and activate the initial pack.
   (def- on-init ((st0 (map str any)) (msg (map str any)) (pc i64) (res any)) -> (map str any)
     (let* ((boot (get-or msg "bootId" nil))
            (gen (get-or msg "workerGen" nil))
            (st (put (put (clear-staged st0) "bootId" (if (and (fixnump boot) (not (fx= boot 0))) boot 1))
                     "workerGen" (if (fixnump gen) gen 0)))
-           (pack (s-or msg "packB64")))
+           (pack (sk/vs msg "packB64")))
       (cond
         ((fx= (len pack) 0) (done st (sk/ok-map)))
         ((fx= pc 0) (call-b64 "ml_validate_pack" pack 1 nil))
-        ((valid-p res) (done (commit-active st pack "" 0) (sk/ok-map)))
-        (t (fail st (v-err res "Invalid initial ALNM1 pack") nil)))))
+        ((sk/r-ok res) (done (commit-active st pack "" 0) (sk/ok-map)))
+        (t (fail st (sk/r-err res "Invalid initial ALNM1 pack") nil)))))
 
   ;; IPC_RELEASE / SET_PACK / BOOTSTRAP_PRETRAINED: validate raw transferred pack bytes, optionally activate.
   (def- on-pack ((st (map str any)) (msg (map str any)) (raw-v any) (op-v str) (pc i64) (res any)) -> (map str any)
-    (let* ((type (s-or msg "type"))
+    (let* ((type (sk/vs msg "type"))
            (rel (equal type "IPC_RELEASE"))
            (found (stringp raw-v))
            (raw (if found (str raw-v) ""))
            (op (if rel op-v type))
-           (xid (s-or msg "xid"))
+           (xid (sk/vs msg "xid"))
            (tag (lambda ((r (map str any))) -> (map str any) (if rel (put r "xid" xid) r))))
       (cond
         ((and rel (not found))
@@ -120,8 +109,10 @@
         ((not (or (equal op "VALIDATE_PACK") (equal op "BOOTSTRAP_PRETRAINED") (equal op "SET_PACK")))
          (done st (funcall tag (put (sk/err-map (cat "Unsupported ML staged op " op)) "ms" 0))))
         ((fx= pc 0) (call-b64 "ml_validate_pack" raw 1 nil))
-        ((not (valid-p res)) (done st (funcall tag (sk/err-map (v-err res "Invalid ALNM1 pack")))))
-        (t (done (if (equal op "VALIDATE_PACK") st (commit-active st (let ((p (s-or msg "packB64"))) (if (or rel (fx= (len p) 0)) raw p)) "" 0))
+        ((not (sk/r-ok res)) (done st (funcall tag (sk/err-map (sk/r-err res "Invalid ALNM1 pack")))))
+        (t (done (if (equal op "VALIDATE_PACK")
+                   st
+                   (commit-active st (let ((p (sk/vs msg "packB64"))) (if (or rel (fx= (len p) 0)) raw p)) "" 0))
                  (funcall tag (sk/ok1 "data" res)))))))
 
   ;; PREPARE_STAGED: fence, re-validate the staged pack, and hand it to the host for commit.
@@ -130,8 +121,8 @@
       (cond
         ((fx> (len fe) 0) (fail st fe nil))
         ((fx= pc 0) (call-b64 "ml_validate_pack" (j/jget-str st "sPack" "") 1 nil))
-        ((not (valid-p res)) (fail (clear-staged st) (v-err res "Staged ALNM1 pack failed validation") nil))
-        (t (done st (put (sk/ok1 "modelGen" (si st "sGen")) "pack_b64" (j/jget-str st "sPack" "")))))))
+        ((not (sk/r-ok res)) (fail (clear-staged st) (sk/r-err res "Staged ALNM1 pack failed validation") nil))
+        (t (done st (put (sk/ok1 "modelGen" (sk/vi st "sGen")) "pack_b64" (j/jget-str st "sPack" "")))))))
 
   ;; INIT_PACK: fence, build a fresh pack via ml_init_pack, validate it, then stage or activate it.
   (def- on-init-pack ((st (map str any)) (msg (map str any)) (pc i64) (res any) (r any)) -> (map str any)
@@ -140,21 +131,21 @@
         ((fx> (len fe) 0) (fail st fe nil))
         ((fx= pc 0)
          (call-text "ml_init_pack"
-                    (j/encode (put (put (put (map) "model_src" (s-or msg "modelSrc"))
+                    (j/encode (put (put (put (map) "model_src" (sk/vs msg "modelSrc"))
                                         "world_priors_json" (or-d msg "worldPriorsJson" ""))
                                    "seed" (or-d msg "seed" 42)))
                     262144 1))
         ((and (fx= pc 1) (packed-p res)) (call-b64 "ml_validate_pack" (j/jget-str res "pack_b64" "") 2 res))
         ((fx= pc 1) (done st (data-reply res -1)))
-        ((not (valid-p res)) (fail st (v-err res "Generated ALNM1 pack failed validation") nil))
+        ((not (sk/r-ok res)) (fail st (sk/r-err res "Generated ALNM1 pack failed validation") nil))
         ((j/jget-bool msg "staged" nil)
          (let ((st2 (stage st (j/jget-str r "pack_b64" "") "" 0)))
-           (done st2 (put (put (data-reply r (si st2 "sGen")) "ok" (j/json-true)) "error" ""))))
+           (done st2 (put (put (data-reply r (sk/vi st2 "sGen")) "ok" (j/json-true)) "error" ""))))
         (t (done (commit-active st (j/jget-str r "pack_b64" "") "" 0) (data-reply r -1))))))
 
   ;; True iff this TRAIN_STEP drops the threaded optimizer state (resetOpt or a foreign active-mode pack).
   (def- train-reset-p ((st (map str any)) (msg (map str any))) -> bool
-    (let ((mp (s-or msg "packB64")))
+    (let ((mp (sk/vs msg "packB64")))
       (or (truthy (get-or msg "resetOpt" nil))
           (and (not (j/jget-bool msg "staged" nil)) (fx> (len mp) 0) (not (equal mp (j/jget-str st "aPack" "")))))))
 
@@ -162,14 +153,14 @@
   (def- train-step0 ((st (map str any)) (msg (map str any))) -> i64
     (cond
       ((train-reset-p st msg) 0)
-      ((j/jget-bool msg "staged" nil) (si st "sStep"))
+      ((j/jget-bool msg "staged" nil) (sk/vi st "sStep"))
       ((given-p msg "step") (j/jget-int msg "step" 0))
-      (t (si st "aStep"))))
+      (t (sk/vi st "aStep"))))
 
   ;; Build the ml_train_step request: staged/active/foreign pack and threaded optimizer state.
   (def- train-req ((st (map str any)) (msg (map str any))) -> str
     (let* ((staged (j/jget-bool msg "staged" nil))
-           (mp (s-or msg "packB64"))
+           (mp (sk/vs msg "packB64"))
            (opt (cond ((train-reset-p st msg) "") (staged (j/jget-str st "sOpt" ""))
                       ((given-p msg "optStateB64") (str (get msg "optStateB64"))) (t (j/jget-str st "aOpt" "")))))
       (j/encode (put (put (put (put (put (put (map)
@@ -189,23 +180,23 @@
         ((fx> (len fe) 0) (fail st fe nil))
         ((fx= pc 0) (call-text "ml_train_step" (train-req st msg) 262144 1))
         ((and (fx= pc 1) (packed-p res)) (call-b64 "ml_validate_pack" (j/jget-str res "pack_b64" "") 2 res))
-        ((fx= pc 1) (done st (data-reply res (if staged (si st "sGen") (si st "modelGen")))))
-        ((not (valid-p res)) (fail st (v-err res "Updated ALNM1 pack failed validation") nil))
+        ((fx= pc 1) (done st (data-reply res (if staged (sk/vi st "sGen") (sk/vi st "modelGen")))))
+        ((not (sk/r-ok res)) (fail st (sk/r-err res "Updated ALNM1 pack failed validation") nil))
         (t
          (let ((pack (j/jget-str r "pack_b64" "")) (opt (j/jget-str r "opt_state_b64" "")))
            (if staged
-             (let ((st2 (stage st pack opt (r-step r (fx+ (si st "sStep") 1)))))
-               (done st2 (put (put (data-reply r (si st2 "sGen")) "ok" (j/json-true)) "error" "")))
+             (let ((st2 (stage st pack opt (r-step r (fx+ (sk/vi st "sStep") 1)))))
+               (done st2 (put (put (data-reply r (sk/vi st2 "sGen")) "ok" (j/json-true)) "error" "")))
              (let ((st2 (commit-active st pack opt (r-step r (fx+ (train-step0 st msg) 1)))))
-               (done st2 (data-reply r (si st2 "modelGen"))))))))))
+               (done st2 (data-reply r (sk/vi st2 "modelGen"))))))))))
 
   ;; EVAL_SPLIT / SCORE_ONLINE: fenced (eval) read-only ML Wasm calls against the staged/active/given pack.
   (def- on-read ((st (map str any)) (msg (map str any)) (pc i64) (res any) (now i64)) -> (map str any)
-    (let* ((type (s-or msg "type"))
+    (let* ((type (sk/vs msg "type"))
            (staged (j/jget-bool msg "staged" nil))
            (ev (equal type "EVAL_SPLIT"))
            (fe (if ev (fence-err msg st "Eval aborted" staged (not staged)) ""))
-           (mp (s-or msg "packB64"))
+           (mp (sk/vs msg "packB64"))
            (pack
              (cond
                ((and ev staged) (j/jget-str st "sPack" ""))
@@ -222,7 +213,7 @@
                                         "now_unix" (or-d msg "nowUnix" now))
                                    "posts" (or-d msg "posts" (vec))))
                     262144 1))
-        (ev (done st (data-reply res (if staged (si st "sGen") (si st "modelGen")))))
+        (ev (done st (data-reply res (if staged (sk/vi st "sGen") (sk/vi st "modelGen")))))
         (t (done st (data-reply res -1))))))
 
   ;; Advance one worker message: {S, msg, raw?, now, k?, res?} -> {ok, call, k} | {ok, S, reply}.
@@ -233,14 +224,14 @@
            (pc (j/jget-int k "pc" 0))
            (r (get-or k "r" nil))
            (res (get-or req "res" nil))
-           (type (s-or msg "type")))
+           (type (sk/vs msg "type")))
       (cond
         ((equal type "INIT") (on-init st msg pc res))
         ((equal type "INIT_BEGIN") (on-init st (put msg "packB64" "") 0 nil))
         ((or (equal type "IPC_RELEASE") (equal type "SET_PACK") (equal type "BOOTSTRAP_PRETRAINED"))
          (on-pack st msg (get-or req "raw" nil) (j/jget-str req "xop" "") pc res))
         ((equal type "GET_PACK") (done st (sk/ok1 "pack_b64" (j/jget-str st "aPack" ""))))
-        ((and (equal type "CHECK_CONFIG") (fx= pc 0)) (call-text "ml_check_config" (s-or msg "modelSrc") 65536 1))
+        ((and (equal type "CHECK_CONFIG") (fx= pc 0)) (call-text "ml_check_config" (sk/vs msg "modelSrc") 65536 1))
         ((equal type "CHECK_CONFIG") (done st (data-reply res -1)))
         ((equal type "DISCARD_STAGED") (done (clear-staged st) (sk/ok-map)))
         ((equal type "PREPARE_STAGED") (on-prepare st msg pc res))

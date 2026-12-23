@@ -16,10 +16,6 @@
   ;; Maximum allowed local import size for .alnm files (4 MiB).
   (def- max-alnm-bytes () -> i64 4194304)
 
-  ;; Construct an ok=false pack validation response.
-  (def- pack-err ((msg str)) -> (map str any)
-    (sk/err-map msg))
-
   ;; Check whether hex string s is exactly 64 lowercase hexadecimal ASCII characters.
   (def- hex64-lp ((s str) (i i64)) -> bool
     (if (fx>= i 64)
@@ -67,20 +63,20 @@
                        (framed-ro bool) (packs-base str)) -> (map str any)
     (cond
       ((and optional framed-ro)
-       (pack-err "Optional pack downloads are disabled inside framed read-only preview. Open in a new tab."))
+       (sk/err-map "Optional pack downloads are disabled inside framed read-only preview. Open in a new tab."))
       ((not (mapp entry))
-       (pack-err (cat "Unknown pack key: " key)))
+       (sk/err-map (cat "Unknown pack key: " key)))
       (t
        (let* ((file (j/jget-str entry "file" ""))
               (sha (string-downcase (j/jget-str entry "sha256" "")))
               (raw-eb (get-or entry "bytes" nil)))
          (cond
            ((not (valid-pack-file-p file))
-            (pack-err (cat "Invalid pack filename for key: " key)))
+            (sk/err-map (cat "Invalid pack filename for key: " key)))
            ((not (valid-sha256-p sha))
-            (pack-err (cat "Invalid SHA-256 digest in manifest for pack: " key)))
+            (sk/err-map (cat "Invalid SHA-256 digest in manifest for pack: " key)))
            ((not (valid-byte-len-p raw-eb))
-            (pack-err (cat "Invalid byte length in manifest for pack: " key)))
+            (sk/err-map (cat "Invalid byte length in manifest for pack: " key)))
            (t
             (let ((eb (int raw-eb)))
               (put (put (put (put (put (sk/ok1
@@ -98,24 +94,24 @@
           (e-lo (string-downcase exp-sha)))
       (cond
         ((not (valid-sha256-p e-lo))
-         (pack-err (cat "Pack " file " has invalid expected SHA-256 digest")))
+         (sk/err-map (cat "Pack " file " has invalid expected SHA-256 digest")))
         ((not (valid-byte-len-p exp-bytes))
-         (pack-err (cat "Pack " file " has invalid expected byte length")))
+         (sk/err-map (cat "Pack " file " has invalid expected byte length")))
         ((or (not (fixnump got-bytes)) (not (fx= (int got-bytes) (int exp-bytes))))
-         (pack-err (cat "Pack " file " size mismatch: got " (str got-bytes) ", expected " (str exp-bytes))))
+         (sk/err-map (cat "Pack " file " size mismatch: got " (str got-bytes) ", expected " (str exp-bytes))))
         ((not (equal g-lo e-lo))
-         (pack-err (cat "Pack " file " SHA-256 mismatch: got "
-                        (sub g-lo 0 (if (fx< (len g-lo) 12) (len g-lo) 12))
-                        ", expected " (sub e-lo 0 12))))
+         (sk/err-map (cat "Pack " file " SHA-256 mismatch: got "
+                          (sub g-lo 0 (if (fx< (len g-lo) 12) (len g-lo) 12))
+                          ", expected " (sub e-lo 0 12))))
         (t (sk/ok-map)))))
 
   ;; Validate local .alndw / .alnm import metadata against framed-RO lockout and byte caps.
   (def pack-validate-import ((name str) (size i64) (kind str) (framed-ro bool)) -> (map str any)
     (if framed-ro
-      (pack-err "Local file import is disabled in framed read-only preview.")
+      (sk/err-map "Local file import is disabled in framed read-only preview.")
       (let* ((is-dw (equal kind "alndw"))
              (cap (if is-dw (max-alndw-bytes) (max-alnm-bytes)))
              (k-up (cond (is-dw "ALNDW") ((equal kind "alnm") "ALNM") (t kind))))
         (if (or (fx<= size 0) (fx> size cap))
-          (pack-err (cat "File " name " (" (str size) " B) exceeds " k-up " cap (" (str cap) " B)."))
+          (sk/err-map (cat "File " name " (" (str size) " B) exceeds " k-up " cap (" (str cap) " B)."))
           (sk/ok1 "cap" cap))))))

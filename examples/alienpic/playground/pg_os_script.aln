@@ -371,13 +371,6 @@
         (let ((m (digits-lp s i0 n 0)))
           (if neg (fx- 0 m) m)))))
 
-  ;; Join argv[2..] with single spaces (the write payload).
-  (def- join-rest ((xs (vec any)) (i i64) (sb !strbuf)) -> str
-    (if (fx>= i (len xs))
-      (strbuf-to-str sb)
-      (join-rest xs (fx+ i 1)
-        (strbuf-push-str! (if (fx> i 2) (strbuf-push-byte! sb 32) sb) (str (at xs i))))))
-
   ;; Format host result r (value at key) as a shell {ok, output} response.
   (def- sh-fmt ((v (map str any)) (r any) (key str)) -> (map str any)
     (k-done (osc/os-format-shell-result (vs v "cmd") (vs v "a1") (r-ok r) (r-get r key) (r-err r ""))))
@@ -419,7 +412,8 @@
            (let* ((argv (j/jget-vec sh "argv" (vec)))
                   (cmd (j/jget-str sh "cmd" ""))
                   (a1 (if (fx> (len argv) 1) (str (at argv 1)) "")))
-             (sh-action (put (put (put v "cmd" cmd) "a1" a1) "rest" (join-rest argv 2 (strbuf-new 64))) cmd)))))
+             ;; argv[2..] joined with single spaces is the VFS write payload
+             (sh-action (put (put (put v "cmd" cmd) "a1" a1) "rest" (join-vec argv 2 " ")) cmd)))))
       ((fx= pc 2) (sh-fmt v res (vs v "key")))
       ((fx= pc 3)
        (let ((create (and (not (r-ok res)) (s/starts-with (r-err res "") "ERR_ENOENT")))
@@ -518,12 +512,6 @@
   (def- re-revoke-ids ((snap any) (keys (vec any)) (dom str)) -> (vec any)
     (j/jget-vec (osc/os-plan-re-revokes (j/jget-map snap "caps" (map)) keys dom) "slotIds" (vec)))
 
-  ;; Join slot ids with commas.
-  (def- join-comma ((xs (vec any)) (i i64) (sb !strbuf)) -> str
-    (if (fx>= i (len xs))
-      (strbuf-to-str sb)
-      (join-comma xs (fx+ i 1) (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 44) sb) (str (at xs i))))))
-
   ;; Durably re-apply operator slot revocations (op_revoked keys) after respawn or trap recovery and verify them.
   (def- sc-durable ((pc i64) (v (map str any)) (res any) (boot i64) (nested bool)) -> (map str any)
     (let ((moved (or nested (not (fx= boot (vi v "expect"))))))
@@ -547,7 +535,7 @@
         (moved (done-err "post-slot-revoke verification snapshot invalidated"))
         (t (let ((remain (re-revoke-ids (r-get res "snap") (j/jget-vec v "keys" (vec)) (vs v "dom"))))
              (if (fx> (len remain) 0)
-               (done-err (cat "revoked durable slot(s) remained valid: " (join-comma remain 0 (strbuf-new 32))))
+               (done-err (cat "revoked durable slot(s) remained valid: " (join-vec remain 0 ",")))
                (done-ok0)))))))
 
   ;; Fail trap recovery: halt the kernel fail-closed, then report ERR_WASM_TRAP_RECOVERY_FAILED.
@@ -660,6 +648,8 @@
              ((and strict (fx> (len (vs v2 "err")) 0)) (snap-fence strict (vs v2 "err")))
              ((or flt (not (fx= boot (vi v "boot0")))) (snap-fence strict ""))
              (t (k-step 41 v2 (vec "index"))))))
+        ;; a failed slot index aborts the refresh (the host keeps its working index; no snapshot is published)
+        ((and (fx= pc 41) (not (r-ok res))) (snap-fence strict (r-err res "ERR_SLOT_INDEX")))
         ((fx= pc 41) (k-step 42 v (s-slot "shell" "o_vfs" 1)))
         ((and (fx= pc 42) (fx= (len (r-str res)) 0)) (k-step 44 (put v "red" (j/json-true)) (vec "build" (vi v "tick") (j/json-true))))
         ((fx= pc 42) (k-step 43 v (s-exec "shell" "cap_inspect" (vec (r-str res)))))
@@ -683,10 +673,6 @@
       ((fx< pc 40) (snap-drain pc v res))
       (t (snap-tail pc v res boot flt))))
 
-  ;; True iff dom is one of the 5 supervisor-crashable (non-core) domains.
-  (def- crashable-p ((dom str)) -> bool
-    (or (equal dom "aliendb") (equal dom "aliendw") (equal dom "alienml") (equal dom "alienai") (equal dom "alienpic-ui")))
-
   ;; Supervised crash -> host crash callback -> recovery -> host recover callback -> finish_respawn.
   (def- sc-crash-dom ((pc i64) (v (map str any)) (res any) (boot i64) (flt bool)) -> (map str any)
     (let ((dom (vs v "dom")))
@@ -695,7 +681,7 @@
         ((fx= pc 40) (done-err (vs v "err")))
         ((fx>= pc 10) (crash-tail pc v res boot flt))
         ((fx= pc 0)
-         (if (crashable-p dom)
+         (if (osc/crashable-p dom)
            (k-step 1 (put v "boot0" boot) (s-exec "init" "domain_begin_crash" (vec dom)))
            (done-err (cat "ERR_NOT_CRASHABLE: " dom " is a protected core domain"))))
         ((fx= pc 1) (if (r-ok res) (k-step 3 (put v "begin" res) (vec "snap" (j/json-true))) (k-step 2 (put v "begin" res) (s-refresh))))

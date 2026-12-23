@@ -77,18 +77,11 @@
   ;; Finish a pack load (the host returns its own verified bytes).
   (def- pack-done ((cached bool)) -> (map str any) (k-done (ok1 "fromCache" (j/json-bool cached))))
 
-  ;; Verify host-read bytes {n, sha} against the load plan (exact size + SHA-256).
-  (def- pack-verify ((v (map str any)) (res any)) -> bool
+  ;; Verify host-read bytes {n, sha} against the load plan (exact size + SHA-256); returns the {ok, error} result.
+  (def- pack-verify ((v (map str any)) (res any)) -> (map str any)
     (let ((p (j/jget-map v "plan" (map))))
-      (r-ok (pkc/pack-verify-bytes (j/jget-str p "file" "") (r-get res "n") (get-or p "expectedBytes" nil)
-                                   (j/jget-str res "sha" "") (j/jget-str p "expectedSha256" "")))))
-
-  ;; Verification error text for host-read bytes res.
-  (def- pack-verify-err ((v (map str any)) (res any)) -> str
-    (let ((p (j/jget-map v "plan" (map))))
-      (r-err (pkc/pack-verify-bytes (j/jget-str p "file" "") (r-get res "n") (get-or p "expectedBytes" nil)
-                                    (j/jget-str res "sha" "") (j/jget-str p "expectedSha256" ""))
-             "Pack verification failed")))
+      (pkc/pack-verify-bytes (j/jget-str p "file" "") (r-get res "n") (get-or p "expectedBytes" nil)
+                             (j/jget-str res "sha" "") (j/jget-str p "expectedSha256" ""))))
 
   ;; Network fetch of the planned pack.
   (def- pack-fetch ((v (map str any))) -> (map str any) (k-step 5 v (vec "fetch")))
@@ -107,15 +100,15 @@
         ((and (fx= pc 2) (eq res (j/json-true))) (pack-done t))
         ((and (fx= pc 2) caches) (k-step 3 v (vec "cached")))
         ((fx= pc 2) (pack-fetch v))
-        ((and (fx= pc 3) (mapp res) (pack-verify v res)) (k-step 4 v (vec "remember")))
+        ((and (fx= pc 3) (mapp res) (r-ok (pack-verify v res))) (k-step 4 v (vec "remember")))
         ((and (fx= pc 3) (mapp res)) (k-step 6 v (vec "evict")))
         ((fx= pc 3) (pack-fetch v))
         ((fx= pc 4) (pack-done t))
         ((fx= pc 6) (pack-fetch v))
         ((and (fx= pc 5) (mapp res) (has res "status"))
          (done-err (cat "HTTP " (js-str res "status") " fetching " (j/jget-str (j/jget-map v "plan" (map)) "file" ""))))
-        ((and (fx= pc 5) (mapp res) (pack-verify v res)) (k-step 7 v (vec "pre")))
-        ((fx= pc 5) (done-err (pack-verify-err v res)))
+        ((and (fx= pc 5) (mapp res) (r-ok (pack-verify v res))) (k-step 7 v (vec "pre")))
+        ((fx= pc 5) (done-err (r-err (pack-verify v res) "Pack verification failed")))
         ((fx= pc 7) (k-step 8 v (vec "remember")))
         ((and (fx= pc 8) caches) (k-step 9 v (vec "put")))
         ((or (fx= pc 8) (fx= pc 9)) (pack-done nil))
@@ -219,9 +212,6 @@
   ;; Alien-ML online feed ranking: 3 AlienOS ML read gates, candidate filter, worker / checkpoint fences
   ;; ---------------------------------------------------------------------------
 
-  ;; No ranking (the host keeps the unranked feed).
-  (def- rank-none () -> (map str any) (k-done (ok-map)))
-
   ;; Ranking refused by an AlienOS gate: {denied: true, error}.
   (def- rank-denied ((res any)) -> (map str any)
     (k-done (put (put (fail-map) "denied" (j/json-true)) "error" (r-err res "ERR_CAP_DENIED"))))
@@ -241,7 +231,7 @@
     (let ((sp (j/jget-vec v "sp" (vec))))
       (cond
         ((not (r-ok res)) (rank-denied res))
-        ((or (not ready) (fx= (len sp) 0)) (rank-none))
+        ((or (not ready) (fx= (len sp) 0)) (done-ok0))
         (t (k-step 4 (del v "sp")
                    (vec "score" (put (put (put (put (put (map) "type" "SCORE_ONLINE") "mode" (vs v "mode"))
                                                 "explorerWorld" "Europa") "nowUnix" (r-get v "now")) "posts" sp)))))))
@@ -252,7 +242,7 @@
       (cond
         ((not (r-ok res)) (rank-denied res))
         ((not (and (j/jget-bool live "ready" nil) (j/jget-bool live "same" nil) (j/jget-bool v "sok" nil) (vecp sc)))
-         (rank-none))
+         (done-ok0))
         (t (let ((rk (wac/app-rank-posts (j/jget-vec v "posts" (vec)) sc)))
              (k-done (put (ok1 "posts" (r-get rk "posts")) "scores" (j/jget-map rk "scoreMap" (map)))))))))
 
@@ -261,7 +251,7 @@
     (let ((ready (j/jget-bool live "ready" nil)))
       (cond
         ((and (fx= pc 0) (or (equal (vs v "mode") "off") (not ready) (fx= (len (j/jget-vec v "posts" (vec))) 0)))
-         (rank-none))
+         (done-ok0))
         ((fx= pc 0) (k-step 1 v (vec "gate" "score_online")))
         ((and (fx= pc 1) (r-ok res)) (k-step 2 v (vec "cands")))
         ((fx= pc 1) (rank-denied res))
@@ -269,7 +259,7 @@
          (k-step 3 (put (put v "now" (r-get res "now_unix")) "sp"
                         (keep-ids (j/jget-vec res "posts" (vec)) (id-set (j/jget-vec v "posts" (vec)) 0 (map)) 0 nil))
                  (vec "gate" "score_online_exec")))
-        ((fx= pc 2) (rank-none))
+        ((fx= pc 2) (done-ok0))
         ((fx= pc 3) (rank-score v res ready))
         ((fx= pc 4)
          (k-step 5 (put (put v "sok" (j/json-bool (r-ok res))) "sc" (r-get (r-get res "data") "scores"))
