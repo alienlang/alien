@@ -104,6 +104,63 @@ The runnable script below encodes a 64x64 RGB image to Baseline JPEG, decodes it
     0))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result as res;
+
+import image as img;
+
+import jpeg_enc as jenc;
+
+import webp_vp8_enc as vp8e;
+
+import media_frame as mf;
+
+import media_decode as md;
+
+import media_yuv as myuv;
+
+import media_lut as mlut;
+
+import media_pipeline as mp;
+
+pub fn `xa-cli-main`() -> i64 !io {
+  let buf = `u8-vec-make`(`*`(64, 64, 3), 128);
+  let im = match `img/image-make`(64, 64, 3, 8, buf) {
+    res::ok(v) => v,
+    res::err(e) => error(e),
+  };
+  let jpg = match `jenc/jpeg-encode`(im, 85) {
+    res::ok(v) => v,
+    res::err(e) => error(e),
+  };
+  let dec = match `md/decode-image-raster-limits-only-opts`(jpg, `md/media-default-limits`(), 'all, t) {
+    res::ok(v) => v,
+    res::err(e) => error(e),
+  };
+  let fr = `md/decodedmedia-frame`(dec);
+  let spec = `mp/pipe-spec`(mp::ordergradethenresize(), myuv::yuvlibyuvbt601(), res::some(`mlut/lut-g5-reference-33`()), nil, mp::noresize());
+  let graded = match `mp/pipeline-run`(fr, spec, `mf/frame-default-limits`(), `mf/pipeline-default-limits`()) {
+    res::ok(v) => v,
+    res::err(e) => error(e),
+  };
+  let `out-im` = match `img/image-make`(`mf/frame-width`(graded), `mf/frame-height`(graded), 3, 8, `mf/frame-buffer`(graded, 0)) {
+    res::ok(v) => v,
+    res::err(e) => error(e),
+  };
+  let webp = match `vp8e/webp-encode-vp8`(`out-im`, 80) {
+    res::ok(v) => v,
+    res::err(e) => error(e),
+  };
+  print(cat("JPEG=", str(len(jpg)), "B, EXIF=", str(`md/decodedmedia-orientation`(dec)), ", WebP=", str(len(webp)), "B"));
+  0
+}
+```
+
+</details>
+
 Run it directly with `alien-run`:
 
 ```bash

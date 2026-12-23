@@ -170,6 +170,30 @@ Three type-position forms that carry a value-level obligation rather than only a
   (f64-vec-dot a b))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+type method = 'get | 'post | 'put | 'delete;
+
+type port = (i64 as p where p >= 1 && p <= 65535);
+
+struct endpoint { host: str, port: port }
+
+pub fn idempotent(m: method) -> bool {
+  case m {
+    (get) => t,
+    (put) => t,
+    (delete) => t,
+    (post) => nil,
+  }
+}
+
+pub fn dot<n>(a: `f64-vec`<n>, b: `f64-vec`<n>) -> f64 { `f64-vec-dot`(a, b) }
+```
+
+</details>
+
 ---
 
 ## Declaration Forms: Record and Type Patterns & Optional Binding Forms
@@ -2776,6 +2800,17 @@ Standard typed error-handling modules imported with `--lib-dir lib`. Effectful w
 (import result)             ; pure: Option, None, Some, Result, Ok, Err, combinators, *-get-opt, from-try, parse-lisp-result
 (import result_io)          ; effectful: try-result, try-read-file, try-mmap-file, try-write-file, try-sys-exec
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result; // pure: Option, None, Some, Result, Ok, Err, combinators, *-get-opt, from-try, parse-lisp-result
+
+import result_io; // effectful: try-result, try-read-file, try-mmap-file, try-write-file, try-sys-exec
+```
+
+</details>
 
 ### `result` ([`lib/result.aln`](../lib/result.aln): Pure, `--caps none`)
 
