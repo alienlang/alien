@@ -11,28 +11,14 @@
 (import str :as s)
 (import cli :as cli)
 (import sh :as sh)
+(import sat_bench_common :as sc)
 (import sat :as sat)
 (import sat_dimacs :as d)
 (import sat_gen :as g)
 (import result :as r)
 
-;; Elements of xs satisfying keep.
-(def- (keep-if a) ((keep (fn (a) bool)) (xs (list a))) -> (list a)
-  (cond
-    ((null xs) nil)
-    ((funcall keep (car xs)) (cons (car xs) (keep-if keep (cdr xs))))
-    (t (keep-if keep (cdr xs)))))
-
 ;; One parsed run line: name, budget tag, status word, the six counters as text, and the rest of the line.
 (struct Line (name str) (tag str) (status str) (counters str) (rest (list str)))
-
-;; Directory holding this script (bench/sat/), from ALIEN_SCRIPT_PATH or the working directory.
-(def- bench-dir () -> str (!fs-ro !exec)
-  (let* ((env (sh/getenv-many (list "ALIEN_SCRIPT_PATH")))
-         (sp (if (has env "ALIEN_SCRIPT_PATH") (get env "ALIEN_SCRIPT_PATH") "")))
-    (if (fx> (len sp) 0)
-      (let ((rp (sh/realpath sp))) (sh/dirname (if (null rp) sp rp)))
-      (sh/path-join (sh/cwd) "bench/sat"))))
 
 ;; Print usage to stdout, or to stderr after an argument error.
 (def- print-usage ((to-err bool)) !io
@@ -46,24 +32,14 @@
 
 ;; Run lines of a configuration's output (lines with the full field count).
 (def- parse-lines ((out str)) -> (list Line)
-  (let ((ls (keep-if (lambda ((x (list str))) (fx>= (length x) 10)) (map-of s/split-ws (s/split-lines out)))))
-    (map-of (lambda ((f (list str)))
+  (let ((ls (sc/keep-if (lambda ((x (list str))) (fx>= (length x) 10)) (sc/map-of s/split-ws (s/split-lines out)))))
+    (sc/map-of (lambda ((f (list str)))
               (make-line (car f) (nth 1 f) (nth 2 f) (string-join (sub-list f 3 9) " ") (sub-list f 9 (length f))))
             ls)))
-
-;; f applied to every element of xs.
-(def- (map-of a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
-  (if (null xs) nil (cons (funcall f (car xs)) (map-of f (cdr xs)))))
 
 ;; Elements i..j-1 of xs.
 (def- (sub-list a) ((xs (list a)) (i i64) (j i64)) -> (list a)
   (cond ((or (null xs) (fx<= j 0)) nil) ((fx> i 0) (sub-list (cdr xs) (fx- i 1) (fx- j 1))) (t (cons (car xs) (sub-list (cdr xs) 0 (fx- j 1))))))
-
-;; Builds argv into out; returns out, or nil after printing why.
-(def- build ((label str) (argv (list str)) (out str)) -> (? str) (!io !fs-ro !exec)
-  (let ((res (sh/exec-cmd argv nil)))
-    (if (and (fx= (at res 0) 0) (sh/file-p out)) out
-      (progn (print (cat "[SKIP] " label ": build failed: " (s/trim (at res 2)))) nil))))
 
 ;; Output of a built configuration run with the corpus arguments.
 (def- run-config ((pre (list str)) (bin str) (count i64) (seed i64)) -> str (!io !exec)
@@ -88,9 +64,9 @@
 ;; Status word, counters text and model line of a C comparator run.
 (def- c-result ((out str)) -> (list str)
   (let* ((ls (s/split-lines out))
-         (sl (keep-if (lambda ((l str)) (s/starts-with l "s ")) ls))
-         (cl (keep-if (lambda ((l str)) (s/starts-with l "c stats ")) ls))
-         (vl (keep-if (lambda ((l str)) (s/starts-with l "v ")) ls))
+         (sl (sc/keep-if (lambda ((l str)) (s/starts-with l "s ")) ls))
+         (cl (sc/keep-if (lambda ((l str)) (s/starts-with l "c stats ")) ls))
+         (vl (sc/keep-if (lambda ((l str)) (s/starts-with l "v ")) ls))
          (st (if (null sl) "" (sub (car sl) 2 (len (car sl)))))
          (word (cond ((equal st "SATISFIABLE") "SAT") ((equal st "UNSATISFIABLE") "UNSAT") ((equal st "UNKNOWN") "UNKNOWN") (t "NONE")))
          (toks (if (null cl) nil (s/split-ws (car cl))))
@@ -99,24 +75,10 @@
                "")))
     (list word cs (if (null vl) "" (car vl)))))
 
-;; Unsigned value of tok[i..n), or 0 when a byte is not a digit.
-(def- digits-of ((tok str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (let ((dg (fx- (byte tok i) 48))) (if (or (fx< dg 0) (fx> dg 9)) 0 (digits-of tok (fx+ i 1) n (fx+ (fx* acc 10) dg))))))
-
-;; Value of a decimal token with an optional leading '-', or 0 when it is not an integer of at most 18 digits.
-(def- tok-int ((tok str)) -> i64
-  (let ((n (len tok)))
-    (cond
-      ((or (fx= n 0) (fx> n 19)) 0)
-      ((fx= (byte tok 0) 45) (fx- 0 (digits-of tok 1 n 0)))
-      ((fx> n 18) 0)
-      (t (digits-of tok 0 n 0)))))
-
 ;; Assignment of model literals xs over 1..n (a[0] = 0 flags an out-of-range literal).
 (def- assign ((xs (list str)) (n i64) (a !i64-vec)) -> !i64-vec
   (if (null xs) a
-    (let* ((x (tok-int (car xs))) (v (if (fx< x 0) (fx- 0 x) x)))
+    (let* ((x (sc/tok-int (car xs))) (v (if (fx< x 0) (fx- 0 x) x)))
       (cond ((fx= x 0) (assign (cdr xs) n a))
             ((fx> v n) (put a 0 0))
             (t (assign (cdr xs) n (if (fx> x 0) (put a v 1) a)))))))
@@ -205,7 +167,7 @@
 
 ;; Builds diff_cases.aln with extra compiler flags into work/out.
 (def- build-config ((alien str) (lib str) (src str) (label str) (flags (list str)) (work str) (out str)) -> (? str) (!io !fs-ro !exec)
-  (build label (append (list alien) flags (list "--strict-types" "--caps" "io" "--lib-dir" lib "--file" src "--bin" (sh/path-join work out)))
+  (sc/build label (append (list alien) flags (list "--strict-types" "--caps" "io" "--lib-dir" lib "--file" src "--bin" (sh/path-join work out)))
     (sh/path-join work out)))
 
 ;; Compares a configuration's output with the reference; returns 1 for a mismatch, 0 otherwise (also for a skip).
@@ -220,18 +182,10 @@
 (def- build-c ((bd str) (work str) (cc str) (sanitize bool)) -> (? str) (!io !fs-ro !exec)
   (let ((exe (if (sh/exec-p cc) cc (sh/which cc))) (out (sh/path-join work "cdcl_c")))
     (if (null exe) (progn (print (cat "[SKIP] C comparator: " cc " not found")) nil)
-      (build (if sanitize "C comparator (ASan+UBSan; pass --cc for a compiler with sanitizer runtimes)" "C comparator -O3")
+      (sc/build (if sanitize "C comparator (ASan+UBSan; pass --cc for a compiler with sanitizer runtimes)" "C comparator -O3")
         (append (list exe) (if sanitize (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all") (list "-O3"))
                 (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" out (sh/path-join bd "cdcl.c")))
         out))))
-
-;; Overlays the SAT files from the same revision, retaining current helpers only if they did not exist there.
-(def- baseline-overlay ((git str) (repo str) (lib str) (rev str) (paths (list str))) -> bool (!fs !exec)
-  (if (null paths) t
-    (let* ((path (car paths)) (res (sh/exec-cmd (list git "-C" repo "show" (cat rev ":lib/" path)) nil)))
-      (progn
-        (if (fx= (at res 0) 0) (write-file (sh/path-join (sh/path-join lib "exp") path) (at res 1)) nil)
-        (baseline-overlay git repo lib rev (cdr paths))))))
 
 ;; Baseline legacy lines of diff_legacy.aln built against lib/sat.aln and its shards at rev.
 (def- baseline-lines ((alien str) (repo str) (bd str) (work str) (rev str) (count i64) (seed i64)) -> (list (list str)) (!io !fs !exec !try)
@@ -239,25 +193,25 @@
          (res (if (null git) (vec 1 "" "git not found") (sh/exec-cmd (list git "-C" repo "show" (cat rev ":lib/sat.aln")) nil))))
     (if (or (null git) (not (fx= (at res 0) 0))) (progn (print (cat "[FAIL] baseline " rev ": " (s/trim (at res 2)))) nil)
       (let* ((_c (sh/copy-tree (sh/path-join repo "lib") lib)) (_w (write-file (sh/path-join lib "sat.aln") (at res 1)))
-             (_o (baseline-overlay git repo lib rev (list "sat_arena.aln" "sat_cdcl.aln" "sat_cdcl_kernel.aln" "sat_check.aln" "sat_dimacs.aln")))
-             (bin (build (cat "baseline " rev) (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" lib "--file"
+             (_o (sc/baseline-overlay git repo lib rev (list "sat_arena.aln" "sat_cdcl.aln" "sat_cdcl_kernel.aln" "sat_check.aln" "sat_dimacs.aln")))
+             (bin (sc/build (cat "baseline " rev) (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" lib "--file"
                                                    (sh/path-join bd "diff_legacy.aln") "--bin" (sh/path-join work "diff_base"))
                     (sh/path-join work "diff_base"))))
         (if (null bin) nil
-          (keep-if (lambda ((f (list str))) (fx= (length f) 4)) (map-of s/split-ws (s/split-lines (run-config nil bin count seed)))))))))
+          (sc/keep-if (lambda ((f (list str))) (fx= (length f) 4)) (sc/map-of s/split-ws (s/split-lines (run-config nil bin count seed)))))))))
 
 ;; Builds and runs the fuzzer for cases inputs under a 30-minute timeout and GNU time; returns 1 when it raised, hung
 ;; or reported a bad certificate (0 when it passed or cases is 0).
 (def- run-fuzz ((alien str) (bd str) (lib str) (work str) (cases i64)) -> i64 (!io !fs !exec !try)
   (if (fx= cases 0) 0
-    (let* ((bin (build "fuzz" (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" lib "--file" (sh/path-join bd "fuzz.aln")
+    (let* ((bin (sc/build "fuzz" (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" lib "--file" (sh/path-join bd "fuzz.aln")
                                     "--bin" (sh/path-join work "fuzz"))
                   (sh/path-join work "fuzz")))
            (tfile (sh/path-join work "fuzz.time")))
       (if (null bin) 1
         (let* ((res (sh/exec-cmd (list "/usr/bin/time" "-f" "%M %e" "-o" tfile "--" "/usr/bin/timeout" "1800" bin "--call" "main" "--"
                                        (str cases) "20261205") nil))
-               (ok-line (keep-if (lambda ((l str)) (s/starts-with l "FUZZ_")) (s/split-lines (at res 1))))
+               (ok-line (sc/keep-if (lambda ((l str)) (s/starts-with l "FUZZ_")) (s/split-lines (at res 1))))
                (tl (s/split-ws (s/trim (sh/read-file-or tfile "")))))
           (progn
             (print (cat (if (and (pairp ok-line) (s/starts-with (car ok-line) "FUZZ_OK")) "[OK] " "MISMATCH ") "fuzz: "
@@ -267,7 +221,7 @@
 
 ;; Builds every configuration and runs the whole check in work; returns the process exit status.
 (def- run-diff ((alien str) (opts (map str any)) (work str)) -> i64 (!io !fs !exec !try)
-  (let* ((bd (bench-dir)) (repo (sh/dirname (sh/dirname bd))) (lib (sh/path-join repo "lib")) (src (sh/path-join bd "diff_cases.aln"))
+  (let* ((bd (sc/bench-dir)) (repo (sh/dirname (sh/dirname bd))) (lib (sh/path-join repo "lib")) (src (sh/path-join bd "diff_cases.aln"))
          (count (get opts "count")) (seed (get opts "seed"))
          (o2 (build-config alien lib src "-O2" (list "-O2") work "diff_o2"))
          (cbin (build-c bd work (get opts "cc") (get opts "sanitize"))))
@@ -318,7 +272,7 @@
     (if (not (cli/ok-p pr))
       (progn (print-err (cat "ERROR: " (cdr pr))) (print-usage t) 2)
       (let* ((opts (cdr pr))
-             (comp (if (get opts "compiler") (get opts "compiler") (sh/path-join (sh/dirname (sh/dirname (bench-dir))) "build/alien"))))
+             (comp (if (get opts "compiler") (get opts "compiler") (sh/path-join (sh/dirname (sh/dirname (sc/bench-dir))) "build/alien"))))
         (cond
           ((get opts "help") (progn (print-usage nil) 0))
           ((not (sh/exec-p comp)) (progn (print-err (cat "ERROR: Alien compiler not executable: " comp)) 2))
