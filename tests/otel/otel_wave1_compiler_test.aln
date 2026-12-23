@@ -369,8 +369,6 @@
          (a64-o2-lam (if (fx= (nth 0 m-o2-r) 0) (comp-call "xa-be-a64-post-diet-p" (cat "(" (nth 1 m-o2-r) " " a64-lam-fn ")") nil) m-o2-r))
          (a64-os-lam (if (fx= (nth 0 m-os-r) 0) (comp-call "xa-be-a64-post-diet-p" (cat "(" (nth 1 m-os-r) " " a64-lam-fn ")") nil) m-os-r))
          (a64-o1-lam (if (fx= (nth 0 m0-r) 0) (comp-call "xa-be-a64-post-diet-p" (cat "(" (nth 1 m0-r) " " a64-lam-fn ")") nil) m0-r))
-         (x64-host-m (if (fx= (nth 0 m1-r) 0) (comp-call "xa-be-x64-pack-nil-mode" (cat "(" (nth 1 m1-r) " nil nil " a64-lam-fn " nil nil)") nil) m1-r))
-         (x64-sz-host (if (fx= (nth 0 m1-r) 0) (comp-call "xa-be-x64-pack-nil-mode" (cat "(" (nth 1 m1-r) " t nil " a64-lam-fn " nil nil)") nil) m1-r))
          (x64-o1-m (if (fx= (nth 0 m0-r) 0) (comp-call "xa-be-x64-pack-nil-mode" (cat "(" (nth 1 m0-r) " nil nil " a64-lam-fn " nil nil)") nil) m0-r))
          (x64-rto1-m (if (fx= (nth 0 m0-r) 0) (comp-call "xa-be-x64-pack-nil-mode" (cat "(" (nth 1 m0-r) " nil t " a64-lam-fn " nil nil)") nil) m0-r))
          (x64-o2-usr (if (fx= (nth 0 m-o2-r) 0) (comp-call "xa-be-x64-pack-nil-mode" (cat "(" (nth 1 m-o2-r) " nil nil " a64-lam-fn " nil nil)") nil) m-o2-r))
@@ -432,12 +430,6 @@
       (check "a64-post-diet-p-o1-false"
         (and (fx= (nth 0 a64-o1-lam) 0) (equal (nth 1 a64-o1-lam) "nil\n"))
         (nth 3 a64-o1-lam))
-      (check "x64-pack-nil-mode-compiler-host"
-        (and (fx= (nth 0 x64-host-m) 0) (equal (nth 1 x64-host-m) "host\n"))
-        (nth 3 x64-host-m))
-      (check "x64-pack-nil-mode-opt-size-overrides-host"
-        (and (fx= (nth 0 x64-sz-host) 0) (equal (nth 1 x64-sz-host) "(t)\n"))
-        (nth 3 x64-sz-host))
       (check "x64-pack-nil-mode-o1-user"
         (and (fx= (nth 0 x64-o1-m) 0) (equal (nth 1 x64-o1-m) "o1\n"))
         (nth 3 x64-o1-m))
@@ -484,6 +476,37 @@
       (check "x64-merge-tails-ignores-plain-pause"
         (and (fx= (nth 0 mt-pause-r) 0) (equal (nth 1 mt-pause-r) (cat mt-pause-ir "\n")))
         (nth 1 mt-pause-r)))))
+
+;; Calls compiler function `fn` with the printed `--compiler-host` cmod of `m1-r` followed by argument text `rest`.
+(def- host-call ((m1-r (list any)) (fn str) (rest str)) -> (list any) !exec
+  (if (fx= (nth 0 m1-r) 0) (comp-call fn (cat "(" (nth 1 m1-r) rest ")") nil) m1-r))
+
+;; Records check `name` passing when `r` exited 0 with stdout exactly `exp`.
+(def- host-check ((name str) (r (list any)) (exp str) (fails i64)) -> i64 !io
+  (check name (and (fx= (nth 0 r) 0) (equal (nth 1 r) exp)) (nth 3 r) fails))
+
+;; `--compiler-host` diet-mode pins: the x86-64 pack-nil mode is `'o1` for user functions and deep `(t)` for live `rt_*`
+;; and per-fn `"opt-size"`; the AArch64 post-diet stays off for plain functions and on for per-fn `"opt-size"` and
+;; `"loop-opt"`, so the compiler self-build adds no `.text` diet of its own.
+(def- test-compiler-host-diet-modes ((fails i64)) -> i64 (!io !exec)
+  (let* ((m0-r (comp-call "xa-cmod-new" "()" nil))
+         (m1-r (if (fx= (nth 0 m0-r) 0) (comp-call "xa-cmod-with-compiler-host" (cat "(" (nth 1 m0-r) " t)") nil) m0-r))
+         (uf "(air-fn \"uf\" nil nil 0 0 #() nil nil nil nil)")
+         (osf "(air-fn \"uf\" nil nil 0 0 #() nil nil nil (\"opt-size\"))")
+         (lpf "(air-fn \"uf\" nil nil 0 0 #() nil nil nil (\"loop-opt\"))"))
+    (->> fails
+      (host-check "cmod-compiler-host-p" (host-call m1-r "xa-cmod-compiler-host-p" "") "t\n")
+      (host-check "x64-pack-nil-mode-compiler-host-o1"
+        (host-call m1-r "xa-be-x64-pack-nil-mode" (cat " nil nil " uf " nil nil")) "o1\n")
+      (host-check "x64-pack-nil-mode-compiler-host-rt"
+        (host-call m1-r "xa-be-x64-pack-nil-mode" (cat " nil t " uf " nil nil")) "(t)\n")
+      (host-check "x64-pack-nil-mode-opt-size-compiler-host"
+        (host-call m1-r "xa-be-x64-pack-nil-mode" (cat " t nil " uf " nil nil")) "(t)\n")
+      (host-check "a64-post-diet-p-compiler-host-false" (host-call m1-r "xa-be-a64-post-diet-p" (cat " " uf)) "nil\n")
+      (host-check "a64-post-diet-p-compiler-host-opt-size"
+        (host-call m1-r "xa-be-a64-post-diet-p" (cat " " osf)) "t\n")
+      (host-check "a64-post-diet-p-compiler-host-loop-opt"
+        (host-call m1-r "xa-be-a64-post-diet-p" (cat " " lpf)) "t\n"))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. AIR Verifier Unit Tests (4-Mode CFG, Loop, Catch Checkpoint & Negatives)
@@ -2626,7 +2649,7 @@
          (f3 (test-meta-purity-and-vchk dir f2))
          (f4 (test-sync-op-tok dir f3))
          (f5 (test-forms-12-30-operands dir f4))
-         (f6 (test-kv-and-cflags dir f5))
+         (f6 (test-compiler-host-diet-modes (test-kv-and-cflags dir f5)))
          (f7 (test-air-verifier f6))
          (f8 (test-xao-cap-source-dep dir f7))
          (f9 (test-shared-rt-abi-guard dir f8))
