@@ -1,12 +1,13 @@
 ;;; AlienDB Mobile Typed Alien-S zero-GC core walker leaves (`ext/db_mobile/core/adm_core_s.aln`).
 ;;; Compiled via `build/alien --alien-s --hidden --out-obj` across Linux/Android x86-64+AArch64 and Apple
 ;;; Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero runtime init, and zero undefined symbols.
-;;; Retires the C11 ADRS v2 checkpoint readback batch walker and the public `adm_hc_verify_adrs_step`
-;;; io marshalling from ext/db_mobile/core/adm_core.c. Leaves never call C; the C shell performs the
-;;; bounded pread and the structural `adm_s_adrs_verify_step` check that each walker step requests.
+;;; Retires the C11 unsealed checkpoint readback verifier (ADMS v1/v2 header, CRC32C chunk/footer/block
+;;; checks, ADRS v2 batch walker, EOF probe), the plaintext suspect-log frame scan, and the public
+;;; `adm_hc_verify_adrs_step` io marshalling from ext/db_mobile/core/adm_core.c. Leaves never call C; the
+;;; C shell performs each requested bounded pread, CRC32C span, and structural validator call.
 
 ;; ---------------------------------------------------------------------------
-;; Section 1: ADRS v2 Readback Walker State Machine
+;; Section 1: ADRS v2 Structural Walker State Machine
 ;; ---------------------------------------------------------------------------
 ;; Walker state ws[0..32) (int64 slots, caller-zeroed, ws[1] = ADRS payload length):
 ;;   ws[0] phase, ws[1] pay_len, ws[2] table count, ws[3] directory offset, ws[4] table index,
@@ -16,8 +17,10 @@
 ;; file offset into its chunk and calls adm_s_adrs_verify_step(mode, chunk, n0, chunk + n0, n1, ws + io).
 
 ;; Emit one read + verify request into rq[0..5), store the next phase in ws[0], and return 1.
+;; A negative file offset or span length (corrupted walker state) rejects with -1 before any request is emitted.
 (def- adm_s_adrs_emit ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (ph i64) (mode i64) (off i64) (n0 i64)
                       (n1 i64) (io i64)) -> i64
+  (if (or (< off 0) (< n0 0) (< n1 0)) (return -1))
   (ptr-put-i64! rq 0 mode)
   (ptr-put-i64! rq 1 off)
   (ptr-put-i64! rq 2 n0)
@@ -49,32 +52,34 @@
     (ptr-put-i64! ws 5 (- (ptr-load-i64 ws 5) batch))
     (return next_ph)))
 
-;; Emit the next pk (mode 2, 8 B x <= 8192) or offsets (mode 3, 4 B x <= 16384) batch, or return 0 when drained.
+;; Emit the next pk (mode 2, 8 B x <= 8192) or offsets (mode 3, 4 B x <= 16384) batch (1), 0 when drained, or -1.
 (def- adm_s_adrs_batch_next ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (mode i64)) -> i64
   (let* ((rem i64 (ptr-load-i64 ws 5))
+         (off i64 (ptr-load-i64 ws 6))
          (max_b i64 (if (= mode 2) 8192 16384))
          (esz i64 (if (= mode 2) 8 4))
          (batch i64 (if (> rem max_b) max_b rem)))
     (if (<= rem 0) (return 0))
+    (if (< off 0) (return -1))
     (ptr-put-i64! ws 7 batch)
     (if (= mode 2)
       (progn
         (ptr-put-i64! ws 21 batch)
-        (return (call-leaf adm_s_adrs_emit ws rq 5 2 (+ 80 (ptr-load-i64 ws 6)) (* batch esz) 0 20))))
+        (return (call-leaf adm_s_adrs_emit ws rq 5 2 (+ 80 off) (* batch esz) 0 20))))
     (ptr-put-i64! ws 26 batch)
-    (return (call-leaf adm_s_adrs_emit ws rq 7 3 (+ 80 (ptr-load-i64 ws 6)) (* batch esz) 0 24))))
+    (return (call-leaf adm_s_adrs_emit ws rq 7 3 (+ 80 off) (* batch esz) 0 24))))
 
 ;; Emit the next directory-entry read (mode 1), or finish: 0 iff the last row end equals pay_len, else -1.
-;; A negative table index (corrupted walker state) rejects with -1.
+;; A negative table index or directory offset (corrupted walker state) rejects with -1.
 (def- adm_s_adrs_dir_next ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
-  (let ((i i64 (ptr-load-i64 ws 4)) (pay i64 (ptr-load-i64 ws 1)))
-    (if (< i 0) (return -1))
+  (let ((i i64 (ptr-load-i64 ws 4)) (pay i64 (ptr-load-i64 ws 1)) (doff i64 (ptr-load-i64 ws 3)))
+    (if (or (< i 0) (< doff 0)) (return -1))
     (if (>= i (ptr-load-i64 ws 2))
       (return (if (= (ptr-load-i64 ws 13) pay) 0 -1)))
     (ptr-put-i64! ws 14 pay)
-    (return (call-leaf adm_s_adrs_emit ws rq 3 1 (+ (+ 80 (ptr-load-i64 ws 3)) (* i 24)) 24 0 12))))
+    (return (call-leaf adm_s_adrs_emit ws rq 3 1 (+ (+ 80 doff) (* i 24)) 24 0 12))))
 
-;; One walker transition for non-null ws/rq; adm_s_adrs_walk latches every terminal result.
+;; One embedded ADRS walker transition for non-null ws/rq; adm_s_ckpt_rb_walk latches every terminal result (ws[32]).
 (def- adm_s_adrs_walk_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
   (let ((ph i64 (ptr-load-i64 ws 0)))
     (if (and (!= ph 0) (!= rc 1)) (return -1))
@@ -101,28 +106,221 @@
       (if (= st 5) (set! st (call-leaf adm_s_adrs_batch_done ws 8 22 1 4)))
       (if (= st 7) (set! st (call-leaf adm_s_adrs_batch_done ws 4 28 0 6)))
       (if (= st 4)
-        (progn
-          (if (= (call-leaf adm_s_adrs_batch_next ws rq 2) 1) (return 1))
+        (let ((r i64 (call-leaf adm_s_adrs_batch_next ws rq 2)))
+          (if (!= r 0) (return r))
           (ptr-put-i64! ws 5 (+ (ptr-load-i64 ws 14) 1))
           (ptr-put-i64! ws 6 (ptr-load-i64 ws 16))
           (set! st 6)))
-      (if (= (call-leaf adm_s_adrs_batch_next ws rq 3) 1) (return 1))
+      (let ((r i64 (call-leaf adm_s_adrs_batch_next ws rq 3)))
+        (if (!= r 0) (return r)))
       (if (!= (ptr-load-i64 ws 24) (ptr-load-i64 ws 13)) (return -1))
       (ptr-put-i64! ws 4 (+ (ptr-load-i64 ws 4) 1))
       (return (call-leaf adm_s_adrs_dir_next ws rq)))))
 
-;; Advance the ADRS v2 readback walker given the previous step verdict rc (1 = read + verify succeeded).
-;; Returns 1 with rq[0..5) set (perform the request), 0 when the structure is fully valid, or -1 to reject.
-;; Terminal 0/-1 results latch ws[0] = -1 so any further call on the same state fails closed with -1.
-(def adm_s_adrs_walk ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
-  (if (ptr-null? ws) (return -1))
-  (if (ptr-null? rq) (progn (ptr-put-i64! ws 0 -1) (return -1)))
+;; ---------------------------------------------------------------------------
+;; Section 2: Unsealed Checkpoint Readback Walker (ADMS v1/v2 + ADRS v2 + EOF)
+;; ---------------------------------------------------------------------------
+;; Walker state ws[0..48) (int64 slots, caller-zeroed): ws[0..32) embedded ADRS v2 walker (Section 1),
+;;   ws[32] phase, inputs ws[33] exp_kind, ws[34] exp_fmt, ws[35] exp_len, ws[36] exp_crc, ws[37] is_reg,
+;;   ws[38] st_size; ws[39] pay_len (written by the caller on op 2), ws[40] nb, ws[41] running CRC32C,
+;;   ws[42] v1 payload cursor or v2 block index, ws[43] current span length, ws[44] v2 footer length.
+;; Request rq[0..7) = {op, slot, a, n, x, y, z} over slots {0 hdr[80], 1 chunk[64 KiB], 2 footer[4116], 3 tail[4]}:
+;;   op 0 pread n bytes at file offset a into slot (rc 1/0); op 1 rc = crc32c_update(x, slot + a, n);
+;;   op 2 rc = adm_s_validate_adms_hdr(hdr, 80, x, y, z, &ws[39]); op 3 rc = adm_s_validate_adms_v2_footer(
+;;   footer, n, x); op 4 ADRS step with rq[2..7) = {mode, off, n0, n1, io} (Section 1); op 5 rc = 1 iff EOF at a.
+
+;; Emit one readback request rq[0..7), store the next readback phase in ws[32], and return 1.
+;; A negative offset/cursor a or span length n (corrupted walker state) rejects with -1 before emitting.
+(def- adm_s_rb_emit ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (ph i64) (op i64) (sl i64) (a i64) (n i64) (x i64)
+                    (y i64) (z i64)) -> i64
+  (if (or (< a 0) (< n 0)) (return -1))
+  (ptr-put-i64! rq 0 op)
+  (ptr-put-i64! rq 1 sl)
+  (ptr-put-i64! rq 2 a)
+  (ptr-put-i64! rq 3 n)
+  (ptr-put-i64! rq 4 x)
+  (ptr-put-i64! rq 5 y)
+  (ptr-put-i64! rq 6 z)
+  (ptr-put-i64! ws 32 ph)
+  (return 1))
+
+;; Advance the embedded ADRS v2 walker and relocate its request to op 4; a drained walk requests the EOF probe.
+(def- adm_s_rb_adrs ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
   (let ((k i64 (call-leaf adm_s_adrs_walk_step ws rc rq)))
-    (if (!= k 1) (ptr-put-i64! ws 0 -1))
+    (if (= k 0) (return (call-leaf adm_s_rb_emit ws rq 15 5 0 (ptr-load-i64 ws 35) 0 0 0 0)))
+    (if (!= k 1) (return -1))
+    (return (call-leaf adm_s_rb_emit ws rq 14 4 1 (ptr-load-i64 rq 0) (ptr-load-i64 rq 1) (ptr-load-i64 rq 2)
+                       (ptr-load-i64 rq 3) (ptr-load-i64 rq 4)))))
+
+;; After every CRC32C check passed: ROWS (kind 2) segments enter the ADRS v2 walk, others probe EOF at exp_len.
+(def- adm_s_rb_post ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (if (!= (ptr-load-i64 ws 33) 2) (return (call-leaf adm_s_rb_emit ws rq 15 5 0 (ptr-load-i64 ws 35) 0 0 0 0)))
+  (ptr-put-i64! ws 0 0)
+  (ptr-put-i64! ws 1 (ptr-load-i64 ws 39))
+  (return (call-leaf adm_s_rb_adrs ws 1 rq)))
+
+;; ADMS v1 loop head: CRC the next <= 64 KiB payload chunk, or read the 4-byte CRC trailer once drained.
+;; A negative payload cursor or out-of-range pay_len rejects with -1 before any read request.
+(def- adm_s_rb_v1_next ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((cur i64 (ptr-load-i64 ws 42)) (pay i64 (ptr-load-i64 ws 39)))
+    (if (or (< cur 0) (< pay 0) (> pay 67108864)) (return -1))
+    (if (>= cur pay) (return (call-leaf adm_s_rb_emit ws rq 7 0 3 (+ 80 pay) 4 0 0 0)))
+    (let ((want i64 (if (> (- pay cur) 65536) 65536 (- pay cur))))
+      (ptr-put-i64! ws 43 want)
+      (return (call-leaf adm_s_rb_emit ws rq 5 0 1 (+ 80 cur) want 0 0 0)))))
+
+;; ADMS v2 loop head: read 64 KiB block ws[42] (rejecting out-of-range indices/counts) or finish.
+(def- adm_s_rb_v2_next ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((b i64 (ptr-load-i64 ws 42)) (cnt i64 (ptr-load-i64 ws 40)) (pay i64 (ptr-load-i64 ws 39)))
+    (if (or (< b 0) (< cnt 0) (> cnt 1024) (> b cnt) (< pay 0) (> pay 67108864)) (return -1))
+    (if (= b cnt) (return (call-leaf adm_s_rb_post ws rq)))
+    (if (>= (shl b 16) pay) (return -1))
+    (let ((n i64 (if (> (- pay (shl b 16)) 65536) 65536 (- pay (shl b 16)))))
+      (ptr-put-i64! ws 43 n)
+      (return (call-leaf adm_s_rb_emit ws rq 12 0 1 (+ 80 (shl b 16)) n 0 0 0)))))
+
+;; Header phases 0..3: stat preflight, 80-byte header read + validation, header CRC, then v1/v2 dispatch.
+(def- adm_s_rb_head ((ws (ptr i64 mut)) (ph i64) (rc i64) (rq (ptr i64 mut))) -> i64
+  (let ((el i64 (ptr-load-i64 ws 35)) (pay i64 (ptr-load-i64 ws 39)))
+    (if (= ph 0)
+      (progn
+        (if (or (= (ptr-load-i64 ws 37) 0) (u< el 84) (u> el 67113060) (!= (ptr-load-i64 ws 38) el)) (return -1))
+        (return (call-leaf adm_s_rb_emit ws rq 1 0 0 0 80 0 0 0))))
+    (if (= ph 1)
+      (return (call-leaf adm_s_rb_emit ws rq 2 2 0 0 80 (ptr-load-i64 ws 33) (ptr-load-i64 ws 34) el)))
+    (if (= ph 2)
+      (progn
+        (if (or (< rc 0) (> rc 1024) (< pay 0) (> pay 67108864)) (return -1))
+        (ptr-put-i64! ws 40 rc)
+        (return (call-leaf adm_s_rb_emit ws rq 3 1 0 0 80 0 0 0))))
+    (ptr-put-i64! ws 41 rc)
+    (ptr-put-i64! ws 42 0)
+    (if (= (ptr-load-i64 ws 34) 1) (return (call-leaf adm_s_rb_v1_next ws rq)))
+    (ptr-put-i64! ws 44 (+ 20 (* 4 (ptr-load-i64 ws 40))))
+    (return (call-leaf adm_s_rb_emit ws rq 8 0 2 (+ 80 pay) (ptr-load-i64 ws 44) 0 0 0))))
+
+;; Payload phases 5..13 for non-null 4116-byte footer ft and 4-byte tail tl (CRC rc values already range-checked).
+(def- adm_s_rb_body ((ws (ptr i64 mut)) (ph i64) (rc i64) (rq (ptr i64 mut)) (ft (slice u8)) (tl (slice u8))) -> i64
+  (let ((m i64 4294967295) (ec i64 (bit-and (ptr-load-i64 ws 36) 4294967295)) (fl i64 (ptr-load-i64 ws 44)))
+    (if (= ph 5) (return (call-leaf adm_s_rb_emit ws rq 6 1 1 0 (ptr-load-i64 ws 43) (ptr-load-i64 ws 41) 0 0)))
+    (if (= ph 6)
+      (progn
+        (if (or (< (ptr-load-i64 ws 42) 0) (<= (ptr-load-i64 ws 43) 0) (> (ptr-load-i64 ws 43) 65536)) (return -1))
+        (ptr-put-i64! ws 41 rc)
+        (ptr-put-i64! ws 42 (+ (ptr-load-i64 ws 42) (ptr-load-i64 ws 43)))
+        (return (call-leaf adm_s_rb_v1_next ws rq))))
+    (if (= ph 7)
+      (progn
+        (if (or (!= (bit-and (ptr-load-i64 ws 41) m) (load-u32 tl 0)) (!= (load-u32 tl 0) ec)) (return -1))
+        (return (call-leaf adm_s_rb_post ws rq))))
+    (if (or (< fl 20) (> fl 4116)) (return -1))
+    (if (= ph 8) (return (call-leaf adm_s_rb_emit ws rq 9 3 2 0 fl (ptr-load-i64 ws 40) 0 0)))
+    (if (= ph 9) (return (call-leaf adm_s_rb_emit ws rq 10 1 2 0 (- fl 4) (ptr-load-i64 ws 41) 0 0)))
+    (if (= ph 10)
+      (progn
+        (if (or (!= rc (load-u32 ft (- fl 4))) (!= rc ec)) (return -1))
+        (return (call-leaf adm_s_rb_v2_next ws rq))))
+    (if (= ph 12) (return (call-leaf adm_s_rb_emit ws rq 13 1 1 0 (ptr-load-i64 ws 43) 0 0 0)))
+    (let ((b i64 (ptr-load-i64 ws 42)))
+      (if (or (!= ph 13) (< b 0) (>= b 1024) (>= b (ptr-load-i64 ws 40)) (!= rc (load-u32 ft (+ 16 (* 4 b)))))
+        (return -1))
+      (ptr-put-i64! ws 42 (+ b 1))
+      (return (call-leaf adm_s_rb_v2_next ws rq)))))
+
+;; One readback transition: boolean phases (pread/footer/ADRS/EOF) require rc = 1, CRC phases a u32 rc.
+(def- adm_s_rb_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut)) (ft (slice u8)) (tl (slice u8))) -> i64
+  (let ((ph i64 (ptr-load-i64 ws 32)))
+    (if (and (or (= ph 1) (= ph 5) (= ph 7) (= ph 8) (= ph 9) (= ph 12) (= ph 14) (= ph 15)) (!= rc 1))
+      (return -1))
+    (if (and (or (= ph 3) (= ph 6) (= ph 10) (= ph 13)) (or (< rc 0) (> rc 4294967295))) (return -1))
+    (if (= ph 15) (return 0))
+    (if (= ph 14) (return (call-leaf adm_s_rb_adrs ws rc rq)))
+    (if (and (>= ph 0) (<= ph 3)) (return (call-leaf adm_s_rb_head ws ph rc rq)))
+    (if (or (< ph 5) (> ph 13) (= ph 11)) (return -1))
+    (return (call-leaf adm_s_rb_body ws ph rc rq ft tl))))
+
+;; Advance the unsealed checkpoint readback walker given the previous request result rc (ignored on entry).
+;; Returns 1 with rq[0..7) set (perform the request), 0 when the segment fully verifies, or -1 to reject.
+;; Fails closed on null ws/rq/ft/tl, ft < 4116 or tl < 4 bytes; terminal results latch ws[32] = -1.
+(def adm_s_ckpt_rb_walk ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut)) (ft (slice u8)) (tl (slice u8))) -> i64
+  (if (ptr-null? ws) (return -1))
+  (if (or (ptr-null? rq) (slice-null? ft) (slice-null? tl) (< (len ft) 4116) (< (len tl) 4))
+    (progn (ptr-put-i64! ws 32 -1) (return -1)))
+  (let ((k i64 (call-leaf adm_s_rb_step ws rc rq ft tl)))
+    (if (!= k 1) (ptr-put-i64! ws 32 -1))
     (return k)))
 
 ;; ---------------------------------------------------------------------------
-;; Section 2: Public adm_hc_verify_adrs_step io Marshalling
+;; Section 3: Plaintext Suspect-Log Frame Scan Walker
+;; ---------------------------------------------------------------------------
+;; Walker state ws[0..12) (caller-zeroed): ws[0] buf length, ws[1] CRC byte budget, ws[2] phase, ws[3] scan
+;;   offset, ws[4] remaining candidates, ws[5] salt CRC, ws[8..12) candidate {off, plen, fhcrc, want_fcrc}
+;;   written by the caller on op 0. Request rq[0..4): {0, off} = adm_s_suspect_log_next_cand(buf, len, off,
+;;   ws + 8); {1, seed, start, n} = crc32c_update(seed, buf + start, n).
+
+;; Emit one scan request rq[0..4), store the next phase in ws[2], and return 1.
+(def- adm_s_sl_emit ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (ph i64) (op i64) (a i64) (b i64) (n i64)) -> i64
+  (ptr-put-i64! rq 0 op)
+  (ptr-put-i64! rq 1 a)
+  (ptr-put-i64! rq 2 b)
+  (ptr-put-i64! rq 3 n)
+  (ptr-put-i64! ws 2 ph)
+  (return 1))
+
+;; 1 iff the candidate frame ws[8..12) fits a >= 60-byte buffer of ws[0] bytes (offset >= 36, 24 + plen bytes
+;; in range, checked without signed underflow) and both expected CRC32C fields are unsigned 32-bit values.
+(def- adm_s_sl_cand_ok ((ws (ptr i64 mut))) -> i64
+  (let ((n i64 (ptr-load-i64 ws 0)) (co i64 (ptr-load-i64 ws 8)) (pl i64 (ptr-load-i64 ws 9))
+        (hc i64 (ptr-load-i64 ws 10)) (fc i64 (ptr-load-i64 ws 11)))
+    (if (or (< n 60) (< co 36) (< pl 0) (> co (- n 24)) (> pl (- (- n co) 24))) (return 0))
+    (if (or (< hc 0) (> hc 4294967295) (< fc 0) (> fc 4294967295)) (return 0))
+    (return 1)))
+
+;; One scan transition over a buffer of ws[0] bytes; a frame whose header and payload CRC32C both match is dirty.
+;; Every phase re-validates the candidate bounds before emitting a CRC request or advancing the scan offset.
+(def- adm_s_sl_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (let ((ph i64 (ptr-load-i64 ws 2)) (n i64 (ptr-load-i64 ws 0))
+        (co i64 (ptr-load-i64 ws 8)) (pl i64 (ptr-load-i64 ws 9)))
+    (if (and (!= ph 0) (!= ph 2) (or (< rc 0) (> rc 4294967295))) (return -1))
+    (if (< n 0) (return -1))
+    (if (= ph 0)
+      (progn
+        (if (< n 36) (return 0))
+        (ptr-put-i64! ws 3 36)
+        (ptr-put-i64! ws 4 1024)
+        (return (call-leaf adm_s_sl_emit ws rq 1 1 0 16 8))))
+    (if (= ph 1)
+      (progn
+        (if (< n 36) (return -1))
+        (ptr-put-i64! ws 5 rc)
+        (return (call-leaf adm_s_sl_emit ws rq 2 0 (ptr-load-i64 ws 3) 0 0))))
+    (if (and (= ph 2) (!= rc 1)) (return (if (= rc 0) 0 -1)))
+    (if (or (< ph 2) (> ph 4) (= (call-leaf adm_s_sl_cand_ok ws) 0)) (return -1))
+    (if (= ph 2) (return (call-leaf adm_s_sl_emit ws rq 3 1 (ptr-load-i64 ws 5) co 16)))
+    (if (= ph 3)
+      (progn
+        (if (!= rc (ptr-load-i64 ws 10))
+          (progn (ptr-put-i64! ws 3 (+ co 1)) (return (call-leaf adm_s_sl_emit ws rq 2 0 (+ co 1) 0 0))))
+        (if (or (<= (ptr-load-i64 ws 4) 0) (> pl (ptr-load-i64 ws 1))) (return -1))
+        (ptr-put-i64! ws 4 (- (ptr-load-i64 ws 4) 1))
+        (ptr-put-i64! ws 1 (- (ptr-load-i64 ws 1) pl))
+        (return (call-leaf adm_s_sl_emit ws rq 4 1 rc (+ co 20) pl))))
+    (if (= rc (ptr-load-i64 ws 11)) (return -1))
+    (ptr-put-i64! ws 3 (+ co 1))
+    (return (call-leaf adm_s_sl_emit ws rq 2 0 (+ co 1) 0 0))))
+
+;; Advance the plaintext suspect-log scan given the previous request result rc (ignored on entry).
+;; Returns 1 with rq[0..4) set, 0 when no CRC-valid frame exists (log is clean), or -1 (dirty or bad state).
+;; Fails closed on null ws/rq; terminal results latch ws[2] = -1.
+(def adm_s_susp_log_walk ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (if (ptr-null? ws) (return -1))
+  (if (ptr-null? rq) (progn (ptr-put-i64! ws 2 -1) (return -1)))
+  (let ((k i64 (call-leaf adm_s_sl_step ws rc rq)))
+    (if (!= k 1) (ptr-put-i64! ws 2 -1))
+    (return k)))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: Public adm_hc_verify_adrs_step io Marshalling
 ;; ---------------------------------------------------------------------------
 
 ;; Load (dir 0) caller io into v[0..6) or store (dir 1) verified v back into io for ADRS step mode m.

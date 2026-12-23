@@ -1784,30 +1784,18 @@ static void clear_pending_pump_resp(AdmDbHandle *h);
 static int32_t db_maintain_checkpoint_locked(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap,
                                              size_t *out_resp_len);
 
+/* Plaintext suspect-log scan: adm_s_susp_log_walk (adm_core_s.aln) owns the 1024-candidate / CRC-byte budget
+ * plan; C runs each requested candidate search (rq[0] == 0) or CRC32C span over buf (rq[0] == 1). */
 static bool verify_plaintext_suspect_log_clean(const uint8_t *buf, size_t len, bool *out_hdr_ok) {
     if (out_hdr_ok == NULL || (buf == NULL && len > 0u) || len > (size_t)INT64_MAX) return false;
-    *out_hdr_ok = false;
-    if (len < ADM_ADML_HEADER_BYTES) return true;
-    *out_hdr_ok = adm_s_suspect_log_hdr_ok(buf, (int64_t)len, (int64_t)adm_crc32c(buf, 32u)) != 0;
-    uint32_t salt_crc = adm_crc32c(buf + 16u, 8u);
-    int64_t bv[2] = { 1, (int64_t)len };
-    uint64_t crc_budget = (uint64_t)adm_s_core_op_plan(5, NULL, 0, bv, NULL);
-    uint32_t cand_left = 1024u;
-    int64_t off = (int64_t)ADM_ADML_HEADER_BYTES, cand[4] = {0};
-    for (;;) {
-        int64_t r = adm_s_suspect_log_next_cand(buf, (int64_t)len, off, cand);
-        if (r < 0) return false;
-        if (r == 0) return true;
-        uint32_t calc_hcrc = adm_crc32c_update(salt_crc, buf + (size_t)cand[0], 16u);
-        if (calc_hcrc == (uint32_t)cand[2]) {
-            if (cand_left == 0u || (uint64_t)cand[1] > crc_budget) return false;
-            cand_left--;
-            crc_budget -= (uint64_t)cand[1];
-            uint32_t calc_fcrc = adm_crc32c_update(calc_hcrc, buf + (size_t)cand[0] + 20u, (size_t)cand[1]);
-            if (calc_fcrc == (uint32_t)cand[3]) return false;
-        }
-        off = cand[0] + 1;
-    }
+    *out_hdr_ok = len >= ADM_ADML_HEADER_BYTES &&
+                  adm_s_suspect_log_hdr_ok(buf, (int64_t)len, (int64_t)adm_crc32c(buf, 32u)) != 0;
+    int64_t bv[2] = { 1, (int64_t)len }, ws[12] = { (int64_t)len, adm_s_core_op_plan(5, NULL, 0, bv, NULL) };
+    int64_t rq[4] = { 0 }, rc = 0, k = 0;
+    while ((k = adm_s_susp_log_walk(ws, rc, rq)) == 1)
+        rc = (rq[0] == 0) ? adm_s_suspect_log_next_cand(buf, (int64_t)len, rq[1], ws + 8)
+                          : (int64_t)adm_crc32c_update((uint32_t)rq[1], buf + rq[2], (size_t)rq[3]);
+    return k == 0;
 }
 
 /* Build exact manifest-listed (seq, salt[24]) 32-byte pairs from unsealed 64 KiB ADMN slot mb + incoming (new_seq, new_lsalt). */
@@ -3408,60 +3396,54 @@ static bool pread_exact_fd(int fd, uint8_t *buf, size_t n, uint64_t off) {
     return true;
 }
 
-/* Bounded full ADRS v2 structural validator over an open segment fd: the Typed Alien-S walker
- * (adm_core_s.aln) plans each <= 64 KiB pread + adm_s_adrs_verify_step and owns all batch bookkeeping. */
-static bool verify_adrs_full_struct_fd(int fd, uint64_t pay_len, uint8_t *chunk) {
-    int64_t ws[32] = { 0, (int64_t)pay_len }, rq[5] = { 0 }, rc = 1, k = 0;
-    while ((k = adm_s_adrs_walk(ws, rc, rq)) == 1)
-        rc = (rq[2] + rq[3] <= (int64_t)ADM_ADRS_CHUNK_CAP &&
-              pread_exact_fd(fd, chunk, (size_t)(rq[2] + rq[3]), (uint64_t)rq[1]) &&
-              adm_s_adrs_verify_step(rq[0], chunk, rq[2], chunk + rq[2], rq[3], ws + rq[4]) == 1) ? 1 : 0;
-    return k == 0;
+/* Execute one adm_s_ckpt_rb_walk request rq[0..7) (adm_core_s.aln) over fd and slots sl[0..4) = {hdr[80],
+ * chunk[64 KiB], footer[4116], tail[4]}, re-checking every span against its slot capacity. */
+static int64_t ckpt_rb_exec(int fd, const int64_t *rq, uint8_t *const *sl, int64_t *ws) {
+    static const int64_t cap[4] = { 80, (int64_t)ADM_ADRS_CHUNK_CAP, 4116, 4 };
+    int64_t op = rq[0], s = rq[1], a = rq[2], n = rq[3];
+    if (op == 5) { /* EOF probe at file offset a (slot unused). */
+        uint8_t extra = 0u; ssize_t er = 0;
+        do { er = (a < 0) ? 1 : pread(fd, &extra, 1u, (off_t)a); } while (er < 0 && errno == EINTR);
+        return (er == 0) ? 1 : 0;
+    }
+    if (s < 0 || s > 3 || sl[s] == NULL) return -1;
+    if (op == 4) /* ADRS v2 step in slot 1: rq[2..7) = {mode, off, n0, n1, io}, io span ws[io..io+6) of ws[0..32). */
+        return (s == 1 && n >= 0 && rq[4] >= 0 && rq[5] >= 0 && rq[4] <= cap[1] && rq[5] <= cap[1] - rq[4] &&
+                rq[6] >= 0 && rq[6] <= 26 && pread_exact_fd(fd, sl[1], (size_t)(rq[4] + rq[5]), (uint64_t)n) &&
+                adm_s_adrs_verify_step(a, sl[1], rq[4], sl[1] + rq[4], rq[5], ws + rq[6]) == 1) ? 1 : 0;
+    if (a < 0 || n < 0 || n > cap[s] || (op == 1 && a > cap[s] - n)) return -1;
+    if (op == 0) return pread_exact_fd(fd, sl[s], (size_t)n, (uint64_t)a) ? 1 : 0;
+    if (op == 1) return (int64_t)adm_crc32c_update((uint32_t)rq[4], sl[s] + a, (size_t)n);
+    if (op == 2) return (s == 0) ? adm_s_validate_adms_hdr(sl[0], 80, rq[4], rq[5], rq[6], (uint64_t *)&ws[39]) : -1;
+    return (op == 3 && s == 2) ? adm_s_validate_adms_v2_footer(sl[2], n, rq[4]) : -1;
 }
 
+/* Unsealed checkpoint readback over a fresh O_NOFOLLOW fd: the Typed Alien-S walker adm_s_ckpt_rb_walk owns the
+ * stat preflight, ADMS v1/v2 header + CRC32C chunk/footer/block plan, ADRS v2 walk, and trailing EOF probe.
+ * The 64 KiB chunk slot is allocated lazily on the first slot-1 request (after stat + header validation). */
 static int32_t verify_unsealed_ckpt_readback(AdmStoreHandle *sh, const char *seg_name,
                                              int32_t exp_kind, uint32_t exp_fmt,
                                              uint64_t exp_len, uint32_t exp_crc) {
     if (sh == NULL || sh->ed_fd < 0 || seg_name == NULL) return ADM_ERR_CORRUPT;
     int fd = openat(sh->ed_fd, seg_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return ADM_ERR_CORRUPT;
-    uint8_t *chunk = NULL, hdr[80];
+    struct stat st;
+    uint8_t hdr[80], footer[4116], tail[4], *sl[4] = { hdr, NULL, footer, tail };
+    int64_t ws[48] = { [33] = exp_kind, [34] = (int64_t)exp_fmt, [35] = (int64_t)exp_len, [36] = (int64_t)exp_crc };
+    int64_t rq[7] = { 0 }, rc = 1, k = -1;
     int32_t res = ADM_ERR_CORRUPT;
-    struct stat st; uint64_t pay_len = 0u; int64_t nb_or_err = -1;
-    if (fstat(fd, &st) != 0) goto done;
-    int64_t pv[5] = { 0, 1, (int64_t)exp_len, S_ISREG(st.st_mode), (int64_t)st.st_size };
-    if (adm_s_core_lifecycle_plan(0, pv, NULL) == 0 || !pread_exact_fd(fd, hdr, 80u, 0u) ||
-        (nb_or_err = adm_s_validate_adms_hdr(hdr, 80, (int64_t)exp_kind, (int64_t)exp_fmt, (int64_t)exp_len, &pay_len)) < 0) goto done;
-    if ((chunk = (uint8_t *)malloc(ADM_ADRS_CHUNK_CAP)) == NULL) { res = ADM_ERR_CAPACITY_EXCEEDED; goto done; }
-    if (exp_fmt == 1u) {
-        uint32_t running = adm_crc32c_update(0u, hdr, 80u);
-        for (uint64_t off = 0u; off < pay_len; ) {
-            size_t want = (size_t)((pay_len - off > ADM_ADRS_CHUNK_CAP) ? ADM_ADRS_CHUNK_CAP : (pay_len - off));
-            if (!pread_exact_fd(fd, chunk, want, 80u + off)) goto done;
-            running = adm_crc32c_update(running, chunk, want); off += (uint64_t)want;
-        }
-        uint8_t tr[4];
-        if (!pread_exact_fd(fd, tr, 4u, 80u + pay_len)) goto done;
-        int64_t cv[4] = { 1, (int64_t)running, (int64_t)adm_get_le32(tr), (int64_t)exp_crc };
-        if (adm_s_core_lifecycle_plan(0, cv, NULL) == 0) goto done;
-    } else {
-        uint32_t nb = (uint32_t)nb_or_err; size_t ft_len = 20u + 4u * (size_t)nb; uint8_t footer[4116];
-        if (!pread_exact_fd(fd, footer, ft_len, 80u + pay_len) || adm_s_validate_adms_v2_footer(footer, (int64_t)ft_len, (int64_t)nb) == 0) goto done;
-        uint32_t meta_crc = adm_crc32c_update(adm_crc32c_update(0u, hdr, 80u), footer, ft_len - 4u);
-        int64_t cv[4] = { 1, (int64_t)meta_crc, (int64_t)adm_get_le32(footer + ft_len - 4u), (int64_t)exp_crc };
-        if (adm_s_core_lifecycle_plan(0, cv, NULL) == 0) goto done;
-        for (uint32_t b = 0u; b < nb; b++) {
-            int64_t bv[4] = { 2, (int64_t)b, (int64_t)pay_len, 0 }, bo[2] = {0};
-            if (adm_s_core_lifecycle_plan(0, bv, bo) == 0 || !pread_exact_fd(fd, chunk, (size_t)bo[1], 80u + (uint64_t)bo[0]) ||
-                adm_crc32c(chunk, (size_t)bo[1]) != adm_get_le32(footer + 16u + (size_t)b * 4u)) goto done;
+    if (fstat(fd, &st) == 0) {
+        ws[37] = S_ISREG(st.st_mode) ? 1 : 0; ws[38] = (int64_t)st.st_size;
+        while ((k = adm_s_ckpt_rb_walk(ws, rc, rq, footer, (int64_t)sizeof(footer), tail, (int64_t)sizeof(tail))) == 1) {
+            if ((rq[0] == 4 || rq[1] == 1) && sl[1] == NULL && (sl[1] = (uint8_t *)malloc(ADM_ADRS_CHUNK_CAP)) == NULL) {
+                res = ADM_ERR_CAPACITY_EXCEEDED; break;
+            }
+            rc = ckpt_rb_exec(fd, rq, sl, ws);
         }
     }
-    if (exp_kind == ADM_SEG_KIND_ROWS && !verify_adrs_full_struct_fd(fd, pay_len, chunk)) goto done;
-    uint8_t extra = 0u; ssize_t er = 0;
-    do { er = pread(fd, &extra, 1u, (off_t)exp_len); } while (er < 0 && errno == EINTR);
-    if (er == 0) res = ADM_OK;
-done:
-    free(chunk); (void)close(fd); return res;
+    if (k == 0) res = ADM_OK;
+    free(sl[1]); (void)close(fd);
+    return res;
 }
 
 static bool verify_sealed_inner_v1(const uint8_t *pt, size_t pt_len, int32_t exp_kind,
