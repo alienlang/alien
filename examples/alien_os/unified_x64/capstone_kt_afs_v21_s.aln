@@ -188,12 +188,12 @@
   (put-u64! pl 0 a) (put-u64! pl 8 b) (put-u64! pl 16 c)
   (return (call-leaf kv21_call0 act role op plen op_id)))
 
-;; Emit KT_ACT_DOM_PROV (mode=0 read, mode=1 write hwm/sinks).
+;; Emit PUSH_SUB for dom provenance (auth suite 17: mode=0 read, mode=1 write hwm/sinks).
 (def- kv21_prov ((act (slice u8 mut)) (role i64) (mode i64) (hwm i64)
                  (sinks i64)) -> i64
-  (put-u64! act 0 4) (put-u64! act 8 role) (put-u64! act 16 mode)
-  (put-u64! act 24 hwm) (put-u64! act 32 sinks)
-  (return 4))
+  (put-u64! act 0 11) (put-u64! act 8 3) (put-u64! act 16 17)
+  (put-u64! act 24 role) (put-u64! act 32 mode) (put-u64! act 40 hwm) (put-u64! act 48 sinks)
+  (return 11))
 
 ;; Suite 0 (afs_v21_test_ops) phase 1 (pc 0..17): create/stat/read/write/snap/4004B/list/seek/del.
 (def- kv21_ops_p1 ((st (slice u8 mut)) (act (slice u8 mut))
@@ -297,11 +297,13 @@
       ((= pc 21)
        (if (!= err 1) (return (call-leaf kv21_fail act pl 21 0)))
        (put-u64! st 8 22)
-       (put-u64! act 0 3) (put-u64! act 8 0) (put-u64! act 16 (bit-or 0x0103 (shl 4025 32))) (return 3))
+       (put-u64! act 0 13) (put-u64! act 8 2) (put-u64! act 16 0) (put-u64! act 24 17)
+       (put-u64! act 32 (bit-or 0x0103 (shl 4025 32))) (return 13))
       ((= pc 22)
        (if (!= err -22) (return (call-leaf kv21_fail act pl 22 0)))
        (put-u64! st 8 23)
-       (put-u64! act 0 3) (put-u64! act 8 0) (put-u64! act 16 (bit-or 0x0107 (shl 16 32))) (return 3))
+       (put-u64! act 0 13) (put-u64! act 8 2) (put-u64! act 16 0) (put-u64! act 24 17)
+       (put-u64! act 32 (bit-or 0x0107 (shl 16 32))) (return 13))
       ((= pc 23)
        (if (!= err -22) (return (call-leaf kv21_fail act pl 23 0)))
        (put-u64! st 8 24)
@@ -482,7 +484,7 @@
        (return (call-leaf kv21_wr_str act pl 0 oid 27 9501 3 9)))
       ((= pc 3)
        (if (= err 0) (return (call-leaf kv21_fail act pl 58 0)))
-       (put-u64! st 8 4) (put-u64! act 0 5) (put-u64! act 8 1) (return 5))
+       (put-u64! st 8 4) (put-u64! act 0 11) (put-u64! act 8 0) (put-u64! act 16 901) (put-u64! act 24 1) (return 11))
       ((= pc 4)
        (if (= err 0) (return (call-leaf kv21_fail act pl 59 0)))
        (put-u64! st 48 (load-u64 act 88)) (put-u64! st 8 5)
@@ -509,7 +511,7 @@
          (return (call-leaf kv21_wr_str act pl 0 oid 29 9504 3 10))))
       ((= pc 9)
        (if (= err 0) (return (call-leaf kv21_fail act pl 64 0)))
-       (put-u64! st 8 10) (put-u64! act 0 5) (put-u64! act 8 1) (return 5))
+       (put-u64! st 8 10) (put-u64! act 0 11) (put-u64! act 8 0) (put-u64! act 16 901) (put-u64! act 24 1) (return 11))
       ((= pc 10)
        (if (= err 0) (return (call-leaf kv21_fail act pl 65 0)))
        (put-u64! st 48 (load-u64 act 88)) (put-u64! st 8 11)
@@ -536,7 +538,7 @@
          (return (call-leaf kv21_wr_str act pl 0 oid 31 9508 4 10))))
       ((= pc 15)
        (if (or (!= err 24) (!= oc 3)) (return (call-leaf kv21_fail act pl 70 (bit-or (shl err 8) oc))))
-       (put-u64! st 8 16) (put-u64! act 0 5) (put-u64! act 8 1) (return 5))
+       (put-u64! st 8 16) (put-u64! act 0 11) (put-u64! act 8 0) (put-u64! act 16 901) (put-u64! act 24 1) (return 11))
       ((= pc 16)
        (if (= err 0) (return (call-leaf kv21_fail act pl 71 0)))
        (put-u64! st 48 (load-u64 act 88)) (put-u64! st 8 17)
@@ -707,12 +709,17 @@
        (put-u64! act 8 (load-u64 st 48))
        (return 0)))))
 
-;; Emit KT_ACT_CTL (10) with subop, a1, a2.
+;; Emit unified PUSH_SUB (11) or CTL (12) for V2.1 ctl subop.
 (def- kv21_ctl ((act (slice u8 mut)) (subop i64) (a1 i64) (a2 i64)) -> i64
-  (put-u64! act 0 10) (put-u64! act 8 subop) (put-u64! act 16 a1) (put-u64! act 24 a2)
-  (return 10))
+  (cond
+    ((= subop 2) (put-u64! act 0 12) (put-u64! act 8 6) (put-u64! act 16 a1) (put-u64! act 24 a2) (return 12))
+    ((= subop 7) (put-u64! act 0 12) (put-u64! act 8 9) (put-u64! act 16 a1) (return 12))
+    (else
+     (put-u64! act 0 11) (put-u64! act 8 (if (= subop 4) 3 0))
+     (put-u64! act 16 (if (= subop 4) 16 913)) (put-u64! act 24 a1) (put-u64! act 32 a2)
+     (return 11))))
 
-;; Helper: emit L5 bad-attach SEND_ASYNC for case idx (0..3).
+;; Helper: emit L5 bad-attach SEND_ASYNC (drv mode 907) for case idx (0..3).
 (def- kv21_l5_send ((st (slice u8 mut)) (act (slice u8 mut))
                     (pl (slice u8 mut)) (idx i64)) -> i64
   (let* ((fcap i64 (load-u64 st 16))
@@ -723,9 +730,10 @@
                     ((= idx 2) (bit-or (shl 0x55 32) (shl 1 40)))
                     (else (shl 1 40)))))
     (put-u64! pl 0 cap_v) (put-u64! st 8 (+ (* idx 2) 1))
-    (put-u64! act 0 7) (put-u64! act 8 0) (put-u64! act 16 0x0107)
-    (put-u64! act 24 8) (put-u64! act 32 (+ 9901 idx)) (put-u64! act 40 eft)
-    (return 7)))
+    (put-u64! act 0 11) (put-u64! act 8 0) (put-u64! act 16 907)
+    (put-u64! act 24 0) (put-u64! act 32 0x0107) (put-u64! act 40 8)
+    (put-u64! act 48 (+ 9901 idx)) (put-u64! act 56 eft)
+    (return 11)))
 
 ;; Suite 4 (v21 L5 malformed attach envelopes + preready delete refusal); st[16] = fcap.
 (def- kv21_auth_l5 ((st (slice u8 mut)) (act (slice u8 mut))
@@ -737,8 +745,9 @@
        (let ((idx i64 (/ (- pc 1) 2)))
          (if (!= err 0) (return (call-leaf kv21_fail act pl (+ 96 idx) 0)))
          (put-u64! st 8 (+ pc 10)) (call-leaf kv21_put_tag pl 101)
-         (put-u64! act 0 9) (put-u64! act 8 0) (put-u64! act 16 (load-u64 act 72)) (put-u64! act 24 0)
-         (return 9)))
+         (put-u64! act 0 11) (put-u64! act 8 256) (put-u64! act 16 909)
+         (put-u64! act 24 0) (put-u64! act 32 (load-u64 act 72)) (put-u64! act 40 0)
+         (return 11)))
       ((or (= pc 11) (= pc 13) (= pc 15) (= pc 17))
        (let ((idx i64 (/ (- pc 11) 2)))
          (if (!= (bit-and (shr err 16) 0xffff) 1) (return (call-leaf kv21_fail act pl (+ 96 idx) 0)))
@@ -775,7 +784,7 @@
       ((= pc 14)
        (if (!= err -1) (return (call-leaf kv21_fail act pl 108 0)))
        (put-u64! st 8 15) (return (call-leaf kv21_ctl act 3 0 0)))
-      ((= pc 15) (put-u64! st 8 16) (put-u64! act 0 5) (put-u64! act 8 1) (return 5))
+      ((= pc 15) (put-u64! st 8 16) (put-u64! act 0 11) (put-u64! act 8 0) (put-u64! act 16 901) (put-u64! act 24 1) (return 11))
       ((= pc 16) (put-u64! st 8 17) (return (call-leaf kv21_ctl act 4 0 0)))
       ((= pc 17)
        (if (!= err 0) (return (call-leaf kv21_fail act pl 109 0)))
@@ -808,57 +817,3 @@
       ((= suite 4) (return (call-leaf kv21_auth_l5 st act pl pc)))
       ((= suite 5) (return (call-leaf kv21_auth_fence st act pl pc)))
       (else (return 0)))))
-
-;; Prepare step 0..11 of afs_v21_ks_gate_branches; mutates resv[184]/meta[96] and writes cfg[0..24).
-(def kt_afs_v21_ks_branch_prep ((step i64) (resv (slice u8 mut)) (meta (slice u8 mut))
-                                (gen i64) (cfg (slice u8 mut))) -> i64
-  (if (or (slice-null? resv) (< (len resv) 184) (slice-null? meta) (< (len meta) 96)
-          (slice-null? cfg) (< (len cfg) 24))
-    (return 0))
-  (put-u64! cfg 8 -1)
-  (put-u64! cfg 16 0)
-  (cond
-    ((= step 0)
-     (call-leaf kv21_zero resv 0 184)
-     (put-u32! resv 24 0xffffffff) (put-u32! resv 40 0xffffffff)
-     (put! resv 0 1) (put-u64! resv 16 gen)
-     (put-u32! resv 156 1) (put-u32! resv 160 1) (put! meta 60 1)
-     (put-u64! cfg 0 6))
-    ((= step 1) (put-u64! cfg 0 9))
-    ((= step 2) (put-u32! resv 168 1) (put-u32! resv 172 1) (put-u64! cfg 0 10))
-    ((= step 3) (put! resv 176 1) (put-u64! cfg 0 9))
-    ((= step 4) (put! resv 176 0) (put-u64! resv 32 0x525) (put-u64! cfg 0 10))
-    ((= step 5)
-     (put-u64! resv 32 0) (put! resv 2 0) (put! meta 60 0) (put-u64! meta 24 0)
-     (put-u64! cfg 0 6))
-    ((= step 6)
-     (put! meta 60 1) (call-leaf kv21_zero resv 0 184)
-     (put-u32! resv 24 0xffffffff) (put-u32! resv 40 0xffffffff)
-     (put-u64! meta 0 0) (put-u64! meta 16 gen) (put-u32! meta 56 1)
-     (put! meta 61 0) (put! meta 62 0)
-     (put-u64! cfg 0 6) (put-u64! cfg 8 1))
-    ((= step 7) (put-u64! cfg 0 9))
-    ((= step 8) (put-u32! meta 56 0) (put-u64! cfg 0 10))
-    ((= step 9) (put! meta 62 1) (put-u64! cfg 0 10))
-    ((= step 10) (put! meta 62 0) (put-u64! meta 16 (+ gen 1)) (put-u64! cfg 0 12))
-    (else
-     (put-u64! meta 16 0) (put-u64! cfg 0 8) (put-u64! cfg 8 0) (put-u64! cfg 16 1)))
-  (return 1))
-
-;; Check step 0..11 of afs_v21_ks_gate_branches; returns failure bit mask (0 = pass).
-(def kt_afs_v21_ks_branch_check ((step i64) (resv (slice u8)) (rc i64)) -> i64
-  (if (or (slice-null? resv) (< (len resv) 184))
-    (return 0xffff))
-  (cond
-    ((= step 0) (return (if (!= rc 0) 1 0)))
-    ((= step 1) (return (if (!= rc -1) 2 0)))
-    ((= step 2) (return (if (!= rc 0) 4 0)))
-    ((= step 3) (return (if (!= rc -1) 8 0)))
-    ((= step 4) (return (if (or (!= rc -1) (= (at resv 2) 0)) 16 0)))
-    ((= step 5) (return (if (!= rc -1) 2048 0)))
-    ((= step 6) (return (if (!= rc 0) 32 0)))
-    ((= step 7) (return (if (!= rc -1) 64 0)))
-    ((= step 8) (return (if (!= rc 0) 128 0)))
-    ((= step 9) (return (if (!= rc -1) 256 0)))
-    ((= step 10) (return (if (!= rc -1) 512 0)))
-    (else (return (if (!= rc -1) 1024 0)))))

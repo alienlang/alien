@@ -1,10 +1,10 @@
 ;;; examples/alien_os/unified_x64/capstone_ufiles_store_s.aln -- Freestanding MIR-verified
-;;; Typed Alien-S leaves for Ring-3 AlienFS store tables, reply checking, sorting, and
-;;; canonical Appendix A.2 checkpoint encoders (user_cap_files_store.inc).
+;;; Typed Alien-S FSM and leaves for Ring-3 AlienFS store state, block IPC, hashing,
+;;; iterative radix-16 entries_root, and Appendix A.2 checkpoint encoders.
 ;;;
 ;;; Compiled standalone with:
 ;;;   ./build/alien --target x86-64-none --alien-s -Os --verify-ir --file <this> --out-obj <o>
-;;; All exported symbols start with ufs_st_. Zero external calls, zero SIMD/x87, zero GC.
+;;; Exported entrypoint: ufs_st_step. Zero external calls, zero SIMD/x87, zero GC.
 
 ;; Object header prefix of struct afs_obj (16 B; followed by 360 B meta, stride 376 B).
 (struct-layout AfsObjHdr
@@ -94,6 +94,14 @@
       (set! i (+ i 1)))
     (return n)))
 
+;; Copy n bytes within one mutable slice from buf[soff..soff+n) to buf[doff..doff+n).
+(def- st_copy_within ((buf (slice u8 mut)) (doff i64) (soff i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (put! buf (+ doff i) (at buf (+ soff i)))
+      (set! i (+ i 1)))
+    (return n)))
+
 ;; Copy 32 bytes from src[soff..soff+32) to dst[doff..doff+32) via four u64 transfers.
 (def- st_copy32 ((dst (slice u8 mut)) (doff i64) (src (slice u8)) (soff i64)) -> i64
   (put-u64! dst doff (load-u64 src soff))
@@ -102,8 +110,44 @@
   (put-u64! dst (+ doff 24) (load-u64 src (+ soff 24)))
   (return 32))
 
+;; Copy 32 bytes within one mutable slice via four u64 transfers.
+(def- st_copy32_within ((buf (slice u8 mut)) (doff i64) (soff i64)) -> i64
+  (put-u64! buf doff (load-u64 buf soff))
+  (put-u64! buf (+ doff 8) (load-u64 buf (+ soff 8)))
+  (put-u64! buf (+ doff 16) (load-u64 buf (+ soff 16)))
+  (put-u64! buf (+ doff 24) (load-u64 buf (+ soff 24)))
+  (return 32))
+
+;; Fill dst[doff..doff+n) with byte value val.
+(def- st_fill ((dst (slice u8 mut)) (doff i64) (val i64) (n i64)) -> i64
+  (let ((b i64 (bit-and val 0xff)) (i i64 0))
+    (while (< i n)
+      (put! dst (+ doff i) b)
+      (set! i (+ i 1)))
+    (return n)))
+
+;; Write 6-byte domain prefix ("AOSR1\x02", "AOSM1\x04", or "AOSN1\x06") at dst[doff..doff+6).
+(def- st_put_tag6 ((dst (slice u8 mut)) (doff i64) (kind i64)) -> i64
+  (put! dst doff 65)
+  (put! dst (+ doff 1) 79)
+  (put! dst (+ doff 2) 83)
+  (put! dst
+    (+ doff 3)
+    (cond
+      ((= kind 0) 82)
+      ((= kind 1) 77)
+      (t 78)))
+  (put! dst (+ doff 4) 49)
+  (put! dst
+    (+ doff 5)
+    (cond
+      ((= kind 0) 2)
+      ((= kind 1) 4)
+      (t 6)))
+  (return 6))
+
 ;; Validate a matched blk_wait_reply word: returns 1 (BLK_OK), 0 (BLK_FAIL), or -1 (protocol violation -> halt).
-(def ufs_st_blk_reply_check ((m i64) (op i64) (src_dom i64) (sgen i64) (pva i64) (blk_gen i64)) -> i64
+(def- st_blk_reply_check ((m i64) (op i64) (src_dom i64) (sgen i64) (pva i64) (blk_gen i64)) -> i64
   (let* ((sop i64 (bit-and m 0xffff))
          (err i64 (bit-and (shr m 16) 0xffff))
          (raw i64 (bit-and (shr m 32) 1))
@@ -122,8 +166,7 @@
         (return 0)))))
 
 ;; Find live object slot index (0..199) by (sid, oid) in afs_core, or -1 if absent.
-(def ufs_st_obj_by_id ((core (slice u8)) (sid i64) (oid i64)) -> i64
-  (if (or (< (len core) 156936) (< sid 0) (> sid 255)) (return -1))
+(def- st_obj_by_id ((core (slice u8)) (sid i64) (oid i64)) -> i64
   (let ((i i64 0) (off i64 864))
     (while (< i 200)
       (if (and (!= (field-get AfsObjHdr used core off) 0)
@@ -134,151 +177,9 @@
       (set! off (+ off 376)))
     (return -1)))
 
-;; Find live object slot index (0..199) by (sid, path) in afs_core, or -1 if absent.
-(def ufs_st_obj_by_label ((core (slice u8)) (sid i64) (path (slice u8))) -> i64
-  (let ((plen i64 (len path)))
-    (if (or (< (len core) 156936) (< sid 0) (> sid 255) (< plen 0) (> plen 256)) (return -1))
-    (if (and (> plen 0) (slice-null? path)) (return -1))
-    (let ((i i64 0) (off i64 864))
-      (while (< i 200)
-        (if (and (!= (field-get AfsObjHdr used core off) 0)
-                 (= (field-get AfsObjHdr sid core off) sid)
-                 (= (load-u16 core (+ off 110)) plen)
-                 (= (call-leaf st_memeq core (+ off 112) path 0 plen) 1))
-          (return i))
-        (set! i (+ i 1))
-        (set! off (+ off 376)))
-      (return -1))))
-
-;; Find first unused object slot index (0..199) in afs_core, or -1 if full.
-(def ufs_st_obj_free_slot ((core (slice u8))) -> i64
-  (if (< (len core) 156936) (return -1))
-  (let ((i i64 0) (off i64 864))
-    (while (< i 200)
-      (if (= (field-get AfsObjHdr used core off) 0) (return i))
-      (set! i (+ i 1))
-      (set! off (+ off 376)))
-    (return -1)))
-
-;; Count live objects belonging to Space sid.
-(def ufs_st_space_obj_count ((core (slice u8)) (sid i64)) -> i64
-  (if (or (< (len core) 156936) (< sid 0) (> sid 255)) (return 0))
-  (let ((i i64 0) (off i64 864) (n i64 0))
-    (while (< i 200)
-      (if (and (!= (field-get AfsObjHdr used core off) 0)
-               (= (field-get AfsObjHdr sid core off) sid))
-        (set! n (+ n 1)))
-      (set! i (+ i 1))
-      (set! off (+ off 376)))
-    (return n)))
-
-;; Find PolicyFloor slot index (0..511) by (sid, oid) in afs_core, or -1 if absent.
-(def ufs_st_floor_get ((core (slice u8)) (sid i64) (oid i64)) -> i64
-  (if (or (< (len core) 156936) (< sid 0) (> sid 255)) (return -1))
-  (let ((i i64 0) (off i64 120064))
-    (while (< i 512)
-      (if (and (!= (field-get AfsFloor used core off) 0)
-               (= (field-get AfsFloor sid core off) sid)
-               (= (field-get AfsFloor oid core off) oid))
-        (return i))
-      (set! i (+ i 1))
-      (set! off (+ off 24)))
-    (return -1)))
-
-;; Monotonically tighten or insert the PolicyFloor entry for (sid, meta); returns 1 on success or 0 if full.
-(def ufs_st_floor_tighten ((core (slice u8 mut)) (sid i64) (meta (slice u8))) -> i64
-  (if (or (< (len core) 156936) (< (len meta) 54) (< sid 0) (> sid 255)) (return 0))
-  (let* ((oid i64 (load-u64 meta 0))
-         (idx i64 (call-leaf ufs_st_floor_get core sid oid))
-         (mcls i64 (at meta 42))
-         (msld i64 (at meta 43))
-         (msinks i64 (at meta 44))
-         (mfgn i64 (at meta 45))
-         (mpep i64 (load-u64 meta 46)))
-    (if (< idx 0)
-      (let ((i i64 0) (off i64 120064))
-        (while (< i 512)
-          (if (= (field-get AfsFloor used core off) 0)
-            (progn
-              (field-put! AfsFloor used core off 1)
-              (field-put! AfsFloor sid core off sid)
-              (field-put! AfsFloor oid core off oid)
-              (field-put! AfsFloor cls core off mcls)
-              (field-put! AfsFloor sinks core off msinks)
-              (field-put! AfsFloor foreign core off mfgn)
-              (field-put! AfsFloor sealed core off msld)
-              (field-put! AfsFloor pep core off mpep)
-              (return 1)))
-          (set! i (+ i 1))
-          (set! off (+ off 24)))
-        (return 0)))
-    (let ((foff i64 (+ 120064 (* idx 24))))
-      (if (> mcls (field-get AfsFloor cls core foff))
-        (field-put! AfsFloor cls core foff mcls))
-      (field-put! AfsFloor sinks core foff (bit-and (field-get AfsFloor sinks core foff) msinks))
-      (if (!= mfgn 0) (field-put! AfsFloor foreign core foff 1))
-      (if (!= msld 0) (field-put! AfsFloor sealed core foff 1))
-      (if (u> mpep (field-get AfsFloor pep core foff))
-        (field-put! AfsFloor pep core foff mpep))
-      (return 1))))
-
-;; Return 1 iff oid appears in any retained Space-3 snapshot, else 0.
-(def ufs_st_oid_in_snaps ((core (slice u8)) (sid i64) (oid i64)) -> i64
-  (if (or (< (len core) 156936) (!= sid 3)) (return 0))
-  (let ((s i64 0) (soff i64 76064))
-    (while (< s 4)
-      (if (!= (field-get AfsSnapHdr used core soff) 0)
-        (let ((n i64 (field-get AfsSnapHdr n core soff)) (k i64 0))
-          (if (> n 64) (set! n 64))
-          (while (< k n)
-            (if (= (load-u64 core (+ (+ soff 248) (* k 168))) oid) (return 1))
-            (set! k (+ k 1)))))
-      (set! s (+ s 1))
-      (set! soff (+ soff 11000)))
-    (return 0)))
-
-;; Release PolicyFloor entries for sid whose object ID is neither live nor in any snapshot.
-(def ufs_st_floor_prune ((core (slice u8 mut)) (sid i64)) -> i64
-  (if (or (< (len core) 156936) (< sid 0) (> sid 255)) (return 0))
-  (let ((i i64 0) (off i64 120064) (pruned i64 0))
-    (while (< i 512)
-      (if (and (!= (field-get AfsFloor used core off) 0)
-               (= (field-get AfsFloor sid core off) sid))
-        (let ((oid i64 (field-get AfsFloor oid core off)))
-          (if (and (< (call-leaf ufs_st_obj_by_id core sid oid) 0)
-                   (= (call-leaf ufs_st_oid_in_snaps core sid oid) 0))
-            (progn
-              (field-put! AfsFloor used core off 0)
-              (set! pruned (+ pruned 1))))))
-      (set! i (+ i 1))
-      (set! off (+ off 24)))
-    (return pruned)))
-
-;; Find snapshot slot index (0..3) by snap_id, or -1 if absent.
-(def ufs_st_snap_by_id ((core (slice u8)) (snap_id i64)) -> i64
-  (if (< (len core) 156936) (return -1))
-  (let ((s i64 0) (soff i64 76064))
-    (while (< s 4)
-      (if (and (!= (field-get AfsSnapHdr used core soff) 0)
-               (= (field-get AfsSnapHdr snap_id core soff) snap_id))
-        (return s))
-      (set! s (+ s 1))
-      (set! soff (+ soff 11000)))
-    (return -1)))
-
-;; Count active snapshots (0..4) in afs_core.
-(def ufs_st_snap_count ((core (slice u8))) -> i64
-  (if (< (len core) 156936) (return 0))
-  (let ((s i64 0) (soff i64 76064) (n i64 0))
-    (while (< s 4)
-      (if (!= (field-get AfsSnapHdr used core soff) 0) (set! n (+ n 1)))
-      (set! s (+ s 1))
-      (set! soff (+ soff 11000)))
-    (return n)))
-
 ;; Find indexed blob slot (0..blob_n-1) by 32-byte CID, or -1 if absent.
-(def ufs_st_blob_find ((core (slice u8)) (cid (slice u8))) -> i64
-  (if (or (< (len core) 156936) (< (len cid) 32) (slice-null? cid)) (return -1))
+(def- st_blob_find ((core (slice u8)) (cid (slice u8))) -> i64
+  (if (or (< (len cid) 32) (slice-null? cid)) (return -1))
   (let ((bn i64 (load-u32 core 156928)) (i i64 0) (off i64 132352))
     (if (> bn 512) (set! bn 512))
     (while (< i bn)
@@ -290,10 +191,10 @@
     (return -1)))
 
 ;; Insert or update a blob index entry for (cid, off, blen); returns 1 on success or 0 if full.
-(def ufs_st_blob_index ((core (slice u8 mut)) (cid (slice u8)) (boff i64) (blen i64)) -> i64
-  (if (or (< (len core) 156936) (< (len cid) 32) (slice-null? cid) (< blen 0) (> blen 0xffffffff))
+(def- st_blob_index ((core (slice u8 mut)) (cid (slice u8)) (boff i64) (blen i64)) -> i64
+  (if (or (< (len cid) 32) (slice-null? cid) (< blen 0) (> blen 0xffffffff))
     (return 0))
-  (let ((idx i64 (call-leaf ufs_st_blob_find core cid)))
+  (let ((idx i64 (call-leaf st_blob_find core cid)))
     (if (< idx 0)
       (let ((bn i64 (load-u32 core 156928)))
         (if (>= bn 512) (return 0))
@@ -306,39 +207,38 @@
       (call-leaf st_copy32 core (+ off 16) cid 0)
       (return 1))))
 
-;; Insertion-sort parallel (oids[n] u64, hashes[n*32] u8) arrays ascending by unsigned oid.
-(def ufs_st_sort_rx ((oids (slice u8 mut)) (hashes (slice u8 mut)) (n i64)) -> i64
-  (if (or (<= n 1) (< (len oids) (* n 8)) (< (len hashes) (* n 32))) (return 0))
+;; Insertion-sort parallel (ctx.rx_oid[n], ctx.rx_hash[n]) arrays ascending by unsigned oid.
+(def- st_sort_rx ((ctx (slice u8 mut)) (n i64)) -> i64
+  (if (<= n 1) (return 0))
   (let ((i i64 1))
     (while (< i n)
-      (let* ((ioff i64 (* i 32))
-             (k i64 (load-u64 oids (* i 8)))
-             (h0 i64 (load-u64 hashes ioff))
-             (h1 i64 (load-u64 hashes (+ ioff 8)))
-             (h2 i64 (load-u64 hashes (+ ioff 16)))
-             (h3 i64 (load-u64 hashes (+ ioff 24)))
+      (let* ((ioff i64 (+ 1800 (* i 32)))
+             (k i64 (load-u64 ctx (+ 192 (* i 8))))
+             (h0 i64 (load-u64 ctx ioff))
+             (h1 i64 (load-u64 ctx (+ ioff 8)))
+             (h2 i64 (load-u64 ctx (+ ioff 16)))
+             (h3 i64 (load-u64 ctx (+ ioff 24)))
              (j i64 i))
-        (while (and (> j 0) (u> (load-u64 oids (* (- j 1) 8)) k))
-          (let ((doff i64 (* j 32)) (soff i64 (* (- j 1) 32)))
-            (put-u64! oids (* j 8) (load-u64 oids (* (- j 1) 8)))
-            (put-u64! hashes doff (load-u64 hashes soff))
-            (put-u64! hashes (+ doff 8) (load-u64 hashes (+ soff 8)))
-            (put-u64! hashes (+ doff 16) (load-u64 hashes (+ soff 16)))
-            (put-u64! hashes (+ doff 24) (load-u64 hashes (+ soff 24))))
+        (while (and (> j 0) (u> (load-u64 ctx (+ 192 (* (- j 1) 8))) k))
+          (let ((doff i64 (+ 1800 (* j 32))) (soff i64 (+ 1800 (* (- j 1) 32))))
+            (put-u64! ctx (+ 192 (* j 8)) (load-u64 ctx (+ 192 (* (- j 1) 8))))
+            (put-u64! ctx doff (load-u64 ctx soff))
+            (put-u64! ctx (+ doff 8) (load-u64 ctx (+ soff 8)))
+            (put-u64! ctx (+ doff 16) (load-u64 ctx (+ soff 16)))
+            (put-u64! ctx (+ doff 24) (load-u64 ctx (+ soff 24))))
           (set! j (- j 1)))
-        (let ((joff i64 (* j 32)))
-          (put-u64! oids (* j 8) k)
-          (put-u64! hashes joff h0)
-          (put-u64! hashes (+ joff 8) h1)
-          (put-u64! hashes (+ joff 16) h2)
-          (put-u64! hashes (+ joff 24) h3)))
+        (let ((joff i64 (+ 1800 (* j 32))))
+          (put-u64! ctx (+ 192 (* j 8)) k)
+          (put-u64! ctx joff h0)
+          (put-u64! ctx (+ joff 8) h1)
+          (put-u64! ctx (+ joff 16) h2)
+          (put-u64! ctx (+ joff 24) h3)))
       (set! i (+ i 1)))
     (return 0)))
 
 ;; Encode canonical Appendix A.2 Space header into out; returns bytes written (179 + name_len) or 0.
-(def ufs_st_enc_space_hdr ((sp (slice u8)) (sid i64) (used i64) (snap_bytes i64)
-                           (out (slice u8 mut))) -> i64
-  (if (< (len sp) 216) (return 0))
+(def- st_enc_space_hdr ((sp (slice u8)) (sid i64) (used i64) (snap_bytes i64)
+                        (out (slice u8 mut))) -> i64
   (let* ((nl i64 (field-get AfsSpaceHdr name_len sp 0))
          (hl i64 (+ 179 nl)))
     (if (or (> nl 64) (< (len out) hl)) (return 0))
@@ -378,8 +278,7 @@
       (return hl))))
 
 ;; Compute canonical encoded byte length of one struct afs_snap.
-(def ufs_st_snapshot_len ((sn (slice u8))) -> i64
-  (if (< (len sn) 11000) (return 0))
+(def- st_snapshot_len ((sn (slice u8))) -> i64
   (let* ((nl i64 (field-get AfsSnapHdr name_len sn 0))
          (n i64 (field-get AfsSnapHdr n sn 0))
          (p i64 (+ 54 nl))
@@ -391,11 +290,10 @@
     (return p)))
 
 ;; Encode one struct afs_snap into out; returns bytes written or 0 if out is too small.
-(def ufs_st_enc_snapshot ((sn (slice u8)) (out (slice u8 mut))) -> i64
-  (if (< (len sn) 11000) (return 0))
+(def- st_enc_snapshot ((sn (slice u8)) (out (slice u8 mut))) -> i64
   (let* ((nl i64 (field-get AfsSnapHdr name_len sn 0))
          (n i64 (field-get AfsSnapHdr n sn 0))
-         (need i64 (call-leaf ufs_st_snapshot_len sn)))
+         (need i64 (call-leaf st_snapshot_len sn)))
     (if (or (> nl 64) (> n 64) (< (len out) need)) (return 0))
     (put-u64! out 0 (field-get AfsSnapHdr snap_id sn 0))
     (put-u16! out 8 nl)
@@ -415,8 +313,7 @@
       (return p))))
 
 ;; Sum live object payload sizes in Space sid.
-(def ufs_st_space_used_bytes ((core (slice u8)) (sid i64)) -> i64
-  (if (or (< (len core) 156936) (< sid 0) (> sid 255)) (return 0))
+(def- st_space_used_bytes ((core (slice u8)) (sid i64)) -> i64
   (let ((i i64 0) (off i64 864) (u i64 0))
     (while (< i 200)
       (if (and (!= (field-get AfsObjHdr used core off) 0)
@@ -437,23 +334,23 @@
     (return 0)))
 
 ;; Compute os-fs-snap-delta-bytes for Space sid using four 64-bit per-snapshot bitmasks (zero BSS/stack).
-(def ufs_st_space_snap_bytes ((core (slice u8)) (sid i64)) -> i64
-  (if (or (< (len core) 156936) (!= sid 3)) (return 0))
+(def- st_space_snap_bytes ((core (slice u8)) (sid i64)) -> i64
+  (if (!= sid 3) (return 0))
   (let ((acc i64 0) (c0 i64 0) (c1 i64 0) (c2 i64 0) (c3 i64 0) (s i64 0) (soff i64 76064))
     (while (< s 4)
       (if (!= (field-get AfsSnapHdr used core soff) 0)
         (progn
           (slice-sub sn core soff 11000)
-          (set! acc (+ acc (call-leaf ufs_st_snapshot_len sn)))
+          (set! acc (+ acc (call-leaf st_snapshot_len sn)))
           (let ((n i64 (field-get AfsSnapHdr n core soff)) (k i64 0))
             (if (> n 64) (set! n 64))
             (while (< k n)
               (let* ((moff i64 (+ (+ soff 248) (* k 168)))
                      (oid i64 (load-u64 core moff))
-                     (lv i64 (call-leaf ufs_st_obj_by_id core sid oid)))
+                     (lv i64 (call-leaf st_obj_by_id core sid oid)))
                 (if (not (and (>= lv 0)
                               (= (call-leaf st_eq32 core (+ (+ 864 (* lv 376)) 24) core (+ moff 8)) 1)))
-                  (let* ((dup i64 (call-leaf st_snap_cid_in_one core 0 c0 (if (= s 0) k 64) (+ moff 8))))
+                  (let ((dup i64 (call-leaf st_snap_cid_in_one core 0 c0 (if (= s 0) k 64) (+ moff 8))))
                     (if (and (= dup 0) (>= s 1))
                       (set! dup (call-leaf st_snap_cid_in_one core 1 c1 (if (= s 1) k 64) (+ moff 8))))
                     (if (and (= dup 0) (>= s 2))
@@ -543,10 +440,10 @@
           (set! off (+ off 11000)))
         (if (< best 0) (break))
         (slice-sub sn core best 11000)
-        (let ((sl i64 (call-leaf ufs_st_snapshot_len sn)))
+        (let ((sl i64 (call-leaf st_snapshot_len sn)))
           (if (> (+ p sl) cap) (return -1))
           (slice-sub dst out p sl)
-          (let ((w i64 (call-leaf ufs_st_enc_snapshot sn dst)))
+          (let ((w i64 (call-leaf st_enc_snapshot sn dst)))
             (if (!= w sl) (return -1))
             (set! p (+ p w))
             (set! last bsid)
@@ -555,16 +452,16 @@
     (return p)))
 
 ;; Encode hdr || u32(body_len) || plain_space_body for Space sid; returns bytes written or 0 on overflow.
-(def ufs_st_enc_space_ckpt ((core (slice u8)) (sid i64) (out (slice u8 mut))) -> i64
-  (if (or (< (len core) 156936) (< sid 1) (> sid 3)) (return 0))
+(def- st_enc_space_ckpt ((core (slice u8)) (sid i64) (out (slice u8 mut))) -> i64
+  (if (or (< sid 1) (> sid 3) (slice-null? out)) (return 0))
   (slice-sub sp core (* sid 216) 216)
   (let* ((nl i64 (field-get AfsSpaceHdr name_len sp 0))
          (hl i64 (+ 179 nl))
          (cap i64 (len out)))
     (if (or (> nl 64) (< cap (+ (* 2 hl) 4))) (return 0))
-    (let* ((used i64 (call-leaf ufs_st_space_used_bytes core sid))
-           (sb i64 (call-leaf ufs_st_space_snap_bytes core sid))
-           (w i64 (call-leaf ufs_st_enc_space_hdr sp sid used sb out)))
+    (let* ((used i64 (call-leaf st_space_used_bytes core sid))
+           (sb i64 (call-leaf st_space_snap_bytes core sid))
+           (w i64 (call-leaf st_enc_space_hdr sp sid used sb out)))
       (if (!= w hl) (return 0))
       (let* ((b0 i64 (+ hl 4))
              (i i64 0)
@@ -585,17 +482,430 @@
         (return p)))))
 
 ;; Encode full canonical 3-Space Checkpoint into out; returns bytes written or 0 on overflow.
-(def ufs_st_enc_checkpoint ((core (slice u8)) (out (slice u8 mut))) -> i64
+(def- st_enc_checkpoint ((core (slice u8)) (out (slice u8 mut))) -> i64
+  (if (or (slice-null? out) (< (len out) 16)) (return 0))
   (let ((cap i64 (len out)))
-    (if (or (< (len core) 156936) (< cap 16)) (return 0))
     (put-u64! out 0 4)
     (put-u32! out 8 0)
     (put-u32! out 12 3)
     (let ((p i64 16) (sid i64 1))
       (while (<= sid 3)
         (slice-sub sub out p (- cap p))
-        (let ((n i64 (call-leaf ufs_st_enc_space_ckpt core sid sub)))
+        (let ((n i64 (call-leaf st_enc_space_ckpt core sid sub)))
           (if (<= n 0) (return 0))
           (set! p (+ p n)))
         (set! sid (+ sid 1)))
       (return p))))
+
+;; Store DONE return value (a0) and flags (a2) into ctx; returns 0.
+(def- st_done ((ctx (slice u8 mut)) (ret i64) (flags i64)) -> i64
+  (put-u64! ctx 160 ret)
+  (put-u64! ctx 176 flags)
+  (return 0))
+
+;; Store effect args (a0, a1, a2) and next phase into ctx; returns act (> 0).
+(def- st_yield ((ctx (slice u8 mut)) (act i64) (next_ph i64)
+                (a0 i64) (a1 i64) (a2 i64)) -> i64
+  (put-u64! ctx 0 next_ph)
+  (put-u64! ctx 160 a0)
+  (put-u64! ctx 168 a1)
+  (put-u64! ctx 176 a2)
+  (return act))
+
+;; Initialize iterative radix-16 stack frame at depth d for slice [lo, end).
+(def- st_rx_init_frame ((ctx (slice u8 mut)) (d i64) (lo i64) (end i64)) -> i64
+  (let ((stk i64 (+ 17072 (* d 48)))
+        (buf i64 (+ 8232 (* d 520))))
+    (put-u64! ctx stk lo)
+    (put-u64! ctx (+ stk 8) end)
+    (put-u64! ctx (+ stk 16) lo)
+    (put-u64! ctx (+ stk 24) 0)
+    (put-u64! ctx (+ stk 32) 0)
+    (put-u64! ctx (+ stk 40) 0)
+    (call-leaf st_put_tag6 ctx buf 2)
+    (return 1)))
+
+;; Advance iterative radix-16 trie builder; yields ST_SHA256 (act=1, phase=27) or finishes.
+(def- st_rx_advance ((ctx (slice u8 mut))) -> i64
+  (let ((d i64 (load-u64 ctx 128)))
+    (while (= 1 1)
+      (let* ((stk i64 (+ 17072 (* d 48)))
+             (buf i64 (+ 8232 (* d 520)))
+             (end i64 (load-u64 ctx (+ stk 8)))
+             (pos i64 (load-u64 ctx (+ stk 16)))
+             (nib i64 (load-u64 ctx (+ stk 24)))
+             (nchild i64 (load-u64 ctx (+ stk 32)))
+             (bmap i64 (load-u64 ctx (+ stk 40)))
+             (shift i64 (* (- 15 d) 4))
+             (pushed i64 0))
+        (while (and (< nib 16) (= pushed 0))
+          (let ((start i64 pos))
+            (while (and (< pos end)
+                        (= (bit-and (shr (load-u64 ctx (+ 192 (shl pos 3))) shift) 15) nib))
+              (set! pos (+ pos 1)))
+            (if (> pos start)
+              (let ((cnt i64 (- pos start))
+                    (nd i64 (+ d 1)))
+                (set! bmap (bit-or bmap (shl 1 nib)))
+                (if (or (= cnt 1) (>= nd 16))
+                  (progn
+                    (call-leaf st_copy32_within ctx (+ (+ buf 8) (shl nchild 5)) (+ 1800 (shl start 5)))
+                    (set! nchild (+ nchild 1))
+                    (set! nib (+ nib 1)))
+                  (progn
+                    (put-u64! ctx (+ stk 16) pos)
+                    (put-u64! ctx (+ stk 24) (+ nib 1))
+                    (put-u64! ctx (+ stk 32) (+ nchild 1))
+                    (put-u64! ctx (+ stk 40) bmap)
+                    (call-leaf st_rx_init_frame ctx nd start pos)
+                    (set! d nd)
+                    (set! pushed 1))))
+              (set! nib (+ nib 1)))))
+        (if (= pushed 0)
+          (progn
+            (put-u16! ctx (+ buf 6) (bit-and bmap 0xffff))
+            (put-u64! ctx 128 d)
+            (return (call-leaf st_yield ctx 1 27 1 buf (+ 8 (shl nchild 5))))))))
+    (return 0)))
+
+;; Execute hashing & entries_root modes 1..3 (phases 10..27).
+(def- st_step_hash ((core (slice u8)) (ctx (slice u8 mut))
+                    (aux_in (slice u8)) (aux_out (slice u8 mut))) -> i64
+  (let ((ph i64 (load-u64 ctx 0)))
+    (cond
+      ((= ph 10)
+       (call-leaf st_put_tag6 ctx 18016 0)
+       (put-u64! ctx 18022 (load-u64 ctx 16))
+       (put-u64! ctx 18030 (load-u64 ctx 24))
+       (call-leaf st_copy32_within ctx 18038 17888)
+       (call-leaf st_copy32_within ctx 18070 17920)
+       (call-leaf st_copy32_within ctx 18102 18256)
+       (return (call-leaf st_yield ctx 1 11 1 18016 118)))
+      ((= ph 11)
+       (call-leaf st_copy32 aux_out 0 ctx 18256)
+       (return (call-leaf st_done ctx 1 0)))
+      ((= ph 20)
+       (let ((i i64 (load-u64 ctx 128))
+             (n i64 (load-u64 ctx 136))
+             (sid i64 (load-u64 ctx 16))
+             (del_oid i64 (load-u64 ctx 32))
+             (has_cand i64 (load-u64 ctx 40))
+             (cand_oid i64 (load-u64 ctx 144)))
+         (while (< i 200)
+           (let ((off i64 (+ 864 (* i 376))))
+             (if (and (!= (at core off) 0) (= (at core (+ off 1)) sid))
+               (let ((oid i64 (load-u64 core (+ off 8))))
+                 (if (and (!= oid del_oid) (or (= has_cand 0) (!= oid cand_oid)))
+                   (let ((ml i64 (load-u16 core (+ off 2))))
+                     (put-u64! ctx (+ 192 (shl n 3)) oid)
+                     (call-leaf st_put_tag6 ctx 17888 1)
+                     (call-leaf st_copy ctx 17894 core (+ off 16) ml)
+                     (put-u64! ctx 128 (+ i 1))
+                     (return (call-leaf st_yield ctx 1 21 1 17888 (+ 6 ml))))))))
+           (set! i (+ i 1)))
+         (put-u64! ctx 128 200)
+         (if (!= has_cand 0)
+           (let ((cl i64 (load-u64 ctx 24)))
+             (put-u64! ctx (+ 192 (shl n 3)) cand_oid)
+             (call-leaf st_put_tag6 ctx 17888 1)
+             (call-leaf st_copy ctx 17894 aux_in 0 cl)
+             (put-u64! ctx 40 0)
+             (return (call-leaf st_yield ctx 1 21 1 17888 (+ 6 cl)))))
+         (call-leaf st_sort_rx ctx n)
+         (put-u64! ctx 0 25)
+         (return -1)))
+      ((= ph 21)
+       (let ((n i64 (load-u64 ctx 136)))
+         (call-leaf st_copy32_within ctx (+ 1800 (shl n 5)) 18256)
+         (put-u64! ctx 136 (+ n 1))
+         (put-u64! ctx 0 (if (= (load-u64 ctx 8) 3) 22 20))
+         (return -1)))
+      ((= ph 22)
+       (let ((k i64 (load-u64 ctx 128))
+             (n i64 (load-u64 ctx 136))
+             (sn_n i64 (load-u64 ctx 144)))
+         (if (< k sn_n)
+           (let* ((sbase i64 (+ 76064 (* (load-u64 ctx 16) 11000)))
+                  (moff i64 (+ (+ sbase 248) (* k 168)))
+                  (ml i64 (load-u16 core (+ (+ sbase 120) (shl k 1)))))
+             (put-u64! ctx (+ 192 (shl n 3)) (load-u64 core moff))
+             (call-leaf st_put_tag6 ctx 17888 1)
+             (call-leaf st_copy ctx 17894 core moff ml)
+             (put-u64! ctx 128 (+ k 1))
+             (return (call-leaf st_yield ctx 1 21 1 17888 (+ 6 ml)))))
+         (put-u64! ctx 0 25)
+         (return -1)))
+      ((= ph 25)
+       (let ((n i64 (load-u64 ctx 136)))
+         (if (= n 0) (return (call-leaf st_yield ctx 1 27 0 0 0)))
+         (if (= n 1)
+           (progn
+             (call-leaf st_copy32 aux_out 0 ctx 1800)
+             (return (call-leaf st_done ctx 1 0))))
+         (call-leaf st_rx_init_frame ctx 0 0 n)
+         (put-u64! ctx 128 0)
+         (return (call-leaf st_rx_advance ctx))))
+      (else
+       (let ((n i64 (load-u64 ctx 136))
+             (d i64 (load-u64 ctx 128)))
+         (if (or (= n 0) (= d 0))
+           (progn
+             (call-leaf st_copy32 aux_out 0 ctx 18256)
+             (return (call-leaf st_done ctx 1 0))))
+         (let* ((pd i64 (- d 1))
+                (cidx i64 (- (load-u64 ctx (+ (+ 17072 (* pd 48)) 32)) 1))
+                (dst i64 (+ (+ (+ 8232 (* pd 520)) 8) (shl cidx 5))))
+           (call-leaf st_copy32_within ctx dst 18256)
+           (put-u64! ctx 128 pd)
+           (return (call-leaf st_rx_advance ctx))))))))
+
+;; Start blk_read_4k(rel_blk, read_dst: 0=aux_out, 1=blk_rb, 2=cache_buf) returning to ret_ph.
+(def- st_start_blk_read ((ctx (slice u8 mut)) (rel_blk i64) (rdst i64) (ret_ph i64)) -> i64
+  (put-u64! ctx 144 ret_ph)
+  (if (u>= rel_blk 1022)
+    (progn (put-u64! ctx 152 0) (put-u64! ctx 0 ret_ph) (return -1)))
+  (put-u64! ctx 128 0x0400)
+  (put-u64! ctx 136 rdst)
+  (return (call-leaf st_yield ctx 3 73 0 rel_blk 0)))
+
+;; Start blk_write_4k(rel_blk, use_rb: 0=aux_in, 1=blk_rb) returning to ret_ph.
+(def- st_start_blk_write ((ctx (slice u8 mut)) (rel_blk i64) (use_rb i64) (ret_ph i64)) -> i64
+  (put-u64! ctx 144 ret_ph)
+  (if (u>= rel_blk 1022)
+    (progn (put-u64! ctx 152 0) (put-u64! ctx 0 ret_ph) (return -1)))
+  (if (= rel_blk (load-u64 ctx 48)) (put-u64! ctx 48 0xffffffff))
+  (put-u64! ctx 128 0x0401)
+  (return (call-leaf st_yield ctx 3 74 1 rel_blk use_rb)))
+
+;; Start blk_flush() returning to ret_ph.
+(def- st_start_blk_flush ((ctx (slice u8 mut)) (ret_ph i64)) -> i64
+  (put-u64! ctx 144 ret_ph)
+  (put-u64! ctx 128 0x0402)
+  (return (call-leaf st_yield ctx 3 75 2 0 0)))
+
+;; Execute block IPC sub-machines (phases 70..75: send-check, wait-reply, pend-queue).
+(def- st_step_blk_sub ((ctx (slice u8 mut)) (pend (slice u8 mut))) -> i64
+  (let ((ph i64 (load-u64 ctx 0))
+        (res i64 (load-u64 ctx 184))
+        (ret_ph i64 (load-u64 ctx 144)))
+    (cond
+      ((= ph 70)
+       (let ((rep i64 (load-u64 ctx 88))
+             (rdx i64 (load-u64 ctx 96))
+             (pva i64 (load-u64 ctx 104))
+             (sgen i64 (load-u64 ctx 112))
+             (rtok i64 (load-u64 ctx 120)))
+         (if (< rep 0) (return (call-leaf st_yield ctx 4 70 0 0 0)))
+         (if (= (bit-and rep 0x4000000000000000) 0)
+           (let ((pn i64 (load-u64 ctx 64)))
+             (if (< pn 8)
+               (let* ((slot i64 (bit-and (+ (load-u64 ctx 56) pn) 7))
+                      (poff i64 (* slot 40)))
+                 (put-u64! pend poff rep)
+                 (put-u64! pend (+ poff 8) rdx)
+                 (put-u64! pend (+ poff 16) pva)
+                 (put-u64! pend (+ poff 24) sgen)
+                 (put-u64! pend (+ poff 32) rtok)
+                 (put-u64! ctx 64 (+ pn 1))
+                 (return (call-leaf st_yield ctx 4 70 0 0 0))))
+             (return (call-leaf st_yield ctx 4 71 3 0 0))))
+         (if (!= rtok (load-u64 ctx 80))
+           (if (!= pva 0)
+             (return (call-leaf st_yield ctx 4 71 2 0 0))
+             (return (call-leaf st_yield ctx 4 70 0 0 0))))
+         (let* ((wop i64 (load-u64 ctx 128))
+                (src i64 (bit-and (shr rdx 32) 0xffffffff))
+                (chk i64 (call-leaf st_blk_reply_check rep wop src sgen pva (load-u64 ctx 72))))
+           (if (and (= chk 1) (= wop 0x0400) (!= pva 0))
+             (progn
+               (put-u64! ctx 152 1)
+               (return (call-leaf st_yield ctx 4 ret_ph 1 (load-u64 ctx 136) 0))))
+           (put-u64! ctx
+             152
+             (cond
+               ((= chk 1) 1)
+               ((< chk 0) -2)
+               (t 0)))
+           (if (!= pva 0) (return (call-leaf st_yield ctx 4 72 2 0 0)))
+           (put-u64! ctx 0 72)
+           (return -1))))
+      ((= ph 71)
+       (return (call-leaf st_yield ctx 4 70 0 0 0)))
+      ((= ph 72)
+       (if (= (load-u64 ctx 152) -2)
+         (progn
+           (put-u64! ctx 152 0)
+           (return (call-leaf st_yield ctx 5 ret_ph 2 0 0))))
+       (put-u64! ctx 0 ret_ph)
+       (return -1))
+      ((= ph 73)
+       (if (!= res 0) (progn (put-u64! ctx 152 0) (put-u64! ctx 0 ret_ph) (return -1)))
+       (return (call-leaf st_yield ctx 4 70 0 0 0)))
+      ((= ph 74)
+       (if (!= res 0) (progn (put-u64! ctx 152 -1) (put-u64! ctx 0 ret_ph) (return -1)))
+       (return (call-leaf st_yield ctx 4 70 0 0 0)))
+      (else
+       (if (!= res 0) (progn (put-u64! ctx 152 0) (put-u64! ctx 0 ret_ph) (return -1)))
+       (return (call-leaf st_yield ctx 4 70 0 0 0))))))
+
+;; Execute modes 4..10 (blk_read/write/flush/recovery, twophase_write_verify, log_read_bytes, blob_read).
+(def- st_step_io ((ctx (slice u8 mut)) (blk_rb (slice u8 mut)) (cache_buf (slice u8))
+                  (aux_in (slice u8)) (aux_out (slice u8 mut))) -> i64
+  (let ((ph i64 (load-u64 ctx 0))
+        (wres i64 (load-u64 ctx 152))
+        (res i64 (load-u64 ctx 184))
+        (rel i64 (load-u64 ctx 16)))
+    (cond
+      ((= ph 30) (return (call-leaf st_done ctx wres 0)))
+      ((= ph 31)
+       (put-u64! ctx 32 res)
+       (return (call-leaf st_yield ctx 3 32 2 0 0)))
+      ((= ph 32)
+       (if (= res 0)
+         (progn
+           (put-u64! ctx 128 0x0402)
+           (put-u64! ctx 144 30)
+           (return (call-leaf st_yield ctx 4 70 0 0 0))))
+       (if (!= res -11) (return (call-leaf st_done ctx 0 0)))
+       (return (call-leaf st_yield ctx 5 33 0 0 0)))
+      ((= ph 33)
+       (if (u> (- res (load-u64 ctx 32)) 3000000000) (return (call-leaf st_done ctx 0 0)))
+       (return (call-leaf st_yield ctx 5 34 1 0 0)))
+      ((= ph 34) (return (call-leaf st_yield ctx 3 32 2 0 0)))
+      ((= ph 40)
+       (if (!= wres 1) (return (call-leaf st_done ctx wres 0)))
+       (return (call-leaf st_start_blk_flush ctx 41)))
+      ((= ph 41)
+       (if (!= wres 1) (return (call-leaf st_done ctx 0 0)))
+       (call-leaf st_fill blk_rb 0 0xff 4096)
+       (return (call-leaf st_start_blk_write ctx rel 1 42)))
+      ((= ph 42)
+       (if (!= wres 1) (return (call-leaf st_done ctx 0 0)))
+       (return (call-leaf st_start_blk_flush ctx 43)))
+      ((= ph 43)
+       (if (!= wres 1) (return (call-leaf st_done ctx 0 0)))
+       (return (call-leaf st_start_blk_write ctx rel 0 44)))
+      ((= ph 44)
+       (if (!= wres 1) (return (call-leaf st_done ctx 0 0)))
+       (return (call-leaf st_start_blk_flush ctx 45)))
+      ((= ph 45)
+       (if (!= wres 1) (return (call-leaf st_done ctx 0 0)))
+       (return (call-leaf st_start_blk_read ctx rel 1 46)))
+      ((= ph 46)
+       (if (!= wres 1) (return (call-leaf st_done ctx 0 0)))
+       (return (call-leaf st_done ctx (call-leaf st_memeq aux_in 0 blk_rb 0 4096) 0)))
+      ((= ph 50)
+       (let ((off i64 (load-u64 ctx 16))
+             (n i64 (load-u64 ctx 24))
+             (got i64 (load-u64 ctx 32)))
+         (while (< got n)
+           (let* ((cur i64 (+ off got))
+                  (blk i64 (shr cur 12))
+                  (boff i64 (bit-and cur 4095)))
+             (if (!= blk (load-u64 ctx 48))
+               (progn
+                 (put-u64! ctx 32 got)
+                 (put-u64! ctx 40 blk)
+                 (return (call-leaf st_start_blk_read ctx blk 2 51))))
+             (let* ((rem i64 (- n got))
+                    (room i64 (- 4096 boff))
+                    (take i64 (if (< rem room) rem room)))
+               (call-leaf st_copy aux_out got cache_buf boff take)
+               (set! got (+ got take)))))
+         (if (= (load-u64 ctx 8) 10)
+           (return (call-leaf st_yield ctx 2 52 n 0 0)))
+         (return (call-leaf st_done ctx 1 0))))
+      ((= ph 51)
+       (if (!= wres 1)
+         (progn
+           (put-u64! ctx 48 0xffffffff)
+           (return (call-leaf st_done ctx 0 0))))
+       (put-u64! ctx 48 (load-u64 ctx 40))
+       (put-u64! ctx 0 50)
+       (return -1))
+      (else
+       (return (call-leaf st_done ctx (call-leaf st_eq32 ctx 18256 aux_in 0) 0))))))
+
+;; Entry dispatch (phase 0) for ufs_st_step across modes 1..15.
+(def- st_step_init ((core (slice u8 mut)) (ctx (slice u8 mut)) (blk_rb (slice u8 mut))
+                    (aux_in (slice u8)) (aux_out (slice u8 mut))) -> i64
+  (let ((mode i64 (load-u64 ctx 8)))
+    (cond
+      ((= mode 1) (return (call-leaf st_yield ctx 1 10 0 0 0)))
+      ((= mode 2)
+       (put-u64! ctx 128 0)
+       (put-u64! ctx 136 0)
+       (put-u64! ctx 144 (if (!= (load-u64 ctx 40) 0) (load-u64 aux_in 0) 0))
+       (put-u64! ctx 0 20)
+       (return -1))
+      ((= mode 3)
+       (let ((sidx i64 (load-u64 ctx 16)))
+         (put-u64! ctx 128 0)
+         (put-u64! ctx 136 0)
+         (put-u64! ctx 144 (load-u16 core (+ (+ 76064 (* sidx 11000)) 2)))
+         (put-u64! ctx 0 22)
+         (return -1)))
+      ((= mode 4) (return (call-leaf st_start_blk_read ctx (load-u64 ctx 16) 0 30)))
+      ((= mode 5) (return (call-leaf st_start_blk_write ctx (load-u64 ctx 16) 0 30)))
+      ((= mode 6) (return (call-leaf st_start_blk_flush ctx 30)))
+      ((= mode 7) (return (call-leaf st_yield ctx 5 31 0 0 0)))
+      ((= mode 8)
+       (call-leaf st_fill blk_rb 0 0 4096)
+       (return (call-leaf st_start_blk_write ctx (load-u64 ctx 16) 1 40)))
+      ((= mode 9)
+       (let ((off i64 (load-u64 ctx 16))
+             (n i64 (load-u64 ctx 24)))
+         (if (or (u> off 4186112) (u> n (- 4186112 off)))
+           (return (call-leaf st_done ctx 0 0)))
+         (put-u64! ctx 32 0)
+         (put-u64! ctx 0 50)
+         (return -1)))
+      ((= mode 10)
+       (let ((wlen i64 (load-u64 ctx 16))
+             (cap i64 (load-u64 ctx 24)))
+         (if (= wlen 0) (return (call-leaf st_yield ctx 2 52 0 0 0)))
+         (let ((idx i64 (call-leaf st_blob_find core aux_in)))
+           (if (< idx 0) (return (call-leaf st_done ctx 0 0)))
+           (let* ((boff i64 (+ 132352 (* idx 48)))
+                  (blen i64 (load-u32 core (+ boff 4)))
+                  (loff i64 (load-u64 core (+ boff 8))))
+             (if (or (!= blen wlen) (u> wlen cap) (u> loff 4186112) (u> blen (- 4186112 loff)))
+               (return (call-leaf st_done ctx 0 0)))
+             (put-u64! ctx 16 loff)
+             (put-u64! ctx 24 blen)
+             (put-u64! ctx 32 0)
+             (put-u64! ctx 0 50)
+             (return -1)))))
+      ((= mode 11) (return (call-leaf st_done ctx (call-leaf st_blob_find core aux_in) 0)))
+      ((= mode 12)
+       (return (call-leaf st_done ctx
+                          (call-leaf st_blob_index core aux_in (load-u64 ctx 16) (load-u64 ctx 24)) 0)))
+      ((= mode 13)
+       (return (call-leaf st_done ctx (call-leaf st_space_snap_bytes core (load-u64 ctx 16)) 0)))
+      ((= mode 14)
+       (let ((n i64 (call-leaf st_enc_space_ckpt core (load-u64 ctx 16) aux_out)))
+         (return (call-leaf st_done ctx (if (> n 0) n -1) 0))))
+      ((= mode 15)
+       (let ((n i64 (call-leaf st_enc_checkpoint core aux_out)))
+         (return (call-leaf st_done ctx (if (> n 0) n 0) 0))))
+      (else (return (call-leaf st_done ctx 0 0))))))
+
+;; Unified Ring-3 AlienFS store FSM (hashing, iterative radix-16, block IPC, blob/log I/O, encoders).
+;; Actions: 0=DONE, 1=SHA256, 2=LEAF_CID, 3=BLK_SEND, 4=BLK_RECV, 5=CLOCK_YIELD_HALT.
+(def ufs_st_step ((core (slice u8 mut)) (ctx (slice u8 mut)) (blk_rb (slice u8 mut))
+                  (cache_buf (slice u8)) (pend (slice u8 mut))
+                  (aux_in (slice u8)) (aux_out (slice u8 mut))) -> i64
+  (if (or (slice-null? core) (< (len core) 156936) (slice-null? ctx) (< (len ctx) 18288)
+          (slice-null? blk_rb) (< (len blk_rb) 4096) (slice-null? cache_buf) (< (len cache_buf) 4096)
+          (slice-null? pend) (< (len pend) 320))
+    (return 0))
+  (while (= 1 1)
+    (let* ((ph i64 (load-u64 ctx 0))
+           (act i64
+                (cond
+                  ((= ph 0) (call-leaf st_step_init core ctx blk_rb aux_in aux_out))
+                  ((< ph 30) (call-leaf st_step_hash core ctx aux_in aux_out))
+                  ((< ph 70) (call-leaf st_step_io ctx blk_rb cache_buf aux_in aux_out))
+                  (else (call-leaf st_step_blk_sub ctx pend)))))
+      (if (>= act 0) (return act))))
+  (return 0))
