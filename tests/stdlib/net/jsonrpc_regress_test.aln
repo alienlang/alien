@@ -8,7 +8,7 @@
 ;;;   5. Strict single-line JSON-RPC object frame validation in try-encode-batch / encode-batch and dispatch-frame.
 
 (import json :as json)
-(import jsonrpc :as rpc)
+(import jtools.jsonrpc :as rpc)
 (import net_test_helpers :as th)
 
 ;; Preserves the UTF-8 snow and grinning-face fixture in 7-bit ASCII source.

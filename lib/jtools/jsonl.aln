@@ -1,7 +1,7 @@
-;;; lib/jsonl.aln: pure JSON Lines (JSONL) parser and formatter.
+;;; lib/jtools/jsonl.aln: pure JSON Lines (JSONL) parser and formatter.
 ;;; Compatible with --caps none. Reports 1-based line numbers and can recover truncated tails.
 
-(module jsonl
+(module jtools.jsonl
   (import json :as json)
   (export parse-lines
           parse-lines-recover

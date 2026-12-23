@@ -1,6 +1,6 @@
 ;;; Internal to jsonpath. RFC 9535 literal and name scanning, numeric comparison, and slice arithmetic.
 
-(module jsonpath_lex
+(module jtools.jsonpath_lex
   (export fix-max all-digits? digits-val digit?
           big-text-ok? int-digits-ok? f64-finite? gen-cmp flip
           f64-cmp int-f64-cmp Pr slice-none clamp-opt

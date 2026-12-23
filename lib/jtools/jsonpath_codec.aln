@@ -1,13 +1,13 @@
-;;; lib/jsonpath_codec.aln -- Single-pass direct JSON-to-JVal parser for jsonpath (pure, --caps none --strict-types)
-;;; Internal macro-free sub-module imported by lib/jsonpath.aln (not a standalone public API).
+;;; lib/jtools/jsonpath_codec.aln -- Single-pass direct JSON-to-JVal parser for jsonpath (pure, --caps none --strict-types)
+;;; Internal macro-free sub-module imported by lib/jtools/jsonpath.aln (not a standalone public API).
 
-(module jsonpath_codec
+(module jtools.jsonpath_codec
   (export JCodec make-jcodec jcodec-v-null jcodec-v-true jcodec-v-false jcodec-mk-int jcodec-mk-big jcodec-mk-float
           jcodec-mk-str jcodec-mk-arr jcodec-mk-obj parse-jval)
   (import result :as res)
   (import common_util :as _cu)
   (import json_scan :as scan)
-  (import jsonpath_lex :as lex)
+  (import jtools.jsonpath_lex :as lex)
 
   ;; Constructor callbacks decoupling the direct RFC 8259 parser from the JVal ADT definition.
   (struct (JCodec v)
