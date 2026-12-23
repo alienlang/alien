@@ -126,86 +126,148 @@
   (defmacro g-fast-breaks (st c)
     `(let ((p# (fxand ,st 15))) (not (or (fx= p# 7) (and (fx> ,c 0) (fx= p# 9))))))
 
+  ;; True when all 7 bytes of w = (bytes-u56-at s i) are printable ASCII 0x20..0x7E (0 iff all 7 printable; else lowest 0x80 lane is first non-printable).
+  (defmacro printable7-mask (w)
+    `(let ((w# ,w))
+       (fxand (fxor w# (fxor (fx- w# 9042521604759584) (fx+ w# 282578800148737))) 36170086419038336)))
+
   ;; True when all 7 bytes of w = (bytes-u56-at s i) are printable ASCII 0x20..0x7E.
   (defmacro printable7? (w)
-    `(let ((w# ,w))
-       (fx= (fxand (fxor w# (fxor (fx- w# 9042521604759584) (fx+ w# 282578800148737))) 36170086419038336) 0)))
-
-  ;; True when the four bytes of the ASCII word w are all printable (0x20..0x7E): no byte below 0x20 (the exact
-  ;; SWAR test for bytes under n <= 128) and none equal to 0x7F (which alone carries into the high bit when 1 is added).
-  (defmacro printable4? (w)
-    `(let ((w# ,w))
-       (fx= (fxand (fxor (fxand (fx- w# 538976288) (fxxor w# -1)) (fx+ w# 16843009)) 2155905152) 0)))
+    `(fx= (printable7-mask ,w) 0))
 
   ;; True when the three-byte sequence in the low bytes of word w is a Hangul syllable (U+AC00..U+D7A3).
   (defmacro syllable-w? (w)
     `(let* ((w# ,w) (cp# (fxor (fxor (fxshl (fxand w# 15) 12) (fxand (fxshr w# 2) 4032)) (fxand (fxshr w# 16) 63))))
        (and (fx>= cp# 44032) (fx<= cp# 55203))))
 
-  ;; Tight 14/7-byte SWAR printable-ASCII run counter returning (values next-i next-acc).
-  (def- g-ascii7 ((s str) (n i64) (i i64) (acc i64)) -> (values i64 i64)
-    (if (and (fx<= (fx+ i 7) n) (printable7? (bytes-u56-at s i)))
-      (if (and (fx<= (fx+ i 14) n) (printable7? (bytes-u56-at s (fx+ i 7))))
-        (g-ascii7 s n (fx+ i 14) (fx+ acc 14))
-        (g-ascii7 s n (fx+ i 7) (fx+ acc 7)))
-      (values i acc)))
+  ;; True when word w holds two consecutive 3-byte UTF-8 sequences whose lead nibbles are both g-plain in 17392.
+  (def- w3x2-gplain? ((w i64)) -> bool
+    (and (u/w3x2? w)
+         (fx> (fxand (fxand (fxshr 17392 (fxand w 15)) (fxshr 17392 (fxand (fxshr w 24) 15))) 1) 0)))
 
-  ;; Counts plain runs from byte i with a single 4-byte load per step, escalating long ASCII runs to 7-byte SWAR
-  ;; and pairing consecutive 2-byte plain scalars, returning (values next-i state next-acc).
+  ;; Leaf 7-byte (bytes-u56-at) plain-run counter: 14/7-byte printable ASCII via i64-ctz, inline LF (st != 1),
+  ;; up to three 2-byte plain scalars, two 3-byte CJK/plain or Hangul syllables, trailing ASCII, and 4-byte plain
+  ;; scalars, returning (values next-i state next-acc). Precondition: incoming st has p != 1 (CR), 7 (Prepend), 9 (L).
   (def- g-plain ((s str) (n i64) (i i64) (st i64) (acc i64)) -> (values i64 i64 i64)
-    (if (fx> (fx+ i 4) n)
+    (if (fx> (fx+ i 7) n)
       (values i st acc)
-      (let ((w (bytes-u32-at s i)))
+      (let ((w (bytes-u56-at s i)))
         (cond
           ((fx= (fxand w 128) 0)
-           (cond
-             ((and (fx= (fxand w 2155905152) 0) (printable4? w))
-              (if (and (fx<= (fx+ i 11) n) (printable7? (bytes-u56-at s (fx+ i 4))))
-                (bind ((i2 i64) (a2 i64)) (g-ascii7 s n (fx+ i 11) (fx+ acc 11))
-                  (g-plain s n i2 0 a2))
-                (g-plain s n (fx+ i 4) 0 (fx+ acc 4))))
-             ((let ((b (fxand w 255))) (and (fx>= b 32) (fx< b 127))) (g-plain s n (fx+ i 1) 0 (fx+ acc 1)))
-             (t (values i st acc))))
+           (let ((m (printable7-mask w)))
+             (if (fx= m 0)
+               (if (and (fx<= (fx+ i 14) n) (printable7? (bytes-u56-at s (fx+ i 7))))
+                 (g-plain s n (fx+ i 14) 0 (fx+ acc 14))
+                 (g-plain s n (fx+ i 7) 0 (fx+ acc 7)))
+               (let ((k (fxshr (i64-ctz m) 3)))
+                 (cond
+                   ((fx= (fxand (fxshr w (fxshl k 3)) 255) 10)
+                    (g-plain s n (fx+ i (fx+ k 1)) 2 (fx+ acc (fx+ k 1))))
+                   ((fx> k 0) (g-plain s n (fx+ i k) 0 (fx+ acc k)))
+                   (t (values i st acc)))))))
           ((u/w2? w)
            (if (sd/g-plain-w2 w)
-             (let ((h (fxshr w 16)))
-               (if (and (u/w2? h) (sd/g-plain-w2 h))
-                 (g-plain s n (fx+ i 4) 0 (fx+ acc 2))
-                 (g-plain s n (fx+ i 2) 0 (fx+ acc 1))))
+             (let ((h1 (fxshr w 16)))
+               (cond
+                 ((and (u/w2? h1) (sd/g-plain-w2 h1))
+                  (let ((h2 (fxshr w 32)))
+                    (cond
+                      ((and (u/w2? h2) (sd/g-plain-w2 h2)) (g-plain s n (fx+ i 6) 0 (fx+ acc 3)))
+                      ((let ((b4 (fxand h2 255))) (and (fx>= b4 32) (fx< b4 127)))
+                       (g-plain s n (fx+ i 5) 0 (fx+ acc 3)))
+                      (t (g-plain s n (fx+ i 4) 0 (fx+ acc 2))))))
+                 ((let ((b2 (fxand h1 255))) (and (fx>= b2 32) (fx< b2 127)))
+                  (g-plain s n (fx+ i 3) 0 (fx+ acc 2)))
+                 (t (g-plain s n (fx+ i 2) 0 (fx+ acc 1)))))
              (values i st acc)))
           ((u/w3? w)
            (cond
-             ((sd/g-plain-w3 w) (g-plain s n (fx+ i 3) 0 (fx+ acc 1)))
-             ((syllable-w? w) (g-plain s n (fx+ i 3) 14 (fx+ acc 1)))
+             ((w3x2-gplain? w) (g-plain s n (fx+ i 6) 0 (fx+ acc 2)))
+             ((sd/g-plain-w3 w)
+              (let ((h3 (fxshr w 24)))
+                (cond
+                  ((and (u/w3? h3) (sd/g-plain-w3 h3)) (g-plain s n (fx+ i 6) 0 (fx+ acc 2)))
+                  ((let ((b3 (fxand h3 255))) (and (fx>= b3 32) (fx< b3 127)))
+                   (g-plain s n (fx+ i 4) 0 (fx+ acc 2)))
+                  (t (g-plain s n (fx+ i 3) 0 (fx+ acc 1))))))
+             ((syllable-w? w)
+              (let ((h3 (fxshr w 24)))
+                (cond
+                  ((and (u/w3? h3) (syllable-w? h3)) (g-plain s n (fx+ i 6) 14 (fx+ acc 2)))
+                  ((let ((b3 (fxand h3 255))) (and (fx>= b3 32) (fx< b3 127)))
+                   (g-plain s n (fx+ i 4) 0 (fx+ acc 2)))
+                  (t (g-plain s n (fx+ i 3) 14 (fx+ acc 1))))))
              (t (values i st acc))))
+          ((and (u/w4? w) (sd/g-plain-w4 w)) (g-plain s n (fx+ i 4) 0 (fx+ acc 1)))
           (t (values i st acc))))))
 
   ;; Counts the cluster boundaries of s from byte i (state st, acc the total so far); -1 for ill-formed UTF-8.
-  ;; Self-tail-recursive for O(1) Wasm32 stack while delegating plain runs to g-plain.
+  ;; Self-tail-recursive for O(1) Wasm32 stack: delegates plain runs to leaf 7-byte g-plain without ping-ponging on
+  ;; non-plain scripts (Devanagari/Emoji), and skips seg-qbits on non-plain scalars so each takes 1 trie lookup.
   (def- g-count ((s str) (n i64) (i i64) (st i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
-      (let ((d (dec-at s i n)))
-        (if (fx< d 0)
-          -1
-          (let* ((cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (c (g-fast cp)))
-            (cond
-              ((fx>= c 0)
-               (if (g-fast-breaks st c)
-                 (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n j c (fx+ acc 1))
-                   (if (fx= st2 14)
-                     (let ((hcp (u/cp3 (byte s (fx- j2 3)) (byte s (fx- j2 2)) (byte s (fx- j2 1)))))
-                       (g-count s n j2 (if (fx= (fxmod (fx- hcp 44032) 28) 0) 12 13) a2))
-                     (g-count s n j2 st2 a2)))
-                 (g-count s n j c acc)))
-              ((fx= cp 10)
-               (g-count s n j 2 (if (fx= (fxand st 15) 1) acc (fx+ acc 1))))
-              (t (let ((r (g-step st (seg-at cp))))
-                   (g-count s n j (fxand r 511) (fx+ acc (fxshr r 9)))))))))))
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128)
+           (cond
+             ((and (fx>= b 32) (fx< b 127))
+              (let ((a1 (if (fx= (fxand st 15) 7) acc (fx+ acc 1)))
+                    (i1 (fx+ i 1)))
+                (if (and (fx<= (fx+ i1 7) n)
+                         (let ((b1 (byte s i1)))
+                           (or (and (fx>= b1 32) (fx< b1 127))
+                               (and (fx>= b1 194) (not (fx= b1 224)) (fx< b1 240)))))
+                  (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n i1 0 a1)
+                    (if (fx= st2 14)
+                      (let ((hcp (u/cp3 (byte s (fx- j2 3)) (byte s (fx- j2 2)) (byte s (fx- j2 1)))))
+                        (g-count s n j2 (if (fx= (fxmod (fx- hcp 44032) 28) 0) 12 13) a2))
+                      (g-count s n j2 st2 a2)))
+                  (g-count s n i1 0 a1))))
+             ((fx= b 10)
+              (let ((a1 (if (fx= (fxand st 15) 1) acc (fx+ acc 1)))
+                    (i1 (fx+ i 1)))
+                (if (fx<= (fx+ i1 7) n)
+                  (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n i1 2 a1)
+                    (if (fx= st2 14)
+                      (let ((hcp (u/cp3 (byte s (fx- j2 3)) (byte s (fx- j2 2)) (byte s (fx- j2 1)))))
+                        (g-count s n j2 (if (fx= (fxmod (fx- hcp 44032) 28) 0) 12 13) a2))
+                      (g-count s n j2 st2 a2)))
+                  (g-count s n i1 2 a1))))
+             (t
+              (let ((r (g-step st (seg-at b))))
+                (g-count s n (fx+ i 1) (fxand r 511) (fx+ acc (fxshr r 9)))))))
+          (t
+           (let ((d (dec-at s i n)))
+             (if (fx< d 0)
+               -1
+               (let* ((cp (fxshr d 3))
+                      (j (fx+ i (fxand d 7)))
+                      (r (g-step st (sd/seg-class cp)))
+                      (st1 (fxand r 511))
+                      (a1 (fx+ acc (fxshr r 9))))
+                 (if (and (fx<= (fx+ j 7) n)
+                          (or (fx= st1 0) (fx= st1 12) (fx= st1 13))
+                          (let ((b1 (byte s j)))
+                            (or (and (fx>= b1 32) (fx< b1 127))
+                                (and (fx>= b1 194) (not (fx= b1 224)) (fx< b1 240)))))
+                   (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n j st1 a1)
+                     (if (fx= st2 14)
+                       (let ((hcp (u/cp3 (byte s (fx- j2 3)) (byte s (fx- j2 2)) (byte s (fx- j2 1)))))
+                         (g-count s n j2 (if (fx= (fxmod (fx- hcp 44032) 28) 0) 12 13) a2))
+                       (g-count s n j2 st2 a2)))
+                   (g-count s n j st1 a1))))))))))
 
   ;; Number of grapheme clusters of s, or -1 for ill-formed UTF-8.
   (def grapheme-count ((s str)) -> i64
-    (g-count s (len s) 0 (g-start) 0))
+    (let ((n (len s)))
+      (if (fx<= 7 n)
+        (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n 0 (g-start) 0)
+          (if (fx= st2 14)
+            (let ((hcp (u/cp3 (byte s (fx- j2 3)) (byte s (fx- j2 2)) (byte s (fx- j2 1)))))
+              (g-count s n j2 (if (fx= (fxmod (fx- hcp 44032) 28) 0) 12 13) a2))
+            (g-count s n j2 st2 a2)))
+        (g-count s n 0 (g-start) 0))))
 
   ;; Collects the cluster boundaries of s from byte i (state st), reversed onto acc.
   (def- g-collect ((s str) (n i64) (i i64) (st i64) (acc (list i64))) -> (res/Result (list i64) str)

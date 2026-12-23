@@ -29,38 +29,52 @@
             ((res/Err e) (res/Err e))
             ((res/Ok csrf) (res/Ok (make-sessionkeys cookie csrf)))))))))
 
-  (def- push-be ((out !strbuf) (x i64) (shift i64)) -> !strbuf
-    (if (fx< shift 0) out
-      (push-be (strbuf-push-byte! out (fxand (fxshr x shift) 255)) x (fx- shift 8))))
-
-  ;; boot:32 || worker:16 || seq:48. Rollback and key reuse are the shell's responsibility.
+  ;; boot:32 || worker:16 || seq:48 as 3 coalesced little-endian u32 stores (zero byte loop).
   (def mvc-nonce-encode ((boot-epoch i64) (worker-slot i64) (seal-seq i64)) -> (res/Result str str)
     (if (or (fx< boot-epoch 0) (fx>= boot-epoch 2147483648) (fx< worker-slot 0) (fx>= worker-slot 65536)
             (fx< seal-seq 0) (fx>= seal-seq 1099511627776))
       (res/Err "session: nonce allocator exhausted or invalid")
-      (res/Ok (strbuf-to-str (push-be (push-be (push-be (strbuf-new 12) boot-epoch 24) worker-slot 8) seal-seq 40)))))
+      (let* ((w0 (fxor (fxand (fxshr boot-epoch 24) 255)
+                   (fxor (fxshl (fxand (fxshr boot-epoch 16) 255) 8)
+                     (fxor (fxshl (fxand (fxshr boot-epoch 8) 255) 16) (fxshl (fxand boot-epoch 255) 24)))))
+             (w1 (fxor (fxand (fxshr worker-slot 8) 255)
+                   (fxor (fxshl (fxand worker-slot 255) 8)
+                     (fxor (fxshl (fxand (fxshr seal-seq 40) 255) 16) (fxshl (fxand (fxshr seal-seq 32) 255) 24)))))
+             (w2 (fxor (fxand (fxshr seal-seq 24) 255)
+                   (fxor (fxshl (fxand (fxshr seal-seq 16) 255) 8)
+                     (fxor (fxshl (fxand (fxshr seal-seq 8) 255) 16) (fxshl (fxand seal-seq 255) 24)))))
+             ((sb0 !strbuf) (strbuf-new 12))
+             ((sb1 !strbuf) (strbuf-push-u32! sb0 w0))
+             ((sb2 !strbuf) (strbuf-push-u32! sb1 w1))
+             ((sb3 !strbuf) (strbuf-push-u32! sb2 w2)))
+        (res/Ok (strbuf-to-str sb3)))))
 
   (def session-cookie-name ((cfg mw/CookieCfg)) -> str
     (if (mw/cookiecfg-tls cfg) (cat "__Host-" (mw/cookiecfg-name cfg)) (mw/cookiecfg-name cfg)))
 
-  ;; True iff byte b is a valid RFC 4648 Section 5 base64url alphabet character ([A-Za-z0-9_-]).
-  (def- b64u-char-p ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45) (fx= b 95)))
+  ;; 256-byte RFC 4648 Section 5 base64url alphabet lookup table (bit 0 == 1 iff [A-Za-z0-9_-]).
+  (def- B64U-LUT () -> str
+    "0000000000000000000000000000000000000000000001001111111111000000011111111111111111111111111000010111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
 
-  ;; True iff every byte in s[i..end) is a valid base64url alphabet character.
-  (def- b64u-chars-loop ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end) t (and (b64u-char-p (byte s i)) (b64u-chars-loop s (fx+ i 1) end))))
+  ;; Check 4 bytes of u32 word w against B64U-LUT in one bit-AND chain.
+  (defmacro b64u-u32? (lut w)
+    `(let ((w# ,w))
+       (not (fx= (fxand (fxand (fxand (byte ,lut (fxand w# 255)) (byte ,lut (fxand (fxshr w# 8) 255)))
+                               (fxand (byte ,lut (fxand (fxshr w# 16) 255)) (byte ,lut (fxshr w# 24))))
+                        1) 0))))
 
-  ;; Zero-allocation exact check matching base64url-nopad-decode returning 16 bytes:
+  ;; Zero-allocation exact check matching base64url-nopad-decode returning 16 bytes (5x u32 LUT checks, zero loop):
   ;; length == 22, chars 0..20 in base64url alphabet, char 21 has low 4 pad bits == 0 (A=65, Q=81, g=103, w=119).
   (def- sid-valid-p ((sid str)) -> bool
     (and (fx= (len sid) 22)
-         (let ((c21 (byte sid 21)))
+         (let ((c21 (byte sid 21)) (lut (B64U-LUT)))
            (and (or (fx= c21 65) (fx= c21 81) (fx= c21 103) (fx= c21 119))
-                (b64u-chars-loop sid 0 21)))))
+                (not (fx= (fxand (byte lut (byte sid 20)) 1) 0))
+                (b64u-u32? lut (bytes-u32-at sid 0))
+                (b64u-u32? lut (bytes-u32-at sid 4))
+                (b64u-u32? lut (bytes-u32-at sid 8))
+                (b64u-u32? lut (bytes-u32-at sid 12))
+                (b64u-u32? lut (bytes-u32-at sid 16))))))
 
   ;; True iff n fits the 1..18 digit decimal fields parse-dec-until accepts.
   (def- dec18-p ((n i64)) -> bool
@@ -117,32 +131,32 @@
          (fx>= (mvc/sessiondata-uid s) 0) (fx>= (mvc/sessiondata-epoch s) 0)
          (or (fx> (mvc/sessiondata-uid s) 0) (fx= (mvc/sessiondata-epoch s) 0))))
 
-  ;; Parse a non-negative decimal integer from s starting at i up to delimiter byte delim; returns (val . next-pos) or nil.
-  (def- parse-dec-until ((s str) (i i64) (n i64) (delim i64) (acc i64) (nd i64)) -> (? (pair i64 i64))
-    (if (fx>= i n) nil
+  ;; Zero-allocation decimal integer parser from s[i..n) up to delim; returns (values acc next-pos) with next-pos < 0 on error.
+  (def- parse-dec-until ((s str) (i i64) (n i64) (delim i64) (acc i64) (nd i64)) -> (values i64 i64)
+    (if (fx>= i n) (values 0 -1)
       (let ((b (byte s i)))
         (cond
-          ((fx= b delim) (if (and (fx>= nd 1) (fx<= nd 18)) (cons acc i) nil))
+          ((fx= b delim) (if (and (fx>= nd 1) (fx<= nd 18)) (values acc i) (values 0 -1)))
           ((and (fx< nd 18) (fx>= b 48) (fx<= b 57)
                 (or (fx> nd 0) (not (fx= b 48)) (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) delim))))
            (parse-dec-until s (fx+ i 1) n delim (fx+ (fx* acc 10) (fx- b 48)) (fx+ nd 1)))
-          (t nil)))))
+          (t (values 0 -1))))))
 
   ;; Fast-path parser for canonical flash-free session JSON {"sid":"<22>","uid":N,"ep":N,"abs":N}; nil => fallback.
   (def- decode-canonical-fast ((p str) (now i64)) -> (? mvc/SessionData)
     (let ((n (len p)))
       (if (or (fx< n 56) (not (string-eq-at p 0 "{\"sid\":\"")) (not (string-eq-at p 30 "\",\"uid\":")))
         nil
-        (let ((u (parse-dec-until p 38 n 44 0 0)))
-          (if (or (null u) (not (string-eq-at p (cdr u) ",\"ep\":")))
+        (bind ((uv i64) (up i64)) (parse-dec-until p 38 n 44 0 0)
+          (if (or (fx< up 0) (not (string-eq-at p up ",\"ep\":")))
             nil
-            (let ((ep (parse-dec-until p (fx+ (cdr u) 6) n 44 0 0)))
-              (if (or (null ep) (not (string-eq-at p (cdr ep) ",\"abs\":")))
+            (bind ((epv i64) (epp i64)) (parse-dec-until p (fx+ up 6) n 44 0 0)
+              (if (or (fx< epp 0) (not (string-eq-at p epp ",\"abs\":")))
                 nil
-                (let ((ab (parse-dec-until p (fx+ (cdr ep) 7) n 125 0 0)))
-                  (if (or (null ab) (not (fx= (fx+ (cdr ab) 1) n)))
+                (bind ((abv i64) (abp i64)) (parse-dec-until p (fx+ epp 7) n 125 0 0)
+                  (if (or (fx< abp 0) (not (fx= (fx+ abp 1) n)))
                     nil
-                    (let ((s (mvc/make-sessiondata (sub p 8 30) (car u) (car ep) (car ab) (mvc/FlashNone) nil)))
+                    (let ((s (mvc/make-sessiondata (sub p 8 30) uv epv abv (mvc/FlashNone) nil)))
                       (if (data-valid-p s now) s nil)))))))))))
 
   ;; Strict parser for the compact payload: exact layout, canonical 1..18 digit fields, nothing after the final dot.
@@ -150,16 +164,16 @@
     (let ((n (len p)))
       (if (or (fx< n 30) (not (fx= (byte p 0) 126)) (not (fx= (byte p 23) 46)))
         nil
-        (let ((u (parse-dec-until p 24 n 46 0 0)))
-          (if (null u)
+        (bind ((uv i64) (up i64)) (parse-dec-until p 24 n 46 0 0)
+          (if (fx< up 0)
             nil
-            (let ((ep (parse-dec-until p (fx+ (cdr u) 1) n 46 0 0)))
-              (if (null ep)
+            (bind ((epv i64) (epp i64)) (parse-dec-until p (fx+ up 1) n 46 0 0)
+              (if (fx< epp 0)
                 nil
-                (let ((ab (parse-dec-until p (fx+ (cdr ep) 1) n 46 0 0)))
-                  (if (or (null ab) (not (fx= (fx+ (cdr ab) 1) n)))
+                (bind ((abv i64) (abp i64)) (parse-dec-until p (fx+ epp 1) n 46 0 0)
+                  (if (or (fx< abp 0) (not (fx= (fx+ abp 1) n)))
                     nil
-                    (let ((s (mvc/make-sessiondata (sub p 1 23) (car u) (car ep) (car ab) (mvc/FlashNone) nil)))
+                    (let ((s (mvc/make-sessiondata (sub p 1 23) uv epv abv (mvc/FlashNone) nil)))
                       (if (data-valid-p s now) s nil)))))))))))
 
   ;; Decode the JSON payload: canonical fast path first, then the full strict JSON parser.
