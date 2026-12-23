@@ -14,11 +14,9 @@
   [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 - (void)stopAnimDisplayLink {
-  if (_animDisplayLink != nil) {
-    [_animDisplayLink invalidate];
-    _animDisplayLink = nil;
-    _animLastTs = 0.0;
-  }
+  [_animDisplayLink invalidate];
+  _animDisplayLink = nil;
+  _animLastTs = 0.0;
 }
 - (void)onAnimDisplayLink:(CADisplayLink *)link {
   /* Typed Alien-S: [1000, 33333] us, else 8333; a finite timestamp becomes _animLastTs. */
@@ -64,9 +62,8 @@
     }
     [CATransaction commit];
   }
-  if (am_anim_active_count(&_animEngine) == 0U) {
+  if (am_anim_active_count(&_animEngine) == 0U)
     [self stopAnimDisplayLink];
-  }
 }
 - (AmAnimHandle)startSpringForNodeId:(uint32_t)nodeId
                             propKind:(uint8_t)propKind
@@ -77,9 +74,8 @@
                            stiffness:(double)stiffness
                              damping:(double)damping {
   NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
-  if (valueFormat != AM_ANIM_FMT_Q4 && valueFormat != AM_ANIM_FMT_Q8) {
+  if (valueFormat != AM_ANIM_FMT_Q4 && valueFormat != AM_ANIM_FMT_Q8)
     return AM_ANIM_INVALID_HANDLE;
-  }
   if (_animEngine.next_gen == 0U) am_anim_init(&_animEngine);
   AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
   AmAnimHandle h = am_anim_spring_start(&_animEngine, nodeId, propKind, valueFormat, pos, vel, target, cfg);
@@ -115,9 +111,8 @@
   if (am_anim_cancel(&_animEngine, handle)) /* Typed Alien-S: slot < 64 -> {0xFFFF, 0}, hero bit cleared */
     (void)am_uikit_s_anim_slot((uint16_t *)(void *)_animSlotHandles, _animSt,
                                (const uint16_t *)(const void *)&handle, 3);
-  if (am_anim_active_count(&_animEngine) == 0U) {
+  if (am_anim_active_count(&_animEngine) == 0U)
     [self stopAnimDisplayLink];
-  }
 }
 - (uint32_t)activePhysicsAnimations {
   NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
