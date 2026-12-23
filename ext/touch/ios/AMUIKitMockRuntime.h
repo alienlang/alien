@@ -2,7 +2,7 @@
 #ifndef ALIEN_TOUCH_UIKIT_MOCK_RUNTIME_H
 #define ALIEN_TOUCH_UIKIT_MOCK_RUNTIME_H
 #include "am_ios_reconciler.h"
-#include "am_ios_index.h"
+#include "am_ios_leaf_s.h"
 #ifdef __cplusplus
 extern "C" {
 #endif

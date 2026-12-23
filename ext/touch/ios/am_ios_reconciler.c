@@ -2,7 +2,6 @@
  * Pure freestanding index, capacity, pending-scroll, tree-walk, node-lifecycle, pass-1,
  * lazy-list, and validation logic lives in `lib/touch/am_ios_leaf_s.aln` (Typed Alien-S). */
 #include "am_ios_reconciler.h"
-#include "am_ios_index.h"
 #include "am_ambp_stream.h"
 #include "am_ios_leaf_s.h"
 
@@ -324,8 +323,7 @@ static int tree_destroy(ShadowTree *t, uint32_t id) {
   n->children = NULL; n->owns_children = false; n->kind = IOS_NODE_EMPTY; return AM_OK;
 }
 
-static int64_t tree_walk(const ShadowTree *t, int64_t mode, int64_t a, int64_t b) {
-  int64_t meta[3] = {mode, a, b};
+static int64_t tree_walk(const ShadowTree *t, int64_t *meta) { /* meta = {AM_IOS_WALK_*, args ...} */
   return am_ios_s_tree_walk(CU32P(t->nodes), CU32P(t->ids.entries), t->base ? CU32P(t->base->nodes) : NULL,
                             t->base ? CU32P(t->base->ids.entries) : NULL, tree_caps(t), meta);
 }
@@ -365,8 +363,7 @@ static bool children_write(ShadowNode *n, uint32_t count) {
 
 static int insert_child(ShadowTree *t, uint32_t pid, uint32_t cid, uint32_t at) {
   int64_t m[6] = {AM_IOS_WALK_INS, pid, cid, at, t->root_id, is_present_root(t, cid)};
-  int64_t chk = am_ios_s_tree_walk(CU32P(t->nodes), CU32P(t->ids.entries), t->base ? CU32P(t->base->nodes) : NULL,
-                                   t->base ? CU32P(t->base->ids.entries) : NULL, tree_caps(t), m);
+  int64_t chk = tree_walk(t, m);
   ShadowNode *p, *c;
   if (chk < 0 || !stage_pair(t, pid, cid, &p, &c)) return t->oom ? AM_ERR_OOM : AM_ERR_INVALID;
   if (chk > 0) {
@@ -425,10 +422,11 @@ static int validate_identity(ShadowTree *t, IosIndex *m, const IosIndex *base, u
 }
 static int64_t projected_y(const ShadowNode *p, int32_t y) { return am_ios_s_node_op(NULL, CU32P(p), y, AM_IOS_NODE_PROJY); }
 static int validate_final(const AmIosHost *host, ShadowTree *t) {
-  if (tree_walk(t, AM_IOS_WALK_ROOT, t->root_id, 0) != 0 ||
+  if (tree_walk(t, (int64_t[3]){AM_IOS_WALK_ROOT, t->root_id}) != 0 ||
       am_ios_s_check_present(CU32P(t->present), t->present_count, t->root_id, AM_IOS_PRES_DUPS) != 0) return AM_ERR_INVALID;
   for (uint32_t i = 0; i < t->present_count; ++i)
-    if (!t->present[i].root_id || tree_walk(t, AM_IOS_WALK_ROOT, t->present[i].root_id, 0) != 0) return AM_ERR_INVALID;
+    if (!t->present[i].root_id || tree_walk(t, (int64_t[3]){AM_IOS_WALK_ROOT, t->present[i].root_id}) != 0)
+      return AM_ERR_INVALID;
   int64_t s_phys = am_lazy_phys_surface_q4(host->display_scale_q4);
   for (uint32_t i = 0; i < t->count; ++i) {
     ShadowNode *n = &t->nodes[i]; int rc = AM_OK;
@@ -663,7 +661,7 @@ int am_ios_host_load_bytecode(AmIosHost *h, const uint8_t *b, size_t n) { int rc
 int am_ios_host_register_aot(AmIosHost *h, const AmAotVTable *v) { int rc = host_ready_guard(h, v != NULL); return rc != AM_OK ? rc : am_app_register_aot(h->app, v); }
 
 static bool stage_reserve_publish(ShadowTree *live, const ShadowTree *stage) {
-  int64_t cnt = tree_walk(stage, AM_IOS_WALK_PUBCNT, live->count, stage->count);
+  int64_t cnt = tree_walk(stage, (int64_t[3]){AM_IOS_WALK_PUBCNT, live->count, stage->count});
   return cnt >= 0 && tree_reserve(live, (uint64_t)cnt) &&
          index_reserve(&live->fields, (uint64_t)live->fields.count + stage->fields.count) &&
          index_reserve(&live->lists, (uint64_t)live->lists.count + stage->lists.count);
