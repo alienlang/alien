@@ -13,6 +13,7 @@
 ;;;     and 0 rt_fs_i64_to_val calls inside loops; rt_ffi_read_ptr is hoisted to entrypoints).
 
 (import mock_libcuda_drv_fs :as drv)
+(import mock_libcuda_tbe_sr :as tbesr)
 
 ;; === Zero-boxing parameter & 64-bit word accessors ===
 ;; Reads raw c-ptr parameter idx from params[idx].
@@ -1080,25 +1081,10 @@
     (let* ((g0 (f32-ld grads (fx+ gb d)))
            (ge (if (f64= wd 0.0) g0 (f32+ g0 (f32* wd (pr-load-w w wdt (fx+ wb d)))))))
       (tbe-ada-tail w grads wdt wb gb wd (fx+ d 1) d-dim (f32+ sum (f32* ge ge))))))
-;; Weight update loop for pr_tbe_adagrad (stores f32, bf16, or f16 according to wdt).
-(def- tbe-ada-upd-loop ((w int) (grads int) (wdt i64) (wb i64) (gb i64) (d-dim i64)
-                        (lr f64) (wd f64) (denom f64) (step f64) (slow bool) (j i64)) -> i64 !ffi
-  (if (fx>= j d-dim)
-    0
-    (let* ((wi (fx+ wb j))
-           (wv (pr-load-w w wdt wi))
-           (gj (f32-ld grads (fx+ gb j)))
-           (ge (if (f64= wd 0.0) gj (f32+ gj (f32* wd wv))))
-           (nw (if slow (f32- wv (f32* lr (f32-div ge denom))) (f32- wv (f32* ge step)))))
-      (cond
-        ((fx= wdt 0) (f32-st! w wi nw))
-        ((fx= wdt 1) (ffi-write-u16 w (fxshl wi 1) (f32->bf16 nw)))
-        (t (ffi-write-u16 w (fxshl wi 1) (f32->f16 nw))))
-      (tbe-ada-upd-loop w grads wdt wb gb d-dim lr wd denom step slow (fx+ j 1)))))
-;; Active row loop for alien_pr_tbe_adagrad (full 64-bit row check, preserves acc sNaN on zero sum).
+;; Active row loop for alien_pr_tbe_adagrad[_sr] (full 64-bit row check, preserves acc sNaN on zero sum).
 (def- tbe-ada-s-loop ((w int) (acc int) (rows int) (grads int) (sc int)
                       (d-dim i64) (r-lo i64) (r-hi i64) (lr f64) (eps f64) (wd f64) (inv-d f64)
-                      (wdt i64) (s i64) (active i64)) -> i64 !ffi
+                      (wdt i64) (sr-on bool) (sr-k0 i64) (sr-k1 i64) (s i64) (active i64)) -> i64 !ffi
   (if (fx>= s active)
     0
     (let ((row-lo (ffi-read-u32 rows (fxshl s 3)))
@@ -1123,16 +1109,17 @@
                    (step (f32-div lr denom))
                    (slow (or (not (fx< (fxand (f64->f32-bits step) 2147483647) 2139095040))
                              (and (f64= step 0.0) (not (f64= lr 0.0))))))
-              (tbe-ada-upd-loop w grads wdt wb gb d-dim lr wd denom step slow 0))
+              (tbesr/tbe-ada-upd-loop w grads wdt wb gb d-dim lr wd denom step slow sr-on row-lo row-hi sr-k0 sr-k1 0))
             0)
           (f32-zero-range! grads gb 0 d-dim)))
-      (tbe-ada-s-loop w acc rows grads sc d-dim r-lo r-hi lr eps wd inv-d wdt (fx+ s 1) active))))
-;; Executes alien_pr_tbe_adagrad (kernel 16).
-(def- exec-pr-tbe-adagrad ((p int) (sc int)) -> i64 !ffi
+      (tbe-ada-s-loop w acc rows grads sc d-dim r-lo r-hi lr eps wd inv-d wdt sr-on sr-k0 sr-k1 (fx+ s 1) active))))
+;; Executes alien_pr_tbe_adagrad (kernel 16) and alien_pr_tbe_adagrad_sr (kernel 37).
+(def- exec-pr-tbe-adagrad ((p int) (sc int) (sr-on bool)) -> i64 !ffi
   (let ((w (p-ptr p 0)) (acc (p-ptr p 1)) (rows (p-ptr p 2)) (grads (p-ptr p 3)) (cnt (p-ptr p 4))
         (d-dim (p-s64 p 5)) (rc-lo (ffi-read-u32 p 48)) (rc-hi (ffi-read-i32 p 52))
         (r-lo (ffi-read-u32 p 56)) (r-hi (ffi-read-i32 p 60))
-        (lr (p-f32 p 8)) (eps (p-f32 p 9)) (wd (p-f32 p 10)) (inv-d (p-f32 p 11)) (wdt (p-s32 p 12)))
+        (lr (p-f32 p 8)) (eps (p-f32 p 9)) (wd (p-f32 p 10)) (inv-d (p-f32 p 11)) (wdt (p-s32 p 12))
+        (sr-k0 (if sr-on (p-u32 p 13) 0)) (sr-k1 (if sr-on (p-u32 p 14) 0)))
     (if (or (u64= w 0) (u64= acc 0) (u64= rows 0) (u64= grads 0) (u64= cnt 0) (fx<= d-dim 0))
       0
       (let* ((clo (ffi-read-u32 cnt 0)) (chi (ffi-read-i32 cnt 4))
@@ -1140,7 +1127,7 @@
              (alo (if use-c clo rc-lo)) (ahi (if use-c chi rc-hi)))
         (if (or (fx< ahi 0) (fx>= ahi 134217728))
           0
-          (tbe-ada-s-loop w acc rows grads sc d-dim r-lo r-hi lr eps wd inv-d wdt
+          (tbe-ada-s-loop w acc rows grads sc d-dim r-lo r-hi lr eps wd inv-d wdt sr-on sr-k0 sr-k1
                           0 (fxor (fxshl ahi 32) alo)))))))
 ;; Loads element k of interaction vector r in [dense[b], sparse[b, 0..T-1]].
 (def- ivec-ld ((dense int) (sparse int) (b i64) (r i64) (t-dim i64) (d-dim i64) (k i64)) -> f64 !ffi
@@ -1750,7 +1737,7 @@
         ((fx= kid 13) (exec-pr-tbe-insert params scratch))
         ((fx= kid 14) (exec-pr-tbe-assign params))
         ((fx= kid 15) (exec-pr-tbe-accum params scratch))
-        ((fx= kid 16) (exec-pr-tbe-adagrad params scratch))
+        ((fx= kid 16) (exec-pr-tbe-adagrad params scratch nil))
         ((fx= kid 17) (exec-pr-interact-fwd params))
         ((fx= kid 18) (exec-pr-interact-bwd params))
         ((fx= kid 19) (exec-pr-gemm-epi params))
@@ -1761,6 +1748,7 @@
         ((fx= kid 25) (exec-topk params gx scratch))
         ((and (fx>= kid 26) (fx<= kid 30)) (exec-vec-bin params (fx- kid 26)))
         ((and (fx>= kid 31) (fx<= kid 36)) (exec-cr9-cast params (fx- kid 31)))
+        ((fx= kid 37) (exec-pr-tbe-adagrad params scratch t))
         (t 0)))))
 ;; C-ABI export: mock_cu_fs_dispatch_kernel.
 (export-c "mock_cu_fs_dispatch_kernel" mock-cu-fs-dispatch-kernel

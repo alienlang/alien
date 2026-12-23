@@ -467,8 +467,9 @@
             (cg/c-cast 'u16 'u32
               (cg/c-binop 'u32 'bit-or vs (cg/c-binop 'u32 'bit-or (cg/c-var 'u32 "e16") (cg/c-var 'u32 "m16")))))))))
 
-  ;; Emits exact unbiased IEEE-754 f32->f16 stochastic rounding (normals + subnormals) into u16 "sr_h".
-  ;; Matches ext/ml/rt_tbe_ops.h rt_f32_to_f16_sr bit-for-bit.
+  ;; Emits IEEE-754 f32->f16 stochastic rounding (normals + subnormals) into u16 "sr_h".
+  ;; Uses hardware cvt on NaN and a mid-bin subnormal rule (differs from TBE CPU SR rt_f32_to_f16_sr
+  ;; on deep subnormals: e.g. f32 = 2^-49, rnd = 0 returns 0x0000 here vs 0x0001 in TBE CPU SR).
   (def- stmt-f32-to-f16-sr ((val-e any) (rnd-e any)) -> (list any)
     (let ((vu (cg/c-var 'u32 "sr_u"))
           (vs (cg/c-var 'u32 "sr_s"))
