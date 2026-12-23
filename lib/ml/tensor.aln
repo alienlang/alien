@@ -1195,10 +1195,17 @@
   (def- pack-matmul-list ((pv any) (i i64) (acc (list f64))) -> f64-vec
     (if (fx< i 0) (f64-vec-from-list acc) (pack-matmul-list pv (fx- i 1) (cons (pvec-ref pv i) acc))))
 
-  ;; Packs a contiguous pvec of boxed floats into a flat f64-vec once per operand (supports full 33M f64-vec capacity).
+  ;; Copies a flat f32-vec operand into a pre-allocated affine !f64-vec for bit-exact f64 matmul accumulation.
+  (def- pack-matmul-f32 ((v f32-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (pack-matmul-f32 v (fx+ i 1) n (f64-vec-set dst i (f32-vec-ref v i)))))
+
+  ;; Packs a contiguous pure tensor buffer (f64-vec, f32-vec, or pvec) into a flat f64-vec once per operand.
   (def- pack-matmul-input ((pv any)) -> f64-vec
-    (let ((n (pvec-len pv)))
-      (if (fx> n 262144) (pack-matmul-fill pv 0 n (f64-vec-make n 0.0)) (pack-matmul-list pv (fx- n 1) nil))))
+    (cond
+      ((f64-vecp pv) pv)
+      ((f32-vecp pv) (let ((n (f32-vec-len pv))) (pack-matmul-f32 pv 0 n (f64-vec-make n 0.0))))
+      (t (let ((n (pvec-len pv)))
+           (if (fx> n 262144) (pack-matmul-fill pv 0 n (f64-vec-make n 0.0)) (pack-matmul-list pv (fx- n 1) nil))))))
 
   ;; @opt-hot
   ;; Accumulates a unit-stride dot product left to right (used for N == 1, bit-exact IEEE-754 order).
