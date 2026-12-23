@@ -445,8 +445,7 @@
            (op (str (xa-air-inst-op ins)))
            (attrs (xa-air-inst-attrs ins))
            (fp-ok (and allow-fp-simd (not isr-p)))
-           (fp-ty-ok (and fp-ok (not (equal isa "wasm32"))))
-           (_ty (xa-fs-check-air-tys (xa-air-inst-dsts ins) fn-nm op fp-ty-ok))
+           (_ty (xa-fs-check-air-tys (xa-air-inst-dsts ins) fn-nm op fp-ok))
            (_sp (if (xa-air-v-has-attr-p attrs "safepoint")
                   (error (cat "freestanding AIR-L audit: safepoint instruction forbidden in " fn-nm)) t)))
       (cond
@@ -463,13 +462,9 @@
              (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
              (error (cat "freestanding AIR-L audit: non-rodata l.sym.addr forbidden: " (cat lbl (cat " in " fn-nm)))))))
         ((xa-fs-air-op-fp-p op)
-         (cond
-           ((and (equal isa "wasm32") (not (equal op "l.popcnt")))
-            (error (cat "freestanding AIR-L audit: " (cat op (cat " is unsupported on wasm32-none in " fn-nm)))))
-           (fp-ok
-            (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv))
-           (t
-            (error (cat "freestanding AIR-L audit: " (cat op (cat " forbidden without --allow-fp-simd (or in isr) in " fn-nm)))))))
+         (if fp-ok
+           (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
+           (error (cat "freestanding AIR-L audit: " (cat op (cat " forbidden without --allow-fp-simd (or in isr) in " fn-nm))))))
         ((equal op "call.rt")
          (let ((callee (xa-air-v-callee-name (xa-air-inst-args ins))))
            (if (and (stringp callee) (has leaf-set callee))
@@ -485,8 +480,7 @@
   (if (fx>= i n)
     has-priv
     (let* ((blk (xa-air-v-blk-at blks i))
-           (_bp (xa-fs-check-air-tys (xa-air-blk-params blk) fn-nm "block-param"
-                  (and allow-fp-simd (not isr-p) (not (equal isa "wasm32")))))
+           (_bp (xa-fs-check-air-tys (xa-air-blk-params blk) fn-nm "block-param" (and allow-fp-simd (not isr-p))))
            (insts (xa-air-blk-insts blk))
            (hp1 (xa-fs-audit-blk-insts insts 0 (xa-air-v-ninsts insts) fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv))
            (tm (xa-air-blk-term blk))
@@ -510,7 +504,7 @@
                         (fx= (xa-air-fn-caps fn) 0))
                  t
                  (error (cat "freestanding AIR-L audit: function must be noguard, no-tc, caps=0: " fn-nm))))
-           (fp-ok (and allow-fp-simd (not isr-p) (not (equal isa "wasm32"))))
+           (fp-ok (and allow-fp-simd (not isr-p)))
            (_pt (xa-fs-check-air-tys (xa-air-fn-params fn) fn-nm "param" fp-ok))
            (_rt (xa-fs-check-air-tys (xa-air-fn-rets fn) fn-nm "ret" fp-ok))
            (_al (if (<= (car (xa-air-ra-scan-allocas fn)) 65536) t
@@ -2601,7 +2595,7 @@
          (priv-m (xa-fs-audit-lmod lmod isa (xa-air-sroa-defs-dsts leaves (map)) (nth 3 ro-pack) allow-priv allow-fp allow-crc32))
          (outs (if is-wasm
                  (xa-fs-build-wasm-outputs cfg structs leaves
-                   (xa-fs-wasm-compile-mod lmod leaves ro-raw trap-mode trap-sym (vec-ref cfg 24)))
+                   (xa-fs-wasm-compile-mod lmod leaves ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp))
                  (let ((be (xa-fs-compile-backend lmod leaves priv-m cfg ro-pack)))
                    (xa-fs-build-outputs cfg structs leaves (xa-air-mod-funcs lmod) (nth 0 be) (nth 1 be) (nth 2 be) (nth 3 be) ro-pack))))
          (staged (xa-fs-stage-files outs (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 16) 0 nil))
