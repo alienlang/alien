@@ -8,10 +8,10 @@
 ;;; within a per-input bound, and keep the peak RSS bounded.
 ;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro,try --lib-dir lib --file tests/stdlib/data/tsdb_hostile_test.aln
 ;;;        --run main [iterations [seed [bound-ms [max-rss-mib]]]]   (default 150,000 mutants, 50 ms, 768 MiB)
-(import tsdb :as db)
-(import tsdb_gorilla :as g)
-(import tsdb_bits :as tb)
-(import tsdb_index :as ix)
+(import store.tsdb :as db)
+(import store.tsdb_gorilla :as g)
+(import store.tsdb_bits :as tb)
+(import store.tsdb_index :as ix)
 (import archive_crc :as crc)
 (import result :as r)
 (import data_test_helpers :as th)
