@@ -39,9 +39,30 @@
 
 ;; Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
 ;; entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
+;; Dispatched by first byte + length + second byte so non-matching calls reject in O(1) with zero string scanning.
 (def xa-word-builtin-info (name)
-  (if (not (xa-word-c0-p name)) nil
-    (xa-word-bi-find name " bytes-u16-at:2 bytes-u56-at:2 bytes-u16be-at:2 bytes-u32be-at:2 fxmulhi:2 strbuf-push-u16!:2 strbuf-push-u32!:2 strbuf-push-u56!:2 strbuf-push-u64!:2 bytes-f64-at:2 bytes-f32-at:2 bytes-f64be-at:2 f64-vec-make:2 vec-make:2 bytes-ascii-upcase:1 bytes-ascii-downcase:1 bytes-xxh32:4 bytes-xxh64:4 bytes-xxh64-low:4 strbuf-push-f64!:2 strbuf-push-f32!:2 bytes-aes128-ecb-block:2 bytes-aes256-ecb-block:2 bytes-aes128-ecb-decrypt-block:2 bytes-aes256-ecb-decrypt-block:2 bytes-aes128-cbc-mac:3 bytes-aes128-ctr32be:3 bytes-aes256-cbc-encrypt:3 bytes-aes256-cbc-decrypt:3 bytes-aes128-ccm-star-seal:5 bytes-aes128-ccm-star-open:5 bytes-chacha20-block:3 bytes-chacha20-xor:4 bytes-aes128-gcm-seal:4 bytes-aes128-gcm-open:4 bytes-aes256-gcm-seal:4 bytes-aes256-gcm-open:4 bytes-aes128-gcm-seal-iv:4 bytes-aes128-gcm-open-iv:4 bytes-aes256-gcm-seal-iv:4 bytes-aes256-gcm-open-iv:4 bytes-chacha20-poly1305-seal:4 bytes-chacha20-poly1305-open:4 bytes-aes256-gcm-siv-seal:4 bytes-aes256-gcm-siv-open:4 secret-slot-from-bytes:1 secret-slot-from-ffi:2 secret-slot-random:1 secret-slot-len:1 secret-slot-live-p:1 secret-slot-slice:3 secret-slot-concat:2 secret-slot-wipe!:1 secret-slot-aead-seal:5 secret-slot-aead-open:5 secret-slot-aead-seal-into:7 secret-slot-aead-open-into:7 secret-slot-tls13-seal:5 secret-slot-tls13-open:4 secret-slot-quic-1rtt-seal-into:8 secret-slot-quic-1rtt-open-into:7 secret-slot-hmac-into:3 secret-slot-hkdf-expand:4 secret-slot-hkdf-iv12:3 secret-slot-aes128-ecb:2 secret-slot-aes256-ecb:2 secret-slot-aes128-ecb-into:4 secret-slot-aes256-ecb-into:4 secret-slot-aes128-ecb-u64:3 secret-slot-aes128-hp-mask5:3 secret-slot-ct-eq:2 bytes-keccak-f1600:1 bytes-sha512:1 bytes-sha384:1 bytes-sha1:1 bytes-hmac-sha1:2 bytes-hmac-sha256-init:1 bytes-hmac-sha256-mac:2 bytes-hmac-sha384-init:1 bytes-hmac-sha384-mac:2 bytes-hkdf-sha256-expand:3 bytes-hkdf-sha256-expand-label:4 bytes-sha256-midstate:1 bytes-sha256-compress:2 bytes-sha256-from-midstate:5 bytes-sha256-slice:4 bytes-blake2b:3 bytes-blake2b-param:5 bytes-modexp-ct:3 bytes-modexp-ct-x2:6 bytes-keccak-absorb:3 bytes-keccak-sponge:4 bytes-keccak-f1600-4x:1 bytes-keccak-xof4x:4 f64->bits:1:f64_to_bits bits->f64:1:bits_to_f64 f64->f32-bits:1:f64_to_f32_bits f32-bits->f64:1:f32_bits_to_f64 f16-bits->f32:1:f16_bits_to_f32 f32->f16-bits:1:f32_to_f16_bits i64-popcnt:1 i64-ctz:1 i64-clz:1 crc32-ieee-str:4 crc32-ieee-u8-vec:4 adler32-update:4 adler32-combine:3 u8-vec-swizzle16:6 u64:1 u64->i64:1:u64_to_i64 u64-not:1 u64-bswap:1 u64+:2:u64_add u64-:2:u64_sub u64*:2:u64_mul u64-mulhi:2 u64-div:2 u64-rem:2 u64-add-carry:2 u64-sub-borrow:2 u64-and:2 u64-or:2 u64-xor:2 u64-shl:2 u64-shr:2 u64-sar:2 u64-rotl:2 u64-rotr:2 u64=:2:u64_eq u64<:2:u64_lt u64<=:2:u64_le u64>:2:u64_gt u64>=:2:u64_ge ")))
+  (if (not (stringp name)) nil
+    (let ((n (len name)))
+      (if (fx< n 3) nil
+        (let ((c1 (at name 1)))
+          (case (at name 0)
+            (97 (if (and (fx>= n 14) (fx= c1 100)) (xa-word-bi-find name " adler32-update:4 adler32-combine:3 ") nil))
+            (98 (if (and (fx>= n 9) (or (fx= c1 121) (fx= c1 105)))
+                  (xa-word-bi-find name " bytes-u16-at:2 bytes-u56-at:2 bytes-u16be-at:2 bytes-u32be-at:2 bytes-f64-at:2 bytes-f32-at:2 bytes-f64be-at:2 bytes-ascii-upcase:1 bytes-ascii-downcase:1 bytes-xxh32:4 bytes-xxh64:4 bytes-xxh64-low:4 bytes-aes128-ecb-block:2 bytes-aes256-ecb-block:2 bytes-aes128-ecb-decrypt-block:2 bytes-aes256-ecb-decrypt-block:2 bytes-aes128-cbc-mac:3 bytes-aes128-ctr32be:3 bytes-aes256-cbc-encrypt:3 bytes-aes256-cbc-decrypt:3 bytes-aes128-ccm-star-seal:5 bytes-aes128-ccm-star-open:5 bytes-chacha20-block:3 bytes-chacha20-xor:4 bytes-aes128-gcm-seal:4 bytes-aes128-gcm-open:4 bytes-aes256-gcm-seal:4 bytes-aes256-gcm-open:4 bytes-aes128-gcm-seal-iv:4 bytes-aes128-gcm-open-iv:4 bytes-aes256-gcm-seal-iv:4 bytes-aes256-gcm-open-iv:4 bytes-chacha20-poly1305-seal:4 bytes-chacha20-poly1305-open:4 bytes-aes256-gcm-siv-seal:4 bytes-aes256-gcm-siv-open:4 bytes-keccak-f1600:1 bytes-sha512:1 bytes-sha384:1 bytes-sha1:1 bytes-hmac-sha1:2 bytes-hmac-sha256-init:1 bytes-hmac-sha256-mac:2 bytes-hmac-sha384-init:1 bytes-hmac-sha384-mac:2 bytes-hkdf-sha256-expand:3 bytes-hkdf-sha256-expand-label:4 bytes-sha256-midstate:1 bytes-sha256-compress:2 bytes-sha256-from-midstate:5 bytes-sha256-slice:4 bytes-blake2b:3 bytes-blake2b-param:5 bytes-modexp-ct:3 bytes-modexp-ct-x2:6 bytes-keccak-absorb:3 bytes-keccak-sponge:4 bytes-keccak-f1600-4x:1 bytes-keccak-xof4x:4 bits->f64:1:bits_to_f64 ")
+                  nil))
+            (99 (if (and (fx>= n 14) (fx= c1 114)) (xa-word-bi-find name " crc32-ieee-str:4 crc32-ieee-u8-vec:4 ") nil))
+            (102 (if (and (fx>= n 7) (case c1 ((49 51 54 120) t) (else nil)))
+                   (xa-word-bi-find name " fxmulhi:2 f64-vec-make:2 f64->bits:1:f64_to_bits f64->f32-bits:1:f64_to_f32_bits f32-bits->f64:1:f32_bits_to_f64 f16-bits->f32:1:f16_bits_to_f32 f32->f16-bits:1:f32_to_f16_bits ")
+                   nil))
+            (105 (if (and (fx>= n 7) (fx= c1 54)) (xa-word-bi-find name " i64-popcnt:1 i64-ctz:1 i64-clz:1 ") nil))
+            (115 (if (and (fx>= n 15) (or (fx= c1 101) (fx= c1 116)))
+                   (xa-word-bi-find name " strbuf-push-u16!:2 strbuf-push-u32!:2 strbuf-push-u56!:2 strbuf-push-u64!:2 strbuf-push-f64!:2 strbuf-push-f32!:2 secret-slot-from-bytes:1 secret-slot-from-ffi:2 secret-slot-random:1 secret-slot-len:1 secret-slot-live-p:1 secret-slot-slice:3 secret-slot-concat:2 secret-slot-wipe!:1 secret-slot-aead-seal:5 secret-slot-aead-open:5 secret-slot-aead-seal-into:7 secret-slot-aead-open-into:7 secret-slot-tls13-seal:5 secret-slot-tls13-open:4 secret-slot-quic-1rtt-seal-into:8 secret-slot-quic-1rtt-open-into:7 secret-slot-hmac-into:3 secret-slot-hkdf-expand:4 secret-slot-hkdf-iv12:3 secret-slot-aes128-ecb:2 secret-slot-aes256-ecb:2 secret-slot-aes128-ecb-into:4 secret-slot-aes256-ecb-into:4 secret-slot-aes128-ecb-u64:3 secret-slot-aes128-hp-mask5:3 secret-slot-ct-eq:2 ")
+                   nil))
+            (117 (if (or (fx= c1 54) (fx= c1 56))
+                   (xa-word-bi-find name " u8-vec-swizzle16:6 u64:1 u64->i64:1:u64_to_i64 u64-not:1 u64-bswap:1 u64+:2:u64_add u64-:2:u64_sub u64*:2:u64_mul u64-mulhi:2 u64-div:2 u64-rem:2 u64-add-carry:2 u64-sub-borrow:2 u64-and:2 u64-or:2 u64-xor:2 u64-shl:2 u64-shr:2 u64-sar:2 u64-rotl:2 u64-rotr:2 u64=:2:u64_eq u64<:2:u64_lt u64<=:2:u64_le u64>:2:u64_gt u64>=:2:u64_ge ")
+                   nil))
+            (118 (if (equal name "vec-make") '(2 "rt_b_vec_make" "rt_clo_vec_make") nil))
+            (else nil)))))))
 
 ;; The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
 (def xa-word-push-p (hn)
@@ -122,20 +143,39 @@
 (def- xa-word-ret-decode ((tc i64))
   (case tc (97 "f64-vec") (98 "vec") (99 "str") (100 1) (101 "u8-vec") (102 "opt:u8-vec") (103 "i32-vec") (104 "i64-vec") (105 "int") (106 "f64") (107 "bool") (else 0)))
 
+;; Lookup `hn` in partitioned return-type string table `tbl` matching `argc`, or 0 if absent.
+(def- xa-word-ret-find (hn argc tbl)
+  (let ((p (xa-kv-pos hn tbl)))
+    (if (and (fx>= p 0) (xa-word-ret-arity-ok (char-code-at tbl p) argc)) (xa-word-ret-decode (char-code-at tbl (fx+ p 1))) 0)))
+
 ;; Static return type of a wave-2/3 word, crypto, or media builtin `(hn argc)`, or 0 if absent.
 (def xa-word-ret-type (hn argc)
-  (if (not (xa-word-c0-p hn)) 0
-    (let* ((tbl " f64-vec-make:2a vec-make:2b bytes-aes128-ecb-block:2c bytes-aes256-ecb-block:2c bytes-aes128-ecb-decrypt-block:2c bytes-aes256-ecb-decrypt-block:2c bytes-aes128-cbc-mac:3c bytes-aes128-ctr32be:3c bytes-aes256-cbc-encrypt:3c bytes-aes256-cbc-decrypt:3c bytes-aes128-ccm-star-seal:5c bytes-chacha20-block:3c bytes-chacha20-xor:4c bytes-aes128-gcm-seal:4c bytes-aes256-gcm-seal:4c bytes-aes128-gcm-seal-iv:4c bytes-aes256-gcm-seal-iv:4c bytes-chacha20-poly1305-seal:4c bytes-aes256-gcm-siv-seal:4c secret-slot-from-bytes:1d secret-slot-random:1d secret-slot-len:1d secret-slot-concat:2d secret-slot-from-ffi:2d secret-slot-slice:3d secret-slot-aead-seal:5c secret-slot-tls13-seal:5c secret-slot-aead-seal-into:7e secret-slot-aead-open-into:7f secret-slot-quic-1rtt-seal-into:8e secret-slot-quic-1rtt-open-into:7f i32-vec-argon2-fill-block:7g i32-vec-vp8l-xform:6g i32-vec-jpeg-idct8x8:5g i32-vec-simd-batch:5g i32-vec-cms3-add:5g i32-vec-cms3-sum:4d i64-vec-jpeg-fdct8x8:7h secret-slot-hmac-into:3d secret-slot-hkdf-expand:4d secret-slot-hkdf-iv12:3c secret-slot-aes128-ecb:2c secret-slot-aes256-ecb:2c secret-slot-aes128-ecb-into:4e secret-slot-aes256-ecb-into:4e secret-slot-aes128-ecb-u64:3i secret-slot-aes128-hp-mask5:3d f64->bits:1i bits->f64:1j f64->f32-bits:1d f32-bits->f64:1j f16-bits->f32:1j f32->f16-bits:1d f64-fma:3j f32-fma:3j i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h crc32-ieee-str:4d crc32-ieee-u8-vec:4d adler32-update:4d adler32-combine:3d u8-vec-swizzle16:6e u8-vec-u64-at:2i slice-u64-at:2i u64:1i u64->i64:1i u64-not:1i u64-bswap:1i u64+:2i u64-:2i u64*:2i u64-mulhi:2i u64-div:2i u64-rem:2i u64-and:2i u64-or:2i u64-xor:2i u64-shl:2i u64-shr:2i u64-sar:2i u64-rotl:2i u64-rotr:2i u64-add-carry:2d u64-sub-borrow:2d u64=:2k u64<:2k u64<=:2k u64>:2k u64>=:2k ")
-           (p (xa-kv-pos hn tbl)))
-      (cond
-        ((and (fx>= p 0) (xa-word-ret-arity-ok (char-code-at tbl p) argc)) (xa-word-ret-decode (char-code-at tbl (fx+ p 1))))
-        ((not (fx= (at hn 0) 98)) 0)
-        ((and (equal argc 2) (xa-word-f64load-p hn)) "f64")
-        ((and (equal argc 1) (xa-word-case-p hn)) "str")
-        ((and (equal argc 4) (xa-word-xxh-p hn)) (if (equal hn "bytes-xxh64") "int" 1))
-        ((or (xa-word-keccak-p hn argc) (and (equal argc 1) (xa-word-sha512-p hn)) (xa-word-blake2b-p hn argc)
-             (xa-word-sha1-p hn argc) (xa-word-hmac-keyed-p hn argc) (xa-word-modexp-p hn argc)) "str")
-        (t 0)))))
+  (if (not (stringp hn)) 0
+    (let ((n (len hn)))
+      (if (fx< n 3) 0
+        (let ((c1 (at hn 1)))
+          (case (at hn 0)
+            (97 (if (and (fx>= n 14) (fx= c1 100)) (xa-word-ret-find hn argc " adler32-update:4d adler32-combine:3d ") 0))
+            (98 (if (or (fx< n 9) (and (not (fx= c1 121)) (not (fx= c1 105)))) 0
+                  (let ((r (xa-word-ret-find hn argc " bytes-aes128-ecb-block:2c bytes-aes256-ecb-block:2c bytes-aes128-ecb-decrypt-block:2c bytes-aes256-ecb-decrypt-block:2c bytes-aes128-cbc-mac:3c bytes-aes128-ctr32be:3c bytes-aes256-cbc-encrypt:3c bytes-aes256-cbc-decrypt:3c bytes-aes128-ccm-star-seal:5c bytes-chacha20-block:3c bytes-chacha20-xor:4c bytes-aes128-gcm-seal:4c bytes-aes256-gcm-seal:4c bytes-aes128-gcm-seal-iv:4c bytes-aes256-gcm-seal-iv:4c bytes-chacha20-poly1305-seal:4c bytes-aes256-gcm-siv-seal:4c bits->f64:1j ")))
+                    (cond ((not (equal r 0)) r)
+                          ((and (equal argc 2) (xa-word-f64load-p hn)) "f64")
+                          ((and (equal argc 1) (xa-word-case-p hn)) "str")
+                          ((and (equal argc 4) (xa-word-xxh-p hn)) (if (equal hn "bytes-xxh64") "int" 1))
+                          ((or (xa-word-keccak-p hn argc) (and (equal argc 1) (xa-word-sha512-p hn)) (xa-word-blake2b-p hn argc)
+                               (xa-word-sha1-p hn argc) (xa-word-hmac-keyed-p hn argc) (xa-word-modexp-p hn argc)) "str")
+                          (t 0)))))
+            (99 (if (and (fx>= n 14) (fx= c1 114)) (xa-word-ret-find hn argc " crc32-ieee-str:4d crc32-ieee-u8-vec:4d ") 0))
+            (102 (if (and (fx>= n 7) (case c1 ((49 51 54) t) (else nil)))
+                   (xa-word-ret-find hn argc " f64-vec-make:2a f64->bits:1i f64->f32-bits:1d f32-bits->f64:1j f16-bits->f32:1j f32->f16-bits:1d f64-fma:3j f32-fma:3j ") 0))
+            (105 (if (and (fx>= n 11) (or (fx= c1 51) (fx= c1 54)))
+                   (xa-word-ret-find hn argc " i32-vec-argon2-fill-block:7g i32-vec-vp8l-xform:6g i32-vec-jpeg-idct8x8:5g i32-vec-simd-batch:5g i32-vec-cms3-add:5g i32-vec-cms3-sum:4d i64-vec-jpeg-fdct8x8:7h i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h ") 0))
+            (115 (if (and (fx>= n 12) (or (fx= c1 101) (fx= c1 108)))
+                   (xa-word-ret-find hn argc " secret-slot-from-bytes:1d secret-slot-random:1d secret-slot-len:1d secret-slot-concat:2d secret-slot-from-ffi:2d secret-slot-slice:3d secret-slot-aead-seal:5c secret-slot-tls13-seal:5c secret-slot-aead-seal-into:7e secret-slot-aead-open-into:7f secret-slot-quic-1rtt-seal-into:8e secret-slot-quic-1rtt-open-into:7f secret-slot-hmac-into:3d secret-slot-hkdf-expand:4d secret-slot-hkdf-iv12:3c secret-slot-aes128-ecb:2c secret-slot-aes256-ecb:2c secret-slot-aes128-ecb-into:4e secret-slot-aes256-ecb-into:4e secret-slot-aes128-ecb-u64:3i secret-slot-aes128-hp-mask5:3d slice-u64-at:2i ") 0))
+            (117 (if (or (fx= c1 54) (fx= c1 56))
+                   (xa-word-ret-find hn argc " u8-vec-swizzle16:6e u8-vec-u64-at:2i u64:1i u64->i64:1i u64-not:1i u64-bswap:1i u64+:2i u64-:2i u64*:2i u64-mulhi:2i u64-div:2i u64-rem:2i u64-and:2i u64-or:2i u64-xor:2i u64-shl:2i u64-shr:2i u64-sar:2i u64-rotl:2i u64-rotr:2i u64-add-carry:2d u64-sub-borrow:2d u64=:2k u64<:2k u64<=:2k u64>:2k u64>=:2k ") 0))
+            (118 (if (and (equal argc 2) (equal hn "vec-make")) "vec" 0))
+            (else 0)))))))
 
 ;; Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
 ;; offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
@@ -2392,10 +2432,10 @@
              (st0k (if (fx= (map-len fixp) 0) st (xa-air-h2l-st-set-kinds st kmap1 (xa-air-h2l-st-dkmap st))))
              (st1 (xa-air-h2l-st-set-elideu64 st0k elide)))
         (if (and (fx= (map-len kset) 0) (fx= (map-len econv) 0) (not ret-p))
-          (cons nil st1)
+          (cons nil (xa-air-h2l-st-set-u64map st1 (xa-sb-put "$b" 0 (xa-air-h2l-st-u64map st1))))
           (let* ((nr (xa-word-u64-param-names blocks 1 nb kset econv st1))
                  (uconv (car nr))
-                 (st2 (xa-air-h2l-st-set-u64map (cdr nr) uconv)))
+                 (st2 (xa-air-h2l-st-set-u64map (cdr nr) (xa-sb-put "$b" 0 uconv))))
             (cons (list uconv bpm umat ret-p (fx> (map-len kset) 0)) st2)))))))
 
 ;; ---- Block-parameter rewriting, exit materialization and edge closing for `up` ----
@@ -2416,7 +2456,8 @@
          (st1a (if (fx= b 0) (xa-air-h2l-st-set-f64map st0 seed) st0))
          (fmats (if (null fp) nil (xa-sb-get-val bname (nth 3 fp))))
          (st1b (if (null fmats) st1a (xa-air-h2l-fp-mat-blk fmats (nth 0 fp) st1a)))
-         (st1c (xa-air-h2l-st-set-u64map st1b (xa-sb-put "$b" b (xa-air-h2l-st-u64map st1b))))
+         (um0 (xa-air-h2l-st-u64map st1b))
+         (st1c (if (fx= (map-len um0) 0) st1b (xa-air-h2l-st-set-u64map st1b (xa-sb-put "$b" b um0))))
          (umats (if (null up) nil (xa-sb-get-val bname (nth 2 up))))
          (st1 (if (null umats) st1c (xa-word-u64-mat-blk umats (nth 0 up) st1c)))
          (bvt1 (if (null fmats) valtbl (xa-air-h2l-fp-mat-vt fmats (xa-air-h2l-st-subst st1) valtbl)))

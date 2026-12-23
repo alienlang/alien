@@ -380,7 +380,7 @@
 
 ;; Map each routine name in shard `shard` directly into affine `!map` tables `acc`/`acc2` (in-place FBIP `put`),
 ;; continuing directly into `xa-comp-tmpl-index-opts` for remaining shards.
-(def- xa-comp-tmpl-records (lut s i n dict shard o2-p (acc !map) (acc2 !map) rest subs fpre lazy-p)
+(def- xa-comp-tmpl-records ((lut str) (s str) (i i64) (n i64) (dict vec) (shard i64) o2-p (acc !map) (acc2 !map) rest subs fpre lazy-p)
   (if (fx>= i n)
     (xa-comp-tmpl-index-opts lut rest (fx+ shard 1) subs acc acc2 fpre o2-p lazy-p)
     (let* ((eol (string-find s "\n" i)) (o2 (fx= (char-code-at s i) 42)))
@@ -391,13 +391,13 @@
         (let ((st (if o2 (fx+ i 1) i)))
           (if (fx< eol (fx+ st 3))
             (xa-air-m4b-tmpl-corrupt)
-            (let ((name (at dict (xa-comp-tmpl-idx2 lut s st))) (start (fx+ (fxshl st 4) shard)))
+            (let ((name (vec-ref dict (xa-comp-tmpl-idx2 lut s st))) (start (fx+ (fxshl st 4) shard)))
               (if o2
                 (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p acc (put acc2 name start) rest subs fpre lazy-p)
                 (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p (put acc name start) acc2 rest subs fpre lazy-p)))))))))
 
 ;; Parse shard tables in order with affine `!map` `o1`/`o2`, optional -O2 skipping (`o2-p`), and deferred pool decoding (`lazy-p`).
-(def- xa-comp-tmpl-index-opts (lut texts shard subs (o1 !map) (o2 !map) fpre o2-p lazy-p)
+(def- xa-comp-tmpl-index-opts ((lut str) texts (shard i64) subs (o1 !map) (o2 !map) fpre o2-p lazy-p)
   (cond
     ((null texts) (vec (xa-air-list-to-vec (reverse subs)) nil nil o1 lut o2 fpre))
     ((fx>= shard (xa-air-m4b-tmpl-max-shards)) (xa-air-m4b-tmpl-corrupt))
@@ -493,7 +493,7 @@
          (xa-comp-tmpl-pieces-sel-l lut s (nth 0 r) end bm mx (fx+ idx 1) (cons (cons (nth 1 r) (reverse (nth 2 r))) acc))))))
 
 ;; Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by bucketed offsets `bks` (or `'all`).
-(def- xa-comp-tmpl-mat-subs (subs k n lut bks acc)
+(def- xa-comp-tmpl-mat-subs ((subs vec) (k i64) (n i64) (lut str) bks acc)
   (if (fx>= k n)
     (xa-air-list-to-vec (reverse acc))
     (let* ((sub (at subs k)) (pcs (at sub 2)))
@@ -532,13 +532,13 @@
 
 ;; Direct-streaming template label decoder inserting `(label -> vbase + pos + off)` straight into `gtbl`
 ;; (preserving first-definition precedence identically to `xa-rt-bss-bind-labels`).
-(def- xa-comp-tmpl-defs-direct (lut s i end dict labels vbase pos gtbl)
+(def- xa-comp-tmpl-defs-direct ((lut str) (s str) (i i64) (end i64) (dict vec) labels (vbase i64) (pos i64) gtbl)
   (cond
     ((or (fx>= i end) (not (fx= (char-code-at s i) 33))) (cons i gtbl))
     ((fx> (fx+ i 3) end) (xa-air-m4b-tmpl-corrupt))
     (t
      (let* ((j (xa-comp-tmpl-skip-to-sp s (fx+ i 3) end))
-            (g (at dict (xa-comp-tmpl-idx2 lut s (fx+ i 1))))
+            (g (vec-ref dict (xa-comp-tmpl-idx2 lut s (fx+ i 1))))
             (label (if (null labels) g (let ((h (xa-sb-get-val g labels))) (if (null h) g h))))
             (addr (fx+ vbase (fx+ pos (xa-air-m4b-tmpl-num s (fx+ i 3) j))))
             (gtbl1 (if (null (xa-lbl-get-val label gtbl)) (xa-lbl-put label addr gtbl) gtbl)))
@@ -819,11 +819,13 @@
     (cons acc em)))
 
 ;; Fold one visited runtime symbol key into `(gmask . rtds)` without sorting `visited` keys.
+;; Group bits: 1=w1n, 2=w1s, 4=w1f, 8=w1u, 16=w2p, 32=ffi, 64=aead-base, 128=w2s, 256=w1d-msg.
 (def- xa-comp-rt-scan-visited-one (st k _v)
   (let ((gmask (car st)) (rtds (cdr st)))
     (cond
       ((not (stringp k)) st)
       ((equal k "rt_ffi_trap_msg") (cons (fxor gmask 32) rtds))
+      ((equal k "rt_vdso_clock_clo") (cons (fxor gmask 128) rtds))
       ((string-eq-at k 0 "rt_d_")
        (let ((m1 (cond
                    ((or (string-eq-at k 5 "w1n_") (string-eq-at k 5 "ryu_")
@@ -836,6 +838,10 @@
                    ((string-eq-at k 5 "w1f_") (fxor gmask 4))
                    ((string-eq-at k 5 "w1u_") (fxor gmask 8))
                    ((string-eq-at k 5 "w2p_") (fxor gmask 16))
+                   ((or (string-eq-at k 5 "ae") (equal k "rt_d_a64_sha2") (equal k "rt_d_sha_hw_probed")) (fxor gmask 64))
+                   ((or (string-eq-at k 5 "w2s_") (string-eq-at k 5 "vdso_")) (fxor gmask 128))
+                   ((or (string-eq-at k 5 "fmt_") (string-eq-at k 5 "msg_") (equal k "rt_d_ef_strbuf") (equal k "rt_d_w1d_io"))
+                    (fxor gmask 256))
                    (t gmask))))
          (cons m1 (cons k rtds))))
       (t st))))
@@ -876,9 +882,9 @@
     (if (has visited "rt_d_mask8_idx") (xa-comp-rt-add-raw "rt_d_mask8_idx" (xa-air-rt-w1d-mask8-bytes) visited (car s13) (cdr s13)) s13)))
 
 ;; Materialize only the live `w1d` crypto/html sub-group data records in exact `xa-air-rt-w1d-data` order.
-(def- xa-comp-rt-live-w1d-subs (visited acc em)
+(def- xa-comp-rt-live-w1d-subs (visited (gm i64) acc em)
   (let* ((s0 (if (has visited "rt_d_simd_html") (xa-comp-rt-live-from-forms (xa-air-rt-w1d-html-data) nil visited nil acc em) (cons acc em)))
-         (s1 (xa-comp-rt-live-from-forms (xa-air-rt-w1d-aead-base-data) nil visited nil (car s0) (cdr s0)))
+         (s1 (if (fx= (fxand gm 64) 0) s0 (xa-comp-rt-live-from-forms (xa-air-rt-w1d-aead-base-data) nil visited nil (car s0) (cdr s0))))
          (s2 (if (or (has visited "rt_d_keccak_rc") (has visited "rt_d_keccak_bad") (has visited "rt_d_pqc_hw_flags"))
                (xa-comp-rt-live-from-forms (xa-air-rt-w1d-keccak-data) nil visited nil (car s1) (cdr s1)) s1))
          (s3 (if (or (has visited "rt_d_mldsa_zeta") (has visited "rt_d_mlkem_zeta") (has visited "rt_d_pq_ntt_aux")
@@ -904,10 +910,10 @@
       (xa-comp-rt-live-from-forms (xa-air-rt-w1d-siv-data) nil visited nil (car s9) (cdr s9)) s9)))
 
 ;; Materialize only the live `w1d` data records in exact `xa-air-rt-w1d-data` order.
-(def- xa-comp-rt-live-w1d (visited acc em)
+(def- xa-comp-rt-live-w1d (visited (gm i64) acc em)
   (let* ((s0 (xa-comp-rt-live-w1d-raws visited acc em))
-         (s1 (xa-comp-rt-live-from-forms (xa-air-rt-w1d-msg-data) nil visited nil (car s0) (cdr s0))))
-    (xa-comp-rt-live-w1d-subs visited (car s1) (cdr s1))))
+         (s1 (if (fx= (fxand gm 256) 0) s0 (xa-comp-rt-live-from-forms (xa-air-rt-w1d-msg-data) nil visited nil (car s0) (cdr s0)))))
+    (xa-comp-rt-live-w1d-subs visited gm (car s1) (cdr s1))))
 
 ;; Verify every visited `rt_d_*` label (excluding static-dropped PAL labels) was accounted for by the lazy selector.
 (def- xa-comp-rt-rtds-complete-p (rtds em has-ffi-p)
@@ -929,11 +935,11 @@
          (rtds (cdr sc))
          (s0 (xa-comp-rt-live-from-forms (xa-air-rt-core-data) nil visited nil nil (map)))
          (s1 (if (fx= (fxand gm 1) 0) s0 (xa-comp-rt-live-w1n visited (car s0) (cdr s0))))
-         (s2 (xa-comp-rt-live-w1d visited (car s1) (cdr s1)))
+         (s2 (xa-comp-rt-live-w1d visited gm (car s1) (cdr s1)))
          (s3 (if (fx= (fxand gm 2) 0) s2 (xa-comp-rt-live-from-forms (xa-air-rt-w1s-data) nil visited nil (car s2) (cdr s2))))
          (s4 (if (fx= (fxand gm 4) 0) s3 (xa-comp-rt-live-from-forms (xa-air-rt-w1f-data) nil visited nil (car s3) (cdr s3))))
          (s5 (if (fx= (fxand gm 8) 0) s4 (xa-comp-rt-live-from-forms (xa-air-rt-w1u-data) nil visited nil (car s4) (cdr s4))))
-         (s6 (xa-comp-rt-live-from-forms (xa-air-rt-w2s-data) nil visited nil (car s5) (cdr s5)))
+         (s6 (if (fx= (fxand gm 128) 0) s5 (xa-comp-rt-live-from-forms (xa-air-rt-w2s-data) nil visited nil (car s5) (cdr s5))))
          (s7 (if (fx= (fxand gm 16) 0) s6 (xa-comp-rt-live-from-forms (xa-air-rt-w2p-data) nil visited nil (car s6) (cdr s6))))
          (has-ffi-p (not (fx= (fxand gm 32) 0)))
          (s8 (if has-ffi-p
