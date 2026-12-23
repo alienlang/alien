@@ -8,10 +8,8 @@
 extern "C" {
 #endif
 
-/* ============================================================================
- * AlienServe Direct CUDA Engine C-ABI (Zero-Copy In-Process Interface)
- * Called directly from compiled Pure-Alien (.aln) via extern-c FFI.
- * ============================================================================ */
+/* AlienServe Direct CUDA Engine C-ABI (Zero-Copy In-Process Interface)
+ * Called directly from compiled Pure-Alien (.aln) via extern-c FFI. */
 
 #define AS_MAX_BATCH         256
 #define AS_MAX_TOKENS       4096
@@ -98,7 +96,7 @@ typedef struct {
  * into slot = step_id & 1; ~8 us on PCIe Gen4). All counts/indices validated before launch. */
 typedef struct {
     int32_t slot;                       /* 0 or 1 (step_id & 1) */
-    int32_t is_pure_decode;             /* 1 if all rows are single-token decode */
+    int32_t is_pure_decode;             /* 0=mix, 1=decode, 2=cascade; else -36 */
     int32_t num_tokens;                 /* Total tokens in this step (<= AS_MAX_TOKENS) */
     int32_t num_decode_rows;            /* Decode rows [0, num_decode_rows) */
     int32_t num_prefill_seqs;           /* Prefill sequences in this step */
@@ -158,7 +156,7 @@ AsEngine* as_engine_create(
     const char* model_dir,
     float       gpu_mem_util,     /* e.g. 0.90 */
     int32_t     max_kv_blocks,    /* 0 = auto from gpu_mem_util */
-    int32_t     enable_graphs,    /* must be 0: != 0 is rejected (NULL) until graph-capture certification */
+    int32_t     enable_graphs,    /* 0=raw (default), 1=graphs, 2=graphs+L2 (opt-in experimental) */
     AsModelInfo* out_info
 );
 void as_engine_destroy(AsEngine* eng);

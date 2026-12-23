@@ -20,7 +20,14 @@
     AS_LAYER_REC_BYTES LYR_SZ
     LYR_IN_LN LYR_POST_LN LYR_Q_NORM LYR_K_NORM
     LYR_QKV LYR_O LYR_GATE_UP LYR_DOWN LYR_KV
-    ENG_BYTES ENG_SZ ENG_PARK ENG_INFO ENG_TP_INFO ENG_POISONED ENG_USE_TP ENG_EN_GRAPHS ENG_LAST_GRAPH
+    ENG_BYTES ENG_SZ ENG_PARK ENG_L2_PERSIST_BYTES ENG_GRAPH_CLOCK
+    ENG_GRAPH_WARM_NEXT ENG_GRAPH_BAD_NEXT ENG_GRAPH_CAP ENG_GRAPH_CACHE
+    ENG_GRAPH_WARM ENG_GRAPH_BAD
+    ENG_INFO ENG_TP_INFO ENG_POISONED ENG_USE_TP ENG_EN_GRAPHS ENG_LAST_GRAPH
+    CU_LIMIT_PERSISTING_L2_CACHE_SIZE CU_DEV_ATTR_MAX_PERSISTING_L2_CACHE_SIZE
+    CU_DEV_ATTR_MAX_ACCESS_POLICY_WINDOW_SIZE
+    CU_STREAM_ATTR_ACCESS_POLICY_WINDOW CU_ACCESS_PROPERTY_NORMAL
+    CU_ACCESS_PROPERTY_PERSISTING CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
     ENG_ARCH_MAJ ENG_ARCH_MIN ENG_NUM_SMS ENG_U64_OK ENG_DMA_QUAL ENG_MAX_FUSED
     ENG_SLOT_ST0 ENG_SLOT_ST1 ENG_SLOT_BAD0 ENG_SLOT_BAD1
     ENG_DEV_ID ENG_HAS_CTX ENG_LAST_TOKS ENG_LAST_LOGS ENG_ALLOC_TOKS ENG_ALLOC_BATCH
@@ -54,6 +61,9 @@
     cu-alloc cu-free cu-memset-async cu-htod-async cu-dtoh-async cu-htod-sync cu-dtoh-sync
     cu-stream-new cu-stream-del cu-stream-sync cu-stream-wait-ev
     cu-ev-new cu-ev-del cu-ev-rec cu-ev-query cu-ev-sync cu-tmap-encode
+    cu-stream-begin-capture cu-stream-end-capture cu-graph-instantiate cu-graph-launch
+    cu-graph-exec-destroy cu-graph-destroy cu-ctx-get-limit cu-ctx-set-limit cu-ctx-reset-l2
+    cu-stream-set-l2-window cu-stream-reset-l2-window
     as-drv-pin-mod as-drv-launch
     karg-u64 karg-i32 karg-f32 karg-ptr-ref karg-slice klaunch
     eng-i32 eng-u64 eng-set-i32 eng-set-u64 eng-set-sized! eng-sized eng-park! eng-poison! eng-quarantine! quarantined? info-i32 info-u64 info-f32
@@ -168,14 +178,45 @@
   ;; Returns per-layer record byte offset LYR_KV.
   (def LYR_KV () -> i64 224)
 
-  ;; AsEngine internal byte layout (strictly 64B-aligned via posix_memalign, 5632 B total): the 4096 B record below, the
-  ;; exact byte size of the device allocation behind every pointer slot at [ENG_SZ + slot offset) (slots < 1408), and
-  ;; ENG_PARK: 4 x (pointer, bytes) temporaries whose stream drain failed (freed by destroy after a confirmed drain).
-  (def ENG_BYTES () -> i64 5632)
+  ;; AsEngine internal byte layout (strictly 64B-aligned via posix_memalign, 6400 B total): the 4096 B record below, the
+  ;; exact byte size of the device allocation behind every pointer slot at [ENG_SZ + slot offset) (slots < 1408),
+  ;; ENG_PARK: 4 x (pointer, bytes) temporaries whose stream drain failed (freed by destroy after a confirmed drain),
+  ;; L2 persistence metadata, ENG_GRAPH_CACHE (16 x 24 B LRU entries), ENG_GRAPH_WARM (16 x 8 B), and ENG_GRAPH_BAD (16 x 8 B).
+  (def ENG_BYTES () -> i64 6400)
   ;; Byte distance from an AsEngine pointer slot (offset < 1408) to the exact byte size of the allocation it owns.
   (def ENG_SZ () -> i64 4096)
   ;; Offset of the 4 parked (pointer, bytes) temporary slots.
   (def ENG_PARK () -> i64 5504)
+  ;; Configured persisting L2 cache window size in bytes (0 when inactive, disabled, or failed).
+  (def ENG_L2_PERSIST_BYTES () -> i64 5568)
+  ;; Monotonic u64 LRU clock for CUDA Graph cache hits and insertions.
+  (def ENG_GRAPH_CLOCK () -> i64 5576)
+  ;; Ring cursor for warmed-up graph shape keys (ENG_GRAPH_WARM).
+  (def ENG_GRAPH_WARM_NEXT () -> i64 5584)
+  ;; Ring cursor for capture-failed blocklisted graph shape keys (ENG_GRAPH_BAD).
+  (def ENG_GRAPH_BAD_NEXT () -> i64 5592)
+  ;; Fixed capacity of the per-engine CUDA Graph cache, warm table, and bad-key blocklist.
+  (def ENG_GRAPH_CAP () -> i64 16)
+  ;; Offset of the 16 x 24 B LRU CUDA Graph cache (+0 key u64, +8 CUgraphExec u64, +16 last_used u64; 384 B total).
+  (def ENG_GRAPH_CACHE () -> i64 5632)
+  ;; Offset of the 16 x 8 B warmed-up pure-decode shape key table (128 B total).
+  (def ENG_GRAPH_WARM () -> i64 6016)
+  ;; Offset of the 16 x 8 B capture-failed blocklisted shape key table (128 B total).
+  (def ENG_GRAPH_BAD () -> i64 6144)
+  ;; CUDA Driver API constant CU_LIMIT_PERSISTING_L2_CACHE_SIZE.
+  (def CU_LIMIT_PERSISTING_L2_CACHE_SIZE () -> i64 6)
+  ;; CUDA Driver API device attribute CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE.
+  (def CU_DEV_ATTR_MAX_PERSISTING_L2_CACHE_SIZE () -> i64 108)
+  ;; CUDA Driver API device attribute CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE.
+  (def CU_DEV_ATTR_MAX_ACCESS_POLICY_WINDOW_SIZE () -> i64 109)
+  ;; CUDA Driver API stream attribute CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW.
+  (def CU_STREAM_ATTR_ACCESS_POLICY_WINDOW () -> i64 1)
+  ;; CUDA Driver API access property CU_ACCESS_PROPERTY_NORMAL.
+  (def CU_ACCESS_PROPERTY_NORMAL () -> i64 0)
+  ;; CUDA Driver API access property CU_ACCESS_PROPERTY_PERSISTING.
+  (def CU_ACCESS_PROPERTY_PERSISTING () -> i64 2)
+  ;; CUDA Driver API stream capture mode CU_STREAM_CAPTURE_MODE_THREAD_LOCAL.
+  (def CU_STREAM_CAPTURE_MODE_THREAD_LOCAL () -> i64 1)
   ;; Returns AsEngine struct byte offset ENG_INFO.
   (def ENG_INFO () -> i64 0) ;; AsModelInfo (120 B)
   ;; Returns AsEngine struct byte offset ENG_TP_INFO.
@@ -478,6 +519,16 @@
   (extern-c x-cu-ev-sync "cuEventSynchronize" ((ev c-ptr)) -> i32)
   (extern-c x-cu-tmap "cuTensorMapEncodeTiled"
     ((tm c-ptr) (dt i32) (rk u32) (gp c-ptr) (gd c-ptr) (gs c-ptr) (bd c-ptr) (es c-ptr) (il i32) (sw i32) (l2 i32) (oob i32)) -> i32)
+  (extern-c x-cu-st-cap-beg "cuStreamBeginCapture_v2" ((st c-ptr) (mode i32)) -> i32)
+  (extern-c x-cu-st-cap-end "cuStreamEndCapture" ((st c-ptr) (out c-ptr)) -> i32)
+  (extern-c x-cu-g-inst "cuGraphInstantiateWithFlags" ((out c-ptr) (g c-ptr) (flags u64)) -> i32)
+  (extern-c x-cu-g-launch "cuGraphLaunch" ((ge c-ptr) (st c-ptr)) -> i32)
+  (extern-c x-cu-ge-del "cuGraphExecDestroy" ((ge c-ptr)) -> i32)
+  (extern-c x-cu-g-del "cuGraphDestroy" ((g c-ptr)) -> i32)
+  (extern-c x-cu-ctx-get-limit "cuCtxGetLimit" ((out c-ptr) (limit i32)) -> i32)
+  (extern-c x-cu-ctx-limit "cuCtxSetLimit" ((limit i32) (val u64)) -> i32)
+  (extern-c x-cu-ctx-reset-l2 "cuCtxResetPersistingL2Cache" () -> i32)
+  (extern-c x-cu-st-attr "cuStreamSetAttribute" ((st c-ptr) (attr i32) (val c-ptr)) -> i32)
 
   ;; Process-level registry storage (zeroed, 8 KiB) and its mutex; both live as long as the DSO.
   (def reg-mu () -> int !ffi (x-reg-mu))
@@ -891,6 +942,46 @@
       (ffi-write-i32 scr 24 b0) (ffi-write-i32 scr 28 b1)
       (ffi-write-i32 scr 32 1) (ffi-write-i32 scr 36 1)
       (x-cu-tmap tm dt 2 gp scr (+ scr 16) (+ scr 24) (+ scr 32) 0 3 0 0)))
+
+  ;; Begins CUDA Graph stream capture on st with mode (e.g. CU_STREAM_CAPTURE_MODE_THREAD_LOCAL).
+  (def cu-stream-begin-capture ((st int) (mode i64)) -> i64 !ffi (x-cu-st-cap-beg st mode))
+  ;; Ends CUDA Graph stream capture on st, returning (rc . CUgraph).
+  (def cu-stream-end-capture ((st int) (scr int)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0)
+    (let ((rc (x-cu-st-cap-end st scr))) (cons rc (ffi-read-u64 scr 0))))
+  ;; Instantiates a captured CUgraph into a replayable CUgraphExec, returning (rc . CUgraphExec).
+  (def cu-graph-instantiate ((scr int) (g int) (flags i64)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0)
+    (let ((rc (x-cu-g-inst scr g flags))) (cons rc (ffi-read-u64 scr 0))))
+  ;; Launches an instantiated CUgraphExec on stream st.
+  (def cu-graph-launch ((ge int) (st int)) -> i64 !ffi (x-cu-g-launch ge st))
+  ;; Destroys a CUgraphExec handle (NULL-safe).
+  (def cu-graph-exec-destroy ((ge int)) -> i64 !ffi (if (= ge 0) 0 (x-cu-ge-del ge)))
+  ;; Destroys a CUgraph template handle (NULL-safe).
+  (def cu-graph-destroy ((g int)) -> i64 !ffi (if (= g 0) 0 (x-cu-g-del g)))
+  ;; Queries a per-context CUDA driver resource limit as lossless u64 (int), returning (rc . value).
+  (def cu-ctx-get-limit ((scr int) (limit i64)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0)
+    (let ((rc (x-cu-ctx-get-limit scr limit))) (cons rc (ffi-read-u64 scr 0))))
+  ;; Sets a per-context CUDA driver resource limit (e.g. CU_LIMIT_PERSISTING_L2_CACHE_SIZE).
+  (def cu-ctx-set-limit ((limit i64) (val int)) -> i64 !ffi (x-cu-ctx-limit limit val))
+  ;; Resets persisting L2 cache lines on the current context (cuCtxResetPersistingL2Cache).
+  (def cu-ctx-reset-l2 () -> i64 !ffi (x-cu-ctx-reset-l2))
+  ;; Configures a stream's L2 access policy window via a fully zeroed 64-byte CUstreamAttrValue union in scratch scr.
+  (def cu-stream-set-l2-window ((st int) (scr int) (base int) (nbytes i64) (hit-ratio f64)
+                                (hit-prop i64) (miss-prop i64)) -> i64 !ffi
+    (ffi-write-u64 scr 0 0) (ffi-write-u64 scr 8 0) (ffi-write-u64 scr 16 0) (ffi-write-u64 scr 24 0)
+    (ffi-write-u64 scr 32 0) (ffi-write-u64 scr 40 0) (ffi-write-u64 scr 48 0) (ffi-write-u64 scr 56 0)
+    (ffi-write-u64 scr 0 base)
+    (ffi-write-u64 scr 8 nbytes)
+    (ffi-write-f32 scr 16 hit-ratio)
+    (ffi-write-i32 scr 20 hit-prop)
+    (ffi-write-i32 scr 24 miss-prop)
+    (x-cu-st-attr st (CU_STREAM_ATTR_ACCESS_POLICY_WINDOW) scr))
+  ;; Resets a stream's L2 access policy window to empty/normal before stream teardown.
+  (def cu-stream-reset-l2-window ((st int) (scr int)) -> i64 !ffi
+    (if (= st 0) 0
+      (cu-stream-set-l2-window st scr 0 0 0.0 (CU_ACCESS_PROPERTY_NORMAL) (CU_ACCESS_PROPERTY_NORMAL))))
 
   ;; Pins one PTX module via shared h100_cu_driver.c.
   (def as-drv-pin-mod ((mid i64) (ptx str) (st int)) -> int !ffi (x-pin-mod mid ptx st))

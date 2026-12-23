@@ -16,31 +16,34 @@ C4 Phase 2 cutover: zero `nvcc`, zero `libcudart` / `libcublasLt`, zero `.cu` / 
 - Single ELF server binary (`make -C ext/ml/serve server`) that links the static `libalien_serve_cuda.a` (one relocatable object whose only global symbols are the 48 `as_*` exports) and needs only `libcuda.so.1`, `libm`, and `libc` at run time (zero Python, zero PyTorch, zero Triton, zero IPC, zero CUDA runtime or cuBLASLt). The `3.5 MiB` figure and the scorecard below were measured on the retired legacy engine; live A100 / H100 re-certification of the Pure-Alien engine is pending.
 - Compiled Pure-Alien control plane (`ext/ml/serve/alien_serve.aln`): ACR M:N epoll OpenAI-compatible
   HTTP/1.1 and SSE server (`/v1/completions`, `/v1/chat/completions`, `/v1/models`, `/health`, `/metrics`)
-  with `:max-body-bytes 655360` (640 KiB per-connection ingress cap), Unix wall-clock `created` timestamps,
-  supervised 2-phase tokenizer admission broker (`256` max concurrent jobs, `64 MiB` max queued body bytes,
-  exact top-level `response_format` lane isolation on workers `0..1` and plain traffic on workers `2..7`,
-  monotonic collision-free integer tags, per-request nonce matching, hang-free FIFO abort cleanup, and
-  built-in `--selftest-broker` verification), strict fixnum/f64 HTTP `400` and CLI validation (`--tp` other
-  than `1` is a startup usage error: the Pure-Alien engine supports `--tp 1`), structured outputs
-  (`response_format` `json_object` and `json_schema`) through an engine-side schema cache (`O(1)` hits,
-  refcounted idle LRU, at most one compile per engine-loop tick, paced while decoding so compiles take at
-  most about half of the engine loop, leased schema references reclaimed on expiry or tokenizer-worker
-  exit), a lock-free `/health` answered from an engine status cell (heartbeat + scheduler counters, so
-  neither a compile nor a step stalls it), 56-bit keyed Radix prefix cache with `O(log K)` indexed binary
-  min-heap LRU eviction, non-head-of-line-blocking cross-iteration cold shared-prefix coalescing, exact
-  post-scheduling cascade selection, linear `O(B)` batch completion compaction, UTF-8 character-boundary
-  cross-token stop withholding, fail-closed CUDA error handling, and `O(1)` incremental suffix n-gram
-  speculative drafting (`--spec-ngram-k`).
-- Pure-Alien CUDA engine `libalien_serve_cuda` (Wave C4): 76 kernels emitted by Pure-Alien GIR emitters
-  (`as_ptx_*.aln`, `--caps none`) for `sm_80` and `sm_90a` (including Hopper RS-mode WGMMA + TMA AWQ GEMM),
-  statically verified by `ptx_emit_cabi_verify`, `ml.ptx_verify_o2`, `gpu_verify_sm90a`,
-  `ml.ptx_verify_isa`, and `ml.ptx_parse`, and assembled with `0` stack / `0` spills under `ptxas` 12.9 and
-  13.5; a Pure-Alien host engine with the exact 48 C11 ABI exports (real `config.json` + safetensors
-  loading, memory-budgeted paged KV, transactional step launches with exact KV delta rollback, process-level
-  quarantine of failed frees, checked caller-context restore); and the tokenizer-aware Pure-Alien AlienFSM
-  compiler (`as_fsm_*.aln`). Creation with `enable_graphs != 0` or `tp_size != 1` fails closed until live
-  CUDA-graph capture and multi-rank TP certification, so the server always creates the engine with graphs
-  off.
+  with `:max-body-bytes 655360` (640 KiB per-connection ingress cap), Unix wall-clock `created`
+  timestamps, supervised 2-phase tokenizer admission broker (`256` max concurrent jobs, `64 MiB` max
+  queued body bytes, exact top-level `response_format` lane isolation on workers `0..1` and plain traffic
+  on workers `2..7`, monotonic collision-free integer tags, per-request nonce matching, hang-free FIFO
+  abort cleanup, and built-in `--selftest-broker` verification), strict fixnum/f64 HTTP `400` and CLI
+  validation (`--tp` other than `1` is a startup usage error: the Pure-Alien engine supports `--tp 1`),
+  structured outputs (`response_format` `json_object` and `json_schema`) through an engine-side schema
+  cache (`O(1)` hits, refcounted idle LRU, at most one compile per engine-loop tick, paced while decoding
+  so compiles take at most about half of the engine loop, leased schema references reclaimed on expiry or
+  tokenizer-worker exit), a lock-free `/health` answered from an engine status cell (heartbeat + scheduler
+  counters, so neither a compile nor a step stalls it), 56-bit keyed Radix prefix cache with `O(log K)`
+  indexed binary min-heap LRU eviction, non-head-of-line-blocking cross-iteration cold shared-prefix
+  coalescing, exact post-scheduling cascade selection, linear `O(B)` batch completion compaction, UTF-8
+  character-boundary cross-token stop withholding, fail-closed CUDA error handling, and `O(1)` incremental
+  suffix n-gram speculative drafting (`--spec-ngram-k`).
+- Pure-Alien CUDA engine `libalien_serve_cuda` (Wave C4): 92 emitted PTX kernels on `sm_90a` (`89` on
+  `sm_80`) via `emit_serve_ptx.aln` (`76` currently pinned at runtime in `as-pin-all-modules` + `16`
+  staged/verified FQ4 g=256, NVFP4 E2M1/E4M3FN, and Hybrid-GQA SWA/Q4_1 kernels), emitted by Pure-Alien
+  GIR emitters (`as_ptx_*.aln`, `--caps none`) and statically verified by `ptx_emit_cabi_verify`,
+  `ml.ptx_verify_o2`, `gpu_verify_sm90a`, `ml.ptx_verify_isa`, and `ml.ptx_parse` (with a `ptxas`
+  0-stack/0-spill gate when the CUDA toolkit is present); a Pure-Alien host engine with the exact 48 C11
+  ABI exports (real `config.json` + safetensors loading, memory-budgeted paged KV, transactional step
+  launches with exact KV delta rollback, process-level quarantine of failed frees and graph handles,
+  checked caller-context restore); and the tokenizer-aware Pure-Alien AlienFSM compiler (`as_fsm_*.aln`).
+  Creation accepts `enable_graphs=0` (raw stream launches, default), `1` (CUDA Graph capture/replay,
+  opt-in experimental), or `2` (CUDA Graphs + persisting L2 window, opt-in experimental), rejecting values
+  outside `{0, 1, 2}` and `tp_size != 1` fail closed; the server defaults to `enable_graphs=0` pending
+  live A100/H100 GPU replay certification.
 - The library's exports run on the library's own Alien runtime, which attaches only on native OS-thread stacks. The server therefore keeps every runtime-backed engine call on its native main thread (the engine loop): HTTP actors read a server-owned engine status cell (poison flag, TP fields, GPU bytes) and tokenizer actors reach the FSM compiler through compile / release RPCs to the engine loop.
 
 ## Build and Run
@@ -49,7 +52,7 @@ Build from the repository root (requires a built `build/alien` compiler; no `nvc
 
 - Libraries: `make -C ext/ml/serve` (C11 header check, `build/libalien_serve_cuda.so` with SONAME `libalien_serve_cuda.so` + `DF_1_NODELETE`, and `build/libalien_serve_cuda.a`); add `CUDA_LIBS=` to leave the CUDA Driver symbols unresolved for a runtime-supplied driver or a mock.
 - Server: `make -C ext/ml/serve server` (links `-lcuda`; set `CUDA_STUBS` or `CUDA_HOME` to where a linkable `libcuda.so` lives).
-- GPU-free tests: `make test-ml-serve` (public-ABI host suite natively and under Valgrind Memcheck, then the HTTP / SSE E2E suite) and `make -C ext/ml/serve test-pure` (M40: all 76 kernels + the strict mock-libcuda C11 suite).
+- GPU-free tests: `make test-ml-serve` (public-ABI host suite natively and under Valgrind Memcheck, then the HTTP / SSE E2E suite) and `make -C ext/ml/serve test-pure` (M40: all 92 emitted PTX kernels -- 89 `sm_80` + 92 `sm_90a` -- + the strict mock-libcuda C11 suite).
 - Run broker boundary self-test: `./ext/ml/serve/build/alien-serve-stripped --selftest-broker`
 - Run OpenAI-compatible server: `./ext/ml/serve/build/alien-serve-stripped --model /path/to/model --port 8000 --gpu-mem-util-milli 900 --max-num-seqs 256 --max-num-batched-tokens 4096 --max-model-len 8192 [--spec-ngram-k 5]`
 
@@ -177,18 +180,20 @@ verify rows, and confirms every single divergence on the 3 diverging cases (`cod
 - **Executable Invariants ([`bench/ml/serve/verify_invariants.py`](../bench/ml/serve/verify_invariants.py), `2/2 PASS`):** 50,000-op randomized Radix KV 5-state conservation (`0` violations) and the point-mass Leviathan/Chen acceptance identity (analytic L1 + Monte Carlo). Its former direct C++ checks of the retired `as_fsm.h` / `as_kernels.cuh` are replaced by the Pure-Alien suites below.
 - **GPU-free Pure-Alien suites (`make test-ml-serve`, `make -C ext/ml/serve test-pure`):** M40
   ([`tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`](../tests/ml/llm/m40_serve_cuda_pure_aln_test.aln))
-  verifies all 76 kernels, the nullable-pointer CFG gate over a strict line whitelist, and the full C11 ABI
+  verifies all 92 emitted PTX kernels (`89` `sm_80` + `92` `sm_90a`; `76` runtime-pinned + `16` staged
+  FQ4/NVFP4/Hybrid-GQA), the nullable-pointer CFG gate over a strict line whitelist, and the full C11 ABI
   through the real driver shim and the strict mock `libcuda.so.1`
-  ([`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln));
-  the public-ABI host suite
+  ([`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln)); the
+  public-ABI host suite
   ([`tests/ml/llm/alien_serve_host_test.aln`](../tests/ml/llm/alien_serve_host_test.aln)) runs against
   `libalien_serve_cuda.so` natively and under Valgrind Memcheck; and the E2E suite
-  ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln)) builds
-  `make server`, smoke-tests the production binary, then drives the real HTTP / SSE server end to end over
-  the mock driver.
+  ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln)) builds `make
+  server`, smoke-tests the production binary, then drives the real HTTP / SSE server end to end over the
+  mock driver.
 
 ## Deployment Scope and Security Boundaries
 
 - AlienServe is intended for single-GPU trusted-network or reverse-proxy-fronted inference deployments.
 - HTTP ingress enforces per-connection body caps (`:max-body-bytes 655360`) and read timeouts (`15 s`), plus a bounded 2-phase tokenizer admission broker (`<= 256` concurrent jobs, `<= 64 MiB` queued bytes, exact top-level `response_format` lane isolation on workers `0..1`, hang-free FIFO abort cleanup). Pre-read aggregate TCP connection limits and TLS termination belong at an edge reverse proxy / load balancer.
 - Structured JSON schemas exceeding the bounded DFA/cost envelope (`<= 512` DFA states, `maxLength <= 32`, `<= 128` properties, supported subset of JSON Schema keywords) fail closed with HTTP `400`.
+- Because CUDA's `cuCtxGetLimit` / `cuCtxSetLimit` pair is non-atomic, callers that externally mutate `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` while using opt-in `enable_graphs=2` must synchronize those mutations with `as_engine_create` / `as_engine_destroy` (and `as_engine_*` calls) on the same device; standalone diagnostics (`as_engine_verify_fused_epilogues`) use `drain-no-l2!` and never touch L2 limits.

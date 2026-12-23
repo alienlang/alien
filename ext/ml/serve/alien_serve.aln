@@ -3755,9 +3755,9 @@
          (ctx-r (cli-int-checked args "--max-model-len" 8192 1 2147483647))
          (spec-r (cli-int-checked args "--spec-ngram-k" 0 0 8))
          (prefix-on (not (has args "--disable-prefix-cache")))
-         ;; libalien_serve_cuda runs every step as raw stream launches and fails closed on enable_graphs != 0 until live
-         ;; A100/H100 graph-capture certification, so the engine is always created with graphs off; --disable-graphs stays
-         ;; accepted for CLI compatibility.
+         ;; libalien_serve_cuda defaults to enable_graphs=0 (raw stream launches; 1=graphs and 2=graphs+L2 are opt-in
+         ;; experimental until live A100/H100 ptxas + GPU replay certification), so the server creates the engine with
+         ;; graphs off by default; --disable-graphs stays accepted for CLI compatibility.
          (graphs-on 0)
          (tp-r (parse-tp-size args))
          (tmode-r (parse-tp-transport args))
