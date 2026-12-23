@@ -149,7 +149,7 @@
 
 ;; Run Section 1 (all 9 golden tests / 87 vectors) and return (dynamic-passed . golden-count).
 (def- run-golden-tests ((node-bin str) (root str)) -> (pair i64 i64) (!fs-ro !exec)
-  (let* ((gpath (sh/path-join root "tests/touch/golden_ui_v1_vectors.json"))
+  (let* ((gpath (sh/path-join root "tests/touch/fixtures/golden_ui_v1_vectors.json"))
          (_ (w/chk (sh/file-p gpath) "golden_ui_v1_vectors.json not found"))
          (dec (j/decode (read-file gpath))) (_ (w/chk (eq (car dec) 'ok) "golden JSON parse"))
          (gv (cdr dec)) (_ (w/chk-eq-s (j/jget-str gv "contract_version" "") "1.0" "contract 1.0"))

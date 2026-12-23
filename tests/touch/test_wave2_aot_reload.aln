@@ -261,7 +261,7 @@
          (core-o (cat bin "_core_leaf_s.o"))
          (aot-o (cat bin "_core_aot_leaf_s.o"))
          (rl-o (cat bin "_core_reload_leaf_s.o"))
-         (rc0 (tp/compile-probe-and-leaves "wave2_harness" "tests/touch/test_wave2_aot_harness.aln"
+         (rc0 (tp/compile-probe-and-leaves "wave2_harness" "tests/touch/c11/test_wave2_aot_harness.aln"
                 obj core-o aot-o rl-o (not release) t))
          (leaf-os (if release (list core-o aot-o) (list core-o aot-o rl-o)))
          (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"

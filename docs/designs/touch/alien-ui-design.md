@@ -91,7 +91,7 @@ Pure `--caps none --strict-types` (`<= 600` LOC, fns `<= 80` LOC): `(pt n)`, `(r
 
 ## 9. Phase 0 Contract Freeze, Dependency Graph & Verification Gates
 
-- **Phase 0 freeze (before implementation):** Converged design, `proto_ids.aln` + `gen_proto_ids.aln --check`, and executable `tests/touch/golden_ui_v1_vectors.json`.
+- **Phase 0 freeze (before implementation):** Converged design, `proto_ids.aln` + `gen_proto_ids.aln --check`, and executable `tests/touch/fixtures/golden_ui_v1_vectors.json`.
 - **Parallel slices & independent acceptance gates:**
   - Slice M1+M2 (mobile): 4-engine differential parity on all golden vectors, `AM_SLAB_WIDGET` & `NATIVE_CONFIG`/`FULL_RESET` bounds, ASan/UBSan, Apple Silicon iOS Simulator UIKit/SwiftUI + `(140.000, 12.679)` transform check.
   - Slice W (web): Node 22 wire/stack (`<= 192 KiB`)/size (`<= 48 KiB` Rel / `<= 56 KiB` Dev)/fault-injection suite + Playwright Chromium/WebKit/Firefox real-browser suite (text wrap, 10K scroll, `activationPermit`, detents, `popstate`, PWA).

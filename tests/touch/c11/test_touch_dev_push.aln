@@ -1,0 +1,965 @@
+;;; tests/touch/c11/test_touch_dev_push.aln -- Pure-Alien AMDV v2 push-hub, daemon, and hardening regression harness.
+;;; Driven by tests/touch/test_touch_cli.aln (compiled via build/alien --out-obj and linked with
+;;; touch_test_abi.c -DAM_TEST_WITH_POSIX + ext/touch/core/am_*.c).
+
+(import touch_ffi_core :as fc)
+
+;; True iff s begins with prefix p.
+(def- starts-with? ((s str) (p str)) -> bool
+  (and (>= (len s) (len p)) (string-eq-at s 0 p)))
+
+;; True iff needle appears anywhere in hay.
+(def- contains? ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+(extern-c c-sha256 "am_t_sha256" ((d c-ptr) (n u64) (out c-ptr)) -> void)
+(extern-c c-hmac "am_t_hmac_sha256" ((k c-ptr) (kn u64) (d c-ptr) (dn u64) (out c-ptr)) -> void)
+(extern-c c-apply-delta "am_t_bc_apply_delta"
+  ((b c-ptr) (bl u64) (d c-ptr) (dl u64) (o c-ptr) (oc u64) (ol c-ptr)) -> i32)
+(extern-c p-ign-sigpipe "am_t_posix_ignore_sigpipe" () -> void)
+(extern-c p-ns-now "am_t_posix_ns_now" () -> i64)
+(extern-c p-sleep-ms "am_t_posix_sleep_ms" ((ms i32)) -> void)
+(extern-c p-random "am_t_posix_random" ((p c-ptr) (n u64)) -> void)
+(extern-c p-dial "am_t_posix_dial" ((port u32)) -> i32)
+(extern-c p-listen "am_t_posix_listen_loopback" ((out-port c-ptr)) -> i32)
+(extern-c p-accept "am_t_posix_accept" ((lfd i32) (timeout-ms i32)) -> i32)
+(extern-c p-set-rst "am_t_posix_set_rst" ((fd i32)) -> void)
+(extern-c p-poll-in "am_t_posix_poll_in" ((fd i32) (ms i32)) -> i32)
+(extern-c p-read "am_t_posix_read" ((fd i32) (b c-ptr) (n u64)) -> i64)
+(extern-c p-write "am_t_posix_write" ((fd i32) (b c-ptr) (n u64)) -> i64)
+(extern-c p-send-nosig "am_t_posix_send_nosig" ((fd i32) (b c-ptr) (n u64)) -> i64)
+(extern-c p-close "am_t_posix_close" ((fd i32)) -> void)
+(extern-c p-spawn "am_t_posix_spawn" ((av c-ptr) (argc i32) (fds c-ptr)) -> i32)
+(extern-c p-wait-exit "am_t_posix_wait_exit" ((pid i32) (ms i32)) -> i32)
+(extern-c p-kill-term "am_t_posix_kill_term" ((pid i32)) -> void)
+(extern-c p-file-mode "am_t_posix_file_mode" ((path c-str)) -> i32)
+(extern-c p-chmod "am_t_posix_chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c p-mkfifo "am_t_posix_mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c p-rename "am_t_posix_rename" ((a c-str) (b c-str)) -> i32)
+(extern-c p-unlink "am_t_posix_unlink" ((path c-str)) -> i32)
+(extern-c p-set-mtime "am_t_posix_set_mtime_offset" ((path c-str) (dt i64)) -> i32)
+
+;; Record a passing or failing check (uses slot 10 as failure counter).
+(def- tcheck ((ok bool) (what str)) -> bool (!io !ffi)
+  (if ok
+    (progn (print (cat "PASS " what)) t)
+    (progn (print-err (cat "FAIL " what)) (fc/c-slot-inc 10) nil)))
+
+;; Encode a 17-byte AMDV header (magic 0x56444D41, kind, seq, payload len).
+(def- put-hdr ((h int) (kind i64) (seq int) (n i64)) -> i64 !ffi
+  (fc/wr-u32! h 0 1447316801)
+  (fc/wr-u8! h 4 kind)
+  (ffi-write-u64 h 5 seq)
+  (fc/wr-u32! h 13 n)
+  0)
+
+;; Write all n bytes from native buffer p to fd; returns t on success.
+(def- wr-all ((fd i64) (p int) (n i64)) -> bool !ffi
+  (if (fx<= n 0)
+    t
+    (let ((g (p-write fd p n)))
+      (if (fx<= g 0) nil (wr-all fd (fc/ptr-add p g) (fx- n g))))))
+
+;; Write all bytes of an Alien string to fd; returns t on success.
+(def- wr-str ((fd i64) (s-in str)) -> bool (!io !ffi)
+  (let ((n (len s-in)))
+    (if (= n 0)
+      t
+      (let* ((buf (fc/xalloc n))
+             (_ (ffi-write-bytes buf n s-in))
+             (ok (wr-all fd buf n)))
+        (fc/xfree buf)
+        ok))))
+
+;; Read exactly n bytes from fd before deadline-ns; returns 1 ok, 0 timeout, -1 EOF/error.
+(def- rd-all-until ((fd i64) (p int) (n i64) (dl i64)) -> i64 !ffi
+  (if (fx<= n 0)
+    1
+    (let ((left (- dl (p-ns-now))))
+      (if (<= left 0)
+        0
+        (let* ((ms (/ (+ left 999999) 1000000))
+               (r (p-poll-in fd ms)))
+          (if (fx<= r 0)
+            (if (fx= r 0) 0 -1)
+            (let ((g (p-read fd p n)))
+              (if (fx<= g 0) -1 (rd-all-until fd (fc/ptr-add p g) (fx- n g) dl)))))))))
+
+;; Read exactly n bytes from fd within ms milliseconds; returns 1 ok, 0 timeout, -1 EOF/error.
+(def- rd-all ((fd i64) (p int) (n i64) (ms i64)) -> i64 !ffi
+  (rd-all-until fd p n (+ (p-ns-now) (* ms 1000000))))
+
+;; Read one newline-terminated line from fd into scratch buffer; returns (pair ok line).
+(def- rd-line-loop ((fd i64) (buf int) (i i64) (cap i64) (dl i64)) -> (pair bool str) !ffi
+  (if (fx>= (fx+ i 1) cap)
+    (cons nil "")
+    (let ((r (rd-all-until fd (fc/ptr-add buf i) 1 dl)))
+      (cond
+        ((not (fx= r 1)) (cons nil ""))
+        ((fx= (fc/rd-u8 buf i) 10)
+         (cons t (if (fx= i 0) "" (ffi-read-str buf i))))
+        (t (rd-line-loop fd buf (fx+ i 1) cap dl))))))
+
+;; Read one newline-terminated line from fd within ms milliseconds; returns (pair ok line).
+(def- rd-line ((fd i64) (ms i64)) -> (pair bool str) (!io !ffi)
+  (let* ((buf (fc/xalloc 512))
+         (res (rd-line-loop fd buf 0 512 (+ (p-ns-now) (* ms 1000000)))))
+    (fc/xfree buf)
+    res))
+
+;; Parse unsigned decimal integer starting at index i in line; returns (pair ok val).
+(def- parse-uint-loop ((line str) (i i64) (n i64) (acc i64) (got bool)) -> (pair bool i64)
+  (if (>= i n)
+    (cons got acc)
+    (let ((c (byte line i)))
+      (if (and (>= c 48) (<= c 57))
+        (parse-uint-loop line (+ i 1) n (+ (* acc 10) (- c 48)) t)
+        (cons got acc)))))
+
+;; Parse a signed decimal integer starting at index i; returns (pair ok val).
+(def- parse-int-at ((line str) (i i64)) -> (pair bool i64)
+  (let ((n (len line)))
+    (cond
+      ((>= i n) (cons nil 0))
+      ((= (byte line i) 45)
+       (let ((r (parse-uint-loop line (+ i 1) n 0 nil)))
+         (cons (car r) (- 0 (cdr r)))))
+      (t (parse-uint-loop line i n 0 nil)))))
+
+;; Skip ASCII spaces starting at index i in line.
+(def- skip-sp ((line str) (i i64)) -> i64
+  (if (and (< i (len line)) (= (byte line i) 32))
+    (skip-sp line (+ i 1))
+    i))
+
+;; Parse "LISTEN <port>" -> port > 0 or 0.
+(def- parse-listen ((line str)) -> i64
+  (if (not (starts-with? line "LISTEN "))
+    0
+    (let ((r (parse-int-at line 7)))
+      (if (and (car r) (> (cdr r) 0)) (cdr r) 0))))
+
+;; Parse "OK <sent> <us>" -> (pair ok sent).
+(def- parse-ok-sent ((line str) (need-two bool)) -> (pair bool i64)
+  (if (not (starts-with? line "OK "))
+    (cons nil -1)
+    (let* ((r1 (parse-int-at line 3)))
+      (cond
+        ((not (car r1)) (cons nil -1))
+        ((not need-two) (cons t (cdr r1)))
+        (t
+         (let* ((sp (string-find line " " 3)))
+           (if (< sp 0)
+             (cons nil -1)
+             (let ((r2 (parse-int-at line (skip-sp line sp))))
+               (cons (car r2) (cdr r1))))))))))
+
+;; Build NUL-separated argv byte string from list of argument strings.
+(def- pack-argv ((xs (list str)) (acc (list str))) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (pack-argv (cdr xs) (cons (bytes-byte 0) (cons (car xs) acc)))))
+
+;; Spawn child process returning 12-byte Proc buffer [0:pid, 4:in, 8:out].
+(def- spawn-proc ((argv (list str))) -> int (!io !ffi)
+  (let* ((pr (fc/xalloc 12))
+         (fds (fc/xalloc 8))
+         (packed (pack-argv argv nil))
+         (n (len packed))
+         (abuf (fc/xalloc (if (> n 0) n 1))))
+    (if (> n 0) (ffi-write-bytes abuf n packed) nil)
+    (fc/wr-i32! pr 0 -1) (fc/wr-i32! pr 4 -1) (fc/wr-i32! pr 8 -1)
+    (let ((pid (p-spawn abuf (len argv) fds)))
+      (if (> pid 0)
+        (progn (fc/wr-i32! pr 0 pid) (fc/wr-i32! pr 4 (fc/rd-i32 fds 0)) (fc/wr-i32! pr 8 (fc/rd-i32 fds 4)))
+        nil))
+    (fc/xfree abuf) (fc/xfree fds)
+    pr))
+
+;; Close pipes on Proc and free the 12-byte struct.
+(def- close-proc ((pr int)) -> i64 !ffi
+  (let ((ifd (fc/rd-i32 pr 4))
+        (ofd (fc/rd-i32 pr 8)))
+    (if (>= ifd 0) (p-close ifd) nil)
+    (if (>= ofd 0) (p-close ofd) nil)
+    (fc/wr-i32! pr 4 -1) (fc/wr-i32! pr 8 -1)
+    (fc/xfree pr)
+    0))
+
+;; Send "Q\n" to Proc, wait up to 3 s for exit, then close and free Proc.
+(def- stop-proc ((pr int)) -> i64 (!io !ffi)
+  (let ((pid (fc/rd-i32 pr 0))
+        (ifd (fc/rd-i32 pr 4)))
+    (if (> pid 0)
+      (progn (if (>= ifd 0) (wr-str ifd "Q\n") nil)
+             (p-wait-exit pid 3000)
+             0)
+      0)
+    (close-proc pr)))
+
+;; Write native bytes p[0..n) to path; returns t on success.
+(def- write-native ((path str) (p int) (n i64)) -> bool (!io !fs-rw !ffi)
+  (let ((s-out (if (> n 0) (ffi-read-str p n) "")))
+    (write-file path s-out)
+    t))
+
+;; Read exact 32-byte key file into native buffer key[0..32); returns t iff exact length 32.
+(def- read-key ((path str) (key int)) -> bool (!io !fs-ro !ffi)
+  (let ((sl (fc/slurp-file-bytes path)))
+    (if (and (not (= (car sl) 0)) (= (cdr sl) 32))
+      (progn (fc/c-memcpy key (car sl) 32) (fc/xfree (car sl)) t)
+      (progn (if (not (= (car sl) 0)) (fc/xfree (car sl)) 0) nil))))
+
+;; Fill native buffer p[0..n) with deterministic pattern (i*7 + salt) & 255.
+(def- fill-buf-loop ((p int) (i i64) (n i64) (salt i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (fc/wr-u8! p i (fxand (fx+ (fx* i 7) salt) 255))
+           (fill-buf-loop p (fx+ i 1) n salt))))
+
+;; Allocate a 56-byte Cli struct [0:fd, 8:ctr, 16:kc[32], 48:sid[8]] initialized closed.
+(def- cli-new () -> int (!io !ffi)
+  (let ((c (fc/xalloc 56)))
+    (ffi-memset c 0 56) (fc/wr-i32! c 0 -1) c))
+
+;; Close socket in Cli struct (leaving struct allocated).
+(def- cli-close ((c int)) -> i64 !ffi
+  (let ((fd (fc/rd-i32 c 0)))
+    (if (>= fd 0) (p-close fd) nil)
+    (fc/wr-i32! c 0 -1)
+    0))
+
+;; Perform AMDV v2 HELLO + AUTH handshake on port into Cli c; returns fd >= 0 or -1.
+(def- auth-as ((port i64) (key int) (prev-sid-in int) (r int) (mac-r int) (c int)) -> i64 (!io !ffi)
+  (let* ((psid (fc/xalloc 8))
+         (h (fc/xalloc 61))
+         (a (fc/xalloc 89))
+         (nc (fc/xalloc 32))
+         (k (fc/xalloc 32))
+         (m (fc/xalloc 90)))
+    (fc/c-memcpy psid prev-sid-in 8)
+    (ffi-memset c 0 56)
+    (let ((fd (p-dial port)))
+      (fc/wr-i32! c 0 fd)
+      (let ((res
+              (if (or (< fd 0) (not (fx= (rd-all fd h 61 1000) 1))
+                      (not (fx= (fc/rd-u32 h 0) 1447316801)) (not (fx= (fc/rd-u8 h 4) 6))
+                      (not (fx= (fc/rd-u32 h 13) 44)) (not (fx= (fc/rd-u32 h 17) 2)))
+                (progn (if (>= fd 0) (p-close fd) nil) (fc/wr-i32! c 0 -1) -1)
+                (progn
+                  (fc/c-memcpy (fc/ptr-add c 48) (fc/ptr-add h 21) 8)
+                  (p-random nc 32)
+                  (if (not (= key 0)) (fc/c-memcpy k key 32) (p-random k 32))
+                  (put-hdr a 7 r 72)
+                  (fc/c-memcpy (fc/ptr-add a 17) nc 32)
+                  (fc/c-memcpy (fc/ptr-add a 49) psid 8)
+                  (ffi-write-bytes m 10 "AMDV2 auth")
+                  (fc/c-memcpy (fc/ptr-add m 10) (fc/ptr-add h 29) 32)
+                  (fc/c-memcpy (fc/ptr-add m 42) nc 32)
+                  (fc/c-memcpy (fc/ptr-add m 74) psid 8)
+                  (ffi-write-u64 m 82 mac-r)
+                  (c-hmac k 32 m 90 (fc/ptr-add a 57))
+                  (ffi-write-bytes m 10 "AMDV2 conn")
+                  (c-hmac k 32 m 74 (fc/ptr-add c 16))
+                  (if (wr-all fd a 89)
+                    fd
+                    (progn (p-close fd) (fc/wr-i32! c 0 -1) -1))))))
+        (fc/xfree m) (fc/xfree k) (fc/xfree nc) (fc/xfree a) (fc/xfree h) (fc/xfree psid)
+        res))))
+
+;; Perform normal AMDV v2 AUTH where resume == mac_resume.
+(def- auth ((port i64) (key int) (prev-sid int) (r int) (c int)) -> i64 (!io !ffi)
+  (auth-as port key prev-sid r r c))
+
+;; Read and HMAC-verify one frame into 24-byte Fr [0:kind, 4:len, 8:seq, 16:p]; returns 1 ok, 0 to, -1 err, -2 bad.
+(def- next-fr ((c int) (f int) (ms i64)) -> i64 (!io !ffi)
+  (let* ((h (fc/xalloc 17))
+         (fd (fc/rd-i32 c 0))
+         (r (rd-all fd h 17 ms)))
+    (if (not (fx= r 1))
+      (progn (fc/xfree h) r)
+      (let* ((kind (fc/rd-u8 h 4))
+             (seq (fc/rd-u64 h 5))
+             (flen (fc/rd-u32 h 13)))
+        (fc/wr-u8! f 0 kind) (fc/wr-u32! f 4 flen) (ffi-write-u64 f 8 seq)
+        (if (or (not (fx= (fc/rd-u32 h 0) 1447316801)) (fx> flen 1048576))
+          (progn (fc/xfree h) -2)
+          (let* ((oldp (ffi-read-ptr f 16))
+                 (_ (if (not (= oldp 0)) (fc/xfree oldp) 0))
+                 (p (fc/xalloc (if (fx> flen 0) flen 1)))
+                 (_2 (ffi-write-ptr f 16 p))
+                 (tag (fc/xalloc 32))
+                 (want (fc/xalloc 32))
+                 (dg (fc/xalloc 32))
+                 (m (fc/xalloc 57))
+                 (ok-io (and (or (fx= flen 0) (fx= (rd-all fd p flen ms) 1))
+                             (fx= (rd-all fd tag 32 ms) 1)))
+                 (res (if (not ok-io)
+                        -1
+                        (let ((ctr (fc/rd-u64 c 8)))
+                          (ffi-write-u64 c 8 (+ ctr 1))
+                          (c-sha256 p flen dg)
+                          (ffi-write-u64 m 0 ctr)
+                          (fc/c-memcpy (fc/ptr-add m 8) h 17)
+                          (fc/c-memcpy (fc/ptr-add m 25) dg 32)
+                          (c-hmac (fc/ptr-add c 16) 32 m 57 want)
+                          (if (fx= (fc/c-memcmp tag want 32) 0) 1 -2)))))
+            (fc/xfree m) (fc/xfree dg) (fc/xfree want) (fc/xfree tag) (fc/xfree h)
+            res))))))
+
+;; Free payload pointer inside Fr and the 24-byte Fr struct itself.
+(def- fr-free ((f int)) -> i64 !ffi
+  (let ((p (ffi-read-ptr f 16)))
+    (if (not (= p 0)) (fc/xfree p) 0)
+    (fc/xfree f)))
+
+;; Expect exact frame (kind, seq, n bytes matching p if p != 0) on Cli c within 1500 ms.
+(def- expect-fr ((c int) (kind i64) (seq int) (p int) (n i64)) -> bool (!io !ffi)
+  (let* ((f (fc/xalloc 24))
+         (_ (ffi-memset f 0 24))
+         (rc (next-fr c f 1500))
+         (gk (fc/rd-u8 f 0))
+         (gs (fc/rd-u64 f 8))
+         (gl (fc/rd-u32 f 4))
+         (gp (ffi-read-ptr f 16))
+         (ok (and (fx= rc 1) (fx= gk kind) (= gs seq) (fx= gl n)
+                  (or (= p 0) (fx= n 0) (fx= (fc/c-memcmp gp p n) 0)))))
+    (if (not ok)
+      (print-err (cat "  wanted kind=" (str kind) " seq=" (str seq) " len=" (str n)
+                      ", got kind=" (str gk) " seq=" (str gs) " len=" (str gl)))
+      nil)
+    (fr-free f)
+    ok))
+
+;; Expect K_PING SYNC frame for head sequence number.
+(def- expect-sync ((c int) (head int)) -> bool (!io !ffi)
+  (expect-fr c 5 head 0 0))
+
+;; True iff peer closes fd cleanly without sending a single byte within ms milliseconds.
+(def- closed-quiet ((fd i64) (ms i64)) -> bool (!io !ffi)
+  (let* ((b (fc/xalloc 1))
+         (r (rd-all fd b 1 ms)))
+    (fc/xfree b)
+    (fx= r -1)))
+
+;; True iff fd drains to EOF before deadline-ns.
+(def- drains-loop ((fd i64) (b int) (dl i64)) -> bool !ffi
+  (cond
+    ((>= (p-ns-now) dl) nil)
+    ((fx<= (p-poll-in fd 10) 0) (drains-loop fd b dl))
+    (t
+     (let ((g (p-read fd b 4096)))
+       (if (fx<= g 0) t (drains-loop fd b dl))))))
+
+;; True iff fd drains to EOF within ms milliseconds.
+(def- drains-to-eof ((fd i64) (ms i64)) -> bool (!io !ffi)
+  (let* ((b (fc/xalloc 4096))
+         (ok (drains-loop fd b (+ (p-ns-now) (* ms 1000000)))))
+    (fc/xfree b)
+    ok))
+
+;; Read hub stdout lines skipping "W " notices until "OK <sent> <us>".
+(def- hub-wait-ok ((ofd i64)) -> (pair bool i64) (!io !ffi)
+  (let ((ln (rd-line ofd 2000)))
+    (cond
+      ((not (car ln)) (cons nil -1))
+      ((starts-with? (cdr ln) "W ") (hub-wait-ok ofd))
+      (t (parse-ok-sent (cdr ln) t)))))
+
+;; Send a command line + optional payload + optional snapshot image to hub; returns (pair ok sent).
+(def- hub-cmd ((h int) (line str) (p int) (n i64) (img int) (ni i64)) -> (pair bool i64) (!io !ffi)
+  (let ((ifd (fc/rd-i32 h 4))
+        (ofd (fc/rd-i32 h 8)))
+    (if (and (wr-str ifd line)
+             (or (= n 0) (wr-all ifd p n))
+             (or (= ni 0) (wr-all ifd img ni)))
+      (hub-wait-ok ofd)
+      (cons nil -1))))
+
+;; Send a P command to hub; returns sent count >= 0 or -1 on failure.
+(def- push-cmd ((h int) (kind i64) (seq int) (p int) (n i64) (img int) (ni i64)) -> i64 (!io !ffi)
+  (let* ((line (if (> ni 0)
+                 (cat "P " (str kind) " " (str seq) " " (str n) " " (str ni) "\n")
+                 (cat "P " (str kind) " " (str seq) " " (str n) "\n")))
+         (r (hub-cmd h line p n img ni)))
+    (if (car r) (cdr r) -1)))
+
+;; Hub watch checks: sibling ignore + direct write (<5ms) + atomic rename (<5ms).
+(def- watch-checks ((h int) (dir str)) -> i64 (!io !fs-rw !ffi)
+  (let* ((tgt (cat dir "/target.aln"))
+         (tmp (cat dir "/tmp.aln"))
+         (oth (cat dir "/other.aln"))
+         (ofd (fc/rd-i32 h 8)))
+    (write-file oth "ignore\n")
+    (tcheck (fx= (p-poll-in ofd 15) 0) "watch ignores a sibling file")
+    (let* ((t0 (p-ns-now))
+           (_ (write-file tgt "v1_direct\n"))
+           (l1 (rd-line ofd 1000))
+           (wd (/ (- (p-ns-now) t0) 1000))
+           (ok1 (and (car l1) (starts-with? (cdr l1) "W ")))
+           (_2 (write-file tmp "v2_atomic\n"))
+           (t1 (p-ns-now))
+           (rn (p-rename tmp tgt))
+           (l2 (rd-line ofd 1000))
+           (wa (/ (- (p-ns-now) t1) 1000))
+           (ok (and ok1 (fx= rn 0) (car l2) (starts-with? (cdr l2) "W ") (< wd 5000) (< wa 5000))))
+      (if (not (tcheck ok "inotify direct/atomic watch (<5ms)"))
+        (print-err (cat "  wake direct=" (str wd) " atomic=" (str wa) " us"))
+        (print (cat "  wake_direct_us=" (str wd) " wake_atomic_us=" (str wa))))
+      0)))
+
+;; Hub 2-client broadcast checks (initial image, FULL, raw AMDV DELTA, DIAG, eviction, PING).
+(def- broadcast-checks ((h int) (port i64) (key int) (c1 int) (c2 int) (img0 int) (zsid int)) -> i64 (!io !ffi)
+  (let* ((p1 (fc/xalloc 512)) (p2 (fc/xalloc 128)) (p4 (fc/xalloc 64))
+         (raw (fc/xalloc 145)) (diag "app.aln:12:4: undefined symbol") (dl (len diag))
+         (dbuf (fc/xalloc dl)))
+    (fill-buf-loop p1 0 512 3) (fill-buf-loop p2 0 128 5) (fill-buf-loop p4 0 64 1)
+    (ffi-write-bytes dbuf dl diag)
+    (tcheck (and (>= (auth port key zsid 0 c1) 0) (>= (auth port key zsid 0 c2) 0)
+                 (expect-fr c1 1 0 img0 64) (expect-sync c1 0)
+                 (expect-fr c2 1 0 img0 64) (expect-sync c2 0))
+            "fresh clients get the initial image, then SYNC")
+    (let* ((t0 (p-ns-now))
+           (ok1 (and (= (push-cmd h 1 101 p1 512 0 0) 2)
+                     (expect-fr c1 1 101 p1 512) (expect-fr c2 1 101 p1 512)))
+           (e1 (/ (- (p-ns-now) t0) 1000))
+           (_ (put-hdr raw 2 102 128))
+           (_2 (fc/c-memcpy (fc/ptr-add raw 17) p2 128))
+           (t1 (p-ns-now))
+           (ok2 (and ok1 (wr-all (fc/rd-i32 h 4) raw 145)))
+           (ln (if ok2 (rd-line (fc/rd-i32 h 8) 1000) (cons nil "")))
+           (ps (if (car ln) (parse-ok-sent (cdr ln) nil) (cons nil -1)))
+           (ok3 (and ok2 (car ps) (= (cdr ps) 2)
+                     (expect-fr c1 2 102 p2 128) (expect-fr c2 2 102 p2 128)))
+           (e2 (/ (- (p-ns-now) t1) 1000))
+           (maxe (if (> e2 e1) e2 e1))
+           (ok4 (and ok3 (= (push-cmd h 3 103 dbuf dl 0 0) 2)
+                     (expect-fr c1 3 103 dbuf dl) (expect-fr c2 3 103 dbuf dl))))
+      (if (not (tcheck (and ok4 (< maxe 15000))
+                       "AMDV v2 2-client broadcast of FULL, raw DELTA and DIAG with verified tags"))
+        (print-err (cat "  max_e2e_us=" (str maxe))) nil)
+      (cli-close c1) (p-sleep-ms 25)
+      (tcheck (and (= (push-cmd h 1 104 p4 64 0 0) 1) (expect-fr c2 1 104 p4 64)
+                   (= (push-cmd h 5 105 0 0 0 0) 1) (expect-fr c2 5 105 0 0))
+              "closed client evicted; PING delivered")
+      (fc/xfree dbuf) (fc/xfree raw) (fc/xfree p4) (fc/xfree p2) (fc/xfree p1)
+      0)))
+
+;; Dial n silent sockets into native i32 array fds[0..n).
+(def- dial-silent-loop ((port i64) (fds int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (fc/wr-i32! fds (fx* i 4) (p-dial port))
+           (dial-silent-loop port fds (fx+ i 1) n))))
+
+;; Verify all n silent sockets receive HELLO and close quietly before AUTH deadline.
+(def- check-silent-loop ((fds int) (b int) (i i64) (n i64) (ok bool)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    ok
+    (let ((fd (fc/rd-i32 fds (fx* i 4))))
+      (if (< fd 0)
+        (check-silent-loop fds b (fx+ i 1) n nil)
+        (let ((q (and ok (not (fx= (rd-all fd b 61 3000) 0)) (closed-quiet fd 3000))))
+          (p-close fd)
+          (check-silent-loop fds b (fx+ i 1) n q))))))
+
+;; Hub refusal checks: wrong key, forged resume MAC, garbage/HTTP peers, 20 silent sockets.
+(def- refusal-checks ((h int) (port i64) (key int) (c2 int) (zsid int)) -> i64 (!io !ffi)
+  (let ((bad (cli-new)) (late (cli-new)) (junk (fc/xalloc 20480)) (hello (fc/xalloc 61))
+        (silent (fc/xalloc 80)))
+    (tcheck (and (>= (auth port 0 zsid 0 bad) 0) (closed-quiet (fc/rd-i32 bad 0) 1000))
+            "AUTH under a wrong key is closed with no frame")
+    (cli-close bad)
+    (tcheck (and (>= (auth-as port key zsid 6 5 bad) 0) (closed-quiet (fc/rd-i32 bad 0) 1000))
+            "AUTH whose proof covers another resume point is closed")
+    (cli-close bad)
+    (ffi-memset junk 88 20480)
+    (let* ((spam (p-dial port)) (web (p-dial port))
+           (ok (and (>= spam 0) (fx= (rd-all spam hello 61 1000) 1) (> (p-send-nosig spam junk 20480) 0)
+                    (>= web 0) (fx= (rd-all web hello 61 1000) 1)
+                    (wr-str web "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    (= (push-cmd h 5 106 0 0 0 0) 1) (expect-fr c2 5 106 0 0)
+                    (closed-quiet spam 1000) (closed-quiet web 1000))))
+      (if (>= spam 0) (p-close spam) nil) (if (>= web 0) (p-close web) nil)
+      (tcheck ok "garbage and HTTP peers are dropped without frames and never counted"))
+    (dial-silent-loop port silent 0 20)
+    (p-sleep-ms 20)
+    (tcheck (and (>= (auth port key (fc/ptr-add c2 48) 104 late) 0) (expect-sync late 104)
+                 (= (push-cmd h 5 107 0 0 0 0) 2)
+                 (expect-fr c2 5 107 0 0) (expect-fr late 5 107 0 0))
+            "20 unauthenticated sockets do not keep a keyed client out")
+    (let* ((t0 (p-ns-now))
+           (q (check-silent-loop silent hello 0 20 t))
+           (dt (/ (- (p-ns-now) t0) 1000000)))
+      (tcheck (and q (< dt 3500)) "silent sockets are closed by the AUTH deadline"))
+    (cli-close late)
+    (fc/xfree silent) (fc/xfree hello) (fc/xfree junk) (fc/xfree late) (fc/xfree bad)
+    0))
+
+;; Push 72 deltas to roll the 64-frame catch-up ring past seq 109.
+(def- push-ring-loop ((h int) (big int) (i2 int) (i i64) (seq int)) -> bool (!io !ffi)
+  (if (fx>= i 72)
+    t
+    (progn
+      (fc/wr-u8! big 0 i) (fc/wr-u8! i2 0 i)
+      (if (>= (push-cmd h 2 seq big 8 i2 97) 0)
+        (push-ring-loop h big i2 (fx+ i 1) (+ seq 1))
+        nil))))
+
+;; Hub catch-up checks: ring replay, delta replay, snapshot fallback, up-to-date SYNC, REPLAY kind, S barrier.
+(def- catchup-checks ((h int) (port i64) (key int) (c2 int) (zsid int)) -> i64 (!io !ffi)
+  (let* ((sid (fc/xalloc 8)) (other (fc/xalloc 8)) (d1 (fc/xalloc 40)) (d2 (fc/xalloc 41))
+         (i1 (fc/xalloc 96)) (i2 (fc/xalloc 97)) (p4 (fc/xalloc 64)) (big (fc/xalloc 8))
+         (diag "app.aln:12:4: undefined symbol") (dl (len diag)) (dbuf (fc/xalloc dl))
+         (c (cli-new)))
+    (fc/c-memcpy sid (fc/ptr-add c2 48) 8) (p-random other 8)
+    (fill-buf-loop d1 0 40 9) (fill-buf-loop d2 0 41 11) (fill-buf-loop i1 0 96 13)
+    (fill-buf-loop i2 0 97 17) (fill-buf-loop p4 0 64 1) (fill-buf-loop big 0 8 2)
+    (ffi-write-bytes dbuf dl diag)
+    (tcheck (and (>= (auth port key sid 102 c) 0)
+                 (expect-fr c 3 103 dbuf dl) (expect-fr c 1 104 p4 64) (expect-sync c 104))
+            "reconnect inside the ring replays exactly the missed frames")
+    (cli-close c)
+    (tcheck (and (= (push-cmd h 2 108 d1 40 i1 96) 1) (= (push-cmd h 2 109 d2 41 i2 97) 1)
+                 (>= (auth port key sid 104 c) 0)
+                 (expect-fr c 2 108 d1 40) (expect-fr c 2 109 d2 41) (expect-sync c 109))
+            "missed DELTA_AMDP epochs replay in order")
+    (cli-close c)
+    (let* ((s1 (and (>= (auth port key zsid 0 c) 0) (expect-fr c 1 109 i2 97) (expect-sync c 109)))
+           (_ (cli-close c))
+           (s2 (and s1 (>= (auth port key other 109 c) 0) (expect-fr c 1 109 i2 97) (expect-sync c 109)))
+           (_2 (cli-close c))
+           (s3 (and s2 (>= (auth port key sid 100000 c) 0) (expect-fr c 1 109 i2 97) (expect-sync c 109))))
+      (cli-close c)
+      (tcheck s3 "fresh, foreign-session and future resume points get the post-delta image"))
+    (tcheck (and (>= (auth port key sid 109 c) 0) (expect-sync c 109) (not (closed-quiet (fc/rd-i32 c 0) 50)))
+            "an up-to-date client gets only SYNC")
+    (cli-close c)
+    (let ((ok-ring (and (push-ring-loop h big i2 0 110)
+                        (>= (auth port key sid 109 c) 0)
+                        (expect-fr c 1 181 i2 97) (expect-sync c 181))))
+      (cli-close c)
+      (tcheck ok-ring "a client behind the 64-frame ring falls back to the newest image"))
+    (let* ((r1 (and (>= (push-cmd h 4 182 i1 96 0 0) 0)
+                    (>= (auth port key zsid 0 c) 0) (expect-fr c 4 182 i1 96) (expect-sync c 182)))
+           (_ (cli-close c))
+           (sr (hub-cmd h "S 187 64\n" p4 64 0 0))
+           (r2 (and r1 (car sr) (= (cdr sr) 0) (>= (auth port key sid 182 c) 0)
+                    (expect-fr c 1 187 p4 64) (expect-sync c 187))))
+      (cli-close c)
+      (tcheck r2 "REPLAY_AMBC images keep their kind; an S image is a catch-up barrier"))
+    (fc/xfree c) (fc/xfree dbuf) (fc/xfree big) (fc/xfree p4) (fc/xfree i2)
+    (fc/xfree i1) (fc/xfree d2) (fc/xfree d1) (fc/xfree other) (fc/xfree sid)
+    0))
+
+;; Check one malformed P command stops the hub with rc 1 and no OK line.
+(def- check-malformed-p ((tool str) (key2 str) (cmd str)) -> bool (!io !ffi)
+  (let* ((g (spawn-proc (list tool "push-hub" "0" "--key" key2)))
+         (pid (fc/rd-i32 g 0))
+         (ln (if (> pid 0) (rd-line (fc/rd-i32 g 8) 3000) (cons nil "")))
+         (sent (and (> pid 0) (car ln) (starts-with? (cdr ln) "LISTEN ")
+                    (wr-str (fc/rd-i32 g 4) cmd)))
+         (_ (if (and (not sent) (>= (fc/rd-i32 g 4) 0))
+              (progn (p-close (fc/rd-i32 g 4)) (fc/wr-i32! g 4 -1)) nil))
+         (rc (if (> pid 0) (p-wait-exit pid 2000) -1))
+         (unexp (if (>= (fc/rd-i32 g 8) 0) (car (rd-line (fc/rd-i32 g 8) 100)) nil)))
+    (close-proc g)
+    (and sent (= rc 1) (not unexp))))
+
+;; Run hub mode: key permissions, watch, broadcast, refusal, catch-up, and exit guards.
+(def- hub-mode ((tool str) (dir str)) -> i64 (!io !fs-ro !fs-rw !ffi)
+  (let* ((tgt (cat dir "/target.aln")) (keyp (cat dir "/push.key")) (key2 (cat dir "/provisioned.key"))
+         (_ (write-file tgt "v0\n"))
+         (h (spawn-proc (list tool "push-hub" "0" "--watch" tgt "--key-out" keyp)))
+         (ln (if (> (fc/rd-i32 h 0) 0) (rd-line (fc/rd-i32 h 8) 3000) (cons nil "")))
+         (port (if (car ln) (parse-listen (cdr ln)) 0)))
+    (if (= port 0)
+      (progn (close-proc h) (tcheck nil "push-hub startup") 1)
+      (let* ((key (fc/xalloc 32)) (img0 (fc/xalloc 64)) (p4 (fc/xalloc 4))
+             (zsid (fc/xalloc 8)) (c1 (cli-new)) (c2 (cli-new)) (c (cli-new)))
+        (ffi-memset zsid 0 8)
+        (fc/wr-u8! p4 0 1) (fc/wr-u8! p4 1 2) (fc/wr-u8! p4 2 3) (fc/wr-u8! p4 3 4)
+        (tcheck (and (read-key keyp key) (= (p-file-mode keyp) 384))
+                "--key-out writes a 32-byte 0600 key")
+        (watch-checks h dir)
+        (fill-buf-loop img0 0 64 21)
+        (let ((sr (hub-cmd h "S 0 64\n" img0 64 0 0)))
+          (tcheck (and (car sr) (= (cdr sr) 0)) "S stores the initial image without a broadcast"))
+        (broadcast-checks h port key c1 c2 img0 zsid)
+        (refusal-checks h port key c2 zsid)
+        (catchup-checks h port key c2 zsid)
+        (tcheck (and (wr-str (fc/rd-i32 h 4) "P 1 5 4\n") (wr-all (fc/rd-i32 h 4) p4 4)
+                     (= (p-wait-exit (fc/rd-i32 h 0) 2000) 1) (drains-to-eof (fc/rd-i32 c2 0) 1000))
+                "a seq that does not advance stops the hub (rc 1) and closes clients")
+        (cli-close c2) (close-proc h)
+        (let* ((wrote (write-native key2 key 32))
+               (_ (p-chmod key2 420))
+               (g1 (spawn-proc (list tool "push-hub" "0" "--key" key2))))
+          (tcheck (and wrote (> (fc/rd-i32 g1 0) 0) (= (p-wait-exit (fc/rd-i32 g1 0) 2000) 1))
+                  "a group/other-readable --key file is refused")
+          (close-proc g1))
+        (p-chmod key2 384)
+        (let* ((g2 (spawn-proc (list tool "push-hub" "0" "--key" key2)))
+               (l2 (if (> (fc/rd-i32 g2 0) 0) (rd-line (fc/rd-i32 g2 8) 3000) (cons nil "")))
+               (p2 (if (car l2) (parse-listen (cdr l2)) 0))
+               (ok1 (and (> p2 0) (>= (auth p2 key zsid 0 c) 0) (expect-sync c 0))))
+          (p-close (fc/rd-i32 g2 4)) (fc/wr-i32! g2 4 -1)
+          (tcheck (and ok1 (= (p-wait-exit (fc/rd-i32 g2 0) 2000) 0) (closed-quiet (fc/rd-i32 c 0) 1000))
+                  "a 0600 --key file serves; stdin EOF stops the hub cleanly")
+          (cli-close c) (close-proc g2))
+        (tcheck (and (check-malformed-p tool key2 "P 1 4 2 2 999\nABCD")
+                     (check-malformed-p tool key2 "P 1 4 2 2 \nABCD"))
+                "a P command with a fifth field or a trailing space stops the hub (rc 1, no OK)")
+        (let ((g3 (spawn-proc (list tool "push-hub" "0"))))
+          (tcheck (and (> (fc/rd-i32 g3 0) 0) (= (p-wait-exit (fc/rd-i32 g3 0) 2000) 2))
+                  "push-hub without a key option refuses to start")
+          (close-proc g3))
+        (fc/xfree c) (fc/xfree c2) (fc/xfree c1) (fc/xfree zsid) (fc/xfree p4) (fc/xfree img0) (fc/xfree key)
+        (if (= (fc/c-slot-get 10) 0) 0 1)))))
+
+;; Wait up to 50 stdout lines on daemon Proc for a line starting with prefix.
+(def- daemon-line-loop ((ofd i64) (pfx str) (i i64)) -> (pair bool str) (!io !ffi)
+  (if (fx>= i 50)
+    (cons nil "")
+    (let ((ln (rd-line ofd 8000)))
+      (cond
+        ((not (car ln)) (cons nil ""))
+        ((starts-with? (cdr ln) pfx) ln)
+        (t (daemon-line-loop ofd pfx (fx+ i 1)))))))
+
+;; Replace first occurrence of from with to in app via atomic rename; returns t on success.
+(def- edit-file ((app str) (from str) (to str)) -> bool (!io !fs-ro !fs-rw !ffi)
+  (let* ((sl (fc/slurp-file-bytes app)))
+    (if (= (car sl) 0)
+      nil
+      (let* ((txt (ffi-read-str (car sl) (cdr sl)))
+             (_ (fc/xfree (car sl)))
+             (pos (string-find txt from 0)))
+        (if (< pos 0)
+          nil
+          (let* ((out (cat (sub txt 0 pos) to (sub txt (+ pos (len from)) (len txt))))
+                 (tmp (cat app ".save")))
+            (write-file tmp out)
+            (fx= (p-rename tmp app) 0)))))))
+
+;; Read next code frame expecting exact kind and seq within 8000 ms.
+(def- next-code ((c int) (f int) (kind i64) (seq int)) -> bool (!io !ffi)
+  (let ((r (next-fr c f 8000)))
+    (if (and (fx= r 1) (fx= (fc/rd-u8 f 0) kind) (= (fc/rd-u64 f 8) seq))
+      t
+      (progn (print-err (cat "  wanted kind=" (str kind) " seq=" (str seq)
+                             ", got rc=" (str r) " kind=" (str (fc/rd-u8 f 0))
+                             " seq=" (str (fc/rd-u64 f 8))))
+             nil))))
+
+;; Apply one AMDP delta frame to base[0..blen); returns (pair ptr len) or (pair 0 0).
+(def- apply-delta ((base int) (blen i64) (d int)) -> (pair int i64) (!io !ffi)
+  (let* ((dlen (fc/rd-u32 d 4))
+         (cap (+ blen (+ (* 2 dlen) 4096)))
+         (out (fc/xalloc cap))
+         (ol (fc/xalloc 8))
+         (rc (c-apply-delta base blen (ffi-read-ptr d 16) dlen out cap ol))
+         (n (fc/rd-i64-fx ol 0)))
+    (fc/xfree ol)
+    (if (fx= rc 0) (cons out n) (progn (fc/xfree out) (cons 0 0)))))
+
+;; Run daemon mode: cold epoch 0, FAST AMDP delta, offline replay, byte-identical delta chain, DIAG_ERR, SIGTERM.
+(def- daemon-mode ((daemon str) (tool str) (src str) (dir str)) -> i64 (!io !fs-ro !fs-rw !ffi)
+  (let* ((app (cat dir "/daemon_app.aln")) (keyp (cat dir "/daemon.key"))
+         (sl (fc/slurp-file-bytes src)))
+    (if (= (car sl) 0)
+      (progn (tcheck nil "daemon fixture") 1)
+      (let* ((_ (write-native app (car sl) (cdr sl)))
+             (_2 (fc/xfree (car sl)))
+             (d (spawn-proc (list daemon app "--port" "0" "--tool" tool "--key-out" keyp "--delta")))
+             (ready (if (> (fc/rd-i32 d 0) 0) (daemon-line-loop (fc/rd-i32 d 8) "[dev] ready LISTEN " 0) (cons nil "")))
+             (port (if (car ready) (let ((r (parse-int-at (cdr ready) 19))) (if (car r) (cdr r) 0)) 0))
+             (key (fc/xalloc 32)) (zsid (fc/xalloc 8)))
+        (ffi-memset zsid 0 8)
+        (if (or (= port 0) (not (read-key keyp key)))
+          (progn
+            (if (> (fc/rd-i32 d 0) 0)
+              (progn (p-kill-term (fc/rd-i32 d 0)) (p-wait-exit (fc/rd-i32 d 0) 3000) 0)
+              0)
+            (fc/xfree zsid) (fc/xfree key) (close-proc d) (tcheck nil "daemon startup with --key-out") 1)
+          (let* ((c (cli-new)) (f0 (fc/xalloc 24)) (f1 (fc/xalloc 24)) (f2 (fc/xalloc 24))
+                 (f3 (fc/xalloc 24)) (full (fc/xalloc 24)))
+            (ffi-memset f0 0 24) (ffi-memset f1 0 24) (ffi-memset f2 0 24)
+            (ffi-memset f3 0 24) (ffi-memset full 0 24)
+            (let* ((ok0 (and (>= (auth port key zsid 0 c) 0) (next-code c f0 1 0)
+                             (> (fc/rd-u32 f0 4) 16) (expect-sync c 0)))
+                   (_ (tcheck ok0 "daemon: a fresh client gets the cold-compiled AMBC as epoch 0"))
+                   (l1 (if (and ok0 (edit-file app "\"Increment\"" "\"Pushed label\""))
+                         (daemon-line-loop (fc/rd-i32 d 8) "[dev] seq=1 " 0) (cons nil "")))
+                   (ok1 (and ok0 (car l1) (contains? (cdr l1) "kind=amdp") (next-code c f1 2 1)))
+                   (_ (tcheck ok1 "daemon: a FAST edit is pushed as DELTA_AMDP seq 1"))
+                   (_ (cli-close c))
+                   (l2 (if (and ok1 (edit-file app "Pushed label" "Second label"))
+                         (daemon-line-loop (fc/rd-i32 d 8) "[dev] seq=2 " 0) (cons nil "")))
+                   (l3 (if (and (car l2) (edit-file app "Second label" "Third label"))
+                         (daemon-line-loop (fc/rd-i32 d 8) "[dev] seq=3 " 0) (cons nil "")))
+                   (ok2 (and ok1 (car l2) (car l3) (>= (auth port key (fc/ptr-add c 48) 1 c) 0)
+                             (next-code c f2 2 2) (next-code c f3 2 3) (expect-sync c 3)))
+                   (_ (tcheck ok2 "daemon: reconnect replays the two deltas missed while offline"))
+                   (_ (cli-close c))
+                   (i1 (if ok2 (apply-delta (ffi-read-ptr f0 16) (fc/rd-u32 f0 4) f1) (cons 0 0)))
+                   (i2 (if (not (= (car i1) 0)) (apply-delta (car i1) (cdr i1) f2) (cons 0 0)))
+                   (i3 (if (not (= (car i2) 0)) (apply-delta (car i2) (cdr i2) f3) (cons 0 0)))
+                   (ok3 (and (not (= (car i3) 0)) (>= (auth port key zsid 0 c) 0) (next-code c full 1 3)
+                             (= (fc/rd-u32 full 4) (cdr i3))
+                             (fx= (fc/c-memcmp (ffi-read-ptr full 16) (car i3) (cdr i3)) 0)
+                             (expect-sync c 3))))
+              (tcheck ok3 "daemon: epoch 0 + replayed deltas == the image a fresh client gets")
+              (if (not (= (car i1) 0)) (fc/xfree (car i1)) 0)
+              (if (not (= (car i2) 0)) (fc/xfree (car i2)) 0)
+              (if (not (= (car i3) 0)) (fc/xfree (car i3)) 0)
+              (let* ((l4 (if (and ok3 (edit-file app "Third label" "Third label\" (oops"))
+                           (daemon-line-loop (fc/rd-i32 d 8) "[dev] seq=4 " 0) (cons nil "")))
+                     (ok4 (and ok3 (car l4) (contains? (cdr l4) "mode=err")
+                               (fx= (next-fr c f1 8000) 1) (fx= (fc/rd-u8 f1 0) 3) (= (fc/rd-u64 f1 8) 4))))
+                (tcheck ok4 "daemon: a compile error is pushed as DIAG_ERR")
+                (p-kill-term (fc/rd-i32 d 0))
+                (tcheck (and (>= (p-wait-exit (fc/rd-i32 d 0) 3000) 0) (closed-quiet (fc/rd-i32 c 0) 3000))
+                        "daemon exit stops its hub and closes clients")))
+            (cli-close c) (close-proc d)
+            (fr-free f0) (fr-free f1) (fr-free f2) (fr-free f3) (fr-free full)
+            (fc/xfree c) (fc/xfree zsid) (fc/xfree key)
+            (if (= (fc/c-slot-get 10) 0) 0 1)))))))
+
+;; One AM-RELOAD-V1 mutual-HMAC round over connected host socket cfd.
+(def- host-reload-round ((cfd i64) (hkey int) (seq int) (ambc int) (alen i64) (want-st i64)) -> bool (!io !ffi)
+  (let ((nh (fc/xalloc 16)) (nc (fc/xalloc 16)) (req (fc/xalloc 60)) (rep (fc/xalloc 36))
+        (want (fc/xalloc 32)) (dg (fc/xalloc 32)) (c2h (fc/xalloc 92)) (h2c (fc/xalloc 60)))
+    (let ((ok (if (not (fx= (rd-all cfd nh 16 3000) 1))
+                nil
+                (progn
+                  (p-random nc 16) (c-sha256 ambc alen dg)
+                  (ffi-write-bytes c2h 16 "AM-RELOAD-C2H-V1")
+                  (fc/c-memcpy (fc/ptr-add c2h 16) nh 16) (fc/c-memcpy (fc/ptr-add c2h 32) nc 16)
+                  (ffi-write-u64 c2h 48 seq) (fc/wr-u32! c2h 56 alen) (fc/c-memcpy (fc/ptr-add c2h 60) dg 32)
+                  (fc/c-memcpy req nc 16) (ffi-write-u64 req 16 seq) (fc/wr-u32! req 24 alen)
+                  (c-hmac hkey 32 c2h 92 (fc/ptr-add req 28))
+                  (if (or (not (wr-all cfd req 60)) (not (wr-all cfd ambc alen)) (not (fx= (rd-all cfd rep 36 3000) 1)))
+                    nil
+                    (let ((st (fc/rd-i32 rep 0)))
+                      (ffi-write-bytes h2c 16 "AM-RELOAD-H2C-V1")
+                      (fc/c-memcpy (fc/ptr-add h2c 16) nh 16) (fc/c-memcpy (fc/ptr-add h2c 32) nc 16)
+                      (ffi-write-u64 h2c 48 seq) (fc/wr-u32! h2c 56 st)
+                      (c-hmac hkey 32 h2c 60 want)
+                      (and (fx= st want-st) (fx= (fc/c-memcmp (fc/ptr-add rep 4) want 32) 0))))))))
+      (fc/xfree h2c) (fc/xfree c2h) (fc/xfree dg) (fc/xfree want)
+      (fc/xfree rep) (fc/xfree req) (fc/xfree nc) (fc/xfree nh)
+      ok)))
+
+;; Hardening part 1: FIFO --key refusal, malformed 80-byte AMBC mount/reload rejection + rollback + U64 seq > 2^60.
+(def- harden-host-reload ((tool str) (ambc-path str) (dir str)) -> i64 (!io !fs-ro !fs-rw !ffi)
+  (let* ((fifop (cat dir "/key.fifo")) (badp (cat dir "/bad.ambc")) (keyp (cat dir "/host.key"))
+         (_ (p-unlink fifop))
+         (fok (fx= (p-mkfifo fifop 384) 0))
+         (ft0 (p-ns-now))
+         (fp (spawn-proc (list tool "push-hub" "0" "--key" fifop)))
+         (frc (if (> (fc/rd-i32 fp 0) 0) (p-wait-exit (fc/rd-i32 fp 0) 2000) -1))
+         (fdt (/ (- (p-ns-now) ft0) 1000000)))
+    (close-proc fp)
+    (tcheck (and fok (= frc 1) (< fdt 1000)) "FIFO --key is refused without deadlock (<1s)")
+    (let* ((bad (fc/xalloc 80)) (hkey (fc/xalloc 32)) (pout (fc/xalloc 4)))
+      (ffi-write-bytes bad 4 "AMBC") (ffi-memset (fc/ptr-add bad 4) 255 44)
+      (c-sha256 bad 48 (fc/ptr-add bad 48)) (p-random hkey 32)
+      (let* ((wok (and (write-native badp bad 80) (write-native keyp hkey 32)))
+             (_ (p-chmod keyp 384))
+             (lfd (p-listen pout))
+             (hport (if (>= lfd 0) (fc/rd-u32 pout 0) 0))
+             (pstr (str hport))
+             (bmp (spawn-proc (list tool "host" pstr badp keyp))))
+        (tcheck (and wok (> hport 0) (> (fc/rd-i32 bmp 0) 0) (= (p-wait-exit (fc/rd-i32 bmp 0) 3000) 1))
+                "host refuses malformed 80-byte AMBC on initial mount")
+        (close-proc bmp)
+        (let* ((good (fc/slurp-file-bytes ambc-path))
+               (hp (spawn-proc (list tool "host" pstr ambc-path keyp)))
+               (cfd (if (and (>= lfd 0) (> (fc/rd-i32 hp 0) 0)) (p-accept lfd 3000) -1))
+               (seq-hi 4611686018427387911)
+               (hok (and (>= cfd 0) (not (= (car good) 0)) (>= (cdr good) 80)
+                         (host-reload-round cfd hkey 1 bad 80 -22)
+                         (host-reload-round cfd hkey seq-hi (car good) (cdr good) 0))))
+          (if (>= cfd 0) (p-close cfd) nil) (if (>= lfd 0) (p-close lfd) nil)
+          (if (> (fc/rd-i32 hp 0) 0) (p-wait-exit (fc/rd-i32 hp 0) 3000) 0)
+          (close-proc hp) (if (not (= (car good) 0)) (fc/xfree (car good)) 0)
+          (tcheck hok "host rejects malformed 80-byte AMBC reload with -22, rolls back, accepts U64 seq > 2^60")))
+      (fc/xfree pout) (fc/xfree hkey) (fc/xfree bad)
+      0)))
+
+;; Connect and immediately TCP-RST 16 clients.
+(def- rst-16-loop ((port i64) (pkey int) (zsid int) (c int) (i i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= i 16) t)
+    ((or (< (auth port pkey zsid 0 c) 0) (not (expect-sync c 0))) nil)
+    (t
+     (let ((fd (fc/rd-i32 c 0)))
+       (p-set-rst fd) (p-close fd) (fc/wr-i32! c 0 -1)
+       (rst-16-loop port pkey zsid c (fx+ i 1))))))
+
+;; Drain big-n bytes from fast-fd in 64 KiB chunks.
+(def- drain-big ((fd i64) (buf int) (got i64) (tot i64)) -> bool !ffi
+  (if (fx>= got tot)
+    t
+    (let* ((rem (fx- tot got))
+           (wn (if (fx> rem 65536) 65536 rem)))
+      (if (fx= (rd-all fd buf wn 3000) 1)
+        (drain-big fd buf (fx+ got wn) tot)
+        nil))))
+
+;; Push 4 MiB frames seq 2..6 until stalled slow clients are evicted (sent == 1); returns (pair ok max-ms).
+(def- slow-evict-loop ((hub int) (fast-fd i64) (big int) (big-n i64) (fhdr int) (ftag int)
+                       (seq i64) (max-ms i64)) -> (pair bool i64) (!io !ffi)
+  (if (fx> seq 6)
+    (cons nil max-ms)
+    (let* ((cmd (cat "P 1 " (str seq) " " (str big-n) "\n"))
+           (t0 (p-ns-now)))
+      (if (or (not (wr-str (fc/rd-i32 hub 4) cmd)) (not (wr-all (fc/rd-i32 hub 4) big big-n)))
+        (cons nil max-ms)
+        (let* ((fok (and (fx= (rd-all fast-fd fhdr 17 3000) 1) (fx= (fc/rd-u32 fhdr 13) big-n)
+                         (drain-big fast-fd big 0 big-n) (fx= (rd-all fast-fd ftag 32 3000) 1)))
+               (ln (if fok (rd-line (fc/rd-i32 hub 8) 3000) (cons nil "")))
+               (ps (if (car ln) (parse-ok-sent (cdr ln) nil) (cons nil -1)))
+               (dt (/ (- (p-ns-now) t0) 1000000))
+               (nmax (if (> dt max-ms) dt max-ms)))
+          (cond
+            ((or (not fok) (not (car ps))) (cons nil nmax))
+            ((= (cdr ps) 1) (cons t nmax))
+            (t
+             (slow-evict-loop hub fast-fd big big-n fhdr ftag (fx+ seq 1) nmax))))))))
+
+;; Hardening part 2: 16 TCP RST eviction + 4 stalled slow clients evicted concurrently in <250ms.
+(def- harden-rst-and-slow ((tool str) (dir str)) -> i64 (!io !fs-ro !ffi)
+  (let* ((keyp (cat dir "/rst.key"))
+         (hub (spawn-proc (list tool "push-hub" "0" "--key-out" keyp)))
+         (ln (if (> (fc/rd-i32 hub 0) 0) (rd-line (fc/rd-i32 hub 8) 3000) (cons nil "")))
+         (pport (if (car ln) (parse-listen (cdr ln)) 0))
+         (pkey (fc/xalloc 32)) (zsid (fc/xalloc 8)) (p4 (fc/xalloc 4))
+         (c17 (cli-new)) (s0 (cli-new)) (s1 (cli-new)) (s2 (cli-new)) (s3 (cli-new)) (fast (cli-new)))
+    (ffi-memset zsid 0 8) (ffi-write-bytes p4 4 "ABCD")
+    (let* ((up (and (> pport 0) (read-key keyp pkey)))
+           (rst1 (and up (rst-16-loop pport pkey zsid c17 0)))
+           (_ (p-sleep-ms 30))
+           (rst-ok (and rst1 (>= (auth pport pkey zsid 0 c17) 0) (expect-sync c17 0)
+                        (= (push-cmd hub 1 1 p4 4 0 0) 1) (expect-fr c17 1 1 p4 4))))
+      (cli-close c17)
+      (tcheck rst-ok "16 TCP RST clients are evicted cleanly so a 17th client connects and receives frames")
+      (let* ((sk (and up
+                      (>= (auth pport pkey zsid 0 s0) 0) (expect-fr s0 1 1 p4 4) (expect-sync s0 1)
+                      (>= (auth pport pkey zsid 0 s1) 0) (expect-fr s1 1 1 p4 4) (expect-sync s1 1)
+                      (>= (auth pport pkey zsid 0 s2) 0) (expect-fr s2 1 1 p4 4) (expect-sync s2 1)
+                      (>= (auth pport pkey zsid 0 s3) 0) (expect-fr s3 1 1 p4 4) (expect-sync s3 1)
+                      (>= (auth pport pkey zsid 0 fast) 0) (expect-fr fast 1 1 p4 4) (expect-sync fast 1)))
+             (big-n 4194304) (big (fc/xalloc big-n)) (fhdr (fc/xalloc 17)) (ftag (fc/xalloc 32))
+             (_ (ffi-memset big 66 big-n))
+             (ev (if sk (slow-evict-loop hub (fc/rd-i32 fast 0) big big-n fhdr ftag 2 0) (cons nil 9999))))
+        (fc/xfree ftag) (fc/xfree fhdr) (fc/xfree big)
+        (cli-close s0) (cli-close s1) (cli-close s2) (cli-close s3) (cli-close fast)
+        (stop-proc hub)
+        (tcheck (and sk (car ev) (< (cdr ev) 250)) "4 stalled slow clients evicted concurrently in <250ms")))
+    (fc/xfree fast) (fc/xfree s3) (fc/xfree s2) (fc/xfree s1) (fc/xfree s0) (fc/xfree c17)
+    (fc/xfree p4) (fc/xfree zsid) (fc/xfree pkey)
+    0))
+
+;; Send raw HTTP request bytes to loopback port and read first CRLF status line.
+(def- http-raw-status-loop ((fd i64) (out int) (n i64) (cap i64)) -> i64 !ffi
+  (if (or (fx>= (fx+ n 1) cap) (not (fx= (rd-all fd (fc/ptr-add out n) 1 2000) 1)))
+    n
+    (let ((nn (fx+ n 1)))
+      (if (and (fx>= nn 2) (fx= (fc/rd-u8 out (fx- nn 2)) 13) (fx= (fc/rd-u8 out (fx- nn 1)) 10))
+        nn
+        (http-raw-status-loop fd out nn cap)))))
+
+;; Send raw HTTP request bytes req[0..rlen) and check status line contains want.
+(def- http-expect ((port i64) (req str) (want str)) -> bool (!io !ffi)
+  (let ((fd (p-dial port)))
+    (if (< fd 0)
+      nil
+      (let* ((okw (wr-str fd req))
+             (out (fc/xalloc 128))
+             (n (if okw (http-raw-status-loop fd out 0 128) 0))
+             (st (if (> n 0) (ffi-read-str out n) "")))
+        (fc/xfree out) (p-close fd)
+        (and okw (> n 0) (contains? st want))))))
+
+;; Push 70 empty-snapshot deltas to roll the ring past seq 0 with no snapshot.
+(def- push-70-deltas ((wh int) (d1 int) (seq i64)) -> bool (!io !ffi)
+  (cond
+    ((fx> seq 70) t)
+    ((= (push-cmd wh 2 seq d1 2 0 0) 0) (push-70-deltas wh d1 (fx+ seq 1)))
+    (t nil)))
+
+;; Check every malformed HTTP request returns 400 Bad Request.
+(def- check-bad-http-list ((port i64) (reqs (list str))) -> bool (!io !ffi)
+  (if (null reqs)
+    t
+    (and (http-expect port (car reqs) "400 Bad Request")
+         (check-bad-http-list port (cdr reqs)))))
+
+;; Hardening part 3: devtools-http 400/403 + preserved-mtime hash watcher + no-snapshot gap close.
+(def- harden-http-and-watch ((tool str) (dir str)) -> i64 (!io !fs-ro !fs-rw !ffi)
+  (let* ((htmlp (cat dir "/idx.html")) (jsonp (cat dir "/snap.json"))
+         (_ (write-file htmlp "<h1>ok</h1>")) (_2 (write-file jsonp "{\"ok\":true}"))
+         (dp (spawn-proc (list tool "devtools-http" "0" htmlp jsonp)))
+         (dln (if (> (fc/rd-i32 dp 0) 0) (rd-line (fc/rd-i32 dp 8) 3000) (cons nil "")))
+         (dport (if (car dln) (parse-listen (cdr dln)) 0))
+         (nul-req (cat "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Nul: a" (bytes-byte 0) "b\r\n\r\n"))
+         (bad-reqs
+           (list
+             "GET / NOT-HTTP\r\nHost: 127.0.0.1\r\n\r\n"
+             "GET / HTTP/1.1\r\n\r\n"
+             "GET / HTTP/1.1\r\nHost: 127.0.0.1\nX-Bare: lf\r\n\r\n"
+             "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\n\r\n"
+             "GET / HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n"
+             "GET / HTTP/1.1\r\nHost: 127.0.0.1:99999\r\n\r\n"
+             "GET / HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n"
+             "POST /api/scrub?turn=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nOrigin: http://localhost\r\n\r\n"))
+         (hok (and (> dport 0) (http-expect dport nul-req "400 Bad Request")
+                   (check-bad-http-list dport bad-reqs)
+                   (http-expect dport "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n" "403 Forbidden"))))
+    (stop-proc dp)
+    (tcheck hok "devtools-http returns 400 on bad request-line/missing-Host/NUL/bare-LF/dup-Host/bad-port and 403 on non-loopback Host")
+    (let* ((wp (cat dir "/watch_mtime.aln")) (wtmp (cat dir "/watch_mtime.tmp")) (wkeyp (cat dir "/watch_mtime.key"))
+           (_ (write-file wp "alpha_1111")) (_2 (p-set-mtime wp -10))
+           (wh (spawn-proc (list tool "push-hub" "0" "--watch" wp "--key-out" wkeyp)))
+           (wln (if (> (fc/rd-i32 wh 0) 0) (rd-line (fc/rd-i32 wh 8) 3000) (cons nil "")))
+           (wport (if (car wln) (parse-listen (cdr wln)) 0))
+           (wkey (fc/xalloc 32)) (zsid (fc/xalloc 8)) (d1 (fc/xalloc 2)) (gc (cli-new)))
+      (ffi-memset zsid 0 8) (ffi-write-bytes d1 2 "d1")
+      (let* ((wup (and (> wport 0) (read-key wkeyp wkey)))
+             (mok (if (not wup)
+                    nil
+                    (progn (write-file wtmp "bravo_2222") (p-set-mtime wtmp -10)
+                           (and (fx= (p-rename wtmp wp) 0)
+                                (let ((rl (rd-line (fc/rd-i32 wh 8) 800)))
+                                  (and (car rl) (starts-with? (cdr rl) "W "))))))))
+        (tcheck mok "watcher detects preserved-mtime same-size atomic replace via periodic hash recheck")
+        (let ((gok (and wup (push-70-deltas wh d1 1)
+                        (>= (auth wport wkey zsid 0 gc) 0) (closed-quiet (fc/rd-i32 gc 0) 1000))))
+          (cli-close gc) (stop-proc wh)
+          (tcheck gok "push-hub closes client instead of skipping gap when resume < ring floor and no snapshot exists")))
+      (fc/xfree gc) (fc/xfree d1) (fc/xfree zsid) (fc/xfree wkey)
+      0)))
+
+;; CLI entrypoint matching test_touch_dev_push {hub|daemon|hardening} ...
+(def main () -> i64 (!io !fs-ro !fs-rw !ffi)
+  (p-ign-sigpipe)
+  (fc/c-slot-set 10 0)
+  (let* ((args (cdr (sys-argv)))
+         (n (len args))
+         (mode (if (> n 0) (car args) ""))
+         (rc (cond
+               ((and (= n 3) (equal mode "hub"))
+                (hub-mode (at args 1) (at args 2)))
+               ((and (= n 5) (equal mode "daemon"))
+                (daemon-mode (at args 1) (at args 2) (at args 3) (at args 4)))
+               ((and (= n 4) (equal mode "hardening"))
+                (progn (harden-host-reload (at args 1) (at args 2) (at args 3))
+                       (harden-rst-and-slow (at args 1) (at args 3))
+                       (harden-http-and-watch (at args 1) (at args 3))
+                       (if (= (fc/c-slot-get 10) 0) 0 1)))
+               (t (progn (print-err "usage: test_touch_dev_push hub TOOL DIR | daemon DAEMON TOOL APP DIR | hardening TOOL AMBC DIR") 2))))
+         (frc (if (and (= rc 0) (> (fc/c-slot-get 10) 0)) 1 rc)))
+    (if (= frc 0) (print (cat "PASS_DEV_PUSH " mode)) nil)
+    frc))
