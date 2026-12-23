@@ -1250,7 +1250,7 @@
       "  /* Every op 26 verdict carries the valid bit (close, INVALID flag words included); an op the dispatcher\n"
       "   * does not know returns 0, the stale prebuilt leaf case the host rejects at create and at commit. */\n"
       "  CHK(VALID(COMMIT(4, 0, 3, 1, 4)) && VALID(COMMIT(16, 0, 3, 1, 4)) && VALID(COMMIT(0, 0, 0, 0, 0)) &&\n"
-      "      VALID(COMMIT(3, -7, 3, 1, 4)) && am_and_s_scalar(30, 0, 0, 0, 0, 0, 0, 0) == 0, 492);\n"
+      "      VALID(COMMIT(3, -7, 3, 1, 4)) && am_and_s_scalar(32, 0, 0, 0, 0, 0, 0, 0) == 0, 492);\n"
       "  /* A turn's Pass-2 failure is recorded, recovered from or rethrown (closing still records it). */\n"
       "  CHK(COMMIT(2, 0, 3, 1, 4) == CV(13, -26) && COMMIT(6, -7, 3, 1, 4) == CV(13, -26), 480);\n"
       "  /* A recovery's Pass-2 failure only returns DISPATCH_FAILED. */\n"
@@ -2092,7 +2092,7 @@
   ;; Fake runtime C for CommitProbe, part 2: every turn step is a pending 0-op FULL_RESET patch (token 500) at the next
   ;; view epoch; recovery replies a pending patch (token 600), a pending AMBX patch or nothing pending; the apply guard,
   ;; commit (throwing CommitProbe.commitBoom for token cfg[5]), effect (one AMEF record when cfg[7]) and ack entry
-  ;; points report their knob and count their calls; simulate stale ops 26, 28 and 29 via cfg[9..11].
+  ;; points report their knob and count their calls; simulate stale ops 26, 28, 29 and 30 via cfg[9..12].
   (def- commit-fake-c-2 () -> str
     (cat
       "FN(jbyteArray, nativeStepInto)(JNIEnv *env, jclass k, jlong h, jbyteArray ev, jint n, jlongArray m,\n"
@@ -2166,6 +2166,7 @@
       "  if (op == 26 && cfg[9] != 0) return 0;\n"
       "  if (op == 28 && cfg[10] != 0) return cfg[10] - 1;\n"
       "  if (op == 29 && cfg[11] != 0) return cfg[11] - 1;\n"
+      "  if (op == 30 && cfg[12] != 0) return (int64_t)(((uint64_t)cfg[12] - 1) << 32);\n"
       "  return commit_real_leaf_scalar(env, k, op, a, b, c, d, e, f, g);\n"
       "}\n"))
 
@@ -2306,9 +2307,13 @@
   (def- create-probe-28-java () -> str
     "        trackPlan(0, 0, 0L, 0L);\n")
 
-  ;; Scroll probe before the constructor allocates the instance generation.
+  ;; Scroll probe immediately before the property probe.
   (def- create-probe-29-java () -> str
     "        AlienViewReconciler.scrollOk(0, 0, 0, 0, 0, 0, 0);\n")
+
+  ;; Property probe before the constructor allocates the instance generation.
+  (def- create-probe-30-java () -> str
+    "        AlienViewReconciler.stagePlan(0, profile, 0, 0, 0, 0, 0);\n")
 
   ;; Instance initialization through the handle check, excluding all probes.
   (def- create-java () -> str
@@ -2323,7 +2328,7 @@
       "            : AlienJniBridge.nativeCreateWithTierProfile(hostPolicyMask, slabTier, profile);\n"
       "        if (this.handle == 0L) throw new IllegalStateException(\"am_app_create failed (handle == 0)\");\n"))
 
-  ;; The real AlienTouchHost over stale leaf objects missing dispatch from op 26 through 29 must report the first
+  ;; The real AlienTouchHost over stale leaf objects missing dispatch from op 26 through 30 must report the first
   ;; missing op's exact message before am_app_create, any step or commit.
   (def stale-probe-java () -> str
     (cat
@@ -2332,7 +2337,7 @@
       "import java.lang.reflect.Array;\n"
       "import java.lang.reflect.Proxy;\n"
       "\n"
-      "/** AlienTouchHost over a stale prebuilt leaf object missing a suffix of ops 26 through 29 and the\n"
+      "/** AlienTouchHost over a stale prebuilt leaf object missing a suffix of ops 26 through 30 and the\n"
       " *  CommitProbe fake runtime (nativeTapeCount(k): 5 steps, 9 commits, 13 creates): no host, no transaction. */\n"
       "public final class StaleProbe {\n"
       "    static void check(boolean ok, String what) {\n"
@@ -2346,13 +2351,15 @@
       "        long c = AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, 0L, 0L);\n"
       "        long s = AlienJniBridge.leaf(AlienJniBridge.LEAF_SETTLE, 0L, 0L);\n"
       "        long t28 = AlienJniBridge.leaf(AlienJniBridge.LEAF_TRACK, 0L, 0L);\n"
+      "        long t29 = AlienJniBridge.leaf(29, 0L, 0L);\n"
       "        String want = \"Stale am_android_leaf_s: no \" + (c == 0L ? \"LEAF_COMMIT (op 26)\"\n"
       "            : s == 0L ? \"LEAF_SETTLE (op 27)\" : t28 == 0L ? \"LEAF_TRACK (op 28)\"\n"
-      "            : \"LEAF_SCROLL_OK (op 29)\");\n"
+      "            : t29 == 0L ? \"LEAF_SCROLL_OK (op 29)\" : \"LEAF_STAGE (op 30)\");\n"
       "        check((c == 0L || ((c >> 32) & 1024L) != 0L) && (s == 0L || ((s >> 32) & 1024L) != 0L)\n"
-      "            && (t28 == 0L || t28 == 1024L) && AlienJniBridge.leaf(29, 0L, 0L) == 0L\n"
+      "            && (t28 == 0L || t28 == 1024L) && (t29 == 0L || t29 == 1024L)\n"
+      "            && AlienJniBridge.leaf(30, 0L, 0L) == 0L\n"
       "            && AlienJniBridge.leaf(AlienJniBridge.LEAF_EPOCH, 3L, 1L, 0L, 4L, 0L, 0L, 0L) == 1L,\n"
-      "            \"leaf object is not a stale op 26 through 29 leaf\");\n"
+      "            \"leaf object is not a stale op 26 through 30 leaf\");\n"
       "        AlienViewBackend b = (AlienViewBackend) Proxy.newProxyInstance(StaleProbe.class.getClassLoader(),\n"
       "            new Class<?>[] {AlienViewBackend.class}, (p, m, a) -> {\n"
       "                Class<?> t = m.getReturnType();\n"
@@ -2379,27 +2386,10 @@
   (def- late-probes ((label str) (probes str)) -> (vec str)
     (vec label (cat probes (create-java)) (cat (create-java) probes) "stale leaf reached am_app_create"))
 
-  ;; A pre-op-26 leaf lacks all four probes.
-  (def- stale-host-mutants () -> (list (vec str))
-    (list (vec "stale-leaf create probe dropped" (create-probe-java) "" "stale leaf rejected at create")
-          (late-probes "stale-leaf probe after am_app_create"
-                       (cat (create-probe-java) (create-probe-27-java) (create-probe-28-java) (create-probe-29-java)))))
-
-  ;; Host Java mutants of the op 27 create probe over StaleProbe and a pre-op-27 (op 26 only) leaf.
-  (def- stale-27-host-mutants () -> (list (vec str))
-    (list (vec "op 27 create probe dropped" (create-probe-27-java) "" "stale leaf rejected at create")
-          (late-probes "op 27 probe after am_app_create"
-                       (cat (create-probe-27-java) (create-probe-28-java) (create-probe-29-java)))))
-
-  ;; Exercise both omission and late rejection using the pre-track dispatcher.
-  (def- stale-28-host-mutants () -> (list (vec str))
-    (list (vec "op 28 create probe dropped" (create-probe-28-java) "" "stale leaf rejected at create")
-          (late-probes "op 28 probe after am_app_create" (cat (create-probe-28-java) (create-probe-29-java)))))
-
-  ;; A pre-scroll dispatcher must fail before native creation even with all three earlier probes present.
-  (def- stale-29-host-mutants () -> (list (vec str))
-    (list (vec "op 29 create probe dropped" (create-probe-29-java) "" "stale leaf rejected at create")
-          (late-probes "op 29 probe after am_app_create" (create-probe-29-java))))
+  ;; Exercise both omission and late rejection for each suffix of missing operations.
+  (def- stale-host-mutants ((op str) (first str) (suffix str)) -> (list (vec str))
+    (list (vec (cat "op " op " create probe dropped") first "" "stale leaf rejected at create")
+          (late-probes (cat "op " op " probe after am_app_create") suffix)))
 
   ;; src minus each dispatch line of ls (each must occur exactly once), or nil.
   (def- drop-lines ((src (? str)) (ls (list str))) -> (? str)
@@ -2434,50 +2424,36 @@
     (let ((out (cat (at r 1) (at r 2))))
       (and (= (at r 0) 0) (s/contains out "[OK] StaleProbe") (jni-clean (s/split-lines out)))))
 
-  ;; Four real stale objects without dispatch from op 26, 27, 28 or 29 onward. AlienTouchHost must fail closed with
-  ;; the first missing op's message before am_app_create, then its host mutants over the Java sources srcs and
-  ;; pdir/StaleProbe.java die. Returns 0 ok, -1 failure.
+  ;; Drop dispatch lines newest first. Each real stale DSO must reject before creation with the first missing
+  ;; op's exact message, then kill both host mutants. Reuse the same probe and freshly built DSO for each pair.
+  (def- stale-cases ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (probe str)
+                     (leaf str) (suffix str) (cases (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null cases)
+      0
+      (let* ((row (car cases))
+             (op (at row 0))
+             (tag (cat "stale" op))
+             (line (cat "  (if (= op " op ") (return (call-leaf am_and_s_" (at row 1) ")))\n"))
+             (src (drop-lines leaf (list line)))
+             (probes (cat (at row 2) suffix))
+             (ms (stale-host-mutants op (at row 2) probes)))
+        (if (null src)
+          (progn (print-err (cat "[FAIL] op " op " dispatch not found once")) -1)
+          (let ((r (run-stale tl root jc wd cls src tag)))
+            (cond
+              ((not (stale-ok r)) (progn (print-err (cat "[FAIL] StaleProbe " op ": " (at r 1) (at r 2))) -1))
+              ((> (host-mutant-runs (at tl 3) (at tl 2) srcs probe wd (vec "StaleProbe" (cat "jvm-" tag)) ms 0) 0) -1)
+              (t (progn (print (cat "[OK] StaleProbe: op " op " rejected before am_app_create"))
+                        (stale-cases tl root jc wd cls srcs probe src probes (cdr cases))))))))))
+
+  ;; Pair each scalar dispatch with its corresponding constructor probe.
   (def check-stale-leaf ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (pdir str)) -> i64
                         (!io !fs !fs-ro !exec)
-    (let* ((lsrc (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")))
-           (op26 "  (if (= op 26) (return (call-leaf am_and_s_commit a b c d e)))\n")
-           (op27 "  (if (= op 27) (return (call-leaf am_and_s_settle a b c d e f g)))\n")
-           (op28 "  (if (= op 28) (return (call-leaf am_and_s_track a b c d)))\n")
-           (op29 "  (if (= op 29) (return (call-leaf am_and_s_scroll_ok a b c d e f g)))\n")
-           (s29 (drop-lines lsrc (list op29)))
-           (s28 (drop-lines s29 (list op28)))
-           (s27 (drop-lines s28 (list op27)))
-           (s26 (drop-lines s27 (list op26)))
-           (r29 (if (null s29) (vec -1 "" "op 29 dispatch not found once")
-                  (run-stale tl root jc wd cls s29 "stale29")))
-           (r28 (if (null s28) (vec -1 "" "op 28 dispatch not found once")
-                  (run-stale tl root jc wd cls s28 "stale28")))
-           (r26 (if (null s26) (vec -1 "" "op 26 / 27 dispatch not found once")
-                  (run-stale tl root jc wd cls s26 "stale")))
-           (r27 (if (null s27) (vec -1 "" "op 27 dispatch not found once")
-                  (run-stale tl root jc wd cls s27 "stale27")))
-           (probe (sh/path-join pdir "StaleProbe.java")))
-      (cond
-        ((not (and (stale-ok r26) (stale-ok r27) (stale-ok r28) (stale-ok r29)))
-         (progn (print-err (cat "[FAIL] test_android_leaf_s StaleProbe:\n" (at r26 1) (at r26 2)
-                                (at r27 1) (at r27 2) (at r28 1) (at r28 2) (at r29 1) (at r29 2)))
-                -1))
-        (t (progn
-             (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni StaleProbe: real stale leaf objects whose ops"
-                         " from 26, 27, 28 or 29 return 0 make AlienTouchHost fail closed with the exact missing-op"
-                         " message before am_app_create, any step or commit)"))
-             (if (and (= (host-mutant-runs (at tl 3) (at tl 2) srcs probe wd (vec "StaleProbe" "jvm-stale")
-                                           (stale-host-mutants) 0)
-                         0)
-                      (= (host-mutant-runs (at tl 3) (at tl 2) srcs probe wd (vec "StaleProbe" "jvm-stale27")
-                                           (stale-27-host-mutants) 0)
-                         0)
-                      (= (host-mutant-runs (at tl 3) (at tl 2) srcs probe wd (vec "StaleProbe" "jvm-stale28")
-                                           (stale-28-host-mutants) 0)
-                         0)
-                      (= (host-mutant-runs (at tl 3) (at tl 2) srcs probe wd (vec "StaleProbe" "jvm-stale29")
-                                           (stale-29-host-mutants) 0)
-                         0))
-               0
-               -1))))))
+    (stale-cases tl root jc wd cls srcs (sh/path-join pdir "StaleProbe.java")
+      (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")) ""
+      (list (vec "30" "stage a b c d e f g" (create-probe-30-java))
+            (vec "29" "scroll_ok a b c d e f g" (create-probe-29-java))
+            (vec "28" "track a b c d" (create-probe-28-java))
+            (vec "27" "settle a b c d e f g" (create-probe-27-java))
+            (vec "26" "commit a b c d e" (create-probe-java)))))
 )
