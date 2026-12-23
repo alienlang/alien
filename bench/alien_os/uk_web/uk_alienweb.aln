@@ -22,8 +22,8 @@
 (extern-c aos-rdy-pop "aos_rdy_pop" ((q-ptr i64) (q-len i64)) -> i64)
 (extern-c aos-tcp-rx-ptr "aos_tcp_rx_ptr" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
 (extern-c aos-tcp-rx-info "aos_tcp_rx_info" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
-(extern-c aos-tcp-tx-res-avail "aos_tcp_tx_res_avail" ((q-ptr i64) (q-len i64) (cid i64) (want i64)) -> i64)
-(extern-c aos-tcp-tx-commit "aos_tcp_tx_commit" ((q-ptr i64) (q-len i64) (cid i64) (n i64)) -> i64)
+(extern-c aos-tcp-rx-view "aos_tcp_rx_view" ((q-ptr i64) (q-len i64) (cid i64) (gen i64)) -> i64)
+(extern-c aos-tcp-tx-claim "aos_tcp_tx_claim" ((q-ptr i64) (q-len i64) (cid i64) (want i64)) -> i64)
 (extern-c aos-tcp-step-done "aos_tcp_step_done" ((q-ptr i64) (q-len i64) (cid i64) (consumed i64) (hcalls i64) (flags i64)) -> i64)
 (extern-c aos-tcp-peer-ip "aos_tcp_peer_ip" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
 (extern-c aos-tcp-conn-gen "aos_tcp_conn_gen" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
@@ -58,18 +58,16 @@
          (nw (if on (fxor old mask) (fxand old (fxxor mask -1)))))
     (i64-vec-set bm wi nw)))
 
-;; Write up to `cnt` bytes of `s[off..off+cnt)` into connection `cid`'s circular TX ring (at most 2 spans across wrap).
+;; Write up to `cnt` bytes of `s[off..off+cnt)` into connection `cid`'s circular TX ring (at most 2 spans across wrap):
+;; one fused reserve+commit crossing per span, filled before the next aos_* call.
 (def- tx-write-once ((qp i64) (cid i64) (s str) (off i64) (cnt i64)) -> i64 !ffi
-  (let ((rv (aos-tcp-tx-res-avail qp (DEV-Q-LEN) cid cnt)))
-    (cond
-      ((fx< rv 0) -1)
-      ((fx= rv 0) 0)
-      (t
-       (let* ((dst (fxand rv 68719476735))
-              (take (fxshr rv 36))
-              (chunk (if (and (fx= off 0) (fx= take (len s))) s (sub s off (fx+ off take)))))
-         (ffi-write-bytes dst take chunk)
-         (aos-tcp-tx-commit qp (DEV-Q-LEN) cid take))))))
+  (let ((rv (aos-tcp-tx-claim qp (DEV-Q-LEN) cid cnt)))
+    (if (fx<= rv 0)
+      rv
+      (let ((take (fxshr rv 36)))
+        (ffi-write-bytes (fxand rv 68719476735) take
+          (if (and (fx= off 0) (fx= take (len s))) s (sub s off (fx+ off take))))
+        take))))
 
 ;; Write across circular TX ring wrap without spurious pending-TX queueing.
 (def- tx-write-slice ((qp i64) (cid i64) (s str) (off i64) (cnt i64)) -> i64 !ffi
@@ -90,9 +88,34 @@
       (values nil (cdr p) had))))
 
 ;; Advance one TCP slot `(dev, cid)` given its current `H1Conn`; returns `(next-conn credit live-p want-cr freed)`.
+;; Keep-alive fast path: one fused `aos_tcp_rx_view` crossing (generation check + RX span + peer FIN) replaces
+;; conn_gen + rx_info + rx_ptr; new, stale or torn-down slots take `step-slot-slow`.
 (def- step-one-slot ((qp i64) (dev i64) (cid i64) (cur (? h1/H1Conn))
                      (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64) (wall-off-s i64)
                      (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> (values (? h1/H1Conn) h1/H1Credit bool bool bool) (!ffi !try)
+  (let ((view (if (null cur) -1 (aos-tcp-rx-view qp (DEV-Q-LEN) cid (h1/h1conn-gen cur)))))
+    (if (or (null cur) (fx< view 0))
+      (step-slot-slow qp dev cid cur credit opts now-ns wall-off-s handler)
+      (let ((rx-len (fxand (fxshr view 36) 4095)))
+        (step-conn qp cid cur credit opts (if (fx> rx-len 0) (ffi-read-str (fxand view 68719476735) rx-len) "")
+          rx-len (not (fx= (fxand (fxshr view 48) 1) 0)) now-ns wall-off-s handler)))))
+
+;; Runs the shared H1 engine on `conn` over `rx-str`, then commits the step in one fused `aos_tcp_step_done`.
+(def- step-conn ((qp i64) (cid i64) (conn h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (rx-str str) (rx-len i64)
+                 (pfin bool) (now-ns i64) (wall-off-s i64) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp)))
+  -> (values (? h1/H1Conn) h1/H1Credit bool bool bool) (!ffi !try)
+  (let* ((sr (h1/web-h1-conn-step conn credit opts rx-str 0 rx-len pfin now-ns wall-off-s handler
+               (lambda ((s str) (off i64) (cnt i64)) -> i64 (tx-write-slice qp cid s off cnt))))
+         (closed (h1/h1stepres-closed sr))
+         (fl (fxor (if (h1/h1stepres-want-tx sr) 1 0) (if closed 2 0)))
+         (_dn (aos-tcp-step-done qp (DEV-Q-LEN) cid (h1/h1stepres-consumed sr) (h1/h1stepres-handler-calls sr) fl)))
+    (values (if closed nil (h1/h1stepres-conn sr)) (h1/h1stepres-credit sr)
+      (not closed) (and (not closed) (h1/h1stepres-want-credit sr)) (h1/h1stepres-freed-credit sr))))
+
+;; Generic slot step (new, stale, or torn-down connection): generation, RX-info and RX-pointer queries.
+(def- step-slot-slow ((qp i64) (dev i64) (cid i64) (cur (? h1/H1Conn))
+                      (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64) (wall-off-s i64)
+                      (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> (values (? h1/H1Conn) h1/H1Credit bool bool bool) (!ffi !try)
   (let* ((gen (aos-tcp-conn-gen qp (DEV-Q-LEN) cid))
          (active (not (fx= (fxand gen 1) 0))))
     (cond
@@ -115,16 +138,8 @@
                   (t nil))))
          (if (null conn0)
            (values nil credit nil nil nil)
-           (let* ((rx-str (if (fx> rx-len 0) (ffi-read-str (aos-tcp-rx-ptr qp (DEV-Q-LEN) cid) rx-len) ""))
-                  (sr (h1/web-h1-conn-step conn0 credit opts rx-str 0 rx-len pfin now-ns wall-off-s handler
-                        (lambda ((s str) (off i64) (cnt i64)) -> i64 (tx-write-slice qp cid s off cnt))))
-                  (closed (h1/h1stepres-closed sr))
-                  (want-tx (h1/h1stepres-want-tx sr))
-                  (want-cr (h1/h1stepres-want-credit sr))
-                  (fl (fxor (if want-tx 1 0) (if closed 2 0)))
-                  (_dn (aos-tcp-step-done qp (DEV-Q-LEN) cid (h1/h1stepres-consumed sr) (h1/h1stepres-handler-calls sr) fl)))
-             (values (if closed nil (h1/h1stepres-conn sr)) (h1/h1stepres-credit sr)
-               (not closed) (and (not closed) want-cr) (h1/h1stepres-freed-credit sr)))))))))
+           (step-conn qp cid conn0 credit opts (if (fx> rx-len 0) (ffi-read-str (aos-tcp-rx-ptr qp (DEV-Q-LEN) cid) rx-len) "")
+             rx-len pfin now-ns wall-off-s handler)))))))
 
 ;; Check timeout expiry on one live slot `(dev, cid)` given `cur`; returns `(next-conn credit live-p clear-cw freed)`.
 (def- check-tmo-one ((qp i64) (mp i64) (cid i64) (cur (? h1/H1Conn))
@@ -284,16 +299,14 @@
             (sys-time-ns) next-tmo-ns (PH-POLL) 0 0 0 0 0 0 nil handler)))))))
 
 ;; Per-vCPU guest entrypoint exported as C symbol `uk_main` (called by uk_vmm with q/s/mmio slices in rdi..r9).
+;; Devices come up first and readiness is signalled before the shared router, KV table and header sets are built,
+;; so that app-table construction overlaps the peer's ARP / TCP handshake round trips instead of preceding them
+;; (packets arriving meanwhile wait in the posted RX ring).
 (def uk-main ((q-ptr i64) (q-len i64) (s-ptr i64) (s-len i64) (m-ptr i64) (m-len i64)) -> i64 (!io !ffi !try)
   (let* ((_t0 (aos-boot-t0 q-ptr (DEV-Q-LEN)))
          (ndev (aos-boot-ndev q-ptr (DEV-Q-LEN)))
          (appmode (aos-boot-appmode q-ptr (DEV-Q-LEN)))
          (halt-p (fx= (aos-boot-mode q-ptr (DEV-Q-LEN)) 1))
-         (r (bwh/make-bench-router))
-         (kv (if (fx= appmode 1) (bwh/build-kv-table-pure 10000) ""))
-         (w1h (bwh/w1-sec-hdrs))
-         (jh (bwh/json-hdrs))
-         (hh (bwh/html-hdrs))
          (_tkv (aos-boot-tkv q-ptr (DEV-Q-LEN)))
          (rc0 (boot-devs-loop q-ptr m-ptr 0 ndev)))
     (if (not (fx= rc0 0))
@@ -302,6 +315,11 @@
         (if (not (fx= rc1 0))
           (aos-fatal q-ptr (DEV-Q-LEN) rc1)
           (let* ((_rdy (aos-ready q-ptr (DEV-Q-LEN)))
+                 (r (bwh/make-bench-router))
+                 (kv (if (fx= appmode 1) (bwh/build-kv-table-pure 10000) ""))
+                 (w1h (bwh/w1-sec-hdrs))
+                 (jh (bwh/json-hdrs))
+                 (hh (bwh/html-hdrs))
                  (total (fxshl ndev 8))
                  (nw (fxshl ndev 3))
                  ((conns (!vec (? h1/H1Conn))) (vec-make total nil))

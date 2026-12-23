@@ -11,6 +11,9 @@
       (put-u64! q K-H-TICK (load-u64 q K-BP-TSCKHZ))
       (put-u64! q K-H-SPIN (load-u64 q K-BP-SPIN))
       (put-u64! q K-H-TXBLK 0)
+      (put-u64! q K-H-ZC 0)
+      (put-u64! q K-H-ZCNPEND 0)
+      (put-u64! q K-H-ZCWAIT 0)
       (let ((w i64 0))
         (while (< w 32)
           (put-u64! q (+ K-H-LIVE w) 0)
@@ -28,6 +31,19 @@
           (put-u64! q (+ K-HASH j) 0)
           (set! j (+ j 8))))
       (put-u64! q K-H-TMR (x64-rdtsc))
+      (return 0))
+
+    ;; Switches freshly built TX rings (every descriptor free) to zero-copy mode with no ZC heads in flight.
+    (def zc_init ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (!= (load-u64 q K-H-TXNFREE) K-Q) (return -12))
+      (let ((i i64 0))
+        (while (< i K-Q)
+          (put-u16! q (+ K-ZCOWN (shl i 1)) 0)
+          (put-u16! q (+ K-ZCTAIL (shl i 1)) 0)
+          (set! i (+ i 1))))
+      (put-u64! q K-H-ZCNPEND 0)
+      (put-u64! q K-H-ZC 1)
       (return 0))
 
     ;; Optional exit-cost calibration (64 ioeventfd-absorbed + 64 VMM-trapped QueueNotify writes).
@@ -67,8 +83,10 @@
       (if (= (load-u64 q K-T-KV) 0) (put-u64! q K-T-KV (x64-rdtsc)))
       (let ((r0 i64 (call-leaf uk_state_init_os q)))
         (if (!= r0 0) (return r0)))
-      (let ((r1 i64 (call-leaf vnet_init mmio q)))
+      (let ((r1 i64 (call-leaf vnet_init_batch mmio q)))
         (if (!= r1 0) (return r1)))
+      (let ((r2 i64 (call-leaf zc_init q)))
+        (if (!= r2 0) (return r2)))
       (put-u64! q K-T-VNET (x64-rdtsc))
       (return 0))
 
@@ -190,14 +208,16 @@
             (if (> resumed 0) (call-leaf ring_flush q mmio))))
         (let ((rx i64 (call-leaf rx_poll_os q mmio)))
           (if (= rx 0) (cnt! q K-S-POLL))
+          (if (> (load-u64 q K-H-ZCWAIT) 0) (call-leaf tx_reclaim q))
           (return (+ rx (+ fired resumed))))))
 
-    ;; Multi-device halt-mode idle across `ndev` (1..8) contiguous K-QLEN devices with adaptive halt polling.
+    ;; Multi-device halt-mode idle across `ndev` (1..8) contiguous K-QLEN devices with adaptive halt polling. A
+    ;; kick deferred to the HLT exit (K-H-KICKMODE 1) skips the spin: the device cannot progress until that HLT.
     (def aos_idle_halt ((q (slice u8 mut)) (ndev i64)) -> i64
       (if (or (< ndev 1) (> ndev 8) (< (len q) (* ndev K-QLEN))) (return (at q -1)))
       (let ((cap i64 (load-u64 q K-BP-SPIN))
             (spin i64 (load-u64 q K-H-SPIN)))
-        (if (> spin 0)
+        (if (and (> spin 0) (= (call-leaf vnet_kick_deferred q ndev) 0))
           (let ((t0 i64 (x64-rdtsc)))
             (while (< (- (x64-rdtsc) t0) spin)
               (if (= (call-leaf vnet_rings_pending q ndev) 1) (progn (cnt! q K-S-SPINHIT) (return 0))))
@@ -272,7 +292,8 @@
             (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-NEEDACK))))
         (return take)))
 
-    ;; Appends up to `n` bytes from caller `src` into connection `cid`'s circular TX ring (zero memmove); returns bytes accepted (0..n) or -1.
+    ;; Appends up to `n` bytes from caller `src` into connection `cid`'s circular TX ring (zero memmove); returns bytes accepted
+    ;; (0..n; 0 also while zero-copy frames still reference the ring, see zc_busy) or -1.
     (def aos_tcp_tx_write ((q (slice u8 mut)) (cid i64) (src (ptr u8)) (n i64)) -> i64
       (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return -1))
       (if (<= n 0) (return 0))
@@ -285,7 +306,7 @@
         (if (or (!= st K-ST-ESTAB) (!= (bit-and fl K-FL-CLOSEREQ) 0)
                 (< txlen 0) (> txlen K-CF-TXCAP) (< txoff 0) (>= txoff K-CF-TXCAP)) (return -1))
         (let ((room i64 (- K-CF-TXCAP txlen)))
-          (if (<= room 0) (return 0))
+          (if (or (<= room 0) (!= (call-leaf zc_busy q c) 0)) (return 0))
           (let* ((take i64 (if (> n room) room n))
                  (tail i64 (bit-and (+ txoff txlen) 16383))
                  (troom i64 (- K-CF-TXCAP tail))
@@ -300,7 +321,8 @@
             (put-u64! q (+ c K-CF-TXLEN) (+ txlen take))
             (return take)))))
 
-    ;; Reserves `n` contiguous bytes in connection `cid`'s circular TX ring; returns physical destination pointer (`> 0`), 0 if full, or -1 if closed.
+    ;; Reserves `n` contiguous bytes in connection `cid`'s circular TX ring; returns physical destination pointer (`> 0`), 0 if
+    ;; full (or while zero-copy frames still reference the ring, see zc_busy), or -1 if closed.
     (def aos_tcp_tx_reserve_ptr ((q (slice u8 mut)) (cid i64) (n i64)) -> i64
       (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN) (<= n 0)) (return -1))
       (let* ((c i64 (+ K-CONN (* cid K-CS)))
@@ -314,7 +336,7 @@
                (tail i64 (bit-and (+ txoff txlen) 16383))
                (troom i64 (- K-CF-TXCAP tail))
                (contig i64 (if (< room troom) room troom)))
-          (if (< contig n) (return 0))
+          (if (or (< contig n) (!= (call-leaf zc_busy q c) 0)) (return 0))
           (return (+ (load-u64 q K-BP-QGPA) (+ (+ c K-CF-TXB) tail))))))
 
     ;; Commits `n` bytes previously written at the circular TX tail returned by `aos_tcp_tx_res_avail` / `aos_tcp_tx_reserve_ptr`.
@@ -348,7 +370,8 @@
                (pf i64 (if (and (= contig rxl) (!= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-PEERFIN) 0)) 1 0)))
           (return (bit-or (bit-and contig 1073741823) (bit-or (shl pf 30) (shl 1 31)))))))
 
-    ;; Fused circular TX room + contiguous reserve for up to `want` bytes: returns `(dst_ptr | (take << 36))`, 0 if full, or -1 if closed.
+    ;; Fused circular TX room + contiguous reserve for up to `want` bytes: returns `(dst_ptr | (take << 36))`, 0 if full (or
+    ;; while zero-copy frames still reference the ring, see zc_busy), or -1 if closed.
     (def aos_tcp_tx_res_avail ((q (slice u8 mut)) (cid i64) (want i64)) -> i64
       (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN) (<= want 0)) (return -1))
       (let* ((c i64 (+ K-CONN (* cid K-CS)))
@@ -362,18 +385,49 @@
                (tail i64 (bit-and (+ txoff txlen) 16383))
                (troom i64 (- K-CF-TXCAP tail))
                (contig i64 (if (< room troom) room troom)))
-          (if (<= contig 0) (return 0))
+          (if (or (<= contig 0) (!= (call-leaf zc_busy q c) 0)) (return 0))
           (let ((take i64 (if (< want contig) want contig)))
             (return (bit-or (+ (load-u64 q K-BP-QGPA) (+ (+ c K-CF-TXB) tail)) (shl take 36)))))))
 
-    ;; Fused post-step completion: consumes `consumed` RX bytes in O(1) circular ring (with SWS-safe NEEDACK), bumps K-S-HTTP by `hcalls`,
-    ;; re-schedules ready bit if wrapped RX bytes remain after progress, sets TXWAIT/CLOSEREQ, and flushes TCP segments/ACKs.
-    (def aos_tcp_step_done ((q (slice u8 mut)) (cid i64) (consumed i64) (hcalls i64) (flags i64)) -> i64
+    ;; Fused circular TX reserve + commit (one C-ABI crossing per contiguous response span): reserves like
+    ;; `aos_tcp_tx_res_avail` for up to `want` bytes and commits them at once, returning `(dst_ptr | (take << 36))`,
+    ;; 0 if full, or -1 if closed / invalid. The caller fills the span before its next aos_* call: committed ring
+    ;; bytes are only framed by tcp_output (aos_tcp_step_done / aos_tcp_flush_conn / aos_net_poll_dev), never here.
+    (def aos_tcp_tx_claim ((q (slice u8 mut)) (cid i64) (want i64)) -> i64
+      (let* ((rv i64 (call-leaf aos_tcp_tx_res_avail q cid want))
+             (take i64 (shr rv 36)))
+        (if (<= rv 0) (return rv))
+        (return (if (= (call-leaf aos_tcp_tx_commit q cid take) take) rv -1))))
+
+    ;; Fused RX view of `cid` for a caller that already holds generation `gen` (one crossing instead of
+    ;; conn_gen + rx_info + rx_ptr): -1 when the slot is free or its generation changed (take the slow path), else
+    ;; `ptr | (contig_rx_len << 36) | (pfin << 48)` with `ptr` the physical address of the readable RX span.
+    (def aos_tcp_rx_view ((q (slice u8)) (cid i64) (gen i64)) -> i64
       (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return -1))
       (let* ((c i64 (+ K-CONN (* cid K-CS)))
              (st i64 (load-u64 q (+ c K-CF-ST))))
+        (if (or (= st K-ST-FREE) (!= (load-u64 q (+ c K-CF-GEN)) gen)) (return -1))
+        (let* ((rxl i64 (load-u64 q (+ c K-CF-RXLEN)))
+               (rxoff i64 (load-u64 q (+ c K-CF-RXOFF))))
+          (if (or (< rxl 0) (> rxl K-CF-RXCAP) (< rxoff 0) (>= rxoff K-CF-RXCAP)) (return -1))
+          (let* ((troom i64 (- K-CF-RXCAP rxoff))
+                 (contig i64 (if (< rxl troom) rxl troom))
+                 (pf i64 (if (and (= contig rxl) (!= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-PEERFIN) 0)) 1 0)))
+            (return (bit-or (+ (load-u64 q K-BP-QGPA) (+ (+ c K-CF-RXB) rxoff))
+                            (bit-or (shl contig 36) (shl pf 48))))))))
+
+    ;; Fused post-step completion: commits `flags >> 2` TX bytes written at the last reservation (0 = none; saves the
+    ;; separate `aos_tcp_tx_commit` crossing), consumes `consumed` RX bytes in O(1) circular ring (with SWS-safe
+    ;; NEEDACK), bumps K-S-HTTP by `hcalls`, re-schedules ready bit if wrapped RX bytes remain after progress, sets
+    ;; TXWAIT/CLOSEREQ from `flags` bits 0/1, and flushes TCP segments/ACKs.
+    (def aos_tcp_step_done ((q (slice u8 mut)) (cid i64) (consumed i64) (hcalls i64) (flags i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN) (< flags 0)) (return -1))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (st i64 (load-u64 q (+ c K-CF-ST)))
+             (txn i64 (shr flags 2)))
         (if (> hcalls 0) (cnt+! q K-S-HTTP hcalls))
         (if (= st K-ST-FREE) (return 0))
+        (if (and (> txn 0) (!= (call-leaf aos_tcp_tx_commit q cid txn) txn)) (return -1))
         (if (> consumed 0)
           (let* ((rxlen i64 (load-u64 q (+ c K-CF-RXLEN)))
                  (rxoff i64 (load-u64 q (+ c K-CF-RXOFF)))
