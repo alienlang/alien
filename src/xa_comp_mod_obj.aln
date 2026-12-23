@@ -2108,6 +2108,14 @@
                 (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f)
                 (if (pairp attr) (cons (car attr) (cons (cdr attr) (xa-air-fn-attrs f))) (cons attr (xa-air-fn-attrs f))))
               acc)))))
+;; Canonical AIR function target attribute for target descriptor `td` (`"tgt-wasm"`, `"tgt-a64"`, `"tgt-win64"`, or `"tgt-x64-sysv"`).
+(def xa-tgt-air-attr (td)
+  (cond
+    ((null td) "tgt-x64-sysv")
+    ((xa-tgt-wasm-p td) "tgt-wasm")
+    ((xa-tgt-a64-p td) "tgt-a64")
+    ((xa-tgt-win64-abi-p td) "tgt-win64")
+    (t "tgt-x64-sysv")))
 ;; Stamp `attr` onto module functions whose lowercased name is in `name-set`.
 (def xa-obj-add-fn-attr-set-fns (fns name-set attr acc)
   (if (null fns) (reverse acc)

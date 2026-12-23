@@ -1346,6 +1346,7 @@
          (_peep-ctz-check (xa-be-x64-peep-ctz-selftest))
          (_nz-clz-check (xa-be-x64-nz-clz-selftest))
          (_vsib-sc-check (xa-be-x64-vsib-scalar-selftest))
+         (_lea11-inv-check (xa-be-x64-lea11-inv-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
          (_mmio-check (xa-be-x64-mmio-selftest))
          (_crf-demote-check (xa-be-x64-crf-demote-selftest))
