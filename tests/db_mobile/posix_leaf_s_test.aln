@@ -1,11 +1,12 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/posix_leaf_s_test.aln -- Typed Alien-S adm_store_posix_leaf_s.aln cross-target gate (Wave 10F).
-;;; Checks, all fail-closed with explicit [SKIP] lines for missing optional tools:
+;;; tests/db_mobile/posix_leaf_s_test.aln -- Typed Alien-S adm_store_posix_leaf_s.aln cross-target gate (Waves 10F,
+;;; 11D). Checks, all fail-closed with explicit [SKIP] lines for missing optional tools:
 ;;; (1) --emit-header prototypes match ext/db_mobile/core/adm_leaf_s.h 1:1 (verbatim lines + strict C11 redeclaration).
-;;; (2) C11 unit + parity (pre-Wave-10F C reference oracles) + NULL/bounds/overflow + guard-page driver on x86-64
+;;; (2) C11 unit + parity (pre-Wave-10F/11D C reference oracles) + NULL/bounds/overflow + guard-page driver on x86-64
 ;;;     under ASan/UBSan and under Valgrind.
 ;;; (3) The same driver built freestanding for AArch64 (clang + ld.lld, no libc) and run under qemu-aarch64.
-;;; (4) Whitebox integration: adm_store_posix.c ancestry_flush and delete_edition_contents_except_depth driven
+;;; (4) Whitebox integration: adm_store_posix.c ancestry_flush, delete_edition_contents_except_depth, the edition-dir
+;;;     and engine-file listings, LRU name copy, log-ledger retire on delete, and adm_store_destroy_name driven
 ;;;     through the leaf on a real directory tree under ASan/UBSan.
 
 (import sh :as sh)
@@ -168,6 +169,206 @@
        "  }\n"
        "  return 0;\n}\n"))
 
+;; Shared C11 driver part 5 (Wave 11D): listing row push vs the pre-Wave-11D list_*_visit append oracle (fixed,
+;; randomized strides/capacities with byte-exact side effects, and fail-closed NULL/bounds/INT64 extremes).
+(def- drv-core-e () -> str
+  (cat "static uint8_t g_rows[2560], g_rref[2560];\n"
+       "static int64_t ref_row(uint8_t *rows, int64_t rl, int64_t stride, int64_t cnt, const char *nm) {\n"
+       "  if (cnt >= rl / stride) return -3;\n"
+       "  t_cpy((char *)rows + cnt * stride, nm); return cnt + 1;\n}\n"
+       "static int t_row_fixed(void) {\n"
+       "  char ed[3][20]; t_fill(ed, 0x5A, sizeof(ed)); uint8_t *ep = (uint8_t *)ed;\n"
+       "  const uint8_t *e0 = (const uint8_t *)\"ed-0123456789abcdef\", *e1 = (const uint8_t *)\"ed-fedcba9876543210\";\n"
+       "  CHK(adm_sp_s_row_push(ep, 60, 0, 20, e0, 19) == 1 && t_eq(ed[0], \"ed-0123456789abcdef\"), 200);\n"
+       "  CHK((uint8_t)ed[1][0] == 0x5A, 201);\n"
+       "  CHK(adm_sp_s_row_push(ep, 60, 2, 20, e1, 19) == 3 && t_eq(ed[2], \"ed-fedcba9876543210\"), 202);\n"
+       "  CHK(adm_sp_s_row_push(ep, 60, 3, 20, e0, 1) == -3 && adm_sp_s_row_push(ep, 59, 2, 20, e0, 1) == -3, 203);\n"
+       "  CHK(adm_sp_s_row_push(ep, 60, 1, 20, (const uint8_t *)\"ed-0123456789abcdef0\", 20) == -2 && "
+       "(uint8_t)ed[1][0] == 0x5A, 204);\n"
+       "  CHK(adm_sp_s_row_push(ep, 60, 4, 20, e0, 1) == -2 && (uint8_t)ed[1][0] == 0x5A, 205); /* cnt > cap */\n"
+       "  CHK(adm_sp_s_row_push(NULL, 0, 0, 64, e0, 1) == -3, 206); /* names == NULL && cap == 0 parity */\n"
+       "  uint8_t r8[64]; const uint8_t *nm = (const uint8_t *)\"ab\";\n"
+       "  CHK(adm_sp_s_row_push(r8, 64, 0, 64, NULL, 2) == -2 && adm_sp_s_row_push(NULL, 64, 0, 64, nm, 2) == -2, 207);\n"
+       "  CHK(adm_sp_s_row_push(r8, -1, 0, 64, nm, 2) == -2 && adm_sp_s_row_push(r8, INT64_MIN, 0, 64, nm, 2) == -2, "
+       "208);\n"
+       "  CHK(adm_sp_s_row_push(r8, 64, 0, 1, nm, 2) == -2 && adm_sp_s_row_push(r8, 64, 0, 0, nm, 2) == -2, 209);\n"
+       "  CHK(adm_sp_s_row_push(r8, 64, 0, -1, nm, 2) == -2 && adm_sp_s_row_push(r8, 64, 0, INT64_MIN, nm, 2) == -2, "
+       "210);\n"
+       "  CHK(adm_sp_s_row_push(r8, 64, -1, 64, nm, 2) == -2 && adm_sp_s_row_push(r8, 64, INT64_MIN, 64, nm, 2) == -2, "
+       "211);\n"
+       "  CHK(adm_sp_s_row_push(r8, 64, INT64_MAX, 64, nm, 2) == -2 && adm_sp_s_row_push(r8, 64, 0, INT64_MAX, nm, 2) "
+       "== -3, 212);\n"
+       "  CHK(adm_sp_s_row_push(r8, 64, 0, 64, nm, 0) == -2 && adm_sp_s_row_push(r8, 64, 0, 64, nm, -1) == -2, 213);\n"
+       "  CHK(adm_sp_s_row_push(r8, 64, 0, 64, nm, INT64_MIN) == -2, 214);\n"
+       "  CHK(adm_sp_s_row_push(r8, 64, 1, 32, nm, 2) == 2 && t_eq((const char *)r8 + 32, \"ab\"), 215);\n"
+       "  CHK(adm_sp_s_row_push(r8, 64, 0, 3, nm, 2) == 1 && adm_sp_s_row_push(r8, 64, 0, 2, nm, 2) == -2, 216);\n"
+       "  return 0;\n}\n"
+       "static int t_row_random(void) {\n"
+       "  static const char al[4] = { 'a', '.', '0', '-' };\n"
+       "  char nm[80];\n"
+       "  for (int it = 0; it < 20000; it++) {\n"
+       "    t_fill(g_rows, 0x3C, sizeof(g_rows)); t_fill(g_rref, 0x3C, sizeof(g_rref));\n"
+       "    int64_t stride = 2 + (int64_t)(rng() % 63u), rl = (int64_t)(rng() % 2561u), cap = rl / stride;\n"
+       "    int64_t cnt = (int64_t)(rng() % (uint64_t)(cap + 1)), n = 1 + (int64_t)(rng() % (uint64_t)(stride - 1));\n"
+       "    for (int64_t i = 0; i < n; i++) nm[i] = al[rng() % 4u];\n"
+       "    nm[n] = 0;\n"
+       "    int64_t want = ref_row(g_rref, rl, stride, cnt, nm);\n"
+       "    CHK(adm_sp_s_row_push(g_rows, rl, cnt, stride, (const uint8_t *)nm, n) == want, 217);\n"
+       "    CHK(t_same(g_rows, g_rref, (int64_t)sizeof(g_rows)), 218);\n"
+       "  }\n"
+       "  return 0;\n}\n"))
+
+;; Shared C11 driver part 6 (Wave 11D): canonical seq-name parser vs the pre-Wave-11D adm_hc_parse_seq_name +
+;; adm_s_log_name_eq composite (C ports), on fixed boundary names and a 40,000-name targeted fuzz with hit floors.
+(def- drv-core-f () -> str
+  (cat "#define T_U60 1152921504606846975LL\n"
+       "static int t_pfx(const char *s, const char *p, int64_t n) { for (int64_t i = 0; i < n; i++) if (s[i] != p[i]) "
+       "return 0; return 1; }\n"
+       "static int64_t ref_pdec(const char *s, int64_t i, int64_t lim, int64_t *nx) {\n"
+       "  int64_t acc = 0;\n"
+       "  for (; i < lim && s[i] >= '0' && s[i] <= '9'; i++) {\n"
+       "    int64_t d = s[i] - '0'; if (acc > (T_U60 - d) / 10) { *nx = i; return -1; } acc = acc * 10 + d;\n"
+       "  }\n"
+       "  *nx = i; return acc;\n}\n"
+       "static int64_t ref_hc_seq(int mode, const char *s) {\n"
+       "  int64_t n = 0, nx = 0; while (n < 64 && s[n] != 0) n++;\n"
+       "  if (mode == 0 && n >= 5 && t_pfx(s, \"log-\", 4)) { int64_t v = ref_pdec(s, 4, n, &nx); return v > 0 ? v : 0; "
+       "}\n"
+       "  if (mode == 1 && n >= 12 && t_pfx(s, \"seg-\", 4) && s[4] >= '1' && s[4] <= '9') {\n"
+       "    int64_t v = ref_pdec(s, 4, n, &nx); return (v > 0 && n - nx == 7 && t_pfx(s + nx, \"-0.adms\", 7)) ? v : 0;\n"
+       "  }\n"
+       "  return 0;\n}\n"
+       "static int64_t ref_log_eq(const char *s, int64_t n, int64_t seq) {\n"
+       "  if (seq == 0 || n < 10 || n > 29 || !t_pfx(s, \"log-\", 4) || s[n - 5] != '.' || !t_pfx(s + n - 4, "
+       "\"adml\", 4)) return 0;\n"
+       "  if (s[4] < '1' || s[4] > '9') return 0;\n"
+       "  uint64_t acc = (uint64_t)(s[4] - '0');\n"
+       "  for (int64_t i = 5; i < n - 5; i++) {\n"
+       "    if (s[i] < '0' || s[i] > '9') return 0;\n"
+       "    uint64_t d = (uint64_t)(s[i] - '0');\n"
+       "    if (acc > 1844674407370955161ull || (acc == 1844674407370955161ull && d > 5u)) return 0;\n"
+       "    acc = acc * 10u + d;\n"
+       "  }\n"
+       "  return acc == (uint64_t)seq;\n}\n"
+       "static int64_t ref_seq(int mode, const char *s) {\n"
+       "  if (mode == 0) { if (!t_pfx(s, \"log-\", 4)) return 0; int64_t v = ref_hc_seq(0, s); return (v > 0 && "
+       "ref_log_eq(s, t_len(s), v)) ? v : 0; }\n"
+       "  return (s[0] == 's') ? ref_hc_seq(1, s) : 0;\n}\n"
+       "static void rnd_seqname(char *s) {\n"
+       "  static const char *const pf[6] = { \"log-\", \"seg-\", \"lag-\", \"seg\", \"\", \"log-0\" };\n"
+       "  static const char *const sf[9] = { \".adml\", \"-0.adms\", \".adms\", \"-1.adms\", \".admlx\", \"\", "
+       "\"-0.adm\", \".adm\", \"-0.admsx\" };\n"
+       "  static const char *const big[4] = { \"1152921504606846975\", \"1152921504606846976\", "
+       "\"18446744073709551615\", \"99999999999999999999\" };\n"
+       "  int64_t p = 0; const char *a = pf[rng() % 6u];\n"
+       "  while (*a != 0) s[p++] = *a++;\n"
+       "  if ((rng() % 5u) == 0u) { const char *b = big[rng() % 4u]; while (*b != 0) s[p++] = *b++; }\n"
+       "  else {\n"
+       "    int64_t nd = (int64_t)(rng() % 22u);\n"
+       "    for (int64_t i = 0; i < nd; i++) { int d = (int)(rng() % 10u); if (i == 0 && d == 0 && (rng() & 3u) != 0u) "
+       "d = 1; s[p++] = (char)('0' + d); }\n"
+       "  }\n"
+       "  a = sf[rng() % 9u]; while (*a != 0) s[p++] = *a++;\n"
+       "  s[p] = 0;\n"
+       "  if ((rng() % 7u) == 0u && p > 0) s[rng() % (uint64_t)p] = \"l.-0s9x\"[rng() % 7u];\n}\n"
+       "static int t_seq_fixed(void) {\n"
+       "  const uint8_t *L = (const uint8_t *)\"log-42.adml\";\n"
+       "  CHK(adm_sp_s_seq_name(0, L, 11) == 42 && adm_sp_s_seq_name(1, L, 11) == 0, 230);\n"
+       "  CHK(adm_sp_s_seq_name(1, (const uint8_t *)\"seg-7-0.adms\", 12) == 7, 231);\n"
+       "  CHK(adm_sp_s_seq_name(0, (const uint8_t *)\"log-1152921504606846975.adml\", 28) == T_U60, 232);\n"
+       "  CHK(adm_sp_s_seq_name(0, (const uint8_t *)\"log-1152921504606846976.adml\", 28) == 0, 233);\n"
+       "  CHK(adm_sp_s_seq_name(1, (const uint8_t *)\"seg-1152921504606846975-0.adms\", 30) == T_U60, 234);\n"
+       "  CHK(adm_sp_s_seq_name(1, (const uint8_t *)\"seg-1152921504606846976-0.adms\", 30) == 0, 244);\n"
+       "  const uint8_t nul_l[11] = { 'l', 'o', 'g', '-', '1', 0, '.', 'a', 'd', 'm', 'l' };\n"
+       "  const uint8_t nul_s[13] = { 's', 'e', 'g', '-', '1', 0, '-', '0', '.', 'a', 'd', 'm', 's' };\n"
+       "  CHK(adm_sp_s_seq_name(0, nul_l, 11) == 0 && adm_sp_s_seq_name(1, nul_s, 13) == 0, 245);\n"
+       "  CHK(adm_sp_s_seq_name(0, (const uint8_t *)\"log-11111111111111111111.adml\", 29) == 0, 246);\n"
+       "  CHK(adm_sp_s_seq_name(1, (const uint8_t *)\"seg-11111111111111111111-0.adms\", 31) == 0, 247);\n"
+       "  CHK(adm_sp_s_seq_name(0, (const uint8_t *)\"log-0.adml\", 10) == 0 && adm_sp_s_seq_name(0, (const uint8_t *)"
+       "\"log-01.adml\", 11) == 0, 235);\n"
+       "  CHK(adm_sp_s_seq_name(0, (const uint8_t *)\"log-1.adm\", 9) == 0 && adm_sp_s_seq_name(1, (const uint8_t *)"
+       "\"seg-1-0.adm\", 11) == 0, 236);\n"
+       "  CHK(adm_sp_s_seq_name(0, L, 10) == 0 && adm_sp_s_seq_name(0, NULL, 11) == 0, 237);\n"
+       "  CHK(adm_sp_s_seq_name(0, L, -1) == 0 && adm_sp_s_seq_name(0, L, INT64_MIN) == 0, 238);\n"
+       "  CHK(adm_sp_s_seq_name(2, L, 11) == 0 && adm_sp_s_seq_name(-1, L, 11) == 0 && adm_sp_s_seq_name(INT64_MAX, L, "
+       "11) == 0, 239);\n"
+       "  CHK(adm_sp_s_seq_name(1, (const uint8_t *)\"seg-01-0.adms\", 13) == 0 && adm_sp_s_seq_name(1, (const uint8_t "
+       "*)\"seg-1-1.adms\", 12) == 0, 240);\n"
+       "  return 0;\n}\n"
+       "static int t_seq_random(void) {\n"
+       "  char s[64]; int64_t hits[2] = { 0, 0 };\n"
+       "  for (int it = 0; it < 40000; it++) {\n"
+       "    rnd_seqname(s);\n"
+       "    int64_t n = t_len(s);\n"
+       "    for (int m = 0; m < 2; m++) {\n"
+       "      int64_t v = adm_sp_s_seq_name(m, (const uint8_t *)s, n);\n"
+       "      CHK(v == ref_seq(m, s), 241 + m);\n"
+       "      if (v > 0) hits[m]++;\n"
+       "    }\n"
+       "  }\n"
+       "  CHK(hits[0] > 200 && hits[1] > 200, 243);\n"
+       "  return 0;\n}\n"))
+
+;; Shared C11 driver part 7 (Wave 11D): S9 destroy action plan vs the pre-Wave-11D adm_store_destroy_name loop
+;; conditions over randomized 944-byte AdmEdClass rows, with fail-closed invalid-state latching and NULL/bounds checks.
+(def- drv-core-g () -> str
+  (cat "static uint8_t g_eds[64 * 944], g_mc[128], g_act[64], g_aref[64];\n"
+       "static void put_state(int64_t i, uint32_t st) { uint8_t *p = g_eds + i * 944; p[0] = (uint8_t)st; p[1] = "
+       "(uint8_t)(st >> 8); p[2] = (uint8_t)(st >> 16); p[3] = (uint8_t)(st >> 24); }\n"
+       "static uint32_t get_state(int64_t i) { const uint8_t *p = g_eds + i * 944; return (uint32_t)p[0] | "
+       "((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }\n"
+       "static void ref_act(int64_t cnt) {\n"
+       "  for (int64_t i = 0; i < cnt; i++) {\n"
+       "    uint32_t st = get_state(i); int fresh = !(st == 6u || st == 1u);\n"
+       "    g_aref[i] = (uint8_t)(((st == 1u && g_mc[i * 2] != 0u) ? 1 : 0) | (fresh ? 2 : 0) | ((st == 6u) ? 4 : "
+       "(!fresh ? 8 : 0)));\n"
+       "  }\n}\n"
+       "static int64_t leaf_act(int64_t cnt) { return adm_sp_s_destroy_actions(g_eds, (int64_t)sizeof(g_eds), cnt, "
+       "g_mc, 128, g_act, 64); }\n"
+       "static int t_act_fixed(void) {\n"
+       "  put_state(0, 1u); put_state(1, 6u); put_state(2, 3u); put_state(3, 1u); put_state(4, 5u);\n"
+       "  g_mc[0] = 2u; g_mc[2] = 0u; g_mc[4] = 1u; g_mc[6] = 0u; g_mc[8] = 2u;\n"
+       "  CHK(leaf_act(5) == 5 && g_act[0] == 9u && g_act[1] == 4u && g_act[2] == 2u && g_act[3] == 8u && g_act[4] == "
+       "2u, 250);\n"
+       "  CHK(leaf_act(0) == 0, 251);\n"
+       "  CHK(adm_sp_s_destroy_actions(NULL, 944, 1, g_mc, 2, g_act, 1) == -1, 252);\n"
+       "  CHK(adm_sp_s_destroy_actions(g_eds, 944, 1, NULL, 2, g_act, 1) == -1, 253);\n"
+       "  CHK(adm_sp_s_destroy_actions(g_eds, 944, 1, g_mc, 2, NULL, 1) == -1, 254);\n"
+       "  CHK(adm_sp_s_destroy_actions(g_eds, 943, 1, g_mc, 2, g_act, 1) == -1 && adm_sp_s_destroy_actions(g_eds, 944, "
+       "1, g_mc, 1, g_act, 1) == -1, 255);\n"
+       "  CHK(adm_sp_s_destroy_actions(g_eds, 944, 1, g_mc, 2, g_act, 0) == -1 && adm_sp_s_destroy_actions(g_eds, 944, "
+       "1, g_mc, 2, g_act, 1) == 1, 256);\n"
+       "  CHK(adm_sp_s_destroy_actions(g_eds, 944, -1, g_mc, 2, g_act, 1) == -1 && adm_sp_s_destroy_actions(g_eds, 944, "
+       "INT64_MIN, g_mc, 2, g_act, 1) == -1, 257);\n"
+       "  CHK(adm_sp_s_destroy_actions(g_eds, 944, INT64_MAX, g_mc, 2, g_act, 1) == -1, 258);\n"
+       "  CHK(adm_sp_s_destroy_actions(g_eds, INT64_MIN, 1, g_mc, 2, g_act, 1) == -1 && adm_sp_s_destroy_actions(g_eds, "
+       "944, 1, g_mc, INT64_MIN, g_act, 1) == -1, 259);\n"
+       "  CHK(adm_sp_s_destroy_actions(g_eds, 944, 1, g_mc, 2, g_act, INT64_MIN) == -1 && adm_sp_s_destroy_actions(NULL, "
+       "0, 0, g_mc, 0, g_act, 0) == -1, 260);\n"
+       "  CHK(adm_sp_s_destroy_actions(g_eds, -1, 0, g_mc, 2, g_act, 1) == -1 && adm_sp_s_destroy_actions(g_eds, -943, "
+       "0, g_mc, 2, g_act, 1) == -1, 261);\n"
+       "  CHK(adm_sp_s_destroy_actions(g_eds, 944, 0, g_mc, -1, g_act, 1) == -1 && adm_sp_s_destroy_actions(g_eds, 944, "
+       "0, g_mc, 2, g_act, -1) == -1, 262);\n"
+       "  return 0;\n}\n"
+       "static int t_act_random(void) {\n"
+       "  for (int it = 0; it < 20000; it++) {\n"
+       "    int64_t cnt = (int64_t)(rng() % 65u);\n"
+       "    for (int64_t i = 0; i < 64; i++) {\n"
+       "      put_state(i, (i < cnt || (rng() & 1u)) ? 1u + (uint32_t)(rng() % 6u) : (uint32_t)rng());\n"
+       "      g_eds[i * 944 + 4 + (int64_t)(rng() % 940u)] = (uint8_t)rng();\n"
+       "    }\n"
+       "    for (int64_t i = 0; i < 128; i++) g_mc[i] = (uint8_t)(rng() % 3u);\n"
+       "    int bad = (cnt > 0 && (rng() % 8u) == 0u);\n"
+       "    if (bad) put_state((int64_t)(rng() % (uint64_t)cnt), (rng() & 1u) ? 0u : 7u + (uint32_t)(rng() % "
+       "0xFFFFFFF0u));\n"
+       "    t_fill(g_act, 0xA5, 64); t_fill(g_aref, 0xA5, 64);\n"
+       "    int64_t r = leaf_act(cnt);\n"
+       "    if (!bad) ref_act(cnt);\n"
+       "    CHK(r == (bad ? -1 : cnt), 261);\n"
+       "    CHK(t_same(g_act, g_aref, 64), 262);\n"
+       "  }\n"
+       "  return 0;\n}\n"))
+
 ;; Shared C11 driver part 4: fail-closed NULL, undersized, negative, and INT64 extreme argument checks.
 (def- drv-core-d () -> str
   (cat "static int t_null_bounds(void) {\n"
@@ -212,7 +413,9 @@
        "int main(void) {\n"
        "  int rc;\n"
        "  if ((rc = t_ancestry_fixed()) != 0 || (rc = t_ancestry_random()) != 0 || (rc = t_batch_fixed()) != 0 ||\n"
-       "      (rc = t_batch_random()) != 0 || (rc = t_null_bounds()) != 0 || (rc = extra_tests()) != 0) return rc;\n"
+       "      (rc = t_batch_random()) != 0 || (rc = t_null_bounds()) != 0 || (rc = t_row_fixed()) != 0 ||\n"
+       "      (rc = t_row_random()) != 0 || (rc = t_seq_fixed()) != 0 || (rc = t_seq_random()) != 0 ||\n"
+       "      (rc = t_act_fixed()) != 0 || (rc = t_act_random()) != 0 || (rc = extra_tests()) != 0) return rc;\n"
        "  out_s(\"[PASS] posix_leaf_s unit+parity+NULL/bounds/overflow (\"); out_i(g_checks); out_s(\" checks)\\n\");\n"
        "  return 0;\n}\n"))
 
@@ -248,6 +451,16 @@
        "  if (mprotect(bend, pg, PROT_NONE) != 0) return 108;\n"
        "  uint8_t *b0 = bend - 16384u; char nm[256]; t_fill(nm, 'q', 255); nm[255] = 0;\n"
        "  CHK(adm_sp_s_batch_push(b0, 16384, 63, (const uint8_t *)nm, 255, NULL, 0) == 64 && b0[16383] == 0, 107);\n"
+       "  uint8_t *sq = m + pg - 10u; for (int i = 0; i < 10; i++) sq[i] = (uint8_t)\"log-9.adml\"[i];\n"
+       "  CHK(adm_sp_s_seq_name(0, sq, 10) == 9 && adm_sp_s_seq_name(1, sq, 10) == 0, 109);\n"
+       "  uint8_t *sg = m + pg - 12u; for (int i = 0; i < 12; i++) sg[i] = (uint8_t)\"seg-8-0.adms\"[i];\n"
+       "  CHK(adm_sp_s_seq_name(1, sg, 12) == 8 && adm_sp_s_seq_name(0, sg, 12) == 0, 110);\n"
+       "  uint8_t *rw = bend - 64u; t_fill(nm, 'r', 63); nm[63] = 0;\n"
+       "  CHK(adm_sp_s_row_push(rw, 64, 0, 64, sg, 12) == 1 && rw[12] == 0 && adm_sp_s_row_push(rw, 64, 1, 64, sg, 12) "
+       "== -3, 111);\n"
+       "  CHK(adm_sp_s_row_push(rw, 64, 0, 64, (const uint8_t *)nm, 63) == 1 && rw[63] == 0, 112);\n"
+       "  uint8_t *e1 = bend - 944u, *mc = m + pg - 2u, a1[1] = { 0 }; t_fill(e1, 0, 944); e1[0] = 1; mc[0] = 1; mc[1] = 2;\n"
+       "  CHK(adm_sp_s_destroy_actions(e1, 944, 1, mc, 2, a1, 1) == 1 && a1[0] == 9u, 113);\n"
        "  munmap(batch, 16384u + pg); munmap(m, pg * 2u);\n"
        "  return 0;\n}\n"))
 
@@ -277,7 +490,7 @@
 
 ;; Full unit/parity driver source for one prelude.
 (def- drv-src ((prelude str) (extra str)) -> str
-  (cat prelude (drv-core-a) (drv-core-b) (drv-core-c) extra (drv-core-d)))
+  (cat prelude (drv-core-a) (drv-core-b) (drv-core-c) (drv-core-e) (drv-core-f) (drv-core-g) extra (drv-core-d)))
 
 ;; Compile the leaf for target into wd/<name>.o with --emit-header wd/<name>.h; returns the exec result.
 (def- compile-leaf ((root str) (wd str) (tgt str) (name str)) -> (tuple i64 str str) !exec
@@ -309,12 +522,17 @@
                                  "int64_t (*const g_p0)(uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
                                  " const uint8_t *, int64_t) = adm_sp_s_ancestry_step;\n"
                                  "int64_t (*const g_p1)(uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
-                                 " const uint8_t *, int64_t) = adm_sp_s_batch_push;\n")))
+                                 " const uint8_t *, int64_t) = adm_sp_s_batch_push;\n"
+                                 "int64_t (*const g_p2)(uint8_t *, int64_t, int64_t, int64_t, const uint8_t *,"
+                                 " int64_t) = adm_sp_s_row_push;\n"
+                                 "int64_t (*const g_p3)(int64_t, const uint8_t *, int64_t) = adm_sp_s_seq_name;\n"
+                                 "int64_t (*const g_p4)(const uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
+                                 " uint8_t *, int64_t) = adm_sp_s_destroy_actions;\n")))
          (rc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)
                                 "-fsyntax-only" tu) "")))
     (cond
-      ((not (fx= (len protos) 2))
-       (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 2 adm_sp_s_* prototypes, got "
+      ((not (fx= (len protos) 5))
+       (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 5 adm_sp_s_* prototypes, got "
                               (str (len protos))))
               1))
       ((not (fx= miss 0))
@@ -322,7 +540,7 @@
                               " prototype(s) not verbatim in adm_leaf_s.h"))
               1))
       ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s header C11 redeclaration: " (at rc 2))) 1))
-      (t (progn (print "[PASS] posix_leaf_s --emit-header == adm_leaf_s.h (2 prototypes, strict C11)") 0)))))
+      (t (progn (print "[PASS] posix_leaf_s --emit-header == adm_leaf_s.h (5 prototypes, strict C11)") 0)))))
 
 ;; Build drv.c + leaf object with flags into exe and run it (optionally under a runner prefix); 0 on [PASS].
 (def- build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
@@ -406,6 +624,78 @@
        "code + 1; }\n"
        "  return (want == ADM_OK) == (cached == cls) ? 0 : code + 2;\n}\n"))
 
+;; Whitebox Wave 11D part 1: edition-dir and engine-file listings (row push, capacity latch), LRU cache name copy,
+;; and canonical log-ledger retirement on delete, through the real adm_store_posix.c statics on disk.
+(def- whitebox-w11d-a () -> str
+  (cat "static int wb_has(char (*rows)[64], size_t n, const char *s) { for (size_t i = 0; i < n; i++) if "
+       "(strcmp(rows[i], s) == 0) return 1; return 0; }\n"
+       "static int wb_lists(AdmStore *st, int nfd) {\n"
+       "  static const char *const eds[3] = { \"ed-0123456789abcdef\", \"ed-fedcba9876543210\", "
+       "\"ed-00000000000000aa\" };\n"
+       "  for (int i = 0; i < 3; i++) if (mkdirat(nfd, eds[i], 0700) != 0) return 50;\n"
+       "  if (mkdirat(nfd, \"ed-0123456789abcdez\", 0700) != 0 || touch_at(nfd, \"ed-short\") || touch_at(nfd, "
+       "\"other\")) return 51;\n"
+       "  char dirs[64][ADM_EDITION_DIR_BYTES + 1]; size_t cnt = 99u;\n"
+       "  int lfd = openat(nfd, \".\", O_RDONLY | O_DIRECTORY | O_CLOEXEC); /* fresh fd opened after the entries */\n"
+       "  AdmStatus ls = (lfd < 0) ? ADM_ERR_IO : list_edition_dirs_opt(st, lfd, true, dirs, 64u, &cnt);\n"
+       "  if (lfd >= 0) close(lfd);\n"
+       "  if (ls != ADM_OK || cnt != 3u) { printf(\"wb_lists: st=%d cnt=%zu\\n\", (int)ls, cnt); return 52; }\n"
+       "  int seen = 0;\n"
+       "  for (size_t i = 0; i < cnt; i++) for (int j = 0; j < 3; j++) if (strcmp(dirs[i], eds[j]) == 0) seen |= 1 << "
+       "j;\n"
+       "  if (seen != 7) return 53;\n"
+       "  if (list_edition_dirs_opt(st, nfd, false, dirs, 2u, &cnt) != ADM_ERR_CAPACITY_EXCEEDED || cnt != 2u) return "
+       "54;\n"
+       "  int efd = openat(nfd, eds[0], O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (efd < 0) return 55;\n"
+       "  static const char *const eng[4] = { \"manifest.0\", \"log-5.adml\", \"seg-3-0.adms\", \"genesis.adms\" };\n"
+       "  for (int i = 0; i < 4; i++) if (touch_at(efd, eng[i])) return 56;\n"
+       "  if (touch_at(efd, \".created\") || touch_at(efd, \"junk\")) return 57;\n"
+       "  AdmStoreHandle h; handle_init_fds(&h); h.store = st; h.ed_fd = efd; h.writable = true; h.mutation_prepared = "
+       "true;\n"
+       "  char names[8][64]; size_t ec = 99u;\n"
+       "  if (adm_store_handle_list_engine_files(&h, names, 8u, &ec) != ADM_OK || ec != 4u) return 58;\n"
+       "  for (int i = 0; i < 4; i++) if (!wb_has(names, ec, eng[i])) return 59;\n"
+       "  if (adm_store_handle_list_engine_files(&h, names, 3u, &ec) != ADM_ERR_CAPACITY_EXCEEDED || ec != 3u) return "
+       "60;\n"
+       "  if (adm_store_handle_list_engine_files(&h, NULL, 0u, &ec) != ADM_ERR_CAPACITY_EXCEEDED || ec != 0u) return "
+       "61;\n"
+       "  uint8_t rb[4]; size_t got = 9u; int hit = 0;\n"
+       "  if (adm_store_handle_read_file(&h, \"seg-3-0.adms\", 0u, rb, 0u, &got) != ADM_OK || got != 0u) return 62;\n"
+       "  for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) if (h.cache[i].used && strcmp(h.cache[i].name, "
+       "\"seg-3-0.adms\") == 0) hit++;\n"
+       "  if (hit != 1) return 63;\n"
+       "  h.logs[0] = (AdmLogLedger){ .active = true, .log_seq = 5u }; h.logs[1] = (AdmLogLedger){ .active = true, "
+       ".log_seq = 7u };\n"
+       "  /* Validator rejects noncanonical leading-zero log name before the leaf parser runs. */\n"
+       "  if (adm_store_handle_delete_file(&h, \"log-05.adml\") != ADM_ERR_BAD_ARG || !h.logs[0].active) return 64;\n"
+       "  if (adm_store_handle_delete_file(&h, \"log-5.adml\") != ADM_OK || h.logs[0].active || !h.logs[1].active) return "
+       "65;\n"
+       "  if (faccessat(efd, \"log-5.adml\", F_OK, 0) == 0) return 66;\n"
+       "  adm_store_handle_close(&h);\n"
+       "  return 0;\n}\n"))
+
+;; Whitebox Wave 11D part 2: adm_store_destroy_name drives the S9 action plan over a garbage edition plus an
+;; inherited mode-NONE .destroying edition (bits 4 and 8), leaving the name directory empty.
+(def- whitebox-w11d-b () -> str
+  (cat "static int wb_destroy(AdmStore *st, const char *root) {\n"
+       "  char nd[700]; snprintf(nd, sizeof(nd), \"%s/wbname\", root); if (mk(nd)) return 70;\n"
+       "  int nfd = open(nd, O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (nfd < 0) return 71;\n"
+       "  if (mkdirat(nfd, \"ed-1111111111111111\", 0700) != 0 || mkdirat(nfd, \"ed-2222222222222222\", 0700) != 0) "
+       "return 72;\n"
+       "  int dfd = openat(nfd, \"ed-2222222222222222\", O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (dfd < 0) return 73;\n"
+       "  AdmDestroyRec drec = { .mode = ADM_DUR_MODE_NONE, .cls = ADM_DUR_CLASS_NONE };\n"
+       "  strcpy(drec.ed_id, \"2222222222222222\"); strcpy(drec.enc_name, \"wbname\");\n"
+       "  uint8_t buf[512]; size_t blen = 0u;\n"
+       "  if (adm_admd_encode(&drec, buf, sizeof(buf), &blen) != ADM_OK) return 74;\n"
+       "  int fd = openat(dfd, \".destroying\", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);\n"
+       "  if (fd < 0 || write(fd, buf, blen) != (ssize_t)blen) return 75;\n"
+       "  close(fd); if (touch_at(dfd, \"seg-9-0.adms\")) return 76;\n"
+       "  close(dfd);\n"
+       "  AdmStatus ds = adm_store_destroy_name(st, \"wbname\");\n"
+       "  int left = count_entries(nfd); close(nfd);\n"
+       "  if (ds != ADM_OK || left != 0) { printf(\"wb_destroy: st=%d left=%d\\n\", (int)ds, left); return 77; }\n"
+       "  return 0;\n}\n"))
+
 ;; Whitebox integration driver main: ancestry flush counts/caching/failure and multi-batch delete semantics.
 (def- whitebox-main () -> str
   (cat "int main(int argc, char **argv) {\n"
@@ -448,9 +738,15 @@
        "  int rfd = openat(efd, \"reg\", O_RDONLY | O_CLOEXEC);\n"
        "  if (rfd < 0 || delete_edition_contents_except_depth(&st, rfd, NULL, true) != ADM_ERR_PERSIST_FAILED) return "
        "44;\n"
-       "  close(rfd); close(efd); adm_store_destroy(&st);\n"
+       "  close(rfd); close(efd);\n"
+       "  snprintf(p, sizeof(p), \"%s/nm\", argv[1]); if (mk(p)) return 45;\n"
+       "  int nfd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (nfd < 0) return 46;\n"
+       "  rc = wb_lists(&st, nfd); close(nfd);\n"
+       "  if (rc == 0) rc = wb_destroy(&st, root);\n"
+       "  adm_store_destroy(&st);\n"
+       "  if (rc != 0) { printf(\"[FAIL] posix_leaf_s whitebox W11D check %d\\n\", rc); return rc; }\n"
        "  printf(\"[PASS] posix_leaf_s whitebox (ancestry_flush 3/1/0/fail/cache + 2-batch delete, CORRUPT, "
-       "PERSIST_FAILED)\\n\");\n"
+       "PERSIST_FAILED; W11D listings/capacity, cache name, log retire, S9 destroy plan)\\n\");\n"
        "  return 0;\n}\n"))
 
 ;; Compile host_codec_native.o and the two lib/db_mobile leaves the whitebox driver links; nil on success.
@@ -490,7 +786,7 @@
                  (exe (sh/path-join wd "pleaf_wb"))
                  (tree (sh/path-join wd "tree"))
                  (_m (sh/mkdir-p tree))
-                 (_w (write-file drv (cat (whitebox-src) (whitebox-main))))
+                 (_w (write-file drv (cat (whitebox-src) (whitebox-w11d-a) (whitebox-w11d-b) (whitebox-main))))
                  (rc (sh/exec-cmd (list san-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                         "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
                                         "-DADM_NO_NATIVE_ENGINE" (cat "-I" core-dir) drv
