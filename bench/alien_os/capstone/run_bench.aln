@@ -646,173 +646,146 @@
   (let ((m1 (put m "noisy_aborts" (fx+ (get-or m "noisy_aborts" 0) n))))
     (put m1 suite-key (fx+ (get-or m1 suite-key 0) n))))
 
-;; Record all 7 boot+slice metrics, global+per-suite tsc_skew_us/rtt_us, and noisy abort count from sample s.
-(def- record-slice-sample ((m map) (pfx str) (abort-key str) (s map)) -> map
-  (let* ((m1 (add-abort m abort-key (get-or s "aborts" 0)))
-         (m2 (add-sample
-               (add-sample
-                 (add-sample
-                   (add-sample
-                     (add-sample
-                       (add-sample
-                         (add-sample m1 (cat pfx "wall_us") (get s "wall_us"))
-                         (cat pfx "stage1_us") (get s "stage1_us"))
-                       (cat pfx "spawn_us") (get s "spawn_us"))
-                     (cat pfx "first_flush_us") (get s "first_flush_us"))
-                   (cat pfx "total_us") (get s "total_us"))
-                 (cat pfx "exposure_us") (get s "exposure_us"))
-               (cat pfx "excl_us") (get s "excl_us"))))
-    (add-sample
-      (add-sample
-        (add-sample
-          (add-sample m2 (cat pfx "tsc_skew_us") (get s "tsc_skew_us"))
-          "tsc_skew_us" (get s "tsc_skew_us"))
-        (cat pfx "tsc_rtt_us") (get s "tsc_rtt_us"))
-      "tsc_rtt_us" (get s "tsc_rtt_us"))))
+;; Collect matching sample keys under a suite prefix, in declared order.
+(def- record-fields ((m map) (sample map) (pfx str) (keys (list str))) -> map
+  (if (null keys) m
+    (let ((k (car keys)))
+      (record-fields (add-sample m (cat pfx k) (get sample k)) sample pfx (cdr keys)))))
+
+;; Keep both the suite-local and global TSC skew and RTT observations.
+(def- record-skew ((m map) (pfx str) (sample map)) -> map
+  (let ((skew (get sample "tsc_skew_us")) (rtt (get sample "tsc_rtt_us")))
+    (add-sample (add-sample (add-sample (add-sample m (cat pfx "tsc_skew_us") skew) "tsc_skew_us" skew)
+                            (cat pfx "tsc_rtt_us") rtt) "tsc_rtt_us" rtt)))
+
+;; Boot/slice metrics shared by the V1 and both V2.1 paths.
+(def- slice-fields () -> (list str)
+  '("wall_us" "stage1_us" "spawn_us" "first_flush_us" "total_us" "exposure_us" "excl_us"))
+
+;; Record all seven boot/slice metrics, skew/RTT and noisy aborts.
+(def- record-slice-sample ((m map) (pfx str) (abort-key str) (sample map)) -> map
+  (let ((m1 (add-abort m abort-key (get-or sample "aborts" 0))))
+    (record-skew (record-fields m1 sample pfx (slice-fields)) pfx sample)))
+
+;; Use explicit source/destination pairs where a probe field is renamed in the report.
+(def- record-renamed ((m map) (sample map) (fields (list (pair str str)))) -> map
+  (if (null fields) m
+    (let ((field (car fields)))
+      (record-renamed (add-sample m (car field) (get sample (cdr field))) sample (cdr fields)))))
+
+;; Warmups keep only abort counts. Print before launching each probe, as before.
+(def- warmup-samples ((m map) (label str) (abort-key (? str)) (k i64) (n i64)
+                      (probe (fn () map (!fs-ro !fs !exec !io)))) -> map (!fs-ro !fs !exec !io)
+  (if (fx>= k n) m
+    (progn
+      (print-err (cat "  warmup " label (str (fx+ k 1)) "/" (str n)))
+      (let ((sample (probe)))
+        (warmup-samples (if (null abort-key) m (add-abort m abort-key (get-or sample "aborts" 0)))
+                        label abort-key (fx+ k 1) n probe)))))
+
+;; Report timed progress only after the child returns; measured clocks are inside that child.
+(def- timed-samples ((m map) (label str) (k i64) (n i64)
+                     (probe (fn () map (!fs-ro !fs !exec !io)))
+                     (detail (fn (map) str)) (record (fn (map map) map))) -> map (!fs-ro !fs !exec !io)
+  (if (fx>= k n) m
+    (let ((sample (probe)))
+      (print-err (cat "  timed  " label (str (fx+ k 1)) "/" (str n) (detail sample)))
+      (timed-samples (record m sample) label (fx+ k 1) n probe detail record))))
+
+;; Format the two latency fields reported by each boot/slice path.
+(def- slice-detail ((sample map)) -> str
+  (cat " wall_us=" (str (get sample "wall_us")) " excl_us=" (str (get sample "excl_us"))))
+
+;; Record CAP-B3 recovery, adding both suite and global clock bounds.
+(def- record-b3 ((m map) (sample map)) -> map
+  (let ((m1 (add-abort m "ab_b3_timed" (get-or sample "aborts" 0))))
+    (record-skew (record-fields m1 sample "" '("b3_recovery_us" "b3_recovery_ns")) "b3_" sample)))
+
+;; Record the six in-kernel leaf observations, in the original order.
+(def- record-components ((m map) (sample map)) -> map
+  (record-renamed m sample '(("b4_ctr_cyc" . "ctr_read_cyc") ("b4_seal_cyc" . "seal_4k_cyc")
+                             ("b4_fresh_cyc" . "fresh_commit_cyc") ("b4_ctr_ns" . "ctr_read_ns")
+                             ("b4_seal_us" . "seal_4k_us") ("b4_fresh_us" . "fresh_commit_us"))))
+
+;; Record the four Ring-3 observations and corresponding clock bounds.
+(def- record-ring3 ((m map) (sample map)) -> map
+  (let ((m1 (add-abort m "ab_b4_ring3_timed" (get-or sample "aborts" 0))))
+    (record-skew (record-fields m1 sample "b4_" '("r3_ctr_cyc" "r3_seal_cyc" "r3_ctr_ns" "r3_seal_us")) "r3_" sample)))
 
 ;; Run n warmup iterations of CAP-B1/B2, accumulating any noisy preemption aborts into m.
 (def- warmup-b1b2 ((m map) (work str) (golden str) (pin str) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let ((s (progn
-               (print-err (cat "  warmup CAP-B1/B2    " (str (fx+ k 1)) "/" (str n)))
-               (run-b1b2-once work golden pin an 0 0))))
-      (warmup-b1b2 (add-abort m "ab_b1_b2_warmup" (get-or s "aborts" 0)) work golden pin an (fx+ k 1) n))))
+  (warmup-samples m "CAP-B1/B2    " "ab_b1_b2_warmup" k n
+    (lambda () -> map (run-b1b2-once work golden pin an 0 0))))
 
 ;; Run n timed iterations of CAP-B1/B2 and accumulate samples into m.
 (def- timed-b1b2 ((m map) (work str) (golden str) (pin str) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let ((s (run-b1b2-once work golden pin an 0 0)))
-      (print-err (cat "  timed  CAP-B1/B2    " (str (fx+ k 1)) "/" (str n)
-                      " wall_us=" (str (get s "wall_us"))
-                      " excl_us=" (str (get s "excl_us"))))
-      (timed-b1b2 (record-slice-sample m "v1_" "ab_b1_b2_timed" s) work golden pin an (fx+ k 1) n))))
+  (timed-samples m "CAP-B1/B2    " k n
+    (lambda () -> map (run-b1b2-once work golden pin an 0 0))
+    slice-detail
+    (lambda ((m map) (sample map)) -> map (record-slice-sample m "v1_" "ab_b1_b2_timed" sample))))
 
 ;; Run n warmup iterations of CAP-B3, accumulating any noisy preemption aborts into m.
 (def- warmup-b3 ((m map) (work str) (golden str) (pin str) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let ((s (progn
-               (print-err (cat "  warmup CAP-B3       " (str (fx+ k 1)) "/" (str n)))
-               (run-b3-once work golden pin an 0 0))))
-      (warmup-b3 (add-abort m "ab_b3_warmup" (get-or s "aborts" 0)) work golden pin an (fx+ k 1) n))))
+  (warmup-samples m "CAP-B3       " "ab_b3_warmup" k n
+    (lambda () -> map (run-b3-once work golden pin an 0 0))))
 
 ;; Run n timed iterations of CAP-B3 and accumulate samples into m.
 (def- timed-b3 ((m map) (work str) (golden str) (pin str) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let* ((s (run-b3-once work golden pin an 0 0))
-           (m1 (add-abort m "ab_b3_timed" (get-or s "aborts" 0))))
-      (print-err (cat "  timed  CAP-B3       " (str (fx+ k 1)) "/" (str n)
-                      " recovery_us=" (str (get s "b3_recovery_us"))))
-      (timed-b3
-        (add-sample
-          (add-sample
-            (add-sample
-              (add-sample
-                (add-sample (add-sample m1 "b3_recovery_us" (get s "b3_recovery_us"))
-                            "b3_recovery_ns" (get s "b3_recovery_ns"))
-                "b3_tsc_skew_us" (get s "tsc_skew_us"))
-              "tsc_skew_us" (get s "tsc_skew_us"))
-            "b3_tsc_rtt_us" (get s "tsc_rtt_us"))
-          "tsc_rtt_us" (get s "tsc_rtt_us"))
-        work golden pin an (fx+ k 1) n))))
+  (timed-samples m "CAP-B3       " k n
+    (lambda () -> map (run-b3-once work golden pin an 0 0))
+    (lambda ((sample map)) -> str (cat " recovery_us=" (str (get sample "b3_recovery_us"))))
+    record-b3))
 
 ;; Run n warmup iterations of CAP-B4 steady-state S6 cold reboot, accumulating any noisy aborts into m.
 (def- warmup-b4-s6 ((m map) (work str) (g-img str) (g-tpm str) (pin str) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let ((s (progn
-               (print-err (cat "  warmup CAP-B4 (S6)  " (str (fx+ k 1)) "/" (str n)))
-               (run-b4-s6-once work g-img g-tpm pin an 0 0))))
-      (warmup-b4-s6 (add-abort m "ab_b4_s6_warmup" (get-or s "aborts" 0)) work g-img g-tpm pin an (fx+ k 1) n))))
+  (warmup-samples m "CAP-B4 (S6)  " "ab_b4_s6_warmup" k n
+    (lambda () -> map (run-b4-s6-once work g-img g-tpm pin an 0 0))))
 
 ;; Run n timed iterations of CAP-B4 steady-state S6 cold reboot.
 (def- timed-b4-s6 ((m map) (work str) (g-img str) (g-tpm str) (pin str) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let ((s (run-b4-s6-once work g-img g-tpm pin an 0 0)))
-      (print-err (cat "  timed  CAP-B4 (S6)  " (str (fx+ k 1)) "/" (str n)
-                      " wall_us=" (str (get s "wall_us"))
-                      " excl_us=" (str (get s "excl_us"))))
-      (timed-b4-s6 (record-slice-sample m "s6_" "ab_b4_s6_timed" s) work g-img g-tpm pin an (fx+ k 1) n))))
+  (timed-samples m "CAP-B4 (S6)  " k n
+    (lambda () -> map (run-b4-s6-once work g-img g-tpm pin an 0 0))
+    slice-detail
+    (lambda ((m map) (sample map)) -> map (record-slice-sample m "s6_" "ab_b4_s6_timed" sample))))
 
 ;; Run n warmup iterations of CAP-B4 first-boot S0->S6 provisioning + genesis, accumulating noisy aborts.
 (def- warmup-b4-s0 ((m map) (work str) (blank str) (pin str) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let ((s (progn
-               (print-err (cat "  warmup CAP-B4 (S0)  " (str (fx+ k 1)) "/" (str n)))
-               (run-b4-s0-once work blank pin an 0 0))))
-      (warmup-b4-s0 (add-abort m "ab_b4_s0_warmup" (get-or s "aborts" 0)) work blank pin an (fx+ k 1) n))))
+  (warmup-samples m "CAP-B4 (S0)  " "ab_b4_s0_warmup" k n
+    (lambda () -> map (run-b4-s0-once work blank pin an 0 0))))
 
 ;; Run n timed iterations of CAP-B4 first-boot S0->S6 provisioning + genesis.
 (def- timed-b4-s0 ((m map) (work str) (blank str) (pin str) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let ((s (run-b4-s0-once work blank pin an 0 0)))
-      (print-err (cat "  timed  CAP-B4 (S0)  " (str (fx+ k 1)) "/" (str n)
-                      " wall_us=" (str (get s "wall_us"))
-                      " excl_us=" (str (get s "excl_us"))))
-      (timed-b4-s0 (record-slice-sample m "s0_" "ab_b4_s0_timed" s) work blank pin an (fx+ k 1) n))))
+  (timed-samples m "CAP-B4 (S0)  " k n
+    (lambda () -> map (run-b4-s0-once work blank pin an 0 0))
+    slice-detail
+    (lambda ((m map) (sample map)) -> map (record-slice-sample m "s0_" "ab_b4_s0_timed" sample))))
 
 ;; Run n warmup iterations of CAP-B4 in-kernel Ring-0 leaf micro-benchmarks.
 (def- warmup-b4-comp ((work str) (g-test str) (pin str) (tsc-khz i64) (k i64) (n i64)) -> bool (!fs-ro !fs !exec !io)
-  (if (fx>= k n) t
-    (progn
-      (print-err (cat "  warmup CAP-B4 leaf  " (str (fx+ k 1)) "/" (str n)))
-      (run-b4-comp-once work g-test pin tsc-khz)
-      (warmup-b4-comp work g-test pin tsc-khz (fx+ k 1) n))))
+  (progn (warmup-samples (map) "CAP-B4 leaf  " nil k n
+           (lambda () -> map (run-b4-comp-once work g-test pin tsc-khz))) t))
 
 ;; Run n timed iterations of CAP-B4 in-kernel Ring-0 leaf micro-benchmarks.
 (def- timed-b4-comp ((m map) (work str) (g-test str) (pin str) (tsc-khz i64) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let ((s (run-b4-comp-once work g-test pin tsc-khz)))
-      (print-err (cat "  timed  CAP-B4 leaf  " (str (fx+ k 1)) "/" (str n)
-                      " ctr=" (str (get s "ctr_read_cyc"))
-                      " seal=" (str (get s "seal_4k_cyc"))
-                      " fresh=" (str (get s "fresh_commit_cyc"))))
-      (timed-b4-comp
-        (add-sample
-          (add-sample
-            (add-sample
-              (add-sample
-                (add-sample
-                  (add-sample m "b4_ctr_cyc" (get s "ctr_read_cyc"))
-                  "b4_seal_cyc" (get s "seal_4k_cyc"))
-                "b4_fresh_cyc" (get s "fresh_commit_cyc"))
-              "b4_ctr_ns" (get s "ctr_read_ns"))
-            "b4_seal_us" (get s "seal_4k_us"))
-          "b4_fresh_us" (get s "fresh_commit_us"))
-        work g-test pin tsc-khz (fx+ k 1) n))))
+  (timed-samples m "CAP-B4 leaf  " k n
+    (lambda () -> map (run-b4-comp-once work g-test pin tsc-khz))
+    (lambda ((sample map)) -> str
+      (cat " ctr=" (str (get sample "ctr_read_cyc")) " seal=" (str (get sample "seal_4k_cyc"))
+           " fresh=" (str (get sample "fresh_commit_cyc"))))
+    record-components))
 
 ;; Run n warmup iterations of CAP-B4 true Ring-3 SYS_KEYSTORE_OP round-trip, tracking noisy aborts.
 (def- warmup-b4-ring3 ((m map) (work str) (g-test str) (pin str) (tsc-khz i64) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let ((s (progn
-               (print-err (cat "  warmup CAP-B4 Ring3 " (str (fx+ k 1)) "/" (str n)))
-               (run-b4-ring3-once work g-test pin tsc-khz an 0 0))))
-      (warmup-b4-ring3 (add-abort m "ab_b4_ring3_warmup" (get-or s "aborts" 0))
-                       work g-test pin tsc-khz an (fx+ k 1) n))))
+  (warmup-samples m "CAP-B4 Ring3 " "ab_b4_ring3_warmup" k n
+    (lambda () -> map (run-b4-ring3-once work g-test pin tsc-khz an 0 0))))
 
 ;; Run n timed iterations of CAP-B4 true Ring-3 SYS_KEYSTORE_OP round-trip and accumulate samples.
 (def- timed-b4-ring3 ((m map) (work str) (g-test str) (pin str) (tsc-khz i64) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
-  (if (fx>= k n) m
-    (let* ((s (run-b4-ring3-once work g-test pin tsc-khz an 0 0))
-           (m1 (add-abort m "ab_b4_ring3_timed" (get-or s "aborts" 0))))
-      (print-err (cat "  timed  CAP-B4 Ring3 " (str (fx+ k 1)) "/" (str n)
-                      " r3_ctr=" (str (get s "r3_ctr_cyc"))
-                      " r3_seal=" (str (get s "r3_seal_cyc"))))
-      (timed-b4-ring3
-        (add-sample
-          (add-sample
-            (add-sample
-              (add-sample
-                (add-sample
-                  (add-sample
-                    (add-sample
-                      (add-sample m1 "b4_r3_ctr_cyc" (get s "r3_ctr_cyc"))
-                      "b4_r3_seal_cyc" (get s "r3_seal_cyc"))
-                    "b4_r3_ctr_ns" (get s "r3_ctr_ns"))
-                  "b4_r3_seal_us" (get s "r3_seal_us"))
-                "r3_tsc_skew_us" (get s "tsc_skew_us"))
-              "tsc_skew_us" (get s "tsc_skew_us"))
-            "r3_tsc_rtt_us" (get s "tsc_rtt_us"))
-          "tsc_rtt_us" (get s "tsc_rtt_us"))
-        work g-test pin tsc-khz an (fx+ k 1) n))))
+  (timed-samples m "CAP-B4 Ring3 " k n
+    (lambda () -> map (run-b4-ring3-once work g-test pin tsc-khz an 0 0))
+    (lambda ((sample map)) -> str
+      (cat " r3_ctr=" (str (get sample "r3_ctr_cyc")) " r3_seal=" (str (get sample "r3_seal_cyc"))))
+    record-ring3))
 
 ;; True when P6 320x200 RGB PPM byte string b has exact pixel (r,g,bl) at (x,y).
 (def- ppm-px-eq ((b str) (x i64) (y i64) (r i64) (g i64) (bl i64)) -> bool
@@ -1186,40 +1159,23 @@
          "\" rx=\"12\" fill=\"" (get pal "bg") "\" stroke=\"" (get pal "border") "\"/>\n"
          (car p5) "</svg>\n")))
 
+;; Compute stats for the declared metric keys, keeping the insertion order.
+(def- stats-for ((m map) (pfx str) (keys (list str)) (out map)) -> map
+  (if (null keys) out
+    (let ((k (cat pfx (car keys))))
+      (stats-for m pfx (cdr keys) (put out k (stats (get m k)))))))
+
 ;; Compute stats map for all CAP-B1..CAP-B4 benchmark metrics.
 (def- compute-all-stats ((m map)) -> map
-  (map "v1_wall_us" (stats (get m "v1_wall_us"))
-       "v1_stage1_us" (stats (get m "v1_stage1_us"))
-       "v1_spawn_us" (stats (get m "v1_spawn_us"))
-       "v1_first_flush_us" (stats (get m "v1_first_flush_us"))
-       "v1_total_us" (stats (get m "v1_total_us"))
-       "v1_exposure_us" (stats (get m "v1_exposure_us"))
-       "v1_excl_us" (stats (get m "v1_excl_us"))
-       "b3_recovery_us" (stats (get m "b3_recovery_us"))
-       "s6_wall_us" (stats (get m "s6_wall_us"))
-       "s6_stage1_us" (stats (get m "s6_stage1_us"))
-       "s6_spawn_us" (stats (get m "s6_spawn_us"))
-       "s6_first_flush_us" (stats (get m "s6_first_flush_us"))
-       "s6_total_us" (stats (get m "s6_total_us"))
-       "s6_exposure_us" (stats (get m "s6_exposure_us"))
-       "s6_excl_us" (stats (get m "s6_excl_us"))
-       "s0_wall_us" (stats (get m "s0_wall_us"))
-       "s0_stage1_us" (stats (get m "s0_stage1_us"))
-       "s0_spawn_us" (stats (get m "s0_spawn_us"))
-       "s0_first_flush_us" (stats (get m "s0_first_flush_us"))
-       "s0_total_us" (stats (get m "s0_total_us"))
-       "s0_exposure_us" (stats (get m "s0_exposure_us"))
-       "s0_excl_us" (stats (get m "s0_excl_us"))
-       "b4_ctr_cyc" (stats (get m "b4_ctr_cyc"))
-       "b4_seal_cyc" (stats (get m "b4_seal_cyc"))
-       "b4_fresh_cyc" (stats (get m "b4_fresh_cyc"))
-       "b4_ctr_ns" (stats (get m "b4_ctr_ns"))
-       "b4_seal_us" (stats (get m "b4_seal_us"))
-       "b4_fresh_us" (stats (get m "b4_fresh_us"))
-       "b4_r3_ctr_cyc" (stats (get m "b4_r3_ctr_cyc"))
-       "b4_r3_seal_cyc" (stats (get m "b4_r3_seal_cyc"))
-       "b4_r3_ctr_ns" (stats (get m "b4_r3_ctr_ns"))
-       "b4_r3_seal_us" (stats (get m "b4_r3_seal_us"))))
+  (let ((fields (slice-fields)))
+    (->> (stats-for m "v1_" fields (map))
+      (stats-for m "" '("b3_recovery_us"))
+      (stats-for m "s6_" fields)
+      (stats-for m "s0_" fields)
+      (stats-for m
+        ""
+        '("b4_ctr_cyc" "b4_seal_cyc" "b4_fresh_cyc" "b4_ctr_ns" "b4_seal_us" "b4_fresh_us"
+          "b4_r3_ctr_cyc" "b4_r3_seal_cyc" "b4_r3_ctr_ns" "b4_r3_seal_us")))))
 
 ;; Compute per-suite and overall max vCPU TSC skew and min-RTT probe bounds in microseconds.
 (def- compute-skew-map ((m map)) -> map
@@ -1271,20 +1227,24 @@
         "tsc_rtt_us" (get s0 "tsc_rtt_us"))
       "tsc_rtt_us" (get s1 "tsc_rtt_us"))))
 
+;; Run one PQ pair, alternating the launch order but returning PQ0 before PQ1.
+(def- run-pq-pair ((work str) (g0-img str) (g0-tpm str) (g1-img str) (g1-tpm str)
+                   (pin str) (tsc-khz i64) (an bool) (k i64)) -> (pair map map) (!fs-ro !fs !exec !io)
+  (let ((k0 (cat work "/unified.elf")) (k1 (cat work "/unified_pq.elf")))
+    (if (fx= (fxand k 1) 0)
+                         (let ((a (run-b4-pq-s6-once work k0 g0-img g0-tpm pin nil tsc-khz an 0 0))
+                               (b (run-b4-pq-s6-once work k1 g1-img g1-tpm pin t tsc-khz an 0 0)))
+                           (cons a b))
+                         (let ((b (run-b4-pq-s6-once work k1 g1-img g1-tpm pin t tsc-khz an 0 0))
+                               (a (run-b4-pq-s6-once work k0 g0-img g0-tpm pin nil tsc-khz an 0 0)))
+                           (cons a b)))))
+
 ;; Run n interleaved warmup pairs of CAP-B4 PQ (PQ=0 vs PQ=1 S6 cold reboot), alternating order each iteration.
 (def- warmup-b4-pq ((m map) (work str) (g0-img str) (g0-tpm str) (g1-img str) (g1-tpm str)
                     (pin str) (tsc-khz i64) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
   (if (fx>= k n) m
     (let* ((_ (print-err (cat "  warmup CAP-B4 PQ    " (str (fx+ k 1)) "/" (str n))))
-           (k0 (cat work "/unified.elf"))
-           (k1 (cat work "/unified_pq.elf"))
-           (s-pair (if (fx= (fxand k 1) 0)
-                     (let ((a (run-b4-pq-s6-once work k0 g0-img g0-tpm pin nil tsc-khz an 0 0))
-                           (b (run-b4-pq-s6-once work k1 g1-img g1-tpm pin t tsc-khz an 0 0)))
-                       (cons a b))
-                     (let ((b (run-b4-pq-s6-once work k1 g1-img g1-tpm pin t tsc-khz an 0 0))
-                           (a (run-b4-pq-s6-once work k0 g0-img g0-tpm pin nil tsc-khz an 0 0)))
-                       (cons a b))))
+           (s-pair (run-pq-pair work g0-img g0-tpm g1-img g1-tpm pin tsc-khz an k))
            (ab (fx+ (get-or (car s-pair) "aborts" 0) (get-or (cdr s-pair) "aborts" 0))))
       (warmup-b4-pq (add-abort m "ab_b4_pq_warmup" ab) work g0-img g0-tpm g1-img g1-tpm pin tsc-khz an (fx+ k 1) n))))
 
@@ -1292,15 +1252,7 @@
 (def- timed-b4-pq ((m map) (work str) (g0-img str) (g0-tpm str) (g1-img str) (g1-tpm str)
                    (pin str) (tsc-khz i64) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
   (if (fx>= k n) m
-    (let* ((k0 (cat work "/unified.elf"))
-           (k1 (cat work "/unified_pq.elf"))
-           (s-pair (if (fx= (fxand k 1) 0)
-                     (let ((a (run-b4-pq-s6-once work k0 g0-img g0-tpm pin nil tsc-khz an 0 0))
-                           (b (run-b4-pq-s6-once work k1 g1-img g1-tpm pin t tsc-khz an 0 0)))
-                       (cons a b))
-                     (let ((b (run-b4-pq-s6-once work k1 g1-img g1-tpm pin t tsc-khz an 0 0))
-                           (a (run-b4-pq-s6-once work k0 g0-img g0-tpm pin nil tsc-khz an 0 0)))
-                       (cons a b))))
+    (let* ((s-pair (run-pq-pair work g0-img g0-tpm g1-img g1-tpm pin tsc-khz an k))
            (s0 (car s-pair))
            (s1 (cdr s-pair)))
       (print-err (cat "  timed  CAP-B4 PQ    " (str (fx+ k 1)) "/" (str n)
@@ -1371,6 +1323,19 @@
        "cap_b4_pq_timed" (get-or m "ab_b4_pq_timed" 0)
        "validation" (get-or m "ab_validation" 0)))
 
+;; Report one V2.1 boot/slice state without duplicating the result schema.
+(def- e2e-report ((st map) (sk map) (state str) (pfx str) (skew-key str)) -> map
+  (map "state" state
+       "max_vcpu_tsc_skew_us" (get sk skew-key)
+       "tsc_skew_rtt_us" (get sk (cat "rtt_" skew-key))
+       "v21_cold_boot_wall_us" (get st (cat pfx "wall_us"))
+       "v21_guest_stage1_us" (get st (cat pfx "stage1_us"))
+       "v21_guest_spawn_us" (get st (cat pfx "spawn_us"))
+       "v21_guest_first_flush_us" (get st (cat pfx "first_flush_us"))
+       "v21_slice_total_us" (get st (cat pfx "total_us"))
+       "v21_slice_exposure_us" (get st (cat pfx "exposure_us"))
+       "v21_slice_excl_exposure_us" (get st (cat pfx "excl_us"))))
+
 ;; Build the structured JSON report map for CAP-B1..CAP-B4 and CAP-B4 PQ.
 (def- build-report ((st map) (sk map) (host-meta map) (val map) (pq-rep map) (warmup i64) (iters i64)
                     (tsc-khz i64) (medium str)) -> map
@@ -1412,27 +1377,9 @@
                      "kernel_components" "unified_test_elf_v21_w2_105"
                      "kernel_ring3_roundtrip" "unified_test_elf_v21_b4_ring3"
                      "e2e_steady_state_s6"
-                     (map "state" "provisioned_S6_tpm_plus_gen1_encrypted_region3"
-                          "max_vcpu_tsc_skew_us" (get sk "b4_s6")
-                          "tsc_skew_rtt_us" (get sk "rtt_b4_s6")
-                          "v21_cold_boot_wall_us" (get st "s6_wall_us")
-                          "v21_guest_stage1_us" (get st "s6_stage1_us")
-                          "v21_guest_spawn_us" (get st "s6_spawn_us")
-                          "v21_guest_first_flush_us" (get st "s6_first_flush_us")
-                          "v21_slice_total_us" (get st "s6_total_us")
-                          "v21_slice_exposure_us" (get st "s6_exposure_us")
-                          "v21_slice_excl_exposure_us" (get st "s6_excl_us"))
+                     (e2e-report st sk "provisioned_S6_tpm_plus_gen1_encrypted_region3" "s6_" "b4_s6")
                      "e2e_first_boot_s0_s6"
-                     (map "state" "fresh_S0_tpm_provisioning_plus_blank_region3_genesis"
-                          "max_vcpu_tsc_skew_us" (get sk "b4_s0")
-                          "tsc_skew_rtt_us" (get sk "rtt_b4_s0")
-                          "v21_cold_boot_wall_us" (get st "s0_wall_us")
-                          "v21_guest_stage1_us" (get st "s0_stage1_us")
-                          "v21_guest_spawn_us" (get st "s0_spawn_us")
-                          "v21_guest_first_flush_us" (get st "s0_first_flush_us")
-                          "v21_slice_total_us" (get st "s0_total_us")
-                          "v21_slice_exposure_us" (get st "s0_exposure_us")
-                          "v21_slice_excl_exposure_us" (get st "s0_excl_us"))
+                     (e2e-report st sk "fresh_S0_tpm_provisioning_plus_blank_region3_genesis" "s0_" "b4_s0")
                      "ring3_syscall_roundtrip"
                      (map "execution_context" "ring3_cpl3_syscall_copyout"
                           "kernel" "unified_test_elf_v21_b4_ring3"

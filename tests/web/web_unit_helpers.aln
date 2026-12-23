@@ -1,0 +1,28 @@
+;;; Pure fixture helpers shared by the web unit suites.
+(module web_unit_helpers
+  (export chk require-ok find-resp-hdr resp-hdr repeat-into)
+  (import result :as res)
+  (import web.types :as wt)
+
+  ;; Raise the unit-suite diagnostic on a failed condition.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Unwrap validated fixture setup, preserving its original error message.
+  (def (require-ok a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Return the first response header matching the already lowercase key.
+  (def find-resp-hdr ((hs (list (pair str str))) (lk str)) -> (? str)
+    (cond
+      ((null hs) nil)
+      ((equal (wt/ascii-lower (car (car hs))) lk) (cdr (car hs)))
+      (t (find-resp-hdr (cdr hs) lk))))
+
+  ;; Look up a response header case-insensitively.
+  (def resp-hdr ((resp wt/WebResp) (key str)) -> (? str)
+    (find-resp-hdr (wt/webresp-headers resp) (wt/ascii-lower key)))
+
+  ;; Append n copies to the caller's buffer and return the completed fixture bytes.
+  (def repeat-into ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (repeat-into s (fx- n 1) (strbuf-push-str! sb s)))))

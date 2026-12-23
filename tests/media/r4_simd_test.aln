@@ -2,34 +2,7 @@
 ;;; Exercises AVX2 / SSSE3 / NEON / portable scalar parity, two-source aliasing snapshots, affine borrow loops,
 ;;; 64-bit resample accumulators, overflow-free bounds/error parity, and sandbox mode 2 metered fuel.
 
-;; Deterministic PRNG (xorshift64*) for reproducible byte buffers.
-(def- rng-next ((s i64)) -> i64
-  (let* ((a (fxxor s (fxshr s 12)))
-         (b (fxxor a (fxshl (fxand a 562949953421311) 11)))
-         (c (fxxor b (fxshr b 27))))
-    (fxand (fx+ (fx* c 2685821) 1) 1152921504606846975)))
-
-;; Fill a u8-vec of length n with deterministic pseudo-random bytes from seed.
-(def- make-rand-u8-loop ((i i64) (n i64) (s i64) (v !u8-vec)) -> !u8-vec
-  (if (fx>= i n)
-    v
-    (let ((ns (rng-next s)))
-      (make-rand-u8-loop (fx+ i 1) n ns (u8-vec-set v i (fxand ns 255))))))
-
-;; Allocate and fill a deterministic pseudo-random u8-vec of length n.
-(def- make-rand-u8 ((n i64) (seed i64)) -> u8-vec
-  (make-rand-u8-loop 0 n seed (u8-vec-make n 0)))
-
-;; Convert u8-vec to str for sha256 digesting and str-source tests.
-(def- u8->str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
-
-;; Convert u8-vec to str.
-(def- u8->str ((v u8-vec)) -> str
-  (let ((n (u8-vec-len v)))
-    (u8->str-loop v 0 n (strbuf-new n))))
+(import media_simd_helpers :as simd)
 
 ;; Assert condition holds, else fail with message.
 (def- chk ((ok bool) (msg str)) -> i64
@@ -86,7 +59,7 @@
                   (u8-vec-byte-op op d0 off a off bs boff n)
                   (u8-vec-byte-op op d0 off a off b boff n))))
       (chk-byte-op-slice 0 n op off boff a b res)
-      (test-byte-op-ops (fx+ op 1) n off a b bs (strbuf-push-str! sb (sha256 (u8->str res)))))))
+      (test-byte-op-ops (fx+ op 1) n off a b bs (strbuf-push-str! sb (sha256 (simd/u8->str res)))))))
 
 ;; Sweep lengths lo..hi inclusive for u8-vec-byte-op.
 (def- test-byte-op-sweep ((n i64) (hi i64) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> !strbuf
@@ -114,17 +87,17 @@
          (bv (fill-avg64k-b 0 (u8-vec-make 65536 0)))
          (avg-out (u8-vec-byte-op 2 (u8-vec-make 65536 0) 0 av 0 bv 0 65536)))
     (chk-avg64k 0 avg-out))
-  (let* ((a (make-rand-u8 256 101))
-         (b (make-rand-u8 256 202))
-         (bs (u8->str b))
+  (let* ((a (simd/make-rand-u8 256 101))
+         (b (simd/make-rand-u8 256 202))
+         (bs (simd/u8->str b))
          ((sb1 !strbuf) (test-byte-op-sweep 0 65 a b bs (strbuf-new 4096)))
          ((sb2 !strbuf) (test-byte-op-offs 0 31 a b bs sb1))
          (ldig (test-byte-op-lens (list 127 128 129) a b bs sb2))
-         (big-a (make-rand-u8 4096 303))
-         (big-b (make-rand-u8 4096 404))
+         (big-a (simd/make-rand-u8 4096 303))
+         (big-b (simd/make-rand-u8 4096 404))
          (big-o (u8-vec-byte-op 3 (u8-vec-make 4096 0) 0 big-a 0 big-b 0 4096))
          ;; Conflicting two-source overlap: dst == a == b, aoff=0 < doff=10 < boff=20, count=30.
-         (ov-in (make-rand-u8 80 505))
+         (ov-in (simd/make-rand-u8 80 505))
          (ov-ref (u8-vec-byte-op 0 (u8-vec-copy (u8-vec-make 80 0) 0 ov-in 0 80) 10 ov-in 0 ov-in 20 30))
          (ov-got (let ((u (u8-vec-copy (u8-vec-make 80 0) 0 ov-in 0 80)))
                    (u8-vec-byte-op 0 u 10 u 0 u 20 30)))
@@ -137,7 +110,7 @@
     (chk-err (lambda () (u8-vec-byte-op 6 ov-in 0 a 0 b 0 10)) "byte-op op=6")
     (chk-err (lambda () (u8-vec-byte-op -1 ov-in 0 a 0 b 0 10)) "byte-op op=-1")
     (chk-err (lambda () (u8-vec-byte-op 0 ov-in 75 a 0 b 0 10)) "byte-op oob")
-    (sha256 (cat ldig (sha256 (u8->str big-o)) (sha256 (u8->str ov-got)) (sha256 (u8->str bwd-got))))))
+    (sha256 (cat ldig (sha256 (simd/u8->str big-o)) (sha256 (simd/u8->str ov-got)) (sha256 (simd/u8->str bwd-got))))))
 
 ;; Verify lut256 result bytes.
 (def- chk-lut256 ((i i64) (n i64) (d u8-vec) (src u8-vec) (lut u8-vec)) -> i64
@@ -149,8 +122,8 @@
 
 ;; Test 2: u8-vec-lut256 (lengths, unaligned offsets, dst==lut overlap).
 (def- test-lut256 () -> str (!try)
-  (let* ((lut (make-rand-u8 256 777))
-         (src (make-rand-u8 150 888))
+  (let* ((lut (simd/make-rand-u8 256 777))
+         (src (simd/make-rand-u8 150 888))
          (d (u8-vec-lut256 (u8-vec-make 150 0) 3 src 5 lut 131))
          (lcopy (u8-vec-copy (u8-vec-make 300 0) 0 lut 0 256))
          (lref (u8-vec-lut256 (u8-vec-copy (u8-vec-make 300 0) 0 lut 0 256) 10 src 0 lut 100))
@@ -158,7 +131,7 @@
     (chk-lut256 0 131 d src lut)
     (chk (u8-vec-eq-range lgot 0 lref 0 300) "lut256 dst==lut overlap")
     (chk-err (lambda () (u8-vec-lut256 (u8-vec-make 10 0) 0 src 0 (u8-vec-make 255 0) 5)) "lut256 short lut")
-    (sha256 (cat (sha256 (u8->str d)) (sha256 (u8->str lgot))))))
+    (sha256 (cat (sha256 (simd/u8->str d)) (sha256 (simd/u8->str lgot))))))
 
 ;; Verify BGRA swizzle4 pixels.
 (def- chk-swizzle-bgra ((i i64) (n i64) (out u8-vec) (src u8-vec)) -> i64
@@ -184,7 +157,7 @@
 
 ;; Test 3: u8-vec-swizzle4 (RGBA->BGRA, alpha-255, zero-lane, errors).
 (def- test-swizzle4 () -> str (!try)
-  (let* ((src (make-rand-u8 300 999))
+  (let* ((src (simd/make-rand-u8 300 999))
          (p-bgra (fxor 2 (fxor (fxshl 1 3) (fxor (fxshl 0 6) (fxshl 3 9)))))
          (p-const (fxor 0 (fxor (fxshl 4 3) (fxor (fxshl 2 6) (fxshl 5 9)))))
          (out1 (u8-vec-swizzle4 (u8-vec-make 300 0) 3 src 5 p-bgra 37))
@@ -193,7 +166,7 @@
     (chk-swizzle-const 0 65 out2 src)
     (chk-err (lambda () (u8-vec-swizzle4 (u8-vec-make 32 0) 0 src 0 6 4)) "swizzle4 bad selector=6")
     (chk-err (lambda () (u8-vec-swizzle4 (u8-vec-make 32 0) 0 src 0 4096 4)) "swizzle4 high bits")
-    (sha256 (cat (sha256 (u8->str out1)) (sha256 (u8->str out2))))))
+    (sha256 (cat (sha256 (simd/u8->str out1)) (sha256 (simd/u8->str out2))))))
 
 ;; Loop over ch in {2, 3, 4} for deinterleave/interleave round-trip.
 (def- test-interleave-chs ((chs (list i64)) (sb !strbuf)) -> str
@@ -202,11 +175,11 @@
     (let* ((ch (car chs))
            (n 67)
            (strd 73)
-           (src (make-rand-u8 (fx+ 5 (fx* ch n)) (fx+ 1100 ch)))
+           (src (simd/make-rand-u8 (fx+ 5 (fx* ch n)) (fx+ 1100 ch)))
            (pl (u8-vec-deinterleave (u8-vec-make (fx+ 3 (fx* ch strd)) 0) 3 strd src 5 ch n))
            (rt (u8-vec-interleave (u8-vec-make (fx+ 7 (fx* ch n)) 0) 7 pl 3 strd ch n)))
       (chk (u8-vec-eq-range rt 7 src 5 (fx* ch n)) (cat "deint/int roundtrip ch=" (str ch)))
-      (test-interleave-chs (cdr chs) (strbuf-push-str! sb (sha256 (u8->str pl)))))))
+      (test-interleave-chs (cdr chs) (strbuf-push-str! sb (sha256 (simd/u8->str pl)))))))
 
 ;; Test 4 & 5: u8-vec-deinterleave and u8-vec-interleave round-trip for ch in {2, 3, 4}.
 (def- test-interleave () -> str (!try)
@@ -291,28 +264,28 @@
 ;; Exact-end tight-buffer tests (zero trailing slack past validated span for stk in {-4, 2, 3, 4} and 16x1 NV21).
 (def- test-macc-tight-end () -> str
   (let* ((dum (u8-vec-make 16 0))
-         (s-m4 (make-rand-u8 15 2101))
+         (s-m4 (simd/make-rand-u8 15 2101))
          (o-m4 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-m4 dum dum dum
                  (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 -4 0 0 0 0 0))))
-         (s-2 (make-rand-u8 31 2102))
+         (s-2 (simd/make-rand-u8 31 2102))
          (o-2 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-2 dum dum dum
                 (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 2 0 0 0 0 0))))
-         (s-3 (make-rand-u8 46 2103))
+         (s-3 (simd/make-rand-u8 46 2103))
          (o-3 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-3 dum dum dum
                 (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 3 0 0 0 0 0))))
-         (s-4 (make-rand-u8 61 2104))
+         (s-4 (simd/make-rand-u8 61 2104))
          (o-4 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-4 dum dum dum
                 (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 4 0 0 0 0 0))))
-         (s-off3 (make-rand-u8 64 2105))
+         (s-off3 (simd/make-rand-u8 64 2105))
          (o-off3 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-off3 dum dum dum
                    (i64-vec-from-list (list 3 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 4 0 0 0 0 0))))
-         (uv16 (make-rand-u8 16 2106))
+         (uv16 (simd/make-rand-u8 16 2106))
          (o-nv21 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 uv16 dum dum dum
                    (i64-vec-from-list (list 1 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 -4 0 0 0 0 0))))
-         (s-32m4 (make-rand-u8 31 2107))
+         (s-32m4 (simd/make-rand-u8 31 2107))
          (o-32m4 (u8-vec-macc-u8 (u8-vec-make 32 0) 0 s-32m4 dum dum dum
                    (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 32 1 0 0 0 -4 0 0 0 0 0))))
-         (s-32s4 (make-rand-u8 125 2108))
+         (s-32s4 (simd/make-rand-u8 125 2108))
          (o-32s4 (u8-vec-macc-u8 (u8-vec-make 32 0) 0 s-32s4 dum dum dum
                    (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 32 1 0 0 0 4 0 0 0 0 0)))))
     (chk-macc-tight 0 16 -4 0 s-m4 o-m4)
@@ -323,8 +296,8 @@
     (chk-macc-tight 0 16 -4 1 uv16 o-nv21)
     (chk-macc-tight 0 32 -4 0 s-32m4 o-32m4)
     (chk-macc-tight 0 32 4 0 s-32s4 o-32s4)
-    (sha256 (cat (u8->str o-m4) (u8->str o-2) (u8->str o-3) (u8->str o-4)
-                 (u8->str o-off3) (u8->str o-nv21) (u8->str o-32m4) (u8->str o-32s4)))))
+    (sha256 (cat (simd/u8->str o-m4) (simd/u8->str o-2) (simd/u8->str o-3) (simd/u8->str o-4)
+                 (simd/u8->str o-off3) (simd/u8->str o-nv21) (simd/u8->str o-32m4) (simd/u8->str o-32s4)))))
 
 ;; Verify packed RGB24/BGR24 (st=3) & RGBA/BGRA (st=4) u8-vec-macc-u8 fast paths against exact scalar formula.
 (def- chk-macc-rgb ((i i64) (cnt i64) (st i64) (o0 i64) (o1 i64) (o2 i64) (c0 i64) (c1 i64) (c2 i64)
@@ -341,18 +314,18 @@
 
 ;; Test 6: u8-vec-macc-u8 (all st_k in {0,1,2,3,4,-2,-4}, packed RGB24/BGR24/RGBA/BGRA, narrow & wide |c_k|, tight-end, 2-row affine).
 (def- test-macc-u8 () -> str (!try)
-  (let* ((s0 (make-rand-u8 300 1201))
-         (s1 (make-rand-u8 300 1202))
-         (s2 (make-rand-u8 300 1203))
-         (s3 (make-rand-u8 300 1204))
+  (let* ((s0 (simd/make-rand-u8 300 1201))
+         (s1 (simd/make-rand-u8 300 1202))
+         (s2 (simd/make-rand-u8 300 1203))
+         (s3 (simd/make-rand-u8 300 1204))
          (offs (i64-vec-from-list (list 1 2 3 4)))
          (spec-w (i64-vec-from-list (list 4 53 34610 -33050 65535 -65535 1 2 -2 -4 16384 15)))
          (out-w (u8-vec-macc-u8 (u8-vec-make 60 0) 2 s0 s1 s2 s3 offs spec-w))
          (spec-s (i64-vec-from-list (list 4 49 77 150 29 -10 4 4 3 0 128 8)))
          (out-s (u8-vec-macc-u8 (u8-vec-make 60 0) 3 s0 s1 s2 s3 offs spec-s))
          ;; Packed RGB24/BGR24 (tight exact 3*53=159 B) & RGBA/BGRA (tight 4*53=212 B) + exact +/-32767 & -32768 boundaries.
-         (rgb (make-rand-u8 159 1206))
-         (rgba (make-rand-u8 212 1207))
+         (rgb (simd/make-rand-u8 159 1206))
+         (rgba (simd/make-rand-u8 212 1207))
          (o-rgb (u8-vec-macc-u8 (u8-vec-make 53 0) 0 rgb rgb rgb rgb (i64-vec-from-list (list 0 1 2 0))
                                 (i64-vec-from-list (list 3 53 77 150 29 0 3 3 3 1 128 8))))
          (o-bgr (u8-vec-macc-u8 (u8-vec-make 53 0) 0 rgb rgb rgb rgb (i64-vec-from-list (list 2 1 0 0))
@@ -361,7 +334,7 @@
                                  (i64-vec-from-list (list 3 53 77 150 29 0 4 4 4 1 128 8))))
          (o-bgra (u8-vec-macc-u8 (u8-vec-make 53 0) 0 rgba rgba rgba rgba (i64-vec-from-list (list 2 1 0 0))
                                  (i64-vec-from-list (list 3 53 -32768 32767 100 0 4 4 4 1 0 15))))
-         (ylut (make-rand-u8 256 1205))
+         (ylut (simd/make-rand-u8 256 1205))
          (aff-out (test-macc-affine-2row 36 s0 s1 ylut))
          (tight-dig (test-macc-tight-end)))
     (chk-macc-wide 0 53 s0 s1 s2 s3 out-w)
@@ -373,8 +346,8 @@
     (chk-err (lambda () (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s0 s1 s2 s3 offs (i64-vec-make 11 0))) "macc spec len")
     (chk-err (lambda () (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s0 s1 s2 s3 offs
                           (i64-vec-from-list (list 1 10 65536 0 0 0 1 1 1 1 0 0)))) "macc coeff>65535")
-    (sha256 (cat (sha256 (u8->str out-w)) (sha256 (u8->str out-s)) (sha256 (u8->str aff-out)) tight-dig
-                 (sha256 (u8->str o-rgb)) (sha256 (u8->str o-bgr)) (sha256 (u8->str o-rgba)) (sha256 (u8->str o-bgra))))))
+    (sha256 (cat (sha256 (simd/u8->str out-w)) (sha256 (simd/u8->str out-s)) (sha256 (simd/u8->str aff-out)) tight-dig
+                 (sha256 (simd/u8->str o-rgb)) (sha256 (simd/u8->str o-bgr)) (sha256 (simd/u8->str o-rgba)) (sha256 (simd/u8->str o-bgra))))))
 
 ;; Verify resample-h pixel 0 channels 0..3 for both bilinear and area modes.
 (def- chk-resample-h-px0 ((c i64) (src u8-vec) (h-bilin i32-vec) (h-area i32-vec)) -> i64
@@ -389,7 +362,7 @@
 
 ;; Test 7 & 8: u8-vec-resample-h and u8-vec-resample-v16 (full i32 hbuf, negative S+bias, banded y0, errors).
 (def- test-resample () -> str (!try)
-  (let* ((src (make-rand-u8 160 1301))
+  (let* ((src (simd/make-rand-u8 160 1301))
          (tidx (i64-vec-from-list (list 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10)))
          (tw (i64-vec-from-list (list 12000 4384 8192 8192 4096 12288 16384 0 1000 15384
                                       2000 14384 3000 13384 4000 12384 5000 11384 6000 10384)))
@@ -428,20 +401,8 @@
                           (i64-vec-from-list (list 1 4 0 0 0)))) "resample-h weight > 2^20")
     (chk-err (lambda () (u8-vec-resample-v16 (u8-vec-make 24 0) 0 hbuf 8 (i64-vec-from-list (list 9 10)) vtw
                           (i64-vec-from-list (list 0 2)) (i64-vec-from-list (list 2 1 4 10 0 8 0 0 0)))) "resample-v16 tidx < sy0")
-    (sha256 (cat (sha256 (u8->str vo0)) (sha256 (u8->str vo1))
+    (sha256 (cat (sha256 (simd/u8->str vo0)) (sha256 (simd/u8->str vo1))
                  (str (i32-vec-ref h-bilin 4)) ":" (str (i32-vec-ref h-area 0))))))
-
-;; Encode raw bytes string as lowercase hex string.
-(def- to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let* ((b (byte s i))
-           (hi (fxshr b 4))
-           (lo (fxand b 15))
-           (c1 (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
-           (c2 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
-           ((sb1 !strbuf) (strbuf-push-byte! sb c1)))
-      (to-hex-loop s (fx+ i 1) n (strbuf-push-byte! sb1 c2)))))
 
 ;; Verify one NV12/NV21 libyuv BT.601 multi-row result against exact scalar formula.
 (def- chk-nv12-libyuv-px ((dst u8-vec) (doff i64) (ybuf u8-vec) (yoff i64) (uvbuf u8-vec) (uvoff i64)
@@ -476,9 +437,9 @@
   (if (null ws)
     acc
     (let* ((w (car ws))
-           (s0 (make-rand-u8 (fxshl w 2) (fx+ 2100 w)))
+           (s0 (simd/make-rand-u8 (fxshl w 2) (fx+ 2100 w)))
            (src (if (fx>= w 2) (u8-vec-set-u32 (u8-vec-set-u32 s0 0 4278190080) 4 4294967295) s0))
-           (sp0 (make-rand-u8 (fx+ (fxshl w 2) 4) (fx+ 2300 w)))
+           (sp0 (simd/make-rand-u8 (fx+ (fxshl w 2) 4) (fx+ 2300 w)))
            (srcp (if (fx>= w 2) (u8-vec-set-u32 (u8-vec-set-u32 sp0 0 4278190080) 4 4294967295) sp0))
            (o-rgb (i64-vec-from-list (list 0 1 2 0)))
            (o-bgr (i64-vec-from-list (list 2 1 0 0)))
@@ -507,14 +468,14 @@
       (chk-macc-rgb 0 w 4 0 1 2 130 130 0 0 8 src gfb1)
       (chk-macc-rgb 0 w 4 0 1 2 77 150 29 0 0 src gfb2)
       (chk-rgba32-widths (cdr ws)
-        (sha256 (cat acc (u8->str g601) (u8->str g601p) (u8->str g709) (u8->str g2020) (u8->str g2020p)
-                     (u8->str gmax) (u8->str gfb1) (u8->str gfb2)))))))
+        (sha256 (cat acc (simd/u8->str g601) (simd/u8->str g601p) (simd/u8->str g709) (simd/u8->str g2020) (simd/u8->str g2020p)
+                     (simd/u8->str gmax) (simd/u8->str gfb1) (simd/u8->str gfb2)))))))
 
 ;; Test 9: Wave M4A 32 px/iter RGBA-gray AVX2 fast path + flt=10 bpp=13 NV12/NV21 YuvLibyuvBt601 single/multi-row + traps.
 (def- test-m4a-rgba32-nv12 () -> str (!try)
   (let* ((gdig (chk-rgba32-widths (list 1 15 16 17 31 32 33 47 48 49 64 65 97) ""))
-         (y64 (make-rand-u8 256 2201))
-         (uv64 (make-rand-u8 128 2202))
+         (y64 (simd/make-rand-u8 256 2201))
+         (uv64 (simd/make-rand-u8 128 2202))
          (o-nv12-1 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 264 0) 4 y64 3 uv64 2 (fxor 64 (fxshl 4 16))))
          (o-nv21-4 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 1024 0) 0 y64 0 uv64 0
                                             (fxor 64 (fxor (fxshl 6 16) (fxshl 4 19)))))
@@ -523,21 +484,21 @@
          (o-nv21-odd (u8-vec-png-unfilter-row 10 13 (u8-vec-make 400 0) 0 y64 0 uv64 0
                                               (fxor 33 (fxor (fxshl 6 16) (fxshl 3 19)))))
          ;; Shared/aliasing immutability: dst == raw must clone and leave original untouched.
-         (sh-buf (make-rand-u8 256 2203))
-         (sh-orig (u8->str sh-buf))
+         (sh-buf (simd/make-rand-u8 256 2203))
+         (sh-orig (simd/u8->str sh-buf))
          (sh-out (u8-vec-png-unfilter-row 10 13 sh-buf 0 sh-buf 0 uv64 0 (fxor 32 (fxshl 4 16)))))
     (chk-nv12-libyuv-px o-nv12-1 4 y64 3 uv64 2 64 1 nil 0 0)
     (chk-nv12-libyuv-px o-nv21-4 0 y64 0 uv64 0 64 4 t 0 0)
     (chk-nv12-libyuv-px o-nv12-3 4 y64 1 uv64 1 32 3 nil 0 0)
     (chk-nv12-libyuv-px o-nv21-odd 0 y64 0 uv64 0 33 3 t 0 0)
     (chk-nv12-libyuv-px sh-out 0 sh-buf 0 uv64 0 32 1 nil 0 0)
-    (chk (equal (u8->str sh-buf) sh-orig) "nv12 alias immutability")
+    (chk (equal (simd/u8->str sh-buf) sh-orig) "nv12 alias immutability")
     (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 5 16)))) "nv12 subm=5")
     (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 7 16)))) "nv12 subm=7")
     (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 0 16)))) "nv12 subm=0")
     (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 127 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 4 16)))) "nv12 short dst")
     (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 (u8-vec-make 31 0) 0 (fxor 32 (fxshl 4 16)))) "nv12 short uv")
-    (sha256 (cat gdig (u8->str o-nv12-1) (u8->str o-nv21-4) (u8->str o-nv12-3) (u8->str o-nv21-odd) (u8->str sh-out)))))
+    (sha256 (cat gdig (simd/u8->str o-nv12-1) (simd/u8->str o-nv21-4) (simd/u8->str o-nv12-3) (simd/u8->str o-nv21-odd) (simd/u8->str sh-out)))))
 
 ;; Main entrypoint: runs all 9 R4 builtin tests and returns deterministic hex transcript digest.
 (def main () -> str (!io !try)
@@ -549,5 +510,5 @@
          (d6 (test-resample))
          (d7 (test-m4a-rgba32-nv12))
          (raw (sha256 (cat d1 d2 d3 d4 d5 d6 d7)))
-         (hex (to-hex-loop raw 0 (len raw) (strbuf-new 64))))
+         (hex (simd/to-hex-loop raw 0 (len raw) (strbuf-new 64))))
     (cat "MEDIA_R4_SIMD_OK " hex)))

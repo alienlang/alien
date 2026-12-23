@@ -12,46 +12,10 @@
 ;;; architectures (secret branches, secret-indexed loads, divides, unzeroized vector registers and stack slots,
 ;;; unknown opcodes, calls, indirect branches, literal pools, inline data, falling off the end) must FAIL closed,
 ;;; and their zeroized twins must PASS. Prints "CT_LEAF_AUDIT_PASSED <n> checks" or "FAIL: <labels>" (then main
-;;; raises, so the exit status is nonzero); a missing tool prints [SKIP] and exits 0. Builtins only (no imports).
+;;; raises, so the exit status is nonzero); a missing tool prints [SKIP] and exits 0. Uses builtins and sibling audit helpers.
 
-;; True iff needle occurs in s.
-(def- str-has ((s str) (needle str)) -> bool
-  (fx>= (string-find s needle 0) 0))
-
-;; Absolute current working directory, or nil when it cannot be determined.
-(def- cwd-abs () -> (? str) !fs-ro
-  (let ((out (sys-getcwd)))
-    (if (and (stringp out) (fx> (len out) 0) (fx= (at out 0) 47)) out nil)))
-
-;; True iff path is a regular file.
-(def- reg-file-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))))
-
-;; True iff path is a non-directory with at least one execute bit.
-(def- exe-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 16384)) (not (fx= (fxand (nth 2 st) 73) 0)))))
-
-;; Create a private temporary directory, run thunk on it under xa-try, remove it, and re-raise thunk errors.
-(def- (in-temp-dir !e) ((thunk (fn (str) (pair (list str) i64) !e))) -> (pair (list str) i64) (!exec !try !e)
-  (let* ((ex (sys-exec (list "/usr/bin/env" "mktemp" "-d" "-t" "ct_leaf.XXXXXX") ""))
-         (out (cadr ex))
-         (dir (if (and (fx> (len out) 0) (fx= (at out (fx- (len out) 1)) 10)) (sub out 0 (fx- (len out) 1)) out)))
-    (if (or (not (fx= (car ex) 0)) (fx= (len dir) 0))
-      (error "ct_leaf_audit_test: failed to create temporary directory")
-      (let* ((tr (xa-try (lambda () (funcall thunk dir))))
-             (_rm (sys-exec (list "/usr/bin/env" "rm" "-rf" "--" dir) "")))
-        (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))
-
-;; Run a program: (pair stdout+stderr exit-status).
-(def- run ((argv (list str))) -> (pair str i64) !exec
-  (let ((r (sys-exec argv "")))
-    (cons (cat (cadr r) (nth 2 r)) (car r))))
-
-;; Add label to fails unless ok.
-(def- chk ((ok bool) (label str) (fails (list str))) -> (list str)
-  (if ok fails (cons label fails)))
+(import ct_audit_common :only (str-has cwd-abs reg-file-p exe-p in-temp-dir run chk sum-groups
+                                make-CommandCheck run-command-checks))
 
 ;; Fixture reaching hardware AEAD, hash, PQC and ECC leaves (compiled only, never run).
 (def- fixture-src () -> str
@@ -133,18 +97,14 @@
   (let* ((src (cat dir "/fixture.aln"))
          (bin (cat dir "/fixture_x86-64"))
          (nog (cat dir "/fixture_nog"))
-         (_n (run (list alien "--file" src "--bin" nog)))
-         (r1 (run (list ivf "--ct-leaf" bin "--leaf" "rt_b_bytes_aes128_gcm_seal")))
-         (r2 (run (list ivf "--ct-leaf" bin "--leaf" "rt_no_such_leaf")))
-         (r3 (run (list ivf "--ct-leaf" src)))
-         (r4 (run (list ivf "--ct-leaf" nog)))
-         (f (->> nil
-              (chk (and (fx= (cdr r1) 1) (str-has (car r1) "CT-LEAF FAIL x86-64 rt_b_bytes_aes128_gcm_seal"))
-                "compiled runtime routine (TLS prefix, calls) fails closed")
-              (chk (and (fx= (cdr r2) 1) (str-has (car r2) "symbol not found")) "missing --leaf symbol fails")
-              (chk (and (fx= (cdr r3) 1) (str-has (car r3) "not an ELF64")) "non-ELF input fails")
-              (chk (and (fx= (cdr r4) 1) (str-has (car r4) "no .symtab")) "ELF without -g symbols fails"))))
-    (cons f 4)))
+         (_n (run (list alien "--file" src "--bin" nog))))
+    (run-command-checks ivf
+      (list (make-CommandCheck (list "--ct-leaf" bin "--leaf" "rt_b_bytes_aes128_gcm_seal") 1
+              "CT-LEAF FAIL x86-64 rt_b_bytes_aes128_gcm_seal" "compiled runtime routine (TLS prefix, calls) fails closed")
+            (make-CommandCheck (list "--ct-leaf" bin "--leaf" "rt_no_such_leaf") 1 "symbol not found" "missing --leaf symbol fails")
+            (make-CommandCheck (list "--ct-leaf" src) 1 "not an ELF64" "non-ELF input fails")
+            (make-CommandCheck (list "--ct-leaf" nog) 1 "no .symtab" "ELF without -g symbols fails"))
+      nil 0)))
 
 ;; Synthetic x86-64 machine-code cases (label hex expect-pass needle [leaf policy]).
 (def- x64-cases () -> (list (list str))
@@ -711,10 +671,6 @@
            (ok (if pass-p (and (fx= (cdr r) 0) (str-has (car r) "CT-LEAF PASS"))
                  (and (fx= (cdr r) 1) (str-has (car r) "CT-LEAF FAIL") (str-has (car r) (nth 3 c))))))
       (check-hex ivf arch (cdr cases) (chk ok (nth 0 c) fails) (fx+ n 1)))))
-
-;; Sum a list of (pair fails count) group results.
-(def- sum-groups ((gs (list (pair (list str) i64))) (fails (list str)) (n i64)) -> (pair (list str) i64)
-  (if (null gs) (cons fails n) (sum-groups (cdr gs) (append fails (car (car gs))) (fx+ n (cdr (car gs))))))
 
 ;; A single SQR instruction requests 1,000 squarings; a small sandbox budget must not admit it.
 ;; Also verifies calibrated fuel for P-256 op 16 (e=1 vmul) and P-384 ops 24 (p384-mulp), 18 (p384-sqr), and 17 (p384-mul).
@@ -2601,7 +2557,7 @@
 
 ;; Run every group inside a private temporary directory: (pair fails count).
 (def- run-all ((repo str) (alien str) (ivf str) (compiler str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
-  (in-temp-dir
+  (in-temp-dir "ct_leaf.XXXXXX" "ct_leaf_audit_test: failed to create temporary directory"
     (lambda ((dir str)) -> (pair (list str) i64)
       (sum-groups
         (list (check-elf alien ivf dir nil) (check-elf alien ivf dir t) (check-elf-neg alien ivf dir)

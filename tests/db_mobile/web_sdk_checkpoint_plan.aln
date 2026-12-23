@@ -3,43 +3,30 @@
 (module web_sdk_checkpoint_plan
   (export run-ckpt-sync-and-close)
   (import web_sdk_plan :as w)
+  (import web_sdk_plan_helpers :as wp)
 
   ;; Checkpoint reopen, replica convergence, close fencing, and protected-file errors. Part 1.
   (def- run-ckpt-sync-and-close-part-1 () -> (list any)
-    '(
+    `(
       (bind "o23" (call (ref "mkOpfs")))
-      (bind "h23"
-        (call (ref "mkHost") (ref "o23") 901 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "CkptApp") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "normal") (entry "profile" "core")
-            (entry "host" (ref "h23")))))
-      (bind "d23"
-        (await
-          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "CkptApp") (entry "profile" "core") (entry "host" (ref "h23"))))))
+      (bind "h23" ,(wp/core-host "o23" 901 1024))
+      ,(wp/await-db "AlienDBMobile" "create" "CkptApp" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "normal")
+        '(entry "profile" "core") (wp/host-option "h23"))
+      (bind "d23" ,(wp/await-db "AlienDBMobile" "open" "CkptApp" '(entry "profile" "core") (wp/host-option "h23")))
       (await
         (call (field (ref "d23") "write")
           (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "alpha-before-ckpt" (big "10"))))))
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "beta-before-ckpt" (big "20")))))))))
+            ,(wp/insert-note '(big "1") "alpha-before-ckpt" '(big "10"))
+            ,(wp/insert-note '(big "2") "beta-before-ckpt" '(big "20")))))
       (bind "ck1" (await (call (field (ref "d23") "maintainCheckpoint"))))
-      (await
-        (call (field (ref "d23") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "3")) (entry "values" (array (big "3") "gamma-after-ck1" (big "30")))))))))
+      (await ,(wp/write-note "d23" '(big "3") "gamma-after-ck1" '(big "30")))
       (bind "ck2" (await (call (field (ref "d23") "maintainCheckpoint"))))
       (bind "edF" (array))
       (each-async (items "fn")
         (call (field (field (field (call (field (ref "h23") "getDbInternalForTest") (field (ref "d23") "dbId")) "session") "edDir") "entries"))
         ((call (field (ref "edF") "push") (ref "fn"))))
       (await (call (field (ref "d23") "close")))
-      (bind "d23b"
-        (await
-          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "CkptApp") (entry "profile" "core") (entry "host" (ref "h23"))))))
+      (bind "d23b" ,(wp/await-db "AlienDBMobile" "open" "CkptApp" '(entry "profile" "core") (wp/host-option "h23")))
       (bind "g23"
         (array (await (call (field (ref "d23b") "get") (big "1") (big "1"))) (await (call (field (ref "d23b") "get") (big "1") (big "2")))
           (await (call (field (ref "d23b") "get") (big "1") (big "3")))))
@@ -47,41 +34,17 @@
       (await (call (field (ref "d23b") "close")))
       (await (call (field (ref "AlienDBMobile") "destroy") "CkptApp" (object (entry "host" (ref "h23")))))
       (bind "o24" (call (ref "mkOpfs")))
-      (bind "h24"
-        (call (ref "mkHost") (ref "o24") 902 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "SyncRepA") (entry "tables" (ref "SYNC_SCHEMA")) (entry "durabilityMode" "full")
-            (entry "replicaId" (big "101"))
-            (entry "profile" "core")
-            (entry "host" (ref "h24")))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "SyncRepB") (entry "tables" (ref "SYNC_SCHEMA")) (entry "durabilityMode" "full")
-            (entry "replicaId" (big "202"))
-            (entry "profile" "core")
-            (entry "host" (ref "h24")))))
-      (bind "da"
-        (await
-          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "SyncRepA") (entry "profile" "core") (entry "host" (ref "h24"))))))
-      (bind "db"
-        (await
-          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "SyncRepB") (entry "profile" "core") (entry "host" (ref "h24"))))))
+      (bind "h24" ,(wp/core-host "o24" 902 1024))
+      ,(wp/await-db "AlienDBMobile" "create" "SyncRepA" (wp/tables-option "SYNC_SCHEMA") '(entry "durabilityMode" "full")
+        '(entry "replicaId" (big "101")) '(entry "profile" "core") (wp/host-option "h24"))
+      ,(wp/await-db "AlienDBMobile" "create" "SyncRepB" (wp/tables-option "SYNC_SCHEMA") '(entry "durabilityMode" "full")
+        '(entry "replicaId" (big "202")) '(entry "profile" "core") (wp/host-option "h24"))
+      (bind "da" ,(wp/await-db "AlienDBMobile" "open" "SyncRepA" '(entry "profile" "core") (wp/host-option "h24")))
+      (bind "db" ,(wp/await-db "AlienDBMobile" "open" "SyncRepB" '(entry "profile" "core") (wp/host-option "h24")))
       (bind "gA" (await (call (field (ref "da") "syncCreateGroup") (big "888"))))
       (bind "gB" (await (call (field (ref "db") "syncJoin") (big "888"))))
-      (await
-        (call (field (ref "da") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "web-from-A" (big "10")))))))
-          (object (entry "physicalTimeMs" (big "1000")))))
-      (await
-        (call (field (ref "db") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "web-from-B" (big "20")))))))
-          (object (entry "physicalTimeMs" (big "1001")))))
+      (await ,(wp/write-note "da" '(big "1") "web-from-A" '(big "10") '(object (entry "physicalTimeMs" (big "1000")))))
+      (await ,(wp/write-note "db" '(big "2") "web-from-B" '(big "20") '(object (entry "physicalTimeMs" (big "1001")))))
       (bind "sA" (await (call (field (ref "da") "syncPass") "repB" (big "1") (big "16"))))
       (bind "sA0Ok"
         (and (and (same (field (ref "sA") "kind") (big "1")) (instance (field (ref "sA") "wire") (ref "Uint8Array")))
@@ -90,7 +53,7 @@
 
   ;; Checkpoint reopen, replica convergence, close fencing, and protected-file errors. Part 2.
   (def- run-ckpt-sync-and-close-part-2 () -> (list any)
-    '(
+    `(
       (count ((bind "rt" 0)) (and (and (lt (ref "rt") 16) (same (field (ref "sA") "kind") (big "1"))) (field (ref "sA") "wire"))
         (post-increment (ref "rt"))
         (
@@ -116,12 +79,8 @@
       (bind "ckB" (await (call (field (ref "db") "maintainCheckpoint"))))
       (await (call (field (ref "da") "close")))
       (await (call (field (ref "db") "close")))
-      (bind "da2"
-        (await
-          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "SyncRepA") (entry "profile" "core") (entry "host" (ref "h24"))))))
-      (bind "db2"
-        (await
-          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "SyncRepB") (entry "profile" "core") (entry "host" (ref "h24"))))))
+      (bind "da2" ,(wp/await-db "AlienDBMobile" "open" "SyncRepA" '(entry "profile" "core") (wp/host-option "h24")))
+      (bind "db2" ,(wp/await-db "AlienDBMobile" "open" "SyncRepB" '(entry "profile" "core") (wp/host-option "h24")))
       (bind "convOk"
         (and
           (and
@@ -136,58 +95,37 @@
       (await (call (field (ref "AlienDBMobile") "destroy") "SyncRepA" (object (entry "host" (ref "h24")))))
       (await (call (field (ref "AlienDBMobile") "destroy") "SyncRepB" (object (entry "host" (ref "h24")))))
       (bind "o25" (call (ref "mkOpfs")))
-      (bind "h25"
-        (call (ref "mkHost") (ref "o25") 951 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "AdvWebDb") (entry "profile" "core") (entry "durabilityMode" "normal") (entry "tables" (ref "NOTES_SCHEMA"))
-            (entry "host" (ref "h25")))))
-      (bind "d25"
-        (await
-          (call (field (ref "AlienDBMobile") "open") (object (entry "name" "AdvWebDb") (entry "profile" "core") (entry "host" (ref "h25"))))))
-      (bind "rm1"
-        (await (call (ref "tryAsync") (callback () ((return (call (field (ref "d25") "maintain") (array (big "1") (big "1") (big "1000")))))))))
-      (bind "rm2"
-        (await
-          (call (ref "tryAsync")
-            (callback () ((return (call (field (ref "d25") "maintain") (array (big "2") (big "2") (new (ref "Uint8Array") 8)))))))))
+      (bind "h25" ,(wp/core-host "o25" 951 1024))
+      ,(wp/await-db "AlienDBMobile" "create" "AdvWebDb" '(entry "profile" "core") '(entry "durabilityMode" "normal")
+        (wp/tables-option "NOTES_SCHEMA") (wp/host-option "h25"))
+      (bind "d25" ,(wp/await-db "AlienDBMobile" "open" "AdvWebDb" '(entry "profile" "core") (wp/host-option "h25")))
+      (bind "rm1" ,(wp/try-await '(call (field (ref "d25") "maintain") (array (big "1") (big "1") (big "1000")))))
+      (bind "rm2" ,(wp/try-await '(call (field (ref "d25") "maintain") (array (big "2") (big "2") (new (ref "Uint8Array") 8)))))
       (bind "rec25" (call (field (ref "h25") "getDbInternalForTest") (field (ref "d25") "dbId")))
       (bind "protErrs" (array))
       (each "p" (array "manifest.0" "manifest.1" "genesis.adms" ".lock" ".stable" ".destroying" (field (ref "rec25") "activeLogName"))
         (
           (call (field (ref "protErrs") "push")
-            (await (call (ref "tryAsync") (callback () ((return (call (field (field (ref "rec25") "session") "deleteFile") (ref "p"))))))))))
-      (await
-        (call (field (ref "d25") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "keep-seg" (big "10")))))))
-          (object (entry "explicitFlush" (true)))))
+            ,(wp/try-await '(call (field (field (ref "rec25") "session") "deleteFile") (ref "p"))))))
+      (await ,(wp/write-note "d25" '(big "1") "keep-seg" '(big "10") '(object (entry "explicitFlush" (true)))))
       (bind "oWm" (call (field (field (field (ref "rec25") "session") "writeManifestSlot") "bind") (field (ref "rec25") "session")))
       (set (field (field (ref "rec25") "session") "writeManifestSlot")
         (async-callback () ((throw (new (field (ref "C") "AlienDBError") "persist-failed" "mf")))))
-      (bind "mfR" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "d25") "maintainCheckpoint"))))))))
+      (bind "mfR" ,(wp/try-await '(call (field (ref "d25") "maintainCheckpoint"))))
       (set (field (field (ref "rec25") "session") "writeManifestSlot") (ref "oWm"))
       (bind "keptSeg"
         (call (field (await (call (field (field (ref "rec25") "session") "listEngineFiles"))) "some")
           (callback ("f") ((return (call (field (pattern "^seg-[0-9]+-[0-9]+\\.adms$" "") "test") (ref "f")))))))
       (await (call (field (ref "d25") "close")))
       (await (call (field (ref "AlienDBMobile") "destroy") "AdvWebDb" (object (entry "host" (ref "h25")))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "AdvCloseFailDb") (entry "profile" "core") (entry "durabilityMode" "normal")
-            (entry "tables" (ref "NOTES_SCHEMA"))
-            (entry "host" (ref "h25")))))
-      (bind "d25b"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "AdvCloseFailDb") (entry "profile" "core") (entry "host" (ref "h25"))))))
+      ,(wp/await-db "AlienDBMobile" "create" "AdvCloseFailDb" '(entry "profile" "core") '(entry "durabilityMode" "normal")
+        (wp/tables-option "NOTES_SCHEMA") (wp/host-option "h25"))
+      (bind "d25b" ,(wp/await-db "AlienDBMobile" "open" "AdvCloseFailDb" '(entry "profile" "core") (wp/host-option "h25")))
       (bind "ev25" (array))))
 
   ;; Checkpoint reopen, replica convergence, close fencing, and protected-file errors. Part 3.
   (def- run-ckpt-sync-and-close-part-3 () -> (list any)
-    '(
+    `(
       (bind "pump"
         (call
           (async-callback ()
@@ -196,39 +134,25 @@
                 (call (field (ref "d25b") "subscribe")
                   (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "tableId" (big "1"))))))
                 ((call (field (ref "ev25") "push") (field (ref "e") "type"))))))))
-      (await
-        (call (field (ref "d25b") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "7")) (entry "values" (array (big "7") "unflushed-normal" (big "77")))))))))
+      (await ,(wp/write-note "d25b" '(big "7") "unflushed-normal" '(big "77")))
       (bind "r25b" (call (field (ref "h25") "getDbInternalForTest") (field (ref "d25b") "dbId")))
       (bind "oFf" (call (field (field (field (ref "r25b") "session") "flushFile") "bind") (field (ref "r25b") "session")))
       (set (field (field (ref "r25b") "session") "flushFile")
         (async-callback () ((throw (new (field (ref "C") "AlienDBError") "persist-failed" "cf")))))
-      (bind "cfR" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "d25b") "close"))))))))
+      (bind "cfR" ,(wp/try-await '(call (field (ref "d25b") "close"))))
       (set (field (field (ref "r25b") "session") "flushFile") (ref "oFf"))
       (await (ref "pump"))
       (await (call (field (ref "AlienDBMobile") "destroy") "AdvCloseFailDb" (object (entry "host" (ref "h25")))))
       (bind "o26" (call (ref "mkOpfs")))
-      (bind "h26"
-        (call (ref "mkHost") (ref "o26") 952 (object (entry "full" (ref "fullWasmMod")))
-          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "FullCkptReopenDb") (entry "profile" "full") (entry "durabilityMode" "full")
-            (entry "tables" (ref "NOTES_SCHEMA"))
-            (entry "host" (ref "h26")))))
-      (bind "d26"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "FullCkptReopenDb") (entry "profile" "full") (entry "host" (ref "h26"))))))
+      (bind "h26" ,(wp/host-with-exchange "o26" 952 '(object (entry "full" (ref "fullWasmMod"))) 1024))
+      ,(wp/await-db "AlienDBMobile" "create" "FullCkptReopenDb" '(entry "profile" "full") '(entry "durabilityMode" "full")
+        (wp/tables-option "NOTES_SCHEMA") (wp/host-option "h26"))
+      (bind "d26" ,(wp/await-db "AlienDBMobile" "open" "FullCkptReopenDb" '(entry "profile" "full") (wp/host-option "h26")))
       (await
         (call (field (ref "d26") "write")
           (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "quantum vector engine" (big "10"))))))
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "solar wind turbine" (big "20")))))))))
+            ,(wp/insert-note '(big "1") "quantum vector engine" '(big "10"))
+            ,(wp/insert-note '(big "2") "solar wind turbine" '(big "20")))))
       (await
         (call (field (ref "d26") "maintain") (array (big "10") (big "1") (big "1") (array (array (big "1") 1.5)) (false) (big "0") (false))))
       (await (call (field (ref "d26") "maintain") (array (big "20") (big "100") (big "2") (big "4") (big "1048576") (big "1"))))
@@ -239,19 +163,13 @@
       (bind (items "admv") (await (call (field (ref "d26") "maintain") (array (big "25") (big "100")))))
       (bind "ck26" (await (call (field (ref "d26") "maintainCheckpoint"))))
       (await (call (field (ref "d26") "close")))
-      (bind "d26b"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "FullCkptReopenDb") (entry "profile" "full") (entry "host" (ref "h26"))))))
+      (bind "d26b" ,(wp/await-db "AlienDBMobile" "open" "FullCkptReopenDb" '(entry "profile" "full") (wp/host-option "h26")))
       (bind "r26" (await (call (field (ref "d26b") "get") (big "1") (big "1"))))
       (await
         (call (field (ref "d26b") "maintain") (array (big "10") (big "1") (big "1") (array (array (big "1") 1.5)) (false) (big "0") (false))))
       (await (call (field (ref "d26b") "maintain") (array (big "14") (big "1") (ref "sg") (ref "sni") (ref "sp"))))
       (await (call (field (ref "d26b") "maintain") (array (big "26") (big "100") (big "1048576") (ref "admv") (big "1"))))
-      (bind "sr26"
-        (await
-          (call (field (ref "d26b") "search")
-            (object (entry "tableId" (big "1")) (entry "query" "quant") (entry "k" (big "5")) (entry "allPrefix" (true))))))
+      (bind "sr26" (await ,(wp/prefix-search-notes "d26b" "quant")))
       (bind "vh26"
         (await
           (call (field (ref "d26b") "vectorSearch")
@@ -260,17 +178,10 @@
       (await (call (field (ref "d26b") "close")))
       (await (call (field (ref "AlienDBMobile") "destroy") "FullCkptReopenDb" (object (entry "host" (ref "h26")))))
       (bind "o27" (call (ref "mkOpfs")))
-      (bind "h27"
-        (call (ref "mkHost") (ref "o27") 953 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "CloseFenceDb") (entry "profile" "core") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full")
-            (entry "host" (ref "h27")))))
-      (bind "d27"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "CloseFenceDb") (entry "profile" "core") (entry "host" (ref "h27"))))))
+      (bind "h27" ,(wp/core-host "o27" 953 1024))
+      ,(wp/await-db "AlienDBMobile" "create" "CloseFenceDb" '(entry "profile" "core") (wp/tables-option "NOTES_SCHEMA")
+        '(entry "durabilityMode" "full") (wp/host-option "h27"))
+      (bind "d27" ,(wp/await-db "AlienDBMobile" "open" "CloseFenceDb" '(entry "profile" "core") (wp/host-option "h27")))
       (bind "e27" (call (field (field (ref "h27") "_openDbs") "get") (field (ref "d27") "_dbId")))
       (bind "oAp" (call (field (field (field (ref "e27") "session") "appendLog") "bind") (field (ref "e27") "session")))
       (bind "relAp" (undefined))
@@ -282,30 +193,19 @@
         (async-callback ("n" "b")
           ( (branch (ref "first") ((set (ref "first") (false)) (call (ref "stAp")) (await (ref "apGate"))) ())
             (return (await (call (ref "oAp") (ref "n") (ref "b")))))))
-      (bind "preW"
-        (call (field (ref "d27") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "pre-close" (big "10")))))))))
+      (bind "preW" ,(wp/write-note "d27" '(big "1") "pre-close" '(big "10")))
       (await (ref "apEnt"))))
 
   ;; Checkpoint reopen, replica convergence, close fencing, and protected-file errors. Part 4.
   (def- run-ckpt-sync-and-close-part-4 () -> (list any)
-    '(
+    `(
       (bind "c1" (call (field (ref "d27") "close")))
       (bind "c2" (call (field (ref "d27") "close")))
-      (bind "postW"
-        (call (field (ref "d27") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "post-close" (big "20")))))))))
-      (bind "postWR" (await (call (ref "tryAsync") (callback () ((return (ref "postW")))))))
+      (bind "postW" ,(wp/write-note "d27" '(big "2") "post-close" '(big "20")))
+      (bind "postWR" ,(wp/try-await '(ref "postW")))
       (call (ref "relAp"))
       (bind (items "prR" "c1R" "c2R") (await (call (field (ref "Promise") "allSettled") (array (ref "preW") (ref "c1") (ref "c2")))))
-      (bind "d27b"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "CloseFenceDb") (entry "profile" "core") (entry "host" (ref "h27"))))))
+      (bind "d27b" ,(wp/await-db "AlienDBMobile" "open" "CloseFenceDb" '(entry "profile" "core") (wp/host-option "h27")))
       (bind "f1" (await (call (field (ref "d27b") "get") (big "1") (big "1"))))
       (bind "f2" (await (call (field (ref "d27b") "get") (big "1") (big "2"))))
       (await (call (field (ref "d27b") "close")))

@@ -396,6 +396,18 @@
 ;; 3. Filter stages, quadrant-symmetric vignette, mul32 grain, and 5 presets
 ;; ---------------------------------------------------------------------------
 
+;; Compare each byte in order and stop at the first mismatch, just like the scalar oracle conjunctions.
+(def- bytes-match-list? ((v u8-vec) (i i64) (want (list i64))) -> bool
+  (or (null want)
+      (and (fx= (u8-vec-ref v i) (car want)) (bytes-match-list? v (fx+ i 1) (cdr want)))))
+
+;; Run one filter stage and check the four channels of the first pixel.
+(def- filter-first-pixel? ((f mf/Frame) (stage mfilt/FilterStage) (fl mf/FrameLimits)
+                           (pl mf/PipelineLimits) (want (list i64))) -> bool
+  (match (mfilt/filter-frame f (list stage) fl pl)
+    ((res/Ok o) (bytes-match-list? (mf/frame-buffer o 0) 0 want))
+    ((res/Err _) nil)))
+
 ;; Tests all 6 filter stages, identities, range rejections, vignette symmetry, grain mul32, and 5 presets.
 (def- test-filters-and-presets ((errs (list str))) -> (list str)
   (let* ((fl (mf/frame-default-limits))
@@ -452,35 +464,16 @@
                      (match (mf/frame-make-packed 2 2 'rgba8 px1 fl)
                        ((res/Err _) (chk nil "flt-oracle-src" e0e))
                        ((res/Ok fp1)
-                        (let* ((ob (match (mfilt/filter-frame fp1 (list (mfilt/FilterBrightness 20)) fl pl)
-                                     ((res/Ok o) (let ((b (mf/frame-buffer o 0)))
-                                                   (and (fx= (u8-vec-ref b 0) 220) (fx= (u8-vec-ref b 1) 120)
-                                                        (fx= (u8-vec-ref b 2) 70) (fx= (u8-vec-ref b 3) 177))))
-                                     ((res/Err _) nil)))
-                               (oc (match (mfilt/filter-frame fp1 (list (mfilt/FilterContrast 384)) fl pl)
-                                     ((res/Ok o) (let ((b (mf/frame-buffer o 0)))
-                                                   ;; 128 + ((c-128)*384 + 128)>>8: 200->236, 100->86, 50->11
-                                                   (and (fx= (u8-vec-ref b 0) 236) (fx= (u8-vec-ref b 1) 86)
-                                                        (fx= (u8-vec-ref b 2) 11) (fx= (u8-vec-ref b 3) 177))))
-                                     ((res/Err _) nil)))
-                               (os (match (mfilt/filter-frame fp1 (list (mfilt/FilterSaturation 0)) fl pl)
-                                     ((res/Ok o) (let ((b (mf/frame-buffer o 0)))
-                                                   ;; y = (77*200 + 150*100 + 29*50 + 128)>>8 = 31978>>8 = 124
-                                                   (and (fx= (u8-vec-ref b 0) 124) (fx= (u8-vec-ref b 1) 124)
-                                                        (fx= (u8-vec-ref b 2) 124) (fx= (u8-vec-ref b 3) 177))))
-                                     ((res/Err _) nil)))
-                               (om (match (mfilt/filter-frame fp1 (list (mfilt/color-matrix-stage 128 128 0 256 0 256 0 0 0 0 512 -256)) fl pl)
-                                     ((res/Ok o) (let ((b (mf/frame-buffer o 0)))
-                                                   ;; R=(128*200+128*100+256+128)>>8=151, G=100, B=(512*50-256+128)>>8=99
-                                                   (and (fx= (u8-vec-ref b 0) 151) (fx= (u8-vec-ref b 1) 100)
-                                                        (fx= (u8-vec-ref b 2) 99) (fx= (u8-vec-ref b 3) 177))))
-                                     ((res/Err _) nil)))
-                               (ov (match (mfilt/filter-frame fp1 (list (mfilt/FilterVignette 128 0 256)) fl pl)
-                                     ((res/Ok o) (let ((b (mf/frame-buffer o 0)))
-                                                   ;; corner (0,0) in 2x2 has r2_q8=256 -> t=256 -> s=256 -> G=128 -> R=100,G=50,B=25
-                                                   (and (fx= (u8-vec-ref b 0) 100) (fx= (u8-vec-ref b 1) 50)
-                                                        (fx= (u8-vec-ref b 2) 25) (fx= (u8-vec-ref b 3) 177))))
-                                     ((res/Err _) nil)))
+                        (let* ((ob (filter-first-pixel? fp1 (mfilt/FilterBrightness 20) fl pl '(220 120 70 177)))
+                               ;; 128 + ((c-128)*384 + 128)>>8: 200->236, 100->86, 50->11
+                               (oc (filter-first-pixel? fp1 (mfilt/FilterContrast 384) fl pl '(236 86 11 177)))
+                               ;; y = (77*200 + 150*100 + 29*50 + 128)>>8 = 31978>>8 = 124
+                               (os (filter-first-pixel? fp1 (mfilt/FilterSaturation 0) fl pl '(124 124 124 177)))
+                               ;; R=(128*200+128*100+256+128)>>8=151, G=100, B=(512*50-256+128)>>8=99
+                               (om (filter-first-pixel? fp1 (mfilt/color-matrix-stage 128 128 0 256 0 256 0 0 0 0 512 -256)
+                                                        fl pl '(151 100 99 177)))
+                               ;; Corner (0,0) in 2x2 has r2_q8=256 -> t=256 -> s=256 -> G=128.
+                               (ov (filter-first-pixel? fp1 (mfilt/FilterVignette 128 0 256) fl pl '(100 50 25 177)))
                                (og (match (mfilt/filter-frame fp1 (list (mfilt/FilterGrain 32 12345)) fl pl)
                                      ((res/Ok o) (let* ((b (mf/frame-buffer o 0))
                                                         (h0 (mfilt/mul32 12345 2654435761))
@@ -557,46 +550,18 @@
           (match (mlut/lut-parse-cube tet-cube pl)
             ((res/Err msg) (chk nil (cat "lut-6tet-parse:" msg) e0))
             ((res/Ok tlut)
-             (let* ((pts (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
-                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
-                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
-                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
-                           (u8-vec-set (u8-vec-set (u8-vec-make 24 255)
-                             0 200) 1 120) 2 40)       ;; fr > fg > fb
-                             4 200) 5 40) 6 120)       ;; fr > fb > fg
-                             8 120) 9 40) 10 200)      ;; fb > fr > fg
-                             12 120) 13 200) 14 40)    ;; fg > fr > fb
-                             16 40) 17 200) 18 120)    ;; fg > fb > fr
-                             20 40) 21 120) 22 200))   ;; fb > fg > fr
-                    ;; Vary alpha across all 6 RGBA pixels to verify alpha preservation in lut-row4!
-                    (pts-a (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set pts 3 11) 7 44) 11 99) 15 155) 19 201) 23 250))
+             (let* (;; All six strict R/G/B orderings, with distinct alpha sentinels.
+                    (pts-a (u8-vec-from-list '(200 120 40 11   200 40 120 44   120 40 200 99
+                                              120 200 40 155  40 200 120 201  40 120 200 250)))
                     (out (mlut/lut-apply-buf! tlut (u8-vec-copy-str (u8-vec-make 24 0) 0 (bytes-from-tvec pts-a 0 24)) 0 24 6 1 4))
-                    ;; Also run the exact same 6-tetrahedra oracle on packed rgb8 (ch=3 -> lut-row! / lut-pixel!)
-                    (pts3 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
-                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
-                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
-                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
-                           (u8-vec-set (u8-vec-set (u8-vec-make 18 0)
-                             0 200) 1 120) 2 40)
-                             3 200) 4 40) 5 120)
-                             6 120) 7 40) 8 200)
-                             9 120) 10 200) 11 40)
-                             12 40) 13 200) 14 120)
-                             15 40) 16 120) 17 200))
+                    ;; Run the same RGB points on packed rgb8 (ch=3 -> lut-row! / lut-pixel!).
+                    (pts3 (u8-vec-from-list '(200 120 40  200 40 120  120 40 200
+                                             120 200 40  40 200 120  40 120 200)))
                     (out3 (mlut/lut-apply-buf! tlut (u8-vec-copy-str (u8-vec-make 18 0) 0 (bytes-from-tvec pts3 0 18)) 0 18 6 1 3))
-                    ;; Expected: (50, 60, 40), (50, 20, 120), (30, 20, 200), (30, 100, 40), (10, 100, 120), (10, 60, 200)
-                    (ok6 (and (fx= (u8-vec-ref out 0) 50) (fx= (u8-vec-ref out 1) 60) (fx= (u8-vec-ref out 2) 40) (fx= (u8-vec-ref out 3) 11)
-                              (fx= (u8-vec-ref out 4) 50) (fx= (u8-vec-ref out 5) 20) (fx= (u8-vec-ref out 6) 120) (fx= (u8-vec-ref out 7) 44)
-                              (fx= (u8-vec-ref out 8) 30) (fx= (u8-vec-ref out 9) 20) (fx= (u8-vec-ref out 10) 200) (fx= (u8-vec-ref out 11) 99)
-                              (fx= (u8-vec-ref out 12) 30) (fx= (u8-vec-ref out 13) 100) (fx= (u8-vec-ref out 14) 40) (fx= (u8-vec-ref out 15) 155)
-                              (fx= (u8-vec-ref out 16) 10) (fx= (u8-vec-ref out 17) 100) (fx= (u8-vec-ref out 18) 120) (fx= (u8-vec-ref out 19) 201)
-                              (fx= (u8-vec-ref out 20) 10) (fx= (u8-vec-ref out 21) 60) (fx= (u8-vec-ref out 22) 200) (fx= (u8-vec-ref out 23) 250)
-                              (fx= (u8-vec-ref out3 0) 50) (fx= (u8-vec-ref out3 1) 60) (fx= (u8-vec-ref out3 2) 40)
-                              (fx= (u8-vec-ref out3 3) 50) (fx= (u8-vec-ref out3 4) 20) (fx= (u8-vec-ref out3 5) 120)
-                              (fx= (u8-vec-ref out3 6) 30) (fx= (u8-vec-ref out3 7) 20) (fx= (u8-vec-ref out3 8) 200)
-                              (fx= (u8-vec-ref out3 9) 30) (fx= (u8-vec-ref out3 10) 100) (fx= (u8-vec-ref out3 11) 40)
-                              (fx= (u8-vec-ref out3 12) 10) (fx= (u8-vec-ref out3 13) 100) (fx= (u8-vec-ref out3 14) 120)
-                              (fx= (u8-vec-ref out3 15) 10) (fx= (u8-vec-ref out3 16) 60) (fx= (u8-vec-ref out3 17) 200))))
+                    (ok6 (and (bytes-match-list? out 0 '(50 60 40 11  50 20 120 44  30 20 200 99
+                                                        30 100 40 155  10 100 120 201  10 60 200 250))
+                              (bytes-match-list? out3 0 '(50 60 40  50 20 120  30 20 200
+                                                         30 100 40  10 100 120  10 60 200)))))
                (chk ok6 "lut-6tetrahedra-oracle" e0)))))
          ;; Exact .cube 44-slot tests + domain & grammar rejections
          (cube-txt

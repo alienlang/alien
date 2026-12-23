@@ -3,66 +3,35 @@
 (module web_sdk_traps_plan
   (export run-adversarial-traps-and-worker run-trap-and-exchange)
   (import web_sdk_plan :as w)
+  (import web_sdk_plan_helpers :as wp)
 
   ;; Wasm traps, storage drain, shared workers, and fixed exchange buffers. Part 1.
   (def- run-adversarial-traps-and-worker-part-1 () -> (list any)
-    '(
+    `(
       (bind "o16" (call (ref "mkOpfs")))
-      (bind "h16"
-        (call (ref "mkHost") (ref "o16") 801 (object (entry "core" (ref "coreWasmMod")) (entry "full" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 256 1024)) (entry "respBufBytes" (mul 256 1024)))))
+      (bind "h16" ,(wp/host-with-exchange "o16" 801 '(object (entry "core" (ref "coreWasmMod")) (entry "full" (ref "coreWasmMod"))) 256))
       (bind "m1"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              (
-                (return
-                  (call (field (ref "h16") "create")
-                    (object (entry "name" "ProfMis") (entry "tables" (ref "NOTES_SCHEMA")) (entry "profile" "full")
-                      (entry "wasmBytes" (ref "coreWasmBytes"))))))))))
+        ,(wp/try-db "h16" "create" "ProfMis" (wp/tables-option "NOTES_SCHEMA") '(entry "profile" "full")
+          '(entry "wasmBytes" (ref "coreWasmBytes"))))
       (bind "m1Sz" (field (field (field (ref "o16") "root") "children") "size"))
-      (bind "m2"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              (
-                (return
-                  (call (field (ref "h16") "create")
-                    (object (entry "name" "ProfBad") (entry "tables" (ref "NOTES_SCHEMA")) (entry "profile" "ultra")))))))))
-      (await
-        (call (field (ref "h16") "create") (object (entry "name" "CoreOnly") (entry "tables" (ref "NOTES_SCHEMA")) (entry "profile" "core"))))
-      (bind "m3"
-        (await
-          (call (ref "tryAsync")
-            (callback () ((return (call (field (ref "h16") "open") (object (entry "name" "CoreOnly") (entry "profile" "full")))))))))
+      (bind "m2" ,(wp/try-db "h16" "create" "ProfBad" (wp/tables-option "NOTES_SCHEMA") '(entry "profile" "ultra")))
+      ,(wp/await-db "h16" "create" "CoreOnly" (wp/tables-option "NOTES_SCHEMA") '(entry "profile" "core"))
+      (bind "m3" ,(wp/try-db "h16" "open" "CoreOnly" '(entry "profile" "full")))
       (bind "m3Sl" (field (field (ref "h16") "admission") "usedSlots"))
       (bind "o17" (call (ref "mkOpfs")))
-      (bind "h17"
-        (call (ref "mkHost") (ref "o17") 802 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 256 1024)) (entry "respBufBytes" (mul 256 1024)))))
+      (bind "h17" ,(wp/core-host "o17" 802 256))
       (bind "unh" 0)
       (bind "onU" (callback () ((post-increment (ref "unh")))))
       (call (field (ref "rejectionEvents") "on") "unhandledRejection" (ref "onU"))
       (bind "s17" (undefined))
       (attempt
         (
-          (await
-            (call (field (ref "h17") "create")
-              (object (entry "name" "QuotaPlain") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full"))))
-          (bind "db" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "QuotaPlain") (entry "host" (ref "h17"))))))
+          ,(wp/await-db "h17" "create" "QuotaPlain" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "full"))
+          (bind "db" ,(wp/await-db "AlienDBMobile" "open" "QuotaPlain" (wp/host-option "h17")))
           (bind "idb" (call (field (ref "h17") "getDbInternalForTest") (field (ref "db") "dbId")))
           (call (field (field (ref "o17") "failWrite") "set") (field (ref "idb") "activeLogName")
             (call (ref "domErr") "QuotaExceededError" "full"))
-          (bind "wR"
-            (await
-              (call (ref "tryAsync")
-                (callback ()
-                  (
-                    (return
-                      (call (field (ref "db") "write")
-                        (array
-                          (object (entry "kind" "insert") (entry "tableId" (big "1"))
-                            (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "tb" (big "1"))))))))))))))
+          (bind "wR" ,(wp/try-await (wp/write-note "db" '(big "1") "tb" '(big "1"))))
           (call (field (field (ref "o17") "failWrite") "clear"))
           (bind "qFlags"
             (array (field (field (ref "idb") "session") "poisoned")
@@ -78,16 +47,9 @@
                   "has")
                 ".write-failed")))
           (await (call (field (ref "db") "close")))
-          (bind "db2"
-            (await
-              (call (field (ref "AlienDBMobile") "open")
-                (object (entry "name" "QuotaPlain") (entry "requireWritable" (true)) (entry "host" (ref "h17"))))))
+          (bind "db2" ,(wp/await-db "AlienDBMobile" "open" "QuotaPlain" '(entry "requireWritable" (true)) (wp/host-option "h17")))
           (bind "ro2" (field (ref "db2") "readOnly"))
-          (await
-            (call (field (ref "db2") "write")
-              (array
-                (object (entry "kind" "insert") (entry "tableId" (big "1"))
-                  (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "af" (big "2")))))))))
+          (await ,(wp/write-note "db2" '(big "2") "af" '(big "2")))
           (await (call (field (ref "db2") "close")))
           (await (new (ref "Promise") (callback ("r") ((return (call (ref "setImmediate") (ref "r")))))))
           (set (ref "s17")
@@ -97,40 +59,27 @@
         ((call (field (ref "rejectionEvents") "off") "unhandledRejection" (ref "onU")))
         rethrow)
       (bind "o18" (call (ref "mkOpfs")))
-      (bind "h18"
-        (call (ref "mkHost") (ref "o18") 803 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 256 1024)) (entry "respBufBytes" (mul 256 1024)))))
-      (await
-        (call (field (ref "h18") "create")
-          (object (entry "name" "PoisonDrain") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "normal"))))
-      (bind "db18" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "PoisonDrain") (entry "host" (ref "h18"))))))))
+      (bind "h18" ,(wp/core-host "o18" 803 256))
+      ,(wp/await-db "h18" "create" "PoisonDrain" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "normal"))
+      (bind "db18" ,(wp/await-db "AlienDBMobile" "open" "PoisonDrain" (wp/host-option "h18")))))
 
   ;; Wasm traps, storage drain, shared workers, and fixed exchange buffers. Part 2.
   (def- run-adversarial-traps-and-worker-part-2 () -> (list any)
-    '(
-      (bind "it18"
-        (call
-          (field
-            (call (field (ref "db18") "subscribe")
-              (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "tableId" (big "1"))))))
-            (field (ref "Symbol") "asyncIterator"))))
+    `(
+      (bind "it18" ,(wp/subscribe-notes "db18"))
       (await (call (field (ref "it18") "next")))
-      (await
-        (call (field (ref "db18") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "u" (big "1")))))))))
+      (await ,(wp/write-note "db18" '(big "1") "u" '(big "1")))
       (await (call (field (ref "it18") "next")))
       (bind "i18" (call (field (ref "h18") "getDbInternalForTest") (field (ref "db18") "dbId")))
       (call (field (field (ref "o18") "failFlush") "set") (field (ref "i18") "activeLogName") (call (ref "domErr") "IOError" "ff"))
-      (bind "fl18" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "db18") "flush"))))))))
+      (bind "fl18" ,(wp/try-await '(call (field (ref "db18") "flush"))))
       (call (field (field (ref "o18") "failFlush") "clear"))
       (bind "p18" (field (field (ref "i18") "session") "poisoned"))
       (bind "fc18" (field (ref "o18") "flushCount"))
       (set (field (field (ref "i18") "bridge") "_exports")
         (object (spread (field (field (ref "i18") "bridge") "_exports"))
           (entry "adm_exec" (callback () ((call (field (field (ref "trapInst") "exports") "trap")))))))
-      (bind "st18" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "db18") "stats"))))))))
+      (bind "st18" ,(wp/try-await '(call (field (ref "db18") "stats"))))
       (await (call (field (ref "h18") "awaitDrain") (field (ref "db18") "dbId")))
       (bind "s18"
         (object (entry "fl18" (ref "fl18")) (entry "p18" (ref "p18")) (entry "st18" (ref "st18"))
@@ -138,19 +87,10 @@
           (entry "evD" (field (await (call (field (ref "it18") "next"))) "value"))
           (entry "evE" (field (await (call (field (ref "it18") "next"))) "value"))))
       (bind "o19" (call (ref "mkOpfs")))
-      (bind "h19"
-        (call (ref "mkHost") (ref "o19") 804 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 256 1024)) (entry "respBufBytes" (mul 256 1024)))))
-      (await
-        (call (field (ref "h19") "create")
-          (object (entry "name" "SubTrap") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full"))))
-      (bind "d19a" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "SubTrap") (entry "host" (ref "h19"))))))
-      (bind "s19a"
-        (call
-          (field
-            (call (field (ref "d19a") "subscribe")
-              (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "tableId" (big "1"))))))
-            (field (ref "Symbol") "asyncIterator"))))
+      (bind "h19" ,(wp/core-host "o19" 804 256))
+      ,(wp/await-db "h19" "create" "SubTrap" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "full"))
+      (bind "d19a" ,(wp/await-db "AlienDBMobile" "open" "SubTrap" (wp/host-option "h19")))
+      (bind "s19a" ,(wp/subscribe-notes "d19a"))
       (await (call (field (ref "s19a") "next")))
       (bind "i19a" (call (field (ref "h19") "getDbInternalForTest") (field (ref "d19a") "dbId")))
       (bind "ox1" (call (field (field (field (ref "i19a") "bridge") "exec") "bind") (field (ref "i19a") "bridge")))
@@ -163,29 +103,13 @@
                   (call (field (field (ref "i19a") "bridge") "_onTrap") (new (field (ref "WebAssembly") "RuntimeError") "sub") "adm_exec")))
               ())
             (return (call (ref "ox1") (ref "op") (ref "body") (ref "opts"))))))
-      (bind "r19a"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              (
-                (return
-                  (call (field (ref "d19a") "write")
-                    (array
-                      (object (entry "kind" "insert") (entry "tableId" (big "1"))
-                        (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "t" (big "1"))))))))))))))
+      (bind "r19a" ,(wp/try-await (wp/write-note "d19a" '(big "1") "t" '(big "1"))))
       (await (call (field (ref "h19") "awaitDrain") (field (ref "d19a") "dbId")))
       (bind "ev19a" (field (await (call (field (ref "s19a") "next"))) "value"))
       (bind "sl19a" (field (field (ref "h19") "admission") "usedSlots"))
-      (await
-        (call (field (ref "h19") "create")
-          (object (entry "name" "CloseTrap") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full"))))
-      (bind "d19b" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "CloseTrap") (entry "host" (ref "h19"))))))
-      (bind "s19b"
-        (call
-          (field
-            (call (field (ref "d19b") "subscribe")
-              (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "tableId" (big "1"))))))
-            (field (ref "Symbol") "asyncIterator"))))
+      ,(wp/await-db "h19" "create" "CloseTrap" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "full"))
+      (bind "d19b" ,(wp/await-db "AlienDBMobile" "open" "CloseTrap" (wp/host-option "h19")))
+      (bind "s19b" ,(wp/subscribe-notes "d19b"))
       (await (call (field (ref "s19b") "next")))
       (bind "i19b" (call (field (ref "h19") "getDbInternalForTest") (field (ref "d19b") "dbId")))
       (bind "ox2" (call (field (field (field (ref "i19b") "bridge") "exec") "bind") (field (ref "i19b") "bridge")))
@@ -202,26 +126,18 @@
       (bind "ev19b" (field (await (call (field (ref "s19b") "next"))) "value"))
       (bind "sl19b" (field (field (ref "h19") "admission") "usedSlots"))
       (bind "o20" (call (ref "mkOpfs")))
-      (bind "h20"
-        (call (ref "mkHost") (ref "o20") 805 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 256 1024)) (entry "respBufBytes" (mul 256 1024)))))
+      (bind "h20" ,(wp/core-host "o20" 805 256))
       (bind "e0" (field (ref "o20") "estimateCalls"))))
 
   ;; Wasm traps, storage drain, shared workers, and fixed exchange buffers. Part 3.
   (def- run-adversarial-traps-and-worker-part-3 () -> (list any)
-    '(
-      (await
-        (call (field (ref "h20") "create")
-          (object (entry "name" "NoneEst") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "none"))))
+    `(
+      ,(wp/await-db "h20" "create" "NoneEst" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "none"))
       (bind "e1" (field (ref "o20") "estimateCalls"))
-      (bind "d20" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "NoneEst") (entry "host" (ref "h20"))))))
+      (bind "d20" ,(wp/await-db "AlienDBMobile" "open" "NoneEst" (wp/host-option "h20")))
       (bind "e2" (field (ref "o20") "estimateCalls"))
       (call (field (field (ref "h20") "adapter") "invalidateSpaceSample"))
-      (await
-        (call (field (ref "d20") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "ne" (big "1")))))))))
+      (await ,(wp/write-note "d20" '(big "1") "ne" '(big "1")))
       (bind "e3" (field (ref "o20") "estimateCalls"))
       (bind "fl20" (field (ref "o20") "flushCount"))
       (bind "pr20" (field (ref "h20") "classProbeCount"))
@@ -231,20 +147,16 @@
       (bind (items "ed20") (call (field (ref "Array") "from") (call (field (field (ref "nn20") "children") "keys"))))
       (call (field (ref "o20") "putRawFile") (interpolate (ref "OPFS_ROOT_DIR") "/" (ref "enc20") "/" (ref "ed20") "/.write-failed")
         (call (field (new (ref "Uint8Array") 4096) "fill") 85))
-      (bind "ro20" (await (call (field (ref "h20") "open") (object (entry "name" "NoneEst") (entry "requireWritable" (false))))))
+      (bind "ro20" ,(wp/await-db "h20" "open" "NoneEst" '(entry "requireWritable" (false))))
       (bind "ro20F" (field (ref "ro20") "readOnly"))
       (await (call (field (ref "h20") "close") (field (ref "ro20") "dbId")))
       (call (field (field (call (field (field (ref "nn20") "children") "get") (ref "ed20")) "children") "set") "stray-subdir"
         (new (ref "MockDirNode") "stray-subdir"))
-      (bind "d20Err" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h20") "destroy") "NoneEst")))))))
+      (bind "d20Err" ,(wp/try-await '(call (field (ref "h20") "destroy") "NoneEst")))
       (bind "o21" (call (ref "mkOpfs")))
-      (bind "h21"
-        (call (ref "mkHost") (ref "o21") 806 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 256 1024)) (entry "respBufBytes" (mul 256 1024)))))
-      (await
-        (call (field (ref "h21") "create")
-          (object (entry "name" "StallOpfs") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "normal"))))
-      (bind "d21" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "StallOpfs") (entry "host" (ref "h21"))))))
+      (bind "h21" ,(wp/core-host "o21" 806 256))
+      ,(wp/await-db "h21" "create" "StallOpfs" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "normal"))
+      (bind "d21" ,(wp/await-db "AlienDBMobile" "open" "StallOpfs" (wp/host-option "h21")))
       (bind "i21" (call (field (ref "h21") "getDbInternalForTest") (field (ref "d21") "dbId")))
       (bind "rel21" (undefined))
       (call (field (field (ref "o21") "stallRemove") "set") "obsolete-temp.adms"
@@ -260,17 +172,14 @@
       (set (field (field (ref "i21") "bridge") "_exports")
         (object (spread (field (field (ref "i21") "bridge") "_exports"))
           (entry "adm_exec" (callback () ((call (field (field (ref "trapInst") "exports") "trap")))))))
-      (bind "st21" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "d21") "stats"))))))))
-      (bind "lk21"
-        (await
-          (call (ref "tryAsync")
-            (callback () ((return (call (field (ref "AlienDBMobile") "open") (object (entry "name" "StallOpfs") (entry "host" (ref "h21"))))))))))
+      (bind "st21" ,(wp/try-await '(call (field (ref "d21") "stats"))))
+      (bind "lk21" ,(wp/try-db "AlienDBMobile" "open" "StallOpfs" (wp/host-option "h21")))
       (bind "sl21a" (field (field (ref "h21") "admission") "usedSlots"))
       (call (ref "rel21"))
       (await (ref "rmOp"))
       (await (call (field (ref "h21") "awaitDrain") (field (ref "d21") "dbId")))
       (bind "sl21b" (field (field (ref "h21") "admission") "usedSlots"))
-      (bind "re21" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "StallOpfs") (entry "host" (ref "h21"))))))
+      (bind "re21" ,(wp/await-db "AlienDBMobile" "open" "StallOpfs" (wp/host-option "h21")))
       (await (call (field (ref "re21") "close")))
       (call (ref "disposeSharedWorker"))
       (bind "o22" (call (ref "mkOpfs")))
@@ -294,43 +203,30 @@
 
   ;; Wasm traps, storage drain, shared workers, and fixed exchange buffers. Part 4.
   (def- run-adversarial-traps-and-worker-part-4 () -> (list any)
-    '(
+    `(
       (attempt
         (
           (count ((bind "i" 1)) (le (ref "i") 5) (post-increment (ref "i"))
             (
-              (await
-                (call (field (ref "AlienDBMobile") "create")
-                  (object (entry "name" (interpolate "Sh" (ref "i"))) (entry "tables" (ref "NOTES_SCHEMA"))
-                    (entry "heapBudget" (mul (mul (big "2") (big "1024")) (big "1024")))
-                    (entry "env" (ref "env22")))))))
+              ,(wp/await-db "AlienDBMobile" "create" '(interpolate "Sh" (ref "i")) (wp/tables-option "NOTES_SCHEMA")
+                '(entry "heapBudget" (mul (mul (big "2") (big "1024")) (big "1024"))) '(entry "env" (ref "env22")))))
           (bind "sp1" (field (ref "workerCounts") "starts"))
           (bind "dbs" (array))
           (count ((bind "i" 1)) (le (ref "i") 4) (post-increment (ref "i"))
             (
               (call (field (ref "dbs") "push")
-                (await
-                  (call (field (ref "AlienDBMobile") "open") (object (entry "name" (interpolate "Sh" (ref "i"))) (entry "env" (ref "env22"))))))))
+                ,(wp/await-db "AlienDBMobile" "open" '(interpolate "Sh" (ref "i")) '(entry "env" (ref "env22"))))))
           (bind "sp2" (field (ref "workerCounts") "starts"))
           (bind "idStr" (same (kind (field (field (ref "dbs") 0) "dbId")) "string"))
-          (bind "sh5"
-            (await
-              (call (ref "tryAsync")
-                (callback () ((return (call (field (ref "AlienDBMobile") "open") (object (entry "name" "Sh5") (entry "env" (ref "env22"))))))))))
+          (bind "sh5" ,(wp/try-db "AlienDBMobile" "open" "Sh5" '(entry "env" (ref "env22"))))
           (each "d" (ref "dbs") ((await (call (field (ref "d") "close")))))
           (await (call (field (ref "AlienDBMobile") "destroy") "Sh5" (object (entry "env" (ref "env22")))))
           (bind "sp3" (field (ref "workerCounts") "starts"))
-          (await
-            (call (field (ref "AlienDBMobile") "create")
-              (object (entry "name" "TransDb") (entry "tables" (ref "NOTES_SCHEMA"))
-                (entry "heapBudget" (mul (mul (big "2") (big "1024")) (big "1024")))
-                (entry "dedicatedWorker" (true))
-                (entry "env" (ref "env22")))))
+          ,(wp/await-db "AlienDBMobile" "create" "TransDb" (wp/tables-option "NOTES_SCHEMA")
+            '(entry "heapBudget" (mul (mul (big "2") (big "1024")) (big "1024"))) '(entry "dedicatedWorker" (true))
+            '(entry "env" (ref "env22")))
           (bind "tr1" (array (field (ref "workerCounts") "starts") (field (ref "workerCounts") "stops")))
-          (bind "tdb"
-            (await
-              (call (field (ref "AlienDBMobile") "open")
-                (object (entry "name" "TransDb") (entry "dedicatedWorker" (true)) (entry "env" (ref "env22"))))))
+          (bind "tdb" ,(wp/await-db "AlienDBMobile" "open" "TransDb" '(entry "dedicatedWorker" (true)) '(entry "env" (ref "env22"))))
           (bind "tr2" (array (field (ref "workerCounts") "starts") (field (ref "workerCounts") "stops")))
           (await (call (field (ref "tdb") "close")))
           (bind "tr3" (field (ref "workerCounts") "stops"))
@@ -377,34 +273,17 @@
 
   ;; Wasm traps, storage drain, shared workers, and fixed exchange buffers. Part 1.
   (def- run-trap-and-exchange-part-1 () -> (list any)
-    '(
+    `(
       (bind "trapInst" (call (ref "mkTrapInst") (field (ref "c") "trapWasmB64")))
       (bind "o12" (call (ref "mkOpfs")))
       (bind "h12" (call (ref "mkHost") (ref "o12") 707))
-      (await
-        (call (field (ref "h12") "create")
-          (object (entry "name" "TrapA") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "normal"))))
-      (await
-        (call (field (ref "h12") "create")
-          (object (entry "name" "HealthyB") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full"))))
-      (bind "dbA" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "TrapA") (entry "host" (ref "h12"))))))
-      (bind "dbB" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "HealthyB") (entry "host" (ref "h12"))))))
-      (await
-        (call (field (ref "dbA") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "unflushed-frame" (big "42")))))))))
-      (await
-        (call (field (ref "dbB") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "9")) (entry "values" (array (big "9") "healthy-b" (big "100")))))))))
-      (bind "itA"
-        (call
-          (field
-            (call (field (ref "dbA") "subscribe")
-              (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "tableId" (big "1"))))))
-            (field (ref "Symbol") "asyncIterator"))))
+      ,(wp/await-db "h12" "create" "TrapA" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "normal"))
+      ,(wp/await-db "h12" "create" "HealthyB" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "full"))
+      (bind "dbA" ,(wp/await-db "AlienDBMobile" "open" "TrapA" (wp/host-option "h12")))
+      (bind "dbB" ,(wp/await-db "AlienDBMobile" "open" "HealthyB" (wp/host-option "h12")))
+      (await ,(wp/write-note "dbA" '(big "1") "unflushed-frame" '(big "42")))
+      (await ,(wp/write-note "dbB" '(big "9") "healthy-b" '(big "100")))
+      (bind "itA" ,(wp/subscribe-notes "dbA"))
       (bind "ev0" (field (await (call (field (ref "itA") "next"))) "value"))
       (bind "settle" (undefined))
       (call (field (ref "h12") "trackStorageOp") (field (ref "dbA") "dbId")
@@ -427,23 +306,16 @@
                 (return (call (ref "rAe") (spread (ref "a")))))))))
       (bind "p1" (call (field (ref "dbA") "get") (big "1") (big "1")))
       (bind "p2" (call (field (ref "dbA") "stats")))
-      (bind "r1" (await (call (ref "tryAsync") (callback () ((return (ref "p1")))))))
-      (bind "r2" (await (call (ref "tryAsync") (callback () ((return (ref "p2")))))))
-      (bind "lck"
-        (await
-          (call (ref "tryAsync")
-            (callback () ((return (call (field (ref "AlienDBMobile") "open") (object (entry "name" "TrapA") (entry "host" (ref "h12"))))))))))
+      (bind "r1" ,(wp/try-await '(ref "p1")))
+      (bind "r2" ,(wp/try-await '(ref "p2")))
+      (bind "lck" ,(wp/try-db "AlienDBMobile" "open" "TrapA" (wp/host-option "h12")))
       (bind "sl2" (field (field (ref "h12") "admission") "usedSlots"))
       (bind "dr0" (field (ref "h12") "droppedLateReports"))
       (bind "lateR"
         (call (field (ref "h12") "deliverStorageReport") (field (ref "dbA") "dbId") (ref "incA") (field (field (ref "C") "OP") "FLUSHED")
           (array (big "1"))))
       (bind "dr1" (field (ref "h12") "droppedLateReports"))
-      (await
-        (call (field (ref "dbB") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "10")) (entry "values" (array (big "10") "still-alive" (big "200")))))))))
+      (await ,(wp/write-note "dbB" '(big "10") "still-alive" '(big "200")))
       (bind "bRow" (await (call (field (ref "dbB") "get") (big "1") (big "10"))))
       (call (ref "settle"))
       (await (call (field (ref "h12") "awaitDrain") (field (ref "dbA") "dbId")))
@@ -452,55 +324,38 @@
       (bind "evC" (field (await (call (field (ref "itA") "next"))) "value"))
       (bind "evDone" (field (await (call (field (ref "itA") "next"))) "done"))
       (bind "sl1" (field (field (ref "h12") "admission") "usedSlots"))
-      (bind "dbAR" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "TrapA") (entry "host" (ref "h12"))))))
+      (bind "dbAR" ,(wp/await-db "AlienDBMobile" "open" "TrapA" (wp/host-option "h12")))
       (bind "arFlags" (array (field (ref "dbAR") "readOnly") (field (ref "dbAR") "durabilityDegraded")))
       (await (call (field (ref "dbAR") "close")))
-      (await
-        (call (field (ref "h12") "create")
-          (object (entry "name" "TrapFlushOk") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "normal"))))
-      (bind "dbOk" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "TrapFlushOk") (entry "host" (ref "h12"))))))
-      (await
-        (call (field (ref "dbOk") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "77")) (entry "values" (array (big "77") "drained-durable" (big "777")))))))))
-      (bind "itOk"
-        (call
-          (field
-            (call (field (ref "dbOk") "subscribe")
-              (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "tableId" (big "1"))))))
-            (field (ref "Symbol") "asyncIterator"))))
+      ,(wp/await-db "h12" "create" "TrapFlushOk" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "normal"))
+      (bind "dbOk" ,(wp/await-db "AlienDBMobile" "open" "TrapFlushOk" (wp/host-option "h12")))
+      (await ,(wp/write-note "dbOk" '(big "77") "drained-durable" '(big "777")))
+      (bind "itOk" ,(wp/subscribe-notes "dbOk"))
       (await (call (field (ref "itOk") "next")))
       (set (field (field (call (field (ref "h12") "getDbInternalForTest") (field (ref "dbOk") "dbId")) "bridge") "_exports")
         (object (spread (field (field (call (field (ref "h12") "getDbInternalForTest") (field (ref "dbOk") "dbId")) "bridge") "_exports"))
           (entry "adm_exec" (callback () ((call (field (field (ref "trapInst") "exports") "trap")))))))
-      (bind "okTrap" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "dbOk") "stats"))))))))
+      (bind "okTrap" ,(wp/try-await '(call (field (ref "dbOk") "stats"))))
       (await (call (field (ref "h12") "awaitDrain") (field (ref "dbOk") "dbId")))
       (bind "evOkE" (field (await (call (field (ref "itOk") "next"))) "value"))
       (bind "okDone" (field (await (call (field (ref "itOk") "next"))) "done"))))
 
   ;; Wasm traps, storage drain, shared workers, and fixed exchange buffers. Part 2.
   (def- run-trap-and-exchange-part-2 () -> (list any)
-    '(
+    `(
       (call (field (ref "o12") "simulateCrashDropUnflushed"))
-      (bind "dbOkR" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "TrapFlushOk") (entry "host" (ref "h12"))))))
+      (bind "dbOkR" ,(wp/await-db "AlienDBMobile" "open" "TrapFlushOk" (wp/host-option "h12")))
       (bind "okRow" (await (call (field (ref "dbOkR") "get") (big "1") (big "77"))))
       (bind "okRo" (field (ref "dbOkR") "readOnly"))
       (await (call (field (ref "dbOkR") "close")))
-      (await
-        (call (field (ref "h12") "create")
-          (object (entry "name" "TrapNone") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "none"))))
-      (bind "dbN" (await (call (field (ref "AlienDBMobile") "open") (object (entry "name" "TrapNone") (entry "host" (ref "h12"))))))
-      (await
-        (call (field (ref "dbN") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "5")) (entry "values" (array (big "5") "none-row" (big "1")))))))))
+      ,(wp/await-db "h12" "create" "TrapNone" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "none"))
+      (bind "dbN" ,(wp/await-db "AlienDBMobile" "open" "TrapNone" (wp/host-option "h12")))
+      (await ,(wp/write-note "dbN" '(big "5") "none-row" '(big "1")))
       (set (field (field (call (field (ref "h12") "getDbInternalForTest") (field (ref "dbN") "dbId")) "bridge") "_exports")
         (object (spread (field (field (call (field (ref "h12") "getDbInternalForTest") (field (ref "dbN") "dbId")) "bridge") "_exports"))
           (entry "adm_exec" (callback () ((call (field (field (ref "trapInst") "exports") "trap")))))))
       (bind "flN" (field (ref "o12") "flushCount"))
-      (bind "nTrap" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "dbN") "stats"))))))))
+      (bind "nTrap" ,(wp/try-await '(call (field (ref "dbN") "stats"))))
       (await (call (field (ref "h12") "awaitDrain") (field (ref "dbN") "dbId")))
       (bind "nNoFl" (same (field (ref "o12") "flushCount") (ref "flN")))
       (await (call (field (ref "dbB") "close")))
@@ -544,9 +399,7 @@
                   (different (field (field (field (field (field (ref "g") "body") 1) 1) 1) "byteLength") (field (ref "bl") "byteLength")))
                 ((set (ref "loopOk") (false)))
                 ())))
-          (bind "ov"
-            (call (ref "trySync")
-              (callback () ((return (call (field (ref "br") "execRaw") (new (ref "Uint8Array") (field (ref "C") "ADMP_WASM_TOTAL_CAP"))))))))
+          (bind "ov" ,(wp/try-sync '(call (field (ref "br") "execRaw") (new (ref "Uint8Array") (field (ref "C") "ADMP_WASM_TOTAL_CAP")))))
           (set (ref "s13")
             (object
               (entry "ok"
