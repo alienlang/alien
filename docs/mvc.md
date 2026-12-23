@@ -642,7 +642,7 @@ The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldE
   - Lays out `defui-view` trees via `AM_PROFILE_UI_V1`, validates via `browser.paint/compositor-validate-display-list` (`HIT-ACTION` bounds-checked everywhere), caches full-frame RGBA/PNG pixels via built-in SHA-256 `mvc-display-frame-fingerprint` (unconditionally refreshing hit bindings), and closes cleanly with checkpoint + fence + FD checks.
 - **Pure-Alien `AMBP v1` Desktop Host ([`lib/touch/desktop_host.aln`](../lib/touch/desktop_host.aln))**:
   - Zero-dependency pure Alien (`--caps none --strict-types`) host driving [`lib/touch/app.aln`](../lib/touch/app.aln) (`AM_PROFILE_UI_V1`) with the full 4-phase commit/recovery protocol (shadow validation, pre-reserved `AMEF` FIFO, pre-swap input quarantine gate, bounded recovery resets).
-  - Includes a headless RGBA/PPM rasterizer fixture verified by [`tests/touch/test_desktop_host.aln`](../tests/touch/test_desktop_host.aln).
+  - Includes a headless RGBA/PPM rasterizer fixture verified by [`tests/touch/unit/test_desktop_host.aln`](../tests/touch/unit/test_desktop_host.aln).
 
 ### 9.5 AlienOS Capability-Isolated Domains (`mvc.os`)
 

@@ -1,0 +1,864 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/leaf_s/test_anim_leaf_s.aln -- 8-target audit (Linux x86-64/AArch64, Android ARM64/x86-64, iOS ARM64/Sim,
+;;; macOS ARM64, Wasm32 `.o`: 0 UND, exact hidden leaf set), C99/C11 --emit-header parity against the prototypes in
+;;; `am_anim.c`, `_Static_assert` pins of every mirrored AmAnimEngine/AmAnimSlot/AmAnimOut offset on host, Wasm32 and
+;;; AArch64 ABIs, and differential parity of `ext/touch/core/am_anim_leaf_s.aln` against an exact C11 transliteration
+;;; of the replaced `am_anim.c` slot-pool code under -O2, ASan/UBSan, Valgrind, freestanding AArch64 (qemu-aarch64),
+;;; and live Node Wasm32 (short hero-rect views included), a whole-token x18/x28 disassembly scan on all 5 AArch64
+;;; targets, an out_cap == 0 DBL_MAX tick FE_OVERFLOW gate, and a live `alien_touch_vm.wasm` anim-export trace diffed
+;;; against the native build.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Walk upward from `dir` looking for `ext/touch/core/am_anim_leaf_s.aln`.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "ext/touch/core/am_anim_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Probe a host binary on PATH, then the conventional LLVM prefix.
+(def- find-tool ((name str)) -> (? str) (!exec !fs-ro)
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      (let ((alt (cat "/opt/llvm/bin/" name))) (if (sh/safe-exe-p alt) alt nil)))))
+
+;; Read little-endian unsigned 16-bit integer from `bs` at `off`.
+(def- rd-u16 ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (+ off 1)) 8)))
+
+;; Read little-endian unsigned 32-bit integer from `bs` at `off`.
+(def- rd-u32 ((bs str) (off i64)) -> i64
+  (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (+ off 2)) 16)))
+
+;; Read a little-endian 64-bit offset (fails closed to -1 above 2^60).
+(def- rd-u64 ((bs str) (off i64)) -> i64
+  (let ((hi (rd-u32 bs (+ off 4)))) (if (> hi 268435455) -1 (fxor (rd-u32 bs off) (fxshl hi 32)))))
+
+;; Index of the first NUL at or after `p` (or `lim`).
+(def- cstr-end ((bs str) (p i64) (lim i64)) -> i64
+  (if (or (>= p lim) (>= p (len bs)) (= (byte bs p) 0)) p (cstr-end bs (+ p 1) lim)))
+
+;; NUL-terminated string at `off` bounded by `lim` ("" when out of range).
+(def- cstr-at ((bs str) (off i64) (lim i64)) -> str
+  (if (or (< off 0) (>= off lim) (>= off (len bs))) "" (sub bs off (cstr-end bs off lim))))
+
+;; True iff string `x` occurs in `xs`.
+(def- includes ((x str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (equal x (car xs)) (includes x (cdr xs)))))
+
+;; Integer inequality (regular Alien has no `!=`).
+(def- not= ((a i64) (b i64)) -> bool (not (= a b)))
+
+;; The exact hidden leaf set exported by am_anim_leaf_s.aln.
+(def- leaf-names () -> (list str)
+  (list "am_anim_s_init" "am_anim_s_slot_idx" "am_anim_s_release" "am_anim_s_alloc" "am_anim_s_emit"
+        "am_anim_s_rect_finite"))
+
+;; Record leaf `nm` (sans platform prefix) in `seen`; -1 on unknown or duplicate leaf.
+(def- mark ((nm str) (seen (list str))) -> (? (list str))
+  (if (or (not (includes nm (leaf-names))) (includes nm seen)) nil (cons nm seen)))
+
+;; Walk ELF64 symbols: 0 SHN_UNDEF (beyond the null entry) and every am_anim_s_* GLOBAL + STV_HIDDEN.
+(def- elf-syms ((bs str) (so i64) (es i64) (n i64) (stro i64) (strl i64) (i i64) (seen (list str))) -> i64
+  (if (>= i n) (if (= (len seen) (len (leaf-names))) 0 -1)
+    (let* ((e (+ so (* i es))) (nm (cstr-at bs (+ stro (rd-u32 bs e)) (+ stro strl)))
+           (bind (fxshr (byte bs (+ e 4)) 4)) (vis (fxand (byte bs (+ e 5)) 3)) (shndx (rd-u16 bs (+ e 6))))
+      (cond
+        ((= shndx 0) -1)
+        ((s/starts-with nm "am_anim_s_")
+         (let ((ns (if (and (= bind 1) (= vis 2)) (mark nm seen) nil)))
+           (if (null ns) -1 (elf-syms bs so es n stro strl (+ i 1) ns))))
+        (t (elf-syms bs so es n stro strl (+ i 1) seen))))))
+
+;; Scan ELF64 section headers from index `i` for SHT_SYMTAB and audit the first one found (-1 if none).
+(def- elf-shdrs ((bs str) (sho i64) (she i64) (shn i64) (i i64)) -> i64
+  (if (or (>= i shn) (< sho 0) (> (+ sho (* (+ i 1) she)) (len bs))) -1
+    (let ((h (+ sho (* i she))))
+      (if (not= (rd-u32 bs (+ h 4)) 2) (elf-shdrs bs sho she shn (+ i 1))
+        (let* ((so (rd-u64 bs (+ h 24))) (sz (rd-u64 bs (+ h 32))) (es (rd-u64 bs (+ h 56)))
+               (sh2 (+ sho (* (rd-u32 bs (+ h 40)) she))))
+          (if (and (>= so 0) (>= es 24) (<= (+ so sz) (len bs)) (<= (+ sh2 64) (len bs)))
+            (elf-syms bs so es (/ sz es) (rd-u64 bs (+ sh2 24)) (rd-u64 bs (+ sh2 32)) 1 nil)
+            -1))))))
+
+;; Locate SHT_SYMTAB in an ELF64 relocatable with machine `mach` and audit it.
+(def- audit-elf ((bs str) (mach i64)) -> i64
+  (if (not (and (>= (len bs) 64) (= (rd-u32 bs 0) 1179403647) (= (byte bs 4) 2) (= (rd-u16 bs 16) 1)
+                (= (rd-u16 bs 18) mach)))
+    -1
+    (elf-shdrs bs (rd-u64 bs 40) (rd-u16 bs 58) (rd-u16 bs 60) 0)))
+
+;; Walk Mach-O64 nlist_64 entries: 0 N_UNDF and every _am_anim_s_* N_PEXT|N_EXT|N_SECT.
+(def- macho-syms ((bs str) (so i64) (n i64) (stro i64) (strl i64) (i i64) (seen (list str))) -> i64
+  (if (>= i n) (if (= (len seen) (len (leaf-names))) 0 -1)
+    (let* ((e (+ so (* i 16))) (ty (byte bs (+ e 4))) (nm (cstr-at bs (+ stro (rd-u32 bs e)) (+ stro strl))))
+      (cond
+        ((not= (fxand ty 224) 0) (macho-syms bs so n stro strl (+ i 1) seen))
+        ((= (fxand ty 14) 0) -1)
+        ((s/starts-with nm "_am_anim_s_")
+         (let ((ns (if (= ty 31) (mark (sub nm 1 (len nm)) seen) nil)))
+           (if (null ns) -1 (macho-syms bs so n stro strl (+ i 1) ns))))
+        (t (macho-syms bs so n stro strl (+ i 1) seen))))))
+
+;; Walk Mach-O load commands from `p` (`k` left) to LC_SYMTAB and audit its symbols (-1 if absent).
+(def- macho-cmds ((bs str) (p i64) (k i64)) -> i64
+  (cond
+    ((or (<= k 0) (> (+ p 24) (len bs))) -1)
+    ((= (rd-u32 bs p) 2)
+     (macho-syms bs (rd-u32 bs (+ p 8)) (rd-u32 bs (+ p 12)) (rd-u32 bs (+ p 16)) (rd-u32 bs (+ p 20)) 0 nil))
+    (t (macho-cmds bs (+ p (let ((c (rd-u32 bs (+ p 4)))) (if (< c 8) 8 c))) (- k 1)))))
+
+;; Find LC_SYMTAB in an arm64 MH_OBJECT and audit its symbols.
+(def- audit-macho ((bs str)) -> i64
+  (if (not (and (>= (len bs) 32) (= (rd-u32 bs 0) 4277009103) (= (rd-u32 bs 4) 16777228) (= (rd-u32 bs 12) 1)))
+    -1
+    (macho-cmds bs 32 (rd-u32 bs 16))))
+
+;; Decode an unsigned LEB128 at `p`; returns (value next-pos).
+(def- uleb ((bs str) (p i64) (sft i64) (acc i64)) -> (tuple i64 i64)
+  (let ((b (byte bs p)))
+    (if (< b 128)
+      (vec (fxor acc (fxshl b sft)) (+ p 1))
+      (uleb bs (+ p 1) (+ sft 7) (fxor acc (fxshl (fxand b 127) sft))))))
+
+;; Walk WASM_SYMBOL_TABLE entries: every function symbol defined; am_anim_s_* global-binding + hidden.
+(def- wasm-syms ((bs str) (p i64) (n i64) (seen (list str))) -> i64
+  (if (= n 0) (if (= (len seen) (len (leaf-names))) 0 -1)
+    (let* ((kind (byte bs p)) (fl (uleb bs (+ p 1) 0 0)) (flags (at fl 0)) (q (at fl 1)))
+      (cond
+        ((not= (fxand flags 16) 0) -1)
+        ((= kind 1)
+         (let* ((l (uleb bs q 0 0)) (q2 (+ (at l 1) (at l 0))) (a (uleb bs q2 0 0)) (b (uleb bs (at a 1) 0 0))
+                (c (uleb bs (at b 1) 0 0)))
+           (wasm-syms bs (at c 1) (- n 1) seen)))
+        ((= kind 3) (wasm-syms bs (at (uleb bs q 0 0) 1) (- n 1) seen))
+        (t
+         (let* ((ix (uleb bs q 0 0)) (l (uleb bs (at ix 1) 0 0)) (nm (sub bs (at l 1) (+ (at l 1) (at l 0))))
+                (nx (+ (at l 1) (at l 0))))
+           (if (s/starts-with nm "am_anim_s_")
+             (let ((ns (if (and (= kind 0) (= (fxand flags 6) 4)) (mark nm seen) nil)))
+               (if (null ns) -1 (wasm-syms bs nx (- n 1) ns)))
+             (wasm-syms bs nx (- n 1) seen))))))))
+
+;; True iff every Wasm import entry from `q` (`k` left) is a memory import (kind 2, limits skipped).
+(def- wasm-imports-mem ((bs str) (q i64) (k i64)) -> bool
+  (if (= k 0) t
+    (let* ((m (uleb bs q 0 0)) (q1 (+ (at m 1) (at m 0))) (f (uleb bs q1 0 0)) (q2 (+ (at f 1) (at f 0))))
+      (if (not= (byte bs q2) 2) nil
+        (let* ((fl (uleb bs (+ q2 1) 0 0)) (mn (uleb bs (at fl 1) 0 0))
+               (nx (if (= (fxand (at fl 0) 1) 1) (at (uleb bs (at mn 1) 0 0) 1) (at mn 1))))
+          (wasm-imports-mem bs nx (- k 1)))))))
+
+;; Walk `linking` subsections in [r, end) and audit WASM_SYMBOL_TABLE (-1 if absent).
+(def- wasm-subsecs ((bs str) (r i64) (end i64)) -> i64
+  (if (>= r end) -1
+    (let* ((ty (byte bs r)) (pl (uleb bs (+ r 1) 0 0)))
+      (if (= ty 8)
+        (let ((c (uleb bs (at pl 1) 0 0))) (wasm-syms bs (at c 1) (at c 0) nil))
+        (wasm-subsecs bs (+ (at pl 1) (at pl 0)) end)))))
+
+;; Walk Wasm sections from `p`: memory-only imports (`ok`) and the linking symtab verdict `rc`.
+(def- wasm-secs ((bs str) (p i64) (ok bool) (rc i64)) -> i64
+  (if (>= p (len bs)) (if ok rc -1)
+    (let* ((id (byte bs p)) (sz (uleb bs (+ p 1) 0 0)) (b (at sz 1)) (end (+ b (at sz 0))))
+      (cond
+        ((= id 2) (let ((cn (uleb bs b 0 0))) (wasm-secs bs end (and ok (wasm-imports-mem bs (at cn 1) (at cn 0))) rc)))
+        ((= id 0)
+         (let* ((nl (uleb bs b 0 0)) (q (+ (at nl 1) (at nl 0))))
+           (if (equal (sub bs (at nl 1) q) "linking")
+             (wasm-secs bs end ok (wasm-subsecs bs (at (uleb bs q 0 0) 1) end))
+             (wasm-secs bs end ok rc))))
+        (t (wasm-secs bs end ok rc))))))
+
+;; Audit a Wasm32 relocatable: only memory imports, linking v2 symtab with exactly the hidden leaf set.
+(def- audit-wasm ((bs str)) -> i64
+  (if (not (and (>= (len bs) 8) (= (rd-u32 bs 0) 1836278016) (= (rd-u32 bs 4) 1))) -1
+    (wasm-secs bs 8 t -1)))
+
+;; Compile and audit one target spec `(tgt extra fmt mach)`; fmt 0 = ELF64, 1 = Mach-O64, 2 = Wasm32.
+(def- run-target ((alien str) (src str) (wd str) (sp (tuple str (list str) i64 i64))) -> i64 (!io !exec !fs-ro)
+  (let* ((tgt (at sp 0)) (fmt (at sp 2))
+         (obj (sh/path-join wd (cat "am_anim_leaf_s_" tgt ".o")))
+         (hdr (sh/path-join wd (cat "am_anim_leaf_s_" tgt ".h")))
+         (vir (if (= fmt 2) nil (list "--verify-ir")))
+         (r (sh/exec-cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2")
+                                 (append (at sp 1)
+                                         (append vir (list "--emit-header" hdr "--file" src "--out-obj" obj))))
+                         "")))
+    (if (not= (at r 0) 0)
+      (progn (print-err (cat "[FAIL] alien-s compile " tgt ":\n" (at r 2))) -1)
+      (let* ((bs (read-file obj))
+             (a (cond ((= fmt 0) (audit-elf bs (at sp 3))) ((= fmt 1) (audit-macho bs)) (t (audit-wasm bs)))))
+        (if (= a 0) 0 (progn (print-err (cat "[FAIL] binary audit (0 UND + 6 hidden leaves) failed for " tgt)) -1))))))
+
+;; Fold trimmed lines `ls` into prototypes: `cur` accumulates a declaration until its terminating `;`.
+(def- protos-loop ((ls (list str)) (cur str) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (let* ((l (s/trim (car ls)))
+           (c2 (cond ((not (equal cur "")) (cat cur " " l)) ((s/starts-with l "int64_t am_anim_s_") l) (t ""))))
+      (if (and (not (equal c2 "")) (s/ends-with c2 ";"))
+        (protos-loop (cdr ls) "" (cons c2 acc))
+        (protos-loop (cdr ls) c2 acc)))))
+
+;; Normalized `int64_t am_anim_s_*(...);` prototype lines from C text (continuations joined, spaces collapsed).
+(def- protos ((txt str)) -> (list str)
+  (protos-loop (s/split-lines txt) "" nil))
+
+;; Prototypes `am_anim.c` declares between its hidden-visibility pragmas.
+(def- c-protos ((root str)) -> (list str) (!fs-ro)
+  (let* ((c (read-file (sh/path-join root "ext/touch/core/am_anim.c")))
+         (a (string-find c "#pragma GCC visibility push(hidden)" 0))
+         (b (string-find c "#pragma GCC visibility pop" 0)))
+    (if (or (< a 0) (< b a)) nil (protos (sub c a b)))))
+
+;; First target in `specs` whose emitted header prototypes differ from `want` (nil when all match).
+(def- header-drift ((wd str) (specs (list (tuple str (list str) i64 i64))) (want (list str)))
+  -> (? (tuple str (list str) i64 i64)) (!fs-ro)
+  (cond
+    ((null specs) nil)
+    ((equal (protos (read-file (sh/path-join wd (cat "am_anim_leaf_s_" (at (car specs) 0) ".h")))) want)
+     (header-drift wd (cdr specs) want))
+    (t (car specs))))
+
+;; Every emitted header (8 targets) must declare exactly the prototypes `am_anim.c` declares.
+(def- check-header-parity ((root str) (wd str) (specs (list (tuple str (list str) i64 i64)))) -> i64 (!io !fs-ro)
+  (let* ((want (c-protos root))
+         (bad (header-drift wd specs want)))
+    (cond
+      ((not (null bad)) (progn (print-err (cat "[FAIL] --emit-header drift on " (at bad 0))) -1))
+      ((not= (len want) (len (leaf-names))) (progn (print-err "[FAIL] am_anim.c leaf prototype count drift") -1))
+      (t (progn (print "[OK] test_anim_leaf_s (--emit-header == am_anim.c prototypes on 8 targets, 6 leaves)")
+                0)))))
+
+;; C11 TU pinning every emitted struct-layout macro to the real C offsets (compiled per ABI).
+(def- abi-pin-c ((hdr str)) -> str
+  (cat
+    "#include <stddef.h>\n#include \"am_anim.h\"\n#include \"" hdr "\"\n"
+    "#define PIN(a, b) _Static_assert((a) == (b), #a \" == \" #b)\n"
+    "PIN(amanimengs_SIZEOF + 64 * amanimslots_SIZEOF, sizeof(AmAnimEngine));\n"
+    "PIN(amanimengs_OFF_active_mask, offsetof(AmAnimEngine, active_mask));\n"
+    "PIN(amanimengs_OFF_total_ticks, offsetof(AmAnimEngine, total_ticks));\n"
+    "PIN(sizeof(((AmAnimEngine *)0)->total_ticks), 8);\n"
+    "PIN(amanimengs_OFF_next_gen, offsetof(AmAnimEngine, next_gen));\n"
+    "PIN(amanimengs_OFF_active_count, offsetof(AmAnimEngine, active_count));\n"
+    "PIN(amanimengs_SIZEOF, offsetof(AmAnimEngine, slots));\n"
+    "PIN(amanimslots_SIZEOF, sizeof(AmAnimSlot));\n"
+    "PIN(amanimslots_OFF_pos, offsetof(AmAnimSlot, pos));\n"
+    "PIN(amanimslots_OFF_vel, offsetof(AmAnimSlot, vel));\n"
+    "PIN(amanimslots_OFF_target, offsetof(AmAnimSlot, target));\n"
+    "PIN(amanimslots_OFF_node_id, offsetof(AmAnimSlot, node_id));\n"
+    "PIN(amanimslots_OFF_generation, offsetof(AmAnimSlot, generation));\n"
+    "PIN(amanimslots_OFF_kind, offsetof(AmAnimSlot, kind));\n"
+    "PIN(amanimslots_OFF_prop_kind, offsetof(AmAnimSlot, prop_kind));\n"
+    "PIN(amanimslots_OFF_value_format, offsetof(AmAnimSlot, value_format));\n"
+    "PIN(amanimslots_OFF_flags, offsetof(AmAnimSlot, flags));\n"
+    "PIN(amanimslots_OFF_pad, offsetof(AmAnimSlot, pad));\n"
+    "PIN(amanimslots_OFF_u0, offsetof(AmAnimSlot, u));\n"
+    "PIN(amanimslots_OFF_u8 + 8, sizeof(AmAnimSlot));\n"
+    "PIN(amanimouts_SIZEOF, sizeof(AmAnimOut));\n"
+    "PIN(amanimouts_OFF_node_id, offsetof(AmAnimOut, node_id));\n"
+    "PIN(amanimouts_OFF_prop_kind, offsetof(AmAnimOut, prop_kind));\n"
+    "PIN(amanimouts_OFF_value_format, offsetof(AmAnimOut, value_format));\n"
+    "PIN(amanimouts_OFF_settled, offsetof(AmAnimOut, settled));\n"
+    "PIN(amanimouts_OFF_slot_index, offsetof(AmAnimOut, slot_index));\n"
+    "PIN(amanimouts_OFF_value, offsetof(AmAnimOut, value));\n"
+    "PIN(24, sizeof(AmHeroRect));\n"))
+
+;; First command in `cmds` that exits non-zero, as (argv stderr); nil when all succeed.
+(def- first-failing ((cmds (list (list str)))) -> (? (tuple (list str) str)) !exec
+  (if (null cmds) nil
+    (let ((r (sh/exec-cmd (car cmds) "")))
+      (if (= (at r 0) 0) (first-failing (cdr cmds)) (vec (car cmds) (at r 2))))))
+
+;; C99 + C11 -Wpedantic header compiles, then struct pins on host, wasm32 and aarch64 ABIs.
+(def- check-header-abi ((cc str) (root str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((hdr (sh/path-join wd "am_anim_leaf_s_x86-64-linux.h"))
+         (tu (sh/path-join wd "abi_pin.c"))
+         (_ (write-file tu (abi-pin-c hdr)))
+         (base (list cc "-Wall" "-Wextra" "-Werror" "-fsyntax-only"))
+         (inc (cat "-I" (sh/path-join root "ext/touch/core")))
+         (runs (list (append base (list "-std=c99" "-Wpedantic" "-x" "c" hdr))
+                     (append base (list "-std=c11" "-Wpedantic" "-x" "c" hdr))
+                     (append base (list "-std=c11" inc tu))
+                     (append base (list "-std=c11" "--target=wasm32" "-ffreestanding" inc tu))
+                     (append base (list "-std=c11" "--target=aarch64-linux-gnu" "-ffreestanding" inc tu))))
+         (bad (first-failing runs)))
+    (if (null bad)
+      (progn (print "[OK] test_anim_leaf_s (C99/C11 -Wpedantic header + 27 _Static_assert pins: host/wasm32/aarch64)")
+             0)
+      (progn (print-err (cat "[FAIL] header/ABI pin compile: " (s/join-nonempty (at bad 0) " ") "\n" (at bad 1)))
+             -1))))
+
+;; Parity driver part 1: exact C11 transliteration of the replaced am_anim.c slot-pool helpers (the oracle).
+(def- drv-ref () -> str
+  (cat
+    "#define CHK(c, k) do { if (!(c)) { out_s(\"ANIM LEAF FAIL \"); out_i(k); out_s(\" line \"); out_i(__LINE__); "
+    "out_s(\"\\n\"); return (k); } } while (0)\n"
+    "#define SZ ((int64_t)sizeof(AmAnimEngine))\n"
+    "static AmAnimEngine e_ref, e_leaf;\n"
+    "static uint64_t rs = 0x9E3779B97F4A7C15ULL;\n"
+    "static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }\n"
+    "static int ref_finite_d(double x) {\n"
+    "  union { double d; uint64_t u; } v; v.d = x; return (v.u & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;\n"
+    "}\n"
+    "static uint16_t ref_next_gen(const AmAnimSlot *s) { uint16_t g = (uint16_t)(s->generation + 1U); "
+    "return g == 0U ? 1U : g; }\n"
+    "static void ref_init(AmAnimEngine *e) {\n"
+    "  volatile uint8_t *p = (volatile uint8_t *)e;\n"
+    "  for (size_t i = 0; i < sizeof(*e); ++i) p[i] = 0U;\n"
+    "  e->next_gen = 1U;\n"
+    "}\n"
+    "static int64_t ref_alloc(AmAnimEngine *e, uint32_t nid, uint8_t kind, uint8_t pk, uint8_t fmt, uint8_t fl) {\n"
+    "  uint64_t free_mask = ~e->active_mask; if (free_mask == 0ULL) return 0;\n"
+    "  uint32_t idx = (uint32_t)__builtin_ctzll(free_mask);\n"
+    "  AmAnimSlot *s = &e->slots[idx]; uint16_t gen = ref_next_gen(s);\n"
+    "  e->active_mask |= 1ULL << idx; e->active_count += 1U; s->generation = gen; s->node_id = nid; s->kind = kind;\n"
+    "  s->prop_kind = pk; s->value_format = fmt; s->flags = fl; return ((int64_t)gen << 16) | (int64_t)idx;\n"
+    "}\n"
+    "static void ref_release(AmAnimEngine *e, uint32_t idx) {\n"
+    "  uint64_t bit = 1ULL << idx;\n"
+    "  if ((e->active_mask & bit) != 0ULL) {\n"
+    "    e->active_mask &= ~bit; if (e->active_count > 0U) e->active_count -= 1U;\n  }\n"
+    "  e->slots[idx].kind = 0U; e->slots[idx].generation = ref_next_gen(&e->slots[idx]);\n"
+    "}\n"
+    "static int64_t ref_slot_idx(const AmAnimEngine *e, int64_t slot, int64_t gen, int64_t want) {\n"
+    "  if (slot < 0 || slot >= 64 || gen <= 0 || (e->active_mask & (1ULL << slot)) == 0ULL) return -1;\n"
+    "  const AmAnimSlot *s = &e->slots[slot];\n"
+    "  if ((int64_t)s->generation != gen || s->kind == 0U) return -1;\n"
+    "  return (want != 0 && (int64_t)s->kind != want) ? -1 : slot;\n"
+    "}\n"
+    "static int64_t ref_emit(AmAnimEngine *e, AmAnimOut *out, uint32_t cap, int64_t w, uint32_t idx, int st,\n"
+    "                        int32_t v) {\n"
+    "  int emitted = (out == NULL); const AmAnimSlot *s = &e->slots[idx];\n"
+    "  if (out != NULL && w < (int64_t)cap) {\n"
+    "    out[w].node_id = s->node_id; out[w].prop_kind = s->prop_kind; out[w].value_format = s->value_format;\n"
+    "    out[w].settled = st ? 1U : 0U; out[w].slot_index = (uint8_t)idx; out[w].value = v; w += 1; emitted = 1;\n"
+    "  }\n"
+    "  if (st && emitted) ref_release(e, idx);\n"
+    "  return w;\n"
+    "}\n"
+    "static int64_t ref_rect_finite(const AmHeroRect *r) {\n"
+    "  return (ref_finite_d((double)r->x) && ref_finite_d((double)r->y) && ref_finite_d((double)r->w) &&\n"
+    "          ref_finite_d((double)r->h) && ref_finite_d((double)r->radius) &&\n"
+    "          ref_finite_d((double)r->opacity)) ? 1 : 0;\n"
+    "}\n"))
+
+;; Parity driver part 2: randomized op-by-op differential (return values + full engine/out bytes after every op).
+(def- drv-parity () -> str
+  (cat
+    "static int parity(long iters) {\n"
+    "  AmAnimOut o_ref[5], o_leaf[5];\n"
+    "  ref_init(&e_ref); CHK(am_anim_s_init((uint8_t *)&e_leaf, SZ) == 0, 1);\n"
+    "  CHK(memcmp(&e_ref, &e_leaf, sizeof(e_ref)) == 0, 2);\n"
+    "  for (long it = 0; it < iters; ++it) {\n"
+    "    uint64_t r = rnd(); int op = (int)(r % 6U);\n"
+    "    if (op <= 1) {\n"
+    "      uint32_t nid = (uint32_t)rnd(); uint8_t k = (uint8_t)(1U + (r >> 8) % 3U), pk = (uint8_t)(r >> 16);\n"
+    "      uint8_t fmt = (uint8_t)((r >> 24) & 1U), fl = (uint8_t)(r >> 32);\n"
+    "      int64_t ra = ref_alloc(&e_ref, nid, k, pk, fmt, fl);\n"
+    "      CHK(ra == am_anim_s_alloc((uint8_t *)&e_leaf, SZ, nid, k, pk, fmt, fl), 10);\n"
+    "    } else if (op == 2) {\n"
+    "      uint32_t idx = (uint32_t)((r >> 8) % 64U); ref_release(&e_ref, idx);\n"
+    "      CHK(am_anim_s_release((uint8_t *)&e_leaf, SZ, idx) == 0, 11);\n"
+    "    } else if (op == 3) {\n"
+    "      int64_t slot = (int64_t)((r >> 8) % 70U) - 3, gen = 1, want = (int64_t)((r >> 48) % 5U);\n"
+    "      uint32_t gsel = (uint32_t)((r >> 16) % 4U); int in = slot >= 0 && slot < 64;\n"
+    "      if (gsel == 0U && in) gen = e_ref.slots[slot].generation;\n"
+    "      else if (gsel == 1U) gen = (int64_t)((r >> 24) & 0x1FFFFU) - 2;\n"
+    "      else if (gsel == 2U) gen = 0;\n"
+    "      else if (in) gen = (int64_t)e_ref.slots[slot].generation + 65536;\n"
+    "      int64_t ri = ref_slot_idx(&e_ref, slot, gen, want);\n"
+    "      CHK(ri == am_anim_s_slot_idx((const uint8_t *)&e_leaf, SZ, slot, gen, want), 12);\n"
+    "    } else if (op == 4) {\n"
+    "      uint32_t cap = (uint32_t)((r >> 8) % 6U); int nul = cap == 5U; if (nul) cap = 0U;\n"
+    "      int64_t w = (int64_t)((r >> 16) % (cap + 2U)); uint32_t idx = (uint32_t)((r >> 24) % 64U);\n"
+    "      int st = (int)((r >> 32) & 1U); int32_t v = (int32_t)(uint32_t)rnd();\n"
+    "      memset(o_ref, 0xA5, sizeof(o_ref)); memset(o_leaf, 0xA5, sizeof(o_leaf));\n"
+    "      int64_t a = ref_emit(&e_ref, nul ? NULL : o_ref, cap, w, idx, st, v);\n"
+    "      int64_t b = am_anim_s_emit((uint8_t *)&e_leaf, SZ, nul ? NULL : (uint8_t *)o_leaf,\n"
+    "                                 nul ? 0 : (int64_t)cap * (int64_t)sizeof(AmAnimOut), w, idx, st, v);\n"
+    "      CHK(a == b && memcmp(o_ref, o_leaf, sizeof(o_ref)) == 0, 13);\n"
+    "    } else {\n"
+    "      uint32_t wd[6]; AmHeroRect hr;\n"
+    "      for (int i = 0; i < 6; ++i) { wd[i] = (uint32_t)rnd(); if ((rnd() & 3U) != 0U) wd[i] &= 0xBFFFFFFFU; }\n"
+    "      memcpy(&hr, wd, sizeof(hr));\n"
+    "      CHK(ref_rect_finite(&hr) == am_anim_s_rect_finite((const uint8_t *)wd, 24), 14);\n"
+    "    }\n"
+    "    CHK(memcmp(&e_ref, &e_leaf, sizeof(e_ref)) == 0, 15);\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Parity driver part 3: fail-closed NULL/short/negative/out-of-range/NaN/Inf edges, pool exhaustion, gen wrap.
+(def- drv-edges () -> str
+  (cat
+    "static int edges(void) {\n"
+    "  AmAnimEngine *e = &e_leaf; uint8_t *b = (uint8_t *)e; AmAnimOut o[2]; uint32_t nan6[6] = {0}, inf6[6] = {0};\n"
+    "  CHK(am_anim_s_init(NULL, SZ) == -1 && am_anim_s_init(b, SZ - 1) == -1 && am_anim_s_init(b, -1) == -1, 30);\n"
+    "  CHK(am_anim_s_init(b, SZ) == 0 && e->next_gen == 1U && e->active_mask == 0ULL && e->active_count == 0U, 31);\n"
+    "  CHK(am_anim_s_alloc(NULL, SZ, 1, 1, 0, 0, 0) == 0 && am_anim_s_alloc(b, SZ - 1, 1, 1, 0, 0, 0) == 0, 32);\n"
+    "  CHK(am_anim_s_slot_idx(NULL, SZ, 0, 1, 0) == -1 && am_anim_s_slot_idx(b, 100, 0, 1, 0) == -1, 33);\n"
+    "  CHK(am_anim_s_release(NULL, SZ, 0) == -1 && am_anim_s_release(b, SZ, -1) == -1 &&\n"
+    "      am_anim_s_release(b, SZ, 64) == -1 && am_anim_s_release(b, SZ - 1, 0) == -1, 34);\n"
+    "  CHK(am_anim_s_emit(NULL, SZ, NULL, 0, 0, 0, 1, 0) == -1 &&\n"
+    "      am_anim_s_emit(b, SZ, NULL, 0, 0, -1, 1, 0) == -1 &&\n"
+    "      am_anim_s_emit(b, SZ, NULL, 0, 0, 64, 1, 0) == -1 && am_anim_s_emit(b, SZ, NULL, 0, -1, 0, 1, 0) == -1 &&\n"
+    "      am_anim_s_emit(b, SZ, NULL, 0, (int64_t)1 << 32, 0, 1, 0) == -1 &&\n"
+    "      am_anim_s_emit(b, 12, NULL, 0, 0, 0, 1, 0) == -1, 35);\n"
+    "  nan6[3] = 0x7FC00000U; inf6[5] = 0xFF800000U;\n"
+    "  CHK(am_anim_s_rect_finite(NULL, 24) == 0 && am_anim_s_rect_finite((const uint8_t *)nan6, 24) == 0 &&\n"
+    "      am_anim_s_rect_finite((const uint8_t *)inf6, 24) == 0, 36);\n"
+    "  nan6[3] = 0x7F7FFFFFU; CHK(am_anim_s_rect_finite((const uint8_t *)nan6, 24) == 1, 37);\n"
+    "  uint8_t *s23 = SHORT_BUF(23); CHK(s23 != NULL, 47); memset(s23, 0, 23);\n"
+    "  CHK(am_anim_s_rect_finite(s23, 0) == 0 && am_anim_s_rect_finite(s23, 4) == 0 &&\n"
+    "      am_anim_s_rect_finite(s23, 23) == 0 && am_anim_s_rect_finite(s23, -1) == 0, 48);\n"
+    "  FREE_BUF(s23);\n"
+    "  for (int i = 0; i < 64; ++i) CHK(am_anim_s_alloc(b, SZ, i, 1, 5, 0, 0) == (((int64_t)1 << 16) | i), 38);\n"
+    "  CHK(e->active_mask == ~0ULL && e->active_count == 64U && am_anim_s_alloc(b, SZ, 99, 1, 5, 0, 0) == 0, 39);\n"
+    "  CHK(am_anim_s_slot_idx(b, SZ, 5, 1, 0) == 5 && am_anim_s_slot_idx(b, SZ, 5, 1, 1) == 5 &&\n"
+    "      am_anim_s_slot_idx(b, SZ, 5, 1, 2) == -1 && am_anim_s_slot_idx(b, SZ, 5, 0, 0) == -1 &&\n"
+    "      am_anim_s_slot_idx(b, SZ, -1, 1, 0) == -1 && am_anim_s_slot_idx(b, SZ, 64, 1, 0) == -1 &&\n"
+    "      am_anim_s_slot_idx(b, SZ, 5, 65537, 0) == -1, 40);\n"
+    "  CHK(am_anim_s_release(b, SZ, 5) == 0 && am_anim_s_slot_idx(b, SZ, 5, 1, 0) == -1 &&\n"
+    "      e->slots[5].generation == 2U && e->slots[5].kind == 0U && e->active_count == 63U, 41);\n"
+    "  e->slots[5].generation = 65535U;\n"
+    "  CHK(am_anim_s_alloc(b, SZ, 0xFFFFFFFFLL, 2, 8, 1, 3) == (((int64_t)1 << 16) | 5) &&\n"
+    "      e->slots[5].generation == 1U &&\n"
+    "      e->slots[5].node_id == 0xFFFFFFFFU && e->slots[5].kind == 2U && e->slots[5].prop_kind == 8U &&\n"
+    "      e->slots[5].value_format == 1U && e->slots[5].flags == 3U, 42);\n"
+    "  e->active_count = 0U; CHK(am_anim_s_release(b, SZ, 6) == 0 && e->active_count == 0U, 43);\n"
+    "  CHK(am_anim_s_emit(b, SZ, (uint8_t *)o, 12, 1, 5, 1, -5) == 1 && am_anim_s_slot_idx(b, SZ, 5, 1, 0) == 5, 44);\n"
+    "  CHK(am_anim_s_emit(b, SZ, (uint8_t *)o, 24, 1, 5, 0, -5) == 2 && o[1].value == -5 &&\n"
+    "      o[1].node_id == 0xFFFFFFFFU &&\n"
+    "      o[1].prop_kind == 8U && o[1].value_format == 1U && o[1].settled == 0U && o[1].slot_index == 5U, 45);\n"
+    "  CHK(am_anim_s_emit(b, SZ, NULL, 0, 0, 5, 1, 0) == 0 && am_anim_s_slot_idx(b, SZ, 5, 1, 0) == -1, 46);\n"
+    "  return 0;\n"
+    "}\n"
+    "int anim_leaf_main(long iters) {\n"
+    "  int r = edges(); if (r) return r;\n"
+    "  r = parity(iters); if (r) return r;\n"
+    "  out_s(\"[PASS] anim_leaf_s parity: edges + \"); out_i(iters); out_s(\" randomized ops (ref == leaf)\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Hosted prelude (libc stdio/string) plus `main` running `iters` randomized ops.
+(def- drv-pre-host ((hdr str)) -> str
+  (cat "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"am_anim.h\"\n"
+       "#include \"" hdr "\"\n#define SHORT_BUF(n) ((uint8_t *)malloc(n))\n#define FREE_BUF(p) free(p)\n"
+       "static void out_s(const char *s) { fputs(s, stdout); }\n"
+       "static void out_i(long long v) { printf(\"%lld\", v); }\n"))
+
+;; Shared freestanding memset/memcpy/memcmp (no libc on AArch64 qemu or Wasm32) and a static short buffer.
+(def- drv-mem-free () -> str
+  (cat "static uint8_t short_buf_[32];\n#define SHORT_BUF(n) ((void)(n), short_buf_)\n#define FREE_BUF(p) (void)(p)\n"
+       "void *memset(void *d, int c, size_t n) {\n"
+       "  volatile uint8_t *q = (volatile uint8_t *)d; for (size_t i = 0; i < n; i++) q[i] = (uint8_t)c; return d;\n}\n"
+       "void *memcpy(void *d, const void *s, size_t n) {\n"
+       "  volatile uint8_t *q = (volatile uint8_t *)d; const uint8_t *p = (const uint8_t *)s;\n"
+       "  for (size_t i = 0; i < n; i++) q[i] = p[i];\n  return d;\n}\n"
+       "int memcmp(const void *a, const void *b, size_t n) {\n"
+       "  const uint8_t *p = (const uint8_t *)a, *q = (const uint8_t *)b;\n"
+       "  for (size_t i = 0; i < n; i++) if (p[i] != q[i]) return p[i] < q[i] ? -1 : 1;\n  return 0;\n}\n"))
+
+;; Freestanding AArch64 Linux prelude: raw write/exit syscalls and `_start`.
+(def- drv-pre-a64 ((hdr str)) -> str
+  (cat "#include <stddef.h>\n#include <stdint.h>\n#include \"am_anim.h\"\n#include \"" hdr "\"\n"
+       "static long sys3(long n, long a, long b, long c) {\n"
+       "  register long x8 __asm__(\"x8\") = n; register long x0 __asm__(\"x0\") = a;\n"
+       "  register long x1 __asm__(\"x1\") = b; register long x2 __asm__(\"x2\") = c;\n"
+       "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2) : \"memory\");\n  return x0;\n}\n"
+       "static void out_s(const char *s) { long n = 0; while (s[n] != 0) n++; (void)sys3(64, 1, (long)s, n); }\n"
+       "static void out_i(long long v) {\n"
+       "  char b[24]; int p = 23; uint64_t u = (v < 0) ? (uint64_t)0 - (uint64_t)v : (uint64_t)v; b[p] = 0;\n"
+       "  do { b[--p] = (char)('0' + (int)(u % 10u)); u /= 10u; } while (u != 0u);\n"
+       "  if (v < 0) b[--p] = '-';\n  out_s(b + p);\n}\n"
+       (drv-mem-free)))
+
+;; Freestanding Wasm32 prelude: silent output; failures surface as the exported `run` return code.
+(def- drv-pre-wasm ((hdr str)) -> str
+  (cat "#include <stddef.h>\n#include <stdint.h>\n#include \"am_anim.h\"\n#include \"" hdr "\"\n"
+       "static void out_s(const char *s) { (void)s; }\nstatic void out_i(long long v) { (void)v; }\n"
+       (drv-mem-free)))
+
+;; Full parity driver source for prelude `pre` and entry `tail`.
+(def- drv-src ((pre str) (tail str)) -> str
+  (cat pre (drv-ref) (drv-parity) (drv-edges) tail))
+
+;; Build with `cmd`, run `run`, and require exit 0 plus the parity PASS banner (when `banner`).
+(def- build-run ((label str) (cmd (list str)) (run (list str)) (banner bool)) -> i64 (!io !exec)
+  (let ((rc (sh/exec-cmd cmd "")))
+    (if (not= (at rc 0) 0)
+      (progn (print-err (cat "[FAIL] " label " build:\n" (at rc 1) (at rc 2))) -1)
+      (let ((rr (sh/exec-cmd run "")))
+        (if (and (= (at rr 0) 0) (or (not banner) (s/contains (at rr 1) "[PASS] anim_leaf_s parity")))
+          (progn (print (cat "[OK] test_anim_leaf_s " label ": " (s/trim (at rr 1)))) 0)
+          (progn (print-err (cat "[FAIL] " label " run rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2))) -1))))))
+
+;; Probe whether `cc` can build and run a trivial program with sanitizer `flags`.
+(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join wd "san_probe.c")) (bin (sh/path-join wd "san_probe"))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+    (if (= (at r 0) 0) (= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+;; Hosted parity: -O2 (200k ops), ASan+UBSan (200k ops), Valgrind Memcheck (20k ops).
+(def- hosted-parity ((root str) (wd str) (cc str) (htgt str)) -> i64 (!io !fs !exec)
+  (let* ((obj (sh/path-join wd (cat "am_anim_leaf_s_" htgt ".o")))
+         (hdr (sh/path-join wd (cat "am_anim_leaf_s_" htgt ".h")))
+         (full (sh/path-join wd "anim_drv_full.c"))
+         (lite (sh/path-join wd "anim_drv_lite.c"))
+         (_a (write-file full (drv-src (drv-pre-host hdr) "int main(void) { return anim_leaf_main(200000L); }\n")))
+         (_b (write-file lite (drv-src (drv-pre-host hdr) "int main(void) { return anim_leaf_main(20000L); }\n")))
+         (fl (list "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/touch/core"))))
+         (b-o2 (sh/path-join wd "anim_drv_o2"))
+         (r1 (build-run "parity -O2" (append (list cc "-O2") (append fl (list full obj "-o" b-o2))) (list b-o2) t))
+         (san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+         (b-san (sh/path-join wd "anim_drv_asan"))
+         (r2 (cond
+               ((< r1 0) -1)
+               ((not (probe-san cc wd san)) (progn (print "[SKIP] test_anim_leaf_s ASan+UBSan: no runtime") 1))
+               (t (build-run "parity ASan+UBSan"
+                             (append (list cc "-O1") (append san (append fl (list full obj "-o" b-san))))
+                             (list b-san) t))))
+         (vg (find-tool "valgrind"))
+         (b-vg (sh/path-join wd "anim_drv_vg"))
+         (r3 (cond
+               ((< r2 0) -1)
+               ((null vg) (progn (print "[SKIP] test_anim_leaf_s Valgrind: valgrind not found") 1))
+               (t (build-run "parity Valgrind Memcheck"
+                             (append (list cc "-O1" "-g") (append fl (list lite obj "-o" b-vg)))
+                             (list vg "-q" "--error-exitcode=99" "--leak-check=full" b-vg) t)))))
+    (if (or (< r1 0) (< r2 0) (< r3 0)) -1 (+ r2 r3))))
+
+;; Freestanding AArch64 parity (clang + ld.lld, no libc) against the aarch64-linux leaf under qemu-aarch64.
+(def- a64-parity ((root str) (wd str)) -> i64 (!io !fs !exec !fs-ro)
+  (let ((clang (find-tool "clang")) (lld (find-tool "ld.lld")) (qemu (sh/find-qemu-aarch64)))
+    (if (or (null clang) (null lld) (null qemu))
+      (progn (print "[SKIP] test_anim_leaf_s AArch64 qemu parity: clang/ld.lld/qemu-aarch64 not found") 1)
+      (let* ((drv (sh/path-join wd "anim_drv_a64.c")) (exe (sh/path-join wd "anim_drv_a64"))
+             (hdr (sh/path-join wd "am_anim_leaf_s_aarch64-linux.h"))
+             (_ (write-file drv (drv-src (drv-pre-a64 hdr)
+                                         (cat "int main(void) { return anim_leaf_main(100000L); }\n"
+                                              "__attribute__((noreturn, used)) void _start(void) {\n"
+                                              "  int rc = main(); (void)sys3(93, rc, 0, 0); for (;;) { }\n}\n")))))
+        (build-run "parity AArch64 freestanding (qemu-aarch64)"
+                   (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                         "-ffreestanding" "-fno-builtin" "-fno-stack-protector" "-nostdlib" "-static" "-fuse-ld=lld"
+                         "-Wl,-e,_start" (cat "-I" (sh/path-join root "ext/touch/core")) drv
+                         (sh/path-join wd "am_anim_leaf_s_aarch64-linux.o") "-o" exe)
+                   (list qemu exe) t)))))
+
+;; Live Node Wasm32 parity: clang wasm32 driver + the wasm32-none leaf `.o`, linked by wasm-ld, run under node.
+(def- wasm-parity ((root str) (wd str)) -> i64 (!io !fs !exec !fs-ro)
+  (let ((clang (find-tool "clang")) (wld (find-tool "wasm-ld")) (node (find-tool "node")))
+    (if (or (null clang) (null wld) (null node))
+      (progn (print "[SKIP] test_anim_leaf_s Wasm32 node parity: clang/wasm-ld/node not found") 1)
+      (let* ((drv (sh/path-join wd "anim_drv_wasm.c")) (dobj (sh/path-join wd "anim_drv_wasm.o"))
+             (wasm (sh/path-join wd "anim_drv.wasm"))
+             (hdr (sh/path-join wd "am_anim_leaf_s_wasm32-none.h"))
+             (_ (write-file drv (drv-src (drv-pre-wasm hdr)
+                                         (cat "__attribute__((export_name(\"run\")))\n"
+                                              "int run(void) { return anim_leaf_main(100000L); }\n"))))
+             (cc (sh/exec-cmd (list clang "--target=wasm32" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                    "-ffreestanding" "-fno-builtin" (cat "-I" (sh/path-join root "ext/touch/core"))
+                                    "-c" drv "-o" dobj)
+                              ""))
+             (js (cat "const fs = require('fs');\n"
+                      "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));\n"
+                      "const r = new WebAssembly.Instance(mod, {}).exports.run();\n"
+                      "if (r !== 0) {\n"
+                      "  console.log('ANIM LEAF FAIL ' + r);\n"
+                      "  process.exit(1);\n"
+                      "}\n"
+                      "console.log('[PASS] anim_leaf_s parity: Wasm32 edges + '"
+                      " + '100000 randomized ops (ref == leaf)');\n")))
+        (if (not= (at cc 0) 0)
+          (progn (print-err (cat "[FAIL] Wasm32 parity driver compile:\n" (at cc 2))) -1)
+          (build-run "parity Wasm32 (wasm-ld + node)"
+                     (list wld "--no-entry" "--gc-sections" "-o" wasm dobj
+                           (sh/path-join wd "am_anim_leaf_s_wasm32-none.o"))
+                     (list node "-e" js wasm) t))))))
+
+;; Native reference for the alien_touch_vm.wasm anim-export trace (same wrapper semantics as am_wasm_exports.c).
+(def- vm-native-c () -> str
+  (cat
+    "#include <stdio.h>\n#include \"am_anim.h\"\n"
+    "static AmAnimEngine eng; static AmAnimOut outs[AM_ANIM_MAX_SLOTS];\n"
+    "static uint32_t pk_(AmAnimHandle h) {\n"
+    "  return am_anim_handle_valid(h) ? (((uint32_t)h.generation << 16U) | h.slot) : 0U;\n}\n"
+    "static AmAnimHandle up(uint32_t p) {\n"
+    "  return p ? (AmAnimHandle){(uint16_t)(p & 0xFFFFU), (uint16_t)(p >> 16U)} : AM_ANIM_INVALID_HANDLE;\n}\n"
+    "static uint32_t st(uint32_t n, uint32_t p, uint32_t f, double x, double v, double t, double k, double d) {\n"
+    "  if (eng.next_gen == 0U) am_anim_init(&eng);\n"
+    "  if (p > 255U || (f != 0U && f != 1U)) return 0U;\n"
+    "  AmSpringConfig c = {k, d, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};\n"
+    "  return pk_(am_anim_spring_start(&eng, n, (uint8_t)p, (uint8_t)f, x, v, t, c));\n}\n"
+    "int main(void) {\n"
+    "  printf(\"n0 %u\\n\", am_anim_active_count(&eng));\n"
+    "  uint32_t h1 = st(7, 24, 0, 0.0, 0.0, 100.0, 400.0, 36.0), h2 = st(8, 8, 1, 1.0, 0.0, 0.0, 300.0, 16.0);\n"
+    "  uint32_t bad = st(9, 256, 0, 0.0, 0.0, 0.0, 1.0, 1.0);\n"
+    "  printf(\"h %u %u %u n %u\\n\", h1, h2, bad, am_anim_active_count(&eng));\n"
+    "  int r1 = am_anim_spring_retarget(&eng, up(h1), 50.0);\n"
+    "  int r2 = am_anim_spring_retarget(&eng, up(h2 + 0x10000U), 5.0);\n"
+    "  int c1 = am_anim_cancel(&eng, up(h2)), c2 = am_anim_cancel(&eng, up(h2));\n"
+    "  printf(\"rc %d %d %d %d n %u\\n\", r1, r2, c1, c2, am_anim_active_count(&eng));\n"
+    "  for (int t = 0; t < 600 && am_anim_active_count(&eng) > 0U; ++t) {\n"
+    "    uint32_t n = am_anim_tick(&eng, 8333U, outs, AM_ANIM_MAX_SLOTS);\n"
+    "    for (uint32_t i = 0; i < n; ++i)\n"
+    "      printf(\"t %d %u %u %u %u %u %d\\n\", t, outs[i].node_id, outs[i].prop_kind, outs[i].value_format,\n"
+    "             outs[i].settled, outs[i].slot_index, outs[i].value);\n"
+    "  }\n"
+    "  uint32_t ok = 0U, last = 1U;\n"
+    "  for (uint32_t i = 0; i < 65U; ++i) {\n"
+    "    last = st(100U + i, 30, i & 1U, (double)i, -(double)i * 10.0, 0.0, 600.0, 48.0); ok += last != 0U ? 1U : 0U;\n"
+    "  }\n"
+    "  uint32_t n = am_anim_tick(&eng, 16666U, outs, AM_ANIM_MAX_SLOTS); long long sum = 0;\n"
+    "  for (uint32_t i = 0; i < n; ++i) sum += (long long)outs[i].value * (long long)(i + 1U);\n"
+    "  printf(\"fill %u %u n %u tick %u sum %lld\\n\", ok, last, am_anim_active_count(&eng), n, sum);\n"
+    "  return 0;\n}\n"))
+
+;; Node driver for the same trace against the real exports of alien_touch_vm.wasm (0 imports).
+(def- vm-node-js () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));\n"
+    "const x = new WebAssembly.Instance(mod, {}).exports;\n"
+    "const L = [];\n"
+    "const st = (n, p, f, a, v, t, k, d) => x.am_wasm_anim_start_spring(n, p, f, a, v, t, k, d) >>> 0;\n"
+    "const cnt = () => x.am_wasm_anim_active_count() >>> 0;\n"
+    "// Decode n 12-byte AmAnimOut records from the exported tick output buffer.\n"
+    "const rec = (n) => {\n"
+    "  const dv = new DataView(x.memory.buffer);\n"
+    "  const b = x.am_wasm_anim_out_ptr() >>> 0;\n"
+    "  const r = [];\n"
+    "  for (let i = 0; i < n; i++) {\n"
+    "    const o = b + 12 * i;\n"
+    "    r.push([dv.getUint32(o, true), dv.getUint8(o + 4), dv.getUint8(o + 5), dv.getUint8(o + 6),\n"
+    "            dv.getUint8(o + 7), dv.getInt32(o + 8, true)]);\n"
+    "  }\n"
+    "  return r;\n"
+    "};\n"
+    "L.push('n0 ' + cnt());\n"
+    "const h1 = st(7, 24, 0, 0, 0, 100, 400, 36);\n"
+    "const h2 = st(8, 8, 1, 1, 0, 0, 300, 16);\n"
+    "const bad = st(9, 256, 0, 0, 0, 0, 1, 1);\n"
+    "L.push('h ' + h1 + ' ' + h2 + ' ' + bad + ' n ' + cnt());\n"
+    "const r1 = x.am_wasm_anim_retarget_spring(h1, 50);\n"
+    "const r2 = x.am_wasm_anim_retarget_spring((h2 + 0x10000) >>> 0, 5);\n"
+    "const c1 = x.am_wasm_anim_cancel(h2);\n"
+    "const c2 = x.am_wasm_anim_cancel(h2);\n"
+    "L.push('rc ' + r1 + ' ' + r2 + ' ' + c1 + ' ' + c2 + ' n ' + cnt());\n"
+    "for (let t = 0; t < 600 && cnt() > 0; t++) {\n"
+    "  const n = x.am_wasm_anim_tick(8333) >>> 0;\n"
+    "  for (const q of rec(n)) L.push('t ' + t + ' ' + q.join(' '));\n"
+    "}\n"
+    "let ok = 0;\n"
+    "let last = 1;\n"
+    "for (let i = 0; i < 65; i++) {\n"
+    "  last = st(100 + i, 30, i & 1, i, -i * 10, 0, 600, 48);\n"
+    "  ok += last !== 0 ? 1 : 0;\n"
+    "}\n"
+    "const n = x.am_wasm_anim_tick(16666) >>> 0;\n"
+    "let sum = 0;\n"
+    "rec(n).forEach((q, i) => { sum += q[5] * (i + 1); });\n"
+    "L.push('fill ' + ok + ' ' + last + ' n ' + cnt() + ' tick ' + n + ' sum ' + sum);\n"
+    "console.log(L.join('\\n'));\n"))
+
+;; Truncation FP-hygiene driver: a settled DBL_MAX Q8 spring ticked with out_cap == 0 must not quantize (glibc
+;; traps FE_OVERFLOW as SIGFPE), keep the slot alive, then quantize, clamp, and retire once a record fits.
+(def- fe-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n#include <fenv.h>\n#include <float.h>\n#include <stdio.h>\n#include \"am_anim.h\"\n"
+    "int main(void) {\n"
+    "  static AmAnimEngine e;\n"
+    "  AmAnimOut o[1] = {{0, 0, 0, 0, 0, 0}};\n"
+    "  AmSpringConfig c = {400.0, 36.0, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};\n"
+    "  am_anim_init(&e);\n"
+    "  AmAnimHandle h = am_anim_spring_start(&e, 1U, 0U, (uint8_t)AM_ANIM_FMT_Q8, DBL_MAX, 0.0, DBL_MAX, c);\n"
+    "  feclearexcept(FE_ALL_EXCEPT);\n"
+    "#ifdef __GLIBC__\n  feenableexcept(FE_OVERFLOW);\n#endif\n"
+    "  uint32_t n0 = am_anim_tick(&e, 8333U, o, 0U);\n"
+    "#ifdef __GLIBC__\n  fedisableexcept(FE_OVERFLOW);\n#endif\n"
+    "  int ov0 = fetestexcept(FE_OVERFLOW) != 0, live = am_anim_is_active(&e, h);\n"
+    "  uint32_t n1 = am_anim_tick(&e, 8333U, o, 1U);\n"
+    "  int ov1 = fetestexcept(FE_OVERFLOW) != 0;\n"
+    "  printf(\"fe %d %u %d %d %u %d %d %d %u\\n\", am_anim_handle_valid(h), n0, ov0, live, n1, ov1, o[0].value,\n"
+    "         o[0].settled, am_anim_active_count(&e));\n"
+    "  return 0;\n}\n"))
+
+;; Run the truncation FP-hygiene driver against am_anim.c + the host leaf at -O2 (0 FE_OVERFLOW on out_cap == 0).
+(def- fe-trunc-gate ((root str) (wd str) (cc str) (htgt str)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join wd "fe_trunc.c")) (bin (sh/path-join wd "fe_trunc"))
+         (_ (write-file src (fe-c)))
+         (b (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               (cat "-I" (sh/path-join root "ext/touch/core")) src
+                               (sh/path-join root "ext/touch/core/am_anim.c")
+                               (sh/path-join wd (cat "am_anim_leaf_s_" htgt ".o")) "-lm" "-o" bin) ""))
+         (r (if (= (at b 0) 0) (sh/exec-cmd (list bin) "") b))
+         (want "fe 1 0 0 1 1 1 2147483520 1 0"))
+    (if (and (= (at r 0) 0) (equal (s/trim (at r 1)) want))
+      (progn (print (cat "[OK] test_anim_leaf_s (out_cap == 0 DBL_MAX tick: 0 FE_OVERFLOW, slot kept; " want ")")) 0)
+      (progn (print-err (cat "[FAIL] truncated-tick FE_OVERFLOW gate rc=" (str (at r 0)) " want '" want "':\n"
+                             (at r 1) (at r 2)))
+             -1))))
+
+;; Gzip -9 size of `path` (or -1 when gzip is unavailable).
+(def- gz9 ((path str)) -> i64 (!exec)
+  (let ((r (sh/exec-cmd (list "gzip" "-9nc" path) ""))) (if (= (at r 0) 0) (len (at r 1)) -1)))
+
+;; Build the release alien_touch_vm.wasm (with the wasm32-none anim leaf) and diff its live anim trace vs native.
+(def- vm-trace ((root str) (wd str) (cc str)) -> i64 (!io !fs !exec !fs-ro)
+  (let ((node (find-tool "node")))
+    (if (null node)
+      (progn (print "[SKIP] test_anim_leaf_s alien_touch_vm.wasm live trace: node not found") 1)
+      (let* ((out (sh/path-join wd "vm"))
+             (rb (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--no-cache"
+                                    "--lib-dir" (sh/path-join root "lib")
+                                    (sh/path-join root "ext/touch/web/build_wasm.aln") "--release" "--out-dir" out) ""))
+             (vm (sh/path-join out "alien_touch_vm.wasm")))
+        (cond
+          ((s/contains (at rb 2) "[SKIP]")
+           (progn (print (cat "[SKIP] test_anim_leaf_s VM trace: " (s/trim (at rb 2)))) 1))
+          ((or (not= (at rb 0) 0) (not (sh/file-p vm)))
+           (progn (print-err (cat "[FAIL] build_wasm.aln --release:\n" (at rb 1) (at rb 2))) -1))
+          (t
+           (let* ((csrc (sh/path-join wd "vm_native.c")) (cbin (sh/path-join wd "vm_native"))
+                  (_ (write-file csrc (vm-native-c)))
+                  (cb (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
+                                         (cat "-I" (sh/path-join root "ext/touch/core")) csrc
+                                         (sh/path-join root "ext/touch/core/am_anim.c")
+                                         (sh/path-join wd (cat "am_anim_leaf_s_" (host-target) ".o")) "-o" cbin) ""))
+                  (nat (if (= (at cb 0) 0) (sh/exec-cmd (list cbin) "") cb))
+                  (wsm (sh/exec-cmd (list node "-e" (vm-node-js) vm) ""))
+                  (lines (len (s/split-lines (s/trim (at nat 1))))))
+             (cond
+               ((or (not= (at nat 0) 0) (not= (at wsm 0) 0))
+                (progn (print-err (cat "[FAIL] VM trace run:\n" (at nat 2) (at wsm 2))) -1))
+               ((not (equal (s/trim (at nat 1)) (s/trim (at wsm 1))))
+                (progn (print-err (cat "[FAIL] alien_touch_vm.wasm anim trace != native:\n--- native\n" (at nat 1)
+                                       "--- wasm\n" (at wsm 1)))
+                       -1))
+               ((not (s/contains (at nat 1) "fill 64 0 n 63 tick 64"))
+                (progn (print-err (cat "[FAIL] VM trace missing 64-slot fill-closed line:\n" (at nat 1))) -1))
+               (t (progn (print (cat "[OK] test_anim_leaf_s (live alien_touch_vm.wasm anim exports == native: "
+                                     (str lines) " trace lines; vm.wasm raw=" (str (len (read-file vm)))
+                                     " B gz9=" (str (gz9 vm)) " B)"))
+                         0))))))))))
+
+;; Host Alien target triple for hosted links ("" when unsupported).
+(def- host-target () -> str !exec
+  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+      ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-linux")
+      (t ""))))
+
+;; True iff byte `c` can continue an AArch64 register identifier ([0-9A-Za-z_]).
+(def- reg-id-char-p ((c i64)) -> bool
+  (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95)))
+
+;; True iff `txt` contains register token `tok` at or after `pos`, not embedded inside a longer identifier.
+(def- has-reg-token ((txt str) (tok str) (pos i64)) -> bool
+  (let ((i (string-find txt tok pos)))
+    (if (< i 0)
+      nil
+      (let* ((end (+ i (len tok)))
+             (l-ok (or (= i 0) (not (reg-id-char-p (byte txt (- i 1))))))
+             (r-ok (or (>= end (len txt)) (not (reg-id-char-p (byte txt end))))))
+        (if (and l-ok r-ok) t (has-reg-token txt tok (+ i 1)))))))
+
+;; First register in `toks` that `txt` references as a whole token (nil when none).
+(def- first-reg ((txt str) (toks (list str))) -> (? str)
+  (cond ((null toks) nil) ((has-reg-token txt (car toks) 0) (car toks)) (t (first-reg txt (cdr toks)))))
+
+;; First reserved register (x18/w18/x28/w28) that `txt` references as a whole token (nil when none).
+(def- reserved-reg ((txt str)) -> (? str)
+  (first-reg txt (list "x18" "w18" "x28" "w28")))
+
+;; Scanner self-test: tab/comma/bracket/end-of-line operands hit; `0x18`, `x180`, `#0x28` do not.
+(def- reg-scanner-ok () -> bool
+  (and (equal (reserved-reg "  4:\tmov\tx0, x18") "x18") (equal (reserved-reg "blr\tx28\n") "x28")
+       (equal (reserved-reg "cbz\tw18, 0x10") "w18") (equal (reserved-reg "str\tx28, [sp, #8]") "x28")
+       (equal (reserved-reg "ldr\tw0, [x28]") "x28") (equal (reserved-reg "\tw28") "w28")
+       (null (reserved-reg "add\tx0, x1, #0x18\nb\t0x28 <x180>\nmov\tx19, x27"))))
+
+;; AArch64 objects in `wd` for targets `ts` (all 5 shipped: Linux, Android, iOS, iOS Simulator, macOS).
+(def- a64-objs ((wd str) (ts (list str))) -> (list str)
+  (if (null ts) nil (cons (sh/path-join wd (cat "am_anim_leaf_s_" (car ts) ".o")) (a64-objs wd (cdr ts)))))
+
+;; AArch64 leaf disassembly (ELF + Mach-O) must never touch Apple/Android-reserved x18/w18 or TC register x28/w28.
+(def- check-a64-regs ((wd str)) -> i64 (!io !exec !fs-ro)
+  (let ((od (find-tool "llvm-objdump")))
+    (cond
+      ((not (reg-scanner-ok)) (progn (print-err "[FAIL] has-reg-token scanner self-test") -1))
+      ((null od) (progn (print "[SKIP] test_anim_leaf_s AArch64 x18/x28 disasm: llvm-objdump not found") 1))
+      (t
+       (let* ((objs (a64-objs wd (list "aarch64-linux" "aarch64-linux-android" "aarch64-apple-ios"
+                                       "aarch64-apple-ios-sim" "aarch64-apple-darwin")))
+              (r (sh/exec-cmd (cons od (cons "-d" objs)) ""))
+              (hit (reserved-reg (at r 1))))
+         (cond
+           ((or (not= (at r 0) 0) (< (len (s/split-lines (at r 1))) 100))
+            (progn (print-err (cat "[FAIL] llvm-objdump:\n" (at r 2))) -1))
+           ((not (null hit)) (progn (print-err (cat "[FAIL] AArch64 leaf touches " hit)) -1))
+           (t (progn (print "[OK] test_anim_leaf_s (AArch64 disasm, 5 targets: 0 x18/w18/x28/w28 tokens)") 0))))))))
+
+;; The 8 shipped targets: Linux x86-64/AArch64, Android ARM64/x86-64, iOS ARM64/Sim, macOS ARM64, Wasm32.
+(def- target-specs () -> (list (tuple str (list str) i64 i64))
+  (list (vec "x86-64-linux" nil 0 62)
+        (vec "aarch64-linux" nil 0 183)
+        (vec "aarch64-linux-android" (list "--android-api" "28") 0 183)
+        (vec "x86-64-linux-android" (list "--android-api" "28") 0 62)
+        (vec "aarch64-apple-ios" (list "--minos" "17.0") 1 0)
+        (vec "aarch64-apple-ios-sim" (list "--minos" "17.0") 1 0)
+        (vec "aarch64-apple-darwin" (list "--minos" "14.0") 1 0)
+        (vec "wasm32-none" nil 2 0)))
+
+;; Hosted gates after the 8-target audit: headers/ABI pins, x18/x28, -O2/ASan/UBSan/Valgrind, FE_OVERFLOW, qemu,
+;; Wasm32, VM.
+(def- host-gates ((root str) (wd str) (specs (list (tuple str (list str) i64 i64)))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((htgt (host-target)) (cc (find-tool "clang")))
+    (cond
+      ((or (equal htgt "") (null cc))
+       (progn (print "[SKIP] test_anim_leaf_s hosted gates: Linux host + clang required") 1))
+      (t
+       (let* ((r0 (check-header-parity root wd specs))
+              (r1 (if (>= r0 0) (check-header-abi cc root wd) -1))
+              (r2 (if (>= r1 0) (check-a64-regs wd) -1))
+              (r3 (if (>= r2 0) (hosted-parity root wd cc htgt) -1))
+              (rf (if (>= r3 0) (fe-trunc-gate root wd cc htgt) -1))
+              (r4 (if (>= rf 0) (a64-parity root wd) -1))
+              (r5 (if (>= r4 0) (wasm-parity root wd) -1))
+              (r6 (if (>= r5 0) (vm-trace root wd cc) -1)))
+         (if (or (< r0 0) (< r1 0) (< r2 0) (< r3 0) (< r4 0) (< r5 0) (< r6 0)) -1 (+ r2 (+ r3 (+ r4 (+ r5 r6))))))))))
+
+;; Compile + audit every spec (no short-circuit, so all failures print); returns the failure count.
+(def- run-targets ((alien str) (src str) (wd str) (specs (list (tuple str (list str) i64 i64))) (fails i64)) -> i64
+  (!io !exec !fs-ro)
+  (if (null specs) fails
+    (run-targets alien src wd (cdr specs) (+ fails (if (< (run-target alien src wd (car specs)) 0) 1 0)))))
+
+;; Entry point: 8-target hidden-leaf audit, then header/ABI/disasm/differential/live-Wasm gates.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (find-root-up (or (sh/realpath ".") ".")))
+         (alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln"))
+         (specs (target-specs)))
+    (if (not (sh/file-p alien))
+      (progn (print-err (cat "[FAIL] compiler not found: " alien)) 1)
+      (sh/with-temp-dir "am-anim-leaf-s"
+        (lambda ((wd str)) -> i64
+          (let ((bad (run-targets alien src wd specs 0)))
+            (if (> bad 0)
+              1
+              (progn
+                (print "[OK] test_anim_leaf_s (8 targets: ELF64 x4 + Mach-O64 x3 + Wasm32 .o, 6 hidden leaves, 0 UND)")
+                (let ((r (host-gates root wd specs)))
+                  (cond
+                    ((< r 0) 1)
+                    ((> r 0) (progn (print "[PASSED-WITH-SKIPS] test_anim_leaf_s") 0))
+                    (t (progn (print "[PASS] test_anim_leaf_s") 0))))))))))))

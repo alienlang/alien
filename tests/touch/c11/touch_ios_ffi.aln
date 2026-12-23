@@ -1,0 +1,346 @@
+;;; tests/touch/c11/touch_ios_ffi.aln -- Shared Pure-Alien FFI bindings for iOS
+;;; reconciler (am_ios_reconciler.c) and AMUIKitMockRuntime.c.
+
+(module touch_ios_ffi
+  (import touch_ffi_core :as fc)
+  (export
+    ;; MockUIKit helpers
+    c-mock-sizeof c-mock-init c-mock-find c-mock-get c-mock-set-reentrant c-mock-set-fail-n
+    c-mock-pres-get c-mock-view-at c-mock-view-slot c-mock-view-get c-mock-view-prop
+    c-mock-view-handler c-mock-view-handler-epoch c-mock-view-child c-mock-view-str
+    ;; iOS host creation / lifecycle / events / patches / tape
+    c-ios-create c-ios-create-cfg c-ios-create-ops c-ios-create-ops-ext
+    c-call-set-frame c-call-create-view c-call-set-prop-str c-call-unset-prop c-call-measure-text
+    c-ios-destroy c-ios-profile
+    c-ios-load-bc c-ios-reg-aot c-ios-is-bulk c-ios-is-full-reset
+    c-ios-hot-reload c-ios-hot-reload-diff c-ios-hot-reload-auth
+    c-ios-tape-start c-ios-tape-stop c-ios-tape-count c-ios-tape-recording c-ios-tape-replay
+    c-ios-send-vp c-ios-send-vp-reset c-ios-inv-menv c-ios-send-vp-insets
+    c-ios-send-tap c-ios-send-scroll c-ios-send-scroll-prov c-ios-get-scroll-state
+    c-ios-send-text c-ios-send-text-submit c-ios-send-toggle c-ios-send-dismiss
+    c-ios-send-pinch c-ios-send-pan c-ios-send-dtap c-ios-send-native-ev c-ios-send-eff-res
+    c-ios-send-lp c-ios-send-swipe c-ios-send-refresh c-ios-send-dl c-ios-send-lc
+    c-ios-enq-dl c-ios-drain-dl c-ios-pending-dl c-ios-valid-uri c-ios-valid-dl
+    c-ios-step-raw c-ios-apply-patch c-ios-apply-patch-gated c-ios-apply-ambs
+    c-ios-varlist-init c-ios-varlist-set-h c-ios-varlist-win c-ios-sticky-hdr
+    c-ios-read-eff c-ios-ack-eff
+    c-ios-app c-ios-ve c-ios-fseq c-ios-mgen c-ios-root-id c-ios-live-count
+    ;; Native service JSON / URL validation
+    c-https-url-valid c-validate-native-svc-json
+    ;; Shared Pure-Alien iOS query helpers
+    ios-make-host ios-apply-pw mock-find-kind mock-find-text mock-find-handler mock-find-native)
+
+  ;; MockUIKit & ABI bridge
+  (extern-c r-mock-sizeof "am_t_mock_sizeof" () -> u64)
+  (extern-c r-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
+  (extern-c r-mock-find "am_mock_uikit_find" ((m c-ptr) (id u32)) -> c-ptr)
+  (extern-c r-mock-get "am_t_mock_get" ((m c-ptr) (id i32)) -> u32)
+  (extern-c r-mock-set-reentrant "am_t_mock_set_reentrant" ((m c-ptr) (h c-ptr) (en i32)) -> void)
+  (extern-c r-mock-set-fail-n "am_t_mock_set_fail_n" ((m c-ptr) (n u32)) -> void)
+  (extern-c r-mock-pres-get "am_t_mock_pres_get" ((m c-ptr) (i u32) (id i32)) -> u32)
+  (extern-c r-mock-view-at "am_t_mock_view_at" ((m c-ptr) (sl u32)) -> c-ptr)
+  (extern-c r-mock-view-slot "am_t_mock_view_slot" ((m c-ptr) (v c-ptr)) -> i32)
+  (extern-c r-mock-view-get "am_t_mock_view_get" ((v c-ptr) (id i32)) -> i64)
+  (extern-c r-mock-view-prop "am_t_mock_view_prop" ((v c-ptr) (pid u32)) -> i32)
+  (extern-c r-mock-view-handler "am_t_mock_view_handler" ((v c-ptr) (ev u32)) -> u32)
+  (extern-c r-mock-view-handler-epoch "am_t_mock_view_handler_epoch" ((v c-ptr) (ev u32)) -> u32)
+  (extern-c r-mock-view-child "am_t_mock_view_child" ((v c-ptr) (idx u32)) -> u32)
+  (extern-c r-mock-view-str "am_t_mock_view_str" ((v c-ptr) (w i32)) -> c-ptr)
+
+  ;; iOS host API
+  (extern-c r-ios-create "am_t_ios_host_create" ((mask u32) (m c-ptr)) -> c-ptr)
+  (extern-c r-ios-create-cfg "am_t_ios_host_create_cfg" ((prof u32) (mask u32) (m c-ptr) (cfg c-ptr)) -> c-ptr)
+  (extern-c r-ios-create-ops "am_t_ios_host_create_ops"
+    ((prof u32) (mask u32) (ctx c-ptr) (cfg c-ptr) (rf c-ptr) (cf c-ptr) (sf c-ptr) (osf c-ptr)) -> c-ptr)
+  (extern-c r-ios-create-ops-ext "am_t_ios_host_create_ops_ext"
+    ((prof u32) (mask u32) (ctx c-ptr) (cfg c-ptr) (cf c-ptr) (sf c-ptr) (uf c-ptr) (mf c-ptr) (oo c-ptr)) -> c-ptr)
+  (extern-c r-call-set-frame "am_t_call_set_frame"
+    ((fn c-ptr) (ctx c-ptr) (id u32) (x i32) (y i32) (w i32) (h i32)) -> i32)
+  (extern-c r-call-create-view "am_t_call_create_view" ((fn c-ptr) (ctx c-ptr) (id u32) (k u32)) -> i32)
+  (extern-c r-call-set-prop-str "am_t_call_set_prop_str"
+    ((fn c-ptr) (ctx c-ptr) (id u32) (pid u32) (s c-ptr) (n u32)) -> i32)
+  (extern-c r-call-unset-prop "am_t_call_unset_prop" ((fn c-ptr) (ctx c-ptr) (id u32) (pid u32)) -> i32)
+  (extern-c r-call-measure-text "am_t_call_measure_text"
+    ((fn c-ptr) (ctx c-ptr) (fid u32) (fw u32) (fs i32) (mw i32) (ml u32) (s c-ptr) (sl u32) (ow c-ptr) (oh c-ptr)) -> i32)
+  (extern-c r-ios-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+  (extern-c r-ios-profile "am_ios_host_profile" ((h c-ptr)) -> u32)
+  (extern-c r-ios-load-bc "am_t_ios_load_bc" ((h c-ptr) (bc c-ptr) (n u64)) -> i32)
+  (extern-c r-ios-reg-aot "am_ios_host_register_aot" ((h c-ptr) (vt c-ptr)) -> i32)
+  (extern-c r-ios-is-bulk "am_ios_host_is_bulk_update" ((h c-ptr)) -> bool)
+  (extern-c r-ios-is-full-reset "am_ios_host_is_full_reset" ((h c-ptr)) -> bool)
+  (extern-c r-ios-hot-reload "am_t_ios_hot_reload" ((h c-ptr) (bc c-ptr) (n u64) (vp c-ptr) (vpn u64)) -> i32)
+  (extern-c r-ios-hot-reload-diff "am_t_ios_hot_reload_diff" ((h c-ptr) (bc c-ptr) (n u64) (vp c-ptr) (vpn u64)) -> i32)
+  (extern-c r-ios-hot-reload-auth "am_t_ios_hot_reload_auth" ((h c-ptr) (req c-ptr) (n u64) (om c-ptr)) -> i32)
+  (extern-c r-ios-tape-start "am_t_ios_tape_start" ((h c-ptr)) -> i32)
+  (extern-c r-ios-tape-stop "am_t_ios_tape_stop" ((h c-ptr)) -> i32)
+  (extern-c r-ios-tape-count "am_t_ios_tape_count" ((h c-ptr)) -> u32)
+  (extern-c r-ios-tape-recording "am_t_ios_tape_recording" ((h c-ptr)) -> i32)
+  (extern-c r-ios-tape-replay "am_t_ios_tape_replay_reload" ((h c-ptr) (bc c-ptr) (n u64) (fl u32) (rep c-ptr)) -> i32)
+  (extern-c r-ios-send-vp "am_ios_host_send_viewport"
+    ((h c-ptr) (w i32) (ht i32) (st i32) (sb i32) (sc i32)) -> i32)
+  (extern-c r-ios-send-vp-reset "am_ios_host_send_viewport_reset"
+    ((h c-ptr) (w i32) (ht i32) (st i32) (sb i32) (sc i32)) -> i32)
+  (extern-c r-ios-inv-menv "am_ios_host_invalidate_measure_env" ((h c-ptr)) -> i32)
+  (extern-c r-ios-send-vp-insets "am_ios_host_send_viewport_insets"
+    ((h c-ptr) (w i32) (ht i32) (st i32) (sb i32) (sl i32) (sr i32) (kb i32) (sc i32) (rst bool) (ts u32)) -> i32)
+  (extern-c r-ios-send-tap "am_ios_host_send_tap" ((h c-ptr) (nid u32) (hid u32) (ep u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-scroll "am_ios_host_send_scroll"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (gen u32) (sseq u32) (sy i64) (vh i32) (vel i32) (ts u32)) -> i32)
+  (extern-c r-ios-send-scroll-prov "am_ios_host_send_scroll_provenance"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (inc u64) (gen u32) (jseq u32) (sseq u32)
+     (sy i64) (vh i32) (vel i32) (ts u32)) -> i32)
+  (extern-c r-ios-get-scroll-state "am_ios_host_get_scroll_state"
+    ((h c-ptr) (nid u32) (oinc c-ptr) (ogen c-ptr) (ojseq c-ptr) (opy c-ptr) (ohp c-ptr)) -> i32)
+  (extern-c r-ios-send-text "am_t_ios_send_text_change"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (rev u32) (s c-ptr) (n u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-text-submit "am_t_ios_send_text_submit"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (rev u32) (s c-ptr) (n u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-toggle "am_ios_host_send_toggle"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (on bool) (ts u32)) -> i32)
+  (extern-c r-ios-send-dismiss "am_ios_host_send_dismiss_modal"
+    ((h c-ptr) (ep u32) (dep u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-pinch "am_ios_host_send_pinch"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (sc i32) (fx i32) (fy i32) (ph u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-pan "am_t_ios_send_pan"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (dx i32) (dy i32) (vx i32) (vy i32) (ph u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-dtap "am_ios_host_send_double_tap"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (x i32) (y i32) (ts u32)) -> i32)
+  (extern-c r-ios-send-native-ev "am_t_ios_send_native_event"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (ec i32) (a1 u32) (a2 i32) (s c-ptr) (n u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-eff-res "am_t_ios_send_effect_result"
+    ((h c-ptr) (eid u32) (st i32) (ce u32) (s c-ptr) (n u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-lp "am_ios_host_send_long_press" ((h c-ptr) (nid u32) (hid u32) (ep u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-swipe "am_ios_host_send_swipe"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (dx i32) (dir u32) (dy i32) (ms u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-refresh "am_ios_host_send_refresh"
+    ((h c-ptr) (nid u32) (hid u32) (ep u32) (pull i64) (ts u32)) -> i32)
+  (extern-c r-ios-send-dl "am_t_ios_send_deep_link" ((h c-ptr) (s c-ptr) (n u32) (ts u32)) -> i32)
+  (extern-c r-ios-send-lc "am_ios_host_send_lifecycle" ((h c-ptr) (k u32) (ts u32)) -> i32)
+  (extern-c r-ios-enq-dl "am_t_ios_enqueue_deep_link" ((h c-ptr) (s c-ptr) (n u32)) -> i32)
+  (extern-c r-ios-drain-dl "am_ios_host_drain_deep_link" ((h c-ptr) (ts u32)) -> i32)
+  (extern-c r-ios-pending-dl "am_ios_host_pending_deep_links" ((h c-ptr)) -> u32)
+  (extern-c r-ios-valid-uri "am_ios_valid_image_uri" ((s c-ptr) (n u64)) -> bool)
+  (extern-c r-ios-valid-dl "am_ios_valid_deep_link_route" ((s c-ptr) (n u64)) -> bool)
+  (extern-c r-ios-step-raw "am_ios_host_step_raw" ((h c-ptr) (ev c-ptr) (n u64)) -> i32)
+  (extern-c r-ios-apply-patch "am_ios_host_apply_patch" ((h c-ptr) (env c-ptr) (nr c-ptr)) -> i32)
+  (extern-c r-ios-apply-patch-gated "am_ios_host_apply_patch_gated" ((h c-ptr) (env c-ptr) (nr c-ptr)) -> i32)
+  (extern-c r-ios-apply-ambs "am_ios_host_apply_ambs_chunk" ((h c-ptr) (ch c-ptr) (n u64) (nr c-ptr)) -> i32)
+  (extern-c r-ios-varlist-init "am_ios_host_varlist_init" ((h c-ptr) (cnt u32) (dh i32)) -> i32)
+  (extern-c r-ios-varlist-set-h "am_ios_host_varlist_set_height_anchored"
+    ((h c-ptr) (idx u32) (nh i32) (anc u32) (osy i64) (vh i64) (od c-ptr) (ons c-ptr)) -> i32)
+  (extern-c r-ios-varlist-win "am_ios_host_varlist_window"
+    ((h c-ptr) (sy i64) (vh i64) (ov u32) (out c-ptr)) -> i32)
+  (extern-c r-ios-sticky-hdr "am_ios_host_sticky_header" ((secs c-ptr) (cnt u64) (sy i64) (out c-ptr)) -> i32)
+  (extern-c r-ios-read-eff "am_ios_host_read_effects" ((h c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
+  (extern-c r-ios-ack-eff "am_ios_host_ack_effects" ((h c-ptr)) -> i32)
+  (extern-c r-ios-app "am_ios_host_app" ((h c-ptr)) -> c-ptr)
+  (extern-c r-ios-ve "am_ios_host_view_epoch" ((h c-ptr)) -> u32)
+  (extern-c r-ios-fseq "am_ios_host_frame_seq" ((h c-ptr)) -> u32)
+  (extern-c r-ios-mgen "am_ios_host_measure_env_gen" ((h c-ptr)) -> u32)
+  (extern-c r-ios-root-id "am_ios_host_root_id" ((h c-ptr)) -> u32)
+  (extern-c r-ios-live-count "am_ios_host_live_count" ((h c-ptr)) -> u32)
+  (extern-c r-https-url-valid "am_t_https_url_valid" ((s c-ptr) (n u64)) -> i32)
+  (extern-c r-validate-native-svc-json "am_t_validate_native_svc_json"
+    ((svc c-ptr) (js c-ptr) (n u64) (ofl c-ptr) (ot c-ptr) (ocap u32) (olen c-ptr)) -> i32)
+
+  ;; Exported thin wrappers
+  (def c-mock-sizeof () -> i64 !ffi (int (r-mock-sizeof)))
+  (def c-mock-init ((m int)) -> i64 !ffi (progn (r-mock-init m) 0))
+  (def c-mock-find ((m int) (id i64)) -> int !ffi (r-mock-find m id))
+  (def c-mock-get ((m int) (id i64)) -> i64 !ffi (r-mock-get m id))
+  (def c-mock-set-reentrant ((m int) (h int) (en i64)) -> i64 !ffi (progn (r-mock-set-reentrant m h en) 0))
+  (def c-mock-set-fail-n ((m int) (n i64)) -> i64 !ffi (progn (r-mock-set-fail-n m n) 0))
+  (def c-mock-pres-get ((m int) (i i64) (id i64)) -> i64 !ffi (r-mock-pres-get m i id))
+  (def c-mock-view-at ((m int) (sl i64)) -> int !ffi (r-mock-view-at m sl))
+  (def c-mock-view-slot ((m int) (v int)) -> i64 !ffi (r-mock-view-slot m v))
+  (def c-mock-view-get ((v int) (id i64)) -> i64 !ffi (r-mock-view-get v id))
+  (def c-mock-view-prop ((v int) (pid i64)) -> i64 !ffi (r-mock-view-prop v pid))
+  (def c-mock-view-handler ((v int) (ev i64)) -> i64 !ffi (r-mock-view-handler v ev))
+  (def c-mock-view-handler-epoch ((v int) (ev i64)) -> i64 !ffi (r-mock-view-handler-epoch v ev))
+  (def c-mock-view-child ((v int) (idx i64)) -> i64 !ffi (r-mock-view-child v idx))
+  (def c-mock-view-str ((v int) (w i64)) -> int !ffi (r-mock-view-str v w))
+
+  (def c-ios-create ((mask i64) (m int)) -> int !ffi (r-ios-create mask m))
+  (def c-ios-create-cfg ((prof i64) (mask i64) (m int) (cfg int)) -> int !ffi (r-ios-create-cfg prof mask m cfg))
+  (def c-ios-create-ops ((prof i64) (mask i64) (ctx int) (cfg int) (rf int) (cf int) (sf int) (osf int)) -> int !ffi
+    (r-ios-create-ops prof mask ctx cfg rf cf sf osf))
+  (def c-ios-create-ops-ext ((prof i64) (mask i64) (ctx int) (cfg int) (cf int) (sf int) (uf int) (mf int) (oo int)) -> int !ffi
+    (r-ios-create-ops-ext prof mask ctx cfg cf sf uf mf oo))
+  (def c-call-set-frame ((fn int) (ctx int) (id i64) (x i64) (y i64) (w i64) (h i64)) -> i64 !ffi
+    (r-call-set-frame fn ctx id x y w h))
+  (def c-call-create-view ((fn int) (ctx int) (id i64) (k i64)) -> i64 !ffi (r-call-create-view fn ctx id k))
+  (def c-call-set-prop-str ((fn int) (ctx int) (id i64) (pid i64) (s int) (n i64)) -> i64 !ffi
+    (r-call-set-prop-str fn ctx id pid s n))
+  (def c-call-unset-prop ((fn int) (ctx int) (id i64) (pid i64)) -> i64 !ffi (r-call-unset-prop fn ctx id pid))
+  (def c-call-measure-text ((fn int) (ctx int) (fid i64) (fw i64) (fs i64) (mw i64) (ml i64) (s int) (sl i64) (ow int) (oh int)) -> i64 !ffi
+    (r-call-measure-text fn ctx fid fw fs mw ml s sl ow oh))
+  (def c-ios-destroy ((h int)) -> i64 !ffi (progn (r-ios-destroy h) 0))
+  (def c-ios-profile ((h int)) -> i64 !ffi (r-ios-profile h))
+  (def c-ios-load-bc ((h int) (bc int) (n int)) -> i64 !ffi (r-ios-load-bc h bc n))
+  (def c-ios-reg-aot ((h int) (vt int)) -> i64 !ffi (r-ios-reg-aot h vt))
+  (def c-ios-is-bulk ((h int)) -> bool !ffi (r-ios-is-bulk h))
+  (def c-ios-is-full-reset ((h int)) -> bool !ffi (r-ios-is-full-reset h))
+  (def c-ios-hot-reload ((h int) (bc int) (n int) (vp int) (vpn int)) -> i64 !ffi (r-ios-hot-reload h bc n vp vpn))
+  (def c-ios-hot-reload-diff ((h int) (bc int) (n int) (vp int) (vpn int)) -> i64 !ffi
+    (r-ios-hot-reload-diff h bc n vp vpn))
+  (def c-ios-hot-reload-auth ((h int) (req int) (n int) (om int)) -> i64 !ffi (r-ios-hot-reload-auth h req n om))
+  (def c-ios-tape-start ((h int)) -> i64 !ffi (r-ios-tape-start h))
+  (def c-ios-tape-stop ((h int)) -> i64 !ffi (r-ios-tape-stop h))
+  (def c-ios-tape-count ((h int)) -> i64 !ffi (r-ios-tape-count h))
+  (def c-ios-tape-recording ((h int)) -> bool !ffi (not (fx= (r-ios-tape-recording h) 0)))
+  (def c-ios-tape-replay ((h int) (bc int) (n int) (fl i64) (rep int)) -> i64 !ffi (r-ios-tape-replay h bc n fl rep))
+  (def c-ios-send-vp ((h int) (w i64) (ht i64) (st i64) (sb i64) (sc i64)) -> i64 !ffi
+    (r-ios-send-vp h w ht st sb sc))
+  (def c-ios-send-vp-reset ((h int) (w i64) (ht i64) (st i64) (sb i64) (sc i64)) -> i64 !ffi
+    (r-ios-send-vp-reset h w ht st sb sc))
+  (def c-ios-inv-menv ((h int)) -> i64 !ffi (r-ios-inv-menv h))
+  (def c-ios-send-vp-insets ((h int) (w i64) (ht i64) (st i64) (sb i64) (sl i64) (sr i64)
+                             (kb i64) (sc i64) (rst bool) (ts i64)) -> i64 !ffi
+    (r-ios-send-vp-insets h w ht st sb sl sr kb sc rst ts))
+  (def c-ios-send-tap ((h int) (nid i64) (hid i64) (ep i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-tap h nid hid ep ts))
+  (def c-ios-send-scroll ((h int) (nid i64) (hid i64) (ep i64) (gen i64) (sseq i64)
+                          (sy i64) (vh i64) (vel i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-scroll h nid hid ep gen sseq sy vh vel ts))
+  (def c-ios-send-scroll-prov ((h int) (nid i64) (hid i64) (ep i64) (inc int) (gen i64) (jseq i64)
+                               (sseq i64) (sy int) (vh i64) (vel i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-scroll-prov h nid hid ep inc gen jseq sseq sy vh vel ts))
+  (def c-ios-get-scroll-state ((h int) (nid i64) (oinc int) (ogen int) (ojseq int) (opy int) (ohp int)) -> i64 !ffi
+    (r-ios-get-scroll-state h nid oinc ogen ojseq opy ohp))
+  (def c-ios-send-text ((h int) (nid i64) (hid i64) (ep i64) (rev i64) (s int) (n i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-text h nid hid ep rev s n ts))
+  (def c-ios-send-text-submit ((h int) (nid i64) (hid i64) (ep i64) (rev i64) (s int) (n i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-text-submit h nid hid ep rev s n ts))
+  (def c-ios-send-toggle ((h int) (nid i64) (hid i64) (ep i64) (on bool) (ts i64)) -> i64 !ffi
+    (r-ios-send-toggle h nid hid ep on ts))
+  (def c-ios-send-dismiss ((h int) (ep i64) (dep i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-dismiss h ep dep ts))
+  (def c-ios-send-pinch ((h int) (nid i64) (hid i64) (ep i64) (sc i64) (fx i64) (fy i64) (ph i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-pinch h nid hid ep sc fx fy ph ts))
+  (def c-ios-send-pan ((h int) (nid i64) (hid i64) (ep i64) (dx i64) (dy i64) (vx i64) (vy i64) (ph i64) (ts i64))
+    -> i64 !ffi (r-ios-send-pan h nid hid ep dx dy vx vy ph ts))
+  (def c-ios-send-dtap ((h int) (nid i64) (hid i64) (ep i64) (x i64) (y i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-dtap h nid hid ep x y ts))
+  (def c-ios-send-native-ev ((h int) (nid i64) (hid i64) (ep i64) (ec i64) (a1 i64) (a2 i64) (s int) (n i64) (ts i64))
+    -> i64 !ffi (r-ios-send-native-ev h nid hid ep ec a1 a2 s n ts))
+  (def c-ios-send-eff-res ((h int) (eid i64) (st i64) (ce i64) (s int) (n i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-eff-res h eid st ce s n ts))
+  (def c-ios-send-lp ((h int) (nid i64) (hid i64) (ep i64) (ts i64)) -> i64 !ffi (r-ios-send-lp h nid hid ep ts))
+  (def c-ios-send-swipe ((h int) (nid i64) (hid i64) (ep i64) (dx i64) (dir i64) (dy i64) (ms i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-swipe h nid hid ep dx dir dy ms ts))
+  (def c-ios-send-refresh ((h int) (nid i64) (hid i64) (ep i64) (pull i64) (ts i64)) -> i64 !ffi
+    (r-ios-send-refresh h nid hid ep pull ts))
+  (def c-ios-send-dl ((h int) (s int) (n i64) (ts i64)) -> i64 !ffi (r-ios-send-dl h s n ts))
+  (def c-ios-send-lc ((h int) (k i64) (ts i64)) -> i64 !ffi (r-ios-send-lc h k ts))
+  (def c-ios-enq-dl ((h int) (s int) (n i64)) -> i64 !ffi (r-ios-enq-dl h s n))
+  (def c-ios-drain-dl ((h int) (ts i64)) -> i64 !ffi (r-ios-drain-dl h ts))
+  (def c-ios-pending-dl ((h int)) -> i64 !ffi (r-ios-pending-dl h))
+  (def c-ios-valid-uri ((s int) (n int)) -> bool !ffi (r-ios-valid-uri s n))
+  (def c-ios-valid-dl ((s int) (n int)) -> bool !ffi (r-ios-valid-dl s n))
+  (def c-ios-step-raw ((h int) (ev int) (n int)) -> i64 !ffi (r-ios-step-raw h ev n))
+  (def c-ios-apply-patch ((h int) (env int) (nr int)) -> i64 !ffi (r-ios-apply-patch h env nr))
+  (def c-ios-apply-patch-gated ((h int) (env int) (nr int)) -> i64 !ffi (r-ios-apply-patch-gated h env nr))
+  (def c-ios-apply-ambs ((h int) (ch int) (n int) (nr int)) -> i64 !ffi (r-ios-apply-ambs h ch n nr))
+  (def c-ios-varlist-init ((h int) (cnt i64) (dh i64)) -> i64 !ffi (r-ios-varlist-init h cnt dh))
+  (def c-ios-varlist-set-h ((h int) (idx i64) (nh i64) (anc i64) (osy i64) (vh i64) (od int) (ons int)) -> i64 !ffi
+    (r-ios-varlist-set-h h idx nh anc osy vh od ons))
+  (def c-ios-varlist-win ((h int) (sy i64) (vh i64) (ov i64) (out int)) -> i64 !ffi (r-ios-varlist-win h sy vh ov out))
+  (def c-ios-sticky-hdr ((secs int) (cnt int) (sy i64) (out int)) -> i64 !ffi (r-ios-sticky-hdr secs cnt sy out))
+  (def c-ios-read-eff ((h int) (ob int) (ol int)) -> i64 !ffi (r-ios-read-eff h ob ol))
+  (def c-ios-ack-eff ((h int)) -> i64 !ffi (r-ios-ack-eff h))
+  (def c-ios-app ((h int)) -> int !ffi (r-ios-app h))
+  (def c-ios-ve ((h int)) -> i64 !ffi (r-ios-ve h))
+  (def c-ios-fseq ((h int)) -> i64 !ffi (r-ios-fseq h))
+  (def c-ios-mgen ((h int)) -> i64 !ffi (r-ios-mgen h))
+  (def c-ios-root-id ((h int)) -> i64 !ffi (r-ios-root-id h))
+  (def c-ios-live-count ((h int)) -> i64 !ffi (r-ios-live-count h))
+  (def c-https-url-valid ((s int) (n int)) -> bool !ffi (not (fx= (r-https-url-valid s n) 0)))
+  (def c-validate-native-svc-json ((svc int) (js int) (n int) (ofl int) (ot int) (ocap i64) (olen int)) -> i64 !ffi
+    (r-validate-native-svc-json svc js n ofl ot ocap olen))
+
+  ;; Allocate MockUIKit + create an iOS host with preset id (0=WIDGET, 1=COMPACT, 2=FEED, 3=MAX) -> (host . mock).
+  (def ios-make-host ((prof i64) (cap i64) (preset-id i64)) -> (pair int int) (!io !ffi)
+    (let ((m (fc/xalloc (c-mock-sizeof))))
+      (c-mock-init m)
+      (let ((h (c-ios-create-cfg prof cap m (fc/c-slab-preset preset-id))))
+        (fc/require! (not (= h 0)) "ios-make-host")
+        (cons h m))))
+
+  ;; Finish AmPw w and apply its AMBP envelope to iOS host h.
+  (def ios-apply-pw ((h int) (w int) (flags i64) (epoch i64) (seq i64)) -> i64 (!io !ffi)
+    (let ((env (fc/xalloc 72))
+          (nr (fc/xalloc 4)))
+      (fc/c-am-pw-finish w flags epoch seq)
+      (ffi-write-ptr env 16 (ffi-read-ptr w 0))
+      (fc/wr-u32! env 24 (fc/rd-u32 w 12))
+      (let ((rc (c-ios-apply-patch h env nr)))
+        (fc/xfree nr) (fc/xfree env)
+        rc)))
+
+  ;; Find first alive mock view with kind k -> node_id (0 if absent).
+  (def- find-kind-loop ((m int) (i i64) (n i64) (k i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((v (c-mock-view-at m i)))
+        (if (and (fx= (c-mock-view-get v 0) 1) (fx= (c-mock-view-get v 2) k))
+          (c-mock-view-get v 1)
+          (find-kind-loop m (fx+ i 1) n k)))))
+
+  (def mock-find-kind ((m int) (k i64)) -> i64 !ffi
+    (find-kind-loop m 0 (c-mock-get m 2) k))
+
+  ;; Scan native buffer [p, p+plen) for substring [needle, needle+nlen).
+  (def- mem-contains-loop ((p int) (plen i64) (needle int) (nlen i64) (j i64)) -> bool !ffi
+    (cond
+      ((fx> (fx+ j nlen) plen) nil)
+      ((fx= (fc/c-memcmp (fc/ptr-add p j) needle nlen) 0) t)
+      (t (mem-contains-loop p plen needle nlen (fx+ j 1)))))
+
+  ;; Find first alive mock view whose text contains needle -> AmMockView* or 0.
+  (def- find-text-loop ((m int) (i i64) (np int) (nl i64)) -> int !ffi
+    (if (fx>= i 512)
+      0
+      (let ((v (c-mock-view-at m i)))
+        (if (and (fx= (c-mock-view-get v 0) 1)
+                 (fx>= (c-mock-view-get v 9) nl)
+                 (mem-contains-loop (c-mock-view-str v 0) (c-mock-view-get v 9) np nl 0))
+          v
+          (find-text-loop m (fx+ i 1) np nl)))))
+
+  (def mock-find-text ((m int) (needle str)) -> int (!io !ffi)
+    (let* ((nl (len needle))
+           (np (fc/alloc-bytes-from-str needle))
+           (r (find-text-loop m 0 np nl)))
+      (fc/xfree np)
+      r))
+
+  ;; Find first alive mock view with handlers[ev] == hid -> AmMockView* or 0.
+  (def- find-handler-loop ((m int) (i i64) (ev i64) (hid i64)) -> int !ffi
+    (if (fx>= i 512)
+      0
+      (let ((v (c-mock-view-at m i)))
+        (if (and (fx= (c-mock-view-get v 0) 1) (fx= (c-mock-view-handler v ev) hid))
+          v
+          (find-handler-loop m (fx+ i 1) ev hid)))))
+
+  (def mock-find-handler ((m int) (ev i64) (hid i64)) -> int !ffi
+    (find-handler-loop m 0 ev hid))
+
+  ;; Find first alive AM_VIEW_NATIVE mock view with exact native_kind == kind -> AmMockView* or 0.
+  (def- find-native-loop ((m int) (i i64) (kp int) (kl i64)) -> int !ffi
+    (if (fx>= i 512)
+      0
+      (let ((v (c-mock-view-at m i)))
+        (if (and (fx= (c-mock-view-get v 0) 1)
+                 (fx= (c-mock-view-get v 2) 12)
+                 (fx= (c-mock-view-get v 10) kl)
+                 (fx= (fc/c-memcmp (c-mock-view-str v 1) kp kl) 0))
+          v
+          (find-native-loop m (fx+ i 1) kp kl)))))
+
+  (def mock-find-native ((m int) (kind str)) -> int (!io !ffi)
+    (let* ((kl (len kind))
+           (kp (fc/alloc-bytes-from-str kind))
+           (r (find-native-loop m 0 kp kl)))
+      (fc/xfree kp)
+      r)))

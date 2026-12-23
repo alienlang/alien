@@ -1,0 +1,373 @@
+;;; tests/touch/c11/test_r60_view_order_regress_c.aln -- Pure-Alien C11-FFI core side of
+;;; tests/touch/unit/test_r60_view_order_regress.aln (whole-view admission order parity, 84 cases).
+
+(import touch_ffi_core :as fc)
+(import touch_vnode_helper :as vh)
+
+;; Global state in touch_test_abi slots:
+;; 4=g_case 5=g_frame 6=g_nscr 7=g_scr_buf(9*32B) 8=g_cfg(8192B)
+;; 9=s_bad("\xff") 10=s_ok("ok") 11=s_a("a") 12=s_b("b") 13=s_t("t") 14=s_map("map.view")
+
+;; Static string prop helpers.
+(def- sp-raw ((pid i64) (slot i64) (slen i64)) -> (pair i64 (pair int i64)) !ffi
+  (cons pid (cons (fc/c-slot-get-u64 slot) slen)))
+
+(def- box-st ((ctx int) (err int) (key i64) (st (vec i64)) (kids (list int))) -> int (!io !ffi)
+  (vh/t-mk-vnode ctx err 0 key st nil nil nil kids (fc/k-nil)))
+
+(def- box ((ctx int) (err int) (key i64)) -> int (!io !ffi)
+  (box-st ctx err key (vh/sty-wh 1600 800) nil))
+
+(def- vstack ((ctx int) (err int) (key i64) (kids (list int))) -> int (!io !ffi)
+  (vh/t-mk-vnode ctx err 1 key (vh/sty-wh 1600 800) nil nil nil kids (fc/k-nil)))
+
+(def- text-vn ((ctx int) (err int) (key i64) (st (vec i64)) (slot i64) (slen i64) (kids (list int))) -> int (!io !ffi)
+  (vh/t-mk-vnode ctx err 4 key st nil (list (sp-raw 100 slot slen)) nil kids (fc/k-nil)))
+
+(def- bad-text ((ctx int) (err int) (key i64)) -> int (!io !ffi)
+  (text-vn ctx err key (vh/sty-wh 1600 640) 9 1 nil))
+
+;; Build a depth-d chain of BOXes ending at leaf (or a default BOX when leaf == AM_NIL).
+(def- chain-loop ((ctx int) (err int) (i i64) (cur int)) -> int (!io !ffi)
+  (if (fx< i 1) cur (chain-loop ctx err (fx- i 1) (box-st ctx err (fx+ 1000 i) (vh/sty-wh 1600 800) (list cur)))))
+
+(def- chain-leaf ((ctx int) (err int) (d i64) (leaf int)) -> int (!io !ffi)
+  (let ((cur (if (not (= leaf (fc/k-nil))) leaf (box ctx err (fx+ 1000 d)))))
+    (chain-loop ctx err (fx- d 1) cur)))
+
+;; Build VSTACK with n AM_VIEW_NATIVE children carrying 8192B configs.
+(def- natives-loop ((ctx int) (err int) (key i64) (i i64) (n i64) (acc (list int))) -> (list int) (!io !ffi)
+  (if (fx< i 0)
+    acc
+    (let ((vn (vh/t-mk-vnode ctx err 12 (fx+ (fx* key 100) (fx+ i 1)) (vh/sty-wh 1600 800)
+                nil (list (sp-raw 108 14 8) (sp-raw 109 8 8192)) nil nil (fc/k-nil))))
+      (natives-loop ctx err key (fx- i 1) n (cons vn acc)))))
+
+(def- natives ((ctx int) (err int) (key i64) (n i64)) -> int (!io !ffi)
+  (vstack ctx err key (natives-loop ctx err key (fx- n 1) n nil)))
+
+(def- lazy-full ((ctx int) (err int) (key i64) (lid i64) (tot i64) (ih i64) (jt i64) (js i64)
+                 (st (vec i64)) (kids (list int))) -> int (!io !ffi)
+  (let ((ex (fc/xalloc 56)))
+    (ffi-write-u64 ex 0 (fc/val-from-i59 lid)) (ffi-write-u64 ex 8 (fc/val-from-i59 tot))
+    (ffi-write-u64 ex 16 (fc/val-from-i59 ih)) (ffi-write-u64 ex 24 (fc/val-from-i59 2))
+    (ffi-write-u64 ex 32 (fc/val-from-i59 4)) (ffi-write-u64 ex 40 (fc/val-from-i59 jt))
+    (ffi-write-u64 ex 48 (fc/val-from-i59 js))
+    (let ((r (vh/t-mk-vnode ctx err 9 key st nil nil nil kids (vh/t-mk-vec ctx ex 7 err))))
+      (fc/xfree ex) r)))
+
+;; Store one presentation screen entry (sid, pk, title-bad?, root-kind) into g_scr_buf slot i (32B stride).
+(def- put-scr! ((i i64) (sid i64) (pk i64) (bad-t i64) (rk i64)) -> i64 !ffi
+  (let ((p (fc/ptr-add (fc/c-slot-get-u64 7) (fx* i 32))))
+    (ffi-write-i64 p 0 sid) (ffi-write-i64 p 8 pk)
+    (ffi-write-i64 p 16 bad-t) (ffi-write-i64 p 24 rk) 0))
+
+(def- scr1! ((sid i64) (pk i64) (bad-t i64) (rk i64)) -> i64 !ffi
+  (progn (fc/c-slot-set 6 1) (put-scr! 0 sid pk bad-t rk)))
+
+(def- scr2! ((s0 i64) (p0 i64) (b0 i64) (r0 i64) (s1 i64) (p1 i64) (b1 i64) (r1 i64)) -> i64 !ffi
+  (progn (fc/c-slot-set 6 2) (put-scr! 0 s0 p0 b0 r0) (put-scr! 1 s1 p1 b1 r1)))
+
+(def- nine-loop! ((i i64) (bad-t i64) (bad-r i64) (r i64)) -> i64 !ffi
+  (if (fx>= i 9)
+    0
+    (progn
+      (put-scr! i (fx+ 10 i) 1 (if (fx= i bad-t) 1 0) (if (fx= i bad-r) 5 r))
+      (nine-loop! (fx+ i 1) bad-t bad-r r))))
+
+(def- nine! ((bad-t i64) (bad-r i64) (r i64)) -> i64 !ffi
+  (progn (fc/c-slot-set 6 9) (nine-loop! 0 bad-t bad-r r)))
+
+;; Build presentation screen root for kind r.
+(def- scr-root ((ctx int) (err int) (r i64) (key i64)) -> int (!io !ffi)
+  (case r
+    (0 (box ctx err key))
+    (1 (chain-leaf ctx err 256 (fc/k-nil)))
+    (2 (chain-leaf ctx err 257 (fc/k-nil)))
+    (3 (natives ctx err key 9))
+    (4 (natives ctx err key 1))
+    (5 (bad-text ctx err key))
+    (6 (box-st ctx err key (vh/sty-wh -2 800) nil))
+    (else (vh/t-overflow-box ctx err nil))))
+
+(def- rep-bind ((ev i64) (hid i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx<= n 0) acc (rep-bind ev hid (fx- n 1) (cons (cons ev hid) acc))))
+
+(def- mk-65-props ((i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx< i 0) acc (mk-65-props (fx- i 1) (cons (cons (fx+ 1000 i) 0) acc))))
+
+;; Cases 0..19 (build-phase error ordering).
+(def- case-build ((ctx int) (err int) (c i64)) -> int (!io !ffi)
+  (let ((dup-bg (list (cons 1 1) (cons 1 2)))
+        (dup-z (list (cons 9 1) (cons 9 2))))
+    (case c
+      (0 (text-vn ctx err 1 (vh/sty-wh -2 640) 9 1 nil))
+      (1 (text-vn ctx err 1 (vh/sty-wh 536870912 640) 9 1 nil))
+      (2 (text-vn ctx err 1 (vh/sty-set (vh/sty-wh 1600 640) 14 4) 9 1 nil))
+      (3 (text-vn ctx err 1 (vh/sty-wh 1600 640) 9 1 (list (box ctx err 2))))
+      (4 (text-vn ctx err 1 (vh/sty-wh 1600 640) 10 2 (list (bad-text ctx err 2))))
+      (5 (vh/t-mk-vnode ctx err 1 1 (vh/sty-wh 1600 800) dup-bg nil nil (list (bad-text ctx err 2)) (fc/k-nil)))
+      (6 (vh/t-mk-vnode ctx err 4 1 (vh/sty-wh 1600 640) dup-z (list (sp-raw 100 9 1)) nil nil (fc/k-nil)))
+      (7 (vh/t-mk-vnode ctx err 4 1 (vh/sty-wh 1600 640) nil
+           (list (sp-raw 100 9 1) (sp-raw 104 11 1) (sp-raw 104 12 1)) nil nil (fc/k-nil)))
+      (8 (vh/t-mk-vnode ctx err 5 1 (vh/sty-wh 1600 640) nil (list (sp-raw 100 9 1)) (rep-bind 2 5 17 nil) nil (fc/k-nil)))
+      (9 (vh/t-mk-vnode ctx err 4 1 (vh/sty-wh 1600 640) (mk-65-props 64 nil) (list (sp-raw 100 9 1)) nil nil (fc/k-nil)))
+      (10 (chain-leaf ctx err 257 (bad-text ctx err 1257)))
+      (11 (progn (nine! 0 -1 0) (box ctx err 1)))
+      (12 (vstack ctx err 1 (list (box-st ctx err 2 (vh/sty-wh 536870912 800) nil) (bad-text ctx err 3))))
+      (13 (vstack ctx err 1 (list (bad-text ctx err 3) (box-st ctx err 2 (vh/sty-wh 536870912 800) nil))))
+      (14 (progn (scr1! 10 1 0 5) (vh/t-overflow-box ctx err nil)))
+      (15 (progn (scr1! 10 1 1 0) (vh/t-overflow-box ctx err nil)))
+      (16 (progn (nine! -1 8 0) (box ctx err 1)))
+      (17 (progn (scr1! 10 1 0 5) (chain-leaf ctx err 257 (fc/k-nil))))
+      (18 (progn (scr1! 10 1 1 6) (box ctx err 1)))
+      (else (progn (scr2! 10 1 0 0 11 1 1 0) (vh/t-overflow-box ctx err nil))))))
+
+;; Fill 65537 identical child AmVals into native array kids.
+(def- fill-65537 ((kids int) (kid int) (i i64)) -> i64 !ffi
+  (if (fx>= i 65537)
+    0
+    (progn (ffi-write-u64 kids (fx* i 8) kid) (fill-65537 kids kid (fx+ i 1)))))
+
+;; Cases 20..39 (shape, binds, depth, lazy-row depth).
+(def- case-shape ((ctx int) (err int) (c i64) (f i64)) -> int (!io !ffi)
+  (let ((lbl (list (sp-raw 100 12 1))))
+    (case c
+      (20 (let ((cs (put (put (vh/sty-wh -1 640) 7 500000000) 9 500000000)))
+            (text-vn ctx err 1 (vh/sty-wh 1600 640) 13 1 (list (box-st ctx err 2 cs nil)))))
+      (21 (lazy-full ctx err 2 7 10 64 -1 0 (vh/sty-wh 1600 800) nil))
+      (22 (lazy-full ctx err 2 7 300 16 0 4294967296 (vh/sty-wh 1600 9600) nil))
+      (23 (lazy-full ctx err 2 7 10 64 0 0 (vh/sty-wh 1600 800) (list (box ctx err 3))))
+      (24 (let* ((kids (fc/xalloc (fx* 65537 8)))
+                 (kid (box-st ctx err 2 (vh/sty-wh 16000 800) nil)))
+            (fill-65537 kids kid 0)
+            (let ((r (vh/t-mk-vnode-raw-kids ctx err 2 1 (vh/sty-wh -1 800) nil nil nil kids 65537 (fc/k-nil))))
+              (fc/xfree kids) r)))
+      (25 (vh/t-mk-vnode ctx err 5 1 (vh/sty-wh 1600 640) nil lbl (list (cons 2 0) (cons 2 5)) nil (fc/k-nil)))
+      (26 (vh/t-mk-vnode ctx err 5 1 (vh/sty-wh 1600 640) nil lbl (list (cons 2 5) (cons 3 0)) nil (fc/k-nil)))
+      (27 (let ((bs (cond ((fx= f 0) (list (cons 2 5) (cons 3 0)))
+                          ((fx= f 1) (list (cons 2 0) (cons 3 7)))
+                          (t (list (cons 3 0) (cons 2 5) (cons 2 0))))))
+            (vh/t-mk-vnode ctx err 5 1 (vh/sty-wh 1600 640) nil lbl bs nil (fc/k-nil))))
+      (28 (lazy-full ctx err 2 7 2 640 0 0 (vh/sty-wh 1600 2560) nil))
+      (29 (vh/t-mk-vnode ctx err 8 1 (vh/sty-wh 1600 800) (list (cons 17 5)) nil nil nil (fc/k-nil)))
+      ((30 31 32) (chain-leaf ctx err (fx+ 256 (fx- c 30)) (fc/k-nil)))
+      (33 (chain-leaf ctx err 1000 (fc/k-nil)))
+      (34 (progn (scr1! 10 1 0 1) (vstack ctx err 1 (list (box ctx err 2) (chain-leaf ctx err 256 (fc/k-nil))))))
+      (35 (progn (scr1! 10 1 0 2) (box ctx err 1)))
+      (36 (chain-leaf ctx err 257 (box-st ctx err 1257 (vh/sty-wh -2 800) nil)))
+      ((37 38) (chain-leaf ctx err 250 (lazy-full ctx err 2 7 2 640 0 0 (vh/sty-wh 1600 2560) nil)))
+      (else (chain-leaf ctx err 256 (lazy-full ctx err 2 7 1 640 0 0 (vh/sty-wh 1600 2560) nil))))))
+
+;; Cases 40..55 (lay_fill screen/native/depth ordering).
+(def- case-fill ((ctx int) (err int) (c i64)) -> int (!io !ffi)
+  (case c
+    (40 (progn (nine! -1 -1 4) (box ctx err 1)))
+    (41 (progn (scr1! 10 0 0 0) (natives ctx err 1 9)))
+    (42 (progn (scr2! 10 0 0 0 11 1 0 3) (box ctx err 1)))
+    (43 (progn (scr2! 10 1 0 0 10 1 0 3) (box ctx err 1)))
+    (44 (progn (scr2! 4294967296 1 0 0 11 1 0 3) (box ctx err 1)))
+    (45 (progn (scr2! 10 1 0 3 10 1 0 0) (box ctx err 1)))
+    (46 (vstack ctx err 1 (list (chain-leaf ctx err 257 (fc/k-nil)) (natives ctx err 5 9))))
+    (47 (vstack ctx err 1 (list (natives ctx err 5 9) (chain-leaf ctx err 257 (fc/k-nil)))))
+    (48 (vh/t-overflow-box ctx err nil))
+    (49 (progn (scr1! 10 1 0 2) (vh/t-overflow-box ctx err nil)))
+    (50 (progn (scr1! 10 0 0 0) (vh/t-overflow-box ctx err nil)))
+    (51 (progn (scr2! 10 1 0 0 11 1 0 5) (natives ctx err 1 9)))
+    (52 (progn (scr1! 10 0 0 0) (chain-leaf ctx err 257 (fc/k-nil))))
+    (53 (vstack ctx err 1 (list (vh/t-overflow-box ctx err nil) (chain-leaf ctx err 256 (fc/k-nil)))))
+    (54 (progn (scr1! 10 1 0 3) (natives ctx err 1 1)))
+    (else (progn (scr2! 10 1 0 4 11 1 0 2) (natives ctx err 1 7)))))
+
+;; Cases 78..83 (lazy lists & row ordering).
+(def- case-lists ((ctx int) (err int) (c i64)) -> int (!io !ffi)
+  (case c
+    (78 (progn (scr1! 10 1 0 7) (lazy-full ctx err 2 7 1 640 0 0 (vh/sty-wh 1600 2560) nil)))
+    (79 (let ((inner (lazy-full ctx err 4 9 1 640 0 0 (vh/sty-wh 1600 2560) nil)))
+          (vstack ctx err 1 (list (box-st ctx err 3 (vh/sty-wh 1600 2560) (list inner))
+                                  (lazy-full ctx err 5 10 1 640 0 0 (vh/sty-wh 1600 2560) nil)))))
+    (80 (vstack ctx err 1 (list (lazy-full ctx err 4 9 1 640 0 0 (vh/sty-wh 1600 2560) nil)
+                                (lazy-full ctx err 5 10 1 640 0 0 (vh/sty-wh 1600 2560) nil))))
+    (81 (progn (scr1! 10 1 0 7) (lazy-full ctx err 2 7 1000 16 0 0 (vh/sty-wh 1600 9600) nil)))
+    (82 (progn (scr1! 10 1 0 7) (lazy-full ctx err 2 7 2 640 0 0 (vh/sty-wh 1600 2560) nil)))
+    (else (lazy-full ctx err 2 7 1000 16 0 0 (vh/sty-wh 1600 9600) nil))))
+
+;; Style validation cases 56..77: (alien-field . bad-value).
+(def- style-case ((idx i64)) -> (pair i64 i64)
+  (at (vec (cons 0 -2) (cons 0 536870912) (cons 1 -2) (cons 2 -1) (cons 3 536870912) (cons 4 -1)
+           (cons 5 536870912) (cons 6 -1) (cons 6 4097) (cons 7 -1) (cons 7 4097) (cons 8 -2)
+           (cons 8 536870912) (cons 9 -1) (cons 10 -1) (cons 11 -1) (cons 12 536870912) (cons 13 536870912)
+           (cons 14 4) (cons 15 6) (cons 16 4) (cons 16 255))
+      idx))
+
+;; Encode queued presentation screens into el[1..nscr].
+(def- encode-screens ((ctx int) (err int) (el int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (or (fx>= i n) (not (fx= (fc/rd-i32 err 0) 0)))
+    0
+    (let* ((p (fc/ptr-add (fc/c-slot-get-u64 7) (fx* i 32)))
+           (sid (fc/rd-i64-fx p 0))
+           (pk (fc/rd-i64-fx p 8))
+           (bad-t (fc/rd-i64-fx p 16))
+           (rk (fc/rd-i64-fx p 24))
+           (title (vh/t-mk-str-raw ctx (fc/c-slot-get-u64 (if (fx= bad-t 1) 9 13)) 1 err))
+           (root (if (fx= (fc/rd-i32 err 0) 0) (scr-root ctx err rk (fx+ 100 i)) (fc/k-nil))))
+      (if (fx= (fc/rd-i32 err 0) 0)
+        (let ((e (fc/xalloc 32)))
+          (ffi-write-u64 e 0 (fc/val-from-i59 sid))
+          (ffi-write-u64 e 8 (fc/val-from-i59 pk))
+          (ffi-write-u64 e 16 title)
+          (ffi-write-u64 e 24 root)
+          (ffi-write-u64 el (fx* (fx+ 1 i) 8) (vh/t-mk-vec ctx e 4 err))
+          (fc/xfree e))
+        0)
+      (encode-screens ctx err el (fx+ i 1) n))))
+
+;; AOT view callback dispatching all 84 cases.
+(def- app-view ((ctx int) (st int) (out int)) -> i64 (!io !ffi)
+  (let* ((ep (fc/xalloc 4))
+         (el (fc/xalloc 80))
+         (c (fc/c-slot-get 4))
+         (f (fc/c-slot-get 5)))
+    (fc/c-slot-set 6 0)
+    (let ((main-v
+            (cond
+              ((fx< c 20) (case-build ctx ep c))
+              ((fx< c 40) (case-shape ctx ep c f))
+              ((fx< c 56) (case-fill ctx ep c))
+              ((fx< c 78)
+               (let* ((sc (style-case (fx- c 56)))
+                      (kid (box-st ctx ep 2 (vh/sty-set (vh/sty-wh 1600 800) (car sc) (cdr sc)) nil)))
+                 (vstack ctx ep 1 (list kid))))
+              (t (case-lists ctx ep c)))))
+      (ffi-write-u64 el 0 main-v)
+      (let ((nscr (fc/c-slot-get 6)))
+        (encode-screens ctx ep el 0 nscr)
+        (let ((e0 (fc/rd-i32 ep 0)))
+          (if (not (fx= e0 0))
+            (progn (fc/xfree el) (fc/xfree ep) e0)
+            (progn
+              (ffi-write-u64 out 0 (vh/t-mk-vec ctx el (fx+ 1 nscr) ep))
+              (let ((e1 (fc/rd-i32 ep 0)))
+                (fc/xfree el) (fc/xfree ep) e1))))))))
+
+;; Wrap cur in n nested BOX(9, -1, -1) nodes.
+(def- wrap-row-boxes ((ctx int) (err int) (cur int) (n i64)) -> int (!io !ffi)
+  (if (fx<= n 0) cur (wrap-row-boxes ctx err (box-st ctx err 9 (vh/sty-wh -1 -1) (list cur)) (fx- n 1))))
+
+;; AOT render_row callback.
+(def- app-row ((ctx int) (st int) (lid i64) (idx i64) (out int)) -> i64 (!io !ffi)
+  (let* ((ep (fc/xalloc 4))
+         (c (fc/c-slot-get 4))
+         (r (cond
+              ((fx= c 78) (lazy-full ctx ep 0 8 0 640 0 0 (vh/sty-wh -1 -1) nil))
+              ((and (or (fx= c 79) (fx= c 80)) (fx= lid 10)) (bad-text ctx ep 5))
+              ((fx= c 79) (chain-leaf ctx ep 260 (fc/k-nil)))
+              ((fx= c 80) (vh/t-overflow-box ctx ep nil))
+              ((and (or (fx= c 37) (fx= c 38)) (fx= idx 1)) (bad-text ctx ep 5))
+              ((or (fx= c 37) (fx= c 38))
+               (wrap-row-boxes ctx ep (box-st ctx ep 9 (vh/sty-wh -1 -1) nil) (if (fx= c 37) 9 5)))
+              ((fx= c 28)
+               (vh/t-mk-vnode ctx ep 0 idx (vh/sty-wh -1 -1) nil nil (list (cons 2 0) (cons 2 9) (cons 3 0)) nil (fc/k-nil)))
+              (t (box-st ctx ep 0 (vh/sty-wh -1 -1) nil))))
+         (e (fc/rd-i32 ep 0)))
+    (ffi-write-u64 out 0 r)
+    (fc/xfree ep)
+    e))
+
+;; Expected status codes for all 84 cases.
+(def- exp-rc ((c i64)) -> i64
+  (at (vec
+        -24 -24 -24 -24 -24 -24 -24 -24 -24 -24 -24 -24  -1 -24 -24 -24 -24 -24 -24 -24
+         -1  -1  -1  -1  -1   0   0   0   0  -1   0  -1  -1  -1  -1  -1  -1  -1 -24  -1
+         -1  -7  -1 -13  -1  -7  -1  -7  -2  -1  -1 -24  -1  -1  -7  -1  -1  -1  -1  -1
+         -1  -1  -1  -1  -1  -1  -1  -1  -1  -1  -1  -1  -1  -1  -1  -1  -1   0  -2 -24
+        -24  -2  -2 -11)
+      c))
+
+;; Expected output string ("<rc> <hex-or-hash>") for case c, frame f.
+(def- expected-str ((c i64) (f i64)) -> str
+  (let ((rc (exp-rc c))
+        (btn "0 414d42500100010001000000010000000600000001010000000502010000000300090100000064000100620b0100000002050000000c0100000000000000000000000019000080250000"))
+    (cond
+      ((not (fx= rc 0)) (cat (str rc) " "))
+      ((or (fx= c 25) (fx= c 26) (and (fx= c 27) (fx= f 0))) btn)
+      ((and (fx= c 27) (fx= f 1)) "0 414d4250010000000100000002000000020000000b0100000002000000000b010000000307000000")
+      ((and (fx= c 27) (fx= f 2)) "0 414d4250010000000100000003000000020000000b0100000002050000000b010000000300000000")
+      ((fx= c 28) "0 414d42500100010001000000010000000d0000000101000000090102000000000103000000000201000000030007010000000200000000000000070100000003000000010000000b0200000002090000000b0300000002090000000c01000000000000000000000000190000802500000c02000000000000000000000000190000800200000c03000000000000008002000000190000800200000d0100000007000000020000000000000002000000800200000005000000000000000000000000000000000000000000000000000000000000")
+      ((fx= c 30) "0 #10254:54d2e639")
+      ((fx= c 77) "0 414d42500100010001000000010000000700000001010000000101020000000002010000000300070100000002000000000000000c01000000000000000000000000190000802500000c0200000000000000000000004006000020030000")
+      (t ""))))
+
+;; Run frames 0..nf-1 for case c.
+(def- run-frames ((app int) (patch int) (c i64) (f i64) (nf i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= f nf)
+    fails
+    (progn
+      (fc/c-slot-set 5 f)
+      (fc/require! (fx= (fc/c-am-turn-begin app 1) 0) "turn_begin")
+      (fc/c-app-set app 9 6400)
+      (fc/c-app-set app 10 9600)
+      (fc/c-app-set app 11 32)
+      (fc/c-app-set app 12 (fx+ f 1))
+      (let* ((rc (fc/run-cell-turn app (fc/k-nil) nil nil patch))
+             (ok (fx= rc 2))
+             (line (if ok
+                     (let ((s (cat "0 " (vh/fnv1a-patch-text (ffi-read-ptr patch 16) (fc/rd-u32 patch 24)))))
+                       (fc/require! (fx= (fc/c-am-commit app (fc/rd-u64 patch 0)) 0) "commit")
+                       s)
+                     (cat (str rc) " ")))
+             (want (expected-str c f))
+             (nfails (if (equal want line)
+                       fails
+                       (progn
+                         (print-err (cat "[FAIL] R60 case " (str c) " frame " (str f) "\n  want " want "\n  got  " line))
+                         (fx+ fails 1)))))
+        (run-frames app patch c (fx+ f 1) nf nfails)))))
+
+;; Run all 84 R60 cases sequentially.
+(def- run-cases ((slab int) (slab-sz int) (vt int) (row-cb int) (patch int) (c i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= c 84)
+    fails
+    (progn
+      (fc/c-slot-set 4 c)
+      (ffi-write-ptr vt 56 (if (or (fx= c 21) (fx= c 23) (fx= c 82)) 0 row-cb))
+      (let ((app (fc/c-am-init-cfg-prof 2 0 slab slab-sz (fc/c-slab-preset 3))))
+        (fc/require! (and (not (= app 0)) (fx= (fc/c-am-reg-aot app vt) 0)) "init+reg")
+        (let ((nfails (run-frames app patch c 0 (if (fx= c 27) 3 1) fails)))
+          (fc/c-am-destroy app)
+          (run-cases slab slab-sz vt row-cb patch (fx+ c 1) nfails))))))
+
+;; Entrypoint for R60 C core whole-view admission order parity suite.
+(def main () -> i64 (!io !ffi)
+  (let* ((desc (fc/alloc-u8-list (list 0 0 0)))
+         (vt (fc/xalloc 72))
+         (slab-sz (fc/c-am-req-bytes))
+         (slab (fc/c-malloc slab-sz))
+         (patch (fc/xalloc 72))
+         (scr-buf (fc/xalloc (fx* 9 32)))
+         (cfg-buf (fc/xalloc 8192))
+         (s-bad (fc/alloc-u8-list (list 255)))
+         (s-ok (fc/alloc-bytes-from-str "ok"))
+         (s-a (fc/alloc-bytes-from-str "a"))
+         (s-b (fc/alloc-bytes-from-str "b"))
+         (s-t (fc/alloc-bytes-from-str "t"))
+         (s-map (fc/alloc-bytes-from-str "map.view"))
+         (row-cb (ffi-callback app-row ((ctx c-ptr) (st u64) (lid i64) (idx i64) (out c-ptr)) -> i32)))
+    (fc/require! (not (= slab 0)) "slab malloc")
+    (ffi-memset cfg-buf 120 8192)
+    (fc/c-slot-set-u64 7 scr-buf) (fc/c-slot-set-u64 8 cfg-buf) (fc/c-slot-set-u64 9 s-bad)
+    (fc/c-slot-set-u64 10 s-ok) (fc/c-slot-set-u64 11 s-a) (fc/c-slot-set-u64 12 s-b)
+    (fc/c-slot-set-u64 13 s-t) (fc/c-slot-set-u64 14 s-map)
+    (fc/wr-u32! vt 0 1)
+    (ffi-write-u64 vt 8 (fc/c-am-schema-hash desc 3))
+    (ffi-write-ptr vt 16 desc)
+    (fc/wr-u32! vt 24 3)
+    (ffi-write-ptr vt 32 (ffi-callback vh/cb-init-nil ((ctx c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 40 (ffi-callback vh/cb-update-invalid ((ctx c-ptr) (st u64) (ev u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 48 (ffi-callback app-view ((ctx c-ptr) (st u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 56 row-cb)
+    (let ((fails (run-cases slab slab-sz vt row-cb patch 0 0)))
+      (fc/xfree s-map) (fc/xfree s-t) (fc/xfree s-b) (fc/xfree s-a) (fc/xfree s-ok) (fc/xfree s-bad)
+      (fc/xfree cfg-buf) (fc/xfree scr-buf) (fc/xfree patch) (fc/xfree slab) (fc/xfree vt) (fc/xfree desc)
+      (print (cat "[" (if (fx= fails 0) "PASS" "FAIL") "] R60 C core whole-view admission order: 84 cases, " (str fails) " mismatches"))
+      (if (fx= fails 0) 0 1))))

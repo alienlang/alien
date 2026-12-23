@@ -1,0 +1,239 @@
+;;; tests/touch/c11/test_phase0_c.aln -- Pure-Alien Phase 0 frozen C11 contract tests
+;;; and golden vectors (standalone header-only mode with -DAM_TEST_ONLY_PHASE0).
+
+;; Direct libc & Phase 0 ABI bridge (no am_*.c dependency).
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c p0-in-range "am_t_p0_in_range" ((v i64)) -> i32)
+(extern-c p0-mob-bin "am_t_p0_mob_bin" ((op i32) (a i64) (b i64) (r c-ptr)) -> i32)
+(extern-c p0-muldiv-u64 "am_t_p0_muldiv_u64" ((a u64) (b u64) (c u64)) -> u64)
+(extern-c p0-val-from "am_t_p0_val_from_i59" ((v i64)) -> u64)
+(extern-c p0-val-to "am_t_p0_val_to_i59" ((v u64)) -> i64)
+(extern-c p0-val-pred "am_t_p0_val_pred" ((w i32) (v u64)) -> i32)
+(extern-c p0-utf8-valid "am_t_p0_utf8_valid" ((s c-ptr) (n u64)) -> i32)
+(extern-c p0-utf8-cps "am_t_p0_utf8_cps" ((s c-ptr) (n u64)) -> u32)
+(extern-c p0-utf8-trunc "am_t_p0_utf8_trunc" ((s c-ptr) (n u64) (mb u64)) -> u64)
+(extern-c p0-sha256 "am_t_p0_sha256" ((d c-ptr) (n u64) (out c-ptr)) -> void)
+(extern-c p0-hmac "am_t_p0_hmac_sha256" ((k c-ptr) (kn u64) (d c-ptr) (dn u64) (out c-ptr)) -> void)
+(extern-c p0-ct-memeq "am_t_p0_ct_memeq" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c p0-lazy-phys "am_t_p0_lazy_phys" ((sc i32)) -> i64)
+(extern-c p0-lazy-max "am_t_p0_lazy_max_rows" ((sc i32) (ih i32)) -> u32)
+(extern-c p0-lazy-worst "am_t_p0_lazy_worst_vis" ((tot u32) (vh i32) (ih i32)) -> u32)
+(extern-c p0-lazy-cov "am_t_p0_lazy_covered"
+  ((sy i64) (vh i64) (ih i64) (wb i64) (sp i64) (lb i64) (ch i64)) -> i32)
+(extern-c p0-wr-u32 "am_t_p0_wr_u32" ((b c-ptr) (v u32)) -> void)
+(extern-c p0-rd-u32 "am_t_p0_rd_u32" ((b c-ptr)) -> u32)
+(extern-c p0-wr-i64 "am_t_p0_wr_i64" ((b c-ptr) (v i64)) -> void)
+(extern-c p0-rd-i64 "am_t_p0_rd_i64" ((b c-ptr)) -> i64)
+(extern-c p0-bc-call "am_t_p0_bc_call" ((op u32) (d u32) (b u32) (f u32)) -> u32)
+(extern-c p0-bc-field "am_t_p0_bc_field" ((w i32) (word u32)) -> u32)
+(extern-c p0-arena-raw "am_t_p0_arena_alloc_raw" ((ar c-ptr) (sz u64)) -> c-ptr)
+(extern-c p0-arena-obj "am_t_p0_arena_alloc_obj" ((ar c-ptr) (tag u32) (sz u32)) -> c-ptr)
+(extern-c p0-arena-obj-uninit "am_t_p0_arena_alloc_obj_uninit" ((ar c-ptr) (tag u32) (sz u32)) -> c-ptr)
+(extern-c p0-prof "am_t_p0_profile_fn" ((w i32) (prof u32) (a u32) (b i32)) -> i32)
+(extern-c p0-const "am_t_p0_const" ((id i32)) -> i64)
+
+;; Fail-closed assertion.
+(def- need! ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_phase0_c: " msg)) (error msg))))
+
+;; Allocate zeroed C memory.
+(def- xalloc ((n i64)) -> int (!io !ffi)
+  (let ((p (c-calloc 1 n)))
+    (need! (not (= p 0)) "OOM")
+    p))
+
+;; Write a list of bytes into a freshly allocated C buffer.
+(def- fill-bytes ((p int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-u8 p i (car xs)) (fill-bytes p (fx+ i 1) (cdr xs)))))
+
+(def- mk-bytes ((xs (list i64))) -> int (!io !ffi)
+  (let ((p (xalloc (len xs)))) (fill-bytes p 0 xs) p))
+
+(def- mk-str-buf ((s str)) -> int (!io !ffi)
+  (let* ((n (len s)) (p (xalloc (fx+ n 1))))
+    (if (fx> n 0) (ffi-write-bytes p n s) nil)
+    p))
+
+;; Check AmVal roundtrip for all i59 boundary values.
+(def- check-amval-cases ((xs (list i64))) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (let* ((x (car xs)) (v (p0-val-from x)))
+      (need! (and (fx= (p0-val-pred 0 v) 1) (fx= (p0-val-to v) x)) (cat "amval " (str x)))
+      (check-amval-cases (cdr xs)))))
+
+;; Verify I_MOB 59-bit checked math, muldiv, and AmVal tagging.
+(def- test-i-mob-and-amval () -> i64 (!io !ffi)
+  (let* ((imin (p0-const 2))
+         (imax (p0-const 3))
+         (rp (xalloc 8)))
+    (need! (and (fx= (p0-in-range imin) 1) (fx= (p0-in-range imax) 1)) "in_range bounds")
+    (need! (and (fx= (p0-in-range (fx- imin 1)) 0) (fx= (p0-in-range (fx+ imax 1)) 0)) "out_of_range")
+    (need! (and (fx= (p0-mob-bin 0 imax 0 rp) 1) (fx= (ffi-read-i64-fx rp 0) imax) (fx= (p0-mob-bin 0 imax 1 rp) 0)) "add")
+    (need! (and (fx= (p0-mob-bin 1 imin 1 rp) 0) (fx= (p0-mob-bin 1 imin 0 rp) 1) (fx= (ffi-read-i64-fx rp 0) imin)) "sub")
+    (need! (and (fx= (p0-mob-bin 2 imin 1 rp) 1) (fx= (ffi-read-i64-fx rp 0) imin)) "mul 1")
+    (need! (and (fx= (p0-mob-bin 2 -144115188075855872 2 rp) 1) (fx= (ffi-read-i64-fx rp 0) imin)) "mul min")
+    (need! (and (fx= (p0-mob-bin 2 imin -1 rp) 0) (fx= (p0-mob-bin 2 imax 2 rp) 0)) "mul ovf")
+    (need! (and (fx= (p0-mob-bin 2 0 imin rp) 1) (fx= (ffi-read-i64-fx rp 0) 0)) "mul 0")
+    (need! (and (fx= (p0-mob-bin 3 10 0 rp) -3) (fx= (p0-mob-bin 3 imin -1 rp) -2)) "div err")
+    (need! (and (fx= (p0-mob-bin 3 -7 2 rp) 0) (fx= (ffi-read-i64-fx rp 0) -3)
+                (fx= (p0-mob-bin 4 imin -1 rp) 0) (fx= (ffi-read-i64-fx rp 0) 0)) "div/mod")
+    (need! (and (fx= (p0-mob-bin 4 10 0 rp) -3) (fx= (p0-mob-bin 4 -7 2 rp) 0) (fx= (ffi-read-i64-fx rp 0) -1)) "mod2")
+    (need! (and (fx= (p0-mob-bin 5 1 58 rp) -2) (fx= (p0-mob-bin 5 -1 58 rp) 0) (fx= (ffi-read-i64-fx rp 0) imin)) "shl58")
+    (need! (and (fx= (p0-mob-bin 5 1 57 rp) 0) (fx= (ffi-read-i64-fx rp 0) 144115188075855872)) "shl57")
+    (need! (and (fx= (p0-mob-bin 5 1 -1 rp) -4) (fx= (p0-mob-bin 5 1 59 rp) -4)) "shl shift")
+    (need! (and (fx= (p0-mob-bin 6 -1 1 rp) 0) (fx= (ffi-read-i64-fx rp 0) -1)
+                (fx= (p0-mob-bin 6 -3 1 rp) 0) (fx= (ffi-read-i64-fx rp 0) -2)) "shra1")
+    (need! (and (fx= (p0-mob-bin 6 imin 58 rp) 0) (fx= (ffi-read-i64-fx rp 0) -1)
+                (fx= (p0-mob-bin 6 imax 58 rp) 0) (fx= (ffi-read-i64-fx rp 0) 0)) "shra58")
+    (need! (and (fx= (p0-mob-bin 7 -1 1 rp) 0) (fx= (ffi-read-i64-fx rp 0) imax)
+                (fx= (p0-mob-bin 7 -1 0 rp) 0) (fx= (ffi-read-i64-fx rp 0) -1)
+                (fx= (p0-mob-bin 7 -1 58 rp) 0) (fx= (ffi-read-i64-fx rp 0) 1)) "shrl")
+    (need! (= (p0-muldiv-u64 1099511627776 1099511627776 1073741824) 1125899906842624) "muldiv1")
+    (need! (= (p0-muldiv-u64 1000000000000 999999999999 1000000000000) 999999999999) "muldiv2")
+    (check-amval-cases
+      (list 0 1 -1 42 -42 32767 -32768 -536870912 536870911 imin imax (fx+ imin 1) (fx- imax 1)))
+    (need! (and (fx= (p0-val-pred 1 1) 1) (fx= (p0-val-pred 2 17) 1) (fx= (p0-val-pred 2 9) 1)) "nil/bool")
+    (need! (and (fx= (p0-val-pred 3 1) 0) (fx= (p0-val-pred 3 9) 0)
+                (fx= (p0-val-pred 3 17) 1) (fx= (p0-val-pred 3 (p0-val-from 0)) 1)) "truthy")
+    (c-free rp)
+    0))
+
+;; Verify UTF-8, SHA-256, HMAC-SHA256, LazyList math, wire helpers, BC CALL, and arena overflow guards.
+(def- test-utf8-crypto-lazy-wire () -> i64 (!io !ffi)
+  (let* ((s-nul (mk-bytes (list 97 0 98 240 159 154 128)))
+         (b1 (mk-bytes (list 192 175)))
+         (b2 (mk-bytes (list 237 160 128)))
+         (b3 (mk-bytes (list 240 159 154)))
+         (dig (xalloc 32))
+         (buf (xalloc 16))
+         (exp-sha (mk-bytes (list 186 120 22 191 143 1 207 234 65 65 64 222 93 174 34 35
+                                  176 3 97 163 150 23 122 156 180 16 255 97 242 0 21 173)))
+         (exp-hmac (mk-bytes (list 91 220 193 70 191 96 117 78 106 4 36 38 8 149 117 199
+                                   90 0 63 8 157 39 57 131 157 236 88 185 100 236 56 67)))
+         (abc (mk-str-buf "abc"))
+         (jefe (mk-str-buf "Jefe"))
+         (wdyw (mk-str-buf "what do ya want for nothing?")))
+    (need! (and (fx= (p0-utf8-valid s-nul 7) 1) (fx= (p0-utf8-cps s-nul 7) 4)) "utf8 valid")
+    (need! (and (= (p0-utf8-trunc s-nul 7 5) 3) (= (p0-utf8-trunc s-nul 7 7) 7)) "utf8 trunc")
+    (need! (and (fx= (p0-utf8-valid b1 2) 0) (fx= (p0-utf8-valid b2 3) 0) (fx= (p0-utf8-valid b3 3) 0)) "utf8 bad")
+    (p0-sha256 abc 3 dig)
+    (need! (fx= (p0-ct-memeq dig exp-sha 32) 1) "sha256")
+    (p0-hmac jefe 4 wdyw 28 dig)
+    (need! (fx= (p0-ct-memeq dig exp-hmac 32) 1) "hmac")
+    (let ((sp (p0-lazy-phys 16)))
+      (need! (and (fx= sp 67108864) (fx= (p0-lazy-max 16 16) 256) (fx= (p0-lazy-max 128 65536) 64)) "lazy phys")
+      (need! (and (fx= (p0-lazy-max 0 16) 0) (fx= (p0-lazy-max 16 0) 0) (fx= (p0-lazy-max -16 16) 0)) "lazy 0")
+      (need! (and (fx= (p0-lazy-worst 1000 0 16) 0) (fx= (p0-lazy-worst 1000 100 0) 0)
+                  (fx= (p0-lazy-worst 1000 100 -16) 0) (fx= (p0-lazy-worst 257 8192 32) 257)) "lazy worst")
+      (need! (fx= (p0-lazy-cov 134217728 268435456 0 0 sp 0 0) 1) "lazy cov1")
+      (need! (and (fx= (p0-lazy-cov 1600 1600 160 0 sp 0 160) 0)
+                  (fx= (p0-lazy-cov 0 1600 160 0 sp 0 160) 1)) "lazy cov2"))
+    (let ((m-ambp (p0-const 4)) (imin (p0-const 2)))
+      (p0-wr-u32 buf m-ambp)
+      (need! (and (fx= (ffi-read-u8 buf 0) 65) (fx= (ffi-read-u8 buf 1) 77)
+                  (fx= (ffi-read-u8 buf 2) 66) (fx= (ffi-read-u8 buf 3) 80)
+                  (fx= (p0-rd-u32 buf) m-ambp)) "wire u32")
+      (p0-wr-i64 buf imin)
+      (need! (fx= (p0-rd-i64 buf) imin) "wire i64"))
+    (let ((w (p0-bc-call 23 63 12 4095)))
+      (need! (and (fx= (p0-bc-field 0 w) 23) (fx= (p0-bc-field 1 w) 63)
+                  (fx= (p0-bc-field 2 w) 12) (fx= (p0-bc-field 3 w) 4095)) "bc call"))
+    (let ((abuf (xalloc 64)) (bad-base (xalloc 32)) (bad-used (xalloc 32)) (ok-ar (xalloc 32)))
+      ;; bad_base = { NULL, 64, 0, AM_ARENA_FRAME(0) }
+      (ffi-write-ptr bad-base 0 0) (ffi-write-u64 bad-base 8 64) (ffi-write-u64 bad-base 16 0) (ffi-write-u8 bad-base 24 0)
+      ;; bad_used = { abuf, 64, 72, AM_ARENA_FRAME(0) }
+      (ffi-write-ptr bad-used 0 abuf) (ffi-write-u64 bad-used 8 64) (ffi-write-u64 bad-used 16 72) (ffi-write-u8 bad-used 24 0)
+      ;; ok_ar = { abuf, 64, 0, AM_ARENA_FRAME(0) }
+      (ffi-write-ptr ok-ar 0 abuf) (ffi-write-u64 ok-ar 8 64) (ffi-write-u64 ok-ar 16 0) (ffi-write-u8 ok-ar 24 0)
+      (need! (and (= (p0-arena-raw 0 8) 0) (= (p0-arena-obj 0 2 8) 0) (= (p0-arena-obj-uninit 0 2 8) 0)
+                  (= (p0-arena-raw bad-base 8) 0) (= (p0-arena-obj bad-base 2 8) 0) (= (p0-arena-obj-uninit bad-base 2 8) 0)
+                  (= (p0-arena-raw bad-used 8) 0) (= (p0-arena-obj bad-used 2 8) 0) (= (p0-arena-obj-uninit bad-used 2 8) 0))
+             "bad arenas")
+      (need! (and (= (p0-arena-obj ok-ar 2 4294967295) 0) (= (p0-arena-obj-uninit ok-ar 2 4294967295) 0)
+                  (= (p0-arena-obj ok-ar 2 4294967289) 0) (= (p0-arena-obj-uninit ok-ar 2 4294967289) 0)
+                  (= (ffi-read-u64 ok-ar 16) 0))
+             "arena wrap")
+      (c-free ok-ar) (c-free bad-used) (c-free bad-base) (c-free abuf))
+    (c-free wdyw) (c-free jefe) (c-free abc) (c-free exp-hmac) (c-free exp-sha)
+    (c-free buf) (c-free dig) (c-free b3) (c-free b2) (c-free b1) (c-free s-nul)
+    0))
+
+;; Check prop i32 valid ranges.
+(def- check-prop-ranges ((rs (list (vec i64)))) -> i64 (!io !ffi)
+  (if (null rs)
+    0
+    (let* ((r (car rs)) (id (at r 0)) (lo (at r 1)) (hi (at r 2)))
+      (need! (and (fx= (p0-prof 10 0 id (fx- lo 1)) 0) (fx= (p0-prof 10 0 id lo) 1)
+                  (fx= (p0-prof 10 0 id hi) 1) (fx= (p0-prof 10 0 id (fx+ hi 1)) 0))
+             (cat "prop range " (str id)))
+      (check-prop-ranges (cdr rs)))))
+
+;; Verify protocol profile admission matrices and UI_V1 constants.
+(def- test-profiles-and-ui-v1 () -> i64 (!io !ffi)
+  (progn
+    (need! (and (fx= (p0-const 20) 0) (fx= (p0-const 21) 1) (fx= (p0-const 22) 2)
+                (fx= (p0-const 23) -30) (fx= (p0-const 24) -31) (fx= (p0-const 25) 12)
+                (fx= (p0-const 26) 12) (fx= (p0-const 27) 13) (fx= (p0-const 28) 864)
+                (fx= (p0-const 29) 23) (fx= (p0-prof 9 0 23 0) 256) (fx= (p0-const 30) 29)
+                (fx= (p0-const 31) 108) (fx= (p0-const 32) 109) (fx= (p0-const 33) 15)
+                (fx= (p0-const 34) 16) (fx= (p0-const 35) 17) (fx= (p0-const 36) 18)
+                (fx= (p0-const 37) 6) (fx= (p0-const 38) 32)) "ui_v1 consts")
+    (need! (and (fx= (p0-prof 0 0 0 0) 1) (fx= (p0-prof 0 1 0 0) 1)
+                (fx= (p0-prof 0 2 0 0) 1) (fx= (p0-prof 0 3 0 0) 0)) "profile_valid")
+    (need! (and (fx= (p0-prof 1 0 0 0) 12) (fx= (p0-prof 1 1 0 0) 12) (fx= (p0-prof 1 2 0 0) 13)) "view_count")
+    (need! (and (fx= (p0-prof 2 0 12 0) 0) (fx= (p0-prof 2 1 12 0) 0) (fx= (p0-prof 2 2 12 0) 1)) "native_admitted")
+    (need! (and (fx= (p0-prof 3 0 17 0) 1) (fx= (p0-prof 3 0 18 0) 0)
+                (fx= (p0-prof 3 1 22 0) 1) (fx= (p0-prof 3 1 23 0) 0)
+                (fx= (p0-prof 3 2 30 0) 1) (fx= (p0-prof 3 2 31 0) 1)
+                (fx= (p0-prof 3 2 32 0) 1) (fx= (p0-prof 3 2 33 0) 0)) "prop_i32")
+    (need! (and (fx= (p0-prof 3 0 (p0-const 39) 0) 0) (fx= (p0-prof 3 1 (p0-const 39) 0) 0)
+                (fx= (p0-prof 3 0 (p0-const 41) 0) 0) (fx= (p0-prof 3 1 (p0-const 41) 0) 0)) "input/focused")
+    (need! (and (fx= (p0-prof 9 0 (p0-const 39) 0) 0) (fx= (p0-prof 9 0 (p0-const 40) 0) 0)
+                (fx= (p0-prof 9 0 (p0-const 41) 0) 0) (fx= (p0-prof 10 0 33 0) 0)) "defaults")
+    (need! (and (fx= (p0-prof 4 0 105 0) 1) (fx= (p0-prof 4 0 106 0) 0)
+                (fx= (p0-prof 4 1 107 0) 1) (fx= (p0-prof 4 1 108 0) 0)
+                (fx= (p0-prof 4 2 109 0) 1) (fx= (p0-prof 4 2 110 0) 0)) "prop_str")
+    (need! (and (fx= (p0-prof 5 0 10 0) 0) (fx= (p0-prof 6 0 0 10) 0)
+                (fx= (p0-prof 5 1 10 0) 0) (fx= (p0-prof 6 1 0 10) 0)
+                (fx= (p0-prof 5 2 10 0) 0) (fx= (p0-prof 6 2 0 10) 0)) "hole10")
+    (need! (and (fx= (p0-prof 5 0 9 0) 1) (fx= (p0-prof 5 0 11 0) 0)
+                (fx= (p0-prof 5 1 14 0) 1) (fx= (p0-prof 5 1 15 0) 0)
+                (fx= (p0-prof 5 2 19 0) 1) (fx= (p0-prof 5 2 20 0) 0)) "ev_admitted")
+    (need! (and (fx= (p0-prof 5 0 19 0) 0) (fx= (p0-prof 5 1 19 0) 0)
+                (fx= (p0-prof 6 2 0 19) 0) (fx= (p0-prof 6 2 12 19) 0)) "lifecycle")
+    (need! (and (fx= (p0-prof 6 2 0 18) 0) (fx= (p0-prof 6 2 12 18) 1)
+                (fx= (p0-prof 6 2 7 15) 1) (fx= (p0-prof 6 1 7 15) 0)) "bindable")
+    (need! (and (fx= (p0-prof 7 0 6 0) 0) (fx= (p0-prof 7 1 6 0) 0) (fx= (p0-prof 7 2 6 0) 1)) "eff")
+    (need! (and (fx= (p0-prof 8 0 0 0) 31) (fx= (p0-prof 8 1 0 0) 31) (fx= (p0-prof 8 2 0 0) 63)) "cap_mask")
+    (check-prop-ranges
+      (list (vec 30 0 4) (vec 31 0 4) (vec 32 0 1) (vec 23 16 4096)
+            (vec 26 -5760 5760) (vec 27 0 10000) (vec 28 0 3) (vec 29 0 2)))))
+
+;; Print the 20 frozen Phase 0 protocol IDs for --dump-ids mode.
+(def- dump-ids-loop ((ks (list str)) (i i64)) -> i64 (!io !ffi)
+  (if (null ks)
+    0
+    (progn
+      (print (cat (car ks) "=" (str (p0-const i))))
+      (dump-ids-loop (cdr ks) (fx+ i 1)))))
+
+;; Entrypoint supporting both `--dump-ids` and full contract verification.
+(def main () -> i64 (!io !ffi)
+  (let ((args (sys-argv)))
+    (if (and (> (len args) 1) (equal (nth 1 args) "--dump-ids"))
+      (dump-ids-loop
+        (list "AM_OK" "AM_ERR_RELOAD_SEQ" "AM_I_MOB_MIN" "AM_I_MOB_MAX"
+              "AM_MAGIC_AMBP" "AM_MAGIC_AMEV" "AM_MAGIC_AMEF" "AM_MAGIC_AMMQ"
+              "AM_MAGIC_AMMR" "AM_MAGIC_AMST" "AM_MAGIC_AMBC" "AM_AMBP_HDR_SIZE"
+              "AM_AMEV_REC_HDR_SIZE" "AM_AMMQ_HDR_SIZE" "AM_AMBC_HDR_SIZE"
+              "AM_BP_SCROLL_RESTORE" "AM_PROP_SCROLL_CONTENT_H" "AM_PROP_TEST_ID"
+              "AM_OP_COUNT" "AM_MAX_PRESENT_DEPTH")
+        0)
+      (progn
+        (test-i-mob-and-amval)
+        (test-utf8-crypto-lazy-wire)
+        (test-profiles-and-ui-v1)
+        (print "[PASS] Phase 0 C11 contracts, I_MOB math, AmVal, UTF-8, SHA-256/HMAC, LazyList math, UI_V1 profiles")
+        0))))

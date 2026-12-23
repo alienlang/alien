@@ -100,7 +100,8 @@ Alongside AlienTouch's four compiled `MIR-Mob` backends (`AMBC v1`, C11 AOT, ARM
 
 ## 4. Verification & Parity Plan
 
-### 4.1 5-Engine Semantic Parity & Conformance Harness (`tests/touch/test_native_codegen_parity.aln`)
+<a id="41-5-engine-semantic-parity--conformance-harness-teststouchtest_native_codegen_parityaln"></a>
+### 4.1 5-Engine Semantic Parity & Conformance Harness (`tests/touch/aot/test_native_codegen_parity.aln`)
 
 Wired into `tests/touch/run_touch_tests.aln`, reporting all 5 engines separately (`AMBC v1`, `C11 AOT`, `ARM64 AOT`, `Swift 6`, `Kotlin JVM`).
 
