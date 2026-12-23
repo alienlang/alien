@@ -8,8 +8,9 @@
 ;;; OP-LOAD plan (host mmap, small read, chunk streaming, sealed open/unseal), the OP-MAINTAIN checkpoint
 ;;; persist plan (chunk streaming, write, flush, readback or mmap attach, seal + reopen verify), the WAL rotation
 ;;; plan (rotate-start, deferred or eager open-end, plain or sealed log header and manifest slot, publish, and the
-;;; manifest-failed / poison policy), and the open-phase scan plan (engine file list growth, OP-INSPECT rounds and
-;;; suspect batches, OP-OPEN-DEFS, OP-LOAD, and the OP-LOAD finalize) from ext/db_mobile/core/adm_core.c.
+;;; manifest-failed / poison policy), the open-phase scan plan (engine file list growth, OP-INSPECT rounds and
+;;; suspect batches, OP-OPEN-DEFS, OP-LOAD, and the OP-LOAD finalize), and the durable write / sync reply
+;;; transitions (Section 11) from ext/db_mobile/core/adm_core.c.
 ;;; Leaves never call C; the C shell performs each requested bounded pread, CRC32C span, structural validator,
 ;;; store, seal, or engine call.
 
@@ -413,7 +414,6 @@
     (ptr-put-i64! v 1 a0)
     (ptr-put-i64! v 2 a1)
     (return 1)))
-
 
 ;; ---------------------------------------------------------------------------
 ;; Section 5: Engine File-Name Validator & Checkpoint Response Name Extraction
@@ -1877,3 +1877,40 @@
     (if (not (ptr-null? rq)) (set! k (call-leaf adm_s_os_step ws rc rq)))
     (if (!= k 1) (ptr-put-i64! ws 0 -1))
     (return k)))
+
+;; ---------------------------------------------------------------------------
+;; Section 11: Durable write and sync reply transitions
+;; ---------------------------------------------------------------------------
+
+;; Validate the parser's {lsn, offset, length, flush} before C forms a frame pointer.
+;; A sync without a positive LSN and nonempty frame is a no-op; a write must append.
+(def- adm_s_durable_frame ((op i64) (bl i64) (v (ptr i64))) -> i64
+  (if (or (ptr-null? v) (< bl 1) (> bl 4194284)) (return -1))
+  (let ((lsn i64 (ptr-load-i64 v 0)) (off i64 (ptr-load-i64 v 1)) (n i64 (ptr-load-i64 v 2))
+        (flush i64 (ptr-load-i64 v 3)))
+    (if (or (< n 0) (< off 0) (> off (- bl n)) (< flush 0) (> flush 1)) (return -2))
+    (if (or (<= lsn 0) (= n 0)) (return (if (= op 0) -2 0)))
+    (return 6)))
+
+;; op: write 0 or sync 48..52. Phase 0/1 -> deliver 0, rotate probe 1, parse 3..5; 2 -> retry 2 or deliver;
+;; 3 -> append 6 or deliver. Errors are negative.
+(def adm_s_durable_plan ((op i64) (phase i64) (rc i64) (bl i64) (v (ptr i64))) -> i64
+  (if (and (!= op 0) (or (< op 48) (> op 52))) (return -1))
+  (if (or (= phase 0) (= phase 1))
+    (progn
+      (if (or (< rc 0) (> rc 4294967295)) (return -1))
+      (if (and (= phase 0) (= rc 109)) (return 1))
+      (if (or (!= rc 0) (= op 52)) (return 0))
+      (return
+        (cond
+          ((= op 0) 3)
+          ((<= op 49) 4)
+          (t 5)))))
+  (if (= phase 2)
+    (progn
+      (if (or (> rc 0) (< rc -2147483648)) (return -1))
+      (if (= rc 0) (return 2))
+      (return (if (= (call-leaf adm_s_rw_fatal rc) 1) rc 0))))
+  (if (or (!= phase 3) (= op 52) (< rc 0) (> rc 1)) (return -1))
+  (if (= rc 0) (return -2))
+  (return (call-leaf adm_s_durable_frame op bl v)))
