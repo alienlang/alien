@@ -1813,6 +1813,7 @@
       (list "m40_cuda_moe_gate_dispatch_test" "tests/ml/llm/m40_cuda_moe_gate_dispatch_test.aln" "xa-cli-main" "M40_CUDA_MOE_GATE_DISPATCH_CPU_PASS")
       (list "m41_cuda_fused_flash_decode_test" "tests/ml/llm/m41_cuda_fused_flash_decode_test.aln" "xa-cli-main" "M41_CUDA_FUSED_FLASH_DECODE_CPU_PASS")
       (list "m42_pr1_cuda_ops_test" "tests/ml/m42_pr1_cuda_ops_test.aln" "xa-cli-main" "M42_PR1_CUDA_OPS_CPU_PASS")
+      (list "m45_wip_sweeper_pure_aln_test" "tests/ml/m45_wip_sweeper_pure_aln_test.aln" "xa-cli-main" "M45_WIP_SWEEPER_CPU_PASS")
       (list "m38_cuda_gbdt_multitask_test" "tests/ml/recsys/m38_cuda_gbdt_multitask_test.aln" "main" "M38_CUDA_GBDT_MULTITASK_CPU_PASS")
       (list "m34_cuda_gbdt_hist_leafwise_test" "tests/ml/recsys/m34_cuda_gbdt_hist_leafwise_test.aln" "main" "M34_CUDA_GBDT_HIST_LEAFWISE_CPU_PASS")
       (list "m27_cuda_recsys_loss_test" "tests/ml/recsys/m27_cuda_recsys_loss_test.aln" "main" "M27_CUDA_RECSYS_LOSS_PASS")
