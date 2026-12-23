@@ -561,7 +561,7 @@
        (print (cat "[FAIL] " desc ": failure line reported"))
        (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
        (cons p-cnt (fx+ f-cnt 1)))
-      ((and (stringp marker) (not (strict-stdout-lines-p (s/split-lines stdout) marker)))
+      ((and (stringp marker) (not (strict-stdout-lines-p (s/split-str stdout "\n") marker)))
        (print (cat "[FAIL] " desc ": missing exact stdout marker " marker))
        (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
        (cons p-cnt (fx+ f-cnt 1)))
@@ -577,17 +577,25 @@
 (def run-line-check (repo-dir desc argv env-pairs line tally) (!io !exec)
   (run-check-with repo-dir desc argv env-pairs line t tally))
 
+;; Runs strict zero-caps -O2 --opt-notes --fail-on-opt-fallback on module file for both x86-64-linux and aarch64-linux,
+;; optionally restricting to comma-separated --opt-notes-fn names when fns is a string.
+(def- run-opt-fallback-dual-fn (repo-dir alien label file fns tally) (!io !exec)
+  (let ((extra (if (stringp fns) (list "--opt-notes-fn" fns) nil)))
+    (->> tally
+      (run-marker-check repo-dir (cat label " x86-64 -O2 --opt-notes --fail-on-opt-fallback")
+        (append (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
+                      "--opt-notes" "--fail-on-opt-fallback")
+                (append extra (list "--lib-dir" "lib" "--file" file)))
+        nil nil)
+      (run-marker-check repo-dir (cat label " aarch64 -O2 --opt-notes --fail-on-opt-fallback")
+        (append (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
+                      "--opt-notes" "--fail-on-opt-fallback")
+                (append extra (list "--lib-dir" "lib" "--file" file)))
+        nil nil))))
+
 ;; Runs strict zero-caps -O2 --opt-notes --fail-on-opt-fallback on module file for both x86-64-linux and aarch64-linux.
 (def- run-opt-fallback-dual ((repo-dir str) (alien str) (label str) (file str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (->> tally
-    (run-marker-check repo-dir (cat label " x86-64 -O2 --opt-notes --fail-on-opt-fallback")
-      (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
-            "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
-      nil nil)
-    (run-marker-check repo-dir (cat label " aarch64 -O2 --opt-notes --fail-on-opt-fallback")
-      (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
-            "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
-      nil nil)))
+  (run-opt-fallback-dual-fn repo-dir alien label file nil tally))
 
 ;; Returns the alien CLI flags of a test mode: 'o1, 'o2, 'o1gc or 'o2gc (64 KiB GC heap).
 (def mode-flags (mode)
@@ -3067,9 +3075,11 @@
                                        "--caps" "io,try" "--verify-ir" "--lib-dir" "lib" "--file" wsrc "--out-obj" out)
                                  nil nil t0)))
                       (if (sh/file-p out)
-                        (run-marker-check repo-dir (cat "html5_regress main-u64 wasm32 compact/no-tail-call " opt " (node wasi)")
-                          (list node runner out) nil "REGRESS_U64_OK" t1)
-                        t1)))))
+                        (run-strict-marker-check repo-dir (cat "html5_regress main-u64 wasm32 compact/no-tail-call " opt " (node wasi)")
+                          (list node runner out) nil "REGRESS_U64_OK html-decode-until-lt differential and word-offset probes" t1)
+                        (progn
+                          (print (cat "[FAIL] html5_regress main-u64 wasm32 compact/no-tail-call " opt " (node wasi): missing artifact " out))
+                          (cons (car t1) (fx+ (cdr t1) 1))))))))
          (go "-O2" (go "-O1" tally)))))))
 
 ;; Runs the datalog hostile suite on aarch64-linux -O2 under qemu-aarch64 with 10,000 mutants.
@@ -4627,8 +4637,14 @@
       (rat run-a64-cases "html5" "tests/stdlib/formats/html5_test.aln" ("main")
         "ALL_TESTS_PASSED 646 checks DIGEST=bc8f08958f7f40e527ac83b13bbf11cad634d3b5a9b894496ce77db49a1af721")
       (rat run-pure-wasm32-compact "html5" "tests/stdlib/formats/html5_test.aln") (rat run-html5-u64-wasm32)
-      (ra run-opt-fallback-check "html5_ent u64 entity decoder hot kernels -O2 --fail-on-opt-fallback" "lib/html5_ent.aln" nil)
-      (ra run-opt-fallback-check "html5 fast-path PTW hot kernels -O2 --fail-on-opt-fallback" "lib/html5.aln" nil)
+      (ra run-opt-fallback-dual-fn "html5_ent u64 entity decoder hot kernels" "lib/html5_ent.aln"
+        "html5_ent/html-decode-until-lt-fast,html5_ent/fast-ent-w7-u8,html5_ent/u8-copy-raw")
+      (ra run-opt-fallback-dual-fn "html5 fast-path PTW hot kernels" "lib/html5.aln"
+        "html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang")
+      (ra run-opt-fallback-dual-fn "html5_dom tag-index builder hot kernels" "lib/html5_dom.aln"
+        "html5_dom/build-tidx-tail,html5_dom/fp-build-tidx")
+      (ra run-opt-fallback-dual-fn "html5_tok UTF-8 validator hot kernel" "lib/html5_tok.aln"
+        "html5_tok/utf8-valid-at")
       (ra run-modes "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try" "tests/stdlib/formats/html5_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "html5_hostile" "tests/stdlib/formats/html5_hostile_test.aln" "io,fs-ro,try")

@@ -11,6 +11,7 @@
 (import html5_tags :as tg)
 (import html5_ent :as ent)
 (import html5_dom :as dom)
+(import html5_tok :as tok)
 
 ;; Unwraps a parse, aborting on an unexpected Err.
 (def- doc-of ((r (res/Result h/HtmlDoc str))) -> h/HtmlDoc
@@ -1160,6 +1161,152 @@
                (fx= (fxand (i64-vec-ref (h/html-doc-mem dn1) c-n10) 64) 64)
                (equal (sub ser-n10 0 64) "<!DOCTYPE html><html><head></head><body><!-- c --><p>A&amp;Z</p>")))))))
 
+;; Builds a nested document of depth d of <div> elements around an optional comment + <p> leaf.
+(def- nest-divs ((d i64) (cmt bool)) -> str
+  (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new (fx* d 16)) "<!DOCTYPE html><html><head></head><body>"))
+         ((sb1 !strbuf) (rep-chunk sb "<div>" d))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 (if cmt "<!-- c --><p>ok</p>" "<p>ok</p>")))
+         ((sb3 !strbuf) (rep-chunk sb2 "</div>" d)))
+    (strbuf-to-str (strbuf-push-str! sb3 "</body></html>"))))
+
+;; Walks down d nested first-children from node id to reach the deepest nested container.
+(def- descend-first ((doc h/HtmlDoc) (id i64) (d i64)) -> i64
+  (if (fx<= d 0) id
+    (let ((cs (h/html-children doc id)))
+      (if (null cs) -1 (descend-first doc (car cs) (fx- d 1))))))
+
+;; True when both fast-path and std parser reject doc under lim (verifying bit-53 custom-limit carry).
+(def- clim-err-both? ((doc str) (lim h/HtmlLimits)) -> bool
+  (and (match (h/html-parse-opts doc lim) ((res/Err _) t) ((res/Ok _) nil))
+       (match (h/html-parse-opts-std doc lim) ((res/Err _) t) ((res/Ok _) nil))))
+
+;; Verifies unpacked 12-arg fp-loop, custom-limits bit 53 (including raised max-depth >= 512 and all 7 carry paths),
+;; cpr bit 10, fp-attrs-clean (class/id/href/src sw-tag & cbit dup), build-tidx, utf8-valid-at, and arena/ord grow parity.
+(def- fp-unpacked-regress ((fails (list str))) -> (list str) !try
+  (->> fails
+    (probe "utf8-valid-at inline 2B/3B/4B boundaries, overlongs, surrogates, >U+10FFFF, EOF truncation & 8B gaps"
+      (lambda () -> bool
+        (let* ((ff (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189))))
+               (b4 (cat (bytes-byte 240) (cat (bytes-byte 159) (cat (bytes-byte 152) (bytes-byte 128)))))
+               (ov3 (cat (bytes-byte 224) (cat (bytes-byte 159) (bytes-byte 191))))
+               (sur3 (cat (bytes-byte 237) (cat (bytes-byte 160) (bytes-byte 128))))
+               (ov4 (cat (bytes-byte 240) (cat (bytes-byte 143) (cat (bytes-byte 191) (bytes-byte 191)))))
+               (hi4 (cat (bytes-byte 244) (cat (bytes-byte 144) (cat (bytes-byte 128) (bytes-byte 128)))))
+               (tr2 (bytes-byte 195))
+               (tr3 (cat (bytes-byte 226) (bytes-byte 130)))
+               (tr4 (cat (bytes-byte 240) (cat (bytes-byte 159) (bytes-byte 152))))
+               (g-doc (cat "<!DOCTYPE html><html><head></head><body><p>" b4 "ab" b4 "1234567" b4 "12345678" b4 "</p></body></html>"))
+               (mk (lambda ((x str)) -> str (cat "<!DOCTYPE html><html><head></head><body><p>" x "</p></body></html>"))))
+          (and (equal (out-of (h/html-serialize (doc-of (h/html-parse g-doc)))) g-doc)
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse (mk ov3))))) (mk (cat ff (cat ff ff))))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse (mk sur3))))) (mk (cat ff (cat ff ff))))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse (mk ov4))))) (mk (cat ff (cat ff (cat ff ff)))))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse (mk hi4))))) (mk (cat ff (cat ff (cat ff ff)))))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse (mk tr2))))) (mk ff))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse (mk tr3))))) (mk ff))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse (mk tr4))))) (mk ff))
+               (equal (tok/tok-normalize (cat "ab" tr2)) (cat "ab" ff))))))
+    (probe "fp-loop custom-limits bit 53 (incl. text lnc, close-ws lnc, raised max-depth 512/600/1024), cpr bit 10, attrs sw-tag/dup & build-tidx"
+      (lambda () -> bool
+        (let* ((doc-clean (cat "<!DOCTYPE html><html><head></head><body>"
+                               "<a href=\"https://ex.com/1\" id=\"aid\" class=\"c1\" height=\"64\" onclick=\"f()\" onerror=\"g()\">t</a>"
+                               "<img src=\"https://ex.com/i.png\" width=\"32\" height=\"32\" alt=\"x\">"
+                               "<p class=\"c1\">p</p><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span></body></html>"))
+               (doc-cls-dup "<!DOCTYPE html><html><head></head><body><p class=\"c1\" class=\"dup\">p</p><custom-x>z</custom-x></body></html>")
+               (doc-href-cls-dup "<!DOCTYPE html><html><head></head><body><a href=\"1\" class=\"c1\" class=\"dup\">q</a></body></html>")
+               (d1 (doc-of (h/html-parse doc-clean)))
+               (d2 (doc-of (h/html-parse-opts-std doc-clean (h/html-default-limits))))
+               (dc1 (doc-of (h/html-parse doc-cls-dup)))
+               (dc2 (doc-of (h/html-parse-opts-std doc-cls-dup (h/html-default-limits))))
+               (dh1 (doc-of (h/html-parse doc-href-cls-dup)))
+               (dh2 (doc-of (h/html-parse-opts-std doc-href-cls-dup (h/html-default-limits))))
+               (lim-n10 (h/html-limits-i64 65536 512 10 256 65536))
+               (lim-n11 (h/html-limits-i64 65536 512 11 256 65536))
+               (lim-d4 (h/html-limits-i64 65536 4 2000000 256 65536))
+               (lim-a2 (h/html-limits-i64 65536 512 2000000 2 65536))
+               (r-txt (h/html-parse-opts "<!DOCTYPE html><html><head></head><body><b><i><u>x</u>y</i>z</b>w</body></html>" lim-n10))
+               (r-cws (h/html-parse-opts "<!DOCTYPE html><html><head></head><body><section><div><p><b></b>\n</p>\n</div>\n</section>\n</body></html>" lim-n11))
+               (r-d4 (h/html-parse-opts "<!DOCTYPE html><html><head></head><body><div><div><div>x</div></div></div></body></html>" lim-d4))
+               (r-a2 (h/html-parse-opts "<!DOCTYPE html><html><head></head><body><a href=\"1\" rel=\"2\" class=\"3\">x</a></body></html>" lim-a2))
+               (s509 (nest-divs 509 nil)) (s513 (nest-divs 513 nil)) (s597 (nest-divs 597 t)) (s602 (nest-divs 602 nil)) (s1020 (nest-divs 1020 nil))
+               (l512 (h/html-limits-i64 65536 512 2000000 256 65536))
+               (l600 (h/html-limits-i64 65536 600 2000000 256 65536))
+               (l1024 (h/html-limits-i64 65536 1024 2000000 256 65536))
+               (d597 (doc-of (h/html-parse-opts s597 l600)))
+               (b597 (car (ids (css/css-select d597 (sel-of (css/css-compile "body"))))))
+               (cid597 (car (h/html-children d597 (descend-first d597 b597 597))))
+               (big (rep-doc "<p class=\"x\" id=\"y\">hello &amp; world</p>" 600))
+               (db1 (doc-of (h/html-parse big))) (db2 (doc-of (h/html-parse-opts-std big (h/html-default-limits)))))
+          (and (equal (out-of (h/html-serialize d1)) (out-of (h/html-serialize d2)))
+               (equal (out-of (h/html-serialize dc1)) (out-of (h/html-serialize dc2)))
+               (equal (out-of (h/html-serialize dh1)) (out-of (h/html-serialize dh2)))
+               (fx= (length (ids (css/css-select dc1 (sel-of (css/css-compile ".dup"))))) 0)
+               (fx= (length (ids (css/css-select dc1 (sel-of (css/css-compile ".c1"))))) 1)
+               (fx= (length (ids (css/css-select dh1 (sel-of (css/css-compile ".dup"))))) 0)
+               (fx= (length (ids (css/css-select dh1 (sel-of (css/css-compile ".c1"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "#aid[id=\"aid\"][href^=\"https://\"][height=\"64\"][onclick=\"f()\"][onerror=\"g()\"]"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "img[src$=\".png\"]"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "span"))))) 5)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "body > span:nth-child(4)"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "body > span:nth-child(2n+1)"))))) 2)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "body > span:last-child"))))) 1)
+               (fx= (length (ids (css/css-select d1 (sel-of (css/css-compile "span + span"))))) 4)
+               (fx= (length (ids (css/css-select dc1 (sel-of (css/css-compile "custom-x"))))) 1)
+               (fx= (length (ids (css/css-select db1 (sel-of (css/css-compile "p"))))) 600)
+               (match r-txt ((res/Err _) t) ((res/Ok _) nil))
+               (match r-cws ((res/Err _) t) ((res/Ok _) nil))
+               (match r-d4 ((res/Err _) t) ((res/Ok _) nil))
+               (match r-a2 ((res/Err _) t) ((res/Ok _) nil))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse-opts s509 l512)))) s509)
+               (match (h/html-parse-opts s513 l512) ((res/Err _) t) ((res/Ok _) nil))
+               (equal (out-of (h/html-serialize d597)) s597)
+               (fx= (fxand (i64-vec-ref (h/html-doc-mem d597) cid597) 64) 64)
+               (match (h/html-parse-opts s602 l600) ((res/Err _) t) ((res/Ok _) nil))
+               (equal (out-of (h/html-serialize (doc-of (h/html-parse-opts s1020 l1024)))) s1020)
+               (equal (out-of (h/html-serialize db1)) (out-of (h/html-serialize db2)))))))
+    (probe "bit-53 custom-limit carry across all 7 fast-path transitions (void, ent-attr, leaf-text, leaf-ent, grow-leaf, raw)"
+      (lambda () -> bool
+        (let* ((lim30 (h/html-limits-i64 67108864 512 30 256 67108864))
+               (tail20 (strbuf-to-str (rep-chunk (strbuf-new 256) "<p>x</p>" 20)))
+               (nbsp20k (strbuf-to-str (rep-chunk (strbuf-new 131072) "&nbsp;" 20000)))
+               (mk (lambda ((mid str)) -> str (cat "<!DOCTYPE html><html><head></head><body>" (cat mid (cat tail20 "</body></html>"))))))
+          (and (clim-err-both? (mk "<br>") lim30)
+               (clim-err-both? (mk "<img alt=\"a&amp;b\">") lim30)
+               (clim-err-both? (mk "<div title=\"a&amp;b\"></div>") lim30)
+               (clim-err-both? (mk "<p>abc<b>q</b></p>") lim30)
+               (clim-err-both? (mk "<p>a&amp;b<b>q</b></p>") lim30)
+               (clim-err-both? (mk (cat "<p>" (cat nbsp20k "<b>q</b></p>"))) lim30)
+               (clim-err-both? (mk "<script>a<b</script>") lim30)))))
+    (probe "fp-cold-grow clast sibling integrity on m-grow and pure ord-grow docs & fast-ent-w7-u8 semicolon masks"
+      (lambda () -> bool
+        (let* ((pad (strbuf-to-str (rep-chunk (strbuf-new 8192) "0123456789abcdef" 512)))
+               (dense (strbuf-to-str (rep-chunk (strbuf-new 32768) "<a href=\"https://ex.com/p\" id=\"k\" class=\"c\" alt=\"a\" rel=\"r\" width=\"1\" height=\"2\">x</a>" 400)))
+               (s-grow (cat "<!DOCTYPE html><html><head></head><body><p>" pad "</p>" pad "<p>" pad "</p><div id=\"d\">" dense "</div></body></html>"))
+               (dg1 (doc-of (h/html-parse s-grow)))
+               (dg2 (doc-of (h/html-parse-opts-std s-grow (h/html-default-limits))))
+               (div-id (car (ids (css/css-select dg1 (sel-of (css/css-compile "#d"))))))
+               (brs (strbuf-to-str (rep-chunk (strbuf-new 2048) "<br>" 400)))
+               (s-ord (cat "<!DOCTYPE html><html><head></head><body><div id=\"o\">" brs "</div></body></html>"))
+               (do1 (doc-of (h/html-parse s-ord)))
+               (do2 (doc-of (h/html-parse-opts-std s-ord (h/html-default-limits))))
+               (ord-id (car (ids (css/css-select do1 (sel-of (css/css-compile "#o"))))))
+               (s-ent "<!DOCTYPE html><html><head></head><body><p>a&ampxyz &ltx &gtx &quotx &copyx &nbspx &mdashx &hellipx</p><a href=\"/?a=1&amp;\" title=\"Q&amp;A\" alt=\"&copy;\">k</a></body></html>")
+               (de1 (doc-of (h/html-parse s-ent)))
+               (de2 (doc-of (h/html-parse-opts-std s-ent (h/html-default-limits))))
+               (sl-src "01234567&amp;xyz")
+               ((sl-p !u8-vec) (ent/html-decode-into-u8 (u8-vec-set-u32 (u8-vec-make 64 0) 0 8) sl-src 0 11 8 t))
+               (sl-end (u8-vec-u32-at sl-p 0))
+               (sl-out (bytes-from-tvec sl-p 8 (fx- sl-end 8))))
+          (and (fx= (length (h/html-element-children dg1 div-id)) 400)
+               (equal (out-of (h/html-serialize dg1)) (out-of (h/html-serialize dg2)))
+               (fx= (length (h/html-element-children do1 ord-id)) 400)
+               (equal (out-of (h/html-serialize do1)) (out-of (h/html-serialize do2)))
+               (equal (out-of (h/html-serialize de1)) (out-of (h/html-serialize de2)))
+               (equal sl-out "01234567&am")
+               (ent-until-lt-eq? 64 "0123456789ab&amp;cd<" 0 12 20 "0123456789ab&cd" 19)
+               (ent-until-lt-eq? 64 "&amp;0123456789&lt;z<" 0 0 21 "&0123456789<z" 20)
+               (ent-until-lt-eq? 64 "&amp;01234567890<z" 0 0 18 "&01234567890" 16)))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety)
@@ -1168,6 +1315,7 @@
                              (mxss-swar-boundary-regress) (swing144-review-regress)
                              (fastpath-ent-utf8-stack-regress) (nth-of-boundary-regress)
                              (slice-and-tidx-bounds-regress) (u64-ent-decode-regress)
-                             (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)))))
+                             (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)
+                             (fp-unpacked-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
