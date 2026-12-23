@@ -1006,7 +1006,7 @@
 ;; after a trap, and the guarded arena and FFI unwinds run at mark 0 or at an import record's saved marks (T38).
 (def- sdk-audit-reset-anchors () -> (list (vec str))
   (let ((wasm "examples/alien_os/os_wasm.aln") (live "examples/alien_os/os_wasm_live.aln")
-        (demo "examples/alien_os/web/os_demo.mjs") (be "src/xa_be_wasm.aln"))
+        (demo "examples/alien_os/web/os_demo.mjs") (be "src/be/wasm/xa_be_wasm.aln"))
     (list (vec "lib/os/sys.aln" "(def os-vec-push ((v (vec any)) (x any)) -> (vec any) (vec-push v x))")
           (vec "lib/os/ref.aln" "(put st \"audit\" (if (fx< (len a) 64) (vec-push a l) (vec-push (vec-tail a) l)))")
           (vec "lib/os/ref.aln" "\"caps\" (map) \"frames\" (map) \"queues\" (map) \"xfers\" (map) \"irqs\" (map)")
@@ -1080,9 +1080,9 @@
            "(fx= (at t1 0) (y/principal-gen p))" "t")
          (rejects-anchor-mutation-p as texts "lib/os/ref_ipc.aln"
            "(not (xfer-room-p st (y/principal-dom p)))" "nil")
-         (rejects-anchor-mutation-p as texts "src/xa_be_wasm.aln"
+         (rejects-anchor-mutation-p as texts "src/be/wasm/xa_be_wasm.aln"
            "(xa-be-wasm-unwind-arena-to zero mc)" "nil")
-         (rejects-anchor-mutation-p as texts "src/xa_be_wasm.aln"
+         (rejects-anchor-mutation-p as texts "src/be/wasm/xa_be_wasm.aln"
            "(xa-be-wasm-unwind-arena-to (xa-obj-wasm-mem 41 3 16 rec) mc)" "nil")
          (rejects-anchor-mutation-p as texts "lib/os/ref_ipc.aln"
            "(held-state-p (get fr \"state\"))" "t"))))

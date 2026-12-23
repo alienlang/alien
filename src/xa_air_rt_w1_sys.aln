@@ -206,7 +206,7 @@
     ;; that put it there (a minor GC empties the nursery and the remembered set together), so it takes a plain store:
     ;; repeated updates add at most one remembered-set entry per slot between collections.
     ;; Write-barrier + library idle-trim drop hook for promoted `!vec` slot overwrites.
-    ;; Inline nursery filter mirrors `rt_lib_drop_idle_if_ten` (src/xa_air_rt_pal.aln): cons-wrap, mask 577282354, and
+    ;; Inline nursery filter mirrors `rt_lib_drop_idle_if_ten` (src/air/rt/xa_air_rt_pal.aln): cons-wrap, mask 577282354, and
     ;; tag-5 backoff-reset subtags (64 ext-bytes, 168 map >= 2048, 104 vec >= 8192); keep in sync if rules change.
     (parse-s "rt_w1s_fbip_vec_set_old" ((v val) (idx val) (val_v val)) (val) (attrs noguard)
       "(routine\"rt_w1s_fbip_vec_set_old\"((v val)(idx val)(val_v val))->(val)(attrs noguard)(let((wi i64(

@@ -1,5 +1,5 @@
 ;;; tests/compiler/selftest/xa_be_x64_selftest_a.aln -- x86-64 AIR-L Backend Kit: Built-In Self-Test Part A (Stage-0)
-;;; Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);
+;;; Shard of the x86-64 AIR-L backend kit (src/be/x64/xa_be_x64.aln holds the module overview and shard list);
 ;;; pure Stage-0, xa-be-x64- namespace.
 
 ;;; ============================================================================

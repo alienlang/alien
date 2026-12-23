@@ -3,7 +3,7 @@
 Status: **Shipped / Archived Historical Design Record** (v3 unanimously approved and fully merged on `main` across `T18A..T18F2` plus `Wave-T19` codebase porting; see live language docs in [`docs/language-guide.md`](../../language-guide.md)).
 
 - **Landed commits:** `T18A` (`e38088135`, `dac8797f8`), `T18B` (`0b7ba1365`), `T18C` (`9c5b29928`), `T18D` (`6046ba522`), `T18E` (`031d5590b`), `T18F1` (`2efdda55b`), `T18F2` (`9a1899d2a`), and `T19` Tracks 1-3 (`e8bc9f371`, `6f128fd07`).
-- **Landed compiler modules:** `src/xa_comp_mpat.aln`, `src/xa_comp_mty.aln`, `src/xa_comp_tref.aln`, `src/xa_comp_trdyn.aln`, and `src/xa_comp_borrow.aln` (plus `_t18b` tool shards).
+- **Landed compiler modules:** `src/comp/xa_comp_mpat.aln`, `src/comp/xa_comp_mty.aln`, `src/comp/xa_comp_tref.aln`, `src/comp/xa_comp_trdyn.aln`, and `src/comp/xa_comp_borrow.aln` (plus `_t18b` tool shards).
 
 ## Table of Contents
 
@@ -38,7 +38,7 @@ Status: **Shipped / Archived Historical Design Record** (v3 unanimously approved
 
 ## 1. Ground Truth: What Exists Today
 
-Audited against baseline `5b491e922` / `bce5cd48b` (168 `COMPILER_MODULES`) across `src/xa_comp_mac_match.aln`, trait lowering, uniqueness/FBIP, and heterogeneous list typing.
+Audited against baseline `5b491e922` / `bce5cd48b` (168 `COMPILER_MODULES`) across `src/comp/xa_comp_mac_match.aln`, trait lowering, uniqueness/FBIP, and heterogeneous list typing.
 
 ---
 

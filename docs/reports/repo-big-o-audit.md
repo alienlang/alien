@@ -30,7 +30,7 @@ SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
                on CR/LF emit `(sub s seg i)` (exact O(L) pattern already used in
                `xa-obj-path-comps-loop` at line 1695 of the same file).
 
-[CORE-02] [P0] src/xa_air_opt_lsr_b.aln:1347 (xa-air-r17ip-try-roots)
+[CORE-02] [P0] src/air/opt/xa_air_opt_lsr_b.aln:1347 (xa-air-r17ip-try-roots)
   Trap Class : C (Repeated whole-function rewrite + rebuild per root parameter)
   Code       : (xa-air-r17ip-try-roots (xa-air-opt-rebuild-fn fn
                  (xa-air-opt-apply-subst-blks (xa-air-r17ip-rw-blks blks 0 nb bi eq1 root nil) 0 nb sm nil))
@@ -78,7 +78,7 @@ SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
   Complexity : O(L^2) -> O(L)
   Fix Sketch : Accumulate into a `strbuf` via `strbuf-push-byte!` / `strbuf-finish!`.
 
-[CORE-07] [P1] src/xa_comp_newtype.aln:1289 (xa-nt-strip-struct-pfx)
+[CORE-07] [P1] src/comp/xa_comp_newtype.aln:1289 (xa-nt-strip-struct-pfx)
   Trap Class : D (Repeated suffix slicing + growing prefix concat)
   Code       : (xa-nt-strip-struct-pfx (sub s (+ i 7) (len s)) (cat acc (sub s 0 i)))
   Bound      : Unbounded nested generic type display string length N with K prefixes
@@ -86,7 +86,7 @@ SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
   Fix Sketch : Pass start cursor `pos` to `(string-find s "struct:" pos)` and push
                slices `(sub s pos i)` into a `strbuf` (or reversed chunk list).
 
-[CORE-08] [P1] src/xa_air_opt_airl_c.aln:1360 (xa-air-opt-l-sl-tl-scan)
+[CORE-08] [P1] src/air/opt/xa_air_opt_airl_c.aln:1360 (xa-air-opt-l-sl-tl-scan)
   Trap Class : A (Growing-prefix append across function blocks)
   Code       : (xa-append-fast app-acc (xa-append-fast cloned (list b-cont)))
   Bound      : Unbounded inlined tail-loop sites K x cloned blocks B
@@ -94,7 +94,7 @@ SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
   Fix Sketch : Accumulate reversed via `(xa-rev-prepend cloned app-rev)` + `(cons b-cont ...)`
                and call `(reverse app-rev)` once at loop exit.
 
-[CORE-09] [P1] src/xa_air_opt_loop.aln:2235 (xa-air-opt-loop-unroll-all)
+[CORE-09] [P1] src/air/opt/xa_air_opt_loop.aln:2235 (xa-air-opt-loop-unroll-all)
   Trap Class : A (Growing-prefix append across unrolled loop copies)
   Code       : (append acc (xa-air-opt-loop-unroll-copy (car cls) ...))
   Bound      : Unroll factor F x loop body blocks B
@@ -108,14 +108,14 @@ SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
   Complexity : O(B^2) -> O(B)
   Fix Sketch : Accumulate `wbs-rev` via `xa-rev-prepend` and reverse once at base case.
 
-[CORE-11] [P1] src/xa_air_ra.aln:1101-1102 (xa-air-ra-bridge-hcase-refs-insts)
+[CORE-11] [P1] src/air/xa_air_ra.aln:1101-1102 (xa-air-ra-bridge-hcase-refs-insts)
   Trap Class : A (Growing-prefix append over block instructions)
   Code       : (xa-append-fast succs-acc (car refs)) / (xa-append-fast ec-acc (cdr refs))
   Bound      : Unbounded `h.case` instructions I in a block
   Complexity : O(I^2) -> O(I)
   Fix Sketch : Accumulate reversed via `xa-rev-prepend` and reverse once when `i >= n`.
 
-[CORE-12] [P1] src/xa_air_rt_expand.aln:396, 409 & src/xa_air_rt.aln:232
+[CORE-12] [P1] src/air/rt/xa_air_rt_expand.aln:396, 409 & src/air/rt/xa_air_rt.aln:232
   Functions  : xa-air-rt-s-flow-syms, xa-air-rt-s-value-syms, xa-air-rt-scan-mut-loop
   Trap Class : B (Linear `xa-air-rt-in-list-p` membership dedup inside AST walk)
   Code       : (if (or (null (car stk)) (xa-air-rt-in-list-p (car stk) acc)) acc (cons (car stk) acc))
@@ -123,7 +123,7 @@ SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
   Complexity : O(V^2) -> O(V)
   Fix Sketch : Carry an O(1) HAMT `seen-map` alongside `acc` and test `(has seen-map sym)`.
 
-[CORE-13] [P1] src/xa_be_leaf_rw3.aln:2744 (xa-be-leaf-rw-r5a-classify)
+[CORE-13] [P1] src/be/xa_be_leaf_rw3.aln:2744 (xa-be-leaf-rw-r5a-classify)
   Trap Class : B (Linear `member` check over growing block list across all sites)
   Code       : (if (member bn (get acc 3)) acc (put acc 3 (cons bn (get acc 3))))
   Bound      : Unbounded sites S x cold blocks B in function
@@ -323,13 +323,13 @@ SECTION 5: AUDITED & FILTERED SAFE CASES (CONSTANT-BOUNDED / EARLY-EXIT)
 ================================================================================
 The following high-scoring AST candidates were manually verified in source and
 confirmed SAFE (NOT bugs):
-- src/xa_air_lower_tvec.aln:479, 518 (xa-air-wproof-facts-union, -rels-union):
+- src/air/xa_air_lower_tvec.aln:479, 518 (xa-air-wproof-facts-union, -rels-union):
   Explicit hard bound `(fx>= (xa-list-len fs) 16)` keeps n <= 16.
-- src/xa_air_opt_airl_a_b.aln:1052, xa_air_opt_licm.aln:2634,
+- src/air/opt/xa_air_opt_airl_a_b.aln:1052, xa_air_opt_licm.aln:2634,
   xa_air_opt_loop_inv.aln:1664, xa_air_opt_lsr_b.aln:865,
   xa_air_opt_loop_vec_u8.aln:2627:
   Early-exit single-transform `try-hdrs`/`try-blks` inside small bounded round caps.
-- src/xa_be_leaf_a64.aln:1635 & src/xa_be_leaf_frame.aln:2213:
+- src/be/xa_be_leaf_a64.aln:1635 & src/be/xa_be_leaf_frame.aln:2213:
   Distinct error-code set `errs` for one leaf signature (typically 1..4 codes).
 - lib/browser/js_dom_v11.aln:284 (listener cap 16/64), js_dom_v13.aln:368
   (V13-MAX-TIMERS = 32), js_sched_v18.aln:343 (MutationObserver cap 16),

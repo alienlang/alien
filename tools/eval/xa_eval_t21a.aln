@@ -862,7 +862,7 @@
      (xae-raise (cat "FFI error: extern-c binding " (str (car exts)) " collides with a defined function")))
     (t (xae-t21a-chk-extern-hits (cdr exts) defs))))
 
-;; True for a public function the compiler's embedded stdlib defines in every unit (the `src/xa_stdlib_embed.aln`
+;; True for a public function the compiler's embedded stdlib defines in every unit (the `src/stdlib/xa_stdlib_embed.aln`
 ;; defuns without an `xa-` prefix), which FFI validation counts among the defined functions.
 (def- xae-t21a-std-fn-p ((low str)) -> bool
   (xae-t21a-str-in-p low (list "pvec-empty" "pvecp" "pvec-len" "pvec-ref" "pvec-set" "pvec-push" "map-get-or" "get-or"

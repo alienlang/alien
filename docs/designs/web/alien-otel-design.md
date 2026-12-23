@@ -19,7 +19,7 @@ Defines two composable OpenTelemetry layers integrated with Alien's capability s
 - Does not replace the `--trace <fn>` stderr debugger.
 - Preserves pure-by-default semantics: `--caps none` and pure `par-let`/`pmap` workers cannot invoke `!trace`.
 - Zero wire-format mutation of raw actor `(send pid msg)` (preserving 54.25 ns/hop ACR ping-pong); explicit `(otel-spawn-child ...)` and `OtelEnvelope` propagate context.
-- Zero external C/C++/Rust SDK dependencies (pure `.aln` + Alien-S v2 runtime leaves in `src/xa_air_rt_w1_otel.aln`).
+- Zero external C/C++/Rust SDK dependencies (pure `.aln` + Alien-S v2 runtime leaves in `src/air/rt/xa_air_rt_w1_otel.aln`).
 
 ---
 
@@ -90,7 +90,7 @@ sampling (`< 2%` delta at 1%), and (7) 100k parked-actor memory & park/wake late
 ## 8. Sequenced Implementation Wave Plan
 
 - **Wave 1:** 11-bit `!trace`, `--otel`/`--no-otel` `cflags` slot 12, shared-RT handshake, validation-only pre-erasure + `CAP_SOURCE_DEP` + `OtelSyncOpTok` + CFG scope verifier, pure `lib/otel/{context,sampler,proto_wire,proto_json,metrics,core}.aln`, 3 extracted Lean proofs, `0 B` `--no-otel` gate, `Stage-2 == Stage-3`.
-- **Wave 2:** `src/xa_air_rt_w1_otel.aln` (frames, slab extents, unwinds, Wasm32 recovery, ACR sidecar, wait-free SPSC shards, fork/purge/fence/shutdown) + `OtelRingModel.lean` + x86-64/AArch64/Wasm32 E2E tests.
+- **Wave 2:** `src/air/rt/xa_air_rt_w1_otel.aln` (frames, slab extents, unwinds, Wasm32 recovery, ACR sidecar, wait-free SPSC shards, fork/purge/fence/shutdown) + `OtelRingModel.lean` + x86-64/AArch64/Wasm32 E2E tests.
 - **Wave 3:** `lib/otel/{sdk,env,export_http,export_unix,adapt_*,otel}.aln`, Wasm 64 KiB sub-batched sink, `make test-otel` wiring.
 - **Wave 4:** `lib/otel/export_grpc.aln`, 7-workload `#1` benchmark chase, `docs/otel.md`, unanimous 3-LLM code audit.
 

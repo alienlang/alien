@@ -14,7 +14,7 @@ Wave 13 tracks: Sections 5-8; Wave 14 tracks: Sections 9-12.
 
 ## 1. Ground Truth
 
-- **1.1 AIR size and opcode baseline:** `1e7523e`: 69 `src/xa_air_*.aln` files (140,085 LOC), `src/xa_air.aln` (2,259 LOC), 197 portable opcodes, 12 fact forms, 185 `COMPILER_MODULES` (165 core + 20 ACR).
+- **1.1 AIR size and opcode baseline:** `1e7523e`: 69 `src/xa_air_*.aln` files (140,085 LOC), `src/air/xa_air.aln` (2,259 LOC), 197 portable opcodes, 12 fact forms, 185 `COMPILER_MODULES` (165 core + 20 ACR).
 - **1.2 Cold safepoints today:** x86-64 had flag-256 cold safepoints; AArch64 only `l.alloc` flag-257 lowering.
 - **1.3 Calls, multi-value and f64 ABI today:** dynamic multi-value returns write `mv-count`/`mv-marker` TC slots (kept by `W13-B`).
 - **1.4 Facts and Wave-T21:** Wave-T21 Pillar B (borrows) and Pillar C (`xa-air-lin-eval-stk` H2L linear normalizer) were live (reuse: Section 7.1).
@@ -26,7 +26,7 @@ Wave 13 tracks: Sections 5-8; Wave 14 tracks: Sections 9-12.
 
 - **2.1 AIR Opcode and LOC Budget Table:** exactly 5 new portable opcodes (Section 8.1; `197 -> 202`) and 2 AIR-H fact forms (`len-lin`, `shape`; `12 -> 14`), under the `+6%` cumulative AIR LOC target.
 - **2.2 Every touched file, owner and headroom:** one owning track per file in `src/xa_air_*.aln`, `src/xa_be_*.aln`, `tools/ir_verify/`, `tools/xao_linker/`; caps per Section 0.
-- **2.3 Stage-0, R0 and IP hygiene:** new compiler modules (`src/xa_be_wasm_vec.aln`) are Stage-0 compliant (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail self-recursion, `Stage-2 == Stage-3` fixed point), synced across all 6 `COMPILER_MODULES` lists, pure ASCII, zero private identifiers.
+- **2.3 Stage-0, R0 and IP hygiene:** new compiler modules (`src/be/wasm/xa_be_wasm_vec.aln`) are Stage-0 compliant (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail self-recursion, `Stage-2 == Stage-3` fixed point), synced across all 6 `COMPILER_MODULES` lists, pure ASCII, zero private identifiers.
 
 ## 3. Cross-Cutting Invariants
 
@@ -80,7 +80,7 @@ Wave 13 tracks: Sections 5-8; Wave 14 tracks: Sections 9-12.
   - **`v.f16.widen` / `l.f16.widen`:** exact binary16 -> binary32 widening (`H in {0, 1}` selects lanes `4H..4H+3` of `(vec i16 8)` -> `(vec f32 4)`); NaN preserves its sign and payload (shifted left by 13) with the quiet bit set.
   - **`v.f16.narrow` / `l.f16.narrow`:** binary32 -> binary16 narrowing (`lo`, `hi : (vec f32 4)` -> `(vec i16 8)`), round-to-nearest-even, overflow to infinity, subnormals kept, canonicalizing every NaN to `0x7e00`.
 - **8.2 IEEE contract:** exact IEEE-754 binary16 round-to-nearest-even (`FPCR.AHP = 0`, `FPCR.FZ16 = 0`, x86-64 `vcvtps2ph` imm `0`), NaN rules per Section 8.1, integer-only soft fallback helpers, per-target FMA single-rounding / NaN propagation contracts (`l.fma`, `l.fmsub`, `v.fma`).
-- **8.3 Lowering table:** x86-64 AVX2/FMA/F16C/AVX-VNNI, scalar/SSE2 fallbacks gated by runtime CPUID; AArch64 NEON `SDOT`/`FMLA`/`FCVTL`/`FCVTN`; Wasm32 SIMD128 (`src/xa_be_wasm_vec.aln`).
+- **8.3 Lowering table:** x86-64 AVX2/FMA/F16C/AVX-VNNI, scalar/SSE2 fallbacks gated by runtime CPUID; AArch64 NEON `SDOT`/`FMLA`/`FCVTL`/`FCVTN`; Wasm32 SIMD128 (`src/be/wasm/xa_be_wasm_vec.aln`).
 - **8.4 Vectorizer recognition:** auto-vectorizes inner int8 dot-product and FP16 widen/narrow loops.
 - **8.5 Builtins and tools:** scalar/vector FP16 and dot builtins in compiler, `alien-eval`, `alien-air-eval`, `alien-ir-verify`.
 - **8.6 AArch64 FEAT_FP16 peephole:** fuses `v.f16.widen` + FP arithmetic + `v.f16.narrow` when `FEAT_FP16`.
@@ -107,7 +107,7 @@ Wave 13 tracks: Sections 5-8; Wave 14 tracks: Sections 9-12.
 ## 12. Track W14-D: AArch64 LSE and PAC BTI Hardening
 
 - **12.1 LSE and outline atomics:**
-  - **Shipped (`main`):** compile-time inline LSE vs LL/SC atomics (`src/xa_be_a64_isel_b.aln`, `src/xa_comp_mod_obj.aln`, `src/xa_comp_mod_freestanding.aln`) via `--a64-lse` / `--no-a64-lse` (plus target defaults such as Apple A12+ floor); the live CLI rejects `--a64-lse=auto`.
+  - **Shipped (`main`):** compile-time inline LSE vs LL/SC atomics (`src/be/a64/xa_be_a64_isel_b.aln`, `src/xa_comp_mod_obj.aln`, `src/comp/xa_comp_mod_freestanding.aln`) via `--a64-lse` / `--no-a64-lse` (plus target defaults such as Apple A12+ floor); the live CLI rejects `--a64-lse=auto`.
   - **Design / Unshipped (`--a64-lse=auto` outline atomics):** runtime-dispatched helpers called via real `bl` (`bl rt_a64_{cas,ldadd,swp}_al_{4,8}` for 4- and 8-byte `l.cas`/`l.xadd`/`l.xchg`; 1- and 2-byte forms stay inline LL/SC), modeled as non-safepoint all-caller-saved calls in AArch64 MIR/RA.
 - **12.2 Branch protection:** **Design / Unshipped.** Opt-in `--a64-branch-protection=none|pac-ret|bti|standard` HINT-space AArch64 PAC (`paciasp`/`autiasp`) and BTI (`bti c`/`bti j`) prologue/epilogue, return-address state model (`U`, `S(sp0)`, `D`, `B(x17)`), CFI `DW_CFA_AARCH64_negate_ra_state`, and landing pads. Until then `tools/ir_verify/xa_irv_a64.aln` (`xav-a64-priv-op-p`) rejects PAC/BTI mnemonics.
 - **12.3 Verifier rules (`tools/ir_verify/xa_irv_a64_bp.aln`):** **Design / Unshipped.** `BP-1..BP-3` module checking HINT placement, return-address signing state joins, and BTI landing pads on every indirect branch target once Section 12.2 ships.

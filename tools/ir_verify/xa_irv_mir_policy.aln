@@ -135,7 +135,7 @@
   (fxshl 1 sh))
 
 ;; Advance per-GPR exclusive unsigned upper bounds `(ubnds, um)` across one MIR instruction.
-;; Opcodes verified against `src/xa_ir_asm.aln`: 1=mov-rr, 4=mov-ri, 10=cmp-ri, 13=test-ri (flag-only),
+;; Opcodes verified against `src/ir/xa_ir_asm.aln`: 1=mov-rr, 4=mov-ri, 10=cmp-ri, 13=test-ri (flag-only),
 ;; 24=sub-rr, 27=xor-rr, 31=and-ri, 35=shr-ri (logical), 36=sar-ri (signed, clears), 141=movzx-rb,
 ;; 163=xor-rr32. All other GPR writes clear via fail-closed `xav-gpr-write-superset`.
 (def xav-ubnd-step-inst ((ins list) (ubnds xai-int-int-map) (um i64)) -> (values xai-int-int-map i64)
@@ -419,7 +419,7 @@
       (equal nm "rt_ffi_zc_hkdf_sha256_extract") (equal nm "rt_ffi_zc_hkdf_sha256_expand")
       (equal nm "rt_ffi_zc_hkdf_sha256_expand_label")))
 
-;; Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
+;; Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/comp/xa_comp_mac.aln,
 ;; src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
 ;; `*_slow`, cleanup, trap or sandbox-cap routines) is never user-callable by accident.
 (def- xav-amir-rt-ffi-allow-p ((lbl str)) -> bool
@@ -841,8 +841,8 @@
            (t -1)))
     (else -1)))
 
-;; Exact SysV GPR arity (or -1) of the `rt_b_fd_*` file-descriptor and mmap helpers (`src/xa_air_rt_w1_fd.aln`,
-;; `src/xa_air_rt_w1_uring.aln`), so a call reads exactly its argument registers rather than all six.
+;; Exact SysV GPR arity (or -1) of the `rt_b_fd_*` file-descriptor and mmap helpers (`src/air/rt/xa_air_rt_w1_fd.aln`,
+;; `src/air/rt/xa_air_rt_w1_uring.aln`), so a call reads exactly its argument registers rather than all six.
 (def- xav-amir-rt-arity-fd ((nm str)) -> i64
   (cond
     ((or (equal nm "rt_b_fd_close") (equal nm "rt_b_fd_size") (equal nm "rt_b_fd_fstat") (equal nm "rt_b_fd_fsync") (equal nm "rt_b_fd_readdir") (equal nm "rt_b_fd_fdatasync") (equal nm "rt_b_fd_fsync_dir")
@@ -984,7 +984,7 @@
     (else -1)))
 
 ;; Exact GPR arity (`0..8`, capped at 8 AAPCS64 GPRs; x86-64 SysV clamps `>= 6` to 6; `-1` if unknown) for
-;; Tier A `rt_ffi_*` helpers (matches `src/xa_air_rt_pal_ffi.aln` and `src/xa_comp_mac.aln`; `rt_ffi_box_f64`
+;; Tier A `rt_ffi_*` helpers (matches `src/air/rt/xa_air_rt_pal_ffi.aln` and `src/comp/xa_comp_mac.aln`; `rt_ffi_box_f64`
 ;; takes its `f64` argument in `xmm0`, so its GPR arity is 0).
 (def- xav-amir-rt-arity-ffi ((nm str)) -> i64
   (if (fx< (len nm) 9)

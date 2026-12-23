@@ -1,5 +1,5 @@
 ;; regress: modes=o1,o2,gc64k,eval,a64
-;; Regression pin for seeded-KD affine compare folding (`xa-air-opt-kd-aff-cmp`, `src/xa_air_opt_loop_bw.aln`):
+;; Regression pin for seeded-KD affine compare folding (`xa-air-opt-kd-aff-cmp`, `src/air/opt/xa_air_opt_loop_bw.aln`):
 ;; with a negative root `r`, `r + k0` vs `r + k1` preserves offset order for signed compares only; unsigned
 ;; `u64<`/`u64<=`/`u64>`/`u64>=` flip when `r + k0 < 0 <= r + k1`, so unsigned ops may fold only for equal offsets
 ;; or a proven non-negative root. Covers: (1) out-of-line 40-arm `probe` on [-3, 7], (2) `-O1` division-block

@@ -291,10 +291,10 @@
              (decodedline-row-p (cdr rows) want-file want-addr want-line)))
          (decodedline-row-p (cdr rows) want-file want-addr want-line))))))
 
-;; Resolve `src/xa_acr_reactor.aln` relative to the compiler checkout `<root>/build/...`, falling back to CWD.
+;; Resolve `src/acr/xa_acr_reactor.aln` relative to the compiler checkout `<root>/build/...`, falling back to CWD.
 (def- reactor-src-path ((comp str)) -> str (!fs-ro)
-  (let ((p (sh/path-join (sh/dirname (sh/dirname comp)) "src/xa_acr_reactor.aln")))
-    (if (sh/file-p p) p "src/xa_acr_reactor.aln")))
+  (let ((p (sh/path-join (sh/dirname (sh/dirname comp)) "src/acr/xa_acr_reactor.aln")))
+    (if (sh/file-p p) p "src/acr/xa_acr_reactor.aln")))
 
 ;; 1-based line number of the first occurrence of `needle` in `path`, or 0 when absent/unreadable.
 (def- src-needle-line ((path str) (needle str)) -> i64 (!fs-ro)
@@ -382,8 +382,8 @@
            (out (at r 1)))
       (chk tly (cat "gdb breakpoint + bt + info args inside a green actor [" tag "]")
         (and (all-in-p out (list "Breakpoint 1, worker-sum (lo=1, hi=50, acc=0) at " "in worker-loop (parent="
-                                 "scale=2) at " "in rt_acr_actor_entry () at src/xa_acr_runtime"
-                                 "in rt_acr_ctx_trampoline () at src/xa_acr_x64_switch.aln"
+                                 "scale=2) at " "in rt_acr_actor_entry () at src/acr/xa_acr_runtime"
+                                 "in rt_acr_ctx_trampoline () at src/acr/xa_acr_x64_switch.aln"
                                  "lo = 1" "hi = 50" "acc = 0" "scale = 2"))
              (not (s/contains out "in ?? (")))
         (both r)))))

@@ -1,5 +1,5 @@
 ;; regress: modes=o1,o2,gc64k,eval
-;; AIR-L dominating-predicate propagation (src/xa_air_opt.aln, xa-air-opt-l-dom-prop-fn) must count the edges of every
+;; AIR-L dominating-predicate propagation (src/air/opt/xa_air_opt.aln, xa-air-opt-l-dom-prop-fn) must count the edges of every
 ;; `switch` arm when it decides that a block has a single predecessor. A `case` lowered to a jump table whose arms are
 ;; threaded into the block after an `or` reaches that block next to one plain jump; counting only the jump let the
 ;; jump edge's branch fact (here `class > 0`) leak into the switch path, so `(fx= class 0)` folded to false. Every

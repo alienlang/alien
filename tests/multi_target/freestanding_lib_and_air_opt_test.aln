@@ -1787,7 +1787,7 @@
 ;;      - `i32-vec-set` range-check trap on `INT32_MAX + 1` & `INT32_MIN - 1` inside `xa-try` (validates R14-1 `rt_err_i32_rng`),
 ;;      - cross-target execution & OOB-trap parity across x86-64 (`-O1 == -O2 --verify-ir`), Wasm32 (`node:wasi`), and AArch64 (`qemu-aarch64`),
 ;;      - 4 direct AIR-L negative tests (`neg-ge-diamond`, `neg-ge-klt`, `neg-non-m8`, `neg-non-vec`),
-;;  (2) R14-1 (`xa-be-x64-noreturn-rt0-p` in `src/xa_be_x64_peep.aln`):
+;;  (2) R14-1 (`xa-be-x64-noreturn-rt0-p` in `src/be/x64/xa_be_x64_peep.aln`):
 ;;      - 3 direct MIR unit tests: 0-arg `rt_err_i32_rng` folds `(1 6 1) (22 6 0)` -> `(22 1 0)`, while 1-arg
 ;;        `rt_fatal_str` and 1-arg `rt_err_vsz` MUST NOT drop `(1 6 1)` / `(1 7 1)`.
 (def run-awfy-r14-soundness-tests (work) -> i64 (!io !fs-ro !fs !exec)
@@ -2041,14 +2041,14 @@
          (fx= (at u15l 0) 0) (not (s/contains (at u15l 1) "_r15hb")))))
 
 ;; AWFY R15 soundness & adversarial negative suite:
-;;  (1) R15-A (direct `sext32 + nonneg` scale-guard without `_r13sg_c` cold bridge in `src/xa_air_opt_r6.aln`):
+;;  (1) R15-A (direct `sext32 + nonneg` scale-guard without `_r13sg_c` cold bridge in `src/air/opt/xa_air_opt_r6.aln`):
 ;;      - live execution & OOB-trap parity across x86-64 (`-O1 == -O2 --verify-ir`), Wasm32 (`node:wasi`), and AArch64 (`qemu-aarch64`)
 ;;        testing guarded `v >= 0` (`v=0,14` valid, `v=15` OOB trap) and unguarded negative `v=-2` (`(-2<<3)+16 == 0` valid via cold bridge),
 ;;      - 3 direct AIR-L unit tests via `xa-air-opt-r13-scale-guard-text`:
 ;;        (a) `sext32` + `v >= 0` -> MUST omit `_r13sg_c` (direct guard `(l.ult v (i 15))`),
 ;;        (b) `sext32` WITHOUT `v >= 0` -> MUST emit `_r13sg_c` cold bridge (negative `v` possible!),
 ;;        (c) raw `i64` param WITH `v >= 0` (NOT `sext32`!) -> MUST emit `_r13sg_c` (e.g. `v = 2^61` wraps `(v<<3)+16 == 16 < 128`!).
-;;  (2) R15-C (`xa-be-x64-pp-r2-hdr-bounce-loop` in `src/xa_be_x64_peep.aln`):
+;;  (2) R15-C (`xa-be-x64-pp-r2-hdr-bounce-loop` in `src/be/x64/xa_be_x64_peep.aln`):
 ;;      - 5 direct MIR unit tests via `xa-be-x64-pp-r2-pass-ex4`: positive bounce with live-`s` cold stub + sunk fallthrough copy,
 ;;        and 4 negative guards (`d` live at `T`, `s` live after `(1 d s)`, `Q` touching `d`, `hb-lbl-ok-p == nil` with label in `P`).
 (def run-awfy-r15-soundness-tests (work) -> i64 (!io !fs-ro !fs !exec)

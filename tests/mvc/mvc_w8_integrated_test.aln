@@ -162,7 +162,7 @@
 ;; 2. The app BootCell, the hooked AuthCfg and the boot
 ;; ---------------------------------------------------------------------------
 
-;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to the registration-free liveness probe.
+;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to the registration-free liveness probe.
 (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
   (let ((_s (self))) (if (eq p _s) t (pidp p))))
 

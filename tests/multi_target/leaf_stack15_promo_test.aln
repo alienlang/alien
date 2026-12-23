@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/leaf_stack15_promo_test.aln -- Regression coverage for caller-stack scratch
-;;; spill forwarding in x86-64 (`src/xa_be_x64_peep.aln`) and AArch64 (`src/xa_be_a64_asm_b.aln`):
+;;; spill forwarding in x86-64 (`src/be/x64/xa_be_x64_peep.aln`) and AArch64 (`src/be/a64/xa_be_a64_asm_b.aln`):
 ;;;   1. 15- and 16-parameter leaf C-ABI exports with spilled caller-stack params across all 4 targets:
 ;;;      x86-64-linux (gs:, -O2, -O2 -g, --lib-tc=r15), x86-64-linux-android,
 ;;;      x86-64-pc-windows-msvc --win64-leaf-tier2, and aarch64-linux (with --verify-ir).

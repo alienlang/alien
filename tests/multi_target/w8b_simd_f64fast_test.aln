@@ -262,7 +262,7 @@
                  printf '%s\\n' \"$out\" | grep -E '[[:space:]]lea[q]?[[:space:]].*%rip' >/dev/null || exit 1
                  printf '%s\\n' \"$out\" | grep -E 'R_X86_64_PC32[[:space:]]+\\.(ro)?data\\+' >/dev/null || exit 1
                  printf '%s\\n' \"$out\" | grep -E '[[:space:]]divsd[[:space:]]' >/dev/null || exit 1
-                 grep -F 'rt_d_pow10_16' src/xa_air_rt_x64_tmpl_pal.aln >/dev/null || exit 1"
+                 grep -F 'rt_d_pow10_16' src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_pal.aln >/dev/null || exit 1"
                 "sh" dump obj) "")))))
 
 ;; Cross-build and run on a given target and optimization level.

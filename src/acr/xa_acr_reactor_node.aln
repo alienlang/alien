@@ -1,0 +1,1103 @@
+;;; ============================================================================
+;;; src/acr/xa_acr_reactor_node.aln -- ACR distributed node-listen / node-connect
+;;; ============================================================================
+;;; Stage-0 Alien-S form builders for xa-acr-reactor-forms in xa_acr_reactor.aln.
+;;; Splices only assemble forms; they add no runtime calls and change no Alien-S binding scope.
+
+;;; ============================================================================
+;;; 7. Non-Blocking ACR Distributed Node Primitives (node-listen / node-connect)
+;;; ============================================================================
+;;; Peer record (48 bytes, permanent, in the stock rt_peer_buckets table):
+;;;   +0 node id   +8 fd (-1 = none)   +16 write lock (0/1)   +24 bucket next   +32 conn_gen   +40 pad
+;;; Green actors never block a scheduler worker on a node socket: node-connect runs its non-blocking
+;;; connect and the ALNODE02 handshake through the epoll reactor, and remote sends write each frame with
+;;; one non-blocking sendmsg, parking in the reactor only when the socket buffer is full. The write lock
+;;; is taken by CAS and stays held across that park, so no other locker can drop, swap or close the fd
+;;; (letting the kernel recycle its number) while a sender waits on it; the 1 s send budget bounds the
+;;; hold. Other lockers back off through their scheduler (a timed park) instead of spinning, so a W=1
+;;; worker always reaches the lock holder. The dirty I/O pool is never used,
+;;; so blocked file, stdin or subprocess I/O cannot stall node traffic. Inbound frames are read by one
+;;; dedicated OS thread per authenticated connection, exactly as in the stock runtime.
+
+;; Return additional static .data forms for distributed node diagnostics and ALNODE02 handshake labels.
+(def xa-acr-reactor-node-data-forms ()
+  '((data "acr_d_node_msg_cookie" "string" "node-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n")
+    (data "acr_d_node_msg_net_err" "string" "ACR node network error\n")
+    (data "acr_d_node_msg_no_peer" "string" "send: no node-connect connection to the destination node\n")
+    (data "acr_d_node_msg_send_err" "string" "send: remote node connection failed or stayed full for 1 s (dropped; node-connect again)\n")
+    (data "acr_d_node_msg_bind_err" "string" "node-listen: cannot bind or listen on the node port (address already in use?)\n")
+    (data "acr_d_node_msg_host" "string" "node-connect: host must be a dotted-quad IPv4 address or localhost\n")
+    (data "acr_d_node_msg_auth" "string" "node-connect: peer failed ALIEN_NODE_COOKIE authentication (wrong cookie, or not an Alien node)\n")
+    (data "acr_d_node_msg_nc_cap" "string" "node-connect: listener closed or refused the connection (listener at capacity, or not an Alien node); retry later\n")
+    (data "acr_d_node_msg_nc_to" "string" "node-connect: timed out waiting for the listener's handshake greeting (not an Alien node, or listener overloaded)\n")
+    (data "acr_d_node_msg_nc_sh" "string" "node-connect: truncated handshake greeting (listener closed the connection or timed out mid-greeting; not an Alien node?)\n")
+    (data "acr_d_node_msg_nc_rst" "string" "node-connect: network error during the handshake (connection reset)\n")
+    (data "acr_d_node_msg_nc_conn" "string" "node-connect: cannot reach the listener (connection refused, unreachable, or 10 s connect timeout)\n")
+    (data "acr_d_node_msg_clone_err" "string" "ACR node thread creation error\n")
+    (data "acr_d_node_msg_relisten" "string" "node-listen: this node is already listening (a repeat call needs the same node-id and port 0 or the bound port)\n")
+    (data "acr_d_node_msg_id0" "string" "node-listen/node-connect: ACR node ids are 1..65534; 0 (the local alias of pids minted before node-listen) and 65535 and up are reserved (the upper 16 bits of a pid's node field carry the node incarnation)\n")
+    (data "acr_d_node_msg_exit_no_peer" "string" "exit-actor: no node-connect connection to the destination node\n")
+    (data "acr_d_node_msg_exit_legacy" "string" "exit-actor: the destination node never sent HELLO (a pre-Wave-2 ACR node cannot apply remote exit signals)\n")
+    (data "acr_d_node_msg_exit_enc" "string" "exit-actor: the exit reason cannot be encoded for the wire\n")
+    (data "acr_d_node_msg_exit_big" "string" "exit-actor: the encoded exit notice exceeds 4 KiB\n")
+    (data "acr_d_node_msg_exit_nolisten" "string" "exit-actor: a remote exit signal needs node-listen on the sending node (its pids carry no node id)\n")
+    (data "acr_d_node_magic" "raw" (65 76 78 79 68 69 48 50))
+    (data "acr_d_node_lbl_c" "raw" (65 76 78 79 68 69 45 67))
+    (data "acr_d_node_lbl_s" "raw" (65 76 78 79 68 69 45 83))))
+
+;; Emit node backoff, peer locking, deadline transfers and the client handshake.
+(def- xa-acr-reactor-node-hs-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_node_backoff\"((wake_ns i64))->()(attrs noguard)($x8(tc(tc-load base)act($x6(+ tc
+122888)0))(if(== act 0)(let((ts ptr(alloca 16)))($x3 ts 0 0 8 50000)(sys-void nanosleep(ptr->i64 ts)0)(ret
+)))($x8(w($x6(+ tc 122896)0)sched_rsp($x6 w 40)sched_tc($x6 w 48))($x45(+ tc 122928)0 2)($x45(+ tc 122936)
+0 wake_ns)(call-void\"rt_acr_ctx_switch\"(+ act 24)sched_rsp sched_tc)(call-void\"rt_acr_finish_handoff\")
+)))(routine\"rt_acr_node_lock_peer\"(($x7 peer dl_ns))i64($x9(lk(+ peer 16))(while(== 1 1)($x13(load-acq
+i64(i64->ptr lk)0)(let-mv((old i64)(ok b1))(cas i64(i64->ptr lk)0 0 1)($x14 ok 0)))(let((now i64(call
+\"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)(call-void\"rt_acr_node_backoff\"(+ now 50000))))(
+ret -1)))(routine\"rt_acr_node_wait_dl\"(($x7 fd events dl_ns))i64(let((now i64(call\"rt_acr_now_ns\")))(
+$x14(or(< now 0)(>= now dl_ns))0)($x9(wms(sdiv(+(- dl_ns now)999999)1000000))(tailcall
+\"rt_acr_reactor_wait_fd\"fd events(if(< wms 1)1 wms)))))(routine\"rt_acr_node_xfer\"(($x7 fd buf n
+is_write dl_ns))->(i64 i64)(attrs noguard)($x9(off 0 rc 0)(while(< off n)(if(!= is_write 0)($x10 rc(sys
+sendto fd(+ buf off)(- n off)16448 0 0)rc(sys recvfrom fd(+ buf off)(- n off)64 0 0)))(if(> rc 0)($x23 off
+rc)($x11(!= rc -4)(if(== rc 0)(ret off 0))(if(!= rc -11)(ret off rc))($x9(wr(call\"rt_acr_node_wait_dl\"fd
+(if(!= is_write 0)4 1)dl_ns))($x13 wr(ret off -11))(if(< wr 0)(ret off wr))))))(ret off 1)))(routine
+\"rt_acr_node_client_hs\"((fd i64))i64(let-mv((ck_p i64)(ck_l i64))(call\"rt_w2p_cookie_get\")($x14(==
+ck_p 0)0))($x8(sbuf(ptr->i64(alloca 40))ns_p(+ sbuf 8)cbuf(ptr->i64(alloca 64))cmac_p(+ cbuf 32)smac_rx(
+ptr->i64(alloca 32))smac_exp(ptr->i64(alloca 32))now1(call\"rt_acr_now_ns\"))($x14(< now1 0)5)(let-mv((g1
+i64)(s1 i64))(call\"rt_acr_node_xfer\"fd sbuf 40 0(+ now1 5000000000))($x11(!= s1 1)($x14(> g1 0)4)($x13
+s1(ret 2))($x14(== s1 -11)3)(ret 5)))($x14(!=($x6 sbuf 0)($x6(val->i64(data\"acr_d_node_magic\"))0))0)(
+$x14(!=(sys getrandom cbuf 32 0)32)0)($x13(call\"rt_w2p_mac\"(val->i64(data\"acr_d_node_lbl_c\"))ns_p cbuf
+cmac_p)(ret 0))(let((now2 i64(call\"rt_acr_now_ns\")))($x14(< now2 0)5)(let-mv((g2 i64)(s2 i64))(call
+\"rt_acr_node_xfer\"fd cbuf 64 1(+ now2 5000000000))($x14(!= s2 1)5)))($x9(now3(call\"rt_acr_now_ns\"))(
+$x14(< now3 0)5)(let-mv((g3 i64)(s3 i64))(call\"rt_acr_node_xfer\"fd smac_rx 32 0(+ now3 5000000000))($x14
+(!= s3 1)(if(> g3 0)2 0))))($x13(call\"rt_w2p_mac\"(val->i64(data\"acr_d_node_lbl_s\"))cbuf ns_p smac_exp)
+(ret 0))($x14(==(call\"rt_w2p_ct_eq\"smac_exp smac_rx 32)0)0)(ret 1)))"))
+
+;; Emit node dialing, peer lookup and fd drop.
+(def- xa-acr-reactor-node-dial-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_node_dial\"(($x7 fd ip pi))i64(let((one ptr(alloca 8))(sa ptr(alloca 16)))(store i32
+one 0(trunc i32 1))(sys-void setsockopt fd 6 1(ptr->i64 one)4)(memset sa(trunc i8 0)16)(store i16 sa 0(
+trunc i16 2))($x4 sa 2(shr pi 8))($x4 sa 3 pi)(store i32 sa 4(trunc i32 ip))($x9(rc(sys connect fd(
+ptr->i64 sa)16))($x12 rc(progn($x14(and(!= rc -115)(!= rc -114)(!= rc -4))6)(let((now i64(call
+\"rt_acr_now_ns\")))($x14(< now 0)6)($x13(call\"rt_acr_connect_wait\"fd 10000(+ now 10000000000))(ret 6)))
+)))(tailcall\"rt_acr_node_client_hs\"fd)))(routine\"rt_acr_node_peer_get\"((ni i64))i64($x8(plk(sym-addr
+\"rt_peer_lock\")bkt(and ni 255)bkts_i(sym-addr\"rt_peer_buckets\")peer 0)(call-void\"rt_spin_lock\"plk)(
+call-void\"rt_w2p_tc_lock_set\"64)(let((cur i64(loadx i64(i64->ptr bkts_i)bkt 8 0)))(while(!= cur 0)(if(==
+($x6 cur 0)ni)(break))(set! cur($x6 cur 24)))($x12 cur(set! peer cur)($x9(new_p(call\"rt_perm_alloc_try\"
+48))($x12 new_p(let((np ptr(i64->ptr new_p)))(store i64 np 0 ni)(store-rel i64 np 8 -1)($x3 np 16 0 24(
+loadx i64(i64->ptr bkts_i)bkt 8 0))(store-rel i64 np 32 0)(store i64 np 40 0)(storex i64(i64->ptr bkts_i)
+bkt 8 0 new_p)(set! peer new_p))))))(call-void\"rt_w2p_tc_lock_clr\"64)(call-void\"rt_spin_unlock\"plk)(
+ret peer)))(routine\"rt_acr_node_drop_fd_locked\"(($x7 peer fd))->()(attrs noguard)(call-void
+\"rt_acr_reactor_del_fd\"fd 0)(sys-void shutdown fd 2)($x48 peer 8 -1))"))
+
+;; Emit frame writes and remote sends.
+(def- xa-acr-reactor-node-send-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_node_write_frame\"(($x7 peer hdr enc plen))i64($x9(lk(+ peer 16)dl 0 got 0)(while(== got
+0)($x13(load-acq i64(i64->ptr lk)0)(let-mv((old i64)(ok b1))(cas i64(i64->ptr lk)0 0 1)($x15 ok got 1)))($x13
+got(let((now i64(call\"rt_acr_now_ns\")))($x14(< now 0)1)($x15(== dl 0)dl(+ now 999999999))($x14(>= now dl)1)(
+call-void\"rt_acr_node_backoff\"(+ now 50000)))))(tailcall\"rt_acr_node_write_frame_locked\"peer hdr enc plen)
+))(routine\"rt_acr_node_write_frame_locked\"(($x7 peer hdr enc plen))i64($x9(mh(ptr->i64(alloca 56))iov(
+ptr->i64(alloca 32))lk(+ peer 16)total(+ plen 12)dl 0 off 0 fd -1)(memset(i64->ptr mh)(trunc i8 0)56)($x45
+mh 16 iov)(set! fd(load-acq i64(
+i64->ptr peer)8))($x11(< fd 0)(call-void\"rt_spin_unlock\"lk)(ret 1))(while(== 1 1)(if(< off 12)(progn($x3
+(i64->ptr iov)0(+ hdr off)8(- 12 off)16(+ enc 24)24 plen)($x45 mh 24(if(> plen 0)2 1)))(progn($x3(i64->ptr
+iov)0($x40 enc 12 off)8(- total off))($x45 mh 24 1)))($x9(rc(call\"rt_acr_sys_sendmsg\"fd mh 16448))(if(>
+rc 0)(progn($x23 off rc)($x11(>= off total)(call-void\"rt_spin_unlock\"lk)(ret 0)))($x11(!= rc -4)($x11(==
+rc -11)($x13 dl($x9(now0(call\"rt_acr_now_ns\"))(set! dl(if(< now0 0)1(+ now0 999999999)))))(if(>(call
+\"rt_acr_node_wait_dl\"fd 4 dl)0)(continue)))($x9(pnid($x6 peer 0)cgen(load-acq i64(i64->ptr peer)32))(
+call-void\"rt_acr_node_drop_fd_locked\"peer fd)(call-void\"rt_spin_unlock\"lk)(call-void
+\"rt_acr_rmon_flush_node_gen\"pnid cgen)(ret 1))))))(ret 1)))(routine\"rt_acr_node_send_remote\"(($x7
+raw_pid dst_node)(msg val))->(val)(let((peer i64(call\"rt_w2p_peer_lookup\"dst_node)))($x11(== peer 0)(
+call-void\"rt_fatal_str\"(data\"acr_d_node_msg_no_peer\"))(ret(nil)))(call-void\"rt_acr_reactor_ensure\")(
+$x8(enc(call\"rt_wire_encode\"msg 1)plen(and($x6 enc 16)4294967295)hdr(ptr->i64(alloca 16)))($x51 hdr 0(
+trunc i32 plen))($x45 hdr 4 raw_pid)($x9(st(call\"rt_acr_node_write_frame\"peer hdr enc plen))(call-void
+\"rt_w2p_msg_free\"enc)($x11(!= st 0)(call-void\"rt_fatal_str\"(data\"acr_d_node_msg_send_err\"))(ret(nil)
+))(ret msg)))))"))
+
+;; Emit monitor requests, deadline reads, control writes and control job allocation.
+(def- xa-acr-reactor-node-ctrl-io-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_node_send_mon_req\"(($x7 raw_pid dst_node peer my_node my_lid ref))i64($x9(now0(call
+\"rt_acr_now_ns\"))($x14(< now0 0)0)($x9(dl(+ now0 999999999)lk(+ peer 16))($x12(call
+\"rt_acr_node_lock_peer\"peer dl)(ret 0))($x9(fd(load-acq i64(i64->ptr peer)8)cgen(load-acq i64(i64->ptr
+peer)32))($x11(or(< fd 0)(<= cgen 0))(call-void\"rt_spin_unlock\"lk)(ret 0))($x13(call\"rt_acr_rmon_add\"
+ref my_node my_lid raw_pid dst_node cgen)(progn(call-void\"rt_spin_unlock\"lk)(ret -1)))($x9(cbuf(ptr->i64
+(alloca 48))mh(ptr->i64(alloca 56))iov(ptr->i64(alloca 16))off 0)($x51 cbuf 0(trunc i32 2147483649))($x3(
+i64->ptr cbuf)4 raw_pid 12 my_node 20 my_lid 28 ref 36 0)(memset(i64->ptr mh)(trunc i8 0)56)($x3(i64->ptr
+mh)16 iov 24 1)(while(< off 44)($x3(i64->ptr iov)0(+ cbuf off)8(- 44 off))($x9(rc(call
+\"rt_acr_sys_sendmsg\"fd mh 16448))(if(> rc 0)($x23 off rc)($x11(!= rc -4)(if(== rc -11)(if(>(call
+\"rt_acr_node_wait_dl\"fd 4 dl)0)(continue)))(call-void\"rt_acr_node_drop_fd_locked\"peer fd)(call-void
+\"rt_spin_unlock\"lk)(call-void\"rt_acr_rmon_flush_node_gen\"dst_node cgen)(ret 2)))))(call-void
+\"rt_spin_unlock\"lk)(ret 1))))))(routine\"rt_acr_node_read_exact_dl\"(($x7 fd buf n timeout_ns))i64($x9(
+now0(call\"rt_acr_now_ns\"))($x14(< now0 0)0)($x9(dl(+ now0 timeout_ns)off 0 pfd_i(ptr->i64(alloca 8))ts_i
+(ptr->i64(alloca 16)))(while(< off n)($x9(rc(sys recvfrom fd(+ buf off)(- n off)64 0 0))(if(> rc 0)($x23
+off rc)($x11(!= rc -4)($x14(or(== rc 0)(!= rc -11))0)(let((now i64(call\"rt_acr_now_ns\")))($x14(or(< now
+0)(>= now dl))0)($x9(rem(- dl now))($x3(i64->ptr ts_i)0(udiv rem 1000000000)8(urem rem 1000000000))($x51
+pfd_i 0(trunc i32 fd))(store i16(i64->ptr pfd_i)4(trunc i16 1))(store i16(i64->ptr pfd_i)6(trunc i16 0))(
+$x9(prc(sys ppoll pfd_i 1 ts_i 0 8))(if(== prc -4)(continue))($x14(<= prc 0)0))))))))(ret 1))))(routine
+\"rt_acr_ctrl_write_exact\"(($x7 fd buf n dl_ns))i64($x9(off 0 pfd_i(ptr->i64(alloca 8))ts_i(ptr->i64(
+alloca 16)))(while(< off n)($x9(rc(sys sendto fd(+ buf off)(- n off)16448 0 0))(if(> rc 0)($x23 off rc)(
+$x11(!= rc -4)($x14(!= rc -11)-1)(let((now i64(call\"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl_ns))(if
+(> off 0)-1 0))(let((rem i64(- dl_ns now)))($x3(i64->ptr ts_i)0(udiv rem 1000000000)8(urem rem 1000000000)
+)($x51 pfd_i 0(trunc i32 fd))(store i16(i64->ptr pfd_i)4(trunc i16 4))(store i16(i64->ptr pfd_i)6(trunc
+i16 0))($x9(prc(sys ppoll pfd_i 1 ts_i 0 8))(if(== prc -4)(continue))($x14(== prc 0)(if(> off 0)-1 0))(
+$x14(< prc 0)-1)($x9(rev(and(zext i64(load i16(i64->ptr pfd_i)6))65535))($x14(!=(and rev 56)0)-1)))))))))(
+ret 1)))(routine\"rt_acr_ctrl_alloc\"()i64($x9(lk(sym-addr\"acr_ctrl_fl_lock\")fl(sym-addr
+\"acr_ctrl_fl_head\")n 0)(call-void\"rt_spin_lock\"lk)(set! n($x6 fl 0))(if(!= n 0)($x45 fl 0($x6 n 0)))(
+call-void\"rt_spin_unlock\"lk)($x15(== n 0)n(call\"rt_perm_alloc_try\"64))(ret n)))"))
+
+;; Emit control job release and the control worker thread.
+(def- xa-acr-reactor-node-ctrl-worker-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_ctrl_free\"((job i64))->()(attrs noguard)($x13 job(ret))($x9(lk(sym-addr
+\"acr_ctrl_fl_lock\")fl(sym-addr\"acr_ctrl_fl_head\"))(call-void\"rt_spin_lock\"lk)($x45 job 0($x6 fl 0))(
+$x45 fl 0 job)(call-void\"rt_spin_unlock\"lk)))(routine\"rt_acr_ctrl_worker_entry\"((unused i64))->()(
+attrs noguard)($x9(qlk(sym-addr\"acr_ctrl_q_lock\")qhd(sym-addr\"acr_ctrl_q_head\")qtl(sym-addr
+\"acr_ctrl_q_tail\")qft(sym-addr\"acr_ctrl_q_futex\")qln(sym-addr\"acr_ctrl_q_len\")fbuf(ptr->i64(alloca
+48)))(while(== 1 1)($x9(job 0 seq 0)(call-void\"rt_spin_lock\"qlk)(set! job($x6 qhd 0))($x12 job($x9(nxt(
+$x6 job 0))($x45 job 0 0)($x45 qhd 0 nxt)(if(== nxt 0)($x45 qtl 0 0))(xadd i64(i64->ptr qln)0 -1))(set!
+seq($x6 qft 0)))(call-void\"rt_spin_unlock\"qlk)($x13 job(progn(impl(acr-lib(if(!=(load-acq i64(i64->ptr(
+sym-addr\"acr_lib_stopping\"))0)0)(break))))(sys-void futex qft 128 seq 0 0 0)(continue)))(let*((jp ptr(
+i64->ptr job))($x2 kind(load i64 jp 8)a0(load i64 jp 16)a1(load i64 jp 24)a2(load i64 jp 32)a3(load i64 jp
+40)a4(load i64 jp 48)a5(load i64 jp 56)))(call-void\"rt_acr_ctrl_free\"job)(if(== kind 1)(let((now i64(
+call\"rt_acr_now_ns\")))(if(and(!= a0 0)(>= now 0))($x9(dl(+ now 250000000))($x51 fbuf 0(trunc i32
+2147483650))($x3(i64->ptr fbuf)4 a1 12 a2 20 a3 28 a4 36 0)(call-void\"rt_spin_lock\"a0)($x9(cfd(load-acq
+i64(i64->ptr a0)8))(if(>= cfd 0)(if(<=(call\"rt_acr_ctrl_write_exact\"cfd fbuf 44 dl)0)(sys-void shutdown
+cfd 2))))(call-void\"rt_spin_unlock\"a0)))($x12 a0(call-void\"rt_acr_conn_release\"a0))))(if(== kind 2)(
+$x9(peer(call\"rt_w2p_peer_lookup\"a0)now(call\"rt_acr_now_ns\"))(if(and(!= peer 0)(>= now 0)(==(load-acq
+i64(i64->ptr peer)32)a5)(>=(load-acq i64(i64->ptr peer)8)0))($x9(dl(+ now 250000000))($x51 fbuf 0(trunc
+i32 2147483651))($x3(i64->ptr fbuf)4 a1 12 a4 20 a2 28 a3 36 0)($x13(call\"rt_acr_node_lock_peer\"peer dl)
+($x9(pfd(load-acq i64(i64->ptr peer)8)pgen(load-acq i64(i64->ptr peer)32)dropped 0)(if(and(>= pfd 0)(==
+pgen a5))($x11(<(call\"rt_acr_ctrl_write_exact\"pfd fbuf 44 dl)0)(call-void\"rt_acr_node_drop_fd_locked\"
+peer pfd)(set! dropped 1)))(call-void\"rt_spin_unlock\"(+ peer 16))($x12 dropped(call-void
+\"rt_acr_rmon_flush_node_gen\"a0 a5)))))))))))))"))
+
+;; Emit control worker startup, job submission and async down/demonitor sends.
+(def- xa-acr-reactor-node-ctrl-submit-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_ctrl_ensure\"()->()(attrs noguard)(if(!=(load-acq i64(i64->ptr(sym-addr
+\"acr_ctrl_inited\"))0)0)(ret))($x9(lk(sym-addr\"acr_ctrl_init_lock\"))(call-void\"rt_spin_lock\"lk)(if(!=
+(load-acq i64(i64->ptr(sym-addr\"acr_ctrl_inited\"))0)0)(progn(call-void\"rt_spin_unlock\"lk)(ret)))(impl(
+apple($x9(tc(call\"rt_w2p_alloc_thread_tc\"0 3 0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(progn(
+call-void\"rt_spin_unlock\"lk)(ret)))($x11(<(call\"rt_pal_thread_spawn_tc\"(sym-addr
+\"rt_acr_ctrl_worker_entry\")0 tc tid_out)0)(sys-void munmap tc 131072)(call-void\"rt_spin_unlock\"lk)(ret
+))))(android($x9(tc(call\"rt_w2p_alloc_thread_tc\"0 3 0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(
+progn(call-void\"rt_spin_unlock\"lk)(ret)))($x11(<(call\"rt_pal_thread_spawn_tc\"(sym-addr
+\"rt_acr_ctrl_worker_entry\")0 tc tid_out)0)(sys-void munmap tc 131072)(call-void\"rt_spin_unlock\"lk)(ret
+))))(portable(let((stk i64(sys mmap 0 524288 3 34 -1 0)))(if(or(<= stk 0)(u> stk -4096))(progn(call-void
+\"rt_spin_unlock\"lk)(ret)))(sys-void mprotect stk 4096 0)(let((tc i64(call\"rt_w2p_alloc_thread_tc\"0 3 0
+(+ stk 65536)0 0 0)))($x11(== tc 0)(sys-void munmap stk 524288)(call-void\"rt_spin_unlock\"lk)(ret))($x9(
+tid(call\"rt_clone_thread\"(sym-addr\"rt_acr_ctrl_worker_entry\")0(+ stk 524272)tc))($x11(< tid 0)(
+sys-void munmap tc 131072)(sys-void munmap stk 524288)(call-void\"rt_spin_unlock\"lk)(ret)))))))($x48(
+sym-addr\"acr_ctrl_inited\")0 1)(call-void\"rt_spin_unlock\"lk)))(routine\"rt_acr_ctrl_submit\"((job i64))
+i64($x13 job(ret 0))(call-void\"rt_acr_ctrl_ensure\")($x13(load-acq i64(i64->ptr(sym-addr
+\"acr_ctrl_inited\"))0)(ret 0))($x9(qlk(sym-addr\"acr_ctrl_q_lock\")qhd(sym-addr\"acr_ctrl_q_head\")qtl(
+sym-addr\"acr_ctrl_q_tail\")qft(sym-addr\"acr_ctrl_q_futex\")qln(sym-addr\"acr_ctrl_q_len\"))($x45 job 0 0
+)(call-void\"rt_spin_lock\"qlk)($x11(>=($x6 qln 0)16384)(call-void\"rt_spin_unlock\"qlk)(ret 0))($x9(tl(
+$x6 qtl 0))(if(== tl 0)(progn($x45 qhd 0 job)($x45 qtl 0 job))(progn($x45 tl 0 job)($x45 qtl 0 job))))(
+xadd i64(i64->ptr qln)0 1)(xadd i64(i64->ptr qft)0 1)(call-void\"rt_spin_unlock\"qlk)(sys-void futex qft
+129 1 0 0 0)(ret 1)))(routine\"rt_acr_node_send_down_async\"(($x7 conn remote_pid watcher_lid ref
+reason_code))->()(attrs noguard)($x9(job(call\"rt_acr_ctrl_alloc\"))($x13 job(progn($x12 conn(call-void
+\"rt_acr_conn_release\"conn))(ret)))(let((jp ptr(i64->ptr job)))($x3 jp 8 1 16 conn 24 remote_pid 32
+watcher_lid 40 ref 48 reason_code 56 0)($x13(call\"rt_acr_ctrl_submit\"job)(progn(call-void
+\"rt_acr_ctrl_free\"job)($x12 conn(call-void\"rt_acr_conn_release\"conn)))))))(routine
+\"rt_acr_node_send_demon_async\"(($x7 raw_pid dst_node watcher_node watcher_lid ref conn_gen))->()(attrs
+noguard)($x9(job(call\"rt_acr_ctrl_alloc\"))($x13 job(ret))(let((jp ptr(i64->ptr job)))($x3 jp 8 2 16
+dst_node 24 raw_pid 32 watcher_lid 40 ref 48 watcher_node 56 conn_gen)($x13(call\"rt_acr_ctrl_submit\"job)
+(call-void\"rt_acr_ctrl_free\"job)))))"))
+
+;; Emit the peer watch loop and frame header reads.
+(def- xa-acr-reactor-node-watch-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_peer_watch_read_hdr\"(($x7 fd buf peer my_gen))i64($x9(off 0 dl 0 pfd_i(ptr->i64(
+alloca 8))ts_i(ptr->i64(alloca 16)))(while(< off 12)($x9(rc(sys recvfrom fd(+ buf off)(- 12 off)64 0 0))(
+if(> rc 0)(progn($x13 off($x9(now0(call\"rt_acr_now_ns\"))($x14(< now0 0)0)(set! dl(+ now0 5000000000))))(
+$x23 off rc))($x11(!= rc -4)($x14(or(== rc 0)(!= rc -11))0)($x13 off(progn($x3(i64->ptr ts_i)0 5 8 0))(let
+((now i64(call\"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl))0)($x9(rem(- dl now))($x3(i64->ptr ts_i)0(
+udiv rem 1000000000)8(urem rem 1000000000)))))($x51 pfd_i 0(trunc i32 fd))(store i16(i64->ptr pfd_i)4(
+trunc i16 1))(store i16(i64->ptr pfd_i)6(trunc i16 0))($x9(prc(sys ppoll pfd_i 1 ts_i 0 8))(if(== prc -4)(
+continue))($x14(< prc 0)0)(if(== prc 0)(if(!= off 0)(ret 0)($x14(or(!=(load-acq i64(i64->ptr peer)8)fd)(!=
+(load-acq i64(i64->ptr peer)32)my_gen))0))))))))(ret 1)))(routine\"rt_acr_peer_watch_loop\"((ctx i64))->()
+(attrs noguard)(impl(acr-lib(call-void\"rt_acr_lib_thr_forget\")))($x8(my_fd($x6 ctx 0)peer($x6 ctx 8)
+peer_nid($x6 ctx 24)my_gen($x6 ctx 32)hdr_i(ptr->i64(alloca 16))body_i(ptr->i64(alloca 32)))(call-void
+\"rt_acr_conn_release\"ctx)(while(== 1 1)($x13(call\"rt_acr_peer_watch_read_hdr\"my_fd hdr_i peer my_gen)(
+break))(let*((hp ptr(i64->ptr hdr_i))($x2 tag($x29 hp 0)rpid(load i64 hp 4)))(if(== tag 2147483650)(progn(
+$x13(call\"rt_acr_node_read_exact_dl\"my_fd body_i 32 5000000000)(break))(let*((bp ptr(i64->ptr body_i))(
+$x2 ref(load i64 bp 8)reason(load i64 bp 16)))(call-void\"rt_acr_rmon_handle_down\"peer_nid my_gen ref
+rpid reason)))(if(== tag 2147483652)(progn($x13(call\"rt_acr_node_read_exact_dl\"my_fd body_i 32
+5000000000)(break))(call-void\"rt_acr_peer_take_hello\"peer peer_nid my_gen rpid))(break)))))(if(and(==(
+load-acq i64(i64->ptr peer)8)my_fd)(==(load-acq i64(i64->ptr peer)32)
+my_gen))($x9(locked 0)(while(== locked 0)(let((now i64(call\"rt_acr_now_ns\")))($x13(call
+\"rt_acr_node_lock_peer\"peer(if(< now 0)1(+ now 1000000000)))(set! locked 1)(if(or(!=(load-acq i64(
+i64->ptr peer)8)my_fd)(!=(load-acq i64(i64->ptr peer)32)my_gen))(break)))))($x12 locked(progn($x11(and(==(
+load-acq i64(i64->ptr peer)8)my_fd)(==(load-acq i64(i64->ptr peer)32)my_gen))(call-void
+\"rt_acr_reactor_del_fd\"my_fd 0)($x48 peer 8 -1))(call-void\"rt_spin_unlock\"(+ peer 16))))))(sys-void
+close my_fd)(call-void\"rt_acr_rmon_flush_node_gen\"peer_nid my_gen)($x8(tc(tc-load base)sb($x6 tc 584)ssz
+($x6 tc 592)tid(sys gettid))(impl(apple(if(> tid 0)(call-void\"rt_w2p_dead_push\"sb ssz tc tid)))(android(
+if(> tid 0)(call-void\"rt_w2p_dead_push\"sb ssz tc tid)))(portable(if(and(!= sb 0)(> tid 0))(call-void
+\"rt_w2p_dead_push\"sb ssz tc tid)))))))(routine\"rt_acr_node_read_hdr\"(($x7 fd buf))i64($x9(off 0 rc 0)(
+while(< off 12)(set! rc(sys read fd(+ buf off)(- 12 off)))(if(> rc 0)($x23 off rc)($x14(and(!= rc -4)(or(
+!= rc -11)(!= off 0)))0)))(ret 1)))"))
+
+;; Emit the inbound monitor and demonitor control frame handlers, spliced into the frame loop's header scope.
+(def- xa-acr-reactor-node-conn-ctrl-forms ()
+  '(
+    ;; Control frame: ACR_CTRL_MON_REQ (0x80000001)
+    (if (== plen 2147483649)
+      (progn (if (== (call "rt_acr_node_read_exact_dl" fd body_i 32 5000000000) 0) (break))
+        (let*
+          ((bp ptr (i64->ptr body_i)) (wn i64 (load i64 bp 0)) (wl i64 (load i64 bp 8))
+            (ref i64 (load i64 bp 16)) (dst_node i64 (shr dst_pid 32))
+            (dst_local i64 (and dst_pid 4294967295))
+            (my_node i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
+            (cpn i64 (load i64 (i64->ptr conn) 24)))
+          (if (or (< wn 0) (u> wn 4294967295) (<= wl 0) (<= ref 0)) (break))
+          (if (< cpn 0) (store i64 (i64->ptr conn) 24 wn) (if (!= cpn wn) (break)))
+          (let ((st i64 (if (and (!= dst_node 0) (> (call "rt_acr_pid_lid" dst_pid) 0))
+                          (call "rt_acr_rwatch_attach" (call "rt_acr_pid_lid" dst_pid) dst_pid wn wl ref conn)
+                          0)))
+            (if (== st 0)
+              (progn
+                (xadd i64 (i64->ptr conn) 16 1)
+                (call-void "rt_acr_node_send_down_async" conn dst_pid wl ref 2))
+              (if (< st 0)
+                (progn
+                  (xadd i64 (i64->ptr conn) 16 1)
+                  (call-void "rt_acr_node_send_down_async" conn dst_pid wl ref 3))))))
+        (continue)))
+    ;; Control frame: ACR_CTRL_DEMON_REQ (0x80000003)
+    (if (== plen 2147483651)
+      (progn (if (== (call "rt_acr_node_read_exact_dl" fd body_i 32 5000000000) 0) (break))
+        (let*
+          ((bp ptr (i64->ptr body_i)) (wn i64 (load i64 bp 0)) (wl i64 (load i64 bp 8))
+            (ref i64 (load i64 bp 16)) (dst_local i64 (and dst_pid 4294967295))
+            (cpn i64 (load i64 (i64->ptr conn) 24)))
+          (if (or (< wn 0) (u> wn 4294967295) (<= wl 0) (<= ref 0)) (break))
+          (if (>= cpn 0)
+            (if (!= cpn wn) (break) (call-void "rt_acr_rwatch_remove" conn dst_local wn wl ref))))
+        (continue)))
+    ;; Control frame: ACR_CTRL_EXIT (0x80000005): a forwarded exit signal. The 32-byte body carries the kind (1 kill,
+    ;; 2 normal, 3 other) and the length (20..4096) of the wire-encoded (exit sender reason) notice that follows. The
+    ;; notice is read into the scratch buffer without any allocation or byte reservation, validated (wire, exact
+    ;; schema, kind/reason agreement, sender bound to this connection) and applied with local exit-signal semantics;
+    ;; only a trapping target's notice reserves bytes, without waiting. A malformed frame closes the connection; a
+    ;; well-formed notice from a sender without a node id (it never called node-listen) is dropped.
+    (if (== plen 2147483653)
+      (progn (if (== (call "rt_acr_node_read_exact_dl" fd body_i 32 5000000000) 0) (break))
+        (let* ((bp ptr (i64->ptr body_i)) (kind i64 (load i64 bp 0)) (elen i64 (load i64 bp 8)))
+          (if (or (< kind 1) (> kind 3) (< elen 20) (> elen 4096)) (break))
+          (if (== (call "rt_w2p_read_exact" fd scr_i elen) 0) (break))
+          (store i64 (i64->ptr bgt_i) 0 1024) (store i64 (i64->ptr bgt_i) 8 262144)
+          (store i64 (i64->ptr bgt_i) 16 65536)
+          (if (!= (call "rt_w2p_validate_wire" scr_i (+ scr_i elen) 0 bgt_i) (+ scr_i elen)) (break))
+          (let ((ok i64 (call "rt_acr_exit_frame_sender_ok" conn scr_i elen kind bgt_i)))
+            (if (== ok 0) (break))
+            (if (== ok 1) (call-void "rt_acr_exit_apply_frame" dst_pid kind scr_i elen tok))))
+        (continue)))))
+
+;; Emit the per-connection inbound frame loop.
+(def- xa-acr-reactor-node-conn-routines ()
+  `(
+    ;; ACR TCP connection reader loop (one OS thread per accepted connection, never a scheduler worker):
+    ;; authenticates, claims a cpend slot, reserves bytes in rt_remote_pend per frame (matching the stock
+    ;; rt_w2p_tcp_conn_loop accounting, released by rt_w2p_msg_free), and delivers framed wire messages to
+    ;; local ACR actors via rt_acr_deliver_msg. Unlike the stock loop, an authenticated peer may stay idle
+    ;; between frames indefinitely (the stock 30 s receive timeout dropped idle connections, so the next
+    ;; remote sends failed); a stall inside a frame still ends the connection after 30 s.
+    (routine "rt_acr_node_conn_loop" ((fd i64)) -> ()
+      (attrs noguard)
+      (impl (acr-lib (call-void "rt_acr_lib_thr_forget")))
+      (let ((hs_ok i64 0)
+            (tok i64 0)
+            (claimed i64 0)
+            (conn i64 0))
+        (if (u< (load-acq i64 (i64->ptr (sym-addr "rt_tcp_conn_cnt")) 0) 128)
+          (set! hs_ok (call "rt_w2p_nsec_server_hs" fd)))
+        (if (!= hs_ok 1)
+          (call "rt_w2p_hs_rel" fd)
+          (progn
+            (set! conn (call "rt_acr_conn_alloc"))
+            (if (!= conn 0)
+              (progn
+                (store-rel i64 (i64->ptr conn) 8 fd) (store i64 (i64->ptr conn) 24 -1)
+                (store i64 (i64->ptr conn) 32 0) (set! tok (call "rt_acr_cpend_claim")) (set! claimed 1)
+                (call-void "rt_acr_node_send_hello" conn)
+                (let ((hdr_i i64 (ptr->i64 (alloca 16)))
+                      (body_i i64 (ptr->i64 (alloca 32)))
+                      (bgt_i i64 (ptr->i64 (alloca 24)))
+                      (scr_i i64 (ptr->i64 (alloca 4096))))
+                  (while (== 1 1)
+                    ;; Fail closed without a clean per-connection budget slot (see rt_acr_cpend_claim).
+                    (if (== (and tok 255) 0) (break))
+                    ;; Clean-boundary idle wait; SO_RCVTIMEO (30 s) stays armed so mid-frame stalls drop.
+                    (if (== (call "rt_acr_node_read_hdr" fd hdr_i) 0) (break))
+                    (let* ((hp ptr (i64->ptr hdr_i))
+                           (plen i64 (zext i64 (load i32 hp 0)))
+                           (dst_pid i64 (load i64 hp 4)))
+                      ,@(xa-acr-reactor-node-conn-ctrl-forms)
+                      ;; Note: ACR_CTRL_MON_DOWN (0x80000002) is NEVER accepted on inbound connections.
+                      (if (u> plen 16777216) (break))
+                      ;; Per-actor non-blocking admission before any byte reservation, with one pinned lookup per frame
+                      ;; reused for delivery: a frame for a dead or stale pid, for a mailbox already at
+                      ;; ALIEN_ACR_MAX_MBOX, or one that would exceed the pending-byte budget (rt_acr_node_try_reserve:
+                      ;; per connection, fair share under pressure, global) is read into a fixed scratch buffer and
+                      ;; discarded. Only capacity overflow (message cap, byte budget, or deliver -1) is counted in
+                      ;; acr_node_ovf_drops. The reader never waits or closes the shared peer connection.
+                      (let* ((plid i64 (if (!= (shr dst_pid 32) 0) (call "rt_acr_pid_lid" dst_pid) 0))
+                             (pact i64 (if (> plid 0) (call "rt_acr_tbl_lookup" plid) 0))
+                             (pfull i64 (if (!= pact 0) (call "rt_acr_mbox_full_p" pact) 0))
+                             (rok i64 (if (and (!= pact 0) (== pfull 0)) (call "rt_acr_node_try_reserve" tok plen pact) 0)))
+                        (if (== rok 0)
+                          (progn
+                            (if (!= pact 0)
+                              (progn (call-void "rt_acr_desc_release" pact)
+                                     (xadd i64 (i64->ptr (sym-addr "acr_node_ovf_drops")) 0 1)))
+                            (if (== (call "rt_acr_node_discard" fd plen scr_i) 0) (break))
+                            (continue)))
+                        (let ((msg i64 (call "rt_w2p_msg_alloc" plen)))
+                          (if (== msg 0)
+                            (progn (call-void "rt_acr_node_unreserve" tok plen) (call-void "rt_acr_desc_release" pact)
+                                   (break)))
+                          (store i64 (i64->ptr msg) 16
+                            (or (shl 1 62) (shl 1 61) (shl tok 32) plen))
+                          (if (and (> plen 0) (== (call "rt_w2p_read_exact" fd (+ msg 24) plen) 0))
+                            (progn (call-void "rt_w2p_msg_free" msg) (call-void "rt_acr_desc_release" pact) (break)))
+                          (store i64 (i64->ptr bgt_i) 0 1024) (store i64 (i64->ptr bgt_i) 8 262144)
+                          (store i64 (i64->ptr bgt_i) 16 65536)
+                          (if (!= (call "rt_w2p_validate_wire" (+ msg 24) (+ (+ msg 24) plen) 0 bgt_i) (+ (+ msg 24) plen))
+                            (progn (call-void "rt_w2p_msg_free" msg) (call-void "rt_acr_desc_release" pact) (break)))
+                          (let ((dres i64 (call "rt_acr_deliver_msg" pact msg 0)))
+                            (call-void "rt_acr_desc_release" pact)
+                            (if (<= dres 0) (call-void "rt_w2p_msg_free" msg))
+                            (if (== dres -1) (xadd i64 (i64->ptr (sym-addr "acr_node_ovf_drops")) 0 1))))))))))))
+        (if (and (!= claimed 0) (!= (and tok 255) 0))
+          (let* ((idx i64 (and tok 255))
+                 (sp ptr (i64->ptr (+ (sym-addr "rt_conn_pend") (shl idx 3)))))
+            (while (== 1 1)
+              (let ((cur i64 (load-acq i64 sp 0)))
+                (let-mv ((old i64) (ok b1)) (cas i64 sp 0 cur (and cur (xor -1 (shl 1 62))))
+                  (if ok (break)))))))
+        (if (== hs_ok 1)
+          (xadd i64 (i64->ptr (sym-addr "rt_tcp_conn_cnt")) 0 -1))
+        (if (!= conn 0)
+          (progn
+            (call-void "rt_acr_rwatch_purge_conn" conn) (call-void "rt_acr_conn_close" conn)
+            (call-void "rt_acr_conn_release" conn))
+          (sys-void close fd))
+        (let* ((tc i64 (tc-load base))
+               (sb i64 (load i64 (i64->ptr tc) 584))
+               (ssz i64 (load i64 (i64->ptr tc) 592))
+               (tid i64 (sys gettid)))
+          ;; Apple threads run on pthread stacks (sb = 0), but their TC still goes to the reaper.
+          (impl
+            (apple
+              (if (> tid 0)
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))
+            ;; Android: Bionic pthread stacks too (sb = 0); the reaper keys on the trampoline [tc+192] flag.
+            (android
+              (if (> tid 0)
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))
+            (portable
+              (if (and (!= sb 0) (> tid 0))
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))))))
+    ))
+
+;; Emit the inbound accept loop.
+(def- xa-acr-reactor-node-accept-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_node_accept_loop\"((lfd i64))->()(attrs noguard)(impl(acr-lib(call-void
+\"rt_acr_lib_thr_forget\")))($x9(one_i(ptr->i64(alloca 4))ts_i(ptr->i64(alloca 16)))($x51 one_i 0(trunc
+i32 1))($x3(i64->ptr ts_i)0 0 8 50000000)(while(== 1 1)(call-void\"rt_w2p_reap_dead_threads\")(let((cfd
+i64(sys accept4 lfd 0 0 524288)))(if(== cfd -4)(continue))(if(< cfd 0)(progn(if(or(== cfd -9)(== cfd -22)(
+== cfd -88))(break))(sys-void nanosleep ts_i 0)(continue)))(if(==(call\"rt_w2p_hs_reg\"cfd)0)(progn(
+sys-void close cfd)(continue)))(sys-void setsockopt cfd 6 1 one_i 4)(impl(apple($x9(tc(call
+\"rt_w2p_alloc_thread_tc\"0 3 0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(progn(call
+\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(continue)))($x3(i64->ptr tc)584 0 592 0)(if(<(call
+\"rt_pal_thread_spawn_tc\"(sym-addr\"rt_acr_node_conn_loop\")cfd tc tid_out)0)(progn(sys-void munmap tc
+131072)(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)))))(android($x9(tc(call\"rt_w2p_alloc_thread_tc\"0 3
+0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(progn(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(
+continue)))($x3(i64->ptr tc)584 0 592 0)(if(<(call\"rt_pal_thread_spawn_tc\"(sym-addr
+\"rt_acr_node_conn_loop\")cfd tc tid_out)0)(progn(sys-void munmap tc 131072)(call\"rt_w2p_hs_rel\"cfd)(
+sys-void close cfd)))))(portable(let((stk i64(sys mmap 0 2097152 3 34 -1 0)))(if(or(<= stk 0)(u> stk -4096
+))(progn(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(continue)))(sys-void mprotect stk 4096 0)(let((tc
+i64(call\"rt_w2p_alloc_thread_tc\"0 3 0(+ stk 131072)0 0 0)))(if(== tc 0)(progn(sys-void munmap stk
+2097152)(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(continue)))($x3(i64->ptr tc)584 stk 592 2097152)(
+$x9(tid(call\"rt_clone_thread\"(sym-addr\"rt_acr_node_conn_loop\")cfd(+ stk 2097136)tc))(if(< tid 0)(progn
+(sys-void munmap tc 131072)(sys-void munmap stk 2097152)(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)))))
+)))))))"))
+
+;; Emit node-listen's Apple and Android impl arms, which start the accept loop on a libSystem or Bionic pthread.
+(def- xa-acr-reactor-node-listen-pthread-forms ()
+  '(
+    (apple
+      ;; Apple: pthread-owned accept-loop stack via rt_pal_thread_spawn_tc.
+      (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0)) (tid_out i64 (ptr->i64 (alloca 8))))
+        (if (== tc 0)
+          (progn (sys-void close fd)
+                 (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                 (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+        (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 nfull)
+        (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 bport)
+        (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
+        (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_node_accept_loop") fd tc tid_out) 0)
+          (progn (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
+            (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 0)
+            (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 0) (sys-void munmap tc 131072)
+            (sys-void close fd) (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+            (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil)))))
+      (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 2) (ret (true)))
+    ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+    (android
+      ;; Android: pthread-owned accept-loop stack via rt_pal_thread_spawn_tc.
+      (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0)) (tid_out i64 (ptr->i64 (alloca 8))))
+        (if (== tc 0)
+          (progn (sys-void close fd)
+                 (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                 (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+        (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 nfull)
+        (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 bport)
+        (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
+        (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_node_accept_loop") fd tc tid_out) 0)
+          (progn (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
+            (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 0)
+            (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 0) (sys-void munmap tc 131072)
+            (sys-void close fd) (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+            (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil)))))
+      (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 2) (ret (true)))
+    ))
+
+;; Emit node-listen.
+(def- xa-acr-reactor-node-listen-routines ()
+  `(
+    ;; (node-listen node_id port) -> t, sets rt_node_id, binds TCP listener, spawns accept thread.
+    ;; Validates the cookie and ALIEN_NODE_BIND before claiming, so a failed call leaves no stale claim.
+    ;; A repeat call with the same node_id and port returns t; any other repeat call is rejected.
+    (routine "rt_acr_node_listen" ((node_id val) (port val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      (let ((wn i64 (val->i64 node_id))
+            (wp i64 (val->i64 port)))
+        (if (or (!= (and wn 7) 0) (!= (and wp 7) 0))
+          (progn (call-void "rt_err_not_num") (ret (nil))))
+        ;; The node field of every pid minted here becomes (creation << 16) | ni, where the incarnation creation
+        ;; 1..65535 is drawn by rt_acr_node_new_creation, so a restarted node rejects its previous incarnation's pids.
+        (let* ((ni i64 (sar wn 3))
+               (pi i64 (sar wp 3))
+               (nfull i64 (or (shl (call "rt_acr_node_new_creation"
+                                         (shr (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0) 16)) 16)
+                              (and ni 65535))))
+          (if (or (== ni 0) (>= ni 65535))
+            (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_id0")) (ret (nil))))
+          (if (or (< ni 0) (u> ni 4294967295) (< pi 0) (> pi 65535))
+            (progn (call-void "rt_prim_oob") (ret (nil))))
+          (let-mv ((ck_p i64) (ck_l i64)) (call "rt_w2p_cookie_get")
+            (if (== ck_p 0)
+              (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_cookie")) (ret (nil)))))
+          (let ((baddr i64 (call "rt_w2p_bind_addr"))
+                (claim_a i64 (sym-addr "acr_node_listen_claimed"))
+                (wts_i i64 (ptr->i64 (alloca 16)))
+                (spins i64 0))
+            (call-void "rt_w2p_enter_multicore") (call-void "rt_acr_ensure_sched") (store i64 (i64->ptr wts_i) 0 0)
+            (store i64 (i64->ptr wts_i) 8 100000)
+            (while (== 1 1)
+              (let-mv ((old_c i64) (claimed_ok b1)) (cas i64 (i64->ptr claim_a) 0 0 1)
+                (if claimed_ok (break))
+                (if (== old_c 2)
+                  (let ((cur_nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
+                        (cur_port i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_port")) 0)))
+                    (if (and (== ni (and cur_nid 65535)) (or (== pi 0) (== pi cur_port)))
+                      (ret (true))
+                      (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_relisten")) (ret (nil))))))
+                ;; Another actor is initializing (state 1): wait for its outcome instead of failing.
+                (set! spins (+ spins 1))
+                (if (> spins 100000)
+                  (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_relisten")) (ret (nil))))
+                (sys-void nanosleep wts_i 0)))
+            ;; Reject a node id change or an already-open listener (e.g. a stock listener) under the claim.
+            (let ((cur_nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
+                  (cur_lfd i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
+              (if (or (and (!= cur_nid 0) (!= (and cur_nid 65535) ni)) (>= cur_lfd 0))
+                (progn (store-rel i64 (i64->ptr claim_a) 0 0)
+                       (call-void "rt_fatal_str" (data "acr_d_node_msg_relisten")) (ret (nil)))))
+            (let ((fd i64 (sys socket 2 524289 0)))
+              (if (< fd 0)
+                (progn (store-rel i64 (i64->ptr claim_a) 0 0)
+                       (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err")) (ret (nil))))
+              (let ((one ptr (alloca 4))
+                    (sa ptr (alloca 16))
+                    (sa_out_i i64 (ptr->i64 (alloca 16)))
+                    (alen_i i64 (ptr->i64 (alloca 8)))
+                    (bport i64 pi))
+                (store i32 one 0 (trunc i32 1))
+                (sys-void setsockopt fd 1 2 (ptr->i64 one) 4)
+                (memset sa (trunc i8 0) 16)
+                (store i16 sa 0 (trunc i16 2)) (store i8 sa 2 (trunc i8 (shr pi 8))) (store i8 sa 3 (trunc i8 pi))
+                (store i32 sa 4 (trunc i32 baddr))
+                (if (< (sys bind fd (ptr->i64 sa) 16) 0)
+                  (progn (sys-void close fd)
+                         (store-rel i64 (i64->ptr claim_a) 0 0)
+                         (call-void "rt_fatal_str" (data "acr_d_node_msg_bind_err")) (ret (nil))))
+                (if (< (sys listen fd 64) 0)
+                  (progn (sys-void close fd)
+                         (store-rel i64 (i64->ptr claim_a) 0 0)
+                         (call-void "rt_fatal_str" (data "acr_d_node_msg_bind_err")) (ret (nil))))
+                ;; Record the port actually bound (an ephemeral port 0 picks one) for the re-listen check.
+                (memset (i64->ptr sa_out_i) (trunc i8 0) 16)
+                (store i32 (i64->ptr alen_i) 0 (trunc i32 16))
+                (if (>= (call "rt_acr_sys_getsockname" fd sa_out_i alen_i) 0)
+                  (set! bport (or (shl (zext i64 (load i8 (i64->ptr sa_out_i) 2)) 8)
+                                  (zext i64 (load i8 (i64->ptr sa_out_i) 3)))))
+                (impl
+                  ,@(xa-acr-reactor-node-listen-pthread-forms)
+                  (portable
+                    (let ((stk i64 (sys mmap 0 2097152 3 34 -1 0)))
+                      (if (or (<= stk 0) (u> stk -4096))
+                        (progn (sys-void close fd)
+                               (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                               (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+                      (sys-void mprotect stk 4096 0)
+                      (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 131072) 0 0 0)))
+                        (if (== tc 0)
+                          (progn (sys-void munmap stk 2097152) (sys-void close fd)
+                                 (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                                 (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+                        (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 nfull)
+                        (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 bport)
+                        (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
+                        (let ((tid i64 (call "rt_clone_thread" (sym-addr "rt_acr_node_accept_loop") fd (+ stk 2097136) tc)))
+                          (if (< tid 0)
+                            (progn (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
+                                   (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 0)
+                                   (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 0)
+                                   (sys-void munmap tc 131072) (sys-void munmap stk 2097152) (sys-void close fd)
+                                   (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                                   (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil)))))))
+                    (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 2)
+                    (ret (true))))))))))
+    ))
+
+;; Emit node-connect's Apple and Android impl arms, which publish the connection and start its watcher on a pthread.
+(def- xa-acr-reactor-node-connect-pthread-forms ()
+  '(
+    (apple
+      ;; Apple: same publish protocol, with a pthread-owned watcher stack (tc +584/+592 = 0).
+      (let ((ctx i64 (call "rt_acr_conn_alloc")))
+        (if (== ctx 0)
+          (progn (sys-void close fd) (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+            (ret (nil))))
+        (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0)) (tid_out i64 (ptr->i64 (alloca 8))))
+          (if (== tc 0)
+            (progn (call-void "rt_acr_conn_release" ctx) (sys-void close fd)
+              (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+          (store i64 (i64->ptr tc) 584 0) (store i64 (i64->ptr tc) 592 0)
+          (let ((now i64 (call "rt_acr_now_ns")))
+            (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
+              (progn (call-void "rt_acr_conn_release" ctx) (sys-void munmap tc 131072) (sys-void close fd)
+                (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err")) (ret (nil)))))
+          (let*
+            ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
+                 (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
+                 (new_gen i64 (+ old_gen 1)))
+            ;; Detach and shutdown old_fd BEFORE changing peer+8/peer+32 so old watcher cannot
+            ;; skip peer+16 and close(old_fd) while we still reference old_fd.
+            (if (>= old_fd 0)
+              (progn (call-void "rt_acr_reactor_del_fd" old_fd 0) (sys-void shutdown old_fd 2)))
+            (store i64 (i64->ptr ctx) 0 fd) (store i64 (i64->ptr ctx) 8 peer)
+            (store i64 (i64->ptr ctx) 24 ni) (store i64 (i64->ptr ctx) 32 new_gen)
+            (store-rel i64 (i64->ptr peer) 40 (shl (and new_gen 1073741823) 34)) (store-rel i64 (i64->ptr peer) 32 new_gen) (store-rel i64 (i64->ptr peer) 8 fd)
+            ;; Spawn watcher while holding peer+16 so no sender can race on fd if spawn fails.
+            (let
+              ((sres i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out)))
+              (if (< sres 0)
+                (progn (store-rel i64 (i64->ptr peer) 8 -1) (call-void "rt_spin_unlock" (+ peer 16))
+                  (if (>= old_fd 0) (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                  (call-void "rt_acr_conn_release" ctx) (sys-void munmap tc 131072) (sys-void close fd)
+                  (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+              (call-void "rt_spin_unlock" (+ peer 16))
+              (if (>= old_fd 0) (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+              (call "rt_acr_node_wait_hello" peer new_gen)))
+          (ret (true)))
+        )
+      )
+    ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+    (android
+      ;; Android: same publish protocol, with a pthread-owned watcher stack (tc +584/+592 = 0).
+      (let ((ctx i64 (call "rt_acr_conn_alloc")))
+        (if (== ctx 0)
+          (progn (sys-void close fd) (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+            (ret (nil))))
+        (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0)) (tid_out i64 (ptr->i64 (alloca 8))))
+          (if (== tc 0)
+            (progn (call-void "rt_acr_conn_release" ctx) (sys-void close fd)
+              (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+          (store i64 (i64->ptr tc) 584 0) (store i64 (i64->ptr tc) 592 0)
+          (let ((now i64 (call "rt_acr_now_ns")))
+            (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
+              (progn (call-void "rt_acr_conn_release" ctx) (sys-void munmap tc 131072) (sys-void close fd)
+                (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err")) (ret (nil)))))
+          (let*
+            ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
+                 (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
+                 (new_gen i64 (+ old_gen 1)))
+            ;; Detach and shutdown old_fd BEFORE changing peer+8/peer+32 so old watcher cannot
+            ;; skip peer+16 and close(old_fd) while we still reference old_fd.
+            (if (>= old_fd 0)
+              (progn (call-void "rt_acr_reactor_del_fd" old_fd 0) (sys-void shutdown old_fd 2)))
+            (store i64 (i64->ptr ctx) 0 fd) (store i64 (i64->ptr ctx) 8 peer)
+            (store i64 (i64->ptr ctx) 24 ni) (store i64 (i64->ptr ctx) 32 new_gen)
+            (store-rel i64 (i64->ptr peer) 40 (shl (and new_gen 1073741823) 34)) (store-rel i64 (i64->ptr peer) 32 new_gen) (store-rel i64 (i64->ptr peer) 8 fd)
+            ;; Spawn watcher while holding peer+16 so no sender can race on fd if spawn fails.
+            (let
+              ((sres i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out)))
+              (if (< sres 0)
+                (progn (store-rel i64 (i64->ptr peer) 8 -1) (call-void "rt_spin_unlock" (+ peer 16))
+                  (if (>= old_fd 0) (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                  (call-void "rt_acr_conn_release" ctx) (sys-void munmap tc 131072) (sys-void close fd)
+                  (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+              (call-void "rt_spin_unlock" (+ peer 16))
+              (if (>= old_fd 0) (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+              (call "rt_acr_node_wait_hello" peer new_gen)))
+          (ret (true)))
+        )
+      )
+    ))
+
+;; Emit node-connect.
+(def- xa-acr-reactor-node-connect-routines ()
+  `(
+    ;; (node-connect node_id host port) -> t. Dials and authenticates on a non-blocking socket entirely
+    ;; through the epoll reactor (10 s connect, 5 s per handshake step), so a slow or blackholed peer parks
+    ;; only the calling actor, then publishes the fd as node_id's connection under the peer write lock,
+    ;; closing any previous connection. Handshake failures raise the stock-equivalent diagnostics.
+    (routine "rt_acr_node_connect" ((node_id val) (host val) (port val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      (let ((wn i64 (val->i64 node_id))
+            (wh i64 (val->i64 host))
+            (wp i64 (val->i64 port)))
+        (if (or (!= (and wn 7) 0) (!= (and wp 7) 0))
+          (progn (call-void "rt_err_not_num") (ret (nil))))
+        (if (!= (and wh 7) 2)
+          (progn (call-void "rt_err_not_str") (ret (nil))))
+        (let ((ni i64 (sar wn 3))
+              (pi i64 (sar wp 3)))
+          (if (or (== ni 0) (>= ni 65535))
+            (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_id0")) (ret (nil))))
+          (if (or (< ni 0) (u> ni 4294967295) (< pi 1) (> pi 65535))
+            (progn (call-void "rt_prim_oob") (ret (nil))))
+          (let-mv ((ck_p i64) (ck_l i64)) (call "rt_w2p_cookie_get")
+            (if (== ck_p 0)
+              (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_cookie")) (ret (nil)))))
+          (call-void "rt_w2p_enter_multicore") (call-void "rt_acr_ensure_sched") (call-void "rt_acr_reactor_ensure")
+          (let* ((ho i64 (- (val->i64 host) 2))
+                 (hlen i64 (load i64 (i64->ptr ho) 8))
+                 (ip i64 (call "rt_w2p_parse_ipv4" (+ ho 16) hlen)))
+            (if (< ip 0)
+              (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_host")) (ret (nil))))
+            ;; AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+            (let ((fd i64 (sys socket 2 526337 0)))
+              (if (< fd 0)
+                (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err")) (ret (nil))))
+              (let ((hrc i64 (call "rt_acr_node_dial" fd ip pi)))
+                ;; Detach fd's handshake reactor registration before any error-path close(fd) or publish.
+                (call-void "rt_acr_reactor_del_fd" fd 0)
+                (if (!= hrc 1)
+                  (progn
+                    (sys-void close fd)
+                    (let ((emsg val (data "acr_d_node_msg_auth")))
+                      (if (== hrc 2) (set! emsg (data "acr_d_node_msg_nc_cap")))
+                      (if (== hrc 3) (set! emsg (data "acr_d_node_msg_nc_to")))
+                      (if (== hrc 4) (set! emsg (data "acr_d_node_msg_nc_sh")))
+                      (if (== hrc 5) (set! emsg (data "acr_d_node_msg_nc_rst")))
+                      (if (== hrc 6) (set! emsg (data "acr_d_node_msg_nc_conn")))
+                      (call-void "rt_fatal_str" emsg))
+                    (ret (nil)))))
+              (let ((peer i64 (call "rt_acr_node_peer_get" ni)))
+                (if (== peer 0)
+                  (progn (sys-void close fd) (call-void "rt_gc_oom") (ret (nil))))
+                (call-void "rt_w2p_reap_dead_threads")
+                (impl
+                  ,@(xa-acr-reactor-node-connect-pthread-forms)
+                  (portable
+                  (let ((ctx i64 (call "rt_acr_conn_alloc"))
+                        (stk i64 (sys mmap 0 524288 3 34 -1 0)))
+                    (if (or (== ctx 0) (<= stk 0) (u> stk -4096))
+                      (progn
+                        (if (!= ctx 0) (call-void "rt_acr_conn_release" ctx))
+                        (if (and (> stk 0) (u<= stk -4096)) (sys-void munmap stk 524288))
+                        (sys-void close fd)
+                        (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                        (ret (nil))))
+                    (sys-void mprotect stk 4096 0)
+                    (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
+                      (if (== tc 0)
+                        (progn
+                          (call-void "rt_acr_conn_release" ctx)
+                          (sys-void munmap stk 524288)
+                          (sys-void close fd)
+                          (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                          (ret (nil))))
+                      (store i64 (i64->ptr tc) 584 stk) (store i64 (i64->ptr tc) 592 524288)
+                      (let ((now i64 (call "rt_acr_now_ns")))
+                        (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
+                          (progn
+                            (call-void "rt_acr_conn_release" ctx)
+                            (sys-void munmap tc 131072)
+                            (sys-void munmap stk 524288)
+                            (sys-void close fd)
+                            (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err"))
+                            (ret (nil)))))
+                      (let* ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
+                             (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
+                             (new_gen i64 (+ old_gen 1)))
+                        ;; Detach and shutdown old_fd BEFORE changing peer+8/peer+32 so old watcher cannot
+                        ;; skip peer+16 and close(old_fd) while we still reference old_fd.
+                        (if (>= old_fd 0)
+                          (progn
+                            (call-void "rt_acr_reactor_del_fd" old_fd 0)
+                            (sys-void shutdown old_fd 2)))
+                        ;; ctx layout: +0=fd, +8=peer, +16=refcnt(1), +24=peer_nid, +32=conn_gen
+                        (store i64 (i64->ptr ctx) 0 fd) (store i64 (i64->ptr ctx) 8 peer)
+                        (store i64 (i64->ptr ctx) 24 ni) (store i64 (i64->ptr ctx) 32 new_gen)
+                        (store-rel i64 (i64->ptr peer) 40 (shl (and new_gen 1073741823) 34)) (store-rel i64 (i64->ptr peer) 32 new_gen) (store-rel i64 (i64->ptr peer) 8 fd)
+                        ;; Spawn watcher while holding peer+16 so no sender can race on fd if spawn fails.
+                        (let ((tid i64 (call "rt_clone_thread"
+                                         (sym-addr "rt_acr_peer_watch_loop") ctx (+ stk 524272) tc)))
+                          (if (< tid 0)
+                            (progn
+                              (store-rel i64 (i64->ptr peer) 8 -1) (call-void "rt_spin_unlock" (+ peer 16))
+                              (if (>= old_fd 0)
+                                (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                              (call-void "rt_acr_conn_release" ctx)
+                              (sys-void munmap tc 131072)
+                              (sys-void munmap stk 524288)
+                              (sys-void close fd)
+                              (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                              (ret (nil))))
+                          (call-void "rt_spin_unlock" (+ peer 16))
+                          (if (>= old_fd 0)
+                            (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                          (call "rt_acr_node_wait_hello" peer new_gen)))
+                      (ret (true))))))))))))
+    ))
+
+;; Emit the node incarnation HELLO exchange and forwarded exit-signal application (Issue #7 Wave 2).
+(def- xa-acr-reactor-node-w2-routines ()
+  '(
+    ;; Right after authenticating an inbound connection, send the dialing peer this node's full pid node field
+    ;; ((creation << 16) | node id) as an ACR_CTRL_HELLO (0x80000004) frame, under the connection write lock.
+    (routine "rt_acr_node_send_hello" ((conn i64)) -> ()
+      (attrs noguard)
+      (let ((nf i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
+            (now i64 (call "rt_acr_now_ns"))
+            (buf i64 (ptr->i64 (alloca 48))))
+        (if (or (== nf 0) (< now 0)) (ret))
+        (memset (i64->ptr buf) (trunc i8 0) 48)
+        (store i32 (i64->ptr buf) 0 (trunc i32 2147483652)) (store i64 (i64->ptr buf) 4 nf)
+        (call-void "rt_spin_lock" conn)
+        (let ((cfd i64 (load-acq i64 (i64->ptr conn) 8)))
+          (if (>= cfd 0)
+            (if (<= (call "rt_acr_ctrl_write_exact" cfd buf 44 (+ now 250000000)) 0) (sys-void shutdown cfd 2))))
+        (call-void "rt_spin_unlock" conn)))
+    ;; Record the HELLO of outbound connection generation my_gen to peer_nid in peer+40, which holds
+    ;; (generation << 34) | (state << 32) | code with a 30-bit generation and state 0 unknown (set on every reconnect),
+    ;; 1 valid HELLO (code = the listener's node field: upper 32 bits 0, node id peer_nid, nonzero creation), 2 legacy
+    ;; (no HELLO within the wait) or 3 invalid HELLO. The word only moves forward within its own generation: one CAS
+    ;; from unknown (or, for a valid HELLO, from legacy) to the new state, never touching another generation's word.
+    (routine "rt_acr_peer_take_hello" ((peer i64) (peer_nid i64) (my_gen i64) (nf i64)) -> ()
+      (attrs noguard)
+      (let* ((ok b1 (and (== (shr nf 32) 0) (== (and nf 65535) peer_nid) (!= (shr nf 16) 0)))
+             (g30 i64 (and my_gen 1073741823))
+             (base i64 (shl g30 34))
+             (nv i64 (if ok (or base (or (shl 1 32) nf)) (or base (shl 3 32))))
+             (cur i64 (load-acq i64 (i64->ptr peer) 40)))
+        (while (== 1 1)
+          (if (!= (load-acq i64 (i64->ptr peer) 32) my_gen) (ret))
+          (if (!= (shr cur 34) g30) (ret))
+          (if (not (or (== cur base) (and ok (== cur (or base (shl 2 32)))))) (ret))
+          (let-mv ((old i64) (done b1)) (cas i64 (i64->ptr peer) 40 cur nv)
+            (if done (ret))
+            (set! cur old)))))
+    ;; Wait up to 2 s for the HELLO of connection generation gen. Returns 1 for a valid HELLO and 0 otherwise: at
+    ;; once when the connection is gone (peer+8 < 0), the generation changed, or the HELLO was invalid; after the
+    ;; timeout it moves gen's word from unknown to legacy with one CAS, so later calls do not wait again (a late valid
+    ;; HELLO may still replace it).
+    (routine "rt_acr_node_wait_hello" ((peer i64) (gen i64)) -> (i64)
+      (attrs noguard)
+      (let* ((t0 i64 (call "rt_acr_now_ns")) (dl i64 (+ t0 2000000000)) (base i64 (shl (and gen 1073741823) 34)))
+        (if (< t0 0) (ret 0))
+        (while (== 1 1)
+          (if (or (< (load-acq i64 (i64->ptr peer) 8) 0) (!= (load-acq i64 (i64->ptr peer) 32) gen)) (ret 0))
+          (let ((h i64 (call "rt_acr_peer_hello" peer)))
+            (if (> h 0) (ret 1))
+            (if (< h 0) (ret 0)))
+          (let ((now i64 (call "rt_acr_now_ns")))
+            (if (or (< now 0) (>= now dl))
+              (let-mv ((_old i64) (_ok b1)) (cas i64 (i64->ptr peer) 40 base (or base (shl 2 32)))
+                (ret 0)))
+            (call-void "rt_acr_node_backoff" (+ now 1000000))))
+        (ret 0)))))
+
+;; Emit forwarded exit-signal sending, validation and application (Issue #7 Wave 2).
+(def- xa-acr-reactor-node-w2-exit-routines ()
+  '(
+    ;; Forward (exit-actor pid reason) for a pid on another node as one ACR_CTRL_EXIT frame: a 32-byte body with the
+    ;; kind (1 kill, 2 normal, 3 other) and the length of the wire-encoded (exit sender reason) notice that follows.
+    ;; Returns t once the frame is written to the peer socket (delivery is asynchronous: the result says nothing
+    ;; about the remote mailbox). A pid of a known-stale incarnation of that node is a dead pid (t, nothing sent).
+    ;; Raises when this node never called node-listen (its pids carry no node id, so receivers drop the notice), without
+    ;; an authenticated connection, when the peer sent no valid HELLO (a pre-Wave-2 node, or a mismatched one), when
+    ;; the notice cannot be encoded or exceeds 4 KiB, or when the write fails. The frame is written under the peer
+    ;; lock only after re-checking that the connection generation and its HELLO are still the ones checked here.
+    ;; exit_sym is the interned symbol exit, passed in by rt_acr_exit_signal_remote.
+    (routine "rt_acr_node_send_exit" ((pid val) (reason val) (is_kill i64) (is_norm i64) (exit_sym val)) -> (val)
+      (if (== (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0) 0)
+        (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_exit_nolisten")) (ret (nil))))
+      (let* ((raw i64 (load i64 (i64->ptr (- (val->i64 pid) 5)) 8))
+             (nf i64 (shr raw 32))
+             (ni i64 (and nf 65535))
+             (peer i64 (if (or (== ni 0) (== ni 65535)) 0 (call "rt_w2p_peer_lookup" ni))))
+        (if (or (== peer 0) (< (load-acq i64 (i64->ptr peer) 8) 0))
+          (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_exit_no_peer")) (ret (nil))))
+        (if (== (call "rt_acr_peer_hello" peer) 0)
+          (call "rt_acr_node_wait_hello" peer (load-acq i64 (i64->ptr peer) 32)))
+        ;; One (generation, HELLO) snapshot: validated against the pid's creation here and re-checked under the peer
+        ;; lock right before the write, so a reconnect in between can never carry this notice on a new connection.
+        (let* ((sgen i64 (load-acq i64 (i64->ptr peer) 32))
+               (pc i64 (call "rt_acr_peer_hello" peer)))
+          (if (or (<= pc 0) (!= (load-acq i64 (i64->ptr peer) 32) sgen))
+            (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_exit_legacy")) (ret (nil))))
+          (if (and (!= (shr nf 16) 0) (!= (shr nf 16) (shr pc 16))) (ret (true)))
+        (call-void "rt_acr_reactor_ensure")
+        (let* ((sender val (call "rt_acr_self"))
+               (t1 val (call "rt_b_cons" reason (nil)))
+               (t2 val (call "rt_b_cons" sender t1))
+               (note val (call "rt_b_cons" exit_sym t2))
+               (enc i64 (call "rt_wire_encode" note 1)))
+          (if (== enc 0) (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_exit_enc")) (ret (nil))))
+          (let* ((elen i64 (and (load i64 (i64->ptr enc) 16) 4294967295))
+                 (fr i64 (if (u> elen 4096) 0 (call "rt_w2p_msg_alloc" (+ elen 32))))
+                 (hdr i64 (ptr->i64 (alloca 16))))
+            (if (u> elen 4096)
+              (progn (call-void "rt_w2p_msg_free" enc) (call-void "rt_fatal_str" (data "acr_d_node_msg_exit_big"))
+                     (ret (nil))))
+            (if (== fr 0) (progn (call-void "rt_w2p_msg_free" enc) (call-void "rt_gc_oom") (ret (nil))))
+            (store i64 (i64->ptr fr) 16 (+ elen 32))
+            (store i64 (i64->ptr fr) 24 (if (!= is_kill 0) 1 (if (!= is_norm 0) 2 3)))
+            (store i64 (i64->ptr fr) 32 elen) (store i64 (i64->ptr fr) 40 0) (store i64 (i64->ptr fr) 48 0)
+            (memcpy (i64->ptr (+ fr 56)) (i64->ptr (+ enc 24)) elen)
+            (call-void "rt_w2p_msg_free" enc)
+            (store i32 (i64->ptr hdr) 0 (trunc i32 2147483653)) (store i64 (i64->ptr hdr) 4 raw)
+            (let* ((gen i64 sgen)
+                   (h0 i64 pc)
+                   (now i64 (call "rt_acr_now_ns"))
+                   (lk i64 (if (< now 0) -1 (call "rt_acr_node_lock_peer" peer (+ now 1000000000)))))
+              (if (!= lk 0)
+                (progn (call-void "rt_w2p_msg_free" fr) (call-void "rt_fatal_str" (data "acr_d_node_msg_send_err"))
+                       (ret (nil))))
+              (if (or (!= (load-acq i64 (i64->ptr peer) 32) gen) (!= (call "rt_acr_peer_hello" peer) h0) (<= h0 0))
+                (progn (call-void "rt_spin_unlock" (+ peer 16)) (call-void "rt_w2p_msg_free" fr)
+                       (call-void "rt_fatal_str" (data "acr_d_node_msg_exit_no_peer")) (ret (nil))))
+              (let ((st i64 (call "rt_acr_node_write_frame_locked" peer hdr fr (+ elen 32))))
+                (call-void "rt_w2p_msg_free" fr)
+                (if (!= st 0) (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_send_err")) (ret (nil))))
+                (ret (true)))))))))
+    ;; Validate a forwarded exit notice at p (elen bytes, already wire-checked) against frame kind and bind its sender
+    ;; to the authenticated inbound connection conn. The notice must be exactly the 3-element proper list
+    ;; (exit <pid> reason): symbol exit, a pid element, and one reason value ending the notice; the kind must agree
+    ;; with the reason (1 iff the symbol kill, 2 iff the symbol normal, 3 otherwise). The sender pid must carry a node
+    ;; field naming another node id, and the first such frame (or monitor request) on conn fixes that node field
+    ;; (conn+24), which every later one must repeat. This is per-connection sender consistency: all holders of the
+    ;; shared ALIEN_NODE_COOKIE are one trust principal, so it is not a per-node cryptographic identity. Returns 1 to
+    ;; apply, 2 to drop a well-formed notice whose sender has no node id, 0 to reject the frame (closing conn).
+    (routine "rt_acr_exit_frame_sender_ok" ((conn i64) (p i64) (elen i64) (kind i64) (bgt i64)) -> (i64)
+      (attrs noguard)
+      (if (< elen 22) (ret 0))
+      ;; 5 4 4 0 0 0 'e' 'x' (little-endian) then 'i' 't' 5 8: a 4-byte symbol "exit" followed by a pid element.
+      (if (or (!= (load i64 (i64->ptr p) 0) 8675340257199391749) (!= (zext i64 (load i32 (i64->ptr p) 8)) 134575209))
+        (ret 0))
+      (if (!= (zext i64 (load i8 (i64->ptr p) 20)) 5) (ret 0))
+      (store i64 (i64->ptr bgt) 0 1024) (store i64 (i64->ptr bgt) 8 262144) (store i64 (i64->ptr bgt) 16 65536)
+      ;; The reason is exactly one wire value ending the notice (an optional trailing nil byte closes the list).
+      (let* ((rend i64 (call "rt_w2p_validate_wire" (+ p 21) (+ p elen) 1 bgt))
+             (tl i64 (if (and (!= rend 0) (== rend (- (+ p elen) 1)) (== (zext i64 (load i8 (i64->ptr rend) 0)) 0)) 1 0))
+             (blen i64 (- elen tl)))
+        (if (and (!= rend (+ p elen)) (== tl 0)) (ret 0))
+      (let* ((sym4 i64 (if (== (zext i64 (load i8 (i64->ptr p) 21)) 4) 1 0))
+             (slen i64 (if (!= sym4 0) (zext i64 (load i32 (i64->ptr p) 22)) -1))
+             (is_kill i64 (if (and (== slen 4) (== blen 30) (== (zext i64 (load i32 (i64->ptr p) 26)) 1819044203)) 1 0))
+             (is_norm i64 (if (and (== slen 6) (== blen 32) (== (zext i64 (load i32 (i64->ptr p) 26)) 1836216174)
+                                   (== (zext i64 (load i16 (i64->ptr p) 30)) 27745)) 1 0))
+             (sender i64 (load i64 (i64->ptr p) 12))
+             (snf i64 (shr sender 32))
+             (my i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
+             (cpn i64 (load i64 (i64->ptr conn) 24)))
+        (if (or (and (== kind 1) (== is_kill 0)) (and (!= kind 1) (!= is_kill 0))) (ret 0))
+        (if (or (and (== kind 2) (== is_norm 0)) (and (!= kind 2) (!= is_norm 0))) (ret 0))
+        (if (or (== snf 0) (== (and snf 65535) 0)) (ret 2))
+        (if (== (and snf 65535) (and my 65535)) (ret 0))
+        (if (< cpn 0) (progn (store i64 (i64->ptr conn) 24 snf) (ret 1)))
+        (ret (if (== cpn snf) 1 0)))))
+    ;; Apply a validated exit notice (p, elen bytes in the reader's scratch buffer; tok is the connection's byte
+    ;; reservation token) for dst_pid with local exit-signal semantics: kill forces exit (native main is skipped), a
+    ;; trapping target receives the notice as (exit sender reason) when its mailbox is below ALIEN_ACR_MAX_MBOX and
+    ;; the notice fits the pending-byte budget without waiting (otherwise it is dropped and counted), normal is ignored
+    ;; by a non-trapping target and any other reason forces it to exit. A pid of an earlier incarnation of this node,
+    ;; or of an exited actor, is ignored.
+    (routine "rt_acr_exit_apply_frame" ((dst_pid i64) (kind i64) (p i64) (elen i64) (tok i64)) -> ()
+      (attrs noguard)
+      (let ((lid i64 (if (== (shr dst_pid 32) 0) 0 (call "rt_acr_pid_lid" dst_pid))))
+        (if (<= lid 0) (ret))
+        (let ((target i64 (call "rt_acr_tbl_lookup" lid)))
+          (if (== target 0) (ret))
+          (if (== kind 1)
+            (progn (call-void "rt_acr_otp_force_exit" target) (call-void "rt_acr_desc_release" target) (ret)))
+          (if (!= (load-acq i64 (i64->ptr target) 184) 0)
+            (progn
+              (if (or (!= (call "rt_acr_mbox_full_p" target) 0) (== (call "rt_acr_node_try_reserve" tok elen target) 0))
+                (xadd i64 (i64->ptr (sym-addr "acr_node_ovf_drops")) 0 1)
+                (let ((em i64 (call "rt_w2p_msg_alloc" elen)))
+                  (if (== em 0)
+                    (call-void "rt_acr_node_unreserve" tok elen)
+                    (progn
+                      (store i64 (i64->ptr em) 16 (or (shl 1 62) (shl 1 61) (shl tok 32) elen))
+                      (memcpy (i64->ptr (+ em 24)) (i64->ptr p) elen)
+                      (let ((d i64 (call "rt_acr_deliver_msg" target em 0)))
+                        (if (<= d 0) (call-void "rt_w2p_msg_free" em))
+                        (if (== d -1) (xadd i64 (i64->ptr (sym-addr "acr_node_ovf_drops")) 0 1)))))))
+              (call-void "rt_acr_desc_release" target)
+              (ret)))
+          (if (== kind 3) (call-void "rt_acr_otp_force_exit" target))
+          (call-void "rt_acr_desc_release" target)
+          (ret))))))
+
+;; Emit the node reader's byte-reservation release, scratch discard and incarnation creation helpers (Issue #7 Wave 2).
+(def- xa-acr-reactor-node-w2-io-routines ()
+  '(
+    ;; Return the byte reservation tok/plen taken by rt_w2p_tcl_reserve for a frame that will not be allocated: the
+    ;; global rt_remote_pend budget and this connection's rt_conn_pend slot (same rounding as rt_w2p_msg_free).
+    (routine "rt_acr_node_unreserve" ((tok i64) (plen i64)) -> ()
+      (attrs noguard)
+      (let* ((raw_ab i64 (and (+ plen 4119) -4096))
+             (nsz i64 (if (== (arch-id) 1) 16384 4096))
+             (ab i64 (if (<= raw_ab nsz) nsz raw_ab))
+             (cidx i64 (and tok 255))
+             (cgen0 i64 (shr tok 8)))
+        (xadd i64 (i64->ptr (sym-addr "rt_remote_pend")) 0 (- 0 ab))
+        (if (!= cidx 0)
+          (let ((csp ptr (i64->ptr (+ (sym-addr "rt_conn_pend") (shl cidx 3)))))
+            (while (== 1 1)
+              (let* ((cur i64 (load-acq i64 csp 0))
+                     (cg i64 (and (shr cur 48) 8191))
+                     (cnt i64 (and cur 1099511627775)))
+                (if (or (!= cg cgen0) (u< cnt ab)) (break))
+                (let-mv ((old i64) (ok b1)) (cas i64 csp 0 cur (- cur ab))
+                  (if ok (break)))))))))
+    ;; Reserve the pending bytes of a plen-byte frame for target act without ever waiting (the stock
+    ;; rt_w2p_tcl_reserve sleeps up to 30 s): this connection's rt_conn_pend slot (16 MiB, same rounding and
+    ;; generation rules; never above 16 MiB, even for the first frame) and the global rt_remote_pend budget (256 MiB, or
+    ;; 288 MiB while this connection holds at most 256 KiB). Fair share under pressure: once the connection would pass
+    ;; 12 MiB, only a target with an empty mailbox may add a frame, and only one of at most half the remaining budget, so
+    ;; a single frame above 12 MiB is never admitted and no non-draining actor can take the last 4 MiB of headroom.
+    ;; Returns 1 when reserved (released by rt_w2p_msg_free), 0 when the frame must be dropped.
+    (routine "rt_acr_node_try_reserve" ((tok i64) (plen i64) (act i64)) -> (i64)
+      (attrs noguard)
+      (let* ((raw_ab i64 (and (+ plen 4119) -4096))
+             (nsz i64 (if (== (arch-id) 1) 16384 4096))
+             (ab i64 (if (<= raw_ab nsz) nsz raw_ab))
+             (idx i64 (and tok 255))
+             (gen i64 (shr tok 8))
+             (csp i64 (+ (sym-addr "rt_conn_pend") (shl idx 3)))
+             (after_c i64 0))
+        (if (!= idx 0)
+          (while (== 1 1)
+            (let* ((cur i64 (load-acq i64 (i64->ptr csp) 0))
+                   (cg i64 (and (shr cur 48) 8191))
+                   (cnt i64 (and cur 1099511627775)))
+              (if (!= cg gen) (break))
+              (if (u> (+ cnt ab) 16777216) (ret 0))
+              (if (and (u> (+ cnt ab) 12582912)
+                       (or (!= (call "rt_acr_mbox_queued" act) 0) (u> ab (shr (- 16777216 cnt) 1))))
+                (ret 0))
+              (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr csp) 0 cur (+ cur ab))
+                (if ok (progn (set! after_c (+ cnt ab)) (break)))))))
+        (let* ((gp i64 (xadd i64 (i64->ptr (sym-addr "rt_remote_pend")) 0 ab))
+               (cap i64 (if (and (!= idx 0) (u<= after_c 262144)) 301989888 268435456)))
+          (if (u<= (+ gp ab) cap) (ret 1))
+          (call-void "rt_acr_node_unreserve" tok plen)
+          (ret 0))))
+    ;; Claim a per-connection pending-byte slot (rt_conn_pend, 255 slots) for an inbound ACR node connection, without
+    ;; touching the stock rt_w2p_cpend_claim (non-ACR builds are unchanged). Pass 1 takes an inactive slot with no bytes
+    ;; still charged by its previous connection, so no queued message from an earlier generation can debit it. Only
+    ;; when every inactive slot still has charged bytes does pass 2 reuse one like the stock claim (new generation,
+    ;; counter reset), so connections that leave unread messages behind can never lock out new ones. At most 128 inbound
+    ;; connections are live at once (rt_tcp_conn_cnt), so an inactive slot always exists. Returns the token
+    ;; (generation << 8) | index, or 0 when all 255 slots are active (the reader then closes the connection).
+    (routine "rt_acr_cpend_claim" () -> (i64)
+      (attrs noguard)
+      (let ((pass i64 0))
+        (while (< pass 2)
+          (let* ((tbl i64 (sym-addr "rt_conn_pend"))
+                 (s0 i64 (and (xadd i64 (i64->ptr (sym-addr "rt_cpend_next")) 0 1) 255))
+                 (idx i64 (if (== s0 0) 1 s0))
+                 (d i64 0))
+            (while (< d 255)
+              (let* ((sp i64 (+ tbl (shl idx 3)))
+                     (cur i64 (load-acq i64 (i64->ptr sp) 0)))
+                ;; Retry on contention while the slot stays claimable (a concurrent free may lower its bytes mid-CAS).
+                (while (and (== (and cur (shl 1 62)) 0) (or (== pass 1) (== (and cur 1099511627775) 0)))
+                  (let ((ng i64 (and (+ (shr cur 48) 1) 8191)))
+                    (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 cur (or (shl ng 48) (shl 1 62)))
+                      (if ok (ret (or (shl ng 8) idx)))
+                      (set! cur old)))))
+              (set! idx (+ idx 1))
+              (if (>= idx 256) (set! idx 1))
+              (set! d (+ d 1))))
+          (set! pass (+ pass 1)))
+        (ret 0)))
+    ;; Read and discard n payload bytes from fd through the 4 KiB scratch buffer scr (no allocation, no byte
+    ;; reservation). Returns 1 when all n bytes were consumed, 0 on a read failure or timeout.
+    (routine "rt_acr_node_discard" ((fd i64) (n i64) (scr i64)) -> (i64)
+      (attrs noguard)
+      (let ((left i64 n))
+        (while (> left 0)
+          (let ((k i64 (if (> left 4096) 4096 left)))
+            (if (== (call "rt_w2p_read_exact" fd scr k) 0) (ret 0))
+            (set! left (- left k))))
+        (ret 1)))
+    ;; Draw a node incarnation creation in 1..65535 that differs from prev (the creation of an earlier listener in
+    ;; this process, or 0): getrandom, falling back to the monotonic clock mixed with the pid and the attempt number.
+    (routine "rt_acr_node_new_creation" ((prev i64)) -> (i64)
+      (attrs noguard)
+      (let ((buf i64 (ptr->i64 (alloca 8))) (tries i64 0))
+        (while (< tries 64)
+          (store i64 (i64->ptr buf) 0 0)
+          (let* ((rc i64 (sys getrandom buf 8 0))
+                 (r i64 (if (== rc 8)
+                          (load i64 (i64->ptr buf) 0)
+                          (xor (xor (call "rt_acr_now_ns") (shl (sys getpid) 20)) (* (+ tries 1) -7046029254386353131))))
+                 (c i64 (+ 1 (urem (and (xor r (shr r 32)) 4294967295) 65535))))
+            (if (!= c prev) (ret c)))
+          (set! tries (+ tries 1)))
+        (ret (if (== prev 1) 2 1))))))
+
+;; Return Alien-S v2 routines for ACR distributed node-listen, node-connect and remote send primitives.
+(def xa-acr-reactor-node-routines ()
+  (xa-air-rt-w1n-expand-list
+    (xa-acr-reactor-concat
+      (list (xa-acr-reactor-node-hs-routines)
+        (xa-acr-reactor-node-dial-routines)
+        (xa-acr-reactor-node-send-routines)
+        (xa-acr-reactor-node-ctrl-io-routines)
+        (xa-acr-reactor-node-ctrl-worker-routines)
+        (xa-acr-reactor-node-ctrl-submit-routines)
+        (xa-acr-reactor-node-watch-routines)
+        (xa-acr-reactor-node-conn-routines)
+        (xa-acr-reactor-node-accept-routines)
+        (xa-acr-reactor-node-listen-routines)
+        (xa-acr-reactor-node-connect-routines)
+        (xa-acr-reactor-node-w2-routines)
+        (xa-acr-reactor-node-w2-exit-routines)
+        (xa-acr-reactor-node-w2-io-routines)))
+    nil (xa-air-rt-w1n-stmpl) nil))
