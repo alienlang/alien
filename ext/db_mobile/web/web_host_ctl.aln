@@ -1,6 +1,6 @@
 ;;; Pure-Alien Wasm32 unified ADMP-value control dispatcher (`adm_web_ctl`) for AlienDB Mobile Web SDK.
 ;;; Reads raw Mv argument lists in-place from linear memory (zero GC copy for 64 KiB ADMN slots),
-;;; dispatches all 32 probe/codec/OPFS/policy/planner/protocol/stats ops, and encodes Mv or MvRec responses into out.
+;;; dispatches all 33 probe/codec/OPFS/policy/planner/protocol/stats ops, and encodes Mv or MvRec responses into out.
 (module web_host_ctl
   (export web-ctl web-ctl-i)
   (import web_host_codec :as wc)
@@ -66,6 +66,38 @@
     (if (and (fx>= off 0) (fx<= (fx+ off 9) end) (fx= (ffi-read-u8 ptr off) 3) (i61-ok-p ptr (fx+ off 1)))
       (i61-val ptr (fx+ off 1))
       fb))
+
+  ;; Read an exactly integral JS Number (MvF64 with |v| < 2^53, -0 as 0) at ptr[off..end) as an int, or fb otherwise.
+  (def- mv-f64-int ((ptr int) (end i64) (off i64) (fb i64)) -> i64 !ffi
+    (if (or (fx< off 0) (fx> (fx+ off 9) end) (not (fx= (ffi-read-u8 ptr off) 4)))
+      fb
+      (let* ((lo (ffi-read-u32 ptr (fx+ off 1)))
+             (hi (ffi-read-u32 ptr (fx+ off 5)))
+             (sh (fx- 1075 (fxshr (fxand hi 2146435072) 20)))
+             (m (fxor lo (fxshl (fxor (fxand hi 1048575) 1048576) 32))))
+        (cond
+          ((fx= (fxor lo (fxand hi 2147483647)) 0) 0)
+          ((or (fx< sh 0) (fx> sh 52)) fb)
+          (t (let ((v (fxshr m sh)))
+               (cond ((not (fx= (fxshl v sh) m)) fb) ((fx< hi 2147483648) v) (t (fx- 0 v)))))))))
+
+  ;; Read a JS integer at ptr[off..end): canonical MvInt (bigint) or exactly integral MvF64 (Number), else fb.
+  (def- mv-int ((ptr int) (end i64) (off i64) (fb i64)) -> i64 !ffi
+    (if (and (fx>= off 0) (fx< off end) (fx= (ffi-read-u8 ptr off) 4))
+      (mv-f64-int ptr end off fb)
+      (mv-i64 ptr end off fb)))
+
+  ;; Read argument idx of the top-level MvList at in[0..n) as a JS integer (bigint or Number), else fb.
+  (def- arg-int ((in int) (n i64) (idx i64) (fb i64)) -> i64 !ffi
+    (mv-int in n (mv-at in n 0 idx) fb))
+
+  ;; O(K) check k items from cur are i32-range integral JS Numbers (MvF64); returns next offset or -1.
+  (def- i32n-items ((in int) (n i64) (cur i64) (k i64)) -> i64 !ffi
+    (let ((v (mv-f64-int in n cur -4294967296)))
+      (cond
+        ((or (fx< cur 0) (fx<= k 0)) cur)
+        ((or (fx< v -2147483648) (fx> v 2147483647)) -1)
+        (t (i32n-items in n (mv-skip in n cur 0) (fx- k 1))))))
 
   ;; Read tag-1/2 bool at ptr[off..end) as 0/1, or fb on other tags.
   (def- mv-bool ((ptr int) (end i64) (off i64) (fb i64)) -> i64 !ffi
@@ -203,18 +235,20 @@
   (def- list-ge-p ((in int) (n i64) (off i64) (k i64)) -> bool !ffi
     (and (fx>= off 0) (fx<= (fx+ off 5) n) (fx= (ffi-read-u8 in off) 7) (fx>= (ffi-read-u32 in (fx+ off 1)) k)))
 
-  ;; Handle op 11: rec_encode [kind, b0, cls, hb, edId, encName, bid] -> MvBytes or -1.
+  ;; Handle op 11: rec_encode [kind, b0, cls, hb, edId, encName, bid] -> MvBytes or -1. b0/cls must be byte-range
+  ;; JS Numbers, edId/encName/bid MvStr (UTF-8 <= 16/240/128 B); ADMK/ADMT need a u60 MvInt hb >= 1.
   (def- ctl-rec-encode ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
-    (let* ((kind (mv-i64 in n (mv-at in n 0 0) -1))
-           (b0 (mv-i64 in n (mv-at in n 0 1) -1))
-           (cls (mv-i64 in n (mv-at in n 0 2) -1))
-           (hb (mv-i64 in n (mv-at in n 0 3) 0))
+    (let* ((kind (arg-int in n 0 -1))
+           (b0 (mv-f64-int in n (mv-at in n 0 1) -1))
+           (cls (mv-f64-int in n (mv-at in n 0 2) -1))
+           (hb (if (fx<= kind 1) (mv-i64 in n (mv-at in n 0 3) -1) 0))
            (o4 (mv-at in n 0 4)) (o5 (mv-at in n 0 5)) (o6 (mv-at in n 0 6))
            (edp (mv-sp-ptr in n o4)) (edl (mv-sp-len in n o4))
            (nmp (mv-sp-ptr in n o5)) (nml (mv-sp-len in n o5))
            (bdp (mv-sp-ptr in n o6)) (bdl (mv-sp-len in n o6)))
-      (if (or (fx< kind 0) (fx< b0 0) (fx> b0 255) (fx< cls 0) (fx> cls 255)
-              (fx< edl 0) (fx> edl 16) (fx< nml 0) (fx> nml 240) (fx< bdl 0) (fx> bdl 128) (fx< cap 520))
+      (if (or (fx< kind 0) (fx< b0 0) (fx> b0 255) (fx< cls 0) (fx> cls 255) (fx< hb 0) (fx> hb (dbt/DB-U60-MAX))
+              (not (mv-str-p in n o4)) (not (mv-str-p in n o5)) (not (mv-str-p in n o6))
+              (fx> edl 16) (fx> nml 240) (fx> bdl 128) (fx< cap 520))
         -1
         (let ((tot (fx+ 20 (fx+ edl (fx+ nml bdl)))))
           (ffi-zeroize! sc 20)
@@ -229,9 +263,9 @@
           (let ((rl (wc/web-rec-encode kind sc tot (ffi-ptr-add out 5) (fx- cap 5))))
             (if (fx< rl 1) -1 (progn (ffi-write-u8 out 0 6) (wc/write-u32-le! out 1 rl) (fx+ 5 rl))))))))
 
-  ;; Handle op 12: rec_decode [kind, raw, edId, encName] -> edition/boot MvRec or MvNull.
+  ;; Handle op 12: rec_decode [kind, raw, edId MvStr, encName MvStr] -> edition/boot MvRec or MvNull.
   (def- ctl-rec-decode ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
-    (let* ((kind (mv-i64 in n (mv-at in n 0 0) -1))
+    (let* ((kind (arg-int in n 0 -1))
            (o1 (mv-at in n 0 1))
            (o2 (mv-at in n 0 2))
            (o3 (mv-at in n 0 3))
@@ -241,7 +275,8 @@
            (edl (mv-sp-len in n o2))
            (nmp (mv-sp-ptr in n o3))
            (nml (mv-sp-len in n o3)))
-      (if (or (fx< kind 0) (fx< bl 0) (fx> bl 404) (fx< edl 0) (fx> edl 16) (fx< nml 0) (fx> nml 240))
+      (if (or (fx< kind 0) (fx< bl 0) (fx> bl 404) (not (mv-str-p in n o2)) (fx> edl 16) (not (mv-str-p in n o3))
+              (fx> nml 240))
         (mw-null out cap 0)
         (let ((elen (fx+ 4 (fx+ edl nml)))
               (tmp (ffi-ptr-add sc 320)))
@@ -281,8 +316,7 @@
   (def- ctl-opfs-inspect ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (let* ((o0 (mv-at in n 0 0)) (o1 (mv-at in n 0 1))
            (edl (mv-sp-len in n o0)) (nml (mv-sp-len in n o1))
-           (ac (mv-i64 in n (mv-at in n 0 2) 0)) (scl (mv-i64 in n (mv-at in n 0 3) 0))
-           (fl0 (mv-i64 in n (mv-at in n 0 4) 0)) (l1sz (mv-i64 in n (mv-at in n 0 5) 0))
+           (ac (arg-int in n 2 0)) (scl (arg-int in n 3 0)) (fl0 (arg-int in n 4 0)) (l1sz (arg-int in n 5 0))
            (dl (let ((l (mv-sp-len in n (mv-at in n 0 6)))) (if (and (fx> l 0) (fx<= l 404)) l 0)))
            (cl (let ((l (mv-sp-len in n (mv-at in n 0 7)))) (if (and (fx> l 0) (fx<= l 404)) l 0)))
            (tl (let ((l (mv-sp-len in n (mv-at in n 0 8)))) (if (and (fx> l 0) (fx<= l 404)) l 0)))
@@ -297,7 +331,7 @@
         -1
         (let* ((pkt sc) (insp-sc (ffi-ptr-add sc 135168)) (res (ffi-ptr-add sc 136192)))
           (ffi-zeroize! pkt 32)
-          (wc/write-u32-le! pkt 0 fl) (ffi-write-u8 pkt 4 ac) (ffi-write-u8 pkt 5 scl)
+          (wc/write-u32-le! pkt 0 fl) (ffi-write-u8 pkt 4 (fxand ac 255)) (ffi-write-u8 pkt 5 (fxand scl 255))
           (ffi-write-u8 pkt 6 edl) (ffi-write-u8 pkt 7 nml) (ffi-write-u64 pkt 8 l1sz)
           (ffi-write-u8 pkt 16 (fxand dl 255)) (ffi-write-u8 pkt 17 (fxshr dl 8))
           (ffi-write-u8 pkt 18 (fxand cl 255)) (ffi-write-u8 pkt 19 (fxshr cl 8))
@@ -340,13 +374,16 @@
         (let ((q (kv-bool out cap (mw-rec out cap q 2) (K "ok") nil)))
           (mw-lit out cap (mw-lit out cap q (K "error")) (K "persist-failed"))))))
 
-  ;; Pack 10 u8 fields of one edition MvList starting at fcur into dst+o; returns next byte offset or -1.
+  ;; Pack 10 u8 fields (exact JS integers in [0, 255], else -1 before any store) of one edition MvList starting
+  ;; at fcur into dst+o; returns next offset or -1.
   (def- pack-ed-fields ((in int) (n i64) (fcur i64) (k i64) (dst int) (o i64)) -> i64 !ffi
-    (cond
-      ((fx< fcur 0) -1)
-      ((fx>= k 10) fcur)
-      (t (ffi-write-u8 dst (fx+ o k) (mv-i64 in n fcur 0))
-         (pack-ed-fields in n (mv-skip in n fcur 0) (fx+ k 1) dst o))))
+    (let ((v (mv-int in n fcur -1)))
+      (cond
+        ((fx< fcur 0) -1)
+        ((fx>= k 10) fcur)
+        ((or (fx< v 0) (fx> v 255)) -1)
+        (t (ffi-write-u8 dst (fx+ o k) v)
+           (pack-ed-fields in n (mv-skip in n fcur 0) (fx+ k 1) dst o)))))
 
   ;; O(N) pack MvList of 10-int edition summary lists starting at cur into 12B structs at dst; returns cnt or -1.
   (def- pack-eds-loop ((in int) (n i64) (cur i64) (i i64) (cnt i64) (dst int)) -> i64 !ffi
@@ -362,24 +399,25 @@
               (ok (pack-ed-fields in n (fx+ cur 5) 0 dst o)))
          (if (or (fx< ok 0) (fx< nxt 0)) -1 (pack-eds-loop in n nxt (fx+ i 1) cnt dst))))))
 
-  ;; Encode cnt 8B OPFS actions (u8 op, u8 a0, u8 a1, u8 0, u32 idx) from abuf+4 into MvList at out+p.
+  ;; Encode cnt 8B OPFS actions (u8 op, u8 a0, u8 a1, u8 0, u32 idx) from abuf+4 into an MvList of
+  ;; [op, idx, a0, a1] MvU32 (JS Number) lists at out+p.
   (def- enc-acts-loop ((abuf int) (i i64) (cnt i64) (out int) (cap i64) (p i64)) -> i64 !ffi
     (if (or (fx< p 0) (fx>= i cnt))
       p
       (let* ((k (fx+ 4 (fx* i 8)))
              (p (mw-list out cap p 4))
-             (p (mw-i64 out cap p (ffi-read-u8 abuf k)))
-             (p (mw-i64 out cap p (ffi-read-u32 abuf (fx+ k 4))))
-             (p (mw-i64 out cap p (ffi-read-u8 abuf (fx+ k 1))))
-             (p (mw-i64 out cap p (ffi-read-u8 abuf (fx+ k 2)))))
+             (p (mw-num out cap p (ffi-read-u8 abuf k)))
+             (p (mw-num out cap p (ffi-read-u32 abuf (fx+ k 4))))
+             (p (mw-num out cap p (ffi-read-u8 abuf (fx+ k 1))))
+             (p (mw-num out cap p (ffi-read-u8 abuf (fx+ k 2)))))
         (enc-acts-loop abuf (fx+ i 1) cnt out cap p))))
 
   ;; Handle op 20: opfs_plan_lifecycle [op, aCls, [[st,rm,rc,gOk,gM,gC,gAlr,fl,dm,dc], ...], ?scCap].
   (def- ctl-opfs-plan ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
-    (let* ((op (mv-i64 in n (mv-at in n 0 0) -1))
-           (ac (mv-i64 in n (mv-at in n 0 1) 0))
+    (let* ((op (arg-int in n 0 -1))
+           (ac (arg-int in n 1 0))
            (lo (mv-at in n 0 2))
-           (scap (mv-i64 in n (mv-at in n 0 3) 196608)))
+           (scap (arg-int in n 3 196608)))
       (if (or (fx< op 0) (fx< lo 0) (fx> (fx+ lo 5) n) (not (fx= (ffi-read-u8 in lo) 7)) (fx< scap 12))
         -1
         (let* ((cnt (ffi-read-u32 in (fx+ lo 1)))
@@ -418,14 +456,31 @@
              (ffi-write-u64 dst (fx+ o 16) (mv-i64 in n f2 0))
              (pack-ring-loop in n nxt (fx+ i 1) cnt dst)))))))
 
+  ;; Handle op 10: [hdr24, frameLen, expLsn] -> {opcode, plen, flsn} MvRec or MvInt rc; MvNull when expLsn is
+  ;; not null/absent, a u60 MvInt, or a non-negative safe-integer JS Number (checked before the frame).
+  (def- ctl-adml-frame ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
+    (let* ((o0 (mv-at in n 0 0)) (o2 (mv-at in n 0 2))
+           (t2 (if (fx>= o2 0) (ffi-read-u8 in o2) 0))
+           (e (cond ((fx= t2 0) 0) ((fx= t2 3) (mv-i64 in n o2 -1)) (t (mv-f64-int in n o2 -1)))))
+      (cond
+        ((or (fx< e 0) (fx> e (dbt/DB-U60-MAX))) (mw-null out cap 0))
+        ((fx< (mv-sp-len in n o0) 24) (mw-i64 out cap 0 -1))
+        (t
+         (let ((rc (wc/web-check-adml-frame (mv-sp-ptr in n o0) (arg-int in n 1 0) (if (fx= t2 0) 0 1) e sc 16)))
+           (if (not (fx= rc 0))
+             (mw-i64 out cap 0 rc)
+             (let* ((p (kv-num out cap (mw-rec out cap 0 3) (K "opcode") (ffi-read-u32 sc 0)))
+                    (p (kv-num out cap p (K "plen") (ffi-read-u32 sc 4))))
+               (kv-i64 out cap p (K "flsn") (ffi-read-u64 sc 8)))))))))
+
   ;; Dispatch ops 0..10 (ABI probe, strings, enums, scalar queries, ADML frame check).
   (def- ctl-lo ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (cond
-      ;; Op 0: MvRec/MvU32 result ABI version probe (2); pre-MvRec codecs return -1 so hosts fail closed at init.
-      ((fx= op 0) (mw-num out cap 0 2))
+      ;; Op 0: ctl ABI version probe (3: JS Number args, ctl-i kind 7 retired); older codecs answer -1 or 2, so
+      ;; mixed-version hosts fail closed at init.
+      ((fx= op 0) (mw-num out cap 0 3))
       ((fx= op 1)
-       (let ((rl (wc/web-err-str (mv-i64 in n (mv-at in n 0 0) -1) (mv-i64 in n (mv-at in n 0 1) 0)
-                                 (ffi-ptr-add out 5) (fx- cap 5))))
+       (let ((rl (wc/web-err-str (arg-int in n 0 -1) (arg-int in n 1 0) (ffi-ptr-add out 5) (fx- cap 5))))
          (if (fx< rl 0) -1 (progn (ffi-write-u8 out 0 5) (wc/write-u32-le! out 1 rl) (fx+ 5 rl)))))
       ((fx= op 2)
        (let ((o1 (mv-at in n 0 1)))
@@ -433,18 +488,18 @@
                                                  (mv-sp-ptr in n o1) (mv-sp-len in n o1)))))
       ((fx= op 3)
        (if (not (fx= (ws/web-plan-seal-log-window (mv-bool in n (mv-at in n 0 0) 0)
-                                                  (mv-i64 in n (mv-at in n 0 1) 0) (mv-i64 in n (mv-at in n 0 2) 0)
-                                                  (mv-i64 in n (mv-at in n 0 3) 0) sc 20) 0))
+                                                  (arg-int in n 1 0) (arg-int in n 2 0)
+                                                  (arg-int in n 3 0) sc 20) 0))
          (mw-null out cap 0)
          (let* ((p (kv-i64 out cap (mw-rec out cap 0 3) (K "reqLsn") (ffi-read-u64 sc 0)))
                 (p (kv-i64 out cap p (K "endLsn") (ffi-read-i64 sc 8))))
            (kv-bool out cap p (K "endRec") (fx= (ffi-read-u32 sc 16) 1)))))
       ((fx= op 4)
        (let ((o1 (mv-at in n 0 1)))
-         (mw-i64 out cap 0 (wr/web-rpc-enum (mv-i64 in n (mv-at in n 0 0) -1)
+         (mw-i64 out cap 0 (wr/web-rpc-enum (arg-int in n 0 -1)
                                             (mv-sp-ptr in n o1) (mv-sp-len in n o1)))))
       ((fx= op 5)
-       (let ((k (mv-i64 in n (mv-at in n 0 0) -1)) (o1 (mv-at in n 0 1)))
+       (let ((k (arg-int in n 0 -1)) (o1 (mv-at in n 0 1)))
          (mw-bool out cap 0
                   (if (fx= k 9)
                     (and (fx>= o1 0) (fx<= (fx+ o1 5) n) (fx= (ffi-read-u8 in o1) 7)
@@ -464,21 +519,9 @@
          (if (fx>= v 1) (mw-i64 out cap 0 v) (mw-null out cap 0))))
       ((fx= op 9)
        (let ((o1 (mv-at in n 0 1)))
-         (mw-i64 out cap 0 (wc/web-seg-kind (mv-i64 in n (mv-at in n 0 0) 0)
-                                            (mv-sp-ptr in n o1) (mv-sp-len in n o1)
-                                            (mv-i64 in n (mv-at in n 0 2) 0)))))
-      ((fx= op 10)
-       (let* ((o0 (mv-at in n 0 0)) (o2 (mv-at in n 0 2))
-              (has-e (if (and (fx>= o2 0) (fx= (ffi-read-u8 in o2) 3)) 1 0)))
-         (if (fx< (mv-sp-len in n o0) 24)
-           (mw-i64 out cap 0 -1)
-           (let ((rc (wc/web-check-adml-frame (mv-sp-ptr in n o0) (mv-i64 in n (mv-at in n 0 1) 0)
-                                              has-e (mv-i64 in n o2 0) sc 16)))
-             (if (not (fx= rc 0))
-               (mw-i64 out cap 0 rc)
-               (let* ((p (kv-num out cap (mw-rec out cap 0 3) (K "opcode") (ffi-read-u32 sc 0)))
-                      (p (kv-num out cap p (K "plen") (ffi-read-u32 sc 4))))
-                 (kv-i64 out cap p (K "flsn") (ffi-read-u64 sc 8))))))))
+         (mw-i64 out cap 0 (wc/web-seg-kind (arg-int in n 0 0) (mv-sp-ptr in n o1) (mv-sp-len in n o1)
+                                            (arg-int in n 2 0)))))
+      ((fx= op 10) (ctl-adml-frame in n sc out cap))
       (t -1)))
 
   ;; O(N) encode cnt 48B seal ring entries at buf+40 into {seq, salt, firstLsn, replayEndLsn} MvRecs at out+p.
@@ -545,8 +588,7 @@
        (let ((o0 (mv-at in n 0 0)))
          (mw-bool out cap 0
                   (and (fx>= (mv-sp-len in n o0) 8)
-                       (fx= (wc/web-check-inner-adms-v1 (mv-sp-ptr in n o0)
-                                                        (mv-i64 in n (mv-at in n 0 1) 0)) 1)))))
+                       (fx= (wc/web-check-inner-adms-v1 (mv-sp-ptr in n o0) (arg-int in n 1 0)) 1)))))
       (t -1)))
 
   ;; Dispatch ops 19..29 (OPFS inspect/lifecycle, policy/ring/durLost/ckpt/admission/clamp/sync/heapCharge).
@@ -554,12 +596,14 @@
     (cond
       ((fx= op 19) (ctl-opfs-inspect in n sc out cap))
       ((fx= op 20) (ctl-opfs-plan in n sc out cap))
+      ;; Op 21: [fl, dm, dc, ac, sm, sc] i32 JS Numbers + [recHb, selHb] MvInts -> policy MvInt, else MvNull.
       ((fx= op 21)
-       (mw-i64 out cap 0 (ws/web-plan-open-policy
-                           (mv-i64 in n (mv-at in n 0 0) 0) (mv-i64 in n (mv-at in n 0 1) 0)
-                           (mv-i64 in n (mv-at in n 0 2) 0) (mv-i64 in n (mv-at in n 0 3) 0)
-                           (mv-i64 in n (mv-at in n 0 4) 0) (mv-i64 in n (mv-at in n 0 5) 0)
-                           (mv-i64 in n (mv-at in n 0 6) 0) (mv-i64 in n (mv-at in n 0 7) 0))))
+       (let ((c (if (list-ge-p in n 0 8) (i32n-items in n 5 6) -1)))
+         (if (or (not (mv-int-p in n c)) (not (mv-int-p in n (mv-skip in n c 0))))
+           (mw-null out cap 0)
+           (mw-i64 out cap 0 (ws/web-plan-open-policy (arg-int in n 0 0) (arg-int in n 1 0) (arg-int in n 2 0)
+                                                      (arg-int in n 3 0) (arg-int in n 4 0) (arg-int in n 5 0)
+                                                      (arg-int in n 6 0) (arg-int in n 7 0))))))
       ((fx= op 23)
        (let ((lo (mv-at in n 0 1)))
          (if (or (fx< lo 0) (fx> (fx+ lo 5) n) (not (fx= (ffi-read-u8 in lo) 7)))
@@ -568,28 +612,30 @@
              (if (or (fx< cnt 1) (fx> cnt 16) (fx< (pack-ring-loop in n (fx+ lo 5) 0 cnt sc) 0))
                (mw-null out cap 0)
                (let ((res (ffi-ptr-add sc 512)))
-                 (if (not (fx= (ws/web-seal-ring-plan (mv-i64 in n (mv-at in n 0 0) 0) cnt sc (fx* cnt 24)
-                                                      (mv-i64 in n (mv-at in n 0 2) 0) res 24) 0))
+                 (if (not (fx= (ws/web-seal-ring-plan (arg-int in n 0 0) cnt sc (fx* cnt 24)
+                                                      (arg-int in n 2 0) res 24) 0))
                    (mw-null out cap 0)
                    (let* ((p (mw-list out cap 0 4)) (p (mw-i64 out cap p (ffi-read-u64 res 0)))
                           (p (mw-i64 out cap p (ffi-read-i64 res 8)))
                           (p (mw-bool out cap p (fx= (ffi-read-u32 res 16) 1))))
                      (mw-i64 out cap p (ffi-read-u32 res 20))))))))))
       ((fx= op 24) (ctl-dur-lost in n sc out cap))
+      ;; Op 25: [off, len, tot, expTot, max] i32 JS Numbers + done -> chunk check MvInt (-1 on non-i32 args).
       ((fx= op 25)
-       (mw-i64 out cap 0 (ws/web-check-ckpt-chunk
-                           (mv-i64 in n (mv-at in n 0 0) -1) (mv-i64 in n (mv-at in n 0 1) -1)
-                           (mv-i64 in n (mv-at in n 0 2) -1) (mv-i64 in n (mv-at in n 0 3) -1)
-                           (mv-i64 in n (mv-at in n 0 4) -1) (mv-bool in n (mv-at in n 0 5) 0))))
+       (mw-i64 out cap 0 (if (fx< (if (list-ge-p in n 0 6) (i32n-items in n 5 5) -1) 0)
+                           -1
+                           (ws/web-check-ckpt-chunk (arg-int in n 0 -1) (arg-int in n 1 -1) (arg-int in n 2 -1)
+                                                    (arg-int in n 3 -1) (arg-int in n 4 -1)
+                                                    (mv-bool in n (mv-at in n 0 5) 0)))))
       ((fx= op 26)
        (mw-i64 out cap 0 (ws/web-admission-check
-                           (mv-i64 in n (mv-at in n 0 0) -1) (mv-i64 in n (mv-at in n 0 1) -1)
-                           (mv-i64 in n (mv-at in n 0 2) -1) (mv-i64 in n (mv-at in n 0 3) -1)
-                           (mv-i64 in n (mv-at in n 0 4) -1) (mv-bool in n (mv-at in n 0 5) 0))))
+                           (arg-int in n 0 -1) (arg-int in n 1 -1) (arg-int in n 2 -1)
+                           (arg-int in n 3 -1) (arg-int in n 4 -1)
+                           (mv-bool in n (mv-at in n 0 5) 0))))
       ((fx= op 29)
        (let ((o0 (mv-at in n 0 0)))
          (mw-i64 out cap 0 (wc/web-admp-heap-charge (mv-sp-ptr in n o0) (mv-sp-len in n o0)
-                                                    (mv-i64 in n (mv-at in n 0 1) 0)))))
+                                                    (arg-int in n 1 0)))))
       (t -1)))
 
   ;; Resolve string enum kind at ptr[off..end) via web-rpc-enum; returns enum >= 0 or -1.
@@ -668,19 +714,45 @@
                (p (mw-copy-mv in n o5 out cap (mw-i64 out cap p sg))))
           (enc-cols-loop in n (fx+ lo 5) cnt out cap (mw-list out cap p cnt))))))
 
-  ;; Write MvList [tag, k items from MvList at lo] into out+p; returns new p or -1.
-  (def- mw-tagged-args ((in int) (n i64) (lo i64) (tag i64) (k i64) (out int) (cap i64) (p i64)) -> i64 !ffi
-    (if (or (fx< lo 0) (fx> (fx+ lo 5) n) (not (fx= (ffi-read-u8 in lo) 7)) (fx< (ffi-read-u32 in (fx+ lo 1)) k))
+  ;; Write MvList [tag, first k items of MvList at lo] into out+p iff those k items are typed per bool mask bm
+  ;; (MvBool where bit i is set, else canonical MvInt); returns new p or -1.
+  (def- mw-tagged-args ((in int) (n i64) (lo i64) (tag i64) (k i64) (bm i64) (out int) (cap i64) (p i64)) -> i64 !ffi
+    (if (or (not (list-ge-p in n lo k)) (fx< (typed-items in n (fx+ lo 5) 0 k bm) 0))
       -1
       (copy-k-mv in n (fx+ lo 5) k out cap (mw-i64 out cap (mw-list out cap p (fx+ k 1)) tag))))
 
-  ;; Op 32: encode_query_spec [tid, accKind, accArgs, pred, sorts, pgKind, pgArgs, proj, bud, am, ops, gc].
+  ;; True iff in[off] (off >= 0) is MvNull.
+  (def- mv-null-p ((in int) (off i64)) -> bool !ffi
+    (and (fx>= off 0) (fx= (ffi-read-u8 in off) 0)))
+
+  ;; O(N) check rem MvLists from cur each hold exactly k items typed per bool mask bm; returns end offset or -1.
+  (def- typed-lists ((in int) (n i64) (cur i64) (rem i64) (k i64) (bm i64)) -> i64 !ffi
+    (if (or (fx< cur 0) (fx<= rem 0)) cur (typed-lists in n (typed-list in n cur k bm) (fx- rem 1) k bm)))
+
+  ;; True iff in[off] is MvNull or an MvList whose items are all MvInts (k = 0) or exact k-item lists typed per bm.
+  (def- opt-items-p ((in int) (n i64) (off i64) (k i64) (bm i64)) -> bool !ffi
+    (cond
+      ((mv-null-p in off) t)
+      ((not (list-ge-p in n off 0)) nil)
+      ((fx= k 0) (fx>= (typed-items in n (fx+ off 5) 0 (ffi-read-u32 in (fx+ off 1)) 0) 0))
+      (t (fx>= (typed-lists in n (fx+ off 5) (ffi-read-u32 in (fx+ off 1)) k bm) 0))))
+
+  ;; True iff query spec int fields are canonical MvInts: tid, sorts [col, desc, nullsLast], projection cols,
+  ;; budget [work, heap, rows] (sorts/projection/budget may be MvNull), aggMode, and groupCol when aggMode = 2.
+  (def- query-ints-p ((in int) (n i64) (am i64)) -> bool !ffi
+    (let ((bo (mv-at in n 0 8)))
+      (and (mv-int-p in n (mv-at in n 0 0)) (opt-items-p in n (mv-at in n 0 4) 3 6)
+           (opt-items-p in n (mv-at in n 0 7) 0 0) (or (mv-null-p in bo) (fx>= (typed-list in n bo 3 0) 0))
+           (mv-int-p in n (mv-at in n 0 9)) (or (not (fx= am 2)) (mv-int-p in n (mv-at in n 0 11))))))
+
+  ;; Op 32: encode_query_spec [tid, accKind, accArgs, pred, sorts, pgKind, pgArgs, proj, bud, am, ops, gc];
+  ;; resolves access/page kinds and validates every int field (query-ints-p, typed access/page args).
   (def- op-query-spec ((in int) (n i64) (out int) (cap i64)) -> i64 !ffi
     (let* ((o1 (mv-at in n 0 1)) (o5 (mv-at in n 0 5))
-           (ak (if (and (fx>= o1 0) (fx= (ffi-read-u8 in o1) 0)) 2 (mv-enum 3 in n o1)))
-           (pk (if (and (fx>= o5 0) (fx= (ffi-read-u8 in o5) 0)) -1 (mv-enum 4 in n o5)))
-           (am (mv-i64 in n (mv-at in n 0 9) 0)))
-      (if (or (fx< ak 0) (and (fx>= o5 0) (not (fx= (ffi-read-u8 in o5) 0)) (fx< pk 0)))
+           (ak (if (mv-null-p in o1) 2 (mv-enum 3 in n o1)))
+           (pk (if (mv-null-p in o5) -1 (mv-enum 4 in n o5)))
+           (am (arg-int in n 9 0)))
+      (if (or (fx< ak 0) (and (fx>= o5 0) (not (mv-null-p in o5)) (fx< pk 0)) (not (query-ints-p in n am)))
         -1
         (let* ((nlen (cond ((fx= am 1) 9) ((fx= am 2) 10) (t 8)))
                (ao (mv-at in n 0 2)) (po (mv-at in n 0 6))
@@ -688,15 +760,15 @@
                (p (mw-copy-mv in n (mv-at in n 0 0) out cap p))
                (p (cond
                     ((fx= ak 2) (mw-i64 out cap (mw-list out cap p 1) 2))
-                    ((fx= ak 0) (mw-tagged-args in n ao 0 1 out cap p))
-                    (t (mw-tagged-args in n ao 1 2 out cap p))))
+                    ((fx= ak 0) (mw-tagged-args in n ao 0 1 0 out cap p))
+                    (t (mw-tagged-args in n ao 1 2 0 out cap p))))
                (p (mw-copy-mv in n (mv-at in n 0 3) out cap p))
                (p (mw-copy-mv in n (mv-at in n 0 4) out cap p))
                (p (cond
                     ((fx< pk 0) (mw-null out cap p))
-                    ((fx= pk 0) (mw-tagged-args in n po 0 1 out cap p))
-                    ((fx= pk 1) (mw-tagged-args in n po 1 3 out cap p))
-                    (t (mw-tagged-args in n po 2 4 out cap p))))
+                    ((fx= pk 0) (mw-tagged-args in n po 0 1 0 out cap p))
+                    ((fx= pk 1) (mw-tagged-args in n po 1 3 1 out cap p))
+                    (t (mw-tagged-args in n po 2 4 0 out cap p))))
                (p (mw-copy-mv in n (mv-at in n 0 7) out cap p))
                (p (mw-copy-mv in n (mv-at in n 0 8) out cap p))
                (p (mw-i64 out cap p am)))
@@ -706,30 +778,44 @@
              (mw-copy-mv in n (mv-at in n 0 11) out cap (mw-copy-mv in n (mv-at in n 0 10) out cap p)))
             (t p))))))
 
-  ;; Dispatch protocol ops 30..34 (schema, query, create opts, open params).
+  ;; Dispatch protocol ops 30..36 (schema, query, create/open opts, sync policy). Op 34 takes openVerify as null, an
+  ;; enum MvStr, or a safe-integer JS Number, and segFormat as null, a JS Number, or a non-zero MvInt.
   (def- ctl-proto ((op i64) (in int) (n i64) (out int) (cap i64)) -> i64 !ffi
     (cond
       ((fx= op 30) (op-table-schema in n out cap))
       ((fx= op 32) (op-query-spec in n out cap))
       ((fx= op 33)
        (let* ((lvl (mv-enum 6 in n (mv-at in n 0 0))) (dm (mv-enum 5 in n (mv-at in n 0 1)))
-              (hb (mv-i64 in n (mv-at in n 0 2) -1)) (gc (mv-i64 in n (mv-at in n 0 3) -1))
-              (rid (mv-i64 in n (mv-at in n 0 4) -1)) (u60 (dbt/DB-U60-MAX)))
+              (hb (arg-int in n 2 -1)) (gc (arg-int in n 3 -1))
+              (rid (arg-int in n 4 -1)) (u60 (dbt/DB-U60-MAX)))
          (if (or (fx< lvl 0) (fx< dm 0) (fx< hb 0) (fx> hb u60)
                  (fx< gc 0) (fx> gc u60) (fx< rid 0) (fx> rid u60))
            -1 (mw-i64 out cap (mw-i64 out cap (mw-list out cap 0 2) lvl) dm))))
       ((fx= op 34)
        (let* ((lvl (mv-enum 6 in n (mv-at in n 0 0))) (o1 (mv-at in n 0 1)) (o2 (mv-at in n 0 2))
-              (ov-raw (cond ((and (fx>= o1 0) (fx= (ffi-read-u8 in o1) 0)) 0)
-                            ((and (fx>= o1 0) (fx= (ffi-read-u8 in o1) 5)) (mv-enum 7 in n o1))
-                            (t (mv-i64 in n o1 -1))))
-              (sf-raw (if (and (fx>= o2 0) (fx= (ffi-read-u8 in o2) 0)) 0 (mv-i64 in n o2 -1)))
+              (t1 (if (fx>= o1 0) (ffi-read-u8 in o1) 0)) (t2 (if (fx>= o2 0) (ffi-read-u8 in o2) 0))
+              (ov-raw (cond ((fx= t1 0) 0) ((fx= t1 5) (mv-enum 7 in n o1)) (t (mv-f64-int in n o1 -1))))
+              (sf-raw (cond ((fx= t2 0) 0)
+                            ((fx= t2 3) (let ((v (mv-i64 in n o2 0))) (if (fx= v 0) -1 v)))
+                            (t (mv-f64-int in n o2 -1))))
               (ov (wc/web-parse-opt 0 ov-raw)) (sf (wc/web-parse-opt 1 sf-raw))
-              (sealed (mv-bool in n (mv-at in n 0 3) 0)) (gc (mv-i64 in n (mv-at in n 0 4) -1)))
+              (sealed (mv-bool in n (mv-at in n 0 3) 0)) (gc (arg-int in n 4 -1)))
          (if (or (fx< lvl 0) (fx< ov 0) (fx< sf 0) (fx< gc 0) (fx> gc (dbt/DB-U60-MAX))
                  (and (not (fx= sealed 0)) (or (fx= sf 2) (fx= ov 2))))
            -1 (mw-i64 out cap (mw-i64 out cap (mw-i64 out cap (mw-list out cap 0 3) lvl) ov) sf))))
+      ;; Op 36: sync policy [dbSealed, reqSealed bool|null, role 0|1 (bigint or Number), inDir, outDir] where a
+      ;; direction is null (role default) or a JS Number (1 = seal, 2 = open, else invalid) -> policy MvInt.
+      ((fx= op 36)
+       (let ((rq (mv-bool in n (mv-at in n 0 1) -1)))
+         (mw-i64 out cap 0 (ws/web-check-sync-policy-i (mv-bool in n (mv-at in n 0 0) 0) (if (fx< rq 0) 0 (fx+ rq 1))
+                                                       (arg-int in n 2 -1) (sync-dir in n 3) (sync-dir in n 4)))))
       (t -1)))
+
+  ;; Op 36 direction argument idx: MvNull -> -2 (role-default sentinel, reserved for null), Number 1/2 -> itself,
+  ;; anything else (including an explicit -2) -> 0 (invalid).
+  (def- sync-dir ((in int) (n i64) (idx i64)) -> i64 !ffi
+    (let* ((o (mv-at in n 0 idx)) (v (mv-f64-int in n o 0)))
+      (cond ((mv-null-p in o) -2) ((or (fx= v 1) (fx= v 2)) v) (t 0))))
 
   ;; Handle op 24: [lostReportedLsn, fromLsn, toLsn, logName] -> durability-lost event MvRec, MvNull, or -1
   ;; when logName is not an MvStr (never echo raw bytes as a string).
@@ -737,8 +823,8 @@
     (let ((o3 (mv-at in n 0 3)))
       (cond
         ((not (mv-str-p in n o3)) -1)
-        ((not (fx= (ws/web-log-dur-lost (mv-i64 in n (mv-at in n 0 0) 0) (mv-i64 in n (mv-at in n 0 1) 0)
-                                        (mv-i64 in n (mv-at in n 0 2) 0) sc 16) 1))
+        ((not (fx= (ws/web-log-dur-lost (arg-int in n 0 0) (arg-int in n 1 0)
+                                        (arg-int in n 2 0) sc 16) 1))
          (mw-null out cap 0))
         (t
          (let* ((p (mw-lit out cap (mw-lit out cap (mw-rec out cap 0 4) (K "type")) (K "durability-lost")))
@@ -771,14 +857,11 @@
           (kv-items in n (if sp (fx+ s2 5) -2)
                     (K "cutLsn,nextLsn,manifestGen,activeLogSeq,liveBytes,dirtySubscriptions") out cap p)))))
 
-  ;; Fast-path integer control dispatch (0..3: proto-query; 4..6: parse-opt 0..2; 7: sync-policy).
+  ;; Fast-path integer control dispatch (0..3: proto-query; 4..6: parse-opt 0..2).
   (def web-ctl-i ((kind i64) (a i64) (b i64)) -> i64
     (cond
       ((and (fx>= kind 0) (fx<= kind 3)) (wc/web-proto-query kind a b))
       ((and (fx>= kind 4) (fx<= kind 6)) (wc/web-parse-opt (fx- kind 4) a))
-      ((fx= kind 7)
-       (ws/web-check-sync-policy-i (fxand a 1) (fxand (fxshr a 1) 3) (fxand (fxshr a 3) 3)
-                                   (fx- (fxand b 15) 4) (fx- (fxand (fxshr b 4) 15) 4)))
       (t -1)))
 
   ;; Unified C-ABI control entrypoint: decodes Mv list at in-ptr[0..in-len), uses scratch, writes Mv to out.
@@ -788,6 +871,6 @@
       ((fx<= op 10) (ctl-lo op in-ptr in-len sc out cap))
       ((fx<= op 18) (ctl-mid op in-ptr in-len sc out cap))
       ((fx<= op 29) (ctl-hi op in-ptr in-len sc out cap))
-      ((fx<= op 34) (ctl-proto op in-ptr in-len out cap))
+      ((fx<= op 36) (ctl-proto op in-ptr in-len out cap))
       ((fx= op 44) (shape-stats in-ptr in-len out cap))
       (t -1))))

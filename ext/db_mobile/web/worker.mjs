@@ -34,17 +34,14 @@ const enumStr = (v) => (C.isWellFormedStr(v, 64) ? v : '');
 // Wasm op 30 validates every schema/column field type and derives maxBytes/range presence flags and defaults.
 const optCol = (v) => (v === undefined ? null : (v ?? 0n));
 const encodeTableSchema = (t) => {
-  let out = null;
-  try {
-    out = !Array.isArray(t?.columns) ? null : C.wcCtl(30, [
-      t.id ?? null, t.name ?? null, t.version ?? null, t.pkColumn ?? null, enumStr(t.syncGranularity ?? 'local'),
-      t.extraLocalStructs ?? 0n, t.columns.map((c) => [
-        c?.id ?? null, c?.name ?? null, enumStr(c?.type), Boolean(c?.nullable), c?.maxBytes ?? null,
-        optCol(c?.min), optCol(c?.max),
-      ]),
-    ]);
-  } catch (e) { if (e?.code !== 'protocol-error' || !e.status) throw e; } // serializer input reject: bad-argument
-  if (!Array.isArray(out)) throw dbErr('bad-argument', `invalid table schema: ${t?.name}`);
+  const out = !Array.isArray(t?.columns) || t.columns.length > 256 ? null : C.wcCtlIn(30, [
+    t.id ?? null, t.name ?? null, t.version ?? null, t.pkColumn ?? null, enumStr(t.syncGranularity ?? 'local'),
+    t.extraLocalStructs ?? 0n, t.columns.map((c) => [
+      c?.id ?? null, c?.name ?? null, enumStr(c?.type), Boolean(c?.nullable), c?.maxBytes ?? null,
+      optCol(c?.min), optCol(c?.max),
+    ]),
+  ]);
+  if (!Array.isArray(out)) throw dbErr('bad-argument', `invalid table schema: ${String(t?.name)}`);
   return out;
 };
 function encodeWriteOp(op) {
@@ -55,22 +52,18 @@ function encodeWriteOp(op) {
   return k === 3 ? [3n, tid, i61(op.pk, 'pk'), op.patches.map(([ci, v]) => [i61(ci, 'c'), valSc(v)])]
     : [4n, tid, i61(op.pk, 'pk')];
 }
+// Wasm op 32 resolves access/page kinds and validates every tableId/pk/limit/col/budget/aggMode/groupCol as a bigint.
 function encodeQuerySpec(spec) {
   const { access: a, page: p, tableId, predicate, sorts, projection, budget, aggMode: amO, aggOps, groupCol } = spec;
-  const ak = a ? a.kind : null, pk = p ? p.kind : null;
-  const aArgs = !a ? null : ak === 'pk' ? [i61(a.pk, 'pk')]
-    : ak === 'pk-range' ? [i61(a.lo, 'lo'), i61(a.hi, 'hi')] : [];
-  const pArgs = !p ? null : pk === 'all' ? [i61(p.limit, 'lim')]
-    : pk === 'pk-cursor' ? [Boolean(p.hasAfter), i61(p.afterPk, 'after'), i61(p.limit, 'lim')]
-      : pk === 'offset'
-        ? [i61(p.handleId, 'h'), i61(p.lsn, 'lsn'), i61(p.offset, 'off'), i61(p.limit, 'lim')] : [];
-  const am = i61(amO ?? 0n, 'aggMode');
-  const out = C.wcCtl(32, [
-    i61(tableId, 'tableId'), a ? enumStr(ak) : null, aArgs, null,
-    sorts ? sorts.map((s) => [i61(s.col, 'col'), Boolean(s.desc), Boolean(s.nullsLast)]) : null,
-    p ? enumStr(pk) : null, pArgs, projection ? projection.map((c) => i61(c, 'col')) : null,
-    budget ? [i61(budget.maxWork, 'w'), i61(budget.maxHeap, 'h'), i61(budget.maxRows, 'r')] : null,
-    am, null, am === 2n ? i61(groupCol, 'groupCol') : 0n,
+  const ak = a ? a.kind : null, pk = p ? p.kind : null, am = amO ?? 0n;
+  const badS = sorts != null && (!Array.isArray(sorts) || sorts.length > 256);
+  const out = badS ? null : C.wcCtlIn(32, [
+    tableId, a ? enumStr(ak) : null, !a ? null : ak === 'pk' ? [a.pk] : ak === 'pk-range' ? [a.lo, a.hi] : [], null,
+    sorts ? sorts.map((s) => [s.col, Boolean(s.desc), Boolean(s.nullsLast)]) : null, p ? enumStr(pk) : null,
+    !p ? null : pk === 'all' ? [p.limit] : pk === 'pk-cursor' ? [Boolean(p.hasAfter), p.afterPk, p.limit]
+      : pk === 'offset' ? [p.handleId, p.lsn, p.offset, p.limit] : [],
+    projection || null, budget ? [budget.maxWork, budget.maxHeap, budget.maxRows] : null, am, null,
+    am === 2n ? groupCol : 0n,
   ]);
   if (!Array.isArray(out)) throw dbErr('bad-argument', 'invalid query spec');
   if (predicate != null) out[2] = C.snapshotMv(predicate);
@@ -368,12 +361,9 @@ export class AlienDBWorkerHost {
         sealWasmUrl, searchDefs,
       } = o;
       i61(sv, 'sv'); u60(gc, 'gc');
-      const ovIn = openVerify == null ? null : typeof openVerify === 'string' ? enumStr(openVerify)
-        : (Number.isSafeInteger(openVerify) ? BigInt(openVerify) : -1n);
-      const sfIn = (segFormat == null || segFormat === 0) ? null
-        : (segFormat === 1 || segFormat === 1n ? 1n : segFormat === 2 || segFormat === 2n ? 2n : -1n);
+      // Wasm op 34 takes openVerify as an enum string or safe-integer Number, segFormat as a Number or 1n/2n.
       const expLvl = profileLevelFromName(profile);
-      const vp = C.wcCtl(34, [profile, ovIn, sfIn, Boolean(sealSnap), gc]);
+      const vp = C.wcCtlIn(34, [profile, openVerify ?? null, segFormat ?? null, Boolean(sealSnap), gc]);
       if (!Array.isArray(vp)) throw dbErr('bad-arg', 'invalid open options');
       const ovCode = Number(vp[1]), sfCode = Number(vp[2]);
       const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE);
@@ -490,7 +480,7 @@ export class AlienDBWorkerHost {
     let sb = rv.bytes;
     if (sealSt) {
       sb = sealSt.bridge.openSegment(sealSt.kr, C.segKindFromName(nm), nm, sb);
-      if (sb.byteLength < 8 || C.wcCtl(18, [sb.subarray(0, 8), BigInt(sb.byteLength)]) !== true)
+      if (sb.byteLength < 8 || C.wcCtl(18, [sb.subarray(0, 8), sb.byteLength]) !== true)
         throw dbErr('database-corrupt', `${nm} inner ADMS`);
       if (sb.length > WEB_CHUNK_BYTES) {
         this._loadChunked(br, nm, sb.length, (o, n) => sb.subarray(o, o + n)); return;
