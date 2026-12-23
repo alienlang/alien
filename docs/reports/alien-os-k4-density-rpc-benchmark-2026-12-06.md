@@ -6,16 +6,34 @@
 
 ## Review dispositions
 
-1. **Full KVM address-space recovery.** After each real ring-3 `#UD`, restore supervisor CR3, revoke the old capability epoch, detach the mappings, scrub all six pages and release the set to a bounded retired-frame pool. Teardown covers the PML4, PDPT, PD, PT, state and stack. A replacement takes a different scrubbed set and rebuilds every level using checked Typed Alien-S PTE writes before accepting its new grant. The timer sums the fault/teardown and healthy-service/rebuild intervals. Zero writes and address-space rebuilding are timed; the redundant full-page zero audit between the two intervals and uniqueness scans outside them are not. This is real teardown and rebuild within the same guest backing allocation, not returning pages to the host or booting another VM.
+1. **Full KVM address-space recovery.** After each real ring-3 `#UD`, restore supervisor CR3, revoke the old
+   capability epoch, detach the mappings, scrub all six pages and release the set to a bounded retired-frame
+   pool. Teardown covers the PML4, PDPT, PD, PT, state and stack. A replacement takes a different scrubbed
+   set and rebuilds every level using checked Typed Alien-S PTE writes before accepting its new grant.
+   The timer sums the fault/teardown and healthy-service/rebuild intervals. Zero writes and address-space
+   rebuilding are timed; the redundant full-page zero audit between the two intervals and uniqueness scans
+   outside them are not. This is real teardown and rebuild within the same guest backing allocation, not
+   returning pages to the host or booting another VM.
 2. **Sweep methodology.** Same 1,000 request/reply pairs, two different execution modes. ACR, Linux, Go and pthreads are labeled `batched`: dispatch to all endpoints before draining any replies. Go and pthread sends may wait for acceptance; this is offered concurrency, not a simultaneous start. KVM is labeled `serial`: at most one outstanding request. Both the SVG and JSON disclose the mode; density sweep times are not equal-concurrency latency comparisons.
 3. **ACR mailbox discipline.** Registration and all storm phases use selective receive. Replies must match the exact generation, phase and endpoint range; restart events must match canonical child names and prior/fresh PIDs. The coordinator quiesces direct workers, waits for supervisor shutdown, and rejects leftover messages before admitting a sample. Shutdown and that final validation are outside the recovery timer.
 4. **KVM layout and bounds.** The supervisor and IRQ stack windows are separated by at least 64 KiB. The Typed Alien-S rebind leaf bounds-checks the owner and uses an unsigned slot check against the number of complete entries before multiplying by the entry size.
-5. **Host-side KVM attestation.** After READY and the live memory snapshot, the stopped VMM checks paging registers and walks all 1,000 PML4 roots. It rejects aliased or out-of-range private frames, unexpected page entries or permissions, and a user-code target other than the linker-fixed instruction page. Supervisor mappings are U/S-clear; user code is read-only and private data and stack are writable and NX. The ring-3 protection probe still requires a permission fault. The assembly counts CR3 loads into domains, excluding restores to the supervisor. It reports **3,001** per density run: one protection probe and 1,000 each for READY, warm sweep and timed sweep. The host validates the intermediate counts 1,001 and 2,001 as well.
+5. **Host-side KVM attestation.** After READY and the live memory snapshot, the stopped VMM checks paging
+   registers and walks all 1,000 PML4 roots. It rejects aliased or out-of-range private frames, unexpected
+   page entries or permissions, and a user-code target other than the linker-fixed instruction page.
+   Supervisor mappings are U/S-clear; user code is read-only and private data and stack are writable and NX.
+   The ring-3 protection probe still requires a permission fault. The assembly counts CR3 loads into
+   domains, excluding restores to the supervisor. It reports **3,001** per density run: one protection probe
+   and 1,000 each for READY, warm sweep and timed sweep. The host validates the intermediate counts 1,001
+   and 2,001 as well.
 6. **Native controls.** Linux sends all 100 `SIGKILL`s first. For each victim, it dispatches to nine distinct healthy peers, closes the old endpoint, verifies killed status, spawns and validates READY, sends a fresh health request and drains the healthy replies before validating the replacement's health. The baseline fails an unsuccessful syscall check even when `errno` is zero. The Go binary explicitly sets `runtime.GOMAXPROCS(4)`.
 
 ## Revised measurements
 
-Seven retained rounds, one discarded warm-up round per workload, with rotating arm order and fresh processes for every sample. All workload processes ran on Linux CPUs `44,45,46,47`; each reported a distinct visible SMT sibling group. This guarantees process affinity, not exclusive hypervisor placement. The host was x86-64 AMD EPYC Genoa, Linux 6.16.1, GCC 14.4.1 and Go 1.27.3. Load averages were `5.71 4.68 4.39` before and `6.96 5.14 4.56` after. The JSON contains tool provenance and all 91 retained observations.
+Seven retained rounds, one discarded warm-up round per workload, with rotating arm order and fresh processes
+for every sample. All workload processes ran on Linux CPUs `44,45,46,47`; each reported a distinct visible
+SMT sibling group. This guarantees process affinity, not exclusive hypervisor placement. The host was x86-64
+AMD EPYC Genoa, Linux 6.16.1, GCC 14.4.1 and Go 1.27.3. Load averages were `5.71 4.68 4.39` before and
+`6.96 5.14 4.56` after. The JSON contains tool provenance and all 91 retained observations.
 
 ### 1,000 endpoints
 
@@ -27,7 +45,12 @@ Seven retained rounds, one discarded warm-up round per workload, with rotating a
 
 Launch ends when every unique endpoint reports READY. The memory snapshot is taken at that barrier, before warm and timed sweeps. Linux sums exact `Pss:` and `Rss:` values from `/proc/<pid>/smaps_rollup` for the coordinator and all 1,000 live workers. Workers are freestanding static C without libc; the coordinator is dynamic. PSS apportions shared resident pages; RSS may count them repeatedly. The per-endpoint columns divide the full total, including coordinator cost, by 1,000.
 
-**Accounting asymmetry:** Linux mapping totals exclude `VmPTE` (kernel page-table memory), kernel stacks, and other kernel allocations. KVM's resident guest page tables are userspace-backed and included in the VMM's PSS/RSS; host kernel and KVM allocations are not fully captured. KVM separately measured **24,180 KiB** of guest backing with `mincore` and THP disabled, including **24,000 KiB** for six private pages per endpoint and the rest for boot/image/supervisor overhead. Do not add the backing to the VMM totals. These measurements do not establish whole-system physical memory rankings.
+**Accounting asymmetry:** Linux mapping totals exclude `VmPTE` (kernel page-table memory), kernel stacks,
+and other kernel allocations. KVM's resident guest page tables are userspace-backed and included in the
+VMM's PSS/RSS; host kernel and KVM allocations are not fully captured. KVM separately measured **24,180
+KiB** of guest backing with `mincore` and THP disabled, including **24,000 KiB** for six private pages per
+endpoint and the rest for boot/image/supervisor overhead. Do not add the backing to the VMM totals.
+These measurements do not establish whole-system physical memory rankings.
 
 ### 50,000 end-to-end RPCs
 
@@ -37,7 +60,14 @@ Launch ends when every unique endpoint reports READY. The memory snapshot is tak
 - **Shared-AS Goroutine:** p50 (us): 0.620; p99 (us): 4.286; Requests/s: 1,218,770
 - **Shared-AS Thread:** p50 (us): 34.763; p99 (us): 45.088; Requests/s: 28,038
 
-Client, Router/CapAuth, Worker and KV return one reply per request, with one request in flight in every arm. A cap-18 request is rejected before timing. Valid cap-17 requests apply eight rounds of `(33*x+17)&1048575`; KV reads and replaces the value for one of 256 keys. An independent affine oracle verifies each reply and all retained samples returned exact checksum `27347974960210088`. Linux uses four processes, `AF_UNIX` notifications and a `memfd` payload ring. KVM uses four ring-3 address spaces with supervisor-mediated transport and Typed Alien-S cap checks. Quantiles are nearest-rank; response checking and sorting occur after timing. Throughput is from the median of enclosing elapsed time, not the reciprocal of p50. This measures closed-loop throughput, not saturation.
+Client, Router/CapAuth, Worker and KV return one reply per request, with one request in flight in every arm.
+A cap-18 request is rejected before timing. Valid cap-17 requests apply eight rounds of `(33*x+17)&1048575`;
+KV reads and replaces the value for one of 256 keys. An independent affine oracle verifies each reply and
+all retained samples returned exact checksum `27347974960210088`. Linux uses four processes, `AF_UNIX`
+notifications and a `memfd` payload ring. KVM uses four ring-3 address spaces with supervisor-mediated
+transport and Typed Alien-S cap checks. Quantiles are nearest-rank; response checking and sorting occur
+after timing. Throughput is from the median of enclosing elapsed time, not the reciprocal of p50.
+This measures closed-loop throughput, not saturation.
 
 ### 100 faults in a population of 1,000
 
@@ -45,7 +75,12 @@ Client, Router/CapAuth, Worker and KV return one reply per request, with one req
 - **AlienOS L1, Hardware MMU CR3:** Recovery (ms): 1.971; Recovered: 100; Healthy replies: 900
 - **Linux OS Process:** Recovery (ms): 30.792; Recovered: 100; Healthy replies: 900
 
-Each arm batches the faults before replacement, then requires fresh readiness and post-ready health for every replacement and one response from each of 900 healthy peers in the recovery window. The ACR supervisor handles an early and late healthy wave around replacement registration. KVM and Linux interleave nine healthy peers per replacement, serialized on the KVM vCPU and with replies in flight during respawn on Linux. This is a checked healthy sweep, not independently saturated traffic or 100 physically simultaneous faults. No isolated storm result is claimed for Go or pthreads.
+Each arm batches the faults before replacement, then requires fresh readiness and post-ready health for
+every replacement and one response from each of 900 healthy peers in the recovery window. The ACR supervisor
+handles an early and late healthy wave around replacement registration. KVM and Linux interleave nine
+healthy peers per replacement, serialized on the KVM vCPU and with replies in flight during respawn on
+Linux. This is a checked healthy sweep, not independently saturated traffic or 100 physically simultaneous
+faults. No isolated storm result is claimed for Go or pthreads.
 
 ## Interpretation
 
@@ -67,6 +102,18 @@ systemd-run --user --scope --quiet -p MemoryMax=2048M -p TasksMax=1400 -- \
 
 The pure-Alien runner validates the toolchain, affinity and each one-line record. Known unavailable accelerator conditions are explicit skips, not simulated data. Other errors fail closed. It publishes the JSON and SVG together under `WORK/results/`. Schema 2 records per-arm sweep concurrency and KVM CR3 loads and retains the raw samples.
 
-**Passed:** Alien formatting, Phase 0, doc links (3,398 across 102 docs), Go formatting, `git diff --check`, OSS identifier scan (`IP_HITS=0`), SVG XML and layout checks with three fonts, and independent validation of every sample and median. Strict unprivileged MIR verification passed for the pure RPC payload. The ACR builds at `-O1`, `-O2`, and `-O2 --gc-size 65536` agreed on values and counts. The previously re-seeded scratch compiler's final stages remain byte-identical; this follow-up did not touch compiler sources. Lean was unavailable and the full repository suite was not run.
+**Passed:** Alien formatting, Phase 0, doc links (3,398 across 102 docs), Go formatting, `git diff --check`,
+OSS identifier scan (`IP_HITS=0`), SVG XML and layout checks with three fonts, and independent validation of
+every sample and median. Strict unprivileged MIR verification passed for the pure RPC payload.
+The ACR builds at `-O1`, `-O2`, and `-O2 --gc-size 65536` agreed on values and counts. The previously
+re-seeded scratch compiler's final stages remain byte-identical; this follow-up did not touch compiler
+sources. Lean was unavailable and the full repository suite was not run.
 
-**Regression checks:** Typed rebind rejected 15 boundary cases without mutation and accepted two edge-success cases. Real KVM rejected duplicate roots, out-of-range table pointers, bad U/S or NX flags, and a skipped scrub in scratch variants. The ACR mailbox regression injected distinguishable stray notices throughout recovery and shutdown and proved they stayed unconsumed until validation. Runner wire tests rejected the old KVM arity, excessive guest residency and a bad load count. Linux syscall tracing verified the 100-by-nine schedule; injected zero-`errno` failure emitted no benchmark row. Go runtime tracing confirmed four processors despite an external request for one. Independent reviews covered the guest/VMM, native controls and the ACR/runner/chart changes.
+**Regression checks:** Typed rebind rejected 15 boundary cases without mutation and accepted two
+edge-success cases. Real KVM rejected duplicate roots, out-of-range table pointers, bad U/S or NX flags, and
+a skipped scrub in scratch variants. The ACR mailbox regression injected distinguishable stray notices
+throughout recovery and shutdown and proved they stayed unconsumed until validation. Runner wire tests
+rejected the old KVM arity, excessive guest residency and a bad load count. Linux syscall tracing verified
+the 100-by-nine schedule; injected zero-`errno` failure emitted no benchmark row. Go runtime tracing
+confirmed four processors despite an external request for one. Independent reviews covered the guest/VMM,
+native controls and the ACR/runner/chart changes.

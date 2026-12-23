@@ -9,7 +9,14 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 
 ## 2. Pure-Alien `.aln -> GPU` Stack & `ext/ml/` Diet
 
-- **No New Hand-Written CUDA or PTX Dumps ([`docs/designs/ml/alien-pure-aln-gpu-design.md`](../designs/ml/alien-pure-aln-gpu-design.md), [`docs/designs/ml/alien-p1b-pure-aln-design.md`](../designs/ml/alien-p1b-pure-aln-design.md)):** Never add new hand-written `.cu`/`.cuh` files, new checked-in generated PTX `.h` string dumps, or avoidable host C/Python ML glue. Whenever a kernel needs an ISA feature not yet emitted by Alien's native `.aln -> PTX` / Metal / Vulkan compiler (`sm_80` `mma.sync`/`cp.async`, `sm_90a` `wgmma`/TMA/`mbarrier`/FP8, `sm_103` NVFP4/MXFP4, ROCm/Metal intrinsics), upgrade `lib/ml/`'s GPU compiler backend first so the kernel lives purely in `.aln`.
+- **No New Hand-Written CUDA or PTX Dumps
+  ([`docs/designs/ml/alien-pure-aln-gpu-design.md`](../designs/ml/alien-pure-aln-gpu-design.md),
+  [`docs/designs/ml/alien-p1b-pure-aln-design.md`](../designs/ml/alien-p1b-pure-aln-design.md)):** Never add
+  new hand-written `.cu`/`.cuh` files, new checked-in generated PTX `.h` string dumps, or avoidable host
+  C/Python ML glue. Whenever a kernel needs an ISA feature not yet emitted by Alien's native `.aln -> PTX` /
+  Metal / Vulkan compiler (`sm_80` `mma.sync`/`cp.async`, `sm_90a` `wgmma`/TMA/`mbarrier`/FP8, `sm_103`
+  NVFP4/MXFP4, ROCm/Metal intrinsics), upgrade `lib/ml/`'s GPU compiler backend first so the kernel lives
+  purely in `.aln`.
 - **Enforced Anti-Bloat & Scan Gates:** Run `make check-pure-aln-gpu` and `make check-perf-guard-quick` (zero-net-growth policy backed by a tight 1-line mechanical ceiling `abs_limit_bytes = 1` on `size.ext_ml_{h,cu,c}.loc` and downward-only `size.ext_ml.tu_bytes`; ratchet downward as legacy files retire).
 
 ## 3. Kernel Hygiene, Quantization & Zero-Spill Standards
@@ -20,6 +27,12 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 
 ## 4. Serving Latency, Memory & Proof Guardrails
 
-- **Track End-to-End Serving Metrics:** Across [`AlienServe`](../ml-serve.md), [`AlienServe-Scale`](../designs/ml/alien-serve-scale-design.md), [`AlienEmbed`](../ml-embed.md), [`AlienFSM`](../ml-fsm.md), [`AlienVLM`](../ml-vlm.md), [`AlienDiffusion`](../ml-diffusion.md), [`AlienMoE`](../designs/ml/alien-moe-design.md), [`AlienTrain-GPU`](../designs/ml/alien-train-gpu-design.md), and [`AlienDW-GPU`](../designs/ml/alien-dw-gpu-design.md), measure and protect steady-state throughput, TTFT p50, ITL p99 tail latency, cold-start time, host peak RSS, and strict per-process NVML VRAM.
+- **Track End-to-End Serving Metrics:** Across [`AlienServe`](../ml-serve.md),
+  [`AlienServe-Scale`](../designs/ml/alien-serve-scale-design.md), [`AlienEmbed`](../ml-embed.md),
+  [`AlienFSM`](../ml-fsm.md), [`AlienVLM`](../ml-vlm.md), [`AlienDiffusion`](../ml-diffusion.md),
+  [`AlienMoE`](../designs/ml/alien-moe-design.md),
+  [`AlienTrain-GPU`](../designs/ml/alien-train-gpu-design.md), and
+  [`AlienDW-GPU`](../designs/ml/alien-dw-gpu-design.md), measure and protect steady-state throughput, TTFT
+  p50, ITL p99 tail latency, cold-start time, host peak RSS, and strict per-process NVML VRAM.
 - **Static VRAM Arenas & Lean 4 Proof Pins:** Keep single-slab zero-aliasing VRAM arena layouts, tile geometry, and KV/prefix-cache invariants verified byte-for-byte across runtime code and Init-only Lean 4 proofs (`make verify-ml`, `make verify-train`, `make verify-moe`, `make verify-vlm`, `make verify-diffusion`, `make verify-fsm`, `make verify-dw-gpu`, plus `make test-ml-cpu`, `make test-ml-serve`, `make test-ml-train`, `make test-moe`, `make check-diffusion`).
 - **Matched Benchmarking & Honest Provenance:** Refresh CPU ML benchmarks with matched threads (`./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer`), use interleaved A-B-B-A sampling on GPU benchmarks, declare `execution_mode` honestly in JSON metadata, mark trailing cells `Active WIP (optimization in progress)`, and regenerate charts with `make update-bench-docs`.

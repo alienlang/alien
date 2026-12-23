@@ -284,7 +284,12 @@ Alien supports both **block contract clauses** and **inline parameter/return ref
   - **`alien --verify-native`:**
     - Assumes a universal element fact (`forall x in xs. P x`) at callee entry, proves it at every call site, return, construction, and write, and yields the element fact on bounds- or presence-guarded reads.
     - Models the negative-index wrap of `vec-get-or` / `pvec-get-or` exactly, requires `0 <= i < len` for other refined-container indices, and fails closed on refined map keys, nested refined containers, refined containers in `let`/`lambda` annotations/fields/aliases, and unrefined or unknown containers passed to a refined parameter.
-  - **`alien --verify` (Lean 4):** Models the same quantifiers (`aAllList`, `aAllVec`, `aAllPvec`, `aAllMapVals`, with write proof obligations via `aVecSetChecked` / `aMapPutChecked`), including container aliases (`(type PortList (list Port))`). Refined-container `vec-set` / `put` needs a proven in-bounds index; nested refined containers, refined map keys, inline element specs, `pvec` element indexing, and `fx*` operations inside a refinement predicate (which trap outside the fixnum range) fail closed.
+  - **`alien --verify` (Lean 4):** Models the same quantifiers (`aAllList`, `aAllVec`, `aAllPvec`,
+    `aAllMapVals`, with write proof obligations via `aVecSetChecked` / `aMapPutChecked`), including
+    container aliases (`(type PortList (list Port))`). Refined-container `vec-set` / `put` needs a proven
+    in-bounds index; nested refined containers, refined map keys, inline element specs, `pvec` element
+    indexing, and `fx*` operations inside a refinement predicate (which trap outside the fixnum range) fail
+    closed.
   - **Refined & open records:**
     - A refined record field (`(record (:host str) (:port Port))`) yields a record-invariant hypothesis (`aIsRecRef_<h>`) only where every call site and return proves it; top-level, effectful, untyped, `law`, `any`-cast, generic forgery paths, and nested refined records fail closed.
     - An open record (`(record (:host str) (:port i64) &open)`) supports `get`, `get-or`, `has`, `put`, and optional-key `del` on declared keys in both tools while preserving unknown extra keys (no key-count conjunct, opaque rest in `alien-verify`), while `map-keys`, `map-vals`, `len`, dynamic keys, and undeclared keys fail closed.
@@ -370,10 +375,30 @@ build/alien-lean --self-test
 
 Passing `--typed` with `--import-prelude` to `build/alien-lean` emits an additive `namespace AlienNative` (`M.AlienNative`) inside module `M` while keeping all top-level `AVal` and legacy `_typed` declarations 100% unchanged:
 
-- **Native Lean 4 carriers & compositional bridges:** Lowers pure `--strict-types` definitions to native Lean 4 types (`Int64`, `Int`, `Bool`, `UInt64`, `Array UInt8`, `Array Int32`/`Int64`, boxed `Array` with exact-`Int` `#(...)` literals, `List`, flat 1..4-tuples, dotted pairs, injective `Option`, Lean `structure`, and module-qualified two-sided refinement narrowing with named alias resolution), with signed-index normalization and automatic fail-closed `*_aval_bridge` theorems on the total scalar/fx/u64/tuple fragment (`inductive` ADT lowering is deferred).
+- **Native Lean 4 carriers & compositional bridges:** Lowers pure `--strict-types` definitions to native
+  Lean 4 types (`Int64`, `Int`, `Bool`, `UInt64`, `Array UInt8`, `Array Int32`/`Int64`, boxed `Array` with
+  exact-`Int` `#(...)` literals, `List`, flat 1..4-tuples, dotted pairs, injective `Option`, Lean
+  `structure`, and module-qualified two-sided refinement narrowing with named alias resolution), with
+  signed-index normalization and automatic fail-closed `*_aval_bridge` theorems on the total
+  scalar/fx/u64/tuple fragment (`inductive` ADT lowering is deferred).
 - **Structural & well-founded loop lowering:** Recognizes bounded/monotone pure self-recursive tail loops and lowers them inside `M.AlienNative` to `Nat.fold`, structural `List` recursion, or kernel-checked well-founded recursion (`termination_by ... decreasing_by ...`), emitting explicit fail-closed `-- [unbridged: manual conditional fuel bridge required; ...]` comments where manual conditional fuel bridges apply (`Array.foldl` and automatic loop fuel bridges are deferred).
-- **Two-module shared proof library (`make verify-typed-support`):** [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`228` public axiom-verified theorems, macro-free, leaving [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) 100% untouched) supplies native helpers, embeddings, and 6 reusable lemma families; proof-only [`bench/verify/AlienSimp.lean`](../bench/verify/AlienSimp.lean) provides exact 4 static tactic macros (`alien_simp`, `alien_simp_all`, `alien_omega`, `alien_bounds`) never imported by extracted modules.
-- **Empirical proof-LOC reduction (`make verify-typed-pilot`):** Across 3 production OSS verified suites under [`bench/verify/typed_pilot/`](../bench/verify/typed_pilot/) (`F32MathTypedPilot.lean` `337` vs `1,037` LOC [`3.08x`], `ZstdFseTypedPilot.lean` `590` vs `1,779` LOC [`3.02x`], `AlienDbTypedPilot.lean` `541` vs `1,643` LOC [`3.04x`]), handwritten proof-file LOC drops from `4,459` to `1,468` LOC (**`3.04x`**, `2.12x` by bytes; `1.54x` amortizing the `1,436`-LOC one-time shared library across just 3 suites) with `129/129` baseline public theorems kernel-verified for exact statement parity via [`check-typed-pilot-parity.aln`](../bench/verify/typed_pilot/check-typed-pilot-parity.aln) plus top-level `M` byte-equality against the baseline extractions (see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md) and [`docs/designs/compiler/alien-lean-typed-design.md`](designs/compiler/alien-lean-typed-design.md)).
+- **Two-module shared proof library (`make verify-typed-support`):**
+  [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`228` public
+  axiom-verified theorems, macro-free, leaving
+  [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) 100% untouched) supplies native
+  helpers, embeddings, and 6 reusable lemma families; proof-only
+  [`bench/verify/AlienSimp.lean`](../bench/verify/AlienSimp.lean) provides exact 4 static tactic macros
+  (`alien_simp`, `alien_simp_all`, `alien_omega`, `alien_bounds`) never imported by extracted modules.
+- **Empirical proof-LOC reduction (`make verify-typed-pilot`):** Across 3 production OSS verified suites
+  under [`bench/verify/typed_pilot/`](../bench/verify/typed_pilot/) (`F32MathTypedPilot.lean` `337` vs
+  `1,037` LOC [`3.08x`], `ZstdFseTypedPilot.lean` `590` vs `1,779` LOC [`3.02x`], `AlienDbTypedPilot.lean`
+  `541` vs `1,643` LOC [`3.04x`]), handwritten proof-file LOC drops from `4,459` to `1,468` LOC
+  (**`3.04x`**, `2.12x` by bytes; `1.54x` amortizing the `1,436`-LOC one-time shared library across just 3
+  suites) with `129/129` baseline public theorems kernel-verified for exact statement parity via
+  [`check-typed-pilot-parity.aln`](../bench/verify/typed_pilot/check-typed-pilot-parity.aln) plus top-level
+  `M` byte-equality against the baseline extractions (see
+  [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md) and
+  [`docs/designs/compiler/alien-lean-typed-design.md`](designs/compiler/alien-lean-typed-design.md)).
 
 ### What Gets Extracted
 
@@ -446,7 +471,13 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
      - `make verify` and `alien --verify` reject every `opaque` token unconditionally. `alien-lean --self-test` checks the prelude without Lean (`prelude-zero-opaque`) and compiles live bypass witnesses (`prelude-scanner-live-bypasses`).
      - Rejected escape hatches include `opaque`, `axiom`, `partial`, `unsafe`, `admit`/`sorry`/`sorryAx`, `native_decide`/`decide +native`/`DecideConfig`/`config`/`native`, `bv_decide`/`bv_check`, `lcProof`/`lcCast`/`lcErased`/`lcUnreachable`/`lcAny`/`lcVoid`/`lcInv`/`unsafeCast`, and `ofReduceBool`/`ofReduceNat`/`reduceBool`/`reduceNat`/`trustCompiler`.
      - Also rejects `implemented_by`/`extern`/`csimp`, import-time IO attributes (`init`/`builtin_init`, `attribute [init]`, `«init»`), `prelude`/`Lake`, `dbgTrace*`/`panic*`/`assert!`/`unreachable!`/`debug_assert!`, `include_str`, `Macro`/`Syntax` builders, and `Lean`/`LeanExport`/`LeanIR`/`Leanc`/`LeanChecker` or imports outside `AlienPrelude*`/`Init`/`Std`.
-     - Also rejects glued numeral/ellipsis keywords (`0b1dbg_trace`, `3 ..axiom`), `meta`, `run_tac`/`run_cmd`/`run_elab`/`run_meta`/`by_elab`, `simproc*`/`tactic_extension`/`grind_propagator`, non-prelude `set_option` (`debug.*`, `warningAsError`, `warn.sorry`), focusing-dot tactics (`.native_decide`), `trace`/`trace_state`/`show_term*`/`by?`, `#` commands, syntax extensions (`binder_predicate`), guillemet/qualified escapes, and unplaced comment/char/string delimiters on Lean 4.36.0 token boundaries.
+     - Also rejects glued numeral/ellipsis keywords (`0b1dbg_trace`, `3 ..axiom`), `meta`,
+       `run_tac`/`run_cmd`/`run_elab`/`run_meta`/`by_elab`,
+       `simproc*`/`tactic_extension`/`grind_propagator`, non-prelude `set_option` (`debug.*`,
+       `warningAsError`, `warn.sorry`), focusing-dot tactics (`.native_decide`),
+       `trace`/`trace_state`/`show_term*`/`by?`, `#` commands, syntax extensions (`binder_predicate`),
+       guillemet/qualified escapes, and unplaced comment/char/string delimiters on Lean 4.36.0 token
+       boundaries.
    - When extending extracted code with handwritten Lean, declare `variable [YourExtractionNamespace.AValModel]`, as [`alien_proofs.lean`](../bench/verify/alien_proofs.lean) does. An `#eval` needs a concrete instance, and its result reflects that instance, not the Alien runtime.
    - The differential fuzzer ([`alien-fuzz`](../tools/xa_fuzz.aln) `--lean-oracle`) proves each `oracle_match` for every interpretation, so an oracle claim that depends on a particular unmodelled result fails to prove.
 4. **Forms rejected fail-closed by `alien-lean` / `--verify`**:
@@ -477,7 +508,11 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 - **518 Lean 4.36.0 kernel-checked security and guarantee theorems** (`0 sorry`, `0 sorryAx`).
 - **Static proof-file audit** (before Lean runs; standalone via `run_verify.aln --audit-lean-file FILE`):
-  - **Fail-closed Lean 4.36.0 lexer:** Follows `whitespace`, `tokenFnAux`, `identFnAux`, and `numberFnAux`, marking parser-dependent forms as forbidden: non-whitespace-gapped `--`/`/-` (`<--`, `//-`, `\/-`), `{` in any string, quotes/raw strings glued to symbols (`!'"'`, `[0]' '"'`, `!r"\"`, while `xs[i]'(by omega)` stays legal), identifiers glued to numerals (`1axiom`, `1_000axiom`, `0x1_amacro`, `1.5_0axiom`, `p.1theorem`), invalid numerals, guillemet identifiers, and unclosed literals or comments.
+  - **Fail-closed Lean 4.36.0 lexer:** Follows `whitespace`, `tokenFnAux`, `identFnAux`, and `numberFnAux`,
+    marking parser-dependent forms as forbidden: non-whitespace-gapped `--`/`/-` (`<--`, `//-`, `\/-`), `{`
+    in any string, quotes/raw strings glued to symbols (`!'"'`, `[0]' '"'`, `!r"\"`, while
+    `xs[i]'(by omega)` stays legal), identifiers glued to numerals (`1axiom`, `1_000axiom`, `0x1_amacro`,
+    `1.5_0axiom`, `p.1theorem`), invalid numerals, guillemet identifiers, and unclosed literals or comments.
   - **Inert literals & exact Unicode/numeral rules:** Strings, raw strings, char literals (including raw newlines as in `charLitFnAux`), and name literals (`` `x ``, `` `private ``, `` `end ``) become single inert tokens (never whitespace), while forbidden words inside name literals are still reported. Identifiers use Lean's `isIdFirst`/`isIdRest` ranges, numerals accept `_` separators per `takeDigitsFn`, and whitespace is strictly space, tab, LF, and CR.
   - **Rejected escape hatches & imports:**
     - Rejects `axiom`, `sorry`, `native_decide`, `macro_rules`, `prelude`, `dbgTrace*`/`panic*`/`debug_assert!`, `trace`/`trace_state`/`show_term*`/`by?`, suggestion printers (`recall?`, `simp?`, `simp_all?`, `dsimp?`, `simpa?`, `exact?`, `apply?`, `rw?`, `try?`, `∎`, `grind?`, `termination_by?`), and grind state printers (`show_state`, `show_goals`, `show_true`).
@@ -500,7 +535,16 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
     - [`AesCtExtractedProof.lean`](../bench/verify/crypto/AesCtExtractedProof.lean) proves the bitsliced S-box, `xtime`, ShiftRows, and MixColumns ([`lib/crypto_aes_ct.aln`](../lib/crypto_aes_ct.aln)) against FIPS 197.
     - [`Poly1305ExtractedProof.lean`](../bench/verify/crypto/Poly1305ExtractedProof.lean) proves Poly1305 clamp, multiply-reduce, and freeze limbs ([`lib/crypto.aln`](../lib/crypto.aln)) exact modulo `2^130 - 5`.
   - **Parity scripts, counts & audit scope:**
-    - `make crypto-extract` regenerates extracted modules; [`check-crypto-extraction.aln`](../bench/verify/crypto/check-crypto-extraction.aln), [`check-aes-poly-extraction.aln`](../bench/verify/crypto/check-aes-poly-extraction.aln), [`check-mldsa-extraction.aln`](../bench/verify/crypto/check-mldsa-extraction.aln), [`check-p256-extraction.aln`](../bench/verify/crypto/check-p256-extraction.aln), [`check-chacha-ghash-extraction.aln`](../bench/verify/crypto/check-chacha-ghash-extraction.aln), [`check-tls-quic-extraction.aln`](../bench/verify/crypto/check-tls-quic-extraction.aln), [`check-tls-sansio-extraction.aln`](../bench/verify/crypto/check-tls-sansio-extraction.aln), and [`check-noise-extraction.aln`](../bench/verify/crypto/check-noise-extraction.aln) verify standalone parity and fail on tampered bridges.
+    - `make crypto-extract` regenerates extracted modules;
+      [`check-crypto-extraction.aln`](../bench/verify/crypto/check-crypto-extraction.aln),
+      [`check-aes-poly-extraction.aln`](../bench/verify/crypto/check-aes-poly-extraction.aln),
+      [`check-mldsa-extraction.aln`](../bench/verify/crypto/check-mldsa-extraction.aln),
+      [`check-p256-extraction.aln`](../bench/verify/crypto/check-p256-extraction.aln),
+      [`check-chacha-ghash-extraction.aln`](../bench/verify/crypto/check-chacha-ghash-extraction.aln),
+      [`check-tls-quic-extraction.aln`](../bench/verify/crypto/check-tls-quic-extraction.aln),
+      [`check-tls-sansio-extraction.aln`](../bench/verify/crypto/check-tls-sansio-extraction.aln), and
+      [`check-noise-extraction.aln`](../bench/verify/crypto/check-noise-extraction.aln) verify standalone
+      parity and fail on tampered bridges.
     - The [crypto proof inventory](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) covers `AlienPrelude.lean` + 31 crypto files (**1,339** crypto public / **1,684** total theorems; **1,446** deduplicated public with prelude), plus OpenSSL 3.5.9 / reference-oracle checks, CT-taint checks, and the machine-code leaf audit (see [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md); not third-party audited or FIPS 140-3 validated).
 - **ChaCha20, GHASH, Noise and QUIC/TLS models**:
   - [`ChaChaGhashExtractedProof.lean`](../bench/verify/crypto/ChaChaGhashExtractedProof.lean) proves the extracted ChaCha20 quarter round matches RFC 8439 (bijective on 32-bit words) and proves Karatsuba carry-less multiplication and polynomial reduction equal `GF(2^128)` multiplication modulo `x^128 + x^7 + x^2 + x + 1` in NIST bit order (`check-chacha-ghash-extraction.aln` supports `--check` and `--generate`).
@@ -510,16 +554,33 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
   - [`QuicTlsStateProofs.lean`](../bench/verify/crypto/QuicTlsStateProofs.lean) models authenticated QUIC key updates and 1-RTT sealing limits, TLS suite-bound key derivation and HRR transcript framing, and hybrid share validation/guessing bounds (not a network implementation refinement or IND-CCA2 proof).
 - **`53/53` audited E-graph laws** verified live against [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) via [`opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln).
 - **Core-name shadowing guard** (part of the static audit):
-  - **Reserved Lean core names:** No declaration, `namespace` component, structure/class field (bare or in `(...)`/`{...}`/`[...]`), constructor, `where` helper, or `let rec` may use a Lean 4.36.0 `Init` capitalized root (`False`, `Nat`, `Std`, `Init.Foo`, `Ordering`, `max`, `not`, ...), bare-resolvable lowercase `Init`/`Std` root (`isTrue`, `get`, `throw`, `decEq`, `outParam`, `mixHash`; only `set`, `insert`, and `hash64` are exempt), or `inst<Capital>` instance name. The deprecated `structure ... :=` field list is refused.
+  - **Reserved Lean core names:** No declaration, `namespace` component, structure/class field (bare or in
+    `(...)`/`{...}`/`[...]`), constructor, `where` helper, or `let rec` may use a Lean 4.36.0 `Init`
+    capitalized root (`False`, `Nat`, `Std`, `Init.Foo`, `Ordering`, `max`, `not`, ...), bare-resolvable
+    lowercase `Init`/`Std` root (`isTrue`, `get`, `throw`, `decEq`, `outParam`, `mixHash`; only `set`,
+    `insert`, and `hash64` are exempt), or `inst<Capital>` instance name. The deprecated `structure ... :=`
+    field list is refused.
   - **Qualified core names & `open` isolation:** Core functions (`id`, `toString`, `hash`, ...) and `some`/`none`/`flip`/`trans`/`tryCatch`/`read`/`bool` are forbidden bare; qualified members (`GCReloc.id`, `OptionVal.some`, `CapSet.none`) are allowed only where no later `namespace`, dotted declaration, `mutual` sibling, or file-local `open` resolves them bare (constructor heads in `induction`/`match` are not uses).
-  - **Header, field-list & `extends` parsing:** Type headers, `where` blocks, and `let rec` blocks handle `set_option ... in` / `open ... in` prefixes, focusing dots (`.open ... in`, `.let rec`, `.set_option`), multi-line entry heads (including after `by`), `public` modifiers, untyped binder groups, `structCtor` binders before `::`, renamed `extends` projections, and auto-generated `to<Parent>` projections (every `extends` parent must be an earlier file-local structure applied to plain arguments).
+  - **Header, field-list & `extends` parsing:** Type headers, `where` blocks, and `let rec` blocks handle
+    `set_option ... in` / `open ... in` prefixes, focusing dots (`.open ... in`, `.let rec`, `.set_option`),
+    multi-line entry heads (including after `by`), `public` modifiers, untyped binder groups, `structCtor`
+    binders before `::`, renamed `extends` projections, and auto-generated `to<Parent>` projections (every
+    `extends` parent must be an earlier file-local structure applied to plain arguments).
   - **Fail-closed field-list & `instance` rules:**
     - Field lists forbid depth-0 `by`/`do` blocks, low-precedence closed `Init`/`Std` term parsers (`nat_lit`, `eval_prec`, `eval_prio`, `println!`, `...*`, `<...*`, `←`/`<-`, `]'` of `GetElem`), extra depth-0 `:` outside binder headers, and implicit/instance binder groups (`{Foo : Type}`, `[False : Prop]`, `⦃Foo : Type⦄`).
     - An `instance` target must be an allowlisted capitalized class applied to plain arguments (no depth-0 operators), with a unique basename checked in every namespace it elaborates into.
 - **Live IR gate**:
   - Compiles [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln) through AIR x86-64 at `-O1` and `-O2` (`xa-dump-air-lean-to` / `xa-dump-air-lean-o2-to`), emits `RawEncCheck` obligations, and kernel-checks `AlienLiveIR.live_ir_encoding_valid` (unknown opcodes become `.invalidOp` and fail closed).
   - AIR-H/AIR-L/MIR CFG, SSA, P1, and R1-R4 invariants are machine-checked by [`alien-ir-verify`](../tools/xa_ir_verify.aln) `--file` and the post-RA checker, with differential testing across lowering and instruction selection.
-  - Freestanding Typed Alien-S `wasm32-none` objects and linked `.wasm` modules are audited independently by `alien-ir-verify --verify-wasm-fs` ([`tools/ir_verify/xa_irv_wasm_fs.aln`](../tools/ir_verify/xa_irv_wasm_fs.aln), run by `alien --target wasm32-none --verify-ir` before publication): Lean-extracted [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) framing, an `O(N)` section and instruction decoder, CLI-only policy for imports, indirect calls, table mutation, `start`, shared memory, `memory.grow`, FP/SIMD and relaxed SIMD, balanced `env.__stack_pointer` frames, an `O(V + E)` direct-recursion and shadow-stack certificate, and `O(R + S)` relocation binding ([details](cli-and-tooling.md#freestanding-wasm32-verification)).
+  - Freestanding Typed Alien-S `wasm32-none` objects and linked `.wasm` modules are audited independently by
+    `alien-ir-verify --verify-wasm-fs`
+    ([`tools/ir_verify/xa_irv_wasm_fs.aln`](../tools/ir_verify/xa_irv_wasm_fs.aln), run by
+    `alien --target wasm32-none --verify-ir` before publication): Lean-extracted
+    [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) framing, an `O(N)` section and instruction decoder,
+    CLI-only policy for imports, indirect calls, table mutation, `start`, shared memory, `memory.grow`,
+    FP/SIMD and relaxed SIMD, balanced `env.__stack_pointer` frames, an `O(V + E)` direct-recursion and
+    shadow-stack certificate, and `O(R + S)` relocation binding
+    ([details](cli-and-tooling.md#freestanding-wasm32-verification)).
 - **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L934) optimization certificates emitted by `alien-opt --emit-lean-proof`.
 - **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L272) (its x86-64 arm in [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L2425)** instruction for instruction.
 - **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across opcodes `0..418` (excluding reserved and COFF-only pseudo-opcodes).
@@ -528,12 +589,48 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **394** Lean 4 proof files prove **14,738 public / 20,950 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
-`make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 132 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
+`make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 132
+deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
+`mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
+`--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
+enforcement in `make check-pre-push` and CI; the 5 runtime-profile
+`AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by
+`make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel
+`lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer
+promotion into `.github/workflows/multi-target.yml`).
 
 `make verify` runs the core suites and live compiler gates together with:
-- **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked Wire/DNS/WebSocket/ASN.1/QUIC/TLS 1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/TTF/Snappy/SQLite3/Ogg/MP4/NetPkt Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`, `make verify-ws-checked`, `make verify-asn1-checked`, `make verify-quic-checked`, `make verify-tls13-checked`, `make verify-http2-checked`, `make verify-cbor-checked`, `make verify-proto-checked`, `make verify-msgpack-checked`, `make verify-jwt-checked`, `make verify-http1-checked`, `make verify-uri-checked`, `make verify-pem-checked`, `make verify-x509-checked`, `make verify-cose-checked`, `make verify-multipart-checked`, `make verify-ssh-checked`, `make verify-elf-checked`, `make verify-png-checked`, `make verify-tar-checked`, `make verify-zip-checked`, `make verify-gzip-checked`, `make verify-xaoa-checked`, `make verify-gif-checked`, `make verify-wav-checked`, `make verify-bmp-checked`, `make verify-webp-checked`, `make verify-zstd-checked`, `make verify-lz4-checked`, `make verify-flac-checked`, `make verify-jpeg-checked`, `make verify-bzip2-checked`, `make verify-xz-checked`, `make verify-ttf-checked`, `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`, `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`, `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+- **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
+  Wire/DNS/WebSocket/ASN.1/QUIC/TLS
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/TTF/Snappy/SQLite3/Ogg/MP4/NetPkt
+  Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
+  `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
+  `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
+  `make verify-ws-checked`, `make verify-asn1-checked`, `make verify-quic-checked`,
+  `make verify-tls13-checked`, `make verify-http2-checked`, `make verify-cbor-checked`,
+  `make verify-proto-checked`, `make verify-msgpack-checked`, `make verify-jwt-checked`,
+  `make verify-http1-checked`, `make verify-uri-checked`, `make verify-pem-checked`,
+  `make verify-x509-checked`, `make verify-cose-checked`, `make verify-multipart-checked`,
+  `make verify-ssh-checked`, `make verify-elf-checked`, `make verify-png-checked`,
+  `make verify-tar-checked`, `make verify-zip-checked`, `make verify-gzip-checked`,
+  `make verify-xaoa-checked`, `make verify-gif-checked`, `make verify-wav-checked`,
+  `make verify-bmp-checked`, `make verify-webp-checked`, `make verify-zstd-checked`,
+  `make verify-lz4-checked`, `make verify-flac-checked`, `make verify-jpeg-checked`,
+  `make verify-bzip2-checked`, `make verify-xz-checked`, `make verify-ttf-checked`,
+  `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
+  `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
+  `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-tv-x86`,
+  `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
-- **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU, AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-diffusion`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`, `make verify-vlm`, `make verify-dw-gpu`, `make verify-typed-support`, `make verify-typed-pilot`, `make verify-provenance`
+- **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
+  AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
+  `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`,
+  `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`,
+  `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`,
+  `make verify-ml-mobile`, `make verify-diffusion`, `make verify-os-whole-access`, `make verify-alienvault`,
+  `make verify-otel`, `make verify-train`, `make verify-vlm`, `make verify-dw-gpu`,
+  `make verify-typed-support`, `make verify-typed-pilot`, `make verify-provenance`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedUnified`, `UnifiedRefinementProofs`)
   - **Files:** 2
@@ -545,7 +642,29 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 1
   - **Public Theorems:** 100
   - **Total Theorems:** 120
-  - **Make Target / Notes:** `make verify-os-capstone` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 compositional bridge over `ExtractedUnified` + `UnifiedRefinementProofs` covering `C1..C10` kernel-linked leaves, direct Boot Stage-1 `AOSC`/`AOSSLOT1`/Root-3/egress & `IpcDesc32` proofs, `C4b` AlienNet parity, `C5` structural policy join with live `CAP_SVC_TABLE`/`CAP_NET_GRANTS`/[`kernel.h`](../examples/alien_os/unified_x64/kernel.h) `OBJ_*` parity + `OBJ_KEYSTORE = 14`, `C6a`/`C6b` consent & export admission with post-burn/replay + mutation witnesses, `C7` dial/export SSRF impossibility, `C8..C10` vTPM 2.0 / KeystoreCap / AOSKBLK1 CoW / C-PQ1 hybrid signature soundness, `A64-C8..C11` `AOSFLR1` pure dual-mirror selection model, extracted `a64_pte_*` three-state algebraic disjointness, sequential ASID/generation slot model, floor-advance admission predicate invariants, and `C11..C13` extracted pure decision-model leaves (`--strict-unpriv` MIR-verified on x86-64 and AArch64): `C11` `cap_v21_afs_flow_admit` modeling [`docs/designs/os/alien-fs-hw-storage-design.md`](designs/os/alien-fs-hw-storage-design.md) Section 2.2 store-fence / client-op gating (`kcapstone_afs.inc` `afs_client_admit_locked`) and the [`docs/designs/os/alien-fs-proven-access-design.md`](designs/os/alien-fs-proven-access-design.md) Section 3.1 write-down / sink-confinement / reply taint-fold half (not full Rule A3(a)-(d)), `C12` `cap_aosw1_snap_admit` as an abstract whole-OS provenance decision model complementing [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) (`os-wc-coherent-p` / `os-wc-epoch-step-ok`) and [`capstone_tpm2_leaves.aln`](../examples/alien_os/unified_x64/capstone_tpm2_leaves.aln)/[`capstone_tpm_leaves.aln`](../examples/alien_os/unified_x64/capstone_tpm_leaves.aln) PCR-12 closure invariants, and `C13` `cap_a64_boot_admit` / `cap_a64_quarantine_latch` mirroring `examples/alien_os/unified_a64/{kernel_a64.c,virtio_mmio_a64.c}` Slot A/B, `AOSFLR1`, and permanent Stage-1 DMA fault-quarantine latching, 100/100 `#print axioms`-audited; see [AlienOS Capstone V2 Integration Design](designs/os/alien-os-capstone-design.md))
+  - **Make Target / Notes:** `make verify-os-capstone` (also run by `make verify` and `make check`;
+    Init-only Lean 4.36.0 compositional bridge over `ExtractedUnified` + `UnifiedRefinementProofs` covering
+    `C1..C10` kernel-linked leaves, direct Boot Stage-1 `AOSC`/`AOSSLOT1`/Root-3/egress & `IpcDesc32`
+    proofs, `C4b` AlienNet parity, `C5` structural policy join with live
+    `CAP_SVC_TABLE`/`CAP_NET_GRANTS`/[`kernel.h`](../examples/alien_os/unified_x64/kernel.h) `OBJ_*`
+    parity + `OBJ_KEYSTORE = 14`, `C6a`/`C6b` consent & export admission with post-burn/replay + mutation
+    witnesses, `C7` dial/export SSRF impossibility, `C8..C10` vTPM 2.0 / KeystoreCap / AOSKBLK1 CoW / C-PQ1
+    hybrid signature soundness, `A64-C8..C11` `AOSFLR1` pure dual-mirror selection model, extracted
+    `a64_pte_*` three-state algebraic disjointness, sequential ASID/generation slot model, floor-advance
+    admission predicate invariants, and `C11..C13` extracted pure decision-model leaves (`--strict-unpriv`
+    MIR-verified on x86-64 and AArch64): `C11` `cap_v21_afs_flow_admit` modeling
+    [`docs/designs/os/alien-fs-hw-storage-design.md`](designs/os/alien-fs-hw-storage-design.md) Section 2.2
+    store-fence / client-op gating (`kcapstone_afs.inc` `afs_client_admit_locked`) and the
+    [`docs/designs/os/alien-fs-proven-access-design.md`](designs/os/alien-fs-proven-access-design.md)
+    Section 3.1 write-down / sink-confinement / reply taint-fold half (not full Rule A3(a)-(d)), `C12`
+    `cap_aosw1_snap_admit` as an abstract whole-OS provenance decision model complementing
+    [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) (`os-wc-coherent-p` / `os-wc-epoch-step-ok`)
+    and
+    [`capstone_tpm2_leaves.aln`](../examples/alien_os/unified_x64/capstone_tpm2_leaves.aln)/[`capstone_tpm_leaves.aln`](../examples/alien_os/unified_x64/capstone_tpm_leaves.aln)
+    PCR-12 closure invariants, and `C13` `cap_a64_boot_admit` / `cap_a64_quarantine_latch` mirroring
+    `examples/alien_os/unified_a64/{kernel_a64.c,virtio_mmio_a64.c}` Slot A/B, `AOSFLR1`, and permanent
+    Stage-1 DMA fault-quarantine latching, 100/100 `#print axioms`-audited; see
+    [AlienOS Capstone V2 Integration Design](designs/os/alien-os-capstone-design.md))
 
 - **Shared Extracted Prelude:**
   - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)
@@ -570,7 +689,19 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 5
   - **Public Theorems:** 66
   - **Total Theorems:** 71
-  - **Make Target / Notes:** `make verify` (Workload 5: 0+17+8, prelude deduplicated in `AlienPrelude.lean`), `make verify-contracts` (13, via `verify-domains`), and `make verify-xaoa-checked` (28 public / 33 total Init-only Lean 4.36.0 theorems mechanically extracted from [`tools/xao_linker/xa_xao_checked.aln`](../tools/xao_linker/xa_xao_checked.aln) via [`check-xaoa-extraction.aln`](../bench/verify/check-xaoa-extraction.aln), proving 124-byte / 28-section `XAOA` header bounds (flag bits 0..9, reserved 10..31), zeroed relocation slots 11/12, non-overlapping `fspan`/`dspan` partitions (incl. the explicit `is_addr_insignificant` dedup marker), Section-27 `xis_use` framing, and strictly half-open `XREL2` records; `0 sorry`, 100% `#print axioms`-audited, 10/10 planted mutants killed). Scope: the proofs cover the 30 extracted per-record predicates only; the Alien adapter glue (record loop, overlap / ADRP-template / all-records-owned checks), the linker's symbolic winner selection, Section-27 provider matching, and encoder/decoder round trips are not extracted and are witnessed by T3 (`tests/multi_target/stdlib_xao10_xis_test.aln`) production tests and mutants instead
+  - **Make Target / Notes:** `make verify` (Workload 5: 0+17+8, prelude deduplicated in
+    `AlienPrelude.lean`), `make verify-contracts` (13, via `verify-domains`), and `make verify-xaoa-checked`
+    (28 public / 33 total Init-only Lean 4.36.0 theorems mechanically extracted from
+    [`tools/xao_linker/xa_xao_checked.aln`](../tools/xao_linker/xa_xao_checked.aln) via
+    [`check-xaoa-extraction.aln`](../bench/verify/check-xaoa-extraction.aln), proving 124-byte / 28-section
+    `XAOA` header bounds (flag bits 0..9, reserved 10..31), zeroed relocation slots 11/12, non-overlapping
+    `fspan`/`dspan` partitions (incl. the explicit `is_addr_insignificant` dedup marker), Section-27
+    `xis_use` framing, and strictly half-open `XREL2` records; `0 sorry`, 100% `#print axioms`-audited,
+    10/10 planted mutants killed). Scope: the proofs cover the 30 extracted per-record predicates only;
+    the Alien adapter glue (record loop, overlap / ADRP-template / all-records-owned checks), the linker's
+    symbolic winner selection, Section-27 provider matching, and encoder/decoder round trips are not
+    extracted and are witnessed by T3 (`tests/multi_target/stdlib_xao10_xis_test.aln`) production tests and
+    mutants instead
 - **ACR Green-Actor Runtime:**
   - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (19 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `LifecycleWave2Safety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
   - **Files:** 19
@@ -612,13 +743,55 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 3
   - **Public Theorems:** 85
   - **Total Theorems:** 295
-  - **Make Target / Notes:** `make verify-db-mobile` (via `verify-domains`; `DbMobileExtractedProof.lean` (`-- @alien-proof: extracted`, 35 public / 82 total Init-only theorems directly over `alien-lean`-extracted `DbMobileExtracted.lean` from 7 shipped `lib/db_mobile/*.aln` modules, frozen by [`DbMobileExtractedContract.txt`](../bench/verify/db_mobile/DbMobileExtractedContract.txt) in a clean Lean scope with zero-lean 0-drift gate [`check-db-mobile-extraction.aln`](../bench/verify/db_mobile/check-db-mobile-extraction.aln); regenerate via `./bench/verify/run_verify.aln --db-mobile-extract`) + `DbMobileProofs.lean` (`-- @alien-proof: pinned-model`, 50 public / 213 total Init-only executable model proofs pinned by [`DbMobileProofs.pins`](../bench/verify/db_mobile/DbMobileProofs.pins) and live P1-P6 differential vector harness [`check-db-mobile-vectors.aln`](../bench/verify/db_mobile/check-db-mobile-vectors.aln) covering obligations P1-P6, R2 `ext-bytes` bounds/owner/epoch/unmap-unlink lifecycle safety, `ADMH v1` HNSW `mmap` + byte-derived CSR bounds, SIMD `ext-bytes-f32-certify-slab` bit-trick & cosine-band exactness, margin retention & deterministic `(dist ASC, pk ASC)` total tie order + `udiv` overflow-free beam section bounds, `ADMS v2` 64 KiB block-CRC lazy reopen + single-session `VerifiedView` cache soundness & read domination + lazy bisect termination/bounds, `ADME v1` online DEK rotation alternate-slot crash safety & rollback-floor protection, declarative migration monotonicity/idempotency, relational hash equi-join NULL exclusion & key soundness, and full `ADMF` live-header parity; 85 `#print axioms`-audited)
+  - **Make Target / Notes:** `make verify-db-mobile` (via `verify-domains`; `DbMobileExtractedProof.lean`
+    (`-- @alien-proof: extracted`, 35 public / 82 total Init-only theorems directly over
+    `alien-lean`-extracted `DbMobileExtracted.lean` from 7 shipped `lib/db_mobile/*.aln` modules, frozen by
+    [`DbMobileExtractedContract.txt`](../bench/verify/db_mobile/DbMobileExtractedContract.txt) in a clean
+    Lean scope with zero-lean 0-drift gate
+    [`check-db-mobile-extraction.aln`](../bench/verify/db_mobile/check-db-mobile-extraction.aln);
+    regenerate via `./bench/verify/run_verify.aln --db-mobile-extract`) + `DbMobileProofs.lean`
+    (`-- @alien-proof: pinned-model`, 50 public / 213 total Init-only executable model proofs pinned by
+    [`DbMobileProofs.pins`](../bench/verify/db_mobile/DbMobileProofs.pins) and live P1-P6 differential
+    vector harness [`check-db-mobile-vectors.aln`](../bench/verify/db_mobile/check-db-mobile-vectors.aln)
+    covering obligations P1-P6, R2 `ext-bytes` bounds/owner/epoch/unmap-unlink lifecycle safety, `ADMH v1`
+    HNSW `mmap` + byte-derived CSR bounds, SIMD `ext-bytes-f32-certify-slab` bit-trick & cosine-band
+    exactness, margin retention & deterministic `(dist ASC, pk ASC)` total tie order + `udiv` overflow-free
+    beam section bounds, `ADMS v2` 64 KiB block-CRC lazy reopen + single-session `VerifiedView` cache
+    soundness & read domination + lazy bisect termination/bounds, `ADME v1` online DEK rotation
+    alternate-slot crash safety & rollback-floor protection, declarative migration monotonicity/idempotency,
+    relational hash equi-join NULL exclusion & key soundness, and full `ADMF` live-header parity;
+    85 `#print axioms`-audited)
 - **Mobile Media Geometry & Predictor:**
   - **Directory / Files:** [`bench/verify/media/`](../bench/verify/media/) ([`MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean), [`MediaProofs.lean`](../bench/verify/media/MediaProofs.lean))
   - **Files:** 2
   - **Public Theorems:** 128
   - **Total Theorems:** 242
-  - **Make Target / Notes:** `make verify-media` (via `verify-domains`; P1 scanline bytes, P2 Adam7 partition & scatter bounds, P3 branchless Paeth equivalence, P4 packed/planar frame dimension guards, P5 bilinear & exact-overlap area taps/weights/accumulators, P6 plane byte-span bounds & interval disjointness, P7 Q14 ITU-R BT.601/BT.709 YUV to RGB accuracy within 1, P8 3D tetrahedral LUT positions/weights/identity/affine/premultiply, P9-P11 VP8 macroblock grid, token partition stepping, and ANMF canvas rect bounds, P12-P14 JPEG MCU/payload bounds, scan/AC step bounds, and encoder DQT scaling & strict Kraft DHT postcondition, P15-P16 EXIF TIFF IFD0 bounds, D4 orientation bijection over all positive dimensions, and VP8 lossy encoder qindex/bool-step/RIFF cap bounds, P17-P19 animated WebP encoder dims/rect/budget/RIFF bounds, unified metadata ICC/EXIF/XMP bounds, and streaming tiled ROI/strip/working-memory caps, P20-P21 scaled JPEG thumbnail & tiled SOF2/VP8/VP8L admission, P22-P23 GIF87a/89a LZW/interlace/canvas-tile bounds and BMP DIB/INT32_MIN-safe height/RLE/bitfield-mask disjointness & contiguity/channel-scaling bounds, and P24-P25 WebP RIFF/VP8X chunk-stepping/canvas/ANMF bounds and VP8L dimensions/subsampling/palette/tile/color-cache/Huffman bounds directly over `alien-lean`-extracted [`lib/png_geom.aln`](../lib/png_geom.aln), [`lib/media_geom.aln`](../lib/media_geom.aln), [`lib/jpeg_enc_geom.aln`](../lib/jpeg_enc_geom.aln), [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln), [`lib/webp_vp8_enc_geom.aln`](../lib/webp_vp8_enc_geom.aln), [`lib/webp_anim_enc_geom.aln`](../lib/webp_anim_enc_geom.aln), [`lib/media_meta_geom.aln`](../lib/media_meta_geom.aln), [`lib/media_tile_geom.aln`](../lib/media_tile_geom.aln), [`lib/jpeg_thumb_geom.aln`](../lib/jpeg_thumb_geom.aln), [`lib/gif_geom.aln`](../lib/gif_geom.aln), [`lib/bmp_geom.aln`](../lib/bmp_geom.aln), [`lib/webp_riff_geom.aln`](../lib/webp_riff_geom.aln), and [`lib/webp_lossless_geom.aln`](../lib/webp_lossless_geom.aln), imports `AlienPrelude.lean` + frozen `MediaContract.txt` + [`check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln) structural caller drift & 14-root decode-only isolation gate; regenerate with `./bench/verify/run_verify.aln --media-extract`)
+  - **Make Target / Notes:** `make verify-media` (via `verify-domains`; P1 scanline bytes, P2 Adam7
+    partition & scatter bounds, P3 branchless Paeth equivalence, P4 packed/planar frame dimension guards, P5
+    bilinear & exact-overlap area taps/weights/accumulators, P6 plane byte-span bounds & interval
+    disjointness, P7 Q14 ITU-R BT.601/BT.709 YUV to RGB accuracy within 1, P8 3D tetrahedral LUT
+    positions/weights/identity/affine/premultiply, P9-P11 VP8 macroblock grid, token partition stepping, and
+    ANMF canvas rect bounds, P12-P14 JPEG MCU/payload bounds, scan/AC step bounds, and encoder DQT scaling &
+    strict Kraft DHT postcondition, P15-P16 EXIF TIFF IFD0 bounds, D4 orientation bijection over all
+    positive dimensions, and VP8 lossy encoder qindex/bool-step/RIFF cap bounds, P17-P19 animated WebP
+    encoder dims/rect/budget/RIFF bounds, unified metadata ICC/EXIF/XMP bounds, and streaming tiled
+    ROI/strip/working-memory caps, P20-P21 scaled JPEG thumbnail & tiled SOF2/VP8/VP8L admission, P22-P23
+    GIF87a/89a LZW/interlace/canvas-tile bounds and BMP DIB/INT32_MIN-safe height/RLE/bitfield-mask
+    disjointness & contiguity/channel-scaling bounds, and P24-P25 WebP RIFF/VP8X chunk-stepping/canvas/ANMF
+    bounds and VP8L dimensions/subsampling/palette/tile/color-cache/Huffman bounds directly over
+    `alien-lean`-extracted [`lib/png_geom.aln`](../lib/png_geom.aln),
+    [`lib/media_geom.aln`](../lib/media_geom.aln), [`lib/jpeg_enc_geom.aln`](../lib/jpeg_enc_geom.aln),
+    [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln),
+    [`lib/webp_vp8_enc_geom.aln`](../lib/webp_vp8_enc_geom.aln),
+    [`lib/webp_anim_enc_geom.aln`](../lib/webp_anim_enc_geom.aln),
+    [`lib/media_meta_geom.aln`](../lib/media_meta_geom.aln),
+    [`lib/media_tile_geom.aln`](../lib/media_tile_geom.aln),
+    [`lib/jpeg_thumb_geom.aln`](../lib/jpeg_thumb_geom.aln), [`lib/gif_geom.aln`](../lib/gif_geom.aln),
+    [`lib/bmp_geom.aln`](../lib/bmp_geom.aln), [`lib/webp_riff_geom.aln`](../lib/webp_riff_geom.aln), and
+    [`lib/webp_lossless_geom.aln`](../lib/webp_lossless_geom.aln), imports `AlienPrelude.lean` + frozen
+    `MediaContract.txt` + [`check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln)
+    structural caller drift & 14-root decode-only isolation gate; regenerate with
+    `./bench/verify/run_verify.aln --media-extract`)
 - **AlienDW Optimizer & GPU Layout:**
   - **Directory / Files:** [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean)
   - **Files:** 1
@@ -636,19 +809,41 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 14
   - **Public Theorems:** 273
   - **Total Theorems:** 445
-  - **Make Target / Notes:** `make verify-os-typed-extract` (runs all 7 suites + negative fail-closed self-tests) and domain targets `make verify-os`, `make verify-alienfs`, `make verify-alienboot`, and `make verify-aliennet` (all 7 suites run inside `make verify`; 0-drift `alien-lean --typed` extraction from live runtime `lib/os/{sys,vfs,access,ref_ipc,hal_flash_ej,fs_wire,keystore,boot_commit,vault_sm,net_quic_reasm,net_h2,net_wl_abi,net_wpan,net_wl_failover}.aln` plus Layer-0 spec-mirror fixture `bench/verify/os/os_spec_extract.aln`, with 150 auto `*_aval_bridge` + 22 auto `*_spec` generated theorems and 101 handwritten refinement theorems `RK1..RK13`, `OSP1..OSP15`, `IC1..IC15`, `FJE1..FJE15`, `FSW1..FSW14`, `BK1..BK15`, `NHT1..NHT14` bridging to `AlienOSModel`, `OsFsFlashJournalSafety`, and `OsNet{Hardening,WlSm,WlV4Sm}Safety`; Init-only Lean 4.36.0, `0 sorry`, 100% `#print axioms` audited)
+  - **Make Target / Notes:** `make verify-os-typed-extract` (runs all 7 suites + negative fail-closed
+    self-tests) and domain targets `make verify-os`, `make verify-alienfs`, `make verify-alienboot`, and
+    `make verify-aliennet` (all 7 suites run inside `make verify`; 0-drift `alien-lean --typed` extraction
+    from live runtime
+    `lib/os/{sys,vfs,access,ref_ipc,hal_flash_ej,fs_wire,keystore,boot_commit,vault_sm,net_quic_reasm,net_h2,net_wl_abi,net_wpan,net_wl_failover}.aln`
+    plus Layer-0 spec-mirror fixture `bench/verify/os/os_spec_extract.aln`, with 150 auto `*_aval_bridge` +
+    22 auto `*_spec` generated theorems and 101 handwritten refinement theorems `RK1..RK13`, `OSP1..OSP15`,
+    `IC1..IC15`, `FJE1..FJE15`, `FSW1..FSW14`, `BK1..BK15`, `NHT1..NHT14` bridging to `AlienOSModel`,
+    `OsFsFlashJournalSafety`, and `OsNet{Hardening,WlSm,WlV4Sm}Safety`; Init-only Lean 4.36.0, `0 sorry`,
+    100% `#print axioms` audited)
 - **AlienOS Proven Access (AlienFS & Flash Journal `AOSEJ2`):**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsAccessExtracted`, `OsAccessSafety`, `OsAccessObligations`, `AlienOsAccessCert`, `OsFsFlashJournalSafety`)
   - **Files:** 5
   - **Public Theorems:** 185
   - **Total Theorems:** 195
-  - **Make Target / Notes:** `make verify-alienfs` and `make test-alienfs-hw-storage-release` (also run by `make verify`; includes [`OsFsFlashJournalSafety.lean`](../bench/verify/os/OsFsFlashJournalSafety.lean) `EJ1..EJ8` abstract `AOSEJ2` v2.6 restart-closure, 4-segment floor, recovery-gated `E1`/`E2`, torn-pressure, two-phase `AOSW1` promotion/genesis disjointness, and physical wipe non-forgery; see [AlienFS & Proven Access](designs/os/alien-fs-proven-access-design.md) and [AlienFS Hardware Storage](designs/os/alien-fs-hw-storage-design.md))
+  - **Make Target / Notes:** `make verify-alienfs` and `make test-alienfs-hw-storage-release` (also run by
+    `make verify`; includes [`OsFsFlashJournalSafety.lean`](../bench/verify/os/OsFsFlashJournalSafety.lean)
+    `EJ1..EJ8` abstract `AOSEJ2` v2.6 restart-closure, 4-segment floor, recovery-gated `E1`/`E2`,
+    torn-pressure, two-phase `AOSW1` promotion/genesis disjointness, and physical wipe non-forgery;
+    see [AlienFS & Proven Access](designs/os/alien-fs-proven-access-design.md) and
+    [AlienFS Hardware Storage](designs/os/alien-fs-hw-storage-design.md))
 - **AlienOS Boot, Packages & Keystore:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`, `OsBootSmExtracted`, `OsBootCtlSafety`, `OsBootCommitSafety`, `OsKeystoreSafety`, `OsInitSafety`, `OsBootM5SmExtracted`, `OsBootM5Safety`)
   - **Files:** 11
   - **Public Theorems:** 616
   - **Total Theorems:** 632
-  - **Make Target / Notes:** `make verify-alienboot` (also run by `make verify`; `B0..B22`, 161 Appendix D witnesses and 10 supplementary witnesses, Appendix C pin certificate, stateful v1 [`lib/os/boot_sm.aln`](../lib/os/boot_sm.aln) extraction with 68 public theorems across `OsBootCtlSafety` (19), `OsBootCommitSafety` (17), `OsKeystoreSafety` (17), and `OsInitSafety` (15), plus post-v1 [`lib/os/boot_m5_sm.aln`](../lib/os/boot_m5_sm.aln) extraction with 47 public universal/multi-step inductive & boxed-agreement theorems in `OsBootM5Safety` covering `AOSHF-AGG1`, Display Lock Fence, `T-RESERVE`/`AOSPR1`/2-phase uninstall, and `AOSPV2` rollover; see [AlienOS Boot, Packages & Keystore](designs/os/alien-os-boot-pkg-keystore-design.md) and [Post-v1 Amendments](designs/os/alien-os-boot-pkg-postv1-design.md))
+  - **Make Target / Notes:** `make verify-alienboot` (also run by `make verify`; `B0..B22`, 161 Appendix D
+    witnesses and 10 supplementary witnesses, Appendix C pin certificate, stateful v1
+    [`lib/os/boot_sm.aln`](../lib/os/boot_sm.aln) extraction with 68 public theorems across
+    `OsBootCtlSafety` (19), `OsBootCommitSafety` (17), `OsKeystoreSafety` (17), and `OsInitSafety` (15),
+    plus post-v1 [`lib/os/boot_m5_sm.aln`](../lib/os/boot_m5_sm.aln) extraction with 47 public
+    universal/multi-step inductive & boxed-agreement theorems in `OsBootM5Safety` covering `AOSHF-AGG1`,
+    Display Lock Fence, `T-RESERVE`/`AOSPR1`/2-phase uninstall, and `AOSPV2` rollover; see
+    [AlienOS Boot, Packages & Keystore](designs/os/alien-os-boot-pkg-keystore-design.md) and
+    [Post-v1 Amendments](designs/os/alien-os-boot-pkg-postv1-design.md))
 - **AlienOS HW-HAL Proven Device Access:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsDevAccessExtracted`, `OsDevAccessSafety`, `OsDevAccessObligations`, `AlienOsDevCert`)
   - **Files:** 4
@@ -660,14 +855,50 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 17
   - **Public Theorems:** 573
   - **Total Theorems:** 750
-  - **Make Target / Notes:** `make verify-os-ui` (also run by `make verify`; `U0..U16`, 34 Appendix D witnesses, the `AOSD1` certificate, 55 wrapper state-machine & multi-step inductive trace theorems across P3/P7/P6/Lock-Fence, 53 Section 3.3/4.2/7.7 protocol theorems covering UI transfer/custody scrubbing, seqlock slot-reuse, `(HAL + 7-lock)` DAG acyclicity, and `P8` `receipt-burn` single-use safety, 48 Section 8 media & indicator theorems proving indicator-before-capture, revocation-before-next-frame, and single-shot trusted shutter burn, 44 Section 5 compositor geometry theorems proving universal strip immunity, clip bounds, and hit-test/paint-order agreement, 55 pure session state-machine theorems covering boot nonce format and non-constant validation (randomness is a host-side requirement), sticky `framed_ro`, monotonic host clock, 2-step handoff, Root 6 overlay delay, and SAK teardown, 93 pure V2 shell state-machine theorems (`OsUiV2SmSafety`, `V2-T1..V2-T6`, 27 parallel witness mutations) composing WM 2.0 snap/fence/ingress, capability clipboard mode-0 noninterference & Root 10 provenance merge, Store `AOSA1`/`AOSPKG2` Boot Roots 13/14/15 refinement, and live camera/mic V1 Root 15 sensor-power & bounded drain lifecycle, and 11 composed end-to-end `DesktopWorld` security theorems chaining Boot -> Unlock -> Focus -> Consent -> Media Indicator -> Strip Non-Interference -> SAK Teardown; see [AlienOS Desktop User Guide](os-desktop.md), [AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md), and [AlienOS Desktop Shell V2 Design](designs/os/alien-os-desktop-v2-design.md))
+  - **Make Target / Notes:** `make verify-os-ui` (also run by `make verify`; `U0..U16`, 34 Appendix D
+    witnesses, the `AOSD1` certificate, 55 wrapper state-machine & multi-step inductive trace theorems
+    across P3/P7/P6/Lock-Fence, 53 Section 3.3/4.2/7.7 protocol theorems covering UI transfer/custody
+    scrubbing, seqlock slot-reuse, `(HAL + 7-lock)` DAG acyclicity, and `P8` `receipt-burn` single-use
+    safety, 48 Section 8 media & indicator theorems proving indicator-before-capture,
+    revocation-before-next-frame, and single-shot trusted shutter burn, 44 Section 5 compositor geometry
+    theorems proving universal strip immunity, clip bounds, and hit-test/paint-order agreement, 55 pure
+    session state-machine theorems covering boot nonce format and non-constant validation (randomness is a
+    host-side requirement), sticky `framed_ro`, monotonic host clock, 2-step handoff, Root 6 overlay delay,
+    and SAK teardown, 93 pure V2 shell state-machine theorems (`OsUiV2SmSafety`, `V2-T1..V2-T6`, 27 parallel
+    witness mutations) composing WM 2.0 snap/fence/ingress, capability clipboard mode-0 noninterference &
+    Root 10 provenance merge, Store `AOSA1`/`AOSPKG2` Boot Roots 13/14/15 refinement, and live camera/mic V1
+    Root 15 sensor-power & bounded drain lifecycle, and 11 composed end-to-end `DesktopWorld` security
+    theorems chaining Boot -> Unlock -> Focus -> Consent -> Media Indicator -> Strip Non-Interference -> SAK
+    Teardown; see [AlienOS Desktop User Guide](os-desktop.md),
+    [AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md), and
+    [AlienOS Desktop Shell V2 Design](designs/os/alien-os-desktop-v2-design.md))
 - **AlienNet & Wireless Decision Kernels:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsNetAccessExtracted`, `OsNetAccessSafety`, `OsNetAccessObligations`, `AlienOsNetCert`, `OsNetAccessBridge`, `OsNetTcpExtracted`, `OsNetTcpSafety`, `OsNetIpv6Extracted`, `OsNetIpv6Safety`, `OsNetTcpSrvExtracted`, `OsNetTcpSrvSafety`, `OsNetTlsNativeExtracted`, `OsNetTlsNativeSafety`, `OsNetQuicExtracted`, `OsNetQuicSafety`, `OsNetH3Extracted`, `OsNetH3Safety`, `OsNetBrowserTabExtracted`, `OsNetBrowserTabSafety`, `OsNetHardeningSafety`, `OsNetWlExtracted`, `OsNetWlSafety`, `OsNetWlObligations`, `OsNetWlSmSafety`, `AlienOsWlCert`, `OsNetWlV4Extracted`, `OsNetWlV4Safety`, `OsNetWlV4SmSafety`, `OsNetWlV4CompExtracted`, `OsNetWlV4CompSafety`, `extract/ExtractedOsNetFreestanding`, `OsNetFreestandingBridge`)
   - **Files:** 32
   - **Public Theorems:** 815
   - **Total Theorems:** 986
   - **Make Target / Notes:** `make verify-aliennet` (also run by `make verify`; see [AlienOS Networking & Proven Egress Specification](designs/os/alien-os-networking-design.md), [AlienOS Wireless Networking Specification](designs/os/alien-os-wireless-design.md), and [AlienOS Wireless Networking v4 Specification](designs/os/alien-os-wireless-v4-design.md)):
-    - Covers `N1..N19` including `N17_prov_rule_matches_os_access` in `OsNetAccessBridge` (106 `N19` clause lemmas tied to `n19_clauses.txt`, per-root `N16` lemmas to `n16_domains.txt`), `NW1..NW19`, the `AOSN1` certificate, native TCP safety `NT1..NT8` (`OsNetTcpExtracted` + `OsNetTcpSafety`), dual-stack IPv6/NDP safety `V6_1..V6_6` (`OsNetIpv6Extracted` + `OsNetIpv6Safety`), native TCP server safety `NS1..NS8` (`OsNetTcpSrvExtracted` + `OsNetTcpSrvSafety`), native TLS 1.3 safety `TL1..TL8` (`OsNetTlsNativeExtracted` + `OsNetTlsNativeSafety`), QUIC v1 / HTTP/3 safety (`OsNetQuic*`, `OsNetH3*`), post-v3 hardening & pure codec proofs `NH1..NH18` (`OsNetHardeningSafety`: bounded `os.net_quic_reasm` sorted OOO interval-geometry reassembly & PTO clamp, RFC 7541 Appendix B Huffman Section 5.2 padding/max-out + RFC 9113 header/whole-entry FIFO dynamic-table guards, and TCP server 60 s / 120 s idle expiry, backward-clock invalidation & two-stage capacity-triggered SYN-cookie rotation), freestanding Typed Alien-S scalar leaf equivalence `F1..F6` (`extract/ExtractedOsNetFreestanding` + `OsNetFreestandingBridge`), the 23-root Wireless v3 decision kernel `WL1..WL12` + 46 root witnesses + `AOSWL1` certificate (`OsNetWlExtracted`, `OsNetWlSafety`, `OsNetWlObligations`, `AlienOsWlCert`), 20 v3 wireless broker state-machine safety theorems `WSM1..WSM20` (`OsNetWlSmSafety`), the additive 13-root Wireless v4 decision kernel `WL4_S1..WL4_S13` + 4 v3 refinement proofs (`WL4_REF_R11/R12/R13/R15`) + 26 executable witnesses + 10 v4 state-machine theorems `WSM4_1..WSM4_10` (`OsNetWlV4Extracted`, `OsNetWlV4Safety`, `OsNetWlV4SmSafety`), and 47 public / 55 total Wireless v4 OS-composition proofs (`OsNetWlV4CompExtracted`, `OsNetWlV4CompSafety`) covering all 6 `AOSW3` roots (`os.whole_wl_v4_access`), `os.vault_ble_bridge` monotonic `WlVaultGateLock` & `VLT-KIND-OS-BLE-BOND=12`, and `os.boot_wl_v4_policy` joint `AOSWL1` v2 + `AOSN1POL` v7 validation.
+    - Covers `N1..N19` including `N17_prov_rule_matches_os_access` in `OsNetAccessBridge` (106 `N19` clause
+      lemmas tied to `n19_clauses.txt`, per-root `N16` lemmas to `n16_domains.txt`), `NW1..NW19`, the
+      `AOSN1` certificate, native TCP safety `NT1..NT8` (`OsNetTcpExtracted` + `OsNetTcpSafety`), dual-stack
+      IPv6/NDP safety `V6_1..V6_6` (`OsNetIpv6Extracted` + `OsNetIpv6Safety`), native TCP server safety
+      `NS1..NS8` (`OsNetTcpSrvExtracted` + `OsNetTcpSrvSafety`), native TLS 1.3 safety `TL1..TL8`
+      (`OsNetTlsNativeExtracted` + `OsNetTlsNativeSafety`), QUIC v1 / HTTP/3 safety (`OsNetQuic*`,
+      `OsNetH3*`), post-v3 hardening & pure codec proofs `NH1..NH18` (`OsNetHardeningSafety`: bounded
+      `os.net_quic_reasm` sorted OOO interval-geometry reassembly & PTO clamp, RFC 7541 Appendix B Huffman
+      Section 5.2 padding/max-out + RFC 9113 header/whole-entry FIFO dynamic-table guards, and TCP server 60
+      s / 120 s idle expiry, backward-clock invalidation & two-stage capacity-triggered SYN-cookie
+      rotation), freestanding Typed Alien-S scalar leaf equivalence `F1..F6`
+      (`extract/ExtractedOsNetFreestanding` + `OsNetFreestandingBridge`), the 23-root Wireless v3 decision
+      kernel `WL1..WL12` + 46 root witnesses + `AOSWL1` certificate (`OsNetWlExtracted`, `OsNetWlSafety`,
+      `OsNetWlObligations`, `AlienOsWlCert`), 20 v3 wireless broker state-machine safety theorems
+      `WSM1..WSM20` (`OsNetWlSmSafety`), the additive 13-root Wireless v4 decision kernel
+      `WL4_S1..WL4_S13` + 4 v3 refinement proofs (`WL4_REF_R11/R12/R13/R15`) + 26 executable witnesses + 10
+      v4 state-machine theorems `WSM4_1..WSM4_10` (`OsNetWlV4Extracted`, `OsNetWlV4Safety`,
+      `OsNetWlV4SmSafety`), and 47 public / 55 total Wireless v4 OS-composition proofs
+      (`OsNetWlV4CompExtracted`, `OsNetWlV4CompSafety`) covering all 6 `AOSW3` roots
+      (`os.whole_wl_v4_access`), `os.vault_ble_bridge` monotonic `WlVaultGateLock` &
+      `VLT-KIND-OS-BLE-BOND=12`, and `os.boot_wl_v4_policy` joint `AOSWL1` v2 + `AOSN1POL` v7 validation.
     - Includes 8 AlienNet killed mutation fixtures and 4 redundant-guard fixtures (each with a Lean equivalence lemma), plus 14 Wireless killed mutation fixtures verified natively and by Lean `decide` witnesses.
 - **AlienOS Whole-OS Composed Proven Access (V1 `AOSW1`):**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsWholeSystemExtracted`, `OsWholeSystemSafety`, `OsWholeSystemObligations`, `AlienOsWholeSystemCert`)
@@ -692,7 +923,13 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 2
   - **Public Theorems:** 50
   - **Total Theorems:** 62
-  - **Make Target / Notes:** `make verify-os-whole-access` and `make test-os-capstone-aosw4` check 0-drift extraction of Roots `45..56` from [`lib/os/whole_v4_access.aln`](../lib/os/whole_v4_access.aln), 28 `W5-V4` `rfl` peer bridges across 11 frozen peer extracts, 40-bit pairwise bit disjointness & 7-role mutual exclusion `W13a`, Display Lock Fence & Media Capture non-leakage `W13`, native TCP/TLS/QUIC/H3 & Wireless v4 IFC `W14`, Wave M5 super-root / PQ quorum / physical flash `SiliconQualAuth` command admission `W15`, and low-28 preservation / eligibility / sticky `framed_ro` / constructive witnesses `W16`. See [Whole-OS Composed Proven Access V4](designs/os/alien-os-whole-access-v4-design.md).
+  - **Make Target / Notes:** `make verify-os-whole-access` and `make test-os-capstone-aosw4` check 0-drift
+    extraction of Roots `45..56` from [`lib/os/whole_v4_access.aln`](../lib/os/whole_v4_access.aln), 28
+    `W5-V4` `rfl` peer bridges across 11 frozen peer extracts, 40-bit pairwise bit disjointness & 7-role
+    mutual exclusion `W13a`, Display Lock Fence & Media Capture non-leakage `W13`, native TCP/TLS/QUIC/H3 &
+    Wireless v4 IFC `W14`, Wave M5 super-root / PQ quorum / physical flash `SiliconQualAuth` command
+    admission `W15`, and low-28 preservation / eligibility / sticky `framed_ro` / constructive witnesses
+    `W16`. See [Whole-OS Composed Proven Access V4](designs/os/alien-os-whole-access-v4-design.md).
 - **AlienOS Extracted Code & SMP:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedS1`, `S1RefinementProofs`, `ConcurrentSmpProofs`)
   - **Files:** 3
@@ -713,9 +950,35 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-audio-rt` (also run by `make verify`; see [Audio DSP Design](designs/audio/alien-audio-dsp-design.md#64-lean-4-theorems), [Extended Architecture Design](designs/audio/alien-audio-dsp-phase2-design.md), and [Neural, Opus & Plugin Architecture Design](designs/audio/alien-audio-dsp-phase3-design.md)):
     - [`AdspCertificates.lean`](../bench/verify/audio_rt/AdspCertificates.lean) (**151** Init-only theorems) is generated by [`audio_rt.cert`](../lib/audio_rt/cert.aln) and [`audio_rt.cert_emit`](../lib/audio_rt/cert_emit.aln) from `AdspModel.lean.in` and six certified DSP kernels (`adsp_w1_gain_mix`, `adsp_w1_biquad8`, `adsp_w2_svf16`, `adsp_w1_delay`, `adsp_w3_synth64`, `adsp_w6_comp_lim`), with `AdspContract.txt` freezing the 133 shared-model theorems.
     - [`AdspHelpers.lean`](../bench/verify/audio_rt/AdspHelpers.lean) (**16** theorems importing `AlienPrelude`, including `voice_alloc_unique`, `voice_alloc_bounded`, and `voice_alloc_steals_oldest`, frozen by `AdspHelpersContract.txt`) proves properties over extracted [`audio_rt.voice_alloc`](../lib/audio_rt/voice_alloc.aln) with byte-exact freshness checks.
-    - [`AdspWave345.lean`](../bench/verify/audio_rt/AdspWave345.lean) (**27** Init-only theorems, frozen by `AdspWave345Contract.txt`) proves AArch64 linear-scan bitmask register/spill disjointness and architectural range safety (`a64_regalloc`), mixed-radix FFT butterfly bounds/distinctness, W4 transposed FDL/H bounds, 48 kHz 3-band polyphase DCT `ext[1+sh]` alignment, Freeverb cursor wrap bounds, operational SPSC FIFO u32-wrapping push/pop trace invariants and power-of-two bitmask equivalence, operational full-duplex callback frame conservation and bounded xrun drain loop termination, and W9 AEC rotating tail-partition projection + bounded double-talk/divergence counter transitions.
-    - [`AdspPhase2.lean`](../bench/verify/audio_rt/AdspPhase2.lean) (**23** Init-only theorems, frozen by `AdspPhase2Contract.txt`) proves `SFor` interchange iteration conservation and disjoint strided `KState` indexing, x86-64 XMM local bounds (`xmm4..13`), 16-byte stack frame alignment (`<= 4096`), CPUID/XCR0 ISA gate soundness, and canonical `MXCSR = 0x1F80`, RNN-VAD 480-pt mixed-radix FFT (`2*16*3*5`) / 201-entry Tansig LUT clamp / 4-wide Dense & GRU tile bounds / 8-frame cepstral ring & silence-reset transitions, Binaural HRTF `M*P*528` atlas bounds, phase-vocoder `fftshift` involution, 4-hop reversible `0..1024` unity handoff trace invariant, deterministic ROI peak tie-breaking, and 3-band LR4 multiband compressor 32-frame latency equality.
-    - [`AdspPhase3.lean`](../bench/verify/audio_rt/AdspPhase3.lean) (**31** Init-only theorems, frozen by `AdspPhase3Contract.txt`) proves 4x `int8` `KConst` packing/unpacking and exact IEEE-754 binary32 dyadic representability of `w * 2^-8`, 480-pt `4*4*2*3*5` complex + 960-pt real FFT bounds, 22-band ERB accumulation and 12 packed neural tensor slices, RFC 6716 Opus TOC packet/duration ceilings, range-coder renorm termination and `libopus`-matched write/`ec_enc_done` safety, 22 CELT `eBands` bounds, RFC 7845 Ogg page/continuation/granule `-1` safety, Win64 stack frame disjointness (`< 4096` guard page) and exact `120 B`/`130 B` prologue & unwind slot bounds, CLAP/AUv3 chunk partitioning, `ADSP_OK`-conditioned `pending_note_off_mask` drain, 64-slot dirty mask decoupling and overflow-free timestamp clamping, wavetable/granular index wrap, inductive ZDF ladder `[-4, 4]` state box and `F'(u) >= 1`, 31-tap Kaiser half-band FIR symmetry/unity/`15`-frame latency/DC pole, shimmer Hann convex + `|fb_out| <= 0.92` bounds, MIDI 2.0 piecewise normalization, translation-stamped MPE generation-steal stale-release safety, plus 4-phase AVX2/NEON xcorr bounds, A64 Mach-O `LC_BUILD_VERSION` minos encoding, and dual-slot hot-swap crossfade conservation.
+    - [`AdspWave345.lean`](../bench/verify/audio_rt/AdspWave345.lean) (**27** Init-only theorems, frozen by
+      `AdspWave345Contract.txt`) proves AArch64 linear-scan bitmask register/spill disjointness and
+      architectural range safety (`a64_regalloc`), mixed-radix FFT butterfly bounds/distinctness, W4
+      transposed FDL/H bounds, 48 kHz 3-band polyphase DCT `ext[1+sh]` alignment, Freeverb cursor wrap
+      bounds, operational SPSC FIFO u32-wrapping push/pop trace invariants and power-of-two bitmask
+      equivalence, operational full-duplex callback frame conservation and bounded xrun drain loop
+      termination, and W9 AEC rotating tail-partition projection + bounded double-talk/divergence counter
+      transitions.
+    - [`AdspPhase2.lean`](../bench/verify/audio_rt/AdspPhase2.lean) (**23** Init-only theorems, frozen by
+      `AdspPhase2Contract.txt`) proves `SFor` interchange iteration conservation and disjoint strided
+      `KState` indexing, x86-64 XMM local bounds (`xmm4..13`), 16-byte stack frame alignment (`<= 4096`),
+      CPUID/XCR0 ISA gate soundness, and canonical `MXCSR = 0x1F80`, RNN-VAD 480-pt mixed-radix FFT
+      (`2*16*3*5`) / 201-entry Tansig LUT clamp / 4-wide Dense & GRU tile bounds / 8-frame cepstral ring &
+      silence-reset transitions, Binaural HRTF `M*P*528` atlas bounds, phase-vocoder `fftshift` involution,
+      4-hop reversible `0..1024` unity handoff trace invariant, deterministic ROI peak tie-breaking, and
+      3-band LR4 multiband compressor 32-frame latency equality.
+    - [`AdspPhase3.lean`](../bench/verify/audio_rt/AdspPhase3.lean) (**31** Init-only theorems, frozen by
+      `AdspPhase3Contract.txt`) proves 4x `int8` `KConst` packing/unpacking and exact IEEE-754 binary32
+      dyadic representability of `w * 2^-8`, 480-pt `4*4*2*3*5` complex + 960-pt real FFT bounds, 22-band
+      ERB accumulation and 12 packed neural tensor slices, RFC 6716 Opus TOC packet/duration ceilings,
+      range-coder renorm termination and `libopus`-matched write/`ec_enc_done` safety, 22 CELT `eBands`
+      bounds, RFC 7845 Ogg page/continuation/granule `-1` safety, Win64 stack frame disjointness (`< 4096`
+      guard page) and exact `120 B`/`130 B` prologue & unwind slot bounds, CLAP/AUv3 chunk partitioning,
+      `ADSP_OK`-conditioned `pending_note_off_mask` drain, 64-slot dirty mask decoupling and overflow-free
+      timestamp clamping, wavetable/granular index wrap, inductive ZDF ladder `[-4, 4]` state box and
+      `F'(u) >= 1`, 31-tap Kaiser half-band FIR symmetry/unity/`15`-frame latency/DC pole, shimmer Hann
+      convex + `|fb_out| <= 0.92` bounds, MIDI 2.0 piecewise normalization, translation-stamped MPE
+      generation-steal stale-release safety, plus 4-phase AVX2/NEON xcorr bounds, A64 Mach-O
+      `LC_BUILD_VERSION` minos encoding, and dual-slot hot-swap crossfade conservation.
 - **On-Device Mobile AI (`ml_mobile`) Proofs & Extracted Contracts:**
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/) (`MlMobileQuantContracts`, `MlMobileLayoutContracts`, `MlMobilePlanContracts`, `MlMobileQuantProofs`, `MlMobileLayoutProofs`, `MlMobilePlanProofs`)
   - **Files:** 6
@@ -723,7 +986,28 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 106
   - **Make Target / Notes:** `make verify-ml-mobile` (also run by `make verify` and `make check`; see [Alien-ML Mobile Design](designs/ml/alien-ml-mobile-design.md#101-proofs)):
     - 8 mechanically extracted `[E]` contracts from `lib/ml_mobile/verify_{quant,layout,plan}.aln` (including B35 `encoder_kv_index_bound` for Whisper `ENCODER_KV`, with zero-`lean` byte-exact freshness verified by [`check-ml-mobile-extraction.aln`](../bench/verify/ml_mobile/check-ml-mobile-extraction.aln), inlining the shared `alien-lean` prelude deduplicated in `AlienPrelude.lean`).
-    - 54 Init-only `[M]` pinned-model proofs (+ 44 private helpers, tagged `-- @alien-proof: pinned-model` with `.pins` manifests and live `lib/ml_mobile/` differential vectors verified by [`check-ml-mobile-vectors.aln`](../bench/verify/ml_mobile/check-ml-mobile-vectors.aln)) covering block quantization bounds (Q8_0, Q4_0, Q4_K, Q6_K, A8 group sum & clamp bounds, `smmla` 4-step lane bounds, zero-`c32` Q6_K `bsum16 * 32` algebraic equivalence and superblock non-overflow, WebAssembly SIMD128 `i32x4.dot_i16x8_s` exactness, Q4_K/Q6_K vectorized lane-accumulation linearity, branchless 3x`uint32` Q4_K scale-unpack equivalence, `K_TILE=32` parity and even/odd split-sum exactness, and WebAssembly relaxed-SIMD `relaxed_dot_correction` / 7-bit domain / XOR-0x88 involution), layouts 0..3 size formulas, interleaving bijection/extent, A8_256 16-byte `bsum` slice disjointness and little-endian signed-16-bit byte-pair round-trip (`a8_256_bsum_slice_disjoint_and_inbounds`, `le16_u8_pair_reinterpret_exact`), batched row-group output injectivity/chunk cover/Layout-0+3 weight bounds, static 1..64-thread row-group partition cover, 16 KiB-aligned Metal no-copy weight-span uniqueness and offset cover (`span_cover`, B20), buffer/interval non-aliasing, latest-writer init coverage, view/tensor bounds across layouts 0..3, attention tile cover, 1D/2D op-ordered role write completeness, non-vacuous STEP prefill/append row equivalence, CONV1D `<= 2048`-channel scratch overflow freedom, static threadpool `slice_for` disjoint-complete partition, 4-token prefill tiling bounds, acyclic I8MM call-DAG (including external DotProd fallbacks) mutual exclusion and `<= 8,192 B` call-chain stack ceiling (`i8mm_dag_core_and_dotprod_exclusive`, `i8mm_dag_call_chain_stack_bound`), saturating `matmul_probe_sp` monotonicity, and masked single-pass greedy argmax optimality/tiebreak, masked finiteness rejection, and 4-wide block-vs-scalar argmax equivalence (`greedy_chunk4_equiv_scalar`), pinned by kernel-elaborated SHA-256 obligation closures in `theorems.txt` via [`check_manifest.aln`](../bench/verify/ml_mobile/check_manifest.aln).
+    - 54 Init-only `[M]` pinned-model proofs (+ 44 private helpers, tagged `-- @alien-proof: pinned-model`
+      with `.pins` manifests and live `lib/ml_mobile/` differential vectors verified by
+      [`check-ml-mobile-vectors.aln`](../bench/verify/ml_mobile/check-ml-mobile-vectors.aln)) covering block
+      quantization bounds (Q8_0, Q4_0, Q4_K, Q6_K, A8 group sum & clamp bounds, `smmla` 4-step lane bounds,
+      zero-`c32` Q6_K `bsum16 * 32` algebraic equivalence and superblock non-overflow, WebAssembly SIMD128
+      `i32x4.dot_i16x8_s` exactness, Q4_K/Q6_K vectorized lane-accumulation linearity, branchless 3x`uint32`
+      Q4_K scale-unpack equivalence, `K_TILE=32` parity and even/odd split-sum exactness, and WebAssembly
+      relaxed-SIMD `relaxed_dot_correction` / 7-bit domain / XOR-0x88 involution), layouts 0..3 size
+      formulas, interleaving bijection/extent, A8_256 16-byte `bsum` slice disjointness and little-endian
+      signed-16-bit byte-pair round-trip (`a8_256_bsum_slice_disjoint_and_inbounds`,
+      `le16_u8_pair_reinterpret_exact`), batched row-group output injectivity/chunk cover/Layout-0+3 weight
+      bounds, static 1..64-thread row-group partition cover, 16 KiB-aligned Metal no-copy weight-span
+      uniqueness and offset cover (`span_cover`, B20), buffer/interval non-aliasing, latest-writer init
+      coverage, view/tensor bounds across layouts 0..3, attention tile cover, 1D/2D op-ordered role write
+      completeness, non-vacuous STEP prefill/append row equivalence, CONV1D `<= 2048`-channel scratch
+      overflow freedom, static threadpool `slice_for` disjoint-complete partition, 4-token prefill tiling
+      bounds, acyclic I8MM call-DAG (including external DotProd fallbacks) mutual exclusion and `<= 8,192 B`
+      call-chain stack ceiling (`i8mm_dag_core_and_dotprod_exclusive`, `i8mm_dag_call_chain_stack_bound`),
+      saturating `matmul_probe_sp` monotonicity, and masked single-pass greedy argmax optimality/tiebreak,
+      masked finiteness rejection, and 4-wide block-vs-scalar argmax equivalence
+      (`greedy_chunk4_equiv_scalar`), pinned by kernel-elaborated SHA-256 obligation closures in
+      `theorems.txt` via [`check_manifest.aln`](../bench/verify/ml_mobile/check_manifest.aln).
 - **AlienPrivacy:**
   - **Directory / Files:** [`bench/verify/privacy/`](../bench/verify/privacy/) (`AlienPicPrivacyCert`, `PrivacyPolicyExtracted`, `PrivacySafety`)
   - **Files:** 3
@@ -735,13 +1019,33 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 2
   - **Public Theorems:** 140
   - **Total Theorems:** 145
-  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over 21 pure modules `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard,metal_depth_guard,remote_agmp_guard,studio_replay_guard,wasm_iv32_guard,wasm_frame_elision_guard,android_jni_guard,wasm_f64x2_guard,ptw_ipa_guard}.aln` + 140 Init-only theorems covering G-P1..G-P20, where G-P19 and G-P20 are standalone extracted guard-kernel specification proofs modeling the f64x2 u32/tlim/bitmask bounds and PTW tag/subtag/sandbox/writability/RO-leaf/lpres/widening predicates; pointer-disjointness aliasing is checked in `src/xa_comp_rec*.aln` and verified by `xa-air-opt-selftest` + [`test_games_v10_wasm_simd.aln`](../tests/game/test_games_v10_wasm_simd.aln) (+ [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs)); see [AlienGames Design](designs/games/alien-games-design.md))
+  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over 21 pure modules
+    `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard,metal_depth_guard,remote_agmp_guard,studio_replay_guard,wasm_iv32_guard,wasm_frame_elision_guard,android_jni_guard,wasm_f64x2_guard,ptw_ipa_guard}.aln` +
+    140 Init-only theorems covering G-P1..G-P20, where G-P19 and G-P20 are standalone extracted guard-kernel
+    specification proofs modeling the f64x2 u32/tlim/bitmask bounds and PTW
+    tag/subtag/sandbox/writability/RO-leaf/lpres/widening predicates; pointer-disjointness aliasing is
+    checked in `src/xa_comp_rec*.aln` and verified by `xa-air-opt-selftest` +
+    [`test_games_v10_wasm_simd.aln`](../tests/game/test_games_v10_wasm_simd.aln) (+
+    [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs)); see
+    [AlienGames Design](designs/games/alien-games-design.md))
 - **AlienKey Credential Vault & Blind Agent Auth:**
   - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`, `OsVaultV2SmExtracted`, `OsVaultV2StateSafety`, `OsVaultPqExtracted`, `OsVaultPqSafety`)
   - **Files:** 15
   - **Public Theorems:** 184
   - **Total Theorems:** 229
-  - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 v1 roots of [`lib/os/vault_access.aln`](../lib/os/vault_access.aln), stateful [`lib/os/vault_sm.aln`](../lib/os/vault_sm.aln), 11 v2 roots of [`lib/os/vault_v2_access.aln`](../lib/os/vault_v2_access.aln), stateful [`lib/os/vault_v2_sm.aln`](../lib/os/vault_v2_sm.aln), and 7 PQ hybrid roots `PQ-0..PQ-6` of [`lib/os/vault_pq_access.aln`](../lib/os/vault_pq_access.aln), universal `V1..V20`, multi-step inductive `S1..S6`, v2 `V2_1..V2_17`, multi-step inductive `VS1..VS8`, PQ hybrid `PQ1..PQ11` incl. constructive finite-set quorum intersection & chain-wide vote-linearization unique finality, strict lock DAG acyclicity, 60 executable witnesses, 70+ mutants, byte-mutation fuzz suite, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](designs/os/alien-os-vault-design.md), [AlienKey v2 Amendment](designs/os/alien-os-vault-v2-design.md), and [AlienKey v2.1 PQ Hybrid Amendment](designs/os/alien-os-vault-v2-pq-design.md))
+  - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`;
+    byte-exact `alien-lean` extraction of all 18 v1 roots of
+    [`lib/os/vault_access.aln`](../lib/os/vault_access.aln), stateful
+    [`lib/os/vault_sm.aln`](../lib/os/vault_sm.aln), 11 v2 roots of
+    [`lib/os/vault_v2_access.aln`](../lib/os/vault_v2_access.aln), stateful
+    [`lib/os/vault_v2_sm.aln`](../lib/os/vault_v2_sm.aln), and 7 PQ hybrid roots `PQ-0..PQ-6` of
+    [`lib/os/vault_pq_access.aln`](../lib/os/vault_pq_access.aln), universal `V1..V20`, multi-step inductive
+    `S1..S6`, v2 `V2_1..V2_17`, multi-step inductive `VS1..VS8`, PQ hybrid `PQ1..PQ11` incl. constructive
+    finite-set quorum intersection & chain-wide vote-linearization unique finality, strict lock DAG
+    acyclicity, 60 executable witnesses, 70+ mutants, byte-mutation fuzz suite, and 5 pinned `AOSVP1` policy
+    digests; see [AlienKey Vault Design](designs/os/alien-os-vault-design.md),
+    [AlienKey v2 Amendment](designs/os/alien-os-vault-v2-design.md), and
+    [AlienKey v2.1 PQ Hybrid Amendment](designs/os/alien-os-vault-v2-pq-design.md))
 - **AlienTouch (Extracted):**
   - **Directory / Files:** [`bench/verify/touch/`](../bench/verify/touch/) (`TouchExtracted`, `TouchExtractedProof`)
   - **Files:** 2
@@ -753,31 +1057,101 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 1
   - **Public Theorems:** 34
   - **Total Theorems:** 35
-  - **Make Target / Notes:** Init-only Lean 4.36.0 proofs covering AlienDW `wh_guard` abstract model bounds (`<= 512` AST nodes, rows, cols, no-Cartesian joins with `<= 4,096` dim rows & `sr.rows * rightRowBytes <= 16 MiB`, CTEs, all-window quadratic caps), AlienOS Wasm32 host fail-closed trap recovery (`opRevokedObjs` & `opRevokedSlots` preservation) vs explicit operator reboot (sticky `framed_ro` trace monotonicity, `bootId` monotonicity, terminal `faulted` state), Wasm32 linear-memory no-wrap/disjointness/resize-cap arithmetic, exact-byte `ffi-state` cache soundness & non-poisoning, `HashStr2` 2-string NULL-isolation injectivity, `PlanFilter` cardinality preservation, `fe_sexpr` depth bounds, fused Star-Join packed slot disjointness & bounds, lazy `ChunkStrDict` load-factor safety, flat `f32-vec` AD row-major injectivity, and custom-section strip preservation (see [AlienPic Playground Design](designs/touch/alienpic-playground-design.md) and [AlienOS Playground Design](designs/os/alien-os-playground-design.md))
+  - **Make Target / Notes:** Init-only Lean 4.36.0 proofs covering AlienDW `wh_guard` abstract model bounds
+    (`<= 512` AST nodes, rows, cols, no-Cartesian joins with `<= 4,096` dim rows &
+    `sr.rows * rightRowBytes <= 16 MiB`, CTEs, all-window quadratic caps), AlienOS Wasm32 host fail-closed
+    trap recovery (`opRevokedObjs` & `opRevokedSlots` preservation) vs explicit operator reboot (sticky
+    `framed_ro` trace monotonicity, `bootId` monotonicity, terminal `faulted` state), Wasm32 linear-memory
+    no-wrap/disjointness/resize-cap arithmetic, exact-byte `ffi-state` cache soundness & non-poisoning,
+    `HashStr2` 2-string NULL-isolation injectivity, `PlanFilter` cardinality preservation, `fe_sexpr` depth
+    bounds, fused Star-Join packed slot disjointness & bounds, lazy `ChunkStrDict` load-factor safety, flat
+    `f32-vec` AD row-major injectivity, and custom-section strip preservation (see
+    [AlienPic Playground Design](designs/touch/alienpic-playground-design.md) and
+    [AlienOS Playground Design](designs/os/alien-os-playground-design.md))
 - **Typed Alien-S (Direct Extracted Leaves & Dual-Body Hardware-Leaf Contract):**
   - **Directory / Files:** [`bench/verify/alien_s/`](../bench/verify/alien_s/) (`AlienSModel`, `ExtractedA64Hal`, `A64HalRefinementProofs`, `ExtractedRuntimeLeaves`, `RuntimeLeavesProofs`, `DualBodyLeafContract`, `ExtractedIsrAtomics`, `IsrAtomicsProofs`, `ExtractedAlienFsS2`, `AlienFsS2Proofs`)
   - **Files:** 10
   - **Public Theorems:** 176
   - **Total Theorems:** 350
-  - **Make Target / Notes:** `make verify-alien-s-extract` (also run by `make verify`; plus `make verify-hw-leaves` for cross-pillar A/B parity); byte-exact `build/alien-lean --alien-s ... --check` freshness across 5 generated files, Init-only Lean 4.36.0 `AlienSModel` prelude including universal `sPopcntSwar_eq_sPopcnt`, exact MMIO/sysreg/stride-walk trace proofs over all 13 extracted AArch64 HAL leaves, 16 proofs over 5 extracted `(attrs isr)` atomic spinlock/counter leaves, 40 safety & functional proofs over all 7 extracted AlienFS S2 data-plane leaves including exhaustive 256/256 Castagnoli inner-loop refinement, RFC 3720 `0xE3069283` check value, AOSLOG1 framing/tamper/PAD rejection, `INT64_MIN` non-mutation, 12 B FNV-1a read, and 32 B CID snapshot pin, full SWAR + scalar-tail functional correctness proofs over all 4 extracted standalone portable runtime leaves `rt_w1d_eq_bytes_raw` (portable/AArch64; x86-64 uses hand-assembled SSE2), `rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp` (`<= 10^15 + 9`), and 20 universal dual-body / multi-tier / bounded-error / rejection-parity hardware-leaf refinement theorems in `DualBodyLeafContract`, with 176/176 `#print axioms` and SHA-256 statement pins; see [Typed Alien-S](alien-s.md) and [Dual-Body Verified Hardware Leaves](verified-hardware-leaves.md)
+  - **Make Target / Notes:** `make verify-alien-s-extract` (also run by `make verify`; plus
+    `make verify-hw-leaves` for cross-pillar A/B parity); byte-exact
+    `build/alien-lean --alien-s ... --check` freshness across 5 generated files, Init-only Lean 4.36.0
+    `AlienSModel` prelude including universal `sPopcntSwar_eq_sPopcnt`, exact MMIO/sysreg/stride-walk trace
+    proofs over all 13 extracted AArch64 HAL leaves, 16 proofs over 5 extracted `(attrs isr)` atomic
+    spinlock/counter leaves, 40 safety & functional proofs over all 7 extracted AlienFS S2 data-plane leaves
+    including exhaustive 256/256 Castagnoli inner-loop refinement, RFC 3720 `0xE3069283` check value,
+    AOSLOG1 framing/tamper/PAD rejection, `INT64_MIN` non-mutation, 12 B FNV-1a read, and 32 B CID snapshot
+    pin, full SWAR + scalar-tail functional correctness proofs over all 4 extracted standalone portable
+    runtime leaves `rt_w1d_eq_bytes_raw` (portable/AArch64; x86-64 uses hand-assembled SSE2),
+    `rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp` (`<= 10^15 + 9`), and 20 universal
+    dual-body / multi-tier / bounded-error / rejection-parity hardware-leaf refinement theorems in
+    `DualBodyLeafContract`, with 176/176 `#print axioms` and SHA-256 statement pins; see
+    [Typed Alien-S](alien-s.md) and [Dual-Body Verified Hardware Leaves](verified-hardware-leaves.md)
 - **Zstandard RFC 8878 (Extracted + Operational Models):**
   - **Directory / Files:** [`bench/verify/zstd/`](../bench/verify/zstd/) (`ZstdFseExtracted`, `ZstdFrameExtracted`, `ZstdFseHuffProof`, `ZstdSeqFrameProof`)
   - **Files:** 4
   - **Public Theorems:** 76
   - **Total Theorems:** 140
-  - **Make Target / Notes:** `make verify-zstd` (also run by `make verify` and `make check`; pins exact Lean 4.36.0 and runs Init-only proofs over all 45 live byte-identical `alien-lean`-extracted production functions from [`lib/zstd_fse.aln`](../lib/zstd_fse.aln), [`lib/zstd_huff.aln`](../lib/zstd_huff.aln), [`lib/zstd.aln`](../lib/zstd.aln), and [`lib/zstd_seq.aln`](../lib/zstd_seq.aln) -- `fse-symbol/width/base`, `valid-fse-kind?`, `max-log-for-kind`, `fse-spread-step`, `literal-code`, `match-code`, `pack-len-entry`, `pack-off-entry`, `decorate-entry`, `pack-len-1280`, `pack-off-1280`, `decorate-entry-1280`, `len-code-1280-vec`, `default-lut-1280-vec`, `default-raw-vec`, `step-to`, `bits-at`, `fse-wbt-off-fn`, `fse-hi-stamp-sentinel`, `fse-hi-clear`, `fse-hi-test-sentinel`, `fse-prob-nb-fn`, `pack-tab3-word`, `huff-gap-valid?`, `quad4-x1-nb`, `quad4-x2-no0-fn`, `u8-x2-lim16-fn`, `window-size`, `skip-frame-in`, `after-block`, `block-max-for-frame`, `validate-block-header`, `validate-frame-params`, `clamp-hint`, `seq-err`, `block-limit`, `resolve-offset-rep/dist`, `next-repeat-c/d`, `charge-work-ok?`, `next-u8-cap`, `can-enter-leaf?`, every one directly proved and backed by single-source production calls or shared production macros across RLE/predefined/compressed FSE and streaming/budgeted APIs -- plus explicitly scoped operational Lean models for FSE state-transition bounds, canonical Huffman rank disjointness, pre-biased `ap57` cursor / live pre-shift `((w ||| 1) <<< sh)` sentinel + `(ap57 ||| 7) - (sh + c) = ap57 - c` recovery / `pack-tab3-word` 32-bit `tab3` packing & 5-lookup lane-disjointness (`no0`, `lim16`) / `wbt` rodata bijection & bit-39 sentinel disjointness / `normalized-fast-sc` 2-step zero-run bit budget, bytewise/chunk-doubling/RLE-broadcast/`dist==3` 20B-tiling match-copy equivalence, pre-biased `bit57` sequence refill bounds, packed `err = 5` continuation roundtrip, and `seq-u8-leaf` 256-byte slack / 128-byte literal / 64-byte dict-match / 40-byte trailer disjointness; frozen statement contracts in `ZstdFseHuffContract.txt` & `ZstdSeqFrameContract.txt`, 100% `#print axioms`-audited, and 19/19 target-pinned real-production `.aln` mutant rejections via [`test-zstd-mutants.aln`](../bench/verify/zstd/test-zstd-mutants.aln))
+  - **Make Target / Notes:** `make verify-zstd` (also run by `make verify` and `make check`; pins exact Lean
+    4.36.0 and runs Init-only proofs over all 45 live byte-identical `alien-lean`-extracted production
+    functions from [`lib/zstd_fse.aln`](../lib/zstd_fse.aln), [`lib/zstd_huff.aln`](../lib/zstd_huff.aln),
+    [`lib/zstd.aln`](../lib/zstd.aln), and [`lib/zstd_seq.aln`](../lib/zstd_seq.aln) --
+    `fse-symbol/width/base`, `valid-fse-kind?`, `max-log-for-kind`, `fse-spread-step`, `literal-code`,
+    `match-code`, `pack-len-entry`, `pack-off-entry`, `decorate-entry`, `pack-len-1280`, `pack-off-1280`,
+    `decorate-entry-1280`, `len-code-1280-vec`, `default-lut-1280-vec`, `default-raw-vec`, `step-to`,
+    `bits-at`, `fse-wbt-off-fn`, `fse-hi-stamp-sentinel`, `fse-hi-clear`, `fse-hi-test-sentinel`,
+    `fse-prob-nb-fn`, `pack-tab3-word`, `huff-gap-valid?`, `quad4-x1-nb`, `quad4-x2-no0-fn`,
+    `u8-x2-lim16-fn`, `window-size`, `skip-frame-in`, `after-block`, `block-max-for-frame`,
+    `validate-block-header`, `validate-frame-params`, `clamp-hint`, `seq-err`, `block-limit`,
+    `resolve-offset-rep/dist`, `next-repeat-c/d`, `charge-work-ok?`, `next-u8-cap`, `can-enter-leaf?`, every
+    one directly proved and backed by single-source production calls or shared production macros across
+    RLE/predefined/compressed FSE and streaming/budgeted APIs -- plus explicitly scoped operational Lean
+    models for FSE state-transition bounds, canonical Huffman rank disjointness, pre-biased `ap57` cursor /
+    live pre-shift `((w ||| 1) <<< sh)` sentinel + `(ap57 ||| 7) - (sh + c) = ap57 - c` recovery /
+    `pack-tab3-word` 32-bit `tab3` packing & 5-lookup lane-disjointness (`no0`, `lim16`) / `wbt` rodata
+    bijection & bit-39 sentinel disjointness / `normalized-fast-sc` 2-step zero-run bit budget,
+    bytewise/chunk-doubling/RLE-broadcast/`dist==3` 20B-tiling match-copy equivalence, pre-biased `bit57`
+    sequence refill bounds, packed `err = 5` continuation roundtrip, and `seq-u8-leaf` 256-byte slack /
+    128-byte literal / 64-byte dict-match / 40-byte trailer disjointness; frozen statement contracts in
+    `ZstdFseHuffContract.txt` & `ZstdSeqFrameContract.txt`, 100% `#print axioms`-audited, and 19/19
+    target-pinned real-production `.aln` mutant rejections via
+    [`test-zstd-mutants.aln`](../bench/verify/zstd/test-zstd-mutants.aln))
 - **AlienFSM Constrained Decoding & Speculative Tree Verifier:**
   - **Directory / Files:** [`bench/verify/fsm/`](../bench/verify/fsm/) (`AlienFSM/Spec`, `AlienFSM/Bitmask`, `AlienFSM/RollbackSpeculative`, `AlienFSM/Audit`)
   - **Files:** 4
   - **Public Theorems:** 35
   - **Total Theorems:** 44
-  - **Make Target / Notes:** `make verify-fsm` (also run by `make verify` and `make check`; calls `./bench/verify/fsm/verify_lean.sh`, Init-only Lean 4.36.0 proofs over the unified byte-level DPDA, `O(1)` `stack_eof_ok` EOF closure, `maxDepth + pMax + 1` per-byte fuel sufficiency, 8-state RFC 3629 UTF-8 byte DFA soundness/completeness/split-token composition, packed 64-bit bitmask indexing, `VocabTrie` bulk self-loop certificates, two-tier adaptive bitmask soundness/completeness, collision-free failure-inclusive Delta Cache equivalence, `low_water_sp` UndoJournal exact rollback and zero mutation on rejected tokens, and speculative draft-tree pruning, post-token bitmask, and dry-run atomic path commit equivalence; `0 sorry`, `0` custom axioms, `0 native_decide`; see [AlienFSM](ml-fsm.md))
+  - **Make Target / Notes:** `make verify-fsm` (also run by `make verify` and `make check`; calls
+    `./bench/verify/fsm/verify_lean.sh`, Init-only Lean 4.36.0 proofs over the unified byte-level DPDA,
+    `O(1)` `stack_eof_ok` EOF closure, `maxDepth + pMax + 1` per-byte fuel sufficiency, 8-state RFC 3629
+    UTF-8 byte DFA soundness/completeness/split-token composition, packed 64-bit bitmask indexing,
+    `VocabTrie` bulk self-loop certificates, two-tier adaptive bitmask soundness/completeness,
+    collision-free failure-inclusive Delta Cache equivalence, `low_water_sp` UndoJournal exact rollback and
+    zero mutation on rejected tokens, and speculative draft-tree pruning, post-token bitmask, and dry-run
+    atomic path commit equivalence; `0 sorry`, `0` custom axioms, `0 native_decide`; see
+    [AlienFSM](ml-fsm.md))
 - **OpenTelemetry Core & Runtime Ring Model (W3C Context, Sampler, Wire & Ring Safety):**
   - **Directory / Files:** [`bench/verify/otel/`](../bench/verify/otel/) (`OtelContextProofs`, `OtelSamplerProofs`, `OtelProtoProofs`, `OtelRingModel`)
   - **Files:** 4
   - **Public Theorems:** 214
   - **Total Theorems:** 248
-  - **Make Target / Notes:** `make verify-otel` (also run by `make verify` and `make check`; Init-only Lean 4.37.1 proofs covering W3C Trace Context Level 1 `traceparent` 8-bit `trace_flags` preservation, Section 3.3 malformed `tracestate` drop while preserving valid `traceparent`, byte-level W3C Baggage & `tracestate` parser bounds/injection rejection, exact 50-bit split-limb `TraceIdRatioBased` threshold bounds & monotonicity, 64-bit `rt_otel_sampler_word` round-trip and all-5-kind dispatch, subtraction-guarded `TailBuffer` new/existing-trace admission and keyed eviction invariants, 80-byte `OTEL_RAW_V1` header/flag/zero-`parent_span_id` rules, TLV count parity & combined 128-attr cap, bare event/link attr caps, recursive `val_tag` depth/node/size bounds, 10-byte 64-bit varint rejection, OTLP Protobuf framing, plus `OtelRingModel` operational proofs for 64-bit wraparound slot + two-segment byte rings, concurrent slot-first 4-step admission & `UNMAP_RETRY` quota conservation, wait-free Dekker ready-byte wakeup with `p <= 1` stale-slot guard & 128-record / 2 MiB caps, non-transferable non-wrapping `rt_otel_drain_state` & scoped `(otel-with-sync-op)` recovery, crash-to-restart 3-step `rt_otel_purge_all_shards()` & immutable `rt_otel_proc_outcomes[64]`, `(cap.gen, provider_epoch)`-bound flush fences (`S14-3`), per-field consumer seqlock & acquire-`RETIRED`-then-reload-`tail`, and 3-path `active_spans` discharge with hole-free `real_depth = min(old, target)` LIFO unwind across `0..8..64..1024`; `0 sorry`, 214/214 `#print axioms` audited; see [OpenTelemetry Design](designs/web/alien-otel-design.md))
+  - **Make Target / Notes:** `make verify-otel` (also run by `make verify` and `make check`; Init-only Lean
+    4.37.1 proofs covering W3C Trace Context Level 1 `traceparent` 8-bit `trace_flags` preservation, Section
+    3.3 malformed `tracestate` drop while preserving valid `traceparent`, byte-level W3C Baggage &
+    `tracestate` parser bounds/injection rejection, exact 50-bit split-limb `TraceIdRatioBased` threshold
+    bounds & monotonicity, 64-bit `rt_otel_sampler_word` round-trip and all-5-kind dispatch,
+    subtraction-guarded `TailBuffer` new/existing-trace admission and keyed eviction invariants, 80-byte
+    `OTEL_RAW_V1` header/flag/zero-`parent_span_id` rules, TLV count parity & combined 128-attr cap, bare
+    event/link attr caps, recursive `val_tag` depth/node/size bounds, 10-byte 64-bit varint rejection, OTLP
+    Protobuf framing, plus `OtelRingModel` operational proofs for 64-bit wraparound slot + two-segment byte
+    rings, concurrent slot-first 4-step admission & `UNMAP_RETRY` quota conservation, wait-free Dekker
+    ready-byte wakeup with `p <= 1` stale-slot guard & 128-record / 2 MiB caps, non-transferable
+    non-wrapping `rt_otel_drain_state` & scoped `(otel-with-sync-op)` recovery, crash-to-restart 3-step
+    `rt_otel_purge_all_shards()` & immutable `rt_otel_proc_outcomes[64]`, `(cap.gen, provider_epoch)`-bound
+    flush fences (`S14-3`), per-field consumer seqlock & acquire-`RETIRED`-then-reload-`tail`, and 3-path
+    `active_spans` discharge with hole-free `real_depth = min(old, target)` LIFO unwind across
+    `0..8..64..1024`; `0 sorry`, 214/214 `#print axioms` audited; see
+    [OpenTelemetry Design](designs/web/alien-otel-design.md))
 - **AlienTouch Kit Extracted Safety Proofs (`touch_kit.kernel`):**
   - **Directory / Files:** [`bench/verify/touch_kit/`](../bench/verify/touch_kit/) (`TouchKitExtracted`, `TouchKitExtractedProof`)
   - **Files:** 2
@@ -789,121 +1163,612 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 3
   - **Public Theorems:** 77
   - **Total Theorems:** 77
-  - **Make Target / Notes:** `make verify-train` (also run by `make verify`; calls `run_verify.aln --verify-acr-file` on all 3 files plus `./bench/verify/train/verify_lean.sh`, proving 256-byte static slab alignment, non-overlapping disjointness, exact admission-bound soundness, LoRA/GRPO token-count & clipping bounds, optional Hopper FP8 4-region static slab extension soundness, and byte-exact `rfl` parity of all 13 BF16 and 17 FP8 top-level `(off, sz)` regions across `W1_1B_none`, `W1_1B_full`, `W2_3B_full`, `W3_8B_lora`, `W4_8B_grpo`, and boundary shapes; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienTrain-GPU Design](designs/ml/alien-train-gpu-design.md))
+  - **Make Target / Notes:** `make verify-train` (also run by `make verify`; calls
+    `run_verify.aln --verify-acr-file` on all 3 files plus `./bench/verify/train/verify_lean.sh`, proving
+    256-byte static slab alignment, non-overlapping disjointness, exact admission-bound soundness, LoRA/GRPO
+    token-count & clipping bounds, optional Hopper FP8 4-region static slab extension soundness, and
+    byte-exact `rfl` parity of all 13 BF16 and 17 FP8 top-level `(off, sz)` regions across `W1_1B_none`,
+    `W1_1B_full`, `W2_3B_full`, `W3_8B_lora`, `W4_8B_grpo`, and boundary shapes; `0 sorry`,
+    `0 native_decide`, `#print axioms` audited; see
+    [AlienTrain-GPU Design](designs/ml/alien-train-gpu-design.md))
 - **Checked Codec Token Emitter & Validator (Heuristic-vs-Checked Proof Split):**
   - **Directory / Files:** [`bench/verify/codec/`](../bench/verify/codec/) (`CodecEmitExtracted`, `CodecEmitProof`)
   - **Files:** 2
   - **Public Theorems:** 18
   - **Total Theorems:** 48
-  - **Make Target / Notes:** `make verify-codec` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 22 roots from [`lib/codec_emit.aln`](../lib/codec_emit.aln) via [`check-codec-extraction.aln`](../bench/verify/codec/check-codec-extraction.aln), Init-only Lean 4.36.0 proofs covering exact LZ4 block wire-byte round-trip (`lz4_wire_roundtrip_exact`), standalone multi-token exact size & 67,107,129-byte bound (`extracted_lz4_size_exact_and_bounded`), periodic overlapping match equivalence, extension-byte continuation non-zero lemma, 61-bit fixnum no-wrap (`aval_check_lit_span_no_wrap`), independent RFC 8878 Section 3.1.1.5 distance & atomic Zstd `ZstdSeqStep` repeat-offset and block-cap bounds (`extracted_zstd_resolve_dist_rfc8878`, `extracted_zstd_atomic_step_rfc8878`), and bad-token rejection (`extracted_bad_tokens_rejected`), 100% `#print axioms`-audited, plus Gate 8a `-O1`/`-O2 --strict-types` adversarial fuzzing, 64 KiB/1 MiB/8 MiB linear O(N) zero-copy affine `!u8-vec` literal-only & match-plan GC allocation verification, and 15/15 constructively refuted non-equivalent semantic mutant kills `M1..M15` plus runtime dual-oracle `M4` wraparound check via [`test-codec-mutants.aln`](../bench/verify/codec/test-codec-mutants.aln); inspired by the heuristic-planner vs verified-emitter architecture of `anthropics/rattle`; see [Vector Tails, Alias-Guarded Promotion & Checked Codec Emitters](designs/compiler/alien-vec-tails-alias-design.md))
+  - **Make Target / Notes:** `make verify-codec` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 22 roots from
+    [`lib/codec_emit.aln`](../lib/codec_emit.aln) via
+    [`check-codec-extraction.aln`](../bench/verify/codec/check-codec-extraction.aln), Init-only Lean 4.36.0
+    proofs covering exact LZ4 block wire-byte round-trip (`lz4_wire_roundtrip_exact`), standalone
+    multi-token exact size & 67,107,129-byte bound (`extracted_lz4_size_exact_and_bounded`), periodic
+    overlapping match equivalence, extension-byte continuation non-zero lemma, 61-bit fixnum no-wrap
+    (`aval_check_lit_span_no_wrap`), independent RFC 8878 Section 3.1.1.5 distance & atomic Zstd
+    `ZstdSeqStep` repeat-offset and block-cap bounds (`extracted_zstd_resolve_dist_rfc8878`,
+    `extracted_zstd_atomic_step_rfc8878`), and bad-token rejection (`extracted_bad_tokens_rejected`), 100%
+    `#print axioms`-audited, plus Gate 8a `-O1`/`-O2 --strict-types` adversarial fuzzing, 64 KiB/1 MiB/8 MiB
+    linear O(N) zero-copy affine `!u8-vec` literal-only & match-plan GC allocation verification, and 15/15
+    constructively refuted non-equivalent semantic mutant kills `M1..M15` plus runtime dual-oracle `M4`
+    wraparound check via [`test-codec-mutants.aln`](../bench/verify/codec/test-codec-mutants.aln);
+    inspired by the heuristic-planner vs verified-emitter architecture of `anthropics/rattle`;
+    see
+    [Vector Tails, Alias-Guarded Promotion & Checked Codec Emitters](designs/compiler/alien-vec-tails-alias-design.md))
 - **Translation Validation (`--verify-compile`, [`bench/verify/tv/`](../bench/verify/tv/)):**
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`)
   - **Files:** 8
   - **Public Theorems:** 155
   - **Total Theorems:** 437
-  - **Make Target / Notes:** `make verify-tv` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 unconditional cutpoint `SymTree` soundness kernel for per-compile `--verify-compile` Translation Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR, AIR-L -> exact Wasm32 `ByteTree` with full linear-time operand-stack type validation, Section 6 global binding, verified stub/wrapper/helper bytecode including `rt_wasm_exp_init_cold` and inlined `--wasm-no-eh` leaves, mode-pinned `alien_last_error`/`alien_exit_code`, native `--lib --out-obj` ELF64 `ET_REL` C-ABI `.o` cryptographic commitment (`TvElfObj` + `MirRefinesAirH_ElfCommitted` / `source_to_mir_elf_committed_sound`) with TCB-owned x86-64/AArch64 binary binders, typed-vector `h.check`/`h.is` subtags, `l.clz`, hardware-exact x86-64 sign-flag `sfSet`/`sfClr`, O(n) multi-branch `cond` folding, and 17 universal/boundary mutant impossibility proofs; `0 sorry`, `0 native_decide`, 155/155 `#print axioms` audited; see [Translation Validation](translation-validation.md) and [Translation Validation Design](designs/compiler/alien-tv-design.md))
+  - **Make Target / Notes:** `make verify-tv` (also run by `make verify` and `make check`; Init-only Lean
+    4.36.0 unconditional cutpoint `SymTree` soundness kernel for per-compile `--verify-compile` Translation
+    Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR, AIR-L -> exact Wasm32 `ByteTree` with full
+    linear-time operand-stack type validation, Section 6 global binding, verified stub/wrapper/helper
+    bytecode including `rt_wasm_exp_init_cold` and inlined `--wasm-no-eh` leaves, mode-pinned
+    `alien_last_error`/`alien_exit_code`, native `--lib --out-obj` ELF64 `ET_REL` C-ABI `.o` cryptographic
+    commitment (`TvElfObj` + `MirRefinesAirH_ElfCommitted` / `source_to_mir_elf_committed_sound`) with
+    TCB-owned x86-64/AArch64 binary binders, typed-vector `h.check`/`h.is` subtags, `l.clz`, hardware-exact
+    x86-64 sign-flag `sfSet`/`sfClr`, O(n) multi-branch `cond` folding, and 17 universal/boundary mutant
+    impossibility proofs; `0 sorry`, `0 native_decide`, 155/155 `#print axioms` audited; see
+    [Translation Validation](translation-validation.md) and
+    [Translation Validation Design](designs/compiler/alien-tv-design.md))
 - **Alien TV Stage-3 x86-64 Subset Semantics, Packed ELF64 Bridge & Rideau-Leroy / CFG Validators (`bench/verify/tv/`):**
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`x86/X64Syntax`, `x86/X64Decode`, `x86/X64Encode`, `x86/X64Sem`, `x86/X64Elf`, `x86/X64Mir`, `x86/X64Bridge`, `x86/X64MutantsNeg`, `TvCheckAlloc`, `TvCheckAllocNeg`, `TvCheckReshape`, `TvCheckReshapeNeg`)
   - **Files:** 12
   - **Public Theorems:** 698
   - **Total Theorems:** 1,300
-  - **Make Target / Notes:** `make verify-tv-x86` and `make verify-tv-validators` (both run by `make verify` and `make check`; plus `make test-tv-x86` for the [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) differential codec, unmodified real-ELF `get42` + `add2` + `fcall` + `loopsum` `xa-dump-air-m4b-image-to` non-circular compiler-MIR-dump lowering + real `rt_has_*` RW split + complete RX coverage across all 67..296 grounded stubs + live instruction-boundary `@LBL` relocations + `checkX64ElfStage3`, runtime-premise, and 40-vector x86-64 physical CPU silicon + 26 EFLAGS + `bsf`/`tzcnt` parity gate; Init-only Lean 4.36.0 clean-room x86-64 Tier-1 107-opcode codec with bidirectional canonical round-trip proofs, concrete `hw`-parameterized `LA48` operational semantics with `tzcnt_profile_invariant`, `formatRouteB_respects_rel`, all 9 fusion/narrowing/compaction/NOP equivalence proofs, closed packed ELF64 `parseElf64Packed_rx_rw_disjoint` + `parseElf64Packed_wf` + direct range-traversal `checkBytesEqBT_sound` / `readBT_of_checkBytesEqBT` (`O(B + depth)` on canonical balanced `ByteTree`s built by `ByteTree.ofBytes`, where `readBT` is `O(log N)`; general `ByteTree.wf` cost is bounded by visited nodes and packed-integer operations) + `O(D log D)` `allPairwiseDisjoint_sound` + `containsRwConstArr_sound` + proof-carrying `RwConstIndex.contains_sound` (5-qword closure descriptor `10272#64`, derived `BTBL2`/`BTBL3` VA, Route B arity) and `launcherCoverage_realizable_argv`, lazy `SafePrefixTree`, unified TC-interval `checkTcStoreTransfer_preserves_jit_zero`, `flattenFdBytes` prefix-monotonicity, `HelperMachineExec` (universal returning-helper machine-execution soundness across `rt_x64_wr_slow`, `rt_alloc_slow`, and `rt_gc_entry` with bounded scratch-frame preservation, `io = []`, `r12`/`r13` binding, `stubEntry`-bound helper VAs across all 12 distinct trap stubs, and `TerminalSyscallTrace` quantified over kernel-clobbered `rax`/`rcx`/`r11`), `X64RuntimeContract_satisfiable_v1` & `X64RuntimeContract_satisfiable_stage3`, `X64Stage3Rel_inhabited`, `startup_establishes_X64Stage3Rel`, `NatMap`/`StrMap`-indexed Layer-3A `checkX64ElfStage3_sound` (taking `X64RuntimeContract` as a premise, while `X64RuntimeContract_satisfiable_stage3` proves it inhabited on the Stage-3 witness image, with end-to-end Stage-3 checking using `O(R log R)` per-stub relocation sorting, `O(D log D)` proof-carrying `RwConstIndex` built once at `checkX64ElfStage3` entry and shared across `checkGroundedExports`, `checkBtbl2Table`, `checkGroundedRuntimeClosure`, `checkJumpTablesInRwConst`, `checkStaticStrsInRwConst`, and `checkInitProgram` for `O(log D)` binary-search `containsRwConstArr`/`overlapsVaArr` lookups, `O(log S)` `SymIndex` lookups across `alignMirItems` and runtime grounding with `O(1)` cached jump-table lengths via `SymIndex.findJumpTableWithLen` (`buildIndex_findJumpTableWithLen_sound`), and canonical `ByteTree.ofBytes` reads; carrying structural ELF64 checker guarantees `rxCoverageValid` on `[codeOff, textEnd)`, `initProgramValid` via exhaustive `stepInitNonTerm` + SysV 16B alignment + closed init allowlist, and `runtimeGrounded` via unshadowable code symbols + explicit verifier-owned `StubTier` + strict 1-to-1 relocation consumption + self-recursion-only intra-stub `.callRel32` + `O(I)` syntactic direct-`rsp`/`rbp` CFG frame-balance & return-slot store screen `checkStubStackBalance` tracking `(d >= 0, fp : FpState, rspExact)` with a 3-state `.none`/`.exact f`/`.conflict` frame-pointer lattice preserving `.exact f` on identity `mov rbp, rbp` and failing closed via `.conflict` on non-identity/conditional `rbp` writes, `pop rbp` / `leave` from tracked frames, direct stack-derived `lea rbp, [rsp+...]`, and conflicting joins, canonical negative power-of-two `and rsp, imm` alignment masks (`-8`/`-16`/`-32`/`-64`), unconditional `.writeRspSib` rejection for both `[rsp+idx]` and `[rbp+idx]` SIB stores, Tier-2 `LOCK`/SSE2/bit-op `StackOp`, returning vs no-return external transfer balance, status-independent unbranched `exit_group` `.trap` classification in the stack CFG, and `allNonInertReached` reachability permitting only inert `.nopPad` padding or a single stack-neutral dead external `jmp` immediately following a reached `.ret` while register-aliased pointer stores and full return-address integrity are carried by `X64RuntimeContract` / `HelperMachineExec.tier1Returning.hRetRip` + `.trapNoReturn`-specific `exit_group(1)` setup dominance with unbranched `SYS_write`-only pre-`egSetupOff` syscalls on the recognized `exit_group` path (or `!hasAnyRet` with terminal `.haltTrap` / verified external no-return tail jump) + `LOCK`/SSE2 prefix validation + `afterSyscall` syntactic lint rejecting bare `syscall; nop*; ret` sequences + pinned `m4b_detect_sse42` literal tail + `rt_call_clo` boundary bitmap + true instruction-boundary `decodeTier2Stream` + closed exact Tier-2 allowlist + Tier-1 `checkWrSlowInst` proved for every `checkX64ElfStage3 = true` binary alongside the closed-CFG execution bisimulation, zero `CertifiedTraceCont`/`hTraceClosed`) + exact `65/65` `xm*_pos`/`xm*_neg` atomic mutants + R5..R11 audit regressions & multi-size CFG join sweeps, H2-A standalone Rideau-Leroy register allocation validator `checkAllocMod_sound` with frame-lifetime slot resets + pinned final heap & `gcIdx` + framed GC roots + `36/36` atomic `AM` mutants + `M_slots = 135` kernel benchmark, and H2-B collision-free Red-Black `SymKeyTree` + `NatTrie`-indexed `O(W log N)` standalone CFG reshaping validator `checkReshapeMod_sound` & `checkReshapeMod_sound_air64` with exact 64-bit `BitVec` semantics, full two-way termination + mutual tailcall chains + fuel bounds + trace-prefix/divergence equivalence + `24/24` atomic `RM` mutants + `scale_dbl{15,30,60}_pos` + `scale_seed_65521_pos`; `0 sorry`, `0 native_decide`, 698/698 `#print axioms` audited; clean-room design inspired by `anthropics/rattle` and Rideau & Leroy CC 2010; see [Alien TV x86-64 & Validators Design](designs/compiler/alien-tv-x86-validators-design.md))
+  - **Make Target / Notes:** `make verify-tv-x86` and `make verify-tv-validators` (both run by `make verify`
+    and `make check`; plus `make test-tv-x86` for the
+    [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) differential codec, unmodified
+    real-ELF `get42` + `add2` + `fcall` + `loopsum` `xa-dump-air-m4b-image-to` non-circular
+    compiler-MIR-dump lowering + real `rt_has_*` RW split + complete RX coverage across all 67..296 grounded
+    stubs + live instruction-boundary `@LBL` relocations + `checkX64ElfStage3`, runtime-premise, and
+    40-vector x86-64 physical CPU silicon + 26 EFLAGS + `bsf`/`tzcnt` parity gate; Init-only Lean 4.36.0
+    clean-room x86-64 Tier-1 107-opcode codec with bidirectional canonical round-trip proofs, concrete
+    `hw`-parameterized `LA48` operational semantics with `tzcnt_profile_invariant`,
+    `formatRouteB_respects_rel`, all 9 fusion/narrowing/compaction/NOP equivalence proofs, closed packed
+    ELF64 `parseElf64Packed_rx_rw_disjoint` + `parseElf64Packed_wf` + direct range-traversal
+    `checkBytesEqBT_sound` / `readBT_of_checkBytesEqBT` (`O(B + depth)` on canonical balanced `ByteTree`s
+    built by `ByteTree.ofBytes`, where `readBT` is `O(log N)`; general `ByteTree.wf` cost is bounded by
+    visited nodes and packed-integer operations) + `O(D log D)` `allPairwiseDisjoint_sound` +
+    `containsRwConstArr_sound` + proof-carrying `RwConstIndex.contains_sound` (5-qword closure descriptor
+    `10272#64`, derived `BTBL2`/`BTBL3` VA, Route B arity) and `launcherCoverage_realizable_argv`, lazy
+    `SafePrefixTree`, unified TC-interval `checkTcStoreTransfer_preserves_jit_zero`, `flattenFdBytes`
+    prefix-monotonicity, `HelperMachineExec` (universal returning-helper machine-execution soundness across
+    `rt_x64_wr_slow`, `rt_alloc_slow`, and `rt_gc_entry` with bounded scratch-frame preservation, `io = []`,
+    `r12`/`r13` binding, `stubEntry`-bound helper VAs across all 12 distinct trap stubs, and
+    `TerminalSyscallTrace` quantified over kernel-clobbered `rax`/`rcx`/`r11`),
+    `X64RuntimeContract_satisfiable_v1` & `X64RuntimeContract_satisfiable_stage3`, `X64Stage3Rel_inhabited`,
+    `startup_establishes_X64Stage3Rel`, `NatMap`/`StrMap`-indexed Layer-3A `checkX64ElfStage3_sound` (taking
+    `X64RuntimeContract` as a premise, while `X64RuntimeContract_satisfiable_stage3` proves it inhabited on
+    the Stage-3 witness image, with end-to-end Stage-3 checking using `O(R log R)` per-stub relocation
+    sorting, `O(D log D)` proof-carrying `RwConstIndex` built once at `checkX64ElfStage3` entry and shared
+    across `checkGroundedExports`, `checkBtbl2Table`, `checkGroundedRuntimeClosure`,
+    `checkJumpTablesInRwConst`, `checkStaticStrsInRwConst`, and `checkInitProgram` for `O(log D)`
+    binary-search `containsRwConstArr`/`overlapsVaArr` lookups, `O(log S)` `SymIndex` lookups across
+    `alignMirItems` and runtime grounding with `O(1)` cached jump-table lengths via
+    `SymIndex.findJumpTableWithLen` (`buildIndex_findJumpTableWithLen_sound`), and canonical
+    `ByteTree.ofBytes` reads; carrying structural ELF64 checker guarantees `rxCoverageValid` on
+    `[codeOff, textEnd)`, `initProgramValid` via exhaustive `stepInitNonTerm` + SysV 16B alignment + closed
+    init allowlist, and `runtimeGrounded` via unshadowable code symbols + explicit verifier-owned
+    `StubTier` + strict 1-to-1 relocation consumption + self-recursion-only intra-stub `.callRel32` + `O(I)`
+    syntactic direct-`rsp`/`rbp` CFG frame-balance & return-slot store screen `checkStubStackBalance`
+    tracking `(d >= 0, fp : FpState, rspExact)` with a 3-state `.none`/`.exact f`/`.conflict` frame-pointer
+    lattice preserving `.exact f` on identity `mov rbp, rbp` and failing closed via `.conflict` on
+    non-identity/conditional `rbp` writes, `pop rbp` / `leave` from tracked frames, direct stack-derived
+    `lea rbp, [rsp+...]`, and conflicting joins, canonical negative power-of-two `and rsp, imm` alignment
+    masks (`-8`/`-16`/`-32`/`-64`), unconditional `.writeRspSib` rejection for both `[rsp+idx]` and
+    `[rbp+idx]` SIB stores, Tier-2 `LOCK`/SSE2/bit-op `StackOp`, returning vs no-return external transfer
+    balance, status-independent unbranched `exit_group` `.trap` classification in the stack CFG, and
+    `allNonInertReached` reachability permitting only inert `.nopPad` padding or a single stack-neutral dead
+    external `jmp` immediately following a reached `.ret` while register-aliased pointer stores and full
+    return-address integrity are carried by `X64RuntimeContract` /
+    `HelperMachineExec.tier1Returning.hRetRip` + `.trapNoReturn`-specific `exit_group(1)` setup dominance
+    with unbranched `SYS_write`-only pre-`egSetupOff` syscalls on the recognized `exit_group` path (or
+    `!hasAnyRet` with terminal `.haltTrap` / verified external no-return tail jump) + `LOCK`/SSE2 prefix
+    validation + `afterSyscall` syntactic lint rejecting bare `syscall; nop*; ret` sequences + pinned
+    `m4b_detect_sse42` literal tail + `rt_call_clo` boundary bitmap + true instruction-boundary
+    `decodeTier2Stream` + closed exact Tier-2 allowlist + Tier-1 `checkWrSlowInst` proved for every
+    `checkX64ElfStage3 = true` binary alongside the closed-CFG execution bisimulation, zero
+    `CertifiedTraceCont`/`hTraceClosed`) + exact `65/65` `xm*_pos`/`xm*_neg` atomic mutants + R5..R11 audit
+    regressions & multi-size CFG join sweeps, H2-A standalone Rideau-Leroy register allocation validator
+    `checkAllocMod_sound` with frame-lifetime slot resets + pinned final heap & `gcIdx` + framed GC roots +
+    `36/36` atomic `AM` mutants + `M_slots = 135` kernel benchmark, and H2-B collision-free Red-Black
+    `SymKeyTree` + `NatTrie`-indexed `O(W log N)` standalone CFG reshaping validator `checkReshapeMod_sound`
+    & `checkReshapeMod_sound_air64` with exact 64-bit `BitVec` semantics, full two-way termination + mutual
+    tailcall chains + fuel bounds + trace-prefix/divergence equivalence + `24/24` atomic `RM` mutants +
+    `scale_dbl{15,30,60}_pos` + `scale_seed_65521_pos`; `0 sorry`, `0 native_decide`, 698/698
+    `#print axioms` audited; clean-room design inspired by `anthropics/rattle` and Rideau & Leroy CC 2010;
+    see [Alien TV x86-64 & Validators Design](designs/compiler/alien-tv-x86-validators-design.md))
 - **AlienVLM Static Arena, NaViT/M-RoPE Geometry & 3-Way Planner Parity (`bench/verify/vlm/`):**
   - **Directory / Files:** [`bench/verify/vlm/`](../bench/verify/vlm/) (`VlmArenaProofs`, `VlmGeometryProofs`, `diff_planner_check`)
   - **Files:** 3
   - **Public Theorems:** 54
   - **Total Theorems:** 55
-  - **Make Target / Notes:** `make verify-vlm` (also run by `make verify`; calls `run_verify.aln --verify-acr-file` on all 3 Init-only Lean 4 files plus [`bench/verify/vlm/check_vlm_conformance.aln`](../bench/verify/vlm/check_vlm_conformance.aln), [`ext/ml/vlm/alien_vlm.aln`](../ext/ml/vlm/alien_vlm.aln), [`bench/verify/vlm/check_c11_plan.c`](../bench/verify/vlm/check_c11_plan.c), [`ext/ml/vlm/vlm_ffi.aln`](../ext/ml/vlm/vlm_ffi.aln) ELF `.o` check, and [`bench/verify/vlm/run_vlm_host_gates.aln`](../bench/verify/vlm/run_vlm_host_gates.aln) running the live `vlm_ffi.aln` C-ABI driver `check_vlm_ffi.c` against Pure-Alien `libalien_vlm_cuda.so` and `gate_z_preload.c` MT/NULL-next `check_gate_z.c` (paired with [`tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln`](../tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln) for Pure-Alien PTX zero-spill + mock-driver C11 ABI whitebox checks). Lean 4 proves 256-byte static slab alignment, non-overlapping region disjointness, admission-bound soundness, macro-patch bijection lift from an assumed permutation + window-index bounds, M-RoPE coordinate bounds, production SigLIP alias capacity `<= 120,422,400 B` for `B=1..16`, and `rfl` arena-plan parity across Qwen2.5-VL-7B BF16/FP8-primary/FP8-dual and SigLIP-SO400M-384; Pure-Alien conformance verifies 75/75 executable arena-plan, closed-form NaViT bijection, and video M-RoPE fixtures; live C11 verifies 56/56 shared `vlm_arena_manifest.h` / `VlmSiglipWorkLayout` checks; Pure-Alien mock-driver ABI suite verifies host safety, 64-byte TMA alignment, u64 wraparound rejection, VMM rules, transactionality, and DMA quarantine; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienVLM](ml-vlm.md))
+  - **Make Target / Notes:** `make verify-vlm` (also run by `make verify`; calls
+    `run_verify.aln --verify-acr-file` on all 3 Init-only Lean 4 files plus
+    [`bench/verify/vlm/check_vlm_conformance.aln`](../bench/verify/vlm/check_vlm_conformance.aln),
+    [`ext/ml/vlm/alien_vlm.aln`](../ext/ml/vlm/alien_vlm.aln),
+    [`bench/verify/vlm/check_c11_plan.c`](../bench/verify/vlm/check_c11_plan.c),
+    [`ext/ml/vlm/vlm_ffi.aln`](../ext/ml/vlm/vlm_ffi.aln) ELF `.o` check, and
+    [`bench/verify/vlm/run_vlm_host_gates.aln`](../bench/verify/vlm/run_vlm_host_gates.aln) running the live
+    `vlm_ffi.aln` C-ABI driver `check_vlm_ffi.c` against Pure-Alien `libalien_vlm_cuda.so` and
+    `gate_z_preload.c` MT/NULL-next `check_gate_z.c` (paired with
+    [`tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln`](../tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln) for
+    Pure-Alien PTX zero-spill + mock-driver C11 ABI whitebox checks). Lean 4 proves 256-byte static slab
+    alignment, non-overlapping region disjointness, admission-bound soundness, macro-patch bijection lift
+    from an assumed permutation + window-index bounds, M-RoPE coordinate bounds, production SigLIP alias
+    capacity `<= 120,422,400 B` for `B=1..16`, and `rfl` arena-plan parity across Qwen2.5-VL-7B
+    BF16/FP8-primary/FP8-dual and SigLIP-SO400M-384; Pure-Alien conformance verifies 75/75 executable
+    arena-plan, closed-form NaViT bijection, and video M-RoPE fixtures; live C11 verifies 56/56 shared
+    `vlm_arena_manifest.h` / `VlmSiglipWorkLayout` checks; Pure-Alien mock-driver ABI suite verifies host
+    safety, 64-byte TMA alignment, u64 wraparound rejection, VMM rules, transactionality, and DMA
+    quarantine; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienVLM](ml-vlm.md))
 - **AlienDiffusion (DiT / FLUX MMDiT Inference Engine Slab, Schedulers & Indexing):**
   - **Directory / Files:** [`bench/verify/diffusion/`](../bench/verify/diffusion/) (`DiffusionProofs`)
   - **Files:** 1
   - **Public Theorems:** 23
   - **Total Theorems:** 27
-  - **Make Target / Notes:** `make verify-diffusion` (also run by `make verify` and `make check`; Init-only Lean 4.37.1 proofs covering FlowMatchEuler shifted sigma monotonicity, DDIM leading bounds, diffusers-exact DPM-Solver++ 2M linspace bounds and terminal-first order-1 safety, FLUX 2x2 latent pack/unpack bijections, DiT patchify/unpatchify bijections, 3-axis RoPE validity, CFG batch disjointness, 256-byte slab alignment, pairwise phase-overlap disjointness, and concrete VAE mid-block QKV launch-extent bounds; `0 sorry`, 23/23 `#print axioms` audited; see [AlienDiffusion](ml-diffusion.md))
+  - **Make Target / Notes:** `make verify-diffusion` (also run by `make verify` and `make check`;
+    Init-only Lean 4.37.1 proofs covering FlowMatchEuler shifted sigma monotonicity, DDIM leading bounds,
+    diffusers-exact DPM-Solver++ 2M linspace bounds and terminal-first order-1 safety, FLUX 2x2 latent
+    pack/unpack bijections, DiT patchify/unpatchify bijections, 3-axis RoPE validity, CFG batch
+    disjointness, 256-byte slab alignment, pairwise phase-overlap disjointness, and concrete VAE mid-block
+    QKV launch-extent bounds; `0 sorry`, 23/23 `#print axioms` audited; see
+    [AlienDiffusion](ml-diffusion.md))
 - **AlienMoE Formal Safety Proofs (Router, Dispatch, Tile/Ring & Workspace/TMA):**
   - **Directory / Files:** [`bench/verify/moe/`](../bench/verify/moe/) (`MoeRouterProofs`, `MoeDispatchProofs`, `MoeTileProofs`, `MoeWorkspaceProofs`)
   - **Files:** 4
   - **Public Theorems:** 113
   - **Total Theorems:** 113
-  - **Make Target / Notes:** `make verify-moe` (also run by `make verify`; Init-only Lean 4.36.0 proofs covering `amoe_ord32` NaN/subnormal total order and deterministic tie-breaking, zero-atomic chunked dispatch bijection, OOB fault-containment safety, and 4-warp parallel `C == 1` prefix-scan equivalence `dispatch_c1_4warp_scan_eq_serial` including the 5-step `__shfl_up_sync` warp inclusive scan `shflUpScan_eq`, `TM in {16, 64}` padded tiling + exact tight launch-grid bound `totalTiles_tight_grid_bound` + load-bearing `prefill_never_touches_x_fp8_tok` and `bf16_direct` prefill/decode storage separation + Split-K + generation-tagged per-stage 2-consumer-WG Hopper TMA/WGMMA/mbarrier ring soundness rejecting inactive slots, stale generations, premature TMA-in-flight arrivals, and unwaited-WGMMA arrivals, and overflow-checked 256B workspace arena disjointness + 3D/2D Hopper TMA descriptor legality with `tmaWeightBf16GateUp box1=128`; `0 sorry`, `0 axiom`, 113/113 `#print axioms` audited; see [AlienMoE Design](designs/ml/alien-moe-design.md))
+  - **Make Target / Notes:** `make verify-moe` (also run by `make verify`; Init-only Lean 4.36.0 proofs
+    covering `amoe_ord32` NaN/subnormal total order and deterministic tie-breaking, zero-atomic chunked
+    dispatch bijection, OOB fault-containment safety, and 4-warp parallel `C == 1` prefix-scan equivalence
+    `dispatch_c1_4warp_scan_eq_serial` including the 5-step `__shfl_up_sync` warp inclusive scan
+    `shflUpScan_eq`, `TM in {16, 64}` padded tiling + exact tight launch-grid bound
+    `totalTiles_tight_grid_bound` + load-bearing `prefill_never_touches_x_fp8_tok` and `bf16_direct`
+    prefill/decode storage separation + Split-K + generation-tagged per-stage 2-consumer-WG Hopper
+    TMA/WGMMA/mbarrier ring soundness rejecting inactive slots, stale generations, premature TMA-in-flight
+    arrivals, and unwaited-WGMMA arrivals, and overflow-checked 256B workspace arena disjointness + 3D/2D
+    Hopper TMA descriptor legality with `tmaWeightBf16GateUp box1=128`; `0 sorry`, `0 axiom`, 113/113
+    `#print axioms` audited; see [AlienMoE Design](designs/ml/alien-moe-design.md))
 - **Correctly-Rounded Binary32 Math Ziv Rounding Proofs (`bench/verify/f32_math/`):**
   - **Directory / Files:** [`bench/verify/f32_math/`](../bench/verify/f32_math/) (`F32MathExtracted`, `F32MathProof`)
   - **Files:** 2
   - **Public Theorems:** 18
   - **Total Theorems:** 40
-  - **Make Target / Notes:** `make verify-f32-math` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 12 production Ziv roots from [`lib/f32_math.aln`](../lib/f32_math.aln) via [`check-f32-math-extraction.aln`](../bench/verify/f32_math/check-f32-math-extraction.aln), Init-only Lean 4.36.0 proofs covering 3-binade Ziv midpoint soundness including lower-binade ULP halving (`ziv_rounding_soundness_across_binades`, `ziv_scalar_bits_select_refines_rne`, `ziv_dual_select_refines_rne_across_binades`), 100% `#print axioms`-audited, plus 19/19 real-production macro/guard semantic mutant kills via [`test-f32-math-mutants.aln`](../bench/verify/f32_math/test-f32-math-mutants.aln); clean-room architecture inspired by `anthropics/rattle` and CORE-MATH)
+  - **Make Target / Notes:** `make verify-f32-math` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 12 production Ziv roots from
+    [`lib/f32_math.aln`](../lib/f32_math.aln) via
+    [`check-f32-math-extraction.aln`](../bench/verify/f32_math/check-f32-math-extraction.aln), Init-only
+    Lean 4.36.0 proofs covering 3-binade Ziv midpoint soundness including lower-binade ULP halving
+    (`ziv_rounding_soundness_across_binades`, `ziv_scalar_bits_select_refines_rne`,
+    `ziv_dual_select_refines_rne_across_binades`), 100% `#print axioms`-audited, plus 19/19 real-production
+    macro/guard semantic mutant kills via
+    [`test-f32-math-mutants.aln`](../bench/verify/f32_math/test-f32-math-mutants.aln); clean-room
+    architecture inspired by `anthropics/rattle` and CORE-MATH)
 - **16-Byte SIMD SwissTable Map Formal Proofs (`bench/verify/swiss_map/`):**
   - **Directory / Files:** [`bench/verify/swiss_map/`](../bench/verify/swiss_map/) (`SwissMapExtracted`, `SwissMapProof`)
   - **Files:** 2
   - **Public Theorems:** 21
   - **Total Theorems:** 60
-  - **Make Target / Notes:** `make verify-swiss-map` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 29 single-source production roots from [`lib/swiss_map.aln`](../lib/swiss_map.aln) via [`check-swiss-extraction.aln`](../bench/verify/swiss_map/check-swiss-extraction.aln), Init-only Lean 4.36.0 proofs covering 61-bit SplitMix61 hash bijectivity (`swiss_hash_bijective`), exact sentinel tag pinning (`ctrl_sentinels_pinned`), control-byte partition and MSB availability (`ctrl_states_disjoint_partition`, `ctrl_msb_iff_avail`), extracted 16-bit mask combinators and bit-clearing iteration (`simd16_deleted_mask_exact`, `simd16_full_mask_exact`, `mask16_clear_lsb_exact`) over abstract 16-lane specification models (`simd16_eq_mask_exact`, `simd16_msb_mask_exact`; `u8-vec-eq16-mask` and `u8-vec-msb16-mask` are trusted compiler/runtime SIMD16 primitives covered empirically across targets by [`tests/regress/codegen/u8_vec_mask16_simd.aln`](../tests/regress/codegen/u8_vec_mask16_simd.aln), not extracted backend lowering proofs), packed `(h2, step)` probing (`h2s_pack_roundtrip_and_inc`), triangular probe bijection (`triangular_probe_bijection`), load-factor/MAX-CAP rehash growth invariants (`load_factor_leaves_empty`, `rehash_cap_leaves_growth`), control-header and interleaved KV/value arena bounds (`ctrl_group_in_bounds`, `kv_off_in_bounds`), and 32-bit key/val packing (`i64_u32_roundtrip`), 100% `#print axioms`-audited, plus 26/26 target-pinned real-production macro/function semantic mutant kills via [`test-swiss-mutants.aln`](../bench/verify/swiss_map/test-swiss-mutants.aln); stateful `!u8-vec` operations are tested by [`tests/core/swiss_map_test.aln`](../tests/core/swiss_map_test.aln); clean-room architecture inspired by `anthropics/rattle` and Abseil SwissTable)
+  - **Make Target / Notes:** `make verify-swiss-map` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 29 single-source production
+    roots from [`lib/swiss_map.aln`](../lib/swiss_map.aln) via
+    [`check-swiss-extraction.aln`](../bench/verify/swiss_map/check-swiss-extraction.aln), Init-only Lean
+    4.36.0 proofs covering 61-bit SplitMix61 hash bijectivity (`swiss_hash_bijective`), exact sentinel tag
+    pinning (`ctrl_sentinels_pinned`), control-byte partition and MSB availability
+    (`ctrl_states_disjoint_partition`, `ctrl_msb_iff_avail`), extracted 16-bit mask combinators and
+    bit-clearing iteration (`simd16_deleted_mask_exact`, `simd16_full_mask_exact`, `mask16_clear_lsb_exact`)
+    over abstract 16-lane specification models (`simd16_eq_mask_exact`, `simd16_msb_mask_exact`;
+    `u8-vec-eq16-mask` and `u8-vec-msb16-mask` are trusted compiler/runtime SIMD16 primitives covered
+    empirically across targets by
+    [`tests/regress/codegen/u8_vec_mask16_simd.aln`](../tests/regress/codegen/u8_vec_mask16_simd.aln), not
+    extracted backend lowering proofs), packed `(h2, step)` probing (`h2s_pack_roundtrip_and_inc`),
+    triangular probe bijection (`triangular_probe_bijection`), load-factor/MAX-CAP rehash growth invariants
+    (`load_factor_leaves_empty`, `rehash_cap_leaves_growth`), control-header and interleaved KV/value arena
+    bounds (`ctrl_group_in_bounds`, `kv_off_in_bounds`), and 32-bit key/val packing (`i64_u32_roundtrip`),
+    100% `#print axioms`-audited, plus 26/26 target-pinned real-production macro/function semantic mutant
+    kills via [`test-swiss-mutants.aln`](../bench/verify/swiss_map/test-swiss-mutants.aln); stateful
+    `!u8-vec` operations are tested by [`tests/core/swiss_map_test.aln`](../tests/core/swiss_map_test.aln);
+    clean-room architecture inspired by `anthropics/rattle` and Abseil SwissTable)
 - **Checked Wasm32 & HPACK/HTTP/2 Wire Codecs (`bench/verify/wire_checked/`):**
   - **Directory / Files:** [`bench/verify/wire_checked/`](../bench/verify/wire_checked/) (`WireCheckedExtracted`, `WireCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 31
   - **Total Theorems:** 71
-  - **Make Target / Notes:** `make verify-wire-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) and [`lib/hpack_checked.aln`](../lib/hpack_checked.aln) via [`check-wire-extraction.aln`](../bench/verify/wire_checked/check-wire-extraction.aln), Init-only Lean 4.36.0 proofs covering 5-byte-bounded Wasm32 LEB128 u32/s32 size bounds, round-trip, overlong/5th-byte rejection, and arbitrary-byte decode soundness (`wasm_leb_u32_size_bounds`, `wasm_leb_u32_roundtrip`, `wasm_leb_u32_rejects_overlong`, `wasm_leb_u32_decode_sound`, `wasm_leb_s32_roundtrip`, `wasm_leb_s32_rejects_bad_5th`), Wasm32 header iff (`wasm_header_valid_iff`), RFC 3629 UTF-8 custom-section name validation within section-envelope scope (`wasm_utf8_valid_sound`), non-circular `ValidWasmSecs` section stream monotonicity and complete Wasm 2.0 `0..13` rank ordering (`wasm_section_order_monotone`), checked affine module emitter copy-offset and envelope soundness (`wasm_emit_module_valid`), RFC 7541 HPACK prefix-integer size/round-trip/prefix-bits/overflow/decode soundness across `N in 1..8` (`hpack_int_size_bounds`, `hpack_int_roundtrip`, `hpack_int_overflow_rejected`, `hpack_int_decode_sound`), RFC 9113 HTTP/2 9-byte frame header round-trip, R-bit masking, u31 rejection, padding bounds, SETTINGS parameter bounds and first-error precedence (`h2_settings_valid_sound`), and full frame-payload validation across types `0..10` including RFC 7540 Section 5.3.1 PRIORITY self-dependency, RFC 9113 Section 4.3 HEADERS span preservation, and RFC 9113 Section 5.1.1 PUSH_PROMISE zero/odd promised-stream rejection (`h2_frame_hdr_roundtrip`, `h2_frame_hdr_rejects_invalid`, `h2_pad_bounds_safe`, `h2_validate_frame_payload_sound`), and RFC 7541 Section 4.2/6.3 dynamic-table shrink, ascending two-update, and pending-shrink header guard invariants (`hpack_dyn_update_invariant`), 100% `#print axioms`-audited, plus 47/47 target-pinned real-production semantic mutant kills via [`test-wire-mutants.aln`](../bench/verify/wire_checked/test-wire-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-wire-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from
+    [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) and
+    [`lib/hpack_checked.aln`](../lib/hpack_checked.aln) via
+    [`check-wire-extraction.aln`](../bench/verify/wire_checked/check-wire-extraction.aln), Init-only Lean
+    4.36.0 proofs covering 5-byte-bounded Wasm32 LEB128 u32/s32 size bounds, round-trip, overlong/5th-byte
+    rejection, and arbitrary-byte decode soundness (`wasm_leb_u32_size_bounds`, `wasm_leb_u32_roundtrip`,
+    `wasm_leb_u32_rejects_overlong`, `wasm_leb_u32_decode_sound`, `wasm_leb_s32_roundtrip`,
+    `wasm_leb_s32_rejects_bad_5th`), Wasm32 header iff (`wasm_header_valid_iff`), RFC 3629 UTF-8
+    custom-section name validation within section-envelope scope (`wasm_utf8_valid_sound`), non-circular
+    `ValidWasmSecs` section stream monotonicity and complete Wasm 2.0 `0..13` rank ordering
+    (`wasm_section_order_monotone`), checked affine module emitter copy-offset and envelope soundness
+    (`wasm_emit_module_valid`), RFC 7541 HPACK prefix-integer size/round-trip/prefix-bits/overflow/decode
+    soundness across `N in 1..8` (`hpack_int_size_bounds`, `hpack_int_roundtrip`,
+    `hpack_int_overflow_rejected`, `hpack_int_decode_sound`), RFC 9113 HTTP/2 9-byte frame header
+    round-trip, R-bit masking, u31 rejection, padding bounds, SETTINGS parameter bounds and first-error
+    precedence (`h2_settings_valid_sound`), and full frame-payload validation across types `0..10` including
+    RFC 7540 Section 5.3.1 PRIORITY self-dependency, RFC 9113 Section 4.3 HEADERS span preservation, and RFC
+    9113 Section 5.1.1 PUSH_PROMISE zero/odd promised-stream rejection (`h2_frame_hdr_roundtrip`,
+    `h2_frame_hdr_rejects_invalid`, `h2_pad_bounds_safe`, `h2_validate_frame_payload_sound`), and RFC 7541
+    Section 4.2/6.3 dynamic-table shrink, ascending two-update, and pending-shrink header guard invariants
+    (`hpack_dyn_update_invariant`), 100% `#print axioms`-audited, plus 47/47 target-pinned real-production
+    semantic mutant kills via [`test-wire-mutants.aln`](../bench/verify/wire_checked/test-wire-mutants.aln);
+    clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 1035 / EDNS0 DNS Wire Codec (`bench/verify/dns_checked/`):**
   - **Directory / Files:** [`bench/verify/dns_checked/`](../bench/verify/dns_checked/) (`DnsCheckedExtracted`, `DnsCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 38
   - **Total Theorems:** 95
-  - **Make Target / Notes:** `make verify-dns-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 production roots from [`lib/dns_checked.aln`](../lib/dns_checked.aln) reusing `codec_emit/check-lit-span` via [`check-dns-extraction.aln`](../bench/verify/dns_checked/check-dns-extraction.aln), Init-only Lean 4.36.0 proofs covering label-tag classification (`dns_label_tag_partition`), 12-byte header round-trip, checked emitter, truncation, bounds, strict-Z, and minimum-bytes guards (`dns_header_roundtrip`, `dns_emit_header_checked_sound`, `dns_header_truncation_fail_closed`, `dns_header_read_bounds`, `dns_header_checked_guards`), reserved `0x40`/`0x80` label-tag rejection (`dns_name_reserved_tag_rejected`), compression pointer guards, self-loop, 2-cycle, and 3-cycle O(1)-table termination & rejection with pinned hop count (`dns_name_ptr_guards`, `dns_name_self_loop_rejected`, `dns_name_two_cycle_rejected`, `dns_name_three_cycle_rejected`), cursor monotonicity & `<= 255`-byte wire-name bounds (`dns_name_bounds_and_monotonicity`, `dns_name_uncomp_valid_bounds`), question and RR header round-trips & strict `RDLENGTH` non-overread (`dns_question_bounds_and_truncation`, `dns_question_roundtrip`, `dns_rr_hdr_rdlen_non_overread`, `dns_rr_hdr_roundtrip`), RFC 6891 EDNS0 OPT section/uniqueness/root/u16-RDLENGTH/exact-TLV tiling (`dns_opt_rr_rfc6891_sound`, `dns_opt_tlvs_tiling_exact`), RDATA exact-length and NS/MD/MF/CNAME/MB/MG/MR/PTR/MINFO/RP/AFSDB/RT/PX/KX/MX/TXT/SOA/SRV/DNAME/NAPTR/RRSIG/NSEC/SVCB/HTTPS/CAA rules (`dns_rdata_exact_lengths`, `dns_rdata_rules_sound`), RFC 6891 literal `0x00` OPT owner, RFC 2782 uncompressed SRV Target, `ptr < 12` header-pointer rejection, and RFC 1035 Section 4.1.4 prior-label-boundary pointer rejection (`dns_rfc_wire_rejections`), universal packet-level `scan_rdata_msg`/`scan_one_rr_body` iff equivalences for `A`, `AAAA`, `TXT` (`ValidTxtStream`), and `OPT` (`ValidOptTlvBytes`) (`dns_scan_rdata_msg_txt_opt_a_aaaa_iff`), universal RFC 4034 Section 4.1.2 NSEC Type Bit Maps framing iff equivalence against independent `ValidNsecBitmaps` (`dns_nsec_bitmaps_iff_rfc4034`), universal packet-level wire rules and prior-label-boundary marking across `NS`/`CNAME`/`MB`/`MX`/`SOA`/`SRV`/`DNAME`/`RRSIG`/`NSEC`/`NAPTR`/`SVCB`/`HTTPS` (`dns_scan_rdata_msg_names_and_labels`), and unconditional end-to-end packet-arena message scan bounds & no-trailing-bytes safety (`dns_message_scan_sound`, `dns_validate_message_rejects_trunc_and_oversize`), 100% `#print axioms`-audited, plus 43/43 target-pinned real-production semantic mutant kills via [`test-dns-mutants.aln`](../bench/verify/dns_checked/test-dns-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-dns-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 production roots from
+    [`lib/dns_checked.aln`](../lib/dns_checked.aln) reusing `codec_emit/check-lit-span` via
+    [`check-dns-extraction.aln`](../bench/verify/dns_checked/check-dns-extraction.aln), Init-only Lean
+    4.36.0 proofs covering label-tag classification (`dns_label_tag_partition`), 12-byte header round-trip,
+    checked emitter, truncation, bounds, strict-Z, and minimum-bytes guards (`dns_header_roundtrip`,
+    `dns_emit_header_checked_sound`, `dns_header_truncation_fail_closed`, `dns_header_read_bounds`,
+    `dns_header_checked_guards`), reserved `0x40`/`0x80` label-tag rejection
+    (`dns_name_reserved_tag_rejected`), compression pointer guards, self-loop, 2-cycle, and 3-cycle
+    O(1)-table termination & rejection with pinned hop count (`dns_name_ptr_guards`,
+    `dns_name_self_loop_rejected`, `dns_name_two_cycle_rejected`, `dns_name_three_cycle_rejected`), cursor
+    monotonicity & `<= 255`-byte wire-name bounds (`dns_name_bounds_and_monotonicity`,
+    `dns_name_uncomp_valid_bounds`), question and RR header round-trips & strict `RDLENGTH` non-overread
+    (`dns_question_bounds_and_truncation`, `dns_question_roundtrip`, `dns_rr_hdr_rdlen_non_overread`,
+    `dns_rr_hdr_roundtrip`), RFC 6891 EDNS0 OPT section/uniqueness/root/u16-RDLENGTH/exact-TLV tiling
+    (`dns_opt_rr_rfc6891_sound`, `dns_opt_tlvs_tiling_exact`), RDATA exact-length and
+    NS/MD/MF/CNAME/MB/MG/MR/PTR/MINFO/RP/AFSDB/RT/PX/KX/MX/TXT/SOA/SRV/DNAME/NAPTR/RRSIG/NSEC/SVCB/HTTPS/CAA
+    rules (`dns_rdata_exact_lengths`, `dns_rdata_rules_sound`), RFC 6891 literal `0x00` OPT owner, RFC 2782
+    uncompressed SRV Target, `ptr < 12` header-pointer rejection, and RFC 1035 Section 4.1.4
+    prior-label-boundary pointer rejection (`dns_rfc_wire_rejections`), universal packet-level
+    `scan_rdata_msg`/`scan_one_rr_body` iff equivalences for `A`, `AAAA`, `TXT` (`ValidTxtStream`), and
+    `OPT` (`ValidOptTlvBytes`) (`dns_scan_rdata_msg_txt_opt_a_aaaa_iff`), universal RFC 4034 Section 4.1.2
+    NSEC Type Bit Maps framing iff equivalence against independent `ValidNsecBitmaps`
+    (`dns_nsec_bitmaps_iff_rfc4034`), universal packet-level wire rules and prior-label-boundary marking
+    across `NS`/`CNAME`/`MB`/`MX`/`SOA`/`SRV`/`DNAME`/`RRSIG`/`NSEC`/`NAPTR`/`SVCB`/`HTTPS`
+    (`dns_scan_rdata_msg_names_and_labels`), and unconditional end-to-end packet-arena message scan bounds &
+    no-trailing-bytes safety (`dns_message_scan_sound`, `dns_validate_message_rejects_trunc_and_oversize`),
+    100% `#print axioms`-audited, plus 43/43 target-pinned real-production semantic mutant kills via
+    [`test-dns-mutants.aln`](../bench/verify/dns_checked/test-dns-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked RFC 6455 WebSocket Wire Codec (`bench/verify/ws_checked/`):**
   - **Directory / Files:** [`bench/verify/ws_checked/`](../bench/verify/ws_checked/) (`WsCheckedExtracted`, `WsCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 24
   - **Total Theorems:** 57
-  - **Make Target / Notes:** `make verify-ws-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 27 production roots from [`lib/ws_checked.aln`](../lib/ws_checked.aln) reusing `codec_emit/check-lit-span` via [`check-ws-extraction.aln`](../bench/verify/ws_checked/check-ws-extraction.aln), Init-only Lean 4.36.0 proofs covering opcode allowlist, control-opcode characterization, full 3-bit RSV negotiation subset iff, and RFC 6455 + IANA close-code allowlist completeness (`ws_opcode_allowlist_exact`, `ws_control_opcode_exact`, `ws_rsv_rejection_exact`, `ws_close_code_allowlist_complete`), canonical minimal header length, monotonicity, bounds, and control-frame `FIN=1 && len<=125` invariant (`ws_hdr_wire_size_exact`, `ws_hdr_decode_bounds_and_monotonicity`), reserved-opcode/RSV, control-frame, mask-policy, non-minimal 16/64-bit, 64-bit MSB=1, and oversize/truncation fail-closed rejections (`ws_hdr_rejects_reserved_opcode_and_rsv`, `ws_hdr_rejects_control_violations`, `ws_hdr_rejects_mask_policy`, `ws_hdr_rejects_nonminimal_16_and_64`, `ws_hdr_rejects_64bit_msb_set`, `ws_hdr_rejects_oversize_and_trunc`), full 3-tier header encode-decode round-trip and checked emitter (`ws_hdr_roundtrip`, `ws_emit_frame_hdr_checked_sound`), universal iff equivalence against an independent textbook RFC 3629 Section 4 UTF-8 grammar (`Rfc3629Valid`) over all unmasked and masked payloads including `U+0000` (`ws_utf8_valid_iff_rfc3629`), plus RFC 3629 UTF-8 CLOSE reason validation returning `1007` directly in terms of `Rfc3629Valid` (`ws_utf8_rfc3629_sound`, `ws_close_payload_sound`, `ws_validate_frame_sound`), and exact RFC 6455 `key[i mod 4]` XOR masking key schedule + self-inverse involution (`ws_xor_mask_u8_involution`, `ws_mask_bytes_involution`, `ws_xor_mask_u8_exact_key_schedule`, `ws_mask_bytes_exact_key_schedule`), 100% `#print axioms`-audited, plus 35/35 target-pinned real-production semantic mutant kills via [`test-ws-mutants.aln`](../bench/verify/ws_checked/test-ws-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-ws-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 27 production roots from
+    [`lib/ws_checked.aln`](../lib/ws_checked.aln) reusing `codec_emit/check-lit-span` via
+    [`check-ws-extraction.aln`](../bench/verify/ws_checked/check-ws-extraction.aln), Init-only Lean 4.36.0
+    proofs covering opcode allowlist, control-opcode characterization, full 3-bit RSV negotiation subset
+    iff, and RFC 6455 + IANA close-code allowlist completeness (`ws_opcode_allowlist_exact`,
+    `ws_control_opcode_exact`, `ws_rsv_rejection_exact`, `ws_close_code_allowlist_complete`), canonical
+    minimal header length, monotonicity, bounds, and control-frame `FIN=1 && len<=125` invariant
+    (`ws_hdr_wire_size_exact`, `ws_hdr_decode_bounds_and_monotonicity`), reserved-opcode/RSV, control-frame,
+    mask-policy, non-minimal 16/64-bit, 64-bit MSB=1, and oversize/truncation fail-closed rejections
+    (`ws_hdr_rejects_reserved_opcode_and_rsv`, `ws_hdr_rejects_control_violations`,
+    `ws_hdr_rejects_mask_policy`, `ws_hdr_rejects_nonminimal_16_and_64`, `ws_hdr_rejects_64bit_msb_set`,
+    `ws_hdr_rejects_oversize_and_trunc`), full 3-tier header encode-decode round-trip and checked emitter
+    (`ws_hdr_roundtrip`, `ws_emit_frame_hdr_checked_sound`), universal iff equivalence against an
+    independent textbook RFC 3629 Section 4 UTF-8 grammar (`Rfc3629Valid`) over all unmasked and masked
+    payloads including `U+0000` (`ws_utf8_valid_iff_rfc3629`), plus RFC 3629 UTF-8 CLOSE reason validation
+    returning `1007` directly in terms of `Rfc3629Valid` (`ws_utf8_rfc3629_sound`, `ws_close_payload_sound`,
+    `ws_validate_frame_sound`), and exact RFC 6455 `key[i mod 4]` XOR masking key schedule + self-inverse
+    involution (`ws_xor_mask_u8_involution`, `ws_mask_bytes_involution`,
+    `ws_xor_mask_u8_exact_key_schedule`, `ws_mask_bytes_exact_key_schedule`), 100% `#print axioms`-audited,
+    plus 35/35 target-pinned real-production semantic mutant kills via
+    [`test-ws-mutants.aln`](../bench/verify/ws_checked/test-ws-mutants.aln); clean-room checked-wire pattern
+    inspired by `anthropics/rattle`)
 - **Checked X.690 ASN.1 DER Wire Codec (`bench/verify/asn1_checked/`):**
   - **Directory / Files:** [`bench/verify/asn1_checked/`](../bench/verify/asn1_checked/) (`Asn1CheckedExtracted`, `Asn1CheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 51
   - **Total Theorems:** 116
-  - **Make Target / Notes:** `make verify-asn1-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 66 production roots from [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) via [`check-asn1-extraction.aln`](../bench/verify/asn1_checked/check-asn1-extraction.aln), Init-only Lean 4.36.0 proofs (43 public / 108 total in `Asn1CheckedProof.lean` plus 8 extracted `*_spec` theorems in `Asn1CheckedExtracted.lean`) covering X.690 Section 10.2 / X.680 Table 1 universal tags `1..30` excluding reserved `15` (universal tags `0` and `> 30` fail closed) and short/minimal high-form tag scanning (`asn1_universal_pc_ok_exact`, `asn1_universal_pc_ok_iff`, `asn1_scan_tag_rejects_bad_bounds_and_empty`, `asn1_scan_tag_short_form_exact`, `asn1_scan_tag_high_form_minimal_and_bounds`), definite minimal length sizing & non-DER rejection (`asn1_len_size_exact`, `asn1_scan_len_short_form_exact`, `asn1_scan_len_rejects_non_der`, `asn1_scan_len_success_bounds_and_minimality`), primitive content validators for BOOLEAN, NULL, INTEGER, ENUMERATED, BIT STRING, OID, RELATIVE-OID, RFC 3629 UTF-8 (`asn1_utf8_valid_iff_rfc3629`), PrintableString, IA5String, leap-year calendar days, UTCTime, and GeneralizedTime (`asn1_bool_valid_exact`, `asn1_null_valid_exact`, `asn1_int_valid_exact`, `asn1_bitstring_valid_exact`, `asn1_oid_valid_sound`, `asn1_printable_valid_exact`, `asn1_ia5_valid_exact`, `asn1_days_in_month_exact`, `asn1_parse_2d_exact`, `asn1_utctime_valid_exact`, `asn1_gentime_valid_exact`, `asn1_prim_content_valid_exact`, `asn1_prim_content_valid_sound`), lexicographic SET ordering (`asn1_slice_le_iff`, `asn1_set_record_elem_exact`), end-to-end inductive `DerValidTree` / `DerValidChildren` container-walk soundness, depth/item caps, parent overrun, and strict SET checks (`asn1_stack_len_exact`, `asn1_validate_bounds_and_guards`, `asn1_validate_sound`, `asn1_walk_step_rejects_items_depth_set_and_prim`, `asn1_walk_loop_der_tree_sound`, `asn1_validate_der_tree_sound`, `asn1_valid_der_tree_sound`; zero-alloc validation applies to the caller-reused affine `!i64-vec` stack APIs `asn1-validate-into` / `asn1-validate-with-stack`, while `asn1-validate` and `asn1-valid?` allocate one stack vector per call), and canonical encoder round-trips, checked Result wrappers, and guarded fix61 `AValModel` correspondence (`asn1_encode_len_roundtrip`, `asn1_encode_tlv_hdr_roundtrip`, `asn1_encode_bool_roundtrip`, `asn1_encode_null_roundtrip`, `asn1_i64_content_len_and_wire_size_exact`, `asn1_encode_i64_roundtrip`, `asn1_encode_checked_sound`, `asn1_encode_i64_guarded_61_correspondence`, `asn1_encode_i64_checked_guarded_61_correspondence`), 100% `#print axioms`-audited, plus 41/41 target-pinned real-production semantic mutant kills via [`test-asn1-mutants.aln`](../bench/verify/asn1_checked/test-asn1-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-asn1-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 66 production roots from
+    [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) via
+    [`check-asn1-extraction.aln`](../bench/verify/asn1_checked/check-asn1-extraction.aln), Init-only Lean
+    4.36.0 proofs (43 public / 108 total in `Asn1CheckedProof.lean` plus 8 extracted `*_spec` theorems in
+    `Asn1CheckedExtracted.lean`) covering X.690 Section 10.2 / X.680 Table 1 universal tags `1..30`
+    excluding reserved `15` (universal tags `0` and `> 30` fail closed) and short/minimal high-form tag
+    scanning (`asn1_universal_pc_ok_exact`, `asn1_universal_pc_ok_iff`,
+    `asn1_scan_tag_rejects_bad_bounds_and_empty`, `asn1_scan_tag_short_form_exact`,
+    `asn1_scan_tag_high_form_minimal_and_bounds`), definite minimal length sizing & non-DER rejection
+    (`asn1_len_size_exact`, `asn1_scan_len_short_form_exact`, `asn1_scan_len_rejects_non_der`,
+    `asn1_scan_len_success_bounds_and_minimality`), primitive content validators for BOOLEAN, NULL, INTEGER,
+    ENUMERATED, BIT STRING, OID, RELATIVE-OID, RFC 3629 UTF-8 (`asn1_utf8_valid_iff_rfc3629`),
+    PrintableString, IA5String, leap-year calendar days, UTCTime, and GeneralizedTime
+    (`asn1_bool_valid_exact`, `asn1_null_valid_exact`, `asn1_int_valid_exact`, `asn1_bitstring_valid_exact`,
+    `asn1_oid_valid_sound`, `asn1_printable_valid_exact`, `asn1_ia5_valid_exact`,
+    `asn1_days_in_month_exact`, `asn1_parse_2d_exact`, `asn1_utctime_valid_exact`,
+    `asn1_gentime_valid_exact`, `asn1_prim_content_valid_exact`, `asn1_prim_content_valid_sound`),
+    lexicographic SET ordering (`asn1_slice_le_iff`, `asn1_set_record_elem_exact`), end-to-end inductive
+    `DerValidTree` / `DerValidChildren` container-walk soundness, depth/item caps, parent overrun, and
+    strict SET checks (`asn1_stack_len_exact`, `asn1_validate_bounds_and_guards`, `asn1_validate_sound`,
+    `asn1_walk_step_rejects_items_depth_set_and_prim`, `asn1_walk_loop_der_tree_sound`,
+    `asn1_validate_der_tree_sound`, `asn1_valid_der_tree_sound`; zero-alloc validation applies to the
+    caller-reused affine `!i64-vec` stack APIs `asn1-validate-into` / `asn1-validate-with-stack`, while
+    `asn1-validate` and `asn1-valid?` allocate one stack vector per call), and canonical encoder
+    round-trips, checked Result wrappers, and guarded fix61 `AValModel` correspondence
+    (`asn1_encode_len_roundtrip`, `asn1_encode_tlv_hdr_roundtrip`, `asn1_encode_bool_roundtrip`,
+    `asn1_encode_null_roundtrip`, `asn1_i64_content_len_and_wire_size_exact`, `asn1_encode_i64_roundtrip`,
+    `asn1_encode_checked_sound`, `asn1_encode_i64_guarded_61_correspondence`,
+    `asn1_encode_i64_checked_guarded_61_correspondence`), 100% `#print axioms`-audited, plus 41/41
+    target-pinned real-production semantic mutant kills via
+    [`test-asn1-mutants.aln`](../bench/verify/asn1_checked/test-asn1-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9000 / RFC 9369 / RFC 8999 QUIC Wire Codec (`bench/verify/quic_checked/`):**
   - **Directory / Files:** [`bench/verify/quic_checked/`](../bench/verify/quic_checked/) (`QuicCheckedExtracted`, `QuicCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 46
   - **Total Theorems:** 89
-  - **Make Target / Notes:** `make verify-quic-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from [`lib/quic_checked.aln`](../lib/quic_checked.aln) via [`check-quic-extraction.aln`](../bench/verify/quic_checked/check-quic-extraction.aln), Init-only Lean 4.36.0 proofs (41 public / 84 total in `QuicCheckedProof.lean` plus 5 extracted `*_spec` theorems in `QuicCheckedExtracted.lean`) covering 62-bit two-limb arithmetic validity, comparison, overflow-checked addition, `2^60` cap, and non-underflowing subtraction (`quic_u62_valid_iff`, `quic_u62_le_iff_val`, `quic_u62_add_fits_iff_val`, `quic_u62_le_2p60_iff_val`, `quic_u62_sub_no_underflow`), RFC 9000 Section 16 1/2/4/8-byte varint size classification, encode-scan round-trip, strict-minimal rejection, and bounds/truncation guards (`quic_varint_size_u62_classification`, `quic_varint_encode_scan_roundtrip`, `quic_scan_varint_strict_rejects_nonminimal`, `quic_scan_varint_bounds_and_aRet61`, `quic_scan_varint_rejects_invalid_and_truncated`), RFC 9000 / RFC 9369 / RFC 8999 v1/v2 long-header packet-type mapping and unsupported-version rejection (`quic_long_pkt_type_v1_v2`, `quic_validate_long_hdr_rejects_unsupported_version`), short-header exactness, Version Negotiation, RFC 9000 Section 17.2.5.2 non-empty Retry token + 16-byte integrity tag minimum (`rem >= 17`), non-zero numbered-packet `Length >= 1`, fixed-bit, and `<= 20`-byte CID validation (`quic_validate_short_hdr_exact`, `quic_validate_long_hdr_rejects_form_fixed_cid`, `quic_validate_long_hdr_vn_exact`, `quic_validate_long_hdr_retry_min_tag`, `quic_validate_long_hdr_ok_bounds`), universal iff equivalence against an independent textbook RFC 3629 UTF-8 grammar (`Rfc3629Valid`, `quic_utf8_valid_iff_rfc3629`, `quic_utf8_step_rfc3629_sound`, `quic_utf8_rejects_overlong_and_surrogates`, `quic_utf8_valid_bounds_and_ascii`) for CLOSE reason phrases (with `check-utf8 = nil` available on `quic-validate-frames` / `quic-valid-frames?` for RFC 9000 `SHOULD`-permissive mode), end-to-end inductive `QuicValidFrameStream` / `QuicValidFrame` decrypted frame-stream validation across `0x00..0x1E` with unconditional RFC 9000 Section 12.4 minimal Frame Type (`quic_scan_frame_rejects_nonminimal_type`, `quic_scan_frame_sound`, `quic_validate_frames_stream_sound`, `quic_validate_frames_exact_and_fail_closed`; zero-alloc validation via `quic-validate-frames`), inductive multi-range ACK monotonicity (`QuicValidAckRanges`, `quic_ack_range_no_underflow`, `quic_ack_ranges_loop_sound`, `quic_scan_ack_frame_sound`, `quic_scan_ack_frame_rejects_underflow_and_excess_ranges`), CRYPTO/STREAM 62-bit offset+length overflow, MAX_STREAMS `2^60` cap, NEW_CONNECTION_ID retire-prior-to and CID bounds, NEW_TOKEN non-zero length, CLOSE frame exactness, and unknown frame rejection (`quic_scan_crypto_frame_rejects_u62_overflow_and_truncation`, `quic_scan_stream_frame_rejects_u62_overflow_and_bounds`, `quic_scan_max_streams_rejects_over_2p60`, `quic_scan_new_cid_enforces_retire_and_cid_len`, `quic_scan_new_token_rejects_zero_len`, `quic_scan_close_frame_exact`, `quic_scan_frame_rejects_unknown`), and checked varint/CRYPTO/STREAM/PING encoders plus guarded `AValModel` correspondence (`quic_encode_varint_u62_checked_roundtrip`, `quic_encode_crypto_hdr_checked_roundtrip`, `quic_encode_stream_hdr_checked_bounds`, `quic_encode_ping_valid_frame`, `quic_aval_guarded_correspondence`), 100% `#print axioms`-audited, plus 45/45 target-pinned real-production semantic mutant kills via [`test-quic-mutants.aln`](../bench/verify/quic_checked/test-quic-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-quic-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from
+    [`lib/quic_checked.aln`](../lib/quic_checked.aln) via
+    [`check-quic-extraction.aln`](../bench/verify/quic_checked/check-quic-extraction.aln), Init-only Lean
+    4.36.0 proofs (41 public / 84 total in `QuicCheckedProof.lean` plus 5 extracted `*_spec` theorems in
+    `QuicCheckedExtracted.lean`) covering 62-bit two-limb arithmetic validity, comparison, overflow-checked
+    addition, `2^60` cap, and non-underflowing subtraction (`quic_u62_valid_iff`, `quic_u62_le_iff_val`,
+    `quic_u62_add_fits_iff_val`, `quic_u62_le_2p60_iff_val`, `quic_u62_sub_no_underflow`), RFC 9000 Section
+    16 1/2/4/8-byte varint size classification, encode-scan round-trip, strict-minimal rejection, and
+    bounds/truncation guards (`quic_varint_size_u62_classification`, `quic_varint_encode_scan_roundtrip`,
+    `quic_scan_varint_strict_rejects_nonminimal`, `quic_scan_varint_bounds_and_aRet61`,
+    `quic_scan_varint_rejects_invalid_and_truncated`), RFC 9000 / RFC 9369 / RFC 8999 v1/v2 long-header
+    packet-type mapping and unsupported-version rejection (`quic_long_pkt_type_v1_v2`,
+    `quic_validate_long_hdr_rejects_unsupported_version`), short-header exactness, Version Negotiation, RFC
+    9000 Section 17.2.5.2 non-empty Retry token + 16-byte integrity tag minimum (`rem >= 17`), non-zero
+    numbered-packet `Length >= 1`, fixed-bit, and `<= 20`-byte CID validation
+    (`quic_validate_short_hdr_exact`, `quic_validate_long_hdr_rejects_form_fixed_cid`,
+    `quic_validate_long_hdr_vn_exact`, `quic_validate_long_hdr_retry_min_tag`,
+    `quic_validate_long_hdr_ok_bounds`), universal iff equivalence against an independent textbook RFC 3629
+    UTF-8 grammar (`Rfc3629Valid`, `quic_utf8_valid_iff_rfc3629`, `quic_utf8_step_rfc3629_sound`,
+    `quic_utf8_rejects_overlong_and_surrogates`, `quic_utf8_valid_bounds_and_ascii`) for CLOSE reason
+    phrases (with `check-utf8 = nil` available on `quic-validate-frames` / `quic-valid-frames?` for RFC 9000
+    `SHOULD`-permissive mode), end-to-end inductive `QuicValidFrameStream` / `QuicValidFrame` decrypted
+    frame-stream validation across `0x00..0x1E` with unconditional RFC 9000 Section 12.4 minimal Frame Type
+    (`quic_scan_frame_rejects_nonminimal_type`, `quic_scan_frame_sound`,
+    `quic_validate_frames_stream_sound`, `quic_validate_frames_exact_and_fail_closed`; zero-alloc validation
+    via `quic-validate-frames`), inductive multi-range ACK monotonicity (`QuicValidAckRanges`,
+    `quic_ack_range_no_underflow`, `quic_ack_ranges_loop_sound`, `quic_scan_ack_frame_sound`,
+    `quic_scan_ack_frame_rejects_underflow_and_excess_ranges`), CRYPTO/STREAM 62-bit offset+length overflow,
+    MAX_STREAMS `2^60` cap, NEW_CONNECTION_ID retire-prior-to and CID bounds, NEW_TOKEN non-zero length,
+    CLOSE frame exactness, and unknown frame rejection
+    (`quic_scan_crypto_frame_rejects_u62_overflow_and_truncation`,
+    `quic_scan_stream_frame_rejects_u62_overflow_and_bounds`, `quic_scan_max_streams_rejects_over_2p60`,
+    `quic_scan_new_cid_enforces_retire_and_cid_len`, `quic_scan_new_token_rejects_zero_len`,
+    `quic_scan_close_frame_exact`, `quic_scan_frame_rejects_unknown`), and checked varint/CRYPTO/STREAM/PING
+    encoders plus guarded `AValModel` correspondence (`quic_encode_varint_u62_checked_roundtrip`,
+    `quic_encode_crypto_hdr_checked_roundtrip`, `quic_encode_stream_hdr_checked_bounds`,
+    `quic_encode_ping_valid_frame`, `quic_aval_guarded_correspondence`), 100% `#print axioms`-audited, plus
+    45/45 target-pinned real-production semantic mutant kills via
+    [`test-quic-mutants.aln`](../bench/verify/quic_checked/test-quic-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked RFC 8446 TLS 1.3 Wire Codec (`bench/verify/tls13_checked/`):**
   - **Directory / Files:** [`bench/verify/tls13_checked/`](../bench/verify/tls13_checked/) (`Tls13CheckedExtracted`, `Tls13CheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 65
   - **Total Theorems:** 137
-  - **Make Target / Notes:** `make verify-tls13-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 71 production roots from [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) reusing `codec_emit/check-lit-span` via [`check-tls13-extraction.aln`](../bench/verify/tls13_checked/check-tls13-extraction.aln), Init-only Lean 4.36.0 proofs (52 public / 124 total in `Tls13CheckedProof.lean` plus 13 extracted `*_spec` theorems in `Tls13CheckedExtracted.lean`) covering record/handshake/hostname/HRR-random predicate exactness (`tls13_record_type_valid_exact`, `tls13_hs_type_valid_exact`, `tls13_hostname_byte_exact`, `tls13_hrr_random_iff`), reusable 2,187-word `!i64-vec` scratch with dual 65,580-bit extension + group bitsets (`tls13_seen_make_empty`, `tls13_seen_clear_empty`, `tls13_seen_set_has_exact`, `tls13_bitset_groups_exact`), RFC 8446 Section 5.1/5.2 record-layer with `0x0301..0x0303` plaintext HS receiver compatibility, CCS, Alert, 16384/16640-byte limits, exact `-1/-2/-3/-4/-5` record error codes, and record-stream soundness (`tls13_validate_record_bad_ctype_err`, `tls13_validate_record_err_exact`, `tls13_validate_record_iff_rfc8446`, `tls13_validate_record_ccs_exact`, `tls13_validate_record_alert_exact`, `tls13_validate_record_limits_exact`, `tls13_validate_record_stream_sound`, `tls13_valid_records_fail_closed_and_sound`), complete RFC 8446 Section 4.2 Table 1 extension context allowlist across all 22 standardized extensions and contexts `1..6` incl. HRR (`tls13_ext_allowed_in_ctx_iff`), Section 4.2.11 `OfferedPsks` + `selected_identity` PSK framing (`tls13_validate_psk_iff`), structured extensions (SNI single host/no trailing dot, signature_algorithms, ALPN & EE single ALPN, supported_versions, key_share duplicate-group rejection, duplicate-extension rejection, and PSK last via `tls13_validate_sni_sound`, `tls13_validate_sig_algs_iff`, `tls13_alpn_entries_loop_sound`, `tls13_validate_alpn_sound`, `tls13_validate_alpn_single_iff`, `tls13_validate_supported_versions_iff`, `tls13_validate_key_share_ch_into_sound`, `tls13_validate_key_share_sound`, `tls13_validate_ext_body_sound`, `tls13_extensions_duplicate_rejected`, `tls13_extensions_psk_non_last_rejected`, `tls13_validate_extensions_into_sound`, `tls13_validate_extensions_sound`), all 8 RFC 8446 handshake messages (ClientHello, ServerHello/HRR, NewSessionTicket, EncryptedExtensions, Certificate, CertificateVerify, `Finished` 32/48, KeyUpdate with exact error codes) and end-to-end handshake validation (`tls13_validate_client_hello_into_sound`, `tls13_validate_server_hello_into_sound`, `tls13_validate_new_session_ticket_into_sound`, `tls13_validate_encrypted_extensions_into_sound`, `tls13_cert_entries_loop_into_sound`, `tls13_validate_certificate_into_sound`, `tls13_validate_cert_verify_iff`, `tls13_validate_finished_iff`, `tls13_validate_key_update_iff`, `tls13_validate_key_update_err_exact`, `tls13_validate_handshake_into_sound`, `tls13_validate_handshake_into_compose`, `tls13_validate_handshake_sound`, `tls13_valid_handshake_fail_closed_and_sound`; `tls13-validate-record-stream` and `tls13-validate-handshake-into` with a caller-reused 2,187-word `!i64-vec` scratch achieve `0` delta allocs across Certificate entries), canonical Result-returning encoder round-trips (`tls13_encode_record_hdr_checked_sound`, `tls13_encode_hs_hdr_checked_sound`, `tls13_encode_key_update_checked_roundtrip`, `tls13_encode_supported_versions_sh_checked_roundtrip`, `tls13_encode_alpn_ext_checked_roundtrip`), and guarded fix61 `AValModel` correspondence (`aval_tls13_predicates_and_bit60_bridge`, `aval_tls13_bounds_and_key_update_bridge`), 100% `#print axioms`-audited, plus 84/84 target-pinned real-production non-equivalent semantic mutant kills via [`test-tls13-mutants.aln`](../bench/verify/tls13_checked/test-tls13-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-tls13-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 71 production roots from
+    [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) reusing `codec_emit/check-lit-span` via
+    [`check-tls13-extraction.aln`](../bench/verify/tls13_checked/check-tls13-extraction.aln), Init-only Lean
+    4.36.0 proofs (52 public / 124 total in `Tls13CheckedProof.lean` plus 13 extracted `*_spec` theorems in
+    `Tls13CheckedExtracted.lean`) covering record/handshake/hostname/HRR-random predicate exactness
+    (`tls13_record_type_valid_exact`, `tls13_hs_type_valid_exact`, `tls13_hostname_byte_exact`,
+    `tls13_hrr_random_iff`), reusable 2,187-word `!i64-vec` scratch with dual 65,580-bit extension + group
+    bitsets (`tls13_seen_make_empty`, `tls13_seen_clear_empty`, `tls13_seen_set_has_exact`,
+    `tls13_bitset_groups_exact`), RFC 8446 Section 5.1/5.2 record-layer with `0x0301..0x0303` plaintext HS
+    receiver compatibility, CCS, Alert, 16384/16640-byte limits, exact `-1/-2/-3/-4/-5` record error codes,
+    and record-stream soundness (`tls13_validate_record_bad_ctype_err`, `tls13_validate_record_err_exact`,
+    `tls13_validate_record_iff_rfc8446`, `tls13_validate_record_ccs_exact`,
+    `tls13_validate_record_alert_exact`, `tls13_validate_record_limits_exact`,
+    `tls13_validate_record_stream_sound`, `tls13_valid_records_fail_closed_and_sound`), complete RFC 8446
+    Section 4.2 Table 1 extension context allowlist across all 22 standardized extensions and contexts
+    `1..6` incl. HRR (`tls13_ext_allowed_in_ctx_iff`), Section 4.2.11 `OfferedPsks` + `selected_identity`
+    PSK framing (`tls13_validate_psk_iff`), structured extensions (SNI single host/no trailing dot,
+    signature_algorithms, ALPN & EE single ALPN, supported_versions, key_share duplicate-group rejection,
+    duplicate-extension rejection, and PSK last via `tls13_validate_sni_sound`,
+    `tls13_validate_sig_algs_iff`, `tls13_alpn_entries_loop_sound`, `tls13_validate_alpn_sound`,
+    `tls13_validate_alpn_single_iff`, `tls13_validate_supported_versions_iff`,
+    `tls13_validate_key_share_ch_into_sound`, `tls13_validate_key_share_sound`,
+    `tls13_validate_ext_body_sound`, `tls13_extensions_duplicate_rejected`,
+    `tls13_extensions_psk_non_last_rejected`, `tls13_validate_extensions_into_sound`,
+    `tls13_validate_extensions_sound`), all 8 RFC 8446 handshake messages (ClientHello, ServerHello/HRR,
+    NewSessionTicket, EncryptedExtensions, Certificate, CertificateVerify, `Finished` 32/48, KeyUpdate with
+    exact error codes) and end-to-end handshake validation (`tls13_validate_client_hello_into_sound`,
+    `tls13_validate_server_hello_into_sound`, `tls13_validate_new_session_ticket_into_sound`,
+    `tls13_validate_encrypted_extensions_into_sound`, `tls13_cert_entries_loop_into_sound`,
+    `tls13_validate_certificate_into_sound`, `tls13_validate_cert_verify_iff`,
+    `tls13_validate_finished_iff`, `tls13_validate_key_update_iff`, `tls13_validate_key_update_err_exact`,
+    `tls13_validate_handshake_into_sound`, `tls13_validate_handshake_into_compose`,
+    `tls13_validate_handshake_sound`, `tls13_valid_handshake_fail_closed_and_sound`;
+    `tls13-validate-record-stream` and `tls13-validate-handshake-into` with a caller-reused 2,187-word
+    `!i64-vec` scratch achieve `0` delta allocs across Certificate entries), canonical Result-returning
+    encoder round-trips (`tls13_encode_record_hdr_checked_sound`, `tls13_encode_hs_hdr_checked_sound`,
+    `tls13_encode_key_update_checked_roundtrip`, `tls13_encode_supported_versions_sh_checked_roundtrip`,
+    `tls13_encode_alpn_ext_checked_roundtrip`), and guarded fix61 `AValModel` correspondence
+    (`aval_tls13_predicates_and_bit60_bridge`, `aval_tls13_bounds_and_key_update_bridge`), 100%
+    `#print axioms`-audited, plus 84/84 target-pinned real-production non-equivalent semantic mutant kills
+    via [`test-tls13-mutants.aln`](../bench/verify/tls13_checked/test-tls13-mutants.aln); clean-room
+    checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9113 HTTP/2 Wire Codec (`bench/verify/http2_checked/`):**
   - **Directory / Files:** [`bench/verify/http2_checked/`](../bench/verify/http2_checked/) (`Http2CheckedExtracted`, `Http2CheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 60
   - **Total Theorems:** 94
-  - **Make Target / Notes:** `make verify-http2-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 33 production roots from [`lib/http2_checked.aln`](../lib/http2_checked.aln) via [`check-http2-extraction.aln`](../bench/verify/http2_checked/check-http2-extraction.aln), Init-only Lean 4.36.0 proofs (55 public / 89 total in `Http2CheckedProof.lean` plus 5 extracted `*_spec` theorems in `Http2CheckedExtracted.lean`) covering `MAX_FRAME_SIZE` `[16384..16777215]` exactness (`http2_valid_max_frame_size_exact`), 24-byte RFC 9113 connection preface matching and encoding (`http2_preface_byte_exact`, `http2_preface_exact`, `http2_encode_preface_valid`), SETTINGS mod-6 framing, OOB rejection, and `ENABLE_PUSH`/`INITIAL_WINDOW_SIZE`/`MAX_FRAME_SIZE` range checks (`http2_setting_err_exact`, `http2_validate_settings_payload_iff`, `http2_err_settings_payload_oob`, `http2_settings_rejects_bad_mod6`, `http2_settings_rejects_enable_push`, `http2_settings_rejects_initial_window`, `http2_settings_rejects_max_frame_size`), 24-bit payload length guard & OOB rejection (`http2_validate_frame_payload_rejects_oversize_flen`, `http2_validate_frame_payload_rejects_oob`), exact per-frame soundness across all 10 RFC 9113 frame types (DATA, HEADERS, PRIORITY, RST_STREAM, SETTINGS, PUSH_PROMISE including odd associated stream, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION) plus strict/permissive unknown-frame policy, CONTINUATION lockout state machine, and exact negative error codes proven across all 48 negative error-return sites plus exact frame/stream payload-error propagation in all 10 frame types, settings, frame, and stream validators (`http2_data_frame_exact`, `http2_headers_frame_exact`, `http2_priority_frame_exact`, `http2_rst_stream_frame_exact`, `http2_settings_frame_exact`, `http2_push_promise_frame_exact`, `http2_ping_frame_exact`, `http2_goaway_frame_exact`, `http2_window_update_frame_exact`, `http2_continuation_lockout_exact`, `http2_unknown_frame_policy_exact`, `http2_err_data_exact`, `http2_err_headers_exact`, `http2_err_priority_exact`, `http2_err_push_promise_len_pad_exact`, `http2_err_stream_zero_and_fixed_frames_exact`, `http2_err_validate_frame_exact`, `http2_err_validate_stream_exact`, `http2_err_frame_and_stream_propagate_payload_err`, `http2_err_ping_bad_len`, `http2_err_rst_stream_bad_len`, `http2_err_goaway_bad_len`, `http2_err_settings_ack_nonempty`, `http2_err_continuation_lockout`, `http2_err_window_update_zero_inc`, `http2_err_push_promise_bad_sids`, `http2_validate_frame_payload_iff`, `http2_validate_frame_sound_and_complete`), end-to-end zero-alloc stream validation and dangling-CONTINUATION EOF rejection (`http2_validate_stream_iff`, `http2_stream_rejects_dangling_cont_at_eof`, `http2_valid_iff`, `http2_valid_rejects_negative_bounds`), 6 canonical encoders (4 `res/Result` + 2 infallible `u8-vec`: connection preface, frame header, SETTINGS ACK, WINDOW_UPDATE, RST_STREAM, and PING) with exact field recovery (`http2_write_frame_hdr_roundtrip`, `http2_encode_frame_hdr_checked_sound`, `http2_encode_settings_ack_valid`, `http2_encode_window_update_checked_roundtrip`, `http2_encode_rst_stream_checked_roundtrip`, `http2_encode_ping_checked_roundtrip`), and guarded fix61 `AValModel` correspondence (`aval_check_span_no_wrap`, `aval_valid_max_frame_size_correspondence`, `aval_setting_err_ret61_correspondence`, `aval_next_cont_sid_ret61_correspondence`), 100% `#print axioms`-audited, plus 89/89 target-pinned real-production semantic mutant kills via [`test-http2-mutants.aln`](../bench/verify/http2_checked/test-http2-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-http2-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 33 production roots from
+    [`lib/http2_checked.aln`](../lib/http2_checked.aln) via
+    [`check-http2-extraction.aln`](../bench/verify/http2_checked/check-http2-extraction.aln), Init-only Lean
+    4.36.0 proofs (55 public / 89 total in `Http2CheckedProof.lean` plus 5 extracted `*_spec` theorems in
+    `Http2CheckedExtracted.lean`) covering `MAX_FRAME_SIZE` `[16384..16777215]` exactness
+    (`http2_valid_max_frame_size_exact`), 24-byte RFC 9113 connection preface matching and encoding
+    (`http2_preface_byte_exact`, `http2_preface_exact`, `http2_encode_preface_valid`), SETTINGS mod-6
+    framing, OOB rejection, and `ENABLE_PUSH`/`INITIAL_WINDOW_SIZE`/`MAX_FRAME_SIZE` range checks
+    (`http2_setting_err_exact`, `http2_validate_settings_payload_iff`, `http2_err_settings_payload_oob`,
+    `http2_settings_rejects_bad_mod6`, `http2_settings_rejects_enable_push`,
+    `http2_settings_rejects_initial_window`, `http2_settings_rejects_max_frame_size`), 24-bit payload length
+    guard & OOB rejection (`http2_validate_frame_payload_rejects_oversize_flen`,
+    `http2_validate_frame_payload_rejects_oob`), exact per-frame soundness across all 10 RFC 9113 frame
+    types (DATA, HEADERS, PRIORITY, RST_STREAM, SETTINGS, PUSH_PROMISE including odd associated stream,
+    PING, GOAWAY, WINDOW_UPDATE, CONTINUATION) plus strict/permissive unknown-frame policy, CONTINUATION
+    lockout state machine, and exact negative error codes proven across all 48 negative error-return sites
+    plus exact frame/stream payload-error propagation in all 10 frame types, settings, frame, and stream
+    validators (`http2_data_frame_exact`, `http2_headers_frame_exact`, `http2_priority_frame_exact`,
+    `http2_rst_stream_frame_exact`, `http2_settings_frame_exact`, `http2_push_promise_frame_exact`,
+    `http2_ping_frame_exact`, `http2_goaway_frame_exact`, `http2_window_update_frame_exact`,
+    `http2_continuation_lockout_exact`, `http2_unknown_frame_policy_exact`, `http2_err_data_exact`,
+    `http2_err_headers_exact`, `http2_err_priority_exact`, `http2_err_push_promise_len_pad_exact`,
+    `http2_err_stream_zero_and_fixed_frames_exact`, `http2_err_validate_frame_exact`,
+    `http2_err_validate_stream_exact`, `http2_err_frame_and_stream_propagate_payload_err`,
+    `http2_err_ping_bad_len`, `http2_err_rst_stream_bad_len`, `http2_err_goaway_bad_len`,
+    `http2_err_settings_ack_nonempty`, `http2_err_continuation_lockout`, `http2_err_window_update_zero_inc`,
+    `http2_err_push_promise_bad_sids`, `http2_validate_frame_payload_iff`,
+    `http2_validate_frame_sound_and_complete`), end-to-end zero-alloc stream validation and
+    dangling-CONTINUATION EOF rejection (`http2_validate_stream_iff`,
+    `http2_stream_rejects_dangling_cont_at_eof`, `http2_valid_iff`, `http2_valid_rejects_negative_bounds`),
+    6 canonical encoders (4 `res/Result` + 2 infallible `u8-vec`: connection preface, frame header, SETTINGS
+    ACK, WINDOW_UPDATE, RST_STREAM, and PING) with exact field recovery (`http2_write_frame_hdr_roundtrip`,
+    `http2_encode_frame_hdr_checked_sound`, `http2_encode_settings_ack_valid`,
+    `http2_encode_window_update_checked_roundtrip`, `http2_encode_rst_stream_checked_roundtrip`,
+    `http2_encode_ping_checked_roundtrip`), and guarded fix61 `AValModel` correspondence
+    (`aval_check_span_no_wrap`, `aval_valid_max_frame_size_correspondence`,
+    `aval_setting_err_ret61_correspondence`, `aval_next_cont_sid_ret61_correspondence`), 100%
+    `#print axioms`-audited, plus 89/89 target-pinned real-production semantic mutant kills via
+    [`test-http2-mutants.aln`](../bench/verify/http2_checked/test-http2-mutants.aln); clean-room
+    checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 8949 CBOR Wire Validator & Canonical Encoder (`bench/verify/cbor_checked/`):**
   - **Directory / Files:** [`bench/verify/cbor_checked/`](../bench/verify/cbor_checked/) (`CborCheckedExtracted`, `CborCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 52
   - **Total Theorems:** 124
-  - **Make Target / Notes:** `make verify-cbor-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 108 production roots from [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via [`check-cbor-extraction.aln`](../bench/verify/cbor_checked/check-cbor-extraction.aln), Init-only Lean 4.36.0 proofs against independent textbook RFC 8949 and RFC 3629 specifications covering canonical shortest AI (`cbor_canon_ai_iff`), MT 7 simple value validity (`cbor_simple_valid_iff`), independent semantic IEEE 754 binary16/32/64 shortest-float representability & canonical NaN `0x7E00` (`cbor_float_canon_iff`), universal RFC 3629 UTF-8 iff (`cbor_utf8_step_iff`, `cbor_utf8_valid_iff`), bytewise lexicographical map key ordering & duplicate rejection (`cbor_bytes_lt_loop_iff`, `cbor_bytes_lt_iff`, `cbor_bytes_lt_rejects_duplicate`), canonical head size, det MT 7 head checks & universal encode/decode round-trip (`cbor_head_size_exact`, `cbor_encode_decode_head_roundtrip`, `cbor_decode_head_into_equiv`, `cbor_decode_head_sound`, `cbor_decode_head_det_mt7`), simple/UTF-8 checked encoder guards (`cbor_encode_simple_sound`, `cbor_encode_text_utf8_guarded`), single-pass O(1)-call-stack iterative validator, core container/chunk invariants, universal signed-zero `+0.0 == -0.0` wire-decoding, 120-bit canonical hash normalization, commutative nested-map accumulation, shared validator-wide linear rescan-budget (`n * 8 + 256` in stack slot 5, fail-closed `-2`) guard, iterative structural equivalence, and concrete-vector signed-zero validation (`cbor_complete_item_rejects_unsorted_or_dup_key`, `cbor_complete_item_rejects_signed_zero_conflict`, `cbor_validate_mt7_sound`, `cbor_validate_into_exact`, `cbor_validate_sound`, `cbor_scan_indef_rejects_bad_chunks`, `cbor_container_invariants`, `cbor_wrapper_bounds_sound`, `cbor_head_sz_flag_exact`, `cbor_sz_hash_signed_zero_invariant`, `cbor_items_sz_eq_sound`, `cbor_validate_signed_zero_e2e`; normal maps without mixed `+0.0`/`-0.0` keys run zero-alloc single-pass O(n) via `-into`/`-with-stack`, while maps mixing both `+0.0` and `-0.0` keys run an iterative map-close check charged against the validator-wide linear rescan budget with O(1) native call stack), 100% `#print axioms`-audited, plus 31/31 target-pinned real-production semantic mutant kills via [`test-cbor-mutants.aln`](../bench/verify/cbor_checked/test-cbor-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-cbor-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 108 production roots from
+    [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
+    [`check-cbor-extraction.aln`](../bench/verify/cbor_checked/check-cbor-extraction.aln), Init-only Lean
+    4.36.0 proofs against independent textbook RFC 8949 and RFC 3629 specifications covering canonical
+    shortest AI (`cbor_canon_ai_iff`), MT 7 simple value validity (`cbor_simple_valid_iff`), independent
+    semantic IEEE 754 binary16/32/64 shortest-float representability & canonical NaN `0x7E00`
+    (`cbor_float_canon_iff`), universal RFC 3629 UTF-8 iff (`cbor_utf8_step_iff`, `cbor_utf8_valid_iff`),
+    bytewise lexicographical map key ordering & duplicate rejection (`cbor_bytes_lt_loop_iff`,
+    `cbor_bytes_lt_iff`, `cbor_bytes_lt_rejects_duplicate`), canonical head size, det MT 7 head checks &
+    universal encode/decode round-trip (`cbor_head_size_exact`, `cbor_encode_decode_head_roundtrip`,
+    `cbor_decode_head_into_equiv`, `cbor_decode_head_sound`, `cbor_decode_head_det_mt7`), simple/UTF-8
+    checked encoder guards (`cbor_encode_simple_sound`, `cbor_encode_text_utf8_guarded`), single-pass
+    O(1)-call-stack iterative validator, core container/chunk invariants, universal signed-zero
+    `+0.0 == -0.0` wire-decoding, 120-bit canonical hash normalization, commutative nested-map accumulation,
+    shared validator-wide linear rescan-budget (`n * 8 + 256` in stack slot 5, fail-closed `-2`) guard,
+    iterative structural equivalence, and concrete-vector signed-zero validation
+    (`cbor_complete_item_rejects_unsorted_or_dup_key`, `cbor_complete_item_rejects_signed_zero_conflict`,
+    `cbor_validate_mt7_sound`, `cbor_validate_into_exact`, `cbor_validate_sound`,
+    `cbor_scan_indef_rejects_bad_chunks`, `cbor_container_invariants`, `cbor_wrapper_bounds_sound`,
+    `cbor_head_sz_flag_exact`, `cbor_sz_hash_signed_zero_invariant`, `cbor_items_sz_eq_sound`,
+    `cbor_validate_signed_zero_e2e`; normal maps without mixed `+0.0`/`-0.0` keys run zero-alloc single-pass
+    O(n) via `-into`/`-with-stack`, while maps mixing both `+0.0` and `-0.0` keys run an iterative map-close
+    check charged against the validator-wide linear rescan budget with O(1) native call stack), 100%
+    `#print axioms`-audited, plus 31/31 target-pinned real-production semantic mutant kills via
+    [`test-cbor-mutants.aln`](../bench/verify/cbor_checked/test-cbor-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked Protobuf v2/v3 Wire Validator & Checked Encoder (`bench/verify/proto_checked/`):**
   - **Directory / Files:** [`bench/verify/proto_checked/`](../bench/verify/proto_checked/) (`ProtoCheckedExtracted`, `ProtoCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 28
   - **Total Theorems:** 41
-  - **Make Target / Notes:** `make verify-proto-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 44 production roots from [`lib/proto_checked.aln`](../lib/proto_checked.aln) and shared RFC 3629 UTF-8 from [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via [`check-proto-extraction.aln`](../bench/verify/proto_checked/check-proto-extraction.aln), Init-only Lean 4.36.0 proofs against independent textbook Protobuf v2/v3 specifications covering field-number range & reserved `19000..19999` (`proto_field_valid_iff`), wire types `0..5` (`proto_wire_valid_iff`), canonical 1..10-byte varint & 1..5-byte tag sizes (`proto_varint_size_bounds`, `proto_tag_size_bounds`), checked-only scalar `Result` ZigZag64 negative-input rejection, runtime `AVal`/`aRet61` 61-bit ZigZag64 bijection + fail-closed out-of-range guard & full 64-bit `(hi, lo)` limb ZigZag64 bijection (`proto_decode_zigzag64_checked_rejects_neg`, `proto_zigzag64_checked_bijection`, `proto_zigzag64_limbs_bijection`), full 64-bit unsigned varint canonical round-trip (`proto_write_read_varint64_loop`, `proto_encode_decode_varint64_roundtrip`), zero-alloc varint skip equivalence (`proto_scan_varint_skip_loop_equiv`, `proto_scan_varint_skip_equiv`), varint & tag soundness rejecting truncated, >10B, 10th-byte overflow, non-canonical, field-0, reserved, and wire 6/7 (`proto_scan_varint_sound`, `proto_scan_tag_sound`, `proto_encode_decode_tag_roundtrip`), packed fixed32/fixed64 alignment & packed varint `max-items` budget boundary (`proto_packed_fixed_sound`, `proto_packed_varint_budget_sound`), top-level proto2/proto3 message, legacy group stack & wrapper bounds soundness (`proto_validate_message_sound`, `proto_group_invariants`, `proto_valid_rejects_neg_bounds`; zero heap allocs in strict proto3 mode and via `-with-stack`), 100% `#print axioms`-audited, plus 27/27 target-pinned real-production semantic mutant kills via [`test-proto-mutants.aln`](../bench/verify/proto_checked/test-proto-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-proto-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 44 production roots from
+    [`lib/proto_checked.aln`](../lib/proto_checked.aln) and shared RFC 3629 UTF-8 from
+    [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
+    [`check-proto-extraction.aln`](../bench/verify/proto_checked/check-proto-extraction.aln), Init-only Lean
+    4.36.0 proofs against independent textbook Protobuf v2/v3 specifications covering field-number range &
+    reserved `19000..19999` (`proto_field_valid_iff`), wire types `0..5` (`proto_wire_valid_iff`), canonical
+    1..10-byte varint & 1..5-byte tag sizes (`proto_varint_size_bounds`, `proto_tag_size_bounds`),
+    checked-only scalar `Result` ZigZag64 negative-input rejection, runtime `AVal`/`aRet61` 61-bit ZigZag64
+    bijection + fail-closed out-of-range guard & full 64-bit `(hi, lo)` limb ZigZag64 bijection
+    (`proto_decode_zigzag64_checked_rejects_neg`, `proto_zigzag64_checked_bijection`,
+    `proto_zigzag64_limbs_bijection`), full 64-bit unsigned varint canonical round-trip
+    (`proto_write_read_varint64_loop`, `proto_encode_decode_varint64_roundtrip`), zero-alloc varint skip
+    equivalence (`proto_scan_varint_skip_loop_equiv`, `proto_scan_varint_skip_equiv`), varint & tag
+    soundness rejecting truncated, >10B, 10th-byte overflow, non-canonical, field-0, reserved, and wire 6/7
+    (`proto_scan_varint_sound`, `proto_scan_tag_sound`, `proto_encode_decode_tag_roundtrip`), packed
+    fixed32/fixed64 alignment & packed varint `max-items` budget boundary (`proto_packed_fixed_sound`,
+    `proto_packed_varint_budget_sound`), top-level proto2/proto3 message, legacy group stack & wrapper
+    bounds soundness (`proto_validate_message_sound`, `proto_group_invariants`,
+    `proto_valid_rejects_neg_bounds`; zero heap allocs in strict proto3 mode and via `-with-stack`), 100%
+    `#print axioms`-audited, plus 27/27 target-pinned real-production semantic mutant kills via
+    [`test-proto-mutants.aln`](../bench/verify/proto_checked/test-proto-mutants.aln); clean-room
+    checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked MessagePack Wire Validator & Canonical Encoder (`bench/verify/msgpack_checked/`):**
   - **Directory / Files:** [`bench/verify/msgpack_checked/`](../bench/verify/msgpack_checked/) (`MsgpackCheckedExtracted`, `MsgpackCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 40
   - **Total Theorems:** 110
-  - **Make Target / Notes:** `make verify-msgpack-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 68 production roots from [`lib/msgpack_checked.aln`](../lib/msgpack_checked.aln) via [`check-msgpack-extraction.aln`](../bench/verify/msgpack_checked/check-msgpack-extraction.aln), Init-only Lean 4.36.0 proofs (35 public / 105 total in `MsgpackCheckedProof.lean` plus 5 extracted `*_spec` theorems in `MsgpackCheckedExtracted.lean`) covering complete 256-byte format partition (`msgpack_format_byte_partition`), hard rejection of unused `0xc1` (`msgpack_err_0xc1_hard_reject`), canonical minimal-width enforcement across uint/sint/str/bin/array/map/ext (`msgpack_err_uint_canon_exact`, `msgpack_err_sint_canon_exact`, `msgpack_err_str_canon_and_utf8_exact`, `msgpack_err_bin_and_ext_canon_exact`, `msgpack_err_container_canon_and_eof_exact`, `msgpack_ext8_len_canon_exact`), strict RFC 3629 UTF-8 span validation (`msgpack_utf8_step_exact`, `msgpack_utf8_valid_span_iff`, `msgpack_utf8_rejects_all_four_classes`, `msgpack_utf8_accepts_valid_1_2_3_4_byte`), IEEE-754 binary32/binary64 NaN filtering (`msgpack_f32_nan_exact`, `msgpack_f64_nan_exact`, `msgpack_err_float_nan_exact`), O(1)-stack iterative validator soundness, reusable `!i64-vec` stack cleanliness (`0` steady-state GC allocs via `-into`/`-with-stack`), exact container child-count stack push and end-to-end truncated/nested array/map and running nested item-budget `-5` enforcement (`msgpack_val_step_stk_pushes_exact_children`, `msgpack_container_child_count_end_to_end`, `msgpack_nested_budget_end_to_end`), max-depth/max-items/trailing-byte exact error codes and stream propagation (`msgpack_val_loop_sound_and_clean`, `msgpack_validate_into_sound_and_clean`, `msgpack_err_into_bounds_and_eof`, `msgpack_err_depth_and_budget_exact`, `msgpack_err_exact_trailing_and_propagation`, `msgpack_valid_iff_and_neg_bounds`, `msgpack_validate_stream_sound_and_err_propagation`), and 11 canonical checked encoders with exact decode round-trips (`msgpack_encoder_sizes_exact`, `msgpack_encode_nil_bool_roundtrip`, `msgpack_encode_uint_roundtrip`, `msgpack_encode_sint_roundtrip`, `msgpack_encode_str_bin_guarded_roundtrip`, `msgpack_encode_container_ext_hdr_roundtrip`, `msgpack_encode_float_bits_nan_guarded_roundtrip`), 100% `#print axioms`-audited, plus 69/69 target-pinned real-production semantic mutant kills via [`test-msgpack-mutants.aln`](../bench/verify/msgpack_checked/test-msgpack-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-msgpack-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 68 production roots from
+    [`lib/msgpack_checked.aln`](../lib/msgpack_checked.aln) via
+    [`check-msgpack-extraction.aln`](../bench/verify/msgpack_checked/check-msgpack-extraction.aln),
+    Init-only Lean 4.36.0 proofs (35 public / 105 total in `MsgpackCheckedProof.lean` plus 5 extracted
+    `*_spec` theorems in `MsgpackCheckedExtracted.lean`) covering complete 256-byte format partition
+    (`msgpack_format_byte_partition`), hard rejection of unused `0xc1` (`msgpack_err_0xc1_hard_reject`),
+    canonical minimal-width enforcement across uint/sint/str/bin/array/map/ext
+    (`msgpack_err_uint_canon_exact`, `msgpack_err_sint_canon_exact`, `msgpack_err_str_canon_and_utf8_exact`,
+    `msgpack_err_bin_and_ext_canon_exact`, `msgpack_err_container_canon_and_eof_exact`,
+    `msgpack_ext8_len_canon_exact`), strict RFC 3629 UTF-8 span validation (`msgpack_utf8_step_exact`,
+    `msgpack_utf8_valid_span_iff`, `msgpack_utf8_rejects_all_four_classes`,
+    `msgpack_utf8_accepts_valid_1_2_3_4_byte`), IEEE-754 binary32/binary64 NaN filtering
+    (`msgpack_f32_nan_exact`, `msgpack_f64_nan_exact`, `msgpack_err_float_nan_exact`), O(1)-stack iterative
+    validator soundness, reusable `!i64-vec` stack cleanliness (`0` steady-state GC allocs via
+    `-into`/`-with-stack`), exact container child-count stack push and end-to-end truncated/nested array/map
+    and running nested item-budget `-5` enforcement (`msgpack_val_step_stk_pushes_exact_children`,
+    `msgpack_container_child_count_end_to_end`, `msgpack_nested_budget_end_to_end`),
+    max-depth/max-items/trailing-byte exact error codes and stream propagation
+    (`msgpack_val_loop_sound_and_clean`, `msgpack_validate_into_sound_and_clean`,
+    `msgpack_err_into_bounds_and_eof`, `msgpack_err_depth_and_budget_exact`,
+    `msgpack_err_exact_trailing_and_propagation`, `msgpack_valid_iff_and_neg_bounds`,
+    `msgpack_validate_stream_sound_and_err_propagation`), and 11 canonical checked encoders with exact
+    decode round-trips (`msgpack_encoder_sizes_exact`, `msgpack_encode_nil_bool_roundtrip`,
+    `msgpack_encode_uint_roundtrip`, `msgpack_encode_sint_roundtrip`,
+    `msgpack_encode_str_bin_guarded_roundtrip`, `msgpack_encode_container_ext_hdr_roundtrip`,
+    `msgpack_encode_float_bits_nan_guarded_roundtrip`), 100% `#print axioms`-audited, plus 69/69
+    target-pinned real-production semantic mutant kills via
+    [`test-msgpack-mutants.aln`](../bench/verify/msgpack_checked/test-msgpack-mutants.aln); clean-room
+    checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 7515/7519 JWS/JWT & Base64URL Auth Codec (`bench/verify/jwt_checked/`):**
   - **Directory / Files:** [`bench/verify/jwt_checked/`](../bench/verify/jwt_checked/) (`JwtCheckedExtracted`, `JwtCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 47
   - **Total Theorems:** 110
-  - **Make Target / Notes:** `make verify-jwt-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 65 production roots from [`lib/jwt_checked.aln`](../lib/jwt_checked.aln) via [`check-jwt-extraction.aln`](../bench/verify/jwt_checked/check-jwt-extraction.aln), Init-only Lean 4.36.0 proofs (37 public / 100 total in `JwtCheckedProof.lean` plus 10 extracted `*_spec` theorems in `JwtCheckedExtracted.lean`) covering RFC 4648 Section 5 strict unpadded Base64URL bijection, trailing-bit non-malleability, error propagation, and exact encode/decode inverse (`b64url_char_val_exact`, `b64url_char_val_rejects_illegal`, `b64url_val_char_bijection`, `b64url_decoded_len_exact`, `b64url_encoded_len_exact`, `b64url_validate_span_sound`, `b64url_non_malleability`, `b64url_decode_error_propagation`, `b64url_encode_error_propagation`, `b64url_encode_decode_inverse`), universal `alg:none` impossibility across all `allowed-alg-mask : Int` including JSON case and Unicode-escaped variants (`jwt_alg_mask_exact`, `jwt_alg_allowed_out_of_range_false`, `jwt_alg_allowed_bit_exact`, `jwt_finish_alg_none_impossible`, `jwt_validate_json_object_none_mask_indep`, `json_str_tag_none_all_cases`, `jwt_alg_none_json_impossible`, `jwt_alg_none_escaped_impossible`, `jwt_compact_alg_none_impossible`), strict RFC 8259 streaming JSON object + RFC 8259 SP/HT/LF/CR whitespace (rejecting VT/FF) + all 13 JWS algorithms + RFC 3629 UTF-8 (`jwt_json_alg_errors_exact`, `jwt_json_all_13_algs_exact`, `jwt_json_rfc8259_strict_exact`, `jwt_json_ws_rfc8259_exact`, `jwt_utf8_rfc3629_exact`), strict `flags` bounds `0..15`, 61-bit fixnum overflow guards, exact segment-based 16 MiB scratch sizing, and universal cap monotonicity (`jwt_flags_bounds_exact`, `jwt_size_helpers_61bit_overflow_exact`, `jwt_compact_cap_monotone`, `jwt_compact_scratch_sizing_exact`), exact 3-segment compact framing, reusable zero-alloc `-into` scratch cleanliness (`jwt_scratch_new_clean`, `jwt_split_compact_exact`, `jwt_validate_into_preserves_clean_scratch`, `jwt_validate_into_sound`), wrapper error propagation and all 17 exact error codes `-1..-17` (`jwt_wrapper_propagation`, `jwt_all_17_error_codes_pinned`), RFC 7515 Appendix A.1 vector (`jwt_rfc7515_appendix_a1_exact`), and checked compact encoder round-trip + field recovery (`jwt_encode_compact_errors_exact`, `jwt_encode_validate_roundtrip_recovery`), 100% `#print axioms`-audited, plus 70/70 target-pinned real-production semantic mutant kills via [`test-jwt-mutants.aln`](../bench/verify/jwt_checked/test-jwt-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-jwt-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 65 production roots from
+    [`lib/jwt_checked.aln`](../lib/jwt_checked.aln) via
+    [`check-jwt-extraction.aln`](../bench/verify/jwt_checked/check-jwt-extraction.aln), Init-only Lean
+    4.36.0 proofs (37 public / 100 total in `JwtCheckedProof.lean` plus 10 extracted `*_spec` theorems in
+    `JwtCheckedExtracted.lean`) covering RFC 4648 Section 5 strict unpadded Base64URL bijection,
+    trailing-bit non-malleability, error propagation, and exact encode/decode inverse
+    (`b64url_char_val_exact`, `b64url_char_val_rejects_illegal`, `b64url_val_char_bijection`,
+    `b64url_decoded_len_exact`, `b64url_encoded_len_exact`, `b64url_validate_span_sound`,
+    `b64url_non_malleability`, `b64url_decode_error_propagation`, `b64url_encode_error_propagation`,
+    `b64url_encode_decode_inverse`), universal `alg:none` impossibility across all `allowed-alg-mask : Int`
+    including JSON case and Unicode-escaped variants (`jwt_alg_mask_exact`,
+    `jwt_alg_allowed_out_of_range_false`, `jwt_alg_allowed_bit_exact`, `jwt_finish_alg_none_impossible`,
+    `jwt_validate_json_object_none_mask_indep`, `json_str_tag_none_all_cases`,
+    `jwt_alg_none_json_impossible`, `jwt_alg_none_escaped_impossible`, `jwt_compact_alg_none_impossible`),
+    strict RFC 8259 streaming JSON object + RFC 8259 SP/HT/LF/CR whitespace (rejecting VT/FF) + all 13 JWS
+    algorithms + RFC 3629 UTF-8 (`jwt_json_alg_errors_exact`, `jwt_json_all_13_algs_exact`,
+    `jwt_json_rfc8259_strict_exact`, `jwt_json_ws_rfc8259_exact`, `jwt_utf8_rfc3629_exact`), strict `flags`
+    bounds `0..15`, 61-bit fixnum overflow guards, exact segment-based 16 MiB scratch sizing, and universal
+    cap monotonicity (`jwt_flags_bounds_exact`, `jwt_size_helpers_61bit_overflow_exact`,
+    `jwt_compact_cap_monotone`, `jwt_compact_scratch_sizing_exact`), exact 3-segment compact framing,
+    reusable zero-alloc `-into` scratch cleanliness (`jwt_scratch_new_clean`, `jwt_split_compact_exact`,
+    `jwt_validate_into_preserves_clean_scratch`, `jwt_validate_into_sound`), wrapper error propagation and
+    all 17 exact error codes `-1..-17` (`jwt_wrapper_propagation`, `jwt_all_17_error_codes_pinned`), RFC
+    7515 Appendix A.1 vector (`jwt_rfc7515_appendix_a1_exact`), and checked compact encoder round-trip +
+    field recovery (`jwt_encode_compact_errors_exact`, `jwt_encode_validate_roundtrip_recovery`), 100%
+    `#print axioms`-audited, plus 70/70 target-pinned real-production semantic mutant kills via
+    [`test-jwt-mutants.aln`](../bench/verify/jwt_checked/test-jwt-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9110/9112 HTTP/1.1 Wire & Anti-Smuggling Codec (`bench/verify/http1_checked/`):**
   - **Directory / Files:** [`bench/verify/http1_checked/`](../bench/verify/http1_checked/) (`Http1CheckedExtracted`, `Http1CheckedProof`)
   - **Files:** 2
@@ -957,193 +1822,1686 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 2
   - **Public Theorems:** 52
   - **Total Theorems:** 95
-  - **Make Target / Notes:** `make verify-uri-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 85 production roots from [`lib/uri_checked.aln`](../lib/uri_checked.aln) via [`check-uri-extraction.aln`](../bench/verify/uri_checked/check-uri-extraction.aln), Init-only Lean 4.36.0 proofs (38 public / 81 total in `UriCheckedProof.lean` plus 14 extracted `*_spec` theorems in `UriCheckedExtracted.lean`). **Universal theorems:** metadata error clearing, flags `0..31` bounds, direct `-into` soundness, wrapper propagation, cap monotonicity, reused-metadata overwrite independence and nonzero-offset span bounds, and 61-bit fixnum range safety (`uri_meta_fail_clears_all_spans`, `uri_flags_bounds_exact`, `uri_validate_into_sound`, `uri_wrapper_propagation`, `uri_cap_monotonicity`, `uri_validate_into_reused_and_spans_universal`, `uri_61bit_range_safety_universal`), RFC 3986 unreserved/illegal-byte classification and backslash/CTL/SP/non-ASCII rejection (`uri_unreserved_exact`, `uri_illegal_byte_exact`, `uri_backslash_ctl_impossibility`), dangerous-scheme impossibility for `javascript`/`data`/`file`/`gopher`/`vbscript` over arbitrary trailing bytes and all `allowed-scheme-mask : Int` (`uri_dangerous_scheme_universal`, `uri_dangerous_scheme_prefix_impossibility`), mandatory-`//` authority for network schemes (`uri_mandatory_authority_universal`), ambiguous numeric/hex/octal and `%` in `reg-name` host rejection across all schemes (`uri_ambiguous_numeric_host_universal`), `@`-userinfo anti-SSRF (`uri_userinfo_at_ssrf_universal`), and path-traversal segment rejection (`uri_path_traversal_universal`). **Concrete end-to-end / witness theorems:** metadata init and scheme masks (`uri_meta_new_exact`, `uri_scheme_mask_exact`, `uri_scheme_allowed_exact`), percent-encoding grammar (`uri_validate_pct_exact`), scheme classification and dangerous-scheme examples (`uri_scheme_classify_exact`, `uri_dangerous_scheme_impossibility`), IPv4/IPv6-only/LDH/port examples (`uri_ipv4_strict_sound`, `uri_ipv6_strict_sound`, `uri_hostname_ldh_strict_sound`, `uri_port_strict_sound`), anti-SSRF, traversal, mandatory-authority, numeric/percent-host, and nonzero-offset witnesses (`uri_userinfo_at_ssrf_impossibility`, `uri_path_traversal_impossibility`, `uri_mandatory_authority_witnesses`, `uri_host_last_label_numeric_exact`, `uri_ambiguous_host_witnesses`, `uri_validate_into_nonzero_offset_witnesses`), all 15 exact error codes `-1..-15` and 61-bit boundary checks (`uri_all_15_error_codes_pinned`, `uri_size_helpers_61bit_overflow_exact`), and canonical percent + origin URI checked encoder validation and 12-slot metadata round-trip recovery (`uri_pct_encode_canonical_exact`, `uri_encode_origin_errors_exact`, `uri_end_to_end_structural_validation`, `uri_encode_origin_roundtrip_recovery`); 100% `#print axioms`-audited, plus 75/75 target-pinned strictly non-equivalent real-production semantic mutant kills via [`test-uri-mutants.aln`](../bench/verify/uri_checked/test-uri-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-uri-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 85 production roots from
+    [`lib/uri_checked.aln`](../lib/uri_checked.aln) via
+    [`check-uri-extraction.aln`](../bench/verify/uri_checked/check-uri-extraction.aln), Init-only Lean
+    4.36.0 proofs (38 public / 81 total in `UriCheckedProof.lean` plus 14 extracted `*_spec` theorems in
+    `UriCheckedExtracted.lean`). **Universal theorems:** metadata error clearing, flags `0..31` bounds,
+    direct `-into` soundness, wrapper propagation, cap monotonicity, reused-metadata overwrite independence
+    and nonzero-offset span bounds, and 61-bit fixnum range safety (`uri_meta_fail_clears_all_spans`,
+    `uri_flags_bounds_exact`, `uri_validate_into_sound`, `uri_wrapper_propagation`, `uri_cap_monotonicity`,
+    `uri_validate_into_reused_and_spans_universal`, `uri_61bit_range_safety_universal`), RFC 3986
+    unreserved/illegal-byte classification and backslash/CTL/SP/non-ASCII rejection (`uri_unreserved_exact`,
+    `uri_illegal_byte_exact`, `uri_backslash_ctl_impossibility`), dangerous-scheme impossibility for
+    `javascript`/`data`/`file`/`gopher`/`vbscript` over arbitrary trailing bytes and all
+    `allowed-scheme-mask : Int` (`uri_dangerous_scheme_universal`,
+    `uri_dangerous_scheme_prefix_impossibility`), mandatory-`//` authority for network schemes
+    (`uri_mandatory_authority_universal`), ambiguous numeric/hex/octal and `%` in `reg-name` host rejection
+    across all schemes (`uri_ambiguous_numeric_host_universal`), `@`-userinfo anti-SSRF
+    (`uri_userinfo_at_ssrf_universal`), and path-traversal segment rejection
+    (`uri_path_traversal_universal`). **Concrete end-to-end / witness theorems:** metadata init and scheme
+    masks (`uri_meta_new_exact`, `uri_scheme_mask_exact`, `uri_scheme_allowed_exact`), percent-encoding
+    grammar (`uri_validate_pct_exact`), scheme classification and dangerous-scheme examples
+    (`uri_scheme_classify_exact`, `uri_dangerous_scheme_impossibility`), IPv4/IPv6-only/LDH/port examples
+    (`uri_ipv4_strict_sound`, `uri_ipv6_strict_sound`, `uri_hostname_ldh_strict_sound`,
+    `uri_port_strict_sound`), anti-SSRF, traversal, mandatory-authority, numeric/percent-host, and
+    nonzero-offset witnesses (`uri_userinfo_at_ssrf_impossibility`, `uri_path_traversal_impossibility`,
+    `uri_mandatory_authority_witnesses`, `uri_host_last_label_numeric_exact`,
+    `uri_ambiguous_host_witnesses`, `uri_validate_into_nonzero_offset_witnesses`), all 15 exact error codes
+    `-1..-15` and 61-bit boundary checks (`uri_all_15_error_codes_pinned`,
+    `uri_size_helpers_61bit_overflow_exact`), and canonical percent + origin URI checked encoder validation
+    and 12-slot metadata round-trip recovery (`uri_pct_encode_canonical_exact`,
+    `uri_encode_origin_errors_exact`, `uri_end_to_end_structural_validation`,
+    `uri_encode_origin_roundtrip_recovery`); 100% `#print axioms`-audited, plus 75/75 target-pinned strictly
+    non-equivalent real-production semantic mutant kills via
+    [`test-uri-mutants.aln`](../bench/verify/uri_checked/test-uri-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked RFC 7468 PEM Armor & Non-Malleable Base64 Codec (`bench/verify/pem_checked/`):**
   - **Directory / Files:** [`bench/verify/pem_checked/`](../bench/verify/pem_checked/) (`PemCheckedExtracted`, `PemCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 37
   - **Total Theorems:** 71
-  - **Make Target / Notes:** `make verify-pem-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 93 production roots from [`lib/pem_checked.aln`](../lib/pem_checked.aln) via [`check-pem-extraction.aln`](../bench/verify/pem_checked/check-pem-extraction.aln), Init-only Lean 4.36.0 proofs (25 public / 59 total in `PemCheckedProof.lean` plus 12 extracted `*_spec` theorems in `PemCheckedExtracted.lean`, proving termination of all 18 recursive loops). **Universal theorems:** metadata init, RFC 4648 Standard Base64 bijection and illegal-byte rejection, non-malleable zero trailing pad bits `-10`, `flags` `0..15` bounds, undersized-meta rejection, reused-metadata overwrite independence, wrapper propagation (`pem_meta_new_exact`, `pem_b64_std_bijection_universal`, `pem_b64_trailing_bits_impossibility_universal`, `pem_flags_bounds_universal`, `pem_validate_into_undersized_meta_universal`, `pem_validate_into_reused_overwrite_universal`, `pem_wrapper_propagation_universal`), exact BEGIN/END label-mismatch impossibility `-7`, strict uppercase ASCII RFC 7468 Section 3 label profile (`A-Z`, `0-9`, single interior SP or `-`) allowlist `-8` and classifier `1..9`, 61-bit fixnum range safety, `max-pem`/`max-der` cap monotonicity including split-`-----END`, destination-unchanged error safety on `pem-encode-into`/`pem-decode-into`, and universal termination/fuel-independence for all 6 fast-path loops (`pem_label_mismatch_impossibility_universal`, `pem_label_allowlist_and_classifier_universal`, `pem_validate_label_disallowed_universal`, `pem_61bit_fixnum_range_safety_universal`, `pem_cap_monotonicity_universal`, `pem_encode_into_error_unchanged_universal`, `pem_decode_into_error_unchanged_universal`, `pem_match_str_loop_terminates_universal`, `pem_val_line64_ok_terminates_universal`, `pem_val_lines64_loop_terminates_universal`, `pem_dec4_flat_terminates_universal`, `pem_copy_str_loop_terminates_universal`, `pem_enc3_flat_terminates_universal`). **Concrete end-to-end / witness theorems:** all 13 exact error codes `-1..-13`, RFC 7468 labels/flags/multi-PEM stepping, streaming `pem-decode-into` byte recovery, full `pem-encode-into -> pem-validate-into -> pem-decode-into` round-trip recovery including 64-col SWAR+LUT lines, and fast-path edge cases (`pem_all_13_error_codes_pinned_witnesses`, `pem_rfc7468_labels_and_flags_witnesses`, `pem_decode_into_byte_recovery_witnesses`, `pem_encode_validate_decode_roundtrip_witnesses`, `pem_fast_path_edge_cases_witnesses`); 100% `#print axioms`-audited, plus 83/83 target-pinned strictly non-equivalent real-production semantic mutant kills via [`test-pem-mutants.aln`](../bench/verify/pem_checked/test-pem-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-pem-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 93 production roots from
+    [`lib/pem_checked.aln`](../lib/pem_checked.aln) via
+    [`check-pem-extraction.aln`](../bench/verify/pem_checked/check-pem-extraction.aln), Init-only Lean
+    4.36.0 proofs (25 public / 59 total in `PemCheckedProof.lean` plus 12 extracted `*_spec` theorems in
+    `PemCheckedExtracted.lean`, proving termination of all 18 recursive loops). **Universal theorems:**
+    metadata init, RFC 4648 Standard Base64 bijection and illegal-byte rejection, non-malleable zero
+    trailing pad bits `-10`, `flags` `0..15` bounds, undersized-meta rejection, reused-metadata overwrite
+    independence, wrapper propagation (`pem_meta_new_exact`, `pem_b64_std_bijection_universal`,
+    `pem_b64_trailing_bits_impossibility_universal`, `pem_flags_bounds_universal`,
+    `pem_validate_into_undersized_meta_universal`, `pem_validate_into_reused_overwrite_universal`,
+    `pem_wrapper_propagation_universal`), exact BEGIN/END label-mismatch impossibility `-7`, strict
+    uppercase ASCII RFC 7468 Section 3 label profile (`A-Z`, `0-9`, single interior SP or `-`) allowlist
+    `-8` and classifier `1..9`, 61-bit fixnum range safety, `max-pem`/`max-der` cap monotonicity including
+    split-`-----END`, destination-unchanged error safety on `pem-encode-into`/`pem-decode-into`, and
+    universal termination/fuel-independence for all 6 fast-path loops
+    (`pem_label_mismatch_impossibility_universal`, `pem_label_allowlist_and_classifier_universal`,
+    `pem_validate_label_disallowed_universal`, `pem_61bit_fixnum_range_safety_universal`,
+    `pem_cap_monotonicity_universal`, `pem_encode_into_error_unchanged_universal`,
+    `pem_decode_into_error_unchanged_universal`, `pem_match_str_loop_terminates_universal`,
+    `pem_val_line64_ok_terminates_universal`, `pem_val_lines64_loop_terminates_universal`,
+    `pem_dec4_flat_terminates_universal`, `pem_copy_str_loop_terminates_universal`,
+    `pem_enc3_flat_terminates_universal`). **Concrete end-to-end / witness theorems:** all 13 exact error
+    codes `-1..-13`, RFC 7468 labels/flags/multi-PEM stepping, streaming `pem-decode-into` byte recovery,
+    full `pem-encode-into -> pem-validate-into -> pem-decode-into` round-trip recovery including 64-col
+    SWAR+LUT lines, and fast-path edge cases (`pem_all_13_error_codes_pinned_witnesses`,
+    `pem_rfc7468_labels_and_flags_witnesses`, `pem_decode_into_byte_recovery_witnesses`,
+    `pem_encode_validate_decode_roundtrip_witnesses`, `pem_fast_path_edge_cases_witnesses`); 100%
+    `#print axioms`-audited, plus 83/83 target-pinned strictly non-equivalent real-production semantic
+    mutant kills via [`test-pem-mutants.aln`](../bench/verify/pem_checked/test-pem-mutants.aln);
+    clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 5280 X.509 v3 DER Certificate Anti-CVE Codec (`bench/verify/x509_checked/`):**
   - **Directory / Files:** [`bench/verify/x509_checked/`](../bench/verify/x509_checked/) (`X509CheckedExtracted`, `X509CheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 38
   - **Total Theorems:** 71
-  - **Make Target / Notes:** `make verify-x509-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 125 production roots from [`lib/x509_checked.aln`](../lib/x509_checked.aln) via [`check-x509-extraction.aln`](../bench/verify/x509_checked/check-x509-extraction.aln), Init-only Lean 4.36.0 proofs (22 public / 55 total in `X509CheckedProof.lean` plus 16 extracted `*_spec` theorems in `X509CheckedExtracted.lean`). **Universal theorems:** metadata init/clearing, `flags` `0..7` bounds, DER length, universal-tag (forbidding X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`, and primitive `0x10`/`0x11`), and schema-less DER primitive content non-malleability (BOOLEAN `0x00`/`0xFF`, minimal INTEGER & ENUMERATED `0x0A`, BIT STRING, NULL, OID, RELATIVE-OID `0x0D`, RFC 3629 non-NUL UTF8String, NumericString `0x12`, X.680 PrintableString, ITU-T T.61 TeletexString `0x14` repertoire with diacritic+base pairing rejecting unassigned `0x23`/NUL/DEL/C1/`0xFF`, IA5/Visible strings, BMPString `0x1E` non-NUL/non-surrogate UTF-16BE scalars, and UniversalString `0x1C` non-NUL/non-surrogate UCS-4 scalars `<= U+10FFFF`; schema-dependent open-type `SET OF` order inside opaque `0x31` and fractional time syntax require schema knowledge and are outside schema-less checking), undersized-meta rejection, reused-metadata overwrite independence, explicit v1 `[0] 0` & `FLAG-REQUIRE-V3` rejection `-6`, byte-exact `tbs.signature == outer.signatureAlgorithm` algorithm-substitution impossibility `-7`, structural `O(n)` DER `Name` RDN `SET OF` X.690 Section 11.6 non-decreasing byte ordering + strict RFC 3629 UTF-8 / character-repertoire & scalar validity + Subject NUL rejection (UTF8/Numeric/Printable/Teletex/IA5/Visible/BMP/Universal strings) + non-empty `issuer` + empty-`subject` critical-SAN + `AlgorithmIdentifier` parameter validation `-5`, v1/v2 extension & unique-ID version gating `-8`, strict positive `<= 20`-octet DER serial numbers `-9`, RFC 5280 `Validity` calendar/leap-year & `notBefore <= notAfter` chronological enforcement `-10`, `BasicConstraints` DER default & `pathLen` coherence `-12`, canonical X.690 Section 11.2.2 `KeyUsage` NamedBitList bits `0..8` & `keyCertSign`/`pathLen` coherence `-13`, fail-closed critical extensions recognizing and validating only `{BasicConstraints, KeyUsage, SAN, EKU}` `-14`, deep DER `GeneralName` checks (rejecting constructed `0xA2`/`0xA7`, validating `directoryName` via `validate-name`, `otherName` OID+`[0]` with schema-less primitive checks, `ediPartyName` optional `[0]`+mandatory `[1]`, bounded-depth `x400Address` incl. depth-first empty constructed rejection, printable ASCII `rfc822Name`/`URI`, CVE-2009-2408 SAN `dNSName` NUL-byte impossibility & `{4, 16}` `iPAddress` lengths) `-15`, 61-bit fixnum range safety, cap monotonicity, and wrapper propagation (`x509_meta_new_exact`, `x509_meta_fail_clears_all_spans`, `x509_flags_bounds_exact`, `x509_der_read_len_nonmalleable_universal`, `x509_validate_into_undersized_meta_universal`, `x509_validate_into_reused_overwrite_universal`, `x509_version_explicit_v1_and_reqv3_universal`, `x509_alg_substitution_impossibility_universal`, `x509_name_and_alg_id_strict_universal`, `x509_v1_v2_version_gated_fields_universal`, `x509_serial_strict_universal`, `x509_validity_inverted_and_calendar_universal`, `x509_basic_constraints_rules_universal`, `x509_key_cert_sign_without_ca_universal`, `x509_unknown_critical_ext_universal`, `x509_san_nul_cve_2009_2408_and_ip_universal`, `x509_61bit_range_safety_universal`, `x509_cap_monotonicity_universal`, `x509_wrapper_propagation_universal`). **Concrete end-to-end / witness theorems:** all 15 exact error codes `-1..-15` incl. duplicate extension OID `-11`, valid v1/v3 CA & leaf certificates across all 16 metadata slots, and checked DER builder round-trips + error-unchanged destination safety (`x509_all_15_error_codes_pinned`, `x509_end_to_end_valid_certs_witnesses`, `x509_encoders_roundtrip_and_untouched_witnesses`); 100% `#print axioms`-audited, plus 102/102 target-pinned strictly non-equivalent real-production semantic mutant kills via [`test-x509-mutants.aln`](../bench/verify/x509_checked/test-x509-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-x509-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 125 production roots from
+    [`lib/x509_checked.aln`](../lib/x509_checked.aln) via
+    [`check-x509-extraction.aln`](../bench/verify/x509_checked/check-x509-extraction.aln), Init-only Lean
+    4.36.0 proofs (22 public / 55 total in `X509CheckedProof.lean` plus 16 extracted `*_spec` theorems in
+    `X509CheckedExtracted.lean`). **Universal theorems:** metadata init/clearing, `flags` `0..7` bounds, DER
+    length, universal-tag (forbidding X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`,
+    and primitive `0x10`/`0x11`), and schema-less DER primitive content non-malleability (BOOLEAN
+    `0x00`/`0xFF`, minimal INTEGER & ENUMERATED `0x0A`, BIT STRING, NULL, OID, RELATIVE-OID `0x0D`, RFC 3629
+    non-NUL UTF8String, NumericString `0x12`, X.680 PrintableString, ITU-T T.61 TeletexString `0x14`
+    repertoire with diacritic+base pairing rejecting unassigned `0x23`/NUL/DEL/C1/`0xFF`, IA5/Visible
+    strings, BMPString `0x1E` non-NUL/non-surrogate UTF-16BE scalars, and UniversalString `0x1C`
+    non-NUL/non-surrogate UCS-4 scalars `<= U+10FFFF`; schema-dependent open-type `SET OF` order inside
+    opaque `0x31` and fractional time syntax require schema knowledge and are outside schema-less checking),
+    undersized-meta rejection, reused-metadata overwrite independence, explicit v1 `[0] 0` &
+    `FLAG-REQUIRE-V3` rejection `-6`, byte-exact `tbs.signature == outer.signatureAlgorithm`
+    algorithm-substitution impossibility `-7`, structural `O(n)` DER `Name` RDN `SET OF` X.690 Section 11.6
+    non-decreasing byte ordering + strict RFC 3629 UTF-8 / character-repertoire & scalar validity + Subject
+    NUL rejection (UTF8/Numeric/Printable/Teletex/IA5/Visible/BMP/Universal strings) + non-empty `issuer` +
+    empty-`subject` critical-SAN + `AlgorithmIdentifier` parameter validation `-5`, v1/v2 extension &
+    unique-ID version gating `-8`, strict positive `<= 20`-octet DER serial numbers `-9`, RFC 5280
+    `Validity` calendar/leap-year & `notBefore <= notAfter` chronological enforcement `-10`,
+    `BasicConstraints` DER default & `pathLen` coherence `-12`, canonical X.690 Section 11.2.2 `KeyUsage`
+    NamedBitList bits `0..8` & `keyCertSign`/`pathLen` coherence `-13`, fail-closed critical extensions
+    recognizing and validating only `{BasicConstraints, KeyUsage, SAN, EKU}` `-14`, deep DER `GeneralName`
+    checks (rejecting constructed `0xA2`/`0xA7`, validating `directoryName` via `validate-name`, `otherName`
+    OID+`[0]` with schema-less primitive checks, `ediPartyName` optional `[0]`+mandatory `[1]`,
+    bounded-depth `x400Address` incl. depth-first empty constructed rejection, printable ASCII
+    `rfc822Name`/`URI`, CVE-2009-2408 SAN `dNSName` NUL-byte impossibility & `{4, 16}` `iPAddress` lengths)
+    `-15`, 61-bit fixnum range safety, cap monotonicity, and wrapper propagation (`x509_meta_new_exact`,
+    `x509_meta_fail_clears_all_spans`, `x509_flags_bounds_exact`,
+    `x509_der_read_len_nonmalleable_universal`, `x509_validate_into_undersized_meta_universal`,
+    `x509_validate_into_reused_overwrite_universal`, `x509_version_explicit_v1_and_reqv3_universal`,
+    `x509_alg_substitution_impossibility_universal`, `x509_name_and_alg_id_strict_universal`,
+    `x509_v1_v2_version_gated_fields_universal`, `x509_serial_strict_universal`,
+    `x509_validity_inverted_and_calendar_universal`, `x509_basic_constraints_rules_universal`,
+    `x509_key_cert_sign_without_ca_universal`, `x509_unknown_critical_ext_universal`,
+    `x509_san_nul_cve_2009_2408_and_ip_universal`, `x509_61bit_range_safety_universal`,
+    `x509_cap_monotonicity_universal`, `x509_wrapper_propagation_universal`). **Concrete end-to-end /
+    witness theorems:** all 15 exact error codes `-1..-15` incl. duplicate extension OID `-11`, valid v1/v3
+    CA & leaf certificates across all 16 metadata slots, and checked DER builder round-trips +
+    error-unchanged destination safety (`x509_all_15_error_codes_pinned`,
+    `x509_end_to_end_valid_certs_witnesses`, `x509_encoders_roundtrip_and_untouched_witnesses`);
+    100% `#print axioms`-audited, plus 102/102 target-pinned strictly non-equivalent real-production
+    semantic mutant kills via [`test-x509-mutants.aln`](../bench/verify/x509_checked/test-x509-mutants.aln);
+    clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9052 / RFC 9053 / RFC 8392 COSE_Sign1, COSE_Mac0 & CWT Claims Anti-CVE Codec (`bench/verify/cose_checked/`):**
   - **Directory / Files:** [`bench/verify/cose_checked/`](../bench/verify/cose_checked/) (`CoseCheckedExtracted`, `CoseCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 40
   - **Total Theorems:** 46
-  - **Make Target / Notes:** `make verify-cose-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 107 production roots from [`lib/cose_checked.aln`](../lib/cose_checked.aln) via [`check-cose-extraction.aln`](../bench/verify/cose_checked/check-cose-extraction.aln), Init-only Lean 4.36.0 proofs (30 public / 36 total in `CoseCheckedProof.lean` plus 10 extracted `*_spec` theorems in `CoseCheckedExtracted.lean`). **Universal theorems:** stale-slot metadata clearing, strict `flags` `0..15` and `alg-mask` `1..1023` rejection, OOB span / `max-payload` and empty-input rejection, 61-bit fixnum packing bounds, algorithm bitset bounds & round-trip, `COSE_Sign1` forbidding MAC algorithms and `COSE_Mac0` forbidding signature algorithms, disallowed-alg `-9` rejection, exact signature/MAC byte-length characterization per algorithm, RFC 8949 canonical float16 NaN sign-bit rejection (`0xfe00`), unprotected `alg` & `crit` prohibition, protected `crit` gating without `FLAG-ALLOW-CRIT`, 16 MiB encoder wire-cap enforcement, and destination-unchanged error safety on `cose-encode-{sig,mac}-structure-into`, `cose-encode-sign1-into`, and `cose-encode-mac0-into` (`cose_meta_fail_clears_stale_slots`, `cose_validate_invalid_flags_rejected`, `cose_validate_invalid_alg_mask_rejected`, `cose_validate_oob_span_or_max_payload_rejected`, `cose_validate_empty_input_rejected`, `cose_pack_fix61_bounds`, `cose_alg_bit_bounds_and_roundtrip`, `cose_sign1_forbids_mac_algs`, `cose_mac0_forbids_sig_algs`, `cose_disallowed_alg_rejected_with_neg9`, `cose_alg_sig_len_exact_characterization`, `cose_float16_canon_nan_rejects_neg_nan`, `cose_unprot_alg_and_crit_forbidden`, `cose_prot_crit_forbidden_without_flag`, `cose_encode_sig_mac_error_leaves_dst_untouched`, `cose_encode_total_16m_wire_cap`, `cose_encode_sign1_error_leaves_dst_untouched`, `cose_encode_mac0_error_leaves_dst_untouched`). **Concrete end-to-end / witness theorems:** valid ES256/EdDSA `COSE_Sign1`, HMAC-256 `COSE_Mac0`, deterministic CWT claims map, negative float16 NaN rejection, header shadowing & unprotected `alg` CVE, alg confusion & bad signature length CVE, forbidden `crit` & detached payload rejection, and canonical `Sig_structure`/`MAC_structure`/`COSE_Sign1`/`COSE_Mac0` encoder round-trips (`witness_valid_es256_sign1`, `witness_valid_eddsa_sign1`, `witness_valid_hmac256_mac0`, `witness_valid_cwt_claims_map`, `witness_float16_nan_0xfe00_rejected`, `witness_cve_header_shadowing_and_unprot_alg`, `witness_cve_alg_confusion_and_bad_sig_len`, `witness_cve_forbidden_crit_and_detached_payload`, `witness_encode_sig_structure_roundtrip`, `witness_encode_mac_structure_roundtrip`, `witness_encode_sign1_roundtrip`, `witness_encode_mac0_roundtrip`); 100% `#print axioms`-audited, plus 88/88 target-pinned strictly non-equivalent real-production semantic mutant kills via [`test-cose-mutants.aln`](../bench/verify/cose_checked/test-cose-mutants.aln). Scope note: `FLAG-VALIDATE-CWT` (bit 4) enforces the integer-keyed structural deterministic CBOR CWT map profile (strictly canonical integer claim keys per RFC 8392/8949, rejecting text claim keys with `-10`; skipped when payload is detached `nil`); callers must still validate semantic claim value types (such as numeric `exp`/`nbf`/`iat`), clock bounds, and cryptographic signature/MAC verification; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-cose-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 107 production roots from
+    [`lib/cose_checked.aln`](../lib/cose_checked.aln) via
+    [`check-cose-extraction.aln`](../bench/verify/cose_checked/check-cose-extraction.aln), Init-only Lean
+    4.36.0 proofs (30 public / 36 total in `CoseCheckedProof.lean` plus 10 extracted `*_spec` theorems in
+    `CoseCheckedExtracted.lean`). **Universal theorems:** stale-slot metadata clearing, strict `flags`
+    `0..15` and `alg-mask` `1..1023` rejection, OOB span / `max-payload` and empty-input rejection, 61-bit
+    fixnum packing bounds, algorithm bitset bounds & round-trip, `COSE_Sign1` forbidding MAC algorithms and
+    `COSE_Mac0` forbidding signature algorithms, disallowed-alg `-9` rejection, exact signature/MAC
+    byte-length characterization per algorithm, RFC 8949 canonical float16 NaN sign-bit rejection
+    (`0xfe00`), unprotected `alg` & `crit` prohibition, protected `crit` gating without `FLAG-ALLOW-CRIT`,
+    16 MiB encoder wire-cap enforcement, and destination-unchanged error safety on
+    `cose-encode-{sig,mac}-structure-into`, `cose-encode-sign1-into`, and `cose-encode-mac0-into`
+    (`cose_meta_fail_clears_stale_slots`, `cose_validate_invalid_flags_rejected`,
+    `cose_validate_invalid_alg_mask_rejected`, `cose_validate_oob_span_or_max_payload_rejected`,
+    `cose_validate_empty_input_rejected`, `cose_pack_fix61_bounds`, `cose_alg_bit_bounds_and_roundtrip`,
+    `cose_sign1_forbids_mac_algs`, `cose_mac0_forbids_sig_algs`, `cose_disallowed_alg_rejected_with_neg9`,
+    `cose_alg_sig_len_exact_characterization`, `cose_float16_canon_nan_rejects_neg_nan`,
+    `cose_unprot_alg_and_crit_forbidden`, `cose_prot_crit_forbidden_without_flag`,
+    `cose_encode_sig_mac_error_leaves_dst_untouched`, `cose_encode_total_16m_wire_cap`,
+    `cose_encode_sign1_error_leaves_dst_untouched`, `cose_encode_mac0_error_leaves_dst_untouched`).
+    **Concrete end-to-end / witness theorems:** valid ES256/EdDSA `COSE_Sign1`, HMAC-256 `COSE_Mac0`,
+    deterministic CWT claims map, negative float16 NaN rejection, header shadowing & unprotected `alg` CVE,
+    alg confusion & bad signature length CVE, forbidden `crit` & detached payload rejection, and canonical
+    `Sig_structure`/`MAC_structure`/`COSE_Sign1`/`COSE_Mac0` encoder round-trips
+    (`witness_valid_es256_sign1`, `witness_valid_eddsa_sign1`, `witness_valid_hmac256_mac0`,
+    `witness_valid_cwt_claims_map`, `witness_float16_nan_0xfe00_rejected`,
+    `witness_cve_header_shadowing_and_unprot_alg`, `witness_cve_alg_confusion_and_bad_sig_len`,
+    `witness_cve_forbidden_crit_and_detached_payload`, `witness_encode_sig_structure_roundtrip`,
+    `witness_encode_mac_structure_roundtrip`, `witness_encode_sign1_roundtrip`,
+    `witness_encode_mac0_roundtrip`); 100% `#print axioms`-audited, plus 88/88 target-pinned strictly
+    non-equivalent real-production semantic mutant kills via
+    [`test-cose-mutants.aln`](../bench/verify/cose_checked/test-cose-mutants.aln). Scope note:
+    `FLAG-VALIDATE-CWT` (bit 4) enforces the integer-keyed structural deterministic CBOR CWT map profile
+    (strictly canonical integer claim keys per RFC 8392/8949, rejecting text claim keys with `-10`;
+    skipped when payload is detached `nil`); callers must still validate semantic claim value types (such as
+    numeric `exp`/`nbf`/`iat`), clock bounds, and cryptographic signature/MAC verification; clean-room
+    checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 7578 / RFC 2046 `multipart/form-data` Anti-CVE Codec (`bench/verify/multipart_checked/`):**
   - **Directory / Files:** [`bench/verify/multipart_checked/`](../bench/verify/multipart_checked/) (`MultipartCheckedExtracted`, `MultipartCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 46
   - **Total Theorems:** 58
-  - **Make Target / Notes:** `make verify-multipart-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 110 production roots from [`lib/multipart_checked.aln`](../lib/multipart_checked.aln) via [`check-multipart-extraction.aln`](../bench/verify/multipart_checked/check-multipart-extraction.aln), Init-only Lean 4.36.0 proofs (34 public / 46 total in `MultipartCheckedProof.lean` plus 12 extracted `*_spec` theorems in `MultipartCheckedExtracted.lean`). **Universal theorems:** strict `flags` `0..15` characterization, RFC 2046 `bcharsnospace`/`bchars` byte-class characterization, boundary `1..70` length bounds & all-`bchar` validity, `meta-fail` stale-slot clearing and bad-flags hygiene, filename path-traversal & control/separator byte rejection (`.` / `..` / `/` / `\` / `:` / `"` / NUL / CTL -> `-10`), RFC 5987 `filename*`/`name*` extension-parameter rejection, RFC 7578 Section 4.7 `Content-Transfer-Encoding` smuggling impossibility `-13`, `obs-fold` and CTL header rejection `-8`, strict CRLF rejection of bare CR and bare LF `-5`, O(1) 64-byte RFC 2046 Section 5.1.1 delimiter transport-padding cap `-5`, stale part-table clearing on failure and shorter re-index, bounded part-body length cap `-12`, O(1) encoder destination-capacity check before body scanning `-14`, and destination-unchanged error safety on `mp-encode-part-into` and `mp-encode-close-into` (`mp_flags_valid_iff`, `mp_bchar_rfc2046_iff`, `mp_boundary_valid_bounds`, `mp_boundary_valid_all_bchar`, `meta_fail_hygiene`, `mp_validate_bad_flags_clears_meta`, `mp_filename_safe_rejects_bad_byte`, `mp_filename_safe_rejects_dot_and_dotdot`, `cd_apply_unsafe_filename_rejects_neg10`, `parse_one_hdr_cte_smuggling_impossible`, `parse_one_hdr_obs_fold_and_ctl_rejects_neg8`, `strict_crlf_rejects_bare_cr_and_bare_lf`, `mp_encode_part_error_leaves_dst_untouched`, `mp_encode_close_error_leaves_dst_untouched`, `cd_apply_ext_param_star_rejected`, `fail_out_clears_part_table`, `clear_tail_parts_clears_unused`, `part_body_len_bounded_cap_zero_neg12`, `finish_delim_line_rejects_over_64_lws`, `mp_encode_part_undersized_dst_rejects_neg14`). **Concrete end-to-end / witness theorems:** valid field & file part indexing, `Content-Type` boundary extraction, path-traversal `-10`, duplicate `Content-Disposition` `-9`, `obs-fold` `-8`, `Content-Transfer-Encoding` `-13`, bare CR/LF `-5`, 64-byte delimiter transport-padding accept & 65-byte `-5` reject, preamble/epilogue caps `-3`/`-4`, `max-parts`/`max-part-bytes` caps `-6`/`-12`, canonical `mp-encode-part-into`/`mp-encode-close-into` round-trip & boundary-injection rejection `-14`, RFC 5987 `filename*`/`name*` rejection, stale table clearing on shorter re-index and error, and bounded body scan exact/over-cap witnesses (`witness_valid_multipart_field_and_file_index`, `witness_extract_boundary_content_type`, `witness_path_traversal_rejected_neg10`, `witness_dup_cd_rejected_neg9`, `witness_obs_fold_rejected_neg8`, `witness_cte_rejected_neg13`, `witness_bare_cr_and_lf_rejected_neg5`, `witness_preamble_and_epilogue_caps_neg3_neg4`, `witness_max_parts_and_max_part_bytes_neg6_neg12`, `witness_encode_part_close_roundtrip_and_injection`, `witness_rfc5987_filename_star_and_name_star_rejected`, `witness_stale_table_cleared_shorter_and_error`, `witness_bounded_body_scan_exact_and_over`, `witness_delim_lws_64_accept_65_reject`); 100% `#print axioms`-audited, plus 93/93 target-pinned strictly non-equivalent real-production semantic mutant kills via [`test-multipart-mutants.aln`](../bench/verify/multipart_checked/test-multipart-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-multipart-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 110 production roots from
+    [`lib/multipart_checked.aln`](../lib/multipart_checked.aln) via
+    [`check-multipart-extraction.aln`](../bench/verify/multipart_checked/check-multipart-extraction.aln),
+    Init-only Lean 4.36.0 proofs (34 public / 46 total in `MultipartCheckedProof.lean` plus 12 extracted
+    `*_spec` theorems in `MultipartCheckedExtracted.lean`). **Universal theorems:** strict `flags` `0..15`
+    characterization, RFC 2046 `bcharsnospace`/`bchars` byte-class characterization, boundary `1..70` length
+    bounds & all-`bchar` validity, `meta-fail` stale-slot clearing and bad-flags hygiene, filename
+    path-traversal & control/separator byte rejection (`.` / `..` / `/` / `\` / `:` / `"` / NUL / CTL ->
+    `-10`), RFC 5987 `filename*`/`name*` extension-parameter rejection, RFC 7578 Section 4.7
+    `Content-Transfer-Encoding` smuggling impossibility `-13`, `obs-fold` and CTL header rejection `-8`,
+    strict CRLF rejection of bare CR and bare LF `-5`, O(1) 64-byte RFC 2046 Section 5.1.1 delimiter
+    transport-padding cap `-5`, stale part-table clearing on failure and shorter re-index, bounded part-body
+    length cap `-12`, O(1) encoder destination-capacity check before body scanning `-14`, and
+    destination-unchanged error safety on `mp-encode-part-into` and `mp-encode-close-into`
+    (`mp_flags_valid_iff`, `mp_bchar_rfc2046_iff`, `mp_boundary_valid_bounds`,
+    `mp_boundary_valid_all_bchar`, `meta_fail_hygiene`, `mp_validate_bad_flags_clears_meta`,
+    `mp_filename_safe_rejects_bad_byte`, `mp_filename_safe_rejects_dot_and_dotdot`,
+    `cd_apply_unsafe_filename_rejects_neg10`, `parse_one_hdr_cte_smuggling_impossible`,
+    `parse_one_hdr_obs_fold_and_ctl_rejects_neg8`, `strict_crlf_rejects_bare_cr_and_bare_lf`,
+    `mp_encode_part_error_leaves_dst_untouched`, `mp_encode_close_error_leaves_dst_untouched`,
+    `cd_apply_ext_param_star_rejected`, `fail_out_clears_part_table`, `clear_tail_parts_clears_unused`,
+    `part_body_len_bounded_cap_zero_neg12`, `finish_delim_line_rejects_over_64_lws`,
+    `mp_encode_part_undersized_dst_rejects_neg14`). **Concrete end-to-end / witness theorems:** valid field
+    & file part indexing, `Content-Type` boundary extraction, path-traversal `-10`, duplicate
+    `Content-Disposition` `-9`, `obs-fold` `-8`, `Content-Transfer-Encoding` `-13`, bare CR/LF `-5`, 64-byte
+    delimiter transport-padding accept & 65-byte `-5` reject, preamble/epilogue caps `-3`/`-4`,
+    `max-parts`/`max-part-bytes` caps `-6`/`-12`, canonical `mp-encode-part-into`/`mp-encode-close-into`
+    round-trip & boundary-injection rejection `-14`, RFC 5987 `filename*`/`name*` rejection, stale table
+    clearing on shorter re-index and error, and bounded body scan exact/over-cap witnesses
+    (`witness_valid_multipart_field_and_file_index`, `witness_extract_boundary_content_type`,
+    `witness_path_traversal_rejected_neg10`, `witness_dup_cd_rejected_neg9`,
+    `witness_obs_fold_rejected_neg8`, `witness_cte_rejected_neg13`, `witness_bare_cr_and_lf_rejected_neg5`,
+    `witness_preamble_and_epilogue_caps_neg3_neg4`, `witness_max_parts_and_max_part_bytes_neg6_neg12`,
+    `witness_encode_part_close_roundtrip_and_injection`,
+    `witness_rfc5987_filename_star_and_name_star_rejected`, `witness_stale_table_cleared_shorter_and_error`,
+    `witness_bounded_body_scan_exact_and_over`, `witness_delim_lws_64_accept_65_reject`); 100%
+    `#print axioms`-audited, plus 93/93 target-pinned strictly non-equivalent real-production semantic
+    mutant kills via
+    [`test-multipart-mutants.aln`](../bench/verify/multipart_checked/test-multipart-mutants.aln);
+    clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 4251/4253/4252/5656/8332/8709 SSHv2 Anti-CVE Codec (`bench/verify/ssh_checked/`):**
   - **Directory / Files:** [`bench/verify/ssh_checked/`](../bench/verify/ssh_checked/) (`SshCheckedExtracted`, `SshCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 39
   - **Total Theorems:** 52
-  - **Make Target / Notes:** `make verify-ssh-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 103 production roots from [`lib/ssh_checked.aln`](../lib/ssh_checked.aln) via [`check-ssh-extraction.aln`](../bench/verify/ssh_checked/check-ssh-extraction.aln), Init-only Lean 4.36.0 proofs (33 public / 46 total in `SshCheckedProof.lean` plus 6 extracted `*_spec` theorems in `SshCheckedExtracted.lean`). **Universal theorems:** `flags`/block-size/MAC-length bounds, 61-bit bounded addition, metadata init and stale-slot clearing, Terrapin (CVE-2023-48795) strict-KEX message allowlist and disallowed-message rejection, binary packet oversize/alignment/ETM-AEAD-alignment/padding rejection, banner truncation & `softwareversion` hyphen prohibition, `ssh-rsa` pubkey vs `rsa-sha2-*` signature algorithm separation & legacy `ssh-rsa` signature rejection without flag, ECDSA empty-curve rejection, `none` cipher/MAC downgrade impossibility & namelist scanning, canonical non-minimal `mpint` rejection, and error-unchanged destination safety + packet alignment + string-size bounds on checked encoders (`ssh_flags_valid_iff`, `ssh_block_size_valid_iff`, `ssh_mac_len_valid_iff`, `ssh_add_bounded_no_overflow`, `ssh_meta_new_hygiene`, `ssh_meta_fail_clears_stale_slots`, `ssh_strict_kex_msg_allowed_iff`, `ssh_terrapin_strict_kex_rejects_disallowed`, `ssh_packet_framing_rejects_oversize`, `ssh_packet_framing_rejects_bad_len_or_align`, `ssh_packet_etm_aead_alignment`, `ssh_packet_framing_rejects_bad_padding`, `ssh_banner_truncated_returns_m2`, `ssh_banner_softwareversion_forbids_hyphen`, `ssh_pubkey_accepts_ssh_rsa_rejects_rsa_sha2`, `ssh_sig_rejects_legacy_ssh_rsa_without_flag`, `ssh_none_alg_downgrade_impossible`, `ssh_finish_namelist_tok_marks_none`, `ssh_scan_nl_detects_none`, `ssh_mpint_canonical_rejects_non_minimal`, `ssh_encoders_error_leaves_dst_untouched`, `ssh_encode_packet_size_aligned`, `ssh_ecdsa_pubkey_empty_curve_rejects_m13`, `ssh_encode_string_size_bounded`). **Concrete end-to-end / witness theorems:** banner smuggling, strict-KEX, KEXINIT, `none`-cipher downgrade, Ed25519/ECDSA-P256 public keys & signatures, weak RSA-1024/legacy `ssh-rsa` rejection, and checked encoder round-trips (`witness_banner_valid_and_smuggling_rejected`, `witness_packet_valid_and_terrapin_strict_kex`, `witness_kexinit_valid_openssh_strict_kex`, `witness_kexinit_none_cipher_downgrade_rejected`, `witness_ed25519_pubkey_and_sig_valid`, `witness_ecdsa_p256_pubkey_and_sig_valid`, `witness_weak_rsa1024_and_legacy_ssh_rsa_rejected`, `witness_encode_banner_and_packet_roundtrip`, `witness_encode_ed25519_pubkey_and_string_roundtrip`); 100% `#print axioms`-audited, plus 106/106 target-pinned strictly non-equivalent real-production semantic mutant kills via [`test-ssh-mutants.aln`](../bench/verify/ssh_checked/test-ssh-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-ssh-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 103 production roots from
+    [`lib/ssh_checked.aln`](../lib/ssh_checked.aln) via
+    [`check-ssh-extraction.aln`](../bench/verify/ssh_checked/check-ssh-extraction.aln), Init-only Lean
+    4.36.0 proofs (33 public / 46 total in `SshCheckedProof.lean` plus 6 extracted `*_spec` theorems in
+    `SshCheckedExtracted.lean`). **Universal theorems:** `flags`/block-size/MAC-length bounds, 61-bit
+    bounded addition, metadata init and stale-slot clearing, Terrapin (CVE-2023-48795) strict-KEX message
+    allowlist and disallowed-message rejection, binary packet oversize/alignment/ETM-AEAD-alignment/padding
+    rejection, banner truncation & `softwareversion` hyphen prohibition, `ssh-rsa` pubkey vs `rsa-sha2-*`
+    signature algorithm separation & legacy `ssh-rsa` signature rejection without flag, ECDSA empty-curve
+    rejection, `none` cipher/MAC downgrade impossibility & namelist scanning, canonical non-minimal `mpint`
+    rejection, and error-unchanged destination safety + packet alignment + string-size bounds on checked
+    encoders (`ssh_flags_valid_iff`, `ssh_block_size_valid_iff`, `ssh_mac_len_valid_iff`,
+    `ssh_add_bounded_no_overflow`, `ssh_meta_new_hygiene`, `ssh_meta_fail_clears_stale_slots`,
+    `ssh_strict_kex_msg_allowed_iff`, `ssh_terrapin_strict_kex_rejects_disallowed`,
+    `ssh_packet_framing_rejects_oversize`, `ssh_packet_framing_rejects_bad_len_or_align`,
+    `ssh_packet_etm_aead_alignment`, `ssh_packet_framing_rejects_bad_padding`,
+    `ssh_banner_truncated_returns_m2`, `ssh_banner_softwareversion_forbids_hyphen`,
+    `ssh_pubkey_accepts_ssh_rsa_rejects_rsa_sha2`, `ssh_sig_rejects_legacy_ssh_rsa_without_flag`,
+    `ssh_none_alg_downgrade_impossible`, `ssh_finish_namelist_tok_marks_none`, `ssh_scan_nl_detects_none`,
+    `ssh_mpint_canonical_rejects_non_minimal`, `ssh_encoders_error_leaves_dst_untouched`,
+    `ssh_encode_packet_size_aligned`, `ssh_ecdsa_pubkey_empty_curve_rejects_m13`,
+    `ssh_encode_string_size_bounded`). **Concrete end-to-end / witness theorems:** banner smuggling,
+    strict-KEX, KEXINIT, `none`-cipher downgrade, Ed25519/ECDSA-P256 public keys & signatures, weak
+    RSA-1024/legacy `ssh-rsa` rejection, and checked encoder round-trips
+    (`witness_banner_valid_and_smuggling_rejected`, `witness_packet_valid_and_terrapin_strict_kex`,
+    `witness_kexinit_valid_openssh_strict_kex`, `witness_kexinit_none_cipher_downgrade_rejected`,
+    `witness_ed25519_pubkey_and_sig_valid`, `witness_ecdsa_p256_pubkey_and_sig_valid`,
+    `witness_weak_rsa1024_and_legacy_ssh_rsa_rejected`, `witness_encode_banner_and_packet_roundtrip`,
+    `witness_encode_ed25519_pubkey_and_string_roundtrip`); 100% `#print axioms`-audited, plus 106/106
+    target-pinned strictly non-equivalent real-production semantic mutant kills via
+    [`test-ssh-mutants.aln`](../bench/verify/ssh_checked/test-ssh-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked System V gABI ELF64 Anti-CVE Loader Codec (`bench/verify/elf_checked/`):**
   - **Directory / Files:** [`bench/verify/elf_checked/`](../bench/verify/elf_checked/) (`ElfCheckedExtracted`, `ElfCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 89
   - **Total Theorems:** 189
-  - **Make Target / Notes:** `make verify-elf-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 82 production roots from [`lib/elf_checked.aln`](../lib/elf_checked.aln) via [`check-elf-extraction.aln`](../bench/verify/elf_checked/check-elf-extraction.aln), Init-only Lean 4.36.0 proofs (83 public / 183 total in `ElfCheckedProof.lean` plus 6 extracted `*_spec` theorems in `ElfCheckedExtracted.lean`: 4 for the `elf64-validate` and encoder loops and 2, `elf_checked_kimg_pair_scan_spec` and `elf_checked_kimg_scan_spec`, for the kernel-image loops; each is a mechanically emitted well-formedness artifact that restates only its `rem >= 0` precondition). **Universal theorems:** `flags` bounds, metadata stale-slot clearing, `u64` 61-bit fixnum overflow safety and range bounds, exact power-of-2 alignment & `p_align` congruence predicates, W^X `PT_LOAD`/`PT_GNU_STACK`/`PT_GNU_RELRO` and cross-segment page-W^X conflict impossibility (including 3-load page-W^X accumulation and `p_vaddr`+exact `p_memsz == table_size` tie-in), `ET_DYN` & flag-gated `PT_GNU_STACK` requirement, pairwise-disjoint ascending `PT_LOAD` scanning soundness, `PT_INTERP`/`PT_TLS`/`PT_PHDR`/`PT_DYNAMIC` security, section-header security, error-unchanged destination safety on checked ELF64 encoders, and end-to-end validator phase composition (`elf64_flags_bounds_exact`, `elf64_meta_fail_clears_all_slots`, `elf64_read_u64_safe_61bit_bounds`, `elf64_pow2_iff_exact_pow2`, `elf64_load_align_ok_spec`, `elf64_wx_forbidden_and_gnu_relro_spec`, `elf64_page_wx_conflict_impossible`, `elf64_et_dyn_and_flag_require_gnu_stack`, `elf64_scan_phdrs_pt_load_ascending_sound`, `elf64_validate_other_phdr_security`, `elf64_shdr_security`, `elf64_encoders_error_leave_dst_untouched`, `elf64_validate_after_ehdr`, `elf64_validate_of_phdr_fail`, `elf64_validate_of_shdr_fail`, `elf64_validate_of_all_ok`, `elf64_phdr_vaddr_memsz_tiein_spec`, `elf64_scan_phdrs_three_load_page_wx_accum`). **Kernel-image profile (`elf64-validate-kernel-image`, all u64 fields as 32-bit `(hi, lo)` limbs so high-half VAs such as `0xffffffff80000000` validate inside 61-bit fixnums):** exact limb/page arithmetic specs, a carry-folded file-range check, 61-bit fixnum safety of every limb intermediate, and loop soundness (`kimg_page_spec`, `kimg_last_page_spec`, `kimg_file_in_spec`, `kimg_limb_arith_61bit`, `kimg_in_span_spec`, `kimg_load_file_rc_sound`, `kimg_load_span_rc_sound`, `kimg_pair_rc_sound`, `kimg_pair_scan_sound`, `kimg_phdr_rc_sound`, `kimg_scan_sound`, `kimg_ehdr_rc_sound`, `kimg_accept_core`) and accepted-image theorems for a valid ELF64 kernel header, `p_filesz <= p_memsz`, in-file ranges, System V gABI `p_offset % p_align == p_vaddr % p_align` plus `p_paddr % 4096 == p_vaddr % 4096` and 4 KiB granule alignment, page-rounded VA/PA spans without 64-bit wraparound, canonical 48-bit low/high VA halves without crossing the hole, low PA range, per-segment W^X, virtual-page and physical-page (`p_paddr`) disjointness across all `PT_LOAD` pairs, and a file-backed `PF_R|PF_X` entry segment with `p_flags == 5` (`elf64_kernel_valid_ehdr`, `elf64_kernel_load_filesz_le_memsz`, `elf64_kernel_load_file_range`, `elf64_kernel_load_granule_alignment`, `elf64_kernel_load_wx`, `elf64_kernel_load_rounded_spans_no_wrap`, `elf64_kernel_load_canonical_va`, `elf64_kernel_load_low_pa`, `elf64_kernel_va_page_disjoint`, `elf64_kernel_pa_page_disjoint`, `elf64_kernel_wx_no_shared_page`, `elf64_kernel_entry_file_backed_exec`), a boxed-to-typed correspondence proving that the extracted guarded `AVal` root never faults and equals the typed root for any fuel `>= 129` (`elf64_kernel_boxed_root_eq_typed`), with positive 1/2/3-load low/high-half x86-64 and AArch64 kernel witnesses, ignored `PT_NOTE`/`PT_GNU_STACK` headers and a nonzero `pos` span, and exact `-1..-16` negative witnesses including execute-only entry text and carry-folded file ranges at `p_offset = 0x0fffffffffffffff` (`witness_kernel_positive_x86_64`, `witness_kernel_positive_aarch64`, `witness_kernel_positive_flanked_and_pos`, `witness_kernel_neg_*`). **Concrete end-to-end / witness theorems:** all 13 exact error codes `-1..-13` (args/flags/caps, ident/truncation, type/machine/version, Ehdr sizes/`SHN_LORESERVE`, table OOB/`shstrndx`/`u64` overflow, segment bounds/user-VA, W^X & page-W^X & `GNU_STACK`/`GNU_RELRO`, `p_align` congruence, overlapping `PT_LOAD`, missing load/bad entry, `PT_INTERP` traversal, `PT_TLS`/`PT_PHDR`/`PT_DYNAMIC`/duplicate stack, `SHT_NULL`/section security), `ET_EXEC` other-phdrs & EOF, encoder-validator minimal exec round-trip, `aa-buf` & `shdr` encoder bounds, and rich LE/BE valid ELF64 binaries (`witness_err_neg1_args_flags_caps` .. `witness_err_neg13_shdr_security`, `witness_encoders_and_minimal_exec_roundtrip`, `witness_valid_rich_le_and_be_elfs`, `witness_et_exec_other_phdrs_and_eof`, `witness_encoders_aa_buf_and_shdr_bounds`); 100% `#print axioms`-audited, plus a 45-image runtime kernel corpus (including a 64-`PT_LOAD` image and a `pos = 7` subspan) and 167/167 target-pinned strictly non-equivalent real-production semantic mutant kills via [`test-elf-mutants.aln`](../bench/verify/elf_checked/test-elf-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-elf-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 82 production roots from
+    [`lib/elf_checked.aln`](../lib/elf_checked.aln) via
+    [`check-elf-extraction.aln`](../bench/verify/elf_checked/check-elf-extraction.aln), Init-only Lean
+    4.36.0 proofs (83 public / 183 total in `ElfCheckedProof.lean` plus 6 extracted `*_spec` theorems in
+    `ElfCheckedExtracted.lean`: 4 for the `elf64-validate` and encoder loops and 2,
+    `elf_checked_kimg_pair_scan_spec` and `elf_checked_kimg_scan_spec`, for the kernel-image loops;
+    each is a mechanically emitted well-formedness artifact that restates only its `rem >= 0` precondition).
+    **Universal theorems:** `flags` bounds, metadata stale-slot clearing, `u64` 61-bit fixnum overflow
+    safety and range bounds, exact power-of-2 alignment & `p_align` congruence predicates, W^X
+    `PT_LOAD`/`PT_GNU_STACK`/`PT_GNU_RELRO` and cross-segment page-W^X conflict impossibility (including
+    3-load page-W^X accumulation and `p_vaddr`+exact `p_memsz == table_size` tie-in), `ET_DYN` & flag-gated
+    `PT_GNU_STACK` requirement, pairwise-disjoint ascending `PT_LOAD` scanning soundness,
+    `PT_INTERP`/`PT_TLS`/`PT_PHDR`/`PT_DYNAMIC` security, section-header security, error-unchanged
+    destination safety on checked ELF64 encoders, and end-to-end validator phase composition
+    (`elf64_flags_bounds_exact`, `elf64_meta_fail_clears_all_slots`, `elf64_read_u64_safe_61bit_bounds`,
+    `elf64_pow2_iff_exact_pow2`, `elf64_load_align_ok_spec`, `elf64_wx_forbidden_and_gnu_relro_spec`,
+    `elf64_page_wx_conflict_impossible`, `elf64_et_dyn_and_flag_require_gnu_stack`,
+    `elf64_scan_phdrs_pt_load_ascending_sound`, `elf64_validate_other_phdr_security`, `elf64_shdr_security`,
+    `elf64_encoders_error_leave_dst_untouched`, `elf64_validate_after_ehdr`, `elf64_validate_of_phdr_fail`,
+    `elf64_validate_of_shdr_fail`, `elf64_validate_of_all_ok`, `elf64_phdr_vaddr_memsz_tiein_spec`,
+    `elf64_scan_phdrs_three_load_page_wx_accum`). **Kernel-image profile (`elf64-validate-kernel-image`, all
+    u64 fields as 32-bit `(hi, lo)` limbs so high-half VAs such as `0xffffffff80000000` validate inside
+    61-bit fixnums):** exact limb/page arithmetic specs, a carry-folded file-range check, 61-bit fixnum
+    safety of every limb intermediate, and loop soundness (`kimg_page_spec`, `kimg_last_page_spec`,
+    `kimg_file_in_spec`, `kimg_limb_arith_61bit`, `kimg_in_span_spec`, `kimg_load_file_rc_sound`,
+    `kimg_load_span_rc_sound`, `kimg_pair_rc_sound`, `kimg_pair_scan_sound`, `kimg_phdr_rc_sound`,
+    `kimg_scan_sound`, `kimg_ehdr_rc_sound`, `kimg_accept_core`) and accepted-image theorems for a valid
+    ELF64 kernel header, `p_filesz <= p_memsz`, in-file ranges, System V gABI
+    `p_offset % p_align == p_vaddr % p_align` plus `p_paddr % 4096 == p_vaddr % 4096` and 4 KiB granule
+    alignment, page-rounded VA/PA spans without 64-bit wraparound, canonical 48-bit low/high VA halves
+    without crossing the hole, low PA range, per-segment W^X, virtual-page and physical-page (`p_paddr`)
+    disjointness across all `PT_LOAD` pairs, and a file-backed `PF_R|PF_X` entry segment with `p_flags == 5`
+    (`elf64_kernel_valid_ehdr`, `elf64_kernel_load_filesz_le_memsz`, `elf64_kernel_load_file_range`,
+    `elf64_kernel_load_granule_alignment`, `elf64_kernel_load_wx`,
+    `elf64_kernel_load_rounded_spans_no_wrap`, `elf64_kernel_load_canonical_va`, `elf64_kernel_load_low_pa`,
+    `elf64_kernel_va_page_disjoint`, `elf64_kernel_pa_page_disjoint`, `elf64_kernel_wx_no_shared_page`,
+    `elf64_kernel_entry_file_backed_exec`), a boxed-to-typed correspondence proving that the extracted
+    guarded `AVal` root never faults and equals the typed root for any fuel `>= 129`
+    (`elf64_kernel_boxed_root_eq_typed`), with positive 1/2/3-load low/high-half x86-64 and AArch64 kernel
+    witnesses, ignored `PT_NOTE`/`PT_GNU_STACK` headers and a nonzero `pos` span, and exact `-1..-16`
+    negative witnesses including execute-only entry text and carry-folded file ranges at
+    `p_offset = 0x0fffffffffffffff` (`witness_kernel_positive_x86_64`, `witness_kernel_positive_aarch64`,
+    `witness_kernel_positive_flanked_and_pos`, `witness_kernel_neg_*`). **Concrete end-to-end / witness
+    theorems:** all 13 exact error codes `-1..-13` (args/flags/caps, ident/truncation, type/machine/version,
+    Ehdr sizes/`SHN_LORESERVE`, table OOB/`shstrndx`/`u64` overflow, segment bounds/user-VA, W^X & page-W^X
+    & `GNU_STACK`/`GNU_RELRO`, `p_align` congruence, overlapping `PT_LOAD`, missing load/bad entry,
+    `PT_INTERP` traversal, `PT_TLS`/`PT_PHDR`/`PT_DYNAMIC`/duplicate stack, `SHT_NULL`/section security),
+    `ET_EXEC` other-phdrs & EOF, encoder-validator minimal exec round-trip, `aa-buf` & `shdr` encoder
+    bounds, and rich LE/BE valid ELF64 binaries (`witness_err_neg1_args_flags_caps` ..
+    `witness_err_neg13_shdr_security`, `witness_encoders_and_minimal_exec_roundtrip`,
+    `witness_valid_rich_le_and_be_elfs`, `witness_et_exec_other_phdrs_and_eof`,
+    `witness_encoders_aa_buf_and_shdr_bounds`); 100% `#print axioms`-audited, plus a 45-image runtime kernel
+    corpus (including a 64-`PT_LOAD` image and a `pos = 7` subspan) and 167/167 target-pinned strictly
+    non-equivalent real-production semantic mutant kills via
+    [`test-elf-mutants.aln`](../bench/verify/elf_checked/test-elf-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked RFC 2083 PNG Anti-CVE Header & Chunk Codec (`bench/verify/png_checked/`):**
   - **Directory / Files:** [`bench/verify/png_checked/`](../bench/verify/png_checked/) (`PngCheckedExtracted`, `PngCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 22
   - **Total Theorems:** 38
-  - **Make Target / Notes:** `make verify-png-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 53 typed production roots from [`lib/png_checked.aln`](../lib/png_checked.aln) via [`check-png-extraction.aln`](../bench/verify/png_checked/check-png-extraction.aln), Init-only Lean 4.36.0 proofs with `0` `AValModel` and `0` `eval*_eq` (20 public / 36 total in `PngCheckedProof.lean` plus 2 extracted `*_spec` termination theorems `png_checked_crc32_loop_spec` and `png_checked_scan_chunks_loop_spec` in `PngCheckedExtracted.lean`). **Universal theorems (19 + 2 `*_spec`):** `flags` `0..31` bounds and CRC default-on/override policy (`png_flags_and_crc_policy_exact`), 61-bit fixnum and BE32 bounds safety (`png_fixnum61_and_be32_bounds_safe`), undersized-meta (`png-meta-new`, `png-meta-rc`, `png-parse-ihdr-into`, `png-validate-into`) and dirty reused-meta overwrite hygiene (`png_meta_undersized_and_reuse_hygiene`), bad-args `-1` and 8-byte PNG signature `-2` rejection (`png_validate_bad_args_and_magic_sig_rejected`), chunk framing length `<= 2^31-1`, ASCII alpha type, RFC 2083 s3.3 reserved bit on 3rd type byte `(t2 & 32) == 0`, and truncation rejection (`png_chunk_frame_len_alpha_and_trunc_rejected`), exhaustive RFC 2083 `(color_type, bit_depth)` matrix and `bpp` (`png_ct_bd_exhaustive_matrix_and_bpp`), overflow-free decoded-bytes arithmetic for both non-interlaced (`interlace = 0`) and exact O(1) 7-pass Adam7 (`interlace = 1`) (`png_decoded_bytes_overflow_free_safe`), universal exact 7-pass RFC 2083 Adam7 specification `adam7DecodedBytesSpec` equivalence with 61-bit and `maxDec` capping (`png_adam7_decoded_bytes_exact_spec`), IHDR pixel and decoded-bytes bomb caps plus `meta[5]` interlace population (`png_ihdr_pixel_and_decoded_bomb_caps`), PLTE ordering/multiplicity/color-type prohibitions (`png_plte_rules_and_prohibitions`), tRNS rules and prohibitions (`png_trns_rules_and_prohibitions`), unknown critical chunk and duplicate IHDR rejection (`png_unknown_critical_and_dup_ihdr_rejected`), ancillary chunk bomb and DoS caps (`png_ancillary_bomb_and_dos_caps_rejected`), DoS cap monotonicity (`png_scan_chunks_dos_cap_monotonicity`), IEEE 802.3 CRC-32 and frame mismatch exactness (`png_crc32_and_frame_mismatch_exact`), IEND/IDAT/zero-byte-IDAT/trailing-byte rules (`png_scan_chunks_iend_idat_and_trailing_rules`), non-IDAT scanner-state transition step pinning 1-entry PLTE, sticky `has-trns`, and `meta[5]` preservation (`png_scan_chunks_state_step_universal`), wrapper propagation (`png_validate_wrapper_propagation`), and error-unchanged destination safety on `png-encode-1x1-rgba-into` (`png_encode_1x1_rgba_error_leaves_dst_untouched`). **Concrete end-to-end witness theorem (1):** 1x1 RGBA8 `0xAA`-buffer encoder output with `dst_off = 7` canary hygiene and full end-to-end `png-validate-into` evaluation returning `[73, 1, 1, 8, 6, 0, 5, 3, 16, 0]` (`png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene`); 100% `#print axioms`-audited, plus 101/101 target-pinned strictly non-equivalent real-production semantic mutant kills and 500,000-iteration differential/property fuzzing (`0` violations) via [`test-png-mutants.aln`](../bench/verify/png_checked/test-png-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-png-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 53 typed production roots from
+    [`lib/png_checked.aln`](../lib/png_checked.aln) via
+    [`check-png-extraction.aln`](../bench/verify/png_checked/check-png-extraction.aln), Init-only Lean
+    4.36.0 proofs with `0` `AValModel` and `0` `eval*_eq` (20 public / 36 total in `PngCheckedProof.lean`
+    plus 2 extracted `*_spec` termination theorems `png_checked_crc32_loop_spec` and
+    `png_checked_scan_chunks_loop_spec` in `PngCheckedExtracted.lean`). **Universal theorems (19 + 2
+    `*_spec`):** `flags` `0..31` bounds and CRC default-on/override policy
+    (`png_flags_and_crc_policy_exact`), 61-bit fixnum and BE32 bounds safety
+    (`png_fixnum61_and_be32_bounds_safe`), undersized-meta (`png-meta-new`, `png-meta-rc`,
+    `png-parse-ihdr-into`, `png-validate-into`) and dirty reused-meta overwrite hygiene
+    (`png_meta_undersized_and_reuse_hygiene`), bad-args `-1` and 8-byte PNG signature `-2` rejection
+    (`png_validate_bad_args_and_magic_sig_rejected`), chunk framing length `<= 2^31-1`, ASCII alpha type,
+    RFC 2083 s3.3 reserved bit on 3rd type byte `(t2 & 32) == 0`, and truncation rejection
+    (`png_chunk_frame_len_alpha_and_trunc_rejected`), exhaustive RFC 2083 `(color_type, bit_depth)` matrix
+    and `bpp` (`png_ct_bd_exhaustive_matrix_and_bpp`), overflow-free decoded-bytes arithmetic for both
+    non-interlaced (`interlace = 0`) and exact O(1) 7-pass Adam7 (`interlace = 1`)
+    (`png_decoded_bytes_overflow_free_safe`), universal exact 7-pass RFC 2083 Adam7 specification
+    `adam7DecodedBytesSpec` equivalence with 61-bit and `maxDec` capping
+    (`png_adam7_decoded_bytes_exact_spec`), IHDR pixel and decoded-bytes bomb caps plus `meta[5]` interlace
+    population (`png_ihdr_pixel_and_decoded_bomb_caps`), PLTE ordering/multiplicity/color-type prohibitions
+    (`png_plte_rules_and_prohibitions`), tRNS rules and prohibitions (`png_trns_rules_and_prohibitions`),
+    unknown critical chunk and duplicate IHDR rejection (`png_unknown_critical_and_dup_ihdr_rejected`),
+    ancillary chunk bomb and DoS caps (`png_ancillary_bomb_and_dos_caps_rejected`), DoS cap monotonicity
+    (`png_scan_chunks_dos_cap_monotonicity`), IEEE 802.3 CRC-32 and frame mismatch exactness
+    (`png_crc32_and_frame_mismatch_exact`), IEND/IDAT/zero-byte-IDAT/trailing-byte rules
+    (`png_scan_chunks_iend_idat_and_trailing_rules`), non-IDAT scanner-state transition step pinning 1-entry
+    PLTE, sticky `has-trns`, and `meta[5]` preservation (`png_scan_chunks_state_step_universal`), wrapper
+    propagation (`png_validate_wrapper_propagation`), and error-unchanged destination safety on
+    `png-encode-1x1-rgba-into` (`png_encode_1x1_rgba_error_leaves_dst_untouched`). **Concrete end-to-end
+    witness theorem (1):** 1x1 RGBA8 `0xAA`-buffer encoder output with `dst_off = 7` canary hygiene and full
+    end-to-end `png-validate-into` evaluation returning `[73, 1, 1, 8, 6, 0, 5, 3, 16, 0]`
+    (`png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene`); 100% `#print axioms`-audited, plus 101/101
+    target-pinned strictly non-equivalent real-production semantic mutant kills and 500,000-iteration
+    differential/property fuzzing (`0` violations) via
+    [`test-png-mutants.aln`](../bench/verify/png_checked/test-png-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked POSIX ustar + PAX Tar Anti-CVE Codec (`bench/verify/tar_checked/`):**
   - **Directory / Files:** [`bench/verify/tar_checked/`](../bench/verify/tar_checked/) (`TarCheckedExtracted`, `TarCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 41
   - **Total Theorems:** 59
-  - **Make Target / Notes:** `make verify-tar-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 89 production roots from [`lib/tar_checked.aln`](../lib/tar_checked.aln) via [`check-tar-extraction.aln`](../bench/verify/tar_checked/check-tar-extraction.aln), Init-only Lean 4.36.0 proofs (28 public / 46 total in `TarCheckedProof.lean` with `0` `AValModel` references, plus 13 extracted `*_spec` termination theorems in `TarCheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (13 + 13 `*_spec`):** flags `0..15` bounds, metadata failure clearing across all 8 slots, invalid args/bounds/undersized-meta rejection, 61-bit fixnum size and 512-byte rounding safety, SUID/SGID/sticky mode-bit rejection `-13`, CVE-2007-4559 Tar-Slip path rejection (`/` prefix, `..`, `.`, `\`, `:`, control chars, NUL), symlink/hardlink blocking without `FLAG-ALLOW-LINKS`, device/FIFO/GNU-typeflag blocking `-6`, PAX `'x'` blocking without `FLAG-ALLOW-PAX`, PAX `size` desync & oversize rejection `-9`, reused entry-index buffer stale-row clearing (including invalid-cap `max-entries < 1` or `max-entries > 65536` clearing for both `tar-index-entries-into` and `tar-parse-into`), header checksum mismatch rejection `-4`, and encoder error-unchanged destination safety (`tar_flags_bounds_exact`, `tar_meta_fail_clears_all_slots`, `tar_validate_bad_flags_and_bounds_rejected`, `tar_61bit_size_rounding_safe`, `tar_mode_suid_sgid_sticky_forbidden`, `tar_path_safe_rejects_tar_slip`, `tar_symlink_hardlink_blocked_without_flag`, `tar_forbidden_typeflag_devices_and_gnu_blocked`, `tar_pax_forbidden_without_flag`, `tar_pax_size_desync_and_oversize_rejected_neg9`, `tar_index_entries_reuse_no_stale_rows`, `tar_checksum_mismatch_rejected_neg4`, `tar_encoders_error_leave_dst_untouched`). **Fixed end-to-end / witness theorems (15):** valid empty and multi-entry archive indexing, safe relative symlinks with `FLAG-ALLOW-LINKS`, safe PAX `'x'` headers with `FLAG-ALLOW-PAX`, all 14 exact error codes `-1..-14` (invalid args, truncated, bad magic, bad checksum, bad octal/base-256, devices/FIFO/GNU, Tar-Slip paths, symlink escape, PAX anti-smuggling/orphan/chained violations, max-entries/total-bytes Tar-Bomb caps, non-zero padding, SUID/SGID/sticky, encoder errors), and canonical header/EOF encode -> validate -> index round-trips (`witness_valid_empty_and_multi_entry_index`, `witness_safe_relative_symlink_with_flag`, `witness_safe_pax_with_flag`, `witness_err_neg1_invalid_args`..`witness_err_neg14_encoder_and_roundtrip`, including `witness_err_neg10_max_entries`). **Opt-in flag caveat:** `FLAG-ALLOW-TRAILING` permits extra zero blocks or trailing bytes after the 2x512-byte EOF trailer, so callers enabling it must ignore or bound bytes past `meta[1]`. 100% `#print axioms`-audited, plus 96/96 target-pinned strictly non-equivalent real-production semantic mutant kills and 500,000-iteration differential/property fuzzing via [`test-tar-mutants.aln`](../bench/verify/tar_checked/test-tar-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-tar-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 89 production roots from
+    [`lib/tar_checked.aln`](../lib/tar_checked.aln) via
+    [`check-tar-extraction.aln`](../bench/verify/tar_checked/check-tar-extraction.aln), Init-only Lean
+    4.36.0 proofs (28 public / 46 total in `TarCheckedProof.lean` with `0` `AValModel` references, plus 13
+    extracted `*_spec` termination theorems in `TarCheckedExtracted.lean` which carries
+    `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (13 + 13
+    `*_spec`):** flags `0..15` bounds, metadata failure clearing across all 8 slots, invalid
+    args/bounds/undersized-meta rejection, 61-bit fixnum size and 512-byte rounding safety, SUID/SGID/sticky
+    mode-bit rejection `-13`, CVE-2007-4559 Tar-Slip path rejection (`/` prefix, `..`, `.`, `\`, `:`,
+    control chars, NUL), symlink/hardlink blocking without `FLAG-ALLOW-LINKS`, device/FIFO/GNU-typeflag
+    blocking `-6`, PAX `'x'` blocking without `FLAG-ALLOW-PAX`, PAX `size` desync & oversize rejection `-9`,
+    reused entry-index buffer stale-row clearing (including invalid-cap `max-entries < 1` or
+    `max-entries > 65536` clearing for both `tar-index-entries-into` and `tar-parse-into`), header checksum
+    mismatch rejection `-4`, and encoder error-unchanged destination safety (`tar_flags_bounds_exact`,
+    `tar_meta_fail_clears_all_slots`, `tar_validate_bad_flags_and_bounds_rejected`,
+    `tar_61bit_size_rounding_safe`, `tar_mode_suid_sgid_sticky_forbidden`, `tar_path_safe_rejects_tar_slip`,
+    `tar_symlink_hardlink_blocked_without_flag`, `tar_forbidden_typeflag_devices_and_gnu_blocked`,
+    `tar_pax_forbidden_without_flag`, `tar_pax_size_desync_and_oversize_rejected_neg9`,
+    `tar_index_entries_reuse_no_stale_rows`, `tar_checksum_mismatch_rejected_neg4`,
+    `tar_encoders_error_leave_dst_untouched`). **Fixed end-to-end / witness theorems (15):** valid empty and
+    multi-entry archive indexing, safe relative symlinks with `FLAG-ALLOW-LINKS`, safe PAX `'x'` headers
+    with `FLAG-ALLOW-PAX`, all 14 exact error codes `-1..-14` (invalid args, truncated, bad magic, bad
+    checksum, bad octal/base-256, devices/FIFO/GNU, Tar-Slip paths, symlink escape, PAX
+    anti-smuggling/orphan/chained violations, max-entries/total-bytes Tar-Bomb caps, non-zero padding,
+    SUID/SGID/sticky, encoder errors), and canonical header/EOF encode -> validate -> index round-trips
+    (`witness_valid_empty_and_multi_entry_index`, `witness_safe_relative_symlink_with_flag`,
+    `witness_safe_pax_with_flag`,
+    `witness_err_neg1_invalid_args`..`witness_err_neg14_encoder_and_roundtrip`, including
+    `witness_err_neg10_max_entries`). **Opt-in flag caveat:** `FLAG-ALLOW-TRAILING` permits extra zero
+    blocks or trailing bytes after the 2x512-byte EOF trailer, so callers enabling it must ignore or bound
+    bytes past `meta[1]`. 100% `#print axioms`-audited, plus 96/96 target-pinned strictly non-equivalent
+    real-production semantic mutant kills and 500,000-iteration differential/property fuzzing via
+    [`test-tar-mutants.aln`](../bench/verify/tar_checked/test-tar-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked PKZIP / ZIP64 / Zip-Slip / Janus / Zip-Bomb Anti-CVE Codec (`bench/verify/zip_checked/`):**
   - **Directory / Files:** [`bench/verify/zip_checked/`](../bench/verify/zip_checked/) (`ZipCheckedExtracted`, `ZipCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 35
   - **Total Theorems:** 65
-  - **Make Target / Notes:** `make verify-zip-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 80 production roots from [`lib/zip_checked.aln`](../lib/zip_checked.aln) via [`check-zip-extraction.aln`](../bench/verify/zip_checked/check-zip-extraction.aln), Init-only Lean 4.36.0 proofs (27 public / 84 total in `ZipCheckedProof.lean` with `0` `AValModel` references, plus 8 extracted `*_spec` termination theorems in `ZipCheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (16 + 8 `*_spec`):** flags `0..31` bounds, 61-bit fixnum bounds safety, metadata failure and undersized-meta hygiene, invalid args rejection, CVE-2018-1002200 Zip-Slip path rejection, STORED `comp == uncomp` and method gating, overflow-free compression-ratio zip-bomb guard, EOCD bounds, unconditional fake ZIP64 Locator rejection when `FLAG-ALLOW-ZIP64` is clear (even when `cd_off + cd_sz == eocd_off`), and Android APK Janus CVE-2017-13156 preamble/contiguous-tiling gate, encoder error-unchanged destination safety, wrapper propagation, GPBF encryption/data-descriptor and Unix symlink/special-mode gates, CD-vs-LFH cross-validation impossibility, `zbsm.zip` overlapping-LFH impossibility, cap monotonicity, little-endian integer + IEEE CRC-32 32-bit bounds, and extra-field TLV + full `[eocd+1 .. span-4]` EOCD-tail/straddling `PK\x05\x06` rejection (`zip_flags_bounds_exact`, `zip_fixnum61_bounds_safe`, `zip_meta_fail_and_undersized_hygiene`, `zip_validate_bad_args_and_undersized_meta_rejected`, `zip_path_safe_rejects_zip_slip`, `zip_stored_comp_eq_uncomp_and_method_gate`, `zip_ratio_exceeded_overflow_free_exact`, `zip_eocd_bounds_and_janus_preamble_gate`, `zip_encoders_error_leave_dst_untouched`, `zip_wrapper_propagation_exact`, `zip_gpbf_and_unix_mode_gates`, `zip_lfh_cd_cross_validation_impossibility`, `zip_overlapping_lfh_impossibility`, `zip_caps_monotonicity`, `zip_le_int_and_crc32_bounds`, `zip_extra_tlv_and_eocd_comment_hardening`). **Fixed end-to-end / witness theorems (11):** all 14 exact error codes `-1..-14`, valid ZIP64 archives, Janus preamble gating, GPBF bit 3 Data Descriptor cross-validation, Unix symlinks/special files, overlapping-LFH & ratio/cap zip-bombs, single-entry header inspection, and STORED archive/LFH encode -> validate round-trips (`witness_err_neg1_and_neg2_args_eocd_trailing`..`witness_err_neg14_entry_inspect_and_stored_roundtrip`). **Opt-in flag caveat:** `FLAG-ALLOW-PREAMBLE` permits unreferenced prepended bytes before the first LFH / empty CD, which can allow polyglot or Janus-style payloads if enabled on untrusted inputs. 100% `#print axioms`-audited, plus 104/104 target-pinned strictly non-equivalent real-production semantic mutant kills and 500,000-iteration differential/property fuzzing via [`test-zip-mutants.aln`](../bench/verify/zip_checked/test-zip-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-zip-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 80 production roots from
+    [`lib/zip_checked.aln`](../lib/zip_checked.aln) via
+    [`check-zip-extraction.aln`](../bench/verify/zip_checked/check-zip-extraction.aln), Init-only Lean
+    4.36.0 proofs (27 public / 84 total in `ZipCheckedProof.lean` with `0` `AValModel` references, plus 8
+    extracted `*_spec` termination theorems in `ZipCheckedExtracted.lean` which carries
+    `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (16 + 8
+    `*_spec`):** flags `0..31` bounds, 61-bit fixnum bounds safety, metadata failure and undersized-meta
+    hygiene, invalid args rejection, CVE-2018-1002200 Zip-Slip path rejection, STORED `comp == uncomp` and
+    method gating, overflow-free compression-ratio zip-bomb guard, EOCD bounds, unconditional fake ZIP64
+    Locator rejection when `FLAG-ALLOW-ZIP64` is clear (even when `cd_off + cd_sz == eocd_off`), and Android
+    APK Janus CVE-2017-13156 preamble/contiguous-tiling gate, encoder error-unchanged destination safety,
+    wrapper propagation, GPBF encryption/data-descriptor and Unix symlink/special-mode gates, CD-vs-LFH
+    cross-validation impossibility, `zbsm.zip` overlapping-LFH impossibility, cap monotonicity,
+    little-endian integer + IEEE CRC-32 32-bit bounds, and extra-field TLV + full `[eocd+1 .. span-4]`
+    EOCD-tail/straddling `PK\x05\x06` rejection (`zip_flags_bounds_exact`, `zip_fixnum61_bounds_safe`,
+    `zip_meta_fail_and_undersized_hygiene`, `zip_validate_bad_args_and_undersized_meta_rejected`,
+    `zip_path_safe_rejects_zip_slip`, `zip_stored_comp_eq_uncomp_and_method_gate`,
+    `zip_ratio_exceeded_overflow_free_exact`, `zip_eocd_bounds_and_janus_preamble_gate`,
+    `zip_encoders_error_leave_dst_untouched`, `zip_wrapper_propagation_exact`,
+    `zip_gpbf_and_unix_mode_gates`, `zip_lfh_cd_cross_validation_impossibility`,
+    `zip_overlapping_lfh_impossibility`, `zip_caps_monotonicity`, `zip_le_int_and_crc32_bounds`,
+    `zip_extra_tlv_and_eocd_comment_hardening`). **Fixed end-to-end / witness theorems (11):** all 14 exact
+    error codes `-1..-14`, valid ZIP64 archives, Janus preamble gating, GPBF bit 3 Data Descriptor
+    cross-validation, Unix symlinks/special files, overlapping-LFH & ratio/cap zip-bombs, single-entry
+    header inspection, and STORED archive/LFH encode -> validate round-trips
+    (`witness_err_neg1_and_neg2_args_eocd_trailing`..`witness_err_neg14_entry_inspect_and_stored_roundtrip`).
+    **Opt-in flag caveat:** `FLAG-ALLOW-PREAMBLE` permits unreferenced prepended bytes before the first LFH
+    / empty CD, which can allow polyglot or Janus-style payloads if enabled on untrusted inputs.
+    100% `#print axioms`-audited, plus 104/104 target-pinned strictly non-equivalent real-production
+    semantic mutant kills and 500,000-iteration differential/property fuzzing via
+    [`test-zip-mutants.aln`](../bench/verify/zip_checked/test-zip-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked RFC 1952 Gzip + RFC 1950 Zlib Anti-CVE Codec (`bench/verify/gzip_checked/`):**
   - **Directory / Files:** [`bench/verify/gzip_checked/`](../bench/verify/gzip_checked/) (`GzipCheckedExtracted`, `GzipCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 35
   - **Total Theorems:** 49
-  - **Make Target / Notes:** `make verify-gzip-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 59 production roots from bounded multi-pass `O(n)` [`lib/gzip_checked.aln`](../lib/gzip_checked.aln) (`FHCRC` rereads header bytes; stored validation and encoders scan payload bytes for checksum + copy) via [`check-gzip-extraction.aln`](../bench/verify/gzip_checked/check-gzip-extraction.aln), Init-only Lean 4.36.0 proofs (24 public / 57 total in `GzipCheckedProof.lean` with `0` `AValModel` references and `0` `eval*_eq`, plus 11 extracted `*_spec` termination theorems in `GzipCheckedExtracted.lean`). **Universal theorems (20 + 11 `*_spec`):** `flags` `0..31` bounds and 16/32-bit word ranges (`gzip_flags_bounds_and_word_ranges_universal`), undersized-meta and dirty reused-meta overwrite hygiene (`gzip_meta_undersized_and_reuse_hygiene_universal`), invalid args `-1` and `0x1F 0x8B` magic `-2` rejection (`gzip_header_and_single_invalid_args_and_magic_universal`), CM=8, reserved FLG bits `0xE0`, and strict XFL `{0, 2, 4}` enforcement (`gzip_cm_reserved_flg_and_strict_xfl_universal`), FEXTRA XLEN cap and RFC 1952 s2.3.1.1 subfield TLV bounds including reserved `SI2 == 0` rejection `-5` (`gzip_fextra_xlen_cap_and_subfield_tlv_universal`), FNAME control/NUL/cap and `FLAG-SAFE-FNAME` C1 (`0x80..0x9F`), `:`, `/`, `\`, `..` rejection `-6` (`gzip_fname_control_nul_cap_and_traversal_universal`), FCOMMENT missing-NUL and cap rejection `-7` (`gzip_fcomment_missing_nul_and_cap_universal`), FHCRC truncation/mismatch `-8` and algebraic CRC-32 step/empty properties (`gzip_fhcrc_trunc_mismatch_and_crc32_step_universal`), DEFLATE framing (`< 2 B`, `BTYPE=3`, stored `LEN + NLEN == 65535`, trailing-byte policy `-9`, exact `5 + LEN` return for valid final `BFINAL=1` stored blocks, `scan-deflate-chain` + `stored-chain-uncomp-len` continuation to `hdr_end + 5 + LEN` for valid nonfinal `BFINAL=0` stored blocks, and `0` precheck return for compressed `BTYPE in {1, 2}`) (`gzip_deflate_framing_short_btype3_stored_and_trailing_universal`), overflow-safe decompression-bomb ISIZE and ratio caps `-10` (`gzip_decompression_bomb_ratio_overflow_safe_universal`), Zlib invalid-args/truncation/CM=8/CINFO<=7 checks (`zlib_invalid_args_trunc_cm_cinfo_universal`), Zlib FCHECK `(CMF*256+FLG) % 31 == 0` and FDICT policy `-11` (`zlib_fcheck_mod31_and_fdict_policy_universal`), Zlib DEFLATE failure, stored Adler-32 trailer mismatch `-8`, and success metadata slots (`zlib_deflate_failure_and_success_slots_universal`), algebraic Adler-32 step/bounds/empty properties (`zlib_adler32_step_and_empty_universal`), `gzip-valid?`/`zlib-valid?` positive-rc iff (`gzip_and_zlib_valid_iff_positive_rc_universal`), Gzip stored-block encoder size/bounds (`gzip_encode_stored_size_and_check_bounds_universal`), Gzip encoder error-unchanged destination safety (`gzip_encode_stored_into_error_leaves_dst_untouched_universal`), Zlib stored-block encoder size/bounds and error-unchanged destination safety (`zlib_encode_stored_size_check_and_error_untouched_universal`), Gzip optional-field propagation and metadata slots (`gzip_header_optional_propagation_and_slots_universal`), and `gzip-validate-single-into` success/error propagation including stored CRC-32/ISIZE mismatch `-8` (`gzip_validate_single_success_and_error_propagation_universal`). **Concrete witness theorems (4):** Gzip all-optional-fields valid parse (`witness_gzip_all_optional_fields_valid`), Gzip stored-block encoder->validator round-trip (`witness_gzip_encode_stored_roundtrip`), Zlib stored-block encoder->validator round-trip (`witness_zlib_encode_stored_roundtrip`), and Zlib FDICT allow vs reject policy (`witness_zlib_fdict_allow_and_reject`). **Framing & checksum scope:** for stored-only DEFLATE (`BTYPE == 0` chain), `gzip-validate-single-into` and `zlib-validate-into` verify exact end-of-stream boundaries, trailing bytes, exact `next_pos`, exact IEEE CRC-32 + `total_uncomp % 2^32 == ISIZE` (Gzip, `-8` on mismatch), and exact RFC 1950 Adler-32 (Zlib, `-8` on mismatch); for compressed Huffman streams (`BTYPE in {1, 2}`), the validator is a container-framing precheck (it does not Huffman-inflate), so `ISIZE` is an advisory attacker-controlled modulo-`2^32` trailer field and exact compressed stream termination, trailing-data detection, trailer CRC-32/Adler-32 verification, and true decompressed output caps MUST be enforced by `lib/deflate.aln`. Universal CRC-32/Adler-32 theorems prove algebraic step & bounds properties of the extracted functions, while independent IEEE CRC-32 / RFC 1950 Adler-32 agreement is verified by concrete witnesses, `100,000` direct bitwise checksum-oracle iterations within the `500,000`-iteration decorrelated fuzzer (`0` violations across all 5 suites of `100,000` iterations each), and bidirectional `lib/deflate.aln` interop. 100% `#print axioms`-audited, plus 104/104 target-pinned strictly non-equivalent pairwise-distinct real-production semantic mutant kills via [`test-gzip-mutants.aln`](../bench/verify/gzip_checked/test-gzip-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-gzip-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 59 production roots from
+    bounded multi-pass `O(n)` [`lib/gzip_checked.aln`](../lib/gzip_checked.aln) (`FHCRC` rereads header
+    bytes; stored validation and encoders scan payload bytes for checksum + copy) via
+    [`check-gzip-extraction.aln`](../bench/verify/gzip_checked/check-gzip-extraction.aln), Init-only Lean
+    4.36.0 proofs (24 public / 57 total in `GzipCheckedProof.lean` with `0` `AValModel` references and `0`
+    `eval*_eq`, plus 11 extracted `*_spec` termination theorems in `GzipCheckedExtracted.lean`).
+    **Universal theorems (20 + 11 `*_spec`):** `flags` `0..31` bounds and 16/32-bit word ranges
+    (`gzip_flags_bounds_and_word_ranges_universal`), undersized-meta and dirty reused-meta overwrite hygiene
+    (`gzip_meta_undersized_and_reuse_hygiene_universal`), invalid args `-1` and `0x1F 0x8B` magic `-2`
+    rejection (`gzip_header_and_single_invalid_args_and_magic_universal`), CM=8, reserved FLG bits `0xE0`,
+    and strict XFL `{0, 2, 4}` enforcement (`gzip_cm_reserved_flg_and_strict_xfl_universal`), FEXTRA XLEN
+    cap and RFC 1952 s2.3.1.1 subfield TLV bounds including reserved `SI2 == 0` rejection `-5`
+    (`gzip_fextra_xlen_cap_and_subfield_tlv_universal`), FNAME control/NUL/cap and `FLAG-SAFE-FNAME` C1
+    (`0x80..0x9F`), `:`, `/`, `\`, `..` rejection `-6`
+    (`gzip_fname_control_nul_cap_and_traversal_universal`), FCOMMENT missing-NUL and cap rejection `-7`
+    (`gzip_fcomment_missing_nul_and_cap_universal`), FHCRC truncation/mismatch `-8` and algebraic CRC-32
+    step/empty properties (`gzip_fhcrc_trunc_mismatch_and_crc32_step_universal`), DEFLATE framing (`< 2 B`,
+    `BTYPE=3`, stored `LEN + NLEN == 65535`, trailing-byte policy `-9`, exact `5 + LEN` return for valid
+    final `BFINAL=1` stored blocks, `scan-deflate-chain` + `stored-chain-uncomp-len` continuation to
+    `hdr_end + 5 + LEN` for valid nonfinal `BFINAL=0` stored blocks, and `0` precheck return for compressed
+    `BTYPE in {1, 2}`) (`gzip_deflate_framing_short_btype3_stored_and_trailing_universal`), overflow-safe
+    decompression-bomb ISIZE and ratio caps `-10` (`gzip_decompression_bomb_ratio_overflow_safe_universal`),
+    Zlib invalid-args/truncation/CM=8/CINFO<=7 checks (`zlib_invalid_args_trunc_cm_cinfo_universal`), Zlib
+    FCHECK `(CMF*256+FLG) % 31 == 0` and FDICT policy `-11`
+    (`zlib_fcheck_mod31_and_fdict_policy_universal`), Zlib DEFLATE failure, stored Adler-32 trailer mismatch
+    `-8`, and success metadata slots (`zlib_deflate_failure_and_success_slots_universal`), algebraic
+    Adler-32 step/bounds/empty properties (`zlib_adler32_step_and_empty_universal`),
+    `gzip-valid?`/`zlib-valid?` positive-rc iff (`gzip_and_zlib_valid_iff_positive_rc_universal`), Gzip
+    stored-block encoder size/bounds (`gzip_encode_stored_size_and_check_bounds_universal`), Gzip encoder
+    error-unchanged destination safety (`gzip_encode_stored_into_error_leaves_dst_untouched_universal`),
+    Zlib stored-block encoder size/bounds and error-unchanged destination safety
+    (`zlib_encode_stored_size_check_and_error_untouched_universal`), Gzip optional-field propagation and
+    metadata slots (`gzip_header_optional_propagation_and_slots_universal`), and `gzip-validate-single-into`
+    success/error propagation including stored CRC-32/ISIZE mismatch `-8`
+    (`gzip_validate_single_success_and_error_propagation_universal`). **Concrete witness theorems (4):**
+    Gzip all-optional-fields valid parse (`witness_gzip_all_optional_fields_valid`), Gzip stored-block
+    encoder->validator round-trip (`witness_gzip_encode_stored_roundtrip`), Zlib stored-block
+    encoder->validator round-trip (`witness_zlib_encode_stored_roundtrip`), and Zlib FDICT allow vs reject
+    policy (`witness_zlib_fdict_allow_and_reject`). **Framing & checksum scope:** for stored-only DEFLATE
+    (`BTYPE == 0` chain), `gzip-validate-single-into` and `zlib-validate-into` verify exact end-of-stream
+    boundaries, trailing bytes, exact `next_pos`, exact IEEE CRC-32 + `total_uncomp % 2^32 == ISIZE` (Gzip,
+    `-8` on mismatch), and exact RFC 1950 Adler-32 (Zlib, `-8` on mismatch); for compressed Huffman streams
+    (`BTYPE in {1, 2}`), the validator is a container-framing precheck (it does not Huffman-inflate), so
+    `ISIZE` is an advisory attacker-controlled modulo-`2^32` trailer field and exact compressed stream
+    termination, trailing-data detection, trailer CRC-32/Adler-32 verification, and true decompressed output
+    caps MUST be enforced by `lib/deflate.aln`. Universal CRC-32/Adler-32 theorems prove algebraic step &
+    bounds properties of the extracted functions, while independent IEEE CRC-32 / RFC 1950 Adler-32
+    agreement is verified by concrete witnesses, `100,000` direct bitwise checksum-oracle iterations within
+    the `500,000`-iteration decorrelated fuzzer (`0` violations across all 5 suites of `100,000` iterations
+    each), and bidirectional `lib/deflate.aln` interop. 100% `#print axioms`-audited, plus 104/104
+    target-pinned strictly non-equivalent pairwise-distinct real-production semantic mutant kills via
+    [`test-gzip-mutants.aln`](../bench/verify/gzip_checked/test-gzip-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked GIF87a/GIF89a Anti-CVE Codec (`bench/verify/gif_checked/`):**
   - **Directory / Files:** [`bench/verify/gif_checked/`](../bench/verify/gif_checked/) (`GifCheckedExtracted`, `GifCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 28
   - **Total Theorems:** 39
-  - **Make Target / Notes:** `make verify-gif-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 45 typed production roots from [`lib/gif_checked.aln`](../lib/gif_checked.aln) via [`check-gif-extraction.aln`](../bench/verify/gif_checked/check-gif-extraction.aln), Init-only Lean 4.36.0 proofs (23 public / 34 total in `GifCheckedProof.lean` with `0` `AValModel` references, plus 5 extracted `*_spec` termination theorems `gif_checked_clear_short_meta_loop_spec`, `gif_checked_scan_lzw_subblocks_spec`, `gif_checked_scan_ext_subblocks_spec`, `gif_checked_scan_blocks_loop_spec`, and `gif_checked_encode_lzw_loop_spec` in `GifCheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (20 + 5 `*_spec`):** `flags` `0..31` validity & color-table entry sizing (`gif_flags_and_color_table_entries_universal`), bounds/byte/LE16/div-pos safety (`gif_bounds_u8_le16_div_pos_universal`), undersized `< 10`-slot meta clearing & reused 10-slot metadata overwrite hygiene (`gif_meta_undersized_and_reuse_hygiene_universal`), invalid args `-1` on `gif-validate-into` and `gif-parse-lsd-into` (`gif_validate_and_lsd_invalid_args_universal`), 6-byte `GIF87a`/`GIF89a` magic header & `< 13`-byte truncation rejection `-2` (`gif_version_and_magic_header_universal`), Logical Screen Descriptor zero/oversize dims, out-of-range `bg_idx`, and logical-screen canvas dimension/pixel bomb caps `-3`/`-9` guarding against CVE-2021-40633 (GIFLIB #157 oversized logical-screen early allocation OOM when `gif_checked` runs before decode; `gif_lsd_dims_bg_and_canvas_bomb_universal`), Global & Local Color Table truncation rejection `-4` (`gif_gct_and_lct_truncation_universal`), unknown block introducer `-5` and EOF truncation `-6` (`gif_unknown_introducer_and_eof_truncation_universal`), Image Descriptor zero dims, canvas escape, forbidden interlace, and missing color table `-7` (`gif_image_descriptor_rect_interlace_and_ct_universal`), dangling pending GCE before `0x3B` (`-10`), zero-frame (`-7`), and trailing-bytes (`-12`) rejection (`gif_zero_frame_and_trailing_bytes_universal`), LZW `min_code_size` framing hardening `2..8` (`-8`, `gif_lzw_min_code_size_hardening_universal`), LZW empty stream, truncation, `max-lzw-bytes` total-LZW cap, and sub-block storm hardening (`-8`/`-11`; validates framing, `min_code_size`, sub-block bounds, and canvas/pixel/LZW caps while LZW decompression and decoded palette-index bounds remain the downstream decoder's responsibility in [`lib/gif.aln`](../lib/gif.aln); `gif_lzw_subblocks_empty_trunc_cap_storm_universal`), frame-count, `FLAG-FORBID-ANIMATION`, and total-pixels decompression bomb caps `-9` (`gif_frame_count_and_total_pixels_bomb_universal`), extension policy, strict GIF87a extension prohibition, and unknown label `-10` (`gif_ext_policy_and_unknown_label_universal`), GCE block-size/terminator, duplicate-GCE `-10`, and GCE sub-block counting `-11` (`gif_ext_gce_structure_and_dup_universal`), App/PlainText extension structure and sub-block storm `-10`/`-11` (`gif_ext_app_plaintext_and_subblock_storm_universal`), `gif-valid?` iff `gif-validate > 0` (`gif_valid_iff_validate_pos_universal`), error-unchanged destination safety `-13` on `gif-encode-1x1-into` (`gif_encode_1x1_bounds_and_untouched_universal`) and `gif-encode-rect-into` (`gif_encode_rect_size_check_and_untouched_universal`), and block-scanner error propagation (`gif_scan_blocks_error_propagation_universal`). **Concrete end-to-end witness theorems (3):** 1x1 encode -> validate round-trip (`witness_gif_encode_1x1_roundtrip`), rectangular uncompressed-LZW encode -> validate round-trip (`witness_gif_encode_rect_roundtrip`), and valid GIF89a with GCE/Comment/App extensions (`witness_gif89a_with_gce_comment_app_ext_valid`). **Opt-in flag caveat:** `FLAG-ALLOW-TRAILING` permits bytes after the `0x3B` trailer, so callers enabling it must ignore or bound bytes past `meta[9]`. 100% `#print axioms`-audited, plus 100/100 target-pinned strictly non-equivalent real-production semantic mutant kills and 500,000-iteration decorrelated differential/property fuzzing (`0` violations) via [`test-gif-mutants.aln`](../bench/verify/gif_checked/test-gif-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-gif-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 45 typed production roots from
+    [`lib/gif_checked.aln`](../lib/gif_checked.aln) via
+    [`check-gif-extraction.aln`](../bench/verify/gif_checked/check-gif-extraction.aln), Init-only Lean
+    4.36.0 proofs (23 public / 34 total in `GifCheckedProof.lean` with `0` `AValModel` references, plus 5
+    extracted `*_spec` termination theorems `gif_checked_clear_short_meta_loop_spec`,
+    `gif_checked_scan_lzw_subblocks_spec`, `gif_checked_scan_ext_subblocks_spec`,
+    `gif_checked_scan_blocks_loop_spec`, and `gif_checked_encode_lzw_loop_spec` in
+    `GifCheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`).
+    **Universal theorems (20 + 5 `*_spec`):** `flags` `0..31` validity & color-table entry sizing
+    (`gif_flags_and_color_table_entries_universal`), bounds/byte/LE16/div-pos safety
+    (`gif_bounds_u8_le16_div_pos_universal`), undersized `< 10`-slot meta clearing & reused 10-slot metadata
+    overwrite hygiene (`gif_meta_undersized_and_reuse_hygiene_universal`), invalid args `-1` on
+    `gif-validate-into` and `gif-parse-lsd-into` (`gif_validate_and_lsd_invalid_args_universal`), 6-byte
+    `GIF87a`/`GIF89a` magic header & `< 13`-byte truncation rejection `-2`
+    (`gif_version_and_magic_header_universal`), Logical Screen Descriptor zero/oversize dims, out-of-range
+    `bg_idx`, and logical-screen canvas dimension/pixel bomb caps `-3`/`-9` guarding against CVE-2021-40633
+    (GIFLIB #157 oversized logical-screen early allocation OOM when `gif_checked` runs before decode;
+    `gif_lsd_dims_bg_and_canvas_bomb_universal`), Global & Local Color Table truncation rejection `-4`
+    (`gif_gct_and_lct_truncation_universal`), unknown block introducer `-5` and EOF truncation `-6`
+    (`gif_unknown_introducer_and_eof_truncation_universal`), Image Descriptor zero dims, canvas escape,
+    forbidden interlace, and missing color table `-7`
+    (`gif_image_descriptor_rect_interlace_and_ct_universal`), dangling pending GCE before `0x3B` (`-10`),
+    zero-frame (`-7`), and trailing-bytes (`-12`) rejection (`gif_zero_frame_and_trailing_bytes_universal`),
+    LZW `min_code_size` framing hardening `2..8` (`-8`, `gif_lzw_min_code_size_hardening_universal`), LZW
+    empty stream, truncation, `max-lzw-bytes` total-LZW cap, and sub-block storm hardening (`-8`/`-11`;
+    validates framing, `min_code_size`, sub-block bounds, and canvas/pixel/LZW caps while LZW decompression
+    and decoded palette-index bounds remain the downstream decoder's responsibility in
+    [`lib/gif.aln`](../lib/gif.aln); `gif_lzw_subblocks_empty_trunc_cap_storm_universal`), frame-count,
+    `FLAG-FORBID-ANIMATION`, and total-pixels decompression bomb caps `-9`
+    (`gif_frame_count_and_total_pixels_bomb_universal`), extension policy, strict GIF87a extension
+    prohibition, and unknown label `-10` (`gif_ext_policy_and_unknown_label_universal`), GCE
+    block-size/terminator, duplicate-GCE `-10`, and GCE sub-block counting `-11`
+    (`gif_ext_gce_structure_and_dup_universal`), App/PlainText extension structure and sub-block storm
+    `-10`/`-11` (`gif_ext_app_plaintext_and_subblock_storm_universal`), `gif-valid?` iff `gif-validate > 0`
+    (`gif_valid_iff_validate_pos_universal`), error-unchanged destination safety `-13` on
+    `gif-encode-1x1-into` (`gif_encode_1x1_bounds_and_untouched_universal`) and `gif-encode-rect-into`
+    (`gif_encode_rect_size_check_and_untouched_universal`), and block-scanner error propagation
+    (`gif_scan_blocks_error_propagation_universal`). **Concrete end-to-end witness theorems (3):** 1x1
+    encode -> validate round-trip (`witness_gif_encode_1x1_roundtrip`), rectangular uncompressed-LZW encode
+    -> validate round-trip (`witness_gif_encode_rect_roundtrip`), and valid GIF89a with GCE/Comment/App
+    extensions (`witness_gif89a_with_gce_comment_app_ext_valid`). **Opt-in flag caveat:**
+    `FLAG-ALLOW-TRAILING` permits bytes after the `0x3B` trailer, so callers enabling it must ignore or
+    bound bytes past `meta[9]`. 100% `#print axioms`-audited, plus 100/100 target-pinned strictly
+    non-equivalent real-production semantic mutant kills and 500,000-iteration decorrelated
+    differential/property fuzzing (`0` violations) via
+    [`test-gif-mutants.aln`](../bench/verify/gif_checked/test-gif-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked RIFF/WAVE PCM, IEEE-Float & WAVE_FORMAT_EXTENSIBLE Audio Codec (`bench/verify/wav_checked/`):**
   - **Directory / Files:** [`bench/verify/wav_checked/`](../bench/verify/wav_checked/) (`WavCheckedExtracted`, `WavCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 25
   - **Total Theorems:** 72
-  - **Make Target / Notes:** `make verify-wav-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 41 typed production roots from [`lib/wav_checked.aln`](../lib/wav_checked.aln) via [`check-wav-extraction.aln`](../bench/verify/wav_checked/check-wav-extraction.aln), Init-only Lean 4.36.0 proofs (22 public / 69 total in `WavCheckedProof.lean` with `0` `AValModel` references, plus 3 extracted `*_spec` termination theorems `wav_checked_clear_short_meta_loop_spec`, `wav_checked_scan_chunks_loop_spec`, and `wav_checked_copy_pcm_loop_spec` in `WavCheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (18 + 3 `*_spec`):** `wav-flags-valid?` `0..31` (bits `0..4`) and span/bounds exactness (`wav_flags_and_bounds_exact_universal`), undersized-meta (`0..9` slots cleared to `-1` via `clear-short-meta`) and dirty reused-meta overwrite hygiene (`wav_meta_undersized_and_reuse_hygiene_universal`), bad-args `-1` and 12-byte RIFF/WAVE header `-2` rejection (`wav_validate_bad_args_and_header_universal`), missing `fmt`/`data` and trailing-byte smuggling rejection (`wav_finish_scan_missing_and_trailing_universal`), RIFF/chunk framing truncation and odd-size pad smuggling handling (including opt-in `FLAG-ALLOW-UNPADDED-EOF` = `2` for Python `wave`-style unpadded odd-length final chunks; `wav_chunk_framing_truncation_and_pad_universal`), chunk-storm DoS cap rejection (`wav_chunk_storm_dos_cap_universal`), duplicate/missing/reordered `fmt`/`data` chunk rejection (`wav_fmt_data_ordering_universal`), bits-per-sample validity and `WAVE_FORMAT_EXTENSIBLE` KSDATAFORMAT_SUBTYPE PCM/IEEE-Float GUID recognition (`wav_bits_valid_and_extensible_guid_universal`), PCM and IEEE-Float format-tag gating (`wav_fmt_format_tags_pcm_float_universal`), `WAVE_FORMAT_EXTENSIBLE` 40-byte `cbSize`/valid-bits/SubFormat GUID validation (`wav_fmt_extensible_rules_universal`), `block_align`/`byte_rate` arithmetic consistency (`block_align == ch * (bits / 8)`, `byte_rate == rate * block_align`, channel/rate caps; `wav_fmt_cve_consistency_universal`), `data` block-alignment and frame/byte bomb DoS caps (`wav_data_alignment_and_bomb_caps_universal`), unknown auxiliary chunk strict rejection vs opt-in skip (`wav_unknown_aux_chunk_strict_vs_skip_universal`), `wav-validate-into` error-slot clearing hygiene (`wav_validate_into_error_hygiene_universal`), `wav-valid?` iff non-negative return code (`wav_valid_iff_rc_nonneg_universal`), canonical PCM16 LE encoder sizing and preflight check (`wav_encode_pcm16_size_and_check_universal`), error-unchanged destination safety on `wav-encode-pcm16-into` (`wav_encode_pcm16_error_leaves_dst_untouched_universal`), and non-empty error messages (`wav_err_msg_nonempty_universal`). **Concrete witness theorems (4):** canonical PCM16 encode -> `wav-validate-into` round-trip over `0xAA`-canaried buffers (`witness_encode_pcm16_roundtrip`), IEEE-Float32 acceptance (`witness_ieee_float32_accepted`), `WAVE_FORMAT_EXTENSIBLE` PCM GUID acceptance (`witness_extensible_pcm_guid_accepted`), and odd-length `JUNK` chunk pad-byte acceptance (`witness_odd_junk_pad_accepted`). 100% `#print axioms`-audited, plus 100/100 target-pinned strictly non-equivalent & pairwise-distinct real-production semantic mutant kills and 500,000-iteration decorrelated differential/property fuzzing (`0` violations) via [`test-wav-mutants.aln`](../bench/verify/wav_checked/test-wav-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-wav-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 41 typed production roots from
+    [`lib/wav_checked.aln`](../lib/wav_checked.aln) via
+    [`check-wav-extraction.aln`](../bench/verify/wav_checked/check-wav-extraction.aln), Init-only Lean
+    4.36.0 proofs (22 public / 69 total in `WavCheckedProof.lean` with `0` `AValModel` references, plus 3
+    extracted `*_spec` termination theorems `wav_checked_clear_short_meta_loop_spec`,
+    `wav_checked_scan_chunks_loop_spec`, and `wav_checked_copy_pcm_loop_spec` in `WavCheckedExtracted.lean`
+    which carries `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (18 +
+    3 `*_spec`):** `wav-flags-valid?` `0..31` (bits `0..4`) and span/bounds exactness
+    (`wav_flags_and_bounds_exact_universal`), undersized-meta (`0..9` slots cleared to `-1` via
+    `clear-short-meta`) and dirty reused-meta overwrite hygiene
+    (`wav_meta_undersized_and_reuse_hygiene_universal`), bad-args `-1` and 12-byte RIFF/WAVE header `-2`
+    rejection (`wav_validate_bad_args_and_header_universal`), missing `fmt`/`data` and trailing-byte
+    smuggling rejection (`wav_finish_scan_missing_and_trailing_universal`), RIFF/chunk framing truncation
+    and odd-size pad smuggling handling (including opt-in `FLAG-ALLOW-UNPADDED-EOF` = `2` for Python
+    `wave`-style unpadded odd-length final chunks; `wav_chunk_framing_truncation_and_pad_universal`),
+    chunk-storm DoS cap rejection (`wav_chunk_storm_dos_cap_universal`), duplicate/missing/reordered
+    `fmt`/`data` chunk rejection (`wav_fmt_data_ordering_universal`), bits-per-sample validity and
+    `WAVE_FORMAT_EXTENSIBLE` KSDATAFORMAT_SUBTYPE PCM/IEEE-Float GUID recognition
+    (`wav_bits_valid_and_extensible_guid_universal`), PCM and IEEE-Float format-tag gating
+    (`wav_fmt_format_tags_pcm_float_universal`), `WAVE_FORMAT_EXTENSIBLE` 40-byte
+    `cbSize`/valid-bits/SubFormat GUID validation (`wav_fmt_extensible_rules_universal`),
+    `block_align`/`byte_rate` arithmetic consistency (`block_align == ch * (bits / 8)`,
+    `byte_rate == rate * block_align`, channel/rate caps; `wav_fmt_cve_consistency_universal`), `data`
+    block-alignment and frame/byte bomb DoS caps (`wav_data_alignment_and_bomb_caps_universal`), unknown
+    auxiliary chunk strict rejection vs opt-in skip (`wav_unknown_aux_chunk_strict_vs_skip_universal`),
+    `wav-validate-into` error-slot clearing hygiene (`wav_validate_into_error_hygiene_universal`),
+    `wav-valid?` iff non-negative return code (`wav_valid_iff_rc_nonneg_universal`), canonical PCM16 LE
+    encoder sizing and preflight check (`wav_encode_pcm16_size_and_check_universal`), error-unchanged
+    destination safety on `wav-encode-pcm16-into` (`wav_encode_pcm16_error_leaves_dst_untouched_universal`),
+    and non-empty error messages (`wav_err_msg_nonempty_universal`). **Concrete witness theorems (4):**
+    canonical PCM16 encode -> `wav-validate-into` round-trip over `0xAA`-canaried buffers
+    (`witness_encode_pcm16_roundtrip`), IEEE-Float32 acceptance (`witness_ieee_float32_accepted`),
+    `WAVE_FORMAT_EXTENSIBLE` PCM GUID acceptance (`witness_extensible_pcm_guid_accepted`), and odd-length
+    `JUNK` chunk pad-byte acceptance (`witness_odd_junk_pad_accepted`). 100% `#print axioms`-audited, plus
+    100/100 target-pinned strictly non-equivalent & pairwise-distinct real-production semantic mutant kills
+    and 500,000-iteration decorrelated differential/property fuzzing (`0` violations) via
+    [`test-wav-mutants.aln`](../bench/verify/wav_checked/test-wav-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked Windows/OS2 BMP + RLE4/RLE8 Anti-CVE Codec (`bench/verify/bmp_checked/`):**
   - **Directory / Files:** [`bench/verify/bmp_checked/`](../bench/verify/bmp_checked/) (`BmpCheckedExtracted`, `BmpCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 28
   - **Total Theorems:** 82
-  - **Make Target / Notes:** `make verify-bmp-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 50 production roots from [`lib/bmp_checked.aln`](../lib/bmp_checked.aln) via [`check-bmp-extraction.aln`](../bench/verify/bmp_checked/check-bmp-extraction.aln), Init-only Lean 4.36.0 proofs (22 public / 76 total in `BmpCheckedProof.lean` with `0` `AValModel` references and `0` `eval*_eq`, plus 6 extracted recursive-loop `*_spec` theorems `bmp_checked_clear_short_meta_loop_spec`, `bmp_checked_rle_abs_pal_ok_p_spec`, `bmp_checked_rle_validate_loop_spec`, `bmp_checked_write_zero_pad_spec`, `bmp_checked_write_bgr_row_spec`, and `bmp_checked_write_bmp24_rows_spec` in `BmpCheckedExtracted.lean`, where termination is checked by Lean's `termination_by`/`decreasing_by`). **Universal theorems (18 + 6 extracted `*_spec`):** `bmp-flags-valid?` exact `0..3` bitmask (`1 = FLAG-ALLOW-TRAILING`, `2 = FLAG-STRICT-RESERVED`), `check-bounds`/`check-span`, and LE integer bounds (`bmp_flags_and_bounds_exact_universal`), undersized `0..9`-slot `meta` clearing (`bmp-parse-header-into` and `bmp-validate-into` clear every slot `0..len(meta)` to `-1` via `clear-short-meta` and `bmp-meta-rc` returns `-1`) plus `>= 10`-slot reuse hygiene (`meta-fail` clears stale slots `1..9` to `-1` and `meta-write` overwrites all 10 slots) (`bmp_meta_undersized_and_reuse_hygiene_universal`), invalid args/bounds/flags/caps `-1` and missing/truncated `"BM"` magic / `bfSize < 26` / `bfSize > avail` `-2` rejection (`bmp_header_bad_args_magic_and_bfsize_universal`), `FLAG-STRICT-RESERVED` non-zero `bfReserved1/2`, `biSize` DIB spoofing outside `{12, 40, 52, 56, 108, 124}`, and truncated DIB header (`14 + biSize > bfSize`) `-3` rejection (`bmp_strict_reserved_and_dib_size_universal`), dimension validation including INT_MIN `-2147483648` top-down height negation overflow and `max-dim` caps `-4` (`bmp_dimensions_and_int_min_cve_guard_universal`), planes/bpp/compression/top-down combinations and `BI_BITFIELDS` contiguous non-zero pairwise-disjoint R/G/B masks plus inline V3+/V4/V5 alpha mask (`biSize >= 56`, `a == 0` or contiguous, within `bpp` bits, and disjoint from R/G/B) `-5` (`bmp_format_planes_bpp_comp_bitfields_universal`), `clr_used`/palette bounds and `bfOffBits` overlap/truncation `-6` (`bmp_palette_and_bfoffbits_bounds_universal`), overflow-safe 4-byte-aligned row stride and 61-bit `bmp-decoded-bytes` arithmetic (`bmp_row_stride_and_decoded_bytes_overflow_safe_universal`), pixel/decoded-bytes bomb caps `-7` and `biSizeImage` desync `-10` (`bmp_bomb_caps_and_bisizeimage_desync_universal`), uncompressed pixel-array truncation `-8`, `biSizeImage`-bounded RLE8/RLE4 dispatch `-9`, and trailing-byte smuggling without `FLAG-ALLOW-TRAILING` `-12` (`bmp_validate_uncompressed_truncation_and_trailing_universal`), RLE8/RLE4 EOB/truncation, OOB run/EOL/palette-index, OOB delta escape, and OOB absolute-mode escape/palette-index rejection `-9` including universal inductive index-level OOB palette bounds over all `0 <= k < val` for both RLE8 bytes and RLE4 even/odd nibbles (`bmp_rle_eob_and_truncation_universal`, `bmp_rle_run_and_eol_oob_universal`, `bmp_rle_delta_escape_oob_universal`, `bmp_rle_absolute_mode_oob_universal`), `bmp-validate-into` error hygiene (`bmp_validate_into_error_hygiene_universal`), `bmp-valid?` iff non-negative rc (`bmp_valid_iff_rc_nonneg_universal`), canonical 24-bit BI_RGB encoder size/check exactness (`bmp_encode_rgb24_size_and_check_universal`), and encoder error-unchanged destination safety `-11` (`bmp_encode_rgb24_error_leaves_dst_untouched_universal`). **Concrete witness theorems (4):** canonical 24-bit BI_RGB encode -> validate round-trip on a `0xAA`-filled buffer with dirty reused `meta`, valid 32-bit V4 `BI_BITFIELDS` acceptance, valid RLE8 stream acceptance, and valid RLE4 stream acceptance (`witness_encode_rgb24_roundtrip`, `witness_bmp32_v4_bitfields_accepted`, `witness_rle8_stream_accepted`, `witness_rle4_stream_accepted`). **Scope notes:** uncompressed indexed `BI_RGB` pixel bytes are not scanned here (palette index bounds for uncompressed `BI_RGB` remain validated by `lib/bmp.aln`), and trailing slack bytes after RLE EOB inside `bfSize` are permitted (matching uncompressed `bfSize` slack). 100% `#print axioms`-audited, plus 100/100 target-pinned strictly non-equivalent & pairwise-distinct real-production semantic mutant kills and 500,000-iteration decorrelated fuzzing (`0` violations) via [`test-bmp-mutants.aln`](../bench/verify/bmp_checked/test-bmp-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-bmp-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 50 production roots from
+    [`lib/bmp_checked.aln`](../lib/bmp_checked.aln) via
+    [`check-bmp-extraction.aln`](../bench/verify/bmp_checked/check-bmp-extraction.aln), Init-only Lean
+    4.36.0 proofs (22 public / 76 total in `BmpCheckedProof.lean` with `0` `AValModel` references and `0`
+    `eval*_eq`, plus 6 extracted recursive-loop `*_spec` theorems `bmp_checked_clear_short_meta_loop_spec`,
+    `bmp_checked_rle_abs_pal_ok_p_spec`, `bmp_checked_rle_validate_loop_spec`,
+    `bmp_checked_write_zero_pad_spec`, `bmp_checked_write_bgr_row_spec`, and
+    `bmp_checked_write_bmp24_rows_spec` in `BmpCheckedExtracted.lean`, where termination is checked by
+    Lean's `termination_by`/`decreasing_by`). **Universal theorems (18 + 6 extracted `*_spec`):**
+    `bmp-flags-valid?` exact `0..3` bitmask (`1 = FLAG-ALLOW-TRAILING`, `2 = FLAG-STRICT-RESERVED`),
+    `check-bounds`/`check-span`, and LE integer bounds (`bmp_flags_and_bounds_exact_universal`), undersized
+    `0..9`-slot `meta` clearing (`bmp-parse-header-into` and `bmp-validate-into` clear every slot
+    `0..len(meta)` to `-1` via `clear-short-meta` and `bmp-meta-rc` returns `-1`) plus `>= 10`-slot reuse
+    hygiene (`meta-fail` clears stale slots `1..9` to `-1` and `meta-write` overwrites all 10 slots)
+    (`bmp_meta_undersized_and_reuse_hygiene_universal`), invalid args/bounds/flags/caps `-1` and
+    missing/truncated `"BM"` magic / `bfSize < 26` / `bfSize > avail` `-2` rejection
+    (`bmp_header_bad_args_magic_and_bfsize_universal`), `FLAG-STRICT-RESERVED` non-zero `bfReserved1/2`,
+    `biSize` DIB spoofing outside `{12, 40, 52, 56, 108, 124}`, and truncated DIB header
+    (`14 + biSize > bfSize`) `-3` rejection (`bmp_strict_reserved_and_dib_size_universal`), dimension
+    validation including INT_MIN `-2147483648` top-down height negation overflow and `max-dim` caps `-4`
+    (`bmp_dimensions_and_int_min_cve_guard_universal`), planes/bpp/compression/top-down combinations and
+    `BI_BITFIELDS` contiguous non-zero pairwise-disjoint R/G/B masks plus inline V3+/V4/V5 alpha mask
+    (`biSize >= 56`, `a == 0` or contiguous, within `bpp` bits, and disjoint from R/G/B) `-5`
+    (`bmp_format_planes_bpp_comp_bitfields_universal`), `clr_used`/palette bounds and `bfOffBits`
+    overlap/truncation `-6` (`bmp_palette_and_bfoffbits_bounds_universal`), overflow-safe 4-byte-aligned row
+    stride and 61-bit `bmp-decoded-bytes` arithmetic
+    (`bmp_row_stride_and_decoded_bytes_overflow_safe_universal`), pixel/decoded-bytes bomb caps `-7` and
+    `biSizeImage` desync `-10` (`bmp_bomb_caps_and_bisizeimage_desync_universal`), uncompressed pixel-array
+    truncation `-8`, `biSizeImage`-bounded RLE8/RLE4 dispatch `-9`, and trailing-byte smuggling without
+    `FLAG-ALLOW-TRAILING` `-12` (`bmp_validate_uncompressed_truncation_and_trailing_universal`), RLE8/RLE4
+    EOB/truncation, OOB run/EOL/palette-index, OOB delta escape, and OOB absolute-mode escape/palette-index
+    rejection `-9` including universal inductive index-level OOB palette bounds over all `0 <= k < val` for
+    both RLE8 bytes and RLE4 even/odd nibbles (`bmp_rle_eob_and_truncation_universal`,
+    `bmp_rle_run_and_eol_oob_universal`, `bmp_rle_delta_escape_oob_universal`,
+    `bmp_rle_absolute_mode_oob_universal`), `bmp-validate-into` error hygiene
+    (`bmp_validate_into_error_hygiene_universal`), `bmp-valid?` iff non-negative rc
+    (`bmp_valid_iff_rc_nonneg_universal`), canonical 24-bit BI_RGB encoder size/check exactness
+    (`bmp_encode_rgb24_size_and_check_universal`), and encoder error-unchanged destination safety `-11`
+    (`bmp_encode_rgb24_error_leaves_dst_untouched_universal`). **Concrete witness theorems (4):** canonical
+    24-bit BI_RGB encode -> validate round-trip on a `0xAA`-filled buffer with dirty reused `meta`, valid
+    32-bit V4 `BI_BITFIELDS` acceptance, valid RLE8 stream acceptance, and valid RLE4 stream acceptance
+    (`witness_encode_rgb24_roundtrip`, `witness_bmp32_v4_bitfields_accepted`,
+    `witness_rle8_stream_accepted`, `witness_rle4_stream_accepted`). **Scope notes:** uncompressed indexed
+    `BI_RGB` pixel bytes are not scanned here (palette index bounds for uncompressed `BI_RGB` remain
+    validated by `lib/bmp.aln`), and trailing slack bytes after RLE EOB inside `bfSize` are permitted
+    (matching uncompressed `bfSize` slack). 100% `#print axioms`-audited, plus 100/100 target-pinned
+    strictly non-equivalent & pairwise-distinct real-production semantic mutant kills and 500,000-iteration
+    decorrelated fuzzing (`0` violations) via
+    [`test-bmp-mutants.aln`](../bench/verify/bmp_checked/test-bmp-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9649 WebP RIFF/VP8/VP8L/VP8X/ANIM/ANMF/ALPH Image Codec (`bench/verify/webp_checked/`):**
   - **Directory / Files:** [`bench/verify/webp_checked/`](../bench/verify/webp_checked/) (`WebpCheckedExtracted`, `WebpCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 26
   - **Total Theorems:** 78
-  - **Make Target / Notes:** `make verify-webp-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 39 typed production roots from [`lib/webp_checked.aln`](../lib/webp_checked.aln) via [`check-webp-extraction.aln`](../bench/verify/webp_checked/check-webp-extraction.aln), Init-only Lean 4.36.0 proofs (23 public / 75 total in `WebpCheckedProof.lean` with `0` `AValModel` references and `0 eval*_eq`, plus 3 extracted recursive-loop `*_spec` theorems `webp_checked_clear_short_meta_loop_spec`, `webp_checked_scan_anmf_loop_spec`, and `webp_checked_walk_vp8x_loop_spec` in `WebpCheckedExtracted.lean`, where termination is checked by Lean `termination_by`/`decreasing_by` and `WebpCheckedExtracted.lean` carries `variable [AValModel]` for byte-vector builtins). **Universal theorems (19 in `WebpCheckedProof.lean` + 3 extracted `*_spec`):** `webp-flags-valid?` exact range `0..31` (bits `0..4`) and span/bounds exactness (`webp_flags_and_bounds_exact_universal`), undersized-meta (`0..9` slots cleared to `-1` via `clear-short-meta`) and dirty reused 10-slot metadata overwrite hygiene (`webp_meta_undersized_and_reuse_hygiene_universal`), bad-args `-1` and 12-byte RIFF/WEBP header `-2` rejection including RFC 9649 s2.1 `riff_size <= 2^32 - 10` (`4294967286`) (`webp_validate_bad_args_and_magic_universal`), chunk header/size truncation, odd-size pad byte handling (`FLAG-STRICT-PAD`), and unknown FourCC gating (`webp_chunk_framing_pad_and_unknown_universal`), chunk-count storm DoS cap `-10` (`webp_chunk_storm_dos_cap_universal`), `VP8 ` keyframe/version/`show_frame`/`0x9D 0x01 0x2A` start code/dimension/partition-0 header validation `-4` (`webp_vp8_header_universal`), `VP8L` `0x2F` signature/version-0/14-bit dimension header validation `-5` (`webp_vp8l_header_universal`), simple `VP8 `/`VP8L` trailing-byte `-11` and extra-chunk `-6` rejection (`webp_simple_container_trailing_and_extra_universal`), `VP8X` 10-byte length/reserved-bits/RFC 9649 s2.7 `w * h <= 2^32 - 1`/duplicate-`VP8X` rejection `-6` (`webp_vp8x_header_and_dup_universal`), `VP8X` policy (`FLAG-FORBID-ANIMATION`, `FLAG-FORBID-METADATA`) and flag-vs-chunk consistency including still `VP8X(alpha=1) + VP8 ` requiring `ALPH` `-7` (`webp_vp8x_policy_and_flag_consistency_universal`), `VP8X` stricter canonical `webp_checked` immediate `ALPH -> VP8 ` adjacency policy (rejecting interleaved `EXIF`/`XMP ` between `ALPH` and `VP8 ` with `-7`; RFC 9649 s2.7 requires relative reconstruction chunk order and allows metadata out of order), chunk ordering, and still-image bitstream/`ALPH` rules `-7` (`webp_vp8x_chunk_order_and_still_rules_universal`), `ANIM` and `ALPH` header/compression/filtering/raw-size/non-empty compressed payload (`comp == 1` requires `sz >= 2`) rules `-8` (`webp_anim_and_alph_rules_universal`), `ANMF` header/reserved-bits and canvas containment (`x*2 + w <= canvas_w`, `y*2 + h <= canvas_h`) `-8` (`webp_anmf_header_and_canvas_containment_universal`), `ANMF` nested `ALPH`/`VP8 `/`VP8L` sub-chunk rules, `VP8X(alpha=0)` rejection of nested `ALPH` or `VP8L(alpha_is_used=1)` (`-7`), unconditional `-8` rejection of known top-level FourCCs (`VP8X`/`ICCP`/`ANIM`/`ANMF`/`EXIF`/`XMP `) inside `ANMF`, and dimension-match rules (`webp_anmf_nested_bitstream_rules_universal`), overflow-free dimension/pixel/total-pixel/frame bomb caps `-9` (`webp_bomb_caps_overflow_free_universal`), `webp-validate-into` error-slot clearing hygiene (`webp_validate_into_error_hygiene_universal`), `webp-valid?` iff positive return code (`webp_valid_iff_rc_pos_universal`), canonical 1x1 VP8L RGBA encoder sizing and preflight check (`webp_encode_vp8l_1x1_size_and_check_universal`), and error-unchanged destination safety `-12` on `webp-encode-vp8l-1x1-into` (`webp_encode_vp8l_1x1_error_leaves_dst_untouched_universal`). **Concrete end-to-end witness theorems (4):** canonical 1x1 VP8L RGBA encode -> `webp-validate-into` round-trip over `0xAA`-canaried buffers (`witness_encode_vp8l_1x1_roundtrip`), simple `VP8 ` acceptance (`witness_simple_vp8_accepted`), `VP8X` still with `ALPH` + `VP8 ` acceptance (`witness_vp8x_still_alph_vp8_accepted`), and `VP8X` animated `ANIM` + `ANMF` + `VP8L` acceptance (`witness_vp8x_anim_anmf_vp8l_accepted`). **Alpha & framing policy:** simple `VP8 ` reports `has_alpha = 0` and simple `VP8L` reports `has_alpha = alpha_is_used`; extended `VP8X` reports the `VP8X` alpha bit (`0x10`), rejecting `ALPH` or `VP8L(alpha_is_used=1)` (still or inside `ANMF`) with `-7` when `VP8X` alpha is `0`, requiring `ALPH` immediately before still `VP8 ` when `VP8X` alpha is `1` (while accepting `VP8X(alpha=1) + VP8L` regardless of its `alpha_is_used` hint and allowing opaque `ANMF` frames in animated `VP8X(alpha=1)`). **Honest framing scope:** `lib/webp_checked.aln` validates the outer RIFF/WebP container, odd-size chunk pad alignment, simple `VP8 `/`VP8L` headers, extended `VP8X`/`ICCP`/`ANIM`/`ANMF`/`ALPH`/`EXIF`/`XMP ` structure, `ANMF` canvas containment, `ALPH` bounds, and dimension/pixel/frame/chunk caps, while full VP8 boolean/DCT and VP8L Huffman/LZ77 entropy decoding remain in [`lib/webp.aln`](../lib/webp.aln). 100% `#print axioms`-audited; [`test-webp-mutants.aln`](../bench/verify/webp_checked/test-webp-mutants.aln) verifies `101/101` target-pinned Lean 4 kills across `23/23` public theorems plus 500,000-iteration decorrelated differential/property fuzzing (`0` violations); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-webp-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 39 typed production roots from
+    [`lib/webp_checked.aln`](../lib/webp_checked.aln) via
+    [`check-webp-extraction.aln`](../bench/verify/webp_checked/check-webp-extraction.aln), Init-only Lean
+    4.36.0 proofs (23 public / 75 total in `WebpCheckedProof.lean` with `0` `AValModel` references and
+    `0 eval*_eq`, plus 3 extracted recursive-loop `*_spec` theorems
+    `webp_checked_clear_short_meta_loop_spec`, `webp_checked_scan_anmf_loop_spec`, and
+    `webp_checked_walk_vp8x_loop_spec` in `WebpCheckedExtracted.lean`, where termination is checked by Lean
+    `termination_by`/`decreasing_by` and `WebpCheckedExtracted.lean` carries `variable [AValModel]` for
+    byte-vector builtins). **Universal theorems (19 in `WebpCheckedProof.lean` + 3 extracted `*_spec`):**
+    `webp-flags-valid?` exact range `0..31` (bits `0..4`) and span/bounds exactness
+    (`webp_flags_and_bounds_exact_universal`), undersized-meta (`0..9` slots cleared to `-1` via
+    `clear-short-meta`) and dirty reused 10-slot metadata overwrite hygiene
+    (`webp_meta_undersized_and_reuse_hygiene_universal`), bad-args `-1` and 12-byte RIFF/WEBP header `-2`
+    rejection including RFC 9649 s2.1 `riff_size <= 2^32 - 10` (`4294967286`)
+    (`webp_validate_bad_args_and_magic_universal`), chunk header/size truncation, odd-size pad byte handling
+    (`FLAG-STRICT-PAD`), and unknown FourCC gating (`webp_chunk_framing_pad_and_unknown_universal`),
+    chunk-count storm DoS cap `-10` (`webp_chunk_storm_dos_cap_universal`), `VP8 `
+    keyframe/version/`show_frame`/`0x9D 0x01 0x2A` start code/dimension/partition-0 header validation `-4`
+    (`webp_vp8_header_universal`), `VP8L` `0x2F` signature/version-0/14-bit dimension header validation `-5`
+    (`webp_vp8l_header_universal`), simple `VP8 `/`VP8L` trailing-byte `-11` and extra-chunk `-6` rejection
+    (`webp_simple_container_trailing_and_extra_universal`), `VP8X` 10-byte length/reserved-bits/RFC 9649
+    s2.7 `w * h <= 2^32 - 1`/duplicate-`VP8X` rejection `-6` (`webp_vp8x_header_and_dup_universal`), `VP8X`
+    policy (`FLAG-FORBID-ANIMATION`, `FLAG-FORBID-METADATA`) and flag-vs-chunk consistency including still
+    `VP8X(alpha=1) + VP8 ` requiring `ALPH` `-7` (`webp_vp8x_policy_and_flag_consistency_universal`), `VP8X`
+    stricter canonical `webp_checked` immediate `ALPH -> VP8 ` adjacency policy (rejecting interleaved
+    `EXIF`/`XMP ` between `ALPH` and `VP8 ` with `-7`; RFC 9649 s2.7 requires relative reconstruction chunk
+    order and allows metadata out of order), chunk ordering, and still-image bitstream/`ALPH` rules `-7`
+    (`webp_vp8x_chunk_order_and_still_rules_universal`), `ANIM` and `ALPH`
+    header/compression/filtering/raw-size/non-empty compressed payload (`comp == 1` requires `sz >= 2`)
+    rules `-8` (`webp_anim_and_alph_rules_universal`), `ANMF` header/reserved-bits and canvas containment
+    (`x*2 + w <= canvas_w`, `y*2 + h <= canvas_h`) `-8`
+    (`webp_anmf_header_and_canvas_containment_universal`), `ANMF` nested `ALPH`/`VP8 `/`VP8L` sub-chunk
+    rules, `VP8X(alpha=0)` rejection of nested `ALPH` or `VP8L(alpha_is_used=1)` (`-7`), unconditional `-8`
+    rejection of known top-level FourCCs (`VP8X`/`ICCP`/`ANIM`/`ANMF`/`EXIF`/`XMP `) inside `ANMF`, and
+    dimension-match rules (`webp_anmf_nested_bitstream_rules_universal`), overflow-free
+    dimension/pixel/total-pixel/frame bomb caps `-9` (`webp_bomb_caps_overflow_free_universal`),
+    `webp-validate-into` error-slot clearing hygiene (`webp_validate_into_error_hygiene_universal`),
+    `webp-valid?` iff positive return code (`webp_valid_iff_rc_pos_universal`), canonical 1x1 VP8L RGBA
+    encoder sizing and preflight check (`webp_encode_vp8l_1x1_size_and_check_universal`), and
+    error-unchanged destination safety `-12` on `webp-encode-vp8l-1x1-into`
+    (`webp_encode_vp8l_1x1_error_leaves_dst_untouched_universal`). **Concrete end-to-end witness theorems
+    (4):** canonical 1x1 VP8L RGBA encode -> `webp-validate-into` round-trip over `0xAA`-canaried buffers
+    (`witness_encode_vp8l_1x1_roundtrip`), simple `VP8 ` acceptance (`witness_simple_vp8_accepted`), `VP8X`
+    still with `ALPH` + `VP8 ` acceptance (`witness_vp8x_still_alph_vp8_accepted`), and `VP8X` animated
+    `ANIM` + `ANMF` + `VP8L` acceptance (`witness_vp8x_anim_anmf_vp8l_accepted`). **Alpha & framing
+    policy:** simple `VP8 ` reports `has_alpha = 0` and simple `VP8L` reports `has_alpha = alpha_is_used`;
+    extended `VP8X` reports the `VP8X` alpha bit (`0x10`), rejecting `ALPH` or `VP8L(alpha_is_used=1)`
+    (still or inside `ANMF`) with `-7` when `VP8X` alpha is `0`, requiring `ALPH` immediately before still
+    `VP8 ` when `VP8X` alpha is `1` (while accepting `VP8X(alpha=1) + VP8L` regardless of its
+    `alpha_is_used` hint and allowing opaque `ANMF` frames in animated `VP8X(alpha=1)`). **Honest framing
+    scope:** `lib/webp_checked.aln` validates the outer RIFF/WebP container, odd-size chunk pad alignment,
+    simple `VP8 `/`VP8L` headers, extended `VP8X`/`ICCP`/`ANIM`/`ANMF`/`ALPH`/`EXIF`/`XMP ` structure,
+    `ANMF` canvas containment, `ALPH` bounds, and dimension/pixel/frame/chunk caps, while full VP8
+    boolean/DCT and VP8L Huffman/LZ77 entropy decoding remain in [`lib/webp.aln`](../lib/webp.aln).
+    100% `#print axioms`-audited;
+    [`test-webp-mutants.aln`](../bench/verify/webp_checked/test-webp-mutants.aln) verifies `101/101`
+    target-pinned Lean 4 kills across `23/23` public theorems plus 500,000-iteration decorrelated
+    differential/property fuzzing (`0` violations); clean-room checked-wire pattern inspired by
+    `anthropics/rattle`)
 - **Checked RFC 8878 Zstandard Frame Header, Window-Bomb Guard & Block-Chain Codec (`bench/verify/zstd_checked/`):**
   - **Directory / Files:** [`bench/verify/zstd_checked/`](../bench/verify/zstd_checked/) (`ZstdCheckedExtracted`, `ZstdCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 27
   - **Total Theorems:** 71
-  - **Make Target / Notes:** `make verify-zstd-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 46 typed production roots from [`lib/zstd_checked.aln`](../lib/zstd_checked.aln) via [`check-zstd-extraction.aln`](../bench/verify/zstd_checked/check-zstd-extraction.aln), Init-only Lean 4.36.0 proofs (22 public / 66 total in `ZstdCheckedProof.lean` with `0` `AValModel` references and `0 eval*_eq`, plus 5 extracted recursive-loop `*_spec` spec theorems `zstd_checked_clear_short_meta_loop_spec`, `zstd_checked_pow2_mul_spec`, `zstd_checked_scan_blocks_loop_spec`, `zstd_checked_copy_u8_loop_spec`, and `zstd_checked_write_raw_blocks_loop_spec` in `ZstdCheckedExtracted.lean`, with termination checked by Lean `termination_by`/`decreasing_by`; `ZstdCheckedExtracted.lean` carries `variable [AValModel]` for byte-vector builtins). **Universal theorems (18 + 5 extracted `*_spec`):** `zstd-flags-valid?` exact range `0..15` (bits `0..3`) and LE word ranges (`zstd_flags_bounds_and_word_ranges_universal`), undersized-meta (`0..9` slots cleared to `-1` via `clear-short-meta`) and dirty reused 10-slot metadata overwrite hygiene (`zstd_meta_undersized_and_reuse_hygiene_universal`), Zstd magic `0xFD2FB528` and skippable magic `0x184D2A50..0x184D2A5F` exactness (`zstd_magic_and_skippable_exact_universal`), invalid args `-1` and `< 5`-byte truncation `-2` rejection (`zstd_invalid_args_and_truncation_universal`), FHD reserved bit 3 and header/WD/DictID/FCS truncation `-3` (`zstd_fhd_reserved_and_header_truncation_universal`), RFC 8878 `Window_Descriptor` exact sizing formula (`zstd_window_size_formula_universal`), window-bomb cap (`max-window-bytes` and local reference-decoder `windowLog 31` 3.75 GiB = `4,026,531,840` policy ceiling; RFC 8878 s3.1.1.1.2 represents up to `3.75 TiB` at `wd = 0xFF`) and `FLAG-FORBID-DICT` `-4` (`zstd_window_bomb_and_forbid_dict_universal`), 1/2/4/8-byte `Frame_Content_Size` decoding (including 2-byte `+256` offset) and 61-bit overflow `-5` (`zstd_fcs_decoding_and_overflow_universal`), FCS cap and Single_Segment window sizing (`zstd_fcs_cap_and_single_segment_window_universal`), header success metadata slots (`zstd_header_success_metadata_universal`), block-header helpers and step errors `-6`/`-10` (`zstd_block_header_helpers_and_step_err_universal`), block-chain truncation, reserved `Block_Type == 3`, `Block_Size > min(Window_Size, 131072)`, and `max-blocks` DoS `-6`/`-7` (`zstd_scan_blocks_truncation_and_max_blocks_universal`), block continuation and missing `Last_Block` `-6` (`zstd_scan_blocks_continuation_and_missing_last_universal`), finish-frame Raw/RLE decoded-byte FCS/cap `-8` (including mixed Raw/RLE + Compressed `raw_rle > fcs` rejection and Raw/RLE-only exact FCS match), 4-byte checksum trailer truncation `-6`, and trailing-byte policy `-11` (`zstd_finish_frame_fcs_checksum_and_trailing_universal`), skippable frame policy (`FLAG-FORBID-SKIPPABLE`) and bounds `-9` (`zstd_skippable_frame_policy_and_bounds_universal`), `zstd-validate-into` error hygiene and `zstd-valid?` iff positive return code (`zstd_validate_error_hygiene_and_valid_iff_universal`), canonical Raw-block encoder sizing (`<= 4,026,531,840` aligned with the validator's local 3.75 GiB ceiling) and preflight check (`zstd_encode_raw_size_and_check_universal`), and error-unchanged destination safety `-1`/`-12` on `zstd-encode-raw-into` (`zstd_encode_raw_into_reject_untouched_universal`). **Concrete witness theorems (4):** canonical Raw-block encode -> `zstd-validate-into` round-trip (`witness_zstd_encode_raw_roundtrip`), multi-block Raw+RLE with 2-byte FCS `+256` (`witness_zstd_multiblock_raw_rle_fcs256_valid`), compressed block with Window_Descriptor and 4-byte checksum trailer plus `FLAG-FORBID-COMPRESSED` rejection (`witness_zstd_compressed_window_checksum_valid_and_forbid`), and skippable frame acceptance plus `FLAG-FORBID-SKIPPABLE` rejection (`witness_zstd_skippable_valid_and_forbid`). **Honest framing scope:** validates RFC 8878 frame headers, window/FCS/block-storm caps (enforcing a local reference-decoder `windowLog 31` 3.75 GiB = `4,026,531,840` window ceiling while RFC 8878 s3.1.1.1.2 represents up to `3.75 TiB` at `wd = 0xFF`), skippable frames, and block-chain framing (with exact decoded byte count and FCS checks on Raw/RLE-only frames and `raw_rle <= fcs` bound on mixed Raw/RLE + Compressed frames), while full FSE/Huffman compressed-block entropy decoding and `xxHash64` content-checksum verification remain in [`lib/zstd.aln`](../lib/zstd.aln). 100% `#print axioms`-audited; [`test-zstd-mutants.aln`](../bench/verify/zstd_checked/test-zstd-mutants.aln) verifies catalog IDs, public-theorem targets, pinned Lean 4 proof kills (`100/100` KILLED), and 500,000-iteration decorrelated differential/property fuzzing (`0` violations), while exported-API non-equivalence and pairwise distinctness (`101/101` signatures) were verified via an independent empirical audit; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-zstd-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 46 typed production roots from
+    [`lib/zstd_checked.aln`](../lib/zstd_checked.aln) via
+    [`check-zstd-extraction.aln`](../bench/verify/zstd_checked/check-zstd-extraction.aln), Init-only Lean
+    4.36.0 proofs (22 public / 66 total in `ZstdCheckedProof.lean` with `0` `AValModel` references and
+    `0 eval*_eq`, plus 5 extracted recursive-loop `*_spec` spec theorems
+    `zstd_checked_clear_short_meta_loop_spec`, `zstd_checked_pow2_mul_spec`,
+    `zstd_checked_scan_blocks_loop_spec`, `zstd_checked_copy_u8_loop_spec`, and
+    `zstd_checked_write_raw_blocks_loop_spec` in `ZstdCheckedExtracted.lean`, with termination checked by
+    Lean `termination_by`/`decreasing_by`; `ZstdCheckedExtracted.lean` carries `variable [AValModel]` for
+    byte-vector builtins). **Universal theorems (18 + 5 extracted `*_spec`):** `zstd-flags-valid?` exact
+    range `0..15` (bits `0..3`) and LE word ranges (`zstd_flags_bounds_and_word_ranges_universal`),
+    undersized-meta (`0..9` slots cleared to `-1` via `clear-short-meta`) and dirty reused 10-slot metadata
+    overwrite hygiene (`zstd_meta_undersized_and_reuse_hygiene_universal`), Zstd magic `0xFD2FB528` and
+    skippable magic `0x184D2A50..0x184D2A5F` exactness (`zstd_magic_and_skippable_exact_universal`), invalid
+    args `-1` and `< 5`-byte truncation `-2` rejection (`zstd_invalid_args_and_truncation_universal`), FHD
+    reserved bit 3 and header/WD/DictID/FCS truncation `-3`
+    (`zstd_fhd_reserved_and_header_truncation_universal`), RFC 8878 `Window_Descriptor` exact sizing formula
+    (`zstd_window_size_formula_universal`), window-bomb cap (`max-window-bytes` and local reference-decoder
+    `windowLog 31` 3.75 GiB = `4,026,531,840` policy ceiling; RFC 8878 s3.1.1.1.2 represents up to
+    `3.75 TiB` at `wd = 0xFF`) and `FLAG-FORBID-DICT` `-4` (`zstd_window_bomb_and_forbid_dict_universal`),
+    1/2/4/8-byte `Frame_Content_Size` decoding (including 2-byte `+256` offset) and 61-bit overflow `-5`
+    (`zstd_fcs_decoding_and_overflow_universal`), FCS cap and Single_Segment window sizing
+    (`zstd_fcs_cap_and_single_segment_window_universal`), header success metadata slots
+    (`zstd_header_success_metadata_universal`), block-header helpers and step errors `-6`/`-10`
+    (`zstd_block_header_helpers_and_step_err_universal`), block-chain truncation, reserved
+    `Block_Type == 3`, `Block_Size > min(Window_Size, 131072)`, and `max-blocks` DoS `-6`/`-7`
+    (`zstd_scan_blocks_truncation_and_max_blocks_universal`), block continuation and missing `Last_Block`
+    `-6` (`zstd_scan_blocks_continuation_and_missing_last_universal`), finish-frame Raw/RLE decoded-byte
+    FCS/cap `-8` (including mixed Raw/RLE + Compressed `raw_rle > fcs` rejection and Raw/RLE-only exact FCS
+    match), 4-byte checksum trailer truncation `-6`, and trailing-byte policy `-11`
+    (`zstd_finish_frame_fcs_checksum_and_trailing_universal`), skippable frame policy
+    (`FLAG-FORBID-SKIPPABLE`) and bounds `-9` (`zstd_skippable_frame_policy_and_bounds_universal`),
+    `zstd-validate-into` error hygiene and `zstd-valid?` iff positive return code
+    (`zstd_validate_error_hygiene_and_valid_iff_universal`), canonical Raw-block encoder sizing
+    (`<= 4,026,531,840` aligned with the validator's local 3.75 GiB ceiling) and preflight check
+    (`zstd_encode_raw_size_and_check_universal`), and error-unchanged destination safety `-1`/`-12` on
+    `zstd-encode-raw-into` (`zstd_encode_raw_into_reject_untouched_universal`). **Concrete witness theorems
+    (4):** canonical Raw-block encode -> `zstd-validate-into` round-trip
+    (`witness_zstd_encode_raw_roundtrip`), multi-block Raw+RLE with 2-byte FCS `+256`
+    (`witness_zstd_multiblock_raw_rle_fcs256_valid`), compressed block with Window_Descriptor and 4-byte
+    checksum trailer plus `FLAG-FORBID-COMPRESSED` rejection
+    (`witness_zstd_compressed_window_checksum_valid_and_forbid`), and skippable frame acceptance plus
+    `FLAG-FORBID-SKIPPABLE` rejection (`witness_zstd_skippable_valid_and_forbid`). **Honest framing scope:**
+    validates RFC 8878 frame headers, window/FCS/block-storm caps (enforcing a local reference-decoder
+    `windowLog 31` 3.75 GiB = `4,026,531,840` window ceiling while RFC 8878 s3.1.1.1.2 represents up to
+    `3.75 TiB` at `wd = 0xFF`), skippable frames, and block-chain framing (with exact decoded byte count and
+    FCS checks on Raw/RLE-only frames and `raw_rle <= fcs` bound on mixed Raw/RLE + Compressed frames),
+    while full FSE/Huffman compressed-block entropy decoding and `xxHash64` content-checksum verification
+    remain in [`lib/zstd.aln`](../lib/zstd.aln). 100% `#print axioms`-audited;
+    [`test-zstd-mutants.aln`](../bench/verify/zstd_checked/test-zstd-mutants.aln) verifies catalog IDs,
+    public-theorem targets, pinned Lean 4 proof kills (`100/100` KILLED), and 500,000-iteration decorrelated
+    differential/property fuzzing (`0` violations), while exported-API non-equivalence and pairwise
+    distinctness (`101/101` signatures) were verified via an independent empirical audit; clean-room
+    checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked LZ4 Frame Format v1.6.4 + Skippable Frames + xxHash32 + Compressed Block Bounds Codec (`bench/verify/lz4_checked/`):**
   - **Directory / Files:** [`bench/verify/lz4_checked/`](../bench/verify/lz4_checked/) (`Lz4CheckedExtracted`, `Lz4CheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 32
   - **Total Theorems:** 86
-  - **Make Target / Notes:** `make verify-lz4-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 60 typed production roots from [`lib/lz4_checked.aln`](../lib/lz4_checked.aln) via [`check-lz4-extraction.aln`](../bench/verify/lz4_checked/check-lz4-extraction.aln), Init-only Lean 4.36.0 proofs (23 public / 77 total in `Lz4CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus 9 extracted `*_spec` termination theorems `lz4_checked_clear_short_meta_spec`, `lz4_checked_xxh_tail_loop_spec`, `lz4_checked_xxh_stripes_loop_spec`, `lz4_checked_xxh_uncomp_chain_spec`, `lz4_checked_scan_ext_len_spec`, `lz4_checked_validate_comp_block_spec`, `lz4_checked_scan_blocks_into_spec`, `lz4_checked_copy_u8_loop_spec`, and `lz4_checked_write_uncomp_blocks_spec` checked by Lean `termination_by`/`decreasing_by` in `Lz4CheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins). **Complexity:** linear `O(n)` zero-allocation (structural framing runs in one `O(n)` pass; when `C.Checksum` is set on uncompressed-only frames, `xxh-uncomp-chain` verifies `Content_Checksum` in a second `O(n)` streaming pass, and `lz4-encode-uncomp-into` runs linear `O(n)` `xxHash32` + copy). **Universal theorems (19 + 9 `*_spec`):** `lz4-flags-valid?` `0..7` (bits `0..2`: `1=FLAG-ALLOW-TRAILING`, `2=FLAG-FORBID-DICT`, `4=FLAG-FORBID-SKIPPABLE`) and bounds/LE16/LE32 exactness (`lz4_flags_and_bounds_exact_universal`), undersized-meta (`0..9` slots cleared to `-1` via `clear-short-meta`) and dirty reused 10-slot metadata overwrite hygiene on slots `0..9` (`len(meta) >= 10` writes `rc < 0` to slot `0` and clears slots `1..9` to `-1`; `lz4_meta_undersized_and_reuse_hygiene_universal`; 12-slot untouched slots `10..11` are regression-tested in [`tests/stdlib/codec/lz4_checked_test.aln`](../tests/stdlib/codec/lz4_checked_test.aln)), bad-args `-1` (over signed 61-bit Alien `i64` cap domain `0 .. 2^60 - 1`) and magic/header truncation `-2` rejection (`lz4_validate_bad_args_and_magic_universal`), FLG version/reserved bits & BD BlockMaxSize ID rules (`lz4_flg_bd_header_rules_universal`), Content_Size/DictID/HC truncation, Content_Size allocation-bomb caps, and `FLAG-FORBID-DICT` (`lz4_header_csize_dict_hc_truncation_universal`), `xxHash32` 32-bit u32/byte range bounds (`lz4_xxh32_range_bounds_universal`), Header Checksum (HC) mismatch rejection `-5` (`lz4_header_checksum_hc_mismatch_universal`), block framing truncation, Block_Checksum mismatch, and EndMark truncation `-6` (`lz4_block_framing_truncation_and_checksum_universal`), compressed-block extension length scanning (`lz4_comp_block_scan_ext_and_parse_len_universal`), compressed-block literal bounds (`lz4_comp_block_parse_lit_universal`), compressed-block match offset/window/BlockMax OOB rules (`lz4_comp_block_parse_match_universal`), compressed-block last-5/last-12 end-of-block rules and step invariants (`lz4_comp_block_end_rules_and_step_universal`), decoded-output/block-count bomb caps proving both rejection (`bsz > max_output - total_dec -> -8`) and exact acceptance boundary (`bsz <= max_output - total_dec -> bsz`) plus Content_Size mismatch `-8` (`lz4_bomb_caps_and_csize_mismatch_universal`), skippable frame bounds and `FLAG-FORBID-SKIPPABLE` `-9` (`lz4_skippable_frame_rules_universal`), uncompressed-only Content_Checksum mismatch `-10` and trailing-byte smuggling `-11` (`lz4_content_checksum_and_trailing_universal`), error-slot clearing hygiene (`lz4_validate_into_error_hygiene_universal`), `lz4-valid?` iff positive return code (`lz4_valid_iff_rc_pos_universal`), uncompressed-frame encoder sizing and preflight check (`lz4_encode_uncomp_size_and_check_universal`), and error-unchanged destination safety `-1`/`-12` plus universal 64-bit `Content_Size`, `HC` (including `>= 16 MiB`), and `65536` block-split header word on `lz4-encode-uncomp-into` (`lz4_encode_uncomp_into_error_untouched_universal`). **Concrete witness theorems (4):** xxHash32 empty-input vector `0x02CC5D05` (`witness_xxh32_empty_vector`), canonical uncompressed-frame encode -> `lz4-validate-frame-into` round-trip (`witness_encode_uncomp_roundtrip`), compressed block literal+match acceptance (`witness_comp_block_literal_and_match_accepted`), and skippable frame acceptance vs `FLAG-FORBID-SKIPPABLE` rejection (`witness_skippable_frame_accepted_and_forbid`). **Proof vs test scope & dictionary policy:** Lean proves `xxHash32` 32-bit range bounds and checksum-mismatch rejection (`-5`/`-6`/`-10`), while executable `xxHash32` bit-exact parity against [`lib/lz4.aln`](../lib/lz4.aln) and reference vectors is verified in [`tests/stdlib/codec/lz4_checked_test.aln`](../tests/stdlib/codec/lz4_checked_test.aln) and the independent-oracle fuzzer. `lz4_checked` parses optional 4-byte `DictID` headers and rejects compressed back-references reaching into an external dictionary (`offset > in-frame decoded history`, `-7`) under default flags, while [`lib/lz4.aln`](../lib/lz4.aln) rejects ANY frame with `DictID` set; callers requiring header-level rejection of `DictID` frames (matching `lib/lz4.aln`) should pass `FLAG-FORBID-DICT` (`-4`). Full LZ4 decompression and compressed-stream Content_Checksum verification live in [`lib/lz4.aln`](../lib/lz4.aln). 100% `#print axioms`-audited, plus the checked-in [`test-lz4-mutants.aln`](../bench/verify/lz4_checked/test-lz4-mutants.aln) gate verifying `100/100` target-pinned real-production semantic mutants KILLED across all `23` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-lz4-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 60 typed production roots from
+    [`lib/lz4_checked.aln`](../lib/lz4_checked.aln) via
+    [`check-lz4-extraction.aln`](../bench/verify/lz4_checked/check-lz4-extraction.aln), Init-only Lean
+    4.36.0 proofs (23 public / 77 total in `Lz4CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
+    `0 sorry`, and `0` custom axioms, plus 9 extracted `*_spec` termination theorems
+    `lz4_checked_clear_short_meta_spec`, `lz4_checked_xxh_tail_loop_spec`,
+    `lz4_checked_xxh_stripes_loop_spec`, `lz4_checked_xxh_uncomp_chain_spec`,
+    `lz4_checked_scan_ext_len_spec`, `lz4_checked_validate_comp_block_spec`,
+    `lz4_checked_scan_blocks_into_spec`, `lz4_checked_copy_u8_loop_spec`, and
+    `lz4_checked_write_uncomp_blocks_spec` checked by Lean `termination_by`/`decreasing_by` in
+    `Lz4CheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins).
+    **Complexity:** linear `O(n)` zero-allocation (structural framing runs in one `O(n)` pass;
+    when `C.Checksum` is set on uncompressed-only frames, `xxh-uncomp-chain` verifies `Content_Checksum` in
+    a second `O(n)` streaming pass, and `lz4-encode-uncomp-into` runs linear `O(n)` `xxHash32` + copy).
+    **Universal theorems (19 + 9 `*_spec`):** `lz4-flags-valid?` `0..7` (bits `0..2`:
+    `1=FLAG-ALLOW-TRAILING`, `2=FLAG-FORBID-DICT`, `4=FLAG-FORBID-SKIPPABLE`) and bounds/LE16/LE32 exactness
+    (`lz4_flags_and_bounds_exact_universal`), undersized-meta (`0..9` slots cleared to `-1` via
+    `clear-short-meta`) and dirty reused 10-slot metadata overwrite hygiene on slots `0..9`
+    (`len(meta) >= 10` writes `rc < 0` to slot `0` and clears slots `1..9` to `-1`;
+    `lz4_meta_undersized_and_reuse_hygiene_universal`; 12-slot untouched slots `10..11` are
+    regression-tested in
+    [`tests/stdlib/codec/lz4_checked_test.aln`](../tests/stdlib/codec/lz4_checked_test.aln)), bad-args `-1`
+    (over signed 61-bit Alien `i64` cap domain `0 .. 2^60 - 1`) and magic/header truncation `-2` rejection
+    (`lz4_validate_bad_args_and_magic_universal`), FLG version/reserved bits & BD BlockMaxSize ID rules
+    (`lz4_flg_bd_header_rules_universal`), Content_Size/DictID/HC truncation, Content_Size allocation-bomb
+    caps, and `FLAG-FORBID-DICT` (`lz4_header_csize_dict_hc_truncation_universal`), `xxHash32` 32-bit
+    u32/byte range bounds (`lz4_xxh32_range_bounds_universal`), Header Checksum (HC) mismatch rejection `-5`
+    (`lz4_header_checksum_hc_mismatch_universal`), block framing truncation, Block_Checksum mismatch, and
+    EndMark truncation `-6` (`lz4_block_framing_truncation_and_checksum_universal`), compressed-block
+    extension length scanning (`lz4_comp_block_scan_ext_and_parse_len_universal`), compressed-block literal
+    bounds (`lz4_comp_block_parse_lit_universal`), compressed-block match offset/window/BlockMax OOB rules
+    (`lz4_comp_block_parse_match_universal`), compressed-block last-5/last-12 end-of-block rules and step
+    invariants (`lz4_comp_block_end_rules_and_step_universal`), decoded-output/block-count bomb caps proving
+    both rejection (`bsz > max_output - total_dec -> -8`) and exact acceptance boundary
+    (`bsz <= max_output - total_dec -> bsz`) plus Content_Size mismatch `-8`
+    (`lz4_bomb_caps_and_csize_mismatch_universal`), skippable frame bounds and `FLAG-FORBID-SKIPPABLE` `-9`
+    (`lz4_skippable_frame_rules_universal`), uncompressed-only Content_Checksum mismatch `-10` and
+    trailing-byte smuggling `-11` (`lz4_content_checksum_and_trailing_universal`), error-slot clearing
+    hygiene (`lz4_validate_into_error_hygiene_universal`), `lz4-valid?` iff positive return code
+    (`lz4_valid_iff_rc_pos_universal`), uncompressed-frame encoder sizing and preflight check
+    (`lz4_encode_uncomp_size_and_check_universal`), and error-unchanged destination safety `-1`/`-12` plus
+    universal 64-bit `Content_Size`, `HC` (including `>= 16 MiB`), and `65536` block-split header word on
+    `lz4-encode-uncomp-into` (`lz4_encode_uncomp_into_error_untouched_universal`). **Concrete witness
+    theorems (4):** xxHash32 empty-input vector `0x02CC5D05` (`witness_xxh32_empty_vector`), canonical
+    uncompressed-frame encode -> `lz4-validate-frame-into` round-trip (`witness_encode_uncomp_roundtrip`),
+    compressed block literal+match acceptance (`witness_comp_block_literal_and_match_accepted`), and
+    skippable frame acceptance vs `FLAG-FORBID-SKIPPABLE` rejection
+    (`witness_skippable_frame_accepted_and_forbid`). **Proof vs test scope & dictionary policy:** Lean
+    proves `xxHash32` 32-bit range bounds and checksum-mismatch rejection (`-5`/`-6`/`-10`), while
+    executable `xxHash32` bit-exact parity against [`lib/lz4.aln`](../lib/lz4.aln) and reference vectors is
+    verified in [`tests/stdlib/codec/lz4_checked_test.aln`](../tests/stdlib/codec/lz4_checked_test.aln) and
+    the independent-oracle fuzzer. `lz4_checked` parses optional 4-byte `DictID` headers and rejects
+    compressed back-references reaching into an external dictionary (`offset > in-frame decoded history`,
+    `-7`) under default flags, while [`lib/lz4.aln`](../lib/lz4.aln) rejects ANY frame with `DictID` set;
+    callers requiring header-level rejection of `DictID` frames (matching `lib/lz4.aln`) should pass
+    `FLAG-FORBID-DICT` (`-4`). Full LZ4 decompression and compressed-stream Content_Checksum verification
+    live in [`lib/lz4.aln`](../lib/lz4.aln). 100% `#print axioms`-audited, plus the checked-in
+    [`test-lz4-mutants.aln`](../bench/verify/lz4_checked/test-lz4-mutants.aln) gate verifying `100/100`
+    target-pinned real-production semantic mutants KILLED across all `23` public theorems on Lean 4.36.0 +
+    `500,000` decorrelated fuzz iterations with `0` violations; clean-room checked-wire pattern inspired by
+    `anthropics/rattle`)
 - **Checked RFC 9639 FLAC Framing, Metadata Block Chain & CRC-8 Frame-Sync Audio Codec (`bench/verify/flac_checked/`):**
   - **Directory / Files:** [`bench/verify/flac_checked/`](../bench/verify/flac_checked/) (`FlacCheckedExtracted`, `FlacCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 34
   - **Total Theorems:** 90
-  - **Make Target / Notes:** `make verify-flac-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 52 typed production roots from [`lib/flac_checked.aln`](../lib/flac_checked.aln) via [`check-flac-extraction.aln`](../bench/verify/flac_checked/check-flac-extraction.aln), Init-only Lean 4.36.0 proofs (23 public / 79 total in `FlacCheckedProof.lean` with `0` `AValModel` references and `0 eval*_eq`, plus 11 extracted recursive-loop `*_spec` theorems in `FlacCheckedExtracted.lean` whose termination is checked by Lean `termination_by`/`decreasing_by` and which carries `variable [AValModel]` for byte-vector builtins: `flac_checked_zero_u8_loop_spec`, `flac_checked_clear_short_meta_spec`, `flac_checked_crc8_loop_spec`, `flac_checked_crc16_loop_spec`, `flac_checked_all_zero_loop_spec`, `flac_checked_all_ff_loop_spec`, `flac_checked_be_gt_loop_spec`, `flac_checked_check_seektable_loop_spec`, `flac_checked_check_vorbis_entries_spec`, `flac_checked_check_cuesheet_tracks_spec`, `flac_checked_walk_meta_blocks_spec`). **Universal theorems (19 + 11 extracted `*_spec`):** `flac-flags-valid?` (`0..31`, bits `0..4`, with bit 0 `FLAG-REQUIRE-FRAME` = `1` and bit 1 `FLAG-METADATA-ONLY` = `2` mutually exclusive, i.e. 24 valid values) and span/bounds exactness (`flac_flags_and_bounds_exact_universal`), undersized-meta (`< 10`-slot `meta` clears slots `0..len-1` to `-1` via `clear-short-meta`) and `>= 10`-slot dirty reused-`meta` overwrite hygiene (overwriting slots `0..9` while leaving slots `>= 10` untouched) (`flac_meta_undersized_and_reuse_hygiene_universal`), `"fLaC"` magic & `< 42 B` truncation `-2` (`flac_magic_and_truncation_universal`), mandatory first 34-byte `STREAMINFO` & duplicate `STREAMINFO` `-3` (`flac_streaminfo_mandatory_and_duplicate_universal`), `STREAMINFO` block/frame/sample-rate/channel/bps/total-samples bounds `-4` (`flac_streaminfo_bounds_universal`), metadata block framing (`type 127`, non-zero `PADDING`, reserved `> 6`, truncation, missing `LAST`, bitwise-OR `flags_seen` preservation across repeated `PADDING`) `-5` & metadata block storm DoS `-6` (`flac_meta_block_framing_and_dos_universal`), singleton `SEEKTABLE` enforcement, 18-byte alignment, monotonicity & non-zero `frame_samples` `-7` (`flac_seektable_validation_universal`), singleton `VORBIS_COMMENT` enforcement, vendor/entry framing, trailing-byte rejection, cap & forbid policy `-8` (`flac_vorbis_comment_validation_universal`), `PICTURE` type `<= 20`, exact TLV framing with trailing-byte rejection, payload cap & forbid policy `-9` (`flac_picture_validation_universal`), `CUESHEET` (`< 396 B`, `num_tracks < 1`, track/index truncation) / `APPLICATION` framing & `FLAG-METADATA-ONLY` trailing-byte rejection `-11` (`flac_cuesheet_application_and_metadata_only_universal`), first audio frame structural guards (non-zero first frame/sample number `b4 != 0` and zero extended sample rates `rt_code = 12/13/14`) `-10` (`flac_utf8_coded_num_validation_universal`), first audio frame sync header, 32-bit PCM (`bp_code = 7` accepted per RFC 9639 Table 17; only `bp_code = 3` rejected), `frame_bs <= STREAMINFO.max_block_size`, channel consistency & exact CRC-8 (`poly 0x07`) checksum `-10` (`flac_first_frame_hdr_sync_and_crc8_universal`), CRC-8 step & `0..255` range (`flac_crc8_step_and_range_universal`), CRC-16 (`poly 0x8005`) step & `0..65535` range (`flac_crc16_step_and_range_universal`), invalid args/bounds/flags `-1` (`flac_validate_into_bad_args_and_flags_universal`), `flac-validate-into` error-slot clearing hygiene with buffer-bounded loop fuel (`max-meta-blocks` up to `2^60 - 1` never overflows 61-bit fixnums) (`flac_validate_into_error_hygiene_universal`), `flac-valid?` iff positive return code (`flac_valid_iff_rc_pos_universal`), canonical silent encoder sizing & preflight check (`flac_encode_silent_size_and_check_universal`), and error-unchanged destination safety `-1`/`-12` on `flac-encode-silent-into` (`flac_encode_silent_error_leaves_dst_untouched_universal`). **Concrete witness theorems (4):** canonical silent encode -> `flac-validate-into` round-trip over `0xAA`-canaried buffers (`witness_encode_silent_roundtrip`), full metadata chain + first audio frame acceptance (`witness_full_metadata_chain_and_frame_accepted`), `FLAG-METADATA-ONLY` stream acceptance (`witness_metadata_only_stream_accepted`), and RFC 9639 CRC-8/CRC-16 check vectors (`witness_rfc9639_crc8_crc16_check_vectors`). **Honest framing scope:** validates `"fLaC"` magic, mandatory first `STREAMINFO`, complete metadata block chain, and first audio frame sync header + CRC-8; full multi-frame LPC/Rice decoding, MD5 verification, and per-frame CRC-16 remain the downstream decoder's responsibility in [`lib/flac.aln`](../lib/flac.aln). `CUESHEET` checks the 396-byte header, `num_tracks >= 1`, and per-track 36B + `12*nidx`B truncation bounds (without validating CD-DA/ISRC/index-point contents or rejecting trailing bytes after the track table); rejecting `sample_rate == 0` (`STREAMINFO`) and `frame_samples == 0` (`SEEKTABLE`) are strict audio-only policies beyond RFC 9639. 100% `#print axioms`-audited, plus 500,000-iteration decorrelated differential/property fuzzing (`0` violations) and 100/100 target-pinned real-production semantic mutants KILLED across 22 `FlacCheckedProof.lean` public theorems on Lean 4.36.0 via [`test-flac-mutants.aln`](../bench/verify/flac_checked/test-flac-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-flac-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 52 typed production roots from
+    [`lib/flac_checked.aln`](../lib/flac_checked.aln) via
+    [`check-flac-extraction.aln`](../bench/verify/flac_checked/check-flac-extraction.aln), Init-only Lean
+    4.36.0 proofs (23 public / 79 total in `FlacCheckedProof.lean` with `0` `AValModel` references and
+    `0 eval*_eq`, plus 11 extracted recursive-loop `*_spec` theorems in `FlacCheckedExtracted.lean` whose
+    termination is checked by Lean `termination_by`/`decreasing_by` and which carries `variable [AValModel]`
+    for byte-vector builtins: `flac_checked_zero_u8_loop_spec`, `flac_checked_clear_short_meta_spec`,
+    `flac_checked_crc8_loop_spec`, `flac_checked_crc16_loop_spec`, `flac_checked_all_zero_loop_spec`,
+    `flac_checked_all_ff_loop_spec`, `flac_checked_be_gt_loop_spec`,
+    `flac_checked_check_seektable_loop_spec`, `flac_checked_check_vorbis_entries_spec`,
+    `flac_checked_check_cuesheet_tracks_spec`, `flac_checked_walk_meta_blocks_spec`). **Universal theorems
+    (19 + 11 extracted `*_spec`):** `flac-flags-valid?` (`0..31`, bits `0..4`, with bit 0
+    `FLAG-REQUIRE-FRAME` = `1` and bit 1 `FLAG-METADATA-ONLY` = `2` mutually exclusive, i.e. 24 valid
+    values) and span/bounds exactness (`flac_flags_and_bounds_exact_universal`), undersized-meta
+    (`< 10`-slot `meta` clears slots `0..len-1` to `-1` via `clear-short-meta`) and `>= 10`-slot dirty
+    reused-`meta` overwrite hygiene (overwriting slots `0..9` while leaving slots `>= 10` untouched)
+    (`flac_meta_undersized_and_reuse_hygiene_universal`), `"fLaC"` magic & `< 42 B` truncation `-2`
+    (`flac_magic_and_truncation_universal`), mandatory first 34-byte `STREAMINFO` & duplicate `STREAMINFO`
+    `-3` (`flac_streaminfo_mandatory_and_duplicate_universal`), `STREAMINFO`
+    block/frame/sample-rate/channel/bps/total-samples bounds `-4` (`flac_streaminfo_bounds_universal`),
+    metadata block framing (`type 127`, non-zero `PADDING`, reserved `> 6`, truncation, missing `LAST`,
+    bitwise-OR `flags_seen` preservation across repeated `PADDING`) `-5` & metadata block storm DoS `-6`
+    (`flac_meta_block_framing_and_dos_universal`), singleton `SEEKTABLE` enforcement, 18-byte alignment,
+    monotonicity & non-zero `frame_samples` `-7` (`flac_seektable_validation_universal`), singleton
+    `VORBIS_COMMENT` enforcement, vendor/entry framing, trailing-byte rejection, cap & forbid policy `-8`
+    (`flac_vorbis_comment_validation_universal`), `PICTURE` type `<= 20`, exact TLV framing with
+    trailing-byte rejection, payload cap & forbid policy `-9` (`flac_picture_validation_universal`),
+    `CUESHEET` (`< 396 B`, `num_tracks < 1`, track/index truncation) / `APPLICATION` framing &
+    `FLAG-METADATA-ONLY` trailing-byte rejection `-11`
+    (`flac_cuesheet_application_and_metadata_only_universal`), first audio frame structural guards (non-zero
+    first frame/sample number `b4 != 0` and zero extended sample rates `rt_code = 12/13/14`) `-10`
+    (`flac_utf8_coded_num_validation_universal`), first audio frame sync header, 32-bit PCM (`bp_code = 7`
+    accepted per RFC 9639 Table 17; only `bp_code = 3` rejected), `frame_bs <= STREAMINFO.max_block_size`,
+    channel consistency & exact CRC-8 (`poly 0x07`) checksum `-10`
+    (`flac_first_frame_hdr_sync_and_crc8_universal`), CRC-8 step & `0..255` range
+    (`flac_crc8_step_and_range_universal`), CRC-16 (`poly 0x8005`) step & `0..65535` range
+    (`flac_crc16_step_and_range_universal`), invalid args/bounds/flags `-1`
+    (`flac_validate_into_bad_args_and_flags_universal`), `flac-validate-into` error-slot clearing hygiene
+    with buffer-bounded loop fuel (`max-meta-blocks` up to `2^60 - 1` never overflows 61-bit fixnums)
+    (`flac_validate_into_error_hygiene_universal`), `flac-valid?` iff positive return code
+    (`flac_valid_iff_rc_pos_universal`), canonical silent encoder sizing & preflight check
+    (`flac_encode_silent_size_and_check_universal`), and error-unchanged destination safety `-1`/`-12` on
+    `flac-encode-silent-into` (`flac_encode_silent_error_leaves_dst_untouched_universal`). **Concrete
+    witness theorems (4):** canonical silent encode -> `flac-validate-into` round-trip over `0xAA`-canaried
+    buffers (`witness_encode_silent_roundtrip`), full metadata chain + first audio frame acceptance
+    (`witness_full_metadata_chain_and_frame_accepted`), `FLAG-METADATA-ONLY` stream acceptance
+    (`witness_metadata_only_stream_accepted`), and RFC 9639 CRC-8/CRC-16 check vectors
+    (`witness_rfc9639_crc8_crc16_check_vectors`). **Honest framing scope:** validates `"fLaC"` magic,
+    mandatory first `STREAMINFO`, complete metadata block chain, and first audio frame sync header + CRC-8;
+    full multi-frame LPC/Rice decoding, MD5 verification, and per-frame CRC-16 remain the downstream
+    decoder's responsibility in [`lib/flac.aln`](../lib/flac.aln). `CUESHEET` checks the 396-byte header,
+    `num_tracks >= 1`, and per-track 36B + `12*nidx`B truncation bounds (without validating
+    CD-DA/ISRC/index-point contents or rejecting trailing bytes after the track table); rejecting
+    `sample_rate == 0` (`STREAMINFO`) and `frame_samples == 0` (`SEEKTABLE`) are strict audio-only policies
+    beyond RFC 9639. 100% `#print axioms`-audited, plus 500,000-iteration decorrelated differential/property
+    fuzzing (`0` violations) and 100/100 target-pinned real-production semantic mutants KILLED across 22
+    `FlacCheckedProof.lean` public theorems on Lean 4.36.0 via
+    [`test-flac-mutants.aln`](../bench/verify/flac_checked/test-flac-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked ITU-T T.81 / JFIF 1.02 JPEG Anti-CVE Validator & 1x1 Baseline Encoder (`bench/verify/jpeg_checked/`):**
   - **Directory / Files:** [`bench/verify/jpeg_checked/`](../bench/verify/jpeg_checked/) (`JpegCheckedExtracted`, `JpegCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 38
   - **Total Theorems:** 85
-  - **Make Target / Notes:** `make verify-jpeg-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 73 typed production roots from [`lib/jpeg_checked.aln`](../lib/jpeg_checked.aln) via [`check-jpeg-extraction.aln`](../bench/verify/jpeg_checked/check-jpeg-extraction.aln), Init-only Lean 4.36.0 proofs (26 public / 73 total in `JpegCheckedProof.lean` with `0` `AValModel` references, plus 12 extracted `*_spec` termination theorems in `JpegCheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). Covers undersized `< 12`-slot `meta` clearing via `clear-short-meta`, SOI/EOI framing, bounded `<= 16` `0xFF` fill bytes, trailing-byte smuggling, 61-bit overflow-free dimension/pixel/decoded-byte caps (2 bytes/sample for 12-bit frames), strict 8-bit `SOF0` vs 12-bit `SOF2` + flag gating, MCU block budget `sum(H_i*V_i) <= 10`, DQT zero-entry CVE rejection and 16-bit DQT precision coherence in both segment orders, DHT strict Kraft `< 65536`, zero-symbol rejection, DC/AC symbol ranges including progressive `SOF2` AC `EOBRUN` `0x10..0xE0` (rejected on `SOF0` in both segment orders) and baseline `SOF0` table IDs `0..1` in both segment orders, SOS spectral/component-declaration order/duplicate baseline scan rejection, raw DC refinement without DC Huffman table, per-component progressive DC successive-approximation bitplanes (`Ah == prev_Al`, `Al == Ah - 1`), empty-ECS rejection including empty restart intervals between or after `RSTm` markers, DRI/RST sequencing, APP/COM metadata budgets, and 146-byte 1x1 baseline grayscale encoder round-trip safety. Scope: progressive AC initial-before-refinement is tracked per component rather than per individual coefficient `1..63`, keeping zero-alloc O(1) framing state. 100% `#print axioms`-audited; [`test-jpeg-mutants.aln`](../bench/verify/jpeg_checked/test-jpeg-mutants.aln) verifies `117/117` target-pinned real-production semantic mutants KILLED across `26/26` public proof theorems on Lean 4.36.0 plus `500,000` decorrelated fuzz (`0` violations) across baseline, progressive `SOF2`, and 12-bit `SOF2` seeds; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-jpeg-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 73 typed production roots from
+    [`lib/jpeg_checked.aln`](../lib/jpeg_checked.aln) via
+    [`check-jpeg-extraction.aln`](../bench/verify/jpeg_checked/check-jpeg-extraction.aln), Init-only Lean
+    4.36.0 proofs (26 public / 73 total in `JpegCheckedProof.lean` with `0` `AValModel` references, plus 12
+    extracted `*_spec` termination theorems in `JpegCheckedExtracted.lean` which carries
+    `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). Covers undersized `< 12`-slot `meta`
+    clearing via `clear-short-meta`, SOI/EOI framing, bounded `<= 16` `0xFF` fill bytes, trailing-byte
+    smuggling, 61-bit overflow-free dimension/pixel/decoded-byte caps (2 bytes/sample for 12-bit frames),
+    strict 8-bit `SOF0` vs 12-bit `SOF2` + flag gating, MCU block budget `sum(H_i*V_i) <= 10`, DQT
+    zero-entry CVE rejection and 16-bit DQT precision coherence in both segment orders, DHT strict Kraft
+    `< 65536`, zero-symbol rejection, DC/AC symbol ranges including progressive `SOF2` AC `EOBRUN`
+    `0x10..0xE0` (rejected on `SOF0` in both segment orders) and baseline `SOF0` table IDs `0..1` in both
+    segment orders, SOS spectral/component-declaration order/duplicate baseline scan rejection, raw DC
+    refinement without DC Huffman table, per-component progressive DC successive-approximation bitplanes
+    (`Ah == prev_Al`, `Al == Ah - 1`), empty-ECS rejection including empty restart intervals between or
+    after `RSTm` markers, DRI/RST sequencing, APP/COM metadata budgets, and 146-byte 1x1 baseline grayscale
+    encoder round-trip safety. Scope: progressive AC initial-before-refinement is tracked per component
+    rather than per individual coefficient `1..63`, keeping zero-alloc O(1) framing state. 100%
+    `#print axioms`-audited; [`test-jpeg-mutants.aln`](../bench/verify/jpeg_checked/test-jpeg-mutants.aln)
+    verifies `117/117` target-pinned real-production semantic mutants KILLED across `26/26` public proof
+    theorems on Lean 4.36.0 plus `500,000` decorrelated fuzz (`0` violations) across baseline, progressive
+    `SOF2`, and 12-bit `SOF2` seeds; clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked Bzip2 (`BZh1..9`) Stream Header, EOS Trailer, Big-Endian CRC-32 & First-Block BWT/Huffman Framing Codec (`bench/verify/bzip2_checked/`):**
   - **Directory / Files:** [`bench/verify/bzip2_checked/`](../bench/verify/bzip2_checked/) (`Bzip2CheckedExtracted`, `Bzip2CheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 33
   - **Total Theorems:** 60
-  - **Make Target / Notes:** `make verify-bzip2-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 42 typed production roots from [`lib/bzip2_checked.aln`](../lib/bzip2_checked.aln) via [`check-bzip2-extraction.aln`](../bench/verify/bzip2_checked/check-bzip2-extraction.aln), Init-only Lean 4.36.0 proofs (24 public / 51 total in `Bzip2CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus 9 extracted `*_spec` termination theorems `bzip2_checked_clear_short_meta_loop_spec`, `bzip2_checked_crc32_loop_spec`, `bzip2_checked_read_bits_loop_spec`, `bzip2_checked_scan_bitmap_loop_spec`, `bzip2_checked_skip_unary_sel_spec`, `bzip2_checked_parse_selectors_loop_spec`, `bzip2_checked_parse_delta_sym_loop_spec`, `bzip2_checked_parse_delta_syms_loop_spec`, and `bzip2_checked_parse_delta_groups_loop_spec` checked by Lean `termination_by`/`decreasing_by` in `Bzip2CheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins). **Universal theorems (19 + 9 `*_spec`):** `bzip2-flags-valid?` exact range `0..7` (bits `0..2`: `1=FLAG-ALLOW-TRAILING`, `2=FLAG-FORBID-RANDOMIZED`, `4=FLAG-FORBID-EMPTY`) (`bzip2_flags_valid_iff_universal`), `bzip2-has-magic?` 3-byte `"BZh"` prefix + minimum 14-byte span exactness (block-size level `'1'..'9'` and `max-level` are validated separately in `bzip2-validate-into` returning `-3`) (`bzip2_has_magic_iff_universal`), MSB-first big-endian CRC-32 (`poly 0x04C11DB7`) empty/bad-args and per-byte step exactness (`bzip2_crc32_empty_and_bad_args_universal`, `bzip2_crc32_step_exact_universal`), metadata constructor/reader and undersized-meta (`0..9` slots cleared to `-1`) + dirty reused 10-slot error overwrite hygiene (`bzip2_meta_new_and_rc_universal`, `bzip2_clear_short_meta_universal`, `bzip2_meta_fail_universal`), bad-args/bounds/flags/caps `-1` rejection (`bzip2_validate_bad_args_universal`), `< 14`-byte truncation / invalid `"BZh"` magic `-2` and invalid level / `level > max-level` `-3` (`bzip2_validate_bad_magic_and_level_universal`), 0-block empty-stream EOS trailer combined CRC `-5`, `FLAG-FORBID-EMPTY` `-7`, trailing-byte smuggling `-11`, and empty-stream acceptance (`bzip2_empty_stream_errors_universal`, `bzip2_empty_stream_accept_universal`), compressed first-block 48-bit magic/truncation `-4`, `blockRandomised` under `FLAG-FORBID-RANDOMIZED` `-6`, and 24-bit BWT `origPtr >= level * 100,000` `-6` (`bzip2_block_header_trunc_rand_origptr_universal`), symbol-map bitmap truncation and `nInUse == 0` `-7` (`bzip2_block_bitmap_error_universal`), Huffman `nGroups`/`nSelectors` bounds and unary selector `< nGroups` `-8` (`bzip2_huffman_groups_and_selectors_errors_universal`), delta bit-length table `1..20` range `-8` and `-9` minimum 10-byte EOS trailer headroom after the first-block header plus `max-buf-bytes` input cap (does not scan compressed bitstream payloads to locate EOS in non-empty streams) (`bzip2_huffman_delta_and_headroom_universal`), canonical 14-byte empty-stream encoder sizing/preflight, error-unchanged destination safety `-1`/`-12`, and universal encode -> `bzip2-validate-into` round-trip (`bzip2_encode_empty_size_and_check_universal`, `bzip2_encode_empty_into_error_untouched_universal`, `bzip2_encode_empty_into_roundtrip_universal`), and error messages / wrapper consistency (`bzip2_err_msg_and_wrappers_universal`). **Concrete witness theorems (5):** big-endian CRC-32 `"123456789"` vector (`witness_crc32_123456789`), level-9 empty-stream acceptance (`witness_empty_stream_level9_accepted`), compressed first-block acceptance (`witness_compressed_block_accepted`), compressed first-block anti-CVE rejections (`witness_compressed_block_anti_cve_rejections`), and level-1 empty-stream encode -> validate round-trip (`witness_encode_empty_level1_roundtrip`). **Honest framing scope:** `bzip2_checked` validates the stream header (`bzip2-has-magic?` checks the 3-byte `"BZh"` prefix and minimum 14-byte span, while block-size level `'1'..'9'` and `max-level` are validated separately in `bzip2-validate-into` returning `-3`), BWT buffer-size cap, exact big-endian CRC-32, empty-stream EOS trailer + combined CRC, and first-block BWT `origPtr` + Huffman symbol-map/selector/delta framing (`nSelectors <= 18002` enforces the canonical `BZ_MAX_SELECTORS` ceiling matching `lib/compress/bzip2_decode.aln`, stricter than `bzip2 1.0.8`, which tolerates `18003..32767` by clamping extra selectors) plus `-9` minimum 10-byte EOS trailer headroom after the first-block header and the `max-buf-bytes` input cap (it does not scan compressed bitstream payloads to locate EOS in non-empty streams); full Huffman/MTF/inverse-BWT/RLE decompression and block/combined CRC verification on non-empty streams live in [`lib/compress/bzip2.aln`](../lib/compress/bzip2.aln). 100% `#print axioms`-audited, plus the checked-in [`test-bzip2-mutants.aln`](../bench/verify/bzip2_checked/test-bzip2-mutants.aln) gate verifying `100/100` target-pinned real-production semantic mutants KILLED across all `24/24` `Bzip2CheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-bzip2-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 42 typed production roots from
+    [`lib/bzip2_checked.aln`](../lib/bzip2_checked.aln) via
+    [`check-bzip2-extraction.aln`](../bench/verify/bzip2_checked/check-bzip2-extraction.aln), Init-only Lean
+    4.36.0 proofs (24 public / 51 total in `Bzip2CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
+    `0 sorry`, and `0` custom axioms, plus 9 extracted `*_spec` termination theorems
+    `bzip2_checked_clear_short_meta_loop_spec`, `bzip2_checked_crc32_loop_spec`,
+    `bzip2_checked_read_bits_loop_spec`, `bzip2_checked_scan_bitmap_loop_spec`,
+    `bzip2_checked_skip_unary_sel_spec`, `bzip2_checked_parse_selectors_loop_spec`,
+    `bzip2_checked_parse_delta_sym_loop_spec`, `bzip2_checked_parse_delta_syms_loop_spec`, and
+    `bzip2_checked_parse_delta_groups_loop_spec` checked by Lean `termination_by`/`decreasing_by` in
+    `Bzip2CheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins).
+    **Universal theorems (19 + 9 `*_spec`):** `bzip2-flags-valid?` exact range `0..7` (bits `0..2`:
+    `1=FLAG-ALLOW-TRAILING`, `2=FLAG-FORBID-RANDOMIZED`, `4=FLAG-FORBID-EMPTY`)
+    (`bzip2_flags_valid_iff_universal`), `bzip2-has-magic?` 3-byte `"BZh"` prefix + minimum 14-byte span
+    exactness (block-size level `'1'..'9'` and `max-level` are validated separately in `bzip2-validate-into`
+    returning `-3`) (`bzip2_has_magic_iff_universal`), MSB-first big-endian CRC-32 (`poly 0x04C11DB7`)
+    empty/bad-args and per-byte step exactness (`bzip2_crc32_empty_and_bad_args_universal`,
+    `bzip2_crc32_step_exact_universal`), metadata constructor/reader and undersized-meta (`0..9` slots
+    cleared to `-1`) + dirty reused 10-slot error overwrite hygiene (`bzip2_meta_new_and_rc_universal`,
+    `bzip2_clear_short_meta_universal`, `bzip2_meta_fail_universal`), bad-args/bounds/flags/caps `-1`
+    rejection (`bzip2_validate_bad_args_universal`), `< 14`-byte truncation / invalid `"BZh"` magic `-2` and
+    invalid level / `level > max-level` `-3` (`bzip2_validate_bad_magic_and_level_universal`), 0-block
+    empty-stream EOS trailer combined CRC `-5`, `FLAG-FORBID-EMPTY` `-7`, trailing-byte smuggling `-11`, and
+    empty-stream acceptance (`bzip2_empty_stream_errors_universal`, `bzip2_empty_stream_accept_universal`),
+    compressed first-block 48-bit magic/truncation `-4`, `blockRandomised` under `FLAG-FORBID-RANDOMIZED`
+    `-6`, and 24-bit BWT `origPtr >= level * 100,000` `-6`
+    (`bzip2_block_header_trunc_rand_origptr_universal`), symbol-map bitmap truncation and `nInUse == 0` `-7`
+    (`bzip2_block_bitmap_error_universal`), Huffman `nGroups`/`nSelectors` bounds and unary selector
+    `< nGroups` `-8` (`bzip2_huffman_groups_and_selectors_errors_universal`), delta bit-length table `1..20`
+    range `-8` and `-9` minimum 10-byte EOS trailer headroom after the first-block header plus
+    `max-buf-bytes` input cap (does not scan compressed bitstream payloads to locate EOS in non-empty
+    streams) (`bzip2_huffman_delta_and_headroom_universal`), canonical 14-byte empty-stream encoder
+    sizing/preflight, error-unchanged destination safety `-1`/`-12`, and universal encode ->
+    `bzip2-validate-into` round-trip (`bzip2_encode_empty_size_and_check_universal`,
+    `bzip2_encode_empty_into_error_untouched_universal`, `bzip2_encode_empty_into_roundtrip_universal`), and
+    error messages / wrapper consistency (`bzip2_err_msg_and_wrappers_universal`). **Concrete witness
+    theorems (5):** big-endian CRC-32 `"123456789"` vector (`witness_crc32_123456789`), level-9 empty-stream
+    acceptance (`witness_empty_stream_level9_accepted`), compressed first-block acceptance
+    (`witness_compressed_block_accepted`), compressed first-block anti-CVE rejections
+    (`witness_compressed_block_anti_cve_rejections`), and level-1 empty-stream encode -> validate round-trip
+    (`witness_encode_empty_level1_roundtrip`). **Honest framing scope:** `bzip2_checked` validates the
+    stream header (`bzip2-has-magic?` checks the 3-byte `"BZh"` prefix and minimum 14-byte span, while
+    block-size level `'1'..'9'` and `max-level` are validated separately in `bzip2-validate-into` returning
+    `-3`), BWT buffer-size cap, exact big-endian CRC-32, empty-stream EOS trailer + combined CRC, and
+    first-block BWT `origPtr` + Huffman symbol-map/selector/delta framing (`nSelectors <= 18002` enforces
+    the canonical `BZ_MAX_SELECTORS` ceiling matching `lib/compress/bzip2_decode.aln`, stricter than
+    `bzip2 1.0.8`, which tolerates `18003..32767` by clamping extra selectors) plus `-9` minimum 10-byte EOS
+    trailer headroom after the first-block header and the `max-buf-bytes` input cap (it does not scan
+    compressed bitstream payloads to locate EOS in non-empty streams); full Huffman/MTF/inverse-BWT/RLE
+    decompression and block/combined CRC verification on non-empty streams live in
+    [`lib/compress/bzip2.aln`](../lib/compress/bzip2.aln). 100% `#print axioms`-audited, plus the checked-in
+    [`test-bzip2-mutants.aln`](../bench/verify/bzip2_checked/test-bzip2-mutants.aln) gate verifying
+    `100/100` target-pinned real-production semantic mutants KILLED across all `24/24`
+    `Bzip2CheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with
+    `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked XZ File Format v1.0.4 Anti-CVE Codec (`bench/verify/xz_checked/`):**
   - **Directory / Files:** [`bench/verify/xz_checked/`](../bench/verify/xz_checked/) (`XzCheckedExtracted`, `XzCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 38
   - **Total Theorems:** 108
-  - **Make Target / Notes:** `make verify-xz-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 61/61 production roots from [`lib/xz_checked.aln`](../lib/xz_checked.aln) via [`check-xz-extraction.aln`](../bench/verify/xz_checked/check-xz-extraction.aln), Init-only Lean 4.36.0 proofs (`23` public = `19` universal + `4` concrete `witness_*` / `93` total in `XzCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, `0` custom axioms, plus `15` public / `15` total extracted recursive-loop `*_spec` theorems in `XzCheckedExtracted.lean` whose termination is checked by Lean's `termination_by`/`decreasing_by`; combined `38` public / `108` total). **Universal theorems (19 + 15 extracted `*_spec`):** `xz-flags-valid?` exact `0..7` bitmask (`1 = FLAG-ALLOW-TRAILING`, `2 = FLAG-REQUIRE-CHECK`, `4 = FLAG-FORBID-BCJ` forbidding BCJ `0x04..0x09` only while allowing Delta `0x03`), `check-bounds`/`check-span`, and `pad4-len` (`xz_flags_and_bounds_exact_universal`), undersized `0..9`-slot `meta` clearing to `-1` via `clear-short-meta` (`xz-meta-rc -> -1`) and `>= 10`-slot reuse clearing (`xz_meta_undersized_and_reuse_hygiene_universal`), invalid args/bounds/flags/signed 61-bit Alien `i64` caps `-1` and truncated `< 32B` / bad Stream Header magic `-2` (`xz_validate_bad_args_truncation_and_header_magic_universal`), Stream Header flags, exact IEEE CRC-32 mismatch `-3`, and `FLAG-REQUIRE-CHECK` rejecting Check Type `None` `-10` (`xz_stream_header_flags_crc_and_require_check_universal`), `xz-validate-header-into` exactness (`xz_validate_header_into_exact_universal`), exact forward-derived Stream Footer magic `-2`, flags/CRC-32 `-3`, `Backward_Size` `-4`, 4-byte-aligned Stream Padding corruption, and member-1 trailing policy without `FLAG-ALLOW-TRAILING` `-11` (`xz_footer_magic_padding_and_trailing_policy_universal`), forward LZMA2 chunk-header walk (`ctrl`, `lc/lp/pb < 225`, uncompressed cap `-6`, framing `-9`) and Pass-2 lockstep Block-vs-Index record verification `-9` (`xz_footer_flags_crc_and_backward_size_bounds_universal`), VLI non-minimal encoding, 9-byte overflow, and truncation rejection `-5` (`xz_vli_bounds_overflow_and_nonminimal_universal`), Index indicator `-4`, count vs `blocks_seen` `-9`, padding, length, and exact IEEE CRC-32 rejection `-5` (`xz_index_padding_length_and_crc32_universal`), Index record-count and uncompressed-size bomb caps & signed 61-bit overflow safety `-6` (`xz_index_records_bomb_caps_and_overflow_safety_universal`), forward block walk (`-4`/`-6`) and Block Header size, flags, VLI, padding, and exact IEEE CRC-32 rejection `-7` (`xz_block_header_size_flags_crc32_and_pad_universal`), LZMA2 `xz-dict-size` exactness and bounds up to 4 GiB (`xz_dict_size_exact_and_bounds_universal`), filter-chain validation guarding LZMA2 dictionary-size bombs, final LZMA2 `0x21` filter, BCJ `start_offset` alignment per XZ v1.0.4 s5.3.2 (x86 any, ARMThumb 2B, PPC/ARM/SPARC 4B, IA64 16B), ARM64 (XZ Utils 5.4.0, `0x0A`) and RISC-V (XZ Utils 5.6.0, `0x0B`) rejection, and `FLAG-FORBID-BCJ` allowing Delta (`0x03`) `-8` (`xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal`), Block/LZMA2 tail bounds and non-zero Block padding `-9` (`xz_block_index_desync_and_block_pad_universal`), IEEE CRC-32 step/range bounds (`xz_crc32_step_and_range_universal`), `xz-validate-into` error hygiene (`xz_validate_into_error_hygiene_universal`), `xz-valid?` iff positive rc (`xz_valid_iff_rc_pos_universal`), canonical uncompressed-LZMA2 single-block encoder size/check exactness (`xz_encode_raw_size_and_check_universal`), and error-unchanged destination safety `-12` (`xz_encode_raw_into_error_leaves_dst_untouched_universal`). **Concrete witness theorems (4):** standard IEEE CRC-32 `"123456789" -> 0xCBF43926` vector (`witness_crc32_123456789_vector`), minimal 32-byte empty stream (`witness_minimal_empty_32b_stream`), 4-byte zero Stream Padding acceptance (`witness_stream_with_4b_zero_padding`), and canonical `xz-encode-raw-into` -> `xz-validate-into` round-trip (`witness_encode_raw_roundtrip`). **Scope & Verification Notes:** validates XZ v1.0.4 framing via a 2-pass linear `O(n)` forward architecture (exact IEEE CRC-32 on Stream Header, Block Header, Index, and Stream Footer + forward LZMA2 chunk-header walk + LZMA2 dict-size & BCJ alignment/filter-chain checks + Pass-2 lockstep Block-vs-Index alignment); ARM64 (XZ Utils 5.4.0, `0x0A`) and RISC-V (XZ Utils 5.6.0, `0x0B`) filters are intentionally rejected under XZ File Format v1.0.4 (`-8`), and full LZMA2 range decompression and CRC-64/SHA-256 payload verification live in [`lib/compress/xz.aln`](../lib/compress/xz.aln); Lean proves CRC-32 step/range/rejection properties and the concrete `"123456789" -> 0xCBF43926` witness while executable bit-level IEEE 802.3 CRC-32 parity is checked by [`tests/xz_checked_test.aln`](../tests/xz_checked_test.aln) and [`test-xz-mutants.aln`](../bench/verify/xz_checked/test-xz-mutants.aln). 100% `#print axioms`-audited; [`test-xz-mutants.aln`](../bench/verify/xz_checked/test-xz-mutants.aln) verifies catalog IDs, public theorem targets, pinned Lean 4 kills (`100/100`), and 500,000-iteration decorrelated fuzzing (`0` violations); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-xz-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 61/61 production roots from
+    [`lib/xz_checked.aln`](../lib/xz_checked.aln) via
+    [`check-xz-extraction.aln`](../bench/verify/xz_checked/check-xz-extraction.aln), Init-only Lean 4.36.0
+    proofs (`23` public = `19` universal + `4` concrete `witness_*` / `93` total in `XzCheckedProof.lean`
+    with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, `0` custom axioms, plus `15` public / `15` total
+    extracted recursive-loop `*_spec` theorems in `XzCheckedExtracted.lean` whose termination is checked by
+    Lean's `termination_by`/`decreasing_by`; combined `38` public / `108` total). **Universal theorems (19 +
+    15 extracted `*_spec`):** `xz-flags-valid?` exact `0..7` bitmask (`1 = FLAG-ALLOW-TRAILING`,
+    `2 = FLAG-REQUIRE-CHECK`, `4 = FLAG-FORBID-BCJ` forbidding BCJ `0x04..0x09` only while allowing Delta
+    `0x03`), `check-bounds`/`check-span`, and `pad4-len` (`xz_flags_and_bounds_exact_universal`), undersized
+    `0..9`-slot `meta` clearing to `-1` via `clear-short-meta` (`xz-meta-rc -> -1`) and `>= 10`-slot reuse
+    clearing (`xz_meta_undersized_and_reuse_hygiene_universal`), invalid args/bounds/flags/signed 61-bit
+    Alien `i64` caps `-1` and truncated `< 32B` / bad Stream Header magic `-2`
+    (`xz_validate_bad_args_truncation_and_header_magic_universal`), Stream Header flags, exact IEEE CRC-32
+    mismatch `-3`, and `FLAG-REQUIRE-CHECK` rejecting Check Type `None` `-10`
+    (`xz_stream_header_flags_crc_and_require_check_universal`), `xz-validate-header-into` exactness
+    (`xz_validate_header_into_exact_universal`), exact forward-derived Stream Footer magic `-2`,
+    flags/CRC-32 `-3`, `Backward_Size` `-4`, 4-byte-aligned Stream Padding corruption, and member-1 trailing
+    policy without `FLAG-ALLOW-TRAILING` `-11` (`xz_footer_magic_padding_and_trailing_policy_universal`),
+    forward LZMA2 chunk-header walk (`ctrl`, `lc/lp/pb < 225`, uncompressed cap `-6`, framing `-9`) and
+    Pass-2 lockstep Block-vs-Index record verification `-9`
+    (`xz_footer_flags_crc_and_backward_size_bounds_universal`), VLI non-minimal encoding, 9-byte overflow,
+    and truncation rejection `-5` (`xz_vli_bounds_overflow_and_nonminimal_universal`), Index indicator `-4`,
+    count vs `blocks_seen` `-9`, padding, length, and exact IEEE CRC-32 rejection `-5`
+    (`xz_index_padding_length_and_crc32_universal`), Index record-count and uncompressed-size bomb caps &
+    signed 61-bit overflow safety `-6` (`xz_index_records_bomb_caps_and_overflow_safety_universal`), forward
+    block walk (`-4`/`-6`) and Block Header size, flags, VLI, padding, and exact IEEE CRC-32 rejection `-7`
+    (`xz_block_header_size_flags_crc32_and_pad_universal`), LZMA2 `xz-dict-size` exactness and bounds up to
+    4 GiB (`xz_dict_size_exact_and_bounds_universal`), filter-chain validation guarding LZMA2
+    dictionary-size bombs, final LZMA2 `0x21` filter, BCJ `start_offset` alignment per XZ v1.0.4 s5.3.2 (x86
+    any, ARMThumb 2B, PPC/ARM/SPARC 4B, IA64 16B), ARM64 (XZ Utils 5.4.0, `0x0A`) and RISC-V (XZ Utils
+    5.6.0, `0x0B`) rejection, and `FLAG-FORBID-BCJ` allowing Delta (`0x03`) `-8`
+    (`xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal`), Block/LZMA2 tail bounds and non-zero Block
+    padding `-9` (`xz_block_index_desync_and_block_pad_universal`), IEEE CRC-32 step/range bounds
+    (`xz_crc32_step_and_range_universal`), `xz-validate-into` error hygiene
+    (`xz_validate_into_error_hygiene_universal`), `xz-valid?` iff positive rc
+    (`xz_valid_iff_rc_pos_universal`), canonical uncompressed-LZMA2 single-block encoder size/check
+    exactness (`xz_encode_raw_size_and_check_universal`), and error-unchanged destination safety `-12`
+    (`xz_encode_raw_into_error_leaves_dst_untouched_universal`). **Concrete witness theorems (4):** standard
+    IEEE CRC-32 `"123456789" -> 0xCBF43926` vector (`witness_crc32_123456789_vector`), minimal 32-byte empty
+    stream (`witness_minimal_empty_32b_stream`), 4-byte zero Stream Padding acceptance
+    (`witness_stream_with_4b_zero_padding`), and canonical `xz-encode-raw-into` -> `xz-validate-into`
+    round-trip (`witness_encode_raw_roundtrip`). **Scope & Verification Notes:** validates XZ v1.0.4 framing
+    via a 2-pass linear `O(n)` forward architecture (exact IEEE CRC-32 on Stream Header, Block Header,
+    Index, and Stream Footer + forward LZMA2 chunk-header walk + LZMA2 dict-size & BCJ
+    alignment/filter-chain checks + Pass-2 lockstep Block-vs-Index alignment); ARM64 (XZ Utils 5.4.0,
+    `0x0A`) and RISC-V (XZ Utils 5.6.0, `0x0B`) filters are intentionally rejected under XZ File Format
+    v1.0.4 (`-8`), and full LZMA2 range decompression and CRC-64/SHA-256 payload verification live in
+    [`lib/compress/xz.aln`](../lib/compress/xz.aln); Lean proves CRC-32 step/range/rejection properties and
+    the concrete `"123456789" -> 0xCBF43926` witness while executable bit-level IEEE 802.3 CRC-32 parity is
+    checked by [`tests/xz_checked_test.aln`](../tests/xz_checked_test.aln) and
+    [`test-xz-mutants.aln`](../bench/verify/xz_checked/test-xz-mutants.aln). 100% `#print axioms`-audited;
+    [`test-xz-mutants.aln`](../bench/verify/xz_checked/test-xz-mutants.aln) verifies catalog IDs, public
+    theorem targets, pinned Lean 4 kills (`100/100`), and 500,000-iteration decorrelated fuzzing (`0`
+    violations); clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked OpenType / TrueType SFNT Font Codec (`bench/verify/ttf_checked/`):**
   - **Directory / Files:** [`bench/verify/ttf_checked/`](../bench/verify/ttf_checked/) (`TtfCheckedExtracted`, `TtfCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 39
   - **Total Theorems:** 126
-  - **Make Target / Notes:** `make verify-ttf-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 69 typed production roots from [`lib/ttf_checked.aln`](../lib/ttf_checked.aln) via [`check-ttf-extraction.aln`](../bench/verify/ttf_checked/check-ttf-extraction.aln), Init-only Lean 4.36.0 proofs (24 public = 20 universal + 4 concrete `witness_*` / 111 total in `TtfCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus 15 public / 15 total extracted `*_spec` theorems in `TtfCheckedExtracted.lean` whose recursive termination is checked by Lean `termination_by`/`decreasing_by` and which carries `variable [AValModel]` for byte-vector builtins). **Universal theorems (20 + 15 `*_spec`):** `ttf-flags-valid?` exact bitmask `0..31` (bits `0..4`) and span/bounds exactness (`ttf_flags_and_bounds_exact_universal`), undersized-meta (`0..9` slots cleared to `-1` via `clear-short-meta`) and dirty reused-meta overwrite hygiene (`ttf_meta_undersized_and_reuse_hygiene_universal`), bad-args `-1` rejection including `max-cmap-subtables <= 64` (`ttf_validate_bad_args_universal`), SFNT offset-table framing (`0x00010000`, `'true'`, `'OTTO'`), `numTables` caps, and `FLAG-TRUETYPE-ONLY` policy (`ttf_offset_table_and_otto_policy_universal`), ascending unique table-directory entries, `FLAG-STRICT-ALIGN` (4B offset alignment, physical 4B-padded bounds, and `0x00` physical pad bytes), and strict binary-search header (`searchRange`/`entrySelector`/`rangeShift`) validation (`ttf_dir_entry_and_strict_header_universal`), overlapping SFNT table-directory rejection (4B-padded under `FLAG-STRICT-ALIGN`; `ttf_overlapping_tables_rejected_universal`), missing required core table (`head`, `maxp`, `hhea`, `hmtx`, `cmap`; `loca`+`glyf` or `CFF `/`CFF2`) rejection (`ttf_missing_core_table_rejected_universal`), exact `head.len == 54`, magic `0x5F0F3CF5`, `unitsPerEm`, `loca` format, and bounding-box checks (`ttf_check_head_exact_universal`), `maxp`/`hhea`/`hmtx` metric desync & glyph-count bomb rejection (`ttf_check_maxp_hhea_hmtx_exact_universal`), exact `loca.len == need` & `loca`/`glyf` out-of-bounds/non-monotonic glyph offset rejection (`ttf_check_loca_glyf_bounds_and_monotonicity_universal`), `cmap` directory, `cmap-sub-seen?` shared-subtable offset deduplication, cumulative non-deduplicated declared subtable byte budget `<= clen - cdir`, & subtable dispatch (`ttf_check_cmap_exact_universal`), `cmap` Format 0/2/4/6/8/10/12/13/14 bounds & unrecognized format rejection including Format 2 `>= 526` and `subHeaderKeys`/subheader/`glyphIndexArray` lower+upper bounds, Format 4 strictly non-overlapping `prev_end < startCode` segments, and Format 14 UVS header/count spans strictly after the selector records (`>= 10 + 11 * nvsr`) with exact count-span bounds (`ttf_check_cmap_fmt4_fmt12_rejected_universal`), OpenType per-table & whole-font `0xB1B0AFBA` u32-sum checksum tampering rejection over the full supplied span `[pos..end)` under `FLAG-VERIFY-CHECKSUMS` (`ttf_checksum_mismatch_rejected_universal`), trailing-byte rejection under `FLAG-FORBID-TRAILING` (`ttf_trailing_bytes_rejected_universal`), `ttf-validate-into` error-slot clearing hygiene (`ttf_validate_into_error_hygiene_universal`), `ttf-valid?` iff positive return code (`ttf_valid_iff_rc_pos_universal`), canonical minimal SFNT framing fixture encoder sizing and preflight check (`ttf_encode_minimal_size_and_check_universal`), error-unchanged destination safety on `ttf-encode-minimal-into` (`ttf_encode_minimal_error_leaves_dst_untouched_universal`), non-empty error messages (`ttf_err_msg_nonempty_universal`), and sorted table-directory binary search (`ttf_find_tag_binary_search_universal`). **Concrete witness theorems (4):** canonical minimal 7-table TrueType SFNT framing fixture encode -> `ttf-validate-into` round-trip (`witness_encode_minimal_roundtrip`), OTTO/CFF acceptance (`witness_otto_cff_accepted`), corrupt `head` checksum rejection (`witness_corrupt_head_checksum_rejected`), and overlapping tables rejection (`witness_overlapping_tables_rejected`). **Honest scope:** validates SFNT table-directory framing, core SFNT table headers/bounds, `loca` monotonicity, `cmap` Format 0/2/4/6/8/10/12/13/14 subtable bounds (including Format 2 subheaders + glyphIndexArray lower/upper bounds, Format 4 non-overlapping segments, Format 14 bounds-checked UVS header/count spans after the selector records, `cmap-sub-seen?` shared-subtable offset deduplication, and cumulative non-deduplicated subtable byte budget `<= clen - cdir`), and optional OpenType per-table & whole-font `0xB1B0AFBA` checksums over `[pos..end)`; `ttf-encode-minimal-into` emits a minimal 7-table TrueType framing fixture (accepted by `ttf_checked`, `lib/ttf.aln`, and FreeType `fc-scan`, omitting the OpenType-required tables `name`, `post`, and `OS/2`, with `maxp.maxZones = 0`); glyph outline rasterization and shaping live in [`lib/ttf.aln`](../lib/ttf.aln). 100% `#print axioms`-audited, plus `500,000`-iteration decorrelated differential/property fuzzing (`0` violations) and `100/100` target-pinned Lean 4 kills across all `24/24` public proof theorems via [`test-ttf-mutants.aln`](../bench/verify/ttf_checked/test-ttf-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-ttf-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 69 typed production roots from
+    [`lib/ttf_checked.aln`](../lib/ttf_checked.aln) via
+    [`check-ttf-extraction.aln`](../bench/verify/ttf_checked/check-ttf-extraction.aln), Init-only Lean
+    4.36.0 proofs (24 public = 20 universal + 4 concrete `witness_*` / 111 total in `TtfCheckedProof.lean`
+    with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus 15 public / 15 total
+    extracted `*_spec` theorems in `TtfCheckedExtracted.lean` whose recursive termination is checked by Lean
+    `termination_by`/`decreasing_by` and which carries `variable [AValModel]` for byte-vector builtins).
+    **Universal theorems (20 + 15 `*_spec`):** `ttf-flags-valid?` exact bitmask `0..31` (bits `0..4`) and
+    span/bounds exactness (`ttf_flags_and_bounds_exact_universal`), undersized-meta (`0..9` slots cleared to
+    `-1` via `clear-short-meta`) and dirty reused-meta overwrite hygiene
+    (`ttf_meta_undersized_and_reuse_hygiene_universal`), bad-args `-1` rejection including
+    `max-cmap-subtables <= 64` (`ttf_validate_bad_args_universal`), SFNT offset-table framing (`0x00010000`,
+    `'true'`, `'OTTO'`), `numTables` caps, and `FLAG-TRUETYPE-ONLY` policy
+    (`ttf_offset_table_and_otto_policy_universal`), ascending unique table-directory entries,
+    `FLAG-STRICT-ALIGN` (4B offset alignment, physical 4B-padded bounds, and `0x00` physical pad bytes), and
+    strict binary-search header (`searchRange`/`entrySelector`/`rangeShift`) validation
+    (`ttf_dir_entry_and_strict_header_universal`), overlapping SFNT table-directory rejection (4B-padded
+    under `FLAG-STRICT-ALIGN`; `ttf_overlapping_tables_rejected_universal`), missing required core table
+    (`head`, `maxp`, `hhea`, `hmtx`, `cmap`; `loca`+`glyf` or `CFF `/`CFF2`) rejection
+    (`ttf_missing_core_table_rejected_universal`), exact `head.len == 54`, magic `0x5F0F3CF5`, `unitsPerEm`,
+    `loca` format, and bounding-box checks (`ttf_check_head_exact_universal`), `maxp`/`hhea`/`hmtx` metric
+    desync & glyph-count bomb rejection (`ttf_check_maxp_hhea_hmtx_exact_universal`), exact
+    `loca.len == need` & `loca`/`glyf` out-of-bounds/non-monotonic glyph offset rejection
+    (`ttf_check_loca_glyf_bounds_and_monotonicity_universal`), `cmap` directory, `cmap-sub-seen?`
+    shared-subtable offset deduplication, cumulative non-deduplicated declared subtable byte budget
+    `<= clen - cdir`, & subtable dispatch (`ttf_check_cmap_exact_universal`), `cmap` Format
+    0/2/4/6/8/10/12/13/14 bounds & unrecognized format rejection including Format 2 `>= 526` and
+    `subHeaderKeys`/subheader/`glyphIndexArray` lower+upper bounds, Format 4 strictly non-overlapping
+    `prev_end < startCode` segments, and Format 14 UVS header/count spans strictly after the selector
+    records (`>= 10 + 11 * nvsr`) with exact count-span bounds
+    (`ttf_check_cmap_fmt4_fmt12_rejected_universal`), OpenType per-table & whole-font `0xB1B0AFBA` u32-sum
+    checksum tampering rejection over the full supplied span `[pos..end)` under `FLAG-VERIFY-CHECKSUMS`
+    (`ttf_checksum_mismatch_rejected_universal`), trailing-byte rejection under `FLAG-FORBID-TRAILING`
+    (`ttf_trailing_bytes_rejected_universal`), `ttf-validate-into` error-slot clearing hygiene
+    (`ttf_validate_into_error_hygiene_universal`), `ttf-valid?` iff positive return code
+    (`ttf_valid_iff_rc_pos_universal`), canonical minimal SFNT framing fixture encoder sizing and preflight
+    check (`ttf_encode_minimal_size_and_check_universal`), error-unchanged destination safety on
+    `ttf-encode-minimal-into` (`ttf_encode_minimal_error_leaves_dst_untouched_universal`), non-empty error
+    messages (`ttf_err_msg_nonempty_universal`), and sorted table-directory binary search
+    (`ttf_find_tag_binary_search_universal`). **Concrete witness theorems (4):** canonical minimal 7-table
+    TrueType SFNT framing fixture encode -> `ttf-validate-into` round-trip
+    (`witness_encode_minimal_roundtrip`), OTTO/CFF acceptance (`witness_otto_cff_accepted`), corrupt `head`
+    checksum rejection (`witness_corrupt_head_checksum_rejected`), and overlapping tables rejection
+    (`witness_overlapping_tables_rejected`). **Honest scope:** validates SFNT table-directory framing, core
+    SFNT table headers/bounds, `loca` monotonicity, `cmap` Format 0/2/4/6/8/10/12/13/14 subtable bounds
+    (including Format 2 subheaders + glyphIndexArray lower/upper bounds, Format 4 non-overlapping segments,
+    Format 14 bounds-checked UVS header/count spans after the selector records, `cmap-sub-seen?`
+    shared-subtable offset deduplication, and cumulative non-deduplicated subtable byte budget
+    `<= clen - cdir`), and optional OpenType per-table & whole-font `0xB1B0AFBA` checksums over
+    `[pos..end)`; `ttf-encode-minimal-into` emits a minimal 7-table TrueType framing fixture (accepted by
+    `ttf_checked`, `lib/ttf.aln`, and FreeType `fc-scan`, omitting the OpenType-required tables `name`,
+    `post`, and `OS/2`, with `maxp.maxZones = 0`); glyph outline rasterization and shaping live in
+    [`lib/ttf.aln`](../lib/ttf.aln). 100% `#print axioms`-audited, plus `500,000`-iteration decorrelated
+    differential/property fuzzing (`0` violations) and `100/100` target-pinned Lean 4 kills across all
+    `24/24` public proof theorems via
+    [`test-ttf-mutants.aln`](../bench/verify/ttf_checked/test-ttf-mutants.aln); clean-room checked-wire
+    pattern inspired by `anthropics/rattle`)
 - **Checked Microsoft PE32 (`0x10B`) / PE32+ (`0x20B`) COFF Anti-CVE Structural Validator & Canonical Minimal PE32+ Encoder (`bench/verify/pe_checked/`):**
   - **Directory / Files:** [`bench/verify/pe_checked/`](../bench/verify/pe_checked/) (`PeCheckedExtracted`, `PeCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 37
   - **Total Theorems:** 98
-  - **Make Target / Notes:** `make verify-pe-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 typed production roots from [`lib/pe_checked.aln`](../lib/pe_checked.aln) via [`check-pe-extraction.aln`](../bench/verify/pe_checked/check-pe-extraction.aln), Init-only Lean 4.36.0 proofs (28 public / 89 total in `PeCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus 9 extracted `*_spec` termination theorems `pe_checked_clear_short_meta_loop_spec`, `pe_checked_scan_secs_loop_spec`, `pe_checked_overlap_inner_loop_spec`, `pe_checked_overlap_outer_loop_spec`, `pe_checked_all_zero_loop_spec`, `pe_checked_scan_win_certs_loop_spec`, `pe_checked_scan_ddirs_loop_spec`, `pe_checked_zero_range_loop_spec`, and `pe_checked_copy_u8_loop_spec` checked by Lean `termination_by`/`decreasing_by` in `PeCheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins). **Universal theorems (22 + 9 `*_spec`):** `pe-flags-valid?` exact range `0..15` (bits `0..3`: `1=FLAG-REQUIRE-PE32PLUS`, `2=FLAG-FORBID-WX`, `4=FLAG-REQUIRE-NX-ASLR`, `8=FLAG-FORBID-OVERLAY`) (`pe_flags_valid_iff_and_bits`), `pe-has-magic?` DOS `"MZ"` + `e_lfanew` + `"PE\0\0"` exactness (`pe_has_magic_iff`), metadata constructor/reader and undersized-meta (`0..9` slots cleared to `-1`) + dirty reused 10-slot error overwrite hygiene (`pe_meta_new_and_rc_spec`, `pe_clear_short_meta_clears_all_slots`, `pe_meta_fail_clears_slots_1_to_9`), bad-args/bounds/flags/caps `-1` rejection (`pe_validate_bad_args_neg1`), DOS `"MZ"`/`e_lfanew` `-2`, `"PE\0\0"` `-3`, and COFF File Header `-4` rejection (`pe_validate_dos_sig_coff_errors`), power-of-2 and alignment predicates (`pe_pow2_u32_and_aligned_spec`), PE32 (`0x10B`) & PE32+ (`0x20B`) Optional Header `-5` validation (`pe_validate_opt_hdr_spec`), Section Table bounds `-6` (including `SizeOfRawData % FileAlignment == 0` and `PointerToRawData == VirtualAddress` when `SectionAlignment < 4096`), W^X `-8` (including rejecting `SectionAlignment < 4096` under `FLAG-FORBID-WX`), and loop soundness (`pe_validate_one_sec_and_wx_spec`, `pe_scan_secs_loop_sound`), virtual/raw pairwise section non-overlap `-10` (`pe_secs_overlap_and_check_overlaps_sound`), exact 8-byte-aligned `WIN_CERTIFICATE` framing / `align8` / zero-padding (`pe_scan_win_certs_spec`), single Data Directory entry and inductive `scan-ddirs` soundness for Certificate Table (`d == 4`) contiguity at `align8(max_sec_raw_end)` with zero pad bytes and exact 8-byte-aligned `WIN_CERTIFICATE` coverage vs non-cert (`d != 4`) `rva != 0` and `rva + size <= SizeOfImage` `-7` (`pe_validate_one_ddir_spec`, `pe_scan_ddirs_sound`), NX+ASLR `-9` (including rejecting COFF `IMAGE_FILE_RELOCS_STRIPPED` `0x0001`) and trailing overlay `-11` policies (`pe_nx_aslr_and_overlay_policy_spec`), wrapper equivalence and complete success/error-message specs (`pe_validate_wrapper_equiv`, `pe_err_msg_complete_spec`, `pe_validate_into_complete_success_spec`), and canonical minimal PE32+ encoder sizing/preflight, error-unchanged destination safety `-1`/`-12`, and universal encode -> `pe-validate-into` round-trip (`pe_encode_min64_size_and_check_spec`, `pe_encode_min64_into_error_leaves_dst_untouched`, `pe_encode_min64_into_roundtrip_universal`). **Concrete witness theorems (6):** `-1..-4` args/DOS/sig/COFF (`witness_err_neg1_to_neg4_args_dos_sig_coff`), `-5` PE32 & PE32+ Optional Header (`witness_err_neg5_opt_hdr_pe32_and_pe32plus`), `-6`/`-7` section & data directories (`witness_err_neg6_and_neg7_sec_and_ddirs`), `-8..-11` security policies (`witness_err_neg8_to_neg11_security_policies`), AMD64/ARM64 canonical minimal PE32+ round-trip & `-12` (`witness_encode_roundtrip_amd64_arm64_and_neg12`), and flags `0..15` & error messages (`witness_all_flags_0_to_15_and_err_msgs`). **Honest framing scope:** `pe_checked` validates DOS `"MZ"`/`e_lfanew`, `"PE\0\0"`, COFF, PE32/PE32+ Optional Header, Section Table + virtual/raw non-overlap, Data Directory non-zero RVA (`d != 4`) vs Certificate Table (`d == 4`) `align8(max_sec_raw_end)` contiguity + exact 8-byte-aligned `WIN_CERTIFICATE` framing, W^X and NX+ASLR PE header policy checks (note: W^X and NX/ASLR are PE header policy checks, and `FLAG-FORBID-WX` without `FLAG-REQUIRE-NX-ASLR` on PE32 does not enforce DEP), trailing overlay policy, and canonical minimal PE32+ encoder; [`lib/pe.aln`](../lib/pe.aln) parses imports, exports, and COFF symbols (not relocation or resource directory payloads). 100% `#print axioms`-audited, plus the checked-in [`test-pe-mutants.aln`](../bench/verify/pe_checked/test-pe-mutants.aln) gate verifying `100/100` target-pinned real-production semantic mutants KILLED across all `28/28` `PeCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations across `22/22` branch buckets; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-pe-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 typed production roots from
+    [`lib/pe_checked.aln`](../lib/pe_checked.aln) via
+    [`check-pe-extraction.aln`](../bench/verify/pe_checked/check-pe-extraction.aln), Init-only Lean 4.36.0
+    proofs (28 public / 89 total in `PeCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and
+    `0` custom axioms, plus 9 extracted `*_spec` termination theorems
+    `pe_checked_clear_short_meta_loop_spec`, `pe_checked_scan_secs_loop_spec`,
+    `pe_checked_overlap_inner_loop_spec`, `pe_checked_overlap_outer_loop_spec`,
+    `pe_checked_all_zero_loop_spec`, `pe_checked_scan_win_certs_loop_spec`,
+    `pe_checked_scan_ddirs_loop_spec`, `pe_checked_zero_range_loop_spec`, and `pe_checked_copy_u8_loop_spec`
+    checked by Lean `termination_by`/`decreasing_by` in `PeCheckedExtracted.lean` which carries
+    `variable [AValModel]` for byte-vector builtins). **Universal theorems (22 + 9 `*_spec`):**
+    `pe-flags-valid?` exact range `0..15` (bits `0..3`: `1=FLAG-REQUIRE-PE32PLUS`, `2=FLAG-FORBID-WX`,
+    `4=FLAG-REQUIRE-NX-ASLR`, `8=FLAG-FORBID-OVERLAY`) (`pe_flags_valid_iff_and_bits`), `pe-has-magic?` DOS
+    `"MZ"` + `e_lfanew` + `"PE\0\0"` exactness (`pe_has_magic_iff`), metadata constructor/reader and
+    undersized-meta (`0..9` slots cleared to `-1`) + dirty reused 10-slot error overwrite hygiene
+    (`pe_meta_new_and_rc_spec`, `pe_clear_short_meta_clears_all_slots`, `pe_meta_fail_clears_slots_1_to_9`),
+    bad-args/bounds/flags/caps `-1` rejection (`pe_validate_bad_args_neg1`), DOS `"MZ"`/`e_lfanew` `-2`,
+    `"PE\0\0"` `-3`, and COFF File Header `-4` rejection (`pe_validate_dos_sig_coff_errors`), power-of-2 and
+    alignment predicates (`pe_pow2_u32_and_aligned_spec`), PE32 (`0x10B`) & PE32+ (`0x20B`) Optional Header
+    `-5` validation (`pe_validate_opt_hdr_spec`), Section Table bounds `-6` (including
+    `SizeOfRawData % FileAlignment == 0` and `PointerToRawData == VirtualAddress` when
+    `SectionAlignment < 4096`), W^X `-8` (including rejecting `SectionAlignment < 4096` under
+    `FLAG-FORBID-WX`), and loop soundness (`pe_validate_one_sec_and_wx_spec`, `pe_scan_secs_loop_sound`),
+    virtual/raw pairwise section non-overlap `-10` (`pe_secs_overlap_and_check_overlaps_sound`), exact
+    8-byte-aligned `WIN_CERTIFICATE` framing / `align8` / zero-padding (`pe_scan_win_certs_spec`), single
+    Data Directory entry and inductive `scan-ddirs` soundness for Certificate Table (`d == 4`) contiguity at
+    `align8(max_sec_raw_end)` with zero pad bytes and exact 8-byte-aligned `WIN_CERTIFICATE` coverage vs
+    non-cert (`d != 4`) `rva != 0` and `rva + size <= SizeOfImage` `-7` (`pe_validate_one_ddir_spec`,
+    `pe_scan_ddirs_sound`), NX+ASLR `-9` (including rejecting COFF `IMAGE_FILE_RELOCS_STRIPPED` `0x0001`)
+    and trailing overlay `-11` policies (`pe_nx_aslr_and_overlay_policy_spec`), wrapper equivalence and
+    complete success/error-message specs (`pe_validate_wrapper_equiv`, `pe_err_msg_complete_spec`,
+    `pe_validate_into_complete_success_spec`), and canonical minimal PE32+ encoder sizing/preflight,
+    error-unchanged destination safety `-1`/`-12`, and universal encode -> `pe-validate-into` round-trip
+    (`pe_encode_min64_size_and_check_spec`, `pe_encode_min64_into_error_leaves_dst_untouched`,
+    `pe_encode_min64_into_roundtrip_universal`). **Concrete witness theorems (6):** `-1..-4`
+    args/DOS/sig/COFF (`witness_err_neg1_to_neg4_args_dos_sig_coff`), `-5` PE32 & PE32+ Optional Header
+    (`witness_err_neg5_opt_hdr_pe32_and_pe32plus`), `-6`/`-7` section & data directories
+    (`witness_err_neg6_and_neg7_sec_and_ddirs`), `-8..-11` security policies
+    (`witness_err_neg8_to_neg11_security_policies`), AMD64/ARM64 canonical minimal PE32+ round-trip & `-12`
+    (`witness_encode_roundtrip_amd64_arm64_and_neg12`), and flags `0..15` & error messages
+    (`witness_all_flags_0_to_15_and_err_msgs`). **Honest framing scope:** `pe_checked` validates DOS
+    `"MZ"`/`e_lfanew`, `"PE\0\0"`, COFF, PE32/PE32+ Optional Header, Section Table + virtual/raw
+    non-overlap, Data Directory non-zero RVA (`d != 4`) vs Certificate Table (`d == 4`)
+    `align8(max_sec_raw_end)` contiguity + exact 8-byte-aligned `WIN_CERTIFICATE` framing, W^X and NX+ASLR
+    PE header policy checks (note: W^X and NX/ASLR are PE header policy checks, and `FLAG-FORBID-WX` without
+    `FLAG-REQUIRE-NX-ASLR` on PE32 does not enforce DEP), trailing overlay policy, and canonical minimal
+    PE32+ encoder; [`lib/pe.aln`](../lib/pe.aln) parses imports, exports, and COFF symbols (not relocation
+    or resource directory payloads). 100% `#print axioms`-audited, plus the checked-in
+    [`test-pe-mutants.aln`](../bench/verify/pe_checked/test-pe-mutants.aln) gate verifying `100/100`
+    target-pinned real-production semantic mutants KILLED across all `28/28` `PeCheckedProof.lean` public
+    theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations across `22/22`
+    branch buckets; clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked Snappy Raw Block & Framing v1.1 Codec (`bench/verify/snappy_checked/`):**
   - **Directory / Files:** [`bench/verify/snappy_checked/`](../bench/verify/snappy_checked/) (`SnappyCheckedExtracted`, `SnappyCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 32
   - **Total Theorems:** 84
-  - **Make Target / Notes:** `make verify-snappy-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 47 typed production roots from [`lib/snappy_checked.aln`](../lib/snappy_checked.aln) via [`check-snappy-extraction.aln`](../bench/verify/snappy_checked/check-snappy-extraction.aln), Init-only Lean 4.36.0 proofs (`25` public = `20` universal + `5` concrete `witness_*` / `77` total in `SnappyCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus `7` public / `7` total extracted `*_spec` termination theorems in `SnappyCheckedExtracted.lean` whose recursive termination is checked by Lean `termination_by`/`decreasing_by` and which carries `variable [AValModel]` for byte-vector builtins; combined `32` public / `84` total). **Universal theorems (20 + 7 `*_spec`):** `snappy-flags-valid?` exact bitmask `0..15` (`snappy_flags_valid_iff_universal`), 10-byte `"sNaPpY"` Stream Identifier magic predicate (`snappy_has_frame_magic_iff_universal`), Castagnoli CRC-32C (`0x82F63B78`) empty/bad-args/masking (`snappy_crc32c_empty_bad_args_and_mask_universal`) and per-byte step exactness (`snappy_crc32c_step_exact_universal`), 10-slot metadata allocation, undersized `0..9`-slot `clear-short-meta` clearing to `-1`, and error-slot hygiene (`snappy_meta_new_clear_short_and_fail_universal`), u32 LEB128 varint `uncompressed_length` bounds/5th-byte `< 16` (`snappy_parse_varint_u32_universal`), raw literal tag inline/extended bounds (`snappy_step_raw_lit_universal`), raw copy tag 1/2/4-byte offset (`offset > 0`, `offset <= decoded_pos`, `decoded_pos + copy_len <= declared_uncomp`) bounds (`snappy_step_raw_copy_universal`), raw block validation argument/cap/empty/error guards (`snappy_validate_raw_into_guards_universal`, `snappy_validate_raw_into_empty_and_errors_universal`), framed `0x00` compressed chunk (24-bit wire max `<= 16,777,211` B compressed + 4 B CRC, `<= 65536` B uncompressed) and `0x01` uncompressed chunk (`<= 65536` B, optional masked CRC-32C `-8`) validation (`snappy_validate_comp_chunk_universal`, `snappy_validate_uncomp_chunk_universal`), framing chunk-type dispatch covering `0xFF` repeated Stream Identifier policy, reserved unskippable `0x02..0x7F` (`-3`), and `0x80..0xFE` skippable/padding policy (`-9`) (`snappy_step_frame_chunk_dispatch_universal`), frame validation guards (`snappy_validate_frame_into_guards_universal`), frame chunk-scan termination, decompression-bomb caps (`total_uncomp > max-uncomp-bytes`, `chunks > max-chunks`), and empty-stream policy (`-10`) (`snappy_scan_frame_chunks_terminal_and_bounds_universal`), canonical uncompressed framing encoder size/preflight (`snappy_encode_frame_size_and_check_universal`), error-unchanged destination safety (`-12`) (`snappy_encode_frame_into_error_untouched_universal`), empty and single-chunk encode-validate round-trips (`snappy_encode_frame_into_empty_roundtrip_universal`, `snappy_encode_frame_into_single_chunk_roundtrip_universal`), and error-message/wrapper propagation (`snappy_err_msg_and_wrappers_universal`). **Concrete witness theorems (5):** standard Castagnoli CRC-32C `"123456789"` vector and masked value (`witness_crc32c_123456789_and_mask`), raw block literal+copy acceptance and rejection (`witness_raw_block_lit_and_copy_accepted_and_rejected`), framed compressed and uncompressed chunk acceptance (`witness_framed_compressed_and_uncompressed_accepted`), framed anti-CVE rejections (`witness_framed_anti_cve_rejections`), and canonical framing encoder round-trip with destination canary preservation (`witness_encode_frame_roundtrip_and_canary_preservation`). **Honest scope:** validates raw Snappy block varint/literal/copy bounds and exact decoded output length, plus Snappy Framing Format v1.1 `sNaPpY` stream identifiers, compressed/uncompressed/padding/skippable chunks, and optional masked Castagnoli CRC-32C (`0x82F63B78`) on uncompressed chunks. [`lib/compress/snappy.aln`](../lib/compress/snappy.aln) is raw-block only and does not parse Snappy frames or verify CRCs; **compressed-chunk (`0x00`) masked CRC-32C is NOT verified anywhere in `lib/`** (callers must bounded-decode compressed chunk payloads with [`lib/compress/snappy.aln`](../lib/compress/snappy.aln) and compare `snappy-mask-crc32c` themselves). Default `flags = 0` performs structural validation without verifying uncompressed-chunk CRCs; pass `FLAG-VERIFY-UNCOMP-CRC` (`2`) for uncompressed-chunk CRC integrity. 100% `#print axioms`-audited, plus `500,000`-iteration decorrelated fuzzing (`0` violations, `35/35` scenario buckets hit) and `100/100` target-pinned real-production semantic mutants KILLED across all `25/25` `SnappyCheckedProof.lean` public theorems on Lean 4.36.0 via [`test-snappy-mutants.aln`](../bench/verify/snappy_checked/test-snappy-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-snappy-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 47 typed production roots from
+    [`lib/snappy_checked.aln`](../lib/snappy_checked.aln) via
+    [`check-snappy-extraction.aln`](../bench/verify/snappy_checked/check-snappy-extraction.aln), Init-only
+    Lean 4.36.0 proofs (`25` public = `20` universal + `5` concrete `witness_*` / `77` total in
+    `SnappyCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus
+    `7` public / `7` total extracted `*_spec` termination theorems in `SnappyCheckedExtracted.lean` whose
+    recursive termination is checked by Lean `termination_by`/`decreasing_by` and which carries
+    `variable [AValModel]` for byte-vector builtins; combined `32` public / `84` total). **Universal
+    theorems (20 + 7 `*_spec`):** `snappy-flags-valid?` exact bitmask `0..15`
+    (`snappy_flags_valid_iff_universal`), 10-byte `"sNaPpY"` Stream Identifier magic predicate
+    (`snappy_has_frame_magic_iff_universal`), Castagnoli CRC-32C (`0x82F63B78`) empty/bad-args/masking
+    (`snappy_crc32c_empty_bad_args_and_mask_universal`) and per-byte step exactness
+    (`snappy_crc32c_step_exact_universal`), 10-slot metadata allocation, undersized `0..9`-slot
+    `clear-short-meta` clearing to `-1`, and error-slot hygiene
+    (`snappy_meta_new_clear_short_and_fail_universal`), u32 LEB128 varint `uncompressed_length`
+    bounds/5th-byte `< 16` (`snappy_parse_varint_u32_universal`), raw literal tag inline/extended bounds
+    (`snappy_step_raw_lit_universal`), raw copy tag 1/2/4-byte offset (`offset > 0`,
+    `offset <= decoded_pos`, `decoded_pos + copy_len <= declared_uncomp`) bounds
+    (`snappy_step_raw_copy_universal`), raw block validation argument/cap/empty/error guards
+    (`snappy_validate_raw_into_guards_universal`, `snappy_validate_raw_into_empty_and_errors_universal`),
+    framed `0x00` compressed chunk (24-bit wire max `<= 16,777,211` B compressed + 4 B CRC, `<= 65536` B
+    uncompressed) and `0x01` uncompressed chunk (`<= 65536` B, optional masked CRC-32C `-8`) validation
+    (`snappy_validate_comp_chunk_universal`, `snappy_validate_uncomp_chunk_universal`), framing chunk-type
+    dispatch covering `0xFF` repeated Stream Identifier policy, reserved unskippable `0x02..0x7F` (`-3`),
+    and `0x80..0xFE` skippable/padding policy (`-9`) (`snappy_step_frame_chunk_dispatch_universal`), frame
+    validation guards (`snappy_validate_frame_into_guards_universal`), frame chunk-scan termination,
+    decompression-bomb caps (`total_uncomp > max-uncomp-bytes`, `chunks > max-chunks`), and empty-stream
+    policy (`-10`) (`snappy_scan_frame_chunks_terminal_and_bounds_universal`), canonical uncompressed
+    framing encoder size/preflight (`snappy_encode_frame_size_and_check_universal`), error-unchanged
+    destination safety (`-12`) (`snappy_encode_frame_into_error_untouched_universal`), empty and
+    single-chunk encode-validate round-trips (`snappy_encode_frame_into_empty_roundtrip_universal`,
+    `snappy_encode_frame_into_single_chunk_roundtrip_universal`), and error-message/wrapper propagation
+    (`snappy_err_msg_and_wrappers_universal`). **Concrete witness theorems (5):** standard Castagnoli
+    CRC-32C `"123456789"` vector and masked value (`witness_crc32c_123456789_and_mask`), raw block
+    literal+copy acceptance and rejection (`witness_raw_block_lit_and_copy_accepted_and_rejected`), framed
+    compressed and uncompressed chunk acceptance (`witness_framed_compressed_and_uncompressed_accepted`),
+    framed anti-CVE rejections (`witness_framed_anti_cve_rejections`), and canonical framing encoder
+    round-trip with destination canary preservation
+    (`witness_encode_frame_roundtrip_and_canary_preservation`). **Honest scope:** validates raw Snappy block
+    varint/literal/copy bounds and exact decoded output length, plus Snappy Framing Format v1.1 `sNaPpY`
+    stream identifiers, compressed/uncompressed/padding/skippable chunks, and optional masked Castagnoli
+    CRC-32C (`0x82F63B78`) on uncompressed chunks. [`lib/compress/snappy.aln`](../lib/compress/snappy.aln)
+    is raw-block only and does not parse Snappy frames or verify CRCs; **compressed-chunk (`0x00`) masked
+    CRC-32C is NOT verified anywhere in `lib/`** (callers must bounded-decode compressed chunk payloads with
+    [`lib/compress/snappy.aln`](../lib/compress/snappy.aln) and compare `snappy-mask-crc32c` themselves).
+    Default `flags = 0` performs structural validation without verifying uncompressed-chunk CRCs;
+    pass `FLAG-VERIFY-UNCOMP-CRC` (`2`) for uncompressed-chunk CRC integrity. 100% `#print axioms`-audited,
+    plus `500,000`-iteration decorrelated fuzzing (`0` violations, `35/35` scenario buckets hit) and
+    `100/100` target-pinned real-production semantic mutants KILLED across all `25/25`
+    `SnappyCheckedProof.lean` public theorems on Lean 4.36.0 via
+    [`test-snappy-mutants.aln`](../bench/verify/snappy_checked/test-snappy-mutants.aln); clean-room
+    checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked Mach-O 64-Bit (LE/BE) & Universal Fat Anti-CVE Loader Codec (`bench/verify/macho_checked/`):**
   - **Directory / Files:** [`bench/verify/macho_checked/`](../bench/verify/macho_checked/) (`MachoCheckedExtracted`, `MachoCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 35
   - **Total Theorems:** 118
-  - **Make Target / Notes:** `make verify-macho-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 60 typed production roots from [`lib/macho_checked.aln`](../lib/macho_checked.aln) via [`check-macho-extraction.aln`](../bench/verify/macho_checked/check-macho-extraction.aln), Init-only Lean 4.36.0 proofs (27 public / 110 total in `MachoCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus 8 extracted `*_spec` termination theorems `macho_checked_clear_short_meta_loop_spec`, `macho_checked_validate_sects_loop_spec`, `macho_checked_scan_cmds_loop_spec`, `macho_checked_fat_overlap_inner_spec`, `macho_checked_fat_check_arches_loop_spec`, `macho_checked_fat_validate_slices_loop_spec`, `macho_checked_zero_u8_loop_spec`, and `macho_checked_copy_u8_loop_spec` checked by Lean `termination_by`/`decreasing_by` in `MachoCheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins). **Universal theorems (22 + 8 `*_spec`):** `macho-flags-valid?` exact range `0..15` (bits `0..3`: `1=ALLOW-FAT`, `2=FORBID-WX`, `4=REQUIRE-PIE`, `8=REQUIRE-A64-OR-X64`) (`macho_flags_valid_iff_and_bits`), `macho-has-magic?` Mach-O 64 LE/BE and Universal Fat prefix exactness (`macho_has_magic_iff`), undersized `< 10`-slot `clear-short-meta` clearing & dirty reused 10-slot error overwrite hygiene (`clear_short_meta_clears_all_slots`, `meta_fail_clears_slots_1_to_9`), bad-args/bounds/flags/caps `-1` rejection (`macho_validate_bad_args_rc_neg1`), truncation / bad magic / Fat-without-flag `-2` (`macho_validate_magic_and_truncation_rc_neg2`), Universal Fat (`0xCAFEBABE`) header/arch bounds, alignment `<= 30`, pairwise slice non-overlap `-3`, duplicate `(cputype, cpusubtype)` `-4`, and outer-vs-inner `(cputype, cpusubtype)` consistency `-4` (`macho_fat_header_bounds_rc_neg3`, `macho_fat_overlap_soundness_rc_neg3`), Mach-O 64 header validation (`filetype`, `reserved`, `ncmds`/`sizeofcmds`, `cputype`) `-4` (`macho_header_validation_rc_neg4`), `MH_PIE` policy `-9` (`macho_pie_policy_rc_neg9`), load command framing (`cmdsize >= 8`, 8-byte alignment, OOB, trailing bytes) `-5` (`macho_load_cmd_framing_rc_neg5`), `LC_SEGMENT_64` (`filesize <= vmsize`, 61-bit overflow, caps, protections) and `section_64` VM containment + file bounds exempting `S_ZEROFILL` (`1`), `S_GB_ZEROFILL` (`12`), and `S_THREAD_LOCAL_ZEROFILL` (`18`) `-6` (`macho_segment64_bounds_prot_rc_neg6`, `macho_section64_bounds_rc_neg6`), W^X protection policy `-8` (`macho_wx_policy_rc_neg8`), true single-pass `O(ncmds)` monotonic VM & file `LC_SEGMENT_64` non-overlap across all prior segments (including `filesize == 0` segments like `__PAGEZERO`) `-10` and direct inductive watermark-recurrence & all-prior VM/file non-overlap over extracted `scan_cmds_loop_typed` (`macho_segment_overlap_soundness_rc_neg10`, `macho_scan_cmds_loop_watermark_non_overlap`), 32-bit `LC_SEGMENT` (`1`) rejection `-6` and auxiliary load commands (`LC_SYMTAB`, linkedit data commands `LC_CODE_SIGNATURE`/`LC_FUNCTION_STARTS`/`LC_DATA_IN_CODE`/`LC_DYLIB_CODE_SIGN_DRS` (`43`)/`LC_DYLD_EXPORTS_TRIE`/`LC_DYLD_CHAINED_FIXUPS`, `LC_MAIN` with `entryoff >= 32 + sizeofcmds`, `LC_DYLD_INFO`/`LC_DYLD_INFO_ONLY`) `-7` (`macho_aux_cmds_rc_neg7`), duplicate `LC_SYMTAB`/`LC_MAIN`, conflicting `LC_UNIXTHREAD` + `LC_MAIN` in either order, and malformed `LC_UUID` `-11` (`macho_dup_main_and_uuid_rc_neg11`), minimal canonical Mach-O 64 encoder sizing/preflight and error-unchanged destination safety `-1`/`-12` (`macho_encode_min64_size_and_check`, `macho_encode_min64_into_error_untouched`), and error messages / wrapper equivalence (`macho_err_msg_complete`, `macho_validate_valid_wrapper_equiv`). **Concrete witness theorems (5):** ARM64 and x86-64 encode -> validate round-trips under `flags = 15` (`witness_encode_roundtrip_arm64_flags15`, `witness_encode_roundtrip_x64_flags15`), Universal Fat acceptance and overlapping-slice rejection (`witness_universal_fat_valid_and_overlap_reject`), W^X and `MH_PIE` policy rejections (`witness_wx_and_pie_policy_reject`), and segment-overlap and duplicate-`LC_MAIN` rejections (`witness_seg_overlap_and_dup_main_reject`). **Honest framing scope:** `macho_checked` validates Mach-O 64-bit (little-endian `0xFEEDFACF` and big-endian `0xCFFAEDFE`) headers, Universal Fat 32-bit (`0xCAFEBABE`, gated by `FLAG-ALLOW-FAT`) arch tables with pairwise slice non-overlap and outer-vs-inner `(cputype, cpusubtype)` consistency/uniqueness, load command framing (`LC_SEGMENT_64`/`section_64`, `LC_SYMTAB`, linkedit data commands including `LC_CODE_SIGNATURE`/`LC_DYLIB_CODE_SIGN_DRS`/`LC_DYLD_EXPORTS_TRIE`/`LC_DYLD_CHAINED_FIXUPS`, `LC_MAIN`, `LC_DYLD_INFO`/`LC_DYLD_INFO_ONLY`, `LC_UUID`), `LC_SEGMENT_64` `filesize <= vmsize` + `section_64` VM/file containment + single-pass `O(ncmds)` monotonic VM & file segment non-overlap, W^X (standard `aarch64-apple-darwin` `MH_OBJECT` `.o` files set `maxprot = 7`, passing `flags = 13` and rejecting `-8` under `FLAG-FORBID-WX`) and `MH_PIE` policies, and a minimal canonical Mach-O 64 encoder; [`lib/macho.aln`](../lib/macho.aln) supports `FAT_MAGIC_64` tables and symbol/dylib parsing, while thin 32-bit Mach-O (`MH_MAGIC`), dyld-opcode execution, and cryptographic code-signature verification are out of scope. 100% `#print axioms`-audited, plus the checked-in [`test-macho-mutants.aln`](../bench/verify/macho_checked/test-macho-mutants.aln) gate verifying `100/100` target-pinned real-production semantic mutants KILLED across all `27/27` `MachoCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated property fuzz iterations with `0` violations across `16/16` outcome buckets; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-macho-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 60 typed production roots from
+    [`lib/macho_checked.aln`](../lib/macho_checked.aln) via
+    [`check-macho-extraction.aln`](../bench/verify/macho_checked/check-macho-extraction.aln), Init-only Lean
+    4.36.0 proofs (27 public / 110 total in `MachoCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
+    `0 sorry`, and `0` custom axioms, plus 8 extracted `*_spec` termination theorems
+    `macho_checked_clear_short_meta_loop_spec`, `macho_checked_validate_sects_loop_spec`,
+    `macho_checked_scan_cmds_loop_spec`, `macho_checked_fat_overlap_inner_spec`,
+    `macho_checked_fat_check_arches_loop_spec`, `macho_checked_fat_validate_slices_loop_spec`,
+    `macho_checked_zero_u8_loop_spec`, and `macho_checked_copy_u8_loop_spec` checked by Lean
+    `termination_by`/`decreasing_by` in `MachoCheckedExtracted.lean` which carries `variable [AValModel]`
+    for byte-vector builtins). **Universal theorems (22 + 8 `*_spec`):** `macho-flags-valid?` exact range
+    `0..15` (bits `0..3`: `1=ALLOW-FAT`, `2=FORBID-WX`, `4=REQUIRE-PIE`, `8=REQUIRE-A64-OR-X64`)
+    (`macho_flags_valid_iff_and_bits`), `macho-has-magic?` Mach-O 64 LE/BE and Universal Fat prefix
+    exactness (`macho_has_magic_iff`), undersized `< 10`-slot `clear-short-meta` clearing & dirty reused
+    10-slot error overwrite hygiene (`clear_short_meta_clears_all_slots`, `meta_fail_clears_slots_1_to_9`),
+    bad-args/bounds/flags/caps `-1` rejection (`macho_validate_bad_args_rc_neg1`), truncation / bad magic /
+    Fat-without-flag `-2` (`macho_validate_magic_and_truncation_rc_neg2`), Universal Fat (`0xCAFEBABE`)
+    header/arch bounds, alignment `<= 30`, pairwise slice non-overlap `-3`, duplicate
+    `(cputype, cpusubtype)` `-4`, and outer-vs-inner `(cputype, cpusubtype)` consistency `-4`
+    (`macho_fat_header_bounds_rc_neg3`, `macho_fat_overlap_soundness_rc_neg3`), Mach-O 64 header validation
+    (`filetype`, `reserved`, `ncmds`/`sizeofcmds`, `cputype`) `-4` (`macho_header_validation_rc_neg4`),
+    `MH_PIE` policy `-9` (`macho_pie_policy_rc_neg9`), load command framing (`cmdsize >= 8`, 8-byte
+    alignment, OOB, trailing bytes) `-5` (`macho_load_cmd_framing_rc_neg5`), `LC_SEGMENT_64`
+    (`filesize <= vmsize`, 61-bit overflow, caps, protections) and `section_64` VM containment + file bounds
+    exempting `S_ZEROFILL` (`1`), `S_GB_ZEROFILL` (`12`), and `S_THREAD_LOCAL_ZEROFILL` (`18`) `-6`
+    (`macho_segment64_bounds_prot_rc_neg6`, `macho_section64_bounds_rc_neg6`), W^X protection policy `-8`
+    (`macho_wx_policy_rc_neg8`), true single-pass `O(ncmds)` monotonic VM & file `LC_SEGMENT_64` non-overlap
+    across all prior segments (including `filesize == 0` segments like `__PAGEZERO`) `-10` and direct
+    inductive watermark-recurrence & all-prior VM/file non-overlap over extracted `scan_cmds_loop_typed`
+    (`macho_segment_overlap_soundness_rc_neg10`, `macho_scan_cmds_loop_watermark_non_overlap`), 32-bit
+    `LC_SEGMENT` (`1`) rejection `-6` and auxiliary load commands (`LC_SYMTAB`, linkedit data commands
+    `LC_CODE_SIGNATURE`/`LC_FUNCTION_STARTS`/`LC_DATA_IN_CODE`/`LC_DYLIB_CODE_SIGN_DRS`
+    (`43`)/`LC_DYLD_EXPORTS_TRIE`/`LC_DYLD_CHAINED_FIXUPS`, `LC_MAIN` with `entryoff >= 32 + sizeofcmds`,
+    `LC_DYLD_INFO`/`LC_DYLD_INFO_ONLY`) `-7` (`macho_aux_cmds_rc_neg7`), duplicate `LC_SYMTAB`/`LC_MAIN`,
+    conflicting `LC_UNIXTHREAD` + `LC_MAIN` in either order, and malformed `LC_UUID` `-11`
+    (`macho_dup_main_and_uuid_rc_neg11`), minimal canonical Mach-O 64 encoder sizing/preflight and
+    error-unchanged destination safety `-1`/`-12` (`macho_encode_min64_size_and_check`,
+    `macho_encode_min64_into_error_untouched`), and error messages / wrapper equivalence
+    (`macho_err_msg_complete`, `macho_validate_valid_wrapper_equiv`). **Concrete witness theorems (5):**
+    ARM64 and x86-64 encode -> validate round-trips under `flags = 15`
+    (`witness_encode_roundtrip_arm64_flags15`, `witness_encode_roundtrip_x64_flags15`), Universal Fat
+    acceptance and overlapping-slice rejection (`witness_universal_fat_valid_and_overlap_reject`), W^X and
+    `MH_PIE` policy rejections (`witness_wx_and_pie_policy_reject`), and segment-overlap and
+    duplicate-`LC_MAIN` rejections (`witness_seg_overlap_and_dup_main_reject`). **Honest framing scope:**
+    `macho_checked` validates Mach-O 64-bit (little-endian `0xFEEDFACF` and big-endian `0xCFFAEDFE`)
+    headers, Universal Fat 32-bit (`0xCAFEBABE`, gated by `FLAG-ALLOW-FAT`) arch tables with pairwise slice
+    non-overlap and outer-vs-inner `(cputype, cpusubtype)` consistency/uniqueness, load command framing
+    (`LC_SEGMENT_64`/`section_64`, `LC_SYMTAB`, linkedit data commands including
+    `LC_CODE_SIGNATURE`/`LC_DYLIB_CODE_SIGN_DRS`/`LC_DYLD_EXPORTS_TRIE`/`LC_DYLD_CHAINED_FIXUPS`, `LC_MAIN`,
+    `LC_DYLD_INFO`/`LC_DYLD_INFO_ONLY`, `LC_UUID`), `LC_SEGMENT_64` `filesize <= vmsize` + `section_64`
+    VM/file containment + single-pass `O(ncmds)` monotonic VM & file segment non-overlap, W^X (standard
+    `aarch64-apple-darwin` `MH_OBJECT` `.o` files set `maxprot = 7`, passing `flags = 13` and rejecting `-8`
+    under `FLAG-FORBID-WX`) and `MH_PIE` policies, and a minimal canonical Mach-O 64 encoder;
+    [`lib/macho.aln`](../lib/macho.aln) supports `FAT_MAGIC_64` tables and symbol/dylib parsing, while thin
+    32-bit Mach-O (`MH_MAGIC`), dyld-opcode execution, and cryptographic code-signature verification are out
+    of scope. 100% `#print axioms`-audited, plus the checked-in
+    [`test-macho-mutants.aln`](../bench/verify/macho_checked/test-macho-mutants.aln) gate verifying
+    `100/100` target-pinned real-production semantic mutants KILLED across all `27/27`
+    `MachoCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated property fuzz
+    iterations with `0` violations across `16/16` outcome buckets; clean-room checked-wire pattern inspired
+    by `anthropics/rattle`)
 - **Checked SQLite3 Database Header & Page-1 B-Tree Codec (`bench/verify/sqlite_checked/`):**
   - **Directory / Files:** [`bench/verify/sqlite_checked/`](../bench/verify/sqlite_checked/) (`SqliteCheckedExtracted`, `SqliteCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 33
   - **Total Theorems:** 92
-  - **Make Target / Notes:** `make verify-sqlite-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 45 typed production roots from [`lib/sqlite_checked.aln`](../lib/sqlite_checked.aln) via [`check-sqlite-extraction.aln`](../bench/verify/sqlite_checked/check-sqlite-extraction.aln), Init-only Lean 4.36.0 proofs (`24` public = `23` universal + `1` concrete `sqlite_concrete_witnesses_and_canary` / `83` total in `SqliteCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus `9` public / `9` total extracted recursive-loop `*_spec` theorems in `SqliteCheckedExtracted.lean` whose termination is checked by Lean `termination_by`/`decreasing_by` and which carries `variable [AValModel]` for byte-vector builtins; combined `33` public / `92` total). **Universal theorems (23 + 9 `*_spec`):** `sqlite-flags-valid?` exact bitmask `0..15` (`sqlite_flags_valid_iff_universal`), power-of-2 page sizes `512..32768` and `1 -> 65536` + exact division (`sqlite_valid_page_size_and_div_universal`), write/read format versions `1`/`2` (`sqlite_version_ok_iff_universal`), 16-byte `"SQLite format 3\0"` magic (`sqlite_has_magic_iff_universal`), 2058-slot metadata + scratch bitmap constructor & rc lookup (`sqlite_meta_new_and_rc_universal`), undersized `0..9`-slot `clear-short-meta` clearing to `-1` (`sqlite_clear_short_meta_universal`), `meta-fail` error hygiene (`sqlite_meta_fail_universal`), bad-args `-1` rejection including `< 2058`-slot `meta` (`sqlite_validate_bad_args_universal`), bad magic & page-size/usable-size `-2`/`-3` rejection (`sqlite_validate_bad_magic_and_page_size_universal`), format versions & payload fractions `64/32/32` `-4` rejection (`sqlite_validate_bad_version_and_fractions_universal`), reserved-region zero check (`sqlite_all_zero_loop_iff_universal`), schema-format/encoding/version/reserved `-5` rejection (`sqlite_validate_db_fields_err5_universal`), SQLite spec 1.3.4 in-header `db_size` validity rule (`db_size > 0 && change_counter == version_valid_for`, else derived `pages = avail / page_size` requiring exact multiple) + freelist/trailing-policy `-6`/`-8`/`-11` rejection (`sqlite_validate_db_fields_err6_err8_err10_err11_universal`), Page-1 B-tree header `-7` rejection including interior `rightmost_ptr` in `2..pages` (`sqlite_validate_page1_hdr_err7_universal`), strictly increasing cycle-free gap `>= 4` Page-1 freeblock-chain `fbChainValid` soundness & completeness (`sqlite_mark_freeblocks_chain_sound_universal`), Page-1 cell-pointer bounds `[ccs, usable - 4]` & `O(1)` bitmap lookup (`sqlite_check_cells_loop_iff_universal`), exact equivalence between `fb-bit-set?` on the cleared & marked 65,536-bit scratch bitmap and independent `inFbChain` interval membership (`sqlite_bitmap_freeblock_equiv_universal`), Page-1 cell validation errors & acceptance including empty Page-1 freeblock `-9` rejection (`sqlite_validate_page1_cells_errors_and_ok_universal`), Page-1 acceptance & `MAX_FIXNUM` cap safety (`sqlite_validate_page1_accept_and_fixnum_cap_universal`), canonical 1-page empty SQLite3 encoder sizing & preflight check (`sqlite_encode_empty_size_and_check_universal`), error-unchanged destination & `0xAA` canary preservation (`sqlite_encode_empty_canary_universal`), canonical 1-page empty encoder -> validator round-trip (`sqlite_encode_empty_roundtrip_universal`), and convenience wrapper & non-empty error messages (`sqlite_validate_convenience_and_err_msg_universal`). **Concrete witness theorem (1):** end-to-end witness & canary suite (`sqlite_concrete_witnesses_and_canary`). **Honest scope:** `sqlite_checked` validates the 100-byte SQLite3 database header, power-of-2 page sizes `512..65536`, usable size, write/read format versions, SQLite spec 1.3.4 in-header `db_size` rule, reserved/freelist/page-count bounds, Page-1 B-tree header (interior `rmost` in `2..pages`), Page-1 freeblock chain monotonicity/gap `>= 4`/cycle-freedom (header range validation runs first: an out-of-range `first_fb` `< ccs` or `> usable - 4` returns `-7` regardless of `cell_count`, while an in-range non-zero `first_fb` on an empty Page-1 with `cell_count == 0` returns `-9`), cell-pointer bounds `[ccs, usable - 4]`, and `O(usable + cells)` linear-time cell-start-offset vs freeblock-interval non-overlap using a caller-reusable 65,536-bit scratch bitmap in `meta[10..2058)` (averaging `~0.30-0.67 ms/call` on worst-case 64 KiB Page-1 validation, `> 1,500x` faster than quadratic scan, with `0 B` steady-state GC delta on reuse; does not check duplicate cell pointers, cell body overlap, or fragmented byte sum accuracy); interior/non-root pages `2..N`, overflow page chains, SQLite WAL files, schema SQL parsing, and query execution live in [`lib/store/sqlite.aln`](../lib/store/sqlite.aln) / `lib/db/`. 100% `#print axioms`-audited, plus the checked-in [`test-sqlite-mutants.aln`](../bench/verify/sqlite_checked/test-sqlite-mutants.aln) gate (`100/100` target-pinned real-production semantic mutants KILLED across all `24/24` `SqliteCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations across `27/27` scenario buckets + `8/8` page sizes with `0` violations); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-sqlite-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 45 typed production roots from
+    [`lib/sqlite_checked.aln`](../lib/sqlite_checked.aln) via
+    [`check-sqlite-extraction.aln`](../bench/verify/sqlite_checked/check-sqlite-extraction.aln), Init-only
+    Lean 4.36.0 proofs (`24` public = `23` universal + `1` concrete `sqlite_concrete_witnesses_and_canary` /
+    `83` total in `SqliteCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom
+    axioms, plus `9` public / `9` total extracted recursive-loop `*_spec` theorems in
+    `SqliteCheckedExtracted.lean` whose termination is checked by Lean `termination_by`/`decreasing_by` and
+    which carries `variable [AValModel]` for byte-vector builtins; combined `33` public / `92` total).
+    **Universal theorems (23 + 9 `*_spec`):** `sqlite-flags-valid?` exact bitmask `0..15`
+    (`sqlite_flags_valid_iff_universal`), power-of-2 page sizes `512..32768` and `1 -> 65536` + exact
+    division (`sqlite_valid_page_size_and_div_universal`), write/read format versions `1`/`2`
+    (`sqlite_version_ok_iff_universal`), 16-byte `"SQLite format 3\0"` magic
+    (`sqlite_has_magic_iff_universal`), 2058-slot metadata + scratch bitmap constructor & rc lookup
+    (`sqlite_meta_new_and_rc_universal`), undersized `0..9`-slot `clear-short-meta` clearing to `-1`
+    (`sqlite_clear_short_meta_universal`), `meta-fail` error hygiene (`sqlite_meta_fail_universal`),
+    bad-args `-1` rejection including `< 2058`-slot `meta` (`sqlite_validate_bad_args_universal`), bad magic
+    & page-size/usable-size `-2`/`-3` rejection (`sqlite_validate_bad_magic_and_page_size_universal`),
+    format versions & payload fractions `64/32/32` `-4` rejection
+    (`sqlite_validate_bad_version_and_fractions_universal`), reserved-region zero check
+    (`sqlite_all_zero_loop_iff_universal`), schema-format/encoding/version/reserved `-5` rejection
+    (`sqlite_validate_db_fields_err5_universal`), SQLite spec 1.3.4 in-header `db_size` validity rule
+    (`db_size > 0 && change_counter == version_valid_for`, else derived `pages = avail / page_size`
+    requiring exact multiple) + freelist/trailing-policy `-6`/`-8`/`-11` rejection
+    (`sqlite_validate_db_fields_err6_err8_err10_err11_universal`), Page-1 B-tree header `-7` rejection
+    including interior `rightmost_ptr` in `2..pages` (`sqlite_validate_page1_hdr_err7_universal`), strictly
+    increasing cycle-free gap `>= 4` Page-1 freeblock-chain `fbChainValid` soundness & completeness
+    (`sqlite_mark_freeblocks_chain_sound_universal`), Page-1 cell-pointer bounds `[ccs, usable - 4]` &
+    `O(1)` bitmap lookup (`sqlite_check_cells_loop_iff_universal`), exact equivalence between `fb-bit-set?`
+    on the cleared & marked 65,536-bit scratch bitmap and independent `inFbChain` interval membership
+    (`sqlite_bitmap_freeblock_equiv_universal`), Page-1 cell validation errors & acceptance including empty
+    Page-1 freeblock `-9` rejection (`sqlite_validate_page1_cells_errors_and_ok_universal`), Page-1
+    acceptance & `MAX_FIXNUM` cap safety (`sqlite_validate_page1_accept_and_fixnum_cap_universal`),
+    canonical 1-page empty SQLite3 encoder sizing & preflight check
+    (`sqlite_encode_empty_size_and_check_universal`), error-unchanged destination & `0xAA` canary
+    preservation (`sqlite_encode_empty_canary_universal`), canonical 1-page empty encoder -> validator
+    round-trip (`sqlite_encode_empty_roundtrip_universal`), and convenience wrapper & non-empty error
+    messages (`sqlite_validate_convenience_and_err_msg_universal`). **Concrete witness theorem (1):**
+    end-to-end witness & canary suite (`sqlite_concrete_witnesses_and_canary`). **Honest scope:**
+    `sqlite_checked` validates the 100-byte SQLite3 database header, power-of-2 page sizes `512..65536`,
+    usable size, write/read format versions, SQLite spec 1.3.4 in-header `db_size` rule,
+    reserved/freelist/page-count bounds, Page-1 B-tree header (interior `rmost` in `2..pages`), Page-1
+    freeblock chain monotonicity/gap `>= 4`/cycle-freedom (header range validation runs first: an
+    out-of-range `first_fb` `< ccs` or `> usable - 4` returns `-7` regardless of `cell_count`, while an
+    in-range non-zero `first_fb` on an empty Page-1 with `cell_count == 0` returns `-9`), cell-pointer
+    bounds `[ccs, usable - 4]`, and `O(usable + cells)` linear-time cell-start-offset vs freeblock-interval
+    non-overlap using a caller-reusable 65,536-bit scratch bitmap in `meta[10..2058)` (averaging
+    `~0.30-0.67 ms/call` on worst-case 64 KiB Page-1 validation, `> 1,500x` faster than quadratic scan, with
+    `0 B` steady-state GC delta on reuse; does not check duplicate cell pointers, cell body overlap, or
+    fragmented byte sum accuracy); interior/non-root pages `2..N`, overflow page chains, SQLite WAL files,
+    schema SQL parsing, and query execution live in [`lib/store/sqlite.aln`](../lib/store/sqlite.aln) /
+    `lib/db/`. 100% `#print axioms`-audited, plus the checked-in
+    [`test-sqlite-mutants.aln`](../bench/verify/sqlite_checked/test-sqlite-mutants.aln) gate (`100/100`
+    target-pinned real-production semantic mutants KILLED across all `24/24` `SqliteCheckedProof.lean`
+    public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations across `27/27` scenario
+    buckets + `8/8` page sizes with `0` violations); clean-room checked-wire pattern inspired by
+    `anthropics/rattle`)
 - **Checked RFC 3533 Ogg Anti-CVE Framing Codec & Canonical Single-Page Encoder (`bench/verify/ogg_checked/`):**
   - **Directory / Files:** [`bench/verify/ogg_checked/`](../bench/verify/ogg_checked/) (`OggCheckedExtracted`, `OggCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 39
   - **Total Theorems:** 95
-  - **Make Target / Notes:** `make verify-ogg-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 47 typed production roots from [`lib/ogg_checked.aln`](../lib/ogg_checked.aln) via [`check-ogg-extraction.aln`](../bench/verify/ogg_checked/check-ogg-extraction.aln), Init-only Lean 4.36.0 proofs (`24` public / `80` total in `OggCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus `15` public / `15` total in `OggCheckedExtracted.lean`: `6` extracted `*_spec` termination theorems `ogg_checked_clear_short_meta_loop_spec`, `ogg_checked_crc32_range_loop_spec`, `ogg_checked_scan_lacing_loop_spec`, `ogg_checked_validate_pages_loop_spec`, `ogg_checked_write_lace255_loop_spec`, `ogg_checked_copy_payload_loop_spec` checked by Lean `termination_by`/`decreasing_by` + `9` `*_aval_bridge` typed-to-`AVal` bridge theorems; `OggCheckedExtracted.lean` carries `variable [AValModel]` for byte-vector builtins). **Universal theorems (19 + 6 `*_spec` + 9 `*_aval_bridge`):** `ogg-flags-valid?` exact range `0..15` (bits `0..3`: `1=OGG-FLAG-ALLOW-TRAILING`, `2=OGG-FLAG-REQUIRE-EOS`, `4=OGG-FLAG-SINGLE-STREAM`, `8=OGG-FLAG-FORBID-CONTINUED`) (`ogg_flags_and_constants_universal`), `ogg-has-magic?` 4-byte `"OggS"` prefix + minimum 27-byte span exactness (`ogg_has_magic_iff_universal`), Ogg MSB-first unreflected CRC-32 (`0x04C11DB7`) step and zeroed checksum bytes `22..25` invariance (`ogg_crc32_step_and_zeroed_checksum_universal`), metadata constructor/reader, undersized `0..9`-slot `clear-short-meta` clearing, and dirty reused 10-slot overwrite hygiene (`ogg_meta_new_rc_and_clear_short_universal`, `ogg_meta_fail_and_write_slots_universal`), bad-args/bounds/flags/caps `-1` rejection (`ogg_validate_bad_args_rc_minus1_universal`), `"OggS"` magic `-2`, version `!= 0` `-3`, and header-type reserved bits `-4` (`ogg_validate_one_page_magic_version_htype_universal`), page truncation `-5`, page-count/body-byte caps `-6`, and CRC-32 mismatch `-7` (`ogg_validate_one_page_trunc_and_caps_universal`, `ogg_validate_one_page_crc_mismatch_universal`), signed 64-bit granule-position sentinel `-1` (`0xFFFFFFFFFFFFFFFF`) and monotonic ordering (`ogg_granule_signed64_sentinel_and_order_universal`), BOS/continued/single-stream serial `-8`, page-sequence-number, zero-segment `CONTINUED`, EOS-with-`255`-lacing, and lacing-continuation `-9`, and RFC 3533 section 6 nonempty packet-less `-1` granule / granule-position monotonicity `-10` rules (`ogg_check_page_rules_bos_cont_serial_minus8_universal`, `ogg_check_page_rules_seqno_lacing_minus9_universal`, `ogg_check_page_rules_granule_minus10_and_ok_universal`), trailing-byte `-11`, `REQUIRE-EOS` unfinished open packet `-9` (checked before missing EOS `-8`) stream termination (`ogg_loop_stop_and_finish_stream_universal`), lacing segment-table scan bounds and canonical lacing (`ogg_scan_lacing_bounds_and_canonical_universal`), and canonical single-page encoder sizing/preflight (rejecting `BOS | CONTINUED` and `65025` with `EOS` or non-`-1` granule with `-12`), error-unchanged destination/canary safety `-1`/`-12`, universal encode -> `ogg-validate-into` round-trip with byte-for-byte payload identity at arbitrary `src_off`/`wp`, and wrapper/error-message completeness (`ogg_encode_page_size_and_check_universal`, `ogg_encode_page_into_error_untouched_and_canary_universal`, `ogg_encode_page_into_roundtrip_universal`, `ogg_encode_page_wrapper_and_err_msg_universal`). **Concrete witness theorems (5):** Ogg CRC-32 `"123456789"` vector (`witness_crc32_ogg_123456789`), single-page encode -> validate round-trip & canary safety + `65025`-byte non-EOS `htype = 2, granule = -1` round-trip (`witness_encode_page_roundtrip_and_canary`), errors `-1..-7` (`witness_errors_minus1_to_minus7`), errors `-8..-12` (`witness_errors_minus8_to_minus12`), and end-to-end two-page `255`-lacing continuation, zero-segment `open_pkt` preservation, & granule progression (`witness_two_page_lacing_continuation_and_granule`). **Honest framing scope:** `ogg_checked` validates RFC 3533 Ogg page framing, `"OggS"` magic, version 0, header type flags, lacing segment tables, Ogg MSB-first unreflected CRC-32 `0x04C11DB7`, EOS-with-`255` / zero-segment / lacing-continuation transitions, and RFC 3533 section 6 nonempty packet-less `-1` granule rules. Without `OGG-FLAG-SINGLE-STREAM` (`4`), validation enforces RFC 3533 per-page framing, Ogg CRC-32, and aggregate `bos_count`/`eos_count`; per-serial lifecycle, sequence continuity, cross-page `open_pkt` continuation consistency, and granule monotonicity apply strictly under `OGG-FLAG-SINGLE-STREAM`. Single-logical-stream mapping-family-0 Ogg Opus mux/demux lives in [`lib/audio_rt/opus_ogg.aln`](../lib/audio_rt/opus_ogg.aln), and raw FLAC framing lives in [`lib/flac_checked.aln`](../lib/flac_checked.aln). 100% `#print axioms`-audited, plus the checked-in [`test-ogg-mutants.aln`](../bench/verify/ogg_checked/test-ogg-mutants.aln) gate verifying `100/100` target-pinned real-production semantic mutants KILLED across all `24/24` `OggCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-ogg-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 47 typed production
+    roots from [`lib/ogg_checked.aln`](../lib/ogg_checked.aln) via
+    [`check-ogg-extraction.aln`](../bench/verify/ogg_checked/check-ogg-extraction.aln), Init-only Lean
+    4.36.0 proofs (`24` public / `80` total in `OggCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
+    `0 sorry`, and `0` custom axioms, plus `15` public / `15` total in `OggCheckedExtracted.lean`: `6`
+    extracted `*_spec` termination theorems `ogg_checked_clear_short_meta_loop_spec`,
+    `ogg_checked_crc32_range_loop_spec`, `ogg_checked_scan_lacing_loop_spec`,
+    `ogg_checked_validate_pages_loop_spec`, `ogg_checked_write_lace255_loop_spec`,
+    `ogg_checked_copy_payload_loop_spec` checked by Lean `termination_by`/`decreasing_by` + `9`
+    `*_aval_bridge` typed-to-`AVal` bridge theorems; `OggCheckedExtracted.lean` carries
+    `variable [AValModel]` for byte-vector builtins). **Universal theorems (19 + 6 `*_spec` + 9
+    `*_aval_bridge`):** `ogg-flags-valid?` exact range `0..15` (bits `0..3`: `1=OGG-FLAG-ALLOW-TRAILING`,
+    `2=OGG-FLAG-REQUIRE-EOS`, `4=OGG-FLAG-SINGLE-STREAM`, `8=OGG-FLAG-FORBID-CONTINUED`)
+    (`ogg_flags_and_constants_universal`), `ogg-has-magic?` 4-byte `"OggS"` prefix + minimum 27-byte span
+    exactness (`ogg_has_magic_iff_universal`), Ogg MSB-first unreflected CRC-32 (`0x04C11DB7`) step and
+    zeroed checksum bytes `22..25` invariance (`ogg_crc32_step_and_zeroed_checksum_universal`), metadata
+    constructor/reader, undersized `0..9`-slot `clear-short-meta` clearing, and dirty reused 10-slot
+    overwrite hygiene (`ogg_meta_new_rc_and_clear_short_universal`,
+    `ogg_meta_fail_and_write_slots_universal`), bad-args/bounds/flags/caps `-1` rejection
+    (`ogg_validate_bad_args_rc_minus1_universal`), `"OggS"` magic `-2`, version `!= 0` `-3`, and header-type
+    reserved bits `-4` (`ogg_validate_one_page_magic_version_htype_universal`), page truncation `-5`,
+    page-count/body-byte caps `-6`, and CRC-32 mismatch `-7`
+    (`ogg_validate_one_page_trunc_and_caps_universal`, `ogg_validate_one_page_crc_mismatch_universal`),
+    signed 64-bit granule-position sentinel `-1` (`0xFFFFFFFFFFFFFFFF`) and monotonic ordering
+    (`ogg_granule_signed64_sentinel_and_order_universal`), BOS/continued/single-stream serial `-8`,
+    page-sequence-number, zero-segment `CONTINUED`, EOS-with-`255`-lacing, and lacing-continuation `-9`, and
+    RFC 3533 section 6 nonempty packet-less `-1` granule / granule-position monotonicity `-10` rules
+    (`ogg_check_page_rules_bos_cont_serial_minus8_universal`,
+    `ogg_check_page_rules_seqno_lacing_minus9_universal`,
+    `ogg_check_page_rules_granule_minus10_and_ok_universal`), trailing-byte `-11`, `REQUIRE-EOS` unfinished
+    open packet `-9` (checked before missing EOS `-8`) stream termination
+    (`ogg_loop_stop_and_finish_stream_universal`), lacing segment-table scan bounds and canonical lacing
+    (`ogg_scan_lacing_bounds_and_canonical_universal`), and canonical single-page encoder sizing/preflight
+    (rejecting `BOS | CONTINUED` and `65025` with `EOS` or non-`-1` granule with `-12`), error-unchanged
+    destination/canary safety `-1`/`-12`, universal encode -> `ogg-validate-into` round-trip with
+    byte-for-byte payload identity at arbitrary `src_off`/`wp`, and wrapper/error-message completeness
+    (`ogg_encode_page_size_and_check_universal`,
+    `ogg_encode_page_into_error_untouched_and_canary_universal`, `ogg_encode_page_into_roundtrip_universal`,
+    `ogg_encode_page_wrapper_and_err_msg_universal`). **Concrete witness theorems (5):** Ogg CRC-32
+    `"123456789"` vector (`witness_crc32_ogg_123456789`), single-page encode -> validate round-trip & canary
+    safety + `65025`-byte non-EOS `htype = 2, granule = -1` round-trip
+    (`witness_encode_page_roundtrip_and_canary`), errors `-1..-7` (`witness_errors_minus1_to_minus7`),
+    errors `-8..-12` (`witness_errors_minus8_to_minus12`), and end-to-end two-page `255`-lacing
+    continuation, zero-segment `open_pkt` preservation, & granule progression
+    (`witness_two_page_lacing_continuation_and_granule`). **Honest framing scope:** `ogg_checked` validates
+    RFC 3533 Ogg page framing, `"OggS"` magic, version 0, header type flags, lacing segment tables, Ogg
+    MSB-first unreflected CRC-32 `0x04C11DB7`, EOS-with-`255` / zero-segment / lacing-continuation
+    transitions, and RFC 3533 section 6 nonempty packet-less `-1` granule rules. Without
+    `OGG-FLAG-SINGLE-STREAM` (`4`), validation enforces RFC 3533 per-page framing, Ogg CRC-32, and aggregate
+    `bos_count`/`eos_count`; per-serial lifecycle, sequence continuity, cross-page `open_pkt` continuation
+    consistency, and granule monotonicity apply strictly under `OGG-FLAG-SINGLE-STREAM`.
+    Single-logical-stream mapping-family-0 Ogg Opus mux/demux lives in
+    [`lib/audio_rt/opus_ogg.aln`](../lib/audio_rt/opus_ogg.aln), and raw FLAC framing lives in
+    [`lib/flac_checked.aln`](../lib/flac_checked.aln). 100% `#print axioms`-audited, plus the checked-in
+    [`test-ogg-mutants.aln`](../bench/verify/ogg_checked/test-ogg-mutants.aln) gate verifying `100/100`
+    target-pinned real-production semantic mutants KILLED across all `24/24` `OggCheckedProof.lean` public
+    theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations; clean-room
+    checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked ISO/IEC 14496-12 ISO BMFF / MP4 / MOV / fMP4 Anti-CVE Box-Tree Validator & Minimal Framing Fixture Encoder (`bench/verify/mp4_checked/`):**
   - **Directory / Files:** [`bench/verify/mp4_checked/`](../bench/verify/mp4_checked/) (`Mp4CheckedExtracted`, `Mp4CheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 49
   - **Total Theorems:** 85
-  - **Make Target / Notes:** `make verify-mp4-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 75 typed production roots from [`lib/mp4_checked.aln`](../lib/mp4_checked.aln) via [`check-mp4-extraction.aln`](../bench/verify/mp4_checked/check-mp4-extraction.aln), Init-only Lean 4.36.0 proofs (24 public / 60 total in `Mp4CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus 25 public / 25 total in `Mp4CheckedExtracted.lean`: 15 extracted `*_spec` termination theorems checked by Lean `termination_by`/`decreasing_by` and 10 `*_aval_bridge` theorems; `Mp4CheckedExtracted.lean` carries `variable [AValModel]` for byte-vector builtins). **Universal theorems (19 + 15 `*_spec` + 10 `*_aval_bridge`):** `mp4-flags-valid?` exact bitmask `0..63` (bits `0..5`: `1=REQUIRE-FTYP-FIRST`, `2=REQUIRE-MOOV`, `4=FORBID-UUID`, `8=FORBID-SIZE-ZERO`, `16=REQUIRE-FASTSTART`, `32=REQUIRE-ISOM-BRAND`), span/word/fixnum cap exactness (`mp4_flags_span_word_ranges_and_fixnum_caps_universal`), printable ASCII & 4CC validation (`mp4_printable_ascii_and_fourcc_universal`), dirty reused 10-slot metadata overwrite & `0..9`-slot `clear-short-meta` hygiene (`mp4_meta_hygiene_and_reuse_universal`, `mp4_clear_short_meta_universal`), complete error messages (`mp4_err_msg_complete_universal`), bad-args `-1` rejection, `avail = len` (not `off + len`) propagation, and `mp4-valid?` returning valid iff `rc >= 0` (nonnegative absolute end offset; empty unflagged input returns `0`) (`mp4_validate_arg_guards_and_valid_iff_universal`), 32-bit box header, 64-bit `largesize`, `size == 0` top-level/nested policy, and `uuid` 16-byte extended-type framing (`mp4_parse_box_hdr_framing_32bit_universal`, `mp4_parse_box_hdr_largesize_and_flags_universal`, `mp4_parse_box_hdr_size_zero_and_uuid_universal`), `ftyp`, compatible brands & `REQUIRE-ISOM-BRAND` (`mp4_validate_ftyp_and_brands_universal`), `mvhd`/`tkhd`/`mdhd`/`hdlr` framing (`mp4_validate_mvhd_and_tkhd_universal`), `stbl` (`stsz`/`stz2`/`stsc` strictly ascending `first_chunk >= 1`, `spc >= 1`, `sdi >= 1`/`stts`/`ctts`) & `stco`/`co64` chunk-offset bounds tied to `avail` (`mp4_check_table_v0_and_stbl_stsz_stsc_stts_universal`, `mp4_stco_co64_chunk_offset_bounds_universal`), box-count/depth caps, required `mvhd` in `moov` and `tkhd`+`mdia` in `trak`, duplicate `stbl`/`mdia`/`trak`/`moov` child rejection (`-9`), `seen_mvhd`/`seen_tkhd`/`seen_mdia` loop-iteration propagation, and `REQUIRE-FASTSTART` / EOF policy guards (`mp4_bump_meta_caps_and_slots_universal`, `mp4_container_step_and_scan_guards_universal`, `mp4_handle_top_box_and_scan_top_loop_universal`), and minimal framing fixture encoder sizing/preflight, range-zero/copy exact payload identity, `next_track_ID == 1`, and error-unchanged destination/canary safety (`mp4_encode_min_size_check_and_guards_universal`, `mp4_zero_range_and_copy_u8_preservation_universal`, `mp4_encode_min_into_canary_preservation_universal`). **Concrete witness theorems (5):** minimal framing fixture encode -> `mp4-validate-into` round-trip, payload identity, `next_track_ID == 1` & canary hygiene (`witness_mp4_encode_min_roundtrip_and_canary`), deep `stbl` tree, `-10` `stco` (at non-zero `off = 16` proving `avail` vs `off + avail`) & `co64` chunk OOB rejection, and duplicate `stco`+`co64` `-9` rejection (`witness_mp4_deep_stbl_tree_and_chunk_oob`), v1 `mvhd`/`tkhd`, `stz2`, `moof`/`largesize`/`size == 0`/`uuid` framing (`witness_mp4_v1_moof_largesize_size_zero_uuid`), error codes `-1..-6` including `REQUIRE-FASTSTART` & `REQUIRE-ISOM-BRAND` (`witness_mp4_all_error_codes_1_to_6`), and error codes `-7..-12` (with `-10` witnessed in `witness_mp4_deep_stbl_tree_and_chunk_oob`) plus duplicate `mvhd` `-9` (`witness_mp4_all_error_codes_7_to_12`). **Honest framing scope:** `mp4_checked` validates ISO/IEC 14496-12 ISO BMFF / MP4 / MOV / fMP4 box-tree framing, flags `0..63` (where `MP4-FLAG-REQUIRE-ISOM-BRAND` (`32`) accepts the 10 brands `isom`, `iso2`, `iso5`, `iso6`, `mp41`, `mp42`, `avc1`, `M4V `, `M4A `, `qt  `), 32-bit/64-bit `largesize` & `size == 0`, printable 4CCs, `ftyp`/`moov`/`mvhd`/`trak`/`tkhd`/`edts`/`mdia`/`mdhd`/`hdlr`/`minf`/`dinf`/`stbl` (`stco`/`co64`/`stsz`/`stz2`/`stsc`/`stts`/`ctts`)/`mvex`/`moof`/`traf`/`mdat`/`uuid`, and box count & depth caps. FullBox `version` validation applies to the decoded leaf boxes (`mvhd`, `tkhd`, `mdhd`, `hdlr`, `stco`, `co64`, `stsz`, `stz2`, `stsc`, `stts`, `ctts`), while unparsed boxes such as `tfhd`/`trun` receive box-header framing validation only; FullBox `flags` bits (3 bytes) are tolerated/ignored by this container framing validator. `mp4-encode-min-into` emits a minimal trackless framing fixture (`ftyp` + `moov{mvhd}` + `mdat`) for framing/fuzz/round-trip testing, not a playable audio/video MP4 muxer; elementary codec bitstreams (H.264/HEVC/AV1/AAC/Opus), `meta`/`iloc` HEIF/AVIF item tables, and CENC DRM decryption live outside this container framing codec. 100% `#print axioms`-audited, plus the checked-in [`test-mp4-mutants.aln`](../bench/verify/mp4_checked/test-mp4-mutants.aln) gate verifying `100/100` target-pinned real-production semantic mutants KILLED across all `24/24` `Mp4CheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated property fuzz iterations with `0` violations across `31/31` scenario buckets; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-mp4-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 75 typed production
+    roots from [`lib/mp4_checked.aln`](../lib/mp4_checked.aln) via
+    [`check-mp4-extraction.aln`](../bench/verify/mp4_checked/check-mp4-extraction.aln), Init-only Lean
+    4.36.0 proofs (24 public / 60 total in `Mp4CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
+    `0 sorry`, and `0` custom axioms, plus 25 public / 25 total in `Mp4CheckedExtracted.lean`: 15 extracted
+    `*_spec` termination theorems checked by Lean `termination_by`/`decreasing_by` and 10 `*_aval_bridge`
+    theorems; `Mp4CheckedExtracted.lean` carries `variable [AValModel]` for byte-vector builtins).
+    **Universal theorems (19 + 15 `*_spec` + 10 `*_aval_bridge`):** `mp4-flags-valid?` exact bitmask `0..63`
+    (bits `0..5`: `1=REQUIRE-FTYP-FIRST`, `2=REQUIRE-MOOV`, `4=FORBID-UUID`, `8=FORBID-SIZE-ZERO`,
+    `16=REQUIRE-FASTSTART`, `32=REQUIRE-ISOM-BRAND`), span/word/fixnum cap exactness
+    (`mp4_flags_span_word_ranges_and_fixnum_caps_universal`), printable ASCII & 4CC validation
+    (`mp4_printable_ascii_and_fourcc_universal`), dirty reused 10-slot metadata overwrite & `0..9`-slot
+    `clear-short-meta` hygiene (`mp4_meta_hygiene_and_reuse_universal`, `mp4_clear_short_meta_universal`),
+    complete error messages (`mp4_err_msg_complete_universal`), bad-args `-1` rejection, `avail = len` (not
+    `off + len`) propagation, and `mp4-valid?` returning valid iff `rc >= 0` (nonnegative absolute end
+    offset; empty unflagged input returns `0`) (`mp4_validate_arg_guards_and_valid_iff_universal`), 32-bit
+    box header, 64-bit `largesize`, `size == 0` top-level/nested policy, and `uuid` 16-byte extended-type
+    framing (`mp4_parse_box_hdr_framing_32bit_universal`, `mp4_parse_box_hdr_largesize_and_flags_universal`,
+    `mp4_parse_box_hdr_size_zero_and_uuid_universal`), `ftyp`, compatible brands & `REQUIRE-ISOM-BRAND`
+    (`mp4_validate_ftyp_and_brands_universal`), `mvhd`/`tkhd`/`mdhd`/`hdlr` framing
+    (`mp4_validate_mvhd_and_tkhd_universal`), `stbl` (`stsz`/`stz2`/`stsc` strictly ascending
+    `first_chunk >= 1`, `spc >= 1`, `sdi >= 1`/`stts`/`ctts`) & `stco`/`co64` chunk-offset bounds tied to
+    `avail` (`mp4_check_table_v0_and_stbl_stsz_stsc_stts_universal`,
+    `mp4_stco_co64_chunk_offset_bounds_universal`), box-count/depth caps, required `mvhd` in `moov` and
+    `tkhd`+`mdia` in `trak`, duplicate `stbl`/`mdia`/`trak`/`moov` child rejection (`-9`),
+    `seen_mvhd`/`seen_tkhd`/`seen_mdia` loop-iteration propagation, and `REQUIRE-FASTSTART` / EOF policy
+    guards (`mp4_bump_meta_caps_and_slots_universal`, `mp4_container_step_and_scan_guards_universal`,
+    `mp4_handle_top_box_and_scan_top_loop_universal`), and minimal framing fixture encoder sizing/preflight,
+    range-zero/copy exact payload identity, `next_track_ID == 1`, and error-unchanged destination/canary
+    safety (`mp4_encode_min_size_check_and_guards_universal`,
+    `mp4_zero_range_and_copy_u8_preservation_universal`,
+    `mp4_encode_min_into_canary_preservation_universal`). **Concrete witness theorems (5):** minimal framing
+    fixture encode -> `mp4-validate-into` round-trip, payload identity, `next_track_ID == 1` & canary
+    hygiene (`witness_mp4_encode_min_roundtrip_and_canary`), deep `stbl` tree, `-10` `stco` (at non-zero
+    `off = 16` proving `avail` vs `off + avail`) & `co64` chunk OOB rejection, and duplicate `stco`+`co64`
+    `-9` rejection (`witness_mp4_deep_stbl_tree_and_chunk_oob`), v1 `mvhd`/`tkhd`, `stz2`,
+    `moof`/`largesize`/`size == 0`/`uuid` framing (`witness_mp4_v1_moof_largesize_size_zero_uuid`), error
+    codes `-1..-6` including `REQUIRE-FASTSTART` & `REQUIRE-ISOM-BRAND`
+    (`witness_mp4_all_error_codes_1_to_6`), and error codes `-7..-12` (with `-10` witnessed in
+    `witness_mp4_deep_stbl_tree_and_chunk_oob`) plus duplicate `mvhd` `-9`
+    (`witness_mp4_all_error_codes_7_to_12`). **Honest framing scope:** `mp4_checked` validates ISO/IEC
+    14496-12 ISO BMFF / MP4 / MOV / fMP4 box-tree framing, flags `0..63` (where
+    `MP4-FLAG-REQUIRE-ISOM-BRAND` (`32`) accepts the 10 brands `isom`, `iso2`, `iso5`, `iso6`, `mp41`,
+    `mp42`, `avc1`, `M4V `, `M4A `, `qt  `), 32-bit/64-bit `largesize` & `size == 0`, printable 4CCs,
+    `ftyp`/`moov`/`mvhd`/`trak`/`tkhd`/`edts`/`mdia`/`mdhd`/`hdlr`/`minf`/`dinf`/`stbl`
+    (`stco`/`co64`/`stsz`/`stz2`/`stsc`/`stts`/`ctts`)/`mvex`/`moof`/`traf`/`mdat`/`uuid`, and box count &
+    depth caps. FullBox `version` validation applies to the decoded leaf boxes (`mvhd`, `tkhd`, `mdhd`,
+    `hdlr`, `stco`, `co64`, `stsz`, `stz2`, `stsc`, `stts`, `ctts`), while unparsed boxes such as
+    `tfhd`/`trun` receive box-header framing validation only; FullBox `flags` bits (3 bytes) are
+    tolerated/ignored by this container framing validator. `mp4-encode-min-into` emits a minimal trackless
+    framing fixture (`ftyp` + `moov{mvhd}` + `mdat`) for framing/fuzz/round-trip testing, not a playable
+    audio/video MP4 muxer; elementary codec bitstreams (H.264/HEVC/AV1/AAC/Opus), `meta`/`iloc` HEIF/AVIF
+    item tables, and CENC DRM decryption live outside this container framing codec. 100%
+    `#print axioms`-audited, plus the checked-in
+    [`test-mp4-mutants.aln`](../bench/verify/mp4_checked/test-mp4-mutants.aln) gate verifying `100/100`
+    target-pinned real-production semantic mutants KILLED across all `24/24` `Mp4CheckedProof.lean` public
+    theorems on Lean 4.36.0 + `500,000` decorrelated property fuzz iterations with `0` violations across
+    `31/31` scenario buckets; clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked Classic libpcap 2.4 & PCAPNG 1.0 Anti-CVE Capture Framing Validator & Canonical Classic Encoder (`bench/verify/pcap_checked/`):**
   - **Directory / Files:** [`bench/verify/pcap_checked/`](../bench/verify/pcap_checked/) (`PcapCheckedExtracted`, `PcapCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 38
   - **Total Theorems:** 103
-  - **Make Target / Notes:** `make verify-pcap-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 54 typed production roots from [`lib/pcap_checked.aln`](../lib/pcap_checked.aln) via [`check-pcap-extraction.aln`](../bench/verify/pcap_checked/check-pcap-extraction.aln), Init-only Lean 4.36.0 proofs (26 public / 91 total in `PcapCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus 12 public / 12 total in `PcapCheckedExtracted.lean`: 5 extracted `*_spec` termination theorems `pcap_checked_clear_short_meta_loop_spec`, `pcap_checked_scan_classic_loop_spec`, `pcap_checked_check_options_loop_spec`, `pcap_checked_scan_pcapng_loop_spec`, and `pcap_checked_copy_span_loop_spec` checked by Lean `termination_by`/`decreasing_by`, and 7 `*_aval_bridge` theorems). **Universal theorems (24 + 12 extracted):** `pcap-flags-valid?` exact bitmask `0..15` (bits `0..3`: `1=ALLOW-PCAPNG`, `2=REQUIRE-ETHERNET` enforcing strict `linktype == 1` with zero upper FCS/metadata bits while `flags = 0` accepts any `linktype` including Ethernet+FCS, `4=REQUIRE-MONOTONIC-TS`, `8=FORBID-TRUNCATED`) and `pad4` (`pcap_flags_and_constants_universal`), complete error-message spec for `-1..-12` (`pcap_err_msg_complete_universal`), undersized-meta (`0..9` slots cleared to `-1`) and bad-args/bounds/flags/caps `-1` rejection (`pcap_validate_short_meta_cleared_universal`, `pcap_validate_bad_args_and_caps_universal`), short/bad-magic `-2` rejection (`pcap_validate_short_or_bad_magic_universal`), classic libpcap 2.4 LE/BE us/ns header version `-3`, snaplen (`0` or `> max-snaplen`) and strict Ethernet `linktype != 1` `-4` guards (`pcap_classic_header_version_and_snaplen_guards_universal`), classic packet bounds `-5`, packet-cap/snaplen/orig_len/truncation `-6`, subsecond timestamp `-7`, timestamp monotonicity `-8`, and accept-slot hygiene (`pcap_step_classic_pkt_bounds_and_caps_universal`, `pcap_step_classic_pkt_timestamp_guards_universal`, `pcap_step_classic_pkt_accept_slots_universal`, `pcap_scan_classic_loop_and_valid_iff_universal`), PCAPNG 1.0 4B-aligned TLV option loop & zero alignment padding `-10` (`pcapng_check_options_tlv_universal`), block framing and matching trailing `block_total_len` `-5` (`pcapng_check_block_framing_universal`), SHB `section_length` `-7` and entry guards `-2`/`-3`/`-5`/`-7` (`pcapng_parse_shb_sec_len_universal`, `pcapng_shb_entry_guards_universal`), trailing-bytes `-11`, nested-SHB `-10`, and obsolete Packet Block (`0x00000002`) `-10` rejection (`pcapng_trailing_bytes_and_nested_shb_universal`), IDB `-4`/`-9`/`-10` with `snaplen == 0` spec-unlimited bounded by `max-snaplen` (`pcapng_check_idb_guards_universal`), EPB `-5`/`-6`/`-9`/`-10` with `O(1)` per-interface `idb_snap` lookup (`meta[10 + iid]`) and zero packet padding `-5` (`pcapng_check_epb_guards_universal`), SPB `-5`/`-6`/`-9` using IDB 0's exact snaplen (`meta[10]`) and zero packet padding `-5` (`pcapng_check_spb_guards_universal`), ISB (`0x00000005`) `< 24B` `-5`, invalid `interface_id` `-10`, TLV options `-10`, and exact `zero-pad4-ok?` (`pcapng_check_isb_and_zero_pad4_universal`), block-dispatch explicitly proving EPB `meta[10 + iid]` and SPB `meta[10]` snaplen routing plus IDB table-cap `-10` and ISB/auxiliary dispatch (`pcapng_step_block_dispatch_and_aux_universal`), metadata length preservation (`pcap_validate_into_meta_len_preserved_universal`), and canonical classic libpcap 2.4 LE single-packet encoder sizing/preflight, error-unchanged destination/canary safety `-1`/`-12`, and universal encode -> `pcap-validate-into` round-trip (`pcap_encode_classic_size_and_check_universal`, `pcap_encode_classic_into_fail_and_canary_universal`, `pcap_encode_classic_roundtrip_universal`). **Concrete witness theorems (2):** big-endian nanosecond classic libpcap with monotonic timestamps (`pcap_classic_witness_be_ns_and_monotonic_end_to_end`) and 2-IDB little-endian PCAPNG 1.0 SHB+IDB0(`snap=4`)+IDB1(`snap=64`)+EPB(`iid=1, cap=8`)+SPB(`orig=4`)+24B-ISB(`iid=1`) end-to-end witness (`pcapng_witness_le_shb_idb_epb_spb_isb_end_to_end`). **Canonical return-code map (`-1..-12`):** Validator returns `>= 0` (exact `end_off`) on success or `-1..-11` on error (`-1`: bad arguments, bounds, flags `0..15`, caps, or undersized `meta < 10`; `-2`: unknown magic, PCAPNG without `ALLOW-PCAPNG`, bad BOM, or truncated header; `-3`: unsupported version, classic `!= 2.4` or PCAPNG `!= 1.0`; `-4`: invalid classic snaplen `0`/`> max-snaplen` or non-Ethernet `linktype != 1` under `REQUIRE-ETHERNET`; `-5`: truncated packet/block/ISB, bad `block_total_len` `< 12`/`% 4 != 0`/OOB/trailing mismatch, or nonzero EPB/SPB 4B padding; `-6`: packet count `> max-packets`, classic `incl_len > snaplen` or `incl_len > orig_len`, or `incl_len < orig_len` under `FORBID-TRUNCATED` in classic/EPB/SPB; `-7`: invalid classic sub-second timestamp or invalid PCAPNG SHB `section_length`; `-8`: classic timestamp regression under `REQUIRE-MONOTONIC-TS`; `-9`: malformed PCAPNG IDB/EPB/SPB including `blen < 20`/`< 32`, `reserved != 0`, `idb_snaplen > max-snaplen`, `interface_id >= idb_count`, EPB `cap_len > orig_len`, `cap_len > per-interface idb_snaplen`/`max-snaplen`, or `pad4` overflow; `-10`: nested SHB, obsolete Packet Block `0x00000002`, IDB table overflow, invalid ISB `interface_id`, or malformed/truncated/unaligned/nonzero-padded TLV options; `-11`: trailing bytes past bounded PCAPNG `section_length`); encoder preflight returns `>= 40` encoded size on success, `-1` on invalid arguments/caps, or `-12` on invalid payload size (`< 0` or `> snaplen`) or undersized destination buffer (`dst` untouched). **Honest framing scope:** `pcap_checked` validates classic libpcap 2.4 microsecond/nanosecond LE/BE headers, packet headers, timestamp subsecond & monotonicity rules, snaplen/truncation bounds, plus single-section PCAPNG 1.0 LE/BE SHB/IDB/EPB/SPB/ISB block framing, matching trailing lengths, `O(1)` per-interface snaplen table in `meta[10..]` (`pcap-meta-new` allocates 10 metadata + 64 IDB slots; `pcap-meta-new-with-idbs` sizes custom tables up to 65,536 IDBs with 0 B steady-state GC), IDB `snaplen == 0` unlimited-bounded-by-`max-snaplen`, obsolete PB `0x02` rejection (`-10`), full ISB `0x05` framing/interface-ID/options validation, 4B-aligned zero-padded TLV options and packet payloads, and strict `linktype == 1` under `PCAP-FLAG-REQUIRE-ETHERNET`; deep L2/L3/L4 packet-payload dissection, multi-section PCAPNG streaming, and capture filtering live outside this framing codec. 100% `#print axioms`-audited, plus the checked-in [`test-pcap-mutants.aln`](../bench/verify/pcap_checked/test-pcap-mutants.aln) gate verifying `100/100` target-pinned real-production semantic mutants KILLED across all `26/26` `PcapCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated property fuzz iterations with `0` violations across `31/31` independent scenario buckets; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-pcap-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 54 typed production
+    roots from [`lib/pcap_checked.aln`](../lib/pcap_checked.aln) via
+    [`check-pcap-extraction.aln`](../bench/verify/pcap_checked/check-pcap-extraction.aln), Init-only Lean
+    4.36.0 proofs (26 public / 91 total in `PcapCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
+    `0 sorry`, and `0` custom axioms, plus 12 public / 12 total in `PcapCheckedExtracted.lean`: 5 extracted
+    `*_spec` termination theorems `pcap_checked_clear_short_meta_loop_spec`,
+    `pcap_checked_scan_classic_loop_spec`, `pcap_checked_check_options_loop_spec`,
+    `pcap_checked_scan_pcapng_loop_spec`, and `pcap_checked_copy_span_loop_spec` checked by Lean
+    `termination_by`/`decreasing_by`, and 7 `*_aval_bridge` theorems). **Universal theorems (24 + 12
+    extracted):** `pcap-flags-valid?` exact bitmask `0..15` (bits `0..3`: `1=ALLOW-PCAPNG`,
+    `2=REQUIRE-ETHERNET` enforcing strict `linktype == 1` with zero upper FCS/metadata bits while
+    `flags = 0` accepts any `linktype` including Ethernet+FCS, `4=REQUIRE-MONOTONIC-TS`,
+    `8=FORBID-TRUNCATED`) and `pad4` (`pcap_flags_and_constants_universal`), complete error-message spec for
+    `-1..-12` (`pcap_err_msg_complete_universal`), undersized-meta (`0..9` slots cleared to `-1`) and
+    bad-args/bounds/flags/caps `-1` rejection (`pcap_validate_short_meta_cleared_universal`,
+    `pcap_validate_bad_args_and_caps_universal`), short/bad-magic `-2` rejection
+    (`pcap_validate_short_or_bad_magic_universal`), classic libpcap 2.4 LE/BE us/ns header version `-3`,
+    snaplen (`0` or `> max-snaplen`) and strict Ethernet `linktype != 1` `-4` guards
+    (`pcap_classic_header_version_and_snaplen_guards_universal`), classic packet bounds `-5`,
+    packet-cap/snaplen/orig_len/truncation `-6`, subsecond timestamp `-7`, timestamp monotonicity `-8`, and
+    accept-slot hygiene (`pcap_step_classic_pkt_bounds_and_caps_universal`,
+    `pcap_step_classic_pkt_timestamp_guards_universal`, `pcap_step_classic_pkt_accept_slots_universal`,
+    `pcap_scan_classic_loop_and_valid_iff_universal`), PCAPNG 1.0 4B-aligned TLV option loop & zero
+    alignment padding `-10` (`pcapng_check_options_tlv_universal`), block framing and matching trailing
+    `block_total_len` `-5` (`pcapng_check_block_framing_universal`), SHB `section_length` `-7` and entry
+    guards `-2`/`-3`/`-5`/`-7` (`pcapng_parse_shb_sec_len_universal`, `pcapng_shb_entry_guards_universal`),
+    trailing-bytes `-11`, nested-SHB `-10`, and obsolete Packet Block (`0x00000002`) `-10` rejection
+    (`pcapng_trailing_bytes_and_nested_shb_universal`), IDB `-4`/`-9`/`-10` with `snaplen == 0`
+    spec-unlimited bounded by `max-snaplen` (`pcapng_check_idb_guards_universal`), EPB `-5`/`-6`/`-9`/`-10`
+    with `O(1)` per-interface `idb_snap` lookup (`meta[10 + iid]`) and zero packet padding `-5`
+    (`pcapng_check_epb_guards_universal`), SPB `-5`/`-6`/`-9` using IDB 0's exact snaplen (`meta[10]`) and
+    zero packet padding `-5` (`pcapng_check_spb_guards_universal`), ISB (`0x00000005`) `< 24B` `-5`, invalid
+    `interface_id` `-10`, TLV options `-10`, and exact `zero-pad4-ok?`
+    (`pcapng_check_isb_and_zero_pad4_universal`), block-dispatch explicitly proving EPB `meta[10 + iid]` and
+    SPB `meta[10]` snaplen routing plus IDB table-cap `-10` and ISB/auxiliary dispatch
+    (`pcapng_step_block_dispatch_and_aux_universal`), metadata length preservation
+    (`pcap_validate_into_meta_len_preserved_universal`), and canonical classic libpcap 2.4 LE single-packet
+    encoder sizing/preflight, error-unchanged destination/canary safety `-1`/`-12`, and universal encode ->
+    `pcap-validate-into` round-trip (`pcap_encode_classic_size_and_check_universal`,
+    `pcap_encode_classic_into_fail_and_canary_universal`, `pcap_encode_classic_roundtrip_universal`).
+    **Concrete witness theorems (2):** big-endian nanosecond classic libpcap with monotonic timestamps
+    (`pcap_classic_witness_be_ns_and_monotonic_end_to_end`) and 2-IDB little-endian PCAPNG 1.0
+    SHB+IDB0(`snap=4`)+IDB1(`snap=64`)+EPB(`iid=1, cap=8`)+SPB(`orig=4`)+24B-ISB(`iid=1`) end-to-end witness
+    (`pcapng_witness_le_shb_idb_epb_spb_isb_end_to_end`). **Canonical return-code map (`-1..-12`):**
+    Validator returns `>= 0` (exact `end_off`) on success or `-1..-11` on error (`-1`: bad arguments,
+    bounds, flags `0..15`, caps, or undersized `meta < 10`; `-2`: unknown magic, PCAPNG without
+    `ALLOW-PCAPNG`, bad BOM, or truncated header; `-3`: unsupported version, classic `!= 2.4` or PCAPNG
+    `!= 1.0`; `-4`: invalid classic snaplen `0`/`> max-snaplen` or non-Ethernet `linktype != 1` under
+    `REQUIRE-ETHERNET`; `-5`: truncated packet/block/ISB, bad `block_total_len`
+    `< 12`/`% 4 != 0`/OOB/trailing mismatch, or nonzero EPB/SPB 4B padding; `-6`: packet count
+    `> max-packets`, classic `incl_len > snaplen` or `incl_len > orig_len`, or `incl_len < orig_len` under
+    `FORBID-TRUNCATED` in classic/EPB/SPB; `-7`: invalid classic sub-second timestamp or invalid PCAPNG SHB
+    `section_length`; `-8`: classic timestamp regression under `REQUIRE-MONOTONIC-TS`; `-9`: malformed
+    PCAPNG IDB/EPB/SPB including `blen < 20`/`< 32`, `reserved != 0`, `idb_snaplen > max-snaplen`,
+    `interface_id >= idb_count`, EPB `cap_len > orig_len`,
+    `cap_len > per-interface idb_snaplen`/`max-snaplen`, or `pad4` overflow; `-10`: nested SHB, obsolete
+    Packet Block `0x00000002`, IDB table overflow, invalid ISB `interface_id`, or
+    malformed/truncated/unaligned/nonzero-padded TLV options; `-11`: trailing bytes past bounded PCAPNG
+    `section_length`); encoder preflight returns `>= 40` encoded size on success, `-1` on invalid
+    arguments/caps, or `-12` on invalid payload size (`< 0` or `> snaplen`) or undersized destination buffer
+    (`dst` untouched). **Honest framing scope:** `pcap_checked` validates classic libpcap 2.4
+    microsecond/nanosecond LE/BE headers, packet headers, timestamp subsecond & monotonicity rules,
+    snaplen/truncation bounds, plus single-section PCAPNG 1.0 LE/BE SHB/IDB/EPB/SPB/ISB block framing,
+    matching trailing lengths, `O(1)` per-interface snaplen table in `meta[10..]` (`pcap-meta-new` allocates
+    10 metadata + 64 IDB slots; `pcap-meta-new-with-idbs` sizes custom tables up to 65,536 IDBs with 0 B
+    steady-state GC), IDB `snaplen == 0` unlimited-bounded-by-`max-snaplen`, obsolete PB `0x02` rejection
+    (`-10`), full ISB `0x05` framing/interface-ID/options validation, 4B-aligned zero-padded TLV options and
+    packet payloads, and strict `linktype == 1` under `PCAP-FLAG-REQUIRE-ETHERNET`; deep L2/L3/L4
+    packet-payload dissection, multi-section PCAPNG streaming, and capture filtering live outside this
+    framing codec. 100% `#print axioms`-audited, plus the checked-in
+    [`test-pcap-mutants.aln`](../bench/verify/pcap_checked/test-pcap-mutants.aln) gate verifying `100/100`
+    target-pinned real-production semantic mutants KILLED across all `26/26` `PcapCheckedProof.lean` public
+    theorems on Lean 4.36.0 + `500,000` decorrelated property fuzz iterations with `0` violations across
+    `31/31` independent scenario buckets; clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked Ethernet II / 802.1Q VLAN / IPv4 / IPv6 / TCP / UDP / ICMPv4 / ICMPv6 Anti-CVE Packet Framing Codec & Canonical Ethernet II + IPv4 + UDP Encoder (`bench/verify/net_pkt_checked/`):**
   - **Directory / Files:** [`bench/verify/net_pkt_checked/`](../bench/verify/net_pkt_checked/) (`NetPktCheckedExtracted`, `NetPktCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 43
   - **Total Theorems:** 118
-  - **Make Target / Notes:** `make verify-net-pkt-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 51 typed production roots from [`lib/net_pkt_checked.aln`](../lib/net_pkt_checked.aln) via [`check-net-pkt-extraction.aln`](../bench/verify/net_pkt_checked/check-net-pkt-extraction.aln), Init-only Lean 4.36.0 proofs (`27` public / `102` total in `NetPktCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus `16` public / `16` total in `NetPktCheckedExtracted.lean`: `6` extracted `*_spec` termination theorems `net_pkt_checked_clear_short_meta_loop_spec`, `net_pkt_checked_csum_loop_spec`, `net_pkt_checked_check_tcp_opts_loop_spec`, `net_pkt_checked_check_ipv4_opts_loop_spec`, `net_pkt_checked_walk_ipv6_ext_loop_spec`, `net_pkt_checked_copy_span_loop_spec` checked by Lean `termination_by`/`decreasing_by` + `10` `*_aval_bridge` typed-to-`AVal` bridge theorems; `NetPktCheckedExtracted.lean` carries `variable [AValModel]` for byte-vector builtins). **Canonical return codes:** validator `net-pkt-validate-into` returns `0` on valid packet framing or deterministic error `-1..-11` (`-1` invalid flags outside `0..63`, caps `<= 0`, slice bounds, or short `< 10`-slot `meta`; `-2` truncated Ethernet/VLAN/L3 header, VLAN depth `> 2`, or unsupported EtherType; `-3` invalid IP version `!= 4, 6` or EtherType/IP-version mismatch; `-4` invalid IPv4/IPv6 length framing such as `IHL < 5` or `total_len`/`payload_len` OOB; `-5` IPv4 RFC 1071 header checksum mismatch or malformed IPv4 options TLV; `-6` forbidden IPv4/IPv6 fragmentation, non-8B-aligned non-final fragment (`MF=1`/`M=1`), 16-bit reassembly offset overflow `> 65535` (reserving IPv4 header space `ihl_bytes` and IPv6 retained unfragmentable extension prefix `unfrag` per RFC 8200 section 4.5; checking the full reassembled payload across multiple fragments requires stateful reassembly), RFC 1858 IPv4 TCP `frag_off == 1`, or short/duplicate IPv6 Fragment header; `-7` IPv6 extension-header cap exceeded/truncated, RFC 8200 section 4.1 order/duplicate violation (Hop-by-Hop not first, duplicate Routing, `> 2` DestOpts), unconditional RFC 5095 Routing Header Type 0 rejection, or forbidden L3 options; `-8` malformed UDP (including first-fragment `ulen < l4_len`) or version-matched ICMPv4/ICMPv6 header/length; `-9` malformed TCP header, `data_offset`, options TLV, option cap, or strict anti-smuggling TCP flags; `-10` trailing bytes past L3 packet end (or non-empty IPv6 NoNext `59`) under `NET-FLAG-FORBID-TRAILING`; `-11` L4 payload length exceeds `max-payload`). **Exact encoder `-12` contract:** `net-pkt-encode-eth-ipv4-udp-size` validates `pay-len` (`0..65507` -> `42 + pay-len`, else `-12`), `net-pkt-encode-eth-ipv4-udp-check` validates all remaining arguments and destination buffer span (`-12` on failure), and `net-pkt-encode-eth-ipv4-udp-into` returns the unchanged `!u8-vec` destination buffer on failure (while `net-pkt-encode-eth-ipv4-udp` returns an empty `u8-vec`). **Universal theorems (24 + 6 `*_spec` + 10 `*_aval_bridge`):** flags `0..63` & bitfield predicates (`net_pkt_flags_and_constants_universal`), overflow-free span & accessors (`net_pkt_check_span_and_accessors_universal`), 10-slot metadata constructor/writer/error hygiene (`net_pkt_meta_new_rc_write_fail_universal`), undersized `0..9`-slot `clear-short-meta` clearing (`net_pkt_clear_short_meta_universal`), bad-args `-1` rejection (`net_pkt_validate_bad_args_and_short_meta_universal`), RFC 1071 ones'-complement fold, checksum loop, and odd-length trailing-byte padding (`net_pkt_csum_fold_and_loop_universal`), 802.1Q/802.1ad VLAN & Ethernet dispatch (`net_pkt_vlan_and_dispatch_eth_l3_universal`, `net_pkt_validate_eth_universal`), IPv4 options TLV anti-loop (`net_pkt_ipv4_opts_loop_universal`), IPv4 error & L4 dispatch including `MF=1` 8B alignment, header-space-reserving reassembly overflow, and RFC 1858 TCP `frag_off == 1` (`net_pkt_validate_ipv4_errors_universal`, `net_pkt_validate_ipv4_dispatch_universal`), IPv6 extension-header predicate, header validation, RH0 unconditional rejection, RFC 8200 section 4.1 order/duplicate & section 4.5 fragment overflow/alignment errors, and immediate opaque stop on `frag_off > 0` (`net_pkt_ipv6_ext_hdr_pred_and_validate_ipv6_universal`, `net_pkt_walk_ipv6_ext_errors_universal`, `net_pkt_walk_ipv6_ext_step_universal`), strict TCP anti-smuggling flags & bounded TLV options (`net_pkt_tcp_flags_illegal_universal`, `net_pkt_tcp_opts_loop_universal`), trailing-byte/payload-cap finish & L4 UDP (unfragmented + first-fragment `ulen >= l4_len`), TCP, version-matched ICMPv4/ICMPv6, and IPv6 NoNext `59` validation (`net_pkt_finish_pkt_universal`, `net_pkt_validate_l4_universal`), end-to-end payload-in-bounds theorem proving `0 <= payload_off`, `0 <= payload_len`, `payload_off + payload_len <= slen`, and `off <= off + payload_off` / `off + payload_off + payload_len <= off + slen` whenever `rc == 0` (`net_pkt_validate_into_payload_in_bounds_universal`), convenience wrappers & non-empty error messages (`net_pkt_validate_convenience_and_err_msg_universal`), and canonical Ethernet II + IPv4 + UDP encoder sizing/preflight, error-unchanged `0xAA` canary safety, byte-for-byte header & payload identity at arbitrary `src_off`/`wp`, and encoder -> `net-pkt-validate-into` round-trip (`net_pkt_encode_size_and_check_universal`, `net_pkt_encode_into_error_untouched_and_canary_universal`, `net_pkt_encode_into_payload_identity_and_headers_universal`, `net_pkt_encode_roundtrip_validate_universal`). **Concrete witness theorems (3):** Ethernet + VLAN + IPv4 + UDP & encoder round-trip (`witness_eth_vlan_ipv4_udp_and_encoder_roundtrip`), IPv6 extension-header + TCP end-to-end (`witness_ipv6_ext_hdr_tcp_end_to_end`), and all twelve error codes `-1..-12` (`witness_all_twelve_error_codes`). **Honest framing scope:** `net_pkt_checked` performs pure zero-allocation L2/L3/L4 header, option, IPv4 checksum, and fragment framing pre-validation. Ethernet minimum 60 B frame padding and 4 B FCS are left to the caller/NIC; note that combining `NET-FLAG-HAS-ETH` with `NET-FLAG-FORBID-TRAILING` rejects short Ethernet frames padded to 60 B with `-10` (clear `NET-FLAG-FORBID-TRAILING` when validating wire-padded Ethernet frames). IPsec AH (`51`) and ESP (`50`) pass through as opaque upper-layer payload; protocol `58` inside IPv4 and protocol `1` inside IPv6 are treated as opaque non-ICMP payload; L4 TCP/UDP pseudo-header checksums, stateful IP reassembly, and L7 application payloads are outside scope. 100% `#print axioms`-audited, plus the checked-in [`test-net-pkt-mutants.aln`](../bench/verify/net_pkt_checked/test-net-pkt-mutants.aln) gate verifying `100/100` target-pinned real-production semantic mutants KILLED across all `27/27` `NetPktCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations across `38/38` fail-closed scenario buckets + `10,000`-iteration raw random-byte sweep + independent RFC 1071 checksum oracle with `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-net-pkt-checked` (also run by `make verify` and `make check`;
+    pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 51 typed production
+    roots from [`lib/net_pkt_checked.aln`](../lib/net_pkt_checked.aln) via
+    [`check-net-pkt-extraction.aln`](../bench/verify/net_pkt_checked/check-net-pkt-extraction.aln),
+    Init-only Lean 4.36.0 proofs (`27` public / `102` total in `NetPktCheckedProof.lean` with `0`
+    `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus `16` public / `16` total in
+    `NetPktCheckedExtracted.lean`: `6` extracted `*_spec` termination theorems
+    `net_pkt_checked_clear_short_meta_loop_spec`, `net_pkt_checked_csum_loop_spec`,
+    `net_pkt_checked_check_tcp_opts_loop_spec`, `net_pkt_checked_check_ipv4_opts_loop_spec`,
+    `net_pkt_checked_walk_ipv6_ext_loop_spec`, `net_pkt_checked_copy_span_loop_spec` checked by Lean
+    `termination_by`/`decreasing_by` + `10` `*_aval_bridge` typed-to-`AVal` bridge theorems;
+    `NetPktCheckedExtracted.lean` carries `variable [AValModel]` for byte-vector builtins). **Canonical
+    return codes:** validator `net-pkt-validate-into` returns `0` on valid packet framing or deterministic
+    error `-1..-11` (`-1` invalid flags outside `0..63`, caps `<= 0`, slice bounds, or short `< 10`-slot
+    `meta`; `-2` truncated Ethernet/VLAN/L3 header, VLAN depth `> 2`, or unsupported EtherType;
+    `-3` invalid IP version `!= 4, 6` or EtherType/IP-version mismatch; `-4` invalid IPv4/IPv6 length
+    framing such as `IHL < 5` or `total_len`/`payload_len` OOB; `-5` IPv4 RFC 1071 header checksum mismatch
+    or malformed IPv4 options TLV; `-6` forbidden IPv4/IPv6 fragmentation, non-8B-aligned non-final fragment
+    (`MF=1`/`M=1`), 16-bit reassembly offset overflow `> 65535` (reserving IPv4 header space `ihl_bytes` and
+    IPv6 retained unfragmentable extension prefix `unfrag` per RFC 8200 section 4.5; checking the full
+    reassembled payload across multiple fragments requires stateful reassembly), RFC 1858 IPv4 TCP
+    `frag_off == 1`, or short/duplicate IPv6 Fragment header; `-7` IPv6 extension-header cap
+    exceeded/truncated, RFC 8200 section 4.1 order/duplicate violation (Hop-by-Hop not first, duplicate
+    Routing, `> 2` DestOpts), unconditional RFC 5095 Routing Header Type 0 rejection, or forbidden L3
+    options; `-8` malformed UDP (including first-fragment `ulen < l4_len`) or version-matched ICMPv4/ICMPv6
+    header/length; `-9` malformed TCP header, `data_offset`, options TLV, option cap, or strict
+    anti-smuggling TCP flags; `-10` trailing bytes past L3 packet end (or non-empty IPv6 NoNext `59`) under
+    `NET-FLAG-FORBID-TRAILING`; `-11` L4 payload length exceeds `max-payload`). **Exact encoder `-12`
+    contract:** `net-pkt-encode-eth-ipv4-udp-size` validates `pay-len` (`0..65507` -> `42 + pay-len`, else
+    `-12`), `net-pkt-encode-eth-ipv4-udp-check` validates all remaining arguments and destination buffer
+    span (`-12` on failure), and `net-pkt-encode-eth-ipv4-udp-into` returns the unchanged `!u8-vec`
+    destination buffer on failure (while `net-pkt-encode-eth-ipv4-udp` returns an empty `u8-vec`).
+    **Universal theorems (24 + 6 `*_spec` + 10 `*_aval_bridge`):** flags `0..63` & bitfield predicates
+    (`net_pkt_flags_and_constants_universal`), overflow-free span & accessors
+    (`net_pkt_check_span_and_accessors_universal`), 10-slot metadata constructor/writer/error hygiene
+    (`net_pkt_meta_new_rc_write_fail_universal`), undersized `0..9`-slot `clear-short-meta` clearing
+    (`net_pkt_clear_short_meta_universal`), bad-args `-1` rejection
+    (`net_pkt_validate_bad_args_and_short_meta_universal`), RFC 1071 ones'-complement fold, checksum loop,
+    and odd-length trailing-byte padding (`net_pkt_csum_fold_and_loop_universal`), 802.1Q/802.1ad VLAN &
+    Ethernet dispatch (`net_pkt_vlan_and_dispatch_eth_l3_universal`, `net_pkt_validate_eth_universal`), IPv4
+    options TLV anti-loop (`net_pkt_ipv4_opts_loop_universal`), IPv4 error & L4 dispatch including `MF=1` 8B
+    alignment, header-space-reserving reassembly overflow, and RFC 1858 TCP `frag_off == 1`
+    (`net_pkt_validate_ipv4_errors_universal`, `net_pkt_validate_ipv4_dispatch_universal`), IPv6
+    extension-header predicate, header validation, RH0 unconditional rejection, RFC 8200 section 4.1
+    order/duplicate & section 4.5 fragment overflow/alignment errors, and immediate opaque stop on
+    `frag_off > 0` (`net_pkt_ipv6_ext_hdr_pred_and_validate_ipv6_universal`,
+    `net_pkt_walk_ipv6_ext_errors_universal`, `net_pkt_walk_ipv6_ext_step_universal`), strict TCP
+    anti-smuggling flags & bounded TLV options (`net_pkt_tcp_flags_illegal_universal`,
+    `net_pkt_tcp_opts_loop_universal`), trailing-byte/payload-cap finish & L4 UDP (unfragmented +
+    first-fragment `ulen >= l4_len`), TCP, version-matched ICMPv4/ICMPv6, and IPv6 NoNext `59` validation
+    (`net_pkt_finish_pkt_universal`, `net_pkt_validate_l4_universal`), end-to-end payload-in-bounds theorem
+    proving `0 <= payload_off`, `0 <= payload_len`, `payload_off + payload_len <= slen`, and
+    `off <= off + payload_off` / `off + payload_off + payload_len <= off + slen` whenever `rc == 0`
+    (`net_pkt_validate_into_payload_in_bounds_universal`), convenience wrappers & non-empty error messages
+    (`net_pkt_validate_convenience_and_err_msg_universal`), and canonical Ethernet II + IPv4 + UDP encoder
+    sizing/preflight, error-unchanged `0xAA` canary safety, byte-for-byte header & payload identity at
+    arbitrary `src_off`/`wp`, and encoder -> `net-pkt-validate-into` round-trip
+    (`net_pkt_encode_size_and_check_universal`, `net_pkt_encode_into_error_untouched_and_canary_universal`,
+    `net_pkt_encode_into_payload_identity_and_headers_universal`,
+    `net_pkt_encode_roundtrip_validate_universal`). **Concrete witness theorems (3):** Ethernet + VLAN +
+    IPv4 + UDP & encoder round-trip (`witness_eth_vlan_ipv4_udp_and_encoder_roundtrip`), IPv6
+    extension-header + TCP end-to-end (`witness_ipv6_ext_hdr_tcp_end_to_end`), and all twelve error codes
+    `-1..-12` (`witness_all_twelve_error_codes`). **Honest framing scope:** `net_pkt_checked` performs pure
+    zero-allocation L2/L3/L4 header, option, IPv4 checksum, and fragment framing pre-validation.
+    Ethernet minimum 60 B frame padding and 4 B FCS are left to the caller/NIC; note that combining
+    `NET-FLAG-HAS-ETH` with `NET-FLAG-FORBID-TRAILING` rejects short Ethernet frames padded to 60 B with
+    `-10` (clear `NET-FLAG-FORBID-TRAILING` when validating wire-padded Ethernet frames). IPsec AH (`51`)
+    and ESP (`50`) pass through as opaque upper-layer payload; protocol `58` inside IPv4 and protocol `1`
+    inside IPv6 are treated as opaque non-ICMP payload; L4 TCP/UDP pseudo-header checksums, stateful IP
+    reassembly, and L7 application payloads are outside scope. 100% `#print axioms`-audited, plus the
+    checked-in [`test-net-pkt-mutants.aln`](../bench/verify/net_pkt_checked/test-net-pkt-mutants.aln) gate
+    verifying `100/100` target-pinned real-production semantic mutants KILLED across all `27/27`
+    `NetPktCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations across
+    `38/38` fail-closed scenario buckets + `10,000`-iteration raw random-byte sweep + independent RFC 1071
+    checksum oracle with `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
   - **Public Theorems:** 56
   - **Total Theorems:** 56
-  - **Make Target / Notes:** `make verify-ml` (verified via [`tests/ml/core/m13_lean_ml_proofs_test.aln`](../tests/ml/core/m13_lean_ml_proofs_test.aln) alongside `bench/verify/ml/`, `0 sorry`, `0` custom axioms, 56/56 `#print axioms` audited) covering `tp_col_partition_bijection`, `tp_row_matmul_sum_exact`, 16-aligned non-uniform `tp_vocab_slice_partition`, arbitrary-TP `tp_vocab_argmax_equiv`, 256-byte-aligned UInt64-safe `tp_staging_arena_disjoint_u64`, 2-slot double-buffer overwrite freedom (`tp_double_buf_no_overwrite`, `flagSlot_skew_le_two`), full `|obs - target| < 2^31` wraparound (`tp_u32_wrap_order_sound`), multi-rank `mb=2` event-DAG RAW/WAR/WAW hazard freedom (`tp_mb2_dag_hazard_free`), and 2-slot fail-closed poison safety (`tp_poison_monotone_fail_closed`); see [AlienServe-Scale Design](designs/ml/alien-serve-scale-design.md)
+  - **Make Target / Notes:** `make verify-ml` (verified via
+    [`tests/ml/core/m13_lean_ml_proofs_test.aln`](../tests/ml/core/m13_lean_ml_proofs_test.aln) alongside
+    `bench/verify/ml/`, `0 sorry`, `0` custom axioms, 56/56 `#print axioms` audited) covering
+    `tp_col_partition_bijection`, `tp_row_matmul_sum_exact`, 16-aligned non-uniform
+    `tp_vocab_slice_partition`, arbitrary-TP `tp_vocab_argmax_equiv`, 256-byte-aligned UInt64-safe
+    `tp_staging_arena_disjoint_u64`, 2-slot double-buffer overwrite freedom (`tp_double_buf_no_overwrite`,
+    `flagSlot_skew_le_two`), full `|obs - target| < 2^31` wraparound (`tp_u32_wrap_order_sound`), multi-rank
+    `mb=2` event-DAG RAW/WAR/WAW hazard freedom (`tp_mb2_dag_hazard_free`), and 2-slot fail-closed poison
+    safety (`tp_poison_monotone_fail_closed`); see
+    [AlienServe-Scale Design](designs/ml/alien-serve-scale-design.md)
 - **AlienDW-GPU Dual-Arch Analytics & Vector Search (`bench/verify/dw_gpu/`):**
   - **Directory / Files:** [`bench/verify/dw_gpu/`](../bench/verify/dw_gpu/) (`DwArenaProofs`, `DwRelSemanticsProofs`, `DwRadixBoundsProofs`, `DwHashJoinProofs`, `DwPqQuantProofs`, `diff_planner_check`)
   - **Files:** 6
   - **Public Theorems:** 78
   - **Total Theorems:** 78
-  - **Make Target / Notes:** `make verify-dw-gpu` (also run by `make verify`; [`bench/verify/dw_gpu/verify_lean.sh`](../bench/verify/dw_gpu/verify_lean.sh), `make -C ext/ml/dw_gpu all`; Init-only Lean 4.37.1 mathematical specification proofs audited directly from the elaborated Lean `Environment` over all compiled `.olean` modules: closed-form 256-byte static slab alignment and disjointness across `R0..R4`, executable 3-way C / Pure-Alien / Lean planner differential parity via `diff_planner_check` + `test_dw_host_whitebox` + `test_dw_gpu_aln.aln`, Kleene 3VL soundness, 32-tile-window decoupled-lookback state-transition prefix induction, join multiplicity and `LEFT_OUTER` `DW_NULL_ROW` validity laws, LSD radix stability composition and `UInt32`-bridged structural IEEE-754 float bijection, CSR offset disjointness, integer Cauchy-Schwarz PQ error bound, 5-rank NaN/Inf/sentinel strict total comparator, mathematical deduplicated Top-K merge model (while v1 `dw_vec_merge_partials_kernel` executes an `O(S + K log S)` tournament merge over disjoint partial lists), plus design-model bounds for planned v2 Tier B partitioned join, dense Group-By, and 11-bit radix passes; `0 sorry`, `0 native_decide`, exact 157-theorem elaborated audit with strict 3-axiom allowlist; see [AlienDW-GPU Design](designs/ml/alien-dw-gpu-design.md))
+  - **Make Target / Notes:** `make verify-dw-gpu` (also run by `make verify`;
+    [`bench/verify/dw_gpu/verify_lean.sh`](../bench/verify/dw_gpu/verify_lean.sh),
+    `make -C ext/ml/dw_gpu all`; Init-only Lean 4.37.1 mathematical specification proofs audited directly
+    from the elaborated Lean `Environment` over all compiled `.olean` modules: closed-form 256-byte static
+    slab alignment and disjointness across `R0..R4`, executable 3-way C / Pure-Alien / Lean planner
+    differential parity via `diff_planner_check` + `test_dw_host_whitebox` + `test_dw_gpu_aln.aln`, Kleene
+    3VL soundness, 32-tile-window decoupled-lookback state-transition prefix induction, join multiplicity
+    and `LEFT_OUTER` `DW_NULL_ROW` validity laws, LSD radix stability composition and `UInt32`-bridged
+    structural IEEE-754 float bijection, CSR offset disjointness, integer Cauchy-Schwarz PQ error bound,
+    5-rank NaN/Inf/sentinel strict total comparator, mathematical deduplicated Top-K merge model (while v1
+    `dw_vec_merge_partials_kernel` executes an `O(S + K log S)` tournament merge over disjoint partial
+    lists), plus design-model bounds for planned v2 Tier B partitioned join, dense Group-By, and 11-bit
+    radix passes; `0 sorry`, `0 native_decide`, exact 157-theorem elaborated audit with strict 3-axiom
+    allowlist; see [AlienDW-GPU Design](designs/ml/alien-dw-gpu-design.md))
 - **AlienNet Hardening & Wireless v3/v4 Extracted Refinements:**
   - **Directory / Files:** [`bench/verify/os_net_extract/`](../bench/verify/os_net_extract/) (`OsNetHardeningExtracted`, `OsNetHardeningExtractionProofs`, `OsNetWlSmExtracted`, `OsNetWlSmExtractionProofs`, `OsNetWlV4SmExtracted`, `OsNetWlV4SmExtractionProofs`)
   - **Files:** 6
@@ -1155,7 +3513,15 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 6
   - **Public Theorems:** 206
   - **Total Theorems:** 279
-  - **Make Target / Notes:** `make verify-typed-pilot` (also run by `make verify`; closed `0700` open-fd regular-file snapshots via `pilot_snap.aln` rejecting symlinks, 0-drift `alien-lean --typed` extraction freshness + full-envelope raw byte-offset top-level `M` equality, single resolved real Lean `4.36.0` compiler binary past Elan shims passed via `--lean` to all 14 `--verify-acr-file` checks covering support, trusted baselines, typed extracts, and pilots, and Lean 4.36.0 kernel `Environment` elaborated-type + transitive helper + namespace-ownership parity verifying `137/137` baseline public theorems + positive + 28-case diagnostic-verified negative/infra selftest across F32 math, Zstd FSE+Huffman, and AlienDB at `3.04x` handwritten proof-LOC reduction; see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md))
+  - **Make Target / Notes:** `make verify-typed-pilot` (also run by `make verify`; closed `0700` open-fd
+    regular-file snapshots via `pilot_snap.aln` rejecting symlinks, 0-drift `alien-lean --typed` extraction
+    freshness + full-envelope raw byte-offset top-level `M` equality, single resolved real Lean `4.36.0`
+    compiler binary past Elan shims passed via `--lean` to all 14 `--verify-acr-file` checks covering
+    support, trusted baselines, typed extracts, and pilots, and Lean 4.36.0 kernel `Environment`
+    elaborated-type + transitive helper + namespace-ownership parity verifying `137/137` baseline public
+    theorems + positive + 28-case diagnostic-verified negative/infra selftest across F32 math, Zstd
+    FSE+Huffman, and AlienDB at `3.04x` handwritten proof-LOC reduction; see
+    [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **394**
@@ -1168,7 +3534,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - [`AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean) covers BREACH-aware compression, conditional responses, GCRA rate limits, bounded S3-FIFO cache eviction (by induction over get, put, and namespace purge, including busy-put states), canonical cache keys, and OpenAPI secret exclusion.
   - `make verify-wave7` checks the pinned model prefix, required theorem names, generated vectors, and `#print axioms` on every public theorem (logical models, not runtime allocation/mailboxes).
 - **Range requests & `103 Early Hints` (`make verify-wave75`):** [`AlienWebWave75Safety.lean`](../bench/verify/web/AlienWebWave75Safety.lean) proves RFC 9110 `HEAD` framing across H1/H2/H3, single byte-range / `If-Range` / bounded pread slicing across LocalFs/Memory/S3, and RFC 8297 `103 Early Hints` injection freedom and protocol suppression (**49 public / 50 total theorems**).
-- **LivePatch, auth replay, admin disclosure, redirects & Brotli (`make verify-wave8`):** [`AlienWebWave8Safety.lean`](../bench/verify/web/AlienWebWave8Safety.lean) proves five Init-only Lean 4.36.0 safety models (`W8-M1 LivePatchSafety`, `W8-M2 AuthReplaySafety`, `W8-M3 AdminDisclosureSafety`, `W8-M4 ClientRedirectSafety`, `W8-M5 BrotliStreamSafety`) totaling **294 public / 380 total theorems** (193 headline obligations, 57 joint non-vacuity witnesses, and 44 kernel-checked vectors from [`tests/web/w8_vectors.sexp`](../tests/web/w8_vectors.sexp)).
+- **LivePatch, auth replay, admin disclosure, redirects & Brotli (`make verify-wave8`):**
+  [`AlienWebWave8Safety.lean`](../bench/verify/web/AlienWebWave8Safety.lean) proves five Init-only Lean
+  4.36.0 safety models (`W8-M1 LivePatchSafety`, `W8-M2 AuthReplaySafety`, `W8-M3 AdminDisclosureSafety`,
+  `W8-M4 ClientRedirectSafety`, `W8-M5 BrotliStreamSafety`) totaling **294 public / 380 total theorems**
+  (193 headline obligations, 57 joint non-vacuity witnesses, and 44 kernel-checked vectors from
+  [`tests/web/w8_vectors.sexp`](../tests/web/w8_vectors.sexp)).
   - `make verify-wave8` enforces canonical path/marker line, Init-only imports, explicit `#print axioms` on every public theorem, witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; rejection paths are tested by [`tests/web/w8_verify_neg_test.aln`](../tests/web/w8_verify_neg_test.aln).
 
 **Library-local Lean 4 proofs:**
@@ -1279,7 +3650,14 @@ build/alien --file app.aln --opt --opt-laws custom_laws.aln --opt-stats --bin bu
 
 ### Fail-Closed `-O2` Optimization Regression Gate (`--fail-on-opt-fallback`)
 
-Separate from the `--opt` E-Graph pass, `-O2 --fail-on-opt-fallback` enforces zero silent optimization bailouts across all eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`) on functions targeted via `;; @opt-hot` or `--opt-notes-fn`. When any targeted hot function hits a witnessed fallback, the compiler exits with status `2` and discards every staged build output so zero build artifacts are published (while atomically writing `--opt-notes-out` if requested). Exercised in [`tests/tooling/opt_notes_hot_kernels_test.aln`](../tests/tooling/opt_notes_hot_kernels_test.aln) and [`tests/run_pkg_test.aln`](../tests/run_pkg_test.aln) (see [`docs/designs/compiler/alien-opt-notes-design.md`](designs/compiler/alien-opt-notes-design.md)).
+Separate from the `--opt` E-Graph pass, `-O2 --fail-on-opt-fallback` enforces zero silent optimization
+bailouts across all eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`,
+`wide_simd`) on functions targeted via `;; @opt-hot` or `--opt-notes-fn`. When any targeted hot function
+hits a witnessed fallback, the compiler exits with status `2` and discards every staged build output so zero
+build artifacts are published (while atomically writing `--opt-notes-out` if requested). Exercised in
+[`tests/tooling/opt_notes_hot_kernels_test.aln`](../tests/tooling/opt_notes_hot_kernels_test.aln) and
+[`tests/run_pkg_test.aln`](../tests/run_pkg_test.aln) (see
+[`docs/designs/compiler/alien-opt-notes-design.md`](designs/compiler/alien-opt-notes-design.md)).
 
 ## 5. Static Effect & Capability System (`!caps` / `!dyn`)
 
@@ -1306,7 +3684,14 @@ Every `def` or `def-` with zero effect annotations is pure. Side effects require
   - **Grants:** External process execution ([`sys-exec`](api-reference.md#os-filesystem--process-syscalls), `proc-*`)
 - **`!actors`:**
   - **`--caps` Name:** `actors`
-  - **Grants:** Actor concurrency ([`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`send`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv-timeout`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`self`](api-reference.md#os-thread-actors--distributed-tcp-nodes))
+  - **Grants:** Actor concurrency ([`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes),
+    [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes),
+    [`send`](api-reference.md#os-thread-actors--distributed-tcp-nodes),
+    [`recv`](api-reference.md#os-thread-actors--distributed-tcp-nodes),
+    [`recv-timeout`](api-reference.md#os-thread-actors--distributed-tcp-nodes),
+    [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes),
+    [`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes),
+    [`self`](api-reference.md#os-thread-actors--distributed-tcp-nodes))
 - **`!jit`:**
   - **`--caps` Name:** `jit`
   - **Grants:** In-process JIT & sandboxes ([`xa-jit-call`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4), [`xa-jit-sandbox*`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4))
@@ -1472,7 +3857,12 @@ SHA-256 and HMAC-SHA256 are implemented directly in runtime IR, verified against
   - **Enforcement & Behavior:** Admits quiet peers holding `<= 256 KiB`, bounding both live and orphaned (closed) connections (2,000-6,000 queueing connections plateau at `~288 MiB` RSS).
 - **Flow-control polling & stall disconnect:**
   - **Value:** **`1..50 ms`** backoff / **`30 s`** stall
-  - **Enforcement & Behavior:** Once capped, the connection reader stops reading its socket (applying TCP flow control) and polls with backoff `1 ms -> 50 ms` (which also detects dead peers). If target actors consume nothing for **30 s**, the peer is disconnected. Local `send` stays unbounded. Under `--acr` the node reader never stalls or disconnects for this: a frame that does not fit the budget (or targets a full, dead, or stale actor) is drained through a 4 KiB scratch buffer and dropped, with a fair share for shallow-queue actors under pressure (see [ACR lifecycle guarantees](acr.md)).
+  - **Enforcement & Behavior:** Once capped, the connection reader stops reading its socket (applying TCP
+    flow control) and polls with backoff `1 ms -> 50 ms` (which also detects dead peers). If target actors
+    consume nothing for **30 s**, the peer is disconnected. Local `send` stays unbounded. Under `--acr` the
+    node reader never stalls or disconnects for this: a frame that does not fit the budget (or targets a
+    full, dead, or stale actor) is drained through a 4 KiB scratch buffer and dropped, with a fair share for
+    shallow-queue actors under pressure (see [ACR lifecycle guarantees](acr.md)).
 - **Wire decoding & quotas:**
   - **Value:** **61-bit fixnum** / **8 MiB** symbols / **256** depth / **16 MiB** frame
   - **Enforcement & Behavior:** Rejects int tags outside 61-bit fixnum range as malformed; enforces `SO_RCVTIMEO`, AST depth `<= 256`, frames `<= 16 MiB`, and an **8 MiB** remote-symbol interning quota. Packed `f32`/`i32`/`u8-vec` use wire tags `16..18`; futures and closures are rejected on remote TCP messages on every backend.

@@ -31,19 +31,56 @@ Read this guide when you write, revise, or review a design doc (new ones live ca
   - The reviewer who raised a finding decides its class. If the author disagrees, a majority of the panel decides. When in doubt, the finding is core.
 - **Deferring a non-core finding:** the doc states the invariant, names the test that will check it, and records "settle by spike or test in wave N" in its wave plan. The deferral resolves the finding once the reviewer who raised it accepts it, or under the stopping rule below. A CRITICAL finding is never deferred.
 - **Approval rule:** a reviewer approves when no core CRITICAL, HIGH, or MEDIUM finding is open and every non-core CRITICAL, HIGH, or MEDIUM finding is resolved: fixed, deferred with the raising reviewer's acceptance, or moved by the stopping rule. LOW findings never block.
-- **Standing Policy Checklist (Core Gate):** Every design reviewer MUST also enforce the standing repo enforcement checklist from [`AGENTS.md`](../AGENTS.md) and [`docs/agents/review.md`](agents/review.md#2-six-point-mandatory-code-review-enforcement-checklist) as core findings (`REQUEST_CHANGES` as HIGH/MEDIUM on violation): (1) universal `.aln`-everywhere dogfooding (no new avoidable `.cu`/`.cuh`, checked-in PTX `.h` dumps, or convertible non-`.aln` files outside the 4 narrow exemptions), (2) general-purpose compiler optimizations over workload-specific hacks, (3) cross-target backend parity (`x86-64` <-> `AArch64 NEON` <-> `Wasm32 SIMD128`), (4) `-O2` speed-vs-size, compile-time Pareto ROI, and Rational Non-Pareto Tradeoff discipline ([`docs/tradeoff-framework.md`](tradeoff-framework.md): small `-O2` compile-time regressions are allowed ONLY for big measured runtime wins clearing Layer 1-5 ROI & Debt-Bank gates AND verified free of inefficient compiler code such as `O(N^2)` walks, redundant HAMT/CFG/dom rebuilds, un-gated prescans, or avoidable allocations; `-O0`/`-O1` compile times and strict `-Os`/mobile/Wasm32/`ext_ml`/`*_non_aln` budgets stay strictly downward-only while Pure-`.aln` test growth in [`tests/`](../tests/) is allowed via non-blocking `size.tests.loc`), and (5) Big-O algorithmic complexity, OSS-only hygiene (`STRICT_IP_HITS=0`), zero binary blobs, clean prose (no em/en dashes or tables), and mechanical verification via `make check-pre-push`.
+- **Standing Policy Checklist (Core Gate):** Every design reviewer MUST also enforce the standing repo
+  enforcement checklist from [`AGENTS.md`](../AGENTS.md) and
+  [`docs/agents/review.md`](agents/review.md#2-six-point-mandatory-code-review-enforcement-checklist) as
+  core findings (`REQUEST_CHANGES` as HIGH/MEDIUM on violation): (1) universal `.aln`-everywhere dogfooding
+  (no new avoidable `.cu`/`.cuh`, checked-in PTX `.h` dumps, or convertible non-`.aln` files outside the 4
+  narrow exemptions), (2) general-purpose compiler optimizations over workload-specific hacks, (3)
+  cross-target backend parity (`x86-64` <-> `AArch64 NEON` <-> `Wasm32 SIMD128`), (4) `-O2` speed-vs-size,
+  compile-time Pareto ROI, and Rational Non-Pareto Tradeoff discipline
+  ([`docs/tradeoff-framework.md`](tradeoff-framework.md): small `-O2` compile-time regressions are allowed
+  ONLY for big measured runtime wins clearing Layer 1-5 ROI & Debt-Bank gates AND verified free of
+  inefficient compiler code such as `O(N^2)` walks, redundant HAMT/CFG/dom rebuilds, un-gated prescans, or
+  avoidable allocations; `-O0`/`-O1` compile times and strict `-Os`/mobile/Wasm32/`ext_ml`/`*_non_aln`
+  budgets stay strictly downward-only while Pure-`.aln` test growth in [`tests/`](../tests/) is allowed via
+  non-blocking `size.tests.loc`), and (5) Big-O algorithmic complexity, OSS-only hygiene
+  (`STRICT_IP_HITS=0`), zero binary blobs, clean prose (no em/en dashes or tables), and mechanical
+  verification via `make check-pre-push`.
 - **Advisory Signal-Density & Soft LOC Hygiene (Non-Blocking):**
-  - Encourage high signal-density designs and implementations: prefer shared test harnesses and table-driven fixtures over copy-pasted helpers, compile-time `defmacro` generators instead of manually unrolled multi-thousand-line functions, shallow-compact JSON for benchmark result artifacts, Lean 4 `AlienTypedPrelude` / `AlienSimp` / `decide` proofs over repetitive tactic boilerplate, and concise design specs under `docs/designs/` with review reconciliation transcripts kept out of checked-in prose.
+  - Encourage high signal-density designs and implementations: prefer shared test harnesses and table-driven
+    fixtures over copy-pasted helpers, compile-time `defmacro` generators instead of manually unrolled
+    multi-thousand-line functions, shallow-compact JSON for benchmark result artifacts, Lean 4
+    `AlienTypedPrelude` / `AlienSimp` / `decide` proofs over repetitive tactic boilerplate, and concise
+    design specs under `docs/designs/` with review reconciliation transcripts kept out of checked-in prose.
   - All LOC hygiene signals (`tools/scripts/loc_hygiene.aln` / `[LOC-ADVISORY]`) are **strictly non-blocking (exit 0)** and never block legitimate compiler, perf, proof, or burn-down landings.
   - **Pause Net-New Niche Scientific Stdlib Domains:** Do not propose or land net-new niche scientific or engineering stdlib domains in `alienlang/alien` (maintain existing modules cleanly; niche scientific packages belong in `alien-sci`).
 - **Gate:** all three reviewers approve the same version in the same round, or the decision authority (Gemini 4 Neon when driving the workstream, otherwise the maintainer) approves the doc after escalation or round-5 empirical settlement.
-- **Stopping rule:** once two consecutive rounds have no core CRITICAL or HIGH finding, open or new, every open non-core MEDIUM moves into the wave plan without needing the raising reviewer's acceptance. A non-core HIGH still needs a fix or an accepted deferral. Eligibility is decided when all reports of a round are in. The author then records each moved finding's invariant, test, and wave in the doc, and the next round reviews those entries for accuracy but does not re-block the findings themselves.
-- **5-Round Empirical Short-Circuit Rule:** cap multi-round design reviews, adversarial code audits, and agent deliberations at **5 rounds** whenever the remaining open issue(s) can be resolved empirically (executable repro, unit/differential test, benchmark, PMU/disassembly counter check, hardware/RTL run, throwaway spike, or simplifying away speculative non-core harness complexity). Once the core deliverable or design contract is empirically verified, do not loop past round 5 chasing diminishing-returns speculative edge cases in secondary scripts or harnesses; after round 5's reports are in, settle empirical disagreements by running the concrete test or measurement, record the result (refuted findings close with the evidence; confirmed findings are fixed or, for non-core design items, deferred to a named wave test; speculative non-core harness complexity may be simplified away), and wrap up under the authority rule below. A review already past round 5 when this rule landed applies the short-circuit after its next round.
+- **Stopping rule:** once two consecutive rounds have no core CRITICAL or HIGH finding, open or new, every
+  open non-core MEDIUM moves into the wave plan without needing the raising reviewer's acceptance.
+  A non-core HIGH still needs a fix or an accepted deferral. Eligibility is decided when all reports of a
+  round are in. The author then records each moved finding's invariant, test, and wave in the doc, and the
+  next round reviews those entries for accuracy but does not re-block the findings themselves.
+- **5-Round Empirical Short-Circuit Rule:** cap multi-round design reviews, adversarial code audits, and
+  agent deliberations at **5 rounds** whenever the remaining open issue(s) can be resolved empirically
+  (executable repro, unit/differential test, benchmark, PMU/disassembly counter check, hardware/RTL run,
+  throwaway spike, or simplifying away speculative non-core harness complexity). Once the core deliverable
+  or design contract is empirically verified, do not loop past round 5 chasing diminishing-returns
+  speculative edge cases in secondary scripts or harnesses; after round 5's reports are in, settle empirical
+  disagreements by running the concrete test or measurement, record the result (refuted findings close with
+  the evidence; confirmed findings are fixed or, for non-core design items, deferred to a named wave test;
+  speculative non-core harness complexity may be simplified away), and wrap up under the authority rule
+  below. A review already past round 5 when this rule landed applies the short-circuit after its next round.
 - **Escalation & Neon Review-Outcome Authority:**
   - Rounds count from the doc's first round. A redesign inside the doc does not reset the count.
   - **Round 5 empirical short-circuit:** if after 5 rounds the remaining open issues are empirically resolvable (or concern speculative non-core harness/script edge cases after the core is verified), stop deliberating, settle them with the concrete empirical test/measurement or simplify out the speculative scope, and wrap up immediately.
   - **Round 15 universal hard cap:** if any review has not closed after 15 rounds (including genuinely non-empirical core architecture, policy, or safety findings, or any unresolved non-core HIGH), stop and settle the open findings with a concise tradeoff recommendation. A review already past round 15 when this guide landed escalates after its next round.
-  - **When Gemini 4 Neon (`gemini-4-neon`) is driving the workstream, Neon decides the review outcome directly without asking the maintainer** (whether to fold in named final fixes and approve, approve as-is, accept named findings into the wave plan, rescope, or grant another round). Otherwise, the recorded empirical result closes empirically settled findings, and any remaining gate closure or genuinely non-empirical architecture, policy, or safety tradeoff escalates concisely to the maintainer to decide. In both cases, the doc records the decision.
+  - **When Gemini 4 Neon (`gemini-4-neon`) is driving the workstream, Neon decides the review outcome
+    directly without asking the maintainer** (whether to fold in named final fixes and approve, approve
+    as-is, accept named findings into the wave plan, rescope, or grant another round). Otherwise, the
+    recorded empirical result closes empirically settled findings, and any remaining gate closure or
+    genuinely non-empirical architecture, policy, or safety tradeoff escalates concisely to the maintainer
+    to decide. In both cases, the doc records the decision.
 
 ## 3. Running a Round
 

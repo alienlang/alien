@@ -2,7 +2,12 @@
 
 **One unified architecture for fast, auditable hardware kernels across Alien: pair every hand-tuned SIMD, crypto, DSP, ML, or runtime leaf with a pure portable reference oracle, a fail-closed opt-out switch, a shared Lean 4.36.0 refinement contract, and an automatic cross-tier A/B parity harness.**
 
-> **Clean-Room Design Attribution:** The dual-body verified hardware-leaf convention documented here (pairing a portable reference oracle with an accelerated hardware leaf under a shared formal refinement contract and automated A/B parity testing) was inspired by Anthropic's [`anthropics/rattle`](https://github.com/anthropics/rattle) project (Anthropic PBC, Apache-2.0) and its `asm fn` dual-body pattern. Alien's specification, Lean 4.36.0 proofs, registry, and parity harness are authored 100% clean-room in pure Alien (`.aln`) and Lean 4.36.0 with zero verbatim copying.
+> **Clean-Room Design Attribution:** The dual-body verified hardware-leaf convention documented here
+> (pairing a portable reference oracle with an accelerated hardware leaf under a shared formal refinement
+> contract and automated A/B parity testing) was inspired by Anthropic's
+> [`anthropics/rattle`](https://github.com/anthropics/rattle) project (Anthropic PBC, Apache-2.0) and its
+> `asm fn` dual-body pattern. Alien's specification, Lean 4.36.0 proofs, registry, and parity harness are
+> authored 100% clean-room in pure Alien (`.aln`) and Lean 4.36.0 with zero verbatim copying.
 
 ## Quickstart
 
@@ -43,13 +48,27 @@ Every hardware-accelerated leaf in Alien follows four engineering rules backed b
 1. **Pure Portable Reference Body (`refBody`):** Written in pure `.aln` (or freestanding portable C11 for isolated C-ABI FFI kernels like `ampk_tier_scalar.c`). Defines the canonical semantics on every target (x86-64, AArch64, Wasm32, bare-metal) and executes automatically whenever hardware instructions are unavailable or disabled.
 2. **Accelerated Hardware Leaf (`fastBody`):** Hand-tuned x86-64 (AES-NI, VAES, VPCLMULQDQ, SHA-NI, AVX2, BMI2/ADX, AVX-512), AArch64 (NEON, AES/PMULL, SHA2, DotProd, I8MM), Wasm SIMD128, or GPU/Metal kernel.
 3. **Fail-Closed Capability Probe + Opt-Out Switch:** Runtime feature probing (CPUID, Linux `AT_HWCAP`, or explicit tier selector) paired with a deterministic opt-out switch (`ALIEN_NO_HW_AEAD`, `ALIEN_NO_SHA_NI`, `ALIEN_NO_HW_SHA`, `ALIEN_NO_HW_ECC`, `ALIEN_NO_HW_PQC`, `ALIEN_NO_HW_MEDIA`, `ALIEN_NO_AVX2`, `ALIEN_ML_QGEMM_IMPL`, `ampk_find_tier`, `adsp_x64_has_usable_avx2_fma`) that forces fallback onto the lower/portable tier.
-4. **Live Multi-Tier A/B Parity Harness ([`tools/scripts/verify_hw_leaves.aln`](../tools/scripts/verify_hw_leaves.aln)):** Compiles each registered family's test suite and executes hardware and opted-out fallback tiers in a sanitized environment rooted at the checkout directory (clearing all 26 inherited opt-out and runtime-override variables before each run so parent shells cannot silently degrade hardware runs), checking exact outputs, live HW dispatch telemetry on the 5 instrumented families (`crypto-aead-gcm-siv`, `media-simd-r5`, `audio-rt-dsp`, `ml-cpu-fused-quant`, `alien-s-rt-bytes`), host `/proc/cpuinfo` ISA-flag gating across all 12 families (recording `[SKIP]` rather than false `[PASS]` when required host flags or optional tools/runners are absent, and failing closed if a probe reports missing ISA support contradicted by `/proc/cpuinfo`), malformed-input rejection where exercised, and zero swallowed `[SKIP]` / `FAIL` records.
+4. **Live Multi-Tier A/B Parity Harness
+   ([`tools/scripts/verify_hw_leaves.aln`](../tools/scripts/verify_hw_leaves.aln)):** Compiles each
+   registered family's test suite and executes hardware and opted-out fallback tiers in a sanitized
+   environment rooted at the checkout directory (clearing all 26 inherited opt-out and runtime-override
+   variables before each run so parent shells cannot silently degrade hardware runs), checking exact
+   outputs, live HW dispatch telemetry on the 5 instrumented families (`crypto-aead-gcm-siv`,
+   `media-simd-r5`, `audio-rt-dsp`, `ml-cpu-fused-quant`, `alien-s-rt-bytes`), host `/proc/cpuinfo` ISA-flag
+   gating across all 12 families (recording `[SKIP]` rather than false `[PASS]` when required host flags or
+   optional tools/runners are absent, and failing closed if a probe reports missing ISA support contradicted
+   by `/proc/cpuinfo`), malformed-input rejection where exercised, and zero swallowed `[SKIP]` / `FAIL`
+   records.
 
 ---
 
 ## 2. Shared Lean 4.36.0 Formal Contract
 
-[`bench/verify/alien_s/DualBodyLeafContract.lean`](../bench/verify/alien_s/DualBodyLeafContract.lean) is a standalone `Init`-only Lean 4.36.0 module (zero project-local imports, **20 public theorems**, `0 sorry`, `0 custom axioms`, using only Lean's standard `propext`, `Classical.choice`, and `Quot.sound`, compiled with `-DwarningAsError=true` and checked 1-to-1 with `#print axioms` and SHA-256 statement pins in [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) and `make verify-alien-s-extract`).
+[`bench/verify/alien_s/DualBodyLeafContract.lean`](../bench/verify/alien_s/DualBodyLeafContract.lean) is a
+standalone `Init`-only Lean 4.36.0 module (zero project-local imports, **20 public theorems**, `0 sorry`,
+`0 custom axioms`, using only Lean's standard `propext`, `Classical.choice`, and `Quot.sound`, compiled with
+`-DwarningAsError=true` and checked 1-to-1 with `#print axioms` and SHA-256 statement pins in
+[`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) and `make verify-alien-s-extract`).
 
 It provides reusable conditional refinement and dispatch laws that future and refactored pillar proofs can import and instantiate:
 
@@ -87,7 +106,12 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Fast:** [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln), [`src/comp/xa_comp_aead_simd_x64.aln`](../src/comp/xa_comp_aead_simd_x64.aln), [`src/comp/xa_comp_aead_a64.aln`](../src/comp/xa_comp_aead_a64.aln)
   - **Probe / Switch:** `rt_aead_hw_probe` (`ALIEN_NO_HW_AEAD={unset,3,2,1}`)
   - **Domain Lean Proofs:** `AesCtExtractedProof.lean`, `ChaChaGhashExtractedProof.lean`, `Poly1305ExtractedProof.lean` (kernel-checked by `make verify-crypto`)
-  - **Live Harness Check:** [`tests/crypto/hw_aead_v2_test.aln`](../tests/crypto/hw_aead_v2_test.aln) (`--call main` 222 checks covering NIST GCM, RFC 8452 AES-GCM-SIV, RFC 8439 ChaCha20-Poly1305, AES modes, AAD tamper rejection, OpenSSL 3.5.9 pinned sweep, and CPU-flag-pinned live `MBPS` HW-vs-portable throughput separation on `hw-auto` vs `=1`, failing closed if the host advertises AES/CLMUL without HW separation or reporting `[SKIP]` if absent; plus `--call digests-quick` 328 lengths and `--call aes-modes` bit-exact across all 4 tiers)
+  - **Live Harness Check:** [`tests/crypto/hw_aead_v2_test.aln`](../tests/crypto/hw_aead_v2_test.aln)
+    (`--call main` 222 checks covering NIST GCM, RFC 8452 AES-GCM-SIV, RFC 8439 ChaCha20-Poly1305, AES
+    modes, AAD tamper rejection, OpenSSL 3.5.9 pinned sweep, and CPU-flag-pinned live `MBPS` HW-vs-portable
+    throughput separation on `hw-auto` vs `=1`, failing closed if the host advertises AES/CLMUL without HW
+    separation or reporting `[SKIP]` if absent; plus `--call digests-quick` 328 lengths and
+    `--call aes-modes` bit-exact across all 4 tiers)
 - **`crypto-cbc-stream`** (bit-exact):
   - **Ref:** [`lib/crypto_stream.aln`](../lib/crypto_stream.aln), `lib/crypto_aes_ct.aln`, [`src/air/rt/xa_air_rt_w1_data_sha1.aln`](../src/air/rt/xa_air_rt_w1_data_sha1.aln)
   - **Fast:** [`src/be/x64/xa_be_x64.aln`](../src/be/x64/xa_be_x64.aln), `src/comp/xa_comp_aead_a64.aln`
@@ -126,7 +150,11 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Fast:** [`lib/audio_rt/emit_x64.aln`](../lib/audio_rt/emit_x64.aln), [`lib/audio_rt/emit_a64.aln`](../lib/audio_rt/emit_a64.aln), [`lib/audio_rt/emit_wasm.aln`](../lib/audio_rt/emit_wasm.aln), [`lib/audio_rt/emit_c11.aln`](../lib/audio_rt/emit_c11.aln), [`ext/audio_rt/adsp_oracle_x64.h`](../ext/audio_rt/adsp_oracle_x64.h), [`ext/audio_rt/adsp_fp_a64.h`](../ext/audio_rt/adsp_fp_a64.h)
   - **Probe / Switch:** `adsp_x64_has_usable_avx2_fma` (live AVX2/FMA dispatch + SSE2 fallback wrapper)
   - **Domain Lean Proofs:** `AdspCertificates.lean`, `AdspPhase2.lean`, `AdspPhase3.lean` (via `make verify-audio-rt`)
-  - **Live Harness Check:** [`tests/audio_rt/x64_oracle_test.aln`](../tests/audio_rt/x64_oracle_test.aln) with failure-first, CPU-flag-gated classification across stdout and stderr (checking exit code `0`, trailing `"0"` return code, zero `FAIL`, failing closed if an `AVX`+`AVX2`+`FMA`+`XSAVE` host reports `lacks AVX2/FMA`, and requiring a single line starting with exact `TIMING_W1_BIQUAD8_128FR:` carrying exact single-occurrence whitespace-delimited `direct_x64=<pos>ns` and `c11_avx2=<pos>ns` values)
+  - **Live Harness Check:** [`tests/audio_rt/x64_oracle_test.aln`](../tests/audio_rt/x64_oracle_test.aln)
+    with failure-first, CPU-flag-gated classification across stdout and stderr (checking exit code `0`,
+    trailing `"0"` return code, zero `FAIL`, failing closed if an `AVX`+`AVX2`+`FMA`+`XSAVE` host reports
+    `lacks AVX2/FMA`, and requiring a single line starting with exact `TIMING_W1_BIQUAD8_128FR:` carrying
+    exact single-occurrence whitespace-delimited `direct_x64=<pos>ns` and `c11_avx2=<pos>ns` values)
 
 ### Mobile Media & Codecs (`pillar = media_mobile`, 2 families)
 
@@ -141,7 +169,13 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Fast:** `src/be/x64/xa_be_x64_leaf.aln`, `src/be/a64/xa_be_a64_prog_b.aln`, `ext/media_mobile/core/amm_core.c`
   - **Probe / Switch:** `rt_media_hw_probe` (`ALIEN_NO_HW_MEDIA={unset,3,2,1}`)
   - **Domain Lean Proofs:** `bench/verify/media/MediaProofs.lean` (via `make verify-media`)
-  - **Live Harness Check:** [`tests/media/r5_simd_test.aln`](../tests/media/r5_simd_test.aln) verifying per-leaf CPU-flag-pinned live dispatch across ALL 4 tiers (`hw-auto`, `ALIEN_NO_HW_MEDIA=3`, `=2`, and `=1`) matching `rt_media_hw_probe` (on x86-64 AVX2: `hw-auto` and `=3` report 4/4 `hw=1`, `=2` reports SSSE3 2/4 `hw=1` + 2/4 `hw=0`, and `=1` reports 4/4 `hw=0`; on x86-64 SSSE3-only: `hw-auto`/`=3`/`=2` report SSSE3 and `=1` reports portable; on AArch64 ASIMD/NEON: `hw-auto`/`=3`/`=2` report 4/4 `hw=1` and `=1` reports portable; on SSE2-only/non-SIMD hosts: all 4 legs must report portable `hw=0` and identical digests before emitting `[SKIP]`) with byte-identical `MEDIA_R5_SIMD_OK <sha256>` across all 4 tiers
+  - **Live Harness Check:** [`tests/media/r5_simd_test.aln`](../tests/media/r5_simd_test.aln) verifying
+    per-leaf CPU-flag-pinned live dispatch across ALL 4 tiers (`hw-auto`, `ALIEN_NO_HW_MEDIA=3`, `=2`, and
+    `=1`) matching `rt_media_hw_probe` (on x86-64 AVX2: `hw-auto` and `=3` report 4/4 `hw=1`, `=2` reports
+    SSSE3 2/4 `hw=1` + 2/4 `hw=0`, and `=1` reports 4/4 `hw=0`; on x86-64 SSSE3-only: `hw-auto`/`=3`/`=2`
+    report SSSE3 and `=1` reports portable; on AArch64 ASIMD/NEON: `hw-auto`/`=3`/`=2` report 4/4 `hw=1` and
+    `=1` reports portable; on SSE2-only/non-SIMD hosts: all 4 legs must report portable `hw=0` and identical
+    digests before emitting `[SKIP]`) with byte-identical `MEDIA_R5_SIMD_OK <sha256>` across all 4 tiers
 
 ### Machine Learning (`pillar = ml`, 2 families)
 
@@ -156,7 +190,18 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Fast:** [`ext/ml/rt_cpu_fused_ops.h`](../ext/ml/rt_cpu_fused_ops.h), [`ext/ml/rt_qdecode.h`](../ext/ml/rt_qdecode.h), [`ext/ml/rt_qdecode_loop.h`](../ext/ml/rt_qdecode_loop.h), `ext/ml/rt_metal_ops.m`
   - **Probe / Switch:** `rt_qd_tier` (`ALIEN_ML_QGEMM_IMPL={avx512,avx2,scalar}`)
   - **Domain Lean Proofs:** [`bench/verify/ml/QuantBoundProofs.lean`](../bench/verify/ml/QuantBoundProofs.lean) (via `make verify-ml`)
-  - **Live Harness Check:** Always validates daemon source-and-ISA SHA-256 freshness via `rt/rt-build-daemon` (rebuilding automatically whenever any `ext/ml/*.c|*.h|*.m` changes, or emitting `[SKIP]` if no C11 compiler is installed), then runs [`tests/ml/m14_qdecode_ggml_test.aln`](../tests/ml/m14_qdecode_ggml_test.aln) with an explicit `--rt-bin <path>` (with `ALIEN_ML_RT`, `ALIEN_ML_RT_BIN`, `ALIEN_TEST_RT_BIN`, and `ALIEN_ML_RT_LIBRARY` all stripped) verifying bit-identical QGEMM and decode `PAGED_ATTN` tensors across `best`, `ALIEN_ML_QGEMM_IMPL=avx2`, `ALIEN_ML_QGEMM_IMPL=scalar`, and `1/3/4/8` threads, bounded Q8/Q4 GGUF logit deltas vs FP32, and malformed-request rejection; paired with both `nm` compiled-kernel inspection on that exact `alien-ml-rt` binary (`rt_qd_panel_avx2`, `rt_qd_gemv2_vnni_ex`, `rt_qd_panel_scalar`, reporting `[SKIP]` if `nm` is absent) and a live Q8_0 QGEMM probe verifying live daemon `INFO` (`cpu_fused=1`, `cpu_avx512=1`), bit-identical QGEMM SHA-256 digests, and real VNNI / AVX2 / scalar timing separation fail-closed on SIMD hosts
+  - **Live Harness Check:** Always validates daemon source-and-ISA SHA-256 freshness via
+    `rt/rt-build-daemon` (rebuilding automatically whenever any `ext/ml/*.c|*.h|*.m` changes, or emitting
+    `[SKIP]` if no C11 compiler is installed), then runs
+    [`tests/ml/m14_qdecode_ggml_test.aln`](../tests/ml/m14_qdecode_ggml_test.aln) with an explicit
+    `--rt-bin <path>` (with `ALIEN_ML_RT`, `ALIEN_ML_RT_BIN`, `ALIEN_TEST_RT_BIN`, and `ALIEN_ML_RT_LIBRARY`
+    all stripped) verifying bit-identical QGEMM and decode `PAGED_ATTN` tensors across `best`,
+    `ALIEN_ML_QGEMM_IMPL=avx2`, `ALIEN_ML_QGEMM_IMPL=scalar`, and `1/3/4/8` threads, bounded Q8/Q4 GGUF
+    logit deltas vs FP32, and malformed-request rejection; paired with both `nm` compiled-kernel inspection
+    on that exact `alien-ml-rt` binary (`rt_qd_panel_avx2`, `rt_qd_gemv2_vnni_ex`, `rt_qd_panel_scalar`,
+    reporting `[SKIP]` if `nm` is absent) and a live Q8_0 QGEMM probe verifying live daemon `INFO`
+    (`cpu_fused=1`, `cpu_avx512=1`), bit-identical QGEMM SHA-256 digests, and real VNNI / AVX2 / scalar
+    timing separation fail-closed on SIMD hosts
 
 ### Typed Alien-S Runtime Leaves (`pillar = alien_s`, 1 family)
 
@@ -165,7 +210,27 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Fast:** `src/xa_air_rt_w1_data_hamt_a.aln`, `src/air/rt/xa_air_rt_pal.aln`
   - **Probe / Switch:** `rt_d_pal_no_avx2` (`ALIEN_NO_AVX2=1 ALIEN_NO_SSE42=1 ALIEN_NO_AVX512=1`)
   - **Domain Lean Proofs:** `ExtractedRuntimeLeaves.lean`, `RuntimeLeavesProofs.lean`, `DualBodyLeafContract.lean` (kernel-checked with byte-exact `--check` freshness by `make verify-alien-s-extract`)
-  - **Live Harness Check:** [`tests/alien_s/alien_s_data_diff.aln`](../tests/alien_s/alien_s_data_diff.aln) plus an inline cross-target probe directly exercising `rt_w1d_eq_bytes_raw` across ALL 131 lengths `0..130` (via distinct-backing `(equal (list sa) (list sb))` entering `rt_w1d_eq_rec`), public `map-get-or` + `slice-eq`, `rt_w1d_cmp_bytes` across all `0..130` lengths + high-byte `0x80 < 0xff` (via `map-keys`), `rt_w1n_scan_dec_exp` across 7 individually verified `f64` strings (4 exact IEEE-754 rational ties at `+15`, `-308`, `+0`, `+308` plus 3 near-midpoint cases), `u8-vec-find` (`rt_w1d_find_byte_words`), and multi-byte `string-find`, verifying byte-identical output across x86-64 AVX2, x86-64 SSE2 (isolated `ALIEN_NO_AVX2=1`, full `ALIEN_NO_AVX2=1 ALIEN_NO_SSE42=1 ALIEN_NO_AVX512=1`, and isolated `ALIEN_FORCE_NO_FMA3=1`), AArch64 under `qemu-aarch64` (NEON `rt_w1d_cmp_bytes` + portable `rt_w1d_eq_bytes_raw`/`rt_w1n_scan_dec_exp`), and Wasm32 `--wasm-no-simd` under `node` (portable `rt_w1d_eq_bytes_raw`, `rt_w1d_cmp_bytes`, `rt_w1n_scan_dec_exp`, and `rt_w1d_find_byte_words` with zero SIMD ops); additionally verifies live x86-64 AVX+AVX2+FMA+XSAVE capability (`avx`, `avx2`, `fma`, `xsave` matching `m4b_detect_cpu_features`) and live `gdb` dispatch divergence proving `auto` enters BOTH `rt_w1x_cmp_bytes_avx` and `rt_w1x_eq_bytes_avx_val` (`> 0` hits) while isolated `ALIEN_NO_AVX2=1` (never bundled with `ALIEN_NO_AVX512=1` or `ALIEN_NO_SSE42=1`) and isolated `ALIEN_FORCE_NO_FMA3=1` each record `0` hits (failing closed if `auto` matches forced-off on an AVX+AVX2+FMA+XSAVE host or if either isolated switch enters AVX2, and skipping cleanly if AVX+AVX2+FMA+XSAVE or `gdb` is absent), plus native sandboxed `--jit-aln --run test-u8-vec-find-sandbox-fuel` directly entering Lean-extracted `rt_w1d_find_byte_raw` (sandbox mode 2). AArch64 and Wasm32 legs run independently when available and record `[SKIP]` if `qemu-aarch64` or `node` is absent
+  - **Live Harness Check:** [`tests/alien_s/alien_s_data_diff.aln`](../tests/alien_s/alien_s_data_diff.aln)
+    plus an inline cross-target probe directly exercising `rt_w1d_eq_bytes_raw` across ALL 131 lengths
+    `0..130` (via distinct-backing `(equal (list sa) (list sb))` entering `rt_w1d_eq_rec`), public
+    `map-get-or` + `slice-eq`, `rt_w1d_cmp_bytes` across all `0..130` lengths + high-byte `0x80 < 0xff` (via
+    `map-keys`), `rt_w1n_scan_dec_exp` across 7 individually verified `f64` strings (4 exact IEEE-754
+    rational ties at `+15`, `-308`, `+0`, `+308` plus 3 near-midpoint cases), `u8-vec-find`
+    (`rt_w1d_find_byte_words`), and multi-byte `string-find`, verifying byte-identical output across x86-64
+    AVX2, x86-64 SSE2 (isolated `ALIEN_NO_AVX2=1`, full
+    `ALIEN_NO_AVX2=1 ALIEN_NO_SSE42=1 ALIEN_NO_AVX512=1`, and isolated `ALIEN_FORCE_NO_FMA3=1`), AArch64
+    under `qemu-aarch64` (NEON `rt_w1d_cmp_bytes` + portable `rt_w1d_eq_bytes_raw`/`rt_w1n_scan_dec_exp`),
+    and Wasm32 `--wasm-no-simd` under `node` (portable `rt_w1d_eq_bytes_raw`, `rt_w1d_cmp_bytes`,
+    `rt_w1n_scan_dec_exp`, and `rt_w1d_find_byte_words` with zero SIMD ops); additionally verifies live
+    x86-64 AVX+AVX2+FMA+XSAVE capability (`avx`, `avx2`, `fma`, `xsave` matching `m4b_detect_cpu_features`)
+    and live `gdb` dispatch divergence proving `auto` enters BOTH `rt_w1x_cmp_bytes_avx` and
+    `rt_w1x_eq_bytes_avx_val` (`> 0` hits) while isolated `ALIEN_NO_AVX2=1` (never bundled with
+    `ALIEN_NO_AVX512=1` or `ALIEN_NO_SSE42=1`) and isolated `ALIEN_FORCE_NO_FMA3=1` each record `0` hits
+    (failing closed if `auto` matches forced-off on an AVX+AVX2+FMA+XSAVE host or if either isolated switch
+    enters AVX2, and skipping cleanly if AVX+AVX2+FMA+XSAVE or `gdb` is absent), plus native sandboxed
+    `--jit-aln --run test-u8-vec-find-sandbox-fuel` directly entering Lean-extracted `rt_w1d_find_byte_raw`
+    (sandbox mode 2). AArch64 and Wasm32 legs run independently when available and record `[SKIP]` if
+    `qemu-aarch64` or `node` is absent
 
 ---
 
@@ -183,7 +248,15 @@ It provides reusable conditional refinement and dispatch laws that future and re
    - Verifies 16 positive and skip-classification controls: 6 in-process Lean lexer controls covering valid Lean 4.36.0 syntax (`--`/`/-` comments, strings, raw strings, char literals, Unicode `sorry₁` + `!"{"`, and checked indexing `a[0]'(by omega)` -- noting that canonical `--scan-lean-file` enforces a stricter conservative subset on repo proof files), 7 runtime controls (`DualBodyLeafContract.lean` clean audit, Audio RT SSE2-host skip, Audio RT stderr tool skip, Audio RT pass record, Media R5 full 4-leaf `hw=1`, Media R5 SSSE3 2-leaf `hw=1` + 2-leaf `hw=0`, and Media R5 full 4-tier AVX2 progression), plus 3 Alien-S dispatch controls (AVX2-without-FMA host cleanly maps to `skip`; AVX+AVX2+FMA+XSAVE host with live `(99,270)` vs `(0,0)` divergence maps to `pass`; live clean compiled binary passes the isolated `ALIEN_NO_AVX2=1` dispatch check).
 3. **Sanitized-Env Multi-Tier A/B Parity:**
    - Clears all 26 Alien hardware opt-out and runtime-override environment variables via `/usr/bin/env -u ...` (including `ALIEN_FORCE_NO_FMA3`, `ALIEN_FORCE_NO_F16C`, `ALIEN_A64_CRC32`, `ALIEN_ML_RT`, `ALIEN_ML_RT_BIN`, `ALIEN_TEST_RT_BIN`, `ALIEN_ML_RT_LIBRARY`, and `ALIEN_ML_THREADS`) before applying each tier's overrides, then runs all 12 registered families:
-     - **Live HW execution telemetry + host CPU-flag checks (5 families):** `crypto-aead-gcm-siv` (live HW/portable MB/s throughput ratio + CPU flags), `media-simd-r5` (all-4-tier per-leaf live `hw=1`/`hw=0` markers + CPU flags), `audio-rt-dsp` (CPU-flag-gated single-line exact-header/exact-key positive `TIMING_W1_BIQUAD8_128FR` ns telemetry), `ml-cpu-fused-quant` (source-hash-validated `rt-build-daemon`, explicit `--rt-bin`, `nm` symbols, live daemon `INFO`, and live Q8_0 QGEMM VNNI/AVX2/scalar timing separation), and `alien-s-rt-bytes` (host AVX+AVX2+FMA+XSAVE capability check + live `gdb` dispatch divergence verifying `auto` enters BOTH `rt_w1x_cmp_bytes_avx` and `rt_w1x_eq_bytes_avx_val` while isolated `ALIEN_NO_AVX2=1` and isolated `ALIEN_FORCE_NO_FMA3=1` record `0` entries).
+     - **Live HW execution telemetry + host CPU-flag checks (5 families):** `crypto-aead-gcm-siv` (live
+       HW/portable MB/s throughput ratio + CPU flags), `media-simd-r5` (all-4-tier per-leaf live
+       `hw=1`/`hw=0` markers + CPU flags), `audio-rt-dsp` (CPU-flag-gated single-line exact-header/exact-key
+       positive `TIMING_W1_BIQUAD8_128FR` ns telemetry), `ml-cpu-fused-quant` (source-hash-validated
+       `rt-build-daemon`, explicit `--rt-bin`, `nm` symbols, live daemon `INFO`, and live Q8_0 QGEMM
+       VNNI/AVX2/scalar timing separation), and `alien-s-rt-bytes` (host AVX+AVX2+FMA+XSAVE capability
+       check + live `gdb` dispatch divergence verifying `auto` enters BOTH `rt_w1x_cmp_bytes_avx` and
+       `rt_w1x_eq_bytes_avx_val` while isolated `ALIEN_NO_AVX2=1` and isolated `ALIEN_FORCE_NO_FMA3=1`
+       record `0` entries).
      - **Host CPU-flag-gated live A/B parity (7 families):** `crypto-cbc-stream`, `crypto-sha256`, `crypto-sha512`, `crypto-ecc-25519-p256`, `crypto-pqc-ntt-keccak`, `media-simd-r4`, and `ml-mobile-cpu-tiers` (checking host `/proc/cpuinfo` ISA flags + live `hw-auto` vs opt-out / cross-target output parity, recording `[SKIP]` rather than false `[PASS]` when required host ISA flags or cross-target runners are absent).
 4. **Standalone Lean 4 Contract Kernel Check (`--with-lean`):**
    - Resolves the Lean 4 binary once via `sh/find-lean`, reports its exact live `--version`, and runs the compiled `run_verify` binary with `--verify-acr-file bench/verify/alien_s/DualBodyLeafContract.lean --lean <lean-bin>` (enforcing the strict Init-only import allowlist, 9/9 frozen core definition SHA-256 pins, 20/20 frozen theorem statement SHA-256 pins, `0 sorry`, and standard axioms only).

@@ -456,11 +456,28 @@ See the **[AlienMVC User Guide](mvc.md)**, **[Alien App Builder Guide](app-build
 
 ## 15. Desktop Service Calls (`ui_*`, Profile Bit 128)
 
-Applications running on the `T3` desktop profile call the composite desktop driver ([`lib/os/ui_svc.aln`](../lib/os/ui_svc.aln), profile `127 | 128 = 255`) through Tier 2 typed wrappers in [`lib/os/ui_sys.aln`](../lib/os/ui_sys.aln) (`OS-PROFILE-DESKTOP = 128`; [`lib/os/sys.aln`](../lib/os/sys.aln) and `os-profile-all = 127` stay unchanged). Stateful JSON transport over `os_k_boot` / `os_k_exec` / `os_k_read` (`ui_version = 1`) lives in [`lib/os/ui_service.aln`](../lib/os/ui_service.aln) without modifying [`lib/os/service.aln`](../lib/os/service.aln). Full protocol semantics and error precedence live in [AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md) Sections 3.3-3.5 and Appendix C.
+Applications running on the `T3` desktop profile call the composite desktop driver
+([`lib/os/ui_svc.aln`](../lib/os/ui_svc.aln), profile `127 | 128 = 255`) through Tier 2 typed wrappers in
+[`lib/os/ui_sys.aln`](../lib/os/ui_sys.aln) (`OS-PROFILE-DESKTOP = 128`;
+[`lib/os/sys.aln`](../lib/os/sys.aln) and `os-profile-all = 127` stay unchanged). Stateful JSON transport
+over `os_k_boot` / `os_k_exec` / `os_k_read` (`ui_version = 1`) lives in
+[`lib/os/ui_service.aln`](../lib/os/ui_service.aln) without modifying
+[`lib/os/service.aln`](../lib/os/service.aln). Full protocol semantics and error precedence live in
+[AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md) Sections 3.3-3.5 and
+Appendix C.
 
-- **Surfaces & buffers:** `svc-ui-surface-create`, `svc-ui-buf-reserve` (`FRAME` or `AUDIO` transfer primitive), `svc-ui-commit` (`FMT-COMPACT` or reserved `FMT-PIXEL` with seqlock `DisplayCopySlot` publication), `svc-ui-surface-geometry`, `svc-ui-surface-reserve-rects`, `svc-ui-surface-derive` (fenced cross-domain derivation with recipient provenance merge), `svc-ui-surface-destroy`, `svc-ui-surface-revoke`, `svc-ui-configure-ack`, and `svc-ui-object-tile` (in-sink `dom=17` decode without exposing pixels).
+- **Surfaces & buffers:** `svc-ui-surface-create`, `svc-ui-buf-reserve` (`FRAME` or `AUDIO` transfer
+  primitive), `svc-ui-commit` (`FMT-COMPACT` or reserved `FMT-PIXEL` with seqlock `DisplayCopySlot`
+  publication), `svc-ui-surface-geometry`, `svc-ui-surface-reserve-rects`, `svc-ui-surface-derive` (fenced
+  cross-domain derivation with recipient provenance merge), `svc-ui-surface-destroy`,
+  `svc-ui-surface-revoke`, `svc-ui-configure-ack`, and `svc-ui-object-tile` (in-sink `dom=17` decode without
+  exposing pixels).
 - **Input & focus:** `svc-ui-input-recv` (cursor-retiring transient read over `ev_seq`, exempt from replay and reset-generation checks) and `svc-ui-focus-request` (gesture-gated Root 9).
-- **Consent & Photo Picker:** `svc-ui-consent-request` (two-stage Root 12 admission with TCB disclosure fit check), `svc-ui-consent-poll` (non-destructive outcome read; `ERR_PERM` for foreign handles before global fence checks), `svc-ui-result-read` (full result read for minimal fallback records), `svc-ui-tile-export` (owner-only candidate export gated by AlienFS `A14` sink `16`), `svc-ui-consent-complete` (owner Root 13 completion arming the `P4` publication ticket), and `svc-ui-sys-confirm-request` (`os.init` only).
+- **Consent & Photo Picker:** `svc-ui-consent-request` (two-stage Root 12 admission with TCB disclosure fit
+  check), `svc-ui-consent-poll` (non-destructive outcome read; `ERR_PERM` for foreign handles before global
+  fence checks), `svc-ui-result-read` (full result read for minimal fallback records), `svc-ui-tile-export`
+  (owner-only candidate export gated by AlienFS `A14` sink `16`), `svc-ui-consent-complete` (owner Root 13
+  completion arming the `P4` publication ticket), and `svc-ui-sys-confirm-request` (`os.init` only).
 - **Media & speaker:** `svc-ui-media-place` (protected camera preview bound to requester window), `svc-ui-media-recv` (Root 14 + `AOSCP1` capture permit + DMA freeze + atomic `os-acc-hwm-recv` merge), `svc-ui-media-close` (power-off and indicator linger), and `svc-ui-audio-play` (48 kHz 16-bit PCM with per-source queue isolation and generation-fenced flush).
 - **Inspector & confinement:** `svc-ui-inspect` (cursor-paginated `< 8 KiB` redacted metadata for `dom=11` only), `svc-ui-inspect-revoke` (TCB-confirmed single-target revocation request), `svc-ui-clock-now`, and `svc-ui-sched-yield`. Domains `11` (Inspector) and `17` (`ui-decode`) enforce permanent confinement; `T0..T2` profiles link `0 B` of desktop modules.
 

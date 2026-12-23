@@ -1,6 +1,11 @@
 # Alien CLI & Tooling Reference
 
-This page is the complete operational reference for building, testing, compiling across all 12 targets (10 hosted native/Wasm32 plus 2 freestanding bare-metal), optimizing, formatting, rendering, profiling, and debugging Alien programs (including the Alien-native LSP [`tools/scripts/alien-lsp.aln`](../tools/scripts/alien-lsp.aln), flamegraph profiler [`tools/scripts/alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln), and shrinking property tester [`tools/scripts/alien-prop.aln`](../tools/scripts/alien-prop.aln)).
+This page is the complete operational reference for building, testing, compiling across all 12 targets (10
+hosted native/Wasm32 plus 2 freestanding bare-metal), optimizing, formatting, rendering, profiling, and
+debugging Alien programs (including the Alien-native LSP
+[`tools/scripts/alien-lsp.aln`](../tools/scripts/alien-lsp.aln), flamegraph profiler
+[`tools/scripts/alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln), and shrinking property tester
+[`tools/scripts/alien-prop.aln`](../tools/scripts/alien-prop.aln)).
 
 > **Related docs:** [README](../README.md) · [Language Guide](language-guide.md) · [Concurrency Guide](concurrency-guide.md) · [ACR Reference](acr.md) · [API Reference](api-reference.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmarks & Charts](benchmarks.md) · [AIR Spec](air.md)
 
@@ -64,15 +69,53 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make all`:**
   - Builds `build/alien-compiler` (**Stage-2 == Stage-3 fixed point**: Stage 1 via C Stage-0 VM, Stage 2 via Stage 1, Stage 3 via Stage 2; Stage 2 and Stage 3 are byte-identical).
   - Builds all 17 native tools (`build/alien*`) and incrementally re-renders changed curated showcase examples (`examples/*.aln` and `examples/tutorial/*.aln`) into [`docs/rendered/`](rendered/README.md) (pass `NO_RENDER=1` to skip rendering).
-- **`make render-src` (`make render-examples`):** Incrementally re-renders the curated showcase examples (`examples/*.aln` and `examples/tutorial/*.aln`) into all 10 syntaxes (starting with `alien-h`) under [`docs/rendered/`](rendered/README.md) via [`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (`RENDER_JOBS=4`; pass `--all --out-dir /tmp/...` to render [`src/`](../src/), [`tools/`](../tools/), and [`lib/`](../lib/) locally, or override languages with `$RENDER_LANGS` / `--langs`).
+- **`make render-src` (`make render-examples`):** Incrementally re-renders the curated showcase examples
+  (`examples/*.aln` and `examples/tutorial/*.aln`) into all 10 syntaxes (starting with `alien-h`) under
+  [`docs/rendered/`](rendered/README.md) via
+  [`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (`RENDER_JOBS=4`; pass
+  `--all --out-dir /tmp/...` to render [`src/`](../src/), [`tools/`](../tools/), and [`lib/`](../lib/)
+  locally, or override languages with `$RENDER_LANGS` / `--langs`).
 - **`make compiler`:** Builds `build/alien-compiler` from `build/xa_compiler_all.aln`, verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point.
-- **`make build/alien-compiler-selftest`:** Builds the on-demand Linux selftest compiler (`build/alien-compiler-selftest`) by combining `build/xa_compiler_all.aln` with the 19 compiler unit-selftest modules under [`tests/compiler/selftest/`](../tests/compiler/selftest/) (keeping selftest fixtures out of the shipped `build/alien-compiler` binary and Stage-1/2/3 bootstrap). Built automatically by `make test`, `make check`, Linux `make test-mt`, `alien-test`, and `tk/resolve-selftest-compiler` (override with `SELFTEST_COMPILER=/path/to/bin`; on macOS, selftests dispatch via [`tests/multi_target/darwin_portable_test.aln`](../tests/multi_target/darwin_portable_test.aln)).
+- **`make build/alien-compiler-selftest`:** Builds the on-demand Linux selftest compiler
+  (`build/alien-compiler-selftest`) by combining `build/xa_compiler_all.aln` with the 19 compiler
+  unit-selftest modules under [`tests/compiler/selftest/`](../tests/compiler/selftest/) (keeping selftest
+  fixtures out of the shipped `build/alien-compiler` binary and Stage-1/2/3 bootstrap). Built automatically
+  by `make test`, `make check`, Linux `make test-mt`, `alien-test`, and `tk/resolve-selftest-compiler`
+  (override with `SELFTEST_COMPILER=/path/to/bin`; on macOS, selftests dispatch via
+  [`tests/multi_target/darwin_portable_test.aln`](../tests/multi_target/darwin_portable_test.aln)).
 - **`make compiler-fast`:** Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch.
-- **`make stdlib-cache`:** Prebuilds opt-in Linux ELF64 (`x86_64-linux` / `aarch64-linux`) FD-anchored HMAC `XAOA` + `ALNXIS1` stdlib artifacts into `STDLIB_CACHE_DIR` (default `~/.cache/alien-stdlib`, mode `0700`) for use with `--stdlib-cache <dir>` / `ALIEN_STDLIB_CACHE` (`--no-stdlib-cache`, `ALIEN_NO_STDLIB_CACHE=1`, `--stdlib-cache-strict`, `--stdlib-cache-verify-ir`). `alien` and direct `alien-link --stdlib-cache` share one strict option allowlist (any other option, including `--acr`/`--acr-coop`, `-g`, `--verify-ir`, `-Os` and `--gc-size`, takes a typed bypass with zero cache I/O; ACR builds are not served from the cache). Outcomes are typed: a miss compiles and publishes; a tampered entry, or a memo-bound owner-only `0500` pinned compiler snapshot that was modified or cannot be opened (deleted, mode `000`), fails closed under `--stdlib-cache-strict` and otherwise takes the true raw whole-program route (`"stdlib_cache_active": false` in `--json`, never repaired); a byte-identical compiler at another path reuses the existing digest-named snapshot inode (published with no-clobber `sys-rename-noreplace`, never replaced), and a symlinked or foreign store entry is reported as that entry; a macro invocation at top level, inside a top-level `(progn ...)`, or in a `(module ...)` body (possible expansion-installed bindings) or a genuine interface-slice limitation (the compiler's leading `[xif-unsupported]` error class, negative-cached per closure) takes the typed raw-source bypass with direct `-O2` output. `alien-link` reports every bypass/fallback with the reserved exit status `3`, the only signal `alien` uses to take the raw route. The store and the HMAC key's directory are opened `O_DIRECTORY|O_NOFOLLOW` and their ancestors validated through `openat("..")` walks; the key (never inside the store) is read through an `fd-openat` descriptor. One cached `_runtime.xao10` per compiler snapshot and flags serves every program: its JIT and custom-CLI `_start` variants come from post-expansion compiled facts, and every parallelism-dependent alias (single-threaded locks, interner, soft constant freeze, futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if the final live set needs a family the selection did not see.
+- **`make stdlib-cache`:** Prebuilds opt-in Linux ELF64 (`x86_64-linux` / `aarch64-linux`) FD-anchored HMAC
+  `XAOA` + `ALNXIS1` stdlib artifacts into `STDLIB_CACHE_DIR` (default `~/.cache/alien-stdlib`, mode `0700`)
+  for use with `--stdlib-cache <dir>` / `ALIEN_STDLIB_CACHE` (`--no-stdlib-cache`,
+  `ALIEN_NO_STDLIB_CACHE=1`, `--stdlib-cache-strict`, `--stdlib-cache-verify-ir`). `alien` and direct
+  `alien-link --stdlib-cache` share one strict option allowlist (any other option, including
+  `--acr`/`--acr-coop`, `-g`, `--verify-ir`, `-Os` and `--gc-size`, takes a typed bypass with zero cache
+  I/O; ACR builds are not served from the cache). Outcomes are typed: a miss compiles and publishes;
+  a tampered entry, or a memo-bound owner-only `0500` pinned compiler snapshot that was modified or cannot
+  be opened (deleted, mode `000`), fails closed under `--stdlib-cache-strict` and otherwise takes the true
+  raw whole-program route (`"stdlib_cache_active": false` in `--json`, never repaired); a byte-identical
+  compiler at another path reuses the existing digest-named snapshot inode (published with no-clobber
+  `sys-rename-noreplace`, never replaced), and a symlinked or foreign store entry is reported as that entry;
+  a macro invocation at top level, inside a top-level `(progn ...)`, or in a `(module ...)` body (possible
+  expansion-installed bindings) or a genuine interface-slice limitation (the compiler's leading
+  `[xif-unsupported]` error class, negative-cached per closure) takes the typed raw-source bypass with
+  direct `-O2` output. `alien-link` reports every bypass/fallback with the reserved exit status `3`, the
+  only signal `alien` uses to take the raw route. The store and the HMAC key's directory are opened
+  `O_DIRECTORY|O_NOFOLLOW` and their ancestors validated through `openat("..")` walks; the key (never inside
+  the store) is read through an `fd-openat` descriptor. One cached `_runtime.xao10` per compiler snapshot
+  and flags serves every program: its JIT and custom-CLI `_start` variants come from post-expansion compiled
+  facts, and every parallelism-dependent alias (single-threaded locks, interner, soft constant freeze,
+  futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if
+  the final live set needs a family the selection did not see.
 - **`make tools`:** Builds all 17 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
 - **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 261 modules in `COMPILER_MODULES` (`241` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
-- **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite ([`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering core `alien-test` phases, core `lib/` suites, the full AlienDB runner, AlienDW, AlienBrowser, AlienWeb, AlienMVC, AlienACR, AlienFS, and AlienNet inside `--network=none` containers (loopback `127.0.0.1` only, zero external network or DNS calls; typical warm-build target at `QUICK_TEST_JOBS=4` is ~2 to 3 minutes wall time and ~1.5 GiB peak process RSS).
+- **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
+  ([`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering core
+  `alien-test` phases, core `lib/` suites, the full AlienDB runner, AlienDW, AlienBrowser, AlienWeb,
+  AlienMVC, AlienACR, AlienFS, and AlienNet inside `--network=none` containers (loopback `127.0.0.1` only,
+  zero external network or DNS calls; typical warm-build target at `QUICK_TEST_JOBS=4` is ~2 to 3 minutes
+  wall time and ~1.5 GiB peak process RSS).
 - **`make test-mt`:** Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin).
 - **`make test-darwin-full`:** On Apple Silicon macOS hosts, runs a cold bootstrap verifying byte-exact Stage-2 == Stage-3 Mach-O objects, `alien-test --only 0`, `make render-src`, and portable `build/alien-test` suites.
 - **`make test-lib` / `test-lib-fast`:**
@@ -84,7 +127,32 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make test-db` / `test-dw` / `test-dw-stream`:** Runs the parallel AlienDB suites ([`tests/db/run_all_db_tests.aln`](../tests/db/run_all_db_tests.aln)), the AlienDW warehouse suite (`tests/run_pkg_test.aln dw`), or the C11 `rt_dw_stream` host test (`test-dw-stream`).
 - **`make test-touch` / `test-touch-kit` / `test-browser` / `test-ml-cpu`:** Runs the consolidated AlienTouch ([`tests/touch/run_touch_tests.aln`](../tests/touch/run_touch_tests.aln)), opt-in AlienTouch Kit ([`tests/touch_kit/run_touch_kit_tests.aln`](../tests/touch_kit/run_touch_kit_tests.aln)), AlienBrowser ([`tests/browser/run_browser_tests.aln`](../tests/browser/run_browser_tests.aln)), or parallel Alien-ML CPU fast (`tests/ml/run_ml_tests.aln --fast cpu`) regression suites.
 - **`make ml-runtime`:** Builds the native Alien-ML host-device runtime (`alien-ml-rt` and `libalien_ml_rt.so`).
-  - **PTX packing & Pure-Alien overlays:** `make ml-runtime` emits build-time Pure-Alien PTX overlays (`ext/ml/build/*_ptx.h`, controlled by `ML_GEN_PTX ?= 1`, via [`ext/ml/kernels/emit_ml_ptx.aln`](../ext/ml/kernels/emit_ml_ptx.aln)), Pure-Alien Vulkan SPIR-V 1.0 overlays (`ext/ml/build/rt_vulkan_spirv_gen.h` + freestanding Typed Alien-S verifier `ext/ml/build/vulkan_spirv_leaves.o`, controlled independently by `ML_GEN_SPIRV ?= 1`, via `--only vulkan-spirv`), and Pure-Alien Metal MSL overlays (`ext/ml/build/rt_metal_msl_gen.h`, controlled independently by `ML_GEN_MSL ?= 1`, via `--only metal-msl`), and runs [`tools/scripts/pack-ptx.aln`](../tools/scripts/pack-ptx.aln) through `build/alien-run`, compiling both binaries from a generated overlay (`ext/ml/build/ptx_z/`, with `MANIFEST.txt` and the `rt_ptxz_pool.h` blob registry) in which every large embedded PTX literal is an LZMA blob; [`ext/ml/rt_ptx_codec.h`](../ext/ml/rt_ptx_codec.h) (backed by freestanding Typed Alien-S [`ext/ml/rt_ptx_codec_leaves.aln`](../ext/ml/rt_ptx_codec_leaves.aln)) decodes a registered blob only when its module is loaded (about 12 ms per decoded MB, once per module) and frees it right after `cuModuleLoadDataEx`, so each binary is about 11 MB instead of about 47 MB. The [`ext/ml`](../ext/ml) sources stay unchanged; `ML_RT_PACK_PTX=0` builds unpacked sources while keeping Pure-Alien overlays enabled (`ML_GEN_PTX=1`, `ML_GEN_SPIRV=1`, `ML_GEN_MSL=1`, defaulting `ML_HSOC_GEN_PTX=0`; pass `ML_HSOC_GEN_PTX=1` to also include the Hopper `sm_90a` overlay). For a minimal unpacked build without generated overlays, pass `ML_RT_PACK_PTX=0 ML_GEN_PTX=0 ML_GEN_SPIRV=0 ML_GEN_MSL=0` (daemon auto-build counterpart: `ALIEN_ML_NO_GEN_PTX=1 ALIEN_ML_NO_GEN_SPIRV=1 ALIEN_ML_NO_GEN_MSL=1`); note that `make ml-runtime` still requires `build/alien` to compile the freestanding Typed Alien-S runtime leaf objects (`rt_hopper_soc_leaves.o` for `alien-ml-rt`, plus `rt_dlpack_leaves.o` and `rt_dw_stream_leaves.o` for `libalien_ml_rt.so`). Setting `ML_GEN_SPIRV=0` (or `ALIEN_ML_NO_GEN_SPIRV=1`) compiles without `rt_vulkan_spirv_gen.h` / `vulkan_spirv_leaves.o` and causes Vulkan initialization to fail closed with `RT_VULKAN_ERR_UNAVAILABLE`, and setting `ML_GEN_MSL=0` (or `ALIEN_ML_NO_GEN_MSL=1`) compiles without `rt_metal_msl_gen.h` (empty MSL source). Toggling any of these flags rebuilds both binaries.
+  - **PTX packing & Pure-Alien overlays:** `make ml-runtime` emits build-time Pure-Alien PTX overlays
+    (`ext/ml/build/*_ptx.h`, controlled by `ML_GEN_PTX ?= 1`, via
+    [`ext/ml/kernels/emit_ml_ptx.aln`](../ext/ml/kernels/emit_ml_ptx.aln)), Pure-Alien Vulkan SPIR-V 1.0
+    overlays (`ext/ml/build/rt_vulkan_spirv_gen.h` + freestanding Typed Alien-S verifier
+    `ext/ml/build/vulkan_spirv_leaves.o`, controlled independently by `ML_GEN_SPIRV ?= 1`, via
+    `--only vulkan-spirv`), and Pure-Alien Metal MSL overlays (`ext/ml/build/rt_metal_msl_gen.h`, controlled
+    independently by `ML_GEN_MSL ?= 1`, via `--only metal-msl`), and runs
+    [`tools/scripts/pack-ptx.aln`](../tools/scripts/pack-ptx.aln) through `build/alien-run`, compiling both
+    binaries from a generated overlay (`ext/ml/build/ptx_z/`, with `MANIFEST.txt` and the `rt_ptxz_pool.h`
+    blob registry) in which every large embedded PTX literal is an LZMA blob;
+    [`ext/ml/rt_ptx_codec.h`](../ext/ml/rt_ptx_codec.h) (backed by freestanding Typed Alien-S
+    [`ext/ml/rt_ptx_codec_leaves.aln`](../ext/ml/rt_ptx_codec_leaves.aln)) decodes a registered blob only
+    when its module is loaded (about 12 ms per decoded MB, once per module) and frees it right after
+    `cuModuleLoadDataEx`, so each binary is about 11 MB instead of about 47 MB. The [`ext/ml`](../ext/ml)
+    sources stay unchanged; `ML_RT_PACK_PTX=0` builds unpacked sources while keeping Pure-Alien overlays
+    enabled (`ML_GEN_PTX=1`, `ML_GEN_SPIRV=1`, `ML_GEN_MSL=1`, defaulting `ML_HSOC_GEN_PTX=0`;
+    pass `ML_HSOC_GEN_PTX=1` to also include the Hopper `sm_90a` overlay). For a minimal unpacked build
+    without generated overlays, pass `ML_RT_PACK_PTX=0 ML_GEN_PTX=0 ML_GEN_SPIRV=0 ML_GEN_MSL=0` (daemon
+    auto-build counterpart: `ALIEN_ML_NO_GEN_PTX=1 ALIEN_ML_NO_GEN_SPIRV=1 ALIEN_ML_NO_GEN_MSL=1`);
+    note that `make ml-runtime` still requires `build/alien` to compile the freestanding Typed Alien-S
+    runtime leaf objects (`rt_hopper_soc_leaves.o` for `alien-ml-rt`, plus `rt_dlpack_leaves.o` and
+    `rt_dw_stream_leaves.o` for `libalien_ml_rt.so`). Setting `ML_GEN_SPIRV=0` (or
+    `ALIEN_ML_NO_GEN_SPIRV=1`) compiles without `rt_vulkan_spirv_gen.h` / `vulkan_spirv_leaves.o` and causes
+    Vulkan initialization to fail closed with `RT_VULKAN_ERR_UNAVAILABLE`, and setting `ML_GEN_MSL=0` (or
+    `ALIEN_ML_NO_GEN_MSL=1`) compiles without `rt_metal_msl_gen.h` (empty MSL source). Toggling any of these
+    flags rebuilds both binaries.
 - **`make ml-mobile-runtime`:** Builds the [on-device ML runtime](designs/ml/alien-ml-mobile-design.md)'s executor archive
   (`build/ml_mobile/libampk.a`, the `full` profile: C11 text + speech + vision units sharing `ampk_ops_full_attn.c`,
   with `-DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1` on the cold units, plus freestanding Typed Alien-S
@@ -99,7 +167,13 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make build-aln-tools`:** Builds the opt-in native [checkpoint, scorecard, and recommender CLIs and the batching model server](../tools/aln/README.md) under `build/aln/`.
 - **`make test-aln-tools`:** Runs the native utilities on synthetic fixtures, runs the recommender engine's CPU self-test, and runs a live loopback CPU smoke of every model server endpoint. The engine builds require a C11 compiler, but no CUDA SDK or GPU.
 - **`make alien-serve`:** Builds the standalone ACR OpenAI-compatible ML serving binary (`build/alien-serve` from [`tools/ml/alien_serve.aln`](../tools/ml/alien_serve.aln)).
-- **`make test-ml-serve`:** Builds and runs the AlienServe GPU-free public-ABI host suite ([`ext/ml/serve/Makefile`](../ext/ml/serve/Makefile) `test-host`: the production Pure-Alien `libalien_serve_cuda.so` linked with `CUDA_LIBS=` against the strict mock `libcuda.so.1` of [`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln), run natively and under Valgrind Memcheck), the AlienFSM leaf suite, and the ACR HTTP / SSE E2E suite ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln), which builds `make -C ext/ml/serve server` and drives the real server linked against `libalien_serve_cuda.a`).
+- **`make test-ml-serve`:** Builds and runs the AlienServe GPU-free public-ABI host suite
+  ([`ext/ml/serve/Makefile`](../ext/ml/serve/Makefile) `test-host`: the production Pure-Alien
+  `libalien_serve_cuda.so` linked with `CUDA_LIBS=` against the strict mock `libcuda.so.1` of
+  [`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln), run natively
+  and under Valgrind Memcheck), the AlienFSM leaf suite, and the ACR HTTP / SSE E2E suite
+  ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln), which builds
+  `make -C ext/ml/serve server` and drives the real server linked against `libalien_serve_cuda.a`).
 - **`make test-ml-train`:** Runs the GPU-free AlienTrain-GPU and pinned async DMA host verification suites ([`ext/ml/Makefile`](../ext/ml/Makefile) `test-pinned-async-lt`, [`ext/ml/train/Makefile`](../ext/ml/train/Makefile) `c11-check` and `host-whitebox`, and [`ext/ml/train/test_pure_aln.aln`](../ext/ml/train/test_pure_aln.aln)).
 - **`make test-ml-dw-gpu`:** Runs the GPU-free AlienDW-GPU Pure-Alien PTX 7.8/8.5 and C-ABI v1 verification suite ([`ext/ml/dw_gpu/Makefile`](../ext/ml/dw_gpu/Makefile) `line-gate`, `c11-check`, `host-test`, `aln-test`, `aln-ffi-check`, and [`tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln`](../tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln)).
 - **`make ptx-check`:** Runs the optional CUDA PTX reproducibility and SASS register-spill audit (`verify-ptx-repro.aln` and `audit-all-ptx-sass.aln --fail-on-spill`).
@@ -112,18 +186,76 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make examples`:** Compiles and runs the six core showcase programs in [`examples/`](../examples/) (auto-generates `ALIEN_NODE_COOKIE` for TCP examples). The ML showcases under [`examples/ml/`](../examples/ml/) and mobile demos under [`examples/touch/`](../examples/touch/) run separately.
 - **`make test-tutorial`:** Runs all 7 [Beginner Tutorial](tutorial.md) lessons in [`examples/tutorial/`](../examples/tutorial/), `--caps none` isolation, `--verify-native`, and byte-exact parity against all 63 rendered views (also invoked by `make examples`).
 - **`make bench`:** Runs the 7-language head-to-head Mini-Alien benchmark suite ([`./bench/run_bench.aln`](../bench/run_bench.aln): Alien `-O1`/`-O2` vs C, Rust, Go, Node.js, Erlang, and Python) and automatically updates benchmark charts and tables (`update-bench-docs`).
-- **`make test-tv`:** Runs the Translation Validation (`--verify-compile`) suites ([`tests/tv/tv_suite_test.aln`](../tests/tv/tv_suite_test.aln), [`tests/tv/tv_diff_fidelity_test.aln`](../tests/tv/tv_diff_fidelity_test.aln), [`tests/tv/run_tv_negatives.aln`](../tests/tv/run_tv_negatives.aln), [`tests/tv/run_tv_pilots.aln`](../tests/tv/run_tv_pilots.aln)) verifying unconditional Lean 4.36.0 per-compile certificates, 58-vector exact per-vector cross-target fidelity, 51/51 Gate A + 4/4 Gate B negatives, live miscompile rejections, and stdlib pilots across x86-64, AArch64, and Wasm32.
+- **`make test-tv`:** Runs the Translation Validation (`--verify-compile`) suites
+  ([`tests/tv/tv_suite_test.aln`](../tests/tv/tv_suite_test.aln),
+  [`tests/tv/tv_diff_fidelity_test.aln`](../tests/tv/tv_diff_fidelity_test.aln),
+  [`tests/tv/run_tv_negatives.aln`](../tests/tv/run_tv_negatives.aln),
+  [`tests/tv/run_tv_pilots.aln`](../tests/tv/run_tv_pilots.aln)) verifying unconditional Lean 4.36.0
+  per-compile certificates, 58-vector exact per-vector cross-target fidelity, 51/51 Gate A + 4/4 Gate B
+  negatives, live miscompile rejections, and stdlib pilots across x86-64, AArch64, and Wasm32.
 - **`make verify`:**
   - Runs Workload 5 Lean 4.36.0 extraction, core suite proofs, and live compiler gates (AIR x86-64 `-O1`/`-O2` encoding proofs, optimizer certificates, `seccomp-bpf` bytecode parity, x86-64 encoder over opcodes `0..418`).
   - Runs all subsystem Make prerequisites before [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln): `verify-acr`, `verify-tv`, `verify-ml`, `verify-moe`, `verify-crypto`, `verify-mvc`, `verify-domains` (`verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-browser`, `verify-touch`, `verify-contracts` in parallel), `verify-zstd`, `verify-codec`, `verify-f32-math`, `verify-swiss-map`, `verify-wire-checked`, `verify-dns-checked`, `verify-ws-checked`, `verify-asn1-checked`, `verify-quic-checked`, `verify-tls13-checked`, `verify-http2-checked`, `verify-cbor-checked`, `verify-proto-checked`, `verify-msgpack-checked`, `verify-jwt-checked`, `verify-http1-checked`, `verify-uri-checked`, `verify-pem-checked`, `verify-x509-checked`, `verify-cose-checked`, `verify-multipart-checked`, `verify-ssh-checked`, `verify-elf-checked`, `verify-png-checked`, `verify-tar-checked`, `verify-zip-checked`, `verify-gzip-checked`, `verify-xaoa-checked`, `verify-gif-checked`, `verify-wav-checked`, `verify-bmp-checked`, `verify-webp-checked`, `verify-zstd-checked`, `verify-lz4-checked`, `verify-flac-checked`, `verify-jpeg-checked`, `verify-bzip2-checked`, `verify-xz-checked`, `verify-ttf-checked`, `verify-pe-checked`, `verify-snappy-checked`, `verify-macho-checked`, `verify-sqlite-checked`, `verify-ogg-checked`, `verify-mp4-checked`, `verify-pcap-checked`, `verify-net-pkt-checked`, `verify-tv-x86`, `verify-tv-validators`, `verify-fsm`, `verify-os`, `verify-os-extract`, `verify-os-unified-extract`, `verify-alien-s-extract`, `verify-os-capstone`, `verify-alienfs`, `verify-aliennet`, `verify-alienboot`, `verify-alienhal`, `verify-interlock`, `verify-os-ui`, `verify-audio-rt`, `verify-game`, `verify-ml-mobile`, `verify-diffusion`, `verify-os-whole-access`, `verify-alienvault`, `verify-otel`, `verify-train`, `verify-vlm`, `verify-dw-gpu`, `verify-typed-support`, `verify-typed-pilot`, and `verify-provenance`.
   - Updates benchmark charts and docs (`update-bench-docs`, skipped when `UPDATE_BENCH_DOCS=0`). **Needs only `lean` (zero `python3`); fails closed (exit 1) if `lean` is missing.**
   - `verify-typed-support` kernel-checks and `#print axioms`-audits the macro-free shared lemma library [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`248` public theorems) and the static proof-only exact-4-macro tactic pack [`bench/verify/AlienSimp.lean`](../bench/verify/AlienSimp.lean), then runs [`tests/lean_typed/prelude_simp_test.aln`](../tests/lean_typed/prelude_simp_test.aln) (including negative security gates verifying macro containment outside `AlienSimp.lean`).
-  - `verify-typed-pilot` runs [`bench/verify/typed_pilot/check-typed-pilot-extraction.aln`](../bench/verify/typed_pilot/check-typed-pilot-extraction.aln) `--check` (closed `0700` open-fd regular-file snapshot via [`pilot_snap.aln`](../bench/verify/typed_pilot/pilot_snap.aln), 0-drift `alien-lean --typed` freshness + full-envelope raw byte-offset top-level `M` equality against trusted baseline extracts) and [`bench/verify/typed_pilot/check-typed-pilot-parity.aln`](../bench/verify/typed_pilot/check-typed-pilot-parity.aln) `--verify-all` (single resolved real Lean `4.36.0` compiler binary past Elan shims passed via `--lean` to all 14 `--verify-acr-file` checks covering support, trusted baselines, typed extracts, and pilots on one closed `0700` open-fd snapshot, frozen top-`M` verification, dual-layer `O(n)` token + Lean kernel `Environment` namespace ownership, and kernel-elaborated `ConstantInfo.type` + transitive helper `defnInfo` parity across all `129/129` baseline public theorems plus positive + 28-case diagnostic-verified negative/infra self-tests; `3.04x` handwritten proof-file LOC reduction from `4,459` to `1,468` LOC, `2.12x` bytes, `1.54x` amortizing `1,436` shared support LOC across 3 suites; see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md)).
+  - `verify-typed-pilot` runs
+    [`bench/verify/typed_pilot/check-typed-pilot-extraction.aln`](../bench/verify/typed_pilot/check-typed-pilot-extraction.aln)
+    `--check` (closed `0700` open-fd regular-file snapshot via
+    [`pilot_snap.aln`](../bench/verify/typed_pilot/pilot_snap.aln), 0-drift `alien-lean --typed` freshness +
+    full-envelope raw byte-offset top-level `M` equality against trusted baseline extracts) and
+    [`bench/verify/typed_pilot/check-typed-pilot-parity.aln`](../bench/verify/typed_pilot/check-typed-pilot-parity.aln)
+    `--verify-all` (single resolved real Lean `4.36.0` compiler binary past Elan shims passed via `--lean`
+    to all 14 `--verify-acr-file` checks covering support, trusted baselines, typed extracts, and pilots on
+    one closed `0700` open-fd snapshot, frozen top-`M` verification, dual-layer `O(n)` token + Lean kernel
+    `Environment` namespace ownership, and kernel-elaborated `ConstantInfo.type` + transitive helper
+    `defnInfo` parity across all `129/129` baseline public theorems plus positive + 28-case
+    diagnostic-verified negative/infra self-tests; `3.04x` handwritten proof-file LOC reduction from `4,459`
+    to `1,468` LOC, `2.12x` bytes, `1.54x` amortizing `1,436` shared support LOC across 3 suites;
+    see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md)).
   - `verify-provenance` runs [`bench/verify/check-lean-pins.aln`](../bench/verify/check-lean-pins.aln) `--all --require-lean`, [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) `--provenance-audit`, and [`tests/tooling/lean_provenance_test.aln`](../tests/tooling/lean_provenance_test.aln).
   - `verify-dw-gpu` runs `make -C ext/ml/dw_gpu all` (350-line modularity gate, C11 header check, 3-way C11/Pure-Alien/Lean planner whitebox test, `test_dw_gpu_aln.aln`, Pure-Alien FFI ELF link/smoke check, and [`bench/verify/dw_gpu/verify_lean.sh`](../bench/verify/dw_gpu/verify_lean.sh) auditing 78 public / 157 elaborated Init-only Lean 4.37.1 theorems with `0 sorry`, `0 native_decide`, and `0` custom axioms).
-  - `verify-asn1-checked` and `verify-quic-checked` pin Lean 4.36.0 and verify zero-drift mechanical `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) (66 roots, 51 public / 124 total theorems covering X.690 universal tags `1..30` excluding reserved `15`, `DerValidTree` inductive container soundness, `Rfc3629Valid` UTF-8, strict SET ordering, and zero-alloc caller-reused stack validation via `asn1-validate-into` / `asn1-validate-with-stack`; 41/41 mutants killed) and [`lib/quic_checked.aln`](../lib/quic_checked.aln) (55 roots, 46 public / 85 total theorems covering RFC 8999/9000/9369 version gating, RFC 9000 Section 17.2.5.2 non-empty Retry token, unconditional RFC 9000 Section 12.4 minimal Frame Type, `Rfc3629Valid` CLOSE reason phrases, and inductive `QuicValidFrameStream` zero-alloc validation via `quic-validate-frames`; 45/45 mutants killed).
-  - `verify-tls13-checked` and `verify-http2-checked` pin Lean 4.36.0 and verify zero-drift mechanical `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) (71 roots, 65 public / 137 total theorems covering RFC 8446 record-layer including `0x0301..0x0303` plaintext HS receiver compatibility, exact `-1/-2/-3/-4/-5` record and KeyUpdate error codes, and stream framing, caller-reusable 2,187-word `!i64-vec` scratch via `tls13-validate-handshake-into` with `0` delta allocs across Certificate entries and dual 65,580-bit extension + group bitsets, complete RFC 8446 Section 4.2 Table 1 extension context allowlist across all 22 standardized extensions and contexts `1..6` incl. HRR, Section 4.2.11 `OfferedPsks` + `selected_identity` PSK framing, SNI single host/no trailing dot, PSK last, EE single ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 84/84 non-equivalent semantic mutants killed) and [`lib/http2_checked.aln`](../lib/http2_checked.aln) (33 roots, 60 public / 94 total theorems covering the 24-byte RFC 9113 connection preface, SETTINGS mod-6 and value ranges, 24-bit payload length guard, odd `PUSH_PROMISE` associated stream, all 10 frame types with exact negative error codes proven across all 48 negative error-return sites plus exact frame/stream payload-error propagation in frame, settings, and stream validators, CONTINUATION lockout state machine, zero-alloc stream validation via `http2-validate-stream`, and 6 canonical encoders (4 `res/Result` + 2 infallible `u8-vec`) with exact field recovery; 89/89 semantic mutants killed).
-  - `verify-msgpack-checked` and `verify-jwt-checked` pin Lean 4.36.0 and verify zero-drift mechanical `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for [`lib/msgpack_checked.aln`](../lib/msgpack_checked.aln) (68 roots, 40 public / 110 total theorems covering the complete 256-byte format partition, hard rejection of unused `0xc1`, canonical minimal-width enforcement, strict RFC 3629 UTF-8, IEEE-754 binary32/64 NaN filtering, O(1)-stack iterative validation with zero-alloc reusable `!i64-vec` `-into`/`-with-stack`, exact container child-count stack push and running nested item-budget `-5` enforcement, max-depth/max-items/trailing-byte exact error codes, and 11 canonical checked encoders; 69/69 mutants killed) and [`lib/jwt_checked.aln`](../lib/jwt_checked.aln) (65 roots, 47 public / 110 total theorems covering RFC 4648 Section 5 strict non-malleable unpadded Base64URL, universal `alg:none` impossibility across all `allowed-alg-mask` values, strict RFC 8259 streaming JSON object + strict SP/HT/LF/CR whitespace + all 13 JWS algorithms + RFC 3629 UTF-8, strict `flags` bounds `0..15`, 61-bit fixnum overflow guards, exact segment-based 16 MiB scratch sizing, and universal cap monotonicity, 3-segment compact framing with zero-alloc `-into` scratch hygiene, all 17 exact error codes `-1..-17`, RFC 7515 Appendix A.1, and checked compact encoder round-trip + field recovery; 70/70 mutants killed).
+  - `verify-asn1-checked` and `verify-quic-checked` pin Lean 4.36.0 and verify zero-drift mechanical
+    `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
+    [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) (66 roots, 51 public / 124 total theorems covering
+    X.690 universal tags `1..30` excluding reserved `15`, `DerValidTree` inductive container soundness,
+    `Rfc3629Valid` UTF-8, strict SET ordering, and zero-alloc caller-reused stack validation via
+    `asn1-validate-into` / `asn1-validate-with-stack`; 41/41 mutants killed) and
+    [`lib/quic_checked.aln`](../lib/quic_checked.aln) (55 roots, 46 public / 85 total theorems covering RFC
+    8999/9000/9369 version gating, RFC 9000 Section 17.2.5.2 non-empty Retry token, unconditional RFC 9000
+    Section 12.4 minimal Frame Type, `Rfc3629Valid` CLOSE reason phrases, and inductive
+    `QuicValidFrameStream` zero-alloc validation via `quic-validate-frames`; 45/45 mutants killed).
+  - `verify-tls13-checked` and `verify-http2-checked` pin Lean 4.36.0 and verify zero-drift mechanical
+    `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
+    [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) (71 roots, 65 public / 137 total theorems covering
+    RFC 8446 record-layer including `0x0301..0x0303` plaintext HS receiver compatibility, exact
+    `-1/-2/-3/-4/-5` record and KeyUpdate error codes, and stream framing, caller-reusable 2,187-word
+    `!i64-vec` scratch via `tls13-validate-handshake-into` with `0` delta allocs across Certificate entries
+    and dual 65,580-bit extension + group bitsets, complete RFC 8446 Section 4.2 Table 1 extension context
+    allowlist across all 22 standardized extensions and contexts `1..6` incl. HRR, Section 4.2.11
+    `OfferedPsks` + `selected_identity` PSK framing, SNI single host/no trailing dot, PSK last, EE single
+    ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 84/84 non-equivalent
+    semantic mutants killed) and [`lib/http2_checked.aln`](../lib/http2_checked.aln) (33 roots, 60 public /
+    94 total theorems covering the 24-byte RFC 9113 connection preface, SETTINGS mod-6 and value ranges,
+    24-bit payload length guard, odd `PUSH_PROMISE` associated stream, all 10 frame types with exact
+    negative error codes proven across all 48 negative error-return sites plus exact frame/stream
+    payload-error propagation in frame, settings, and stream validators, CONTINUATION lockout state machine,
+    zero-alloc stream validation via `http2-validate-stream`, and 6 canonical encoders (4 `res/Result` + 2
+    infallible `u8-vec`) with exact field recovery; 89/89 semantic mutants killed).
+  - `verify-msgpack-checked` and `verify-jwt-checked` pin Lean 4.36.0 and verify zero-drift mechanical
+    `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
+    [`lib/msgpack_checked.aln`](../lib/msgpack_checked.aln) (68 roots, 40 public / 110 total theorems
+    covering the complete 256-byte format partition, hard rejection of unused `0xc1`, canonical
+    minimal-width enforcement, strict RFC 3629 UTF-8, IEEE-754 binary32/64 NaN filtering, O(1)-stack
+    iterative validation with zero-alloc reusable `!i64-vec` `-into`/`-with-stack`, exact container
+    child-count stack push and running nested item-budget `-5` enforcement,
+    max-depth/max-items/trailing-byte exact error codes, and 11 canonical checked encoders; 69/69 mutants
+    killed) and [`lib/jwt_checked.aln`](../lib/jwt_checked.aln) (65 roots, 47 public / 110 total theorems
+    covering RFC 4648 Section 5 strict non-malleable unpadded Base64URL, universal `alg:none` impossibility
+    across all `allowed-alg-mask` values, strict RFC 8259 streaming JSON object + strict SP/HT/LF/CR
+    whitespace + all 13 JWS algorithms + RFC 3629 UTF-8, strict `flags` bounds `0..15`, 61-bit fixnum
+    overflow guards, exact segment-based 16 MiB scratch sizing, and universal cap monotonicity, 3-segment
+    compact framing with zero-alloc `-into` scratch hygiene, all 17 exact error codes `-1..-17`, RFC 7515
+    Appendix A.1, and checked compact encoder round-trip + field recovery; 70/70 mutants killed).
   - `verify-http1-checked` and `verify-uri-checked` pin Lean 4.36.0 and verify zero-drift
     mechanical `alien-lean` extraction, Init-only proofs, and target-pinned real-production
     semantic mutant suites for [`lib/http1_checked.aln`](../lib/http1_checked.aln) (118 roots,
@@ -150,24 +282,366 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     percent-encoding grammar, IPv4/IPv6-only/LDH/port examples, all 15 error codes `-1..-15`,
     end-to-end validation, and canonical percent + origin URI checked encoder 12-slot metadata
     round-trip recovery; 75/75 mutants killed).
-  - `verify-pem-checked` and `verify-x509-checked` pin Lean 4.36.0 and verify zero-drift mechanical `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for [`lib/pem_checked.aln`](../lib/pem_checked.aln) (93 roots, 37 public / 71 total theorems separating universal proofs for RFC 4648 Standard Base64 bijection, non-malleable zero trailing pad bits `-10`, `flags` `0..15` bounds, undersized-meta & reused-metadata overwrite independence, wrapper propagation, exact BEGIN/END label-mismatch impossibility `-7`, strict uppercase ASCII RFC 7468 Section 3 label profile (`A-Z`, `0-9`, single interior SP/`-`) allowlist `-8` & classifier `1..9`, 61-bit fixnum range safety, `max-pem`/`max-der` cap monotonicity incl. split-`-----END`, error-unchanged destination safety on `pem-decode-into`/`pem-encode-into`, and universal termination/fuel-independence across all 18 recursive loops (12 extracted `*_spec` + 6 fast-path universal termination proofs) from concrete witnesses for all 13 error codes `-1..-13`, RFC 7468 labels/flags, multi-PEM chain stepping, streaming byte recovery, full encode/validate/decode round-trips, and SWAR+LUT fast-path edge cases; 83/83 non-equivalent mutants killed) and [`lib/x509_checked.aln`](../lib/x509_checked.aln) (125 roots, 38 public / 71 total theorems separating universal proofs for DER length, universal-tag (forbidding X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`, and primitive `0x10`/`0x11`), & schema-less DER primitive content non-malleability (BOOLEAN `0x00`/`0xFF`, minimal INTEGER & ENUMERATED `0x0A`, BIT STRING, NULL, OID, RELATIVE-OID `0x0D`, RFC 3629 non-NUL UTF8String, NumericString `0x12`, X.680 PrintableString, ITU-T T.61 TeletexString `0x14` repertoire with diacritic+base pairing rejecting unassigned `0x23`/NUL/DEL/C1/`0xFF`, IA5/Visible strings, BMPString `0x1E` non-NUL/non-surrogate UTF-16BE scalars, and UniversalString `0x1C` non-NUL/non-surrogate UCS-4 scalars `<= U+10FFFF`; schema-dependent open-type `SET OF` order inside opaque `0x31` and fractional time syntax require schema knowledge and are outside schema-less checking), `flags` `0..7` bounds, undersized-meta & reused-metadata overwrite independence, explicit v1 `[0] 0` & `FLAG-REQUIRE-V3` gating `-6`, byte-exact `tbs.signature == outer.signatureAlgorithm` algorithm-substitution impossibility `-7`, strict `O(n)` DER `Name` RDN `SET OF` X.690 Section 11.6 non-decreasing byte ordering + strict RFC 3629 UTF-8 / Subject character/scalar & NUL rejection + non-empty `issuer` + empty-`subject` critical-SAN + `AlgorithmIdentifier` parameter validation `-5`, v1/v2 extension & unique-ID version gating `-8`, strict positive `<= 20`-octet DER serial numbers `-9`, RFC 5280 `Validity` calendar/leap-year & `notBefore <= notAfter` enforcement `-10`, `BasicConstraints` DER default & `pathLen` coherence `-12`, canonical X.690 Section 11.2.2 `KeyUsage` NamedBitList bits `0..8` & `keyCertSign`/`pathLen` coherence `-13`, fail-closed critical extensions validating only `{BasicConstraints, KeyUsage, SAN, EKU}` `-14`, deep DER `GeneralName` validation (rejecting constructed `0xA2`/`0xA7`, validating `directoryName` via `validate-name`, `otherName` OID+`[0]` with schema-less primitive checks, `ediPartyName` optional `[0]`+mandatory `[1]`, bounded-depth `x400Address` incl. depth-first empty constructed rejection, printable ASCII `rfc822Name`/`URI`, CVE-2009-2408 SAN `dNSName` NUL-byte impossibility & `{4, 16}` IP lengths) `-15`, 61-bit fixnum range safety, cap monotonicity, and wrapper propagation from concrete witnesses for all 15 error codes `-1..-15`, valid v1/v3 CA & leaf certificates across all 16 metadata slots, duplicate extension OIDs `-11`, and checked DER builder round-trips; 102/102 non-equivalent mutants killed).
-  - `verify-cose-checked` and `verify-multipart-checked` pin Lean 4.36.0 and verify zero-drift mechanical `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for [`lib/cose_checked.aln`](../lib/cose_checked.aln) (107 roots, 40 public / 46 total theorems separating universal proofs for stale-slot metadata clearing, strict `flags` `0..15` & `alg-mask` `1..1023` rejection, OOB span/`max-payload`/empty-input rejection, 61-bit fixnum packing bounds, algorithm bitset round-trip, `COSE_Sign1` vs `COSE_Mac0` algorithm-confusion impossibility, disallowed-alg `-9` rejection, exact per-algorithm signature/MAC length characterization, RFC 8949 canonical float16 NaN sign-bit rejection (`0xfe00`), unprotected `alg`/`crit` prohibition, protected `crit` gating, 16 MiB encoder wire-cap enforcement, and destination-unchanged error safety on `cose-encode-{sig,mac}-structure-into`/`cose-encode-sign1-into`/`cose-encode-mac0-into` from concrete witnesses for valid ES256/EdDSA `COSE_Sign1`, HMAC-256 `COSE_Mac0`, deterministic CWT claims maps, negative float16 NaN rejection, header-shadowing/alg-confusion/forbidden-`crit`/detached-payload CVEs, and canonical encoder round-trips; 88/88 non-equivalent mutants killed) and [`lib/multipart_checked.aln`](../lib/multipart_checked.aln) (110 roots, 46 public / 58 total theorems separating universal proofs for strict `flags` `0..15`, RFC 2046 `bchar` byte classes, boundary `1..70` bounds & validity, `meta-fail` stale-slot clearing, stale part-table clearing on failure & shorter re-index, filename path-traversal & control/separator byte rejection `-10` (`.`/`..`/`/`/`\`/`:`/`"`/NUL/CTL), RFC 5987 `filename*`/`name*` extension-parameter rejection, RFC 7578 Section 4.7 `Content-Transfer-Encoding` smuggling impossibility `-13`, `obs-fold`/CTL header rejection `-8`, strict CRLF bare CR/LF rejection `-5`, O(1) 64-byte delimiter transport-padding cap `-5`, bounded part-body length cap `-12`, O(1) encoder dst-cap check before body scan `-14`, and destination-unchanged error safety on `mp-encode-{part,close}-into` from concrete witnesses for field/file part indexing, `Content-Type` boundary extraction, path-traversal/duplicate-CD/`obs-fold`/CTE/bare-CRLF/64-vs-65-byte-delim-LWS/preamble/epilogue/part-count/size-cap/RFC-5987 rejections, stale table clearing, bounded body scanning, and canonical encoder round-trips & boundary-injection rejection `-14`; 93/93 non-equivalent mutants killed).
-  - `verify-ssh-checked` and `verify-elf-checked` pin Lean 4.36.0 and verify zero-drift mechanical `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for [`lib/ssh_checked.aln`](../lib/ssh_checked.aln) (103 roots, 39 public / 52 total theorems separating universal proofs for `flags`/block-size/MAC-length bounds, 61-bit bounded addition, metadata init and stale-slot clearing, Terrapin (CVE-2023-48795) strict-KEX message allowlist and disallowed-message rejection, binary packet oversize/alignment/ETM-AEAD-alignment/padding rejection, banner truncation & `softwareversion` hyphen prohibition, `ssh-rsa` pubkey vs `rsa-sha2-*` signature algorithm separation & ECDSA empty-curve rejection, `none` cipher/MAC downgrade impossibility & namelist scanning, canonical non-minimal `mpint` rejection, and error-unchanged destination safety + packet alignment + string-size bounds on checked encoders from concrete witnesses for banner smuggling, strict-KEX, KEXINIT, Ed25519/ECDSA-P256 keys & signatures, weak RSA-1024/legacy `ssh-rsa` rejection, and checked encoder round-trips; 106/106 non-equivalent mutants killed) and [`lib/elf_checked.aln`](../lib/elf_checked.aln) (82 roots, 89 public / 189 total theorems separating universal proofs for `flags` bounds, metadata stale-slot clearing, `u64` 61-bit fixnum overflow safety, exact power-of-2 alignment & `p_align` congruence, W^X `PT_LOAD`/`PT_GNU_STACK`/`PT_GNU_RELRO` and cross-segment page-W^X conflict impossibility (including 3-load page-W^X accumulation and `p_vaddr`+exact `p_memsz == table_size` tie-in), `ET_DYN` `PT_GNU_STACK` enforcement, pairwise-disjoint ascending `PT_LOAD` scanning soundness, `PT_INTERP`/`PT_TLS`/`PT_PHDR`/`PT_DYNAMIC` & section-header security, error-unchanged destination safety on checked ELF64 encoders, and end-to-end validator phase composition from concrete witnesses for all 13 exact error codes `-1..-13`, `ET_EXEC` other-phdrs & EOF, encoder-validator minimal exec round-trip, `aa-buf` & `shdr` encoder bounds, and rich LE/BE valid ELF64 binaries, plus the 32-bit `(hi, lo)` limb kernel-image profile `elf64-validate-kernel-image` (valid header, gABI `p_offset % p_align` and `p_paddr` page-offset congruence, no-wrap page-rounded spans, canonical 48-bit VA halves, low PA range, W^X, VA and `p_paddr` page disjointness, file-backed `PF_R|PF_X` entry, 61-bit fixnum safety of every limb intermediate, and boxed `AVal` root to typed root correspondence) with positive 1/2/3-load low/high-half x86-64 and AArch64 kernel witnesses; 167/167 non-equivalent mutants killed).
-  - `verify-png-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (53/53 typed roots, `0` `AValModel`, `0` `eval*_eq`), Init-only proofs, and target-pinned real-production semantic mutants + 500,000-iteration differential/property fuzzing (`0` violations) for [`lib/png_checked.aln`](../lib/png_checked.aln) (53 roots, 22 public / 38 total theorems separating 19 universal theorems + 2 extracted `*_spec` termination theorems for IEEE 802.3 CRC-32, `flags` `0..31`/CRC policy, 61-bit/BE32 safety, undersized/reused meta hygiene, 8-byte PNG signature, chunk framing/ASCII alpha type/RFC 2083 s3.3 reserved bit/truncation, exhaustive RFC 2083 `(color_type, bit_depth)` matrix and overflow-free non-interlaced + universal exact 7-pass RFC 2083 Adam7 `adam7DecodedBytesSpec` decoded-bytes math, IHDR pixel/decoded-bytes bomb caps + `meta[5]` interlace, PLTE/tRNS/IDAT/zero-byte-IDAT/IEND/trailing-byte ordering rules, non-IDAT scanner-state step including 1-entry PLTE and sticky `has-trns`, unknown critical chunk and duplicate IHDR rejection, ancillary bomb/DoS caps and cap monotonicity, wrapper propagation, and error-unchanged encoder destination safety from 1 concrete end-to-end 1x1 RGBA8 `0xAA`-buffer encoder->`png-validate-into` witness; 101/101 strictly non-equivalent mutants killed).
-  - `verify-tar-checked` and `verify-zip-checked` pin Lean 4.36.0 and verify zero-drift mechanical `alien-lean` extraction, Init-only proofs (`0 eval*_eq`; companion `*Proof.lean` files carry `0` `AValModel` references while generated `*Extracted.lean` carry `variable [AValModel]` for byte-vector builtins), 500,000-iteration differential/property fuzzing, and target-pinned real-production semantic mutant suites for [`lib/tar_checked.aln`](../lib/tar_checked.aln) (89 roots, 41 public / 59 total theorems separating 13 universal proof theorems + 13 extracted `*_spec` termination theorems for POSIX.1-1988 `ustar` + POSIX.1-2001 PAX `'x'` flags/meta hygiene, CVE-2007-4559 Tar-Slip path rejection, symlink/hardlink & device/FIFO/GNU-typeflag blocking, PAX `'x'` gating + PAX `size` desync/oversize `-9`, reused entry-index stale-row clearing including invalid-cap `max-entries > 65536` clearing, 512-byte header checksum mismatch `-4`, SUID/SGID/sticky `-13`, 61-bit fixnum rounding, and encoder error-unchanged destination safety from 15 fixed witness theorems for all 14 error codes `-1..-14`, valid archives/symlinks/PAX, and canonical header/EOF encode -> validate -> index round-trips; opt-in `FLAG-ALLOW-TRAILING` permits bytes after the 2x512-byte EOF trailer, so callers enabling it must ignore or bound bytes past `meta[1]`; 96/96 non-equivalent mutants killed) and [`lib/zip_checked.aln`](../lib/zip_checked.aln) (80 roots, 35 public / 92 total theorems separating 16 universal proof theorems + 8 extracted `*_spec` termination theorems for PKZIP / ZIP64 flags/meta hygiene, 61-bit fixnum safety, CVE-2018-1002200 Zip-Slip path rejection, Android APK Janus CVE-2017-13156 preamble gating, unconditional fake ZIP64 Locator rejection when `FLAG-ALLOW-ZIP64` is clear, STORED `comp == uncomp` & method gating, GPBF & Unix symlink/special-mode gating, CD-vs-LFH cross-validation impossibility, `zbsm.zip` overlapping-LFH & overflow-free ratio/cap zip-bomb rejection, extra-field TLV & full `[eocd+1 .. end-4]` EOCD-tail/straddling `PK\x05\x06` rejection, IEEE CRC-32 bounds, wrapper propagation, and encoder error-unchanged destination safety from 11 fixed witness theorems for all 14 error codes `-1..-14`, valid ZIP64/Janus/Data-Descriptor archives, single-entry inspection, and STORED archive/LFH round-trips; opt-in `FLAG-ALLOW-PREAMBLE` permits unreferenced prepended bytes before the first LFH / empty CD, which can allow polyglot/Janus-style payloads if enabled on untrusted inputs; 104/104 non-equivalent mutants killed).
-  - `verify-gzip-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (59 production roots, `0` `AValModel` in companion proof file, `0` `eval*_eq`), Init-only proofs, and 104/104 target-pinned pairwise-distinct real-production semantic mutants + 500,000-iteration decorrelated independent-oracle fuzzing (`0` violations) for bounded multi-pass `O(n)` [`lib/gzip_checked.aln`](../lib/gzip_checked.aln) (35 public / 68 total theorems separating 20 universal theorems + 11 extracted `*_spec` termination theorems for `flags` `0..31`/word bounds, undersized/reused meta hygiene, invalid-args/magic/CM=8/reserved-FLG/strict-XFL enforcement, FEXTRA XLEN cap and RFC 1952 s2.3.1.1 subfield TLV bounds incl. reserved `SI2 == 0` `-5`, FNAME control/NUL/cap and `FLAG-SAFE-FNAME` C1 `0x80..0x9F`/`:`/`/`/`\`/`..` `-6`, FCOMMENT cap `-7`, FHCRC and algebraic CRC-32/Adler-32 step & bounds properties, multi-block stored DEFLATE chain framing (`BTYPE=3`, stored `LEN+NLEN==65535`, trailing bytes `-9`) with exact stored Gzip CRC-32/ISIZE and Zlib Adler-32 trailer verification (`-8`), overflow-safe decompression-bomb ISIZE/ratio caps `-10`, Zlib CM/CINFO/FCHECK mod-31/FDICT `-11` policy, `valid?` positive-rc iff, optional-field and wrapper propagation, and error-unchanged destination safety on stored-block Gzip/Zlib encoders from 4 concrete `witness_*` theorems; for compressed Huffman streams (`BTYPE in {1, 2}`), the validator is a container-framing precheck (`ISIZE` is advisory modulo `2^32`, and exact compressed stream termination, trailing-data detection, trailer checksums, and true output caps MUST be enforced by `lib/deflate.aln`)).
-  - `verify-bmp-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (50/50 production roots, `0` `AValModel` in the proof module, `0` `eval*_eq`), Init-only proofs, 500,000-iteration decorrelated fuzzing (`0` violations), and 100/100 target-pinned strictly non-equivalent & pairwise-distinct real-production semantic mutant kills for [`lib/bmp_checked.aln`](../lib/bmp_checked.aln) (50 roots, 28 public / 82 total theorems separating 18 universal proof theorems + 6 extracted recursive-loop `*_spec` theorems whose termination is checked by Lean's `termination_by`/`decreasing_by` for Windows/OS2 BMP + RLE4/RLE8 `bmp-flags-valid?` `0..3` bitmask, `0..9`-slot `meta` clearing to `-1` / `>= 10`-slot reuse clearing, `"BM"` magic / `bfSize` bounds, `FLAG-STRICT-RESERVED` & `biSize` DIB spoofing, INT_MIN `-2147483648` top-down height negation overflow, planes/bpp/compression & `BI_BITFIELDS` contiguous disjoint R/G/B + inline `biSize >= 56` alpha masks, palette/`bfOffBits` bounds, 61-bit stride/pixel/decoded-bytes bomb caps, `biSizeImage` desync & RLE scan bound, uncompressed truncation & trailing-byte smuggling without `FLAG-ALLOW-TRAILING`, RLE8/RLE4 OOB run/EOL/delta/absolute-mode escapes, universal inductive index-level active palette bounds & missing EOB, wrapper propagation, and canonical 24-bit BI_RGB encoder error-unchanged destination safety from 4 concrete witness theorems; uncompressed indexed `BI_RGB` pixel bytes are not scanned here and remain validated by `lib/bmp.aln`, and bytes after RLE EOB inside `bfSize` are permitted).
-  - `verify-xz-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (61/61 production roots, `0` `AValModel` in the proof module, `0` `eval*_eq`, `0 sorry`, `0` custom axioms), Init-only proofs, 500,000-iteration decorrelated fuzzing (`0` violations), and 100/100 target-pinned Lean 4 mutant kills for [`lib/xz_checked.aln`](../lib/xz_checked.aln) (61 roots, 38 public / 108 total theorems separating 19 universal proof theorems + 15 extracted recursive-loop `*_spec` theorems whose termination is checked by Lean's `termination_by`/`decreasing_by` for XZ File Format v1.0.4 `xz-flags-valid?` exact `0..7` bitmask (`1 = FLAG-ALLOW-TRAILING`, `2 = FLAG-REQUIRE-CHECK`, `4 = FLAG-FORBID-BCJ` forbidding BCJ `0x04..0x09` only while allowing Delta `0x03`), `0..9`-slot `clear-short-meta` clearing to `-1` & `>= 10`-slot reuse clearing, signed 61-bit Alien `i64` cap domain, exact IEEE CRC-32 on Stream Header/Block Header/Index/Stream Footer, 2-pass linear `O(n)` forward LZMA2 chunk-header walk without range decoding (`ctrl`, `lc/lp/pb < 225`, uncompressed cap) + Pass-2 lockstep Block-vs-Index record verification, VLI non-minimal & 9-byte overflow rejection, Index/Block uncompressed-size & record-count bomb caps, LZMA2 dictionary-size bomb guards up to 4 GiB, BCJ `start_offset` alignment per XZ v1.0.4 s5.3.2, Stream Padding corruption & member-1 trailing policy, wrapper propagation, and canonical uncompressed-LZMA2 single-block encoder error-unchanged destination safety from 4 concrete `witness_*` theorems including `"123456789" -> 0xCBF43926`; ARM64 (XZ Utils 5.4.0, `0x0A`) and RISC-V (XZ Utils 5.6.0, `0x0B`) filters are intentionally rejected under XZ File Format v1.0.4 (`-8`); Lean proves CRC-32 range/step/rejection + the concrete vector while executable bit-level CRC-32 parity is checked by `tests/xz_checked_test.aln` and `test-xz-mutants.aln`; full LZMA2 range decompression and CRC-64/SHA-256 payload verification live in [`lib/compress/xz.aln`](../lib/compress/xz.aln)).
+  - `verify-pem-checked` and `verify-x509-checked` pin Lean 4.36.0 and verify zero-drift mechanical
+    `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
+    [`lib/pem_checked.aln`](../lib/pem_checked.aln) (93 roots, 37 public / 71 total theorems separating
+    universal proofs for RFC 4648 Standard Base64 bijection, non-malleable zero trailing pad bits `-10`,
+    `flags` `0..15` bounds, undersized-meta & reused-metadata overwrite independence, wrapper propagation,
+    exact BEGIN/END label-mismatch impossibility `-7`, strict uppercase ASCII RFC 7468 Section 3 label
+    profile (`A-Z`, `0-9`, single interior SP/`-`) allowlist `-8` & classifier `1..9`, 61-bit fixnum range
+    safety, `max-pem`/`max-der` cap monotonicity incl. split-`-----END`, error-unchanged destination safety
+    on `pem-decode-into`/`pem-encode-into`, and universal termination/fuel-independence across all 18
+    recursive loops (12 extracted `*_spec` + 6 fast-path universal termination proofs) from concrete
+    witnesses for all 13 error codes `-1..-13`, RFC 7468 labels/flags, multi-PEM chain stepping, streaming
+    byte recovery, full encode/validate/decode round-trips, and SWAR+LUT fast-path edge cases;
+    83/83 non-equivalent mutants killed) and [`lib/x509_checked.aln`](../lib/x509_checked.aln) (125 roots,
+    38 public / 71 total theorems separating universal proofs for DER length, universal-tag (forbidding
+    X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`, and primitive `0x10`/`0x11`), &
+    schema-less DER primitive content non-malleability (BOOLEAN `0x00`/`0xFF`, minimal INTEGER & ENUMERATED
+    `0x0A`, BIT STRING, NULL, OID, RELATIVE-OID `0x0D`, RFC 3629 non-NUL UTF8String, NumericString `0x12`,
+    X.680 PrintableString, ITU-T T.61 TeletexString `0x14` repertoire with diacritic+base pairing rejecting
+    unassigned `0x23`/NUL/DEL/C1/`0xFF`, IA5/Visible strings, BMPString `0x1E` non-NUL/non-surrogate
+    UTF-16BE scalars, and UniversalString `0x1C` non-NUL/non-surrogate UCS-4 scalars `<= U+10FFFF`;
+    schema-dependent open-type `SET OF` order inside opaque `0x31` and fractional time syntax require schema
+    knowledge and are outside schema-less checking), `flags` `0..7` bounds, undersized-meta &
+    reused-metadata overwrite independence, explicit v1 `[0] 0` & `FLAG-REQUIRE-V3` gating `-6`, byte-exact
+    `tbs.signature == outer.signatureAlgorithm` algorithm-substitution impossibility `-7`, strict `O(n)` DER
+    `Name` RDN `SET OF` X.690 Section 11.6 non-decreasing byte ordering + strict RFC 3629 UTF-8 / Subject
+    character/scalar & NUL rejection + non-empty `issuer` + empty-`subject` critical-SAN +
+    `AlgorithmIdentifier` parameter validation `-5`, v1/v2 extension & unique-ID version gating `-8`, strict
+    positive `<= 20`-octet DER serial numbers `-9`, RFC 5280 `Validity` calendar/leap-year &
+    `notBefore <= notAfter` enforcement `-10`, `BasicConstraints` DER default & `pathLen` coherence `-12`,
+    canonical X.690 Section 11.2.2 `KeyUsage` NamedBitList bits `0..8` & `keyCertSign`/`pathLen` coherence
+    `-13`, fail-closed critical extensions validating only `{BasicConstraints, KeyUsage, SAN, EKU}` `-14`,
+    deep DER `GeneralName` validation (rejecting constructed `0xA2`/`0xA7`, validating `directoryName` via
+    `validate-name`, `otherName` OID+`[0]` with schema-less primitive checks, `ediPartyName` optional
+    `[0]`+mandatory `[1]`, bounded-depth `x400Address` incl. depth-first empty constructed rejection,
+    printable ASCII `rfc822Name`/`URI`, CVE-2009-2408 SAN `dNSName` NUL-byte impossibility & `{4, 16}` IP
+    lengths) `-15`, 61-bit fixnum range safety, cap monotonicity, and wrapper propagation from concrete
+    witnesses for all 15 error codes `-1..-15`, valid v1/v3 CA & leaf certificates across all 16 metadata
+    slots, duplicate extension OIDs `-11`, and checked DER builder round-trips; 102/102 non-equivalent
+    mutants killed).
+  - `verify-cose-checked` and `verify-multipart-checked` pin Lean 4.36.0 and verify zero-drift mechanical
+    `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
+    [`lib/cose_checked.aln`](../lib/cose_checked.aln) (107 roots, 40 public / 46 total theorems separating
+    universal proofs for stale-slot metadata clearing, strict `flags` `0..15` & `alg-mask` `1..1023`
+    rejection, OOB span/`max-payload`/empty-input rejection, 61-bit fixnum packing bounds, algorithm bitset
+    round-trip, `COSE_Sign1` vs `COSE_Mac0` algorithm-confusion impossibility, disallowed-alg `-9`
+    rejection, exact per-algorithm signature/MAC length characterization, RFC 8949 canonical float16 NaN
+    sign-bit rejection (`0xfe00`), unprotected `alg`/`crit` prohibition, protected `crit` gating, 16 MiB
+    encoder wire-cap enforcement, and destination-unchanged error safety on
+    `cose-encode-{sig,mac}-structure-into`/`cose-encode-sign1-into`/`cose-encode-mac0-into` from concrete
+    witnesses for valid ES256/EdDSA `COSE_Sign1`, HMAC-256 `COSE_Mac0`, deterministic CWT claims maps,
+    negative float16 NaN rejection, header-shadowing/alg-confusion/forbidden-`crit`/detached-payload CVEs,
+    and canonical encoder round-trips; 88/88 non-equivalent mutants killed) and
+    [`lib/multipart_checked.aln`](../lib/multipart_checked.aln) (110 roots, 46 public / 58 total theorems
+    separating universal proofs for strict `flags` `0..15`, RFC 2046 `bchar` byte classes, boundary `1..70`
+    bounds & validity, `meta-fail` stale-slot clearing, stale part-table clearing on failure & shorter
+    re-index, filename path-traversal & control/separator byte rejection `-10`
+    (`.`/`..`/`/`/`\`/`:`/`"`/NUL/CTL), RFC 5987 `filename*`/`name*` extension-parameter rejection, RFC 7578
+    Section 4.7 `Content-Transfer-Encoding` smuggling impossibility `-13`, `obs-fold`/CTL header rejection
+    `-8`, strict CRLF bare CR/LF rejection `-5`, O(1) 64-byte delimiter transport-padding cap `-5`, bounded
+    part-body length cap `-12`, O(1) encoder dst-cap check before body scan `-14`, and destination-unchanged
+    error safety on `mp-encode-{part,close}-into` from concrete witnesses for field/file part indexing,
+    `Content-Type` boundary extraction,
+    path-traversal/duplicate-CD/`obs-fold`/CTE/bare-CRLF/64-vs-65-byte-delim-LWS/preamble/epilogue/part-count/size-cap/RFC-5987
+    rejections, stale table clearing, bounded body scanning, and canonical encoder round-trips &
+    boundary-injection rejection `-14`; 93/93 non-equivalent mutants killed).
+  - `verify-ssh-checked` and `verify-elf-checked` pin Lean 4.36.0 and verify zero-drift mechanical
+    `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
+    [`lib/ssh_checked.aln`](../lib/ssh_checked.aln) (103 roots, 39 public / 52 total theorems separating
+    universal proofs for `flags`/block-size/MAC-length bounds, 61-bit bounded addition, metadata init and
+    stale-slot clearing, Terrapin (CVE-2023-48795) strict-KEX message allowlist and disallowed-message
+    rejection, binary packet oversize/alignment/ETM-AEAD-alignment/padding rejection, banner truncation &
+    `softwareversion` hyphen prohibition, `ssh-rsa` pubkey vs `rsa-sha2-*` signature algorithm separation &
+    ECDSA empty-curve rejection, `none` cipher/MAC downgrade impossibility & namelist scanning, canonical
+    non-minimal `mpint` rejection, and error-unchanged destination safety + packet alignment + string-size
+    bounds on checked encoders from concrete witnesses for banner smuggling, strict-KEX, KEXINIT,
+    Ed25519/ECDSA-P256 keys & signatures, weak RSA-1024/legacy `ssh-rsa` rejection, and checked encoder
+    round-trips; 106/106 non-equivalent mutants killed) and [`lib/elf_checked.aln`](../lib/elf_checked.aln)
+    (82 roots, 89 public / 189 total theorems separating universal proofs for `flags` bounds, metadata
+    stale-slot clearing, `u64` 61-bit fixnum overflow safety, exact power-of-2 alignment & `p_align`
+    congruence, W^X `PT_LOAD`/`PT_GNU_STACK`/`PT_GNU_RELRO` and cross-segment page-W^X conflict
+    impossibility (including 3-load page-W^X accumulation and `p_vaddr`+exact `p_memsz == table_size`
+    tie-in), `ET_DYN` `PT_GNU_STACK` enforcement, pairwise-disjoint ascending `PT_LOAD` scanning soundness,
+    `PT_INTERP`/`PT_TLS`/`PT_PHDR`/`PT_DYNAMIC` & section-header security, error-unchanged destination
+    safety on checked ELF64 encoders, and end-to-end validator phase composition from concrete witnesses for
+    all 13 exact error codes `-1..-13`, `ET_EXEC` other-phdrs & EOF, encoder-validator minimal exec
+    round-trip, `aa-buf` & `shdr` encoder bounds, and rich LE/BE valid ELF64 binaries, plus the 32-bit
+    `(hi, lo)` limb kernel-image profile `elf64-validate-kernel-image` (valid header, gABI
+    `p_offset % p_align` and `p_paddr` page-offset congruence, no-wrap page-rounded spans, canonical 48-bit
+    VA halves, low PA range, W^X, VA and `p_paddr` page disjointness, file-backed `PF_R|PF_X` entry, 61-bit
+    fixnum safety of every limb intermediate, and boxed `AVal` root to typed root correspondence) with
+    positive 1/2/3-load low/high-half x86-64 and AArch64 kernel witnesses; 167/167 non-equivalent mutants
+    killed).
+  - `verify-png-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (53/53
+    typed roots, `0` `AValModel`, `0` `eval*_eq`), Init-only proofs, and target-pinned real-production
+    semantic mutants + 500,000-iteration differential/property fuzzing (`0` violations) for
+    [`lib/png_checked.aln`](../lib/png_checked.aln) (53 roots, 22 public / 38 total theorems separating 19
+    universal theorems + 2 extracted `*_spec` termination theorems for IEEE 802.3 CRC-32, `flags`
+    `0..31`/CRC policy, 61-bit/BE32 safety, undersized/reused meta hygiene, 8-byte PNG signature, chunk
+    framing/ASCII alpha type/RFC 2083 s3.3 reserved bit/truncation, exhaustive RFC 2083
+    `(color_type, bit_depth)` matrix and overflow-free non-interlaced + universal exact 7-pass RFC 2083
+    Adam7 `adam7DecodedBytesSpec` decoded-bytes math, IHDR pixel/decoded-bytes bomb caps + `meta[5]`
+    interlace, PLTE/tRNS/IDAT/zero-byte-IDAT/IEND/trailing-byte ordering rules, non-IDAT scanner-state step
+    including 1-entry PLTE and sticky `has-trns`, unknown critical chunk and duplicate IHDR rejection,
+    ancillary bomb/DoS caps and cap monotonicity, wrapper propagation, and error-unchanged encoder
+    destination safety from 1 concrete end-to-end 1x1 RGBA8 `0xAA`-buffer encoder->`png-validate-into`
+    witness; 101/101 strictly non-equivalent mutants killed).
+  - `verify-tar-checked` and `verify-zip-checked` pin Lean 4.36.0 and verify zero-drift mechanical
+    `alien-lean` extraction, Init-only proofs (`0 eval*_eq`; companion `*Proof.lean` files carry `0`
+    `AValModel` references while generated `*Extracted.lean` carry `variable [AValModel]` for byte-vector
+    builtins), 500,000-iteration differential/property fuzzing, and target-pinned real-production semantic
+    mutant suites for [`lib/tar_checked.aln`](../lib/tar_checked.aln) (89 roots, 41 public / 59 total
+    theorems separating 13 universal proof theorems + 13 extracted `*_spec` termination theorems for
+    POSIX.1-1988 `ustar` + POSIX.1-2001 PAX `'x'` flags/meta hygiene, CVE-2007-4559 Tar-Slip path rejection,
+    symlink/hardlink & device/FIFO/GNU-typeflag blocking, PAX `'x'` gating + PAX `size` desync/oversize
+    `-9`, reused entry-index stale-row clearing including invalid-cap `max-entries > 65536` clearing,
+    512-byte header checksum mismatch `-4`, SUID/SGID/sticky `-13`, 61-bit fixnum rounding, and encoder
+    error-unchanged destination safety from 15 fixed witness theorems for all 14 error codes `-1..-14`,
+    valid archives/symlinks/PAX, and canonical header/EOF encode -> validate -> index round-trips;
+    opt-in `FLAG-ALLOW-TRAILING` permits bytes after the 2x512-byte EOF trailer, so callers enabling it must
+    ignore or bound bytes past `meta[1]`; 96/96 non-equivalent mutants killed) and
+    [`lib/zip_checked.aln`](../lib/zip_checked.aln) (80 roots, 35 public / 92 total theorems separating 16
+    universal proof theorems + 8 extracted `*_spec` termination theorems for PKZIP / ZIP64 flags/meta
+    hygiene, 61-bit fixnum safety, CVE-2018-1002200 Zip-Slip path rejection, Android APK Janus
+    CVE-2017-13156 preamble gating, unconditional fake ZIP64 Locator rejection when `FLAG-ALLOW-ZIP64` is
+    clear, STORED `comp == uncomp` & method gating, GPBF & Unix symlink/special-mode gating, CD-vs-LFH
+    cross-validation impossibility, `zbsm.zip` overlapping-LFH & overflow-free ratio/cap zip-bomb rejection,
+    extra-field TLV & full `[eocd+1 .. end-4]` EOCD-tail/straddling `PK\x05\x06` rejection, IEEE CRC-32
+    bounds, wrapper propagation, and encoder error-unchanged destination safety from 11 fixed witness
+    theorems for all 14 error codes `-1..-14`, valid ZIP64/Janus/Data-Descriptor archives, single-entry
+    inspection, and STORED archive/LFH round-trips; opt-in `FLAG-ALLOW-PREAMBLE` permits unreferenced
+    prepended bytes before the first LFH / empty CD, which can allow polyglot/Janus-style payloads if
+    enabled on untrusted inputs; 104/104 non-equivalent mutants killed).
+  - `verify-gzip-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (59
+    production roots, `0` `AValModel` in companion proof file, `0` `eval*_eq`), Init-only proofs, and
+    104/104 target-pinned pairwise-distinct real-production semantic mutants + 500,000-iteration
+    decorrelated independent-oracle fuzzing (`0` violations) for bounded multi-pass `O(n)`
+    [`lib/gzip_checked.aln`](../lib/gzip_checked.aln) (35 public / 68 total theorems separating 20 universal
+    theorems + 11 extracted `*_spec` termination theorems for `flags` `0..31`/word bounds, undersized/reused
+    meta hygiene, invalid-args/magic/CM=8/reserved-FLG/strict-XFL enforcement, FEXTRA XLEN cap and RFC 1952
+    s2.3.1.1 subfield TLV bounds incl. reserved `SI2 == 0` `-5`, FNAME control/NUL/cap and `FLAG-SAFE-FNAME`
+    C1 `0x80..0x9F`/`:`/`/`/`\`/`..` `-6`, FCOMMENT cap `-7`, FHCRC and algebraic CRC-32/Adler-32 step &
+    bounds properties, multi-block stored DEFLATE chain framing (`BTYPE=3`, stored `LEN+NLEN==65535`,
+    trailing bytes `-9`) with exact stored Gzip CRC-32/ISIZE and Zlib Adler-32 trailer verification (`-8`),
+    overflow-safe decompression-bomb ISIZE/ratio caps `-10`, Zlib CM/CINFO/FCHECK mod-31/FDICT `-11` policy,
+    `valid?` positive-rc iff, optional-field and wrapper propagation, and error-unchanged destination safety
+    on stored-block Gzip/Zlib encoders from 4 concrete `witness_*` theorems; for compressed Huffman streams
+    (`BTYPE in {1, 2}`), the validator is a container-framing precheck (`ISIZE` is advisory modulo `2^32`,
+    and exact compressed stream termination, trailing-data detection, trailer checksums, and true output
+    caps MUST be enforced by `lib/deflate.aln`)).
+  - `verify-bmp-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (50/50
+    production roots, `0` `AValModel` in the proof module, `0` `eval*_eq`), Init-only proofs,
+    500,000-iteration decorrelated fuzzing (`0` violations), and 100/100 target-pinned strictly
+    non-equivalent & pairwise-distinct real-production semantic mutant kills for
+    [`lib/bmp_checked.aln`](../lib/bmp_checked.aln) (50 roots, 28 public / 82 total theorems separating 18
+    universal proof theorems + 6 extracted recursive-loop `*_spec` theorems whose termination is checked by
+    Lean's `termination_by`/`decreasing_by` for Windows/OS2 BMP + RLE4/RLE8 `bmp-flags-valid?` `0..3`
+    bitmask, `0..9`-slot `meta` clearing to `-1` / `>= 10`-slot reuse clearing, `"BM"` magic / `bfSize`
+    bounds, `FLAG-STRICT-RESERVED` & `biSize` DIB spoofing, INT_MIN `-2147483648` top-down height negation
+    overflow, planes/bpp/compression & `BI_BITFIELDS` contiguous disjoint R/G/B + inline `biSize >= 56`
+    alpha masks, palette/`bfOffBits` bounds, 61-bit stride/pixel/decoded-bytes bomb caps, `biSizeImage`
+    desync & RLE scan bound, uncompressed truncation & trailing-byte smuggling without
+    `FLAG-ALLOW-TRAILING`, RLE8/RLE4 OOB run/EOL/delta/absolute-mode escapes, universal inductive
+    index-level active palette bounds & missing EOB, wrapper propagation, and canonical 24-bit BI_RGB
+    encoder error-unchanged destination safety from 4 concrete witness theorems; uncompressed indexed
+    `BI_RGB` pixel bytes are not scanned here and remain validated by `lib/bmp.aln`, and bytes after RLE EOB
+    inside `bfSize` are permitted).
+  - `verify-xz-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (61/61
+    production roots, `0` `AValModel` in the proof module, `0` `eval*_eq`, `0 sorry`, `0` custom axioms),
+    Init-only proofs, 500,000-iteration decorrelated fuzzing (`0` violations), and 100/100 target-pinned
+    Lean 4 mutant kills for [`lib/xz_checked.aln`](../lib/xz_checked.aln) (61 roots, 38 public / 108 total
+    theorems separating 19 universal proof theorems + 15 extracted recursive-loop `*_spec` theorems whose
+    termination is checked by Lean's `termination_by`/`decreasing_by` for XZ File Format v1.0.4
+    `xz-flags-valid?` exact `0..7` bitmask (`1 = FLAG-ALLOW-TRAILING`, `2 = FLAG-REQUIRE-CHECK`,
+    `4 = FLAG-FORBID-BCJ` forbidding BCJ `0x04..0x09` only while allowing Delta `0x03`), `0..9`-slot
+    `clear-short-meta` clearing to `-1` & `>= 10`-slot reuse clearing, signed 61-bit Alien `i64` cap domain,
+    exact IEEE CRC-32 on Stream Header/Block Header/Index/Stream Footer, 2-pass linear `O(n)` forward LZMA2
+    chunk-header walk without range decoding (`ctrl`, `lc/lp/pb < 225`, uncompressed cap) + Pass-2 lockstep
+    Block-vs-Index record verification, VLI non-minimal & 9-byte overflow rejection, Index/Block
+    uncompressed-size & record-count bomb caps, LZMA2 dictionary-size bomb guards up to 4 GiB, BCJ
+    `start_offset` alignment per XZ v1.0.4 s5.3.2, Stream Padding corruption & member-1 trailing policy,
+    wrapper propagation, and canonical uncompressed-LZMA2 single-block encoder error-unchanged destination
+    safety from 4 concrete `witness_*` theorems including `"123456789" -> 0xCBF43926`; ARM64 (XZ Utils
+    5.4.0, `0x0A`) and RISC-V (XZ Utils 5.6.0, `0x0B`) filters are intentionally rejected under XZ File
+    Format v1.0.4 (`-8`); Lean proves CRC-32 range/step/rejection + the concrete vector while executable
+    bit-level CRC-32 parity is checked by `tests/xz_checked_test.aln` and `test-xz-mutants.aln`;
+    full LZMA2 range decompression and CRC-64/SHA-256 payload verification live in
+    [`lib/compress/xz.aln`](../lib/compress/xz.aln)).
   - `verify-xaoa-checked` pins Lean 4.36.0 and verifies byte-identical mechanical `alien-lean` extraction of all 30 pure roots from [`tools/xao_linker/xa_xao_checked.aln`](../tools/xao_linker/xa_xao_checked.aln) into [`bench/verify/xaoa_checked_proof.lean`](../bench/verify/xaoa_checked_proof.lean) (28 public / 33 total Init-only theorems covering the 124-byte / 28-section `XAOA` header, zeroed relocation slots 11/12 with opaque preserved slots 13..24, inductive contiguous `fspan`/`dspan`/Section-27 `xis_use` partitions with honoured alignment, `.text`-only executable targets, and strictly half-open `XREL2` framing; `0 sorry`, 100% `#print axioms`-audited, plus a 10-mutant real-production kill gate).
-  - `verify-gif-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (45/45 typed roots, `0 eval*_eq`; companion `*Proof.lean` carries `0` `AValModel` references while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs, 500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 100/100 target-pinned strictly non-equivalent real-production semantic mutant kills for [`lib/gif_checked.aln`](../lib/gif_checked.aln) (45 roots, 28 public / 39 total theorems separating 20 universal proof theorems + 5 extracted `*_spec` termination theorems for `flags` `0..31`, color-table entries, bounds/LE16/div-pos, undersized `< 10`-slot meta clearing & reused meta hygiene, invalid args, `GIF87a`/`GIF89a` magic header, LSD dims/bg and logical-screen canvas pixel caps `-3`/`-9` guarding against CVE-2021-40633 GIFLIB #157 oversized logical-screen early allocation OOM when `gif_checked` runs before decode, GCT/LCT truncation, unknown introducer/EOF truncation, Image Descriptor rect/interlace/color-table rules, dangling GCE before `0x3B`/zero-frame/trailing-bytes, LZW `min_code_size` framing hardening `2..8` & empty-stream/sub-block/`max-lzw-bytes` caps `-8`/`-11`, frame-count/total-pixels bombs, extension policy/GCE `sb-count`/App/PlainText/sub-block storm, `gif-valid?` wrapper equivalence, error-unchanged destination safety on `gif-encode-1x1-into` and `gif-encode-rect-into`, and block-scanner error propagation from 3 concrete end-to-end `witness_*` theorems for 1x1 encode->validate round-trip, rectangular LZW encode->validate round-trip, and valid GIF89a with GCE/Comment/App extensions; validates framing, `min_code_size`, sub-block bounds, and canvas/pixel/LZW caps while LZW decompression and decoded palette-index bounds remain the downstream decoder's responsibility in [`lib/gif.aln`](../lib/gif.aln); opt-in `FLAG-ALLOW-TRAILING` permits bytes past `0x3B` trailer).
-  - `verify-wav-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (41/41 typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs, 500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 100/100 target-pinned strictly non-equivalent & pairwise-distinct real-production semantic mutant kills for [`lib/wav_checked.aln`](../lib/wav_checked.aln) (41 roots, 25 public / 72 total theorems separating 18 universal proof theorems + 3 extracted `*_spec` termination theorems for RIFF/WAVE header, `wav-flags-valid?` `0..31`, undersized `0..9`-slot clearing & dirty reused-meta hygiene, RIFF/chunk truncation & odd-size pad smuggling including `FLAG-ALLOW-UNPADDED-EOF` = `2` for Python `wave`-style unpadded odd-length EOF chunks, chunk-storm DoS caps, duplicate/missing/reordered `fmt`/`data` chunks, bits-per-sample & `WAVE_FORMAT_EXTENSIBLE` GUID/subformat/valid-bits validation, PCM/IEEE-Float/Extensible format rules, `block_align`/`byte_rate` arithmetic mismatch & frame/byte bomb DoS caps, strict vs opt-in auxiliary chunk skip, trailing-byte smuggling, error-slot clearing, `wav-valid?`, and error-unchanged PCM16 LE encoder destination safety from 4 concrete witness theorems for PCM16 encode -> validate round-trip, IEEE-Float32, Extensible PCM GUID, and odd-`JUNK` pad acceptance).
-  - `verify-webp-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (39/39 typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs, 500,000-iteration decorrelated differential/property fuzzing (`0` violations), and `101/101` target-pinned Lean 4 kills across `23/23` public theorems via [`test-webp-mutants.aln`](../bench/verify/webp_checked/test-webp-mutants.aln) for [`lib/webp_checked.aln`](../lib/webp_checked.aln) (39 roots, 26 public / 78 total theorems separating 19 universal proof theorems + 3 extracted recursive-loop `*_spec` theorems with Lean `termination_by`/`decreasing_by` termination checks for `webp-flags-valid?` `0..31`, undersized `0..9`-slot `meta` clearing & dirty reused-meta hygiene, RIFF/WEBP header including RFC 9649 s2.1 `riff_size <= 2^32 - 10`, chunk framing/odd-size pad/unknown FourCC, chunk-storm DoS caps, `VP8 `/`VP8L` bitstream headers, simple container trailing/extra chunks, `VP8X` header/reserved-bits/`w * h <= 2^32 - 1`/policy/stricter canonical `webp_checked` immediate `ALPH -> VP8 ` adjacency (rejecting interleaved `EXIF`/`XMP ` with `-7`; RFC 9649 s2.7 requires relative reconstruction chunk order and allows metadata out of order)/alpha-flag reconciliation (rejecting nested `ALPH` or `VP8L(alpha_is_used=1)` when `VP8X` alpha=0 and requiring `ALPH` before still `VP8 ` when `VP8X` alpha=1), `ANIM`/`ALPH` (including non-empty compressed `comp == 1` payload `sz >= 2`)/`ANMF` canvas containment, unconditional `-8` rejection of known top-level FourCCs inside `ANMF`, & nested bitstream rules, overflow-free bomb caps, error-slot hygiene, `webp-valid?`, and error-unchanged canonical 1x1 VP8L RGBA encoder destination safety from 4 concrete `witness_*` theorems for 1x1 VP8L encode -> validate round-trip, simple `VP8 `, `VP8X` still `ALPH`+`VP8 `, and `VP8X` animated `ANIM`+`ANMF`+`VP8L`; validates container framing, headers, containment, and caps while full VP8 boolean/DCT and VP8L Huffman/LZ77 entropy decoding remain in [`lib/webp.aln`](../lib/webp.aln)).
-  - `verify-zstd-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (46/46 typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs, 500,000-iteration decorrelated differential/property fuzzing (`0` violations), and catalog-ID / public-theorem-target / pinned Lean 4 proof kill verification (`100/100` real-production semantic mutants KILLED via [`test-zstd-mutants.aln`](../bench/verify/zstd_checked/test-zstd-mutants.aln); exported-API non-equivalence and `101/101` pairwise-distinct signatures were verified via an independent empirical audit) for [`lib/zstd_checked.aln`](../lib/zstd_checked.aln) (46 roots, 27 public / 71 total theorems separating 18 universal proof theorems + 5 extracted recursive-loop `*_spec` spec theorems with termination checked by Lean `termination_by`/`decreasing_by` for `zstd-flags-valid?` `0..15` bits `0..3`, undersized `0..9`-slot clearing & dirty reused 10-slot metadata overwrite hygiene, Zstd/skippable magic, FHD reserved bit 3 & header truncation, RFC 8878 `Window_Descriptor` formula, window-bomb / local reference-decoder `windowLog 31` 3.75 GiB (`4,026,531,840`) policy ceiling [RFC 8878 s3.1.1.1.2 represents up to `3.75 TiB` at `wd = 0xFF`] & `FLAG-FORBID-DICT`, 1/2/4/8-byte FCS `+256` offset & 61-bit overflow/cap, block-chain framing/`Block_Type != 3`/`Block_Size <= min(Window_Size, 131072)`/`max-blocks` DoS/missing `Last_Block`, Raw/RLE decoded-byte FCS/cap including mixed Raw/RLE + Compressed `raw_rle > fcs` rejection & 4-byte checksum trailer & trailing-byte policy, skippable policy, `FLAG-FORBID-COMPRESSED`, `zstd-valid?`, and `<= 4,026,531,840`-aligned error-unchanged Raw-block encoder destination safety from 4 concrete `witness_*` theorems; validates framing and bomb caps while full FSE/Huffman compressed-block entropy decoding and `xxHash64` content-checksum verification remain in [`lib/zstd.aln`](../lib/zstd.aln)).
-  - `verify-lz4-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (60/60 typed roots; companion `Lz4CheckedProof.lean` carries `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, while generated `Lz4CheckedExtracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs, and the checked-in [`test-lz4-mutants.aln`](../bench/verify/lz4_checked/test-lz4-mutants.aln) gate (`100/100` target-pinned real-production semantic mutants KILLED across all `23` `Lz4CheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations) for linear `O(n)` zero-allocation [`lib/lz4_checked.aln`](../lib/lz4_checked.aln) (structural framing in one `O(n)` pass; second `O(n)` streaming pass via `xxh-uncomp-chain` when `C.Checksum` is set on uncompressed-only frames; linear `O(n)` `xxHash32` + copy in `lz4-encode-uncomp-into`; 60 roots, 32 public / 86 total theorems separating 19 universal proof theorems + 9 extracted `*_spec` termination theorems checked by Lean `termination_by`/`decreasing_by` for `lz4-flags-valid?` `0..7` (bits `0..2`), undersized `0..9`-slot `clear-short-meta` clearing & dirty reused 10-slot metadata overwrite hygiene on slots `0..9` (`len(meta) >= 10` writes `rc < 0` to slot `0` and clears slots `1..9` to `-1`; 12-slot untouched slots `10..11` are regression-tested in `tests/stdlib/codec/lz4_checked_test.aln`), LZ4 Frame v1.6.4 magic/FLG/BD/Content_Size/DictID/HC truncation and Content_Size allocation bombs over signed 61-bit Alien `i64` caps (`0 .. 2^60 - 1`), `xxHash32` 32-bit range bounds & header/uncompressed content checksum mismatch rejection (with executable `xxHash32` parity against `lib/lz4.aln` and reference vectors in `tests/stdlib/codec/lz4_checked_test.aln`), block framing/Block_Checksum/EndMark truncation, exact compressed block token/literal/offset/match OOB and end-of-block rules (parses optional 4-byte `DictID` headers and rejects compressed back-references reaching into an external dictionary (`offset > in-frame decoded history`, `-7`) under default flags, while `lib/lz4.aln` rejects ANY frame with `DictID` set; callers requiring header-level rejection of `DictID` frames matching `lib/lz4.aln` should pass `FLAG-FORBID-DICT` (`-4`)), decoded output/block-count bomb caps (both rejection `>` and exact acceptance `<=` boundaries), skippable frame bounds, trailing-byte smuggling, error-slot clearing, `lz4-valid?`, and error-unchanged destination safety plus universal `65536` block-split / 64-bit `Content_Size` / `>= 16 MiB` `HC` on `lz4-encode-uncomp-into` from 4 concrete `witness_*` theorems; full LZ4 decompression and compressed-stream Content_Checksum verification live in [`lib/lz4.aln`](../lib/lz4.aln)).
-  - `verify-flac-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (52/52 typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs, 500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 100/100 target-pinned real-production semantic mutants KILLED across 22 proof-module public theorems on Lean 4.36.0 via [`test-flac-mutants.aln`](../bench/verify/flac_checked/test-flac-mutants.aln) for [`lib/flac_checked.aln`](../lib/flac_checked.aln) (52 roots, 34 public / 90 total theorems separating 19 universal proof theorems + 11 extracted recursive-loop `*_spec` theorems whose termination is checked by Lean `termination_by`/`decreasing_by` for `flac-flags-valid?` `0..31` excluding bits `0+1` together, undersized `< 10`-slot `meta` clearing slots `0..len-1` to `-1` & `>= 10`-slot dirty reused-`meta` overwriting slots `0..9` while leaving slots `>= 10` untouched, `"fLaC"` magic & `< 42 B` truncation, mandatory first 34-byte & non-duplicate `STREAMINFO`, `STREAMINFO` field bounds, metadata block framing / zero `PADDING` / bitwise-OR `flags_seen` & storm DoS, singleton `SEEKTABLE`, singleton `VORBIS_COMMENT` with trailing-byte rejection, `PICTURE` with trailing-byte rejection, `CUESHEET` (`396`-byte header, `num_tracks >= 1`, per-track 36B + `12*nidx`B bounds without validating CD-DA/ISRC/index-point contents or rejecting trailing bytes after the track table) / `APPLICATION` & `FLAG-METADATA-ONLY`, first audio frame structural guards (`coded_num == 0`, non-zero extended sample rate, `frame_bs <= STREAMINFO.max_block_size`), first audio frame sync header (32-bit `bp_code == 7` accepted per RFC 9639 Table 17) & exact CRC-8, CRC-8/CRC-16 step & range, buffer-bounded loop fuel (`max-meta-blocks` up to `2^60 - 1` never overflows 61-bit fixnums), error-slot clearing, `flac-valid?`, and error-unchanged canonical silent encoder destination safety from 4 concrete witness theorems; validates framing, metadata chain & first frame sync header/CRC-8 while [`lib/flac.aln`](../lib/flac.aln) handles full multi-frame LPC/Rice decoding, MD5, and per-frame CRC-16; rejecting `sample_rate == 0` / `frame_samples == 0` are strict audio-only policies beyond RFC 9639).
-  - `verify-jpeg-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (73/73 typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs, `500,000` decorrelated fuzz (`0` violations) across baseline, progressive `SOF2` (`0x10` EOBRUN + DC/AC refinement), and 12-bit `SOF2` seeds, and `117/117` target-pinned real-production semantic mutants KILLED across `26/26` public proof theorems on Lean 4.36.0 via [`test-jpeg-mutants.aln`](../bench/verify/jpeg_checked/test-jpeg-mutants.aln) for [`lib/jpeg_checked.aln`](../lib/jpeg_checked.aln) (73 roots, 38 public / 85 total theorems separating 14 universal proof theorems + 12 extracted `*_spec` termination theorems from 12 concrete end-to-end witness theorems). Scope: progressive DC successive-approximation bitplanes (`Ah == prev_Al`, `Al == Ah - 1`) are tracked per component, while progressive AC initial-before-refinement is tracked per component (not per individual coefficient `1..63`, keeping zero-alloc O(1) framing state).
+  - `verify-gif-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (45/45
+    typed roots, `0 eval*_eq`; companion `*Proof.lean` carries `0` `AValModel` references while generated
+    `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs,
+    500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 100/100 target-pinned
+    strictly non-equivalent real-production semantic mutant kills for
+    [`lib/gif_checked.aln`](../lib/gif_checked.aln) (45 roots, 28 public / 39 total theorems separating 20
+    universal proof theorems + 5 extracted `*_spec` termination theorems for `flags` `0..31`, color-table
+    entries, bounds/LE16/div-pos, undersized `< 10`-slot meta clearing & reused meta hygiene, invalid args,
+    `GIF87a`/`GIF89a` magic header, LSD dims/bg and logical-screen canvas pixel caps `-3`/`-9` guarding
+    against CVE-2021-40633 GIFLIB #157 oversized logical-screen early allocation OOM when `gif_checked` runs
+    before decode, GCT/LCT truncation, unknown introducer/EOF truncation, Image Descriptor
+    rect/interlace/color-table rules, dangling GCE before `0x3B`/zero-frame/trailing-bytes, LZW
+    `min_code_size` framing hardening `2..8` & empty-stream/sub-block/`max-lzw-bytes` caps `-8`/`-11`,
+    frame-count/total-pixels bombs, extension policy/GCE `sb-count`/App/PlainText/sub-block storm,
+    `gif-valid?` wrapper equivalence, error-unchanged destination safety on `gif-encode-1x1-into` and
+    `gif-encode-rect-into`, and block-scanner error propagation from 3 concrete end-to-end `witness_*`
+    theorems for 1x1 encode->validate round-trip, rectangular LZW encode->validate round-trip, and valid
+    GIF89a with GCE/Comment/App extensions; validates framing, `min_code_size`, sub-block bounds, and
+    canvas/pixel/LZW caps while LZW decompression and decoded palette-index bounds remain the downstream
+    decoder's responsibility in [`lib/gif.aln`](../lib/gif.aln); opt-in `FLAG-ALLOW-TRAILING` permits bytes
+    past `0x3B` trailer).
+  - `verify-wav-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (41/41
+    typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated
+    `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs,
+    500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 100/100 target-pinned
+    strictly non-equivalent & pairwise-distinct real-production semantic mutant kills for
+    [`lib/wav_checked.aln`](../lib/wav_checked.aln) (41 roots, 25 public / 72 total theorems separating 18
+    universal proof theorems + 3 extracted `*_spec` termination theorems for RIFF/WAVE header,
+    `wav-flags-valid?` `0..31`, undersized `0..9`-slot clearing & dirty reused-meta hygiene, RIFF/chunk
+    truncation & odd-size pad smuggling including `FLAG-ALLOW-UNPADDED-EOF` = `2` for Python `wave`-style
+    unpadded odd-length EOF chunks, chunk-storm DoS caps, duplicate/missing/reordered `fmt`/`data` chunks,
+    bits-per-sample & `WAVE_FORMAT_EXTENSIBLE` GUID/subformat/valid-bits validation,
+    PCM/IEEE-Float/Extensible format rules, `block_align`/`byte_rate` arithmetic mismatch & frame/byte bomb
+    DoS caps, strict vs opt-in auxiliary chunk skip, trailing-byte smuggling, error-slot clearing,
+    `wav-valid?`, and error-unchanged PCM16 LE encoder destination safety from 4 concrete witness theorems
+    for PCM16 encode -> validate round-trip, IEEE-Float32, Extensible PCM GUID, and odd-`JUNK` pad
+    acceptance).
+  - `verify-webp-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (39/39
+    typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated
+    `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs,
+    500,000-iteration decorrelated differential/property fuzzing (`0` violations), and `101/101`
+    target-pinned Lean 4 kills across `23/23` public theorems via
+    [`test-webp-mutants.aln`](../bench/verify/webp_checked/test-webp-mutants.aln) for
+    [`lib/webp_checked.aln`](../lib/webp_checked.aln) (39 roots, 26 public / 78 total theorems separating 19
+    universal proof theorems + 3 extracted recursive-loop `*_spec` theorems with Lean
+    `termination_by`/`decreasing_by` termination checks for `webp-flags-valid?` `0..31`, undersized
+    `0..9`-slot `meta` clearing & dirty reused-meta hygiene, RIFF/WEBP header including RFC 9649 s2.1
+    `riff_size <= 2^32 - 10`, chunk framing/odd-size pad/unknown FourCC, chunk-storm DoS caps, `VP8 `/`VP8L`
+    bitstream headers, simple container trailing/extra chunks, `VP8X`
+    header/reserved-bits/`w * h <= 2^32 - 1`/policy/stricter canonical `webp_checked` immediate
+    `ALPH -> VP8 ` adjacency (rejecting interleaved `EXIF`/`XMP ` with `-7`; RFC 9649 s2.7 requires relative
+    reconstruction chunk order and allows metadata out of order)/alpha-flag reconciliation (rejecting nested
+    `ALPH` or `VP8L(alpha_is_used=1)` when `VP8X` alpha=0 and requiring `ALPH` before still `VP8 ` when
+    `VP8X` alpha=1), `ANIM`/`ALPH` (including non-empty compressed `comp == 1` payload `sz >= 2`)/`ANMF`
+    canvas containment, unconditional `-8` rejection of known top-level FourCCs inside `ANMF`, & nested
+    bitstream rules, overflow-free bomb caps, error-slot hygiene, `webp-valid?`, and error-unchanged
+    canonical 1x1 VP8L RGBA encoder destination safety from 4 concrete `witness_*` theorems for 1x1 VP8L
+    encode -> validate round-trip, simple `VP8 `, `VP8X` still `ALPH`+`VP8 `, and `VP8X` animated
+    `ANIM`+`ANMF`+`VP8L`; validates container framing, headers, containment, and caps while full VP8
+    boolean/DCT and VP8L Huffman/LZ77 entropy decoding remain in [`lib/webp.aln`](../lib/webp.aln)).
+  - `verify-zstd-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (46/46
+    typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated
+    `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs,
+    500,000-iteration decorrelated differential/property fuzzing (`0` violations), and catalog-ID /
+    public-theorem-target / pinned Lean 4 proof kill verification (`100/100` real-production semantic
+    mutants KILLED via [`test-zstd-mutants.aln`](../bench/verify/zstd_checked/test-zstd-mutants.aln);
+    exported-API non-equivalence and `101/101` pairwise-distinct signatures were verified via an independent
+    empirical audit) for [`lib/zstd_checked.aln`](../lib/zstd_checked.aln) (46 roots, 27 public / 71 total
+    theorems separating 18 universal proof theorems + 5 extracted recursive-loop `*_spec` spec theorems with
+    termination checked by Lean `termination_by`/`decreasing_by` for `zstd-flags-valid?` `0..15` bits
+    `0..3`, undersized `0..9`-slot clearing & dirty reused 10-slot metadata overwrite hygiene,
+    Zstd/skippable magic, FHD reserved bit 3 & header truncation, RFC 8878 `Window_Descriptor` formula,
+    window-bomb / local reference-decoder `windowLog 31` 3.75 GiB (`4,026,531,840`) policy ceiling [RFC 8878
+    s3.1.1.1.2 represents up to `3.75 TiB` at `wd = 0xFF`] & `FLAG-FORBID-DICT`, 1/2/4/8-byte FCS `+256`
+    offset & 61-bit overflow/cap, block-chain
+    framing/`Block_Type != 3`/`Block_Size <= min(Window_Size, 131072)`/`max-blocks` DoS/missing
+    `Last_Block`, Raw/RLE decoded-byte FCS/cap including mixed Raw/RLE + Compressed `raw_rle > fcs`
+    rejection & 4-byte checksum trailer & trailing-byte policy, skippable policy, `FLAG-FORBID-COMPRESSED`,
+    `zstd-valid?`, and `<= 4,026,531,840`-aligned error-unchanged Raw-block encoder destination safety from
+    4 concrete `witness_*` theorems; validates framing and bomb caps while full FSE/Huffman compressed-block
+    entropy decoding and `xxHash64` content-checksum verification remain in
+    [`lib/zstd.aln`](../lib/zstd.aln)).
+  - `verify-lz4-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (60/60
+    typed roots; companion `Lz4CheckedProof.lean` carries `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0`
+    custom axioms, while generated `Lz4CheckedExtracted.lean` carries `variable [AValModel]` for byte-vector
+    builtins), Init-only proofs, and the checked-in
+    [`test-lz4-mutants.aln`](../bench/verify/lz4_checked/test-lz4-mutants.aln) gate (`100/100` target-pinned
+    real-production semantic mutants KILLED across all `23` `Lz4CheckedProof.lean` public theorems on Lean
+    4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations) for linear `O(n)` zero-allocation
+    [`lib/lz4_checked.aln`](../lib/lz4_checked.aln) (structural framing in one `O(n)` pass; second `O(n)`
+    streaming pass via `xxh-uncomp-chain` when `C.Checksum` is set on uncompressed-only frames;
+    linear `O(n)` `xxHash32` + copy in `lz4-encode-uncomp-into`; 60 roots, 32 public / 86 total theorems
+    separating 19 universal proof theorems + 9 extracted `*_spec` termination theorems checked by Lean
+    `termination_by`/`decreasing_by` for `lz4-flags-valid?` `0..7` (bits `0..2`), undersized `0..9`-slot
+    `clear-short-meta` clearing & dirty reused 10-slot metadata overwrite hygiene on slots `0..9`
+    (`len(meta) >= 10` writes `rc < 0` to slot `0` and clears slots `1..9` to `-1`; 12-slot untouched slots
+    `10..11` are regression-tested in `tests/stdlib/codec/lz4_checked_test.aln`), LZ4 Frame v1.6.4
+    magic/FLG/BD/Content_Size/DictID/HC truncation and Content_Size allocation bombs over signed 61-bit
+    Alien `i64` caps (`0 .. 2^60 - 1`), `xxHash32` 32-bit range bounds & header/uncompressed content
+    checksum mismatch rejection (with executable `xxHash32` parity against `lib/lz4.aln` and reference
+    vectors in `tests/stdlib/codec/lz4_checked_test.aln`), block framing/Block_Checksum/EndMark truncation,
+    exact compressed block token/literal/offset/match OOB and end-of-block rules (parses optional 4-byte
+    `DictID` headers and rejects compressed back-references reaching into an external dictionary
+    (`offset > in-frame decoded history`, `-7`) under default flags, while `lib/lz4.aln` rejects ANY frame
+    with `DictID` set; callers requiring header-level rejection of `DictID` frames matching `lib/lz4.aln`
+    should pass `FLAG-FORBID-DICT` (`-4`)), decoded output/block-count bomb caps (both rejection `>` and
+    exact acceptance `<=` boundaries), skippable frame bounds, trailing-byte smuggling, error-slot clearing,
+    `lz4-valid?`, and error-unchanged destination safety plus universal `65536` block-split / 64-bit
+    `Content_Size` / `>= 16 MiB` `HC` on `lz4-encode-uncomp-into` from 4 concrete `witness_*` theorems;
+    full LZ4 decompression and compressed-stream Content_Checksum verification live in
+    [`lib/lz4.aln`](../lib/lz4.aln)).
+  - `verify-flac-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (52/52
+    typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated
+    `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs,
+    500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 100/100 target-pinned
+    real-production semantic mutants KILLED across 22 proof-module public theorems on Lean 4.36.0 via
+    [`test-flac-mutants.aln`](../bench/verify/flac_checked/test-flac-mutants.aln) for
+    [`lib/flac_checked.aln`](../lib/flac_checked.aln) (52 roots, 34 public / 90 total theorems separating 19
+    universal proof theorems + 11 extracted recursive-loop `*_spec` theorems whose termination is checked by
+    Lean `termination_by`/`decreasing_by` for `flac-flags-valid?` `0..31` excluding bits `0+1` together,
+    undersized `< 10`-slot `meta` clearing slots `0..len-1` to `-1` & `>= 10`-slot dirty reused-`meta`
+    overwriting slots `0..9` while leaving slots `>= 10` untouched, `"fLaC"` magic & `< 42 B` truncation,
+    mandatory first 34-byte & non-duplicate `STREAMINFO`, `STREAMINFO` field bounds, metadata block framing
+    / zero `PADDING` / bitwise-OR `flags_seen` & storm DoS, singleton `SEEKTABLE`, singleton
+    `VORBIS_COMMENT` with trailing-byte rejection, `PICTURE` with trailing-byte rejection, `CUESHEET`
+    (`396`-byte header, `num_tracks >= 1`, per-track 36B + `12*nidx`B bounds without validating
+    CD-DA/ISRC/index-point contents or rejecting trailing bytes after the track table) / `APPLICATION` &
+    `FLAG-METADATA-ONLY`, first audio frame structural guards (`coded_num == 0`, non-zero extended sample
+    rate, `frame_bs <= STREAMINFO.max_block_size`), first audio frame sync header (32-bit `bp_code == 7`
+    accepted per RFC 9639 Table 17) & exact CRC-8, CRC-8/CRC-16 step & range, buffer-bounded loop fuel
+    (`max-meta-blocks` up to `2^60 - 1` never overflows 61-bit fixnums), error-slot clearing, `flac-valid?`,
+    and error-unchanged canonical silent encoder destination safety from 4 concrete witness theorems;
+    validates framing, metadata chain & first frame sync header/CRC-8 while
+    [`lib/flac.aln`](../lib/flac.aln) handles full multi-frame LPC/Rice decoding, MD5, and per-frame CRC-16;
+    rejecting `sample_rate == 0` / `frame_samples == 0` are strict audio-only policies beyond RFC 9639).
+  - `verify-jpeg-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (73/73
+    typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated
+    `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs, `500,000`
+    decorrelated fuzz (`0` violations) across baseline, progressive `SOF2` (`0x10` EOBRUN + DC/AC
+    refinement), and 12-bit `SOF2` seeds, and `117/117` target-pinned real-production semantic mutants
+    KILLED across `26/26` public proof theorems on Lean 4.36.0 via
+    [`test-jpeg-mutants.aln`](../bench/verify/jpeg_checked/test-jpeg-mutants.aln) for
+    [`lib/jpeg_checked.aln`](../lib/jpeg_checked.aln) (73 roots, 38 public / 85 total theorems separating 14
+    universal proof theorems + 12 extracted `*_spec` termination theorems from 12 concrete end-to-end
+    witness theorems). Scope: progressive DC successive-approximation bitplanes (`Ah == prev_Al`,
+    `Al == Ah - 1`) are tracked per component, while progressive AC initial-before-refinement is tracked per
+    component (not per individual coefficient `1..63`, keeping zero-alloc O(1) framing state).
   - `verify-bzip2-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (42/42 typed roots; companion `*Proof.lean` carries `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs (`Bzip2CheckedProof.lean`: 24 public / 51 total theorems; `Bzip2CheckedExtracted.lean`: 9 public / 9 total `*_spec` termination theorems checked by Lean `termination_by`/`decreasing_by`; 33 public / 60 total combined), and the checked-in [`test-bzip2-mutants.aln`](../bench/verify/bzip2_checked/test-bzip2-mutants.aln) gate (`100/100` target-pinned real-production semantic mutants KILLED across all `24/24` `Bzip2CheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations) for pure zero-allocation [`lib/bzip2_checked.aln`](../lib/bzip2_checked.aln) (42 roots separating 19 universal proof theorems + 9 extracted `*_spec` termination theorems for `bzip2-flags-valid?` `0..7` (bits `0..2`), `bzip2-has-magic?` 3-byte `"BZh"` prefix + minimum 14-byte span (with block-size level `'1'..'9'` and `max-level` validated separately in `bzip2-validate-into` returning `-3`), exact MSB-first big-endian CRC-32 (`poly 0x04C11DB7`), undersized `0..9`-slot `clear-short-meta` clearing & dirty reused 10-slot metadata overwrite hygiene, empty-stream EOS trailer + combined CRC + trailing-byte policy, first-block BWT `origPtr < level * 100,000` + `blockRandomised` policy + Huffman symbol-map/selector/delta framing (`nSelectors <= 18002` enforces the canonical `BZ_MAX_SELECTORS` ceiling matching `lib/compress/bzip2_decode.aln`, stricter than `bzip2 1.0.8`, which tolerates `18003..32767` by clamping extra selectors) + `-9` minimum 10-byte EOS trailer headroom after the first-block header and `max-buf-bytes` cap (without scanning compressed bitstream payloads to locate EOS in non-empty streams), and error-unchanged canonical 14-byte empty-stream encoder round-trip from 5 concrete `witness_*` theorems; full Huffman/MTF/inverse-BWT/RLE decompression lives in [`lib/compress/bzip2.aln`](../lib/compress/bzip2.aln)).
-  - `verify-ttf-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (69/69 typed roots; companion `*Proof.lean` carries `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs, 500,000-iteration decorrelated differential/property fuzzing (`0` violations), and `100/100` target-pinned Lean 4 real-production semantic mutant kills across all `24/24` public proof theorems via [`test-ttf-mutants.aln`](../bench/verify/ttf_checked/test-ttf-mutants.aln) for [`lib/ttf_checked.aln`](../lib/ttf_checked.aln) (69 roots, 39 public / 126 total theorems separating 20 universal proof theorems + 15 extracted `*_spec` theorems with Lean `termination_by`/`decreasing_by` termination checks for `ttf-flags-valid?` exact bitmask `0..31`, `0..9`-slot `clear-short-meta` & reused-meta hygiene, SFNT offset-table & OTTO policy, `max-cmap-subtables <= 64`, ascending unique table directories with `FLAG-STRICT-ALIGN` 4B-padded bounds/0x00 physical pad bytes/4B-padded overlap, missing core tables, exact `head.len == 54` checks, `maxp`/`hhea`/`hmtx` metric desync & glyph-count bombs, exact `loca.len == need` & `loca`/`glyf` out-of-bounds/non-monotonic glyph offset attacks, `cmap` Format 0/2/4/6/8/10/12/13/14 bounds validation including Format 2 `subHeaderKeys`/subheader/`glyphIndexArray` bounds, Format 4 strictly non-overlapping `prev_end < startCode` segments, Format 14 UVS header/count spans strictly after the selector records (`>= 10 + 11 * nvsr`), `cmap-sub-seen?` shared-subtable offset deduplication, and cumulative non-deduplicated declared subtable byte budget `<= clen - cdir`, OpenType per-table & whole-font `0xB1B0AFBA` checksum verification over the full supplied span `[pos..end)`, trailing-byte rejection, error-slot clearing, `ttf-valid?`, binary search, and error-unchanged minimal 7-table TrueType framing fixture encoder destination safety from 4 concrete `witness_*` theorems; validates table-directory, core SFNT table headers/bounds, `loca` monotonicity, `cmap` subtable bounds, & optional OpenType checksums while glyph outline rasterization and shaping live in [`lib/ttf.aln`](../lib/ttf.aln); `ttf-encode-minimal-into` omits the OpenType-required tables `name`, `post`, and `OS/2`, with `maxp.maxZones = 0`).
+  - `verify-ttf-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (69/69
+    typed roots; companion `*Proof.lean` carries `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom
+    axioms, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins),
+    Init-only proofs, 500,000-iteration decorrelated differential/property fuzzing (`0` violations), and
+    `100/100` target-pinned Lean 4 real-production semantic mutant kills across all `24/24` public proof
+    theorems via [`test-ttf-mutants.aln`](../bench/verify/ttf_checked/test-ttf-mutants.aln) for
+    [`lib/ttf_checked.aln`](../lib/ttf_checked.aln) (69 roots, 39 public / 126 total theorems separating 20
+    universal proof theorems + 15 extracted `*_spec` theorems with Lean `termination_by`/`decreasing_by`
+    termination checks for `ttf-flags-valid?` exact bitmask `0..31`, `0..9`-slot `clear-short-meta` &
+    reused-meta hygiene, SFNT offset-table & OTTO policy, `max-cmap-subtables <= 64`, ascending unique table
+    directories with `FLAG-STRICT-ALIGN` 4B-padded bounds/0x00 physical pad bytes/4B-padded overlap, missing
+    core tables, exact `head.len == 54` checks, `maxp`/`hhea`/`hmtx` metric desync & glyph-count bombs,
+    exact `loca.len == need` & `loca`/`glyf` out-of-bounds/non-monotonic glyph offset attacks, `cmap` Format
+    0/2/4/6/8/10/12/13/14 bounds validation including Format 2 `subHeaderKeys`/subheader/`glyphIndexArray`
+    bounds, Format 4 strictly non-overlapping `prev_end < startCode` segments, Format 14 UVS header/count
+    spans strictly after the selector records (`>= 10 + 11 * nvsr`), `cmap-sub-seen?` shared-subtable offset
+    deduplication, and cumulative non-deduplicated declared subtable byte budget `<= clen - cdir`, OpenType
+    per-table & whole-font `0xB1B0AFBA` checksum verification over the full supplied span `[pos..end)`,
+    trailing-byte rejection, error-slot clearing, `ttf-valid?`, binary search, and error-unchanged minimal
+    7-table TrueType framing fixture encoder destination safety from 4 concrete `witness_*` theorems;
+    validates table-directory, core SFNT table headers/bounds, `loca` monotonicity, `cmap` subtable bounds,
+    & optional OpenType checksums while glyph outline rasterization and shaping live in
+    [`lib/ttf.aln`](../lib/ttf.aln); `ttf-encode-minimal-into` omits the OpenType-required tables `name`,
+    `post`, and `OS/2`, with `maxp.maxZones = 0`).
   - `verify-pe-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (57/57 typed roots; companion `*Proof.lean` carries `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs (`PeCheckedProof.lean`: 28 public / 89 total theorems; `PeCheckedExtracted.lean`: 9 public / 9 total `*_spec` termination theorems checked by Lean `termination_by`/`decreasing_by`; 37 public / 98 total combined), and the checked-in [`test-pe-mutants.aln`](../bench/verify/pe_checked/test-pe-mutants.aln) gate (`100/100` target-pinned real-production semantic mutants KILLED across all `28/28` `PeCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations across `22/22` branch buckets) for pure zero-allocation [`lib/pe_checked.aln`](../lib/pe_checked.aln) (57 roots separating 22 universal proof theorems + 9 extracted `*_spec` termination theorems for `pe-flags-valid?` `0..15` (bits `0..3`: `1=FLAG-REQUIRE-PE32PLUS`, `2=FLAG-FORBID-WX`, `4=FLAG-REQUIRE-NX-ASLR`, `8=FLAG-FORBID-OVERLAY`), `pe-has-magic?` DOS `"MZ"` + `e_lfanew` + `"PE\0\0"` framing, undersized `0..9`-slot `clear-short-meta` clearing & dirty reused 10-slot metadata overwrite hygiene, COFF File Header & PE32 (`0x10B`) / PE32+ (`0x20B`) Optional Header power-of-2 alignment and image/header/entry caps, Section Table bounds (`SizeOfRawData % FileAlignment == 0`, `PointerToRawData == VirtualAddress` when `SectionAlignment < 4096`) + virtual/raw pairwise non-overlap (`-10`), Data Directory non-zero RVA bounds (`d != 4`) vs Certificate Table (`d == 4`) `align8(max_sec_raw_end)` contiguity + zero-pad + exact 8-byte-aligned `WIN_CERTIFICATE` framing (`-7`), W^X header policy including rejecting `SectionAlignment < 4096` (`-8`; note `FLAG-FORBID-WX` without `FLAG-REQUIRE-NX-ASLR` on PE32 does not enforce DEP), NX+ASLR header policy including rejecting COFF `IMAGE_FILE_RELOCS_STRIPPED` (`-9`), trailing overlay policy (`-11`), and error-unchanged canonical minimal PE32+ encoder round-trip (`-12`) from 6 concrete `witness_*` theorems; [`lib/pe.aln`](../lib/pe.aln) parses imports, exports, and COFF symbols, not relocation or resource directory payloads).
   - `verify-snappy-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (47/47 typed roots; companion `*Proof.lean` carries `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs (`SnappyCheckedProof.lean`: 25 public / 77 total theorems; `SnappyCheckedExtracted.lean`: 7 public / 7 total `*_spec` termination theorems checked by Lean `termination_by`/`decreasing_by`; 32 public / 84 total combined), and the checked-in [`test-snappy-mutants.aln`](../bench/verify/snappy_checked/test-snappy-mutants.aln) gate (`100/100` target-pinned real-production semantic mutants KILLED across all `25/25` `SnappyCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations and `35/35` scenario buckets hit) for pure zero-allocation [`lib/snappy_checked.aln`](../lib/snappy_checked.aln) (47 roots separating 20 universal proof theorems + 7 extracted `*_spec` termination theorems for `snappy-flags-valid?` `0..15`, `sNaPpY` Stream Identifier magic, optional masked Castagnoli CRC-32C `0x82F63B78` on uncompressed chunks when `FLAG-VERIFY-UNCOMP-CRC` (`2`) is passed (default `flags = 0` performs structural validation only), 10-slot metadata clearing/hygiene, raw block u32 LEB128 varint/literal/copy bounds & exact output length, framed `0x00` (up to 24-bit wire max `16,777,211` B compressed + 4 B CRC, `<= 65536` B uncompressed) / `0x01` / `0x80..0xFE` / `0xFF` chunk policy & decompression-bomb caps, and error-unchanged canonical uncompressed framing encoder round-trips from 5 concrete `witness_*` theorems; [`lib/compress/snappy.aln`](../lib/compress/snappy.aln) is raw-block only and compressed-chunk (`0x00`) masked CRC-32C is not verified anywhere in `lib/`, so callers must bounded-decode compressed payloads with [`lib/compress/snappy.aln`](../lib/compress/snappy.aln) and compare `snappy-mask-crc32c` themselves).
   - `verify-macho-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (60/60 typed roots; companion `MachoCheckedProof.lean` carries `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, while generated `MachoCheckedExtracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs (`MachoCheckedProof.lean`: 27 public / 110 total theorems; `MachoCheckedExtracted.lean`: 8 public / 8 total `*_spec` termination theorems checked by Lean `termination_by`/`decreasing_by`; 35 public / 118 total combined), and the checked-in [`test-macho-mutants.aln`](../bench/verify/macho_checked/test-macho-mutants.aln) gate (`100/100` target-pinned real-production semantic mutants KILLED across all `27/27` `MachoCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated property fuzz iterations with `0` violations across `16/16` outcome buckets) for pure zero-allocation single-pass `O(ncmds)` [`lib/macho_checked.aln`](../lib/macho_checked.aln) (60 roots separating 22 universal proof theorems + 8 extracted `*_spec` termination theorems for `macho-flags-valid?` `0..15`, `macho-has-magic?`, undersized `< 10`-slot `clear-short-meta` clearing & dirty reused 10-slot error overwrite hygiene, Mach-O 64 LE/BE headers, Universal Fat 32-bit `0xCAFEBABE` arch tables, pairwise slice non-overlap, outer-vs-inner `(cputype, cpusubtype)` consistency & arch uniqueness, load command framing, `LC_SEGMENT_64` (`filesize <= vmsize`, 61-bit overflow, prot), `section_64` VM containment + file bounds exempting `S_ZEROFILL`/`S_GB_ZEROFILL`/`S_THREAD_LOCAL_ZEROFILL`, single-pass `O(ncmds)` monotonic VM & file segment non-overlap (`-10`) and direct inductive watermark-recurrence non-overlap over extracted `scan_cmds_loop_typed`, 32-bit `LC_SEGMENT` rejection (`-6`), W^X (note: standard `MH_OBJECT` `.o` files set `maxprot = 7` so they pass `flags = 13` and reject `-8` under `FLAG-FORBID-WX`) and `MH_PIE` policies, auxiliary `LC_SYMTAB`/linkedit (including `LC_DYLIB_CODE_SIGN_DRS` `0x2B`)/`LC_MAIN` (`entryoff >= 32 + sizeofcmds`)/`LC_DYLD_INFO`/`LC_UUID` commands, duplicate `LC_SYMTAB`/`LC_MAIN` & `LC_UNIXTHREAD + LC_MAIN` conflict rejection, and error-unchanged minimal canonical Mach-O 64 encoder from 5 concrete `witness_*` theorems; [`lib/macho.aln`](../lib/macho.aln) supports `FAT_MAGIC_64` tables and symbol/dylib parsing, while thin 32-bit Mach-O (`MH_MAGIC`), dyld-opcode execution, and cryptographic code-signature verification are out of scope).
@@ -178,11 +652,53 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - `verify-net-pkt-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean --typed` extraction (51/51 typed roots; companion `*Proof.lean` carries `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, while generated `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs (`NetPktCheckedProof.lean`: 27 public / 102 total theorems; `NetPktCheckedExtracted.lean`: 16 public / 16 total theorems comprising 6 `*_spec` termination theorems checked by Lean `termination_by`/`decreasing_by` + 10 `*_aval_bridge` typed-to-`AVal` bridge theorems; 43 public / 118 total combined), and the checked-in [`test-net-pkt-mutants.aln`](../bench/verify/net_pkt_checked/test-net-pkt-mutants.aln) gate (`100/100` target-pinned real-production semantic mutants KILLED across all `27/27` `NetPktCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations across `38/38` fail-closed scenario buckets + `10,000`-iteration raw random-byte robustness sweep + independent RFC 1071 checksum oracle with `0` violations) for pure zero-allocation [`lib/net_pkt_checked.aln`](../lib/net_pkt_checked.aln) (51 roots separating 24 universal proof theorems including end-to-end `net_pkt_validate_into_payload_in_bounds_universal` + 6 extracted `*_spec` termination theorems + 10 `*_aval_bridge` theorems from 3 concrete `witness_*` theorems; validates L2 Ethernet II + up to 2 stacked 802.1Q/802.1ad VLAN tags, L3 IPv4 IHL/total_len/RFC 1071 checksum/TLV options/RFC 791 fragmentation with `MF=1` 8B alignment, header-space-reserving 16-bit reassembly overflow guard, RFC 1858 TCP `frag_off=1` rejection, and first-fragment UDP `ulen >= l4_len`, L3 IPv6 payload_len/RFC 8200 section 4.1 extension-header order and duplicate bitmask, unconditional RFC 5095 RH0 rejection, RFC 8200 section 4.5 Fragment header with immediate opaque stop on `frag_off > 0`, `M=1` 8B alignment, and single-fragment 16-bit overflow guard including the retained unfragmentable extension prefix (checking the full reassembled payload across multiple fragments requires stateful reassembly), and NoNext `59`, and L4 TCP data_offset/strict anti-smuggling flags/bounded TLV options, UDP length framing, and version-matched ICMPv4/ICMPv6 8B header, plus canonical Ethernet II + IPv4 + UDP encoder where `net-pkt-encode-eth-ipv4-udp-size` validates `pay-len` (`0..65507` -> `42 + pay-len`, else `-12`), `net-pkt-encode-eth-ipv4-udp-check` validates all remaining arguments and destination buffer span (`-12` on failure), and `net-pkt-encode-eth-ipv4-udp-into` returns the unchanged `!u8-vec` destination buffer on failure; Ethernet minimum 60 B frame padding/FCS is left to the caller/NIC, padded 60 B frames reject `-10` under `NET-FLAG-HAS-ETH + NET-FLAG-FORBID-TRAILING`, AH/ESP headers pass through as opaque payload, and L4 pseudo-header checksums, stateful IP reassembly, and L7 payloads are outside scope).
 - **`make verify-tv`:** Kernel-checks and `#print axioms`-audits all 8 Init-only Lean 4.36.0 Translation Validation kernel modules under [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`; 155 public / 437 total theorems, `0 sorry` (zero skipped proof steps inside Lean), standard axioms only; also run by `make verify` and `make check`; see [Translation Validation](translation-validation.md)).
 - **`make verify-acr` / `verify-ml` / `verify-moe` / `verify-diffusion` / `verify-crypto-lean` / `verify-crypto` / `verify-mvc` / `verify-wave6`:**
-  - `verify-acr` (`bench/verify/acr/*.lean`, 19 files), `verify-ml` (`bench/verify/ml/*.lean`, 6 files, including `ServingSafetyProofs.lean`, `RecSysProofs.lean`, and `PureAlnGpuProofs.lean` plus pure Lean+Alien `pure_aln_gpu_bridge_test.aln`), `verify-moe` (`bench/verify/moe/*.lean`, 4 Init-only Lean 4.36.0 modules, 113 public / 113 total theorems covering AlienMoE router tie-break/NaN order, zero-atomic chunked dispatch bijection, OOB fault safety, and 5-step `__shfl_up_sync` 4-warp `C == 1` prefix-scan equivalence, tile/tight-grid/Split-K, `bf16_direct` prefill/decode storage isolation, and generation-tagged 2-WG Hopper mbarrier ring parity, and overflow-checked 256B workspace planner + TMA descriptor legality; `test-moe` and `bench-moe` build and run [`ext/ml/moe/`](../ext/ml/moe/) GPU suites, printing `[SKIP]` when `nvcc` is absent), `verify-diffusion` ([`bench/verify/diffusion/DiffusionProofs.lean`](../bench/verify/diffusion/DiffusionProofs.lean) + host C-ABI and Pure-Alien diffusion CPU tests), and `verify-mvc` (`bench/verify/mvc/*.lean` + `bench/verify/privacy/*.lean`).
+  - `verify-acr` (`bench/verify/acr/*.lean`, 19 files), `verify-ml` (`bench/verify/ml/*.lean`, 6 files,
+    including `ServingSafetyProofs.lean`, `RecSysProofs.lean`, and `PureAlnGpuProofs.lean` plus pure
+    Lean+Alien `pure_aln_gpu_bridge_test.aln`), `verify-moe` (`bench/verify/moe/*.lean`, 4 Init-only Lean
+    4.36.0 modules, 113 public / 113 total theorems covering AlienMoE router tie-break/NaN order,
+    zero-atomic chunked dispatch bijection, OOB fault safety, and 5-step `__shfl_up_sync` 4-warp `C == 1`
+    prefix-scan equivalence, tile/tight-grid/Split-K, `bf16_direct` prefill/decode storage isolation, and
+    generation-tagged 2-WG Hopper mbarrier ring parity, and overflow-checked 256B workspace planner + TMA
+    descriptor legality; `test-moe` and `bench-moe` build and run [`ext/ml/moe/`](../ext/ml/moe/) GPU
+    suites, printing `[SKIP]` when `nvcc` is absent), `verify-diffusion`
+    ([`bench/verify/diffusion/DiffusionProofs.lean`](../bench/verify/diffusion/DiffusionProofs.lean) + host
+    C-ABI and Pure-Alien diffusion CPU tests), and `verify-mvc` (`bench/verify/mvc/*.lean` +
+    `bench/verify/privacy/*.lean`).
   - `verify-crypto-lean` (`bench/verify/crypto/*.lean`, 31 files with extracted provenance checks); `verify-crypto` adds MIR CT-taint audits, the [crypto footgun audit](../tests/crypto/crypto_footgun_audit.aln), strict pure-crypto import checks, and a Web Live binary-size budget.
   - `verify-wave6` checks the AlienWeb + AlienMVC security models in [`bench/verify/web/AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean) (`W6-M1..W6-M7`, fail-closed headline manifest). All run automatically under `make verify`.
-  - `verify-tv-x86` runs [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) `--verify-acr-file` on the clean-room Lean 4.36.0 x86-64 Tier-1 subset codec, `LA48` concrete hardware semantics, packed ELF64 validator (5-qword closure descriptor `10272#64`, derived `BTBL2`/`BTBL3` VA, Route B arity, proof-carrying `RwConstIndex`), concrete MIR (`HelperMachineExec`, `X64RuntimeContract_satisfiable_v1`, `X64RuntimeContract_satisfiable_stage3`), unconditional launch-to-bisimulation Layer-3A bridge (`startup_establishes_X64Stage3Rel`, `checkX64ElfStage3_sound`, `X64Stage3Rel_inhabited`, `checkRxCompleteCoverage` on `[codeOff, textEnd)`, exhaustive 101-constructor `stepInitNonTerm` + SysV 16B alignment + closed init allowlist, explicit verifier-owned `StubTier` + linear two-pointer `@LBL` relocations + Tier-1 `checkWrSlowInst`, cached `SymIndex.findJumpTableWithLen`, zero `CertifiedTraceCont`/`hTraceClosed`), and `65/65` `xm*_pos`/`xm*_neg` mutant + audit-regression suite (`bench/verify/tv/x86/X64{Syntax,Decode,Encode,Sem,Elf,Mir,Bridge,MutantsNeg}.lean`; `331` public / `825` total theorems, `0 sorry`, `0` custom axioms). Run `make test-tv-x86` (also run automatically by `make check` on Linux `x86_64` hosts) for the [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) differential codec, unmodified real-ELF (`get42`, `add2`, `fcall`, `loopsum`) non-circular compiler-MIR-dump `checkX64ElfStage3` + complete RX coverage (67..296 grounded stubs) + live `@LBL` relocations, runtime-premise, and 40-vector x86-64 physical CPU silicon + 26 EFLAGS + `bsf`/`tzcnt` parity gate.
-  - `verify-tv-validators` runs [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) `--verify-acr-file` on the standalone Rideau-Leroy register allocation validator ([`bench/verify/tv/TvCheckAlloc.lean`](../bench/verify/tv/TvCheckAlloc.lean), [`bench/verify/tv/TvCheckAllocNeg.lean`](../bench/verify/tv/TvCheckAllocNeg.lean); `166` public / `269` total theorems, `checkAllocMod_sound` with frame-lifetime slot resets + pinned final heap & `gcIdx` + `36/36` `AM` mutants + wide-`SlotTree` `M_slots = 135` kernel benchmark) and the same-IR origin-map + stuttering-rank CFG reshaping validator ([`bench/verify/tv/TvCheckReshape.lean`](../bench/verify/tv/TvCheckReshape.lean), [`bench/verify/tv/TvCheckReshapeNeg.lean`](../bench/verify/tv/TvCheckReshapeNeg.lean); `201` public / `206` total theorems, collision-free Red-Black `SymKeyTree` + `NatTrie` `O(W log N)` `checkReshapeMod_sound` & `checkReshapeMod_sound_air64` with exact 64-bit `BitVec` semantics, full two-way termination + mutual tailcall chains + fuel bounds + trace-prefix/divergence equivalence + `24/24` `RM` mutants + `scale_dbl{15,30,60}_pos` + `scale_seed_65521_pos`; `0 sorry`, `0` custom axioms) plus `./build/alien-ir-verify --validator-tests` (and `--check-alloc-pair` / `--check-reshape-pair` split-input CLI with witness synthesis).
+  - `verify-tv-x86` runs [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
+    `--verify-acr-file` on the clean-room Lean 4.36.0 x86-64 Tier-1 subset codec, `LA48` concrete hardware
+    semantics, packed ELF64 validator (5-qword closure descriptor `10272#64`, derived `BTBL2`/`BTBL3` VA,
+    Route B arity, proof-carrying `RwConstIndex`), concrete MIR (`HelperMachineExec`,
+    `X64RuntimeContract_satisfiable_v1`, `X64RuntimeContract_satisfiable_stage3`), unconditional
+    launch-to-bisimulation Layer-3A bridge (`startup_establishes_X64Stage3Rel`, `checkX64ElfStage3_sound`,
+    `X64Stage3Rel_inhabited`, `checkRxCompleteCoverage` on `[codeOff, textEnd)`, exhaustive 101-constructor
+    `stepInitNonTerm` + SysV 16B alignment + closed init allowlist, explicit verifier-owned `StubTier` +
+    linear two-pointer `@LBL` relocations + Tier-1 `checkWrSlowInst`, cached
+    `SymIndex.findJumpTableWithLen`, zero `CertifiedTraceCont`/`hTraceClosed`), and `65/65`
+    `xm*_pos`/`xm*_neg` mutant + audit-regression suite
+    (`bench/verify/tv/x86/X64{Syntax,Decode,Encode,Sem,Elf,Mir,Bridge,MutantsNeg}.lean`; `331` public /
+    `825` total theorems, `0 sorry`, `0` custom axioms). Run `make test-tv-x86` (also run automatically by
+    `make check` on Linux `x86_64` hosts) for the
+    [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) differential codec, unmodified
+    real-ELF (`get42`, `add2`, `fcall`, `loopsum`) non-circular compiler-MIR-dump `checkX64ElfStage3` +
+    complete RX coverage (67..296 grounded stubs) + live `@LBL` relocations, runtime-premise, and 40-vector
+    x86-64 physical CPU silicon + 26 EFLAGS + `bsf`/`tzcnt` parity gate.
+  - `verify-tv-validators` runs [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
+    `--verify-acr-file` on the standalone Rideau-Leroy register allocation validator
+    ([`bench/verify/tv/TvCheckAlloc.lean`](../bench/verify/tv/TvCheckAlloc.lean),
+    [`bench/verify/tv/TvCheckAllocNeg.lean`](../bench/verify/tv/TvCheckAllocNeg.lean); `166` public / `269`
+    total theorems, `checkAllocMod_sound` with frame-lifetime slot resets + pinned final heap & `gcIdx` +
+    `36/36` `AM` mutants + wide-`SlotTree` `M_slots = 135` kernel benchmark) and the same-IR origin-map +
+    stuttering-rank CFG reshaping validator
+    ([`bench/verify/tv/TvCheckReshape.lean`](../bench/verify/tv/TvCheckReshape.lean),
+    [`bench/verify/tv/TvCheckReshapeNeg.lean`](../bench/verify/tv/TvCheckReshapeNeg.lean); `201` public /
+    `206` total theorems, collision-free Red-Black `SymKeyTree` + `NatTrie` `O(W log N)`
+    `checkReshapeMod_sound` & `checkReshapeMod_sound_air64` with exact 64-bit `BitVec` semantics, full
+    two-way termination + mutual tailcall chains + fuel bounds + trace-prefix/divergence equivalence +
+    `24/24` `RM` mutants + `scale_dbl{15,30,60}_pos` + `scale_seed_65521_pos`; `0 sorry`, `0` custom axioms)
+    plus `./build/alien-ir-verify --validator-tests` (and `--check-alloc-pair` / `--check-reshape-pair`
+    split-input CLI with witness synthesis).
   - `verify-fsm` runs [`bench/verify/fsm/verify_lean.sh`](../bench/verify/fsm/verify_lean.sh) on the 4 AlienFSM Lean 4.36.0 proof modules (`bench/verify/fsm/AlienFSM/{Spec,Bitmask,RollbackSpeculative,Audit}.lean`; 35 public / 44 total theorems, `0 sorry` (zero skipped proof steps inside Lean), `0` custom axioms).
 - **`make verify-domains` / `verify-web-core` / `verify-db` / `verify-db-mobile` / `verify-media` / `verify-dw` / `verify-browser` / `verify-touch` / `verify-contracts`:**
   - Parallel single-file Lean 4.36.0 domain batch (`VERIFY_JOBS=16`) or individual domain gates (all run automatically under `make verify`):
@@ -193,73 +709,364 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make verify-wave75`:** Kernel-checks the [AlienWeb range and Early Hints proof models](../bench/verify/web/AlienWebWave75Safety.lean) (`W75-M1..W75-M3`: **49 public / 50 total** theorems covering RFC 9110 `HEAD`, byte-range/`If-Range`/bounded slicing, and RFC 8297 `103 Early Hints`) with explicit `#print axioms` (also run by `make verify`).
 - **`make verify-wave8`:** Kernel-checks the [AlienWeb LivePatch, auth, and Brotli proof models](../bench/verify/web/AlienWebWave8Safety.lean) (`W8-M1..W8-M5`: **294 public / 380 total** theorems) with Lean 4.36.0, enforcing canonical path, Init-only imports, whole-prefix SHA-256 pinning, non-vacuity witness mapping, vector drift (`--gen-w8-vectors --check`), and explicit `#print axioms` (also run by `make verify`).
 - **`make verify-os`:** Runs the Init-only Lean 4.36.0 gate for AlienOS Layer-0 (`bench/verify/os/*.lean`, 6 modules, **215 public / 389 total** theorems, 100% `#print axioms` audited) plus `--verify-native` and `--verify` extraction of [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) via [`tests/run_os_formal_test.aln`](../tests/run_os_formal_test.aln) (`--require-lean`; fails closed exit 1 without `lean`). See [AlienOS Layer-0 Formal Verification](os-formal.md).
-- **`make verify-os-extract`:** Runs [`tests/run_os_extract_lean_test.aln`](../tests/run_os_extract_lean_test.aln) `--require-lean`: re-extracts [`bench/verify/os/extract/ExtractedS1.lean`](../bench/verify/os/extract/ExtractedS1.lean) from [`tests/alien_s_os_selftest.aln`](../tests/alien_s_os_selftest.aln) via [`tools/os_lean_extract.aln`](../tools/os_lean_extract.aln) `--check` (0-byte drift), scans all 3 modules, builds with `lean -DwarningAsError=true`, and audits `#print axioms` (see [AlienOS Extracted-Code & SMP Proofs](designs/os/alien-os-formal-extract.md)).
+- **`make verify-os-extract`:** Runs
+  [`tests/run_os_extract_lean_test.aln`](../tests/run_os_extract_lean_test.aln) `--require-lean`:
+  re-extracts [`bench/verify/os/extract/ExtractedS1.lean`](../bench/verify/os/extract/ExtractedS1.lean) from
+  [`tests/alien_s_os_selftest.aln`](../tests/alien_s_os_selftest.aln) via
+  [`tools/os_lean_extract.aln`](../tools/os_lean_extract.aln) `--check` (0-byte drift), scans all 3 modules,
+  builds with `lean -DwarningAsError=true`, and audits `#print axioms` (see
+  [AlienOS Extracted-Code & SMP Proofs](designs/os/alien-os-formal-extract.md)).
 - **`make verify-os-unified-extract`:** Runs [`tests/os/run_os_unified_extract_test.aln`](../tests/os/run_os_unified_extract_test.aln) `--require-lean`: re-extracts [`bench/verify/os/extract/ExtractedUnified.lean`](../bench/verify/os/extract/ExtractedUnified.lean) directly from `examples/alien_os/unified_x64/{kernel_emit,virtio_gpu_input,capstone_leaves,capstone_net_leaves}.aln` via [`tools/os_unified_extract.aln`](../tools/os_unified_extract.aln) `--check` (0-byte drift plus tail and mid-file semantic mutation rejection), statically scans both modules, builds `ExtractedUnified.lean` and `UnifiedRefinementProofs.lean` (**53 public / 84 total** Init-only theorems covering Cap32 one-shot & unconditional ABA non-forgery, C6a `capstone_consent_mint_admit_sound`, VirtIO-GPU trusted-overlay isolation, linear moved-page IPC & `upt_*`, and D4a 8/16-bit VirtIO/IOAPIC bounds safety) with `lean -DwarningAsError=true`, and audits `#print axioms` 1-to-1 on every public theorem (see [AlienOS Extracted-Code & SMP Proofs](designs/os/alien-os-formal-extract.md)).
-- **`make verify-alien-s-extract`:** Runs [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) `--alien-s-extract`: verifies byte-exact freshness (`build/alien-lean --alien-s ... --check`) across `bench/verify/alien_s/{AlienSModel,ExtractedA64Hal,ExtractedRuntimeLeaves,ExtractedIsrAtomics,ExtractedAlienFsS2}.lean`, compiles all 10 Init-only Lean 4.36.0 modules (`bench/verify/alien_s/*.lean`, **176 public / 350 total** theorems covering all 13 AArch64 HAL leaves, 5 `(attrs isr)` atomic spinlock/counter leaves, 4 standalone portable runtime leaves, all 7 AlienFS S2 data-plane leaves from [`bench/alien_os/alienfs_s2_leaves.aln`](../bench/alien_os/alienfs_s2_leaves.aln), and the 20 universal dual-body hardware-leaf contract theorems in [`DualBodyLeafContract.lean`](../bench/verify/alien_s/DualBodyLeafContract.lean)) under isolated `LEAN_PATH` with `-DwarningAsError=true`, and audits `#print axioms` plus SHA-256 statement pins 1-to-1 on every public theorem (also run by `make verify`; see [Typed Alien-S](alien-s.md) and [Dual-Body Verified Hardware Leaves](verified-hardware-leaves.md)).
+- **`make verify-alien-s-extract`:** Runs [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
+  `--alien-s-extract`: verifies byte-exact freshness (`build/alien-lean --alien-s ... --check`) across
+  `bench/verify/alien_s/{AlienSModel,ExtractedA64Hal,ExtractedRuntimeLeaves,ExtractedIsrAtomics,ExtractedAlienFsS2}.lean`,
+  compiles all 10 Init-only Lean 4.36.0 modules (`bench/verify/alien_s/*.lean`, **176 public / 350 total**
+  theorems covering all 13 AArch64 HAL leaves, 5 `(attrs isr)` atomic spinlock/counter leaves, 4 standalone
+  portable runtime leaves, all 7 AlienFS S2 data-plane leaves from
+  [`bench/alien_os/alienfs_s2_leaves.aln`](../bench/alien_os/alienfs_s2_leaves.aln), and the 20 universal
+  dual-body hardware-leaf contract theorems in
+  [`DualBodyLeafContract.lean`](../bench/verify/alien_s/DualBodyLeafContract.lean)) under isolated
+  `LEAN_PATH` with `-DwarningAsError=true`, and audits `#print axioms` plus SHA-256 statement pins 1-to-1 on
+  every public theorem (also run by `make verify`; see [Typed Alien-S](alien-s.md) and
+  [Dual-Body Verified Hardware Leaves](verified-hardware-leaves.md)).
 - **`make verify-hw-leaves`:** Runs [`./tools/scripts/verify_hw_leaves.aln`](../tools/scripts/verify_hw_leaves.aln) `--full --with-lean`: compiles [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) once per invocation, audits all 12 registered dual-body hardware-leaf families across `crypto`, `audio_rt`, `media_mobile`, `ml`, and `alien_s` (file existence, single-source wired live runners, live non-comment probe symbols with ISO C11 trigraph decoding and line splicing, single-pass `O(N)` lexical Lean 4 admission scan plus canonical `--scan-lean-file`), runs 57 planted-fault negative mutation self-tests plus 16 positive/skip controls (including Init-only `import Std` and weakened `isErr` definition-pin rejection on `DualBodyLeafContract.lean`, AVX2-without-FMA / partial-hit / identical-dispatch regressions, and a live mutated-binary isolated `ALIEN_NO_AVX2=1` regression), executes sanitized-environment multi-tier HW-vs-portable A/B parity across all 12 families (verifying live HW execution telemetry and host `/proc/cpuinfo` ISA flags on `crypto-aead-gcm-siv`, `media-simd-r5`, `audio-rt-dsp`, `ml-cpu-fused-quant`, and `alien-s-rt-bytes`, and checking host `/proc/cpuinfo` ISA flags with `[SKIP]` fallback on the other 7 families), and kernel-checks [`bench/verify/alien_s/DualBodyLeafContract.lean`](../bench/verify/alien_s/DualBodyLeafContract.lean) (20 public theorems + 9 core definition pins, Init-only imports, `0 sorry`, standard axioms only, using one resolved `sh/find-lean` binary; see [Dual-Body Verified Hardware Leaves](verified-hardware-leaves.md)).
 - **`make verify-os-capstone`:** Runs [`tests/os/run_os_capstone_verify_test.aln`](../tests/os/run_os_capstone_verify_test.aln) `--require-lean`: checks 0-drift extraction of `ExtractedUnified.lean`, emits and verifies all 4 `C11..C13` extracted pure decision-model leaves through `build/alien-ir-verify --strict-unpriv` on both x86-64 and AArch64, verifies structural 1-to-1 `CAP_SVC_TABLE`/`CAP_POLICY_C5_SUMMARY`/`CAP_NET_GRANTS` and `kernel.h`/`kcapstone.h` `OBJ_*` (`0..14` + `OBJ_DOM`) parity, scans and compiles [`bench/verify/os/OsCapstoneBridge.lean`](../bench/verify/os/OsCapstoneBridge.lean) (**100 public / 120 total** Init-only theorems covering `C1..C10` kernel-linked leaves, direct Boot Stage-1 `AOSC`/`AOSSLOT1`/Root-3/egress & `IpcDesc32` proofs, `C4b` AlienNet leaf parity, `C5` policy join + `OBJ_KEYSTORE = 14` disjointness, `C6a`/`C6b` consent & export admission with post-burn/replay and mutation witnesses, `C7` dial/export SSRF impossibility, `C8..C10` vTPM 2.0 / KeystoreCap / AOSKBLK1 CoW / C-PQ1 hybrid signature soundness, `A64-C8..C11` `AOSFLR1` pure dual-mirror selection model, extracted `a64_pte_*` three-state algebraic disjointness, sequential ASID/generation slot model, floor-advance admission predicate invariants, and `C11..C13` extracted pure decision-model leaves: `C11` `cap_v21_afs_flow_admit` modeling [`docs/designs/os/alien-fs-hw-storage-design.md`](designs/os/alien-fs-hw-storage-design.md) Section 2.2 store-fence / client-op gating in `kcapstone_afs.inc` and the [`docs/designs/os/alien-fs-proven-access-design.md`](designs/os/alien-fs-proven-access-design.md) Section 3.1 write-down / sink-confinement / reply taint-fold half (not full Rule A3(a)-(d)), `C12` `cap_aosw1_snap_admit` as an abstract whole-OS provenance decision model complementing [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) (`os-wc-coherent-p` / `os-wc-epoch-step-ok`) and `capstone_tpm2_leaves.aln`/`capstone_tpm_leaves.aln` PCR-12 closure invariants, and `C13` `cap_a64_boot_admit` / `cap_a64_quarantine_latch` mirroring `examples/alien_os/unified_a64/{kernel_a64.c,virtio_mmio_a64.c}` Slot A/B, `AOSFLR1`, and permanent Stage-1 DMA fault-quarantine latching) with `lean -DwarningAsError=true`, and audits `#print axioms` 1-to-1 on every public theorem (also run by `make verify` and `make check`; see [AlienOS Capstone V2 Integration Design](designs/os/alien-os-capstone-design.md)).
-- **`make test-os-capstone-v21`:** Runs [`tests/os/run_os_capstone_v21_test.aln`](../tests/os/run_os_capstone_v21_test.aln) `--require-kvm`: verifies the AlienOS Capstone V2.1 live KVM vTPM 2.0 CRB MMIO transport, CLI validation, 12-command wire builder & HMAC round-trip checks, S0->S6 provisioning & cold reboot, CRB transport spike, NEG-10a..NEG-13 fault injection, KeystoreCap & AES-256-GCM-SIV AOSKBLK1 CoW lifecycle, real in-guest `CAPSTONE_PQ_STAGE1=1` ML-DSA-65 hybrid signatures (`NEG-13`), CAP-B4 timings, and `tools/os_capstone_pack.aln --verify-fs-region --aosk-key`.
-- **`make test-os-capstone-pq`:** Runs [`tests/os/run_os_capstone_v21_test.aln`](../tests/os/run_os_capstone_v21_test.aln) `--pq --require-kvm`: builds `unified_pq.elf` (`CAPSTONE_PQ_STAGE1=1`) linked against the `--strict-unpriv`-verified `mldsa65-leaf.x64.S` (`20/20` leaves, `0` SSE/AVX/MMX/x87 instructions, link-time fail-closed gate without the PQ leaf) and executes the full live KVM `NEG-13` real-leaf matrix (positive S0->S6 + cold S6 reboot, PCR 13 `pq_stage1_active=1`, `bad_sig_flip`, `bad_pq_sig`, `bad_pq_ctx`, `wrong_role_only`, `dup_key_vv`, `dup_key_vi`, unchanged `TPM_H_CTR_SVN`, and `mixed_role`).
-- **`make test-os-capstone-aosw1`:** Runs [`tests/os/run_os_capstone_aosw1_test.aln`](../tests/os/run_os_capstone_aosw1_test.aln) `--require-kvm`: builds fresh `unified.elf`, `kvm_unified`, and all 6 Ring-3 Capstone ELFs in an auto-cleaned temporary directory, boots live 4-vCPU Capstone KVM (`V1 --floor-file` and `V2.1 --tpm-file`), parses live transcript fields (`svn`, `floor`, `space3_oid`, V2.1 `eff_svn`/`tpm` provisioning, VirtIO IRQ counters, and live `ERR_ROLLBACK`/`ERR_TPM_TAMPERED`/downgrade markers), combines them with the verified Capstone policy model to emit canonical `AOSW1` and `AOSWS1` artifacts, and audits them with [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) for 0-error acceptance, deterministic manifest generation, and fail-closed `ERR_WOS_*` rejection on rollback, TPM tamper, downgrade, containment, flow, device ceiling, and stale-epoch mutations.
+- **`make test-os-capstone-v21`:** Runs
+  [`tests/os/run_os_capstone_v21_test.aln`](../tests/os/run_os_capstone_v21_test.aln) `--require-kvm`:
+  verifies the AlienOS Capstone V2.1 live KVM vTPM 2.0 CRB MMIO transport, CLI validation, 12-command wire
+  builder & HMAC round-trip checks, S0->S6 provisioning & cold reboot, CRB transport spike, NEG-10a..NEG-13
+  fault injection, KeystoreCap & AES-256-GCM-SIV AOSKBLK1 CoW lifecycle, real in-guest
+  `CAPSTONE_PQ_STAGE1=1` ML-DSA-65 hybrid signatures (`NEG-13`), CAP-B4 timings, and
+  `tools/os_capstone_pack.aln --verify-fs-region --aosk-key`.
+- **`make test-os-capstone-pq`:** Runs
+  [`tests/os/run_os_capstone_v21_test.aln`](../tests/os/run_os_capstone_v21_test.aln) `--pq --require-kvm`:
+  builds `unified_pq.elf` (`CAPSTONE_PQ_STAGE1=1`) linked against the `--strict-unpriv`-verified
+  `mldsa65-leaf.x64.S` (`20/20` leaves, `0` SSE/AVX/MMX/x87 instructions, link-time fail-closed gate without
+  the PQ leaf) and executes the full live KVM `NEG-13` real-leaf matrix (positive S0->S6 + cold S6 reboot,
+  PCR 13 `pq_stage1_active=1`, `bad_sig_flip`, `bad_pq_sig`, `bad_pq_ctx`, `wrong_role_only`, `dup_key_vv`,
+  `dup_key_vi`, unchanged `TPM_H_CTR_SVN`, and `mixed_role`).
+- **`make test-os-capstone-aosw1`:** Runs
+  [`tests/os/run_os_capstone_aosw1_test.aln`](../tests/os/run_os_capstone_aosw1_test.aln) `--require-kvm`:
+  builds fresh `unified.elf`, `kvm_unified`, and all 6 Ring-3 Capstone ELFs in an auto-cleaned temporary
+  directory, boots live 4-vCPU Capstone KVM (`V1 --floor-file` and `V2.1 --tpm-file`), parses live
+  transcript fields (`svn`, `floor`, `space3_oid`, V2.1 `eff_svn`/`tpm` provisioning, VirtIO IRQ counters,
+  and live `ERR_ROLLBACK`/`ERR_TPM_TAMPERED`/downgrade markers), combines them with the verified Capstone
+  policy model to emit canonical `AOSW1` and `AOSWS1` artifacts, and audits them with
+  [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) for 0-error acceptance, deterministic manifest
+  generation, and fail-closed `ERR_WOS_*` rejection on rollback, TPM tamper, downgrade, containment, flow,
+  device ceiling, and stale-epoch mutations.
 - **`make test-os-capstone-aosw3`:** Runs [`tests/os/run_os_capstone_aosw3_test.aln`](../tests/os/run_os_capstone_aosw3_test.aln) with `--require-kvm`. It boots and cold-reboots a 4-vCPU Capstone V2.1 guest, binds a digest of the local TPM boot transcript to an `AOSW3` manifest with static V3 policy, checks deterministic certificate emission for that manifest, and verifies exact rejection codes for the negative manifests. This does not attest runtime enforcement of the V3 policy.
-- **`make test-os-capstone-aosw4`:** Runs [`tests/os/run_os_capstone_aosw4_test.aln`](../tests/os/run_os_capstone_aosw4_test.aln) with `--require-kvm`. It boots and cold-reboots a 4-vCPU Capstone V2.1 guest (verifying export content replay, `space3_oid` 1->2, and persisted TPM state hashes), runs [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) `--require-v4` with independent host pins (`--expect-policy-digest`, `--expect-anchor`, `--expect-boot-pair`, `--expect-step-sha256`), checks byte-exact certificate emission and row-deletion rejection, kernel-verifies all 3 emitted Lean 4.36.0 theorems (`wos_v4_digest_and_anchor_pinned`, `wos_v4_boot_step_sound`, `wos_v4_domains_all_closed`), and verifies all 17 hostile mutation cases.
+- **`make test-os-capstone-aosw4`:** Runs
+  [`tests/os/run_os_capstone_aosw4_test.aln`](../tests/os/run_os_capstone_aosw4_test.aln) with
+  `--require-kvm`. It boots and cold-reboots a 4-vCPU Capstone V2.1 guest (verifying export content replay,
+  `space3_oid` 1->2, and persisted TPM state hashes), runs
+  [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) `--require-v4` with independent host pins
+  (`--expect-policy-digest`, `--expect-anchor`, `--expect-boot-pair`, `--expect-step-sha256`), checks
+  byte-exact certificate emission and row-deletion rejection, kernel-verifies all 3 emitted Lean 4.36.0
+  theorems (`wos_v4_digest_and_anchor_pinned`, `wos_v4_boot_step_sound`, `wos_v4_domains_all_closed`), and
+  verifies all 17 hostile mutation cases.
 - **`make test-os-capstone-dyn-pkg`:** Runs [`tests/os/run_os_capstone_dyn_pkg_test.aln`](../tests/os/run_os_capstone_dyn_pkg_test.aln) with `--require-kvm`: verifies dynamic signed package admission, install, and execution over the live 4-vCPU Capstone V2.1 guest.
 - **`make test-os-uk-web`:** Runs [`tests/os/run_os_uk_web_test.aln`](../tests/os/run_os_uk_web_test.aln) with `--require-kvm`: builds the pure Typed Alien-S web unikernel under `--verify-ir`, then checks raw-frame TCP/IP/HTTP wire conformance through vhost-net and a TAP with 1 and 4 vCPUs in poll and halt modes with the virtio checksum and TSO offloads negotiated, plus one suite with them off ([`bench/alien_os/uk_web/`](../bench/alien_os/uk_web/README.md)).
 - **`make test-alienfs`:** Runs [`tests/run_alienfs_test.aln`](../tests/run_alienfs_test.aln): verifies AlienFS golden vectors, HAL D1/D2(`i..l`), NOR crash/rollover, CoW/PolicyFloor/GC, broker sink-16 & transport handoffs, fast append-only logs, Stage-2 compaction, `FsService` coordinator, and the AlienPic T1 demo.
-- **`make test-alienfs-hw-storage`:** Runs [`tests/run_alienfs_hw_storage_test.aln`](../tests/run_alienfs_hw_storage_test.aln). It first compiles both opt-in modules for real (not just `--check-only`) with `--caps none --strict-types` and runs a caps-free NOR lifecycle smoke. It then tests read-only `AOSEJ2` replay and `AOSW1` evidence over captured media and runs the simulated writable NOR/NAND lifecycle: qualified admission, authorized and restartable `FORMAT`, authorized genesis, permit-bound two-phase promotion, stepwise journal rotation and power-cut recovery. Stores that need metadata repair or encrypted Step C mount read-only as maintenance-required. It prints `[SKIP]` lines for the missing flash release evidence, Capstone and footprint gates and ends with `[PASSED-WITH-SKIPS]`; a local pass is never release acceptance.
-- **`make test-alienfs-hw-storage-release`:** Runs [`tests/run_alienfs_hw_storage_test.aln`](../tests/run_alienfs_hw_storage_test.aln) with Layer-1 software-certification flags `--require-flash --require-kvm --require-footprint`: verifies Lean 4.36.0 `OsFsFlashJournalSafety.lean` (`EJ1..EJ8`, `-DwarningAsError=true`, `100% #print axioms`), deterministic exhaustive HAL v2.6 Section 5 BFS model check (`run_flash_journal_model_check.aln --check`, `3/3` mutants killed), mechanically derived transitive D2 ratification manifest (`flash_journal_d2_manifest.json`, externally pinned SHA-256), real native `-O2` host-native measurement-only linked peak RAM (`alienfs_hw_storage_ram.aln --check`), live 4-vCPU x86-64 Capstone Ring-3 AlienFS service + 24/24 strict MIR + `qemu-aarch64` leaf parity (`run_os_capstone_test.aln --require-kvm --afs-only`), and freestanding `x86_64-none` & `aarch64-none` fixture + Layer-1 `T0` 4-root leaf ELF audits (`run_alienfs_footprint_test.aln`). Physical SPI-NOR/NAND silicon bench qualification (`--require-silicon-qual`) and full 4-profile bare-metal QEMU TCG execution (`--require-baremetal-qemu`) remain separate fail-closed Layer-2 deployment flags; unknown flags exit `2`.
+- **`make test-alienfs-hw-storage`:** Runs
+  [`tests/run_alienfs_hw_storage_test.aln`](../tests/run_alienfs_hw_storage_test.aln). It first compiles
+  both opt-in modules for real (not just `--check-only`) with `--caps none --strict-types` and runs a
+  caps-free NOR lifecycle smoke. It then tests read-only `AOSEJ2` replay and `AOSW1` evidence over captured
+  media and runs the simulated writable NOR/NAND lifecycle: qualified admission, authorized and restartable
+  `FORMAT`, authorized genesis, permit-bound two-phase promotion, stepwise journal rotation and power-cut
+  recovery. Stores that need metadata repair or encrypted Step C mount read-only as maintenance-required.
+  It prints `[SKIP]` lines for the missing flash release evidence, Capstone and footprint gates and ends
+  with `[PASSED-WITH-SKIPS]`; a local pass is never release acceptance.
+- **`make test-alienfs-hw-storage-release`:** Runs
+  [`tests/run_alienfs_hw_storage_test.aln`](../tests/run_alienfs_hw_storage_test.aln) with Layer-1
+  software-certification flags `--require-flash --require-kvm --require-footprint`: verifies Lean 4.36.0
+  `OsFsFlashJournalSafety.lean` (`EJ1..EJ8`, `-DwarningAsError=true`, `100% #print axioms`), deterministic
+  exhaustive HAL v2.6 Section 5 BFS model check (`run_flash_journal_model_check.aln --check`, `3/3` mutants
+  killed), mechanically derived transitive D2 ratification manifest (`flash_journal_d2_manifest.json`,
+  externally pinned SHA-256), real native `-O2` host-native measurement-only linked peak RAM
+  (`alienfs_hw_storage_ram.aln --check`), live 4-vCPU x86-64 Capstone Ring-3 AlienFS service + 24/24 strict
+  MIR + `qemu-aarch64` leaf parity (`run_os_capstone_test.aln --require-kvm --afs-only`), and freestanding
+  `x86_64-none` & `aarch64-none` fixture + Layer-1 `T0` 4-root leaf ELF audits
+  (`run_alienfs_footprint_test.aln`). Physical SPI-NOR/NAND silicon bench qualification
+  (`--require-silicon-qual`) and full 4-profile bare-metal QEMU TCG execution (`--require-baremetal-qemu`)
+  remain separate fail-closed Layer-2 deployment flags; unknown flags exit `2`.
 - **`make test-alienfs-modularity`:**
-  - Runs [`tests/run_os_fs_modularity_test.aln`](../tests/run_os_fs_modularity_test.aln) (`--require-git-base`): verifies compiler-exact 6-profile transitive import closures (`T0`, `T1`, `T1-Enc`, `T2`, `T3-Wasm`, `T3-HW`) plus the Desktop FS / sync roots (`T3-Wasm-Desktop`, `T2-Sync`, `T3-HW-Sync`) and per-module import/LOC boundaries for `os.fs_desktop` and `os.fs_net_sync`, negative forbidden-import and multi-hop/dotted/unresolved probes, zero-crypto & zero-`!actors` audits (including git diff/status check), and linked x86-64 ELF + `wasm32-web` artifact deltas via [`examples/alien_os/embedded/build_embedded.aln`](../examples/alien_os/embedded/build_embedded.aln).
+  - Runs [`tests/run_os_fs_modularity_test.aln`](../tests/run_os_fs_modularity_test.aln)
+    (`--require-git-base`): verifies compiler-exact 6-profile transitive import closures (`T0`, `T1`,
+    `T1-Enc`, `T2`, `T3-Wasm`, `T3-HW`) plus the Desktop FS / sync roots (`T3-Wasm-Desktop`, `T2-Sync`,
+    `T3-HW-Sync`) and per-module import/LOC boundaries for `os.fs_desktop` and `os.fs_net_sync`, negative
+    forbidden-import and multi-hop/dotted/unresolved probes, zero-crypto & zero-`!actors` audits (including
+    git diff/status check), and linked x86-64 ELF + `wasm32-web` artifact deltas via
+    [`examples/alien_os/embedded/build_embedded.aln`](../examples/alien_os/embedded/build_embedded.aln).
   - Override the comparison base via `ALIENFS_MODULARITY_BASE_REF=<ref>` (defaults to `origin/main`; requires a usable merge base in Git checkouts; source archives without `.git` skip only the Git audit unless an explicit base ref is set).
 - **`make test-alienfs-extensions`:** Runs [`tests/run_alienfs_extensions_test.aln`](../tests/run_alienfs_extensions_test.aln): verifies the opt-in AlienFS extensions (`os.fs_crypto`, `os.fs_crypto_aosk`, `os.fs_query`, `os.fs_sync`, `os.fs_compat`).
 - **`make test-alienfs-desktop-sync`:** Runs [`tests/run_alienfs_desktop_sync_test.aln`](../tests/run_alienfs_desktop_sync_test.aln) (runs Node >= 24 Wasm32 E2E automatically when supported Node is present, printing `[SKIP]` when Node is absent or `< 24`; pass `ALIEN_REQUIRE_NODE=1 ... --require-node` to fail closed):
   - A source-level strict-typing gate on [`lib/os/fs_desktop.aln`](../lib/os/fs_desktop.aln) and [`lib/os/fs_net_sync.aln`](../lib/os/fs_net_sync.aln) (zero explicit `any`, fully typed `def`/`def-`/`lambda`/`struct` forms, self-tested against a planted violation) plus `--caps none --check-only`. The compiler's own `--strict-types` pass stops at legacy `any` fields in imported dependencies, so it cannot certify these modules by itself.
   - Pure Desktop AlienFS lifecycle, revocation, quarantine, and media mount fixtures.
   - `AOSYNC1` codecs and the independent receiver state machines (unsolicited, pipelined, and partial-EOF frames, FINAL placement, multi-fragment manifest continuity).
-  - The in-process `AOSYNC1` session over paired AlienNet brokers on `T2` and `T3` stores: supervisor-paired binding roles, HELLO/HELLO-ACK cross-checks, lockstep CID rounds, canonical `MSG-ERROR`, frame cap and per-frame deadline, Step-0 admission, in-process reconnect (fresh broker, pipe, and nonce required), proposal and receipt persistence callbacks, journal-reconstructed receiver gate, lost-ACK re-ACK, equivocation, supervisor CAS, abandonment, and peer reset. Live TLS and socket transports are out of scope for the fixture.
+  - The in-process `AOSYNC1` session over paired AlienNet brokers on `T2` and `T3` stores: supervisor-paired
+    binding roles, HELLO/HELLO-ACK cross-checks, lockstep CID rounds, canonical `MSG-ERROR`, frame cap and
+    per-frame deadline, Step-0 admission, in-process reconnect (fresh broker, pipe, and nonce required),
+    proposal and receipt persistence callbacks, journal-reconstructed receiver gate, lost-ACK re-ACK,
+    equivocation, supervisor CAS, abandonment, and peer reset. Live TLS and socket transports are out of
+    scope for the fixture.
   - Node Wasm32 E2E: exact ABI signatures and memory limits, peak linear memory, kernel clock and watchdog fences, the JS delivery fence (live kernel lock and destination checks), OPFS/IDB crash recovery through mock backends with a flush durability model, degraded-slot repair, and the automatic security-fence double write.
-- **`make test-os-desktop-browser`:** Builds the desktop bundle, runs the interactive Chromium journey in [`tests/web/desktop_e2e_test.aln`](../tests/web/desktop_e2e_test.aln) (+ shared [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs)), then runs [`tests/web/desktop_fs_sync_e2e.aln`](../tests/web/desktop_fs_sync_e2e.aln) `--browser-only --require-browser` (strict IndexedDB CAS, write-ahead intent and reload durability, cross-tab Web Lock `ERR_BUSY`, and Dedicated Worker OPFS). It fails when Node, Playwright, or Chromium is unavailable instead of reporting a skip.
+- **`make test-os-desktop-browser`:** Builds the desktop bundle, runs the interactive Chromium journey in
+  [`tests/web/desktop_e2e_test.aln`](../tests/web/desktop_e2e_test.aln) (+ shared
+  [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs)), then runs
+  [`tests/web/desktop_fs_sync_e2e.aln`](../tests/web/desktop_fs_sync_e2e.aln)
+  `--browser-only --require-browser` (strict IndexedDB CAS, write-ahead intent and reload durability,
+  cross-tab Web Lock `ERR_BUSY`, and Dedicated Worker OPFS). It fails when Node, Playwright, or Chromium is
+  unavailable instead of reporting a skip.
 - **`make test-alienfs-footprint`:** Runs [`tests/run_alienfs_footprint_test.aln`](../tests/run_alienfs_footprint_test.aln). Checks static ELF layout, exact fixture bytes, strict MIR, the publication schema, and negative audits. It does not qualify the AlienFS tiers or execute a system image.
   - To retain local evidence, run `build/alien-run --lib-dir lib examples/alien_os/embedded/freestanding_footprint.aln --audit-fixtures DIR` with a new directory. AArch64 uses `AARCH64_CLANG` and `LLD` overrides if set; they must be safe absolute executable paths.
   - Pass `--base-ref REV` to the test script to check fenced compiler, crypto and workflow paths against a pinned revision, including local changes.
   - `build_embedded.aln --json --freestanding` and `alienfs_bench.aln --freestanding` refuse to publish incomplete profile inventories. `alienfs_bench.aln --check --freestanding` requires structured records in the snapshot; it does not verify system execution.
-- **`make bench-alienfs`:** Runs [`bench/alien_os/alienfs_bench.aln`](../bench/alien_os/alienfs_bench.aln): measures Native `x86-64 -O2` and Wasm32 Node v24 latencies across all 9 Section 6.2 AlienFS operations plus `T0`/`T1`/`T1-Enc` footprint deltas and five Typed Alien-S S2 data-plane leaves ([`alienfs_s2_leaves.aln`](../bench/alien_os/alienfs_s2_leaves.aln)) against GCC `-O3` baselines ([`alienfs_c_ref.c`](../bench/alien_os/alienfs_c_ref.c); exact parity, negative and tamper probes, `alien-ir-verify --strict-unpriv` on x86-64 and AArch64; `--check` reruns this gate), refreshing [`bench/alien_os/alienfs_results.json`](../bench/alien_os/alienfs_results.json) and `bench/alien_os/alienfs_bench_{light,dark}.svg`.
+- **`make bench-alienfs`:** Runs [`bench/alien_os/alienfs_bench.aln`](../bench/alien_os/alienfs_bench.aln):
+  measures Native `x86-64 -O2` and Wasm32 Node v24 latencies across all 9 Section 6.2 AlienFS operations
+  plus `T0`/`T1`/`T1-Enc` footprint deltas and five Typed Alien-S S2 data-plane leaves
+  ([`alienfs_s2_leaves.aln`](../bench/alien_os/alienfs_s2_leaves.aln)) against GCC `-O3` baselines
+  ([`alienfs_c_ref.c`](../bench/alien_os/alienfs_c_ref.c); exact parity, negative and tamper probes,
+  `alien-ir-verify --strict-unpriv` on x86-64 and AArch64; `--check` reruns this gate), refreshing
+  [`bench/alien_os/alienfs_results.json`](../bench/alien_os/alienfs_results.json) and
+  `bench/alien_os/alienfs_bench_{light,dark}.svg`.
 - **`make verify-alienfs`:**
-  - Runs [`tests/run_os_access_test.aln`](../tests/run_os_access_test.aln) `--require-lean`, `make test-alienfs`, `make test-alienfs-extensions`, [`tests/run_alienfs_wasm_test.aln`](../tests/run_alienfs_wasm_test.aln), [`bench/alien_os/alienfs_bench.aln`](../bench/alien_os/alienfs_bench.aln) `--check`, **and** [`tests/run_os_fs_modularity_test.aln`](../tests/run_os_fs_modularity_test.aln) (passing `--base-ref` only when `ALIENFS_MODULARITY_BASE_REF` is set; see [AlienFS & Proven Access Specification](designs/os/alien-fs-proven-access-design.md)).
-  - Verifies runtime parity for `A1..A16` / `W1..W6c`, `AOSP1`/`AOSBS1` golden digests, byte-exact freshness of `AlienOsAccessCert.lean`, negative mutation tests, all 4 Init-only Lean 4 modules (`OsAccessExtracted`, `OsAccessSafety`, `OsAccessObligations`, `AlienOsAccessCert`) via `run_verify.aln --verify-acr-file`, core and opt-in extension suites, T2/T3-Wasm/T3-HW deployment roots + Node v24 OPFS/IDB persistence E2E, benchmark SVG/JSON freshness, and all 6 modularity profiles (`T0`, `T1`, `T1-Enc`, `T2`, `T3-Wasm`, `T3-HW`).
+  - Runs [`tests/run_os_access_test.aln`](../tests/run_os_access_test.aln) `--require-lean`,
+    `make test-alienfs`, `make test-alienfs-extensions`,
+    [`tests/run_alienfs_wasm_test.aln`](../tests/run_alienfs_wasm_test.aln),
+    [`bench/alien_os/alienfs_bench.aln`](../bench/alien_os/alienfs_bench.aln) `--check`, **and**
+    [`tests/run_os_fs_modularity_test.aln`](../tests/run_os_fs_modularity_test.aln) (passing `--base-ref`
+    only when `ALIENFS_MODULARITY_BASE_REF` is set; see
+    [AlienFS & Proven Access Specification](designs/os/alien-fs-proven-access-design.md)).
+  - Verifies runtime parity for `A1..A16` / `W1..W6c`, `AOSP1`/`AOSBS1` golden digests, byte-exact freshness
+    of `AlienOsAccessCert.lean`, negative mutation tests, all 4 Init-only Lean 4 modules
+    (`OsAccessExtracted`, `OsAccessSafety`, `OsAccessObligations`, `AlienOsAccessCert`) via
+    `run_verify.aln --verify-acr-file`, core and opt-in extension suites, T2/T3-Wasm/T3-HW deployment
+    roots + Node v24 OPFS/IDB persistence E2E, benchmark SVG/JSON freshness, and all 6 modularity profiles
+    (`T0`, `T1`, `T1-Enc`, `T2`, `T3-Wasm`, `T3-HW`).
 - **`make test-os-whole-access` / `make verify-os-whole-access`:**
   - [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) checks the repository tables of all five tiers (`--canonical`) or an `AOSW1`, `AOSW2`, or `AOSW3` manifest (`--manifest`). `--require-v3` rejects older manifest versions. The auditor reports `ERR_WOS_*` findings and can emit or byte-check a Lean certificate (`--emit-lean`, `--check`).
   - Options are parsed once: an unknown switch, a missing/empty or duplicated operand, or an incompatible combination (for example `--canonical` with `--manifest`, `--emit-lean` with `--check`, or an `--app` that names no app) exits `2`; `--snapshot` with a manifest runs only after the manifest passes its range checks; `--app NAME --emit-lean` writes the per-app `AlienOsWholeSystemCert_<app>` certificate with exactly that app's theorems.
-  - `make test-os-whole-access` runs [`tests/os/run_os_whole_access_test.aln`](../tests/os/run_os_whole_access_test.aln) with `--no-lean` (Lean is never invoked, even when installed): kernel discipline, the allocation-free parsed AIR-L call graph and scalar parity, the zero-edit set, the auditor's canonical passes, negative manifests and snapshots, the proof driver's Lean-free structure and Appendix C inventory checks, and the `T0`/`T1`/`T1-Enc` 0 B modularity gate (compiler-exact import closures plus byte-identical linked builds with and without the composed modules).
+  - `make test-os-whole-access` runs
+    [`tests/os/run_os_whole_access_test.aln`](../tests/os/run_os_whole_access_test.aln) with `--no-lean`
+    (Lean is never invoked, even when installed): kernel discipline, the allocation-free parsed AIR-L call
+    graph and scalar parity, the zero-edit set, the auditor's canonical passes, negative manifests and
+    snapshots, the proof driver's Lean-free structure and Appendix C inventory checks, and the
+    `T0`/`T1`/`T1-Enc` 0 B modularity gate (compiler-exact import closures plus byte-identical linked builds
+    with and without the composed modules).
   - `make verify-os-whole-access` adds `--require-lean`: exact Lean 4.36.0, `run_verify.aln --verify-acr-file` on the [V1](designs/os/alien-os-proven-access-composed-design.md), [V2](designs/os/alien-os-whole-access-v2-design.md), and [V3](designs/os/alien-os-whole-access-v3-design.md) modules, and zero-drift extraction of the 44 composed roots. It runs 12 proof mutations and 2 independent obligation mutations, compiles emitted certificates, and byte-checks the canonical certificate.
 - **`make test-otel-compiler`:** Runs the Layer A OpenTelemetry compiler frontend, 11-bit `!trace` capability, `--otel` / `--no-otel` 0-byte elision, `CAP_SOURCE_DEP` + sparse `O(V + E)` XAO linker purity, and AIR CFG LIFO scope-token verifier suite ([`tests/otel/otel_wave1_compiler_test.aln`](../tests/otel/otel_wave1_compiler_test.aln)).
-- **`make test-otel` / `make verify-otel`:** Runs the pure `--caps none --strict-types` OpenTelemetry core unit suite ([`tests/otel/otel_core_test.aln`](../tests/otel/otel_core_test.aln) at `-O1` and `-O2`), the Layer B OTLP SDK, HTTP/Unix exporter, env config, and pillar-adapter suite ([`tests/otel/otel_wave3_sdk_test.aln`](../tests/otel/otel_wave3_sdk_test.aln)), and the OTLP/gRPC over HTTP/2 E2E suite ([`tests/otel/otlp_grpc_test.aln`](../tests/otel/otlp_grpc_test.aln)), and verifies the 4 Init-only Lean 4.37.1 proof suites under [`bench/verify/otel/`](../bench/verify/otel/) (`OtelContextProofs`, `OtelSamplerProofs`, `OtelProtoProofs`, `OtelRingModel`, 214 public / 248 total theorems, `0 sorry`, `#print axioms` audited; see [OpenTelemetry Design](designs/web/alien-otel-design.md)).
+- **`make test-otel` / `make verify-otel`:** Runs the pure `--caps none --strict-types` OpenTelemetry core
+  unit suite ([`tests/otel/otel_core_test.aln`](../tests/otel/otel_core_test.aln) at `-O1` and `-O2`), the
+  Layer B OTLP SDK, HTTP/Unix exporter, env config, and pillar-adapter suite
+  ([`tests/otel/otel_wave3_sdk_test.aln`](../tests/otel/otel_wave3_sdk_test.aln)), and the OTLP/gRPC over
+  HTTP/2 E2E suite ([`tests/otel/otlp_grpc_test.aln`](../tests/otel/otlp_grpc_test.aln)), and verifies the 4
+  Init-only Lean 4.37.1 proof suites under [`bench/verify/otel/`](../bench/verify/otel/)
+  (`OtelContextProofs`, `OtelSamplerProofs`, `OtelProtoProofs`, `OtelRingModel`, 214 public / 248 total
+  theorems, `0 sorry`, `#print axioms` audited; see
+  [OpenTelemetry Design](designs/web/alien-otel-design.md)).
 - **`make verify-train`:** Verifies the 3 Init-only Lean 4 proof suites under [`bench/verify/train/`](../bench/verify/train/) (`TrainArenaProofs`, `TrainLoraGrpoProofs`, `diff_planner_check`, 77 public / 77 total theorems, `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienTrain-GPU Design](designs/ml/alien-train-gpu-design.md)).
 - **`make test-otel-runtime`:** Runs the Layer A OpenTelemetry `--otel` runtime E2E suite across x86-64 (`-O1`/`-O2`/GC64K), `--acr --otel`, AArch64 (`qemu-aarch64`), and Wasm32 (`node`), plus checked OS clock PAL and `--lib` C-host lifecycle/Valgrind suites ([`tests/otel/otel_wave2_runtime_test.aln`](../tests/otel/otel_wave2_runtime_test.aln), [`tests/otel/clock_pal_test.aln`](../tests/otel/clock_pal_test.aln), [`tests/otel/lib_lifecycle_test.aln`](../tests/otel/lib_lifecycle_test.aln)).
-- **`make test-os-vault` / `make verify-alienvault`:** Verifies the AlienKey Credential Vault & Blind Agent Auth v1 decision kernel ([`lib/os/vault_access.aln`](../lib/os/vault_access.aln), 18 extracted roots), stateful v1 kernel ([`lib/os/vault_sm.aln`](../lib/os/vault_sm.aln)), v2 decision kernel ([`lib/os/vault_v2_access.aln`](../lib/os/vault_v2_access.aln), 11 extracted roots), stateful v2 kernel ([`lib/os/vault_v2_sm.aln`](../lib/os/vault_v2_sm.aln)), v2.1 PQ hybrid decision kernel ([`lib/os/vault_pq_access.aln`](../lib/os/vault_pq_access.aln), 7 extracted roots `PQ-0..PQ-6`), and extended surfaces decision kernel ([`lib/os/vault_ext_access.aln`](../lib/os/vault_ext_access.aln), 3 extracted roots `EXT-1..EXT-3`), canonical `AOSVLT1`/`AOSVLT2`/`AOSVP1` codecs and `VV1..VV10` validator (`lib/os/vault_{ui_abi,abi,profiles,store_v2}.aln`), companion-subsystem live adapters (`lib/os/vault_{whole,browser_v17,browser_v18,ks,wl,kvm_tpm}_bridge.aln`, [`lib/os/vault_tls13.aln`](../lib/os/vault_tls13.aln), [`lib/os/vault_ssh.aln`](../lib/os/vault_ssh.aln), standalone CLI [`tools/alienkey.aln`](../tools/alienkey.aln)), v2 import/export, COSE hardware unlock/`UV=1` Passkeys (`create()` + `get()`), `AOSVLTSYNC1`/`AOSRLY1` & `AOSVLTSYNC2` hybrid `ML-KEM-768 + ML-DSA-65` multi-device sync (`lib/os/vault_{import,hw_uv,sync,sync_relay,pq_sync}.aln`), 70+ single-check mutants, 8-suite byte-mutation fuzzer ([`tests/os/run_os_vault_fuzz_test.aln`](../tests/os/run_os_vault_fuzz_test.aln)), independent OpenSSL 3.5.9 interop, 0 B headless/Stage-1/Browser-Cold modularity ([`tests/os/run_os_vault_modularity_test.aln`](../tests/os/run_os_vault_modularity_test.aln)), and 15 Init-only Lean 4.36.0 proof files under [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`, `OsVaultV2SmExtracted`, `OsVaultV2StateSafety`, `OsVaultPqExtracted`, `OsVaultPqSafety`, `OsVaultExtExtracted`, `OsVaultExtSafety`, `V1..V20`, `S1..S6`, `V2_1..V2_17`, `VS1..VS8`, `PQ1..PQ11`, `EXT1..EXT15`, 184 public / 229 total theorems, `0 sorry` (zero skipped proof steps inside Lean), `#print axioms` audited; see [AlienKey Vault Design](designs/os/alien-os-vault-design.md), [AlienKey v2 Amendment](designs/os/alien-os-vault-v2-design.md), and [AlienKey v2.1 PQ Hybrid Amendment](designs/os/alien-os-vault-v2-pq-design.md)).
+- **`make test-os-vault` / `make verify-alienvault`:** Verifies the AlienKey Credential Vault & Blind Agent
+  Auth v1 decision kernel ([`lib/os/vault_access.aln`](../lib/os/vault_access.aln), 18 extracted roots),
+  stateful v1 kernel ([`lib/os/vault_sm.aln`](../lib/os/vault_sm.aln)), v2 decision kernel
+  ([`lib/os/vault_v2_access.aln`](../lib/os/vault_v2_access.aln), 11 extracted roots), stateful v2 kernel
+  ([`lib/os/vault_v2_sm.aln`](../lib/os/vault_v2_sm.aln)), v2.1 PQ hybrid decision kernel
+  ([`lib/os/vault_pq_access.aln`](../lib/os/vault_pq_access.aln), 7 extracted roots `PQ-0..PQ-6`), and
+  extended surfaces decision kernel ([`lib/os/vault_ext_access.aln`](../lib/os/vault_ext_access.aln), 3
+  extracted roots `EXT-1..EXT-3`), canonical `AOSVLT1`/`AOSVLT2`/`AOSVP1` codecs and `VV1..VV10` validator
+  (`lib/os/vault_{ui_abi,abi,profiles,store_v2}.aln`), companion-subsystem live adapters
+  (`lib/os/vault_{whole,browser_v17,browser_v18,ks,wl,kvm_tpm}_bridge.aln`,
+  [`lib/os/vault_tls13.aln`](../lib/os/vault_tls13.aln), [`lib/os/vault_ssh.aln`](../lib/os/vault_ssh.aln),
+  standalone CLI [`tools/alienkey.aln`](../tools/alienkey.aln)), v2 import/export, COSE hardware
+  unlock/`UV=1` Passkeys (`create()` + `get()`), `AOSVLTSYNC1`/`AOSRLY1` & `AOSVLTSYNC2` hybrid
+  `ML-KEM-768 + ML-DSA-65` multi-device sync (`lib/os/vault_{import,hw_uv,sync,sync_relay,pq_sync}.aln`),
+  70+ single-check mutants, 8-suite byte-mutation fuzzer
+  ([`tests/os/run_os_vault_fuzz_test.aln`](../tests/os/run_os_vault_fuzz_test.aln)), independent OpenSSL
+  3.5.9 interop, 0 B headless/Stage-1/Browser-Cold modularity
+  ([`tests/os/run_os_vault_modularity_test.aln`](../tests/os/run_os_vault_modularity_test.aln)), and 15
+  Init-only Lean 4.36.0 proof files under [`bench/verify/vault/`](../bench/verify/vault/)
+  (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`,
+  `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`,
+  `OsVaultV2SmExtracted`, `OsVaultV2StateSafety`, `OsVaultPqExtracted`, `OsVaultPqSafety`,
+  `OsVaultExtExtracted`, `OsVaultExtSafety`, `V1..V20`, `S1..S6`, `V2_1..V2_17`, `VS1..VS8`, `PQ1..PQ11`,
+  `EXT1..EXT15`, 184 public / 229 total theorems, `0 sorry` (zero skipped proof steps inside Lean),
+  `#print axioms` audited; see [AlienKey Vault Design](designs/os/alien-os-vault-design.md),
+  [AlienKey v2 Amendment](designs/os/alien-os-vault-v2-design.md), and
+  [AlienKey v2.1 PQ Hybrid Amendment](designs/os/alien-os-vault-v2-pq-design.md)).
 - **`make verify-alienboot`:**
-  - Runs [`tests/os/run_os_boot_access_test.aln`](../tests/os/run_os_boot_access_test.aln) `--require-lean`, [`tests/os/run_os_boot_sm_test.aln`](../tests/os/run_os_boot_sm_test.aln) `--require-lean`, and [`tests/os/run_os_boot_m5_sm_test.aln`](../tests/os/run_os_boot_m5_sm_test.aln) `--require-lean`: checks all Appendix D witnesses against the 24 decision roots of [`lib/os/boot_access.aln`](../lib/os/boot_access.aln), stateful extraction of [`lib/os/boot_sm.aln`](../lib/os/boot_sm.aln) (`OsBootSmExtracted.lean`) backing 68 theorems across `OsBootCtlSafety.lean` (19), `OsBootCommitSafety.lean` (17), `OsKeystoreSafety.lean` (17), and `OsInitSafety.lean` (15), plus post-v1 extraction of [`lib/os/boot_m5_sm.aln`](../lib/os/boot_m5_sm.aln) (`OsBootM5SmExtracted.lean`) backing `OsBootM5Safety.lean` (47) (0 `sorry`, audited via `run_verify.aln --verify-acr-file`, column-0 targeted mutant gates, and live production caller links across `os.boot_ctl`, `os.boot_commit`, `os.keystore`, `os.init`, `os.keystore_user`, `os.pkg_install`, and `os.boot_ops_v2`).
+  - Runs [`tests/os/run_os_boot_access_test.aln`](../tests/os/run_os_boot_access_test.aln) `--require-lean`,
+    [`tests/os/run_os_boot_sm_test.aln`](../tests/os/run_os_boot_sm_test.aln) `--require-lean`, and
+    [`tests/os/run_os_boot_m5_sm_test.aln`](../tests/os/run_os_boot_m5_sm_test.aln) `--require-lean`: checks
+    all Appendix D witnesses against the 24 decision roots of
+    [`lib/os/boot_access.aln`](../lib/os/boot_access.aln), stateful extraction of
+    [`lib/os/boot_sm.aln`](../lib/os/boot_sm.aln) (`OsBootSmExtracted.lean`) backing 68 theorems across
+    `OsBootCtlSafety.lean` (19), `OsBootCommitSafety.lean` (17), `OsKeystoreSafety.lean` (17), and
+    `OsInitSafety.lean` (15), plus post-v1 extraction of [`lib/os/boot_m5_sm.aln`](../lib/os/boot_m5_sm.aln)
+    (`OsBootM5SmExtracted.lean`) backing `OsBootM5Safety.lean` (47) (0 `sorry`, audited via
+    `run_verify.aln --verify-acr-file`, column-0 targeted mutant gates, and live production caller links
+    across `os.boot_ctl`, `os.boot_commit`, `os.keystore`, `os.init`, `os.keystore_user`, `os.pkg_install`,
+    and `os.boot_ops_v2`).
   - Verifies `AlienOsBootCert.lean` freshness against [`lib/os/boot_cert.aln`](../lib/os/boot_cert.aln) and all 4 Init-only Lean modules (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`; `--alienfs-extract` regenerates extracted AlienOS modules in place).
   - Runs [`tests/os/run_os_bpk_codec_test.aln`](../tests/os/run_os_bpk_codec_test.aln): Appendix C boot-pkg codec vectors ([`os.boot_codec`](../lib/os/boot_codec.aln), [`os.boot_blob`](../lib/os/boot_blob.aln), [`os.boot_sig`](../lib/os/boot_sig.aln), [`os.boot_kdf`](../lib/os/boot_kdf.aln), [`os.boot_policy`](../lib/os/boot_policy.aln)), BlobRef parity, hybrid signature/framing negatives, KDF parity, v1 fixture, and [`tools/scripts/alien-pkg.aln`](../tools/scripts/alien-pkg.aln) end to end.
-  - Runs [`tests/os/run_os_vboot_test.aln`](../tests/os/run_os_vboot_test.aln): [`lib/os/boot_ctl.aln`](../lib/os/boot_ctl.aln) (Appendix C/B.7 checks, ledgers, selection table, Stage 1 and kernel transitions, dual-mirror crash cuts, `BootBackend` over `SimMedia` NOR fault injection, `FloorPort`, and anchor-copy planner) plus [`lib/os/keystore_be.aln`](../lib/os/keystore_be.aln) and [`lib/os/keystore_sim.aln`](../lib/os/keystore_sim.aln) (Section 6.6 writer table, checked 64-bit unsigned counter math, freshness prepare/commit, and indeterminate freeze reconciliation).
-  - Runs [`tests/os/run_os_keystore_tpm_s1_test.aln`](../tests/os/run_os_keystore_tpm_s1_test.aln): [`lib/os/keystore_tpm_wire.aln`](../lib/os/keystore_tpm_wire.aln) and [`lib/os/keystore_tpm_s1.aln`](../lib/os/keystore_tpm_s1.aln) (Appendix B.12 pinned NV Names for 163/179/195-byte profiles, CS-7 `KDFa` and `ct-eq` HMAC verify, Section 6.2 (i)-(v), 10-step `PROVISION` crash cuts, and `Unseal` + PCR 12 close over an in-process TPM 2.0 emulator; live external `libtpms` certification runs in `run_os_keystore_tpm_sim_test.aln` and `run_os_bpk_m5_tpm_sim_test.aln` below).
+  - Runs [`tests/os/run_os_vboot_test.aln`](../tests/os/run_os_vboot_test.aln):
+    [`lib/os/boot_ctl.aln`](../lib/os/boot_ctl.aln) (Appendix C/B.7 checks, ledgers, selection table, Stage
+    1 and kernel transitions, dual-mirror crash cuts, `BootBackend` over `SimMedia` NOR fault injection,
+    `FloorPort`, and anchor-copy planner) plus [`lib/os/keystore_be.aln`](../lib/os/keystore_be.aln) and
+    [`lib/os/keystore_sim.aln`](../lib/os/keystore_sim.aln) (Section 6.6 writer table, checked 64-bit
+    unsigned counter math, freshness prepare/commit, and indeterminate freeze reconciliation).
+  - Runs [`tests/os/run_os_keystore_tpm_s1_test.aln`](../tests/os/run_os_keystore_tpm_s1_test.aln):
+    [`lib/os/keystore_tpm_wire.aln`](../lib/os/keystore_tpm_wire.aln) and
+    [`lib/os/keystore_tpm_s1.aln`](../lib/os/keystore_tpm_s1.aln) (Appendix B.12 pinned NV Names for
+    163/179/195-byte profiles, CS-7 `KDFa` and `ct-eq` HMAC verify, Section 6.2 (i)-(v), 10-step `PROVISION`
+    crash cuts, and `Unseal` + PCR 12 close over an in-process TPM 2.0 emulator; live external `libtpms`
+    certification runs in `run_os_keystore_tpm_sim_test.aln` and `run_os_bpk_m5_tpm_sim_test.aln` below).
   - Runs [`tests/os/run_os_stage1_commit_test.aln`](../tests/os/run_os_stage1_commit_test.aln): Appendix B.13 `BootHandoff`/secret-page codecs, Section 6.5 static `ET_EXEC` ELF64 admission, [`lib/os/boot_commit.aln`](../lib/os/boot_commit.aln) (`StoreStatusWord`, `HealthToken`, `C2..C6`/`R0`, phase-2 formatter), and [`examples/alien_os/boot_stage1/stage1.aln`](../examples/alien_os/boot_stage1/stage1.aln) end-to-end Steps 0..10.
-  - Runs [`tests/os/run_os_keystore_tpm_test.aln`](../tests/os/run_os_keystore_tpm_test.aln) and [`tests/os/run_os_keystore_test.aln`](../tests/os/run_os_keystore_test.aln): [`lib/os/keystore_tpm.aln`](../lib/os/keystore_tpm.aln) runtime TPM 2.0 `MODE-VENDOR` sessions, pacing, hostile-transport freeze, and `os.hal_rot_drv` bridge, plus [`lib/os/keystore.aln`](../lib/os/keystore.aln) `KeystoreCap` broker, opaque `crypto_safe` key hierarchy, Root 21/`ONESHOT`, `BootOutcome`, and Section 8.6 `AoskAnchor`/genesis.
-  - Runs [`tests/os/run_os_init_test.aln`](../tests/os/run_os_init_test.aln): [`lib/os/boot_policy.aln`](../lib/os/boot_policy.aln) + [`lib/os/boot_policy_wire.aln`](../lib/os/boot_policy_wire.aln) authoritative `AOSP1`/`AOSN1`/`AOSH1`/`AOSD1` companion decoders and cross-policy validators, [`lib/os/init.aln`](../lib/os/init.aln) declarative `os.init` supervisor core (Roots 8 and 16..20, Kahn order, health set, quarantine claims, runtime `AOSV1` chain), [`lib/os/init_pkg.aln`](../lib/os/init_pkg.aln) verified launch gate, `X19-M13` companion cut, `X19-M7`/`Z19-M3` decoder binding, resource broker, and `alien-pkg` companion/`--strict-runtime` checks.
-  - Runs [`bench/verify/os/run_boot_protocol_model_check.aln`](../bench/verify/os/run_boot_protocol_model_check.aln) `--check`, [`tests/os/run_os_bpk_fuzz_test.aln`](../tests/os/run_os_bpk_fuzz_test.aln), [`tests/os/run_os_bpk_tcb_mir_test.aln`](../tests/os/run_os_bpk_tcb_mir_test.aln), [`tests/run_os_bpk_ota_tls_test.aln`](../tests/run_os_bpk_ota_tls_test.aln), [`tests/os/run_os_bpk_real_validation_test.aln`](../tests/os/run_os_bpk_real_validation_test.aln), [`tests/run_os_keystore_tpm_sim_test.aln`](../tests/run_os_keystore_tpm_sim_test.aln), [`tests/os/run_os_bpk_m5_tpm_sim_test.aln`](../tests/os/run_os_bpk_m5_tpm_sim_test.aln), [`tests/os/run_os_bpk_kvm_test.aln`](../tests/os/run_os_bpk_kvm_test.aln), [`tests/os/run_os_bpk_spine_test.aln`](../tests/os/run_os_bpk_spine_test.aln), and [`tests/os/run_os_bpk_m5_test.aln`](../tests/os/run_os_bpk_m5_test.aln): exhaustive 5-protocol BFS crash/power-cut model checker with mutant gates (`boot_protocol_model_evidence.json`), 12-decoder seeded binary fuzzer + C11 differential wire parity, core TCB `build/alien-ir-verify` MIR gate, live loopback TLS 1.3 `AOSUPD1` OTA-to-`BootCommitSvc` E2E, live Node v24 Wasm32 `AOSKW1` OPFS/WebCrypto (`AES-GCM`) + `qemu-aarch64` native & freestanding execution, live TCG `libtpms` TPM 2.0 hostile-transport (`L1..L11`) and shared `AOSHF-AGG1` super-root (`LM1..LM6`) certification, bare-metal `/dev/kvm` Stage-1 fixture + `libtpms` CRB MMIO (incl. `K8` `MODE-RECOVERY=3`, `K9` `AOSPV2`, and `K10` zero-libc `x86_64-none`/`aarch64-none` ELFs), live cross-subsystem spine wiring ([`lib/os/keystore_fs_bridge.aln`](../lib/os/keystore_fs_bridge.aln), [`lib/os/init_ui_bridge.aln`](../lib/os/init_ui_bridge.aln), 2-module Wasm32 handoff, compiled native `build/alien-pkg` v1 + post-v1 `inspect`/`install-verify`/`rotate-pub`/`ota-stage`/`board-qual` CLI), and post-v1 unit/integration suites.
-  - Runs [`tests/os/run_os_bpk_modularity_test.aln`](../tests/os/run_os_bpk_modularity_test.aln) (accepts `--no-build` and `--base-ref <ref>`, rejecting invalid flags; override via `BPK_MODULARITY_BASE_REF=<ref>`): Section 2.1 LOC caps and `try-parse-lisp` AST direct-import allowlists, recursive Section 2.2/2.3 closure rules across `Stage1`/`T0`/`T1-offline`/`T1-udp`/`T2-HOST` (`os.net_host_loop`)/`T2-native-noTPM` (`os.net_native_loop` + `os.fs_core`)/`T2-TPM` (`os.net_native_loop` + `os.fs_crypto`)/`T3-Wasm`/`T3-HW` (incl. T2 desktop `os.ui_*`, `os.fs_crypto*`, and runtime host-tool `os.boot_cert` prohibitions), recursive plain/dotted entry-dir closure shadow audit + Stage 1 AST `os.sys` trap scan, 17 negative rule probes + dotted-shadow regression, 10 live ELF64 `-O2 -g` relocatable header (`e_ehsize=64`, `SHN_XINDEX` rejected) & full-section-extent `SHT_SYMTAB`/`.text` probes (including real `examples/alien_os/boot_stage1/stage1.aln` + `os.keystore_tpm_s1`, `T1-udp`, `T2-HOST`, `T2-native-noTPM`, `T2-TPM`, and `T3-HW`), tree-shaken Stage 1 binary trap and module-ban audit (`0` linked `os.sys` trap symbols), strictly ascending non-empty Wasm32 `name`-section + full Table-limits-bounded slot-1 Element-section complement-bijection closure-trampoline bytecode + malformed custom-section rejection + byte-for-byte non-custom `--wasm-strip` parity (`name` removal verified) audit + live Node.js instantiation of `s1_tree.wasm` and execution of [`examples/alien_os/bpk_wasm.aln`](../examples/alien_os/bpk_wasm.aln) (P2 auth-before-parse + Root 3 + derived-`entry_mask` Root 14 + board `aosh1` pin + zero `aosn1`/`aosp1`/`aosbs1`/`aosd1` + `InitPolicy` header + v1 `source_kind`/`session_scope`/1-service shape + empty `fs`/`net`/`ipc`/`ui` + 11 full / 25 isolated = 36 negative regressions), and `env -i` allowlisted `LC_ALL=C` bpk-scoped working-tree (`--ignored=matching`) + `ls-files` hidden-flag + qualified `refs/remotes/origin/main` NUL-delimited `CRYPTO_HITS = 0` check (pure crypto-owner diffs `[SKIP]` matching AlienFS) + 10 isolated scratch-git fixtures (incl. unambiguous short `main`, branch/tag collision, `assume-unchanged` hidden edit, git-ignored crypto addition, pure-crypto skip, and mixed bpk+crypto failure).
+  - Runs [`tests/os/run_os_keystore_tpm_test.aln`](../tests/os/run_os_keystore_tpm_test.aln) and
+    [`tests/os/run_os_keystore_test.aln`](../tests/os/run_os_keystore_test.aln):
+    [`lib/os/keystore_tpm.aln`](../lib/os/keystore_tpm.aln) runtime TPM 2.0 `MODE-VENDOR` sessions, pacing,
+    hostile-transport freeze, and `os.hal_rot_drv` bridge, plus
+    [`lib/os/keystore.aln`](../lib/os/keystore.aln) `KeystoreCap` broker, opaque `crypto_safe` key
+    hierarchy, Root 21/`ONESHOT`, `BootOutcome`, and Section 8.6 `AoskAnchor`/genesis.
+  - Runs [`tests/os/run_os_init_test.aln`](../tests/os/run_os_init_test.aln):
+    [`lib/os/boot_policy.aln`](../lib/os/boot_policy.aln) +
+    [`lib/os/boot_policy_wire.aln`](../lib/os/boot_policy_wire.aln) authoritative
+    `AOSP1`/`AOSN1`/`AOSH1`/`AOSD1` companion decoders and cross-policy validators,
+    [`lib/os/init.aln`](../lib/os/init.aln) declarative `os.init` supervisor core (Roots 8 and 16..20, Kahn
+    order, health set, quarantine claims, runtime `AOSV1` chain),
+    [`lib/os/init_pkg.aln`](../lib/os/init_pkg.aln) verified launch gate, `X19-M13` companion cut,
+    `X19-M7`/`Z19-M3` decoder binding, resource broker, and `alien-pkg` companion/`--strict-runtime` checks.
+  - Runs
+    [`bench/verify/os/run_boot_protocol_model_check.aln`](../bench/verify/os/run_boot_protocol_model_check.aln)
+    `--check`, [`tests/os/run_os_bpk_fuzz_test.aln`](../tests/os/run_os_bpk_fuzz_test.aln),
+    [`tests/os/run_os_bpk_tcb_mir_test.aln`](../tests/os/run_os_bpk_tcb_mir_test.aln),
+    [`tests/run_os_bpk_ota_tls_test.aln`](../tests/run_os_bpk_ota_tls_test.aln),
+    [`tests/os/run_os_bpk_real_validation_test.aln`](../tests/os/run_os_bpk_real_validation_test.aln),
+    [`tests/run_os_keystore_tpm_sim_test.aln`](../tests/run_os_keystore_tpm_sim_test.aln),
+    [`tests/os/run_os_bpk_m5_tpm_sim_test.aln`](../tests/os/run_os_bpk_m5_tpm_sim_test.aln),
+    [`tests/os/run_os_bpk_kvm_test.aln`](../tests/os/run_os_bpk_kvm_test.aln),
+    [`tests/os/run_os_bpk_spine_test.aln`](../tests/os/run_os_bpk_spine_test.aln), and
+    [`tests/os/run_os_bpk_m5_test.aln`](../tests/os/run_os_bpk_m5_test.aln): exhaustive 5-protocol BFS
+    crash/power-cut model checker with mutant gates (`boot_protocol_model_evidence.json`), 12-decoder seeded
+    binary fuzzer + C11 differential wire parity, core TCB `build/alien-ir-verify` MIR gate, live loopback
+    TLS 1.3 `AOSUPD1` OTA-to-`BootCommitSvc` E2E, live Node v24 Wasm32 `AOSKW1` OPFS/WebCrypto (`AES-GCM`) +
+    `qemu-aarch64` native & freestanding execution, live TCG `libtpms` TPM 2.0 hostile-transport (`L1..L11`)
+    and shared `AOSHF-AGG1` super-root (`LM1..LM6`) certification, bare-metal `/dev/kvm` Stage-1 fixture +
+    `libtpms` CRB MMIO (incl. `K8` `MODE-RECOVERY=3`, `K9` `AOSPV2`, and `K10` zero-libc
+    `x86_64-none`/`aarch64-none` ELFs), live cross-subsystem spine wiring
+    ([`lib/os/keystore_fs_bridge.aln`](../lib/os/keystore_fs_bridge.aln),
+    [`lib/os/init_ui_bridge.aln`](../lib/os/init_ui_bridge.aln), 2-module Wasm32 handoff, compiled native
+    `build/alien-pkg` v1 + post-v1 `inspect`/`install-verify`/`rotate-pub`/`ota-stage`/`board-qual` CLI),
+    and post-v1 unit/integration suites.
+  - Runs [`tests/os/run_os_bpk_modularity_test.aln`](../tests/os/run_os_bpk_modularity_test.aln) (accepts
+    `--no-build` and `--base-ref <ref>`, rejecting invalid flags; override via
+    `BPK_MODULARITY_BASE_REF=<ref>`): Section 2.1 LOC caps and `try-parse-lisp` AST direct-import
+    allowlists, recursive Section 2.2/2.3 closure rules across `Stage1`/`T0`/`T1-offline`/`T1-udp`/`T2-HOST`
+    (`os.net_host_loop`)/`T2-native-noTPM` (`os.net_native_loop` + `os.fs_core`)/`T2-TPM`
+    (`os.net_native_loop` + `os.fs_crypto`)/`T3-Wasm`/`T3-HW` (incl. T2 desktop `os.ui_*`, `os.fs_crypto*`,
+    and runtime host-tool `os.boot_cert` prohibitions), recursive plain/dotted entry-dir closure shadow
+    audit + Stage 1 AST `os.sys` trap scan, 17 negative rule probes + dotted-shadow regression, 10 live
+    ELF64 `-O2 -g` relocatable header (`e_ehsize=64`, `SHN_XINDEX` rejected) & full-section-extent
+    `SHT_SYMTAB`/`.text` probes (including real `examples/alien_os/boot_stage1/stage1.aln` +
+    `os.keystore_tpm_s1`, `T1-udp`, `T2-HOST`, `T2-native-noTPM`, `T2-TPM`, and `T3-HW`), tree-shaken Stage
+    1 binary trap and module-ban audit (`0` linked `os.sys` trap symbols), strictly ascending non-empty
+    Wasm32 `name`-section + full Table-limits-bounded slot-1 Element-section complement-bijection
+    closure-trampoline bytecode + malformed custom-section rejection + byte-for-byte non-custom
+    `--wasm-strip` parity (`name` removal verified) audit + live Node.js instantiation of `s1_tree.wasm` and
+    execution of [`examples/alien_os/bpk_wasm.aln`](../examples/alien_os/bpk_wasm.aln) (P2
+    auth-before-parse + Root 3 + derived-`entry_mask` Root 14 + board `aosh1` pin + zero
+    `aosn1`/`aosp1`/`aosbs1`/`aosd1` + `InitPolicy` header + v1 `source_kind`/`session_scope`/1-service
+    shape + empty `fs`/`net`/`ipc`/`ui` + 11 full / 25 isolated = 36 negative regressions), and `env -i`
+    allowlisted `LC_ALL=C` bpk-scoped working-tree (`--ignored=matching`) + `ls-files` hidden-flag +
+    qualified `refs/remotes/origin/main` NUL-delimited `CRYPTO_HITS = 0` check (pure crypto-owner diffs
+    `[SKIP]` matching AlienFS) + 10 isolated scratch-git fixtures (incl. unambiguous short `main`,
+    branch/tag collision, `assume-unchanged` hidden edit, git-ignored crypto addition, pure-crypto skip, and
+    mixed bpk+crypto failure).
   - See [AlienOS Boot, Packages & Keystore Design](designs/os/alien-os-boot-pkg-keystore-design.md).
-- **`make bench-alienboot`:** Runs [`bench/alien_os/run_bpk_bench.aln`](../bench/alien_os/run_bpk_bench.aln) (native x86-64 `-O2` 19-metric [`bpk_bench.aln`](../bench/alien_os/bpk_bench.aln) incl. all 5 individual scalar roots, 64-service Kahn start plan, 16-root post-v1 SM kernel & tri-signed `AOSPR1` verify, `wasm32-web` Node runner [`bpk_bench_wasm.mjs`](../bench/alien_os/bpk_bench_wasm.mjs), live Node instantiation of `s1_tree.wasm`, per-image 10 ELF64 + 2 Wasm32 linked crypto-byte probes, writing [`bench/alien_os/bpk_results.json`](../bench/alien_os/bpk_results.json) and Light/Dark SVGs [`bpk_bench_light.svg`](../bench/alien_os/bpk_bench_light.svg) / [`bpk_bench_dark.svg`](../bench/alien_os/bpk_bench_dark.svg); invoke `bench/alien_os/run_bpk_bench.aln --out-dir <dir>` directly to write to a scratch directory without modifying tracked files).
+- **`make bench-alienboot`:** Runs [`bench/alien_os/run_bpk_bench.aln`](../bench/alien_os/run_bpk_bench.aln)
+  (native x86-64 `-O2` 19-metric [`bpk_bench.aln`](../bench/alien_os/bpk_bench.aln) incl. all 5 individual
+  scalar roots, 64-service Kahn start plan, 16-root post-v1 SM kernel & tri-signed `AOSPR1` verify,
+  `wasm32-web` Node runner [`bpk_bench_wasm.mjs`](../bench/alien_os/bpk_bench_wasm.mjs), live Node
+  instantiation of `s1_tree.wasm`, per-image 10 ELF64 + 2 Wasm32 linked crypto-byte probes, writing
+  [`bench/alien_os/bpk_results.json`](../bench/alien_os/bpk_results.json) and Light/Dark SVGs
+  [`bpk_bench_light.svg`](../bench/alien_os/bpk_bench_light.svg) /
+  [`bpk_bench_dark.svg`](../bench/alien_os/bpk_bench_dark.svg); invoke
+  `bench/alien_os/run_bpk_bench.aln --out-dir <dir>` directly to write to a scratch directory without
+  modifying tracked files).
 - **`make verify-alienhal`:**
   - Runs [`tests/os/run_os_dev_access_test.aln`](../tests/os/run_os_dev_access_test.aln) `--require-lean`: verifies runtime parity of all 28 roots of [`lib/os/dev_access.aln`](../lib/os/dev_access.aln) with `H1..H27` (117 witnesses, 112,000 mutation and 136,432 exhaustive checks, Root 1 parity with `os-acc-chain-alive`), the `V1..V12` validator, `AOSH1` digests, `AlienOsDevCert.lean` freshness, and the `DevOutcome` ABI ([`lib/os/dev.aln`](../lib/os/dev.aln)).
   - Audits all 4 Init-only Lean 4 modules (`OsDevAccessExtracted`, `OsDevAccessSafety`, `OsDevAccessObligations`, `AlienOsDevCert`; regenerate via `--alienhal-extract`) and runs 12 negative mutation tests.
-  - Then runs pure HW-HAL suites [`tests/os/run_alienhal_platform_test.aln`](../tests/os/run_alienhal_platform_test.aln), [`tests/run_os_hal_core_test.aln`](../tests/run_os_hal_core_test.aln), [`tests/os/run_alienhal_rot_test.aln`](../tests/os/run_alienhal_rot_test.aln), [`tests/os/run_alienhal_bus_test.aln`](../tests/os/run_alienhal_bus_test.aln), [`tests/os/run_alienhal_brokers_test.aln`](../tests/os/run_alienhal_brokers_test.aln) (model-first time/power brokers), [`tests/os/run_alienhal_flash_test.aln`](../tests/os/run_alienhal_flash_test.aln) (v1 read-only raw-flash reader, `boot-slot-read`, and Section 6.5 RAM `FsBackend`), [`tests/os/run_alienhal_auth_rng_test.aln`](../tests/os/run_alienhal_auth_rng_test.aln) (Roughtime draft-12, quorum, Root 14 X.509, `os.rng` SP 800-90B/DRBG, consented power transitions and `T3-Wasm` host bridge), [`tests/os/run_alienhal_drivers_test.aln`](../tests/os/run_alienhal_drivers_test.aln) (NVMe, overwritable `FsBackend`, joint NIC `LinkBackend` fault-join, xHCI, HID, `inputd`, and sensors/capture permits/speaker), [`tests/os/run_alienhal_integration_test.aln`](../tests/os/run_alienhal_integration_test.aln) (4-leg cross-subsystem integration across `os.input`/`os.consent`, `os.net_*`, `os.keystore_tpm*`, and `os.fs_*`), [`tests/os/run_os_hal_capstone_a64_test.aln`](../tests/os/run_os_hal_capstone_a64_test.aln) (Capstone Unified AArch64 `CAPSTONE-A64-V1` 13-leaf Typed Alien-S GICv3/VirtIO-MMIO MIR/provenance/live `qemu-aarch64` parity and full Tier-2 EL1 kernel link gate; pass `OS_HAL_A64_ARGS="--require-a64-user --require-a64-link"` to fail closed on missing optional AArch64 tools), and [`tests/os/run_os_hal_freestanding_t0_test.aln`](../tests/os/run_os_hal_freestanding_t0_test.aln) (bare-metal `x86-64-none` and `aarch64-none` `T0` freestanding ELF64 builder [`examples/alien_os/hal/t0_freestanding_build.aln`](../examples/alien_os/hal/t0_freestanding_build.aln), `.text <= 24 KiB`, `.rodata+.data+.bss <= 8 KiB`, mechanical static stack `<= 4 KiB`, `0` undefined/forbidden/outside-allowlist symbols, live x86-64 + `qemu-aarch64` 15-root `os.dev_access` parity, and 9 negative self-tests; see [AlienOS Hardware HAL & Universal Device Brokers](designs/os/alien-os-hw-hal-design.md)).
+  - Then runs pure HW-HAL suites
+    [`tests/os/run_alienhal_platform_test.aln`](../tests/os/run_alienhal_platform_test.aln),
+    [`tests/run_os_hal_core_test.aln`](../tests/run_os_hal_core_test.aln),
+    [`tests/os/run_alienhal_rot_test.aln`](../tests/os/run_alienhal_rot_test.aln),
+    [`tests/os/run_alienhal_bus_test.aln`](../tests/os/run_alienhal_bus_test.aln),
+    [`tests/os/run_alienhal_brokers_test.aln`](../tests/os/run_alienhal_brokers_test.aln) (model-first
+    time/power brokers), [`tests/os/run_alienhal_flash_test.aln`](../tests/os/run_alienhal_flash_test.aln)
+    (v1 read-only raw-flash reader, `boot-slot-read`, and Section 6.5 RAM `FsBackend`),
+    [`tests/os/run_alienhal_auth_rng_test.aln`](../tests/os/run_alienhal_auth_rng_test.aln) (Roughtime
+    draft-12, quorum, Root 14 X.509, `os.rng` SP 800-90B/DRBG, consented power transitions and `T3-Wasm`
+    host bridge), [`tests/os/run_alienhal_drivers_test.aln`](../tests/os/run_alienhal_drivers_test.aln)
+    (NVMe, overwritable `FsBackend`, joint NIC `LinkBackend` fault-join, xHCI, HID, `inputd`, and
+    sensors/capture permits/speaker),
+    [`tests/os/run_alienhal_integration_test.aln`](../tests/os/run_alienhal_integration_test.aln) (4-leg
+    cross-subsystem integration across `os.input`/`os.consent`, `os.net_*`, `os.keystore_tpm*`, and
+    `os.fs_*`), [`tests/os/run_os_hal_capstone_a64_test.aln`](../tests/os/run_os_hal_capstone_a64_test.aln)
+    (Capstone Unified AArch64 `CAPSTONE-A64-V1` 13-leaf Typed Alien-S GICv3/VirtIO-MMIO MIR/provenance/live
+    `qemu-aarch64` parity and full Tier-2 EL1 kernel link gate; pass
+    `OS_HAL_A64_ARGS="--require-a64-user --require-a64-link"` to fail closed on missing optional AArch64
+    tools), and
+    [`tests/os/run_os_hal_freestanding_t0_test.aln`](../tests/os/run_os_hal_freestanding_t0_test.aln)
+    (bare-metal `x86-64-none` and `aarch64-none` `T0` freestanding ELF64 builder
+    [`examples/alien_os/hal/t0_freestanding_build.aln`](../examples/alien_os/hal/t0_freestanding_build.aln),
+    `.text <= 24 KiB`, `.rodata+.data+.bss <= 8 KiB`, mechanical static stack `<= 4 KiB`, `0`
+    undefined/forbidden/outside-allowlist symbols, live x86-64 + `qemu-aarch64` 15-root `os.dev_access`
+    parity, and 9 negative self-tests; see
+    [AlienOS Hardware HAL & Universal Device Brokers](designs/os/alien-os-hw-hal-design.md)).
 - **`make test-os-hal`:**
-  - Builds [`lib/os/hal_types.aln`](../lib/os/hal_types.aln) (`--caps none --strict-types`), [`lib/os/hal_leaf.aln`](../lib/os/hal_leaf.aln), [`lib/os/hal_core.aln`](../lib/os/hal_core.aln), `lib/os/hal_{uart,gpio,spi,i2c,dma,spinor,spinand,sim_bus,fdt,acpi}.aln`, `lib/os/hal_{pci,iommu,sim_plat,gic,psci}.aln`, `lib/os/hal_{tpm,otp,stage1,rot_drv}.aln`, [`lib/os/time.aln`](../lib/os/time.aln), [`lib/os/time_auth.aln`](../lib/os/time_auth.aln), [`lib/os/rng.aln`](../lib/os/rng.aln), [`lib/os/power.aln`](../lib/os/power.aln), [`lib/os/power_xn.aln`](../lib/os/power_xn.aln), [`lib/os/hal_flash_ro.aln`](../lib/os/hal_flash_ro.aln), [`lib/os/hal_flash.aln`](../lib/os/hal_flash.aln), [`lib/os/hal_sim_flash.aln`](../lib/os/hal_sim_flash.aln), [`lib/os/hal_nvme.aln`](../lib/os/hal_nvme.aln), [`lib/os/hal_sim_dev.aln`](../lib/os/hal_sim_dev.aln), and `lib/os/hal_{xhci,hid,inputd,sensor}.aln` (`--caps none`), and runs [`tests/run_os_hal_core_test.aln`](../tests/run_os_hal_core_test.aln), [`tests/os/run_alienhal_platform_test.aln`](../tests/os/run_alienhal_platform_test.aln), [`tests/os/run_alienhal_rot_test.aln`](../tests/os/run_alienhal_rot_test.aln), [`tests/os/run_alienhal_bus_test.aln`](../tests/os/run_alienhal_bus_test.aln), [`tests/os/run_alienhal_brokers_test.aln`](../tests/os/run_alienhal_brokers_test.aln) (model-first time/power brokers), [`tests/os/run_alienhal_flash_test.aln`](../tests/os/run_alienhal_flash_test.aln) (v1 read-only raw-flash reader, `boot-slot-read`, and Section 6.5 RAM `FsBackend`), [`tests/os/run_alienhal_auth_rng_test.aln`](../tests/os/run_alienhal_auth_rng_test.aln), [`tests/os/run_alienhal_drivers_test.aln`](../tests/os/run_alienhal_drivers_test.aln) (NVMe, overwritable `FsBackend`, joint NIC `LinkBackend` fault-join, xHCI, HID, `inputd`, and sensors/capture permits/speaker), and [`tests/os/run_alienhal_integration_test.aln`](../tests/os/run_alienhal_integration_test.aln) (cross-subsystem integration across desktop input/consent, networking `LinkBackend`/entropy, Root-of-Trust TPM/OTP/keystore, and AlienFS NVMe/RamFs storage).
+  - Builds [`lib/os/hal_types.aln`](../lib/os/hal_types.aln) (`--caps none --strict-types`),
+    [`lib/os/hal_leaf.aln`](../lib/os/hal_leaf.aln), [`lib/os/hal_core.aln`](../lib/os/hal_core.aln),
+    `lib/os/hal_{uart,gpio,spi,i2c,dma,spinor,spinand,sim_bus,fdt,acpi}.aln`,
+    `lib/os/hal_{pci,iommu,sim_plat,gic,psci}.aln`, `lib/os/hal_{tpm,otp,stage1,rot_drv}.aln`,
+    [`lib/os/time.aln`](../lib/os/time.aln), [`lib/os/time_auth.aln`](../lib/os/time_auth.aln),
+    [`lib/os/rng.aln`](../lib/os/rng.aln), [`lib/os/power.aln`](../lib/os/power.aln),
+    [`lib/os/power_xn.aln`](../lib/os/power_xn.aln),
+    [`lib/os/hal_flash_ro.aln`](../lib/os/hal_flash_ro.aln),
+    [`lib/os/hal_flash.aln`](../lib/os/hal_flash.aln),
+    [`lib/os/hal_sim_flash.aln`](../lib/os/hal_sim_flash.aln),
+    [`lib/os/hal_nvme.aln`](../lib/os/hal_nvme.aln), [`lib/os/hal_sim_dev.aln`](../lib/os/hal_sim_dev.aln),
+    and `lib/os/hal_{xhci,hid,inputd,sensor}.aln` (`--caps none`), and runs
+    [`tests/run_os_hal_core_test.aln`](../tests/run_os_hal_core_test.aln),
+    [`tests/os/run_alienhal_platform_test.aln`](../tests/os/run_alienhal_platform_test.aln),
+    [`tests/os/run_alienhal_rot_test.aln`](../tests/os/run_alienhal_rot_test.aln),
+    [`tests/os/run_alienhal_bus_test.aln`](../tests/os/run_alienhal_bus_test.aln),
+    [`tests/os/run_alienhal_brokers_test.aln`](../tests/os/run_alienhal_brokers_test.aln) (model-first
+    time/power brokers), [`tests/os/run_alienhal_flash_test.aln`](../tests/os/run_alienhal_flash_test.aln)
+    (v1 read-only raw-flash reader, `boot-slot-read`, and Section 6.5 RAM `FsBackend`),
+    [`tests/os/run_alienhal_auth_rng_test.aln`](../tests/os/run_alienhal_auth_rng_test.aln),
+    [`tests/os/run_alienhal_drivers_test.aln`](../tests/os/run_alienhal_drivers_test.aln) (NVMe,
+    overwritable `FsBackend`, joint NIC `LinkBackend` fault-join, xHCI, HID, `inputd`, and sensors/capture
+    permits/speaker), and
+    [`tests/os/run_alienhal_integration_test.aln`](../tests/os/run_alienhal_integration_test.aln)
+    (cross-subsystem integration across desktop input/consent, networking `LinkBackend`/entropy,
+    Root-of-Trust TPM/OTP/keystore, and AlienFS NVMe/RamFs storage).
   - Runs [`tests/os/run_os_hal_leaf_test.aln`](../tests/os/run_os_hal_leaf_test.aln) (`BusOp` codec, `HalDmaWin` packer, 15 unprivileged and 20 x86-64 / 21 AArch64 privileged Typed Alien-S leaves verified with `alien-ir-verify --strict-unpriv` / `xa-air-verify-mod-opts`, zero-safepoint AIR checks, `hal_a64_dma_sync` mutants, live x86-64 and `qemu-aarch64` MMIO/watchdog/DMA/counter/PIO/FwCall legs; `i6300ESB` refused via `EXEC-ERR-NOSYS`).
-  - Runs [`tests/os/run_os_hal_modularity_test.aln`](../tests/os/run_os_hal_modularity_test.aln) (manifests, recursive import closures, forbidden imports, native ELF / `wasm32-web` probe sizes and symbol audits of [`examples/alien_os/hal/build_hal.aln`](../examples/alien_os/hal/build_hal.aln), and rename-aware zero-crypto-edit check; not part of `make verify`), [`tests/os/run_os_hal_freestanding_t0_test.aln`](../tests/os/run_os_hal_freestanding_t0_test.aln) (bare-metal `x86-64-none` + `aarch64-none` `T0` freestanding ELF64 footprint, stack, MIR, provenance, and live parity suite), and [`bench/alien_os/alienhal_bench.aln`](../bench/alien_os/alienhal_bench.aln) `--check` (JSON schema, Light/Dark SVGs, and live Alien vs. C11 parity). See [AlienOS Hardware HAL & Universal Device Brokers](designs/os/alien-os-hw-hal-design.md).
+  - Runs [`tests/os/run_os_hal_modularity_test.aln`](../tests/os/run_os_hal_modularity_test.aln) (manifests,
+    recursive import closures, forbidden imports, native ELF / `wasm32-web` probe sizes and symbol audits of
+    [`examples/alien_os/hal/build_hal.aln`](../examples/alien_os/hal/build_hal.aln), and rename-aware
+    zero-crypto-edit check; not part of `make verify`),
+    [`tests/os/run_os_hal_freestanding_t0_test.aln`](../tests/os/run_os_hal_freestanding_t0_test.aln)
+    (bare-metal `x86-64-none` + `aarch64-none` `T0` freestanding ELF64 footprint, stack, MIR, provenance,
+    and live parity suite), and [`bench/alien_os/alienhal_bench.aln`](../bench/alien_os/alienhal_bench.aln)
+    `--check` (JSON schema, Light/Dark SVGs, and live Alien vs. C11 parity). See
+    [AlienOS Hardware HAL & Universal Device Brokers](designs/os/alien-os-hw-hal-design.md).
 - **`make bench-alienhal`:** Runs [`bench/alien_os/alienhal_bench.aln`](../bench/alien_os/alienhal_bench.aln) (full Section 10 HW-HAL benchmark suite: native x86-64 `-O2`, Typed Alien-S S2 `TimePage` seqlock leaf, Wasm32 `-O2`, C11 `-O3` twin, linked-delta footprints, writing [`bench/alien_os/alienhal_results.json`](../bench/alien_os/alienhal_results.json) and responsive Light/Dark SVGs).
-- **`make bench-aliennet`:** Runs [`bench/os_net/run_bench.aln`](../bench/os_net/run_bench.aln) (AlienOS Networking v3 Section 8 comparative benchmark suite: pinned 1-core userspace TCP ring, provenance loopback, HTTP/1.1/2/3 codecs vs Go `net/http`, live TLS 1.3 vs OpenSSL 3 BIO, uniform `smaps_probe` whole-process `Rss`/`Pss`, and Wasm32 + `web_net_bridge.mjs` bundle sizes; writes [`bench/os_net/results.json`](../bench/os_net/results.json) and responsive Light/Dark SVGs under `docs/assets/bench/os/os-net-{1,2}-{light,dark}.svg`; pass `--check` to verify freshness).
+- **`make bench-aliennet`:** Runs [`bench/os_net/run_bench.aln`](../bench/os_net/run_bench.aln) (AlienOS
+  Networking v3 Section 8 comparative benchmark suite: pinned 1-core userspace TCP ring, provenance
+  loopback, HTTP/1.1/2/3 codecs vs Go `net/http`, live TLS 1.3 vs OpenSSL 3 BIO, uniform `smaps_probe`
+  whole-process `Rss`/`Pss`, and Wasm32 + `web_net_bridge.mjs` bundle sizes; writes
+  [`bench/os_net/results.json`](../bench/os_net/results.json) and responsive Light/Dark SVGs under
+  `docs/assets/bench/os/os-net-{1,2}-{light,dark}.svg`; pass `--check` to verify freshness).
 - **`make test-os-unified`:**
   - Runs [`tests/os/run_os_unified_test.aln`](../tests/os/run_os_unified_test.aln): builds the AlienOS unified SMP and Ring-3 x86-64 kernel ([`examples/alien_os/unified_x64/build_unified.aln`](../examples/alien_os/unified_x64/build_unified.aln)) and enforces the `alien-ir-verify` MIR gate (`60/60` unprivileged x86-64/AArch64 `--strict-unpriv`, `6/6` x86-64 D4a dual gate, tamper/fake-verifier cases).
   - Checks pre-KVM ELF64/CLI/regular-file/`EXIT_NO_KVM` guards and runs live `/dev/kvm` checks (AC/DF/UMIP, `--nosmap`/`--noumip`, watchdog, preemption, TLB shootdown, XSAVE FPU isolation, VirtIO-Blk/Net/GPU/Input, Cap32, moved-page IPC, and 12 rogue fault modes).
@@ -268,19 +1075,120 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - Runs offline peer policy + `SIG-HYBRID-1` packer self-tests, the `43/43` x86-64/AArch64 `--strict-unpriv` MIR + differential leaf gate, live 4-vCPU `/dev/kvm` verified boot + persistence + cold-reboot controls, `NEG-1` / `NEG-2` / `NEG-3` / `NEG-7D` / `NEG-8` adversarial tests, and strict VMM CLI checks.
 - **`make verify-interlock`:** Runs [`tests/os/run_interlock_verify_test.aln`](../tests/os/run_interlock_verify_test.aln) `--require-lean`: kernel-checks the Init-only hardware sensor-interlock FSM proofs in [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean) (**8 public / 12 total** theorems, `#print axioms` audited), compiled-vs-Lean 288-entry transition-table parity, and a one-byte tamper gate (also run by `make verify`).
 - **`make verify-os-ui`:**
-  - Runs [`tests/run_os_ui_access_test.aln`](../tests/run_os_ui_access_test.aln) `--require-lean`, [`tests/os/run_os_ui_hw_sm_test.aln`](../tests/os/run_os_ui_hw_sm_test.aln) `--require-lean`, [`tests/os/run_os_ui_proto_sm_test.aln`](../tests/os/run_os_ui_proto_sm_test.aln) `--require-lean`, [`tests/os/run_os_ui_media_comp_sm_test.aln`](../tests/os/run_os_ui_media_comp_sm_test.aln) `--require-lean`, [`tests/os/run_os_ui_v2_sm_test.aln`](../tests/os/run_os_ui_v2_sm_test.aln) `--require-lean`, and [`tests/os/run_os_ui_end2end_test.aln`](../tests/os/run_os_ui_end2end_test.aln) `--require-lean`: evaluates 34 Appendix D witnesses, boundary/differential/fuzz mutations of the 18 desktop roots in [`lib/os/ui_access.aln`](../lib/os/ui_access.aln), `AOSD1` and Appendix B.2 vectors of [`lib/os/ui_profiles.aln`](../lib/os/ui_profiles.aln), `AlienOsDesktopCert.lean` freshness ([`lib/os/ui_cert.aln`](../lib/os/ui_cert.aln)), `AOSP1`/SHA-256 pins, live runtime parity for the wrapper ([`lib/os/ui_hw_sm.aln`](../lib/os/ui_hw_sm.aln)), protocol ([`lib/os/ui_proto_sm.aln`](../lib/os/ui_proto_sm.aln)), media ([`lib/os/media_sm.aln`](../lib/os/media_sm.aln)), compositor ([`lib/os/ui_comp_sm.aln`](../lib/os/ui_comp_sm.aln)), session ([`lib/os/ui_session_sm.aln`](../lib/os/ui_session_sm.aln)), and V2 shell ([`lib/os/ui_v2_sm.aln`](../lib/os/ui_v2_sm.aln)) state-machine roots.
+  - Runs [`tests/run_os_ui_access_test.aln`](../tests/run_os_ui_access_test.aln) `--require-lean`,
+    [`tests/os/run_os_ui_hw_sm_test.aln`](../tests/os/run_os_ui_hw_sm_test.aln) `--require-lean`,
+    [`tests/os/run_os_ui_proto_sm_test.aln`](../tests/os/run_os_ui_proto_sm_test.aln) `--require-lean`,
+    [`tests/os/run_os_ui_media_comp_sm_test.aln`](../tests/os/run_os_ui_media_comp_sm_test.aln)
+    `--require-lean`, [`tests/os/run_os_ui_v2_sm_test.aln`](../tests/os/run_os_ui_v2_sm_test.aln)
+    `--require-lean`, and [`tests/os/run_os_ui_end2end_test.aln`](../tests/os/run_os_ui_end2end_test.aln)
+    `--require-lean`: evaluates 34 Appendix D witnesses, boundary/differential/fuzz mutations of the 18
+    desktop roots in [`lib/os/ui_access.aln`](../lib/os/ui_access.aln), `AOSD1` and Appendix B.2 vectors of
+    [`lib/os/ui_profiles.aln`](../lib/os/ui_profiles.aln), `AlienOsDesktopCert.lean` freshness
+    ([`lib/os/ui_cert.aln`](../lib/os/ui_cert.aln)), `AOSP1`/SHA-256 pins, live runtime parity for the
+    wrapper ([`lib/os/ui_hw_sm.aln`](../lib/os/ui_hw_sm.aln)), protocol
+    ([`lib/os/ui_proto_sm.aln`](../lib/os/ui_proto_sm.aln)), media
+    ([`lib/os/media_sm.aln`](../lib/os/media_sm.aln)), compositor
+    ([`lib/os/ui_comp_sm.aln`](../lib/os/ui_comp_sm.aln)), session
+    ([`lib/os/ui_session_sm.aln`](../lib/os/ui_session_sm.aln)), and V2 shell
+    ([`lib/os/ui_v2_sm.aln`](../lib/os/ui_v2_sm.aln)) state-machine roots.
   - Verifies all 17 Lean 4 modules (`OsUiAccess{Extracted,Safety,Obligations}`, `AlienOsDesktopCert`, `OsUiHwSm{Extracted,Safety}`, `OsUiProtoSm{Extracted,Safety}`, `OsUiMediaSm{Extracted,Safety}`, `OsUiCompositor{Extracted,Safety}`, `OsUiSessionSm{Extracted,Safety}`, `OsUiV2Sm{Extracted,Safety}`, and `AlienOsDesktopEndToEnd`, **573 public / 750 total** theorems, `0 sorry`) via `run_verify.aln --verify-acr-file`, plus gate negatives and semantic mutations (see [AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md) and [Desktop Shell V2 Design](designs/os/alien-os-desktop-v2-design.md)).
-- **`make test-os-desktop`:** Runs [`tests/run_os_ui_access_test.aln`](../tests/run_os_ui_access_test.aln) (Lean gate optional), [`tests/os/run_os_ui_hw_sm_test.aln`](../tests/os/run_os_ui_hw_sm_test.aln) (33-root wrapper state-machine parity + Lean gate optional), [`tests/os/run_os_ui_proto_sm_test.aln`](../tests/os/run_os_ui_proto_sm_test.aln) (19-root Section 3.3/4.2/7.7 protocol state-machine parity + Lean gate optional), [`tests/run_os_desktop_test.aln`](../tests/run_os_desktop_test.aln) (`DISP`, `INPUT`, `WM`, `SHELL`, `LOCK`, `MOD`, `JSON-LITE`), [`tests/os/run_os_desktop_svc_test.aln`](../tests/os/run_os_desktop_svc_test.aln) (`CONSENT`, `PICKER`, `MEDIA`, `SYS`, `LOCK`, `DISP` fences, `INSPECT`, `MOD`, `HARDENING`), [`tests/os/run_os_desktop_hw_test.aln`](../tests/os/run_os_desktop_hw_test.aln) (`P3`, `P7`, `P6`, `LOCK`/`P8`/`KS`, `MOD`), [`tests/os/run_os_desktop_hw_kvm_test.aln`](../tests/os/run_os_desktop_hw_kvm_test.aln) (Appendix B.5 `T3-HW` profile vector, VirtIO-GPU PPM verifier, and live `1280x800` `/dev/kvm` Ring-3 CR3 isolation, LAPIC preemption, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement checks when `/dev/kvm` is accessible), [`examples/alien_os/desktop/apps/test_desktop_apps.aln`](../examples/alien_os/desktop/apps/test_desktop_apps.aln), [`examples/alien_os/desktop/render_showcase_gif.aln`](../examples/alien_os/desktop/render_showcase_gif.aln) `--check`, [`tests/run_alienfs_desktop_sync_test.aln`](../tests/run_alienfs_desktop_sync_test.aln) (runs Node >= 24 E2E when available, skipping honestly otherwise; `make test-os-desktop-browser` requires Node + Chromium), and [`examples/alien_os/desktop/build_desktop.aln`](../examples/alien_os/desktop/build_desktop.aln) + [`tests/web/desktop_e2e_test.aln`](../tests/web/desktop_e2e_test.aln) + [`tests/web/desktop_media_v2_e2e.aln`](../tests/web/desktop_media_v2_e2e.aln) (via shared [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs); 15 Node v24 groups incl. `publish_pages.aln` + live Headless Chromium interactive gate + 13 V2-T7(d) media groups).
-- **`make test-os-wasm`:** Runs [`examples/alien_os/test_os_fuzz.aln`](../examples/alien_os/test_os_fuzz.aln), [`examples/alien_os/test_os_wasm.aln`](../examples/alien_os/test_os_wasm.aln), builds the `/os/` Wasm32 demo bundle via [`examples/alien_os/build_os_wasm.aln`](../examples/alien_os/build_os_wasm.aln), and runs [`tests/web/os_wasm_e2e_test.aln`](../tests/web/os_wasm_e2e_test.aln) (via [`os_wasm_ops.aln`](../tests/web/os_wasm_ops.aln) + [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs)) (Capstone V2/V2.1 vTPM 2.0, `KeystoreCap`, `AOSKBLK1` CoW, `NEG-11`/`NEG-12` checks, CSP hash pins, byte-size ratchets, and optional Headless Chromium E2E).
+- **`make test-os-desktop`:** Runs [`tests/run_os_ui_access_test.aln`](../tests/run_os_ui_access_test.aln)
+  (Lean gate optional), [`tests/os/run_os_ui_hw_sm_test.aln`](../tests/os/run_os_ui_hw_sm_test.aln) (33-root
+  wrapper state-machine parity + Lean gate optional),
+  [`tests/os/run_os_ui_proto_sm_test.aln`](../tests/os/run_os_ui_proto_sm_test.aln) (19-root Section
+  3.3/4.2/7.7 protocol state-machine parity + Lean gate optional),
+  [`tests/run_os_desktop_test.aln`](../tests/run_os_desktop_test.aln) (`DISP`, `INPUT`, `WM`, `SHELL`,
+  `LOCK`, `MOD`, `JSON-LITE`),
+  [`tests/os/run_os_desktop_svc_test.aln`](../tests/os/run_os_desktop_svc_test.aln) (`CONSENT`, `PICKER`,
+  `MEDIA`, `SYS`, `LOCK`, `DISP` fences, `INSPECT`, `MOD`, `HARDENING`),
+  [`tests/os/run_os_desktop_hw_test.aln`](../tests/os/run_os_desktop_hw_test.aln) (`P3`, `P7`, `P6`,
+  `LOCK`/`P8`/`KS`, `MOD`),
+  [`tests/os/run_os_desktop_hw_kvm_test.aln`](../tests/os/run_os_desktop_hw_kvm_test.aln) (Appendix B.5
+  `T3-HW` profile vector, VirtIO-GPU PPM verifier, and live `1280x800` `/dev/kvm` Ring-3 CR3 isolation,
+  LAPIC preemption, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement checks when
+  `/dev/kvm` is accessible),
+  [`examples/alien_os/desktop/apps/test_desktop_apps.aln`](../examples/alien_os/desktop/apps/test_desktop_apps.aln),
+  [`examples/alien_os/desktop/render_showcase_gif.aln`](../examples/alien_os/desktop/render_showcase_gif.aln)
+  `--check`, [`tests/run_alienfs_desktop_sync_test.aln`](../tests/run_alienfs_desktop_sync_test.aln) (runs
+  Node >= 24 E2E when available, skipping honestly otherwise; `make test-os-desktop-browser` requires Node +
+  Chromium), and
+  [`examples/alien_os/desktop/build_desktop.aln`](../examples/alien_os/desktop/build_desktop.aln) +
+  [`tests/web/desktop_e2e_test.aln`](../tests/web/desktop_e2e_test.aln) +
+  [`tests/web/desktop_media_v2_e2e.aln`](../tests/web/desktop_media_v2_e2e.aln) (via shared
+  [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs); 15 Node v24 groups incl.
+  `publish_pages.aln` + live Headless Chromium interactive gate + 13 V2-T7(d) media groups).
+- **`make test-os-wasm`:** Runs
+  [`examples/alien_os/test_os_fuzz.aln`](../examples/alien_os/test_os_fuzz.aln),
+  [`examples/alien_os/test_os_wasm.aln`](../examples/alien_os/test_os_wasm.aln), builds the `/os/` Wasm32
+  demo bundle via [`examples/alien_os/build_os_wasm.aln`](../examples/alien_os/build_os_wasm.aln), and runs
+  [`tests/web/os_wasm_e2e_test.aln`](../tests/web/os_wasm_e2e_test.aln) (via
+  [`os_wasm_ops.aln`](../tests/web/os_wasm_ops.aln) +
+  [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs)) (Capstone V2/V2.1 vTPM 2.0, `KeystoreCap`,
+  `AOSKBLK1` CoW, `NEG-11`/`NEG-12` checks, CSP hash pins, byte-size ratchets, and optional Headless
+  Chromium E2E).
 - **`make verify-audio-rt`:**
-  - Runs [`tests/audio_rt/run_audio_rt_tests.aln`](../tests/audio_rt/run_audio_rt_tests.aln) `--lean-only --require-lean`: checks byte-exact freshness of `AdspCertificates.lean` ([`audio_rt.cert`](../lib/audio_rt/cert.aln) + `AdspModel.lean.in` + six certified kernel sections) and `AdspHelpers.lean` (extracted from [`lib/audio_rt/voice_alloc.aln`](../lib/audio_rt/voice_alloc.aln); regenerate both with `bench/verify/audio_rt/gen_certs.aln --write`), plus source rules on `AdspWave345.lean`, `AdspPhase2.lean`, and `AdspPhase3.lean`.
+  - Runs [`tests/audio_rt/run_audio_rt_tests.aln`](../tests/audio_rt/run_audio_rt_tests.aln)
+    `--lean-only --require-lean`: checks byte-exact freshness of `AdspCertificates.lean`
+    ([`audio_rt.cert`](../lib/audio_rt/cert.aln) + `AdspModel.lean.in` + six certified kernel sections) and
+    `AdspHelpers.lean` (extracted from [`lib/audio_rt/voice_alloc.aln`](../lib/audio_rt/voice_alloc.aln);
+    regenerate both with `bench/verify/audio_rt/gen_certs.aln --write`), plus source rules on
+    `AdspWave345.lean`, `AdspPhase2.lean`, and `AdspPhase3.lean`.
   - Validates source rules, required theorems (`voice_alloc_unique`, `voice_alloc_bounded`, `voice_alloc_steals_oldest`, 48 shared-model and 18 per-kernel theorems), frozen contracts (`AdspContract.txt` with 20 negatives; `AdspHelpersContract.txt` with 8 negatives; `AdspWave345Contract.txt` with 4 negatives; `AdspPhase2Contract.txt` with 4 negatives; `AdspPhase3Contract.txt` with 12 negatives), and runs `run_verify.aln --verify-acr-file` (**248 public** theorems: 151 + 27 + 23 + 31 Init-only + 16 `AlienPrelude`, 100% axiom-audited, rejecting `sorry`/dropped axioms/broken proofs, plus emitted zero-step, `SIf`, and deep straight-line certificate compilation). Fails closed without `lean`.
 - **`make verify-ml-mobile`:**
-  - Runs [`bench/verify/ml_mobile/check_manifest.aln`](../bench/verify/ml_mobile/check_manifest.aln) on the six `ml_mobile` Lean 4 files (`MlMobile{Quant,Layout,Plan}{Contracts,Proofs}.lean`): verifies the pinned Lean 4.36.0 version + commit in [`bench/verify/ml_mobile/theorems.txt`](../bench/verify/ml_mobile/theorems.txt) and byte-exact `alien-lean` extraction freshness of [`lib/ml_mobile/verify_quant.aln`](../lib/ml_mobile/verify_quant.aln), [`lib/ml_mobile/verify_layout.aln`](../lib/ml_mobile/verify_layout.aln), and [`lib/ml_mobile/verify_plan.aln`](../lib/ml_mobile/verify_plan.aln) on single-read private snapshots.
+  - Runs [`bench/verify/ml_mobile/check_manifest.aln`](../bench/verify/ml_mobile/check_manifest.aln) on the
+    six `ml_mobile` Lean 4 files (`MlMobile{Quant,Layout,Plan}{Contracts,Proofs}.lean`): verifies the pinned
+    Lean 4.36.0 version + commit in
+    [`bench/verify/ml_mobile/theorems.txt`](../bench/verify/ml_mobile/theorems.txt) and byte-exact
+    `alien-lean` extraction freshness of
+    [`lib/ml_mobile/verify_quant.aln`](../lib/ml_mobile/verify_quant.aln),
+    [`lib/ml_mobile/verify_layout.aln`](../lib/ml_mobile/verify_layout.aln), and
+    [`lib/ml_mobile/verify_plan.aln`](../lib/ml_mobile/verify_plan.aln) on single-read private snapshots.
   - Runs `run_verify.aln --verify-acr-file` with exact public-theorem count equality (`0 sorry`, zero skipped proof steps inside Lean, standard axioms only), kernel-elaborated (`Lean.Elab.runFrontend`) Init-only + standard-axiom SHA-256 obligation-closure pins across both unedited and edited snapshots for all **62** required obligations (**62 public / 106 total** deduplicated theorems: 8 extracted `[E]` contracts + 54 Init-only `[M]` proofs + 44 private helpers), and 16 self-tests. Fails closed without `lean`; also run by `make verify` and `make check`.
 - **`make verify-aliennet`:**
-  - Runs [`tests/run_os_net_access_test.aln`](../tests/run_os_net_access_test.aln) `--require-lean`, [`tests/os/net/run_os_net_wl_access_test.aln`](../tests/os/net/run_os_net_wl_access_test.aln) `--require-lean`, [`tests/os/net/run_aliennet_l2l3_test.aln`](../tests/os/net/run_aliennet_l2l3_test.aln), [`tests/os/net/run_aliennet_dns_test.aln`](../tests/os/net/run_aliennet_dns_test.aln), [`tests/os/net/run_aliennet_test.aln`](../tests/os/net/run_aliennet_test.aln), [`tests/os/net/run_aliennet_pipe_test.aln`](../tests/os/net/run_aliennet_pipe_test.aln), [`tests/os/net/run_aliennet_flow_test.aln`](../tests/os/net/run_aliennet_flow_test.aln), [`tests/os/net/run_os_net_proto_test.aln`](../tests/os/net/run_os_net_proto_test.aln), [`tests/os/net/run_os_net_v3_policy_test.aln`](../tests/os/net/run_os_net_v3_policy_test.aln), [`tests/os/net/run_os_net_tcp_srv_test.aln`](../tests/os/net/run_os_net_tcp_srv_test.aln), [`tests/os/net/run_os_net_dualstack_test.aln`](../tests/os/net/run_os_net_dualstack_test.aln), [`tests/os/net/run_os_net_modularity_test.aln`](../tests/os/net/run_os_net_modularity_test.aln), [`tests/os/net/run_aliennet_integration_test.aln`](../tests/os/net/run_aliennet_integration_test.aln), [`tests/os/net/run_aliennet_mock_test.aln`](../tests/os/net/run_aliennet_mock_test.aln), [`tests/os/net/run_aliennet_flow_exec_test.aln`](../tests/os/net/run_aliennet_flow_exec_test.aln), [`tests/os/net/run_aliennet_fuzz_test.aln`](../tests/os/net/run_aliennet_fuzz_test.aln), [`tests/os/net/run_os_net_tcp_test.aln`](../tests/os/net/run_os_net_tcp_test.aln), [`tests/os/net/run_os_net_hal_link_test.aln`](../tests/os/net/run_os_net_hal_link_test.aln), [`tests/os/net/run_os_net_browser_tab_test.aln`](../tests/os/net/run_os_net_browser_tab_test.aln), [`tests/run_os_net_tls_native_test.aln`](../tests/run_os_net_tls_native_test.aln), [`tests/run_os_net_tls_live_test.aln`](../tests/run_os_net_tls_live_test.aln), [`tests/os/net/run_os_net_quic_v1_test.aln`](../tests/os/net/run_os_net_quic_v1_test.aln), and [`tests/os/net/run_os_net_freestanding_test.aln`](../tests/os/net/run_os_net_freestanding_test.aln) `--require-lean` (44 AlienNet + 23 Wireless decision roots, dual-stack IPv6/TCPv6, bounded TCP server, native TLS 1.3, `AOSN1`/`AOSWL1`/`AOSWLP1` codecs & vectors, `AlienOsNetCert.lean` & `AlienOsWlCert.lean` freshness, L2/L3/UDP/DNS/NetBroker/FLOW/HTTP, modularity/closure checks, native virtio/HAL/T1/T2 integration, Wasm/browser-live/mock/chrome E2E, hosted AlienFS FLOW execution, and 9,350-case deterministic differential/mutation fuzzing).
-  - Verifies all 32 Init-only Lean 4 modules in `bench/verify/os/` (`OsNetAccess{Extracted,Safety,Obligations}`, `AlienOsNetCert`, `OsNetAccessBridge`, `OsNetTcp{Extracted,Safety}`, `OsNetIpv6{Extracted,Safety}`, `OsNetTcpSrv{Extracted,Safety}`, `OsNetTlsNative{Extracted,Safety}`, `OsNetQuic{Extracted,Safety}`, `OsNetH3{Extracted,Safety}`, `OsNetBrowserTab{Extracted,Safety}`, `OsNetHardeningSafety`, `OsNetWl{Extracted,Safety,Obligations,SmSafety}`, `AlienOsWlCert`, `OsNetWlV4{Extracted,Safety,SmSafety}`, `OsNetWlV4Comp{Extracted,Safety}`, `extract/ExtractedOsNetFreestanding`, `OsNetFreestandingBridge`, **815 public / 986 total** theorems) plus 6 Tier-1 extracted refinement modules in `bench/verify/os_net_extract/` (`OsNet{Hardening,WlSm,WlV4Sm}{Extracted,ExtractionProofs}`, **12 public / 26 total** theorems, `0 sorry`, zero skipped proof steps inside Lean) via `run_verify.aln --verify-acr-file`, plus mutation tests and `os.sys` ABI error-code checks. `make test-aliennet` runs the runtime suites without `--require-lean` plus `bench/alien_os/aliennet_bench.aln --check` (see [AlienOS Networking & Proven Egress Specification](designs/os/alien-os-networking-design.md) and [AlienOS Wireless Networking Specification](designs/os/alien-os-wireless-design.md)).
+  - Runs [`tests/run_os_net_access_test.aln`](../tests/run_os_net_access_test.aln) `--require-lean`,
+    [`tests/os/net/run_os_net_wl_access_test.aln`](../tests/os/net/run_os_net_wl_access_test.aln)
+    `--require-lean`,
+    [`tests/os/net/run_aliennet_l2l3_test.aln`](../tests/os/net/run_aliennet_l2l3_test.aln),
+    [`tests/os/net/run_aliennet_dns_test.aln`](../tests/os/net/run_aliennet_dns_test.aln),
+    [`tests/os/net/run_aliennet_test.aln`](../tests/os/net/run_aliennet_test.aln),
+    [`tests/os/net/run_aliennet_pipe_test.aln`](../tests/os/net/run_aliennet_pipe_test.aln),
+    [`tests/os/net/run_aliennet_flow_test.aln`](../tests/os/net/run_aliennet_flow_test.aln),
+    [`tests/os/net/run_os_net_proto_test.aln`](../tests/os/net/run_os_net_proto_test.aln),
+    [`tests/os/net/run_os_net_v3_policy_test.aln`](../tests/os/net/run_os_net_v3_policy_test.aln),
+    [`tests/os/net/run_os_net_tcp_srv_test.aln`](../tests/os/net/run_os_net_tcp_srv_test.aln),
+    [`tests/os/net/run_os_net_dualstack_test.aln`](../tests/os/net/run_os_net_dualstack_test.aln),
+    [`tests/os/net/run_os_net_modularity_test.aln`](../tests/os/net/run_os_net_modularity_test.aln),
+    [`tests/os/net/run_aliennet_integration_test.aln`](../tests/os/net/run_aliennet_integration_test.aln),
+    [`tests/os/net/run_aliennet_mock_test.aln`](../tests/os/net/run_aliennet_mock_test.aln),
+    [`tests/os/net/run_aliennet_flow_exec_test.aln`](../tests/os/net/run_aliennet_flow_exec_test.aln),
+    [`tests/os/net/run_aliennet_fuzz_test.aln`](../tests/os/net/run_aliennet_fuzz_test.aln),
+    [`tests/os/net/run_os_net_tcp_test.aln`](../tests/os/net/run_os_net_tcp_test.aln),
+    [`tests/os/net/run_os_net_hal_link_test.aln`](../tests/os/net/run_os_net_hal_link_test.aln),
+    [`tests/os/net/run_os_net_browser_tab_test.aln`](../tests/os/net/run_os_net_browser_tab_test.aln),
+    [`tests/run_os_net_tls_native_test.aln`](../tests/run_os_net_tls_native_test.aln),
+    [`tests/run_os_net_tls_live_test.aln`](../tests/run_os_net_tls_live_test.aln),
+    [`tests/os/net/run_os_net_quic_v1_test.aln`](../tests/os/net/run_os_net_quic_v1_test.aln), and
+    [`tests/os/net/run_os_net_freestanding_test.aln`](../tests/os/net/run_os_net_freestanding_test.aln)
+    `--require-lean` (44 AlienNet + 23 Wireless decision roots, dual-stack IPv6/TCPv6, bounded TCP server,
+    native TLS 1.3, `AOSN1`/`AOSWL1`/`AOSWLP1` codecs & vectors, `AlienOsNetCert.lean` &
+    `AlienOsWlCert.lean` freshness, L2/L3/UDP/DNS/NetBroker/FLOW/HTTP, modularity/closure checks, native
+    virtio/HAL/T1/T2 integration, Wasm/browser-live/mock/chrome E2E, hosted AlienFS FLOW execution, and
+    9,350-case deterministic differential/mutation fuzzing).
+  - Verifies all 32 Init-only Lean 4 modules in `bench/verify/os/`
+    (`OsNetAccess{Extracted,Safety,Obligations}`, `AlienOsNetCert`, `OsNetAccessBridge`,
+    `OsNetTcp{Extracted,Safety}`, `OsNetIpv6{Extracted,Safety}`, `OsNetTcpSrv{Extracted,Safety}`,
+    `OsNetTlsNative{Extracted,Safety}`, `OsNetQuic{Extracted,Safety}`, `OsNetH3{Extracted,Safety}`,
+    `OsNetBrowserTab{Extracted,Safety}`, `OsNetHardeningSafety`,
+    `OsNetWl{Extracted,Safety,Obligations,SmSafety}`, `AlienOsWlCert`,
+    `OsNetWlV4{Extracted,Safety,SmSafety}`, `OsNetWlV4Comp{Extracted,Safety}`,
+    `extract/ExtractedOsNetFreestanding`, `OsNetFreestandingBridge`, **815 public / 986 total** theorems)
+    plus 6 Tier-1 extracted refinement modules in `bench/verify/os_net_extract/`
+    (`OsNet{Hardening,WlSm,WlV4Sm}{Extracted,ExtractionProofs}`, **12 public / 26 total** theorems,
+    `0 sorry`, zero skipped proof steps inside Lean) via `run_verify.aln --verify-acr-file`, plus mutation
+    tests and `os.sys` ABI error-code checks. `make test-aliennet` runs the runtime suites without
+    `--require-lean` plus `bench/alien_os/aliennet_bench.aln --check` (see
+    [AlienOS Networking & Proven Egress Specification](designs/os/alien-os-networking-design.md) and
+    [AlienOS Wireless Networking Specification](designs/os/alien-os-wireless-design.md)).
 - **`make crypto-extract`:** Regenerates checked-in extracted crypto Lean 4 bridge modules (`bench/verify/crypto/*Extracted.lean`) from their `lib/` `.aln` sources via `run_verify.aln --crypto-extract`, then checks the ChaCha20/GHASH bridge with `check-chacha-ghash-extraction.aln --check`.
 - **`make air-m*-selftest` / `air-m6-selfhost`:** Individual AIR milestone self-test gates (`air-m2-selftest`, `air-m3-selftest`, `air-m4b-selftest`, `air-m4b-jit-selftest`, `air-m5a-selftest`, `air-m5b-selftest`, `air-m6-selftest`, `air-m6-selfhost`).
 - **`make update-bench-docs`:**
@@ -289,23 +1197,178 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     - Core, web, DB, DW, OS, audio DSP, crypto & proofs: [`bench/results.json`](../bench/results.json), `acr/conc_bench`, `db`, `web/{results,techempower,mvc}`, `dw`, `alien_os/{results,kvm_md_results,density_results}`, `audio_rt/{results_mac_a64,results_w45}`, `crypto`, and `verify/verif_results.json`.
     - Alien-ML core & RecSys (`14` JSONs): `ml/{results,results_a100_infer,results_a100_multigpu,results_msl_2xh100_sm90a_oss,results_msl_4xgb300_blackwell_oss,results_a100_recsys,results_a100_tabular,results_a100_recsys_cross,results_a100_gbdt_oblivious,results_a100_gbdt_hist_leafwise,results_a100_gbdt_multitask,results_a100_recsys_loss,results_a100_listwise_attn,results_a100_recsys_hstu}`.
     - Alien-ML pipelines & fused ops (`10` JSONs): `ml/{results_a100_recsys_e2e,results_a100_recsys_sparse_emb,results_a100_recsys_mmoe,results_a100_recsys_fullstack,results_a100_recsys_fullstack_v2,results_a100_fp8_quant_fused,results_a100_recsys_fused_ln,results_a100_recsys_adamw_fused,results_a100_fused_swiglu,results_a100_fused_qkv_rope}`.
-- **`make record-bench-history` / `make check-bench-regressions`:** Maintain and audit Alien's append-only longitudinal benchmark history ledgers under [`bench/history/`](../bench/history/README.md) (`core_compile.jsonl`, `suites_summary.jsonl`, and `perf_guard.jsonl`, Schema v1) via [`tools/scripts/bench_history.aln`](../tools/scripts/bench_history.aln) (pure Alien; also supports `--backfill` from git history and `--summary` for full trajectory and historical regression timelines). `make record-bench-history` (`--record`) idempotently appends changed `HEAD` snapshots from live working-tree benchmark JSONs. `make check-bench-regressions` (`--check`, extra flags via `BENCH_HISTORY_ARGS`, such as `--json`, `--strict` / `--fail-on-best-drift`, or `--report-only`) compares the latest snapshot against both its immediate predecessor and all-time historical best within matching host profiles (enforcing `#1` rival-ratio flips even across host changes) and classifies `P0` (`#1` flips or `>= 10%` headline/`-O0`/`-O1` compile regressions) and `P1` (`>= 5%` step slowdowns, `>= 8%` cumulative drift from all-time best, or `>= 3%` `-Os`/mobile/Wasm32 size or RSS growth) findings.
+- **`make record-bench-history` / `make check-bench-regressions`:** Maintain and audit Alien's append-only
+  longitudinal benchmark history ledgers under [`bench/history/`](../bench/history/README.md)
+  (`core_compile.jsonl`, `suites_summary.jsonl`, and `perf_guard.jsonl`, Schema v1) via
+  [`tools/scripts/bench_history.aln`](../tools/scripts/bench_history.aln) (pure Alien; also supports
+  `--backfill` from git history and `--summary` for full trajectory and historical regression timelines).
+  `make record-bench-history` (`--record`) idempotently appends changed `HEAD` snapshots from live
+  working-tree benchmark JSONs. `make check-bench-regressions` (`--check`, extra flags via
+  `BENCH_HISTORY_ARGS`, such as `--json`, `--strict` / `--fail-on-best-drift`, or `--report-only`) compares
+  the latest snapshot against both its immediate predecessor and all-time historical best within matching
+  host profiles (enforcing `#1` rival-ratio flips even across host changes) and classifies `P0` (`#1` flips
+  or `>= 10%` headline/`-O0`/`-O1` compile regressions) and `P1` (`>= 5%` step slowdowns, `>= 8%` cumulative
+  drift from all-time best, or `>= 3%` `-Os`/mobile/Wasm32 size or RSS growth) findings.
 - **`make sync-doc-links`:** Synchronizes shifted `#L<line>` source deep links and verifies all relative Markdown links (image embeds included) and `#anchor` fragments via [`./tools/scripts/sync-doc-links.aln`](../tools/scripts/sync-doc-links.aln) (pure Alien, zero `python3`; `./tools/scripts/sync-doc-links.aln --check` is wired into `make test`).
 - **`make bootstrap`:** **One-time cold Stage-0 bootstrap** on a fresh Linux x86-64 host with no prebuilt `build/alien-compiler`. Uses `$(CC)` (C11) + `libm` once to compile [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c), bootstraps Stage-1 -> Stage-2 == Stage-3, then builds `tools`.
 - **`make test-sanitizers`:** Runs [`tests/tooling/run_sanitizers_test.aln`](../tests/tooling/run_sanitizers_test.aln): validates C11 sources (`stage0_vm.c`, AlienTouch core, [`ext/ml_mobile/`](../ext/ml_mobile/), [`ext/db_mobile/core/`](../ext/db_mobile/core/)) under `-Wall -Wextra -Werror` with ASan+UBSan, trapping UBSan, and Valgrind (`SAN_STRICT_FLAG=--strict` fails on missing optional tools).
 - **`make check-test-hygiene`:** Runs [`tools/scripts/check-test-hygiene.aln`](../tools/scripts/check-test-hygiene.aln) (v2, `< 1 s`): audits test execution wiring across compiler/web/browser/touch/mvc/audio_rt/multi_target/`ml_mobile`, all Lean proofs across `bench/verify/**` and `lib/{browser,touch}/`, and `Makefile` `verify:` prerequisites.
-- **`make check-lean-extraction`:** Runs [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`~5-10 s` full parallel across 132 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**). Uses only `build/alien`, `build/alien-lean`, and `build/alien-run` to verify byte-exact freshness of all `alien-lean` `*Extracted.lean` / `*Contracts.lean` files, Typed Alien-S / OS extractions, `AlienOsWholeSystemCert.lean`, `AdspCertificates.lean`, `AlienPicPrivacyCert.lean`, browser SHA-256/caller pins, Web W7/W8 vectors, and every `check*extraction.aln` script in parallel (`JOBS` / `VERIFY_JOBS`, extra flags via `LEAN_EXTRACT_ARGS`; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`). Supports `--list` / `--list --json`, fail-closed `--check-manifest` coverage self-audit, `--trusted-mode` isolation, transitive `.aln` import closure, snapshot-isolated `--staged` / `--changed-from <rev>` and repeatable `--files` / `--files-file` targeting (enforced automatically by `check_pre_push.aln` with zero overhead on unrelated commits), and opt-in `--verify-affected-lean` (or `ALIEN_PRE_PUSH_VERIFY_LEAN=1`) to run Lean kernel proof checks on affected domains when `lean` is installed locally (synced CI template with parallel `lean-verify` job lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
-- **Lean 4 provenance & `.pins` verification ([`docs/designs/compiler/lean-provenance-audit.md`](designs/compiler/lean-provenance-audit.md)):** Repo root [`lean-toolchain`](../lean-toolchain) pins `leanprover/lean4:v4.36.0`. [`bench/verify/check-lean-pins.aln`](../bench/verify/check-lean-pins.aln) (`--all`, `--self-test`, `--root DIR`, `--expect-lean-file REL`) verifies prefix-SHA-256 and structured constant/struct-offset/enum-tag/diff-harness `.pins` manifests across `.aln`, `.h`, `.c`, `.cu`, `.cuh`, and `.lean` files. [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) adds `--provenance-check FILE`, `--provenance-audit`, `--provenance-ratchet BASE [--head HEAD]`, and `--provenance-selftest` (implemented in [`bench/verify/rv_provenance.aln`](../bench/verify/rv_provenance.aln)) to enforce 3-tier `-- @alien-proof: extracted | pinned-model | design-spec` headers.
-- **`make install-hooks`:** Installs immutable copies of repo-managed Git hooks [`.githooks/pre-commit`](../.githooks/pre-commit) and [`.githooks/pre-push`](../.githooks/pre-push), the full 5-binary trusted toolchain (`alien-compiler`, `alien`, `alien-run`, `alien-fmt`, `alien-lean`), and a trusted bootstrap `lib/`+[`tools/scripts/`](../tools/scripts/) snapshot outside the working tree under the absolute path `$(cd "$(git rev-parse --git-common-dir)" && pwd)/alien-trusted-hooks.d/v-*`, runs a standalone `--self-test` smoke check under `PATH=/usr/bin:/bin`, and configures `core.hooksPath` (using `--worktree` when `extensions.worktreeConfig=true`, verifying effective `git config --includes --get core.hooksPath` matches, and keeping snapshots immutable so concurrent installs and in-flight hooks never lose a live generation; old unused `v-*` directories may be removed manually when idle).
-- **`make check-pure-aln-gpu`:** Runs [`tools/scripts/check-pure-aln-gpu.aln`](../tools/scripts/check-pure-aln-gpu.aln) (`< 1 s`, also wired into `make test-ml-cpu` and enforced from the trusted snapshot inside `check_pre_push.aln` / `.githooks/pre-push` / `tools/ci/pre-push-gate.yml`, or override standalone via `PURE_ALN_GPU_BASE_REF=<ref>`). Enforces the Pure-Alien GPU freeze against [`tools/scripts/ptx_retirement_manifest.sexp`](../tools/scripts/ptx_retirement_manifest.sexp): rejects new or grown checked-in PTX strings in `ext/ml/**`, bans ELF/fatbin/`APTXZ1`/Mach-O binary magic (including `nvcc` 64-bit `fatbinData` and char-literal arrays) and >4 KiB single / >8 KiB aggregate byte-weighted encoded/numeric smuggling across both `.aln` and C-family files, enforces strictly downward `.cu`/`.cuh`/`.py`/`.aln`-PTX retirement budgets, freezes existing entry `class`/`wave` fields, and fails closed with `[PURE-GPU-BASE-MISSING]` / `[PURE-GPU-MANIFEST-INFLATE]` if the base manifest is missing (unless `--allow-missing-base-manifest` is explicitly passed for initial bootstrap) or any budget/ceiling increases.
-- **`make check-pre-push`:** Runs the Pure-Alien fail-closed pre-commit/pre-push gate [`tools/scripts/check_pre_push.aln`](../tools/scripts/check_pre_push.aln) (`--self-test` + `$(PRE_PUSH_BASE)..HEAD`, default `origin/main`; also runs `check-pure-aln-gpu.aln --check --base-ref "$(PRE_PUSH_BASE)"` and trusted `--trusted-mode` `check-lean-extraction.aln --files-file ...` whenever any `.lean`, `lib/`, `bench/verify/`, extractor, or certificate source changes; ready-to-copy base-controlled `pull_request_target` workflow template in [`tools/ci/pre-push-gate.yml`](../tools/ci/pre-push-gate.yml) pending maintainer `.github/workflows/` activation). Validates staged (`--staged`) or committed blobs and outgoing history for zero binary blobs, zero net non-`.aln` growth per frozen top-level tree (outside narrow exemptions), zero OSS leak patterns (supporting optional `ALIEN_EXTRA_IP_TOKENS`), zero Unicode em/en dashes or Markdown/HTML tables (with exact-line `README-ICON-TABLE` enforcement), batched mode/blob lookup and path-preserving `alien-fmt --check --`, per-file LOC caps, hook-disabled env-isolated detached-worktree validators pinned to `--trusted-ref` (`origin/main`), `README.md` edit/delete guard, fast-forward `--require-ff`, and strict per-trailer git `Reviewed-By:` checks (`--require-3-llm` for external PR merges and consolidations; regular `100644` generated benchmark result/summary/chart/README refreshes under [`bench/`](../bench/) outside [`bench/perf_guard/`](../bench/perf_guard/) and [`bench/verify/`](../bench/verify/) skip `Reviewed-By:` while keeping oracles/pins/configs/proofs/source gated; pass `--verify-affected-lean` or `ALIEN_PRE_PUSH_VERIFY_LEAN=1` to also kernel-check affected Lean proofs locally when `lean` is installed).
+- **`make check-lean-extraction`:** Runs
+  [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`~5-10 s` full
+  parallel across 132 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
+  Uses only `build/alien`, `build/alien-lean`, and `build/alien-run` to verify byte-exact freshness of all
+  `alien-lean` `*Extracted.lean` / `*Contracts.lean` files, Typed Alien-S / OS extractions,
+  `AlienOsWholeSystemCert.lean`, `AdspCertificates.lean`, `AlienPicPrivacyCert.lean`, browser SHA-256/caller
+  pins, Web W7/W8 vectors, and every `check*extraction.aln` script in parallel (`JOBS` / `VERIFY_JOBS`,
+  extra flags via `LEAN_EXTRACT_ARGS`; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean`
+  policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and
+  `make verify-os-ui`). Supports `--list` / `--list --json`, fail-closed `--check-manifest` coverage
+  self-audit, `--trusted-mode` isolation, transitive `.aln` import closure, snapshot-isolated `--staged` /
+  `--changed-from <rev>` and repeatable `--files` / `--files-file` targeting (enforced automatically by
+  `check_pre_push.aln` with zero overhead on unrelated commits), and opt-in `--verify-affected-lean` (or
+  `ALIEN_PRE_PUSH_VERIFY_LEAN=1`) to run Lean kernel proof checks on affected domains when `lean` is
+  installed locally (synced CI template with parallel `lean-verify` job lives in
+  [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into
+  `.github/workflows/multi-target.yml`).
+- **Lean 4 provenance & `.pins` verification
+  ([`docs/designs/compiler/lean-provenance-audit.md`](designs/compiler/lean-provenance-audit.md)):** Repo
+  root [`lean-toolchain`](../lean-toolchain) pins `leanprover/lean4:v4.36.0`.
+  [`bench/verify/check-lean-pins.aln`](../bench/verify/check-lean-pins.aln) (`--all`, `--self-test`,
+  `--root DIR`, `--expect-lean-file REL`) verifies prefix-SHA-256 and structured
+  constant/struct-offset/enum-tag/diff-harness `.pins` manifests across `.aln`, `.h`, `.c`, `.cu`, `.cuh`,
+  and `.lean` files. [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) adds
+  `--provenance-check FILE`, `--provenance-audit`, `--provenance-ratchet BASE [--head HEAD]`, and
+  `--provenance-selftest` (implemented in
+  [`bench/verify/rv_provenance.aln`](../bench/verify/rv_provenance.aln)) to enforce 3-tier
+  `-- @alien-proof: extracted | pinned-model | design-spec` headers.
+- **`make install-hooks`:** Installs immutable copies of repo-managed Git hooks
+  [`.githooks/pre-commit`](../.githooks/pre-commit) and [`.githooks/pre-push`](../.githooks/pre-push), the
+  full 5-binary trusted toolchain (`alien-compiler`, `alien`, `alien-run`, `alien-fmt`, `alien-lean`), and a
+  trusted bootstrap `lib/`+[`tools/scripts/`](../tools/scripts/) snapshot outside the working tree under the
+  absolute path `$(cd "$(git rev-parse --git-common-dir)" && pwd)/alien-trusted-hooks.d/v-*`, runs a
+  standalone `--self-test` smoke check under `PATH=/usr/bin:/bin`, and configures `core.hooksPath` (using
+  `--worktree` when `extensions.worktreeConfig=true`, verifying effective
+  `git config --includes --get core.hooksPath` matches, and keeping snapshots immutable so concurrent
+  installs and in-flight hooks never lose a live generation; old unused `v-*` directories may be removed
+  manually when idle).
+- **`make check-pure-aln-gpu`:** Runs
+  [`tools/scripts/check-pure-aln-gpu.aln`](../tools/scripts/check-pure-aln-gpu.aln) (`< 1 s`, also wired
+  into `make test-ml-cpu` and enforced from the trusted snapshot inside `check_pre_push.aln` /
+  `.githooks/pre-push` / `tools/ci/pre-push-gate.yml`, or override standalone via
+  `PURE_ALN_GPU_BASE_REF=<ref>`). Enforces the Pure-Alien GPU freeze against
+  [`tools/scripts/ptx_retirement_manifest.sexp`](../tools/scripts/ptx_retirement_manifest.sexp): rejects new
+  or grown checked-in PTX strings in `ext/ml/**`, bans ELF/fatbin/`APTXZ1`/Mach-O binary magic (including
+  `nvcc` 64-bit `fatbinData` and char-literal arrays) and >4 KiB single / >8 KiB aggregate byte-weighted
+  encoded/numeric smuggling across both `.aln` and C-family files, enforces strictly downward
+  `.cu`/`.cuh`/`.py`/`.aln`-PTX retirement budgets, freezes existing entry `class`/`wave` fields, and fails
+  closed with `[PURE-GPU-BASE-MISSING]` / `[PURE-GPU-MANIFEST-INFLATE]` if the base manifest is missing
+  (unless `--allow-missing-base-manifest` is explicitly passed for initial bootstrap) or any budget/ceiling
+  increases.
+- **`make check-pre-push`:** Runs the Pure-Alien fail-closed pre-commit/pre-push gate
+  [`tools/scripts/check_pre_push.aln`](../tools/scripts/check_pre_push.aln) (`--self-test` +
+  `$(PRE_PUSH_BASE)..HEAD`, default `origin/main`; also runs
+  `check-pure-aln-gpu.aln --check --base-ref "$(PRE_PUSH_BASE)"` and trusted `--trusted-mode`
+  `check-lean-extraction.aln --files-file ...` whenever any `.lean`, `lib/`, `bench/verify/`, extractor, or
+  certificate source changes; ready-to-copy base-controlled `pull_request_target` workflow template in
+  [`tools/ci/pre-push-gate.yml`](../tools/ci/pre-push-gate.yml) pending maintainer `.github/workflows/`
+  activation). Validates staged (`--staged`) or committed blobs and outgoing history for zero binary blobs,
+  zero net non-`.aln` growth per frozen top-level tree (outside narrow exemptions), zero OSS leak patterns
+  (supporting optional `ALIEN_EXTRA_IP_TOKENS`), zero Unicode em/en dashes or Markdown/HTML tables (with
+  exact-line `README-ICON-TABLE` enforcement), batched mode/blob lookup and path-preserving
+  `alien-fmt --check --`, per-file LOC caps, hook-disabled env-isolated detached-worktree validators pinned
+  to `--trusted-ref` (`origin/main`), `README.md` edit/delete guard, fast-forward `--require-ff`, and strict
+  per-trailer git `Reviewed-By:` checks (`--require-3-llm` for external PR merges and consolidations;
+  regular `100644` generated benchmark result/summary/chart/README refreshes under [`bench/`](../bench/)
+  outside [`bench/perf_guard/`](../bench/perf_guard/) and [`bench/verify/`](../bench/verify/) skip
+  `Reviewed-By:` while keeping oracles/pins/configs/proofs/source gated; pass `--verify-affected-lean` or
+  `ALIEN_PRE_PUSH_VERIFY_LEAN=1` to also kernel-check affected Lean proofs locally when `lean` is
+  installed).
 - **`make deploy-oss-playground` / `make check-oss-playground-drift`:** Run the idempotent Pure-Alien OSS Playground deploy tool [`tools/scripts/deploy_oss_playground.aln`](../tools/scripts/deploy_oss_playground.aln) for `https://alienlang.github.io/alien/playground/`.
-  - **Fingerprint:** a deterministic SHA-256 over Git's raw NUL-delimited `git ls-tree -r -z` traversal of every tracked build input (`examples/alienpic/playground/`, `examples/alienpic/assets/`, `examples/alien_os/os_wasm_live.aln`, `lib/`, `ext/touch/`, `src/`, the `Makefile` plus `tools/xa_cli.aln`, `tools/alien_cli/`, `tools/xa_run.aln`, and `tools/run/` toolchain sources, and the 14 brand SVGs under `docs/assets/`; list all 25 with `--print-inputs`). It is compared against `playground/BUILD_SHA.txt` (`input_sha256=<64-hex>` and `source_main=<40-hex>` lines) on `origin/gh-pages` after a strict `git fetch origin gh-pages` (fetch failures fail closed unless `--no-fetch` is passed). Missing or malformed stamps count as drift.
+  - **Fingerprint:** a deterministic SHA-256 over Git's raw NUL-delimited `git ls-tree -r -z` traversal of
+    every tracked build input (`examples/alienpic/playground/`, `examples/alienpic/assets/`,
+    `examples/alien_os/os_wasm_live.aln`, `lib/`, `ext/touch/`, `src/`, the `Makefile` plus
+    `tools/xa_cli.aln`, `tools/alien_cli/`, `tools/xa_run.aln`, and `tools/run/` toolchain sources, and the
+    14 brand SVGs under `docs/assets/`; list all 25 with `--print-inputs`). It is compared against
+    `playground/BUILD_SHA.txt` (`input_sha256=<64-hex>` and `source_main=<40-hex>` lines) on
+    `origin/gh-pages` after a strict `git fetch origin gh-pages` (fetch failures fail closed unless
+    `--no-fetch` is passed). Missing or malformed stamps count as drift.
   - **`make check-oss-playground-drift`** (`--check`): prints `[OK] playground up-to-date (<sha>)` and exits `0`, or `[DRIFT] playground stale (expected=<sha> deployed=<old>)` and exits `1`. `--print-sha` prints only the input SHA-256 and `--self-test` runs the pure-core checks.
-  - **`make deploy-oss-playground`:** skips cleanly when the stamp already matches. Otherwise it pins the fetched `gh-pages` OID, refuses to roll back a newer deployment (a stamp whose `source_main` descends from the deployed commit, or whose ancestry is unknown because the commit is missing or the clone is shallow; shallow clones are deepened with `git fetch --unshallow`; `--no-fetch` never fetches or moves `refs/remotes/origin/main`) unless `--force`, builds the snapshot's own toolchain from its `src/` and `Makefile` module lists (Stage-1 `alien-compiler`, then `alien` and `alien-run`, bootstrapped by `build/alien-compiler`; `CLI_MODULES` / `RUN_MODULES` must each have exactly one unconditional `:=` assignment, failing closed on overrides, appends, conditionals, or includes), and builds a fresh bundle from that isolated `git archive` snapshot of the exact fingerprinted commit via [`build_playground.aln`](../examples/alienpic/playground/build_playground.aln), runs the 18-group [`alienpic_playground_e2e_test.aln`](../tests/web/alienpic_playground_e2e_test.aln) gate on it, writes `BUILD_SHA.txt` and `.nojekyll`, and replaces ONLY `playground/` in a detached worktree of the pinned commit. It refuses any staged, working-tree, or committed change outside `playground/`, re-verifies (both before and after creating the deploy commit, using only the exact `refs/heads/main` line of `git ls-remote`) that `origin/main` is still the built commit (retargeting a newer descendant tip at most once, else publishing nothing; `--force` skips this), commits unsigned, pushes with `--force-with-lease` on the pinned OID (no tags, hooks bypassed), and verifies worktree and temp-dir cleanup even on error. Pass `DEPLOY_PLAYGROUND_ARGS=--force` to redeploy anyway or `DEPLOY_PLAYGROUND_ARGS=--dry-run` to build, gate, and stage without committing or pushing. `--remote`, `--branch`, and `--ref` are validated (no leading `-`, safe ref charset, `git check-ref-format`, never `main`/`master`); `ALIEN_DEPLOY_AUTHOR_NAME` / `ALIEN_DEPLOY_AUTHOR_EMAIL` override the commit identity.
-  - **Pre-push hook:** after a passing `--require-ff` push to `main` that touches watched inputs, [`check_pre_push.aln`](../tools/scripts/check_pre_push.aln) prints one non-blocking `[NOTICE]` suggesting `make deploy-oss-playground`. With `ALIEN_AUTO_DEPLOY_PLAYGROUND=1` on a push to the `origin` remote (the hook exports Git's remote name as `ALIEN_PUSH_REMOTE`, which older gates ignore; `--remote` overrides it; any other or missing remote only prints the notice) it prints `[PLAYGROUND]` and spawns a detached `deploy_oss_playground.aln --wait-for-main <sha>` run from an immutable `git archive` snapshot of the trusted `origin/main` `lib/` and deploy tool (log path printed), which polls `git ls-remote origin refs/heads/main` (default `120 s`, `ALIEN_PLAYGROUND_WAIT_TIMEOUT` / `--wait-timeout`) and touches `gh-pages` only once the commit reaches origin `main` (when `main` has already advanced to a descendant, it deploys that newer tip so Pages converges on `main`). Pushes to other remotes, rejected pushes, and commits already on `origin/main` never auto-deploy. The step never runs on `--staged`, `--skip-review-trailer` topic pushes, `gh-pages` commits, or the deploy tool's own pushes. `--notify-playground-deploy --base A --head B [--remote NAME]` runs just this step (any other flag, even an empty `--trusted-ref ''`, is rejected). Directory entries match by prefix and file entries (such as `Makefile`) only exactly.
-  - **CI:** [`tools/ci/deploy-playground.yml`](../tools/ci/deploy-playground.yml) is a ready-to-copy workflow (full-history checkout, push to `main` on the watched paths plus main-only `workflow_dispatch`, concurrency group `deploy-oss-playground`, `contents: write` and `pages: write`) that installs `clang`/`lld`/`node`, runs `make deploy-oss-playground` with `--write-deployed-sha` (recording the exact source commit published, which may be a newer `origin/main` tip containing `GITHUB_SHA`, or on an idempotent skip the commit already stamped on `gh-pages`, accepted only as an ancestor with the identical input fingerprint), pushes with the optional `GH_PAGES_DEPLOY_TOKEN` secret (else `GITHUB_TOKEN`), runs `--check --ref <deployed>`, and then, regardless of token, requests a Pages build whenever the served `playground/BUILD_SHA.txt` does not yet carry the deployed commit's `input_sha256`, polling until it does. Copy it into `.github/workflows/` once a token with the `workflow` scope is available.
-- **`make check-perf-guard` / `make check-perf-guard-quick` / `make check-perf-guard-diff` / `make bisect-perf-guard`:** Run Alien Perf-Guard v3.0 ([`tools/scripts/check_perf_guard.aln`](../tools/scripts/check_perf_guard.aln) + modular `tools/scripts/perf_guard/{catalog,formats,measure,verdict,report,selftest}.aln`) against [`bench/perf_guard/budgets.json`](../bench/perf_guard/budgets.json) (`alien-perf-guard/v3`). Runs a 32-core dynamic per-CPU actor queue covering real-world applications and libraries across all major Alien pillars (AlienPic Touch/AOT/AMBC/Wasm/Swift/Kotlin, AlienBrowser Full/`_slim`, AlienDB, AlienDB Mobile, AlienDW, AlienWeb, AlienNet, AlienAudio DSP, AlienOS/AlienFS, AlienGames, Alien-ML Mobile, Crypto, Media codecs, SciComp, and Stage-2 self-compile); single-pass 4-counter hardware PMU (`instructions:u`, `cycles:u`, `branches:u`, `branch-misses:u`) plus quiet-core `+25%` wall-time backstops; deterministic Valgrind Cachegrind (`Ir` and `D1 misses` with pinned cache geometry) copy-volume checks (`copy_concat`, `copy_slice`, `hot_json`); live Linux `/proc/self/{status,smaps_rollup}` RSS scenarios (`rss_arena_stream`, `rss_lib_trim`, `rss_jpeg_12mp`, `rss_acr_churn`) and compiler peak RSS; multi-target binary validation and section breakdowns for ELF64 (`.text/.rodata/.data/.bss/.rela/dirty_pages`), Mach-O64 (Darwin/iOS), COFF/PE64 (Windows x64), Wasm32 (`.code/.data/.custom/gz9`), and AMBC; 5 isolated single-codec `--lib -Os` tree-shaking guards (`+4096 B` cap + `invariant.codec_shake_leaks = 0`); all 11/11 AWFY benchmarks, developer-loop `-O0`/warm/parallel/`alien-ir-verify`/live `AMDP v1` latency, 4-worker ACR, and zero-tolerance invariants. Defaults to `--strict-profile` (fail closed on missing host profile, PMU, Valgrind, or unbudgeted metrics; pass `PERF_GUARD_ARGS=--allow-unbudgeted` on unprofiled or hosted runners to enforce all host-independent size, codec, and invariant budgets). Exits `0` on pass, `1` on regression, and `2` on harness/budget error (always overwriting `--json-out` with `"status":"ERROR"`). `RATCHET=1` tightens beaten budgets under flock + SHA-256 CAS (skipped on any non-zero status). `make check-perf-guard-diff` runs `--check-budget-diff origin/main` to reject unapproved budget raises, deletions, floor/tolerance widening, or workload-hash tampering; `make bisect-perf-guard` invokes [`tools/scripts/bisect_perf_guard.aln`](../tools/scripts/bisect_perf_guard.aln) with staged out-of-tree step scripts. Details: [`bench/perf_guard/README.md`](../bench/perf_guard/README.md) and [`docs/designs/compiler/alien-perf-guard-v3-design.md`](designs/compiler/alien-perf-guard-v3-design.md).
+  - **`make deploy-oss-playground`:** skips cleanly when the stamp already matches. Otherwise it pins the
+    fetched `gh-pages` OID, refuses to roll back a newer deployment (a stamp whose `source_main` descends
+    from the deployed commit, or whose ancestry is unknown because the commit is missing or the clone is
+    shallow; shallow clones are deepened with `git fetch --unshallow`; `--no-fetch` never fetches or moves
+    `refs/remotes/origin/main`) unless `--force`, builds the snapshot's own toolchain from its `src/` and
+    `Makefile` module lists (Stage-1 `alien-compiler`, then `alien` and `alien-run`, bootstrapped by
+    `build/alien-compiler`; `CLI_MODULES` / `RUN_MODULES` must each have exactly one unconditional `:=`
+    assignment, failing closed on overrides, appends, conditionals, or includes), and builds a fresh bundle
+    from that isolated `git archive` snapshot of the exact fingerprinted commit via
+    [`build_playground.aln`](../examples/alienpic/playground/build_playground.aln), runs the 18-group
+    [`alienpic_playground_e2e_test.aln`](../tests/web/alienpic_playground_e2e_test.aln) gate on it, writes
+    `BUILD_SHA.txt` and `.nojekyll`, and replaces ONLY `playground/` in a detached worktree of the pinned
+    commit. It refuses any staged, working-tree, or committed change outside `playground/`, re-verifies
+    (both before and after creating the deploy commit, using only the exact `refs/heads/main` line of
+    `git ls-remote`) that `origin/main` is still the built commit (retargeting a newer descendant tip at
+    most once, else publishing nothing; `--force` skips this), commits unsigned, pushes with
+    `--force-with-lease` on the pinned OID (no tags, hooks bypassed), and verifies worktree and temp-dir
+    cleanup even on error. Pass `DEPLOY_PLAYGROUND_ARGS=--force` to redeploy anyway or
+    `DEPLOY_PLAYGROUND_ARGS=--dry-run` to build, gate, and stage without committing or pushing.
+    `--remote`, `--branch`, and `--ref` are validated (no leading `-`, safe ref charset,
+    `git check-ref-format`, never `main`/`master`); `ALIEN_DEPLOY_AUTHOR_NAME` / `ALIEN_DEPLOY_AUTHOR_EMAIL`
+    override the commit identity.
+  - **Pre-push hook:** after a passing `--require-ff` push to `main` that touches watched inputs,
+    [`check_pre_push.aln`](../tools/scripts/check_pre_push.aln) prints one non-blocking `[NOTICE]`
+    suggesting `make deploy-oss-playground`. With `ALIEN_AUTO_DEPLOY_PLAYGROUND=1` on a push to the `origin`
+    remote (the hook exports Git's remote name as `ALIEN_PUSH_REMOTE`, which older gates ignore;
+    `--remote` overrides it; any other or missing remote only prints the notice) it prints `[PLAYGROUND]`
+    and spawns a detached `deploy_oss_playground.aln --wait-for-main <sha>` run from an immutable
+    `git archive` snapshot of the trusted `origin/main` `lib/` and deploy tool (log path printed), which
+    polls `git ls-remote origin refs/heads/main` (default `120 s`, `ALIEN_PLAYGROUND_WAIT_TIMEOUT` /
+    `--wait-timeout`) and touches `gh-pages` only once the commit reaches origin `main` (when `main` has
+    already advanced to a descendant, it deploys that newer tip so Pages converges on `main`).
+    Pushes to other remotes, rejected pushes, and commits already on `origin/main` never auto-deploy.
+    The step never runs on `--staged`, `--skip-review-trailer` topic pushes, `gh-pages` commits, or the
+    deploy tool's own pushes. `--notify-playground-deploy --base A --head B [--remote NAME]` runs just this
+    step (any other flag, even an empty `--trusted-ref ''`, is rejected). Directory entries match by prefix
+    and file entries (such as `Makefile`) only exactly.
+  - **CI:** [`tools/ci/deploy-playground.yml`](../tools/ci/deploy-playground.yml) is a ready-to-copy
+    workflow (full-history checkout, push to `main` on the watched paths plus main-only `workflow_dispatch`,
+    concurrency group `deploy-oss-playground`, `contents: write` and `pages: write`) that installs
+    `clang`/`lld`/`node`, runs `make deploy-oss-playground` with `--write-deployed-sha` (recording the exact
+    source commit published, which may be a newer `origin/main` tip containing `GITHUB_SHA`, or on an
+    idempotent skip the commit already stamped on `gh-pages`, accepted only as an ancestor with the
+    identical input fingerprint), pushes with the optional `GH_PAGES_DEPLOY_TOKEN` secret (else
+    `GITHUB_TOKEN`), runs `--check --ref <deployed>`, and then, regardless of token, requests a Pages build
+    whenever the served `playground/BUILD_SHA.txt` does not yet carry the deployed commit's `input_sha256`,
+    polling until it does. Copy it into `.github/workflows/` once a token with the `workflow` scope is
+    available.
+- **`make check-perf-guard` / `make check-perf-guard-quick` / `make check-perf-guard-diff` /
+  `make bisect-perf-guard`:** Run Alien Perf-Guard v3.0
+  ([`tools/scripts/check_perf_guard.aln`](../tools/scripts/check_perf_guard.aln) + modular
+  `tools/scripts/perf_guard/{catalog,formats,measure,verdict,report,selftest}.aln`) against
+  [`bench/perf_guard/budgets.json`](../bench/perf_guard/budgets.json) (`alien-perf-guard/v3`).
+  Runs a 32-core dynamic per-CPU actor queue covering real-world applications and libraries across all major
+  Alien pillars (AlienPic Touch/AOT/AMBC/Wasm/Swift/Kotlin, AlienBrowser Full/`_slim`, AlienDB, AlienDB
+  Mobile, AlienDW, AlienWeb, AlienNet, AlienAudio DSP, AlienOS/AlienFS, AlienGames, Alien-ML Mobile, Crypto,
+  Media codecs, SciComp, and Stage-2 self-compile); single-pass 4-counter hardware PMU (`instructions:u`,
+  `cycles:u`, `branches:u`, `branch-misses:u`) plus quiet-core `+25%` wall-time backstops; deterministic
+  Valgrind Cachegrind (`Ir` and `D1 misses` with pinned cache geometry) copy-volume checks (`copy_concat`,
+  `copy_slice`, `hot_json`); live Linux `/proc/self/{status,smaps_rollup}` RSS scenarios
+  (`rss_arena_stream`, `rss_lib_trim`, `rss_jpeg_12mp`, `rss_acr_churn`) and compiler peak RSS;
+  multi-target binary validation and section breakdowns for ELF64
+  (`.text/.rodata/.data/.bss/.rela/dirty_pages`), Mach-O64 (Darwin/iOS), COFF/PE64 (Windows x64), Wasm32
+  (`.code/.data/.custom/gz9`), and AMBC; 5 isolated single-codec `--lib -Os` tree-shaking guards (`+4096 B`
+  cap + `invariant.codec_shake_leaks = 0`); all 11/11 AWFY benchmarks, developer-loop
+  `-O0`/warm/parallel/`alien-ir-verify`/live `AMDP v1` latency, 4-worker ACR, and zero-tolerance invariants.
+  Defaults to `--strict-profile` (fail closed on missing host profile, PMU, Valgrind, or unbudgeted metrics;
+  pass `PERF_GUARD_ARGS=--allow-unbudgeted` on unprofiled or hosted runners to enforce all host-independent
+  size, codec, and invariant budgets). Exits `0` on pass, `1` on regression, and `2` on harness/budget error
+  (always overwriting `--json-out` with `"status":"ERROR"`). `RATCHET=1` tightens beaten budgets under
+  flock + SHA-256 CAS (skipped on any non-zero status). `make check-perf-guard-diff` runs
+  `--check-budget-diff origin/main` to reject unapproved budget raises, deletions, floor/tolerance widening,
+  or workload-hash tampering; `make bisect-perf-guard` invokes
+  [`tools/scripts/bisect_perf_guard.aln`](../tools/scripts/bisect_perf_guard.aln) with staged out-of-tree
+  step scripts. Details: [`bench/perf_guard/README.md`](../bench/perf_guard/README.md) and
+  [`docs/designs/compiler/alien-perf-guard-v3-design.md`](designs/compiler/alien-perf-guard-v3-design.md).
 - **`make stage0-smoke`:** Builds [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) in a temp dir with `$(CC)` and runs [`tests/stage0/stage0_t15_smoke.aln`](../tests/stage0/stage0_t15_smoke.aln) plus `tests/stage0/stage0_t18*_parse.aln` (`[SKIP]` when `cc` is absent; wired into `make check`).
 - **`make stage0-verify`:** On Linux x86-64 hosts, builds [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) in a temp dir with `$(CC)` and runs `--verify-stage1 --bootstrap` to verify full typechecked `Stage-1 == Stage-2 == Stage-3` byte-for-byte fixed point (`[SKIP]` on non-Linux or non-x86-64 hosts).
 - **`make setup-deps`:** Runs [`./tools/scripts/setup-deps.sh`](../tools/scripts/setup-deps.sh) to install optional dev/test/verify/bench host dependencies (supports rootless `~/.local`).
@@ -347,7 +1410,12 @@ PATH="$PWD/build:$PATH" ./tools/xa_run_tests.aln [-j N|--jobs N] [--fast|--full]
 
 ### Regression Corpus & `alien-test`
 
-Regression cases live in [`tests/regress/`](../tests/regress/README) (`NAME.aln` + `NAME.expected`) and run inside `build/alien-test`. A first-line header `;; regress: modes=...` picks a subset of the modes `o1`, `o2`, `gc64k` (the `-O1` binary on a 64 KiB heap), `eval` (`alien-eval`), and `a64` (`--target aarch64-linux`, which mirrors the listed x86-64 modes: `-O1`, plus `-O2` when `o2` is listed and a 64 KiB heap rerun when `gc64k` is listed); a case that names an x86-64 compiled mode also runs `a64` unless it adds `noa64`.
+Regression cases live in [`tests/regress/`](../tests/regress/README) (`NAME.aln` + `NAME.expected`) and run
+inside `build/alien-test`. A first-line header `;; regress: modes=...` picks a subset of the modes `o1`,
+`o2`, `gc64k` (the `-O1` binary on a 64 KiB heap), `eval` (`alien-eval`), and `a64`
+(`--target aarch64-linux`, which mirrors the listed x86-64 modes: `-O1`, plus `-O2` when `o2` is listed and
+a 64 KiB heap rerun when `gc64k` is listed); a case that names an x86-64 compiled mode also runs `a64`
+unless it adds `noa64`.
 
 A value case can also list `notc`, which rebuilds it with `--no-typecheck` (no static checking, every runtime guard kept) at `-O1` and `-O2` on x86-64 and, under `qemu-aarch64`, on AArch64; every build must print the expected line.
 
@@ -458,7 +1526,14 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 
 - **`--file <path>`:** Input `.aln` source file to compile, execute, verify, render, format, or extract.
 - **`--aln-manifest <path>`:** Manifest file listing `.aln` sources to compile, instead of `--file`.
-- **`--assemble [dir]`:** Writes all compiler modules from `<dir>` to `<dir>/xa_compiler_all.aln` (`dir` defaults to `.`), in the same order and byte format as `make assemble`. Use `make assemble` inside the repository root to produce `build/xa_compiler_all.aln` (do not run `build/alien --assemble src` in the repo root, since `src/xa_compiler_all.aln` is a forbidden tracked artifact); `--assemble <dir>` is for out-of-tree/scratch module directories. Standalone `--assemble` (without `--file` or `--aln-manifest`) rejects compile-only multi-target flags (such as `--out-obj`, `--lib`, `--wasm-*`, `--a64-lse`/`--no-a64-lse`, `--a64-dotprod`/`--no-a64-dotprod`, `--minos`, `--sdk-version`, `--android-api`, and `--link-*`).
+- **`--assemble [dir]`:** Writes all compiler modules from `<dir>` to `<dir>/xa_compiler_all.aln` (`dir`
+  defaults to `.`), in the same order and byte format as `make assemble`. Use `make assemble` inside the
+  repository root to produce `build/xa_compiler_all.aln` (do not run `build/alien --assemble src` in the
+  repo root, since `src/xa_compiler_all.aln` is a forbidden tracked artifact); `--assemble <dir>` is for
+  out-of-tree/scratch module directories. Standalone `--assemble` (without `--file` or `--aln-manifest`)
+  rejects compile-only multi-target flags (such as `--out-obj`, `--lib`, `--wasm-*`,
+  `--a64-lse`/`--no-a64-lse`, `--a64-dotprod`/`--no-a64-dotprod`, `--minos`, `--sdk-version`,
+  `--android-api`, and `--link-*`).
 - **`--jit-aln <path>`:** Run in-process W^X JIT directly via the native compiler (no temp ELF). Cannot be combined with `--file` or `--aln-manifest`. The compiler binary must carry the JIT capability ELF `PT_NOTE`; with `--target aarch64-linux`, pass an AArch64 compiler binary (`--compiler`), run natively or via `qemu-aarch64` (`--safe-jit` on AArch64 requires a native AArch64 host).
 - **`--sandbox`:** Run `--jit-aln` in the Tier 1 hardened in-process sandbox.
 - **`--safe-jit`:** Run `--jit-aln` in the Tier 2 OS-isolated `seccomp-bpf` sandbox (`--caps none`).
@@ -490,7 +1565,12 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - **Linux & Android:** `x86-64-linux`, `aarch64-linux`, `aarch64-linux-android`, `x86-64-linux-android` (aliases: `x86_64-linux`, `arm64-linux`, `aarch64`, `arm64-android`, `android-x64`)
   - **Apple & Windows:** `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86-64-pc-windows-msvc` (aliases: `arm64-macos`, `arm64-ios`, `arm64-ios-sim`, `win64`)
   - **WebAssembly:** `wasm32-unknown-unknown` (`wasm32`, `wasm32-web`), `wasm32-wasi` (`wasm32-wasip1`)
-  - **Freestanding bare-metal / object (Typed Alien-S):** `x86-64-none` (aliases: `x86_64-none`, `x86_64-unknown-none`, `x86-64-unknown-none`, `x86_64-none-elf`), `aarch64-none` (aliases: `arm64-none`, `aarch64-unknown-none`, `aarch64-none-elf`), `aarch64-apple-none` (aliases: `arm64-apple-none`, `aarch64-apple-none-macho`; Mach-O64 `.o` / flat `.bin`, zero `x18`/`x28`, `_sym` prefix), and `wasm32-none` (alias: `wasm32-unknown-none`; standard LLVM Wasm32 relocatable `.o` with `linking` v2 + `reloc.CODE` for `wasm-ld --gc-sections`)
+  - **Freestanding bare-metal / object (Typed Alien-S):** `x86-64-none` (aliases: `x86_64-none`,
+    `x86_64-unknown-none`, `x86-64-unknown-none`, `x86_64-none-elf`), `aarch64-none` (aliases: `arm64-none`,
+    `aarch64-unknown-none`, `aarch64-none-elf`), `aarch64-apple-none` (aliases: `arm64-apple-none`,
+    `aarch64-apple-none-macho`; Mach-O64 `.o` / flat `.bin`, zero `x18`/`x28`, `_sym` prefix), and
+    `wasm32-none` (alias: `wasm32-unknown-none`; standard LLVM Wasm32 relocatable `.o` with `linking` v2 +
+    `reloc.CODE` for `wasm-ld --gc-sections`)
 - **`--a64-lse` / `--no-a64-lse`:**
   - Force ARMv8.1-A LSE atomics (`casal`/`ldaddal`/`swpal`) on or off (baseline ARMv8.0 LL/SC) for AArch64 targets (also `ALIEN_A64_LSE=1|0`; CLI overrides env).
   - Auto-enabled on `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` with `--minos >= 26` (Apple A12+ floor matching Apple Clang); disabled on iOS `< 26` (default `16.0` and `17.x`/`18.x`), `aarch64-linux`, and `aarch64-linux-android`.
@@ -511,7 +1591,18 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--bin`, `--out-elf <path>`:** Output ELF64 path (or a clang-linked Mach-O on a macOS host; default: temp file cleaned up after run).
 - **`--out-obj <path>`:** Emit a relocatable object (`ELF64` `.o` on Linux/Android, `Mach-O` `.o` on Apple, `COFF` `.obj` on Windows) or a final `.wasm` module (`wasm32`); zero external tools.
 - **`--function-sections`:** With `--lib --out-obj`, emits per-function ELF `.text.<sym>` sections (for linker `--gc-sections`) or Mach-O subsections/atoms (for `-dead_strip`).
-- **`--hidden`:** With `--out-obj` on ELF64, Mach-O64, or `wasm32-none` targets (`--lib --out-obj`, `--lib --freestanding --out-obj`, `--target *-none --out-obj`, and `--alien-s --out-obj`), marks every defined global symbol hidden (`STV_HIDDEN` on ELF64; `N_SECT | N_EXT | N_PEXT` private external on Mach-O64; `WASM_SYM_VISIBILITY_HIDDEN` in `linking` v2 on `wasm32-none`) while keeping internal/local symbols (including Typed Alien-S `def-` helpers) local (`STB_LOCAL` / non-external `N_SECT` / `WASM_SYM_BINDING_LOCAL`) and undefined external references default (`STB_GLOBAL + STV_DEFAULT` / `N_UNDF | N_EXT` / `WASM_SYM_UNDEFINED`). When combined with `--emit-header`, wraps declared prototypes in `#pragma GCC visibility push(hidden)` / `#pragma GCC visibility pop` under GCC/Clang (zero macro definitions, collision-free with any `export-c` identifier) for clean `-Wall -Wextra -Werror -Wreserved-identifier` C11/C++20 shared-library and `wasm-ld --export-dynamic` linking. Rejected fail-closed without `--out-obj`, on Windows COFF or hosted Wasm32 (`wasm32-unknown-unknown`/`wasm32-wasi`) targets, and with `--emit-lib-rt`.
+- **`--hidden`:** With `--out-obj` on ELF64, Mach-O64, or `wasm32-none` targets (`--lib --out-obj`,
+  `--lib --freestanding --out-obj`, `--target *-none --out-obj`, and `--alien-s --out-obj`), marks every
+  defined global symbol hidden (`STV_HIDDEN` on ELF64; `N_SECT | N_EXT | N_PEXT` private external on
+  Mach-O64; `WASM_SYM_VISIBILITY_HIDDEN` in `linking` v2 on `wasm32-none`) while keeping internal/local
+  symbols (including Typed Alien-S `def-` helpers) local (`STB_LOCAL` / non-external `N_SECT` /
+  `WASM_SYM_BINDING_LOCAL`) and undefined external references default (`STB_GLOBAL + STV_DEFAULT` /
+  `N_UNDF | N_EXT` / `WASM_SYM_UNDEFINED`). When combined with `--emit-header`, wraps declared prototypes in
+  `#pragma GCC visibility push(hidden)` / `#pragma GCC visibility pop` under GCC/Clang (zero macro
+  definitions, collision-free with any `export-c` identifier) for clean
+  `-Wall -Wextra -Werror -Wreserved-identifier` C11/C++20 shared-library and `wasm-ld --export-dynamic`
+  linking. Rejected fail-closed without `--out-obj`, on Windows COFF or hosted Wasm32
+  (`wasm32-unknown-unknown`/`wasm32-wasi`) targets, and with `--emit-lib-rt`.
 - **`--lib`:** Library mode (valid with `--out-obj`/`--link-*`; implied and required on `aarch64-apple-ios*`). Exports `(export-c ...)` symbols plus the 6 core lifecycle exports (and 13 hosted POSIX native `ext-bytes` exports unless shaken under `-Os` when unused).
 - **`--lib-prefix <ident>`:** ASCII C identifier prefix for the emitted library lifecycle exports (`<pfx>alien_*`, 6 core plus hosted POSIX native `ext-bytes` exports).
 - **`--lib-tc=<gs|r15>` (`--lib-tc <gs|r15>`):**
@@ -523,9 +1614,24 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--lib-shared-rt`:** With `--lib --out-obj`, emit only user functions, user globals, C-ABI export wrappers, and a local `xa_lib_mod_desc` descriptor with zero `rt_*` runtime bodies so multiple `--lib` modules can share one runtime object (`ELF64` Linux/Android and `Mach-O` Apple).
 - **`--emit-lib-rt`:** With `--lib --out-obj <alien_rt.o>`, emit one shared Alien runtime object with hidden (`STV_HIDDEN` / `N_PEXT`) `rt_*` symbols and a thread-safe multi-module GC registry for linking `--lib-shared-rt` modules (no `--file` required).
 - **`--rt-from <m1.o,m2.o,...>`:** Repeatable or comma-separated list of `--lib-shared-rt` `.o` paths passed with `--emit-lib-rt` to shake `alien_rt.o` down to the exact transitive closure of undefined `rt_*` symbols (omit for a full reusable compact-lib runtime).
-- **`--strict-c-abi`:** Reject narrow 61-bit `i64`/`fixnum` Alien target parameters for C `i64` (`int64_t`) `export-c` and `ffi-callback` entries (requires `--out-obj` or `--link-*`; still allows `i64`/`fixnum` returns, C `i32`/`u32` parameters, and `0..64`-parameter `extern-c` calls), and apply fail-closed default `:on-error` sentinels (`-1` for `i32`/`i64`, `UINT32_MAX` for `u32`, `UINT64_MAX` for `u64`, `0`/`NULL` for `c-ptr`, `false` for `bool`) when `:on-error` is omitted on `export-c` (explicit `:on-error <const-int>` on integer/pointer returns or `:on-error t|true|nil|false` on `bool` returns still overrides).
-- **`--win64-leaf-tier2`:** On `x86-64-pc-windows-msvc --lib`, let leaf `export-c` entries with a pre-effect bailout use the Tier-2 fast clone (an SEH epilogue form, recognized by the Windows unwinder, that jumps to the general trampoline). It is off by default, and the Win64 Tier-2 outcomes then keep the general trampoline. It is rejected on other targets and without `--lib`, and is live-qualified on Windows 11 23H2 ([design](designs/compiler/alien-leaf-cabi-design.md#77-wave-4f-3-win64-tier-2-leaf-bailout-via-the-live-rtlvirtualunwind-gate-landed)).
-- **`--wasm-no-eh`:** `wasm32`: emit no exception handling (no tag section, `try`, or `throw`); uses error-flag unwinding (zero Wasm EH opcodes) supporting catchable `xa-try` while trapping (`unreachable`) on uncaught errors rather than returning `export-c :on-error` sentinels (keeping `alien_last_error`). An uncaught Alien trap (including an uncaught `call-c-fn` null-pointer or out-of-range trap) or a host exception from `extern-c` / `call-c-fn` throws to the host and requires catching it and calling `alien_wasm_reset()` at top level before reusing the instance.
+- **`--strict-c-abi`:** Reject narrow 61-bit `i64`/`fixnum` Alien target parameters for C `i64` (`int64_t`)
+  `export-c` and `ffi-callback` entries (requires `--out-obj` or `--link-*`; still allows `i64`/`fixnum`
+  returns, C `i32`/`u32` parameters, and `0..64`-parameter `extern-c` calls), and apply fail-closed default
+  `:on-error` sentinels (`-1` for `i32`/`i64`, `UINT32_MAX` for `u32`, `UINT64_MAX` for `u64`, `0`/`NULL`
+  for `c-ptr`, `false` for `bool`) when `:on-error` is omitted on `export-c` (explicit
+  `:on-error <const-int>` on integer/pointer returns or `:on-error t|true|nil|false` on `bool` returns still
+  overrides).
+- **`--win64-leaf-tier2`:** On `x86-64-pc-windows-msvc --lib`, let leaf `export-c` entries with a pre-effect
+  bailout use the Tier-2 fast clone (an SEH epilogue form, recognized by the Windows unwinder, that jumps to
+  the general trampoline). It is off by default, and the Win64 Tier-2 outcomes then keep the general
+  trampoline. It is rejected on other targets and without `--lib`, and is live-qualified on Windows 11 23H2
+  ([design](designs/compiler/alien-leaf-cabi-design.md#77-wave-4f-3-win64-tier-2-leaf-bailout-via-the-live-rtlvirtualunwind-gate-landed)).
+- **`--wasm-no-eh`:** `wasm32`: emit no exception handling (no tag section, `try`, or `throw`);
+  uses error-flag unwinding (zero Wasm EH opcodes) supporting catchable `xa-try` while trapping
+  (`unreachable`) on uncaught errors rather than returning `export-c :on-error` sentinels (keeping
+  `alien_last_error`). An uncaught Alien trap (including an uncaught `call-c-fn` null-pointer or
+  out-of-range trap) or a host exception from `extern-c` / `call-c-fn` throws to the host and requires
+  catching it and calling `alien_wasm_reset()` at top level before reusing the instance.
 - **`--wasm-no-simd`:** `wasm32`: emit no `v128` types or `0xFD` SIMD opcodes (runtime copies scalarized to `i64` pairs; loops stay scalar; explicit vector ops fail closed).
 - **`--wasm-no-tail-call`:** `wasm32`: emit `call` + `return` instead of `return_call` / `return_call_indirect` (self tail loops keep constant stack; other tail-call chains use the host stack).
 - **`--wasm-compact`:** `wasm32`: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena, and 64 KiB default nursery (explicit `--gc-size` still overrides).
@@ -534,14 +1640,52 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--wasm-max-pages <N>`:** `wasm32`: linear memory maximum in 64 KiB pages, `1..65536` (default `4096` = 256 MiB; e.g. `32768` = 2 GiB).
 - **`--wasm-stack-size <KiB>`:** `wasm32`: shadow root stack size in KiB, `128..16384` (default `1024` KiB; `192` KiB under `--wasm-compact`; 64 KiB red zone preserved; validated against `--wasm-max-pages`).
 - **`--wasm-import-memory`:** `wasm32-web` only: import non-shared `env.memory` with certified `(init-pages, max-pages)` limits and omit section 5 (no defined memory).
-- **`--wasm-minimal-abi`:** `wasm32 --lib` only (requires `--wasm-no-eh` or `--wasm-embedded`): export only `memory` and user `(export-c ...)` functions, omitting the 15 `alien_*` ABI-v1 host helpers, `$g_leaf_err`, and the static overflow diagnostic string (`0` globals, `0` data segments on pure-scalar MCU modules) while preserving 100% 61-bit signed and 60-bit unsigned overflow trap safety (`unreachable`) and automatic lazy runtime initialization on heap-using modules. Fails closed when `--lib` or `--wasm-no-eh` is absent, when the module declares `extern-c` imports or uses `call-c-fn` indirect calls (needing `alien_wasm_reset()`), or when a non-WASI module uses stdout/stderr output (`print`/`write-stdout`, needing `alien_out_*`).
+- **`--wasm-minimal-abi`:** `wasm32 --lib` only (requires `--wasm-no-eh` or `--wasm-embedded`): export only
+  `memory` and user `(export-c ...)` functions, omitting the 15 `alien_*` ABI-v1 host helpers,
+  `$g_leaf_err`, and the static overflow diagnostic string (`0` globals, `0` data segments on pure-scalar
+  MCU modules) while preserving 100% 61-bit signed and 60-bit unsigned overflow trap safety (`unreachable`)
+  and automatic lazy runtime initialization on heap-using modules. Fails closed when `--lib` or
+  `--wasm-no-eh` is absent, when the module declares `extern-c` imports or uses `call-c-fn` indirect calls
+  (needing `alien_wasm_reset()`), or when a non-WASI module uses stdout/stderr output
+  (`print`/`write-stdout`, needing `alien_out_*`).
 - **`--wasm-reloc`:** `wasm32-unknown-unknown --lib --wasm-embedded --out-obj <path.o>` only: emit a standard LLVM WebAssembly Object File Linking v2 relocatable `.o` (`env.__linear_memory`, `linking` v2 `WASM_SYMBOL_TABLE`, and 5-byte padded LEB128 `reloc.CODE` entries) directly linkable with C11 `.o` files via `wasm-ld` (see [`docs/multi-target.md`](multi-target.md)).
 - **`--wasm-embedded`:** `wasm32`: shorthand for `--wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip --wasm-min-pages 1` (needs no exception-handling, SIMD, or tail-call Wasm proposal; pure-scalar zero-GC modules compact down to a single 64 KiB page under `--wasm-max-pages 1`).
   - The exact unstripped 5-flag combination `--wasm-min-pages 1 --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact` activates the same embedded runtime profile (16 KiB default nursery, compact TC/stack, lazy FFI arena) while keeping the custom `name` section.
   - Callers wanting standard stack or GC sizes alongside those five flags can pass explicit `--wasm-stack-size <KiB>` or `--gc-size <bytes>` (or raise `--wasm-min-pages 2`).
-- **`--freestanding`:** Native ELF64 and Mach-O64 `--lib --out-obj` (`x86-64-linux`, `x86-64-linux-android`, `aarch64-linux`, `aarch64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`): fail-closed zero-GC, zero-libc, `0`-undefined-symbol leaf shaking (`-nostdlib` linkable). Supports both pure-scalar lifecycle-guarded modules (`rt_lib_fs_guard`) and zero-lifecycle `c-ptr`/`u64`/`f32`/`f64`/FFI/FP16 leaf modules (`--emit-header` omits absent lifecycle declarations and `alien_last_error()` notes; unboxes raw 64-bit `c-ptr`/`u64` including `>= 2^60` Android TBI pointers across non-conflicting `c-ptr`/`u64` exports and pure FFI pointer flows, while conflicting duplicate export signatures, boxed-tag ops like `fixnump`, or passing a non-`c-ptr` value into a shared pointer helper keeps that helper's parameter boxed for all callers using a 32-slot (1,024-byte) per-call stack scratch area that fails closed with a trap if more than 32 distinct `>= 2^60` boxed pointers are allocated in one call; supports `ffi-read-{u8,u16,i32,u32,u32-be,i64-fx,f32,f64}`, `ffi-write-{u8,u16,i32,u32-be,i64,u64,u64-be,ptr,f32,f64}`, `ffi-ptr-null?`, `ffi-null-ptr`, `ffi-ptr-add`, `ffi-memcpy`, `ffi-memset`, `ffi-memeq`, `ffi-copy-at`, `ffi-find-byte`, `ffi-f64-dot-ptr`, `ffi-crc32`, `ffi-crc32c`, `f16-bits->f32`, `f32->f16-bits`, strict tag/range return checks, and `ud2`/`brk #0` trap sinks; rejects heap allocation, BigInt-returning `ffi-read-{i64,u64,u64-be,ptr}`, `c-str`/`c-bytes`, `extern-c` imports, `call-c-fn` indirect calls, `xa-try`, IO, mutable globals, and non-trivial top-level init).
-- **`--emit-header <path>`:** Emit a deterministic C99/C11/C++20 header for lifecycle and `(export-c ...)` symbols (guarding `<stdbool.h>` to C only and checking identifiers against a built-in C99/C11/C23/C++20/GNU denylist covering keywords, `std`, `linux`/`unix`, C23 `unreachable`, standard-library functions including `<math.h>`/`<complex.h>` `f`/`l` variants, common standard-header macros/types such as `assert`/`EOF`/`FILE`/`INT_MAX`, and `__`; portable consumers should still use a module-specific export prefix or `--sym-prefix` against platform/third-party headers) or Typed Alien-S exports (`const uint8_t *<name>_base, int64_t <name>_len` for read-only `(slice u8)`, `uint8_t *<name>_base, int64_t <name>_len` for `(slice u8 mut)`, and `const T *` / `T *` for `(ptr T [mut])`).
-- **`--header-size-t`:** Opt-in Typed Alien-S (`--alien-s` / `*-none`) modifier for `--emit-header` that emits `size_t <name>_len` instead of `int64_t <name>_len` for slice length parameters (with a C11/C++11+ `sizeof(size_t) == sizeof(int64_t)` assertion and `+0 B` object-file parity) so C11 and C++20 callers passing `sizeof(...)` or `std::vector::size()` compile cleanly under `-Wconversion -Wsign-conversion`. Callers must pass lengths in `0..INT64_MAX`: values `> INT64_MAX` are reinterpreted as negative `int64_t` (checked element/subslice/wipe/crc accesses trap fail-closed with zero OOB reads/writes, while `(len s)` observes the negative value and `(< i (len s))` loops run 0 times and return normally without trapping). Rejected without `--emit-header` and on hosted non-Alien-S targets.
+- **`--freestanding`:** Native ELF64 and Mach-O64 `--lib --out-obj` (`x86-64-linux`, `x86-64-linux-android`,
+  `aarch64-linux`, `aarch64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios`,
+  `aarch64-apple-ios-sim`): fail-closed zero-GC, zero-libc, `0`-undefined-symbol leaf shaking (`-nostdlib`
+  linkable). Supports both pure-scalar lifecycle-guarded modules (`rt_lib_fs_guard`) and zero-lifecycle
+  `c-ptr`/`u64`/`f32`/`f64`/FFI/FP16 leaf modules (`--emit-header` omits absent lifecycle declarations and
+  `alien_last_error()` notes; unboxes raw 64-bit `c-ptr`/`u64` including `>= 2^60` Android TBI pointers
+  across non-conflicting `c-ptr`/`u64` exports and pure FFI pointer flows, while conflicting duplicate
+  export signatures, boxed-tag ops like `fixnump`, or passing a non-`c-ptr` value into a shared pointer
+  helper keeps that helper's parameter boxed for all callers using a 32-slot (1,024-byte) per-call stack
+  scratch area that fails closed with a trap if more than 32 distinct `>= 2^60` boxed pointers are allocated
+  in one call; supports `ffi-read-{u8,u16,i32,u32,u32-be,i64-fx,f32,f64}`,
+  `ffi-write-{u8,u16,i32,u32-be,i64,u64,u64-be,ptr,f32,f64}`, `ffi-ptr-null?`, `ffi-null-ptr`,
+  `ffi-ptr-add`, `ffi-memcpy`, `ffi-memset`, `ffi-memeq`, `ffi-copy-at`, `ffi-find-byte`, `ffi-f64-dot-ptr`,
+  `ffi-crc32`, `ffi-crc32c`, `f16-bits->f32`, `f32->f16-bits`, strict tag/range return checks, and
+  `ud2`/`brk #0` trap sinks; rejects heap allocation, BigInt-returning `ffi-read-{i64,u64,u64-be,ptr}`,
+  `c-str`/`c-bytes`, `extern-c` imports, `call-c-fn` indirect calls, `xa-try`, IO, mutable globals, and
+  non-trivial top-level init).
+- **`--emit-header <path>`:** Emit a deterministic C99/C11/C++20 header for lifecycle and `(export-c ...)`
+  symbols (guarding `<stdbool.h>` to C only and checking identifiers against a built-in
+  C99/C11/C23/C++20/GNU denylist covering keywords, `std`, `linux`/`unix`, C23 `unreachable`,
+  standard-library functions including `<math.h>`/`<complex.h>` `f`/`l` variants, common standard-header
+  macros/types such as `assert`/`EOF`/`FILE`/`INT_MAX`, and `__`; portable consumers should still use a
+  module-specific export prefix or `--sym-prefix` against platform/third-party headers) or Typed Alien-S
+  exports (`const uint8_t *<name>_base, int64_t <name>_len` for read-only `(slice u8)`,
+  `uint8_t *<name>_base, int64_t <name>_len` for `(slice u8 mut)`, and `const T *` / `T *` for
+  `(ptr T [mut])`).
+- **`--header-size-t`:** Opt-in Typed Alien-S (`--alien-s` / `*-none`) modifier for `--emit-header` that
+  emits `size_t <name>_len` instead of `int64_t <name>_len` for slice length parameters (with a C11/C++11+
+  `sizeof(size_t) == sizeof(int64_t)` assertion and `+0 B` object-file parity) so C11 and C++20 callers
+  passing `sizeof(...)` or `std::vector::size()` compile cleanly under `-Wconversion -Wsign-conversion`.
+  Callers must pass lengths in `0..INT64_MAX`: values `> INT64_MAX` are reinterpreted as negative `int64_t`
+  (checked element/subslice/wipe/crc accesses trap fail-closed with zero OOB reads/writes, while `(len s)`
+  observes the negative value and `(< i (len s))` loops run 0 times and return normally without trapping).
+  Rejected without `--emit-header` and on hosted non-Alien-S targets.
 - **`--emit-modulemap <path>`:** Emit a Clang/Swift `module.modulemap` for the `--emit-header` header.
 - **`--android-api <N>`:** Android API level (`21..99`, default `26`) for NDK linking.
 - **`--minos <ver>`:** Apple `LC_BUILD_VERSION.minos` (`<major>[.<minor>[.<patch>]]`, `major` `1..999`, `minor`/`patch` `0..255`, Apple targets only).
@@ -556,15 +1700,48 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--link-dir <dir>`:** Repeatable library search directory (`-L<dir>`) forwarded to `--link-exe`/`--link-shared`.
 - **`-O1`, `--O1`:** Default fast optimization tier (full AIR-H/AIR-L optimizer and register allocator).
 - **`-O2`, `--O2`:** Release optimization tier (AST CSE/SRA/BCE/inlining, FBIP reuse, known-closure specialization, running GC-slot counts).
-- **`-Os`, `--Os`:** Size-aware optimization tier (keeps zero-bloat `-O2` CSE/GVN/LICM/FBIP/SIMD passes while capping inlining, skipping loop cloning/peeling, lowering non-loop AArch64 allocations directly to `bl rt_alloc`, and shaking unused `--lib` `ext-bytes` runtime routines). Under `--lib -Os` without `-g`, unreachable `BTBL2` backtrace tables and `xen_*` function-name strings are omitted (reducing `.data` and `.rela.data` relocations; dynamic arity errors fall back to `function` and backtraces omit user names; pass `-g` to preserve full names).
+- **`-Os`, `--Os`:** Size-aware optimization tier (keeps zero-bloat `-O2` CSE/GVN/LICM/FBIP/SIMD passes
+  while capping inlining, skipping loop cloning/peeling, lowering non-loop AArch64 allocations directly to
+  `bl rt_alloc`, and shaking unused `--lib` `ext-bytes` runtime routines). Under `--lib -Os` without `-g`,
+  unreachable `BTBL2` backtrace tables and `xen_*` function-name strings are omitted (reducing `.data` and
+  `.rela.data` relocations; dynamic arity errors fall back to `function` and backtraces omit user names;
+  pass `-g` to preserve full names).
 - **`-g`, `--debug-info`:**
   - Add DWARF 4 debug info to x86-64 and AArch64 Linux output (static ELF, `--out-obj`, `--link-*`), Apple Silicon Mach-O 64 (`--out-obj`, `--link-staticlib`, plus macOS-host `--link-exe` / `--link-shared` emitting `<out>.dSYM` via `dsymutil`), Windows x64 PE/COFF (`x86-64-pc-windows-msvc` `--out-obj`, `--link-staticlib`), and WebAssembly (`wasm32-web`, `wasm32-wasi`, `wasm32-unknown-unknown` `--out-obj` `.wasm` custom sections; see [DEBUG-INFO.md](debug-info.md)).
-  - Emits `.debug_line` (function entries plus exact per-statement lines), `.debug_info` subprograms (with formal parameters, `DW_TAG_variable` locals via `.debug_loc`, and nested `DW_TAG_inlined_subroutine` frames across ELF and Apple Mach-O 64, plus formal parameters on Win64 COFF), `.debug_frame` unwind rules on native targets (including x86-64 `rbx`/`r14`/`r15` and AArch64 `x19`..`x28` callee-saved registers), and source-named symbols for `gdb`, `lldb`, `dsymutil`, `addr2line`, `perf --call-graph=dwarf`, and WebAssembly DWARF consumers (`llvm-dwarfdump`, browser DevTools) while keeping code/data bytes identical (except under `--lib -Os`, where `-g` retains `BTBL2` and `xen_*` debug names as noted under `-Os`).
+  - Emits `.debug_line` (function entries plus exact per-statement lines), `.debug_info` subprograms (with
+    formal parameters, `DW_TAG_variable` locals via `.debug_loc`, and nested `DW_TAG_inlined_subroutine`
+    frames across ELF and Apple Mach-O 64, plus formal parameters on Win64 COFF), `.debug_frame` unwind
+    rules on native targets (including x86-64 `rbx`/`r14`/`r15` and AArch64 `x19`..`x28` callee-saved
+    registers), and source-named symbols for `gdb`, `lldb`, `dsymutil`, `addr2line`,
+    `perf --call-graph=dwarf`, and WebAssembly DWARF consumers (`llvm-dwarfdump`, browser DevTools) while
+    keeping code/data bytes identical (except under `--lib -Os`, where `-g` retains `BTBL2` and `xen_*`
+    debug names as noted under `-Os`).
 - **`--debug-prefix-map OLD=NEW`:** With `-g`, rewrites source paths matching `OLD` or `OLD/` to `NEW` (repeatable, first match wins; splits on first `=`, so use `.=.` when a path contains `=`; see [DEBUG-INFO.md](debug-info.md#7-paths--reproducible-builds---debug-prefix-map)).
 - **`--diag-format=rich|plain` (`--diag-format <rich|plain>`):** Controls compiler error and warning formatting. `rich` (default) preserves the original error line and appends source-line caret snippets plus bounded edit-distance (`<= 2`) "did you mean" hints; `plain` (or `ALIEN_DIAG_PLAIN=1`) prints only single-line raw diagnostics.
-- **`--warn=<unused|shadow|unreachable|non-exhaustive|implicit-any|all>` (`--warn <list>`):** Opt-in static source warnings (off by default; comma-separated such as `--warn=unused,non-exhaustive` or repeatable). `unused` reports unused imports, unused private `def-`/`defun-local` functions, and unused `let`/`let*` bindings (ignoring `_`-prefixed names and conservatively skipping `let`/`let*` bodies that invoke a locally defined `defmacro`); `shadow` reports inner `let`/`let*` bindings that shadow an outer parameter or local binding; `unreachable` reports `cond` arms after an unshadowed unconditional catch-all (`t`, `else`, `otherwise`), `match` arms after an unguarded wildcard or catch-all variable pattern (preserving guarded `:when` arms and literal/constructor patterns), and dead constant-condition `(if nil ...)` / `(if t ...)` branches present in user source; `non-exhaustive` reports `(match ...)` expressions over locally declared `(data ...)` ADTs that omit one or more constructors without an unguarded catch-all; `implicit-any` reports top-level `def`/`def-` parameters or return types that omit type annotations or use explicit `any` (explicit opt-in; not included in `all` so gradual-typed code stays clean under `--warn=all`); `all` enables `unused`, `shadow`, `unreachable`, and `non-exhaustive`. Respects `--diag-format=rich|plain`, `ALIEN_DIAG_PLAIN=1`, and `--json` (emitting a structured `"warnings"` array).
+- **`--warn=<unused|shadow|unreachable|non-exhaustive|implicit-any|all>` (`--warn <list>`):** Opt-in static
+  source warnings (off by default; comma-separated such as `--warn=unused,non-exhaustive` or repeatable).
+  `unused` reports unused imports, unused private `def-`/`defun-local` functions, and unused `let`/`let*`
+  bindings (ignoring `_`-prefixed names and conservatively skipping `let`/`let*` bodies that invoke a
+  locally defined `defmacro`); `shadow` reports inner `let`/`let*` bindings that shadow an outer parameter
+  or local binding; `unreachable` reports `cond` arms after an unshadowed unconditional catch-all (`t`,
+  `else`, `otherwise`), `match` arms after an unguarded wildcard or catch-all variable pattern (preserving
+  guarded `:when` arms and literal/constructor patterns), and dead constant-condition `(if nil ...)` /
+  `(if t ...)` branches present in user source; `non-exhaustive` reports `(match ...)` expressions over
+  locally declared `(data ...)` ADTs that omit one or more constructors without an unguarded catch-all;
+  `implicit-any` reports top-level `def`/`def-` parameters or return types that omit type annotations or use
+  explicit `any` (explicit opt-in; not included in `all` so gradual-typed code stays clean under
+  `--warn=all`); `all` enables `unused`, `shadow`, `unreachable`, and `non-exhaustive`. Respects
+  `--diag-format=rich|plain`, `ALIEN_DIAG_PLAIN=1`, and `--json` (emitting a structured `"warnings"` array).
 - **`-Werror`, `--warn-error`:** Treat any emitted `--warn` diagnostic as a compile error (exits non-zero in both text and `--json` modes, aborting before writing any output artifact).
-- **`--shake` / `--no-shake`:** Whole-program dead-code elimination (tree-shaken ELF64, AArch64, ACR, `--out-obj`/`--lib`, and Wasm32 user/data/post-pass shaking) is on by default. In programs with entry-unit code or `export-c` roots, unreachable imported module exports (`mod/fn`) and their transitive helpers are stripped before AIR lowering; standalone `(module ...)` units with no entry-unit forms retain all module exports automatically. `--no-shake` disables shaking on both native and Wasm32 (retaining unreachable imported `mod/fn` exports for direct `--call mod/fn` invocation and unshaken closure audits such as `examples/alien_os/hal/build_hal.aln`, whose Wasm `[SIZE]` lines therefore report unshaken closure sizes rather than shipped tree-shaken sizes). Dropped user definitions are still validated (name/arity, static types, `--strict-types`), so shaking never hides compile errors.
+- **`--shake` / `--no-shake`:** Whole-program dead-code elimination (tree-shaken ELF64, AArch64, ACR,
+  `--out-obj`/`--lib`, and Wasm32 user/data/post-pass shaking) is on by default. In programs with entry-unit
+  code or `export-c` roots, unreachable imported module exports (`mod/fn`) and their transitive helpers are
+  stripped before AIR lowering; standalone `(module ...)` units with no entry-unit forms retain all module
+  exports automatically. `--no-shake` disables shaking on both native and Wasm32 (retaining unreachable
+  imported `mod/fn` exports for direct `--call mod/fn` invocation and unshaken closure audits such as
+  `examples/alien_os/hal/build_hal.aln`, whose Wasm `[SIZE]` lines therefore report unshaken closure sizes
+  rather than shipped tree-shaken sizes). Dropped user definitions are still validated (name/arity, static
+  types, `--strict-types`), so shaking never hides compile errors.
 - **`--caps <list>`:** Restrict static capabilities: `none`, `all`, or a comma list of `io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`, `jit`, `try`, `ffi`, `trace` (unknown names are an error). Raw `c-ptr` foreign memory and lock-free atomic builtins (`ffi-read-*`, `ffi-write-*`, `ffi-atomic-{load-acq,store-rel,cas,xadd}-{u32,i64}`, `ffi-atomic-fence!`; see [multi-target.md](multi-target.md#foreign-memory-builtins-ffi-)) require `!ffi` / `--caps ffi` and are rejected under `--caps none`.
 - **`--otel` / `--no-otel`:** Toggle OpenTelemetry tracing instrumentation (default `--no-otel`; accepted by `alien` and `alien-link`).
   - Under `--no-otel`, all 30 Layer A tracing forms are statically validated (arity, `OtelSyncOpTok` non-escape whitelist, transitive metadata purity, `--caps`, and pre-erasure static types) and then erased to zero runtime cost (preserving left-to-right operand evaluation on provider/lifecycle forms and keeping the 9 pure `otel-kv-*` constructors intact).
@@ -580,7 +1757,13 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--opt`:** Run proof-carrying E-Graph AST optimizer (`alien-opt`) before compile or verify.
 - **`--opt-laws <path>`:** Custom agent rewrite laws file for `--opt` (disallowed with `--verify` / `--verify-native`).
 - **`--opt-stats`:** Pass `--stats` to `alien-opt` and print OPT summary before compile.
-- **`--opt-notes`:** Capture structured, deterministic per-function optimization-bailout diagnostics inline inside the single real compiler invocation across all eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`). Combine with `--json` for versioned single-line JSON (`schema_version: 1`) or `--opt-notes-out <path>` for a standalone deterministic report. Target hot functions with repeatable `--opt-notes-fn <spec>` (unquoted CSV or One-Reader bar-quoted `|...|`), narrow passes with `--opt-notes-pass <pass[,pass...]>`, or mark hot functions directly in source with `;; @opt-hot` immediately above `def`/`def-`/`defun`/`defun-local`.
+- **`--opt-notes`:** Capture structured, deterministic per-function optimization-bailout diagnostics inline
+  inside the single real compiler invocation across all eight `-O2` passes (`sroa`, `ipa`, `licm`,
+  `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`). Combine with `--json` for versioned single-line JSON
+  (`schema_version: 1`) or `--opt-notes-out <path>` for a standalone deterministic report. Target hot
+  functions with repeatable `--opt-notes-fn <spec>` (unquoted CSV or One-Reader bar-quoted `|...|`), narrow
+  passes with `--opt-notes-pass <pass[,pass...]>`, or mark hot functions directly in source with
+  `;; @opt-hot` immediately above `def`/`def-`/`defun`/`defun-local`.
 - **`--fail-on-opt-fallback`:** Fail closed with exit code `2` (publishing zero staged build outputs while atomically writing `--opt-notes-out` if set) whenever any targeted hot function hits a witnessed `"fallback"` bailout under effective `-O2`. See [Structured Optimization-Bailout Diagnostics Design](designs/compiler/alien-opt-notes-design.md) (design inspiration credit: `anthropics/rattle`, Anthropic PBC, Apache-2.0; 100% clean-room pure Alien implementation).
   ```bash
   # Human-readable text triage for one hot function
@@ -600,8 +1783,23 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--json`:** Emit machine-readable single-line JSON output and diagnostics.
 - **`--dry-run`:** Preview `--setup-git-diff` changes without writing Git config or `.gitattributes`.
 - **`--profile` / `--profile-json`:** Compile an instrumented ELF64 binary and pass `--profile` / `--profile-json` on run.
-- **`--pgo-profile <path>` (`--pgo-profile=<path>`):** Load a canonical `ALNPGO1` text profile or live `--profile-json` output (up to 4 MiB, fail closed on malformed, symlink, FIFO, or non-regular files and on non-PGO compilers) into an immutable out-of-band sidecar for `-O2` builds across x86-64, AArch64, and Wasm32 (`--bin`/`--out-elf`, `--run`, `--out-obj`, `--lib`, `--link-*`, `--emit-air-l`, `--acr`, `--verify-ir`). Drives AIR-H/M4b inlining priority, register-allocator spill weights, pre-Stage-3 Pettis-Hansen function ordering (before native codegen, plus Wasm32 user-only 3-tier shake ordering), and separate structural block-layout heuristics (native disjoint loop-triple ordering and Wasm32 SCFG Kahn tie-breaking) while guaranteeing `0 B` delta when unused or inactive; rejected without `-O2` and with `--profile*`, `--trace`, `--freestanding`, `--xao-cache`/`--auto-xao`, `--fast`/daemon, `--check-only`, `--sandbox`/`--safe-jit`, `--acr-coop`, `--acr --out-obj`, `--emit-air`, and `--emit-lib-rt` (see [`alien-pgo-design.md`](designs/compiler/alien-pgo-design.md)).
-- **`--pgo-emit-marks <out>`:** Dedicated non-compile mode that captures structural FNV-1a-32 block marks (`b` records with unmeasured `-` weight slots, optionally preserving flat `f`/`c` records from `--pgo-profile`) and publishes atomically to `<out>` (mode `0600`, refusing symlinks, devices, and aliases to entry, imported, or profile inputs). Requires `--pgo-anchor <x64-m4b|a64|wasm32>` and `--file <src.aln>`; accepts optional (repeatable) `--lib-dir`, `--pgo-profile`, `--compiler`, `--no-macro-cache`, and `--json`.
+- **`--pgo-profile <path>` (`--pgo-profile=<path>`):** Load a canonical `ALNPGO1` text profile or live
+  `--profile-json` output (up to 4 MiB, fail closed on malformed, symlink, FIFO, or non-regular files and on
+  non-PGO compilers) into an immutable out-of-band sidecar for `-O2` builds across x86-64, AArch64, and
+  Wasm32 (`--bin`/`--out-elf`, `--run`, `--out-obj`, `--lib`, `--link-*`, `--emit-air-l`, `--acr`,
+  `--verify-ir`). Drives AIR-H/M4b inlining priority, register-allocator spill weights, pre-Stage-3
+  Pettis-Hansen function ordering (before native codegen, plus Wasm32 user-only 3-tier shake ordering), and
+  separate structural block-layout heuristics (native disjoint loop-triple ordering and Wasm32 SCFG Kahn
+  tie-breaking) while guaranteeing `0 B` delta when unused or inactive; rejected without `-O2` and with
+  `--profile*`, `--trace`, `--freestanding`, `--xao-cache`/`--auto-xao`, `--fast`/daemon, `--check-only`,
+  `--sandbox`/`--safe-jit`, `--acr-coop`, `--acr --out-obj`, `--emit-air`, and `--emit-lib-rt` (see
+  [`alien-pgo-design.md`](designs/compiler/alien-pgo-design.md)).
+- **`--pgo-emit-marks <out>`:** Dedicated non-compile mode that captures structural FNV-1a-32 block marks
+  (`b` records with unmeasured `-` weight slots, optionally preserving flat `f`/`c` records from
+  `--pgo-profile`) and publishes atomically to `<out>` (mode `0600`, refusing symlinks, devices, and aliases
+  to entry, imported, or profile inputs). Requires `--pgo-anchor <x64-m4b|a64|wasm32>` and
+  `--file <src.aln>`; accepts optional (repeatable) `--lib-dir`, `--pgo-profile`, `--compiler`,
+  `--no-macro-cache`, and `--json`.
 - **`--pgo-anchor <x64-m4b|a64|wasm32>`:** Select the production route anchor for `--pgo-emit-marks` (valid only with `--pgo-emit-marks`).
 - **`--trace <fn>`:** Trace calls to function `<fn>` (or `"*"` for all functions) during compiled execution.
 - **`--max-bytes <N>`:** Sandbox heap limit in bytes (defaults: `--eval-fast` `1048576`, `--sandbox`/`--safe-jit` `4194304`).
@@ -611,21 +1809,45 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - **Search order:** the entry file's directory first, then each `--lib-dir` root from left to right. The first match wins.
   - **Repeated roots:** the same root (ignoring trailing slashes) counts once, at its first position. Roots are compared as written, so `a` and `./a` count as two.
   - **Missing module:** the error names the entry directory and every searched root in order.
-  - **Fail closed:** every root must be an existing directory with no control characters or symlinked path components. When a module is not in the entry directory, every root is checked, and a symlinked or non-regular module path under any of them is a `Security error:`, even if an earlier root also provides the module. With two or more distinct roots, a file or other non-directory where a package directory belongs under any of them is a `Security error:` too. With one root, and in the entry directory, it counts as not found.
+  - **Fail closed:** every root must be an existing directory with no control characters or symlinked path
+    components. When a module is not in the entry directory, every root is checked, and a symlinked or
+    non-regular module path under any of them is a `Security error:`, even if an earlier root also provides
+    the module. With two or more distinct roots, a file or other non-directory where a package directory
+    belongs under any of them is a `Security error:` too. With one root, and in the entry directory, it
+    counts as not found.
   - **Caches and reports:** caches key on the resolved module sources, so changing the order cannot reuse a stale artifact. With more than one distinct root, `--stdlib-cache` takes its typed raw-compile bypass. `--opt-notes` treats imports under any root as library code.
 - **`--xao-cache <dir>`:** Incremental `.xao` object cache via `alien-link`.
 - **`--auto-xao`:** Auto incremental `.xao` cache in `<entry_dir>/.alien_xao_cache`. Cannot be combined with `--aln-manifest`.
-- **`--mod-cache [dir]`:** Opt-in all-target content-addressed module frontend and single-output artifact cache (auto-defaults to a private mode-`0700` directory under `$ALIEN_MOD_CACHE`, `$ALIEN_DERIVED_CACHE/modcache`, `$XDG_CACHE_HOME/alien-modcache`, `$HOME/.cache/alien-modcache`, `$HOME/.alien-modcache`, or `$XDG_RUNTIME_DIR/alien-modcache`; never falls back to shared `/tmp`, refuses unsafe/non-`0700`/symlinked explicit directories, and honors `NO_CACHE=1`, `ALIEN_NO_DERIVED_CACHE=1`, and `ALIEN_SCRIPT_NO_CACHE=1`). Caches per-module import metadata, parsed compiler input forms on `--out-obj` builds, and eligible single-output builds (verified on Linux ELF, Apple Silicon Mach-O `.o`, and Wasm32) using verified CLI/compiler SHA-256 digests, a deny-by-default flag allowlist, key-bound SHA-256 checksums, atomic staged output writes, and bounded pruning.
+- **`--mod-cache [dir]`:** Opt-in all-target content-addressed module frontend and single-output artifact
+  cache (auto-defaults to a private mode-`0700` directory under `$ALIEN_MOD_CACHE`,
+  `$ALIEN_DERIVED_CACHE/modcache`, `$XDG_CACHE_HOME/alien-modcache`, `$HOME/.cache/alien-modcache`,
+  `$HOME/.alien-modcache`, or `$XDG_RUNTIME_DIR/alien-modcache`; never falls back to shared `/tmp`, refuses
+  unsafe/non-`0700`/symlinked explicit directories, and honors `NO_CACHE=1`, `ALIEN_NO_DERIVED_CACHE=1`, and
+  `ALIEN_SCRIPT_NO_CACHE=1`). Caches per-module import metadata, parsed compiler input forms on `--out-obj`
+  builds, and eligible single-output builds (verified on Linux ELF, Apple Silicon Mach-O `.o`, and Wasm32)
+  using verified CLI/compiler SHA-256 digests, a deny-by-default flag allowlist, key-bound SHA-256
+  checksums, atomic staged output writes, and bounded pruning.
 - **`--xao-linker <path>` / `--workers <N>`:** Override `alien-link` binary path / parallel compile workers for `--xao-cache`.
 - **`--compiler`, `--native-compiler <path>`:** Native Stage-2 compiler binary (auto-probes `alien-compiler`, `xa_stage2`).
 - **`--`:** End of options; arguments after `--` are rejected by `alien` (use `--args` for function arguments).
 
 ### Freestanding Typed Alien-S & `--lean --alien-s` Flags
 
-Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--target aarch64-apple-none`, `--target wasm32-none`), native hosted Typed Alien-S object compilation (`--alien-s --target aarch64-apple-{darwin,ios,ios-sim} --out-obj`, `--alien-s --target aarch64-linux-android --out-obj`, `--alien-s --target {aarch64,x86-64}-linux --out-obj`), and direct Typed Alien-S Lean 4 extraction (`--lean --alien-s`) validate against strict positive option allowlists (see [`alien-s.md`](alien-s.md) and [`alien-s-freestanding-lean-design.md`](designs/compiler/alien-s-freestanding-lean-design.md)):
+Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--target aarch64-apple-none`,
+`--target wasm32-none`), native hosted Typed Alien-S object compilation
+(`--alien-s --target aarch64-apple-{darwin,ios,ios-sim} --out-obj`,
+`--alien-s --target aarch64-linux-android --out-obj`,
+`--alien-s --target {aarch64,x86-64}-linux --out-obj`), and direct Typed Alien-S Lean 4 extraction
+(`--lean --alien-s`) validate against strict positive option allowlists (see [`alien-s.md`](alien-s.md) and
+[`alien-s-freestanding-lean-design.md`](designs/compiler/alien-s-freestanding-lean-design.md)):
 
 - **Freestanding / native Typed Alien-S compile flags (`--target *-none` or `--alien-s --out-obj`):**
-  - **`--alien-s`:** Explicit Typed Alien-S mode (implied on freestanding `*-none` targets; enables zero-GC/zero-UND native `.o` emission on Apple Mach-O64 targets `aarch64-apple-{darwin,ios,ios-sim}` with `--minos`/`--sdk-version`, ELF64 targets `aarch64-linux-android` with `--android-api` / `aarch64-linux` / `x86-64-linux`, and LLVM Wasm32 relocatable `.o` on `wasm32-none`, where `--lib` and `--freestanding` are also accepted; rejects hosted `wasm32-unknown-unknown` and `wasm32-wasi`; selects the Typed Alien-S extractor under `--lean`).
+  - **`--alien-s`:** Explicit Typed Alien-S mode (implied on freestanding `*-none` targets; enables
+    zero-GC/zero-UND native `.o` emission on Apple Mach-O64 targets `aarch64-apple-{darwin,ios,ios-sim}`
+    with `--minos`/`--sdk-version`, ELF64 targets `aarch64-linux-android` with `--android-api` /
+    `aarch64-linux` / `x86-64-linux`, and LLVM Wasm32 relocatable `.o` on `wasm32-none`, where `--lib` and
+    `--freestanding` are also accepted; rejects hosted `wasm32-unknown-unknown` and `wasm32-wasi`;
+    selects the Typed Alien-S extractor under `--lean`).
   - **`--quoted-def <d1,d2,...>`:** Repeatable or comma-separated list of 0-arg quoted-def functions in `--file` providing Typed Alien-S module forms via the canonical Lisp reader (zero evaluation).
   - **`--out-bin <path>`:** Emit flat position-independent machine code bytes on `*-none` freestanding targets (combinable with `--out-obj` and, on ELF64 `*-none` targets, `--out-elf`; at least one primary output is required). Mach-O targets (`aarch64-apple-none` and hosted `--alien-s --target aarch64-apple-{darwin,ios,ios-sim}`) emit Mach-O64 `.o` via `--out-obj` and reject `--out-elf`; hosted `--alien-s` targets emit `.o` via `--out-obj` only and reject both `--out-bin` and `--out-elf`.
   - **`--emit-symmap <path>`:** Emit a deterministic manifest of leaf offsets, non-padded sizes, trap mapping, 4-tuple relocations, and per-leaf SHA-256 digests (S-expression by default; JSON when `<path>` ends in `.json`).
@@ -659,7 +1881,12 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
 
 ### Execution Flags (`--run` / `--call` / `--jit-aln`)
 
-- **`--run`, `--call <fn>`:** Exported function to invoke on the compiled binary or JIT (entry-unit public `def`s, reachable imported `mod/fn` exports, or any export of a standalone `(module ...)` unit; pass `--no-shake` if a binary needs to `--call` an otherwise-unreachable imported `mod/fn`). A compiled program that exports `(def xa-cli-main () ...)` owns its argv and ignores `--call`, so `--run <fn>` naming another top-level function of such a `--file` is rejected instead of silently running `xa-cli-main` (use `--run xa-cli-main`, or `--jit-aln` to call `fn`).
+- **`--run`, `--call <fn>`:** Exported function to invoke on the compiled binary or JIT (entry-unit public
+  `def`s, reachable imported `mod/fn` exports, or any export of a standalone `(module ...)` unit;
+  pass `--no-shake` if a binary needs to `--call` an otherwise-unreachable imported `mod/fn`).
+  A compiled program that exports `(def xa-cli-main () ...)` owns its argv and ignores `--call`, so
+  `--run <fn>` naming another top-level function of such a `--file` is rejected instead of silently running
+  `xa-cli-main` (use `--run xa-cli-main`, or `--jit-aln` to call `fn`).
 - **`--args <sexp>`:** S-expression argument list for `--run`/`--call` (e.g. `'("hello" 42)'`).
 - **`--file-arg <path>`:** Pass raw file contents as a string argument to `--run`/`--call`.
 - **`--aln-file-arg <path>`:** Pass parsed Alien forms from file as an argument to `--run`/`--call`.
@@ -715,7 +1942,12 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
 
 ### Compiler Environment Variables
 
-- **`ALIEN_PAR_WORKERS=<N>`:** Controls parallel Wasm32 lowering/finishing worker count. `1` forces deterministic sequential lowering, `2..64` sets an explicit worker count with overflow-safe decimal parsing that clamps values above `64` to `64`, and `0`, empty, or non-digit values select automatic chunking. Read from `/proc/self/environ` without forking on Linux, with `/bin/sh` fallback when procfs is absent; on macOS/Darwin where `/proc/cpuinfo` is absent, automatic mode probes `/usr/sbin/sysctl -n hw.ncpu` (capped to `1..16`). Output is bit-identical across all worker counts.
+- **`ALIEN_PAR_WORKERS=<N>`:** Controls parallel Wasm32 lowering/finishing worker count. `1` forces
+  deterministic sequential lowering, `2..64` sets an explicit worker count with overflow-safe decimal
+  parsing that clamps values above `64` to `64`, and `0`, empty, or non-digit values select automatic
+  chunking. Read from `/proc/self/environ` without forking on Linux, with `/bin/sh` fallback when procfs is
+  absent; on macOS/Darwin where `/proc/cpuinfo` is absent, automatic mode probes
+  `/usr/sbin/sysctl -n hw.ncpu` (capped to `1..16`). Output is bit-identical across all worker counts.
 
 ### Common Recipes
 
@@ -892,7 +2124,12 @@ On Linux, `alien --file`, direct `--jit-aln`, and source-tooling modes (`--opt`,
 
 - **Key & fingerprinting:** Includes source bytes, entry kind, runtime mode (`acr` vs `stock`), format version, and compiler fingerprint (resolved path, stat tuple, and SHA-256 cached in `comp_*.sha256`).
 - **Permissions & eviction:** Payloads and sidecars use mode `0600` in a private mode-`0700` directory (symlinks bypassed); corrupt entries rebuild, and writes prune to ~512 entries plus stale staging files older than 24h.
-- **Directory precedence & bypass:** Uses `ALIEN_MACRO_CACHE`, then `ALIEN_DERIVED_CACHE/macros` (Makefile default), then `XDG_CACHE_HOME/alien-macros`, then `$HOME/.cache/alien-macros` (fallback `$HOME/.alien-macros` / `$XDG_RUNTIME_DIR/alien-macros`; relative `ALIEN_MACRO_CACHE` / `ALIEN_DERIVED_CACHE` disables caching). Bypass with `--no-macro-cache`, `NO_CACHE=1`, `ALIEN_NO_MACRO_CACHE=1`, `ALIEN_NO_DERIVED_CACHE=1`, or `ALIEN_SCRIPT_NO_CACHE=1`. `make clean-cache` clears marked entries in the derived cache only.
+- **Directory precedence & bypass:** Uses `ALIEN_MACRO_CACHE`, then `ALIEN_DERIVED_CACHE/macros` (Makefile
+  default), then `XDG_CACHE_HOME/alien-macros`, then `$HOME/.cache/alien-macros` (fallback
+  `$HOME/.alien-macros` / `$XDG_RUNTIME_DIR/alien-macros`; relative `ALIEN_MACRO_CACHE` /
+  `ALIEN_DERIVED_CACHE` disables caching). Bypass with `--no-macro-cache`, `NO_CACHE=1`,
+  `ALIEN_NO_MACRO_CACHE=1`, `ALIEN_NO_DERIVED_CACHE=1`, or `ALIEN_SCRIPT_NO_CACHE=1`. `make clean-cache`
+  clears marked entries in the derived cache only.
 
 ---
 
@@ -949,7 +2186,11 @@ build/alien --file app.aln --xao-cache .xao_cache --workers 4 --bin build/app
 - **`--out-elf <path>` / `--out <path>`:** Output static ELF64 binary path (or Apple Silicon Mach-O executable / deterministic BSD `__.SYMDEF SORTED` `.a` archive under `aarch64-apple-darwin`, `aarch64-apple-ios`, and `aarch64-apple-ios-sim`, or standard Win64 COFF `.lib` archive under `x86_64-pc-windows-msvc`).
 - **`--compiler <path>`:** Path to `alien-compiler`.
 - **`--cache-dir <dir>`:** Incremental `.xao`, Mach-O, or COFF object cache directory.
-- **`--target <x86_64-linux\|aarch64-linux\|aarch64-apple-darwin\|aarch64-apple-ios\|aarch64-apple-ios-sim\|x86_64-pc-windows-msvc>`:** Target architecture of the cached objects and output artifact (default `x86_64-linux`; aliases `x86-64-linux`, `aarch64`, `arm64-linux`, `arm64`, `arm64-darwin`, `macos-arm64`, `arm64-ios`, `arm64-apple-ios`, `arm64-ios-sim`, `arm64-apple-ios-sim`, `x86-64-pc-windows-msvc`, `x86-64-windows`, `x86_64-windows`, `win64`; cache keys and plan/signature indices are isolated per target).
+- **`--target <x86_64-linux\|aarch64-linux\|aarch64-apple-darwin\|aarch64-apple-ios\|aarch64-apple-ios-sim\|x86_64-pc-windows-msvc>`:**
+  Target architecture of the cached objects and output artifact (default `x86_64-linux`; aliases
+  `x86-64-linux`, `aarch64`, `arm64-linux`, `arm64`, `arm64-darwin`, `macos-arm64`, `arm64-ios`,
+  `arm64-apple-ios`, `arm64-ios-sim`, `arm64-apple-ios-sim`, `x86-64-pc-windows-msvc`, `x86-64-windows`,
+  `x86_64-windows`, `win64`; cache keys and plan/signature indices are isolated per target).
   - Under `aarch64-apple-darwin`, `alien-link` caches per-module import metadata and the topologically ordered whole-program ARM64 Mach-O `.o` object (`MH_SUBSECTIONS_VIA_SYMBOLS`; `--acr`/`--acr-coop` are rejected); on macOS it links directly with `clang -arch arm64 -Wl,-dead_strip`, and on Linux it writes a deterministic BSD `__.SYMDEF SORTED` `.a` archive plus `<out>.darwin-link.json`.
   - Under `aarch64-apple-ios` and `aarch64-apple-ios-sim`, `alien-link` caches per-module import metadata and the whole-program `--lib` ARM64 Mach-O `.o` object, emitting an 8-byte aligned BSD `__.SYMDEF SORTED` `.a` archive plus `<out>.ios-link.json` (`--acr`/`--acr-coop` are rejected).
   - Under `x86_64-pc-windows-msvc`, `alien-link` caches per-module import metadata and the whole-program Win64 COFF `.obj` object, emitting a standard COFF `.lib` archive (with `/` linker member TOC) plus `<out>.win64-link.json` (`--acr`/`--acr-coop` are rejected).
@@ -970,7 +2211,12 @@ build/alien --file app.aln --xao-cache .xao_cache --workers 4 --bin build/app
 
 - **Artifact formats**:
   - Uses HMAC-SHA256-authenticated **`XSG8`**, **`XAO7`** (with `BTBL` backtrace tables and non-user code barriers on both targets; units with `&` borrows use **`XAO8`**, adding `UNIQ_BORROW` / `UNIQ_BORROW_CHECKED` tables behind a 100-byte header), **`XPL2`**, and **`XIF1`** containers with `.xpu` prelude slices, `.xme` cache keys, full SHA-256 macro keys, and an explicit target tag.
-  - `--xao-cache` / `--auto-xao` compile imported files as separate units and support `--strict-types`, `--no-typecheck`, `-O2`, `--acr`/`--acr-coop` (x86-64), and whole-program cached `-g` / `--debug-prefix-map` builds across Linux ELF64 (`x86_64-linux`, `aarch64-linux`), Apple Silicon (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`), and Windows x64 COFF (`x86_64-pc-windows-msvc`) (rejecting `--shake`, `--caps`, `--check-contracts`, `--acr-rt-qos`, `--profile*`, `--trace`, and Android/Wasm32 targets).
+  - `--xao-cache` / `--auto-xao` compile imported files as separate units and support `--strict-types`,
+    `--no-typecheck`, `-O2`, `--acr`/`--acr-coop` (x86-64), and whole-program cached `-g` /
+    `--debug-prefix-map` builds across Linux ELF64 (`x86_64-linux`, `aarch64-linux`), Apple Silicon
+    (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`), and Windows x64 COFF
+    (`x86_64-pc-windows-msvc`) (rejecting `--shake`, `--caps`, `--check-contracts`, `--acr-rt-qos`,
+    `--profile*`, `--trace`, and Android/Wasm32 targets).
 - **Isolated unit parsing & exported macros**: Every module unit is parsed in isolation; only exported macros generate across units (`__xam_p<digits>_` helper aliases, separate private/public helper maps, dedicated type map). Authenticated `.xme` expansions preserve vector-literal identity without merging distinct equal literals.
 - **Compiler-derived interfaces (`XIF1`)**:
   - The compiler derives each module's full interface (`struct`/`data`, `!T`, parameterized containers, `(? T)`, `(tuple ...)`, `(future T)`, `-> (values ...)`, `(def (name a b !e) ... !e)`, `(fn (A ...) R eff)`, `(type ...)` aliases, explicit typed signatures) and enforces it across `.xao2` boundaries (`UNIQ_EXPORT`/`UNIQ_CHECKED`, `UNIQ_BORROW`/`UNIQ_BORROW_CHECKED` failing with `cross-unit &borrow contract mismatch`).
@@ -1045,7 +2291,12 @@ Rendered Alien-H/Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin (plus `compact`,
 - **61-bit fixnum wrap ([`al_wrap`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L408))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-16), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
 - **Closed unions, typed actors, typed `&rest`, multi-parameter traits, and structural records**:
   - **Unions & actors:** `(or T1 T2 ...)` renders as PEP 604 `T1 | T2` (Python), JSDoc alternatives, TS union, Rust `AlienVal<(T1, T2)>`, Erlang `-type`, or `any`/`AlVal` + `/* T1 | T2 */` comment (Go/C++20). `(pid M)` renders as `Pid[M]`/`Pid<M>`/`AlPid[M]`/`AlPid<M>` (erased to `pid()` in Erlang).
-  - **Variadics, traits & records:** Typed `&rest (xs (list T))` uses native variadics (`*xs: T`, `...xs`, `xs ...T`) or a packed tail collection (`Vec<T>`, `const std::vector<T>&`, Erlang list). Multi-parameter traits, `:where`, associated types `(:type Elem)` / `(Elem c)`, and return-only witness calls render across all 11 targets with erasure-collision detection; `(record ...)` / `(!record ...)` renders as TS `AlRecord<{...}>` / `ReadonlyMap<unknown, unknown>`, Python `Annotated[dict[_AlSym, Any], ...]`, Rust `HashMap<Val, Val>`, and Go `map[any]any`.
+  - **Variadics, traits & records:** Typed `&rest (xs (list T))` uses native variadics (`*xs: T`, `...xs`,
+    `xs ...T`) or a packed tail collection (`Vec<T>`, `const std::vector<T>&`, Erlang list). Multi-parameter
+    traits, `:where`, associated types `(:type Elem)` / `(Elem c)`, and return-only witness calls render
+    across all 11 targets with erasure-collision detection; `(record ...)` / `(!record ...)` renders as TS
+    `AlRecord<{...}>` / `ReadonlyMap<unknown, unknown>`, Python `Annotated[dict[_AlSym, Any], ...]`, Rust
+    `HashMap<Val, Val>`, and Go `map[any]any`.
 - **Idiomatic read-only borrow views (`&T`)**:
   - `alien-h` and `compact` preserve `&` spellings verbatim; the other 9 human targets render `&T` using native read-only views ([`tools/render/xa_render_t21.aln`](../tools/render/xa_render_t21.aln)): Rust `&[T]`/`&HashMap<K, V>`/`&Strbuf`/`&T` (with `&arg` calls, bare re-lending, and negative-index-safe `al_vec_ref`), C++20 `const T&`, TS `readonly T[]`/`ReadonlyMap<K, V>`/`Readonly<...>`, and Python `Sequence[T]`/`Mapping[K, V]` (`collections.abc`).
   - Go and Erlang keep native collection types plus a `&borrow:` comment; Swift and Kotlin keep native read-only types.
@@ -1054,7 +2305,13 @@ Rendered Alien-H/Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin (plus `compact`,
 
 ### Incremental `docs/rendered/` Multi-Language Views (`make render-src`)
 
-[`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (executable pure-Alien script, invoked automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps [`docs/rendered/`](rendered/README.md)`{alien-h,py,js,ts,rust,go,erlang,cpp,swift,kotlin}/examples/` (all 10 syntaxes starting with `alien-h` by default, overridable via `$RENDER_LANGS` or `--langs`) synchronized with the curated showcase (`examples/*.aln` and `examples/tutorial/*.aln`, keeping Git clones lean instead of checking in ~747 MB of generated copies; pass `--all` to render `src/`, `tools/`, and `lib/` locally on demand):
+[`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (executable pure-Alien script, invoked
+automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps
+[`docs/rendered/`](rendered/README.md)`{alien-h,py,js,ts,rust,go,erlang,cpp,swift,kotlin}/examples/` (all 10
+syntaxes starting with `alien-h` by default, overridable via `$RENDER_LANGS` or `--langs`) synchronized with
+the curated showcase (`examples/*.aln` and `examples/tutorial/*.aln`, keeping Git clones lean instead of
+checking in ~747 MB of generated copies; pass `--all` to render `src/`, `tools/`, and `lib/` locally on
+demand):
 
 ```bash
 make render-src                                            # incremental rerender (RENDER_JOBS=4, all 10 syntaxes)
@@ -1152,32 +2409,92 @@ All 17 native tools are written in pure-by-default Alien, compile to zero-libc s
   - **Purpose & Key Flags:** Unified compiler/JIT/sandbox/verify/render/fmt/daemon CLI (see [Section 3](#3-the-alien-cli-buildalien)).
 - **`alien-link`:**
   - **Source:** [`tools/xa_xao_linker.aln`](../tools/xa_xao_linker.aln)
-  - **Purpose & Key Flags:** Parallel HMAC-authenticated `.xao` (`XAO7`/`XSG8`/`XPL2`/`XIF1`) linker: `--manifest <file>`, `--out-elf <path>`, `--compiler <path>`, `--cache-dir <dir>`, `--target x86_64-linux\|aarch64-linux`, `--workers 0..64`, `--bss-size <N>`, `--strict-types`, `--no-typecheck`, `-O2`/`--O2`, `--a64-dotprod`/`--no-a64-dotprod`, `--acr`, `--acr-coop`, `--verify-ir`, `-g`/`--debug-info`, `--debug-prefix-map OLD=NEW`, `--fp-contract=fast\|off` (hidden; `fast` isolates the compiler cache key), `--json`, `--self-test`.
+  - **Purpose & Key Flags:** Parallel HMAC-authenticated `.xao` (`XAO7`/`XSG8`/`XPL2`/`XIF1`) linker:
+    `--manifest <file>`, `--out-elf <path>`, `--compiler <path>`, `--cache-dir <dir>`,
+    `--target x86_64-linux\|aarch64-linux`, `--workers 0..64`, `--bss-size <N>`, `--strict-types`,
+    `--no-typecheck`, `-O2`/`--O2`, `--a64-dotprod`/`--no-a64-dotprod`, `--acr`, `--acr-coop`,
+    `--verify-ir`, `-g`/`--debug-info`, `--debug-prefix-map OLD=NEW`, `--fp-contract=fast\|off` (hidden;
+    `fast` isolates the compiler cache key), `--json`, `--self-test`.
 - **`alien-opt`:**
   - **Source:** [`tools/xa_opt.aln`](../tools/xa_opt.aln)
   - **Purpose & Key Flags:** Proof-carrying parallel E-Graph AST optimizer: `--file <in.aln>`, `--out <out.aln>`, `--lib-dir <dir>` (repeatable), `--emit-lean-proof <out.lean>`, `--laws <laws.aln>`, `--iters <N>` (default `4`), `--node-cap <N>` (default `250`), `--stats`, `--list-builtin-laws`, `--list-builtin-law-definitions`, `--self-test`.
 - **`alien-lean`:**
   - **Source:** [`tools/xa_lean.aln`](../tools/xa_lean.aln)
-  - **Pure Alien Extraction Flags:** Mechanized pure Alien -> Lean 4 extractor: `--file <in.aln>`, `--out <out.lean>`, `--module <Name>` (default `AlienExtracted`), `--roots <a,b,...>` (extract only the named definitions and their callees, module-qualified names optional; an unknown or ambiguous name fails, and only the kept code must be modelled), `--typed` (opt-in additive `namespace AlienNative` native Lean 4 extraction + automatic total `*_aval_bridge` theorems and structural/WF loop lowering alongside unchanged top-level `M` `AVal` defs; requires `--import-prelude`, emits `import AlienTypedPrelude`, and is rejected with `--alien-s`, `--emit-prelude`, `--aval-partial-vecs`, `--check`, or `--verify-lean`), `--aval-partial-vecs` (law-free AVal extraction only: waives static bounds checks solely for the 9 `i64`/`i32`/`u8` make/ref/set ops in defun bodies under partial-correctness semantics where AVal models deviate from native only on inputs that trap at runtime; rejected with `--alien-s`, `--self-test`, `--emit-prelude`, and ignored whenever `law`/`bidi-law`/`verify-theorem` forms are present, while `requires`/`ensures`/`decreases`, typed/contract emitters, and `vecx` audits remain strictly enforced), `--emit-prelude`, `--import-prelude`, `--lean <path>`, `--jobs <1..16>` (default `12`, capped at 8 or 12 by CPU affinity), `--stats`, `--self-test`.
-  - **Typed Alien-S Extraction Flags (`--alien-s`):** Direct mechanized Typed Alien-S -> Init-only Lean 4 extractor (`AlienSModel`): `--alien-s`, `--file <in.aln>` + repeatable `--quoted-def <d1,d2,...>`, repeatable `--source <path[:defs]>`, `--standalone-leaves`, `--roots <a,b,...>`, `--out <out.lean>`, `--module <Name>` (default `AlienSExtracted`), `--emit-prelude`, `--import-prelude`, `--prelude-module <Mod>`, `--mmio-model <trace|ram>`, `--isa-oracle <x86-64|aarch64>`, `--model-unchecked-as-checked`, `--check`, `--verify-lean`, `--lean <path>` (invoked via `--lean-exe <path>` on `build/alien --lean --alien-s`), `--stats`.
+  - **Pure Alien Extraction Flags:** Mechanized pure Alien -> Lean 4 extractor: `--file <in.aln>`,
+    `--out <out.lean>`, `--module <Name>` (default `AlienExtracted`), `--roots <a,b,...>` (extract only the
+    named definitions and their callees, module-qualified names optional; an unknown or ambiguous name
+    fails, and only the kept code must be modelled), `--typed` (opt-in additive `namespace AlienNative`
+    native Lean 4 extraction + automatic total `*_aval_bridge` theorems and structural/WF loop lowering
+    alongside unchanged top-level `M` `AVal` defs; requires `--import-prelude`, emits
+    `import AlienTypedPrelude`, and is rejected with `--alien-s`, `--emit-prelude`, `--aval-partial-vecs`,
+    `--check`, or `--verify-lean`), `--aval-partial-vecs` (law-free AVal extraction only: waives static
+    bounds checks solely for the 9 `i64`/`i32`/`u8` make/ref/set ops in defun bodies under
+    partial-correctness semantics where AVal models deviate from native only on inputs that trap at runtime;
+    rejected with `--alien-s`, `--self-test`, `--emit-prelude`, and ignored whenever
+    `law`/`bidi-law`/`verify-theorem` forms are present, while `requires`/`ensures`/`decreases`,
+    typed/contract emitters, and `vecx` audits remain strictly enforced), `--emit-prelude`,
+    `--import-prelude`, `--lean <path>`, `--jobs <1..16>` (default `12`, capped at 8 or 12 by CPU affinity),
+    `--stats`, `--self-test`.
+  - **Typed Alien-S Extraction Flags (`--alien-s`):** Direct mechanized Typed Alien-S -> Init-only Lean 4
+    extractor (`AlienSModel`): `--alien-s`, `--file <in.aln>` + repeatable `--quoted-def <d1,d2,...>`,
+    repeatable `--source <path[:defs]>`, `--standalone-leaves`, `--roots <a,b,...>`, `--out <out.lean>`,
+    `--module <Name>` (default `AlienSExtracted`), `--emit-prelude`, `--import-prelude`,
+    `--prelude-module <Mod>`, `--mmio-model <trace|ram>`, `--isa-oracle <x86-64|aarch64>`,
+    `--model-unchecked-as-checked`, `--check`, `--verify-lean`, `--lean <path>` (invoked via
+    `--lean-exe <path>` on `build/alien --lean --alien-s`), `--stats`.
 - **`alien-verify`:**
   - **Source:** [`tools/xa_verify.aln`](../tools/xa_verify.aln)
   - **Purpose & Key Flags:** Zero-dependency native certifying formal verifier (0 Lean, 0 Python, 0 libc): `--file <path>`, `--equiv-orig <orig.aln>`, `--json`, `--stats`, `--self-test` (27 suites).
 - **`alien-render`:**
   - **Source:** [`tools/xa_render.aln`](../tools/xa_render.aln)
-  - **Purpose & Key Flags:** Code-review & compact Alien renderer (with `;;` docblock preservation): `--file <in.aln>` (or positional), `--lang alien-h\|alien_h\|al\|py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|go\|golang\|erl\|erlang\|cpp\|c++\|cxx\|swift\|kotlin\|kt\|compact\|alien`, `--out <file>`, `--annotate`, `--stats`, `--self-test` (all 10 human syntaxes starting with `alien-h` plus `compact`, 11 targets total, including singleton symbol types, length-variable vectors, refinement types, multi-parameter traits, associated types, and structural records).
+  - **Purpose & Key Flags:** Code-review & compact Alien renderer (with `;;` docblock preservation):
+    `--file <in.aln>` (or positional),
+    `--lang alien-h\|alien_h\|al\|py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|go\|golang\|erl\|erlang\|cpp\|c++\|cxx\|swift\|kotlin\|kt\|compact\|alien`,
+    `--out <file>`, `--annotate`, `--stats`, `--self-test` (all 10 human syntaxes starting with `alien-h`
+    plus `compact`, 11 targets total, including singleton symbol types, length-variable vectors, refinement
+    types, multi-parameter traits, associated types, and structural records).
 - **`alien-fmt`:**
   - **Source:** [`tools/xa_fmt.aln`](../tools/xa_fmt.aln)
   - **Purpose & Key Flags:** Comment-preserving formatter, macro folder & discoverer: `-i`/`--in-place`, `--check`, `--no-letstar`, `--no-thread`, `--no-cond`, `--no-and`, `--fold-macros`, `--fold-discovered`, `--discover-macros`, `--discover-higher-order`, `--discover-prefix <pfx>`, `--discover-min-gain <n>`, `--discover-max <n>`, `--self-test` (299 cases), `--` before filenames that start with a dash.
 - **`alien-eval`:**
   - **Source:** [`tools/eval/`](../tools/eval/) + [CLI driver](../tools/xa_eval_ext.aln)
-  - **Purpose:** Self-hosted reference evaluator/interpreter with full parity for all 6 pure stdlib helpers, nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), parameterized containers, type/effect params, `(? T)`/`(tuple ...)`/`(future T)`/`(values ...)`, `(type ...)` refinement aliases, field invariants, [singleton symbol types](language-guide.md#singleton-symbol-types-ok--exhaustive-case), [length-polymorphic vectors](language-guide.md#polymorphic-length-parameters-f64-vec-n), and whole-program static `match`/`recv-match` validation.
+  - **Purpose:** Self-hosted reference evaluator/interpreter with full parity for all 6 pure stdlib helpers,
+    nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15),
+    parameterized containers, type/effect params, `(? T)`/`(tuple ...)`/`(future T)`/`(values ...)`,
+    `(type ...)` refinement aliases, field invariants,
+    [singleton symbol types](language-guide.md#singleton-symbol-types-ok--exhaustive-case),
+    [length-polymorphic vectors](language-guide.md#polymorphic-length-parameters-f64-vec-n), and
+    whole-program static `match`/`recv-match` validation.
   - **Key Flags:** `--eval-file <path>` (`--call <fn>`, `--args <sexp>`) or `--eval <expr>`; `--raw`, `--check-contracts`, `--gc-size <N>`, `--gc-thresh <N>`, `--gc-stats`, `--profile`, `--dist-node2`, `--self-test`. Modules must be defined in the same input (no `lib/` import resolution).
 - **`alien-ir-verify`:**
   - **Source:** [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln)
-  - **IR & MIR Verification:** `--file <aln>` checks `-O1` and `-O2` (flattening imports via sibling `alien --expand-macros` and repeatable `--lib-dir <dir>`); `--air-file <dump>` checks AIR/MIR dumps; `--strict-unpriv` enforces Tier B capability-free MIR policy (rejecting FFI, JIT, I/O, effectful closures); `--allow-priv-isa` (valid only with `--strict-unpriv`) permits strictly the narrow Typed Alien-S `l.isa` MIR lowering matrix while retaining all capability-free, no-FFI, no-JIT, and no-GC checks; `--allow-fp-simd` (valid only with `--strict-unpriv`) permits baseline SSE2/NEON FP/SIMD and `popcnt` instructions in freestanding / Typed Alien-S MIR dumps (rejecting FP/SIMD MIR fail-closed on freestanding / Alien-S dumps when omitted, and still rejecting `.rodata` pools, non-baseline AVX/crypto ops, `gs:`, `x18`, and `x28`). AArch64 MIR dumps use the versioned `xa-air-a64-mir-dump-v2` root with per-function `csp-v1` cold-safepoint evidence; `--legacy-dump` accepts a historical `-v1` root (no gate passes it), and `--strict-binding` rejects any `csp-v1` AIR binding the post-emission passes left inconsistent (see [Verification and Security](verification-and-security.md)).
+  - **IR & MIR Verification:** `--file <aln>` checks `-O1` and `-O2` (flattening imports via sibling
+    `alien --expand-macros` and repeatable `--lib-dir <dir>`); `--air-file <dump>` checks AIR/MIR dumps;
+    `--strict-unpriv` enforces Tier B capability-free MIR policy (rejecting FFI, JIT, I/O, effectful
+    closures); `--allow-priv-isa` (valid only with `--strict-unpriv`) permits strictly the narrow Typed
+    Alien-S `l.isa` MIR lowering matrix while retaining all capability-free, no-FFI, no-JIT, and no-GC
+    checks; `--allow-fp-simd` (valid only with `--strict-unpriv`) permits baseline SSE2/NEON FP/SIMD and
+    `popcnt` instructions in freestanding / Typed Alien-S MIR dumps (rejecting FP/SIMD MIR fail-closed on
+    freestanding / Alien-S dumps when omitted, and still rejecting `.rodata` pools, non-baseline AVX/crypto
+    ops, `gs:`, `x18`, and `x28`). AArch64 MIR dumps use the versioned `xa-air-a64-mir-dump-v2` root with
+    per-function `csp-v1` cold-safepoint evidence; `--legacy-dump` accepts a historical `-v1` root (no gate
+    passes it), and `--strict-binding` rejects any `csp-v1` AIR binding the post-emission passes left
+    inconsistent (see [Verification and Security](verification-and-security.md)).
   - **Constant-Time Taint (`--ct-check` / `--ct-check-all`):** Audits AIR-L and post-RA x86-64/AArch64 MIR (`--arch aarch64`, `--ct-declassify <fn>`, `--ct-level a\|b\|both`, per-field struct specs `<fn>:<i[s\|v\|n\|x\|[fields]\|r[fields]],...>`, or `;; ct-check:` docblocks) with remediation hints and `CT-CHECK SUMMARY` (see [Constant-Time Taint Verification](cryptography.md#constant-time-taint-verification---ct-check)).
-  - **Machine-Code Leaf Audit, H2 Validators & Misc:** `--ct-leaf <elf>` / `--ct-leaf-hex <hex>` with `--leaf <sym>` audits hand-emitted crypto leaves (see [Machine-Code Leaf Audit](cryptography.md#machine-code-leaf-audit---ct-leaf)). `--check-alloc <pair>` validates standalone `(tv-alloc-pair-v1 ...)` Rideau-Leroy register allocation pairs, `--check-reshape <pair>` validates same-IR `(tv-reshape-pair-v1 ...)` CFG reshaping pairs, and `--validator-tests` runs the native 36-AM + 24-RM mutant and Big-O scaling suite (also run by `--self-test`). Also supports `--arch x86-64\|aarch64`, `--target x86_64-linux\|x86-64-linux\|x86-64-linux-android\|aarch64-linux\|aarch64-linux-android\|aarch64-apple-darwin\|arm64-apple-darwin\|aarch64-apple-ios\|arm64-apple-ios\|aarch64-apple-ios-sim\|arm64-apple-ios-sim\|x86-64-none\|aarch64-none\|aarch64-apple-none` (hosted Apple AArch64 targets forward `--target` and optional `--minos <ver>` to the compiler and bind dump `(a64-target <triple> <minos>)` metadata; static ARMv8.1 CRC32 verification requires `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, or `aarch64-apple-ios --minos >= 17.0`; freestanding `*-none` targets bind the dump root to the selected ISA and require `--strict-unpriv`), `--minos <ver>`, `--sdk-version <ver>`, `--check-encoder`, `--jobs <1..16>` (default `8`), `--compiler <path>`, `--verbose`/`-v`, `--self-test` (`--selftest`).
+  - **Machine-Code Leaf Audit, H2 Validators & Misc:** `--ct-leaf <elf>` / `--ct-leaf-hex <hex>` with
+    `--leaf <sym>` audits hand-emitted crypto leaves (see
+    [Machine-Code Leaf Audit](cryptography.md#machine-code-leaf-audit---ct-leaf)). `--check-alloc <pair>`
+    validates standalone `(tv-alloc-pair-v1 ...)` Rideau-Leroy register allocation pairs,
+    `--check-reshape <pair>` validates same-IR `(tv-reshape-pair-v1 ...)` CFG reshaping pairs, and
+    `--validator-tests` runs the native 36-AM + 24-RM mutant and Big-O scaling suite (also run by
+    `--self-test`). Also supports `--arch x86-64\|aarch64`,
+    `--target x86_64-linux\|x86-64-linux\|x86-64-linux-android\|aarch64-linux\|aarch64-linux-android\|aarch64-apple-darwin\|arm64-apple-darwin\|aarch64-apple-ios\|arm64-apple-ios\|aarch64-apple-ios-sim\|arm64-apple-ios-sim\|x86-64-none\|aarch64-none\|aarch64-apple-none`
+    (hosted Apple AArch64 targets forward `--target` and optional `--minos <ver>` to the compiler and bind
+    dump `(a64-target <triple> <minos>)` metadata; static ARMv8.1 CRC32 verification requires
+    `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, or `aarch64-apple-ios --minos >= 17.0`; freestanding
+    `*-none` targets bind the dump root to the selected ISA and require `--strict-unpriv`), `--minos <ver>`,
+    `--sdk-version <ver>`, `--check-encoder`, `--jobs <1..16>` (default `8`), `--compiler <path>`,
+    `--verbose`/`-v`, `--self-test` (`--selftest`).
 - **`alien-air-eval`:**
   - **Source:** [`tools/xa_air_eval.aln`](../tools/xa_air_eval.aln)
   - **Purpose & Key Flags:** Portable AIR-H / AIR-L reference interpreter & fact checker: `--file <path>`, `--eval '<air-mod>'`, `--call <fn>` (default `xa_main`/`main`), `--args '(<arg> ...)'`, `--check-facts`, `--fuel <N>` (default `10000000`), `--expect-trap <KIND>`, `--self-test` (122 checks).
@@ -1190,19 +2507,51 @@ All 17 native tools are written in pure-by-default Alien, compile to zero-libc s
   - **Purpose & Key Flags:** 24-phase self-test harness: `--dir <D>`, `--compiler <P>`, `--eval <P>`, `--linker <P>`, `--cli <P>`, `--regress-dir <D>`, `--only <0..23>`, `--phases <LIST>`, `--jobs <1..16>`, `--work-dir <ABS>`.
 - **`alien-run`:**
   - **Source:** [`tools/xa_run.aln`](../tools/xa_run.aln)
-  - **Purpose & Key Flags:** Native executable script runner (`#!/usr/bin/env alien-run`, zero-fork `~11 ms` warm SHA-256 cache, `ALIEN_SCRIPT_PATH` injection, `ALIEN_SCRIPT_NO_CACHE=1` bypass, verbatim arg forwarding): `--lib-dir <dir>` (repeatable, same order and checks as `alien`), `--compiler <path>`, `--cli <path>`, `--cache-dir <dir>`, `--caps <list>`, `--check-contracts`, `--fast`, `--shake`, `--no-typecheck`, `--strict-types`, `--build-only`, `--no-cache`, `-O2`/`--O2`/`--o2`, `--gc-size <N>`/`--gc-thresh <N>`, `--self-test`, `-h`/`--help`.
+  - **Purpose & Key Flags:** Native executable script runner (`#!/usr/bin/env alien-run`, zero-fork `~11 ms`
+    warm SHA-256 cache, `ALIEN_SCRIPT_PATH` injection, `ALIEN_SCRIPT_NO_CACHE=1` bypass, verbatim arg
+    forwarding): `--lib-dir <dir>` (repeatable, same order and checks as `alien`), `--compiler <path>`,
+    `--cli <path>`, `--cache-dir <dir>`, `--caps <list>`, `--check-contracts`, `--fast`, `--shake`,
+    `--no-typecheck`, `--strict-types`, `--build-only`, `--no-cache`, `-O2`/`--O2`/`--o2`,
+    `--gc-size <N>`/`--gc-thresh <N>`, `--self-test`, `-h`/`--help`.
 - **`alien-runner`:**
   - **Source:** [`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln)
   - **Purpose & Key Flags:** Native parallel test, web, examples, fuzz, and verify orchestrator: `[-j N\|--jobs N] [--gc-size <N>] [--gc-thresh <N>] [--fast\|--full] [deps\|test\|web\|examples\|verify\|all\|fuzz\|summary-selftest]` (`--fast`/`--full` apply to `web`). Also runnable as [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `alien-run`.
 - **`alien-mvc`:**
   - **Source:** [`tools/mvc/alien_mvc.aln`](../tools/mvc/alien_mvc.aln)
-  - **Purpose & Key Flags:** Native AlienMVC project, scaffold, route, and migration CLI: `new <app> [--template mvc\|web-api] [--prod] [--dir <parent>]`, `gen scaffold\|model\|touch-schema <Model> field:type ... [--table-id <N>]`, `gen migration <name> [--version <N>]`, `gen openapi --file <meta.aln>`, `gen client --lang ts\|aln --file <meta.aln>` (both accept `--routes-from <app.aln>`, `--fn <name>`, and `--check <path>`), `routes --file <app.aln>`, `db:status --file <app.aln>`, `db:migrate --file <app.aln>`, `dev --file <app.aln> [--port 8080]`.
+  - **Purpose & Key Flags:** Native AlienMVC project, scaffold, route, and migration CLI:
+    `new <app> [--template mvc\|web-api] [--prod] [--dir <parent>]`,
+    `gen scaffold\|model\|touch-schema <Model> field:type ... [--table-id <N>]`,
+    `gen migration <name> [--version <N>]`, `gen openapi --file <meta.aln>`,
+    `gen client --lang ts\|aln --file <meta.aln>` (both accept `--routes-from <app.aln>`, `--fn <name>`, and
+    `--check <path>`), `routes --file <app.aln>`, `db:status --file <app.aln>`,
+    `db:migrate --file <app.aln>`, `dev --file <app.aln> [--port 8080]`.
 - **`alien-tv` (and `alien --verify-compile`):**
   - **Source:** [`tools/tv/alien_tv_driver.aln`](../tools/tv/alien_tv_driver.aln) (with [`tools/tv/tv_snap_conv.aln`](../tools/tv/tv_snap_conv.aln), [`tools/tv/tv_native_bind.aln`](../tools/tv/tv_native_bind.aln), [`tools/tv/tv_wasm_validate.aln`](../tools/tv/tv_wasm_validate.aln))
   - **Purpose & Key Flags:** Per-compile Lean 4.36.0 Translation Validation driver dispatched automatically by `build/alien --verify-compile`.
-    - **Flags:** `--verify-compile`, `--file <src.aln>`, `--out-elf <path>` / `--bin <path>` (native executables) or `--out-obj <path.wasm|path.o>` (Wasm32 modules or native ELF64 `ET_REL` C-ABI object libraries with `--lib`), `--target x86_64-linux|aarch64-linux|wasm32|wasm32-unknown-unknown`, `-O1|-O2`, `--lib-dir <dir>` (repeatable), `--caps none`, `--strict-types`, `--lib` (Wasm32 `export-c` and native ELF64 `--lib --out-obj` C-ABI libraries on `x86_64-linux` / `aarch64-linux`), `--lib-prefix <ident>`, `--wasm-compact`, `--wasm-no-eh`, `--wasm-strip`, `--wasm-max-pages <N>`, `--wasm-stack-size <KiB>`, `--a64-lse`, `--a64-dotprod`, `--verify-compile-fn <name>` (repeatable root filter), `--verify-compile-stage 1|2|3|all` (diagnostic stages `!= all` never publish output; stage `2` is native-only, stage `3` is Wasm32-only), `--tv-emit-cert <dir>` (mode `0700` certificate bundle), `--tv-lean <path>`, `--tv-lean-sha256 <hex>`, `--tv-timeout <sec>` (default `60` s per step; raise e.g. `--tv-timeout 180` for large 300+ function modules), `--tv-no-cache`. Standalone diagnostic modes: `--check-tcb-closure`, `--print-tcb-closure`, `--check-wasm-bin <p.wasm>`, `--check-x64-bind <elf> <rt> <img> <data> <gas> <meta> <lmod> <hmod>`, `--check-obj-cert <obj.o> <cert-dir> [--integrity-only]`, `--check-witness <wit.sexp>`.
+    - **Flags:** `--verify-compile`, `--file <src.aln>`, `--out-elf <path>` / `--bin <path>` (native
+      executables) or `--out-obj <path.wasm|path.o>` (Wasm32 modules or native ELF64 `ET_REL` C-ABI object
+      libraries with `--lib`), `--target x86_64-linux|aarch64-linux|wasm32|wasm32-unknown-unknown`,
+      `-O1|-O2`, `--lib-dir <dir>` (repeatable), `--caps none`, `--strict-types`, `--lib` (Wasm32 `export-c`
+      and native ELF64 `--lib --out-obj` C-ABI libraries on `x86_64-linux` / `aarch64-linux`),
+      `--lib-prefix <ident>`, `--wasm-compact`, `--wasm-no-eh`, `--wasm-strip`, `--wasm-max-pages <N>`,
+      `--wasm-stack-size <KiB>`, `--a64-lse`, `--a64-dotprod`, `--verify-compile-fn <name>` (repeatable root
+      filter), `--verify-compile-stage 1|2|3|all` (diagnostic stages `!= all` never publish output;
+      stage `2` is native-only, stage `3` is Wasm32-only), `--tv-emit-cert <dir>` (mode `0700` certificate
+      bundle), `--tv-lean <path>`, `--tv-lean-sha256 <hex>`, `--tv-timeout <sec>` (default `60` s per step;
+      raise e.g. `--tv-timeout 180` for large 300+ function modules), `--tv-no-cache`. Standalone diagnostic
+      modes: `--check-tcb-closure`, `--print-tcb-closure`, `--check-wasm-bin <p.wasm>`,
+      `--check-x64-bind <elf> <rt> <img> <data> <gas> <meta> <lmod> <hmod>`,
+      `--check-obj-cert <obj.o> <cert-dir> [--integrity-only]`, `--check-witness <wit.sexp>`.
     - **Exit Codes:** `0` verified and atomically published (mode `0755` ELF, `0644` Wasm/object, `0700` cert dir); `1` verification or scope rejection (no artifact published); `2` CLI allowlist, duplicate flag, stage/target mismatch, or path/symlink collision error (no artifact published); `3` infrastructure error (missing/wrong-version Lean 4.36.0, missing GNU binutils on x86-64, timeout, or unsafe permissions; no artifact published).
-    - **Prerequisites & Guarantee Boundaries:** Requires Lean 4.36.0 (resolved via `--tv-lean`, `TV_LEAN`, or safe non-`/tmp` `PATH`) and GNU binutils (`as`, `ld`, `objdump`) for x86-64; `make test-tv` also requires `qemu-aarch64` and `node`. Proves unconditional `RefinesModH2Mir` (x86-64 executables with independent GAS/ELF + static-data binding; AArch64 executables), unconditional `MirRefinesAirH_ElfCommitted` (native `--lib --out-obj` ELF64 `ET_REL` `.o` C-ABI libraries on x86-64 and AArch64), and unconditional `WasmRefinesAirH` (Wasm32 decoded bytecode, verified stub bodies, verified export wrappers, and full Section 11 static transcript) for the direct-only v1 subset. See [Translation Validation](translation-validation.md) and [Translation Validation Design](designs/compiler/alien-tv-design.md).
+    - **Prerequisites & Guarantee Boundaries:** Requires Lean 4.36.0 (resolved via `--tv-lean`, `TV_LEAN`,
+      or safe non-`/tmp` `PATH`) and GNU binutils (`as`, `ld`, `objdump`) for x86-64; `make test-tv` also
+      requires `qemu-aarch64` and `node`. Proves unconditional `RefinesModH2Mir` (x86-64 executables with
+      independent GAS/ELF + static-data binding; AArch64 executables), unconditional
+      `MirRefinesAirH_ElfCommitted` (native `--lib --out-obj` ELF64 `ET_REL` `.o` C-ABI libraries on x86-64
+      and AArch64), and unconditional `WasmRefinesAirH` (Wasm32 decoded bytecode, verified stub bodies,
+      verified export wrappers, and full Section 11 static transcript) for the direct-only v1 subset.
+      See [Translation Validation](translation-validation.md) and
+      [Translation Validation Design](designs/compiler/alien-tv-design.md).
 
 ### Packed ELF-to-MIR binding
 
@@ -1224,14 +2573,122 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
 
 `build/alien-ir-verify [--target wasm32-none] --strict-unpriv --verify-wasm-fs <file>` independently audits a Typed Alien-S `wasm32-none` relocatable `.o` or a linked `.wasm` ([`tools/ir_verify/xa_irv_wasm_fs.aln`](../tools/ir_verify/xa_irv_wasm_fs.aln)). `alien --alien-s --target wasm32-none --out-obj <o> --verify-ir` runs it on the staged object before atomic publication, forwarding `--allow-fp-simd` and the `--trap-mode extern`/`sym:NAME` trap import.
 
-- **Decoding:** the Lean-extracted [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) envelope validator checks the header, section ids and order, LEB128 sizes, and custom-section names; one `O(N)` inner decoder then walks Type, Import, Function, Table, Memory, Global, Export, Start, Element, Code, Data, and DataCount, every instruction of every body (MVP, sign-extension, saturating truncation, bulk memory, reference types, tail calls, SIMD128 against the exact Wasm 2.0 sub-opcode allowlist with every lane immediate range-checked, relaxed SIMD), and the `linking` v2 symbol table, `WASM_SEGMENT_INFO`, `reloc.CODE`/`reloc.DATA`, and `target_features` custom sections. Immediates that could desynchronize the decoder fail closed before it advances: `select t` needs exactly one Wasm 2.0 valtype, and `ref.null` accepts only the single-byte `funcref` (`0x70`) or `externref` (`0x6f`) heap types. Modules over 64 MiB are refused before they are read, every section and linking-subsection entry count (types, imports, functions, tables, memories, globals, exports, elements, code bodies, data segments, symbols, segment infos, relocations, and target features) is capped at 1,000,000 before its loop runs, a module may decode at most 2,000,000 instructions in total (so a 16 MiB `nop` bomb is rejected in about 0.2 s), function types are capped at 1000 parameters and 1000 results, and each function at 50,000 locals including its parameters. Every import, export, symbol, segment, and custom-section name is UTF-8 validated and kept in an injective printable spelling (bytes below `0x20` or at or above `0x7f`, and `\` itself, become `\xNN`), so names compare exactly as their raw bytes do and a crafted name can never inject a newline, a forged verdict line, or a terminal escape into diagnostics. Each name is capped at 100,000 bytes before diagnostic escaping (and before `xwf-name`'s own UTF-8 scan; custom-section names also pass through the linear zero-allocation envelope validator first), so a long control-byte name is rejected at once (`is N bytes (cap 100000)`) instead of expanding into a multi-gigabyte escaped copy.
-- **Policy authority:** CLI flags only; module metadata never widens what is accepted. `--wasm-kind obj|linked` (default: `obj` for `*.o`) fixes the expected artifact kind, `--target wasm32-none` (alias `wasm32-unknown-none`) is optional, and `--arch`, `--file`, `--air-file`, `--verify-elf-mir`, `--self-test`, and `--wasm-fs-self-test` conflict with `--verify-wasm-fs`. `--allow-priv-isa` and `--allow-crc32` are rejected with `--target wasm32-none`, `--verify-wasm-fs`, or `--wasm-fs-self-test` before any mode runs.
-- **Imports:** typed infrastructure imports (one `env.__linear_memory` with valid non-shared 32-bit limits, a single mutable `i32` `env.__stack_pointer` in relocatable objects only, since a linked module must define its own global-0 stack pointer and importing it is rejected, and one `env.__indirect_function_table` `funcref` only under `--allow-extern-c`) are separate from foreign function imports, which must match `--allow-extern-c <[mod.]sym:params->results,...>` by module, name, kind, and full signature, compared structurally (e.g. `puts:i32->i32,f:()->()`; scalar `i32|i64|f32|f64` only, no whitespace, balanced optional parentheses per side; `none` grants the capability with an empty allowlist and an empty value is rejected). An undefined linking symbol with an explicit name must name its import exactly, and undefined data symbols are always rejected (`--allow-extern-c` allowlists function imports only, so it never authorizes external data). `--wasm-trap-import <sym>` admits the non-returning `()->()` trap handler, callable only as `call <sym>; unreachable` (after the frame restore inside a committed frame, matching `--trap-mode extern|sym:NAME` output) and never exported, placed in a table, taken by `ref.func`, or relocated as a table index. Under `--max-stack-bytes` every call of an imported trap handler is an opaque call edge (see the stack certificate below).
-- **Body and table rules:** `call_indirect`, `return_call_indirect`, `ref.*`, `table.get`, and `table.size` need `--allow-extern-c`; `table.set`, `table.grow`, `table.fill`, `table.copy`, `table.init`, and `elem.drop` are always rejected, as are exported tables, `start` functions, `WASM_INIT_FUNCS`, shared or 64-bit memories, a second memory or table, atomics, exception handling, and element segments without `--allow-extern-c`. A table section additionally needs a linked module and `--allow-extern-c` (objects import `env.__indirect_function_table`). `memory.init` and `data.drop` are rejected in relocatable objects, since `wasm-ld` cannot relocate their data segment indices, and allowed only in linked modules, where the indices are final and checked against DataCount. `memory.grow` needs `--allow-wasm-grow`, FP/SIMD opcodes and valtypes, `i32.popcnt`, and `i64.popcnt` need `--allow-fp-simd`, relaxed SIMD also needs `--wasm-feature relaxed-simd`, and mutable globals, exported mutable globals, non-stack-pointer `global.set`, and object data segments not named `.rodata.*` need `--allow-static-mut` (which admits only `.data.*`, `.bss.*`, and `.alien.*` segments besides `.rodata.*`). In a linked module the global-0 stack pointer must start at a non-negative 16-byte-aligned `i32.const`, any other mutable `i32` global requires global 0 to be that stack pointer, and the stack-pointer global is never exported, even with `--allow-static-mut`.
-- **Stack-pointer discipline:** each function may read `env.__stack_pointer` once, in its entry straight-line region, as a committed prologue (`SP - F` into a never-rewritten local and `global.set` of that same stack-pointer global, or the over-aligned `old_sp` save with `(old_sp - F) & -A`, where the mask must be exactly `i32.const -32` or `-64`) or a call-free leaf frame, with `F` a positive multiple of 16 so the `A - 16` padding charge is exact. Every other `global.set` must restore exactly that frame (`L + F` or `old_sp`) and leave the function at once; every `return`, every trap-handler call, every reachable `unreachable` (structured reachability: code after `br`, `br_table`, `return`, a tail call, `unreachable`, or a trap-handler call is dead until an `else` or a block end reached by fall-through or a live branch), and the final fall-through must follow a restore; tail calls and branches to the function label inside a committed frame are rejected. No relocation may rewrite a prologue or epilogue `i32.const` immediate. When `wasm-ld` resolves a `--trap-mode sym:NAME` import to a definition, `call f; unreachable` for a defined `()->()` function `f` is accepted directly after the restore of a committed frame (never without it) and inside an uncommitted leaf frame, which is dead once the call is entered; any other defined call, including a tail call, still makes an uncommitted leaf frame live across calls, and `f` stays an audited direct call edge whose frame `--max-stack-bytes` charges.
-- **Call graph and stack certificate:** an `O(V + E)` iterative Tarjan pass rejects every direct recursion SCC. Bounded recursion is unsupported: `--allow-bounded-recursion` and `--max-recursion-depth` fail closed (`bounded recursion is unsupported; --allow-bounded-recursion fails closed`), so no certificate ever covers unguarded recursion. With `--max-stack-bytes <B>` the worst-case linear shadow-stack use over the condensed call graph, including over-alignment padding `A - 16`, must fit `B`; foreign-import, indirect-call, and imported `--wasm-trap-import` handler edges are opaque and rejected inside that budget graph (`opaque call edge`). An imported trap handler runs on top of every caller frame still committed on the shadow stack and its own shadow-stack use is unknown, so any imported trap-handler call fails `--max-stack-bytes` closed while the same module still passes without a budget (`--trap-mode inline` keeps the certificate); a trap handler defined inside a linked module is an ordinary direct call edge whose frame is charged.
-- **Relocations:** `O(R + S)` hash-indexed checks bind every relocation to a decoded 5-byte padded immediate of the matching kind (`R_WASM_FUNCTION_INDEX_LEB`, `R_WASM_GLOBAL_INDEX_LEB`, `R_WASM_MEMORY_ADDR_LEB`/`R_WASM_MEMORY_ADDR_SLEB` in code only, `R_WASM_TYPE_INDEX_LEB`, `R_WASM_TABLE_NUMBER_LEB`, `R_WASM_TABLE_INDEX_SLEB`) or to a 4-byte field inside a data segment (`R_WASM_MEMORY_ADDR_I32`, `R_WASM_TABLE_INDEX_I32`), in strictly increasing order with matching symbol kinds, encoded indices, and non-negative addends within the data symbol (the addend sign is checked first, for every data relocation); every call, global, type (including the type index of a `block`, `loop`, or `if` block type), and table immediate of an object must be relocated, while linked modules keep unpadded type indices. No symbol may be `BINDING_WEAK` (a weak definition could be replaced by another object and a weak import could resolve to null) or `WASM_SYM_EXPORTED`, defined data symbols must be `BINDING_LOCAL` or `VISIBILITY_HIDDEN`, `WASM_SEGMENT_INFO` flags must be 0 (no TLS or `WASM_SEG_FLAG_STRINGS`), and `WASM_SEGMENT_INFO` / `WASM_SYMBOL_TABLE` may appear only once.
-- **Static-data bounds and `.rodata` writes:** an `O(N)` abstract operand-stack pass replays every instruction with its exact Wasm arity (calls and block types read their signatures, block parameters stay in place and are restored for the `else` arm, `local.tee` keeps its value, and stack-polymorphic exits cut to the frame base), so each `i32.const` is bound to the instruction that pops it, however the operands above it are computed (`i32.add`, `i64.extend_i32_u`, loads, `nop`, `local.tee`, nested blocks). Each tracked value carries a merged provenance: the set of relocatable `i32.const` sites it may come from (at most 16, failing closed beyond) and the range of every constant merged into it. `select` merges its two value operands; `br`, `br_if`, and `br_table` merge the values they carry into the target block or `if` result, `end` merges those with the fall-through results (and, for an `if` without `else`, the parameters its implicit else arm passes through), and a tracked value carried into loop parameters by a back-edge is rejected because loop iterations are not replayed. Merging is charged to a 4,000,000-step module budget. When a value is popped as the address operand of a load or store, every relocated origin must satisfy `addend + memarg_offset + width <= size`; when it is popped as the address of any store, `memory.fill`, or the destination of `memory.copy` or `memory.init`, no relocated origin may target `.rodata.*`, even with `--allow-static-mut`. A relocated memarg offset (`R_WASM_MEMORY_ADDR_LEB`) whose address operand is tracked must have no relocated origin (an access whose base and memarg offset are both relocated is rejected), and every constant origin `K` must satisfy `K >= 0` and `K + addend + width <= size` (an untracked address checks `addend + width <= size`). This check is intra-expression only: an address that escapes through `local.set`, a `local.tee` copy read back later, a store of the address into linear memory and a later reload of it (for example a `.rodata` address spilled to a stack slot), a call, or pointer arithmetic such as `i32.add` (normal for indexed `.rodata` table reads) is not tracked further, so stores through such derived pointers are outside what it proves.
+- **Decoding:** the Lean-extracted [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) envelope validator
+  checks the header, section ids and order, LEB128 sizes, and custom-section names; one `O(N)` inner decoder
+  then walks Type, Import, Function, Table, Memory, Global, Export, Start, Element, Code, Data, and
+  DataCount, every instruction of every body (MVP, sign-extension, saturating truncation, bulk memory,
+  reference types, tail calls, SIMD128 against the exact Wasm 2.0 sub-opcode allowlist with every lane
+  immediate range-checked, relaxed SIMD), and the `linking` v2 symbol table, `WASM_SEGMENT_INFO`,
+  `reloc.CODE`/`reloc.DATA`, and `target_features` custom sections. Immediates that could desynchronize the
+  decoder fail closed before it advances: `select t` needs exactly one Wasm 2.0 valtype, and `ref.null`
+  accepts only the single-byte `funcref` (`0x70`) or `externref` (`0x6f`) heap types. Modules over 64 MiB
+  are refused before they are read, every section and linking-subsection entry count (types, imports,
+  functions, tables, memories, globals, exports, elements, code bodies, data segments, symbols, segment
+  infos, relocations, and target features) is capped at 1,000,000 before its loop runs, a module may decode
+  at most 2,000,000 instructions in total (so a 16 MiB `nop` bomb is rejected in about 0.2 s), function
+  types are capped at 1000 parameters and 1000 results, and each function at 50,000 locals including its
+  parameters. Every import, export, symbol, segment, and custom-section name is UTF-8 validated and kept in
+  an injective printable spelling (bytes below `0x20` or at or above `0x7f`, and `\` itself, become `\xNN`),
+  so names compare exactly as their raw bytes do and a crafted name can never inject a newline, a forged
+  verdict line, or a terminal escape into diagnostics. Each name is capped at 100,000 bytes before
+  diagnostic escaping (and before `xwf-name`'s own UTF-8 scan; custom-section names also pass through the
+  linear zero-allocation envelope validator first), so a long control-byte name is rejected at once
+  (`is N bytes (cap 100000)`) instead of expanding into a multi-gigabyte escaped copy.
+- **Policy authority:** CLI flags only; module metadata never widens what is accepted.
+  `--wasm-kind obj|linked` (default: `obj` for `*.o`) fixes the expected artifact kind,
+  `--target wasm32-none` (alias `wasm32-unknown-none`) is optional, and `--arch`, `--file`, `--air-file`,
+  `--verify-elf-mir`, `--self-test`, and `--wasm-fs-self-test` conflict with `--verify-wasm-fs`.
+  `--allow-priv-isa` and `--allow-crc32` are rejected with `--target wasm32-none`, `--verify-wasm-fs`, or
+  `--wasm-fs-self-test` before any mode runs.
+- **Imports:** typed infrastructure imports (one `env.__linear_memory` with valid non-shared 32-bit limits,
+  a single mutable `i32` `env.__stack_pointer` in relocatable objects only, since a linked module must
+  define its own global-0 stack pointer and importing it is rejected, and one
+  `env.__indirect_function_table` `funcref` only under `--allow-extern-c`) are separate from foreign
+  function imports, which must match `--allow-extern-c <[mod.]sym:params->results,...>` by module, name,
+  kind, and full signature, compared structurally (e.g. `puts:i32->i32,f:()->()`; scalar `i32|i64|f32|f64`
+  only, no whitespace, balanced optional parentheses per side; `none` grants the capability with an empty
+  allowlist and an empty value is rejected). An undefined linking symbol with an explicit name must name its
+  import exactly, and undefined data symbols are always rejected (`--allow-extern-c` allowlists function
+  imports only, so it never authorizes external data). `--wasm-trap-import <sym>` admits the non-returning
+  `()->()` trap handler, callable only as `call <sym>; unreachable` (after the frame restore inside a
+  committed frame, matching `--trap-mode extern|sym:NAME` output) and never exported, placed in a table,
+  taken by `ref.func`, or relocated as a table index. Under `--max-stack-bytes` every call of an imported
+  trap handler is an opaque call edge (see the stack certificate below).
+- **Body and table rules:** `call_indirect`, `return_call_indirect`, `ref.*`, `table.get`, and `table.size`
+  need `--allow-extern-c`; `table.set`, `table.grow`, `table.fill`, `table.copy`, `table.init`, and
+  `elem.drop` are always rejected, as are exported tables, `start` functions, `WASM_INIT_FUNCS`, shared or
+  64-bit memories, a second memory or table, atomics, exception handling, and element segments without
+  `--allow-extern-c`. A table section additionally needs a linked module and `--allow-extern-c` (objects
+  import `env.__indirect_function_table`). `memory.init` and `data.drop` are rejected in relocatable
+  objects, since `wasm-ld` cannot relocate their data segment indices, and allowed only in linked modules,
+  where the indices are final and checked against DataCount. `memory.grow` needs `--allow-wasm-grow`,
+  FP/SIMD opcodes and valtypes, `i32.popcnt`, and `i64.popcnt` need `--allow-fp-simd`, relaxed SIMD also
+  needs `--wasm-feature relaxed-simd`, and mutable globals, exported mutable globals, non-stack-pointer
+  `global.set`, and object data segments not named `.rodata.*` need `--allow-static-mut` (which admits only
+  `.data.*`, `.bss.*`, and `.alien.*` segments besides `.rodata.*`). In a linked module the global-0 stack
+  pointer must start at a non-negative 16-byte-aligned `i32.const`, any other mutable `i32` global requires
+  global 0 to be that stack pointer, and the stack-pointer global is never exported, even with
+  `--allow-static-mut`.
+- **Stack-pointer discipline:** each function may read `env.__stack_pointer` once, in its entry
+  straight-line region, as a committed prologue (`SP - F` into a never-rewritten local and `global.set` of
+  that same stack-pointer global, or the over-aligned `old_sp` save with `(old_sp - F) & -A`, where the mask
+  must be exactly `i32.const -32` or `-64`) or a call-free leaf frame, with `F` a positive multiple of 16 so
+  the `A - 16` padding charge is exact. Every other `global.set` must restore exactly that frame (`L + F` or
+  `old_sp`) and leave the function at once; every `return`, every trap-handler call, every reachable
+  `unreachable` (structured reachability: code after `br`, `br_table`, `return`, a tail call, `unreachable`,
+  or a trap-handler call is dead until an `else` or a block end reached by fall-through or a live branch),
+  and the final fall-through must follow a restore; tail calls and branches to the function label inside a
+  committed frame are rejected. No relocation may rewrite a prologue or epilogue `i32.const` immediate.
+  When `wasm-ld` resolves a `--trap-mode sym:NAME` import to a definition, `call f; unreachable` for a
+  defined `()->()` function `f` is accepted directly after the restore of a committed frame (never without
+  it) and inside an uncommitted leaf frame, which is dead once the call is entered; any other defined call,
+  including a tail call, still makes an uncommitted leaf frame live across calls, and `f` stays an audited
+  direct call edge whose frame `--max-stack-bytes` charges.
+- **Call graph and stack certificate:** an `O(V + E)` iterative Tarjan pass rejects every direct recursion
+  SCC. Bounded recursion is unsupported: `--allow-bounded-recursion` and `--max-recursion-depth` fail closed
+  (`bounded recursion is unsupported; --allow-bounded-recursion fails closed`), so no certificate ever
+  covers unguarded recursion. With `--max-stack-bytes <B>` the worst-case linear shadow-stack use over the
+  condensed call graph, including over-alignment padding `A - 16`, must fit `B`; foreign-import,
+  indirect-call, and imported `--wasm-trap-import` handler edges are opaque and rejected inside that budget
+  graph (`opaque call edge`). An imported trap handler runs on top of every caller frame still committed on
+  the shadow stack and its own shadow-stack use is unknown, so any imported trap-handler call fails
+  `--max-stack-bytes` closed while the same module still passes without a budget (`--trap-mode inline` keeps
+  the certificate); a trap handler defined inside a linked module is an ordinary direct call edge whose
+  frame is charged.
+- **Relocations:** `O(R + S)` hash-indexed checks bind every relocation to a decoded 5-byte padded immediate
+  of the matching kind (`R_WASM_FUNCTION_INDEX_LEB`, `R_WASM_GLOBAL_INDEX_LEB`,
+  `R_WASM_MEMORY_ADDR_LEB`/`R_WASM_MEMORY_ADDR_SLEB` in code only, `R_WASM_TYPE_INDEX_LEB`,
+  `R_WASM_TABLE_NUMBER_LEB`, `R_WASM_TABLE_INDEX_SLEB`) or to a 4-byte field inside a data segment
+  (`R_WASM_MEMORY_ADDR_I32`, `R_WASM_TABLE_INDEX_I32`), in strictly increasing order with matching symbol
+  kinds, encoded indices, and non-negative addends within the data symbol (the addend sign is checked first,
+  for every data relocation); every call, global, type (including the type index of a `block`, `loop`, or
+  `if` block type), and table immediate of an object must be relocated, while linked modules keep unpadded
+  type indices. No symbol may be `BINDING_WEAK` (a weak definition could be replaced by another object and a
+  weak import could resolve to null) or `WASM_SYM_EXPORTED`, defined data symbols must be `BINDING_LOCAL` or
+  `VISIBILITY_HIDDEN`, `WASM_SEGMENT_INFO` flags must be 0 (no TLS or `WASM_SEG_FLAG_STRINGS`), and
+  `WASM_SEGMENT_INFO` / `WASM_SYMBOL_TABLE` may appear only once.
+- **Static-data bounds and `.rodata` writes:** an `O(N)` abstract operand-stack pass replays every
+  instruction with its exact Wasm arity (calls and block types read their signatures, block parameters stay
+  in place and are restored for the `else` arm, `local.tee` keeps its value, and stack-polymorphic exits cut
+  to the frame base), so each `i32.const` is bound to the instruction that pops it, however the operands
+  above it are computed (`i32.add`, `i64.extend_i32_u`, loads, `nop`, `local.tee`, nested blocks).
+  Each tracked value carries a merged provenance: the set of relocatable `i32.const` sites it may come from
+  (at most 16, failing closed beyond) and the range of every constant merged into it. `select` merges its
+  two value operands; `br`, `br_if`, and `br_table` merge the values they carry into the target block or
+  `if` result, `end` merges those with the fall-through results (and, for an `if` without `else`, the
+  parameters its implicit else arm passes through), and a tracked value carried into loop parameters by a
+  back-edge is rejected because loop iterations are not replayed. Merging is charged to a 4,000,000-step
+  module budget. When a value is popped as the address operand of a load or store, every relocated origin
+  must satisfy `addend + memarg_offset + width <= size`; when it is popped as the address of any store,
+  `memory.fill`, or the destination of `memory.copy` or `memory.init`, no relocated origin may target
+  `.rodata.*`, even with `--allow-static-mut`. A relocated memarg offset (`R_WASM_MEMORY_ADDR_LEB`) whose
+  address operand is tracked must have no relocated origin (an access whose base and memarg offset are both
+  relocated is rejected), and every constant origin `K` must satisfy `K >= 0` and
+  `K + addend + width <= size` (an untracked address checks `addend + width <= size`). This check is
+  intra-expression only: an address that escapes through `local.set`, a `local.tee` copy read back later, a
+  store of the address into linear memory and a later reload of it (for example a `.rodata` address spilled
+  to a stack slot), a call, or pointer arithmetic such as `i32.add` (normal for indexed `.rodata` table
+  reads) is not tracked further, so stores through such derived pointers are outside what it proves.
 - **Tests:** `alien-ir-verify --wasm-fs-self-test` (also part of `--self-test`) and [`tests/multi_target/alien_s_wasm_verifier_test.aln`](../tests/multi_target/alien_s_wasm_verifier_test.aln). Operand-stack typing is left to the engine's own validator (the arity pass above only tracks values, it does not type-check), and a linked module's data segments carry no names, so their static-data policy is audited on the input objects.
 
 ### Executable Alien Scripts (`build/alien-run`)
@@ -1264,7 +2721,12 @@ build/alien-run --self-test
 - See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete `alien-run` guide and opt-in [`lib/`](../lib/) scripting modules ([`{str,sjson,cli,sh,bench,testkit,san_probe,devtools.prof}`](api-reference.md#scripting-extensions)).
 ### AlienOS Release Tool (`build/alien-pkg` / `tools/scripts/alien-pkg.aln`)
 
-`build/alien-pkg` (built by `make build/alien-pkg` or `make tools` from [`tools/scripts/alien-pkg.aln`](../tools/scripts/alien-pkg.aln)) builds and checks AlienOS boot-pkg artifacts ([AlienOS Boot, Packages & Keystore Design](designs/os/alien-os-boot-pkg-keystore-design.md) Sections 4, 5 and 9.1, Appendix B) over the shared codecs, so its envelope, signature and CID checks are the boot path's own; `verify` is codec-level slot verification and does not cover executable image admission or the kernel's companion-policy bindings (`AOSP1`, `AOSN1`, `AOSD1`, `AOSH1`):
+`build/alien-pkg` (built by `make build/alien-pkg` or `make tools` from
+[`tools/scripts/alien-pkg.aln`](../tools/scripts/alien-pkg.aln)) builds and checks AlienOS boot-pkg
+artifacts ([AlienOS Boot, Packages & Keystore Design](designs/os/alien-os-boot-pkg-keystore-design.md)
+Sections 4, 5 and 9.1, Appendix B) over the shared codecs, so its envelope, signature and CID checks are the
+boot path's own; `verify` is codec-level slot verification and does not cover executable image admission or
+the kernel's companion-policy bindings (`AOSP1`, `AOSN1`, `AOSD1`, `AOSH1`):
 
 ```bash
 ./build/alien-pkg anchors --epoch 1 --device-class 1 --thr 1,1,1,1 --pin <aosbs1> --key demo:1 --key demo:2 --key demo:3 --key demo:4 --out aost1.bin
@@ -1278,12 +2740,30 @@ build/alien-run --self-test
 - **Subcommands**:
   - `anchors` writes a validated `AOST1` set; `build` compiles a manifest spec into `SysBundle`; `sign` writes a `SIG-HYBRID-1` SigBlock; `inspect` decodes `AOST1`/`AOSU1`/`AOSA1`/`AOSI1`, slot images, bundles, and post-v1 `AOSPR1`/`AOSUPD1`/`AOSUF1`/`AOSKW1` artifacts by magic (within 1 MiB or `--partition-size`, clamped to `BPK-STR-CAP`; post-v1 helpers live in [`tools/scripts/alien_pkg_m5.aln`](../tools/scripts/alien_pkg_m5.aln)).
   - `verify` checks a slot image against anchors and device facts (partition size, tier/chunk size, Stage 1 version, svn bound, floor, epoch budget, `--lineage`, `--rotation`, `--recovery-slots`) in Section 4.4 order, including roots 3 and 10, committed rotations (`trust_pkg_digest`), tier masks, and CIDs.
-  - `release` reads inputs once (pre-open `S_IFREG` check + `O_NONBLOCK`/`O_NOCTTY` open + kernel `AT_EMPTY_PATH` `S_IFREG` check), recomputes bundles and blobs, validates `AOSI1` and companion `AOSP1`/`AOSN1`/`AOSH1`/`AOSD1` policies (including `dom=2` trust, V6 trust agreement, pre-mount closure, `dom=17` decoder binding, and 1-to-1 FS/Net/UI projections), checks release history, runs full `verify` on the finished slot, and always acquires `<out>.lck` (plus ordered `<ho>.lck` when `--history-out` is set) so slot-only and `--history-out` invocations targeting the same `--out` serialize cleanly: `--history-out` stages both slot and history before linking history with no-clobber `ln -T` and committing the slot via `sys-rename` (reporting complete vs incomplete inode-checked rollback on failure; a dedicated private directory isolates from uncooperative concurrent writers, while process interruption strictly between `link` and `rename` or power loss without filesystem `fsync` across distinct filesystems can still leave history and slot diverged).
+  - `release` reads inputs once (pre-open `S_IFREG` check + `O_NONBLOCK`/`O_NOCTTY` open + kernel
+    `AT_EMPTY_PATH` `S_IFREG` check), recomputes bundles and blobs, validates `AOSI1` and companion
+    `AOSP1`/`AOSN1`/`AOSH1`/`AOSD1` policies (including `dom=2` trust, V6 trust agreement, pre-mount
+    closure, `dom=17` decoder binding, and 1-to-1 FS/Net/UI projections), checks release history, runs full
+    `verify` on the finished slot, and always acquires `<out>.lck` (plus ordered `<ho>.lck` when
+    `--history-out` is set) so slot-only and `--history-out` invocations targeting the same `--out`
+    serialize cleanly: `--history-out` stages both slot and history before linking history with no-clobber
+    `ln -T` and committing the slot via `sys-rename` (reporting complete vs incomplete inode-checked
+    rollback on failure; a dedicated private directory isolates from uncooperative concurrent writers, while
+    process interruption strictly between `link` and `rename` or power loss without filesystem `fsync`
+    across distinct filesystems can still leave history and slot diverged).
   - Optional companion and board keys: `aosp1_profile`/`aosp1_file`, `aosn1_file`, `aosh1_file`, `aosd1_file`, `ui_tier` (`0|1`), `ui_refresh_hz` (`1..1000`), `ui_takeover_credits` (`0..2`), `ui_resident_max` (`1..2^52-1`), `net_prereqs_ok` (`0|1`), `arch_abi` (`1|2`), `ram_base`, and `ram_len`.
   - `--strict-runtime` additionally enforces native ELF64 admission on `kernel` and `init` (plus exact ELF/MIR parity) and requires real companion inputs for non-zero policy digests (`aosp1_file` or `aosp1_profile` for `aosp1`, anchor-pin verification for `aosbs1`, and `aosn1_file`/`aosh1_file`/`aosd1_file` for non-zero `aosn1`/`aosh1`/`aosd1`).
   - **Post-v1 subcommands** ([Post-v1 Spec](designs/os/alien-os-boot-pkg-postv1-design.md), Sections 2-3):
     - `install-verify` verifies a dynamic `.aosa` (`--aosa`, `--store-sig`, `--anchors`, manifest-driven `--pub-sig`/`--pub-key`/`--pub-thr` required iff `sig_policy=3`, and either `--entry`/`--resource` for full payload CID+size verification or explicit `--manifest-only`) auth-before-parse through `lib/os/boot_sig.aln` and [`lib/os/pkg_install.aln`](../lib/os/pkg_install.aln) across full up-to-32-anchor `AOST1` sets (including >16 STORE anchors), refusing `ipc`/`ks`/`ui` requests.
-    - `rotate-pub` emits and self-verifies a tri-signed `AOSPR1` publisher key-rotation bundle (`<out>.aospr1` + `.{old,new,store}.sig`) from `--app-id`, `--rot-seq`, `--device-class`, `--lineage` (non-zero), `--old-key`/`--old-thr`, `--new-key`/`--new-thr`, `--store-key`, and `--out`, refusing pre-existing destination paths, identity rotations, duplicate keys or component public keys, STORE/publisher component-key reuse, and output/key path collisions, serializing cooperating invocations under `<out>.lck` via exact-destination no-clobber `ln -T` (rejecting files, directories, and symlinks to directories with `EEXIST`) with `(st_dev, st_ino)`-checked best-effort non-recursive rollback (callers sharing an output directory with uncooperative concurrent writers should publish into a dedicated private directory, since POSIX provides no atomic compare-and-unlink syscall).
+    - `rotate-pub` emits and self-verifies a tri-signed `AOSPR1` publisher key-rotation bundle
+      (`<out>.aospr1` + `.{old,new,store}.sig`) from `--app-id`, `--rot-seq`, `--device-class`, `--lineage`
+      (non-zero), `--old-key`/`--old-thr`, `--new-key`/`--new-thr`, `--store-key`, and `--out`, refusing
+      pre-existing destination paths, identity rotations, duplicate keys or component public keys,
+      STORE/publisher component-key reuse, and output/key path collisions, serializing cooperating
+      invocations under `<out>.lck` via exact-destination no-clobber `ln -T` (rejecting files, directories,
+      and symlinks to directories with `EEXIST`) with `(st_dev, st_ino)`-checked best-effort non-recursive
+      rollback (callers sharing an output directory with uncooperative concurrent writers should publish
+      into a dedicated private directory, since POSIX provides no atomic compare-and-unlink syscall).
     - `ota-stage` is an offline host preflight validator for `AOSUPD1` containers (`--ota`, `--anchors`, `--device-class` bound to `AOST1`, `--tier`, `--stage1-version`, `--svn-floor`, `--rec-floor`, `--max-svn`, `--run-seq`, `--run-svn`, `--run-schema`, `--aosh1`, optional `--retained-rec-svn`) via [`lib/os/boot_ops_v2.aln`](../lib/os/boot_ops_v2.aln) (sets `net_prereqs_ok=true`; on-device AlienNet certification and retained-recovery provenance are enforced at runtime).
     - `board-qual` evaluates all 25 fields of a Section 11.1 `BoardQualReport` from `--spec <file>` (`qual_mode fixture|physical`, watchdog/memory/TPM-NV/reset/MOR/CRB/NOR/VB gates) via `lib/os/boot_ops_v2.aln` with zero aliased or hardcoded fields.
     - `sign` also accepts post-v1 signature kinds `4` (`APP-STORE`), `5` (`APP-PUB`), and `10` (`PUB-ROT`).
@@ -1304,8 +2784,29 @@ build/alien-run --self-test
 ./tools/scripts/alien-ml-serve.aln --model /path/to/llama3_3_70b_awq_int4 --vram-gb 24 --port 8080
 ```
 
-- **Flags:** `--model <dir>` (required), `--vram-gb N` (per-GPU VRAM for the TP recommendation, default `80`), `--port P` (`1..65535`, default `8080`), `--plan-only`, `--json`, `--help`, the serving knobs `--max-seqs`, `--max-ctx`, `--nblocks`, `--tmax` (a supported token bucket), `--rt-bin`, `--ready-file`, `--stop-file`, `--alien-bin` (default `build/alien`), and the adaptive decode-headroom ITL-guard flags `--itl-target-ms F` (explicit ms ceiling, default `0`; when `> 0`, enforces an always-on mixed-step cap from step 1 whenever live requests `>= --itl-min-conc`), `--itl-ratio F` (`0` or `>= 1.0`, default `1.55` times pure-decode EMA calibrated at `n-dec >= --itl-min-conc` with `[0.75x, 1.25x]` outlier clamping and `0.25` up / `0.15` down smoothing; activates during idle-wake burst prefill-drain periods and clears as soon as the burst prefill backlog drains or the server returns to idle, leaving idle-to-steady and low-concurrency traffic unchanged while trading higher burst TTFT / lower burst prefill rate for lower mixed-step tail ITL while a burst backlog is draining, including overlapping arrivals or sustained overload; probe-up backoff with decaying probation is an O(1) adaptive heuristic rather than a hard formal p99 guarantee under arbitrary clustered or token-weighted step distributions), `--init-mix-budget N` (`0..2048`, default `64`), `--wave-thresh N` (`0..1048576`, default `2 * tmax`), `--max-wave-steps N` (`0..64`, default `4`), `--itl-min-conc N` (`1..256`, default `16`), and `--no-itl-guard` (disables adaptive control and idle-wake wave, overriding all `ALIEN_TP4_*` ITL-guard env vars including `ALIEN_TP4_ITL_MIN_CONC`).
-- **ITL-Guard Environment Overrides & Precedence:** `ml.tp4_oai_server` also honors `ALIEN_TP4_ITL_TARGET_MS`, `ALIEN_TP4_ITL_RATIO`, `ALIEN_TP4_INIT_MIX_BUDGET`, `ALIEN_TP4_WAVE_THRESH`, `ALIEN_TP4_MAX_WAVE_STEPS`, and `ALIEN_TP4_ITL_MIN_CONC` with strict precedence: **explicit CLI flags (`--no-itl-guard`, `--itl-*`) > `ALIEN_TP4_*` environment variables > built-in defaults**. Setting `ALIEN_TP4_ITL_TARGET_MS=0 ALIEN_TP4_ITL_RATIO=0` or passing `--no-itl-guard` restores fixed `mix-budget` scheduling.
+- **Flags:** `--model <dir>` (required), `--vram-gb N` (per-GPU VRAM for the TP recommendation, default
+  `80`), `--port P` (`1..65535`, default `8080`), `--plan-only`, `--json`, `--help`, the serving knobs
+  `--max-seqs`, `--max-ctx`, `--nblocks`, `--tmax` (a supported token bucket), `--rt-bin`, `--ready-file`,
+  `--stop-file`, `--alien-bin` (default `build/alien`), and the adaptive decode-headroom ITL-guard flags
+  `--itl-target-ms F` (explicit ms ceiling, default `0`; when `> 0`, enforces an always-on mixed-step cap
+  from step 1 whenever live requests `>= --itl-min-conc`), `--itl-ratio F` (`0` or `>= 1.0`, default `1.55`
+  times pure-decode EMA calibrated at `n-dec >= --itl-min-conc` with `[0.75x, 1.25x]` outlier clamping and
+  `0.25` up / `0.15` down smoothing; activates during idle-wake burst prefill-drain periods and clears as
+  soon as the burst prefill backlog drains or the server returns to idle, leaving idle-to-steady and
+  low-concurrency traffic unchanged while trading higher burst TTFT / lower burst prefill rate for lower
+  mixed-step tail ITL while a burst backlog is draining, including overlapping arrivals or sustained
+  overload; probe-up backoff with decaying probation is an O(1) adaptive heuristic rather than a hard formal
+  p99 guarantee under arbitrary clustered or token-weighted step distributions), `--init-mix-budget N`
+  (`0..2048`, default `64`), `--wave-thresh N` (`0..1048576`, default `2 * tmax`), `--max-wave-steps N`
+  (`0..64`, default `4`), `--itl-min-conc N` (`1..256`, default `16`), and `--no-itl-guard` (disables
+  adaptive control and idle-wake wave, overriding all `ALIEN_TP4_*` ITL-guard env vars including
+  `ALIEN_TP4_ITL_MIN_CONC`).
+- **ITL-Guard Environment Overrides & Precedence:** `ml.tp4_oai_server` also honors
+  `ALIEN_TP4_ITL_TARGET_MS`, `ALIEN_TP4_ITL_RATIO`, `ALIEN_TP4_INIT_MIX_BUDGET`, `ALIEN_TP4_WAVE_THRESH`,
+  `ALIEN_TP4_MAX_WAVE_STEPS`, and `ALIEN_TP4_ITL_MIN_CONC` with strict precedence: **explicit CLI flags
+  (`--no-itl-guard`, `--itl-*`) > `ALIEN_TP4_*` environment variables > built-in defaults**. Setting
+  `ALIEN_TP4_ITL_TARGET_MS=0 ALIEN_TP4_ITL_RATIO=0` or passing `--no-itl-guard` restores fixed `mix-budget`
+  scheduling.
 - **Plan:** `--plan-only` never touches a GPU or daemon. The launch line is POSIX-shell quoted and, for `tp4-*` engines, carries `ALIEN_ML_SHM=0 CUDA_VISIBLE_DEVICES=0,1,2,3`. The `235B` MoE engine defaults to `fcfs` prefill with a `192` mix budget, and AWQ to `aged-srpf` with `128`.
 - **Live launch:** runs only for `tp4-*` engines and only from the repo root (`lib/`, the `alien` compiler and the script must resolve). Because the HTTP server needs the ACR runtime, the launcher compiles an ACR build of itself (`build/alien --acr -O2`) into a temp directory and re-runs it with `ALIEN_ML_SHM=0` and `CUDA_VISIBLE_DEVICES=0,1,2,3` (unless already set), streaming its output.
 - **Relationship to `build/alien-serve`:** `make alien-serve` builds the separate single-GPU Llama server from [`tools/ml/alien_serve.aln`](../tools/ml/alien_serve.aln). Plans for the `llama3-serve` engine print a `make alien-serve && build/alien-serve --call main -- --ckpt-dir ...` launch line; other engines are plan only.
@@ -1332,7 +2833,18 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Runner / Behavior:** `tests/audio_rt/run_audio_rt_tests.aln` (fail-closed runner over the `audio_rt` suites listed in its manifest: pure suites run in parallel with `--caps none --strict-types -O2`, effectful toolchain audit/oracle suites run with `-O2`, plus the Lean gate of `make verify-audio-rt`, skipped with a `[SKIP]` line when `lean` is missing)
   - **Parallelism & Tier Knobs:** `AUDIO_RT_TEST_JOBS=4` (`--jobs N` in 1..16, `--filter SUBSTR`, `--lean-only`, `--require-lean`)
 - **`make test-game` / `make verify-game` / `make games-site`:**
-  - **Runner / Behavior:** [`tests/game/run_game_tests.aln`](../tests/game/run_game_tests.aln) runs pure `--caps none --strict-types -O2` AlienGames SDK, schema-hash drift, *Saucer Breaker*, *Nebula Drop*, *Swarm of Gliese*, *Kepler Dash*, `AGMP` live mutator, Ed25519 signed `AGMP1` remote stream, and native serve-loop host suites (`tests/game/*.aln`), builds the zero-server Wasm32 showcase static site ([`tools/scripts/build-games-site.aln`](../tools/scripts/build-games-site.aln) -> `build/games-site/`), and executes pure-Alien headless Wasm32 E2E tests ([`tests/game/test_games_wasm_e2e.aln`](../tests/game/test_games_wasm_e2e.aln)) under Node; `make verify-game` runs [`bench/verify/game/check-game-extraction.aln`](../bench/verify/game/check-game-extraction.aln) (fresh `alien-lean` extraction check + 21 Lean 4 theorems over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard}.aln`, `0 sorry` (zero skipped proof steps inside Lean), standard axioms only).
+  - **Runner / Behavior:** [`tests/game/run_game_tests.aln`](../tests/game/run_game_tests.aln) runs pure
+    `--caps none --strict-types -O2` AlienGames SDK, schema-hash drift, *Saucer Breaker*, *Nebula Drop*,
+    *Swarm of Gliese*, *Kepler Dash*, `AGMP` live mutator, Ed25519 signed `AGMP1` remote stream, and native
+    serve-loop host suites (`tests/game/*.aln`), builds the zero-server Wasm32 showcase static site
+    ([`tools/scripts/build-games-site.aln`](../tools/scripts/build-games-site.aln) -> `build/games-site/`),
+    and executes pure-Alien headless Wasm32 E2E tests
+    ([`tests/game/test_games_wasm_e2e.aln`](../tests/game/test_games_wasm_e2e.aln)) under Node;
+    `make verify-game` runs
+    [`bench/verify/game/check-game-extraction.aln`](../bench/verify/game/check-game-extraction.aln) (fresh
+    `alien-lean` extraction check + 21 Lean 4 theorems over
+    `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard}.aln`, `0 sorry` (zero skipped proof
+    steps inside Lean), standard axioms only).
   - **Parallelism & Tier Knobs:** `make games-site` builds `build/games-site/` directly for local preview or static Pages deployment; companion scripts [`tools/scripts/alien-games.aln`](../tools/scripts/alien-games.aln) and [`tools/scripts/emit-game-sfx.aln`](../tools/scripts/emit-game-sfx.aln) provide CLI packaging and Wasm SFX generation.
 - **`make test-dw`:**
   - **Runner / Behavior:** `tests/run_pkg_test.aln dw` (AlienDW warehouse + loopback `dw.dist_net` suite)
@@ -1362,14 +2874,47 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Runner / Behavior:** `tests/pgo/run_pgo_tests.aln` (Proof-Safe PGO T1-T6 verification suite covering zero-delta inactive and neutral controls, fail-closed Class A parser and CLI rejection plus mutation fuzzing, Layer 1/2A/2B/3 independent verification, runtime exclusion, consumer and Pettis-Hansen scaling, `--pgo-emit-marks` real AIR-L opcode buckets and Tier-1/2/3 binding, and `tools/scripts/alien-pgo-profile.aln` converter/security matrix)
   - **Parallelism & Tier Knobs:** none
 - **`make test-ml-cpu`:**
-  - **Runner / Behavior:** `tests/ml/run_ml_tests.aln --fast cpu` (`m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train,pure_gpu`; pass `ML_TEST_ARGS=--full` for `m2a,m8` + 3-mode matrix; `pure_gpu` runs M31 lint fixtures, `gen_unicode_tables.aln --check`, and [`ext/ml/fsm`](../ext/ml/fsm/) `test test-adversarial fuzz`), then [`tests/ml/llm/m15_model_detect_and_size_test.aln`](../tests/ml/llm/m15_model_detect_and_size_test.aln) (the `lib/ml/model_detect.aln` model auto-detector and the size ratchet), `tools/scripts/check-ml-rt-size.aln --check` (per-header, embedded-PTX, and `alien-ml-rt` / `libalien_ml_rt.so` byte budgets: 12 MiB for packed-PTX builds, the legacy budget for unpacked ones; `--require-packed`, passed when `ML_RT_PACK_PTX=1`, fails an unpacked build; `--lib PATH` overrides the library path, and an artifact that is not built is a `[SKIP]`), and `tools/scripts/check-pure-aln-gpu.aln --check` (Pure-Alien GPU PTX retirement freeze & anti-smuggling lint gate; standalone `make check-pure-aln-gpu`)
+  - **Runner / Behavior:** `tests/ml/run_ml_tests.aln --fast cpu`
+    (`m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train,pure_gpu`; pass `ML_TEST_ARGS=--full` for `m2a,m8` + 3-mode
+    matrix; `pure_gpu` runs M31 lint fixtures, `gen_unicode_tables.aln --check`, and
+    [`ext/ml/fsm`](../ext/ml/fsm/) `test test-adversarial fuzz`), then
+    [`tests/ml/llm/m15_model_detect_and_size_test.aln`](../tests/ml/llm/m15_model_detect_and_size_test.aln)
+    (the `lib/ml/model_detect.aln` model auto-detector and the size ratchet),
+    `tools/scripts/check-ml-rt-size.aln --check` (per-header, embedded-PTX, and `alien-ml-rt` /
+    `libalien_ml_rt.so` byte budgets: 12 MiB for packed-PTX builds, the legacy budget for unpacked ones;
+    `--require-packed`, passed when `ML_RT_PACK_PTX=1`, fails an unpacked build; `--lib PATH` overrides the
+    library path, and an artifact that is not built is a `[SKIP]`), and
+    `tools/scripts/check-pure-aln-gpu.aln --check` (Pure-Alien GPU PTX retirement freeze & anti-smuggling
+    lint gate; standalone `make check-pure-aln-gpu`)
   - **Parallelism & Tier Knobs:** `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'`
 - **`make test-ml-mobile`:**
-  - **Runner / Behavior:** `tests/ml_mobile/run_ml_mobile_tests.aln --full --jobs 4` ([on-device ML runtime](designs/ml/alien-ml-mobile-design.md)): runs all 18 suites of [`tests/ml_mobile/manifest.txt`](../tests/ml_mobile/manifest.txt) in parallel (manifest audit, strict pure builds, `alien-fmt --check`, size caps, bit-exact kernel vectors across GCC/Clang `-O0`/`-O2`/`-O3`/`-Os` for scalar/NEON/DotProd/I8MM under sanitizers, `qemu-aarch64` `cortex-a53`/`cortex-a76`/`max`, wasm32 under Node/Bun, container/plan/runtime/packer/tokenizer/mobile/Metal suites, the Whisper + Silero VAD v5 speech suite, the SigLIP + CLIP vision suite, and the Alien-native `Q8_0` kernel suite).
+  - **Runner / Behavior:** `tests/ml_mobile/run_ml_mobile_tests.aln --full --jobs 4`
+    ([on-device ML runtime](designs/ml/alien-ml-mobile-design.md)): runs all 18 suites of
+    [`tests/ml_mobile/manifest.txt`](../tests/ml_mobile/manifest.txt) in parallel (manifest audit, strict
+    pure builds, `alien-fmt --check`, size caps, bit-exact kernel vectors across GCC/Clang
+    `-O0`/`-O2`/`-O3`/`-Os` for scalar/NEON/DotProd/I8MM under sanitizers, `qemu-aarch64`
+    `cortex-a53`/`cortex-a76`/`max`, wasm32 under Node/Bun,
+    container/plan/runtime/packer/tokenizer/mobile/Metal suites, the Whisper + Silero VAD v5 speech suite,
+    the SigLIP + CLIP vision suite, and the Alien-native `Q8_0` kernel suite).
   - **Additional Audits:** Dispatch/ISA/FMA/shipped-object/FP-env/footprint audits, container/plan validators (C vs Alien parity on prefix/TENSORS/PLAN/MEMPLAN fixtures), validator mutation self-check, and faulting guard canaries.
   - **Parallelism & Tier Knobs:** `MLM_TEST_JOBS=4`, `MLM_TEST_ARGS=--full` (or `--fast` for `-O2` only), `LLD`, `WASM_LD`, `LLVM_OBJDUMP`.
 - **`make test-os-hal`:**
-  - **Runner / Behavior:** `tests/run_os_hal_core_test.aln`, `tests/os/run_os_hal_leaf_test.aln`, `tests/os/run_os_hal_modularity_test.aln`, `tests/os/run_alienhal_platform_test.aln`, `tests/os/run_alienhal_rot_test.aln`, `tests/os/run_alienhal_bus_test.aln`, `tests/os/run_alienhal_brokers_test.aln`, `tests/os/run_alienhal_flash_test.aln`, `tests/os/run_alienhal_auth_rng_test.aln`, `tests/os/run_alienhal_drivers_test.aln`, `tests/os/run_alienhal_integration_test.aln`, `tests/os/run_os_hal_capstone_a64_test.aln` (optional `OS_HAL_A64_ARGS` such as `--require-a64-user --require-a64-link`), and `bench/alien_os/alienhal_bench.aln --check` (HW-HAL core API, layer-1 leaves, profile closures, firmware-table/Arm64 platform, Root-of-Trust / `BOOT-STAGE1` TPM CRB/TIS and OTP, embedded bus/read-only flash, model-first time/power/auth/RNG/consented-power brokers, v1 raw-flash reader/`boot-slot-read`/RAM `FsBackend`, `web_hal_bridge.mjs`, NVMe / overwritable `FsBackend` / joint NIC `LinkBackend` / Ring-3 xHCI/HID/`inputd`/sensor drivers, 4-leg cross-subsystem integration across desktop/networking/keystore/AlienFS, Capstone Unified AArch64 13-leaf Typed Alien-S GICv3/VirtIO-MMIO MIR/provenance/live parity + full Tier-2 EL1 kernel link gate, `examples/alien_os/hal/build_hal.aln` linked deltas, and Section 10 benchmark JSON/SVG/C11 parity check; `--no-build` skips the compile probes).
+  - **Runner / Behavior:** `tests/run_os_hal_core_test.aln`, `tests/os/run_os_hal_leaf_test.aln`,
+    `tests/os/run_os_hal_modularity_test.aln`, `tests/os/run_alienhal_platform_test.aln`,
+    `tests/os/run_alienhal_rot_test.aln`, `tests/os/run_alienhal_bus_test.aln`,
+    `tests/os/run_alienhal_brokers_test.aln`, `tests/os/run_alienhal_flash_test.aln`,
+    `tests/os/run_alienhal_auth_rng_test.aln`, `tests/os/run_alienhal_drivers_test.aln`,
+    `tests/os/run_alienhal_integration_test.aln`, `tests/os/run_os_hal_capstone_a64_test.aln` (optional
+    `OS_HAL_A64_ARGS` such as `--require-a64-user --require-a64-link`), and
+    `bench/alien_os/alienhal_bench.aln --check` (HW-HAL core API, layer-1 leaves, profile closures,
+    firmware-table/Arm64 platform, Root-of-Trust / `BOOT-STAGE1` TPM CRB/TIS and OTP, embedded bus/read-only
+    flash, model-first time/power/auth/RNG/consented-power brokers, v1 raw-flash reader/`boot-slot-read`/RAM
+    `FsBackend`, `web_hal_bridge.mjs`, NVMe / overwritable `FsBackend` / joint NIC `LinkBackend` / Ring-3
+    xHCI/HID/`inputd`/sensor drivers, 4-leg cross-subsystem integration across
+    desktop/networking/keystore/AlienFS, Capstone Unified AArch64 13-leaf Typed Alien-S GICv3/VirtIO-MMIO
+    MIR/provenance/live parity + full Tier-2 EL1 kernel link gate, `examples/alien_os/hal/build_hal.aln`
+    linked deltas, and Section 10 benchmark JSON/SVG/C11 parity check; `--no-build` skips the compile
+    probes).
   - **Parallelism & Tier Knobs:** none
 - **`make bench-alienhal`:**
   - **Runner / Behavior:** `bench/alien_os/alienhal_bench.aln` (full HW-HAL Section 10 benchmark suite against C11 `-O3` twin [`bench/alien_os/rivals/alienhal_c_ref.c`](../bench/alien_os/rivals/alienhal_c_ref.c), Typed Alien-S S2 seqlock leaf, Wasm32 `-O2`, linked-delta footprints, JSON + responsive Light/Dark SVGs)

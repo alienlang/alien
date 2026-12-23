@@ -185,7 +185,17 @@ Whenever an optimization touches x86-64 instruction encoding (`src/ir/xa_ir_asm_
 
 ### Diagnosing `make test-tv-x86` Failures After an Optimization
 
-- **`checkX64ElfStage3 returned false` (`rtClosure=false` or `rxCov=false`) in Leg 3C:** Your compiler or runtime change either emitted a new x86-64 encoding form inside a Tier-1 stub, emitted a new SSE2/Tier-2 opcode inside a Tier-2 stub, or added a call to a new Tier-2 runtime leaf. Never silence the check; either add the Tier-1 instruction semantics to [`X64Syntax.lean`](../../bench/verify/tv/x86/X64Syntax.lean) / [`X64Decode.lean`](../../bench/verify/tv/x86/X64Decode.lean) / [`X64Encode.lean`](../../bench/verify/tv/x86/X64Encode.lean) / [`X64Sem.lean`](../../bench/verify/tv/x86/X64Sem.lean), or audit and update [`X64Bridge.lean`](../../bench/verify/tv/x86/X64Bridge.lean) (`isKnownTier2LeafSym` for exact leaf symbols or `isValidSse2PrefixOp` / `decodeTier2StepFull` for validated Tier-2 opcodes) with positive and negative regressions in [`X64MutantsNeg.lean`](../../bench/verify/tv/x86/X64MutantsNeg.lean).
+- **`checkX64ElfStage3 returned false` (`rtClosure=false` or `rxCov=false`) in Leg 3C:** Your compiler or
+  runtime change either emitted a new x86-64 encoding form inside a Tier-1 stub, emitted a new SSE2/Tier-2
+  opcode inside a Tier-2 stub, or added a call to a new Tier-2 runtime leaf. Never silence the check;
+  either add the Tier-1 instruction semantics to
+  [`X64Syntax.lean`](../../bench/verify/tv/x86/X64Syntax.lean) /
+  [`X64Decode.lean`](../../bench/verify/tv/x86/X64Decode.lean) /
+  [`X64Encode.lean`](../../bench/verify/tv/x86/X64Encode.lean) /
+  [`X64Sem.lean`](../../bench/verify/tv/x86/X64Sem.lean), or audit and update
+  [`X64Bridge.lean`](../../bench/verify/tv/x86/X64Bridge.lean) (`isKnownTier2LeafSym` for exact leaf symbols
+  or `isValidSse2PrefixOp` / `decodeTier2StepFull` for validated Tier-2 opcodes) with positive and negative
+  regressions in [`X64MutantsNeg.lean`](../../bench/verify/tv/x86/X64MutantsNeg.lean).
 - **Branch-relaxation or `.text` offset mismatch in Leg 3C:** If you changed Pass-1 short-branch relaxation in `src/ir/xa_ir_asm_enc.aln`, sync the mirror helper in [`tests/tv/tv_x86_model_test.aln`](../../tests/tv/tv_x86_model_test.aln) (`dumpOpFixedSize` / `canShortBr`) so the non-circular compiler-MIR dump matches emitted bytes exactly.
 - **`BTBL2` / `BTBL3` or inter-segment layout failure:** Keep [`X64Elf.lean`](../../bench/verify/tv/x86/X64Elf.lean) fail-closed against forged raw sentinel/offset records (for example, `checkBtbl3TableAux` keys anonymous entries strictly on raw `lo32 == 1#32` and rejects mid-table zero fields).
 

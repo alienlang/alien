@@ -2,7 +2,12 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
-Complete reference for Alien's canonical builtins, **12 embedded public stdlib functions** (6 `pvec-*` + 6 safe lookup/parse helpers), **15 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), the standard **`Option`/`Result` libraries** ([`lib/result.aln`](../lib/result.aln), [`lib/result_io.aln`](../lib/result_io.aln)), and opt-in packages in [`lib/`](../lib/SCRIPTING.md). All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
+Complete reference for Alien's canonical builtins, **12 embedded public stdlib functions** (6 `pvec-*` + 6
+safe lookup/parse helpers), **15 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), the
+standard **`Option`/`Result` libraries** ([`lib/result.aln`](../lib/result.aln),
+[`lib/result_io.aln`](../lib/result_io.aln)), and opt-in packages in [`lib/`](../lib/SCRIPTING.md).
+All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox`
+(except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
 
 ## Table of Contents
 
@@ -71,7 +76,12 @@ Functions in Alien are **pure by default**. Any builtin tagged with a capability
 
 ## Declaration Forms: Traits & Constrained Generics
 
-Compile-time trait declarations, concrete implementations, and bounded generic function headers (see [Language Guide: Lightweight Traits & Constrained Generics](language-guide.md#lightweight-traits--constrained-generics-trait-impl) for full rules and rejection cases). Dispatch is resolved statically by monomorphization with no dictionaries, no vtables, and zero runtime overhead; the only runtime trait objects are explicit `(dyn Trait)` values built by `pack-dyn` (see [Language Guide: `dyn` Existentials](language-guide.md#dyn-existentials-dyn-pack-dyn)).
+Compile-time trait declarations, concrete implementations, and bounded generic function headers (see
+[Language Guide: Lightweight Traits & Constrained Generics](language-guide.md#lightweight-traits--constrained-generics-trait-impl)
+for full rules and rejection cases). Dispatch is resolved statically by monomorphization with no
+dictionaries, no vtables, and zero runtime overhead; the only runtime trait objects are explicit
+`(dyn Trait)` values built by `pack-dyn` (see
+[Language Guide: `dyn` Existentials](language-guide.md#dyn-existentials-dyn-pack-dyn)).
 
 - **`trait` *(decl)*:**
   - **Signature:** `(trait (Name a) [:super Super] (method ((p T) ...) -> R) ... (def m (params) -> R body...) ...)`
@@ -498,7 +508,12 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Cap:** `pure`
   - **Description:** Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`).
 
-**Multi-value returns & typed closures (`values`, `bind`/`mv-let`, `lambda`)**: Functions returning multiple values declare `-> (values T1 T2 ...)` (1-arg `(values T)` unifies with `T`), and callers destructure them with `(bind ((a T1) (b T2)) producer body...)` (`!` unique annotations are rejected in `bind` and `lambda`). Closures support `(lambda ((x T1) y) -> RetType body...)` with shadow-proof runtime guards on both compiled targets and in `alien-eval`. See [Language Guide: Data Types](language-guide.md#statically-checked-multiple-values-values--typed-bindmv-let).
+**Multi-value returns & typed closures (`values`, `bind`/`mv-let`, `lambda`)**: Functions returning multiple
+values declare `-> (values T1 T2 ...)` (1-arg `(values T)` unifies with `T`), and callers destructure them
+with `(bind ((a T1) (b T2)) producer body...)` (`!` unique annotations are rejected in `bind` and `lambda`).
+Closures support `(lambda ((x T1) y) -> RetType body...)` with shadow-proof runtime guards on both compiled
+targets and in `alien-eval`. See
+[Language Guide: Data Types](language-guide.md#statically-checked-multiple-values-values--typed-bindmv-let).
 
 ### Higher-Order Call, Parsing, Formatting, Error Trapping & I/O (`15`)
 
@@ -578,7 +593,11 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
 - **Length-indexed vectors (`(vec T N)`)**:
   - Records a literal or generic element count on a flat vector annotation (`(vec f64 4)` or `(def (dot N) ((a (vec f64 N)) (b (vec f64 N))) -> f64 ...)`).
   - Checked once at function entry (including equal-length checks across parameters sharing `N`); `-O2` elides constant and proven in-range loop bounds checks, including across `def-` helpers (see [Length-Indexed Vectors](language-guide.md#length-indexed-vectors-vec-t-n) and [Polymorphic Length Parameters](language-guide.md#polymorphic-length-parameters-f64-vec-n)).
-- **Fixed-arity heterogeneous tuples (`(tuple T1 T2 ...)`)**: Erased at runtime to a flat `vec` guarded by `tup:N` (`vecp` + `vec-len == N`). `(vec ...)` and `#(...)` check positional element types and exact arity; constant-index reads/writes (`vec-ref`, `at`, `vec-get-or`, `vec-set`, `put`, including negative indices) infer the exact slot type `Tk` and reject out-of-bounds indices at compile time (see [Language Guide: Fixed-Arity Heterogeneous Tuples](language-guide.md#fixed-arity-heterogeneous-tuples-tuple)).
+- **Fixed-arity heterogeneous tuples (`(tuple T1 T2 ...)`)**: Erased at runtime to a flat `vec` guarded by
+  `tup:N` (`vecp` + `vec-len == N`). `(vec ...)` and `#(...)` check positional element types and exact
+  arity; constant-index reads/writes (`vec-ref`, `at`, `vec-get-or`, `vec-set`, `put`, including negative
+  indices) infer the exact slot type `Tk` and reject out-of-bounds indices at compile time (see
+  [Language Guide: Fixed-Arity Heterogeneous Tuples](language-guide.md#fixed-arity-heterogeneous-tuples-tuple)).
 
 - **[`#(...)`](../src/air/xa_air_lower_expr.aln#L33):**
   - **Signature:** `#(e1 e2 ...)`
@@ -793,9 +812,19 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 
 ## 4. Packed SIMD Vectors & Native IEEE-754 `f64`
 
-Every packed vector name also takes an optional length, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)`, written as a literal or as a length parameter declared in a generic header, annotating a statically known or statically shared element count without changing the representation or the available operations (see [Language Guide: Length-Indexed Vectors](language-guide.md#length-indexed-vectors-vec-t-n) and [Polymorphic Length Parameters](language-guide.md#polymorphic-length-parameters-f64-vec-n)).
+Every packed vector name also takes an optional length, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`,
+`(i32-vec N)`, `(u8-vec N)`, written as a literal or as a length parameter declared in a generic header,
+annotating a statically known or statically shared element count without changing the representation or the
+available operations (see
+[Language Guide: Length-Indexed Vectors](language-guide.md#length-indexed-vectors-vec-t-n) and
+[Polymorphic Length Parameters](language-guide.md#polymorphic-length-parameters-f64-vec-n)).
 
-All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) in-place updates on affine unique `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`). Runtime CPUID+XGETBV gates 256-bit AVX2+FMA3 kernels with SSE2 fallbacks on x86-64 (128-bit NEON on AArch64), and reductions over `>= 128 KB` vectors (`f64-vec-sum`/`-dot`, `f32-vec-sum`/`-dot`) use a fixed **4-chunk summation order**, so results are deterministic across core counts and the sandbox.
+All packed SIMD vectors support `len`, `at`, and `put` (with guarded
+[`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) in-place updates on affine unique `!i64-vec`,
+`!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`). Runtime CPUID+XGETBV gates 256-bit AVX2+FMA3 kernels with
+SSE2 fallbacks on x86-64 (128-bit NEON on AArch64), and reductions over `>= 128 KB` vectors
+(`f64-vec-sum`/`-dot`, `f32-vec-sum`/`-dot`) use a fixed **4-chunk summation order**, so results are
+deterministic across core counts and the sandbox.
 
 ### Packed `i64-vec` (`7`)
 
@@ -970,7 +999,12 @@ Explicit fused arithmetic and half-precision conversions are pure (`--caps none`
 
 ### Pinned Read-Only Byte Views (`ext-bytes`, `16` pure + `1` `!ffi`)
 
-Immutable, read-only 48-byte byte-view descriptors (heap kind `64`) backed either by an immutable heap `str` (`ext-bytes-from-str`, portable across x86-64, AArch64, and `wasm32`) or by a per-thread pinned native host memory mapping (`ffi-ext-bytes-wrap`, `!ffi` only, compile-time error on `wasm32`). All `ext-bytes-*` accessors are pure (`--caps none`) and check type, owner/liveness, and overflow-safe bounds (uniformly rejecting negative offsets) before reading. `ext-bytes` values are not hashable as HAMT map keys (`rt_val_hash` traps `ext-bytes: not-hashable`) and use identity-only `equal`.
+Immutable, read-only 48-byte byte-view descriptors (heap kind `64`) backed either by an immutable heap `str`
+(`ext-bytes-from-str`, portable across x86-64, AArch64, and `wasm32`) or by a per-thread pinned native host
+memory mapping (`ffi-ext-bytes-wrap`, `!ffi` only, compile-time error on `wasm32`). All `ext-bytes-*`
+accessors are pure (`--caps none`) and check type, owner/liveness, and overflow-safe bounds (uniformly
+rejecting negative offsets) before reading. `ext-bytes` values are not hashable as HAMT map keys
+(`rt_val_hash` traps `ext-bytes: not-hashable`) and use identity-only `equal`.
 
 - **`ext-bytes-p`:** `(ext-bytes-p x) -> bool` (pure). True iff `x` is an `ext-bytes` descriptor.
 - **`ext-bytes-from-str`:** `(ext-bytes-from-str s) -> ext-bytes` (pure). Zero-copy heap-backed view over immutable `str` `s` (length `<= 2^30`).
@@ -987,12 +1021,22 @@ Immutable, read-only 48-byte byte-view descriptors (heap kind `64`) backed eithe
 - **`ext-bytes-f32-l2-at`:** `(ext-bytes-f32-l2-at v byte-off q dim) -> f64` (pure). Unaligned little-endian `f32` squared L2 distance over `v[byte-off .. byte-off + dim*4)` against `f32-vec` `q` (`0 <= dim <= min(len(q), 2^28)`), using AVX2+FMA on x86-64, NEON on AArch64, and portable scalar on `wasm32` (with unboxed `nogc` box elision).
 - **`ext-bytes-f32-dot-batch`:** `(ext-bytes-f32-dot-batch q v base-off dim stride ids off cnt out) -> f64-vec` (pure, FBIP on `!f64-vec` `out`). 4-row simultaneous AVX2+FMA / NEON gather-dot over an `ext-bytes` `f32` slab (`v[base-off + 4*ids[off+i]*stride .. + 4*dim)` for `0 <= i < cnt`) written into `out[0..cnt)`. Type-checks all 9 operands before owner/liveness checks, verifies overflow-safe per-row bounds, and charges sandbox fuel.
 - **`ext-bytes-f32-certify-slab`:** `(ext-bytes-f32-certify-slab v byte-off n-nodes dim check-cosine) -> bool` (pure). Zero-allocation AVX2+FMA / NEON / scalar validator verifying all `n-nodes * dim` IEEE-754 `f32` lanes at `v[byte-off..)` are finite, non-`-0.0`, and `|x| <= 2^30`, plus exact cosine unit-norm `[0.999999, 1.000001]` (`== 1.0` for `dim == 1`) with dimension-scaled boundary fallback to exact left-to-right `f64` accumulation when `check-cosine != 0`.
-- **`ext-bytes-f32-beam-search`:** `(ext-bytes-f32-beam-search q v meta s) -> f64-vec` (pure, FBIP on `!f64-vec` `s`). Native zero-allocation layer-0 HNSW CSR beam search directly over `ext-bytes` (`meta`: 9-lane `i64-vec` `[vec-off, dim, n, l0-off, l0-nbr, e0, pk-off, start-u, ef]`, `s`: scratch/result `f64-vec` with `s[2] = ccap`), using 4-row AVX2+FMA / NEON gather-dot with deterministic `(dist ASC, pk ASC)` tie admission, upfront overflow-safe `udiv` section checks, and per-hop sandbox fuel accounting.
+- **`ext-bytes-f32-beam-search`:** `(ext-bytes-f32-beam-search q v meta s) -> f64-vec` (pure, FBIP on
+  `!f64-vec` `s`). Native zero-allocation layer-0 HNSW CSR beam search directly over `ext-bytes` (`meta`:
+  9-lane `i64-vec` `[vec-off, dim, n, l0-off, l0-nbr, e0, pk-off, start-u, ef]`, `s`: scratch/result
+  `f64-vec` with `s[2] = ccap`), using 4-row AVX2+FMA / NEON gather-dot with deterministic
+  `(dist ASC, pk ASC)` tie admission, upfront overflow-safe `udiv` section checks, and per-hop sandbox fuel
+  accounting.
 - **`ffi-ext-bytes-wrap`:** `(ffi-ext-bytes-wrap slot-tok) -> ext-bytes` (`!ffi`, native only). Construct a host-mapped `ext-bytes` descriptor for a canonical live slot token registered on the calling host thread via `<pfx>alien_ext_bytes_register`.
 
 ### Foreign Memory 64-Bit & Pointer Loads/Stores (`!ffi`, `6`)
 
-Null-checked (`ptr != 0` and `ptr + off != 0`) and wrap-checked little-endian foreign memory scalar builtins (see [Multi-Target & FFI](multi-target.md#foreign-memory-builtins-ffi-) for the full `ffi-*` family). Every `ptr` argument unboxes via `rt_ffi_val_to_u64` on the slow path so unsigned 64-bit addresses including ARM64/Android TBI bit-63-set heap pointers (`0xb4...`) are accepted without sign-extension or truncation. Reads that return values `>= 2^60` allocate an exact non-negative `BigInt` on the GC heap and are GC-safepointed.
+Null-checked (`ptr != 0` and `ptr + off != 0`) and wrap-checked little-endian foreign memory scalar builtins
+(see [Multi-Target & FFI](multi-target.md#foreign-memory-builtins-ffi-) for the full `ffi-*` family).
+Every `ptr` argument unboxes via `rt_ffi_val_to_u64` on the slow path so unsigned 64-bit addresses including
+ARM64/Android TBI bit-63-set heap pointers (`0xb4...`) are accepted without sign-extension or truncation.
+Reads that return values `>= 2^60` allocate an exact non-negative `BigInt` on the GC heap and are
+GC-safepointed.
 
 - **[`ffi-read-i64`](../src/air/rt/xa_air_rt_pal_ffi.aln):**
   - **Signature:** `(ffi-read-i64 ptr off)` (`int int -> int`)
@@ -1021,7 +1065,12 @@ Null-checked (`ptr != 0` and `ptr + off != 0`) and wrap-checked little-endian fo
 
 ### Per-Thread GC-Rooted FFI Library Handles (`!ffi`, `8`)
 
-Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit process-unique atomic generations) for `--lib` C-ABI and `wasm32` libraries. Fail closed in Tier-1 sandboxes, parallel pool workers, and ACR green actors; `alien_lib_thread_detach` returns busy (`-1`) while live or busy handles remain on the thread; any trapping `export-c` call automatically poisons busy handles on unwind (native `rt_ffi_set_last_err_val`, `wasm32` `rt_wasm_reset_state`, and `wasm32` EH catch blocks) without touching idle sibling handles.
+Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit process-unique atomic
+generations) for `--lib` C-ABI and `wasm32` libraries. Fail closed in Tier-1 sandboxes, parallel pool
+workers, and ACR green actors; `alien_lib_thread_detach` returns busy (`-1`) while live or busy handles
+remain on the thread; any trapping `export-c` call automatically poisons busy handles on unwind (native
+`rt_ffi_set_last_err_val`, `wasm32` `rt_wasm_reset_state`, and `wasm32` EH catch blocks) without touching
+idle sibling handles.
 
 - **[`ffi-handle-new`](../src/xa_air_rt_pal_lib.aln):**
   - **Signature:** `(ffi-handle-new val)`
@@ -1065,9 +1114,20 @@ Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit p
 ### IEEE-754 Bit Casts (`4`)
 
 `f64->bits`, `bits->f64`, `f64->f32-bits`, and `f32-bits->f64` are pure (`--caps none`) IEEE-754 bit-cast primitives for binary64 and binary32 values:
-- **Exact representation:** For 64-bit casts, values below `2^60` are fixnums and values from `2^60` up are BigInts (static type `int`; `(f64->bits 1.0)` is `4607182418800017408`, `(f64->bits -0.0)` is `9223372036854775808`). For 32-bit casts, `(f64->f32-bits x)` rounds `x` to IEEE-754 single precision and returns its unsigned 32-bit pattern in `[0, 2^32 - 1]` as a fixnum (`i64`), and `(f32-bits->f64 bits)` reinterprets the low 32 bits of an exact integer as an IEEE-754 `f32` and promotes it to `f64`. Signed zeros, subnormals, infinities, and NaNs preserve IEEE-754 semantics across all targets.
+- **Exact representation:** For 64-bit casts, values below `2^60` are fixnums and values from `2^60` up are
+  BigInts (static type `int`; `(f64->bits 1.0)` is `4607182418800017408`, `(f64->bits -0.0)` is
+  `9223372036854775808`). For 32-bit casts, `(f64->f32-bits x)` rounds `x` to IEEE-754 single precision and
+  returns its unsigned 32-bit pattern in `[0, 2^32 - 1]` as a fixnum (`i64`), and `(f32-bits->f64 bits)`
+  reinterprets the low 32 bits of an exact integer as an IEEE-754 `f32` and promotes it to `f64`.
+  Signed zeros, subnormals, infinities, and NaNs preserve IEEE-754 semantics across all targets.
 - **Errors:** `f64->bits` and `f64->f32-bits` raise `expected an f64 value, got <type>` on non-floats; `bits->f64` raises `Expected integer` on non-integers and `bits->f64 expects an integer from 0 to 18446744073709551615` outside `[0, 2^64 - 1]`; `f32-bits->f64` raises `Expected integer` on non-integers.
-- **Inline codegen & proof status:** `-O1`/`-O2` lower all four inline on their unboxed/fixnum fast paths (x86-64 `movq`/`cvtsd2ss`/`cvtss2sd`, AArch64 `fmov`/`fcvt`, Wasm32 `f32.demote_f64`/`f64.promote_f32`/`i32.reinterpret_f32`/`f32.reinterpret_i32`), calling runtime for first-class closure uses, BigInt boxing on `f64->bits`, BigInt inputs on direct `f32-bits->f64` (`rt_w1d_val_to_low_u64`), and runtime type-error slow paths on direct `f64->f32-bits`, `f64->bits`, and `bits->f64` ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify` currently reject all four.
+- **Inline codegen & proof status:** `-O1`/`-O2` lower all four inline on their unboxed/fixnum fast paths
+  (x86-64 `movq`/`cvtsd2ss`/`cvtss2sd`, AArch64 `fmov`/`fcvt`, Wasm32
+  `f32.demote_f64`/`f64.promote_f32`/`i32.reinterpret_f32`/`f32.reinterpret_i32`), calling runtime for
+  first-class closure uses, BigInt boxing on `f64->bits`, BigInt inputs on direct `f32-bits->f64`
+  (`rt_w1d_val_to_low_u64`), and runtime type-error slow paths on direct `f64->f32-bits`, `f64->bits`, and
+  `bits->f64` ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify`
+  currently reject all four.
 
 - **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1402):**
   - **Signature:** `(f64->bits x)`
@@ -1593,7 +1653,12 @@ Pure (`--caps none`) Castagnoli CRC32C, IEEE 802.3 CRC-32, and RFC 1950 Adler-32
   - **Cap:** `pure`
   - **Description:** Combine two canonical RFC 1950 Adler-32 checksums where `adler2` is the suffix checksum of `len2 >= 0` bytes computed from seed `1`, returning `i64` (rejects non-canonical states and negative `len2`).
 - **Hardware acceleration control (`ALIEN_NO_HW_MEDIA`):**
-  - On Linux, Android, and Apple x86-64/AArch64 targets, setting `ALIEN_NO_HW_MEDIA=1` disables the SIMD/PMULL/PCLMULQDQ/VPCLMULQDQ/AVX-512 leaves and forces the portable fallbacks; on Linux and Android x86-64, setting `ALIEN_NO_HW_MEDIA=2` disables AVX2, VPCLMULQDQ, AVX-512F, and AVX-512DQ leaves (bits 2, 4, 5, and 6) to exercise SSSE3 and 128-bit SSE PCLMULQDQ, and setting `ALIEN_NO_HW_MEDIA=3` disables VPCLMULQDQ, AVX-512F, and AVX-512DQ leaves (bits 4, 5, and 6) while keeping AVX2 and 128-bit PCLMULQDQ enabled. Windows uses the portable path.
+  - On Linux, Android, and Apple x86-64/AArch64 targets, setting `ALIEN_NO_HW_MEDIA=1` disables the
+    SIMD/PMULL/PCLMULQDQ/VPCLMULQDQ/AVX-512 leaves and forces the portable fallbacks; on Linux and Android
+    x86-64, setting `ALIEN_NO_HW_MEDIA=2` disables AVX2, VPCLMULQDQ, AVX-512F, and AVX-512DQ leaves (bits 2,
+    4, 5, and 6) to exercise SSSE3 and 128-bit SSE PCLMULQDQ, and setting `ALIEN_NO_HW_MEDIA=3` disables
+    VPCLMULQDQ, AVX-512F, and AVX-512DQ leaves (bits 4, 5, and 6) while keeping AVX2 and 128-bit PCLMULQDQ
+    enabled. Windows uses the portable path.
 - **`bytes-find-byte-in`:**
   - **Signature:** `(bytes-find-byte-in s start end ch)`
   - **Cap:** `pure`
@@ -1955,12 +2020,25 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Signature:** `(bytes-modexp-ct base exp mod)`
   - **Cap:** `pure`
   - **Description:** Constant-time Montgomery modular exponentiation `(base ^ exp) mod mod` over big-endian unsigned byte strings (`0 <= len(base), len(exp) <= 512`, `1 <= len(mod) <= 512`, odd `mod >= 3`), returning an exact `len(mod)`-byte big-endian string (left zero-padded). Uses a 5-bit fixed window (`32` entries) for exponents `>= 16 B` (`mlen <= 256 B`, else 4-bit `16` entries) with constant-time linear masked table gather and fast 64-bit-per-step constant-time `R mod N` setup (zero `div`, zero secret branches or secret-indexed memory accesses w.r.t. `base`, `exp`, and `mod` values for valid moduli; byte lengths and modulus validity are public), and wipes both the full `12,864 B` scratch buffer and `15 KiB` of dead callee stack frames via `store-rel` + `fence` before return. Invalid types, lengths, even moduli, or `mod < 3` are fatal. Requires more than `18 KiB` of stack headroom above `TC[504]` on native targets (or above `shadow_soft` on Wasm32) before starting work; callers on small native pthread stacks (such as `16 KiB` or `32 KiB` pthreads) raise `Stack overflow` cleanly before computation or allocation.
-  - **Hardware Dispatch:** x86-64 Linux ELF, `--lib` / `--out-obj`, and JIT builds dispatch to 3 tiers (`--ct-leaf` audited, full GPR/ZMM/flag scrub; `ALIEN_NO_HW_MOD` overrides apply in standalone ELF and JIT processes): (1) AVX-512F+DQ+IFMA+VL radix-2^52 ZMM leaves (`rt_mont_amm_ifma20_hw` for `64..128 B` moduli, `rt_mont_amm_ifma40_hw` for `129..256 B` moduli, `rt_mont_gather_zmm_hw` 32-entry gather, with pure-ZMM Kogge-Stone carry normalization and fused `nsqr + mul` window steps); (2) BMI2+ADX+AVX2 SOS multiply/squaring and 256-bit table-gather leaves (`ALIEN_NO_HW_MOD=2`, non-IFMA x86-64 CPUs, small `< 64 B` moduli, and `257..512 B` moduli); (3) portable 64-bit CIOS runtime (`ALIEN_NO_HW_MOD=1`, AArch64, Windows, Wasm32).
+  - **Hardware Dispatch:** x86-64 Linux ELF, `--lib` / `--out-obj`, and JIT builds dispatch to 3 tiers
+    (`--ct-leaf` audited, full GPR/ZMM/flag scrub; `ALIEN_NO_HW_MOD` overrides apply in standalone ELF and
+    JIT processes): (1) AVX-512F+DQ+IFMA+VL radix-2^52 ZMM leaves (`rt_mont_amm_ifma20_hw` for `64..128 B`
+    moduli, `rt_mont_amm_ifma40_hw` for `129..256 B` moduli, `rt_mont_gather_zmm_hw` 32-entry gather, with
+    pure-ZMM Kogge-Stone carry normalization and fused `nsqr + mul` window steps); (2) BMI2+ADX+AVX2 SOS
+    multiply/squaring and 256-bit table-gather leaves (`ALIEN_NO_HW_MOD=2`, non-IFMA x86-64 CPUs, small
+    `< 64 B` moduli, and `257..512 B` moduli); (3) portable 64-bit CIOS runtime (`ALIEN_NO_HW_MOD=1`,
+    AArch64, Windows, Wasm32).
 - **[`bytes-modexp-ct-x2`](../src/air/rt/xa_air_rt_w1_data_modexp.aln#L944):**
   - **Signature:** `(bytes-modexp-ct-x2 b1 e1 m1 b2 e2 m2)`
   - **Cap:** `pure`
   - **Description:** Constant-time dual-modulus modular exponentiation returning `(b1 ^ e1 mod m1) || (b2 ^ e2 mod m2)` as a single `(len(m1) + len(m2))`-byte big-endian string (standard RSA-2048 / RSA-4096 CRT pair accelerator, bit-identical to `(cat (bytes-modexp-ct b1 e1 m1) (bytes-modexp-ct b2 e2 m2))`). Enforces identical fail-closed domain, type, sandbox-fuel (symmetric lockstep cost when lockstep applies), `18 KiB` stack-headroom, and `15 KiB` dead-frame wipe guarantees on both halves, supporting arbitrary independent base/exponent/modulus byte lengths (`0..512 B`, odd `m1, m2 >= 3`).
-  - **Hardware Dispatch:** On x86-64 with AVX-512F+DQ+IFMA+VL and balanced `64..128 B` halves (`len(e1), len(e2) >= 1` with `max(elen) <= 2 * min(elen)`, covering RSA-1024/2048 CRT), executes both halves in lockstep via two independent 3-ZMM radix-2^52 pipelines (`rt_mont_amm_ifma20_x2_hw` + dual-index `rt_mont_gather_zmm_hw`, `--ct-leaf` audited) in an isolated `noinline` `12,864 B` stack frame (`rt_w1d_modexp_x2_ifma_run`); for `> 128 B` moduli (RSA-4096 CRT uses 1x 40x52 IFMA52 per half), skewed pairs, `ALIEN_NO_HW_MOD=2`, `ALIEN_NO_HW_MOD=1`, or non-x86-64 targets, executes both halves sequentially via `rt_w1d_modexp_raw` without stacking frames.
+  - **Hardware Dispatch:** On x86-64 with AVX-512F+DQ+IFMA+VL and balanced `64..128 B` halves
+    (`len(e1), len(e2) >= 1` with `max(elen) <= 2 * min(elen)`, covering RSA-1024/2048 CRT), executes both
+    halves in lockstep via two independent 3-ZMM radix-2^52 pipelines (`rt_mont_amm_ifma20_x2_hw` +
+    dual-index `rt_mont_gather_zmm_hw`, `--ct-leaf` audited) in an isolated `noinline` `12,864 B` stack
+    frame (`rt_w1d_modexp_x2_ifma_run`); for `> 128 B` moduli (RSA-4096 CRT uses 1x 40x52 IFMA52 per half),
+    skewed pairs, `ALIEN_NO_HW_MOD=2`, `ALIEN_NO_HW_MOD=1`, or non-x86-64 targets, executes both halves
+    sequentially via `rt_w1d_modexp_raw` without stacking frames.
 - **[`i64-vec-ntt`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L1093):**
   - **Signature:** `(i64-vec-ntt v mode o n)`
   - **Cap:** `pure`
@@ -2126,7 +2204,19 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Cap:** `!ffi`
   - **Description:** Zero-copy stack-only RFC 5869 HKDF-SHA256 and RFC 8446 / RFC 9001 TLS 1.3 & QUIC `HKDF-Expand-Label` (`prk-len >= 32`, `okm-len <= 8160`, `1 <= label-len <= 249`, `ctx-len <= 255`) with zero heap allocation, single-midstate multi-block streaming, overlap validation (`-1`), and DSE-immune stack scrub.
 
-- The AEAD and block-cipher builtins (`bytes-aes128-*`, `bytes-aes256-cbc-*`, `bytes-aes256-ecb-*`, `bytes-aes256-gcm-*`, `bytes-aes256-gcm-siv-*`, `bytes-chacha20-poly1305-*`), the `secret-slot-*` builtins, the 38 zero-copy `ffi-*` crypto builtins (one-shot AEAD/open-noclobb/SHA-256/HMAC-SHA256/HMAC-trunc/AES-ECB/ChaCha20, pre-expanded AES-128/256 ECB/GCM contexts, and HKDF-SHA256), `bytes-hkdf-sha256-{expand,expand-label}`, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, `bytes-hmac-sha256-init`/`bytes-hmac-sha256-mac`, `bytes-sha256-midstate`/`bytes-sha256-compress`/`bytes-sha256-from-midstate`, `bytes-modexp-ct`, `bytes-modexp-ct-x2`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` (and non-bound entries fail closed in `alien-eval`; `bytes-sha256-slice`, `bytes-chacha20-block`, `bytes-chacha20-xor`, `bytes-hkdf-sha256-{expand,expand-label}`, and `secret-slot-aes{128,256}-ecb{,-into}` / `secret-slot-aes128-{ecb-u64,hp-mask5}` are bound in `alien-eval`).
+- The AEAD and block-cipher builtins (`bytes-aes128-*`, `bytes-aes256-cbc-*`, `bytes-aes256-ecb-*`,
+  `bytes-aes256-gcm-*`, `bytes-aes256-gcm-siv-*`, `bytes-chacha20-poly1305-*`), the `secret-slot-*`
+  builtins, the 38 zero-copy `ffi-*` crypto builtins (one-shot
+  AEAD/open-noclobb/SHA-256/HMAC-SHA256/HMAC-trunc/AES-ECB/ChaCha20, pre-expanded AES-128/256 ECB/GCM
+  contexts, and HKDF-SHA256), `bytes-hkdf-sha256-{expand,expand-label}`, five Keccak builtins,
+  `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`,
+  `bytes-hmac-sha256-init`/`bytes-hmac-sha256-mac`,
+  `bytes-sha256-midstate`/`bytes-sha256-compress`/`bytes-sha256-from-midstate`, `bytes-modexp-ct`,
+  `bytes-modexp-ct-x2`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` (and
+  non-bound entries fail closed in `alien-eval`; `bytes-sha256-slice`, `bytes-chacha20-block`,
+  `bytes-chacha20-xor`, `bytes-hkdf-sha256-{expand,expand-label}`, and
+  `secret-slot-aes{128,256}-ecb{,-into}` / `secret-slot-aes128-{ecb-u64,hp-mask5}` are bound in
+  `alien-eval`).
 - The TLS 1.3 stack in [`lib/acr_tls.aln`](../lib/acr_tls.aln) uses the AEAD builtins for record protection and [`lib/acr_tls_psk.aln`](../lib/acr_tls_psk.aln) for RFC 8446 session tickets.
 
 ---
@@ -2214,7 +2304,14 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
 
 ### Unboxed 64-Bit Wrapping Arithmetic (`25`)
 
-Pure (`--caps none`) unsigned 64-bit wrapping ALU builtins operating over exact integers (`int`, where `i64 <: int`) modulo `2^64` (see [Native Unboxed `u64` ALU Design](designs/compiler/alien-u64-design.md)). Inside straight-line code, `if`/`cond` joins, public `def` and private `def-` loops (including entry-guarded loops and unaligned 64-bit loads `bytes-u64-at`, `u8-vec-u64-at`, and `slice-u64-at`), and closed-world `def-` helper calls at `-O2`, AIR-H to AIR-L keeps `u64` values in raw untraced `i64` registers with zero BigInt heap allocations and materializes exact integers (`[0, 2^64 - 1]`) only on escape. Non-integer arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by zero` when `(b mod 2^64) == 0`. All 25 builtins are modeled bit-exactly in `alien-lean` (`UInt64`).
+Pure (`--caps none`) unsigned 64-bit wrapping ALU builtins operating over exact integers (`int`, where
+`i64 <: int`) modulo `2^64` (see [Native Unboxed `u64` ALU Design](designs/compiler/alien-u64-design.md)).
+Inside straight-line code, `if`/`cond` joins, public `def` and private `def-` loops (including entry-guarded
+loops and unaligned 64-bit loads `bytes-u64-at`, `u8-vec-u64-at`, and `slice-u64-at`), and closed-world
+`def-` helper calls at `-O2`, AIR-H to AIR-L keeps `u64` values in raw untraced `i64` registers with zero
+BigInt heap allocations and materializes exact integers (`[0, 2^64 - 1]`) only on escape. Non-integer
+arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by zero` when
+`(b mod 2^64) == 0`. All 25 builtins are modeled bit-exactly in `alien-lean` (`UInt64`).
 
 - **`u64`** ([`rt_b_u64`](../src/air/rt/xa_air_rt_w1_data.aln#L702)): `(u64 x) -> int` (`pure`). Reduce exact integer `x` modulo `2^64` into `[0, 2^64 - 1]`.
 - **`u64->i64`** ([`rt_b_u64_to_i64`](../src/air/rt/xa_air_rt_w1_data.aln#L703)): `(u64->i64 x) -> int` (`pure`). Reinterpret `x mod 2^64` as signed two's-complement 64-bit integer in `[-2^63, 2^63 - 1]` (feeds `i64-vec-set` unboxed).
@@ -2337,7 +2434,12 @@ Compile with `--acr --lib-dir lib`. These are imports, not additional builtins:
   - `PoolErrReset0` reports a transport failure before any response byte. `PoolErrReset` reports a transport failure or premature EOF after the response started and is never retried. Other failures are `PoolErrInvalid`, `PoolErrTrust`, `PoolErrConnect` (plaintext dial), `PoolErrTlsOrConnect` (TLS connector, never retried), `PoolErrTimeout`, `PoolErrHeadTooLarge`, `PoolErrBodyTooLarge`, `PoolErrProtocol` (including `101 Switching Protocols`), `PoolErrBusy`, and `PoolErrClosed`.
   - The pool retains up to 256 origin keys. At capacity it evicts an origin with no in-flight requests or waiters, or returns `PoolErrBusy` if all keys are in use. Maintenance drops expired tickets and origins with no remaining state.
 - [`web.client_core`](../lib/web/client_core.aln) (pure, `--caps none --strict-types`, `wasm32`) and [`web.client`](../lib/web/client.aln) (`--acr --strict-types`): resilient outbound HTTP/1.1+TLS client over `acr_http_pool/http-pool-request-pinned-ex`, `web.webhook_core`, `web.tls_trust`, and `web.otel`:
-  - **Config, request & error types:** `CLIENT-MAX-BREAKERS`, `ClientCfg`, `client-cfg-default`, `client-cfg-validate`, `client-plan-with-loopback`, `ClientReq`, `ClientErr` (`Invalid`, `Ssrf`, `Dns`, `Redirect`, `Timeout`, `Network`, `Tls`, `Protocol`, `TooLarge`, `CircuitOpen`, `Busy`, `Stopped`), `ClientResult` (`ClientOk`, `ClientFail`), `client-req-validate`, `client-redirect-next`, `client-retry-next`, `client-normalize-ip`, `client-validate-ips`, `client-pick-ipv4`, `client-phys-key`, `client-traceparent-header`.
+  - **Config, request & error types:** `CLIENT-MAX-BREAKERS`, `ClientCfg`, `client-cfg-default`,
+    `client-cfg-validate`, `client-plan-with-loopback`, `ClientReq`, `ClientErr` (`Invalid`, `Ssrf`, `Dns`,
+    `Redirect`, `Timeout`, `Network`, `Tls`, `Protocol`, `TooLarge`, `CircuitOpen`, `Busy`, `Stopped`),
+    `ClientResult` (`ClientOk`, `ClientFail`), `client-req-validate`, `client-redirect-next`,
+    `client-retry-next`, `client-normalize-ip`, `client-validate-ips`, `client-pick-ipv4`,
+    `client-phys-key`, `client-traceparent-header`.
   - **Circuit breaker & gate transitions:** `Breaker`/`Probe` (`breaker-new`, `breaker-admit`, `breaker-record`, `breaker-tick`, `breaker-outcome-of`) and pure gate state (`gate-state-new`, `gate-reserve`, `gate-cancel`, `gate-handoff-call`, `gate-release-dead-resv`, `gate-assign-worker`, `gate-hop-admit`, `gate-hop-done`, `gate-free`, `gate-wedge-worker`, `gate-reap-dead-wedged`, `gate-tick`).
   - **ACR shell:** `client-start(cfg, ca)` (`!io !actors !fs-ro !try`), `client-request(c, req)` (`!io !actors !fs-ro !try`), `client-stop(c, deadline-ms)` (idempotent drain, `!io !actors !try`), `client-stats(c)` (`!io !actors`), and env-gated `client-start-with-hooks` (`ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1`).
 - [`acr_cluster`](../lib/acr_cluster.aln):
@@ -2367,7 +2469,12 @@ Compile with `--lib-dir lib` (`mvc.admin` also needs `--acr`). These are imports
 
 ## 9. Live W^X JIT & Hardened Sandboxes (`4`)
 
-All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compiler (e.g., running under `--jit-aln` or a binary compiled with the JIT runtime). Inside any sandbox, `xa-jit-call`, nested `xa-jit-sandbox*`, and `xa-try` (`"xa-try is not available inside a sandbox"`) are unconditionally refused, and host-callable JIT/sandbox entry functions reject affine unique (`!T`) parameters. For Tier 1 W^X and Tier 2 `seccomp-bpf` guarantees, see [Verification & Security](verification-and-security.md#6-hardened-wx-sandboxing-tier-1--tier-2).
+All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compiler (e.g., running under
+`--jit-aln` or a binary compiled with the JIT runtime). Inside any sandbox, `xa-jit-call`, nested
+`xa-jit-sandbox*`, and `xa-try` (`"xa-try is not available inside a sandbox"`) are unconditionally refused,
+and host-callable JIT/sandbox entry functions reject affine unique (`!T`) parameters. For Tier 1 W^X and
+Tier 2 `seccomp-bpf` guarantees, see
+[Verification & Security](verification-and-security.md#6-hardened-wx-sandboxing-tier-1--tier-2).
 
 - **[`xa-jit-call`](../src/air/rt/xa_air_rt_w2_sb_iso.aln#L472):**
   - **Signature:** `(xa-jit-call forms fn-name args)`
@@ -3396,8 +3503,18 @@ Server-driven reactive views over `defview` `SafeHtml` and the live-ns `mvc.stre
   - Events: `(live-event-parse schema form body-len)`, `live-event-check`, `(live-event-admit state inst ev)`, `live-ev-str` / `-int` / `-bool`, `live-schema-check`, `live-state-commit`.
   - Wire: `(live-channel key mount inst uid sid)`, `live-channel-ok-p`, `live-gcra`, `live-op->stream-op`, `live-framed-bytes`, `live-render-json`, `live-wire-event-body`, `live-client-js`, `live-client-ev-js`.
 - **[`mvc.live_diff`](../lib/mvc/live_diff.aln)** (`pure`, wasm32): `(live-diff-snaps old new)` (bounded keyed patch: per-op, collapsed per region, one top update, or `LivePatchResync`), `(live-diff old tree schema cap)`, `live-patch-ops`, `live-patch-op-count`, `live-html-children`, `live-element-key`.
-- **[`mvc.live_registry`](../lib/mvc/live_registry.aln)** (`!io !actors !try !fs-ro`): `LiveCfg` with `live-cfg-default`, `live-cfg-validate`, `(live-cfg-check-view cfg state-cap render-cap)`; `(live-registry-start cfg broker)`, `live-registry-start-lane`, `live-registry-drain`, `live-registry-stop`, `live-registry-revoke-sid!`, `live-registry-revoke-uid!`, `live-revoke` / `live-revoke-hook` (the on-revoke body), `live-registry-stats`; the data-only protocols `LiveRegCmd`, `LsMsg`, `LiveReply`, `LaneMsg`.
-- **[`mvc.live`](../lib/mvc/live.aln)** (`!io !actors !try !fs-ro !fs`): the `deflive` macro; `(live-serve-routes app-cfg routes live-cfg dispatch)` returning `LiveApp` and `live-app-stop`; `live-stream-cfg`, `live-assets`, `live-client-js`, `live-client-ev-js`; the `BootCell` helpers `boot-cell-start`, `boot-cell-get`, `boot-cell-ready!`, `boot-cell-stop` (`BootMsg`, `BootReply`); the generated-action bodies `live-mount`, `live-event`, `live-render`, `live-grant`, `live-guard-halt`, `live-fence`.
+- **[`mvc.live_registry`](../lib/mvc/live_registry.aln)** (`!io !actors !try !fs-ro`): `LiveCfg` with
+  `live-cfg-default`, `live-cfg-validate`, `(live-cfg-check-view cfg state-cap render-cap)`;
+  `(live-registry-start cfg broker)`, `live-registry-start-lane`, `live-registry-drain`,
+  `live-registry-stop`, `live-registry-revoke-sid!`, `live-registry-revoke-uid!`, `live-revoke` /
+  `live-revoke-hook` (the on-revoke body), `live-registry-stats`; the data-only protocols `LiveRegCmd`,
+  `LsMsg`, `LiveReply`, `LaneMsg`.
+- **[`mvc.live`](../lib/mvc/live.aln)** (`!io !actors !try !fs-ro !fs`): the `deflive` macro;
+  `(live-serve-routes app-cfg routes live-cfg dispatch)` returning `LiveApp` and `live-app-stop`;
+  `live-stream-cfg`, `live-assets`, `live-client-js`, `live-client-ev-js`; the `BootCell` helpers
+  `boot-cell-start`, `boot-cell-get`, `boot-cell-ready!`, `boot-cell-stop` (`BootMsg`, `BootReply`);
+  the generated-action bodies `live-mount`, `live-event`, `live-render`, `live-grant`, `live-guard-halt`,
+  `live-fence`.
 ### `mvc.auth_*` Turnkey Auth Flows ([`lib/mvc/auth_flows.aln`](../lib/mvc/auth_flows.aln))
 
 Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for AlienMVC apps ([AlienWeb auth design](designs/web/alien-web-wave8-design.md), §5; usage in [AlienMVC Guide](mvc.md#126-turnkey-saas-auth-flows-mvcauth_)).
@@ -3453,7 +3570,12 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for 
 
 ### `deflate` ([`lib/deflate.aln`](../lib/deflate.aln))
 
-Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --strict-types`, `wasm32`-clean). Decoded output length is strictly bounded by `max-out` (`<= 64 MiB`, default `16 MiB`); `-into!` entrypoints bound their `!u8-vec` allocation to `lim + 328 B`, while streaming string decoders accumulate into a `!strbuf` seeded `<= max(32, lim)` (32 B runtime `strbuf-new` minimum floor) that grows by power-of-two doubling (or bounded ratio-guided projection `<= lim` on exact-end streams) up to `max(32, < 2 * lim)` capacity during streaming.
+Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --strict-types`,
+`wasm32`-clean). Decoded output length is strictly bounded by `max-out` (`<= 64 MiB`, default `16 MiB`);
+`-into!` entrypoints bound their `!u8-vec` allocation to `lim + 328 B`, while streaming string decoders
+accumulate into a `!strbuf` seeded `<= max(32, lim)` (32 B runtime `strbuf-new` minimum floor) that grows by
+power-of-two doubling (or bounded ratio-guided projection `<= lim` on exact-end streams) up to
+`max(32, < 2 * lim)` capacity during streaming.
 
 - **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1950):**
   - **Signature:** `(zlib-compress-filtered-level data level)` (`str i64 -> str`)

@@ -28,7 +28,15 @@ AlienTouch compiles one pure `--strict-types` `.aln` UI codebase onto authentic 
   - **AlienPic iOS:** **6.26 ms** ARM64 object emit, **109.8 ms** linked build against prebuilt UIKit engine, **409.6 KiB** stripped executable (excluding demo assets), **119.5 ms** cold-start TTFF (**1.49x** faster than SwiftUI `178.1 ms`), and **19.38 MiB** peak RAM (**-60.6%** vs SwiftUI `49.23 MiB`).
   - **Android 15 Release:** **87.6 KiB** native runtime `.so` (**167.3 KiB** with all 42 `AlienPic` AOT functions) and **203 ms** cold-start TTFF (**3.64x** faster than native SDK `738 ms`).
   - **Web/PWA (`wasm32`):** **64.80 KiB** gzipped cold UI shell (**11.41 KiB** gz9 `alienpic.aot.wasm`).
-  - **Standalone SwiftUI / Compose codegen:** Android `PulseFeed` R8 ships at **754.2 KiB** APK (`772,299` vs `772,303 B`, `1.000x`), **1,255,764 B** `classes.dex` (`608,131 B` gz9, **-6,616 B / `0.995x`** vs idiomatic Material3 Compose `1,262,380 B`, and **`+2,848 B` / `1.002x`** vs a bare checked-in Foundation `BasicText` control omitting SDK 35 insets, LTR, and viewport guards; exact `0 B` APK tie, **`-49 B` (`#1`)** gz9, and **`+96 B` (`+0.008%`)** raw 2-file vs 1-file `ComposableSingletons` layout artifact vs the 1-file guard-matched `BasicText` control, or **`-20 B` smaller** raw DEX on matched 2-file layout) via unified Foundation `BasicText` + direct-native `MIR-Mob -> Compose` lowering; iOS linked `PulseFeed` builds in **108.7 ms** vs **747.7 ms** SwiftUI `-Osize` (stripped executable currently **3.19x** raw, `Active WIP (optimization in progress)`).
+  - **Standalone SwiftUI / Compose codegen:** Android `PulseFeed` R8 ships at **754.2 KiB** APK (`772,299`
+    vs `772,303 B`, `1.000x`), **1,255,764 B** `classes.dex` (`608,131 B` gz9, **-6,616 B / `0.995x`** vs
+    idiomatic Material3 Compose `1,262,380 B`, and **`+2,848 B` / `1.002x`** vs a bare checked-in Foundation
+    `BasicText` control omitting SDK 35 insets, LTR, and viewport guards; exact `0 B` APK tie, **`-49 B`
+    (`#1`)** gz9, and **`+96 B` (`+0.008%`)** raw 2-file vs 1-file `ComposableSingletons` layout artifact vs
+    the 1-file guard-matched `BasicText` control, or **`-20 B` smaller** raw DEX on matched 2-file layout)
+    via unified Foundation `BasicText` + direct-native `MIR-Mob -> Compose` lowering; iOS linked `PulseFeed`
+    builds in **108.7 ms** vs **747.7 ms** SwiftUI `-Osize` (stripped executable currently **3.19x** raw,
+    `Active WIP (optimization in progress)`).
 - **Formal verification:** **510** public machine-checked Lean 4 UI proofs (`0 sorry`, zero skipped proof steps inside Lean: **35** compiler-extracted from `.aln` + **475** hand-written core/host abstract models; `make verify-touch`).
 
 <p align="center">
@@ -102,7 +110,12 @@ The same engine scales from small widget galleries to multi-screen media apps. B
 
 ## AlienTouch Developer API Reference
 
-AlienTouch separates app development into two layers: the lean core engine under `lib/touch/` documented below (zero overhead for minimal apps), and the opt-in batteries-included UI & app-services kit ([`lib/touch_kit/`](../lib/touch_kit/), see **[AlienTouch Kit (`touch_kit`)](touch-kit.md)** with live iOS 26.2 & Android 15 screenshots and [`docs/designs/touch/alien-touch-kit-design.md`](designs/touch/alien-touch-kit-design.md)). For a step-by-step first-app tutorial, see [`docs/touch-quickstart.md`](touch-quickstart.md).
+AlienTouch separates app development into two layers: the lean core engine under `lib/touch/` documented
+below (zero overhead for minimal apps), and the opt-in batteries-included UI & app-services kit
+([`lib/touch_kit/`](../lib/touch_kit/), see **[AlienTouch Kit (`touch_kit`)](touch-kit.md)** with live iOS
+26.2 & Android 15 screenshots and
+[`docs/designs/touch/alien-touch-kit-design.md`](designs/touch/alien-touch-kit-design.md)). For a
+step-by-step first-app tutorial, see [`docs/touch-quickstart.md`](touch-quickstart.md).
 
 ### App Structure & Pure Event Loop
 
