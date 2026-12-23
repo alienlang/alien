@@ -331,6 +331,7 @@
          (cl-o (sh/path-join wd "cleaf.o"))
          (sl-o (sh/path-join wd "sleaf.o"))
          (sp-o (sh/path-join wd "sp.o"))
+         (pl-o (sh/path-join wd "adm_store_posix_leaf_s.o"))
          (co-o (sh/path-join wd "core.o"))
          (jn-o (sh/path-join wd "jni.o"))
          (so (sh/path-join wd "libaliendb_mobile.so"))
@@ -352,15 +353,19 @@
                (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
                                   "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                   "--out-obj" sl-o) "") r3))
-         (r5 (if (fx= (at r4 0) 0)
-               (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-o)) "") r4))
+         (r4b (if (fx= (at r4 0) 0)
+                (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
+                                   "--file" (sh/path-join core-dir "adm_store_posix_leaf_s.aln")
+                                   "--out-obj" pl-o) "") r4))
+         (r5 (if (fx= (at r4b 0) 0)
+               (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-o)) "") r4b))
          (r6 (if (fx= (at r5 0) 0)
                (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_core.c") "-o" co-o)) "") r5))
          (r7 (if (fx= (at r6 0) 0)
                (sh/exec-cmd (append cf (list "-c" (sh/path-join root "ext/db_mobile/android/adm_jni.c") "-o" jn-o)) "") r6))
          ;; Link WITHOUT --version-script to prove header visibility("hidden") + --hidden objects hide all adm_jni_s_*!
          (r8 (if (fx= (at r7 0) 0)
-               (sh/exec-cmd (list cc "-shared" "-fPIC" "-o" so eng-o hc-o cl-o sl-o jleaf-o shleaf-o sp-o co-o jn-o
+               (sh/exec-cmd (list cc "-shared" "-fPIC" "-o" so eng-o hc-o cl-o sl-o pl-o jleaf-o shleaf-o sp-o co-o jn-o
                                  "-lm" "-pthread") "")
                r7)))
     (if (not (fx= (at r8 0) 0))
