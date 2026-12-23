@@ -18,7 +18,7 @@
     (t (xa-be-x64-find-scrub-locs ae-pos (cdr plan)))))
 
 ;; Mark every GC slot index whose interval spans linear position `t-pos` into `live-m`.
-(def- xa-be-x64-live-gc-at-ivs (ivs t-pos loc-map live-m)
+(def- xa-be-x64-live-gc-at-ivs (ivs t-pos loc-map (live-m !map)) -> !map
   (if (null ivs)
     live-m
     (let* ((iv (car ivs)) (s (vec-ref iv 2)) (e (vec-ref iv 3)))
@@ -30,7 +30,7 @@
         (xa-be-x64-live-gc-at-ivs (cdr ivs) t-pos loc-map live-m)))))
 
 ;; Mark every GC slot index assigned to a target block parameter of `dblk` into `live-m`.
-(def- xa-be-x64-live-gc-bparams (bparams vmap loc-map live-m)
+(def- xa-be-x64-live-gc-bparams (bparams vmap loc-map (live-m !map)) -> !map
   (if (null bparams)
     live-m
     (let* ((vid (xa-air-ra-vmap-get vmap (xa-air-v-param-name (car bparams))))
@@ -276,7 +276,7 @@
       (xa-be-x64-nonimm-gc-slots (cdr ivs) loc-map imm-m m1))))
 
 ;; Mark every physical `(gc-slot k)` written inside `(lo, hi]` that may ever hold a heap pointer (`nonimm-slot-m`) into `wr-m`.
-(def- xa-be-x64-written-gc-in-loop (ivs lo hi loc-map nonimm-slot-m wr-m)
+(def- xa-be-x64-written-gc-in-loop (ivs lo hi loc-map nonimm-slot-m (wr-m !map)) -> !map
   (if (null ivs)
     wr-m
     (let* ((iv (car ivs)) (vid (vec-ref iv 0)) (s (vec-ref iv 2)))
@@ -319,7 +319,7 @@
            (wr-m (xa-be-x64-written-gc-in-loop ivs t-pos loop-end loc-map nonimm-m (map)))
            (acc1 (if (fx= (map-len wr-m) 0)
                    acc
-                   (let* ((live0 (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
+                   (let* (((live0 !map) (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
                           (live1 (xa-be-x64-live-gc-bparams (xa-air-blk-params dblk) vmap loc-map live0))
                           (slocs (xa-be-x64-collect-dead-gc k-roots n-gc live1 wr-m nil)))
                      (if (null slocs) acc (put acc dst-bid slocs))))))
@@ -347,7 +347,7 @@
            (t-pos (nth 1 ent))
            (loop-end (nth 2 ent))
            (dblk (nth 3 ent))
-           (live0 (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
+           ((live0 !map) (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
            (live1 (xa-be-x64-live-gc-bparams (xa-air-blk-params dblk) vmap loc-map live0)))
       (if (xa-be-x64-any-dead-gc-wr-p ivs t-pos loop-end loc-map live1 k-roots n-gc)
         t
@@ -356,13 +356,13 @@
 ;; Build `(cons end-m ov-m)` in strict O(V) time & space over `ivs`: `end-m[vid]` holds the RA live-interval end
 ;; position for every candidate non-immediate GC-slot vreg, and `ov-m[k] = t` iff any two intervals sharing `(gc-slot k)`
 ;; have overlapping interval hulls (or `ivs` are not sorted by start).
-(def- xa-be-x64-cd-build-iv-maps (ivs loc-map nonimm-m (k-roots i64) (n-gc i64) end-m prev-m ov-m)
+(def- xa-be-x64-cd-build-iv-maps (ivs loc-map nonimm-m (k-roots i64) (n-gc i64) (end-m !map) (prev-m !map) (ov-m !map))
   (if (null ivs) (cons end-m ov-m)
     (let* ((iv (car ivs)) (v0 (vec-ref iv 0)) (loc (get loc-map v0))
            (k (if (xa-air-ra-gc-slot-p loc) (nth 1 loc) -1)))
       (if (not (and (fx>= k k-roots) (fx< k n-gc) (has nonimm-m k)))
         (xa-be-x64-cd-build-iv-maps (cdr ivs) loc-map nonimm-m k-roots n-gc end-m prev-m ov-m)
-        (let* ((s (vec-ref iv 2)) (e (vec-ref iv 3)) (end1 (put end-m v0 e)))
+        (let* ((s (vec-ref iv 2)) (e (vec-ref iv 3)) ((end1 !map) (put end-m v0 e)))
           (if (has ov-m k)
             (xa-be-x64-cd-build-iv-maps (cdr ivs) loc-map nonimm-m k-roots n-gc end1 prev-m ov-m)
             (let ((pr (get prev-m k)))
@@ -382,7 +382,7 @@
       (xa-be-x64-cd-succs (cdr args) bmap (if (null bid) acc (cons bid acc))))))
 
 ;; Add predecessor `bid` to each successor `s` in `ss` inside `pm` (`s -> list of preds`).
-(def- xa-be-x64-cd-add-preds (ss (bid i64) pm)
+(def- xa-be-x64-cd-add-preds (ss (bid i64) (pm !map)) -> !map
   (if (null ss) pm
     (let ((s (car ss)))
       (xa-be-x64-cd-add-preds (cdr ss) bid (put pm s (cons bid (get pm s)))))))
@@ -395,7 +395,7 @@
         t (xa-be-x64-cd-blk-has-sp-p iv (fx+ i 1) n)))))
 
 ;; Scan all blocks `b..nb-1` once in O(I + E), returning `(vec succs-m preds-m sp-wl)` for safepoint reachability.
-(def- xa-be-x64-cd-scan-sp (blks (b i64) (nb i64) bmap sm pm sp-wl)
+(def- xa-be-x64-cd-scan-sp (blks (b i64) (nb i64) bmap (sm !map) (pm !map) sp-wl)
   (if (fx>= b nb) (vec sm pm sp-wl)
     (let* ((bk (xa-air-v-blk-at blks b)) (iv (xa-air-blk-insts bk))
            (has-sp (xa-be-x64-cd-blk-has-sp-p iv 0 (xa-air-v-ninsts iv)))
@@ -404,7 +404,7 @@
         (if has-sp (cons b sp-wl) sp-wl)))))
 
 ;; Reverse-BFS from `wl` along `preds-m` in O(B + E): `seen[b] = t` iff block `b` can reach a call safepoint.
-(def- xa-be-x64-cd-sp-bfs (wl preds-m seen)
+(def- xa-be-x64-cd-sp-bfs (wl preds-m (seen !map)) -> !map
   (if (null wl) seen
     (let ((b (car wl)))
       (if (has seen b) (xa-be-x64-cd-sp-bfs (cdr wl) preds-m seen)
@@ -559,7 +559,7 @@
                              (wr-m (xa-be-x64-written-gc-in-loop ivs t-pos loop-end loc-map nonimm-m (map))))
                         (if (fx= (map-len wr-m) 0)
                           nil
-                          (let* ((live0 (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
+                          (let* (((live0 !map) (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
                                  (live1 (xa-be-x64-live-gc-bparams (xa-air-blk-params dblk) (at ctx 3) loc-map live0)))
                             (xa-be-x64-collect-dead-gc k-roots n-gc live1 wr-m nil))))))))))))))))
 
@@ -2688,27 +2688,23 @@
       (xa-be-x64-mov-xloc d0-xloc (cons 'mem-simd tmp0) fr s3))))
 
 ;; Collect labels that can be entered by fallthrough (including function entry and consecutive label aliases).
-(def- xa-be-x64-smj-ft-lbls (xs prev-term ft-m)
+(def- xa-be-x64-smj-ft-lbls (xs prev-term (ft-m !map)) -> !map
   (if (null xs) ft-m
     (let* ((ins (car xs)) (op (car ins)))
-      (cond
-        ((fx= op 0) (xa-be-x64-smj-ft-lbls (cdr xs) nil (if prev-term ft-m (put ft-m (nth 1 ins) t))))
-        ((or (fx= op 7) (fx= op 8) (fx= op 21) (and (fx= op 9) (xa-be-x64-noreturn-rt-p (nth 1 ins))))
-         (xa-be-x64-smj-ft-lbls (cdr xs) t ft-m))
-        ((or (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267)) (xa-be-x64-smj-ft-lbls (cdr xs) prev-term ft-m))
-        (t (xa-be-x64-smj-ft-lbls (cdr xs) nil ft-m))))))
+      (case op
+        (0 (xa-be-x64-smj-ft-lbls (cdr xs) nil (if prev-term ft-m (put ft-m (nth 1 ins) t))))
+        ((7 8 21) (xa-be-x64-smj-ft-lbls (cdr xs) t ft-m))
+        (9 (xa-be-x64-smj-ft-lbls (cdr xs) (xa-be-x64-noreturn-rt-p (nth 1 ins)) ft-m))
+        ((50 51 191 267) (xa-be-x64-smj-ft-lbls (cdr xs) prev-term ft-m))
+        (else (xa-be-x64-smj-ft-lbls (cdr xs) nil ft-m))))))
 ;; True when `ins` is a pure flag-setting compare (`cmp`/`test`) that does not read GPR `d`.
 (def- xa-be-x64-smj-cmp-ok-p (ins d)
-  (let ((op (car ins)))
-    (cond ((fx= op 10) (not (fx= (nth 1 ins) d)))
-          ((or (fx= op 22) (fx= op 28)) (and (not (fx= (nth 1 ins) d)) (not (fx= (nth 2 ins) d)))) (t nil))))
+  (case (car ins) (10 (not (fx= (nth 1 ins) d))) ((22 28) (and (not (fx= (nth 1 ins) d)) (not (fx= (nth 2 ins) d)))) (else nil)))
 ;; Exact worklist dead-register proof for sinking `(1 d s)` across `(cmp; jcc L)` (respecting `call-ar-m`, traps, `tc-r15` & Win64).
-(def- xa-be-x64-smj-dead-wl ((r i64) xs wl seen lt-m sr call-ar-m win64-p (fuel i64))
-  (cond
-    ((or (fx<= fuel 0) (null xs)) nil)
-    (t
-     (let* ((ins (car xs)) (op (car ins)) (f1 (fx- fuel 1))
-            (rt0-ok (fx= (fxand (if win64-p 61688 61496) (fxshl 1 r)) 0)))
+(def- xa-be-x64-smj-dead-wl ((r i64) xs wl (seen !map) lt-m sr call-ar-m win64-p (fuel i64))
+  (if (or (fx<= fuel 0) (null xs)) nil
+    (let* ((ins (car xs)) (op (car ins)) (f1 (fx- fuel 1))
+           (rt0-ok (fx= (fxand (if win64-p 61688 61496) (fxshl 1 r)) 0)))
        (cond
          ((or (and (fx= op 2) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r))) (and (fx= op 4) (fx= (nth 1 ins) r))
               (and (or (fx= op 1) (fx= op 56) (fx= op 14) (fx= op 288) (fx= op 135) (fx= op 261) (fx= op 38) (fx= op 143) (fx= op 245))
@@ -2720,15 +2716,11 @@
               (and (fx= op 9) (fx= r 0) (not (null call-ar-m)) (has call-ar-m (nth 1 ins)))
               (and (or (fx= op 7) (fx= op 9)) rt0-ok (xa-be-x64-noreturn-rt0-p (nth 1 ins))))
           (if (null wl) t (xa-be-x64-smj-dead-wl r (car wl) (cdr wl) seen lt-m sr call-ar-m win64-p f1)))
-         ((or
-            (and (or (fx= op 18) (fx= op 19)) (not (fx= (nth 1 ins) r)) (not (fx= r 4)))
-            (and (fx= op 285) (not (fx= (nth 1 ins) r)))
-            (and (or (fx= op 279) (fx= op 281)) (not (fx= (nth 1 ins) r)) (not (fx= (nth 2 ins) r)))
-            (and (fx= op 287) (not (fx= (nth 1 ins) r)) (not (fx= (nth 2 ins) r)) (not (fx= (nth 3 ins) r)))
-            (fx= op 50)
-            (fx= op 51)
-            (fx= op 191)
-            (fx= op 267))
+         ((or (and (or (fx= op 18) (fx= op 19)) (not (fx= (nth 1 ins) r)) (not (fx= r 4)))
+              (and (fx= op 285) (not (fx= (nth 1 ins) r)))
+              (and (or (fx= op 279) (fx= op 281)) (not (fx= (nth 1 ins) r)) (not (fx= (nth 2 ins) r)))
+              (and (fx= op 287) (not (fx= (nth 1 ins) r)) (not (fx= (nth 2 ins) r)) (not (fx= (nth 3 ins) r)))
+              (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267))
           (xa-be-x64-smj-dead-wl r (cdr xs) wl seen lt-m sr call-ar-m win64-p f1))
          ((or (fx= op 7) (fx= op 8))
           (let ((lbl (nth 1 ins)))
@@ -2752,9 +2744,9 @@
          ((and (fx= r 15) (or (fx= op 70) (fx= op 71) (fx= op 150))) nil)
          (t (let ((m (xa-be-x64-ccw-ins-gpr-mask ins)))
               (if (and (fx>= m 0) (fx= (fxand m (fxshl 1 r)) 0))
-                (xa-be-x64-smj-dead-wl r (cdr xs) wl seen lt-m sr call-ar-m win64-p f1) nil))))))))
+                (xa-be-x64-smj-dead-wl r (cdr xs) wl seen lt-m sr call-ar-m win64-p f1) nil)))))))
 ;; Scan IR sinking `(1 d s)` past `(cmp; jcc L)` into single-predecessor local `L` when `d` is dead on fallthrough.
-(def- xa-be-x64-smj-scan (xs lt-m lrc ft-m sr call-ar-m win64-p sink-m acc)
+(def- xa-be-x64-smj-scan (xs lt-m lrc ft-m sr call-ar-m win64-p (sink-m !map) acc)
   (if (null xs) (cons (reverse acc) sink-m)
     (let ((i0 (car xs)) (r1 (cdr xs)))
       (if (and (fx= (car i0) 1) (not (fx= (nth 1 i0) (nth 2 i0)))
@@ -2771,9 +2763,18 @@
     (let ((ins (car xs)))
       (xa-be-x64-smj-insert (cdr xs) sink-m
         (if (and (fx= (car ins) 0) (has sink-m (nth 1 ins))) (cons (get sink-m (nth 1 ins)) (cons ins acc)) (cons ins acc))))))
+;; Single-pass prescan for `xa-be-x64-pp-sink-mov-jcc`: nil on indirect jump `60` or zero `(1 d s); (cmp); (5 cc L)` candidates.
+(def- xa-be-x64-smj-has-cand-p (xs hit) -> bool
+  (if (null xs) hit
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (if (fx= op 60) nil
+        (xa-be-x64-smj-has-cand-p r1
+          (or hit (and (fx= op 1) (not (fx= (nth 1 ins) (nth 2 ins))) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+                       (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)) (pairp r1) (xa-be-x64-smj-cmp-ok-p (car r1) (nth 1 ins))
+                       (pairp (cdr r1)) (fx= (car (cadr r1)) 5) (xa-be-x64-peep-local-lbl-p (nth 2 (cadr r1))))))))))
 ;; Sink `(1 d s)` across `(cmp; jcc L)` into single-predecessor local `L` when `d` is dead on the fallthrough path.
 (def xa-be-x64-pp-sink-mov-jcc (ir sr call-ar-m win64-p)
-  (if (or (null ir) (xa-be-x64-ext-has-indirect-p ir)) ir
+  (if (or (null ir) (not (xa-be-x64-smj-has-cand-p ir nil))) ir
     (let* ((lt-m (xa-be-x64-pp-lbl-tails ir (map))) (lrc (xa-be-x64-ext-lbl-refs ir (map)))
            (ft-m (xa-be-x64-smj-ft-lbls ir nil (map))) (r (xa-be-x64-smj-scan ir lt-m lrc ft-m sr call-ar-m win64-p (map) nil)))
       (if (fx= (map-len (cdr r)) 0) ir (xa-be-x64-smj-insert (car r) (cdr r) nil)))))

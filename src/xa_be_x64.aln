@@ -399,13 +399,13 @@
      (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m s16-acc (cons i s8-hot) s8-acc))
     (t (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m s16-acc s8-hot (cons i s8-acc)))))
 ;; Assign 16-byte-aligned negative rbp offsets to each SIMD raw spill slot.
-(def- xa-be-x64-map-16b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m xa-be-x64-slot-map)) -> xa-be-x64-slot-map
+(def- xa-be-x64-map-16b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m !map)) -> !map
   (if (null slots)
     m
     (let ((npos (fx+ base-pos 16)))
       (xa-be-x64-map-16b-slots (cdr slots) npos (put m (car slots) (fx- 0 npos))))))
 ;; Assign 8-byte negative rbp offsets to each scalar raw spill slot.
-(def- xa-be-x64-map-8b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m xa-be-x64-slot-map)) -> xa-be-x64-slot-map
+(def- xa-be-x64-map-8b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m !map)) -> !map
   (if (null slots)
     m
     (let ((npos (fx+ base-pos 8)))
@@ -670,14 +670,14 @@
     (t nil)))
 ;; Pre-resolve every allocated vreg's concrete x86-64 operand into a single `vname -> xloc` map once per function
 ;; (the fallback form of `xa-be-x64-build-xloc-vec` for vreg tables whose ids are not their indices).
-(def- xa-be-x64-build-xloc-map (vregs i n loc-map rmap1 tmp0 tmp1 acc)
+(def- xa-be-x64-build-xloc-map (vregs i n loc-map rmap1 tmp0 tmp1 (acc !map)) -> !map
   (if (fx>= i n)
     acc
     (let* ((vr (vec-ref vregs i)) (vid (xa-air-ra-vreg-id vr)) (loc (get loc-map vid)))
       (if (null loc)
         (xa-be-x64-build-xloc-map vregs (fx+ i 1) n loc-map rmap1 tmp0 tmp1 acc)
         (let* ((xloc (xa-be-x64-xloc-of-loc loc vr rmap1 tmp0 tmp1))
-               (nacc (if (null xloc) acc (put acc (xa-air-ra-vreg-name vr) xloc))))
+               ((nacc !map) (if (null xloc) acc (put acc (xa-air-ra-vreg-name vr) xloc))))
           (xa-be-x64-build-xloc-map vregs (fx+ i 1) n loc-map rmap1 tmp0 tmp1 nacc))))))
 ;; Resolve the reverse-order allocation list into forward vreg order without a list reversal.
 ;; Sparse vreg ids keep the existing name-keyed fallback.
@@ -766,7 +766,7 @@
            (if (fx> n16 0)
              (let ((first16 (xa-be-x64-align-up pos-after-saved 16))) (fx+ first16 (fx* 16 n16)))
              pos-after-saved))
-         (rmap0 (if (fx> n16 0) (xa-be-x64-map-16b-slots s16 (xa-be-x64-align-up pos-after-saved 16) (map)) (map)))
+         ((rmap0 !map) (if (fx> n16 0) (xa-be-x64-map-16b-slots s16 (xa-be-x64-align-up pos-after-saved 16) (map)) (map)))
          ;; Scalar 8B raw slots
          (rmap1 (xa-be-x64-map-8b-slots s8 pos-after-16 rmap0))
          (pos-after-8 (fx+ pos-after-16 (fx* 8 n8)))

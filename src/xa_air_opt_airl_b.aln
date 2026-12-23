@@ -466,16 +466,16 @@
           (let ((key (nth 0 br)) (truth (cond ((equal bname (nth 1 br)) 'true) ((equal bname (nth 2 br)) 'false) (t nil))))
             (if (null truth) av
               (let* ((av0 (vec-ref av 0)) (k1 (cat "?" key))
-                     (want1 (or (null keep-m) has-vp (has keep-m k1)))
+                     (want1 (and (or (null keep-m) has-vp (has keep-m k1)) (not (has av0 k1))))
                      (def (if want1 (get av0 key) nil))
-                     (av1 (if want1 (xa-air-opt-gvn-av-put av k1 (list (car def) (nth 1 def) (nth 2 def) truth)) av))
+                     (av1 (if want1 (xa-air-opt-gvn-av-add av k1 (list (car def) (nth 1 def) (nth 2 def) truth) nil nil) av))
                      (nkey (xa-air-opt-gvn-neg-key key))
                      (av2 (if (null nkey) av1
                             (let ((k2 (cat "?" nkey)))
-                              (if (and (not (null keep-m)) (not has-vp) (not (has keep-m k2))) av1
+                              (if (or (has av0 k2) (and (not (null keep-m)) (not has-vp) (not (has keep-m k2)))) av1
                                 (let* ((ndef (get av0 nkey)) (origin (if (null ndef) (if (null def) (get av0 key) def) ndef)))
-                                  (xa-air-opt-gvn-av-put av1 k2
-                                    (list (car origin) (nth 1 origin) (nth 2 origin) (if (eq truth 'true) 'false 'true)))))))))
+                                  (xa-air-opt-gvn-av-add av1 k2
+                                    (list (car origin) (nth 1 origin) (nth 2 origin) (if (eq truth 'true) 'false 'true)) nil nil)))))))
                 (if has-vp (xa-air-opt-gvn-vpred-edge av2 (nth 3 br) (eq truth 'true)) av2)))))))))
 
 ;; Applies branch outcome (and logical complement for proven-fixnum AIR-H comparisons) on just the corresponding edge.
@@ -565,11 +565,14 @@
                                    (and (pairp st-br) (not (eq (car st-br) 'only)) (not (pairp (cdr (cddr st-br))))
                                         (pairp s2-br) (not (eq (car s2-br) 'only)) (not (pairp (cdr (cddr s2-br))))
                                         (let* ((k1 (car st-br)) (k2 (car s2-br)) (l1 (len k1)) (l2 (len k2)))
-                                          (or (not (fx= l1 l2)) (and (fx> l1 0) (not (fx= (byte k1 (fx- l1 1)) (byte k2 (fx- l2 1)))))))))))
+                                          (or (not (fx= l1 l2))
+                                              (and (fx> l1 0) (not (fx= (byte k1 (fx- l1 1)) (byte k2 (fx- l2 1)))))
+                                              (let ((c1 (string-find k1 ":" 0)) (c2 (string-find k2 ":" 0)))
+                                                (and (fx>= c1 0) (fx= c1 c2) (not (string-eq-at k1 c1 (sub k2 c2 l2)))))))))))
                  (has-p (cond ((not (null pacc)) (or (fx<= (vec-len pacc) 4) (vec-ref pacc 4))) (s2-disj (let ((a2 (car s2))) (or (fx<= (vec-len a2) 4) (vec-ref a2 4)))) (t t)))
                  (km (cond ((not has-p) 'none) ((not (null pacc)) (vec-ref pacc 0)) (s2-disj (vec-ref (car s2) 0)) (t nil)))
                  (eav (if (and (eq km 'none) (or (not (pairp st-br)) (eq (car st-br) 'only) (not (pairp (cdr (cddr st-br)))))) (car st)
-                        (xa-air-opt-gvn-in-edge-filt st (vec-ref (vec-ref blocks (car rpo)) 2) (if (eq km 'none) nil km))))
+                        (xa-air-opt-gvn-in-edge-filt st (vec-ref (vec-ref blocks (car rpo)) 2) (if (eq km 'none) 'no-pred km))))
                  (nav (if (null pacc) eav (xa-air-opt-gvn-av-inter pacc eav))))
             (if (fx= (vec-ref nav 2) 0)
               (xa-air-opt-gvn-rpo-opt rpo blocks pred-m use-v exv exm subst sbm tests edits cfg-chg hi valtbl has-hnd vctx av0 nil 'empty)
@@ -1110,63 +1113,65 @@
         (xa-air-opt-jt-blk-defs insts 0 (vec-len insts) b
           (xa-air-opt-jt-dsts-put (xa-air-blk-params blk) b m))))))
 
-;; Records block `b` as a use site of the decided join defining SSA name `nm` (other than the join itself).
-(def- xa-air-opt-jt-use-name (nm b defs-m (acc !map)) -> !map
-  (let ((d (get defs-m nm)))
-    (if (or (null d) (fx= d b))
-      acc
-      (let ((prev (get acc d)))
-        (if (and (pairp prev) (fx= (car prev) b)) acc (put acc d (cons b prev)))))))
+;; Records block `b` as a use site of the decided join defining SSA name `nm` (Bloom-filtered via `dbm`).
+(def- xa-air-opt-jt-use-name (nm b defs-m (dbm i64) (acc !map)) -> !map
+  (if (and (not (fx= dbm -1)) (stringp nm) (fx= (fxand dbm (xa-air-opt-str-bit nm)) 0))
+    acc
+    (let ((d (get defs-m nm)))
+      (if (or (null d) (fx= d b))
+        acc
+        (let ((prev (get acc d)))
+          (if (and (pairp prev) (fx= (car prev) b)) acc (put acc d (cons b prev))))))))
 
 ;; Records use sites for the SSA names among a blk-ref's edge arguments.
-(def- xa-air-opt-jt-use-args (args b defs-m (acc !map)) -> !map
+(def- xa-air-opt-jt-use-args (args b defs-m (dbm i64) (acc !map)) -> !map
   (cond
     ((null args) acc)
     ((and (pairp (car args)) (eq (car (car args)) 'var))
-     (xa-air-opt-jt-use-args (cdr args) b defs-m (xa-air-opt-jt-use-name (cadr (car args)) b defs-m acc)))
-    (t (xa-air-opt-jt-use-args (cdr args) b defs-m acc))))
+     (xa-air-opt-jt-use-args (cdr args) b defs-m dbm (xa-air-opt-jt-use-name (cadr (car args)) b defs-m dbm acc)))
+    (t (xa-air-opt-jt-use-args (cdr args) b defs-m dbm acc))))
 
 ;; Records use sites for every SSA name in an operand list, including blk-ref and sw-arm edge arguments.
-(def- xa-air-opt-jt-use-ops (ops b defs-m (acc !map)) -> !map
+(def- xa-air-opt-jt-use-ops (ops b defs-m (dbm i64) (acc !map)) -> !map
   (if (null ops)
     acc
     (let* ((op (car ops)) (tag (if (pairp op) (car op) nil)))
-      (xa-air-opt-jt-use-ops (cdr ops) b defs-m
+      (xa-air-opt-jt-use-ops (cdr ops) b defs-m dbm
         (cond
-          ((eq tag 'var) (xa-air-opt-jt-use-name (cadr op) b defs-m acc))
-          ((eq tag 'blk-ref) (xa-air-opt-jt-use-args (nth 2 op) b defs-m acc))
-          ((and (eq tag 'sw-arm) (pairp (nth 2 op)) (eq (car (nth 2 op)) 'blk-ref))
-           (xa-air-opt-jt-use-args (nth 2 (nth 2 op)) b defs-m acc))
+          ((eq tag 'var) (xa-air-opt-jt-use-name (cadr op) b defs-m dbm acc))
+          ((eq tag 'blk-ref) (xa-air-opt-jt-use-args (car (cddr op)) b defs-m dbm acc))
+          ((and (eq tag 'sw-arm) (pairp (car (cddr op))) (eq (car (car (cddr op))) 'blk-ref))
+           (xa-air-opt-jt-use-args (car (cddr (car (cddr op)))) b defs-m dbm acc))
           (t acc))))))
 
 ;; Records the use sites in one block's instructions.
-(def- xa-air-opt-jt-use-insts (insts i n b defs-m (acc !map)) -> !map
+(def- xa-air-opt-jt-use-insts ((insts vec) (i i64) (n i64) b defs-m (dbm i64) (acc !map)) -> !map
   (if (fx>= i n)
     acc
-    (xa-air-opt-jt-use-insts insts (fx+ i 1) n b defs-m
-      (xa-air-opt-jt-use-ops (vec-ref (vec-ref insts i) 3) b defs-m acc))))
+    (xa-air-opt-jt-use-insts insts (fx+ i 1) n b defs-m dbm
+      (xa-air-opt-jt-use-ops (vec-ref (vec-ref insts i) 3) b defs-m dbm acc))))
 
 ;; Records the use sites in one block's instructions and terminator.
-(def- xa-air-opt-jt-use-blk (blocks b defs-m (acc !map)) -> !map
+(def- xa-air-opt-jt-use-blk ((blocks vec) b defs-m (dbm i64) (acc !map)) -> !map
   (let* ((blk (vec-ref blocks b))
          (insts (vec-ref blk 4))
-         ((a1 !map) (xa-air-opt-jt-use-insts insts 0 (vec-len insts) b defs-m acc))
+         ((a1 !map) (xa-air-opt-jt-use-insts insts 0 (vec-len insts) b defs-m dbm acc))
          (term (vec-ref blk 5)))
-    (if (null term) a1 (xa-air-opt-jt-use-ops (vec-ref term 2) b defs-m a1))))
+    (if (null term) a1 (xa-air-opt-jt-use-ops (vec-ref term 2) b defs-m dbm a1))))
 
 ;; Maps each decided join id to the other blocks that use one of its names, scanning every block.
-(def- xa-air-opt-jt-use-blocks (blocks b nb defs-m (acc !map)) -> !map
+(def- xa-air-opt-jt-use-blocks ((blocks vec) (b i64) (nb i64) defs-m (dbm i64) (acc !map)) -> !map
   (if (fx>= b nb)
     acc
-    (xa-air-opt-jt-use-blocks blocks (fx+ b 1) nb defs-m (xa-air-opt-jt-use-blk blocks b defs-m acc))))
+    (xa-air-opt-jt-use-blocks blocks (fx+ b 1) nb defs-m dbm (xa-air-opt-jt-use-blk blocks b defs-m dbm acc))))
 
 ;; Same map, scanning only the RPO suffix after the earliest decided join: every reachable use of a join's names
 ;; is dominated by that join and so follows it in RPO, and unreachable blocks stay unreachable after threading.
-(def- xa-air-opt-jt-use-rpo (rpo (skip i64) blocks defs-m (acc !map)) -> !map
+(def- xa-air-opt-jt-use-rpo (rpo (skip i64) blocks defs-m (dbm i64) (acc !map)) -> !map
   (cond
     ((null rpo) acc)
-    ((fx> skip 0) (xa-air-opt-jt-use-rpo (cdr rpo) (fx- skip 1) blocks defs-m acc))
-    (t (xa-air-opt-jt-use-rpo (cdr rpo) 0 blocks defs-m (xa-air-opt-jt-use-blk blocks (car rpo) defs-m acc)))))
+    ((fx> skip 0) (xa-air-opt-jt-use-rpo (cdr rpo) (fx- skip 1) blocks defs-m dbm acc))
+    (t (xa-air-opt-jt-use-rpo (cdr rpo) 0 blocks defs-m dbm (xa-air-opt-jt-use-blk blocks (car rpo) defs-m dbm acc)))))
 
 ;; Smallest RPO position among the decided joins.
 (def- xa-air-opt-jt-min-rpo (decs rpo-num (m i64))
@@ -1484,16 +1489,16 @@
                  (min-rpo (if (and rpo-ok (fx> (map-len defs-m) 0)) (fx+ (xa-air-opt-jt-min-rpo decs (cdr rr) nb) 1) 0))
                  (uses-m (cond
                            ((fx= (map-len defs-m) 0) defs-m)
-                           (rpo-ok (xa-air-opt-jt-use-rpo (car rr) min-rpo blocks defs-m (map)))
-                           (t (xa-air-opt-jt-use-blocks blocks 0 nb defs-m (map)))))
+                           (rpo-ok (xa-air-opt-jt-use-rpo (car rr) min-rpo blocks defs-m (xa-air-opt-map-bm defs-m) (map)))
+                           (t (xa-air-opt-jt-use-blocks blocks 0 nb defs-m (xa-air-opt-map-bm defs-m) (map)))))
                  (need-dom (and rpo-ok (xa-air-opt-jt-need-dom-p decs uses-m)))
                  (idom (if need-dom (xa-air-opt-jt-idom (car rr) pred-m (cdr rr) (map) 6) nil))
                  (cr (if (null idom) nil (cons idom pred-m)))
                  (idefs-m (if (null cr) (map) (xa-air-opt-jt-inst-defs-map decs blocks (map))))
                  (iuses-m (cond
                             ((fx= (map-len idefs-m) 0) idefs-m)
-                            (rpo-ok (xa-air-opt-jt-use-rpo (car rr) min-rpo blocks idefs-m (map)))
-                            (t (xa-air-opt-jt-use-blocks blocks 0 nb idefs-m (map)))))
+                            (rpo-ok (xa-air-opt-jt-use-rpo (car rr) min-rpo blocks idefs-m (xa-air-opt-map-bm idefs-m) (map)))
+                            (t (xa-air-opt-jt-use-blocks blocks 0 nb idefs-m (xa-air-opt-map-bm idefs-m) (map)))))
                  (vr (xa-air-opt-jt-valid-loop decs blocks blkidx defs-m uses-m iuses-m cr hi valtbl nil (map) (map)))
                  (oks (car vr))
                  (lifts-m (cdr vr)))

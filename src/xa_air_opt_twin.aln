@@ -576,7 +576,7 @@
       (cons (car ur) (if (eq (cdr ur) (car bg)) bg (cons (cdr ur) caps))))))
 
 ;; R2-post worker for task `(list f bg on-p)` returning `(list f' ev bg')`.
-(def- xa-air-twin-r2p-task (t0)
+(def xa-air-twin-r2p-task (t0)
   (xa-air-opt-r2-post-fn-gw-on (nth 0 t0) (nth 1 t0) (nth 2 t0)))
 
 ;; Build R2-post tasks pairing each budgeted loop-enabled `__pwf` caller with its shared ledger entry and R3 caps.
@@ -590,7 +590,7 @@
       (xa-air-twin-r2p-mk-tasks (cdr fns) ptw-m gw-m on-p (cons (list f bg on-p) acc)))))
 
 ;; Run R2-post tasks `tv[i..n)` sequentially into a result vector (small modules skip the worker pool).
-(def- xa-air-twin-r2p-seq-run ((tv vec) (i i64) (n i64) acc)
+(def xa-air-twin-r2p-seq-run ((tv vec) (i i64) (n i64) acc)
   (if (fx>= i n)
     (xa-air-list-to-vec (reverse acc))
     (xa-air-twin-r2p-seq-run tv (fx+ i 1) n (cons (xa-air-twin-r2p-task (vec-ref tv i)) acc))))
@@ -614,7 +614,7 @@
     (xa-air-twin-r2p-merge fns tv rv 0 n gw-m nil nil nil)))
 
 ;; Collect tasks `tv[i..n)` whose budget slot is nil (`bud-p = nil`, as fns) or non-nil (`bud-p = t`, as tasks), in order.
-(def- xa-air-twin-r2p-pick ((tv vec) (i i64) (n i64) bud-p acc)
+(def xa-air-twin-r2p-pick ((tv vec) (i i64) (n i64) bud-p acc)
   (if (fx>= i n)
     (reverse acc)
     (let ((t0 (vec-ref tv i)))
