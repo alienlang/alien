@@ -85,6 +85,12 @@
       "  return (int32_t)rt_cuda_rowwise_adagrad_sparse(cu, w, a, i, g, r, c, t, (rt_shampoo_dtype_t)wt, (rt_shampoo_dtype_t)gt, rt_shampoo_bits_f32(lr), rt_shampoo_bits_f32(eps), rt_shampoo_bits_f32(wd)); }")
     "\n"))
 
+;; Keeps only object file paths (flags not in defs) from a leaf flag list.
+(def- pick-leaf-objs ((xs (list str)) (defs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (pick-leaf-objs (cdr xs) defs (if (null (member (car xs) defs)) (cons (car xs) acc) acc))))
+
 ;; Compiles and executes m14_shampoo_cabi_test inside tmp (with the generated Shampoo PTX overlay so --dump-ptx emits real PTX),
 ;; forwarding args and propagating stdout write errors.
 (def- run-suite! ((cc-cmd (list str)) (alien str)
@@ -95,16 +101,17 @@
          (shim-o (sh/path-join tmp "shampoo_abi.o"))
          (test-o (sh/path-join tmp "m14_shampoo_cabi_test.o"))
          (test-bin (sh/path-join tmp "m14_shampoo_cabi_test"))
-         (w4a-r (rb/emit-ptx-overlays-into "." tmp "w4a"))
-         (_w4ok (if (eq (car w4a-r) 'ok) t (error (cat "m14_shampoo_standalone_ffi_test: W4A leaves failed: " (str (cdr w4a-r))))))
-         (w4a-flags (cdr w4a-r))
+         (w10d-r (rb/emit-ptx-overlays-into "." tmp "w10d-shampoo-cg"))
+         (_w10dok (if (eq (car w10d-r) 'ok) t (error (cat "m14_shampoo_standalone_ffi_test: W10D+W4A leaves failed: " (str (cdr w10d-r))))))
+         (w10d-flags (cdr w10d-r))
+         (w10d-defs (rb/overlay-compile-flags w10d-flags))
          (_w (write-file shim-c (shampoo-abi-shim-src)))
          (ok-build (and (not (null ptx-dir))
                         (ch/compile-and-link-cabi!
                           cc-cmd alien "lib" shim-c shim-o
                           "tests/ml/ffi/m14_shampoo_cabi_test.aln" test-o test-bin
-                          cppf cf ldf ldlibs (append (ch/ptx-overlay-cppflags ptx-dir) (list "-Iext/ml" (car w4a-flags)))
-                          (cdr w4a-flags) (list "-pthread" "-ldl" "-lm")))))
+                          cppf cf ldf ldlibs (append (ch/ptx-overlay-cppflags ptx-dir) (cons "-Iext/ml" w10d-defs))
+                          (pick-leaf-objs w10d-flags w10d-defs nil) (list "-pthread" "-ldl" "-lm")))))
     (if (not ok-build)
       nil
       (let* ((run (sh/exec-cmd (cons test-bin args) ""))

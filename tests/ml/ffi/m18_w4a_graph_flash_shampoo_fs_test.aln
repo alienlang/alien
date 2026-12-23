@@ -427,12 +427,25 @@
                                "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
                                "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"
-                               "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-c" c-path "-o" o-path) ""))
+                               "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-c" c-path "-o" o-path) ""))
          (diag (cat (at r 1) (at r 2))))
     (chk! (cat "expected #error on PTX build without -DALIEN_ML_HAVE_W4A_LEAVES for " tag ", got rc=" (str (at r 0)) " diag=" diag)
           (and (not (fx= (at r 0) 0))
                (s/contains diag "ALIEN_ML_HAVE_W4A_LEAVES")
                (s/contains diag needle)))))
+
+;; Maps each path to its basename for duplicate-object filtering.
+(def- obj-basenames ((xs (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null xs) (reverse acc) (obj-basenames (cdr xs) (cons (sh/basename (car xs)) acc))))
+
+;; Drops flags whose basename matches skip-names (or duplicate -DALIEN_ML_HAVE_W4A_LEAVES) so freshly audited W4A objs link once.
+(def- filter-non-w4a-flags ((xs (list str)) (skip-names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null xs)
+    (reverse acc)
+    (let* ((x (car xs))
+           (drop (or (equal x "-DALIEN_ML_HAVE_W4A_LEAVES")
+                     (and (s/ends-with x ".o") (not (null (member (sh/basename x) skip-names)))))))
+      (filter-non-w4a-flags (cdr xs) skip-names (if drop acc (cons x acc))))))
 
 ;; Compiles and executes the Clang trapping UBSan host parity harness + fail-closed #error negative checks.
 (def- run-ubsan-and-neg! ((tmp str) (cc str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
@@ -444,7 +457,7 @@
          (san-fl (if (stringp clang)
                    (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
                    (list "-O1")))
-         (w2f (rb/w2-leaf-flags "." tmp))
+         (w2f (filter-non-w4a-flags (rb/w2-leaf-flags "." tmp) (obj-basenames objs nil) nil))
          (r1 (sh/exec-cmd (append (list san-cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
                                         "-I." "-Iext/ml" "-DALIEN_ML_HAVE_W4A_LEAVES")
                                   (append san-fl (append w2f (append (list uc) (append objs (list "-o" ub "-pthread" "-ldl" "-lm")))))) ""))
