@@ -136,7 +136,7 @@
 ;; Walks blocks in RPO order to collect all single-pass metadata needed by the O(N) fast allocator.
 (def- xa-air-ra-fast-scan-blks (blks ord id-map arena-in cur-pos
                                def-blk cross-m sp-cross-m call-cross-m def-sp-m def-call-m arena-m fixed-m spans
-                               fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc blk-spans)
+                               fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc (blk-spans !map))
   (if (null ord)
     (list def-blk cross-m sp-cross-m call-cross-m arena-m fixed-m spans
           (reverse fr-acc) (reverse sp-acc) (reverse call-acc) (reverse clob-acc) (reverse ae-acc) (reverse fclob-acc) blk-spans)
@@ -156,7 +156,7 @@
                  (nth 2 pr) (nth 3 pr) (nth 4 pr) fixed-m (nth 5 pr)
                  fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc))
            (blk-end (nth 0 ir))
-           (bs1 (put blk-spans bid (cons blk-start blk-end))))
+           ((bs1 !map) (put blk-spans bid (cons blk-start blk-end))))
       (xa-air-ra-fast-scan-blks
         blks (cdr ord) id-map arena-in blk-end
         (nth 1 ir) (nth 2 ir) (nth 3 ir) (nth 4 ir) (nth 5 ir) (nth 6 ir) (nth 7 ir) (nth 8 ir) (nth 9 ir)
@@ -173,7 +173,7 @@
 
 ;; Assigns dedicated spill slots to cross-block/safepoint/call vregs and unique per-block scratch/FP regs to block-local vregs.
 (def- xa-air-ra-fast-assign-safe (vregs i n target cross-m sp-cross-m call-cross-m arena-m fixed-m spans def-blk clob-map
-                                 allow-gc-p loc-map gc-next raw-next raw-sizes iv-acc blk-pools)
+                                 allow-gc-p (loc-map !map) gc-next raw-next (raw-sizes !map) iv-acc (blk-pools !map))
   (if (fx>= i n)
     (list loc-map gc-next raw-next raw-sizes (reverse iv-acc))
     (let* ((vr (vec-ref vregs i))
@@ -2976,3 +2976,11 @@
   (if (null cps) (cons m ds)
     (let* ((p (car cps)) (d (car p)))
       (xa-air-ra-ccp-to-map (cdr cps) (if (has m d) m (put m d (cdr p))) (cons d ds)))))
+
+;; Fast <=8-element list membership scan for dense edge-copy dedup: 1 found, 0 absent with len < 8, -1 len >= 8.
+(def xa-air-ra-ec-chk ((x i64) xs (k i64)) -> i64
+  (cond ((null xs) 0) ((fx= (car xs) x) 1) ((fx>= k 7) -1) (t (xa-air-ra-ec-chk x (cdr xs) (fx+ k 1)))))
+
+;; Backfills existing partner list `xs` of vreg `d` into `!map` `seen` under packed `(d << 16) | partner` keys.
+(def xa-air-ra-ec-bf ((d i64) xs (seen !map)) -> !map
+  (if (null xs) seen (xa-air-ra-ec-bf d (cdr xs) (put seen (fxor (fxshl d 16) (car xs)) t))))

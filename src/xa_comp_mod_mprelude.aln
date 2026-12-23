@@ -1581,11 +1581,11 @@
       ((and (fx>= (len sn) 7) (equal (sub sn 0 7) "xa-std-")) (fxor mask 64))
       (t mask))))
 
-;; Walk expanded forms (including raw `#(...)` vector literals) until all requested hooks are found, caching each symbol's name-only bits in `memo`.
-(def xa-air-hook-mask-walk (x stk mask want memo)
+;; Walk expanded forms (including raw `#(...)` vector literals) until all requested hooks are found, caching each symbol's name-only bits in affine `!map` `memo`.
+(def xa-air-hook-mask-walk (x stk (mask i64) (want i64) (memo !map)) -> i64
   (cond
     ((fx= (fxand mask want) want) mask)
-    ((pairp x) (xa-air-hook-mask-walk (car x) (cons (cdr x) stk) mask want memo))
+    ((pairp x) (let ((d (cdr x))) (xa-air-hook-mask-walk (car x) (if (null d) stk (cons d stk)) mask want memo)))
     ((vecp x) (xa-air-hook-mask-walk (xa-qq-vec-to-list x (- (vec-len x) 1) nil) stk mask want memo))
     (t
      (let* ((hit (if (and (symbolp x) (not (null x))) (get memo x) 0))
@@ -1607,7 +1607,7 @@
     (let ((e (car stk)) (rem (cdr stk)))
       (cond
         ((eq e 'apply) t)
-        ((pairp e) (xa-air-has-apply-loop (cons (car e) (cons (cdr e) rem))))
+        ((pairp e) (let ((d (cdr e))) (xa-air-has-apply-loop (cons (car e) (if (null d) rem (cons d rem))))))
         ((vecp e) (xa-air-has-apply-loop (cons (xa-qq-vec-to-list e (- (vec-len e) 1) nil) rem)))
         (t (xa-air-has-apply-loop rem))))))
 

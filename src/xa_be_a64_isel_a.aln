@@ -2400,7 +2400,9 @@
 ;; Stage the arguments of a direct `call` / `call.u` instruction `ins` (operands `args`, callee first) into
 ;; `x0..x7` / `d0..d7` (+ Tier-1 `d16..d23` / Tier-2 `[sp + 8*j]` when `ins` carries `(attr abi ...)`).
 (def xa-be-a64-call-stage-args (ins args valtbl loc-map vmap fr data-map st)
-  (let ((lay (xa-air-int-call-layout ins (xa-air-ra-target-a64))))
+  (let ((lay (if (or (null (xa-air-inst-attrs ins)) (null (xa-air-int-abi-attr ins)))
+               nil
+               (xa-air-int-call-layout ins (xa-air-ra-target-a64)))))
     (if (null lay)
       (xa-be-a64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map st)
       (xa-be-a64-emit-abi-args-setup lay (cdr args) nil valtbl loc-map vmap fr data-map nil st))))
@@ -2415,13 +2417,37 @@
 ;;; Wave 13 track B: AArch64 Tier-2 frame area, ABI lowering & `tier2-v1` evidence
 ;;; ============================================================================
 
+;; Lazy AArch64 Tier-2 max outgoing slot scan over `insts[i..n)`, allocating `(xa-air-ra-target-a64)` only on `(abi ...)`.
+(def- xa-be-a64-tier2-max-insts ((insts vec) (i i64) (n i64) tgt (acc i64))
+  (if (fx>= i n)
+    (cons acc tgt)
+    (let* ((ins (vec-ref insts i)) (at (vec-ref ins 6)))
+      (if (null at)
+        (xa-be-a64-tier2-max-insts insts (fx+ i 1) n tgt acc)
+        (let* ((op0 (vec-ref ins 2))
+               (is-call (or (eq op0 'call) (eq op0 'call.u) (eq op0 'call.rt)
+                            (and (stringp op0) (or (equal op0 "call") (equal op0 "call.u") (equal op0 "call.rt"))))))
+          (if (or (not is-call) (null (xa-air-int-abi-attr ins)))
+            (xa-be-a64-tier2-max-insts insts (fx+ i 1) n tgt acc)
+            (let* ((t1 (if (null tgt) (xa-air-ra-target-a64) tgt))
+                   (m (xa-air-int-tier2-count (xa-air-int-call-layout ins t1))))
+              (xa-be-a64-tier2-max-insts insts (fx+ i 1) n t1 (if (fx> m acc) m acc)))))))))
+
+;; Lazy AArch64 Tier-2 max outgoing slot scan across `blks[b..nb)`.
+(def- xa-be-a64-tier2-max-blks ((blks vec) (b i64) (nb i64) tgt (acc i64))
+  (if (fx>= b nb)
+    acc
+    (let* ((insts (vec-ref (vec-ref blks b) 4))
+           (r (xa-be-a64-tier2-max-insts insts 0 (vec-len insts) tgt acc)))
+      (xa-be-a64-tier2-max-blks blks (fx+ b 1) nb (cdr r) (car r)))))
+
 ;; Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
 ;; rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`).
 (def xa-be-a64-tier2-out-bytes (x)
   (if (not (and (pairp x) (eq (car x) 'air-fn)))
     0
     (let ((blks (xa-air-fn-blocks x)))
-      (xa-air-int-tier2-bytes (xa-be-x64-tier2-max-blks blks 0 (vec-len blks) (xa-air-ra-target-a64) 0)))))
+      (xa-air-int-tier2-bytes (xa-be-a64-tier2-max-blks blks 0 (vec-len blks) nil 0)))))
 
 ;; True when AArch64 MIR list `xs` loads any incoming Tier-2 parameter from `[x29 + disp]` (`disp >= 16`).
 (def- xa-be-a64-ir-has-tier2-in-p (xs)
@@ -2441,7 +2467,8 @@
 (def xa-be-a64-tier2-in-p (x)
   (cond
     ((and (pairp x) (eq (car x) 'air-fn))
-     (fx> (xa-air-int-tier2-count (xa-air-int-fn-layout x (xa-air-ra-target-a64))) 0))
+     (and (xa-air-int-fn-v2-p x)
+          (fx> (xa-air-int-tier2-count (xa-air-int-fn-layout x (xa-air-ra-target-a64))) 0)))
     ((pairp x) (xa-be-a64-ir-has-tier2-in-p x))
     (t nil)))
 

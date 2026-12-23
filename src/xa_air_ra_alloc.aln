@@ -1198,7 +1198,7 @@
 
 ;; Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
 ;; a member shares its class's register only while the class stays out of the root registers, which raws never use.
-(def- xa-air-ra-lx-raw-copied (ivs m)
+(def- xa-air-ra-lx-raw-copied (ivs (m !map)) -> !map
   (if (null ivs)
     m
     (let* ((iv (car ivs)) (r (xa-air-ra-iv-croot iv)))
@@ -1207,7 +1207,7 @@
 
 ;; Adds the register bit of every numbered register in `regs` at each of its explicit clobber positions (`exp-m`:
 ;; register -> ascending position vector) to the position -> register mask map `m`.
-(def xa-air-ra-lx-pos-masks (regs exp-m idx-m m)
+(def xa-air-ra-lx-pos-masks (regs exp-m idx-m (m !map)) -> !map
   (if (null regs)
     m
     (let ((i (xa-air-ra-idx-get idx-m (car regs))))
@@ -1215,7 +1215,7 @@
         (if (null i) m (xa-air-ra-lx-pos-masks-v (get exp-m (car regs)) 0 (fxshl 1 i) m))))))
 
 ;; Adds register bit `bit` at every position of vector `v` from index `k`.
-(def- xa-air-ra-lx-pos-masks-v (v k bit m)
+(def- xa-air-ra-lx-pos-masks-v (v k bit (m !map)) -> !map
   (if (fx>= k (vec-len v))
     m
     (let* ((p (vec-ref v k)) (c (get m p)))
@@ -1576,10 +1576,10 @@
          (ord-ivs (xa-air-ra-prio-same-start sorted-ivs nil))
          (loc-n (fx+ (xa-air-ra-max-vid ord-ivs -1) 1)))
     (xa-air-ra-ls-loop-u ord-ivs ord-ivs cx (i64-vec-make (fx+ loc-n 1) -1) loc-n
-      (xa-air-list-to-vec (xa-air-w13b-n-nils n nil)) nil wst 0 (i64-vec-make n -1))))
+      (vec-make n nil) nil wst 0 (i64-vec-make n -1))))
 
 ;; Collects the set of all physical registers actually assigned to at least one vreg.
-(def- xa-air-ra-collect-used-regs-map ((vregs vec) (i i64) (n i64) (loc-map map) (used-m xa-air-ra-str-set)) -> xa-air-ra-str-set
+(def- xa-air-ra-collect-used-regs-map ((vregs vec) (i i64) (n i64) (loc-map map) (used-m !map)) -> !map
   (if (fx>= i n)
     used-m
     (let* ((vid (vec-ref (vec-ref vregs i) 0)) (loc (get loc-map vid)))
@@ -2083,7 +2083,7 @@
         (xa-air-ra-offset-gc-loc-only vregs (fx+ i 1) n k loc-map)))))
 
 ;; Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
-(def- xa-air-ra-build-simd-vrep-map (vregs i n m)
+(def- xa-air-ra-build-simd-vrep-map (vregs i n (m !map)) -> !map
   (if (fx>= i n)
     m
     (let* ((vr (vec-ref vregs i)) (rep (vec-ref vr 2)))
@@ -2092,14 +2092,14 @@
         (xa-air-ra-build-simd-vrep-map vregs (fx+ i 1) n m)))))
 
 ;; Returns true if any block in `ord` carries parallel edge copies requiring resolution.
-(def- xa-air-ra-has-any-ecs-p (ord blks)
+(def xa-air-ra-has-any-ecs-p (ord blks)
   (cond
     ((null ord) nil)
     ((not (null (vec-ref (vec-ref blks (car ord)) 6))) t)
     (t (xa-air-ra-has-any-ecs-p (cdr ord) blks))))
 
 ;; Indexes each vreg ID to its normalized rep string for SIMD slot tagging during edge-copy resolution.
-(def xa-air-ra-build-vrep-map (vregs i n m)
+(def xa-air-ra-build-vrep-map (vregs i n (m !map)) -> !map
   (if (fx>= i n)
     m
     (let ((vr (vec-ref vregs i)))
@@ -2123,7 +2123,7 @@
   (if (fx< s 0) nil (xa-air-ra-span-csps-loop csp-v (xa-air-ra-vec-first-gt csp-v s 0 (vec-len csp-v)) e nil)))
 
 ;; Adds save entry `ent` under each cold-safepoint position of `ps` (`csp-m`: set, or nil when all of `ps` qualify).
-(def- xa-air-ra-save-add (ps csp-m ent m)
+(def- xa-air-ra-save-add (ps csp-m ent (m !map)) -> !map
   (cond
     ((null ps) m)
     ((or (null csp-m) (has csp-m (car ps)))
@@ -2135,7 +2135,7 @@
 ;; through lifetime holes is saved for the one vreg it holds there): `pos -> ((vid loc rk) ...)`. Span and compact
 ;; (`csp`) records draw their positions from `csp-v` itself; only an explicit crossed-position list needs the position
 ;; set `csp-m` of `csps`, built on first use (nil until then).
-(def- xa-air-ra-save-group (ivs csps csp-m csp-v loc-map target m)
+(def- xa-air-ra-save-group (ivs csps csp-m csp-v loc-map target (m !map)) -> !map
   (if (null ivs)
     m
     (let* ((iv (car ivs))
@@ -2974,3 +2974,24 @@
           air-fn
           (xa-air-opt-rebuild-fn air-fn
             (xa-air-ra-remat-blks blocks 0 nb split (nth 0 sc) (xa-air-fn-valtbl air-fn) (map) nil)))))))
+
+;; Single-pass O(E) dense `!vec` builder for reverse-program-order `(vid . val)` events (last write = first in program order).
+(def xa-air-ra-dh-first (evs (nv i64) (v !vec)) -> !vec
+  (if (null evs) v
+    (let* ((e (car evs)) (vid (car e)))
+      (xa-air-ra-dh-first (cdr evs) nv (if (and (fx>= vid 0) (fx< vid nv)) (vec-set v vid (cdr e)) v)))))
+
+;; Single-pass O(E) dense `!i64-vec` builder for reverse-program-order or unique `(vid . i64)` events.
+(def xa-air-ra-dh-i64 (evs (nv i64) (v !i64-vec)) -> !i64-vec
+  (if (null evs) v
+    (let* ((e (car evs)) (vid (car e)))
+      (xa-air-ra-dh-i64 (cdr evs) nv (if (and (fx>= vid 0) (fx< vid nv)) (i64-vec-set v vid (cdr e)) v)))))
+
+;; Single-pass O(E) dense `!i64-vec` builder for reverse-program-order tied/copy hints: `-1` unset, `>= 0` copy, `<= -2` tied.
+(def xa-air-ra-dh-tied (evs (nv i64) (v !i64-vec)) -> !i64-vec
+  (if (null evs) v
+    (let* ((e (car evs)) (vid (car e)) (x (cdr e)))
+      (if (or (fx< vid 0) (fx>= vid nv) (fx<= (i64-vec-ref v vid) -2))
+        (xa-air-ra-dh-tied (cdr evs) nv v)
+        (xa-air-ra-dh-tied (cdr evs) nv
+          (cond ((pairp x) (i64-vec-set v vid (car x))) ((fx>= x 0) (i64-vec-set v vid (fx- -2 x))) (t v)))))))
