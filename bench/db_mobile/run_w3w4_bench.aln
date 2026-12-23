@@ -127,12 +127,16 @@
          (_plf (must-exec-argv (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
                                      "--file" (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
                                      "--out-obj" pleaf-obj)))
+         (_cs (must-exec-argv (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
+                                    "--file" (sh/path-join root "ext/db_mobile/core/adm_core_s.aln")
+                                    "--out-obj" (sh/path-join tmp "adm_core_s.o"))))
          (_c (must-exec-argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                    (cat "-I" (sh/path-join root "ext/db_mobile/core"))
                                    (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                    (sh/path-join root "ext/db_mobile/core/adm_core.c")
                                    (sh/path-join root "bench/db_mobile/bench_w3_durable.c")
-                                   obj hc-obj leaf-obj sleaf-obj pleaf-obj "-lsqlite3" "-pthread" "-lm" "-o" exe)))
+                                   obj hc-obj leaf-obj sleaf-obj pleaf-obj (sh/path-join tmp "adm_core_s.o")
+                                   "-lsqlite3" "-pthread" "-lm" "-o" exe)))
          (trials 7)
          (pair (run-w3-trials exe tmp 0 trials nil nil))
          (al-med (summarize-w3-trials (car pair)))
