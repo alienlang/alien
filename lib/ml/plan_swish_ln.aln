@@ -12,6 +12,9 @@
   (import ml.cuda_split_cat_fused :as scf)
   (import ml.plan_recsys_wire :as prw)
   (export swish-ln-verify-gir swish-ln-stats-dt
+          knm r-slice w-slice load-f32 store-f32 bf16r bf16r-if
+          f64-to-bf16-u32 acc-to-bf16-f32 sln-dt-tag rnd-tag
+          sigmoid-f32-expr fwd-out-expr sln-dln-binds wr-bfly
           ln-fast-fwd-ast ln-fast-fwd-key ln-fast-fwd-grid ln-fast-fwd-block ln-fast-fwd-args
           ln-fast-dx-ast ln-fast-dx-key ln-fast-dx-grid ln-fast-dx-block ln-fast-dx-args
           ln-fast-dwdb-splits ln-fast-dwdb-rps
@@ -63,23 +66,23 @@
   ;; Internal stats and partials accumulator dtype ('f64 for both f32 and bf16 I/O, matching ops/t-layernorm).
   (def swish-ln-stats-dt ((_dt sym)) -> sym 'f64)
   ;; Builds symbol "<prefix><k>".
-  (def- knm ((pfx str) (k i64)) -> sym (sym (cat pfx (str k))))
+  (def knm ((pfx str) (k i64)) -> sym (sym (cat pfx (str k))))
   ;; Global read slice type for dtype ('f32 -> f32, 'bf16 -> 16-bit u16 so odd offsets and unpadded tails stay safe).
-  (def- r-slice ((dt sym)) -> any (list 'slice (if (eq dt 'bf16) 'u16 'f32) 'global))
+  (def r-slice ((dt sym)) -> any (list 'slice (if (eq dt 'bf16) 'u16 'f32) 'global))
   ;; Global mutable write slice type for dtype ('f32 -> f32, 'bf16 -> u16).
-  (def- w-slice ((dt sym)) -> any (list 'slice (if (eq dt 'bf16) 'u16 'f32) 'global 'mut))
+  (def w-slice ((dt sym)) -> any (list 'slice (if (eq dt 'bf16) 'u16 'f32) 'global 'mut))
   ;; GIR expression loading flat element idx of slice s as f32 (exact; bf16 reads exactly 2 bytes).
-  (def- load-f32 ((dt sym) (s sym) (idx any)) -> any (if (eq dt 'bf16) `(bf16-u32-to-f32 (at ,s ,idx)) `(at ,s ,idx)))
+  (def load-f32 ((dt sym) (s sym) (idx any)) -> any (if (eq dt 'bf16) `(bf16-u32-to-f32 (at ,s ,idx)) `(at ,s ,idx)))
   ;; GIR expression rounding f32 expression e to the nearest bf16 (RNE) and widening back to f32.
-  (def- bf16r ((e any)) -> any `(bf16-u32-to-f32 (f32-to-bf16-u32 ,e)))
+  (def bf16r ((e any)) -> any `(bf16-u32-to-f32 (f32-to-bf16-u32 ,e)))
   ;; Applies bf16r to e when on, else returns e unchanged (native bf16 graph rounding points).
-  (def- bf16r-if ((on bool) (e any)) -> any (if on (bf16r e) e))
+  (def bf16r-if ((on bool) (e any)) -> any (if on (bf16r e) e))
   ;; GIR statement storing f32 expression val into slice s at flat element idx (RNE for bf16).
-  (def- store-f32 ((dt sym) (s sym) (idx any) (val any)) -> any
+  (def store-f32 ((dt sym) (s sym) (idx any) (val any)) -> any
     (if (eq dt 'bf16) `(put! ,s ,idx (f32-to-bf16-u32 ,val)) `(put! ,s ,idx ,val)))
   ;; Rounds f64 expression e directly to RNE bf16 bits (low 16 bits of u32) in ONE IEEE-754 rounding step,
   ;; eliminating f64 -> f32 -> bf16 double-rounding across all finite, subnormal, overflow, zero, Inf, and NaN values.
-  (def- f64-to-bf16-u32 ((e any) (k i64)) -> any
+  (def f64-to-bf16-u32 ((e any) (k i64)) -> any
     (let ((vx (knm "b64_x" k)) (vf (knm "b64_f" k)) (vb0 (knm "b64_b" k)) (vfd (knm "b64_fd" k))
           (vax (knm "b64_ax" k)) (vafd (knm "b64_afd" k)) (vbf0 (knm "b64_bf0" k))
           (vup (knm "b64_up" k)) (vdn (knm "b64_dn" k)) (vhi (knm "b64_hi" k)))
@@ -94,7 +97,7 @@
                               (= (+ ,vafd ,vafd) (+ (abs (cast f64 (bf16-u32-to-f32 (- ,vb0 (cast u32 1))))) ,vhi)))))
          (if ,vup (+ ,vb0 (cast u32 1)) (if ,vdn (- ,vb0 (cast u32 1)) ,vb0)))))
   ;; Rounds accumulator expression e directly to RNE bf16 widened to f32 (zero double-rounding from f64).
-  (def- acc-to-bf16-f32 ((acc sym) (e any) (k i64)) -> any
+  (def acc-to-bf16-f32 ((acc sym) (e any) (k i64)) -> any
     (if (eq acc 'f32) (bf16r e) `(bf16-u32-to-f32 ,(f64-to-bf16-u32 e k))))
   ;; Stores accumulator expression val into slice s at flat element idx (direct single-rounded f64 -> bf16 when bf16).
   (def- store-acc ((dt sym) (acc sym) (s sym) (idx any) (val any) (k i64)) -> any
@@ -106,11 +109,11 @@
   ;; Narrows accumulator expression e to f32 (no-op when acc is f32).
   (def- acc-to-f32 ((acc sym) (e any)) -> any (if (eq acc 'f32) e `(cast f32 ,e)))
   ;; Builds kernel entry/cache suffix for (dt, wdt, biased), keeping exact legacy names for f32/f32.
-  (def- sln-dt-tag ((dt sym) (wdt sym) (biased bool)) -> str
+  (def sln-dt-tag ((dt sym) (wdt sym) (biased bool)) -> str
     (cat (if (and (eq dt 'f32) (eq wdt 'f32)) "f32" (cat (str dt) "_w" (str wdt)))
          (if biased "_bias" "")))
   ;; Kernel suffix of a native bf16 rounding mode (rnd 0: f32 compute, 1: bf16 sigmoid, 2: bf16 LN and sigmoid).
-  (def- rnd-tag ((rnd i64)) -> str (cond ((fx= rnd 1) "_rs") ((fx>= rnd 2) "_rn") (t "")))
+  (def rnd-tag ((rnd i64)) -> str (cond ((fx= rnd 1) "_rs") ((fx>= rnd 2) "_rn") (t "")))
   ;; Integer ceiling division for positive a and b.
   (def- ceil-div ((a i64) (b i64)) -> i64 (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
   ;; Formats f64 scalar launch token using exec_wire hex encoding.
@@ -131,7 +134,7 @@
              (body (if (null b2) u1 `(progn ,u1 (shared-put! ,b2 tid (+ (shared-at ,b2 tid) (shared-at ,b2 (+ tid ,s))))))))
         (cons `(if (< tid ,s) ,body) (cons '(sync-threads) (smem-tree-fold b1 b2 (fx/ s 2)))))))
   ;; Branch-free, overflow-safe f32 sigmoid expression for strip tag k (evaluates exp2-approx once).
-  (def- sigmoid-f32-expr ((v any) (k i64)) -> any
+  (def sigmoid-f32-expr ((v any) (k i64)) -> any
     (let ((sv (knm "sg_v" k)) (sge (knm "sg_ge" k)) (se (knm "sg_e" k)))
       `(let* ((,sv f32 ,v) (,sge bool (>= ,sv 0.0))
               (,se f32 (exp2-approx (* (if ,sge (neg ,sv) ,sv) 1.4426950408889634))))
@@ -189,7 +192,7 @@
             (load4-fp-binds "xv" dt 'x "j") (load4-fp-binds "wv" wdt 'w "col")
             (if biased (load4-fp-binds "bv" wdt 'b "col") nil)))
   ;; Forward output for x-value xv and accumulator LN-value ln-a (plain LN, or xv * sigmoid with rnd bf16 rounding).
-  (def- fwd-out-expr ((swish bool) (acc sym) (rnd i64) (xv any) (ln-a any) (k i64)) -> any
+  (def fwd-out-expr ((swish bool) (acc sym) (rnd i64) (xv any) (ln-a any) (k i64)) -> any
     (let ((ln-f (if (fx>= rnd 2) (acc-to-bf16-f32 acc ln-a k) (acc-to-f32 acc ln-a))))
       (if swish `(* ,xv ,(bf16r-if (fx>= rnd 1) (sigmoid-f32-expr ln-f k))) ln-f)))
   ;; Builds one forward store statement for strip k (plain LN when swish nil, SwishLN when t).
@@ -221,7 +224,7 @@
              ,store-t))
         dt acc)))
   ;; SwishLN sigmoid and d_ln f32 binding pairs for one element (nat rounds directly f64 -> bf16 at every bf16 boundary).
-  (def- sln-dln-binds ((nat bool) (acc sym) (ln-a any) (dy any) (x any) (k i64)) -> (list any)
+  (def sln-dln-binds ((nat bool) (acc sym) (ln-a any) (dy any) (x any) (k i64)) -> (list any)
     (let ((ln-f (if nat (acc-to-bf16-f32 acc ln-a k) (acc-to-f32 acc ln-a))))
       `((sig f32 ,(bf16r-if nat (sigmoid-f32-expr ln-f k)))
         (dln f32 ,(if nat (bf16r `(* ,(bf16r `(* ,dy ,x)) ,(bf16r `(* sig ,(bf16r '(- 1.0 sig))))))
@@ -591,7 +594,7 @@
   (def- wr-st ((dt sym) (buf sym) (idx any) (v any)) -> any
     (if (eq dt 'bf16) `(put! ,buf ,idx (f32-to-bf16-u32 ,v)) `(put! ,buf ,idx ,v)))
   ;; Butterfly warp fold of f64 variable v: every lane ends with the same bitwise total (commutative pairs).
-  (def- wr-bfly ((v sym)) -> (list any)
+  (def wr-bfly ((v sym)) -> (list any)
     (list `(set! ,v (+ ,v (warp-shfl-xor ,v 16))) `(set! ,v (+ ,v (warp-shfl-xor ,v 8)))
           `(set! ,v (+ ,v (warp-shfl-xor ,v 4))) `(set! ,v (+ ,v (warp-shfl-xor ,v 2)))
           `(set! ,v (+ ,v (warp-shfl-xor ,v 1)))))
@@ -1088,13 +1091,13 @@
       (unwrap-bf16-cast tn)
       nil))
   ;; Matches AMP cast-wrapped bf16 LayerNorm forward: cast(bf16, layer-norm(cast(f32, x_bf16), cast(f32, w_bf16),
-  ;; [cast(f32, b_bf16)], eps)) at cols == 64 (exact f64 -> f32 -> bf16 parity with ln_warp_fwd_bf16[_bias]).
+  ;; [cast(f32, b_bf16)], eps)) at cols >= 64 (cols == 64 -> Wave 3D warp-row; cols > 64 -> Wave 4A wide multi-warp).
   (def ln-bf16-fwd-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? prw/LnMatch)
     (if (not (and (not (null ctx)) (eq (ten/tensor-dtype tn) 'bf16) (eq (node-op tn) 'cast))) nil
       (let ((ln (car (node-ins tn))))
         (if (not (inner-n-p ln 1 ctx memo)) nil
           (let ((u32 (unpack-ln-f32 ln)))
-            (if (or (null u32) (not (fx= (at u32 5) 64))) nil
+            (if (or (null u32) (fx< (at u32 5) 64)) nil
               (let* ((xb (unwrap-unmemoized-bf16-cast (at u32 0) memo))
                      (wb (unwrap-unmemoized-bf16-cast (at u32 1) memo))
                      (b32 (at u32 2))
