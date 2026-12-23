@@ -549,11 +549,23 @@
     ((s/ends-with (car xs) ".o") (pick-dot-o (cdr xs) (cons (car xs) acc)))
     (t (pick-dot-o (cdr xs) acc))))
 
-;; Verifies every .o path contains needle intact and exists on disk.
+;; True iff p is a regular non-symlink file (lstat S_IFREG).
+(def- regular-obj-p ((p str)) -> bool (!fs-ro)
+  (let ((ls (sys-lstat p)))
+    (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 32768))))
+
+;; Partitions xs into (in-dir . outside-dir) by whether each path contains needle.
+(def- partition-objs ((xs (list str)) (needle str) (in-acc (list str)) (out-acc (list str))) -> (pair (list str) (list str))
+  (cond
+    ((null xs) (cons (reverse in-acc) (reverse out-acc)))
+    ((s/contains (car xs) needle) (partition-objs (cdr xs) needle (cons (car xs) in-acc) out-acc))
+    (t (partition-objs (cdr xs) needle in-acc (cons (car xs) out-acc)))))
+
+;; Verifies every .o path contains needle intact and exists as a regular file on disk.
 (def- all-objs-exist-with ((xs (list str)) (needle str)) -> bool (!fs-ro)
   (cond
     ((null xs) t)
-    ((and (s/contains (car xs) needle) (sh/file-p (car xs))) (all-objs-exist-with (cdr xs) needle))
+    ((and (s/contains (car xs) needle) (regular-obj-p (car xs))) (all-objs-exist-with (cdr xs) needle))
     (t nil)))
 
 ;; Verifies a plain-C standalone build of ext/ml/alien_ml_rt.c (no PTX or W2 leaf flags) boots `--backend cpu` cleanly,
@@ -584,10 +596,20 @@
          (w8f (rtbuild/emit-ptx-overlays-into "." tmp "w8f"))
          (w8e (rtbuild/emit-ptx-overlays-into "." tmp "w8e-io-ckpt"))
          (w7dl (rtbuild/emit-ptx-overlays-into "." tmp "w7-dlpack-feat"))
-         (w10 (rtbuild/emit-ptx-overlays-into "." tmp "w10-hopper-flash")))
-    (chk! "space-dir returned 97 leaf .o paths (6 W1B + 18 W2 + 3 W5A + 14 W3 + 5 W4 + 3 W7A + 2 W7C + 1 W9B + 1 W9A + 1 C7C + 5 W6-Plan + 4 W7CF + 3 W7CO + 4 W7RT + 4 W7TBEANN + 1 W9C + 3 W8B + 3 W8A + 3 W8C + 1 W9D + 3 W8F + 3 W8E + 3 W7DL + 3 W10)" (fx= (len objs) 97))
-    (chk! "space-dir paths preserved intact on disk" (all-objs-exist-with objs "space dir"))
-    (chk! "w2b1+w5a+w3+w1b+w7a+w7c+w9b+w9a+w6-plan+w7-cpufused+w7-cuda-ops+w7rt+w7-tbe-ann+w9c+w8b+w8a+w8c+w9d+w8f+w8e+w7dl leaves for standalone cpu daemon"
+         (w10 (rtbuild/emit-ptx-overlays-into "." tmp "w10-hopper-flash"))
+         (parts (partition-objs objs "/space dir/" nil nil))
+         (wave-objs (car parts))
+         (cpu-objs (cdr parts)))
+    (chk! "space-dir returned 98 leaf .o paths (97 wave leaves + 1 cached W1C CPU leaf)"
+          (fx= (len objs) 98))
+    (chk! "space-dir partitioned into exact 97 wave leaf .o paths inside space dir"
+          (and (fx= (len wave-objs) 97) (all-objs-exist-with wave-objs "/space dir/")))
+    (chk! "space-dir partitioned into exact 1 cached W1C CPU leaf object (rt_ops_plan_leaves.o) existing as regular file"
+          (and (fx= (len cpu-objs) 1)
+               (s/contains (car cpu-objs) "/cpu_leaves/")
+               (s/ends-with (car cpu-objs) "/rt_ops_plan_leaves.o")
+               (regular-obj-p (car cpu-objs))))
+    (chk! "w2b1+w5a+w3+w1b+w7a+w7c+w9b+w9a+w6-plan+w7-cpufused+w7-cuda-ops+w7rt+w7-tbe-ann+w9c+w8b+w8a+w8c+w9d+w8f+w8e+w7dl+w10 leaves for standalone cpu daemon"
           (and (eq (car w2b1) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7c) 'ok) (eq (car w9b) 'ok) (eq (car w9a) 'ok) (eq (car w6p) 'ok) (eq (car w7cf) 'ok) (eq (car w7co) 'ok) (eq (car w7rt) 'ok) (eq (car w7ta) 'ok) (eq (car w9c) 'ok) (eq (car w8b) 'ok) (eq (car w8a) 'ok) (eq (car w8c) 'ok) (eq (car w9d) 'ok) (eq (car w8f) 'ok) (eq (car w8e) 'ok) (eq (car w7dl) 'ok) (eq (car w10) 'ok)))
     (let* ((cpu-exe (sh/path-join tmp "alien_ml_rt_plain_cpu"))
            (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
