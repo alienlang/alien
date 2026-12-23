@@ -319,6 +319,7 @@
           "bench/perf_guard/leaf_call.aln"
           "bench/perf_guard/leaf_call.c"
           "bench/perf_guard/scicomp.aln"
+          "bench/perf_guard/browser_rt.aln"
           "bench/perf_guard/amdp_guard.aln"
           "bench/perf_guard/copy_kern.aln"
           "bench/perf_guard/mem_rss.aln"
@@ -381,6 +382,7 @@
           (vec "dom_png" "full" "domain" (list "png" "5"))
           (vec "dom_jpeg" "full" "domain" (list "jpeg" "5"))
           (vec "dom_scicomp" "full" "scicomp" (list "5"))
+          (vec "dom_browser" "full" "browser_rt" (list "5"))
           (vec "acr_pingpong" "full" "actors" (list "pingpong" "5") "result" (list (cons "ALIEN_ACR_WORKERS" "1")))
           (vec "acr_spawn" "full" "actors" (list "spawn" "5") "result" (list (cons "ALIEN_ACR_WORKERS" "1")))
           (vec "acr_ring_mw" "full" "actors" (list "ring_mw" "5") "result" (list (cons "ALIEN_ACR_WORKERS" "4")))))
@@ -434,6 +436,7 @@
             (vec "leaf" "bench/perf_guard/leaf_call.aln" (lib-flags) "obj" "")
             (vec "domain" "bench/perf_guard/domain.aln" ld "elf" "")
             (vec "scicomp" "bench/perf_guard/scicomp.aln" ld "elf" "")
+            (vec "browser_rt" "bench/perf_guard/browser_rt.aln" ld "elf" "")
             (vec "amdp_guard" "bench/perf_guard/amdp_guard.aln" ld "elf" "")
             (vec "actors" "bench/perf_guard/actors.aln" (list "--acr") "elf" "")
             (vec "mem_rss" "bench/perf_guard/mem_rss.aln" (list "--acr" "--lib-dir" "lib") "elf" "")
