@@ -1,0 +1,303 @@
+;;; tools/ir_verify/xa_irv_fpre_t2.aln -- T2 Reachable-Block Explicit AIR-L Callee Collector
+;;; Prunes only provably dead AIR-L `br` edges (constant/reflexive/i32-proven tautologies) while preserving
+;;; every reachable block (including `""`-named blocks, string/symbol targets, and handler `(blk ...)` edges)
+;;; and canonical call/tailcall parsing via `xav-air-parse-inst` + `xav-air-callee-name`.
+
+;; Extract exact integer immediate from an AIR `(i N)` operand, rejecting floats and non-numbers.
+(def- xav-fp-air-imm (op) -> any
+  (if (and (pairp op) (equal (xav-air-id (car op)) "i") (pairp (cdr op)) (numberp (cadr op)) (not (f64p (cadr op))))
+    (cadr op)
+    nil))
+
+;; Extract SSA variable name from a bare non-boolean symbol operand, or nil.
+(def- xav-fp-air-var (op) -> any
+  (if (and (symbolp op) (not (null op)) (not (eq op t))) (str op) nil))
+
+;; Normalize an integer immediate into exact 64-bit unsigned `[0, 2^64-1]`, or -1 when out of 64-bit range.
+(def- xav-fp-norm-u64 (v) -> any
+  (cond
+    ((or (not (numberp v)) (f64p v)) -1)
+    ((and (>= v 0) (< v 18446744073709551616)) v)
+    ((and (< v 0) (>= v -9223372036854775808)) (+ v 18446744073709551616))
+    (t -1)))
+
+;; Evaluate a constant-vs-constant 64-bit AIR-L integer comparison to 1 (true), 0 (false), or -1 (unknown).
+(def- xav-fp-eval-const-cmp ((op str) a b) -> i64
+  (let ((ua (xav-fp-norm-u64 a)) (ub (xav-fp-norm-u64 b)))
+    (if (or (< ua 0) (< ub 0))
+      -1
+      (let ((sa (if (>= ua 9223372036854775808) (- ua 18446744073709551616) ua))
+            (sb (if (>= ub 9223372036854775808) (- ub 18446744073709551616) ub)))
+        (cond
+          ((equal op "l.eq") (if (= ua ub) 1 0))
+          ((equal op "l.ne") (if (= ua ub) 0 1))
+          ((equal op "l.lt") (if (< sa sb) 1 0))
+          ((equal op "l.le") (if (<= sa sb) 1 0))
+          ((equal op "l.gt") (if (> sa sb) 1 0))
+          ((equal op "l.ge") (if (>= sa sb) 1 0))
+          ((equal op "l.ult") (if (< ua ub) 1 0))
+          ((equal op "l.ule") (if (<= ua ub) 1 0))
+          ((equal op "l.ugt") (if (> ua ub) 1 0))
+          ((equal op "l.uge") (if (>= ua ub) 1 0))
+          (t -1))))))
+
+;; Evaluate a reflexive SSA comparison `(op v v)` to 1 (true), 0 (false), or -1 (unknown).
+(def- xav-fp-eval-refl-cmp ((op str)) -> i64
+  (cond
+    ((or (equal op "l.eq") (equal op "l.le") (equal op "l.ge") (equal op "l.ule") (equal op "l.uge")) 1)
+    ((or (equal op "l.ne") (equal op "l.lt") (equal op "l.gt") (equal op "l.ult") (equal op "l.ugt")) 0)
+    (t -1)))
+
+;; Extract canonical `(type T)` tag name from an AIR-L type operand, or "".
+(def- xav-fp-air-ty-name (x) -> str
+  (if (and (pairp x) (equal (xav-air-id (car x)) "type") (pairp (cdr x)) (null (cddr x)))
+    (let ((id (xav-air-id (cadr x)))) (if (stringp id) id ""))
+    ""))
+
+;; Mark `nm` in `seen` and promote it into `multi` whenever it is defined more than once.
+(def- xav-fp-note-def ((nm any) (seen map) (multi map)) -> (pair map map)
+  (cond
+    ((not (stringp nm)) (cons seen multi))
+    ((has seen nm) (cons seen (put multi nm t)))
+    (t (cons (put seen nm t) multi))))
+
+;; Record all canonical `(name . ty)` parameter/destination names into `(cons seen multi)`.
+(def- xav-fp-note-defs-list ((ps list) (seen map) (multi map)) -> (pair map map)
+  (if (null ps)
+    (cons seen multi)
+    (let ((sm (xav-fp-note-def (car (car ps)) seen multi)))
+      (xav-fp-note-defs-list (cdr ps) (car sm) (cdr sm)))))
+
+;; Walk block instruction destinations via `xav-air-parse-inst` to detect any non-SSA duplicate definitions.
+(def- xav-fp-scan-blk-defs ((items list) (seen map) (multi map)) -> (pair map map)
+  (if (not (pairp items))
+    (cons seen multi)
+    (bind (ok-i parsed _err) (xav-air-parse-inst (car items))
+      (let ((sm (if ok-i (xav-fp-note-defs-list (nth 0 parsed) seen multi) (cons seen multi))))
+        (xav-fp-scan-blk-defs (cdr items) (car sm) (cdr sm))))))
+
+;; Collect all SSA names defined more than once (or as func/block params plus inst defs) into `multi`.
+(def- xav-fp-collect-multi-defs ((forms list) (seen map) (multi map)) -> map
+  (if (not (pairp forms))
+    multi
+    (let ((f (car forms)))
+      (if (and (pairp f) (equal (xav-air-id (car f)) "block") (fx>= (length f) 4))
+        (bind (ok-p bps _ep) (xav-air-parse-params-loop (nth 2 f) nil)
+          (let* ((sm1 (if ok-p (xav-fp-note-defs-list bps seen multi) (cons seen multi)))
+                 (sm2 (xav-fp-scan-blk-defs (cdr (cdr (cdr f))) (car sm1) (cdr sm1))))
+            (xav-fp-collect-multi-defs (cdr forms) (car sm2) (cdr sm2))))
+        (xav-fp-collect-multi-defs (cdr forms) seen multi)))))
+
+;; Record SSA `i32-ok`, `trunc32-of`, `sext32-of`, and tautological `const-b1` facts from one AIR-L block body
+;; using canonical `xav-air-parse-inst` destinations (never stringifying raw AST dest specs).
+(def- xav-fp-scan-blk-facts ((items list) (multi map) (st vec)) -> vec
+  (if (not (pairp items))
+    st
+    (let ((it (car items))
+          (i32m (at st 0)) (trm (at st 1)) (sxm (at st 2)) (cbm (at st 3)) (vtym (at st 4)))
+      (bind (ok-i parsed _err) (xav-air-parse-inst it)
+        (let ((dsts (if ok-i (nth 0 parsed) nil)))
+          (if (and ok-i (pairp dsts) (null (cdr dsts)))
+            (let* ((dnm (car (car dsts)))
+                   (dty (cdr (car dsts)))
+                   (op (nth 1 parsed))
+                   (args (nth 2 parsed)))
+              (if (or (not (stringp dnm)) (has multi dnm))
+                (xav-fp-scan-blk-facts (cdr items) multi st)
+                (let ((vty1 (put vtym dnm dty)))
+                  (cond
+                    ((and (equal op "l.trunc") (fx>= (length args) 2) (equal (xav-fp-air-ty-name (nth 0 args)) "i32")
+                          (stringp (xav-fp-air-var (nth 1 args))))
+                     (xav-fp-scan-blk-facts (cdr items) multi
+                       (vec (put i32m dnm t) (put trm dnm (xav-fp-air-var (nth 1 args))) sxm cbm vty1)))
+                    ((and (equal op "l.sext") (fx>= (length args) 2) (equal (xav-fp-air-ty-name (nth 0 args)) "i64")
+                          (stringp (xav-fp-air-var (nth 1 args))))
+                     (let* ((sn (xav-fp-air-var (nth 1 args)))
+                            (sty (get-or vty1 sn ""))
+                            (i32-1 (if (or (equal sty "i32") (equal sty "i16") (equal sty "i8")) (put i32m dnm t) i32m))
+                            (sx1 (if (has trm sn) (put sxm dnm (get trm sn)) sxm)))
+                       (xav-fp-scan-blk-facts (cdr items) multi (vec i32-1 trm sx1 cbm vty1))))
+                    ((and (equal op "l.zext") (fx>= (length args) 2) (stringp (xav-fp-air-var (nth 1 args))))
+                     (let ((sty (get-or vty1 (xav-fp-air-var (nth 1 args)) "")))
+                       (xav-fp-scan-blk-facts (cdr items) multi
+                         (vec (if (or (equal sty "i16") (equal sty "i8") (equal sty "b1")) (put i32m dnm t) i32m) trm sxm cbm vty1))))
+                    ((and (or (equal op "l.load") (equal op "l.loadx")) (pairp args)
+                          (let ((tn (xav-fp-air-ty-name (nth 0 args)))) (or (equal tn "i32") (equal tn "i16") (equal tn "i8"))))
+                     (xav-fp-scan-blk-facts (cdr items) multi (vec (put i32m dnm t) trm sxm cbm vty1)))
+                    ((and (equal op "l.and") (equal dty "i64") (fx>= (length args) 2))
+                     (let ((ia (xav-fp-air-imm (nth 0 args))) (ib (xav-fp-air-imm (nth 1 args))))
+                       (xav-fp-scan-blk-facts (cdr items) multi
+                         (vec (if (or (and (numberp ia) (>= ia 0) (<= ia 2147483647))
+                                      (and (numberp ib) (>= ib 0) (<= ib 2147483647)))
+                                (put i32m dnm t) i32m) trm sxm cbm vty1))))
+                    ((and (or (equal op "l.sar") (equal op "l.shr")) (equal dty "i64") (fx>= (length args) 2))
+                     (let ((ik (xav-fp-air-imm (nth 1 args))))
+                       (xav-fp-scan-blk-facts (cdr items) multi
+                         (vec (if (and (numberp ik) (>= ik (if (equal op "l.sar") 32 33)) (<= ik 63))
+                                (put i32m dnm t) i32m) trm sxm cbm vty1))))
+                    ((and (equal op "l.copy") (pairp args) (stringp (xav-fp-air-var (nth 0 args)))
+                          (has i32m (xav-fp-air-var (nth 0 args))))
+                     (xav-fp-scan-blk-facts (cdr items) multi (vec (put i32m dnm t) trm sxm cbm vty1)))
+                    ((and (fx>= (length args) 2) (fx>= (xav-fp-eval-refl-cmp op) 0))
+                     (let* ((ia (xav-fp-air-imm (nth 0 args))) (ib (xav-fp-air-imm (nth 1 args)))
+                            (va (xav-fp-air-var (nth 0 args))) (vb (xav-fp-air-var (nth 1 args)))
+                            (cv (cond
+                                  ((and (numberp ia) (numberp ib)) (xav-fp-eval-const-cmp op ia ib))
+                                  ((and (stringp va) (stringp vb) (equal va vb)) (xav-fp-eval-refl-cmp op))
+                                  ((and (or (equal op "l.eq") (equal op "l.ne")) (stringp va) (stringp vb)
+                                        (or (and (has sxm va) (equal (get sxm va) vb) (has i32m vb))
+                                            (and (has sxm vb) (equal (get sxm vb) va) (has i32m va))))
+                                   (if (equal op "l.eq") 1 0))
+                                  (t -1))))
+                       (xav-fp-scan-blk-facts (cdr items) multi (vec i32m trm sxm (if (fx>= cv 0) (put cbm dnm cv) cbm) vty1))))
+                    (t (xav-fp-scan-blk-facts (cdr items) multi (vec i32m trm sxm cbm vty1)))))))
+            (xav-fp-scan-blk-facts (cdr items) multi st)))))))
+
+;; Index all `(block <name> ...)` forms into `(vec entry-or-nil blk-map facts-vec)`, preserving valid `""` IDs.
+(def- xav-fp-index-air-blks ((forms list) (multi map) (ent any) (bm map) (st vec)) -> vec
+  (if (not (pairp forms))
+    (vec ent bm st)
+    (let ((f (car forms)))
+      (if (and (pairp f) (equal (xav-air-id (car f)) "block") (fx>= (length f) 4))
+        (let* ((bnm (xav-air-id (nth 1 f)))
+               (e1 (if (and (null ent) (stringp bnm)) bnm ent))
+               (bm1 (if (stringp bnm) (put bm bnm f) bm))
+               (st1 (xav-fp-scan-blk-facts (cdr (cdr (cdr f))) multi st)))
+          (xav-fp-index-air-blks (cdr forms) multi e1 bm1 st1))
+        (xav-fp-index-air-blks (cdr forms) multi ent bm st)))))
+
+;; Collect symbol or string block-name identifiers mentioned inside `x` that exist in `bm` (conservative fallback).
+(def- xav-fp-collect-id-blks (x (bm map) (acc list)) -> list
+  (let ((id (xav-air-id x)))
+    (cond
+      ((stringp id) (if (has bm id) (cons id acc) acc))
+      ((pairp x) (xav-fp-collect-id-blks (cdr x) bm (xav-fp-collect-id-blks (car x) bm acc)))
+      (t acc))))
+
+;; Filter parsed `(bname . args)` target pairs against block map `bm`, prepending matching block names onto `acc`.
+(def- xav-fp-filter-bref-names ((refs list) (bm map) (acc list)) -> list
+  (if (null refs)
+    acc
+    (let ((bn (car (car refs))))
+      (xav-fp-filter-bref-names (cdr refs) bm (if (and (stringp bn) (has bm bn)) (cons bn acc) acc)))))
+
+;; Collect instruction-embedded `(blk <name> ...)` handler/branch targets across all non-terminator items in a block body.
+(def- xav-fp-collect-inst-blks ((items list) (bm map) (acc list)) -> list
+  (if (or (null items) (null (cdr items)))
+    acc
+    (bind (ok-i parsed _err) (xav-air-parse-inst (car items))
+      (let ((refs (if ok-i (xav-air-collect-blk-opnds-loop (nth 2 parsed) nil) nil)))
+        (xav-fp-collect-inst-blks (cdr items) bm
+          (if ok-i (xav-fp-filter-bref-names refs bm acc) (xav-fp-collect-id-blks (car items) bm acc)))))))
+
+;; Return successor block names of one AIR-L terminator via `xav-air-term-info`, pruning only provably dead `br` edges.
+(def- xav-fp-term-succs (term (bm map) (cbm map)) -> list
+  (if (not (pairp term))
+    nil
+    (bind (ok-p parsed _ep) (xav-air-parse-inst term)
+      (if (null ok-p)
+        (xav-fp-collect-id-blks (cdr term) bm nil)
+        (bind (ok-t ttgts _tv _et) (xav-air-term-info parsed)
+          (cond
+            ((null ok-t) (xav-fp-collect-id-blks (cdr term) bm nil))
+            ((and (equal (nth 1 parsed) "br") (fx= (length ttgts) 2))
+             (let* ((c (nth 0 (nth 2 parsed)))
+                    (cn (xav-fp-air-var c))
+                    (ci (xav-fp-air-imm c))
+                    (cu (if (numberp ci) (xav-fp-norm-u64 ci) nil))
+                    (cv (cond ((and (numberp cu) (>= cu 0)) (if (= cu 0) 0 1))
+                              ((and (stringp cn) (has cbm cn)) (get cbm cn))
+                              (t -1)))
+                    (tb (car (nth 0 ttgts)))
+                    (fb (car (nth 1 ttgts)))
+                    (a0 (if (and (not (fx= cv 1)) (stringp fb) (has bm fb)) (list fb) nil)))
+               (if (and (not (fx= cv 0)) (stringp tb) (has bm tb)) (cons tb a0) a0)))
+            (t (xav-fp-filter-bref-names ttgts bm nil))))))))
+
+;; Find the last element (terminator) of a non-empty list of block items.
+(def- xav-fp-last-item ((xs list)) -> any
+  (if (null (cdr xs)) (car xs) (xav-fp-last-item (cdr xs))))
+
+;; Push unvisited block names from `succs` onto `(cons seen wl)`.
+(def- xav-fp-enq-blks ((succs list) (seen map) (wl list)) -> (pair map list)
+  (if (null succs)
+    (cons seen wl)
+    (let ((s (car succs)))
+      (if (has seen s)
+        (xav-fp-enq-blks (cdr succs) seen wl)
+        (xav-fp-enq-blks (cdr succs) (put seen s t) (cons s wl))))))
+
+;; Return true when normalized AIR-L opcode `op` is a direct or runtime call/tailcall tracked by T2.
+(def- xav-fp-t2-call-op-p (op) -> bool
+  (and (stringp op)
+       (or (equal op "call") (equal op "call.u") (equal op "call.rt")
+           (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))))
+
+;; Record one explicit direct AIR-L call/tailcall target into `m` (skipping self-tail and inlined predicates).
+(def- xav-fp-add-explicit-callee ((op str) (raw any) (self-lbl str) (ulbl map) (iset map) (m map)) -> map
+  (if (not (stringp raw))
+    m
+    (let* ((lbl0 (get-or ulbl raw raw))
+           (lbl (cond
+                  ((and (equal lbl0 "rt_w1f_u8_copy_fast") (has iset "rt_x64_u8_copy_fast")) "rt_x64_u8_copy_fast")
+                  ((and (equal lbl0 "rt_b_sys_time_ns") (has iset "rt_x64_sys_time_ns")) "rt_x64_sys_time_ns")
+                  ((equal lbl0 "rt_rem_slot") (xav-fp-rem-slot-target iset))
+                  (t lbl0)))
+           (inl-p (or (equal lbl "rt_w1d_in_nursery") (equal lbl "rt_w1d_vec_writable") (equal lbl "rt_w1d_hash_seed")))
+           (self-tail-p (and (or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
+                             (equal lbl self-lbl))))
+      (if (and (not inl-p) (not self-tail-p) (has iset lbl)) (put m lbl t) m))))
+
+;; Fallback subtree scanner for explicit direct AIR-L callees (handles normalized opcodes, tailcall.u, and string callees).
+(def xav-fp-scan-explicit-targets (x (self-lbl str) (ulbl map) (iset map) (m map)) -> map
+  (if (not (pairp x))
+    m
+    (let* ((hd (car x)) (op (xav-air-id hd)))
+      (if (and (xav-fp-t2-call-op-p op) (pairp (cdr x)))
+        (xav-fp-scan-explicit-targets (cdr x) self-lbl ulbl iset
+          (xav-fp-add-explicit-callee op (xav-air-callee-name (cdr x)) self-lbl ulbl iset m))
+        (xav-fp-scan-explicit-targets (cdr x) self-lbl ulbl iset
+          (xav-fp-scan-explicit-targets hd self-lbl ulbl iset m))))))
+
+;; Scan parsed instructions and terminators of one block body using `xav-air-parse-inst` + `xav-air-callee-name`.
+(def- xav-fp-scan-blk-stmts ((stmts list) (self-lbl str) (ulbl map) (iset map) (m map)) -> map
+  (if (not (pairp stmts))
+    m
+    (let ((st (car stmts)))
+      (bind (ok-i parsed _err) (xav-air-parse-inst st)
+        (let ((m1 (if ok-i
+                    (let ((op (nth 1 parsed)) (args (nth 2 parsed)))
+                      (if (xav-fp-t2-call-op-p op)
+                        (xav-fp-add-explicit-callee op (xav-air-callee-name args) self-lbl ulbl iset m)
+                        m))
+                    (xav-fp-scan-explicit-targets st self-lbl ulbl iset m))))
+          (xav-fp-scan-blk-stmts (cdr stmts) self-lbl ulbl iset m1))))))
+
+;; BFS over CFG-reachable blocks of `air-fn`, collecting explicit non-inlined AIR-L callees into `m`.
+(def- xav-fp-bfs-explicit-targets ((wl list) (seen map) (bm map) (cbm map) (self-lbl str) (ulbl map) (iset map) (m map)) -> map
+  (if (null wl)
+    m
+    (let* ((bnm (car wl))
+           (blk (get bm bnm))
+           (body (if (and (pairp blk) (fx>= (length blk) 4)) (cdr (cdr (cdr blk))) nil))
+           (m1 (xav-fp-scan-blk-stmts body self-lbl ulbl iset m))
+           (tsuccs (if (pairp body) (xav-fp-term-succs (xav-fp-last-item body) bm cbm) nil))
+           (succs (if (pairp body) (xav-fp-collect-inst-blks body bm tsuccs) nil))
+           (enq (xav-fp-enq-blks succs seen (cdr wl))))
+      (xav-fp-bfs-explicit-targets (cdr enq) (car enq) bm cbm self-lbl ulbl iset m1))))
+
+;; Collect explicit non-inlined AIR-L direct call targets strictly from CFG-reachable blocks (pruning provably dead branches) for T2.
+;; Runs one duplicate-definition prepass plus two linear fact scans so cross-block SSA definitions work regardless of block order.
+(def xav-fp-air-reachable-explicit-targets (air-fn (self-lbl str) (ulbl map) (iset map) (m map)) -> map
+  (if (and (pairp air-fn) (equal (xav-air-id (car air-fn)) "func") (fx>= (length air-fn) 4))
+    (let* ((body (cdr (cdr (cdr air-fn))))
+           (fps-res (bind (ok-f fps _ef) (xav-air-parse-params-loop (nth 2 air-fn) nil)
+                      (if ok-f (xav-fp-note-defs-list fps (map) (map)) (cons (map) (map)))))
+           (multi (xav-fp-collect-multi-defs body (car fps-res) (cdr fps-res)))
+           (idx1 (xav-fp-index-air-blks body multi nil (map) (vec (map) (map) (map) (map) (map))))
+           (idx2 (xav-fp-index-air-blks body multi (at idx1 0) (at idx1 1) (at idx1 2)))
+           (ent (at idx2 0)) (bm (at idx2 1)) (cbm (at (at idx2 2) 3)))
+      (if (not (stringp ent))
+        (xav-fp-scan-explicit-targets air-fn self-lbl ulbl iset m)
+        (xav-fp-bfs-explicit-targets (list ent) (put (map) ent t) bm cbm self-lbl ulbl iset m)))
+    (xav-fp-scan-explicit-targets air-fn self-lbl ulbl iset m)))
