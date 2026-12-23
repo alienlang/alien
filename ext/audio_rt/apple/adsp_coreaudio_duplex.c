@@ -1,9 +1,8 @@
 /* ext/audio_rt/apple/adsp_coreaudio_duplex.c -- Thin C11 CoreAudio full-duplex boundary delegating
- * config/FIFO/buffer-list checks, validity fill/counting, and deinterleave/interleave to Typed Alien-S
- * (`ext/audio_rt/native/adsp_shim_leaf_s.aln`). */
+ * config/FIFO/buffer-list checks, validity fill/counting, (de)interleave, and f64 sample-time jumps
+ * to Typed Alien-S (`ext/audio_rt/native/adsp_shim_leaf_s.aln`). */
 #include "adsp_coreaudio_duplex.h"
 #include "../native/adsp_shim_leaf_s.h"
-#include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,16 +110,10 @@ int32_t adsp_ca_duplex_render_callback(struct adsp_ca_duplex_ctx *ctx, uint32_t 
     ADSP_RT_SCOPE_LEAVE(); return ADSP_CA_OK;
   }
 
-  int ts_gap = 0;
-  if (ts && (ts->flags & ADSP_CA_TS_SAMPLE_TIME_VALID) != 0u && isfinite(ts->sample_time)) {
-    if (ctx->ts_baseline_valid && ts->sample_time != (ctx->last_sample_time + (double)ctx->last_frames)) {
-      ts_gap = 1;
-      if (ctx->dstats) ca_dup_add(&ctx->dstats->ts_discontinuities, 1u);
-    }
-    ctx->last_sample_time = ts->sample_time; ctx->last_frames = num_frames; ctx->ts_baseline_valid = 1u;
-  } else {
-    ctx->ts_baseline_valid = 0u;
-  }
+  int64_t ts_ok = ts ? (int64_t)(ts->flags & ADSP_CA_TS_SAMPLE_TIME_VALID) : 0;
+  int ts_gap = (int)adsp_s_sh_ca_ts_step(&ctx->last_sample_time, &ctx->last_frames, &ctx->ts_baseline_valid, ts_ok,
+                                             ts_ok ? ts->sample_time : 0.0, (int64_t)num_frames);
+  if (ts_gap && ctx->dstats) ca_dup_add(&ctx->dstats->ts_discontinuities, 1u);
   if (val_err != ADSP_CA_OK) {
     adsp_gate_mark_gap(&ctx->gate);
     if (val_err == ADSP_CA_ERR_PARAM) {
