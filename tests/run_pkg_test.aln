@@ -3591,6 +3591,14 @@
     ;; the 1 MiB header + 20,000 lines linear-time DoS guard (< 1 s), and the 16 MB pathological-input heap bound
     ;; (PEAK_LIVE <= 128 MiB under --gc-stats).
     (sec "toml" '((rat run-pdf-compiles ("toml"))
+      (r run-marker-check "toml hot kernels x86-64 -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/toml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "toml_lex/scan-clean-lf-swar,toml/fast-shape-kvs,toml/fast-comp-lookup") nil nil)
+      (r run-marker-check "toml hot kernels aarch64 -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/toml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "toml_lex/scan-clean-lf-swar,toml/fast-shape-kvs,toml/fast-comp-lookup") nil nil)
       (ra run-modes "toml --strict-types --caps none" "tests/stdlib/formats/toml_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-a64-file nil "[SKIP] toml aarch64 -O2: qemu-aarch64 not found" "toml_a64" "toml build aarch64 -O2"
         ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/formats/toml_test.aln" "toml aarch64 -O2 (qemu-aarch64)"
@@ -3637,6 +3645,14 @@
     ;; continuation regressions in every mode and on AArch64, and the 16 MB inline-syntax heap bound (each
     ;; tests/stdlib/formats/markdown_mem_test.aln case in its own process).
     (sec "markdown" '((rat run-pdf-compiles ("doc.markdown"))
+      (r run-marker-check "markdown hot kernels x86-64 -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/markdown_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "doc.markdown_inline/span-eq?,doc.markdown_inline/emit-fence-l1!") nil nil)
+      (r run-marker-check "markdown hot kernels aarch64 -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/markdown_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "doc.markdown_inline/span-eq?,doc.markdown_inline/emit-fence-l1!") nil nil)
       (ra run-modes "markdown --strict-types --caps none" "tests/stdlib/formats/markdown_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "markdown" "tests/stdlib/formats/markdown_test.aln")
       (ra run-modes "markdown_redos --strict-types --caps io" "tests/stdlib/formats/markdown_redos_test.aln" ("--strict-types" "--caps" "io")
@@ -3699,7 +3715,18 @@
       (rat run-checked-codec "cbor_checked" "tests/stdlib/codec/cbor_checked_test.aln" "CBOR_CHECKED_OK rfc8949+det+diff ALL_TESTS_PASSED")))
     ;; Section xml: run pure conformance, Wasm32 compact stack safety, hard ceilings, and a native parse-only clock gate.
     (sec "xml" '((rat run-pdf-compiles ("data.xml"))
+      (r run-marker-check "xml hot kernels x86-64 -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot") nil nil)
+      (r run-marker-check "xml hot kernels aarch64 -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot") nil nil)
       (ra run-modes "xml --strict-types --caps none" "tests/stdlib/formats/xml_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "textfmt_opt_regress --strict-types --caps none" "tests/stdlib/formats/textfmt_opt_regress_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "textfmt_opt_regress" "tests/stdlib/formats/textfmt_opt_regress_test.aln")
+      (rat run-pure-wasm32-compact "textfmt_opt_regress" "tests/stdlib/formats/textfmt_opt_regress_test.aln")
       (ra run-modes "xml r50 VersionNum 1.x and attribute node budget" "tests/stdlib/formats/xml_r50_regress_test.aln" strict "XML_R50_OK" all)
       (rat run-pure-a64 "xml" "tests/stdlib/formats/xml_test.aln") (rat run-pure-a64 "xml_r50" "tests/stdlib/formats/xml_r50_regress_test.aln")
       (rat run-pure-wasm32-compact "xml" "tests/stdlib/formats/xml_test.aln")
@@ -3745,6 +3772,16 @@
           "jpath-query-paths" "jpath-query-literal" "jpath-patch-parse" "jpath-patch-apply") "JPATH_MEM_OK" (mem 100663296 1073741824 0) (o1 o2))))
     ;; Section yaml: strict zero-capability YAML 1.2 Core Schema conformance across backends, 64 MiB caps, and Billion Laughs timing guard.
     (sec "yaml" '((rat run-pdf-compiles ("data.yaml"))
+      (r run-marker-check "yaml hot kernels x86-64 -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/yaml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "data.yaml/fast-shape-map,data.yaml/fast-shape-seq,data.yaml/seq-cache-hit,data.yaml/cache-seq-item,data.yaml/fast-flow-val,data.yaml/fast-block-seq-loop,data.yaml_lex/validate-clean-lf-swar,data.yaml_scalar/yblk-hash16,data.yaml_scalar/scan-fast-quoted-nl")
+        nil nil)
+      (r run-marker-check "yaml hot kernels aarch64 -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/yaml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "data.yaml/fast-shape-map,data.yaml/fast-shape-seq,data.yaml/seq-cache-hit,data.yaml/cache-seq-item,data.yaml/fast-flow-val,data.yaml/fast-block-seq-loop,data.yaml_lex/validate-clean-lf-swar,data.yaml_scalar/yblk-hash16,data.yaml_scalar/scan-fast-quoted-nl")
+        nil nil)
       (ra run-modes "yaml --strict-types --caps none" "tests/stdlib/formats/yaml_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "yaml" "tests/stdlib/formats/yaml_test.aln")
       (ra run-modes-call "yaml 64 MiB parse/emit ceilings" "tests/stdlib/formats/yaml_test.aln" strict "main-caps" nil "YAML_CAPS_OK" (o2))
