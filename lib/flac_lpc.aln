@@ -14,7 +14,7 @@
 
 (module flac_lpc
   (export f64-cos f64-sin f64-log2 f64-log10 f64-floor-int f64-round-int tukey LpcSet lpcset-coefs lpcset-errors lpcset-order
-          analyze analyze-q15 window-into solve-windowed window-q15 best-order expected-bits quantize)
+          analyze analyze-q15 window-into window-into-pcm solve-windowed window-q15 best-order expected-bits quantize)
 
   ;; ---------------------------------------------------------------------------
   ;; Math kernel
@@ -141,27 +141,24 @@
           (tukey-fill (ones (f64-vec-make n 0.0) 0 n) 0 np n)
           (ones (f64-vec-make n 0.0) 0 n)))))
 
-  ;; Windowed samples x[i] * w[i] into out[0 .. n) (4x unrolled for independent cvtsi2sd+mulsd throughput + tail).
-  (def- windowed0-tail ((x &i64-vec) (w f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+  ;; Windowed samples x[i] * w[i] into out[0 .. n) with out at param #0 (zero PWF checks, exact for all fixnums).
+  (def- windowed0 ((out !f64-vec) (x &i64-vec) (w f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (windowed0-tail x w (f64-vec-set out i (f64* (f64 (i64-vec-ref x i)) (f64-vec-ref w i))) (fx+ i 1) n)))
+      (windowed0 (f64-vec-set out i (f64* (f64 (i64-vec-ref x i)) (f64-vec-ref w i))) x w (fx+ i 1) n)))
 
-  ;; 4x-unrolled windowed conversion x[0 .. n) * w[0 .. n) -> out[0 .. n).
-  (def- windowed0 ((x &i64-vec) (w f64-vec) (out !f64-vec) (i i64) (n4 i64) (n i64)) -> !f64-vec
-    (if (fx> i n4)
-      (windowed0-tail x w out i n)
-      (let* (((o0 !f64-vec) (f64-vec-set out i (f64* (f64 (i64-vec-ref x i)) (f64-vec-ref w i))))
-             ((o1 !f64-vec) (f64-vec-set o0 (fx+ i 1) (f64* (f64 (i64-vec-ref x (fx+ i 1))) (f64-vec-ref w (fx+ i 1)))))
-             ((o2 !f64-vec) (f64-vec-set o1 (fx+ i 2) (f64* (f64 (i64-vec-ref x (fx+ i 2))) (f64-vec-ref w (fx+ i 2))))))
-        (windowed0 x w (f64-vec-set o2 (fx+ i 3) (f64* (f64 (i64-vec-ref x (fx+ i 3))) (f64-vec-ref w (fx+ i 3))))
-                   (fx+ i 4) n4 n))))
+  ;; Branch-free 0-ULP exact IEEE-754 integer-to-f64 windowing for validated PCM samples |x[i]| < 2^51 (zero fixnum
+  ;; boxing/imul/jo, out at param #0 for zero PWF checks, single-exit for #505 BCE).
+  (def- windowed-pcm! ((out !f64-vec) (x &i64-vec) (w f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((v (f64- (bits->f64 (u64+ (u64 (i64-vec-ref x i)) 4843621399236968448)) 6755399441055744.0)))
+        (windowed-pcm! (f64-vec-set out i (f64* v (f64-vec-ref w i))) x w (fx+ i 1) n))))
 
-  ;; Windowed samples x[off + i] * w[i] into out[0 .. n) (6 args, zero TLS spills).
-  (def- windowed ((x &i64-vec) (off i64) (w f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+  ;; Windowed samples x[off + i] * w[i] into out[0 .. n) (6 args, zero TLS spills, out at param #0).
+  (def- windowed ((out !f64-vec) (x &i64-vec) (off i64) (w f64-vec) (i i64) (n i64)) -> !f64-vec
     (cond
-      ((fx= off 0) (windowed0 x w out i (fx- n 4) n))
+      ((fx= off 0) (windowed0 out x w i n))
       ((fx>= i n) out)
-      (t (windowed x off w (f64-vec-set out i (f64* (f64 (i64-vec-ref x (fx+ off i))) (f64-vec-ref w i))) (fx+ i 1) n))))
+      (t (windowed (f64-vec-set out i (f64* (f64 (i64-vec-ref x (fx+ off i))) (f64-vec-ref w i))) x off w (fx+ i 1) n))))
 
   ;; Single-backedge 8-accumulator same-lag autocorrelation loop (step-w == 8 -> lowered to 2x-unrolled 8-wide 512-bit
   ;; AVX-512 %zmm SIMD = 16 f64 MACs/iter by xa-air-opt-lv-try-f64-red-wide, with zero shift-copy or extra buffer).
@@ -224,7 +221,13 @@
   (def window-into ((x &i64-vec) (w f64-vec) (y !f64-vec) (n i64)) -> !f64-vec
     (if (or (fx<= n 0) (fx> n (len x)) (fx> n (len w)) (fx> n (len y)))
       y
-      (windowed0 x w y 0 (fx- n 4) n)))
+      (windowed0 y x w 0 n)))
+
+  ;; Windows validated PCM samples x[0 .. n) (|x[i]| < 2^51) into y[0 .. n) using exact IEEE-754 bit-cast conversion.
+  (def window-into-pcm ((x &i64-vec) (w f64-vec) (y !f64-vec) (n i64)) -> !f64-vec
+    (if (or (fx<= n 0) (fx> n (len x)) (fx> n (len w)) (fx> n (len y)))
+      y
+      (windowed-pcm! y x w 0 n)))
 
   ;; Copies the first ord entries of es into dst[0 .. ord) when Levinson-Durbin exits before max order.
   (def- f64-prefix ((es &f64-vec) (i i64) (ord i64) (dst !f64-vec)) -> f64-vec
@@ -236,14 +239,14 @@
       (lev-dot a r i (fx+ j 1) (f64+ acc (f64* (f64-vec-ref a (fx- j 1)) (f64-vec-ref r (fx- i j)))))))
 
   ;; Fills next coefficient vector dst[0..i-1]: dst[j] = a[j] - k * a[i-2-j] for j < i - 1, dst[i-1] = k (zero list alloc).
-  (def- lev-next-vec ((a f64-vec) (k f64) (i i64) (j i64) (dst !f64-vec)) -> f64-vec
+  (def- lev-next-vec ((dst !f64-vec) (a f64-vec) (k f64) (i i64) (j i64)) -> f64-vec
     (if (fx= j (fx- i 1))
       (f64-vec-set dst j k)
-      (lev-next-vec a k i (fx+ j 1)
-                    (f64-vec-set dst j (f64- (f64-vec-ref a j) (f64* k (f64-vec-ref a (fx- (fx- i 2) j))))))))
+      (lev-next-vec (f64-vec-set dst j (f64- (f64-vec-ref a j) (f64* k (f64-vec-ref a (fx- (fx- i 2) j)))))
+                    a k i (fx+ j 1))))
 
-  ;; Levinson-Durbin recursion from order i to max on autocorrelation r with error err.
-  (def- levinson ((r f64-vec) (a f64-vec) (err f64) (i i64) (max i64) (cs (list f64-vec)) (es !f64-vec)) -> LpcSet
+  ;; Levinson-Durbin recursion from order i to max on autocorrelation r with error err (es at param #0, written before call).
+  (def- levinson ((es !f64-vec) (r f64-vec) (a f64-vec) (err f64) (i i64) (max i64) (cs (list f64-vec))) -> LpcSet
     (let ((ord (fx- i 1)))
       (if (or (fx> i max) (not (f64> err 0.0)) (not (f64= (f64- err err) 0.0)))
         (let ((ev (if (fx= ord max) es (f64-prefix es 0 ord (f64-vec-make ord 0.0)))))
@@ -252,9 +255,10 @@
           (if (not (f64= (f64- k k) 0.0))
             (let ((ev (if (fx= ord max) es (f64-prefix es 0 ord (f64-vec-make ord 0.0)))))
               (make-lpcset (apply vec (reverse cs)) ev ord))
-            (let ((a2 (lev-next-vec a k i 0 (f64-vec-make i 0.0)))
-                  (e2 (f64* err (f64- 1.0 (f64* k k)))))
-              (levinson r a2 e2 (fx+ i 1) max (cons a2 cs) (f64-vec-set es ord e2))))))))
+            (let* ((e2 (f64* err (f64- 1.0 (f64* k k))))
+                   ((es1 !f64-vec) (f64-vec-set es ord e2))
+                   (a2 (lev-next-vec (f64-vec-make i 0.0) a k i 0)))
+              (levinson es1 r a2 e2 (fx+ i 1) max (cons a2 cs))))))))
 
   ;; Solves orders 1..min(mo, n-1) from already-windowed borrowed y[0 .. n) using non-FMA AVX-512/AVX2 lag-dot-w8.
   (def solve-windowed ((y &f64-vec) (n i64) (mo i64)) -> LpcSet
@@ -265,14 +269,14 @@
                (r0 (f64-vec-ref r 0)))
           (if (or (not (f64> r0 0.0)) (not (f64= (f64- r0 r0) 0.0)))
             (make-lpcset (vec) (f64-vec-from-list nil) 0)
-            (levinson r (f64-vec-from-list nil) r0 1 mo1 nil (f64-vec-make mo1 0.0)))))))
+            (levinson (f64-vec-make mo1 0.0) r (f64-vec-from-list nil) r0 1 mo1 nil))))))
 
   ;; Windows x[off .. off+n), computes its autocorrelation via non-FMA AVX-512/AVX2 lag-dot-w8, and solves orders 1..maxorder.
   (def analyze ((x i64-vec) (off i64) (n i64) (w f64-vec) (maxorder i64)) -> LpcSet
     (let ((mo (if (fx< maxorder (fx- n 1)) maxorder (fx- n 1))))
       (if (or (fx< off 0) (fx<= n 1) (fx<= mo 0) (fx> off (len x)) (fx> n (fx- (len x) off)) (fx< (len w) n))
         (make-lpcset (vec) (f64-vec-from-list nil) 0)
-        (let (((y !f64-vec) (windowed x off w (f64-vec-make n 0.0) 0 n)))
+        (let (((y !f64-vec) (windowed (f64-vec-make n 0.0) x off w 0 n)))
           (solve-windowed y n mo)))))
 
   ;; analyze with a precomputed Q15 window parameter kept for API compatibility (delegates to SIMD analyze).
