@@ -1807,19 +1807,6 @@
          (sz-w (or (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact") (xa-air-v-has-attr-p at "tgt-wasm"))))
     (or (has called nm) has-lp (if sz-w (pairp (vec-ref r 5)) (xa-air-ptw-calls-cand-p (vec-ref r 5) cands)))))
 
-;; Exclude heavy looping functions (`>= 250` insts with a loop) from transitive `ro-fns` during PTW twin cloning
-;; (`xa-air-ptw-mod-pass` only): an outer loop calling a heavy inner-loop read-only helper already gets zero-clone
-;; in-function PWF (`xa-air-pwf-fn`, which keeps full `ro-fns`) without doubling compile time and code size via a twin.
-(def xa-air-ptw-filter-nonloop-ro (fns ro)
-  (if (or (null fns) (fx= (map-len ro) 0)) ro
-    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)))
-      (if (and (has ro nm)
-               (let ((blks (xa-air-fn-blocks fn)))
-                 (and (vecp blks) (xa-air-ptw-has-loop-p blks 0 (vec-len blks))
-                      (fx>= (xa-air-opt-h-inline-count-insts-blks blks 0 (vec-len blks) 0) 250))))
-        (xa-air-ptw-filter-nonloop-ro (cdr fns) (del ro nm))
-        (xa-air-ptw-filter-nonloop-ro (cdr fns) ro)))))
-
 ;; True when instruction vector `iv[i..n)` contains scalar `l.f16.widen` or `l.f16.narrow`.
 (def- xa-air-ptw-iv-has-f16-p ((iv vec) (i i64) (n i64)) -> bool
   (cond

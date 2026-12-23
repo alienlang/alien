@@ -2254,3 +2254,634 @@
                  (sub (xa-air-rt61-walk rpo blocks (nth 2 g) (xa-air-opt-idom-s-run rpo (nth 1 g) nil) valtbl cm (map) (map) (map))))
             (if (fx= (map-len sub) 0) fn
               (xa-air-rt61-dce fn (xa-air-opt-apply-subst-blks blocks 0 nb sub nil) blkidx rpo))))))))
+
+;;; ============================================================================
+;;; PTW Read-Only Call-Safety Witnesses & Alias-Tagging
+;;; ============================================================================
+
+;; Collect map keys in arbitrary order via `map-fold` in strictly `O(|m|)` time (zero `map-keys` sort).
+(def xa-air-ptw-map-keys-unsorted (m)
+  (map-fold (lambda (acc k _v) (cons k acc)) nil m))
+
+;; Strictly read-only TC/header probe runtime routines allowed in PTW pure leaves (never allocate or mutate).
+(def xa-air-ptw-ro-probe-rt-p (rtn) -> bool
+  (or (equal rtn "rt_w1d_hash_seed") (equal rtn "rt_w1d_vec_writable") (equal rtn "rt_w1d_in_nursery")))
+
+;; Read-only runtime helpers that can extract and return an arbitrary `val` (potentially aliasing a mutable container).
+(def- xa-air-ptw-ro-alias-rt-p (rtn) -> bool
+  (or (not (stringp rtn))
+      (xa-set-has rtn " rt_b_car rt_b_cdr rt_b_caar rt_b_cadr rt_b_cdar rt_b_cddr rt_b_nth rt_b_member rt_b_assoc rt_b_map_get rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_map_get_str_range ")))
+
+;; True when any `(var v)` argument in `args` is in `st` or shares a may-alias bit in `mal` with `stm`.
+(def- xa-air-ptw-ro-args-hit-loop (args st mal (stm i64)) -> bool
+  (cond
+    ((null args) nil)
+    ((let ((v (xa-air-pwf-var (car args))))
+       (and (not (null v))
+            (or (has st v)
+                (and (not (fx= stm 0))
+                     (let ((vm (get mal v))) (and (numberp vm) (not (fx= (fxand vm stm) 0))))))))
+     t)
+    (t (xa-air-ptw-ro-args-hit-loop (cdr args) st mal stm))))
+
+;; Check direct call `(cn args...)` against `ro-fns`, `st`, `mal`, and incremental `ms`, returning `(cons safe-p ms1)` in `O(|args|)`.
+(def xa-air-ptw-ro-call-safe-ms (ro-fns cn args st mal ms)
+  (let ((rv (get ro-fns cn)))
+    (cond
+      ((null rv) (cons nil ms))
+      ((not (eq rv 'al)) (cons t ms))
+      ((or (null args) (fx= (map-len st) 0)) (cons t ms))
+      (t
+       (let ((ms1 (if (eq ms 'uninit) (xa-air-ptw-mal-ms-from-st st mal) ms)))
+         (cons (not (xa-air-ptw-ro-args-hit-loop args st mal (if (null ms1) 0 (vec-ref ms1 8)))) ms1))))))
+
+;; Check instruction `ins` against `st`, `ro-fns`, `mal`, and incremental `ms`, returning `(cons safe-p ms1)` in `O(1)`.
+(def xa-air-pwf-safe-inst-ro-ms (ins st ro-fns mal ms)
+  (let ((op (xa-air-pwf-op ins)))
+    (cond
+      ((and (or (equal op "call") (equal op "call.u")) (not (null ro-fns)))
+       (let ((args (xa-air-inst-args ins)))
+         (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+           (xa-air-ptw-ro-call-safe-ms ro-fns (str (xa-air-v-op-arg1 (car args))) (cdr args) st mal ms)
+           (cons nil ms))))
+      (t (cons (xa-air-pwf-safe-inst-p ins) ms)))))
+
+;; Classify function return types: `'bad` if any `"ptr"` return, `'val` if any `"val"` return, else `'scalar`.
+(def- xa-air-ptw-ro-rets-cls (rs (has-val bool))
+  (if (null rs) (if has-val 'val 'scalar)
+    (let ((t0 (str (car rs))))
+      (cond ((equal t0 "ptr") 'bad) ((equal t0 "val") (xa-air-ptw-ro-rets-cls (cdr rs) t))
+            (t (xa-air-ptw-ro-rets-cls (cdr rs) has-val))))))
+
+;; True when operand tag `atg` is an immutable literal or `.rodata` constant (never a mutable parameter alias).
+(def- xa-air-ptw-ro-imm-safe-p (atg) -> bool
+  (or (eq atg 'imm-nil) (eq atg 'imm-t) (eq atg 'imm-i) (eq atg 'imm-f)
+      (eq atg 'imm-sym) (eq atg 'imm-str) (eq atg 'imm-data)))
+
+;; True when `ins` proves its `"val"` destination is a tag-0 fixnum via `(facts fix)` or `(h.refine x (fact fix))`.
+(def- xa-air-ptw-ro-inst-fix-p (ins op args) -> bool
+  (or (xa-air-v-has-fact-p (xa-air-inst-facts ins) "fix")
+      (and (equal op "h.refine") (pairp args) (pairp (cdr args))
+           (eq (xa-air-v-op-tag (nth 1 args)) 'imm-fact)
+           (xa-air-v-has-fact-p (list (xa-air-v-op-arg1 (nth 1 args))) "fix"))))
+
+;; Add directed edge `src -> dst` in `dep` (deduplicating repeated head in `O(1)`).
+(def- xa-air-ptw-ro-add-dep (src dst dep)
+  (if (equal src dst) dep
+    (let ((prev (get dep src)))
+      (if (and (pairp prev) (equal (car prev) dst)) dep (put dep src (cons dst prev))))))
+
+;; Record alias dependency or taint on `dn` from operand `a`.
+(def- xa-air-ptw-ro-dep-op (a dn bad wl dep)
+  (let ((atg (xa-air-v-op-tag a)))
+    (cond
+      ((xa-air-ptw-ro-imm-safe-p atg) (list bad wl dep))
+      ((eq atg 'var) (list bad wl (xa-air-ptw-ro-add-dep (xa-air-v-op-arg1 a) dn dep)))
+      ((has bad dn) (list bad wl dep))
+      (t (list (put bad dn t) (cons dn wl) dep)))))
+
+;; Push unvisited nodes in `ds` onto `(cons bad wl)`.
+(def- xa-air-ptw-ro-taint-push (ds bad wl)
+  (if (null ds) (cons bad wl)
+    (let ((d (car ds)))
+      (if (has bad d)
+        (xa-air-ptw-ro-taint-push (cdr ds) bad wl)
+        (xa-air-ptw-ro-taint-push (cdr ds) (put bad d t) (cons d wl))))))
+
+;; Linear `O(V + E)` BFS over adjacency map `dep`, returning visited map `bad`.
+(def- xa-air-ptw-ro-taint-bfs (wl dep bad)
+  (if (null wl) bad
+    (let ((ds (get dep (car wl))))
+      (if (null ds) (xa-air-ptw-ro-taint-bfs (cdr wl) dep bad)
+        (let ((pr (xa-air-ptw-ro-taint-push ds bad (cdr wl))))
+          (xa-air-ptw-ro-taint-bfs (cdr pr) dep (car pr)))))))
+
+;; True when block `bi` terminates directly in a noreturn `"trap"` or `"unreachable"`.
+(def- xa-air-ptw-ro-trap-blk-p ((blks vec) bi) -> bool
+  (and (numberp bi)
+       (let* ((tm (xa-air-blk-term (vec-ref blks bi)))
+              (top (if (null tm) "" (let ((o (xa-air-term-op tm))) (if (stringp o) o (str o))))))
+         (or (equal top "trap") (equal top "unreachable")))))
+
+;; Scan one entry-spine block `iv[i..n)` tracking `bits`/`mask7`/`eq0`/`ne0` maps for `((l.val.bits p) & 7) ==/!= 0`.
+(def- xa-air-ptw-ro-efix-iv (insts (i i64) (n i64) b0ps bits m7 eq0 ne0)
+  (if (fx>= i n) (list bits m7 eq0 ne0)
+    (let* ((ins (xa-air-v-inst-at insts i)) (ds (xa-air-inst-dsts ins))
+           (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins)))
+      (if (not (and (pairp ds) (null (cdr ds)) (pairp args)))
+        (xa-air-ptw-ro-efix-iv insts (fx+ i 1) n b0ps bits m7 eq0 ne0)
+        (let ((dn (xa-air-v-dst-name (car ds))) (a0 (car args)))
+          (cond
+            ((and (equal op "l.val.bits") (eq (xa-air-v-op-tag a0) 'var) (has b0ps (xa-air-v-op-arg1 a0)))
+             (xa-air-ptw-ro-efix-iv insts (fx+ i 1) n b0ps (put bits dn (xa-air-v-op-arg1 a0)) m7 eq0 ne0))
+            ((and (equal op "l.and") (fx= (xa-list-len args) 2))
+             (let* ((a1 (nth 1 args))
+                    (p (cond
+                         ((and (eq (xa-air-v-op-tag a0) 'var) (equal a1 '(imm-i 7))) (get bits (xa-air-v-op-arg1 a0)))
+                         ((and (eq (xa-air-v-op-tag a1) 'var) (equal a0 '(imm-i 7))) (get bits (xa-air-v-op-arg1 a1)))
+                         (t nil))))
+               (xa-air-ptw-ro-efix-iv insts (fx+ i 1) n b0ps bits (if (null p) m7 (put m7 dn p)) eq0 ne0)))
+            ((and (or (equal op "l.eq") (equal op "l.ne")) (fx= (xa-list-len args) 2))
+             (let* ((a1 (nth 1 args))
+                    (p (cond
+                         ((and (eq (xa-air-v-op-tag a0) 'var) (equal a1 '(imm-i 0))) (get m7 (xa-air-v-op-arg1 a0)))
+                         ((and (eq (xa-air-v-op-tag a1) 'var) (equal a0 '(imm-i 0))) (get m7 (xa-air-v-op-arg1 a1)))
+                         (t nil))))
+               (xa-air-ptw-ro-efix-iv insts (fx+ i 1) n b0ps bits m7
+                 (if (and (not (null p)) (equal op "l.eq")) (put eq0 dn p) eq0)
+                 (if (and (not (null p)) (equal op "l.ne")) (put ne0 dn p) ne0))))
+            (t (xa-air-ptw-ro-efix-iv insts (fx+ i 1) n b0ps bits m7 eq0 ne0))))))))
+
+;; Walk the unique dominating entry trap-guard spine starting at `b0`, collecting `b0` params proven `tag == 0` (`fix`).
+(def- xa-air-ptw-ro-efix-walk ((blks vec) (b i64) bidx b0ps seen bits m7 eq0 ne0 efix)
+  (if (or (has seen b) (fx< b 0) (fx>= b (vec-len blks))) efix
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
+           (st (xa-air-ptw-ro-efix-iv iv 0 (xa-air-v-ninsts iv) b0ps bits m7 eq0 ne0))
+           (tm (xa-air-blk-term blk))
+           (top (if (null tm) "" (let ((o (xa-air-term-op tm))) (if (stringp o) o (str o)))))
+           (tas (if (null tm) nil (xa-air-term-args tm))))
+      (cond
+        ((and (equal top "jump") (pairp tas) (null (cdr tas)) (eq (xa-air-v-op-tag (car tas)) 'blk-ref))
+         (let ((ni (get bidx (nth 1 (car tas)))))
+           (if (numberp ni) (xa-air-ptw-ro-efix-walk blks ni bidx b0ps (put seen b t) (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) efix) efix)))
+        ((and (equal top "br") (fx= (xa-list-len tas) 3) (eq (xa-air-v-op-tag (nth 0 tas)) 'var)
+              (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref))
+         (let ((cn (xa-air-v-op-arg1 (nth 0 tas))) (ti (get bidx (nth 1 (nth 1 tas)))) (fi (get bidx (nth 1 (nth 2 tas)))))
+           (cond
+             ((and (numberp ti) (xa-air-ptw-ro-trap-blk-p blks fi))
+              (let ((p (get (nth 2 st) cn)))
+                (xa-air-ptw-ro-efix-walk blks ti bidx b0ps (put seen b t) (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st)
+                  (if (null p) efix (put efix p t)))))
+             ((and (numberp fi) (xa-air-ptw-ro-trap-blk-p blks ti))
+              (let ((p (get (nth 3 st) cn)))
+                (xa-air-ptw-ro-efix-walk blks fi bidx b0ps (put seen b t) (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st)
+                  (if (null p) efix (put efix p t)))))
+             (t efix))))
+        (t efix)))))
+
+;; Collect `b0` `"val"` parameter names into a map for `xa-air-ptw-ro-efix-walk`.
+(def- xa-air-ptw-ro-b0-val-ps (ps acc)
+  (if (null ps) acc
+    (let ((p (car ps)))
+      (xa-air-ptw-ro-b0-val-ps (cdr ps)
+        (if (equal (str (xa-air-v-param-type p)) "val") (put acc (xa-air-v-param-name p) t) acc)))))
+
+;; Seed `b0` params into `(cons bad-v wl-v)`: `fix`/entry-guarded `val` params are clean.
+(def- xa-air-ptw-ro-seed-b0 (ps efix bv wv)
+  (if (null ps) (cons bv wv)
+    (let* ((p (car ps)) (pty (str (xa-air-v-param-type p))) (pn (xa-air-v-param-name p)))
+      (cond
+        ((and (equal pty "val") (or (has efix pn) (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix")))
+         (xa-air-ptw-ro-seed-b0 (cdr ps) efix bv wv))
+        ((or (equal pty "val") (equal pty "ptr"))
+         (xa-air-ptw-ro-seed-b0 (cdr ps) efix (put bv pn t) (cons pn wv)))
+        (t (xa-air-ptw-ro-seed-b0 (cdr ps) efix bv wv))))))
+
+;; Precompute per-param alias tracking specs for `ps`: param name string for `ptr` or non-`fix` `val`, else nil.
+;; Cached ONCE per function so multi-predecessor fan-in edges never rescan target parameter fact lists (`O(E + F)`).
+(def- xa-air-ptw-ro-param-specs (ps acc)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (pty (str (xa-air-v-param-type p)))
+           (trk (or (equal pty "ptr")
+                    (and (equal pty "val") (not (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix"))))))
+      (xa-air-ptw-ro-param-specs (cdr ps) (cons (if trk (xa-air-v-param-name p) nil) acc)))))
+
+;; Build `(cons blkidx pmap)` across `blks[b..nb)` in one `O(B + sum |facts|)` pass.
+(def- xa-air-ptw-ro-bidx-pmap ((blks vec) (b i64) (nb i64) bidx pmap)
+  (if (fx>= b nb) (cons bidx pmap)
+    (let* ((blk (vec-ref blks b)) (ps (xa-air-blk-params blk)))
+      (xa-air-ptw-ro-bidx-pmap blks (fx+ b 1) nb
+        (put bidx (xa-air-blk-name blk) b)
+        (if (null ps) pmap (put pmap b (xa-air-ptw-ro-param-specs ps nil)))))))
+
+;; Bind edge args `eas` onto precomputed parameter specs `specs` in `O(|specs|)` (zero fact rescans).
+(def- xa-air-ptw-ro-bind-edge (specs eas bad wl dep)
+  (cond
+    ((and (null specs) (null eas)) (list bad wl dep))
+    ((or (null specs) (null eas)) 'fail)
+    ((null (car specs)) (xa-air-ptw-ro-bind-edge (cdr specs) (cdr eas) bad wl dep))
+    (t
+     (let ((st (xa-air-ptw-ro-dep-op (car eas) (car specs) bad wl dep)))
+       (xa-air-ptw-ro-bind-edge (cdr specs) (cdr eas) (nth 0 st) (nth 1 st) (nth 2 st))))))
+
+;; Walk terminator operands (`blk-ref` and `sw-arm`) recording parameter taint edges via cached `pmap`.
+(def- xa-air-ptw-ro-edge-ops (ops blkidx pmap bad wl dep)
+  (if (null ops) (list bad wl dep)
+    (let* ((o (car ops)) (tg (if (pairp o) (car o) nil)))
+      (cond
+        ((eq tg 'blk-ref)
+         (let ((bi (get blkidx (nth 1 o))))
+           (if (not (numberp bi)) 'fail
+             (let ((st (xa-air-ptw-ro-bind-edge (get pmap bi) (nth 2 o) bad wl dep)))
+               (if (eq st 'fail) 'fail
+                 (xa-air-ptw-ro-edge-ops (cdr ops) blkidx pmap (nth 0 st) (nth 1 st) (nth 2 st)))))))
+        ((eq tg 'sw-arm) (xa-air-ptw-ro-edge-ops (cons (nth 2 o) (cdr ops)) blkidx pmap bad wl dep))
+        (t (xa-air-ptw-ro-edge-ops (cdr ops) blkidx pmap bad wl dep))))))
+
+;; Taint every `"val"`/`"ptr"` destination in `ds` in `(cons bv wv)`.
+(def- xa-air-ptw-ro-taint-val-dsts (ds bv wv)
+  (if (null ds) (cons bv wv)
+    (let* ((d (car ds)) (dt (str (xa-air-v-param-type d))) (dn (xa-air-v-dst-name d)))
+      (if (and (or (equal dt "val") (equal dt "ptr")) (not (has bv dn)))
+        (xa-air-ptw-ro-taint-val-dsts (cdr ds) (put bv dn t) (cons dn wv))
+        (xa-air-ptw-ro-taint-val-dsts (cdr ds) bv wv)))))
+
+;; Record `(dst . cn)` callee deps per `"val"` lane of a single- or multi-value `call`/`call.u`, tainting `"ptr"` lanes.
+(def- xa-air-ptw-ro-call-dsts (ds cn bv wv cdeps)
+  (if (null ds) (list bv wv cdeps)
+    (let* ((d (car ds)) (dt (str (xa-air-v-param-type d))) (dn (xa-air-v-dst-name d)))
+      (cond
+        ((equal dt "val") (xa-air-ptw-ro-call-dsts (cdr ds) cn bv wv (cons (cons dn cn) cdeps)))
+        ((and (equal dt "ptr") (not (has bv dn)))
+         (xa-air-ptw-ro-call-dsts (cdr ds) cn (put bv dn t) (cons dn wv) cdeps))
+        (t (xa-air-ptw-ro-call-dsts (cdr ds) cn bv wv cdeps))))))
+
+;; Record mutable-alias taint seeds, edges, and `call`/`call.u` per-`"val"`-lane deps `cdeps` for `insts[i..n)`.
+;; `l.fix.word` is unconditionally clean (all backends emit `x & -8` unless tag 0 is already proven).
+(def- xa-air-ptw-ro-al-iv (insts (i i64) (n i64) bv wv dv cdeps)
+  (if (fx>= i n) (list bv wv dv cdeps)
+    (let* ((ins (xa-air-v-inst-at insts i)) (ds (xa-air-inst-dsts ins))
+           (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins)))
+      (cond
+        ((null ds) (xa-air-ptw-ro-al-iv insts (fx+ i 1) n bv wv dv cdeps))
+        ((and (or (equal op "call") (equal op "call.u")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+         (if (and (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "val")
+                  (xa-air-ptw-ro-inst-fix-p ins op args))
+           (xa-air-ptw-ro-al-iv insts (fx+ i 1) n bv wv dv cdeps)
+           (let ((s (xa-air-ptw-ro-call-dsts ds (str (xa-air-v-op-arg1 (car args))) bv wv cdeps)))
+             (xa-air-ptw-ro-al-iv insts (fx+ i 1) n (nth 0 s) (nth 1 s) dv (nth 2 s)))))
+        ((and (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "val"))
+         (let ((dn (xa-air-v-dst-name (car ds))))
+           (cond
+             ((or (xa-air-ptw-ro-inst-fix-p ins op args) (equal op "h.const") (equal op "l.fix.word"))
+              (xa-air-ptw-ro-al-iv insts (fx+ i 1) n bv wv dv cdeps))
+             ((and (or (equal op "l.copy") (equal op "h.refine")) (pairp args))
+              (let ((s (xa-air-ptw-ro-dep-op (car args) dn bv wv dv)))
+                (xa-air-ptw-ro-al-iv insts (fx+ i 1) n (nth 0 s) (nth 1 s) (nth 2 s) cdeps)))
+             ((and (equal op "l.select") (fx= (xa-list-len args) 3))
+              (let* ((s1 (xa-air-ptw-ro-dep-op (nth 1 args) dn bv wv dv))
+                     (s2 (xa-air-ptw-ro-dep-op (nth 2 args) dn (nth 0 s1) (nth 1 s1) (nth 2 s1))))
+                (xa-air-ptw-ro-al-iv insts (fx+ i 1) n (nth 0 s2) (nth 1 s2) (nth 2 s2) cdeps)))
+             ((and (equal op "call.rt") (pairp args) (not (xa-air-ptw-ro-alias-rt-p (xa-air-v-callee-name args))))
+              (xa-air-ptw-ro-al-iv insts (fx+ i 1) n bv wv dv cdeps))
+             (t (xa-air-ptw-ro-al-iv insts (fx+ i 1) n (put bv dn t) (cons dn wv) dv cdeps)))))
+        (t
+         (let ((pr (xa-air-ptw-ro-taint-val-dsts ds bv wv)))
+           (xa-air-ptw-ro-al-iv insts (fx+ i 1) n (car pr) (cdr pr) dv cdeps)))))))
+
+;; Scan `blks[b..nb)` building mutable-alias taint seeds, edges, `cdeps`, and `tdeps` in `O(B + I + E)`.
+(def- xa-air-ptw-ro-al-blks ((blks vec) (b i64) (nb i64) blkidx pmap bv wv dv cdeps tdeps)
+  (if (fx>= b nb) (list bv wv dv cdeps tdeps)
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
+           (s1 (xa-air-ptw-ro-al-iv iv 0 (xa-air-v-ninsts iv) bv wv dv cdeps))
+           (tm (xa-air-blk-term blk)))
+      (if (null tm) 'fail
+        (let* ((top (let ((o (xa-air-term-op tm))) (if (stringp o) o (str o))))
+               (tas (xa-air-term-args tm))
+               (s2 (xa-air-ptw-ro-edge-ops tas blkidx pmap (nth 0 s1) (nth 1 s1) (nth 2 s1)))
+               (td1 (if (and (or (equal top "tailcall") (equal top "tailcall.u"))
+                             (pairp tas) (eq (xa-air-v-op-tag (car tas)) 'imm-sym))
+                      (cons (str (xa-air-v-op-arg1 (car tas))) tdeps) tdeps)))
+          (if (eq s2 'fail) 'fail
+            (xa-air-ptw-ro-al-blks blks (fx+ b 1) nb blkidx pmap
+              (nth 0 s2) (nth 1 s2) (nth 2 s2) (nth 3 s1) td1)))))))
+
+;; True when every `"val"` slot of one `ret` terminator is a safe literal or untainted SSA var.
+(def- xa-air-ptw-ro-rets-ok-p (rets targs bad) -> bool
+  (cond
+    ((and (null rets) (null targs)) t)
+    ((or (null rets) (null targs)) nil)
+    ((equal (str (car rets)) "val")
+     (let* ((a (car targs)) (atg (xa-air-v-op-tag a)))
+       (and (or (xa-air-ptw-ro-imm-safe-p atg) (and (eq atg 'var) (not (has bad (xa-air-v-op-arg1 a)))))
+            (xa-air-ptw-ro-rets-ok-p (cdr rets) (cdr targs) bad))))
+    (t (xa-air-ptw-ro-rets-ok-p (cdr rets) (cdr targs) bad))))
+
+;; Verify every `ret` terminator across `blks[b..nb)` returns no potentially aliasing `val`.
+(def- xa-air-ptw-ro-check-rets ((blks vec) (b i64) (nb i64) rets bad) -> bool
+  (if (fx>= b nb) t
+    (let* ((tm (xa-air-blk-term (vec-ref blks b)))
+           (top (if (null tm) "" (let ((o (xa-air-term-op tm))) (if (stringp o) o (str o))))))
+      (if (and (equal top "ret") (not (xa-air-ptw-ro-rets-ok-p rets (xa-air-term-args tm) bad)))
+        nil
+        (xa-air-ptw-ro-check-rets blks (fx+ b 1) nb rets bad)))))
+
+;; Add reverse edges `dst -> src` for every `dst` in `ds` into `rdv`.
+(def- xa-air-ptw-ro-rev-add (src ds rdv)
+  (if (null ds) rdv
+    (xa-air-ptw-ro-rev-add src (cdr ds) (xa-air-ptw-ro-add-dep (car ds) src rdv))))
+
+;; Invert dependency map `dv` (`src -> dsts`) into `rdv` (`dst -> srcs`) in `O(V + E)`.
+(def- xa-air-ptw-ro-rev-dep (dv)
+  (map-fold (lambda (acc src ds) (xa-air-ptw-ro-rev-add src ds acc)) (map) dv))
+
+;; Seed `"val"` `(var v)` operands of one `ret` terminator into `(cons vis wl)`.
+(def- xa-air-ptw-ro-seed-ret-ops (rets targs vis wl)
+  (if (or (null rets) (null targs)) (cons vis wl)
+    (let* ((a (car targs)) (v (if (equal (str (car rets)) "val") (xa-air-pwf-var a) nil)))
+      (if (and (not (null v)) (not (has vis v)))
+        (xa-air-ptw-ro-seed-ret-ops (cdr rets) (cdr targs) (put vis v t) (cons v wl))
+        (xa-air-ptw-ro-seed-ret-ops (cdr rets) (cdr targs) vis wl)))))
+
+;; Seed all `"val"` `(var v)` operands across every `ret` terminator in `blks[b..nb)` into `(cons vis wl)`.
+(def- xa-air-ptw-ro-seed-rets ((blks vec) (b i64) (nb i64) rets vis wl)
+  (if (fx>= b nb) (cons vis wl)
+    (let* ((tm (xa-air-blk-term (vec-ref blks b)))
+           (top (if (null tm) "" (let ((o (xa-air-term-op tm))) (if (stringp o) o (str o))))))
+      (if (equal top "ret")
+        (let ((pr (xa-air-ptw-ro-seed-ret-ops rets (xa-air-term-args tm) vis wl)))
+          (xa-air-ptw-ro-seed-rets blks (fx+ b 1) nb rets (car pr) (cdr pr)))
+        (xa-air-ptw-ro-seed-rets blks (fx+ b 1) nb rets vis wl)))))
+
+;; Keep only callees in `cdeps` whose SSA destination actually reaches a `"val"` `ret` operand (`reach`).
+(def- xa-air-ptw-ro-filter-cdeps (cdeps reach acc)
+  (if (null cdeps) acc
+    (let ((e (car cdeps)))
+      (xa-air-ptw-ro-filter-cdeps (cdr cdeps) reach (if (has reach (car e)) (cons (cdr e) acc) acc)))))
+
+;; Classify read-only function `fn` return safety: `'ok` (provably clean regardless of callees), `'al` (may locally
+;; return a `"ptr"` or aliasing `"val"`), or `('dep . callees)` (clean unless a ret-reaching callee is `'al`).
+;; `O(1)` for scalar/void/`ptr` returns; strictly `O(B + I + E + F)` single-pass alias BFS with cached param fixedness.
+(def xa-air-ptw-ro-ret-info (fn)
+  (let* ((rets (xa-air-fn-rets fn)) (cls (xa-air-ptw-ro-rets-cls rets nil)))
+    (cond
+      ((eq cls 'scalar) 'ok)
+      ((eq cls 'bad) 'al)
+      (t
+       (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
+         (if (fx<= nb 0) 'al
+           (let* ((bp (xa-air-ptw-ro-bidx-pmap blks 0 nb (map) (map)))
+                  (bidx (car bp)) (pmap (cdr bp))
+                  (b0ps (xa-air-blk-params (vec-ref blks 0)))
+                  (efix (xa-air-ptw-ro-efix-walk blks 0 bidx (xa-air-ptw-ro-b0-val-ps b0ps (map)) (map) (map) (map) (map) (map) (map)))
+                  (s0 (xa-air-ptw-ro-seed-b0 b0ps efix (map) nil))
+                  (sal (xa-air-ptw-ro-al-blks blks 0 nb bidx pmap (car s0) (cdr s0) (map) nil nil)))
+             (if (eq sal 'fail) 'al
+               (let* ((dv (nth 2 sal)) (cdeps (nth 3 sal)) (tdeps (nth 4 sal))
+                      (bad-v (xa-air-ptw-ro-taint-bfs (nth 1 sal) dv (nth 0 sal))))
+                 (if (not (xa-air-ptw-ro-check-rets blks 0 nb rets bad-v))
+                   'al
+                   (let ((deps (if (null cdeps) tdeps
+                                 (let* ((rs (xa-air-ptw-ro-seed-rets blks 0 nb rets (map) nil))
+                                        (reach (if (null (cdr rs)) (car rs)
+                                                 (xa-air-ptw-ro-taint-bfs (cdr rs) (xa-air-ptw-ro-rev-dep dv) (car rs)))))
+                                   (xa-air-ptw-ro-filter-cdeps cdeps reach tdeps)))))
+                     (if (null deps) 'ok (cons 'dep deps)))))))))))))
+
+;; Add directed SSA alias edge `src -> dst` into `(cons fwd rev)` when `src` is a non-self SSA name.
+(def- xa-air-ptw-mal-add-edge (src dst gr)
+  (if (or (null src) (equal src dst)) gr
+    (cons (xa-air-ptw-ro-add-dep src dst (car gr)) (xa-air-ptw-ro-add-dep dst src (cdr gr)))))
+
+;; Add edges from every writable param arg in `plist` of a twin call to destination `dst` into `gr`.
+(def- xa-air-ptw-mal-call-edges (plist cargs dst gr)
+  (if (null plist) gr
+    (let ((ca (nth (car (car plist)) cargs)))
+      (xa-air-ptw-mal-call-edges (cdr plist) cargs dst
+        (if (null ca) gr (xa-air-ptw-mal-add-edge (xa-air-pwf-var ca) dst gr))))))
+
+;; True when any instruction in `insts[i..n)` directly calls an `'al`-tagged function in `ro-fns`.
+(def- xa-air-ptw-insts-has-al-p (insts (i i64) (n i64) ro-fns) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins)))
+      (if (and (or (equal op "call") (equal op "call.u")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+               (eq (get ro-fns (str (xa-air-v-op-arg1 (car args)))) 'al))
+        t
+        (xa-air-ptw-insts-has-al-p insts (fx+ i 1) n ro-fns)))))
+
+;; True when any block in `blks[b..nb)` calls or tailcalls an `'al`-tagged function in `ro-fns`.
+(def- xa-air-ptw-blks-has-al-p ((blks vec) (b i64) (nb i64) ro-fns) -> bool
+  (if (fx>= b nb) nil
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (top (if (null tm) "" (let ((o (xa-air-term-op tm))) (if (stringp o) o (str o)))))
+           (tas (if (null tm) nil (xa-air-term-args tm)))
+           (tc-al (and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp tas)
+                       (eq (xa-air-v-op-tag (car tas)) 'imm-sym)
+                       (eq (get ro-fns (str (xa-air-v-op-arg1 (car tas)))) 'al))))
+      (if (or tc-al (xa-air-ptw-insts-has-al-p iv 0 (xa-air-v-ninsts iv) ro-fns))
+        t
+        (xa-air-ptw-blks-has-al-p blks (fx+ b 1) nb ro-fns)))))
+
+;; True when any entry `(tag cn ...)` in `callees` targets an `'al`-tagged function in `ro-fns`.
+(def- xa-air-ptw-callees-has-al-p (callees ro-fns) -> bool
+  (cond
+    ((null callees) nil)
+    ((eq (get ro-fns (car (cdr (car callees)))) 'al) t)
+    (t (xa-air-ptw-callees-has-al-p (cdr callees) ro-fns))))
+
+;; Add edges from every `"val"`/`"ptr"` `(var v)` argument in `cargs` to destination `dn` into `gr`.
+(def- xa-air-ptw-mal-al-args (cargs dn valtbl gr)
+  (if (null cargs) gr
+    (let* ((v (xa-air-pwf-var (car cargs)))
+           (ok (and (not (null v))
+                    (or (null valtbl)
+                        (let ((ty (xa-air-v-val-type v valtbl)))
+                          (or (xa-air-v-type-is-p ty "val") (xa-air-v-type-is-p ty "ptr")))))))
+      (xa-air-ptw-mal-al-args (cdr cargs) dn valtbl (if ok (xa-air-ptw-mal-add-edge v dn gr) gr)))))
+
+;; Add `'al` call arg->result alias edges for every `"val"`/`"ptr"` destination lane in `ds`.
+(def- xa-air-ptw-mal-al-dsts (ds cargs valtbl gr)
+  (if (null ds) gr
+    (let* ((d (car ds)) (dty (str (xa-air-v-param-type d))))
+      (xa-air-ptw-mal-al-dsts (cdr ds) cargs valtbl
+        (if (or (equal dty "val") (equal dty "ptr"))
+          (xa-air-ptw-mal-al-args cargs (xa-air-v-dst-name d) valtbl gr) gr)))))
+
+;; Add twin-call writable-param->result alias edges for every `"val"`/`"ptr"` destination lane in `ds`.
+(def- xa-air-ptw-mal-twin-dsts (ds plist cargs gr)
+  (if (null ds) gr
+    (let* ((d (car ds)) (dty (str (xa-air-v-param-type d))))
+      (xa-air-ptw-mal-twin-dsts (cdr ds) plist cargs
+        (if (or (equal dty "val") (equal dty "ptr"))
+          (xa-air-ptw-mal-call-edges plist cargs (xa-air-v-dst-name d) gr) gr)))))
+
+;; Record SSA alias edges for `insts[i..n)` (`l.copy`/`h.refine`/`l.select`/`l.untag`/`l.tag`/`l.bitcast`/FBIP/twin/`'al`).
+(def- xa-air-ptw-mal-iv (insts (i i64) (n i64) ro-fns cands valtbl gr)
+  (if (fx>= i n) gr
+    (let* ((ins (xa-air-v-inst-at insts i)) (ds (xa-air-inst-dsts ins)))
+      (if (null ds)
+        (xa-air-ptw-mal-iv insts (fx+ i 1) n ro-fns cands valtbl gr)
+        (let* ((op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins)))
+          (cond
+            ((and (or (equal op "call") (equal op "call.u")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+             (let* ((cn (str (xa-air-v-op-arg1 (car args))))
+                    (cr (if (null cands) nil (get cands cn)))
+                    (gr1
+                      (cond
+                        ((not (null cr)) (xa-air-ptw-mal-twin-dsts ds (vec-ref cr 1) (cdr args) gr))
+                        ((and (not (null ro-fns)) (eq (get ro-fns cn) 'al))
+                         (xa-air-ptw-mal-al-dsts ds (cdr args) valtbl gr))
+                        (t gr))))
+               (xa-air-ptw-mal-iv insts (fx+ i 1) n ro-fns cands valtbl gr1)))
+            ((null (cdr ds))
+             (let* ((dty (str (xa-air-v-param-type (car ds)))) (dn (xa-air-v-dst-name (car ds))))
+               (if (not (or (equal dty "val") (equal dty "ptr")))
+                 (xa-air-ptw-mal-iv insts (fx+ i 1) n ro-fns cands valtbl gr)
+                 (let ((gr1
+                         (cond
+                           ((and (or (equal op "l.copy") (equal op "h.refine") (equal op "l.untag")
+                                     (equal op "l.tag") (equal op "l.bitcast")) (pairp args))
+                            (xa-air-ptw-mal-add-edge (xa-air-pwf-var (car args)) dn gr))
+                           ((and (equal op "l.select") (fx= (xa-list-len args) 3))
+                            (xa-air-ptw-mal-add-edge (xa-air-pwf-var (nth 2 args)) dn
+                              (xa-air-ptw-mal-add-edge (xa-air-pwf-var (nth 1 args)) dn gr)))
+                           ((and (equal op "call.rt") (pairp args) (pairp (cdr args))
+                                 (xa-air-ptw-fbip-rt-p (xa-air-v-callee-name args)))
+                            (xa-air-ptw-mal-add-edge (xa-air-pwf-var (nth 1 args)) dn gr))
+                           (t gr))))
+                   (xa-air-ptw-mal-iv insts (fx+ i 1) n ro-fns cands valtbl gr1)))))
+            (t (xa-air-ptw-mal-iv insts (fx+ i 1) n ro-fns cands valtbl gr))))))))
+
+;; Record phi alias edges for one target block's precomputed param names `pns` and edge args `eas`.
+(def- xa-air-ptw-mal-bind-edge (pns eas gr)
+  (if (or (null pns) (null eas)) gr
+    (let ((pn (car pns)))
+      (xa-air-ptw-mal-bind-edge (cdr pns) (cdr eas)
+        (if (null pn) gr (xa-air-ptw-mal-add-edge (xa-air-pwf-var (car eas)) pn gr))))))
+
+;; Record phi alias edges across terminator operands (`blk-ref` and `sw-arm`).
+(def- xa-air-ptw-mal-edge-ops (ops blkidx vpns gr)
+  (if (null ops) gr
+    (let* ((o (car ops)) (tg (if (pairp o) (car o) nil)))
+      (cond
+        ((eq tg 'blk-ref)
+         (let ((bi (get blkidx (nth 1 o))))
+           (xa-air-ptw-mal-edge-ops (cdr ops) blkidx vpns
+             (if (numberp bi) (xa-air-ptw-mal-bind-edge (get vpns bi) (nth 2 o) gr) gr))))
+        ((eq tg 'sw-arm) (xa-air-ptw-mal-edge-ops (cons (nth 2 o) (cdr ops)) blkidx vpns gr))
+        (t (xa-air-ptw-mal-edge-ops (cdr ops) blkidx vpns gr))))))
+
+;; Precompute `"val"`/`"ptr"` param names for `ps` (nil for other types) once per block.
+(def- xa-air-ptw-mal-vpns (ps acc)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (pty (str (xa-air-v-param-type p))))
+      (xa-air-ptw-mal-vpns (cdr ps)
+        (cons (if (or (equal pty "val") (equal pty "ptr")) (xa-air-v-param-name p) nil) acc)))))
+
+;; Precompute block-index -> `"val"`/`"ptr"` param-name list across `blks[b..nb)` in `O(B + P)`.
+(def- xa-air-ptw-mal-vpns-map ((blks vec) (b i64) (nb i64) acc)
+  (if (fx>= b nb) acc
+    (let ((ps (xa-air-blk-params (vec-ref blks b))))
+      (xa-air-ptw-mal-vpns-map blks (fx+ b 1) nb (if (null ps) acc (put acc b (xa-air-ptw-mal-vpns ps nil)))))))
+
+;; Build directed SSA alias graph `(cons fwd rev)` across `blks[b..nb)` in `O(B + I + E)`.
+(def- xa-air-ptw-mal-blks ((blks vec) (b i64) (nb i64) blkidx vpns ro-fns cands valtbl gr)
+  (if (fx>= b nb) gr
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (gr1 (xa-air-ptw-mal-iv iv 0 (xa-air-v-ninsts iv) ro-fns cands valtbl gr))
+           (gr2 (if (null tm) gr1 (xa-air-ptw-mal-edge-ops (xa-air-term-args tm) blkidx vpns gr1))))
+      (xa-air-ptw-mal-blks blks (fx+ b 1) nb blkidx vpns ro-fns cands valtbl gr2))))
+
+;; OR bit `bit` into `mal` for every SSA name present in `reach`.
+(def- xa-air-ptw-mal-or-bit (reach (bit i64) mal)
+  (map-fold (lambda (m k _v) (let ((old (get m k))) (put m k (if (numberp old) (fxor old bit) bit)))) mal reach))
+
+;; Populate per-seed may-alias bitmasks (`<= 8` seeds: distinct bits) via backward+forward BFS in `O(V + E)`.
+(def- xa-air-ptw-mal-seeds (seeds (bit i64) fwd rev mal)
+  (if (null seeds) mal
+    (let* ((s (car seeds))
+           (anc (xa-air-ptw-ro-taint-bfs (list s) rev (put (map) s t)))
+           (reach (xa-air-ptw-ro-taint-bfs (xa-air-ptw-map-keys-unsorted anc) fwd anc)))
+      (xa-air-ptw-mal-seeds (cdr seeds) (fxshl bit 1) fwd rev (xa-air-ptw-mal-or-bit reach bit mal)))))
+
+;; Seed all vars in `seeds` into `(cons vis wl)` for merged `> 8` seeds fallback.
+(def- xa-air-ptw-mal-seed-all (seeds vis wl)
+  (if (null seeds) (cons vis wl)
+    (let ((s (car seeds)))
+      (if (has vis s) (xa-air-ptw-mal-seed-all (cdr seeds) vis wl)
+        (xa-air-ptw-mal-seed-all (cdr seeds) (put vis s t) (cons s wl))))))
+
+;; Deduplicate non-nil string seeds in `seeds` via a temporary map.
+(def- xa-air-ptw-mal-dedup (seeds m)
+  (if (null seeds) (xa-air-ptw-map-keys-unsorted m)
+    (let ((s (car seeds)))
+      (xa-air-ptw-mal-dedup (cdr seeds) (if (stringp s) (put m s t) m)))))
+
+;; Build may-alias bitmask map from `seeds` across `blks[0..nb)` in `O(B + I + E)` (assuming `'al` call exists).
+(def- xa-air-ptw-build-mal-core ((blks vec) (nb i64) blkidx seeds ro-fns cands valtbl)
+  (let ((us (xa-air-ptw-mal-dedup seeds (map))))
+    (if (null us) nil
+      (let* ((vpns (xa-air-ptw-mal-vpns-map blks 0 nb (map)))
+             (gr (xa-air-ptw-mal-blks blks 0 nb blkidx vpns ro-fns cands valtbl (cons (map) (map))))
+             (fwd (car gr)) (rev (cdr gr)))
+        (if (fx<= (xa-list-len us) 8)
+          (xa-air-ptw-mal-seeds us 1 fwd rev (map))
+          (let* ((p0 (xa-air-ptw-mal-seed-all us (map) nil))
+                 (anc (xa-air-ptw-ro-taint-bfs (cdr p0) rev (car p0)))
+                 (reach (xa-air-ptw-ro-taint-bfs (xa-air-ptw-map-keys-unsorted anc) fwd anc)))
+            (xa-air-ptw-mal-or-bit reach 1 (map))))))))
+
+;; Build may-alias bitmask map for PWF/root-PTW (fast-exits with `nil` in `O(B + I)` if no `'al` call exists).
+(def xa-air-ptw-build-mal ((blks vec) (nb i64) blkidx seeds ro-fns cands valtbl)
+  (if (or (null ro-fns) (fx= (map-len ro-fns) 0) (null seeds) (fx<= nb 0)
+          (not (xa-air-ptw-blks-has-al-p blks 0 nb ro-fns)))
+    nil
+    (xa-air-ptw-build-mal-core blks nb blkidx seeds ro-fns cands valtbl)))
+
+;; Build may-alias bitmask map for a PTW candidate using pre-collected `callees` (fast-exits in `O(|callees|)`).
+(def xa-air-ptw-build-mal-rec ((blks vec) callees blkidx seeds ro-fns cands valtbl)
+  (if (or (null ro-fns) (fx= (map-len ro-fns) 0) (null seeds)
+          (not (xa-air-ptw-callees-has-al-p callees ro-fns)))
+    nil
+    (xa-air-ptw-build-mal-core blks (vec-len blks) blkidx seeds ro-fns cands valtbl)))
+
+;; Extract site container SSA names from PWF `sites` list.
+(def xa-air-ptw-pwf-site-vars (sites acc)
+  (if (null sites) acc (xa-air-ptw-pwf-site-vars (cdr sites) (cons (nth 4 (car sites)) acc))))
+
+;; Attach optional may-alias map `mal` to 4-element root-PTW `env = (twins ro-fns retp ext-tc)`.
+(def xa-air-ptw-env-with-mal (env (blks vec) (nb i64) blkidx est valtbl)
+  (let ((mal (xa-air-ptw-build-mal blks nb blkidx (xa-air-ptw-map-keys-unsorted est) (nth 1 env) (nth 0 env) valtbl)))
+    (if (null mal) env (list (nth 0 env) (nth 1 env) (nth 2 env) (nth 3 env) mal))))
+
+;; Read optional 5th element `mal` from root-PTW `env` (nil when absent).
+(def xa-air-ptw-env-mal (env)
+  (let ((t4 (cdr (cdr (cdr (cdr env)))))) (if (pairp t4) (car t4) nil)))
+
+;; True when `fn` is unconditionally clean (`'ok`: never returns a `"ptr"` or aliasing `"val"`).
+(def xa-air-ptw-ro-ret-ok-p (fn) -> bool (eq (xa-air-ptw-ro-ret-info fn) 'ok))
+
+;; Add reverse alias-return edges `callee -> nm` into `rev` for callees present in `ro`.
+(def- xa-air-ptw-ro-tag-add-rev (cs nm ro rev)
+  (if (null cs) rev
+    (let ((c (car cs)))
+      (xa-air-ptw-ro-tag-add-rev (cdr cs) nm ro
+        (if (and (has ro c) (not (equal c nm)))
+          (let ((prev (get rev c)))
+            (if (and (pairp prev) (equal (car prev) nm)) rev (put rev c (cons nm prev))))
+          rev)))))
+
+;; Classify every function in `fns` belonging to `ro` into `(list ro1 rev wl)` for linear `'al` propagation.
+(def- xa-air-ptw-ro-tag-scan (fns ro ro1 rev wl)
+  (if (null fns) (list ro1 rev wl)
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))))
+      (if (not (has ro nm))
+        (xa-air-ptw-ro-tag-scan (cdr fns) ro ro1 rev wl)
+        (let ((ri (xa-air-ptw-ro-ret-info fn)))
+          (cond
+            ((eq ri 'ok) (xa-air-ptw-ro-tag-scan (cdr fns) ro ro1 rev wl))
+            ((eq ri 'al) (xa-air-ptw-ro-tag-scan (cdr fns) ro (put ro1 nm 'al) rev (cons nm wl)))
+            (t (xa-air-ptw-ro-tag-scan (cdr fns) ro ro1 (xa-air-ptw-ro-tag-add-rev (cdr ri) nm ro rev) wl))))))))
+
+;; Push unvisited callers in `callers` as `'al` into `(cons ro1 wl)`.
+(def- xa-air-ptw-ro-tag-push (callers ro1 wl)
+  (if (null callers) (cons ro1 wl)
+    (let ((c (car callers)))
+      (if (eq (get ro1 c) 'al)
+        (xa-air-ptw-ro-tag-push (cdr callers) ro1 wl)
+        (xa-air-ptw-ro-tag-push (cdr callers) (put ro1 c 'al) (cons c wl))))))
+
+;; Linear `O(V + E)` reverse-BFS propagating `'al` tags from locally alias-returning `ro-fns` to transitive callers.
+(def- xa-air-ptw-ro-tag-bfs (wl rev ro1)
+  (if (null wl) ro1
+    (let ((cs (get rev (car wl))))
+      (if (null cs)
+        (xa-air-ptw-ro-tag-bfs (cdr wl) rev ro1)
+        (let ((pr (xa-air-ptw-ro-tag-push cs ro1 (cdr wl))))
+          (xa-air-ptw-ro-tag-bfs (cdr pr) rev (car pr)))))))
+
+;; Tag strictly read-only witness map `ro` in `O(V + E)`: clean functions map to `t`, alias-capable functions map to `'al`.
+(def xa-air-ptw-ro-tag-map (fns ro)
+  (if (fx= (map-len ro) 0) ro
+    (let ((st (xa-air-ptw-ro-tag-scan fns ro ro (map) nil)))
+      (if (null (nth 2 st)) (nth 0 st) (xa-air-ptw-ro-tag-bfs (nth 2 st) (nth 1 st) (nth 0 st))))))

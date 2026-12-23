@@ -2015,11 +2015,10 @@
 (def- xa-air-ptw-leaf-inst-ok-p (ins)
   (let ((op (xa-air-pwf-op ins)))
     (cond
-      ((or (equal op "l.store") (equal op "l.storex")) nil)
-      ((or (xa-air-pwf-safe-inst-p ins) (xa-air-ptw-ovf-alu-p op)) t)
+      ((or (xa-air-pwf-ro-op-p op) (xa-air-ptw-ovf-alu-p op)) t)
       ((equal op "call.rt")
        (let ((rtn (xa-air-v-callee-name (xa-air-inst-args ins))))
-         (or (xa-air-ptw-trap-rt-p rtn) (xa-air-ptw-ro-rt-p rtn))))
+         (or (xa-air-ptw-trap-rt-p rtn) (xa-air-ptw-ro-rt-p rtn) (xa-air-ptw-ro-probe-rt-p rtn))))
       (t nil))))
 ;; Scan AIR-L instructions `i..n-1` verifying every instruction satisfies `xa-air-ptw-leaf-inst-ok-p`.
 (def- xa-air-ptw-leaf-insts-ok-p (insts i n)
@@ -2028,7 +2027,7 @@
     ((not (xa-air-ptw-leaf-inst-ok-p (xa-air-v-inst-at insts i))) nil)
     (t (xa-air-ptw-leaf-insts-ok-p insts (fx+ i 1) n))))
 ;; Scan AIR-L blocks `b..nb-1` verifying zero handlers, zero calls/tailcalls, and strictly read-only leaf instructions.
-(def- xa-air-ptw-leaf-blks-ok-p (blocks b nb)
+(def xa-air-ptw-leaf-blks-ok-p (blocks b nb)
   (if (fx>= b nb) t
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
@@ -2051,7 +2050,8 @@
                     (not (xa-air-v-has-attr-p at "prof-id")) (not (xa-air-v-has-attr-p at "prof-fid"))
                     (not (xa-air-v-has-attr-p at "trace"))
                     (xa-air-ptw-leaf-blks-ok-p blks 0 nb))))
-      (xa-air-ptw-collect-leafs (cdr fns) (if ok (put acc nm t) acc)))))
+      (xa-air-ptw-collect-leafs (cdr fns)
+        (if (and ok (not (has acc nm))) (put acc nm (if (xa-air-ptw-ro-ret-ok-p fn) t 'al)) acc)))))
 ;; Record constant-fixnum or `'vary` call arguments for non-self calls in AIR-H instructions `i..n-1`.
 (def- xa-air-pwf-ptw-ca-args (cn args idx cfix cam)
   (if (null args) cam
