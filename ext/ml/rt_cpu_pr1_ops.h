@@ -1,5 +1,8 @@
 #ifndef ALIEN_ML_RT_CPU_PR1_OPS_H
 #define ALIEN_ML_RT_CPU_PR1_OPS_H
+#ifndef ALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES
+#error "rt_cpu_pr1_ops.h requires -DALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES"
+#endif
 
 #include <stddef.h>
 
@@ -2670,37 +2673,9 @@ static inline double rt_pr1_istft_eval_nola(const Pr1IstftNolaSel *ns, const dou
     return ksuff[ns->tap_lo] + kpref[ns->tap_hi];
 }
 
-static bool rt_pr1_istft_fill_edge_inv(RtCfoCtx *c, int64_t n_frames, int64_t n_fft, int64_t hop, int64_t raw_len,
-                                       bool center, double wmax, const double *pref, const double *suff,
-                                       const double *kpref, const double *ksuff, int64_t pos0, int64_t cnt,
-                                       double *dst) {
-    const double nola_sqrt = 3.1622776601683795e-6;
-    for (int64_t i = 0; i < cnt; ++i) {
-        int64_t pos = pos0 + i;
-        int64_t fl = pos < n_fft ? 0 : (pos - n_fft + hop) / hop;
-        int64_t fh = pos / hop;
-        if (fh >= n_frames) fh = n_frames - 1;
-        int64_t tap_lo = pos - fh * hop, tap_hi = pos - fl * hop;
-        double e_norm = (tap_lo < hop) ? pref[tap_hi]
-                        : (tap_hi >= n_fft - hop)
-                            ? suff[tap_lo]
-                            : (((tap_lo / hop) % n_frames) == 0 ? kpref[tap_hi] : (ksuff[tap_lo] + kpref[tap_hi]));
-        if (e_norm > 0.0 && sqrt(e_norm) * wmax > nola_sqrt) {
-            double iv = (1.0 / e_norm) / wmax;
-            if (!isfinite(iv)) {
-                rt_qd_scratch_trim(c->st);
-                return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 window energy overflow");
-            }
-            dst[i] = iv;
-        } else if (!center && (pos == 0 || pos == raw_len - 1) && e_norm == 0.0) {
-            dst[i] = 0.0;
-        } else {
-            rt_qd_scratch_trim(c->st);
-            return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 NOLA violated");
-        }
-    }
-    return true;
-}
+_Static_assert(sizeof(double) == 8 && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024, "C9C binary64");
+extern int64_t c9c_istft_inverse(const double *, int64_t, double *, int64_t, int64_t, int64_t,
+                                 int64_t, int64_t, int64_t, int64_t, int64_t, double);
 
 static void rt_pr1_istft_pass2_worker(void *arg, int tid, int nt) {
     RtPr1IstftArgs *a = (RtPr1IstftArgs *)arg;
@@ -2968,30 +2943,13 @@ static bool rt_cfo_istft_f64(RtCfoCtx *c) {
     for (int64_t i = 0; i < win_sz; ++i) win_norm[a.pl.wpad_l + i] = wsrc[i] / wmax;
     for (int64_t i = 0; i < n_fft; ++i) win_sc[i] = win_norm[i] * inv_m;
     rt_pr1_istft_build_ps_tabs(win_norm, n_fft, hop, a.pl.n_frames, 0, DBL_MAX, pref, suff, kpref, ksuff);
-    const double nola_sqrt = 3.1622776601683795e-6;
-    for (int64_t r = 0; r < hop; ++r) inv_per[r] = 0.0;
-    if (a.pl.int_hi > a.pl.int_lo) {
-        int64_t ncheck = (a.pl.int_hi - a.pl.int_lo) < hop ? (a.pl.int_hi - a.pl.int_lo) : hop;
-        for (int64_t k = 0; k < ncheck; ++k) {
-            int64_t r = (a.pl.int_lo + k) % hop;
-            double e_norm = (r < n_fft) ? suff[r] : 0.0;
-            if (!(e_norm > 0.0 && sqrt(e_norm) * wmax > nola_sqrt)) {
-                rt_qd_scratch_trim(c->st);
-                return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 NOLA violated");
-            }
-            double iv = (1.0 / e_norm) / wmax;
-            if (!isfinite(iv)) {
-                rt_qd_scratch_trim(c->st);
-                return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 window energy overflow");
-            }
-            inv_per[r] = iv;
-        }
+    int64_t irc = c9c_istft_inverse(pref, 4 * n_fft, inv_per, hop + a.pl.left_n + a.pl.right_n,
+                                    n_fft, hop, a.pl.n_frames, center, a.pl.int_lo, a.pl.int_hi, a.pl.right_n, wmax);
+    if (irc) {
+        rt_qd_scratch_trim(c->st);
+        return rt_cfo_fail(c, "ERR_INVALID_ARG", irc == 2 ? "CPU_ISTFT_F64 window energy overflow"
+                                                        : "CPU_ISTFT_F64 NOLA violated");
     }
-    if (!rt_pr1_istft_fill_edge_inv(c, a.pl.n_frames, n_fft, hop, a.pl.raw_len, center != 0, wmax, pref, suff, kpref,
-                                    ksuff, a.pl.trim, a.pl.left_n, inv_left) ||
-        !rt_pr1_istft_fill_edge_inv(c, a.pl.n_frames, n_fft, hop, a.pl.raw_len, center != 0, wmax, pref, suff, kpref,
-                                    ksuff, a.pl.int_hi, a.pl.right_n, inv_right))
-        return false;
     a.re = (const double *)res->host_ptr;
     a.im = (const double *)ims->host_ptr;
     a.win_scaled = win_sc;

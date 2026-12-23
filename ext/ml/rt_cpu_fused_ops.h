@@ -1,5 +1,8 @@
 #ifndef ALIEN_ML_RT_CPU_FUSED_OPS_H
 #define ALIEN_ML_RT_CPU_FUSED_OPS_H
+#ifndef ALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES
+#error "rt_cpu_fused_ops.h requires -DALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES"
+#endif
 
 #include "rt_common.h"
 
@@ -4664,13 +4667,21 @@ static bool rt_ls_resolve_draft_layer(RtState *st, int mode, const int64_t *dl, 
  * plus all speculative decoding rounds in ONE single RPC with O(1) KV rollback and exact greedy parity.
  * packed_desc_i64 packs [d_desc(19+16*nl), t_desc(17+9*nl), d_kv(2*nl), t_kv(2*nl)] into one upload.
  * Exact KV write extent: when max_new == 1 no post-prefill KV row is written; k_draft == 0 writes no draft KV. */
+#define RT_LS_MAX_NEW 65536
+_Static_assert(RT_LS_MAX_NEW == 65536 && sizeof(int64_t[8]) == 64, "C9C result ABI");
+extern int64_t c9c_spec_result(const uint8_t *, int64_t, uint8_t *, int64_t);
+
+static int64_t rt_ls_result_header(const W7LsState *s, int64_t header[8]) {
+    return c9c_spec_result((const uint8_t *)s, sizeof(*s), (uint8_t *)header, 8 * sizeof(*header));
+}
+
 static bool rt_op_llama_spec_run(RtState *st, const RtSlot *pack_s, const RtSlot *meta_s,
                                  int64_t k_draft, int64_t max_new, uint64_t *out_h,
                                  char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda) return rt_op_err(errcode, errbuf, errsz, "UNSUPPORTED_BACKEND", "CPU_LLAMA_SPEC_RUN is CPU-only");
     if (!pack_s || !meta_s || pack_s->is_cuda || meta_s->is_cuda ||
         pack_s->dtype != DT_I64 || meta_s->dtype != DT_I32 || !pack_s->host_ptr || !meta_s->host_ptr ||
-        k_draft < 0 || k_draft >= RT_LV_MAX_M || max_new < 1 || max_new > 65536)
+        k_draft < 0 || k_draft >= RT_LV_MAX_M || max_new < 1 || max_new > RT_LS_MAX_NEW)
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid CPU_LLAMA_SPEC_RUN args");
 #if defined(__AVX512F__)
     int64_t has_avx = 1;
@@ -4900,18 +4911,13 @@ static bool rt_op_llama_spec_run(RtState *st, const RtSlot *pack_s, const RtSlot
     if (wp.nt == 1) rt_ls_spec_worker(&loop, 0, 1);
     else rt_pool_run(&st->pool, (int)wp.nt, rt_ls_spec_worker, &loop);
 
-    int64_t out_n = loop.st.status == 0 ? (8 + loop.st.n_emit) : 8;
-    int out_slot = rt_alloc_slot_ex(st, DT_I64, out_n, false, out_h, errbuf, errsz);
+    int64_t header[8];
+    int64_t n = rt_ls_result_header(&loop.st, header);
+    if (n < 0) return rt_op_err(errcode, errbuf, errsz, "OVERFLOW", "CPU_LLAMA_SPEC_RUN workspace overflow");
+    int out_slot = rt_alloc_slot_ex(st, DT_I64, 8 + n, false, out_h, errbuf, errsz);
     if (out_slot < 0) return rt_op_err(errcode, NULL, 0, "OOM", "");
     int64_t *o = (int64_t *)st->slots[out_slot].host_ptr;
-    o[0] = loop.st.status;
-    o[1] = loop.st.n_emit;
-    o[2] = loop.st.accepted;
-    o[3] = loop.st.drafted;
-    o[4] = loop.st.rounds;
-    o[5] = loop.st.finish_code;
-    o[6] = loop.st.d_kv_committed;
-    o[7] = loop.st.t_kv_committed;
+    memcpy(o, header, sizeof(header));
     if (loop.st.status == 0) memcpy(o + 8, emitted, (size_t)loop.st.n_emit * sizeof(int64_t));
     return true;
 }

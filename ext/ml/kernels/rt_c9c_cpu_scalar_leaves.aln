@@ -1,0 +1,129 @@
+;;; Scalar CPU policies. No callback, allocation, thread, or mapped-file access.
+;;; build_fs_leaf_obj.aln --quoted-def auto --visibility hidden --allow-fp-simd
+(def xa-c9c-cpu-src ()
+  '(
+    ;; Recheck the owned snapshot, not the possibly changing file W7 parsed.
+    ;; The dimension caps bound all link offsets and the total upper span by 2^46.
+    (def c9c_hnsw_snapshot ((levels (slice u8)) (links (slice u8)) (n i64) (m i64)
+                             (entry i64) (top i64) (off i64) (bytes i64) (lim i64)) -> i64
+      (if (or (< n 0) (> n 2147483583) (< m 1) (> m 256) (< (len levels) (* n 4))
+              (and (> n 0) (slice-null? levels))) (return 1))
+      (let ((i i64 0) (mx i64 0) (sum i64 0))
+        (while (< i n)
+          (let ((lv i64 (load-u32 levels (* i 4))))
+            (if (> lv 24) (return 1))
+            (if (> lv mx) (set! mx lv))
+            (set! sum (+ sum lv)))
+          (set! i (+ i 1)))
+        (if (> n 0)
+          (progn
+            (if (or (< entry 0) (>= entry n) (!= top mx)) (return 2))
+            (if (!= (load-u32 levels (* entry 4)) top) (return 2))))
+        (if (or (< off 0) (> off lim) (!= bytes (* sum (* 4 (+ m 1))))) (return 3))
+        (if (> bytes (- lim off)) (return 3))
+        (let* ((cap i64 (* m 2)) (stride i64 (* 4 (+ cap 1))) (end i64 (* stride n))
+               (limit i64 (* (- n 1) 4294967297)))
+          (if (or (< (len links) end) (and (> n 0) (slice-null? links))) (return 4))
+          (set! i 0)
+          (while (< i end)
+            (let* ((cnt i64 (load-u32 links i)) (j i64 (+ i 4)) (stop i64 (+ j (* cnt 4))))
+              (if (> cnt cap) (return 4))
+              ;; Check four signed IDs together. Negative inputs set a sign
+              ;; bit directly. Otherwise a borrow from either 31-bit bound
+              ;; sets its sign bit; any cross-lane borrow already fails low.
+              (while (<= (+ j 16) stop)
+                (let* ((x i64 (load-u64 links j)) (y i64 (load-u64 links (+ j 8)))
+                       (bad i64 (bit-or (bit-or x y) (bit-or (- limit x) (- limit y)))))
+                  (if (!= (bit-and bad -9223372034707292160) 0) (return 5)))
+                (set! j (+ j 16)))
+              (while (< j stop)
+                (if (>= (load-u32 links j) n) (return 5))
+                (set! j (+ j 4))))
+            (set! i (+ i stride)))))
+      (return 0))
+
+    ;; Publish draft/target counters even on failure, but never expose tokens
+    ;; from an unsuccessful round. W7LsState offsets are pinned in the caller.
+    (def c9c_spec_result ((st (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len st) 208) (< (len out) 64) (slice-null? st) (slice-null? out)) (return -1))
+      (let ((status i64 (load-u64 st 88)) (n i64 (load-u64 st 56)) (cap i64 (load-u64 st 40)))
+        (if (or (< n 0) (> n cap) (> cap 65536)) (return -1))
+        (put-u64! out 0 status)
+        (put-u64! out 8 n)
+        (put-u64! out 16 (load-u64 st 64))
+        (put-u64! out 24 (load-u64 st 72))
+        (put-u64! out 32 (load-u64 st 80))
+        (put-u64! out 40 (load-u64 st 96))
+        (put-u64! out 48 (load-u64 st 104))
+        (put-u64! out 56 (load-u64 st 112))
+        (return (if (= status 0) n 0))))
+
+    ;; Test the actual narrowed Adagrad scales, including DAZ and signed zero.
+    (def c9c_tbe_scales ((lr f32) (eps f32) (wd f32)) -> i64
+      ;; The unsigned [0,+inf) bit range is the common finite path.
+      ;; Negative zeros (including DAZ inputs) need the hardware comparison.
+      (if (or (>= (f32->bits lr) 2139095040) (>= (f32->bits wd) 2139095040))
+        (if (or (= (f32-ge lr (f32 0.0)) 0) (= (f32-ge wd (f32 0.0)) 0)
+                (= (f32-le lr (bits->f32 2139095039)) 0) (= (f32-le wd (bits->f32 2139095039)) 0)) (return 0)))
+      (if (>= (f32->bits eps) 2139095040) (return 0))
+      (return (f32-gt eps (f32 0.0))))
+
+    ;; Periodic and edge NOLA inverses. Tables: pref, suff, kpref, ksuff.
+    ;; Outputs: one period, then left and right edges. All offsets in doubles.
+    ;; Walk tap indices by recurrence instead of dividing twice per sample.
+    ;; For peak >= 2^-8 and energy >= 2^-20 the product is at least 2^-18,
+    ;; strictly above the NOLA threshold. Keep the exact sqrt test otherwise.
+    (def c9c_istft_inverse ((tab (ptr f64)) (ntab i64) (dst (ptr f64 mut)) (ndst i64) (n i64) (hop i64)
+                            (frames i64) (center i64) (lo i64) (hi i64) (right i64) (peak f64)) -> i64
+      (if (or (< n 2) (> n 65536) (< hop 1) (> hop n) (< frames 1) (< center 0) (> center 1)
+              (< lo 0) (< hi lo) (< right 0) (ptr-null? tab) (ptr-null? dst)) (return -1))
+      (if (> (- frames 1) (udiv (- 9223372036854775807 n) hop)) (return -1))
+      (let* ((span i64 (* (- frames 1) hop)) (raw i64 (+ n span)) (trim i64 (* center (shr n 1)))
+             (left i64 (- lo trim)) (count i64 (- hi lo)) (r i64 (urem lo hop)) (i i64 0)
+             (large i64 (f64-ge peak 0.00390625)))
+        (if (or (< left 0) (> left (* 2 n)) (> hi raw) (> right (- raw hi)) (> right n)
+                (< ntab (* 4 n)) (< ndst (+ hop (+ left right)))) (return -1))
+        (if (> count hop) (set! count hop))
+        (while (< i hop)
+          (let ((iv f64 0.0))
+            (if (< i count)
+              (let ((e f64 (load-f64 tab (+ n r))))
+                (if (or (= large 0) (= (f64-ge e 0.00000095367431640625) 0))
+                  (progn
+                    (if (= (f64-gt e 0.0) 0) (return 1))
+                    (if (= (f64-gt (f64* (f64-sqrt e) peak) 3.1622776601683795e-6) 0) (return 1))))
+                (set! iv (f64/ (f64/ 1.0 e) peak))
+                (if (= (bit-and (f64->bits iv) 9218868437227405312) 9218868437227405312) (return 2))))
+            (put-f64! dst r iv))
+          (set! r (+ r 1))
+          (if (= r hop) (set! r 0))
+          (set! i (+ i 1)))
+        (let ((side i64 0) (out i64 hop))
+          (while (< side 2)
+            (let* ((pos i64 (if (= side 0) trim hi)) (stop i64 (if (= side 0) lo (+ hi right)))
+                   (a i64 (if (< pos span) (urem pos hop) (- pos span)))
+                   (b i64 (if (< pos n) pos (+ (- n hop) (urem (- pos n) hop)))))
+              (while (< pos stop)
+                (let ((e f64 0.0) (iv f64 0.0))
+                  (if (< a hop) (set! e (load-f64 tab b))
+                    (if (>= b (- n hop)) (set! e (load-f64 tab (+ n a)))
+                      (progn
+                        (set! e (load-f64 tab (+ (* 2 n) b)))
+                        (if (!= (urem (udiv a hop) frames) 0)
+                          (set! e (f64+ (load-f64 tab (+ (* 3 n) a)) e))))))
+                  (if (= (f64-gt e 0.0) 1)
+                    (progn
+                      (if (or (= large 0) (= (f64-ge e 0.00000095367431640625) 0))
+                        (if (= (f64-gt (f64* (f64-sqrt e) peak) 3.1622776601683795e-6) 0) (return 1)))
+                      (set! iv (f64/ (f64/ 1.0 e) peak))
+                      (if (= (bit-and (f64->bits iv) 9218868437227405312) 9218868437227405312) (return 2)))
+                    (if (or (!= center 0) (and (!= pos 0) (!= pos (- raw 1))) (= (f64-eq e 0.0) 0)) (return 1)))
+                  (put-f64! dst out iv))
+                (set! out (+ out 1))
+                (set! a (+ a 1))
+                (if (and (< pos span) (= a hop)) (set! a 0))
+                (set! b (+ b 1))
+                (if (= b n) (set! b (- n hop)))
+                (set! pos (+ pos 1))))
+            (set! side (+ side 1)))))
+      (return 0))))

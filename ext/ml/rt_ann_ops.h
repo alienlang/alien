@@ -1,5 +1,8 @@
 #ifndef ALIEN_ML_RT_ANN_OPS_H
 #define ALIEN_ML_RT_ANN_OPS_H
+#ifndef ALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES
+#error "rt_ann_ops.h requires -DALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES"
+#endif
 
 #include "rt_common.h"
 
@@ -191,6 +194,8 @@ extern int64_t w7_ann_load_check_hdr(const uint8_t *buf, int64_t buf_len, int64_
 extern int64_t w7_ann_load_validate(const uint8_t *buf, int64_t buf_len, const uint8_t *hdr, int64_t hdr_len,
                                     uint8_t *out_plan, int64_t plan_len);
 extern int64_t w7_ann_hnsw_zero_loaded_links(uint8_t *links, int64_t links_len, int64_t n, int64_t maxm);
+extern int64_t c9c_hnsw_snapshot(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t,
+                                  int64_t, int64_t, int64_t, int64_t, int64_t);
 extern int64_t w7_ann_match_verb(const uint8_t *verb, int64_t verb_len);
 extern int64_t w7_ann_parse_handle_tok(const uint8_t *tok, int64_t tok_len, uint8_t *out, int64_t out_len);
 extern int64_t w7_ann_parse_create_base(const uint8_t *t_tok, int64_t t_len, const uint8_t *m_tok, int64_t m_len,
@@ -3364,33 +3369,12 @@ static bool rt_ann_load_materialize(RtAnnIndex *ix, const uint8_t *b, size_t fsz
         ANN_DUP(g->link0, b + pl->off_l0, (size_t)n * (size_t)(g->M0 + 1) * 4u, use_mmap);
         g->linkup = (int32_t **)calloc((size_t)(n > 0 ? n : 1), sizeof(int32_t *));
         ANN_OOM(g->linkup);
-        uint64_t up = 0;
-        int maxl = 0;
-        uint64_t su = (uint64_t)(g->M + 1) * 4u;
-        for (int64_t i = 0; i < n; ++i) {
-            int32_t lv = g->levels[i];
-            if (lv < 0 || lv > RT_ANN_HNSW_MAX_LEVEL) { *out_why = "bad HNSW level"; return false; }
-            if (lv > maxl) maxl = lv;
-            uint64_t ab = (uint64_t)lv * su;
-            if (up > UINT64_MAX - ab) { *out_why = "bad HNSW level"; return false; }
-            up += ab;
-        }
-        if (n > 0 && (maxl != g->max_level || g->levels[g->entry] != g->max_level)) {
-            *out_why = "bad HNSW entry level";
+        int64_t rc = c9c_hnsw_snapshot((const uint8_t *)g->levels, n * 4, (const uint8_t *)g->link0,
+                                        n * (g->M0 + 1) * 4, n, g->M, g->entry, g->max_level,
+                                        pl->off_lu, pl->up_bytes, (int64_t)lim);
+        if (rc) {
+            *out_why = rt_ann_load_err_msg(13 + rc);
             return false;
-        }
-        if (pl->off_lu < 0 || (size_t)pl->off_lu > lim || pl->up_bytes < 0 ||
-            up != (uint64_t)pl->up_bytes || up > lim - (size_t)pl->off_lu) {
-            *out_why = "bad LNKU section";
-            return false;
-        }
-        for (int64_t i = 0; i < n; ++i) {
-            int32_t *lk = g->link0 + i * (g->M0 + 1);
-            int32_t cnt = lk[0];
-            if (cnt < 0 || cnt > g->M0) { *out_why = "bad HNSW link count"; return false; }
-            for (int32_t j = 1; j <= cnt; ++j) {
-                if (lk[j] < 0 || lk[j] >= n) { *out_why = "bad HNSW link"; return false; }
-            }
         }
         if (w7_ann_hnsw_zero_loaded_links((uint8_t *)g->link0, n * (g->M0 + 1) * 4, n, g->M0) < 0) {
             *out_why = "bad HNSW link count";
@@ -3722,7 +3706,8 @@ __attribute__((noinline))
 static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int ntoks,
                                 char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
 #define ANN_FAIL(c, m) return (rt_ann_err(errcode, errbuf, errsz, (c), (m)), -1)
-    int64_t op_i = w7_ann_match_verb((const uint8_t *)verb, (int64_t)strlen(verb));
+    if (strncmp(verb, "ANN_", 4) != 0) return 0;
+    int64_t op_i = w7_ann_match_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 11));
     if (op_i < 0) return 0;
     RtAnnVerb op = (RtAnnVerb)op_i;
     if (st->is_cuda) ANN_FAIL("ERR_UNSUPPORTED", "ANN verbs require the cpu backend");

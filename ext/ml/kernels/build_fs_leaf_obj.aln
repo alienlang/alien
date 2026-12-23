@@ -1230,7 +1230,8 @@
 ;; Returns Wave 7-CPU-Fused (ext/ml/rt_cpu_fused_{ops,verbs}.h) freestanding Typed Alien-S leaf specs matching sel.
 (def- w7-cpufused-leaf-specs ((sel str)) -> (list (list str))
   (if (w7-cpufused-selected-p sel)
-    (list (list "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "auto" "rt_w7_cpufused_core_leaves.o")
+    (list (list "ext/ml/kernels/rt_c9c_cpu_scalar_leaves.aln" "auto" "rt_c9c_cpu_scalar_leaves.o" "" "fp-simd")
+          (list "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "auto" "rt_w7_cpufused_core_leaves.o")
           (list "ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln" "auto" "rt_w7_cpufused_wpack_leaves.o")
           (list "ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln" "auto" "rt_w7_cpufused_llama_leaves.o")
           (list "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "auto" "rt_w7_cpufused_verbs_leaves.o"))
@@ -1475,7 +1476,7 @@
       (if (w9a-selected-p sel) (list "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES") nil)
       (if (c7c-selected-p sel) (list "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES") nil)
       (if (w6-plan-selected-p sel) (list "-DALIEN_ML_HAVE_W6_PLAN_LEAVES") nil)
-      (if (w7-cpufused-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES") nil)
+      (if (w7-cpufused-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES") nil)
       (if (w7-cuda-ops-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES") nil)
       (if (w7rt-selected-p sel) (list "-DALIEN_ML_HAVE_W7_RT_LEAVES") nil)
       (if (w7-tbe-ann-selected-p sel) (list "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES") nil)

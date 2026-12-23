@@ -1111,11 +1111,11 @@
     (let* ((c3c (sh/path-join tmp "w7_gate3c.c"))
            (e3c (sh/path-join tmp "w7_gate3c"))
            (_w3 (write-file c3c (gate3c-c-src)))
-           (aux (list "ext/ml/build/rt_common_leaves.o" "ext/ml/build/rt_path_wire_leaves.o"))
+           (aux (list "ext/ml/build/rt_common_leaves.o" "ext/ml/build/rt_path_wire_leaves.o" "ext/ml/build/rt_c9c_cpu_scalar_leaves.o"))
            (r3c (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-Wall" "-Wextra"
                                            "-Wno-unused-function" "-Werror" "-Iext/ml"
                                            "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
-                                           "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" c3c)
+                                           "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES" c3c)
                                      aux objs (list "-o" e3c "-pthread" "-lm")) ""))
            (_ck3 (chk! (cat "compile gate3c: " (at r3c 2)) (fx= (at r3c 0) 0)))
            (rr3 (sh/exec-cmd (list e3c tmp) "")))

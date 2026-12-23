@@ -516,7 +516,7 @@
                                      "-Wl,-unexported_symbol,_pr1_as_*" "-Wl,-unexported_symbol,_kv_as_*" "-Wl,-unexported_symbol,_bf16ffi_as_*"
                                      "-Wl,-unexported_symbol,_w6p_*" "-Wl,-unexported_symbol,_w6g_*"
                                      "-Wl,-unexported_symbol,_w6v_*" "-Wl,-unexported_symbol,_w6e_*"
-                                     "-Wl,-unexported_symbol,_w7cf_*"
+                                     "-Wl,-unexported_symbol,_w7cf_*" "-Wl,-unexported_symbol,_c9c_*"
                                      "-Wl,-unexported_symbol,_w7_*"
                                      "-Wl,-unexported_symbol,_w7rt_*"
                                      "-Wl,-unexported_symbol,_w7_tbe_*" "-Wl,-unexported_symbol,_w7_ann_*"

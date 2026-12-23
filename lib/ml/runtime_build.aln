@@ -172,7 +172,7 @@
   (def- daemon-compile-flags ((src-path str) (out-path str) (asan-p bool) (extra (list str)) (darwin bool)) -> (list str)
     (append (sanitizer-flags asan-p)
             (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" src-path)
-            extra (list "-o" out-path) (if darwin nil (list "-pthread" "-ldl" "-lm"))))
+            extra (list "-o" out-path) (if darwin (list "-Wl,-unexported_symbol,_c9c_*") (list "-pthread" "-ldl" "-lm"))))
 
   ;; Returns t iff the host kernel reports Darwin (macOS), where the Metal backend is linked.
   (def- darwin-host-p () -> bool (!fs-ro !exec)
@@ -628,7 +628,7 @@
           "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES"
           "-DALIEN_ML_HAVE_W7C_LEAVES"
           "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"
-          "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES"
+          "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES" "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES"
           "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
           "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
           "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"

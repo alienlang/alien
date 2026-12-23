@@ -1,5 +1,8 @@
 #ifndef ALIEN_ML_RT_TBE_OPS_H
 #define ALIEN_ML_RT_TBE_OPS_H
+#ifndef ALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES
+#error "rt_tbe_ops.h requires -DALIEN_ML_HAVE_C9C_CPU_SCALAR_LEAVES"
+#endif
 #define TBE_ERR(c, m) rt_op_err(errcode, errbuf, errsz, (c), (m))
 
 #include "rt_common.h"
@@ -1821,6 +1824,9 @@ static inline void rt_tbe_fill_span(W7TbeSpan *sp, const RtSlot *s) {
  * Supports f32/bf16/f16 weights, f32 row_acc, optional Philox stochastic rounding (sr_mode=1),
  * backward prefetching, and grow-only per-thread scratch arena reuse.
  * Bit-identical across thread counts (1..RT_POOL_MAX_THREADS) and AVX-512F vs scalar. */
+_Static_assert(sizeof(float) == 4 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128, "C9C binary32");
+extern int64_t c9c_tbe_scales(float lr, float eps, float wd);
+
 static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
                                      RtSlot *weights, RtSlot *row_acc,
                                      const RtSlot *dout, const RtSlot *row_offs,
@@ -1866,8 +1872,7 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
      * w7_tbe_bwd_validate_pre validated f64 bits first so out-of-range
      * doubles (e.g. 1e300) cannot trap FE_OVERFLOW / FE_INVALID here. */
     float lrf = (float)lr, epsf = (float)eps, wdf = (float)wd;
-    if (!isfinite(lrf) || lrf < 0.0f || !isfinite(epsf) || epsf <= 0.0f ||
-        !isfinite(wdf) || wdf < 0.0f) {
+    if (!c9c_tbe_scales(lrf, epsf, wdf)) {
         return TBE_ERR("ERR_INVALID_ARG", k_pre_msgs[4]);
     }
 
