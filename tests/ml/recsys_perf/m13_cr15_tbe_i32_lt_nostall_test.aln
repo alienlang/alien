@@ -26,6 +26,7 @@
 (import sh :as sh)
 (import str :as s)
 (import result :as r)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a labelled invariant.
 (def- check ((label str) (pass bool)) -> bool
@@ -46,11 +47,6 @@
 ;; Prints every line of captured child output with a prefix.
 (def- relay! ((pfx str) (lines (list str))) -> bool !io
   (if (null lines) t (progn (print (cat pfx (car lines))) (relay! pfx (cdr lines)))))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; True unless CUDA is masked off with CUDA_VISIBLE_DEVICES="".
 (def- cuda-env-p () -> bool (!fs-ro !exec !try)
@@ -88,9 +84,9 @@
       ((and optional (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
        (print (cat "[SKIP] ptxas " arch ": not supported by this ptxas")))
       (t (check (cat "ptxas " arch ": " (at r 2)) (fx= 0 (at r 0)))
-         (check (cat arch ": " (str n) " zero-spill entries") (fx= n (count-sub txt "0 bytes spill stores, 0 bytes spill loads" 0 0)))
-         (check (cat arch ": " (str n) " zero-stack entries") (fx= n (count-sub txt "0 bytes stack frame" 0 0)))
-         (check (cat arch ": no ptxas warnings") (fx= 0 (fx+ (count-sub txt "warning" 0 0) (count-sub txt "Warning" 0 0))))
+         (check (cat arch ": " (str n) " zero-spill entries") (fx= n (mh/count-sub txt "0 bytes spill stores, 0 bytes spill loads" 0 0)))
+         (check (cat arch ": " (str n) " zero-stack entries") (fx= n (mh/count-sub txt "0 bytes stack frame" 0 0)))
+         (check (cat arch ": no ptxas warnings") (fx= 0 (fx+ (mh/count-sub txt "warning" 0 0) (mh/count-sub txt "Warning" 0 0))))
          (print (cat "[PASS] ptxas " arch ": " (str n) " plan_recsys entries, 0 stack, 0 spill, 0 warnings"))))
     t))
 
@@ -115,10 +111,10 @@
              (r (sh/exec-cmd (list bin) ""))
              (text (at r 1))
              (_o (sh/write-atomic ptx text 384))
-             (n (count-sub text ".visible .entry" 0 0)))
+             (n (mh/count-sub text ".visible .entry" 0 0)))
         (check "plan_recsys PTX has the i32 / i64 CSR decode" (and (s/contains text "ld.global.s32") (s/contains text "cvt.s64.s32")
                                                                   (s/contains text "ld.global.nc.s32")))
-        (check (cat "plan_recsys PTX has no bra.uni (" (str (count-sub text "bra.uni" 0 0)) ")") (fx= 0 (count-sub text "bra.uni" 0 0)))
+        (check (cat "plan_recsys PTX has no bra.uni (" (str (mh/count-sub text "bra.uni" 0 0)) ")") (fx= 0 (mh/count-sub text "bra.uni" 0 0)))
         (check (cat "plan_recsys PTX entries: " (str n)) (fx> n 20))
         (ptxas-arch! ptxas ptx dir "sm_80" n nil)
         (ptxas-arch! ptxas ptx dir "sm_86" n nil)
@@ -208,20 +204,16 @@
 ;; Gate 4: daemon UL_RUN_DL / fused pipeline, i32 vs i64
 ;; ---------------------------------------------------------------------------
 
-;; LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; Bag offsets: off[0] = 0, off[i + 1] = off[i] + 10 + (lcg mod 20), so nnz averages ~19.5 per bag.
 (def- fill-offs! ((v !i64-vec) (i i64) (n i64) (acc i64) (x i64)) -> !i64-vec
   (if (fx>= i n) v
-    (let* ((x1 (lcg x)) (nxt (fx+ acc (fx+ 10 (fxmod (fx/ x1 7) 20)))) ((v1 !i64-vec) (put v (fx+ i 1) nxt)))
+    (let* ((x1 (mh/lcg x)) (nxt (fx+ acc (fx+ 10 (fxmod (fx/ x1 7) 20)))) ((v1 !i64-vec) (put v (fx+ i 1) nxt)))
       (fill-offs! v1 (fx+ i 1) n nxt x1))))
 
 ;; Indices: uniform rows of each table.
 (def- fill-idx! ((v !i64-vec) (i i64) (n i64) (rows i64) (x i64)) -> !i64-vec
   (if (fx>= i n) v
-    (let* ((x1 (lcg x)) ((v1 !i64-vec) (put v i (fxmod (fx/ x1 3) rows)))) (fill-idx! v1 (fx+ i 1) n rows x1))))
+    (let* ((x1 (mh/lcg x)) ((v1 !i64-vec) (put v i (fxmod (fx/ x1 3) rows)))) (fill-idx! v1 (fx+ i 1) n rows x1))))
 
 ;; Narrows an i64-vec into an i32-vec.
 (def- narrow! ((src i64-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -296,14 +288,10 @@
          (t0 (sys-time-ns)) (pout (pipe! sess ul dl l 0 iters)) (pipe (fx/ (fx- (sys-time-ns) t0) iters)))
     (list out sync pipe pout)))
 
-;; Frees handles, ignoring stale ones.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
-
 ;; Frees a lane's plan and targets.
 (def- lane-free! ((sess rt/RtSession) (l Lane)) -> bool (!io !net !try)
   (rpc! sess (cat "PLAN_FREE " (str (lane-plan l))))
-  (free-all! sess (append (lane-ins l) (lane-ins2 l))))
+  (mh/free-all! sess (append (lane-ins l) (lane-ins2 l))))
 
 ;; Gate 4 on one daemon: rows per table, weights (uploaded pattern or FILL), i64 and i32 lanes; returns
 ;; (sync64 sync32 pipe64 pipe32).
@@ -326,7 +314,7 @@
                 (us1 (at r64 2)) " us, i32 " (us1 (at r32 2)) " us per step; bit-identical"))
     (lane-free! sess l64) (lane-free! sess l32)
     (value (bulk/rt-ul-buf-free ul)) (value (bulk/rt-dl-buf-free dl))
-    (free-all! sess (list w ro))
+    (mh/free-all! sess (list w ro))
     (list (at r64 1) (at r32 1) (at r64 2) (at r32 2))))
 
 ;; Weight pattern w[i] = ((i * 7) mod 97 - 48) / 64 (exact in f32).
@@ -357,7 +345,7 @@
 ;; n deterministic values in [-scale, scale).
 (def- rnd! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
   (if (fx>= i n) v
-    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64/ (f64 (fxmod x 2000)) 1000.0) 1.0))))) (rnd! v1 (fx+ i 1) n (lcg x) scale))))
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64/ (f64 (fxmod x 2000)) 1000.0) 1.0))))) (rnd! v1 (fx+ i 1) n (mh/lcg x) scale))))
 
 ;; Uploads values as dt.
 (def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
@@ -406,7 +394,7 @@
 (def- sweep-work! ((sess rt/RtSession) (w Work)) -> (list any) (!io !fs !fs-ro !net !try)
   (let* ((o (ops! sess w)) (_w (step! sess w o 64)) (_r (stats! sess t))
          (cold (sweep! sess w o 0 nil)) (st (stats! sess nil)) (warm (sweep! sess w o 0 nil)))
-    (free-all! sess (list (ops-a o) (ops-b o) (ops-bias o) (ops-d o)))
+    (mh/free-all! sess (list (ops-a o) (ops-b o) (ops-bias o) (ops-d o)))
     (list st cold warm)))
 
 ;; Gate 5 for one workload on the default daemon.
@@ -442,7 +430,7 @@
          (st (stats! sess nil))
          (t-warm (step! sess w o 100))
          (skip-lat (equal (sh/getenv-or "ALIEN_ML_SKIP_LATENCY_ASSERT" "") "1")))
-    (free-all! sess (list (ops-a o) (ops-b o) (ops-bias o) (ops-d o)))
+    (mh/free-all! sess (list (ops-a o) (ops-b o) (ops-bias o) (ops-d o)))
     (print (cat "[INFO] large-first-M (f16 silu_bias 4096^3 -> unseen M=100): first " (us1 t-first)
                 " us, unseen M=100 cold " (us1 t-cold) " us, warm " (us1 t-warm) " us; stats " (format-sexp st)))
     (check (cat "large-first-M unseen M=100: 0 stalls, 1 bucket hit: " (format-sexp st))
@@ -473,13 +461,6 @@
            (sh/write-atomic path (cat "#!/bin/sh\nexport " env "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
     path))
 
-;; Resolves ALIEN_ML_RT_BIN or the source-fingerprinted rt-build-daemon cache.
-(def- daemon () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-          ((sh/exec-p bin) bin)
-          (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Starts a CUDA daemon with env, or nil when it does not come up on CUDA.
 (def- start-cuda! ((dir str) (bin str) (name str) (env str)) -> any (!io !fs !fs-ro !net !exec !try)
   (let ((r (rt/rt-start (launcher! dir bin name env) "cuda")))
@@ -491,7 +472,7 @@
 
 ;; Gates 4 and 5 on live CUDA daemons, always stopping every started daemon on both normal and error paths.
 (def- gate-daemons! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((bin (daemon)) (cg (start-cuda! dir bin "cuda-cgraph" "ALIEN_ML_PLAN_CGRAPH=1")))
+  (let* ((bin (mh/resolve-daemon!)) (cg (start-cuda! dir bin "cuda-cgraph" "ALIEN_ML_PLAN_CGRAPH=1")))
     (if (null cg)
       (cuda-skip! "daemon gates: CUDA daemon unavailable")
       (let* ((r4 (xa-try (lambda () (gate-daemon-tbe! cg))))

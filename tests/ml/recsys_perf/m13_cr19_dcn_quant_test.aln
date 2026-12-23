@@ -11,6 +11,7 @@
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Aborts with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -19,34 +20,6 @@
 ;; Unwraps (ok . v) or aborts with who.
 (def- ok ((who str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_dcn_quant_test: " who ": " (format-sexp r)))))
-
-;; True when thunk raises an error (fail-closed guard check).
-(def- raises-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
-
-;; Locates a host tool on PATH or standard CUDA 12.8 locations, or "".
-(def- find-cuda-tool ((name str)) -> str (!fs-ro !exec !try)
-  (let ((p (sh/which name)))
-    (cond
-      ((not (null p)) p)
-      ((sh/exists-p (cat "/usr/local/cuda-12.8/bin/" name)) (cat "/usr/local/cuda-12.8/bin/" name))
-      ((sh/exists-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
-      (t ""))))
-
-;; Finds a C compiler on PATH, or "".
-(def- find-cc () -> str (!fs-ro !exec !try)
-  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
-    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
-
-;; True when CUDA is not masked off via CUDA_VISIBLE_DEVICES="".
-(def- cuda-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (not (and (stringp v) (equal v "")))))
-
-;; True when ALIEN_ML_REQUIRE_CUDA=1 is set.
-(def- cuda-required-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
-    (and (stringp v) (equal v "1"))))
 
 ;; True when ALIEN_CR19_SANITIZE=1 is set.
 (def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
@@ -57,19 +30,12 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, Contracts & 24/24 ptxas -v
 ;; ---------------------------------------------------------------------------
 
-;; Counts non-comment lines containing needle.
-(def- count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
-  (if (null ls) acc
-    (let ((tr (s/trim-left (car ls))))
-      (count-code-lines (cdr ls) needle
-                        (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
-
 ;; Verifies lib/ml/cuda_dcn_quant.aln passes --caps none with 0 !dyn and 0 bra.uni.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (read-file "lib/ml/cuda_dcn_quant.aln"))
          (ls (s/split-lines src))
-         (_nd (check "0 !dyn in cuda_dcn_quant.aln" (fx= (count-code-lines ls "!dyn" 0) 0)))
-         (_nb (check "0 bra.uni in cuda_dcn_quant.aln" (fx= (count-code-lines ls "bra.uni" 0) 0)))
+         (_nd (check "0 !dyn in cuda_dcn_quant.aln" (fx= (mh/count-code-lines ls "!dyn" 0) 0)))
+         (_nb (check "0 bra.uni in cuda_dcn_quant.aln" (fx= (mh/count-code-lines ls "bra.uni" 0) 0)))
          (probe (cat dir "/caps_probe.aln"))
          (_w (write-file probe
                (cat "(import ml.cuda_dcn_quant :as d)\n"
@@ -103,7 +69,7 @@
 
 ;; True when the CPU reference raises for the one-layer stack (cfg c, layer ly).
 (def- ref-raises-p ((c dcn/DcnQuantCfg) (sts dcn/QuantMemoryStats) (x f32-vec) (ly dcn/DcnQuantLayer)) -> bool !try
-  (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack c (list ly) sts) x))))
+  (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack c (list ly) sts) x))))
 
 ;; Pins validate-layers! exactly (oversized w-q/qparams/bias, last-element Inf qparams, bf16 layer-bias overflow,
 ;; a malformed second layer) and both sides of the bf16 bias rounding boundary (0x7F7F7FFF ok, 0x7F7F8000 raises).
@@ -134,11 +100,11 @@
            (ref-raises-p cfg-bf16 sts x-ok (dcn/make-dcnquantlayer (dcn/dcnquantlayer-w-q lyb) (dcn/dcnquantlayer-qparams lyb)
                                                          (put (make-det-f32 8 0.1 22) 4 3.40e38) 8 8)))
     (check "ref second layer NaN qparams raises"
-           (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-l2 (list ly0 ly-2nd) (dcn/dcnquantstack-stats st-l2)) x-ok))))
+           (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-l2 (list ly0 ly-2nd) (dcn/dcnquantstack-stats st-l2)) x-ok))))
     (check "pack bf16 bias 0x7F7F7FFF ok"
-           (not (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list (put (make-det-f32 8 0.1 22) 1 (bc/bits-to-f32 2139062271))))))))
+           (not (mh/fails-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list (put (make-det-f32 8 0.1 22) 1 (bc/bits-to-f32 2139062271))))))))
     (check "pack bf16 bias 0x7F7F8000 raises"
-           (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list (put (make-det-f32 8 0.1 22) 1 (bc/bits-to-f32 2139062272)))))))
+           (mh/fails-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list (put (make-det-f32 8 0.1 22) 1 (bc/bits-to-f32 2139062272)))))))
     t))
 
 ;; Verifies config validation, NaN/Inf & f16 bias overflow fail-closed, and QuantMemoryStats.
@@ -157,7 +123,7 @@
   (check "L=0 rejected" (not (dcn/dcn-quant-cfg-ok-p (dcn/make-dcnquantcfg 8 'bf16 t 1 16 0))))
   (check "L=33 rejected" (not (dcn/dcn-quant-cfg-ok-p (dcn/make-dcnquantcfg 8 'bf16 t 1 16 33))))
   (check "grid M=65535 ok" (equal (dcn/dcn-quant-grid 65535 13) (list 2 65535 1)))
-  (check "grid M=65536 raises" (raises-p (lambda () (dcn/dcn-quant-grid 65536 16))))
+  (check "grid M=65536 raises" (mh/fails-p (lambda () (dcn/dcn-quant-grid 65536 16))))
   (let* ((c8 (dcn/make-dcnquantcfg 8 'bf16 t 1 4096 16))
          (c4 (dcn/make-dcnquantcfg 4 'bf16 t 1 4096 16))
          (s8 (dcn/dcn-quant-memory-stats c8))
@@ -177,16 +143,16 @@
          (b-nan (put (make-det-f32 8 0.1 22) 2 nan-v))
          (b-ovf (put (make-det-f32 8 0.1 22) 4 70000.0))
          (b-novf (put (make-det-f32 8 0.1 22) 4 -70000.0)))
-    (check "pack NaN weight raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-nan) (list b-ok)))))
-    (check "pack Inf weight raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-inf) (list b-ok)))))
-    (check "pack NaN bias raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-nan)))))
-    (check "pack f16 +70000 bias raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-ok) (list b-ovf)))))
-    (check "pack f16 -70000 bias raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-ok) (list b-novf)))))
+    (check "pack NaN weight raises" (mh/fails-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-nan) (list b-ok)))))
+    (check "pack Inf weight raises" (mh/fails-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-inf) (list b-ok)))))
+    (check "pack NaN bias raises" (mh/fails-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-nan)))))
+    (check "pack f16 +70000 bias raises" (mh/fails-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-ok) (list b-ovf)))))
+    (check "pack f16 -70000 bias raises" (mh/fails-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-ok) (list b-novf)))))
     (let* ((b-bf-ovf (put (make-det-f32 8 0.1 22) 3 3.40e38))
            (b-bf-novf (put (make-det-f32 8 0.1 22) 5 -3.40e38))
            (b-bf-ok (put (make-det-f32 8 0.1 22) 3 3.38e38)))
-      (check "pack bf16 +3.40e38 bias raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-bf-ovf)))))
-      (check "pack bf16 -3.40e38 bias raises" (raises-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-bf-novf)))))
+      (check "pack bf16 +3.40e38 bias raises" (mh/fails-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-bf-ovf)))))
+      (check "pack bf16 -3.40e38 bias raises" (mh/fails-p (lambda () (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-bf-novf)))))
       (check "pack bf16 +3.38e38 bias ok" (fx= (length (dcn/dcnquantstack-layers (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-bf-ok)))) 1)))
     (let* ((st (dcn/dcn-quant-pack-stack-from-fp32 cfg-f16 (list w-ok) (list b-ok)))
            (st-bf (dcn/dcn-quant-pack-stack-from-fp32 cfg-bf16 (list w-ok) (list b-ok)))
@@ -202,15 +168,15 @@
            (ly-bad-b (dcn/make-dcnquantlayer (dcn/dcnquantlayer-w-q ly0) (dcn/dcnquantlayer-qparams ly0) (f32-vec-make 2 0.0) 8 8))
            (ly-ovf-b (dcn/make-dcnquantlayer (dcn/dcnquantlayer-w-q ly0) (dcn/dcnquantlayer-qparams ly0) b-ovf 8 8)))
       (check "cpu fp64 ref len == 16" (fx= (len ref) 16))
-      (check "ref f16 x0 overflow raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref st (put x-ok 2 70000.0)))))
-      (check "ref bf16 x0 overflow raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref st-bf (put x-ok 2 3.40e38)))))
-      (check "ref layer bits mismatch raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-bits) sts) x-ok))))
-      (check "ref layer D mismatch raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-d) sts) x-ok))))
-      (check "ref layer w-q len raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-wq) sts) x-ok))))
-      (check "ref layer qparams len raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-qp) sts) x-ok))))
-      (check "ref layer qparams NaN raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-nan-qp) sts) x-ok))))
-      (check "ref layer bias len raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-b) sts) x-ok))))
-      (check "ref layer bias f16 overflow raises" (raises-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-ovf-b) sts) x-ok))))))
+      (check "ref f16 x0 overflow raises" (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref st (put x-ok 2 70000.0)))))
+      (check "ref bf16 x0 overflow raises" (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref st-bf (put x-ok 2 3.40e38)))))
+      (check "ref layer bits mismatch raises" (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-bits) sts) x-ok))))
+      (check "ref layer D mismatch raises" (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-d) sts) x-ok))))
+      (check "ref layer w-q len raises" (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-wq) sts) x-ok))))
+      (check "ref layer qparams len raises" (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-qp) sts) x-ok))))
+      (check "ref layer qparams NaN raises" (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-nan-qp) sts) x-ok))))
+      (check "ref layer bias len raises" (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-bad-b) sts) x-ok))))
+      (check "ref layer bias f16 overflow raises" (mh/fails-p (lambda () (dcn/dcn-quant-cpu-fp64-ref (dcn/make-dcnquantstack cfg-f16 (list ly-ovf-b) sts) x-ok))))))
   (gate-layer-pins!)
   (print "[OK] cr19_dcn_quant_contracts (cfg/NaN/Inf/f16+bf16-overflow/layer-validation fail-closed, 4096x16 QuantMemoryStats 2x/4x)")
   t)
@@ -235,7 +201,7 @@
 
 ;; Verifies all 6 kernels across sm_80/sm_86/sm_90/sm_100 via ptxas -v (24 compiles).
 (def- gate-ptx-matrix! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((ptxas (find-cuda-tool "ptxas")))
+  (let ((ptxas (mh/find-cuda-tool "ptxas")))
     (if (equal ptxas "")
       (progn (print "[SKIP] cr19_dcn_quant_ptxas: ptxas not found") t)
       (let* ((n1 (ptxas-check-list! ptxas dir "sm_80" (dcn/dcn-quant-all-kernels-for "sm_80") 0))
@@ -497,22 +463,11 @@
       (write-file (cat dir "/" (dcn/dcnquantkspec-name k) ".ptx") (dcn/dcnquantkspec-ptx k))
       (write-klist! dir (cdr ks)))))
 
-;; Runs compute-sanitizer for each tool in tools on bpath dir --sanitize.
-(def- run-sanitizers! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!exec !try)
-  (if (null tools) t
-    (let* ((tl (car tools))
-           (cmd (if (equal tl "racecheck")
-                  (list cs "--tool" "racecheck" "--racecheck-detect-level" "info" "--error-exitcode=99" bpath dir "--sanitize")
-                  (list cs "--tool" tl "--error-exitcode=99" bpath dir "--sanitize")))
-           (rs (sh/exec-cmd cmd "")))
-      (check (cat "compute-sanitizer " tl ": " (at rs 1) " " (at rs 2)) (fx= (at rs 0) 0))
-      (run-sanitizers! cs bpath dir (cdr tools)))))
-
 ;; Writes all 6 PTX files, compiles & runs parity/traps + optional compute-sanitizer.
 ;; Returns 'ok on GPU pass, 'no-cc when no C compiler is present (so Gate 2b still runs), or 'no-cuda.
 (def- gate-gpu-driver! ((dir str)) -> sym (!io !fs !fs-ro !exec !try)
-  (let ((cc (find-cc))
-        (cs (find-cuda-tool "compute-sanitizer")))
+  (let ((cc (mh/find-cc))
+        (cs (mh/find-cuda-tool "compute-sanitizer")))
     (if (equal cc "")
       (progn (print "[SKIP] gpu_cr19_dcn_quant_driver: C compiler not found") 'no-cc)
       (let* ((_wk (write-klist! dir (dcn/dcn-quant-all-kernels-for "sm_80")))
@@ -525,7 +480,7 @@
           (print (at rr 1))
           (cond
             ((fx= code 77)
-             (if (cuda-required-p) (error "m13_cr19_dcn_quant_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
+             (if (mh/cuda-required-p) (error "m13_cr19_dcn_quant_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
                'no-cuda))
             (t
              (check (cat "driver parity+traps: " (at rr 2)) (fx= code 0))
@@ -535,7 +490,7 @@
                ((equal cs "")
                 (print "[SKIP] cr19_dcn_quant_sanitizer: compute-sanitizer not found"))
                (t
-                (run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
+                (mh/run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
                 (print "[OK] cr19_dcn_quant_sanitizer (memcheck=0, racecheck --detect-level info=0, initcheck=0, synccheck=0)")))
              'ok)))))))
 
@@ -553,14 +508,6 @@
     (let* ((k (car ks)) (nm (dcn/dcnquantkspec-name k))
            (kid (ok nm (rt/rt-kernel-load-ptx sess nm (dcn/dcnquantkspec-ptx k) (dcn/dcnquantkspec-threads k)))))
       (load-ks! sess (cdr ks) (put acc nm kid)))))
-
-;; Frees a list of device handles.
-(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-hs! sess (cdr hs)))))
-
-;; True when two f32-vecs are bit-for-bit identical across n elements.
-(def- f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t) ((not (f64= (at a i) (at b i))) nil) (t (f32-eq-p a b (fx+ i 1) n))))
 
 ;; Parses integer value after "key=" in space-separated plan info string, or -1.
 (def- parse-kv-i64 ((line str) (prefix str)) -> i64
@@ -585,14 +532,6 @@
     ((s/starts-with (car toks) prefix)
      (parse-uint-str (sub (car toks) (len prefix) (len (car toks))) 0 0))
     (t (parse-kv-go (cdr toks) prefix))))
-
-;; Resolves caller-supplied ALIEN_ML_RT_BIN or builds via source-fingerprinted rt-build-daemon.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "build-rt" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
 
 ;; Uploads a f32-vec to the daemon in dtype `dt` ('f32, 'f16, or 'bf16).
 (def- upload-dt! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
@@ -669,21 +608,21 @@
     (check (cat label " cgraph == 1: " pinfo) (fx= cg 1))
     (check (cat label " captures >= 1: " pinfo) (fx>= caps 1))
     (check (cat label " replays >= 2: " pinfo) (fx>= reps 2))
-    (check (cat label " A/B/A bit-exact") (f32-eq-p va1 va2 0 md))
-    (check (cat label " A != B") (not (f32-eq-p va1 vb 0 md)))
+    (check (cat label " A/B/A bit-exact") (mh/f32-eq-p va1 va2 0 md))
+    (check (cat label " A != B") (not (mh/f32-eq-p va1 vb 0 md)))
     (check-parity (cat label "/A") va1 ref-a 0 md atol rtol 0.0)
     (check-parity (cat label "/B") vb ref-b 0 md atol rtol 0.0)
-    (free-hs! sess oa1) (free-hs! sess ob) (free-hs! sess oa2)
+    (mh/free-all! sess oa1) (mh/free-all! sess ob) (mh/free-all! sess oa2)
     (rt/rt-plan-free sess pid)
-    (free-hs! sess (cons hxa (cons hxb hlys)))
+    (mh/free-all! sess (cons hxa (cons hxb hlys)))
     t))
 
 ;; Live CUDA-Graph A/B/A replay on L=1/3/4/8 stacked DCN-V2 plans + active_handles == 0 leak check.
 (def- gate-gpu-cgraph! () -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((bpath (resolve-daemon!))
+  (let* ((bpath (mh/resolve-daemon!))
          (sres (rt/rt-start bpath "cuda")))
     (if (not (eq (car sres) 'ok))
-      (if (cuda-required-p)
+      (if (mh/cuda-required-p)
         (error (cat "m13_cr19_dcn_quant_test: cgraph start: " (format-sexp sres)))
         (progn (print "[SKIP] cr19_dcn_quant_cgraph: CUDA daemon unavailable") nil))
       (let* ((sess (cdr sres))
@@ -913,10 +852,10 @@
       (gate-attn-util-ptrs!)
       (gate-ptx-guard-emu!)
       (gate-ptx-matrix! dir)
-      (if (cuda-enabled-p)
+      (if (mh/cuda-enabled-p)
         (let ((dr (gate-gpu-driver! dir)))
           (if (not (eq dr 'no-cuda)) (gate-gpu-cgraph!) nil))
-        (if (cuda-required-p)
+        (if (mh/cuda-required-p)
           (error "ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
           (print "[SKIP] gpu_cr19_dcn_quant: CUDA_VISIBLE_DEVICES is empty")))
       (print "M13_CR19_DCN_QUANT_PASS")

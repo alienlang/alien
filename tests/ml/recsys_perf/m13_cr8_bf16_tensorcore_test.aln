@@ -28,6 +28,7 @@
 (import ml.ptx_emit :as ptx)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (pass bool)) -> bool
@@ -41,14 +42,10 @@
 ;; Deterministic data
 ;; ---------------------------------------------------------------------------
 
-;; LCG step for deterministic data.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; n f32 values in (-scale, scale), or in [0, scale) when pos is true.
 (def- rnd ((seed i64) (n i64) (scale f64) (pos bool)) -> f32-vec
   (let (((v !f32-vec) (f32-vec-make n 0.0)))
-    (rnd-fill! v 0 n (lcg (fx+ seed 7)) scale pos)))
+    (rnd-fill! v 0 n (mh/lcg (fx+ seed 7)) scale pos)))
 
 ;; Tail loop of rnd.
 (def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64) (pos bool)) -> !f32-vec
@@ -56,7 +53,7 @@
     v
     (let* ((u (f64/ (f64 x) 2147483647.0))
            ((v1 !f32-vec) (put v i (f64* scale (if pos u (f64- (f64* 2.0 u) 1.0))))))
-      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale pos))))
+      (rnd-fill! v1 (fx+ i 1) n (mh/lcg x) scale pos))))
 
 ;; i64-vec from a list.
 (def- iv ((xs (list i64))) -> i64-vec
@@ -89,26 +86,6 @@
               (d2 (if (f64= d d) d 1.0e30)))
          (max-rel a b (fx+ i 1) (if (f64> d2 best) d2 best))))))
 
-;; Frees handles, ignoring stale ones.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
-
-;; Uploads values as dt (f32, bf16 or f16).
-(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
-  (ok (cat "upload " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v)) ((eq dt 'f16) (rt/rt-upload-f16 sess v))
-            (t (rt/rt-upload-f32 sess v)))))
-
-;; Downloads a dt handle widened exactly to f32.
-(def- down! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
-  (ok (cat "download " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h)) ((eq dt 'f16) (rt/rt-download-f16 sess h))
-            (t (rt/rt-download-f32 sess h)))))
-
-;; Live handles of a daemon (leak checks).
-(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles")))) (if (null v) -1 v)))
-
 ;; Reads integer key=value from a PLAN_INFO payload, or -1.
 (def- field ((payload str) (key str)) -> i64
   (let* ((kw (cat key "=")) (i (string-find payload kw 0)))
@@ -121,17 +98,12 @@
 ;; Gate 1: ptxas certification and kernel generator checks
 ;; ---------------------------------------------------------------------------
 
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
 ;; Assembles a PTX file for arch: every one of the n entries 0 stack / 0 spill and no warning. An optional target
 ;; [SKIP]s only when this ptxas does not know it.
 (def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (n i64) (optional bool) (what str)) -> bool (!io !exec)
   (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
          (txt (cat (at r 1) (at r 2)))
-         (zeros (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+         (zeros (mh/count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
     (cond
       ((and optional (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
        (print (cat "[SKIP] ptxas " arch ": not supported by this ptxas")))
@@ -175,8 +147,8 @@
 ;; Certifies one extracted PTX set on the four targets.
 (def- ptx-set! ((ptxas str) (dir str) (what str) (txt str) (n i64)) -> bool (!io !fs !exec !try)
   (let ((path (sh/path-join dir (cat what ".ptx"))))
-    (check (cat what ": expected " (str n) " entries, got " (str (count-sub txt ".visible .entry" 0 0)))
-           (fx= n (count-sub txt ".visible .entry" 0 0)))
+    (check (cat what ": expected " (str n) " entries, got " (str (mh/count-sub txt ".visible .entry" 0 0)))
+           (fx= n (mh/count-sub txt ".visible .entry" 0 0)))
     (check "write PTX" (sh/write-atomic path txt 384))
     (ptxas-arch! ptxas path dir "sm_80" n nil what) (ptxas-arch! ptxas path dir "sm_86" n nil what)
     (ptxas-arch! ptxas path dir "sm_90" n nil what) (ptxas-arch! ptxas path dir "sm_100" n t what)))
@@ -197,11 +169,11 @@
              (rt5 (extract! cc dir gen "rt5" "rt_cuda_tbe_fast.h" "RT_CUDA_TBE_FAST_PTX_SRC" t))
              (rt6 (extract! cc dir gen "rt6" "rt_cuda_hstu_fast.h" "RT_CUDA_HSTU_FAST_PTX_SRC" t)))
         (check "standalone CR5 / CR6 sets keep 12 entries each"
-               (and (fx= 12 (count-sub t5 ".visible .entry" 0 0)) (fx= 12 (count-sub h6 ".visible .entry" 0 0))))
+               (and (fx= 12 (mh/count-sub t5 ".visible .entry" 0 0)) (fx= 12 (mh/count-sub h6 ".visible .entry" 0 0))))
         (check "runtime view carries the CR8 entries"
-               (and (fx= 23 (count-sub rt5 ".visible .entry" 0 0)) (fx= 18 (count-sub rt6 ".visible .entry" 0 0))))
+               (and (fx= 23 (mh/count-sub rt5 ".visible .entry" 0 0)) (fx= 18 (mh/count-sub rt6 ".visible .entry" 0 0))))
         (check "Tensor-Core HSTU must issue mma.sync m16n8k16 bf16 and ldmatrix"
-               (and (fx>= (count-sub tc "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" 0 0) 48)
+               (and (fx>= (mh/count-sub tc "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" 0 0) 48)
                     (s/contains tc "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16") (s/contains tc "cp.async.cg.shared.global")))
         (check "16-bit TBE forward must use 128-bit 8-element row loads" (s/contains tbe "ld.global.nc.v4.u32"))
         (if (null ptxas)
@@ -220,7 +192,7 @@
          (txt (cat (at r 1) (at r 2))))
     (check (cat "ptxas " label " " arch ": " txt) (fx= 0 (at r 0)))
     (check (cat "ptxas " label " " arch " not clean: " txt)
-           (and (fx= 1 (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0))
+           (and (fx= 1 (mh/count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0))
                 (not (s/contains txt "arning"))))
     t))
 
@@ -265,9 +237,9 @@
 (def- bag-ids ((t i64) (hot bool) (rows i64) (x i64) (n i64) (acc (list i64))) -> (list i64)
   (cond
     ((fx= n 0) (reverse acc))
-    ((and (fx= t 1) (or hot (fx= (fxand x 1) 0))) (bag-ids t hot rows (lcg x) (fx- n 1) (cons 5 acc)))
-    ((and (not (null acc)) (fx= n 1)) (bag-ids t hot rows (lcg x) 0 (cons (car (reverse acc)) acc)))
-    (t (bag-ids t hot rows (lcg x) (fx- n 1) (cons (fxmod (fxshr x 4) rows) acc)))))
+    ((and (fx= t 1) (or hot (fx= (fxand x 1) 0))) (bag-ids t hot rows (mh/lcg x) (fx- n 1) (cons 5 acc)))
+    ((and (not (null acc)) (fx= n 1)) (bag-ids t hot rows (mh/lcg x) 0 (cons (car (reverse acc)) acc)))
+    (t (bag-ids t hot rows (mh/lcg x) (fx- n 1) (cons (fxmod (fxshr x 4) rows) acc)))))
 
 ;; Lookups of every bag tb = t * B + b in table-major order: (offsets . ids), lengths 0..8, every third empty.
 (def- csr ((nt i64) (b i64) (rows i64) (hot bool) (tb i64) (x i64) (offs (list i64)) (ids (list i64)))
@@ -275,16 +247,16 @@
   (if (fx>= tb (fx* nt b))
     (cons (reverse offs) ids)
     (let* ((n (if (fx= (fxmod tb 3) 2) 0 (fx+ 1 (fxmod (fxshr x 8) 8))))
-           (bag (bag-ids (fx/ tb b) hot rows (lcg (fx+ x tb)) n nil))
+           (bag (bag-ids (fx/ tb b) hot rows (mh/lcg (fx+ x tb)) n nil))
            (ids2 (append ids bag)))
-      (csr nt b rows hot (fx+ tb 1) (lcg x) (cons (length ids2) offs) ids2))))
+      (csr nt b rows hot (fx+ tb 1) (mh/lcg x) (cons (length ids2) offs) ids2))))
 
 ;; TBE problem shape and host data shared by both daemons.
 (struct Tbe (dt sym) (nt i64) (rows i64) (b i64) (d i64) (offs (list i64)) (ids (list i64)))
 
 ;; Builds the CSR for 3 tables of 61 rows with b bags per table.
 (def- tbe-prob ((dt sym) (d i64) (seed i64) (b i64) (hot bool)) -> Tbe
-  (let ((c (csr 3 b 61 hot 0 (lcg seed) (list 0) nil)))
+  (let ((c (csr 3 b 61 hot 0 (mh/lcg seed) (list 0) nil)))
     (make-tbe dt 3 61 b d (car c) (cdr c))))
 
 ;; Handles of one daemon's copy of a TBE problem.
@@ -295,7 +267,7 @@
 (def- tbe-upload! ((sess rt/RtSession) (p Tbe)) -> TDev (!io !fs !net !try)
   (let* ((nt (tbe-nt p)) (rows (tbe-rows p)) (d (tbe-d p)) (l (length (tbe-ids p))))
     (make-tdev sess
-               (up! sess (tbe-dt p) (rnd (fx+ d 11) (fx* (fx* nt rows) d) 0.5 nil))
+               (mh/up! sess (tbe-dt p) (rnd (fx+ d 11) (fx* (fx* nt rows) d) 0.5 nil))
                (ok "upload acc" (rt/rt-upload-f32 sess (rnd (fx+ d 12) (fx* nt rows) 0.01 t)))
                (ok "upload ro" (rt/rt-upload-i64 sess (iv (list 0 rows (fx* 2 rows) (fx* 3 rows)))))
                (ok "upload bo" (rt/rt-upload-i64 sess (iv (tbe-offs p))))
@@ -307,7 +279,7 @@
 
 ;; Frees every handle of a TDev.
 (def- tdev-free! ((v TDev)) -> bool (!io !net !try)
-  (free-all! (tdev-sess v) (list (tdev-w v) (tdev-acc v) (tdev-ro v) (tdev-bo v) (tdev-idx v) (tdev-bo32 v)
+  (mh/free-all! (tdev-sess v) (list (tdev-w v) (tdev-acc v) (tdev-ro v) (tdev-bo v) (tdev-idx v) (tdev-bo32 v)
                                  (tdev-idx32 v) (tdev-psw v) (tdev-dout v))))
 
 ;; Compares one CPU / CUDA handle pair bytewise (and reports the max relative error on a mismatch).
@@ -316,7 +288,7 @@
          (bg (ok (cat label " cuda bytes") (rt/rt-download-bytes (tdev-sess g) hg))))
     (if (equal bc bg) t
       (check (cat label ": not bit-identical, max rel err "
-                  (str (max-rel (down! (tdev-sess g) dt hg) (down! (tdev-sess c) dt hc) 0 0.0)))
+                  (str (max-rel (mh/down! (tdev-sess g) dt hg) (mh/down! (tdev-sess c) dt hc) 0 0.0)))
              nil))))
 
 ;; One TBE_FWD call on one daemon; returns the output handle.
@@ -332,8 +304,8 @@
          (hc (tbe-fwd-run! label p c mode wtd narrow))
          (hg (tbe-fwd-run! label p g mode wtd narrow))
          (bit (tbe-same! label 'f32 c g hc hg)))
-    (free-all! (tdev-sess c) (list hc))
-    (free-all! (tdev-sess g) (list hg))
+    (mh/free-all! (tdev-sess c) (list hc))
+    (mh/free-all! (tdev-sess g) (list hg))
     bit))
 
 ;; n in-place TBE_BWD_ADAGRAD steps on one daemon.
@@ -402,7 +374,7 @@
 
 ;; n lengths in [1, s] (deterministic).
 (def- rnd-lens ((seed i64) (n i64) (s i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) acc (rnd-lens (lcg seed) (fx- n 1) s (cons (fx+ 1 (fxmod (fx/ seed 13) s)) acc))))
+  (if (fx<= n 0) acc (rnd-lens (mh/lcg seed) (fx- n 1) s (cons (fx+ 1 (fxmod (fx/ seed 13) s)) acc))))
 
 ;; One bf16 HSTU case: bias 0 none, 1 rel (bias_H = H), 2 rel (bias_H = 1); bad-t picks the tensor (0 Q, 1 K, 2 V,
 ;; 3 dO, -1 none) that gets a NaN (bad-k 1) or +Inf (bad-k 2) at element bad-at.
@@ -426,7 +398,7 @@
 
 ;; Uploads one bf16 operand (seed, scale), poisoned when the case targets tensor k.
 (def- hc-up! ((sess rt/RtSession) (c Hc) (n i64) (seed i64) (scale f64) (k i64)) -> i64 (!io !fs !net !try)
-  (up! sess 'bf16 (rnd-bad seed n scale (if (fx= (hc-bad-t c) k) (hc-bad-at c) -1) (hc-bad-k c))))
+  (mh/up! sess 'bf16 (rnd-bad seed n scale (if (fx= (hc-bad-t c) k) (hc-bad-at c) -1) (hc-bad-k c))))
 
 ;; Uploads a case (bf16 Q / K / V / dO, f32 rel bias, i64 offsets).
 (def- hc-upload! ((sess rt/RtSession) (c Hc)) -> Hu (!io !fs !net !try)
@@ -439,7 +411,7 @@
 
 ;; Frees every handle of a Hu.
 (def- hu-free! ((u Hu)) -> bool (!io !net !try)
-  (free-all! (hu-sess u) (list (hu-q u) (hu-k u) (hu-v u) (hu-offs u) (hu-dout u) (hu-bias u))))
+  (mh/free-all! (hu-sess u) (list (hu-q u) (hu-k u) (hu-v u) (hu-offs u) (hu-dout u) (hu-bias u))))
 
 ;; HSTU_ATTN_FWD of a case: (bf16 output widened, raw bytes).
 (def- hc-fwd! ((c Hc) (u Hu)) -> (pair f32-vec any) (!io !fs-ro !net !try)
@@ -447,9 +419,9 @@
          (h (ok "HSTU_ATTN_FWD" (rt/rt-hstu-attn-fwd sess (hu-q u) (hu-k u) (hu-v u) (hu-offs u) (hu-bias-opt u) (hc-b c)
                                                      (hc-tl c) (hc-h c) (hc-d c) (hc-s c) (hc-code c) 0.125 (hc-norm c)
                                                      (hc-causal c))))
-         (o (down! sess 'bf16 h))
+         (o (mh/down! sess 'bf16 h))
          (raw (ok "bytes" (rt/rt-download-bytes sess h))))
-    (free-all! sess (list h))
+    (mh/free-all! sess (list h))
     (cons o raw)))
 
 ;; HSTU_ATTN_BWD of a case: (packed f32 [dQ | dK | dV | d_bias], raw bytes).
@@ -460,7 +432,7 @@
                                                      (hc-norm c) (hc-causal c))))
          (g (ok "download" (rt/rt-download-f32 sess h)))
          (raw (ok "bytes" (rt/rt-download-bytes sess h))))
-    (free-all! sess (list h))
+    (mh/free-all! sess (list h))
     (cons g raw)))
 
 ;; Number of NaN entries.
@@ -518,13 +490,13 @@
 
 ;; Swaps a Hu's offsets for raw little-endian i64 bytes (hex).
 (def- hu-raw-offs! ((u Hu) (hex str)) -> Hu (!io !fs !net !try)
-  (let ((_f (free-all! (hu-sess u) (list (hu-offs u)))))
+  (let ((_f (mh/free-all! (hu-sess u) (list (hu-offs u)))))
     (make-hu (hu-sess u) (hu-q u) (hu-k u) (hu-v u) (ok "raw offs" (rt/rt-upload-bytes (hu-sess u) "i64" 2 (s/hex-to-bytes hex)))
              (hu-bias u) (hu-dout u))))
 
 ;; Swaps a Hu's offsets for a host list (malformed layouts the CPU op rejects).
 (def- hu-offs! ((u Hu) (offs (list i64))) -> Hu (!io !fs !net !try)
-  (let ((_f (free-all! (hu-sess u) (list (hu-offs u)))))
+  (let ((_f (mh/free-all! (hu-sess u) (list (hu-offs u)))))
     (make-hu (hu-sess u) (hu-q u) (hu-k u) (hu-v u) (ok "offs" (rt/rt-upload-i64 (hu-sess u) (iv offs))) (hu-bias u)
              (hu-dout u))))
 
@@ -547,7 +519,7 @@
            (and (zero-span (car ft) (fx* 10 row) (fx* 30 row)) (zero-span (car ft) (fx* 35 row) (fx* 40 row))))
     (check "malformed: valid rows were written" (not (zero-span (car ft) 0 row)))
     (check "wrapping offsets: outputs are all zero" (and w1 w2))
-    (check "daemon healthy after wrapping offsets" (fx>= (live tc) 0))
+    (check "daemon healthy after wrapping offsets" (fx>= (mh/live-handles tc) 0))
     (print "[PASS] malformed / wrapping offsets: skipped and uncovered rows stay zero, no CUDA fault")
     t))
 
@@ -568,16 +540,10 @@
 ;; Gate 2c: bf16 / f16 GEMM, BMM and cuBLASLt epilogues (Tensor-Core math, f32 accumulate)
 ;; ---------------------------------------------------------------------------
 
-;; Sends one raw V1 line and returns the payload of its "OK <id> <payload>" reply; any other reply fails.
-(def- raw! ((sess rt/RtSession) (line str)) -> str (!io !net !try)
-  (let ((r (s/trim (ok line (rt/rt-raw-rpc sess (cat "V1 7 " line))))))
-    (check (cat line ": " r) (or (equal r "OK 7") (s/starts-with r "OK 7 ")))
-    (if (equal r "OK 7") "" (s/trim (sub r 5 (len r))))))
-
 ;; One LT_GEMM (row-major D[M,N] = A[M,K] B[K,N] + epilogue) into the preallocated d.
 (def- lt! ((sess rt/RtSession) (ep str) (a i64) (b i64) (d i64) (m i64) (n i64) (k i64) (bias i64)) -> bool
   (!io !net !try)
-  (let ((_r (raw! sess (string-join (list "LT_GEMM" ep (str a) (str b) (str d) (str m) (str n) (str k) "0" "0" (str bias) "0")
+  (let ((_r (mh/raw! sess (string-join (list "LT_GEMM" ep (str a) (str b) (str d) (str m) (str n) (str k) "0" "0" (str bias) "0")
                                     " "))))
     t))
 
@@ -610,13 +576,13 @@
 
 ;; One epilogue case: LT_GEMM on dt inputs against the f64 reference of the rounded inputs.
 (def- lt-case! ((gpu rt/RtSession) (dt sym) (ep str) (act sym) (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((ha (up! gpu dt (rnd 31 (fx* m k) 1.0 nil))) (hb (up! gpu dt (rnd 32 (fx* k n) 0.2 nil)))
-         (hbias (up! gpu dt (rnd 33 n 1.0 nil))) (hd (up! gpu dt (f32-vec-make (fx* m n) 0.0)))
-         (want (ref-gemm (down! gpu dt ha) (down! gpu dt hb) (down! gpu dt hbias) m n k act))
+  (let* ((ha (mh/up! gpu dt (rnd 31 (fx* m k) 1.0 nil))) (hb (mh/up! gpu dt (rnd 32 (fx* k n) 0.2 nil)))
+         (hbias (mh/up! gpu dt (rnd 33 n 1.0 nil))) (hd (mh/up! gpu dt (f32-vec-make (fx* m n) 0.0)))
+         (want (ref-gemm (mh/down! gpu dt ha) (mh/down! gpu dt hb) (mh/down! gpu dt hbias) m n k act))
          (_g (lt! gpu ep ha hb hd m n k (if (equal ep "none") 0 hbias)))
-         (got (down! gpu dt hd))
+         (got (mh/down! gpu dt hd))
          (err (max-rel got want 0 0.0)))
-    (free-all! gpu (list ha hb hbias hd))
+    (mh/free-all! gpu (list ha hb hbias hd))
     (check (cat "LT_GEMM " (str dt) " " ep ": max rel err " (str err)) (f64< err 2.0e-2))
     (print (cat "[PASS] LT_GEMM " (str dt) " " ep " " (str m) "x" (str n) "x" (str k) ": max rel err " (str err)
                 " vs the f64 reference"))
@@ -625,24 +591,24 @@
 ;; bf16 GEMM and BMM (Tensor-Core cuBLAS / cuBLASLt routes) against the reference, then a CUDA Graph capturing
 ;; LT_GEMM silu_bias + BMM that must replay bit-identically to the eager calls.
 (def- gemm-bmm! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((ha (up! gpu 'bf16 (rnd 41 (fx* 64 128) 1.0 nil))) (hb (up! gpu 'bf16 (rnd 42 (fx* 128 96) 0.2 nil)))
+  (let* ((ha (mh/up! gpu 'bf16 (rnd 41 (fx* 64 128) 1.0 nil))) (hb (mh/up! gpu 'bf16 (rnd 42 (fx* 128 96) 0.2 nil)))
          (hg (ok "GEMM" (rt/rt-gemm gpu ha hb 64 96 128 nil nil)))
-         (eg (max-rel (down! gpu 'bf16 hg) (ref-gemm (down! gpu 'bf16 ha) (down! gpu 'bf16 hb) (f32-vec-make 96 0.0) 64 96 128 'none) 0 0.0))
-         (x (up! gpu 'bf16 (rnd 43 (fx* 3 (fx* 32 48)) 1.0 nil))) (y (up! gpu 'bf16 (rnd 44 (fx* 3 (fx* 48 40)) 0.3 nil)))
+         (eg (max-rel (mh/down! gpu 'bf16 hg) (ref-gemm (mh/down! gpu 'bf16 ha) (mh/down! gpu 'bf16 hb) (f32-vec-make 96 0.0) 64 96 128 'none) 0 0.0))
+         (x (mh/up! gpu 'bf16 (rnd 43 (fx* 3 (fx* 32 48)) 1.0 nil))) (y (mh/up! gpu 'bf16 (rnd 44 (fx* 3 (fx* 48 40)) 0.3 nil)))
          (hm (ok "BMM" (rt/rt-bmm gpu x y 3 32 40 48 nil nil)))
-         (em (bmm-err (down! gpu 'bf16 x) (down! gpu 'bf16 y) (down! gpu 'bf16 hm) 0 0.0))
-         (hbias (up! gpu 'bf16 (rnd 45 96 1.0 nil))) (hd (up! gpu 'bf16 (f32-vec-make (fx* 64 96) 0.0)))
+         (em (bmm-err (mh/down! gpu 'bf16 x) (mh/down! gpu 'bf16 y) (mh/down! gpu 'bf16 hm) 0 0.0))
+         (hbias (mh/up! gpu 'bf16 (rnd 45 96 1.0 nil))) (hd (mh/up! gpu 'bf16 (f32-vec-make (fx* 64 96) 0.0)))
          (_e (lt! gpu "silu_bias" ha hb hd 64 96 128 hbias))
          (eager (ok "eager" (rt/rt-download-bytes gpu hd))) (eager-m (ok "eager bmm" (rt/rt-download-bytes gpu hm)))
-         (hd2 (up! gpu 'bf16 (f32-vec-make (fx* 64 96) 0.0)))
-         (_b (raw! gpu "CGRAPH_BEGIN"))
+         (hd2 (mh/up! gpu 'bf16 (f32-vec-make (fx* 64 96) 0.0)))
+         (_b (mh/raw! gpu "CGRAPH_BEGIN"))
          (_l (lt! gpu "silu_bias" ha hb hd2 64 96 128 hbias))
          (hm2 (ok "BMM in capture" (rt/rt-bmm gpu x y 3 32 40 48 nil nil)))
-         (gid (raw! gpu "CGRAPH_END"))
-         (_r (raw! gpu (cat "CGRAPH_RUN " gid " 1 3")))
+         (gid (mh/raw! gpu "CGRAPH_END"))
+         (_r (mh/raw! gpu (cat "CGRAPH_RUN " gid " 1 3")))
          (same (and (equal eager (ok "replay" (rt/rt-download-bytes gpu hd2))) (equal eager-m (ok "replay bmm" (rt/rt-download-bytes gpu hm2))))))
-    (raw! gpu (cat "CGRAPH_FREE " gid))
-    (free-all! gpu (list ha hb hg x y hm hbias hd hd2 hm2))
+    (mh/raw! gpu (cat "CGRAPH_FREE " gid))
+    (mh/free-all! gpu (list ha hb hg x y hm hbias hd hd2 hm2))
     (check (cat "bf16 GEMM max rel err " (str eg)) (f64< eg 2.0e-2))
     (check (cat "bf16 BMM max rel err " (str em)) (f64< em 2.0e-2))
     (check "captured LT_GEMM silu_bias + bf16 BMM replay bit-identical to eager" same)
@@ -707,8 +673,8 @@
          (o1 (ok "PLAN_RUN" (rt/rt-plan-run gpu plan ins nil)))
          (o2 (ok "PLAN_RUN" (rt/rt-plan-run gpu plan ins nil)))
          (same (equal (ok "y1" (rt/rt-download-bytes gpu (car o1))) (ok "y2" (rt/rt-download-bytes gpu (car o2)))))
-         (y (down! gpu dt (car o1))))
-    (free-all! gpu (append o1 o2))
+         (y (mh/down! gpu dt (car o1))))
+    (mh/free-all! gpu (append o1 o2))
     (ok "PLAN_FREE" (rt/rt-plan-free gpu plan))
     (check (cat "LayerNorm " (str dt) " replay not bit-identical") same)
     y))
@@ -728,16 +694,16 @@
 ;; where the f64 statistics differ in their last bit and the f32 result sits on a 16-bit rounding tie).
 (def- ln-case! ((gpu rt/RtSession) (k32 i64) (dt sym) (n i64) (d i64) (biased bool) (bad i64)) -> bool
   (!io !fs !fs-ro !net !try)
-  (let* ((hx (up! gpu dt (rnd-bad (fx+ d 51) (fx* n d) 3.0 (if (fx> bad 0) (fx+ d 3) -1) bad))) (hw (up! gpu dt (rnd 52 d 1.5 nil))) (hb (up! gpu dt (rnd 53 d 0.5 nil)))
-         (xf (down! gpu dt hx)) (wf (down! gpu dt hw)) (bf (down! gpu dt hb))
-         (gx (up! gpu 'f32 xf)) (gw (up! gpu 'f32 wf)) (gb (up! gpu 'f32 bf))
+  (let* ((hx (mh/up! gpu dt (rnd-bad (fx+ d 51) (fx* n d) 3.0 (if (fx> bad 0) (fx+ d 3) -1) bad))) (hw (mh/up! gpu dt (rnd 52 d 1.5 nil))) (hb (mh/up! gpu dt (rnd 53 d 0.5 nil)))
+         (xf (mh/down! gpu dt hx)) (wf (mh/down! gpu dt hw)) (bf (mh/down! gpu dt hb))
+         (gx (mh/up! gpu 'f32 xf)) (gw (mh/up! gpu 'f32 wf)) (gb (mh/up! gpu 'f32 bf))
          (y16 (ln-run! gpu (k16! gpu dt d biased) dt n d 1.0e-5 biased (if biased (list hx hw hb) (list hx hw))))
          (y32 (ln-run! gpu k32 'f32 n d 1.0e-5 biased (if biased (list gx gw gb) (list gx gw))))
-         (h32 (up! gpu dt y32)) (want (down! gpu dt h32))
+         (h32 (mh/up! gpu dt y32)) (want (mh/down! gpu dt h32))
          (dd (ulp-diff y16 want 0 0 0.0))
          (lab (cat "LayerNorm " (str dt) (if biased " bias" "") " " (str n) "x" (str d)
                    (cond ((fx= bad 1) " (NaN row)") ((fx= bad 2) " (Inf row)") (t "")))))
-    (free-all! gpu (list hx hw hb gx gw gb h32))
+    (mh/free-all! gpu (list hx hw hb gx gw gb h32))
     (check (cat lab ": " (str (car dd)) " elements differ, worst " (str (cdr dd))) (f64< (cdr dd) (if (eq dt 'bf16) 1.6e-2 2.0e-3)))
     (check (cat lab ": more than 1 in 1000 elements differ from the rounded f32 kernel") (fx<= (fx* 1000 (car dd)) (fx* n d)))
     (print (cat "[PASS] " lab ": " (str (- (fx* n d) (car dd))) "/" (str (fx* n d))
@@ -804,22 +770,22 @@
 
 ;; The bf16 rounding of n host values in (-scale, scale), widened back to f32 (shared by the f32 and bf16 stacks).
 (def- rounded! ((sess rt/RtSession) (seed i64) (n i64) (scale f64)) -> f32-vec (!io !fs !fs-ro !net !try)
-  (let* ((hb (up! sess 'bf16 (rnd seed n scale nil))) (v (down! sess 'bf16 hb)))
-    (free-all! sess (list hb))
+  (let* ((hb (mh/up! sess 'bf16 (rnd seed n scale nil))) (v (mh/down! sess 'bf16 hb)))
+    (mh/free-all! sess (list hb))
     v))
 
 ;; Uploads one stack in dt from the shared rounded host data.
 (def- stk-up! ((sess rt/RtSession) (dt sym)) -> Stk (!io !fs !fs-ro !net !try)
-  (make-stk dt (up! sess dt (rounded! sess 61 (fx* (stk-r) 64) 0.8)) (ok "acc" (rt/rt-upload-f32 sess (f32-vec-make (stk-r) 0.0)))
-            (ok "ro" (rt/rt-upload-i64 sess (iv (list 0 (stk-r))))) (up! sess dt (rounded! sess 62 64 1.0))
-            (up! sess dt (rounded! sess 63 64 0.2)) (up! sess dt (rounded! sess 64 (fx* 64 (stk-f)) 0.15))
-            (up! sess dt (rounded! sess 65 (stk-f) 0.3)) (up! sess dt (rounded! sess 66 (fx* (stk-f) 64) 0.1))
+  (make-stk dt (mh/up! sess dt (rounded! sess 61 (fx* (stk-r) 64) 0.8)) (ok "acc" (rt/rt-upload-f32 sess (f32-vec-make (stk-r) 0.0)))
+            (ok "ro" (rt/rt-upload-i64 sess (iv (list 0 (stk-r))))) (mh/up! sess dt (rounded! sess 62 64 1.0))
+            (mh/up! sess dt (rounded! sess 63 64 0.2)) (mh/up! sess dt (rounded! sess 64 (fx* 64 (stk-f)) 0.15))
+            (mh/up! sess dt (rounded! sess 65 (stk-f) 0.3)) (mh/up! sess dt (rounded! sess 66 (fx* (stk-f) 64) 0.1))
             (sload! sess "cast" (cast-ast dt)) (kload! sess "ln" (lw/ln-warp-fwd-ast-dt t dt))
             (sload! sess "act" (bias-silu-ast dt))))
 
 ;; Frees a stack's resident handles.
 (def- stk-free! ((sess rt/RtSession) (k Stk)) -> bool (!io !net !try)
-  (free-all! sess (list (stk-w k) (stk-acc k) (stk-ro k) (stk-lnw k) (stk-lnb k) (stk-w1 k) (stk-b1 k) (stk-w2 k))))
+  (mh/free-all! sess (list (stk-w k) (stk-acc k) (stk-ro k) (stk-lnw k) (stk-lnb k) (stk-w1 k) (stk-b1 k) (stk-w2 k))))
 
 ;; Words (bf16) or elements (f32) of an n-element stage buffer.
 (def- stk-units ((k Stk) (n i64)) -> i64
@@ -871,7 +837,7 @@
 ;; Ids of bag i (4 per bag; bag i % 64 == 0 hits row 7 four times).
 (def- feed-ids ((i i64) (x i64) (acc (list i64))) -> (list i64)
   (if (fx>= i (fx* 4 (stk-n))) (reverse acc)
-    (feed-ids (fx+ i 1) (lcg x) (cons (if (fx= (fxmod (fx/ i 4) 64) 0) 7 (fxmod (fxshr x 5) (stk-r))) acc))))
+    (feed-ids (fx+ i 1) (mh/lcg x) (cons (if (fx= (fxmod (fx/ i 4) 64) 0) 7 (fxmod (fxshr x 5) (stk-r))) acc))))
 
 ;; Multiples of step: 0, step, ..., n * step.
 (def- steps ((i i64) (n i64) (step i64) (acc (list i64))) -> (list i64)
@@ -879,14 +845,14 @@
 
 ;; Uploads one feed (dO in dt).
 (def- feed-up! ((sess rt/RtSession) (dt sym)) -> Feed (!io !fs !fs-ro !net !try)
-  (make-feed (ok "ids" (rt/rt-upload-i64 sess (iv (feed-ids 0 (lcg 71) nil))))
+  (make-feed (ok "ids" (rt/rt-upload-i64 sess (iv (feed-ids 0 (mh/lcg 71) nil))))
              (ok "bags" (rt/rt-upload-i64 sess (iv (steps 0 (stk-n) 4 nil))))
              (ok "seqs" (rt/rt-upload-i64 sess (iv (steps 0 (stk-b) (stk-t) nil))))
-             (up! sess dt (rounded! sess 72 (fx* (stk-n) 64) 0.5))))
+             (mh/up! sess dt (rounded! sess 72 (fx* (stk-n) 64) 0.5))))
 
 ;; Frees a feed.
 (def- feed-free! ((sess rt/RtSession) (f Feed)) -> bool (!io !net !try)
-  (free-all! sess (list (feed-idx f) (feed-bo f) (feed-so f) (feed-dout f))))
+  (mh/free-all! sess (list (feed-idx f) (feed-bo f) (feed-so f) (feed-dout f))))
 
 ;; Runs a plan n times: returns the last outputs (earlier ones freed) and checks consecutive replays agree bitwise
 ;; when same is true (the inference plan; the train plan updates its table every step).
@@ -898,7 +864,7 @@
         (check "bf16 stack replay not bit-identical"
                (equal (ok "a" (rt/rt-download-bytes sess (car prev))) (ok "b" (rt/rt-download-bytes sess (car outs)))))
         t)
-      (free-all! sess prev)
+      (mh/free-all! sess prev)
       (stk-replay! sess plan ins (fx- n 1) outs same))))
 
 ;; Runs the inference plan (8 replays) and the train plan (4 steps) of one stack: (inference output, table after the
@@ -907,15 +873,15 @@
   (let* ((k (stk-up! sess dt)) (f (feed-up! sess dt))
          (pi (ok "PLAN_CREATE infer" (rt/rt-plan-create sess 3 '(9) (stk-fwd-lines k))))
          (oi (stk-replay! sess pi (list (feed-idx f) (feed-bo f) (feed-so f)) 8 nil t))
-         (y (down! sess dt (car oi)))
+         (y (mh/down! sess dt (car oi)))
          (ii (ok "PLAN_INFO" (rt/rt-plan-info sess pi)))
          (pt (ok "PLAN_CREATE train" (rt/rt-plan-create sess 4 '(9 16) (stk-train-lines k))))
          (ot (stk-replay! sess pt (list (feed-idx f) (feed-bo f) (feed-so f) (feed-dout f)) 4 nil nil))
          (it (ok "PLAN_INFO" (rt/rt-plan-info sess pt)))
-         (w (down! sess dt (stk-w k))))
+         (w (mh/down! sess dt (stk-w k))))
     (check (cat (str dt) " infer plan graph: " ii) (and (fx= (field ii "captures") 1) (fx>= (field ii "replays") 7)))
     (check (cat (str dt) " train plan graph: " it) (and (fx= (field it "captures") 1) (fx>= (field it "replays") 3)))
-    (free-all! sess (append oi ot))
+    (mh/free-all! sess (append oi ot))
     (ok "free" (rt/rt-plan-free sess pi))
     (ok "free" (rt/rt-plan-free sess pt))
     (stk-free! sess k)
@@ -943,15 +909,15 @@
 
 ;; Every live gate, with leak checks on both daemons.
 (def- live-suite! ((cpu rt/RtSession) (gpu rt/RtSession) (cr6 rt/RtSession) (only str)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((l0c (live cpu))
-         (l0g (live gpu)))
+  (let* ((l0c (mh/live-handles cpu))
+         (l0g (mh/live-handles gpu)))
     (if (want only "tbe") (check "16-bit TBE suite" (tbe-suite! cpu gpu)) t)
     (if (want only "hstu") (check "Tensor-Core HSTU suite" (hstu-suite! cpu gpu cr6)) t)
     (if (want only "gemm") (check "bf16 GEMM suite" (gemm-suite! gpu)) t)
     (if (want only "ln") (check "bf16 LayerNorm suite" (ln-suite! gpu)) t)
     (if (want only "e2e") (check "bf16 end-to-end suite" (e2e-suite! gpu)) t)
-    (check (cat "CPU handle leak " (str l0c) " -> " (str (live cpu))) (fx= l0c (live cpu)))
-    (check (cat "CUDA handle leak " (str l0g) " -> " (str (live gpu))) (fx= l0g (live gpu)))
+    (check (cat "CPU handle leak " (str l0c) " -> " (str (mh/live-handles cpu))) (fx= l0c (mh/live-handles cpu)))
+    (check (cat "CUDA handle leak " (str l0g) " -> " (str (mh/live-handles gpu))) (fx= l0g (mh/live-handles gpu)))
     (print (cat "[PASS] zero leaked handles (cpu " (str l0c) ", cuda " (str l0g) ")"))
     t))
 
@@ -979,14 +945,6 @@
     (rt/rt-stop cr6)
     (check (cat "live suite: " (str (at r 1))) (eq (at r 0) 'ok))))
 
-;; Resolves only a caller-supplied executable or the source-fingerprinted build cache.
-(def- daemon () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Runs every gate with scratch cleanup even on a failing assertion.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr8-bf16"))
@@ -994,7 +952,7 @@
                       (ptx-gate! dir)
                       (ln-gate! dir)
                       (if (equal (sh/getenv-or "ALIEN_ML_CR8_GPU" "0") "1")
-                        (live! (daemon) dir)
+                        (live! (mh/resolve-daemon!) dir)
                         (print "[SKIP] live CUDA bf16 parity: set ALIEN_ML_CR8_GPU=1 within an exclusive GPU allocation"))))))
     (sh/rm-rf dir)
     (check (str (at r 1)) (eq (at r 0) 'ok))

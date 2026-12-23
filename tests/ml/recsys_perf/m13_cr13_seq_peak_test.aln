@@ -36,6 +36,7 @@
 (import ml.math_pure :as mp)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a label.
 (def- check ((label str) (pass bool)) -> bool
@@ -44,11 +45,6 @@
 ;; Unwraps (ok . v) or raises with the error payload.
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr13_seq_peak_test " label ": " (format-sexp r)))))
-
-;; Counts non-overlapping occurrences of needle in hay from pos.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; Absolute value.
 (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -100,7 +96,7 @@
 (def- dyn-lines ((ls (list str)) (acc i64)) -> i64
   (cond ((null ls) acc)
         ((s/starts-with (s/trim (car ls)) ";") (dyn-lines (cdr ls) acc))
-        (t (dyn-lines (cdr ls) (fx+ acc (count-sub (car ls) (cat "!" "dyn") 0 0))))))
+        (t (dyn-lines (cdr ls) (fx+ acc (mh/count-sub (car ls) (cat "!" "dyn") 0 0))))))
 
 ;; True when thunk f raises.
 (def- raises-p ((f (fn () any !try))) -> bool !try
@@ -202,19 +198,11 @@
   (print "[PASS] Gate 1c: strict-f32 LT_GEMM gate (CR10 boundaries; DLRM / MTML >= 2^27 GEMMs stay on the GEMM verb)")
   t)
 
-;; Finds ptxas in PATH or the standard CUDA toolkit directories.
-(def- find-ptxas () -> (? str) (!fs-ro !exec)
-  (let ((p (sh/which "ptxas")))
-    (cond ((not (null p)) p)
-          ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
-          ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
-          (t nil))))
-
 ;; Certifies one PTX module on arch: every entry 0 stack / 0 spill, no warnings.
 (def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (entries i64) (what str)) -> bool (!io !exec)
   (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
          (txt (cat (at r 1) (at r 2)))
-         (zeros (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+         (zeros (mh/count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
     (cond
       ((and (equal arch "sm_100") (not (fx= 0 (at r 0))) (s/contains txt "not defined"))
        (print (cat "[SKIP] ptxas " arch " " what ": target not supported")))
@@ -252,7 +240,7 @@
   (caps-none! dir)
   (fail-closed!)
   (lt-gate!)
-  (let ((ptxas (find-ptxas)))
+  (let ((ptxas (mh/find-ptxas-opt)))
     (if (null ptxas)
       (print "[SKIP] Gate 1d: ptxas not found")
       (print (cat "[PASS] Gate 1d: ptxas -v 0-stack / 0-spill / 0-warnings on sm_80/86/90/100 for "
@@ -263,51 +251,23 @@
 ;; Gate 2 plumbing: data, uploads, kernels, launches
 ;; ---------------------------------------------------------------------------
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; n values (k + 64 off) / 64 for k in [-span, span]: exact in bf16 and f16 while |k + 64 off| <= 256.
 (def- hdata ((seed i64) (n i64) (span i64) (off f64)) -> f32-vec
-  (hdata-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 101)) span off))
+  (hdata-fill! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 101)) span off))
 
 ;; Tail loop of hdata.
 (def- hdata-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (span i64) (off f64)) -> !f32-vec
   (if (fx>= i n) v
     (let (((v1 !f32-vec) (put v i (f64+ off (f64* 0.015625 (f64 (fx- (fxmod (fxshr x 7) (fx+ 1 (fx* 2 span))) span)))))))
-      (hdata-fill! v1 (fx+ i 1) n (lcg x) span off))))
-
-;; Uploads host values as dt.
-(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
-  (ok (cat "upload " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v)) ((eq dt 'f16) (rt/rt-upload-f16 sess v)) (t (rt/rt-upload-f32 sess v)))))
-
-;; Downloads a dt handle widened to f32.
-(def- down! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
-  (ok (cat "download " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h)) ((eq dt 'f16) (rt/rt-download-f16 sess h)) (t (rt/rt-download-f32 sess h)))))
+      (hdata-fill! v1 (fx+ i 1) n (mh/lcg x) span off))))
 
 ;; A device buffer of n dt elements filled with v.
 (def- fill! ((sess rt/RtSession) (dt sym) (n i64) (v f64)) -> i64 (!io !net !try)
   (ok "FILL" (rt/rt-fill sess (str dt) n v)))
 
-;; Frees handles.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
-
-;; Live daemon handles.
-(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles")))) (if (null v) -1 v)))
-
-;; Sends one raw V1 line and returns its payload.
-(def- raw! ((sess rt/RtSession) (line str)) -> str (!io !net !try)
-  (let ((r (s/trim (ok line (rt/rt-raw-rpc sess (cat "V1 7 " line))))))
-    (check (cat line ": " r) (or (equal r "OK 7") (s/starts-with r "OK 7 ")))
-    (if (equal r "OK 7") "" (s/trim (sub r 5 (len r))))))
-
 ;; Sends launch lines once, in order.
 (def- run-lines! ((sess rt/RtSession) (lines (list str))) -> bool (!io !net !try)
-  (if (null lines) t (let ((_r (raw! sess (car lines)))) (run-lines! sess (cdr lines)))))
+  (if (null lines) t (let ((_r (mh/raw! sess (car lines)))) (run-lines! sess (cdr lines)))))
 
 ;; Sends launch lines k times.
 (def- run-rep! ((sess rt/RtSession) (lines (list str)) (k i64)) -> bool (!io !net !try)
@@ -315,22 +275,15 @@
 
 ;; Device time (us per sequence) of lines captured 20 times in a CUDA Graph and replayed 10 times.
 (def- graph-us ((sess rt/RtSession) (lines (list str))) -> f64 (!io !net !try)
-  (let* ((_w (run-lines! sess lines)) (_b (raw! sess "CGRAPH_BEGIN")) (_l (run-rep! sess lines 20))
-         (gid (s/trim (raw! sess "CGRAPH_END"))) (_r (raw! sess (cat "CGRAPH_RUN " gid " 1 10")))
+  (let* ((_w (run-lines! sess lines)) (_b (mh/raw! sess "CGRAPH_BEGIN")) (_l (run-rep! sess lines 20))
+         (gid (s/trim (mh/raw! sess "CGRAPH_END"))) (_r (mh/raw! sess (cat "CGRAPH_RUN " gid " 1 10")))
          (ms (get (ok "INFO" (rt/rt-info sess)) "last_batch_ms")))
-    (raw! sess (cat "CGRAPH_FREE " gid))
+    (mh/raw! sess (cat "CGRAPH_FREE " gid))
     (f64/ (f64* (f64 ms) 1000.0) 20.0)))
 
 ;; Fastest of n graph-us rounds.
 (def- best-us ((sess rt/RtSession) (lines (list str)) (n i64) (best f64)) -> f64 (!io !net !try)
   (if (fx<= n 0) best (let ((u (graph-us sess lines))) (best-us sess lines (fx- n 1) (if (f64< u best) u best)))))
-
-;; Loads one PTX module (entry name, block bx) through a code blob and KERNEL_LOAD.
-(def- load-ptx! ((sess rt/RtSession) (name str) (src str) (bx i64)) -> i64 (!io !fs !net !try)
-  (let* ((ra (ok "blob" (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len src))))))
-         (sp (s/index-of ra " ")) (bid (sub ra 0 sp)) (path (sub ra (fx+ sp 1) (len ra)))
-         (_w (write-file path src)))
-    (ok (cat "kernel load " name) (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " name " " (str bx) " 1 1 0 0 " bid) "kload"))))
 
 ;; (entry name block module) of every CR13 kernel the live gates launch (LayerNorm for cols 8, 384, 520, 1024).
 (def- kernel-specs () -> (list any)
@@ -352,7 +305,7 @@
 (def- load-kernels! ((sess rt/RtSession) (specs (list any)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
   (if (null specs) acc
     (let ((sp (car specs)))
-      (load-kernels! sess (cdr specs) (put acc (at sp 0) (load-ptx! sess (at sp 0) (at sp 2) (at sp 1)))))))
+      (load-kernels! sess (cdr specs) (put acc (at sp 0) (mh/load-ptx-i64! sess (at sp 0) (at sp 2) (at sp 1)))))))
 
 ;; Kernel id of entry name.
 (def- kid ((ks (map str i64)) (name str)) -> i64
@@ -454,14 +407,14 @@
 (def- test-ew! ((sess rt/RtSession) (ks (map str i64)) (dt sym) (rows i64) (cols i64) (act sym)) -> f64 (!io !fs !fs-ro !net !try)
   (let* ((n (fx* rows cols))
          (a (hdata 1 n 256 0.0)) (b (hdata 2 n 256 0.0)) (c (hdata 3 n 128 0.0)) (bi (hdata 4 cols 64 0.0))
-         (ha (up! sess dt a)) (hb (up! sess dt b)) (hc (up! sess dt c)) (hbi (up! sess dt bi))
+         (ha (mh/up! sess dt a)) (hb (mh/up! sess dt b)) (hc (mh/up! sess dt c)) (hbi (mh/up! sess dt bi))
          (ho (fill! sess dt (fx+ n 8) 7.0)) (hq (fill! sess dt (fx+ n 8) 7.0))
          (_r (run-lines! sess (append (list (ams-line ks dt ha hb hc ho n))
                                       (if (fx= (fxmod cols 8) 0) (list (bar-line ks act dt ha hc hbi hq rows cols)) nil))))
-         (o (down! sess dt ho)) (q (down! sess dt hq))
+         (o (mh/down! sess dt ho)) (q (mh/down! sess dt hq))
          (e1 (ams-err dt a b c o 0 n 0.0))
          (e2 (if (fx= (fxmod cols 8) 0) (bar-err dt act a bi c q cols 0 n 0.0) 0.0)))
-    (free-all! sess (list ha hb hc hbi ho hq))
+    (mh/free-all! sess (list ha hb hc hbi ho hq))
     (check (cat "ams " (str dt) " [" (str rows) "," (str cols) "] max ulp " (str e1)) (f64< e1 1.0000001))
     (check (cat "bar " (str act) " " (str dt) " [" (str rows) "," (str cols) "] max ulp " (str e2)) (f64< e2 1.0000001))
     (check (cat "ew canaries " (str dt) " [" (str rows) "," (str cols) "]") (and (canary-ok o n) (canary-ok q n)))
@@ -496,11 +449,11 @@
 ;; LayerNorm forward on [rows, cols] of dt: within 1 output ulp of FP64 (1e-5 absolute floor), canaries untouched.
 (def- test-ln! ((sess rt/RtSession) (ks (map str i64)) (dt sym) (rows i64) (cols i64)) -> f64 (!io !fs !fs-ro !net !try)
   (let* ((n (fx* rows cols)) (x (hdata 5 n 192 0.5)) (w (hdata 6 cols 64 1.0)) (b (hdata 7 cols 64 0.0))
-         (hx (up! sess dt x)) (hw (up! sess dt w)) (hb (up! sess dt b)) (hy (fill! sess dt (fx+ n 8) 7.0))
+         (hx (mh/up! sess dt x)) (hw (mh/up! sess dt w)) (hb (mh/up! sess dt b)) (hy (fill! sess dt (fx+ n 8) 7.0))
          (_r (run-lines! sess (list (ln-line ks dt hx hw hb hy rows cols))))
-         (y (down! sess dt hy))
+         (y (mh/down! sess dt hy))
          (e (ln-err dt x w b y 0 rows cols 0.0)))
-    (free-all! sess (list hx hw hb hy))
+    (mh/free-all! sess (list hx hw hb hy))
     (check (cat "ln " (str dt) " [" (str rows) "," (str cols) "] max ulp " (str e)) (f64< e 1.0000001))
     (check (cat "ln canaries " (str dt) " [" (str rows) "," (str cols) "]") (canary-ok y n))
     e))
@@ -538,7 +491,7 @@
 (def- test-red! ((sess rt/RtSession) (ks (map str i64)) (dt sym) (rows i64) (cols i64)) -> f64 (!io !fs !fs-ro !net !try)
   (let* ((n (fx* rows cols)) (sc (v8/pk-sr-splits 'colsum rows cols)) (sd (v8/pk-sr-splits 'dwdb rows cols))
          (x (hdata 8 n 256 0.0)) (dy (hdata 9 n 128 0.0)) (mu (hdata 10 rows 64 0.0)) (rs (hdata 11 rows 32 1.0))
-         (hx (up! sess dt x)) (hdy (up! sess dt dy)) (hmu (up! sess 'f32 mu)) (hrs (up! sess 'f32 rs))
+         (hx (mh/up! sess dt x)) (hdy (mh/up! sess dt dy)) (hmu (mh/up! sess 'f32 mu)) (hrs (mh/up! sess 'f32 rs))
          (hp (fill! sess 'f32 (fx* sc cols) 0.0)) (hp1k (fill! sess 'f32 (v8/pk-cs-1k-part-elems rows cols) 0.0))
          (hp1 (fill! sess 'f32 (fx* sd cols) 0.0)) (hp2 (fill! sess 'f32 (fx* sd cols) 0.0))
          (o1 (fill! sess 'f32 cols 0.0)) (o2 (fill! sess 'f32 cols 0.0))
@@ -550,15 +503,15 @@
                                             (colsum-1k-line ks dt hx hp1k o1k2 rows cols))
                                       (dwdb-lines ks dt (list hdy hx hmu hrs hp1 hp2 w1 b1) rows cols)
                                       (dwdb-lines ks dt (list hdy hx hmu hrs hp1 hp2 w2 b2) rows cols))))
-         (g1 (down! sess 'f32 o1)) (g2 (down! sess 'f32 o2))
-         (g1k1 (down! sess 'f32 o1k1)) (g1k2 (down! sess 'f32 o1k2))
-         (gw1 (down! sess 'f32 w1)) (gb1 (down! sess 'f32 b1))
-         (gw2 (down! sess 'f32 w2)) (gb2 (down! sess 'f32 b2))
+         (g1 (mh/down! sess 'f32 o1)) (g2 (mh/down! sess 'f32 o2))
+         (g1k1 (mh/down! sess 'f32 o1k1)) (g1k2 (mh/down! sess 'f32 o1k2))
+         (gw1 (mh/down! sess 'f32 w1)) (gb1 (mh/down! sess 'f32 b1))
+         (gw2 (mh/down! sess 'f32 w2)) (gb2 (mh/down! sess 'f32 b2))
          (cr (col-ref x 0 n 0 cols (f64-vec-make cols 0.0) (f64-vec-make cols 0.0)))
          (dr (dwdb-ref dy x mu rs 0 n 0 0 cols (f64-vec-make cols 0.0) (f64-vec-make cols 0.0) (f64-vec-make cols 0.0) (f64-vec-make cols 0.0)))
          (e (fmax (fmax (red-err g1 (car cr) (cdr cr) 0 cols 0.0) (red-err g1k1 (car cr) (cdr cr) 0 cols 0.0))
                   (fmax (red-err gw1 (at dr 0) (at dr 2) 0 cols 0.0) (red-err gb1 (at dr 1) (at dr 3) 0 cols 0.0)))))
-    (free-all! sess (list hx hdy hmu hrs hp hp1k hp1 hp2 o1 o2 o1k1 o1k2 w1 b1 w2 b2))
+    (mh/free-all! sess (list hx hdy hmu hrs hp hp1k hp1 hp2 o1 o2 o1k1 o1k2 w1 b1 w2 b2))
     (check (cat "colsum / dwdb " (str dt) " [" (str rows) "," (str cols) "] err " (str e)) (f64< e 1.0))
     (check (cat "reductions deterministic " (str dt) " [" (str rows) "," (str cols) "]")
            (and (same-bits g1 g2 0 cols) (same-bits g1k1 g1k2 0 cols) (same-bits gw1 gw2 0 cols) (same-bits gb1 gb2 0 cols)))
@@ -573,13 +526,13 @@
          (bv (f32-vec-make cols 0.0))
          (st (row-stats xv 0 cols))
          (ref (f64* (f64* (f64- 0.0 (car st)) (cdr st)) w3))
-         (hx (up! sess dt xv)) (hw (up! sess dt wv)) (hb (up! sess dt bv))
+         (hx (mh/up! sess dt xv)) (hw (mh/up! sess dt wv)) (hb (mh/up! sess dt bv))
          (hy (fill! sess dt cols 0.0))
          (_r (run-lines! sess (list (ln-warp-line ks dt hx hw hb hy 1 cols))))
-         (y (down! sess dt hy))
+         (y (mh/down! sess dt hy))
          (got (at y 3))
          (uerr (ulps dt got ref)))
-    (free-all! sess (list hx hw hb hy))
+    (mh/free-all! sess (list hx hw hb hy))
     (check (cat kname " mean-cancel nonzero y[3]=" (str got)) (f64< got -1.0e-5))
     (check (cat kname " mean-cancel ulp=" (str uerr) " got=" (str got) " ref=" (str ref)) (f64< uerr 1.0000001))
     (if (and (eq dt 'bf16) (fx= cols 128))
@@ -759,7 +712,7 @@
 ;; brings the idle GPU up to its clocks).
 (def- gate-seq! ((sess rt/RtSession) (ks (map str i64))) -> (list any) (!io !fs !net !try)
   (let* ((pr (seq-ops! sess ks 65536 384)) (r1 (time-ops! sess (car pr))) (rs (best-of r1 (time-ops! sess (car pr)))))
-    (free-all! sess (cdr pr))
+    (mh/free-all! sess (cdr pr))
     rs))
 
 ;; ---------------------------------------------------------------------------
@@ -768,7 +721,7 @@
 
 ;; n ids in [0, m).
 (def- ids ((x i64) (n i64) (m i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) acc (ids (lcg x) (fx- n 1) m (cons (fxmod (fxshr x 5) m) acc))))
+  (if (fx<= n 0) acc (ids (mh/lcg x) (fx- n 1) m (cons (fxmod (fxshr x 5) m) acc))))
 
 ;; 0, step, 2 step, .. (n values).
 (def- ramp ((n i64) (step i64) (acc (list i64))) -> (list i64)
@@ -815,7 +768,7 @@
 
 ;; n labels in {0, 1}.
 (def- labels-list ((x i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (labels-list (lcg x) (fx- n 1) (cons (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0) acc))))
+  (if (fx<= n 0) acc (labels-list (mh/lcg x) (fx- n 1) (cons (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0) acc))))
 
 ;; DLRM outputs (logits, bottom MLP, interaction) of the strict-f32 graph (bl/dlrm-forward 'f32 decomposed).
 (def- dlrm-outs ((cfg rec/DlrmCfg) (m (map str ten/Tensor))) -> (list ten/Tensor)
@@ -865,7 +818,7 @@
   (!io !fs-ro !net !try)
   (cond ((null ks) acc)
         ((or (s/starts-with (car ks) "dense_arch.") (s/starts-with (car ks) "over_arch."))
-         (dlrm-params! sess m (cdr ks) (put acc (car ks) (down! sess 'f32 (ten/tensor-rt-handle (get m (car ks)))))))
+         (dlrm-params! sess m (cdr ks) (put acc (car ks) (mh/down! sess 'f32 (ten/tensor-rt-handle (get m (car ks)))))))
         (t (dlrm-params! sess m (cdr ks) acc))))
 
 ;; Plan op count.
@@ -881,7 +834,7 @@
 (def- plan-us ((sess rt/RtSession) (pl any) (ins (list ten/Tensor)) (n i64) (acc (list f64))) -> f64 (!io !net !try)
   (if (fx<= n 0) (median acc)
     (let* ((t0 (sys-time-ns)) (outs (ok "PLAN_RUN" (xr/ml-plan-run! sess pl ins nil))) (t1 (sys-time-ns)))
-      (free-all! sess (handles outs))
+      (mh/free-all! sess (handles outs))
       (plan-us sess pl ins (fx- n 1) (cons (f64/ (f64 (fx- t1 t0)) 1000.0) acc)))))
 
 ;; ABBA rounds of plans a and b: (median a . median b).
@@ -910,12 +863,12 @@
          (_w (if timed (list (plan-us sess pu ins 60 nil) (plan-us sess pf ins 60 nil)) nil))
          (r0 (if timed (abba sess pu pf ins 8 nil nil) (cons 0.0 0.0))) (r (cons (cdr r0) (car r0)))
          (ou (ok "run no-lt" (xr/ml-plan-run! sess pu ins nil)))
-         (lg (down! sess 'f32 (ten/tensor-rt-handle (at of 0)))) (lgu (down! sess 'f32 (ten/tensor-rt-handle (at ou 0))))
-         (bot (down! sess 'f32 (ten/tensor-rt-handle (at of 1)))) (inter (down! sess 'f32 (ten/tensor-rt-handle (at of 2))))
+         (lg (mh/down! sess 'f32 (ten/tensor-rt-handle (at of 0)))) (lgu (mh/down! sess 'f32 (ten/tensor-rt-handle (at ou 0))))
+         (bot (mh/down! sess 'f32 (ten/tensor-rt-handle (at of 1)))) (inter (mh/down! sess 'f32 (ten/tensor-rt-handle (at of 2))))
          (e (dlrm-ref (dlrm-params! sess m (map-keys m) (map)) (at dd 2) bot inter lg 0 (cons 0.0 0.0) (cons 0.0 0.0)))
          (eu (vec-rel lg lgu 0 4096 0.0 0.0))
          (nf (plan-ops sess pf)) (nu (plan-ops sess pu)))
-    (free-all! sess (append (handles of) (handles ou) (handles ins)))
+    (mh/free-all! sess (append (handles of) (handles ou) (handles ins)))
     (xr/ml-plan-free! sess pf) (xr/ml-plan-free! sess pu) (xr/ml-plan-free! sess p3)
     (print (cat "  CR13_DLRM f32 infer B=4096 ops=" (str nf) " (LT-free " (str nu) ") plan_run_us=" (f2 (car r))
                 " (LT-free " (f2 (cdr r)) ", " (f2 (if (f64> (car r) 0.0) (f64/ (cdr r) (car r)) 0.0)) "x) fp64_rel bottom=" (str (car e)) " logits=" (str (cdr e))
@@ -1136,11 +1089,6 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; ALIEN_ML_RT_BIN or the source-fingerprinted daemon.
-(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
-
 ;; A launcher running the daemon with CUDA Graph plan replay.
 (def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
   (let ((path (sh/path-join dir "cuda-cr13")))
@@ -1149,7 +1097,7 @@
 
 ;; Gate 2 on a live CUDA session: timed Alien gates on a fresh daemon, then the PyTorch side, scoring and parity.
 (def- gate2! ((gpu rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((h0 (live-handles gpu))
+  (let* ((h0 (mh/live-handles gpu))
          (ks (load-kernels! gpu (kernel-specs) (map)))
          (rs (gate-seq! gpu ks))
          (dl (gate-dlrm! gpu t))
@@ -1161,7 +1109,7 @@
       (print "[SKIP] CR13 PyTorch head-to-head skipped: no CUDA torch interpreter (set ALIEN_ML_TORCH_PY)")
       (print "[PASS] Gate 2b: [65536, 384] bf16 sequence ops (CUDA Graph device time) and DLRM against PyTorch"))
     (gate-parity! gpu ks)
-    (let ((h1 (live-handles gpu)))
+    (let ((h1 (mh/live-handles gpu)))
       (check (cat "GPU handle leak: " (str h0) " -> " (str h1)) (fx= h0 h1))
       (print "[PASS] Gate 2: live CUDA parity + [65536, 384] sequence ops + DLRM f32 + 0 leaks")
       t)))
@@ -1170,7 +1118,7 @@
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr13-w3"))
          (_g1 (gate1! dir))
-         (bin (daemon-bin))
+         (bin (mh/daemon-bin))
          (gpu-r (rt/rt-start (cg-launcher! dir bin) "cuda")))
     (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
       (progn

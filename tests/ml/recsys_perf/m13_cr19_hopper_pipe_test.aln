@@ -24,6 +24,7 @@
 (import ml.cuda_recsys_sm90a_pipe :as p90)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Aborts with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -34,23 +35,6 @@
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr19_hopper_pipe_test " label ": " (format-sexp r)))))
 
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
-;; True when thunk raises an error.
-(def- fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
-
-;; Strips ; comments from source lines.
-(def- strip-comments ((lines (list str)) (acc (list str))) -> str
-  (if (null lines) (string-join (reverse acc) "\n")
-    (let* ((ln (car lines))
-           (i (string-find ln ";" 0))
-           (clean (if (fx< i 0) ln (sub ln 0 i))))
-      (strip-comments (cdr lines) (cons clean acc)))))
-
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure Proofs, Structural Audit, Fail-Closed & ptxas -v -arch=sm_90a
 ;; ---------------------------------------------------------------------------
@@ -59,9 +43,9 @@
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
   (let* ((alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
          (path "lib/ml/cuda_recsys_sm90a_pipe.aln")
-         (code (strip-comments (s/split-lines (read-file path)) nil))
-         (_nd (check "zero !dyn in cuda_recsys_sm90a_pipe.aln" (fx= 0 (count-sub code "!dyn" 0 0))))
-         (_nb (check "zero bra.uni in cuda_recsys_sm90a_pipe.aln" (fx= 0 (count-sub code "bra.uni" 0 0))))
+         (code (mh/strip-comments (s/split-lines (read-file path)) nil))
+         (_nd (check "zero !dyn in cuda_recsys_sm90a_pipe.aln" (fx= 0 (mh/count-sub code "!dyn" 0 0))))
+         (_nb (check "zero bra.uni in cuda_recsys_sm90a_pipe.aln" (fx= 0 (mh/count-sub code "bra.uni" 0 0))))
          (r (sh/exec-cmd (list alien "--file" path "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
     (check (cat "--caps none check-only failed: " (at r 2)) (fx= (at r 0) 0))
     (print "[PASS] Gate 1a: ml.cuda_recsys_sm90a_pipe --caps none, 0 !dyn, 0 bra.uni")
@@ -326,9 +310,9 @@
     (check "15 pipelined/ws sm_90a kernels" (fx= (length ks) 15))
     (audit-pipe-ks ks)
     (check-moe-u64-all ks)
-    (check "bad prec rejected (dcn pipe)" (fails-p (lambda () (p90/dcn-sm90a-pipe-fwd-ptx 'f32))))
-    (check "bad prec rejected (dcn ws)" (fails-p (lambda () (p90/dcn-sm90a-ws-fwd-ptx 'f32))))
-    (check "bad mode rejected (moe pipe)" (fails-p (lambda () (p90/moe-sm90a-pipe-gemm-ptx 'bf16 'gelu))))
+    (check "bad prec rejected (dcn pipe)" (mh/fails-p (lambda () (p90/dcn-sm90a-pipe-fwd-ptx 'f32))))
+    (check "bad prec rejected (dcn ws)" (mh/fails-p (lambda () (p90/dcn-sm90a-ws-fwd-ptx 'f32))))
+    (check "bad mode rejected (moe pipe)" (mh/fails-p (lambda () (p90/moe-sm90a-pipe-gemm-ptx 'bf16 'gelu))))
     (print "[PASS] Gate 1c: 15-kernel structural/SW128/pipeline/mbarrier/guard audit + 9-kernel u64 overflow guard eval")
     t))
 
@@ -367,17 +351,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live GPU Arch-Gate Safety (sm_80) & Full FP64 Parity (sm_90 H100)
 ;; ---------------------------------------------------------------------------
-
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-;; Fills v[i..n) with deterministic values in (-scale, scale).
-(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (lcg seed))
-           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
-           ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-f32! v1 (fx+ i 1) n nx scale))))
 
 ;; Positive f64 square root via ml.math_pure/rsqrt.
 (def- my-sqrt ((x f64)) -> f64 (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
@@ -537,10 +510,10 @@
          (dd (fx* d d))
          (gx (fx/ (fx+ d 63) 64))
          (gy (fx/ (fx+ m 63) 64))
-         (x0v (fill-f32! (f32-vec-make mn 0.0) 0 mn 11 0.5))
-         (xv (fill-f32! (f32-vec-make mn 0.0) 0 mn 23 0.5))
-         (wv (fill-f32! (f32-vec-make dd 0.0) 0 dd 37 0.1))
-         (bv (fill-f32! (f32-vec-make d 0.0) 0 d 41 0.1))
+         (x0v (mh/fill-f32! (f32-vec-make mn 0.0) 0 mn 11 0.5))
+         (xv (mh/fill-f32! (f32-vec-make mn 0.0) 0 mn 23 0.5))
+         (wv (mh/fill-f32! (f32-vec-make dd 0.0) 0 dd 37 0.1))
+         (bv (mh/fill-f32! (f32-vec-make d 0.0) 0 d 41 0.1))
          (kd (ok "ld-dcn" (rt/rt-kernel-load-ptx sess nm ptx blk)))
          (hb (ok "up-b" (rt/rt-upload-f32 sess bv)))
          (ho (ok "up-o" (rt/rt-upload-f32 sess (f32-vec-make mn 0.0)))))
@@ -594,9 +567,9 @@
          (gx (fx/ (fx+ n 63) 64))
          (gy (fx/ (fx+ cap 63) 64))
          (sent -7.25)
-         (xv (fill-f32! (f32-vec-make xn 0.0) 0 xn 53 0.5))
-         (w1v (fill-f32! (f32-vec-make wn 0.0) 0 wn 61 0.1))
-         (w2v (fill-f32! (f32-vec-make wn 0.0) 0 wn 71 0.1))
+         (xv (mh/fill-f32! (f32-vec-make xn 0.0) 0 xn 53 0.5))
+         (w1v (mh/fill-f32! (f32-vec-make wn 0.0) 0 wn 61 0.1))
+         (w2v (mh/fill-f32! (f32-vec-make wn 0.0) 0 wn 71 0.1))
          (hcnt (ok "up-cnt" (rt/rt-upload-i32 sess cnts)))
          (ho (ok "up-o" (rt/rt-upload-f32 sess (f32-vec-make on sent))))
          (dn (eq mode 'down))

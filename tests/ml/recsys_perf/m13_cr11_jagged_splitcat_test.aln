@@ -26,6 +26,7 @@
 (import ml.ptx_interp :as pi)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -37,48 +38,9 @@
     (cdr r)
     (error (cat "m13_cr11_jagged_splitcat_test " label ": " (format-sexp r)))))
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; Builds an f32-vec of n pseudo-random values in (-scale, scale).
 (def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
-  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 17)) scale))
-
-;; Tail loop of rnd.
-(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n)
-    v
-    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
-      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
-
-;; Uploads an f32-vec as dt (f32, bf16, or f16).
-(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
-  (ok (cat "upload " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v))
-            ((eq dt 'f16) (rt/rt-upload-f16 sess v))
-            (t (rt/rt-upload-f32 sess v)))))
-
-;; Downloads a dt handle widened to f32.
-(def- dn! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
-  (ok (cat "download " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
-            ((eq dt 'f16) (rt/rt-download-f16 sess h))
-            (t (rt/rt-download-f32 sess h)))))
-
-;; Frees a list of daemon tensor handles.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
-
-;; Active handle count from daemon INFO.
-(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles"))))
-    (if (null v) -1 v)))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+  (mh/rnd-fill! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 17)) scale))
 
 ;; Sums a list of i64 values.
 (def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
@@ -110,7 +72,7 @@
   (!io !fs !fs-ro !net !try)
   (if (eq dt 'f32)
     t
-    (let* ((h7 (up! sess dt (f32-vec-make 1 7.0)))
+    (let* ((h7 (mh/up! sess dt (f32-vec-make 1 7.0)))
            (b7 (ok "canary ref" (rt/rt-download-bytes sess h7)))
            (pat (u16-at b7 0)))
       (rt/rt-free sess h7)
@@ -175,7 +137,7 @@
 (def- ptxas-arch! ((ptxas str) (ptx-path str) (dir str) (arch str) (opt bool) (what str)) -> bool (!io !exec)
   (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx-path "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
          (txt (cat (at r 1) (at r 2)))
-         (zeros (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+         (zeros (mh/count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
     (cond
       ((and opt (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
        (print (cat "[SKIP] ptxas " arch " " what ": arch not supported by ptxas")))
@@ -640,7 +602,7 @@
   (if (null hs)
     t
     (let* ((n (fx* rows (car dims)))
-           (got (dn! sess dt (car hs)))
+           (got (mh/down! sess dt (car hs)))
            (raw (ok "raw out" (rt/rt-download-bytes sess (car hs))))
            (err (max-rel-n got (car refs) n 0 0.0)))
       (check (cat label " chunk " (str idx) " err=" (str err)) (f64= err 0.0))
@@ -653,10 +615,10 @@
   (let* ((k (length dims)) (tc (sum-i64 dims 0)) (aligned (sc/split-cat-u64-aligned-p dt dims))
          (dv (if aligned (sc/split-cat-u64-div dt) 1))
          (extra 5) (lab (cat "split/cat " (str dt) " B=" (str rows) " k=" (str k) (if aligned " u64" " odd")))
-         (h0 (live gpu))
+         (h0 (mh/live-handles gpu))
          (src-v (rnd seed (fx* rows tc) 4.0))
-         (h-src (up! gpu dt src-v))
-         (src-q (dn! gpu dt h-src))
+         (h-src (mh/up! gpu dt src-v))
+         (src-q (mh/down! gpu dt h-src))
          (refs (sc/split-ref src-q rows dims))
          (ks (kload! gpu (cat "sp_" lab) nil (if aligned (sc/fused-split-u64-ast dt k) (sc/fused-split-ast dt k))))
          (outs (alloc-outs! gpu dt rows dims extra))
@@ -683,13 +645,13 @@
          (b-ct1 (ok "ct1 bytes" (rt/rt-download-bytes gpu h-cat)))
          (_lc2 (ok (cat "launch cat2 " lab) (rt/rt-kernel-launch gpu kc c-grid '(256 1 1) nil c-args)))
          (b-ct2 (ok "ct2 bytes" (rt/rt-download-bytes gpu h-cat)))
-         (cat-got (dn! gpu dt h-cat))
+         (cat-got (mh/down! gpu dt h-cat))
          (cat-err (max-rel-n cat-got src-q (fx* rows tc) 0 0.0)))
     (check (cat lab " cat determinism") (equal b-ct1 b-ct2))
     (check (cat lab " cat err=" (str cat-err)) (f64= cat-err 0.0))
     (check-canary! gpu dt b-ct1 (fx* rows tc) extra (cat lab " cat"))
-    (free-all! gpu (cons h-src (cons h-cat outs)))
-    (check (cat lab " handle leak") (fx= h0 (live gpu)))
+    (mh/free-all! gpu (cons h-src (cons h-cat outs)))
+    (check (cat lab " handle leak") (fx= h0 (mh/live-handles gpu)))
     t))
 
 ;; Tests table-driven fused-split-table and fused-cat-table for arbitrary K (both aligned u64 and odd 16-bit).
@@ -698,13 +660,13 @@
   (let* ((k (length dims)) (tc (sum-i64 dims 0)) (aligned (sc/split-cat-u64-aligned-p dt dims))
          (dv (if aligned (sc/split-cat-u64-div dt) 1)) (extra 5)
          (lab (cat "table " (str dt) " B=" (str rows) " k=" (str k)))
-         (h0 (live gpu))
+         (h0 (mh/live-handles gpu))
          (meta (sc/split-cat-build-table-meta dims rows dv))
          (h-sz (ok "up sz" (rt/rt-upload-i32 gpu (nth 0 meta))))
          (h-so (ok "up so" (rt/rt-upload-i32 gpu (nth 1 meta))))
          (h-do (ok "up do" (rt/rt-upload-i32 gpu (nth 2 meta))))
-         (h-src (up! gpu dt (rnd seed (fx* rows tc) 3.0)))
-         (src-q (dn! gpu dt h-src))
+         (h-src (mh/up! gpu dt (rnd seed (fx* rows tc) 3.0)))
+         (src-q (mh/down! gpu dt h-src))
          (h-flat (ok "FILL flat" (rt/rt-fill gpu (str dt) (fx+ (fx* rows tc) extra) 7.0)))
          (h-cat (ok "FILL cat" (rt/rt-fill gpu (str dt) (fx+ (fx* rows tc) extra) 7.0)))
          (ks (kload! gpu (cat "ts_" lab) nil (if aligned (sc/fused-split-table-u64-ast dt) (sc/fused-split-table-ast dt))))
@@ -722,19 +684,19 @@
                           (list 'r 'i32 h-so) (list 's 'i64 rows) (list 's 'i64 (fx/ tc dv)) (list 's 'i64 k)))))
          (b-flat (ok "flat bytes" (rt/rt-download-bytes gpu h-flat)))
          (b-cat (ok "cat bytes" (rt/rt-download-bytes gpu h-cat)))
-         (err (max-rel-n (dn! gpu dt h-cat) src-q (fx* rows tc) 0 0.0)))
+         (err (max-rel-n (mh/down! gpu dt h-cat) src-q (fx* rows tc) 0 0.0)))
     (check (cat lab " roundtrip err=" (str err)) (f64= err 0.0))
     (check-canary! gpu dt b-flat (fx* rows tc) extra (cat lab " split"))
     (check-canary! gpu dt b-cat (fx* rows tc) extra (cat lab " cat"))
-    (free-all! gpu (list h-sz h-so h-do h-src h-flat h-cat))
-    (check (cat lab " handle leak") (fx= h0 (live gpu)))
+    (mh/free-all! gpu (list h-sz h-so h-do h-src h-flat h-cat))
+    (check (cat lab " handle leak") (fx= h0 (mh/live-handles gpu)))
     t))
 
 ;; Generates deterministic variable-length CSR offsets [B+1] with empty (0), single (1), and ragged lengths.
 (def- make-csr ((b-cnt i64) (max-l i64) (seed i64) (i i64) (acc i64) (x i64) (out (list i64))) -> i64-vec
   (if (fx>= i b-cnt)
     (i64-vec-from-list (reverse (cons acc out)))
-    (let* ((nx (lcg x))
+    (let* ((nx (mh/lcg x))
            (slen (cond ((fx= (fxmod i 7) 0) 0)
                        ((fx= (fxmod i 11) 0) 1)
                        (t (fxmod (fxshr nx 4) (fx+ max-l 1))))))
@@ -756,17 +718,17 @@
 (def- test-jd-case! ((gpu rt/RtSession) (dt sym) (off-ty sym) (b-cnt i64) (max-l i64)
                      (k-dim i64) (n-dim i64) (has-bias bool) (seed i64)) -> bool
   (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu)) (extra 5)
-         (offs (make-csr b-cnt max-l seed 0 0 (lcg seed) nil))
+  (let* ((h0 (mh/live-handles gpu)) (extra 5)
+         (offs (make-csr b-cnt max-l seed 0 0 (mh/lcg seed) nil))
          (total-l (at offs b-cnt))
          (lab (cat "jd " (str dt) " " (str off-ty) " B=" (str b-cnt) " L=" (str total-l)
                    " K=" (str k-dim) " N=" (str n-dim) (if has-bias " +bias" "")))
-         (h-j (up! gpu dt (rnd seed (fx* total-l k-dim) 0.5)))
-         (h-d (up! gpu dt (rnd (fx+ seed 1) (fx* (fx* b-cnt k-dim) n-dim) (f64/ 1.0 (f64sqrt (f64 k-dim))))))
-         (h-b (up! gpu dt (rnd (fx+ seed 2) (fx* b-cnt n-dim) 0.5)))
+         (h-j (mh/up! gpu dt (rnd seed (fx* total-l k-dim) 0.5)))
+         (h-d (mh/up! gpu dt (rnd (fx+ seed 1) (fx* (fx* b-cnt k-dim) n-dim) (f64/ 1.0 (f64sqrt (f64 k-dim))))))
+         (h-b (mh/up! gpu dt (rnd (fx+ seed 2) (fx* b-cnt n-dim) 0.5)))
          (h-o (up-off! gpu off-ty offs))
          (h-out (ok "FILL out" (rt/rt-fill gpu (str dt) (fx+ (fx* total-l n-dim) extra) 7.0)))
-         (ref (jb/jagged-dense-bmm-ref (dn! gpu dt h-j) (dn! gpu dt h-d) (dn! gpu dt h-b) has-bias offs k-dim n-dim))
+         (ref (jb/jagged-dense-bmm-ref (mh/down! gpu dt h-j) (mh/down! gpu dt h-d) (mh/down! gpu dt h-b) has-bias offs k-dim n-dim))
          (odd-p (jb/jagged-bmm-odd-half-p dt n-dim))
          (kid (kload! gpu lab t (jb/jagged-dense-bmm-ast-for dt off-ty n-dim)))
          (grid (jb/jagged-dense-bmm-grid dt b-cnt total-l n-dim))
@@ -778,29 +740,29 @@
          (b1 (ok "jd b1" (rt/rt-download-bytes gpu h-out)))
          (_l2 (ok (cat "launch2 " lab) (rt/rt-kernel-launch gpu kid grid blk nil args)))
          (b2 (ok "jd b2" (rt/rt-download-bytes gpu h-out)))
-         (err (max-rel-n (dn! gpu dt h-out) ref (fx* total-l n-dim) 0 0.0)))
+         (err (max-rel-n (mh/down! gpu dt h-out) ref (fx* total-l n-dim) 0 0.0)))
     (check (cat lab " determinism") (equal b1 b2))
     (check (cat lab " vs f64 ref err=" (str err)) (f64< err (tol-bmm dt)))
     (check-canary! gpu dt b1 (fx* total-l n-dim) extra lab)
-    (free-all! gpu (list h-j h-d h-b h-o h-out))
-    (check (cat lab " handle leak") (fx= h0 (live gpu)))
+    (mh/free-all! gpu (list h-j h-d h-b h-o h-out))
+    (check (cat lab " handle leak") (fx= h0 (mh/live-handles gpu)))
     t))
 
 ;; Tests jagged_jagged_bmm_reduce_sum against FP64 reference with canary preservation and empty-seq 0.0 check.
 (def- test-jj-case! ((gpu rt/RtSession) (dt sym) (off-ty sym) (b-cnt i64) (max-l i64)
                      (d1-dim i64) (d2-dim i64) (seed i64)) -> bool
   (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu)) (extra 5)
-         (offs (make-csr b-cnt max-l seed 0 0 (lcg seed) nil))
+  (let* ((h0 (mh/live-handles gpu)) (extra 5)
+         (offs (make-csr b-cnt max-l seed 0 0 (mh/lcg seed) nil))
          (total-l (at offs b-cnt))
          (out-n (fx* (fx* b-cnt d1-dim) d2-dim))
          (lab (cat "jj " (str dt) " " (str off-ty) " B=" (str b-cnt) " L=" (str total-l)
                    " D1=" (str d1-dim) " D2=" (str d2-dim)))
-         (h-a (up! gpu dt (rnd seed (fx* total-l d1-dim) 0.5)))
-         (h-b (up! gpu dt (rnd (fx+ seed 1) (fx* total-l d2-dim) 0.5)))
+         (h-a (mh/up! gpu dt (rnd seed (fx* total-l d1-dim) 0.5)))
+         (h-b (mh/up! gpu dt (rnd (fx+ seed 1) (fx* total-l d2-dim) 0.5)))
          (h-o (up-off! gpu off-ty offs))
          (h-out (ok "FILL out" (rt/rt-fill gpu (str dt) (fx+ out-n extra) 7.0)))
-         (ref (jb/jagged-jagged-bmm-ref (dn! gpu dt h-a) (dn! gpu dt h-b) offs d1-dim d2-dim))
+         (ref (jb/jagged-jagged-bmm-ref (mh/down! gpu dt h-a) (mh/down! gpu dt h-b) offs d1-dim d2-dim))
          (odd-p (jb/jagged-bmm-odd-half-p dt d2-dim))
          (kid (kload! gpu lab t (jb/jagged-jagged-bmm-ast-for dt off-ty d2-dim)))
          (grid (jb/jagged-jagged-bmm-grid dt b-cnt d1-dim d2-dim))
@@ -811,14 +773,14 @@
          (b1 (ok "jj b1" (rt/rt-download-bytes gpu h-out)))
          (_l2 (ok (cat "launch2 " lab) (rt/rt-kernel-launch gpu kid grid blk nil args)))
          (b2 (ok "jj b2" (rt/rt-download-bytes gpu h-out)))
-         (got (dn! gpu dt h-out))
+         (got (mh/down! gpu dt h-out))
          (err (max-rel-n got ref out-n 0 0.0)))
     (check (cat lab " determinism") (equal b1 b2))
     (check (cat lab " vs f64 ref err=" (str err)) (f64< err (tol-bmm dt)))
     (check (cat lab " empty seq 0 must be exact 0.0") (f64= (f64 (at got 0)) 0.0))
     (check-canary! gpu dt b1 out-n extra lab)
-    (free-all! gpu (list h-a h-b h-o h-out))
-    (check (cat lab " handle leak") (fx= h0 (live gpu)))
+    (mh/free-all! gpu (list h-a h-b h-o h-out))
+    (check (cat lab " handle leak") (fx= h0 (mh/live-handles gpu)))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -836,13 +798,13 @@
 
 ;; Tests tiled jagged-dense and jagged-jagged BMM at B=70000 (> 65535 CUDA gridDim.y/z limit).
 (def- test-bmm-large-b! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu)) (b-cnt 70000) (offs (make-sparse-csr b-cnt 0 0 nil)) (total-l (at offs b-cnt))
+  (let* ((h0 (mh/live-handles gpu)) (b-cnt 70000) (offs (make-sparse-csr b-cnt 0 0 nil)) (total-l (at offs b-cnt))
          (h-o (up-off! gpu 'i32 offs))
-         (h-j (up! gpu 'bf16 (rnd 501 (fx* total-l 4) 0.5)))
-         (h-d (up! gpu 'bf16 (rnd 502 (fx* (fx* b-cnt 4) 32) 0.5)))
-         (h-b (up! gpu 'bf16 (rnd 503 (fx* b-cnt 32) 0.5)))
+         (h-j (mh/up! gpu 'bf16 (rnd 501 (fx* total-l 4) 0.5)))
+         (h-d (mh/up! gpu 'bf16 (rnd 502 (fx* (fx* b-cnt 4) 32) 0.5)))
+         (h-b (mh/up! gpu 'bf16 (rnd 503 (fx* b-cnt 32) 0.5)))
          (h-jd-out (ok "FILL jd70k" (rt/rt-fill gpu "bf16" (fx* total-l 32) 7.0)))
-         (jd-ref (jb/jagged-dense-bmm-ref (dn! gpu 'bf16 h-j) (dn! gpu 'bf16 h-d) (dn! gpu 'bf16 h-b) t offs 4 32))
+         (jd-ref (jb/jagged-dense-bmm-ref (mh/down! gpu 'bf16 h-j) (mh/down! gpu 'bf16 h-d) (mh/down! gpu 'bf16 h-b) t offs 4 32))
          (k-jd (kload! gpu "jd_70k" t (jb/jagged-dense-bmm-ast 'bf16 'i32)))
          (g-jd (jb/jagged-dense-bmm-grid 'bf16 b-cnt total-l 32))
          (_ljd (ok "launch jd B=70000"
@@ -850,44 +812,44 @@
                      (list (list 'r 'bf16 h-j) (list 'r 'bf16 h-d) (list 'r 'bf16 h-b) (list 'r 'i32 h-o)
                            (list 'w 'bf16 h-jd-out) (list 's 'i64 b-cnt) (list 's 'i64 total-l) (list 's 'i64 4)
                            (list 's 'i64 32) (list 's 'i32 1)))))
-         (jd-err (max-rel-n (dn! gpu 'bf16 h-jd-out) jd-ref (fx* total-l 32) 0 0.0))
-         (h-a (up! gpu 'f32 (rnd 504 (fx* total-l 4) 0.5)))
-         (h-bi (up! gpu 'f32 (rnd 505 (fx* total-l 4) 0.5)))
+         (jd-err (max-rel-n (mh/down! gpu 'bf16 h-jd-out) jd-ref (fx* total-l 32) 0 0.0))
+         (h-a (mh/up! gpu 'f32 (rnd 504 (fx* total-l 4) 0.5)))
+         (h-bi (mh/up! gpu 'f32 (rnd 505 (fx* total-l 4) 0.5)))
          (h-jj-out (ok "FILL jj70k" (rt/rt-fill gpu "f32" (fx* b-cnt 16) 7.0)))
-         (jj-ref (jb/jagged-jagged-bmm-ref (dn! gpu 'f32 h-a) (dn! gpu 'f32 h-bi) offs 4 4))
+         (jj-ref (jb/jagged-jagged-bmm-ref (mh/down! gpu 'f32 h-a) (mh/down! gpu 'f32 h-bi) offs 4 4))
          (k-jj (kload! gpu "jj_70k" t (jb/jagged-jagged-bmm-ast 'f32 'i32)))
          (g-jj (jb/jagged-jagged-bmm-grid 'f32 b-cnt 4 4))
          (_ljj (ok "launch jj B=70000"
                    (rt/rt-kernel-launch gpu k-jj g-jj '(256 1 1) nil
                      (list (list 'r 'f32 h-a) (list 'r 'f32 h-bi) (list 'r 'i32 h-o) (list 'w 'f32 h-jj-out)
                            (list 's 'i64 b-cnt) (list 's 'i64 total-l) (list 's 'i64 4) (list 's 'i64 4)))))
-         (jj-err (max-rel-n (dn! gpu 'f32 h-jj-out) jj-ref (fx* b-cnt 16) 0 0.0)))
+         (jj-err (max-rel-n (mh/down! gpu 'f32 h-jj-out) jj-ref (fx* b-cnt 16) 0 0.0)))
     (check (cat "jd B=70000 gy clamped <= 65535") (fx<= (nth 1 g-jd) 65535))
     (check (cat "jj B=70000 gz clamped <= 65535") (fx<= (nth 2 g-jj) 65535))
     (check (cat "jd B=70000 err=" (str jd-err)) (f64< jd-err (tol-bmm 'bf16)))
     (check (cat "jj B=70000 err=" (str jj-err)) (f64< jj-err (tol-bmm 'f32)))
-    (free-all! gpu (list h-o h-j h-d h-b h-jd-out h-a h-bi h-jj-out))
-    (check "B=70000 handle leak" (fx= h0 (live gpu)))
+    (mh/free-all! gpu (list h-o h-j h-d h-b h-jd-out h-a h-bi h-jj-out))
+    (check "B=70000 handle leak" (fx= h0 (mh/live-handles gpu)))
     (print "[PASS] tiled jagged-dense & jagged-jagged BMM at B=70000 (>65535 gridDim.y/z batch-stride)")
     t))
 
 ;; Tests degenerate CSR edge cases: B=1/L=1/N=31 odd jd and all-empty (total_L=0) jj.
 (def- test-bmm-degenerate! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu)) (extra 5)
+  (let* ((h0 (mh/live-handles gpu)) (extra 5)
          (offs1 (i64-vec-from-list '(0 1)))
          (h-o1 (up-off! gpu 'i32 offs1))
-         (h-j1 (up! gpu 'bf16 (rnd 601 3 0.5)))
-         (h-d1 (up! gpu 'bf16 (rnd 602 93 0.5)))
-         (h-b1 (up! gpu 'bf16 (rnd 603 31 0.5)))
+         (h-j1 (mh/up! gpu 'bf16 (rnd 601 3 0.5)))
+         (h-d1 (mh/up! gpu 'bf16 (rnd 602 93 0.5)))
+         (h-b1 (mh/up! gpu 'bf16 (rnd 603 31 0.5)))
          (h-out1 (ok "FILL jd1" (rt/rt-fill gpu "bf16" (fx+ 31 extra) 7.0)))
-         (ref1 (jb/jagged-dense-bmm-ref (dn! gpu 'bf16 h-j1) (dn! gpu 'bf16 h-d1) (dn! gpu 'bf16 h-b1) t offs1 3 31))
+         (ref1 (jb/jagged-dense-bmm-ref (mh/down! gpu 'bf16 h-j1) (mh/down! gpu 'bf16 h-d1) (mh/down! gpu 'bf16 h-b1) t offs1 3 31))
          (k1 (kload! gpu "jd_b1_n31" t (jb/jagged-dense-bmm-ast-for 'bf16 'i32 31)))
          (_l1 (ok "launch jd B=1 L=1 N=31"
                   (rt/rt-kernel-launch gpu k1 (jb/jagged-dense-bmm-grid 'bf16 1 1 31) '(128 1 1) nil
                     (list (list 'r 'bf16 h-j1) (list 'r 'bf16 h-d1) (list 'r 'bf16 h-b1) (list 'r 'i32 h-o1)
                           (list 'w 'bf16 h-out1) (list 's 'i64 1) (list 's 'i64 1) (list 's 'i64 3)
                           (list 's 'i64 31) (list 's 'i32 1)))))
-         (err1 (max-rel-n (dn! gpu 'bf16 h-out1) ref1 31 0 0.0))
+         (err1 (max-rel-n (mh/down! gpu 'bf16 h-out1) ref1 31 0 0.0))
          (raw1 (ok "jd1 raw" (rt/rt-download-bytes gpu h-out1)))
          (offs0 (i64-vec-from-list '(0 0 0 0 0 0 0 0 0)))
          (h-o0 (up-off! gpu 'i32 offs0))
@@ -899,12 +861,12 @@
                   (rt/rt-kernel-launch gpu k0 (jb/jagged-jagged-bmm-grid 'bf16 8 16 16) '(256 1 1) nil
                     (list (list 'r 'bf16 h-a0) (list 'r 'bf16 h-b0) (list 'r 'i32 h-o0) (list 'w 'bf16 h-out0)
                           (list 's 'i64 8) (list 's 'i64 0) (list 's 'i64 16) (list 's 'i64 16)))))
-         (err0 (max-rel-n (dn! gpu 'bf16 h-out0) (f32-vec-make 2048 0.0) 2048 0 0.0)))
+         (err0 (max-rel-n (mh/down! gpu 'bf16 h-out0) (f32-vec-make 2048 0.0) 2048 0 0.0)))
     (check (cat "jd B=1 L=1 N=31 err=" (str err1)) (f64< err1 (tol-bmm 'bf16)))
     (check-canary! gpu 'bf16 raw1 31 extra "jd B=1 L=1 N=31")
     (check (cat "jj all-empty err=" (str err0)) (f64= err0 0.0))
-    (free-all! gpu (list h-o1 h-j1 h-d1 h-b1 h-out1 h-o0 h-a0 h-b0 h-out0))
-    (check "degenerate BMM handle leak" (fx= h0 (live gpu)))
+    (mh/free-all! gpu (list h-o1 h-j1 h-d1 h-b1 h-out1 h-o0 h-a0 h-b0 h-out0))
+    (check "degenerate BMM handle leak" (fx= h0 (mh/live-handles gpu)))
     t))
 
 ;; Runs the full split/cat and jagged BMM parity matrix on a live CUDA daemon.
@@ -970,21 +932,13 @@
         (print "[PASS] compute-sanitizer --tool memcheck: aligned + odd + table f16 + B=70000 cases, 0 errors")
         t))))
 
-;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache as (ok . path) or error pair.
-(def- resolve-daemon! () -> (pair sym any) (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (rt/rt-build-daemon "." nil))
-      ((sh/exec-p bin) (cons 'ok bin))
-      (t (cons 'err "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Runs Gate 2 on a live CUDA daemon, skipping cleanly on CPU-only hosts unless ALIEN_ML_REQUIRE_CUDA=1.
 (def- gate-2! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((want-gpu (not (equal (sh/getenv-or "ALIEN_ML_CR11_GPU" "1") "0")))
         (req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
     (if (not want-gpu)
       (progn (print "[SKIP] Gate 2: ALIEN_ML_CR11_GPU=0") t)
-      (let ((bin-r (resolve-daemon!)))
+      (let ((bin-r (mh/resolve-daemon-res!)))
         (if (not (and (pairp bin-r) (eq (car bin-r) 'ok)))
           (if req-cuda
             (progn (ok "rt-build-daemon" bin-r) t)

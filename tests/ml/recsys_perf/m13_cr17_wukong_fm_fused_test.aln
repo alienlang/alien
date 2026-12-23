@@ -19,6 +19,7 @@
 (import ml.cuda_wukong_fm_fused :as wk)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Aborts the test with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -29,21 +30,9 @@
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr17_wukong_fm_fused_test " label ": " (format-sexp r)))))
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
-(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (lcg seed))
-           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
-           ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-f32! v1 (fx+ i 1) n nx scale))))
-
 ;; Generates n deterministic f32 values in (-scale, scale).
 (def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 19)) scale))
+  (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 19)) scale))
 
 ;; Generates n positive f32 LayerNorm weights in (0.7, 1.3).
 (def- gen-ln-w ((n i64) (seed i64)) -> f32-vec
@@ -56,15 +45,6 @@
     (let (((d1 !f32-vec) (put dst i (f64+ (at src i) c))))
       (add-const-f32! d1 src (fx+ i 1) n c))))
 
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
-;; True when thunk raises an error.
-(def- fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
-
 ;; Positive f64 square root via ml.math_pure/rsqrt.
 (def- my-sqrt ((x f64)) -> f64
   (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
@@ -75,12 +55,6 @@
     (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
     (let* ((rv (at ref i)) (diff (f64- (at a i) rv)))
       (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
-
-;; True when two f32-vecs are bit-equal over [0, n).
-(def- f32-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((not (f64= (at a i) (at b i))) nil)
-        (t (f32-bit-eq a b (fx+ i 1) n))))
 
 ;; Relative L2 tolerance by storage dtype.
 (def- dt-tol ((dt sym)) -> f64
@@ -100,19 +74,11 @@
 ;; Gate 1: --caps none, 0 !dyn, 0 bra.uni, fail-closed, ptxas -v
 ;; ---------------------------------------------------------------------------
 
-;; Strips ; comments from source lines.
-(def- strip-comments ((lines (list str)) (acc (list str))) -> str
-  (if (null lines) (string-join (reverse acc) "\n")
-    (let* ((ln (car lines))
-           (i (string-find ln ";" 0))
-           (clean (if (fx< i 0) ln (sub ln 0 i))))
-      (strip-comments (cdr lines) (cons clean acc)))))
-
 ;; Verifies ml.cuda_wukong_fm_fused compiles under --caps none with 0 !dyn and 0 bra.uni.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
-  (let* ((code (strip-comments (s/split-lines (read-file "lib/ml/cuda_wukong_fm_fused.aln")) nil))
-         (_nd (check "zero !dyn in cuda_wukong_fm_fused.aln" (fx= 0 (count-sub code "!dyn" 0 0))))
-         (_nb (check "zero bra.uni in cuda_wukong_fm_fused.aln" (fx= 0 (count-sub code "bra.uni" 0 0))))
+  (let* ((code (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_wukong_fm_fused.aln")) nil))
+         (_nd (check "zero !dyn in cuda_wukong_fm_fused.aln" (fx= 0 (mh/count-sub code "!dyn" 0 0))))
+         (_nb (check "zero bra.uni in cuda_wukong_fm_fused.aln" (fx= 0 (mh/count-sub code "bra.uni" 0 0))))
          (alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
          (r (sh/exec-cmd (list alien "--file" "lib/ml/cuda_wukong_fm_fused.aln"
                                "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
@@ -162,8 +128,8 @@
       (check "relu bwd NaN propagation present" (s/contains p-fbwd-r "setp.nan.f32"))
       (check "concat fwd stride-256 wrap guard present" (s/contains p-cat "4294967040"))
       (check "concat bwd stride-256 wrap guard present" (s/contains p-cbwd "4294967040")))
-    (check "missing kid fails" (fails-p (lambda () (wk/wukong-fwd-plan-build good (map) refs))))
-    (check "missing ref fails" (fails-p (lambda () (wk/wukong-train-plan-build good kids (map)))))
+    (check "missing kid fails" (mh/fails-p (lambda () (wk/wukong-fwd-plan-build good (map) refs))))
+    (check "missing ref fails" (mh/fails-p (lambda () (wk/wukong-train-plan-build good kids (map)))))
     (let* ((r-badc (wk/wukong-plan-compile!
                      (lambda ((nm str) (ptx str) (bx i64)) (error "should not load on bad cfg"))
                      (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
@@ -490,15 +456,6 @@
 ;; GPU runtime helpers
 ;; ---------------------------------------------------------------------------
 
-;; Returns current live handle count on sess via INFO.
-(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let* ((info (ok "INFO" (rt/rt-rpc sess "INFO")))
-         (i (string-find info "live_handles=" 0)))
-    (if (fx< i 0) -1
-      (let* ((s0 (sub info (fx+ i 13) (len info)))
-             (j (string-find s0 " " 0)))
-        (int (if (fx< j 0) s0 (sub s0 0 j)))))))
-
 ;; Uploads f32-vec to device and casts to dt when dt != 'f32.
 (def- upload-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
   (let ((hf (ok "upload-f32" (rt/rt-upload-f32 sess v))))
@@ -521,20 +478,6 @@
     (progn (if (fx> (car hs) 0) (ok "free" (rt/rt-free sess (car hs))) nil)
            (free-all! sess (cdr hs)))))
 
-;; Loads or reuses a PTX kernel on sess via BLOB_ALLOC + KERNEL_LOAD ptx.
-(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-  (let* ((kl (rt/rt-kernel-list sess))
-         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
-    (if (fx> dhit 0) (cons 'ok dhit)
-      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-        (if (eq (car ra) 'err) ra
-          (let* ((sra (str (cdr ra)))
-                 (sp (s/index-of sra " "))
-                 (bid (sub sra 0 sp))
-                 (path (sub sra (fx+ sp 1) (len sra)))
-                 (_w (write-file path ptx)))
-            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
-
 ;; Maps ordered input keys to p:0, p:1, ...
 (def- keys-to-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
   (if (null ks) acc
@@ -548,11 +491,11 @@
     (ok "compile-plan"
         (if train-p
           (wk/wukong-train-plan-compile!
-            (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+            (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
             (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
             c refs n-in)
           (wk/wukong-plan-compile!
-            (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+            (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
             (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
             c refs n-in)))))
 
@@ -630,7 +573,7 @@
 (def- test-train-cell! ((sess rt/RtSession) (label str) (c wk/WukongCfg) (seed i64)) -> bool (!io !fs !net !try)
   (let* ((dt (wk/wukongcfg-dt c)) (tol (dt-tol dt))
          (bb (wk/wukongcfg-b-sz c)) (nn (wk/wukongcfg-n-tok c)) (dd (wk/wukongcfg-d-dim c))
-         (h0 (live-handles sess))
+         (h0 (mh/live-handles-rpc sess))
          (x (gen-f32 (fx* bb (fx* nn dd)) seed 0.6))
          (dxo (gen-f32 (fx* bb (fx* nn dd)) (fx+ seed 500) 0.5))
          (lp (gen-layers c 0 (fx+ seed 100) nil nil))
@@ -648,7 +591,7 @@
          (_f1 (free-all! sess outs))
          (_f2 (free-plan! sess ph))
          (_f3 (free-all! sess ins))
-         (h1 (live-handles sess)))
+         (h1 (mh/live-handles-rpc sess)))
     (check (cat label " 0 handle leaks: " (str h0) " vs " (str h1)) (fx= h0 h1))
     t))
 
@@ -678,7 +621,7 @@
 
 ;; Verifies ReLU propagates NaN (max.NaN.f32) matching PyTorch semantics.
 (def- test-relu-nan! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
-  (let* ((h0 (live-handles sess))
+  (let* ((h0 (mh/live-handles-rpc sess))
          (nan (f64/ 0.0 0.0))
          (z (let* (((v0 !f32-vec) (f32-vec-make 4 0.0))
                    ((v1 !f32-vec) (put v0 0 nan))
@@ -691,7 +634,7 @@
          (ho (ok "nan-o" (rt/rt-fill sess 'f32 4 0.0)))
          (hm (ok "nan-m" (rt/rt-fill sess 'f32 1 0.0)))
          (hr (ok "nan-r" (rt/rt-fill sess 'f32 1 0.0)))
-         (kid (ok "nan-k" (load-ptx! sess (wk/wukong-fmb-ln-act-name 'f32 'relu) (wk/wukong-fmb-ln-act-ptx 'f32 'relu) 256)))
+         (kid (ok "nan-k" (mh/load-ptx-blob! sess (wk/wukong-fmb-ln-act-name 'f32 'relu) (wk/wukong-fmb-ln-act-ptx 'f32 'relu) 256)))
          (pid (ok "nan-p" (rt/rt-plan-create sess 6 '()
                             (list (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 256 1 1 0 9 "
                                        "r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 w:f32:p:5 "
@@ -700,7 +643,7 @@
          (ov (download-f32! sess ho 'f32))
          (_fp (ok "nan-fp" (rt/rt-plan-free sess pid)))
          (_fa (free-all! sess (list hz hw hb ho hm hr)))
-         (h1 (live-handles sess)))
+         (h1 (mh/live-handles-rpc sess)))
     (check "ReLU(NaN) propagates NaN" (not (f64= (at ov 0) (at ov 0))))
     (check (cat "ReLU(NaN) 0 handle leaks: " (str h0) " vs " (str h1)) (fx= h0 h1))
     (print "[PASS] Gate 2a-nan: ReLU propagates NaN (max.NaN.f32, 0 handle leaks)")
@@ -718,14 +661,14 @@
 (def- all-bit-eq ((as (list f32-vec)) (bs (list f32-vec)) (i i64)) -> bool
   (if (or (null as) (null bs)) t
     (progn
-      (check (cat "A/B/A bit-exact output[" (str i) "]") (f32-bit-eq (car as) (car bs) 0 (len (car as))))
+      (check (cat "A/B/A bit-exact output[" (str i) "]") (mh/f32-eq-p (car as) (car bs) 0 (len (car as))))
       (all-bit-eq (cdr as) (cdr bs) (fx+ i 1)))))
 
 ;; Verifies alternating A/B/A CUDA Graph replay produces bit-identical A2 == A1 on every output.
 (def- test-aba-replay! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((c (wk/make-wukongcfg 'bf16 'silu 8 8 32 4 4 4 2 1e-5))
          (dt (wk/wukongcfg-dt c)) (n-x (fx* 8 (fx* 8 32)))
-         (h0 (live-handles sess))
+         (h0 (mh/live-handles-rpc sess))
          (lp-a (gen-layers c 0 101 nil nil)) (lp-b (gen-layers c 0 202 nil nil))
          (in-a (append (cons (upload-dt! sess (gen-f32 n-x 1 0.5) dt) (upload-layers! sess dt (car lp-a)))
                        (list (upload-dt! sess (gen-f32 n-x 2 0.5) dt))))
@@ -737,7 +680,7 @@
          (oa2 (run-plan! sess ph in-a)) (va2 (download-train-outs! sess dt oa2 0)) (_fa2 (free-all! sess oa2))
          (_fp (free-plan! sess ph))
          (_fi (free-all! sess in-a)) (_fj (free-all! sess in-b))
-         (h1 (live-handles sess)))
+         (h1 (mh/live-handles-rpc sess)))
     (all-bit-eq va1 va2 0)
     (check (cat "A/B/A 0 handle leaks: " (str h0) " vs " (str h1)) (fx= h0 h1))
     (print "[PASS] Gate 2b: A/B/A CUDA Graph replay bit-exact (A2 == A1 across all 16 L=2 bf16 training outputs, 0 leaks)")
@@ -749,7 +692,7 @@
                   (ok-line (fn (i64) str)) (bad-line (fn (i64) str))) -> bool (!io !fs !net !exec !try)
   (let* ((s1 (ok (cat label "-s1") (rt/rt-start launcher "cuda")))
          (r1 (xa-try (lambda ()
-                       (let* ((k1 (ok (cat label "-k1") (load-ptx! s1 nm ptx 256)))
+                       (let* ((k1 (ok (cat label "-k1") (mh/load-ptx-blob! s1 nm ptx 256)))
                               (in1 (funcall mk-ins s1))
                               (p1 (ok (cat label "-p1") (rt/rt-plan-create s1 n-in '() (list (funcall ok-line k1))))))
                          (ok (cat label "-ok-run") (rt/rt-plan-run s1 p1 in1 nil))))))
@@ -757,7 +700,7 @@
          (_chk1 (if (eq (at r1 0) 'ok) t (error (str (at r1 1)))))
          (s2 (ok (cat label "-s2") (rt/rt-start launcher "cuda")))
          (r2 (xa-try (lambda ()
-                       (let* ((k2 (ok (cat label "-k2") (load-ptx! s2 nm ptx 256)))
+                       (let* ((k2 (ok (cat label "-k2") (mh/load-ptx-blob! s2 nm ptx 256)))
                               (in2 (funcall mk-ins s2))
                               (p2 (ok (cat label "-p2") (rt/rt-plan-create s2 n-in '() (list (funcall bad-line k2)))))
                               (run2 (rt/rt-plan-run s2 p2 in2 nil))
@@ -984,25 +927,9 @@
   (test-train-cell! sess "san-aln-bf16-L2" (wk/make-wukongcfg 'bf16 'relu 8 8 32 4 4 4 2 1e-5) 32)
   t)
 
-;; Runs sanitize-work! under compute-sanitizer --tool <tool> with ALIEN_ML_PLAN_CGRAPH=1.
+;; Run sanitize-work! under compute-sanitizer --tool <tool> with ALIEN_ML_PLAN_CGRAPH=1.
 (def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((log (sh/path-join dir (cat tool ".log")))
-         (path (sh/path-join dir (cat "cuda-" tool)))
-         (_w (check (cat "write " tool " launcher")
-                    (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" cs
-                                               "' --tool " tool " --log-file '" log "' '"
-                                               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
-         (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
-         (_b (check (cat "compute-sanitizer " tool " backend==cuda") (equal (rt/rtsession-backend sess) "cuda")))
-         (_r (sanitize-work! sess))
-         (_s (rt/rt-stop sess))
-         (txt (read-file log)))
-    (check (cat "compute-sanitizer " tool ": " txt)
-           (if (equal tool "racecheck")
-             (s/contains txt "RACECHECK SUMMARY: 0 hazards")
-             (s/contains txt "ERROR SUMMARY: 0 errors")))
-    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards)"))
-    t))
+  (mh/sanitize-tool! dir bin cs tool t sanitize-work!))
 
 ;; Opt-in Gate 3 (ALIEN_CR17_SANITIZE=1).
 (def- gate3! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -1023,34 +950,16 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; True when CUDA is explicitly disabled via CUDA_VISIBLE_DEVICES="".
-(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
-  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (and (stringp cvd) (equal cvd ""))))
-
-;; Returns ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
-(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
-
-;; Writes a launcher wrapper enabling CUDA Graph plan replay.
-(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
-  (let ((path (sh/path-join dir "cuda-cg-daemon")))
-    (check "write launcher"
-           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '"
-                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
-    path))
-
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr17-w2"))
          (_g1a (gate1a-caps!))
          (_g1b (gate1b-fail-closed!))
          (_g1c (gate1c-ptxas! dir)))
-    (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
+    (if (and (mh/cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
       (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
-      (let* ((bin (daemon-bin))
-             (launcher (cg-launcher! dir bin))
+      (let* ((bin (mh/daemon-bin))
+             (launcher (mh/cg-launcher! dir bin))
              (gpu-r (rt/rt-start launcher "cuda")))
         (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
           (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")

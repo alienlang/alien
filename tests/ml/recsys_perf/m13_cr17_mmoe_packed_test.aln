@@ -28,6 +28,7 @@
 (import ml.cuda_mmoe_ple_fused :as ple)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Aborts the test with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -38,39 +39,23 @@
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr17_mmoe_packed_test " label ": " (format-sexp r)))))
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
-(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (lcg seed))
-           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
-           ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-f32! v1 (fx+ i 1) n nx scale))))
-
 ;; Generates n deterministic f32 values in (-scale, scale).
 (def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 29)) scale))
+  (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 29)) scale))
 
 ;; Generates n deterministic binary targets (0.0 or 1.0).
 (def- gen-bin ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed))
+    (let* ((nx (mh/lcg seed))
            ((v1 !f32-vec) (put v i (if (fx= (fxand nx 1) 0) 0.0 1.0))))
       (gen-bin v1 (fx+ i 1) n nx))))
 
 ;; Generates n positive task weights in [0.5, 1.5].
 (def- gen-tw ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed))
+    (let* ((nx (mh/lcg seed))
            ((v1 !f32-vec) (put v i (f64+ 0.5 (f64/ (f64 nx) 2147483647.0)))))
       (gen-tw v1 (fx+ i 1) n nx))))
-
-;; True when thunk raises an error.
-(def- fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
 
 ;; Positive f64 square root via ml.math_pure/rsqrt.
 (def- my-sqrt ((x f64)) -> f64
@@ -85,12 +70,6 @@
 
 ;; Absolute value of an f64.
 (def- abs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; True when two f32-vecs are bit-equal over [0, n).
-(def- f32-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((not (f64= (at a i) (at b i))) nil)
-        (t (f32-bit-eq a b (fx+ i 1) n))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none, fail-closed checks, and ptxas -v audit
@@ -188,10 +167,10 @@
          (bad-c (ple/make-mmoeplecfg 'i32 'bce 16 32 32 16 4 4 2))
          (ok-ld (lambda ((nm str) (ptx str) (bx i64)) (cons 'ok 1)))
          (ok-cr (lambda ((ni i64) (ors (list i64)) (ls (list str))) (cons 'ok 7))))
-    (check "bad dt packed ptx" (fails-p (lambda () (pk/mmoe-gate-combine-packed-ptx 'i32))))
-    (check "bad arch packed ptx" (fails-p (lambda () (pk/mmoe-relu-tower1-fwd-ptx-for "sm_70" 'f32))))
-    (check "bad cfg packed kernels" (fails-p (lambda () (ple/mmoe-ple-packed-kernels bad-c))))
-    (check "bad cfg packed train kernels" (fails-p (lambda () (ple/mmoe-ple-packed-train-kernels bad-c))))
+    (check "bad dt packed ptx" (mh/fails-p (lambda () (pk/mmoe-gate-combine-packed-ptx 'i32))))
+    (check "bad arch packed ptx" (mh/fails-p (lambda () (pk/mmoe-relu-tower1-fwd-ptx-for "sm_70" 'f32))))
+    (check "bad cfg packed kernels" (mh/fails-p (lambda () (ple/mmoe-ple-packed-kernels bad-c))))
+    (check "bad cfg packed train kernels" (mh/fails-p (lambda () (ple/mmoe-ple-packed-train-kernels bad-c))))
     (check "bad cfg packed compile!"
            (eq (car (ple/mmoe-ple-packed-plan-compile! ok-ld ok-cr bad-c (map) 5)) 'err))
     (check "bad cfg packed serve compile!"
@@ -213,11 +192,11 @@
     (check "dwt0-splits f16 B=4096 -> 4" (fx= (pk/mmoe-dwt0-splits 'f16 4096 256 512) 4))
     (check "t01-tc-fwd-grid non-pos -> 0" (fx= (car (tf/mmoe-tower01-tc-fwd-grid 0 4)) 0))
     (check "dxgate-add-dx-grid non-pos -> 0" (fx= (car (tf/mmoe-dxgate-add-dx-grid 'bf16 0 64)) 0))
-    (check "bad dt t01-tc-fwd" (fails-p (lambda () (tf/mmoe-tower01-tc-fwd-ptx 'f32))))
-    (check "bad dt t01-tc-fwd-train" (fails-p (lambda () (tf/mmoe-tower01-tc-fwd-train-ptx 'f32))))
+    (check "bad dt t01-tc-fwd" (mh/fails-p (lambda () (tf/mmoe-tower01-tc-fwd-ptx 'f32))))
+    (check "bad dt t01-tc-fwd-train" (mh/fails-p (lambda () (tf/mmoe-tower01-tc-fwd-train-ptx 'f32))))
     (check "dymix-bmm-tc eligible bf16" (bmt/mmoe-dymix-bmm-tc-eligible-p 'bf16 4 4096 512 256))
     (check "dymix-bmm-tc grid non-pos -> 0" (fx= (car (bmt/mmoe-dymix-bmm-tc-grid 4 0 512)) 0))
-    (check "bad dt dymix-bmm-tc" (fails-p (lambda () (bmt/mmoe-dymix-bmm-tc-ptx 'f32))))
+    (check "bad dt dymix-bmm-tc" (mh/fails-p (lambda () (bmt/mmoe-dymix-bmm-tc-ptx 'f32))))
     (check "tower1-bwd-splits B=4096 -> 54" (fx= (pk/mmoe-tower1-bwd-splits 4096) 54))
     ;; Assert all 4 new TC kernels are present in mmoe-ple-all-kernels-for.
     (let ((all-ks (ple/mmoe-ple-all-kernels-for "sm_80")))
@@ -379,20 +358,6 @@
 (def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
   (s/parse-int-strict (map-get-or (ok "info" (rt/rt-info sess)) "active_handles" "-1")))
 
-;; Loads one PTX kernel into sess (caching by entry name).
-(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-  (let* ((kl (rt/rt-kernel-list sess))
-         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
-    (if (fx> dhit 0) (cons 'ok dhit)
-      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-        (if (eq (car ra) 'err) ra
-          (let* ((sra (str (cdr ra)))
-                 (sp (s/index-of sra " "))
-                 (bid (sub sra 0 sp))
-                 (path (sub sra (fx+ sp 1) (len sra)))
-                 (_w (write-file path ptx)))
-            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
-
 ;; Builds p:0..p:(n-1) input ref map for keys ks.
 (def- make-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
   (if (null ks) acc (make-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
@@ -429,19 +394,19 @@
          (irefs (make-refs (ple/mmoe-ple-input-keys) 0 (map)))
          (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
          (hb-t (ok "bt" (ple/mmoe-ple-train-plan-compile!
-                          (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                           c trefs 7)))
          (hp-i (ok "pi" (ple/mmoe-ple-packed-plan-compile!
-                          (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                           c irefs 5)))
          (hp-s (ok "ps" (ple/mmoe-ple-packed-serve-plan-compile!
-                          (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                           c irefs 5)))
          (hp-t (ok "pt" (ple/mmoe-ple-packed-train-plan-compile!
-                          (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                           c trefs 7)))
          (iins (list hx hwe hwg hwt0 hwt1))
@@ -465,7 +430,7 @@
            (f64< (rel-l2-f32 pl bl 0 1 0.0 0.0) tol))
     (check (cat tag " infer logits rel=" (str (rel-l2-f32 ilog blog 0 (len blog) 0.0 0.0)))
            (f64< (rel-l2-f32 ilog blog 0 (len blog) 0.0 0.0) tol))
-    (check (cat tag " serve==infer logits") (f32-bit-eq slog ilog 0 (len ilog)))
+    (check (cat tag " serve==infer logits") (mh/f32-eq-p slog ilog 0 (len ilog)))
     (check (cat tag " train logits rel=" (str (rel-l2-f32 tlog blog 0 (len blog) 0.0 0.0)))
            (f64< (rel-l2-f32 tlog blog 0 (len blog) 0.0 0.0) tol))
     (check (cat tag " d_x rel=" (str (rel-l2-f32 pdx bdx 0 (len bdx) 0.0 0.0)))
@@ -500,7 +465,7 @@
 (def- test-nan-inf-packed! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((nan-v (f64/ 0.0 0.0)) (ninf (f64/ -1.0 0.0)) (pinf (f64/ 1.0 0.0))
          ;; 1. mmoe-relu-tower1-fwd NaN propagation
-         (kt1 (ok "kt1" (load-ptx! sess (pk/mmoe-relu-tower1-fwd-name 'f32)
+         (kt1 (ok "kt1" (mh/load-ptx-blob! sess (pk/mmoe-relu-tower1-fwd-name 'f32)
                                    (pk/mmoe-relu-tower1-fwd-ptx 'f32) 256)))
          (vpre (put (put (f32-vec-make 8 1.0) 1 nan-v) 4 -2.0))
          (hpre (ok "pre" (rt/rt-upload-f32 sess vpre)))
@@ -514,7 +479,7 @@
          ;; 2. mmoe-gate-combine-packed: B=4, D=4, T=1, E_s=3, E_t=0
          ;; row 0: [NaN, NaN, NaN] -> uniform 1/3; row 1: [-Inf, -Inf, -Inf] -> uniform 1/3
          ;; row 2: [NaN, 0.0, 0.0] -> [0, 0.5, 0.5]; row 3: [+Inf, 1.0, 2.0] -> [1, 0, 0]
-         (kgc (ok "kgc" (load-ptx! sess (pk/mmoe-gate-combine-packed-name 'f32)
+         (kgc (ok "kgc" (mh/load-ptx-blob! sess (pk/mmoe-gate-combine-packed-name 'f32)
                                    (pk/mmoe-gate-combine-packed-ptx 'f32) 256)))
          (vgl0 (f32-vec-make 12 0.0))
          (vgl1 (put (put (put vgl0 0 nan-v) 1 nan-v) 2 nan-v))
@@ -572,7 +537,7 @@
          (tw (ple/mmoeplecfg-tw c)) (tt (ple/mmoeplecfg-n-task c))
          (ek (ple/mmoe-ple-e-k c)) (etot (ple/mmoe-ple-e-total c))
          (tol (if (eq dt 'f32) 2e-4 5e-2))
-         (vx0 (fill-f32! (f32-vec-make (fx* bb id) 0.0) 0 (fx* bb id) 701 0.3))
+         (vx0 (mh/fill-f32! (f32-vec-make (fx* bb id) 0.0) 0 (fx* bb id) 701 0.3))
          (vx (put vx0 0 (f64/ 0.0 0.0)))
          (hx (upload-dt! sess vx dt))
          (htgt (ok "tgt" (rt/rt-upload-f32 sess (gen-bin (f32-vec-make (fx* tt bb) 0.0) 0 (fx* tt bb) 702))))
@@ -584,19 +549,19 @@
          (irefs (make-refs (ple/mmoe-ple-input-keys) 0 (map)))
          (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
          (hb-t (ok "bt" (ple/mmoe-ple-train-plan-compile!
-                          (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                           c trefs 7)))
          (hp-i (ok "pi" (ple/mmoe-ple-packed-plan-compile!
-                          (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                           c irefs 5)))
          (hp-s (ok "ps" (ple/mmoe-ple-packed-serve-plan-compile!
-                          (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                           c irefs 5)))
          (hp-t (ok "pt" (ple/mmoe-ple-packed-train-plan-compile!
-                          (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                           c trefs 7)))
          (iins (list hx hwe hwg hwt0 hwt1)) (tins (list hx htgt htw hwe hwg hwt0 hwt1))
@@ -1207,11 +1172,11 @@
          (hwt0 (upload-dt! sess vwt0 'f16)) (hwt1 (upload-dt! sess vwt1 'f16))
          (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
          (hb (ok "h1-bt" (ple/mmoe-ple-train-plan-compile!
-                           (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                           (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                            (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                            c trefs 7)))
          (hp (ok "h1-pt" (ple/mmoe-ple-packed-train-plan-compile!
-                           (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                           (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                            (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                            c trefs 7)))
          (tins (list hx htgt htw hwe hwg hwt0 hwt1))
@@ -1256,11 +1221,11 @@
          (hwt0 (upload-dt! sess vwt0 'f16)) (hwt1 (upload-dt! sess vwt1 'f16))
          (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
          (hb (ok "h2-bt" (ple/mmoe-ple-train-plan-compile!
-                           (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                           (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                            (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                            c trefs 7)))
          (hp (ok "h2-pt" (ple/mmoe-ple-packed-train-plan-compile!
-                           (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                           (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                            (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                            c trefs 7)))
          (tins (list hx htgt htw hwe hwg hwt0 hwt1))
@@ -1342,7 +1307,7 @@
          (hwt1 (upload-dt! sess (gen-f32 (fx* tt tw) 218 0.1) 'f32))
          (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
          (ht (ok "ct2" (ple/mmoe-ple-packed-train-plan-compile!
-                         (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                         (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                          (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                          c trefs 7)))
          (oa1 (run-plan! sess ht (list xa tgta htw hwe hwg hwt0 hwt1)))
@@ -1358,12 +1323,12 @@
          (_fa2 (free-all! sess oa2)))
     (free-plan! sess ht)
     (free-all! sess (list xa xb tgta tgtb htw hwe hwg hwt0 hwt1))
-    (check "f32 B=2048 A2==A1 train loss" (f32-bit-eq l1 l2 0 1))
-    (check "f32 B=2048 A2==A1 train d_x" (f32-bit-eq dx1 dx2 0 (len dx1)))
-    (check "f32 B=2048 A2==A1 train d_w_exp" (f32-bit-eq dwe1 dwe2 0 (len dwe1)))
-    (check "f32 B=2048 A2==A1 train d_w_gate" (f32-bit-eq dwg1 dwg2 0 (len dwg1)))
-    (check "f32 B=2048 A2==A1 train d_w_t0" (f32-bit-eq dwt01 dwt02 0 (len dwt01)))
-    (check "f32 B=2048 A2==A1 train d_w_t1" (f32-bit-eq dwt11 dwt12 0 (len dwt11)))
+    (check "f32 B=2048 A2==A1 train loss" (mh/f32-eq-p l1 l2 0 1))
+    (check "f32 B=2048 A2==A1 train d_x" (mh/f32-eq-p dx1 dx2 0 (len dx1)))
+    (check "f32 B=2048 A2==A1 train d_w_exp" (mh/f32-eq-p dwe1 dwe2 0 (len dwe1)))
+    (check "f32 B=2048 A2==A1 train d_w_gate" (mh/f32-eq-p dwg1 dwg2 0 (len dwg1)))
+    (check "f32 B=2048 A2==A1 train d_w_t0" (mh/f32-eq-p dwt01 dwt02 0 (len dwt01)))
+    (check "f32 B=2048 A2==A1 train d_w_t1" (mh/f32-eq-p dwt11 dwt12 0 (len dwt11)))
     (check "0 leaks after f32 B=2048 A/B/A" (fx= (active-handles! sess) 0))
     t))
 
@@ -1383,15 +1348,15 @@
          (irefs (make-refs (ple/mmoe-ple-input-keys) 0 (map)))
          (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
          (hi (ok "ci" (ple/mmoe-ple-packed-plan-compile!
-                        (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                        (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                         (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                         c irefs 5)))
          (hs (ok "cs" (ple/mmoe-ple-packed-serve-plan-compile!
-                        (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                        (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                         (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                         c irefs 5)))
          (ht (ok "ct" (ple/mmoe-ple-packed-train-plan-compile!
-                        (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                        (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                         (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                         c trefs 7)))
          (ia1 (run-plan! sess hi (list xa hwe hwg hwt0 hwt1)))
@@ -1419,16 +1384,16 @@
          (_fa2 (free-all! sess oa2)))
     (free-plan! sess hi) (free-plan! sess hs) (free-plan! sess ht)
     (free-all! sess (list xa xb tgta tgtb htw hwe hwg hwt0 hwt1))
-    (check "A2==A1 infer logits" (f32-bit-eq il1 il2 0 (len il1)))
-    (check "A2==A1 infer probs" (f32-bit-eq ip1 ip2 0 (len ip1)))
-    (check "A2==A1 infer y_mix" (f32-bit-eq iy1 iy2 0 (len iy1)))
-    (check "A2==A1 serve logits" (f32-bit-eq sl1 sl2 0 (len sl1)))
-    (check "A2==A1 train loss" (f32-bit-eq l1 l2 0 1))
-    (check "A2==A1 train d_x" (f32-bit-eq dx1 dx2 0 (len dx1)))
-    (check "A2==A1 train d_w_exp" (f32-bit-eq dwe1 dwe2 0 (len dwe1)))
-    (check "A2==A1 train d_w_gate" (f32-bit-eq dwg1 dwg2 0 (len dwg1)))
-    (check "A2==A1 train d_w_t0" (f32-bit-eq dwt01 dwt02 0 (len dwt01)))
-    (check "A2==A1 train d_w_t1" (f32-bit-eq dwt11 dwt12 0 (len dwt11)))
+    (check "A2==A1 infer logits" (mh/f32-eq-p il1 il2 0 (len il1)))
+    (check "A2==A1 infer probs" (mh/f32-eq-p ip1 ip2 0 (len ip1)))
+    (check "A2==A1 infer y_mix" (mh/f32-eq-p iy1 iy2 0 (len iy1)))
+    (check "A2==A1 serve logits" (mh/f32-eq-p sl1 sl2 0 (len sl1)))
+    (check "A2==A1 train loss" (mh/f32-eq-p l1 l2 0 1))
+    (check "A2==A1 train d_x" (mh/f32-eq-p dx1 dx2 0 (len dx1)))
+    (check "A2==A1 train d_w_exp" (mh/f32-eq-p dwe1 dwe2 0 (len dwe1)))
+    (check "A2==A1 train d_w_gate" (mh/f32-eq-p dwg1 dwg2 0 (len dwg1)))
+    (check "A2==A1 train d_w_t0" (mh/f32-eq-p dwt01 dwt02 0 (len dwt01)))
+    (check "A2==A1 train d_w_t1" (mh/f32-eq-p dwt11 dwt12 0 (len dwt11)))
     (check "0 leaks after A/B/A" (fx= (active-handles! sess) 0))
     (gate2b-aba-f32-big! sess)
     (print "[PASS] Gate 2b: packed A/B/A CUDA Graph replay bit-identical (infer/serve/train + f32 B=2048 Split-K A2 == A1, 0 leaks)")
@@ -1445,7 +1410,7 @@
   (let* ((sess (ok (cat "start " tag) (rt/rt-start launcher "cuda")))
          (res (xa-try
                (lambda ()
-                 (let* ((kid (ok (cat "kload " tag) (load-ptx! sess kname kptx bx)))
+                 (let* ((kid (ok (cat "kload " tag) (mh/load-ptx-blob! sess kname kptx bx)))
                         (ins (funcall mk-ins sess))
                         (p-ok (ok (cat "pc-ok " tag) (rt/rt-plan-create sess n-in nil (list (funcall ok-line kid)))))
                         (o-ok (ok (cat "run-ok " tag) (rt/rt-plan-run sess p-ok ins nil)))
@@ -1700,13 +1665,13 @@
          (irefs (make-refs (ple/mmoe-ple-input-keys) 0 (map)))
          (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
          (hs (ok "cs" (ple/mmoe-ple-packed-serve-plan-compile!
-                        (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                        (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                         (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                         c irefs 5)))
          (ui (bench-plan-us! sess hs (list hx hwe hwg hwt0 hwt1) 10 40))
          (_fs (free-plan! sess hs))
          (ht (ok "ct" (ple/mmoe-ple-packed-train-plan-compile!
-                        (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                        (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
                         (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
                         c trefs 7)))
          (ut (bench-plan-us! sess ht (list hx htgt htw hwe hwg hwt0 hwt1) 10 40))
@@ -1787,24 +1752,6 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; True when CUDA is explicitly disabled via CUDA_VISIBLE_DEVICES="".
-(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
-  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (and (stringp cvd) (equal cvd ""))))
-
-;; Returns ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
-(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
-
-;; Writes a launcher wrapper enabling CUDA Graph plan replay.
-(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
-  (let ((path (sh/path-join dir "cuda-cg-daemon")))
-    (check "write launcher"
-           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '"
-                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
-    path))
-
 ;; Main test entrypoint with guaranteed xa-try temp-dir cleanup.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr17-w6"))
@@ -1813,11 +1760,11 @@
                  (gate1a-caps!)
                  (gate1b-fail-closed!)
                  (gate1c-ptxas! dir)
-                 (if (and (cuda-masked-p)
+                 (if (and (mh/cuda-masked-p)
                           (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
                    (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
-                   (let* ((bin (daemon-bin))
-                          (launcher (cg-launcher! dir bin))
+                   (let* ((bin (mh/daemon-bin))
+                          (launcher (mh/cg-launcher! dir bin))
                           (gpu-r (rt/rt-start launcher "cuda")))
                      (if (or (not (eq (car gpu-r) 'ok))
                              (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))

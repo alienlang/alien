@@ -23,6 +23,7 @@
 (import ml.ptx_emit :as pe)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -31,10 +32,6 @@
 ;; Unwraps (ok . v) or raises with the error payload.
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr10_ln_hbm_peak_test " label ": " (format-sexp r)))))
-
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
 
 ;; Value of element i (row i / d) for data pattern kind: 0 uniform (-scale, scale), 1 NaN at pos, 2 +Inf at pos,
 ;; 3 large mean (scale * 300) with unit spread, 4 constant rows (scale) every third row.
@@ -48,46 +45,23 @@
 
 ;; Builds an f32-vec of n values of data pattern kind.
 (def- rnd ((seed i64) (n i64) (d i64) (scale f64) (kind i64) (pos i64)) -> f32-vec
-  (rnd-fill! (f32-vec-make n 0.0) 0 n d (lcg (fx+ seed 13)) scale kind pos))
+  (rnd-fill! (f32-vec-make n 0.0) 0 n d (mh/lcg (fx+ seed 13)) scale kind pos))
 
 ;; Tail loop for rnd.
 (def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (d i64) (x i64) (scale f64) (kind i64) (pos i64)) -> !f32-vec
   (if (fx>= i n) v
     (let (((v1 !f32-vec) (put v i (cell kind i d x scale pos))))
-      (rnd-fill! v1 (fx+ i 1) n d (lcg x) scale kind pos))))
+      (rnd-fill! v1 (fx+ i 1) n d (mh/lcg x) scale kind pos))))
 
 ;; Polynomial fingerprint of a string (base 131, mod 1e9 + 7).
 (def- fp ((txt str) (i i64) (h i64)) -> i64
   (if (fx>= i (len txt)) h
     (fp txt (fx+ i 1) (fxmod (fx+ (fx* h 131) (byte txt i)) 1000000007))))
 
-;; Uploads an f32-vec as dt (f32, bf16, or f16).
-(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
-  (ok (cat "upload " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v))
-            ((eq dt 'f16) (rt/rt-upload-f16 sess v))
-            (t (rt/rt-upload-f32 sess v)))))
-
-;; Downloads a dt handle widened to f32.
-(def- down! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
-  (ok (cat "download " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
-            ((eq dt 'f16) (rt/rt-download-f16 sess h))
-            (t (rt/rt-download-f32 sess h)))))
-
-;; Frees a list of handles.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
-
 ;; Reads an integer counter field from daemon INFO.
 (def- info-int ((sess rt/RtSession) (field str)) -> i64 (!io !net !try)
   (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) field))))
     (if (null v) -1 v)))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: pure generator invariants and ptxas certification
@@ -112,7 +86,7 @@
 (def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (n i64) (opt bool) (what str)) -> bool (!io !exec)
   (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
          (txt (cat (at r 1) (at r 2)))
-         (zeros (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+         (zeros (mh/count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
     (cond
       ((and opt (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
        (print (cat "[SKIP] ptxas " arch ": not supported")))
@@ -262,7 +236,7 @@
          (o2 (ok "PLAN_RUN" (rt/rt-plan-run gpu plan ins nil)))
          (b1 (ok "y1" (rt/rt-download-bytes gpu (car o1))))
          (b2 (ok "y2" (rt/rt-download-bytes gpu (car o2)))))
-    (free-all! gpu (append o1 o2))
+    (mh/free-all! gpu (append o1 o2))
     (ok "PLAN_FREE" (rt/rt-plan-free gpu plan))
     (check (cat "LN " (str dt) " " (str n) "x" (str d) " replay not bit-identical") (equal b1 b2))
     b1))
@@ -331,20 +305,20 @@
 (def- ln-case! ((gpu rt/RtSession) (k16 i64) (k32s (list i64)) (c LnCase)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((dt (lncase-dt c)) (n (lncase-n c)) (d (lncase-d c)) (biased (lncase-biased c)) (nd (fx* n d))
          (k32 (nth (if biased 1 0) k32s))
-         (hx (up! gpu dt (rnd (fx+ d 51) nd d (lncase-scale c) (lncase-kind c) (fx+ d 3))))
-         (hw (up! gpu dt (rnd 52 d d 1.5 0 -1))) (hb (up! gpu dt (rnd 53 d d 0.5 0 -1)))
-         (gx (up! gpu 'f32 (down! gpu dt hx))) (gw (up! gpu 'f32 (down! gpu dt hw))) (gb (up! gpu 'f32 (down! gpu dt hb)))
+         (hx (mh/up! gpu dt (rnd (fx+ d 51) nd d (lncase-scale c) (lncase-kind c) (fx+ d 3))))
+         (hw (mh/up! gpu dt (rnd 52 d d 1.5 0 -1))) (hb (mh/up! gpu dt (rnd 53 d d 0.5 0 -1)))
+         (gx (mh/up! gpu 'f32 (mh/down! gpu dt hx))) (gw (mh/up! gpu 'f32 (mh/down! gpu dt hw))) (gb (mh/up! gpu 'f32 (mh/down! gpu dt hb)))
          (b16 (ln-run-bytes! gpu k16 dt n d biased (lncase-rpb c) 5 (if biased (list hx hw hb) (list hx hw))))
          (p32 (ok "PLAN_CREATE f32" (rt/rt-plan-create gpu (if biased 3 2) '(0) (ln-lines k32 'f32 n d biased 0 0))))
          (o32 (ok "PLAN_RUN f32" (rt/rt-plan-run gpu p32 (if biased (list gx gw gb) (list gx gw)) nil)))
-         (h32 (up! gpu dt (down! gpu 'f32 (car o32))))
+         (h32 (mh/up! gpu dt (mh/down! gpu 'f32 (car o32))))
          (want (ok "want" (rt/rt-download-bytes gpu h32)))
-         (h7 (up! gpu dt (f32-vec-make 1 7.0)))
+         (h7 (mh/up! gpu dt (f32-vec-make 1 7.0)))
          (seven (u16-at (ok "seven" (rt/rt-download-bytes gpu h7)) 0))
          (dd (ulp-diff dt b16 want 0 nd (make-tally 0 0 0)))
          (lab (cat "LN " (str dt) (if biased " bias " " ") (str n) "x" (str d) " kind=" (str (lncase-kind c))
                    (if (fx> (lncase-rpb c) 0) (cat " rpb=" (str (lncase-rpb c))) ""))))
-    (free-all! gpu (append o32 (list hx hw hb gx gw gb h32 h7)))
+    (mh/free-all! gpu (append o32 (list hx hw hb gx gw gb h32 h7)))
     (ok "PLAN_FREE f32" (rt/rt-plan-free gpu p32))
     (check (cat lab ": max_ulp=" (str (tally-mx dd)) " > 1 (" (str (tally-cnt dd)) " diffs)") (fx<= (tally-mx dd) 1))
     (check (cat lab ": too many diffs " (str (tally-cnt dd)) "/" (str nd)) (fx<= (fx* 1000 (tally-cnt dd)) (fx+ nd 999)))
@@ -393,18 +367,18 @@
 ;; no byte of y (odd d and d % 4 = 2 are outside its whole-word contract).
 (def- closed-case! ((gpu rt/RtSession) (kid i64) (dt sym) (biased bool) (n i64) (d i64) (seven i64)) -> bool
   (!io !fs !fs-ro !net !try)
-  (let* ((nd (fx* n d)) (hx (up! gpu dt (rnd (fx+ d 7) nd d 3.0 0 -1))) (hw (up! gpu dt (rnd 8 d d 1.5 0 -1)))
-         (hb (up! gpu dt (rnd 9 d d 0.5 0 -1)))
+  (let* ((nd (fx* n d)) (hx (mh/up! gpu dt (rnd (fx+ d 7) nd d 3.0 0 -1))) (hw (mh/up! gpu dt (rnd 8 d d 1.5 0 -1)))
+         (hb (mh/up! gpu dt (rnd 9 d d 0.5 0 -1)))
          (b (ln-run-bytes! gpu kid dt n d biased 4 5 (if biased (list hx hw hb) (list hx hw)))))
-    (free-all! gpu (list hx hw hb))
+    (mh/free-all! gpu (list hx hw hb))
     (check (cat "CR10 " (str dt) " " (str n) "x" (str d) ": wrote y outside its contract") (all-eq b 0 (fx+ nd 5) seven))))
 
 ;; The fail-closed gate: odd and d % 4 = 2 widths on the all-class kernels, incl. the 1 x 524289 overrun case.
 (def- closed-gate! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((kb (kload! gpu "bf16 bias" (lw/ln-warp-fwd-ast-dt t 'bf16))) (kh (kload! gpu "f16" (lw/ln-warp-fwd-ast-dt nil 'f16)))
-         (h7 (up! gpu 'bf16 (f32-vec-make 1 7.0))) (s7 (u16-at (ok "seven" (rt/rt-download-bytes gpu h7)) 0))
-         (h8 (up! gpu 'f16 (f32-vec-make 1 7.0))) (s8 (u16-at (ok "seven" (rt/rt-download-bytes gpu h8)) 0)))
-    (free-all! gpu (list h7 h8))
+         (h7 (mh/up! gpu 'bf16 (f32-vec-make 1 7.0))) (s7 (u16-at (ok "seven" (rt/rt-download-bytes gpu h7)) 0))
+         (h8 (mh/up! gpu 'f16 (f32-vec-make 1 7.0))) (s8 (u16-at (ok "seven" (rt/rt-download-bytes gpu h8)) 0)))
+    (mh/free-all! gpu (list h7 h8))
     (and (closed-case! gpu kb 'bf16 t 1 524289 s7) (closed-case! gpu kb 'bf16 t 37 513 s7) (closed-case! gpu kb 'bf16 t 7 1 s7)
          (closed-case! gpu kb 'bf16 t 5 130 s7) (closed-case! gpu kh 'f16 nil 3 4097 s8) (closed-case! gpu kh 'f16 nil 101 1026 s8)
          (print "[PASS] CR10 kernels touch no memory for odd D and D % 4 = 2 (incl. 1 x 524289)"))))
@@ -433,7 +407,7 @@
                    (rt/rt-plan-create gpu 0 '(0) (list "FILL i32 4 0" (fru/fmt-cuda-launch kid '(8388608 1 1) '(256 1 1) '("w:i32:r:0"))))))
          (o (ok "PLAN_RUN inv-sqrt" (rt/rt-plan-run gpu plan nil nil)))
          (c (ok "download inv-sqrt" (rt/rt-download-i32 gpu (car o)))))
-    (free-all! gpu o)
+    (mh/free-all! gpu o)
     (ok "PLAN_FREE inv-sqrt" (rt/rt-plan-free gpu plan))
     (check (cat "inv-sqrt: " (str (i32-vec-ref c 1)) " of 8388608 blocks ran") (fx= (i32-vec-ref c 1) 8388608))
     (check (cat "inv-sqrt: " (str (i32-vec-ref c 0)) " mismatches vs div.rn(1, sqrt.rn(v)), e.g. binade "
@@ -451,19 +425,11 @@
     (print (cat "[PASS] live CUDA: " (str done) " LayerNorm cases <= 1 ULP vs CR6 f32, y tail untouched, graph replay bit-identical"))
     t))
 
-;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Main entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr10-ln"))
          (_p (gate-pure! dir))
-         (bin (resolve-daemon!))
+         (bin (mh/resolve-daemon!))
          (sess-r (rt/rt-start bin "cuda")))
     (if (and (pairp sess-r) (eq (car sess-r) 'ok))
       (let* ((gpu (cdr sess-r))
