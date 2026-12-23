@@ -290,76 +290,24 @@ theorem select_mask_typed_neg1 (a b : Int) (ha : -FX_HALF ≤ a ∧ a < FX_HALF)
   rw [hmod, Nat.xor_comm (a % FX_MOD).toNat (b % FX_MOD).toNat, ← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor]
   rw [Int.ofNat_eq_natCast, Int.toNat_of_nonneg h0a, wrap_emod, wrap_id a ha]
 
+private theorem xor_two_pow_of_lt (v k : Nat) (hv : v < 2 ^ k) : v ^^^ 2 ^ k = v + 2 ^ k := by
+  apply Nat.eq_of_testBit_eq; intro i
+  rw [Nat.testBit_xor, show v + 2 ^ k = 2 ^ k * 1 + v by omega, Nat.testBit_two_pow_mul_add _ hv, Nat.testBit_two_pow]
+  by_cases hi : i < k
+  . simp [hi, show Not (k = i) by omega]
+  . rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hv (Nat.pow_le_pow_right Nat.zero_lt_two (Nat.le_of_not_lt hi)))]
+    rcases Nat.lt_or_ge k i with h | h
+    . simp [hi, Nat.testBit_lt_two_pow (Nat.one_lt_two_pow (show Ne (i - k) 0 by omega)), show Not (k = i) by omega]
+    . obtain rfl : i = k := by omega
+      simp
+
 private theorem xor_two_pow_31 (u : Nat) (hu : u < 2 ^ 32) :
     u ^^^ 2 ^ 31 = if u < 2 ^ 31 then u + 2 ^ 31 else u - 2 ^ 31 := by
-  apply Nat.eq_of_testBit_eq
-  intro i
-  rw [Nat.testBit_xor]
-  split
-  · rename_i hlt31
-    by_cases hi : i = 31
-    · subst hi
-      have hb1 : u.testBit 31 = false := Nat.testBit_lt_two_pow hlt31
-      have hb2 : (2 ^ 31 : Nat).testBit 31 = true := by decide
-      have hb3 : (u + 2 ^ 31).testBit 31 = true := by
-        rw [Nat.testBit_eq_decide_div_mod_eq]; simp only [decide_eq_true_eq]; omega
-      simp [hb1, hb2, hb3]
-    · have hb2 : (2 ^ 31 : Nat).testBit i = false := by
-        rw [Nat.testBit_two_pow]; simp [Ne.symm hi]
-      rw [hb2, Bool.xor_false]
-      by_cases hlt_i : i < 31
-      · rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq]
-        have h2i : 0 < 2 ^ i := Nat.two_pow_pos i
-        have hpow : 2 ^ i ∣ 2 ^ 31 := Nat.pow_dvd_pow 2 (by omega)
-        obtain ⟨k, hk⟩ := hpow
-        have hk_even : 2 ∣ k := by
-          have : 2 ^ (i + 1) ∣ 2 ^ 31 := Nat.pow_dvd_pow 2 (by omega)
-          obtain ⟨m, hm⟩ := this
-          have h1 : 2 ^ i * k = 2 ^ i * (2 * m) := by
-            rw [← hk, hm, Nat.pow_succ, Nat.mul_assoc, Nat.mul_comm 2 m]
-          exact ⟨m, Nat.eq_of_mul_eq_mul_left h2i h1⟩
-        rw [hk, Nat.add_mul_div_left _ _ h2i]
-        obtain ⟨m, rfl⟩ := hk_even
-        simp [Nat.add_mul_mod_self_left]
-      · have hi_gt : 32 ≤ i := by omega
-        have hb1 : u.testBit i = false :=
-          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hlt31 (Nat.pow_le_pow_right (by decide) (by omega)))
-        have hb3 : (u + 2 ^ 31).testBit i = false :=
-          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by omega) (Nat.pow_le_pow_right (by decide) hi_gt))
-        rw [hb1, hb3]
-  · rename_i hge31
-    by_cases hi : i = 31
-    · subst hi
-      have hb1 : u.testBit 31 = true := by
-        rw [Nat.testBit_eq_decide_div_mod_eq]; simp only [decide_eq_true_eq]; omega
-      have hb2 : (2 ^ 31 : Nat).testBit 31 = true := by decide
-      have hb3 : (u - 2 ^ 31).testBit 31 = false := Nat.testBit_lt_two_pow (by omega)
-      simp [hb1, hb2, hb3]
-    · have hb2 : (2 ^ 31 : Nat).testBit i = false := by
-        rw [Nat.testBit_two_pow]; simp [Ne.symm hi]
-      rw [hb2, Bool.xor_false]
-      by_cases hlt_i : i < 31
-      · rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq]
-        have h2i : 0 < 2 ^ i := Nat.two_pow_pos i
-        have hpow : 2 ^ i ∣ 2 ^ 31 := Nat.pow_dvd_pow 2 (by omega)
-        obtain ⟨k, hk⟩ := hpow
-        have hk_even : 2 ∣ k := by
-          have : 2 ^ (i + 1) ∣ 2 ^ 31 := Nat.pow_dvd_pow 2 (by omega)
-          obtain ⟨m, hm⟩ := this
-          have h1 : 2 ^ i * k = 2 ^ i * (2 * m) := by
-            rw [← hk, hm, Nat.pow_succ, Nat.mul_assoc, Nat.mul_comm 2 m]
-          exact ⟨m, Nat.eq_of_mul_eq_mul_left h2i h1⟩
-        have hdecomp : u = (u - 2 ^ 31) + 2 ^ i * k := by omega
-        have hdiv : u / 2 ^ i = ((u - 2 ^ 31) + 2 ^ i * k) / 2 ^ i := congrArg (· / 2 ^ i) hdecomp
-        rw [hdiv, Nat.add_mul_div_left _ _ h2i]
-        obtain ⟨m, rfl⟩ := hk_even
-        simp [Nat.add_mul_mod_self_left]
-      · have hi_gt : 32 ≤ i := by omega
-        have hb1 : u.testBit i = false :=
-          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hu (Nat.pow_le_pow_right (by decide) hi_gt))
-        have hb3 : (u - 2 ^ 31).testBit i = false :=
-          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by omega) (Nat.pow_le_pow_right (by decide) hi_gt))
-        rw [hb1, hb3]
+  by_cases h : u < 2 ^ 31
+  . simp only [h, reduceIte]; exact xor_two_pow_of_lt u 31 h
+  . simp only [h, reduceIte]
+    conv => lhs; rw [show u = (u - 2 ^ 31) + 2 ^ 31 by omega, <- xor_two_pow_of_lt (u - 2 ^ 31) 31 (by omega),
+      Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
 
 theorem signed32_typed_spec (x : Int) :
     signed32_typed x = (x + 2147483648) % 4294967296 - 2147483648 := by
