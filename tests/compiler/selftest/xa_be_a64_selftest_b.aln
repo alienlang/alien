@@ -1075,7 +1075,9 @@
                      (not (xa-be-a64-ir-has-lbl-ref-p ir-sys "rt_sb_stack_err"))
                      (xa-be-a64-ir-has-exact-op-p ir-reg (list 'fmov-dx 30 17))
                      (not (xa-be-a64-ir-has-exact-op-p ir-reg (list 'fmov-dx 30 16)))
-                     (fx= (xa-be-a64-ir-count-op-loop ir-reg 'fcvt-ds 0) 1)))
+                     (fx= (xa-be-a64-ir-count-op-loop ir-reg 'fcvt-ds 0) 0)
+                     (fx= (xa-be-a64-ir-count-op-loop ir-reg 'fcvt-sd 0) 0)
+                     (fx>= (xa-be-a64-ir-count-op-loop ir-reg 'fadd-s 0) 1)))
          (_e3 (if ir-ok nil (error "ir-ok check failed")))
          ;; 4. Targeted audit regression unit checks
          (mfr (vec 'a64-frame nil nil 0 0 0 0 nil nil nil nil (put (map) 0 -32) -48 -64 -80 -96 96 (map) nil (map) nil 0 0 (map) nil (map)))
