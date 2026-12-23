@@ -1399,27 +1399,27 @@
               (if (< ring_keep 0)
                 (progn
                   (if (and (== ring_keep -1) (u> ft ($x6 (+ tc 73944) 0))) (store i64 (i64->ptr (+ tc 73944)) 0 ft))
-                  (impl (linux-kernel
-                          (impl (static
+                  (impl (linux-kernel (impl (static
                                   (if (and (u>= los_drop 33554432) (!= ($x6 (+ tc 320) 0) 2)
-                                           (== (or ($x6 (+ tc 122888) 0) ($x6 (+ tc 122904) 0)) 0)
-                                           (> (load-acq i64 (i64->ptr (sym-addr \"rt_slab_pool\")) 8) 1)
-                                           (u> (load-acq i64 (i64->ptr (sym-addr \"rt_slab_pool\")) 16) 75497472))
-                                    (let ((_dr i64 (call \"rt_w1s_slab_pool_op\" 2 0 0))) (progn))))
+                                           (== (or ($x6 (+ tc 122888) 0) ($x6 (+ tc 122904) 0)) 0))
+                                    (let ((sp ptr (i64->ptr (sym-addr \"rt_slab_pool\"))))
+                                      (if (and (> (load-acq i64 sp 8) 1)
+                                               (u> (load-acq i64 sp 16)
+                                                   (select (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0) 202375168 75497472)))
+                                        (let ((_dr i64 (call \"rt_w1s_slab_pool_op\" 2 0 0))) (progn))))))
                             (portable (progn))))
-                    (portable (progn)))
-                  (ret)))
-              (let ((as0 i64 (tc-load old-alt-start)))
-                (if (== ring_keep 0)
-                  (progn (store i64 (i64->ptr (+ tc 73944)) 0 (if (!= as0 0) ft 0))
-                    (store i64 (i64->ptr (+ tc 73952)) 0 0) (ret)))
-                (let* ((os i64 (and as0 -2)) (os_e i64 ($x6 (+ tc 73944) 0))
-                       (p_alt i64 ($x6 (+ tc 73952) 0)) (oe i64 (tc-load old-end))
-                       (nsz i64 (- oe (tc-load old-start))))
-                  (store i64 (i64->ptr (+ tc 73952)) 0
-                    (call \"rt_w1s_ring_trim_one\" tc (+ os (if (u< nsz 67108864) nsz 67108864)) os_e os))
-                  (store i64 (i64->ptr (+ tc 73944)) 0
-                    (call \"rt_w1s_ring_trim_one\" tc (if (u> ft oe) ft oe) p_alt ft))))))))")
+                    (portable (progn))))
+                (let ((as0 i64 (tc-load old-alt-start)))
+                  (if (== ring_keep 0)
+                    (progn (store i64 (i64->ptr (+ tc 73944)) 0 (if (!= as0 0) ft 0))
+                      (store i64 (i64->ptr (+ tc 73952)) 0 0))
+                    (let* ((os i64 (and as0 -2)) (os_e i64 ($x6 (+ tc 73944) 0))
+                           (p_alt i64 ($x6 (+ tc 73952) 0)) (oe i64 (tc-load old-end))
+                           (nsz i64 (- oe (tc-load old-start))))
+                      (store i64 (i64->ptr (+ tc 73952)) 0
+                        (call \"rt_w1s_ring_trim_one\" tc (+ os (if (u< nsz 67108864) nsz 67108864)) os_e os))
+                      (store i64 (i64->ptr (+ tc 73944)) 0
+                        (call \"rt_w1s_ring_trim_one\" tc (if (u> ft oe) ft oe) p_alt ft))))))))))")
   ))
 
 ;; Routine group xa-air-rt-w1s-gc-b-09b of xa-air-rt-w1s-gc-arena-routines-b.

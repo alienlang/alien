@@ -15,6 +15,47 @@
       (print (cat "  [FAIL] " msg (if (fx> (len detail) 0) (cat " :: " detail) "")))
       (fx+ fail 1))))
 
+;; True when skips must fail closed (`--no-skip`, `ALIEN_NO_SKIP` != "0", or `CI` != "0").
+(def- no-skip-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; Emit [SKIP], or fail closed when no-skip mode is active.
+(def- skip-or-fail ((msg str) (why str) (fail i64)) -> i64 (!io !exec)
+  (if (no-skip-p)
+    (progn (print (cat "  [FAIL] " msg " (ALIEN_NO_SKIP=1): " why)) (fx+ fail 1))
+    (progn (print (cat "  [SKIP] " msg ": " why)) fail)))
+
+;; Count set bits in a 4-bit nibble 0..15.
+(def- nibble-popcnt ((v i64)) -> i64
+  (fx+ (fx+ (fxand v 1) (fxand (fxshr v 1) 1))
+       (fx+ (fxand (fxshr v 2) 1) (fxand (fxshr v 3) 1))))
+
+;; Sum set bits across hex digits in `/proc/self/status` `Cpus_allowed:` up to newline.
+(def- count-hex-bits ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 10) acc)
+        ((and (fx>= c 48) (fx<= c 57))
+         (count-hex-bits s (fx+ i 1) n (fx+ acc (nibble-popcnt (fx- c 48)))))
+        ((and (fx>= c 65) (fx<= c 70))
+         (count-hex-bits s (fx+ i 1) n (fx+ acc (nibble-popcnt (fx- c 55)))))
+        ((and (fx>= c 97) (fx<= c 102))
+         (count-hex-bits s (fx+ i 1) n (fx+ acc (nibble-popcnt (fx- c 87)))))
+        ((or (fx= c 44) (fx= c 32) (fx= c 9) (fx= c 13))
+         (count-hex-bits s (fx+ i 1) n acc))
+        (t -1)))))
+
+;; Return allowed CPU count from `/proc/self/status` `Cpus_allowed:`, or -1 if unavailable.
+(def- allowed-cpu-count () -> i64 !fs-ro
+  (let* ((st (read-file "/proc/self/status"))
+         (k (string-find st "Cpus_allowed:" 0)))
+    (if (fx< k 0) -1
+      (count-hex-bits st (fx+ k 13) (len st) 0))))
+
 ;; Pure --caps none program exercising (gc-trim!) directly, via first-class closures, and inside with-arena.
 (def- pure-gc-trim-src () -> str
   (cat
@@ -181,7 +222,7 @@
                (let ((ra (sh/exec-cmd (list qemu a64-b "--call" "main") "")))
                  (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "145350"))
                    "AArch64 qemu-aarch64 (gc-trim!) parity == 145350" (cat (at ra 1) " " (at ra 2)) f1))
-               (progn (print "  [SKIP] AArch64 live (gc-trim!): qemu-aarch64 not found") f1)))
+               (skip-or-fail "AArch64 live (gc-trim!)" "qemu-aarch64 not found" f1)))
          (node (or (sh/which "node") (if (sh/file-p "/usr/local/bin/node") "/usr/local/bin/node" nil)))
          (wjs (sh/path-join wd "run_wasm.mjs"))
          (_wj (write-file wjs
@@ -196,7 +237,7 @@
         (chk (and (fx= (at rw 0) 0) (equal (s/trim (at rw 1)) "42"))
           "Wasm32 node (gc-trim!) deterministic 0 (direct + closure + with-arena) == 42"
           (cat (at rw 1) " " (at rw 2)) f2))
-      (progn (print "  [SKIP] Wasm32 live (gc-trim!): node not found") f2))))
+      (skip-or-fail "Wasm32 live (gc-trim!)" "node not found" f2))))
 
 ;; Run standalone 8-shard ingestion RSS check (-O1 and -O2) proving ring-region MADV_DONTNEED + (gc-trim!).
 (def- check-ring-rss ((alien str) (wd str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
@@ -428,6 +469,172 @@
       "28"
       "27263016")))
 
+;; Extract the complete numeric MAJOR=<digits> field from --gc-stats stderr.
+(def- extract-gc-major ((s str)) -> i64
+  (let ((p (string-find s "MAJOR=" 0)))
+    (if (fx< p 0)
+      -1
+      (let* ((st (fx+ p 6))
+             (e (scan-digits s st (len s))))
+        (if (fx> e st) (int (sub s st e)) -1)))))
+
+;; Return a single-threaded fixture (with a `with-arena` vec alloc so the full slab-pool runtime variant is
+;; linked) that drops 120 MiB (80 + 20 + 20 MiB, cnt=3 > 1, total > 72 MiB and <= 128 MiB mixed cap) across a
+;; Path C major GC, proving Path C still drains when single-threaded (`r-post <= 80 MiB` vs ~131 MiB undrained).
+(def- st-path-c-drain-src () -> str
+  (cat
+    "(def- skip-ws ((s str) (i i64) (n i64)) -> i64\n"
+    "  (if (or (fx>= i n) (let ((c (char-code (string-ref s i)))) (and (not (fx= c 32)) (not (fx= c 9))))) i\n"
+    "    (skip-ws s (fx+ i 1) n)))\n"
+    "(def- parse-dec ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((c (char-code (string-ref s i))))\n"
+    "      (if (and (fx>= c 48) (fx<= c 57)) (parse-dec s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48))) acc))))\n"
+    "(def- rss-kb () -> i64 !fs\n"
+    "  (let* ((s (read-file \"/proc/self/status\")) (i (string-find s \"VmRSS:\" 0)))\n"
+    "    (if (fx< i 0) -1 (let* ((n (len s)) (j (skip-ws s (fx+ i 6) n))) (parse-dec s j n 0)))))\n"
+    "(def- touch-pages ((v !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (touch-pages (u8-vec-set v i b) (fx+ i 4096) n b)))\n"
+    "(def- make-buf ((sz i64) (b i64)) -> u8-vec\n"
+    "  (let (((v !u8-vec) (u8-vec-make sz b)))\n"
+    "    (touch-pages v 0 sz b)))\n"
+    "(def- churn-old ((k i64) (acc i64)) -> i64\n"
+    "  (if (fx<= k 0) acc\n"
+    "    (let ((v (u8-vec-make 65536 (fxand k 255))))\n"
+    "      (churn-old (fx- k 1) (fx+ acc (u8-vec-ref v 0))))))\n"
+    "(def- hold-120m () -> i64\n"
+    "  (let* ((a (make-buf 83881984 3))\n"
+    "         (b (make-buf 20967424 5))\n"
+    "         (c (make-buf 20967424 7)))\n"
+    "    (fx+ (u8-vec-ref a 0) (fx+ (u8-vec-ref b 0) (u8-vec-ref c 0)))))\n"
+    "(def main () -> i64 (!fs !io)\n"
+    "  (let* ((ar (with-arena (i64-vec-ref (i64-vec-make 16 2) 0)))\n"
+    "         (w0 (churn-old 64 0))\n"
+    "         (h (hold-120m))\n"
+    "         (w1 (churn-old 600 0))\n"
+    "         (r-post (rss-kb))\n"
+    "         (_tr (gc-trim!))\n"
+    "         (r-trim (rss-kb)))\n"
+    "    (print (cat \"ST_DRAIN_OK ar=\" (str ar) \" h=\" (str h) \" w0=\" (str w0)\n"
+    "                \" w1=\" (str w1) \" rpost=\" (str r-post) \" rtrim=\" (str r-trim)))\n"
+    "    (if (and (fx= ar 2) (fx= h 15) (fx> w0 0) (fx> w1 0)\n"
+    "             (fx> r-post 0) (fx<= r-post 81920) (fx> r-trim 0) (fx< r-trim 65536)) 0 1)))\n"))
+
+;; Verify single-threaded Path C major GC still drains rt_slab_pool above 72 MiB (full arena-pool variant).
+(def- check-st-path-c-drain ((alien str) (wd str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (sh/path-join wd "st_drain.aln"))
+         (bin (sh/path-join wd "st_drain"))
+         (_w (write-file src (st-path-c-drain-src)))
+         (c1 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src "--bin" bin) ""))
+         (r1 (if (fx= (at c1 0) 0)
+               (sh/exec-cmd (list bin "--gc-stats" "--call" "main") "")
+               (vec 1 "" "skip")))
+         (maj (if (fx= (at r1 0) 0) (extract-gc-major (at r1 2)) -1)))
+    (chk (and (fx= (at c1 0) 0) (fx= (at r1 0) 0)
+              (s/contains (at r1 1) "ST_DRAIN_OK")
+              (equal (last-nonempty-line (at r1 1)) "0")
+              (fx>= maj 2))
+      (cat "x86-64 -O2 single-threaded Path C 72 MiB drain (MAJOR=" (str maj)
+           "): " (s/trim (at r1 1)))
+      (cat (at c1 2) " " (at r1 1) " " (at r1 2)) fail)))
+
+;; Return a deterministic multicore pmap-vec fixture allocating 46 x 4 MiB (~184.7 MiB, in 144..193 MiB)
+;; across pool workers to prove Path C major GCs honor the 193 MiB multicore slab-pool cap (zero drain /
+;; minimal minor faults across repeated major GCs) while a 64 x 4 MiB (~257 MiB > 193 MiB) burst remains
+;; RSS-bounded (via settle-rss polling) and (gc-trim!) still reclaims.
+(def- mcore-pmap-slab-reuse-src () -> str
+  (cat
+    "(def- skip-ws ((s str) (i i64) (n i64)) -> i64\n"
+    "  (if (or (fx>= i n) (let ((c (char-code (string-ref s i)))) (and (not (fx= c 32)) (not (fx= c 9))))) i\n"
+    "    (skip-ws s (fx+ i 1) n)))\n"
+    "(def- parse-dec ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((c (char-code (string-ref s i))))\n"
+    "      (if (and (fx>= c 48) (fx<= c 57)) (parse-dec s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48))) acc))))\n"
+    "(def- rss-kb () -> i64 !fs\n"
+    "  (let* ((s (read-file \"/proc/self/status\")) (i (string-find s \"VmRSS:\" 0)))\n"
+    "    (if (fx< i 0) -1 (let* ((n (len s)) (j (skip-ws s (fx+ i 6) n))) (parse-dec s j n 0)))))\n"
+    "(def- settle-rss ((lim i64) (k i64)) -> i64 (!fs !actors)\n"
+    "  (let ((r (rss-kb)))\n"
+    "    (if (or (fx<= r lim) (fx<= k 0)) r\n"
+    "      (progn (recv-timeout 10) (settle-rss lim (fx- k 1))))))\n"
+    "(def- nth-sp ((s str) (i i64) (n i64) (k i64)) -> i64\n"
+    "  (if (or (fx<= k 0) (fx>= i n)) i\n"
+    "    (if (fx= (char-code (string-ref s i)) 32) (nth-sp s (fx+ i 1) n (fx- k 1)) (nth-sp s (fx+ i 1) n k))))\n"
+    "(def- minflt () -> i64 !fs\n"
+    "  (let* ((s (read-file \"/proc/self/stat\")) (rp (string-find s \") \" 0)))\n"
+    "    (if (fx< rp 0) -1 (let* ((n (len s)) (j (nth-sp s (fx+ rp 2) n 7))) (parse-dec s j n 0)))))\n"
+    "(def- mk-ids ((i i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx< i 0) acc (mk-ids (fx- i 1) (cons i acc))))\n"
+    "(def- make-tasks ((n i64)) -> (vec i64) (apply vec (mk-ids (fx- n 1) nil)))\n"
+    "(def- touch-pages ((v !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (touch-pages (u8-vec-set v i b) (fx+ i 4096) n b)))\n"
+    "(def- make-slab ((id i64)) -> u8-vec\n"
+    "  (let* ((sz 4194304)\n"
+    "         (b (fxand (fx+ id 17) 255))\n"
+    "         ((v !u8-vec) (u8-vec-make sz b)))\n"
+    "    (touch-pages v 0 sz b)))\n"
+    "(def- sum-slabs ((vs (vec u8-vec)) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((v (vec-ref vs i)))\n"
+    "      (sum-slabs vs (fx+ i 1) n (fx+ acc (fx+ (u8-vec-ref v 0) (u8-vec-ref v 4194303)))))))\n"
+    "(def- pmap-round ((tasks (vec i64))) -> i64 !actors\n"
+    "  (let ((vs (pmap-vec make-slab tasks)))\n"
+    "    (sum-slabs vs 0 (vec-len vs) 0)))\n"
+    "(def- pmap-loop ((tasks (vec i64)) (k i64) (acc i64)) -> i64 !actors\n"
+    "  (if (fx<= k 0) acc (pmap-loop tasks (fx- k 1) (fx+ acc (pmap-round tasks)))))\n"
+    "(def- churn-old ((k i64) (acc i64)) -> i64\n"
+    "  (if (fx<= k 0) acc\n"
+    "    (let ((v (u8-vec-make 65536 (fxand k 255))))\n"
+    "      (churn-old (fx- k 1) (fx+ acc (u8-vec-ref v 0))))))\n"
+    "(def main () -> i64 (!fs !io !actors)\n"
+    "  (let* ((t46 (make-tasks 46))\n"
+    "         (t64 (make-tasks 64))\n"
+    "         (w (pmap-loop t46 2 0))\n"
+    "         (f0 (minflt))\n"
+    "         (s (pmap-loop t46 8 0))\n"
+    "         (f1 (minflt))\n"
+    "         (df (fx- f1 f0))\n"
+    "         (b (pmap-round t64))\n"
+    "         (ch (churn-old 1600 0))\n"
+    "         (r-cap (settle-rss 245760 1000))\n"
+    "         (_tr (gc-trim!))\n"
+    "         (r-trim (settle-rss 65535 1000))\n"
+    "         (tot (fx+ (fx+ w s) b)))\n"
+    "    (print (cat \"MCORE_POOL_OK tot=\" (str tot) \" ch=\" (str ch)\n"
+    "                \" df=\" (str df) \" rcap=\" (str r-cap) \" rtrim=\" (str r-trim)))\n"
+    "    (if (and (fx= tot 42548) (fx> ch 0) (fx>= f0 0) (fx>= df 0) (fx< df 4096)\n"
+    "             (fx> r-cap 0) (fx<= r-cap 245760) (fx> r-trim 0) (fx< r-trim 65536)) 0 1)))\n"))
+
+;; Run the compiled multicore pmap-vec slab-reuse binary under one ALIEN_POOL_MAX_WORKERS setting.
+(def- run-mcore-pmap-case ((bin str) (workers str) (fail i64)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list "env" (cat "ALIEN_POOL_MAX_WORKERS=" workers) bin "--gc-stats" "--call" "main") ""))
+         (maj (if (fx= (at r 0) 0) (extract-gc-major (at r 2)) -1)))
+    (chk (and (fx= (at r 0) 0)
+              (s/contains (at r 1) "MCORE_POOL_OK")
+              (equal (last-nonempty-line (at r 1)) "0")
+              (fx>= maj 8))
+      (cat "x86-64 -O2 multicore pmap-vec 46x4 MiB slab reuse (workers=" workers
+           ", MAJOR=" (str maj) "): " (s/trim (at r 1)))
+      (cat (at r 1) " " (at r 2)) fail)))
+
+;; Verify multicore pmap-vec slab reuse across repeated Path C major GCs (193 MiB cap parity) for both
+;; ALIEN_POOL_MAX_WORKERS=4 and ALIEN_POOL_MAX_WORKERS=2 (rt_pool_nworkers == 1), skipping cleanly on 1-CPU hosts.
+(def- check-mcore-pmap-slab-reuse ((alien str) (wd str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((ncpu (allowed-cpu-count)))
+    (if (and (fx>= ncpu 0) (fx<= ncpu 1))
+      (skip-or-fail "x86-64 -O2 multicore pmap-vec 46x4 MiB slab reuse"
+        "host has only 1 allowed CPU (no pool workers possible)" fail)
+      (let* ((src (sh/path-join wd "mcore_pool.aln"))
+             (bin (sh/path-join wd "mcore_pool"))
+             (_w (write-file src (mcore-pmap-slab-reuse-src)))
+             (c1 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src "--bin" bin) "")))
+        (if (not (fx= (at c1 0) 0))
+          (chk nil "x86-64 -O2 --verify-ir compiles multicore pmap-vec slab reuse fixture" (at c1 2) fail)
+          (->> fail
+            (run-mcore-pmap-case bin "4")
+            (run-mcore-pmap-case bin "2")))))))
+
 ;; Entry point: run all Lane A checks inside an isolated temporary directory.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((root (sys-getcwd))
@@ -443,7 +650,9 @@
            (f5 (check-slab-pool-cap alien wd f4))
            (f6 (check-oversized-slab-reuse alien wd f5))
            (f7 (check-arena-peak-order alien wd f6))
+           (f8 (check-st-path-c-drain alien wd f7))
+           (f9 (check-mcore-pmap-slab-reuse alien wd f8))
            (_rm (sh/rm-rf wd)))
-      (if (fx= f7 0)
+      (if (fx= f9 0)
         (progn (print "=== gc_trim_ring_rss_test: ALL PASSED ===") 0)
-        (progn (print (cat "=== gc_trim_ring_rss_test: FAIL=" (str f7) " ===")) 1)))))
+        (progn (print (cat "=== gc_trim_ring_rss_test: FAIL=" (str f9) " ===")) 1)))))

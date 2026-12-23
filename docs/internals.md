@@ -892,8 +892,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   single-pass O(N) least-recently-released tail eviction via `munmap` outside the spinlock and
   `MADV_DONTNEED` tail trimming on escape promotion, bypassed under `GC64K` / `--gc-max-heap` / sandboxes /
   ACR actors, and drained on `--lib` shutdown, `(gc-trim!)`, Linux static Path C major GC after a
-  `>= 32 MiB` LOS drop when pooled bytes exceed `72 MiB` (the pure-LOS major sweep does not perform that
-  drain), or Linux `ENOMEM` for valid sizes).
+  `>= 32 MiB` LOS drop when pooled bytes exceed the active pool cap (`72 MiB` single-threaded,
+  `193 MiB` when pool workers are active, with `> 1` slab pooled; the pure-LOS major sweep does
+  not perform that drain), or Linux `ENOMEM` for valid sizes).
   [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1322) allocates non-moving slabs
   directly both for `pmap-vec` workers (`1..16 MiB` from `rt_slab_pool` or direct `mmap` on pool miss
   without batched `MADV_POPULATE_WRITE`, enabling zero-copy exclusive hold transfer via `rt_w2p_sbin_take`
