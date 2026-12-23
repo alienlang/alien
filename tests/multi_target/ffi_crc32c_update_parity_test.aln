@@ -1356,9 +1356,15 @@
     "(export-c \"crc_upd_plus1\" crc-upd-plus1 ((s u32) (p c-ptr) (n i64)) -> i64 :on-error 0)\n"
     "(export-c \"crc_one_plus1\" crc-one-plus1 ((p c-ptr) (n i64)) -> i64 :on-error 0)\n"))
 
-;; Extract Mach-O `_crc_r17_small` fast-path disassembly from `<_crc_r17_small>:` up to the first slow trampoline (`l_xa_40` / `stp`).
+;; Extract Mach-O `_crc_r17_small` fast-path disassembly from `<_crc_r17_small>:` (GNU) or `_crc_r17_small:` (llvm-objdump --macho) up to the first slow trampoline (`stp`).
 (def- extract-darwin-r17-fast ((dis-txt str)) -> str
-  (let ((p0 (string-find dis-txt "<_crc_r17_small>:" 0)))
+  (let* ((pg (string-find dis-txt "<_crc_r17_small>:" 0))
+         (pl (if (fx>= pg 0) pg (string-find dis-txt "\n_crc_r17_small:" 0)))
+         (p0
+           (cond
+             ((fx>= pl 0) pl)
+             ((s/starts-with dis-txt "_crc_r17_small:") 0)
+             (t -1))))
     (if (fx< p0 0)
       ""
       (let* ((rest (sub dis-txt p0 (len dis-txt)))
@@ -1959,6 +1965,32 @@
         b
         (find-a64-od-loop (cdr cs))))))
 
+;; Probe candidate llvm-objdump paths in `cs` and return the first binary whose `--version` lists `aarch64`.
+(def- find-llvm-a64-od-loop ((cs (list (? str)))) -> (? str) (!fs-ro !exec)
+  (if (null cs)
+    nil
+    (let ((b (car cs)))
+      (if (and (stringp b) (sh/file-p b)
+               (let ((r (sys-exec (list b "--version") "")))
+                 (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "aarch64"))))
+        b
+        (find-llvm-a64-od-loop (cdr cs))))))
+
+;; Disassemble an AArch64 Mach-O object using a Mach-O-capable GNU objdump or `llvm-objdump -d --macho --mattr=+crc`.
+;; Returns `(cons ok-p stdout)` when a Mach-O disassembler is found (`ok-p` false on nonzero exit), or `nil` when unavailable.
+(def- disasm-a64-macho ((aod-bin (? str)) (path str)) -> (? (pair bool str)) (!fs-ro !exec)
+  (let ((gnu-ok (and (stringp aod-bin)
+                     (let ((info (sys-exec (list aod-bin "--info") "")))
+                       (and (fx= (nth 0 info) 0) (s/contains (nth 1 info) "mach-o"))))))
+    (if (and gnu-ok (stringp aod-bin))
+      (let ((r (sys-exec (list aod-bin "-d" path) "")))
+        (cons (fx= (nth 0 r) 0) (nth 1 r)))
+      (let ((lod (find-llvm-a64-od-loop (list (sh/which "llvm-objdump") "/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump"))))
+        (if (stringp lod)
+          (let ((r (sys-exec (list lod "-d" "--macho" "--mattr=+crc" path) "")))
+            (cons (fx= (nth 0 r) 0) (nth 1 r)))
+          nil)))))
+
 ;; Verify zero-GC --lib shaking, HW inline + R17 + rt_lib_ffi_crc32c* guard disassembly, Apple AArch64 HW-only R17,
 ;; Win64 COFF full .pdata/.xdata extent, and live x86-64 C host parity.
 (def- check-native-libs ((st (pair i64 i64)) (alien str) (td str) (libsrc str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -2032,28 +2064,32 @@
                     (s21 (crc-chk s20b "x86-64 rt_crc32c_raw BOTH guard successors (jne -> rt_crc32c_hw, full SW path clean)" ok-x-raw))
                     (s22 (crc-chk s21 "x86-64 R17 xa_lf_fast_* BOTH guard successors (HW crc32 vs SW no-crc32)" ok-x-r17))
                     (s2a (crc-chk s22 "Win64 COFF full .pdata extent + .xdata UWOP_PUSH_NONVOL rbx (01 01 01 00 01 30) & AArch64 zero-GC nm"
-                           (and ok-w ok-anm))))
-               (if (null aod-bin)
-                 (crc-skip s2a "AArch64 & Apple darwin R17 guard/HW-only disassembly" "aarch64-capable objdump not found")
-                 (let* ((nra (nth 1 (sys-exec (list nm-bin r17-a64) "")))
-                        (s42-aoff (parse-hex-str (nm-sym-addr na "rt_has_sse42")))
-                        (s42-aroff (parse-hex-str (nm-sym-addr nra "rt_has_sse42")))
-                        (da1 (nth 1 (sys-exec (list aod-bin "-dr" "--disassemble=xa_lf_fast_crc_upd_nogc" a64-o) "")))
-                        (da2 (nth 1 (sys-exec (list aod-bin "-dr" "--disassemble=xa_lf_fast_crc_one_nogc" a64-o) "")))
-                        (dar (nth 1 (sys-exec (list aod-bin "-dr" "--disassemble=xa_lf_fast_crc_r17_small" r17-a64) "")))
-                        (draw (nth 1 (sys-exec (list aod-bin "-dr" "--disassemble=rt_crc32c_raw" a64-o) "")))
-                        (dhw (nth 1 (sys-exec (list aod-bin "-d" "--disassemble=rt_crc32c_hw" a64-o) "")))
-                        (ddar-all (nth 1 (sys-exec (list aod-bin "-d" r17-dar) "")))
-                        (ddar (extract-darwin-r17-fast ddar-all))
-                        (s2b (crc-chk s2a "AArch64 Linux xa_lf_fast_*, R17 & rt_crc32c_raw reloc+reg+BOTH-successor CFG guard checks"
-                               (and (fx>= s42-aoff 0) (fx>= s42-aroff 0)
-                                    (a64-tbz-tail-guard-ok-p da1 s42-aoff "<rt_crc32c_raw>")
-                                    (a64-tbz-tail-guard-ok-p da2 s42-aoff "<rt_crc32c_raw>")
-                                    (a64-r17-guard-ok-p dar s42-aroff)
-                                    (a64-raw-guard-ok-p draw s42-aoff)
-                                    (s/contains dhw "crc32cx")))))
+                           (and ok-w ok-anm)))
+                    (s2b
+                      (if (null aod-bin)
+                        (crc-skip s2a "AArch64 Linux R17 guard/HW-only disassembly" "aarch64-capable objdump not found")
+                        (let* ((nra (nth 1 (sys-exec (list nm-bin r17-a64) "")))
+                               (s42-aoff (parse-hex-str (nm-sym-addr na "rt_has_sse42")))
+                               (s42-aroff (parse-hex-str (nm-sym-addr nra "rt_has_sse42")))
+                               (da1 (nth 1 (sys-exec (list aod-bin "-dr" "--disassemble=xa_lf_fast_crc_upd_nogc" a64-o) "")))
+                               (da2 (nth 1 (sys-exec (list aod-bin "-dr" "--disassemble=xa_lf_fast_crc_one_nogc" a64-o) "")))
+                               (dar (nth 1 (sys-exec (list aod-bin "-dr" "--disassemble=xa_lf_fast_crc_r17_small" r17-a64) "")))
+                               (draw (nth 1 (sys-exec (list aod-bin "-dr" "--disassemble=rt_crc32c_raw" a64-o) "")))
+                               (dhw (nth 1 (sys-exec (list aod-bin "-d" "--disassemble=rt_crc32c_hw" a64-o) ""))))
+                          (crc-chk s2a "AArch64 Linux xa_lf_fast_*, R17 & rt_crc32c_raw reloc+reg+BOTH-successor CFG guard checks"
+                            (and (fx>= s42-aoff 0) (fx>= s42-aroff 0)
+                                 (a64-tbz-tail-guard-ok-p da1 s42-aoff "<rt_crc32c_raw>")
+                                 (a64-tbz-tail-guard-ok-p da2 s42-aoff "<rt_crc32c_raw>")
+                                 (a64-r17-guard-ok-p dar s42-aroff)
+                                 (a64-raw-guard-ok-p draw s42-aoff)
+                                 (s/contains dhw "crc32cx"))))))
+                    (ddar-res (disasm-a64-macho aod-bin r17-dar)))
+               (if (null ddar-res)
+                 (crc-skip s2b "Apple aarch64-apple-darwin R17 HW-only disassembly" "Mach-O-capable objdump not found")
+                 (let ((ddar (if (car ddar-res) (extract-darwin-r17-fast (cdr ddar-res)) "")))
                    (crc-chk s2b "Apple aarch64-apple-darwin R17 emits HW-only crc32cx/cb with 0 rt_has_sse42 load & 0 SW fallback"
-                     (and (s/contains ddar "crc32cx") (s/contains ddar "crc32cw")
+                     (and (car ddar-res)
+                          (s/contains ddar "crc32cx") (s/contains ddar "crc32cw")
                           (s/contains ddar "crc32ch") (s/contains ddar "crc32cb")
                           (fx= (count-substr ddar "\tadrp\t" 0 0) 1)
                           (not (s/contains ddar "#0x3b78")) (not (s/contains ddar "#0x82f6"))

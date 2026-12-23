@@ -1217,7 +1217,7 @@
                                   a64-o a64-g)))
                (rc (if (w4b-ok-p rg)
                      (w4b-run-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding"
-                                    "-fno-stack-protector" "-nostdlib" "-O2" "-Wall" "-Wextra" "-c"
+                                    "-fno-stack-protector" "-mno-outline-atomics" "-nostdlib" "-O2" "-Wall" "-Wextra" "-c"
                                     (cat (w4b-fix) "/host_w4b_a64.c") "-o" ho))
                      rg))
                (rl (if (w4b-ok-p rc) (w4b-run-cmd (list lld "-static" "-o" exe ho a64-g)) rc))

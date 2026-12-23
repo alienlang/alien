@@ -32,6 +32,13 @@
   (let ((r (ac-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; fi; done")))
     (s/trim (nth 1 r))))
 
+;; Find an objdump binary that supports AArch64 Mach-O disassembly (multi-format GNU objdump or llvm-objdump), or return "".
+(def- ac-find-macho-objdump ((od str)) -> str !exec
+  (let ((r (ac-sh (cat "if [ -n \"" od "\" ] && \"" od "\" --info 2>&1 | grep -qi mach-o; then echo \"" od "\"; exit 0; fi; "
+                       "for b in llvm-objdump /opt/llvm/bin/llvm-objdump /usr/bin/llvm-objdump; do "
+                       "if command -v \"$b\" >/dev/null 2>&1 && \"$b\" --version 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; done"))))
+    (s/trim (nth 1 r))))
+
 ;; Find a qemu-aarch64 binary in $HOME/bin, $HOME/.local/bin, or PATH, or return "".
 (def- ac-find-qemu () -> str !exec
   (let ((r (ac-sh "for b in \"$HOME/bin/qemu-aarch64\" \"$HOME/.local/bin/qemu-aarch64\" qemu-aarch64; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; if command -v \"$b\" >/dev/null 2>&1; then command -v \"$b\"; exit 0; fi; done")))
@@ -242,14 +249,18 @@
          (r2 (sys-exec (list "build/alien" "--acr" "--target" "aarch64-linux-android" "--lib" "--a64-lse" "--out-obj" and-acr "--file" src) ""))
          (s0 (ac-check st "build Apple/Android --acr objects with --no-a64-lse and --a64-lse"
                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0))
-               (cat (nth 2 r1) " " (nth 2 r2)))))
+               (cat (nth 2 r1) " " (nth 2 r2))))
+         (mod (ac-find-macho-objdump od))
+         (s1 (if (fx= (len mod) 0)
+               (ac-record s0 "SKIP" "ACR aarch64-apple-darwin LSE override disassembly: Mach-O objdump not found")
+               (let ((dr (sys-exec (list mod "-d" dar-acr) ""))
+                     (cd (ac-lse-llsc-counts mod dar-acr)))
+                 (ac-check s0 "ACR aarch64-apple-darwin --lib --no-a64-lse emits 0 LSE (LL/SC only)"
+                   (and (fx= (nth 0 dr) 0) (fx= (nth 0 cd) 0) (fx> (nth 1 cd) 0))
+                   (cat "rc=" (str (nth 0 dr)) " lse=" (str (nth 0 cd)) " llsc=" (str (nth 1 cd))))))))
     (if (fx= (len od) 0)
-      (ac-record s0 "SKIP" "ACR Apple/Android LSE override disassembly counts: aarch64 objdump not found")
-      (let* ((cd (ac-lse-llsc-counts od dar-acr))
-             (ca (ac-lse-llsc-counts od and-acr))
-             (s1 (ac-check s0 "ACR aarch64-apple-darwin --lib --no-a64-lse emits 0 LSE"
-                   (fx= (nth 0 cd) 0)
-                   (cat "lse=" (str (nth 0 cd)) " llsc=" (str (nth 1 cd))))))
+      (ac-record s1 "SKIP" "ACR aarch64-linux-android LSE override disassembly counts: aarch64 objdump not found")
+      (let ((ca (ac-lse-llsc-counts od and-acr)))
         (ac-check s1 "ACR aarch64-linux-android --lib --a64-lse emits LSE (> 0)"
           (fx> (nth 0 ca) 0)
           (cat "lse=" (str (nth 0 ca)) " llsc=" (str (nth 1 ca))))))))
@@ -270,15 +281,18 @@
          (r5 (ac-sh (cat "ALIEN_A64_LSE=0 build/alien -O2 --target aarch64-apple-darwin --a64-lse --out-obj \"" dovr-o "\" --file \"" src "\"")))
          (s0 (ac-check st "build ios-16/ios-18/ios-26/darwin-no-lse/darwin-env0/cli-override objects"
                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r18) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0) (fx= (nth 0 r4) 0) (fx= (nth 0 r5) 0))
-               (cat (nth 2 r1) " " (nth 2 r18) " " (nth 2 r2) " " (nth 2 r3) " " (nth 2 r4) " " (nth 2 r5)))))
-    (if (fx= (len od) 0)
-      (ac-record s0 "SKIP" "iOS minos + --no-a64-lse disassembly counts: aarch64 objdump not found")
-      (let* ((c16 (ac-lse-llsc-counts od ios16-o))
-             (c18 (ac-lse-llsc-counts od ios18-o))
-             (c26 (ac-lse-llsc-counts od ios26-o))
-             (cd0 (ac-lse-llsc-counts od dno-o))
-             (ce0 (ac-lse-llsc-counts od denv0-o))
-             (cov (ac-lse-llsc-counts od dovr-o))
+               (cat (nth 2 r1) " " (nth 2 r18) " " (nth 2 r2) " " (nth 2 r3) " " (nth 2 r4) " " (nth 2 r5))))
+         (mod (ac-find-macho-objdump od)))
+    (if (fx= (len mod) 0)
+      (ac-test-acr-lse-objs
+        (ac-record s0 "SKIP" "iOS minos + --no-a64-lse Mach-O disassembly counts: Mach-O objdump not found")
+        od src tmp)
+      (let* ((c16 (ac-lse-llsc-counts mod ios16-o))
+             (c18 (ac-lse-llsc-counts mod ios18-o))
+             (c26 (ac-lse-llsc-counts mod ios26-o))
+             (cd0 (ac-lse-llsc-counts mod dno-o))
+             (ce0 (ac-lse-llsc-counts mod denv0-o))
+             (cov (ac-lse-llsc-counts mod dovr-o))
              (s1 (ac-check s0 "aarch64-apple-ios --minos 16.0 emits 0 LSE (ARMv8.0 LL/SC only, A9 iPadOS 16 safe)"
                    (and (fx= (nth 0 c16) 0) (fx> (nth 1 c16) 0))
                    (cat "lse=" (str (nth 0 c16)) " llsc=" (str (nth 1 c16)))))
@@ -336,39 +350,42 @@
                      (fx= (nth 0 bv-sim) 7) (fx= (nth 1 bv-sim) 1048576))
                 (cat "dar=" (str bv-dar) " ios=" (str bv-ios) " sim=" (str bv-sim))))
          (s1 (ac-check s0b "ALIEN_A64_LSE=1 produces bit-identical object to --a64-lse"
-               (equal (read-file lse-o) (read-file env-o)) "bytes differ")))
-    (if (fx= (len od) 0)
-      (ac-record s1 "SKIP" "LSE vs LL/SC disassembly counts: aarch64 objdump not found")
-      (let* ((d-cas (ac-count-mnem od dar-o "casal"))
-             (d-add (ac-count-mnem od dar-o "ldaddal"))
-             (d-swp (ac-count-mnem od dar-o "swpal"))
-             (d-ll (fx+ (ac-count-mnem od dar-o "ldaxr") (ac-count-mnem od dar-o "stlxr")))
-             (i-lse (fx+ (ac-count-mnem od ios-o "casal")
-                      (fx+ (ac-count-mnem od ios-o "ldaddal") (ac-count-mnem od ios-o "swpal"))))
-             (i-ll (fx+ (ac-count-mnem od ios-o "ldaxr") (ac-count-mnem od ios-o "stlxr")))
-             (sm-lse (fx+ (ac-count-mnem od sim-o "casal")
-                       (fx+ (ac-count-mnem od sim-o "ldaddal") (ac-count-mnem od sim-o "swpal"))))
-             (sm-ll (fx+ (ac-count-mnem od sim-o "ldaxr") (ac-count-mnem od sim-o "stlxr")))
-             (l-ll (fx+ (ac-count-mnem od lin-o "ldaxr") (ac-count-mnem od lin-o "stlxr")))
-             (l-lse (fx+ (ac-count-mnem od lin-o "casal")
-                      (fx+ (ac-count-mnem od lin-o "ldaddal") (ac-count-mnem od lin-o "swpal"))))
-             (e-cas (ac-count-mnem od lse-o "casal"))
-             (e-add (ac-count-mnem od lse-o "ldaddal"))
-             (e-swp (ac-count-mnem od lse-o "swpal"))
-             (e-ll (fx+ (ac-count-mnem od lse-o "ldaxr") (ac-count-mnem od lse-o "stlxr")))
-             (s2 (ac-check s1 "aarch64-apple-darwin auto-emits casal/ldaddal/swpal with 0 ldaxr/stlxr"
-                   (and (fx> d-cas 0) (fx> d-add 0) (fx> d-swp 0) (fx= d-ll 0))
-                   (cat "casal=" (str d-cas) " ldaddal=" (str d-add) " swpal=" (str d-swp) " llsc=" (str d-ll))))
-             (s3 (ac-check s2 "aarch64-apple-ios --lib (default minos 16.0) stays LL/SC (0 LSE); iOS-sim auto-emits LSE"
+               (equal (read-file lse-o) (read-file env-o)) "bytes differ"))
+         (mod (ac-find-macho-objdump od))
+         (s3 (if (fx= (len mod) 0)
+               (ac-record s1 "SKIP" "Apple Mach-O LSE vs LL/SC disassembly counts: Mach-O objdump not found")
+               (let* ((d-cas (ac-count-mnem mod dar-o "casal"))
+                      (d-add (ac-count-mnem mod dar-o "ldaddal"))
+                      (d-swp (ac-count-mnem mod dar-o "swpal"))
+                      (d-ll (fx+ (ac-count-mnem mod dar-o "ldaxr") (ac-count-mnem mod dar-o "stlxr")))
+                      (i-lse (fx+ (ac-count-mnem mod ios-o "casal")
+                               (fx+ (ac-count-mnem mod ios-o "ldaddal") (ac-count-mnem mod ios-o "swpal"))))
+                      (i-ll (fx+ (ac-count-mnem mod ios-o "ldaxr") (ac-count-mnem mod ios-o "stlxr")))
+                      (sm-lse (fx+ (ac-count-mnem mod sim-o "casal")
+                                (fx+ (ac-count-mnem mod sim-o "ldaddal") (ac-count-mnem mod sim-o "swpal"))))
+                      (sm-ll (fx+ (ac-count-mnem mod sim-o "ldaxr") (ac-count-mnem mod sim-o "stlxr")))
+                      (s2 (ac-check s1 "aarch64-apple-darwin auto-emits casal/ldaddal/swpal with 0 ldaxr/stlxr"
+                            (and (fx> d-cas 0) (fx> d-add 0) (fx> d-swp 0) (fx= d-ll 0))
+                            (cat "casal=" (str d-cas) " ldaddal=" (str d-add) " swpal=" (str d-swp) " llsc=" (str d-ll)))))
+                 (ac-check s2 "aarch64-apple-ios --lib (default minos 16.0) stays LL/SC (0 LSE); iOS-sim auto-emits LSE"
                    (and (fx= i-lse 0) (fx> i-ll 0) (fx> sm-lse 0) (fx= sm-ll 0))
-                   (cat "ios_lse=" (str i-lse) " ios_llsc=" (str i-ll) " sim_lse=" (str sm-lse) " sim_llsc=" (str sm-ll))))
-             (s4 (ac-check s3 "aarch64-linux default stays ARMv8.0 LL/SC (0 LSE)"
-                   (and (fx> l-ll 0) (fx= l-lse 0))
-                   (cat "llsc=" (str l-ll) " lse=" (str l-lse))))
-             (s5 (ac-check s4 "aarch64-linux --a64-lse emits casal/ldaddal/swpal with 0 ldaxr/stlxr"
+                   (cat "ios_lse=" (str i-lse) " ios_llsc=" (str i-ll) " sim_lse=" (str sm-lse) " sim_llsc=" (str sm-ll))))))
+         (s5 (if (fx= (len od) 0)
+               (ac-record s3 "SKIP" "Linux ELF LSE vs LL/SC disassembly counts: aarch64 objdump not found")
+               (let* ((l-ll (fx+ (ac-count-mnem od lin-o "ldaxr") (ac-count-mnem od lin-o "stlxr")))
+                      (l-lse (fx+ (ac-count-mnem od lin-o "casal")
+                               (fx+ (ac-count-mnem od lin-o "ldaddal") (ac-count-mnem od lin-o "swpal"))))
+                      (e-cas (ac-count-mnem od lse-o "casal"))
+                      (e-add (ac-count-mnem od lse-o "ldaddal"))
+                      (e-swp (ac-count-mnem od lse-o "swpal"))
+                      (e-ll (fx+ (ac-count-mnem od lse-o "ldaxr") (ac-count-mnem od lse-o "stlxr")))
+                      (s4 (ac-check s3 "aarch64-linux default stays ARMv8.0 LL/SC (0 LSE)"
+                            (and (fx> l-ll 0) (fx= l-lse 0))
+                            (cat "llsc=" (str l-ll) " lse=" (str l-lse)))))
+                 (ac-check s4 "aarch64-linux --a64-lse emits casal/ldaddal/swpal with 0 ldaxr/stlxr"
                    (and (fx> e-cas 0) (fx> e-add 0) (fx> e-swp 0) (fx= e-ll 0))
-                   (cat "casal=" (str e-cas) " ldaddal=" (str e-add) " swpal=" (str e-swp) " llsc=" (str e-ll)))))
-        (ac-test-lse-minos-optout s5 od src tmp)))))
+                   (cat "casal=" (str e-cas) " ldaddal=" (str e-add) " swpal=" (str e-swp) " llsc=" (str e-ll)))))))
+    (ac-test-lse-minos-optout s5 od src tmp)))
 
 ;; Verify shifted-register ALU fusion, ldp/stp pairing, and x86-64 vs AArch64 differential parity.
 (def- ac-test-peephole-diff ((st any) (od str) (qemu str) (tmp str)) -> any (!io !fs !exec)

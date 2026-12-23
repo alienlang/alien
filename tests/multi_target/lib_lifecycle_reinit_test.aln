@@ -457,6 +457,14 @@
                "aarch64-linux --acr non-lib ELF64 control (with static quotes): zero xa_qs_state reset" (at r7 2) f6)))
     f7))
 
+;; Execute a built test binary natively or via `qemu-aarch64` (passing `-L /usr/aarch64-linux-gnu` when present for dynamic ELFs).
+(def- run-live-exe ((qemu str) (exe str)) -> any (!fs-ro !exec !try)
+  (if (fx> (len qemu) 0)
+    (if (sh/file-p "/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1")
+      (sh/exec-cmd (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\" -L /usr/aarch64-linux-gnu \"$2\"" "_" qemu exe) "")
+      (sh/exec-cmd (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\" \"$2\"" "_" qemu exe) ""))
+    (sh/exec-cmd (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\"" "_" exe) "")))
+
 ;; Build + link + execute one `--lib-shared-rt` live case (fail-closed on every compile/link/exec step).
 (def- run-shared-live-one ((td str) (arch str) (tgt str) (cc str) (qemu str) (opt-args (list str)) (opt-lbl str) (name str) (pfx str) (aln-f str) (host-c str) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((base (cat td "/" arch "_" opt-lbl "_" name))
@@ -474,9 +482,7 @@
           (let ((lk (sh/exec-cmd (list cc "-O2" host-c mo rto "-pthread" "-lm" "-o" exe) "")))
             (if (not (fx= (at lk 0) 0))
               (chk nil (cat lbl " (C link)") (at lk 2) fail)
-              (let ((run (sh/exec-cmd (if (fx> (len qemu) 0)
-                                        (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\" \"$2\"" "_" qemu exe)
-                                        (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\"" "_" exe)) "")))
+              (let ((run (run-live-exe qemu exe)))
                 (chk (fx= (at run 0) 0) lbl (cat "rc=" (str (at run 0)) " out=" (at run 1) " err=" (at run 2)) fail)))))))))
 
 ;; Build + link + execute one standalone `--lib` init-retry live case (fail-closed on every step).
@@ -492,9 +498,7 @@
       (let ((lk (sh/exec-cmd (list cc "-O2" host-c mo "-pthread" "-lm" "-o" exe) "")))
         (if (not (fx= (at lk 0) 0))
           (chk nil (cat lbl " (C link)") (at lk 2) fail)
-          (let ((run (sh/exec-cmd (if (fx> (len qemu) 0)
-                                    (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\" \"$2\"" "_" qemu exe)
-                                    (list "/bin/sh" "-c" "ulimit -c 0; timeout 30 \"$1\"" "_" exe)) "")))
+          (let ((run (run-live-exe qemu exe)))
             (chk (fx= (at run 0) 0) lbl (cat "rc=" (str (at run 0)) " out=" (at run 1) " err=" (at run 2)) fail)))))))
 
 ;; Run all 4 live cases (`rt_val_t`, `rt_mon_freelist`, `rt_pool_fut_*`, standalone `xa_qs_state`) across `-O0`, `-O2`, `-O2 -g`.
