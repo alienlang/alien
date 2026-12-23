@@ -1,5 +1,5 @@
 ;;; The Bzip2 MSB-first wire primitives and 3-tier adaptive CRC32 (16-nibble / 256-byte / 2048 slicing-by-8).
-(module bzip2_bits
+(module compress.bzip2_bits
   (export read-bits crc-table crc32 crc32-u8vec make-rev-lut crc32-hw-u8vec combine block-magic eos-magic)
 
   ;; Bzip2 stream magic markers are 48-bit BCD approximations of pi and sqrt(pi).

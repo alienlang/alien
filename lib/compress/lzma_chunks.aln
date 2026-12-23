@@ -1,7 +1,7 @@
 ;;; LZMA2 chunk boundaries and reset protocol, scanned before dictionary allocation.
-(module lzma_chunks
+(module compress.lzma_chunks
   (export Chunk chunk-control chunk-size chunk-payload chunk-end chunk-props read-chunk scan dictionary-size)
-  (import lzma_model :as m)
+  (import compress.lzma_model :as m)
   (import result :as res)
 
   ;; Describes one checked chunk without slicing its compressed source bytes.

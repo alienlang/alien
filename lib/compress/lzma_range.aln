@@ -1,7 +1,7 @@
 ;;; Adaptive binary range decoder for LZMA1 and LZMA2.
-(module lzma_range
+(module compress.lzma_range
   (export begin reset bit tree reverse-tree direct empty-alone?)
-  (import lzma_model :as m)
+  (import compress.lzma_model :as m)
 
   ;; The four-byte code after a checked zero byte is big-endian.
   (def- initial-code ((s str) (k i64)) -> i64

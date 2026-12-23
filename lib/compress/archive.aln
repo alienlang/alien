@@ -1,6 +1,6 @@
-;;; lib/archive.aln -- Pure POSIX USTAR/PAX tar, tar.gz, and PKZIP zip codec
+;;; lib/compress/archive.aln -- Pure POSIX USTAR/PAX tar, tar.gz, and PKZIP zip codec
 ;;; Usage:
-;;;   (import archive :as arc)
+;;;   (import compress.archive :as arc)
 ;;;   (arc/tar-pack (list (arc/archive-file "hello.txt" "world")))
 ;;;   (arc/zip-unpack raw-zip-bytes)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
@@ -11,7 +11,7 @@
 ;;; verifies tar octal/base-256 fields and unsigned/signed checksums, and cross-checks
 ;;; ZIP Central Directory vs Local Headers, Data Descriptors, CRC-32, and entry overlap.
 
-(module archive
+(module compress.archive
   (export ArchiveEntry make-archiveentry archiveentry-p
           archiveentry-path archiveentry-kind archiveentry-data archiveentry-mode archiveentry-mtime
           archive-file archive-file-meta archive-dir archive-dir-meta

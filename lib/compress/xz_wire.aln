@@ -1,5 +1,5 @@
 ;;; XZ framing primitives: bounded VLIs, hardware CRC32, slicing-by-8 CRC64, and zero padding.
-(module xz_wire
+(module compress.xz_wire
   (export magic zeros? vli vli-value vli-next append-vli check-length checksum checksum-range check-table
           check-table32 checksum-range32 crc32 crc32-range)
   (import crypto :as cr)

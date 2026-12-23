@@ -1,10 +1,10 @@
 ;;; Writes bounded XZ streams with canonical block records and a verified footer layout.
-(module xz_encode
+(module compress.xz_encode
   (export encode)
-  (import xz_wire :as w)
-  (import lzma_encode :as lz)
-  (import lzma_chunks :as ch)
-  (import codec_limits :as lim)
+  (import compress.xz_wire :as w)
+  (import compress.lzma_encode :as lz)
+  (import compress.lzma_chunks :as ch)
+  (import compress.codec_limits :as lim)
   (import compress_bytes :as b)
   (import result :as res)
 

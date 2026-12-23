@@ -1,12 +1,12 @@
 ;;; Pure XZ v1 stream, block, index, and footer validation.
-(module xz
+(module compress.xz
   (export xz-decode xz-decode-opts xz-encode xz-encode-opts)
-  (import xz_encode :as enc)
-  (import codec_limits :as lim)
+  (import compress.xz_encode :as enc)
+  (import compress.codec_limits :as lim)
   (import compress_bytes :as b)
-  (import lzma :as lz)
-  (import lzma_chunks :as lzc)
-  (import xz_wire :as w)
+  (import compress.lzma :as lz)
+  (import compress.lzma_chunks :as lzc)
+  (import compress.xz_wire :as w)
   (import compress_output :as out)
   (import result :as res)
 

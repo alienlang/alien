@@ -1,9 +1,9 @@
 ;;; Bzip2 selector, L1-resident u16 11-bit canonical Huffman, disjoint-AVX2 MTF, and fused BWT+RLE1 decoding.
-(module bzip2_decode
+(module compress.bzip2_decode
   (export block parse-block parse-block-u8 ParsedBlock ParsedOk ParsedErr ParsedBlockU8 ParsedU8Ok ParsedU8Err)
-  (import bzip2_bits :as bits)
-  (import bzip2_bwt :as bwt)
-  (import bzip2_rle :as rle)
+  (import compress.bzip2_bits :as bits)
+  (import compress.bzip2_bwt :as bwt)
+  (import compress.bzip2_rle :as rle)
   (import compress_output :as out)
   (import result :as res)
 
