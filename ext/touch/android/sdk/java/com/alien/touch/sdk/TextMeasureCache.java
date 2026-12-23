@@ -71,6 +71,10 @@ final class TextMeasureCache {
         if (styleOp(new long[NODE_WORDS], 18, 1, 1f, new long[2]) != 384) {
             throw new UnsatisfiedLinkError("Incompatible SDK style plan");
         }
+        // INPUT_TYPE default preserves multiline: require the valid bit, action 16 and exact payload.
+        if (scalarOp(6, 9, 30, 0, 131072, 0) != (272L << 32 | 131073L)) {
+            throw new UnsatisfiedLinkError("Incompatible SDK text plan");
+        }
     }
 
     @SuppressWarnings("restricted")
@@ -157,6 +161,7 @@ final class TextMeasureCache {
         return stateOp(3, st, dirty, inFlags, 0, 0, 0, 0, out);
     }
 
+    /** Tag raw density bits for style dispatch; bit 8 validates the returned host actions even on dedup. */
     static int styleOp(long[] st, int propId, int val, float density, long[] out) {
         long tagged = 0x100000000L | Integer.toUnsignedLong(Float.floatToRawIntBits(density));
         return stateOp(4, st, propId, val, tagged, 0, 0, 0, out);

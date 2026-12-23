@@ -21,7 +21,6 @@ import android.util.DisplayMetrics;
 import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
@@ -652,6 +651,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         drawableIdCache.clear();
     }
 
+    /** Mount a view with its kind-specific callbacks and a fresh record incarnation. */
     @Override
     public void createView(final long id, int kind) {
         checkUiThread();
@@ -667,15 +667,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 et.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
                 et.setImeOptions(EditorInfo.IME_ACTION_DONE);
                 et.setFilters(new android.text.InputFilter[] {
-                    new android.text.InputFilter() {
-                        @Override
-                        public CharSequence filter(CharSequence source, int start, int end,
-                                                   android.text.Spanned dest, int dstart, int dend) {
-                            return AmProtocol.utf8EditExceeds(dest, dstart, dend, source, start, end,
-                                    AmProtocol.AM_STR_MAX_BYTES)
-                                ? dest.subSequence(dstart, dend) : null;
-                        }
-                    }
+                    (source, start, end, dest, dstart, dend) ->
+                        AmProtocol.utf8EditExceeds(dest, dstart, dend, source, start, end, AmProtocol.AM_STR_MAX_BYTES)
+                            ? dest.subSequence(dstart, dend) : null
                 });
                 final TextFieldState st = new TextFieldState();
                 tfRef = st;
@@ -694,18 +688,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         textChangeListener.onTextChange(id, st.rev[3], s.toString(), st.rev[4]);
                     }
                 });
-                et.setOnEditorActionListener(new TextView.OnEditorActionListener() {
-                    @Override
-                    public boolean onEditorAction(TextView tv, int actionId, KeyEvent event) {
-                        /* DONE / GO / SEARCH / SEND or an ENTER key up submits (am_sdk_s_text_rev_op 5). */
-                        if (textSubmitListener != null && TextMeasureCache.textRevOp(st.rev, 5, actionId,
-                                event != null ? event.getKeyCode() : -1, event != null ? event.getAction() : -1) == 1) {
-                            long ep = (st.rev[5] != 0L) ? st.rev[6] : st.rev[4];
-                            textSubmitListener.onTextSubmit(id, st.rev[5], tv.getText().toString(), ep);
-                            return true;
-                        }
+                et.setOnEditorActionListener((tv, actionId, event) -> {
+                    if (textSubmitListener == null || TextMeasureCache.textRevOp(st.rev, 5, actionId,
+                            event != null ? event.getKeyCode() : -1, event != null ? event.getAction() : -1) != 1) {
                         return false;
                     }
+                    long ep = st.rev[5] != 0L ? st.rev[6] : st.rev[4];
+                    textSubmitListener.onTextSubmit(id, st.rev[5], tv.getText().toString(), ep);
+                    return true;
                 });
                 v = et;
                 break;
@@ -1599,159 +1589,135 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
+    /** Apply integer properties on the UI thread, leaving unsupported IDs inert. */
     @Override
     public void setPropInt(long id, int propId, int value) {
         checkUiThread();
         NodeRecord rec = nodes.get(id);
         if (rec == null) return;
         View v = rec.view;
-        switch (propId) {
-            case AmProtocol.PROP_FG_RGBA: {
-                rec.fgColorArgb = (int) TextMeasureCache.colorMathOp(0, value, 0);
-                rec.hasFgColor = true;
-                /* Pooled views dedup against their live color (also updated by tintM3Children); a stateful theme list
-                 * whose current color happens to match is still replaced. An icon retints via am_sdk_s_m3_tint_plan. */
-                if (v instanceof TextView) AndroidViewTypes.applyTypo(v, 12, rec.fgColorArgb, scaledDensity);
-                else if (rec.isIcon && v instanceof ImageView) {
-                    AndroidViewChromeStyle.m3ViewColor(v, rec, rec.fgColorArgb, null, 2);
-                }
-                if (inTintedChrome(rec)) chromeDirty = true;
-                break;
-            }
-            case AmProtocol.PROP_FONT_SIZE_Q4:
-                AndroidViewTypes.applyTypo(v, 11, value, scaledDensity);
-                break;
-            case AmProtocol.PROP_FONT_WEIGHT:
-                AndroidViewTypes.applyTypo(v, 13, (int) TextMeasureCache.colorMathOp(7, value, 0), scaledDensity);
-                break;
-            case AmProtocol.PROP_OPACITY_Q8: {
-                final float targetA = Math.max(0f, Math.min(1f, value / 255.0f));
-                /* Skip / immediate / animate plan, the clamped duration (propOut[0]), and DIRTY_ALPHA run in
-                 * am_sdk_s_alpha_plan: b0 = cancel the pending fade, b1 = set now, b2 = animate; bits 3.. = dirty. */
-                int ap = TextMeasureCache.alphaPlan(rec.state, targetA, v.getAlpha(),
-                    (rec.alphaEndAction != null ? 1 : 0) | (ValueAnimator.areAnimatorsEnabled() ? 2 : 0),
-                    rec.dirtyFlags, propOut);
-                if ((ap & 1) != 0) AndroidViewChromeStyle.cancelAlphaAnimation(rec);
-                if (nodes.get(id) != rec || rec.view != v) break;
-                if ((ap & 2) != 0) v.setAlpha(targetA);
-                if ((ap & 4) != 0) {
-                    Runnable endAction = new Runnable() {
-                        @Override
-                        public void run() {
-                            if (rec.alphaEndAction != this) return;
-                            rec.alphaEndAction = null;
-                            rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);
-                        }
-                    };
-                    rec.alphaEndAction = endAction;
-                    v.animate().alpha(targetA).setDuration(propOut[0]).withEndAction(endAction).start();
-                }
-                if (nodes.get(id) == rec && rec.view == v) {
-                    rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, ((ap >>> 3) & AndroidViewTypes.DIRTY_ALPHA) != 0);
-                }
-                break;
-            }
-            case AmProtocol.PROP_MAX_LINES:
-                AndroidViewTypes.applyTypo(v, 14, (int) TextMeasureCache.colorMathOp(8, value, 0), scaledDensity);
-                break;
-            case AmProtocol.PROP_TEXT_ALIGN:
-                AndroidViewTypes.applyTypo(v, 15, (int) TextMeasureCache.colorMathOp(9, value, 0), scaledDensity);
-                break;
-            case AmProtocol.PROP_CHECKED:
-                setCommittedToggle(rec, value != 0, true);
-                break;
-            case AmProtocol.PROP_ENABLED:
-                TextMeasureCache.propIntOp(rec.state, propId, value, 0, null);
-                if (rec.textField != null) {
-                    v.setEnabled(TextMeasureCache.textRevOp(rec.textField.rev, 4, value, 0L, 0L) == 1);
-                } else {
-                    v.setEnabled(value != 0);
-                    rec.setDirty(AndroidViewTypes.DIRTY_ENABLED, value == 0);
-                    if (rec.scrollView != null) rec.scrollView.setEnabled(value != 0);
-                }
-                AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
-                break;
-            case AmProtocol.PROP_CLIP:
-                if (rec.scrollView != null) {
-                    rec.scrollView.pinViewportClip();
-                } else if (v instanceof ViewGroup) {
-                    boolean clip = (value != 0);
-                    ((ViewGroup) v).setClipChildren(clip);
-                    ((ViewGroup) v).setClipToPadding(clip);
-                    rec.setDirty(AndroidViewTypes.DIRTY_GROUP_CLIP, clip);
-                    /* Skip when a rounded chrome clip or an applied clip radius already owns the outline. */
-                    int ca = TextMeasureCache.clipPlan(rec.state, value,
-                        (rec.dirtyFlags & AndroidViewTypes.DIRTY_OUTLINE) != 0 ? 1 : 0);
-                    if (ca == 1) {
-                        v.setOutlineProvider(ViewOutlineProvider.BOUNDS);
-                        v.setClipToOutline(true);
-                        rec.dirtyFlags |= AndroidViewTypes.DIRTY_OUTLINE;
-                    } else if (ca == 2) {
-                        // Disabling clipping leaves the outline in place for shadows until recycle.
-                        v.setClipToOutline(false);
+        boolean on = value != 0;
+        if (propId == AmProtocol.PROP_FONT_SIZE_Q4) {
+            AndroidViewTypes.applyTypo(v, 11, value, scaledDensity);
+        } else if (propId == AmProtocol.PROP_FG_RGBA || propId == AmProtocol.PROP_FONT_WEIGHT
+                || propId == AmProtocol.PROP_MAX_LINES || propId == AmProtocol.PROP_TEXT_ALIGN
+                || propId == AmProtocol.PROP_INPUT_TYPE || propId == AmProtocol.PROP_RETURN_KEY) {
+            applyTextProp(rec, propId, value);
+        } else if (propId == AmProtocol.PROP_OPACITY_Q8) {
+            final float targetA = Math.max(0f, Math.min(1f, value / 255.0f));
+            int ap = TextMeasureCache.alphaPlan(rec.state, targetA, v.getAlpha(),
+                (rec.alphaEndAction != null ? 1 : 0) | (ValueAnimator.areAnimatorsEnabled() ? 2 : 0),
+                rec.dirtyFlags, propOut);
+            if ((ap & 1) != 0) AndroidViewChromeStyle.cancelAlphaAnimation(rec);
+            if (nodes.get(id) != rec || rec.view != v) return;
+            if ((ap & 2) != 0) v.setAlpha(targetA);
+            if ((ap & 4) != 0) {
+                Runnable endAction = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (rec.alphaEndAction != this) return;
+                        rec.alphaEndAction = null;
+                        rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);
                     }
+                };
+                rec.alphaEndAction = endAction;
+                v.animate().alpha(targetA).setDuration(propOut[0]).withEndAction(endAction).start();
+            }
+            if (nodes.get(id) == rec && rec.view == v) {
+                rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, ((ap >>> 3) & AndroidViewTypes.DIRTY_ALPHA) != 0);
+            }
+        } else if (propId == AmProtocol.PROP_CHECKED) {
+            setCommittedToggle(rec, on, true);
+        } else if (propId == AmProtocol.PROP_ENABLED) {
+            TextMeasureCache.propIntOp(rec.state, propId, value, 0, null);
+            if (rec.textField != null) {
+                v.setEnabled(TextMeasureCache.textRevOp(rec.textField.rev, 4, value, 0L, 0L) == 1);
+            } else {
+                v.setEnabled(on);
+                rec.setDirty(AndroidViewTypes.DIRTY_ENABLED, !on);
+                if (rec.scrollView != null) rec.scrollView.setEnabled(on);
+            }
+            AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
+        } else if (propId == AmProtocol.PROP_CLIP) {
+            if (rec.scrollView != null) {
+                rec.scrollView.pinViewportClip();
+            } else if (v instanceof ViewGroup) {
+                ((ViewGroup) v).setClipChildren(on);
+                ((ViewGroup) v).setClipToPadding(on);
+                rec.setDirty(AndroidViewTypes.DIRTY_GROUP_CLIP, on);
+                int ca = TextMeasureCache.clipPlan(rec.state, value,
+                    (rec.dirtyFlags & AndroidViewTypes.DIRTY_OUTLINE) != 0 ? 1 : 0);
+                if (ca == 1) {
+                    v.setOutlineProvider(ViewOutlineProvider.BOUNDS);
+                    v.setClipToOutline(true);
+                    rec.dirtyFlags |= AndroidViewTypes.DIRTY_OUTLINE;
+                } else if (ca == 2) {
+                    // Keep the outline for shadows until recycle.
+                    v.setClipToOutline(false);
                 }
-                break;
-            case AmProtocol.PROP_TEXT_REV:
-                /* Stage pendingRev and flush once paired with pendingText. */
-                if (rec.textField != null && v instanceof EditText) {
-                    AndroidViewChromeStyle.stageTextPair((EditText) v, rec.textField, 0, value);
-                }
-                break;
-            case AmProtocol.PROP_SCROLL_CONTENT_H:
-                if (rec.scrollView != null && rec.scrollView.hostOp(4, value, rec.scrollView.getWidth(), 0L) == 1) {
-                    rec.scrollView.applySurfaceBounds();
-                }
-                break;
-            case AmProtocol.PROP_INPUT_TYPE:
-                if (v instanceof EditText) applyInputType(rec, (EditText) v, value);
-                break;
-            case AmProtocol.PROP_RETURN_KEY:
-                if (v instanceof EditText) {
-                    TextMeasureCache.propIntOp(rec.state, propId, value, 0, propOut);
-                    ((EditText) v).setImeOptions((int) propOut[0]);
-                }
-                break;
-            case AmProtocol.PROP_FOCUSED:
-                if (v instanceof EditText) {
-                    final TextFieldState st = rec.textField;
-                    if (st != null) st.desiredFocused = (value != 0);
-                    if (value != 0) {
-                        if (v.isAttachedToWindow()) {
-                            if (!v.isFocused()) v.requestFocus();
-                        } else {
-                            v.post(() -> {
-                                if ((st == null || st.desiredFocused) && v.isAttachedToWindow() && !v.isFocused()) {
-                                    v.requestFocus();
-                                }
-                            });
-                        }
-                    } else if (v.isFocused()) {
-                        v.clearFocus();
-                    }
-                }
-                break;
-            default:
-                if (propId < 1 || propId > AmProtocol.PROP_SHEET_DETENT || propId == AmProtocol.PROP_FIELD_ID) return;
-                long[] out = propId == AmProtocol.PROP_BG_RGBA || propId == AmProtocol.PROP_IMAGE_FIT ? propOut : null;
-                int act = TextMeasureCache.styleOp(rec.state, propId, value, density, out);
-                if ((act & ~255) != 256) throw new UnsatisfiedLinkError("Invalid SDK style plan");
-                if ((act & 2) != 0) syncSystemBarsForTheme(propOut[1] != 0L);
-                if ((act & 1) != 0) markBackgroundDirty(id, rec);
-                if ((act & 16) != 0) {
-                    if (v.getZ() != (float) value) v.setZ(value);
-                    AndroidViewChromeStyle.updateZDirty(rec);
-                }
-                if ((act & 128) != 0 && v instanceof ImageView && !rec.isIcon) applyImageFit(rec, null);
-                if ((act & 64) != 0) AndroidViewChromeStyle.updateRefreshSpinner(context, rec, q4ToPx(24 * 16));
-                if ((act & 8) != 0) AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
-                if ((act & 4) != 0) AndroidViewChromeStyle.applyCompositorTransform(rec, density);
+            }
+        } else if (propId == AmProtocol.PROP_TEXT_REV) {
+            if (rec.textField != null && v instanceof EditText) {
+                AndroidViewChromeStyle.stageTextPair((EditText) v, rec.textField, 0, value);
+            }
+        } else if (propId == AmProtocol.PROP_SCROLL_CONTENT_H) {
+            if (rec.scrollView != null && rec.scrollView.hostOp(4, value, rec.scrollView.getWidth(), 0L) == 1) {
+                rec.scrollView.applySurfaceBounds();
+            }
+        } else if (propId == AmProtocol.PROP_FOCUSED) {
+            if (!(v instanceof EditText)) return;
+            TextFieldState st = rec.textField;
+            if (st != null) st.desiredFocused = on;
+            if (!on) {
+                if (v.isFocused()) v.clearFocus();
+            } else if (v.isAttachedToWindow()) {
+                if (!v.isFocused()) v.requestFocus();
+            } else {
+                v.post(() -> {
+                    if ((st == null || st.desiredFocused) && v.isAttachedToWindow() && !v.isFocused()) v.requestFocus();
+                });
+            }
+        } else if (propId >= 1 && propId <= AmProtocol.PROP_SHEET_DETENT && propId != AmProtocol.PROP_FIELD_ID) {
+            long[] out = propId == AmProtocol.PROP_BG_RGBA || propId == AmProtocol.PROP_IMAGE_FIT ? propOut : null;
+            int act = TextMeasureCache.styleOp(rec.state, propId, value, density, out);
+            if ((act & ~255) != 256) throw new UnsatisfiedLinkError("Invalid SDK style plan");
+            if ((act & 2) != 0) syncSystemBarsForTheme(propOut[1] != 0L);
+            if ((act & 1) != 0) markBackgroundDirty(id, rec);
+            if ((act & 16) != 0) {
+                if (v.getZ() != (float) value) v.setZ(value);
+                AndroidViewChromeStyle.updateZDirty(rec);
+            }
+            if ((act & 128) != 0 && v instanceof ImageView && !rec.isIcon) applyImageFit(rec, null);
+            if ((act & 64) != 0) AndroidViewChromeStyle.updateRefreshSpinner(context, rec, q4ToPx(24 * 16));
+            if ((act & 8) != 0) AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
+            if ((act & 4) != 0) AndroidViewChromeStyle.applyCompositorTransform(rec, density);
         }
     }
 
-    private void applyInputType(NodeRecord rec, EditText et, int value) {
-        TextMeasureCache.propIntOp(rec.state, AmProtocol.PROP_INPUT_TYPE, value, et.getInputType(), propOut);
-        int it = (int) propOut[0];
+    /** Decode typography and IME writes in one scalar call without copying node state or sharing scratch output. */
+    private void applyTextProp(NodeRecord rec, int propId, int value) {
+        View v = rec.view;
+        if (propId >= AmProtocol.PROP_INPUT_TYPE && !(v instanceof EditText)) return;
+        int input = propId == AmProtocol.PROP_INPUT_TYPE ? ((EditText) v).getInputType() : 0;
+        long plan = TextMeasureCache.scalarOp(6, 9, propId, value, input, 0);
+        int op = (int) (plan >>> 32) - 256;
+        if (op < 12 || op > 17 || (op >= 16 && !(v instanceof EditText))) {
+            throw new UnsatisfiedLinkError("Invalid SDK text plan");
+        }
+        int arg = (int) plan;
+        if (op == 12) {
+            rec.fgColorArgb = arg;
+            rec.hasFgColor = true;
+            if (rec.isIcon && v instanceof ImageView) AndroidViewChromeStyle.m3ViewColor(v, rec, arg, null, 2);
+        }
+        if (op == 16) applyInputType(rec, (EditText) v, arg);
+        else if (op == 17) ((EditText) v).setImeOptions(arg);
+        else AndroidViewTypes.applyTypo(v, op, arg, scaledDensity);
+        if (op == 12 && inTintedChrome(rec)) chromeDirty = true;
+    }
+
+    /** Preserve selection and suppress callbacks while changing the field's input type. */
+    private void applyInputType(NodeRecord rec, EditText et, int it) {
         if (et.getInputType() == it) return;
         int s0 = et.getSelectionStart();
         int s1 = et.getSelectionEnd();
