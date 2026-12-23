@@ -21,8 +21,8 @@ datetime
 dns
 dns_checked
 dns_fast
-http1
-http1_lex
+http.http1
+http.http1_lex
 json_scan
 os.access
 os.access_profiles

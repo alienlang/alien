@@ -2889,7 +2889,7 @@ All 15 generic combinators and container lookups declare explicit function-level
 The [`lib/`](../lib/README.md) opt-in package tier contains **1,000+ top-level `.aln` modules** plus 12 full-stack subdirectories (`db.*`, `db_mobile.*`, `dw.*`, `web.*`, `mvc.*`, `touch.*`, `ml.*`, `ml_mobile.*`, `audio_rt.*`, `game.*`, `browser.*`, `privacy.*`). See **[`lib/README.md`](../lib/README.md)** for the single canonical catalog of all packages and **[`lib/SCRIPTING.md`](../lib/SCRIPTING.md)** for the scripting and `build/alien-run` guide.
 
 **Overview by domain** (all opt-in via `--lib-dir lib`):
-- **Data, text, parsing & formats**: JSON (`json`, `sjson`), JSONL (`jtools.jsonl`), JSON-RPC 2.0 (`jtools.jsonrpc`), SSE (`sse`), PEG, regex, SQL, GraphQL, Markdown, YAML, TOML, XML, CSV, Unicode, BPE, Rope.
+- **Data, text, parsing & formats**: JSON (`json`, `sjson`), JSONL (`jtools.jsonl`), JSON-RPC 2.0 (`jtools.jsonrpc`), SSE (`http.sse`), PEG, regex, SQL, GraphQL, Markdown, YAML, TOML, XML, CSV, Unicode, BPE, Rope.
 - **Wire protocols & RPC**: HTTP/2, HPACK, WebSocket, Protobuf, CBOR, MessagePack, FlatBuffers, Thrift.
 - **Compression & archives**: Brotli (`brotli`, `brotli_huff`, `brotli_dict`, `brotli_xform`), resumable streaming DEFLATE (`inflate_stream`), bzip2, LZMA/XZ, Zstandard, LZ4, DEFLATE/zlib/gzip, TAR/ZIP.
 - **Audio, images, documents & 2D physics**: WAV, FLAC, PNG/BMP/JPEG/SVG/TrueType rasterizer, PDF, Excel OOXML (XLSX), 2D physics & GJK, geometry & R-tree.
@@ -3093,83 +3093,84 @@ Syscall-backed canonical filesystem confinement and directory traversal (`!fs-ro
   - **Cap:** `!fs-ro !try`
   - **Description:** Recursively traverse directory `dir` confined strictly within `workspace`, collecting regular files while safely skipping escaping symlinks, dangling symlinks, and directory loops.
 
-### `sse` ([`lib/sse.aln`](../lib/sse.aln))
+<a id="sse-libssealn"></a>
+### `http.sse` ([`lib/http/sse.aln`](../lib/http/sse.aln))
 
 Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streaming accumulator (`--caps none` compatible, depends on `json`).
 
-- **[`parse-chunk-line`](../lib/sse.aln#L326):**
+- **[`parse-chunk-line`](../lib/http/sse.aln#L326):**
   - **Signature:** `(parse-chunk-line line)`
   - **Cap:** `pure`
   - **Description:** Decode UTF-8 with replacement and classify one SSE line as `(cons kind val)` (`'blank`, `'comment`, `'data`, `'event`, `'id`, `'retry`, or `'other`). For `'other`, `val` is `(cons field field-value)`.
-- **[`sse-state-init`](../lib/sse.aln#L331):**
+- **[`sse-state-init`](../lib/http/sse.aln#L331):**
   - **Signature:** `(sse-state-init)`
   - **Cap:** `pure`
   - **Description:** Create an empty incremental SSE parser state map.
-- **[`sse-state-retry`](../lib/sse.aln#L339):**
+- **[`sse-state-retry`](../lib/http/sse.aln#L339):**
   - **Signature:** `(sse-state-retry st)`
   - **Cap:** `pure`
   - **Description:** Return the last valid WHATWG `retry:` interval in milliseconds from an SSE line or chunk state, or `nil`.
-- **[`sse-feed-line`](../lib/sse.aln#L453):**
+- **[`sse-feed-line`](../lib/http/sse.aln#L453):**
   - **Signature:** `(sse-feed-line st line)`
   - **Cap:** `pure`
   - **Description:** Feed one raw SSE line into `st`, returning `(cons next-st event-or-nil)` (emits an event map on blank line when data is buffered; ignores comments and NUL `id:` values).
-- **[`sse-feed-lf-line`](../lib/sse.aln#L468):**
+- **[`sse-feed-lf-line`](../lib/http/sse.aln#L468):**
   - **Signature:** `(sse-feed-lf-line st line)`
   - **Cap:** `pure`
   - **Description:** Feed one pre-chomped line from an LF-based reader (e.g. `proc-read-line` or `read-line`), splitting any embedded CR terminators and returning `(cons next-st events-list)`.
-- **[`sse-flush`](../lib/sse.aln#L366):**
+- **[`sse-flush`](../lib/http/sse.aln#L366):**
   - **Signature:** `(sse-flush st)`
   - **Cap:** `pure`
   - **Description:** Explicitly dispatch buffered `data:` lines in line or chunk state, returning `(cons next-st event-or-nil)`. This does not process a partial line. `parse-events` instead discards incomplete events at EOF.
-- **[`sse-chunk-state-init`](../lib/sse.aln#L567):**
+- **[`sse-chunk-state-init`](../lib/http/sse.aln#L567):**
   - **Signature:** `(sse-chunk-state-init)`
   - **Cap:** `pure`
   - **Description:** Create an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF.
-- **[`sse-feed-chunk`](../lib/sse.aln#L675):**
+- **[`sse-feed-chunk`](../lib/http/sse.aln#L675):**
   - **Signature:** `(sse-feed-chunk st chunk)`
   - **Cap:** `pure`
   - **Description:** Feed one raw byte chunk, handling arbitrary UTF-8, BOM, and CRLF splits. Returns `(cons next-st events)` and does not accumulate dispatched events from earlier calls.
-- **[`sse-chunk-events`](../lib/sse.aln#L576):**
+- **[`sse-chunk-events`](../lib/http/sse.aln#L576):**
   - **Signature:** `(sse-chunk-events st)`
   - **Cap:** `pure`
   - **Description:** Return the list of SSE event maps emitted by the most recent `sse-feed-chunk` or `sse-flush` call in stream order.
-- **[`parse-events`](../lib/sse.aln#L553):**
+- **[`parse-events`](../lib/http/sse.aln#L553):**
   - **Signature:** `(parse-events raw-text)`
   - **Cap:** `pure`
   - **Description:** Parse full WHATWG SSE text (CRLF/LF/CR, optional UTF-8 BOM, multi-line `data:`, `event:`, persistent `id:`, comments) into a list of event maps, dispatching on blank lines and discarding incomplete events at EOF.
-- **[`openai-state-init`](../lib/sse.aln#L726):**
+- **[`openai-state-init`](../lib/http/sse.aln#L726):**
   - **Signature:** `(openai-state-init)`
   - **Cap:** `pure`
   - **Description:** Create an empty OpenAI Chat Completions stream accumulator state map.
-- **[`openai-state-content`](../lib/sse.aln#L740):**
+- **[`openai-state-content`](../lib/http/sse.aln#L740):**
   - **Signature:** `(openai-state-content state)`
   - **Cap:** `pure`
   - **Description:** Join all accumulated `choices[0].delta.content` chunks into the complete text string.
-- **[`openai-state-tool-calls`](../lib/sse.aln#L776):**
+- **[`openai-state-tool-calls`](../lib/http/sse.aln#L776):**
   - **Signature:** `(openai-state-tool-calls state)`
   - **Cap:** `pure`
   - **Description:** Return merged tool-call maps sorted in ascending numeric `index` order (carrying `"index"`, `"id"`, `"type"`, `"name"`, `"arguments"`, and nested `"function"`).
-- **[`openai-state-choice`](../lib/sse.aln#L797):**
+- **[`openai-state-choice`](../lib/http/sse.aln#L797):**
   - **Signature:** `(openai-state-choice state index)`
   - **Cap:** `pure`
   - **Description:** Return the finalized choice map (`content`, `tool-calls`, `finish-reason`) for a given integer choice `index`.
-- **[`openai-state-choices`](../lib/sse.aln#L818):**
+- **[`openai-state-choices`](../lib/http/sse.aln#L818):**
   - **Signature:** `(openai-state-choices state)`
   - **Cap:** `pure`
   - **Description:** Return all observed OpenAI choices sorted by ascending integer index as `(cons idx choice-map)` pairs.
-- **[`openai-done-p`](../lib/sse.aln#L748):**
+- **[`openai-done-p`](../lib/http/sse.aln#L748):**
   - **Signature:** `(openai-done-p state)`
   - **Cap:** `pure`
   - **Description:** Return `t` once the `[DONE]` sentinel has been processed.
-- **[`openai-finish-reason`](../lib/sse.aln#L752):**
+- **[`openai-finish-reason`](../lib/http/sse.aln#L752):**
   - **Signature:** `(openai-finish-reason state)`
   - **Cap:** `pure`
   - **Description:** Return the last non-empty `choices[0].finish_reason` string, or `""`.
-- **[`accumulate-openai-event`](../lib/sse.aln#L991):**
+- **[`accumulate-openai-event`](../lib/http/sse.aln#L991):**
   - **Signature:** `(accumulate-openai-event state data-str)`
   - **Cap:** `pure`
   - **Description:** Pure incremental state fold over one OpenAI SSE `data:` payload, returning `(cons t (list next-state delta-str))` or `(cons nil err-msg)`. Handles `[DONE]`, in-stream `{"error": ...}`, malformed JSON, immediate content deltas, and sparse/split `tool_calls`.
-- **[`parse-openai-stream`](../lib/sse.aln#L1531):**
+- **[`parse-openai-stream`](../lib/http/sse.aln#L1531):**
   - **Signature:** `(parse-openai-stream raw-sse)`
   - **Cap:** `pure`
   - **Description:** Full-stream helper over `parse-events` + `accumulate-openai-event`, returning `(cons t (list content tool-calls))` or `(cons nil err-msg)`, rejecting premature streams missing `[DONE]`.

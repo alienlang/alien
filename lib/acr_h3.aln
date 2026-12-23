@@ -28,7 +28,7 @@
   (import acr_quic :as q)
   (import acr_quic_wire :as qw)
   (import acr_h3_qpack :as qp)
-  (import http1_lex :as h1x)
+  (import http.http1_lex :as h1x)
   (import result :as res)
 
   ;; ==========================================================================

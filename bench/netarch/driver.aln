@@ -2,7 +2,7 @@
 (import dns :as dns)
 (import asn1 :as asn)
 (import compress.archive :as arc)
-(import http1 :as h)
+(import http.http1 :as h)
 (import result :as r)
 
 ;; Fail the benchmark on an unexpected Result instead of dropping the record.

@@ -8,7 +8,7 @@
 - **Target Repo**: `alienlang/alien` (strictly scoped to `lib/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`, `bench/ml/`, `docs/`)
 - **Prerequisites (Already Landed on `origin/main`)**:
   - `M0-M7` + Perf R1 (`7f1fd30`..`9e480be`: numeric/shape substrate, Alien-S-GPU / PTX 7.x / SIMT race sim, C11/CUDA/cuBLAS/NCCL runtime `ext/ml/alien_ml_rt.c` with AVX-512F microkernels up to 233 GF/s, inline RPC, `DT_U8`; reverse-mode AD, fusion, `hf_gpt2.aln`, `hf_llama.aln`, `bpe.aln`, `lora.aln`, `pytree_uniq.aln`, `defkernel.aln`, `triton.aln` `deftile` tile GPU DSL).
-  - `M8` verifiability (`0690563`, 123 Lean 4 `0 sorry` theorems, 1,066 VCs, 811 kernel certs, turnkey JSON proof certificate). Stdlib: `lib/acr_http.aln` (HTTP/1.1 + chunked SSE `acr-http-stream-start/chunk/end`), `lib/sse.aln` (WHATWG SSE + OpenAI stream parser), `lib/sjson.aln`, `lib/ml/philox.aln` (counter RNG).
+  - `M8` verifiability (`0690563`, 123 Lean 4 `0 sorry` theorems, 1,066 VCs, 811 kernel certs, turnkey JSON proof certificate). Stdlib: `lib/acr_http.aln` (HTTP/1.1 + chunked SSE `acr-http-stream-start/chunk/end`), `lib/http/sse.aln` (WHATWG SSE + OpenAI stream parser), `lib/sjson.aln`, `lib/ml/philox.aln` (counter RNG).
 
 ## 1. Executive Summary & Core Thesis
 
@@ -260,7 +260,7 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
   - `POST /v1/chat/completions` (`model`, `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `stop`, `seed`, `stream`, `stream_options.include_usage`, `response_format: {type: "json_object"}`, optional `adapter_id`); `POST /v1/completions` (`model`, `prompt`, same sampling/stream fields); `GET /v1/models`, `GET /health`.
   - `POST /v1/adapters`: disabled by default; enabled ONLY with `--allow-adapter-api --adapter-dir <dir>`, rejecting `..` and symlink/absolute escapes outside `<dir>`, and validating all tensor shapes before publishing.
   - **Stop-string trailing byte buffer**: holds up to `max_stop_bytes - 1` trailing UTF-8 bytes (never splitting a multi-byte sequence) before emitting SSE deltas, so multi-token stop strings never leak partially; matched stop text is stripped while `completion_tokens` counts all generated tokens.
-  - Emits `finish_reason` (`"stop"` | `"length"`), an optional final usage chunk when `stream_options.include_usage == true`, and terminal `data: [DONE]\n\n`, round-trip verified with `lib/sse.aln`'s `parse-openai-stream`.
+  - Emits `finish_reason` (`"stop"` | `"length"`), an optional final usage chunk when `stream_options.include_usage == true`, and terminal `data: [DONE]\n\n`, round-trip verified with `lib/http/sse.aln`'s `parse-openai-stream`.
 - **`examples/ml/serve_llm.aln`** (`--acr`, `lib/acr_http.aln`) runs a real Coordinator Actor (bounded FCFS waiting queue with HTTP 429, per-token SSE through the UTF-8 stop-string buffer, acknowledged cancel on client disconnect, monitor-based cleanup of dead handler actors, live `/health` counters) over a deterministic byte-level generator. It does not wire `infer_engine` into HTTP or expose `/v1/adapters`. Intended integration (Coordinator Actor protocol):
   - Messages: `(:submit req_id params reply_pid)`, `(:cancel req_id)`, `(:publish_weights ...)`, `(:register_adapter ...)`, `(:shutdown reply_pid)`. Idle -> blocking `receive`; active -> non-blocking mailbox drain before each `sched-step`.
   - Bounded `waiting_queue` (default `max_waiting = 64`) returns HTTP `429 Too Many Requests` when full.
@@ -306,7 +306,7 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
    - **Constrained JSON PDA**: 50/50 random-seeded generations parse via `sjson/decode` (multi-char BPE tokens, nested objects/arrays, budget-aware closure).
 5. **End-to-end serving, concurrency & closed-loop RLVR (`m9_serve_e2e_test.aln`, `m9_rlvr_e2e_test.aln`)**:
    - Live `serve_llm.aln` (`--acr`, ephemeral port `0`) serves concurrent `/v1/chat/completions` (streaming SSE + non-streaming), `/v1/completions`, `/v1/models`, `/health`, multi-tenant LoRA isolation (distinct adapter outputs, zero cross-tenant Radix sharing), live weight/adapter hot-swap mid-stream (zero tearing, zero UAF), preemption + recompute (exact non-duplicated output), mid-stream disconnect cancellation (zero KV block leak), and hostile HTTP `400`/`429` handling.
-   - All SSE streams parse via `sse/parse-openai-stream` and byte-match non-streaming text.
+   - All SSE streams parse via `http.sse/parse-openai-stream` and byte-match non-streaming text.
    - `rlvr_loop_demo.aln` shows deterministic reward gain `>= +0.20`, `fork_shared_tokens > 0`, `weight_sync_bytes == 0`, the `std==0` group skip test, and `active_handles == 0` after teardown.
 6. **Measured inference benchmarks (`bench/ml/bench_infer.aln`)**: median + p95 TTFT (ms), TPOT (ms/tok), throughput (tok/s), and peak runtime memory across FP32 vs `q8_0` vs `q8_vnni` vs `q4_g32` vs PagedAttention+Radix vs speculative decoding on an AMD EPYC Genoa AVX-512F host, correctness-gated, verifying linear-weight footprint `q4_g32 < 0.35 * fp32` and `q8_0 < 0.40 * fp32`.
 

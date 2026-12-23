@@ -9,7 +9,7 @@
 ;;; line, so the cases peaked at 152-816 MB live (now 16-56 MB, writing into one buffer). main runs all cases in one
 ;;; process as a plain functional check. Compile with `--caps none`.
 
-(import sse :as sse)
+(import http.sse :as sse)
 
 ;; Appends k copies of s to out.
 (def- rep-into ((out !strbuf) (s str) (k i64)) -> !strbuf
