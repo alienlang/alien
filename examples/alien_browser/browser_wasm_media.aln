@@ -7,6 +7,7 @@
 ;;;          --lib-dir lib --file examples/alien_browser/browser_wasm_media.aln --out-obj alien_browser_media.wasm
 
 (import result :as res)
+(import macros :only (let-result))
 (import json :as json)
 (import raster :as r)
 (import ttf :as ttf)
@@ -43,17 +44,26 @@
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf out-cap s) n))))
 
-;; Escape HTML special characters in extracted PDF text lines for safe rendering in the web shell.
-(def- esc-html-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+;; Write `{"ok":false,"error":<quoted>}` into caller linear-memory buffer.
+(def- err-out ((e str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+
+;; Escape HTML special characters in s (`esc-sq=t` also escapes single quote as `&#39;`).
+(def- esc-html-go ((s str) (i i64) (n i64) (esc-sq bool) (sb !strbuf)) -> str
   (if (fx>= i n)
     (strbuf-to-str sb)
     (let ((b (lim/lim-b-at s i)))
       (cond
-        ((fx= b 38) (esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
-        ((fx= b 60) (esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
-        ((fx= b 62) (esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
-        ((fx= b 34) (esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
-        (t (esc-html-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+        ((fx= b 38) (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-str! sb "&amp;")))
+        ((fx= b 60) (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-str! sb "&lt;")))
+        ((fx= b 62) (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-str! sb "&gt;")))
+        ((fx= b 34) (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-str! sb "&quot;")))
+        ((and esc-sq (fx= b 39)) (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-str! sb "&#39;")))
+        (t (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-byte! sb b)))))))
+
+;; Escape HTML special characters (without single-quote escaping) for PDF HTML rendering.
+(def- pdf-esc-html ((s str)) -> str
+  (esc-html-go s 0 (len s) nil (strbuf-new (fx+ (len s) 8))))
 
 ;; Emit HTML `<p>` lines for one PDF page card (capped at <= 1024 total HTML boxes); returns (values html-str box-count next-y).
 (def- pdf-lines-html! ((ls (list str)) (y i64) (boxes i64) (sb !strbuf)) -> (values str i64 i64)
@@ -64,8 +74,7 @@
         (pdf-lines-html! (cdr ls) (fx+ y 20) boxes sb)
         (let* (((s1 !strbuf)
                  (if (fx< boxes 1024)
-                   (let ((esc (esc-html-go ln 0 (len ln) (strbuf-new (fx+ (len ln) 8)))))
-                     (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "<p>") esc) "</p>"))
+                   (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "<p>") (pdf-esc-html ln)) "</p>")
                    sb)))
           (pdf-lines-html! (cdr ls) (fx+ y 20) (fx+ boxes 1) s1))))))
 
@@ -94,8 +103,8 @@
            ((s1 !strbuf)
              (if (fx< boxes 1024)
                (let* ((lbl (if (fx> (len u0) 96) (cat (sub u0 0 93) "...") u0))
-                      (eu (esc-html-go u0 0 (len u0) (strbuf-new (len u0))))
-                      (el (esc-html-go lbl 0 (len lbl) (strbuf-new (fx+ (len lbl) 8)))))
+                      (eu (pdf-esc-html u0))
+                      (el (pdf-esc-html lbl)))
                  (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "<p><a href=\"") eu) "\">") el) "</a></p>"))
                sb)))
       (pdf-links-html! (cdr links) (fx+ cnt 1) (fx+ y 24) (fx+ boxes 1) s1))))
@@ -103,7 +112,9 @@
 ;; Build a clean zero-script PDF HTML header + body shell.
 (def- pdf-html-open ((title str) (dk bool)) -> !strbuf
   (let* ((bg (if dk "#0f172a" "#ffffff")) (fg (if dk "#e2e8f0" "#0f172a"))
-         (hdr (cat (cat (cat (cat (cat (cat "<!doctype html><html><head><meta charset=\"utf-8\"><title>" (esc-html-go title 0 (len title) (strbuf-new 32))) "</title><style>body{margin:0;padding:28px 36px;background:") bg) ";color:") fg) ";font-family:sans-serif;line-height:1.55;}main{max-width:780px;margin:0 auto;}h2,h3{margin:14px 0 6px;}p{margin:6px 0;}</style></head><body><main>")))
+         (hdr (cat "<!doctype html><html><head><meta charset=\"utf-8\"><title>" (pdf-esc-html title)
+                   "</title><style>body{margin:0;padding:28px 36px;background:" bg ";color:" fg
+                   ";font-family:sans-serif;line-height:1.55;}main{max-width:780px;margin:0 auto;}h2,h3{margin:14px 0 6px;}p{margin:6px 0;}</style></head><body><main>")))
     (strbuf-push-str! (strbuf-new 1024) hdr)))
 
 ;; Build PDF JSON error payload matching `web-load-pdf-page-v10` error contract.
@@ -111,9 +122,10 @@
   (let* ((em (if (fx> (len err-msg) 160) (sub err-msg 0 160) err-msg))
          ((sb0 !strbuf) (pdf-html-open "PDF Error" dk))
          ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb0 "<h3>PDF Viewer Error</h3><p>")
-                          (esc-html-go em 0 (len em) (strbuf-new (fx+ (len em) 8)))) "</p></main></body></html>"))
+                          (pdf-esc-html em)) "</p></main></body></html>"))
          (ch (if (fx> vh1 200) vh1 200)))
-    (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"is_pdf\":true,\"title\":\"PDF Error\",\"url\":" (json/quote-str url)) ",\"content_h\":") (str ch)) ",\"boxes\":3,\"links\":0,\"html\":") (json/quote-str (strbuf-to-str sb1))) "}")))
+    (cat "{\"ok\":true,\"is_pdf\":true,\"title\":\"PDF Error\",\"url\":" (json/quote-str url)
+         ",\"content_h\":" (str ch) ",\"boxes\":3,\"links\":0,\"html\":" (json/quote-str (strbuf-to-str sb1)) "}")))
 
 ;; Decode untrusted PDF bytes directly via `browser.pdf_view` under BrowserLimits and return JSON summary.
 (def browser-media-load-pdf-json ((url-ptr any) (url-len i64) (pdf-ptr any) (pdf-len i64) (w i64) (h i64)
@@ -157,9 +169,9 @@
                                     (cols (clampi (lim/lim-fxd (fx- cw 32) 8) 28 110))
                                     ((sb0 !strbuf) (pdf-html-open title dk))
                                     ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb0 "<h3>")
-                                                     (esc-html-go title 0 (len title) (strbuf-new (fx+ (len title) 8)))) "</h3>"))
+                                                     (pdf-esc-html title)) "</h3>"))
                                     ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb1 "<p>")
-                                                     (esc-html-go badge 0 (len badge) (strbuf-new 32))) "</p>"))
+                                                     (pdf-esc-html badge)) "</p>"))
                                     (slinks (pv/pdfviewdoc-safe-links pdoc)))
                                (bind (phtml b3 y3) (pdf-pages-html! (pv/pdfviewdoc-page-texts pdoc) 0 pc 64 cols 3 sb2)
                                  (bind (lhtml nboxes nlinks y4)
@@ -227,7 +239,7 @@
                   (ch (json-int-or obj "channels" 0))
                   (fr (json-int-or obj "frames" 0)))
              (match (audrt/audio-rt-validate-header raw-len sr ch fr 128 4096 t)
-               ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
+               ((res/Err e) (err-out e out-buf out-cap))
                ((res/Ok _) (write-out (enrich-audio-json j obj sr ch) out-buf out-cap))))
            (write-out j out-buf out-cap)))))))
 
@@ -241,19 +253,13 @@
              (sr (json-int-or obj "rate" 0))
              (ch (json-int-or obj "channels" 0))
              (fr (json-int-or obj "frames" 0)))
-        (match (audrt/audio-rt-validate-header raw-len sr ch fr 128 4096 t)
-          ((res/Err e) (res/Err e))
-          ((res/Ok sp)
-           (match (ms/decode-audio-pcm-strict raw)
-             ((res/Err e) (res/Err e))
-             ((res/Ok pcm)
-              (let ((n (len pcm)))
-                (match (audrt/audio-rt-validate-buffer sp n)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok _)
-                   (if (or (fx> n (audrt/AUDIO-RT-MAX-PCM-BYTES)) (fx<= ch 0))
-                     (res/Err "cap")
-                     (res/Ok (cons ch pcm))))))))))))))
+        (let-result
+          ((sp (audrt/audio-rt-validate-header raw-len sr ch fr 128 4096 t))
+           (pcm (ms/decode-audio-pcm-strict raw))
+           (_ (audrt/audio-rt-validate-buffer sp (len pcm))))
+          (if (or (fx> (len pcm) (audrt/AUDIO-RT-MAX-PCM-BYTES)) (fx<= ch 0))
+            (res/Err "cap")
+            (res/Ok (cons ch pcm))))))))
 
 ;; Decode untrusted WAV or FLAC bytes into contiguous little-endian signed 16-bit interleaved PCM bytes;
 ;; enforces V15 decoded PCM cap (<= 15,360,000 B / 3,840,000 frames), real `"rate"`, & exact packed length BEFORE returning,
@@ -514,7 +520,7 @@
     (let ((q (bytes-find-byte s i 34)))
       (if (fx< q 0) (strbuf-to-str sb)
         (let* ((pr (rdr-parse-aml-str s (fx+ q 1) n (strbuf-new 64)))
-               (txt (esc-html-go (car pr) 0 (len (car pr)) (strbuf-new (fx+ (len (car pr)) 16))))
+               (txt (pdf-esc-html (car pr)))
                (nxt (cdr pr))
                (tag (cond
                       ((and (fx>= q 4) (lim/lim-se? (sub s (fx- q 4) q) "(h1 ")) "h1")
@@ -586,7 +592,7 @@
               (wc (rdr/readersummary-word-count rs)) (sec (rdr/readersummary-est-read-sec rs))
               (mins (if (fx> sec 0) (let ((m0 (lim/lim-fxd (fx+ sec 59) 60))) (if (fx> m0 1) m0 1)) 0))
               (rt (rdr/readersummary-title rs))
-              (ttl (esc-html-go rt 0 (len rt) (strbuf-new (fx+ (len rt) 16))))
+              (ttl (pdf-esc-html rt))
               (html (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "<!DOCTYPE html><html><head><title>" ttl) " - Reader</title><style>body{background:") bg) ";color:") fg) ";font-size:18px;line-height:1.65;max-width:700px;margin:0 auto;padding:28px 20px;}.meta{color:") muted) ";font-size:13px;margin-bottom:20px;}pre{background:") cbg) ";padding:12px;border-radius:6px;}</style></head><body><article><h1>") ttl) "</h1><p class=\"meta\">") (str wc)) " words | ") (str (if (fx> mins 1) mins 1))) " min read</p>") body) "</article></body></html>"))
               (dot (sh-utf8-dot))
               (hud (cat (cat (cat (cat (cat "Reader Mode " dot) " ") (str wc)) " words") (if (fx> mins 0) (cat (cat (cat (cat " " dot) " ~") (str mins)) " min read") ""))))
@@ -771,36 +777,26 @@
       (write-out (audrt/audio-rt-validate-json enc-bytes rate channels frames block-pow2 ring-cap)
                  out-buf out-cap))))
 
+;; Pure deterministic two-replica V15 3-table ADMC v2 Merkle sync convergence demo.
+(def- sync-admc-media-core () -> (res/Result str str)
+  (let-result
+    ((r1a (bsync/browser-sync-new-v2 1 nil))
+     (r2a (bsync/browser-sync-new-v2 2 nil))
+     (r1b (bsync/browser-sync-create-group r1a 77))
+     (r2b (bsync/browser-sync-join-group r2a 77))
+     (r1c (bsync/browser-sync-confirm-group r1b))
+     (r2c (bsync/browser-sync-confirm-group r2b))
+     (r1d (bsync/browser-sync-upsert-reading-item r1c 1 "https://alienlang.org/v15" "AlienBrowser V15" "Sub-750 KiB Wasm32" 1000))
+     (sr (bsync/browser-sync-step-admc-one r2c r1d 1005 t)))
+    (res/Ok (bsync/browser-sync-export-snapshot-json (bsync/browsersyncstepresult-requester sr)))))
+
 ;; Run a deterministic two-replica V15 3-table ADMC v2 Merkle sync convergence demo and return snapshot JSON.
 (def browser-sync-admc-demo-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0) -1
     (with-arena
-      (match (bsync/browser-sync-new-v2 1 nil)
-        ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
-        ((res/Ok r1a)
-         (match (bsync/browser-sync-new-v2 2 nil)
-           ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
-           ((res/Ok r2a)
-            (match (bsync/browser-sync-create-group r1a 77)
-              ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
-              ((res/Ok r1b)
-               (match (bsync/browser-sync-join-group r2a 77)
-                 ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
-                 ((res/Ok r2b)
-                  (match (bsync/browser-sync-confirm-group r1b)
-                    ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
-                    ((res/Ok r1c)
-                     (match (bsync/browser-sync-confirm-group r2b)
-                       ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
-                       ((res/Ok r2c)
-                        (match (bsync/browser-sync-upsert-reading-item r1c 1 "https://alienlang.org/v15" "AlienBrowser V15" "Sub-750 KiB Wasm32" 1000)
-                          ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
-                          ((res/Ok r1d)
-                           (match (bsync/browser-sync-step-admc-one r2c r1d 1005 t)
-                             ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
-                             ((res/Ok sr)
-                              (write-out (bsync/browser-sync-export-snapshot-json (bsync/browsersyncstepresult-requester sr))
-                                         out-buf out-cap))))))))))))))))))))
+      (match (sync-admc-media-core)
+        ((res/Err e) (err-out e out-buf out-cap))
+        ((res/Ok s) (write-out s out-buf out-cap))))))
 
 (export-c "browser_audio_validate_pcm_json" browser-audio-validate-pcm-json
   ((enc-bytes i64) (rate i64) (channels i64) (frames i64) (block-pow2 i64) (ring-cap i64)
@@ -817,22 +813,9 @@
 ;;; All loops are direct tail self-recursive (O(1) stack under --wasm-no-tail-call).
 ;;; ============================================================================
 
-;; Escape HTML special characters including single quotes for safe attribute and text interpolation.
-(def- sh-esc-html-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((b (lim/lim-b-at s i)))
-      (cond
-        ((fx= b 38) (sh-esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
-        ((fx= b 60) (sh-esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
-        ((fx= b 62) (sh-esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
-        ((fx= b 34) (sh-esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
-        ((fx= b 39) (sh-esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&#39;")))
-        (t (sh-esc-html-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
-
 ;; Escape s for HTML text or quoted attribute contexts in linear O(n) time.
 (def- sh-esc-html ((s str)) -> str
-  (sh-esc-html-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
+  (esc-html-go s 0 (len s) t (strbuf-new (fx+ (len s) 16))))
 
 ;; Lowercase one ASCII byte (A-Z -> a-z); leaves all other bytes unchanged.
 (def- sh-ascii-lo ((b i64)) -> i64
@@ -1238,10 +1221,7 @@
 
 ;; Find next occurrence of byte ch in s[i..n), or -1 if absent.
 (def- sh-find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) -1)
-    ((fx= (lim/lim-b-at s i) ch) i)
-    (t (sh-find-byte s ch (fx+ i 1) n))))
+  (bytes-find-byte-in s i n ch))
 
 ;; Find closing HTML end tag matching lowercase "</tag" followed by optional whitespace/slash and '>'; returns index after '>' or n.
 (def- sh-find-end-tag ((s str) (tag str) (i i64) (n i64)) -> i64
@@ -2372,18 +2352,12 @@
 ;;; WAV/FLAC PCM decoder. Every loop is direct tail-recursive (O(1) Wasm stack).
 ;;; ============================================================================
 
-;; Truncate UTF-8 string s to at most max-b bytes without splitting a multi-byte sequence.
-(def- sh-utf8-cap-go ((s str) (i i64)) -> i64
-  (if (and (fx> i 0) (fx= (fxand (lim/lim-b-at s i) 192) 128))
-    (sh-utf8-cap-go s (fx- i 1))
-    i))
-
 ;; Return prefix of UTF-8 string s with byte length <= max-b on a valid codepoint boundary.
 (def- sh-utf8-cap ((s str) (max-b i64)) -> str
   (cond
     ((fx<= max-b 0) "")
     ((fx<= (len s) max-b) s)
-    (t (sub s 0 (sh-utf8-cap-go s max-b)))))
+    (t (sub s 0 (sh-utf8-cut s max-b)))))
 
 ;; Return uppercase ASCII hex digit byte for nibble n in 0..15.
 (def- sh-hex-up ((n i64)) -> i64

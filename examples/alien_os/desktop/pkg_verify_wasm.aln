@@ -13,6 +13,7 @@
 (import os_boot_sig :as sg)
 (import os_boot_blob :as bb)
 (import os_ui_json_lite :as json)
+(import desktop_wire_util :only (i64-str bytes-to-hex qstr leb-u32))
 
 ;; GC-rooted linear-memory scratch and output buffer descriptor.
 (struct PvState
@@ -50,33 +51,6 @@
   (init-idx i64)
   (step-idx i64))
 
-;; Pure positive i64 to decimal string (avoids pulling big-digit formatters into slim Wasm).
-(def- i64-pos-loop ((n i64) (acc (list str))) -> str
-  (if (fx<= n 0) (bytes-concat acc)
-    (i64-pos-loop (fx/ n 10) (cons (bytes-byte (fx+ 48 (fxmod n 10))) acc))))
-
-;; Pure signed i64 to decimal string.
-(def- i64-str ((n i64)) -> str
-  (cond ((fx= n 0) "0")
-        ((fx< n 0) (cat "-" (i64-pos-loop (fx- 0 n) nil)))
-        (t (i64-pos-loop n nil))))
-
-;; Lowercase hex digit byte for nibble 0..15.
-(def- hex-ch ((v i64)) -> i64
-  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
-;; Encode raw byte string to lowercase hex.
-(def- bytes-hex-loop ((b str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (bytes-concat (reverse acc))
-    (let ((c (byte b i)))
-      (bytes-hex-loop b (fx+ i 1) n
-        (cons (bytes-byte (hex-ch (fxand c 15)))
-              (cons (bytes-byte (hex-ch (fxand (fxshr c 4) 15))) acc))))))
-
-;; Encode raw byte string to lowercase hex.
-(def- bytes-to-hex ((b str)) -> str
-  (bytes-hex-loop b 0 (len b) nil))
-
 ;; Decode one ASCII hex digit to 0..15, or -1 on invalid character.
 (def- hex-nib ((c i64)) -> i64
   (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
@@ -95,35 +69,6 @@
 (def- hex-decode ((h str)) -> (res/Result str str)
   (if (not (fx= (fxmod (len h) 2) 0)) (res/Err "odd hex length")
     (hex-decode-loop h 0 (len h) nil)))
-
-;; Encode a single byte as a JSON \u00XX unicode escape.
-(def- json-u00xx ((c i64)) -> str
-  (cat "\\u00"
-       (bytes-byte (hex-ch (fxand (fxshr c 4) 15)))
-       (bytes-byte (hex-ch (fxand c 15)))))
-
-;; Minimal JSON string quoting escaping quotes, backslashes, control bytes (< 0x20), and non-ASCII (>= 0x7f).
-(def- qstr-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (bytes-concat (reverse (cons "\"" acc)))
-    (let ((c (byte s i)))
-      (cond ((fx= c 34) (qstr-loop s (fx+ i 1) n (cons "\\\"" acc)))
-            ((fx= c 92) (qstr-loop s (fx+ i 1) n (cons "\\\\" acc)))
-            ((or (fx< c 32) (fx>= c 127)) (qstr-loop s (fx+ i 1) n (cons (json-u00xx c) acc)))
-            (t (qstr-loop s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
-
-;; Quote string s as a JSON string literal.
-(def- qstr ((s str)) -> str
-  (qstr-loop s 0 (len s) (list "\"")))
-
-;; Read unsigned LEB128 u32 at byte i in b[0..end); returns (vec val next) with val=-1 on error.
-(def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
-  (if (or (fx>= i end) (fx> shift 28)) (vec -1 i)
-    (let ((x (byte b i)))
-      (if (and (fx= shift 28) (not (fx= (fxand x 240) 0)))
-        (vec -1 i)
-        (let ((v (fxor acc (fxshl (fxand x 127) shift))))
-          (if (fx< x 128) (vec v (fx+ i 1))
-            (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))))
 
 ;; Mark WasmScan failed with error message e.
 (def- scan-fail ((st WasmScan) (e str)) -> WasmScan

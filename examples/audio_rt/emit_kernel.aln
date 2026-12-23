@@ -16,6 +16,8 @@
 
 (import result :as res)
 (import sh :as sh)
+(import str :as s)
+(import macros :only (let-result))
 (import audio_rt.cert :as cert)
 (import audio_rt.obj_macho :as om)
 (import audio_rt.manifest :as man)
@@ -47,15 +49,6 @@
       (strip-trailing-slashes (sub path 0 (fx- n 1)))
       path)))
 
-;; True when `s` starts with `pfx`.
-(def- starts-with-p ((s str) (pfx str)) -> bool
-  (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
-
-;; True when `s` ends with `sfx`.
-(def- ends-with-p ((s str) (sfx str)) -> bool
-  (let ((ns (len s)) (nf (len sfx)))
-    (and (fx>= ns nf) (equal (sub s (fx- ns nf) ns) sfx))))
-
 ;; True when `path` and every existing ancestor component of `path` is not a symlink (catching I/O errors).
 (def- path-no-symlinks ((path str)) -> bool (!fs-ro !try)
   (let* ((clean (strip-trailing-slashes path))
@@ -75,20 +68,9 @@
       (let ((mk-r (xa-try (lambda () -> bool (sh/mkdir-p clean)))))
         (and (eq (at mk-r 0) 'ok) (if (at mk-r 1) t nil))))))
 
-;; Convert a raw byte string to lowercase hex.
-(def- bytes-hex-loop ((b str) (i i64) (n i64) (acc str)) -> str
-  (if (fx>= i n)
-    acc
-    (let* ((v (byte b i))
-           (hx "0123456789abcdef")
-           (hi (fxshr v 4))
-           (lo (fxand v 15)))
-      (bytes-hex-loop b (fx+ i 1) n (cat acc (sub hx hi (fx+ hi 1)) (sub hx lo (fx+ lo 1)))))))
-
 ;; Generate a 16-char CSPRNG hex nonce for private staging filenames (zero subprocess forks).
 (def- stage-nonce () -> str !fs-ro
-  (let ((rb (sys-random-bytes 8)))
-    (bytes-hex-loop rb 0 (len rb) "")))
+  (s/bytes-to-hex (sys-random-bytes 8)))
 
 ;; Best-effort unlink of all staged temporary file paths.
 (def- cleanup-staged ((paths (list str))) -> i64 (!fs !try)
@@ -172,171 +154,126 @@
                ((res/Err m) (progn (print-err (cat "emit_kernel: " m)) 1))
                ((res/Ok _) 0)))))))))
 
-;; Write source, header, standalone certificate, and finally manifest atomically into `out-dir`.
-(def- write-bundle ((out-dir str) (b man/ArtBundle)) -> i64 (!io !fs !fs-ro !try)
+;; Print one emitted artifact report line per `(label filename sha)` entry.
+(def- print-report-lines ((dir str) (rows (list (vec str)))) -> i64 !io
+  (if (null rows)
+    0
+    (let* ((r (car rows))
+           (lbl (at r 0))
+           (fp (sh/path-join dir (at r 1)))
+           (sha (at r 2)))
+      (print (if (equal sha "") (cat "  " lbl fp) (cat "  " lbl fp " (sha256=" sha ")")))
+      (print-report-lines dir (cdr rows)))))
+
+;; Publish staged `(filename . bytes)` items into `out-dir` and print summary + artifact SHA lines.
+(def- publish-and-report ((out-dir str) (stem str) (desc str)
+                          (items (list (pair str str))) (rows (list (vec str)))) -> i64 (!io !fs !fs-ro !try)
   (let* ((dir (strip-trailing-slashes out-dir))
-         (stem (man/bundle-stem b))
-         (items (list (cons (cat stem ".c") (man/bundle-source b))
-                      (cons (cat stem ".h") (man/bundle-header b))
-                      (cons (cat stem ".cert.lean") (man/bundle-cert b))
-                      (cons (cat stem ".manifest.json") (man/bundle-manifest b))))
          (rc (publish-staged dir items)))
     (if (not (fx= rc 0))
       rc
       (progn
-        (print (cat "[OK] emitted " stem " (" (man/bundle-profile b) ", c11) into " out-dir))
-        (print (cat "  source:      " (sh/path-join dir (cat stem ".c")) " (sha256=" (man/bundle-source-sha b) ")"))
-        (print (cat "  header:      " (sh/path-join dir (cat stem ".h")) " (sha256=" (man/bundle-header-sha b) ")"))
-        (print (cat "  certificate: " (sh/path-join dir (cat stem ".cert.lean")) " (sha256=" (man/bundle-cert-sha b) ")"))
-        (print (cat "  manifest:    " (sh/path-join dir (cat stem ".manifest.json"))))
-        0))))
+        (print (cat "[OK] emitted " stem " (" desc ") into " out-dir))
+        (print-report-lines dir rows)))))
+
+;; Write source, header, standalone certificate, and finally manifest atomically into `out-dir`.
+(def- write-bundle ((out-dir str) (b man/ArtBundle)) -> i64 (!io !fs !fs-ro !try)
+  (let ((stem (man/bundle-stem b)))
+    (publish-and-report out-dir stem (cat (man/bundle-profile b) ", c11")
+      (list (cons (cat stem ".c") (man/bundle-source b))
+            (cons (cat stem ".h") (man/bundle-header b))
+            (cons (cat stem ".cert.lean") (man/bundle-cert b))
+            (cons (cat stem ".manifest.json") (man/bundle-manifest b)))
+      (list (vec "source:      " (cat stem ".c") (man/bundle-source-sha b))
+            (vec "header:      " (cat stem ".h") (man/bundle-header-sha b))
+            (vec "certificate: " (cat stem ".cert.lean") (man/bundle-cert-sha b))
+            (vec "manifest:    " (cat stem ".manifest.json") "")))))
 
 ;; Write audited unshared/shared wasm32 binaries, standalone certificate, and finally manifest atomically.
 (def- write-wasm-bundle ((out-dir str) (b man/WasmBundle)) -> i64 (!io !fs !fs-ro !try)
-  (let* ((dir (strip-trailing-slashes out-dir))
-         (stem (man/wbundle-stem b))
-         (items (list (cons (cat stem ".unshared.wasm") (man/wbundle-unshared b))
-                      (cons (cat stem ".shared.wasm") (man/wbundle-shared b))
-                      (cons (cat stem ".cert.lean") (man/wbundle-cert b))
-                      (cons (cat stem ".wasm.manifest.json") (man/wbundle-manifest b))))
-         (rc (publish-staged dir items)))
-    (if (not (fx= rc 0))
-      rc
-      (progn
-        (print (cat "[OK] emitted " stem " (unfused, wasm32) into " out-dir))
-        (print (cat "  unshared:    " (sh/path-join dir (cat stem ".unshared.wasm")) " (sha256=" (man/wbundle-unshared-sha b) ")"))
-        (print (cat "  shared:      " (sh/path-join dir (cat stem ".shared.wasm")) " (sha256=" (man/wbundle-shared-sha b) ")"))
-        (print (cat "  certificate: " (sh/path-join dir (cat stem ".cert.lean")) " (sha256=" (man/wbundle-cert-sha b) ")"))
-        (print (cat "  manifest:    " (sh/path-join dir (cat stem ".wasm.manifest.json"))))
-        0))))
+  (let ((stem (man/wbundle-stem b)))
+    (publish-and-report out-dir stem "unfused, wasm32"
+      (list (cons (cat stem ".unshared.wasm") (man/wbundle-unshared b))
+            (cons (cat stem ".shared.wasm") (man/wbundle-shared b))
+            (cons (cat stem ".cert.lean") (man/wbundle-cert b))
+            (cons (cat stem ".wasm.manifest.json") (man/wbundle-manifest b)))
+      (list (vec "unshared:    " (cat stem ".unshared.wasm") (man/wbundle-unshared-sha b))
+            (vec "shared:      " (cat stem ".shared.wasm") (man/wbundle-shared-sha b))
+            (vec "certificate: " (cat stem ".cert.lean") (man/wbundle-cert-sha b))
+            (vec "manifest:    " (cat stem ".wasm.manifest.json") "")))))
 
 ;; Write audited direct AArch64 NEON ELF64/Mach-O objects, C header, cert, and finally manifest atomically.
 (def- write-a64-bundle ((out-dir str) (b man/A64Bundle)) -> i64 (!io !fs !fs-ro !try)
-  (let* ((dir (strip-trailing-slashes out-dir))
-         (stem (man/abundle-stem b))
-         (items (list (cons (cat stem ".android.arm64.o") (man/abundle-elf b))
-                      (cons (cat stem ".macos.arm64.o") (man/abundle-macos b))
-                      (cons (cat stem ".ios.arm64.o") (man/abundle-ios b))
-                      (cons (cat stem ".iossim.arm64.o") (man/abundle-iossim b))
-                      (cons (cat stem ".h") (man/abundle-header b))
-                      (cons (cat stem ".cert.lean") (man/abundle-cert b))
-                      (cons (cat stem ".a64.manifest.json") (man/abundle-manifest b))))
-         (rc (publish-staged dir items)))
-    (if (not (fx= rc 0))
-      rc
-      (progn
-        (print (cat "[OK] emitted " stem " (fused, aarch64) into " out-dir))
-        (print (cat "  elf_android: " (sh/path-join dir (cat stem ".android.arm64.o")) " (sha256=" (man/abundle-elf-sha b) ")"))
-        (print (cat "  macho_macos: " (sh/path-join dir (cat stem ".macos.arm64.o")) " (sha256=" (man/abundle-macos-sha b) ")"))
-        (print (cat "  macho_ios:   " (sh/path-join dir (cat stem ".ios.arm64.o")) " (sha256=" (man/abundle-ios-sha b) ")"))
-        (print (cat "  macho_sim:   " (sh/path-join dir (cat stem ".iossim.arm64.o")) " (sha256=" (man/abundle-iossim-sha b) ")"))
-        (print (cat "  header:      " (sh/path-join dir (cat stem ".h")) " (sha256=" (man/abundle-header-sha b) ")"))
-        (print (cat "  certificate: " (sh/path-join dir (cat stem ".cert.lean")) " (sha256=" (man/abundle-cert-sha b) ")"))
-        (print (cat "  manifest:    " (sh/path-join dir (cat stem ".a64.manifest.json"))))
-        0))))
+  (let ((stem (man/abundle-stem b)))
+    (publish-and-report out-dir stem "fused, aarch64"
+      (list (cons (cat stem ".android.arm64.o") (man/abundle-elf b))
+            (cons (cat stem ".macos.arm64.o") (man/abundle-macos b))
+            (cons (cat stem ".ios.arm64.o") (man/abundle-ios b))
+            (cons (cat stem ".iossim.arm64.o") (man/abundle-iossim b))
+            (cons (cat stem ".h") (man/abundle-header b))
+            (cons (cat stem ".cert.lean") (man/abundle-cert b))
+            (cons (cat stem ".a64.manifest.json") (man/abundle-manifest b)))
+      (list (vec "elf_android: " (cat stem ".android.arm64.o") (man/abundle-elf-sha b))
+            (vec "macho_macos: " (cat stem ".macos.arm64.o") (man/abundle-macos-sha b))
+            (vec "macho_ios:   " (cat stem ".ios.arm64.o") (man/abundle-ios-sha b))
+            (vec "macho_sim:   " (cat stem ".iossim.arm64.o") (man/abundle-iossim-sha b))
+            (vec "header:      " (cat stem ".h") (man/abundle-header-sha b))
+            (vec "certificate: " (cat stem ".cert.lean") (man/abundle-cert-sha b))
+            (vec "manifest:    " (cat stem ".a64.manifest.json") "")))))
 
-;; Write audited direct x86-64 AVX2/FMA ELF64 object, C header, cert, and finally manifest atomically.
-(def- write-x64-bundle ((out-dir str) (b man/X64Bundle)) -> i64 (!io !fs !fs-ro !try)
-  (let* ((dir (strip-trailing-slashes out-dir))
-         (stem (man/xbundle-stem b))
-         (items (list (cons (cat stem ".x86_64.o") (man/xbundle-elf b))
-                      (cons (cat stem ".h") (man/xbundle-header b))
-                      (cons (cat stem ".cert.lean") (man/xbundle-cert b))
-                      (cons (cat stem ".x64.manifest.json") (man/xbundle-manifest b))))
-         (rc (publish-staged dir items)))
-    (if (not (fx= rc 0))
-      rc
-      (progn
-        (print (cat "[OK] emitted " stem " (fused, x86_64) into " out-dir))
-        (print (cat "  elf_x64:     " (sh/path-join dir (cat stem ".x86_64.o")) " (sha256=" (man/xbundle-elf-sha b) ")"))
-        (print (cat "  header:      " (sh/path-join dir (cat stem ".h")) " (sha256=" (man/xbundle-header-sha b) ")"))
-        (print (cat "  certificate: " (sh/path-join dir (cat stem ".cert.lean")) " (sha256=" (man/xbundle-cert-sha b) ")"))
-        (print (cat "  manifest:    " (sh/path-join dir (cat stem ".x64.manifest.json"))))
-        0))))
+;; Write audited direct x86-64 AVX2/FMA ELF64 or Win64 COFF object, C header, cert, and manifest atomically.
+(def- write-x64-family ((out-dir str) (b man/X64Bundle) (desc str)
+                        (obj-ext str) (obj-lbl str) (man-ext str)) -> i64 (!io !fs !fs-ro !try)
+  (let ((stem (man/xbundle-stem b)))
+    (publish-and-report out-dir stem desc
+      (list (cons (cat stem obj-ext) (man/xbundle-elf b))
+            (cons (cat stem ".h") (man/xbundle-header b))
+            (cons (cat stem ".cert.lean") (man/xbundle-cert b))
+            (cons (cat stem man-ext) (man/xbundle-manifest b)))
+      (list (vec obj-lbl (cat stem obj-ext) (man/xbundle-elf-sha b))
+            (vec "header:      " (cat stem ".h") (man/xbundle-header-sha b))
+            (vec "certificate: " (cat stem ".cert.lean") (man/xbundle-cert-sha b))
+            (vec "manifest:    " (cat stem man-ext) "")))))
 
-;; Atomically emit an audited Win64 COFF x86-64 AVX2/FMA bundle into `out-dir`.
-(def- write-x64-coff-bundle ((out-dir str) (b man/X64Bundle)) -> i64 (!io !fs !fs-ro !try)
-  (let* ((dir (strip-trailing-slashes out-dir))
-         (stem (man/xbundle-stem b))
-         (items (list (cons (cat stem ".x86_64.obj") (man/xbundle-elf b))
-                      (cons (cat stem ".h") (man/xbundle-header b))
-                      (cons (cat stem ".cert.lean") (man/xbundle-cert b))
-                      (cons (cat stem ".coff.manifest.json") (man/xbundle-manifest b))))
-         (rc (publish-staged dir items)))
-    (if (not (fx= rc 0))
-      rc
-      (progn
-        (print (cat "[OK] emitted " stem " (fused, x86_64-coff) into " out-dir))
-        (print (cat "  coff_x64:    " (sh/path-join dir (cat stem ".x86_64.obj")) " (sha256=" (man/xbundle-elf-sha b) ")"))
-        (print (cat "  header:      " (sh/path-join dir (cat stem ".h")) " (sha256=" (man/xbundle-header-sha b) ")"))
-        (print (cat "  certificate: " (sh/path-join dir (cat stem ".cert.lean")) " (sha256=" (man/xbundle-cert-sha b) ")"))
-        (print (cat "  manifest:    " (sh/path-join dir (cat stem ".coff.manifest.json"))))
-        0))))
+;; Validate one named flag's argument (non-dangling, non-duplicate, non-empty).
+(def- take-flag ((fl str) (dup-lbl str) (cur str) (rest (list str))) -> (res/Result str str)
+  (cond
+    ((null rest) (res/Err (cat "dangling " fl " flag")))
+    ((not (equal cur "")) (res/Err (cat "duplicate " dup-lbl " flag")))
+    ((equal (car rest) "") (res/Err (cat fl " cannot be empty")))
+    (t (res/Ok (car rest)))))
 
 ;; Parse named flags (`--kernel`, `--target`, `--out`/`--out-dir`, `--minos`, `--minos-macos`, `--minos-ios`, `--minos-iossim`).
-(def- parse-named ((args (list str)) (kn str) (od str) (tg str)
-                   (ms str) (mm str) (mi str) (msi str)) -> (res/Result CliReq str)
+(def- parse-named ((args (list str)) (opts (map str str))) -> (res/Result CliReq str)
   (if (null args)
-    (cond
-      ((equal kn "") (res/Err "missing required --kernel <name>"))
-      ((equal od "") (res/Err "missing required --out <dir>"))
-      (t (res/Ok (make-CliReq kn od (if (equal tg "") "c11" tg) ms mm mi msi t))))
-    (let ((fl (car args))
-          (rest (cdr args)))
+    (let ((kn (get-or opts "--kernel" ""))
+          (od (get-or opts "--out" ""))
+          (tg (get-or opts "--target" "")))
       (cond
-        ((equal fl "--kernel")
-         (cond
-           ((null rest) (res/Err "dangling --kernel flag"))
-           ((not (equal kn "")) (res/Err "duplicate --kernel flag"))
-           ((equal (car rest) "") (res/Err "--kernel cannot be empty"))
-           (t (parse-named (cdr rest) (car rest) od tg ms mm mi msi))))
-        ((or (equal fl "--out") (equal fl "--out-dir"))
-         (cond
-           ((null rest) (res/Err (cat "dangling " fl " flag")))
-           ((not (equal od "")) (res/Err "duplicate --out/--out-dir flag"))
-           ((equal (car rest) "") (res/Err (cat fl " cannot be empty")))
-           (t (parse-named (cdr rest) kn (car rest) tg ms mm mi msi))))
-        ((equal fl "--target")
-         (cond
-           ((null rest) (res/Err "dangling --target flag"))
-           ((not (equal tg "")) (res/Err "duplicate --target flag"))
-           ((equal (car rest) "") (res/Err "--target cannot be empty"))
-           (t (parse-named (cdr rest) kn od (car rest) ms mm mi msi))))
-        ((equal fl "--minos")
-         (cond
-           ((null rest) (res/Err "dangling --minos flag"))
-           ((not (equal ms "")) (res/Err "duplicate --minos flag"))
-           ((equal (car rest) "") (res/Err "--minos cannot be empty"))
-           (t (parse-named (cdr rest) kn od tg (car rest) mm mi msi))))
-        ((equal fl "--minos-macos")
-         (cond
-           ((null rest) (res/Err "dangling --minos-macos flag"))
-           ((not (equal mm "")) (res/Err "duplicate --minos-macos flag"))
-           ((equal (car rest) "") (res/Err "--minos-macos cannot be empty"))
-           (t (parse-named (cdr rest) kn od tg ms (car rest) mi msi))))
-        ((equal fl "--minos-ios")
-         (cond
-           ((null rest) (res/Err "dangling --minos-ios flag"))
-           ((not (equal mi "")) (res/Err "duplicate --minos-ios flag"))
-           ((equal (car rest) "") (res/Err "--minos-ios cannot be empty"))
-           (t (parse-named (cdr rest) kn od tg ms mm (car rest) msi))))
-        ((equal fl "--minos-iossim")
-         (cond
-           ((null rest) (res/Err "dangling --minos-iossim flag"))
-           ((not (equal msi "")) (res/Err "duplicate --minos-iossim flag"))
-           ((equal (car rest) "") (res/Err "--minos-iossim cannot be empty"))
-           (t (parse-named (cdr rest) kn od tg ms mm mi (car rest)))))
-        (t (res/Err (cat "unknown or unexpected argument: " fl)))))))
+        ((equal kn "") (res/Err "missing required --kernel <name>"))
+        ((equal od "") (res/Err "missing required --out <dir>"))
+        (t (res/Ok (make-CliReq kn od (if (equal tg "") "c11" tg)
+                     (get-or opts "--minos" "") (get-or opts "--minos-macos" "")
+                     (get-or opts "--minos-ios" "") (get-or opts "--minos-iossim" "") t)))))
+    (let* ((fl (car args))
+           (rest (cdr args))
+           (canon (if (equal fl "--out-dir") "--out" fl))
+           (dup-lbl (if (equal canon "--out") "--out/--out-dir" fl)))
+      (if (member canon (list "--kernel" "--out" "--target" "--minos" "--minos-macos" "--minos-ios" "--minos-iossim"))
+        (match (take-flag fl dup-lbl (get-or opts canon "") rest)
+          ((res/Err m) (res/Err m))
+          ((res/Ok v) (parse-named (cdr rest) (put opts canon v))))
+        (res/Err (cat "unknown or unexpected argument: " fl))))))
 
 ;; Parse either positional `<kernel> <out-dir> [target]` or named flags `--kernel <k> --out <dir> [--target <t>] [--minos* <v>]`.
 (def- parse-cli ((args (list str))) -> (res/Result CliReq str)
   (cond
     ((null args) (res/Err "missing arguments"))
-    ((starts-with-p (car args) "-") (parse-named args "" "" "" "" "" "" ""))
+    ((s/starts-with (car args) "-") (parse-named args (map)))
     ((or (fx< (len args) 2) (fx> (len args) 3))
      (res/Err "expected <kernel> <out-dir> [c11|wasm|a64|x64|coff]"))
-    ((or (starts-with-p (nth 1 args) "-")
-         (and (fx= (len args) 3) (starts-with-p (nth 2 args) "-")))
+    ((or (s/starts-with (nth 1 args) "-")
+         (and (fx= (len args) 3) (s/starts-with (nth 2 args) "-")))
      (res/Err "cannot mix positional arguments with named flags"))
     (t (res/Ok (make-CliReq (car args) (nth 1 args) (if (fx= (len args) 3) (nth 2 args) "c11") "" "" "" "" nil)))))
 
@@ -357,66 +294,53 @@
        (if (fx> bare dflt) bare dflt)))
     (t nil)))
 
+;; Validate built bundle Result and pure digest predicate, printing errors and returning nil on failure.
+(def- check-built ((built (res/Result any str)) (verify-fn (fn (any) bool)) (fail-msg str)) -> any !io
+  (match built
+    ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) nil))
+    ((res/Ok b)
+     (if (not (funcall verify-fn b))
+       (progn (print-err (cat "emit_kernel: " fail-msg)) nil)
+       b))))
+
 ;; Emit the validated target bundle for `prog` into `out-dir`.
 (def- emit-for-target ((tgt str) (out-dir str)
                        (m-mac (? i64)) (m-ios (? i64)) (m-sim (? i64))
                        (prog any) (model-text str)) -> i64 (!io !fs !fs-ro !try)
   (cond
     ((equal tgt "wasm")
-     (match (man/build-wasm-bundle prog model-text)
-       ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-       ((res/Ok b)
-        (if (not (man/verify-wasm-bundle b))
-          (progn (print-err "emit_kernel: internal wasm bundle digest check failed") 1)
-          (write-wasm-bundle out-dir b)))))
+     (let ((b (check-built (man/build-wasm-bundle prog model-text) man/verify-wasm-bundle
+                "internal wasm bundle digest check failed")))
+       (if (null b) 1 (write-wasm-bundle out-dir b))))
     ((equal tgt "a64")
-     (match (man/build-a64-bundle-minos prog model-text m-mac m-ios m-sim)
-       ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-       ((res/Ok b)
-        (if (not (man/verify-a64-bundle b))
-          (progn (print-err "emit_kernel: internal a64 bundle digest check failed") 1)
-          (write-a64-bundle out-dir b)))))
+     (let ((b (check-built (man/build-a64-bundle-minos prog model-text m-mac m-ios m-sim) man/verify-a64-bundle
+                "internal a64 bundle digest check failed")))
+       (if (null b) 1 (write-a64-bundle out-dir b))))
     ((equal tgt "x64")
-     (match (man/build-x64-bundle prog model-text)
-       ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-       ((res/Ok b)
-        (if (not (man/verify-x64-bundle b))
-          (progn (print-err "emit_kernel: internal x64 bundle digest check failed") 1)
-          (write-x64-bundle out-dir b)))))
+     (let ((b (check-built (man/build-x64-bundle prog model-text) man/verify-x64-bundle
+                "internal x64 bundle digest check failed")))
+       (if (null b) 1 (write-x64-family out-dir b "fused, x86_64" ".x86_64.o" "elf_x64:     " ".x64.manifest.json"))))
     ((equal tgt "coff")
-     (match (man/build-x64-coff-bundle prog model-text)
-       ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-       ((res/Ok b)
-        (if (not (man/verify-x64-coff-bundle b))
-          (progn (print-err "emit_kernel: internal x64 COFF bundle digest check failed") 1)
-          (write-x64-coff-bundle out-dir b)))))
+     (let ((b (check-built (man/build-x64-coff-bundle prog model-text) man/verify-x64-coff-bundle
+                "internal x64 COFF bundle digest check failed")))
+       (if (null b) 1 (write-x64-family out-dir b "fused, x86_64-coff" ".x86_64.obj" "coff_x64:    " ".coff.manifest.json"))))
     (t
-     (match (man/build-c11-bundle prog model-text)
-       ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-       ((res/Ok b)
-        (if (not (man/verify-bundle b))
-          (progn (print-err "emit_kernel: internal bundle digest check failed") 1)
-          (write-bundle out-dir b)))))))
+     (let ((b (check-built (man/build-c11-bundle prog model-text) man/verify-bundle
+                "internal bundle digest check failed")))
+       (if (null b) 1 (write-bundle out-dir b))))))
 
 ;; Parse and resolve all `--minos*` options from `req` into `(m-mac . (m-ios . m-sim))`.
 (def- resolve-cli-minos ((req CliReq)) -> (res/Result (pair (? i64) (pair (? i64) (? i64))) str)
-  (match (parse-opt-minos (CliReq-minos req))
-    ((res/Err m) (res/Err m))
-    ((res/Ok bare)
-     (if (and (not (null bare)) (fx< bare (om/MINOS-MACOS-11)))
-       (res/Err "--minos must be >= 11.0 (minimum Apple Silicon deployment target)")
-       (match (parse-opt-minos (CliReq-minos-mac req))
-         ((res/Err m) (res/Err m))
-         ((res/Ok sm)
-          (match (parse-opt-minos (CliReq-minos-ios req))
-            ((res/Err m) (res/Err m))
-            ((res/Ok si)
-             (match (parse-opt-minos (CliReq-minos-sim req))
-               ((res/Err m) (res/Err m))
-               ((res/Ok ss)
-                (res/Ok (cons (resolve-plat-minos (om/PLAT-MACOS) bare sm)
-                              (cons (resolve-plat-minos (om/PLAT-IOS) bare si)
-                                    (resolve-plat-minos (om/PLAT-IOSSIM) bare ss))))))))))))))
+  (let-result ((bare (parse-opt-minos (CliReq-minos req)))
+               (_ok (if (and (not (null bare)) (fx< bare (om/MINOS-MACOS-11)))
+                      (res/Err "--minos must be >= 11.0 (minimum Apple Silicon deployment target)")
+                      (res/Ok 0)))
+               (sm (parse-opt-minos (CliReq-minos-mac req)))
+               (si (parse-opt-minos (CliReq-minos-ios req)))
+               (ss (parse-opt-minos (CliReq-minos-sim req))))
+    (res/Ok (cons (resolve-plat-minos (om/PLAT-MACOS) bare sm)
+                  (cons (resolve-plat-minos (om/PLAT-IOS) bare si)
+                        (resolve-plat-minos (om/PLAT-IOSSIM) bare ss))))))
 
 ;; Validate request and shared Lean model, build the validated bundle in memory, and atomically publish files.
 (def- emit-main ((req CliReq)) -> i64 (!io !fs !fs-ro !try)
@@ -429,7 +353,7 @@
                         (not (equal (CliReq-minos-sim req) ""))))
          ;; Named-flag `--target wasm` selects the matching unfused profile automatically so documented
          ;; `--kernel w3_synth64 --target wasm` commands work cleanly, while positional mode stays strict.
-         (kname (if (and (CliReq-named-p req) (equal tgt "wasm") (not (ends-with-p raw-kname "_unfused")))
+         (kname (if (and (CliReq-named-p req) (equal tgt "wasm") (not (s/ends-with raw-kname "_unfused")))
                   (cat raw-kname "_unfused")
                   raw-kname))
          (root (find-root (sh/cwd))))

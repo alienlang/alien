@@ -1,0 +1,118 @@
+;;; examples/ml/ml_demo_common.aln -- Shared assertions, CLI flag helpers, map/list
+;;; utilities, and ML runtime tensor upload/download/free helpers for examples/ml demos.
+
+(module ml_demo_common
+  (export assert-ok assert-true cli-get-opt cli-get-default valid-backend-p parse-int-flag
+          list-take list-drop map-vals-by-keys map-from-keys-vals
+          upload-list! upload-param-map! download-host-f32-list! download-param-map!
+          free-tensor-list! get-active-handles!)
+  (import str :as strx)
+  (import ml.tensor :as ten)
+  (import ml.runtime :as rt)
+  (import ml.exec_rt :as xrt)
+
+  ;; Asserts that res is (ok . val) and returns val, raising an error otherwise.
+  (def assert-ok (name res)
+    (if (and (pairp res) (eq (car res) 'ok))
+      (cdr res)
+      (error (cat "FAILED in " name ": " (format-sexp res)))))
+
+  ;; Asserts that cond-val is truthy, raising an error with name otherwise.
+  (def assert-true (name cond-val)
+    (if cond-val
+      t
+      (error (cat "ASSERTION FAILED: " name))))
+
+  ;; Returns option value for flag, nil when absent, or raises when flag lacks a value.
+  (def cli-get-opt ((args (list str)) (flag str)) -> (? str)
+    (cond
+      ((null args) nil)
+      ((equal (car args) flag)
+       (if (null (cdr args))
+         (error (cat "Missing value for " flag))
+         (car (cdr args))))
+      (t (cli-get-opt (cdr args) flag))))
+
+  ;; Returns option value for flag, or default-val when absent, raising on missing value.
+  (def cli-get-default ((args (list str)) (flag str) (default-val str)) -> str
+    (let ((v (cli-get-opt args flag)))
+      (if (null v) default-val v)))
+
+  ;; Returns t if backend is one of "cpu", "cuda", or "auto".
+  (def valid-backend-p (b)
+    (or (equal b "cpu") (equal b "cuda") (equal b "auto")))
+
+  ;; Parses a strict base-10 integer CLI flag and enforces a minimum bound min-val.
+  (def parse-int-flag (flag raw min-val)
+    (let ((v (strx/parse-int-strict raw)))
+      (if (and (not (null v)) (fx>= v min-val))
+        v
+        (error (cat "Invalid " flag " value (expected integer >= " (str min-val) "): " raw)))))
+
+  ;; Returns the first n elements of xs.
+  (def list-take (n xs)
+    (if (or (fx<= n 0) (null xs))
+      nil
+      (cons (car xs) (list-take (fx- n 1) (cdr xs)))))
+
+  ;; Drops the first n elements of xs and returns the remainder.
+  (def list-drop (n xs)
+    (if (or (fx<= n 0) (null xs))
+      xs
+      (list-drop (fx- n 1) (cdr xs))))
+
+  ;; Collects values from map m in the exact order of key list ks.
+  (def map-vals-by-keys (m ks)
+    (if (null ks)
+      nil
+      (cons (get m (car ks)) (map-vals-by-keys m (cdr ks)))))
+
+  ;; Builds a string-keyed map from parallel key list ks and value list vs.
+  (def- map-from-keys-vals-loop (ks vs acc)
+    (if (null ks)
+      acc
+      (map-from-keys-vals-loop (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+  ;; Builds a map from key list ks and value list vs.
+  (def map-from-keys-vals (ks vs)
+    (map-from-keys-vals-loop ks vs (make-map)))
+
+  ;; Uploads every Tensor in list ts to sess and returns the list of rt-backed Tensors.
+  (def upload-list! (sess ts) (!io !fs !fs-ro !net !try)
+    (if (null ts)
+      nil
+      (let ((rt-t (assert-ok "ml-upload-tensor!" (xrt/ml-upload-tensor! sess (car ts)))))
+        (cons rt-t (upload-list! sess (cdr ts))))))
+
+  ;; Uploads a string-keyed map of Tensors to sess preserving keys ks.
+  (def upload-param-map! (sess m ks) (!io !fs !fs-ro !net !try)
+    (map-from-keys-vals ks (upload-list! sess (map-vals-by-keys m ks))))
+
+  ;; Downloads a list of rt-backed Tensors to host f32 Tensors.
+  (def download-host-f32-list! (sess ts) (!io !fs !fs-ro !net !try)
+    (if (null ts)
+      nil
+      (let* ((t (car ts))
+             (vals (assert-ok "ml-to-host-list!" (xrt/ml-to-host-list! sess t)))
+             (ht (ten/tensor-from-f32-list (ten/tensor-shape t) vals)))
+        (cons ht (download-host-f32-list! sess (cdr ts))))))
+
+  ;; Downloads a map of rt-backed f32 Tensors to host Tensors preserving keys ks.
+  (def download-param-map! (sess m ks) (!io !fs !fs-ro !net !try)
+    (map-from-keys-vals ks (download-host-f32-list! sess (map-vals-by-keys m ks))))
+
+  ;; Frees every rt-backed Tensor in list ts on sess.
+  (def free-tensor-list! (sess ts) (!io !net !try)
+    (if (null ts)
+      t
+      (let* ((t (car ts))
+             (_f (if (ten/tensor-is-rt-p t)
+                   (assert-ok "rt-free" (rt/rt-free sess (ten/tensor-rt-handle t)))
+                   t)))
+        (free-tensor-list! sess (cdr ts)))))
+
+  ;; Queries active_handles from the runtime daemon as i64.
+  (def get-active-handles! (sess) (!io !net !try)
+    (let* ((info (assert-ok "rt-info" (rt/rt-info sess)))
+           (s (get info "active_handles")))
+      (strx/parse-int-strict s))))
