@@ -556,6 +556,7 @@
                           "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
                           "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
                           "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
+                          "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES"
                           "-Iext/ml" (cat "-I" tmp))
                     (cons mock-o (filter (lambda (x) (not (s/starts-with x "-D"))) w2f))
                     (list "-pthread" "-ldl" "-lm")))))
