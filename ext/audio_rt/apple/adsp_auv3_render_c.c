@@ -1,5 +1,5 @@
 /* ext/audio_rt/apple/adsp_auv3_render_c.c -- Pure C11 real-time AUv3 render helper
- * delegating timestamp clamping, parameter clamp/lookup, buffer validation, and voice
+ * delegating timestamp clamping, f64 param clamp/MIDI math, lookup, buffer validation, and voice
  * management to freestanding Typed Alien-S (`ext/audio_rt/native/adsp_plugin_leaf_s.aln`).
  * Symbol-audited for zero ObjC/ARC/Swift/heap/locks/`__atomic_*` libcalls. */
 #define ADSP_AUV3_RENDER_ONLY 1
@@ -67,15 +67,13 @@ static inline uint32_t au_find_slot(const struct adsp_plugin_desc *desc, uint32_
   return (uint32_t)adsp_s_plg_au_find_slot((const uint8_t *)desc->params, (int64_t)n * 40ll, (int64_t)n, (int64_t)param_id);
 }
 
-static inline uint64_t au_clamp_bits(const struct adsp_param_desc *pd, uint64_t vb) {
-  return (uint64_t)adsp_s_plg_clamp_bits((int64_t)vb, (int64_t)au_f64_to_bits(pd->min_val),
-                                         (int64_t)au_f64_to_bits(pd->max_val), (int64_t)au_f64_to_bits(pd->default_val));
+static inline double au_clamp(const struct adsp_param_desc *pd, double v) {
+  return adsp_s_plg_clamp_f64(v, pd->min_val, pd->max_val, pd->default_val);
 }
 
-static inline int32_t au_push_bits(const struct adsp_kernel_vtable *vt, void *slab,
-                                   uint32_t pid, uint64_t val_bits, uint32_t when) {
+static inline int32_t au_push(const struct adsp_kernel_vtable *vt, void *slab, uint32_t pid, double val, uint32_t when) {
   struct adsp_event ev;
-  (void)adsp_s_plg_fill_param_ev((uint8_t *)&ev, (int64_t)sizeof(ev), (int64_t)pid, (int64_t)when, (int64_t)val_bits);
+  (void)adsp_s_plg_fill_param_ev((uint8_t *)&ev, (int64_t)sizeof(ev), (int64_t)pid, (int64_t)when, val);
   return vt->ring_push_n(slab, &ev, 1u);
 }
 
@@ -96,7 +94,7 @@ static void au_drain_pending_note_offs(struct adsp_auv3_active_ctx *ctx, const s
       ctx->voices.pending_note_off_mask &= ~(1ull << v);
       continue;
     }
-    if (au_push_bits(vt, ctx->slab, au_vpid(nm, v, nm->gate_off), 0ull, pos) != ADSP_OK) break;
+    if (au_push(vt, ctx->slab, au_vpid(nm, v, nm->gate_off), 0.0, pos) != ADSP_OK) break;
     ctx->voices.pending_note_off_mask &= ~(1ull << v);
     ctx->voices.active_voice_mask &= ~(1ull << v);
     drained++;
@@ -111,9 +109,9 @@ static void au_apply_event(struct adsp_auv3_adapter *ad, struct adsp_auv3_active
     if (ev->param_address <= UINT32_MAX) {
       uint32_t slot = au_find_slot(desc, (uint32_t)ev->param_address);
       if (slot < desc->param_count) {
-        uint64_t cb = au_clamp_bits(&desc->params[slot], au_f64_to_bits((double)ev->param_value));
-        __atomic_store_n(&ad->param_bits[slot], cb, __ATOMIC_RELAXED);
-        (void)au_push_bits(&ad->vt, ctx->slab, desc->params[slot].id, cb, when);
+        double cv = au_clamp(&desc->params[slot], (double)ev->param_value);
+        __atomic_store_n(&ad->param_bits[slot], au_f64_to_bits(cv), __ATOMIC_RELAXED);
+        (void)au_push(&ad->vt, ctx->slab, desc->params[slot].id, cv, when);
       }
     }
     return;
@@ -127,18 +125,16 @@ static void au_apply_event(struct adsp_auv3_adapter *ad, struct adsp_auv3_active
   if (status == 0x90u && vel > 0u) {
     uint32_t v = (uint32_t)adsp_s_plg_au_alloc_voice(vs, (int64_t)sizeof(ctx->voices), (int64_t)nm->voice_count);
     (void)adsp_s_plg_au_commit_on(vs, (int64_t)sizeof(ctx->voices), (int64_t)v, au_pack_ck(ch, key));
-    double hz = adsp_au_midi_hz[key];
-    double pitch = (nm->pitch_unit == ADSP_PITCH_DT_NORM && ctx->sample_rate > 0u) ? (hz / (double)ctx->sample_rate) : hz;
-    (void)au_push_bits(&ad->vt, ctx->slab, au_vpid(nm, v, nm->freq_off), au_f64_to_bits(pitch), when);
-    if (nm->vel_off != ADSP_PARAM_NONE)
-      (void)au_push_bits(&ad->vt, ctx->slab, au_vpid(nm, v, nm->vel_off), au_f64_to_bits((double)vel / 127.0), when);
-    (void)au_push_bits(&ad->vt, ctx->slab, au_vpid(nm, v, nm->gate_off), 0x3FF0000000000000ull, when);
+    (void)au_push(&ad->vt, ctx->slab, au_vpid(nm, v, nm->freq_off), adsp_s_plg_midi_pitch(adsp_au_midi_hz[key],
+                  (int64_t)ctx->sample_rate, nm->pitch_unit == ADSP_PITCH_DT_NORM), when);
+    if (nm->vel_off != ADSP_PARAM_NONE) (void)au_push(&ad->vt, ctx->slab, au_vpid(nm, v, nm->vel_off), adsp_s_plg_midi_vel(vel), when);
+    (void)au_push(&ad->vt, ctx->slab, au_vpid(nm, v, nm->gate_off), 1.0, when);
   } else if (status == 0x80u || (status == 0x90u && vel == 0u)) {
     uint64_t m = (uint64_t)adsp_s_plg_au_match_midi(vs, (int64_t)sizeof(ctx->voices), (int64_t)nm->voice_count, au_pack_ck(ch, key));
     while (m != 0ull) {
       uint32_t v = (uint32_t)adsp_s_plg_ctz64((int64_t)m);
       m &= m - 1ull;
-      if (au_push_bits(&ad->vt, ctx->slab, au_vpid(nm, v, nm->gate_off), 0ull, when) == ADSP_OK) {
+      if (au_push(&ad->vt, ctx->slab, au_vpid(nm, v, nm->gate_off), 0.0, when) == ADSP_OK) {
         ctx->voices.active_voice_mask &= ~(1ull << v);
       } else {
         ctx->voices.pending_note_off_mask |= (1ull << v);
@@ -199,8 +195,8 @@ int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad, struct adsp_auv3_ac
       uint32_t slot = (uint32_t)adsp_s_plg_ctz64((int64_t)dirty_mask);
       dirty_mask &= dirty_mask - 1ull;
       if (slot >= np) continue;
-      uint64_t cb = au_clamp_bits(&desc->params[slot], __atomic_load_n(&ad->param_bits[slot], __ATOMIC_RELAXED));
-      if (au_push_bits(&ad->vt, ctx->slab, desc->params[slot].id, cb, pos) != ADSP_OK) {
+      double cv = au_clamp(&desc->params[slot], au_bits_to_f64(__atomic_load_n(&ad->param_bits[slot], __ATOMIC_RELAXED)));
+      if (au_push(&ad->vt, ctx->slab, desc->params[slot].id, cv, pos) != ADSP_OK) {
         (void)__atomic_fetch_or(&ad->param_dirty_mask, dirty_mask | (1ull << slot), __ATOMIC_RELEASE);
         dirty_mask = 0ull;
         break;
@@ -304,7 +300,7 @@ int adsp_auv3_set_param_offthread(struct adsp_auv3_adapter *ad, uint32_t param_i
   if (!ad || !ad->desc) return 0;
   uint32_t slot = au_find_slot(ad->desc, param_id);
   if (slot >= ad->desc->param_count) return 0;
-  __atomic_store_n(&ad->param_bits[slot], au_clamp_bits(&ad->desc->params[slot], au_f64_to_bits(value)), __ATOMIC_RELAXED);
+  __atomic_store_n(&ad->param_bits[slot], au_f64_to_bits(au_clamp(&ad->desc->params[slot], value)), __ATOMIC_RELAXED);
   (void)__atomic_fetch_or(&ad->param_dirty_mask, 1ull << slot, __ATOMIC_RELEASE);
   return 1;
 }

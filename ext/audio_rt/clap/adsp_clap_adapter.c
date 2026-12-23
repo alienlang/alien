@@ -1,7 +1,7 @@
 /* ext/audio_rt/clap/adsp_clap_adapter.c -- zero-dependency MIT CLAP v1.2 real-time audio plugin adapter
  * delegating pure parameter, voice, MIDI-Hz, event-batch, buffer/state, and descriptor-packing leaves
- * (`lib/audio_rt/adsp_native_leaf_s.aln`) and host event decoding (`ext/audio_rt/native/adsp_plugin_leaf_s.aln`)
- * to freestanding Typed Alien-S (Phase 3 Design section 4.2). */
+ * (`lib/audio_rt/adsp_native_leaf_s.aln`) and host event decode + f64 sample-rate math
+ * (`ext/audio_rt/native/adsp_plugin_leaf_s.aln`) to freestanding Typed Alien-S (Phase 3 Design section 4.2). */
 #include "adsp_clap_adapter.h"
 #include "../native/adsp_native_leaf_s.h"
 #include "../native/adsp_plugin_leaf_s.h"
@@ -270,8 +270,8 @@ static bool adsp_clap_activate(const clap_plugin_t *plugin, double sample_rate,
                                uint32_t min_frames_count, uint32_t max_frames_count) {
   (void)min_frames_count; (void)max_frames_count;
   struct adsp_clap_adapter *ad = adsp_ad(plugin);
-  if (!ad || !(sample_rate >= 1.0 && sample_rate <= 384000.0)) return false;
-  uint32_t sr = (uint32_t)(sample_rate + 0.5);
+  uint32_t sr = (uint32_t)adsp_s_plg_clap_sr(sample_rate);
+  if (!ad || sr == 0u) return false;
   adsp_clap_deactivate(plugin);
   struct adsp_active_ctx *ctx = (struct adsp_active_ctx *)calloc(1u, sizeof(*ctx));
   if (!ctx) return false;
