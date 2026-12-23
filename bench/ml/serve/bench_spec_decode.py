@@ -9,9 +9,14 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 import urllib.request
+from pathlib import Path
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 PROMPTS = {
     "code_edit": (
@@ -127,8 +132,7 @@ def run_engine(name, port, launch_cmd, out_path, compare_ref=None, binary_path="
             }
             tag = f" | exact_vs_target={exact_ok}" if exact_ok is not None else ""
             print(f"  [{name:24s} {wname:12s}] {tok_s:6.1f} tok/s ({ctoks_list[med_idx]} toks in {dts[med_idx]*1000:.1f}ms){tag}")
-        with open(out_path, "w") as f:
-            json.dump(rep, f, indent=2)
+        write_compact_json(out_path, rep)
         print(f"Saved {out_path}")
         return rep
     finally:

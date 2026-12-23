@@ -13,10 +13,15 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 CUDA_LIB = "./ext/ml/embed:/usr/local/cuda/lib64"
 MDIR = "./models/qwen3-embed-0.6b"
@@ -327,8 +332,7 @@ def run_online():
         except Exception:
             p_vl.kill()
 
-    with open("./bench/ml/embed/online_http_results.json", "w") as f:
-        json.dump(results, f, indent=2)
+    write_compact_json("./bench/ml/embed/online_http_results.json", results)
     print("SAVED ./bench/ml/embed/online_http_results.json", flush=True)
 
 

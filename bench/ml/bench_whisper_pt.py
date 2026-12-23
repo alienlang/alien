@@ -25,10 +25,9 @@ torch.backends.cudnn.allow_tf32 = False
 
 
 import sys
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
-from _bench_common import bytes_to_unicode
+from _bench_common import bytes_to_unicode, write_compact_json
 
 
 class WhisperTokenizer:
@@ -517,7 +516,7 @@ def main():
                 "gen_ids": gen, "texts": texts,
                 "n_logits_steps": len(step_logits),
             }
-            (args.dump_ref / "meta.json").write_text(json.dumps(meta, indent=2))
+            write_compact_json(args.dump_ref / "meta.json", meta)
             print(f"Dumped reference to {args.dump_ref}", flush=True)
 
     if args.bench:
@@ -527,7 +526,7 @@ def main():
         for m in modes:
             all_res.extend(run_benchmark(model, batches, args.gen_tokens, m, args.iters))
         if args.out_json:
-            args.out_json.write_text(json.dumps({"torch": torch.__version__, "dtype": args.dtype, "results": all_res}, indent=2))
+            write_compact_json(args.out_json, {"torch": torch.__version__, "dtype": args.dtype, "results": all_res})
 
 
 if __name__ == "__main__":

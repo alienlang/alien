@@ -36,11 +36,16 @@ import argparse
 import json
 import math
 import os
+import sys
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
@@ -375,8 +380,7 @@ def run_config(name: str, out_root: str, perturb: bool) -> Dict:
                 vocab=int(pre.shape[-1]), tokens=all_ids, layout=lay,
                 same_weights_as_bench_pt_decode=ident,
                 torch_version=torch.__version__, tf32=False)
-    with open(os.path.join(d, "meta.json"), "w") as fh:
-        json.dump(meta, fh, indent=1)
+    write_compact_json(os.path.join(d, "meta.json"), meta)
     print(f"{os.path.basename(d):14s} weights={buf.numel()} f32  prefill={tuple(pre.shape)} "
           f"decode={tuple(dec.shape)}  last_logit[0:3]={dec[-1, :3].tolist()}  "
           f"bench_pt_decode weights: {ident}  -> {d}", flush=True)

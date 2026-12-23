@@ -20,8 +20,12 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 import aiohttp
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 SCHEMA = {
     "type": "object",
@@ -237,8 +241,7 @@ async def main():
             report["unconstrained"][f"B{B}"] = ru
             print(f"  [{args.engine} B={B:2d}] JSON={rc['out_tok_s']:6.1f} tok/s (valid={rc['valid_json_reqs']}/{rc['ok_reqs']}, ITL p50={rc['itl_p50_ms']:5.2f} p99={rc['itl_p99_ms']:5.2f}ms) | Unconst={ru['out_tok_s']:6.1f} tok/s | overhead={overhead_pct:+.1f}%")
 
-        with open(args.out, "w") as f:
-            json.dump(report, f, indent=2)
+        write_compact_json(args.out, report)
         print(f"Saved {args.out}")
     finally:
         try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)

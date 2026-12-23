@@ -31,10 +31,9 @@ torch.backends.cudnn.allow_tf32 = False
 # Dependency-free Qwen3 byte-level BPE tokenizer
 # ---------------------------------------------------------------------------
 from pathlib import Path
-import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
-from _bench_common import bytes_to_unicode as _bytes_to_unicode
+from _bench_common import bytes_to_unicode as _bytes_to_unicode, write_compact_json
 
 
 _QWEN_PAT = re.compile(
@@ -672,8 +671,7 @@ def run_qa(args):
     cases = generate_test_images(args.img_dir)
     for c in cases:
         c["prompt_ids"] = tok.build_vlm_prompt(c["question"], c["n_vis_tokens"])
-    with open(os.path.join(args.img_dir, "cases.json"), "w") as f:
-        json.dump(cases, f, indent=2)
+    write_compact_json(os.path.join(args.img_dir, "cases.json"), cases)
 
     if args.only_gen_images:
         print(f"Generated {len(cases)} test images & cases.json in {args.img_dir}")
@@ -732,8 +730,7 @@ def run_qa(args):
         "cases": results,
     }
     out_path = args.out_json or os.path.join(args.img_dir, "pt_qa_results.json")
-    with open(out_path, "w") as f:
-        json.dump(out, f, indent=2)
+    write_compact_json(out_path, out)
     print(f"\n[PT] Peak VRAM: {peak_gib:.2f} GiB | Saved: {out_path}")
 
 
@@ -838,8 +835,7 @@ def run_bench(args):
         "decode": decode_results,
     }
     out_path = args.out_json or "/tmp/wave5_results/pt_bench_qwen3_vl.json"
-    with open(out_path, "w") as f:
-        json.dump(out, f, indent=2)
+    write_compact_json(out_path, out)
     print(f"[PT-BENCH] Peak VRAM: {peak_gib:.2f} GiB | Saved: {out_path}")
 
 

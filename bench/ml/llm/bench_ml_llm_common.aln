@@ -1,0 +1,25 @@
+;;; bench/ml/llm/bench_ml_llm_common.aln -- Shared helpers for bench/ml/llm/*.aln benchmark entry files.
+;;; Usage: (import bench_ml_llm_common :as bmc), compiled with --lib-dir lib.
+;;; Alien resolves imports only from the entry file's directory plus --lib-dir, so each bench/ml subdirectory
+;;; with shared helpers keeps one sibling bench_ml_<dir>_common.aln (bench/ml/bench_ml_common.aln is the root).
+
+(module bench_ml_llm_common
+  (export option spawn!)
+
+  ;; Value after `flag` in args, or `default` when absent; errors when `flag` is the last argument.
+  (def option ((args (list str)) (flag str) (default str)) -> str
+    (cond
+      ((null args) default)
+      ((equal (car args) flag)
+       (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
+      (t (option (cdr args) flag default))))
+
+  ;; Spawns ranks rank..world-1 as `exe --call main -- --rank R --port P --dir D args...`; pids in rank order.
+  (def spawn! ((exe str) (args (list str)) (world i64) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) !exec
+    (if (fx= rank world)
+      (reverse out)
+      (spawn! exe args world port dir (fx+ rank 1)
+              (cons (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str rank) "--port" (str port)
+                                              "--dir" dir)
+                                        args))
+                    out)))))

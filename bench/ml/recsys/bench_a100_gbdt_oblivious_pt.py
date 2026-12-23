@@ -6,8 +6,12 @@ Matches the exact 7 cells of bench_a100_gbdt_oblivious.aln:
     + final leaf Newton values + prediction margin update).
   - Inference: 100-tree depth-6 branchless oblivious scoring over [F, N] u8 features.
 """
-import time
+import sys
+from pathlib import Path
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import time_eager_and_cudagraph
 
 def bench_train_cell(name, n, nf, nb, dep, warmup, iters):
     device = "cuda"
@@ -61,29 +65,9 @@ def bench_train_cell(name, n, nf, nb, dep, warmup, iters):
         preds.add_(lvals[lf])
         return lvals
 
-    for _ in range(warmup): step()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters): step()
-    torch.cuda.synchronize()
-    eager_us = (time.perf_counter() - t0) * 1e6 / iters
-
-    # Manual CUDAGraph
-    s = torch.cuda.Stream()
-    with torch.cuda.stream(s):
-        for _ in range(2): step()
-    torch.cuda.current_stream().wait_stream(s)
-    g_cg = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g_cg):
-        _out = step()
-    for _ in range(warmup): g_cg.replay()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters): g_cg.replay()
-    torch.cuda.synchronize()
-    cg_us = (time.perf_counter() - t0) * 1e6 / iters
+    eager_us, cg_us = time_eager_and_cudagraph(step, warmup=warmup, iters=iters, prewarm_stream=True, prewarm_steps=2)
     print(f"PT_GBDT {name} mode=train_tree eager_us={eager_us:.1f} cg_us={cg_us:.1f}")
-    del qmat, preds, labels, weights, g_cg
+    del qmat, preds, labels, weights
     torch.cuda.empty_cache()
 
 def bench_infer_cell(name, n, nf, ntrees, dep, warmup, iters):
@@ -104,28 +88,9 @@ def bench_infer_cell(name, n, nf, ntrees, dep, warmup, iters):
             acc.add_(tl[t][idx])
         return acc
 
-    for _ in range(warmup): step()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters): step()
-    torch.cuda.synchronize()
-    eager_us = (time.perf_counter() - t0) * 1e6 / iters
-
-    s = torch.cuda.Stream()
-    with torch.cuda.stream(s):
-        for _ in range(2): step()
-    torch.cuda.current_stream().wait_stream(s)
-    g_cg = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g_cg):
-        _out = step()
-    for _ in range(warmup): g_cg.replay()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters): g_cg.replay()
-    torch.cuda.synchronize()
-    cg_us = (time.perf_counter() - t0) * 1e6 / iters
+    eager_us, cg_us = time_eager_and_cudagraph(step, warmup=warmup, iters=iters, prewarm_stream=True, prewarm_steps=2)
     print(f"PT_GBDT {name} mode=infer_100t eager_us={eager_us:.1f} cg_us={cg_us:.1f}")
-    del qmat, tf, tb, tl, g_cg
+    del qmat, tf, tb, tl
     torch.cuda.empty_cache()
 
 if __name__ == "__main__":

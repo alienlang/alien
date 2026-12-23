@@ -10,6 +10,7 @@
 (import ml.cuda_recsys_cross :as rc)
 (import ml.cuda_listwise_attn :as la)
 (import ml.cuda_recsys_loss :as rl)
+(import bench_ml_recsys_common :as bmc)
 
 (def- unwrap ((lbl str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
@@ -19,39 +20,28 @@
         ((and (equal (car args) key) (not (null (cdr args)))) (cadr args))
         (t (arg-get (cdr args) key dflt))))
 
-(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-  (let* ((kl (rt/rt-kernel-list sess))
-         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
-    (if (fx> dhit 0) (cons 'ok dhit)
-      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-        (if (eq (car ra) 'err) ra
-          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
-                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
-                 (_w (write-file path ptx)))
-            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
-
 (def- load-ple-ks! ((sess rt/RtSession) (ks (list ple/PleKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
   (if (null ks) acc
     (let* ((k (car ks)) (nm (ple/plekspec-name k))
-           (kid (unwrap nm (load-ptx! sess nm (ple/plekspec-ptx k) (ple/plekspec-threads k)))))
+           (kid (unwrap nm (bmc/load-ptx! sess nm (ple/plekspec-ptx k) (ple/plekspec-threads k)))))
       (load-ple-ks! sess (cdr ks) (put acc nm kid)))))
 
 (def- load-rc-ks! ((sess rt/RtSession) (ks (list rc/RcKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
   (if (null ks) acc
     (let* ((k (car ks)) (nm (rc/rckspec-name k))
-           (kid (unwrap nm (load-ptx! sess nm (rc/rckspec-ptx k) (rc/rckspec-threads k)))))
+           (kid (unwrap nm (bmc/load-ptx! sess nm (rc/rckspec-ptx k) (rc/rckspec-threads k)))))
       (load-rc-ks! sess (cdr ks) (put acc nm kid)))))
 
 (def- load-la-ks! ((sess rt/RtSession) (ks (list la/ListwiseAttnKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
   (if (null ks) acc
     (let* ((k (car ks)) (nm (la/listwiseattnkspec-name k))
-           (kid (unwrap nm (load-ptx! sess nm (la/listwiseattnkspec-ptx k) (la/listwiseattnkspec-threads k)))))
+           (kid (unwrap nm (bmc/load-ptx! sess nm (la/listwiseattnkspec-ptx k) (la/listwiseattnkspec-threads k)))))
       (load-la-ks! sess (cdr ks) (put acc nm kid)))))
 
 (def- load-rl-ks! ((sess rt/RtSession) (ks (list rl/RlKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
   (if (null ks) acc
     (let* ((k (car ks)) (nm (rl/rlkspec-name k))
-           (kid (unwrap nm (load-ptx! sess nm (rl/rlkspec-ptx k) (rl/rlkspec-threads k)))))
+           (kid (unwrap nm (bmc/load-ptx! sess nm (rl/rlkspec-ptx k) (rl/rlkspec-threads k)))))
       (load-rl-ks! sess (cdr ks) (put acc nm kid)))))
 
 ;; Token-level PLAN_CREATE register rebasing: shifts local `r:<k>` (only when k >= 0 and NOT from an

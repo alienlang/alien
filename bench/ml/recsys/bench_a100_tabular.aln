@@ -5,7 +5,6 @@
 ;;; Emits JSON lines (or --out <path>) consumable by bench_a100_tabular_pt.py for apples-to-apples
 ;;; PyTorch 2.8+ comparisons and docs/benchmarks.md single-source reporting.
 
-(import str :as s)
 (import sh :as sh)
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
@@ -16,6 +15,7 @@
 (import ml.cuda_node_tree :as cnode)
 (import ml.cuda_optim :as copt)
 (import ml.philox :as ph)
+(import bench_ml_recsys_common :as bmc)
 
 (def- ok! ((lbl str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
@@ -29,23 +29,10 @@
 (def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
   (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
 
-(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-  (let* ((kl (rt/rt-kernel-list sess))
-         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
-    (if (fx> dhit 0) (cons 'ok dhit)
-      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-        (if (eq (car ra) 'err) ra
-          (let* ((sra (str (cdr ra)))
-                 (sp (s/index-of sra " "))
-                 (bid (sub sra 0 sp))
-                 (path (sub sra (fx+ sp 1) (len sra)))
-                 (_w (write-file path ptx)))
-            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
-
 (def- load-nkspecs! ((sess rt/RtSession) (ks (list cnode/NodeTreeKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
   (if (null ks) acc
     (let* ((k (car ks)) (nm (cnode/nodetreekspec-name k))
-           (kid (ok! nm (load-ptx! sess nm (cnode/nodetreekspec-ptx k) (cnode/nodetreekspec-threads k)))))
+           (kid (ok! nm (bmc/load-ptx! sess nm (cnode/nodetreekspec-ptx k) (cnode/nodetreekspec-threads k)))))
       (load-nkspecs! sess (cdr ks) (put acc nm kid)))))
 
 (def- upload-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
@@ -92,11 +79,11 @@
          (hlo (ok! "lo" (rt/rt-upload-f32 sess lo)))
          (hiw (ok! "iw" (rt/rt-upload-f32 sess iw)))
          (hf (ok! "cf" (cple/ple-fwd-plan-compile!
-                         (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                         (lambda ((nm str) (ptx str) (bx i64)) (bmc/load-ptx! sess nm ptx bx))
                          (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
                          c (param-refs (cple/ple-fwd-input-keys) 0 (map)) 4)))
          (hb (ok! "cb" (cple/ple-bwd-plan-compile!
-                         (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                         (lambda ((nm str) (ptx str) (bx i64)) (bmc/load-ptx! sess nm ptx bx))
                          (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
                          c (param-refs (cple/ple-bwd-input-keys) 0 (map)) 6)))
          (fins (list hx hci hlo hiw))

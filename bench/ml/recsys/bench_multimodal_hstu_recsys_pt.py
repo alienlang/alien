@@ -17,9 +17,9 @@ Modes:
 """
 
 import argparse
-import json
 import math
 import os
+import sys
 from pathlib import Path
 import time
 
@@ -28,6 +28,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 
 def time_bucket_exact(dt: torch.Tensor, t_buckets: int) -> torch.Tensor:
@@ -372,7 +375,7 @@ def generate_parity_fixtures(out_dir: Path):
         "p_max": Pm, "t_buckets": Tb, "t_req": t_req, "alpha": 0.25,
         "top10_item_ids": top10_item_ids,
     }
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    write_compact_json(out_dir / "manifest.json", manifest)
     print(f"[PARITY-GEN] e2e_stage23 top10_item_ids={top10_item_ids}")
 
 
@@ -615,7 +618,7 @@ def run_benchmarks(out_json: Path):
         }
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(results, indent=2))
+    write_compact_json(out_json, results)
     print(f"[PT] Wrote benchmark results to {out_json}")
 
 

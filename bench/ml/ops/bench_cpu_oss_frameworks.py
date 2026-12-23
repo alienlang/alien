@@ -41,7 +41,11 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import format_compact_json, write_compact_json
 
 
 def _configure_env_before_imports() -> None:
@@ -2054,8 +2058,11 @@ def _sweep_core(args: argparse.Namespace, t: int, dump: bool) -> None:
             _sweep_exec([py, me, "--mode", mode, "--json-out", out] + knobs + dd, out, cpus, True)
             parts[tag].append(out)
     for tag, paths in parts.items():
-        with open(os.path.join(work, f"core_{tag}_t{t}.json"), "w", encoding="utf-8") as f:
-            json.dump(median_tree([_load_json(p) or {} for p in paths]), f, indent=2, sort_keys=True)
+        write_compact_json(
+            os.path.join(work, f"core_{tag}_t{t}.json"),
+            median_tree([_load_json(p) or {} for p in paths]),
+            sort_keys=True,
+        )
 
 
 def merge_rounds(paths: List[str], out: str) -> Dict[str, Any]:
@@ -2072,8 +2079,7 @@ def merge_rounds(paths: List[str], out: str) -> Dict[str, Any]:
             res[wl] = med
             res[lat] = safe_div(float(res.get("prompt_len", 1)) * 1000.0, med) if wl.startswith("prefill") else safe_div(1000.0, med)
             res[f"{wl}_rounds"] = vals
-    with open(out, "w", encoding="utf-8") as f:
-        json.dump(res, f, indent=2, sort_keys=True)
+    write_compact_json(out, res, sort_keys=True)
     return res
 
 
@@ -2132,8 +2138,7 @@ def cmd_sweep(args: argparse.Namespace) -> Dict[str, Any]:
     proc = subprocess.run([args.llama_bench, "--version"], capture_output=True, text=True)
     ver = (proc.stdout + proc.stderr).strip().splitlines()
     env["llamacpp_version"] = ver[0].split(":", 1)[-1].strip() if ver else ""
-    with open(os.path.join(args.work_dir, "env.json"), "w", encoding="utf-8") as f:
-        json.dump(env, f, indent=2, sort_keys=True)
+    write_compact_json(os.path.join(args.work_dir, "env.json"), env, sort_keys=True)
     for i, t in enumerate(threads):
         _sweep_core(args, t, i == 0)
     for preset in presets:
@@ -2208,11 +2213,9 @@ def main() -> int:
         "sweep": cmd_sweep,
     }
     res = dispatch[args.mode](args)
-    text = json.dumps(res, indent=2, sort_keys=True)
     if args.json_out:
-        with open(args.json_out, "w", encoding="utf-8") as f:
-            f.write(text + "\n")
-    print(text)
+        write_compact_json(args.json_out, res, sort_keys=True)
+    print(format_compact_json(res, sort_keys=True), end="")
     return 0
 
 
