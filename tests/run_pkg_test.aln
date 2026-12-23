@@ -189,7 +189,9 @@
 ;;;         and AArch64 -O2 under qemu-aarch64, the Python unicodedata cross-check ([SKIP] without a supported
 ;;;         python3) and the native 1 MiB throughput and hostile-input gates.
 ;;;   thrift   thrift_compact Thrift Compact decoder/encoder suite (--strict-types --caps none) and AArch64 -O2.
-;;;   snappy   snappy raw Snappy block suite (--strict-types --caps fs-ro, independent-encoder fixtures) and AArch64 -O2.
+;;;   snappy   snappy raw Snappy block suite (--strict-types --caps fs-ro, independent-encoder fixtures), AArch64 -O2,
+;;;            and snappy_checked Snappy Raw Block & Framing v1.1 anti-CVE conformance (-O1/-O2/GC64K, -O2
+;;;            --fail-on-opt-fallback, AArch64, Wasm32 compact).
 ;;;   parquet  parquet reader and parquet_write writer: zero-caps compile checks, the fixture/API suite
 ;;;         (--strict-types --caps fs-ro) and the crafted hostile-input suite in every mode and AArch64 -O2 under
 ;;;         qemu-aarch64, the native scale and bomb gates, the randomized mutation harness (no mutant may raise,
@@ -3085,14 +3087,28 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "thrift_compact" "tests/stdlib/codec/thrift_compact_test.aln")))
 
-;; Section snappy: zero-caps compile check of snappy, then its suite (fixtures read with fs-ro) in every mode and
-;; on AArch64.
-(def run-snappy ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; Section snappy_checked: Snappy Raw Block & Framing v1.1 anti-CVE checked codec across -O1/-O2/GC64K,
+;; --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+(def run-snappy-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "snappy_checked --strict-types --caps none" "tests/snappy_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "SNAPPY_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "snappy_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/snappy_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "snappy_checked" "tests/snappy_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "snappy_checked" "tests/snappy_checked_test.aln")))
+
+;; Section snappy: zero-caps compile check of snappy, its suite (fixtures read with fs-ro) in every mode and
+;; on AArch64, and snappy_checked.
+(def run-snappy ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "snappy"))
     (run-modes repo-dir alien "snappy --strict-types --caps fs-ro" "tests/stdlib/codec/snappy_test.aln"
       (list "--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED" (all-modes))
-    (run-caps-a64 repo-dir alien tmp-dir "snappy" "tests/stdlib/codec/snappy_test.aln" "fs-ro")))
+    (run-caps-a64 repo-dir alien tmp-dir "snappy" "tests/stdlib/codec/snappy_test.aln" "fs-ro")
+    (run-snappy-checked repo-dir alien tmp-dir)))
 
 ;; Runs the pyarrow oracle at -O2: PASS on PARQUET_ORACLE_OK; without Python or pyarrow only its [SKIP] lines are
 ;; printed and nothing is counted; anything else is a FAIL.
@@ -7926,7 +7942,8 @@
          (t43 (if (or all-p (equal section "unicode")) (run-unicode repo-dir alien tmp-dir t42) t42))
          (t44 (if (or all-p (equal section "thrift")) (run-thrift repo-dir alien tmp-dir t43) t43))
          (t45 (if (or all-p (equal section "snappy")) (run-snappy repo-dir alien tmp-dir t44) t44))
-         (t46 (if (or all-p (equal section "parquet")) (run-parquet repo-dir alien tmp-dir t45) t45))
+         (t45c (if (equal section "snappy_checked") (run-snappy-checked repo-dir alien tmp-dir t45) t45))
+         (t46 (if (or all-p (equal section "parquet")) (run-parquet repo-dir alien tmp-dir t45c) t45c))
          (t47 (if (or all-p (equal section "dw")) (run-dw repo-dir alien tmp-dir t46) t46))
          (t48 (if (or all-p (equal section "png")) (run-png repo-dir alien tmp-dir t47) t47))
          (t48c (if (equal section "png_checked") (run-png-checked repo-dir alien tmp-dir t48) t48))
@@ -8371,7 +8388,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked" "stack_depth"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked" "snappy_checked" "stack_depth"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
