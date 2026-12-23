@@ -1569,7 +1569,7 @@
                   (t (xa-air-opt-bw-ren-term tm vren bren "" nil))))
            (ba1 (xa-air-blk-attrs blk))
            (ba0 (cond ((not (and (pairp ba1) (or (pairp (car ba1)) (pairp (cdr ba1))))) ba1)
-                      ((or is-tc (and (equal top "ret") (fx> (len post-name) 0)) cold-p) (xa-air-drop-attr-key ba1 "lv-bce-disp" nil))
+                      ((or is-tc (and (equal top "ret") (fx> (len post-name) 0)) cold-p) (xa-air-ren-disp-attr ba1 nil))
                       (t (xa-air-ren-disp-attr ba1 bren))))
            (ba (if (and cold-p (not (xa-air-v-has-attr-p ba0 "cold"))) (cons "cold" ba0) ba0))
            (nblk (xa-air-mk-blk -1 (get bren (xa-air-blk-name blk)) (xa-air-opt-bw-ren-defs (xa-air-blk-params blk) vren nil)
@@ -2709,13 +2709,12 @@
                           (if (not (cdr fp-r)) rb
                             (xa-air-mk-fn (xa-air-fn-name rb) (car fp-r) (xa-air-fn-rets rb) (xa-air-fn-effects rb) (xa-air-fn-caps rb)
                               (xa-air-fn-blocks rb) (xa-air-fn-valtbl rb) (xa-air-fn-valord rb) (xa-air-fn-blkidx rb) (xa-air-fn-attrs rb)))) fn))
-                 (fn2 (if (fx> nb 1) (xa-air-ipa-hrel-stamp-loops fn1) fn1)))
-            (cond
-              (has-rel
-               (xa-air-opt-licm-fn (xa-air-opt-l-dom-prop-core-rel (xa-air-opt-l-sr (xa-air-opt-kd-fn fn2)) rseed)))
-              ((or (cdr fp-r) (cdr bp-r))
-               (xa-air-opt-licm-fn (xa-air-opt-l-dom-prop-core (xa-air-opt-l-sr (xa-air-opt-kd-fn fn2)))))
-              (t fn2))))))))
+                 (fn2 (if (fx> nb 1) (xa-air-ipa-hrel-stamp-loops fn1) fn1))
+                 (out (cond
+                        (has-rel (xa-air-opt-licm-fn (xa-air-opt-l-dom-prop-core-rel (xa-air-opt-l-sr (xa-air-opt-kd-fn fn2)) rseed)))
+                        ((or (cdr fp-r) (cdr bp-r)) (xa-air-opt-licm-fn (xa-air-opt-l-dom-prop-core (xa-air-opt-l-sr (xa-air-opt-kd-fn fn2)))))
+                        (t fn2))))
+            (if (not (eq out fn)) (xa-air-stamp-ipa-spec-fn out) out)))))))
 
 ;; ============================================================================
 ;; Swing 219: Call-Arg `(l.add p (i K))` Sinking (`xa-air-r8-sink-call-addk-fn`)

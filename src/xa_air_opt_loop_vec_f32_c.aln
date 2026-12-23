@@ -154,7 +154,7 @@
                   (get bidx "ptw_go") nil))
            (twn (cat nm "__pwf"))
            (tw-ent (if (and (numberp gid) (fx>= gid 1) (fx<= gid 16) (fx< (fx+ gid 1) nb)) (get cands twn) nil)))
-      (if (null tw-ent)
+      (if (or (null tw-ent) (not (eq (nth 3 tw-ent) 'sl)))
         (xa-lvf-inl-collect-ptw (cdr fns) cands)
         (let* ((b0 (vec-ref blks 0)) (wps (xa-air-blk-params b0)) (wvs (xa-air-r16a4-pvars wps nil))
                (pwf-fn (nth 0 tw-ent)) (pwf-bps (nth 1 tw-ent)) (pwf-gp (nth 2 tw-ent))
@@ -205,124 +205,70 @@
     (list (cat gpfx "b_ptw_sb") (xa-append-fast hdrs (xa-append-fast cloned (list b-slow)))
           (fx+ (fx+ (fx+ next-id gid) cnb) 1) wfn)))
 
-;; Bitmask for `exact1` constant bound `k`: 1=`2|16` (f64 w2), 2=`4|32` (f64 w4 / f32 w4), 4=`8|64` (f32 w8), else 0.
-(def- xa-lvf-par-bound-mask (k (hi-p bool)) -> i64
-  (cond
-    ((not (xa-air-s3-fixnum-p k)) 0)
-    ((fx= k 2) 1)
-    ((fx= k 4) 2)
-    ((fx= k 8) 4)
-    ((not hi-p) 0)
-    ((fx= k 16) 1)
-    ((fx= k 32) 2)
-    ((fx= k 64) 4)
-    (t 0)))
-
-;; Extract `exact1` bound mask from operand list `as` (0 if absent).
-(def- xa-lvf-par-imm-mask (as (hi-p bool)) -> i64
-  (if (null as) 0
-    (let ((m (xa-lvf-par-bound-mask (xa-air-opt-loop-imm (car as)) hi-p)))
-      (if (fx> m 0) m (xa-lvf-par-imm-mask (cdr as) hi-p)))))
-
-;; True iff opcode `op` is a scalar integer comparison (AIR-H or AIR-L) usable as a counted loop-header guard.
-(def- xa-lvf-par-cmp-op-p ((op str)) -> bool
-  (or (equal op "h.fx.lt") (equal op "h.fx.le") (equal op "h.fx.gt") (equal op "h.fx.ge") (equal op "h.fx.eq") (equal op "h.fx.ne")
-      (equal op "h.lt") (equal op "h.le") (equal op "h.gt") (equal op "h.ge") (equal op "h.eq") (equal op "h.ne")
-      (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge") (equal op "l.eq") (equal op "l.ne")
-      (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")))
-
-;; Scan `iv[i..n)` in one pass for `(cons bad-call fvm)` (`fvm`: bit 1=`f32`-vec, bit 2=`f64`-vec; rejects non-self calls).
-(def- xa-lvf-par-iv-scan ((iv vec) (i i64) (n i64) (self-nm str) (fvm i64))
+;; Scan `iv[i..n)` in one pass for `(cons bad fvm)` (`fvm`: bit 1=`f32`-vec, 2=`f64`-vec, 4=div/sqrt; rejects non-self calls & hot heap allocs).
+(def- xa-lvf-par-iv-scan ((iv vec) (i i64) (n i64) (self-nm str) (cold-p bool) (fvm i64))
   (if (fx>= i n) (cons nil fvm)
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
-           (bad (and (or (equal op "call") (equal op "call.u") (equal op "call.i"))
-                     (not (and (pairp as) (equal (xa-air-v-callee-name as) self-nm))))))
+           (rt-cn (if (and (equal op "call.rt") (pairp as)) (xa-air-v-callee-name as) nil))
+           (bad (or (and (or (equal op "call") (equal op "call.u") (equal op "call.i"))
+                         (not (and (pairp as) (equal (xa-air-v-callee-name as) self-nm))))
+                    (and (not cold-p)
+                         (or (equal op "h.cons") (equal op "h.list") (equal op "h.vec") (equal op "h.map")
+                             (equal op "h.alloc") (equal op "l.alloc"))))))
       (if bad (cons t 0)
         (let ((b (cond
-                   ((and (equal op "call.rt") (pairp as))
-                    (let ((cn (xa-air-v-callee-name as)))
-                      (cond
-                        ((or (equal cn "rt_b_f32_vec_ref") (equal cn "rt_b_f32_vec_set") (equal cn "rt_fbip_f32_vec_set")) 1)
-                        ((or (equal cn "rt_b_f64_vec_ref") (equal cn "rt_b_f64_vec_set") (equal cn "rt_fbip_f64_vec_set")) 2)
-                        (t 0))))
+                   ((or (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "h.div")
+                        (string-eq-at op 0 "v.div") (string-eq-at op 0 "v.sqrt")
+                        (equal rt-cn "rt_b_f64_div") (equal rt-cn "rt_b_f64_sqrt")) 4)
+                   ((not (null rt-cn))
+                    (cond
+                      ((or (equal rt-cn "rt_b_f32_vec_ref") (equal rt-cn "rt_b_f32_vec_set") (equal rt-cn "rt_fbip_f32_vec_set")) 1)
+                      ((or (equal rt-cn "rt_b_f64_vec_ref") (equal rt-cn "rt_b_f64_vec_set") (equal rt-cn "rt_fbip_f64_vec_set")) 2)
+                      (t 0)))
                    ((and (or (equal op "l.loadx") (equal op "l.storex")) (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type))
                     (let ((ty (str (xa-air-v-op-arg1 (car as)))))
                       (cond ((equal ty "f32") 1) ((equal ty "f64") 2) (t 0))))
                    (t 0))))
-          (xa-lvf-par-iv-scan iv (fx+ i 1) n self-nm (fxor fvm b)))))))
+          (xa-lvf-par-iv-scan iv (fx+ i 1) n self-nm cold-p (fxor fvm b)))))))
 
-;; Lookup variable `vn` in local header const alist `c2v` (`(name . mask)`), returning its bound mask or 0.
-(def- xa-lvf-par-c2v-mask ((vn str) c2v) -> i64
-  (cond ((null c2v) 0) ((equal (car (car c2v)) vn) (cdr (car c2v))) (t (xa-lvf-par-c2v-mask vn (cdr c2v)))))
-
-;; Extract `exact1` bound mask across cmp operand list `as` (immediate or local header const var in `c2v`).
-(def- xa-lvf-par-args-mask (as c2v (hi-p bool) (acc i64)) -> i64
-  (if (null as)
-    acc
-    (let* ((a (car as))
-           (m0 (xa-lvf-par-bound-mask (xa-air-opt-loop-imm a) hi-p))
-           (m
-             (cond
-               ((fx> m0 0) m0)
-               ((and (not (null c2v)) (xa-air-opt-licm-var-p a))
-                (xa-lvf-par-c2v-mask (nth 1 a) c2v))
-               (t 0))))
-      (xa-lvf-par-args-mask (cdr as) c2v hi-p (fxor acc m)))))
-
-;; Extract header `br` condition var name from `blk`, else nil.
-(def- xa-lvf-par-lh-cond-var (blk)
-  (let* ((tm (xa-air-blk-term blk))
-         (as (if (and (not (null tm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br")) (xa-air-term-args tm) nil)))
-    (if (and (fx= (xa-list-len as) 3) (xa-air-opt-licm-var-p (nth 0 as))) (nth 1 (nth 0 as)) nil)))
-
-;; True iff block parameter list `ps` contains any tagged `"val"` parameter (which may carry `8*w` fixnum bounds `16..64`).
-(def- xa-lvf-par-ps-has-val-p (ps) -> bool
-  (cond
-    ((null ps) nil)
-    ((equal (str (xa-air-v-param-type (car ps))) "val") t)
-    (t (xa-lvf-par-ps-has-val-p (cdr ps)))))
-
-;; Scan only `loop-header` block `iv[i..n)` returning `exact1` bound mask for `cv` (0 if not a valid `exact1` cmp).
-(def- xa-lvf-par-lh-iv-mask ((iv vec) (i i64) (n i64) cv c2v (hi-p bool)) -> i64
-  (if (fx>= i n) 0
-    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins))
-           (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
-      (if (null dn) (xa-lvf-par-lh-iv-mask iv (fx+ i 1) n cv c2v hi-p)
-        (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
-          (cond
-            ((and (equal dn cv) (xa-lvf-par-cmp-op-p op)) (xa-lvf-par-args-mask as c2v hi-p 0))
-            ((or (equal op "h.const") (equal op "l.const"))
-             (let ((cm (xa-lvf-par-imm-mask as hi-p)))
-               (xa-lvf-par-lh-iv-mask iv (fx+ i 1) n cv (if (fx> cm 0) (cons (cons dn cm) c2v) c2v) hi-p)))
-            (t (xa-lvf-par-lh-iv-mask iv (fx+ i 1) n cv c2v hi-p))))))))
-
-;; Fast O(header-insts) precheck: union of `exact1` bound masks across all `"loop-header"` blocks in `blks[b..nb)`.
-(def- xa-lvf-par-lh-mask ((blks vec) (b i64) (nb i64) (acc i64)) -> i64
-  (if (fx>= b nb) acc
-    (let* ((blk (vec-ref blks b))
-           (cv (if (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "loop-header") (xa-lvf-par-lh-cond-var blk) nil))
-           (iv (if (null cv) nil (xa-air-blk-insts blk)))
-           (m (if (null cv) 0 (xa-lvf-par-lh-iv-mask iv 0 (vec-len iv) cv nil (xa-lvf-par-ps-has-val-p (xa-air-blk-params blk))))))
-      (xa-lvf-par-lh-mask blks (fx+ b 1) nb (fxor acc m)))))
-
-;; Scan `blks[b..nb)` for a call-free leaf returning `fvm` (bit 1=`f32`-vec, bit 2=`f64`-vec; 0 on non-self call).
+;; Scan `blks[b..nb)` for a call/tailcall-free leaf returning `fvm` (bit 1=`f32`-vec, 2=`f64`-vec, 4=div/sqrt; 0 on non-self call/tailcall).
 (def- xa-lvf-par-blks-fvec-mask ((blks vec) (b i64) (nb i64) (self-nm str) (fvm i64)) -> i64
   (if (fx>= b nb) fvm
-    (let* ((iv (xa-air-blk-insts (vec-ref blks b)))
-           (sc (xa-lvf-par-iv-scan iv 0 (vec-len iv) self-nm fvm)))
-      (if (car sc) 0 (xa-lvf-par-blks-fvec-mask blks (fx+ b 1) nb self-nm (cdr sc))))))
+    (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk))
+           (top (if (null tm) "" (xa-air-opt-licm-opstr (xa-air-term-op tm))))
+           (tas (if (null tm) nil (xa-air-term-args tm)))
+           (bad-tc (and (or (equal top "tailcall") (equal top "tailcall.u"))
+                        (not (and (pairp tas) (equal (xa-air-v-callee-name tas) self-nm))))))
+      (if bad-tc 0
+        (let* ((iv (xa-air-blk-insts blk))
+               (sc (xa-lvf-par-iv-scan iv 0 (vec-len iv) self-nm (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "cold") fvm)))
+          (if (car sc) 0 (xa-lvf-par-blks-fvec-mask blks (fx+ b 1) nb self-nm (cdr sc))))))))
 
-;; True iff function `f` is a small call-free leaf candidate for width-exact `exact1` `lv-avx2-sl` pre-optimization.
-(def- xa-lvf-par-leaf-cand-p (f (max-b i64)) -> bool
-  (let* ((at (xa-air-fn-attrs f)) (blks (xa-air-fn-blocks f)) (nb (if (vecp blks) (vec-len blks) 0)))
-    (and (fx>= nb 2) (fx<= nb max-b) (equal (xa-air-fn-caps f) 0) (fx= (xa-list-len (xa-air-fn-rets f)) 1)
+;; Count `"f64"` scalar parameters in AIR function parameter list `ps`.
+(def xa-lvf-inl-f64-params (ps (acc i64)) -> i64
+  (if (null ps) acc
+    (xa-lvf-inl-f64-params (cdr ps) (if (equal (str (xa-air-v-param-type (car ps))) "f64") (fx+ acc 1) acc))))
+
+;; True iff function `f` is a small call-free leaf candidate for `lv-avx2-sl` (`f32`/`f64` `exact1`) or looping `lv-avx2`
+;; (`f32`-vec, `<= 8` `f64` params, no `raw-f64-v2`, no `div`/`sqrt`) pre-optimization (O(P) param gate before body scan).
+(def xa-lvf-par-leaf-cand-p (f (max-b i64)) -> bool
+  (let* ((at (xa-air-fn-attrs f)) (blks (xa-air-fn-blocks f)) (nb (if (vecp blks) (vec-len blks) 0))
+         (nr (xa-list-len (xa-air-fn-rets f))))
+    (and (fx>= nb 2) (fx<= nb max-b) (equal (xa-air-fn-caps f) 0) (fx>= nr 1) (fx<= nr 4)
          (not (xa-air-opt-h-inline-fn-forbidden-attr-p f)) (not (xa-air-v-has-attr-p at "ffi-export"))
          (not (xa-air-v-has-attr-p at "wproof-body")) (not (xa-air-v-has-attr-p at "ptw-wrap"))
-         (let ((lhm (xa-lvf-par-lh-mask blks 0 nb 0)))
-           (and (fx> lhm 0)
-                (let ((fvm (xa-lvf-par-blks-fvec-mask blks 0 nb (str (xa-air-fn-name f)) 0)))
-                  (or (and (not (fx= (fxand fvm 1) 0)) (not (fx= (fxand lhm 6) 0)))
-                      (and (not (fx= (fxand fvm 2) 0)) (not (fx= (fxand lhm 3) 0))))))))))
+         (let ((pm (xa-lvf-par-params-fvm (xa-air-fn-params f) 0)))
+           (and (not (fx= pm 0))
+                (xa-air-opt-loop-attr-any-p blks 0 nb "loop-header")
+                (if (fx= (fxand pm 1) 0)
+                  (and (fx= nr 1) (fx<= nb 56) (xa-lvf-par-fn-exact1-p f)
+                       (not (fx= (fxand (xa-lvf-par-blks-fvec-mask blks 0 nb (str (xa-air-fn-name f)) 0) 2) 0)))
+                  (let ((fvm (xa-lvf-par-blks-fvec-mask blks 0 nb (str (xa-air-fn-name f)) 0)))
+                    (and (not (fx= (fxand fvm 3) 0))
+                         (or (and (not (fx= (fxand fvm 1) 0)) (fx= (fxand fvm 4) 0)
+                                  (not (xa-air-v-has-attr-p at "raw-f64-v2"))
+                                  (fx<= (xa-lvf-inl-f64-params (xa-air-fn-params f) 0) 8))
+                             (and (fx= nr 1) (fx<= nb 56) (xa-lvf-par-fn-exact1-p f)))))))))))
 
 ;; Worker optimizing one screened leaf candidate `(list ptw-p fn dk kd-ctx on-p orig-p)` into
 ;; `(list fn-name opt-fn ev orig-p pre-l-fn)` so original worker-owned functions reuse both `opt-fn` and `hrel` `pre-l-fn`.
@@ -341,16 +287,16 @@
 (def- xa-lvf-par-pwf-suf-p ((nm str)) -> bool
   (let ((nl (len nm))) (and (fx>= nl 5) (string-eq-at nm (fx- nl 5) "__pwf"))))
 
-;; Screen AIR-H functions `hfs` into small non-`__pwf` `<= 56`-block packed `f32`/`f64` leaf candidates `acc`.
+;; Screen AIR-H functions `hfs` into small non-`__pwf` `<= 96`-block packed `f32`/`f64` leaf candidates `acc`.
 (def- xa-lvf-par-screen-hleaves (hfs acc)
   (if (null hfs) (reverse acc)
-    (let* ((f (car hfs)) (ok (and (not (xa-lvf-par-pwf-suf-p (xa-air-fn-name f))) (xa-lvf-par-leaf-cand-p f 56))))
+    (let* ((f (car hfs)) (ok (and (not (xa-lvf-par-pwf-suf-p (xa-air-fn-name f))) (xa-lvf-par-leaf-cand-p f 96))))
       (xa-lvf-par-screen-hleaves (cdr hfs) (if ok (cons f acc) acc)))))
 
-;; Wrap screened original AIR-H leaf functions `hfs` into `(list nil fn dk kd-ctx on-p t)` tasks prepended onto `tacc`.
-(def- xa-lvf-par-gather-hleaves (hfs dk kd-ctx on-p tacc)
+;; Wrap screened original AIR-H leaf functions `hfs` into lightweight `(list nil fn t)` tasks prepended onto `tacc`.
+(def- xa-lvf-par-gather-hleaves (hfs tacc)
   (if (null hfs) tacc
-    (xa-lvf-par-gather-hleaves (cdr hfs) dk kd-ctx on-p (cons (list nil (car hfs) dk kd-ctx on-p t) tacc))))
+    (xa-lvf-par-gather-hleaves (cdr hfs) (cons (list nil (car hfs) t) tacc))))
 
 ;; Parallel HL pre-opt worker for one mutating leaf candidate `(cons fn dk)` ahead of `xa-air-ptw-mod-pass-safe`.
 (def xa-lvf-par-hl-one (task) (xa-air-opt-hl-one-core (car task) (cdr task) nil nil nil))
@@ -369,29 +315,32 @@
                 (xa-be-x64-vec-to-list (pmap-vec xa-lvf-par-hl-one (xa-air-list-to-vec ts))))))
     (xa-air-ptw-mod-pass-safe pre ldata)))
 
-;; Screen AIR-L PTW functions `lfs` into `(tasks . wraps)` for parallel pre-optimization, tagging `orig-p` on each task.
-(def- xa-lvf-par-gather-ptw (lfs dk kd-ctx on-p (orig-p bool) tacc wacc)
+;; Screen AIR-L PTW functions `lfs` into `(tasks . wraps)` (lightweight `(list t fn orig-p)` triples), optionally filtering
+;; by whole-module caller sets `(lp-m . any-m)` when `lp-m` is non-nil.
+(def- xa-lvf-par-gather-ptw (lfs (orig-p bool) lp-m any-m tacc wacc)
   (if (null lfs) (cons tacc wacc)
     (let* ((f (car lfs)) (at (xa-air-fn-attrs f)))
       (cond
         ((xa-air-v-has-attr-p at "ptw-wrap")
-         (xa-lvf-par-gather-ptw (cdr lfs) dk kd-ctx on-p orig-p tacc (cons f wacc)))
-        ((xa-lvf-par-leaf-cand-p f 56)
-         (xa-lvf-par-gather-ptw (cdr lfs) dk kd-ctx on-p orig-p (cons (list t f dk kd-ctx on-p orig-p) tacc) wacc))
-        (t (xa-lvf-par-gather-ptw (cdr lfs) dk kd-ctx on-p orig-p tacc wacc))))))
+         (xa-lvf-par-gather-ptw (cdr lfs) orig-p lp-m any-m tacc (cons f wacc)))
+        ((and (xa-lvf-par-leaf-cand-p f 96) (or (null lp-m) (xa-lvf-par-leaf-used-p f lp-m any-m)))
+         (xa-lvf-par-gather-ptw (cdr lfs) orig-p lp-m any-m (cons (list t f orig-p) tacc) wacc))
+        (t (xa-lvf-par-gather-ptw (cdr lfs) orig-p lp-m any-m tacc wacc))))))
 
-;; Unpack `pmap-vec` results `rv[i..n)` into `(leaves-list . preopt-map)` (caching ONLY `orig-p` worker-owned fns).
-(def- xa-lvf-par-unpack-opt ((rv vec) (i i64) (n i64) lacc pm)
-  (if (fx>= i n) (cons lacc pm)
-    (let ((r (vec-ref rv i)))
-      (xa-lvf-par-unpack-opt rv (fx+ i 1) n (cons (nth 1 r) lacc)
-        (if (nth 3 r) (put pm (nth 0 r) (list (nth 1 r) (nth 2 r) (nth 4 r))) pm)))))
+;; Partition AIR-L `ptw-lfs` in one pass into `(list wraps pwf-cands raw-cands)` (each non-wrapper screened at most once).
+(def- xa-lvf-par-part-ptw (lfs wacc pacc racc)
+  (if (null lfs) (list wacc (reverse pacc) (reverse racc))
+    (let* ((f (car lfs)) (at (xa-air-fn-attrs f)))
+      (cond
+        ((xa-air-v-has-attr-p at "ptw-wrap") (xa-lvf-par-part-ptw (cdr lfs) (cons f wacc) pacc racc))
+        ((not (xa-lvf-par-leaf-cand-p f 96)) (xa-lvf-par-part-ptw (cdr lfs) wacc pacc racc))
+        ((xa-lvf-par-pwf-suf-p (xa-air-fn-name f)) (xa-lvf-par-part-ptw (cdr lfs) wacc (cons f pacc) racc))
+        (t (xa-lvf-par-part-ptw (cdr lfs) wacc pacc (cons f racc)))))))
 
-;; Screen AIR-L `lfs` into small unwrapped non-`__pwf` `f32`/`f64`-vec leaf candidates `acc` for standalone PTW prep.
-(def- xa-lvf-par-screen-lleaves (lfs acc)
-  (if (null lfs) (reverse acc)
-    (let* ((f (car lfs)) (ok (and (not (xa-lvf-par-pwf-suf-p (xa-air-fn-name f))) (xa-lvf-par-leaf-cand-p f 56))))
-      (xa-lvf-par-screen-lleaves (cdr lfs) (if ok (cons f acc) acc)))))
+;; Wrap screened AIR-L leaf functions `lfs` into lightweight `(list t fn orig-p)` tasks prepended onto `tacc`.
+(def- xa-lvf-par-gather-lleaves (lfs (orig-p bool) tacc)
+  (if (null lfs) tacc
+    (xa-lvf-par-gather-lleaves (cdr lfs) orig-p (cons (list t (car lfs) orig-p) tacc))))
 
 ;; Insert AIR function names from `fs` into namespace set `acc`.
 (def- xa-lvf-par-add-fn-names (fs acc)
@@ -423,57 +372,69 @@
            (hit (or (has list-m tw) (and (not (null flm0)) (has flm0 tw)))))
       (xa-lvf-par-drop-pwf-coll (cdr seeds) list-m flm0 (if hit acc (cons s acc))))))
 
-;; Pre-collect cross-chunk `lv-avx2-sl` & `ptw-wrap` leaf callees in parallel for `>= 64`-fn `-O2` builds (`finish-hmod-par`
-;; and `par-fused-p`), lazily checking `ns-src` `__pwf` collisions (O(1) `flm0`, zero `map-keys`) only when seeds exist.
-(def xa-lvf-par-precollect (hfs ptw-lfs dk kd-ctx on-p ns-src (allow-ptw-p bool))
-  (let* ((ch (xa-lvf-par-screen-hleaves hfs nil))
-         (cl (xa-lvf-par-screen-lleaves ptw-lfs nil))
-         (raw-h (if (or (not allow-ptw-p) (null ch)) nil (nth 2 (xa-air-pwf-ptw-scan-all ch (map) (map) nil))))
-         (raw-l (if (or (not allow-ptw-p) (null cl)) nil (nth 2 (xa-air-pwf-ptw-scan-all cl (map) (map) nil))))
-         (nsp (if (and (null raw-h) (null raw-l)) nil (xa-lvf-par-ns-pair ns-src)))
-         (seeds-h (if (null raw-h) nil (xa-lvf-par-drop-pwf-coll raw-h (car nsp) (cdr nsp) nil)))
-         (pt-h (if (null seeds-h) (cons nil ch)
-                 (xa-air-pwf-ptw-part ch (xa-obj-x64-str-set seeds-h (map)) nil nil)))
-         (mut-hptw (if (null (car pt-h)) nil (xa-lvf-par-prep-mut-h (car pt-h) dk nil)))
-         (seeds-l (if (null raw-l) nil (xa-lvf-par-drop-pwf-coll raw-l (car nsp) (cdr nsp) nil)))
-         (pt-l (if (null seeds-l) (cons nil ptw-lfs)
-                 (xa-air-pwf-ptw-part ptw-lfs (xa-obj-x64-str-set seeds-l (map)) nil nil)))
-         (mut-lptw (if (null (car pt-l)) nil (xa-air-ptw-mod-pass-safe (car pt-l) nil)))
-         (syn-ptw
-           (cond
-             ((null mut-hptw) mut-lptw)
-             ((null mut-lptw) mut-hptw)
-             (t (xa-append-fast mut-hptw mut-lptw))))
-         (pr0 (xa-lvf-par-gather-ptw (cdr pt-l) dk kd-ctx on-p t nil nil))
-         (pr (xa-lvf-par-gather-ptw syn-ptw dk kd-ctx on-p nil (car pr0) (cdr pr0)))
-         (tasks (xa-lvf-par-gather-hleaves (cdr pt-h) dk kd-ctx on-p (car pr))))
-    (if (null tasks) nil
-      (let* ((rv (if (null (cdr tasks))
-                   (vec (xa-lvf-par-opt-one (car tasks)))
-                   (pmap-vec xa-lvf-par-opt-one (xa-air-list-to-vec tasks))))
-             (up (xa-lvf-par-unpack-opt rv 0 (vec-len rv) nil (map)))
-             (c0 (xa-lvf-inl-collect (car up) (map)))
-             (c1 (cond
-                   ((fx= (map-len c0) 0) nil)
-                   ((null (cdr pr)) c0)
-                   (t (xa-lvf-inl-collect-ptw (cdr pr) c0)))))
-        (cons c1 (cdr up))))))
+;; Filter screened leaves `fs` to `exact1` (`'sl`) candidates eligible for synthetic `ptw-wrap` synthesis.
+(def- xa-lvf-par-only-exact1 (fs acc)
+  (if (null fs) (reverse acc)
+    (let* ((f (car fs)) (blks (xa-air-fn-blocks f)) (nb (if (vecp blks) (vec-len blks) 0))
+           (ok (and (fx= (xa-list-len (xa-air-fn-rets f)) 1) (fx<= nb 56) (xa-lvf-par-fn-exact1-p f))))
+      (xa-lvf-par-only-exact1 (cdr fs) (if ok (cons f acc) acc)))))
 
-;; Reuse a pre-optimized `lvsl` leaf from `kd-ctx` (splicing nested `lvsl` calls and capturing `hrel` `meta1` from
-;; cached `pre-l-fn`), else run H-opt + H2L + L-opt; returns `(list opt-fn ev meta1)`.
+;; Pre-collect cross-chunk `lv-avx2-sl`, looping `lv-avx2`, and `ptw-wrap` leaves for `>= 64`-fn `-O2` builds,
+;; short-circuiting immediately when zero candidates pass screening and filtering to called leaves on whole-module inputs.
+(def xa-lvf-par-precollect (hfs ptw-lfs dk kd-ctx on-p ns-src (allow-ptw-p bool))
+  (let* ((ch0 (xa-lvf-par-screen-hleaves hfs nil))
+         (pp (xa-lvf-par-part-ptw ptw-lfs nil nil nil))
+         (pwraps (nth 0 pp)) (pc0 (nth 1 pp)) (cl0 (nth 2 pp)))
+    (if (and (null ch0) (null pc0) (null cl0)) nil
+      (let* ((whole-p (and (pairp ns-src) (null (nth 2 ns-src))))
+             (scan-h (or (pairp ch0) (pairp cl0) (xa-lvf-par-any-exact1-p pc0)))
+             (cs (if whole-p (xa-lvf-par-called-sets hfs ptw-lfs ch0 cl0 pc0 scan-h) nil))
+             (lp-m (if (pairp cs) (car cs) nil))
+             (any-m (if (pairp cs) (cdr cs) nil))
+             (ch (if (null lp-m) ch0 (xa-lvf-par-filter-used ch0 lp-m any-m nil)))
+             (pc (if (null lp-m) pc0 (xa-lvf-par-filter-used pc0 lp-m any-m nil)))
+             (cl (if (null lp-m) cl0 (xa-lvf-par-filter-used cl0 lp-m any-m nil))))
+        (if (and (null ch) (null pc) (null cl)) nil
+          (let* ((ch-ex (if (or (not allow-ptw-p) (null ch)) nil (xa-lvf-par-only-exact1 ch nil)))
+                 (cl-ex (if (or (not allow-ptw-p) (null cl)) nil (xa-lvf-par-only-exact1 cl nil)))
+                 (raw-h (if (null ch-ex) nil (nth 2 (xa-air-pwf-ptw-scan-all ch-ex (map) (map) nil))))
+                 (raw-l (if (null cl-ex) nil (nth 2 (xa-air-pwf-ptw-scan-all cl-ex (map) (map) nil))))
+                 (nsp (if (and (null raw-h) (null raw-l)) nil (xa-lvf-par-ns-pair ns-src)))
+                 (seeds-h (if (null raw-h) nil (xa-lvf-par-drop-pwf-coll raw-h (car nsp) (cdr nsp) nil)))
+                 (pt-h (if (null seeds-h) (cons nil ch)
+                         (xa-air-pwf-ptw-part ch (xa-obj-x64-str-set seeds-h (map)) nil nil)))
+                 (mut-hptw (if (null (car pt-h)) nil (xa-lvf-par-prep-mut-h (car pt-h) dk nil)))
+                 (seeds-l (if (null raw-l) nil (xa-lvf-par-drop-pwf-coll raw-l (car nsp) (cdr nsp) nil)))
+                 (pt-l (if (null seeds-l) (cons nil cl)
+                         (xa-air-pwf-ptw-part cl (xa-obj-x64-str-set seeds-l (map)) nil nil)))
+                 (mut-lptw (if (null (car pt-l)) nil (xa-air-ptw-mod-pass-safe (car pt-l) nil)))
+                 (syn-ptw
+                   (cond
+                     ((null mut-hptw) mut-lptw)
+                     ((null mut-lptw) mut-hptw)
+                     (t (xa-append-fast mut-hptw mut-lptw))))
+                 (t0 (xa-lvf-par-gather-lleaves pc t (xa-lvf-par-gather-lleaves (cdr pt-l) t nil)))
+                 (pr (xa-lvf-par-gather-ptw syn-ptw nil nil nil t0 pwraps))
+                 (tasks (xa-lvf-par-gather-hleaves (cdr pt-h) (car pr))))
+            (if (null tasks) nil
+              (let* ((up (xa-lvf-par-run-tasks tasks dk kd-ctx on-p))
+                     (c0 (xa-lvf-inl-collect (car up) (map)))
+                     (c1 (cond
+                           ((fx= (map-len c0) 0) nil)
+                           ((null (cdr pr)) c0)
+                           (t (xa-lvf-inl-collect-ptw (cdr pr) c0)))))
+                (cons c1 (cdr up))))))))))
+
+;; Reuse a pre-optimized call-free `lvsl` leaf from `kd-ctx` (capturing `hrel` `meta1` from cached `pre-l-fn`),
+;; else run H-opt + H2L + L-opt; returns `(list opt-fn ev meta1)`.
 (def xa-lvf-par-reuse-or-opt-on (it ptw-p data-kinds kd-ctx meta on-p)
   (let* ((pre-m (if (pairp kd-ctx) (get (car kd-ctx) '__lvsl_preopt__) nil))
          (pre-hit (if (null pre-m) nil (get pre-m (xa-air-fn-name (if ptw-p (cdr it) it)))))
          (kd-real (if (and (pairp kd-ctx) (not (has (car kd-ctx) '__lvsl_only__))) kd-ctx nil)))
     (if (not (null pre-hit))
-      (let* ((cands (get (car kd-ctx) '__lvsl_cands__))
-             (f0 (nth 0 pre-hit)) (ev0 (nth 1 pre-hit)) (afn2 (nth 2 pre-hit))
-             (meta1 (if (null meta) nil (xa-air-m4b-hrel-meta-push afn2 kd-real meta)))
-             (rsl (if (null cands) (cons f0 nil) (xa-lvf-inl-caller-fn f0 cands)))
-             (ev1 (if (and on-p (pairp (cdr rsl)))
-                    (xa-on-emit-spliced-ks (xa-on-fn-names (cdr rsl) nil) (xa-air-fn-name f0) (map) 'lvsl ev0)
-                    ev0)))
-        (list (car rsl) ev1 meta1))
+      (let* ((f0 (nth 0 pre-hit)) (ev0 (nth 1 pre-hit)) (afn2 (nth 2 pre-hit))
+             (meta1 (if (null meta) nil (xa-air-m4b-hrel-meta-push afn2 kd-real meta))))
+        (list f0 ev0 meta1))
       (let* ((rh (if ptw-p (xa-on-ret nil nil on-p) (xa-air-opt-h-fn-dk-on it data-kinds on-p)))
              (afn2 (if ptw-p
                      (xa-air-opt-kd-apply-one (cdr it) kd-real)
@@ -482,7 +443,7 @@
              (rl (xa-air-m4b-opt-l-fn-fused-on ptw-p afn2 kd-ctx on-p)))
         (list (xa-on-v rl on-p) (if on-p (xa-on-cat (xa-on-e rh on-p) (xa-on-e rl on-p)) nil) meta1)))))
 
-;; Apply pre-collected cross-chunk `lv-avx2-sl` inlining to one worker function `afn3a`, returning `(xa-on-ret ...)`.
+;; Apply pre-collected cross-chunk `lv-avx2-sl` / looping `lv-avx2` inlining to one worker function `afn3a`, returning `(xa-on-ret ...)`.
 (def xa-lvf-par-apply-caller-on (afn3a kd-ctx loop-p on-p ev0)
   (let* ((cands (if (or (null kd-ctx) (not loop-p)) nil (get (car kd-ctx) '__lvsl_cands__)))
          (rsl (if (null cands) (cons afn3a nil) (xa-lvf-inl-caller-fn afn3a cands)))
@@ -493,51 +454,56 @@
          (out (if loop-p (xa-air-m4b-fused-r2-f64-fn afn3b nil) afn3b)))
     (xa-on-ret out ev1 on-p)))
 
-;; True iff AST list `x` is a binary integer comparison with a power-of-2 `exact1` constant bound in `{2, 4, 8}`.
-(def- xa-lvf-par-sexp-cmp2-p (h args) -> bool
-  (and (or (eq h 'fx<) (eq h 'fx<=) (eq h 'fx>) (eq h 'fx>=) (eq h 'fx=)
-           (eq h '<) (eq h '<=) (eq h '>) (eq h '>=) (eq h '=))
-       (pairp args) (pairp (cdr args))
-       (or (fx> (xa-lvf-par-bound-mask (car args) nil) 0) (fx> (xa-lvf-par-bound-mask (car (cdr args)) nil) 0))))
-
-;; Iterative 5-register AST worklist scan over `stk` (node budget `<= 1200`; `fl` bits: 1=fvec, 2=self, 4=pow2-cmp):
-;; skips the top core forms via O(1) `eq` before probing `fn-sigs` with zero-alloc `symbol-to-string`.
-(def- xa-lvf-par-sexp-leaf-p (stk (self-nm str) fn-sigs (fl i64) (nodes i64)) -> bool
+;; Iterative AST worklist scan (`<= 1200` nodes; `fl`: 1=f32v, 2=self, 4=div/sqrt, 8=mut, 16=f64v): in `par-fused-p`
+;; non-`exact1` leaves require read-only `f32-vec` (`fl & 15 == 3`, `<= 8` `f64`); `exact1` permits `f32`/`f64`/mut/div/`>8`.
+(def- xa-lvf-par-sexp-leaf-p (stk body0 ps (self-nm str) fn-sigs (hi-f64 bool) (fl i64) (nodes i64)) -> bool
   (cond
     ((fx> nodes 1200) nil)
-    ((null stk) (fx= fl 7))
+    ((null stk)
+     (and (not (fx= (fxand fl 2) 0)) (not (fx= (fxand fl 17) 0))
+          (or (and (not hi-f64) (fx= (fxand fl 13) 1))
+              (and (xa-lvf-par-sexp-seq-noself-p body0 self-nm)
+                   (xa-lvf-par-sexp-exit-exact1-ex (xa-air-l-last-car body0) ps self-nm 0)))))
     ((pairp (car stk))
      (let* ((x (car stk)) (h (car x)) (rem (cdr stk)))
        (cond
-         ((eq h 'quote) (xa-lvf-par-sexp-leaf-p rem self-nm fn-sigs fl (fx+ nodes 1)))
+         ((eq h 'quote) (xa-lvf-par-sexp-leaf-p rem body0 ps self-nm fn-sigs hi-f64 fl (fx+ nodes 1)))
          ((symbolp h)
           (cond
-            ((or (eq h 'let*) (eq h 'let) (eq h 'if) (eq h 'cond) (eq h 'car) (eq h 'cdr) (eq h 'cons)
+            ((or (eq h 'let*) (eq h 'let) (eq h 'if) (eq h 'cond) (eq h 'car) (eq h 'cdr)
                  (eq h 'null) (eq h 'eq) (eq h 'equal) (eq h 'fx+) (eq h 'fx-) (eq h 'vec-ref)
-                 (eq h 'get) (eq h 'put) (eq h 'has) (eq h 'list) (eq h 'not) (eq h 'and) (eq h 'or))
-             (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) self-nm fn-sigs fl (fx+ nodes 1)))
-            ((or (eq h 'f32-vec-ref) (eq h 'f64-vec-ref) (eq h 'f32-vec-set) (eq h 'f64-vec-set))
-             (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) self-nm fn-sigs (fxor fl 1) (fx+ nodes 1)))
-            ((and (fx= (fxand fl 4) 0) (xa-lvf-par-sexp-cmp2-p h (cdr x)))
-             (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) self-nm fn-sigs (fxor fl 4) (fx+ nodes 1)))
+                 (eq h 'get) (eq h 'has) (eq h 'not) (eq h 'and) (eq h 'or))
+             (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) body0 ps self-nm fn-sigs hi-f64 fl (fx+ nodes 1)))
+            ((or (eq h 'cons) (eq h 'list) (eq h 'put) (eq h 'vec) (eq h 'make-map)) nil)
+            ((or (eq h 'f64/) (eq h 'f64sqrt) (eq h '/))
+             (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) body0 ps self-nm fn-sigs hi-f64 (fxor fl 4) (fx+ nodes 1)))
+            ((eq h 'f32-vec-ref)
+             (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) body0 ps self-nm fn-sigs hi-f64 (fxor fl 1) (fx+ nodes 1)))
+            ((eq h 'f32-vec-set)
+             (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) body0 ps self-nm fn-sigs hi-f64 (fxor fl 9) (fx+ nodes 1)))
+            ((eq h 'f64-vec-ref)
+             (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) body0 ps self-nm fn-sigs hi-f64 (fxor fl 16) (fx+ nodes 1)))
+            ((eq h 'f64-vec-set)
+             (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) body0 ps self-nm fn-sigs hi-f64 (fxor fl 24) (fx+ nodes 1)))
             (t
              (let ((hs (symbol-to-string h)))
                (cond
                  ((equal hs self-nm)
-                  (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) self-nm fn-sigs (fxor fl 2) (fx+ nodes 1)))
+                  (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) body0 ps self-nm fn-sigs hi-f64 (fxor fl 2) (fx+ nodes 1)))
                  ((has fn-sigs hs) nil)
-                 (t (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) self-nm fn-sigs fl (fx+ nodes 1))))))))
+                 (t (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) body0 ps self-nm fn-sigs hi-f64 fl (fx+ nodes 1))))))))
          ((pairp h)
-          (xa-lvf-par-sexp-leaf-p (cons h (cons (cdr x) rem)) self-nm fn-sigs fl (fx+ nodes 1)))
-         (t (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) self-nm fn-sigs fl (fx+ nodes 1))))))
-    (t (xa-lvf-par-sexp-leaf-p (cdr stk) self-nm fn-sigs fl nodes))))
+          (xa-lvf-par-sexp-leaf-p (cons h (cons (cdr x) rem)) body0 ps self-nm fn-sigs hi-f64 fl (fx+ nodes 1)))
+         (t (xa-lvf-par-sexp-leaf-p (cons (cdr x) rem) body0 ps self-nm fn-sigs hi-f64 fl (fx+ nodes 1))))))
+    (t (xa-lvf-par-sexp-leaf-p (cdr stk) body0 ps self-nm fn-sigs hi-f64 fl nodes))))
 
-;; Zero-alloc O(P) parameter-type filter: true iff `gks` contains an untyped (`nil`), `"f32-vec"`, or `"f64-vec"` param.
-(def- xa-lvf-par-gks-ok-p (gks) -> bool
-  (cond
-    ((null gks) nil)
-    ((let ((g (car gks))) (or (null g) (equal g "f32-vec") (equal g "f64-vec"))) t)
-    (t (xa-lvf-par-gks-ok-p (cdr gks)))))
+;; Zero-alloc O(P) parameter scan: returns `"f64"` param count when `gks` has an untyped/`f32-vec`/`f64-vec` param, else `-1`.
+(def- xa-lvf-par-gks-f64 (gks (has-fv bool) (nf64 i64)) -> i64
+  (if (null gks) (if has-fv nf64 -1)
+    (let ((g (car gks)))
+      (xa-lvf-par-gks-f64 (cdr gks)
+        (or has-fv (null g) (equal g "f32-vec") (equal g "f64-vec"))
+        (if (equal g "f64") (fx+ nf64 1) nf64)))))
 
 ;; Zero-HAMT, near-zero-alloc prescan: true iff AST `cur` mentions `f32`/`f64` vec ref/set within 2400 pairs.
 (def- xa-lvf-par-has-fvec-sym-p (cur stk (nodes i64)) -> bool
@@ -555,14 +521,30 @@
     ((null stk) nil)
     (t (xa-lvf-par-has-fvec-sym-p (car stk) (cdr stk) nodes))))
 
-;; Filter scanned `defs` to small call-free self-recursive `exact1` `f32`/`f64` vec leaf defs for `par-fused-p`.
-(def- xa-lvf-par-pick-ldefs (defs fn-sigs acc)
+;; Source self-call name for def `nm` (unwraps `__air_lam_<base>_{_f64,_rmv,_rmv6,_cwv2}` when `fn-sigs[base]` redirects to `nm`).
+(def- xa-lvf-par-self-nm ((nm str) fn-sigs) -> str
+  (let* ((nl (len nm))
+         (sl (cond ((not (and (fx>= nl 15) (string-eq-at nm 0 "__air_lam_"))) 0)
+                   ((or (string-eq-at nm (fx- nl 4) "_f64") (string-eq-at nm (fx- nl 4) "_rmv")) 4)
+                   ((or (string-eq-at nm (fx- nl 5) "_rmv6") (string-eq-at nm (fx- nl 5) "_cwv2")) 5)
+                   (t 0)))
+         (base (if (fx> sl 0) (sub nm 10 (fx- nl sl)) ""))
+         (sig (if (fx> (len base) 0) (xa-sb-get-val base fn-sigs) nil)))
+    (if (and (pairp sig) (fx> (xa-list-len sig) 7) (eq (nth 6 sig) 'dual) (equal (nth 7 sig) nm)) base nm)))
+
+;; Filter scanned `defs` to small call-free self-recursive `f32`/`f64` vec leaf defs for `par-fused-p`
+;; (defers `fn-sigs` lookups until after cheap `gks` and `fvec-sym` pre-checks).
+(def xa-lvf-par-pick-ldefs (defs fn-sigs acc)
   (if (null defs) (reverse acc)
     (let* ((d (car defs)) (nm (nth 0 d)) (ps (nth 1 d)) (body (nth 4 d)) (gks (nth 6 d))
-           (ok (and (stringp nm) (pairp ps) (pairp (cdr ps)) (pairp body)
-                    (or (null gks) (xa-lvf-par-gks-ok-p gks))
+           (nf (if (null gks) 0 (xa-lvf-par-gks-f64 gks nil 0)))
+           (ok (and (stringp nm) (pairp ps) (pairp (cdr ps)) (pairp body) (fx>= nf 0)
                     (xa-lvf-par-has-fvec-sym-p body nil 0)
-                    (xa-lvf-par-sexp-leaf-p body nm fn-sigs 0 0))))
+                    (let* ((rcc (xa-air-l-rcc-of nm fn-sigs))
+                           (nfr (if (and (pairp rcc) (pairp (car rcc))) (xa-lvf-par-gks-f64 (car rcc) t 0) 0))
+                           (snm (xa-lvf-par-self-nm nm fn-sigs))
+                           (sp0 (xa-nth-safe 9 d)) (sps (if (pairp sp0) sp0 ps)))
+                      (xa-lvf-par-sexp-leaf-p body body sps snm fn-sigs (or (fx> nf 8) (fx> nfr 8)) 0 0)))))
       (xa-lvf-par-pick-ldefs (cdr defs) fn-sigs (if ok (cons d acc) acc)))))
 
 ;; Lower screened `ldefs` one def at a time with disjoint data IDs (`did < 999000`), rejecting any def that emits
@@ -578,8 +560,8 @@
                (dacc1 (if (null dt1) dacc (xa-append-fast dt1 dacc))))
           (xa-lvf-par-lower-nolam (cdr ldefs) fn-sigs pure-clo top-fn (fx+ did (fx+ nd 1)) (cons fn1 hacc) dacc1))))))
 
-;; Pre-collect `lv-avx2-sl` & `ptw-wrap` leaf candidates + verified-leaf-only `__lvsl_preopt__` map in parallel for
-;; `par-fused-p`, guarding synthetic PTW seeds against `all-m` `__pwf` collisions, `--profile`, and lifted lambdas.
+;; Pre-collect `lv-avx2-sl` / looping `lv-avx2` / `ptw-wrap` candidates + full `__lvsl_preopt__` reuse map in parallel
+;; for `par-fused-p`, guarding synthetic PTW seeds against `all-m` `__pwf` collisions, `--profile`, and lifted lambdas.
 (def xa-lvf-par-prep-defs (defs top-defs fn-sigs flm0 top-fn pure-clo on-p (allow-ptw-p bool))
   (let ((ldefs (xa-lvf-par-pick-ldefs defs fn-sigs nil)))
     (if (null ldefs) nil
@@ -588,10 +570,8 @@
         (if (null hfns) nil
           (let* ((dk (xa-air-h2l-build-data-kinds ldata (map)))
                  (pr (xa-lvf-par-precollect hfns nil dk nil on-p (list hfns nil defs top-defs flm0) allow-ptw-p)))
-            (if (or (null pr) (null (car pr))) nil
-              (let* ((cands (car pr))
-                     (pm (map-fold (lambda (acc k v) (if (has cands k) (put acc k v) acc)) (map) (cdr pr))))
-                (list 'lvsl cands ldata pm)))))))))
+            (if (or (null pr) (and (null (car pr)) (fx= (map-len (cdr pr)) 0))) nil
+              (list 'lvsl (car pr) ldata (cdr pr)))))))))
 
 ;; Zero-alloc prescan: true when `insts[i..n)` has an adjacent `(l.load|l.loadx, v.broadcast)` pair.
 (def xa-lvf-hs-has-pair-p ((insts vec) (i i64) (n i64) (prev-ld bool)) -> bool
@@ -673,7 +653,7 @@
     (list (list "abi" (list (list 'raw-f64-v2) (cons 'params (reverse (xa-air-int-param-types wps nil))) (cons 'rets (xa-air-fn-rets fn)))))
     nil))
 
-;; Pre-collect cross-chunk `lv-avx2-sl` candidates into `kd-ctx` for `xa-air-m4b-finish-hmod-par`, returning `(kd-ctx . cands)`.
+;; Pre-collect cross-chunk `lv-avx2-sl` & looping `lv-avx2` candidates into `kd-ctx` for `finish-hmod-par`, returning `(kd-ctx . cands)`.
 (def xa-lvf-par-attach-kd (kd-ctx ptw data-kinds cmod0 prof fn-lbl-map0 on-p)
   (let* ((lvsl-pr (if (and (xa-cmod-o2-p cmod0) (null (xa-air-m4b-no-inline-p cmod0 prof))
                            (not (xa-cmod-opt-size-p cmod0)) (null (xa-cmod-sandbox-p cmod0)) (pairp kd-ctx))
@@ -2968,3 +2948,53 @@
   (if (null rpo) acc
     (xa-air-r3mb-edge-budget (cdr rpo) preds-m
       (fx+ acc (fx+ 8 (fx* 8 (xa-list-len (get preds-m (car rpo)))))))))
+
+;; Build fresh dst descriptors & var operands `(cons dsts vars)` for a fast-path cold fallback call.
+(def- xa-lvf-fp-fresh-dsts (dsts (pfx str) (tag str) (idx i64) dacc vacc)
+  (if (null dsts) (cons (reverse dacc) (reverse vacc))
+    (let* ((d (car dsts)) (nm (cat pfx (cat tag (str idx)))))
+      (xa-lvf-fp-fresh-dsts (cdr dsts) pfx tag (fx+ idx 1) (cons (list nm (xa-air-v-param-type d)) dacc) (cons (xa-air-vop nm) vacc)))))
+
+;; Build re-box instructions (with proven `("fix")` facts) and `slot -> op` replacement map `rmap` for `b_cold_rem`.
+(def- xa-lvf-fp-rem-prep (pmap (pfx str) (idx i64) iacc rmap)
+  (if (null pmap) (cons (reverse iacc) rmap)
+    (let* ((e (car pmap)) (slot (nth 0 e)) (mode (nth 1 e)) (hnm (cat pfx (nth 2 e))))
+      (cond
+        ((eq mode 'direct) (xa-lvf-fp-rem-prep (cdr pmap) pfx (fx+ idx 1) iacc (put rmap slot (xa-air-vop hnm))))
+        ((eq mode 'box-val)
+         (let* ((vnm (cat pfx (cat "rb_" (str idx))))
+                (ins (xa-air-mk-inst (list (list vnm "val")) "l.fix.word" (list (xa-air-vop hnm)) (list "fix") nil nil)))
+           (xa-lvf-fp-rem-prep (cdr pmap) pfx (fx+ idx 1) (cons ins iacc) (put rmap slot (xa-air-vop vnm)))))
+        (t (let* ((snm (cat pfx (cat "rs_" (str idx)))) (vnm (cat pfx (cat "rv_" (str idx))))
+                  (i1 (xa-air-mk-inst (list (list snm "i64")) "l.shl" (list (xa-air-vop hnm) '(imm-i 3)) nil nil nil))
+                  (i2 (xa-air-mk-inst (list (list vnm "val")) "l.fix.word" (list (xa-air-vop snm)) (list "fix") nil nil)))
+             (xa-lvf-fp-rem-prep (cdr pmap) pfx (fx+ idx 1) (cons i2 (cons i1 iacc)) (put rmap slot (xa-air-vop vnm)))))))))
+
+;; Substitute mapped slots in `cargs` using `rmap`.
+(def- xa-lvf-fp-sub-cargs (cargs (idx i64) rmap acc)
+  (if (null cargs) (reverse acc)
+    (xa-lvf-fp-sub-cargs (cdr cargs) (fx+ idx 1) rmap (cons (if (has rmap idx) (get rmap idx) (car cargs)) acc))))
+
+;; Emit fast-path partial inline blocks from cached `plan` (`xa-lvf-fp-analyze`) when within `lp-room`.
+(def xa-lvf-fp-emit (plan callee orig-ins (pfx str) (cont-nm str) (next-id i64) (lp-room i64))
+  (if (or (not (vecp plan)) (fx> (vec-ref plan 7) lp-room)) nil
+    (let* ((cblks (xa-air-fn-blocks callee)) (cnb (vec-len cblks))
+           (cold-pre-nm (cat pfx "cold_pre")) (cold-rem-nm (cat pfx "cold_rem"))
+           (cl (xa-lvf-fp-clone-kept cblks 0 cnb pfx (xa-air-fn-params callee) cont-nm (vec-ref plan 3) (vec-ref plan 4)
+                 (vec-ref plan 0) (vec-ref plan 1) (vec-ref plan 5) (vec-ref plan 2) cold-pre-nm cold-rem-nm next-id nil))
+           (nid1 (cdr cl)) (op (xa-air-inst-op orig-ins)) (oargs (xa-air-inst-args orig-ins))
+           (dsts (xa-air-inst-dsts orig-ins)) (facts (xa-air-inst-facts orig-ins))
+           (src (xa-air-inst-src orig-ins)) (attrs (xa-air-inst-attrs orig-ins))
+           (cpd (xa-lvf-fp-fresh-dsts dsts pfx "cp_" 0 nil nil))
+           (b-cpre (xa-air-mk-blk nid1 cold-pre-nm nil (vec (xa-air-mk-inst (car cpd) op oargs facts src attrs))
+                     (xa-air-mk-term "jump" (list (xa-air-bref cont-nm (cdr cpd))) nil nil) (list "cold")))
+           (rp (xa-lvf-fp-rem-prep (vec-ref plan 6) pfx 0 nil (map)))
+           (crd (xa-lvf-fp-fresh-dsts dsts pfx "cr_" 0 nil nil))
+           (rem-call (xa-air-mk-inst (car crd) op (cons (car oargs) (xa-lvf-fp-sub-cargs (cdr oargs) 0 (cdr rp) nil)) facts src attrs))
+           (b-crem (xa-air-mk-blk (fx+ nid1 1) cold-rem-nm nil (xa-air-list-to-vec (xa-append-fast (car rp) (list rem-call)))
+                     (xa-air-mk-term "jump" (list (xa-air-bref cont-nm (cdr crd))) nil nil) (list "cold"))))
+      (list (cat pfx (cat "b_" (xa-air-blk-name (vec-ref cblks 0)))) (xa-append-fast (car cl) (list b-cpre b-crem)) (fx+ nid1 2) callee))))
+
+;; Fast-path partial inlining wrapper (analyzes & emits in one call for standalone callers / selftests).
+(def xa-lvf-inl-try-fast (callee gp-m orig-ins (pfx str) (cont-nm str) (next-id i64) (lp-room i64))
+  (xa-lvf-fp-emit (xa-lvf-fp-analyze callee gp-m) callee orig-ins pfx cont-nm next-id lp-room))

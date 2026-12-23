@@ -2829,25 +2829,24 @@
      (xa-air-ra-lx-conflicts (cdr occ) rs s (cons (car occ) acc)))
     (t (xa-air-ra-lx-conflicts (cdr occ) rs s acc))))
 
-;; Sums weight, hot active length from `s`, max span end, and `ptr`/safepoint-crossing flag across conflicts in `occ`.
-(def- xa-air-ra-evict-many-loop (occ rs (s i64) (hot-end i64) weight-m (wsum i64) (lsum i64) (mend i64) keep)
+;; Sums conflict weight (bailing early on `wsum + w >= lim` so `wsum < lim` never overflows), hot length, max end, and keep flag.
+(def- xa-air-ra-evict-many-loop (occ rs (s i64) (hot-end i64) (lim i64) weight-m (wsum i64) (lsum i64) (mend i64) keep)
   (cond
     ((null occ) (vec wsum lsum mend keep))
     ((and (fx>= (car (car occ)) s) (xa-air-ra-ranges-meet-p (car (cdr (car occ))) rs))
-     (let* ((ent (car occ)) (other (cdr (cdr ent)))
-            (w (xa-air-ra-iv-weight (vec-ref other 0) weight-m))
-            (rl (xa-air-ra-ranges-len-hot (car (cdr ent)) s hot-end))
-            (k1 (or keep (and (fx> (vec-len other) 4) (vec-ref other 4)) (equal (vec-ref other 1) "ptr") (not (eq (xa-air-ra-rep-kind (vec-ref other 1)) 'raw-int)))))
-       (xa-air-ra-evict-many-loop (cdr occ) rs s hot-end weight-m (fx+ wsum w) (fx+ lsum rl)
-         (xa-air-ra-max2 mend (car ent)) k1)))
-    (t (xa-air-ra-evict-many-loop (cdr occ) rs s hot-end weight-m wsum lsum mend keep))))
+     (let* ((ent (car occ)) (other (cdr (cdr ent))) (w0 (xa-air-ra-iv-weight (vec-ref other 0) weight-m)) (w (if (fx< w0 0) 0 w0)))
+       (if (fx>= w (fx- lim wsum)) nil
+         (let ((rl (xa-air-ra-ranges-len-hot (car (cdr ent)) s hot-end))
+               (k1 (or keep (and (fx> (vec-len other) 4) (vec-ref other 4)) (equal (vec-ref other 1) "ptr") (not (eq (xa-air-ra-rep-kind (vec-ref other 1)) 'raw-int)))))
+           (xa-air-ra-evict-many-loop (cdr occ) rs s hot-end lim weight-m (fx+ wsum w) (fx+ lsum rl) (xa-air-ra-max2 mend (car ent)) k1)))))
+    (t (xa-air-ra-evict-many-loop (cdr occ) rs s hot-end lim weight-m wsum lsum mend keep))))
 
 ;; Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
 (def xa-air-ra-evict-many (occ rs (s i64) (hot-end i64) (iv-d i64) (iv-w i64) weight-m)
-  (let* ((sm (xa-air-ra-evict-many-loop occ rs s hot-end weight-m 0 0 -1 nil))
-         (ws (vec-ref sm 0)) (ow (xa-air-ra-density-len ws (vec-ref sm 1))))
-    (if (or (and (fx< ws 100) (fx>= iv-w 100) (not (vec-ref sm 3))) (and (fx< ws iv-w) (fx< ow iv-d)))
-      (cons ow (vec-ref sm 2)) nil)))
+  (let ((sm (if (fx<= iv-w 0) nil (xa-air-ra-evict-many-loop occ rs s hot-end iv-w weight-m 0 0 -1 nil))))
+    (if (null sm) nil
+      (let* ((ws (vec-ref sm 0)) (ow (xa-air-ra-density-len ws (vec-ref sm 1))))
+        (if (or (and (fx< ws 100) (fx>= iv-w 100) (not (vec-ref sm 3))) (and (fx< ws iv-w) (fx< ow iv-d))) (cons ow (vec-ref sm 2)) nil)))))
 
 ;; Fallback step of `xa-air-ra-lx-find-evict` checking `'many` conflicts before advancing to `(cdr cands)`.
 (def xa-air-ra-lx-find-evict-rest (ent i cands active rs s cm hot-end iv-len iv-d iv-w weight-m best best-w best-end)
