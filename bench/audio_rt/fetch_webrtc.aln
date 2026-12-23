@@ -6,8 +6,8 @@
 ;;; Comparator sources are built locally for parity and benchmark runs and never committed.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib bench/audio_rt/fetch_webrtc.aln [--dest /tmp/adsp_webrtc]
+(import adsp_fetch :as fetch)
 (import sh :as sh)
-(import str :as s)
 
 ;; Pinned upstream release version.
 (def- WEBRTC-VER () -> str "1.3")
@@ -156,152 +156,25 @@
 (def- CLOSURE-SHA256 () -> (list (pair str str))
   (append (closure-part1) (closure-part2)))
 
-;; Parse `--dest <dir>` from argv, defaulting to `/tmp/adsp_webrtc`.
-(def- parse-dest ((args (list str)) (def-d str)) -> str
-  (cond
-    ((null args) def-d)
-    ((and (equal (car args) "--dest") (not (null (cdr args)))) (car (cdr args)))
-    (t (parse-dest (cdr args) def-d))))
-
-;; Parse `--verify-only <src-dir>` from argv, returning "" when omitted.
-(def- parse-verify-only ((args (list str))) -> str
-  (cond
-    ((null args) "")
-    ((and (equal (car args) "--verify-only") (not (null (cdr args)))) (car (cdr args)))
-    (t (parse-verify-only (cdr args)))))
-
-;; True when `dir` is owned by the current user and not group/world-writable (defends against shared `/tmp` tampering).
-(def- owner-safe-dir-p ((dir str)) -> bool (!fs-ro !exec)
-  (let* ((ru (sh/exec-cmd (list "id" "-u") ""))
-         (st (sh/exec-cmd (list "stat" "-c" "%u %a" dir) "")))
-    (if (or (not (fx= (at ru 0) 0)) (not (fx= (at st 0) 0)))
-      nil
-      (let* ((me (s/trim (at ru 1)))
-             (ws (s/split-ws (s/trim (at st 1)))))
-        (and (not (null ws)) (not (null (cdr ws)))
-             (equal (car ws) me)
-             (let* ((md (car (cdr ws))) (n (len md)))
-               (and (fx>= n 3)
-                    (let ((g (byte md (fx- n 2))) (o (byte md (fx- n 1))))
-                      ;; Octal digit must not have write bit (2, 3, 6, 7 -> ASCII 50, 51, 54, 55).
-                      (and (not (or (fx= g 50) (fx= g 51) (fx= g 54) (fx= g 55)))
-                           (not (or (fx= o 50) (fx= o 51) (fx= o 54) (fx= o 55))))))))))))
-
-;; Compute lowercase hex SHA-256 of local file `path` via `sha256sum` or `shasum -a 256`.
-(def- file-sha256 ((path str)) -> str (!fs-ro !exec)
-  (let* ((s1 (or (sh/which "sha256sum") ""))
-         (cmd (if (not (equal s1 "")) (list s1 path) (list "shasum" "-a" "256" path)))
-         (r (sh/exec-cmd cmd "")))
-    (if (not (fx= (at r 0) 0)) ""
-      (let ((ws (s/split-ws (s/trim (at r 1)))))
-        (if (null ws) "" (car ws))))))
-
-;; True when `path` is a symlink (`test -L`).
-(def- symlink-p ((path str)) -> bool (!fs-ro !exec)
-  (fx= (at (sh/exec-cmd (list "test" "-L" path) "") 0) 0))
-
-;; Reject any symlink anywhere inside directory `dir`.
-(def- has-symlinks-p ((dir str)) -> bool (!fs-ro !exec)
-  (let ((r (sh/exec-cmd (list "find" dir "-type" "l") "")))
-    (or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) "")))))
-
-;; Collect full paths for all files in `entries` under `root`, returning nil if any file is absent.
-(def- closure-paths ((root str) (entries (list (pair str str))) (acc (list str))) -> (? (list str)) !fs-ro
-  (if (null entries) (reverse acc)
-    (let ((p (sh/path-join root (car (car entries)))))
-      (if (sh/file-p p) (closure-paths root (cdr entries) (cons p acc)) nil))))
-
-;; Verify each output line from `sha256sum`/`shasum -a 256` matches the expected digest in `entries`.
-(def- check-digest-lines ((lines (list str)) (entries (list (pair str str)))) -> bool
-  (cond
-    ((and (null lines) (null entries)) t)
-    ((or (null lines) (null entries)) nil)
-    (t (let ((ws (s/split-ws (s/trim (car lines)))))
-         (and (not (null ws))
-              (equal (car ws) (cdr (car entries)))
-              (check-digest-lines (cdr lines) (cdr entries)))))))
-
-;; Verify SHA-256 digests across the full ported/comparator source closure in a single batch call.
-(def- verified-closure-p ((root str)) -> bool (!fs-ro !exec)
-  (let* ((entries (CLOSURE-SHA256))
-         (paths (closure-paths root entries nil)))
-    (if (null paths) nil
-      (let* ((s1 (or (sh/which "sha256sum") ""))
-             (cmd (if (not (equal s1 "")) (cons s1 paths) (cons "shasum" (cons "-a" (cons "256" paths)))))
-             (r (sh/exec-cmd cmd "")))
-        (and (fx= (at r 0) 0)
-             (check-digest-lines (s/split-lines (s/trim (at r 1))) entries))))))
-
-;; True when existing `final-dir` is a non-symlink verified tree matching pinned SHA-256 stamps and full closure.
-(def- verified-tree-p ((final-dir str)) -> bool (!fs-ro !exec)
-  (let ((stamp (sh/path-join final-dir ".adsp_verified.sha256")))
-    (and (not (symlink-p final-dir))
-         (owner-safe-dir-p final-dir)
-         (sh/file-p stamp)
-         (equal (s/trim (read-file stamp)) (WEBRTC-SHA256))
-         (verified-closure-p final-dir)
-         (not (has-symlinks-p final-dir)))))
-
-;; Fetch, SHA-256 verify inside a private same-FS staging directory, and atomically publish `webrtc-audio-processing` 1.3.
+;; Verify a local source closure or fetch it into the requested comparator cache.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
-         (vo (parse-verify-only args))
-         (dest (parse-dest args "/tmp/adsp_webrtc"))
-         (final-dir (sh/path-join dest (cat "webrtc-audio-processing-" (WEBRTC-VER)))))
+         (vo (fetch/arg-value args "--verify-only" ""))
+         (dest (fetch/arg-value args "--dest" "/tmp/adsp_webrtc"))
+         (src (cat "webrtc-audio-processing-" (WEBRTC-VER)))
+         (label (cat "webrtc-audio-processing " (WEBRTC-VER)))
+         (sha (WEBRTC-SHA256))
+         (entries (CLOSURE-SHA256))
+         (final-dir (sh/path-join dest src)))
     (cond
       ((not (equal vo ""))
-       (if (verified-tree-p vo)
-         (progn (print (cat "[OK] webrtc-audio-processing " (WEBRTC-VER) " 124-file closure verified at " vo)) 0)
+       (if (fetch/verified-tree-p vo sha entries nil)
+         (progn (print (cat "[OK] " label " 124-file closure verified at " vo)) 0)
          (progn (print-err (cat "[FAIL] unverified or tampered WebRTC tree at " vo)) 1)))
-      ((or (symlink-p dest) (symlink-p final-dir))
+      ((or (fetch/symlink-p dest) (fetch/symlink-p final-dir))
        (progn (print-err (cat "[FAIL] refusing symlink destination: " dest)) 1))
-      ((verified-tree-p final-dir)
-       (progn (print (cat "[OK] webrtc-audio-processing " (WEBRTC-VER) " verified at " final-dir)) 0))
       (t
-       (let* ((mk (sh/exec-cmd (list "mkdir" "-p" "-m" "0700" dest) ""))
-              (st-r (if (fx= (at mk 0) 0)
-                      (sh/exec-cmd (list "mktemp" "-d" (sh/path-join dest ".webrtc_stage.XXXXXX")) "")
-                      (list 1 "" "mkdir failed"))))
-         (if (not (fx= (at st-r 0) 0))
-           (progn (print-err (cat "[FAIL] create staging dir in " dest ": " (at st-r 2))) 1)
-           (let* ((stage (s/trim (at st-r 1)))
-                  (_ (sh/exec-cmd (list "chmod" "0700" stage) ""))
-                  (tgz (sh/path-join stage "archive.tar.gz"))
-                  (cached-tgz (sh/path-join dest (cat "webrtc-audio-processing-" (WEBRTC-VER) ".tar.gz")))
-                  ;; Reuse local tarball only via copy into private 0700 stage (never trusting shared path in place).
-                  (got-c (if (and (sh/file-p cached-tgz) (not (symlink-p cached-tgz)))
-                           (let ((cp (sh/exec-cmd (list "cp" "--" cached-tgz tgz) "")))
-                             (if (fx= (at cp 0) 0) (file-sha256 tgz) ""))
-                           ""))
-                  (dl-ok (if (equal got-c (WEBRTC-SHA256)) t
-                           (let* ((curl (or (sh/which "curl") ""))
-                                  (dl (if (equal curl "") (list 1 "" "curl not found")
-                                        (sh/exec-cmd (list curl "-fsSL" (WEBRTC-URL) "-o" tgz) ""))))
-                             (fx= (at dl 0) 0))))
-                  (got (if dl-ok (file-sha256 tgz) ""))
-                  (rc
-                    (cond
-                      ((not (equal got (WEBRTC-SHA256)))
-                       (progn (print-err (cat "[FAIL] SHA-256 mismatch: got '" got "' want '" (WEBRTC-SHA256) "'")) 1))
-                      (t
-                       (let* ((xr (sh/exec-cmd (list "tar" "-xzf" tgz "-C" stage) ""))
-                              (src-dir (sh/path-join stage (cat "webrtc-audio-processing-" (WEBRTC-VER)))))
-                         (cond
-                           ((not (fx= (at xr 0) 0))
-                            (progn (print-err (cat "[FAIL] tar extract: " (at xr 2))) 1))
-                           ((has-symlinks-p src-dir)
-                            (progn (print-err "[FAIL] symlink detected in archive") 1))
-                           ((not (verified-closure-p src-dir))
-                            (progn (print-err "[FAIL] source closure SHA-256 mismatch") 1))
-                           (t
-                            (let* ((_ (write-file (sh/path-join src-dir ".adsp_verified.sha256")
-                                                  (cat (WEBRTC-SHA256) "\n")))
-                                   ;; Same-filesystem atomic publish; if an unverified dir exists, move it aside first.
-                                   (bak (sh/path-join stage "old_unverified"))
-                                   (_ (if (sh/dir-p final-dir) (sh/exec-cmd (list "mv" "-T" final-dir bak) "") nil))
-                                   (mv (sh/exec-cmd (list "mv" "-T" src-dir final-dir) "")))
-                              (if (and (fx= (at mv 0) 0) (verified-tree-p final-dir))
-                                (progn (print (cat "[OK] fetched & verified webrtc-audio-processing " (WEBRTC-VER) " -> " final-dir)) 0)
-                                (progn (print-err (cat "[FAIL] atomic publish failed: " (at mv 2))) 1))))))))))
-             (sh/exec-cmd (list "rm" "-rf" stage) "")
-             rc)))))))
+       (if (fetch/verified-tree-p final-dir sha entries nil)
+         (progn (print (cat "[OK] " label " verified at " final-dir)) 0)
+         (fetch/fetch-tree dest final-dir src ".webrtc_stage.XXXXXX" "archive.tar.gz" (WEBRTC-URL) sha entries label
+                           "[FAIL] source closure SHA-256 mismatch" nil nil))))))

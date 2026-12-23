@@ -17,6 +17,7 @@
 (import bench_screens :as bs)
 (import bench_svg :as bv)
 (import result :as res)
+(import macros :as m)
 (import sh :as sh)
 (import str :as s)
 
@@ -100,7 +101,7 @@
       ((equal op "encode")
        (match (bj/jcs-encode (bj/obj-get spec "value"))
          ((res/Err e) (mk-res-obj nil "err" e))
-         ((res/Ok s) (bj/JObj (put (put (put (map) "ok" (bj/JBool t)) "encoded" (bj/JStr s))
+         ((res/Ok s) (bj/JObj (map "ok" (bj/JBool t) "encoded" (bj/JStr s)
                                    "sha256" (bj/JStr (bj/sha256-str s)))))))
       ((equal op "suffix")
        (match (bj/validate-suffix-ints (bj/obj-get spec "value"))
@@ -147,17 +148,14 @@
 
 ;; Convert a QualOutcome into a JSON object for fixture assertions.
 (def- qout-to-jval ((qo bq/QualOutcome)) -> bj/JVal
-  (bj/JObj (put (put (put (put (map)
-                               "ok" (bj/JBool t))
-                          "status" (bj/JStr (bq/qualoutcome-status qo)))
-                     "qualifier" (bj/JStr (bq/qualoutcome-qualifier qo)))
-                "reason" (bj/JStr (bq/qualoutcome-reason qo)))))
+  (bj/JObj (map "ok" (bj/JBool t) "status" (bj/JStr (bq/qualoutcome-status qo))
+                "qualifier" (bj/JStr (bq/qualoutcome-qualifier qo)) "reason" (bj/JStr (bq/qualoutcome-reason qo)))))
 
 ;; Lookup sanity_nll_cap from spec.models (or spec.sanity_nll_cap for unit tests, NEVER from quality row q!).
 (def- fx-sanity-cap ((spec bj/JObjMap) (ar bj/JObjMap)) -> (res/Option f64)
   (match (bj/obj-obj spec "models")
     ((res/Some mm)
-     (let* ((mdl (match (bj/obj-obj ar "model") ((res/Some m) m) ((res/None) (map))))
+     (let* ((mdl (res/option-unwrap-or (bj/obj-obj ar "model") (map)))
             (src (bj/obj-str mdl "source_sha256" "")))
        (match (bq/lookup-sanity-nll-cap mm src)
          ((res/Ok c) (res/Some c))
@@ -171,7 +169,7 @@
 ;; Evaluate one "quality" fixture (nll, qkey, expected_qkey, qpar, whisper_norm, decode/prefill/memory/whisper/vision/delegate).
 (def- eval-fx-quality ((spec bj/JObjMap) (files (map str str)) (def-corpus bj/JObjMap)) -> bj/JVal
   (let ((op (bj/obj-str spec "op" ""))
-        (corpus (match (bj/obj-obj spec "corpus") ((res/Some m) m) ((res/None) def-corpus))))
+        (corpus (res/option-unwrap-or (bj/obj-obj spec "corpus") def-corpus)))
     (cond
       ((equal op "nll")
        (match (bj/obj-f64-arr spec "logits")
@@ -189,8 +187,7 @@
        (match (bq/whisper-normalize (bj/obj-str spec "text" ""))
          ((res/Err e) (mk-res-obj nil "err" e))
          ((res/Ok toks)
-          (bj/JObj (put (put (map) "ok" (bj/JBool t))
-                        "tokens" (bj/JArr (strs-to-jarr toks 0 (vec-make (len toks) (bj/JNull)))))))))
+          (bj/JObj (map "ok" (bj/JBool t) "tokens" (bj/JArr (strs-to-jarr toks 0 (vec-make (len toks) (bj/JNull)))))))))
       ((equal op "qkey")
        (match (bj/obj-obj spec "qrow")
          ((res/None) (mk-res-obj nil "err" "missing qrow"))
@@ -227,10 +224,10 @@
 
 ;; Helper for decode_gate fixture.
 (def- eval-fx-q-decode ((spec bj/JObjMap) (files (map str str)) (corpus bj/JObjMap)) -> bj/JVal
-  (let* ((ar (match (bj/obj-obj spec "arow") ((res/Some m) m) ((res/None) (map))))
-         (qa (match (bj/obj-obj spec "qa") ((res/Some m) m) ((res/None) (map))))
-         (qc (match (bj/obj-obj spec "qc") ((res/Some m) m) ((res/None) (map))))
-         (fp (match (bj/obj-obj spec "fp_ref") ((res/Some m) m) ((res/None) (map))))
+  (let* ((ar (res/option-unwrap-or (bj/obj-obj spec "arow") (map)))
+         (qa (res/option-unwrap-or (bj/obj-obj spec "qa") (map)))
+         (qc (res/option-unwrap-or (bj/obj-obj spec "qc") (map)))
+         (fp (res/option-unwrap-or (bj/obj-obj spec "fp_ref") (map)))
          (cap (fx-sanity-cap spec ar))
          (me (to-i64 (bj/obj-int spec "m_exc" 4)))
          (pe (to-i64 (bj/obj-int spec "p_per_exc" 4)))
@@ -244,10 +241,10 @@
 
 ;; Helper for prefill_gate fixture.
 (def- eval-fx-q-prefill ((spec bj/JObjMap) (corpus bj/JObjMap)) -> bj/JVal
-  (let* ((ar (match (bj/obj-obj spec "arow") ((res/Some m) m) ((res/None) (map))))
-         (qa (match (bj/obj-obj spec "qa") ((res/Some m) m) ((res/None) (map))))
-         (qc (match (bj/obj-obj spec "qc") ((res/Some m) m) ((res/None) (map))))
-         (fp (match (bj/obj-obj spec "fp_ref") ((res/Some m) m) ((res/None) (map))))
+  (let* ((ar (res/option-unwrap-or (bj/obj-obj spec "arow") (map)))
+         (qa (res/option-unwrap-or (bj/obj-obj spec "qa") (map)))
+         (qc (res/option-unwrap-or (bj/obj-obj spec "qc") (map)))
+         (fp (res/option-unwrap-or (bj/obj-obj spec "fp_ref") (map)))
          (cap (fx-sanity-cap spec ar))
          (mp (to-i64 (bj/obj-int spec "m_pre" 4)))
          (pa (bq/replay-prefill-quality qa fp cap mp))
@@ -260,13 +257,13 @@
 
 ;; Helper for memory_gate fixture (combining decode + prefill gates).
 (def- eval-fx-q-memory ((spec bj/JObjMap) (files (map str str)) (corpus bj/JObjMap)) -> bj/JVal
-  (let* ((ar (match (bj/obj-obj spec "arow") ((res/Some m) m) ((res/None) (map))))
-         (da-m (match (bj/obj-obj spec "qa_dec") ((res/Some m) m) ((res/None) (map))))
-         (dc-m (match (bj/obj-obj spec "qc_dec") ((res/Some m) m) ((res/None) (map))))
-         (pa-m (match (bj/obj-obj spec "qa_pre") ((res/Some m) m) ((res/None) (map))))
-         (pc-m (match (bj/obj-obj spec "qc_pre") ((res/Some m) m) ((res/None) (map))))
-         (fpd (match (bj/obj-obj spec "fp_ref_dec") ((res/Some m) m) ((res/None) (map))))
-         (fpp (match (bj/obj-obj spec "fp_ref_pre") ((res/Some m) m) ((res/None) (map))))
+  (let* ((ar (res/option-unwrap-or (bj/obj-obj spec "arow") (map)))
+         (da-m (res/option-unwrap-or (bj/obj-obj spec "qa_dec") (map)))
+         (dc-m (res/option-unwrap-or (bj/obj-obj spec "qc_dec") (map)))
+         (pa-m (res/option-unwrap-or (bj/obj-obj spec "qa_pre") (map)))
+         (pc-m (res/option-unwrap-or (bj/obj-obj spec "qc_pre") (map)))
+         (fpd (res/option-unwrap-or (bj/obj-obj spec "fp_ref_dec") (map)))
+         (fpp (res/option-unwrap-or (bj/obj-obj spec "fp_ref_pre") (map)))
          (cap (fx-sanity-cap spec ar))
          (me (to-i64 (bj/obj-int spec "m_exc" 4)))
          (pe (to-i64 (bj/obj-int spec "p_per_exc" 4)))
@@ -287,9 +284,9 @@
 
 ;; Helper for whisper_gate fixture.
 (def- eval-fx-q-whisper ((spec bj/JObjMap) (files (map str str)) (corpus bj/JObjMap)) -> bj/JVal
-  (let* ((ar (match (bj/obj-obj spec "arow") ((res/Some m) m) ((res/None) (map))))
-         (cr (match (bj/obj-obj spec "crow") ((res/Some m) m) ((res/None) (map))))
-         (rr (match (bj/obj-obj spec "refrow") ((res/Some m) m) ((res/None) (map))))
+  (let* ((ar (res/option-unwrap-or (bj/obj-obj spec "arow") (map)))
+         (cr (res/option-unwrap-or (bj/obj-obj spec "crow") (map)))
+         (rr (res/option-unwrap-or (bj/obj-obj spec "refrow") (map)))
          (wa (bq/replay-whisper-quality ar files corpus))
          (wc (bq/replay-whisper-quality cr files corpus))
          (wr (bq/replay-whisper-quality rr files corpus))
@@ -301,22 +298,22 @@
 
 ;; Helper for vision_gate fixture.
 (def- eval-fx-q-vision ((spec bj/JObjMap) (corpus bj/JObjMap)) -> bj/JVal
-  (let* ((ar (match (bj/obj-obj spec "arow") ((res/Some m) m) ((res/None) (map))))
-         (cr (match (bj/obj-obj spec "crow") ((res/Some m) m) ((res/None) (map))))
-         (models (match (bj/obj-obj spec "models") ((res/Some m) m) ((res/None) (map))))
+  (let* ((ar (res/option-unwrap-or (bj/obj-obj spec "arow") (map)))
+         (cr (res/option-unwrap-or (bj/obj-obj spec "crow") (map)))
+         (models (res/option-unwrap-or (bj/obj-obj spec "models") (map)))
          (va (bq/replay-vision-quality ar corpus))
          (vc (bq/replay-vision-quality cr corpus)))
     (qout-to-jval (bq/eval-vision-gate ar va vc corpus models))))
 
 ;; Helper for delegate_probe fixture.
 (def- eval-fx-delegate ((spec bj/JObjMap) (files (map str str)) (corpus bj/JObjMap)) -> bj/JVal
-  (let* ((pr (match (bj/obj-obj spec "probe") ((res/Some m) m) ((res/None) (map))))
-         (dd (match (bj/obj-obj spec "del_dec") ((res/Some m) m) ((res/None) (map))))
-         (dp (match (bj/obj-obj spec "del_pre") ((res/Some m) m) ((res/None) (map))))
-         (xd (match (bj/obj-obj spec "xnn_dec") ((res/Some m) m) ((res/None) (map))))
-         (xp (match (bj/obj-obj spec "xnn_pre") ((res/Some m) m) ((res/None) (map))))
-         (fpd (match (bj/obj-obj spec "fp_ref_dec") ((res/Some m) m) ((res/None) (map))))
-         (fpp (match (bj/obj-obj spec "fp_ref_pre") ((res/Some m) m) ((res/None) (map))))
+  (let* ((pr (res/option-unwrap-or (bj/obj-obj spec "probe") (map)))
+         (dd (res/option-unwrap-or (bj/obj-obj spec "del_dec") (map)))
+         (dp (res/option-unwrap-or (bj/obj-obj spec "del_pre") (map)))
+         (xd (res/option-unwrap-or (bj/obj-obj spec "xnn_dec") (map)))
+         (xp (res/option-unwrap-or (bj/obj-obj spec "xnn_pre") (map)))
+         (fpd (res/option-unwrap-or (bj/obj-obj spec "fp_ref_dec") (map)))
+         (fpp (res/option-unwrap-or (bj/obj-obj spec "fp_ref_pre") (map)))
          (cap (fx-sanity-cap spec dd))
          (me (to-i64 (bj/obj-int spec "m_exc" 4)))
          (pe (to-i64 (bj/obj-int spec "p_per_exc" 4)))
@@ -330,24 +327,24 @@
 ;; Evaluate one "screens" fixture (verdict, shader, r1, order_stat).
 (def- eval-fx-screens ((spec bj/JObjMap) (files (map str str)) (def-corpus bj/JObjMap)) -> bj/JVal
   (let ((op (bj/obj-str spec "op" "verdict"))
-        (corpus (match (bj/obj-obj spec "corpus") ((res/Some m) m) ((res/None) def-corpus)))
-        (models (match (bj/obj-obj spec "models") ((res/Some m) m) ((res/None) (map)))))
+        (corpus (res/option-unwrap-or (bj/obj-obj spec "corpus") def-corpus))
+        (models (res/option-unwrap-or (bj/obj-obj spec "models") (map))))
     (cond
       ((equal op "order_stat")
        (bj/JObj (put (put (map) "ok" (bj/JBool t)) "k" (bj/JInt (bs/order-stat-k (to-i64 (bj/obj-int spec "r" 10)))))))
       ((equal op "shader")
-       (let ((row (match (bj/obj-obj spec "row") ((res/Some m) m) ((res/None) (map)))))
+       (let ((row (res/option-unwrap-or (bj/obj-obj spec "row") (map))))
          (match (bs/verify-shader-cache row (bj/obj-str spec "want" "empty-verified") (to-i64 (bj/obj-int spec "r" 10)))
            ((res/Err e) (mk-res-obj nil "err" e))
            ((res/Ok st) (mk-res-obj t st "")))))
       ((equal op "r1")
-       (let ((row (match (bj/obj-obj spec "row") ((res/Some m) m) ((res/None) (map)))))
+       (let ((row (res/option-unwrap-or (bj/obj-obj spec "row") (map))))
          (match (bs/verify-r1-calibration row (bj/obj-str spec "which" "empty"))
            ((res/Err e) (mk-res-obj nil "err" e))
            ((res/Ok med) (bj/JObj (put (put (map) "ok" (bj/JBool t)) "median" (bj/JStr (str med))))))))
       ((equal op "verdict")
-       (let* ((ar (match (bj/obj-obj spec "arow") ((res/Some m) m) ((res/None) (map))))
-              (cr (match (bj/obj-obj spec "crow") ((res/Some m) m) ((res/None) (map))))
+       (let* ((ar (res/option-unwrap-or (bj/obj-obj spec "arow") (map)))
+              (cr (res/option-unwrap-or (bj/obj-obj spec "crow") (map)))
               (met (bj/obj-str spec "metric" "decode"))
               (dq (bj/obj-bool spec "del_qualified" t))
               (qst (bj/obj-str spec "qual_status" "pass"))
@@ -355,14 +352,11 @@
               (req-elf (bj/obj-bool spec "require_elf" nil))
               (qo (bq/make-qualoutcome qst qq "" (res/None) (res/None) (res/None) (res/None) (res/None)))
               (vr (bs/eval-verdict-steps ar cr met corpus models dq qo files req-elf))
-              (m0 (put (put (put (put (put (put (put (map)
-                    "ok" (bj/JBool t))
-                    "verdict" (bj/JStr (bs/verdictresult-verdict vr)))
-                    "qualifier" (bj/JStr (bs/verdictresult-qualifier vr)))
-                    "reason" (bj/JStr (bs/verdictresult-reason vr)))
-                    "ci_k" (bj/JInt (bs/verdictresult-ci-k vr)))
-                    "paging_measured" (bj/JBool (bs/verdictresult-paging-measured vr)))
-                    "placement_mismatched" (bj/JBool (bs/verdictresult-placement-mismatched vr))))
+              (m0 (map "ok" (bj/JBool t) "verdict" (bj/JStr (bs/verdictresult-verdict vr))
+                       "qualifier" (bj/JStr (bs/verdictresult-qualifier vr))
+                       "reason" (bj/JStr (bs/verdictresult-reason vr)) "ci_k" (bj/JInt (bs/verdictresult-ci-k vr))
+                       "paging_measured" (bj/JBool (bs/verdictresult-paging-measured vr))
+                       "placement_mismatched" (bj/JBool (bs/verdictresult-placement-mismatched vr))))
               (m1 (match (bs/verdictresult-paging-arm vr)
                     ((res/Some pa) (put m0 "paging_triggered_arm" (bj/JStr pa)))
                     ((res/None) (put m0 "paging_triggered_arm" (bj/JNull)))))
@@ -391,18 +385,18 @@
 ;; Evaluate one "cohorts" fixture (full Domain 1 + Domain 2 replay or governing quality lookup).
 (def- eval-fx-cohorts ((spec bj/JObjMap) (files (map str str)) (def-corpus bj/JObjMap)) -> bj/JVal
   (let ((op (bj/obj-str spec "op" "replay"))
-        (cdoc (match (bj/obj-obj spec "cohorts") ((res/Some m) m) ((res/None) (map))))
-        (rdoc (match (bj/obj-obj spec "results") ((res/Some m) m) ((res/None) (map))))
-        (corpus (match (bj/obj-obj spec "corpus") ((res/Some m) m) ((res/None) def-corpus)))
-        (models (match (bj/obj-obj spec "models") ((res/Some m) m) ((res/None) (map)))))
+        (cdoc (res/option-unwrap-or (bj/obj-obj spec "cohorts") (map)))
+        (rdoc (res/option-unwrap-or (bj/obj-obj spec "results") (map)))
+        (corpus (res/option-unwrap-or (bj/obj-obj spec "corpus") def-corpus))
+        (models (res/option-unwrap-or (bj/obj-obj spec "models") (map))))
     (cond
       ((equal op "gov_quality")
        (match (bc/lookup-governing-quality cdoc (bj/obj-str spec "qkey_hash" "") (to-i64 (bj/obj-int spec "max_idx" 999999)))
          ((res/Err e) (mk-res-obj nil "err" e))
          ((res/Ok qrid) (mk-res-obj t qrid ""))))
       ((equal op "pins_digest")
-       (let* ((ra (match (bj/obj-obj spec "ra") ((res/Some m) m) ((res/None) (map))))
-              (rc (match (bj/obj-obj spec "rc") ((res/Some m) m) ((res/None) (map))))
+       (let* ((ra (res/option-unwrap-or (bj/obj-obj spec "ra") (map)))
+              (rc (res/option-unwrap-or (bj/obj-obj spec "rc") (map)))
               (sha (bp/claim-scoped-pins-sha-from corpus models ra rc (bj/obj-str spec "metric" "decode"))))
          (mk-res-obj t sha "")))
       ((equal op "stale_pass_excluded")
@@ -413,18 +407,14 @@
          (bj/JObj (put (map) "excluded" (bj/JBool ex)))))
       (t (let* ((ro (bc/replay-cohorts-and-results cdoc rdoc files corpus models (bj/obj-bool spec "fresh_repair_check" nil)))
                 (cs-map (cohorts-summary-jobj (bc/replayout-cohorts ro) (bc/replayout-cohort-order ro) (map))))
-           (bj/JObj (put (put (put (put (put (put (put (map)
-                          "d1_ok" (bj/JBool (bc/replayout-d1-ok ro)))
-                          "d1_err" (bj/JStr (bc/replayout-d1-err ro)))
-                          "d2_ok" (bj/JBool (bc/replayout-d2-ok ro)))
-                          "d2_err" (bj/JStr (bc/replayout-d2-err ro)))
-                          "head_sha" (bj/JStr (bc/replayout-head-sha ro)))
-                          "void_total" (bj/JInt (bc/replayout-void-total ro)))
-                          "cohorts" (bj/JObj cs-map))))))))
+           (bj/JObj (map "d1_ok" (bj/JBool (bc/replayout-d1-ok ro)) "d1_err" (bj/JStr (bc/replayout-d1-err ro))
+                         "d2_ok" (bj/JBool (bc/replayout-d2-ok ro)) "d2_err" (bj/JStr (bc/replayout-d2-err ro))
+                         "head_sha" (bj/JStr (bc/replayout-head-sha ro))
+                         "void_total" (bj/JInt (bc/replayout-void-total ro)) "cohorts" (bj/JObj cs-map))))))))
 
 ;; Evaluate one "svg" fixture (render Light/Dark card and run pure per-role iPhone-13 SVG validator).
 (def- eval-fx-svg ((spec bj/JObjMap)) -> bj/JVal
-  (let* ((rdoc (match (bj/obj-obj spec "results") ((res/Some m) m) ((res/None) (map))))
+  (let* ((rdoc (res/option-unwrap-or (bj/obj-obj spec "results") (map)))
          (dark (bj/obj-bool spec "dark" nil))
          (svg (match (bj/obj-str-opt spec "raw_svg")
                 ((res/Some s) s)
@@ -514,15 +504,11 @@
 
 ;; Parse events[] array from a cohorts JSON text.
 (def- parse-events-arr ((txt str)) -> (res/Result bj/JArrVec str)
-  (match (bj/parse-jval txt)
-    ((res/Err e) (res/Err e))
-    ((res/Ok v)
-     (match (bj/jobj-val v)
-       ((res/None) (res/Err "cohorts log must be JSON object"))
-       ((res/Some m)
-        (match (bj/obj-arr m "events")
-          ((res/None) (res/Err "cohorts log missing events array"))
-          ((res/Some evs) (res/Ok evs))))))))
+  (m/let-result (res/Ok res/Err)
+    ((v (bj/parse-jval txt))
+     (m (res/option-to-result (bj/jobj-val v) "cohorts log must be JSON object"))
+     (evs (res/option-to-result (bj/obj-arr m "events") "cohorts log missing events array")))
+    (res/Ok evs)))
 
 ;; Verify events array `cur` strictly appends to `base` (indices 0..n-1 byte-identical under RFC 8785 JCS).
 (def- check-prefix-jcs ((base bj/JArrVec) (cur bj/JArrVec) (i i64) (n i64)) -> (res/Result bool str)
@@ -680,7 +666,7 @@
                                         (match (bj/obj-obj bm "corpus")
                                           ((res/None) nil)
                                           ((res/Some bc)
-                                           (and (match (bq/validate-corpus bc) ((res/Ok _) t) ((res/Err _) nil))
+                                           (and (res/ok-p (bq/validate-corpus bc))
                                                 (equal (bj/obj-str bc "status" "") "verified")
                                                 (bj/jcs-equal? (bj/JObj bc) cv)))))))))
                             (m-ok (match m-opt
@@ -733,14 +719,11 @@
              ((res/Ok _)
               (if (null new-reps)
                 (verify-commit-logs root parent commit (cdr logs) signers-txt tmp-dir base-reps ver-reps)
-                (match (verify-commit-signed-with-text root commit signers-txt tmp-dir)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok _)
-                   (match (verify-fresh-repairs-at-commit root commit nevs old-n (len nevs) base-reps)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok _)
-                      (verify-commit-logs root parent commit (cdr logs) signers-txt tmp-dir base-reps
-                                          (put-all-str new-reps ver-reps)))))))))))))))
+                (m/let-result (res/Ok res/Err)
+                  ((_ (verify-commit-signed-with-text root commit signers-txt tmp-dir))
+                   (_ (verify-fresh-repairs-at-commit root commit nevs old-n (len nevs) base-reps)))
+                  (verify-commit-logs root parent commit (cdr logs) signers-txt tmp-dir base-reps
+                    (put-all-str new-reps ver-reps))))))))))))
 
 ;; Pinned SHA-256 trust anchor of the committed .github/ALLOWED_SIGNERS file (BP-31).
 ;; Bootstrap protocol: initial state has zero keys; adding the first real maintainer key requires updating BOTH
@@ -760,7 +743,7 @@
   -> (res/Result str str) (!fs !fs-ro !exec)
   (if (not (str-member? ".github/ALLOWED_SIGNERS" changed))
     (res/Ok cur-signers)
-    (let ((new-sig (match (git-show-opt root c ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) "")))
+    (let ((new-sig (res/option-unwrap-or (git-show-opt root c ".github/ALLOWED_SIGNERS") ""))
           (cur-has-keys (has-real-signer-line? (split-lines cur-signers))))
       (cond
         ((equal new-sig cur-signers) (res/Ok cur-signers))
@@ -792,20 +775,17 @@
                          (read-parent-tree
                           (if (equal parent (git-empty-tree))
                             ""
-                            (match (git-show-opt root parent ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) ""))))
+                            (res/option-unwrap-or (git-show-opt root parent ".github/ALLOWED_SIGNERS") "")))
                          (t base-sig)))
            (dr (sh/exec-cmd (list "git" "-C" root "diff" "--no-renames" "--name-only" parent c) ""))
            (changed (split-lines (at dr 1)))
            (logs (filter-cohort-paths changed nil)))
       ;; Audit .github/ALLOWED_SIGNERS change BEFORE trusting any new key, and verify logs against pre-commit parent-sig!
-      (match (audit-signers-change root c changed parent-sig anchor-sha tmp-dir)
-        ((res/Err e) (res/Err e))
-        ((res/Ok next-signers)
-         (match (verify-commit-logs root parent c logs parent-sig tmp-dir base-reps ver-reps)
-           ((res/Err e) (res/Err e))
-           ((res/Ok ver2)
-            (verify-commits-loop root (cdr commits) base-sig (put sig-map c next-signers)
-                                 anchor-sha read-parent-tree tmp-dir base-reps ver2))))))))
+      (m/let-result (res/Ok res/Err)
+        ((next-signers (audit-signers-change root c changed parent-sig anchor-sha tmp-dir))
+         (ver2 (verify-commit-logs root parent c logs parent-sig tmp-dir base-reps ver-reps)))
+        (verify-commits-loop root (cdr commits) base-sig (put sig-map c next-signers)
+          anchor-sha read-parent-tree tmp-dir base-reps ver2)))))
 
 ;; Belt-and-suspenders BP-24 check: every integrity_repair in HEAD not in base-ref MUST be in verified-repairs!
 (def- check-all-head-repairs-verified ((ks (list str)) (ver-reps (map str bool))) -> (res/Result bool str)
@@ -833,19 +813,17 @@
          (all-logs (uniq-strs (filter-cohort-paths (append (split-lines (at lb 1)) (split-lines (at lh 1))) nil) nil))
          (base-sig (if (equal base-ref (git-empty-tree))
                      ""
-                     (match (git-show-opt root base-ref ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) ""))))
+                     (res/option-unwrap-or (git-show-opt root base-ref ".github/ALLOWED_SIGNERS") "")))
          (base-reps (if (equal base-ref (git-empty-tree))
                       (map)
                       (collect-ref-repairs root base-ref all-logs (map))))
          (head-reps (collect-ref-repairs root "HEAD" all-logs (map)))
          (new-head-reps (filter-missing-keys (map-keys head-reps) base-reps nil))
          (tmp-dir (sh/mktemp-dir "mlm-signers"))
-         (res (match (verify-base-to-head-logs root base-ref all-logs)
-                ((res/Err e) (res/Err e))
-                ((res/Ok _)
-                 (match (verify-commits-loop root commits base-sig (map) anchor-sha read-parent-tree tmp-dir base-reps (map))
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok ver-reps) (check-all-head-repairs-verified new-head-reps ver-reps)))))))
+         (res (m/let-result (res/Ok res/Err)
+                ((_ (verify-base-to-head-logs root base-ref all-logs))
+                 (ver-reps (verify-commits-loop root commits base-sig (map) anchor-sha read-parent-tree tmp-dir base-reps (map))))
+                (check-all-head-repairs-verified new-head-reps ver-reps))))
     (sh/exec-cmd (list "rm" "-rf" tmp-dir) "")
     (match res
       ((res/Err e) (print-err (cat "[FAIL] git-history: " e)) 1)
@@ -872,7 +850,7 @@
 ;; Reject uncommitted worktree tampering or deletion of .github/ALLOWED_SIGNERS outside HEAD (or anchor only when HEAD has 0 keys, BP-31/BP-35).
 (def- check-worktree-signers ((root str) (anchor-sha str)) -> (res/Result bool str) (!fs-ro !exec)
   (let* ((sp (sh/path-join root ".github/ALLOWED_SIGNERS"))
-         (hd (match (git-show-opt root "HEAD" ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) "")))
+         (hd (res/option-unwrap-or (git-show-opt root "HEAD" ".github/ALLOWED_SIGNERS") ""))
          (hd-has-keys (has-real-signer-line? (split-lines hd))))
     (if (not (sh/file-p sp))
       (if hd-has-keys
@@ -981,7 +959,7 @@
           (match (bj/validate-suffix-ints (bj/JObj rdoc))
             ((res/Err e) (print-err (cat "[DOMAIN1] " rpath ": " e)) 1)
             ((res/Ok _)
-             (let ((rows (match (bj/obj-arr rdoc "rows") ((res/Some a) a) ((res/None) (vec)))))
+             (let ((rows (res/option-unwrap-or (bj/obj-arr rdoc "rows") (vec))))
                (match (bs/check-row-ids-unique rows)
                  ((res/Err e) (print-err (cat "[DOMAIN1] " rpath ": " e)) 1)
                  ((res/Ok _)
