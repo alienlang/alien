@@ -1,0 +1,242 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/cpu/m14_r62_wpack_release_test.aln -- BugSwarm R62 regression: CPU_WPACK weight-pack registry
+;;; entries must die with their in-process session (ext/ml/rt_gemm.h, ext/ml/alien_ml_rt_lib.c).
+;;;
+;;; Run from the repo root:
+;;;   build/alien-run --lib-dir lib tests/ml/cpu/m14_r62_wpack_release_test.aln
+;;;
+;;; The registry is a process-wide table of at most 8192 entries, and rt_wpack_register only retires entries
+;;; of the registering session. Before the fix neither session teardown (rt_cleanup_all) nor a fork child's
+;;; abandoned runtime released theirs, so in-process session churn at fresh RtState addresses filled the
+;;; table (session 82 of 90 sessions x 100 packs) and every later CPU_WPACK failed with "ERR_OOM ... weight
+;;; pack registry is full", and a fork child inherited the parent's live entries for good. The test logic
+;;; lives in Pure-Alien tests/ml/ffi/m14_r62_wpack_release_cabi_test.aln linked against a minimal compiled-in
+;;; runtime shim, built with the host C compiler and, when a sanitizer-capable compiler is found, again
+;;; under ASan+UBSan.
+;;; Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang and gcc are probed).
+;;; Missing tools print "[SKIP] <check>: <tool> not found" and are listed in the summary, and a case the
+;;; harness skips (CPU_WPACK f32 needs an AVX-512F build and CPU) is reported as [SKIP], never as [PASS].
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+
+;; Reports the failing invariant and aborts the run.
+(def- check ((label str) (condition bool)) -> bool
+  (if condition t (error (cat "m14_r62_wpack_release_test: " label))))
+
+;; Collects the non-empty compiler paths among xs.
+(def- present ((xs (list (? str))) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (stringp (car xs)) (fx> (len (car xs)) 0)) (present (cdr xs) (cons (str (car xs)) acc)))
+    (t (present (cdr xs) acc))))
+
+;; Prints each line of lines with the prefix.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Returns t when cc links and runs a trivial program with -fsanitize=address,undefined.
+(def- san-works-p ((cc str) (tmp str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmp "san_probe.c"))
+         (out (sh/path-join tmp "san_probe"))
+         (_w (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (list cc "-fsanitize=address,undefined" src "-o" out) "")))
+    (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list out) "") 0) 0))))
+
+;; Returns the first candidate compiler whose ASan+UBSan runtime links and runs, or "".
+(def- first-san-cc ((cands (list str)) (tmp str)) -> str (!fs !fs-ro !exec !try)
+  (cond
+    ((null cands) "")
+    ((san-works-p (car cands) tmp) (car cands))
+    (t (first-san-cc (cdr cands) tmp))))
+
+;; Minimal C shim exposing compiled-in registry/RtState inspection, MAP_FIXED_NOREPLACE pinning, and fork().
+(def- r62-shim-src () -> str
+  (string-join
+    (list
+      "#include \"alien_ml_rt_lib.c\""
+      "#include <sys/mman.h>"
+      "#include <sys/wait.h>"
+      "#include <unistd.h>"
+      "static void *volatile g_r62_hold_sink;"
+      "int32_t r62_live_entries(void) { return atomic_load_explicit(&rt_wpack_live, memory_order_relaxed); }"
+      "uint64_t r62_live_addr(void) { return (uint64_t)(uintptr_t)g_ffi_live; }"
+      "uint64_t r62_rtstate_size(void) { return (uint64_t)sizeof(RtState); }"
+      "int64_t r62_pagesize(void) { long pg = sysconf(_SC_PAGESIZE); return pg > 0 ? (int64_t)pg : 4096; }"
+      "void *r62_alloc_hold(void) { void *m = malloc(sizeof(RtState)); g_r62_hold_sink = m; return m; }"
+      "void *r62_mmap_pin(uint64_t addr, uint64_t pgsz, uint64_t mmlen) {"
+      "#ifdef MAP_FIXED_NOREPLACE"
+      "  void *pg = (void *)(uintptr_t)(addr & ~(pgsz - 1u));"
+      "  void *r = mmap(pg, (size_t)mmlen, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);"
+      "  if (r == MAP_FAILED) return NULL;"
+      "  if (r != pg) { munmap(r, (size_t)mmlen); return NULL; }"
+      "  return r;"
+      "#else"
+      "  (void)addr; (void)pgsz; (void)mmlen; return NULL;"
+      "#endif"
+      "}"
+      "void r62_munmap(void *p, uint64_t mmlen) { if (p) munmap(p, (size_t)mmlen); }"
+      "int32_t r62_fork_child_check(char *d, uint64_t dsz) {"
+      "  if (d && dsz > 0) d[0] = '\\0';"
+      "  fflush(stdout);"
+      "  pid_t pid = fork();"
+      "  if (pid < 0) { snprintf(d, (size_t)dsz, \"fork: %s\", strerror(errno)); return 0; }"
+      "  if (pid == 0) {"
+      "    RtFfiState *c = alien_ml_ffi_create(\"cpu\", 1);"
+      "    int rc = 0; float w = 0.25f; uint64_t wh = 0, n = 0; char cmd[128], out[200];"
+      "    if (!c) rc = 2;"
+      "    else if (r62_live_entries() != 0) rc = 3;"
+      "    else if (alien_ml_ffi_upload_f32(c, &w, 1, &wh) != RT_FFI_OK) rc = 4;"
+      "    else {"
+      "      snprintf(cmd, sizeof cmd, \"V1 1 CPU_WPACK f32 %llu 0 1 1\", (unsigned long long)wh);"
+      "      (void)alien_ml_ffi_rpc(c, cmd, strlen(cmd), out, sizeof out, &n);"
+      "      if (n < 3 || strncmp(out, \"OK \", 3) != 0 || r62_live_entries() != 1) rc = 4;"
+      "    }"
+      "    if (c) alien_ml_ffi_destroy(c);"
+      "    if (rc == 0 && r62_live_entries() != 0) rc = 5;"
+      "    _exit(rc);"
+      "  }"
+      "  int status = 0; pid_t w;"
+      "  do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);"
+      "  if (w != pid) { snprintf(d, (size_t)dsz, \"waitpid: %s\", strerror(errno)); return 0; }"
+      "  if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 1;"
+      "  if (WIFEXITED(status)) snprintf(d, (size_t)dsz, \"child exit status %d\", WEXITSTATUS(status));"
+      "  else if (WIFSIGNALED(status)) snprintf(d, (size_t)dsz, \"child killed by signal %d\", WTERMSIG(status));"
+      "  else snprintf(d, (size_t)dsz, \"child wait status 0x%x\", (unsigned)status);"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Builds tests/ml/ffi/m14_r62_wpack_release_cabi_test.aln + minimal C shim + freestanding leaves into out; returns t on success.
+(def- build-ok ((label str) (cc str) (extra (list str)) (leaves (list str)) (out str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
+         (w2f (rb/w2-leaf-flags "." (sh/dirname out)))
+         (shim-c (cat out "_shim.c"))
+         (shim-o (cat out "_shim.o"))
+         (cabi-o (cat out "_cabi.o"))
+         (_ws (write-file shim-c (r62-shim-src)))
+         (rs (sh/exec-timeout 1800 nil
+                              (append (list cc "-std=c11" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                            "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                            "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                                            "-DALIEN_ML_HAVE_W2D_LEAVES"
+                                            "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
+                                            "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                                            "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES"
+                                            "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"
+                                            "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-Iext/ml")
+                                      (append extra (list "-c" shim-c "-o" shim-o))) ""))
+         (ra (if (fx= (at rs 0) 0)
+               (sh/exec-timeout 1800 nil
+                                (list alien "-O2" "--lib-dir" "lib" "--file"
+                                      "tests/ml/ffi/m14_r62_wpack_release_cabi_test.aln" "--out-obj" cabi-o) "")
+               rs))
+         (rl (if (and (fx= (at rs 0) 0) (fx= (at ra 0) 0))
+               (sh/exec-timeout 1800 nil
+                                (append (cons cc extra)
+                                        (append (list cabi-o shim-o)
+                                                (append leaves (append w2f (list "-o" out "-pthread" "-ldl" "-lm"))))) "")
+               ra))
+         (good (and (fx= (at rs 0) 0) (fx= (at ra 0) 0) (fx= (at rl 0) 0))))
+    (print (cat (if good "[PASS] build " "[FAIL] build ") label))
+    (if good nil (relay-lines "  " (s/split-lines (cat (at rl 1) (at rl 2)))))
+    good))
+
+;; Number of [SKIP] lines in the harness output, so a skipped case is never reported as a pass.
+(def- skip-count ((lines (list str)) (n i64)) -> i64
+  (cond
+    ((null lines) n)
+    ((s/starts-with (s/trim (car lines)) "[SKIP]") (skip-count (cdr lines) (fx+ n 1)))
+    (t (skip-count (cdr lines) n))))
+
+;; Sums two (failures . skipped-checks) counts.
+(def- add-counts ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (cons (fx+ (car a) (car b)) (fx+ (cdr a) (cdr b))))
+
+;; Runs one harness case and returns (failures . skipped-checks); it passes iff the harness exits 0 and
+;; reports no failed check. A case the harness skipped (no AVX-512F build or CPU) reports [SKIP], never
+;; [PASS], and its skips reach the summary.
+(def- run-case ((label str) (exe str) (case-name str) (env (list (pair str str)))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 600 env (list exe case-name) ""))
+         (out (at r 1))
+         (good (and (fx= (at r 0) 0) (not (s/contains out "[FAIL]"))))
+         (skips (skip-count (s/split-lines out) 0))
+         (tag (cond ((not good) "[FAIL] ") ((fx> skips 0) "[SKIP] ") (t "[PASS] "))))
+    (relay-lines "  " (s/split-lines out))
+    (if good nil (relay-lines "  [stderr] " (s/split-lines (at r 2))))
+    (print (cat tag label " " case-name (if (and good (fx> skips 0)) ": skipped by the harness" "")
+                " (rc " (str (at r 0)) ")"))
+    (cons (if good 0 1) skips)))
+
+;; True iff stdout contains every required [PASS] completion marker for the given harness mode.
+(def- vg-markers-ok? ((mode str) (out str)) -> bool
+  (cond
+    ((equal mode "churn")
+     (and (s/contains out "[PASS] churn: every session lands at a fresh RtState address (90 sessions at 90 distinct addresses)")
+          (s/contains out "[PASS] churn: every CPU_WPACK succeeds across session churn")
+          (s/contains out "[PASS] churn: no registry entry outlives its session")))
+    ((equal mode "fork")
+     (and (s/contains out "[PASS] fork: parent registers 64 packs")
+          (s/contains out "[PASS] fork: a fork child's runtime starts with an empty pack registry")
+          (s/contains out "[PASS] fork: the parent keeps its own packs")
+          (s/contains out "[PASS] fork: destroy releases the parent's packs")))
+    (t nil)))
+
+;; Runs one harness case under Valgrind Memcheck (0 errors, 0 definite/indirect leaks), failing closed on any
+;; error, skip, or missing completion marker. Uses a 2 GB quarantine so all 90 RtState sessions get fresh addresses.
+(def- run-vg-case ((vg str) (bin str) (mode str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((res (sh/exec-timeout 600 nil (list vg "--error-exitcode=99" "--leak-check=full"
+                                             "--errors-for-leak-kinds=definite,indirect"
+                                             "--freelist-vol=2000000000" "--freelist-big-blocks=0" bin mode) ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2))
+         (skips (skip-count (s/split-lines out) 0))
+         (good (and (fx= rc 0) (fx= skips 0) (not (s/contains out "[FAIL]")) (vg-markers-ok? mode out))))
+    (relay-lines "  " (s/split-lines out))
+    (if good nil (relay-lines "  [stderr] " (s/split-lines err)))
+    (print (cat (if good "[PASS] " "[FAIL] ") "valgrind Memcheck harness " mode
+                (if (fx> skips 0) ": harness skipped under valgrind (fail-closed)" "")
+                " (rc " (str rc) ")"))
+    (cons (if good 0 1) skips)))
+
+;; Builds the harness (plain, then ASan+UBSan when available), runs both cases on each build plus Valgrind Memcheck, and fails on any failure.
+(def xa-cli-main () -> any (!io !fs !fs-ro !exec !try)
+  (let* ((_root (check "run from the repo root (ext/ml/alien_ml_rt_lib.c not found)" (sh/file-p "ext/ml/alien_ml_rt_lib.c")))
+         (ccs (present (list (sh/which "gcc") (sh/which "cc") (sh/which "clang")) nil))
+         (cc1 (if (null ccs) "" (car ccs)))
+         (_cc (check "a C11 compiler (gcc, cc or clang) is required" (fx> (len cc1) 0)))
+         (tmp (sh/mktemp-dir "alien-m14-r62"))
+         (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp) ""))
+         (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
+         (leaves (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")))
+         (san-cc (first-san-cc (present (list (sh/getenv "ALIEN_ML_SAN_CC") (sh/which "clang") (sh/which "gcc")) nil) tmp))
+         (_san (if (equal san-cc "")
+                 (print "[SKIP] ASan+UBSan harness: sanitizer-capable compiler not found (set ALIEN_ML_SAN_CC)")
+                 nil))
+         (plain (sh/path-join tmp "r62_harness"))
+         (asan (sh/path-join tmp "r62_harness_asan"))
+         (_b (check "build the harness" (build-ok "harness (runtime compiled in) -O1" cc1 (list "-O1" "-g") leaves plain)))
+         (plain-r (add-counts (run-case "harness" plain "churn" nil) (run-case "harness" plain "fork" nil)))
+         (vg (sh/which "valgrind"))
+         (vg-r (if (null vg)
+                 (progn (print "[SKIP] valgrind Memcheck m14_r62_wpack_release: valgrind not found") (cons 0 1))
+                 (add-counts (run-vg-case vg plain "churn") (run-vg-case vg plain "fork"))))
+         (san-env (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
+                        (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")))
+         (san-r (cond
+                  ((equal san-cc "") (cons 0 0))
+                  ((not (build-ok "harness (runtime compiled in, ASan+UBSan)" san-cc
+                                  (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all") leaves asan))
+                   (cons 1 0))
+                  (t (add-counts (run-case "harness (ASan+UBSan)" asan "churn" san-env)
+                                 (run-case "harness (ASan+UBSan)" asan "fork" san-env)))))
+         (total (fx+ (fx+ (car plain-r) (car vg-r)) (car san-r)))
+         (skipped (fx+ (fx+ (cdr plain-r) (cdr vg-r)) (cdr san-r))))
+    (print (cat "[SUMMARY] harness cases failed=" (str (car plain-r)) ", valgrind failed=" (str (car vg-r))
+                ", ASan+UBSan failed=" (str (car san-r)) ", checks skipped=" (str skipped)
+                (if (equal san-cc "") ", SKIP sanitizers" "")))
+    (check (cat (str total) " check group(s) failed; artifacts kept in " tmp) (fx= total 0))
+    (sh/rm-rf tmp)
+    (print "[PASS] m14_r62_wpack_release_test")))

@@ -451,7 +451,7 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
        - `loss_i = -(A_i * mean_t(log_p_theta)) + beta * mean_t(kl_t)` (with `beta = 0.04`).
      - Step `optim/adamw-step` on LoRA adapter parameters, promote BOTH the new LoRA parameter handles AND persistent AdamW `m`/`v` moment handles via `EPOCH_KEEP`, and free old step temps via `EPOCH_POP` (plus explicit `FREE` of previous step's superseded moments!).
   5. **Zero-Serialization Live Publish**: Call `infer-publish-lora!` (`weight_sync_bytes == 0`, old adapter snapshot retired & freed once `active_reqs == 0`, Radix cache invalidated for old `adapter_version`), then evaluate held-out seeded prompts!
-- **Deterministic Non-Flaky Acceptance Test (`tests/ml/m9_rlvr_e2e_test.aln`)**: Uses a fixed Philox seed and learnable structured synthetic task; asserts mean post-RLVR reward strictly exceeds initial baseline by `>= +0.20`, `fork_shared_tokens > 0`, `weight_sync_bytes == 0`, and net leaked runtime handles `== 0` (and `active_handles == 0` after full engine teardown!).
+- **Deterministic Non-Flaky Acceptance Test (`tests/ml/llm/m9_rlvr_e2e_test.aln`)**: Uses a fixed Philox seed and learnable structured synthetic task; asserts mean post-RLVR reward strictly exceeds initial baseline by `>= +0.20`, `fork_shared_tokens > 0`, `weight_sync_bytes == 0`, and net leaked runtime handles `== 0` (and `active_handles == 0` after full engine teardown!).
 
 ---
 
@@ -460,13 +460,13 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
 ### 3-Wave Launch Schedule (Disjoint Files + Zero Unfrozen Dependencies!)
 
 - **Wave 1 (3 Parallel Agents -- Strictly Zero Cross-Dependencies)**:
-  - **M9-A (`wt-m9-rt-quant`)**: `ext/ml/rt_common.h`, `ext/ml/rt_ops.h`, `ext/ml/alien_ml_rt.c`, `lib/ml/runtime.aln`, `lib/ml/quant.aln`, `lib/ml/triton.aln` (add `tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`), `tests/ml/m9_quant_paged_test.aln`.
-  - **M9-B (`wt-m9-pager-formal`)**: `lib/ml/kv_pager.aln`, `lib/ml/verify_paged_kv.aln` (18 Lean 4 `0 sorry` theorems), `lib/ml/verify_infer.aln` (16 Lean 4 `0 sorry` theorems), `tests/ml/m9_formal_infer_test.aln`.
-  - **M9-C (`wt-m9-sampling-spec`)**: `lib/ml/sampling.aln`, `lib/ml/spec_decode.aln` (decoupled `ModelStepper` callback!), `tests/ml/m9_sampling_spec_test.aln`.
+  - **M9-A (`wt-m9-rt-quant`)**: `ext/ml/rt_common.h`, `ext/ml/rt_ops.h`, `ext/ml/alien_ml_rt.c`, `lib/ml/runtime.aln`, `lib/ml/quant.aln`, `lib/ml/triton.aln` (add `tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`), `tests/ml/cpu/m9_quant_paged_test.aln`.
+  - **M9-B (`wt-m9-pager-formal`)**: `lib/ml/kv_pager.aln`, `lib/ml/verify_paged_kv.aln` (18 Lean 4 `0 sorry` theorems), `lib/ml/verify_infer.aln` (16 Lean 4 `0 sorry` theorems), `tests/ml/core/m9_formal_infer_test.aln`.
+  - **M9-C (`wt-m9-sampling-spec`)**: `lib/ml/sampling.aln`, `lib/ml/spec_decode.aln` (decoupled `ModelStepper` callback!), `tests/ml/llm/m9_sampling_spec_test.aln`.
 - **Wave 2 (Immediately After Wave 1 Merges to `origin/main`)**:
-  - **M9-D (`wt-m9-engine-serve`)**: `lib/ml/infer_engine.aln`, `lib/ml/infer_openai.aln`, `examples/ml/serve_llm.aln`, `tests/ml/m9_serve_e2e_test.aln`.
+  - **M9-D (`wt-m9-engine-serve`)**: `lib/ml/infer_engine.aln`, `lib/ml/infer_openai.aln`, `examples/ml/serve_llm.aln`, `tests/ml/llm/m9_serve_e2e_test.aln`.
 - **Wave 3 (Immediately After M9-D Merges to `origin/main`)**:
-  - **M9-E (`wt-m9-rlvr-bench`)**: `examples/ml/rlvr_loop_demo.aln`, `bench/ml/bench_infer.aln`, `tests/ml/m9_rlvr_e2e_test.aln`, `tests/ml/run_ml_tests.aln` (wire `m9` + extend `verify` JSON cert to 7 formal modules, `>= 157` Lean 4 `0 sorry` theorems).
+  - **M9-E (`wt-m9-rlvr-bench`)**: `examples/ml/rlvr_loop_demo.aln`, `bench/ml/bench_infer.aln`, `tests/ml/llm/m9_rlvr_e2e_test.aln`, `tests/ml/run_ml_tests.aln` (wire `m9` + extend `verify` JSON cert to 7 formal modules, `>= 157` Lean 4 `0 sorry` theorems).
 
 ---
 

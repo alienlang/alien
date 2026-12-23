@@ -1,0 +1,437 @@
+;;; tests/stdlib/media/gif_checked_test.aln -- GIF87a/GIF89a Anti-CVE Checked Validator,
+;;; Canonical Encoder (1x1 + multi-sub-block rect), Bidirectional lib/gif.aln
+;;; Bit-Exact Interop, Zero-Alloc Reuse & Multi-Target Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import image :as img)
+(import gif :as gif_ref)
+(import gif_checked :as gif)
+
+;; Copy ASCII string `s` into `!u8-vec` starting at index `i`.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+;; Convert string `s` into a `u8-vec`.
+(def- u8-from-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Copy `buf[pos..pos+n)` into `!strbuf` for `lib/gif.aln` decoding.
+(def- u8-slice-to-str-loop ((sb !strbuf) (buf u8-vec) (i i64) (end i64)) -> !strbuf
+  (if (fx>= i end)
+    sb
+    (u8-slice-to-str-loop (strbuf-push-byte! sb (u8-vec-ref buf i)) buf (fx+ i 1) end)))
+
+;; Convert `buf[pos..pos+n)` into a binary `str`.
+(def- u8-slice-to-str ((buf u8-vec) (pos i64) (n i64)) -> str
+  (strbuf-to-str (u8-slice-to-str-loop (strbuf-new n) buf pos (fx+ pos n))))
+
+;; Compare two `u8-vec`s byte-for-byte over `[i..n)`.
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+;; True iff `a` and `b` have identical length and bytes.
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+;; True iff all `n` slots of `v` equal `-1`.
+(def- all-i64-neg1? ((v i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) -1)) nil)
+    (t (all-i64-neg1? v (fx+ i 1) n))))
+
+;; Copy `src[0..n)` into `dst[dp..dp+n)`.
+(def- copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src i)) dp src (fx+ i 1) n)))
+
+;; Clone a `u8-vec` into a mutable `!u8-vec`.
+(def- clone-u8 ((src u8-vec)) -> !u8-vec
+  (copy-bytes (u8-vec-make (u8-vec-len src) 0) 0 src 0 (u8-vec-len src)))
+
+;; Build a `u8-vec` from a list of byte values.
+(def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+;; Concatenate a list of `u8-vec` chunks into one `u8-vec`.
+(def- concat-len ((parts (list u8-vec)) (acc i64)) -> i64
+  (if (null parts) acc (concat-len (cdr parts) (fx+ acc (u8-vec-len (car parts))))))
+
+(def- concat-loop ((out !u8-vec) (p i64) (parts (list u8-vec))) -> !u8-vec
+  (if (null parts)
+    out
+    (let* ((c (car parts))
+           (n (u8-vec-len c)))
+      (concat-loop (copy-bytes out p c 0 n) (fx+ p n) (cdr parts)))))
+
+(def- u8-concat ((parts (list u8-vec))) -> u8-vec
+  (concat-loop (u8-vec-make (concat-len parts 0) 0) 0 parts))
+
+;; Build a 13-byte GIF header + LSD (`ver` = 87 or 89).
+(def- mk-hdr ((ver i64) (sw i64) (sh i64) (packed i64) (bg i64)) -> u8-vec
+  (u8-of (list 71 73 70 56 (if (fx= ver 87) 55 57) 97
+               (fxand sw 255) (fxand (fxshr sw 8) 255)
+               (fxand sh 255) (fxand (fxshr sh 8) 255)
+               packed bg 0)))
+
+;; Build a 10-byte Image Descriptor (`0x2C`).
+(def- mk-img-desc ((left i64) (top i64) (w i64) (h i64) (packed i64)) -> u8-vec
+  (u8-of (list 44
+               (fxand left 255) (fxand (fxshr left 8) 255)
+               (fxand top 255) (fxand (fxshr top 8) 255)
+               (fxand w 255) (fxand (fxshr w 8) 255)
+               (fxand h 255) (fxand (fxshr h 8) 255)
+               packed)))
+
+;; Minimal valid LZW block with `min_code_size = mcs` and 2-byte payload `[68, 1]`.
+(def- mk-lzw ((mcs i64)) -> u8-vec
+  (u8-of (list mcs 2 68 1 0)))
+
+;; Standard 8-byte Graphic Control Extension (`0x21 0xF9 0x04 ... 0x00`).
+(def- mk-gce () -> u8-vec
+  (u8-of (list 33 249 4 0 10 0 0 0)))
+
+;; Standard Netscape 2.0 Application Extension (`0x21 0xFF 0x0B NETSCAPE2.0 0x03 0x01 0x00 0x00 0x00`).
+(def- mk-app-ext () -> u8-vec
+  (u8-of (list 33 255 11 78 69 84 83 67 65 80 69 50 46 48 3 1 0 0 0)))
+
+;; Standard Plain Text Extension (`0x21 0x01 0x0C <12B> 0x02 'H' 'i' 0x00`).
+(def- mk-plain-ext () -> u8-vec
+  (u8-of (list 33 1 12 0 0 0 0 8 0 8 0 8 8 0 1 2 72 105 0)))
+
+;; Standard Comment Extension (`0x21 0xFE 0x02 'O' 'K' 0x00`).
+(def- mk-comment-ext () -> u8-vec
+  (u8-of (list 33 254 2 79 75 0)))
+
+;; Default permissive validation helper over full buffer `buf`.
+(def- val-def ((buf u8-vec) (flags i64)) -> i64
+  (gif/gif-validate buf 0 (u8-vec-len buf) flags 16384 268435456 1024 268435456 16777216 4096))
+
+;; Verify flipping any of the 6 magic bytes returns `-2`.
+(def- check-magic-flips ((base u8-vec) (i i64)) -> bool
+  (if (fx>= i 6)
+    t
+    (let* (((mut !u8-vec) (clone-u8 base))
+           ((bad !u8-vec) (u8-vec-set mut i (fxxor (u8-vec-ref mut i) 1))))
+      (and (fx= (val-def bad 0) -2)
+           (check-magic-flips base (fx+ i 1))))))
+
+;; Test primitives, flags, color-table sizing, LSD parsing, and error codes -1..-6.
+(def- test-primitives-and-errors-1-to-6 () -> bool
+  (let* ((ok35 (gif/gif-encode-1x1-into 255 128 64 (u8-vec-make 35 170) 0))
+         (g87 (u8-concat (list (mk-hdr 87 2 2 128 0) (u8-vec-make 6 0) (mk-img-desc 0 0 2 2 0) (mk-lzw 2) (u8-of (list 59)))))
+         (bad-bg (u8-concat (list (mk-hdr 89 2 2 128 2) (u8-vec-make 6 0) (mk-img-desc 0 0 2 2 0) (mk-lzw 2) (u8-of (list 59)))))
+         (ok-bg-nogct (u8-concat (list (mk-hdr 89 2 2 0 99) (mk-img-desc 0 0 2 2 128) (u8-vec-make 6 0) (mk-lzw 2) (u8-of (list 59)))))
+         (zero-w (u8-concat (list (mk-hdr 89 0 2 128 0) (u8-vec-make 6 0) (u8-of (list 59)))))
+         (zero-h (u8-concat (list (mk-hdr 89 2 0 128 0) (u8-vec-make 6 0) (u8-of (list 59)))))
+         (trunc-gct (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 5 0))))
+         (trunc-lct (u8-concat (list (mk-hdr 89 2 2 0 0) (mk-img-desc 0 0 2 2 128) (u8-vec-make 5 0))))
+         (bad-intro (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 6 0) (u8-of (list 66 59)))))
+         (trunc-img (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 6 0) (u8-of (list 44 0 0 0 0 2 0)))))
+         (trunc-mcs (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 6 0) (mk-img-desc 0 0 2 2 0))))
+         (trunc-sb (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 6 0) (mk-img-desc 0 0 2 2 0) (u8-of (list 2 5 1 2)))))
+         (no-trailer (u8-concat (list (mk-hdr 89 2 2 128 0) (u8-vec-make 6 0) (mk-img-desc 0 0 2 2 0) (mk-lzw 2))))
+         ((m0 !i64-vec) (gif/gif-parse-lsd-into ok35 0 35 0 16 256 (gif/gif-meta-new)))
+         (lsd-rc (gif/gif-meta-rc m0))
+         (lsd-ver (i64-vec-ref m0 1)) (lsd-w (i64-vec-ref m0 2)) (lsd-gct (i64-vec-ref m0 6))
+         ((m1 !i64-vec) (gif/gif-parse-lsd-into trunc-gct 0 (u8-vec-len trunc-gct) 0 16 256 m0))
+         (lsd-fail-rc (gif/gif-meta-rc m1)) (lsd-fail-s1 (i64-vec-ref m1 1))
+         ;; Undersized 9-slot meta canary filled with 777 -> cleared to all -1 on both entrypoints
+         ((sm-lsd !i64-vec) (gif/gif-parse-lsd-into ok35 0 35 0 16 256 (i64-vec-make 9 777)))
+         ((sm-val !i64-vec) (gif/gif-validate-into ok35 0 35 0 16 256 4 256 1024 64 (i64-vec-make 9 777))))
+    (and
+      ;; Flags & color table helpers
+      (gif/gif-flags-valid? 0) (gif/gif-flags-valid? 31)
+      (not (gif/gif-flags-valid? -1)) (not (gif/gif-flags-valid? 32))
+      (fx= (gif/gif-color-table-entries 0) 0) (fx= (gif/gif-color-table-entries 127) 0)
+      (fx= (gif/gif-color-table-entries 128) 2) (fx= (gif/gif-color-table-entries 135) 256)
+      (fx= (gif/gif-version ok35 0 35) 89) (fx= (gif/gif-version g87 0 (u8-vec-len g87)) 87)
+      (gif/gif-has-magic? ok35 0 35) (not (gif/gif-has-magic? (u8-from-str "GIF88a1234567") 0 13))
+      ;; Standalone LSD parse + error clears stale slots
+      (fx= lsd-rc 19) (fx= lsd-ver 89) (fx= lsd-w 1) (fx= lsd-gct 2)
+      (fx= lsd-fail-rc -4) (fx= lsd-fail-s1 -1)
+      ;; -1 bad bounds, flags, caps, undersized meta
+      (fx= (gif/gif-validate ok35 -1 35 0 16 256 4 256 1024 64) -1)
+      (fx= (gif/gif-validate ok35 10 5 0 16 256 4 256 1024 64) -1)
+      (fx= (gif/gif-validate ok35 0 36 0 16 256 4 256 1024 64) -1)
+      (fx= (val-def ok35 -1) -1) (fx= (val-def ok35 32) -1)
+      (fx= (gif/gif-validate ok35 0 35 0 -1 256 4 256 1024 64) -1)
+      (fx= (gif/gif-validate ok35 0 35 0 16 -1 4 256 1024 64) -1)
+      (fx= (gif/gif-validate ok35 0 35 0 16 256 -1 256 1024 64) -1)
+      (fx= (gif/gif-validate ok35 0 35 0 16 256 4 -1 1024 64) -1)
+      (fx= (gif/gif-validate ok35 0 35 0 16 256 4 256 -1 64) -1)
+      (fx= (gif/gif-validate ok35 0 35 0 16 256 4 256 1024 -1) -1)
+      (fx= (gif/gif-meta-rc sm-lsd) -1) (all-i64-neg1? sm-lsd 0 9)
+      (fx= (gif/gif-meta-rc sm-val) -1) (all-i64-neg1? sm-val 0 9)
+      ;; -2 bad magic / truncated header
+      (fx= (val-def (u8-vec-make 0 0) 0) -2)
+      (fx= (val-def (u8-vec-make 12 0) 0) -2)
+      (check-magic-flips ok35 0)
+      ;; -3 bad LSD dims / bg_idx OOB
+      (fx= (val-def zero-w 0) -3)
+      (fx= (val-def zero-h 0) -3)
+      (fx= (gif/gif-validate g87 0 (u8-vec-len g87) 0 1 256 4 256 1024 64) -3)
+      (fx= (val-def bad-bg 0) -3)
+      (fx= (val-def ok-bg-nogct 0) (u8-vec-len ok-bg-nogct))
+      ;; -4 truncated GCT & LCT
+      (fx= (val-def trunc-gct 0) -4)
+      (fx= (val-def trunc-lct 0) -4)
+      ;; -5 unknown block introducer
+      (fx= (val-def bad-intro 0) -5)
+      ;; -6 truncated block / sub-block / missing 0x3B trailer
+      (fx= (val-def trunc-img 0) -6)
+      (fx= (val-def trunc-mcs 0) -6)
+      (fx= (val-def trunc-sb 0) -6)
+      (fx= (val-def no-trailer 0) -6))))
+
+;; Test error codes -7 through -12 (image desc, CVE LZW hardening, bombs, extensions, subblock storms, trailing).
+(def- test-errors-7-to-12 () -> bool
+  (let* ((hdr4 (u8-concat (list (mk-hdr 89 4 4 128 0) (u8-vec-make 6 0))))
+         (hdr4-87 (u8-concat (list (mk-hdr 87 4 4 128 0) (u8-vec-make 6 0))))
+         (frame1 (u8-concat (list (mk-img-desc 0 0 4 4 0) (mk-lzw 2))))
+         (tr (u8-of (list 59)))
+         ;; -7 cases: w=0, h=0, canvas escape x/y, interlace, no CT, zero-frame GIF
+         (img-w0 (u8-concat (list hdr4 (mk-img-desc 0 0 0 4 0) (mk-lzw 2) tr)))
+         (img-h0 (u8-concat (list hdr4 (mk-img-desc 0 0 4 0 0) (mk-lzw 2) tr)))
+         (esc-x (u8-concat (list hdr4 (mk-img-desc 2 0 3 4 0) (mk-lzw 2) tr)))
+         (esc-y (u8-concat (list hdr4 (mk-img-desc 0 2 4 3 0) (mk-lzw 2) tr)))
+         (interl (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 64) (mk-lzw 2) tr)))
+         (no-ct (u8-concat (list (mk-hdr 89 4 4 0 0) (mk-img-desc 0 0 4 4 0) (mk-lzw 2) tr)))
+         (zero-fr (u8-concat (list hdr4 tr)))
+         ;; -8 cases: LZW min_code_size < 2 or > 8, empty LZW stream, LZW cap
+         (mcs-1 (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 0) (mk-lzw 1) tr)))
+         (mcs-9 (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 0) (mk-lzw 9) tr)))
+         (mcs-8 (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 0) (mk-lzw 8) tr)))
+         (empty-lzw (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 0) (u8-of (list 2 0)) tr)))
+         ;; -9 cases: 2-frame animation, canvas pixels cap, total pixels cap
+         (anim2 (u8-concat (list hdr4 frame1 frame1 tr)))
+         ;; -10 cases: extensions (forbid ext, strict 87a, unknown label, bad GCE/App/PlainText, dup GCE)
+         (with-gce (u8-concat (list hdr4 (mk-gce) frame1 tr)))
+         (g87-ext (u8-concat (list hdr4-87 (mk-comment-ext) frame1 tr)))
+         (unk-ext (u8-concat (list hdr4 (u8-of (list 33 66 1 0 0)) frame1 tr)))
+         (bad-gce-sz (u8-concat (list hdr4 (u8-of (list 33 249 3 0 0 0 0)) frame1 tr)))
+         (bad-gce-term (u8-concat (list hdr4 (u8-of (list 33 249 4 0 0 0 0 1)) frame1 tr)))
+         (dup-gce (u8-concat (list hdr4 (mk-gce) (mk-gce) frame1 tr)))
+         (dup-gce-app (u8-concat (list hdr4 (mk-gce) (mk-app-ext) (mk-gce) frame1 tr)))
+         (dangling-gce (u8-concat (list hdr4 frame1 (mk-gce) tr)))
+         (ok-gce-pt (u8-concat (list hdr4 (mk-gce) (mk-plain-ext) (mk-gce) frame1 tr)))
+         (bad-app-sz (u8-concat (list hdr4 (u8-of (list 33 255 10 0 0 0 0 0 0 0 0 0 0 0)) frame1 tr)))
+         (bad-pt-sz (u8-concat (list hdr4 (u8-of (list 33 1 11 0 0 0 0 0 0 0 0 0 0 0 0)) frame1 tr)))
+         ;; -11 case: 5 1-byte LZW sub-blocks storm
+         (sb5 (u8-concat (list hdr4 (mk-img-desc 0 0 4 4 0) (u8-of (list 2 1 68 1 1 1 0 1 0 1 0 0)) tr)))
+         ;; -12 case: trailing bytes after 0x3B + chained 2-GIF buffer
+         (ok35 (gif/gif-encode-1x1-into 10 20 30 (u8-vec-make 35 170) 0))
+         (trail (u8-concat (list ok35 (u8-of (list 99 98 97)))))
+         (chain (u8-concat (list ok35 ok35))))
+    (and
+      ;; -7 Image Descriptor & zero-frame
+      (fx= (val-def img-w0 0) -7) (fx= (val-def img-h0 0) -7)
+      (fx= (val-def esc-x 0) -7) (fx= (val-def esc-y 0) -7)
+      (fx> (val-def interl 0) 0) (fx= (val-def interl 4) -7)
+      (fx= (val-def no-ct 0) -7) (fx= (val-def zero-fr 0) -7)
+      ;; -8 LZW CVE hardening
+      (fx= (val-def mcs-1 0) -8) (fx= (val-def mcs-9 0) -8)
+      (fx= (val-def mcs-8 0) (u8-vec-len mcs-8))
+      (fx= (val-def empty-lzw 0) -8)
+      (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 256 4 256 3 64) -8)
+      (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 256 4 256 4 64) (u8-vec-len anim2))
+      ;; -9 Bombs & frame limits
+      (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 15 4 256 64 64) -9)
+      (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 16 1 256 64 64) -9)
+      (fx= (val-def anim2 2) -9)
+      (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 16 2 31 64 64) -9)
+      (fx= (gif/gif-validate anim2 0 (u8-vec-len anim2) 0 16 16 2 32 64 64) (u8-vec-len anim2))
+      ;; -10 Extensions
+      (fx= (val-def with-gce 0) (u8-vec-len with-gce))
+      (fx= (val-def with-gce 8) -10)
+      (fx= (val-def with-gce 16) (u8-vec-len with-gce))
+      (fx= (val-def g87-ext 0) (u8-vec-len g87-ext))
+      (fx= (val-def g87-ext 16) -10)
+      (fx= (val-def unk-ext 0) -10)
+      (fx= (val-def bad-gce-sz 0) -10) (fx= (val-def bad-gce-term 0) -10)
+      (fx= (val-def dup-gce 0) -10) (fx= (val-def dup-gce-app 0) -10)
+      (fx= (val-def dangling-gce 0) -10)
+      (fx= (val-def ok-gce-pt 0) (u8-vec-len ok-gce-pt))
+      (fx= (val-def bad-app-sz 0) -10) (fx= (val-def bad-pt-sz 0) -10)
+      ;; -11 Sub-block storm cap (5 LZW sub-blocks: 4 -> -11, 5 -> ok; GCE + 1-sb image: 1 -> -11, 2 -> ok)
+      (fx= (gif/gif-validate sb5 0 (u8-vec-len sb5) 0 16 256 4 256 64 4) -11)
+      (fx= (gif/gif-validate sb5 0 (u8-vec-len sb5) 0 16 256 4 256 64 5) (u8-vec-len sb5))
+      (fx= (gif/gif-validate with-gce 0 (u8-vec-len with-gce) 0 16 256 4 256 64 1) -11)
+      (fx= (gif/gif-validate with-gce 0 (u8-vec-len with-gce) 0 16 256 4 256 64 2) (u8-vec-len with-gce))
+      ;; -12 Trailing bytes + FLAG-ALLOW-TRAILING=1 + 2-GIF chaining
+      (fx= (val-def trail 0) -12)
+      (fx= (val-def trail 1) 35)
+      (fx= (gif/gif-validate chain 0 70 1 16 256 4 256 64 64) 35)
+      (fx= (gif/gif-validate chain 35 70 0 16 256 4 256 64 64) 70))))
+
+;; Verify exact boundary accepts, 0xAA-filled encoder buffers at non-zero wp, and -13 dst untouched.
+(def- test-boundaries-and-0xaa-encoders () -> bool
+  (let* ((hdr (u8-concat (list (mk-hdr 87 10 8 128 1) (u8-vec-make 6 0))))
+         ;; Exact right/bottom edge touch: left+w == 10, top+h == 8, strict GIF87a
+         (edge-ok (u8-concat (list hdr (mk-img-desc 3 2 7 6 0) (mk-lzw 2) (u8-of (list 59)))))
+         ;; 0xAA-filled 1x1 encoder (0x00 and 0xFF channels + non-zero wp=7 + canaries)
+         (e1-00 (gif/gif-encode-1x1-into 0 0 0 (u8-vec-make 35 170) 0))
+         (e1-ff (gif/gif-encode-1x1-into 255 255 255 (u8-vec-make 49 170) 7))
+         (e1-small (gif/gif-encode-1x1-into 1 2 3 (u8-vec-make 34 170) 0))
+         ;; 0xAA-filled rect encoder (4x3 with non-zero wp=5 + undersized -13)
+         (px12 (u8-of (list 0 1 0 1 1 0 1 0 0 0 1 1)))
+         (sz12 (gif/gif-encode-rect-size 4 3))
+         (er-ok (gif/gif-encode-rect-into 4 3 10 20 30 240 230 220 px12 (u8-vec-make (fx+ sz12 10) 170) 5))
+         (er-small (gif/gif-encode-rect-into 4 3 10 20 30 240 230 220 px12 (u8-vec-make (fx- sz12 1) 170) 0)))
+    (and
+      ;; Exact boundary accepts
+      (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 10 80 1 42 2 1) (u8-vec-len edge-ok))
+      (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 9 80 1 42 2 1) -3)
+      (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 10 79 1 42 2 1) -9)
+      (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 10 80 1 41 2 1) -9)
+      (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 10 80 1 42 1 1) -8)
+      (fx= (gif/gif-validate edge-ok 0 (u8-vec-len edge-ok) 16 10 80 1 42 2 0) -11)
+      ;; 1x1 encoder checks & 0xAA canaries
+      (fx= (gif/gif-encode-1x1-size) 35)
+      (fx= (gif/gif-encode-1x1-check 0 0 0 34 0) -13)
+      (fx= (gif/gif-encode-1x1-check -1 0 0 35 0) -1)
+      (fx= (gif/gif-encode-1x1-check 0 256 0 35 0) -1)
+      (u8-eq? e1-small (u8-vec-make 34 170))
+      (fx= (val-def e1-00 0) 35)
+      (fx= (u8-vec-ref e1-00 13) 0) (fx= (u8-vec-ref e1-00 14) 0) (fx= (u8-vec-ref e1-00 15) 0)
+      (fx= (gif/gif-validate e1-ff 7 42 0 16 256 4 256 64 64) 42)
+      (fx= (u8-vec-ref e1-ff 0) 170) (fx= (u8-vec-ref e1-ff 6) 170)
+      (fx= (u8-vec-ref e1-ff 42) 170) (fx= (u8-vec-ref e1-ff 48) 170)
+      ;; Rect encoder checks & 0xAA canaries
+      (fx= (gif/gif-encode-rect-size 1 1) 35)
+      (fx= (gif/gif-encode-rect-size 0 5) -1)
+      (fx= (gif/gif-encode-rect-check 4 3 10 20 30 240 230 220 11 sz12 0) -1)
+      (fx= (gif/gif-encode-rect-check 4 3 10 20 30 240 230 220 12 (fx- sz12 1) 0) -13)
+      (u8-eq? er-small (u8-vec-make (fx- sz12 1) 170))
+      (fx= (gif/gif-validate er-ok 5 (fx+ 5 sz12) 0 16 256 4 256 64 64) (fx+ 5 sz12))
+      (fx= (u8-vec-ref er-ok 0) 170) (fx= (u8-vec-ref er-ok 4) 170)
+      (fx= (u8-vec-ref er-ok (fx+ 5 sz12)) 170) (fx= (u8-vec-ref er-ok (fx+ 9 sz12)) 170))))
+
+;; Build a deterministic `w x h` 2-color pattern pixel vector (`0` or `1`).
+(def- make-pattern-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (make-pattern-loop (u8-vec-set out i (fxand (fx+ i (fxshr i 3)) 1)) (fx+ i 1) n)))
+
+;; Build expected RGBA byte buffer from 2-color pixel indices `pixels[0..n)`.
+(def- fill-expected-rgba ((out !u8-vec) (pixels u8-vec) (i i64) (n i64) (c0 i64) (c1 i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let ((c (if (fx= (fxand (u8-vec-ref pixels i) 1) 0) c0 c1)))
+      (fill-expected-rgba (u8-vec-set-u32 out (fx* i 4) c) pixels (fx+ i 1) n c0 c1))))
+
+;; Verify every decoded RGBA pixel in `bs` matches `pixels[0..n)` (`0 -> c0`, `1 -> c1`, packed RGBA32).
+(def- check-decoded-pixels ((bs u8-vec) (pixels u8-vec) (n i64) (c0 i64) (c1 i64)) -> bool
+  (u8-eq? bs (fill-expected-rgba (u8-vec-make (fx* n 4) 0) pixels 0 n c0 c1)))
+
+;; Build a solid RGBA `img/Image` of size `w x h` for `lib/gif.aln` encoding.
+(def- fill-rgba-loop ((out !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((off (fx* i 4))
+           ((o0 !u8-vec) (u8-vec-set out off r))
+           ((o1 !u8-vec) (u8-vec-set o0 (fx+ off 1) g))
+           ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 2) b)))
+      (fill-rgba-loop (u8-vec-set o2 (fx+ off 3) 255) (fx+ i 1) n r g b))))
+
+(def- make-solid-img ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image
+  (let* ((bs (fill-rgba-loop (u8-vec-make (fx* (fx* w h) 4) 0) 0 (fx* w h) r g b))
+         (ir (img/image-make w h 4 8 bs)))
+    (if (res/ok-p ir) (res/ok-val ir) (error "make-solid-img failed"))))
+
+;; Test bidirectional round-trip interop with production `lib/gif.aln`.
+(def- test-lib-gif-interop () -> bool
+  (let* (;; Direction A: lib/gif.aln encodes real 1-frame & 2-frame GIFs -> gif_checked validates
+         (im1 (make-solid-img 6 4 12 180 90))
+         (im2 (make-solid-img 6 4 220 40 160))
+         (r-enc1 (gif_ref/gif-encode im1))
+         (r-enca (gif_ref/gif-encode-anim (list im1 im2) (list 5 10) 0))
+         (b1 (if (res/ok-p r-enc1) (u8-from-str (res/ok-val r-enc1)) (u8-vec-make 0 0)))
+         (ba (if (res/ok-p r-enca) (u8-from-str (res/ok-val r-enca)) (u8-vec-make 0 0)))
+         ((m1 !i64-vec) (gif/gif-validate-into b1 0 (u8-vec-len b1) 0 64 4096 8 4096 65536 256 (gif/gif-meta-new)))
+         (rc1 (gif/gif-meta-rc m1)) (w1 (i64-vec-ref m1 2)) (h1 (i64-vec-ref m1 3)) (f1 (i64-vec-ref m1 4))
+         ((ma !i64-vec) (gif/gif-validate-into ba 0 (u8-vec-len ba) 0 64 4096 8 4096 65536 256 m1))
+         (rca (gif/gif-meta-rc ma)) (fa (i64-vec-ref ma 4)) (fseena (i64-vec-ref ma 8))
+         ;; Direction B1: gif_checked 1x1 into 0xAA-filled buffer at wp=7 -> lib/gif.aln decodes bit-exact
+         (e1 (gif/gif-encode-1x1-into 77 155 233 (u8-vec-make 45 170) 7))
+         (d1 (gif_ref/gif-decode (u8-slice-to-str e1 7 35)))
+         (ok-d1 (if (res/ok-p d1)
+                  (let* ((im (res/ok-val d1)) (bs (img/image-bytes im)))
+                    (and (fx= (img/image-width im) 1) (fx= (img/image-height im) 1)
+                         (fx= (u8-vec-ref bs 0) 77) (fx= (u8-vec-ref bs 1) 155)
+                         (fx= (u8-vec-ref bs 2) 233) (fx= (u8-vec-ref bs 3) 255)))
+                  nil))
+         ;; Direction B2: gif_checked 24x24 multi-sub-block rect (325 LZW bytes -> 2 sub-blocks) at wp=5
+         (px576 (make-pattern-loop (u8-vec-make 576 0) 0 576))
+         (sz576 (gif/gif-encode-rect-size 24 24))
+         (e24 (gif/gif-encode-rect-into 24 24 17 85 204 238 119 34 px576 (u8-vec-make (fx+ sz576 11) 170) 5))
+         (v24 (gif/gif-validate e24 5 (fx+ 5 sz576) 0 64 4096 4 4096 65536 64))
+         (d24 (gif_ref/gif-decode (u8-slice-to-str e24 5 sz576)))
+         (ok-d24 (if (res/ok-p d24)
+                   (let ((im (res/ok-val d24)))
+                     (and (fx= (img/image-width im) 24) (fx= (img/image-height im) 24)
+                          (check-decoded-pixels (img/image-bytes im) px576 576
+                                                (fxor 17 (fxor (fxshl 85 8) (fxor (fxshl 204 16) (fxshl 255 24))))
+                                                (fxor 238 (fxor (fxshl 119 8) (fxor (fxshl 34 16) (fxshl 255 24)))))))
+                   nil)))
+    (and (res/ok-p r-enc1) (res/ok-p r-enca)
+         (fx= rc1 (u8-vec-len b1)) (fx= w1 6) (fx= h1 4) (fx= f1 1)
+         (fx= rca (u8-vec-len ba)) (fx= fa 2) (not (fx= (fxand fseena 2) 0))
+         ok-d1
+         (fx= v24 (fx+ 5 sz576))
+         ok-d24)))
+
+;; Spin zero-alloc encode-1x1-into + validate-into for `n` iterations reusing `buf` and `meta`.
+(def- spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (let* (((b1 !u8-vec) (gif/gif-encode-1x1-into (fxand i 255) 128 64 buf 0))
+           ((m1 !i64-vec) (gif/gif-validate-into b1 0 35 0 16 256 4 256 64 16 meta)))
+      (spin-zero-alloc (fx+ i 1) n b1 m1))))
+
+;; Test meta reuse, stale-slot clearing, and 500-iteration zero-alloc spin.
+(def- test-meta-reuse () -> bool
+  (let* ((ok35 (gif/gif-encode-1x1-into 12 34 56 (u8-vec-make 35 170) 0))
+         ((m0 !i64-vec) (gif/gif-validate-into ok35 0 35 0 16 256 4 256 64 16 (gif/gif-meta-new)))
+         (rc0 (gif/gif-meta-rc m0)) (v0 (i64-vec-ref m0 1)) (w0 (i64-vec-ref m0 2))
+         (h0 (i64-vec-ref m0 3)) (f0 (i64-vec-ref m0 4)) (px0 (i64-vec-ref m0 5))
+         (gct0 (i64-vec-ref m0 6)) (lzw0 (i64-vec-ref m0 7)) (fs0 (i64-vec-ref m0 8)) (ce0 (i64-vec-ref m0 9))
+         ;; Error overwrites all 10 slots cleanly
+         ((m1 !i64-vec) (gif/gif-validate-into (u8-from-str "not-a-gif") 0 9 0 16 256 4 256 64 16 m0))
+         (rc1 (gif/gif-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s5 (i64-vec-ref m1 5)) (s9 (i64-vec-ref m1 9))
+         ;; 500-iteration zero-alloc spin
+         ((m2 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 35 170) m1))
+         (rc2 (gif/gif-meta-rc m2)))
+    (and (fx= rc0 35) (fx= v0 89) (fx= w0 1) (fx= h0 1) (fx= f0 1)
+         (fx= px0 1) (fx= gct0 2) (fx= lzw0 2) (fx= fs0 1) (fx= ce0 35)
+         (fx= rc1 -2) (fx= s1 -1) (fx= s5 -1) (fx= s9 -1)
+         (fx= rc2 35)
+         (gif/gif-valid? ok35 0 35 0 16 256 4 256 64 16)
+         (not (gif/gif-valid? (u8-from-str "bad") 0 3 0 16 256 4 256 64 16)))))
+
+;; Zero-alloc GC-stats probe entrypoint (`n` iterations of encode + validate reuse).
+(def gc-probe ((n i64)) -> i64
+  (let* (((buf !u8-vec) (u8-vec-make 35 170))
+         ((meta !i64-vec) (gif/gif-meta-new))
+         ((m1 !i64-vec) (spin-zero-alloc 0 n buf meta)))
+    (gif/gif-meta-rc m1)))
+
+;; Main test suite entry point.
+(def main () -> str
+  (cond
+    ((not (test-primitives-and-errors-1-to-6)) (error "gif_checked_test: primitives / errors -1..-6 failed"))
+    ((not (test-errors-7-to-12)) (error "gif_checked_test: errors -7..-12 failed"))
+    ((not (test-boundaries-and-0xaa-encoders)) (error "gif_checked_test: boundaries / 0xAA encoders failed"))
+    ((not (test-lib-gif-interop)) (error "gif_checked_test: lib/gif.aln bidirectional interop failed"))
+    ((not (test-meta-reuse)) (error "gif_checked_test: meta reuse failed"))
+    (t "GIF_CHECKED_OK ALL_TESTS_PASSED")))

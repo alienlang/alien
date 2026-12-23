@@ -1882,7 +1882,7 @@
 (def- xrt-wave1-dwarf-jobs (repo need-cd env-s)
   (list
     (xrt-mk-job 'temp-cmd "dwarf-debuginfo (-g)" ""
-      (vec repo need-cd "dwarf" (xrt-aln-script repo "tests/dwarf_debuginfo_test.aln" nil) env-s))
+      (vec repo need-cd "dwarf" (xrt-aln-script repo "tests/tooling/dwarf_debuginfo_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p3-dwarf-a64-macho (-g)" ""
       (vec repo need-cd "p3dwarf" (xrt-aln-script repo "tests/compiler/p3_dwarf_a64_macho_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p4-dwarf-locals-inlined (-g)" ""
@@ -1905,7 +1905,7 @@
         (list (cons "PATH" script-path) (cons "ALIEN_TEST_JOBS" nil)) wd nil)
       (xrt-mk-job 'verify-selftest "run_verify --summary-selftest" "" (vec repo need-cd script-path))
       (xrt-mk-job 'dup-defs "no-duplicate-toplevel-defs" "" repo)
-      (xrt-cmd-job "cli-flag-handling" "" (xrt-aln-script repo "tests/t2_cli_flags.aln" nil) env-s wd nil)
+      (xrt-cmd-job "cli-flag-handling" "" (xrt-aln-script repo "tests/tooling/t2_cli_flags.aln" nil) env-s wd nil)
       (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap" "" (vec repo need-cd script-path "wire" "x86-64"))
       (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (aarch64)" "" (vec repo need-cd script-path "wire" "aarch64"))
       (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth" "" (vec repo need-cd script-path "auth" "x86-64"))
@@ -1919,35 +1919,35 @@
       (xrt-mk-job 'temp-cmd "tls-layout-sandbox" ""
         (vec repo need-cd "tlschk" (xrt-aln-script repo "tests/rt3_tls_check.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-selftest" ""
-      (vec repo need-cd "alien-s" (xrt-aln-script repo "tests/run_alien_s_selftest.aln" nil) env-s))
+      (vec repo need-cd "alien-s" (xrt-aln-script repo "tests/alien_s/run_alien_s_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-s2-mmio-test" ""
-      (vec repo need-cd "alien-s-mmio" (xrt-aln-script repo "tests/run_alien_s_s2_mmio_test.aln" nil) env-s))
+      (vec repo need-cd "alien-s-mmio" (xrt-aln-script repo "tests/alien_s/run_alien_s_s2_mmio_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-s2-atomics-test" ""
-      (vec repo need-cd "alien-s-atomics" (xrt-aln-script repo "tests/run_alien_s_s2_atomics_test.aln" nil) env-s))
-    (xrt-cmd-job "alien-s-num-selftest" "" (xrt-aln-script repo "tests/run_alien_s_num_selftest.aln" (list "--use-compiler" "build/alien-compiler"))
+      (vec repo need-cd "alien-s-atomics" (xrt-aln-script repo "tests/alien_s/run_alien_s_s2_atomics_test.aln" nil) env-s))
+    (xrt-cmd-job "alien-s-num-selftest" "" (xrt-aln-script repo "tests/alien_s/run_alien_s_num_selftest.aln" (list "--use-compiler" "build/alien-compiler"))
       env-s wd nil)
-    (xrt-cmd-job "alien-s-lean-extract" "" (xrt-aln-script repo "tests/run_alien_s_lean_extract_test.aln" nil)
+    (xrt-cmd-job "alien-s-lean-extract" "" (xrt-aln-script repo "tests/alien_s/run_alien_s_lean_extract_test.aln" nil)
       env-s wd 180)
     (xrt-mk-job 'temp-cmd "air-selftest" ""
-      (vec repo need-cd "air-st" (xrt-aln-script repo "tests/run_air_selftest.aln" nil) env-s))
+      (vec repo need-cd "air-st" (xrt-aln-script repo "tests/air/run_air_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m1-selftest" ""
-      (vec repo need-cd "air-m1" (xrt-aln-script repo "tests/run_air_m1_selftest.aln" nil) env-s))
+      (vec repo need-cd "air-m1" (xrt-aln-script repo "tests/air/run_air_m1_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m2-selftest" ""
       (vec repo need-cd "air-m2" (xrt-aln-script repo "tests/run_air_m2_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m3-selftest" ""
-      (vec repo need-cd "air-m3" (xrt-aln-script repo "tests/run_air_m3_selftest.aln" nil) env-s))
+      (vec repo need-cd "air-m3" (xrt-aln-script repo "tests/air/run_air_m3_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m4b-selftest" ""
       (vec repo need-cd "air-m4b" (xrt-aln-script repo "tests/run_air_m4b_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m4b-jit-selftest" ""
-      (vec repo need-cd "air-m4b-jit" (xrt-aln-script repo "tests/run_air_m4b_jit_selftest.aln" nil) env-s))
+      (vec repo need-cd "air-m4b-jit" (xrt-aln-script repo "tests/air/run_air_m4b_jit_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m5a-selftest" ""
       (vec repo need-cd "air-m5a" (xrt-aln-script repo "tests/run_air_m5a_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m5b-selftest" ""
-      (vec repo need-cd "air-m5b" (xrt-aln-script repo "tests/run_air_m5b_selftest.aln" nil) env-m5b))
+      (vec repo need-cd "air-m5b" (xrt-aln-script repo "tests/air/run_air_m5b_selftest.aln" nil) env-m5b))
     (xrt-mk-job 'temp-cmd "air-m6-features" ""
-      (vec repo need-cd "air-m6f" (xrt-aln-script repo "tests/air_m6_features_test.aln" nil) env-s))
+      (vec repo need-cd "air-m6f" (xrt-aln-script repo "tests/air/air_m6_features_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m6-selfhost" ""
-      (vec repo need-cd "air-m6s" (xrt-aln-script repo "tests/air_m6_selfhost.aln" nil) env-s))
+      (vec repo need-cd "air-m6s" (xrt-aln-script repo "tests/air/air_m6_selfhost.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p10-autovec-v3" ""
       (vec repo need-cd "p10-autovec-v3" (xrt-aln-script repo "tests/compiler/p10_autovec_v3_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p10-phi-clo-sroa" ""
@@ -2101,9 +2101,9 @@
       #("par-fused-qs-gc64k" "pfqsgc" "tests/compiler/par_fused_qs_gc64k_test.aln")
       #("adler32-vnni-u8-set-u64" "adlu64" "tests/compiler/adler32_vnni_u8_set_u64_test.aln")
       #("uiv2-lut-bce-i32-rng" "uiv2lut" "tests/compiler/uiv2_lut_bce_i32_rng_test.aln")
-      #("opt-notes" "optnotes" "tests/opt_notes_test.aln")
-      #("opt-notes-hot-kernels" "optnoteshk" "tests/opt_notes_hot_kernels_test.aln")
-      #("lean-provenance" "leanprov" "tests/lean_provenance_test.aln")
+      #("opt-notes" "optnotes" "tests/tooling/opt_notes_test.aln")
+      #("opt-notes-hot-kernels" "optnoteshk" "tests/tooling/opt_notes_hot_kernels_test.aln")
+      #("lean-provenance" "leanprov" "tests/tooling/lean_provenance_test.aln")
       #("lean-typed-prelude-simp" "leantyp" "tests/lean_typed/prelude_simp_test.aln")
       #("lean-typed-native" "leantnat" "tests/lean_typed/typed_native_test.aln")
       #("lean-typed-loop-wf" "leantlwf" "tests/lean_typed/loop_wf_test.aln"))
@@ -2140,7 +2140,7 @@
     (list
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
-      (xrt-cmd-job "tooling-harness-check" "" (xrt-aln-script repo "tests/tooling_harness_check.aln" nil) env-s wd nil)
+      (xrt-cmd-job "tooling-harness-check" "" (xrt-aln-script repo "tests/tooling/tooling_harness_check.aln" nil) env-s wd nil)
       (xrt-mk-job 'temp-cmd "node-auth-negative" ""
         (vec repo need-cd "nodeauth" (xrt-sh-script "tests/node_auth_check.sh" nil)
              (list (cons "PATH" script-path) (cons "TARGET" "x86-64"))))
@@ -2159,9 +2159,9 @@
     (xrt-cmd-job "alien-verify --self-test" "" (list "build/alien-verify" "--self-test") env-s wd nil)
     (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
     (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd))
-    (xrt-cmd-job "run_sanitizers_test" "" (xrt-aln-script repo "tests/run_sanitizers_test.aln" nil) env-s wd 600)
+    (xrt-cmd-job "run_sanitizers_test" "" (xrt-aln-script repo "tests/tooling/run_sanitizers_test.aln" nil) env-s wd 600)
     (xrt-cmd-job "fuzz_opt_parity (bounded)" ""
-      (xrt-aln-script repo "tests/fuzz_opt_parity.aln" (list "--per-area" "2" "--batch" "2")) env-s wd 300)
+      (xrt-aln-script repo "tests/air/fuzz_opt_parity.aln" (list "--per-area" "2" "--batch" "2")) env-s wd 300)
     (xrt-cmd-job "with_arena_vec_make_pin_test" ""
       (xrt-aln-script repo "tests/multi_target/with_arena_vec_make_pin_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "dom_prop_ovf_range_pin_test" ""
@@ -2178,7 +2178,7 @@
       (xrt-aln-script repo "tests/pgo/run_pgo_tests.aln" nil) env-s wd 300)
     (xrt-cmd-job "check-test-hygiene" "" (xrt-aln-script repo "tools/scripts/check-test-hygiene.aln" nil) env-s wd nil)
     (xrt-cmd-job "test_lean_extraction_gate" ""
-      (xrt-aln-script repo "tests/test_lean_extraction_gate.aln" nil) env-s wd nil)
+      (xrt-aln-script repo "tests/tooling/test_lean_extraction_gate.aln" nil) env-s wd nil)
     (xrt-cmd-job "render_iteration_gif --check" ""
       (xrt-aln-script repo "bench/touch/render_iteration_gif.aln" (list "--check")) env-s wd nil)
     (xrt-cmd-job "sync-doc-links --check" "" (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) env-s wd nil)

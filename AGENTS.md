@@ -48,7 +48,7 @@ Full rationale: [`docs/designs/compiler/refactoring-plan.md`](docs/designs/compi
 - **Ratchet (`tools/size_ratchet.sexp`) & Waivers:** Sorted one-entry-per-line ceilings `(files ("path" ceiling) ...)` and `(funcs ("path" scope "lowercase-name" ceiling) ...)` with `scope` in `top`, `(mod "M")`, `(impl "T" "Ty")`, `(mod-impl "M" "T" "Ty")`. Fixed `(caps ...)` never loosen, no new entries may be added, and Phase 0 fails on stale or now-under-cap entries (remove them in the same commit).
   - Mechanical splits (`tools/scripts/split-file.aln`) re-key grandfathered entries only via the checked-in split manifest with `new-ceiling <= old-ceiling`, the same entry count, and a non-increasing sum.
   - Decompose by default; only purely declarative data/prelude/test tables that cannot reasonably go below 150 LOC (and still fit the file cap) may carry `;; lint:allow-long-fn <non-empty reason>` inside their contiguous `;;` docblock (a blank line breaks attachment; an empty reason fails) plus a reviewer-justified `(max-waivers N)` increment.
-- **Module Lists:** Update single-line `Makefile` `COMPILER_MODULES` together with `xat-compiler-modules`, `xac-compiler-modules`, `xrt-compiler-modules`, `tests/run_air_m5b_selftest.aln`, and `tests/run_alien_s_num_selftest.aln` in the same commit.
+- **Module Lists:** Update single-line `Makefile` `COMPILER_MODULES` together with `xat-compiler-modules`, `xac-compiler-modules`, `xrt-compiler-modules`, `tests/air/run_air_m5b_selftest.aln`, and `tests/alien_s/run_alien_s_num_selftest.aln` in the same commit.
 
 ## Alien Coding Essentials
 

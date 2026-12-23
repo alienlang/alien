@@ -1197,7 +1197,7 @@ test-dw-stream: $(ML_DW_STREAM_DEPS)
 		printf '[SKIP] test-dw-stream: requires %s%s, build/alien, and build/alien-run\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, and ar)'; \
 	else \
 		CC=$(ML_CC_Q) ALIEN_BIN="$(ALIEN_DW_TEST_COMPILER)" ALIEN_ML_RT_LIBDIR="$(abspath $(ML_RT_BUILD))" \
-			build/alien-run --lib-dir lib tests/ml/m15_dw_stream_ffi_test.aln; \
+			build/alien-run --lib-dir lib tests/ml/ffi/m15_dw_stream_ffi_test.aln; \
 	fi
 	@set -eu; P=$(ML_CC_PARSE_Q); \
 	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
@@ -1216,7 +1216,7 @@ test-dw-stream: $(ML_DW_STREAM_DEPS)
 			'_Static_assert(sizeof(RtFfiDwBatch) == 16 && offsetof(RtFfiDwBatch, sequence) == 0 && offsetof(RtFfiDwBatch, sparse_ids) == 8, "ALDW batch layout");' \
 			| $(CC) -std=c11 -I$(ML_RT_DIR) -fsyntax-only -x c -; \
 		for t in dw_stream_ffi_test dw_stream_ffi_fork_test; do \
-			"$(ALIEN_DW_TEST_COMPILER)" --target "$(ML_LEAF_TARGET)" --lib-dir lib --file tests/ml/$$t.aln --out-obj "$$tmp/$$t.o"; \
+			"$(ALIEN_DW_TEST_COMPILER)" --target "$(ML_LEAF_TARGET)" --lib-dir lib --file tests/ml/ffi/$$t.aln --out-obj "$$tmp/$$t.o"; \
 			$(CC) "$$tmp/$$t.o" "$(abspath $(ML_RT_BUILD))/libalien_ml_rt.so" -Wl,-rpath,"$(abspath $(ML_RT_BUILD))" -o "$$tmp/$$t" -pthread -ldl -lm; \
 		done; \
 		export LD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))" DYLD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))"; \
@@ -1247,16 +1247,16 @@ test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIV
 	@set -eu; bdir=$$(mktemp -d build/.ml-serve-test.XXXXXX); \
 	trap 'rm -rf -- "$$bdir"' EXIT; \
 	$(MAKE) -C ext/ml/serve BUILD_DIR="$$PWD/$$bdir" test-host
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m15_wave3_fs_leaves_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/core/m15_wave3_fs_leaves_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); \
 	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
 		printf '[FAIL] test-ml-serve: invalid CC: %s\n' "$${P#ERR:}" >&2; \
 		exit 1; \
 	elif [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "1" ]; then \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m18_wave5_dlpack_fs_test.aln; \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/ffi/m18_wave5_dlpack_fs_test.aln; \
 	else \
 		printf '[SKIP] test-ml-serve: %s%s not found; skipping live libalien_ml_rt.so DLPack integration\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, or ar)'; \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m18_wave5_dlpack_fs_test.aln; \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/ffi/m18_wave5_dlpack_fs_test.aln; \
 	fi
 	build/alien --acr -O2 --lib-dir lib --file tests/ml/alien_serve_e2e_test.aln --run main
 
@@ -1265,7 +1265,7 @@ test-ml-train: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	$(MAKE) -C ext/ml test-bmm-ex; \
 	$(MAKE) -C ext/ml test-pinned-async-lt; \
 	$(MAKE) -C ext/ml/train c11-check host-whitebox ALIEN="$$PWD/build/alien" ALIEN_RUN="$$PWD/build/alien-run" ALIEN_IR_VERIFY="$$PWD/build/alien-ir-verify" test-pure-aln; \
-	build/alien-run --lib-dir lib tests/ml/m37_train_cuda_pure_aln_test.aln
+	build/alien-run --lib-dir lib tests/ml/llm/m37_train_cuda_pure_aln_test.aln
 
 # Optional CUDA gate. Check shipped PTX images even when a generator is unavailable or drifts.
 ptx-check: build/alien-run
@@ -1275,19 +1275,19 @@ ptx-check: build/alien-run
 	exit $$status
 
 test-ml-vulkan: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m15_wave3_fs_leaves_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/core/m15_wave3_fs_leaves_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); \
 	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
 		printf '[FAIL] test-ml-vulkan: invalid CC: %s\n' "$${P#ERR:}" >&2; \
 		exit 1; \
 	elif [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "1" ]; then \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m18_wave5_dlpack_fs_test.aln; \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/ffi/m18_wave5_dlpack_fs_test.aln; \
 	else \
 		printf '[SKIP] test-ml-vulkan: %s%s not found; skipping live libalien_ml_rt.so DLPack integration\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, or ar)'; \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m18_wave5_dlpack_fs_test.aln; \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/ffi/m18_wave5_dlpack_fs_test.aln; \
 	fi
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m13_vulkan_ml_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/p8_vulkan_rt_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/cpu/p8_vulkan_rt_test.aln
 
 # Supports both relative and absolute ML_RT_BUILD; rejects any symlinked directory component, source input,
 # or generated header BEFORE staging, writing, or consuming (never resolves symlinks through `cd -P`).
@@ -1963,7 +1963,7 @@ PURE_ALN_GPU_RUN_SH = _pg_flags="$(PURE_ALN_GPU_FLAGS)"; if [ -n "$(PURE_ALN_GPU
 test-ml-cpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	out=$$(build/alien --lib-dir lib -O1 --file tests/ml/m15_model_detect_and_size_test.aln --run main 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
+	out=$$(build/alien --lib-dir lib -O1 --file tests/ml/llm/m15_model_detect_and_size_test.aln --run main 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
 	printf '%s\n' "$$out" | grep -v '^\[PASS\]' || true; \
 	printf '%s\n' "$$out" | grep -q '^M15_MODEL_DETECT_AND_SIZE_PASSED$$' || { echo "ERROR: m15 model detect & size suite failed" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tools/scripts/check-ml-rt-size.aln --check $(if $(filter 1,$(ML_RT_PACK_PTX)),--require-packed); \
@@ -2026,7 +2026,7 @@ check-diffusion: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	if command -v cc >/dev/null 2>&1; then \
 	  $(MAKE) -C ext/ml/diffusion test-host test-aln test-interpose; \
-	  ./build/alien-run --lib-dir lib tests/ml/m36_diffusion_cuda_pure_aln_test.aln; \
+	  ./build/alien-run --lib-dir lib tests/ml/llm/m36_diffusion_cuda_pure_aln_test.aln; \
 	else \
 	  echo "[SKIP] check-diffusion host/aln/m36: cc not found in PATH"; \
 	fi; \
@@ -2096,7 +2096,7 @@ verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-l
 # Run C11 sanitizer gate (-Wall -Wextra -Werror + ASan+UBSan, trapping UBSan, and Valgrind on stage0_vm.c, AlienTouch core & ml_mobile units).
 SAN_STRICT_FLAG ?=
 test-sanitizers: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/run_sanitizers_test.aln $(SAN_STRICT_FLAG)
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/run_sanitizers_test.aln $(SAN_STRICT_FLAG)
 
 # Run the opt-in ACR (Alien Concurrent Runtime) x86-64 test, fairness ablation, parity & scale suite.
 # Override ACR_STRICT_FLAG=--strict to also fail on optional host-tool sub-check skips (e.g. gdb, OpenSSL 3.5+).
@@ -4001,7 +4001,7 @@ air-m2-selftest: build/alien-compiler build/alien-compiler-selftest build/alien 
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m2_selftest.aln
 
 air-m3-selftest: build/alien-compiler build/alien-compiler-selftest build/alien build/alien-air-eval build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m3_selftest.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air/run_air_m3_selftest.aln
 
 air-m4b-selftest: build/alien-compiler build/alien-compiler-selftest build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_selftest.aln
@@ -4009,21 +4009,21 @@ air-m4b-selftest: build/alien-compiler build/alien-compiler-selftest build/alien
 # x86-64 W^X JIT gate: live JIT/sandboxes/defmacro, CLI --jit-aln (x86-64 + aarch64 via qemu-aarch64), PT_NOTE
 # capability checks, and the compiler self-hosting defmacro to a fixed point
 air-m4b-jit-selftest: build/alien-compiler build/alien-compiler-selftest build/alien build/alien-run build/xa_cli_all.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_jit_selftest.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air/run_air_m4b_jit_selftest.aln
 
 air-m5a-selftest: build/alien-compiler build/alien-compiler-selftest build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m5a_selftest.aln
 
 air-m5b-selftest: build/alien-compiler build/alien build/alien-link build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m5b_selftest.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air/run_air_m5b_selftest.aln
 
 # Feature checks: contracts/trace/profile/driver flags/XAO7/stage0 entry
 air-m6-selftest: build/alien-compiler build/alien build/alien-link build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_features_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air/air_m6_features_test.aln
 
 # Self-host: exact Stage-2 == Stage-3 plus Stage-2 manifest/daemon/profile/trace/contracts
 air-m6-selfhost: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_selfhost.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air/air_m6_selfhost.aln
 
 # Run the consolidated full verification gate (test + examples + test-db-mobile + verify + stage0-smoke, zero duplicate
 # runs): the W7 vector check, `alien-runner all` (test + examples + one core run_verify.aln reusing the test-wave
@@ -4272,8 +4272,8 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
-	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean --jobs "$(VERIFY_JOBS)" "$$@"; \
-	build/alien-run --lib-dir lib tests/ml/pure_aln_gpu_bridge_test.aln --require-lean "$$@"
+	build/alien-run --lib-dir lib tests/ml/core/m13_lean_ml_proofs_test.aln --require-lean --jobs "$(VERIFY_JOBS)" "$$@"; \
+	build/alien-run --lib-dir lib tests/ml/gpu/pure_aln_gpu_bridge_test.aln --require-lean "$$@"
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN=$(LEAN) build/alien-run --lib-dir lib tests/ml/pure_aln_gpu_sm90a_bridge_test.aln --require-lean
 
@@ -4328,7 +4328,7 @@ verify-vlm: build/alien-compiler build/alien build/alien-run build/alien-ir-veri
 	  echo "[SKIP] verify-vlm FFI import check: nm not found"; \
 	fi; \
 	build/alien-run --lib-dir lib bench/verify/vlm/run_vlm_host_gates.aln; \
-	build/alien-run --lib-dir lib tests/ml/m35_vlm_cuda_pure_aln_test.aln
+	build/alien-run --lib-dir lib tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln
 
 
 # Verify AlienDW-GPU Init-only Lean 4 proofs, 3-way C11/Alien/Lean planner parity, and FFI ABI check.
@@ -4360,7 +4360,7 @@ verify-provenance: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit; \
-	build/alien-run --lib-dir lib tests/lean_provenance_test.aln
+	build/alien-run --lib-dir lib tests/tooling/lean_provenance_test.aln
 
 verify: all verify-acr verify-tv verify-ml verify-moe verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tar-checked verify-zip-checked verify-gzip-checked verify-xaoa-checked verify-gif-checked verify-wav-checked verify-bmp-checked verify-webp-checked verify-zstd-checked verify-lz4-checked verify-flac-checked verify-jpeg-checked verify-bzip2-checked verify-xz-checked verify-ttf-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm verify-dw-gpu verify-typed-support verify-typed-pilot verify-provenance
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
@@ -4374,12 +4374,12 @@ bench: all
 
 # Build and run all pure-Lisp showcase examples and beginner tutorial lessons (checks tutorial views before any render)
 examples: build/alien-compiler tools
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tutorial_examples_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/tutorial_examples_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner examples
 
 # Run all 7 beginner tutorial lessons, --caps none isolation, --verify-native, and byte-exact rendered view checks
 test-tutorial: build/alien-compiler build/alien build/alien-run build/alien-render build/alien-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tutorial_examples_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/tutorial_examples_test.aln
 
 # Cold first-time Stage-0 bootstrap on a fresh Linux x86-64 host. EXCEPTION to the kernel-only rule for the compiler: it needs a C11
 # compiler ($(CC)) + libm once to build tools/bootstrap/stage0_vm.c; after Stage-1 no gcc/as/ld/libc/Python is ever used.
@@ -4416,9 +4416,9 @@ bootstrap: build src/xa_compiler_all.aln
 	$(MAKE) NO_CACHE=1 COMPILER=build/alien-compiler tools
 endif
 
-# Build stage0_vm into a session-unique scratch dir and run tests/stage0_t15_smoke.aln plus every
-# tests/stage0_t18*_parse.aln and tests/stage0_t21*_parse.aln against its expected output, then every
-# tests/stage0_t21*_reject_*.aln as a separate negative run that must exit nonzero with its `;; Expected error:` text
+# Build stage0_vm into a session-unique scratch dir and run tests/stage0/stage0_t15_smoke.aln plus every
+# tests/stage0/stage0_t18*_parse.aln and tests/stage0/stage0_t21*_parse.aln against its expected output, then every
+# tests/stage0/stage0_t21*_reject_*.aln as a separate negative run that must exit nonzero with its `;; Expected error:` text
 # (prints [SKIP] when no C compiler is present).
 stage0-smoke:
 	@set -eu; PATH="$$HOME/.local/bin:$$PATH"; \
@@ -4446,12 +4446,12 @@ stage0-smoke:
 		fi; \
 		echo "[PASS] stage0-smoke: $$f"; \
 	}; \
-	run_one tests/stage0_t15_smoke.aln; \
-	for f in tests/stage0_t18*_parse.aln tests/stage0_t21*_parse.aln; do \
+	run_one tests/stage0/stage0_t15_smoke.aln; \
+	for f in tests/stage0/stage0_t18*_parse.aln tests/stage0/stage0_t21*_parse.aln; do \
 		[ -f "$$f" ] || continue; \
 		run_one "$$f"; \
 	done; \
-	for f in tests/stage0_t21*_reject_*.aln; do \
+	for f in tests/stage0/stage0_t21*_reject_*.aln; do \
 		[ -f "$$f" ] || continue; \
 		want=$$(sed -n 's/^;; Expected error: //p' "$$f" | head -n 1); \
 		[ -n "$$want" ] || { echo "[FAIL] stage0-smoke: no expected error for $$f" >&2; exit 1; }; \

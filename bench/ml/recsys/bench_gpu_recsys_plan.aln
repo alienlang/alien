@@ -18,7 +18,7 @@
 ;;;   build/alien-run -O2 bench/ml/recsys/bench_gpu_recsys_plan.aln \
 ;;;       --py <python-with-torch> [--reps 5] [--iters 50] [--rows 20000] [--out results.json]
 ;;; (or set ALIEN_BENCH_PY). --parity-only 1 runs just the PyTorch parity checks (used by
-;;; tests/ml/m12_gpu_plan_recsys_test.aln). The Alien daemon is built from this tree (rt-build-daemon).
+;;; tests/ml/recsys/m12_gpu_plan_recsys_test.aln). The Alien daemon is built from this tree (rt-build-daemon).
 
 (import str :as strx)
 (import sh :as sh)

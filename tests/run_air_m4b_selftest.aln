@@ -3005,9 +3005,9 @@ send_wire_file \"done.bin\" 0
                  (t
                   (check-data-diff-o2-modes ctx x64-bin a64-bin elf-out (cdr modes) (fx+ pass1 1))))))))))))
 
-;; Runs tests/alien_s_data_diff.aln at -O1 and -O2 (default + GC64K) and rt_b_u8_vec_find sandbox fuel live check.
+;; Runs tests/alien_s/alien_s_data_diff.aln at -O1 and -O2 (default + GC64K) and rt_b_u8_vec_find sandbox fuel live check.
 (def- sec-13-typed-s-data-and-fuel (ctx pass) (!io !fs !exec)
-  (let ((d1 (diff-file-dual ctx "typed_s_data_diff" "tests/alien_s_data_diff.aln" nil)))
+  (let ((d1 (diff-file-dual ctx "typed_s_data_diff" "tests/alien_s/alien_s_data_diff.aln" nil)))
     (if (not (car d1))
       (cons nil (cadr d1))
       (let ((elf-rc (cadr d1))
@@ -3043,14 +3043,14 @@ send_wire_file \"done.bin\" 0
                     st-a64
                     (let ((pass3 (cdr st-a64))
                           (co-elf (compile-alien ctx (list "--lib-dir" "lib" "-O2")
-                                                 "tests/alien_s_data_diff.aln" "typed_s_data_diff_o2.x64")))
+                                                 "tests/alien_s/alien_s_data_diff.aln" "typed_s_data_diff_o2.x64")))
                       (if (not (car co-elf))
                         co-elf
                         (let ((co-x64 co-elf))
                           (if (not (car co-x64))
                             co-x64
                             (let ((co-a64 (compile-alien ctx (list "--lib-dir" "lib" "--target" "aarch64-linux" "-O2")
-                                                         "tests/alien_s_data_diff.aln" "typed_s_data_diff_o2.a64")))
+                                                         "tests/alien_s/alien_s_data_diff.aln" "typed_s_data_diff_o2.a64")))
                               (if (not (car co-a64))
                                 co-a64
                                 (let ((ro-elf (run-ok "typed_s_data_diff -O2" (list (cdr co-elf)))))
@@ -3324,7 +3324,7 @@ send_wire_file \"done.bin\" 0
          (w (ctx-w ctx))
          (drv-src (write-src ctx "fbip_arena_drv_all.aln"
                     (bytes-concat (list (read-file "src/xa_compiler_all.aln")
-                                        (read-file "tests/air_fbip_arena_drv.aln")))))
+                                        (read-file "tests/air/air_fbip_arena_drv.aln")))))
          (drv-bin (sh/path-join w "fbip_arena_drv"))
          (m4b-bin (sh/path-join w "fbip_arena.x64"))
          (c-drv (run-ok "fbip_arena_drv compile"

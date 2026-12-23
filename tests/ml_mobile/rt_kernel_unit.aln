@@ -1,7 +1,7 @@
 ;;; tests/ml_mobile/rt_kernel_unit.aln -- Native Alien FFI unit-test harness for scalar Layout-1/Layout-2
 ;;; quantization parity (--layout1, --l2-pad) and ampk_sample_core oracle/greedy-fast-path checks (--sample).
 ;;; Compiled natively and linked against ext/ml_mobile/*.o by tests/ml_mobile/test_runtime.aln and
-;;; tests/run_sanitizers_test.aln (ASan/UBSan-trap/Valgrind). All C-facing buffers use exact-size libc
+;;; tests/tooling/run_sanitizers_test.aln (ASan/UBSan-trap/Valgrind). All C-facing buffers use exact-size libc
 ;;; calloc/free so ASan, LeakSanitizer, and Valgrind catch every 1-byte out-of-bounds read or write.
 
 (import ml_mobile.ref_numerics :as rn)

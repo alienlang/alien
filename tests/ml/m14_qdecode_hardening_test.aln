@@ -3,7 +3,7 @@
 ;;; 1. C harnesses under ASan + UBSan with FP traps ([SKIP] without a sanitizer-capable C compiler):
 ;;;    tests/ml/m14_qdecode_hardening_test.c (fp16 scales that round to zero or overflow, quiet and
 ;;;    signaling NaN rows, rt_qd_rne saturation, extents near INT64_MAX) and
-;;;    tests/ml/m14_qdecode_ffi_leak_cabi_test.aln (the QGEMM scratch belongs to the session, not an exiting thread).
+;;;    tests/ml/ffi/m14_qdecode_ffi_leak_cabi_test.aln (the QGEMM scratch belongs to the session, not an exiting thread).
 ;;; 2. Hostile GGUF headers: an array count, a string length and a tensor offset that would wrap a 61-bit
 ;;;    fixnum sum, u64 fields at or above 2^60, an array byte count beyond the fixnums, and a 2^30 alignment
 ;;;    all fail with "gguf:" errors; 50,000 seeded mutations of a valid file either parse with every tensor
@@ -159,7 +159,7 @@
              (cabi-o (sh/path-join dir "m14_qdecode_ffi_leak_cabi.o"))
              (_ws (write-file shim-c (ffi-leak-shim-src)))
              (ro (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file"
-                                    "tests/ml/m14_qdecode_ffi_leak_cabi_test.aln" "--out-obj" cabi-o) ""))
+                                    "tests/ml/ffi/m14_qdecode_ffi_leak_cabi_test.aln" "--out-obj" cabi-o) ""))
              (_co (check (cat "build m14_qdecode_ffi_leak_cabi_test.aln: " (at ro 1) (at ro 2)) (fx= (at ro 0) 0))))
         (run-ffi-leak-valgrind! plain-cc dir shim-c cabi-o leaves)
         (if (equal san-cc "")

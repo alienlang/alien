@@ -1,0 +1,140 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/m14_shampoo_standalone_ffi_test.aln
+;;; Alien FFI runner for tests/ml/ffi/m14_shampoo_cabi_test.aln (ext/ml/rt_cuda_shampoo.h).
+;;; Replaces ext/ml/test_rt_cuda_shampoo.c; validates all CLI options upfront and fails closed on
+;;; explicit modes or invalid compiler config. For raw --dump-ptx output with strict fd-1 ENOSPC/EPIPE
+;;; propagation, invoke the compiled runner binary directly (alien-run captures and relays stdout):
+;;;   SHBIN=$(./build/alien-run --build-only --lib-dir lib tests/ml/ffi/m14_shampoo_standalone_ffi_test.aln)
+;;;   "$SHBIN" --dump-ptx
+
+(import sh :as sh)
+(import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
+
+;; Validates every CLI argument upfront without short-circuiting: returns (ok? . (dump-ptx? . explicit-mode?)).
+(def- validate-cli-args ((xs (list str)) (dump? bool) (expl? bool)) -> (pair bool (pair bool bool)) !io
+  (if (null xs)
+    (cons t (cons dump? expl?))
+    (let ((a (car xs)))
+      (cond
+        ((equal a "--dump-ptx") (validate-cli-args (cdr xs) t t))
+        ((equal a "--bench") (validate-cli-args (cdr xs) dump? t))
+        ((equal a "--require-gpu") (validate-cli-args (cdr xs) dump? t))
+        (t (progn (print-err (cat "unknown option: " a)) (cons nil (cons nil t))))))))
+
+;; Thin static-inline forwarder exposing ext/ml/rt_cuda_shampoo.h functions to Alien with ABI layout asserts.
+(def- shampoo-abi-shim-src () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include \"rt_cuda_shampoo.h\""
+      "#include <stddef.h>"
+      "#include <stdio.h>"
+      "#include <time.h>"
+      "_Static_assert(sizeof(rt_adam_clippy_options_t) == 40, \"adam opts size\");"
+      "_Static_assert(offsetof(rt_adam_clippy_options_t, step) == 32, \"adam step offset\");"
+      "_Static_assert(sizeof(rt_adam_clippy_v3_options_t) == 48, \"adam v3 opts size\");"
+      "_Static_assert(offsetof(rt_adam_clippy_v3_options_t, base) == 0, \"adam v3 base offset\");"
+      "_Static_assert(offsetof(rt_adam_clippy_v3_options_t, base.step) == 32, \"adam v3 step offset\");"
+      "_Static_assert(offsetof(rt_adam_clippy_v3_options_t, flags) == 40, \"adam v3 flags offset\");"
+      "_Static_assert(offsetof(rt_adam_clippy_v3_options_t, reserved) == 44, \"adam v3 reserved offset\");"
+      "_Static_assert(sizeof(rt_shampoo_options_t) == 28, \"shampoo opts size\");"
+      "_Static_assert(offsetof(rt_shampoo_options_t, graft) == 20, \"shampoo graft offset\");"
+      "_Static_assert(offsetof(rt_shampoo_options_t, root_iterations) == 24, \"shampoo iters offset\");"
+      "static int32_t g_dev_fault = 0;"
+      "void sh_abi_set_dev_fault(int32_t mode) { g_dev_fault = mode; }"
+      "uint32_t sh_abi_fmaf_bits(uint32_t a, uint32_t b, uint32_t c) { return rt_shampoo_f32_bits(fmaf(rt_shampoo_bits_f32(a), rt_shampoo_bits_f32(b), rt_shampoo_bits_f32(c))); }"
+      "uint32_t sh_abi_sqrtf_bits(uint32_t a) { return rt_shampoo_f32_bits(sqrtf(rt_shampoo_bits_f32(a))); }"
+      "double sh_abi_now_sec(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }"
+      "int32_t sh_abi_dump_ptx(void) { return (fputs(rt_shampoo_ptx, stdout) == EOF || fflush(stdout) != 0) ? -1 : 0; }"
+      "uint32_t sh_abi_narrow(uint32_t b, int32_t dt) { return (uint32_t)rt_shampoo_narrow(rt_shampoo_bits_f32(b), (rt_shampoo_dtype_t)dt); }"
+      "uint32_t sh_abi_read(const void *p, size_t i, int32_t dt) { return rt_shampoo_f32_bits(rt_shampoo_read(p, i, (rt_shampoo_dtype_t)dt)); }"
+      "int32_t sh_abi_open(rt_cuda_shampoo_t **o, int32_t dev) { return (int32_t)rt_cuda_shampoo_open(o, dev); }"
+      "void sh_abi_close(rt_cuda_shampoo_t *cu) { rt_cuda_shampoo_close(cu); }"
+      "int32_t sh_abi_lt_open(rt_cuda_shampoo_t *cu) { return (int32_t)rt_shampoo_lt_open(cu); }"
+      "int32_t sh_abi_sync(rt_cuda_shampoo_t *cu) { return (int32_t)rt_cuda_shampoo_sync(cu); }"
+      "uint64_t sh_abi_dev_buf(rt_cuda_shampoo_t *cu, const void *d, size_t n) {"
+      "  if (g_dev_fault == 1) { return 0; } if (g_dev_fault == 3) { return UINT64_C(0xb400000000012340); }"
+      "  CUdeviceptr p = 0; if (!cu || cu->cuMemAlloc_v2(&p, n) != CUDA_SUCCESS) { return 0; }"
+      "  if (d && cu->cuMemcpyHtoD_v2(p, d, n) != CUDA_SUCCESS) { cu->cuMemFree_v2(p); return 0; } return (uint64_t)p; }"
+      "int32_t sh_abi_htod(rt_cuda_shampoo_t *cu, uint64_t dst, const void *src, size_t n) { return cu->cuMemcpyHtoD_v2((CUdeviceptr)dst, src, n) == CUDA_SUCCESS ? 0 : -1; }"
+      "int32_t sh_abi_download(rt_cuda_shampoo_t *cu, void *out, uint64_t from, size_t n) {"
+      "  if (rt_cuda_shampoo_sync(cu) != RT_SHAMPOO_OK) { return -1; }"
+      "  return cu->cuMemcpyDtoH_v2(out, (CUdeviceptr)from, n) == CUDA_SUCCESS ? 0 : -1; }"
+      "int32_t sh_abi_dev_free(rt_cuda_shampoo_t *cu, uint64_t p) {"
+      "  if (g_dev_fault == 2) { return -1; } if (g_dev_fault == 3) { return p == UINT64_C(0xb400000000012340) ? 0 : -1; }"
+      "  return (!p || (cu && cu->cuMemFree_v2((CUdeviceptr)p) == CUDA_SUCCESS)) ? 0 : -1; }"
+      "int32_t sh_abi_cpu_adam(float *w, uint16_t *sh, const void *g, float *m, float *v, float *pk, size_t n, int32_t dt, const rt_adam_clippy_options_t *o) {"
+      "  return (int32_t)rt_cpu_adam_clippy_step(w, sh, g, m, v, pk, n, (rt_shampoo_dtype_t)dt, o); }"
+      "int32_t sh_abi_cuda_adam(rt_cuda_shampoo_t *cu, uint64_t w, uint64_t sh, uint64_t g, uint64_t m, uint64_t v, uint64_t pk, size_t n, int32_t dt, const rt_adam_clippy_options_t *o) {"
+      "  return (int32_t)rt_cuda_adam_clippy_step(cu, w, sh, g, m, v, pk, n, (rt_shampoo_dtype_t)dt, o); }"
+      "int32_t sh_abi_cpu_adam_v3(float *w, uint16_t *sh, const void *g, float *m, float *v, float *pk, size_t n, int32_t dt, const rt_adam_clippy_v3_options_t *o) {"
+      "  return (int32_t)rt_cpu_adam_clippy_v3_step(w, sh, g, m, v, pk, n, (rt_shampoo_dtype_t)dt, o); }"
+      "int32_t sh_abi_cuda_adam_v3(rt_cuda_shampoo_t *cu, uint64_t w, uint64_t sh, uint64_t g, uint64_t m, uint64_t v, uint64_t pk, size_t n, int32_t dt, const rt_adam_clippy_v3_options_t *o) {"
+      "  return (int32_t)rt_cuda_adam_clippy_v3_step(cu, w, sh, g, m, v, pk, n, (rt_shampoo_dtype_t)dt, o); }"
+      "int32_t sh_abi_cuda_norm(rt_cuda_shampoo_t *cu, uint64_t out, uint64_t g, size_t n, int32_t dt) { return (int32_t)rt_cuda_grad_norm_sq(cu, out, g, n, (rt_shampoo_dtype_t)dt); }"
+      "int32_t sh_abi_cpu_root(float *x, const float *a, uint32_t n, uint32_t p, uint32_t it) { return (int32_t)rt_cpu_shampoo_inv_root_f32(x, a, n, p, it); }"
+      "int32_t sh_abi_cuda_root(rt_cuda_shampoo_t *cu, uint64_t x, uint64_t a, uint32_t n, uint32_t p, uint32_t it) { return (int32_t)rt_cuda_coupled_newton_schulz_inv_root(cu, x, a, n, p, it); }"
+      "int32_t sh_abi_state_init(rt_cuda_shampoo_state_t **o, rt_cuda_shampoo_t *cu, uint32_t r, uint32_t c, uint32_t b, uint32_t rk, uint32_t w) { return (int32_t)rt_shampoo_state_init(o, cu, r, c, b, rk, w); }"
+      "void sh_abi_state_destroy(rt_cuda_shampoo_state_t *s) { rt_shampoo_state_destroy(s); }"
+      "int32_t sh_abi_cpu_step(rt_cuda_shampoo_state_t *s, float *w, const float *g, const rt_shampoo_options_t *o) { return (int32_t)rt_cpu_shampoo_step(s, w, g, o); }"
+      "int32_t sh_abi_cuda_step(rt_cuda_shampoo_state_t *s, uint64_t w, uint64_t g, const rt_shampoo_options_t *o) { return (int32_t)rt_cuda_shampoo_step(s, w, g, o); }"
+      "int32_t sh_abi_cpu_sparse(void *w, float *a, const uint32_t *i, const void *g, uint32_t r, uint32_t c, uint32_t t, int32_t wt, int32_t gt, uint32_t lr, uint32_t eps, uint32_t wd) {"
+      "  return (int32_t)rt_cpu_rowwise_adagrad(w, a, i, g, r, c, t, (rt_shampoo_dtype_t)wt, (rt_shampoo_dtype_t)gt, rt_shampoo_bits_f32(lr), rt_shampoo_bits_f32(eps), rt_shampoo_bits_f32(wd)); }"
+      "int32_t sh_abi_cuda_sparse(rt_cuda_shampoo_t *cu, uint64_t w, uint64_t a, uint64_t i, uint64_t g, uint32_t r, uint32_t c, uint32_t t, int32_t wt, int32_t gt, uint32_t lr, uint32_t eps, uint32_t wd) {"
+      "  return (int32_t)rt_cuda_rowwise_adagrad_sparse(cu, w, a, i, g, r, c, t, (rt_shampoo_dtype_t)wt, (rt_shampoo_dtype_t)gt, rt_shampoo_bits_f32(lr), rt_shampoo_bits_f32(eps), rt_shampoo_bits_f32(wd)); }")
+    "\n"))
+
+;; Compiles and executes m14_shampoo_cabi_test inside tmp, forwarding args and propagating stdout write errors.
+(def- run-suite! ((cc-cmd (list str)) (alien str)
+                  (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str))
+                  (tmp str) (args (list str)) (raw-out? bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((shim-c (sh/path-join tmp "shampoo_abi.c"))
+         (shim-o (sh/path-join tmp "shampoo_abi.o"))
+         (test-o (sh/path-join tmp "m14_shampoo_cabi_test.o"))
+         (test-bin (sh/path-join tmp "m14_shampoo_cabi_test"))
+         (w4a-r (rb/emit-ptx-overlays-into "." tmp "w4a"))
+         (_w4ok (if (eq (car w4a-r) 'ok) t (error (cat "m14_shampoo_standalone_ffi_test: W4A leaves failed: " (str (cdr w4a-r))))))
+         (w4a-flags (cdr w4a-r))
+         (_w (write-file shim-c (shampoo-abi-shim-src)))
+         (ok-build (ch/compile-and-link-cabi!
+                     cc-cmd alien "lib" shim-c shim-o
+                     "tests/ml/ffi/m14_shampoo_cabi_test.aln" test-o test-bin
+                     cppf cf ldf ldlibs (list "-Iext/ml" (car w4a-flags))
+                     (cdr w4a-flags) (list "-pthread" "-ldl" "-lm"))))
+    (if (not ok-build)
+      nil
+      (let* ((run (sh/exec-cmd (cons test-bin args) ""))
+             (io-ok (ch/emit-child-io! (at run 1) (at run 2) raw-out?)))
+        (if (not io-ok)
+          (progn (print-err "[FAIL] m14_shampoo_standalone_ffi_test: stdout write failed") nil)
+          (fx= (at run 0) 0))))))
+
+;; Entrypoint: validates flags upfront and runs the standalone Shampoo/AdamClippy/Adagrad suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (let ((av (sys-argv))) (if (pairp av) (cdr av) nil)))
+         (vr (validate-cli-args args nil nil))
+         (args-ok (car vr))
+         (dump-ptx? (car (cdr vr)))
+         (explicit? (cdr (cdr vr))))
+    (if (not args-ok)
+      1
+      (match (ch/resolve-cc-cmd "SHAMPOO")
+        ((ch/CcErr msg) (print-err (cat "[FAIL] m14_shampoo_standalone_ffi_test: " msg)) 1)
+        ((ch/CcMissing reason)
+         (if explicit?
+           (progn (print-err (cat "[FAIL] m14_shampoo_standalone_ffi_test: explicit CLI mode requires C11 compiler (" reason ")")) 1)
+           (progn (print (cat "[SKIP] m14_shampoo_standalone_ffi_test: " reason)) 0)))
+        ((ch/CcOk cc-cmd)
+         (match (ch/resolve-flag-quad "SHAMPOO")
+           ((ch/FlagsErr msg) (print-err (cat "[FAIL] m14_shampoo_standalone_ffi_test: " msg)) 1)
+           ((ch/FlagsOk cppf cf ldf ldlibs)
+            (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien")))
+              (if (null alien)
+                (if explicit?
+                  (progn (print-err "[FAIL] m14_shampoo_standalone_ffi_test: explicit CLI mode requires alien binary") 1)
+                  (progn (print "[SKIP] m14_shampoo_standalone_ffi_test: alien binary not found") 0))
+                (let ((ok (sh/with-temp-dir "alien_m14_shampoo_"
+                                            (lambda (tmp)
+                                              (run-suite! cc-cmd alien cppf cf ldf ldlibs tmp args dump-ptx?)))))
+                  (if ok 0 1)))))))))))

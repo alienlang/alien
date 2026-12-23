@@ -594,7 +594,7 @@
       (progn (print "[PASS] tokenizer hostile guards: OOB decode-utf8-at, bad n-ranges/merges, 4096-byte O(L log L) BPE") 0)
       (progn (print-err "[FAIL] tokenizer hostile guards") 1))))
 
-;; Entry point (supports --fast, --full, and --emit DIR for tests/run_sanitizers_test.aln).
+;; Entry point (supports --fast, --full, and --emit DIR for tests/tooling/run_sanitizers_test.aln).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (emit-only (and (pairp args) (equal (car args) "--emit")))
