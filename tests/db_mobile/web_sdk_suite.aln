@@ -492,6 +492,52 @@
     (chk (and (vecp out) (fx= (len out) count)) (cat label " unexpected host result count"))
     out))
 
+;; JS in-memory OPFS directory tree + exclusive Web Locks shim (`mkMem()`) shared by the Node regression probes.
+(def- mk-mem-js () -> str
+  (cat
+    "const mkMem = () => {\n"
+    "  const root = { kind: 'directory', name: '', ch: new Map() }, held = new Set();\n"
+    "  const mkF = (f) => ({ kind: 'file', name: f.name, async createSyncAccessHandle() { return {\n"
+    "    getSize: () => f.sz,\n"
+    "    read(b, o = {}) {\n"
+    "      const a = o.at ?? 0, n = Math.min(b.byteLength, Math.max(0, f.sz - a));\n"
+    "      new Uint8Array(b.buffer, b.byteOffset, n).set(f.b.subarray(a, a + n)); return n;\n"
+    "    },\n"
+    "    write(b, o = {}) {\n"
+    "      const a = o.at ?? 0, s = new Uint8Array(b.buffer, b.byteOffset, b.byteLength), e = a + s.byteLength;\n"
+    "      if (e > f.b.byteLength) {\n"
+    "        const g = new Uint8Array(Math.max(e, f.b.byteLength * 2 || 4096));\n"
+    "        g.set(f.b.subarray(0, f.sz)); f.b = g;\n"
+    "      }\n"
+    "      f.b.set(s, a); if (e > f.sz) f.sz = e; return s.byteLength;\n"
+    "    },\n"
+    "    truncate(n) { f.sz = n; }, flush() {}, close() {} }; } });\n"
+    "  const nf = (n) => Object.assign(new Error(n), { name: 'NotFoundError' });\n"
+    "  const mkD = (d) => ({ kind: 'directory', name: d.name,\n"
+    "    async getDirectoryHandle(n, o = {}) {\n"
+    "      let c = d.ch.get(n);\n"
+    "      if (!c) { if (!o.create) throw nf(n); c = { kind: 'directory', name: n, ch: new Map() }; d.ch.set(n, c); }\n"
+    "      return mkD(c);\n"
+    "    },\n"
+    "    async getFileHandle(n, o = {}) {\n"
+    "      let c = d.ch.get(n);\n"
+    "      if (!c) {\n"
+    "        if (!o.create) throw nf(n);\n"
+    "        c = { kind: 'file', name: n, b: new Uint8Array(0), sz: 0 }; d.ch.set(n, c);\n"
+    "      }\n"
+    "      return mkF(c);\n"
+    "    },\n"
+    "    async removeEntry(n) { if (!d.ch.delete(n)) throw nf(n); },\n"
+    "    async *entries() { for (const [k, v] of d.ch) yield [k, v.kind === 'directory' ? mkD(v) : mkF(v)]; } });\n"
+    "  const locks = { request(n, o, cb) {\n"
+    "    const f = typeof o === 'function' ? o : cb;\n"
+    "    if (held.has(n)) return Promise.resolve().then(() => f(null));\n"
+    "    held.add(n); return Promise.resolve().then(() => f({ name: n })).finally(() => held.delete(n));\n"
+    "  } };\n"
+    "  return { storage: { getDirectory: async () => mkD(root),\n"
+    "    estimate: async () => ({ quota: 67108864, usage: 0 }) }, locks };\n"
+    "};\n"))
+
 ;; Run Suite 36 Wave 7B R2 security, bridge hardening, fail-closed Wasm-required & parity regressions.
 (def- run-w7b-regress-probe ((root str) (js-bin str) (wasm-dir str)) -> i64 (!io !exec !try)
   (let* ((wdir-url (cat "file://" root "/ext/db_mobile/web/"))
@@ -573,12 +619,7 @@
                  "try { C.crc32c(new Uint8Array([1])); } catch (e) { noWcErr = e.code; }\n"
                  "try { C.checkAdmission(0, 4, 0, 1000, 10, false); } catch (e) { noAdmErr = e.code; }\n"
                  "chk(noWcErr === 'unsupported-platform' && noAdmErr === 'unsupported-platform', 'W7B/R3: fail-closed without web_codec.wasm');\n"
-                 "const mkMem = () => {\n"
-                 "  const root = { kind: 'directory', name: '', ch: new Map() }, held = new Set();\n"
-                 "  const mkF = (f) => ({ kind: 'file', name: f.name, async createSyncAccessHandle() { return { getSize: () => f.sz, read(b, o = {}) { const a = o.at ?? 0, n = Math.min(b.byteLength, Math.max(0, f.sz - a)); new Uint8Array(b.buffer, b.byteOffset, n).set(f.b.subarray(a, a + n)); return n; }, write(b, o = {}) { const a = o.at ?? 0, s = new Uint8Array(b.buffer, b.byteOffset, b.byteLength), e = a + s.byteLength; if (e > f.b.byteLength) { const g = new Uint8Array(Math.max(e, f.b.byteLength * 2 || 4096)); g.set(f.b.subarray(0, f.sz)); f.b = g; } f.b.set(s, a); if (e > f.sz) f.sz = e; return s.byteLength; }, truncate(n) { f.sz = n; }, flush() {}, close() {} }; } });\n"
-                 "  const mkD = (d) => ({ kind: 'directory', name: d.name, async getDirectoryHandle(n, o = {}) { let c = d.ch.get(n); if (!c) { if (!o.create) throw Object.assign(new Error(n), { name: 'NotFoundError' }); c = { kind: 'directory', name: n, ch: new Map() }; d.ch.set(n, c); } return mkD(c); }, async getFileHandle(n, o = {}) { let c = d.ch.get(n); if (!c) { if (!o.create) throw Object.assign(new Error(n), { name: 'NotFoundError' }); c = { kind: 'file', name: n, b: new Uint8Array(0), sz: 0 }; d.ch.set(n, c); } return mkF(c); }, async removeEntry(n) { if (!d.ch.delete(n)) throw Object.assign(new Error(n), { name: 'NotFoundError' }); }, async *entries() { for (const [k, v] of d.ch) yield [k, v.kind === 'directory' ? mkD(v) : mkF(v)]; } });\n"
-                 "  return { storage: { getDirectory: async () => mkD(root), estimate: async () => ({ quota: 67108864, usage: 0 }) }, locks: { request(n, o, cb) { const f = typeof o === 'function' ? o : cb; if (held.has(n)) return Promise.resolve().then(() => f(null)); held.add(n); return Promise.resolve().then(() => f({ name: n })).finally(() => held.delete(n)); } } };\n"
-                 "};\n"
+                 (mk-mem-js)
                  "const mem = mkMem(), coldHost = new AlienDBWorkerHost({ storage: mem.storage, locks: mem.locks, enforceSyncHandleProbe: false });\n"
                  "const cpA = { onmessage: null, postMessage(m) { const c = structuredClone(m); queueMicrotask(() => cpB.onmessage?.({ data: c })); } };\n"
                  "const cpB = { onmessage: null, postMessage(m) { const c = structuredClone(m); queueMicrotask(() => cpA.onmessage?.({ data: c })); } };\n"
@@ -806,7 +847,8 @@
                  "  adm_web_admp_frame: () => 0, adm_web_seg_verify_init: () => 0,\n"
                  "  adm_web_seg_verify_step: () => 0, adm_web_ctl_i: () => 0,\n"
                  "  adm_web_clamp_free: () => 0n,\n"
-                 "  adm_web_ctl(_op, _i, _il, sc, out, cap) {\n"
+                 "  adm_web_ctl(op, _i, _il, sc, out, cap) {\n"
+                 "    if (op === 0) { fiU8.set([9, 2, 0, 0, 0], out); return 5; }\n"
                  "    fiU8[sc + 190000] = 0xaa; fiU8[out + cap - 1] = 0xbb;\n"
                  "    if (fiMode === 0) { fiU8[out] = 99; return 4; }\n"
                  "    return -1;\n"
@@ -1042,7 +1084,169 @@
          (cat "Suite 36 Wave 7B R2 regression probe failed (rc=" (str (at res 0)) "): " (at res 2)))
     0))
 
-;; CLI entrypoint: verify Wasm binaries, drive web_sdk_shim.mjs, assert all 36 suites.
+;; JS for Suite 37 part A: direct Wasm MvRec result checks (stats shape op 44, records, inspect, seal window).
+(def- w10n-probe-codec-js () -> str
+  (cat
+    "const keys = (o) => Object.keys(o).join(',');\n"
+    "const plain = (o) => Object.getPrototypeOf(o) === Object.prototype && !Object.isFrozen(o);\n"
+    "const st = C.wcCtl(44, [[1n, 2n, 1n, 1n, false, false, 7n, 6n], [5n, 8n, 3n, 2n, 99n, 0n]]);\n"
+    "chk(keys(st) === 'phase,profile,durMode,durClass,readOnly,poisoned,publishedLsn,durableFrontier,'\n"
+    "  + 'cutLsn,nextLsn,manifestGen,activeLogSeq,liveBytes,dirtySubscriptions' && plain(st)\n"
+    "  && st.publishedLsn === 7n && st.liveBytes === 99n && st.readOnly === false, 'W10N: split stats MvRec');\n"
+    "const st0 = C.wcCtl(44, [1n, 2n, 0n, 0n, false, true]);\n"
+    "chk(st0.poisoned === true && st0.publishedLsn === 0n && st0.cutLsn === 0n\n"
+    "  && st0.dirtySubscriptions === 0n, 'W10N: flat stats zero-fills engine counters');\n"
+    "chk(C.wcCtl(44, [1n]) === undefined && C.wcCtl(44, 5n) === undefined && C.wcCtl(44, [[1n], 2n]) === undefined,\n"
+    "  'W10N: malformed stats bodies fail closed');\n"
+    "const s1 = [1n, 2n, 1n, 1n, false, false, 7n, 6n], s2b = [5n, 8n, 3n, 2n, 99n, 0n], f6 = s1.slice(0, 6);\n"
+    "const swap = (a, i, v) => { const b = a.slice(); b[i] = v; return b; };\n"
+    "const badSt = [[...f6, 0n], f6.slice(0, 5), swap(f6, 0, false), swap(f6, 4, 1n), swap(f6, 5, 1n),\n"
+    "  swap(f6, 1, 2), swap(f6, 2, 'x'), swap(f6, 3, null), [s1, [...s2b, 0n]], [[...s1, 0n], s2b], [s1, s2b, s2b],\n"
+    "  [s1.slice(0, 7), s2b], [s1, s2b.slice(0, 5)], [swap(s1, 6, true), s2b], [swap(s1, 4, 0n), s2b],\n"
+    "  [s1, swap(s2b, 5, false)], [s1, swap(s2b, 0, [])], [f6, s2b]];\n"
+    "chk(badSt.every((b) => C.wcCtl(44, b) === undefined), 'W10N: stats exact arity & field tags');\n"
+    "const lnBad = C.wcCtl(24, [0n, 3n, 9n, new Uint8Array([0xff])]), lnOk = C.wcCtl(24, [0n, 3n, 9n, 'l']);\n"
+    "chk(lnBad === undefined && C.hasWebCodec() && lnOk.logName === 'l' && lnOk.toLsn === 9n,\n"
+    "  'W10N: op 24 rejects non-MvStr logName without codec teardown');\n"
+    "chk(C.rpcEnum(9, 'host') === 0 && C.rpcEnum(9, 'wasmUrl') === 1 && C.rpcEnum(9, 'sealWasmBytes') === 2\n"
+    "  && C.rpcEnum(9, 'seal') === 3 && C.rpcEnum(9, 'other') === 4, 'W10N: rpcEnum kind 9 kept compatible');\n"
+    "const big = new Uint8Array(16).map((_, i) => i + 1), bv = C.admrDecode(C.admrEncode(0, [big.subarray(3, 7)]));\n"
+    "chk(bv.body[0].join(',') === '4,5,6,7', 'W10N: zero-copy byte serialization of offset views');\n"
+    "chk([35, 40, 41, 42, 43, 45, 46, 47].every((op) => C.wcCtl(op, [true, [5n, [1n]]]) === undefined),\n"
+    "  'W10N: stats (44) is the only engine-body shape op');\n"
+    "const smug = (tag, at) => {\n"
+    "  const f = C.admrEncode(0, [1n, [2n]]); f[at] = tag;\n"
+    "  C.writeU32LE(f, f.byteLength - 4, C.crc32c(f, 0, f.byteLength - 4));\n"
+    "  try { C.admrDecode(f); return 'ok'; } catch (e) { return `${e.code}:${e.status}`; }\n"
+    "};\n"
+    "chk([8, 9].every((t) => [16, 21, 35].every((at) => smug(t, at) === 'protocol-error:8')),\n"
+    "  'W10N: validator rejects Wasm-only tags 8/9 (top-level & nested) with unknown-tag status 8');\n"
+    "const ed = '0000000000000001';\n"
+    "const kRec = { mode: 1, cls: 2, heapBudget: 4096n, edId: ed, encName: 'db' };\n"
+    "const kR = C.admkDecode(C.admkEncode(kRec), ed, 'db');\n"
+    "chk(keys(kR) === 'mode,cls,heapBudget,edId,encName' && kR.mode === 1 && kR.cls === 2\n"
+    "  && kR.heapBudget === 4096n && kR.edId === ed && plain(kR), 'W10N: ADMK MvRec Number/BigInt types');\n"
+    "const dR = C.admdDecode(C.admdEncode({ mode: 0, cls: 0, edId: ed, encName: 'db' }), ed, 'db');\n"
+    "const fRec = { bootKnown: true, bootId: 'b1', edId: ed, encName: 'db' };\n"
+    "const fR = C.admfDecode(C.admfEncode(fRec), ed, 'db');\n"
+    "chk(keys(dR) === 'mode,cls,edId,encName' && keys(fR) === 'bootKnown,bootId,edId,encName'\n"
+    "  && fR.bootId === 'b1' && C.admkDecode(new Uint8Array(3), ed, 'db') === null,\n"
+    "  'W10N: ADMD/ADMF MvRec');\n"
+    "const ab = { kind: 'absent' }, base = { destRv: ab, creRv: ab, stbRv: ab, slot0Rv: ab, slot1Rv: ab,\n"
+    "  log1Stat: { kind: 'size', size: 100 }, filesLv: { kind: 'ok', files: [] } };\n"
+    "const iA = C.inspectEditionWasm(ed, 'db', 1, 1, base);\n"
+    "const bigHead = { kind: 'ok', bytes: new Uint8Array(405) };\n"
+    "const iB = C.inspectEditionWasm(ed, 'db', 1, 1, { ...base, log1HeadRv: bigHead });\n"
+    "const destOk = { kind: 'ok', bytes: C.admdEncode(dR) };\n"
+    "const iD = C.inspectEditionWasm(ed, 'db', 1, 1, { ...base, destRv: destOk });\n"
+    "chk(keys(iA) === 'stateId,state,stbValid,rec,destroyRec,gate' && typeof iA.stateId === 'number'\n"
+    "  && iB.stateId === iA.stateId && iD.state === 'destroying'\n"
+    "  && keys(iD.destroyRec) === 'mode,cls,edId,encName' && iD.destroyRec.encName === 'db'\n"
+    "  && keys(iD.gate) === 'ok,mode,cls,alreadyDestroying' && iD.gate.alreadyDestroying === true,\n"
+    "  'W10N: inspect MvRec & >404B log head ignored');\n"
+    "const w1 = C.planSealLogWindow(true, 5n, 6n, 3n), w0 = C.planSealLogWindow(false, 0n, 0n, 3n);\n"
+    "chk(keys(w1) === 'reqLsn,endLsn,endRec' && w1.endLsn === 5n && w1.endRec === true\n"
+    "  && w0.endLsn === -1n && w0.reqLsn === 3n, 'W10N: seal log window MvRec');\n"))
+
+;; JS for Suite 37 part B: op 30 schema validation plus live get/stats/poll, durability-lost & checkpoint shaping.
+(def- w10n-probe-live-js () -> str
+  (cat
+    "const tsCols = [[1n, 'id', 'i64', false, null, null, null], [2n, 'b', 'bytes', true, 64n, 0n, null],\n"
+    "  [3n, 'c', 'i64', true, null, null, 9n]];\n"
+    "const ts = C.wcCtl(30, [1n, 't', 1n, 'id', 'row', 0n, tsCols]);\n"
+    "chk(ts[4] === 2n && ts[6][0].join(',') === '1,id,0,false,false,0,false,0,0'\n"
+    "  && ts[6][1].slice(4).join(',') === 'true,64,true,0,0'\n"
+    "  && ts[6][2].slice(4).join(',') === 'false,0,true,0,9', 'W10N: op 30 derives column presence flags');\n"
+    "const col = [1n, 'id', 'i64', false, null, null, null], tsOf = (c) => [1n, 't', 1n, 'id', 'row', 0n, c];\n"
+    "for (const [i, v] of [[0, 1], [1, 7n], [2, 'i65'], [3, 1n], [4, 'x'], [5, false], [6, 2]]) {\n"
+    "  const bad = col.slice(); bad[i] = v;\n"
+    "  chk(C.wcCtl(30, tsOf([bad])) === undefined, `W10N: op 30 rejects col field ${i}`);\n"
+    "}\n"
+    "chk(C.wcCtl(30, tsOf([col.slice(0, 6)])) === undefined\n"
+    "  && C.wcCtl(30, [1, 't', 1n, 'id', 'row', 0n, []]) === undefined\n"
+    "  && C.wcCtl(30, [1n, 't', 1n, 5n, 'row', 0n, []]) === undefined, 'W10N: op 30 arity & top-level types');\n"
+    "const mem = mkMem(), h = new AlienDBWorkerHost({ storage: mem.storage, locks: mem.locks,\n"
+    "  enforceSyncHandleProbe: false });\n"
+    "let badTbl = '';\n"
+    "const badCols = [{ id: 1, name: 'id', type: 'i64' }];\n"
+    "try {\n"
+    "  await h.create({ name: 'w10n_bad', profile: 'core', wasmBytes: coreBytes,\n"
+    "    tables: [{ id: 1n, name: 't', version: 1n, pkColumn: 'id', columns: badCols }] });\n"
+    "} catch (e) { badTbl = e.code; }\n"
+    "chk(badTbl === 'bad-argument' && h.admission.usedSlots === 0, 'W10N: create rejects Number column id');\n"
+    "for (const v of [NaN, Infinity, -Infinity]) {\n"
+    "  for (const [t, c] of [[{ id: v }, {}], [{ version: v }, {}], [{}, { id: v }], [{}, { maxBytes: v }],\n"
+    "    [{}, { min: v }], [{}, { max: v }], [{ extraLocalStructs: v }, {}]]) {\n"
+    "    let code = '';\n"
+    "    const tbl = { id: 1n, name: 't', version: 1n, pkColumn: 'id', ...t,\n"
+    "      columns: [{ id: 1n, name: 'id', type: 'i64', ...c }] };\n"
+    "    try { await h.create({ name: 'w10n_nf', profile: 'core', wasmBytes: coreBytes, tables: [tbl] }); }\n"
+    "    catch (e) { code = e.code; }\n"
+    "    chk(code === 'bad-argument' && h.admission.usedSlots === 0, `W10N: non-finite ${v} schema field`);\n"
+    "  }\n"
+    "}\n"
+    "const cols = [{ id: 1n, name: 'id', type: 'i64' },\n"
+    "  { id: 2n, name: 'v', type: 'i64', nullable: true, min: null, max: 10n }];\n"
+    "await h.create({ name: 'w10n', profile: 'core', wasmBytes: coreBytes,\n"
+    "  tables: [{ id: 1n, name: 't', version: 1n, pkColumn: 'id', columns: cols }] });\n"
+    "const db = await h.open({ name: 'w10n', profile: 'core', wasmBytes: coreBytes });\n"
+    "await h.write(db.dbId, [{ kind: 'insert', tableId: 1n, row: { pk: 7n, values: [7n, 3n] } }]);\n"
+    "const gr = await h.get(db.dbId, 1n, 7n), gm = await h.get(db.dbId, 1n, 8n);\n"
+    "const s2 = await h.stats(db.dbId), p2 = await h.poll(db.dbId);\n"
+    "chk(keys(gr) === 'pk,values' && gr.pk === 7n && gr.values[1] === 3n && gm === null\n"
+    "  && typeof s2.publishedLsn === 'bigint' && s2.readOnly === false\n"
+    "  && keys(p2).split(',').length === 4, 'W10N: live get/stats/poll engine shaping');\n"
+    "const evs = [], rec = h.getDbInternalForTest(db.dbId), led = rec.logLedger.get(rec.activeLogName);\n"
+    "rec.subscriptions.set(99n, { emit(e) { evs.push(e); } }); led.lostReportedLsn = 4n;\n"
+    "h._emitDurLost(rec, rec.activeLogName, 3n, 9n); h._emitDurLost(rec, rec.activeLogName, 3n, 9n);\n"
+    "rec.subscriptions.delete(99n);\n"
+    "chk(evs.length === 1 && keys(evs[0]) === 'type,logName,fromLsn,toLsn' && evs[0].type === 'durability-lost'\n"
+    "  && evs[0].logName === rec.activeLogName && evs[0].fromLsn === 5n && led.lostReportedLsn === 9n,\n"
+    "  'W10N: Wasm durability-lost event dedup');\n"
+    "const ck = await h.maintainCheckpoint(db.dbId); await h.close(db.dbId);\n"
+    "chk(typeof ck.segmentName === 'string' && h.openDbCount === 0, 'W10N: checkpoint via op 16 MvRec');\n"))
+
+;; JS for Suite 37 part C: mixed-version codec (pre-MvRec ctl ABI or wrong ABI version) fails closed at init.
+(def- w10n-probe-abi-js () -> str
+  (cat
+    "const RealInst = WebAssembly.Instance, wcB = new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm'));\n"
+    "const oldAbi = (ret) => function OldInst(m, i) {\n"
+    "  const x = new RealInst(m, i).exports, e = Object.assign(Object.create(null), x);\n"
+    "  e.adm_web_ctl = (op, ...a) => (op === 0 ? ret(x, a) : x.adm_web_ctl(op, ...a)); return { exports: e };\n"
+    "};\n"
+    "const v1 = (x, a) => { new Uint8Array(x.memory.buffer, a[3], 5).set([9, 1, 0, 0, 0]); return 5; };\n"
+    "const initAs = (ret) => {\n"
+    "  WebAssembly.Instance = oldAbi(ret);\n"
+    "  try { C.initWebCodec(wcB); return 'ok'; } catch (e) { return e.code; } finally { WebAssembly.Instance = RealInst; }\n"
+    "};\n"
+    "chk(initAs(() => -1) === 'unsupported-platform' && initAs(v1) === 'unsupported-platform' && C.hasWebCodec()\n"
+    "  && C.wcCtl(44, [1n, 2n, 0n, 0n, false, true]).poisoned === true, 'W10N: old ABI keeps prior codec');\n"
+    "C.initWebCodec(null);\n"
+    "let noWc = '';\n"
+    "try { C.crc32c(new Uint8Array([1])); } catch (e) { noWc = e.code; }\n"
+    "chk(initAs(() => -1) === 'unsupported-platform' && !C.hasWebCodec() && noWc === 'unsupported-platform'\n"
+    "  && initAs((x, a) => x.adm_web_ctl(0, ...a)) === 'ok' && C.hasWebCodec(),\n"
+    "  'W10N: pre-MvRec web_codec.wasm fails closed at init (mixed-version)');\n"
+    "C.initWebCodec(wcB);\n"))
+
+;; Run Suite 37 Wave 10N MvRec Wasm result shaping, stats shape op 44 & op 30 validation regressions.
+(def- run-w10n-probe ((root str) (js-bin str) (wasm-dir str)) -> i64 (!io !exec !try)
+  (let* ((url (cat "file://" root "/ext/db_mobile/web/"))
+         (code (cat
+                 "import fs from 'node:fs';\n"
+                 "import * as C from '" url "admp_codec.mjs';\n"
+                 "import { AlienDBWorkerHost } from '" url "worker.mjs';\n"
+                 "const wd = process.argv[1], chk = (ok, m) => { if (!ok) throw new Error(m); };\n"
+                 "const coreBytes = new Uint8Array(fs.readFileSync(wd + '/profile_core.wasm'));\n"
+                 "C.initWebCodec(new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm')));\n"
+                 (mk-mem-js) (w10n-probe-codec-js) (w10n-probe-abi-js) (w10n-probe-live-js)
+                 "console.log('W10N_OK');\n"))
+         (res (sh/exec-cmd (list js-bin "--input-type=module" "-e" code wasm-dir) "")))
+    (chk (and (fx= (at res 0) 0) (s/contains (at res 1) "W10N_OK"))
+         (cat "Suite 37 Wave 10N regression probe failed (rc=" (str (at res 0)) "): " (at res 2)))
+    0))
+
+;; CLI entrypoint: verify Wasm binaries, drive web_sdk_shim.mjs, assert all 37 suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (_ (if (null args) (progn (print-err "Usage: web_sdk_suite.aln <wasm-dir> [--no-codec]") (error "missing wasm-dir")) t))
@@ -1076,6 +1280,9 @@
          (_ (chk (j/json-true-p (at w5b 0)) "Suite 35 Wave 5B regression probe failed"))
          (p8 (pass-suite p7 "Wave 5B 3-LLM review regression invariants (lock, async host, seal cache, O(1) cancel, stat-delete, L1)"))
          (_ (run-w7b-regress-probe root js-bin wasm-dir))
-         (p9 (pass-suite p8 "Wave 7B R2 security, bridge hardening, fail-closed Wasm-required & parity regressions")))
-    (print (cat "[PASS] web_sdk_suite.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p9) " test suites passed"))
+         (p9 (pass-suite p8 "Wave 7B R2 security, bridge hardening, fail-closed Wasm-required & parity regressions"))
+         (_ (run-w10n-probe root js-bin wasm-dir))
+         (p10 (pass-suite p9 "Wave 10N MvRec Wasm result shaping, stats shape op 44 & op 30 validation")))
+    (print (cat "[PASS] web_sdk_suite.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p10)
+                " test suites passed"))
     0))
