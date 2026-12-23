@@ -221,6 +221,63 @@
       t
       (error "x64 selftest: Wave-4J SIB movsd/movss store (211 k=9/10) regression"))))
 
+;; Count `(148 11 ...)` (`lea r11`) instructions in x86-64 MIR list `xs`.
+(def- xa-be-x64-lea11-cnt (xs (acc i64)) -> i64
+  (if (null xs) acc
+    (let ((ins (car xs)))
+      (xa-be-x64-lea11-cnt (cdr xs) (if (and (fx= (car ins) 148) (fx= (nth 1 ins) 11)) (fx+ acc 1) acc)))))
+
+;; Positive & negative soundness tests for Wave-4J Commit 3 cross-preheader loop-invariant `lea r11` dedup.
+(def xa-be-x64-lea11-inv-selftest ()
+  (let* ((l0 '(148 11 14 0 3 16))
+         (mk (lambda (pre-x body-x tail-x lb lc jop)
+               (append (list l0)
+                 (append pre-x
+                   (append (list (list jop lc) '(51) (list 0 lb) l0 '(96 11 0 0))
+                     (append body-x (list '(11 1 1) (list 0 lc) '(10 1 10) (list 5 "l" lb)) tail-x))))))
+         (pos1 (xa-be-x64-dedup-lea11-inv (funcall mk nil '((86 0 1)) nil 101 102 7)))
+         (pos2 (xa-be-x64-dedup-lea11-inv (funcall mk nil '((108 0 0 1)) nil ".L_b" ".L_c" 8)))
+         ;; Negative cases: every single one MUST keep both `(148 11 ...)` instructions untouched.
+         (negs (list
+                 ;; 1. Multi-entry `lbody` (`jcnt[101] == 2`)
+                 (funcall mk nil nil '((5 "e" 101)) 101 102 7)
+                 ;; 2. Multi-entry `lcond` (`jcnt[102] == 2`)
+                 (funcall mk nil nil '((5 "e" 102)) 101 102 7)
+                 ;; 3. Indirect jump (`op 60`)
+                 (funcall mk nil nil '((60 0)) 101 102 7)
+                 ;; 4. Inline label-address data (`op 47`)
+                 (funcall mk nil nil '((47 101)) 101 102 7)
+                 ;; 5. EH catch / taken-address label (`op 15` referencing `lbody`)
+                 (funcall mk nil nil '((15 2 101)) 101 102 7)
+                 ;; 6. Clobbers `base` register (`r14`) inside loop
+                 (funcall mk nil '((11 14 8)) nil 101 102 7)
+                 ;; 7. Clobbers `idx` register (`rax`) inside loop
+                 (funcall mk nil '((11 0 1)) nil 101 102 7)
+                 ;; 8. Calls helper (`op 9`) inside loop
+                 (funcall mk nil '((9 "rt_helper")) nil 101 102 7)
+                 ;; 9. Different `lea r11` inside loop clobbers `r11`
+                 (funcall mk nil '((148 11 14 0 3 24)) nil 101 102 7)
+                 ;; 10. Implicit `r11` clobber (`op 17` store-to-rip, `op 180` far-JIT movdqu-xrip)
+                 (funcall mk nil '((17 "g_sym" 2)) nil 101 102 7)
+                 (funcall mk nil '((180 0 "c_sym")) nil 101 102 7)
+                 ;; 11. Non-local exported label
+                 (funcall mk nil nil nil "pub_b" "pub_c" 7)
+                 ;; 12. Push/stack op inside loop (`op 18`)
+                 (funcall mk nil '((18 3)) nil 101 102 7)
+                 ;; 13. Self-referential `base == r11`
+                 '((148 11 11 0 3 16) (7 102) (0 101) (148 11 11 0 3 16) (0 102) (5 "l" 101))
+                 ;; 14. Loop-free `>= 2 lea r11` (zero-alloc `xa-lea11-has-loop-shape-p` fast exit)
+                 '((148 11 14 0 3 16) (96 11 0 0) (148 11 14 0 3 16) (21))))
+         (chk-negs (lambda (self xs)
+                     (if (null xs) t
+                       (let* ((ir (car xs)) (out (xa-be-x64-dedup-lea11-inv ir)))
+                         (if (equal out ir) (funcall self self (cdr xs)) nil))))))
+    (if (and (fx= (xa-be-x64-lea11-cnt pos1 0) 1)
+             (fx= (xa-be-x64-lea11-cnt pos2 0) 1)
+             (funcall chk-negs chk-negs negs))
+      t
+      (error "x64 selftest: Wave-4J Commit 3 lea r11 invariant dedup regression"))))
+
 ;; AIR-L module for the 64-bit rotate idiom selftests (shared shape on both backends): three rotates (or, xor, add
 ;; combines, both half orders) and seven near misses (counts not summing to 64, a half with a second use, two
 ;; sources, an arithmetic shift, 32-bit operands, and BigInt `imm-i` counts past the fixnum range in either half,

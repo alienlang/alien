@@ -1754,7 +1754,7 @@
          (hmod0 (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) mod1ty))
          (xis-ex (if xaoa-p (xa-xis-export-hmod hmod0 mod1ty (or (xa-cli-xis-owner) objid) t o2 strict-tc no-tc) (cons "" (map))))
          (xis-sp (if xaoa-p (xa-xis-splice-hmod hmod0 xis-tbl local-set o2 no-tc) (cons hmod0 nil)))
-         (hmod (car xis-sp))
+         (hmod (xa-obj-add-fn-attr-mod (car xis-sp) "tgt-a64"))
          (xis-uses (cdr xis-sp))
          (mod-data (xa-air-mod-data hmod))
          (fn-lbl-map-loc (xa-air-build-fn-lbl-map mod1ty top-fn))

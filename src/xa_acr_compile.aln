@@ -690,11 +690,11 @@
 ;; ACR front half honoring `--caps` (caps-str, "all" when unrestricted), `--check-contracts` and `-g` (dbg: the module's
 ;; `:dbg` value). Default options take `xa-acr-front` unchanged (byte-identical builds); otherwise the module is
 ;; prepared with the static capability check and contract flags, flagged `:dbg`, and runs the canonical front half.
-;; ACR front options with optional inline opt-notes (`on-p`) and fail-closed PGO loading.
-(def xa-acr-front-opts-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p) (!jit !io !fs !try)
+;; ACR front options with explicit AIR target attr `tattr`, optional inline opt-notes (`on-p`), and fail-closed PGO.
+(def xa-acr-front-opts-tgt-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p tattr) (!jit !io !fs !try)
   (let ((pgo (xa-cli-pgo-load-checked (eq o2-p t) preempt-p 'no-verify)))
     (if (and (equal caps-str "all") (null contracts) (null dbg))
-      (xa-acr-front-pgo-on forms o2-p preempt-p jit-msg on-p pgo)
+      (xa-acr-front-pgo-tgt-on forms o2-p preempt-p jit-msg on-p pgo tattr)
       (let* ((shk (not (xa-cli-no-shake-p)))
              (cmod00 (xa-air-prep-cmod-opts-pgo forms caps-str shk nil t o2-p contracts nil t pgo))
              (cmod01 (if (null dbg) cmod00 (xa-cmod-upd cmod00 :dbg dbg)))
@@ -704,7 +704,7 @@
              (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
              (par-p (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160)
                          (null (xa-air-wproof-module-proposals-p cmod0)) (not (xa-pgo-active-p (xa-cmod-pgo cmod0)))))
-             (lw (xa-acr-c-front-lower cmod0 top-fn (xa-air-build-fn-lbl-map cmod0 top-fn) par-p))
+             (lw (xa-acr-c-front-lower cmod0 top-fn (xa-air-build-fn-lbl-map cmod0 top-fn) par-p tattr))
              (cmod0b (nth 1 lw))
              (lmod (nth 3 lw)))
         (if (xa-air-rt-mod-uses-jit-p lmod)
@@ -712,12 +712,16 @@
           (let ((pr (xa-acr-audit-and-rewrite-mod lmod cmod0b (xa-air-rt-collect-bclo-refs lmod cmod0b) preempt-p)))
             (list top-fn (nth 0 lw) cmod0b (nth 2 lw) (nth 0 pr) (nth 1 pr) (nth 2 pr))))))))
 
+;; Backward-compatible x86-64 wrapper over `xa-acr-front-opts-tgt-on`.
+(def xa-acr-front-opts-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p) (!jit !io !fs !try)
+  (xa-acr-front-opts-tgt-on forms o2-p preempt-p jit-msg caps-str contracts dbg on-p "tgt-x64-sysv"))
+
 ;; Wrapper over `xa-acr-front-opts-on` with opt-notes disabled.
 (def xa-acr-front-opts (forms o2-p preempt-p jit-msg caps-str contracts dbg) (!jit !io !fs !try)
   (xa-acr-front-opts-on forms o2-p preempt-p jit-msg caps-str contracts dbg nil))
 
-;; Lowering step of the canonical ACR front half.
-(def- xa-acr-c-front-lower (cmod0 top-fn fn-lbl-map0 par-p)
+;; Lowering step of the canonical ACR front half (stamping `tattr` onto AIR functions before H/L opt).
+(def- xa-acr-c-front-lower (cmod0 top-fn fn-lbl-map0 par-p tattr)
   (if par-p
     (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
       (if (xa-air-err-p sr)
@@ -726,7 +730,7 @@
                (defs (nth 1 (cdr sr)))
                (n-defs (xa-list-len defs))
                (tasks (xa-air-split-chunks-loop defs 0 8 (/ n-defs 8) (mod n-defs 8) 0 1000000 (nth 0 (cdr sr)) top-fn
-                        (xa-air-l-cmod-pure-clo-p cmod0 t) on-p nil nil))
+                        (xa-air-l-cmod-pure-clo-p cmod0 t) on-p tattr nil))
                (mpr (xa-air-merge-lower-chunks-on (pmap-vec xa-air-m4b-par-vhl-chunk tasks) 0 nil nil on-p nil))
                (lfuncs (if on-p (nth 0 mpr) (car mpr)))
                (mdata (if on-p (nth 1 mpr) (cdr mpr)))
@@ -739,7 +743,8 @@
                 (xa-air-mk-mod "module" mdata lfuncs (list "target-independent"))))))
     (let* ((on-p (xa-on-cmod-on-p cmod0))
            (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
-           (hmod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0))
+           (hmod0 (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0))
+           (hmod (if (stringp tattr) (xa-obj-add-fn-attr-mod hmod0 tattr) hmod0))
            (rlmod (xa-air-opt-compile-hmod-cw-on-pgo nil hmod nil nil on-p (xa-cmod-pgo cmod0)))
            (lmod (xa-on-v rlmod on-p))
            (lfuncs (xa-air-mod-funcs lmod))

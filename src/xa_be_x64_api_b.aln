@@ -2375,7 +2375,7 @@
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "jit" t nil)))
-         (hmod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0)))
+         (hmod (xa-obj-add-fn-attr-mod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0) (xa-tgt-air-attr (xa-cmod-target-desc cmod0)))))
     (xa-be-x64-compile-jit-hmod cmod0 top-fn fn-lbl-map0 hmod mscratch-p symalist jitvbase)))
 ;; Lower a prepared cmod through AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for
 ;; sandboxes) to x86-64 and link a W^X JIT package; the top-level function and its lifted lambdas are split past
@@ -2459,11 +2459,11 @@
           t)
          (else nil))))
 ;; True when non-control-flow instruction `ins` preserves `r11`, `b`, and `i` of tracked `(148 11 b i sc d)`.
-(def- xa-be-x64-lea11-preserves-p (ins (op i64) (b i64) (i i64)) -> bool
-  (or (xa-be-x64-lea11-safe-op-p op)
-      (and (not (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9)
-                    (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 21) (fx= op 59) (fx= op 60)))
-           (fx= (fxand (xa-be-x64-ext-def-mask ins) (fxor 2048 (fxor (fxshl 1 b) (fxshl 1 i)))) 0))))
+(def xa-be-x64-lea11-preserves-p (ins (op i64) (b i64) (i i64)) -> bool
+  (and (fx>= b 0) (fx<= b 15) (fx>= i 0) (fx<= i 15)
+       (or (xa-be-x64-lea11-safe-op-p op)
+           (and (case op ((0 5 6 7 8 9 18 19 20 21 46 47 48 49 59 60) nil) (else t))
+                (fx= (fxand (xa-be-x64-ext-def-mask ins) (fxor 2048 (fxor (fxshl 1 b) (fxshl 1 i)))) 0)))))
 ;; Eliminate duplicate intra-block `(148 11 b i sc d)` (`lea r11, [b + i*2^sc + d]`) across non-clobbering ops.
 (def- xa-be-x64-dedup-lea11-loop (xs cur acc)
   (if (null xs) (reverse acc)
@@ -2478,14 +2478,14 @@
          (xa-be-x64-dedup-lea11-loop (cdr xs) cur (cons ins acc)))
         (t (xa-be-x64-dedup-lea11-loop (cdr xs) nil (cons ins acc)))))))
 ;; Zero-alloc precheck: true iff `xs` contains at least 2 `(148 11 ...)` (`lea r11`) instructions (dedup requires >= 2).
-(def- xa-be-x64-has-lea11-p (xs (seen bool)) -> bool
+(def xa-be-x64-has-lea11-p (xs (seen bool)) -> bool
   (if (null xs) nil
     (let ((ins (car xs)))
       (if (and (fx= (car ins) 148) (fx= (nth 1 ins) 11))
         (if seen t (xa-be-x64-has-lea11-p (cdr xs) t))
         (xa-be-x64-has-lea11-p (cdr xs) seen)))))
-;; Drop redundant duplicate `lea r11, [base + idx*sc + disp]` instructions emitted across consecutive scalar FP stores.
-(def xa-be-x64-dedup-lea-r11 (ir) (if (and (pairp ir) (xa-be-x64-has-lea11-p ir nil)) (xa-be-x64-dedup-lea11-loop ir nil nil) ir))
+;; Drop redundant duplicate `lea r11, [base + idx*sc + disp]` instructions intra-block and across bottom-tested loops.
+(def xa-be-x64-dedup-lea-r11 (ir) (if (and (pairp ir) (xa-be-x64-has-lea11-p ir nil)) (xa-be-x64-dedup-lea11-inv (xa-be-x64-dedup-lea11-loop ir nil nil)) ir))
 ;; Build a map from each local label `(0 lbl)` to its instruction-list tail in `xs`.
 (def- xa-be-x64-lbl-tail-map (xs m)
   (if (null xs) m
