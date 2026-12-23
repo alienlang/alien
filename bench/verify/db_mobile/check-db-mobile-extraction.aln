@@ -191,7 +191,7 @@
                                         "#print axioms DbMobileExtractedProof.dbm_scalar_constants_exact\n"))
                    (m-shd (replace-once raw "open DbMobileExtracted\n"
                                         "open DbMobileExtracted\ndef hlc_ceiling_ms_typed : Int := 0\n"))
-                   (m-wk (replace-once raw "adml_version_typed = 1 ∧" "True ∧"))
+                   (m-wk (replace-once raw "adml_version_typed = 1 /\\" "True /\\"))
                    (m-cc (replace-once raw "end DbMobileExtractedProof\n"
                                        "end DbMobileExtractedProof\nnamespace _ContractCheck\ndef decoy : Nat := 0\nend _ContractCheck\n"))
                    (m-hdr (replace-once raw "-- @alien-proof: extracted\n" "-- @alien-proof: design-spec\n"))

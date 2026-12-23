@@ -505,7 +505,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **380** Lean 4 proof files prove **14,365 public / 20,261 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **380** Lean 4 proof files prove **14,365 public / 20,260 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 125 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
@@ -713,7 +713,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/game/`](../bench/verify/game/) (`GameExtracted`, `GameProofs`)
   - **Files:** 2
   - **Public Theorems:** 140
-  - **Total Theorems:** 148
+  - **Total Theorems:** 145
   - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over 21 pure modules `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard,metal_depth_guard,remote_agmp_guard,studio_replay_guard,wasm_iv32_guard,wasm_frame_elision_guard,android_jni_guard,wasm_f64x2_guard,ptw_ipa_guard}.aln` + 140 Init-only theorems covering G-P1..G-P20, where G-P19 and G-P20 are standalone extracted guard-kernel specification proofs modeling the f64x2 u32/tlim/bitmask bounds and PTW tag/subtag/sandbox/writability/RO-leaf/lpres/widening predicates; pointer-disjointness aliasing is checked in `src/xa_comp_rec*.aln` and verified by `xa-air-opt-selftest` + [`test_games_v10_wasm_simd.aln`](../tests/game/test_games_v10_wasm_simd.aln) (+ [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs)); see [AlienGames Design](designs/games/alien-games-design.md))
 - **AlienKey Credential Vault & Blind Agent Auth:**
   - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`, `OsVaultV2SmExtracted`, `OsVaultV2StateSafety`, `OsVaultPqExtracted`, `OsVaultPqSafety`)
@@ -725,7 +725,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/touch/`](../bench/verify/touch/) (`TouchExtracted`, `TouchExtractedProof`)
   - **Files:** 2
   - **Public Theorems:** 35
-  - **Total Theorems:** 86
+  - **Total Theorems:** 83
   - **Make Target / Notes:** `make verify-touch` (fresh `alien-lean` extraction check over AlienTouch guards)
 - **AlienPic Playground:**
   - **Directory / Files:** [`bench/verify/playground/`](../bench/verify/playground/) (`PlaygroundGuardProofs`)
@@ -761,7 +761,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/touch_kit/`](../bench/verify/touch_kit/) (`TouchKitExtracted`, `TouchKitExtractedProof`)
   - **Files:** 2
   - **Public Theorems:** 22
-  - **Total Theorems:** 96
+  - **Total Theorems:** 101
   - **Make Target / Notes:** `make verify-touch-kit` (invoked by `make verify-touch` and `make verify-domains`; Init-only Lean 4 proofs directly over 18 mechanically `alien-lean`-extracted production roots from [`lib/touch_kit/kernel.aln`](../lib/touch_kit/kernel.aln) and [`lib/touch/proto_ids.aln`](../lib/touch/proto_ids.aln) covering `TK-SCROLL-1..8` single-consumer collapsing header conservation/bounds/exclusivity including `AM_I_MOB_MIN` and `2^40`, `TK-NAV-1..6` unified `PresentStack` z-order/depth/deep-link overflow safety, `TK-CAP-1..3` cooperative `KitCapSet` monotonicity, and `TK-CTRL-1..5` nearest-tick slider optimality, `tk_ctrl_3_wcag_contrast_exact_formula` certifying all 256 sRGB LUT entries in Init-only Lean 4 via exact integer arithmetic [`c <= 10` linear `6425*c/323`, `c >= 11` 5th/12th-power integer inequality `((40*c+561)/10761)^(12/5)`] using pure kernel `decide` with zero reals and zero `Lean.ofReduceBool`, proving non-vacuousness via discrete IVT, and discharging the `±1.5 Q16` luminance premise inside the public contract to prove `< 4 Q8` contrast error directly from the exact WCAG 2.1 transfer function, virtual grid counts, and one-shot pagination terminal consumption; frozen statement contract `TouchKitExtractedContract.txt`, `0 sorry`, `0 axiom`, 22/22 `#print axioms` audited; see [AlienTouch Kit Guide](touch-kit.md))
 - **AlienTrain-GPU Static Arena, LoRA/GRPO & Planner Parity (`bench/verify/train/`):**
   - **Directory / Files:** [`bench/verify/train/`](../bench/verify/train/) (`TrainArenaProofs`, `TrainLoraGrpoProofs`, `diff_planner_check`)
@@ -1121,7 +1121,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **380**
   - **Public Theorems:** **14,365**
-  - **Total Theorems:** **20,261**
+  - **Total Theorems:** **20,260**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
