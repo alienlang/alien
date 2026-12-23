@@ -1516,7 +1516,7 @@
            (pk s1 1)
            (let ((c (fxshr nx 6)))
              (cond ((fx> (fx+ c 1) s1) 2)
-                   ((equal x s0) (pk (fx- s1 (fx+ c 1)) 0))
+                   ((str-same? x s0) (pk (fx- s1 (fx+ c 1)) 0))
                    (t (pk (fx- s1 c) 1)))))))
       (_ (pk s1 1))))
 
@@ -1534,7 +1534,7 @@
                                 (idx (i64-vec-ref ph (fx+ 1 (fxand (fxxor (fx* xn (fxand (fxshr cfg 8) 255))
                                                                      (fxxor (byte x 0) (fxshl (byte x (fx- xn 1)) (fxshr cfg 16))))
                                                                    (fxand cfg 255))))))
-                           (and (fx>= idx 0) (equal x (at ns idx))))))
+                           (and (fx>= idx 0) (str-same? x (at ns idx))))))
                       ((fx> (vec-len ns) 0) (str-in-vec? ns 0 (vec-len ns) x))
                       (t (has (sc/fplan-smap p) x)))))
           (if hit
@@ -1573,7 +1573,6 @@
                 (not (if (not (fx= (fxand flags 8) 0)) (f64< x hi) (or (f64< x hi) (f64= x hi))))))
          (pk s1 1))
         ((fx= (sc/fplan-b p) 0) (pk s1 0))
-        ((not (let ((d (f64- x x))) (f64= d d))) (pk s1 1))
         (t
          (let ((mk (sc/fplan-b p)) (sc (f64-vec-ref fv 2)))
            (cond
@@ -1581,9 +1580,8 @@
               (let ((sf (f64-vec-ref fv 3)))
                 (if (not (and (f64< x sf) (f64> x (f64- 0.0 sf))))
                   (fd-node cx (sc/fplan-id p) (jp/JFloat x) depth nil steps)
-                  (let* ((y (f64* x sc)) (ya (if (f64< y 0.0) (f64- 0.0 y) y)))
-                    (if (f64= (f64- (f64+ ya 4503599627370496.0) 4503599627370496.0) ya)
-                      (pk (fx- s1 1) 0) (pk s1 1))))))
+                  (let ((y (f64* x sc)))
+                    (if (f64= (f64 (f64->int y)) y) (pk (fx- s1 1) 0) (pk s1 1))))))
              ((fx= mk 5)
               (let ((sf (f64-vec-ref fv 3)))
                 (if (not (and (f64< x sf) (f64> x (f64- 0.0 sf))))
@@ -1664,20 +1662,25 @@
                          (fxor (fxshl (fx- s2 (fx- nn i1)) 10) (fxshl found1 2))))
                      (fd-obj-loop cx names kids m (fx+ st 257) s2)))))))))))
 
+  ;; Inline post-loop extra-property and required step accounting for an acyclic tag-7 object plan (akind in {-1,0,1}).
+  (defmacro fd-obj-finish-m (cx res mlen akind req-len d1)
+    `(let* ((res# ,res) (code# (fxand res# 3)) (st1# (fxshr res# 10)))
+       (if (fx> code# 0)
+         (pk st1# code#)
+         (let ((extra# (fx- ,mlen (fxand (fxshr res# 2) 255))) (ak# ,akind))
+           (cond
+             ((or (fx< ak# 0) (fx<= extra# 0)) (pk (fx- st1# ,req-len) 0))
+             ((fx= ak# 0) (if (or (fx<= st1# 0) (fx> ,d1 (fcx-max-depth ,cx))) 2 (pk (fx- st1# 1) 1)))
+             (t (if (or (fx< st1# extra#) (fx> ,d1 (fcx-max-depth ,cx))) 2 (pk (fx- (fx- st1# extra#) ,req-len) 0))))))))
+
   ;; Runs an acyclic tag-7 object plan on JObj m with precomputed mlen and found0 properties already matched.
   (def- fd-plan-obj-found ((cx FCx) (p sc/FPlan) (m (map str jp/JVal)) (mlen i64) (d1 i64) (s1 i64) (found0 i64)) -> i64
     (let* ((pd (sc/fplan-d p)) (rcnt (fxand pd 255)) (nn (fxshr pd 8)))
       (if (fx< mlen (fx+ rcnt found0))
         (pk s1 1)
         (let* ((st0 (fxor (fxshl found0 8) (fxor (fxshl nn 16) (fxor (fxshl rcnt 24) (fxor (fxshl d1 32) (fxshl mlen 39))))))
-               (res (fd-obj-loop cx (sc/fplan-names p) (sc/fplan-kids p) m st0 s1))
-               (code (fxand res 3)) (st1 (fxshr res 10)))
-          (if (fx> code 0) (pk st1 code)
-            (let ((extra (fx- mlen (fxand (fxshr res 2) 255))) (akind (sc/fplan-b p)) (req-len (sc/fplan-a p)))
-              (cond
-                ((or (fx< akind 0) (fx<= extra 0)) (pk (fx- st1 req-len) 0))
-                ((fx= akind 0) (if (or (fx<= st1 0) (fx> d1 (fcx-max-depth cx))) 2 (pk (fx- st1 1) 1)))
-                (t (if (or (fx< st1 extra) (fx> d1 (fcx-max-depth cx))) 2 (pk (fx- (fx- st1 extra) req-len) 0))))))))))
+               (res (fd-obj-loop cx (sc/fplan-names p) (sc/fplan-kids p) m st0 s1)))
+          (fd-obj-finish-m cx res mlen (sc/fplan-b p) (sc/fplan-a p) d1)))))
 
   ;; Executes specialized object plan (tag 7: optional type + required-first properties + additionalProperties).
   (def- fd-plan-obj ((cx FCx) (p sc/FPlan) (inst jp/JVal) (depth i64) (steps i64) (s1 i64)) -> i64
@@ -1686,13 +1689,18 @@
       (let ((mask (sc/fplan-mask p)))
         (match inst
           ((jp/JObj m)
-           (let* ((mlen (str-map-len m)) (nn (fxshr (sc/fplan-d p) 8)) (d1 (fx+ depth 1)))
-             (cond
-               ((and (not (fx= mask 0)) (fx= (fxand mask 64) 0)) (pk s1 1))
-               ((or (fx= (sc/fplan-c p) 0) (fx< s1 4096) (fx>= s1 1000000000000000) (fx< (fcx-max-depth cx) 40)
-                    (fx> d1 (fcx-max-depth cx)) (fx>= mlen 262143) (fx> nn (fx+ (fx* 2 mlen) 8)))
-                (fd-node cx (sc/fplan-id p) inst depth nil steps))
-               (t (fd-plan-obj-found cx p m mlen d1 s1 0)))))
+           (if (and (not (fx= mask 0)) (fx= (fxand mask 64) 0))
+             (pk s1 1)
+             (let* ((mlen (str-map-len m)) (pd (sc/fplan-d p)) (rcnt (fxand pd 255)) (nn (fxshr pd 8)) (d1 (fx+ depth 1)))
+               (cond
+                 ((or (fx= (sc/fplan-c p) 0) (fx< s1 4096) (fx>= s1 1000000000000000) (fx< (fcx-max-depth cx) 40)
+                      (fx> d1 (fcx-max-depth cx)) (fx>= mlen 262143) (fx> nn (fx+ (fx* 2 mlen) 8)))
+                  (fd-node cx (sc/fplan-id p) inst depth nil steps))
+                 ((fx< mlen rcnt) (pk s1 1))
+                 (t
+                  (let* ((st0 (fxor (fxshl nn 16) (fxor (fxshl rcnt 24) (fxor (fxshl d1 32) (fxshl mlen 39)))))
+                         (res (fd-obj-loop cx (sc/fplan-names p) (sc/fplan-kids p) m st0 s1)))
+                    (fd-obj-finish-m cx res mlen (sc/fplan-b p) (sc/fplan-a p) d1)))))))
           (_ (pk s1 (if (or (fx= mask 0) (type-ok? mask inst)) 0 1)))))))
 
   ;; Validates homogeneous array elements xs[i..n) against item plan ip (n precomputed, 6 register args).
