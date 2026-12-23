@@ -1,6 +1,6 @@
 -- @alien-proof: extracted
 -- Mechanically extracted constant and behavioral refinement proofs connecting
--- OsNetHardeningExtracted (from lib/os_net_{quic_reasm,h2,tcp_srv,tcp_srv_access}.aln)
+-- OsNetHardeningExtracted (from lib/os/net_{quic_reasm,h2,tcp_srv,tcp_srv_access}.aln)
 -- to the protocol model definitions in OsNetHardeningSafety.lean.
 import AlienPrelude
 import OsNetHardeningExtracted
@@ -52,7 +52,7 @@ theorem NHE1_extracted_constants_match_model :
     srv_max_consumed_cookies_int = Int.ofNat SRV_MAX_CONSUMED_COOKIES := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- NHE2: Extracted `hpack_entry_size` from `lib/os_net_h2.aln` exactly refines
+/-- NHE2: Extracted `hpack_entry_size` from `lib/os/net_h2.aln` exactly refines
     `OsNetHardeningSafety.hpackEntrySize` for all byte strings within 61-bit fixnum range. -/
 theorem NHE2_extracted_hpack_entry_size_refines_model [AValModel]
     (nm val : List UInt8)
@@ -87,7 +87,7 @@ theorem NHE2_extracted_hpack_entry_size_refines_model [AValModel]
     rw [Int.ofNat_eq_natCast]; omega
   exact congrArg AVal.int heq
 
-/-- NHE3: Extracted `os_net_h2_hpack_dyn_new` from `lib/os_net_h2.aln` constructs an empty
+/-- NHE3: Extracted `os_net_h2_hpack_dyn_new` from `lib/os/net_h2.aln` constructs an empty
     HPACK dynamic table (`entries = nil`, `size = 0`) whose `max_size` is clamped to
     `[0, H2_MAX_HEADER_TABLE_SIZE]`. -/
 theorem NHE3_extracted_hpack_dyn_new_well_formed [AValModel]
@@ -178,7 +178,7 @@ private theorem aFxShl_nonneg_pow (bc : Int) (sh : Nat)
     omega
   exact congrArg AVal.int (aFxWrap_id hprodLo (by omega))
 
-/-- NHE4: Extracted `os_net_quic_compute_pto_from_rtt` from `lib/os_net_quic_reasm.aln`
+/-- NHE4: Extracted `os_net_quic_compute_pto_from_rtt` from `lib/os/net_quic_reasm.aln`
     refines `OsNetHardeningSafety.computePtoFromRtt` identically for ALL 61-bit `srtt`,
     `rvar`, `probes` (including the full `sh ∈ [0..6]` exponential backoff shift path),
     and `maxPtoMs <= 2^50` (including the `maxPtoMs < 1 -> 1` floor), inheriting

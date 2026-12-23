@@ -113,23 +113,23 @@
                                 (str (at res 0)) " out=" (str/trim out)))
                 1))))))))
 
-;; Negative self-test 2: verify parsed slicer binds declarations to owning module (decoy module must not satisfy os_vfs).
+;; Negative self-test 2: verify parsed slicer binds declarations to owning module (decoy module must not satisfy os.vfs).
 (def- run-wrong-module-selftest () -> i64 (!io !fs !exec !actors !try)
   (let* ((repo (sh/cwd))
-         (sys-src (sh/read-file-or "lib/os_sys.aln" ""))
-         (vfs-src (sh/read-file-or "lib/os_vfs.aln" ""))
+         (sys-src (sh/read-file-or "lib/os/sys.aln" ""))
+         (vfs-src (sh/read-file-or "lib/os/vfs.aln" ""))
          (ext-src (sh/read-file-or "bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean" ""))
          (needle "(def- quota-p ")
          (pos (str/index-of vfs-src needle)))
     (if (or (null repo) (fx< pos 0) (fx= (len sys-src) 0) (fx= (len ext-src) 0))
-      (progn (print-err "[FAIL] selftest(module): unable to load live os_sys/os_vfs/extracted sources") 1)
+      (progn (print-err "[FAIL] selftest(module): unable to load live os.sys/os.vfs/extracted sources") 1)
       (let ((tmp (sh/mktemp-dir "os_typed_neg_mod")))
         (if (null tmp)
           (progn (print-err "[FAIL] selftest(module): failed to create temp dir") 1)
           (let* ((decoy "\n(module decoy (def- quota-p ((x i64)) -> bool (fx>= x 0)))\n")
                  (mut-vfs (cat (sub vfs-src 0 pos) "(def- quota-renamed-p "
                                (sub vfs-src (fx+ pos (len needle)) (len vfs-src)) decoy))
-                 (_d1 (sh/mkdir-p (sh/path-join tmp "lib")))
+                 (_d1 (sh/mkdir-p (sh/path-join tmp "lib/os")))
                  (_d2 (sh/mkdir-p (sh/path-join tmp "bench/verify/os/typed_extract")))
                  (_d3 (sh/mkdir-p (sh/path-join tmp "build")))
                  (stub-al (sh/path-join tmp "build/alien-lean"))
@@ -139,8 +139,8 @@
                                  (write-file (sh/path-join tmp "bench/verify/verif_targets.aln") "; marker\n")
                                  (write-file stub-al "#!/bin/sh\nexit 99\n")
                                  (write-file stub-a "#!/bin/sh\nexit 99\n")
-                                 (write-file (sh/path-join tmp "lib/os_sys.aln") sys-src)
-                                 (write-file (sh/path-join tmp "lib/os_vfs.aln") mut-vfs)
+                                 (write-file (sh/path-join tmp "lib/os/sys.aln") sys-src)
+                                 (write-file (sh/path-join tmp "lib/os/vfs.aln") mut-vfs)
                                  (write-file (sh/path-join tmp "bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean")
                                              ext-src)))))
                  (_ch (sh/exec-cmd (list "/bin/chmod" "700" stub-al stub-a) ""))
@@ -156,7 +156,7 @@
                  (out (cat (at res 2) (at res 3))))
             (sh/rm-rf tmp)
             (if (and (not (fx= rc 0))
-                     (str/contains out "missing requested declaration 'quota-p' in lib/os_vfs.aln (module os_vfs)"))
+                     (str/contains out "missing requested declaration 'quota-p' in lib/os/vfs.aln (module os.vfs)"))
               (progn (print "[PASS] selftest(module): decoy-module quota-p rejected fail-closed") 0)
               (progn
                 (print-err (cat "[FAIL] selftest(module): expected module-owner rejection, rc="

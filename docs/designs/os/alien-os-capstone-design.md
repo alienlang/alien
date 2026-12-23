@@ -23,7 +23,7 @@
 
 ### 1.3 Peer Ownership Matrix
 
-Consumes AlienFS, HW-HAL, Boot-Pkg, Desktop Shell, AlienNet, and `lib/os_sys.aln` (28 canonical error codes, 52-bit counter bound) strictly read-only with zero edits to peer kernels.
+Consumes AlienFS, HW-HAL, Boot-Pkg, Desktop Shell, AlienNet, and `lib/os/sys.aln` (28 canonical error codes, 52-bit counter bound) strictly read-only with zero edits to peer kernels.
 
 ---
 
@@ -79,7 +79,7 @@ Fixed 4 KiB linear-page IPC message opcodes across `files` (`OP_FS_*`), `display
 
 ### 4.3 Deterministic Error Mapping & Outcome Precedence
 
-Zero new `os_sys` error codes (maps Layer-0 `AOS_E*` deterministically onto the 28 canonical codes). Fixed precedence: (1) malformed ABI -> `ERR_ARG`, (2) stale `dom_gen`/`ReplyTicket`/`dep_obs`/`SpaceEpoch` -> `ERR_STALE`, (3) burned/revoked `Cap32` or cancelled ticket -> `ERR_REVOKED` (with anti-oracle `ERR_PERM` for foreign handles), (4) missing cap / `K18` / quarantined -> `ERR_PERM`, (5) quota/saturation -> `ERR_LIMIT`.
+Zero new `os.sys` error codes (maps Layer-0 `AOS_E*` deterministically onto the 28 canonical codes). Fixed precedence: (1) malformed ABI -> `ERR_ARG`, (2) stale `dom_gen`/`ReplyTicket`/`dep_obs`/`SpaceEpoch` -> `ERR_STALE`, (3) burned/revoked `Cap32` or cancelled ticket -> `ERR_REVOKED` (with anti-oracle `ERR_PERM` for foreign handles), (4) missing cap / `K18` / quarantined -> `ERR_PERM`, (5) quota/saturation -> `ERR_LIMIT`.
 
 ### 4.4 Deterministic Limits, Per-Device DMA Isolation & Memory/Page Budgets
 
