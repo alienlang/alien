@@ -11,7 +11,8 @@
           JmPipe JmMList JmMHash JmCall JmRef jm-parse slice-none fn-name
           ast-deep? JmPlan make-jmplan jmplan-tag jmplan-flags jmplan-op1 jmplan-op2 jmplan-i0 jmplan-i1 jmplan-f0
           jmplan-f1 jmplan-s0 jmplan-s1 jmplan-s2 jmplan-v0 jmplan-ks jmplan-kids jmplan-ast fb-plan compile-plan
-          cmp-f64-op cmp-val-num cmp-val-cold fast-num-ord vsize ref-of push-vec)
+          cmp-f64-op cmp-val-num cmp-val-cold fast-num-ord vsize ref-of push-vec
+          jp-make-int-cache jp-make-ok-int-cache jp-clamp jp-log2)
   (import result :as res)
   (import common_util :as _cu)
   (import jsonpath :as jp)
@@ -890,4 +891,20 @@
   ;; Extracts the inner expression of a JmRef node, or nil.
   (def ref-of ((n Jm)) -> (? Jm)
     (match n ((JmRef e) e) (_ nil)))
+
+  ;; Builds the 129-entry small-integer JVal cache 0..128.
+  (def jp-make-int-cache ((i i64) (dst (!vec jp/JVal))) -> (vec jp/JVal)
+    (if (fx> i 128) (let ((done dst)) done) (jp-make-int-cache (fx+ i 1) (put dst i (jp/JInt i)))))
+
+  ;; Builds the 129-entry cached (res/Ok (JInt i)) table 0..128 from ints.
+  (def jp-make-ok-int-cache ((ints (vec jp/JVal)) (i i64) (dst (!vec (res/Result jp/JVal str)))) -> (vec (res/Result jp/JVal str))
+    (if (fx> i 128) (let ((done dst)) done) (jp-make-ok-int-cache ints (fx+ i 1) (put dst i (res/Ok (at ints i))))))
+
+  ;; Clamps a cap (an exact integer of any size) into [1, hi].
+  (def jp-clamp ((x int) (hi i64)) -> i64
+    (cond ((fixnump x) (cond ((fx< x 1) 1) ((fx> x hi) hi) (t x))) ((< x 1) 1) (t hi)))
+
+  ;; floor(log2 n).
+  (def jp-log2 ((n i64) (acc i64)) -> i64
+    (if (fx<= n 1) acc (fx+ acc (fx- 63 (i64-clz n)))))
 )

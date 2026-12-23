@@ -6634,6 +6634,20 @@
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir
       (list "jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema" "jmespath_parse" "jmespath"))
+    (run-marker-check repo-dir "jsonschema/jsonpatch/jmespath hot kernels -O2 --opt-notes --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+            "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj"
+            "--opt-notes-fn" "jsonschema/fd-plan-obj-found" "--opt-notes-fn" "jsonschema/fd-plan-num-f64"
+            "--opt-notes-fn" "jsonschema/fd-enum-s" "--opt-notes-fn" "jsonschema/fd-swar2-s"
+            "--opt-notes-fn" "jsonschema_dfa/run-class" "--opt-notes-fn" "jsonpatch/sdiff-fold-step"
+            "--opt-notes-fn" "jsonpatch/ident-step-1" "--opt-notes-fn" "jsonpatch/obj-ident-fold?"
+            "--opt-notes-fn" "jsonpatch/apply-root-obj" "--opt-notes-fn" "jmespath/plan-filter-1pass-i"
+            "--opt-notes-fn" "jmespath/plan-filter-wide-i" "--opt-notes-fn" "jmespath/plan-len-filter-2i"
+            "--opt-notes-fn" "jmespath/plan-sum-fx" "--opt-notes-fn" "jmespath/plan-ext-flt"
+            "--opt-notes-fn" "jmespath/plan-minby-flt" "--opt-notes-fn" "jmespath/eval-mhash-entry"
+            "--opt-notes-fn" "jmespath/eval-plan" "--opt-notes-fn" "jmespath/eval-plan-hi"
+            "--lib-dir" "lib" "--file" "tests/stdlib/formats/jsonschema_regress_test.aln")
+      nil nil)
     (run-modes repo-dir alien "jsonschema compliance + RFC 6902/7396 property + JMESPath suite --strict-types --caps none"
       "tests/stdlib/formats/jsonschema_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "jsonschema" "tests/stdlib/formats/jsonschema_test.aln")
