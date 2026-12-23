@@ -21,20 +21,14 @@ final class TextMeasureCache {
     static final int NS_KIND = 0;
     static final int NS_FLAGS = 1;
     static final int NS_CHROME_ROLE = 2;
-    static final int NS_RADIUS_BITS = 9;
-    static final int NS_APPLIED_CLIP_RAD = 11;
     static final int NS_APP_Z = 17;
     static final int NS_SCALE_Q8 = 18;
-    static final int NS_TX_Q4 = 19;
-    static final int NS_TY_Q4 = 20;
-    static final int NS_ROT_Q4 = 21;
     static final int NS_ANIM_DUR = 22;
     static final int NS_ANIM_CURVE = 23;
     static final int NS_FRAME_W = 24;
     static final int NS_FRAME_H = 25;
     static final int NS_SHEET_DETENT = 27;
     static final int NS_A11Y_TRAITS = 31;
-    static final int NS_ASSET_BUCKETS = 35;
 
     static final long NF_HAS_RAD = 8L;
     static final long NF_HAS_APP_Z = 256L;
@@ -170,6 +164,25 @@ final class TextMeasureCache {
 
     static int clipPlan(long[] st, int value, int outlineDirty) {
         return stateOp(8, st, value, outlineDirty, 0, 0, 0, 0, null);
+    }
+
+    /** am_sdk_s_asset_op: bundled-asset buckets + NF_HAS_BUNDLED_ASSET (op 0..6, density used by op 6 only). */
+    static int assetOp(long[] st, int op, int a0, int a1, float density) {
+        return stateOp(9, st, op, a0, a1, Float.floatToRawIntBits(density), 0, 0, null);
+    }
+
+    /** am_sdk_s_alpha_plan: b0 cancel, b1 setAlpha, b2 animate for out[0] ms; bits 3.. = new dirty flags. */
+    static int alphaPlan(long[] st, float target, float current, int flags, int dirty, long[] out) {
+        return stateOp(10, st, Float.floatToRawIntBits(target), Float.floatToRawIntBits(current), flags, dirty, 0, 0,
+            out);
+    }
+
+    static int textRevOp(long[] tr, int op, long rev) {
+        return stateOp(11, tr, op, rev, 0, 0, 0, 0, null);
+    }
+
+    static int surfaceOp(long[] sf, int op, int w, int h, long base, long origin) {
+        return stateOp(12, sf, op, w, h, base, origin, 0, null);
     }
 
     static int layoutOp(int op, long a0, long a1, long a2, long a3,

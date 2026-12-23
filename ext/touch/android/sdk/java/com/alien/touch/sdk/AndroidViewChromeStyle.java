@@ -359,15 +359,16 @@ final class AndroidViewChromeStyle {
         }
     }
 
-    static void flushPendingTextPair(EditText et, TextFieldState st) {
-        if (!st.hasPendingText || !st.hasPendingRev) return;
-        long incomingRev = st.pendingRev;
+    /**
+     * Stage one half of a programmatic (text, rev) pair (op 0 = rev, 1 = text staged in st.pendingText); once paired,
+     * am_sdk_s_text_rev_op rejects a stale (<) or echo (==) rev and applies a newer one as the watermark.
+     */
+    static void stageTextPair(EditText et, TextFieldState st, int op, long rev) {
+        int r = TextMeasureCache.textRevOp(st.rev, op, rev);
+        if (r <= 0) return;
         String incomingText = st.pendingText;
-        st.hasPendingText = false;
         st.pendingText = null;
-        st.hasPendingRev = false;
-        if (incomingRev <= st.maxSeenRev) return; /* Reject stale (<) or echo (==) programmatic write. */
-        st.maxSeenRev = incomingRev;
+        if (r != 2) return;
         st.committedText = incomingText;
         applyEditTextValueSuppressed(et, st, incomingText);
     }

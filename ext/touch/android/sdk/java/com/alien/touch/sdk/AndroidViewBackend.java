@@ -311,36 +311,24 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return changed;
     }
 
-    /** Resolve a drawable resource ID with an O(1) cache (misses cached as 0). */
-    private int resolveDrawableId(String resName) {
-        if (resName == null || resName.isEmpty()) {
+    /**
+     * Resolve a drawable resource ID with an O(1) cache (misses cached as 0); an "icon:<name>" asset ID (icon)
+     * maps to ic_<name> without per-bind String normalization on cache hits.
+     */
+    private int resolveDrawableId(String key, boolean icon) {
+        if (key == null || key.isEmpty()) {
             return 0;
         }
-        Integer cached = drawableIdCache.get(resName);
+        Integer cached = drawableIdCache.get(key);
         if (cached != null) {
             return cached.intValue();
         }
-        int resId = context.getResources().getIdentifier(
-            resName, "drawable", context.getPackageName());
+        String resName = icon ? "ic_" + key.substring(5).replace('.', '_') : key;
+        int resId = context.getResources().getIdentifier(resName, "drawable", context.getPackageName());
         if (drawableIdCache.size() >= MAX_DRAWABLE_ID_CACHE) {
             drawableIdCache.clear();
         }
-        drawableIdCache.put(resName, Integer.valueOf(resId));
-        return resId;
-    }
-
-    /** Resolve an "icon:<name>" asset ID without per-bind String normalization on cache hits. */
-    private int resolveIconDrawableId(String iconAssetId) {
-        Integer cached = drawableIdCache.get(iconAssetId);
-        if (cached != null) {
-            return cached.intValue();
-        }
-        String resName = "ic_" + iconAssetId.substring(5).replace('.', '_');
-        int resId = resolveDrawableId(resName);
-        if (drawableIdCache.size() >= MAX_DRAWABLE_ID_CACHE) {
-            drawableIdCache.clear();
-        }
-        drawableIdCache.put(iconAssetId, Integer.valueOf(resId));
+        drawableIdCache.put(key, Integer.valueOf(resId));
         return resId;
     }
 
@@ -830,14 +818,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         retireNode(rec);
         if (rec.refreshSpinner != null) {
-            if (rec.refreshSpinner.getParent() instanceof ViewGroup) {
-                ((ViewGroup) rec.refreshSpinner.getParent()).removeView(rec.refreshSpinner);
-            }
+            AndroidViewTypes.detach(rec.refreshSpinner);
             rec.refreshSpinner = null;
         }
-        if (rec.view.getParent() instanceof ViewGroup) {
-            ((ViewGroup) rec.view.getParent()).removeView(rec.view);
-        }
+        AndroidViewTypes.detach(rec.view);
         boolean viewRecycled = false;
         if (rec.view.getParent() == null) {
             if (rec.kind == AmProtocol.VIEW_TEXT) {
@@ -899,9 +883,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         mainLayer.removeAllViews();
         NodeRecord rec = nodes.get(id);
         if (rec != null) {
-            if (rec.view.getParent() instanceof ViewGroup) {
-                ((ViewGroup) rec.view.getParent()).removeView(rec.view);
-            }
+            AndroidViewTypes.detach(rec.view);
             mainLayer.addView(rec.view);
         }
     }
@@ -1049,23 +1031,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
     }
 
     private void incCommittedImageRef(AlienImageLruCache.Key key) {
-        if (key == null) {
-            return;
-        }
-        Integer cur = committedImageRefCounts.get(key);
-        committedImageRefCounts.put(key, (cur == null) ? 1 : (cur + 1));
+        if (key != null) committedImageRefCounts.merge(key, 1, Integer::sum);
     }
 
     private void decCommittedImageRef(AlienImageLruCache.Key key) {
-        if (key == null) {
-            return;
-        }
-        Integer cur = committedImageRefCounts.get(key);
-        if (cur == null || cur <= 1) {
-            committedImageRefCounts.remove(key);
-        } else {
-            committedImageRefCounts.put(key, cur - 1);
-        }
+        if (key != null) committedImageRefCounts.computeIfPresent(key, (k, n) -> (n <= 1) ? null : n - 1);
     }
 
     /** Unpin `oldKey` if this node pinned it; cancel its job once no committed node references it. */
@@ -1080,8 +1050,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             return;
         }
         rec.imageRequestGen = imageLoader.nextRequestGen();
-        rec.setAssetBuckets(rec.loadedBucketPx(), 0);
-        rec.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, false);
+        TextMeasureCache.assetOp(rec.state, 1, 1, 0, 0f);
         AlienImageLruCache.Key oldKey = rec.committedImageKey;
         rec.committedImageKey = null;
         decCommittedImageRef(oldKey);
@@ -1099,7 +1068,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (!(rec.view instanceof ImageView)) return;
         if (rec.imagePlaceholder != null && !rec.imagePlaceholder.isEmpty()
                 && AlienImageUriValidator.isValidAssetId(rec.imagePlaceholder)) {
-            int resId = resolveDrawableId(rec.imagePlaceholder);
+            int resId = resolveDrawableId(rec.imagePlaceholder, false);
             if (resId != 0) {
                 AndroidViewTypes.setNodeImageResource(rec, resId);
                 return;
@@ -1161,12 +1130,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (vg == null || childRec == null) {
             return;
         }
-        View child = childRec.view;
-        if (child.getParent() instanceof ViewGroup) {
-            ((ViewGroup) child.getParent()).removeView(child);
-        }
-        int clamped = Math.max(0, Math.min(index, vg.getChildCount()));
-        vg.addView(child, clamped);
+        View childView = childRec.view;
+        AndroidViewTypes.detach(childView);
+        /* removeView can reenter: attach only if both bindings still hold and child is still unparented. */
+        if (nodes.get(childId) != childRec || childRec.view != childView || childView.getParent() != null
+            || (parentId != 0L && nodes.get(parentId) != parentRec) || resolveChildHost(parentId) != vg) return;
+        vg.addView(childView, Math.max(0, Math.min(index, vg.getChildCount())));
     }
 
     @Override
@@ -1220,15 +1189,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     && rec.assetId != null && !rec.assetId.isEmpty()
                     && !rec.assetId.startsWith("icon:")
                     && !pendingAssetNodes.contains(id)
-                    && rec.hasFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET)) {
-                int wantBucket = computeAssetBucketPx(rec);
-                int activeBucket = Math.max(rec.loadedBucketPx(), rec.pendingBucketPx());
-                if (wantBucket > activeBucket) {
-                    if (applyBatchDepth > 0) {
-                        pendingAssetNodes.add(id);
-                    } else {
-                        loadBundledAssetAsync(id, rec, rec.assetId);
-                    }
+                    && rec.hasFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET)
+                    && TextMeasureCache.assetOp(rec.state, 6, 0, 0, density) == 1) {
+                /* Bundled and the frame's density bucket exceeds max(loaded, pending) (am_sdk_s_asset_op 6). */
+                if (applyBatchDepth > 0) {
+                    pendingAssetNodes.add(id);
+                } else {
+                    loadBundledAssetAsync(id, rec, rec.assetId);
                 }
             }
         }
@@ -1274,18 +1241,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         int physPx = TextMeasureCache.scrollHostOp(sv.ss, 5, totalItems, itemHQ4, logicalBaseYQ4, windowOriginYQ4,
             restoreScrollYQ4, scrollGen, jumpSeq, AmProtocol.lazyPhysSurfaceQ4(scaleQ4()), sv.getWidth(), density,
             sv.scrollOut);
-        if (physPx < -1) {
-            return;
-        }
-        /* Install surface bounds and reposition under callback suppression BEFORE row reprojection. */
-        sv.suppressScrollCallback = true;
-        try {
-            sv.applySurfaceBounds();
-            if (physPx >= 0) {
-                sv.cancelFlingAndScrollToPhysicalLocked(physPx);
-            }
-        } finally {
-            sv.suppressScrollCallback = false;
+        if (physPx >= -1) {
+            /* Install surface bounds and reposition under callback suppression BEFORE row reprojection. */
+            sv.scrollPhysicalSuppressed(physPx, true, true);
         }
     }
 
@@ -1306,7 +1264,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         AlienScrollView sv = (rec != null) ? rec.scrollView : null;
         int physPx = (sv != null) ? sv.hostOp(0, yQ4, jumpSeq, mode) : -1;
         if (sv != null && physPx >= 0) {
-            sv.scrollToPhysicalSuppressed(physPx);
+            sv.scrollPhysicalSuppressed(physPx, true, false);
         }
     }
 
@@ -1336,7 +1294,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         int physPx = sv.hostOp(0, logicalYQ4, 0L, 3);
         if (physPx >= 0) {
-            sv.syncPhysicalSuppressed(physPx);
+            sv.scrollPhysicalSuppressed(physPx, false, false);
         }
         return true;
     }
@@ -1348,9 +1306,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         TextFieldState st = (rec != null) ? rec.textField : null;
         if (st != null) {
             st.committedText = (committedText != null) ? committedText : "";
-            if (committedRev > st.maxSeenRev) {
-                st.maxSeenRev = committedRev;
-            }
+            TextMeasureCache.textRevOp(st.rev, 2, committedRev);
         }
     }
 
@@ -1399,37 +1355,23 @@ public final class AndroidViewBackend implements AlienViewBackend {
         scrollToLogical(nodeId, committedLogicalScrollYQ4, 0L, 2);
     }
 
-    private ThreadPoolExecutor ensureAssetDecodeExecutor() {
+    /**
+     * Lazily create the idle-timed-out 2-thread asset pool: the visible-image decode pool has an unbounded queue
+     * (on-screen rows are never dropped by speculative prefetch traffic, and stale tasks exit immediately via
+     * volatile NodeRecord.imageRequestGen checks before reading disk); the prefetch pool rejects beyond 32 queued.
+     */
+    private ThreadPoolExecutor ensureAssetExecutor(boolean prefetch) {
         synchronized (assetCacheLock) {
             if (backendDestroyed) return null;
-            if (assetDecodeExecutor == null) {
-                /* Unbounded visible-image decode pool: on-screen rows are never dropped
-                 * by speculative prefetch traffic, and stale tasks exit immediately via
-                 * volatile NodeRecord.imageRequestGen checks before reading disk. */
-                ThreadPoolExecutor exec = new ThreadPoolExecutor(
-                    2, 2, 15L, TimeUnit.SECONDS,
-                    new LinkedBlockingQueue<Runnable>(),
-                    new PrefetchThreadFactory());
-                exec.allowCoreThreadTimeOut(true);
-                assetDecodeExecutor = exec;
-            }
-            return assetDecodeExecutor;
-        }
-    }
-
-    private ThreadPoolExecutor ensureAssetPrefetchExecutor() {
-        synchronized (assetCacheLock) {
-            if (backendDestroyed) return null;
-            if (assetPrefetchExecutor == null) {
-                ThreadPoolExecutor exec = new ThreadPoolExecutor(
-                    2, 2, 15L, TimeUnit.SECONDS,
-                    new LinkedBlockingQueue<Runnable>(32),
-                    new PrefetchThreadFactory(),
+            ThreadPoolExecutor exec = prefetch ? assetPrefetchExecutor : assetDecodeExecutor;
+            if (exec == null) {
+                exec = new ThreadPoolExecutor(2, 2, 15L, TimeUnit.SECONDS,
+                    new LinkedBlockingQueue<Runnable>(prefetch ? 32 : Integer.MAX_VALUE), new PrefetchThreadFactory(),
                     new ThreadPoolExecutor.AbortPolicy());
                 exec.allowCoreThreadTimeOut(true);
-                assetPrefetchExecutor = exec;
+                if (prefetch) assetPrefetchExecutor = exec; else assetDecodeExecutor = exec;
             }
-            return assetPrefetchExecutor;
+            return exec;
         }
     }
 
@@ -1543,7 +1485,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         /* The leaf matched "_<ASCII digits>" after >= 1 leading byte, so the UTF-16 index of '_' is > 0. */
         int underChar = assetId.length() - 1 - (int) parsed[0];
         int baseIdx = (int) parsed[1];
-        ThreadPoolExecutor exec = ensureAssetPrefetchExecutor();
+        ThreadPoolExecutor exec = ensureAssetExecutor(true);
         if (exec == null) {
             return;
         }
@@ -1579,49 +1521,44 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
+    /** Drop a deferred or in-flight bundled-asset load for `id` and forget its buckets and loaded id (asset op 0). */
+    private void resetBundledAsset(long id, NodeRecord rec) {
+        pendingAssetNodes.remove(id);
+        rec.imageRequestGen = imageLoader.nextRequestGen();
+        TextMeasureCache.assetOp(rec.state, 0, 0, 0, 0f);
+        rec.loadedAssetId = "";
+    }
+
     private void loadBundledAssetAsync(final long nodeId, final NodeRecord rec, final String assetId) {
         final long reqGen = imageLoader.nextRequestGen();
         rec.imageRequestGen = reqGen;
-        if (assetId == null || TextMeasureCache.imgAssetOp(TextMeasureCache.utf8(assetId), 4, 0, 0, 0, null) == 0) {
-            rec.setAssetBuckets(0, 0);
-            rec.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, false);
-            rec.loadedAssetId = "";
-            applyImagePlaceholderIfReady(rec);
-            return;
-        }
-        final int bucketPx = computeAssetBucketPx(rec);
-        final String cacheKey = assetCacheKey(assetId, bucketPx);
-        Bitmap cached = getCachedAssetBitmap(cacheKey);
+        final boolean valid = assetId != null
+            && TextMeasureCache.imgAssetOp(TextMeasureCache.utf8(assetId), 4, 0, 0, 0, null) != 0;
+        final int bucketPx = valid ? computeAssetBucketPx(rec) : 0;
+        final String cacheKey = valid ? assetCacheKey(assetId, bucketPx) : null;
+        Bitmap cached = valid ? getCachedAssetBitmap(cacheKey) : null;
         if (cached != null) {
-            rec.setAssetBuckets(bucketPx, 0);
-            rec.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, true);
+            TextMeasureCache.assetOp(rec.state, 2, bucketPx, 1, 0f);
             rec.loadedAssetId = assetId;
             AndroidViewTypes.setNodeImageBitmap(rec, cached);
             prefetchSiblingAssets(assetId, bucketPx);
             return;
         }
-        if (missingAssetCache.containsKey(assetId)) {
-            rec.setAssetBuckets(0, 0);
-            rec.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, false);
-            rec.loadedAssetId = "";
-            applyImagePlaceholderIfReady(rec);
-            return;
-        }
-        /* Keep the currently displayed lower-resolution bitmap on screen during a
-         * frame-growth bucket upgrade (avoiding visible flicker on rotation/lightbox). */
-        boolean preserveCurrent = (rec.loadedBucketPx() > 0 && assetId.equals(rec.loadedAssetId));
-        rec.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, true);
-        if (!preserveCurrent) {
-            rec.setAssetBuckets(0, 0);
+        /* Invalid or known-missing ids reset (op 0); otherwise keep the displayed lower-resolution bitmap during a
+         * frame-growth bucket upgrade of the same id (op 4, avoiding visible flicker on rotation/lightbox). */
+        boolean reset = !valid || missingAssetCache.containsKey(assetId);
+        int same = (!reset && assetId.equals(rec.loadedAssetId)) ? 1 : 0;
+        if (TextMeasureCache.assetOp(rec.state, reset ? 0 : 4, same, 0, 0f) > 0) {
             rec.loadedAssetId = "";
             applyImagePlaceholderIfReady(rec);
         }
-        ThreadPoolExecutor exec = ensureAssetDecodeExecutor();
+        if (reset) return;
+        ThreadPoolExecutor exec = ensureAssetExecutor(false);
         if (exec == null) {
-            rec.setAssetBuckets(rec.loadedBucketPx(), 0);
+            TextMeasureCache.assetOp(rec.state, 1, 0, 0, 0f);
             return;
         }
-        rec.setAssetBuckets(rec.loadedBucketPx(), bucketPx);
+        TextMeasureCache.assetOp(rec.state, 5, bucketPx, 0, 0f);
         try {
             exec.execute(new Runnable() {
                 @Override
@@ -1644,14 +1581,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
                                     || !assetId.equals(cur.assetId)) {
                                 return;
                             }
-                            cur.setAssetBuckets(cur.loadedBucketPx(), 0);
                             if (decoded == null || decoded.isRecycled()) {
-                                if (missingAssetCache.containsKey(assetId)) {
-                                    cur.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, false);
-                                }
+                                /* Drop the pending bucket; a definitive miss also clears NF_HAS_BUNDLED_ASSET. */
+                                TextMeasureCache.assetOp(cur.state, 1, missingAssetCache.containsKey(assetId) ? 1 : 0,
+                                    0, 0f);
                                 return;
                             }
-                            cur.setAssetBuckets(bucketPx, 0);
+                            TextMeasureCache.assetOp(cur.state, 2, bucketPx, 0, 0f);
                             cur.loadedAssetId = assetId;
                             AndroidViewTypes.setNodeImageBitmap(cur, decoded);
                             prefetchSiblingAssets(assetId, bucketPx);
@@ -1661,7 +1597,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             });
         } catch (RuntimeException ignored) {
             /* Executor shutting down during backend destroy(). */
-            rec.setAssetBuckets(rec.loadedBucketPx(), 0);
+            TextMeasureCache.assetOp(rec.state, 1, 0, 0, 0f);
         }
     }
 
@@ -1771,19 +1707,15 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_OPACITY_Q8: {
                 final float targetA = Math.max(0f, Math.min(1f, value / 255.0f));
-                if (rec.alphaEndAction == null && v.getAlpha() == targetA) {
-                    rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);
-                    break;
-                }
-                int durMs = (int) rec.state[TextMeasureCache.NS_ANIM_DUR];
-                if (durMs > 150 && !ValueAnimator.areAnimatorsEnabled()) durMs = 150;
-                if (!rec.hasFlag(TextMeasureCache.NF_HAS_INIT_FRAME) || durMs <= 0) {
-                    AndroidViewChromeStyle.cancelAlphaAnimation(rec);
-                    if (targetA != 1f || (rec.dirtyFlags & AndroidViewTypes.DIRTY_ALPHA) != 0) v.setAlpha(targetA);
-                    rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);
-                } else if (rec.alphaEndAction != null || targetA != 1f
-                        || (rec.dirtyFlags & AndroidViewTypes.DIRTY_ALPHA) != 0) {
-                    rec.dirtyFlags |= AndroidViewTypes.DIRTY_ALPHA;
+                /* Skip / immediate / animate plan, the clamped duration (propOut[0]), and DIRTY_ALPHA run in
+                 * am_sdk_s_alpha_plan: b0 = cancel the pending fade, b1 = set now, b2 = animate; bits 3.. = dirty. */
+                int ap = TextMeasureCache.alphaPlan(rec.state, targetA, v.getAlpha(),
+                    (rec.alphaEndAction != null ? 1 : 0) | (ValueAnimator.areAnimatorsEnabled() ? 2 : 0),
+                    rec.dirtyFlags, propOut);
+                if ((ap & 1) != 0) AndroidViewChromeStyle.cancelAlphaAnimation(rec);
+                if (nodes.get(id) != rec || rec.view != v) break;
+                if ((ap & 2) != 0) v.setAlpha(targetA);
+                if ((ap & 4) != 0) {
                     Runnable endAction = new Runnable() {
                         @Override
                         public void run() {
@@ -1793,7 +1725,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         }
                     };
                     rec.alphaEndAction = endAction;
-                    v.animate().alpha(targetA).setDuration(durMs).withEndAction(endAction).start();
+                    v.animate().alpha(targetA).setDuration(propOut[0]).withEndAction(endAction).start();
+                }
+                if (nodes.get(id) == rec && rec.view == v) {
+                    rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, ((ap >>> 3) & AndroidViewTypes.DIRTY_ALPHA) != 0);
                 }
                 break;
             }
@@ -1836,13 +1771,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_CLIP:
                 if (rec.scrollView != null) {
-                    /* AlienScrollView always clips its scrolled viewport to its own bounds. */
-                    rec.scrollView.setClipChildren(true);
-                    rec.scrollView.setClipToPadding(true);
-                    rec.scrollView.setOutlineProvider(ViewOutlineProvider.BOUNDS);
-                    rec.scrollView.setClipToOutline(true);
-                    rec.scrollView.surface.setClipChildren(true);
-                    rec.scrollView.surface.setClipToPadding(true);
+                    rec.scrollView.pinViewportClip();
                 } else if (v instanceof ViewGroup) {
                     boolean clip = (value != 0);
                     ((ViewGroup) v).setClipChildren(clip);
@@ -1864,9 +1793,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             case AmProtocol.PROP_TEXT_REV:
                 /* Stage pendingRev and flush once paired with pendingText. */
                 if (rec.textField != null && v instanceof EditText) {
-                    rec.textField.pendingRev = value & 0xFFFFFFFFL;
-                    rec.textField.hasPendingRev = true;
-                    AndroidViewChromeStyle.flushPendingTextPair((EditText) v, rec.textField);
+                    AndroidViewChromeStyle.stageTextPair((EditText) v, rec.textField, 0, value);
                 }
                 break;
             case AmProtocol.PROP_MAX_LINES:
@@ -1985,8 +1912,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     if (rec.textField != null) {
                         /* Sol H-7: stage pendingText and flush once paired with pendingRev. */
                         rec.textField.pendingText = text;
-                        rec.textField.hasPendingText = true;
-                        AndroidViewChromeStyle.flushPendingTextPair(et, rec.textField);
+                        AndroidViewChromeStyle.stageTextPair(et, rec.textField, 1, 0L);
                     } else {
                         et.setText(text);
                     }
@@ -2003,13 +1929,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 rec.assetId = text;
                 if (v instanceof ImageView && text.startsWith("icon:")) {
                     ImageView iv = (ImageView) v;
-                    pendingAssetNodes.remove(id);
-                    rec.imageRequestGen = imageLoader.nextRequestGen();
-                    rec.setAssetBuckets(0, 0);
-                    rec.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, false);
-                    rec.loadedAssetId = "";
+                    resetBundledAsset(id, rec);
                     rec.isIcon = true;
-                    int resId = resolveIconDrawableId(text);
+                    int resId = resolveDrawableId(text, true);
                     iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                     if (resId != 0) AndroidViewTypes.setNodeImageResource(rec, resId);
                     if (rec.hasFgColor) AndroidViewTypes.setNodeImageTint(rec, ColorStateList.valueOf(rec.fgColorArgb));
@@ -2018,8 +1940,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     }
                 } else if (profile == AmProtocol.PROFILE_WAVE3_V1 && rec.kind == AmProtocol.VIEW_IMAGE) {
                     pendingAssetNodes.remove(id);
-                    rec.setAssetBuckets(rec.loadedBucketPx(), 0);
-                    rec.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, false);
+                    TextMeasureCache.assetOp(rec.state, 1, 1, 0, 0f);
                     rec.isIcon = false;
                     AndroidViewTypes.setNodeImageTint(rec, null);
                     stageNodeImageCandidate(rec);
@@ -2031,34 +1952,21 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
                     }
                     if (text.isEmpty()) {
-                        pendingAssetNodes.remove(id);
-                        rec.imageRequestGen = imageLoader.nextRequestGen();
-                        rec.setAssetBuckets(0, 0);
-                        rec.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, false);
-                        rec.loadedAssetId = "";
+                        resetBundledAsset(id, rec);
                         AndroidViewTypes.clearNodeImage(rec);
                     } else {
                         /* Preserve deterministic drawable-resource-first precedence; drawableIdCache
                          * caches misses as 0 in O(1) (1024 entries), avoiding repeated JNI scans. */
-                        int resId = resolveDrawableId(text);
+                        int resId = resolveDrawableId(text, false);
                         if (resId != 0) {
-                            pendingAssetNodes.remove(id);
-                            rec.imageRequestGen = imageLoader.nextRequestGen();
-                            rec.setAssetBuckets(0, 0);
-                            rec.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, false);
-                            rec.loadedAssetId = "";
+                            resetBundledAsset(id, rec);
                             AndroidViewTypes.setNodeImageResource(rec, resId);
                         } else if (applyBatchDepth > 0) {
                             /* Defer until endApplyBatch() so OP_SET_FRAME populates true view bounds
                              * before computeAssetBucketPx() chooses the downsampling bucket. */
                             rec.imageRequestGen = imageLoader.nextRequestGen();
-                            rec.setFlag(TextMeasureCache.NF_HAS_BUNDLED_ASSET, true);
-                            if (!text.equals(rec.loadedAssetId)) {
-                                rec.setAssetBuckets(0, 0);
-                                rec.loadedAssetId = "";
-                            } else {
-                                rec.setAssetBuckets(rec.loadedBucketPx(), 0);
-                            }
+                            int same = text.equals(rec.loadedAssetId) ? 1 : 0;
+                            if (TextMeasureCache.assetOp(rec.state, 3, same, 0, 0f) > 0) rec.loadedAssetId = "";
                             pendingAssetNodes.add(id);
                         } else {
                             loadBundledAssetAsync(id, rec, text);
