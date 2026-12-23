@@ -1,0 +1,507 @@
+#!/usr/bin/env alien-run
+;;; Certifies the freestanding launch policy, O(K) prefix sums, emitted GPU arithmetic, and live plan graph switching.
+
+(import ml.bin_codec :as bc)
+(import ml.num :as num)
+(import ml.ptx_interp :as pi)
+(import ml.runtime :as rt)
+(import ml.simt_sim :as sim)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails closed with a test-specific diagnostic.
+(def- check! ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "embedding-bag atomic: " label))))
+
+;; Unwraps a runtime or interpreter result.
+(def- ok! ((label str) (res any)) -> any
+  (if (eq (car res) 'ok) (cdr res) (error (cat label ": " (str (cdr res))))))
+
+;; Runs a build or audit command and returns its output only on success.
+(def- run! ((cmd (list str))) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (check! (cat (string-join cmd " ") "\n" (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; Exercises the freshly built freestanding object through its C ABI, including O(K) prefix sums,
+;; null-base safety, and parallelism-aware crossover checks.
+(def- leaf-driver () -> str
+  (string-join
+    (list
+      "(extern-c alloc \"calloc\" ((n u64) (size u64)) -> c-ptr)"
+      "(extern-c free-buf \"free\" ((p c-ptr)) -> void)"
+      "(extern-c mode \"w5a_cp_emb_atom_mode\" ((d c-ptr) (dl i64) (k i64) (det i64)) -> i64)"
+      "(extern-c pack \"w5a_cp_emb_blk\" ((d c-ptr) (dl i64) (k i64) (m i64) (p c-ptr) (pl i64)) -> i64)"
+      "(def- ck ((label str) (a i64) (b i64)) -> bool (if (= a b) t (error (cat label \": \" (str a) \" != \" (str b)))))"
+      "(def- desc! ((p i64) (o i64) (v i64) (d i64) (l i64) (b i64) (flags i64)) -> bool !ffi"
+      "  (ffi-write-i64 p o 4096) (ffi-write-i64 p (+ o 8) 8192) (ffi-write-i64 p (+ o 16) 12288)"
+      "  (ffi-write-i64 p (+ o 24) 16384) (ffi-write-i64 p (+ o 32) 20480) (ffi-write-i64 p (+ o 40) v)"
+      "  (ffi-write-i64 p (+ o 48) d) (ffi-write-i64 p (+ o 56) l) (ffi-write-i64 p (+ o 64) b)"
+      "  (ffi-write-i64 p (+ o 72) flags) t)"
+      "(def- hostile! ((p i64) (out i64) (off i64) (x i64)) -> bool !ffi"
+      "  (let ((saved (ffi-read-i64 p off)))"
+      "    (ffi-write-i64 p off x) (ck (cat \"unsafe mode at byte \" (str off)) (mode p 128 1 0) 0)"
+      "    (ck \"unsafe pack\" (pack p 128 1 2 out 0) -1) (ffi-write-i64 p off saved) t))"
+      "(def- empty! ((p i64) (out i64) (off i64)) -> bool !ffi"
+      "  (let ((saved (ffi-read-i64 p off))) (ffi-write-i64 p off 0)"
+      "    (ck \"no scatter for empty table\" (mode p 128 1 0) 0)"
+      "    (ck \"empty table has no CTA\" (pack p 128 1 2 out 0) 0) (ffi-write-i64 p off saved) t))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (let ((p (alloc 3 128)) (out (alloc 6 8)))"
+      "    (desc! p 0 9000 65 7 3 550) (desc! p 128 4 1 0 9 0) (desc! p 256 4 7 2 4 9)"
+      "    (ck \"null desc mode\" (mode 0 128 1 0) 0)"
+      "    (ck \"null desc pack\" (pack 0 128 1 2 out 16) -1)"
+      "    (ck \"null desc pack k=0\" (pack 0 128 0 2 out 0) -1)"
+      "    (ck \"null blk pack\" (pack p 128 1 2 0 128) -1)"
+      "    (ck \"null blk count ok\" (pack p 384 3 2 0 0) 4)"
+      "    (ck \"work qualifies\" (mode p 384 3 0) 1) (ck \"det overrides\" (mode p 384 3 1) 0)"
+      "    (ck \"strict empty table still zeroed\" (pack p 384 3 1 out 0) 4)"
+      "    (ck \"count only\" (pack p 384 3 2 out 0) 4) (ck \"short pfx slice\" (pack p 384 3 2 out 31) -1)"
+      "    (ffi-write-i64 out 32 99) (ck \"pack O(K) pfx\" (pack p 384 3 2 out 32) 4)"
+      "    (ck \"pfx[0]\" (ffi-read-i64 out 0) 0) (ck \"pfx[1]\" (ffi-read-i64 out 8) 2)"
+      "    (ck \"pfx[2] skips empty\" (ffi-read-i64 out 16) 2) (ck \"pfx[3] total\" (ffi-read-i64 out 24) 4)"
+      "    (ck \"pack canary\" (ffi-read-i64 out 32) 99) (ck \"bad mode\" (pack p 384 3 3 out 0) -1)"
+      "    (ck \"truncated descriptor\" (mode p 383 3 0) 0) (ck \"truncated pack\" (pack p 383 3 2 out 0) -1)"
+      "    (ck \"negative count\" (pack p 128 -1 2 out 0) -1) (ck \"negative slice\" (pack p 128 1 2 out -1) -1)"
+      "    (empty! p out 40) (empty! p out 48) (empty! p out 56) (empty! p out 64)"
+      "    (hostile! p out 72 64) (hostile! p out 72 48) (hostile! p out 72 768)"
+      "    (hostile! p out 0 0) (hostile! p out 16 3) (hostile! p out 24 0) (hostile! p out 32 -4)"
+      "    (hostile! p out 56 2147483648) (hostile! p out 48 -1) (hostile! p out 48 1152921504606846975)"
+      "    (hostile! p out 64 4294967296) (hostile! p out 64 4294967297)"
+      "    (desc! p 0 9000 1 0 3 8) (ffi-write-u8 p 63 16)"
+      "    (ck \"i64 offset width allows large L\" (mode p 128 1 0) 1)"
+      "    (ffi-write-i64 p 72 12) (ck \"i64 values byte overflow\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 2147483649 1 7 3 0) (ck \"i32 row ceiling\" (mode p 128 1 0) 0)"
+      "    (ffi-write-i64 p 72 4) (ck \"i64 rows not narrowed\" (mode p 128 1 0) 1)"
+      "    (desc! p 0 4 1 7 2147483647 0) (desc! p 128 4 1 7 2147483647 0)"
+      "    (ck \"aggregate grid overflow\" (pack p 256 2 2 out 0) -1) (ck \"grid overflow falls back\" (mode p 256 2 0) 0)"
+      "    (desc! p 0 4 1 7 31 0) (ck \"small table stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 128 4 1 7 1 0) (ck \"enough coalesced bags\" (mode p 256 2 0) 1)"
+      "    (desc! p 0 1 8192 8193 1 0) (ck \"wide-D B=1 L=8193 stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 1 32 8193 1 0) (ck \"single-bag L=8193 stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 4 8192 1 32 0) (ck \"wide-D B=32 under-parallel stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 100000 8192 8192 1 0) (ck \"V=100000 D=8192 L=8192 B=1 stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 65537 4096 8192 2 0) (ck \"V=65537 D=4096 L=8192 B=2 stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 1 8192 8192 1 0) (desc! p 128 8193 1 256 256 0)"
+      "    (ck \"mixed 2-table under-parallel stays strict\" (mode p 256 2 0) 0)"
+      "    (desc! p 0 10000 64 16384 2048 0) (ck \"B=2048 D=64 L=16384 V=10000 atomic\" (mode p 128 1 0) 1)"
+      "    (desc! p 0 8193 1 1 100000000 0) (ck \"B=100M V=8193 D=1 L=1 atomic\" (mode p 128 1 0) 1)"
+      "    (ffi-write-i64 out 16 77)"
+      "    (ck \"B=100M O(K) 16-byte pfx\" (pack p 128 1 2 out 16) 50000000)"
+      "    (ck \"B=100M pfx[0]\" (ffi-read-i64 out 0) 0)"
+      "    (ck \"B=100M pfx[1]\" (ffi-read-i64 out 8) 50000000)"
+      "    (ck \"B=100M pfx canary\" (ffi-read-i64 out 16) 77)"
+      "    (free-buf out) (free-buf p) (print \"leaf-cases-pass\") 0))")
+    "\n"))
+
+;; Builds w5a_cuda_plan_leaves.o into tmp (auditing 0 UND / 0 relocs / strict-unpriv portably)
+;; and links the Pure-Alien C-ABI driver against it.
+(def- test-leaves! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((leaf (sh/path-join tmp "w5a_cuda_plan_leaves.o"))
+         (src (sh/path-join tmp "leaf_cases.aln")) (obj (sh/path-join tmp "leaf_cases.o"))
+         (exe (sh/path-join tmp "leaf_cases")))
+    (run! (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                "--src" "ext/ml/kernels/w5a_cuda_plan_leaves.aln"
+                "--quoted-def" "xa-w5a-cuda-plan-leaves-src"
+                "--visibility" "hidden" "--out" leaf))
+    (check! "no undefined symbols" (equal (s/trim (run! (list "nm" "-u" leaf))) ""))
+    (write-file src (leaf-driver))
+    (run! (list "./build/alien" "--lib-dir" "lib" "--file" src "--out-obj" obj))
+    (run! (list "cc" obj leaf "-o" exe "-lm" "-pthread"))
+    (check! "ABI, null-base, O(K) pfx, and crossover cases ran" (s/contains (run! (list exe)) "leaf-cases-pass"))
+    (print "[PASS] freestanding mode, null-base guards, and O(K) prefix packing (0 UND, 0 relocations)")
+    t))
+
+;; Fixture tables have disjoint scratch regions inside the simulator's first buffer.
+(struct Fixture
+  (id i64) (d i64) (grad-code i64) (weight-code i64) (idx64 bool) (off64 bool) (mean bool)
+  (indices (list i64)) (offsets (list i64)))
+
+;; Maps a table-local location to a byte offset, beyond up to 8 packed descriptors (1024 B).
+(def- addr ((f Fixture) (off i64)) -> i64 (fx+ 1024 (fx+ (fx* (fixture-id f) 8192) off)))
+
+;; Sets an aligned little-endian word in the simulator backing allocation.
+(def- put32 ((mem any) (addr i64) (val i64)) -> any
+  (pvec-set mem (fxshr addr 2) (fxand val 4294967295)))
+
+;; Sets both limbs of a 64-bit field, preserving negative and high-word index fixtures.
+(def- put64 ((mem any) (addr i64) (val i64)) -> any
+  (let ((p (num/u64-from-fixnum val)))
+    (put32 (put32 mem addr (num/u64-lo p)) (fx+ addr 4) (num/u64-hi p))))
+
+;; Initializes a word buffer of the requested size.
+(def- fill-words ((n i64) (mem any)) -> any
+  (if (fx= n 0) mem (fill-words (fx- n 1) (pvec-push mem 0))))
+
+;; Fills n consecutive u32 words starting at byte offset p with raw bit pattern w.
+(def- fill-region32 ((mem any) (p i64) (i i64) (n i64) (w i64)) -> any
+  (if (fx>= i n) mem (fill-region32 (put32 mem (fx+ p (fx* i 4)) w) p (fx+ i 1) n w)))
+
+;; Provides varying non-integer, signed values with normal f32 products.
+(def- datum ((i i64) (salt i64)) -> f64
+  (f64/ (f64 (fx- (fxmod (fx+ (fx* i 13) salt) 29) 14)) 7.0))
+
+;; Encodes a fixture element as the exact bits the GPU will load.
+(def- fp-bits ((x f64) (code i64)) -> i64
+  (cond ((fx= code 1) (bc/f16-to-bits x))
+        ((fx= code 2) (bc/bf16-to-bits x))
+        (t (bc/f32-to-bits x))))
+
+;; Reconstructs the quantized f32 lane input for the CPU oracle.
+(def- qdatum ((i i64) (salt i64) (code i64)) -> f64
+  (let ((bits (fp-bits (datum i salt) code)))
+    (cond ((fx= code 1) (bc/bits-to-f16 bits)) ((fx= code 2) (bc/bits-to-bf16 bits)) (t (bc/bits-to-f32 bits)))))
+
+;; Stores gradients or weights of one dtype, preserving adjacent 16-bit elements.
+(def- put-fps ((mem any) (p i64) (i i64) (n i64) (salt i64) (code i64)) -> any
+  (if (fx>= i n) mem
+    (let* ((bits (fp-bits (datum i salt) code))
+           (m (if (fx= code 0) (put32 mem (fx+ p (fx* i 4)) bits)
+                (let* ((w (fx+ p (fx* (fxshr i 1) 4)))
+                       (old (pvec-ref mem (fxshr w 2))))
+                  (put32 mem w (if (fx= (fxand i 1) 0) (fxor (fxand old 4294901760) bits)
+                                (fxor (fxand old 65535) (fxshl bits 16))))))))
+      (put-fps m p (fx+ i 1) n salt code))))
+
+;; Packs one integer list in the chosen index or offset width.
+(def- put-ints ((mem any) (p i64) (xs (list i64)) (wide bool)) -> any
+  (cond ((null xs) mem)
+        (wide (put-ints (put64 mem p (car xs)) (fx+ p 8) (cdr xs) wide))
+        (t (put-ints (put32 mem p (car xs)) (fx+ p 4) (cdr xs) wide))))
+
+;; Packs all fields, guard words, and optional dirty prefill into an output table.
+(def- fixture-mem ((mem any) (f Fixture) (dirty-bits i64)) -> any
+  (let* ((d (fixture-d f)) (b (fx- (len (fixture-offsets f)) 1)) (l (len (fixture-indices f)))
+         (dy (addr f 0)) (vi (addr f 3072)) (of (addr f 3328)) (w (addr f 3584)) (out (addr f 4096))
+         (wc (fixture-weight-code f))
+         (shape-flags (fx+ (if (fixture-idx64 f) 4 0) (if (fixture-off64 f) 8 0)))
+         (dtype-flags (fx+ (if (fx>= wc 0) (fx+ 2 (fxshl wc 8)) 0) (fxshl (fixture-grad-code f) 4)))
+         (flags (fx+ (if (fixture-mean f) 1 0) (fx+ shape-flags dtype-flags)))
+         ;; ptx_interp assigns the first buffer synthetic ID 0x100000 in the pointer's high word.
+         (base (fxshl 1048576 32))
+         (m0 (put-ints mem (fx* 128 (fixture-id f))
+               (list (fx+ base dy) (fx+ base vi) (fx+ base of) (fx+ base w) (fx+ base out) 5 d l b flags) t))
+         (m1 (put-ints (put-ints m0 vi (fixture-indices f) (fixture-idx64 f)) of (fixture-offsets f) (fixture-off64 f)))
+         (m2 (put-fps m1 dy 0 (fx* b d) (fx+ 5 (fixture-id f)) (fixture-grad-code f)))
+         (m3 (if (fx>= wc 0) (put-fps m2 w 0 l 17 wc) m2))
+         (m4 (if (fx= dirty-bits 0) m3 (fill-region32 m3 out 0 (fx* 5 d) dirty-bits))))
+    (put32 (put32 m4 (fx- out 4) 305419896) (fx+ out (fx* 20 d)) 2596069104)))
+
+;; Accumulates one exact left-to-right f32 cell on the CPU for a valid bag range.
+(def- ref-entries ((f Fixture) (row i64) (p i64) (end i64) (g f64) (acc f64)) -> f64
+  (if (fx>= p end) acc
+    (let* ((w (fixture-weight-code f))
+           (next (if (fx= row (at (fixture-indices f) p))
+                   (num/f32-round (f64+ acc (if (fx< w 0) g (num/f32-round (f64* g (qdatum p 17 w)))))) acc)))
+      (ref-entries f row (fx+ p 1) end g next))))
+
+;; Visits the bags in CPU order; invalid offset pairs never contribute.
+(def- ref-bags ((f Fixture) (row i64) (col i64) (b i64) (offs (list i64)) (acc f64)) -> f64
+  (if (null (cdr offs)) acc
+    (let* ((start (car offs)) (end (cadr offs))
+           (next (if (and (fx>= start 0) (fx< start end) (fx<= end (len (fixture-indices f))))
+                   (let* ((g (qdatum (fx+ (fx* b (fixture-d f)) col) (fx+ 5 (fixture-id f)) (fixture-grad-code f)))
+                          (scale (if (and (fixture-mean f) (fx> (fx- end start) 1))
+                                   (num/f32-round (f64/ 1.0 (f64 (fx- end start)))) 1.0)))
+                     (ref-entries f row start end (num/f32-round (f64* g scale)) acc)) acc)))
+      (ref-bags f row col (fx+ b 1) (cdr offs) next))))
+
+;; Compares every output cell, using exact bits for strict execution and a rounding bound for scatter.
+(def- compare-cells! ((mem any) (f Fixture) (strict bool) (i i64)) -> bool
+  (let ((d (fixture-d f)))
+    (if (fx>= i (fx* 5 d)) t
+      (let* ((loc (fx+ (addr f 4096) (fx* i 4))) (bits (pvec-ref mem (fxshr loc 2)))
+             (got (bc/bits-to-f32 bits))
+             (want (ref-bags f (fx/ i d) (fxmod i d) 0 (fixture-offsets f) 0.0))
+             (delta (f64- got want)) (bound (f64* 0.000002 (f64+ 1.0 (if (f64< want 0.0) (f64- 0.0 want) want)))))
+        (check! (cat "table=" (str (fixture-id f)) " D=" (str d) " strict=" (str strict) " cell=" (str i)
+                     " got=" (str got) " want=" (str want))
+          (if strict (fx= bits (bc/f32-to-bits want)) (and (f64< (f64- 0.0 bound) delta) (f64< delta bound))))
+        (compare-cells! mem f strict (fx+ i 1))))))
+
+;; Checks the two output guard words and every gradient cell.
+(def- check-fixture! ((mem any) (f Fixture) (strict bool)) -> bool
+  (let ((out (fxshr (addr f 4096) 2)))
+    (check! "intact output guards"
+      (and (fx= (pvec-ref mem (fx- out 1)) 305419896)
+           (fx= (pvec-ref mem (fx+ out (fx* 5 (fixture-d f)))) 2596069104)))
+    (compare-cells! mem f strict 0)))
+
+;; Launches the actual emitted PTX against the CPU oracle across 3 tables (including an empty middle table).
+;; Strict mode prefills outputs with dirty 7.0 (0x40e00000); atomic mode uses O(K) pfx[0..3] + over-launch guard.
+(def- exec-ptx! ((ptx str) (f0 Fixture) (fe Fixture) (f2 Fixture) (strict bool)) -> bool
+  (let* ((dirty (if strict 1088421888 0))
+         (m (fixture-mem (fixture-mem (fixture-mem (fill-words 6400 (pvec-empty)) f0 dirty) fe dirty) f2 dirty))
+         (words (if strict
+                  (if (fx> (fixture-d f0) 64)
+                    '(0 1 4294967296 8589934592)
+                    '(0 4294967296 8589934592))
+                  '(0 5 5 8)))
+         (n-words (len words))
+         (grid-x (if strict n-words 9))
+         (p2 (if strict n-words 3))
+         (blk (put-ints (fill-words (fx* 2 n-words) (pvec-empty)) 0 words t))
+         (args (list (pi/ptx-arg-ptr (sim/make-simbuf 0 'u32 m))
+                 (pi/ptx-arg-ptr (sim/make-simbuf 1 'u32 blk)) (sim/sim-arg-scalar 'u32 p2)))
+         (res (ok! "execute emitted PTX" (pi/ptx-launch ptx (list grid-x 1 1) '(64 1 1) args 800000)))
+         (after (sim/simbuf-data (get (cadr res) "desc"))))
+    (check! "no device error" (fx= (car res) 0))
+    (check-fixture! after f0 strict)
+    (check-fixture! after fe strict)
+    (check-fixture! after f2 strict)))
+
+;; Compiles one production entry in isolation so the simulator sees its unmodified CUDA ABI.
+(def- emitted! ((tmp str) (ordinal i64)) -> str (!fs !fs-ro !exec)
+  (let ((script (sh/path-join tmp "emit_case.aln")))
+    (write-file (sh/path-join tmp "emit_plan_ops_multi.aln") (read-file "ext/ml/kernels/emit_plan_ops_multi.aln"))
+    (write-file script
+      (cat "(import emit_plan_ops_multi :as m)\n(import ptx_emit_cabi :as cg)\n"
+           "(def xa-cli-main () -> i64 !io (let ((r (cg/emit-cabi-module 'sm_80 (list (nth " (str ordinal)
+           " (m/plan-ops-multi-kernels)))))) (if (eq (car r) 'ok) (progn (print (cdr r)) 0) (error (cdr r)))))\n"))
+    (run! (list "./build/alien-run" "--lib-dir" "lib" script))))
+
+;; Exercises one weighted sum table, one empty middle table, and one unweighted mean table.
+;; High-32-bit i64 offset 4294967297 ((1 << 32) + 1) has low 32 bits < L=20 to catch 32-bit truncation bugs.
+(def- test-ptx-case! ((strict str) (atom str) (d i64) (grad i64) (weight i64) (idx64 bool) (mean-grad i64)) -> bool
+  (let* ((idx '(1 1 -1 1 3 1 5 1 2 2 1 1 1 1 1 1 1 -2147483648 1 3))
+         (wide (cons 4294967297 (cdr idx)))
+         (o32 '(0 4 4 10 14 20 21 -1 20 20))
+         (o64 '(0 4294967297 4 4 10 14 20 21 -1 20))
+         (f0 (make-fixture 0 d grad weight idx64 (not idx64) nil (if idx64 wide idx) (if idx64 o32 o64)))
+         (fe (make-fixture 1 7 0 -1 nil nil nil nil '(0 0 0)))
+         (f2 (make-fixture 2 7 mean-grad -1 t nil t wide '(0 1 3 7 10 20))))
+    (exec-ptx! strict f0 fe f2 t)
+    (exec-ptx! atom f0 fe f2 nil)))
+
+;; Exercises f32 subnormal preservation (strict) vs subnormal input/output flush in red.global.add.f32 (atom).
+(def- test-ptx-subnormal! ((strict str) (atom str)) -> bool
+  (let* ((f0 (make-fixture 0 2 0 -1 nil nil nil '(0 0 1) '(0 2 3)))
+         (m0 (fixture-mem (fill-words 4224 (pvec-empty)) f0 0))
+         (dy (addr f0 0)) (out (addr f0 4096))
+         ;; Bag 0 hits row 0 twice: col0=+subnormal 2^-127 (0x00400000) -> 2^-126 in strict, 0 in atom;
+         ;;   col1=-subnormal -2^-127 (0x80400000) -> -2^-126 in strict, +0.0 in atom.
+         ;; Bag 1 hits row 1 once: col0=1.0 (0x3f800000), col1=+min-subnormal 2^-149 (0x00000001).
+         (m1 (put32 (put32 (put32 (put32 m0 dy 4194304) (fx+ dy 4) 2151677952)
+                      (fx+ dy 8) 1065353216) (fx+ dy 12) 1))
+         ;; Also prefill row 2 with +1.5*2^-126 (0x00c00000) and add -1.0*2^-126 (0x80800000) via Bag 0/1?
+         ;; Simpler: separate 2-bag fixture hitting row 0 with two normals summing to subnormal 2^-127!
+         (f1 (make-fixture 1 1 0 -1 nil nil nil '(0 0) '(0 1 2)))
+         (m2 (fixture-mem m1 f1 0))
+         (dy1 (addr f1 0)) (out1 (addr f1 4096))
+         ;; Bag 0: +1.5 * 2^-126 (0x00c00000 = 12582912), Bag 1: -1.0 * 2^-126 (0x80800000 = 2155872256)
+         ;; Sum = +0.5 * 2^-126 = +2^-127 (subnormal 0x00400000 = 4194304 -> flushed to 0 in atom!)
+         (m3 (put32 (put32 m2 dy1 12582912) (fx+ dy1 4) 2155872256))
+         (blk-s (put-ints (fill-words 4 (pvec-empty)) 0 '(0 4294967296) t))
+         (pfx-a (put-ints (fill-words 6 (pvec-empty)) 0 '(0 1 2) t))
+         (rs (ok! "strict subnormal"
+               (pi/ptx-launch strict '(2 1 1) '(64 1 1)
+                 (list (pi/ptx-arg-ptr (sim/make-simbuf 0 'u32 m3))
+                       (pi/ptx-arg-ptr (sim/make-simbuf 1 'u32 blk-s)) (sim/sim-arg-scalar 'u32 2))
+                 200000)))
+         (ra (ok! "atom subnormal"
+               (pi/ptx-launch atom '(2 1 1) '(64 1 1)
+                 (list (pi/ptx-arg-ptr (sim/make-simbuf 0 'u32 m3))
+                       (pi/ptx-arg-ptr (sim/make-simbuf 1 'u32 pfx-a)) (sim/sim-arg-scalar 'u32 2))
+                 200000)))
+         (as (sim/simbuf-data (get (cadr rs) "desc")))
+         (aa (sim/simbuf-data (get (cadr ra) "desc")))
+         (o0 (fxshr out 2)) (o1 (fxshr out1 2)))
+    (check! "strict preserves 2*+subnormal = 2^-126" (fx= (pvec-ref as o0) 8388608))
+    (check! "strict preserves 2*-subnormal = -2^-126" (fx= (pvec-ref as (fx+ o0 1)) 2155872256))
+    (check! "strict preserves 1.0" (fx= (pvec-ref as (fx+ o0 2)) 1065353216))
+    (check! "strict preserves min subnormal" (fx= (pvec-ref as (fx+ o0 3)) 1))
+    (check! "strict preserves subnormal sum of normals" (fx= (pvec-ref as o1) 4194304))
+    (check! "atom flushes +subnormal input to +0.0" (fx= (pvec-ref aa o0) 0))
+    (check! "atom flushes -subnormal input to +0.0" (fx= (pvec-ref aa (fx+ o0 1)) 0))
+    (check! "atom preserves normal 1.0" (fx= (pvec-ref aa (fx+ o0 2)) 1065353216))
+    (check! "atom flushes min subnormal input to +0.0" (fx= (pvec-ref aa (fx+ o0 3)) 0))
+    (check! "atom flushes subnormal result of normal+normal to +0.0" (fx= (pvec-ref aa o1) 0))))
+
+;; Exercises K=6 O(log K) binary search with leading, consecutive middle, and trailing empty tables.
+;; pfx = '(0 0 3 3 3 7 7), grid-x = 8 checks every boundary bid 0..7 (including over-launch bid=7).
+(def- test-ptx-bsearch6! ((atom str)) -> bool
+  (let* ((f0 (make-fixture 0 3 0 -1 nil nil nil nil '(0 0 0)))
+         (f1 (make-fixture 1 5 0 -1 nil nil nil '(0 2 1 4 2 3 0 1) '(0 2 3 5 6 8)))
+         (f2 (make-fixture 2 4 0 -1 nil nil nil nil '(0 0)))
+         (f3 (make-fixture 3 4 0 -1 nil nil nil '(0 1) '(0)))
+         (f4 (make-fixture 4 3 1 2 t nil nil '(4 0 1 2 3 4 1 0 2 3) '(0 1 2 3 4 6 7 9 10)))
+         (f5 (make-fixture 5 3 0 -1 nil nil nil nil '(0 0 0)))
+         (m0 (fill-words 12800 (pvec-empty)))
+         (m (fixture-mem (fixture-mem (fixture-mem (fixture-mem (fixture-mem (fixture-mem m0 f0 0) f1 0) f2 0) f3 0) f4 0) f5 0))
+         (pfx (put-ints (fill-words 14 (pvec-empty)) 0 '(0 0 3 3 3 7 7) t))
+         (args (list (pi/ptx-arg-ptr (sim/make-simbuf 0 'u32 m))
+                 (pi/ptx-arg-ptr (sim/make-simbuf 1 'u32 pfx)) (sim/sim-arg-scalar 'u32 6)))
+         (res (ok! "execute K=6 bsearch PTX" (pi/ptx-launch atom '(8 1 1) '(64 1 1) args 800000)))
+         (after (sim/simbuf-data (get (cadr res) "desc"))))
+    (check! "K=6 no device error" (fx= (car res) 0))
+    (check-fixture! after f0 nil)
+    (check-fixture! after f1 nil)
+    (check-fixture! after f2 nil)
+    (check-fixture! after f3 nil)
+    (check-fixture! after f4 nil)
+    (check-fixture! after f5 nil)))
+
+;; Covers odd widths, duplicated rows, empty tables/bags, malformed high-word i64 offsets,
+;; K=6 binary search boundaries, subnormal flushing, hoisted rcp.rn.f32, mixed input types, and both reductions.
+(def- test-ptx! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((strict (emitted! tmp 1)) (atom (emitted! tmp 2)))
+    (check! "native f32 reduction, no local spill storage" (and (s/contains atom "red.global.add.f32") (not (s/contains atom ".local"))))
+    (check! "atom uses O(K) pfx/ntab params" (and (s/contains atom ".param .u64 p_pfx") (s/contains atom ".param .u32 p_ntab")))
+    (check! "rcp.rn.f32 hoisted before red.global.add.f32"
+      (let ((rp (string-find atom "rcp.rn.f32" 0)) (ap (string-find atom "red.global.add.f32" 0)))
+        (and (fx>= rp 0) (fx> ap rp))))
+    (check! "strict entry remains atomic-free" (and (not (s/contains strict "atom.")) (not (s/contains strict "red."))))
+    (test-ptx-case! strict atom 1 0 0 nil 1)
+    (test-ptx-case! strict atom 7 1 2 t 2)
+    (test-ptx-case! strict atom 33 2 1 nil 0)
+    (test-ptx-case! strict atom 65 2 0 t 1)
+    (test-ptx-bsearch6! atom)
+    (test-ptx-subnormal! strict atom)
+    (print "[PASS] emitted PTX SIMT (O(log K) K=6 bsearch, empty skip, high-i64 offset, subnormal flush, dirty buffer)")
+    t))
+
+;; Quotes one path for the mock launcher shell boundary.
+(def- quoted ((p str)) -> str (cat "'" (s/replace-all p "'" "'\\''") "'"))
+
+;; Builds one existing driver mock against its freestanding support object.
+(def- build-mock! ((tmp str) (name str)) -> str !exec
+  (run! (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+          "--out-dir" tmp "--leaf" (cat name "_fs")))
+  (run! (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-fPIC" "-shared" "-Iext/ml"
+          "-o" (sh/path-join tmp (cat name ".so")) (cat "ext/ml/" name ".c")
+          (sh/path-join tmp (cat name "_fs.o")) "-lm")))
+
+;; Sets session-local tracing, capture, and optional extra env on the mock daemon.
+(def- mock-launcher-ex! ((tmp str) (name str) (log str) (extra str)) -> str (!fs !fs-ro !exec !try)
+  (let ((launcher (sh/path-join tmp name)))
+    (sh/write-atomic launcher
+      (cat "#!/bin/sh\nALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_MOCK_CUDA_TRACE=1 " extra
+           " ALIEN_ML_MOCK_CUDA_LOG=" (quoted log)
+           " ALIEN_ML_CUDA_LIB=" (quoted (sh/path-join tmp "mock_libcuda.so"))
+           " ALIEN_ML_CUBLAS_LIB=" (quoted (sh/path-join tmp "mock_libcublas.so"))
+           " exec " (quoted (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt")) " \"$@\"\n") 448)
+    launcher))
+
+;; Sets session-local tracing and capture options on the mock daemon.
+(def- mock-launcher! ((tmp str) (log str)) -> str (!fs !fs-ro !exec !try)
+  (build-mock! tmp "mock_libcuda")
+  (build-mock! tmp "mock_libcublas")
+  (mock-launcher-ex! tmp "mock-cuda" log "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_PLAN_CUDA_ARENA=1"))
+
+;; Builds one raw descriptor line with a prefilled external output so mock zeroing is observable.
+(def- mock-table! ((sess rt/RtSession) (v i64) (d i64) (b i64) (l i64) (dt str)) -> (pair str i64) (!io !fs !net !try)
+  (let* ((dy (ok! "dy" (rt/rt-fill sess dt (fx* b d) 1.0)))
+         (idx (ok! "idx" (rt/rt-fill sess "i32" l 1)))
+         (ofs (ok! "offsets" (rt/rt-upload-i32 sess (i32-vec-set (i32-vec-make (fx+ b 1) 0) b l))))
+         (out (ok! "prefilled output" (rt/rt-fill sess "f32" (fx* v d) 7.0))))
+    (cons (cat "sum h:" (str dy) " h:" (str idx) " h:" (str ofs) " none h:" (str out)
+               " " (str v) " " (str d) " " (str l) " " (str b)) out)))
+
+;; Counts trace records for a zero-valued f32 memset of the given size.
+(def- count-zeroes ((lines (list str)) (suffix str) (count i64)) -> i64
+  (if (null lines) count
+    (count-zeroes (cdr lines) suffix
+      (if (and (s/starts-with (car lines) "memset.d32 ") (s/ends-with (car lines) suffix)) (fx+ count 1) count))))
+
+;; Checks zero nodes for all three outputs occur before the single scatter launch, never in strict mode.
+(def- trace-phase! ((log str) (atom bool)) -> bool
+  (let* ((want (if atom "alien_plan_emb_bag_bwd_atom_f32" "alien_plan_emb_bag_bwd_multi_f32"))
+         (unwanted (if atom "alien_plan_emb_bag_bwd_multi_f32" "alien_plan_emb_bag_bwd_atom_f32"))
+         (begin (string-find log "cuStreamBeginCapture_v2\n" 0))
+         (launch (string-find log (cat want "\n") 0))
+         (end (string-find log "cuStreamEndCapture\n" 0)))
+    (check! "exactly one coalesced launch inside the new capture"
+      (and (fx>= begin 0) (fx> launch begin) (fx> end launch)
+           (fx< (string-find log (cat want "\n") (fx+ launch 1)) 0)
+           (fx< (string-find log (cat unwanted "\n") 0) 0)))
+    (let ((lines (s/split-lines (sub log begin launch))) (n (if atom 1 0)))
+      (check! "first output zeroed iff atomic" (fx= (count-zeroes lines " 0 28" 0) n))
+      (check! "second output zeroed iff atomic" (fx= (count-zeroes lines " 0 165" 0) n))
+      (check! "empty table output zeroed iff atomic" (fx= (count-zeroes lines " 0 3" 0) n)))))
+
+;; Runs one capture and one replay on the same live plan ID after setting determinism.
+(def- graph-phase! ((sess rt/RtSession) (id i64) (log str) (capture i64) (atom bool)) -> bool (!io !fs-ro !net !try)
+  (let ((offset (len (read-file log))))
+    (ok! "set deterministic" (rt/rt-set-deterministic sess (not atom)))
+    (ok! "capture" (rt/rt-plan-run sess id nil nil))
+    (let ((text (read-file log))) (trace-phase! (sub text offset (len text)) atom))
+    (let ((after-capture (len (read-file log))))
+      (ok! "replay" (rt/rt-plan-run sess id nil nil))
+      (let* ((text (read-file log)) (replay (sub text after-capture (len text)))
+             (info (ok! "plan-info" (rt/rt-plan-info sess id))))
+        (check! (cat "capture/replay counters: " info)
+          (and (not (null (member (cat "captures=" (str capture)) (s/split-ws info))))
+               (not (null (member (cat "replays=" (str capture)) (s/split-ws info))))))
+        (check! "replay uses the graph without launching a new kernel"
+          (and (s/contains replay "cuGraphLaunch\n") (not (s/contains replay "cuLaunchKernel\n"))))))))
+
+;; Confirms capture wrote the actual outputs, not just a same-size dummy buffer.
+(def- check-output-zero! ((sess rt/RtSession) (table (pair str i64)) (words i64)) -> bool (!io !fs-ro !net !try)
+  (let ((raw (ok! "download pre-zeroed output" (rt/rt-download-bytes sess (cdr table)))))
+    (check! "mock graph zeroed the prefilled output" (and (fx= (len raw) (fx* words 4)) (zero-bytes-p raw 0)))))
+
+;; Scans the tiny output fixture for any remaining nonzero byte.
+(def- zero-bytes-p ((raw str) (i i64)) -> bool
+  (or (fx= i (len raw)) (and (fx= (byte raw i) 0) (zero-bytes-p raw (fx+ i 1)))))
+
+;; Proves dynamic 0 -> 1 -> 0 switching, including an empty table in the atomic launch.
+(def- test-graph! ((tmp str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((log (sh/path-join tmp "cuda.log"))
+         (sess (ok! "start mock" (rt/rt-start (mock-launcher! tmp log) "cuda")))
+         (a (mock-table! sess 4 7 17 1 "bf16")) (b (mock-table! sess 5 33 15 1 "f16"))
+         (empty (mock-table! sess 3 1 1 0 "f32"))
+         (id (ok! "compile once" (rt/rt-plan-create sess 0 '(0)
+               (list (cat "EMB_BAG_BWD_MULTI 3 " (car a) " " (car b) " " (car empty)))))))
+    (graph-phase! sess id log 1 t)
+    (check-output-zero! sess a 28)
+    (check-output-zero! sess b 165)
+    (check-output-zero! sess empty 3)
+    (graph-phase! sess id log 2 nil)
+    (graph-phase! sess id log 3 t)
+    (ok! "free plan" (rt/rt-plan-free sess id))
+    (rt/rt-stop sess)
+    (print "[PASS] same plan dynamically captures atomic/strict/atomic and replays each graph")
+    t))
+
+;; Proves a one-shot atomic staging OOM retries strict once with zero pre-zeroing, and run 2 misses strict's cache.
+(def- test-staging-fallback! ((tmp str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((log (sh/path-join tmp "fallback.log"))
+         (launcher (mock-launcher-ex! tmp "mock-cuda-fallback" log
+                     "ALIEN_ML_PLAN_CGRAPH=0 ALIEN_ML_MOCK_CUDA_FAIL_ALLOC_NTH=6"))
+         (sess (ok! "start fallback mock" (rt/rt-start launcher "cuda")))
+         ;; K=1 V=8193 D=65 B=3 L=3: strict nb=2 and atomic nb=2 both have tot=144 B; mode key prevents cache aliasing.
+         (a (mock-table! sess 8193 65 3 3 "f32"))
+         (id (ok! "compile fallback plan" (rt/rt-plan-create sess 0 '(0)
+               (list (cat "EMB_BAG_BWD_MULTI 1 " (car a)))))))
+    (ok! "run 1: eager atomic staging OOM falls back to strict" (rt/rt-plan-run sess id nil nil))
+    (let* ((text (read-file log)) (lines (s/split-lines text))
+           (raw (ok! "download untouched output" (rt/rt-download-bytes sess (cdr a)))))
+      (check! "run 1 launched strict kernel after atomic staging OOM"
+        (and (s/contains text "alien_plan_emb_bag_bwd_multi_f32\n")
+             (not (s/contains text "alien_plan_emb_bag_bwd_atom_f32\n"))))
+      (check! "run 1 had zero output pre-zero memsets" (fx= (count-zeroes lines " 0 532545" 0) 0))
+      (check! "run 1 left prefilled 7.0 output untouched" (not (zero-bytes-p raw 0))))
+    (let ((off2 (len (read-file log))))
+      (ok! "run 2: atomic misses strict cache and uploads fresh prefix" (rt/rt-plan-run sess id nil nil))
+      (let* ((text2 (read-file log)) (run2 (sub text2 off2 (len text2))) (lines2 (s/split-lines run2)))
+        (check! "run 2 launched atomic kernel and re-uploaded descriptor+prefix"
+          (and (s/contains run2 "cuMemcpyHtoD_v2\n")
+               (s/contains run2 "alien_plan_emb_bag_bwd_atom_f32\n")
+               (not (s/contains run2 "alien_plan_emb_bag_bwd_multi_f32\n"))))
+        (check! "run 2 pre-zeroed output before atomic launch" (fx= (count-zeroes lines2 " 0 532545" 0) 1))
+        (check-output-zero! sess a 532545)))
+    (ok! "free fallback plan" (rt/rt-plan-free sess id))
+    (rt/rt-stop sess)
+    (print "[PASS] atomic staging fallback retries strict once and run 2 never aliases strict's cached block table")
+    t))
+
+;; Runs all gates inside an isolated temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (sh/with-temp-dir "emb_atom"
+    (lambda ((tmp str)) -> i64
+      (test-leaves! tmp)
+      (test-ptx! tmp)
+      (test-graph! tmp)
+      (test-staging-fallback! tmp)
+      (print "M39_PLAN_EMB_BWD_ATOM_PASS")
+      0)))

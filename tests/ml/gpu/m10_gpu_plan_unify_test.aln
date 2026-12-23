@@ -1429,7 +1429,7 @@
          (ptx-path (sh/path-join tmpdir "plan_ops_g4.ptx"))
          (_ex (extract-ptx! cc tmpdir ptx-path))
          (km (split-ptx-module (read-file ptx-path)))
-         (_k (check "split 12 plan kernels" (fx= 12 (length (map-keys km)))))
+         (_k (check "split 13 plan kernels" (fx= 13 (length (map-keys km)))))
          (lcg (build-mock-launcher! tmpdir rt-bin mock-so "0" "m10_mock_cuda_g4"))
          (cpu (expect-ok "g4 cpu session" (rt/rt-start rt-bin "cpu")))
          (cuda (expect-ok "g4 cuda session" (rt/rt-start lcg "cuda")))
