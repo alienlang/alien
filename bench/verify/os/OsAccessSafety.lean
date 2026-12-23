@@ -2,7 +2,7 @@
 /-
   OsAccessSafety: Universal Lean 4 safety theorems (A1..A16) and non-vacuity / mode witnesses
   (W1..W6c) proved directly over the mechanically extracted AlienFS Proven Access kernel
-  OsAccessExtracted (generated from lib/os_access.aln by build/alien-lean).
+  OsAccessExtracted (generated from lib/os/access.aln by build/alien-lean).
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/
 

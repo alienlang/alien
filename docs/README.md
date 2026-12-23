@@ -63,8 +63,8 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 ## AlienOS & Systems
 
 - **[AlienOS App API & SDK (`os`)](os.md)** ([Internals](os-internals.md)): Three-layer capability OS SDK spanning microkernels, mobile, and desktop with zero ambient authority.
-- **[AlienOS Networking (`os_net_*`)](os-networking.md)**: Capability-enforced `AOSN1` v6-v7 networking, loopback provenance, pure IPv4/IPv6/TCP/TLS 1.3/QUIC/HTTP/2-3/DoH/DoT, HW-HAL link backend, browser `T3-Wasm` bridge, and `/dev/kvm` VirtIO-Net guests.
-- **[AlienKey Credential Vault (`os_vault_*`)](os-vault.md)**: Capability-isolated credential vault, blind agent authorization, hardware `UV = 1` unlock, `AOSVLT2` containers, and post-quantum hybrid `AOSVLTSYNC2` multi-device sync.
+- **[AlienOS Networking (`os.net_*`)](os-networking.md)**: Capability-enforced `AOSN1` v6-v7 networking, loopback provenance, pure IPv4/IPv6/TCP/TLS 1.3/QUIC/HTTP/2-3/DoH/DoT, HW-HAL link backend, browser `T3-Wasm` bridge, and `/dev/kvm` VirtIO-Net guests.
+- **[AlienKey Credential Vault (`os.vault_*`)](os-vault.md)**: Capability-isolated credential vault, blind agent authorization, hardware `UV = 1` unlock, `AOSVLT2` containers, and post-quantum hybrid `AOSVLTSYNC2` multi-device sync.
 - **[AlienOS Desktop Shell](os-desktop.md)**: Zero-import Wasm32 desktop kernel, compiled app Workers, TCB Launcher/Consent/SAK overlays, and live demo.
 - **[AlienOS Wireless Networking](os-wireless.md)**: Capability-isolated Wi-Fi, BLE, and cellular control plane and driver contracts.
 - **[AlienOS KVM Boot Guide](os-boot.md)**: Bare-metal x86-64 `/dev/kvm` boot, W^X paging, and minimal guest setup.

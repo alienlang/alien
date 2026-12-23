@@ -1,7 +1,7 @@
 ;;; lib/game/soa.aln -- Zero-GC Structure-of-Arrays (SoA) simulation kernels engineered for
 ;;; Alien -O2 Wasm32 SIMD128 SLP vectorization, hoisted FBIP writes, and zero-call hot loops.
 ;;;
-;;; Pure (--caps none --strict-types), zero I/O, zero lib/os_* imports.
+;;; Pure (--caps none --strict-types), zero I/O, zero lib/os/* imports.
 
 (module game.soa
   (import game.core :as gcore)
