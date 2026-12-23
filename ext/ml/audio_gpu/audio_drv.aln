@@ -36,7 +36,9 @@
     cu-stream-create cu-stream-destroy cu-stream-sync cu-stream-query
     cu-stream-begin-capture cu-stream-end-capture
     cu-graph-instantiate cu-graph-launch cu-graph-exec-destroy cu-graph-destroy
-    cu-graph-get-nodes cu-graph-node-get-type cu-graph-child-get-graph
+    cu-graph-get-nodes cu-graph-node-get-type cu-graph-child-get-graph cu-graph-kernel-node-get-params
+    cu-graph-kernel-node-set-params
+    cu-event-create cu-event-destroy cu-event-record cu-event-sync cu-event-elapsed-ms
     cu-module-load-ptx cu-module-get-fn cu-module-unload
     cu-func-set-attr cu-func-get-attr cu-launch-kernel cu-tmap-encode-tiled
     cu-memcpy-h2d-async cu-memcpy-d2h-async cu-memcpy-d2d-async cu-memset-d8-async
@@ -160,6 +162,13 @@
   (extern-c c-cu-graph-nodes "cuGraphGetNodes" ((g c-ptr) (nodes c-ptr) (n c-ptr)) -> i32)
   (extern-c c-cu-node-type "cuGraphNodeGetType" ((node c-ptr) (out c-ptr)) -> i32)
   (extern-c c-cu-child-graph "cuGraphChildGraphNodeGetGraph" ((node c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-cu-knode-params "cuGraphKernelNodeGetParams_v2" ((node c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-cu-knode-set-params "cuGraphKernelNodeSetParams_v2" ((node c-ptr) (params c-ptr)) -> i32)
+  (extern-c c-cu-ev-create "cuEventCreate" ((out c-ptr) (flags u32)) -> i32)
+  (extern-c c-cu-ev-destroy "cuEventDestroy_v2" ((ev c-ptr)) -> i32)
+  (extern-c c-cu-ev-record "cuEventRecord" ((ev c-ptr) (s c-ptr)) -> i32)
+  (extern-c c-cu-ev-sync "cuEventSynchronize" ((ev c-ptr)) -> i32)
+  (extern-c c-cu-ev-elapsed "cuEventElapsedTime" ((ms-out c-ptr) (start c-ptr) (stop c-ptr)) -> i32)
   (extern-c c-cu-mod-load-ex "cuModuleLoadDataEx"
             ((out c-ptr) (img c-ptr) (nopt u32) (opts c-ptr) (vals c-ptr)) -> i32)
   (extern-c c-cu-mod-fn "cuModuleGetFunction" ((out c-ptr) (mod c-ptr) (name c-ptr)) -> i32)
@@ -433,6 +442,13 @@
   (def cu-graph-get-nodes ((g i64) (nodes i64) (n i64)) -> i64 (!ffi) (c-cu-graph-nodes g nodes n))
   (def cu-graph-node-get-type ((node i64) (out i64)) -> i64 (!ffi) (c-cu-node-type node out))
   (def cu-graph-child-get-graph ((node i64) (out i64)) -> i64 (!ffi) (c-cu-child-graph node out))
+  (def cu-graph-kernel-node-get-params ((node i64) (out i64)) -> i64 (!ffi) (c-cu-knode-params node out))
+  (def cu-graph-kernel-node-set-params ((node i64) (params i64)) -> i64 (!ffi) (c-cu-knode-set-params node params))
+  (def cu-event-create ((out i64) (flags i64)) -> i64 (!ffi) (c-cu-ev-create out flags))
+  (def cu-event-destroy ((ev i64)) -> i64 (!ffi) (c-cu-ev-destroy ev))
+  (def cu-event-record ((ev i64) (s i64)) -> i64 (!ffi) (c-cu-ev-record ev s))
+  (def cu-event-sync ((ev i64)) -> i64 (!ffi) (c-cu-ev-sync ev))
+  (def cu-event-elapsed-ms ((ms-out i64) (start i64) (stop i64)) -> i64 (!ffi) (c-cu-ev-elapsed ms-out start stop))
   (def cu-module-load-ptx ((out i64) (ptx-cptr i64)) -> i64 (!ffi) (c-cu-mod-load-ex out ptx-cptr 0 0 0))
   (def cu-module-get-fn ((out i64) (mod i64) (name-cptr i64)) -> i64 (!ffi) (c-cu-mod-fn out mod name-cptr))
   (def cu-module-unload ((mod i64)) -> i64 (!ffi) (c-cu-mod-unload mod))

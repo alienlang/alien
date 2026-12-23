@@ -88,11 +88,17 @@
     (pu/cat-lines
       (list
         ;; 2. Online softmax over rows r0 = q_base + warp*16 + gid and r1 = r0 + 8
+        ;; Dynamic interior check: non-causal iff (k_base + 64 <= S_kv_real), causal iff ALSO (k_base + 63 <= q_base + warp*16).
         (list
           "  shl.b32 %r14, %r22, 6;" ;; k_base = tk*64
-          "  shl.b32 %r15, %r10, 4; add.s32 %r15, %r9, %r15; add.s32 %r15, %r15, %r_gid;" ;; row0_g
-          "  add.s32 %r16, %r15, 8;" ;; row1_g
-          "  mov.f32 %f4, 0ff149f2ca; mov.f32 %f5, 0ff149f2ca;") ;; rmax0, rmax1
+          "  shl.b32 %r15, %r10, 4; add.s32 %r15, %r9, %r15;" ;; warp_row0 = q_base + warp*16
+          "  add.s32 %r17, %r14, 64; setp.le.s32 %p5, %r17, %r4;"
+          (if causal
+            "  add.s32 %r18, %r14, 63; setp.le.s32 %p6, %r18, %r15; and.pred %p5, %p5, %p6;"
+            "")
+          "  add.s32 %r15, %r15, %r_gid; add.s32 %r16, %r15, 8;" ;; row0_g, row1_g
+          "  mov.f32 %f4, 0ff149f2ca; mov.f32 %f5, 0ff149f2ca;"
+          "  @!%p5 bra L_fa2_tail;")
         (pu/for-n 8
           (lambda ((nb i64))
             (let ((s0 (cat "%s" (str (fx* nb 4))))
@@ -100,8 +106,22 @@
                   (s2 (cat "%s" (str (fx+ (fx* nb 4) 2))))
                   (s3 (cat "%s" (str (fx+ (fx* nb 4) 3)))))
               (list
-                (pu/ins (cat "shl.b32 %r17, %r_tg, 1; add.s32 %r17, %r17, %r14; add.s32 %r17, %r17, " (str (fx* nb 8)))) ;; col0
-                "  add.s32 %r18, %r17, 1;" ;; col1
+                (pu/ins (cat "mul.f32 " s0 ", " s0 ", 0f3e000000; mul.f32 " s1 ", " s1 ", 0f3e000000; mul.f32 " s2 ", " s2 ", 0f3e000000; mul.f32 " s3 ", " s3 ", 0f3e000000"))
+                (pu/ins (cat "mov.b32 %u6, " s0 "; and.b32 %u6, %u6, 0x7f800000; setp.eq.u32 %p10, %u6, 0x7f800000; selp.s32 %r20, 1, %r20, %p10"))
+                (pu/ins (cat "mov.b32 %u6, " s1 "; and.b32 %u6, %u6, 0x7f800000; setp.eq.u32 %p10, %u6, 0x7f800000; selp.s32 %r20, 1, %r20, %p10"))
+                (pu/ins (cat "mov.b32 %u6, " s2 "; and.b32 %u6, %u6, 0x7f800000; setp.eq.u32 %p10, %u6, 0x7f800000; selp.s32 %r21, 1, %r21, %p10"))
+                (pu/ins (cat "mov.b32 %u6, " s3 "; and.b32 %u6, %u6, 0x7f800000; setp.eq.u32 %p10, %u6, 0x7f800000; selp.s32 %r21, 1, %r21, %p10"))
+                (pu/ins (cat "max.f32 %f4, %f4, " s0 "; max.f32 %f4, %f4, " s1 "; max.f32 %f5, %f5, " s2 "; max.f32 %f5, %f5, " s3))))))
+        (list "  bra L_fa2_red;" "L_fa2_tail:")
+        (pu/for-n 8
+          (lambda ((nb i64))
+            (let ((s0 (cat "%s" (str (fx* nb 4))))
+                  (s1 (cat "%s" (str (fx+ (fx* nb 4) 1))))
+                  (s2 (cat "%s" (str (fx+ (fx* nb 4) 2))))
+                  (s3 (cat "%s" (str (fx+ (fx* nb 4) 3)))))
+              (list
+                (pu/ins (cat "shl.b32 %r17, %r_tg, 1; add.s32 %r17, %r17, %r14; add.s32 %r17, %r17, " (str (fx* nb 8))))
+                "  add.s32 %r18, %r17, 1;"
                 "  setp.lt.s32 %p5, %r17, %r4; setp.lt.s32 %p6, %r18, %r4;"
                 (if causal
                   "  setp.le.s32 %p7, %r17, %r15; and.pred %p8, %p5, %p7; setp.le.s32 %p7, %r18, %r15; and.pred %p9, %p6, %p7;"
@@ -120,7 +140,7 @@
                 (pu/ins (cat "mov.b32 %u6, " s3 "; and.b32 %u6, %u6, 0x7f800000; setp.eq.u32 %p10, %u6, 0x7f800000; and.pred %p10, %p10, %p9; selp.s32 %r21, 1, %r21, %p10"))
                 (pu/ins (cat "max.f32 %f5, %f5, " s2 "; max.f32 %f5, %f5, " s3))))))
         (list
-          ;; Reduce rmax0/rmax1 & bad0/bad1 across 4 lanes sharing each row (xor 1, xor 2)
+          "L_fa2_red:"
           "  shfl.sync.bfly.b32 %r17, %r20, 1, 31, 0xffffffff; or.b32 %r20, %r20, %r17;"
           "  shfl.sync.bfly.b32 %r17, %r20, 2, 31, 0xffffffff; or.b32 %r20, %r20, %r17;"
           "  shfl.sync.bfly.b32 %r17, %r21, 1, 31, 0xffffffff; or.b32 %r21, %r21, %r17;"
@@ -129,18 +149,17 @@
           "  shfl.sync.bfly.b32 %f6, %f4, 2, 31, 0xffffffff; max.f32 %f4, %f4, %f6;"
           "  shfl.sync.bfly.b32 %f6, %f5, 1, 31, 0xffffffff; max.f32 %f5, %f5, %f6;"
           "  shfl.sync.bfly.b32 %f6, %f5, 2, 31, 0xffffffff; max.f32 %f5, %f5, %f6;"
-          ;; m_new, alpha0/alpha1, rescale l0/l1 and O[0..31]
           "  max.f32 %f6, %f0, %f4; sub.f32 %f8, %f0, %f6; mul.f32 %f8, %f8, 0f3fb8aa3b; ex2.approx.ftz.f32 %f8, %f8;"
           "  setp.gt.f32 %p5, %f0, 0fef509d54; selp.f32 %f8, %f8, 0f00000000, %p5; mov.f32 %f0, %f6; mul.f32 %f2, %f2, %f8;"
           "  max.f32 %f7, %f1, %f5; sub.f32 %f9, %f1, %f7; mul.f32 %f9, %f9, 0f3fb8aa3b; ex2.approx.ftz.f32 %f9, %f9;"
-          "  setp.gt.f32 %p5, %f1, 0fef509d54; selp.f32 %f9, %f9, 0f00000000, %p5; mov.f32 %f1, %f7; mul.f32 %f3, %f3, %f9;")
+          "  setp.gt.f32 %p5, %f1, 0fef509d54; selp.f32 %f9, %f9, 0f00000000, %p5; mov.f32 %f1, %f7; mul.f32 %f3, %f3, %f9;"
+          "  setp.eq.s32 %p5, %r22, 0; @%p5 bra L_fa2_skip_o;")
         (pu/for-n 8
           (lambda ((j i64))
             (list
               (pu/ins (cat "mul.f32 %o" (str (fx* j 4)) ", %o" (str (fx* j 4)) ", %f8; mul.f32 %o" (str (fx+ (fx* j 4) 1)) ", %o" (str (fx+ (fx* j 4) 1)) ", %f8"))
               (pu/ins (cat "mul.f32 %o" (str (fx+ (fx* j 4) 2)) ", %o" (str (fx+ (fx* j 4) 2)) ", %f9; mul.f32 %o" (str (fx+ (fx* j 4) 3)) ", %o" (str (fx+ (fx* j 4) 3)) ", %f9")))))
-        ;; Exponentiate S -> P and accumulate l_tile0 (%f10), l_tile1 (%f11)
-        (list "  mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;")
+        (list "L_fa2_skip_o:" "  mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;")
         (pu/for-n 8
           (lambda ((nb i64))
             (let ((s0 (cat "%s" (str (fx* nb 4))))
