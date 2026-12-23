@@ -22,6 +22,9 @@
 #ifndef ALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES
 #error "ext/ml/rt_cuda_elastic_tbe.h requires -DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES + rt_w7_etbe_leaves.o"
 #endif
+#ifndef ALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES
+#error "ext/ml/rt_cuda_elastic_tbe.h requires -DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES + rt_w11_optim_etbe_leaves.o"
+#endif
 
 #define RT_ETBE_MAX_WORLD 16
 #define RT_ETBE_MAX_DENSE 128
@@ -159,6 +162,17 @@ extern int64_t w7_etbe_verify_delta_body(const uint8_t *h, int64_t hl, const uin
                                          int64_t ad, const uint8_t *dnb, int64_t dnl, int64_t ndr);
 extern int64_t w7_etbe_plan_apply(int64_t nd, int64_t ndn, int64_t D, int64_t dt, int64_t twn,
                                   int64_t acn, int64_t db, int64_t dc, int64_t dlo, uint8_t *out, int64_t ol);
+_Static_assert(RT_ETBE_MAX_DENSE == 128 && RT_ETBE_MAX_WORLD == 16 && sizeof(int) == 4 && DT_F32 == 0 && DT_BF16 == 8, "W11 ETBE ABI");
+extern int64_t w11_oe_etbe_slot_desc(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t),
+    w11_oe_etbe_nccl_pg_check(int64_t, int64_t, int64_t),
+    w11_oe_etbe_dckpt_qop(int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t),
+    w11_oe_etbe_pinned_cap(int64_t, int64_t, int64_t, int64_t),
+    w11_oe_etbe_snap_args_check(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t),
+    w11_oe_etbe_apply_args_check(int64_t, int64_t, int64_t, int64_t, int64_t),
+    w11_oe_etbe_shard_args_check(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t),
+    w11_oe_etbe_shard_slots_check(int64_t, int64_t, int64_t, int64_t, int64_t),
+    w11_oe_etbe_devbuf_plan(int64_t, int64_t, int64_t, int64_t),
+    w11_oe_etbe_ln_args_check(int64_t, int64_t, int64_t, int64_t, int64_t);
 
 typedef struct {
     RtPathRef pref;
@@ -212,13 +226,9 @@ static bool rt_etbe_cu_live(const RtState *st) {
 }
 
 static inline RtEtbeSlotDesc rt_etbe_slot_desc(const RtSlot *s) {
-    RtEtbeSlotDesc d = { 0, 0, 0, 0 };
-    if (s) {
-        d.flags = 1u | (s->is_cuda ? 2u : 0u);
-        d.dtype = (uint64_t)s->dtype;
-        d.numel = s->numel;
-        d.dev_ptr = (uint64_t)s->dev_ptr;
-    }
+    RtEtbeSlotDesc d;
+    (void)w11_oe_etbe_slot_desc(s ? 1 : 0, (s && s->is_cuda) ? 1 : 0, s ? (int64_t)s->dtype : 0,
+                                s ? s->numel : 0, s ? (int64_t)s->dev_ptr : 0, (uint8_t *)&d, (int64_t)sizeof(d));
     return d;
 }
 
@@ -263,32 +273,19 @@ static bool rt_etbe_io_fd(int fd, uint8_t *buf, size_t n, bool is_write, off_t o
 
 /* Loads the ETBE module into st's own context (once) and returns st's state, or NULL with an error set. */
 static RtEtbeState *rt_etbe_ensure_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (!rt_etbe_cu_live(st)) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "ETBE requires live CUDA runtime");
-        return NULL;
-    }
+    if (!rt_etbe_cu_live(st)) { rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "ETBE requires live CUDA runtime"); return NULL; }
     RtEtbeState *E = rt_etbe_state(st, true);
-    if (!E) {
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "ETBE state allocation failed");
-        return NULL;
-    }
+    if (!E) { rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "ETBE state allocation failed"); return NULL; }
     if (E->loaded && E->mod) {
         if (E->ctx == st->cu.ctx) return E;
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "ETBE state is bound to a different CUDA context");
-        return NULL;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "ETBE state is bound to a different CUDA context"); return NULL;
     }
     if (st->cu.is_capturing) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "ETBE module must be loaded before CUDA Graph capture (call ETBE_PREPARE)");
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ETBE module must be loaded before CUDA Graph capture (call ETBE_PREPARE)");
         return NULL;
     }
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    strcpy(errcode, "ERR_NO_CUDA");
-    snprintf(errbuf, errsz, "ETBE built without generated PTX overlay");
-    return NULL;
+    rt_op_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "ETBE built without generated PTX overlay"); return NULL;
 #else
     static const char *const k_syms[ETBE_NFN] = {
         "etbe_init_tables_bf16", "etbe_init_tables_f32", "etbe_fwd_bf16_warp", "etbe_fwd_f32_warp",
@@ -302,22 +299,16 @@ static RtEtbeState *rt_etbe_ensure_mod(RtState *st, char *errcode, char *errbuf,
     CUmodule mod = NULL;
     CUresult cr = st->cu.cuModuleLoadDataEx(&mod, RT_ETBE_PTX, 0, NULL, NULL);
     if (cr != CUDA_SUCCESS || !mod) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "ETBE cuModuleLoadData failed (%d)", (int)cr);
-        return NULL;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "ETBE cuModuleLoadData failed (%d)", (int)cr); return NULL;
     }
     for (int i = 0; i < ETBE_NFN; ++i) {
         cr = st->cu.cuModuleGetFunction(&E->fn[i], mod, k_syms[i]);
         if (cr != CUDA_SUCCESS || !E->fn[i]) {
             st->cu.cuModuleUnload(mod);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "ETBE missing kernel %s (%d)", k_syms[i], (int)cr);
-            return NULL;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "ETBE missing kernel %s (%d)", k_syms[i], (int)cr); return NULL;
         }
     }
-    E->mod = mod;
-    E->ctx = st->cu.ctx;
-    E->loaded = true;
+    E->mod = mod; E->ctx = st->cu.ctx; E->loaded = true;
     return E;
 #endif
 }
@@ -338,32 +329,21 @@ static void rt_etbe_quiesce(RtState *st, RtEtbeState *E) {
     E->dslots[1].ev_pending = false;
 }
 
-/* Ensures a persistent device buffer (scratch when !quiesce, gather when quiesce) holds >= need bytes. */
-static bool rt_etbe_ensure_devbuf(RtState *st, RtEtbeState *E, CUdeviceptr *ptr, size_t *cap,
-                                  size_t need, bool quiesce, const char *tag,
-                                  char *errcode, char *errbuf, size_t errsz) {
-    if (need <= *cap && *ptr) return true;
-    if (st->cu.is_capturing) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "ETBE %s cannot grow during CUDA Graph capture (need=%zu cap=%zu)", tag, need, *cap);
-        return false;
+static bool rt_etbe_ensure_devbuf(RtState *st, RtEtbeState *E, CUdeviceptr *ptr, size_t *cap, size_t need, bool quiesce,
+                                  const char *tag, char *errcode, char *errbuf, size_t errsz) {
+    int64_t psz = w11_oe_etbe_devbuf_plan((int64_t)need, (int64_t)*cap, *ptr ? 1 : 0, st->cu.is_capturing ? 1 : 0);
+    if (psz <= 0) {
+        if (psz == 0) return true;
+        if (psz == -1) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                                         "ETBE %s cannot grow during CUDA Graph capture (need=%zu cap=%zu)", tag, need, *cap);
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "ETBE %s alloc failed (%zu bytes)", tag, need);
     }
-    if (*ptr) {
-        if (quiesce) rt_etbe_quiesce(st, E);
-        else (void)rt_cuda_sync(st);
-        st->cu.cuMemFree_v2(*ptr);
+    if (*ptr) { if (quiesce) rt_etbe_quiesce(st, E); else (void)rt_cuda_sync(st); st->cu.cuMemFree_v2(*ptr); *ptr = 0; *cap = 0; }
+    if (st->cu.cuMemAlloc_v2(ptr, (size_t)psz) != CUDA_SUCCESS) {
         *ptr = 0;
-        *cap = 0;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "ETBE %s alloc failed (%zu bytes)", tag, (size_t)psz);
     }
-    size_t alloc_sz = (need + 255u) & ~(size_t)255u;
-    if (st->cu.cuMemAlloc_v2(ptr, alloc_sz) != CUDA_SUCCESS) {
-        *ptr = 0;
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "ETBE %s alloc failed (%zu bytes)", tag, alloc_sz);
-        return false;
-    }
-    *cap = alloc_sz;
-    return true;
+    *cap = (size_t)psz; return true;
 }
 
 static bool rt_etbe_launch(RtState *st, CUfunction fn, unsigned gx, unsigned gy, unsigned gz,
@@ -425,7 +405,14 @@ static bool rt_etbe_write_slot(RtEtbeDeltaSlot *ds, char *err, size_t errsz) {
     return true;
 }
 
-/* Background writer of one context: waits for each queued slot's D2H event, then writes it to disk. */
+static inline int rt_etbe_qop(RtEtbeState *E, int md, int sv) {
+    int64_t qo[2] = { 0 };
+    int r = (int)w11_oe_etbe_dckpt_qop(md, (uint8_t *)E->q_slots, (int64_t)sizeof(E->q_slots),
+                                       E->q_head, E->q_count, sv, (uint8_t *)qo, 16);
+    if (r >= 0) { E->q_head = (int)qo[0]; E->q_count = (int)qo[1]; }
+    return r;
+}
+
 static void *rt_etbe_delta_writer_main(void *arg) {
     RtEtbeState *E = (RtEtbeState *)arg;
     RtState *st = E->st;
@@ -434,13 +421,8 @@ static void *rt_etbe_delta_writer_main(void *arg) {
     for (;;) {
         pthread_mutex_lock(&E->mu);
         while (!E->thread_stop && E->q_count == 0) pthread_cond_wait(&E->cv_work, &E->mu);
-        if (E->thread_stop && E->q_count == 0) {
-            pthread_mutex_unlock(&E->mu);
-            break;
-        }
-        int sidx = E->q_slots[E->q_head];
-        E->q_head = (E->q_head + 1) & 1;
-        E->q_count--;
+        if (E->thread_stop && E->q_count == 0) { pthread_mutex_unlock(&E->mu); break; }
+        int sidx = rt_etbe_qop(E, 0, 0);
         pthread_mutex_unlock(&E->mu);
 
         RtEtbeDeltaSlot *ds = &E->dslots[sidx];
@@ -501,46 +483,31 @@ static void rt_etbe_free_pinned(RtState *st, RtEtbeState *E, RtEtbeDeltaSlot *ds
 }
 
 static bool rt_etbe_dckpt_ensure(RtState *st, size_t pinned_bytes, char *errcode, char *errbuf, size_t errsz) {
-    if (pinned_bytes == 0 || pinned_bytes > RT_ETBE_MAX_PINNED || st->cu.is_capturing) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "ETBE_DELTA_CKPT_INIT: invalid pinned_bytes (%zu) or capturing", pinned_bytes);
-        return false;
-    }
+    if (pinned_bytes == 0 || pinned_bytes > RT_ETBE_MAX_PINNED || st->cu.is_capturing)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                          "ETBE_DELTA_CKPT_INIT: invalid pinned_bytes (%zu) or capturing", pinned_bytes);
     RtEtbeState *E = rt_etbe_state(st, true);
-    if (!E) {
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "ETBE state allocation failed");
-        return false;
-    }
+    if (!E) return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "ETBE state allocation failed");
     if (!E->mu_init) {
-        pthread_mutex_init(&E->mu, NULL);
-        pthread_cond_init(&E->cv_work, NULL);
-        pthread_cond_init(&E->cv_done, NULL);
-        E->q_head = 0;
-        E->q_count = 0;
-        E->mu_init = true;
+        pthread_mutex_init(&E->mu, NULL); pthread_cond_init(&E->cv_work, NULL); pthread_cond_init(&E->cv_done, NULL);
+        E->q_head = 0; E->q_count = 0; E->mu_init = true;
     }
     if (!E->dckpt_init) {
         if (rt_etbe_cu_live(st)) {
             if (!st->cu.dl_handle || !st->cu.cuStreamCreate || !st->cu.cuEventCreate || !st->cu.cuEventRecord ||
-                !st->cu.cuStreamWaitEvent || !st->cu.cuEventSynchronize) {
-                strcpy(errcode, "ERR_UNSUPPORTED");
-                snprintf(errbuf, errsz, "ETBE_DELTA_CKPT_INIT: CUDA stream/event entry points unavailable");
-                return false;
-            }
-            void *sym_a = dlsym(st->cu.dl_handle, "cuMemHostAlloc");
-            void *sym_f = dlsym(st->cu.dl_handle, "cuMemFreeHost");
-            memcpy(&E->cuMemHostAlloc, &sym_a, sizeof(sym_a));
-            memcpy(&E->cuMemFreeHost, &sym_f, sizeof(sym_f));
+                !st->cu.cuStreamWaitEvent || !st->cu.cuEventSynchronize)
+                return rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED",
+                                  "ETBE_DELTA_CKPT_INIT: CUDA stream/event entry points unavailable");
+            void *sym_a = dlsym(st->cu.dl_handle, "cuMemHostAlloc"), *sym_f = dlsym(st->cu.dl_handle, "cuMemFreeHost");
+            memcpy(&E->cuMemHostAlloc, &sym_a, sizeof(sym_a)); memcpy(&E->cuMemFreeHost, &sym_f, sizeof(sym_f));
             /* CU_STREAM_NON_BLOCKING, CU_EVENT_DISABLE_TIMING, CU_EVENT_BLOCKING_SYNC|DISABLE_TIMING. */
             if (st->cu.cuStreamCreate(&E->copy_stream, 1u) != CUDA_SUCCESS ||
                 st->cu.cuEventCreate(&E->ev_compute, 2u) != CUDA_SUCCESS ||
                 st->cu.cuEventCreate(&E->dslots[0].ev_d2h, 3u) != CUDA_SUCCESS ||
                 st->cu.cuEventCreate(&E->dslots[1].ev_d2h, 3u) != CUDA_SUCCESS) {
                 rt_etbe_dckpt_release_cuda(st, E);
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "ETBE_DELTA_CKPT_INIT: copy stream/event creation failed");
-                return false;
+                return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA",
+                                  "ETBE_DELTA_CKPT_INIT: copy stream/event creation failed");
             }
         }
         E->dckpt_init = true;
@@ -557,32 +524,22 @@ static bool rt_etbe_dckpt_ensure(RtState *st, size_t pinned_bytes, char *errcode
         bool is_cu = E->cuMemHostAlloc && rt_etbe_cu_live(st) &&
                      E->cuMemHostAlloc(&p, pinned_bytes, 0u) == CUDA_SUCCESS && p != NULL;
         if (!is_cu) p = malloc(pinned_bytes);
-        if (!p) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "ETBE_DELTA_CKPT_INIT: failed allocating %zu bytes", pinned_bytes);
-            return false;
-        }
-        ds->pinned_buf = (uint8_t *)p;
-        ds->pinned_cap = pinned_bytes;
-        ds->pinned_is_cu = is_cu;
+        if (!p) return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM",
+                                  "ETBE_DELTA_CKPT_INIT: failed allocating %zu bytes", pinned_bytes);
+        ds->pinned_buf = (uint8_t *)p; ds->pinned_cap = pinned_bytes; ds->pinned_is_cu = is_cu;
     }
     if (!E->thread_started) {
         E->thread_stop = false;
-        if (pthread_create(&E->writer_tid, NULL, rt_etbe_delta_writer_main, E) != 0) {
-            strcpy(errcode, "ERR_IO");
-            snprintf(errbuf, errsz, "ETBE_DELTA_CKPT_INIT: failed spawning writer thread");
-            return false;
-        }
+        if (pthread_create(&E->writer_tid, NULL, rt_etbe_delta_writer_main, E) != 0)
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_IO", "ETBE_DELTA_CKPT_INIT: failed spawning writer thread");
         E->thread_started = true;
     }
     return true;
 }
 
-/* Smallest pinned capacity of the two snapshot slots (a failed resize can leave them uneven). */
 static size_t rt_etbe_pinned_cap(const RtEtbeState *E) {
-    size_t a = E->dslots[0].pinned_buf ? E->dslots[0].pinned_cap : 0u;
-    size_t b = E->dslots[1].pinned_buf ? E->dslots[1].pinned_cap : 0u;
-    return a < b ? a : b;
+    return (size_t)w11_oe_etbe_pinned_cap(E->dslots[0].pinned_buf ? 1 : 0, (int64_t)E->dslots[0].pinned_cap,
+                                          E->dslots[1].pinned_buf ? 1 : 0, (int64_t)E->dslots[1].pinned_cap);
 }
 
 /* Tears down only st's own ETBE state: joins its writer after draining queued snapshots, then frees its
@@ -631,58 +588,44 @@ static void rt_etbe_shutdown(RtState *st) {
                      char *errcode, char *errbuf, size_t errsz
 
 static bool rt_etbe_parse_f64(const char *tok, double *out) {
-    char *ep = NULL;
-    double v = strtod(tok, &ep);
+    char *ep = NULL; double v = strtod(tok, &ep);
     if (!ep || ep == tok || *ep != '\0' || !isfinite(v)) return false;
-    *out = v;
-    return true;
+    *out = v; return true;
 }
-
 static bool rt_etbe_parse_u64s(char **toks, int off, int n, uint64_t *out) {
-    for (int i = 0; i < n; ++i) {
-        if (!rt_parse_u64(toks[off + i], &out[i])) return false;
-    }
+    for (int i = 0; i < n; ++i) if (!rt_parse_u64(toks[off + i], &out[i])) return false;
     return true;
 }
-
 static bool rt_etbe_parse_ints(char **toks, int off, int n, int *out) {
-    for (int i = 0; i < n; ++i) {
-        if (!rt_parse_int(toks[off + i], &out[i])) return false;
-    }
+    for (int i = 0; i < n; ++i) if (!rt_parse_int(toks[off + i], &out[i])) return false;
     return true;
 }
-
 static void rt_etbe_lookup_descs(RtState *st, const uint64_t *hs, int n, RtSlot **slots, RtEtbeSlotDesc *descs) {
-    for (int i = 0; i < n; ++i) {
-        slots[i] = hs[i] ? rt_lookup_handle(st, hs[i]) : NULL;
-        descs[i] = rt_etbe_slot_desc(slots[i]);
-    }
+    for (int i = 0; i < n; ++i) { slots[i] = hs[i] ? rt_lookup_handle(st, hs[i]) : NULL; descs[i] = rt_etbe_slot_desc(slots[i]); }
 }
 
-/* Shared NCCL P2P process-group validation (outside capture, owner-checked pg, live CUDA + P2P symbols). */
-static RtDistGroup *rt_etbe_nccl_pg(RtState *st, int pg_id, int expect_w, const char *verb,
-                                    char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.is_capturing) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "%s is not allowed during CUDA Graph capture", verb);
+static RtDistGroup *rt_etbe_nccl_pg(RtState *st, int pg_id, int ew, const char *verb,
+                                    char *ec, char *eb, size_t ez) {
+    int64_t fl = (st->cu.is_capturing ? 1 : 0) | (rt_etbe_cu_live(st) ? 2 : 0);
+    int64_t rc = w11_oe_etbe_nccl_pg_check(fl | 60, ew, ew > 0 ? ew : 1);
+    if (rc < 0) {
+        strcpy(ec, rc == -1 ? "ERR_INVALID_ARG" : "ERR_UNSUPPORTED");
+        snprintf(eb, ez, rc == -1 ? "%s is not allowed during CUDA Graph capture"
+                                  : "ETBE requires live CUDA runtime", verb);
         return NULL;
     }
-    if (!rt_etbe_cu_live(st)) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "ETBE requires live CUDA runtime");
-        return NULL;
-    }
-    RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz); /* owner-checked (g_rt_reg_owner) */
+    RtDistGroup *pg = rt_dist_get_group(pg_id, ec, eb, ez);
     if (!pg) return NULL;
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded || (expect_w > 0 && pg->world_size != expect_w)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "%s requires active nccl pg", verb);
+    fl |= (pg->is_nccl ? 4 : 0) | (pg->nccl_comm ? 8 : 0) | (g_nccl.loaded ? 16 : 0);
+    if (w11_oe_etbe_nccl_pg_check(fl | 32, ew, pg->world_size) < 0) {
+        strcpy(ec, "ERR_INVALID_ARG"); snprintf(eb, ez, "%s requires active nccl pg", verb);
         return NULL;
     }
     rt_nccl_p2p_resolve(st);
-    if (!g_nccl_p2p.ncclGroupStart || !g_nccl_p2p.ncclGroupEnd || !g_nccl_p2p.ncclSend || !g_nccl_p2p.ncclRecv) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "%s requires NCCL P2P symbols", verb);
+    fl |= (g_nccl_p2p.ncclGroupStart && g_nccl_p2p.ncclGroupEnd &&
+           g_nccl_p2p.ncclSend && g_nccl_p2p.ncclRecv) ? 32 : 0;
+    if (w11_oe_etbe_nccl_pg_check(fl, ew, pg->world_size) < 0) {
+        strcpy(ec, "ERR_UNSUPPORTED"); snprintf(eb, ez, "%s requires NCCL P2P symbols", verb);
         return NULL;
     }
     return pg;
@@ -703,10 +646,8 @@ static int rt_etbe_h_prepare(RT_ETBE_ARGS) {
     return 1;
 }
 
-/* ETBE_INIT_TABLES <tables_h> <global_row_off> <n_rows> <D> <seed> <scale> */
 static int rt_etbe_h_init_tables(RT_ETBE_ARGS) {
-    (void)payload;
-    (void)payload_sz;
+    (void)payload; (void)payload_sz;
     uint64_t th = 0, grow_off = 0, n_rows = 0, seed = 0;
     int D = 0;
     double scale_d = 0.0;
@@ -729,10 +670,8 @@ static int rt_etbe_h_init_tables(RT_ETBE_ARGS) {
     return rt_etbe_launch(st, fn, (unsigned)blks, 1u, 1u, 256u, params, "INIT_TABLES", errcode, errbuf, errsz) ? 1 : -1;
 }
 
-/* ETBE_FWD <tables> <row_offs> <indices> <offsets> <psw_or_0> <out> <B> <T> <D> <out_F> <out_f_off> <mean> */
 static int rt_etbe_h_fwd(RT_ETBE_ARGS) {
-    (void)payload;
-    (void)payload_sz;
+    (void)payload; (void)payload_sz;
     uint64_t hs[6], pl[3];
     int iv[6];
     if (ntoks != 15 || !rt_etbe_parse_u64s(toks, 3, 6, hs) || !rt_etbe_parse_ints(toks, 9, 6, iv))
@@ -757,12 +696,8 @@ static int rt_etbe_h_fwd(RT_ETBE_ARGS) {
     return rt_etbe_launch(st, fn, (unsigned)pl[2], 1u, 1u, 256u, params, "FWD", errcode, errbuf, errsz) ? 1 : -1;
 }
 
-/* ETBE_BWD_UPDATE <tables> <row_acc> <row_offs> <indices> <offsets> <psw_or_0> <dout>
- *                 <dirty_rows_or_0> <dirty_cnt_or_0> <B> <T> <D> <out_F> <out_f_off>
- *                 <mean> <opt_mode> <lr> <eps> <wd> */
 static int rt_etbe_h_bwd_update(RT_ETBE_ARGS) {
-    (void)payload;
-    (void)payload_sz;
+    (void)payload; (void)payload_sz;
     uint64_t hs[9], pl[16];
     int iv[7];
     double lr_d = 0.0, eps_d = 0.0, wd_d = 0.0;
@@ -861,14 +796,12 @@ static int rt_etbe_h_alltoallv(RT_ETBE_ARGS) {
         return -1;
     RtSlot *in = rt_lookup_handle(st, send_h), *out = rt_lookup_handle(st, recv_h);
     ncclDataType_t ndt = ncclFloat32;
-    if (!in || !out || !in->is_cuda || !out->is_cuda || in == out || in->dtype != out->dtype ||
-        !rt_dtype_to_nccl(in->dtype, &ndt))
+    if (!in || !out || !in->is_cuda || !out->is_cuda || in == out || in->dtype != out->dtype || !rt_dtype_to_nccl(in->dtype, &ndt))
         RT_ETBE_FAIL("ERR_INVALID_ARG", "ETBE_ALLTOALLV requires distinct matching CUDA slots");
-    /* Validate every peer slice and self slice before any lane state changes. */
     int r = pg->rank;
-    int64_t prc = w7_etbe_plan_alltoallv(W, r, in->numel, out->numel, (const uint8_t *)scnt, (int64_t)sizeof(scnt),
-                                         (const uint8_t *)soff, (int64_t)sizeof(soff), (const uint8_t *)rcnt,
-                                         (int64_t)sizeof(rcnt), (const uint8_t *)roff, (int64_t)sizeof(roff));
+    int64_t prc = w7_etbe_plan_alltoallv(W, r, in->numel, out->numel, (const uint8_t *)scnt, sizeof(scnt),
+                                         (const uint8_t *)soff, sizeof(soff), (const uint8_t *)rcnt, sizeof(rcnt),
+                                         (const uint8_t *)roff, sizeof(roff));
     if (prc < 0) RT_ETBE_FAIL("ERR_INVALID_ARG", "ETBE_ALLTOALLV slice/self bounds error (%d)", (int)prc);
     if (!rt_fx_audit_prepare(st, pg, errcode, errbuf, errsz) ||
         !rt_streams_ensure_lane(st, ss, pg_id, errcode, errbuf, errsz))
@@ -908,25 +841,23 @@ static int rt_etbe_h_alltoallv(RT_ETBE_ARGS) {
 
 /* ETBE_SHARD_UNPACK_VAR / ETBE_SHARD_PACK_VAR */
 static int rt_etbe_h_shard_var(RT_ETBE_ARGS, bool is_pack) {
-    (void)payload;
-    (void)payload_sz;
+    (void)payload; (void)payload_sz;
     const char *verb = is_pack ? "ETBE_SHARD_PACK_VAR" : "ETBE_SHARD_UNPACK_VAR";
     uint64_t hs[2];
     int iv[5];
     double sd = 1.0;
     if (ntoks != (is_pack ? 14 : 13) || !rt_etbe_parse_u64s(toks, 3, 2, hs) || !rt_etbe_parse_ints(toks, 5, 5, iv) ||
         (is_pack && !rt_etbe_parse_f64(toks[13], &sd)) ||
-        iv[0] <= 0 || iv[0] > 65535 || iv[1] <= 0 || iv[2] <= 0 || iv[3] < 0 || iv[4] < 1 || iv[4] > RT_ETBE_MAX_WORLD)
+        !w11_oe_etbe_shard_args_check(is_pack ? 1 : 0, ntoks, iv[0], iv[1], iv[2], iv[3], iv[4]))
         RT_ETBE_FAIL("ERR_PARSE", "%s bad args", verb);
-    RtEtbeVarMap vm;
-    memset(&vm, 0, sizeof(vm));
+    RtEtbeVarMap vm = { 0 };
     if (w7_etbe_parse_u32_csv((const uint8_t *)toks[10], (int64_t)strlen(toks[10]), iv[4], (uint8_t *)vm.t_cnts, sizeof(vm.t_cnts)) < 0 ||
         w7_etbe_parse_u32_csv((const uint8_t *)toks[11], (int64_t)strlen(toks[11]), iv[4], (uint8_t *)vm.t_offs, sizeof(vm.t_offs)) < 0 ||
         w7_etbe_parse_u64_csv((const uint8_t *)toks[12], (int64_t)strlen(toks[12]), iv[4], (uint8_t *)vm.peer_offs, sizeof(vm.peer_offs)) < 0)
         RT_ETBE_FAIL("ERR_PARSE", "%s bad CSV metadata", verb);
     RtSlot *src = rt_lookup_handle(st, hs[0]), *dst = rt_lookup_handle(st, hs[1]);
-    if (!src || !dst || !src->is_cuda || !dst->is_cuda || src == dst ||
-        src->dtype != dst->dtype || (src->dtype != DT_BF16 && src->dtype != DT_F32))
+    RtEtbeSlotDesc d0 = rt_etbe_slot_desc(src), d1 = rt_etbe_slot_desc(dst);
+    if (!w11_oe_etbe_shard_slots_check((int64_t)d0.flags, (int64_t)d0.dtype, (int64_t)d1.flags, (int64_t)d1.dtype, src == dst ? 1 : 0))
         RT_ETBE_FAIL("ERR_INVALID_ARG", "%s requires distinct matching CUDA BF16/F32 slots", verb);
     bool is_bf = (src->dtype == DT_BF16);
     RtSlot *peer = is_pack ? dst : src, *full = is_pack ? src : dst;
@@ -947,10 +878,8 @@ static int rt_etbe_h_shard_var(RT_ETBE_ARGS, bool is_pack) {
                           is_pack ? "PACK_VAR" : "UNPACK_VAR", errcode, errbuf, errsz) ? 1 : -1;
 }
 
-/* ETBE_SCALE_INPLACE <buf_h> <scale> */
 static int rt_etbe_h_scale(RT_ETBE_ARGS) {
-    (void)payload;
-    (void)payload_sz;
+    (void)payload; (void)payload_sz;
     uint64_t bh = 0;
     double sd = 0.0;
     if (ntoks != 5 || !rt_parse_u64(toks[3], &bh) || !rt_etbe_parse_f64(toks[4], &sd))
@@ -970,15 +899,15 @@ static int rt_etbe_h_scale(RT_ETBE_ARGS) {
     return rt_etbe_launch(st, fn, (unsigned)gx, 1u, 1u, 256u, params, "SCALE_INPLACE", errcode, errbuf, errsz) ? 1 : -1;
 }
 
-/* Shared ETBE_LN_RES_FWD (is_bwd=false) and ETBE_LN_RES_BWD (is_bwd=true) handler. */
 static int rt_etbe_h_ln(RT_ETBE_ARGS, bool is_bwd) {
-    (void)payload;
-    (void)payload_sz;
+    (void)payload; (void)payload_sz;
     uint64_t hs[8];
     int iv[2];
     double eps_d = 0.0;
-    if (ntoks != (is_bwd ? 13 : 14) || !rt_etbe_parse_u64s(toks, 3, 8, hs) || !rt_etbe_parse_ints(toks, 11, 2, iv) ||
-        iv[0] <= 0 || iv[1] <= 0 || (!is_bwd && (!rt_etbe_parse_f64(toks[13], &eps_d) || eps_d <= 0.0)))
+    if (!w11_oe_etbe_ln_args_check(is_bwd ? 1 : 0, ntoks, 1, 1, 1) || !rt_etbe_parse_u64s(toks, 3, 8, hs) ||
+        !rt_etbe_parse_ints(toks, 11, 2, iv) ||
+        !w11_oe_etbe_ln_args_check(is_bwd ? 1 : 0, ntoks, iv[0], iv[1],
+                                   (is_bwd || (rt_etbe_parse_f64(toks[13], &eps_d) && eps_d > 0.0)) ? 1 : 0))
         RT_ETBE_FAIL("ERR_PARSE", is_bwd ? "ETBE_LN_RES_BWD bad args" : "ETBE_LN_RES_FWD bad args");
     RtSlot *sl[8];
     RtEtbeSlotDesc sd[8];
@@ -1049,13 +978,12 @@ static bool rt_etbe_snap_d2h(RtState *st, RtEtbeState *E, RtEtbeDeltaSlot *ds, c
 static int rt_etbe_h_dckpt_snap(RT_ETBE_ARGS) {
     uint64_t step = 0, src_base = 0, hs[4], dense_total = 0;
     int rank = 0, world = 1, max_dirty = 0, D = 0, n_dense = 0;
-    if (ntoks < 15 || !rt_parse_u64(toks[4], &step) || !rt_parse_int(toks[5], &rank) ||
-        !rt_parse_int(toks[6], &world) || !rt_parse_u64(toks[7], &src_base) || !rt_etbe_parse_u64s(toks, 8, 4, hs) ||
-        !rt_parse_int(toks[12], &max_dirty) || !rt_parse_int(toks[13], &D) || !rt_parse_int(toks[14], &n_dense) ||
-        rank < 0 || world < 1 || rank >= world || max_dirty < 0 || D <= 0 ||
-        n_dense < 0 || n_dense > RT_ETBE_MAX_DENSE || ntoks != 15 + n_dense)
-        RT_ETBE_FAIL("ERR_PARSE", "ETBE_DELTA_CKPT_SNAP bad args");
-    if (st->cu.is_capturing) RT_ETBE_FAIL("ERR_INVALID_ARG", "ETBE_DELTA_CKPT_SNAP not allowed during capture");
+    int64_t sc = (ntoks >= 15 && rt_parse_u64(toks[4], &step) && rt_parse_int(toks[5], &rank) &&
+                  rt_parse_int(toks[6], &world) && rt_parse_u64(toks[7], &src_base) && rt_etbe_parse_u64s(toks, 8, 4, hs) &&
+                  rt_parse_int(toks[12], &max_dirty) && rt_parse_int(toks[13], &D) && rt_parse_int(toks[14], &n_dense))
+        ? w11_oe_etbe_snap_args_check(ntoks, rank, world, max_dirty, D, n_dense, st->cu.is_capturing ? 1 : 0) : -1;
+    if (sc < 0) RT_ETBE_FAIL(sc == -1 ? "ERR_PARSE" : "ERR_INVALID_ARG",
+                             sc == -1 ? "ETBE_DELTA_CKPT_SNAP bad args" : "ETBE_DELTA_CKPT_SNAP not allowed during capture");
     RtSlot *core_sl[4], *dense[RT_ETBE_MAX_DENSE];
     RtEtbeSlotDesc core_sd[4];
     rt_etbe_lookup_descs(st, hs, 4, core_sl, core_sd);
@@ -1141,10 +1069,8 @@ static int rt_etbe_h_dckpt_snap(RT_ETBE_ARGS) {
     }
     double snap_ms = rt_etbe_now_ms() - t0;
     pthread_mutex_lock(&E->mu);
-    E->q_slots[(E->q_head + E->q_count) & 1] = sidx;
-    E->q_count++;
-    E->total_snaps++;
-    E->last_snap_ms = snap_ms;
+    (void)rt_etbe_qop(E, 1, sidx);
+    E->total_snaps++; E->last_snap_ms = snap_ms;
     pthread_cond_signal(&E->cv_work);
     pthread_mutex_unlock(&E->mu);
     snprintf(payload, payload_sz, "%d %.3f", sidx, snap_ms);
@@ -1178,10 +1104,10 @@ static int rt_etbe_h_dckpt_wait(RT_ETBE_ARGS) {
 static int rt_etbe_h_dckpt_apply(RT_ETBE_ARGS) {
     uint64_t uv[5], ap[9], body = 0;
     int iv[3];
-    if (ntoks < 12 || !rt_etbe_parse_u64s(toks, 4, 5, uv) || !rt_etbe_parse_ints(toks, 9, 3, iv) ||
-        iv[0] <= 0 || (iv[1] != 0 && iv[1] != 1) || iv[2] < 0 || iv[2] > RT_ETBE_MAX_DENSE || ntoks != 12 + iv[2])
-        RT_ETBE_FAIL("ERR_PARSE", "ETBE_DELTA_CKPT_APPLY bad args");
-    if (st->cu.is_capturing) RT_ETBE_FAIL("ERR_INVALID_ARG", "ETBE_DELTA_CKPT_APPLY not allowed during capture");
+    int64_t ac = (ntoks >= 12 && rt_etbe_parse_u64s(toks, 4, 5, uv) && rt_etbe_parse_ints(toks, 9, 3, iv))
+        ? w11_oe_etbe_apply_args_check(ntoks, iv[0], iv[1], iv[2], st->cu.is_capturing ? 1 : 0) : -1;
+    if (ac < 0) RT_ETBE_FAIL(ac == -1 ? "ERR_PARSE" : "ERR_INVALID_ARG",
+                             ac == -1 ? "ETBE_DELTA_CKPT_APPLY bad args" : "ETBE_DELTA_CKPT_APPLY not allowed during capture");
     RtSlot *tw = rt_lookup_handle(st, uv[0]), *acc = rt_lookup_handle(st, uv[1]);
     if (!tw || !acc || !tw->is_cuda || !acc->is_cuda || (tw->dtype != DT_BF16 && tw->dtype != DT_F32) ||
         acc->dtype != DT_F32 ||
@@ -1287,32 +1213,25 @@ static int rt_etbe_h_dckpt_apply(RT_ETBE_ARGS) {
  * Every op is validated before ncclGroupStart so malformed requests never abort the communicator mid-group. */
 static int rt_etbe_h_migrate(RT_ETBE_ARGS) {
     int pg_id = -1, n_ops = 0;
-    if (ntoks < 5 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &n_ops) ||
-        n_ops < 1 || n_ops > 64 || ntoks != 5 + 5 * n_ops)
+    if (ntoks < 5 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &n_ops) || n_ops < 1 || n_ops > 64 || ntoks != 5 + 5 * n_ops)
         RT_ETBE_FAIL("ERR_PARSE", "ETBE_TABLE_MIGRATE_P2P bad args");
     RtDistGroup *pg = rt_etbe_nccl_pg(st, pg_id, 0, "ETBE_TABLE_MIGRATE_P2P", errcode, errbuf, errsz);
     if (!pg) return -1;
-    RtEtbeMigIn min[64];
-    RtEtbeMigOut mout[64];
+    RtEtbeMigIn min[64]; RtEtbeMigOut mout[64];
     for (int i = 0; i < n_ops; ++i) {
-        int sr = -1, dr = -1;
-        uint64_t bh = 0, eoff = 0, ecnt = 0;
+        int sr = -1, dr = -1; uint64_t bh = 0, eoff = 0, ecnt = 0;
         if (!rt_parse_int(toks[5 + 5 * i], &sr) || !rt_parse_int(toks[6 + 5 * i], &dr) ||
-            !rt_parse_u64(toks[7 + 5 * i], &bh) || !rt_parse_u64(toks[8 + 5 * i], &eoff) ||
-            !rt_parse_u64(toks[9 + 5 * i], &ecnt)) {
-            min[i] = (RtEtbeMigIn){ 0, 0, 0, 0, 8u, 0, 0, 0 };
-            continue;
+            !rt_parse_u64(toks[7 + 5 * i], &bh) || !rt_parse_u64(toks[8 + 5 * i], &eoff) || !rt_parse_u64(toks[9 + 5 * i], &ecnt)) {
+            min[i] = (RtEtbeMigIn){ 0, 0, 0, 0, 8u, 0, 0, 0 }; continue;
         }
         RtSlot *s = (pg->rank == sr || pg->rank == dr) ? rt_lookup_handle(st, bh) : NULL;
         ncclDataType_t ndt = ncclFloat32;
         uint64_t fl = s ? (1u | (s->is_cuda ? 2u : 0u) | (rt_dtype_to_nccl(s->dtype, &ndt) ? 4u : 0u)) : 0u;
-        min[i] = (RtEtbeMigIn){ sr, dr, eoff, ecnt, fl, s ? (uint64_t)s->dtype : 0u, s ? s->numel : 0,
-                                s ? (uint64_t)s->dev_ptr : 0u };
+        min[i] = (RtEtbeMigIn){ sr, dr, eoff, ecnt, fl, s ? (uint64_t)s->dtype : 0u, s ? s->numel : 0, s ? (uint64_t)s->dev_ptr : 0u };
     }
     uint64_t tot_bytes = 0;
-    int64_t nmine = w7_etbe_plan_migrate(pg->world_size, pg->rank, n_ops, (const uint8_t *)min,
-                                         (int64_t)sizeof(min), (uint8_t *)mout, (int64_t)sizeof(mout),
-                                         (uint8_t *)&tot_bytes, 8);
+    int64_t nmine = w7_etbe_plan_migrate(pg->world_size, pg->rank, n_ops, (const uint8_t *)min, sizeof(min),
+                                         (uint8_t *)mout, sizeof(mout), (uint8_t *)&tot_bytes, 8);
     if (nmine < 0) RT_ETBE_FAIL(nmine <= -1000 ? "ERR_INVALID_ARG" : "ERR_PARSE", "ETBE_TABLE_MIGRATE_P2P bad op (%d)", (int)nmine);
     double t0 = rt_etbe_now_ms();
     rt_nccl_mark_launch(st);

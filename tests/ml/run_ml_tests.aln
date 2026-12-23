@@ -1963,6 +1963,7 @@
           (list "W2G FFI/MoE/Pretrain/AWQ freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "tests/ml/ffi/m18_w2g_ffi_moe_awq_fs_test.aln" "M18_W2G_FFI_MOE_AWQ_FS_OK")
           (list "W7 DLPack/FeatPrep/Interact freestanding Typed Alien-S leaves (Gates 1-4, Valgrind, UBSan)" "tests/ml/m18_w7_dlpack_feat_fs_test.aln" "M18_W7_DLPACK_FEAT_FS_OK")
           (list "W10 Hopper/Flash/MLA freestanding Typed Alien-S leaves (Gates 1-4, Valgrind, UBSan)" "tests/ml/ffi/m18_w10_hopper_flash_fs_test.aln" "PASS: M18_W10_HOPPER_FLASH_FS_OK")
+          (list "W11 CUDA Optim/ETBE/Dist/FP8/KV/Graph freestanding Typed Alien-S leaves (Gates 1-4, Valgrind, UBSan)" "tests/ml/ffi/m18_w11_cuda_dist_graph_fs_test.aln" "PASS: M18_W11_CUDA_DIST_GRAPH_FS_OK")
           (list "W2E Video DiT + Jagged Attn + DeltaNet freestanding Typed Alien-S leaves" "tests/ml/ffi/m18_w2e_video_jagged_deltanet_fs_test.aln" "M18_W2E_VIDEO_JAGGED_DELTANET_FS_OK")
           (list "W2F NVFP4 + TTS + FLUX + ViT-Fused + Quant-Suite freestanding Typed Alien-S leaves" "tests/ml/ffi/m18_w2f_nvfp4_tts_flux_fs_test.aln" "M18_W2F_NVFP4_TTS_FLUX_FS_OK")
           (list "W2H rt_common / rt_dist / rt_dist_shm_dma / rt_dist_graph freestanding leaves" "tests/ml/ffi/m18_w2h_common_dist_fs_test.aln" "M18_W2H_COMMON_DIST_FS_OK")
