@@ -231,7 +231,7 @@
     (cond ((equal k "lib_trim_host") (cat pfx "lib_trim_host")) ((equal k "lib_rss_host") (cat pfx "lib_rss_host"))
       ((s/starts-with k "tool:") (cat pfx "tool_" (sub k 5 (len k)))) (t (let ((b (pgc/find-build (pgc/runtime-builds) k))) (if (reuse-p cfg b)
              (cat pfx (sh/basename (pgf/out-path (get cfg "work") (at b 4) "elf" "x86-64-linux"))) (cat pfx "rt_" k ".elf")))))))
-;; True when emit entry id must run with cwd = root (Swift/Kotlin eject reads examples/touch/native_eject_fs.c).
+;; True when emit entry id runs with cwd = root (Swift/Kotlin eject drivers).
 (def- emit-needs-root-p ((id str)) -> bool (or (equal id "app_alienpic_swift") (equal id "app_alienpic_kotlin")))
 ;; Links build/ tools referenced by selected runtime entries into work/tool_<name>.
 (def- link-tools ((cfg any) (rs (list any))) -> bool (!io !fs-ro !exec !try) (cond ((null rs) t)

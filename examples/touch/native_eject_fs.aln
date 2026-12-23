@@ -1,0 +1,46 @@
+#!/usr/bin/env alien-run
+;;; examples/touch/native_eject_fs.aln -- Pure-Alien CLI for atomic no-replace/exchange
+;;; publishing and component-wise O_NOFOLLOW | O_NONBLOCK asset tree copying.
+;;;
+;;; Commands:
+;;;   copy-assets <src_root> <dst_root>
+;;;   publish <staged_dir> <target_dir> [--force]
+;;;   publish-file <staged_file> <target_file> [--force]
+;;;   write-file-atomic <target_file> [--force]
+
+(import native_eject_fs_core :as nefs)
+
+;; Print CLI usage to stderr and return exit code 2.
+(def- usage () -> i64 !io
+  (print-err "usage: native_eject_fs <copy-assets|publish|publish-file|write-file-atomic> ...")
+  2)
+
+;; Parse optional trailing --force flag, returning 1 for true, 0 for false, -1 for unknown option.
+(def- parse-force-opt ((rest (list str))) -> i64 !io
+  (cond
+    ((null rest) 0)
+    ((and (null (cdr rest)) (equal (car rest) "--force")) 1)
+    ((null (cdr rest))
+     (progn (print-err (cat "native_eject_fs: unknown option: " (car rest))) -1))
+    (t -2)))
+
+;; CLI entrypoint dispatching copy-assets, publish, publish-file, and write-file-atomic.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((args (cdr (sys-argv)))
+         (n (len args)))
+    (if (fx< n 2)
+      (usage)
+      (let ((cmd (car args)))
+        (cond
+          ((and (equal cmd "copy-assets") (fx= n 3))
+           (nefs/copy-assets (nth 1 args) (nth 2 args)))
+          ((and (equal cmd "publish") (or (fx= n 3) (fx= n 4)))
+           (let ((f (parse-force-opt (cdr (cdr (cdr args))))))
+             (if (fx< f 0) 2 (nefs/publish (nth 1 args) (nth 2 args) (fx= f 1)))))
+          ((and (equal cmd "publish-file") (or (fx= n 3) (fx= n 4)))
+           (let ((f (parse-force-opt (cdr (cdr (cdr args))))))
+             (if (fx< f 0) 2 (nefs/publish-file (nth 1 args) (nth 2 args) (fx= f 1)))))
+          ((and (equal cmd "write-file-atomic") (or (fx= n 2) (fx= n 3)))
+           (let ((f (parse-force-opt (cdr (cdr args)))))
+             (if (fx< f 0) 2 (nefs/write-file-atomic-stdin (nth 1 args) (fx= f 1)))))
+          (t (usage)))))))
