@@ -1879,7 +1879,7 @@
 ;; Embedded-stdlib call sites (and value refs like (apply vec ...)) that a user definition would otherwise
 ;; hijack are spelled __xa_b_<builtin>; they always resolve to the real builtin, never a user def.
 (def xa-bi-alias-p (hname)
-  (and (fx> (len hname) 7) (fx= (at hname 0) 95) (fx= (at hname 1) 95) (equal (sub hname 0 7) "__xa_b_")))
+  (and (fx> (len hname) 7) (fx= (at hname 0) 95) (fx= (at hname 1) 95) (string-eq-at hname 0 "__xa_b_")))
 
 ;; Strips the internal `__xa_b_` builtin-alias prefix when present to recover the canonical builtin name.
 (def xa-bi-name (hname) (if (xa-bi-alias-p hname) (sub hname 7 (len hname)) hname))

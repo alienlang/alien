@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,eval,a64
+;; Wave 9 regression (H1): refinement hygiene prescan must not skip a `case` clause
+;; keyed by `quote` containing a typed local binder.
+
+;; Evenness predicate referenced by alias `Even`.
+(def even-p ((x i64)) -> bool (fx= (fxand x 1) 0))
+
+(type Even (i64 e (even-p e)))
+
+;; Local parameter `even-p` shadows the predicate inside the `case` clause keyed by `quote`.
+(def f (x even-p)
+  (case x
+    (quote (let (((a Even) 3)) a))
+    (else 1)))
+
+;; Entry point exercising `f`.
+(def main () (f 'quote (lambda (x) t)))

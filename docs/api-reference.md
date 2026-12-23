@@ -675,7 +675,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 - **[`map-keys`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L424):**
   - **Signature:** `(map-keys m)`
   - **Cap:** `pure`
-  - **Description:** Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1552); 4 fuel/key in sandbox). On a closed rigid `record`, typed as `(list (or ':k1 ...))` (usable in exhaustive `case`); on an open record, `(list any)`. See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order).
+  - **Description:** Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1577); 4 fuel/key in sandbox). On a closed rigid `record`, typed as `(list (or ':k1 ...))` (usable in exhaustive `case`); on an open record, `(list any)`. See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order).
 - **[`map-fold`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L542):**
   - **Signature:** `(map-fold fn init m)`
   - **Cap:** `pure` (or `fn`'s effects)

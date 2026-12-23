@@ -100,7 +100,7 @@
     nil))
 
 ;; Scan leading instructions of entry block 0, stripping ONLY `(h.check (kind K) p_i)` on entry params.
-(def- xa-xis-scan-entry-checks (insts i n pset pf-m sub-m)
+(def- xa-xis-scan-entry-checks (insts (i i64) (n i64) pset (pf-m !map) (sub-m !map))
   (if (fx>= i n)
     (list i pf-m sub-m)
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins)))
@@ -123,10 +123,11 @@
            (fs0 (xa-air-v-param-facts p)) (add (get pf-m nm)))
       (xa-xis-augment-params (cdr ps) pf-m (cons (list nm ty (if (null add) fs0 (xa-append-fast add fs0))) acc)))))
 
-;; Slice `insts[i..n)` into a new instruction vector; build parameter name set.
-(def- xa-xis-slice-insts (insts i n acc)
+;; Slice `insts[i..n)` into a new instruction vector.
+(def- xa-xis-slice-insts (insts (i i64) (n i64) acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc)) (xa-xis-slice-insts insts (fx+ i 1) n (cons (vec-ref insts i) acc))))
-(def- xa-xis-param-set (ps m) (if (null ps) m (xa-xis-param-set (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
+;; Build a linear `!map` set of parameter names from parameter list `ps`.
+(def- xa-xis-param-set (ps (m !map)) -> !map (if (null ps) m (xa-xis-param-set (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
 
 ;; Strip leading entry-parameter `(h.check ...)` guards into parameter facts.
 (def- xa-xis-strip-entry-checks (fn)

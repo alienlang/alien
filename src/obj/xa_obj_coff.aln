@@ -1,10 +1,7 @@
 ;;; src/obj/xa_obj_coff.aln -- PE/COFF x86-64 Relocatable Object (.obj) Emitter with .pdata/.xdata SEH Unwind
 ;;; Stage-0 compliant, pure Alien, zero external assembler/linker dependencies.
 
-;; Return byte length of a raw section payload (list of byte ints or binary string).
-(def- xa-obj-coff-payload-len (payload) (if (stringp payload) (len payload) (xa-list-len payload)))
-
-;; Record a little-endian 32-bit inline relocation patch into byte patch-map m at offset off.
+;; Record a little-endian 32-bit inline relocation patch into byte patch-map m at offset off (kept for DWARF selftest).
 (def- xa-obj-coff-patch-u32 (m off val)
   (let* ((u (if (< val 0) (+ val 4294967296) val))
          (m0 (put m off (fxand u 255)))
@@ -12,7 +9,7 @@
          (m2 (put m1 (fx+ off 2) (fxand (fxshr u 16) 255))))
     (put m2 (fx+ off 3) (fxand (fxshr u 24) 255))))
 
-;; Record a little-endian 64-bit inline relocation patch into byte patch-map m at offset off.
+;; Record a little-endian 64-bit inline relocation patch into byte patch-map m at offset off (kept for DWARF selftest).
 (def- xa-obj-coff-patch-u64 (m off val)
   (let* ((u (if (< val 0) (+ val 18446744073709551616) val))
          (lo (mod u 4294967296))
@@ -20,99 +17,146 @@
          (m1 (xa-obj-coff-patch-u32 m off lo)))
     (xa-obj-coff-patch-u32 m1 (fx+ off 4) hi)))
 
-;; Stream list-of-ints payload onto reversed byte accumulator, applying inline patches from patch-m.
-(def- xa-obj-coff-push-list-patched (xs i patch-m acc)
-  (if (null xs)
-    acc
-    (let ((b (if (has patch-m i) (get patch-m i) (fxand (car xs) 255))))
-      (xa-obj-coff-push-list-patched (cdr xs) (fx+ i 1) patch-m (cons b acc)))))
+;; Encode a 16-bit little-endian unsigned integer as a 2-byte binary string.
+(def- xa-obj-coff-u16-str ((v i64))
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
 
-;; Stream binary string payload onto reversed byte accumulator, applying inline patches from patch-m.
-(def- xa-obj-coff-push-str-patched (s i n patch-m acc)
-  (if (fx>= i n)
-    acc
-    (let ((b (if (has patch-m i) (get patch-m i) (char-code-at s i))))
-      (xa-obj-coff-push-str-patched s (fx+ i 1) n patch-m (cons b acc)))))
+;; Encode a signed/unsigned 32-bit integer into a 4-byte little-endian binary string.
+(def- xa-obj-coff-u32-str (val)
+  (bytes-u32 (fxand (if (< val 0) (+ val 4294967296) val) 4294967295)))
 
-;; Stream section payload (list or string) onto reversed byte accumulator with inline reloc patches applied.
-(def- xa-obj-coff-push-payload-patched (payload patch-m acc)
-  (if (stringp payload)
-    (xa-obj-coff-push-str-patched payload 0 (len payload) patch-m acc)
-    (xa-obj-coff-push-list-patched payload 0 patch-m acc)))
+;; Encode an 8-byte NUL-padded ASCII section or short symbol name as a flat binary string.
+(def- xa-obj-coff-name8-str (s)
+  (let ((n (len s)))
+    (cond
+      ((fx= n 8) s)
+      ((fx> n 8) (sub s 0 8))
+      (t (cat s (xa-obj-elf-zeros-str (fx- 8 n)))))))
 
-;; Push an 8-byte NUL-padded ASCII section or short symbol name onto reversed byte accumulator.
-(def- xa-obj-coff-push-name8 (s acc)
-  (let* ((n (len s)) (k (if (fx> n 8) 8 n)) (a1 (xa-obj-unpack-str s 0 k acc)))
-    (xa-gcd-zeros (fx- 8 k) a1)))
+;; Merge two ascending `(off . bytes-str)` patch lists stably (preserving relative order on equal offsets).
+(def- xa-obj-coff-merge-pats (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx<= (car (car a)) (car (car b))) (xa-obj-coff-merge-pats (cdr a) b (cons (car a) acc)))
+    (t (xa-obj-coff-merge-pats a (cdr b) (cons (car b) acc)))))
 
-;; Intern symbol name into COFF string table if len > 8, returning (inline-p off str-rev str-off).
-(def- xa-obj-coff-intern-str (name str-rev str-off)
-  (if (fx<= (len name) 8)
-    (list t 0 str-rev str-off)
-    (let* ((n (len name)) (s1 (cons 0 (xa-obj-unpack-str name 0 n str-rev))))
-      (list nil str-off s1 (fx+ str-off (fx+ n 1))))))
+;; Pairwise merge pass over sorted `(off . bytes-str)` patch runs.
+(def- xa-obj-coff-merge-pat-runs (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-obj-coff-merge-pat-runs (cddr runs) (cons (xa-obj-coff-merge-pats (car runs) (cadr runs) nil) acc)))))
 
-;; Push one 18-byte COFF symbol table entry onto reversed byte accumulator.
-(def- xa-obj-coff-push-sym (name val sec-num sym-type sclass naux str-rev str-off acc)
+;; Bottom-up merge-sort driver for `(off . bytes-str)` patch runs.
+(def- xa-obj-coff-sort-pat-runs (runs)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xa-obj-coff-sort-pat-runs (xa-obj-coff-merge-pat-runs runs nil)))))
+
+;; Check whether `(off . bytes-str)` patch list is already sorted by non-decreasing `off`.
+(def- xa-obj-coff-pats-asc-p (xs prev)
+  (cond
+    ((null xs) t)
+    ((fx< (car (car xs)) prev) nil)
+    (t (xa-obj-coff-pats-asc-p (cdr xs) (car (car xs))))))
+
+;; Sort `(off . bytes-str)` patches in ascending `off` order (O(P) fast path when already ascending).
+(def- xa-obj-coff-sort-pats (pats)
+  (if (or (null pats) (null (cdr pats)) (xa-obj-coff-pats-asc-p (cdr pats) (car (car pats))))
+    pats
+    (xa-obj-coff-sort-pat-runs (xa-obj-elf-singletons pats nil))))
+
+;; Apply ascending disjoint `(off . bytes-str)` patches to flat string `s` in O(#patches) chunks; falls back
+;; to byte-map patching only if two patches overlap.
+(def- xa-obj-coff-patch-str-loop (s (pos i64) pats blk (nblk i64) done)
+  (cond
+    ((null pats)
+     (if (and (null blk) (null done))
+       s
+       (xa-obj-elf-join-done (xa-obj-elf-close-blk (if (fx< pos (len s)) (cons (sub s pos (len s)) blk) blk) done))))
+    ((fx>= nblk 512)
+     (xa-obj-coff-patch-str-loop s pos pats nil 0 (xa-obj-elf-close-blk blk done)))
+    (t
+     (let* ((p (car pats)) (off (car p)) (ps (cdr p)) (plen (len ps)))
+       (if (or (fx< off pos) (fx> (fx+ off plen) (len s)))
+         nil
+         (let ((blk1 (if (fx> off pos) (cons ps (cons (sub s pos off) blk)) (cons ps blk))))
+           (xa-obj-coff-patch-str-loop s (fx+ off plen) (cdr pats) blk1 (fx+ nblk 1) done)))))))
+
+;; Fallback byte-wise patcher when overlapping patches occur or when applying a DWARF byte patch-map.
+(def- xa-obj-coff-patch-map-str (s patch-m)
+  (if (or (null patch-m) (fx= (map-len patch-m) 0))
+    s
+    (let* ((ks (xa-obj-elf-sort-ints (map-fold (lambda (a k _v) (cons k a)) nil patch-m)))
+           (pats (xa-obj-coff-pmap-pats ks patch-m (len s) nil)))
+      (xa-obj-coff-patch-str-loop s 0 pats nil 0 nil))))
+
+;; Convert ascending integer keys `ks` of byte patch-map `pm` inside `[0, slen)` into `(off . byte-str)` patches.
+(def- xa-obj-coff-pmap-pats (ks pm (slen i64) acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((k (car ks)))
+      (xa-obj-coff-pmap-pats (cdr ks) pm slen
+        (if (and (fx>= k 0) (fx< k slen)) (cons (cons k (bytes-byte (get pm k))) acc) acc)))))
+
+;; Expand `(off . bytes-str)` patches into a byte-indexed linear `!map` fallback for overlapping writes.
+(def- xa-obj-coff-apply-pats-to-pmap (pats (m !map)) -> !map
+  (if (null pats)
+    m
+    (let* ((p (car pats)) (off (car p)) (ps (cdr p)))
+      (xa-obj-coff-apply-pats-to-pmap (cdr pats) (xa-obj-coff-put-str-bytes ps 0 (len ps) off m)))))
+
+;; Store bytes `ps[i..n)` at offsets `off+i..off+n-1` into linear `!map` `m`.
+(def- xa-obj-coff-put-str-bytes ((ps str) (i i64) (n i64) (off i64) (m !map)) -> !map
+  (if (fx>= i n) m (xa-obj-coff-put-str-bytes ps (fx+ i 1) n off (put m (fx+ off i) (char-code-at ps i)))))
+
+;; Patch flat section payload string `s` with `(off . bytes-str)` patches in O(#patches) string slices.
+(def- xa-obj-coff-patch-flat (s pats)
+  (if (null pats)
+    s
+    (let ((res (xa-obj-coff-patch-str-loop s 0 (xa-obj-coff-sort-pats pats) nil 0 nil)))
+      (if (stringp res) res (xa-obj-coff-patch-map-str s (xa-obj-coff-apply-pats-to-pmap pats (map)))))))
+
+;; Encode one 18-byte COFF symbol table entry directly as a flat binary string and update string-table chunks.
+(def- xa-obj-coff-sym-str (name val sec-num sym-type sclass naux str-chs str-off)
   (let* ((_nchk (if (xa-obj-sym-name-valid-p name)
                   t
                   (error "xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes")))
-         (ir (xa-obj-coff-intern-str name str-rev str-off))
-         (inline-p (nth 0 ir))
-         (soff (nth 1 ir))
-         (nstr-rev (nth 2 ir))
-         (nstr-off (nth 3 ir))
-         (a1 (if inline-p
-               (xa-obj-coff-push-name8 name acc)
-               (xa-obj-elf-push-u32 soff (xa-obj-elf-push-u32 0 acc))))
-         (a2 (xa-obj-elf-push-u32 val a1))
-         (a3 (xa-obj-elf-push-u16 (fxand sec-num 65535) a2))
-         (a4 (xa-obj-elf-push-u16 sym-type a3))
-         (a5 (cons (fxand naux 255) (cons (fxand sclass 255) a4))))
-    (list a5 nstr-rev nstr-off)))
+         (n (len name))
+         (inline-p (fx<= n 8))
+         (nstr-chs (if inline-p str-chs (cons (bytes-byte 0) (cons name str-chs))))
+         (nstr-off (if inline-p str-off (fx+ str-off (fx+ n 1))))
+         (nm8 (if inline-p
+                (xa-obj-coff-name8-str name)
+                (cat (bytes-u32 0) (bytes-u32 (fxand str-off 4294967295)))))
+         (entry (bytes-concat (list nm8 (bytes-u32 (fxand val 4294967295))
+                                    (bytes-u32 (fxor (fxand sec-num 65535) (fxshl (fxand sym-type 65535) 16)))
+                                    (bytes-byte (fxand sclass 255)) (bytes-byte (fxand naux 255))))))
+    (list entry nstr-chs nstr-off)))
 
-;; Push one 18-byte COFF Auxiliary Section Definition record (IMAGE_AUX_SYMBOL_SECTION).
-(def- xa-obj-coff-push-aux-sec (sec-len nrelocs sec-num acc)
+;; Encode one 18-byte COFF Auxiliary Section Definition record (IMAGE_AUX_SYMBOL_SECTION) as a flat string.
+(def- xa-obj-coff-aux-sec-str (sec-len nrelocs sec-num)
   (let ((nr16 (if (fx>= nrelocs 65535) 65535 nrelocs)))
-    (->> acc
-      (xa-obj-elf-push-u32 sec-len)
-      (xa-obj-elf-push-u16 nr16)
-      (xa-obj-elf-push-u16 0)
-      (xa-obj-elf-push-u32 0)
-      (xa-obj-elf-push-u16 sec-num)
-      (xa-gcd-zeros 4))))
+    (bytes-concat (list (bytes-u32 (fxand sec-len 4294967295)) (bytes-u32 nr16)
+                        (bytes-u32 0) (xa-obj-coff-u16-str (fxand sec-num 65535)) (xa-obj-elf-zeros-str 4)))))
 
-;; Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16).
-(def- xa-obj-coff-push-reloc (vaddr sym-idx rtype acc)
-  (xa-obj-elf-push-u16 rtype (xa-obj-elf-push-u32 sym-idx (xa-obj-elf-push-u32 vaddr acc))))
+;; Encode a 20-byte COFF File Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664, TimeDateStamp = 0) as a flat string.
+(def- xa-obj-coff-fhdr-str (nsec sym-off nsyms)
+  (bytes-concat (list (bytes-u32 (fxor 34404 (fxshl (fxand nsec 65535) 16))) (bytes-u32 0)
+                      (bytes-u32 (fxand sym-off 4294967295)) (bytes-u32 (fxand nsyms 4294967295))
+                      (bytes-u32 0))))
 
-;; Push a 20-byte COFF File Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664, TimeDateStamp = 0).
-(def- xa-obj-coff-push-fhdr (nsec sym-off nsyms acc)
-  (->> acc
-    (xa-obj-elf-push-u16 34404)
-    (xa-obj-elf-push-u16 nsec)
-    (xa-obj-elf-push-u32 0)
-    (xa-obj-elf-push-u32 sym-off)
-    (xa-obj-elf-push-u32 nsyms)
-    (xa-obj-elf-push-u16 0)
-    (xa-obj-elf-push-u16 0)))
-
-;; Push a 40-byte COFF Section Header, setting IMAGE_SCN_LNK_NRELOC_OVFL when nrelocs >= 65535.
-(def- xa-obj-coff-push-shdr (name raw-sz raw-ptr rel-ptr nrelocs chars acc)
+;; Encode a 40-byte COFF Section Header as a flat string, setting IMAGE_SCN_LNK_NRELOC_OVFL when nrelocs >= 65535.
+(def- xa-obj-coff-shdr-str (name raw-sz raw-ptr rel-ptr nrelocs chars)
   (let* ((ovfl-p (fx>= nrelocs 65535))
          (nr16 (if ovfl-p 65535 nrelocs))
          (ch (if ovfl-p (+ chars 16777216) chars)))
-    (->> acc
-      (xa-obj-coff-push-name8 name)
-      (xa-obj-elf-push-u32 0)
-      (xa-obj-elf-push-u32 0)
-      (xa-obj-elf-push-u32 raw-sz)
-      (xa-obj-elf-push-u32 raw-ptr)
-      (xa-obj-elf-push-u32 rel-ptr)
-      (xa-obj-elf-push-u32 0)
-      (xa-obj-elf-push-u16 nr16)
-      (xa-obj-elf-push-u16 0)
-      (xa-obj-elf-push-u32 ch))))
+    (bytes-concat (list (xa-obj-coff-name8-str name) (bytes-u32 0) (bytes-u32 0)
+                        (bytes-u32 (fxand raw-sz 4294967295)) (bytes-u32 (fxand raw-ptr 4294967295))
+                        (bytes-u32 (fxand rel-ptr 4294967295)) (bytes-u32 0)
+                        (bytes-u32 nr16) (bytes-u32 (fxand ch 4294967295))))))
 
 ;; Return true if ops-asc has any push-nonvol or alloc after a set-fpreg (making FrameRegister unsafe).
 (def- xa-obj-coff-has-post-fp-rsp-p (ops seen-fp)
@@ -179,9 +223,9 @@
     (xa-obj-coff-encode-uops-loop (cdr ops-desc) use-fp-p
       (xa-obj-coff-encode-uop (car ops-desc) use-fp-p slots-rev))))
 
-;; Push a list of 16-bit UNWIND_CODE slots onto reversed byte accumulator.
-(def- xa-obj-coff-push-u16-list (xs acc)
-  (if (null xs) acc (xa-obj-coff-push-u16-list (cdr xs) (xa-obj-elf-push-u16 (car xs) acc))))
+;; Encode a list of 16-bit UNWIND_CODE slots onto reversed string chunks.
+(def- xa-obj-coff-u16-list-chs (xs acc)
+  (if (null xs) acc (xa-obj-coff-u16-list-chs (cdr xs) (cons (xa-obj-coff-u16-str (car xs)) acc))))
 
 ;; True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte).
 (def- xa-obj-coff-uop-offs-ok-p (ops pro-sz)
@@ -190,57 +234,46 @@
     ((let ((o (nth 1 (car ops)))) (and (numberp o) (fx>= o 0) (fx<= o pro-sz))) (xa-obj-coff-uop-offs-ok-p (cdr ops) pro-sz))
     (t nil)))
 
-;; Fail closed unless the Win64 unwind entries describe ascending, disjoint, non-empty `.text` ranges whose prolog
-;; (size, op offsets and UNWIND_CODE count) fits the one-byte UNWIND_INFO fields; returns t. A corrupt entry would
-;; otherwise make the OS unwinder misread every frame of that function.
-(def- xa-obj-coff-check-unwind (entries prev-end text-sz)
-  (if (null entries)
-    t
-    (let* ((e (car entries))
-           (st (nth 1 e))
-           (en (nth 2 e))
-           (pro (nth 3 e))
-           (ops (nth 4 e))
-           (nm (str (nth 0 e))))
-      (cond
-        ((not (and (numberp st) (numberp en) (fx>= st prev-end) (fx< st en) (fx<= en text-sz)))
-         (error (cat "xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: " nm)))
-        ((not (and (numberp pro) (fx>= pro 0) (fx<= pro 255) (fx<= pro (fx- en st)) (xa-obj-coff-uop-offs-ok-p ops pro)))
-         (error (cat "xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: " nm)))
-        ((fx> (xa-list-len (xa-obj-coff-encode-uops-loop (reverse ops) t nil)) 255)
-         (error (cat "xa-obj-coff-emit: Win64 unwind code count exceeds 255: " nm)))
-        (t (xa-obj-coff-check-unwind (cdr entries) en text-sz))))))
-
-;; Build .xdata bytes, .pdata bytes, and .pdata relocations from Win64 unwind entries.
+;; Validate Win64 unwind entries and build flat `.xdata` string, `.pdata` string, and `.pdata` relocations in ONE pass.
 ;; Section symbol indices: .text = 0, .xdata = 8.
-(def- xa-obj-coff-build-unwind-loop (entries xrev xoff prev poff prel-rev)
+(def- xa-obj-coff-build-unwind-loop (entries prev-end text-sz xchs xoff pchs poff prel-rev)
   (if (null entries)
-    (list (reverse xrev) xoff (reverse prev) poff (reverse prel-rev))
+    (list (bytes-concat (reverse xchs)) xoff (bytes-concat (reverse pchs)) poff (reverse prel-rev))
     (let* ((ent (car entries))
+           (nm (str (nth 0 ent)))
            (fn-start (nth 1 ent))
            (fn-end (nth 2 ent))
            (pro-sz (nth 3 ent))
            (ops-asc (nth 4 ent))
+           (_rchk (cond
+                    ((not (and (numberp fn-start) (numberp fn-end) (fx>= fn-start prev-end) (fx< fn-start fn-end) (fx<= fn-end text-sz)))
+                     (error (cat "xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: " nm)))
+                    ((not (and (numberp pro-sz) (fx>= pro-sz 0) (fx<= pro-sz 255) (fx<= pro-sz (fx- fn-end fn-start))
+                               (xa-obj-coff-uop-offs-ok-p ops-asc pro-sz)))
+                     (error (cat "xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: " nm)))
+                    (t t)))
            (fp-pr (xa-obj-coff-pick-fpreg ops-asc))
            (freg (car fp-pr))
            (foff (cdr fp-pr))
            (use-fp-p (not (fx= freg 0)))
            (slots (xa-obj-coff-encode-uops-loop (reverse ops-asc) use-fp-p nil))
            (ncodes (xa-list-len slots))
+           (_cchk (if (fx> ncodes 255)
+                    (error (cat "xa-obj-coff-emit: Win64 unwind code count exceeds 255: " nm))
+                    t))
            (odd-p (fx= (fxand ncodes 1) 1))
            (uinfo-sz (fx+ 4 (fx* (if odd-p (fx+ ncodes 1) ncodes) 2)))
-           (x1 (->> xrev
-                 (cons 1) (cons (fxand pro-sz 255)) (cons (fxand ncodes 255))
-                 (cons (fxor (fxand freg 15) (fxshl (fxand foff 15) 4)))
-                 (xa-obj-coff-push-u16-list slots)))
-           (x2 (if odd-p (xa-obj-elf-push-u16 0 x1) x1))
-           (p1 (->> prev
-                 (xa-obj-elf-push-u32 fn-start)
-                 (xa-obj-elf-push-u32 fn-end)
-                 (xa-obj-elf-push-u32 xoff))))
+           (xhdr (bytes-u32 (fxor 1 (fxor (fxshl (fxand pro-sz 255) 8)
+                              (fxor (fxshl (fxand ncodes 255) 16)
+                                (fxshl (fxor (fxand freg 15) (fxshl (fxand foff 15) 4)) 24))))))
+           (x1 (xa-obj-coff-u16-list-chs slots (cons xhdr xchs)))
+           (x2 (if odd-p (cons (xa-obj-coff-u16-str 0) x1) x1))
+           (p1 (cons (bytes-u32 (fxand xoff 4294967295))
+                 (cons (bytes-u32 (fxand fn-end 4294967295))
+                   (cons (bytes-u32 (fxand fn-start 4294967295)) pchs)))))
       (->> prel-rev
         (xa-cl3 poff 0 3) (xa-cl3 (fx+ poff 4) 0 3) (xa-cl3 (fx+ poff 8) 8 3)
-        (xa-obj-coff-build-unwind-loop (cdr entries) x2 (fx+ xoff uinfo-sz) p1 (fx+ poff 12))))))
+        (xa-obj-coff-build-unwind-loop (cdr entries) fn-end text-sz x2 (fx+ xoff uinfo-sz) p1 (fx+ poff 12))))))
 
 ;; Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
 (def- xa-obj-coff-sec-num (sec)
@@ -270,7 +303,7 @@
     (t (error (cat "xa-obj-coff-emit: unknown section kind: " (str sec))))))
 
 ;; Validate defined symbol names, section kinds, offset/size bounds, and (when `dup-p`) duplicate global names.
-(def- xa-obj-coff-check-syms (syms text-sz ro-sz data-sz bss-sz dup-p seen)
+(def- xa-obj-coff-check-syms (syms text-sz ro-sz data-sz bss-sz dup-p (seen !map)) -> !map
   (if (null syms)
     seen
     (let* ((s (car syms))
@@ -290,7 +323,7 @@
         (t (xa-obj-coff-check-syms (cdr syms) text-sz ro-sz data-sz bss-sz dup-p (if dup-p (put seen nm t) seen)))))))
 
 ;; Index local symbol definitions (name -> (sec-sym-idx . offset)) for resolving internal relocations.
-(def- xa-obj-coff-index-locals (locals m)
+(def- xa-obj-coff-index-locals (locals (m !map)) -> !map
   (if (null locals)
     m
     (let* ((s (car locals))
@@ -308,28 +341,33 @@
         (xa-obj-coff-filter-locals (cdr locals) gset acc)
         (xa-obj-coff-filter-locals (cdr locals) gset (cons s acc))))))
 
-;; Emit symbol table entries for a list of defined symbols (locals or globals).
-(def- xa-obj-coff-emit-def-syms (syms sclass idx str-rev str-off acc)
-  (if (null syms)
-    (list idx str-rev str-off acc)
-    (let* ((s (car syms))
-           (nm (xa-obj-sym-name s))
-           (secn (xa-obj-coff-sec-num (xa-obj-sym-sec s)))
-           (off (xa-obj-sym-off s))
-           (kind (xa-obj-sym-kind s))
-           (sty (if (or (eq kind 'func) (equal kind "func")) 32 0))
-           (r (xa-obj-coff-push-sym nm off secn sty sclass 0 str-rev str-off acc)))
-      (xa-obj-coff-emit-def-syms (cdr syms) sclass (fx+ idx 1) (nth 1 r) (nth 2 r) (nth 0 r)))))
+;; Emit symbol table entries for a list of defined symbols (locals or globals) into bounded string blocks.
+(def- xa-obj-coff-emit-def-syms (syms sclass idx str-chs str-off blk (nblk i64) done)
+  (cond
+    ((null syms) (list idx str-chs str-off blk nblk done))
+    ((fx>= nblk 512) (xa-obj-coff-emit-def-syms syms sclass idx str-chs str-off nil 0 (xa-obj-elf-close-blk blk done)))
+    (t
+     (let* ((s (car syms))
+            (nm (xa-obj-sym-name s))
+            (secn (xa-obj-coff-sec-num (xa-obj-sym-sec s)))
+            (off (xa-obj-sym-off s))
+            (kind (xa-obj-sym-kind s))
+            (sty (if (or (eq kind 'func) (equal kind "func")) 32 0))
+            (r (xa-obj-coff-sym-str nm off secn sty sclass 0 str-chs str-off)))
+       (xa-obj-coff-emit-def-syms (cdr syms) sclass (fx+ idx 1) (nth 1 r) (nth 2 r) (cons (nth 0 r) blk) (fx+ nblk 1) done)))))
 
 ;; Emit symbol table entries for external undefined symbols and populate ext-idx-m (name -> sym-idx).
-(def- xa-obj-coff-emit-ext-syms (exts idx ext-m str-rev str-off acc)
-  (if (null exts)
-    (list idx ext-m str-rev str-off acc)
-    (let* ((nm (car exts)))
-      (if (has ext-m nm)
-        (xa-obj-coff-emit-ext-syms (cdr exts) idx ext-m str-rev str-off acc)
-        (let ((r (xa-obj-coff-push-sym nm 0 0 0 2 0 str-rev str-off acc)))
-          (xa-obj-coff-emit-ext-syms (cdr exts) (fx+ idx 1) (put ext-m nm idx) (nth 1 r) (nth 2 r) (nth 0 r)))))))
+(def- xa-obj-coff-emit-ext-syms (exts idx (ext-m !map) str-chs str-off blk (nblk i64) done)
+  (cond
+    ((null exts) (list idx ext-m str-chs str-off (xa-obj-elf-join-done (xa-obj-elf-close-blk blk done))))
+    ((fx>= nblk 512) (xa-obj-coff-emit-ext-syms exts idx ext-m str-chs str-off nil 0 (xa-obj-elf-close-blk blk done)))
+    (t
+     (let ((nm (car exts)))
+       (if (has ext-m nm)
+         (xa-obj-coff-emit-ext-syms (cdr exts) idx ext-m str-chs str-off blk nblk done)
+         (let ((r (xa-obj-coff-sym-str nm 0 0 0 2 0 str-chs str-off)))
+           (xa-obj-coff-emit-ext-syms (cdr exts) (fx+ idx 1) (put ext-m nm idx)
+             (nth 1 r) (nth 2 r) (cons (nth 0 r) blk) (fx+ nblk 1) done)))))))
 
 ;; Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow.
 (def- xa-obj-coff-chk-rel32 (val sname)
@@ -337,10 +375,10 @@
     val
     (error (cat "xa-obj-coff-emit: 32-bit relocation addend out of range for " (cat (str sname) (cat ": " (str val)))))))
 
-;; Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching.
-(def- xa-obj-coff-proc-trelocs (trelocs text-sz local-m ext-m patch-m acc)
+;; Resolve .text relocations into `(relocs . patches)` for O(#relocs) inline COFF REL32* flat patching.
+(def- xa-obj-coff-proc-trelocs (trelocs text-sz local-m ext-m pats acc)
   (if (null trelocs)
-    (cons (reverse acc) patch-m)
+    (cons (reverse acc) (reverse pats))
     (let* ((r (car trelocs))
            (off (xa-obj-tr-off r))
            (skind (xa-obj-tr-skind r))
@@ -361,8 +399,8 @@
                (if (null sidx)
                  (error (cat "xa-obj-coff-emit: undefined external symbol: " sname))
                  (let* ((a32 (xa-obj-coff-chk-rel32 addend sname))
-                        (pm1 (if (not (fx= a32 0)) (xa-obj-coff-patch-u32 patch-m off a32) patch-m)))
-                   (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
+                        (pats1 (if (not (fx= a32 0)) (cons (cons off (xa-obj-coff-u32-str a32)) pats) pats)))
+                   (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pats1
                      (xa-cl3 off sidx rtype acc)))))
              (let ((hit (get local-m sname)))
                (if (null hit)
@@ -371,14 +409,14 @@
                    (if (not (fx= sidx want))
                      (error (cat "xa-obj-coff-emit: section mismatch for local symbol: " sname))
                      (let* ((inl (xa-obj-coff-chk-rel32 (+ (cdr hit) addend) sname))
-                            (pm1 (xa-obj-coff-patch-u32 patch-m off inl)))
-                       (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
+                            (pats1 (cons (cons off (xa-obj-coff-u32-str inl)) pats)))
+                       (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pats1
                          (xa-cl3 off sidx rtype acc))))))))))))))
 
-;; Resolve .data 64-bit relocations into (relocs . patch-map) for inline COFF ADDR64 patching.
-(def- xa-obj-coff-proc-drelocs (drelocs data-sz local-m ext-m patch-m acc)
+;; Resolve .data 64-bit relocations into `(relocs . patches)` for O(#relocs) inline COFF ADDR64 flat patching.
+(def- xa-obj-coff-proc-drelocs (drelocs data-sz local-m ext-m pats acc)
   (if (null drelocs)
-    (cons (reverse acc) patch-m)
+    (cons (reverse acc) (reverse pats))
     (let* ((r (car drelocs))
            (off (xa-obj-dr-off r))
            (skind (xa-obj-dr-skind r))
@@ -391,9 +429,9 @@
          (let ((sidx (get ext-m sname)))
            (if (null sidx)
              (error (cat "xa-obj-coff-emit: undefined external .data symbol: " sname))
-             (let ((pm1 (xa-obj-coff-patch-u64 patch-m off addend)))
-               (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
-                 (xa-cl3 off sidx 1 acc))))))
+             (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m
+               (cons (cons off (xa-obj-elf-u64-str addend)) pats)
+               (xa-cl3 off sidx 1 acc)))))
         (t
          (let ((hit (get local-m sname)))
            (if (null hit)
@@ -401,36 +439,44 @@
              (let ((sidx (car hit)) (want (xa-obj-coff-sec-sym-idx skind)))
                (if (not (fx= sidx want))
                  (error (cat "xa-obj-coff-emit: section mismatch for local .data symbol: " sname))
-                 (let* ((inl (+ (cdr hit) addend)) (pm1 (xa-obj-coff-patch-u64 patch-m off inl)))
-                   (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
-                     (xa-cl3 off sidx 1 acc))))))))))))
+                 (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m
+                   (cons (cons off (xa-obj-elf-u64-str (+ (cdr hit) addend))) pats)
+                   (xa-cl3 off sidx 1 acc)))))))))))
 
-;; Emit a COFF relocation table (prepending NRELOC_OVFL sentinel when count >= 65535).
-(def- xa-obj-coff-push-relocs-loop (rels acc)
-  (if (null rels)
-    acc
-    (let ((r (car rels)))
-      (xa-obj-coff-push-relocs-loop (cdr rels)
-        (xa-obj-coff-push-reloc (nth 0 r) (nth 1 r) (nth 2 r) acc)))))
+;; Encode a COFF relocation list as a flat binary string in bounded 512-entry blocks.
+(def- xa-obj-coff-relocs-str-loop (rels blk (nblk i64) done)
+  (cond
+    ((null rels) (xa-obj-elf-join-done (xa-obj-elf-close-blk blk done)))
+    ((fx>= nblk 512) (xa-obj-coff-relocs-str-loop rels nil 0 (xa-obj-elf-close-blk blk done)))
+    (t
+     (let ((r (car rels)))
+       (xa-obj-coff-relocs-str-loop (cdr rels)
+         (cons (xa-obj-coff-u16-str (nth 2 r))
+           (cons (bytes-u32 (fxand (nth 1 r) 4294967295))
+             (cons (bytes-u32 (fxand (nth 0 r) 4294967295)) blk)))
+         (fx+ nblk 1) done)))))
 
-;; Emit a full COFF section relocation table with NRELOC_OVFL support.
-(def- xa-obj-coff-push-reloc-tbl (rels nrels acc)
-  (let ((a1 (if (fx>= nrels 65535) (xa-obj-coff-push-reloc (fx+ nrels 1) 0 0 acc) acc)))
-    (xa-obj-coff-push-relocs-loop rels a1)))
+;; Encode a full COFF section relocation table (with optional NRELOC_OVFL sentinel) as a flat binary string.
+(def- xa-obj-coff-reloc-tbl-str (rels nrels)
+  (if (fx= nrels 0)
+    ""
+    (let ((init (if (fx>= nrels 65535)
+                  (list (xa-obj-coff-u16-str 0) (bytes-u32 0) (bytes-u32 (fxand (fx+ nrels 1) 4294967295)))
+                  nil)))
+      (xa-obj-coff-relocs-str-loop rels init (if (fx>= nrels 65535) 1 0) nil))))
 
 ;; Return total byte size of a COFF relocation table (including optional NRELOC_OVFL sentinel).
 (def- xa-obj-coff-reloc-tbl-sz (nrels)
   (if (fx= nrels 0) 0 (fx* (if (fx>= nrels 65535) (fx+ nrels 1) nrels) 10)))
 
-;; Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
-;; payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
-;; and `.pdata` section bytes identical whether `dsecs` is nil or not.
+;; Emit a complete PE/COFF AMD64 .obj flat binary string from an already-pruned/split x86-64 ObjBundle, read-only
+;; `.rdata` payload `ro-str`, and optional DWARF 4 section list `dsecs`.
 (def- xa-obj-coff-emit-with-dsecs (bundle ro-str dsecs)
-  (let* ((text-payload (xa-obj-b-text bundle))
-         (text-sz (xa-obj-coff-payload-len text-payload))
+  (let* ((text-str (xa-obj-elf-payload-str (xa-obj-b-text bundle)))
+         (text-sz (len text-str))
          (ro-sz (len ro-str))
-         (data-payload (xa-obj-b-data bundle))
-         (data-sz (xa-obj-coff-payload-len data-payload))
+         (data-str (xa-obj-elf-payload-str (xa-obj-b-data bundle)))
+         (data-sz (len data-str))
          (bss-sz (xa-obj-b-bss bundle))
          (_schk (if (or (not (numberp bss-sz)) (< bss-sz 0)
                         (> text-sz 2147483647) (> ro-sz 2147483647) (> data-sz 2147483647) (> bss-sz 2147483647))
@@ -442,11 +488,10 @@
          (globals-in (xa-obj-b-globals bundle))
          (exts-in (xa-obj-b-exts bundle))
          (unw-in (if (fx> (xa-list-len bundle) 15) (nth 15 bundle) nil))
-         (_ (xa-obj-coff-check-unwind unw-in 0 text-sz))
-         (unw-res (xa-obj-coff-build-unwind-loop unw-in nil 0 nil 0 nil))
-         (xdata-bytes (nth 0 unw-res))
+         (unw-res (xa-obj-coff-build-unwind-loop unw-in 0 text-sz nil 0 nil 0 nil))
+         (xdata-str (nth 0 unw-res))
          (xdata-sz (nth 1 unw-res))
-         (pdata-bytes (nth 2 unw-res))
+         (pdata-str (nth 2 unw-res))
          (pdata-sz (nth 3 unw-res))
          (prelocs (nth 4 unw-res))
          (np-rels (xa-list-len prelocs))
@@ -459,34 +504,37 @@
          (nt-rels (xa-list-len trelocs-in))
          (nd-rels (xa-list-len drelocs-in))
          ;; Section symbols: 0..11 = 6 base secs + aux, 12..(12+2*ndw-1) = DWARF secs + aux, then @feat.00, then defs/exts
-         (sr0 (xa-obj-coff-push-sym ".text" 0 1 0 3 1 nil 4 nil))
-         (sa0 (xa-obj-coff-push-aux-sec text-sz nt-rels 1 (nth 0 sr0)))
-         (sr1 (xa-obj-coff-push-sym ".rdata" 0 2 0 3 1 (nth 1 sr0) (nth 2 sr0) sa0))
-         (sa1 (xa-obj-coff-push-aux-sec ro-sz 0 2 (nth 0 sr1)))
-         (sr2 (xa-obj-coff-push-sym ".data" 0 3 0 3 1 (nth 1 sr1) (nth 2 sr1) sa1))
-         (sa2 (xa-obj-coff-push-aux-sec data-sz nd-rels 3 (nth 0 sr2)))
-         (sr3 (xa-obj-coff-push-sym ".bss" 0 4 0 3 1 (nth 1 sr2) (nth 2 sr2) sa2))
-         (sa3 (xa-obj-coff-push-aux-sec bss-sz 0 4 (nth 0 sr3)))
-         (sr4 (xa-obj-coff-push-sym ".xdata" 0 5 0 3 1 (nth 1 sr3) (nth 2 sr3) sa3))
-         (sa4 (xa-obj-coff-push-aux-sec xdata-sz 0 5 (nth 0 sr4)))
-         (sr5 (xa-obj-coff-push-sym ".pdata" 0 6 0 3 1 (nth 1 sr4) (nth 2 sr4) sa4))
-         (sa5 (xa-obj-coff-push-aux-sec pdata-sz np-rels 6 (nth 0 sr5)))
-         (sdw (xa-obj-coff-push-dw-syms dsecs 7 (nth 1 sr5) (nth 2 sr5) sa5 nil))
+         (sr0 (xa-obj-coff-sym-str ".text" 0 1 0 3 1 nil 4))
+         (sr1 (xa-obj-coff-sym-str ".rdata" 0 2 0 3 1 (nth 1 sr0) (nth 2 sr0)))
+         (sr2 (xa-obj-coff-sym-str ".data" 0 3 0 3 1 (nth 1 sr1) (nth 2 sr1)))
+         (sr3 (xa-obj-coff-sym-str ".bss" 0 4 0 3 1 (nth 1 sr2) (nth 2 sr2)))
+         (sr4 (xa-obj-coff-sym-str ".xdata" 0 5 0 3 1 (nth 1 sr3) (nth 2 sr3)))
+         (sr5 (xa-obj-coff-sym-str ".pdata" 0 6 0 3 1 (nth 1 sr4) (nth 2 sr4)))
+         (base-syms (list (xa-obj-coff-aux-sec-str pdata-sz np-rels 6) (nth 0 sr5)
+                          (xa-obj-coff-aux-sec-str xdata-sz 0 5) (nth 0 sr4)
+                          (xa-obj-coff-aux-sec-str bss-sz 0 4) (nth 0 sr3)
+                          (xa-obj-coff-aux-sec-str data-sz nd-rels 3) (nth 0 sr2)
+                          (xa-obj-coff-aux-sec-str ro-sz 0 2) (nth 0 sr1)
+                          (xa-obj-coff-aux-sec-str text-sz nt-rels 1) (nth 0 sr0)))
+         (sdw (xa-obj-coff-push-dw-syms dsecs 7 (nth 1 sr5) (nth 2 sr5) base-syms nil))
          (dw-shnames (nth 3 sdw))
-         (srf (xa-obj-coff-push-sym "@feat.00" 0 -1 0 3 0 (nth 0 sdw) (nth 1 sdw) (nth 2 sdw)))
-         (sl (xa-obj-coff-emit-def-syms flocals 3 (fx+ 13 (fx* 2 ndw)) (nth 1 srf) (nth 2 srf) (nth 0 srf)))
-         (sg (xa-obj-coff-emit-def-syms globals-in 2 (nth 0 sl) (nth 1 sl) (nth 2 sl) (nth 3 sl)))
-         (se (xa-obj-coff-emit-ext-syms exts-in (nth 0 sg) (map) (nth 1 sg) (nth 2 sg) (nth 3 sg)))
+         (srf (xa-obj-coff-sym-str "@feat.00" 0 -1 0 3 0 (nth 0 sdw) (nth 1 sdw)))
+         (sl (xa-obj-coff-emit-def-syms flocals 3 (fx+ 13 (fx* 2 ndw)) (nth 1 srf) (nth 2 srf)
+               (cons (nth 0 srf) (nth 2 sdw)) (fx+ 13 (fx* 2 ndw)) nil))
+         (sg (xa-obj-coff-emit-def-syms globals-in 2 (nth 0 sl) (nth 1 sl) (nth 2 sl)
+               (nth 3 sl) (nth 4 sl) (nth 5 sl)))
+         (se (xa-obj-coff-emit-ext-syms exts-in (nth 0 sg) (map) (nth 1 sg) (nth 2 sg)
+               (nth 3 sg) (nth 4 sg) (nth 5 sg)))
          (nsyms (nth 0 se))
          (ext-m (nth 1 se))
-         (str-rev (nth 2 se)) (str-sz (nth 3 se))
-         (sym-bytes (reverse (nth 4 se)))
-         (tr-pair (xa-obj-coff-proc-trelocs trelocs-in text-sz local-m ext-m (map) nil))
+         (str-chs (nth 2 se)) (str-sz (nth 3 se))
+         (sym-str (nth 4 se))
+         (tr-pair (xa-obj-coff-proc-trelocs trelocs-in text-sz local-m ext-m nil nil))
          (trelocs (car tr-pair))
-         (tpatch-m (cdr tr-pair))
-         (dr-pair (xa-obj-coff-proc-drelocs drelocs-in data-sz local-m ext-m (map) nil))
+         (tpatched (xa-obj-coff-patch-flat text-str (cdr tr-pair)))
+         (dr-pair (xa-obj-coff-proc-drelocs drelocs-in data-sz local-m ext-m nil nil))
          (drelocs (car dr-pair))
-         (dpatch-m (cdr dr-pair))
+         (dpatched (xa-obj-coff-patch-flat data-str (cdr dr-pair)))
          ;; Compute exact file offsets: 20 (COFF header) + nsec * 40 (section headers)
          (hdr-end (fx+ 20 (fx* nsec 40)))
          (text-ptr (if (fx> text-sz 0) hdr-end 0))
@@ -519,40 +567,36 @@
                   (error "xa-obj-coff-emit: COFF symbol/string table offset exceeds 32-bit limit")
                   t))
          (dw-lays (cdr dw-lay-res))
-         (out-rev (->> nil
-                    (xa-obj-coff-push-fhdr nsec sym-ptr nsyms)
-                    ;; [1] .text: CNT_CODE|ALIGN_64BYTES|MEM_EXECUTE|MEM_READ = 0x60700020 (1617952800)
-                    (xa-obj-coff-push-shdr ".text" text-sz text-ptr trel-ptr nt-rels 1617952800)
-                    ;; [2] .rdata: CNT_INITIALIZED_DATA|ALIGN_16BYTES|MEM_READ = 0x40500040 (1078984768), 0 relocs
-                    (xa-obj-coff-push-shdr ".rdata" ro-sz rdata-ptr 0 0 1078984768)
-                    ;; [3] .data: CNT_INITIALIZED_DATA|ALIGN_16BYTES|MEM_READ|MEM_WRITE = 0xC0500040 (3226468416), like ELF
-                    (xa-obj-coff-push-shdr ".data" data-sz data-ptr drel-ptr nd-rels 3226468416)
-                    ;; [4] .bss: CNT_UNINITIALIZED_DATA|ALIGN_64BYTES|MEM_READ|MEM_WRITE = 0xC0700080 (3228565632), like ELF
-                    (xa-obj-coff-push-shdr ".bss" bss-sz 0 0 0 3228565632)
-                    ;; [5] .xdata: CNT_INITIALIZED_DATA|ALIGN_4BYTES|MEM_READ = 0x40300040 (1076887616)
-                    (xa-obj-coff-push-shdr ".xdata" xdata-sz xdata-ptr 0 0 1076887616)
-                    ;; [6] .pdata: CNT_INITIALIZED_DATA|ALIGN_4BYTES|MEM_READ = 0x40300040 (1076887616)
-                    (xa-obj-coff-push-shdr ".pdata" pdata-sz pdata-ptr prel-ptr np-rels 1076887616)
-                    (xa-obj-coff-push-dw-shdrs dw-shnames dw-lays)
-                    (xa-obj-coff-push-payload-patched text-payload tpatch-m)
-                    (xa-obj-coff-push-reloc-tbl trelocs nt-rels)
-                    (xa-gcd-zeros pad-rdata)
-                    (xa-obj-coff-push-payload-patched ro-str (map))
-                    (xa-gcd-zeros pad-data)
-                    (xa-obj-coff-push-payload-patched data-payload dpatch-m)
-                    (xa-obj-coff-push-reloc-tbl drelocs nd-rels)
-                    (xa-gcd-zeros pad-xdata)
-                    (xa-obj-elf-push-bytes-list xdata-bytes)
-                    (xa-gcd-zeros pad-pdata)
-                    (xa-obj-elf-push-bytes-list pdata-bytes)
-                    (xa-obj-coff-push-reloc-tbl prelocs np-rels)
-                    (xa-obj-coff-push-dw-bodies dsecs dw-lays)
-                    (xa-obj-elf-push-bytes-list sym-bytes)
-                    (xa-obj-elf-push-u32 str-sz)
-                    (xa-obj-elf-push-bytes-list (reverse str-rev)))))
-    (reverse out-rev)))
+         (dw-shdrs (xa-obj-coff-push-dw-shdrs dw-shnames dw-lays nil))
+         (dw-bodies (xa-obj-coff-push-dw-bodies dsecs dw-lays nil))
+         (strtab (bytes-concat (cons (bytes-u32 (fxand str-sz 4294967295)) (reverse str-chs)))))
+    (bytes-concat
+      (list
+        (xa-obj-coff-fhdr-str nsec sym-ptr nsyms)
+        (xa-obj-coff-shdr-str ".text" text-sz text-ptr trel-ptr nt-rels 1617952800)
+        (xa-obj-coff-shdr-str ".rdata" ro-sz rdata-ptr 0 0 1078984768)
+        (xa-obj-coff-shdr-str ".data" data-sz data-ptr drel-ptr nd-rels 3226468416)
+        (xa-obj-coff-shdr-str ".bss" bss-sz 0 0 0 3228565632)
+        (xa-obj-coff-shdr-str ".xdata" xdata-sz xdata-ptr 0 0 1076887616)
+        (xa-obj-coff-shdr-str ".pdata" pdata-sz pdata-ptr prel-ptr np-rels 1076887616)
+        dw-shdrs
+        tpatched
+        (xa-obj-coff-reloc-tbl-str trelocs nt-rels)
+        (xa-obj-elf-zeros-str pad-rdata)
+        ro-str
+        (xa-obj-elf-zeros-str pad-data)
+        dpatched
+        (xa-obj-coff-reloc-tbl-str drelocs nd-rels)
+        (xa-obj-elf-zeros-str pad-xdata)
+        xdata-str
+        (xa-obj-elf-zeros-str pad-pdata)
+        pdata-str
+        (xa-obj-coff-reloc-tbl-str prelocs np-rels)
+        dw-bodies
+        sym-str
+        strtab))))
 
-;; Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
+;; Emit a complete PE/COFF AMD64 .obj flat binary string from an x86-64 ObjBundle (with optional 16th unwind field).
 (def xa-obj-coff-emit (bundle0)
   (let ((rsp (xa-obj-split-rodata-bundle (xa-obj-prune-bss-bundle bundle0))))
     (xa-obj-coff-emit-with-dsecs (cdr rsp) (car rsp) (xa-obj-leaf-coff-dsecs (cdr rsp) nil))))
@@ -697,10 +741,10 @@
           (list ".debug_str" str-s (map) nil c1))))
 
 ;; Emit COFF section + aux symbol entries for DWARF sections `dsecs` from section number `secn`, returning
-;; `(str-rev str-off acc shdr-names)` with inline names for <= 8 bytes or `"/<str-table-offset>"` for > 8 bytes.
-(def- xa-obj-coff-push-dw-syms (dsecs secn str-rev str-off acc names-rev)
+;; `(str-chs str-off sym-chs shdr-names)` with inline names for <= 8 bytes or `"/<str-table-offset>"` for > 8 bytes.
+(def- xa-obj-coff-push-dw-syms (dsecs secn str-chs str-off sym-chs names-rev)
   (if (null dsecs)
-    (list str-rev str-off acc (reverse names-rev))
+    (list str-chs str-off sym-chs (reverse names-rev))
     (let* ((ds (car dsecs))
            (nm (nth 0 ds))
            (sz (string-length (nth 1 ds)))
@@ -709,9 +753,10 @@
            (_nchk (if (fx<= (len shname) 8)
                     t
                     (error (cat "xa-obj-coff-emit-dbg: COFF /offset section name exceeds 8 bytes: " shname))))
-           (sr (xa-obj-coff-push-sym nm 0 secn 0 3 1 str-rev str-off acc))
-           (sa (xa-obj-coff-push-aux-sec sz nr secn (nth 0 sr))))
-      (xa-obj-coff-push-dw-syms (cdr dsecs) (fx+ secn 1) (nth 1 sr) (nth 2 sr) sa (cons shname names-rev)))))
+           (sr (xa-obj-coff-sym-str nm 0 secn 0 3 1 str-chs str-off))
+           (sa (xa-obj-coff-aux-sec-str sz nr secn)))
+      (xa-obj-coff-push-dw-syms (cdr dsecs) (fx+ secn 1) (nth 1 sr) (nth 2 sr)
+        (cons sa (cons (nth 0 sr) sym-chs)) (cons shname names-rev)))))
 
 ;; Compute `(file-off raw-ptr rel-ptr nrels pad)` layout tuples for DWARF sections `dsecs` starting at `pos`.
 (def- xa-obj-coff-layout-dw (dsecs pos acc)
@@ -730,26 +775,25 @@
       (xa-obj-coff-layout-dw (cdr dsecs) (fx+ after-d rel-sz)
         (cons (list sz rptr rel-ptr nr pad (nth 4 ds)) acc)))))
 
-;; Push 40-byte COFF section headers for DWARF sections using their `/offset` string-table names.
+;; Encode 40-byte COFF section headers for DWARF sections as a flat binary string.
 (def- xa-obj-coff-push-dw-shdrs (names lays acc)
   (if (null names)
-    acc
+    (bytes-concat (reverse acc))
     (let ((l (car lays)))
       (xa-obj-coff-push-dw-shdrs (cdr names) (cdr lays)
-        (xa-obj-coff-push-shdr (car names) (nth 0 l) (nth 1 l) (nth 2 l) (nth 3 l) (nth 5 l) acc)))))
+        (cons (xa-obj-coff-shdr-str (car names) (nth 0 l) (nth 1 l) (nth 2 l) (nth 3 l) (nth 5 l)) acc)))))
 
-;; Push raw payloads (with inline reloc patches) and relocation tables for DWARF sections `dsecs`.
+;; Encode raw payloads (with inline reloc patches) and relocation tables for DWARF sections `dsecs` as a flat string.
 (def- xa-obj-coff-push-dw-bodies (dsecs lays acc)
   (if (null dsecs)
-    acc
+    (bytes-concat (reverse acc))
     (let* ((ds (car dsecs)) (l (car lays)))
-      (->> acc
-        (xa-gcd-zeros (nth 4 l))
-        (xa-obj-coff-push-payload-patched (nth 1 ds) (nth 2 ds))
-        (xa-obj-coff-push-reloc-tbl (nth 3 ds) (nth 3 l))
-        (xa-obj-coff-push-dw-bodies (cdr dsecs) (cdr lays))))))
+      (xa-obj-coff-push-dw-bodies (cdr dsecs) (cdr lays)
+        (cons (xa-obj-coff-reloc-tbl-str (nth 3 ds) (nth 3 l))
+          (cons (xa-obj-coff-patch-map-str (nth 1 ds) (nth 2 ds))
+            (cons (xa-obj-elf-zeros-str (nth 4 l)) acc)))))))
 
-;; Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
+;; Emit a PE/COFF AMD64 .obj flat binary string with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
 ;; `.text`/`.rdata`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 (def xa-obj-coff-emit-dbg (bundle0 dbg extra) (!fs-ro !try)
   (let* ((rsp (xa-obj-split-rodata-bundle (xa-obj-prune-bss-bundle bundle0)))

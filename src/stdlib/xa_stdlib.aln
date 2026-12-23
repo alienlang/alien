@@ -305,26 +305,28 @@
       (xa-std-format-prog-loop forms nil lp rp))))
 
 ;; Recognizes ASCII whitespace bytes (space, LF, tab, CR) for the Lisp tokenizer.
-(def xa-std-is-ws (cc)
-  (or (fx= cc 32) (fx= cc 10) (fx= cc 9) (fx= cc 13)))
+(def xa-std-is-ws ((cc i64)) -> bool
+  (and (fx<= cc 32) (or (fx= cc 32) (fx= cc 10) (fx= cc 9) (fx= cc 13))))
 
 ;; Advances past contiguous ASCII whitespace in a tight 3-argument loop (Stage-0 compliant).
 (def xa-std-skip-ws ((s str) (idx i64) (n i64)) -> i64
   (if (fx>= idx n)
     idx
     (let ((cc (char-code-at s idx)))
-      (if (or (fx= cc 32) (fx= cc 10) (fx= cc 9) (fx= cc 13))
-        (xa-std-skip-ws s (fx+ idx 1) n)
-        idx))))
+      (cond
+        ((fx> cc 32) idx)
+        ((or (fx= cc 32) (fx= cc 10) (fx= cc 9) (fx= cc 13))
+         (xa-std-skip-ws s (fx+ idx 1) n))
+        (t idx)))))
 
 ;; Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
 ;; 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
-(def xa-std-is-delim (cc)
+(def xa-std-is-delim ((cc i64)) -> bool
   (or (and (fx< cc 60) (not (fx= (fxand (fxshr 576482214255011328 cc) 1) 0)))
     (fx= cc 96)))
 
 ;; Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
-(def xa-std-skip-comment (s idx n)
+(def xa-std-skip-comment ((s str) (idx i64) (n i64)) -> i64
   (let ((end (string-find s "\n" idx))) (if (fx< end 0) n end)))
 
 ;; Scans from after a bare atom's first byte to its delimiter or EOF, with inlined delimiter test.
@@ -351,7 +353,7 @@
     (t ch)))
 
 ;; Scans a string or |symbol| body up to its closing delimiter or backslash without allocating slices.
-(def xa-std-scan-run (s idx n term)
+(def xa-std-scan-run ((s str) (idx i64) (n i64) (term i64)) -> i64
   (if (fx>= idx n)
     idx
     (let ((cc (char-code-at s idx)))
@@ -436,27 +438,29 @@
 ;; the fraction / the exponent present and nothing left over (1.5  -0.5  1e5  1.0e+22  2E-3).  "1." ".5" "1e" "e5"
 ;; "1.2.3" "0x1f" "a.b" "1/2" stay symbols; inf / nan have no literal.  Value: xa-std-f64-parse (correctly rounded).
 ;; Validates an optional [eE][+-]?DIGITS exponent suffix, returning -1 if malformed or i unchanged if absent.
-(def xa-std-fl-exp-end (s i n)
-  (if (and (< i n) (or (equal (char-code-at s i) 101) (equal (char-code-at s i) 69)))
-    (let* ((j (if (and (< (+ i 1) n) (or (equal (char-code-at s (+ i 1)) 45) (equal (char-code-at s (+ i 1)) 43))) (+ i 2) (+ i 1)))
+(def xa-std-fl-exp-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((c (char-code-at s i))) (or (fx= c 101) (fx= c 69))))
+    (let* ((j (if (and (fx< (fx+ i 1) n)
+                       (let ((c1 (char-code-at s (fx+ i 1)))) (or (fx= c1 45) (fx= c1 43))))
+                (fx+ i 2) (fx+ i 1)))
            (k (xa-std-f64-scan-digits s j n)))
-      (if (equal k j) -1 k))
+      (if (fx= k j) -1 k))
     i))
 
 ;; Tests whether an atom matches the exact f64 literal grammar (digits with fraction and/or exponent).
-(def xa-std-fl-lit-p (s)
+(def xa-std-fl-lit-p ((s str)) -> bool
   (let* ((n (len s))
-         (c0 (if (> n 0) (char-code-at s 0) 0))
-         (i1 (if (or (equal c0 45) (equal c0 43)) 1 0))
+         (c0 (if (fx> n 0) (char-code-at s 0) 0))
+         (i1 (if (or (fx= c0 45) (fx= c0 43)) 1 0))
          (e1 (xa-std-f64-scan-digits s i1 n)))
-    (if (equal e1 i1)
+    (if (fx= e1 i1)
       nil
-      (let* ((dot (and (< e1 n) (equal (char-code-at s e1) 46)))
-             (e2 (if dot (xa-std-f64-scan-digits s (+ e1 1) n) e1)))
-        (if (and dot (equal e2 (+ e1 1)))
+      (let* ((dot (and (fx< e1 n) (fx= (char-code-at s e1) 46)))
+             (e2 (if dot (xa-std-f64-scan-digits s (fx+ e1 1) n) e1)))
+        (if (and dot (fx= e2 (fx+ e1 1)))
           nil
           (let ((e3 (xa-std-fl-exp-end s e2 n)))
-            (and (equal e3 n) (or dot (> e3 e2)))))))))
+            (and (fx= e3 n) (or dot (fx> e3 e2)))))))))
 
 ;; Folds up to 18 ASCII decimal digits directly from s[idx..end) without slicing; returns -1 on any non-digit.
 (def xa-std-parse-fixnum ((s str) (idx i64) (end i64) (acc i64)) -> i64
@@ -468,10 +472,21 @@
         -1))))
 
 ;; Converts an atom span with zero heap allocation for t, nil, +, -, and <=18-digit fixnums.
-(def xa-std-parse-atom (s idx end cc)
+(def xa-std-parse-atom ((s str) (idx i64) (end i64) (cc i64))
   (let ((n (fx- end idx)))
     (cond
-      ((and (fx>= cc 48) (fx<= cc 57))
+      ((fx> cc 57)
+       (cond
+         ((and (fx= n 1) (or (fx= cc 116) (fx= cc 84))) t)
+         ((and (fx= n 3)
+               (or (fx= cc 110) (fx= cc 78))
+               (let ((c1 (char-code-at s (fx+ idx 1)))
+                     (c2 (char-code-at s (fx+ idx 2))))
+                 (and (or (fx= c1 105) (fx= c1 73))
+                      (or (fx= c2 108) (fx= c2 76)))))
+          nil)
+         (t (sym (sub s idx end)))))
+      ((fx>= cc 48)
        (cond
          ((fx= n 1) (fx- cc 48))
          ((fx<= n 18)
@@ -501,14 +516,6 @@
               ((xa-std-is-int-str text) (int text))
               ((xa-std-fl-lit-p text) (xa-std-f64-parse text))
               (t (sym text)))))))
-      ((and (fx= n 1) (or (fx= cc 116) (fx= cc 84))) t)
-      ((and (fx= n 3)
-            (or (fx= cc 110) (fx= cc 78))
-            (let ((c1 (char-code-at s (fx+ idx 1)))
-                  (c2 (char-code-at s (fx+ idx 2))))
-              (and (or (fx= c1 105) (fx= c1 73))
-                   (or (fx= c2 108) (fx= c2 76)))))
-       nil)
       ((fx= cc 43)
        (if (fx= n 1)
          '+
@@ -583,12 +590,13 @@
     ((and (fx= kind 6) (xa-std-dot-penult-p items))
      (xa-std-tok-loop s idx n "Dotted pair syntax not allowed inside vector literal"))
     (t
-     (let* ((val (xa-std-close-frame kind items))
-            (parent (car parents))
-            (head (car parent))
-            (ppfx (cdr parent))
-            (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
-       (xa-std-parse-loop s idx n (cons v (cdr head)) nil (car head) (cdr parents))))))
+     (let ((val (if (fx= kind 1) (reverse items) (xa-std-close-frame kind items)))
+           (p0 (car parents)))
+       (if (numberp p0)
+         (let* ((p1 (cdr parents)) (p2 (cdr p1)) (ppfx (car p2))
+                (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
+           (xa-std-parse-loop s idx n (cons v (car p1)) nil p0 (cdr p2)))
+         (xa-std-parse-loop s idx n (cons val p0) nil 1 (cdr parents)))))))
 
 ;; Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 (def xa-std-parse-delimited ((s str) (idx i64) (n i64) items pfx (kind i64) parents (cc i64)) -> (tuple sym any)
@@ -602,7 +610,7 @@
 ;; Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
 ;; Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
 (def xa-std-parse-loop ((s str) (idx i64) (n i64) items pfx (kind i64) parents) -> (tuple sym any)
-  (let ((idx (xa-std-skip-ws s idx n)))
+  (let ((idx (if (and (fx< idx n) (fx> (char-code-at s idx) 32)) idx (xa-std-skip-ws s idx n))))
     (if (fx>= idx n)
       (if (and (null parents) (null pfx) (fx= kind 0))
         (vec 'ok (reverse items))
@@ -610,8 +618,16 @@
       (let ((cc (char-code-at s idx))
             (next (fx+ idx 1)))
         (cond
+          ((and (fx> cc 59) (not (fx= cc 96)) (not (fx= cc 124)))
+           (let* ((end (xa-std-scan-atom s next n))
+                  (val (xa-std-parse-atom s idx end cc))
+                  (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+             (xa-std-parse-loop s end n (cons v items) nil kind parents)))
           ((fx= cc 40)
-           (xa-std-parse-loop s next n nil nil 1 (cons (cons (cons kind items) pfx) parents)))
+           (xa-std-parse-loop s next n nil nil 1
+             (if (and (fx= kind 1) (null pfx))
+               (cons items parents)
+               (cons kind (cons items (cons pfx parents))))))
           ((fx= cc 41)
            (cond
              ((null parents) (xa-std-tok-loop s next n "Unexpected ')'"))
@@ -619,29 +635,14 @@
              ((and (fx= kind 6) (xa-std-dot-penult-p items))
               (xa-std-tok-loop s next n "Dotted pair syntax not allowed inside vector literal"))
              (t
-              (let* ((val (xa-std-close-frame kind items))
-                     (parent (car parents))
-                     (head (car parent))
-                     (ppfx (cdr parent))
-                     (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
-                (xa-std-parse-loop s next n (cons v (cdr head)) nil (car head) (cdr parents))))))
-          ((fx= cc 59) (xa-std-parse-loop s (xa-std-skip-comment s next n) n items pfx kind parents))
-          ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
-           (xa-std-parse-loop s (fx+ next 1) n nil nil 2 (cons (cons (cons kind items) pfx) parents)))
-          ((fx= cc 39) (xa-std-parse-loop s next n items (cons 'quote pfx) kind parents))
-          ((fx= cc 96) (xa-std-parse-loop s next n items (cons 'quasiquote pfx) kind parents))
-          ((fx= cc 44)
-           (if (and (fx< next n) (fx= (char-code-at s next) 64))
-             (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
-             (xa-std-parse-loop s next n items (cons 'unquote pfx) kind parents)))
-          ((or (fx= cc 34) (fx= cc 124))
-           (bind ((nidx (? i64)) (sv str)) (xa-std-read-delimited s next n cc)
-             (if (null nidx)
-               (vec 'err sv)
-               (let* ((val (if (fx= cc 124) (sym sv) sv))
-                      (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
-                 (xa-std-parse-loop s nidx n (cons v items) nil kind parents)))))
-          (t
+              (let ((val (if (fx= kind 1) (reverse items) (xa-std-close-frame kind items)))
+                    (p0 (car parents)))
+                (if (numberp p0)
+                  (let* ((p1 (cdr parents)) (p2 (cdr p1)) (ppfx (car p2))
+                         (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
+                    (xa-std-parse-loop s next n (cons v (car p1)) nil p0 (cdr p2)))
+                  (xa-std-parse-loop s next n (cons val p0) nil 1 (cdr parents)))))))
+          ((and (fx>= cc 45) (fx< cc 59))
            (let ((end (xa-std-scan-atom s next n)))
              (if (and (fx= end next) (fx= cc 46))
                (if (null pfx)
@@ -649,7 +650,31 @@
                  (xa-std-parse-loop s end n (cons (xa-std-wrap-quotes '. pfx) items) nil kind parents))
                (let* ((val (xa-std-parse-atom s idx end cc))
                       (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
-                 (xa-std-parse-loop s end n (cons v items) nil kind parents))))))))))
+                 (xa-std-parse-loop s end n (cons v items) nil kind parents)))))
+          ((fx= cc 59) (xa-std-parse-loop s (xa-std-skip-comment s next n) n items pfx kind parents))
+          ((or (fx= cc 34) (fx= cc 124))
+           (bind ((nidx (? i64)) (sv str)) (xa-std-read-delimited s next n cc)
+             (if (null nidx)
+               (vec 'err sv)
+               (let* ((val (if (fx= cc 124) (sym sv) sv))
+                      (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+                 (xa-std-parse-loop s nidx n (cons v items) nil kind parents)))))
+          ((fx= cc 39) (xa-std-parse-loop s next n items (cons 'quote pfx) kind parents))
+          ((fx= cc 96) (xa-std-parse-loop s next n items (cons 'quasiquote pfx) kind parents))
+          ((fx= cc 44)
+           (if (and (fx< next n) (fx= (char-code-at s next) 64))
+             (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
+             (xa-std-parse-loop s next n items (cons 'unquote pfx) kind parents)))
+          ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
+           (xa-std-parse-loop s (fx+ next 1) n nil nil 2
+             (if (and (fx= kind 1) (null pfx))
+               (cons items parents)
+               (cons kind (cons items (cons pfx parents))))))
+          (t
+           (let* ((end (xa-std-scan-atom s next n))
+                  (val (xa-std-parse-atom s idx end cc))
+                  (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+             (xa-std-parse-loop s end n (cons v items) nil kind parents))))))))
 
 ;; Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 (def xa-std-parse-lisp-try (src) -> (tuple sym any)

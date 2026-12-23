@@ -99,14 +99,14 @@
 (def- xa-ovh-all-in-map-p (xs m) -> bool
   (cond ((null xs) t) ((has m (car xs)) (xa-ovh-all-in-map-p (cdr xs) m)) (t nil)))
 
-;; Build map `sel-bid -> vb4-bid` and set `vb4-bid -> t` from validated select list `sels`.
-(def- xa-ovh-sel-maps (sels sm vm)
+;; Build map `sel-bid -> vb4-bid` and set `vb4-bid -> t` from validated select list `sels` (`!map`).
+(def- xa-ovh-sel-maps (sels (sm !map) (vm !map))
   (if (null sels) (cons sm vm)
     (let ((s (car sels)))
       (xa-ovh-sel-maps (cdr sels) (put sm (nth 0 s) (nth 1 s)) (put vm (nth 1 s) t)))))
 
-;; Forward BFS inside `body` starting from `wl`, forcing every select in `sm` to follow ONLY its `vb4` arm.
-(def- xa-ovh-avx-bfs (wl (blocks vec) bi body sm seen)
+;; Forward BFS inside `body` starting from `wl`, forcing every select in `sm` to follow ONLY its `vb4` arm (`!map`).
+(def- xa-ovh-avx-bfs (wl (blocks vec) bi body sm (seen !map)) -> !map
   (if (null wl) seen
     (let ((b (car wl)))
       (if (or (has seen b) (not (has body b)))
@@ -124,8 +124,8 @@
                  (xa-ovh-iv-has-call-p (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk))))
           (cons (car bids) acc) acc)))))
 
-;; Forward BFS inside `avx-live` starting from `wl` without crossing header `h`, marking post-call blocks.
-(def- xa-ovh-post-call-bfs (wl (h i64) (blocks vec) bi avx-live sm seen)
+;; Forward BFS inside `avx-live` starting from `wl` without crossing header `h`, marking post-call blocks (`!map`).
+(def- xa-ovh-post-call-bfs (wl (h i64) (blocks vec) bi avx-live sm (seen !map)) -> !map
   (if (null wl) seen
     (let ((b (car wl)))
       (if (or (has seen b) (not (has avx-live b)))
@@ -1038,12 +1038,18 @@
     (let ((hit (xa-ovh-try-hdr (car hdrs) fn blocks bi vt preds rn idom euler hm bm bw dw sl-dom use-blks)))
       (if (not (null hit)) hit (xa-ovh-try-hdrs (cdr hdrs) fn blocks bi vt preds rn idom euler hm bm bw dw sl-dom use-blks)))))
 
+;; Single-pass check for any function attribute disabling outer AVX2 hoisting.
+(def- xa-ovh-bad-attr-p (at) -> bool
+  (if (null at) nil
+    (let* ((a (car at)) (k (if (pairp a) (car a) a)) (s (if (stringp k) k (str k))))
+      (if (or (equal s "acr-preempt") (equal s "no-tc") (equal s "isr") (equal s "freestanding") (equal s "no-rt"))
+        t (xa-ovh-bad-attr-p (cdr at))))))
+
 ;; Bounded fixpoint (up to `rem` outer loops) hoisting invariant `v.broadcast` & `l.cpu.has` checks out of outer loops.
 (def- xa-ovh-rounds (fn (rem i64))
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)) (at (xa-air-fn-attrs fn)))
     (if (or (fx<= rem 0) (not (xa-air-o2-only-fn-p fn)) (fx< nb 4) (fx> nb 420)
-            (xa-air-v-has-attr-p at "acr-preempt") (xa-air-v-has-attr-p at "no-tc") (xa-air-v-has-attr-p at "isr")
-            (xa-air-v-has-attr-p at "freestanding") (xa-air-v-has-attr-p at "no-rt")
+            (xa-ovh-bad-attr-p at)
             (not (xa-air-opt-loop-attr-any-p blocks 0 nb "lv-avx2-sl"))
             (xa-air-opt-loop-attr-any-p blocks 0 nb "lv-avx512")
             (xa-air-opt-has-handler-p blocks 0 nb) (xa-air-opt-licm-blks-hcase-p blocks 0 nb))

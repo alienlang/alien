@@ -688,6 +688,14 @@
 ;; Push every element (including an improper dotted tail) of `xs` onto worklist `stk`.
 (def xa-ffi-push-any (xs stk)
   (cond ((null xs) stk) ((pairp xs) (xa-ffi-push-any (cdr xs) (cons (car xs) stk))) (t (cons xs stk))))
+;; Push only pair elements of `xs` onto worklist `stk` (skips non-pair atoms and improper tails without consing).
+(def- xa-ffi-push-pairs (xs stk)
+  (cond
+    ((not (pairp xs)) stk)
+    ((pairp (car xs)) (xa-ffi-push-pairs (cdr xs) (cons (car xs) stk)))
+    (t (xa-ffi-push-pairs (cdr xs) stk))))
+;; Push only pair elements of `xs` onto `stk` in left-to-right pop order.
+(def- xa-ffi-push-pairs-ltr (xs stk) (xa-obj-wasm-bs (xa-ffi-push-pairs xs nil) stk))
 ;; Return true when `e` is a canonical `(__xa_ffi_call_ind "sig" ptr arg ...)` form.
 (def xa-ffi-call-ind-canon-p (e)
   (and (xa-ffi-head-is-p e '__xa_ffi_call_ind) (fx>= (xa-ffi-list-len e) 3) (stringp (nth 1 e))))
@@ -695,12 +703,11 @@
 (def- xa-ffi-cb-has-p (stk)
   (if (null stk)
     nil
-    (let ((e (car stk)) (rem (cdr stk)))
+    (let* ((e (car stk)) (rem (cdr stk)) (hd (car e)))
       (cond
-        ((null (pairp e)) (xa-ffi-cb-has-p rem))
-        ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit)) (xa-ffi-cb-has-p rem))
-        ((or (xa-ffi-head-is-p e 'ffi-callback) (xa-ffi-head-is-p e 'call-c-fn)) t)
-        (t (xa-ffi-cb-has-p (xa-ffi-push-any e rem)))))))
+        ((or (eq hd 'quote) (eq hd '__xa_vec_lit)) (xa-ffi-cb-has-p rem))
+        ((or (eq hd 'ffi-callback) (eq hd 'call-c-fn)) t)
+        (t (xa-ffi-cb-has-p (xa-ffi-push-pairs (if (pairp hd) e (cdr e)) rem)))))))
 ;; Rewrite one expression, replacing raw `(ffi-callback ...)` / `(call-c-fn ...)` forms in expression positions
 ;; (binders, `case` keys and quoted data are never rewritten); returns `(expr . afns)`.
 (def- xa-ffi-cb-rw-expr (e afns)
@@ -763,30 +770,30 @@
 (def- xa-ffi-append-tail (xs tl) (if (null xs) tl (xa-obj-wasm-bs (reverse xs) tl)))
 ;; Rewrite all raw `(ffi-callback ...)` forms in expression list `body`; returns `(new-body . target-fn-names)`.
 (def xa-ffi-cb-rewrite-body (body)
-  (if (null (xa-ffi-cb-has-p (xa-ffi-push-any body nil))) (cons body nil) (xa-ffi-cb-rw-list body nil nil)))
+  (if (null (xa-ffi-cb-has-p (xa-ffi-push-pairs body nil))) (cons body nil) (xa-ffi-cb-rw-list body nil nil)))
 ;; Iteratively walk expression worklist `stk` to collect and deduplicate callback descriptors `(lbl afn ps rty)`.
-(def- xa-ffi-collect-cbs-loop (stk seen idx acc)
+(def- xa-ffi-collect-cbs-loop (stk (seen !map) (idx i64) acc)
   (if (null stk)
     (cons (reverse acc) seen)
     (let ((e (car stk)) (rem (cdr stk)))
-      (cond
-        ((null (pairp e)) (xa-ffi-collect-cbs-loop rem seen idx acc))
-        ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit))
-         (xa-ffi-collect-cbs-loop rem seen idx acc))
-        ((xa-ffi-cb-canon-p e)
-         (let* ((cb (xa-ffi-cb-decode e))
-                (afn (nth 1 cb))
-                (ps (nth 2 cb))
-                (rty (nth 3 cb))
-                (key (xa-ffi-cb-sig-key afn ps rty)))
-           (if (has seen key)
-             (xa-ffi-collect-cbs-loop rem seen idx acc)
-             (let* ((lbl (cat "__alien_cb_" (cat (str idx) (cat "_" (xa-ffi-cb-sanitize-fn afn)))))
-                    (desc (list lbl afn ps rty)))
-               (xa-ffi-collect-cbs-loop rem (put seen key lbl) (fx+ idx 1) (cons desc acc))))))
-        (t (xa-ffi-collect-cbs-loop (xa-ffi-push-any-ltr e rem) seen idx acc))))))
-;; Push all elements (and any dotted tail) of `xs` onto `stk` so they pop in left-to-right order.
-(def- xa-ffi-push-any-ltr (xs stk) (xa-obj-wasm-bs (xa-ffi-push-any xs nil) stk))
+      (if (not (pairp e))
+        (xa-ffi-collect-cbs-loop rem seen idx acc)
+        (let ((hd (car e)))
+          (cond
+            ((or (eq hd 'quote) (eq hd '__xa_vec_lit))
+             (xa-ffi-collect-cbs-loop rem seen idx acc))
+            ((and (eq hd '__xa_ffi_cb) (xa-ffi-cb-canon-p e))
+             (let* ((cb (xa-ffi-cb-decode e))
+                    (afn (nth 1 cb))
+                    (ps (nth 2 cb))
+                    (rty (nth 3 cb))
+                    (key (xa-ffi-cb-sig-key afn ps rty)))
+               (if (has seen key)
+                 (xa-ffi-collect-cbs-loop rem seen idx acc)
+                 (let* ((lbl (cat "__alien_cb_" (cat (str idx) (cat "_" (xa-ffi-cb-sanitize-fn afn)))))
+                        (desc (list lbl afn ps rty)))
+                   (xa-ffi-collect-cbs-loop rem (put seen key lbl) (fx+ idx 1) (cons desc acc))))))
+            (t (xa-ffi-collect-cbs-loop (xa-ffi-push-pairs-ltr (if (pairp hd) e (cdr e)) rem) seen idx acc))))))))
 ;; Collect expression roots from all compiled functions in `funord` followed by top-level forms `tops`.
 (def- xa-ffi-cmod-all-exprs-loop (names funs acc)
   (if (null names)
