@@ -12,7 +12,6 @@ int am_uikit_host_ios_shim_object(void) { return 0; }
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-#include <math.h>
 /* am_uikit_s_nav_plan reads AmIosPresentation[] as a 32 B / 8 u32 stride with pres_kind at byte 8;
  * am_uikit_s_anim_plan and am_uikit_s_nav_plan mirror the AM_ANIM_CURVE_* / AM_PRES_NAV wire values. */
 _Static_assert(sizeof(AmIosPresentation) == 32U && offsetof(AmIosPresentation, screen_id) == 0U &&
@@ -58,9 +57,13 @@ _Static_assert(sizeof(AmAnimOut) == 12U && _Alignof(AmAnimOut) >= _Alignof(uint3
                AM_ANIM_PROP_OPACITY_Q8 == 8 && AM_ANIM_PROP_SCALE_Q8 == 23 && AM_ANIM_PROP_TRANSLATE_X_Q4 == 24 &&
                AM_ANIM_PROP_TRANSLATE_Y_Q4 == 25 && AM_ANIM_PROP_ROTATE_Q4 == 26 &&
                AM_ANIM_PROP_HERO_PROGRESS_Q8 == 32, "am_uikit_s_anim_out AmAnimOut / AmAnimHandle ABI");
-/* am_uikit_s_list_state reads AmIosListWindow as i64[9]: list_id low half of word 0, content / base / restore words
- * 3 / 4 / 6, scroll_gen | jump_seq << 32 word 7, bind_incarnation word 8. */
+/* am_uikit_s_list_state / list_window read AmIosListWindow as i64[9]: list_id low half of word 0, first_idx | end_idx
+ * << 32 word 1, item_h_q4 low half of word 2, content / base / origin / restore words 3 / 4 / 5 / 6, scroll_gen |
+ * jump_seq << 32 word 7, bind_incarnation word 8; the surface is am_lazy_phys_surface_q4 of AM_WINDOW_SPAN_MAX_PX. */
 _Static_assert(sizeof(AmIosListWindow) == 72U && _Alignof(AmIosListWindow) == 8U &&
+               AMH_F(AmIosListWindow, first_idx, 8U, uint32_t) && AMH_F(AmIosListWindow, end_idx, 12U, uint32_t) &&
+               AMH_F(AmIosListWindow, item_h_q4, 16U, int32_t) && AM_WINDOW_SPAN_MAX_PX == 2097152 &&
+               AMH_F(AmIosListWindow, window_origin_y_q4, 40U, int64_t) &&
                AMH_F(AmIosListWindow, list_id, 0U, uint32_t) && AMH_F(AmIosListWindow, content_h_q4, 24U, int64_t) &&
                AMH_F(AmIosListWindow, logical_base_y_q4, 32U, int64_t) &&
                AMH_F(AmIosListWindow, restore_scroll_y_q4, 48U, int64_t) &&
@@ -97,15 +100,10 @@ _Static_assert(AM_PROP_BG_RGBA == 1 && AM_PROP_FG_RGBA == 2 && AM_PROP_FONT_SIZE
 
 CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
                                            int32_t rotQ4, int32_t scaleQ8) {
-  CGFloat tx = (CGFloat)txQ4 / 16.0;
-  CGFloat ty = (CGFloat)tyQ4 / 16.0;
-  CGFloat rotRad = ((CGFloat)rotQ4 / 16.0) * (CGFloat)(M_PI / 180.0);
-  CGFloat sc = (CGFloat)scaleQ8 / 256.0;
-  CGAffineTransform t = CGAffineTransformIdentity;
-  t = CGAffineTransformTranslate(t, tx, ty);
-  t = CGAffineTransformRotate(t, rotRad);
-  t = CGAffineTransformScale(t, sc, sc);
-  return t;
+  double p[4]; /* Typed Alien-S: {tx pt, ty pt, rotation rad, scale} */
+  (void)am_uikit_s_xform(txQ4, tyQ4, rotQ4, scaleQ8, p);
+  CGAffineTransform t = CGAffineTransformTranslate(CGAffineTransformIdentity, p[0], p[1]);
+  return CGAffineTransformScale(CGAffineTransformRotate(t, p[2]), p[3], p[3]);
 }
 
 static CGFloat pt(int32_t q4) { return (CGFloat)q4 / 16.0; }
@@ -178,7 +176,6 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) NSString *pendingText;
 @property(nonatomic, strong) UIRefreshControl *refreshControl;
 @property(nonatomic) BOOL desiredFocused;
-@property(nonatomic, copy) NSString *imageUri;
 @property(nonatomic, copy) NSString *imagePlaceholder;
 @property(atomic) uint64_t imageRequestGen;
 @property(nonatomic, strong) NSURLSessionDataTask *imageTask;
@@ -186,7 +183,6 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) BOOL appTransformAnimating;
 @property(nonatomic) uint64_t appTransformGen;
 @property(nonatomic) uint64_t mountGen;
-@property(nonatomic) uint64_t bindGen;
 @property(nonatomic, copy) NSString *nativeKind;
 @property(nonatomic, copy) NSString *nativeConfig;
 @property(nonatomic, strong) UIView *nativeHostedView;
@@ -270,6 +266,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
   AmHeroRect _animHeroFrom[AM_ANIM_MAX_SLOTS];
   AmHeroRect _animHeroTo[AM_ANIM_MAX_SLOTS];
   CFTimeInterval _animLastTs;
+  int64_t _scrollSt[3]; /* Typed Alien-S am_uikit_s_scroll_sample: {last sample epoch, sample seq, clamped y} */
 }
 @property(nonatomic, strong) CADisplayLink *animDisplayLink;
 @property(nonatomic) AmIosHost *alienHost;
@@ -292,8 +289,6 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 @property(nonatomic) BOOL suppressCallbacks;
 @property(nonatomic) BOOL suppressAnimations;
 @property(nonatomic) BOOL themeSwitching;
-@property(nonatomic) uint32_t scrollSampleSeq;
-@property(nonatomic) uint32_t scrollSampleEpoch;
 @property(nonatomic) int32_t displayScaleQ4;
 /* ui_measure font + NSStringDrawing attribute cache. Keys are packed
  * (fid,fw,fs) NSNumbers (NSCache requires reference-type keys); values are
@@ -358,7 +353,6 @@ static void applyPendingText(AMUIKitViewController *vc, AMUIKitNode *n) {
 
 static void destroyNativeHostedView(AMUIKitViewController *vc, AMUIKitNode *n) {
   n.mountGen = ++vc.nextMountGen;
-  n.bindGen += 1;
   if (n.nativeHostedView) {
     AMUIKitNativeFactory *f = n.nativeKind ? vc.nativeViewFactories[n.nativeKind] : nil;
     UIView *hv = n.nativeHostedView;
@@ -1080,7 +1074,6 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
     }
   } else if (p == AM_PROP_IMAGE_URI && n.kind == AM_VIEW_IMAGE) {
     if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
-    n.imageUri = x;
     if (x.length == 0 && n.isIcon) {
       return AM_OK;
     }
@@ -1197,8 +1190,6 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
   AMUIKitNode *n = N(vc, id);
   if (!n || ev > AM_EV_KIND_MAX_UI || !am_profile_event_bindable(AM_PROFILE_UI_V1, n.kind, ev))
     return AM_ERR_INVALID;
-  if (ev == AM_EV_NATIVE_EVENT && n->_handlers[ev] != hd)
-    n.bindGen += 1;
   n->_handlers[ev] = hd;
   n->_epochs[ev] = ep;
   if (ev == AM_EV_SCROLL)
@@ -1805,19 +1796,17 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
   int32_t h = q4(s.bounds.size.height);
   if (n.kind == AM_VIEW_LAZY_LIST && (n->_ls[AML_PARKED] || h <= 0))
     return;
-  /* Typed Alien-S: per-epoch sample seq (rollover -> viewport reset) and clamp(y, 0, max(0, content - h)). */
-  int64_t st[6] = {am_ios_host_view_epoch(_alienHost), _scrollSampleEpoch, _scrollSampleSeq, y, n->_ls[AML_CONTENT_H],
-                   h};
-  int64_t seq = am_uikit_s_scroll_sample(st);
-  _scrollSampleEpoch = (uint32_t)st[1];
-  _scrollSampleSeq = (uint32_t)st[2];
+  /* Typed Alien-S: per-epoch seq (rollover -> viewport reset), _scrollSt[2] = clamp(y, 0, max(0, content - h)). */
+  uint32_t ep = am_ios_host_view_epoch(_alienHost);
+  int64_t seq = am_uikit_s_scroll_sample(_scrollSt, ep, y, n->_ls[AML_CONTENT_H], h);
   if (seq < 0) {
     (void)[self sendViewportRequestReset:YES];
     return;
   }
   /* Lazy windows still need scroll samples when there is no app handler. */
-  int rc = am_ios_host_send_scroll_provenance(_alienHost, n.nodeId, n->_handlers[AM_EV_SCROLL], (uint32_t)st[0],
-      (uint64_t)n->_ls[AML_INC], (uint32_t)n->_ls[AML_GEN], (uint32_t)n->_ls[AML_JUMP], (uint32_t)seq, st[3], h, 0, 0);
+  int rc = am_ios_host_send_scroll_provenance(_alienHost, n.nodeId, n->_handlers[AM_EV_SCROLL], ep,
+      (uint64_t)n->_ls[AML_INC], (uint32_t)n->_ls[AML_GEN], (uint32_t)n->_ls[AML_JUMP], (uint32_t)seq,
+      _scrollSt[2], h, 0, 0);
   if (rc == AM_ERR_BUSY || N(self, n.nodeId) != n)
     return; /* An in-flight patch or reset already controls this view. */
   if (rc == AM_OK) {
