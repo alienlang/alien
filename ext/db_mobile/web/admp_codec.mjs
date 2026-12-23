@@ -133,13 +133,13 @@ function instantiateWebCodecMod(src) {
   const { mod, e } = instantiateZeroImportMod(src, 'web_codec.wasm', WC_FNS);
   const [ioPtr, outPtr] = allocDisjointPair(e, WC_IO_CAP, WC_OUT_CAP, 'scratch alloc', 'out alloc');
   const w = { mod, e, ioPtr, ioCap: WC_IO_CAP, outPtr, outCap: WC_OUT_CAP };
-  // Op 0 ABI probe ([] -> MvU32 5): older (v1..v4) or trapping codecs fail closed here, never at first use.
+  // Op 0 ABI probe ([] -> MvU32 6): older (v1..v5) or trapping codecs fail closed here, never at first use.
   let r = -1, ok = false;
   try {
     wcU8(w, ioPtr, 5).set([7, 0, 0, 0, 0]);
     r = e.adm_web_ctl(0, ioPtr, 5, ioPtr + WC_CTL_IN_CAP, outPtr, WC_OUT_CAP);
     const o = r === 5 ? wcU8(w, outPtr, 5) : null;
-    ok = o !== null && o[0] === 9 && readU32LE(o, 1) === 5;
+    ok = o !== null && o[0] === 9 && readU32LE(o, 1) === 6;
   } catch { ok = false; }
   if (!ok) { teardownWc(w); throw dbErr('unsupported-platform', `web_codec.wasm: incompatible ctl ABI (${r})`); }
   return w;
@@ -198,22 +198,11 @@ function wcWithBuf(w, n, fn, maxStatic = w.ioCap) {
   try { return fn(ptr, n, inSt); }
   finally { if (!inSt.aliased) { zeroSpan(w.e, ptr, n, n); safeFree(w.e, ptr, n); } }
 }
-function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut, needSc = 0) {
-  const dynOut = needOut > w.outCap, outCap = dynOut ? needOut : w.outCap;
-  const dynSc = needSc > WC_SC_CAP, scCap = dynSc ? needSc : WC_SC_CAP;
-  const sp = dynOut || dynSc ? [[w.ioPtr, w.ioCap], [w.outPtr, w.outCap]] : null;
-  if (sp && inP !== w.ioPtr) sp.push([inP, inCap, inSt]);
-  let outP = w.outPtr, scP = w.ioPtr + WC_CTL_IN_CAP, outSt = null, vOut = false, vSc = false, r = -1, ok = false;
-  if (dynOut) {
-    outP = allocDyn(w, outCap, sp, 'ctlOut'); outSt = { aliased: false }; vOut = true; sp.push([outP, outCap, outSt]);
-  }
-  if (dynSc) {
-    try { scP = allocDyn(w, scCap, sp, 'ctlSc'); vSc = true; }
-    catch (err) {
-      if (_wc === w && vOut && !outSt.aliased) { zeroSpan(w.e, outP, outCap); safeFree(w.e, outP, outCap); }
-      throw err;
-    }
-  }
+function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut) {
+  const dynOut = needOut > w.outCap, outCap = dynOut ? needOut : w.outCap, scP = w.ioPtr + WC_CTL_IN_CAP;
+  const outP = !dynOut ? w.outPtr : allocDyn(w, outCap, [[w.ioPtr, w.ioCap], [w.outPtr, w.outCap]]
+    .concat(inP === w.ioPtr ? [] : [[inP, inCap, inSt]]), 'ctlOut');
+  let r = -1, ok = false;
   try {
     r = w.e.adm_web_ctl(op, inP, bLen, scP, outP, outCap);
     if (r > outCap) { _wc = null; throw dbErr('protocol-error', 'ctl output overflow'); }
@@ -226,25 +215,22 @@ function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut, needSc = 0) {
     }
     ok = true; return dec.val;
   } finally {
-    // Ctl ABI v5 zeroizes the scratch each op wrote before returning; JS wipes the whole span after failed calls.
-    if (!dynSc || vSc) { if (!ok) zeroSpan(w.e, scP, scCap); if (vSc) safeFree(w.e, scP, scCap); }
-    if (!dynOut || (vOut && !outSt.aliased)) {
-      zeroSpan(w.e, outP, outCap, ok ? r : outCap); if (vOut) safeFree(w.e, outP, outCap);
-    }
+    // Ctl ABI v6 wipes the scratch each op wrote (op 20 stays in this fixed 192 KiB span); JS wipes it all on failure.
+    if (!ok) zeroSpan(w.e, scP, WC_SC_CAP);
+    zeroSpan(w.e, outP, outCap, ok ? r : outCap);
+    if (dynOut) safeFree(w.e, outP, outCap);
   }
 }
-const wcCtlBuf = (op, buf, bLen, needOut, needSc = 0) => wcCall((w) => wcWithBuf(w, bLen, (p, cap, st) => {
-  wcU8(w, p, bLen).set(buf.subarray(0, bLen)); return wcCtlExec(w, op, p, cap, st, bLen, needOut, needSc);
+const wcCtlBuf = (op, buf, bLen, needOut) => wcCall((w) => wcWithBuf(w, bLen, (p, cap, st) => {
+  wcU8(w, p, bLen).set(buf.subarray(0, bLen)); return wcCtlExec(w, op, p, cap, st, bLen, needOut);
 }, WC_CTL_IN_CAP));
 export function wcCtl(op, args, lim = ADMQ_MAX_BYTES - 20) {
   const maxB = ADMQ_MAX_BYTES - 20, cap = Number.isFinite(lim) && lim > 0 ? Math.min(lim, maxB) : maxB;
-  const nEd = op === 20 && Array.isArray(args[2]) ? args[2].length : 0, needSc = nEd > 5000 ? nEd * 40 + 64 : 0;
-  const sr = mvSer(needSc ? [...args.slice(0, 3), needSc] : args, cap);
-  const cols = op === 30 && Array.isArray(args[6]) ? args[6].length : 0;
+  const sr = mvSer(args, cap), cols = op === 30 && Array.isArray(args[6]) ? args[6].length : 0;
+  // Op 20 output (<= 61 B per >= 95 B serialized edition) sizes from the input: mvSer alone reads the edition list.
   const needOut = op === 30 ? Math.min(ADMQ_MAX_BYTES, sr.bLen + 32 * (cols + 1) + 64)
-    : op === 32 || op === 17 ? Math.min(ADMQ_MAX_BYTES, sr.bLen + 2048)
-      : (nEd ? Math.min(ADMQ_MAX_BYTES, nEd * 124 + 256) : 0);
-  try { return wcCtlBuf(op, sr.buf, sr.bLen, needOut, needSc); } finally { serFree(sr); }
+    : op === 32 || op === 17 || op === 20 ? Math.min(ADMQ_MAX_BYTES, sr.bLen + (op === 20 ? 512 : 2048)) : 0;
+  try { return wcCtlBuf(op, sr.buf, sr.bLen, needOut); } finally { serFree(sr); }
 }
 // wcCtl over caller SDK values: serializer input rejects yield null (callers raise their own code); Wasm checks types.
 // Inputs cap at 64 KiB (schema 30 / query 32) or 4 KiB, so oversized values fail in O(1) and never grow Wasm memory.
