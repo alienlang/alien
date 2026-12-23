@@ -571,18 +571,14 @@
       ((fx< (i32-vec-len io) 16384) io)
       ((fx< p end)
        (let* ((v (fxand (i32-vec-ref adj p) 1023))
-              (dv (i32-vec-ref io v))
-              (nd (fxshr nd-ush 24))
+              (dv (fxand (i32-vec-ref io v) 2047))
+              (nd (fxand (fxshr nd-ush 24) 2047))
               (u-sh (fxand nd-ush 4192256))
               (tail (fxand dpt 4095))
               (dp (fxand (fxshr dpt 12) 16383))
               (nv (if (fx< dv nd) dv nd))
-              (delta
-                (cond
-                  ((fx< dv nd) 0)
-                  ((fx> dv nd) 4097)
-                  (t 4096))))
-         (bfs-flat-16k (i32-vec-set (i32-vec-set (i32-vec-set io v nv) tail v) dp (fxor u-sh v))
+              (delta (fx+ (if (fx>= dv nd) 4096 0) (if (fx> dv nd) 1 0))))
+         (bfs-flat-16k (i32-vec-set (i32-vec-set (i32-vec-set io v nv) tail v) dp (fx+ u-sh v))
            adj (fx+ p 1) end nd-ush (fx+ dpt delta))))
       (t
        (let* ((tail (fxand dpt 4095)) (dp (fxand (fxshr dpt 12) 16383))
