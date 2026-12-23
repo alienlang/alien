@@ -688,6 +688,7 @@
          (in-ext (sh/file-p "rt_cuda_sm90a_wgmma.h"))
          (root (if in-ext "../.." "."))
          (w4e-o (sh/path-join ptx-dir "rt_w4e_metal_ffi_leaves.o"))
+         (w10-o (sh/path-join ptx-dir "rt_w10_wgmma_leaves.o"))
          (ok-w4e (if (sh/file-p w4e-o)
                    t
                    (run-step! "build W4E metal/ffi leaf for dense_bshd probe"
@@ -696,6 +697,16 @@
                                     "--src" (sh/path-join root "ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln")
                                     "--quoted-def" "xa-w4e-metal-ffi-leaves-src" "--visibility" "hidden"
                                     "--out" w4e-o "--alien" (sh/path-join root "build/alien")
+                                    "--verifier" (sh/path-join root "build/alien-ir-verify"))
+                              nil nil)))
+         (ok-w10 (if (sh/file-p w10-o)
+                   t
+                   (run-step! "build W10 wgmma leaf for dense_bshd probe"
+                              (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                    (sh/path-join root "ext/ml/kernels/build_fs_leaf_obj.aln")
+                                    "--src" (sh/path-join root "ext/ml/kernels/rt_w10_wgmma_leaves.aln")
+                                    "--quoted-def" "auto" "--visibility" "hidden"
+                                    "--out" w10-o "--alien" (sh/path-join root "build/alien")
                                     "--verifier" (sh/path-join root "build/alien-ir-verify"))
                               nil nil)))
          (inc-ml (if in-ext "-I." "-Iext/ml"))
@@ -709,11 +720,12 @@
                                       (append (c-flags)
                                               (append (list "-DALIEN_ML_HAVE_GENERATED_PTX"
                                                             "-DALIEN_ML_HAVE_W4E_LEAVES"
+                                                            "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES"
                                                             (cat "-I" ptx-dir) inc-ml)
                                                       (append ldf
-                                                              (append (list src w4e-o "-o" bin "-lm")
+                                                              (append (list src w4e-o w10-o "-o" bin "-lm")
                                                                       ldlibs))))))))
-         (ok1 (and ok-w4e (run-step! "build dense_bshd_attn host guard probe" cmd nil nil))))
+         (ok1 (and ok-w4e ok-w10 (run-step! "build dense_bshd_attn host guard probe" cmd nil nil))))
     (and ok1 (run-step! "run dense_bshd_attn host guard probe" (list bin) nil t))))
 
 ;; Alien source for the --link-exe driver testing ml.cuda_sm90a_wgmma end-to-end.
@@ -2786,9 +2798,10 @@
                           (w4e-r (if (eq (car w2c-r) 'ok) (rt-build/emit-ptx-overlays-into "." ptx-dir "w4e") w2c-r))
                           (w3b-r (if (eq (car w4e-r) 'ok) (rt-build/emit-ptx-overlays-into "." ptx-dir "w3b") w4e-r))
                           (w8a-r (if (eq (car w3b-r) 'ok) (rt-build/emit-ptx-overlays-into "." ptx-dir "w8a-cublas") w3b-r))
-                          (w2c-flags (if (eq (car w8a-r) 'ok)
-                                       (append (cdr w2c-r) (append (cdr w4e-r) (append (cdr w3b-r) (cdr w8a-r))))
-                                       (error (cat "w2c/w4e/w3b/w8a leaf build failed: " (str (cdr w8a-r)))))))
+                          (w10-r (if (eq (car w8a-r) 'ok) (rt-build/emit-ptx-overlays-into "." ptx-dir "w10") w8a-r))
+                          (w2c-flags (if (eq (car w10-r) 'ok)
+                                       (append (cdr w2c-r) (append (cdr w4e-r) (append (cdr w3b-r) (append (cdr w8a-r) (cdr w10-r)))))
+                                       (error (cat "w2c/w4e/w3b/w8a/w10 leaf build failed: " (str (cdr w10-r)))))))
                      (run-step! "build 2B-aligned odd-N=65 + raw jagged-attn BF16 guard probe"
                                 (append cc-cmd
                                         (append (list "-O2" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
