@@ -95,6 +95,7 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_sf_symbol(const uint8_t *name_base, int64_
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_nav_anim(int64_t flags, int64_t tx, double width, double *o);
 /* am_uikit_s_img_src: s_base holds s_len (0..65535) readable bytes (NULL only when s_len == 0). */
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_src(const uint8_t *s_base, int64_t s_len, int64_t flags, int64_t fit);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_prop_route(int64_t p, int64_t x, int64_t kind, int64_t cb, int64_t fl);
 #ifdef __cplusplus
 }
 #endif

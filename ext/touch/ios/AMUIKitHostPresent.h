@@ -307,8 +307,7 @@ static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
   });
   return AM_OK;
 }
-static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq,
-                     uint64_t incarnation, bool restore) {
+static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq, uint64_t incarnation, bool restore) {
   (void)restore;
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
@@ -324,40 +323,6 @@ static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq,
   vc.suppressCallbacks = wasSuppressed;
   return AM_OK;
 }
-/* Wave 26D: Apply AM_PROP_INPUT_TYPE / AM_PROP_RETURN_KEY / AM_PROP_FOCUSED to UITextField. */
-static void applyTextFieldFormProp(AMUIKitNode *n, uint16_t p, int32_t x) {
-  if (n.kind != AM_VIEW_TEXT_FIELD || ![n.view isKindOfClass:[UITextField class]]) return;
-  UITextField *tf = (UITextField *)n.view;
-  if (p == AM_PROP_INPUT_TYPE) {
-    int64_t ip = am_uikit_s_ui_enum(2, x); /* UIKeyboardType | secure << 8 | no autocorrect/capitalize << 9 */
-    tf.secureTextEntry = (ip & 256) != 0;
-    tf.keyboardType = (UIKeyboardType)(ip & 255);
-    BOOL noAuto = (ip & 512) != 0;
-    tf.autocapitalizationType = noAuto ? UITextAutocapitalizationTypeNone : UITextAutocapitalizationTypeSentences;
-    tf.autocorrectionType = noAuto ? UITextAutocorrectionTypeNo : UITextAutocorrectionTypeDefault;
-  } else if (p == AM_PROP_RETURN_KEY) {
-    tf.returnKeyType = (UIReturnKeyType)am_uikit_s_ui_enum(3, x);
-  } else if (p == AM_PROP_FOCUSED) {
-    n.desiredFocused = (x != 0);
-    if (x != 0) {
-      if (tf.window) {
-        if (!tf.isFirstResponder) [tf becomeFirstResponder];
-      } else {
-        __weak AMUIKitNode *wn = n;
-        __weak UITextField *wtf = tf;
-        dispatch_async(dispatch_get_main_queue(), ^{
-          AMUIKitNode *sn = wn;
-          UITextField *stf = wtf;
-          if (sn && sn.desiredFocused && stf && stf.window && !stf.isFirstResponder)
-            [stf becomeFirstResponder];
-        });
-      }
-    } else if (tf.isFirstResponder) {
-      [tf resignFirstResponder];
-    }
-  }
-}
-
 static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw, uint16_t ml, const uint8_t *s,
                       uint16_t z, int32_t *ow, int32_t *oh) {
   AMUIKitViewController *vc = VC(c);
