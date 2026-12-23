@@ -1,7 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; Real-production mutant testing for the Checked System V gABI ELF64 Anti-CVE
-;;; Executable & Shared-Object Loader Validator and Canonical Checked Encoders
-;;; Lean 4.36.0 proof suite.
+;;; Executable & Shared-Object Loader Validator, Canonical Checked Encoders, and
+;;; kernel-image profile (`elf64-validate-kernel-image`) Lean 4.36.0 proof suite.
+;;; First runs a runtime corpus of positive 1/2/3/64-load low/high-half x86-64 and AArch64
+;;; kernel ELFs (incl. a nonzero `pos` span and PT_NOTE/PT_GNU_STACK headers flanking PT_LOAD)
+;;; and negative kernel images (fail closed before any mutant runs).
 ;;; Delegates positive control, fail-closed unique mutation, macro expansion, alien-lean
 ;;; extraction, mutated .olean compilation, target-pinned diagnostic verification, and
 ;;; parallel worker dispatch to lib/verify_mutants.aln
@@ -9,6 +12,7 @@
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import sh :as sh)
+(import elf_checked :as ec)
 (import verify_mutants :as vm)
 
 ;; Resolve default parallel worker count from ELF_MUTANT_JOBS env var or 16.
@@ -21,6 +25,217 @@
           ((fx> n 16) 16)
           (t n)))
       16)))
+
+;; ============================================================================
+;; Kernel-image profile runtime corpus (`elf64-validate-kernel-image`, 32-bit (hi, lo) limbs)
+;; ============================================================================
+
+;; One runtime corpus row: label, expected `n` or exact negative error code, span start `pos`, and image
+;; (validated over `img[pos..len)`).
+(struct KCase (name str) (want i64) (pos i64) (img u8-vec))
+
+;; Corpus row validated over the whole image (`pos = 0`).
+(def- k-case ((name str) (want i64) (img u8-vec)) -> KCase
+  (make-KCase name want 0 img))
+
+;; Write the 32-bit limb `x` (`0 <= x < 2^32`) as 4 little-endian bytes at `o`.
+(def- k-put32 ((b !u8-vec) (o i64) (x i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b o (fxmod x 256)) (fx+ o 1) (fxmod (fx/ x 256) 256))
+                          (fx+ o 2) (fxmod (fx/ x 65536) 256))
+              (fx+ o 3) (fx/ x 16777216)))
+
+;; Write the u64 limb pair `(hi, lo)` as 8 little-endian bytes at `o`.
+(def- k-put64 ((b !u8-vec) (o i64) (hi i64) (lo i64)) -> !u8-vec
+  (k-put32 (k-put32 b o lo) (fx+ o 4) hi))
+
+;; Write one 56-byte PHDR at `o` from `(flags ohi olo vhi vlo phi plo fhi flo mhi mlo ahi alo [p_type])`
+;; (`p_type` defaults to PT_LOAD).
+(def- k-put-load ((b !u8-vec) (o i64) (s (list i64))) -> !u8-vec
+  (k-put64
+    (k-put64
+      (k-put64
+        (k-put64
+          (k-put64 (k-put64 (k-put32 (k-put32 b o (if (fx= (len s) 14) (nth 13 s) 1)) (fx+ o 4) (nth 0 s)) (fx+ o 8) (nth 1 s) (nth 2 s))
+                   (fx+ o 16) (nth 3 s) (nth 4 s))
+          (fx+ o 24) (nth 5 s) (nth 6 s))
+        (fx+ o 32) (nth 7 s) (nth 8 s))
+      (fx+ o 40) (nth 9 s) (nth 10 s))
+    (fx+ o 48) (nth 11 s) (nth 12 s)))
+
+;; Write PT_LOAD list `segs` starting at PHDR index `i`.
+(def- k-put-loads ((b !u8-vec) (i i64) (segs (list (list i64)))) -> !u8-vec
+  (if (null segs) b (k-put-loads (k-put-load b (fx+ 64 (fx* i 56)) (car segs)) (fx+ i 1) (cdr segs))))
+
+;; Build an LE ET_EXEC image (`n = 64 + 56 * len + 16`) with entry `(ehi, elo)` and PT_LOADs `segs`.
+(def- k-img ((mach i64) (ehi i64) (elo i64) (segs (list (list i64)))) -> u8-vec
+  (let* ((ph (len segs))
+         ((b0 !u8-vec) (u8-vec-make (fx+ (fx+ 64 (fx* ph 56)) 16) 244))
+         ((b1 !u8-vec) (k-put32 (k-put32 (k-put32 (k-put32 b0 0 1179403647) 4 65794) 8 0) 12 0))
+         ((b2 !u8-vec) (k-put32 (k-put32 b1 16 (fx+ 2 (fx* mach 65536))) 20 1))
+         ((b3 !u8-vec) (k-put64 (k-put64 (k-put64 b2 24 ehi elo) 32 0 64) 40 0 0))
+         ((b4 !u8-vec) (k-put32 (k-put32 (k-put32 (k-put32 b3 48 0) 52 3670080) 56 ph) 60 0)))
+    (k-put-loads b4 0 segs)))
+
+;; Copy all bytes of `src` into `dst` from index `i`.
+(def- k-copy ((src u8-vec) (dst !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i (u8-vec-len src)) dst (k-copy src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1))))
+
+;; Clone `b` with byte `o` replaced by `v`.
+(def- k-patch ((b u8-vec) (o i64) (v i64)) -> u8-vec
+  (u8-vec-set (k-copy b (u8-vec-make (u8-vec-len b) 0) 0) o v))
+
+;; Copy `src[i..)` into `dst` starting at `dst[i + off]`.
+(def- k-copy-at ((src u8-vec) (dst !u8-vec) (off i64) (i i64)) -> !u8-vec
+  (if (fx>= i (u8-vec-len src))
+    dst
+    (k-copy-at src (u8-vec-set dst (fx+ i off) (u8-vec-ref src i)) off (fx+ i 1))))
+
+;; Embed `b` after `pre` junk bytes and before `post` junk bytes (for nonzero `pos` subspans).
+(def- k-embed ((b u8-vec) (pre i64) (post i64)) -> u8-vec
+  (k-copy-at b (u8-vec-make (fx+ (fx+ pre (u8-vec-len b)) post) 90) pre 0))
+
+;; 1/2/3-PT_LOAD kernel at VA `(vhi, vlo)` / PA `plo`: RX text aligned to `al`, RW bss page `+0x1000`,
+;; R page `+0x3000`.
+(def- k-img-a ((mach i64) (k i64) (vhi i64) (vlo i64) (plo i64) (al i64)) -> u8-vec
+  (let* ((n (fx+ (fx+ 64 (fx* 56 k)) 16))
+         (s0 (list 5 0 0 vhi vlo 0 plo 0 n 0 n 0 al))
+         (s1 (list 6 0 0 vhi (fx+ vlo 4096) 0 (fx+ plo 4096) 0 0 0 8192 0 4096))
+         (s2 (list 4 0 0 vhi (fx+ vlo 12288) 0 (fx+ plo 12288) 0 64 0 64 0 4096)))
+    (k-img mach vhi (fx+ vlo (fx- n 16))
+           (cond ((fx= k 1) (list s0)) ((fx= k 2) (list s0 s1)) (t (list s0 s1 s2))))))
+
+;; `k-img-a` with a 2 MiB RX `p_align`.
+(def- k-img-n ((mach i64) (k i64) (vhi i64) (vlo i64) (plo i64)) -> u8-vec
+  (k-img-a mach k vhi vlo plo 2097152))
+
+;; Read-only PT_LOAD pages `k..63` at high-half VA `0xffffffff80000000 + 4096 * k` and PA `16 MiB + 4096 * k`.
+(def- k-ro-pages ((k i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx< k 1)
+    acc
+    (k-ro-pages (fx- k 1)
+                (cons (list 4 0 0 4294967295 (fx+ 2147483648 (fx* k 4096)) 0 (fx+ 16777216 (fx* k 4096))
+                            0 0 0 4096 0 4096)
+                      acc))))
+
+;; x86-64 kernel with the maximum 64 PT_LOADs (`n = 3664`): RX text page, then 63 disjoint read-only pages.
+(def- k-img-64 () -> u8-vec
+  (k-img 62 4294967295 (fx+ 2147483648 3648)
+         (cons (list 5 0 0 4294967295 2147483648 0 16777216 0 3664 0 3664 0 2097152) (k-ro-pages 63 nil))))
+
+;; High-half x86-64 RX text `[0xffffffff80000000, +192)` at PA 16 MiB for 2-PHDR images.
+(def- k-rx () -> (list i64)
+  (list 5 0 0 4294967295 2147483648 0 16777216 0 192 0 192 0 2097152))
+
+;; Second PT_LOAD row with zero high limbs for `p_offset`, `p_filesz`, `p_memsz`, and `p_align`.
+(def- k-rw ((fl i64) (olo i64) (vhi i64) (vlo i64) (phi i64) (plo i64) (flo i64) (mlo i64) (alo i64)) -> (list i64)
+  (list fl 0 olo vhi vlo phi plo 0 flo 0 mlo 0 alo))
+
+;; x86-64 2-PHDR image (`n = 192`, entry `0xffffffff800000b0`) with second PT_LOAD `s`.
+(def- k-two ((s (list i64))) -> u8-vec
+  (k-img 62 4294967295 2147483824 (list (k-rx) s)))
+
+;; Positive 1/2/3-load low/high-half x86-64 and AArch64 kernels as `(name expected image)` rows.
+(def- k-positive-cases () -> (list KCase)
+  (list
+    (k-case "x86_64 high 1-load" 136 (k-img-n 62 1 4294967295 2147483648 16777216))
+    (k-case "x86_64 high 2-load" 192 (k-img-n 62 2 4294967295 2147483648 16777216))
+    (k-case "x86_64 high 3-load" 248 (k-img-n 62 3 4294967295 2147483648 16777216))
+    (k-case "x86_64 low 1-load" 136 (k-img-n 62 1 0 2097152 2097152))
+    (k-case "x86_64 low 2-load" 192 (k-img-n 62 2 0 2097152 2097152))
+    (k-case "x86_64 low 3-load" 248 (k-img-n 62 3 0 2097152 2097152))
+    (k-case "aarch64 high 1-load" 136 (k-img-n 183 1 4294967295 2147483648 1074266112))
+    (k-case "aarch64 high 2-load" 192 (k-img-n 183 2 4294967295 2147483648 1074266112))
+    (k-case "aarch64 high 3-load" 248 (k-img-n 183 3 4294967295 2147483648 1074266112))
+    (k-case "aarch64 low 1-load" 136 (k-img-a 183 1 0 1074266112 1074266112 65536))
+    (k-case "aarch64 low 2-load" 192 (k-img-a 183 2 0 1074266112 1074266112 65536))
+    (k-case "aarch64 low 3-load" 248 (k-img-a 183 3 0 1074266112 1074266112 4096))
+    (k-case "x86_64 high 64-load" 3664 (k-img-64))
+    (make-KCase "x86_64 high 2-load at pos 7" 192 7
+                (k-embed (k-img-n 62 2 4294967295 2147483648 16777216) 7 0))
+    (k-case "PT_NOTE + PT_LOAD + PT_GNU_STACK" 248
+            (k-img 62 4294967295 2147483880
+                   (list (list 4 0 232 0 0 0 0 0 16 0 16 0 4 4)
+                         (list 5 0 0 4294967295 2147483648 0 16777216 0 248 0 248 0 2097152)
+                         (list 6 0 0 0 0 0 0 0 0 0 0 0 16 1685382481))))))
+
+;; Negative kernel images (W|X, shared VA/PA page, wrap, hole, low PA, align, sizes, entry, header).
+(def- k-negative-cases () -> (list KCase)
+  (list
+    (k-case "PF_W|PF_X" -9 (k-img 62 4294967295 2147483768
+                                (list (list 7 0 0 4294967295 2147483648 0 16777216 0 136 0 136 0 4096))))
+    (k-case "PF_W|PF_X rw seg" -9 (k-two (k-rw 3 0 4294967295 2147487744 0 16781312 0 4096 4096)))
+    (k-case "RX/RW shared VA page" -14 (k-two (k-rw 6 64 4294967295 2147483712 0 16781376 0 4096 4096)))
+    (k-case "shared PA page, disjoint VA" -15
+                (k-two (k-rw 6 0 4294967295 2147487744 0 16777216 0 4096 4096)))
+    (k-case "VA 64-bit wrap" -10 (k-two (k-rw 6 0 4294967295 4294963200 0 16781312 0 8192 4096)))
+    (k-case "PA 64-bit wrap" -12
+                (k-two (k-rw 6 0 4294967295 2147487744 4294967295 4294963200 0 8192 4096)))
+    (k-case "x86_64 hole crossing" -11 (k-two (k-rw 6 0 32767 4294963200 0 16781312 0 8192 4096)))
+    (k-case "VA null page" -11 (k-two (k-rw 6 0 0 0 0 16781312 0 4096 4096)))
+    (k-case "aarch64 hole crossing" -11 (k-img 183 4294967295 2147483824
+                 (list (list 5 0 0 4294967295 2147483648 0 1074266112 0 192 0 192 0 4096)
+                       (list 6 0 0 65535 4294963200 0 1074270208 0 0 0 8192 0 4096))))
+    (k-case "x86_64 PA above 2^47" -13
+                (k-two (k-rw 6 0 4294967295 2147487744 32767 4294963200 0 8192 4096)))
+    (k-case "p_offset % 4096 != p_vaddr % 4096" -8
+                (k-two (k-rw 6 1 4294967295 2147487744 0 16781312 0 4096 4096)))
+    (k-case "p_align not pow2" -8 (k-two (k-rw 6 0 4294967295 2147487744 0 16781312 0 4096 12288)))
+    (k-case "p_filesz > p_memsz" -6 (k-two (k-rw 6 0 4294967295 2147487744 0 16781312 2 1 4096)))
+    (k-case "p_memsz == 0" -6 (k-two (k-rw 6 0 4294967295 2147487744 0 16781312 0 0 4096)))
+    (k-case "file range past n" -7 (k-two (k-rw 6 0 4294967295 2147487744 0 16781312 193 4096 4096)))
+    (k-case "entry in non-executable segment" -16 (k-img 62 4294967295 2147487744
+                 (list (k-rx) (list 6 0 0 4294967295 2147487744 0 16781312 0 64 0 4096 0 4096))))
+    (k-case "entry in non-file-backed bss" -16 (k-img 62 4294967295 2147483840
+                 (list (list 5 0 0 4294967295 2147483648 0 16777216 0 192 0 4096 0 4096)
+                       (list 6 0 0 4294967295 2147487744 0 16781312 0 0 0 4096 0 4096))))
+    (k-case "ET_DYN" -3 (k-patch (k-img-n 62 1 4294967295 2147483648 16777216) 16 3))
+    (k-case "EM_RISCV" -3 (k-img-n 243 1 4294967295 2147483648 16777216))
+    (k-case "e_phnum 65" -4 (k-patch (k-img-n 62 1 4294967295 2147483648 16777216) 56 65))
+    (k-case "e_phoff high limb" -5 (k-patch (k-img-n 62 1 4294967295 2147483648 16777216) 36 1))
+    (k-case "big-endian ident" -2 (k-patch (k-img-n 62 1 4294967295 2147483648 16777216) 5 2))
+    (k-case "p_offset % p_align != p_vaddr % p_align (0x201000)" -8
+            (k-img 62 0 2101368 (list (list 5 0 0 0 2101248 0 2101248 0 136 0 136 0 2097152))))
+    (k-case "p_offset % p_align != p_vaddr % p_align (high half)" -8
+            (k-two (k-rw 6 0 4294967295 2147487744 0 16781312 0 4096 2097152)))
+    (k-case "aarch64 low 0x40080000 with 2 MiB p_align" -8 (k-img-n 183 1 0 1074266112 1074266112))
+    (k-case "p_paddr % 4096 != p_vaddr % 4096" -8
+            (k-two (k-rw 6 0 4294967295 2147487744 0 16783360 0 4096 4096)))
+    (k-case "p_offset 0x0fffffffffffffff, p_filesz 1" -7
+            (k-two (list 6 268435455 4294967295 4294967295 2147487744 0 16781312 0 1 0 4096 0 4096)))
+    (k-case "p_offset 0x0fffffffffffffff, p_filesz 2^32-1" -7
+            (k-two (list 6 268435455 4294967295 4294967295 2147487744 0 16781312
+                         0 4294967295 0 4294967295 0 4096)))
+    (k-case "p_offset 2^32-1, p_filesz 1 (low-limb carry)" -7
+            (k-two (list 6 0 4294967295 4294967295 2147491839 0 16785407 0 1 0 4096 0 4096)))
+    (k-case "execute-only (PF_X) entry segment" -16
+            (k-img 62 4294967295 2147483824
+                   (list (list 1 0 0 4294967295 2147483648 0 16777216 0 192 0 192 0 2097152)
+                         (k-rw 6 0 4294967295 2147487744 0 16781312 0 4096 4096))))))
+
+;; Count rows of `cases` whose validator result differs from the expected value (printing each mismatch).
+(def- k-run-cases ((cases (list KCase)) (fails i64)) -> i64 !io
+  (if (null cases)
+    fails
+    (let* ((c (car cases))
+           (img (KCase-img c))
+           (pos (KCase-pos c))
+           (got (ec/elf64-validate-kernel-image img pos (fx- (u8-vec-len img) pos))))
+      (if (fx= got (KCase-want c))
+        (k-run-cases (cdr cases) fails)
+        (progn
+          (print-err (cat "[FAIL] elf kernel corpus " (KCase-name c) ": expected " (str (KCase-want c))
+                          ", got " (str got)))
+          (k-run-cases (cdr cases) (fx+ fails 1)))))))
+
+;; Run the runtime kernel corpus (positive + negative images); returns failure count.
+(def- k-run-corpus ((quiet bool)) -> i64 !io
+  (let* ((cases (append (k-positive-cases) (k-negative-cases)))
+         (fails (k-run-cases cases 0)))
+    (if (and (fx= fails 0) (not quiet))
+      (print (cat "[PASS] elf kernel corpus: " (str (len cases)) "/" (str (len cases))
+                  " runtime images match elf64-validate-kernel-image"))
+      nil)
+    fails))
 
 ;; Mutant catalog A: flags bounds, meta-fail stale-slot clearing, O(1) bitwise elf64-pow2?, 61-bit u64 reader (16 mutants).
 (def- elf-mutants-core () -> (list vm/MutantSpec)
@@ -304,26 +519,181 @@
     (vm/make-mutant "E103_phdr_memsz_oversize_allowed" "elf64_validate_other_phdr_security"
       "((not (= p-memsz (* e-phnum 56))) -12)" "((not (= p-memsz (* e-phnum 56))) 0)")))
 
-;; Full mutant catalog: 103 strictly non-equivalent planted faults across lib/elf_checked.aln.
+;; Mutant catalog G: kernel-image limb/page/span/pair/scan/header soundness on 32-bit (hi, lo) limbs (40 mutants).
+(def- elf-mutants-kernel-sound () -> (list vm/MutantSpec)
+  (list
+    (vm/make-mutant "K01_page_shift_1048575" "kimg_page_spec"
+      "(+ (* hi 1048576) (/ lo 4096))" "(+ (* hi 1048575) (/ lo 4096))")
+    (vm/make-mutant "K02_last_page_round_4096" "kimg_last_page_spec"
+      "(/ (+ (+ alo mlo) 4095) 4096)" "(/ (+ (+ alo mlo) 4096) 4096)")
+    (vm/make-mutant "K03_le_strict_lo" "kimg_le_spec"
+      "(or (< ahi bhi) (and (= ahi bhi) (<= alo blo)))" "(or (< ahi bhi) (and (= ahi bhi) (< alo blo)))")
+    (vm/make-mutant "K04_file_in_drop_flo" "kimg_file_in_spec"
+      "(slo (+ olo flo))" "(slo olo)")
+    (vm/make-mutant "K05_in_span_le_filesz" "kimg_in_span_spec"
+      "(and (= dhi fhi) (< nlo flo))" "(and (= dhi fhi) (<= nlo flo))")
+    (vm/make-mutant "K06_in_span_no_borrow" "kimg_in_span_spec"
+      "(if (< dlo 0) (- (- ehi vhi) 1) (- ehi vhi))" "(if (< dlo 0) (- ehi vhi) (- ehi vhi))")
+    (vm/make-mutant "K07_memsz_zero_ok" "kimg_load_file_rc_sound"
+      "((or (and (= mhi 0) (= mlo 0)) (not (kimg-le? fhi flo mhi mlo))) -6)" "((not (kimg-le? fhi flo mhi mlo)) -6)")
+    (vm/make-mutant "K08_filesz_gt_memsz_ok" "kimg_load_file_rc_sound"
+      "((or (and (= mhi 0) (= mlo 0)) (not (kimg-le? fhi flo mhi mlo))) -6)" "((and (= mhi 0) (= mlo 0)) -6)")
+    (vm/make-mutant "K09_file_range_skip" "kimg_load_file_rc_sound"
+      "((not (kimg-file-in? n ohi olo fhi flo)) -7)" "((not (kimg-file-in? n ohi olo 0 0)) -7)")
+    (vm/make-mutant "K10_align_hi_skip" "kimg_load_file_rc_sound"
+      "((or (not (= ahi 0)) (< alo 4096) (not (elf64-pow2? alo))" "((or (< alo 4096) (not (elf64-pow2? alo))")
+    (vm/make-mutant "K11_align_min_2048" "kimg_load_file_rc_sound"
+      "(< alo 4096) (not (elf64-pow2? alo))" "(< alo 2048) (not (elf64-pow2? alo))")
+    (vm/make-mutant "K12_align_pow2_skip" "kimg_load_file_rc_sound"
+      "(< alo 4096) (not (elf64-pow2? alo))" "(< alo 4096) (not (elf64-pow2? 4096))")
+    (vm/make-mutant "K13_offset_congruence_4096_only" "kimg_load_file_rc_sound"
+      "(not (= (mod olo alo) (mod vlo alo)))" "(not (= (mod olo 4096) (mod vlo 4096)))")
+    (vm/make-mutant "K14_wx_allow" "kimg_load_file_rc_sound"
+      "((or (> pf 7) (and (bit-set? pf 2) (bit-set? pf 1))) -9)"
+      "((or (> pf 7) (and (bit-set? pf 2) (bit-set? pf 4))) -9)")
+    (vm/make-mutant "K15_pflags_8" "kimg_load_file_rc_sound"
+      "((or (> pf 7) (and (bit-set? pf 2) (bit-set? pf 1))) -9)"
+      "((or (> pf 8) (and (bit-set? pf 2) (bit-set? pf 1))) -9)")
+    (vm/make-mutant "K16_va_wrap_skip" "kimg_load_span_rc_sound"
+      "((> vl (kimg-max-page)) -10)" "((> vl (+ (kimg-max-page) 1)) -10)")
+    (vm/make-mutant "K17_va_null_page" "kimg_load_span_rc_sound"
+      "(and (>= vs 1) (<= vl (kimg-low-max-page mach)))" "(and (>= vs 0) (<= vl (kimg-low-max-page mach)))")
+    (vm/make-mutant "K18_x86_low_max_2p47" "elf64_kernel_load_canonical_va"
+      "(if (= mach 62) 34359738367 68719476735)" "(if (= mach 62) 34359738368 68719476735)")
+    (vm/make-mutant "K19_a64_low_max_2p48" "elf64_kernel_load_canonical_va"
+      "(if (= mach 62) 34359738367 68719476735)" "(if (= mach 62) 34359738367 68719476736)")
+    (vm/make-mutant "K20_x86_high_min_hole" "elf64_kernel_load_canonical_va"
+      "(if (= mach 62) 4503565267632128 4503530907893760)" "(if (= mach 62) 4503565267632127 4503530907893760)")
+    (vm/make-mutant "K21_a64_high_min_hole" "elf64_kernel_load_canonical_va"
+      "(if (= mach 62) 4503565267632128 4503530907893760)" "(if (= mach 62) 4503565267632128 4503530907893759)")
+    (vm/make-mutant "K22_pa_null_page" "kimg_load_span_rc_sound"
+      "((or (< ps 1) (> pl (kimg-low-max-page mach))) -13)" "((or (< ps 0) (> pl (kimg-low-max-page mach))) -13)")
+    (vm/make-mutant "K23_pa_low_bound_skip" "kimg_load_span_rc_sound"
+      "((or (< ps 1) (> pl (kimg-low-max-page mach))) -13)" "((< ps 1) -13)")
+    (vm/make-mutant "K24_va_overlap_strict" "kimg_pair_rc_sound"
+      "((and (<= vs1 vl2) (<= vs2 vl1)) -14)" "((and (<= vs1 vl2) (< vs2 vl1)) -14)")
+    (vm/make-mutant "K25_pa_overlap_strict" "kimg_pair_rc_sound"
+      "((and (<= ps1 pl2) (<= ps2 pl1)) -15)" "((and (< ps1 pl2) (<= ps2 pl1)) -15)")
+    (vm/make-mutant "K26_pair_scan_ignore_rc" "kimg_pair_scan_sound"
+      "(if (< rc 0) rc (kimg-pair-scan buf base (+ j 1) vs vl ps pl (- rem 1)))"
+      "(if (< rc -14) rc (kimg-pair-scan buf base (+ j 1) vs vl ps pl (- rem 1)))")
+    (vm/make-mutant "K27_pair_scan_from_1" "kimg_phdr_rc_sound"
+      "(kimg-pair-scan buf base 0 (kimg-seg-vs buf base i)" "(kimg-pair-scan buf base 1 (kimg-seg-vs buf base i)")
+    (vm/make-mutant "K28_pair_scan_skip_second" "kimg_phdr_rc_sound"
+      "((> i 0)\n               (kimg-pair-scan" "((> i 1)\n               (kimg-pair-scan")
+    (vm/make-mutant "K29_scan_ignore_phdr_rc" "kimg_scan_sound"
+      "(if (< rc 0)\n           rc\n           (kimg-scan" "(if (< rc -9)\n           rc\n           (kimg-scan")
+    (vm/make-mutant "K30_seg_vl_uses_filesz" "kimg_seg_pages"
+      "(kimg-last-page (kimg-u32 buf base i 20) (kimg-u32 buf base i 16)\n                    (kimg-u32 buf base i 44) (kimg-u32 buf base i 40))"
+      "(kimg-last-page (kimg-u32 buf base i 20) (kimg-u32 buf base i 16)\n                    (kimg-u32 buf base i 36) (kimg-u32 buf base i 32))")
+    (vm/make-mutant "K31_seg_ps_uses_vaddr" "kimg_seg_pages"
+      "(kimg-page (kimg-u32 buf base i 28) (kimg-u32 buf base i 24))"
+      "(kimg-page (kimg-u32 buf base i 20) (kimg-u32 buf base i 16))")
+    (vm/make-mutant "K32_entry_init_ok" "kimg_accept_core"
+      "nil phnum)))" "t phnum)))")
+    (vm/make-mutant "K33_entry_any_flags" "elf64_kernel_entry_file_backed_exec"
+      "(bit-set? (kimg-u32 buf base i 4) 1)" "(bit-set? (kimg-u32 buf base i 4) 4)")
+    (vm/make-mutant "K34_entry_uses_memsz" "elf64_kernel_entry_file_backed_exec"
+      "(kimg-u32 buf base i 36) (kimg-u32 buf base i 32))))" "(kimg-u32 buf base i 44) (kimg-u32 buf base i 40))))")
+    (vm/make-mutant "K35_ehdr_riscv" "kimg_ehdr_rc_sound"
+      "(or (= mach 62) (= mach 183)))" "(or (= mach 62) (= mach 183) (= mach 243)))")
+    (vm/make-mutant "K36_ehdr_phnum_65" "kimg_ehdr_rc_sound"
+      "(< phnum 1) (> phnum 64))" "(< phnum 1) (> phnum 65))")
+    (vm/make-mutant "K37_ehdr_phoff_hi_skip" "kimg_ehdr_rc_sound"
+      "((or (not (= (read-u32 buf (+ pos 36) nil) 0)) (< phoff 64)" "((or (< phoff 64)")
+    (vm/make-mutant "K38_ehdr_table_48" "kimg_ehdr_rc_sound"
+      "(> (* phnum 56) (- n phoff)))" "(> (* phnum 48) (- n phoff)))")
+    (vm/make-mutant "K39_ehdr_big_endian" "kimg_ehdr_rc_sound"
+      "(not (ident-ok? buf pos nil))" "(not (ident-ok? buf pos t))")
+    (vm/make-mutant "K40_top_ignore_scan" "kimg_accept_core"
+      "(if (< rc 0) rc n)" "(if (< rc -16) rc n)")))
+
+;; Mutant catalog H: kernel-image positive 1/2/3-load ELFs and exact negative error-code witnesses (12 mutants).
+(def- elf-mutants-kernel-witness () -> (list vm/MutantSpec)
+  (list
+    (vm/make-mutant "K41_file_in_cap_zero" "witness_kernel_positive_x86_64"
+      "(and (< shi 268435456)" "(and (< shi 0)")
+    (vm/make-mutant "K42_drop_aarch64" "witness_kernel_positive_aarch64"
+      "(or (= mach 62) (= mach 183)))" "(or (= mach 62) (= mach 62)))")
+    (vm/make-mutant "K43_a64_low_max_x86" "witness_kernel_neg_canonical_hole"
+      "(if (= mach 62) 34359738367 68719476735)" "(if (= mach 62) 34359738367 34359738367)")
+    (vm/make-mutant "K44_wx_code_m8" "witness_kernel_neg_wx_flags"
+      "(bit-set? pf 1))) -9)" "(bit-set? pf 1))) -8)")
+    (vm/make-mutant "K45_va_overlap_code_m15" "witness_kernel_neg_shared_va_page"
+      "(<= vs2 vl1)) -14)" "(<= vs2 vl1)) -15)")
+    (vm/make-mutant "K46_pa_overlap_code_m14" "witness_kernel_neg_shared_pa_page"
+      "(<= ps2 pl1)) -15)" "(<= ps2 pl1)) -14)")
+    (vm/make-mutant "K47_va_wrap_code_m12" "witness_kernel_neg_va_pa_wraparound"
+      "((> vl (kimg-max-page)) -10)" "((> vl (kimg-max-page)) -12)")
+    (vm/make-mutant "K48_pa_wrap_code_m13" "witness_kernel_neg_va_pa_wraparound"
+      "((> pl (kimg-max-page)) -12)" "((> pl (kimg-max-page)) -13)")
+    (vm/make-mutant "K49_canon_code_m10" "witness_kernel_neg_canonical_hole"
+      "(>= vs (kimg-high-min-page mach)))) -11)" "(>= vs (kimg-high-min-page mach)))) -10)")
+    (vm/make-mutant "K50_align_code_m7" "witness_kernel_neg_alignment"
+      "(not (= (mod plo 4096) (mod vlo 4096))))\n       -8)" "(not (= (mod plo 4096) (mod vlo 4096))))\n       -7)")
+    (vm/make-mutant "K51_entry_code_m15" "witness_kernel_neg_entry"
+      "((>= i phnum) (if eok 0 -16))" "((>= i phnum) (if eok 0 -15))")
+    (vm/make-mutant "K52_phoff_code_m4" "witness_kernel_neg_ehdr"
+      "(> (* phnum 56) (- n phoff)))\n           -5)" "(> (* phnum 56) (- n phoff)))\n           -4)")))
+
+;; Mutant catalog I: R1 hardening (gABI `p_offset % p_align` and `p_paddr` page-offset congruence, carry-folded
+;; 61-bit `kimg-file-in?`, `PF_R|PF_X` entry, ignored non-PT_LOAD headers, nonzero `pos`) (12 mutants).
+(def- elf-mutants-kernel-r1 () -> (list vm/MutantSpec)
+  (list
+    (vm/make-mutant "K53_align_congruence_drop" "kimg_load_file_rc_sound"
+      "(not (= (mod olo alo) (mod vlo alo)))" "(not (= (mod olo alo) (mod olo alo)))")
+    (vm/make-mutant "K54_align_congruence_vlo_4k" "witness_kernel_neg_alignment"
+      "(not (= (mod olo alo) (mod vlo alo)))" "(not (= (mod olo alo) (mod vlo 4096)))")
+    (vm/make-mutant "K55_paddr_congruence_drop" "kimg_load_file_rc_sound"
+      "(not (= (mod plo 4096) (mod vlo 4096))))" "(not (= (mod vlo 4096) (mod vlo 4096))))")
+    (vm/make-mutant "K56_paddr_congruence_2048" "witness_kernel_neg_alignment"
+      "(not (= (mod plo 4096) (mod vlo 4096))))" "(not (= (mod plo 2048) (mod vlo 2048))))")
+    (vm/make-mutant "K57_entry_drop_pf_r" "elf64_kernel_entry_file_backed_exec"
+      "(bit-set? (kimg-u32 buf base i 4) 4)" "t")
+    (vm/make-mutant "K58_entry_exec_only" "witness_kernel_neg_entry"
+      "(bit-set? (kimg-u32 buf base i 4) 4)" "(bit-set? (kimg-u32 buf base i 4) 1)")
+    (vm/make-mutant "K59_file_in_carry_drop" "kimg_file_in_spec"
+      "(shi (+ (+ ohi fhi) (/ slo 4294967296))))" "(shi (+ ohi fhi)))")
+    (vm/make-mutant "K60_file_in_carry_2p33" "witness_kernel_neg_file_range_carry"
+      "(/ slo 4294967296)" "(/ slo 8589934592)")
+    (vm/make-mutant "K61_file_in_unfolded_sum" "kimg_limb_arith_61bit"
+      "(let* ((slo (+ olo flo))\n           (shi (+ (+ ohi fhi) (/ slo 4294967296))))\n      (and (< shi 268435456) (<= (+ (* shi 4294967296) (mod slo 4294967296)) n))))"
+      "(and (< (+ ohi fhi) 268435456) (<= (+ (* (+ ohi fhi) 4294967296) (+ olo flo)) n)))")
+    (vm/make-mutant "K62_file_in_double_carry" "kimg_file_in_spec"
+      "(mod slo 4294967296)) n)" "slo) n)")
+    (vm/make-mutant "K63_non_load_validated" "witness_kernel_positive_flanked_and_pos"
+      "(if (not (= (kimg-u32 buf base i 0) 1))\n      0" "(if nil\n      0")
+    (vm/make-mutant "K64_base_drops_pos" "witness_kernel_positive_flanked_and_pos"
+      "(kimg-scan buf (+ pos (read-u32 buf (+ pos 32) nil))" "(kimg-scan buf (read-u32 buf (+ pos 32) nil)")))
+
+;; Full mutant catalog: 167 strictly non-equivalent planted faults across lib/elf_checked.aln.
 (def- elf-mutants () -> (list vm/MutantSpec)
   (append (elf-mutants-core)
           (append (elf-mutants-ehdr)
                   (append (elf-mutants-pt-load)
                           (append (elf-mutants-other-shdr)
-                                  (append (elf-mutants-encoders) (elf-mutants-r3-hardening)))))))
+                                  (append (elf-mutants-encoders)
+                                          (append (elf-mutants-r3-hardening)
+                                                  (append (elf-mutants-kernel-sound)
+                                                          (append (elf-mutants-kernel-witness)
+                                                                  (elf-mutants-kernel-r1))))))))))
 
-;; Main CLI entry point verifying positive control and killing all 103 ELF64 mutants.
+;; Main CLI entry point: runtime kernel corpus, then positive control and all 167 ELF64 mutants.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) (default-jobs))
     (if (not ok)
       (progn (print-err (cat "[FAIL] elf mutants: " err)) 2)
       (let ((ms (elf-mutants)))
-        (if (not (fx= (len ms) 103))
-          (progn (print-err (cat "[FAIL] elf mutants: expected 103 mutants, found " (str (len ms)))) 2)
+        (cond
+          ((not (fx= (len ms) 167))
+           (progn (print-err (cat "[FAIL] elf mutants: expected 167 mutants, found " (str (len ms)))) 2))
+          ((> (k-run-corpus (or (vm/RunOpts-json-out opts) (vm/RunOpts-quiet opts))) 0)
+           (progn (print-err "[FAIL] elf kernel corpus: runtime images disagree with expected results") 1))
+          (t
           (let ((suite (vm/make-MutantSuite
                          "elf_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/elf_checked.aln"
                          (list "result.aln") "bench/verify/elf_checked/elf_roots.txt" "ElfCheckedExtracted" ""
                          "ElfCheckedExtracted" "bench/verify/elf_checked/ElfCheckedProof.lean" ""
                          (list "--no-macro-cache") (list "--import-prelude")
                          (list "-DwarningAsError=true") ms)))
-            (vm/print-report (vm/run-mutant-suite suite opts) opts)))))))
+            (vm/print-report (vm/run-mutant-suite suite opts) opts))))))))

@@ -1409,7 +1409,1852 @@ theorem witness_encoders_aa_buf_and_shdr_bounds :
     elf_checked_copy_u8_typed [0, 255] 0 [170, 170] 0 2 = [0, 255] := by
   decide +kernel
 
-/-! ## Section 5: Axiom Audit for Every Public Theorem -/
+/-! ## Section 5: Kernel Image Profile (`elf64-validate-kernel-image`, 32-bit (hi, lo) Limbs) -/
+
+/-- 64-bit value of a 32-bit `(hi, lo)` limb pair. -/
+def kU64 (hi lo : Int) : Int := hi * 4294967296 + lo
+
+/-- A 32-bit limb lies in `[0, 2^32)`. -/
+def kLimb (x : Int) : Prop := 0 <= x /\ x < 4294967296
+
+/-- Every little-endian `read-u32` result is a 32-bit limb in `[0, 2^32)`. -/
+theorem kimg_read_u32_limb (buf : List Int) (off : Int) :
+    kLimb (elf_checked_read_u32_typed buf off false) := by
+  unfold kLimb elf_checked_read_u32_typed
+  have h0 := get_u8_in_byte_range buf off
+  have h1 := get_u8_in_byte_range buf (off + 1)
+  have h2 := get_u8_in_byte_range buf (off + 2)
+  have h3 := get_u8_in_byte_range buf (off + 3)
+  simp only [Bool.false_eq_true, reduceDIte]
+  omega
+
+/-- Every kernel-profile PHDR word `kimg-u32` is a 32-bit limb in `[0, 2^32)`. -/
+theorem kimg_u32_limb (buf : List Int) (base i fo : Int) :
+    kLimb (elf_checked_kimg_u32_typed buf base i fo) := by
+  unfold elf_checked_kimg_u32_typed; exact kimg_read_u32_limb buf _
+
+/-- `kimg-page hi lo` is exactly the 4 KiB page index `floor((hi * 2^32 + lo) / 4096)`. -/
+theorem kimg_page_spec (hi lo : Int) (hlo : kLimb lo) :
+    elf_checked_kimg_page_typed hi lo = kU64 hi lo / 4096 := by
+  unfold kLimb at hlo
+  simp only [elf_checked_kimg_page_typed, kU64, alien_fdiv_pos_eq _ 4096 (by omega)]
+  omega
+
+/-- `kimg-last-page` is exactly the last 4 KiB page index `floor((a + m - 1) / 4096)` of `[a, a + m)`. -/
+theorem kimg_last_page_spec (ahi alo mhi mlo : Int) :
+    elf_checked_kimg_last_page_typed ahi alo mhi mlo = (kU64 ahi alo + kU64 mhi mlo - 1) / 4096 := by
+  simp only [elf_checked_kimg_last_page_typed, kU64, alien_fdiv_pos_eq _ 4096 (by omega)]
+  omega
+
+/-- `kimg-le?` decides `a <= b` on full 64-bit limb-pair values. -/
+theorem kimg_le_spec (ahi alo bhi blo : Int) (ha : kLimb alo) (hb : kLimb blo) :
+    elf_checked_kimg_le_p_typed ahi alo bhi blo = true <-> kU64 ahi alo <= kU64 bhi blo := by
+  unfold kLimb at ha hb
+  simp only [elf_checked_kimg_le_p_typed, kU64, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+/-- `kimg-file-in?` implies the file range `[o, o + f)` ends inside the `n`-byte image, and for any fixnum
+    image size `n < 2^60` it decides `o + f <= n` exactly (the folded carry never drops a `2^32`). -/
+theorem kimg_file_in_spec (n ohi olo fhi flo : Int) :
+    (elf_checked_kimg_file_in_p_typed n ohi olo fhi flo = true -> kU64 ohi olo + kU64 fhi flo <= n) /\
+    (n < 1152921504606846976 -> kU64 ohi olo + kU64 fhi flo <= n ->
+      elf_checked_kimg_file_in_p_typed n ohi olo fhi flo = true) := by
+  simp only [elf_checked_kimg_file_in_p_typed, kU64, Bool.and_eq_true, decide_eq_true_eq,
+    alien_fdiv_pos_eq _ 4294967296 (by omega), alien_fmod_pos_eq _ 4294967296 (by omega)]
+  omega
+
+/-- A value fits the signed 61-bit fixnum range `[-2^60, 2^60)`. -/
+def kFix (x : Int) : Prop := -1152921504606846976 <= x /\ x < 1152921504606846976
+
+/-- 61-bit fixnum safety of every `kimg-*` limb intermediate. The extracted bodies of `kimg-page`,
+    `kimg-last-page`, and `kimg-file-in?` are pinned to their exact shapes, and for 32-bit limbs `a, b, c, d`
+    every sum, product, quotient, and remainder they (and `kimg-in-span?` and the `kimg-load-file-rc`
+    remainders) form lies in `[-2^60, 2^60)`, including the `kimg-file-in?` rejection path where `ohi + fhi`
+    reaches `2^33 - 2` (its `shi * 2^32` product is formed only after `shi < 2^28`). -/
+theorem kimg_limb_arith_61bit (a b c d : Int) (ha : kLimb a) (hb : kLimb b) (hc : kLimb c) (hd : kLimb d) :
+    (forall hi lo : Int, elf_checked_kimg_page_typed hi lo = hi * 1048576 + lo / 4096) /\
+    (forall ahi alo mhi mlo : Int, elf_checked_kimg_last_page_typed ahi alo mhi mlo =
+      (ahi + mhi) * 1048576 + (alo + mlo + 4095) / 4096 - 1) /\
+    (forall n ohi olo fhi flo : Int, elf_checked_kimg_file_in_p_typed n ohi olo fhi flo =
+      (decide (ohi + fhi + (olo + flo) / 4294967296 < 268435456) &&
+        decide ((ohi + fhi + (olo + flo) / 4294967296) * 4294967296 + (olo + flo) % 4294967296 <= n))) /\
+    kFix (a * 1048576) /\ kFix (b / 4096) /\ kFix (a * 1048576 + b / 4096) /\
+    kFix (a + c) /\ kFix ((a + c) * 1048576) /\ kFix (b + d) /\ kFix (b + d + 4095) /\
+    kFix ((b + d + 4095) / 4096) /\ kFix ((a + c) * 1048576 + (b + d + 4095) / 4096) /\
+    kFix ((a + c) * 1048576 + (b + d + 4095) / 4096 - 1) /\
+    kFix ((b + d) / 4294967296) /\ kFix ((b + d) % 4294967296) /\ kFix (a + c + (b + d) / 4294967296) /\
+    (a + c + (b + d) / 4294967296 < 268435456 ->
+      kFix ((a + c + (b + d) / 4294967296) * 4294967296) /\
+      kFix ((a + c + (b + d) / 4294967296) * 4294967296 + (b + d) % 4294967296)) /\
+    kFix (b - d) /\ kFix (a - c) /\ kFix (a - c - 1) /\ kFix (b - d + 4294967296) /\
+    kFix (b % 4096) /\ (4096 <= c -> kFix (b % c) /\ kFix (d % c)) := by
+  unfold kLimb at ha hb hc hd
+  refine .intro ?_ (.intro ?_ (.intro ?_ ?_))
+  . intro hi lo
+    simp only [elf_checked_kimg_page_typed, alien_fdiv_pos_eq _ 4096 (by omega)]
+  . intro ahi alo mhi mlo
+    simp only [elf_checked_kimg_last_page_typed, alien_fdiv_pos_eq _ 4096 (by omega), Int.add_assoc]
+  . intro n ohi olo fhi flo
+    simp only [elf_checked_kimg_file_in_p_typed, alien_fdiv_pos_eq _ 4294967296 (by omega),
+      alien_fmod_pos_eq _ 4294967296 (by omega)]
+  . unfold kFix
+    have h1 : (b + d) / 4294967296 <= 1 := by omega
+    refine .intro (by omega) (.intro (by omega) (.intro (by omega) (.intro (by omega) (.intro (by omega)
+      (.intro (by omega) (.intro (by omega) (.intro (by omega) (.intro (by omega) (.intro (by omega)
+      (.intro (by omega) (.intro (by omega) (.intro (by omega) (.intro ?_ (.intro (by omega) (.intro (by omega)
+      (.intro (by omega) (.intro (by omega) (.intro (by omega) ?_))))))))))))))))))
+    . intro hs; exact .intro (.intro (by omega) (by omega)) (.intro (by omega) (by omega))
+    . intro hc4
+      exact .intro (.intro (by have := Int.emod_nonneg b (by omega : c ≠ 0); omega)
+          (by have := Int.emod_lt_of_pos b (by omega : 0 < c); omega))
+        (.intro (by have := Int.emod_nonneg d (by omega : c ≠ 0); omega)
+          (by have := Int.emod_lt_of_pos d (by omega : 0 < c); omega))
+
+/-- `kimg-in-span?` decides `v <= e < v + f` on full 64-bit limb-pair values. -/
+theorem kimg_in_span_spec (ehi elo vhi vlo fhi flo : Int) (he : kLimb elo) (hv : kLimb vlo) (hf : kLimb flo) :
+    elf_checked_kimg_in_span_p_typed ehi elo vhi vlo fhi flo = true <->
+      kU64 vhi vlo <= kU64 ehi elo /\ kU64 ehi elo < kU64 vhi vlo + kU64 fhi flo := by
+  unfold kLimb at he hv hf
+  unfold elf_checked_kimg_in_span_p_typed kU64
+  by_cases hd : elo - vlo < 0
+  . simp only [hd, reduceDIte, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]; omega
+  . simp only [hd, reduceDIte, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]; omega
+
+
+/-- `bit-set? pf 1` (`PF_X`) is exactly `pf % 2 = 1`. -/
+theorem kimg_bit1_spec (pf : Int) : elf_checked_bit_set_p_typed pf 1 = decide (pf % 2 = 1) := by
+  simp only [elf_checked_bit_set_p_typed, reduceDIte, alien_fmod_pos_eq _ 2 (by omega)]
+
+/-- `bit-set? pf 2` (`PF_W`) is exactly `pf / 2 % 2 = 1`. -/
+theorem kimg_bit2_spec (pf : Int) : elf_checked_bit_set_p_typed pf 2 = decide (pf / 2 % 2 = 1) := by
+  simp only [elf_checked_bit_set_p_typed, reduceDIte, alien_fmod_pos_eq _ 2 (by omega),
+    alien_fdiv_pos_eq _ 2 (by omega), show Not ((2 : Int) = 1) by omega]
+
+/-- `bit-set? pf 4` (`PF_R`) is exactly `pf / 4 % 2 = 1`. -/
+theorem kimg_bit4_spec (pf : Int) : elf_checked_bit_set_p_typed pf 4 = decide (pf / 4 % 2 = 1) := by
+  simp only [elf_checked_bit_set_p_typed, reduceDIte, alien_fmod_pos_eq _ 2 (by omega),
+    alien_fdiv_pos_eq _ 4 (by omega), show Not ((4 : Int) = 1) by omega, show Not ((4 : Int) = 2) by omega]
+
+/-- `2^j` divides `2^k` for `j <= k`. -/
+private theorem kpow2_dvd (j k : Nat) (h : j <= k) : (2 : Int) ^ j ∣ (2 : Int) ^ k := by
+  have := Nat.pow_dvd_pow 2 h
+  rw [show (2 : Int) = ((2 : Nat) : Int) by rfl, <- Int.natCast_pow, <- Int.natCast_pow]
+  exact Int.natCast_dvd_natCast.mpr this
+
+/-- `2^j <= 2^k` for `j <= k`. -/
+private theorem kpow2_mono (j k : Nat) (h : j <= k) : (2 : Int) ^ j <= (2 : Int) ^ k := by
+  have := Nat.pow_le_pow_right (show 0 < 2 by decide) h
+  rw [show (2 : Int) = ((2 : Nat) : Int) by rfl, <- Int.natCast_pow, <- Int.natCast_pow]
+  exact Int.ofNat_le.mpr this
+
+/-- For `k <= 32`, `2^k` divides `2^32`, so the high limb never changes a value modulo `2^k`. -/
+private theorem kimg_limb_mod_pow2 (hi lo : Int) (k : Nat) (hk : k <= 32) :
+    (hi * 4294967296 + lo) % 2 ^ k = lo % 2 ^ k := by
+  obtain ⟨c, hc⟩ := kpow2_dvd k 32 hk
+  rw [show (4294967296 : Int) = 2 ^ 32 by decide, hc, Int.add_comm,
+    show hi * (2 ^ k * c) = 2 ^ k * (hi * c) by rw [Int.mul_left_comm]]
+  exact Int.add_mul_emod_self_left lo (2 ^ k) (hi * c)
+
+/-- A power of 2 in `[4096, 2^32)` is `2^k` with `12 <= k <= 31`, so `4096` divides it. -/
+private theorem kimg_pow2_align_range (k : Nat) (h1 : 4096 <= (2 : Int) ^ k) (h2 : (2 : Int) ^ k < 4294967296) :
+    12 <= k /\ k <= 31 /\ (4096 : Int) ∣ 2 ^ k := by
+  have hk1 : 12 <= k := by
+    false_or_by_contra
+    have := kpow2_mono k 11 (by omega)
+    have : (2 : Int) ^ 11 = 2048 := by decide
+    omega
+  have hk2 : k <= 31 := by
+    false_or_by_contra
+    have := kpow2_mono 32 k (by omega)
+    have : (2 : Int) ^ 32 = 4294967296 := by decide
+    omega
+  refine .intro hk1 (.intro hk2 ?_)
+  rw [show (4096 : Int) = 2 ^ 12 by decide]; exact kpow2_dvd 12 k hk1
+
+private theorem kdite_ok {c : Prop} [Decidable c] {e r : Int} (he : e < 0)
+    (h : (if _h : c then e else r) = 0) : Not c /\ r = 0 := by
+  by_cases hc : c
+  . simp only [hc, reduceDIte] at h; omega
+  . simp only [hc, reduceDIte] at h; exact .intro hc h
+
+private theorem kor_false {a : Prop} [Decidable a] {b : Bool}
+    (h : Not ((if _h : a then true else b) = true)) : Not a /\ b = false := by
+  by_cases ha : a
+  . simp only [ha, reduceDIte, not_true_eq_false] at h
+  . simp only [ha, reduceDIte, Bool.not_eq_true] at h; exact .intro ha h
+
+private theorem kor_false' {a : Prop} [Decidable a] {b : Bool}
+    (h : (if _h : a then true else b) = false) : Not a /\ b = false := by
+  by_cases ha : a
+  . simp only [ha, reduceDIte, Bool.true_eq_false] at h
+  . simp only [ha, reduceDIte] at h; exact .intro ha h
+
+private theorem kand_false {a : Prop} [Decidable a] {b : Bool}
+    (h : (if _h : a then b else false) = false) : a -> b = false := by
+  intro ha; simp only [ha, reduceDIte] at h; exact h
+
+private theorem kbang_false {b : Bool} (h : (!b) = false) : b = true := by
+  cases b <;> simp_all
+
+private theorem kbang_not {b : Bool} (h : Not ((!b) = true)) : b = true := by
+  cases b <;> simp_all
+
+/-- Accepted PT_LOAD limbs: `1 <= p_memsz`, `p_filesz <= p_memsz`, in-file range, `p_align` a power of 2
+    in `[2^12, 2^32)`, `p_offset % p_align = p_vaddr % p_align` on the low limbs (hence the 4 KiB
+    congruence `p_offset % 4096 = p_vaddr % 4096`), `p_paddr % 4096 = p_vaddr % 4096`, and W^X
+    (`p_flags <= 7`, never `PF_W` and `PF_X`). -/
+theorem kimg_load_file_rc_sound (n pf ohi olo vlo plo fhi flo mhi mlo ahi alo : Int)
+    (hfl : kLimb flo) (hml : kLimb mlo) (hmh : 0 <= mhi) (hal : kLimb alo)
+    (h : elf_checked_kimg_load_file_rc_typed n pf ohi olo vlo plo fhi flo mhi mlo ahi alo = 0) :
+    1 <= kU64 mhi mlo /\ kU64 fhi flo <= kU64 mhi mlo /\ kU64 ohi olo + kU64 fhi flo <= n /\
+    ahi = 0 /\ 4096 <= alo /\ (exists k : Nat, 12 <= k /\ k <= 31 /\ alo = 2 ^ k) /\
+    olo % alo = vlo % alo /\ plo % 4096 = vlo % 4096 /\ olo % 4096 = vlo % 4096 /\
+    pf <= 7 /\ Not (pf / 2 % 2 = 1 /\ pf % 2 = 1) := by
+  unfold elf_checked_kimg_load_file_rc_typed at h
+  have c6 := (kdite_ok (by decide) h).1
+  replace h := (kdite_ok (by decide) h).2
+  have c7 := (kdite_ok (by decide) h).1
+  replace h := (kdite_ok (by decide) h).2
+  have c8 := (kdite_ok (by decide) h).1
+  replace h := (kdite_ok (by decide) h).2
+  have c9 := (kdite_ok (by decide) h).1
+  have c6a := (kor_false c6).1
+  have c6b := (kor_false c6).2
+  have hle := (kimg_le_spec fhi flo mhi mlo hfl hml).1 (kbang_false c6b)
+  have hfile := (kimg_file_in_spec n ohi olo fhi flo).1 (kbang_not c7)
+  have c8a := (kor_false c8).1
+  replace c8 := (kor_false c8).2
+  have c8b := (kor_false' c8).1
+  replace c8 := (kor_false' c8).2
+  have c8c := (kor_false' c8).1
+  replace c8 := (kor_false' c8).2
+  have c8d := kbang_not (kor_false' c8).1
+  have c8e := kbang_false (kor_false' c8).2
+  have hpow := (elf64_pow2_iff_exact_pow2 alo).1 (kbang_not c8c)
+  have c9a := (kor_false c9).1
+  have c9b := (kor_false c9).2
+  have c9c := kand_false c9b
+  rw [kimg_bit1_spec, kimg_bit2_spec] at c9c
+  simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not,
+    Decidable.not_not, alien_fmod_pos_eq _ 4096 (by omega)] at c6a c8a c8b c8e c9c
+  have ha0 : 0 <= alo := by omega
+  simp only [decide_eq_true_eq, alien_fmod_pos_eq _ alo ha0] at c8d
+  unfold kLimb at hfl hml hal
+  have hk : exists k : Nat, 12 <= k /\ k <= 31 /\ alo = 2 ^ k := by
+    cases hpow with
+    | intro k hk =>
+      have hr := kimg_pow2_align_range k (by omega) (by omega)
+      exact .intro k (.intro hr.1 (.intro hr.2.1 hk.2))
+  have h4k : olo % 4096 = vlo % 4096 := by
+    cases hk with
+    | intro k hk =>
+      have hd := (kimg_pow2_align_range k (by omega) (by omega)).2.2
+      rw [<- hk.2.2] at hd
+      rw [<- Int.emod_emod_of_dvd olo hd, <- Int.emod_emod_of_dvd vlo hd, c8d]
+  refine .intro ?_ (.intro hle (.intro hfile (.intro c8a (.intro (by omega) (.intro hk
+    (.intro c8d (.intro c8e (.intro h4k (.intro (by omega) ?_)))))))))
+  . unfold kU64; by_cases hm0 : mhi = 0
+    . have : Not (mlo = 0) := fun h0 => c6a (.intro hm0 h0)
+      omega
+    . omega
+  . intro hwx; exact absurd hwx.2 (by simpa using c9c hwx.1)
+
+
+private theorem kor_true {a : Prop} [Decidable a] {b : Bool}
+    (h : (if _h : a then true else b) = true) : a \/ b = true := by
+  by_cases ha : a
+  . exact .inl ha
+  . simp only [ha, reduceDIte] at h; exact .inr h
+
+private theorem kand_true {a : Prop} [Decidable a] {b : Bool}
+    (h : (if _h : a then b else false) = true) : a /\ b = true := by
+  by_cases ha : a
+  . simp only [ha, reduceDIte] at h; exact .intro ha h
+  . simp only [ha, reduceDIte, Bool.false_eq_true] at h
+
+/-- Accepted page spans: no 64-bit wrap (`last <= 2^52 - 1`), VA inside one canonical half,
+    PA inside the low physical range starting at page 1. -/
+theorem kimg_load_span_rc_sound (mach vs vl ps pl : Int)
+    (h : elf_checked_kimg_load_span_rc_typed mach vs vl ps pl = 0) :
+    vl <= 4503599627370495 /\ ((1 <= vs /\ vl <= elf_checked_kimg_low_max_page_typed mach) \/
+      elf_checked_kimg_high_min_page_typed mach <= vs) /\ pl <= 4503599627370495 /\ 1 <= ps /\
+    pl <= elf_checked_kimg_low_max_page_typed mach := by
+  unfold elf_checked_kimg_load_span_rc_typed at h
+  have c10 := (kdite_ok (by decide) h).1
+  replace h := (kdite_ok (by decide) h).2
+  have c11 := (kdite_ok (by decide) h).1
+  replace h := (kdite_ok (by decide) h).2
+  have c12 := (kdite_ok (by decide) h).1
+  replace h := (kdite_ok (by decide) h).2
+  have c13 := (kdite_ok (by decide) h).1
+  have c11' := kor_true (kbang_not c11)
+  have c13' : 1 <= ps /\ pl <= elf_checked_kimg_low_max_page_typed mach := by simpa using c13
+  simp only [elf_checked_kimg_max_page_typed] at c10 c12
+  refine .intro (by omega) (.intro ?_ (.intro (by omega) c13'))
+  rcases c11' with hl | hh
+  . have h1 := (kand_true hl).1
+    have h2 := (kand_true hl).2
+    exact .inl (.intro (by omega) (of_decide_eq_true h2))
+  . exact .inr (of_decide_eq_true hh)
+
+/-- Accepted PT_LOAD pairs share no virtual page and no physical page. -/
+theorem kimg_pair_rc_sound (vs1 vl1 ps1 pl1 vs2 vl2 ps2 pl2 : Int)
+    (h : elf_checked_kimg_pair_rc_typed vs1 vl1 ps1 pl1 vs2 vl2 ps2 pl2 = 0) :
+    (vl1 < vs2 \/ vl2 < vs1) /\ (pl1 < ps2 \/ pl2 < ps1) := by
+  unfold elf_checked_kimg_pair_rc_typed at h
+  have c14 := (kdite_ok (by decide) h).1
+  replace h := (kdite_ok (by decide) h).2
+  have c15 := (kdite_ok (by decide) h).1
+  simp only [Bool.and_eq_true, decide_eq_true_eq, not_and, Int.not_le] at c14 c15
+  omega
+
+private theorem kdite_le {c : Prop} [Decidable c] {e r : Int} (he : e <= 0) (hr : r <= 0) :
+    (if _h : c then e else r) <= 0 := by
+  by_cases hc : c
+  . simp only [hc, reduceDIte]; exact he
+  . simp only [hc, reduceDIte]; exact hr
+
+private theorem kimg_pair_rc_nonpos (vs1 vl1 ps1 pl1 vs2 vl2 ps2 pl2 : Int) :
+    elf_checked_kimg_pair_rc_typed vs1 vl1 ps1 pl1 vs2 vl2 ps2 pl2 <= 0 := by
+  unfold elf_checked_kimg_pair_rc_typed
+  repeat (first | apply kdite_le (by decide) | exact Int.le_refl 0)
+
+private theorem kimg_load_file_rc_nonpos (n pf ohi olo vlo plo fhi flo mhi mlo ahi alo : Int) :
+    elf_checked_kimg_load_file_rc_typed n pf ohi olo vlo plo fhi flo mhi mlo ahi alo <= 0 := by
+  unfold elf_checked_kimg_load_file_rc_typed
+  repeat (first | apply kdite_le (by decide) | exact Int.le_refl 0)
+
+private theorem kimg_load_span_rc_nonpos (mach vs vl ps pl : Int) :
+    elf_checked_kimg_load_span_rc_typed mach vs vl ps pl <= 0 := by
+  unfold elf_checked_kimg_load_span_rc_typed
+  repeat (first | apply kdite_le (by decide) | exact Int.le_refl 0)
+
+private theorem kimg_pair_scan_nonpos (buf : List Int) (base vs vl ps pl : Int) :
+    forall (m : Nat) (j rem : Int) (hrem : rem >= 0), rem = m ->
+      elf_checked_kimg_pair_scan_typed buf base j vs vl ps pl rem hrem <= 0 := by
+  intro m
+  induction m with
+  | zero =>
+    intro j rem hrem hm
+    rw [elf_checked_kimg_pair_scan_typed]; simp only [show rem <= 0 by omega, reduceDIte]; omega
+  | succ m ih =>
+    intro j rem hrem hm
+    rw [elf_checked_kimg_pair_scan_typed]
+    simp only [show Not (rem <= 0) by omega, reduceDIte]
+    split
+    . exact ih (j + 1) (rem - 1) (by omega) (by omega)
+    . split
+      . omega
+      . exact ih (j + 1) (rem - 1) (by omega) (by omega)
+
+/-- `kimg-pair-scan = 0` implies `kimg-pair-rc = 0` against every PT_LOAD in `[j, j + rem)`. -/
+theorem kimg_pair_scan_sound (buf : List Int) (base vs vl ps pl : Int) :
+    forall (m : Nat) (j rem : Int) (hrem : rem >= 0), rem = m ->
+      elf_checked_kimg_pair_scan_typed buf base j vs vl ps pl rem hrem = 0 ->
+      forall k : Int, j <= k -> k < j + rem -> elf_checked_kimg_u32_typed buf base k 0 = 1 ->
+        elf_checked_kimg_pair_rc_typed (elf_checked_kimg_seg_vs_typed buf base k)
+          (elf_checked_kimg_seg_vl_typed buf base k) (elf_checked_kimg_seg_ps_typed buf base k)
+          (elf_checked_kimg_seg_pl_typed buf base k) vs vl ps pl = 0 := by
+  intro m
+  induction m with
+  | zero => intro j rem hrem hm h k hk1 hk2; omega
+  | succ m ih =>
+    intro j rem hrem hm h k hk1 hk2 hload
+    rw [elf_checked_kimg_pair_scan_typed] at h
+    simp only [show Not (rem <= 0) by omega, reduceDIte] at h
+    by_cases hj : elf_checked_kimg_u32_typed buf base j 0 = 1
+    . simp only [hj, decide_true, Bool.not_true, Bool.false_eq_true, reduceDIte] at h
+      by_cases hrc : elf_checked_kimg_pair_rc_typed (elf_checked_kimg_seg_vs_typed buf base j)
+          (elf_checked_kimg_seg_vl_typed buf base j) (elf_checked_kimg_seg_ps_typed buf base j)
+          (elf_checked_kimg_seg_pl_typed buf base j) vs vl ps pl < 0
+      . simp only [hrc, reduceDIte] at h; omega
+      . simp only [hrc, reduceDIte] at h
+        by_cases hkj : k = j
+        . subst hkj
+          have := kimg_pair_rc_nonpos (elf_checked_kimg_seg_vs_typed buf base k)
+            (elf_checked_kimg_seg_vl_typed buf base k) (elf_checked_kimg_seg_ps_typed buf base k)
+            (elf_checked_kimg_seg_pl_typed buf base k) vs vl ps pl
+          omega
+        . exact ih (j + 1) (rem - 1) (by omega) (by omega) h k (by omega) (by omega) hload
+    . simp only [hj, decide_false, Bool.not_false, reduceDIte] at h
+      have hkj : Ne k j := fun e => hj (by rw [<- e]; exact hload)
+      exact ih (j + 1) (rem - 1) (by omega) (by omega) h k (by omega) (by omega) hload
+
+
+private theorem kimg_phdr_rc_nonpos (buf : List Int) (base n mach i : Int) :
+    elf_checked_kimg_phdr_rc_typed buf base n mach i <= 0 := by
+  unfold elf_checked_kimg_phdr_rc_typed
+  split
+  . exact Int.le_refl 0
+  . dsimp only
+    split
+    . omega
+    . split
+      . omega
+      . split
+        . exact kimg_pair_scan_nonpos buf base _ _ _ _ i.toNat 0 i _ (by omega)
+        . exact Int.le_refl 0
+
+/-- An accepted PT_LOAD passes the file and span checks and is page-disjoint from every earlier PT_LOAD. -/
+theorem kimg_phdr_rc_sound (buf : List Int) (base n mach i : Int)
+    (h : elf_checked_kimg_phdr_rc_typed buf base n mach i = 0)
+    (hl : elf_checked_kimg_u32_typed buf base i 0 = 1) :
+    elf_checked_kimg_load_file_rc_typed n (elf_checked_kimg_u32_typed buf base i 4)
+      (elf_checked_kimg_u32_typed buf base i 12) (elf_checked_kimg_u32_typed buf base i 8)
+      (elf_checked_kimg_u32_typed buf base i 16) (elf_checked_kimg_u32_typed buf base i 24)
+      (elf_checked_kimg_u32_typed buf base i 36)
+      (elf_checked_kimg_u32_typed buf base i 32) (elf_checked_kimg_u32_typed buf base i 44)
+      (elf_checked_kimg_u32_typed buf base i 40) (elf_checked_kimg_u32_typed buf base i 52)
+      (elf_checked_kimg_u32_typed buf base i 48) = 0 /\
+    elf_checked_kimg_load_span_rc_typed mach (elf_checked_kimg_seg_vs_typed buf base i)
+      (elf_checked_kimg_seg_vl_typed buf base i) (elf_checked_kimg_seg_ps_typed buf base i)
+      (elf_checked_kimg_seg_pl_typed buf base i) = 0 /\
+    (forall k : Int, 0 <= k -> k < i -> elf_checked_kimg_u32_typed buf base k 0 = 1 ->
+      elf_checked_kimg_pair_rc_typed (elf_checked_kimg_seg_vs_typed buf base k)
+        (elf_checked_kimg_seg_vl_typed buf base k) (elf_checked_kimg_seg_ps_typed buf base k)
+        (elf_checked_kimg_seg_pl_typed buf base k) (elf_checked_kimg_seg_vs_typed buf base i)
+        (elf_checked_kimg_seg_vl_typed buf base i) (elf_checked_kimg_seg_ps_typed buf base i)
+        (elf_checked_kimg_seg_pl_typed buf base i) = 0) := by
+  unfold elf_checked_kimg_phdr_rc_typed at h
+  simp only [hl, decide_true, Bool.not_true, Bool.false_eq_true, reduceDIte] at h
+  generalize hf : elf_checked_kimg_load_file_rc_typed n (elf_checked_kimg_u32_typed buf base i 4)
+      (elf_checked_kimg_u32_typed buf base i 12) (elf_checked_kimg_u32_typed buf base i 8)
+      (elf_checked_kimg_u32_typed buf base i 16) (elf_checked_kimg_u32_typed buf base i 24)
+      (elf_checked_kimg_u32_typed buf base i 36)
+      (elf_checked_kimg_u32_typed buf base i 32) (elf_checked_kimg_u32_typed buf base i 44)
+      (elf_checked_kimg_u32_typed buf base i 40) (elf_checked_kimg_u32_typed buf base i 52)
+      (elf_checked_kimg_u32_typed buf base i 48) = frc at h
+  have hfn : frc <= 0 := by rw [<- hf]; exact kimg_load_file_rc_nonpos _ _ _ _ _ _ _ _ _ _ _ _
+  generalize hs : elf_checked_kimg_load_span_rc_typed mach (elf_checked_kimg_seg_vs_typed buf base i)
+      (elf_checked_kimg_seg_vl_typed buf base i) (elf_checked_kimg_seg_ps_typed buf base i)
+      (elf_checked_kimg_seg_pl_typed buf base i) = src at h
+  have hsn : src <= 0 := by rw [<- hs]; exact kimg_load_span_rc_nonpos _ _ _ _ _
+  by_cases hf0 : frc < 0
+  . simp only [hf0, reduceDIte] at h; omega
+  . simp only [hf0, reduceDIte] at h
+    by_cases hs0 : src < 0
+    . simp only [hs0, reduceDIte] at h; omega
+    . simp only [hs0, reduceDIte] at h
+      refine .intro (by omega) (.intro (by omega) ?_)
+      intro k hk0 hki hkl
+      by_cases hi0 : i > 0
+      . simp only [hi0, reduceDIte] at h
+        exact kimg_pair_scan_sound buf base _ _ _ _ i.toNat 0 i _ (by omega) h k hk0 (by omega) hkl
+      . omega
+
+private theorem kimg_scan_nonpos (buf : List Int) (base n mach phnum ehi elo : Int) :
+    forall (m : Nat) (i rem : Int) (eok : Bool) (hrem : rem >= 0), rem = m ->
+      elf_checked_kimg_scan_typed buf base n mach phnum i ehi elo eok rem hrem <= 0 := by
+  intro m
+  induction m with
+  | zero =>
+    intro i rem eok hrem hm
+    rw [elf_checked_kimg_scan_typed]
+    split
+    . split <;> omega
+    . simp only [show rem <= 0 by omega, reduceDIte]; omega
+  | succ m ih =>
+    intro i rem eok hrem hm
+    rw [elf_checked_kimg_scan_typed]
+    split
+    . split <;> omega
+    . simp only [show Not (rem <= 0) by omega, reduceDIte]
+      split
+      . omega
+      . exact ih (i + 1) (rem - 1) _ (by omega) (by omega)
+
+/-- `kimg-scan = 0` implies every remaining PHDR is accepted and some executable PT_LOAD holds the entry. -/
+theorem kimg_scan_sound (buf : List Int) (base n mach phnum ehi elo : Int) :
+    forall (m : Nat) (i rem : Int) (eok : Bool) (hrem : rem >= 0), rem = m ->
+      elf_checked_kimg_scan_typed buf base n mach phnum i ehi elo eok rem hrem = 0 ->
+      (forall k : Int, i <= k -> k < phnum -> elf_checked_kimg_phdr_rc_typed buf base n mach k = 0) /\
+      (eok = true \/ exists k : Int, i <= k /\ k < phnum /\
+        elf_checked_kimg_entry_in_p_typed buf base k ehi elo = true) := by
+  intro m
+  induction m with
+  | zero =>
+    intro i rem eok hrem hm h
+    rw [elf_checked_kimg_scan_typed] at h
+    by_cases hi : i >= phnum
+    . simp only [hi, reduceDIte] at h
+      cases eok
+      . simp only [Bool.false_eq_true, reduceDIte] at h; omega
+      . exact .intro (fun k hk1 hk2 => by omega) (.inl rfl)
+    . simp only [hi, show rem <= 0 by omega, reduceDIte] at h; omega
+  | succ m ih =>
+    intro i rem eok hrem hm h
+    rw [elf_checked_kimg_scan_typed] at h
+    by_cases hi : i >= phnum
+    . simp only [hi, reduceDIte] at h
+      cases eok
+      . simp only [Bool.false_eq_true, reduceDIte] at h; omega
+      . exact .intro (fun k hk1 hk2 => by omega) (.inl rfl)
+    . simp only [hi, show Not (rem <= 0) by omega, reduceDIte] at h
+      have hpn := kimg_phdr_rc_nonpos buf base n mach i
+      by_cases hrc : elf_checked_kimg_phdr_rc_typed buf base n mach i < 0
+      . simp only [hrc, reduceDIte] at h; omega
+      . simp only [hrc, reduceDIte] at h
+        have hf16 := ih (i + 1) (rem - 1) _ (by omega) (by omega) h
+        have hall := hf16.1
+        have hent := hf16.2
+        clear hf16
+        refine .intro ?_ ?_
+        . intro k hk1 hk2
+          by_cases hki : k = i
+          . subst hki; omega
+          . exact hall k (by omega) hk2
+        . cases eok
+          . simp only [Bool.false_eq_true, reduceDIte] at hent
+            rcases hent with he | hex
+            . exact .inr (.intro i (.intro (Int.le_refl i) (.intro (by omega) he)))
+            . exact hex.elim (fun k hk => .inr (.intro k (.intro (by omega) hk.2)))
+          . exact .inl rfl
+
+
+/-- Every little-endian `read-u16` result is non-negative. -/
+theorem kimg_read_u16_nonneg (buf : List Int) (off : Int) :
+    0 <= elf_checked_read_u16_typed buf off false := by
+  unfold elf_checked_read_u16_typed
+  have h0 := get_u8_in_byte_range buf off
+  have h1 := get_u8_in_byte_range buf (off + 1)
+  simp only [Bool.false_eq_true, reduceDIte]; omega
+
+private theorem kimg_ehdr_rc_nonpos (buf : List Int) (pos n : Int) :
+    elf_checked_kimg_ehdr_rc_typed buf pos n <= 0 := by
+  unfold elf_checked_kimg_ehdr_rc_typed
+  dsimp only
+  repeat (first | apply kdite_le (by decide) | exact Int.le_refl 0)
+
+/-- `kimg-ehdr-rc = 0` implies the exact kernel Elf64_Ehdr field constraints. -/
+theorem kimg_ehdr_rc_sound (buf : List Int) (pos n : Int)
+    (h : elf_checked_kimg_ehdr_rc_typed buf pos n = 0) :
+    64 <= n /\ elf_checked_ident_ok_p_typed buf pos false = true /\
+    elf_checked_read_u16_typed buf (pos + 16) false = 2 /\
+    (elf_checked_read_u16_typed buf (pos + 18) false = 62 \/ elf_checked_read_u16_typed buf (pos + 18) false = 183) /\
+    elf_checked_read_u32_typed buf (pos + 20) false = 1 /\
+    elf_checked_read_u16_typed buf (pos + 52) false = 64 /\ elf_checked_read_u16_typed buf (pos + 54) false = 56 /\
+    1 <= elf_checked_read_u16_typed buf (pos + 56) false /\ elf_checked_read_u16_typed buf (pos + 56) false <= 64 /\
+    elf_checked_read_u32_typed buf (pos + 36) false = 0 /\ 64 <= elf_checked_read_u32_typed buf (pos + 32) false /\
+    elf_checked_read_u32_typed buf (pos + 32) false + elf_checked_read_u16_typed buf (pos + 56) false * 56 <= n := by
+  unfold elf_checked_kimg_ehdr_rc_typed at h
+  dsimp only at h
+  have c2 := (kdite_ok (by decide) h).1
+  replace h := (kdite_ok (by decide) h).2
+  have c3 := (kdite_ok (by decide) h).1
+  replace h := (kdite_ok (by decide) h).2
+  have c4 := (kdite_ok (by decide) h).1
+  replace h := (kdite_ok (by decide) h).2
+  have c5 := (kdite_ok (by decide) h).1
+  have c2a := (kor_false c2).1
+  have c2b := (kor_false c2).2
+  have c3a := (kor_false c3).1
+  replace c3 := (kor_false c3).2
+  have c3b := (kor_false' c3).1
+  have c3c := (kor_false' c3).2
+  have c4a := (kor_false c4).1
+  replace c4 := (kor_false c4).2
+  have c4b := (kor_false' c4).1
+  replace c4 := (kor_false' c4).2
+  have c4c := (kor_false' c4).1
+  have c4d := (kor_false' c4).2
+  have hm := kbang_not c3b
+  simp only [elf_checked_kimg_machine_ok_p_typed, Bool.or_eq_true, decide_eq_true_eq] at hm
+  simp only [Bool.not_eq_true', decide_eq_false_iff_not, Decidable.not_not, Bool.or_eq_true,
+    decide_eq_true_eq, not_or, Int.not_lt, Int.not_le, Bool.not_eq_false', Bool.not_eq_true]
+    at c2b c3a c3c c4a c4b c4d c5
+  refine .intro (by omega) (.intro c2b (.intro c3a (.intro hm (.intro c3c (.intro c4a (.intro c4b
+    (.intro (by omega) (.intro (by omega) ?_))))))))
+  omega
+
+
+/-- A non-negative `elf64-validate-kernel-image` result is exactly `n` and implies an in-bounds span,
+    an accepted header, and a zero `kimg-scan` over all `e_phnum` PHDRs. -/
+theorem kimg_accept_core (buf : List Int) (pos n : Int)
+    (h : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) :
+    elf_checked_elf64_validate_kernel_image_typed buf pos n = n /\
+    elf_checked_check_span_typed (aU8VecLenTyped buf) pos n = true /\
+    elf_checked_kimg_ehdr_rc_typed buf pos n = 0 /\
+    elf_checked_kimg_scan_typed buf (pos + elf_checked_read_u32_typed buf (pos + 32) false) n
+      (elf_checked_read_u16_typed buf (pos + 18) false) (elf_checked_read_u16_typed buf (pos + 56) false) 0
+      (elf_checked_read_u32_typed buf (pos + 28) false) (elf_checked_read_u32_typed buf (pos + 24) false) false
+      (elf_checked_read_u16_typed buf (pos + 56) false) (kimg_read_u16_nonneg buf (pos + 56)) = 0 := by
+  have hen := kimg_ehdr_rc_nonpos buf pos n
+  have hsn := kimg_scan_nonpos buf (pos + elf_checked_read_u32_typed buf (pos + 32) false) n
+      (elf_checked_read_u16_typed buf (pos + 18) false) (elf_checked_read_u16_typed buf (pos + 56) false)
+      (elf_checked_read_u32_typed buf (pos + 28) false) (elf_checked_read_u32_typed buf (pos + 24) false)
+      (elf_checked_read_u16_typed buf (pos + 56) false).toNat 0 (elf_checked_read_u16_typed buf (pos + 56) false)
+      false (kimg_read_u16_nonneg buf (pos + 56)) (by have := kimg_read_u16_nonneg buf (pos + 56); omega)
+  unfold elf_checked_elf64_validate_kernel_image_typed at h |-
+  by_cases hs : elf_checked_check_span_typed (aU8VecLenTyped buf) pos n = true
+  . simp only [hs, Bool.not_true, Bool.false_eq_true, reduceDIte] at h |-
+    by_cases he : elf_checked_kimg_ehdr_rc_typed buf pos n < 0
+    . simp only [he, reduceDIte] at h; omega
+    . simp only [he, reduceDIte] at h |-
+      by_cases hp : elf_checked_read_u16_typed buf (pos + 56) false < 1
+      . simp only [hp, reduceDIte] at h; omega
+      . simp only [hp, reduceDIte] at h |-
+        by_cases hr : elf_checked_kimg_scan_typed buf (pos + elf_checked_read_u32_typed buf (pos + 32) false) n
+            (elf_checked_read_u16_typed buf (pos + 18) false) (elf_checked_read_u16_typed buf (pos + 56) false) 0
+            (elf_checked_read_u32_typed buf (pos + 28) false) (elf_checked_read_u32_typed buf (pos + 24) false)
+            false (elf_checked_read_u16_typed buf (pos + 56) false) (by omega) < 0
+        . simp only [hr, reduceDIte] at h; omega
+        . simp only [hr, reduceDIte]
+          exact .intro trivial (.intro trivial (.intro (by omega) (by omega)))
+  . simp only [hs, Bool.not_false, reduceDIte] at h; omega
+
+
+/-- Start `pos + e_phoff` of the kernel image PHDR table (`e_phoff` low limb; its high limb is proved `0`). -/
+def kBase (buf : List Int) (pos : Int) : Int := pos + elf_checked_read_u32_typed buf (pos + 32) false
+
+/-- `e_phnum` of the kernel image at `pos`. -/
+def kPhnum (buf : List Int) (pos : Int) : Int := elf_checked_read_u16_typed buf (pos + 56) false
+
+/-- `e_machine` of the kernel image at `pos`. -/
+def kMach (buf : List Int) (pos : Int) : Int := elf_checked_read_u16_typed buf (pos + 18) false
+
+/-- Full unsigned 64-bit `e_entry` from its two 32-bit little-endian limbs. -/
+def kEntry (buf : List Int) (pos : Int) : Int :=
+  kU64 (elf_checked_read_u32_typed buf (pos + 28) false) (elf_checked_read_u32_typed buf (pos + 24) false)
+
+/-- Full unsigned 64-bit PHDR field at byte `fo` of PHDR `i` from its two 32-bit limbs
+    (`fo` = 8 `p_offset`, 16 `p_vaddr`, 24 `p_paddr`, 32 `p_filesz`, 40 `p_memsz`, 48 `p_align`). -/
+def kFld (buf : List Int) (base i fo : Int) : Int :=
+  kU64 (elf_checked_kimg_u32_typed buf base i (fo + 4)) (elf_checked_kimg_u32_typed buf base i fo)
+
+/-- PHDR `i` of the kernel image at `pos` is a `PT_LOAD` (`p_type = 1`). -/
+def kLoad (buf : List Int) (pos i : Int) : Prop :=
+  0 <= i /\ i < kPhnum buf pos /\ elf_checked_kimg_u32_typed buf (kBase buf pos) i 0 = 1
+
+private theorem kfld_range (buf : List Int) (base i fo : Int) :
+    0 <= kFld buf base i fo /\ kFld buf base i fo < 18446744073709551616 := by
+  have h1 := kimg_u32_limb buf base i (fo + 4)
+  have h2 := kimg_u32_limb buf base i fo
+  unfold kLimb at h1 h2; unfold kFld kU64; omega
+
+private theorem kimg_seg_pages (buf : List Int) (base i : Int) :
+    elf_checked_kimg_seg_vs_typed buf base i = kFld buf base i 16 / 4096 /\
+    elf_checked_kimg_seg_vl_typed buf base i = (kFld buf base i 16 + kFld buf base i 40 - 1) / 4096 /\
+    elf_checked_kimg_seg_ps_typed buf base i = kFld buf base i 24 / 4096 /\
+    elf_checked_kimg_seg_pl_typed buf base i = (kFld buf base i 24 + kFld buf base i 40 - 1) / 4096 := by
+  unfold elf_checked_kimg_seg_vs_typed elf_checked_kimg_seg_vl_typed elf_checked_kimg_seg_ps_typed
+    elf_checked_kimg_seg_pl_typed kFld
+  rw [kimg_page_spec _ _ (kimg_u32_limb buf base i 16), kimg_page_spec _ _ (kimg_u32_limb buf base i 24),
+    kimg_last_page_spec, kimg_last_page_spec]
+  exact .intro rfl (.intro rfl (.intro rfl rfl))
+
+private theorem kimg_scan_all (buf : List Int) (pos n : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) :
+    (forall k : Int, 0 <= k -> k < kPhnum buf pos ->
+      elf_checked_kimg_phdr_rc_typed buf (kBase buf pos) n (kMach buf pos) k = 0) /\
+    (exists k : Int, 0 <= k /\ k < kPhnum buf pos /\ elf_checked_kimg_entry_in_p_typed buf (kBase buf pos) k
+      (elf_checked_read_u32_typed buf (pos + 28) false) (elf_checked_read_u32_typed buf (pos + 24) false) = true) := by
+  have hf27 := kimg_accept_core buf pos n hacc
+  have hscan := hf27.2.2.2
+  clear hf27
+  have hp := kimg_read_u16_nonneg buf (pos + 56)
+  have hf28 := kimg_scan_sound buf _ n _ _ _ _ (elf_checked_read_u16_typed buf (pos + 56) false).toNat
+    0 _ false _ (by omega) hscan
+  have hall := hf28.1
+  have hent := hf28.2
+  clear hf28
+  refine .intro hall ?_
+  rcases hent with he | he
+  . exact absurd he (by decide)
+  . exact he
+
+private theorem kimg_load_rcs (buf : List Int) (pos n i : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
+    let base := kBase buf pos
+    elf_checked_kimg_load_file_rc_typed n (elf_checked_kimg_u32_typed buf base i 4)
+      (elf_checked_kimg_u32_typed buf base i 12) (elf_checked_kimg_u32_typed buf base i 8)
+      (elf_checked_kimg_u32_typed buf base i 16) (elf_checked_kimg_u32_typed buf base i 24)
+      (elf_checked_kimg_u32_typed buf base i 36)
+      (elf_checked_kimg_u32_typed buf base i 32) (elf_checked_kimg_u32_typed buf base i 44)
+      (elf_checked_kimg_u32_typed buf base i 40) (elf_checked_kimg_u32_typed buf base i 52)
+      (elf_checked_kimg_u32_typed buf base i 48) = 0 /\
+    elf_checked_kimg_load_span_rc_typed (kMach buf pos) (elf_checked_kimg_seg_vs_typed buf base i)
+      (elf_checked_kimg_seg_vl_typed buf base i) (elf_checked_kimg_seg_ps_typed buf base i)
+      (elf_checked_kimg_seg_pl_typed buf base i) = 0 := by
+  have hf29 := hl
+  have h0 := hf29.1
+  have h1 := hf29.2.1
+  have h2 := hf29.2.2
+  clear hf29
+  have hph := (kimg_scan_all buf pos n hacc).1 i h0 h1
+  have hf30 := kimg_phdr_rc_sound buf _ n _ i hph h2
+  have hf := hf30.1
+  have hs := hf30.2.1
+  clear hf30
+  exact .intro hf hs
+
+private theorem kimg_load_file_facts (buf : List Int) (pos n i : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
+    let base := kBase buf pos
+    let pf := elf_checked_kimg_u32_typed buf base i 4
+    1 <= kFld buf base i 40 /\ kFld buf base i 32 <= kFld buf base i 40 /\
+    kFld buf base i 8 + kFld buf base i 32 <= n /\
+    elf_checked_kimg_u32_typed buf base i 52 = 0 /\ 4096 <= elf_checked_kimg_u32_typed buf base i 48 /\
+    (exists k : Nat, 12 <= k /\ k <= 31 /\ elf_checked_kimg_u32_typed buf base i 48 = 2 ^ k) /\
+    elf_checked_kimg_u32_typed buf base i 8 % elf_checked_kimg_u32_typed buf base i 48 =
+      elf_checked_kimg_u32_typed buf base i 16 % elf_checked_kimg_u32_typed buf base i 48 /\
+    elf_checked_kimg_u32_typed buf base i 24 % 4096 = elf_checked_kimg_u32_typed buf base i 16 % 4096 /\
+    elf_checked_kimg_u32_typed buf base i 8 % 4096 = elf_checked_kimg_u32_typed buf base i 16 % 4096 /\
+    pf <= 7 /\ Not (pf / 2 % 2 = 1 /\ pf % 2 = 1) := by
+  have hf := (kimg_load_rcs buf pos n i hacc hl).1
+  have := kimg_load_file_rc_sound _ _ _ _ _ _ _ _ _ _ _ _ (kimg_u32_limb _ _ _ _) (kimg_u32_limb _ _ _ _)
+    (kimg_u32_limb _ _ _ _).1 (kimg_u32_limb _ _ _ _) hf
+  exact this
+
+
+/-- Valid ELF64 kernel header: in-bounds `n >= 64` image, LE ident, `ET_EXEC`, `EM_X86_64` or `EM_AARCH64`,
+    `e_version = 1`, `e_ehsize = 64`, `e_phentsize = 56`, `1 <= e_phnum <= 64`, and an in-file PHDR table. -/
+theorem elf64_kernel_valid_ehdr (buf : List Int) (pos n : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) :
+    elf_checked_elf64_validate_kernel_image_typed buf pos n = n /\
+    0 <= pos /\ 64 <= n /\ pos + n <= aU8VecLenTyped buf /\
+    elf_checked_ident_ok_p_typed buf pos false = true /\
+    elf_checked_read_u16_typed buf (pos + 16) false = 2 /\ (kMach buf pos = 62 \/ kMach buf pos = 183) /\
+    elf_checked_read_u32_typed buf (pos + 20) false = 1 /\
+    elf_checked_read_u16_typed buf (pos + 52) false = 64 /\ elf_checked_read_u16_typed buf (pos + 54) false = 56 /\
+    1 <= kPhnum buf pos /\ kPhnum buf pos <= 64 /\ elf_checked_read_u32_typed buf (pos + 36) false = 0 /\
+    pos + 64 <= kBase buf pos /\ kBase buf pos + kPhnum buf pos * 56 <= pos + n := by
+  have hf31 := kimg_accept_core buf pos n hacc
+  have hret := hf31.1
+  have hspan := hf31.2.1
+  have hehdr := hf31.2.2.1
+  clear hf31
+  have hf32 := kimg_ehdr_rc_sound buf pos n hehdr
+  have h1 := hf32.1
+  have h2 := hf32.2.1
+  have h3 := hf32.2.2.1
+  have h4 := hf32.2.2.2.1
+  have h5 := hf32.2.2.2.2.1
+  have h6 := hf32.2.2.2.2.2.1
+  have h7 := hf32.2.2.2.2.2.2.1
+  have h8 := hf32.2.2.2.2.2.2.2.1
+  have h9 := hf32.2.2.2.2.2.2.2.2.1
+  have h10 := hf32.2.2.2.2.2.2.2.2.2.1
+  have h11 := hf32.2.2.2.2.2.2.2.2.2.2.1
+  have h12 := hf32.2.2.2.2.2.2.2.2.2.2.2
+  clear hf32
+  simp only [elf_checked_check_span_typed, Bool.and_eq_true, decide_eq_true_eq] at hspan
+  unfold kMach kPhnum kBase
+  exact .intro hret (.intro (by omega) (.intro h1 (.intro (by omega) (.intro h2 (.intro h3 (.intro h4 (.intro h5
+    (.intro h6 (.intro h7 (.intro h8 (.intro h9 (.intro h10 (.intro (by omega) (by omega))))))))))))))
+
+/-- Every accepted PT_LOAD has `1 <= p_memsz` and `p_filesz <= p_memsz` (full 64-bit values). -/
+theorem elf64_kernel_load_filesz_le_memsz (buf : List Int) (pos n i : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
+    1 <= kFld buf (kBase buf pos) i 40 /\ kFld buf (kBase buf pos) i 32 <= kFld buf (kBase buf pos) i 40 := by
+  have hf33 := kimg_load_file_facts buf pos n i hacc hl
+  have h1 := hf33.1
+  have h2 := hf33.2.1
+  clear hf33
+  exact .intro h1 h2
+
+/-- Every accepted PT_LOAD file range `[p_offset, p_offset + p_filesz)` lies inside the image with no wrap. -/
+theorem elf64_kernel_load_file_range (buf : List Int) (pos n i : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
+    0 <= kFld buf (kBase buf pos) i 8 /\ 0 <= kFld buf (kBase buf pos) i 32 /\
+    kFld buf (kBase buf pos) i 8 + kFld buf (kBase buf pos) i 32 <= n := by
+  have hf34 := kimg_load_file_facts buf pos n i hacc hl
+  have h3 := hf34.2.2.1
+  clear hf34
+  exact .intro (kfld_range _ _ _ _).1 (.intro (kfld_range _ _ _ _).1 h3)
+
+/-- Loader alignment: `p_align` is a power of 2 in `[4096, 2^32)`, `p_offset % p_align = p_vaddr % p_align`
+    (System V gABI), `p_paddr % 4096 = p_vaddr % 4096` (equal VA and PA page offsets on 4 KiB MMUs), and
+    the 4 KiB granule congruence `p_offset % 4096 = p_vaddr % 4096`, all on full 64-bit values. -/
+theorem elf64_kernel_load_granule_alignment (buf : List Int) (pos n i : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
+    let base := kBase buf pos
+    4096 <= kFld buf base i 48 /\ kFld buf base i 48 < 4294967296 /\
+    (exists k : Nat, 12 <= k /\ k <= 31 /\ kFld buf base i 48 = 2 ^ k) /\
+    kFld buf base i 8 % kFld buf base i 48 = kFld buf base i 16 % kFld buf base i 48 /\
+    kFld buf base i 24 % 4096 = kFld buf base i 16 % 4096 /\
+    kFld buf base i 8 % 4096 = kFld buf base i 16 % 4096 := by
+  have hf35 := kimg_load_file_facts buf pos n i hacc hl
+  have h4 := hf35.2.2.2.1
+  have h5 := hf35.2.2.2.2.1
+  have hkx := hf35.2.2.2.2.2.1
+  have hoa := hf35.2.2.2.2.2.2.1
+  have hpv := hf35.2.2.2.2.2.2.2.1
+  have h7 := hf35.2.2.2.2.2.2.2.2.1
+  clear hf35
+  dsimp only
+  have hl48 := kimg_u32_limb buf (kBase buf pos) i 48
+  have hl8 := kimg_u32_limb buf (kBase buf pos) i 8
+  have hl16 := kimg_u32_limb buf (kBase buf pos) i 16
+  have hl24 := kimg_u32_limb buf (kBase buf pos) i 24
+  unfold kLimb at hl48 hl8 hl16 hl24
+  have ha : kFld buf (kBase buf pos) i 48 = elf_checked_kimg_u32_typed buf (kBase buf pos) i 48 := by
+    unfold kFld kU64; simp only [show (48 : Int) + 4 = 52 by rfl, h4]; omega
+  cases hkx with
+  | intro k hk =>
+  refine .intro (by omega) (.intro (by omega) (.intro (.intro k (.intro hk.1 (.intro hk.2.1 (ha.trans hk.2.2))))
+    (.intro ?_ (.intro ?_ ?_))))
+  . rw [ha]; unfold kFld kU64
+    rw [hk.2.2, kimg_limb_mod_pow2 _ _ k (by omega), kimg_limb_mod_pow2 _ _ k (by omega), <- hk.2.2]
+    exact hoa
+  . unfold kFld kU64; omega
+  . unfold kFld kU64; omega
+
+/-- W^X per segment: `p_flags <= 7` and never both `PF_W` and `PF_X`. -/
+theorem elf64_kernel_load_wx (buf : List Int) (pos n i : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
+    let pf := elf_checked_kimg_u32_typed buf (kBase buf pos) i 4
+    0 <= pf /\ pf <= 7 /\ Not (pf / 2 % 2 = 1 /\ pf % 2 = 1) := by
+  have hf37 := kimg_load_file_facts buf pos n i hacc hl
+  have h8 := hf37.2.2.2.2.2.2.2.2.2.1
+  have h9 := hf37.2.2.2.2.2.2.2.2.2.2
+  clear hf37
+  exact .intro (kimg_u32_limb _ _ _ _).1 (.intro h8 h9)
+
+private theorem kimg_load_span_facts (buf : List Int) (pos n i : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
+    let base := kBase buf pos
+    let v := kFld buf base i 16
+    let p := kFld buf base i 24
+    let m := kFld buf base i 40
+    (v + m - 1) / 4096 <= 4503599627370495 /\
+    ((1 <= v / 4096 /\ (v + m - 1) / 4096 <= elf_checked_kimg_low_max_page_typed (kMach buf pos)) \/
+      elf_checked_kimg_high_min_page_typed (kMach buf pos) <= v / 4096) /\
+    (p + m - 1) / 4096 <= 4503599627370495 /\ 1 <= p / 4096 /\
+    (p + m - 1) / 4096 <= elf_checked_kimg_low_max_page_typed (kMach buf pos) := by
+  have hs := (kimg_load_rcs buf pos n i hacc hl).2
+  have hf38 := kimg_seg_pages buf (kBase buf pos) i
+  have e1 := hf38.1
+  have e2 := hf38.2.1
+  have e3 := hf38.2.2.1
+  have e4 := hf38.2.2.2
+  clear hf38
+  rw [e1, e2, e3, e4] at hs
+  exact kimg_load_span_rc_sound _ _ _ _ _ hs
+
+/-- Checked 4 KiB page-rounded VA and PA spans cover `[p_vaddr, p_vaddr + p_memsz)` and
+    `[p_paddr, p_paddr + p_memsz)` and end at or below `2^64` (zero 64-bit wraparound). -/
+theorem elf64_kernel_load_rounded_spans_no_wrap (buf : List Int) (pos n i : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
+    let base := kBase buf pos
+    let v := kFld buf base i 16
+    let p := kFld buf base i 24
+    let m := kFld buf base i 40
+    v / 4096 * 4096 <= v /\ v + m <= ((v + m - 1) / 4096 + 1) * 4096 /\
+    ((v + m - 1) / 4096 + 1) * 4096 <= 18446744073709551616 /\
+    p / 4096 * 4096 <= p /\ p + m <= ((p + m - 1) / 4096 + 1) * 4096 /\
+    ((p + m - 1) / 4096 + 1) * 4096 <= 18446744073709551616 := by
+  have hf39 := kimg_load_span_facts buf pos n i hacc hl
+  have h1 := hf39.1
+  have h3 := hf39.2.2.1
+  clear hf39
+  have hm := (elf64_kernel_load_filesz_le_memsz buf pos n i hacc hl).1
+  have hv := kfld_range buf (kBase buf pos) i 16
+  have hp := kfld_range buf (kBase buf pos) i 24
+  dsimp only at h1 h3 |-
+  omega
+
+/-- The page-rounded VA span lies in one canonical 48-bit half without crossing the hole
+    (x86-64: `[4096, 2^47)` or `[0xffff800000000000, 2^64)`;
+    AArch64: `[4096, 2^48)` or `[0xffff000000000000, 2^64)`). -/
+theorem elf64_kernel_load_canonical_va (buf : List Int) (pos n i : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
+    let base := kBase buf pos
+    let v := kFld buf base i 16
+    let m := kFld buf base i 40
+    let vstart := v / 4096 * 4096
+    let vend := ((v + m - 1) / 4096 + 1) * 4096
+    (kMach buf pos = 62 -> (4096 <= vstart /\ vend <= 140737488355328) \/
+      (18446603336221196288 <= vstart /\ vend <= 18446744073709551616)) /\
+    (kMach buf pos = 183 -> (4096 <= vstart /\ vend <= 281474976710656) \/
+      (18446462598732840960 <= vstart /\ vend <= 18446744073709551616)) := by
+  have hf40 := kimg_load_span_facts buf pos n i hacc hl
+  have h1 := hf40.1
+  have h2 := hf40.2.1
+  clear hf40
+  dsimp only at h1 h2 |-
+  constructor
+  . intro hmach
+    simp only [elf_checked_kimg_low_max_page_typed, elf_checked_kimg_high_min_page_typed, hmach,
+      reduceDIte] at h2
+    omega
+  . intro hmach
+    simp only [elf_checked_kimg_low_max_page_typed, elf_checked_kimg_high_min_page_typed, hmach,
+      reduceDIte, show Not ((183 : Int) = 62) by decide] at h2
+    omega
+
+/-- The page-rounded PA span lies in the low physical range (`[4096, 2^47)` x86-64, `[4096, 2^48)` AArch64). -/
+theorem elf64_kernel_load_low_pa (buf : List Int) (pos n i : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) (hl : kLoad buf pos i) :
+    let base := kBase buf pos
+    let p := kFld buf base i 24
+    let m := kFld buf base i 40
+    4096 <= p / 4096 * 4096 /\
+    (kMach buf pos = 62 -> ((p + m - 1) / 4096 + 1) * 4096 <= 140737488355328) /\
+    (kMach buf pos = 183 -> ((p + m - 1) / 4096 + 1) * 4096 <= 281474976710656) := by
+  have hf41 := kimg_load_span_facts buf pos n i hacc hl
+  have h4 := hf41.2.2.2.1
+  have h5 := hf41.2.2.2.2
+  clear hf41
+  dsimp only at h4 h5 |-
+  refine .intro (by omega) (.intro ?_ ?_)
+  . intro hmach
+    simp only [elf_checked_kimg_low_max_page_typed, hmach, reduceDIte] at h5; omega
+  . intro hmach
+    simp only [elf_checked_kimg_low_max_page_typed, hmach, reduceDIte,
+      show Not ((183 : Int) = 62) by decide] at h5; omega
+
+private theorem kimg_pair_facts (buf : List Int) (pos n i j : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0)
+    (hi : kLoad buf pos i) (hj : kLoad buf pos j) (hij : i < j) :
+    let base := kBase buf pos
+    let vi := kFld buf base i 16
+    let pi := kFld buf base i 24
+    let mi := kFld buf base i 40
+    let vj := kFld buf base j 16
+    let pj := kFld buf base j 24
+    let mj := kFld buf base j 40
+    ((vi + mi - 1) / 4096 < vj / 4096 \/ (vj + mj - 1) / 4096 < vi / 4096) /\
+    ((pi + mi - 1) / 4096 < pj / 4096 \/ (pj + mj - 1) / 4096 < pi / 4096) := by
+  have hf42 := hj
+  have hj0 := hf42.1
+  have hj1 := hf42.2.1
+  have hj2 := hf42.2.2
+  clear hf42
+  have hf43 := hi
+  have hi0 := hf43.1
+  have hi2 := hf43.2.2
+  clear hf43
+  have hph := (kimg_scan_all buf pos n hacc).1 j hj0 hj1
+  have hf44 := kimg_phdr_rc_sound buf _ n _ j hph hj2
+  have hpairs := hf44.2.2
+  clear hf44
+  have hp := hpairs i hi0 hij hi2
+  have hf45 := kimg_seg_pages buf (kBase buf pos) i
+  have a1 := hf45.1
+  have a2 := hf45.2.1
+  have a3 := hf45.2.2.1
+  have a4 := hf45.2.2.2
+  clear hf45
+  have hf46 := kimg_seg_pages buf (kBase buf pos) j
+  have b1 := hf46.1
+  have b2 := hf46.2.1
+  have b3 := hf46.2.2.1
+  have b4 := hf46.2.2.2
+  clear hf46
+  rw [a1, a2, a3, a4, b1, b2, b3, b4] at hp
+  exact kimg_pair_rc_sound _ _ _ _ _ _ _ _ hp
+
+/-- Distinct accepted PT_LOAD segments never share a 4 KiB virtual page. -/
+theorem elf64_kernel_va_page_disjoint (buf : List Int) (pos n i j : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0)
+    (hi : kLoad buf pos i) (hj : kLoad buf pos j) (hij : Ne i j) :
+    let base := kBase buf pos
+    forall a b : Int, kFld buf base i 16 <= a -> a < kFld buf base i 16 + kFld buf base i 40 ->
+      kFld buf base j 16 <= b -> b < kFld buf base j 16 + kFld buf base j 40 -> Ne (a / 4096) (b / 4096) := by
+  dsimp only; intro a b ha1 ha2 hb1 hb2
+  rcases Int.lt_or_gt_of_ne hij with hlt | hgt
+  . have h := (kimg_pair_facts buf pos n i j hacc hi hj hlt).1
+    omega
+  . have h := (kimg_pair_facts buf pos n j i hacc hj hi hgt).1
+    omega
+
+/-- Distinct accepted PT_LOAD segments never share a 4 KiB physical (`p_paddr`) page. -/
+theorem elf64_kernel_pa_page_disjoint (buf : List Int) (pos n i j : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0)
+    (hi : kLoad buf pos i) (hj : kLoad buf pos j) (hij : Ne i j) :
+    let base := kBase buf pos
+    forall a b : Int, kFld buf base i 24 <= a -> a < kFld buf base i 24 + kFld buf base i 40 ->
+      kFld buf base j 24 <= b -> b < kFld buf base j 24 + kFld buf base j 40 -> Ne (a / 4096) (b / 4096) := by
+  dsimp only; intro a b ha1 ha2 hb1 hb2
+  rcases Int.lt_or_gt_of_ne hij with hlt | hgt
+  . have h := (kimg_pair_facts buf pos n i j hacc hi hj hlt).2
+    omega
+  . have h := (kimg_pair_facts buf pos n j i hacc hj hi hgt).2
+    omega
+
+/-- Virtual-page W^X: an executable and a writable PT_LOAD are distinct and share no 4 KiB page. -/
+theorem elf64_kernel_wx_no_shared_page (buf : List Int) (pos n i j : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0)
+    (hi : kLoad buf pos i) (hj : kLoad buf pos j)
+    (hx : elf_checked_kimg_u32_typed buf (kBase buf pos) i 4 % 2 = 1)
+    (hw : elf_checked_kimg_u32_typed buf (kBase buf pos) j 4 / 2 % 2 = 1) :
+    let base := kBase buf pos
+    Ne i j /\ forall a b : Int, kFld buf base i 16 <= a -> a < kFld buf base i 16 + kFld buf base i 40 ->
+      kFld buf base j 16 <= b -> b < kFld buf base j 16 + kFld buf base j 40 -> Ne (a / 4096) (b / 4096) := by
+  have hne : Ne i j := by
+    intro e; subst e
+    exact (elf64_kernel_load_wx buf pos n i hacc hi).2.2 (.intro hw hx)
+  exact .intro hne (elf64_kernel_va_page_disjoint buf pos n i j hacc hi hj hne)
+
+/-- File-backed `PF_R|PF_X` entry: `e_entry` lies in `[p_vaddr, p_vaddr + p_filesz)` of a PT_LOAD whose
+    `p_flags` is exactly `5` (`PF_R|PF_X`, never `PF_W`, never execute-only `PF_X`). -/
+theorem elf64_kernel_entry_file_backed_exec (buf : List Int) (pos n : Int)
+    (hacc : elf_checked_elf64_validate_kernel_image_typed buf pos n >= 0) :
+    exists i : Int, kLoad buf pos i /\ elf_checked_kimg_u32_typed buf (kBase buf pos) i 4 = 5 /\
+      kFld buf (kBase buf pos) i 16 <= kEntry buf pos /\
+      kEntry buf pos < kFld buf (kBase buf pos) i 16 + kFld buf (kBase buf pos) i 32 /\
+      kFld buf (kBase buf pos) i 32 <= kFld buf (kBase buf pos) i 40 := by
+  cases (kimg_scan_all buf pos n hacc).2 with
+  | intro k hk =>
+  have hk0 := hk.1
+  have hk1 := hk.2.1
+  have he := hk.2.2
+  unfold elf_checked_kimg_entry_in_p_typed at he
+  have hl := (kand_true he).1
+  replace he := (kand_true he).2
+  have hr := (kand_true he).1
+  replace he := (kand_true he).2
+  have hx := (kand_true he).1
+  replace he := (kand_true he).2
+  have hload : kLoad buf pos k := .intro hk0 (.intro hk1 hl)
+  rw [kimg_bit1_spec] at hx
+  rw [kimg_bit4_spec] at hr
+  have hwx := elf64_kernel_load_wx buf pos n k hacc hload
+  dsimp only at hwx
+  have hx' := of_decide_eq_true hx
+  have hr' := of_decide_eq_true hr
+  have hpf : elf_checked_kimg_u32_typed buf (kBase buf pos) k 4 = 5 := by
+    have hw : Not (elf_checked_kimg_u32_typed buf (kBase buf pos) k 4 / 2 % 2 = 1) :=
+      fun hw => hwx.2.2 (.intro hw hx')
+    omega
+  have hs := (kimg_in_span_spec _ _ _ _ _ _ (kimg_read_u32_limb buf (pos + 24))
+    (kimg_u32_limb _ _ _ _) (kimg_u32_limb _ _ _ _)).1 he
+  refine .intro k (.intro hload (.intro hpf (.intro ?_ (.intro ?_
+    (elf64_kernel_load_filesz_le_memsz buf pos n k hacc hload).2))))
+  . unfold kEntry kFld; exact hs.1
+  . unfold kEntry kFld; exact hs.2
+
+/-! ## Section 6: Kernel Image Profile Concrete End-to-End Witnesses -/
+
+/-- `k` little-endian bytes of `x`. -/
+private def kle (k x : Nat) : List Int := (List.range k).map (fun b => Int.ofNat (x / 256 ^ b % 256))
+
+/-- 64-byte LE `ET_EXEC` Elf64_Ehdr with `e_phoff = 64`, no section headers. -/
+private def kEh (mach entry phnum : Nat) : List Int :=
+  [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] ++ kle 2 2 ++ kle 2 mach ++ kle 4 1 ++ kle 8 entry ++
+  kle 8 64 ++ kle 8 0 ++ kle 4 0 ++ kle 2 64 ++ kle 2 56 ++ kle 2 phnum ++ kle 2 0 ++ kle 2 0 ++ kle 2 0
+
+/-- 56-byte LE Elf64_Phdr of type `ty` with full 64-bit fields. -/
+private def kPhT (ty fl off va pa fsz msz al : Nat) : List Int :=
+  kle 4 ty ++ kle 4 fl ++ kle 8 off ++ kle 8 va ++ kle 8 pa ++ kle 8 fsz ++ kle 8 msz ++ kle 8 al
+
+/-- 56-byte LE `PT_LOAD` Elf64_Phdr with full 64-bit fields. -/
+private def kPh (fl off va pa fsz msz al : Nat) : List Int := kPhT 1 fl off va pa fsz msz al
+
+/-- `elf64-validate-kernel-image` over the whole image `buf[0..n)`. -/
+private def kV (buf : List Int) (n : Int) : Int := elf_checked_elf64_validate_kernel_image_typed buf 0 n
+
+/-- 16 code bytes (`hlt`). -/
+private def kCode : List Int := List.replicate 16 244
+
+/-- Kernel image with `k` (1..3) PT_LOADs: RX `[va, va+n)` aligned to `al`, RW `.bss` page `va+0x1000`,
+    R page `va+0x3000`. -/
+private def kImgA (mach k va pa al : Nat) : List Int :=
+  let n := 64 + 56 * k + 16
+  let s0 := kPh 5 0 va pa n n al
+  let s1 := kPh 6 0 (va + 4096) (pa + 4096) 0 8192 4096
+  let s2 := kPh 4 0 (va + 12288) (pa + 12288) 64 64 4096
+  kEh mach (va + 64 + 56 * k) k ++ (if k = 1 then s0 else if k = 2 then s0 ++ s1 else s0 ++ s1 ++ s2) ++ kCode
+
+/-- `kImgA` with a 2 MiB RX `p_align`. -/
+private def kImg (mach k va pa : Nat) : List Int := kImgA mach k va pa 2097152
+
+private def kHi : Nat := 18446744071562067968
+
+/-- Positive x86-64 kernel images with 1, 2, and 3 PT_LOADs (RX text, RW bss, R data) in the high half
+    (`0xffffffff80000000`, PA 16 MiB) and the low half (`0x200000`) are accepted with `n`. -/
+theorem witness_kernel_positive_x86_64 :
+    kV (kImg 62 1 kHi 16777216) 136 = 136 /\
+    kV (kImg 62 2 kHi 16777216) 192 = 192 /\
+    kV (kImg 62 3 kHi 16777216) 248 = 248 /\
+    kV (kImg 62 1 2097152 2097152) 136 = 136 /\
+    kV (kImg 62 2 2097152 2097152) 192 = 192 /\
+    kV (kImg 62 3 2097152 2097152) 248 = 248 := by
+  decide +kernel
+
+/-- Positive AArch64 kernel images with 1, 2, and 3 PT_LOADs in the high half (`0xffffffff80000000`, 2 MiB
+    `p_align`) and the low half (`0x40080000`, PA `0x40080000`, 64 KiB and 4 KiB `p_align`) are accepted with `n`;
+    the same low-half text with a 2 MiB `p_align` (`0x40080000 % 2 MiB != 0`) is rejected with `-8`. -/
+theorem witness_kernel_positive_aarch64 :
+    kV (kImg 183 1 kHi 1074266112) 136 = 136 /\
+    kV (kImg 183 2 kHi 1074266112) 192 = 192 /\
+    kV (kImg 183 3 kHi 1074266112) 248 = 248 /\
+    kV (kImgA 183 1 1074266112 1074266112 65536) 136 = 136 /\
+    kV (kImgA 183 2 1074266112 1074266112 65536) 192 = 192 /\
+    kV (kImgA 183 3 1074266112 1074266112 4096) 248 = 248 /\
+    kV (kImg 183 1 1074266112 1074266112) 136 = -8 := by
+  decide +kernel
+
+/-- Image from an explicit `e_entry` and PHDR list (`n = 64 + 56 * len + 16`). -/
+private def kImgS (mach entry : Nat) (segs : List (List Int)) : List Int :=
+  kEh mach entry segs.length ++ segs.flatten ++ kCode
+
+/-- Valid x86-64 high-half RX segment `[kHi, kHi + 192)` (PA 16 MiB) for 2-PHDR images. -/
+private def kRX : List Int := kPh 5 0 kHi 16777216 192 192 2097152
+
+/-- x86-64 2-PHDR image (`n = 192`) with valid RX segment, entry `kHi + 176`, and second PT_LOAD `s`. -/
+private def kTwo (s : List Int) : List Int := kImgS 62 (kHi + 176) [kRX, s]
+
+/-- Non-PT_LOAD headers are ignored like real kernel loaders: a `PT_NOTE` and a `PT_GNU_STACK` flanking the
+    RX PT_LOAD are accepted, and the same image prefixed by 7 bytes validates at `pos = 7`. -/
+theorem witness_kernel_positive_flanked_and_pos :
+    kV (kImgS 62 (kHi + 232) [kPhT 4 4 232 0 0 16 16 4, kPh 5 0 kHi 16777216 248 248 2097152,
+      kPhT 1685382481 6 0 0 0 0 0 16]) 248 = 248 /\
+    elf_checked_elf64_validate_kernel_image_typed (List.replicate 7 0 ++ kImg 62 2 kHi 16777216) 7 192 = 192 /\
+    elf_checked_elf64_validate_kernel_image_typed (List.replicate 7 0 ++ kImg 62 2 kHi 16777216 ++ [0]) 7 192 = 192 /\
+    elf_checked_elf64_validate_kernel_image_typed (List.replicate 7 0 ++ kImg 62 2 kHi 16777216) 6 193 = -2 := by
+  decide +kernel
+
+/-- `PF_W|PF_X` (`7`, `3`) and unknown `p_flags > 7` PT_LOADs are rejected with `-9`. -/
+theorem witness_kernel_neg_wx_flags :
+    kV (kImgS 62 (kHi + 120) [kPh 7 0 kHi 16777216 136 136 4096]) 136 = -9 /\
+    kV (kTwo (kPh 3 0 (kHi + 4096) 16781312 0 4096 4096)) 192 = -9 /\
+    kV (kTwo (kPh 13 0 (kHi + 4096) 16781312 0 4096 4096)) 192 = -9 := by
+  decide +kernel
+
+/-- An RW PT_LOAD sharing a 4 KiB virtual page with the RX PT_LOAD is rejected with `-14`. -/
+theorem witness_kernel_neg_shared_va_page :
+    kV (kTwo (kPh 6 64 (kHi + 64) 16781376 0 4096 4096)) 192 = -14 /\
+    kV (kTwo (kPh 6 0 (kHi - 4096) 16781312 0 4097 4096)) 192 = -14 := by
+  decide +kernel
+
+/-- Two VA-disjoint PT_LOADs sharing a 4 KiB physical (`p_paddr`) page are rejected with `-15`. -/
+theorem witness_kernel_neg_shared_pa_page :
+    kV (kTwo (kPh 6 0 (kHi + 4096) 16777216 0 4096 4096)) 192 = -15 /\
+    kV (kTwo (kPh 6 0 (kHi + 8192) 16773120 0 4097 4096)) 192 = -15 := by
+  decide +kernel
+
+/-- Page-rounded VA (`-10`) and PA (`-12`) spans wrapping past `2^64` are rejected. -/
+theorem witness_kernel_neg_va_pa_wraparound :
+    kV (kTwo (kPh 6 0 18446744073709547520 16781312 0 8192 4096)) 192 = -10 /\
+    kV (kTwo (kPh 6 0 (kHi + 4096) 18446744073709547520 0 8192 4096)) 192 = -12 := by
+  decide +kernel
+
+/-- x86-64 hole crossing at `2^47`, VA page 0, and below-`0xffff800000000000` spans are rejected with `-11`;
+    AArch64 hole crossing at `2^48` is rejected while its `2^47`-crossing low span is accepted. -/
+theorem witness_kernel_neg_canonical_hole :
+    kV (kTwo (kPh 6 0 140737488351232 16781312 0 8192 4096)) 192 = -11 /\
+    kV (kTwo (kPh 6 0 0 16781312 0 4096 4096)) 192 = -11 /\
+    kV (kTwo (kPh 6 0 18446603336221192192 16781312 0 4096 4096)) 192 = -11 /\
+    kV (kImgS 183 (kHi + 176) [kPh 5 0 kHi 1074266112 192 192 4096,
+      kPh 6 0 281474976706560 1074270208 0 8192 4096]) 192 = -11 /\
+    kV (kImgS 183 (kHi + 176) [kPh 5 0 kHi 1074266112 192 192 4096,
+      kPh 6 0 140737488351232 1074270208 0 8192 4096]) 192 = 192 := by
+  decide +kernel
+
+/-- x86-64 PA spans above `2^47` or on page 0 are rejected with `-13`; AArch64 accepts PA below `2^48`. -/
+theorem witness_kernel_neg_low_pa :
+    kV (kTwo (kPh 6 0 (kHi + 4096) 140737488351232 0 8192 4096)) 192 = -13 /\
+    kV (kTwo (kPh 6 0 (kHi + 4096) 0 0 4096 4096)) 192 = -13 /\
+    kV (kImgS 183 (kHi + 176) [kPh 5 0 kHi 1074266112 192 192 4096,
+      kPh 6 0 (kHi + 4096) 140737488351232 0 8192 4096]) 192 = 192 := by
+  decide +kernel
+
+/-- `p_offset % 4096 != p_vaddr % 4096`, non-pow2 `p_align`, `p_align < 4096`, and `p_align >= 2^32` give `-8`;
+    so do `p_offset % p_align != p_vaddr % p_align` with matching 4 KiB offsets (2 MiB `p_align`, `p_offset = 0`,
+    `p_vaddr = 0x201000` or `0xffffffff80001000`) and `p_paddr % 4096 != p_vaddr % 4096`
+    (`p_vaddr = 0xffffffff80001000` or `0xffffffff800010c0`, `p_paddr = 0x1001800`); matching nonzero page
+    offsets (`0xc0` in `p_offset`, `p_vaddr`, and `p_paddr`) are accepted. -/
+theorem witness_kernel_neg_alignment :
+    kV (kImgS 62 2101368 [kPh 5 0 2101248 2101248 136 136 2097152]) 136 = -8 /\
+    kV (kTwo (kPh 6 0 (kHi + 4096) 16781312 0 4096 2097152)) 192 = -8 /\
+    kV (kTwo (kPh 6 0 (kHi + 4096) 16783360 0 4096 4096)) 192 = -8 /\
+    kV (kTwo (kPh 6 192 (kHi + 4288) 16783360 0 4096 4096)) 192 = -8 /\
+    kV (kTwo (kPh 6 192 (kHi + 4288) 16785600 0 4096 4096)) 192 = 192 /\
+    kV (kTwo (kPh 6 1 (kHi + 4096) 16781312 0 4096 4096)) 192 = -8 /\
+    kV (kTwo (kPh 6 0 (kHi + 4096) 16781312 0 4096 12288)) 192 = -8 /\
+    kV (kTwo (kPh 6 0 (kHi + 4096) 16781312 0 4096 2048)) 192 = -8 /\
+    kV (kTwo (kPh 6 0 (kHi + 4096) 16781312 0 4096 4294967296)) 192 = -8 := by
+  decide +kernel
+
+/-- `p_filesz > p_memsz` and `p_memsz = 0` give `-6`; file ranges past `n` (incl. high limbs) give `-7`;
+    an empty range ending exactly at `n` is accepted. -/
+theorem witness_kernel_neg_filesz_memsz_file_range :
+    kV (kTwo (kPh 6 0 (kHi + 4096) 16781312 2 1 4096)) 192 = -6 /\
+    kV (kTwo (kPh 6 0 (kHi + 4096) 16781312 0 0 4096)) 192 = -6 /\
+    kV (kTwo (kPh 6 0 (kHi + 4096) 16781312 4294967296 4294967297 4096)) 192 = -7 /\
+    kV (kTwo (kPh 6 0 (kHi + 4096) 16781312 193 4096 4096)) 192 = -7 /\
+    kV (kTwo (kPh 6 4294967296 (kHi + 4096) 16781312 0 4096 4096)) 192 = -7 /\
+    kV (kTwo (kPh 6 192 (kHi + 4288) 16781504 0 4096 4096)) 192 = 192 := by
+  decide +kernel
+
+/-- Carry-folded file range: `p_offset = 0x0fffffffffffffff` with `p_filesz = 1` or `2^32 - 1` (the low-limb
+    carry lifts `shi` to `2^28`, where an unfolded sum would reach `2^60`) and `p_offset = 2^32 - 1` with
+    `p_filesz = 1` (a dropped carry would wrap the sum to `0`) are rejected with `-7`. -/
+theorem witness_kernel_neg_file_range_carry :
+    kV (kTwo (kPh 6 1152921504606846975 (kHi + 4096) 16781312 1 4096 4096)) 192 = -7 /\
+    kV (kTwo (kPh 6 1152921504606846975 (kHi + 4096) 16781312 4294967295 4294967295 4096)) 192 = -7 /\
+    kV (kTwo (kPh 6 4294967295 (kHi + 8191) 16785407 1 4096 4096)) 192 = -7 := by
+  decide +kernel
+
+/-- Entry in a non-executable PT_LOAD, in execute-only (`PF_X`, `p_flags = 1`) text, in the bss tail past
+    `p_filesz`, below `p_vaddr`, or with a differing high limb is rejected with `-16`; the last file-backed byte
+    is accepted. -/
+theorem witness_kernel_neg_entry :
+    kV (kImgS 62 (kHi + 176) [kPh 1 0 kHi 16777216 192 192 2097152,
+      kPh 6 0 (kHi + 4096) 16781312 0 4096 4096]) 192 = -16 /\
+    kV (kImgS 62 (kHi + 120) [kPh 1 0 kHi 16777216 136 136 2097152]) 136 = -16 /\
+    kV (kImgS 62 (kHi + 4096) [kRX,
+      kPh 6 0 (kHi + 4096) 16781312 64 4096 4096]) 192 = -16 /\
+    kV (kImgS 62 (kHi + 192) [kPh 5 0 kHi 16777216 192 4096 4096,
+      kPh 6 0 (kHi + 4096) 16781312 0 4096 4096]) 192 = -16 /\
+    kV (kImgS 62 (kHi - 1) [kRX,
+      kPh 6 0 (kHi + 4096) 16781312 0 4096 4096]) 192 = -16 /\
+    kV (kImgS 62 (kHi + 191) [kRX,
+      kPh 6 0 (kHi + 4096) 16781312 0 4096 4096]) 192 = 192 /\
+    kV (kImgS 62 (kHi + 4294967296) [kRX,
+      kPh 6 0 (kHi + 4096) 16781312 0 4096 4096]) 192 = -16 := by
+  decide +kernel
+
+/-- Header gates: OOB span `-1`, truncated or big-endian ident `-2`, `ET_DYN`/RISC-V/version `-3`,
+    `e_phentsize`/`e_phnum`/`e_ehsize` `-4`, and `e_phoff` high limb or OOB PHDR table `-5`. -/
+theorem witness_kernel_neg_ehdr :
+    kV (kImg 62 1 kHi 16777216) 137 = -1 /\
+    kV (kImg 62 1 kHi 16777216) 63 = -2 /\
+    kV (elf_checked_put_u8_typed (kImg 62 1 kHi 16777216) 5 2) 136 = -2 /\
+    kV (elf_checked_put_u8_typed (kImg 62 1 kHi 16777216) 16 3) 136 = -3 /\
+    kV (kImg 243 1 kHi 16777216) 136 = -3 /\
+    kV (elf_checked_put_u8_typed (kImg 62 1 kHi 16777216) 20 2) 136 = -3 /\
+    kV (elf_checked_put_u8_typed (kImg 62 1 kHi 16777216) 54 48) 136 = -4 /\
+    kV (elf_checked_put_u8_typed (kImg 62 1 kHi 16777216) 56 0) 136 = -4 /\
+    kV (elf_checked_put_u8_typed (kImg 62 1 kHi 16777216) 56 65) 136 = -4 /\
+    kV (elf_checked_put_u8_typed (kImg 62 1 kHi 16777216) 36 1) 136 = -5 /\
+    kV (elf_checked_put_u8_typed (kImg 62 1 kHi 16777216) 56 2) 136 = -5 /\
+    kV (elf_checked_put_u8_typed (kImg 62 1 kHi 16777216) 52 60) 136 = -4 := by
+  decide +kernel
+
+/-! ## Section 7: Boxed `AVal` Runtime Root Correspondence (`elf64-validate-kernel-image`)
+
+Every guarded `AVal` function on the kernel-image path is shown equal to its typed counterpart for in-range
+arguments, bottom-up from `get-u8` to the fuel-indexed `kimg-pair-scan`, `kimg-phdr-rc`, and `kimg-scan` loops,
+ending in `elf64_kernel_boxed_root_eq_typed` for the extracted boxed root. -/
+
+private theorem kin61 {v : Int} (h1 : -1152921504606846976 <= v) (h2 : v <= 1152921504606846975) :
+    aIn61 (AVal.int v) = true := by
+  simp only [aIn61, decide_eq_true_eq]; exact .intro h1 h2
+
+private theorem kret61 {v : Int} (h1 : -1152921504606846976 <= v) (h2 : v <= 1152921504606846975) :
+    aRet61 (AVal.int v) = AVal.int v := by
+  simp only [aRet61, kin61 h1 h2, ite_true]
+
+private theorem bkadd (a b : Int) : aAdd (AVal.int a) (AVal.int b) = AVal.int (a + b) := rfl
+private theorem bksub (a b : Int) : aSub (AVal.int a) (AVal.int b) = AVal.int (a - b) := rfl
+private theorem bkmul (a b : Int) : aMul (AVal.int a) (AVal.int b) = AVal.int (a * b) := rfl
+private theorem bklt (a b : Int) : aLt (AVal.int a) (AVal.int b) = aBool (decide (a < b)) := rfl
+private theorem bkgt (a b : Int) : aGt (AVal.int a) (AVal.int b) = aBool (decide (a > b)) := rfl
+private theorem bkle (a b : Int) : aLe (AVal.int a) (AVal.int b) = aBool (decide (a <= b)) := rfl
+private theorem bkge (a b : Int) : aGe (AVal.int a) (AVal.int b) = aBool (decide (a >= b)) := rfl
+private theorem bkeq (a b : Int) : aNumEq (AVal.int a) (AVal.int b) = aBool (decide (a = b)) := rfl
+private theorem bknot (b : Bool) : aNot (aBool b) = aBool (!b) := by cases b <;> rfl
+private theorem bknil : AVal.nil = aBool false := rfl
+private theorem bkdiv (a b : Int) (hb : Ne b 0) : aDiv (AVal.int a) (AVal.int b) = AVal.int (Int.fdiv a b) := by
+  simp only [aDiv, beq_iff_eq, hb, ite_false]
+private theorem bkmod (a b : Int) (hb : Ne b 0) : aMod (AVal.int a) (AVal.int b) = AVal.int (Int.fmod a b) := by
+  simp only [aMod, beq_iff_eq, hb, ite_false]
+
+private theorem kite_cond {α : Type} (b : Bool) (x y : α) : (if b = true then x else y) = cond b x y := by
+  cases b <;> rfl
+private theorem kcond_bool (c x y : Bool) : cond c (aBool x) (aBool y) = aBool (cond c x y) := by
+  cases c <;> rfl
+private theorem kcond_int (c : Bool) (x y : Int) : cond c (AVal.int x) (AVal.int y) = AVal.int (cond c x y) := by
+  cases c <;> rfl
+private theorem kdite_cond {α : Type} (p : Prop) [Decidable p] (x y : α) :
+    (if _h : p then x else y) = cond (decide p) x y := by
+  by_cases h : p <;> simp [h]
+private theorem ktruth_nil : aTruth AVal.nil = false := rfl
+private theorem kret_cond (c : Bool) (x y : AVal) : aRet61 (cond c x y) = cond c (aRet61 x) (aRet61 y) := by
+  cases c <;> rfl
+private theorem kcond_self (a b : Bool) : cond a a b = (a || b) := by cases a <;> rfl
+private theorem kcond_and (a b : Bool) : cond a b false = (a && b) := by cases a <;> rfl
+private theorem kcond_or (a b : Bool) : cond a true b = (a || b) := by cases a <;> rfl
+private theorem kdec_bool (b : Bool) : decide (b = true) = b := by cases b <;> rfl
+
+private theorem bx_check_span [AValModel] (n pos k : Int) (h1 : -1152921504606846976 <= n) (h2 : n <= 1152921504606846975)
+    (h3 : -1152921504606846976 <= pos) (h4 : pos <= 1152921504606846975)
+    (h5 : -1152921504606846976 <= k) (h6 : k <= 1152921504606846975) :
+    elf_checked_check_span (AVal.int n) (AVal.int pos) (AVal.int k) =
+      aBool (elf_checked_check_span_typed n pos k) := by
+  unfold elf_checked_check_span elf_checked_check_span_typed
+  simp only [kin61 h1 h2, kin61 h3 h4, kin61 h5 h6, aGuard, ite_true, aGe, aLe, aSub, aTruth_aBool]
+  by_cases c1 : n >= 0 <;> by_cases c2 : pos >= 0 <;> by_cases c3 : pos <= n <;>
+    by_cases c4 : k >= 0 <;> simp [c1, c2, c3, c4]
+
+private theorem bx_get_u8 [AValModel] (buf : List Int) (i : Int) (h1 : -1152921504606846976 <= i) (h2 : i <= 1152921504606846975) :
+    elf_checked_get_u8 (AVal.u8vec buf) (AVal.int i) = AVal.int (elf_checked_get_u8_typed buf i) := by
+  have hb := alien_u8Ref_bounds buf i
+  unfold elf_checked_get_u8 elf_checked_get_u8_typed
+  simp only [aIsU8Vec, aGuardTy, kin61 h1 h2, aGuard, ite_true, aGe, aLt, aU8VecLen, aTruth_aBool,
+    Int.ofNat_eq_natCast, aU8VecLenTyped]
+  by_cases c1 : i >= 0
+  . by_cases c2 : i < (buf.length : Int)
+    . have href : aU8VecRef (AVal.u8vec buf) (AVal.int i) = AVal.int (aU8VecRefTyped buf i) := by
+        have hlt : i.toNat < buf.length := by omega
+        unfold aU8VecRef aU8VecRefTyped
+        simp only [show Not (i < 0) by omega, ite_false, List.getElem?_eq_getElem hlt, Option.getD_some]
+      simp only [c1, c2, decide_true, Bool.and_self, ite_true, reduceDIte, href]
+      exact kret61 (by omega) (by omega)
+    . simp only [c1, c2, decide_true, decide_false, Bool.and_false, Bool.false_eq_true, reduceDIte]
+      exact kret61 (by omega) (by omega)
+  . simp only [c1, decide_false, Bool.false_and, Bool.false_eq_true, ite_false, reduceDIte]
+    exact kret61 (by omega) (by omega)
+
+
+private theorem bx_read_u16 [AValModel] (buf : List Int) (off : Int) (h1 : -1152921504606846976 <= off)
+    (h2 : off + 1 <= 1152921504606846975) :
+    elf_checked_read_u16 (AVal.u8vec buf) (AVal.int off) AVal.nil =
+      AVal.int (elf_checked_read_u16_typed buf off false) := by
+  have b0 := alien_u8Ref_bounds buf off
+  unfold elf_checked_read_u16 elf_checked_read_u16_typed
+  simp (disch := omega) only [aIsU8Vec, aGuardTy, kin61, aGuard, ite_true, aAdd, bx_get_u8, aMul, aTruth,
+    Bool.false_eq_true, ite_false, reduceDIte]
+  have := get_u8_in_byte_range buf off; have := get_u8_in_byte_range buf (off + 1)
+  exact kret61 (by omega) (by omega)
+
+
+private theorem bx_read_u32 [AValModel] (buf : List Int) (off : Int) (h1 : -1152921504606846976 <= off)
+    (h2 : off + 3 <= 1152921504606846975) :
+    elf_checked_read_u32 (AVal.u8vec buf) (AVal.int off) AVal.nil =
+      AVal.int (elf_checked_read_u32_typed buf off false) := by
+  unfold elf_checked_read_u32 elf_checked_read_u32_typed
+  simp (disch := omega) only [aIsU8Vec, aGuardTy, kin61, aGuard, ite_true, aAdd, bx_get_u8, aMul, aTruth,
+    Bool.false_eq_true, ite_false, reduceDIte]
+  have := get_u8_in_byte_range buf off; have := get_u8_in_byte_range buf (off + 1)
+  have := get_u8_in_byte_range buf (off + 2); have := get_u8_in_byte_range buf (off + 3)
+  exact kret61 (by omega) (by omega)
+
+private theorem bx_ident_ok [AValModel] (buf : List Int) (pos : Int) (h1 : -1152921504606846976 <= pos)
+    (h2 : pos + 15 <= 1152921504606846975) :
+    elf_checked_ident_ok_p (AVal.u8vec buf) (AVal.int pos) AVal.nil =
+      aBool (elf_checked_ident_ok_p_typed buf pos false) := by
+  unfold elf_checked_ident_ok_p elf_checked_ident_ok_p_typed
+  simp only [kite_cond, kdite_cond, aGuard, aGuardTy, aIsU8Vec]
+  simp (disch := omega) only [kin61, Bool.cond_true, bkadd, ktruth_nil, Bool.cond_false, bx_get_u8, bkeq,
+    aTruth_aBool]
+  simp only [bknil, kcond_bool, kcond_int, kcond_and, decide_false, Bool.false_eq_true, Bool.cond_false, reduceIte]
+
+private theorem bx_machine_ok [AValModel] (m : Int) (h1 : -1152921504606846976 <= m) (h2 : m <= 1152921504606846975) :
+    elf_checked_kimg_machine_ok_p (AVal.int m) = aBool (elf_checked_kimg_machine_ok_p_typed m) := by
+  unfold elf_checked_kimg_machine_ok_p elf_checked_kimg_machine_ok_p_typed
+  simp only [kin61 h1 h2, aGuard, ite_true, aNumEq, aTruth_aBool]
+  by_cases c : m = 62 <;> simp [c]
+
+private theorem bx_bit_set [AValModel] (m b : Int) (h1 : -1152921504606846976 <= m) (h2 : m <= 1152921504606846975)
+    (hb : b = 1 \/ b = 2 \/ b = 4) :
+    elf_checked_bit_set_p (AVal.int m) (AVal.int b) = aBool (elf_checked_bit_set_p_typed m b) := by
+  unfold elf_checked_bit_set_p elf_checked_bit_set_p_typed
+  simp only [kin61 h1 h2, aGuard, ite_true]
+  rcases hb with hb | hb | hb <;> subst hb <;> simp [aCaseHit, aMod, aDiv, aNumEq]
+
+private theorem bx_pow2 [AValModel] (x : Int) (h1 : -1152921504606846976 <= x) (h2 : x <= 1152921504606846975) :
+    elf_checked_elf64_pow2_p (AVal.int x) = aBool (elf_checked_elf64_pow2_p_typed x) := by
+  unfold elf_checked_elf64_pow2_p elf_checked_elf64_pow2_p_typed elf_checked_max_fixnum
+  simp only [kite_cond, kdite_cond, aGuard]
+  simp (disch := omega) only [kin61, Bool.cond_true, bkgt, bkle, aTruth_aBool, kret61, elf_checked_max_fixnum_typed]
+  by_cases c1 : x > 0
+  . have hf1 : aIsFix x = true := by simp only [aIsFix, aFxHalf, decide_eq_true_eq]; omega
+    have hf2 : aIsFix 1 = true := by decide
+    have hs : aFxSubInt x 1 = x - 1 := by
+      simp only [aFxSubInt, aFxWrap_eq_self x (by omega) (by omega), aFxWrap_eq_self 1 (by omega) (by omega),
+        aFxWrap_eq_self (x - 1) (by omega) (by omega)]
+    have hf3 : aIsFix (aFxSubInt x 1) = true := by
+      rw [hs]; simp only [aIsFix, aFxHalf, decide_eq_true_eq]; omega
+    simp only [c1, decide_true, Bool.cond_true, h2, aFxSub, hf1, hf2, Bool.and_self, reduceIte, aFxAnd, hf3,
+      bkeq, bknil, kcond_bool]
+  . simp only [c1, decide_false, Bool.cond_false, bknil]
+
+private theorem u32_rng (buf : List Int) (off : Int) :
+    0 <= elf_checked_read_u32_typed buf off false /\ elf_checked_read_u32_typed buf off false < 4294967296 :=
+  kimg_read_u32_limb buf off
+
+private theorem u16_rng (buf : List Int) (off : Int) :
+    0 <= elf_checked_read_u16_typed buf off false /\ elf_checked_read_u16_typed buf off false < 65536 := by
+  unfold elf_checked_read_u16_typed
+  have := get_u8_in_byte_range buf off; have := get_u8_in_byte_range buf (off + 1)
+  simp only [Bool.false_eq_true, reduceDIte]; omega
+
+private theorem ku32_rng (buf : List Int) (base i fo : Int) :
+    0 <= elf_checked_kimg_u32_typed buf base i fo /\ elf_checked_kimg_u32_typed buf base i fo < 4294967296 :=
+  kimg_u32_limb buf base i fo
+
+private theorem bx_kimg_u32 [AValModel] (buf : List Int) (base i fo : Int) (hb0 : 0 <= base)
+    (hb1 : base <= 576460752303423488) (hi0 : 0 <= i) (hi1 : i <= 64) (hf0 : 0 <= fo) (hf1 : fo <= 52) :
+    elf_checked_kimg_u32 (AVal.u8vec buf) (AVal.int base) (AVal.int i) (AVal.int fo) =
+      AVal.int (elf_checked_kimg_u32_typed buf base i fo) := by
+  unfold elf_checked_kimg_u32 elf_checked_kimg_u32_typed
+  simp only [kite_cond, aGuard, aGuardTy, aIsU8Vec]
+  simp (disch := omega) only [kin61, Bool.cond_true, bkadd, bkmul, bx_read_u32, reduceIte]
+  have := u32_rng buf (base + i * 56 + fo)
+  exact kret61 (by omega) (by omega)
+
+private theorem bx_kimg_page [AValModel] (hi lo : Int) (h1 : 0 <= hi) (h2 : hi < 4294967296) (h3 : 0 <= lo)
+    (h4 : lo < 4294967296) :
+    elf_checked_kimg_page (AVal.int hi) (AVal.int lo) = AVal.int (elf_checked_kimg_page_typed hi lo) := by
+  unfold elf_checked_kimg_page elf_checked_kimg_page_typed
+  simp only [kite_cond, aGuard]
+  simp (disch := omega) only [kin61, Bool.cond_true, bkadd, bkmul, bkdiv]
+  exact kret61 (by simp only [alien_fdiv_pos_eq _ 4096 (by omega)]; omega)
+    (by simp only [alien_fdiv_pos_eq _ 4096 (by omega)]; omega)
+
+private theorem bx_kimg_last_page [AValModel] (ahi alo mhi mlo : Int) (h1 : 0 <= ahi) (h2 : ahi < 4294967296)
+    (h3 : 0 <= alo) (h4 : alo < 4294967296) (h5 : 0 <= mhi) (h6 : mhi < 4294967296) (h7 : 0 <= mlo)
+    (h8 : mlo < 4294967296) :
+    elf_checked_kimg_last_page (AVal.int ahi) (AVal.int alo) (AVal.int mhi) (AVal.int mlo) =
+      AVal.int (elf_checked_kimg_last_page_typed ahi alo mhi mlo) := by
+  unfold elf_checked_kimg_last_page elf_checked_kimg_last_page_typed
+  simp only [kite_cond, aGuard]
+  simp (disch := omega) only [kin61, Bool.cond_true, bkadd, bksub, bkmul, bkdiv]
+  exact kret61 (by simp only [alien_fdiv_pos_eq _ 4096 (by omega)]; omega)
+    (by simp only [alien_fdiv_pos_eq _ 4096 (by omega)]; omega)
+
+private theorem bx_kimg_le [AValModel] (a b c d : Int) (h1 : -1152921504606846976 <= a) (h2 : a <= 1152921504606846975)
+    (h3 : -1152921504606846976 <= b) (h4 : b <= 1152921504606846975) (h5 : -1152921504606846976 <= c)
+    (h6 : c <= 1152921504606846975) (h7 : -1152921504606846976 <= d) (h8 : d <= 1152921504606846975) :
+    elf_checked_kimg_le_p (AVal.int a) (AVal.int b) (AVal.int c) (AVal.int d) =
+      aBool (elf_checked_kimg_le_p_typed a b c d) := by
+  unfold elf_checked_kimg_le_p elf_checked_kimg_le_p_typed
+  simp only [kite_cond, aGuard]
+  simp (disch := omega) only [kin61, Bool.cond_true, bklt, bkle, bkeq, aTruth_aBool]
+  simp only [bknil, kcond_bool, kcond_self, kcond_and]
+
+private theorem bx_kimg_file_in [AValModel] (n ohi olo fhi flo : Int) (h1 : -1152921504606846976 <= n)
+    (h2 : n <= 1152921504606846975) (h3 : 0 <= ohi) (h4 : ohi < 4294967296) (h5 : 0 <= olo) (h6 : olo < 4294967296)
+    (h7 : 0 <= fhi) (h8 : fhi < 4294967296) (h9 : 0 <= flo) (h10 : flo < 4294967296) :
+    elf_checked_kimg_file_in_p (AVal.int n) (AVal.int ohi) (AVal.int olo) (AVal.int fhi) (AVal.int flo) =
+      aBool (elf_checked_kimg_file_in_p_typed n ohi olo fhi flo) := by
+  unfold elf_checked_kimg_file_in_p elf_checked_kimg_file_in_p_typed
+  simp only [kite_cond, aGuard]
+  simp (disch := omega) only [kin61, Bool.cond_true, bkadd, bkmul, bkdiv, bkmod, bklt, bkle, aTruth_aBool]
+  simp only [bknil, kcond_bool, kcond_and]
+
+private theorem bx_kimg_in_span [AValModel] (ehi elo vhi vlo fhi flo : Int) (h1 : 0 <= ehi) (h2 : ehi < 4294967296)
+    (h3 : 0 <= elo) (h4 : elo < 4294967296) (h5 : 0 <= vhi) (h6 : vhi < 4294967296) (h7 : 0 <= vlo)
+    (h8 : vlo < 4294967296) (h9 : 0 <= fhi) (h10 : fhi < 4294967296) (h11 : 0 <= flo) (h12 : flo < 4294967296) :
+    elf_checked_kimg_in_span_p (AVal.int ehi) (AVal.int elo) (AVal.int vhi) (AVal.int vlo) (AVal.int fhi)
+      (AVal.int flo) = aBool (elf_checked_kimg_in_span_p_typed ehi elo vhi vlo fhi flo) := by
+  unfold elf_checked_kimg_in_span_p elf_checked_kimg_in_span_p_typed
+  simp only [kite_cond, kdite_cond, aGuard]
+  simp (disch := omega) only [kin61, Bool.cond_true, bkadd, bksub, bklt, bkle, bkge, bkeq, aTruth_aBool]
+  by_cases hd : elo - vlo < 0
+  . simp only [hd, decide_true, Bool.cond_true, bkadd, bksub, bkge, bklt, bkeq, aTruth_aBool, bknil, kcond_bool,
+      kcond_self, kcond_and, kcond_or]
+  . simp only [hd, decide_false, Bool.cond_false, bkge, bklt, bkeq, aTruth_aBool, bknil, kcond_bool,
+      kcond_self, kcond_and, kcond_or]
+
+private theorem bx_kimg_consts [AValModel] (m : Int) (h1 : -1152921504606846976 <= m) (h2 : m <= 1152921504606846975) :
+    elf_checked_kimg_low_max_page (AVal.int m) = AVal.int (elf_checked_kimg_low_max_page_typed m) /\
+    elf_checked_kimg_high_min_page (AVal.int m) = AVal.int (elf_checked_kimg_high_min_page_typed m) /\
+    elf_checked_kimg_max_page = AVal.int elf_checked_kimg_max_page_typed := by
+  unfold elf_checked_kimg_low_max_page elf_checked_kimg_low_max_page_typed elf_checked_kimg_high_min_page
+    elf_checked_kimg_high_min_page_typed elf_checked_kimg_max_page elf_checked_kimg_max_page_typed
+  simp only [kite_cond, kdite_cond, aGuard]
+  simp (disch := omega) only [kin61, Bool.cond_true, bkeq, aTruth_aBool, kret_cond, kret61]
+  simp only [kcond_int, and_self]
+
+private theorem bx_kimg_load_file_rc [AValModel] (n pf ohi olo vlo plo fhi flo mhi mlo ahi alo : Int)
+    (hn1 : -1152921504606846976 <= n) (hn2 : n <= 1152921504606846975)
+    (h1 : 0 <= pf) (h2 : pf < 4294967296) (h3 : 0 <= ohi) (h4 : ohi < 4294967296) (h5 : 0 <= olo)
+    (h6 : olo < 4294967296) (h7 : 0 <= vlo) (h8 : vlo < 4294967296) (h9 : 0 <= plo) (h10 : plo < 4294967296)
+    (h11 : 0 <= fhi) (h12 : fhi < 4294967296) (h13 : 0 <= flo) (h14 : flo < 4294967296) (h15 : 0 <= mhi)
+    (h16 : mhi < 4294967296) (h17 : 0 <= mlo) (h18 : mlo < 4294967296) (h19 : 0 <= ahi) (h20 : ahi < 4294967296)
+    (h21 : 0 <= alo) (h22 : alo < 4294967296) :
+    elf_checked_kimg_load_file_rc (AVal.int n) (AVal.int pf) (AVal.int ohi) (AVal.int olo) (AVal.int vlo)
+      (AVal.int plo) (AVal.int fhi) (AVal.int flo) (AVal.int mhi) (AVal.int mlo) (AVal.int ahi) (AVal.int alo) =
+      AVal.int (elf_checked_kimg_load_file_rc_typed n pf ohi olo vlo plo fhi flo mhi mlo ahi alo) := by
+  unfold elf_checked_kimg_load_file_rc elf_checked_kimg_load_file_rc_typed
+  simp only [kite_cond, kdite_cond, aGuard]
+  by_cases ha0 : alo = 0
+  . subst ha0
+    simp (disch := omega) only [kin61, Bool.cond_true, bkeq, bklt, bkgt, bknot, aTruth_aBool, bx_kimg_le,
+      bx_kimg_file_in, bx_pow2, bx_bit_set, bkmod, Int.reduceLT, decide_true, Bool.cond_false, Bool.or_true,
+      Bool.true_or, Bool.not_true]
+    simp (disch := omega) only [bknil, kcond_bool, kcond_self, kcond_and, kcond_or, kdec_bool, kret_cond, aTruth_aBool, bknot,
+      Int.reduceLT, decide_true, Bool.or_true, Bool.true_or, Bool.cond_true, kret61]
+    simp only [kcond_int]
+  . simp (disch := omega) only [kin61, Bool.cond_true, bkeq, bklt, bkgt, bknot, aTruth_aBool, bx_kimg_le,
+      bx_kimg_file_in, bx_pow2, bx_bit_set, bkmod]
+    simp (disch := omega) only [bknil, kcond_bool, kcond_self, kcond_and, kcond_or, kdec_bool, kret_cond, aTruth_aBool, bknot, kret61]
+    simp only [kcond_int]
+
+private theorem bx_kimg_load_span_rc [AValModel] (m vs vl ps pl : Int) (h1 : -1152921504606846976 <= m)
+    (h2 : m <= 1152921504606846975) (h3 : -1152921504606846976 <= vs) (h4 : vs <= 1152921504606846975)
+    (h5 : -1152921504606846976 <= vl) (h6 : vl <= 1152921504606846975) (h7 : -1152921504606846976 <= ps)
+    (h8 : ps <= 1152921504606846975) (h9 : -1152921504606846976 <= pl) (h10 : pl <= 1152921504606846975) :
+    elf_checked_kimg_load_span_rc (AVal.int m) (AVal.int vs) (AVal.int vl) (AVal.int ps) (AVal.int pl) =
+      AVal.int (elf_checked_kimg_load_span_rc_typed m vs vl ps pl) := by
+  have hc := bx_kimg_consts m h1 h2
+  unfold elf_checked_kimg_load_span_rc elf_checked_kimg_load_span_rc_typed
+  simp only [kite_cond, kdite_cond, aGuard, hc.1, hc.2.1, hc.2.2]
+  simp (disch := omega) only [kin61, Bool.cond_true, bkge, bklt, bkgt, bkle, bknot, aTruth_aBool]
+  simp (disch := omega) only [bknil, kcond_bool, kcond_self, kcond_and, kcond_or, kdec_bool, kret_cond, aTruth_aBool, bknot, kret61]
+  simp only [kcond_int]
+
+private theorem bx_kimg_pair_rc [AValModel] (a b c d e f g h : Int)
+    (h1 : -1152921504606846976 <= a) (h2 : a <= 1152921504606846975) (h3 : -1152921504606846976 <= b)
+    (h4 : b <= 1152921504606846975) (h5 : -1152921504606846976 <= c) (h6 : c <= 1152921504606846975)
+    (h7 : -1152921504606846976 <= d) (h8 : d <= 1152921504606846975) (h9 : -1152921504606846976 <= e)
+    (h10 : e <= 1152921504606846975) (h11 : -1152921504606846976 <= f) (h12 : f <= 1152921504606846975)
+    (h13 : -1152921504606846976 <= g) (h14 : g <= 1152921504606846975) (h15 : -1152921504606846976 <= h)
+    (h16 : h <= 1152921504606846975) :
+    elf_checked_kimg_pair_rc (AVal.int a) (AVal.int b) (AVal.int c) (AVal.int d) (AVal.int e) (AVal.int f)
+      (AVal.int g) (AVal.int h) = AVal.int (elf_checked_kimg_pair_rc_typed a b c d e f g h) := by
+  unfold elf_checked_kimg_pair_rc elf_checked_kimg_pair_rc_typed
+  simp only [kite_cond, kdite_cond, aGuard]
+  simp (disch := omega) only [kin61, Bool.cond_true, bkle, aTruth_aBool]
+  simp (disch := omega) only [bknil, kcond_bool, kcond_self, kcond_and, kcond_or, kdec_bool, kret_cond, aTruth_aBool, bknot, kret61]
+  simp only [kcond_int]
+
+private theorem bx_kimg_segs [AValModel] (buf : List Int) (base i : Int) (hb0 : 0 <= base)
+    (hb1 : base <= 576460752303423488) (hi0 : 0 <= i) (hi1 : i <= 64) :
+    elf_checked_kimg_seg_vs (AVal.u8vec buf) (AVal.int base) (AVal.int i) =
+      AVal.int (elf_checked_kimg_seg_vs_typed buf base i) /\
+    elf_checked_kimg_seg_vl (AVal.u8vec buf) (AVal.int base) (AVal.int i) =
+      AVal.int (elf_checked_kimg_seg_vl_typed buf base i) /\
+    elf_checked_kimg_seg_ps (AVal.u8vec buf) (AVal.int base) (AVal.int i) =
+      AVal.int (elf_checked_kimg_seg_ps_typed buf base i) /\
+    elf_checked_kimg_seg_pl (AVal.u8vec buf) (AVal.int base) (AVal.int i) =
+      AVal.int (elf_checked_kimg_seg_pl_typed buf base i) := by
+  have r16 := ku32_rng buf base i 16; have r20 := ku32_rng buf base i 20; have r24 := ku32_rng buf base i 24
+  have r28 := ku32_rng buf base i 28; have r40 := ku32_rng buf base i 40; have r44 := ku32_rng buf base i 44
+  unfold elf_checked_kimg_seg_vs elf_checked_kimg_seg_vs_typed elf_checked_kimg_seg_vl elf_checked_kimg_seg_vl_typed
+    elf_checked_kimg_seg_ps elf_checked_kimg_seg_ps_typed elf_checked_kimg_seg_pl elf_checked_kimg_seg_pl_typed
+  simp only [kite_cond, aGuard, aGuardTy, aIsU8Vec]
+  simp (disch := omega) only [kin61, Bool.cond_true, reduceIte, bx_kimg_u32, bx_kimg_page, bx_kimg_last_page]
+  simp only [elf_checked_kimg_page_typed, elf_checked_kimg_last_page_typed, alien_fdiv_pos_eq _ 4096 (by omega)]
+  refine .intro (kret61 (by omega) (by omega)) (.intro (kret61 (by omega) (by omega))
+    (.intro (kret61 (by omega) (by omega)) (kret61 (by omega) (by omega))))
+
+private theorem bx_kimg_entry_in [AValModel] (buf : List Int) (base i ehi elo : Int) (hb0 : 0 <= base)
+    (hb1 : base <= 576460752303423488) (hi0 : 0 <= i) (hi1 : i <= 64) (h1 : 0 <= ehi) (h2 : ehi < 4294967296)
+    (h3 : 0 <= elo) (h4 : elo < 4294967296) :
+    elf_checked_kimg_entry_in_p (AVal.u8vec buf) (AVal.int base) (AVal.int i) (AVal.int ehi) (AVal.int elo) =
+      aBool (elf_checked_kimg_entry_in_p_typed buf base i ehi elo) := by
+  have r4 := ku32_rng buf base i 4; have r16 := ku32_rng buf base i 16; have r20 := ku32_rng buf base i 20
+  have r32 := ku32_rng buf base i 32; have r36 := ku32_rng buf base i 36
+  unfold elf_checked_kimg_entry_in_p elf_checked_kimg_entry_in_p_typed
+  simp only [kite_cond, kdite_cond, aGuard, aGuardTy, aIsU8Vec]
+  simp (disch := omega) only [kin61, Bool.cond_true, reduceIte, bx_kimg_u32, bkeq, aTruth_aBool, bx_bit_set,
+    bx_kimg_in_span]
+  simp (disch := omega) only [bknil, kcond_bool, kcond_self, kcond_and, kcond_or, kdec_bool, aTruth_aBool, bknot]
+
+private theorem bx_kimg_ehdr_rc [AValModel] (buf : List Int) (pos n : Int) (hp0 : 0 <= pos)
+    (hp1 : pos <= 576460752303423488) (hn1 : -1152921504606846976 <= n) (hn2 : n <= 1152921504606846975) :
+    elf_checked_kimg_ehdr_rc (AVal.u8vec buf) (AVal.int pos) (AVal.int n) =
+      AVal.int (elf_checked_kimg_ehdr_rc_typed buf pos n) := by
+  have r56 := u16_rng buf (pos + 56); have r32 := u32_rng buf (pos + 32); have r18 := u16_rng buf (pos + 18)
+  unfold elf_checked_kimg_ehdr_rc elf_checked_kimg_ehdr_rc_typed
+  simp only [kite_cond, kdite_cond, aGuard, aGuardTy, aIsU8Vec]
+  simp (disch := omega) only [kin61, Bool.cond_true, reduceIte, bkadd, bksub, bkmul, bklt, bkgt, bkeq, bknot,
+    aTruth_aBool, ktruth_nil, bx_read_u16, bx_read_u32, bx_ident_ok, bx_machine_ok]
+  simp (disch := omega) only [bknil, kcond_bool, kcond_self, kcond_and, kcond_or, kdec_bool, kret_cond,
+    aTruth_aBool, bknot, kret61]
+  simp only [kcond_int, Bool.or_assoc]
+
+private theorem kseg_rng (buf : List Int) (base i : Int) :
+    (0 <= elf_checked_kimg_seg_vs_typed buf base i /\ elf_checked_kimg_seg_vs_typed buf base i < 4503599627370496) /\
+    (-1 <= elf_checked_kimg_seg_vl_typed buf base i /\ elf_checked_kimg_seg_vl_typed buf base i < 9007199254740992) /\
+    (0 <= elf_checked_kimg_seg_ps_typed buf base i /\ elf_checked_kimg_seg_ps_typed buf base i < 4503599627370496) /\
+    (-1 <= elf_checked_kimg_seg_pl_typed buf base i /\ elf_checked_kimg_seg_pl_typed buf base i < 9007199254740992) := by
+  have r16 := ku32_rng buf base i 16; have r20 := ku32_rng buf base i 20; have r24 := ku32_rng buf base i 24
+  have r28 := ku32_rng buf base i 28; have r40 := ku32_rng buf base i 40; have r44 := ku32_rng buf base i 44
+  simp only [elf_checked_kimg_seg_vs_typed, elf_checked_kimg_seg_vl_typed, elf_checked_kimg_seg_ps_typed,
+    elf_checked_kimg_seg_pl_typed, elf_checked_kimg_page_typed, elf_checked_kimg_last_page_typed,
+    alien_fdiv_pos_eq _ 4096 (by omega)] at *
+  omega
+
+private theorem kdite_ge {c : Prop} [Decidable c] {e r k : Int} (he : k <= e) (hr : k <= r) :
+    k <= (if _h : c then e else r) := by
+  by_cases hc : c
+  . simp only [hc, reduceDIte]; exact he
+  . simp only [hc, reduceDIte]; exact hr
+
+private theorem kpair_rc_ge (a b c d e f g h : Int) : -15 <= elf_checked_kimg_pair_rc_typed a b c d e f g h := by
+  unfold elf_checked_kimg_pair_rc_typed
+  repeat (first | apply kdite_ge (by decide) | decide)
+
+private theorem kload_file_rc_ge (n pf ohi olo vlo plo fhi flo mhi mlo ahi alo : Int) :
+    -9 <= elf_checked_kimg_load_file_rc_typed n pf ohi olo vlo plo fhi flo mhi mlo ahi alo := by
+  unfold elf_checked_kimg_load_file_rc_typed
+  repeat (first | apply kdite_ge (by decide) | decide)
+
+private theorem kload_span_rc_ge (m vs vl ps pl : Int) : -13 <= elf_checked_kimg_load_span_rc_typed m vs vl ps pl := by
+  unfold elf_checked_kimg_load_span_rc_typed
+  repeat (first | apply kdite_ge (by decide) | decide)
+
+private theorem kpair_scan_rng (buf : List Int) (base vs vl ps pl : Int) :
+    forall (m : Nat) (j rem : Int) (hrem : rem >= 0), rem = m ->
+      -15 <= elf_checked_kimg_pair_scan_typed buf base j vs vl ps pl rem hrem /\
+      elf_checked_kimg_pair_scan_typed buf base j vs vl ps pl rem hrem <= 0 := by
+  intro m
+  induction m with
+  | zero =>
+    intro j rem hrem hm
+    rw [elf_checked_kimg_pair_scan_typed]; simp only [show rem <= 0 by omega, reduceDIte]; omega
+  | succ m ih =>
+    intro j rem hrem hm
+    rw [elf_checked_kimg_pair_scan_typed]
+    simp only [show Not (rem <= 0) by omega, reduceDIte]
+    split
+    . exact ih (j + 1) (rem - 1) (by omega) (by omega)
+    . have := kpair_rc_ge (elf_checked_kimg_seg_vs_typed buf base j) (elf_checked_kimg_seg_vl_typed buf base j)
+        (elf_checked_kimg_seg_ps_typed buf base j) (elf_checked_kimg_seg_pl_typed buf base j) vs vl ps pl
+      split
+      . omega
+      . exact ih (j + 1) (rem - 1) (by omega) (by omega)
+
+private theorem bx_kimg_pair_scan [AValModel] (buf : List Int) (base vs vl ps pl : Int) (hb0 : 0 <= base)
+    (hb1 : base <= 576460752303423488) (h1 : -1 <= vs) (h2 : vs < 9007199254740992) (h3 : -1 <= vl)
+    (h4 : vl < 9007199254740992) (h5 : -1 <= ps) (h6 : ps < 9007199254740992) (h7 : -1 <= pl)
+    (h8 : pl < 9007199254740992) :
+    forall (m fuel : Nat) (j rem : Int) (hrem : rem >= 0), rem = m -> m + 1 <= fuel -> 0 <= j -> j + rem <= 64 ->
+      elf_checked_kimg_pair_scan fuel (AVal.u8vec buf) (AVal.int base) (AVal.int j) (AVal.int vs) (AVal.int vl)
+        (AVal.int ps) (AVal.int pl) (AVal.int rem) =
+      AVal.int (elf_checked_kimg_pair_scan_typed buf base j vs vl ps pl rem hrem) := by
+  intro m
+  induction m with
+  | zero =>
+    intro fuel j rem hrem hm hf hj hjr
+    obtain ⟨f, rfl⟩ : exists f, fuel = f + 1 := .intro (fuel - 1) (by omega)
+    rw [elf_checked_kimg_pair_scan_typed]
+    simp only [elf_checked_kimg_pair_scan, kite_cond, aGuard, aGuardTy, aIsU8Vec, show rem <= 0 by omega,
+      reduceDIte]
+    simp (disch := omega) only [kin61, Bool.cond_true, reduceIte, bkle, aTruth_aBool, show rem <= 0 by omega,
+      decide_true]
+    exact kret61 (by omega) (by omega)
+  | succ m ih =>
+    intro fuel j rem hrem hm hf hj hjr
+    obtain ⟨f, rfl⟩ : exists f, fuel = f + 1 := .intro (fuel - 1) (by omega)
+    have hs := bx_kimg_segs buf base j hb0 hb1 hj (by omega)
+    have hr := kseg_rng buf base j
+    have hu := ku32_rng buf base j 0
+    have hpr := kpair_scan_rng buf base vs vl ps pl m (j + 1) (rem - 1) (by omega) (by omega)
+    rw [elf_checked_kimg_pair_scan_typed]
+    simp only [elf_checked_kimg_pair_scan, kite_cond, aGuard, aGuardTy, aIsU8Vec, show Not (rem <= 0) by omega,
+      reduceDIte]
+    simp (disch := omega) only [kin61, Bool.cond_true, reduceIte, bkle, bklt, bkeq, bknot, bkadd, bksub, aTruth_aBool,
+      show Not (rem <= 0) by omega, decide_false, Bool.cond_false, bx_kimg_u32, hs.1, hs.2.1, hs.2.2.1, hs.2.2.2,
+      bx_kimg_pair_rc, ih]
+    by_cases hu1 : elf_checked_kimg_u32_typed buf base j 0 = 1
+    . have hpc := kpair_rc_ge (elf_checked_kimg_seg_vs_typed buf base j) (elf_checked_kimg_seg_vl_typed buf base j)
+        (elf_checked_kimg_seg_ps_typed buf base j) (elf_checked_kimg_seg_pl_typed buf base j) vs vl ps pl
+      simp only [hu1, decide_true, Bool.not_true, Bool.cond_false, Bool.false_eq_true, reduceDIte]
+      by_cases hneg : elf_checked_kimg_pair_rc_typed (elf_checked_kimg_seg_vs_typed buf base j)
+          (elf_checked_kimg_seg_vl_typed buf base j) (elf_checked_kimg_seg_ps_typed buf base j)
+          (elf_checked_kimg_seg_pl_typed buf base j) vs vl ps pl < 0
+      . simp only [hneg, decide_true, Bool.cond_true, reduceDIte]; exact kret61 (by omega) (by omega)
+      . simp only [hneg, decide_false, Bool.cond_false, reduceDIte]; exact kret61 (by omega) (by omega)
+    . simp only [hu1, decide_false, Bool.not_false, Bool.cond_true, reduceDIte]
+      exact kret61 (by omega) (by omega)
+
+private theorem kphdr_rc_rng (buf : List Int) (base n mach i : Int) :
+    -15 <= elf_checked_kimg_phdr_rc_typed buf base n mach i /\ elf_checked_kimg_phdr_rc_typed buf base n mach i <= 0 := by
+  unfold elf_checked_kimg_phdr_rc_typed
+  split
+  . omega
+  . dsimp only
+    split
+    . rename_i h; have := kload_file_rc_ge n (elf_checked_kimg_u32_typed buf base i 4)
+        (elf_checked_kimg_u32_typed buf base i 12) (elf_checked_kimg_u32_typed buf base i 8)
+        (elf_checked_kimg_u32_typed buf base i 16) (elf_checked_kimg_u32_typed buf base i 24)
+        (elf_checked_kimg_u32_typed buf base i 36) (elf_checked_kimg_u32_typed buf base i 32)
+        (elf_checked_kimg_u32_typed buf base i 44) (elf_checked_kimg_u32_typed buf base i 40)
+        (elf_checked_kimg_u32_typed buf base i 52) (elf_checked_kimg_u32_typed buf base i 48)
+      omega
+    . split
+      . rename_i h1 h2; have := kload_span_rc_ge mach (elf_checked_kimg_seg_vs_typed buf base i)
+          (elf_checked_kimg_seg_vl_typed buf base i) (elf_checked_kimg_seg_ps_typed buf base i)
+          (elf_checked_kimg_seg_pl_typed buf base i)
+        omega
+      . split
+        . exact kpair_scan_rng buf base _ _ _ _ i.toNat 0 i _ (by omega)
+        . omega
+
+private theorem bx_kimg_phdr_rc [AValModel] (buf : List Int) (base n mach i : Int) (fuel : Nat) (hb0 : 0 <= base)
+    (hb1 : base <= 576460752303423488) (hn1 : -1152921504606846976 <= n) (hn2 : n <= 1152921504606846975)
+    (hm1 : -1152921504606846976 <= mach) (hm2 : mach <= 1152921504606846975) (hi0 : 0 <= i) (hi1 : i <= 63)
+    (hf : i + 2 <= fuel) :
+    elf_checked_kimg_phdr_rc fuel (AVal.u8vec buf) (AVal.int base) (AVal.int n) (AVal.int mach) (AVal.int i) =
+      AVal.int (elf_checked_kimg_phdr_rc_typed buf base n mach i) := by
+  obtain ⟨f, rfl⟩ : exists f, fuel = f + 1 := .intro (fuel - 1) (by omega)
+  have hs := bx_kimg_segs buf base i hb0 hb1 hi0 (by omega)
+  have hr := kseg_rng buf base i
+  have r0 := ku32_rng buf base i 0; have r4 := ku32_rng buf base i 4; have r8 := ku32_rng buf base i 8
+  have r12 := ku32_rng buf base i 12; have r16 := ku32_rng buf base i 16; have r24 := ku32_rng buf base i 24
+  have r32 := ku32_rng buf base i 32; have r36 := ku32_rng buf base i 36; have r40 := ku32_rng buf base i 40
+  have r44 := ku32_rng buf base i 44; have r48 := ku32_rng buf base i 48; have r52 := ku32_rng buf base i 52
+  have hrng := kphdr_rc_rng buf base n mach i
+  have hps := bx_kimg_pair_scan buf base (elf_checked_kimg_seg_vs_typed buf base i)
+    (elf_checked_kimg_seg_vl_typed buf base i) (elf_checked_kimg_seg_ps_typed buf base i)
+    (elf_checked_kimg_seg_pl_typed buf base i) hb0 hb1 (by omega) (by omega) (by omega) (by omega) (by omega)
+    (by omega) (by omega) (by omega) i.toNat f 0 i (by omega) (by omega) (by omega) (by omega) (by omega)
+  simp only [elf_checked_kimg_phdr_rc, kite_cond, aGuard, aGuardTy, aIsU8Vec]
+  simp (disch := omega) only [kin61, Bool.cond_true, reduceIte, bklt, bkgt, bkeq, bknot, aTruth_aBool,
+    bx_kimg_u32, hs.1, hs.2.1, hs.2.2.1, hs.2.2.2, bx_kimg_load_file_rc, bx_kimg_load_span_rc,
+    hps]
+  revert hrng
+  unfold elf_checked_kimg_phdr_rc_typed
+  intro hrng
+  by_cases hu : elf_checked_kimg_u32_typed buf base i 0 = 1
+  . simp only [hu, decide_true, Bool.not_true, Bool.cond_false, Bool.false_eq_true, reduceDIte] at hrng |-
+    generalize elf_checked_kimg_load_file_rc_typed n (elf_checked_kimg_u32_typed buf base i 4)
+      (elf_checked_kimg_u32_typed buf base i 12) (elf_checked_kimg_u32_typed buf base i 8)
+      (elf_checked_kimg_u32_typed buf base i 16) (elf_checked_kimg_u32_typed buf base i 24)
+      (elf_checked_kimg_u32_typed buf base i 36) (elf_checked_kimg_u32_typed buf base i 32)
+      (elf_checked_kimg_u32_typed buf base i 44) (elf_checked_kimg_u32_typed buf base i 40)
+      (elf_checked_kimg_u32_typed buf base i 52) (elf_checked_kimg_u32_typed buf base i 48) = frc at hrng |-
+    generalize elf_checked_kimg_load_span_rc_typed mach (elf_checked_kimg_seg_vs_typed buf base i)
+      (elf_checked_kimg_seg_vl_typed buf base i) (elf_checked_kimg_seg_ps_typed buf base i)
+      (elf_checked_kimg_seg_pl_typed buf base i) = src at hrng |-
+    by_cases h1 : frc < 0
+    . simp only [h1, decide_true, Bool.cond_true, reduceDIte] at hrng |-; exact kret61 (by omega) (by omega)
+    . simp only [h1, decide_false, Bool.cond_false, reduceDIte] at hrng |-
+      by_cases h2 : src < 0
+      . simp only [h2, decide_true, Bool.cond_true, reduceDIte] at hrng |-; exact kret61 (by omega) (by omega)
+      . simp only [h2, decide_false, Bool.cond_false, reduceDIte] at hrng |-
+        by_cases h3 : i > 0
+        . simp only [h3, decide_true, Bool.cond_true, reduceDIte] at hrng |-; exact kret61 (by omega) (by omega)
+        . simp only [h3, decide_false, Bool.cond_false, reduceDIte] at hrng |-; exact kret61 (by omega) (by omega)
+  . simp only [hu, decide_false, Bool.not_false, Bool.cond_true, reduceDIte]
+    exact kret61 (by omega) (by omega)
+
+private theorem kscan_rng (buf : List Int) (base n mach phnum ehi elo : Int) :
+    forall (m : Nat) (i rem : Int) (eok : Bool) (hrem : rem >= 0), rem = m ->
+      -16 <= elf_checked_kimg_scan_typed buf base n mach phnum i ehi elo eok rem hrem /\
+      elf_checked_kimg_scan_typed buf base n mach phnum i ehi elo eok rem hrem <= 0 := by
+  intro m
+  induction m with
+  | zero =>
+    intro i rem eok hrem hm
+    rw [elf_checked_kimg_scan_typed]
+    split
+    . split <;> omega
+    . simp only [show rem <= 0 by omega, reduceDIte]; omega
+  | succ m ih =>
+    intro i rem eok hrem hm
+    rw [elf_checked_kimg_scan_typed]
+    split
+    . split <;> omega
+    . simp only [show Not (rem <= 0) by omega, reduceDIte]
+      have := kphdr_rc_rng buf base n mach i
+      split
+      . omega
+      . exact ih (i + 1) (rem - 1) _ (by omega) (by omega)
+
+private theorem bx_kimg_scan [AValModel] (buf : List Int) (base n mach phnum ehi elo : Int) (hb0 : 0 <= base)
+    (hb1 : base <= 576460752303423488) (hn1 : -1152921504606846976 <= n) (hn2 : n <= 1152921504606846975)
+    (hm1 : -1152921504606846976 <= mach) (hm2 : mach <= 1152921504606846975) (hp0 : 0 <= phnum)
+    (hp1 : phnum <= 64) (he1 : 0 <= ehi) (he2 : ehi < 4294967296) (he3 : 0 <= elo) (he4 : elo < 4294967296) :
+    forall (m fuel : Nat) (i rem : Int) (eok : Bool) (hrem : rem >= 0), rem = m -> i + 2 * rem + 1 <= fuel ->
+      0 <= i -> i <= 64 -> rem <= 64 ->
+      elf_checked_kimg_scan fuel (AVal.u8vec buf) (AVal.int base) (AVal.int n) (AVal.int mach) (AVal.int phnum)
+        (AVal.int i) (AVal.int ehi) (AVal.int elo) (aBool eok) (AVal.int rem) =
+      AVal.int (elf_checked_kimg_scan_typed buf base n mach phnum i ehi elo eok rem hrem) := by
+  intro m
+  induction m with
+  | zero =>
+    intro fuel i rem eok hrem hm hf hi0 hi1 hr1
+    obtain ⟨f, rfl⟩ : exists f, fuel = f + 1 := .intro (fuel - 1) (by omega)
+    rw [elf_checked_kimg_scan_typed]
+    simp only [elf_checked_kimg_scan, kite_cond, kdite_cond, aGuard, aGuardTy, aIsU8Vec]
+    simp (disch := omega) only [kin61, Bool.cond_true, reduceIte, bkle, bkge, aTruth_aBool, show rem <= 0 by omega,
+      decide_true, kdec_bool]
+    by_cases h1 : i >= phnum
+    . simp only [h1, decide_true, Bool.cond_true, reduceDIte]
+      cases eok <;> simp only [Bool.cond_true, Bool.cond_false, Bool.false_eq_true, reduceDIte] <;> exact kret61 (by omega) (by omega)
+    . simp only [h1, decide_false, Bool.cond_false, reduceDIte]; exact kret61 (by omega) (by omega)
+  | succ m ih =>
+    intro fuel i rem eok hrem hm hf hi0 hi1 hr1
+    obtain ⟨f, rfl⟩ : exists f, fuel = f + 1 := .intro (fuel - 1) (by omega)
+    rw [elf_checked_kimg_scan_typed]
+    by_cases h1 : i >= phnum
+    . simp only [elf_checked_kimg_scan, kite_cond, aGuard, aGuardTy, aIsU8Vec, h1, reduceDIte]
+      simp (disch := omega) only [kin61, Bool.cond_true, reduceIte, bkge, aTruth_aBool, h1, decide_true]
+      cases eok <;> simp only [Bool.cond_true, Bool.cond_false, Bool.false_eq_true, reduceDIte] <;> exact kret61 (by omega) (by omega)
+    . have hph := bx_kimg_phdr_rc buf base n mach i f hb0 hb1 hn1 hn2 hm1 hm2 hi0 (by omega) (by omega)
+      have hen := bx_kimg_entry_in buf base i ehi elo hb0 hb1 hi0 (by omega) he1 he2 he3 he4
+      have hpr := kphdr_rc_rng buf base n mach i
+      have hsr := kscan_rng buf base n mach phnum ehi elo m (i + 1) (rem - 1)
+        (eok || elf_checked_kimg_entry_in_p_typed buf base i ehi elo) (by omega) (by omega)
+      have hih := ih f (i + 1) (rem - 1) (eok || elf_checked_kimg_entry_in_p_typed buf base i ehi elo) (by omega)
+        (by omega) (by omega) (by omega) (by omega) (by omega)
+      simp only [elf_checked_kimg_scan, kite_cond, aGuard, aGuardTy, aIsU8Vec, h1, show Not (rem <= 0) by omega,
+        reduceDIte]
+      simp (disch := omega) only [kin61, Bool.cond_true, reduceIte, bkge, bkle, bklt, bkadd, bksub, aTruth_aBool, h1,
+        decide_false, Bool.cond_false, show Not (rem <= 0) by omega, hph, hen, kcond_bool, kcond_self]
+      simp only [kdite_cond, kdec_bool, kcond_or]
+      rw [hih]
+      by_cases h2 : elf_checked_kimg_phdr_rc_typed buf base n mach i < 0
+      . simp only [h2, decide_true, Bool.cond_true]; exact kret61 (by omega) (by omega)
+      . simp only [h2, decide_false, Bool.cond_false]; exact kret61 (by omega) (by omega)
+
+private theorem kehdr_rc_ge (buf : List Int) (pos n : Int) : -5 <= elf_checked_kimg_ehdr_rc_typed buf pos n := by
+  unfold elf_checked_kimg_ehdr_rc_typed
+  dsimp only
+  repeat (first | apply kdite_ge (by decide) | decide)
+
+/-- Boxed-to-typed correspondence of the extracted runtime root: for every byte vector of length at most `2^58`,
+    all fixnum `pos` and `n`, and any fuel `>= 129` (`kimg-scan` over up to 64 PHDRs, each running `kimg-pair-scan`
+    over at most 63 earlier PHDRs), the guarded `AVal` root `elf_checked_elf64_validate_kernel_image` never faults
+    (no `i64-range` guard fires) and returns exactly `AVal.int` of `elf_checked_elf64_validate_kernel_image_typed`,
+    so every kernel-image theorem above holds for the boxed runtime model as well. -/
+theorem elf64_kernel_boxed_root_eq_typed [AValModel] (buf : List Int) (pos n : Int) (fuel : Nat) (hf : 129 <= fuel)
+    (hlen : aU8VecLenTyped buf <= 288230376151711744) (hp1 : -1152921504606846976 <= pos)
+    (hp2 : pos <= 1152921504606846975) (hn1 : -1152921504606846976 <= n) (hn2 : n <= 1152921504606846975) :
+    elf_checked_elf64_validate_kernel_image fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int n) =
+      AVal.int (elf_checked_elf64_validate_kernel_image_typed buf pos n) := by
+  have hl0 := alien_u8Len_nonneg buf
+  have hlv : aU8VecLen (AVal.u8vec buf) = AVal.int (aU8VecLenTyped buf) := rfl
+  unfold elf_checked_elf64_validate_kernel_image elf_checked_elf64_validate_kernel_image_typed
+  simp only [kite_cond, aGuard, aGuardTy, aIsU8Vec, hlv]
+  simp (disch := omega) only [kin61, Bool.cond_true, reduceIte, bx_check_span, bknot, aTruth_aBool]
+  by_cases hs : elf_checked_check_span_typed (aU8VecLenTyped buf) pos n = true
+  . have hs' := hs
+    simp only [elf_checked_check_span_typed, Bool.and_eq_true, decide_eq_true_eq] at hs'
+    have hp0 := hs'.1.1.1.2
+    have hpl := hs'.1.1.2
+    have hn0 := hs'.1.2
+    have hnl := hs'.2
+    clear hs'
+    have r56 := u16_rng buf (pos + 56); have r18 := u16_rng buf (pos + 18); have r32 := u32_rng buf (pos + 32)
+    have r28 := u32_rng buf (pos + 28); have r24 := u32_rng buf (pos + 24)
+    have hge := kehdr_rc_ge buf pos n
+    simp (disch := omega) only [hs, Bool.not_true, Bool.cond_false, Bool.false_eq_true, reduceDIte,
+      bx_kimg_ehdr_rc, bklt, aTruth_aBool]
+    by_cases hh : elf_checked_kimg_ehdr_rc_typed buf pos n < 0
+    . simp only [hh, decide_true, Bool.cond_true, reduceDIte]; exact kret61 (by omega) (by omega)
+    . simp only [hh, decide_false, Bool.cond_false, reduceDIte]
+      have h0 : elf_checked_kimg_ehdr_rc_typed buf pos n = 0 := by
+        have := kimg_ehdr_rc_nonpos buf pos n; omega
+      have hph := (kimg_ehdr_rc_sound buf pos n h0).2.2.2.2.2.2.2.2.1
+      simp (disch := omega) only [bkadd, bx_read_u16, bklt, aTruth_aBool]
+      by_cases hq : elf_checked_read_u16_typed buf (pos + 56) false < 1
+      . simp only [hq, decide_true, Bool.cond_true, reduceDIte]; exact kret61 (by omega) (by omega)
+      . simp only [hq, decide_false, Bool.cond_false, reduceDIte]
+        have hsr := kscan_rng buf (pos + elf_checked_read_u32_typed buf (pos + 32) false) n
+          (elf_checked_read_u16_typed buf (pos + 18) false) (elf_checked_read_u16_typed buf (pos + 56) false)
+          (elf_checked_read_u32_typed buf (pos + 28) false) (elf_checked_read_u32_typed buf (pos + 24) false)
+          (elf_checked_read_u16_typed buf (pos + 56) false).toNat 0 (elf_checked_read_u16_typed buf (pos + 56) false)
+          false (by omega) (by omega)
+        have hsc := bx_kimg_scan buf (pos + elf_checked_read_u32_typed buf (pos + 32) false) n
+          (elf_checked_read_u16_typed buf (pos + 18) false) (elf_checked_read_u16_typed buf (pos + 56) false)
+          (elf_checked_read_u32_typed buf (pos + 28) false) (elf_checked_read_u32_typed buf (pos + 24) false)
+          (by omega) (by omega) hn1 hn2 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+          (by omega) (by omega) (elf_checked_read_u16_typed buf (pos + 56) false).toNat fuel 0
+          (elf_checked_read_u16_typed buf (pos + 56) false) false (by omega) (by omega) (by omega) (by omega)
+          (by omega) (by omega)
+        simp (disch := omega) only [bx_read_u32, bx_read_u16, bkadd]
+        rw [bknil, hsc]
+        simp only [bklt, aTruth_aBool]
+        by_cases hr : elf_checked_kimg_scan_typed buf (pos + elf_checked_read_u32_typed buf (pos + 32) false) n
+            (elf_checked_read_u16_typed buf (pos + 18) false) (elf_checked_read_u16_typed buf (pos + 56) false) 0
+            (elf_checked_read_u32_typed buf (pos + 28) false) (elf_checked_read_u32_typed buf (pos + 24) false)
+            false (elf_checked_read_u16_typed buf (pos + 56) false) (by omega) < 0
+        . simp only [hr, decide_true, Bool.cond_true, reduceDIte]; exact kret61 (by omega) (by omega)
+        . simp only [hr, decide_false, Bool.cond_false, reduceDIte]; exact kret61 hn1 hn2
+  . simp only [Bool.not_eq_true] at hs
+    simp only [hs, Bool.not_false, Bool.cond_true, reduceDIte]
+    exact kret61 (by omega) (by omega)
+
+/-! ## Section 8: Axiom Audit for Every Public Theorem -/
 
 #print axioms elf64_flags_bounds_exact
 #print axioms elf64_meta_fail_clears_all_slots
@@ -1447,5 +3292,53 @@ theorem witness_encoders_aa_buf_and_shdr_bounds :
 #print axioms elf64_scan_phdrs_three_load_page_wx_accum
 #print axioms witness_et_exec_other_phdrs_and_eof
 #print axioms witness_encoders_aa_buf_and_shdr_bounds
+
+#print axioms kimg_read_u32_limb
+#print axioms kimg_u32_limb
+#print axioms kimg_page_spec
+#print axioms kimg_last_page_spec
+#print axioms kimg_le_spec
+#print axioms kimg_file_in_spec
+#print axioms kimg_in_span_spec
+#print axioms kimg_bit1_spec
+#print axioms kimg_bit2_spec
+#print axioms kimg_bit4_spec
+#print axioms kimg_limb_arith_61bit
+#print axioms kimg_load_file_rc_sound
+#print axioms kimg_load_span_rc_sound
+#print axioms kimg_pair_rc_sound
+#print axioms kimg_pair_scan_sound
+#print axioms kimg_phdr_rc_sound
+#print axioms kimg_scan_sound
+#print axioms kimg_read_u16_nonneg
+#print axioms kimg_ehdr_rc_sound
+#print axioms kimg_accept_core
+#print axioms elf64_kernel_valid_ehdr
+#print axioms elf64_kernel_load_filesz_le_memsz
+#print axioms elf64_kernel_load_file_range
+#print axioms elf64_kernel_load_granule_alignment
+#print axioms elf64_kernel_load_wx
+#print axioms elf64_kernel_load_rounded_spans_no_wrap
+#print axioms elf64_kernel_load_canonical_va
+#print axioms elf64_kernel_load_low_pa
+#print axioms elf64_kernel_va_page_disjoint
+#print axioms elf64_kernel_pa_page_disjoint
+#print axioms elf64_kernel_wx_no_shared_page
+#print axioms elf64_kernel_entry_file_backed_exec
+#print axioms witness_kernel_positive_x86_64
+#print axioms witness_kernel_positive_aarch64
+#print axioms witness_kernel_positive_flanked_and_pos
+#print axioms witness_kernel_neg_wx_flags
+#print axioms witness_kernel_neg_shared_va_page
+#print axioms witness_kernel_neg_shared_pa_page
+#print axioms witness_kernel_neg_va_pa_wraparound
+#print axioms witness_kernel_neg_canonical_hole
+#print axioms witness_kernel_neg_low_pa
+#print axioms witness_kernel_neg_alignment
+#print axioms witness_kernel_neg_filesz_memsz_file_range
+#print axioms witness_kernel_neg_file_range_carry
+#print axioms witness_kernel_neg_entry
+#print axioms witness_kernel_neg_ehdr
+#print axioms elf64_kernel_boxed_root_eq_typed
 
 end ElfCheckedProof
