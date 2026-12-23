@@ -2,7 +2,7 @@
 #ifndef ALIEN_TOUCH_UIKIT_NODE_MAP_H
 #define ALIEN_TOUCH_UIKIT_NODE_MAP_H
 
-#include "am_ios_index.h"
+#include "../core/am_protocol.h"
 #include "am_ios_leaf_s.h"
 #include <stdlib.h>
 
@@ -55,11 +55,9 @@ static inline void node_map_dispose(AMUIKitNodeMap *map) {
 
 /* Keep >= half buckets empty; leave old map intact on OOM. */
 static inline bool node_map_reserve_insert(AMUIKitNodeMap *map) {
-  if (map->count < map->cap / 2U) return true;
-  uint64_t cap = map->cap ? (uint64_t)map->cap * 2U : 16U;
-  if (cap > UINT32_MAX || cap > SIZE_MAX / sizeof(*map->entries)) return false;
-  AMUIKitNodeEntry *entries = calloc((size_t)cap, sizeof(*entries));
-  if (!entries) return false;
+  int64_t cap = am_uikit_s_map_cap(map->count, map->cap); /* Typed Alien-S: 0 room left, 16 or doubled, -1 maxed out */
+  AMUIKitNodeEntry *entries = cap > 0 ? calloc((size_t)cap, sizeof(*entries)) : NULL;
+  if (!entries) return cap == 0;
   AMUIKitNodeMap grown = {entries, (uint32_t)cap, 0}, old = *map;
   for (uint32_t i = 0; i < old.cap; ++i)
     if (old.entries[i].key) node_map_add(&grown, old.entries[i].key, old.entries[i].value);
@@ -83,11 +81,9 @@ static inline void node_map_erase(AMUIKitNodeMap *map, uint32_t key) {
 
 /* Full-table walk without allocation; reconciler rejects nested writes. */
 static inline AMUIKitNode *node_map_next(const AMUIKitNodeMap *map, uint32_t *i) {
-  while (map->count && *i < map->cap) {
-    const AMUIKitNodeEntry *entry = &map->entries[(*i)++];
-    if (entry->key) return entry->value;
-  }
-  return NULL;
+  int64_t k = map->count ? am_uikit_s_node_index((uint32_t *)(void *)map->entries, map->cap, *i, 2) : -1;
+  *i = k < 0 ? map->cap : (uint32_t)k + 1U;
+  return k < 0 ? NULL : map->entries[k].value;
 }
 
 #endif
