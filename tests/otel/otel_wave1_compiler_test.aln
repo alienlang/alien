@@ -529,7 +529,7 @@
                (call.rt (sym rt_otel_span_end) t1)
                (= (v val) (h.const (i 0)))
                (ret v))
-             (block hdl ((ev val))
+             (block hdl ((ev val)) (attrs handler)
                (call.rt (sym rt_otel_span_end) t0)
                (ret ev))))")
          ;; Negative 2: outer checkpoint commit inside h.catch.enter
@@ -543,7 +543,7 @@
                (call.rt (sym rt_otel_span_end) t0)
                (= (v val) (h.const (i 0)))
                (ret v))
-             (block hdl ((ev val))
+             (block hdl ((ev val)) (attrs handler)
                (call.rt (sym rt_otel_span_end) t0)
                (ret ev))))")
          ;; Negative 3: scope-transition tailcall.rt unconditionally rejected
@@ -2100,6 +2100,8 @@
 ;; slot-trie merge), and 2-span slot-trie loop identity reuse.
 (def- test-air-budget-and-nesting-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (let* ((bmsg "OTel scope verification budget exceeded")
+         (cmsg "Arg count mismatch for h.catch.enter")
+         (amsg "Block-param arity mismatch on edge to block hd")
          (cj-p (cat dir "/air_catchjunk_1m.air"))
          (cjv-p (cat dir "/air_catchjunk_vpad.air"))
          (ap-p (cat dir "/air_arity_pad.air"))
@@ -2139,9 +2141,9 @@
                 " (block H ((p0 i64) (p1 i64)) (br c (B t1) (E)))"
                 " (block B ((q i64)) (jump (H p0 p1)))"
                 " (block E () (call.rt (sym rt_otel_span_end) t1) (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
-         (cj-res (bench-air-file-min-ms cj-p 2 nil bmsg -1 t))
-         (cjv-res (bench-air-file-min-ms cjv-p 2 nil bmsg -1 t))
-         (ap-res (bench-air-file-min-ms ap-p 2 nil bmsg -1 t))
+         (cj-res (bench-air-file-min-ms cj-p 2 nil cmsg -1 t))
+         (cjv-res (bench-air-file-min-ms cjv-p 2 nil cmsg -1 t))
+         (ap-res (bench-air-file-min-ms ap-p 2 nil amsg -1 t))
          (dd-res (bench-air-file-min-ms dd-p 2 t "" -1 t))
          (dl-res (bench-air-file-min-ms dl-p 2 t "" -1 t))
          (rf-res (bench-air-file-min-ms rf-p 2 nil bmsg -1 t))

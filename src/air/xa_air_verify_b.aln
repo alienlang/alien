@@ -1912,54 +1912,57 @@
 ;;; ============================================================================
 
 ;; Tests whether an SSA variable or its h.refine root has been consumed by an in-place reuse op.
-(def- xa-air-v-var-consumed-p (vn consumed valtbl blocks)
-  (let ((root (xa-air-v-refine-root vn valtbl blocks (map) 0)))
+(def- xa-air-v-var-consumed-p (vn consumed rmemo)
+  (let ((root (xa-air-v-m-refine-root vn rmemo)))
     (or (xa-sb-has-p vn consumed) (xa-sb-has-p root consumed))))
 
 ;; Emits diagnostics when an instruction or terminator reads a value already consumed by a reuse op.
-(def- xa-air-v-check-consumed-vars (vars consumed valtbl blocks emit-p fn-name blk-name src errs)
+(def- xa-air-v-check-consumed-vars (vars consumed rmemo emit-p fn-name blk-name src errs)
   (if (or (null emit-p) (null vars))
     errs
     (let ((vn (car vars)))
-      (if (null (xa-air-v-var-consumed-p vn consumed valtbl blocks))
-        (xa-air-v-check-consumed-vars (cdr vars) consumed valtbl blocks emit-p fn-name blk-name src errs)
-        (xa-air-v-check-consumed-vars (cdr vars) consumed valtbl blocks emit-p fn-name blk-name src
+      (if (null (xa-air-v-var-consumed-p vn consumed rmemo))
+        (xa-air-v-check-consumed-vars (cdr vars) consumed rmemo emit-p
+          fn-name blk-name src errs)
+        (xa-air-v-check-consumed-vars (cdr vars) consumed rmemo emit-p
+          fn-name blk-name src
           (xa-air-v-push-err errs fn-name blk-name src
             (cat "Use of consumed value " (cat (str vn) " after reuse op"))))))))
 
 ;; Increments root SSA use counts for each variable operand after resolving through h.refine chains.
-(def- xa-air-v-inc-use-vars (vars valtbl blocks uses-m)
+(def- xa-air-v-inc-use-vars (vars rmemo uses-m)
   (if (null vars)
     uses-m
-    (let* ((root (xa-air-v-refine-root (car vars) valtbl blocks (map) 0))
+    (let* ((root (xa-air-v-m-refine-root (car vars) rmemo))
            (cur (xa-sb-get-val root uses-m))
            (nuses (xa-sb-put root (if (null cur) 1 (fx+ cur 1)) uses-m)))
-      (xa-air-v-inc-use-vars (cdr vars) valtbl blocks nuses))))
+      (xa-air-v-inc-use-vars (cdr vars) rmemo nuses))))
 
 ;; Tallies non-h.refine root SSA uses across all instructions in a block for single-use uniqueness checks.
-(def- xa-air-v-count-uses-insts (insts i n valtbl blocks uses-m)
+(def- xa-air-v-count-uses-insts (insts i n rmemo uses-m)
   (if (fx>= i n)
     uses-m
     (let* ((inst (xa-air-v-inst-at insts i))
            (opstr (str (xa-air-inst-op inst)))
            (nuses (if (equal opstr "h.refine")
                     uses-m
-                    (xa-air-v-inc-use-vars (xa-air-v-inst-vars inst) valtbl blocks uses-m))))
-      (xa-air-v-count-uses-insts insts (fx+ i 1) n valtbl blocks nuses))))
+                    (xa-air-v-inc-use-vars (xa-air-v-inst-vars inst) rmemo uses-m))))
+      (xa-air-v-count-uses-insts insts (fx+ i 1) n rmemo nuses))))
 
 ;; Computes total root SSA use counts across all blocks' instructions and terminators in a function.
-(def xa-air-v-count-fn-uses (blocks b nb valtbl uses-m)
+(def xa-air-v-count-fn-uses (blocks b nb rmemo uses-m)
   (if (fx>= b nb)
     uses-m
     (let* ((blk (xa-air-v-blk-at blocks b))
            (insts (xa-air-blk-insts blk))
-           (u1 (xa-air-v-count-uses-insts insts 0 (xa-air-v-ninsts insts) valtbl blocks uses-m))
+           (u1 (xa-air-v-count-uses-insts insts 0 (xa-air-v-ninsts insts) rmemo uses-m))
            (term (xa-air-blk-term blk))
-           (u2 (if (null term) u1 (xa-air-v-inc-use-vars (xa-air-v-term-vars term) valtbl blocks u1))))
-      (xa-air-v-count-fn-uses blocks (fx+ b 1) nb valtbl u2))))
+           (u2 (if (null term) u1 (xa-air-v-inc-use-vars (xa-air-v-term-vars term) rmemo u1))))
+      (xa-air-v-count-fn-uses blocks (fx+ b 1) nb rmemo u2))))
 
 ;; Verifies consuming reuse ops (unique non-constant single-use operand, no same-inst reuse) and tracks consumed roots.
-(def- xa-air-v-step-consume-insts (insts i n rstk consumed valtbl blocks blkidx uses-m emit-p fn-name blk-name errs houts)
+(def- xa-air-v-step-consume-insts
+  (insts i n rstk consumed valtbl rmemo blkidx uses-m emit-p fn-name blk-name errs houts)
   (if (fx>= i n)
     (list rstk consumed errs houts)
     (let* ((inst (xa-air-v-inst-at insts i))
@@ -1969,7 +1972,8 @@
            (args (xa-air-inst-args inst))
            (dsts (xa-air-inst-dsts inst))
            (src (xa-air-inst-src inst))
-           (e1 (xa-air-v-check-consumed-vars (xa-air-v-inst-vars inst) consumed valtbl blocks emit-p fn-name blk-name src errs))
+           (e1 (xa-air-v-check-consumed-vars (xa-air-v-inst-vars inst) consumed rmemo
+                 emit-p fn-name blk-name src errs))
            (is-cons (xa-air-v-is-consuming-p inst))
            (cargs (if (and (or (equal opstr "call.rt") (equal opstr "tailcall.rt")
                                (equal opstr "call") (equal opstr "call.u") (equal opstr "tailcall"))
@@ -1980,8 +1984,8 @@
            (e2 (if (and emit-p is-cons)
                  (if (and (pairp cargs) (eq (xa-air-v-op-tag (car cargs)) 'var))
                    (let* ((xnm (xa-air-v-op-arg1 (car cargs)))
-                          (ea (if (and (xa-air-v-chain-has-fact-loop xnm "unique" valtbl blocks (map) 0)
-                                       (null (xa-air-v-val-const-origin-loop xnm valtbl blocks (map) 0)))
+                          (ea (if (and (xa-air-v-m-has-unique-p xnm valtbl rmemo)
+                                       (null (xa-air-v-m-const-origin-p xnm valtbl rmemo)))
                                 e1
                                 (xa-air-v-push-err e1 fn-name blk-name src
                                   (cat "Consuming reuse op requires unique non-constant operand on " (str xnm)))))
@@ -1990,7 +1994,7 @@
                                 (xa-air-v-push-err ea fn-name blk-name src
                                   (cat "Consumed value " (cat (str xnm) " reused in same instruction args")))
                                 ea))
-                          (root (xa-air-v-refine-root xnm valtbl blocks (map) 0))
+                          (root (xa-air-v-m-refine-root xnm rmemo))
                           (uc (let ((u (xa-sb-get-val root uses-m))) (if (null u) 0 u))))
                      (if (fx> uc 1)
                        (xa-air-v-push-err eb fn-name blk-name src
@@ -2002,7 +2006,7 @@
            (c1 (xa-air-v-set-del-dsts dsts consumed))
            (c2 (if (and is-cons (pairp cargs) (eq (xa-air-v-op-tag (car cargs)) 'var))
                  (let* ((xnm (xa-air-v-op-arg1 (car cargs)))
-                        (root (xa-air-v-refine-root xnm valtbl blocks (map) 0)))
+                        (root (xa-air-v-m-refine-root xnm rmemo)))
                    (xa-sb-put root t (xa-sb-put xnm t c1)))
                  c1))
            (cf (xa-air-v-stack-catch-frame rstk))
@@ -2013,31 +2017,38 @@
         ((or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter"))
          (let* ((hes (xa-air-v-inst-handler-edges-args args blkidx nil))
                 (hid (if (pairp hes) (car (car hes)) nil)))
-           (xa-air-v-step-consume-insts insts (fx+ i 1) n (cons (list 'catch hid 0 0) rstk) c2 valtbl blocks blkidx uses-m
-             emit-p fn-name blk-name e2 (cons (list hes c2) nh1))))
+           (xa-air-v-step-consume-insts insts (fx+ i 1) n (cons (list 'catch hid 0 0) rstk)
+             c2 valtbl rmemo blkidx uses-m emit-p fn-name blk-name e2
+             (cons (list hes c2) nh1))))
         ((or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit"))
-         (let ((nr (if (and (pairp rstk) (pairp (car rstk)) (eq (car (car rstk)) 'catch)) (cdr rstk) rstk)))
-           (xa-air-v-step-consume-insts insts (fx+ i 1) n nr c2 valtbl blocks blkidx uses-m emit-p fn-name blk-name e2 nh1)))
+         (let ((nr (if (and (pairp rstk) (pairp (car rstk)) (eq (car (car rstk)) 'catch))
+                     (cdr rstk) rstk)))
+           (xa-air-v-step-consume-insts insts (fx+ i 1) n nr c2 valtbl rmemo blkidx uses-m
+             emit-p fn-name blk-name e2 nh1)))
         ((or (not (fx= (fxand flags 32) 0)) (equal opstr "h.arena.enter"))
-         (xa-air-v-step-consume-insts insts (fx+ i 1) n (cons 'arena rstk) c2 valtbl blocks blkidx uses-m emit-p fn-name blk-name e2 nh1))
+         (xa-air-v-step-consume-insts insts (fx+ i 1) n (cons 'arena rstk) c2 valtbl rmemo
+           blkidx uses-m emit-p fn-name blk-name e2 nh1))
         ((or (not (fx= (fxand flags 64) 0)) (equal opstr "h.arena.exit"))
          (let ((nr (if (and (pairp rstk) (eq (car rstk) 'arena)) (cdr rstk) rstk)))
-           (xa-air-v-step-consume-insts insts (fx+ i 1) n nr c2 valtbl blocks blkidx uses-m emit-p fn-name blk-name e2 nh1)))
+           (xa-air-v-step-consume-insts insts (fx+ i 1) n nr c2 valtbl rmemo blkidx uses-m
+             emit-p fn-name blk-name e2 nh1)))
         (t
-         (xa-air-v-step-consume-insts insts (fx+ i 1) n rstk c2 valtbl blocks blkidx uses-m emit-p fn-name blk-name e2 nh1))))))
+         (xa-air-v-step-consume-insts insts (fx+ i 1) n rstk c2 valtbl rmemo blkidx uses-m
+           emit-p fn-name blk-name e2 nh1))))))
 
 ;; Propagates consumed-value status from CFG edge arguments to successor block parameters.
-(def- xa-air-v-consume-edge-params (arg-ops params cout valtbl blocks acc)
+(def- xa-air-v-consume-edge-params (arg-ops params cout rmemo acc)
   (if (or (null arg-ops) (null params))
     acc
     (let* ((aop (car arg-ops)) (pname (xa-air-v-param-name (car params))))
       (if (and (eq (xa-air-v-op-tag aop) 'var)
-               (xa-air-v-var-consumed-p (xa-air-v-op-arg1 aop) cout valtbl blocks))
-        (xa-air-v-consume-edge-params (cdr arg-ops) (cdr params) cout valtbl blocks (xa-sb-put pname t acc))
-        (xa-air-v-consume-edge-params (cdr arg-ops) (cdr params) cout valtbl blocks acc)))))
+               (xa-air-v-var-consumed-p (xa-air-v-op-arg1 aop) cout rmemo))
+        (xa-air-v-consume-edge-params (cdr arg-ops) (cdr params) cout rmemo
+          (xa-sb-put pname t acc))
+        (xa-air-v-consume-edge-params (cdr arg-ops) (cdr params) cout rmemo acc)))))
 
 ;; Propagates the may-be-consumed value set along outgoing CFG edges, enqueuing successors on growth.
-(def- xa-air-v-consume-prop (edges cout blocks cin-m wl in-wl valtbl ordered-vars)
+(def- xa-air-v-consume-prop (edges cout blocks cin-m wl in-wl rmemo ordered-vars)
   (if (null edges)
     (list cin-m wl in-wl)
     (let* ((ed (car edges))
@@ -2045,24 +2056,27 @@
            (arg-ops (nth 1 ed))
            (tparams (xa-air-blk-params (xa-air-v-blk-at blocks tb)))
            (cclean (xa-air-v-set-del-params tparams cout))
-           (edge-c (xa-air-v-consume-edge-params arg-ops tparams cout valtbl blocks cclean))
+           (edge-c (xa-air-v-consume-edge-params arg-ops tparams cout rmemo cclean))
            (old-h (xa-sb-get tb cin-m))
            (new-c (if (null old-h) edge-c (xa-air-v-set-union (cdr old-h) edge-c ordered-vars)))
            (changed (or (null old-h) (xa-air-v-set-grew-p (cdr old-h) new-c)))
            (wp (if changed (xa-air-v-wl-push tb wl in-wl) (cons wl in-wl))))
       (xa-air-v-consume-prop (cdr edges) cout blocks
-        (xa-sb-put tb new-c cin-m) (car wp) (cdr wp) valtbl ordered-vars))))
+        (xa-sb-put tb new-c cin-m) (car wp) (cdr wp) rmemo ordered-vars))))
 
 ;; Propagates mid-block consumed sets to catch handler targets along exception edges.
-(def- xa-air-v-consume-prop-handlers (houts blocks cin-m wl in-wl valtbl ordered-vars)
+(def- xa-air-v-consume-prop-handlers (houts blocks cin-m wl in-wl rmemo ordered-vars)
   (if (null houts)
     (list cin-m wl in-wl)
     (let* ((ho (car houts))
-           (res (xa-air-v-consume-prop (car ho) (nth 1 ho) blocks cin-m wl in-wl valtbl ordered-vars)))
-      (xa-air-v-consume-prop-handlers (cdr houts) blocks (car res) (nth 1 res) (nth 2 res) valtbl ordered-vars))))
+           (res (xa-air-v-consume-prop (car ho) (nth 1 ho) blocks cin-m wl in-wl
+                  rmemo ordered-vars)))
+      (xa-air-v-consume-prop-handlers (cdr houts) blocks (car res) (nth 1 res)
+        (nth 2 res) rmemo ordered-vars))))
 
 ;; Forward fixpoint dataflow computing may-be-consumed SSA values across all reachable blocks.
-(def- xa-air-v-consume-df-loop (wl in-wl blocks blkidx rstack-m cin-m valtbl ordered-vars)
+(def- xa-air-v-consume-df-loop
+  (wl in-wl blocks blkidx rstack-m cin-m valtbl rmemo ordered-vars)
   (if (null wl)
     cin-m
     (let* ((b (car wl))
@@ -2073,7 +2087,8 @@
            (blk (xa-air-v-blk-at blocks b))
            (insts (xa-air-blk-insts blk))
            (ci (let ((h (xa-sb-get b cin-m))) (if (null h) (map) (cdr h))))
-           (sres (xa-air-v-step-consume-insts insts 0 (xa-air-v-ninsts insts) rstk ci valtbl blocks blkidx nil nil nil nil nil nil))
+           (sres (xa-air-v-step-consume-insts insts 0 (xa-air-v-ninsts insts) rstk ci
+                   valtbl rmemo blkidx nil nil nil nil nil nil))
            (orstk (car sres))
            (cout (nth 1 sres))
            (houts0 (nth 3 sres))
@@ -2083,12 +2098,16 @@
                     (cons (list (list (list (nth 1 cf) nil t)) cout) houts0)
                     houts0))
            (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
-           (p1 (xa-air-v-consume-prop tedges cout blocks cin-m rem-wl rem-iwl valtbl ordered-vars))
-           (p2 (xa-air-v-consume-prop-handlers houts blocks (car p1) (nth 1 p1) (nth 2 p1) valtbl ordered-vars)))
-      (xa-air-v-consume-df-loop (nth 1 p2) (nth 2 p2) blocks blkidx rstack-m (car p2) valtbl ordered-vars))))
+           (p1 (xa-air-v-consume-prop tedges cout blocks cin-m rem-wl rem-iwl
+                 rmemo ordered-vars))
+           (p2 (xa-air-v-consume-prop-handlers houts blocks (car p1) (nth 1 p1)
+                 (nth 2 p1) rmemo ordered-vars)))
+      (xa-air-v-consume-df-loop (nth 1 p2) (nth 2 p2) blocks blkidx rstack-m (car p2)
+        valtbl rmemo ordered-vars))))
 
 ;; Emits final use-after-consume and reuse-precondition diagnostics across all blocks.
-(def- xa-air-v-consume-emit-blks (blocks b nb rpo-num rstack-m cin-m valtbl blkidx uses-m fn-name errs)
+(def- xa-air-v-consume-emit-blks
+  (blocks b nb rpo-num rstack-m cin-m valtbl rmemo blkidx uses-m fn-name errs)
   (if (fx>= b nb)
     errs
     (let* ((blk (xa-air-v-blk-at blocks b))
@@ -2099,22 +2118,282 @@
            (ci (if (not (xa-sb-has-p b rpo-num))
                  (map)
                  (let ((h (xa-sb-get b cin-m))) (if (null h) (map) (cdr h)))))
-           (sres (xa-air-v-step-consume-insts insts 0 (xa-air-v-ninsts insts) rstk ci valtbl blocks blkidx uses-m t fn-name bname errs nil))
+           (sres (xa-air-v-step-consume-insts insts 0 (xa-air-v-ninsts insts) rstk ci
+                   valtbl rmemo blkidx uses-m t fn-name bname errs nil))
            (cout (nth 1 sres))
            (e1 (nth 2 sres))
            (term (xa-air-blk-term blk))
            (e2 (if (null term)
                  e1
-                 (xa-air-v-check-consumed-vars (xa-air-v-term-vars term) cout valtbl blocks t fn-name bname (xa-air-term-src term) e1))))
-      (xa-air-v-consume-emit-blks blocks (fx+ b 1) nb rpo-num rstack-m cin-m valtbl blkidx uses-m fn-name e2))))
+                 (xa-air-v-check-consumed-vars (xa-air-v-term-vars term) cout rmemo t
+                   fn-name bname (xa-air-term-src term) e1))))
+      (xa-air-v-consume-emit-blks blocks (fx+ b 1) nb rpo-num rstack-m cin-m valtbl rmemo
+        blkidx uses-m fn-name e2))))
 
 ;; Runs consume-on-reuse dataflow and error emission using a precomputed root use-count map.
-(def xa-air-v-check-consume-uses (fn rpo-num rstack-m ordered-vars uses-m errs)
+(def xa-air-v-check-consume-uses (fn rpo-num rstack-m ordered-vars uses-m rmemo errs)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (xa-air-v-nblks blocks))
          (blkidx (xa-air-fn-blkidx fn))
          (valtbl (xa-air-fn-valtbl fn))
          (fn-name (xa-air-fn-name fn))
          (cin-m (xa-air-v-consume-df-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx rstack-m
-                  (xa-sb-put 0 (map) (map)) valtbl ordered-vars)))
-    (xa-air-v-consume-emit-blks blocks 0 nb rpo-num rstack-m cin-m valtbl blkidx uses-m fn-name errs)))
+                  (xa-sb-put 0 (map) (map)) valtbl rmemo ordered-vars)))
+    (xa-air-v-consume-emit-blks blocks 0 nb rpo-num rstack-m cin-m valtbl rmemo
+      blkidx uses-m fn-name errs)))
+
+;; Walks only as far as the requested index, stopping at the end or an improper tail.
+(def- xa-air-v-list-at (xs (i i64))
+  (cond ((not (pairp xs)) nil)
+        ((fx= i 0) (car xs))
+        (t (xa-air-v-list-at (cdr xs) (fx- i 1)))))
+
+;; Checks an untrusted index without counting a list or passing a BigInt/f64 to vec-ref.
+(def xa-air-v-at-or-nil (xs i)
+  (cond
+    ((not (and (xa-air-s3-fixnum-p i) (fx>= i 0))) nil)
+    ((vecp xs) (if (fx< i (vec-len xs)) (vec-ref xs i) nil))
+    (t (xa-air-v-list-at xs i))))
+
+;; Resolves an instruction from untrusted block and instruction indices in a valtbl entry.
+(def xa-air-v-def-inst-at (blocks entry)
+  (let ((blk (xa-air-v-at-or-nil blocks (nth 3 entry))))
+    (if (null blk) nil (xa-air-v-at-or-nil (xa-air-blk-insts blk) (nth 4 entry)))))
+
+;; For an SSA value defined by h.refine, returns (parent-var . refined-fact)
+;; for refinement-chain walks.
+(def xa-air-v-refine-info (vname valtbl blocks)
+  (let* ((ve (xa-air-v-val-entry vname valtbl))
+         (inst (if (xa-air-v-op-refine-p (nth 5 ve))
+                 (xa-air-v-def-inst-at blocks ve) nil)))
+    (if (null inst)
+      nil
+      (let* ((args (xa-air-inst-args inst))
+             (p-op (if (pairp args) (car args) nil))
+             (f-op (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) nil))
+             (pname (if (eq (xa-air-v-op-tag p-op) 'var) (xa-air-v-op-arg1 p-op) nil))
+             (rfact (if (eq (xa-air-v-op-tag f-op) 'imm-fact) (xa-air-v-op-arg1 f-op) nil)))
+        (cons pname rfact)))))
+
+;; True when a valtbl op slot denotes an h.refine definition.
+(def- xa-air-v-op-refine-p (dop)
+  (or (equal dop "h.refine") (eq dop 'h.refine)))
+
+;; True when `vname` is defined by h.refine in `valtbl`.
+(def xa-air-v-is-refine-var-p (vname valtbl)
+  (xa-air-v-op-refine-p (nth 5 (xa-air-v-val-entry vname valtbl))))
+
+;; Extracts local `(flags . (kind . tag))` metadata from valtbl facts and optional rfact.
+;; Flag bits: 1=const-origin, 2=immutable, 4=unique.
+(def- xa-air-v-rmemo-local (vf rf const-p)
+  (let* ((k0 (xa-air-v-get-fact vf "kind"))
+         (kind
+           (cond
+             ((not (null k0)) k0)
+             ((null rf) nil)
+             (t (xa-air-v-get-fact (list rf) "kind"))))
+         (t0 (xa-air-v-get-fact vf "tag"))
+         (tag
+           (cond
+             ((not (null t0)) t0)
+             ((null rf) nil)
+             (t (xa-air-v-get-fact (list rf) "tag"))))
+         (b0 (if const-p 1 0))
+         (b1 (if (or (xa-air-v-has-fact-p vf "immutable")
+                     (and (not (null rf)) (xa-air-v-has-fact-p (list rf) "immutable")))
+               2 0))
+         (b2 (if (or (xa-air-v-has-fact-p vf "unique")
+                     (and (not (null rf)) (xa-air-v-has-fact-p (list rf) "unique")))
+               4 0)))
+    (cons (fxor b0 (fxor b1 b2)) (cons kind tag))))
+
+;; Combines a node's local `(flags . (kind . tag))` over a resolved parent entry.
+(def- xa-air-v-rmemo-combine (loc base)
+  (let* ((lk (car (cdr loc)))
+         (lt (cdr (cdr loc)))
+         (bk (car (cdr (cdr base))))
+         (bt (cdr (cdr (cdr base)))))
+    (cons (car base)
+      (cons (fxor (car loc) (car (cdr base)))
+        (cons (if (not (null lk)) lk bk)
+              (if (not (null lt)) lt bt))))))
+
+;; Unwinds a reverse path of `(node . local)` entries on top of `base`, populating `memo`.
+(def- xa-air-v-rmemo-unwind (path base memo)
+  (if (null path)
+    memo
+    (let* ((item (car path))
+           (ent (xa-air-v-rmemo-combine (cdr item) base)))
+      (xa-air-v-rmemo-unwind (cdr path) ent (xa-sb-put (car item) ent memo)))))
+
+;; Splits reverse `path` at cycle entry `target` into `(cyc-rev . tail-path)`.
+(def- xa-air-v-rmemo-split-cyc (path target acc)
+  (let* ((item (car path)) (rest (cdr path)) (nacc (cons item acc)))
+    (if (equal (car item) target)
+      (cons (reverse nacc) rest)
+      (xa-air-v-rmemo-split-cyc rest target nacc))))
+
+;; Pass 1 over cycle nodes in reverse-parent order: unions flags and gathers wrap seeds.
+(def- xa-air-v-rmemo-cyc-seed (cyc fl k tg)
+  (if (null cyc)
+    (cons fl (cons k tg))
+    (let* ((loc (cdr (car cyc)))
+           (lk (car (cdr loc)))
+           (lt (cdr (cdr loc))))
+      (xa-air-v-rmemo-cyc-seed (cdr cyc)
+        (fxor fl (car loc))
+        (if (not (null lk)) lk k)
+        (if (not (null lt)) lt tg)))))
+
+;; Pass 2 over cycle nodes in reverse-parent order: writes exact per-node entries to `memo`.
+(def- xa-air-v-rmemo-cyc-fill (cyc fl k tg memo)
+  (if (null cyc)
+    memo
+    (let* ((item (car cyc))
+           (nd (car item))
+           (loc (cdr item))
+           (lk (car (cdr loc)))
+           (lt (cdr (cdr loc)))
+           (nk (if (not (null lk)) lk k))
+           (nt (if (not (null lt)) lt tg))
+           (ent (cons nd (cons fl (cons nk nt)))))
+      (xa-air-v-rmemo-cyc-fill (cdr cyc) fl nk nt (xa-sb-put nd ent memo)))))
+
+;; Walks an h.refine chain iteratively, memoizing acyclic and cyclic chains in O(1) amortized.
+(def- xa-air-v-rmemo-walk (cur valtbl blocks path seen memo)
+  (cond
+    ((xa-sb-has-p cur memo)
+     (xa-air-v-rmemo-unwind path (xa-sb-get-val cur memo) memo))
+    ((xa-sb-has-p cur seen)
+     (let* ((sp (xa-air-v-rmemo-split-cyc path cur nil))
+            (cyc (car sp))
+            (sd (xa-air-v-rmemo-cyc-seed cyc 0 nil nil))
+            (m1 (xa-air-v-rmemo-cyc-fill cyc (car sd) (car (cdr sd)) (cdr (cdr sd)) memo)))
+       (xa-air-v-rmemo-unwind (cdr sp) (xa-sb-get-val cur m1) m1)))
+    (t
+     (let* ((ve (xa-air-v-val-entry cur valtbl))
+            (vf (nth 2 ve))
+            (dop (nth 5 ve))
+            (ri (if (xa-air-v-op-refine-p dop)
+                  (xa-air-v-refine-info cur valtbl blocks) nil)))
+       (if (and (not (null ri)) (not (null (car ri))))
+         (xa-air-v-rmemo-walk (car ri) valtbl blocks
+           (cons (cons cur (xa-air-v-rmemo-local vf (cdr ri) nil)) path)
+           (xa-sb-put cur t seen) memo)
+         (let* ((ds (str dop))
+                (cp (or (equal ds "h.const") (equal ds "imm-data")))
+                (rf (if (null ri) nil (cdr ri)))
+                (ent (cons cur (xa-air-v-rmemo-local vf rf cp))))
+           (xa-air-v-rmemo-unwind path ent (xa-sb-put cur ent memo))))))))
+
+;; Resolves an h.refine variable `vname` and its chain into `rmemo`, allocating lazily.
+(def xa-air-v-rmemo-resolve (vname valtbl blocks rmemo)
+  (cond
+    ((null vname) rmemo)
+    ((xa-sb-has-p vname rmemo) rmemo)
+    ((not (xa-air-v-is-refine-var-p vname valtbl)) rmemo)
+    (t (xa-air-v-rmemo-walk vname valtbl blocks nil (map) (if (null rmemo) (map) rmemo)))))
+
+;; Resolves each h.refine destination name in `dsts` into `rmemo`.
+(def xa-air-v-rmemo-resolve-dsts (dsts valtbl blocks rmemo)
+  (if (null dsts)
+    rmemo
+    (xa-air-v-rmemo-resolve-dsts (cdr dsts) valtbl blocks
+      (xa-air-v-rmemo-resolve (xa-air-v-dst-name (car dsts)) valtbl blocks rmemo))))
+
+;; Extracts the base variable name of a memory, atomic, memcpy, or memset operand list.
+(def- xa-air-v-base-var-arg (args)
+  (let* ((a0 (if (pairp args) (car args) nil))
+         (op (if (eq (xa-air-v-op-tag a0) 'imm-type)
+               (if (pairp (cdr args)) (car (cdr args)) nil)
+               a0)))
+    (if (eq (xa-air-v-op-tag op) 'var) (xa-air-v-op-arg1 op) nil)))
+
+;; Resolves the base variable operand of a memory, atomic, memcpy, or memset op into `rmemo`.
+(def xa-air-v-rmemo-resolve-base (args valtbl blocks rmemo)
+  (xa-air-v-rmemo-resolve (xa-air-v-base-var-arg args) valtbl blocks rmemo))
+
+;; Ensures any remaining h.refine variable in `vnames` is memoized (used on malformed valtbls).
+(def xa-air-v-rmemo-fill-vars (vnames valtbl blocks rmemo)
+  (if (null vnames)
+    rmemo
+    (xa-air-v-rmemo-fill-vars (cdr vnames) valtbl blocks
+      (xa-air-v-rmemo-resolve (car vnames) valtbl blocks rmemo))))
+
+;; O(1) memoized h.refine chain root lookup (returns `vname` when unrefined).
+(def xa-air-v-m-refine-root (vname rmemo)
+  (let ((e (xa-sb-get-val vname rmemo)))
+    (if (null e) vname (car e))))
+
+;; O(1) memoized constant/static-data origin check along an h.refine chain.
+(def xa-air-v-m-const-origin-p (vname valtbl rmemo)
+  (let ((e (xa-sb-get-val vname rmemo)))
+    (if (not (null e))
+      (not (fx= (fxand (car (cdr e)) 1) 0))
+      (let ((dop (str (nth 5 (xa-air-v-val-entry vname valtbl)))))
+        (or (equal dop "h.const") (equal dop "imm-data"))))))
+
+;; O(1) memoized immutability check (immutable fact or const origin) along an h.refine chain.
+(def xa-air-v-m-val-immutable-p (vname valtbl rmemo)
+  (let ((e (xa-sb-get-val vname rmemo)))
+    (if (not (null e))
+      (not (fx= (fxand (car (cdr e)) 3) 0))
+      (let ((ve (xa-air-v-val-entry vname valtbl)))
+        (or (xa-air-v-has-fact-p (nth 2 ve) "immutable")
+            (let ((dop (str (nth 5 ve))))
+              (or (equal dop "h.const") (equal dop "imm-data"))))))))
+
+;; O(1) memoized unique-fact check along an h.refine chain.
+(def xa-air-v-m-has-unique-p (vname valtbl rmemo)
+  (let ((e (xa-sb-get-val vname rmemo)))
+    (if (not (null e))
+      (not (fx= (fxand (car (cdr e)) 4) 0))
+      (xa-air-v-has-fact-p (xa-air-v-val-facts vname valtbl) "unique"))))
+
+;; O(1) memoized nearest `kind` fact lookup along an h.refine chain.
+(def xa-air-v-m-get-kind (vname valtbl rmemo)
+  (let ((e (xa-sb-get-val vname rmemo)))
+    (if (not (null e))
+      (car (cdr (cdr e)))
+      (xa-air-v-get-fact (xa-air-v-val-facts vname valtbl) "kind"))))
+
+;; O(1) memoized nearest `tag` fact lookup along an h.refine chain.
+(def xa-air-v-m-get-tag (vname valtbl rmemo)
+  (let ((e (xa-sb-get-val vname rmemo)))
+    (if (not (null e))
+      (cdr (cdr (cdr e)))
+      (xa-air-v-get-fact (xa-air-v-val-facts vname valtbl) "tag"))))
+
+;; Inserts each element of a proper list into a map, returning nil on an improper tail.
+(def- xa-air-v-facts-to-set (fs acc)
+  (cond
+    ((null fs) acc)
+    ((not (pairp fs)) nil)
+    (t (xa-air-v-facts-to-set (cdr fs) (put acc (car fs) t)))))
+
+;; Verifies that a proper fact list has the exact same distinct elements as set `m1`.
+(def- xa-air-v-facts-match-set (fs m1 seen)
+  (cond
+    ((null fs) (fx= (map-len seen) (map-len m1)))
+    ((not (pairp fs)) nil)
+    ((not (has m1 (car fs))) nil)
+    (t (xa-air-v-facts-match-set (cdr fs) m1 (put seen (car fs) t)))))
+
+;; Tests order-independent set equality between two proper refinement fact lists in O(N).
+(def xa-air-v-facts-eq-p (f1 f2)
+  (cond
+    ((and (null f1) (null f2)) t)
+    ((and (pairp f1) (null (cdr f1)) (pairp f2) (null (cdr f2)))
+     (equal (car f1) (car f2)))
+    (t (let ((m1 (xa-air-v-facts-to-set f1 (map))))
+         (and (not (null m1)) (xa-air-v-facts-match-set f2 m1 (map)))))))
+
+;; Checks that a variable order is a duplicate-free proper list covering every valtbl key.
+(def xa-air-v-valord-ok-p (vo valtbl seen n) -> bool
+  (cond
+    ((null vo) (fx= n (if (mapp valtbl) (map-len valtbl) 0)))
+    ((not (pairp vo)) nil)
+    (t (let ((v (car vo)))
+         (if (or (has seen v) (not (xa-sb-has-p v valtbl)))
+           nil
+           (xa-air-v-valord-ok-p (cdr vo) valtbl (put seen v t) (fx+ n 1)))))))

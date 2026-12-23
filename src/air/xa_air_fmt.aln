@@ -1605,7 +1605,7 @@
 
 ;; Errors of the fact list `fs` of one parameter.
 (def- xa-air-wproof-fs-errs (fs all ok-place l-p fname acc)
-  (if (null fs)
+  (if (not (pairp fs))
     acc
     (let* ((f (car fs))
            (h (if (pairp f) (str (car f)) ""))

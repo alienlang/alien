@@ -1261,9 +1261,12 @@
              (ret v2))))"
         nil (list "reuse" "consum" "v1"))
       (list "verify" "reg-consume-refine-alias"
-        "(air-module m (func f ((v1 val unique) (idx val) (elem val)) -> (val)
-           (attrs (effects write alloc move hp trap) (caps))
-           (block entry ((v1 val unique) (idx val) (elem val))
+        "(air-module m (func f ((idx val) (elem val)) -> (val)
+           (attrs (effects read write alloc move hp trap div) (caps))
+           (block entry ((idx val) (elem val))
+             (= (v0 val) (call.rt (sym rt_b_vec2) elem elem) (facts unique))
+             (jump (b1 v0)))
+           (block b1 ((v1 val (unique)))
              (= (vr val) (h.refine v1 (kind vec)))
              (= (v2 val) (h.vec.set.reuse v1 idx elem))
              (= (n val) (h.vec.len vr))
