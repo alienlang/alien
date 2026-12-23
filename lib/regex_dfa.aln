@@ -837,7 +837,7 @@
 
   ;; Records proven exact start cand into mem[87] on first accept and hands remaining match bytes to compact f-fast-plain.
   (def- f-handoff ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (last i64) (cand i64)) -> !i32-vec
-    (f-fast-plain s cls (put mem 87 (if (fx>= cand 0) cand -1)) pos n1 row last))
+    (f-fast-plain s cls (put mem 87 (if (fx>= cand 0) cand -1)) (fxor (fxshl n1 28) pos) row last))
 
   ;; Finds first occurrence of b1 at or after from where wb appears in s[j+dlo .. j+dhi] (bounded-window partner check).
   (def- find-b1-win ((s str) (from i64) (n i64) (b1 i64) (wb i64) (dlo i64) (dhi i64)) -> i64
@@ -865,59 +865,82 @@
               (f-acc-scan s cls mem (fx+ pos 1) n1 rc)
               pos))))))
 
-  ;; 4x-unrolled store-free self-tail-recursive forward leaf loop for dfa-find (early == 0, O(1) Wasm32 stack).
-  (def- f-fast-plain ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (last i64)) -> !i32-vec
-    (if (fx>= pos n1)
-      (f-exit mem pos row last -6)
-      (let* ((c0 (byte cls (byte s pos)))
-             (e0 (at mem (fx+ row c0))))
-        (cond
-          ((fx>= e0 0)
-           (if (fx<= (fx+ pos 4) n1)
-             (let ((e1 (at mem (fx+ e0 (byte cls (byte s (fx+ pos 1)))))))
-               (if (fx< e1 0)
-                 (f-fast-plain s cls mem (fx+ pos 1) n1 e0 last)
-                 (let ((e2 (at mem (fx+ e1 (byte cls (byte s (fx+ pos 2)))))))
-                   (if (fx< e2 0)
-                     (f-fast-plain s cls mem (fx+ pos 2) n1 e1 last)
-                     (let ((e3 (at mem (fx+ e2 (byte cls (byte s (fx+ pos 3)))))))
-                       (if (fx< e3 0)
-                         (f-fast-plain s cls mem (fx+ pos 3) n1 e2 last)
-                         (f-fast-plain s cls mem (fx+ pos 4) n1 e3 last)))))))
-             (f-fast-plain s cls mem (fx+ pos 1) n1 e0 last)))
-          ((fx= e0 -1) (f-exit mem pos row last -1))
-          (t
-           (let* ((v (fx- -2 e0)) (fl (fxand v 7)))
-             (cond
-               ((fx= fl 1)
-                (let ((nr (fxshr v 3)))
-                  (if (fx= nr row)
-                    (let ((p2 (f-acc-scan s cls mem (fx+ pos 1) n1 (fxor (fxshl row 8) c0))))
-                      (f-fast-plain s cls mem p2 n1 row (fx- p2 1)))
-                    (f-fast-plain s cls mem (fx+ pos 1) n1 nr pos))))
-               ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
-                (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) last))
-               ((fx= (fxand fl 2) 2)
-                (f-exit mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos last) -7))
-               (t (f-exit mem pos row last e0)))))))))
+  ;; 6-param 4x-unrolled forward leaf loop (pn = (n1<<28)|pos; ZERO LICM fallback, single range check per 4B).
+  (def- f-fast-plain ((s str) (cls str) (mem !i32-vec) (pn i64) (row i64) (last i64)) -> !i32-vec
+    (let ((pos (fxand pn 268435455)) (n1 (fxshr pn 28)))
+      (cond
+        ((fx<= (fx+ pos 4) n1)
+         (let* ((c0 (byte cls (byte s pos))) (e0 (at mem (fx+ row c0))))
+           (cond
+             ((fx>= e0 0)
+              (let ((e1 (at mem (fx+ e0 (byte cls (byte s (fx+ pos 1)))))))
+                (if (fx< e1 0)
+                  (f-fast-plain s cls mem (fx+ pn 1) e0 last)
+                  (let ((e2 (at mem (fx+ e1 (byte cls (byte s (fx+ pos 2)))))))
+                    (if (fx< e2 0)
+                      (f-fast-plain s cls mem (fx+ pn 2) e1 last)
+                      (let ((e3 (at mem (fx+ e2 (byte cls (byte s (fx+ pos 3)))))))
+                        (if (fx< e3 0)
+                          (f-fast-plain s cls mem (fx+ pn 3) e2 last)
+                          (f-fast-plain s cls mem (fx+ pn 4) e3 last))))))))
+             ((fx= e0 -1) (f-exit mem pos row last -1))
+             (t
+              (let* ((v (fx- -2 e0)) (fl (fxand v 7)))
+                (cond
+                  ((fx= fl 1)
+                   (let ((nr (fxshr v 3)))
+                     (if (fx= nr row)
+                       (let ((p2 (f-acc-scan s cls mem (fx+ pos 1) n1 (fxor (fxshl row 8) c0))))
+                         (f-fast-plain s cls mem (fxor (fxshl n1 28) p2) row (fx- p2 1)))
+                       (f-fast-plain s cls mem (fx+ pn 1) nr pos))))
+                  ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
+                   (f-fast-plain s cls mem (fx+ pn 1) (fxshr v 3) last))
+                  ((fx= (fxand fl 2) 2)
+                   (f-exit mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos last) -7))
+                  (t (f-exit mem pos row last e0))))))))
+        ((fx>= pos n1) (f-exit mem pos row last -6))
+        (t
+         (let* ((c0 (byte cls (byte s pos))) (e0 (at mem (fx+ row c0))))
+           (cond
+             ((fx>= e0 0) (f-fast-plain s cls mem (fx+ pn 1) e0 last))
+             ((fx= e0 -1) (f-exit mem pos row last -1))
+             (t (let* ((v (fx- -2 e0)) (fl (fxand v 7)))
+                  (cond
+                    ((fx= fl 1) (f-fast-plain s cls mem (fx+ pn 1) (fxshr v 3) pos))
+                    ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
+                     (f-fast-plain s cls mem (fx+ pn 1) (fxshr v 3) last))
+                    ((fx= (fxand fl 2) 2)
+                     (f-exit mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos last) -7))
+                    (t (f-exit mem pos row last e0)))))))))))
 
-  ;; Pure 7-param read-only 2x-unrolled tracking scanner (len(full) < 2; O(1) Wasm32 stack); returns (pos row hit-fmask).
-  (def- f-track-scan ((s str) (cls str) (mem &i32-vec) (pos i64) (n1 i64) (row i64) (fmask i64)) -> (values i64 i64 bool)
-    (if (fx>= pos n1)
-      (values pos row nil)
-      (let* ((c0 (byte cls (byte s pos)))
-             (e0 (at mem (fx+ row c0))))
-        (cond
-          ((fx< e0 0) (values pos row nil))
-          ((fx> (fxand fmask (fxshl 1 c0)) 0) (values (fx+ pos 1) e0 t))
-          ((fx<= (fx+ pos 2) n1)
-           (let* ((c1 (byte cls (byte s (fx+ pos 1))))
-                  (e1 (at mem (fx+ e0 c1))))
+  ;; Pure 6-param read-only 4x-unrolled tracking scanner (pn = (n1<<28)|pos, n1 < 2^28; O(1) Wasm32 stack, ZERO LICM spill!).
+  (def- f-track-scan ((s str) (cls str) (mem &i32-vec) (pn i64) (row i64) (fmask i64)) -> (values i64 i64 bool)
+    (let ((pos (fxand pn 268435455)) (n1 (fxshr pn 28)))
+      (cond
+        ((fx<= (fx+ pos 4) n1)
+         (let* ((c0 (byte cls (byte s pos))) (e0 (at mem (fx+ row c0))))
+           (cond
+             ((fx< e0 0) (values pos row nil))
+             ((fx> (fxand fmask (fxshl 1 c0)) 0) (values (fx+ pos 1) e0 t))
+             (t (let* ((c1 (byte cls (byte s (fx+ pos 1)))) (e1 (at mem (fx+ e0 c1))))
+                  (cond
+                    ((fx< e1 0) (values (fx+ pos 1) e0 nil))
+                    ((fx> (fxand fmask (fxshl 1 c1)) 0) (values (fx+ pos 2) e1 t))
+                    (t (let* ((c2 (byte cls (byte s (fx+ pos 2)))) (e2 (at mem (fx+ e1 c2))))
+                         (cond
+                           ((fx< e2 0) (values (fx+ pos 2) e1 nil))
+                           ((fx> (fxand fmask (fxshl 1 c2)) 0) (values (fx+ pos 3) e2 t))
+                           (t (let* ((c3 (byte cls (byte s (fx+ pos 3)))) (e3 (at mem (fx+ e2 c3))))
+                                (cond
+                                  ((fx< e3 0) (values (fx+ pos 3) e2 nil))
+                                  ((fx> (fxand fmask (fxshl 1 c3)) 0) (values (fx+ pos 4) e3 t))
+                                  (t (f-track-scan s cls mem (fx+ pn 4) e3 fmask))))))))))))))
+        ((fx>= pos n1) (values pos row nil))
+        (t (let* ((c0 (byte cls (byte s pos))) (e0 (at mem (fx+ row c0))))
              (cond
-               ((fx< e1 0) (values (fx+ pos 1) e0 nil))
-               ((fx> (fxand fmask (fxshl 1 c1)) 0) (values (fx+ pos 2) e1 t))
-               (t (f-track-scan s cls mem (fx+ pos 2) n1 e1 fmask)))))
-          (t (f-track-scan s cls mem (fx+ pos 1) n1 e0 fmask))))))
+               ((fx< e0 0) (values pos row nil))
+               ((fx> (fxand fmask (fxshl 1 c0)) 0) (values (fx+ pos 1) e0 t))
+               (t (f-track-scan s cls mem (fx+ pn 1) e0 fmask))))))))
 
   ;; Compact pre-accept idle/tracking loop (cand < 0 is idle, cand >= 0 is tracking; delegates tracking when full-lit
   ;; is empty to pure read-only leaf f-track-scan; strictly self-tail-recursive for O(1) Wasm32 stack).
@@ -932,9 +955,9 @@
            (cond
              ((fx>= e 0)
               (if (fx< (len full) 2)
-                (bind ((p2 i64) (r2 i64) (hit bool)) (f-track-scan s cls mem (fx+ pos 1) n1 e fmask)
+                (bind ((p2 i64) (r2 i64) (hit bool)) (f-track-scan s cls mem (fxor (fxshl n1 28) (fx+ pos 1)) e fmask)
                   (if hit
-                    (f-fast-plain s cls mem p2 n1 r2 -1)
+                    (f-fast-plain s cls mem (fxor (fxshl n1 28) p2) r2 -1)
                     (f-fast-pre s cls mem p2 n1 r2 pos fmask full)))
                 (f-fast-pre s cls mem (fx+ pos 1) n1 e pos fmask full)))
              ((fx= e -1) (f-exit-exact mem pos row -1 -2 -1))
@@ -942,14 +965,14 @@
                   (cond
                     ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
                      (f-fast-pre s cls mem (fx+ pos 1) n1 (fxshr v 3) -1 fmask full))
-                    ((fx= fl 1) (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) pos))
+                    ((fx= fl 1) (f-fast-plain s cls mem (fxor (fxshl n1 28) (fx+ pos 1)) (fxshr v 3) pos))
                     ((fx= (fxand fl 2) 2)
                      (f-exit-exact mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos -1) -1 -7))
                     (t (f-exit-exact mem pos row -1 -1 e)))))))
           ((fx>= e 0)
            (if (and (fx> (fxand fmask (fxshl 1 c)) 0)
                     (or (fx< (len full) 2) (string-eq-at s pos full)))
-             (f-fast-plain s cls mem (fx+ pos 1) n1 e -1)
+             (f-fast-plain s cls mem (fxor (fxshl n1 28) (fx+ pos 1)) e -1)
              (f-fast-pre s cls mem (fx+ pos 1) n1 e cand fmask full)))
           ((fx= e -1) (f-exit-exact mem pos row -1 -2 -1))
           (t (let* ((v (fx- -2 e)) (fl (fxand v 7)))
@@ -1054,7 +1077,7 @@
            ((m1 !i32-vec) (cond
                             ((and (fx< last0 0) (fx> fmask 0) (or (fx>= cand 0) (and (fx= cand -1) (fx= row idle0))))
                              (f-fast-pre s cls mem pos n1 row cand fmask (dfa-pf-full d)))
-                            (t (f-fast-plain s cls mem pos n1 row last0))))
+                            (t (f-fast-plain s cls mem (fxor (fxshl n1 28) pos) row last0))))
            (e (at m1 30)))
       (cond
         ((fx= e -7) m1)
@@ -1075,10 +1098,10 @@
              (let ((p2 (at m3 37)) (r2 (at m3 38)) (c2 (at m3 87)))
                (f-run-find d s cls m3 p2 n1 r2 c2))))))))
 
-  ;; Self-tail-recursive forward loop for early == 1 yes/no path (or dispatches to f-run-find when early == 0).
+  ;; Self-tail-recursive forward loop for early == 1 or n1 >= 2^28 unpacked path (dispatches early == 0 && n1 < 2^28 to f-run-find).
   (def- f-run ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64)) -> !i32-vec
     (cond
-      ((fx= (at mem 36) 0)
+      ((and (fx= (at mem 36) 0) (fx< n1 268435456))
        (let ((c0 (at mem 87))) (f-run-find d s cls mem pos n1 row c0)))
       ((fx< pos n1)
        (let ((e (at mem (fx+ row (byte cls (byte s pos))))))
@@ -1095,7 +1118,7 @@
                 m2
                 (let ((p2 (at m2 37)) (r2 (at m2 38)))
                   (f-run d s cls m2 p2 n1 r2))))))))
-      (t (f-tail d s cls mem pos n1 row))))
+      (t (f-tail d s cls (put mem 87 -1) pos n1 row))))
 
   ;; The last steps of a forward search at pos >= n1: the final newline (when the text ends with one), then the edge
   ;; of the text, whose accepting entry means a match ends at the end.
@@ -1126,10 +1149,10 @@
                 (st (at m1 30)) (p2 (at m1 37)) (r2 (at m1 38)) (c2 (at m1 87)))
            (cond
              ((fx= st -7) m1)
-             ((fx= (at m1 36) 0) (f-run-find d s (dfa-bcls d) m1 p2 n1 r2 c2))
+             ((and (fx= (at m1 36) 0) (fx< n1 268435456)) (f-run-find d s (dfa-bcls d) m1 p2 n1 r2 c2))
              (t (f-run d s (dfa-bcls d) m1 p2 n1 r2)))))
         (t (let (((m0 !i32-vec) (put mem 88 -1)))
-             (if (fx= (at m0 36) 0)
+             (if (and (fx= (at m0 36) 0) (fx< n1 268435456))
                (f-run-find d s (dfa-bcls d) m0 pos n1 (row-of e) -2)
                (f-run d s (dfa-bcls d) m0 pos n1 (row-of e))))))))
 
@@ -1173,13 +1196,12 @@
       (fx- (dfa-nsym d) 2)
       (byte (dfa-bcls d) (byte s (fx- pos 1)))))
 
-  ;; Shared cold exit helper for r-fast so the backward DFA inner loop contains zero stores and stays L1i-compact.
+  ;; Shared cold exit helper for r-fast so the backward DFA inner loop stays L1i-compact.
   (def- r-exit ((mem !i32-vec) (pos i64) (row i64) (last i64) (st i64)) -> !i32-vec
     (if (fx= st -7)
       (put (put mem 33 last) 30 -7)
       (put (put (put (put mem 33 last) 37 pos) 38 row) 30 st)))
 
-  ;; Compact store-free backward leaf loop: keeps last in a register and tail-calls r-exit on dead/tail/miss.
   ;; Compact 6-param zero-spill single-step backward leaf loop (last in mem[33] only on accept -> ZERO stack spill & compact Wasm32!).
   (def- r-fast ((s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (row i64)) -> !i32-vec
     (if (fx<= pos lo)
