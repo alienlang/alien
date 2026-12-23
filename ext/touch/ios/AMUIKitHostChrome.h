@@ -12,7 +12,8 @@ enum { AMC_ROOT = 1, AMC_NAV, AMC_TABBAR, AMC_GLASS_PILL, AMC_TAB_ACTIVE, AMC_CH
 enum { AMS_BORDER_W = 0x800, AMS_SHADOW = 0x1000, AMS_RADIUS = 0x2000, AMS_CONTINUOUS = 0x4000, AMS_NO_CLIP = 0x8000,
        AMS_SYNC = 0x10000 };
 #define CHROME_ID(n) ((n).chromeBits & AMC_ID_MASK)
-_Static_assert(AMC_NAV == 2 && AMC_TABBAR == 3, "am_uikit_s_chrome_frame role ids");
+_Static_assert(AMC_ROOT == 1 && AMC_NAV == 2 && AMC_TABBAR == 3 && AMC_TAB_ACTIVE == 5 && AMC_OWNS_BG == 0x100 &&
+               AMC_OWNS_BORDER == 0x200 && AMC_NO_CLIP == 0x800, "am_uikit_s_chrome_frame / prop_route chrome bits");
 
 /* Cached (font, attributes) bag for one (fid, fw, fs) tuple, keyed (fid << 48) | ((u16)fw << 32) | (u32)fs with zero
  * collisions. Main-thread only (ui_measure, applyFont); Dynamic Type flushes the NSCache, a nil cache still builds. */
@@ -356,16 +357,15 @@ static void clearChromeRole(AMUIKitViewController *vc, AMUIKitNode *n) {
   }
 }
 
-static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString *role) {
+/* role = x of ui_str with UTF-8 bytes (b, bl). */
+static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString *role, const uint8_t *b, uint16_t bl) {
   BOOL sameRole = (n.chromeRole && [n.chromeRole isEqualToString:role]);
   if (!sameRole && n.chromeRole.length) {
     clearChromeRole(vc, n);
   }
   n.chromeRole = role;
   if (!sameRole) {
-    /* O(1) gate before UTF-8: valid chrome:* roles are ASCII, 8..23 B (the leaf rejects anything else). */
-    NSData *rd = role.length >= 8 && role.length <= 23 ? [role dataUsingEncoding:NSUTF8StringEncoding] : nil;
-    n.chromeBits = am_uikit_s_chrome_bits(rd.bytes, (int64_t)rd.length);
+    n.chromeBits = am_uikit_s_chrome_bits(b, bl); /* ASCII 8..23 B chrome:* roles only */
     n.chromeTinted = NO;
   }
   applyChromeStyle(vc, n, vc.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);

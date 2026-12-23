@@ -1218,3 +1218,54 @@ expand=arrow.up.left.and.arrow.down.right
     (if (= (call-leaf am_uikit_pfx s 250960896873 5) 1) (return (bit-or (bit-or 1 8) (bit-or (shl 1 4) (shl 5 8)))))
     (return (bit-or (if (= n 0) 12 10)
                     (shl (if (= (bit-and flags 8) 0) 2 (call-leaf am_uikit_s_ui_enum 1 fit)) 4)))))
+
+;; ui_i32 text field routes: AM_PROP_INPUT_TYPE (30) -> 1 | secure << 8 | no autocorrect / capitalize << 9 |
+;; UIKeyboardType << 16 (am_uikit_s_ui_enum(2, x)), AM_PROP_RETURN_KEY (31) -> 1 | UIReturnKeyType << 16
+;; (am_uikit_s_ui_enum(3, x)), AM_PROP_FOCUSED (32) -> 1 | (x != 0) << 8.
+(def- am_uikit_tf_route ((p i64) (x i64)) -> i64
+  (if (= p 32) (return (if (!= x 0) 257 1)))
+  (let ((e i64 (call-leaf am_uikit_s_ui_enum (- p 28) x)))
+    (if (= p 31) (return (bit-or 1 (shl e 16))))
+    (return (bit-or (bit-or 1 (bit-and e 768)) (shl (bit-and e 255) 16)))))
+
+;; ui_i32 route of AM_PROP_* p = x on an AmViewKind kind node with chromeBits cb, after am_uikit_s_prop_state op 0
+;; returned ps = fl & 15; fl 16 a layer animation is in flight (read only for ps 2), 32 icon, 64 AM_EV_TEXT_CHANGE
+;; bound, 128 chrome tinted, 256 blur view. 0 skips p (ps 0, ps 2 without fl 16, a p without a UIKit target (16, 19,
+;; 27..29, outside 1..32), or a kind / chrome role that ignores p: bg or border owned by the role, checked off a
+;; toggle, max lines off a label, align off a label / field, content height off a scroll view, fit off a non-icon
+;; image, form props off a text field), else 1 | b << 8 | v << 9 | enum << 16: bg v = chrome:root theme
+;; with b = dark luma; radius b = set (not chrome:tab_active), v = chrome layout sync (blur or untinted); checked,
+;; clip (cleared by AMC_NO_CLIP), refreshing and focused b = the value; enabled v = UIControl kind (button, field,
+;; toggle) with b = x != 0 (a field also needs its text handler); align enum = NSTextAlignment (v = field), fit enum
+;; = UIViewContentMode, input type / return key per am_uikit_tf_route; checked and content height add 1024 = write
+;; with UIKit callbacks suppressed. fl outside 0..511 -> -1.
+(def am_uikit_s_prop_route ((p i64) (x i64) (kind i64) (cb i64) (fl i64)) -> i64
+  (let ((ps i64 (bit-and fl 15)) (rid i64 (bit-and cb 255)) (b i64 (if (!= x 0) 256 0)))
+    (if (or (< fl 0) (> fl 511)) (return -1))
+    (if (or (= ps 0) (and (= ps 2) (= (bit-and fl 16) 0))) (return 0))
+    (cond
+      ((= p 1)
+       (if (!= rid 1) (return (if (= (bit-and cb 256) 0) 1 0)))
+       (let ((dk i64 (call-leaf am_uikit_s_rgba_dark x)))
+         (return (bit-or 513 (shl dk 8)))))
+      ((= p 5)
+       (return (bit-or (if (= rid 5) 1 257) (if (or (!= (bit-and fl 256) 0) (= (bit-and fl 128) 0)) 512 0))))
+      ((or (= p 6) (= p 7)) (return (if (= (bit-and cb 512) 0) 1 0)))
+      ((= p 10) (return (if (= kind 10) (bit-or 1025 b) 0)))
+      ((= p 11)
+       (if (or (= kind 5) (= kind 10)) (return (bit-or 513 b)))
+       (if (= kind 6) (return (bit-or 513 (if (= (bit-and fl 64) 0) 0 b))))
+       (return (bit-or 1 b)))
+      ((= p 12) (return (bit-or 1 (if (= (bit-and cb 2048) 0) b 0))))
+      ((= p 14) (return (if (= kind 4) 1 0)))
+      ((= p 15)
+       (if (and (!= kind 4) (!= kind 6)) (return 0))
+       (let ((al i64 (call-leaf am_uikit_s_ui_enum 0 x)))
+         (return (bit-or (shl al 16) (if (= kind 6) 513 1)))))
+      ((= p 17) (return (if (= kind 8) 1025 0)))
+      ((= p 18)
+       (return (if (and (= kind 7) (= (bit-and fl 32) 0)) (bit-or 1 (shl (call-leaf am_uikit_s_ui_enum 1 x) 16)) 0)))
+      ((= p 20) (return (bit-or 1 b)))
+      ((>= p 30) (return (if (and (<= p 32) (= kind 6)) (call-leaf am_uikit_tf_route p x) 0)))
+      ((or (= p 16) (= p 19) (and (>= p 27) (<= p 29)) (< p 1)) (return 0))
+      (t (return 1)))))
