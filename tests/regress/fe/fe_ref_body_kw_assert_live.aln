@@ -1,0 +1,49 @@
+;; regress: modes=o1,noa64
+;; Wave 9 regression (R4-H1): `defun` body lists must lower as expression spines (`elem = nil`),
+;; never as single expressions (`elem = t`), so a body whose first expression is a local variable
+;; named `let`/`let*`/`par-let`/`cond`/`case`/`match`/`recv-match` lowers write-check markers
+;; normally and leaves quoted data untouched both with and without `--check-contracts`.
+
+;; Program exercising Reproducer A (leading `let`/`let*`/`par-let` var before refined `vec-set`)
+;; and Reproducer B (leading `cond`/`case`/`match`/`recv-match` var before quoted marker data).
+(def- w9r4-src () -> str
+  (string-join
+    (list
+      "(type Pos (i64 z (> z 0)))"
+      "(def fa-let ((v (vec Pos)) let n) let (vec-set v 0 n))"
+      "(def fa-lets ((v (vec Pos)) let* n) let* (vec-set v 0 n))"
+      "(def fa-par ((v (vec Pos)) par-let n) par-let (vec-set v 0 n))"
+      "(def fb-cond (cond) cond 0 (quote (__xa_contract_assert p \"sample\")))"
+      "(def fb-case (case) case 0 (quote (__xa_contract_assert p \"sample\")))"
+      "(def fb-match (match) match 0 (quote (__xa_contract_assert p \"sample\")))"
+      "(def fb-recv (recv-match) recv-match 0 (quasiquote (__xa_contract_assert p \"sample\")))"
+      "(def ok-a () (list (fa-let (vec 1) 3 2) (fa-lets (vec 1) 3 2) (fa-par (vec 1) 3 2)))"
+      "(def ok-b () (list (fb-cond 1) (fb-case 2) (fb-match 3) (fb-recv 4)))"
+      "(def bad-a () (fa-let (vec 1) 3 -1))")
+    "\n"))
+
+;; Compile and run entry `fn` with `-O2` and optional `--check-contracts`, returning stdout+stderr.
+(def- w9r4-run ((path str) (fn str) (cc bool)) -> str (!io !fs !exec)
+  (let* ((cmd (if cc
+                (list "./build/alien" "--file" path "-O2" "--check-contracts" "--run" fn)
+                (list "./build/alien" "--file" path "-O2" "--run" fn)))
+         (r (sys-exec cmd "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when entry `fn`'s output contains `msg`.
+(def- w9r4-has-p ((path str) (fn str) (cc bool) (msg str)) -> bool (!io !fs !exec)
+  (>= (string-find (w9r4-run path fn cc) msg 0) 0))
+
+;; Verify both Reproducer A and Reproducer B pass with/without `--check-contracts`, and bad write traps.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((path (cat "/tmp/alien_w9r4_" (cat (str (sys-time-ns)) ".aln")))
+         (_w (write-file path (w9r4-src)))
+         (ok-a-s "(#(2) #(2) #(2))")
+         (ok-b-s "((__xa_contract_assert p \"sample\") (__xa_contract_assert p \"sample\") (__xa_contract_assert p \"sample\") (__xa_contract_assert p \"sample\"))")
+         (res (list (w9r4-has-p path "ok-a" nil ok-a-s)
+                    (w9r4-has-p path "ok-a" t ok-a-s)
+                    (w9r4-has-p path "ok-b" nil ok-b-s)
+                    (w9r4-has-p path "ok-b" t ok-b-s)
+                    (w9r4-has-p path "bad-a" t "vec-set element written into v")))
+         (_rm (xa-try (lambda () (sys-unlink path)))))
+    res))

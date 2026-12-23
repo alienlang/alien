@@ -28,7 +28,10 @@
 
 ;; Lowercased head name of a compound pattern, or "" for an atom or a non-symbol head.
 (def xa-mpat-hn (p)
-  (if (and (pairp p) (symbolp (car p)) (not (null (car p)))) (string-downcase (str (car p))) ""))
+  (if (and (pairp p) (symbolp (car p)) (not (null (car p))))
+    (let* ((s (str (car p))) (ln (len s)))
+      (if (xa-str-has-upper-p s 0 ln) (string-downcase s) s))
+    ""))
 
 ;; True for a `(record ...)` pattern.
 (def- xa-mpat-rec-p (p) (equal (xa-mpat-hn p) "record"))
@@ -1711,21 +1714,59 @@
     ((pairp (car stk)) (xa-mpat-names-refined-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) rtab))
     (t (xa-mpat-names-refined-p (cdr stk) rtab))))
 
+;; Fast conservative check whether form `x` contains any `match`/`if-match`/`when-match` head.
+(def- xa-mpat-has-match-p (x rem)
+  (cond
+    ((pairp x)
+     (let ((hd (car x))
+           (tl (cdr x)))
+       (cond
+         ((and (symbolp hd) (not (null hd))
+               (let* ((s (str hd)) (ln (len s)) (c0 (if (fx> ln 0) (at s 0) 0)))
+                 (and (or (and (fx= ln 5) (or (fx= c0 109) (fx= c0 77)))
+                          (and (fx= ln 8) (or (fx= c0 105) (fx= c0 73)))
+                          (and (fx= ln 10) (or (fx= c0 119) (fx= c0 87))))
+                      (xa-str-in (if (xa-str-has-upper-p s 0 ln) (string-downcase s) s) "match" "if-match" "when-match"))))
+          t)
+         ((pairp hd)
+          (xa-mpat-has-match-p hd (if (pairp tl) (cons tl rem) rem)))
+         (t (xa-mpat-has-match-p tl rem)))))
+    ((null rem) nil)
+    (t (xa-mpat-has-match-p (car rem) (cdr rem)))))
+
 ;; Marks refined-alias pattern types in the clauses of every `match` in `forms` (explicit-stack tree rebuild).
 (def- xa-mpat-ref-mark-eval (e rtab kstk)
+  (if (null (pairp e))
+    (xa-mpat-ref-mark-cont e rtab kstk)
+    (let ((hd (car e)))
+      (if (and (symbolp hd) (not (null hd)))
+        (let* ((s (str hd)) (ln (len s)) (c0 (if (fx> ln 0) (at s 0) 0)))
+          (if (or (and (fx= ln 5) (or (fx= c0 113) (fx= c0 81) (fx= c0 109) (fx= c0 77)))
+                  (and (fx= ln 8) (or (fx= c0 105) (fx= c0 73)))
+                  (and (fx= ln 10) (or (fx= c0 119) (fx= c0 87))))
+            (let ((hn (if (xa-str-has-upper-p s 0 ln) (string-downcase s) s)))
+              (cond
+                ((equal hn "quote") (xa-mpat-ref-mark-cont e rtab kstk))
+                ((and (equal hn "match") (pairp (cdr e)) (xa-asm-proper-list-p e))
+                 (xa-mpat-ref-mark-eval (cons '__xa_mrm_match (cons (nth 1 e) (xa-mpat-ref-mark-cls (cdr (cdr e)) rtab nil))) rtab kstk))
+                ((and (or (equal hn "if-match") (equal hn "when-match")) (pairp (cdr e)) (xa-asm-proper-list-p e))
+                 (let ((p (nth 1 e)))
+                   (xa-mpat-ref-mark-eval
+                     (cons (if (equal hn "if-match") '__xa_mrm_if_match '__xa_mrm_when_match)
+                       (cons (if (xa-mpat-pslots-p p) (xa-mpat-pfill p (xa-mpat-ref-mark-slots (xa-mpat-pslots p) rtab nil)) p)
+                         (cdr (cdr e))))
+                     rtab kstk)))
+                (t (xa-mpat-ref-mark-eval hd rtab (xa-cl2 nil (cdr e) kstk)))))
+            (xa-mpat-ref-mark-eval hd rtab (xa-cl2 nil (cdr e) kstk))))
+        (xa-mpat-ref-mark-eval hd rtab (xa-cl2 nil (cdr e) kstk))))))
+
+;; Marks each top-level form in `forms`, skipping forms that contain no `match`/`if-match`/`when-match`.
+(def- xa-mpat-ref-mark-forms (forms rtab acc)
   (cond
-    ((null (pairp e)) (xa-mpat-ref-mark-cont e rtab kstk))
-    ((equal (xa-mpat-hn e) "quote") (xa-mpat-ref-mark-cont e rtab kstk))
-    ((and (equal (xa-mpat-hn e) "match") (pairp (cdr e)) (xa-asm-proper-list-p e))
-     (xa-mpat-ref-mark-eval (cons '__xa_mrm_match (cons (nth 1 e) (xa-mpat-ref-mark-cls (cdr (cdr e)) rtab nil))) rtab kstk))
-    ((and (xa-str-in (xa-mpat-hn e) "if-match" "when-match") (pairp (cdr e)) (xa-asm-proper-list-p e))
-     (let ((p (nth 1 e)))
-       (xa-mpat-ref-mark-eval
-         (cons (if (equal (xa-mpat-hn e) "if-match") '__xa_mrm_if_match '__xa_mrm_when_match)
-           (cons (if (xa-mpat-pslots-p p) (xa-mpat-pfill p (xa-mpat-ref-mark-slots (xa-mpat-pslots p) rtab nil)) p)
-             (cdr (cdr e))))
-         rtab kstk)))
-    (t (xa-mpat-ref-mark-eval (car e) rtab (xa-cl2 nil (cdr e) kstk)))))
+    ((null (pairp forms)) (xa-rev-prepend acc forms))
+    (t (let ((f (car forms)))
+         (xa-mpat-ref-mark-forms (cdr forms) rtab
+           (cons (if (xa-mpat-has-match-p f nil) (xa-mpat-ref-mark-eval f rtab nil) f) acc))))))
 
 ;; Continuation of `xa-mpat-ref-mark-eval`; restores the `match` head after its clauses were marked.
 (def- xa-mpat-ref-mark-cont (val rtab kstk)
@@ -1756,34 +1797,12 @@
          (cons (cons (xa-mpat-pfill p (xa-mpat-ref-mark-slots (xa-mpat-pslots p) rtab nil)) (cdr (car cls))) acc))))
     (t (xa-mpat-ref-mark-cls (cdr cls) rtab (cons (car cls) acc)))))
 
-;; Read-only AST prescan: true when `cur` (list of forms) or `stk` (stack of remaining sibling lists) contains any
-;; unquoted `(match ...)`, `(if-match ...)`, or `(when-match ...)` form, matching `xa-mpat-ref-mark-eval` traversal.
-(def- xa-mpat-has-match-p (cur stk) -> bool
-  (cond
-    ((null (pairp cur)) (if (null stk) nil (xa-mpat-has-match-p (car stk) (cdr stk))))
-    ((pairp (car cur))
-     (let* ((e (car cur)) (hn (xa-mpat-hn e)))
-       (cond
-         ((equal hn "quote") (xa-mpat-has-match-p (cdr cur) stk))
-         ((or (equal hn "match") (equal hn "if-match") (equal hn "when-match")) t)
-         (t (xa-mpat-has-match-p e (if (pairp (cdr cur)) (cons (cdr cur) stk) stk))))))
-    (t (xa-mpat-has-match-p (cdr cur) stk))))
-
-;; Per-top-level-form driver for `xa-mpat-ref-mark`: skips forms without `match`/`if-match`/`when-match` without AST rebuild.
-(def- xa-mpat-ref-mark-forms (fs rtab acc chg)
-  (if (null fs) (if chg (reverse acc) nil)
-    (let ((f (car fs)))
-      (if (xa-mpat-has-match-p (list f) nil)
-        (xa-mpat-ref-mark-forms (cdr fs) rtab (cons (xa-mpat-ref-mark-eval f rtab nil) acc) t)
-        (xa-mpat-ref-mark-forms (cdr fs) rtab (cons f acc) chg)))))
-
 ;; Entry point used by `xa-ref-desugar` when the unit declares refined aliases; aliases whose bodies mention a
 ;; refined alias (`(type PosRec (record (:x Pos)))`) count as refined too.
 (def xa-mpat-ref-mark (forms rtab)
   (if (or (null rtab) (not (xa-mpat-has-match-p forms nil))) forms
-    (let* ((rt1 (xa-mpat-ref-closure (xa-mpat-alias-defs forms nil 0) rtab 0))
-           (res (xa-mpat-ref-mark-forms forms rt1 nil nil)))
-      (if (null res) forms res))))
+    (let ((rc (xa-mpat-ref-closure (xa-mpat-alias-defs forms nil 0) rtab 0)))
+      (if (pairp forms) (xa-mpat-ref-mark-forms forms rc nil) (xa-mpat-ref-mark-eval forms rc nil)))))
 
 ;; `(name . target)` of every plain or generic `(type Name Target)` / `(type (Name a ...) Target)` alias at top level
 ;; or in a module body.

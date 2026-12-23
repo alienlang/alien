@@ -1885,8 +1885,8 @@
 ;;; Constant-Tag Jump Threading: Dominated Region-Parameter Lifting (Part 2a)
 ;;; ============================================================================
 
-;; Record `src-bn` as a predecessor of every block targeted in terminator operand list `ops`.
-(def- xa-tt-build-preds-ops (ops src-bn preds)
+;; Record `src-bn` as a predecessor of every block targeted in terminator operand list `ops` into linear `!map` `preds`.
+(def- xa-tt-build-preds-ops (ops src-bn (preds !map)) -> !map
   (if (null ops)
     preds
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
@@ -1897,8 +1897,8 @@
         ((eq tg 'sw-arm) (xa-tt-build-preds-ops (cons (nth 2 op) (cdr ops)) src-bn preds))
         (t (xa-tt-build-preds-ops (cdr ops) src-bn preds))))))
 
-;; Build map `target-block-name -> list of predecessor block names` in one O(V+E) pass over `blocks[i..nb)`.
-(def xa-tt-build-preds ((blocks vec) (i i64) (nb i64) preds)
+;; Build map `target-block-name -> list of predecessor block names` in one O(V+E) pass over `blocks[i..nb)` (`!map`).
+(def xa-tt-build-preds ((blocks vec) (i i64) (nb i64) (preds !map)) -> !map
   (if (fx>= i nb)
     preds
     (let* ((blk (vec-ref blocks i)) (term (xa-air-blk-term blk)))
@@ -2400,7 +2400,7 @@
   (if (fx>= i n)
     nil
     (let* ((ins (vec-ref insts i)) (op (vec-ref ins 2)))
-      (if (and (stringp op) (fx= (string-length op) 7) (equal op "call.rt")
+      (if (and (stringp op) (fx= (string-length op) 7) (fx= (byte op 0) 99) (equal op "call.rt")
                (let ((as (vec-ref ins 3)))
                  (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
                       (let ((s (xa-air-v-op-arg1 (car as))))
@@ -2494,15 +2494,15 @@
 (def xa-f64v-fix-m-active-p (fn-fix-m)
   (and (mapp fn-fix-m) (fx> (map-len fn-fix-m) 0) (or (has fn-fix-m '__f64v-fac) (has fn-fix-m '__chk-f64v))))
 
-;; Record classified use edge `e` for SSA var `nm` in `idx` (`'esc` is absorbing).
-(def- xa-f64v-uidx-add (idx nm e)
+;; Record classified use edge `e` for SSA var `nm` in linear `!map` `idx` (`'esc` is absorbing).
+(def- xa-f64v-uidx-add ((idx !map) nm e) -> !map
   (let ((cur (get idx nm)))
     (cond ((eq cur 'esc) idx)
           ((eq e 'esc) (put idx nm 'esc))
           (t (put idx nm (cons e cur))))))
 
-;; Mark every variable referenced in operand list `ops` (including `blk-ref`/`sw-arm`) as `'esc` in `idx`.
-(def- xa-f64v-uidx-ops-esc (ops idx)
+;; Mark every variable referenced in operand list `ops` (including `blk-ref`/`sw-arm`) as `'esc` in linear `!map` `idx`.
+(def- xa-f64v-uidx-ops-esc (ops (idx !map)) -> !map
   (if (null ops) idx
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
       (cond
@@ -2511,15 +2511,15 @@
         ((eq tg 'sw-arm) (xa-f64v-uidx-ops-esc (cons (nth 2 op) (cdr ops)) idx))
         (t (xa-f64v-uidx-ops-esc (cdr ops) idx))))))
 
-;; Index each `'var` in `args[i..)` with `tg` when `want < 0` or `i == want`, else `'esc`.
-(def- xa-f64v-uidx-args (args (i i64) (want i64) tg idx)
+;; Index each `'var` in `args[i..)` with `tg` when `want < 0` or `i == want`, else `'esc` into linear `!map` `idx`.
+(def- xa-f64v-uidx-args (args (i i64) (want i64) tg (idx !map)) -> !map
   (if (null args) idx
-    (let* ((a (car args)) (idx1 (if (and (pairp a) (eq (car a) 'var))
-                                  (xa-f64v-uidx-add idx (nth 1 a) (if (or (fx< want 0) (fx= i want)) tg 'esc)) idx)))
+    (let* ((a (car args)) ((idx1 !map) (if (and (pairp a) (eq (car a) 'var))
+                                         (xa-f64v-uidx-add idx (nth 1 a) (if (or (fx< want 0) (fx= i want)) tg 'esc)) idx)))
       (xa-f64v-uidx-args (cdr args) (fx+ i 1) want tg idx1))))
 
-;; Classify one caller instruction's operand uses into `idx` in O(arity) so call-site checks never rescan args.
-(def- xa-f64v-uidx-inst (ins idx)
+;; Classify one caller instruction's operand uses into linear `!map` `idx` in O(arity) so call-site checks never rescan args.
+(def- xa-f64v-uidx-inst (ins (idx !map)) -> !map
   (let* ((args (xa-air-inst-args ins)) (o0 (xa-air-inst-op ins)) (op (if (stringp o0) o0 (str o0))) (d0 (xa-air-sroa-dst1 ins)))
     (cond
       ((or (equal op "h.null?") (equal op "h.is")) idx)
@@ -2543,12 +2543,12 @@
        (xa-f64v-uidx-args args 0 0 (cons 'w-unwrap d0) idx))
       (t (xa-f64v-uidx-args args 0 -1 'esc idx)))))
 
-;; Index all instructions `insts[i..n)` into `idx`.
-(def- xa-f64v-uidx-insts ((insts vec) (i i64) (n i64) idx)
+;; Index all instructions `insts[i..n)` into linear `!map` `idx`.
+(def- xa-f64v-uidx-insts ((insts vec) (i i64) (n i64) (idx !map)) -> !map
   (if (fx>= i n) idx (xa-f64v-uidx-insts insts (fx+ i 1) n (xa-f64v-uidx-inst (vec-ref insts i) idx))))
 
-;; Index `blk-ref` edge arguments `eargs` against target block params `ps` as `(cons 'same pnm)` or `'esc`.
-(def- xa-f64v-uidx-bref (eargs ps idx)
+;; Index `blk-ref` edge arguments `eargs` against target block params `ps` as `(cons 'same pnm)` or `'esc` (`!map`).
+(def- xa-f64v-uidx-bref (eargs ps (idx !map)) -> !map
   (if (null eargs) idx
     (let ((a (car eargs)))
       (if (and (pairp a) (eq (car a) 'var))
@@ -2556,8 +2556,8 @@
           (xa-f64v-uidx-add idx (nth 1 a) (if (null ps) 'esc (cons 'same (xa-air-v-param-name (car ps))))))
         (xa-f64v-uidx-bref (cdr eargs) (if (pairp ps) (cdr ps) nil) idx)))))
 
-;; Index `jump`/`br`/`switch` terminator operands into `idx`.
-(def- xa-f64v-uidx-term-ops (ops (blocks vec) blkidx idx)
+;; Index `jump`/`br`/`switch` terminator operands into linear `!map` `idx`.
+(def- xa-f64v-uidx-term-ops (ops (blocks vec) blkidx (idx !map)) -> !map
   (if (null ops) idx
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
       (cond
@@ -2569,18 +2569,18 @@
         ((eq tg 'sw-arm) (xa-f64v-uidx-term-ops (cons (nth 2 op) (cdr ops)) blocks blkidx idx))
         (t (xa-f64v-uidx-term-ops (cdr ops) blocks blkidx idx))))))
 
-;; Build per-caller def->uses adjacency map across `blocks[b..nb)` in a single O(I) pass.
-(def- xa-f64v-uidx-blks ((blocks vec) (b i64) (nb i64) blkidx idx)
+;; Build per-caller def->uses adjacency `!map` across `blocks[b..nb)` in a single O(I) pass.
+(def- xa-f64v-uidx-blks ((blocks vec) (b i64) (nb i64) blkidx (idx !map)) -> !map
   (if (fx>= b nb) idx
     (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
-           (idx1 (xa-f64v-uidx-insts iv 0 (vec-len iv) idx))
+           ((idx1 !map) (xa-f64v-uidx-insts iv 0 (vec-len iv) idx))
            (term (xa-air-blk-term blk))
            (top (if (null term) "" (let ((o (xa-air-term-op term))) (if (stringp o) o (str o)))))
            (targs (if (null term) nil (xa-air-term-args term)))
-           (idx2 (cond ((or (null term) (equal top "trap")) idx1)
-                       ((or (equal top "jump") (equal top "br") (equal top "switch"))
-                        (xa-f64v-uidx-term-ops targs blocks blkidx idx1))
-                       (t (xa-f64v-uidx-ops-esc targs idx1)))))
+           ((idx2 !map) (cond ((or (null term) (equal top "trap")) idx1)
+                              ((or (equal top "jump") (equal top "br") (equal top "switch"))
+                               (xa-f64v-uidx-term-ops targs blocks blkidx idx1))
+                              (t (xa-f64v-uidx-ops-esc targs idx1)))))
       (xa-f64v-uidx-blks blocks (fx+ b 1) nb blkidx idx2))))
 
 ;; Taint `nm` as `tk` (`'v` or `'w`), rejecting mixed vec/wrapper aliasing; returns `(list vv wv wl)` or nil.
@@ -2897,7 +2897,7 @@
 ;; O(1)-per-terminator anchor scan: hash only the 2-inst terminator anchor `(norm(iv[i-1]) . norm(iv[i]))`; only on
 ;; an actual anchor hit extend backward by direct `vec-ref` comparison (`-O1`/`-Os` only).
 (def- xa-be-x64-mt-scan ((iv vec) (i i64) (n i64) (min-k i64) (op-fl i64) allow-e fl-p rst dstk sbad
-                         pfx anc-m ins-lbl drop-m repl-m (nk i64))
+                         pfx (anc-m !map) (ins-lbl !map) (drop-m !map) (repl-m !map) (nk i64))
   (if (fx>= i n)
     (list ins-lbl drop-m repl-m)
     (let* ((ins (vec-ref iv i))
@@ -2919,13 +2919,14 @@
                 (let* ((k (nth 0 hit)) (k0 (nth 1 hit))
                        (has-ex (and (fx> k0 0) (fx= (car (vec-ref iv (fx- k0 1))) 0)
                                     (xa-be-x64-peep-local-lbl-p (nth 1 (vec-ref iv (fx- k0 1))))))
+                       (has-il (has ins-lbl k0))
                        (tlbl (cond (has-ex (nth 1 (vec-ref iv (fx- k0 1))))
-                                   ((has ins-lbl k0) (get ins-lbl k0))
+                                   (has-il (get ins-lbl k0))
                                    (t (cat pfx (str nk)))))
-                       (il1 (if (or has-ex (has ins-lbl k0)) ins-lbl (put ins-lbl k0 tlbl)))
-                       (nk1 (if (or has-ex (has ins-lbl k0)) nk (fx+ nk 1)))
-                       (dm1 (xa-be-x64-dtl-mark-drop (fx+ k 1) i drop-m))
-                       (rm1 (put repl-m k (list 7 tlbl))))
+                       ((il1 !map) (if (or has-ex has-il) ins-lbl (put ins-lbl k0 tlbl)))
+                       (nk1 (if (or has-ex has-il) nk (fx+ nk 1)))
+                       ((dm1 !map) (xa-be-x64-dtl-mark-drop (fx+ k 1) i drop-m))
+                       ((rm1 !map) (put repl-m k (list 7 tlbl))))
                   (xa-be-x64-mt-scan iv (fx+ i 1) n (fx+ i 1) op-fl allow-e fl-p rst dstk sbad pfx anc-m il1 dm1 rm1 nk1))
                 (xa-be-x64-mt-scan iv (fx+ i 1) n (fx+ i 1) op-fl allow-e fl-p rst dstk sbad pfx
                   (put anc-m akey (cons i cands)) ins-lbl drop-m repl-m nk)))))

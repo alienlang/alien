@@ -1086,7 +1086,7 @@
          (enss (if (null enss0) nil (xa-ref-lower-assert-list enss0 ccp nil)))
          (decs0 (nth 2 cr))
          (decs (if (null decs0) nil (xa-ref-lower-assert-list decs0 ccp nil)))
-         (real-body (xa-ref-lower-asserts (nth 3 cr) ccp))
+         (real-body (xa-ref-lower-assert-body (nth 3 cr) ccp))
          (hascon (or (not (null reqs)) (not (null enss)) (not (null decs))))
          (decl-rc (if (car sig) (xa-air-l-ret-count-from-type rawret) nil))
          (puniq (if (cdr pu) (car pu) nil))
