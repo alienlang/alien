@@ -294,7 +294,7 @@
   ;; falls back to the HAMT interner when a probe chain passes probe-cap (hash-flooding inputs).
   (def- intern-offs ((a str) (oa i32-vec) (na i64) (b str) (ob i32-vec) (nb i64)) -> i32-vec
     (let* ((n (fx+ na nb))
-           (cap (_cu/next-pow2 (imin (imax (fxshl na 1) 64) 32768) 64))
+           (cap (_cu/next-pow2 (imin (imax (fxshr na 1) 64) 8192) 64))
            (ids (intern-a-fast a oa na b ob nb 0 0 (i32-vec-make (fxshl cap 1) 0) cap 0 (i32-vec-make (fx+ n 1) 0))))
       (if (fx>= (i32-vec-ref ids n) 0)
         ids

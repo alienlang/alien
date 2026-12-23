@@ -460,11 +460,15 @@
           i
           (scan-spec-bounded s (fx+ i 1) n attr?)))))
 
-  ;; Finds next HTML/attr special byte strictly within s[i..n), using SIMD bytes-find-html-special only when n == len(s).
+  ;; Finds next HTML/attr special byte strictly within s[i..n), using SIMD bytes-find-html-special whenever the
+  ;; unexamined suffix past n is small (<= 256 B) so truncated/trimmed slices stay O(n) and SIMD-accelerated.
   (def- find-spec ((s str) (i i64) (n i64) (attr? bool)) -> i64
-    (if (or attr? (fx< n (len s)))
-      (scan-spec-bounded s i n attr?)
-      (bytes-find-html-special s i)))
+    (cond
+      (attr? (scan-spec-bounded s i n t))
+      ((fx<= (len s) (fx+ n 256))
+       (let ((p (bytes-find-html-special s i)))
+         (if (or (fx< p 0) (fx>= p n)) n p)))
+      (t (scan-spec-bounded s i n nil))))
 
   ;; Exact HTML entity length for one special byte.
   (def- html-rep-len ((b i64)) -> i64
@@ -908,24 +912,6 @@
                    (json-emit 0 v 0 (tplopts-max-depth opts) nil (tplopts-max-output-bytes opts) s1 (strbuf-new 64))
                    (if ok (run-filters rest (TStr res-s) opts mode url s2) (values nil v mode url 0 res-s))))))))))
 
-  ;; Pops the next continuation frame without mutual recursion: status 0=done, 1=continue, -1=err.
-  (def- vm-pop-step ((env REnv) (frames (list RFrame)) (steps i64) (code (vec Instr)) (scopes (list Scope)) (nest Nest))
-    -> (values i64 str (vec Instr) i64 (list Scope) Nest (list RFrame) i64)
-    (if (null frames) (values 0 "" code 0 scopes nest nil steps)
-      (let ((rest (cdr frames)))
-        (match (car frames)
-          ((FCode c1 p1 sc1 n1) (values 1 "" c1 p1 sc1 n1 rest steps))
-          ((FList body xs idx outer pcode ppc nest1 pnest)
-           (if (null xs) (values 1 "" pcode ppc outer pnest rest steps)
-             (let ((s1 (fx- steps 1)))
-               (cond
-                 ((fx< s1 0) (values -1 "template: render step budget exceeded" code 0 scopes nest rest 0))
-                 ((fx> (nest-depth nest1) (tplopts-max-depth (renv-opts env)))
-                  (values -1 "template: render nesting depth exceeded" code 0 scopes nest rest 0))
-                 (t (let ((tail (cdr xs)))
-                      (values 1 "" body 0 (cons (make-scope (car xs) idx (null tail)) outer) nest1
-                        (cons (FList body tail (fx+ idx 1) outer pcode ppc nest1 pnest) rest) s1)))))))))))
-
   ;; Computes next VM state when entering a block (if/not/section) without mutual recursion.
   (def- vm-block-step ((env REnv) (code (vec Instr)) (next-pc i64) (scopes (list Scope)) (nest Nest)
                        (frames (list RFrame)) (mode sym) (v TplVal) (yes (vec Instr)) (no (vec Instr))
@@ -1064,11 +1050,22 @@
   (def- exec-vm ((env REnv) (code (vec Instr)) (pc i64) (scopes (list Scope)) (nest Nest)
                  (frames (list RFrame)) (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
     (if (fx>= pc (len code))
-      (bind (st err c1 p1 sc1 n1 fr1 s1) (vm-pop-step env frames steps code scopes nest)
-        (cond
-          ((fx= st 0) (res/Ok (strbuf-to-str out)))
-          ((fx< st 0) (res/Err err))
-          (t (exec-vm env c1 p1 sc1 n1 fr1 bytes s1 out))))
+      (if (null frames)
+        (res/Ok (strbuf-to-str out))
+        (let ((rest (cdr frames)))
+          (match (car frames)
+            ((FCode c1 p1 sc1 n1) (exec-vm env c1 p1 sc1 n1 rest bytes steps out))
+            ((FList body xs idx outer pcode ppc nest1 pnest)
+             (if (null xs)
+               (exec-vm env pcode ppc outer pnest rest bytes steps out)
+               (let ((s1 (fx- steps 1)))
+                 (cond
+                   ((fx< s1 0) (res/Err "template: render step budget exceeded"))
+                   ((fx> (nest-depth nest1) (tplopts-max-depth (renv-opts env)))
+                    (res/Err "template: render nesting depth exceeded"))
+                   (t (let ((tail (cdr xs)))
+                        (exec-vm env body 0 (cons (make-scope (car xs) idx (null tail)) outer) nest1
+                          (cons (FList body tail (fx+ idx 1) outer pcode ppc nest1 pnest) rest) bytes s1 out))))))))))
       (let ((s1 (fx- steps 1)))
         (if (fx< s1 0) (res/Err "template: render step budget exceeded")
           (let ((next-pc (fx+ pc 1)))
@@ -1152,7 +1149,7 @@
            (cond
              ((fx> (summary-bytes sum) max-b) (res/Err "template: output byte budget exceeded"))
              ((fx> (summary-steps sum) max-s) (res/Err "template: render step budget exceeded"))
-             (t (let ((init-cap (min max-b (min 65536 (fx+ (template-bytes tpl) 256)))))
+             (t (let ((init-cap (min max-b (min 65536 (max 8192 (fx+ (template-bytes tpl) 256))))))
                   (exec-vm (make-renv opts partials (graph-memo (car p))) (template-code tpl) 0
                     (list (make-scope context -1 nil)) (make-nest 0 nil 0) nil max-b max-s
                     (strbuf-new init-cap))))))))))
