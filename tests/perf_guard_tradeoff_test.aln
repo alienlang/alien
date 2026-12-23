@@ -46,7 +46,7 @@
            (tm (map "perf-exempt" (list "o2_compile_time feature: t")
                     "perf-exempt-confirmed" (list (cat "o2_compile_time " csv))
                     "reviewed-by"
-                    (list (cat csv ", gemini-4-neon, claude-opus-5-5, gpt-6.2-sol"
+                    (list (cat csv ", gemini-4-neon, claude-opus-5-6, gpt-6.3-astra"
                                " (0C/0H/0M)"))))
            (ep (pgt/validate-commit-perf-trailers-ex pol "tn" (list p1) t1
                  tm t t t (make-map))))
@@ -287,30 +287,33 @@
 (def- test-reviewer-canonicalization-and-panel ((pol any) (fails i64)) -> i64 !io
   (let* ((p1 "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
          (t1 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-         (all-revs (list "gemini-4-neon" "neon" "claude-opus-5-5" "opus"
+         (all-revs (list "gemini-4-neon" "neon" "claude-opus-5-6" "opus" "claude-opus-5-5"
+                         "gpt-6.3-astra" "gpt-6.3-astra-aws"
                          "gpt-6.2-sol" "sol" "gemini-4-carbon" "gemini-4-argon"
                          "gemini-3.8-flash" "claude-opus-5" "claude-opus-4-8"
                          "claude-opus-4-7" "claude-sonnet-5-5" "claude-sonnet-5"
-                         "gpt-6.3-astra" "gpt-6-luna" "gpt-6.1-sol" "gpt-5.6-sol"))
-         (np-triples (list (list "gemini-4-carbon" "claude-opus-5-5" "gpt-6.2-sol")
-                           (list "gemini-4-argon" "claude-opus-5-5" "gpt-6.2-sol")
-                           (list "gemini-3.8-flash" "claude-opus-5-5" "gpt-6.2-sol")
-                           (list "gemini-4-neon" "claude-opus-5" "gpt-6.2-sol")
-                           (list "gemini-4-neon" "claude-opus-4-8" "gpt-6.2-sol")
-                           (list "gemini-4-neon" "claude-opus-4-7" "gpt-6.2-sol")
-                           (list "gemini-4-neon" "claude-sonnet-5-5" "gpt-6.2-sol")
-                           (list "gemini-4-neon" "claude-sonnet-5" "gpt-6.2-sol")
-                           (list "gemini-4-neon" "claude-opus-5-5" "gpt-5.6-sol")))
-         (ok-triples (list (list "neon" "opus" "sol")
+                         "gpt-6-luna" "gpt-6.1-sol" "gpt-5.6-sol"))
+         (np-triples (list (list "gemini-4-carbon" "claude-opus-5-6" "gpt-6.3-astra")
+                           (list "gemini-4-argon" "claude-opus-5-6" "gpt-6.3-astra")
+                           (list "gemini-3.8-flash" "claude-opus-5-6" "gpt-6.3-astra")
+                           (list "gemini-4-neon" "claude-opus-5" "gpt-6.3-astra")
+                           (list "gemini-4-neon" "claude-opus-4-8" "gpt-6.3-astra")
+                           (list "gemini-4-neon" "claude-opus-4-7" "gpt-6.3-astra")
+                           (list "gemini-4-neon" "claude-sonnet-5-5" "gpt-6.3-astra")
+                           (list "gemini-4-neon" "claude-sonnet-5" "gpt-6.3-astra")
+                           (list "gemini-4-neon" "claude-opus-5-6" "gpt-5.6-sol")))
+         (ok-triples (list (list "gemini-4-neon" "claude-opus-5-6" "gpt-6.3-astra")
+                           (list "gemini-4-neon" "claude-opus-5-6" "gpt-6.3-astra-aws")
+                           (list "neon" "opus" "sol")
                            (list "GEMINI-4-NEON" "CLAUDE-OPUS-5-5" "GPT-6.2-SOL")
                            (list "gemini-4-neon" "claude-opus-5-5" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-opus-5-5" "gpt-6-luna")
                            (list "gemini-4-neon" "claude-opus-5-5" "gpt-6.1-sol")))
          (dups (list (list "neon, gemini-4-neon" "gemini-4-neon")
-                     (list "opus, claude-opus-5-5" "claude-opus-5-5")
+                     (list "opus, claude-opus-5-6" "claude-opus-5-6")
                      (list "sol, gpt-6.2-sol" "gpt-6.2-sol")
                      (list "gemini-4-neon, neon" "gemini-4-neon")
-                     (list "claude-opus-5-5, opus" "claude-opus-5-5")
+                     (list "claude-opus-5-6, opus" "claude-opus-5-6")
                      (list "gpt-6.2-sol, sol" "gpt-6.2-sol")
                      (list "gemini-4-neon, GEMINI-4-NEON" "gemini-4-neon")
                      (list "gpt-6.3-astra, GPT-6.3-ASTRA" "gpt-6.3-astra")))
@@ -346,10 +349,14 @@
          (e-cf-tr (pgt/validate-commit-perf-trailers-ex pol "tt" (list p1) t1
                     (map "perf-exempt" (list "o2_compile_time feature: ok")
                          "perf-exempt-confirmed"
-                         (list "o2_compile_time  Neon ,  claude-opus-5-5 ,  GPT-6.2-SOL ")
+                         (list "o2_compile_time  Neon ,  claude-opus-5-6 ,  GPT-6.2-SOL ")
                          "reviewed-by"
                          (list "  Gemini-4-Neon  ,  OPUS ,  Sol   (0C/0H/0M)"))
                     t t t (make-map)))
+         (e-old (pgt/validate-commit-perf-trailers pol "old" (list p1) t1
+                  (map "perf-exempt" (list "o2_compile_time feature: mismatch")
+                       "perf-exempt-confirmed" (list "o2_compile_time claude-opus-5-5")
+                       "reviewed-by" (list "opus (0C/0H/0M)")) nil t))
          (e-as-lo (pgt/validate-commit-perf-trailers pol "tl" (list p1) t1
                     (map "perf-exempt" (list "o2_compile_time feature: bad")
                          "perf-exempt-confirmed" (list "o2_compile_time @neon")
@@ -367,6 +374,7 @@
               (check-panel-triples pol p1 t1 ok-triples)
               (check-dup-pairs pol p1 t1 dups)
               (pairp e-sp-fl) (pairp e-sp-uk) (not (at r-cl-uk 0)) (not (at r-cl-sp 0))
+              (pairp e-old) (s/contains (car e-old) "reviewer not present in Reviewed-By")
               (null e-no-rb) (null e-cf-tr) (pairp e-as-lo) (pairp e-as-hi) (null e-as-ok)
               (at r-cl-4p 0) (at r-cl-4p 5) (not (at r-cl-reg 0))
               (s/contains (at r-cl-reg 3) "unregistered metric in Perf-Exempt"))
@@ -387,7 +395,7 @@
                        "perf-exempt-confirmed" (list (cat mx " gemini-4-neon"))
                        "reviewed-by" (list "gemini-4-neon (0C/0H/0M)"))
                   nil t nil (map mx t)))
-         (seat2 "claude-opus-5-5, gpt-6.2-sol, gpt-6.3-astra")
+         (seat2 "claude-opus-5-6, gpt-6.3-astra, gpt-6.3-astra-aws")
          (rb4 (cat "gemini-4-neon, " seat2 " (0C/0H/0M)"))
          (e-2st (pgt/validate-commit-perf-trailers-ex pol "t2s" (list p1) t1
                   (map "perf-exempt" (list "o2_compile_time feature: t")
@@ -478,9 +486,9 @@
                        (map "perf-exempt" (list "compile.mini_o2_x64.insns redefinition: ok")
                             "perf-exempt-confirmed"
                             (list (cat "compile.mini_o2_x64.insns gemini-4-neon,"
-                                       " claude-opus-5-5, gpt-6.2-sol"))
+                                       " claude-opus-5-6, gpt-6.3-astra"))
                             "reviewed-by"
-                            (list "gemini-4-neon, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)"))
+                            (list "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)"))
                        t t))
          (e-nocf (pgt/validate-commit-perf-trailers pol "tnc" (list p1) t1
                    (map "perf-exempt" (list "o2_compile_time feature: ok")
@@ -797,7 +805,7 @@
          (f4 (check-two-bucket-debt pol
                "compiler_size:1.000%;worst=7.000%,o2_compile_time:1.000%"
                "requires dmult=compiler_size:2" f3))
-         (csv "gemini-4-neon, claude-opus-5-5, gpt-6.2-sol, gemini-4-carbon")
+         (csv "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra, gemini-4-carbon")
          (tm (map "perf-exempt" (list "compile.mini_o2_x64.insns redefinition: ok")
                   "perf-exempt-confirmed" (list (cat "compile.mini_o2_x64.insns " csv))
                   "reviewed-by" (list (cat csv " (0C/0H/0M)"))))

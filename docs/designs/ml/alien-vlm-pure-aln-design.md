@@ -224,7 +224,7 @@ Parity runs on the exact timed binary, weights, inputs, and dispatch paths again
 
 ## 6. Execution Plan and Rollout Gates
 
-1. **Pre-implementation sign-off:** unanimous 3-LLM (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol`) `APPROVE` (`0C/0H/0M`) on this spec (`docs/designs/README.md` already indexed).
+1. **Pre-implementation sign-off:** unanimous [3-LLM panel](../../agents/review.md) `APPROVE` (`0C/0H/0M`) on this spec (`docs/designs/README.md` already indexed).
 2. **PTX implementation & Gate S:** `lib/vlm_ptx_{ops,sm90}.aln`, `lib/vlm_ptx_bench_sm80.aln`, `lib/vlm_ptx_sm90_ext.aln`, `tests/ml/llm/vlm_sm90a_ptxas_test.aln` (in `tests/run_pkg_test.aln`); verify `make -C ext/ml/vlm all`, `make verify-vlm`, `tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln`, and `vlm_sm90a_ptxas_test --require-dual-ptxas` on CUDA 12.8 & 13.0.
 3. **A100 (`sm_80`) Gate M, Gate Z & Gate N:** `tests/ml/llm/vlm_sm90a_cert.aln` (in `tests/ml/run_ml_tests.aln`); pass A100 `--require-gpu --require-arch=sm_80` + 4-tool unmasked `compute-sanitizer` + Gate Z + Gate N.
 4. **Dual-arch tuning & Gate A certification:** `bench/ml/vlm/bench_vlm_pure_aln.aln` and `bench/ml/vlm/bench_vlm_pt_worker.py`; ablate GEMV/FA3/GEMM schedules on A100 (`sm_80`) and an exclusive single-GPU H100 (`sm_90a`); pass H100 `--require-gpu --require-arch=sm_90a` + `make -C ext/ml/vlm hopper-test` + 4-tool `compute-sanitizer` + Gate Z + Gate N; certify `bench/ml/vlm/results.json` (`a100_pure_aln_dual_arch_abba`) and `bench/ml/vlm/results_h100.json`.
