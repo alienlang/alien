@@ -239,7 +239,7 @@ Full methodology, per-row hardware counters, and disassembly-grounded root cause
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/rattle-toolchain-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/rattle-toolchain-light.svg"><img src="assets/bench/lang/rattle-toolchain-light.svg" alt="Alien vs Rattle: Toolchain, Binary Size, Self-Compile and Core Systems" width="390"></picture>
 </p>
 
-- **Current Canonical Tally (`63` canonical rows across 5 categories; sweep-or-ceiling policy):** **33 `#1 vs Rattle`**, **2 `Tie (hardware ceiling)`**, and **28 `Active WIP (optimization in progress)`**.
+- **Current Canonical Tally (`63` canonical rows across 5 categories; sweep-or-ceiling policy; `zlib` rows refreshed on `origin/main` `51d2c3c6fd`):** **39 `#1 vs Rattle`**, **2 `Tie (hardware ceiling)`**, and **22 `Active WIP (optimization in progress)`**.
 - **Category 1: AWFY 14/14 (`11 #1`, `3 Active WIP`, `1.603x` faster geomean vs Rattle best; `1.647x` GCC, `1.812x` Clang, `2.056x` Rust):**
   - **Wins (`#1 vs Rattle`):** `Richards`, `DeltaBlue`, `NBody`, `Mandelbrot`, `Sieve`, `Queens`, `Permute`, `PermuteNoFold`, `Towers`, `Bounce`, `List`, `Storage`.
   - **Trailing (`Active WIP (optimization in progress)`):** `CD`, `Havlak`, `Json`.
@@ -247,8 +247,8 @@ Full methodology, per-row hardware counters, and disassembly-grounded root cause
 - **Category 3: Core Systems & Stdlib Micros (`8 #1`, `0 Tie`, `3 Active WIP`):**
   - **Wins (`#1 vs Rattle`):** `fib42`, `int_loop`, `vec_i32`, `sort_i64`, `text_i64`, `sha256_2m`, `json_xlang`, `sexp_audit`.
   - **Trailing (`Active WIP (optimization in progress)`):** `vec_f64_scalar`, `vec_f64_simd`, `hashmap_u64`.
-- **Category 4: Rattle Flagship Examples (`4 #1`, `1 Tie`, `20 Active WIP`):**
-  - `exprc` (**`2/2 #1`**), `rounding` (`Tie`), `zlib` (`2/18 #1`, `16` `Active WIP` vs AVX-512 `rattle_asm`; Alien uses **3.1x-6.1x** lower peak RSS), and `ray_tracer` (`4` `Active WIP` vs 8-wide AVX2 ray-packet BVH8).
+- **Category 4: Rattle Flagship Examples (`10 #1`, `1 Tie`, `14 Active WIP`):**
+  - `exprc` (**`2/2 #1`**), `rounding` (`Tie`), `zlib` (`8/18 #1` vs Rattle; side by side **`11/18 #1`** vs pure Rattle `rattle_faster` and **`8/18 #1`** vs AVX-512 `asm fn` `rattle_asm`, `18/18` faster than `c_libz`; Alien uses **2.9x-7.0x** lower peak RSS), and `ray_tracer` (`4` `Active WIP` vs 8-wide AVX2 ray-packet BVH8).
 - **Category 5: Compiler, Binary Size, Startup & Self-Compile (`7 #1`, `1 Tie`, `2 Active WIP`):**
   - **Wins & Tie:** Stripped `empty`/`hello` binaries (**5.52x** / **6.86x** smaller: `9.8` / `9.9 KB` vs `54.3` / `67.8 KB`), cold release compile `hello` (**3.51x-3.84x** faster) & `fib42` (**4.39x** faster), Stage-3 self-compile fixed point (**16.1 s** 1T vs **48.0 s** 24T = **2.98x** faster; **3.22x** smaller compiler binary), `startup_hello`, and `startup_empty` (`Tie`).
   - **Trailing (`Active WIP (optimization in progress)`):** `compile_json_xlang` and `compile_awfy_all14`.
