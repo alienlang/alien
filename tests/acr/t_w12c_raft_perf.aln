@@ -7,6 +7,7 @@
 (import acr_raft :as raft)
 (import acr_raft_wire :as rw)
 (import acr_ref :as ref)
+(import acr_actor_helpers :only (sleep-ms))
 
 ;; Correlation ids sampled by one worker and returned to the test actor.
 (data RefSample (Sample (ids (list i64))))
@@ -49,11 +50,6 @@
     (spawn ref-sampler (list me))
     (spawn ref-sampler (list me))
     (gather-ref-samples 4 (add-ref-samples (sample-refs 128 0 nil) (make-map)))))
-
-;; Block the calling actor for ms milliseconds without consuming mailbox messages.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match
-    ((:after ms) t)))
 
 ;; Return a required node state or fail on an invalid node id.
 (def- required-state ((cluster raft/RaftCluster) (id i64)) -> raft/RaftNodeState !actors
@@ -119,6 +115,12 @@
                    (raft/raftnodestate-commit-index st))))
       (assert-converged cluster (fx+ id 1) n expected))))
 
+;; Return t iff st's applied kv maps every key to its value in the flat (key value ...) list kvs.
+(def- kv-has-all ((st raft/RaftNodeState) (kvs (list str))) -> bool
+  (or (null kvs)
+      (and (equal (get (raft/raftnodestate-kv st) (car kvs)) (car (cdr kvs)))
+           (kv-has-all st (cdr (cdr kvs))))))
+
 ;; Shorthand for a log entry carrying a put command.
 (def- put-entry ((term i64) (index i64) (key str) (val str)) -> raft/RaftLogEntry
   (raft/make-raftlogentry term index (vec 'put key val "")))
@@ -160,35 +162,26 @@
   (let ((p (rw/pack-append from to term ok idx round)))
     (if (null p) (error "in-range AppendEntries reply did not pack") p)))
 
+;; Return t iff packed reply p decodes to exactly (from, to, term, ok, match, round).
+(def- packed-is ((p rw/PackedAppend) (from i64) (to i64) (term i64) (ok bool) (m i64) (r i64)) -> bool
+  (and (fx= (rw/packed-from (car p)) from)
+       (fx= (rw/packed-to (car p)) to)
+       (fx= (rw/packed-term (car p)) term)
+       (if ok (rw/packed-ok (car p)) (not (rw/packed-ok (car p))))
+       (fx= (rw/packed-match (cdr p)) m)
+       (fx= (rw/packed-round (cdr p)) r)))
+
 ;; Verify every packed field at its exact inclusive maximum, just above it, and below zero.
 (def- test-packed-boundaries () -> bool
   (let* ((zero (required-pack 0 0 0 t 0 0))
          (maxed (required-pack 1023 1023 549755813887 t 536870911 536870911))
          (maxed-false (required-pack 1023 1023 549755813887 nil 536870911 536870911))
          (middle (required-pack 3 4 7 nil 42 9)))
-    (assert-ok "packed: zero values round trip"
-      (and (fx= (rw/packed-from (car zero)) 0)
-           (fx= (rw/packed-to (car zero)) 0)
-           (fx= (rw/packed-term (car zero)) 0)
-           (rw/packed-ok (car zero))
-           (fx= (rw/packed-match (cdr zero)) 0)
-           (fx= (rw/packed-round (cdr zero)) 0)))
+    (assert-ok "packed: zero values round trip" (packed-is zero 0 0 0 t 0 0))
     (assert-ok "packed: inclusive maxima round trip"
-      (and (fx= (rw/packed-from (car maxed)) 1023)
-           (fx= (rw/packed-to (car maxed)) 1023)
-           (fx= (rw/packed-term (car maxed)) 549755813887)
-           (rw/packed-ok (car maxed))
-           (fx= (rw/packed-match (cdr maxed)) 536870911)
-           (fx= (rw/packed-round (cdr maxed)) 536870911)))
-    (assert-ok "packed: false flag survives at maxima"
-      (not (rw/packed-ok (car maxed-false))))
-    (assert-ok "packed: middle values round trip"
-      (and (fx= (rw/packed-from (car middle)) 3)
-           (fx= (rw/packed-to (car middle)) 4)
-           (fx= (rw/packed-term (car middle)) 7)
-           (not (rw/packed-ok (car middle)))
-           (fx= (rw/packed-match (cdr middle)) 42)
-           (fx= (rw/packed-round (cdr middle)) 9)))
+      (packed-is maxed 1023 1023 549755813887 t 536870911 536870911))
+    (assert-ok "packed: false flag survives at maxima" (not (rw/packed-ok (car maxed-false))))
+    (assert-ok "packed: middle values round trip" (packed-is middle 3 4 7 nil 42 9))
     (assert-ok "packed: from 1024 overflows to full width" (null (rw/pack-append 1024 0 0 t 0 0)))
     (assert-ok "packed: to 1024 overflows to full width" (null (rw/pack-append 0 1024 0 t 0 0)))
     (assert-ok "packed: term at 2^39 overflows to full width"
@@ -244,9 +237,7 @@
          (old-equal-tail (raft/raft-make-node 1 2 'follower nil (list e1 e2 e3 e4b) 2 0 0))
          (equal-tail (raft/raft-append-entries old-equal-tail 2 2 1 (list e3b e4b) 4))
          (gap (raft/raft-append-entries applied 1 2 1 (list e4) 2)))
-    (assert-ok "conflict: committed prefix applied before overwrite"
-      (and (equal (get (raft/raftnodestate-kv applied) "k1") "v1")
-           (equal (get (raft/raftnodestate-kv applied) "k2") "v2")))
+    (assert-ok "conflict: committed prefix applied before overwrite" (kv-has-all applied (list "k1" "v1" "k2" "v2")))
     (assert-ok "conflict: conflicting suffix overwritten and committed"
       (and (cdr conf)
            (fx= (raft/raftnodestate-last-index f-conf) 4)
@@ -255,10 +246,7 @@
            (fx= (raft/raftnodestate-commit-index f-conf) 4)
            (fx= (raft/raft-term-at f-conf 3) 2)
            (fx= (raft/raft-term-at f-conf 4) 2)
-           (equal (get (raft/raftnodestate-kv f-conf) "k1") "v1")
-           (equal (get (raft/raftnodestate-kv f-conf) "k2") "v2")
-           (equal (get (raft/raftnodestate-kv f-conf) "k3") "new3")
-           (equal (get (raft/raftnodestate-kv f-conf) "k4") "new4")))
+           (kv-has-all f-conf (list "k1" "v1" "k2" "v2" "k3" "new3" "k4" "new4"))))
     (assert-ok "conflict: single conflicting entry truncates the whole suffix"
       (and (cdr single)
            (fx= (raft/raftnodestate-last-index f-single) 3)
@@ -314,14 +302,12 @@
            (fx= (raft/raft-log-length f-repl) 2)
            (fx= (raft/raftnodestate-last-index f-repl) 4)
            (fx= (raft/raft-term-at f-repl 3) 2)
-           (equal (get (raft/raftnodestate-kv f-repl) "k3") "new3")
-           (equal (get (raft/raftnodestate-kv f-repl) "k4") "new4")))
+           (kv-has-all f-repl (list "k3" "new3" "k4" "new4"))))
     (assert-ok "snap-offset: stale entries at or below snapshot do not resurrect"
       (and (cdr stale)
            (fx= (raft/raftnodestate-snapshot-index f-stale) 2)
            (fx= (raft/raft-log-length f-stale) 2)
-           (equal (get (raft/raftnodestate-kv f-stale) "k1") "v1")
-           (equal (get (raft/raftnodestate-kv f-stale) "k3") "new3")))
+           (kv-has-all f-stale (list "k1" "v1" "k3" "new3"))))
     t))
 
 ;; Verify InstallSnapshot retains a matching log suffix at its offset,
@@ -351,9 +337,7 @@
     (assert-ok "snap-install: heartbeat after install applies retained suffix"
       (and (cdr hb)
            (fx= (raft/raftnodestate-commit-index f-hb) 5)
-           (equal (get (raft/raftnodestate-kv f-hb) "d") "4")
-           (equal (get (raft/raftnodestate-kv f-hb) "e") "5")
-           (equal (get (raft/raftnodestate-kv f-hb) "snapk") "snapv")))
+           (kv-has-all f-hb (list "d" "4" "e" "5" "snapk" "snapv"))))
     (assert-ok "snap-install: term mismatch at offset discards the whole log"
       (and (cdr mismatch)
            (fx= (raft/raftnodestate-snapshot-index f-mismatch) 3)
@@ -408,8 +392,7 @@
         (assert-ok "failover: lagger installed at least the leader snapshot"
           (fx>= (raft/raftnodestate-snapshot-index lagger-state) snap-idx))
         (assert-ok "failover: lagger has snapshot and post-snapshot writes"
-          (and (equal (get (raft/raftnodestate-kv lagger-state) "snap-write") "installed")
-               (equal (get (raft/raftnodestate-kv lagger-state) "post-snap") "replicated")))))
+          (kv-has-all lagger-state (list "snap-write" "installed" "post-snap" "replicated")))))
     (assert-ok "failover: single leader at end" (await-single-leader c 5 3000))
     (assert-ok "failover: stop" (raft/raft-cluster-stop c))
     t))

@@ -22,6 +22,8 @@
 (import acr_grpc_codec :as gc)
 (import acr_grpc :as grpc)
 (import result)
+(import acr_actor_helpers :only (sleep-ms))
+(import acr_pure_helpers :only (hex))
 
 ;; ============================================================================
 ;; Helpers
@@ -40,10 +42,6 @@
   (match r
     ((Ok v) v)
     ((Err e) (error (cat "t47 FAIL (" label "): " e)))))
-
-;; Sleep the calling actor for ms milliseconds.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
 
 ;; Repeat s n times.
 (def- repeat-str ((s str) (n i64) (acc (list str))) -> str
@@ -220,26 +218,6 @@
 ;; (a) Pure helpers
 ;; ============================================================================
 
-;; GRPC-CANCELLED via the exported constant.
-(def- k-cancelled () -> i64
-  (grpc/GRPC-CANCELLED))
-
-;; GRPC-DEADLINE-EXCEEDED via the exported constant.
-(def- k-deadline () -> i64
-  (grpc/GRPC-DEADLINE-EXCEEDED))
-
-;; GRPC-UNIMPLEMENTED via the exported constant.
-(def- k-unimplemented () -> i64
-  (grpc/GRPC-UNIMPLEMENTED))
-
-;; GRPC-INTERNAL via the exported constant.
-(def- k-internal () -> i64
-  (grpc/GRPC-INTERNAL))
-
-;; GRPC-UNAVAILABLE via the exported constant.
-(def- k-unavailable () -> i64
-  (grpc/GRPC-UNAVAILABLE))
-
 ;; Percent coding, Base64, grpc-timeout and status mapping edge cases.
 (def- test-pure () -> bool !io
   (print "[pure helpers]")
@@ -283,8 +261,9 @@
   (check "http 415 -> UNKNOWN" (fx= (grpc/grpc-http-status-to-code 415) (grpc/grpc-code 'unknown)))
   (check "status names" (and (equal (grpc/grpc-status-name 0) "OK") (equal (grpc/grpc-status-name 14) "UNAVAILABLE")
                              (equal (grpc/grpc-status-name 99) "CODE_99")))
-  (check "status constants" (and (fx= (k-cancelled) 1) (fx= (k-deadline) 4) (fx= (k-unimplemented) 12)
-                                 (fx= (k-internal) 13) (fx= (k-unavailable) 14)))
+  (check "status constants" (and (fx= (grpc/GRPC-CANCELLED) 1) (fx= (grpc/GRPC-DEADLINE-EXCEEDED) 4)
+                                 (fx= (grpc/GRPC-UNIMPLEMENTED) 12) (fx= (grpc/GRPC-INTERNAL) 13)
+                                 (fx= (grpc/GRPC-UNAVAILABLE) 14)))
   (check "grpc-code names" (and (fx= (grpc/grpc-code 'ok) 0) (fx= (grpc/grpc-code 'unknown) 2)
                                 (fx= (grpc/grpc-code 'invalid-argument) 3) (fx= (grpc/grpc-code 'not-found) 5)
                                 (fx= (grpc/grpc-code 'unauthenticated) 16) (fx= (grpc/grpc-code 'bogus) -1)))
@@ -294,25 +273,6 @@
 ;; ============================================================================
 ;; Minimal DER / X.509 builder for pure-Alien PKI fixtures
 ;; ============================================================================
-
-;; Convert one hexadecimal digit to a nibble.
-(def- hex-digit ((c i64)) -> i64
-  (cond
-    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-    (t 0)))
-
-;; Decode a hexadecimal fixture from right to left.
-(def- hex-loop ((s str) (i i64) (acc (list str))) -> str
-  (if (fx< i 0)
-    (bytes-concat acc)
-    (hex-loop s (fx- i 2)
-      (cons (bytes-byte (fxor (fxshl (hex-digit (byte s i)) 4) (hex-digit (byte s (fx+ i 1))))) acc))))
-
-;; Decode an even-length hexadecimal fixture.
-(def- hex ((s str)) -> str
-  (hex-loop s (fx- (len s) 2) nil))
 
 ;; DER definite length.
 (def- d-len ((n i64)) -> str
@@ -368,10 +328,6 @@
        (d-ext "551d0f" t (hex "03020780"))
        (d-ext "551d25" nil (d-seq (eku-oids ekus nil)))
        (if (equal dns "") "" (d-ext "551d11" nil (d-seq (d-wrap 130 dns))))))
-
-;; One Base64 output character.
-(def- b64-char ((v i64)) -> str
-  (sub "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" v (fx+ v 1)))
 
 ;; Wrap DER in a PEM block with the given label (Base64 via the library encoder).
 (def- pem ((label str) (der str)) -> str
@@ -533,12 +489,7 @@
 
 ;; Headers for a raw gRPC request, with extra fields merged on top.
 (def- raw-hdrs ((extra (map str str))) -> (map str str)
-  (let ((base (map "content-type" "application/grpc" "te" "trailers")))
-    (raw-merge base extra (map-keys extra))))
-
-;; Merge keys of extra into base.
-(def- raw-merge ((base (map str str)) (extra (map str str)) (ks (list str))) -> (map str str)
-  (if (null ks) base (raw-merge (put base (car ks) (get extra (car ks))) extra (cdr ks))))
+  (map-merge (map "content-type" "application/grpc" "te" "trailers") extra))
 
 ;; gRPC status (or -1) and HTTP status of a raw HTTP/2 result: trailers first, then trailers-only headers.
 (def- raw-status ((r h2/H2Result)) -> (pair i64 i64)
@@ -576,37 +527,41 @@
     (check (cat label " trailers grpc-status 0") (equal (get-or (grpc/grpcresponse-trailers r) "grpc-status" "") "0"))
     t))
 
+;; Unary test.Echo/method call without metadata under a 5 s deadline.
+(def- echo-call ((c grpc/GrpcClient) (method str) (req str)) -> grpc/GrpcResponse (!io !actors)
+  (grpc/grpc-call c "test.Echo" method req (map) 5000))
+
 ;; Error statuses, trailers-only responses, deadlines and crashes.
 (def- check-errors ((c grpc/GrpcClient) (label str)) -> bool (!io !actors)
-  (let ((r (grpc/grpc-call c "test.Echo" "Nope" "" (map) 5000)))
+  (let ((r (echo-call c "Nope" "")))
     (check (cat label " UNIMPLEMENTED") (fx= (grpc/grpcresponse-status r) (grpc/grpc-code 'unimplemented)))
     (check (cat label " UNIMPLEMENTED message") (equal (grpc/grpcresponse-message r) "unknown method /test.Echo/Nope")))
   (let ((r (grpc/grpc-call c "no.Such" "Service" "" (map) 5000)))
     (check (cat label " unknown service UNIMPLEMENTED") (fx= (grpc/grpcresponse-status r) (grpc/grpc-code 'unimplemented))))
-  (let ((r (grpc/grpc-call c "test.Echo" "Validate" (echo-req "" 0 "" 0) (map) 5000)))
+  (let ((r (echo-call c "Validate" (echo-req "" 0 "" 0))))
     (check (cat label " INVALID_ARGUMENT") (fx= (grpc/grpcresponse-status r) (grpc/grpc-code 'invalid-argument)))
     (check (cat label " percent-decoded UTF-8 message")
       (equal (grpc/grpcresponse-message r) (cat "name must not be empty: caf" (hex "c3a9") " 100%")))
     (check (cat label " trailers-only (no trailers)") (fx= (len (grpc/grpcresponse-trailers r)) 0))
     (check (cat label " trailers-only status in headers")
       (equal (get-or (grpc/grpcresponse-headers r) "grpc-status" "") "3")))
-  (let ((r (grpc/grpc-call c "test.Echo" "Validate" (echo-req "x" 0 "" 0) (map) 5000)))
+  (let ((r (echo-call c "Validate" (echo-req "x" 0 "" 0))))
     (check (cat label " Validate OK") (and (fx= (grpc/grpcresponse-status r) 0) (equal (grpc/grpcresponse-payload r) "valid"))))
-  (let ((r (grpc/grpc-call c "test.Echo" "Lookup" (echo-req "k2" 0 "" 0) (map) 5000)))
+  (let ((r (echo-call c "Lookup" (echo-req "k2" 0 "" 0))))
     (check (cat label " NOT_FOUND") (fx= (grpc/grpcresponse-status r) (grpc/grpc-code 'not-found)))
     (check (cat label " NOT_FOUND message") (equal (grpc/grpcresponse-message r) "no such key"))
     (check (cat label " NOT_FOUND custom trailer-only metadata")
       (equal (get-or (grpc/grpcresponse-headers r) "x-reason" "") "missing")))
-  (let ((r (grpc/grpc-call c "test.Echo" "Lookup" (echo-req "k1" 0 "" 0) (map) 5000)))
+  (let ((r (echo-call c "Lookup" (echo-req "k1" 0 "" 0))))
     (check (cat label " Lookup OK")
       (and (fx= (grpc/grpcresponse-status r) 0)
            (equal (field-bytes (need "lk" (fields-of (grpc/grpcresponse-payload r))) 1) "v1"))))
-  (let ((r (grpc/grpc-call c "test.Echo" "Crash" "x" (map) 5000)))
-    (check (cat label " crashed handler -> UNKNOWN") (fx= (grpc/grpcresponse-status r) (grpc/grpc-code 'unknown))))
-  (let ((r (grpc/grpc-call c "test.Echo" "SpaceErr" "" (map) 5000)))
+  (check (cat label " crashed handler -> UNKNOWN")
+    (fx= (grpc/grpcresponse-status (echo-call c "Crash" "x")) (grpc/grpc-code 'unknown)))
+  (let ((r (echo-call c "SpaceErr" "")))
     (check (cat label " leading/trailing space grpc-message")
       (and (fx= (grpc/grpcresponse-status r) 3) (equal (grpc/grpcresponse-message r) " leading space "))))
-  (let ((r (grpc/grpc-call c "test.Echo" "SpaceTrl" "" (map) 5000)))
+  (let ((r (echo-call c "SpaceTrl" "")))
     (check (cat label " space-padded custom trailer trimmed cleanly")
       (and (fx= (grpc/grpcresponse-status r) 0)
            (equal (get-or (grpc/grpcresponse-trailers r) "x-ok" "") "clean")
@@ -625,8 +580,8 @@
   (let ((rs (raw-call c "POST" "/test.Echo/Slow" (raw-hdrs (map "grpc-timeout" "100m")) (frame1 (echo-req "srv" 3000 "" 0)))))
     (check (cat label " server-enforced DEADLINE_EXCEEDED") (and (fx= (car rs) 4) (fx= (cdr rs) 200))))
   ;; The connection still works after cancellations and deadlines.
-  (let ((r (grpc/grpc-call c "test.Echo" "Slow" (echo-req "ok" 10 "" 0) (map) 5000)))
-    (check (cat label " healthy after deadline") (equal (grpc/grpcresponse-payload r) "slow:ok")))
+  (check (cat label " healthy after deadline")
+    (equal (grpc/grpcresponse-payload (echo-call c "Slow" (echo-req "ok" 10 "" 0))) "slow:ok"))
   t)
 
 ;; Server streaming and flow control beyond the default 64 KiB windows in both directions.
@@ -650,31 +605,28 @@
     (check (cat label " 200 KiB request") (equal (grpc/grpcresponse-payload r) "204800")))
   t)
 
+;; Require a raw POST to test.Echo/Unary with hdrs and body to end with gRPC status want.
+(def- expect-raw-status ((c grpc/GrpcClient) (label str) (what str) (hdrs (map str str)) (body str) (want i64))
+    -> bool !actors
+  (check (cat label what) (fx= (car (raw-call c "POST" "/test.Echo/Unary" hdrs body)) want)))
+
 ;; Server-side rejection of malformed gRPC requests and HTTP/2 request properties.
 (def- check-malformed ((c grpc/GrpcClient) (label str)) -> bool (!io !actors)
-  (let ((good (frame1 (echo-req "a" 1 "" 0))))
-    (check (cat label " truncated frame -> INTERNAL")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map)) (sub good 0 (fx- (len good) 2)))) 13))
-    (check (cat label " short header -> INTERNAL")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map)) (hex "000000"))) 13))
-    (check (cat label " bad compressed flag -> INTERNAL")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map)) (cat (hex "02") (sub good 1 (len good))))) 13))
-    (check (cat label " compressed without encoding -> INTERNAL")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map)) (cat (hex "01") (sub good 1 (len good))))) 13))
-    (check (cat label " two messages to unary -> INTERNAL")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map)) (cat good good))) 13))
-    (check (cat label " empty body -> INTERNAL")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map)) "")) 13))
-    (check (cat label " length overflow -> INTERNAL")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map)) (cat (hex "00ffffffff") "abc"))) 13))
-    (check (cat label " missing te -> INTERNAL")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (map "content-type" "application/grpc") good)) 13))
-    (check (cat label " gzip encoding -> UNIMPLEMENTED")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map "grpc-encoding" "gzip")) good)) 12))
-    (check (cat label " malformed grpc-timeout -> INTERNAL")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map "grpc-timeout" "soon")) good)) 13))
-    (check (cat label " content-type +proto accepted")
-      (fx= (car (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map "content-type" "application/grpc+proto")) good)) 0))
+  (let* ((good (frame1 (echo-req "a" 1 "" 0)))
+         (tail (sub good 1 (len good)))
+         (h (raw-hdrs (map))))
+    (expect-raw-status c label " truncated frame -> INTERNAL" h (sub good 0 (fx- (len good) 2)) 13)
+    (expect-raw-status c label " short header -> INTERNAL" h (hex "000000") 13)
+    (expect-raw-status c label " bad compressed flag -> INTERNAL" h (cat (hex "02") tail) 13)
+    (expect-raw-status c label " compressed without encoding -> INTERNAL" h (cat (hex "01") tail) 13)
+    (expect-raw-status c label " two messages to unary -> INTERNAL" h (cat good good) 13)
+    (expect-raw-status c label " empty body -> INTERNAL" h "" 13)
+    (expect-raw-status c label " length overflow -> INTERNAL" h (cat (hex "00ffffffff") "abc") 13)
+    (expect-raw-status c label " missing te -> INTERNAL" (map "content-type" "application/grpc") good 13)
+    (expect-raw-status c label " gzip encoding -> UNIMPLEMENTED" (raw-hdrs (map "grpc-encoding" "gzip")) good 12)
+    (expect-raw-status c label " malformed grpc-timeout -> INTERNAL" (raw-hdrs (map "grpc-timeout" "soon")) good 13)
+    (expect-raw-status c label " content-type +proto accepted"
+      (raw-hdrs (map "content-type" "application/grpc+proto")) good 0)
     (check (cat label " wrong content-type -> HTTP 415")
       (equal (raw-call c "POST" "/test.Echo/Unary" (raw-hdrs (map "content-type" "application/json")) good) (cons -1 415)))
     (check (cat label " GET -> HTTP 405")
@@ -689,13 +641,11 @@
          (srv (need "limits server" (grpc/grpc-server-start-opts 0 (test-routes) opts)))
          (c (need "limits client" (grpc/grpc-connect "127.0.0.1" (grpc/grpc-server-port srv)))))
     (check "request over max-recv -> RESOURCE_EXHAUSTED"
-      (fx= (grpc/grpcresponse-status (grpc/grpc-call c "test.Echo" "Size" (echo-req "" 0 (repeat-str "x" 4096 nil) 0) (map) 5000))
+      (fx= (grpc/grpcresponse-status (echo-call c "Size" (echo-req "" 0 (repeat-str "x" 4096 nil) 0)))
            (grpc/grpc-code 'resource-exhausted)))
-    (check "request under max-recv OK"
-      (equal (grpc/grpcresponse-payload (grpc/grpc-call c "test.Echo" "Size" (echo-req "" 0 "abc" 0) (map) 5000)) "3"))
+    (check "request under max-recv OK" (equal (grpc/grpcresponse-payload (echo-call c "Size" (echo-req "" 0 "abc" 0))) "3"))
     (check "response over max-send -> RESOURCE_EXHAUSTED"
-      (fx= (grpc/grpcresponse-status (grpc/grpc-call c "test.Echo" "Big" (echo-req "" 4096 "" 0) (map) 5000))
-           (grpc/grpc-code 'resource-exhausted)))
+      (fx= (grpc/grpcresponse-status (echo-call c "Big" (echo-req "" 4096 "" 0))) (grpc/grpc-code 'resource-exhausted)))
     (let ((r (grpc/grpc-call-stream c "test.Stream" "Huge" (echo-req "" 4096 "" 0) (map) 5000)))
       (check "streamed message over max-send fails the RPC with RESOURCE_EXHAUSTED"
         (and (fx= (grpc/grpcstreamresponse-status r) (grpc/grpc-code 'resource-exhausted))
@@ -730,11 +680,9 @@
        (make-fakeplan (list (cons ":status" "200") (cons "content-type" "text/html")) (frame1 "a") ok0))
       ((equal p "/fake/NoStatus") (make-fakeplan (fake-ok-hdrs) (frame1 "a") (list (cons "x-other" "1"))))
       ((equal p "/fake/BadStatus") (make-fakeplan (fake-ok-hdrs) (frame1 "a") (list (cons "grpc-status" "x"))))
-      ((equal p "/fake/HdrStatus")
-       (make-fakeplan (append (fake-ok-hdrs) ok0) (frame1 "a") nil))
+      ((equal p "/fake/HdrStatus") (make-fakeplan (append (fake-ok-hdrs) ok0) (frame1 "a") nil))
       ((equal p "/fake/Busy") (make-fakeplan (list (cons ":status" "503")) "" nil))
-      ((equal p "/fake/BusyExplicit")
-       (make-fakeplan (list (cons ":status" "503") (cons "grpc-status" "7")) "" nil))
+      ((equal p "/fake/BusyExplicit") (make-fakeplan (list (cons ":status" "503") (cons "grpc-status" "7")) "" nil))
       ((equal p "/fake/Err500Ok")
        (make-fakeplan (list (cons ":status" "500") (cons "content-type" "application/grpc") (cons "grpc-status" "0"))
          "" nil))
@@ -774,7 +722,7 @@
          ((fx= ft 1)
           (match (h2/acr-h2-hpack-decode dec (h2/h2frame-payload f))
             ((h2/HpackOk pairs dec1)
-             (let ((paths1 (put paths sid (pairs-path pairs))))
+             (let ((paths1 (put paths sid (field-text pairs ":path"))))
                (if (fx= (fxand fl 1) 0)
                  (fake-conn-loop fd rest dec1 enc paths1)
                  (fake-respond fd rest dec1 enc paths1 sid))))
@@ -794,13 +742,6 @@
   (let ((a (fake-answer enc sid (fake-plan (get paths sid)))))
     (net/acr-tcp-write-opt fd (car a) 3000)
     (fake-conn-loop fd rest dec (cdr a) (del paths sid))))
-
-;; :path value of a decoded header list.
-(def- pairs-path ((ps (list (pair str str)))) -> str
-  (cond
-    ((null ps) "")
-    ((equal (car (car ps)) ":path") (cdr (car ps)))
-    (t (pairs-path (cdr ps)))))
 
 ;; Accept fake connections until the listener closes.
 (def- fake-accept-loop ((lfd i64)) -> sym (!io !actors)
@@ -907,28 +848,53 @@
     ((equal (car (car pairs)) name) (cdr (car pairs)))
     (t (field-text (cdr pairs) name))))
 
+;; Send wire on a fresh raw connection and return its GOAWAY error code (see read-goaway), closing the socket.
+(def- goaway-code ((port i64) (wire str) (budget i64)) -> i64 !io
+  (let* ((fd (raw-open port wire))
+         (code (read-goaway fd "" budget)))
+    (net/acr-tcp-close fd)
+    code))
+
+;; Require the GOAWAY error code after sending wire on a fresh raw connection to be want.
+(def- expect-goaway ((label str) (port i64) (wire str) (budget i64) (want i64)) -> bool !io
+  (check label (fx= (goaway-code port wire budget) want)))
+
+;; Send wire on a fresh raw connection and return the first frame of type ftype carrying flags on stream sid.
+(def- raw-frame ((what str) (port i64) (wire str) (ftype i64) (flags i64) (sid i64)) -> h2/H2Frame !io
+  (let* ((fd (raw-open port wire))
+         (f (need what (await-frame fd "" ftype flags sid 8))))
+    (net/acr-tcp-close fd)
+    (car f)))
+
+;; Payload of the first frame of type ftype on stream sid after sending wire on a fresh raw connection.
+(def- raw-payload ((what str) (port i64) (wire str) (ftype i64) (sid i64)) -> str !io
+  (h2/h2frame-payload (raw-frame what port wire ftype 0 sid)))
+
+;; Require the request header block blk (HEADERS with END_STREAM on stream 1) to get RST_STREAM(PROTOCOL_ERROR).
+(def- expect-hdr-rst ((label str) (what str) (port i64) (blk str)) -> bool !io
+  (check label (equal (raw-payload what port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 5 1 blk)) 3 1) (hex "00000001"))))
+
+;; HEADERS (blk) then DATA(END_STREAM) carrying the single gRPC message msg on stream sid.
+(def- unary-frames ((sid i64) (blk str) (msg str)) -> str
+  (cat (h2/acr-h2-encode-frame 1 4 sid blk) (h2/acr-h2-encode-frame 0 1 sid (frame1 msg))))
+
 ;; Verify absolute request-body deadlines, empty timeouts and duplicate binary metadata on the wire.
 (def- test-raw-request ((port i64) (pre str)) -> bool !io
-  (let ((slow (raw-open port (cat pre (h2/acr-h2-encode-frame 1 4 1
+  (let* ((slow (raw-open port (cat pre (h2/acr-h2-encode-frame 1 4 1
                                     (req-block-extra "/test.Echo/Size" (list (cons "grpc-timeout" "100m")))))))
-        (empty (raw-open port (cat pre (h2/acr-h2-encode-frame 1 4 1
-                                     (req-block-extra "/test.Echo/Size" (list (cons "grpc-timeout" "")))))))
-        (binary (raw-open port (cat pre (h2/acr-h2-encode-frame 1 4 1
-                                      (req-block-extra "/test.Echo/Binary" (list (cons "x-bin" "YQ==, Yg") (cons "x-bin" "Yw=="))))
-                                    (h2/acr-h2-encode-frame 0 1 1 (frame1 ""))))))
-    (let* ((resp (need "deadline without body" (await-frame slow "" 1 5 1 8)))
-           (rst (need "deadline cancels upload" (await-frame slow (cdr resp) 3 0 1 8))))
-      (check "raw: RPC expires before request body completes" (equal (frame-status (car resp)) "4"))
-      (check "raw: trailers-only precedes RST(NO_ERROR)" (equal (h2/h2frame-payload (car rst)) (hex "00000000"))))
-    (check "raw: present empty timeout rejected"
-      (equal (frame-status (car (need "empty timeout response" (await-frame empty "" 1 5 1 8)))) "13"))
-    (check "raw: repeated and comma-separated binary values keep order"
-      (equal (h2/h2frame-payload (car (need "binary metadata reply" (await-frame binary "" 0 0 1 8))))
-             (frame1 (cat (frame1 "a") (frame1 "b") (frame1 "c")))))
+         (resp (need "deadline without body" (await-frame slow "" 1 5 1 8)))
+         (rst (need "deadline cancels upload" (await-frame slow (cdr resp) 3 0 1 8)))
+         (empty (req-block-extra "/test.Echo/Size" (list (cons "grpc-timeout" ""))))
+         (bins (req-block-extra "/test.Echo/Binary" (list (cons "x-bin" "YQ==, Yg") (cons "x-bin" "Yw==")))))
+    (check "raw: RPC expires before request body completes" (equal (frame-status (car resp)) "4"))
+    (check "raw: trailers-only precedes RST(NO_ERROR)" (equal (h2/h2frame-payload (car rst)) (hex "00000000")))
     (net/acr-tcp-close slow)
-    (net/acr-tcp-close empty)
-    (net/acr-tcp-close binary)
-    t))
+    (check "raw: present empty timeout rejected"
+      (equal (frame-status (raw-frame "empty timeout response" port (cat pre (h2/acr-h2-encode-frame 1 4 1 empty)) 1 5 1))
+             "13"))
+    (check "raw: repeated and comma-separated binary values keep order"
+      (equal (raw-payload "binary metadata reply" port (cat pre (unary-frames 1 bins "")) 0 1)
+             (frame1 (cat (frame1 "a") (frame1 "b") (frame1 "c")))))))
 
 ;; Confirm a stalled preface or initial SETTINGS does not retain the connection.
 (def- test-stalled-preface ((port i64)) -> bool !io
@@ -953,37 +919,23 @@
 
 ;; Check admission exactly at the decoded field cap and refusal just above it.
 (def- test-header-budget ((port i64) (pre str)) -> bool !io
-  (let ((ok (raw-open port (cat pre (h2/acr-h2-encode-frame 1 4 1
-                                    (req-block-extra "/test.Echo/Size" (test-fields 122 nil)))
-                                   (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "" 0 "abc" 0))))))
-        (over (raw-open port (cat pre (h2/acr-h2-encode-frame 1 4 1
-                                      (req-block-extra "/test.Echo/Size" (test-fields 123 nil)))))))
+  (let ((ok (req-block-extra "/test.Echo/Size" (test-fields 122 nil)))
+        (over (req-block-extra "/test.Echo/Size" (test-fields 123 nil))))
     (check "raw: decoded 128-field request accepted"
-      (equal (h2/h2frame-payload (car (need "128-field reply" (await-frame ok "" 0 0 1 8)))) (frame1 "3")))
-    (check "raw: decoded 129-field request refused" (fx= (read-goaway over "" 5) 9))
-    (net/acr-tcp-close ok)
-    (net/acr-tcp-close over)
-    t))
+      (equal (raw-payload "128-field reply" port (cat pre (unary-frames 1 ok (echo-req "" 0 "abc" 0))) 0 1) (frame1 "3")))
+    (expect-goaway "raw: decoded 129-field request refused" port (cat pre (h2/acr-h2-encode-frame 1 4 1 over)) 5 9)))
 
 ;; Raw HTTP/2 protocol errors against the gRPC server engine.
 (def- test-raw-protocol ((port i64)) -> bool !io
-  (let ((pre (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil))))
-    (let ((fd (raw-open port "GET / HTTP/1.1\r\nHost: x\r\n\r\n")))
-      (let ((code (read-goaway fd "" 5)))
-        (check "raw: bad preface -> PROTOCOL_ERROR or close" (or (fx= code 1) (fx= code -1))))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat (h2/acr-h2-preface) (h2/acr-h2-frame-ping "12345678" nil)))))
-      (check "raw: first frame not SETTINGS -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 2 (req-block "/test.Echo/Unary"))))))
-      (check "raw: even stream id -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 0 1 9 "abc")))))
-      (check "raw: DATA on idle stream -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 1 (hex "ffffffff"))))))
-      (check "raw: bad HPACK -> COMPRESSION_ERROR" (fx= (read-goaway fd "" 5) 9))
-      (net/acr-tcp-close fd))
+  (let ((pre (h2c-pre))
+        (unary (req-block "/test.Echo/Unary")))
+    (let ((code (goaway-code port "GET / HTTP/1.1\r\nHost: x\r\n\r\n" 5)))
+      (check "raw: bad preface -> PROTOCOL_ERROR or close" (or (fx= code 1) (fx= code -1))))
+    (expect-goaway "raw: first frame not SETTINGS -> PROTOCOL_ERROR" port
+      (cat (h2/acr-h2-preface) (h2/acr-h2-frame-ping "12345678" nil)) 5 1)
+    (expect-goaway "raw: even stream id -> PROTOCOL_ERROR" port (cat pre (h2/acr-h2-encode-frame 1 5 2 unary)) 5 1)
+    (expect-goaway "raw: DATA on idle stream -> PROTOCOL_ERROR" port (cat pre (h2/acr-h2-encode-frame 0 1 9 "abc")) 5 1)
+    (expect-goaway "raw: bad HPACK -> COMPRESSION_ERROR" port (cat pre (h2/acr-h2-encode-frame 1 5 1 (hex "ffffffff"))) 5 9)
     (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Size"))
                                   (h2/acr-h2-encode-frame 1 4 3 (req-block "/test.Echo/Size"))
                                   (h2/acr-h2-encode-frame 8 0 1 (hex "00000000"))
@@ -994,52 +946,30 @@
         (check "raw: sibling completes after zero stream credit"
           (equal (h2/h2frame-payload (car (need "sibling DATA" (await-frame fd (cdr rst) 0 0 3 8)))) (frame1 "3"))))
       (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 8 0 0 (hex "00000000"))))))
-      (check "raw: zero connection credit -> GOAWAY(PROTOCOL_ERROR)" (fx= (read-goaway fd "" 5) 1))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-frame-window-update 0 2147483647)))))
-      (check "raw: window overflow -> FLOW_CONTROL_ERROR" (fx= (read-goaway fd "" 5) 3))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 0 1 (req-block "/test.Echo/Unary"))
-                                  (h2/acr-h2-frame-ping "abcdefgh" nil)))))
-      (check "raw: interleaved frame in header block -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 3 (req-block "/test.Echo/Unary"))
-                                  (h2/acr-h2-encode-frame 0 1 2 "evil")))))
-      (check "raw: DATA on even stream <= last-sid -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 3 (req-block "/test.Echo/Unary"))
-                                  (h2/acr-h2-frame-rst-stream 2 0)))))
-      (check "raw: RST_STREAM on even stream <= last-sid -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 3 (req-block "/test.Echo/Unary"))
-                                  (h2/acr-h2-frame-window-update 2 100)))))
-      (check "raw: WINDOW_UPDATE on even stream <= last-sid -> PROTOCOL_ERROR" (fx= (read-goaway fd "" 5) 1))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 8 0 99 (hex "00000000"))))))
-      (check "raw: zero WINDOW_UPDATE on idle stream -> GOAWAY(PROTOCOL_ERROR)" (fx= (read-goaway fd "" 5) 1))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 1 (repeat-str (hex "20") 40 nil))))))
-      (check "raw: HPACK size-update flood -> COMPRESSION_ERROR" (fx= (read-goaway fd "" 5) 9))
-      (net/acr-tcp-close fd))
-    (let* ((blk (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
-                       (list (cons ":method" "POST") (cons ":scheme" "") (cons ":path" "/test.Echo/Unary")
-                             (cons "content-type" "application/grpc") (cons "te" "trailers"))
-                       nil)))
-           (fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 1 blk))))
-           (rst (need "empty :scheme reset" (await-frame fd "" 3 0 1 8))))
-      (check "raw: empty :scheme -> RST_STREAM(PROTOCOL_ERROR)"
-        (equal (h2/h2frame-payload (car rst)) (hex "00000001")))
-      (net/acr-tcp-close fd))
-    (let* ((blk (req-block-extra "/test.Echo/Unary" (list (cons "x-bad" " leading"))))
-           (fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 5 1 blk))))
-           (rst (need "leading space header reset" (await-frame fd "" 3 0 1 8))))
-      (check "raw: leading space in request header -> RST_STREAM(PROTOCOL_ERROR)"
-        (equal (h2/h2frame-payload (car rst)) (hex "00000001")))
-      (net/acr-tcp-close fd))
-    (let ((fd (raw-open port (cat pre (h2/acr-h2-encode-frame 1 0 1 (req-block "/test.Echo/Unary"))))))
-      (check "raw: stalled CONTINUATION evicted -> GOAWAY(PROTOCOL_ERROR)" (fx= (read-goaway fd "" 8) 1))
-      (net/acr-tcp-close fd))
+    (expect-goaway "raw: zero connection credit -> GOAWAY(PROTOCOL_ERROR)" port
+      (cat pre (h2/acr-h2-encode-frame 8 0 0 (hex "00000000"))) 5 1)
+    (expect-goaway "raw: window overflow -> FLOW_CONTROL_ERROR" port (cat pre (h2/acr-h2-frame-window-update 0 2147483647)) 5 3)
+    (expect-goaway "raw: interleaved frame in header block -> PROTOCOL_ERROR" port
+      (cat pre (h2/acr-h2-encode-frame 1 0 1 unary) (h2/acr-h2-frame-ping "abcdefgh" nil)) 5 1)
+    (expect-goaway "raw: DATA on even stream <= last-sid -> PROTOCOL_ERROR" port
+      (cat pre (h2/acr-h2-encode-frame 1 5 3 unary) (h2/acr-h2-encode-frame 0 1 2 "evil")) 5 1)
+    (expect-goaway "raw: RST_STREAM on even stream <= last-sid -> PROTOCOL_ERROR" port
+      (cat pre (h2/acr-h2-encode-frame 1 5 3 unary) (h2/acr-h2-frame-rst-stream 2 0)) 5 1)
+    (expect-goaway "raw: WINDOW_UPDATE on even stream <= last-sid -> PROTOCOL_ERROR" port
+      (cat pre (h2/acr-h2-encode-frame 1 5 3 unary) (h2/acr-h2-frame-window-update 2 100)) 5 1)
+    (expect-goaway "raw: zero WINDOW_UPDATE on idle stream -> GOAWAY(PROTOCOL_ERROR)" port
+      (cat pre (h2/acr-h2-encode-frame 8 0 99 (hex "00000000"))) 5 1)
+    (expect-goaway "raw: HPACK size-update flood -> COMPRESSION_ERROR" port
+      (cat pre (h2/acr-h2-encode-frame 1 5 1 (repeat-str (hex "20") 40 nil))) 5 9)
+    (expect-hdr-rst "raw: empty :scheme -> RST_STREAM(PROTOCOL_ERROR)" "empty :scheme reset" port
+      (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+             (list (cons ":method" "POST") (cons ":scheme" "") (cons ":path" "/test.Echo/Unary")
+                   (cons "content-type" "application/grpc") (cons "te" "trailers"))
+             nil)))
+    (expect-hdr-rst "raw: leading space in request header -> RST_STREAM(PROTOCOL_ERROR)" "leading space header reset" port
+      (req-block-extra "/test.Echo/Unary" (list (cons "x-bad" " leading"))))
+    (expect-goaway "raw: stalled CONTINUATION evicted -> GOAWAY(PROTOCOL_ERROR)" port
+      (cat pre (h2/acr-h2-encode-frame 1 0 1 unary)) 8 1)
     (test-raw-request port pre)
     (test-header-budget port pre)
     (test-stalled-preface port)
@@ -1054,7 +984,7 @@
 (def- ok-calls ((c grpc/GrpcClient) (n i64) (bad i64)) -> i64 (!io !actors)
   (if (fx<= n 0)
     bad
-    (let ((r (grpc/grpc-call c "test.Echo" "Validate" (echo-req "z" 0 "" 0) (map) 5000)))
+    (let ((r (echo-call c "Validate" (echo-req "z" 0 "" 0))))
       (ok-calls c (fx- n 1) (if (fx= (grpc/grpcresponse-status r) 0) bad (fx+ bad 1))))))
 
 ;; Run k batches of n calls, requiring every call to succeed and leave nothing behind in the mailbox; returns the
@@ -1139,8 +1069,7 @@
          (routes (grpc/grpc-route-stream (grpc/grpc-new-routes) "test.Stream" "Pressure" handler))
          (srv (need "pressure server" (grpc/grpc-server-start 0 routes)))
          (wire (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings (list (cons 4 0)))
-                    (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Stream/Pressure"))
-                    (h2/acr-h2-encode-frame 0 1 1 (frame1 ""))))
+                    (unary-frames 1 (req-block "/test.Stream/Pressure") "")))
          (fd (raw-open (grpc/grpc-server-port srv) wire)))
     (check "pressure handler starts" (fx= (await-rep 'emitting 5000) 1))
     (check "emit waits beyond 1 MiB while stream credit is zero"
@@ -1165,8 +1094,7 @@
     (check-malformed c "h2c")
     (check-call-hygiene c "h2c")
     (test-raw-protocol port)
-    (check "h2c unary after raw protocol errors" (fx= (grpc/grpcresponse-status
-                                                        (grpc/grpc-call c "test.Echo" "Validate" (echo-req "z" 0 "" 0) (map) 5000)) 0))
+    (check "h2c unary after raw protocol errors" (fx= (grpc/grpcresponse-status (echo-call c "Validate" (echo-req "z" 0 "" 0))) 0))
     (check "h2c client close" (grpc/grpc-close c))
     (check "h2c server stop" (grpc/grpc-server-stop srv))
     (check "h2c close and stop leave no down notice behind" (fx= (drain-count 0) 0))
@@ -1310,13 +1238,16 @@
               (fx= st (grpc/grpc-code 'unavailable))))))
     ;; A second client still works after the refusal.
     (let ((c2 (need (cat label " second client") (grpc/grpc-connect-tls "127.0.0.1" port "localhost" (cli-opts pki t cipher)))))
-      (check (cat label " second client RPC") (fx= (grpc/grpcresponse-status
-                                                     (grpc/grpc-call c2 "test.Echo" "Lookup" (echo-req "k1" 0 "" 0) (map) 5000)) 0))
+      (check (cat label " second client RPC") (fx= (grpc/grpcresponse-status (echo-call c2 "Lookup" (echo-req "k1" 0 "" 0))) 0))
       (check (cat label " second client close") (grpc/grpc-close c2)))
     (check (cat label " client close") (grpc/grpc-close c))
     (check (cat label " server stop") (grpc/grpc-server-stop srv))
     (check (cat label " listener closed") (null (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
     t))
+
+;; True when the TLS gRPC server refuses to start with the test server certificate, private key key and opts.
+(def- tls-start-refused ((pki Pki) (key str) (opts (map sym str))) -> bool (!io !fs-ro !actors !dyn !try)
+  (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) key opts)))
 
 ;; TLS gRPC under ChaCha20-Poly1305 and AES-128-GCM, plus invalid server options.
 (def- test-tls-grpc ((pki Pki)) -> bool (!io !fs-ro !actors !dyn !try)
@@ -1324,22 +1255,14 @@
   (tls-suite pki "chacha20" 4867)
   (tls-suite pki "aes128gcm" 4865)
   (test-anonymous-wire-identity pki)
-  (check "tls server rejects bad key"
-    (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) "short" (map 'key-kind "p256"))))
-  (check "tls server rejects zero P-256 scalar"
-    (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (repeat-str (hex "00") 32 nil)
-            (map 'key-kind "p256"))))
-  (check "tls server rejects bad cipher option"
-    (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (pki-srv-key pki) (map 'cipher-pref "rc4"))))
+  (check "tls server rejects bad key" (tls-start-refused pki "short" (map 'key-kind "p256")))
+  (check "tls server rejects zero P-256 scalar" (tls-start-refused pki (repeat-str (hex "00") 32 nil) (map 'key-kind "p256")))
+  (check "tls server rejects bad cipher option" (tls-start-refused pki (pki-srv-key pki) (map 'cipher-pref "rc4")))
   (check "tls server rejects require-client-cert without CA"
-    (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (pki-srv-key pki)
-            (map 'key-kind "p256" 'require-client-cert "1"))))
+    (tls-start-refused pki (pki-srv-key pki) (map 'key-kind "p256" 'require-client-cert "1")))
   (check "tls server rejects invalid client-ca-pem"
-    (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (pki-srv-key pki)
-            (map 'key-kind "p256" 'client-ca-pem "not-a-valid-pem-or-path"))))
-  (check "tls server rejects malformed timeout-ms"
-    (null (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (pki-srv-key pki)
-            (map 'key-kind "p256" 'timeout-ms "-1"))))
+    (tls-start-refused pki (pki-srv-key pki) (map 'key-kind "p256" 'client-ca-pem "not-a-valid-pem-or-path")))
+  (check "tls server rejects malformed timeout-ms" (tls-start-refused pki (pki-srv-key pki) (map 'key-kind "p256" 'timeout-ms "-1")))
   (print "  mTLS identity, 16-way multiplexing, KeyUpdate both ways, anonymous refusal, both suites: PASS")
   t)
 
@@ -1389,8 +1312,7 @@
     (check "idle: PINGs do not keep a half-open connection alive" (fx= (count-evicted (list pinger) 0) 1))
     ;; A busy connection: stream 1 runs a 1500 ms handler while stream 3 stalls without END_STREAM.
     (let* ((t0 (sys-time-ns))
-           (busy (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Slow"))
-                                   (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "busy" 1500 "" 0)))
+           (busy (raw-open port (cat (h2c-pre) (unary-frames 1 (req-block "/test.Echo/Slow") (echo-req "busy" 1500 "" 0))
                                    (h2/acr-h2-encode-frame 1 4 3 (req-block "/test.Echo/Size")))))
            (stall (need "stalled request cancelled" (await-frame busy "" 1 5 3 8)))
            (rst (need "stalled request reset" (await-frame busy (cdr stall) 3 0 3 8)))
@@ -1407,10 +1329,9 @@
       (check (cat "idle: 256 half-open connections evicted (" (str evicted) ")") (fx= evicted 256)))
     (let ((c (need "client after eviction" (grpc/grpc-connect "127.0.0.1" port))))
       (check "idle: legitimate call after eviction"
-        (equal (grpc/grpcresponse-payload (grpc/grpc-call c "test.Echo" "Size" (echo-req "" 0 "abc" 0) (map) 5000)) "3"))
+        (equal (grpc/grpcresponse-payload (echo-call c "Size" (echo-req "" 0 "abc" 0))) "3"))
       (check "idle: 900 ms handler on a 400 ms idle budget"
-        (equal (grpc/grpcresponse-payload (grpc/grpc-call c "test.Echo" "Slow" (echo-req "long" 900 "" 0) (map) 5000))
-               "slow:long"))
+        (equal (grpc/grpcresponse-payload (echo-call c "Slow" (echo-req "long" 900 "" 0))) "slow:long"))
       (grpc/grpc-close c))
     (check "idle server stop" (grpc/grpc-server-stop srv))
     (print "  idle half-open eviction (256 conns, PING-proof), stalled-request cancel, busy connections kept: PASS")
@@ -1529,10 +1450,9 @@
          (srv (need "isolation server" (grpc/grpc-server-start-opts 0 (test-routes) opts)))
          (wire (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings (list (cons 4 2147483647)))
                     (h2/acr-h2-frame-window-update 0 (fx- 2147483647 65535))
-                    (h2/acr-h2-encode-frame 1 4 1 (req-block-extra "/test.Echo/Slow" (list (cons "grpc-timeout" "300m"))))
-                    (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "s1" 3000 "" 0)))
-                    (h2/acr-h2-encode-frame 1 4 3 (req-block "/test.Echo/Big"))
-                    (h2/acr-h2-encode-frame 0 1 3 (frame1 (echo-req "" 16777216 "" 0)))))
+                    (unary-frames 1 (req-block-extra "/test.Echo/Slow" (list (cons "grpc-timeout" "300m")))
+                      (echo-req "s1" 3000 "" 0))
+                    (unary-frames 3 (req-block "/test.Echo/Big") (echo-req "" 16777216 "" 0))))
          (fd (raw-open (grpc/grpc-server-port srv) wire)))
     (sleep-ms 800)
     (let ((c (col-loop fd "" (make-col 0 "" "" nil (h2/acr-h2-hpack-new 4096)) 4000)))
@@ -1560,7 +1480,7 @@
       (check "oversize: >16 MiB request -> RESOURCE_EXHAUSTED"
         (fx= (grpc/grpcstreamresponse-status r) (grpc/grpc-code 'resource-exhausted))))
     (check "oversize: connection healthy afterwards"
-      (equal (grpc/grpcresponse-payload (grpc/grpc-call c "test.Echo" "Size" (echo-req "" 0 "ab" 0) (map) 5000)) "2"))
+      (equal (grpc/grpcresponse-payload (echo-call c "Size" (echo-req "" 0 "ab" 0))) "2"))
     (let ((r (grpc/grpc-call c "test.Echo" "Unary" (echo-req "ws" 1 "" 1) (map "x-trace" (cat " " (hex "09") "padded  ")) 5000)))
       (check "metadata: surrounding SP/HTAB trimmed on the wire (RFC 9113 8.2.1)"
         (and (fx= (grpc/grpcresponse-status r) 0) (equal (get-or (grpc/grpcresponse-trailers r) "x-echo" "") "padded"))))
@@ -1595,7 +1515,7 @@
 
 ;; HEADERS + DATA(END_STREAM) opening a Track call on sid.
 (def- track-open ((sid i64)) -> str
-  (cat (h2/acr-h2-encode-frame 1 4 sid (req-block "/test.Echo/Track")) (h2/acr-h2-encode-frame 0 1 sid (frame1 ""))))
+  (unary-frames sid (req-block "/test.Echo/Track") ""))
 
 ;; Open n Track calls from sid, each reset immediately when rst, as one wire string.
 (def- track-burst ((sid i64) (n i64) (rst bool) (acc (list str))) -> str
@@ -1642,26 +1562,16 @@
 ;; LOW: zero-increment WINDOW_UPDATE on an idle stream is a connection error, and field values with
 ;; leading or trailing SP/HTAB are malformed (RFC 9113 Sections 5.1, 6.9 and 8.2.1).
 (def- test-rfc-low ((port i64)) -> bool !io
-  (let ((fd (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 8 0 5 (hex "00000000"))))))
-    (check "raw: zero WINDOW_UPDATE on idle stream -> GOAWAY(PROTOCOL_ERROR)" (fx= (read-goaway fd "" 5) 1))
-    (net/acr-tcp-close fd))
-  (let ((lead (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 5 1
-                                               (req-block-extra "/test.Echo/Size" (list (cons "x-pad" " lead")))))))
-        (trail (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 5 1
-                                                (req-block-extra "/test.Echo/Size" (list (cons "x-pad" (cat "trail" (hex "09")))))))))
-        (inner (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 1
-                                                (req-block-extra "/test.Echo/Size" (list (cons "x-pad" "in ner"))))
-                                   (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "" 0 "abc" 0)))))))
-    (check "raw: leading SP in field value -> RST_STREAM(PROTOCOL_ERROR)"
-      (equal (h2/h2frame-payload (car (need "lead rst" (await-frame lead "" 3 0 1 8)))) (hex "00000001")))
-    (check "raw: trailing HTAB in field value -> RST_STREAM(PROTOCOL_ERROR)"
-      (equal (h2/h2frame-payload (car (need "trail rst" (await-frame trail "" 3 0 1 8)))) (hex "00000001")))
+  (expect-goaway "raw: zero WINDOW_UPDATE on idle stream -> GOAWAY(PROTOCOL_ERROR)" port
+    (cat (h2c-pre) (h2/acr-h2-encode-frame 8 0 5 (hex "00000000"))) 5 1)
+  (expect-hdr-rst "raw: leading SP in field value -> RST_STREAM(PROTOCOL_ERROR)" "lead rst" port
+    (req-block-extra "/test.Echo/Size" (list (cons "x-pad" " lead"))))
+  (expect-hdr-rst "raw: trailing HTAB in field value -> RST_STREAM(PROTOCOL_ERROR)" "trail rst" port
+    (req-block-extra "/test.Echo/Size" (list (cons "x-pad" (cat "trail" (hex "09"))))))
+  (let ((inner (req-block-extra "/test.Echo/Size" (list (cons "x-pad" "in ner")))))
     (check "raw: inner SP in field value accepted"
-      (equal (h2/h2frame-payload (car (need "inner reply" (await-frame inner "" 0 0 1 8)))) (frame1 "3")))
-    (net/acr-tcp-close lead)
-    (net/acr-tcp-close trail)
-    (net/acr-tcp-close inner)
-    t))
+      (equal (raw-payload "inner reply" port (cat (h2c-pre) (unary-frames 1 inner (echo-req "" 0 "abc" 0))) 0 1)
+             (frame1 "3")))))
 
 ;; MEDIUM-3: a client whose preface and SETTINGS arrive after the idle budget (but before the 2 s
 ;; preface deadline) still gets a fresh budget and completes its call.
@@ -1670,9 +1580,7 @@
          (srv (need "late-preface server" (grpc/grpc-server-start-opts 0 (test-routes) opts)))
          (fd (need "late-preface connect" (net/acr-tcp-connect-opt "127.0.0.1" (grpc/grpc-server-port srv) 3000))))
     (sleep-ms 500)
-    (net/acr-tcp-write-opt fd (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Size"))
-                                   (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "" 0 "abc" 0))))
-      3000)
+    (net/acr-tcp-write-opt fd (cat (h2c-pre) (unary-frames 1 (req-block "/test.Echo/Size") (echo-req "" 0 "abc" 0))) 3000)
     (check "late preface: call completes on a fresh idle budget"
       (equal (h2/h2frame-payload (car (need "late-preface reply" (await-frame fd "" 0 0 1 8)))) (frame1 "3")))
     (net/acr-tcp-close fd)
@@ -1693,10 +1601,7 @@
 (def- even-idle-goaways ((port i64) (pre str) (frames (list str)) (acc i64)) -> i64 !io
   (if (null frames)
     acc
-    (let* ((fd (raw-open port (cat pre (car frames))))
-           (code (read-goaway fd "" 5)))
-      (net/acr-tcp-close fd)
-      (even-idle-goaways port pre (cdr frames) (if (fx= code 1) (fx+ acc 1) acc)))))
+    (even-idle-goaways port pre (cdr frames) (if (fx= (goaway-code port (cat pre (car frames)) 5) 1) (fx+ acc 1) acc))))
 
 ;; Send an empty-bodied request (HEADERS with END_STREAM) on each of n stream IDs from sid, every 100 ms.
 (def- empty-req-loop ((fd i64) (sid i64) (n i64)) -> bool (!io !actors)
@@ -1735,22 +1640,17 @@
       (check (cat "idle: empty-bodied requests do not keep a connection alive (" (str ms) " ms)") (and (fx= gone 1) (fx< ms 150))))
     (let ((fd (raw-open port (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings (list (cons 4 2147483647) (cons 5 16777215)))
                                   (h2/acr-h2-frame-window-update 0 (fx- 2147483647 65535))
-                                  (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Big"))
-                                  (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "" 200000 "" 0)))))))
+                                  (unary-frames 1 (req-block "/test.Echo/Big") (echo-req "" 200000 "" 0))))))
       (let ((mx (max-data-frame fd "" 0 400)))
         (check (cat "raw: DATA frames capped at 16 KiB despite 16 MiB max frame (" (str mx) ")") (and (fx> mx 0) (fx<= mx 16384))))
       (net/acr-tcp-close fd))
-    (let* ((fd (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Edge"))
-                                   (h2/acr-h2-encode-frame 0 1 1 (frame1 "")))))
-           (f (need "edge reply" (await-frame fd "" 1 5 1 8))))
+    (let ((f (raw-frame "edge reply" port (cat (h2c-pre) (unary-frames 1 (req-block "/test.Echo/Edge") "")) 1 5 1)))
       (check "raw: grpc-message edge spaces percent-encoded on the wire"
-        (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) (h2/h2frame-payload (car f)))
+        (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) (h2/h2frame-payload f))
           ((h2/HpackOk pairs _) (equal (field-text pairs "grpc-message") "%20edge%20"))
-          (_ nil)))
-      (net/acr-tcp-close fd))
+          (_ nil))))
     (let ((c (need "edge client" (grpc/grpc-connect "127.0.0.1" port))))
-      (check "client: edge-space grpc-message decodes back"
-        (equal (grpc/grpcresponse-message (grpc/grpc-call c "test.Echo" "Edge" "" (map) 5000)) " edge "))
+      (check "client: edge-space grpc-message decodes back" (equal (grpc/grpcresponse-message (echo-call c "Edge" "")) " edge "))
       (grpc/grpc-close c))
     (check "low server stop" (grpc/grpc-server-stop srv))
     (print "  late preface, even idle stream IDs, empty-request keepalive, 16 KiB DATA cap, grpc-message edges: PASS")

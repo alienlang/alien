@@ -19,42 +19,17 @@
 (import acr_net :as net)
 (import acr_http :as http)
 (import acr_supervisor :as sup)
+(import acr_test_helpers :only (env-get))
+(import acr_actor_helpers :only (sleep-ms))
+(import acr_pure_helpers :only (repeat-to))
 
 ;; Abort with a t60 diagnostic unless cond-ok is truthy.
 (def- assert-ok ((label str) cond-ok)
-  (if cond-ok
-    t
-    (error (cat "t60 FAIL: " label))))
-
-;; Sleep ms milliseconds inside the current actor.
-(def- nap ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
+  (if cond-ok t (error (cat "t60 FAIL: " label))))
 
 ;; Monotonic milliseconds elapsed since t0.
 (def- elapsed-ms ((t0 i64)) -> i64 !io
   (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
-
-;; Index of the first NUL byte at or after i in s, or n when none remains.
-(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
-  (if (or (fx>= i n) (fx= (byte s i) 0))
-    i
-    (env-nul-at s (fx+ i 1) n)))
-
-;; Value of the NUL-separated KEY=VALUE record with the exact prefix pfx, or nil.
-(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
-  (if (fx>= i n)
-    nil
-    (let ((e (env-nul-at env i n)))
-      (if (string-eq-at env i pfx)
-        (sub env (fx+ i (len pfx)) e)
-        (env-scan env pfx (fx+ e 1) n)))))
-
-;; Value of environment variable name, or nil when unset or /proc is unavailable.
-(def- env-get ((name str)) -> (? str) !fs-ro
-  (if (null (sys-stat "/proc/self/environ"))
-    nil
-    (let ((env (read-file "/proc/self/environ")))
-      (env-scan env (cat name "=") 0 (len env)))))
 
 ;; Keep a local test hook stub so the ACR pass can rewrite the counter query.
 (def- __acr_rt_tcp_write ((fd i64) (spec (vec any)) (timeout-ms i64)) -> (? i64) !io
@@ -80,12 +55,6 @@
              (row (repeat-to block unit))
              (full (repeat-to row n)))
         full))))
-
-;; Repeat s until it is exactly n bytes long, doubling to keep the copy count logarithmic.
-(def- repeat-to ((s str) (n i64)) -> str
-  (if (fx>= (len s) n)
-    (sub s 0 n)
-    (repeat-to (cat s s) n)))
 
 ;; Read exactly want bytes from fd in reads of at most step bytes, failing on timeout or EOF.
 (def- read-exact ((fd i64) (want i64) (step i64) (tmo i64) (chunks (list str)) (got i64)) -> str !io
@@ -298,7 +267,7 @@
     (net/acr-tcp-read (cdr p1) 1 1)
     (assert-ok "early write a" (equal (net/acr-tcp-write (car p1) "first-" 5000) 6))
     (assert-ok "early write b" (equal (net/acr-tcp-write (car p1) "second" 5000) 6))
-    (nap 20)
+    (sleep-ms 20)
     (assert-ok "stash in order" (equal (read-exact (cdr p1) 12 5 5000 nil 0) "first-second"))
     ;; A read timeout returns nil after the deadline and leaves the connection usable.
     (let* ((t0 (net/acr-monotonic-ns))
@@ -311,7 +280,7 @@
     ;; Local close of a blocked read returns nil, never "".
     (spawn report-read (list (cdr p1) 64 -1 'closed-read me))
     (await-tag 'closed-read)
-    (nap 30)
+    (sleep-ms 30)
     (net/acr-tcp-close (cdr p1))
     (let ((m (await-tag 'closed-read)))
       (assert-ok "local close -> nil" (null (nth 1 m))))
@@ -331,7 +300,7 @@
   (cond
     ((fx<= left 0) nil)
     ((null (net/acr-tcp-write fd (make-payload 65536 left) 2000)) t)
-    (t (nap 2) (write-until-nil fd (fx- left 1)))))
+    (t (sleep-ms 2) (write-until-nil fd (fx- left 1)))))
 
 ;; Victim parked in an infinite read that a forced kill must cancel.
 (def- kill-victim ((fd i64) (parent pid)) (!io !actors)
@@ -358,7 +327,7 @@
 
 ;; Writer actor: after delay ms write data to fd, optionally close it, and report the count.
 (def- late-writer ((fd i64) (data str) (delay i64) (close-p bool) (parent pid)) (!io !actors)
-  (nap delay)
+  (sleep-ms delay)
   (let ((n (net/acr-tcp-write fd data 10000)))
     (if close-p (net/acr-tcp-close fd) nil)
     (send parent (list 'late-written n))))
@@ -376,7 +345,7 @@
          (_w (assert-ok "splice head write" (equal (net/acr-tcp-write (car src) (cat hdr (sub stream 0 stash-n)) 5000)
                                                    (fx+ (len hdr) stash-n))))
          (_h (assert-ok "splice header" (equal (read-exact (cdr src) (len hdr) (len hdr) 5000 nil 0) hdr)))
-         (_n (nap 30))
+         (_n (sleep-ms 30))
          (_l (spawn late-writer (list (car src) (sub stream stash-n total) 20 (fx< cnt 0) (self))))
          (moved (net/acr-net-splice (cdr src) (cdr dst) cnt 10000))
          (relayed (read-exact (car dst) want 65536 10000 nil 0))
@@ -409,7 +378,7 @@
   (cond
     ((fx= (pbuf-rings) 0) t)
     ((fx<= tries 0) nil)
-    (t (nap 5) (await-retired (fx- tries 1)))))
+    (t (sleep-ms 5) (await-retired (fx- tries 1)))))
 
 ;; Retire mode (T60_RETIRE=1, rings opened with ALIEN_ACR_TEST_URING_FAIL_AFTER): stash 12000 bytes
 ;; behind a short read and park a reader on a second socket, retire every ring (test stat 26), then
@@ -424,7 +393,7 @@
          (_h (assert-ok "retire head" (equal (read-exact (cdr p1) 4 4 5000 nil 0) "HEAD")))
          (_r (spawn report-read (list (cdr p2) 100 5000 'r2 (self))))
          (_a (await-tag 'r2))
-         (_n (nap 30))
+         (_n (sleep-ms 30))
          (retired (uring-stat 26)))
     (assert-ok "retire requested" (or (not pbuf) (fx> retired 0)))
     (assert-ok "rings retired" (await-retired 400))
@@ -458,7 +427,7 @@
            (_m (monitor vic))
            (rm (recv-timeout 5000)))
       (assert-ok "kill victim ready" (and (pairp rm) (pairp (cdr rm)) (eq (car (cdr rm)) 'victim-ready)))
-      (nap 5)
+      (sleep-ms 5)
       (sup/exit-actor vic 'kill)
       (assert-ok "killed read reported an error exit" (await-down-error vic))
       (assert-ok "post-kill write" (equal (net/acr-tcp-write (car pr) "alive" 5000) 5))
@@ -543,9 +512,9 @@
 ;; Wait until two samples 20 ms apart are both quiescent (a late CQE would break the second one).
 (def- await-quiescent ((tries i64)) -> bool (!io !actors)
   (cond
-    ((and (quiescent-p) (nap 20) (quiescent-p)) t)
+    ((and (quiescent-p) (sleep-ms 20) (quiescent-p)) t)
     ((fx<= tries 0) nil)
-    (t (nap 2) (await-quiescent (fx- tries 1)))))
+    (t (sleep-ms 2) (await-quiescent (fx- tries 1)))))
 
 ;; Assert the provided-buffer bookkeeping after all traffic, returning the buffers cycled.
 (def- check-buffers ((pbuf bool)) -> i64 (!io !actors)
@@ -568,7 +537,7 @@
     ((fx< base 0) (progn (print "[SKIP] t60 descriptor leak check: /proc/self/fd unavailable") t))
     ((fx<= (fd-count) base) t)
     ((fx<= tries 0) nil)
-    (t (nap 5) (await-fds base (fx- tries 1)))))
+    (t (sleep-ms 5) (await-fds base (fx- tries 1)))))
 
 ;; Run every phase and report.
 (def- run-all () -> i64 (!io !actors !dyn !fs-ro)

@@ -265,13 +265,17 @@
       (check (eq (s/bounded-chan-send ch n) t) "credited send")
       (write-stream ch (fx+ n 1)))))
 
-;; Fill all initial slots and then require one more before the FIFO stress.
-(def- fill-credit-window ((ch (s/BoundedChan i64)) (i i64) (stop i64)) -> bool !actors
-  (if (fx= i stop)
+;; Send items i..n-1 on ch, requiring every bounded send to succeed (labels carry the failing item).
+(def- send-checked ((ch (s/BoundedChan i64)) (i i64) (n i64) (label str)) -> bool !actors
+  (if (fx>= i n)
     t
     (progn
-      (check (eq (s/bounded-chan-send ch i) t) "initial credit window")
-      (fill-credit-window ch (fx+ i 1) stop))))
+      (check (eq (s/bounded-chan-send ch i) t) (cat label " " (str i)))
+      (send-checked ch (fx+ i 1) n label))))
+
+;; Send items i..n-1 on ch ignoring results, as a producer that is about to crash or be killed does.
+(def- send-range ((ch (s/BoundedChan i64)) (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n) t (progn (s/bounded-chan-send ch i) (send-range ch (fx+ i 1) n))))
 
 ;; The extra send cannot complete before the stalled receiver starts reading.
 (def- test-credit ((capacity i64)) -> bool (!actors !io)
@@ -281,7 +285,8 @@
                  (wait-until release)
                  (check-stream reader 0))))
          (stop (fx+ capacity 1)))
-    (fill-credit-window ch 0 stop)
+    ;; Fill all initial slots and then require one more before the FIFO stress.
+    (send-checked ch 0 stop "initial credit window")
     (check (fx>= (sys-time-ns) release) "send returned before a slot was released")
     (check (write-stream ch stop) "normal channel join")
     (check (null (recv-timeout 0)) "no stale credit or DOWN")))
@@ -293,9 +298,7 @@
 (def- test-early-exit () -> bool !actors
   (let* ((ch (s/bounded-chan-new 4 ignore-stream))
          (status (s/bounded-chan-close ch)))
-    (check (and (s/sessionclosed-p status)
-                (or (eq (s/sessionclosed-reason status) 'normal) (eq (s/sessionclosed-reason status) 'noproc)))
-           "early channel exit")
+    (check (or (closed-bool status 'normal) (closed-bool status 'noproc)) "early channel exit")
     (check (null (recv-timeout 0)) "no stale credit after early exit")))
 
 ;; Fail after consuming exactly one item, after the monitor was installed.
@@ -327,10 +330,7 @@
 ;; and crashes under ALIEN_ACR_MAX_MBOX=4; close must return SessionClosed immediately.
 (def- test-full-mbox-crash () -> bool (!actors !io)
   (let ((ch (s/bounded-chan-new 4 (lambda ((r (s/BoundedReceiver i64))) -> bool (read4-and-crash r 0)))))
-    (check (eq (s/bounded-chan-send ch 0) t) "burst 0")
-    (check (eq (s/bounded-chan-send ch 1) t) "burst 1")
-    (check (eq (s/bounded-chan-send ch 2) t) "burst 2")
-    (check (eq (s/bounded-chan-send ch 3) t) "burst 3")
+    (send-checked ch 0 4 "burst")
     (wait-until (fx+ (sys-time-ns) 200000000))
     (check (closed-bool (s/bounded-chan-close ch) 'error) "full-mbox crash reports SessionClosed")
     (check (null (recv-timeout 0)) "no stale credit or DOWN after full-mbox crash")))
@@ -366,15 +366,7 @@
          ((unreach-bad s/Protocol)
           (vec (s/ProtocolEnd) (s/ProtocolSend 'dead 99)))
          ((end-only s/Protocol) (vec (s/ProtocolEnd)))
-         ((seed40 s/Protocol)
-          (vec (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd)
-               (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd)
-               (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd)
-               (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd)
-               (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd)
-               (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd)
-               (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd)
-               (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd) (s/ProtocolEnd)))
+         ((seed40 s/Protocol) (vec-make 40 (s/ProtocolEnd)))
          (chain40 (fill-chain seed40 0 40))
          (chain40-dual (s/protocol-dual chain40)))
     (check (equal client (s/protocol-dual server)) "dual involution")
@@ -445,29 +437,12 @@
     (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort)) 'abort-ok)
            "empty producer crash wakes consumer")
     (recv-match ((list 'down from _) :when (equal from p1) t)))
-  (let* (((report (pid sym)) (self))
-         (release (fx+ (sys-time-ns) 80000000))
-         (p2 (spawn (lambda ()
-                      (let ((ch (s/bounded-chan-new 4
-                                  (lambda ((r (s/BoundedReceiver i64))) -> bool
-                                    (wait-until release)
-                                    (drain-until-closed r 0 4 'error report)
-                                    t))))
-                        (s/bounded-chan-send ch 0)
-                        (s/bounded-chan-send ch 1)
-                        (s/bounded-chan-send ch 2)
-                        (s/bounded-chan-send ch 3)
-                        (error "intentional full-mbox producer crash")))
-                    nil)))
-    (monitor p2)
-    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort)) 'abort-ok)
-           "full-mbox producer crash drains 4 items then wakes consumer")
-    (recv-match ((list 'down from _) :when (equal from p2) t))
-    (check (null (recv-timeout 0)) "no stale mail after producer crash tests")))
+  (check-producer-abort 4 "intentional full-mbox producer crash" nil
+    "full-mbox producer crash drains 4 items then wakes consumer")
+  (check (null (recv-timeout 0)) "no stale mail after producer crash tests"))
 
-;; Regression (MED-1, rev-2 R53): capacity-1 BoundedChan atomic handoff never leaks credits or
-;; orphans the consumer when the producer crashes on an unserializable payload, crashes while the
-;; single slot is full (credits=0), recovers via xa-try, or is killed mid-close.
+;; Regression (MED-1, rev-2 R53): capacity-1 BoundedChan handoff never leaks credits or orphans the consumer when
+;; the producer crashes on an unserializable payload or a full slot, recovers via xa-try, or is killed mid-close.
 (def- test-cap1-atomic-handoff () -> bool (!actors !io !try)
   ;; 1. rev-2 R53 probe: cap=1 send nil, then unserializable payload raises in producer.
   (let* (((report (pid sym)) (self))
@@ -485,22 +460,8 @@
            "cap=1 unserializable send crash wakes consumer cleanly")
     (recv-match ((list 'down from _) :when (equal from p1) t)))
   ;; 2. cap=1 full slot (credits=0) producer crash while consumer is stalled.
-  (let* (((report (pid sym)) (self))
-         (release (fx+ (sys-time-ns) 80000000))
-         (p2 (spawn (lambda ()
-                      (let ((ch (s/bounded-chan-new 1
-                                  (lambda ((r (s/BoundedReceiver i64))) -> bool
-                                    (wait-until release)
-                                    (drain-until-closed r 0 1 'error report)
-                                    t))))
-                        (s/bounded-chan-send ch 0)
-                        (error "cap=1 crash with full single slot")))
-                    nil)))
-    (monitor p2)
-    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort) ((:after 3000) 'orphaned))
-               'abort-ok)
-           "cap=1 full-slot producer crash drains item then wakes consumer")
-    (recv-match ((list 'down from _) :when (equal from p2) t)))
+  (check-producer-abort 1 "cap=1 crash with full single slot" t
+    "cap=1 full-slot producer crash drains item then wakes consumer")
   ;; 3. cap=1 producer catches unserializable send via xa-try -> zero credit leak, channel stays usable.
   (let* (((report (pid sym)) (self))
          (ch (s/bounded-chan-new 1
@@ -562,14 +523,6 @@
       (error (cat "t42: unexpected pid format: " ps))
       (parse-uint-range ps (fx+ dot 1) gt 0))))
 
-;; Send n items through a bounded channel and verify each send succeeds.
-(def- send-n-chan ((ch (s/BoundedChan i64)) (i i64) (n i64)) -> bool !actors
-  (if (fx>= i n)
-    t
-    (progn
-      (check (eq (s/bounded-chan-send ch i) t) "bounded send in zero-pid-burn loop")
-      (send-n-chan ch (fx+ i 1) n))))
-
 ;; Repeat n alternating post-close sends and closes, checking every call returns SessionClosed with want.
 (def- repeat-post-close-ops ((ch (s/BoundedChan i64)) (want sym) (i i64) (n i64)) -> bool !actors
   (if (fx>= i n)
@@ -612,9 +565,8 @@
       (recv-match ((list 'down from _) :when (equal from prod) t))
       (mbox4-queued-close-rounds (fx+ i 1) n))))
 
-;; Regression: send or close after a finished bounded-chan-close must return SessionClosed
-;; immediately without blocking, burning zero PIDs per send/close, fitting ALIEN_ACR_MAX_MBOX=4
-;; with 2 unrelated messages queued, and leaving zero stale DOWN notices or leaked actors.
+;; Regression: send/close after a finished bounded-chan-close returns SessionClosed immediately, burns zero PIDs,
+;; fits ALIEN_ACR_MAX_MBOX=4 with 2 unrelated messages queued, and leaves zero stale DOWN notices or leaked actors.
 (def- test-post-close-nonblocking () -> bool (!actors !io)
   ;; 1. Double bounded-chan-close after normal close, preserving 2 unrelated queued messages.
   (let* (((me (pid sym)) (self))
@@ -646,7 +598,7 @@
          (ch (s/bounded-chan-new 4 drain-chan)))
     (monitor p-before)
     (recv-match ((list 'down from _) :when (equal from p-before) t))
-    (send-n-chan ch 0 1000)
+    (send-checked ch 0 1000 "bounded send in zero-pid-burn loop")
     (check (eq (s/bounded-chan-close ch) t) "close before 100x post-close stress")
     (repeat-post-close-ops ch 'closed 0 100)
     (let ((p-after (spawn (lambda () t) nil)))
@@ -670,9 +622,7 @@
   ;; 6. Close after early normal consumer exit, followed by double-close and send-after-close.
   (let ((ch (s/bounded-chan-new 4 ignore-stream)))
     (let ((st (s/bounded-chan-close ch)))
-      (check (and (s/sessionclosed-p st)
-                  (or (eq (s/sessionclosed-reason st) 'normal) (eq (s/sessionclosed-reason st) 'noproc)))
-             "early exit close reports SessionClosed")
+      (check (or (closed-bool st 'normal) (closed-bool st 'noproc)) "early exit close reports SessionClosed")
       (check (closed-bool (s/bounded-chan-close ch) 'closed) "double-close after early exit")
       (check (closed-bool (s/bounded-chan-send ch 99) 'closed) "send after early exit close"))
     (check (null (recv-timeout 0)) "zero stale DOWN after early exit post-close ops"))
@@ -686,50 +636,39 @@
     (sup/trap-exit prev-trap)
     (check (null (recv-timeout 0)) "zero stale exit or DOWN with trap-exit owner"))
   ;; 8. Producer killed mid-send while blocked on credits=0 (cap=1 and cap=4): consumer drains and aborts cleanly.
+  (check-producer-abort 1 nil t "cap=1 producer killed mid-send wakes consumer cleanly")
+  (check-producer-abort 4 nil t "cap=4 producer killed mid-send wakes consumer cleanly")
+  (check (null (recv-timeout 0)) "zero stale mail after producer-kill mid-send tests"))
+
+;; A producer fills a capacity-cap channel to a consumer stalled for 80 ms, then raises crash or, when crash is nil,
+;; blocks on one more send at credits=0 until killed 25 ms in; the consumer must drain cap items and report the abort
+;; (within 3 s when bounded, else with no deadline).
+(def- check-producer-abort ((cap i64) (crash (? str)) (bounded bool) (label str)) -> bool (!actors !io)
   (let* (((report (pid sym)) (self))
          (release (fx+ (sys-time-ns) 80000000))
-         (p-kill1 (spawn (lambda ()
-                           (let ((ch (s/bounded-chan-new 1
-                                       (lambda ((r (s/BoundedReceiver i64))) -> bool
-                                         (wait-until release)
-                                         (drain-until-closed r 0 1 'error report)
-                                         t))))
-                             (s/bounded-chan-send ch 0)
-                             ;; Blocks waiting for credit while consumer is stalled.
-                             (s/bounded-chan-send ch 1)
-                             t))
-                         nil)))
-    (monitor p-kill1)
-    (wait-until (fx+ (sys-time-ns) 25000000))
-    (sup/exit-actor p-kill1 'kill)
-    (recv-match ((list 'down from _) :when (equal from p-kill1) t))
-    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort) ((:after 3000) 'orphaned))
+         (kill (null crash))
+         (p (spawn (lambda ()
+                     (let ((ch (s/bounded-chan-new cap
+                                 (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                   (wait-until release)
+                                   (drain-until-closed r 0 cap 'error report)
+                                   t))))
+                       (send-range ch 0 (if kill (fx+ cap 1) cap))
+                       (if kill t (error crash))))
+                   nil)))
+    (monitor p)
+    (if kill
+      (progn
+        (wait-until (fx+ (sys-time-ns) 25000000))
+        (sup/exit-actor p 'kill)
+        (recv-match ((list 'down from _) :when (equal from p) t)))
+      t)
+    (check (eq (if bounded
+                 (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort) ((:after 3000) 'orphaned))
+                 (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort)))
                'abort-ok)
-           "cap=1 producer killed mid-send wakes consumer cleanly"))
-  (let* (((report (pid sym)) (self))
-         (release (fx+ (sys-time-ns) 80000000))
-         (p-kill4 (spawn (lambda ()
-                           (let ((ch (s/bounded-chan-new 4
-                                       (lambda ((r (s/BoundedReceiver i64))) -> bool
-                                         (wait-until release)
-                                         (drain-until-closed r 0 4 'error report)
-                                         t))))
-                             (s/bounded-chan-send ch 0)
-                             (s/bounded-chan-send ch 1)
-                             (s/bounded-chan-send ch 2)
-                             (s/bounded-chan-send ch 3)
-                             ;; Blocks waiting for credit while consumer is stalled with full mailbox.
-                             (s/bounded-chan-send ch 4)
-                             t))
-                         nil)))
-    (monitor p-kill4)
-    (wait-until (fx+ (sys-time-ns) 25000000))
-    (sup/exit-actor p-kill4 'kill)
-    (recv-match ((list 'down from _) :when (equal from p-kill4) t))
-    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort) ((:after 3000) 'orphaned))
-               'abort-ok)
-           "cap=4 producer killed mid-send wakes consumer cleanly")
-    (check (null (recv-timeout 0)) "zero stale mail after producer-kill mid-send tests")))
+           label)
+    (if kill t (recv-match ((list 'down from _) :when (equal from p) t)))))
 
 ;; Park a filler actor until it is told to stop, so it holds exactly one live-actor slot.
 (def- parked-filler () -> bool !actors

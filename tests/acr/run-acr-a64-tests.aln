@@ -9,79 +9,12 @@
 (import sh :as sh)
 (import cli :as cli)
 (import testkit :as tk)
+(import acr_runner_helpers :only (mk-tally record-pass record-fail record-skip record-subskips shard-own-p shard-next
+                                  parse-shard-spec resolve-tool head-diag timed-exec script-args hook-negative-cases
+                                  hook-negative-one))
 
 (type StrList (list str))
 (type Tally (vec i64))
-
-;; Parse `--shard I/N` (`0 <= I < N`) into `(cons I N)`, or `nil` when malformed.
-(def- parse-shard-spec (spec)
-  (cond
-    ((or (null spec) (not (stringp spec)) (equal spec "")) (cons 0 1))
-    (t
-     (let ((sl (string-find spec "/" 0)))
-       (if (or (fx<= sl 0) (fx>= (fx+ sl 1) (len spec)) (fx>= (string-find spec "/" (fx+ sl 1)) 0))
-         nil
-         (let ((si (s/parse-int-strict (sub spec 0 sl)))
-               (sn (s/parse-int-strict (sub spec (fx+ sl 1) (len spec)))))
-           (if (and (not (null si)) (not (null sn)) (fx> sn 0) (fx>= si 0) (fx< si sn))
-             (cons si sn)
-             nil)))))))
-
-;; Return an initial #(pass fail skip seq-idx shard-i shard-n) counter vector.
-(def- mk-tally-shard ((si i64) (sn i64)) -> Tally
-  (vec 0 0 0 0 si sn))
-
-;; Return an initial unsharded #(pass fail skip 0 0 1) counter vector.
-(def- mk-tally () -> Tally
-  (mk-tally-shard 0 1))
-
-;; True when the next sequential test index belongs to this shard.
-(def- shard-own-p ((tly Tally)) -> bool
-  (fx= (fxmod (at tly 3) (at tly 5)) (at tly 4)))
-
-;; Advance the sequential test index by 1 while preserving pass/fail/skip and shard config.
-(def- shard-next ((tly Tally)) -> Tally
-  (vec (at tly 0) (at tly 1) (at tly 2) (fx+ (at tly 3) 1) (at tly 4) (at tly 5)))
-
-;; Increment the pass counter in tally and print a [PASS] status line.
-(def- record-pass ((tly Tally) (msg str)) -> Tally !io
-  (print (cat "[PASS] " msg))
-  (vec (fx+ (at tly 0) 1) (at tly 1) (at tly 2) (at tly 3) (at tly 4) (at tly 5)))
-
-;; Increment the fail counter in tally and print a [FAIL] diagnostic line.
-(def- record-fail ((tly Tally) (msg str) (detail str)) -> Tally !io
-  (print (cat "[FAIL] " msg))
-  (if (fx> (len detail) 0)
-    (print (cat "       " detail))
-    nil)
-  (vec (at tly 0) (fx+ (at tly 1) 1) (at tly 2) (at tly 3) (at tly 4) (at tly 5)))
-
-;; Increment the skip counter in tally and print a [SKIP] diagnostic line.
-(def- record-skip ((tly Tally) (msg str)) -> Tally !io
-  (print (cat "[SKIP] " msg))
-  (vec (at tly 0) (at tly 1) (fx+ (at tly 2) 1) (at tly 3) (at tly 4) (at tly 5)))
-
-;; Records each distinct `[SKIP]` line of a fixture's output (from tk/skip-scan) as a skip of tag, so a sub-check that a
-;; passing fixture skipped is counted (and fails --strict) instead of vanishing behind its PASS.
-(def- record-subskips ((tly Tally) (tag str) (lines StrList)) -> Tally !io
-  (if (null lines)
-    tly
-    (let* ((ln (car lines))
-           (why (if (s/starts-with ln "[SKIP] ") (sub ln 7 (len ln)) ln)))
-      (record-subskips (record-skip tly (cat tag ": " why)) tag (cdr lines)))))
-
-;; Return the first executable file path from candidates, or nil if none exist.
-(def- find-first-exec ((cands StrList)) !fs-ro
-  (cond
-    ((null cands) nil)
-    ((and (sh/file-p (car cands)) (sh/exec-p (car cands))) (car cands))
-    (t (find-first-exec (cdr cands)))))
-
-;; Probe standard repo-relative locations for a toolchain binary.
-(def- resolve-tool (explicit (name str)) !fs-ro
-  (if (and (stringp explicit) (fx> (len explicit) 0))
-    explicit
-    (find-first-exec (list (sh/path-join "build" name)))))
 
 ;; Resolve qemu-aarch64: an explicit --qemu path wins, then $QEMU_AARCH64 (the variable make test-acr-a64 and the other
 ;; AArch64 tests honor), then /usr/bin, /bin and /usr/local/bin, then PATH (apt's qemu-user installs
@@ -94,31 +27,18 @@
       ((fx> (len env) 0) env)
       (t (sh/which "qemu-aarch64")))))
 
-;; Truncate verbose command output for concise failure diagnostics.
-(def- short-diag ((out str) (err str)) -> str
-  (let ((joined (s/trim (cat out (if (and (fx> (len out) 0) (fx> (len err) 0)) " | " "") err))))
-    (s/trunc joined 280 "...")))
-
 ;; Compile one ACR fixture to a static Linux AArch64 ELF64 binary, returning #(rc out err ms).
 (def- compile-a64-fixture ((acr-comp str) (entry str) (src str) (out-elf str)) (!io !fs-ro !exec)
-  (let* ((t0 (sys-time-ns))
-         (res (sh/exec-timeout 120 nil
-                (list acr-comp "--call" entry "--aln-file-arg" src "--out-elf" out-elf) ""))
-         (t1 (sys-time-ns))
-         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+  (let ((res (timed-exec 120 nil (list acr-comp "--call" entry "--aln-file-arg" src "--out-elf" out-elf))))
     (if (fx= (at res 0) 0)
       (sh/chmod "0755" out-elf)
       nil)
-    (vec (at res 0) (at res 1) (at res 2) ms)))
+    res))
 
 ;; Execute a compiled AArch64 ELF64 binary under qemu-aarch64 with env-pairs, QEMU_AARCH64 (for fixtures that re-exec
 ;; themselves) and argv tail.
 (def- run-a64-bin ((qemu str) (bin str) (extra-args StrList) env-pairs (tsecs i64)) (!io !fs-ro !exec)
-  (let* ((t0 (sys-time-ns))
-         (res (sh/exec-timeout tsecs (cons (cons "QEMU_AARCH64" qemu) env-pairs) (cons qemu (cons bin extra-args)) ""))
-         (t1 (sys-time-ns))
-         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
-    (vec (at res 0) (at res 1) (at res 2) ms)))
+  (timed-exec tsecs (cons (cons "QEMU_AARCH64" qemu) env-pairs) (cons qemu (cons bin extra-args))))
 
 ;; Compile and run one AArch64 ACR fixture under qemu-aarch64, asserting rc=0 and expected PASS substring.
 (def- run-a64-case ((tly Tally) (acr-comp str) (qemu str) (work-dir str)
@@ -133,7 +53,7 @@
            (cr (compile-a64-fixture acr-comp entry src bin)))
       (if (not (fx= (at cr 0) 0))
         (record-fail tly (cat "compile " label)
-          (cat "rc=" (str (at cr 0)) " " (short-diag (at cr 1) (at cr 2))))
+          (cat "rc=" (str (at cr 0)) " " (head-diag (at cr 1) (at cr 2))))
         (let* ((rr (run-a64-bin qemu bin extra-args env-pairs tsecs))
                (rc (at rr 0))
                (out (at rr 1))
@@ -143,8 +63,8 @@
             (progn
               (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
               (record-subskips (record-pass tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out))) label
-                               (tk/skip-scan out)))
-            (record-fail tly label (cat "rc=" (str rc) " " (short-diag out err)))))))))
+                               (tk/skip-scan out) 2))
+            (record-fail tly label (cat "rc=" (str rc) " " (head-diag out err)))))))))
 
 ;; Run AArch64 fairness ablation proof on t02 comparing preemptive vs --coop under ALIEN_ACR_WORKERS=1.
 ;; Always compiles both ELFs fresh in this shard so a reused --work-dir can never pick up a stale binary.
@@ -161,7 +81,7 @@
                  cp)))
       (if (not (fx= (at cc 0) 0))
         (record-fail tly "aarch64 fairness ablation: compile t02 --coop"
-          (cat "rc=" (str (at cc 0)) " " (short-diag (at cc 1) (at cc 2))))
+          (cat "rc=" (str (at cc 0)) " " (head-diag (at cc 1) (at cc 2))))
         (let* ((env1 (list (cons "ALIEN_ACR_WORKERS" "1")))
                (args (list "--" "200000000"))
                (r-pre (run-a64-bin qemu bin-pre args env1 30))
@@ -183,8 +103,8 @@
                    " ms vs --coop starved (rc=" (str coop-rc) " in " (str (at r-coop 3)) " ms)"))
             (record-fail tly "t02 fairness ablation [aarch64 W=1]"
               (cat "pre-rc=" (str (at r-pre 0)) " coop-rc=" (str coop-rc)
-                   " pre-out=" (short-diag (at r-pre 1) (at r-pre 2))
-                   " coop-out=" (short-diag (at r-coop 1) (at r-coop 2))))))))))
+                   " pre-out=" (head-diag (at r-pre 1) (at r-pre 2))
+                   " coop-out=" (head-diag (at r-coop 1) (at r-coop 2))))))))))
 
 ;; Run the AArch64 compiler selftest (xa-acr-selftest-a64).
 (def- run-a64-selftest ((tly Tally) (acr-comp str)) -> Tally (!io !fs-ro !exec)
@@ -199,32 +119,7 @@
       (if (fx= (at sr 0) 0)
         (record-pass tly (cat "xa-acr-selftest-a64 [" (str ms) " ms] -> " (s/rstrip-nl (at sr 1))))
         (record-fail tly "xa-acr-selftest-a64"
-          (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2))))))))
-
-;; Compile and run one module-importing AArch64 ACR fixture (t12, t13) via build/alien --acr --target aarch64-linux --lib-dir lib.
-
-;; Return (fixture . expected-message) cases for forged or malformed __acr_rt_* hook stubs that acr-pass must reject
-;; for their own reason on AArch64 too (wrong arity, unboxed f64 ABI, missing capability, first-class use).
-(def- a64-hook-negative-cases () -> (list any)
-  (list (cons "t08_reject_hook_wrong_arity" "takes 1 parameter(s), expected 2")
-        (cons "t08_reject_hook_f64" "must return a single val")
-        (cons "t08_reject_hook_nocap" "must declare !io")
-        (cons "t08_reject_hook_first_class" "first-class value")))
-
-;; Compile one hook fixture to AArch64 with entry and return "" when it is rejected with needle and no ELF, else the
-;; failure detail.
-(def- a64-hook-negative-one ((acr-comp str) (work-dir str) (name str) (needle str) (entry str) (tier str)) -> str (!io !fs !exec)
-  (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
-         (out-elf (sh/path-join work-dir (cat name "_" tier "_a64_should_not_exist")))
-         (_rm (if (sh/exists-p out-elf) (sys-unlink out-elf) nil))
-         (res (sh/exec-timeout 120 nil (list acr-comp "--call" entry "--aln-file-arg" src "--out-elf" out-elf) ""))
-         (rc (at res 0))
-         (diag (cat (at res 1) "\n" (at res 2)))
-         (elf-exists (sh/exists-p out-elf)))
-    (if (and (not (fx= rc 0)) (fx< rc 128) (not elf-exists) (s/contains diag "acr-pass:") (s/contains diag needle))
-      ""
-      (cat tier ": rc=" (str rc) " elf_exists=" (if elf-exists "true" "false") " expected \"" needle "\" "
-           (short-diag (at res 1) (at res 2))))))
+          (cat "rc=" (str (at sr 0)) " " (head-diag (at sr 1) (at sr 2))))))))
 
 ;; Verify each forged hook stub fixture is rejected by the AArch64 ACR compile entries at -O1 and -O2.
 (def- run-a64-hook-negatives ((tly Tally) (acr-comp str) (work-dir str) cases) -> Tally (!io !fs !exec)
@@ -235,28 +130,21 @@
     (t
      (let* ((tly (shard-next tly))
             (c (car cases))
-            (e1 (a64-hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-a64-elf-packed" "O1"))
+            (e1 (hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-a64-elf-packed" "O1" t))
             (e2 (if (equal e1 "")
-                  (a64-hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-a64-elf-o2-packed" "O2")
+                  (hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-a64-elf-o2-packed" "O2" t)
                   e1))
             (tly2 (if (equal e2 "")
                     (record-pass tly (cat "hook reject: " (car c) " [aarch64 O1+O2] (\"" (cdr c) "\", no ELF)"))
                     (record-fail tly (cat "hook reject: " (car c) " [aarch64]") e2))))
        (run-a64-hook-negatives tly2 acr-comp work-dir (cdr cases))))))
 
-(def- run-a64-lib-case ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (name str) (workers str) (tsecs i64) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (run-a64-lib-case-flags tly acr-comp alien-cli qemu name workers tsecs verbose nil))
-
-;; Like run-a64-lib-case-flags, also passing environment overrides to the AArch64 child invocation.
-(def- run-a64-lib-case-flags-env ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (name str) (workers str) (tsecs i64)
-                                  (verbose bool) (flags StrList) (env (list any)) (tag-extra str)) -> Tally (!io !fs-ro !exec)
-  (run-a64-lib-case-pre tly acr-comp alien-cli qemu name workers tsecs verbose flags env tag-extra nil))
-
-;; Like run-a64-lib-case-flags-env, with the argv prefix pre (e.g. an unshare wrapper) in front of build/alien. The child
-;; also gets QEMU_AARCH64=qemu, the emulator a fixture re-execs itself under without binfmt_misc (Neon 63a205d4).
-;; Check PASS before [SKIP] so an informational sub-skip (e.g. optional taskset) never masks a full PASS.
-(def- run-a64-lib-case-pre ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (name str) (workers str) (tsecs i64)
-                            (verbose bool) (flags StrList) (env (list any)) (tag-extra str) (pre StrList))
+;; Compile and run one module-importing AArch64 ACR fixture through build/alien --acr --target aarch64-linux --lib-dir lib
+;; with extra flags, environment overrides, label suffix tag-extra and argv prefix pre (e.g. an unshare wrapper) in front
+;; of build/alien. The child also gets QEMU_AARCH64=qemu, the emulator a fixture re-execs itself under without binfmt_misc
+;; (Neon 63a205d4). Check PASS before [SKIP] so an informational sub-skip (e.g. optional taskset) never masks a full PASS.
+(def- run-a64-lib-case ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (name str) (workers str) (tsecs i64)
+                        (verbose bool) (flags StrList) (env (list any)) (tag-extra str) (pre StrList))
   -> Tally (!io !fs-ro !exec)
   (if (not (shard-own-p tly))
     (shard-next tly)
@@ -265,64 +153,26 @@
            (o2 (member "-O2" flags))
            (label (cat name (if o2 " [aarch64 O2" " [aarch64 O1") " via alien --acr"
                        (if (member "--strict-types" flags) " --strict-types" "") tag-extra " --lib-dir lib]"))
-           (t0 (sys-time-ns))
-           (rr (sh/exec-timeout tsecs (cons (cons "QEMU_AARCH64" qemu) env)
-                 (append pre
-                         (append (list alien-cli "--acr" "--target" "aarch64-linux" "--compiler" acr-comp)
-                                 (append flags (list "--lib-dir" "lib" "--acr-workers" workers "--file" src))))
-                 ""))
-           (t1 (sys-time-ns))
-           (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+           (rr (timed-exec tsecs (cons (cons "QEMU_AARCH64" qemu) env)
+                 (append pre (list alien-cli "--acr" "--target" "aarch64-linux" "--compiler" acr-comp) flags
+                         (list "--lib-dir" "lib" "--acr-workers" workers "--file" src))))
            (rc (at rr 0))
            (out (at rr 1))
-           (err (at rr 2)))
+           (err (at rr 2))
+           (ms (at rr 3)))
       (cond
         ((and (fx= rc 0) (s/contains out (cat "PASS " name)))
          (let ((fallback-p (and (equal name "t56_acr_io_uring_reactor") (s/contains out "backend=epoll-fallback"))))
            (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
            (record-subskips (record-pass tly (cat label (if fallback-p " [fallback]" "") " (" (str ms) " ms) -> " (s/rstrip-nl out)))
-                            label (tk/skip-scan out))))
+                            label (tk/skip-scan out) 2)))
         ;; Without PASS, exit 0 is a skip only when the fixture skipped and printed no failure line (tk/fail-lines).
         ((and (fx= rc 0) (s/contains out "[SKIP] ") (null (tk/fail-lines out)))
          (progn
            (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
            (record-skip tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out)))))
         (t
-         (record-fail tly label (cat "rc=" (str rc) " " (short-diag out err))))))))
-
-;; Like run-a64-lib-case, passing extra compiler flags (e.g. --strict-types) to build/alien.
-(def- run-a64-lib-case-flags ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (name str) (workers str) (tsecs i64) (verbose bool)
-                              (flags StrList)) -> Tally (!io !fs-ro !exec)
-  (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name workers tsecs verbose flags nil ""))
-
-;; Run Wave 11C live/fallback/independent kill switches under QEMU, retaining capability sub-skips.
-(def- run-a64-w11c ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool) (cells (list any))) -> Tally (!io !fs-ro !exec)
-  (cond
-    ((null cells) tly)
-    ((or (null alien-cli) (not (sh/exec-p alien-cli)))
-     (record-skip tly "t_w11c_uring_p3_udp_sendzc [aarch64]: build/alien CLI not found"))
-    (t
-     (let* ((cell (car cells)) (mode (nth 0 cell)) (workers (nth 1 cell)) (opt (nth 2 cell))
-            (env (list (cons "ALIEN_ACR_IO_URING" (if (equal mode "epoll") "0" "1"))
-                       (cons "ALIEN_ACR_URING_UDP_MSHOT" (cond ((equal mode "default") "")
-                         ((or (equal mode "UDP off") (equal mode "both off")) "0") (t "1")))
-                       (cons "ALIEN_ACR_URING_SEND_ZC" (cond ((equal mode "default") "")
-                         ((or (equal mode "ZC off") (equal mode "both off")) "0") (t "1")))
-                       (cons "ALIEN_ACR_URING_PBUF" "1") (cons "ALIEN_ACR_URING_SEND_ALL" "1")
-                       (cons "ALIEN_ACR_REACTORS" "") (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" "0")))
-            (next (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu "t_w11c_uring_p3_udp_sendzc" workers 180
-                    verbose (list opt "--gc-size" "65536") env (cat " " mode " W=" workers " GC64K"))))
-       (run-a64-w11c next acr-comp alien-cli qemu verbose (cdr cells))))))
-
-;; Include both optimization tiers and worker counts, plus each independent disable switch.
-(def- a64-w11c-cells () -> (list any)
-  (list (list "live" "1" "-O1") (list "live" "4" "-O1")
-        (list "live" "1" "-O2") (list "live" "4" "-O2")
-        (list "epoll" "1" "-O2") (list "epoll" "4" "-O2")
-        (list "default" "1" "-O2") (list "default" "4" "-O2")
-        (list "UDP off" "1" "-O2") (list "UDP off" "4" "-O2")
-        (list "ZC off" "1" "-O2") (list "ZC off" "4" "-O2")
-        (list "both off" "1" "-O2") (list "both off" "4" "-O2")))
+         (record-fail tly label (cat "rc=" (str rc) " " (head-diag out err))))))))
 
 ;; Shell step for unshare -Urm: mount a private, empty binfmt_misc instance (namespaced since Linux 6.7), confirm it has
 ;; no qemu-aarch64 entry, then exec the remaining arguments.
@@ -340,7 +190,7 @@
          (probe (if (null pre) nil (sh/exec-timeout 20 nil (append pre (list "/bin/true")) ""))))
     (if (or (null probe) (not (fx= (at probe 0) 0)))
       (record-skip tly (cat name " [aarch64 no binfmt_misc]: unshare -Urm with a private binfmt_misc mount not available"))
-      (run-a64-lib-case-pre tly acr-comp alien-cli qemu name "4" tsecs verbose nil nil " no binfmt_misc" pre))))
+      (run-a64-lib-case tly acr-comp alien-cli qemu name "4" tsecs verbose nil nil " no binfmt_misc" pre))))
 
 ;; Run tests/acr/t64_acr_dwarf_caps.aln --a64-only under alien-run with this suite's qemu-aarch64: `--acr -g` DWARF 4 /
 ;; CFI / .symtab, the static --caps matrix and --check-contracts traps inside green actors on AArch64.
@@ -359,8 +209,8 @@
                (out (at res 1)))
           (if (and (fx= (at res 0) 0) (s/contains out "PASS t64_acr_dwarf_caps"))
             (record-subskips (record-pass tly (cat "t64_acr_dwarf_caps [aarch64 qemu] -> " (s/trim (car (reverse (s/split-lines out))))))
-                             "t64_acr_dwarf_caps [aarch64]" (tk/skip-scan out))
-            (record-fail tly "t64_acr_dwarf_caps [aarch64 qemu]" (short-diag out (at res 2)))))))))
+                             "t64_acr_dwarf_caps [aarch64]" (tk/skip-scan out) 2)
+            (record-fail tly "t64_acr_dwarf_caps [aarch64 qemu]" (head-diag out (at res 2)))))))))
 
 ;; Verify AArch64 ELF runtime reachability and execute each specialized variant under QEMU.
 (def- run-a64-tree-shake ((tly Tally) (compiler str) (alien any) (qemu str)) -> Tally (!io !fs-ro !exec)
@@ -377,17 +227,378 @@
                (out (at r 1)))
           (cond
             ((and (fx= (at r 0) 0) (s/contains out "PASS t_w13b_tree_shake"))
-             (record-subskips (record-pass tly name) name (tk/skip-scan out)))
+             (record-subskips (record-pass tly name) name (tk/skip-scan out) 2))
             ((and (fx= (at r 0) 0) (s/contains out "[SKIP]")) (record-skip tly (s/trim out)))
-            (t (record-fail tly name (short-diag out (at r 2))))))))))
+            (t (record-fail tly name (head-diag out (at r 2))))))))))
+
+;; Compile t73_acr_scale_500k_256w at -O2 and run its 1M-slot TCP handle table (> 4,096 open sockets, close/ABA) and the
+;; 256-worker ceiling at W=96 under qemu-aarch64.
+(def- run-a64-t73-w96 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (work-dir str)) -> Tally (!io !fs-ro !exec)
+  (if (not (shard-own-p tly))
+    (shard-next tly)
+    (let* ((tly (shard-next tly))
+           (bin (sh/path-join work-dir "t73_acr_scale_500k_256w_o2_a64"))
+           (cc (sh/exec-timeout 180 nil
+                 (list alien-cli "--acr" "-O2" "--target" "aarch64-linux" "--compiler" acr-comp
+                       "--lib-dir" "lib" "--file" "tests/acr/t73_acr_scale_500k_256w.aln" "--bin" bin) "")))
+      (if (not (fx= (at cc 0) 0))
+        (record-fail tly "t73_acr_scale_500k_256w [aarch64 O2 W=96 compile]"
+          (cat "rc=" (str (at cc 0)) " " (head-diag (at cc 1) (at cc 2))))
+        (let ((rr (timed-exec 240 (list (cons "ALIEN_ACR_WORKERS" "96") (cons "T73_SOCKET_PAIRS" "2500")) (list qemu bin))))
+          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "PASS t73_acr_scale_500k_256w"))
+            (record-pass tly (cat "t73_acr_scale_500k_256w [aarch64 O2 W=96] (" (str (at rr 3)) " ms) -> "
+                                  (s/rstrip-nl (at rr 1))))
+            (record-fail tly "t73_acr_scale_500k_256w [aarch64 O2 W=96]"
+              (cat "rc=" (str (at rr 0)) " " (head-diag (at rr 1) (at rr 2))))))))))
+
+;; A precompiled single-file fixture step: compile name with the tier (O1/O2) entry, then run it under qemu with args, env
+;; and a timeout.
+(def- bin-step ((name str) (tier str) (args StrList) env (tsecs i64)) -> (list any)
+  (list 'bin name tier args env tsecs))
+
+;; One `alien --acr --target aarch64-linux` lib fixture step with flags, env overrides and a label suffix. nocli is the
+;; row's action when build/alien is missing: nil passes it through silently (it was gated with no skip line, or a
+;; grouped fixture's first row already reported it), and a string records `[SKIP] <name><nocli> [aarch64]: build/alien
+;; CLI not found`.
+(def- lib-step ((name str) (w str) (ts i64) (flags StrList) env (tag str) (nocli (? str))) -> (list any)
+  (list 'lib name w ts flags env tag nocli))
+
+;; Lib fixture steps sharing workers, timeout, flags and no-CLI action, one per name in order (acc holds reversed
+;; earlier steps).
+(def- lib-steps-acc ((w str) (ts i64) (flags StrList) (names StrList) (nocli (? str)) (acc (list any))) -> (list any)
+  (if (null names)
+    (reverse acc)
+    (lib-steps-acc w ts flags (cdr names) nocli (cons (lib-step (car names) w ts flags nil "" nocli) acc))))
+
+;; Lib fixture steps sharing workers, timeout, flags and no-CLI action, one per name in order.
+(def- lib-steps ((w str) (ts i64) (flags StrList) (names StrList) (nocli (? str))) -> (list any)
+  (lib-steps-acc w ts flags names nocli nil))
+
+;; One Wave 11C io_uring Phase 3 step: workers w at opt (-O1/-O2) under GC64K with mode's live/default/disable switches.
+(def- w11c-step ((mode str) (w str) (opt str) (nocli (? str))) -> (list any)
+  (lib-step "t_w11c_uring_p3_udp_sendzc" w 180 (list opt "--gc-size" "65536")
+    (list (cons "ALIEN_ACR_IO_URING" (if (equal mode "epoll") "0" "1"))
+          (cons "ALIEN_ACR_URING_UDP_MSHOT" (cond ((equal mode "default") "")
+            ((or (equal mode "UDP off") (equal mode "both off")) "0") (t "1")))
+          (cons "ALIEN_ACR_URING_SEND_ZC" (cond ((equal mode "default") "")
+            ((or (equal mode "ZC off") (equal mode "both off")) "0") (t "1")))
+          (cons "ALIEN_ACR_URING_PBUF" "1") (cons "ALIEN_ACR_URING_SEND_ALL" "1")
+          (cons "ALIEN_ACR_REACTORS" "") (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" "0"))
+    (cat " " mode " W=" w " GC64K") nocli))
+
+;; Suite steps 1 of 3: the selftest, the single-file core fixtures and the t02 ablation, then the first lib fixtures
+;; (all silent without build/alien except t_pmap_adopted_capture).
+(def- a64-steps-core () -> (list any)
+  (let ((w1 (list (cons "ALIEN_ACR_WORKERS" "1")))
+        (w2 (list (cons "ALIEN_ACR_WORKERS" "2")))
+        (w4 (list (cons "ALIEN_ACR_WORKERS" "4")))
+        (w1-64k (list (cons "ALIEN_ACR_WORKERS" "1") (cons "ALIEN_ACR_STACK_KB" "64")))
+        (st (list "--strict-types"))
+        (quiet nil)
+        (skip ""))
+    (append
+      (list (list 'selftest)
+            (bin-step "t01_basic_ping_pong" "O1" nil w2 60) (bin-step "t01_basic_ping_pong" "O2" nil w2 60)
+            (bin-step "t02_cpu_hog_fairness" "O1" (list "--" "200000000") w1 60)
+            (bin-step "t02_cpu_hog_fairness" "O2" (list "--" "200000000") w1 60)
+            (list 'ablation)
+            (bin-step "t03_forced_budget1_stress" "O1" (list "--gc-size" "65536") (cons (cons "ALIEN_ACR_BUDGET" "1") w2) 90)
+            (bin-step "t04_recv_match_timers" "O1" nil w2 60) (bin-step "t05_monitor_crash_isolation" "O1" nil w2 60)
+            (bin-step "t06_first_class_bclos" "O1" nil w2 60) (bin-step "t07_multicore_mn_scale" "O1" (list "--" "200") w4 90)
+            (bin-step "t09_work_stealing" "O1" (list "--" "5000000" "100") (cons (cons "ALIEN_ACR_WORK_STEAL" "1") w4) 90)
+            (bin-step "t10_pool_fsgsbase_churn" "O1" (list "--" "2000" "500") w2 90)
+            (bin-step "t11_dirty_io_nonblocking" "O1" (list "--" "20" "100") w1 90)
+            (bin-step "t_w12a_dio_flock_mir" "O2" (list "--gc-size" "65536") w1 60)
+            (bin-step "t31_acr_shm_ring_dio" "O1" nil w1 90))
+      (lib-steps "2" 90 nil (list "t12_links_supervisor" "t13_tcp_epoll_reactor") quiet)
+      (lib-steps "4" 90 nil (list "t14_kill_during_io" "t15_acr_par_future") quiet)
+      (lib-steps "4" 90 nil (list "t_pmap_adopted_capture") skip)
+      (lib-steps "2" 90 nil (list "t16_acr_http" "t17_acr_net_udp_dns_v6") quiet)
+      (lib-steps "1" 90 nil (list "t18_acr_proc_readline") quiet)
+      (lib-steps "2" 90 nil (list "t19_acr_bugs_regress") quiet)
+      (lib-steps "4" 90 nil (list "t_bug_m4_acr_concurrency") quiet)
+      (lib-steps "2" 120 nil (list "t20_acr_hardening_regress") quiet)
+      (lib-steps "4" 90 nil (list "t20_acr_dist_nodes") quiet)
+      (lib-steps "4" 120 st (list "t21_acr_tls_https") quiet)
+      (lib-steps "4" 90 st (list "t22_acr_wave_t7_types") quiet)
+      (lib-steps "4" 180 nil (list "t21_tc_lifetime_stress") quiet)
+      (lib-steps "2" 180 nil (list "t24_acr_kill_handles_http_regress") quiet)
+      (lib-steps "2" 120 nil (list "t25_reactor_dio_handoff") quiet)
+      (lib-steps "2" 120 st (list "t26_acr_strict_libs") quiet)
+      (lib-steps "4" 120 st (list "t27_recv_match_tco") quiet)
+      (lib-steps "4" 180 st (list "t28_acr_tls_ca_p256") quiet)
+      (lib-steps "4" 90 st (list "t_huntlib_supervisor" "t_huntlib_net_dns") quiet)
+      (lib-steps "2" 90 nil (list "t_huntlib_http") quiet)
+      (lib-steps "2" 120 st (list "t_huntlib_tls") quiet)
+      (lib-steps "4" 90 nil (list "t_hunta64_guard_frame") quiet)
+      (lib-steps "4" 180 st (list "t29_acr_ws_https" "t30_acr_dist_v2") quiet)
+      (lib-steps "4" 90 nil (list "t_hunt2a_kill_io_hang" "t_hunt2a_kill_read_hang") quiet)
+      (lib-steps "2" 90 st (list "t_hunt2b_http_te_token") quiet)
+      (lib-steps "2" 120 st (list "t_hunt2b_tls_empty_ca") quiet)
+      (lib-steps "2" 90 st (list "t_hunt2b_tls_sni_crlf") quiet)
+      (lib-steps "2" 120 st (list "t_hunt2b_tls_san_ipv6_dns" "t_hunt2b_tls_chain_time") quiet)
+      (lib-steps "4" 90 nil (list "t_hunt3a_refcount_cap" "t_hunt3a_ws_close_code" "t_hunt3b_kill_proc_read") quiet)
+      (lib-steps "2" 120 st (list "t_hunt4c_x509_usage") quiet)
+      (lib-steps "4" 120 nil (list "t26_acr_dist_hook_audit") quiet)
+      (list (list 'hooks)
+            (bin-step "t27_large_frame_stack_guard" "O1" nil w1-64k 90)
+            (bin-step "t27_large_frame_stack_guard" "O2" nil w1-64k 90))
+      (lib-steps "4" 90 nil (list "t_hunt14_kill_proc_line" "t_hunt14_proc_pgrp") quiet)
+      (lib-steps "4" 120 nil (list "t29_acr_kind_guard_fold") quiet)
+      (lib-steps "4" 90 nil (list "t_r12_acr_kill_handoff") quiet)
+      (lib-steps "4" 120 st (list "t32_acr_sharded_epoll") quiet)
+      (lib-steps "4" 180 st (list "t33_acr_otp_ets_wss" "t34_acr_tls_mtls_aesgcm" "t35_acr_raft_kv" "t40_acr_crdt_swim"
+                                  "t_hunt_acr_cluster" "t36_acr_h2" "t37_acr_observer" "t_w8g_obs_dns_rebind"
+                                  "t_w8g_obs_engine_cascade" "t_w8h_obs_engine_restart")
+        quiet)
+      (lib-steps "4" 120 nil (list "t_hunt_acr_rt") quiet)
+      (lib-steps "4" 120 st (list "t39_acr_chaos") quiet)
+      (lib-steps "4" 180 st (list "t41_acr_wire_drivers") quiet))))
+
+;; Suite steps 2 of 3: protocol, TLS, io_uring and runtime regression lib fixtures (and the t_r13 single-file pair).
+(def- a64-steps-mid () -> (list any)
+  (let ((w1 (list (cons "ALIEN_ACR_WORKERS" "1")))
+        (w4 (list (cons "ALIEN_ACR_WORKERS" "4")))
+        (st (list "--strict-types"))
+        (uring (list (cons "ALIEN_ACR_IO_URING" "1")))
+        (quiet nil)
+        (skip ""))
+    (append
+      (list (lib-step "t42_acr_sessions" "4" 120 st (list (cons "ALIEN_ACR_MAX_LIVE" "256")) " MAX_LIVE=256" quiet))
+      (lib-steps "4" 180 st (list "t38_acr_quic_h3" "t63_acr_quic_rfc9001") quiet)
+      (lib-steps "4" 240 st (list "t64_acr_quic_pq_hw_aead" "t_w11d_quic_gso_qpack_ku") quiet)
+      (lib-steps "4" 180 st (list "t45_acr_hot_reload") quiet)
+      (list (lib-step "t46_acr_rt_qos" "4" 180 (list "--acr-rt-qos" "--strict-types")
+              (list (cons "T46_EXPECT" "flag") (cons "ALIEN_ACR_RT_QOS" "")) " --acr-rt-qos" quiet)
+            (lib-step "t46_acr_rt_qos" "4" 180 st (list (cons "T46_EXPECT" "env") (cons "ALIEN_ACR_RT_QOS" "1")) " env" quiet))
+      (lib-steps "4" 180 st (list "t_hunt_acr_libs_w2") quiet)
+      (lib-steps "4" 180 nil (list "t31_acr_slab_sim" "t50_acr_fanout_stack_detach") skip)
+      (lib-steps "4" 180 st (list "t47_acr_grpc_h2_tls" "t_r16_acr_grpc_handler_isolation") skip)
+      (list (bin-step "t_r13_acr_switch_par" "O1" nil w4 120)
+            (bin-step "t_r13_acr_switch_par" "O2" (list "--gc-size" "65536") (cons (cons "ALIEN_ACR_BUDGET" "1") w1) 120))
+      (lib-steps "4" 180 st (list "t_r23_wss_ping_flood" "t_r72_ws_fragment_flood" "t_r72_ws_handshake_deadline"
+                                  "t_w8f_ws_hardening" "t_w8f_h2_ping_leak" "t_w9c_h2_coalesce" "t_w9f_h2_reuse_pool"
+                                  "t_r66_h2_pool_big_body" "t_r23_pubsub_monitor_churn")
+        quiet)
+      (lib-steps "4" 180 st (list "t43_acr_uring_sendfile") skip)
+      (lib-steps "4" 300 st (list "t_r15_acr_h2_tls_https_sec") skip)
+      (lib-steps "4" 180 st (list "t_r12_acr_perf_ws") quiet)
+      (lib-steps "4" 240 st (list "t_r12_acr_net_sup_cluster") quiet)
+      (lib-steps "4" 180 st (list "t48_acr_http_fastpath") skip)
+      (lib-steps "4" 180 nil (list "t54_acr_dio_hol_isolation") skip)
+      (lib-steps "4" 180 st (list "t55_acr_proto_hotpath" "t57_acr_wire_raft_perf") skip)
+      (lib-steps "4" 180 nil (list "t51_acr_churn_fastpath") skip)
+      (lib-steps "4" 240 st (list "t53_acr_tls_crypto_perf" "t_hunt_acr_w3") skip)
+      (list (lib-step "t56_acr_io_uring_reactor" "4" 120 nil
+              (list (cons "ALIEN_ACR_IO_URING" "1") (cons "T56_REQUIRE_URING" "0") (cons "T56_PROBE_ONLY" "0")
+                    (cons "T56_MIGRATE" "0") (cons "ALIEN_ACR_TEST_URING_GEN" "2147483645")
+                    (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" "0"))
+              " io_uring=1" skip))
+      (lib-steps "4" 180 nil (list "t52_acr_timers_mbox_scale") skip)
+      (lib-steps "4" 180 st (list "t44_acr_linear_send") skip)
+      (lib-steps "4" 120 nil (list "t_r14_acr_fanout_churn" "t_r15_acr_timer_handoff_race") skip)
+      (lib-steps "4" 180 nil (list "t_r15_acr_http_churn_rss") skip)
+      (lib-steps "4" 120 st (list "t_r15_acr_readfile_pipe_fifo") skip)
+      (lib-steps "4" 180 nil (list "t49_acr_reactor_inline_timers" "t58_acr_http_crown") skip)
+      (lib-steps "4" 180 st (list "t_r16_acr_remset_detach_and_w4g") skip)
+      (lib-steps "4" 180 nil (list "t59_acr_ring_handoff") skip)
+      (lib-steps "4" 120 st (list "t27_curve_square_vectors") skip)
+      (lib-steps "4" 180 nil (list "t_r28_acr_idle_reclaim") skip)
+      (lib-steps "4" 240 st (list "t56_acr_https_security") skip)
+      ;; The 16 KiB future-block VMA leak (Neon d30c73bc HIGH-3) only reproduces on AArch64.
+      (lib-steps "4" 180 nil (list "t_r16_iouring_shutwr_udp_rebind") skip)
+      (lib-steps "4" 180 st (list "t_r42_acr_https_linger_close") skip)
+      (lib-steps "4" 240 st (list "t_r42_acr_https_gate_stress" "t_r45_acr_https_tiny_records") skip)
+      (list (lib-step "t_r47_acr_uring_close_release" "4" 180 nil uring " io_uring=1" skip))
+      (lib-steps "4" 180 nil (list "t_r16_acr_madvise_inward") skip)
+      ;; Self re-exec on a host without binfmt_misc: env exits 126, not 127, and the fixture must try qemu.
+      (list (list 'nobinfmt "t_r16_acr_madvise_inward" 180) (list 'nobinfmt "t_r28_acr_idle_reclaim" 180))
+      ;; t_r16_acr_tcp_rbuf: per-worker TCP receive scratch regions across workers, parks, host threads and sizes.
+      (lib-steps "4" 180 nil (list "t_w9d_cblk_msg_leak" "t_w9b_runtime_perf" "t_r16_acr_tcp_rbuf") skip)
+      (lib-steps "4" 240 st (list "t_w9e_tls_perf") skip)
+      ;; Completion-based io_uring stream I/O (multishot RECV + provided buffers, batched SEND), then io_uring Phase 2
+      ;; multishot ACCEPT + coalesced submit in fallback mode under qemu (T66_REQUIRE_ACCEPT=0, so a missing ring falls
+      ;; back to epoll inside the fixture instead of failing); the strict required run is covered on x86-64.
+      (list (lib-step "t60_acr_uring_pbuf" "4" 240 nil uring " io_uring=1" skip)
+            (lib-step "t66_acr_uring_p2" "4" 240 nil (list (cons "ALIEN_ACR_IO_URING" "1") (cons "T66_REQUIRE_ACCEPT" "0"))
+              " io_uring=1" skip))
+      ;; pfold's reduction tree must not depend on the worker count; spawn rejects improper argument lists.
+      (lib-steps "4" 180 nil (list "t_r48_acr_pfold_tree_spawn_args") skip)
+      (lib-steps "1" 180 nil (list "t_r48_acr_pfold_tree_spawn_args") " W=1")
+      ;; M4 TLS single-owner state, one-shot split, trust fail-closed and X25519MLKEM768 interop.
+      (lib-steps "2" 600 st (list "t_m4_tls_hardening") skip))))
+
+;; Suite steps 3 of 3: DWARF/caps, dw.lakehouse, Wave 10..14 runtime fixtures and their tier/worker/env variants. Each
+;; multi-row fixture group reports one no-CLI skip on its first row.
+(def- a64-steps-waves () -> (list any)
+  (let* ((st (list "--strict-types"))
+         (st2 (list "--strict-types" "-O2"))
+         (o2 (list "-O2"))
+         (o2-64k (list "-O2" "--gc-size" "65536"))
+         (tc0 (list (cons "ALIEN_ACR_TC_CACHE" "0")))
+         (uring (list (cons "ALIEN_ACR_IO_URING" "1")))
+         (send-all (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_URING_SEND_ALL" "1")))
+         (epoll (list (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "0")))
+         (rss (list (cons "ALIEN_ACR_NURSERY_MAX" nil) (cons "ALIEN_ACR_NURSERY_KB" "16") (cons "ALIEN_ACR_SLAB" "1")
+                    (cons "ALIEN_ACR_GUARD_PAGES" "0")))
+         (t71 (list (cons "T71_FANOUT_N" "10000") (cons "T71_KILL_ROUNDS" "12")))
+         (t72 (list (cons "T72_RACES" "120") (cons "T72_OVERFLOW_N" "15000") (cons "T72_PARK_ROUNDS" "120")
+                    (cons "T72_KILL_ROUNDS" "24") (cons "T72_SCALE_ITERS" "10000000") (cons "T72_BURN_REPS" "6")))
+         (t74 (list (cons "T74_RPC_ITERS" "300") (cons "T74_CHURN_DRIVERS" "4") (cons "T74_CHURN_BATCH" "16")
+                    (cons "T74_KC_ROUNDS" "12")))
+         (hooks (list (cons "ALIEN_ACR_TEST_HOOKS" "1")))
+         (quiet nil)
+         (skip ""))
+    (append
+      ;; --acr -g DWARF 4 / CFI / .symtab, the --caps matrix and --check-contracts under qemu-aarch64.
+      (list (list 'dwarf))
+      ;; dw.lakehouse: S3 reply framing and lost-CAS Raft catalog commits; per-attempt nonces and strict S3 field lines.
+      (lib-steps "4" 240 nil (list "t_r105_dw_lakehouse_cas_http") skip)
+      (lib-steps "1" 240 nil (list "t_r105_dw_lakehouse_cas_http") " W=1")
+      (lib-steps "4" 240 nil (list "t_r107_dw_lakehouse_nonce_http") skip)
+      (lib-steps "1" 240 nil (list "t_r107_dw_lakehouse_nonce_http") " W=1")
+      (lib-steps "4" 240 st (list "t62_acr_hw_aead_tls_psk") skip)
+      ;; TLS_AES_256_GCM_SHA384, ML-DSA CertificateVerify and default X25519MLKEM768 (pure + live OpenSSL).
+      (lib-steps "4" 600 st (list "t63_acr_tls_aes256_mldsa_pq") skip)
+      ;; Wave 10A: old-gen slab pool + inline preemption fast path + ALIEN_ACR_OLD_POOL_CAP=0 parity.
+      (list (lib-step "t65_acr_oldgen_pool_inline_poll" "4" 180 nil nil "" skip)
+            (lib-step "t65_acr_oldgen_pool_inline_poll" "1" 180 nil (list (cons "ALIEN_ACR_OLD_POOL_CAP" "0")) " old-pool=0"
+              " old-pool=0"))
+      (lib-steps "4" 180 nil (list "t_r52_acr_fut_reclaim") skip)
+      (lib-steps "1" 180 nil (list "t_r52_acr_fut_reclaim") " W=1")
+      ;; Wave 10G: message-node magazines + idle-trim hysteresis, pooled io_uring staging, vDSO clock;
+      ;; io_uring=1 SEND_ALL=1 (staging checks [SKIP] without a ring) and the both-caps-0 fallback.
+      (list (lib-step "t67_acr_msg_mag_uring_send" "4" 240 nil send-all " io_uring=1" skip)
+            (lib-step "t67_acr_msg_mag_uring_send" "1" 240 nil
+              (append send-all (list (cons "ALIEN_ACR_URING_SEND_POOL_CAP" "0") (cons "ALIEN_ACR_MSG_POOL_CAP" "0")
+                                     (cons "T67_POOL0" "1")))
+              " pool=0" " pool=0"))
+      ;; Wave 11E: gRPC bidi/interceptors/health, HTTP/HTTPS-PSK/H2 pool, durable Raft WAL and membership.
+      (lib-steps "4" 180 st (list "t_w11e_grpc_bidi_health" "t_w11e_http_pool_psk" "t_w11e_raft_wal_membership") skip)
+      ;; Wave 11B: pre-spawn old-gen pool cap (N4) and the zero-GC stack-detached barrier wake restore.
+      (lib-steps "4" 240 nil (list "t_w11b_scale_wake_n4") skip)
+      (lib-steps "1" 240 nil (list "t_w11b_scale_wake_n4") " W=1")
+      ;; Wave 11C: both optimization tiers and worker counts, plus each independent disable switch.
+      (list (w11c-step "live" "1" "-O1" skip) (w11c-step "live" "4" "-O1" quiet) (w11c-step "live" "1" "-O2" quiet)
+            (w11c-step "live" "4" "-O2" quiet) (w11c-step "epoll" "1" "-O2" quiet) (w11c-step "epoll" "4" "-O2" quiet)
+            (w11c-step "default" "1" "-O2" quiet) (w11c-step "default" "4" "-O2" quiet)
+            (w11c-step "UDP off" "1" "-O2" quiet) (w11c-step "UDP off" "4" "-O2" quiet)
+            (w11c-step "ZC off" "1" "-O2" quiet) (w11c-step "ZC off" "4" "-O2" quiet)
+            (w11c-step "both off" "1" "-O2" quiet) (w11c-step "both off" "4" "-O2" quiet))
+      (lib-steps "4" 120 nil (list "t_perf_acr_http_home_rr") skip)
+      ;; The cron, protobuf and dwarf_line switches whose x86-64 dispatch restores a temp between
+      ;; the table load and `jmp r11`, compiled and run under the AArch64 CFG verifier.
+      (lib-steps "4" 240 st (list "t_r98_acr_jtbl_restore") skip)
+      ;; Wave 12B: keep-alive head deltas, direct inline spawn arguments and cold pooled old-gen slabs.
+      (lib-steps "4" 240 nil (list "t_w12b_http_varied_rss") skip)
+      (lib-steps "1" 240 nil (list "t_w12b_http_varied_rss") " W=1")
+      ;; Wave 12C: packed Raft AppendEntries replies, process-local ACR refs, and WAL conflict suffix persistence.
+      (lib-steps "4" 180 st (list "t_w12c_raft_perf") skip)
+      ;; The QUIC stream-accept race on one worker as well as the multi-worker path; peer signals on one worker.
+      (list (lib-step "t_w12e_grpc_h3_psk" "1" 180 st nil " W=1" skip)
+            (lib-step "t_w12e_grpc_h3_psk" "4" 180 st nil " W=4" quiet))
+      (lib-steps "1" 90 st (list "t_w65_peer_signal") skip)
+      ;; Wave 12D: template-delta parked images and native main's lock-free fan-in lane.
+      (lib-steps "4" 240 nil (list "t_w12d_scale_footprint") skip)
+      (lib-steps "1" 240 nil (list "t_w12d_scale_footprint") " W=1")
+      ;; Wave 13A keep-alive response reuse, routers and RFC 9112 rejections (strict, both tiers), then the tree shake.
+      (list (lib-step "t_w13a_http_fast" "4" 180 st nil " W=4" skip)
+            (lib-step "t_w13a_http_fast" "1" 180 st2 nil " W=1" quiet)
+            (lib-step "t_w13a_http_fast" "4" 180 st2 nil " W=4" quiet) (list 'shake)
+            ;; Wave 13E pinned pooled http/https/h2c/h2 dialing; 13D shared-listener epoll and heap reclamation.
+            (lib-step "t_w13e_browser_pool" "4" 240 st nil " W=4" skip)
+            (lib-step "t_w13e_browser_pool" "1" 240 st2 nil " O2 W=1" quiet)
+            (lib-step "t_w13d_linux_scale" "4" 120 nil epoll " epoll W=4" skip)
+            (lib-step "t_w13d_linux_scale" "4" 120 o2-64k epoll " epoll W=4 GC64K" quiet)
+            ;; Wave 13H multiplexed HTTP/3 on one reused client and the streaming response cap.
+            (lib-step "t_w13h_h3_browser_echo" "4" 240 st nil " W=4" skip)
+            (lib-step "t_w13h_h3_browser_echo" "1" 240 st2 nil " W=1" quiet)
+            (lib-step "t_w13h_h3_browser_echo" "4" 240 st2 nil " W=4" quiet)
+            ;; Live-nursery RSS and wake on both tiers, the last with detached TCs under GC64K.
+            (lib-step "t_w14a_rss_scale" "1" 120 st rss " O1 W=1" skip)
+            (lib-step "t_w14a_rss_scale" "4" 120 st2 rss " O2 W=4" quiet)
+            (lib-step "t_w14a_rss_scale" "4" 120 (list "--strict-types" "-O2" "--gc-size" "65536") (append tc0 rss)
+              " O2 W=4 GC64K detached" quiet)
+            ;; t68 keep-alive nursery retention and pid-alive torture; t69 medium strbuf nursery jump and scan parity.
+            (lib-step "t68_acr_keepalive_nursery_pid_alive" "4" 240 nil nil " W=4" skip)
+            (lib-step "t68_acr_keepalive_nursery_pid_alive" "1" 240 o2 tc0 " W=1 tc-cache=0" quiet)
+            (lib-step "t68_acr_keepalive_nursery_pid_alive" "8" 240 o2 nil " W=8" quiet)
+            (lib-step "t69_acr_medium_strbuf_nursery" "4" 240 nil nil " W=4" skip)
+            (lib-step "t69_acr_medium_strbuf_nursery" "1" 240 o2 tc0 " W=1 tc-cache=0" quiet)
+            (lib-step "t69_acr_medium_strbuf_nursery" "4" 240 o2-64k nil " W=4 GC64K" quiet)
+            ;; t70 TCP hazard pins; t71 50k fanout and glane spill; t72 Split Chase-Lev work-stealing races.
+            (lib-step "t70_acr_tcp_pin_close_stress" "4" 240 nil nil " W=4" skip)
+            (lib-step "t70_acr_tcp_pin_close_stress" "8" 240 o2 nil " W=8" quiet)
+            (lib-step "t71_acr_fanout_glane_stress" "4" 240 nil t71 " W=4" skip)
+            (lib-step "t71_acr_fanout_glane_stress" "8" 240 o2 t71 " W=8" quiet)
+            (lib-step "t72_acr_chaselev_steal_stress" "4" 240 nil t72 " W=4" skip)
+            (lib-step "t72_acr_chaselev_steal_stress" "8" 240 o2 t72 " W=8" quiet)
+            ;; t73 1M-slot TCP handle table at W=4, then the 256-worker ceiling at W=96 (silent without build/alien).
+            (lib-step "t73_acr_scale_500k_256w" "4" 240 nil (list (cons "T73_SOCKET_PAIRS" "2500")) " W=4" skip)
+            (list 't73-w96)
+            ;; t74 packed dual-arena ETS, then io_uring single-flight RPC and nursery/slab hysteresis churn.
+            (lib-step "t74_acr_ets_packed" "4" 180 st2 nil " O2 W=4" skip)
+            (lib-step "t74_acr_ets_packed" "4" 180 (list "--strict-types" "-O2" "--gc-size" "65536") nil " O2 W=4 GC64K"
+              quiet)
+            (lib-step "t74_acr_uring_rtt_slab_hyst" "4" 240 nil t74 " W=4" skip)
+            (lib-step "t74_acr_uring_rtt_slab_hyst" "4" 240 o2 t74 " O2 W=4" quiet)
+            (lib-step "t74_acr_uring_rtt_slab_hyst" "8" 240 o2 t74 " O2 W=8" quiet)
+            ;; t75 cap-exempt lifecycle signals under ALIEN_ACR_MAX_MBOX; t76 Issue #7 Wave 2 lifecycle contracts.
+            (lib-step "t75_acr_mbox_lifecycle_signals" "4" 180 o2 nil " O2 W=4" skip)
+            (lib-step "t75_acr_mbox_lifecycle_signals" "4" 180 o2-64k nil " O2 W=4 GC64K" quiet)
+            (lib-step "t76_acr_wave2_lifecycle" "4" 240 nil hooks " W=4" skip)
+            (lib-step "t76_acr_wave2_lifecycle" "4" 240 o2 hooks " O2 W=4" quiet)
+            ;; Wave 14B O(1) chunked QUIC send queue and multi-MiB live QUIC and HTTP/3 streams.
+            (lib-step "t_w14b_quic_tx_chunked" "4" 240 st2 nil " W=4" skip)
+            (lib-step "t_w14b_quic_tx_chunked" "1" 240 st2 nil " W=1" quiet)))))
+
+;; Record a step's action when build/alien is missing (run-suite has already failed the run for it): a no-binfmt_misc
+;; case or a lib row carrying a no-CLI label records its `[SKIP] ... build/alien CLI not found` line, and every other
+;; CLI step passes through silently. Neither consumes a shard slot, so every shard reports the same skips.
+(def- a64-step-nocli ((tly Tally) kind (a (list any))) -> Tally !io
+  (cond
+    ((eq kind 'nobinfmt) (record-skip tly (cat (nth 0 a) " [aarch64 no binfmt_misc]: build/alien CLI not found")))
+    ((and (eq kind 'lib) (stringp (nth 6 a)))
+     (record-skip tly (cat (nth 0 a) (nth 6 a) " [aarch64]: build/alien CLI not found")))
+    (t tly)))
+
+;; Run one suite step: a precompiled `bin` fixture, an `alien --acr` `lib` fixture, a no-binfmt_misc re-exec case or a
+;; named stage. Steps that need build/alien fall back to a64-step-nocli without it.
+(def- run-a64-step ((tly Tally) (acr-comp str) (alien-cli any) (qemu str) (work-dir str) (verbose bool) (step (list any)))
+  -> Tally (!io !fs !exec)
+  (let ((kind (car step))
+        (a (cdr step))
+        (alien-ok (and (not (null alien-cli)) (sh/exec-p alien-cli))))
+    (cond
+      ((eq kind 'bin)
+       (run-a64-case tly acr-comp qemu work-dir (nth 0 a) (nth 1 a)
+         (if (equal (nth 1 a) "O1") "xa-acr-compile-a64-elf-packed" "xa-acr-compile-a64-elf-o2-packed")
+         (nth 2 a) (nth 3 a) (nth 4 a) verbose))
+      ((eq kind 'selftest) (run-a64-selftest tly acr-comp))
+      ((eq kind 'ablation) (run-a64-fairness-ablation tly acr-comp qemu work-dir))
+      ((eq kind 'hooks) (run-a64-hook-negatives tly acr-comp work-dir (hook-negative-cases)))
+      ((eq kind 'dwarf) (run-a64-dwarf-caps tly acr-comp alien-cli qemu))
+      ((eq kind 'shake) (run-a64-tree-shake tly acr-comp alien-cli qemu))
+      ((not alien-ok) (a64-step-nocli tly kind a))
+      ((eq kind 'lib)
+       (run-a64-lib-case tly acr-comp alien-cli qemu (nth 0 a) (nth 1 a) (nth 2 a) verbose (nth 3 a) (nth 4 a) (nth 5 a) nil))
+      ((eq kind 'nobinfmt) (run-a64-lib-case-nobinfmt tly acr-comp alien-cli qemu (nth 0 a) (nth 1 a) verbose))
+      (t (run-a64-t73-w96 tly acr-comp alien-cli qemu work-dir)))))
+
+;; Run every suite step in order, threading the tally.
+(def- run-a64-steps ((tly Tally) (acr-comp str) (alien-cli any) (qemu str) (work-dir str) (verbose bool) (steps (list any)))
+  -> Tally (!io !fs !exec)
+  (if (null steps)
+    tly
+    (run-a64-steps (run-a64-step tly acr-comp alien-cli qemu work-dir verbose (car steps))
+      acr-comp alien-cli qemu work-dir verbose (cdr steps))))
 
 ;; Execute all AArch64 ACR QEMU tests inside work-dir and return 0 iff zero failures occurred.
 (def- run-suite ((opts (map str any)) (work-dir str)) -> i64 (!io !fs !exec !try)
   (let* ((qemu (resolve-qemu (get opts "qemu")))
          (acr-comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
          (alien-cli (resolve-tool (get opts "cli") "alien"))
-         (verbose (get opts "verbose"))
-         (sh-pair (parse-shard-spec (get opts "shard")))
+         (sh-pair (or (parse-shard-spec (get opts "shard")) (cons 0 1)))
          (si (car sh-pair))
          (sn (cdr sh-pair)))
     (cond
@@ -400,833 +611,24 @@
          (print-err "ERROR: build/alien-compiler not found (pass --stock-compiler or --acr-compiler)")
          1))
       (t
-       (let* ((o1 "xa-acr-compile-a64-elf-packed")
-              (o2 "xa-acr-compile-a64-elf-o2-packed")
-              (w1 (list (cons "ALIEN_ACR_WORKERS" "1")))
-              (w2 (list (cons "ALIEN_ACR_WORKERS" "2")))
-              (w4 (list (cons "ALIEN_ACR_WORKERS" "4")))
-              (_sh-msg (if (fx> sn 1)
+       (let* ((_sh-msg (if (fx> sn 1)
                          (print (cat "=== ACR AArch64 shard " (str si) "/" (str sn) " ==="))
                          nil))
               ;; build/alien runs every lib fixture below: without it they would silently drop out of the summary.
               (t0 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                    (mk-tally-shard si sn)
-                    (record-fail (mk-tally-shard si sn) "AArch64 lib fixtures: build/alien CLI not found (pass --cli)"
+                    (mk-tally si sn)
+                    (record-fail (mk-tally si sn) "AArch64 lib fixtures: build/alien CLI not found (pass --cli)"
                                  "the lib fixtures need build/alien and are not run")))
-              (t1 (run-a64-selftest t0 acr-comp))
-              (t2 (run-a64-case t1 acr-comp qemu work-dir "t01_basic_ping_pong" "O1" o1 nil w2 60 verbose))
-              (t3 (run-a64-case t2 acr-comp qemu work-dir "t01_basic_ping_pong" "O2" o2 nil w2 60 verbose))
-              (t4 (run-a64-case t3 acr-comp qemu work-dir "t02_cpu_hog_fairness" "O1" o1 (list "--" "200000000") w1 60 verbose))
-              (t5 (run-a64-case t4 acr-comp qemu work-dir "t02_cpu_hog_fairness" "O2" o2 (list "--" "200000000") w1 60 verbose))
-              (t6 (run-a64-fairness-ablation t5 acr-comp qemu work-dir))
-              (t7 (run-a64-case t6 acr-comp qemu work-dir "t03_forced_budget1_stress" "O1" o1
-                    (list "--gc-size" "65536") (cons (cons "ALIEN_ACR_BUDGET" "1") w2) 90 verbose))
-              (t8 (run-a64-case t7 acr-comp qemu work-dir "t04_recv_match_timers" "O1" o1 nil w2 60 verbose))
-              (t9 (run-a64-case t8 acr-comp qemu work-dir "t05_monitor_crash_isolation" "O1" o1 nil w2 60 verbose))
-              (t10 (run-a64-case t9 acr-comp qemu work-dir "t06_first_class_bclos" "O1" o1 nil w2 60 verbose))
-              (t11 (run-a64-case t10 acr-comp qemu work-dir "t07_multicore_mn_scale" "O1" o1 (list "--" "200") w4 90 verbose))
-              (t12 (run-a64-case t11 acr-comp qemu work-dir "t09_work_stealing" "O1" o1
-                     (list "--" "5000000" "100") (cons (cons "ALIEN_ACR_WORK_STEAL" "1") w4) 90 verbose))
-              (t13 (run-a64-case t12 acr-comp qemu work-dir "t10_pool_fsgsbase_churn" "O1" o1
-                     (list "--" "2000" "500") w2 90 verbose))
-              (t14a (run-a64-case t13 acr-comp qemu work-dir "t11_dirty_io_nonblocking" "O1" o1
-                      (list "--" "20" "100") w1 90 verbose))
-              (t14b (run-a64-case t14a acr-comp qemu work-dir "t_w12a_dio_flock_mir" "O2" o2
-                      (list "--gc-size" "65536") w1 60 verbose))
-              (t14 (run-a64-case t14b acr-comp qemu work-dir "t31_acr_shm_ring_dio" "O1" o1 nil w1 90 verbose))
-              (t15 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t14 acr-comp alien-cli qemu "t12_links_supervisor" "2" 90 verbose)
-                     t14))
-              (t16 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t15 acr-comp alien-cli qemu "t13_tcp_epoll_reactor" "2" 90 verbose)
-                     t15))
-              (t17 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t16 acr-comp alien-cli qemu "t14_kill_during_io" "4" 90 verbose)
-                     t16))
-              (t18 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t17 acr-comp alien-cli qemu "t15_acr_par_future" "4" 90 verbose)
-                     t17))
-              (tslab (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                       (run-a64-lib-case t18 acr-comp alien-cli qemu "t_pmap_adopted_capture" "4" 90 verbose)
-                       (record-skip t18 "t_pmap_adopted_capture [aarch64]: build/alien CLI not found")))
-              (t19 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case tslab acr-comp alien-cli qemu "t16_acr_http" "2" 90 verbose)
-                     tslab))
-              (t20 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t19 acr-comp alien-cli qemu "t17_acr_net_udp_dns_v6" "2" 90 verbose)
-                     t19))
-              (t21 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t20 acr-comp alien-cli qemu "t18_acr_proc_readline" "1" 90 verbose)
-                     t20))
-              (t22 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t21 acr-comp alien-cli qemu "t19_acr_bugs_regress" "2" 90 verbose)
-                     t21))
-              (t23 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t22 acr-comp alien-cli qemu "t_bug_m4_acr_concurrency" "4" 90 verbose)
-                     t22))
-              (t24 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t23 acr-comp alien-cli qemu "t20_acr_hardening_regress" "2" 120 verbose)
-                     t23))
-              (t25 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t24 acr-comp alien-cli qemu "t20_acr_dist_nodes" "4" 90 verbose)
-                     t24))
-              (t26 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t25 acr-comp alien-cli qemu "t21_acr_tls_https" "4" 120 verbose
-                       (list "--strict-types"))
-                     t25))
-              (t27 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t26 acr-comp alien-cli qemu "t22_acr_wave_t7_types" "4" 90 verbose
-                       (list "--strict-types"))
-                     t26))
-              (t28 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t27 acr-comp alien-cli qemu "t21_tc_lifetime_stress" "4" 180 verbose)
-                     t27))
-              (t29 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t28 acr-comp alien-cli qemu "t24_acr_kill_handles_http_regress" "2" 180 verbose)
-                     t28))
-              (t30 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t29 acr-comp alien-cli qemu "t25_reactor_dio_handoff" "2" 120 verbose)
-                     t29))
-              (t31 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t30 acr-comp alien-cli qemu "t26_acr_strict_libs" "2" 120 verbose
-                       (list "--strict-types"))
-                     t30))
-              (t32 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t31 acr-comp alien-cli qemu "t27_recv_match_tco" "4" 120 verbose
-                       (list "--strict-types"))
-                     t31))
-              (t33 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t32 acr-comp alien-cli qemu "t28_acr_tls_ca_p256" "4" 180 verbose
-                       (list "--strict-types"))
-                     t32))
-              (t34 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t33 acr-comp alien-cli qemu "t_huntlib_supervisor" "4" 90 verbose
-                       (list "--strict-types"))
-                     t33))
-              (t35 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t34 acr-comp alien-cli qemu "t_huntlib_net_dns" "4" 90 verbose
-                       (list "--strict-types"))
-                     t34))
-              (t36 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t35 acr-comp alien-cli qemu "t_huntlib_http" "2" 90 verbose)
-                     t35))
-              (t37 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t36 acr-comp alien-cli qemu "t_huntlib_tls" "2" 120 verbose
-                       (list "--strict-types"))
-                     t36))
-              (t38 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t37 acr-comp alien-cli qemu "t_hunta64_guard_frame" "4" 90 verbose)
-                     t37))
-              (t39 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t38 acr-comp alien-cli qemu "t29_acr_ws_https" "4" 180 verbose
-                       (list "--strict-types"))
-                     t38))
-              (t40 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t39 acr-comp alien-cli qemu "t30_acr_dist_v2" "4" 180 verbose
-                       (list "--strict-types"))
-                     t39))
-              (t41 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t40 acr-comp alien-cli qemu "t_hunt2a_kill_io_hang" "4" 90 verbose)
-                     t40))
-              (t42 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t41 acr-comp alien-cli qemu "t_hunt2a_kill_read_hang" "4" 90 verbose)
-                     t41))
-              (t43 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t42 acr-comp alien-cli qemu "t_hunt2b_http_te_token" "2" 90 verbose
-                       (list "--strict-types"))
-                     t42))
-              (t44 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t43 acr-comp alien-cli qemu "t_hunt2b_tls_empty_ca" "2" 120 verbose
-                       (list "--strict-types"))
-                     t43))
-              (t45 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t44 acr-comp alien-cli qemu "t_hunt2b_tls_sni_crlf" "2" 90 verbose
-                       (list "--strict-types"))
-                     t44))
-              (t46 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t45 acr-comp alien-cli qemu "t_hunt2b_tls_san_ipv6_dns" "2" 120 verbose
-                       (list "--strict-types"))
-                     t45))
-              (t47 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t46 acr-comp alien-cli qemu "t_hunt2b_tls_chain_time" "2" 120 verbose
-                       (list "--strict-types"))
-                     t46))
-              (t48 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t47 acr-comp alien-cli qemu "t_hunt3a_refcount_cap" "4" 90 verbose)
-                     t47))
-              (t49 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t48 acr-comp alien-cli qemu "t_hunt3a_ws_close_code" "4" 90 verbose)
-                     t48))
-              (t50 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t49 acr-comp alien-cli qemu "t_hunt3b_kill_proc_read" "4" 90 verbose)
-                     t49))
-              (t51 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t50 acr-comp alien-cli qemu "t_hunt4c_x509_usage" "2" 120 verbose
-                       (list "--strict-types"))
-                     t50))
-              (t52 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t51 acr-comp alien-cli qemu "t26_acr_dist_hook_audit" "4" 120 verbose)
-                     t51))
-              (t53 (run-a64-hook-negatives t52 acr-comp work-dir (a64-hook-negative-cases)))
-              (w1-64k (list (cons "ALIEN_ACR_WORKERS" "1") (cons "ALIEN_ACR_STACK_KB" "64")))
-              (t54 (run-a64-case t53 acr-comp qemu work-dir "t27_large_frame_stack_guard" "O1" o1 nil w1-64k 90 verbose))
-              (t55 (run-a64-case t54 acr-comp qemu work-dir "t27_large_frame_stack_guard" "O2" o2 nil w1-64k 90 verbose))
-              (t56 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t55 acr-comp alien-cli qemu "t_hunt14_kill_proc_line" "4" 90 verbose)
-                     t55))
-              (t57 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t56 acr-comp alien-cli qemu "t_hunt14_proc_pgrp" "4" 90 verbose)
-                     t56))
-              (t58 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t57 acr-comp alien-cli qemu "t29_acr_kind_guard_fold" "4" 120 verbose)
-                     t57))
-              (t59 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t58 acr-comp alien-cli qemu "t_r12_acr_kill_handoff" "4" 90 verbose)
-                     t58))
-              (t60 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t59 acr-comp alien-cli qemu "t32_acr_sharded_epoll" "4" 120 verbose
-                       (list "--strict-types"))
-                     t59))
-              (t61 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t60 acr-comp alien-cli qemu "t33_acr_otp_ets_wss" "4" 180 verbose
-                       (list "--strict-types"))
-                     t60))
-              (t62 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t61 acr-comp alien-cli qemu "t34_acr_tls_mtls_aesgcm" "4" 180 verbose
-                       (list "--strict-types"))
-                     t61))
-              (t63 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t62 acr-comp alien-cli qemu "t35_acr_raft_kv" "4" 180 verbose
-                       (list "--strict-types"))
-                     t62))
-              (t64 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t63 acr-comp alien-cli qemu "t40_acr_crdt_swim" "4" 180 verbose
-                       (list "--strict-types"))
-                     t63))
-              (t65 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t64 acr-comp alien-cli qemu "t_hunt_acr_cluster" "4" 180 verbose
-                       (list "--strict-types"))
-                     t64))
-              (t66 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t65 acr-comp alien-cli qemu "t36_acr_h2" "4" 180 verbose
-                       (list "--strict-types"))
-                     t65))
-              (t67 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t66 acr-comp alien-cli qemu "t37_acr_observer" "4" 180 verbose
-                       (list "--strict-types"))
-                     t66))
-              (t67 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t67 acr-comp alien-cli qemu "t_w8g_obs_dns_rebind" "4" 180 verbose
-                       (list "--strict-types"))
-                     t67))
-              (t67 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t67 acr-comp alien-cli qemu "t_w8g_obs_engine_cascade" "4" 180 verbose
-                       (list "--strict-types"))
-                     t67))
-              (t67 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t67 acr-comp alien-cli qemu "t_w8h_obs_engine_restart" "4" 180 verbose
-                       (list "--strict-types"))
-                     t67))
-              (t68 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t67 acr-comp alien-cli qemu "t_hunt_acr_rt" "4" 120 verbose)
-                     t67))
-              (t69 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t68 acr-comp alien-cli qemu "t39_acr_chaos" "4" 120 verbose
-                       (list "--strict-types"))
-                     t68))
-              (t70 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t69 acr-comp alien-cli qemu "t41_acr_wire_drivers" "4" 180 verbose
-                       (list "--strict-types"))
-                     t69))
-              (t71 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags-env t70 acr-comp alien-cli qemu "t42_acr_sessions" "4" 120 verbose
-                       (list "--strict-types") (list (cons "ALIEN_ACR_MAX_LIVE" "256")) " MAX_LIVE=256")
-                     t70))
-              (t72a (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t71 acr-comp alien-cli qemu "t38_acr_quic_h3" "4" 180 verbose
-                        (list "--strict-types"))
-                      t71))
-              (t72 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t72a acr-comp alien-cli qemu "t63_acr_quic_rfc9001" "4" 180 verbose
-                       (list "--strict-types"))
-                     t72a))
-              (t72b (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t72 acr-comp alien-cli qemu "t64_acr_quic_pq_hw_aead" "4" 240 verbose
-                        (list "--strict-types"))
-                      t72))
-              (t72c (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t72b acr-comp alien-cli qemu "t_w11d_quic_gso_qpack_ku" "4" 240 verbose
-                        (list "--strict-types"))
-                      t72b))
-              (t73 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t72c acr-comp alien-cli qemu "t45_acr_hot_reload" "4" 180 verbose
-                       (list "--strict-types"))
-                     t72c))
-              (t74 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags-env t73 acr-comp alien-cli qemu "t46_acr_rt_qos" "4" 180 verbose
-                       (list "--acr-rt-qos" "--strict-types")
-                       (list (cons "T46_EXPECT" "flag") (cons "ALIEN_ACR_RT_QOS" ""))
-                       " --acr-rt-qos")
-                     t73))
-              (t75 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags-env t74 acr-comp alien-cli qemu "t46_acr_rt_qos" "4" 180 verbose
-                       (list "--strict-types")
-                       (list (cons "T46_EXPECT" "env") (cons "ALIEN_ACR_RT_QOS" "1"))
-                       " env")
-                     t74))
-              (t76 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t75 acr-comp alien-cli qemu "t_hunt_acr_libs_w2" "4" 180 verbose
-                       (list "--strict-types"))
-                     t75))
-              (t77 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t76 acr-comp alien-cli qemu "t31_acr_slab_sim" "4" 180 verbose)
-                     (record-skip t76 "t31_acr_slab_sim [aarch64]: build/alien CLI not found")))
-              (t77 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t77 acr-comp alien-cli qemu "t50_acr_fanout_stack_detach" "4" 180 verbose)
-                     (record-skip t77 "t50_acr_fanout_stack_detach [aarch64]: build/alien CLI not found")))
-              (t78 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t77 acr-comp alien-cli qemu "t47_acr_grpc_h2_tls" "4" 180 verbose
-                       (list "--strict-types"))
-                     (record-skip t77 "t47_acr_grpc_h2_tls [aarch64]: build/alien CLI not found")))
-              (t78i (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t78 acr-comp alien-cli qemu "t_r16_acr_grpc_handler_isolation" "4" 180 verbose
-                        (list "--strict-types"))
-                      (record-skip t78 "t_r16_acr_grpc_handler_isolation [aarch64]: build/alien CLI not found")))
-              (t79 (run-a64-case t78i acr-comp qemu work-dir "t_r13_acr_switch_par" "O1" o1 nil w4 120 verbose))
-              (t80 (run-a64-case t79 acr-comp qemu work-dir "t_r13_acr_switch_par" "O2" o2
-                     (list "--gc-size" "65536") (cons (cons "ALIEN_ACR_BUDGET" "1") w1) 120 verbose))
-              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t80 acr-comp alien-cli qemu "t_r23_wss_ping_flood" "4" 180 verbose
-                       (list "--strict-types"))
-                     t80))
-              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_r72_ws_fragment_flood" "4" 180 verbose
-                       (list "--strict-types"))
-                     t81))
-              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_r72_ws_handshake_deadline" "4" 180 verbose
-                       (list "--strict-types"))
-                     t81))
-              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_w8f_ws_hardening" "4" 180 verbose
-                       (list "--strict-types"))
-                     t81))
-              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_w8f_h2_ping_leak" "4" 180 verbose
-                       (list "--strict-types"))
-                     t81))
-              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_w9c_h2_coalesce" "4" 180 verbose
-                       (list "--strict-types"))
-                     t81))
-              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_w9f_h2_reuse_pool" "4" 180 verbose
-                       (list "--strict-types"))
-                     t81))
-              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_r66_h2_pool_big_body" "4" 180 verbose
-                       (list "--strict-types"))
-                     t81))
-              (t82 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_r23_pubsub_monitor_churn" "4" 180 verbose
-                       (list "--strict-types"))
-                     t81))
-              (t83 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t82 acr-comp alien-cli qemu "t43_acr_uring_sendfile" "4" 180 verbose
-                       (list "--strict-types"))
-                     (record-skip t82 "t43_acr_uring_sendfile [aarch64]: build/alien CLI not found")))
-              (t84 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t83 acr-comp alien-cli qemu "t_r15_acr_h2_tls_https_sec" "4" 300 verbose
-                       (list "--strict-types"))
-                     (record-skip t83 "t_r15_acr_h2_tls_https_sec [aarch64]: build/alien CLI not found")))
-              (t85 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t84 acr-comp alien-cli qemu "t_r12_acr_perf_ws" "4" 180 verbose
-                       (list "--strict-types"))
-                     t84))
-              (t86 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t85 acr-comp alien-cli qemu "t_r12_acr_net_sup_cluster" "4" 240 verbose
-                       (list "--strict-types"))
-                     t85))
-              (t87 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t86 acr-comp alien-cli qemu "t48_acr_http_fastpath" "4" 180 verbose
-                       (list "--strict-types"))
-                     (record-skip t86 "t48_acr_http_fastpath [aarch64]: build/alien CLI not found")))
-              (t88 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t87 acr-comp alien-cli qemu "t54_acr_dio_hol_isolation" "4" 180 verbose nil)
-                     (record-skip t87 "t54_acr_dio_hol_isolation [aarch64]: build/alien CLI not found")))
-              (t89 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t88 acr-comp alien-cli qemu "t55_acr_proto_hotpath" "4" 180 verbose
-                       (list "--strict-types"))
-                     (record-skip t88 "t55_acr_proto_hotpath [aarch64]: build/alien CLI not found")))
-              (t90 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t89 acr-comp alien-cli qemu "t57_acr_wire_raft_perf" "4" 180 verbose
-                       (list "--strict-types"))
-                     (record-skip t89 "t57_acr_wire_raft_perf [aarch64]: build/alien CLI not found")))
-              (t91 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t90 acr-comp alien-cli qemu "t51_acr_churn_fastpath" "4" 180 verbose nil)
-                     (record-skip t90 "t51_acr_churn_fastpath [aarch64]: build/alien CLI not found")))
-              (t92 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t91 acr-comp alien-cli qemu "t53_acr_tls_crypto_perf" "4" 240 verbose
-                       (list "--strict-types"))
-                     (record-skip t91 "t53_acr_tls_crypto_perf [aarch64]: build/alien CLI not found")))
-              (t93 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t92 acr-comp alien-cli qemu "t_hunt_acr_w3" "4" 240 verbose
-                       (list "--strict-types"))
-                     (record-skip t92 "t_hunt_acr_w3 [aarch64]: build/alien CLI not found")))
-              (t94 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags-env t93 acr-comp alien-cli qemu "t56_acr_io_uring_reactor" "4" 120 verbose
-                       nil (list (cons "ALIEN_ACR_IO_URING" "1") (cons "T56_REQUIRE_URING" "0")
-                                 (cons "T56_PROBE_ONLY" "0") (cons "T56_MIGRATE" "0")
-                                 (cons "ALIEN_ACR_TEST_URING_GEN" "2147483645")
-                                 (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" "0")) " io_uring=1")
-                     (record-skip t93 "t56_acr_io_uring_reactor [aarch64]: build/alien CLI not found")))
-              (t95 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t94 acr-comp alien-cli qemu "t52_acr_timers_mbox_scale" "4" 180 verbose nil)
-                     (record-skip t94 "t52_acr_timers_mbox_scale [aarch64]: build/alien CLI not found")))
-              (t96 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t95 acr-comp alien-cli qemu "t44_acr_linear_send" "4" 180 verbose
-                       (list "--strict-types"))
-                     (record-skip t95 "t44_acr_linear_send [aarch64]: build/alien CLI not found")))
-              (t97 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t96 acr-comp alien-cli qemu "t_r14_acr_fanout_churn" "4" 120 verbose)
-                     (record-skip t96 "t_r14_acr_fanout_churn [aarch64]: build/alien CLI not found")))
-              (t98 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t97 acr-comp alien-cli qemu "t_r15_acr_timer_handoff_race" "4" 120 verbose)
-                     (record-skip t97 "t_r15_acr_timer_handoff_race [aarch64]: build/alien CLI not found")))
-              (t99 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t98 acr-comp alien-cli qemu "t_r15_acr_http_churn_rss" "4" 180 verbose)
-                     (record-skip t98 "t_r15_acr_http_churn_rss [aarch64]: build/alien CLI not found")))
-              (t100 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t99 acr-comp alien-cli qemu "t_r15_acr_readfile_pipe_fifo" "4" 120 verbose
-                        (list "--strict-types"))
-                      (record-skip t99 "t_r15_acr_readfile_pipe_fifo [aarch64]: build/alien CLI not found")))
-              (t101 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t100 acr-comp alien-cli qemu "t49_acr_reactor_inline_timers" "4" 180 verbose)
-                      (record-skip t100 "t49_acr_reactor_inline_timers [aarch64]: build/alien CLI not found")))
-              (t102 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t101 acr-comp alien-cli qemu "t58_acr_http_crown" "4" 180 verbose)
-                      (record-skip t101 "t58_acr_http_crown [aarch64]: build/alien CLI not found")))
-              (t103 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t102 acr-comp alien-cli qemu "t_r16_acr_remset_detach_and_w4g" "4" 180 verbose
-                        (list "--strict-types"))
-                      (record-skip t102 "t_r16_acr_remset_detach_and_w4g [aarch64]: build/alien CLI not found")))
-              (t104 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t103 acr-comp alien-cli qemu "t59_acr_ring_handoff" "4" 180 verbose)
-                      (record-skip t103 "t59_acr_ring_handoff [aarch64]: build/alien CLI not found")))
-              (t105 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t104 acr-comp alien-cli qemu "t27_curve_square_vectors" "4" 120 verbose
-                        (list "--strict-types"))
-                      (record-skip t104 "t27_curve_square_vectors [aarch64]: build/alien CLI not found")))
-              (t106 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t105 acr-comp alien-cli qemu "t_r28_acr_idle_reclaim" "4" 180 verbose)
-                      (record-skip t105 "t_r28_acr_idle_reclaim [aarch64]: build/alien CLI not found")))
-              (t107 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t106 acr-comp alien-cli qemu "t56_acr_https_security" "4" 240 verbose
-                        (list "--strict-types"))
-                      (record-skip t106 "t56_acr_https_security [aarch64]: build/alien CLI not found")))
-              ;; The 16 KiB future-block VMA leak (Neon d30c73bc HIGH-3) only reproduces on AArch64.
-              (t108 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t107 acr-comp alien-cli qemu "t_r16_iouring_shutwr_udp_rebind" "4" 180 verbose)
-                      (record-skip t107 "t_r16_iouring_shutwr_udp_rebind [aarch64]: build/alien CLI not found")))
-              (t109 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t108 acr-comp alien-cli qemu "t_r42_acr_https_linger_close" "4" 180 verbose
-                        (list "--strict-types"))
-                      (record-skip t108 "t_r42_acr_https_linger_close [aarch64]: build/alien CLI not found")))
-              (t110 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t109 acr-comp alien-cli qemu "t_r42_acr_https_gate_stress" "4" 240 verbose
-                        (list "--strict-types"))
-                      (record-skip t109 "t_r42_acr_https_gate_stress [aarch64]: build/alien CLI not found")))
-              (t111 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t110 acr-comp alien-cli qemu "t_r45_acr_https_tiny_records" "4" 240 verbose
-                        (list "--strict-types"))
-                      (record-skip t110 "t_r45_acr_https_tiny_records [aarch64]: build/alien CLI not found")))
-              (t112 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags-env t111 acr-comp alien-cli qemu "t_r47_acr_uring_close_release" "4" 180
-                        verbose nil (list (cons "ALIEN_ACR_IO_URING" "1")) " io_uring=1")
-                      (record-skip t111 "t_r47_acr_uring_close_release [aarch64]: build/alien CLI not found")))
-              (t113 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t112 acr-comp alien-cli qemu "t_r16_acr_madvise_inward" "4" 180 verbose)
-                      (record-skip t112 "t_r16_acr_madvise_inward [aarch64]: build/alien CLI not found")))
-              ;; Self re-exec on a host without binfmt_misc: env exits 126, not 127, and the fixture must try qemu.
-              (t114 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-nobinfmt t113 acr-comp alien-cli qemu "t_r16_acr_madvise_inward" 180 verbose)
-                      (record-skip t113 "t_r16_acr_madvise_inward [aarch64 no binfmt_misc]: build/alien CLI not found")))
-              (t115 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-nobinfmt t114 acr-comp alien-cli qemu "t_r28_acr_idle_reclaim" 180 verbose)
-                      (record-skip t114 "t_r28_acr_idle_reclaim [aarch64 no binfmt_misc]: build/alien CLI not found")))
-              (t116 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t115 acr-comp alien-cli qemu "t_w9d_cblk_msg_leak" "4" 180 verbose)
-                      (record-skip t115 "t_w9d_cblk_msg_leak [aarch64]: build/alien CLI not found")))
-              (t117 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t116 acr-comp alien-cli qemu "t_w9b_runtime_perf" "4" 180 verbose)
-                      (record-skip t116 "t_w9b_runtime_perf [aarch64]: build/alien CLI not found")))
-              ;; Per-worker TCP receive scratch regions: isolation across workers, parks, host threads and sizes.
-              (t118 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t117 acr-comp alien-cli qemu "t_r16_acr_tcp_rbuf" "4" 180 verbose)
-                      (record-skip t117 "t_r16_acr_tcp_rbuf [aarch64]: build/alien CLI not found")))
-              (t119 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t118 acr-comp alien-cli qemu "t_w9e_tls_perf" "4" 240 verbose
-                        (list "--strict-types"))
-                      (record-skip t118 "t_w9e_tls_perf [aarch64]: build/alien CLI not found")))
-              ;; Completion-based io_uring stream I/O (multishot RECV + provided buffers, batched SEND).
-              (t120 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags-env t119 acr-comp alien-cli qemu "t60_acr_uring_pbuf" "4" 240
-                        verbose nil (list (cons "ALIEN_ACR_IO_URING" "1")) " io_uring=1")
-                      (record-skip t119 "t60_acr_uring_pbuf [aarch64]: build/alien CLI not found")))
-              ;; io_uring Phase 2 multishot ACCEPT + coalesced submit: fallback mode under qemu
-              ;; (T66_REQUIRE_ACCEPT=0, so a missing ring falls back to epoll inside the
-              ;; fixture instead of failing); the strict required run is covered on x86-64.
-              (t120b (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                       (run-a64-lib-case-flags-env t120 acr-comp alien-cli qemu "t66_acr_uring_p2" "4" 240
-                         verbose nil (list (cons "ALIEN_ACR_IO_URING" "1")
-                                           (cons "T66_REQUIRE_ACCEPT" "0")) " io_uring=1")
-                       (record-skip t120 "t66_acr_uring_p2 [aarch64]: build/alien CLI not found")))
-              ;; pfold's reduction tree must not depend on the worker count; spawn rejects improper argument lists.
-              (t121 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t120b acr-comp alien-cli qemu "t_r48_acr_pfold_tree_spawn_args" "4" 180 verbose)
-                      (record-skip t120b "t_r48_acr_pfold_tree_spawn_args [aarch64]: build/alien CLI not found")))
-              (t122 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t121 acr-comp alien-cli qemu "t_r48_acr_pfold_tree_spawn_args" "1" 180 verbose)
-                      (record-skip t121 "t_r48_acr_pfold_tree_spawn_args W=1 [aarch64]: build/alien CLI not found")))
-              ;; M4 TLS single-owner state, one-shot split, trust fail-closed and X25519MLKEM768 interop.
-              (t123 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t122 acr-comp alien-cli qemu "t_m4_tls_hardening" "2" 600 verbose
-                        (list "--strict-types"))
-                      (record-skip t122 "t_m4_tls_hardening [aarch64]: build/alien CLI not found")))
-              ;; --acr -g DWARF 4 / CFI / .symtab, the --caps matrix and --check-contracts under qemu-aarch64.
-              (t124 (run-a64-dwarf-caps t123 acr-comp alien-cli qemu))
-              ;; dw.lakehouse: S3 reply framing, and Raft catalog commits whose CAS reply is lost settle to the outcome.
-              (t125 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t124 acr-comp alien-cli qemu "t_r105_dw_lakehouse_cas_http" "4" 240 verbose)
-                      (record-skip t124 "t_r105_dw_lakehouse_cas_http [aarch64]: build/alien CLI not found")))
-              (t126 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t125 acr-comp alien-cli qemu "t_r105_dw_lakehouse_cas_http" "1" 240 verbose)
-                      (record-skip t125 "t_r105_dw_lakehouse_cas_http W=1 [aarch64]: build/alien CLI not found")))
-              ;; dw.lakehouse: per-attempt nonces keep concurrent identical commits apart; strict S3 field lines.
-              (t127 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t126 acr-comp alien-cli qemu "t_r107_dw_lakehouse_nonce_http" "4" 240 verbose)
-                      (record-skip t126 "t_r107_dw_lakehouse_nonce_http [aarch64]: build/alien CLI not found")))
-              (t128 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t127 acr-comp alien-cli qemu "t_r107_dw_lakehouse_nonce_http" "1" 240 verbose)
-                      (record-skip t127 "t_r107_dw_lakehouse_nonce_http W=1 [aarch64]: build/alien CLI not found")))
-              (t129 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t128 acr-comp alien-cli qemu "t62_acr_hw_aead_tls_psk" "4" 240 verbose
-                        (list "--strict-types"))
-                      (record-skip t128 "t62_acr_hw_aead_tls_psk [aarch64]: build/alien CLI not found")))
-              ;; TLS_AES_256_GCM_SHA384, ML-DSA CertificateVerify and default X25519MLKEM768 (pure + live OpenSSL).
-              (t129b (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                       (run-a64-lib-case-flags t129 acr-comp alien-cli qemu "t63_acr_tls_aes256_mldsa_pq" "4" 600 verbose
-                         (list "--strict-types"))
-                       (record-skip t129 "t63_acr_tls_aes256_mldsa_pq [aarch64]: build/alien CLI not found")))
-              ;; Wave 10A: old-gen slab pool + inline preemption fast path + ALIEN_ACR_OLD_POOL_CAP=0 parity.
-              (t130 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t129b acr-comp alien-cli qemu "t65_acr_oldgen_pool_inline_poll" "4" 180 verbose)
-                      (record-skip t129b "t65_acr_oldgen_pool_inline_poll [aarch64]: build/alien CLI not found")))
-              (t131 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags-env t130 acr-comp alien-cli qemu "t65_acr_oldgen_pool_inline_poll" "1" 180
-                        verbose nil (list (cons "ALIEN_ACR_OLD_POOL_CAP" "0")) " old-pool=0")
-                      (record-skip t130 "t65_acr_oldgen_pool_inline_poll old-pool=0 [aarch64]: build/alien CLI not found")))
-              (t132 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t131 acr-comp alien-cli qemu "t_r52_acr_fut_reclaim" "4" 180 verbose)
-                      (record-skip t131 "t_r52_acr_fut_reclaim [aarch64]: build/alien CLI not found")))
-              (t133 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t132 acr-comp alien-cli qemu "t_r52_acr_fut_reclaim" "1" 180 verbose)
-                      (record-skip t132 "t_r52_acr_fut_reclaim W=1 [aarch64]: build/alien CLI not found")))
-              ;; Wave 10G: message-node magazines + idle-trim hysteresis, pooled io_uring staging, vDSO clock;
-              ;; io_uring=1 SEND_ALL=1 (staging checks [SKIP] without a ring) and the both-caps-0 fallback.
-              (t134 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags-env t133 acr-comp alien-cli qemu "t67_acr_msg_mag_uring_send" "4" 240
-                        verbose nil (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_URING_SEND_ALL" "1"))
-                        " io_uring=1")
-                      (record-skip t133 "t67_acr_msg_mag_uring_send [aarch64]: build/alien CLI not found")))
-              (t135 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags-env t134 acr-comp alien-cli qemu "t67_acr_msg_mag_uring_send" "1" 240
-                        verbose nil (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_URING_SEND_ALL" "1")
-                                          (cons "ALIEN_ACR_URING_SEND_POOL_CAP" "0") (cons "ALIEN_ACR_MSG_POOL_CAP" "0")
-                                          (cons "T67_POOL0" "1"))
-                        " pool=0")
-                      (record-skip t134 "t67_acr_msg_mag_uring_send pool=0 [aarch64]: build/alien CLI not found")))
-              ;; Wave 11E: gRPC bidi/interceptors/health, HTTP/HTTPS-PSK/H2 pool, durable Raft WAL & §6 membership.
-              (t136 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t135 acr-comp alien-cli qemu "t_w11e_grpc_bidi_health" "4" 180 verbose
-                        (list "--strict-types"))
-                      (record-skip t135 "t_w11e_grpc_bidi_health [aarch64]: build/alien CLI not found")))
-              (t137 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t136 acr-comp alien-cli qemu "t_w11e_http_pool_psk" "4" 180 verbose
-                        (list "--strict-types"))
-                      (record-skip t136 "t_w11e_http_pool_psk [aarch64]: build/alien CLI not found")))
-              (t138 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t137 acr-comp alien-cli qemu "t_w11e_raft_wal_membership" "4" 180 verbose
-                        (list "--strict-types"))
-                      (record-skip t137 "t_w11e_raft_wal_membership [aarch64]: build/alien CLI not found")))
-              ;; Wave 11B: pre-spawn old-gen pool cap (N4) and the zero-GC stack-detached barrier wake restore.
-              (t139 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t138 acr-comp alien-cli qemu "t_w11b_scale_wake_n4" "4" 240 verbose)
-                      (record-skip t138 "t_w11b_scale_wake_n4 [aarch64]: build/alien CLI not found")))
-              (t140 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t139 acr-comp alien-cli qemu "t_w11b_scale_wake_n4" "1" 240 verbose)
-                      (record-skip t139 "t_w11b_scale_wake_n4 W=1 [aarch64]: build/alien CLI not found")))
-              ;; Wave 11C: io_uring Phase 3 opt-in multishot UDP & SEND_ZC cells.
-              (t141 (run-a64-w11c t140 acr-comp alien-cli qemu verbose (a64-w11c-cells)))
-              (t142 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t141 acr-comp alien-cli qemu "t_perf_acr_http_home_rr" "4" 120 verbose)
-                      (record-skip t141 "t_perf_acr_http_home_rr [aarch64]: build/alien CLI not found")))
-              ;; The cron, protobuf and dwarf_line switches whose x86-64 dispatch restores a temp between
-              ;; the table load and `jmp r11`, compiled and run under the AArch64 CFG verifier.
-              (t143 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t142 acr-comp alien-cli qemu "t_r98_acr_jtbl_restore" "4" 240 verbose
-                        (list "--strict-types"))
-                      (record-skip t142 "t_r98_acr_jtbl_restore [aarch64]: build/alien CLI not found")))
-              ;; Wave 12B: keep-alive head deltas, direct inline spawn arguments and cold pooled old-gen slabs.
-              (t144 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t143 acr-comp alien-cli qemu "t_w12b_http_varied_rss" "4" 240 verbose)
-                      (record-skip t143 "t_w12b_http_varied_rss [aarch64]: build/alien CLI not found")))
-              (t145 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t144 acr-comp alien-cli qemu "t_w12b_http_varied_rss" "1" 240 verbose)
-                      (record-skip t144 "t_w12b_http_varied_rss W=1 [aarch64]: build/alien CLI not found")))
-              ;; Wave 12C: packed Raft AppendEntries replies, process-local ACR refs, and WAL conflict suffix persistence.
-              (t146 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case-flags t145 acr-comp alien-cli qemu "t_w12c_raft_perf" "4" 180 verbose
-                        (list "--strict-types"))
-                      (record-skip t145 "t_w12c_raft_perf [aarch64]: build/alien CLI not found")))
-              (t147 (run-a64-w12e t146 acr-comp alien-cli qemu verbose))
-              (t148 (run-a64-w65 t147 acr-comp alien-cli qemu verbose))
-              ;; Wave 12D: template-delta parked images and native main's lock-free fan-in lane.
-              (t149 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t148 acr-comp alien-cli qemu "t_w12d_scale_footprint" "4" 240 verbose)
-                      (record-skip t148 "t_w12d_scale_footprint [aarch64]: build/alien CLI not found")))
-              (t150 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                      (run-a64-lib-case t149 acr-comp alien-cli qemu "t_w12d_scale_footprint" "1" 240 verbose)
-                      (record-skip t149 "t_w12d_scale_footprint W=1 [aarch64]: build/alien CLI not found")))
-              (t151 (run-a64-w13a t150 acr-comp alien-cli qemu verbose))
-              (t152 (run-a64-tree-shake t151 acr-comp alien-cli qemu))
-              (t153 (run-a64-w13e t152 acr-comp alien-cli qemu verbose))
-              (t154 (run-a64-w13d t153 acr-comp alien-cli qemu verbose))
-              (t155 (run-a64-w13h t154 acr-comp alien-cli qemu verbose))
-              (t156 (run-a64-w14a t155 acr-comp alien-cli qemu verbose))
-              (t157 (run-a64-t68 t156 acr-comp alien-cli qemu verbose))
-              (t158 (run-a64-t69 t157 acr-comp alien-cli qemu verbose))
-              (t159 (run-a64-t70 t158 acr-comp alien-cli qemu verbose))
-              (t160 (run-a64-t71 t159 acr-comp alien-cli qemu verbose))
-              (t161 (run-a64-t72 t160 acr-comp alien-cli qemu verbose))
-              (t162 (run-a64-t73 t161 acr-comp alien-cli qemu work-dir verbose))
-              (t163 (run-a64-t74 t162 acr-comp alien-cli qemu verbose))
-              (t164 (run-a64-t74-uring t163 acr-comp alien-cli qemu verbose))
-              (t165 (run-a64-t75 t164 acr-comp alien-cli qemu verbose))
-              (t166 (run-a64-t76 t165 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w14b t166 acr-comp alien-cli qemu verbose)))
+              (final (run-a64-steps t0 acr-comp alien-cli qemu work-dir (get opts "verbose")
+                       (append (a64-steps-core) (a64-steps-mid) (a64-steps-waves)))))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary"
-                     (if (fx> sn 1) (cat " [shard " (str si) "/" (str sn) ", total-slots=" (str (at final 3)) "]") "")
+                     (if (fx> sn 1) (cat " [shard " (str si) "/" (str sn) ", total-slots=" (str (at final 4)) "]") "")
                      ": PASS=" (str (at final 0)) " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (and (fx= (at final 1) 0) (fx> (at final 0) 0)) 0 1))))))
 
-;; Cover the QUIC stream-accept race on one worker as well as the multi-worker protocol path.
-(def- run-a64-w12e ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t_w12e_grpc_h3_psk")
-           (flags (list "--strict-types"))
-           (w1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "1" 180 verbose flags nil " W=1")))
-      (run-a64-lib-case-flags-env w1 acr-comp alien-cli qemu name "4" 180 verbose flags nil " W=4"))
-    (record-skip tly "t_w12e_grpc_h3_psk [aarch64]: build/alien CLI not found")))
-
-;; Wave 13H: multiplexed HTTP/3 on one reused client and the streaming response cap, strict at O1 on four workers
-;; and O2 on one worker and four.
-(def- run-a64-w13h ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t_w13h_h3_browser_echo")
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose (list "--strict-types") nil " W=4"))
-           (w1 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 240 verbose (list "--strict-types" "-O2") nil
-                 " W=1")))
-      (run-a64-lib-case-flags-env w1 acr-comp alien-cli qemu name "4" 240 verbose (list "--strict-types" "-O2") nil " W=4"))
-    (record-skip tly "t_w13h_h3_browser_echo [aarch64]: build/alien CLI not found")))
-
-;; Wave 14B: the O(1) chunked QUIC send queue (frame carving, RESET_STREAM, flow credit, linear scaling) and multi-MiB
-;; live QUIC and HTTP/3 streams, strict at O2 on four workers and one.
-(def- run-a64-w14b ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t_w14b_quic_tx_chunked")
-           (w4 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose (list "--strict-types" "-O2") nil
-                 " W=4")))
-      (run-a64-lib-case-flags-env w4 acr-comp alien-cli qemu name "1" 240 verbose (list "--strict-types" "-O2") nil " W=1"))
-    (record-skip tly "t_w14b_quic_tx_chunked [aarch64]: build/alien CLI not found")))
-
-;; Wave 13A: keep-alive response reuse by identity, legacy and typed routers, varied heads and RFC 9112 rejections,
-;; strict at both tiers, on one worker and four.
-(def- run-a64-w13a ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t_w13a_http_fast")
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 180 verbose (list "--strict-types") nil
-                 " W=4"))
-           (w1 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 180 verbose
-                 (list "--strict-types" "-O2") nil " W=1")))
-      (run-a64-lib-case-flags-env w1 acr-comp alien-cli qemu name "4" 180 verbose (list "--strict-types" "-O2") nil
-        " W=4"))
-    (record-skip tly "t_w13a_http_fast [aarch64]: build/alien CLI not found")))
-
-;; Wave 13E: pinned pooled http/https/h2c/h2 dialing (dial-ip vs authority/SNI, TLS pin, partition-key isolation),
-;; strict at O1 on four workers and O2 on one worker.
-(def- run-a64-w13e ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t_w13e_browser_pool")
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose (list "--strict-types") nil
-                 " W=4")))
-      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 240 verbose (list "--strict-types" "-O2") nil
-        " O2 W=1"))
-    (record-skip tly "t_w13e_browser_pool [aarch64]: build/alien CLI not found")))
-
-;; Run shared-listener epoll and heap reclamation with default and explicitly capped nurseries.
-(def- run-a64-w13d ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t_w13d_linux_scale")
-           (env (list (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "0")))
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 120 verbose
-                 nil env " epoll W=4")))
-      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 120 verbose
-        (list "-O2" "--gc-size" "65536") env " epoll W=4 GC64K"))
-    (record-skip tly "t_w13d_linux_scale [aarch64]: build/alien CLI not found")))
-
-;; Run the live-nursery RSS and wake test with strict typing on both optimizer tiers.
-(def- run-a64-w14a ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t_w14a_rss_scale")
-           (env (list (cons "ALIEN_ACR_NURSERY_MAX" nil) (cons "ALIEN_ACR_NURSERY_KB" "16")
-                      (cons "ALIEN_ACR_SLAB" "1") (cons "ALIEN_ACR_GUARD_PAGES" "0")))
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "1" 120 verbose
-                 (list "--strict-types") env " O1 W=1"))
-           (o2 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 120 verbose
-                 (list "--strict-types" "-O2") env " O2 W=4")))
-      (run-a64-lib-case-flags-env o2 acr-comp alien-cli qemu name "4" 120 verbose
-        (list "--strict-types" "-O2" "--gc-size" "65536") (cons (cons "ALIEN_ACR_TC_CACHE" "0") env)
-        " O2 W=4 GC64K detached"))
-    (record-skip tly "t_w14a_rss_scale [aarch64]: build/alien CLI not found")))
-
-;; Run keep-alive nursery retention and the lock-free pid-alive torture on AArch64: O1 at 4 workers, every recv park
-;; detaching its TC at 1 worker, and 8 workers.
-(def- run-a64-t68 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t68_acr_keepalive_nursery_pid_alive")
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil nil " W=4"))
-           (c1 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 240 verbose (list "-O2")
-                 (list (cons "ALIEN_ACR_TC_CACHE" "0")) " W=1 tc-cache=0")))
-      (run-a64-lib-case-flags-env c1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") nil " W=8"))
-    (record-skip tly "t68_acr_keepalive_nursery_pid_alive [aarch64]: build/alien CLI not found")))
-
-;; Run medium-strbuf nursery jump and GC scan-loop parity on AArch64: O1 W=4, O2 W=1 tc-cache=0, and O2 W=4 GC64K.
-(def- run-a64-t69 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t69_acr_medium_strbuf_nursery")
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil nil " W=4"))
-           (c1 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 240 verbose (list "-O2")
-                 (list (cons "ALIEN_ACR_TC_CACHE" "0")) " W=1 tc-cache=0")))
-      (run-a64-lib-case-flags-env c1 acr-comp alien-cli qemu name "4" 240 verbose
-        (list "-O2" "--gc-size" "65536") nil " W=4 GC64K"))
-    (record-skip tly "t69_acr_medium_strbuf_nursery [aarch64]: build/alien CLI not found")))
-
-;; Run TCP hazard-pin close/ABA/kill stress and deferred timeout accuracy on AArch64 (W=4 and W=8).
-(def- run-a64-t70 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t70_acr_tcp_pin_close_stress")
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil nil " W=4")))
-      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") nil " W=8"))
-    (record-skip tly "t70_acr_tcp_pin_close_stress [aarch64]: build/alien CLI not found")))
-
-;; Verify 50k fanout barrier, lazy-armed green fan-in lane FIFO spill, concurrent kill storms, and cap recovery on AArch64.
-(def- run-a64-t71 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t71_acr_fanout_glane_stress")
-           (env (list (cons "T71_FANOUT_N" "10000") (cons "T71_KILL_ROUNDS" "12")))
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4")))
-      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") env " W=8"))
-    (record-skip tly "t71_acr_fanout_glane_stress [aarch64]: build/alien CLI not found")))
-
-;; Verify Split Chase-Lev work-stealing races, overflow spills, Dekker park/wake, scaling, wake latency, and kills on AArch64.
-(def- run-a64-t72 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t72_acr_chaselev_steal_stress")
-           (env (list (cons "T72_RACES" "120") (cons "T72_OVERFLOW_N" "15000")
-                      (cons "T72_PARK_ROUNDS" "120") (cons "T72_KILL_ROUNDS" "24")
-                      (cons "T72_SCALE_ITERS" "10000000") (cons "T72_BURN_REPS" "6")))
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4")))
-      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") env " W=8"))
-    (record-skip tly "t72_acr_chaselev_steal_stress [aarch64]: build/alien CLI not found")))
-
-;; Verify 1M-slot TCP handle table (> 4,096 open sockets, close/ABA) and 256-worker ceiling (W=96) on AArch64.
-(def- run-a64-t73 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (work-dir str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t73_acr_scale_500k_256w")
-           (src "tests/acr/t73_acr_scale_500k_256w.aln")
-           (bin (sh/path-join work-dir "t73_acr_scale_500k_256w_o2_a64"))
-           (env (list (cons "T73_SOCKET_PAIRS" "2500")))
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4")))
-      (if (not (shard-own-p o1))
-        (shard-next o1)
-        (let* ((o1 (shard-next o1))
-               (cc (sh/exec-timeout 180 nil
-                     (list alien-cli "--acr" "-O2" "--target" "aarch64-linux" "--compiler" acr-comp
-                           "--lib-dir" "lib" "--file" src "--bin" bin) "")))
-          (if (not (fx= (at cc 0) 0))
-            (record-fail o1 "t73_acr_scale_500k_256w [aarch64 O2 W=96 compile]"
-              (cat "rc=" (str (at cc 0)) " " (short-diag (at cc 1) (at cc 2))))
-            (let* ((t0 (sys-time-ns))
-                   (rr (sh/exec-timeout 240 (cons (cons "ALIEN_ACR_WORKERS" "96") env) (list qemu bin) ""))
-                   (ms (/ (- (sys-time-ns) t0) 1000000)))
-              (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "PASS t73_acr_scale_500k_256w"))
-                (record-pass o1 (cat "t73_acr_scale_500k_256w [aarch64 O2 W=96] (" (str ms) " ms) -> "
-                                  (s/rstrip-nl (at rr 1))))
-                (record-fail o1 "t73_acr_scale_500k_256w [aarch64 O2 W=96]"
-                  (cat "rc=" (str (at rr 0)) " " (short-diag (at rr 1) (at rr 2))))))))))
-    (record-skip tly "t73_acr_scale_500k_256w [aarch64]: build/alien CLI not found")))
-
-;; Exercise packed dual-arena ACR ETS (StrTab, I64Tab, backward-shift, O(1) TTL wheel) on AArch64 (O2 + GC64K).
-(def- run-a64-t74 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t74_acr_ets_packed")
-           (o2 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 180 verbose
-                 (list "--strict-types" "-O2") nil " O2 W=4")))
-      (run-a64-lib-case-flags-env o2 acr-comp alien-cli qemu name "4" 180 verbose
-        (list "--strict-types" "-O2" "--gc-size" "65536") nil " O2 W=4 GC64K"))
-    (record-skip tly "t74_acr_ets_packed [aarch64]: build/alien CLI not found")))
-
-;; Verify io_uring single-flight TCP RPC, grown-nursery/slab hysteresis churn, and kill/close safety on AArch64.
-(def- run-a64-t74-uring ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t74_acr_uring_rtt_slab_hyst")
-           (env (list (cons "T74_RPC_ITERS" "300") (cons "T74_CHURN_DRIVERS" "4")
-                      (cons "T74_CHURN_BATCH" "16") (cons "T74_KC_ROUNDS" "12")))
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4"))
-           (o2 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 240 verbose (list "-O2") env " O2 W=4")))
-      (run-a64-lib-case-flags-env o2 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") env " O2 W=8"))
-    (record-skip tly "t74_acr_uring_rtt_slab_hyst [aarch64]: build/alien CLI not found")))
-
-;; Verify cap-exempt lifecycle signal delivery (trapped EXIT, local DOWN, remote DOWN) under ALIEN_ACR_MAX_MBOX on AArch64.
-(def- run-a64-t75 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t75_acr_mbox_lifecycle_signals")
-           (o2 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 180 verbose
-                 (list "-O2") nil " O2 W=4")))
-      (run-a64-lib-case-flags-env o2 acr-comp alien-cli qemu name "4" 180 verbose
-        (list "-O2" "--gc-size" "65536") nil " O2 W=4 GC64K"))
-    (record-skip tly "t75_acr_mbox_lifecycle_signals [aarch64]: build/alien CLI not found")))
-
-;; Verify atomic spawn-link, dead-watcher monitor cleanup, local id wrap, and the two-node remote pid-alive, exit
-;; forwarding, overflow isolation and node incarnation epoch contracts (Issue #7 Wave 2) on AArch64.
-(def- run-a64-t76 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (let* ((name "t76_acr_wave2_lifecycle")
-           (env (list (cons "ALIEN_ACR_TEST_HOOKS" "1")))
-           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4")))
-      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 240 verbose (list "-O2") env " O2 W=4"))
-    (record-skip tly "t76_acr_wave2_lifecycle [aarch64]: build/alien CLI not found")))
-
-;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
-(def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
-  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-    (run-a64-lib-case-flags tly acr-comp alien-cli qemu "t_w65_peer_signal" "1" 90 verbose (list "--strict-types"))
-    (record-skip tly "t_w65_peer_signal [aarch64]: build/alien CLI not found")))
-
 ;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite (on shard 0).
 (def- run-a64-cfg-regression ((opts (map str any))) -> i64 (!io !fs-ro !exec)
-  (let* ((sh-pair (parse-shard-spec (get opts "shard"))))
+  (let* ((sh-pair (or (parse-shard-spec (get opts "shard")) (cons 0 1))))
     (if (not (fx= (car sh-pair) 0))
       0
       (let* ((qemu (resolve-qemu (get opts "qemu")))
@@ -1237,17 +639,11 @@
         (if (or (null qemu) (not (sh/exec-p qemu)) (null cli) (not (sh/exec-p cli))
                 (null compiler) (not (sh/exec-p compiler)))
           (progn (print (cat "[SKIP] " name " [aarch64]: qemu-aarch64 or compiler/CLI not found")) 0)
-          (let* ((o1 (run-a64-lib-case-flags (mk-tally) compiler cli qemu name "4" 180 verbose
-                       (list "--strict-types")))
-                 (o2 (run-a64-lib-case-flags o1 compiler cli qemu name "4" 180 verbose
-                       (list "--strict-types" "-O2"))))
+          (let* ((o1 (run-a64-lib-case (mk-tally 0 1) compiler cli qemu name "4" 180 verbose
+                       (list "--strict-types") nil "" nil))
+                 (o2 (run-a64-lib-case o1 compiler cli qemu name "4" 180 verbose
+                       (list "--strict-types" "-O2") nil "" nil)))
             (if (fx= (at o2 1) 0) 0 1)))))))
-
-;; This script's arguments: argv after the program name, minus one leading `--`. The `cli-args` builtin sees only the
-;; arguments after a `--`, so under alien-run (and `make test-acr-a64`, which passes --qemu) it dropped every option.
-(def- script-args () -> (list str) !io
-  (let ((a (cdr (sys-argv))))
-    (if (and (not (null a)) (equal (car a) "--")) (cdr a) a)))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

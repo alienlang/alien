@@ -385,41 +385,48 @@
       (list (cons "x-echo-hdr" (h3/h3-header-get (h3/h3request-headers r) "x-client-dyn")))
       "ok")))
 
+;; Start a QPACK HTTP/3 server (body budget, table cap scap, blocked streams sblk) and connect a client with table
+;; cap ccap and blocked streams cblk, failing with label when either is missing, then pause 60 ms for SETTINGS.
+(def- (qpack-pair !e) ((id q/QuicIdentity) (handler (fn (h3/H3Request) h3/H3Response !e)) (budget i64) (scap i64) (sblk i64)
+                       (ccap i64) (cblk i64) (label str)) -> (pair h3/H3Server h3/H3Client) (!io !actors !fs-ro !e)
+  (let* ((srv (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler budget scap sblk))
+         (cl (if (null srv) nil (h3/acr-h3-connect-qpack "127.0.0.1" (h3/acr-h3-port srv)
+                                  (q/quic-client-config (q/quicidentity-pub id) "h3") 5000 ccap cblk))))
+    (if (or (null srv) (null cl)) (error (cat "t_w11d " label " live setup failed"))
+      (progn (recv-match ((:after 60) t)) (cons srv cl)))))
+
 ;; Live N1 regression: non-blocked budget-refused request stream & client-abandoned response stream
 ;; MUST emit RFC 9204 Section 4.4.2 Stream Cancellation so peer encoders release QpackSecRef pins.
 (def- test-qpack-n1-live ((id q/QuicIdentity)) -> i64 (!io !actors !fs-ro)
   (let* (;; Tight 128 B QPACK table (fits one 84 B header entry) + 64 KiB body budget
-         (srv (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") n1-handler 65536 128 16))
-         (cl (if (null srv) nil (h3/acr-h3-connect-qpack "127.0.0.1" (h3/acr-h3-port srv)
-                                  (q/quic-client-config (q/quicidentity-pub id) "h3") 5000 128 16))))
-    (if (or (null srv) (null cl)) (error "t_w11d N1 live setup failed")
-      (let* ((_w0 (recv-match ((:after 60) t)))
-             (v1 (rep-byte "a" 40))
-             (v2 (rep-byte "b" 40))
-             ;; Req #1: 200 KiB body exceeds 64 KiB + 64 KiB budget -> server refuses BEFORE decoding HEADERS
-             ;; (stream is NOT blocked, yet server MUST emit Stream Cancellation to unpin entry 0!)
-             (r1 (h3/acr-h3-request cl "POST" "/refuse" (list (cons "x-client-dyn" v1)) (rep-byte "B" 200000) 3000))
-             (_w1 (recv-match ((:after 100) t)))
-             ;; Req #2: fresh 84 B header requires evicting entry 0 -> enc-ic reaches >= 2 iff canceled!
-             (r2 (h3/acr-h3-request cl "GET" "/ok" (list (cons "x-client-dyn" v2)) "" 3000))
-             (qs (h3/acr-h3-qpack-stats cl))
-             ;; Req #3: client abandons slow response (read-to-fin timeout -> client emits Stream Cancellation)
-             (r3 (h3/acr-h3-request cl "GET" "/slow" (list (cons "x-client-dyn" (rep-byte "c" 40))) "" 60))
-             (_w2 (recv-match ((:after 320) t)))
-             (r4 (h3/acr-h3-request cl "GET" "/fast" (list (cons "x-client-dyn" (rep-byte "d" 40))) "" 3000))
-             (st (q/quic-stats (h3/h3client-conn cl))))
-        (check "N1 budget-refused non-blocked stream returns nil" (null r1))
-        (check "N1 non-blocked stream cancel unpinned entry 0 (req #2 ok & enc-ic >= 2)"
-          (and (not (null r2))
-               (equal (h3/h3-header-get (h3/h3response-headers r2) "x-echo-hdr") v2)
-               (fx>= (car qs) 2)))
-        (check "N1 client-abandoned response stream times out & subsequent request succeeds cleanly"
-          (and (null r3) (not (null r4))
-               (equal (h3/h3-header-get (h3/h3response-headers r4) "x-echo-hdr") (rep-byte "d" 40))
-               (not (null st)) (fx= (q/quicstats-peer-code st) -1)))
-        (h3/acr-h3-close cl)
-        (h3/acr-h3-stop srv)
-        2))))
+         (pr (qpack-pair id n1-handler 65536 128 16 128 16 "N1"))
+         (cl (cdr pr))
+         (v1 (rep-byte "a" 40))
+         (v2 (rep-byte "b" 40))
+         ;; Req #1: 200 KiB body exceeds 64 KiB + 64 KiB budget -> server refuses BEFORE decoding HEADERS
+         ;; (stream is NOT blocked, yet server MUST emit Stream Cancellation to unpin entry 0!)
+         (r1 (h3/acr-h3-request cl "POST" "/refuse" (list (cons "x-client-dyn" v1)) (rep-byte "B" 200000) 3000))
+         (_w1 (recv-match ((:after 100) t)))
+         ;; Req #2: fresh 84 B header requires evicting entry 0 -> enc-ic reaches >= 2 iff canceled!
+         (r2 (h3/acr-h3-request cl "GET" "/ok" (list (cons "x-client-dyn" v2)) "" 3000))
+         (qs (h3/acr-h3-qpack-stats cl))
+         ;; Req #3: client abandons slow response (read-to-fin timeout -> client emits Stream Cancellation)
+         (r3 (h3/acr-h3-request cl "GET" "/slow" (list (cons "x-client-dyn" (rep-byte "c" 40))) "" 60))
+         (_w2 (recv-match ((:after 320) t)))
+         (r4 (h3/acr-h3-request cl "GET" "/fast" (list (cons "x-client-dyn" (rep-byte "d" 40))) "" 3000))
+         (st (q/quic-stats (h3/h3client-conn cl))))
+    (check "N1 budget-refused non-blocked stream returns nil" (null r1))
+    (check "N1 non-blocked stream cancel unpinned entry 0 (req #2 ok & enc-ic >= 2)"
+      (and (not (null r2))
+           (equal (h3/h3-header-get (h3/h3response-headers r2) "x-echo-hdr") v2)
+           (fx>= (car qs) 2)))
+    (check "N1 client-abandoned response stream times out & subsequent request succeeds cleanly"
+      (and (null r3) (not (null r4))
+           (equal (h3/h3-header-get (h3/h3response-headers r4) "x-echo-hdr") (rep-byte "d" 40))
+           (not (null st)) (fx= (q/quicstats-peer-code st) -1)))
+    (h3/acr-h3-close cl)
+    (h3/acr-h3-stop (car pr))
+    2))
 
 ;; Live R2/R3 QPACK regression tests: H1 asymmetric caps, H2 small-cap concurrent, H3 blocked=0, M1 cap & cleanup, N1 cancel.
 (def- test-qpack-r2-live () -> i64 (!io !actors !fs-ro)
@@ -429,33 +436,18 @@
                       (list (cons "x-echo-hdr" (h3/h3-header-get (h3/h3request-headers r) "x-client-dyn")))
                       "ok")))
          ;; H1 live: server 4096/16, client 1024/16, 265 sequential unique requests (>2*MaxEntries=256!)
-         (srv1 (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler 16777216 4096 16))
-         (cl1 (if (null srv1) nil (h3/acr-h3-connect-qpack "127.0.0.1" (h3/acr-h3-port srv1)
-                                    (q/quic-client-config (q/quicidentity-pub id) "h3") 5000 1024 16))))
-    (if (or (null srv1) (null cl1)) (error "t_w11d H1 live setup failed")
-      (progn
-        (recv-match ((:after 60) t))
-        (check "H1 live asym 1024->4096 265/265 exact" (fx= (qpack-seq-check cl1 0 265 0) 265))
-        (check "H1 live asym enc-ic >= 256" (fx>= (car (h3/acr-h3-qpack-stats cl1)) 256))
-        (h3/acr-h3-close cl1) (h3/acr-h3-stop srv1)))
+         (p1 (qpack-pair id handler 16777216 4096 16 1024 16 "H1")))
+    (check "H1 live asym 1024->4096 265/265 exact" (fx= (qpack-seq-check (cdr p1) 0 265 0) 265))
+    (check "H1 live asym enc-ic >= 256" (fx>= (car (h3/acr-h3-qpack-stats (cdr p1))) 256))
+    (h3/acr-h3-close (cdr p1)) (h3/acr-h3-stop (car p1))
     ;; H2 live: small cap=256, 8 concurrent requesters x 10 rounds = 80/80
-    (let* ((srv2 (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler 16777216 256 16))
-           (cl2 (if (null srv2) nil (h3/acr-h3-connect-qpack "127.0.0.1" (h3/acr-h3-port srv2)
-                                      (q/quic-client-config (q/quicidentity-pub id) "h3") 5000 256 16))))
-      (if (or (null srv2) (null cl2)) (error "t_w11d H2 live setup failed")
-        (progn
-          (recv-match ((:after 60) t))
-          (check "H2 live cap=256 8-way x10 80/80 exact" (fx= (qpack-conc-rounds cl2 0 10 0) 80))
-          (h3/acr-h3-close cl2) (h3/acr-h3-stop srv2))))
+    (let ((p2 (qpack-pair id handler 16777216 256 16 256 16 "H2")))
+      (check "H2 live cap=256 8-way x10 80/80 exact" (fx= (qpack-conc-rounds (cdr p2) 0 10 0) 80))
+      (h3/acr-h3-close (cdr p2)) (h3/acr-h3-stop (car p2)))
     ;; H3 live: blocked=0 on both sides, 80 sequential unique requests
-    (let* ((srv3 (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler 16777216 4096 0))
-           (cl3 (if (null srv3) nil (h3/acr-h3-connect-qpack "127.0.0.1" (h3/acr-h3-port srv3)
-                                      (q/quic-client-config (q/quicidentity-pub id) "h3") 5000 4096 0))))
-      (if (or (null srv3) (null cl3)) (error "t_w11d H3 live setup failed")
-        (progn
-          (recv-match ((:after 60) t))
-          (check "H3 live blocked=0 80/80 exact" (fx= (qpack-seq-check cl3 0 80 0) 80))
-          (h3/acr-h3-close cl3) (h3/acr-h3-stop srv3))))
+    (let ((p3 (qpack-pair id handler 16777216 4096 0 4096 0 "H3")))
+      (check "H3 live blocked=0 80/80 exact" (fx= (qpack-seq-check (cdr p3) 0 80 0) 80))
+      (h3/acr-h3-close (cdr p3)) (h3/acr-h3-stop (car p3)))
     ;; M1 live: >64 KiB blocked HEADERS -> 512, AND small blocked streams cleaned up on timeout/reset
     (let ((srv4 (h3/acr-h3-start-qpack "127.0.0.1" 0 (q/quic-server-config id "h3") handler 16777216 4096 2)))
       (if (null srv4) (error "t_w11d M1 live setup failed")

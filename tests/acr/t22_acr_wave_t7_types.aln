@@ -253,25 +253,20 @@
             (send parent (if (null nw) 'tcp-srv-err 'tcp-srv-ok))
             'ok))))))
 
+;; Build a byte string from the byte values xs (acc collects the single-byte strings in reverse).
+(def- bytes-of ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (bytes-of (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
 ;; Build a minimal RFC-1035 A-record DNS reply packet for 10.20.30.40 echoing the query txid and question.
 (def- build-mock-dns-a-reply ((req str)) -> str
-  (let* ((txid-hi (char-code-at req 0))
-         (txid-lo (char-code-at req 1))
-         (q-sec (sub req 12 (len req))))
-    (bytes-concat
-      (list (bytes-byte txid-hi) (bytes-byte txid-lo)
-            (bytes-byte 129) (bytes-byte 128)
-            (bytes-byte 0) (bytes-byte 1)
-            (bytes-byte 0) (bytes-byte 1)
-            (bytes-byte 0) (bytes-byte 0)
-            (bytes-byte 0) (bytes-byte 0)
-            q-sec
-            (bytes-byte 192) (bytes-byte 12)
-            (bytes-byte 0) (bytes-byte 1)
-            (bytes-byte 0) (bytes-byte 1)
-            (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 60)
-            (bytes-byte 0) (bytes-byte 4)
-            (bytes-byte 10) (bytes-byte 20) (bytes-byte 30) (bytes-byte 40)))))
+  (cat
+    ;; Header: txid, flags 0x8180, QDCOUNT 1, ANCOUNT 1, NSCOUNT 0, ARCOUNT 0; then the echoed question.
+    (bytes-of (list (char-code-at req 0) (char-code-at req 1) 129 128 0 1 0 1 0 0 0 0) nil)
+    (sub req 12 (len req))
+    ;; Answer: name pointer 0xC00C, type A, class IN, TTL 60, RDLENGTH 4, RDATA 10.20.30.40.
+    (bytes-of (list 192 12 0 1 0 1 0 0 0 60 0 4 10 20 30 40) nil)))
 
 ;; Serve one UDP DNS A-record query on sfd and notify parent.
 (def- mock-dns-server-once ((sfd i64) (parent (pid sym))) -> sym (!io !actors)

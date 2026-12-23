@@ -6,6 +6,7 @@
 (import acr_supervisor :as sup)
 (import acr_qos :as qos)
 (import result :as res)
+(import acr_test_helpers :only (env-get-direct))
 
 ;; Fail loudly with label when condition ok is false.
 (def- assert-true ((ok any) (label str)) -> bool !io
@@ -23,28 +24,9 @@
             (parse-pos-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
         -1))))
 
-;; Find the next NUL byte in s starting at i.
-(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
-  (if (or (fx>= i n) (fx= (byte s i) 0)) i (env-nul-at s (fx+ i 1) n)))
-
-;; Scan NUL-separated /proc/self/environ entries for prefix pfx ("KEY=").
-(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
-  (if (fx>= i n)
-    nil
-    (let ((e (env-nul-at env i n))
-          (plen (len pfx)))
-      (if (and (fx>= (fx- e i) plen) (string-eq-at env i pfx))
-        (sub env (fx+ i plen) e)
-        (env-scan env pfx (fx+ e 1) n)))))
-
-;; Look up environment variable name from /proc/self/environ.
-(def- env-get ((name str)) -> (? str) !fs-ro
-  (let ((env (read-file "/proc/self/environ")))
-    (env-scan env (cat name "=") 0 (len env))))
-
 ;; Return a positive integer override from environment variable name, or fallback when unset/invalid.
 (def- env-i64 ((name str) (fallback i64)) -> i64 !fs-ro
-  (let ((v (env-get name)))
+  (let ((v (env-get-direct name)))
     (if (or (null v) (fx= (len v) 0))
       fallback
       (let ((n (parse-pos-loop v 0 (len v) 0)))

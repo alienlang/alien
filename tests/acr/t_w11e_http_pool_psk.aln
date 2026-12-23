@@ -14,14 +14,11 @@
 (import acr_grpc_tls :as gt)
 (import acr_supervisor :as sup)
 (import acr_http_pool :as hpool)
+(import acr_actor_helpers :only (sleep-ms))
 
 ;; Fail loudly with a diagnostic message when ok is nil.
 (def- check ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "FAIL " label))))
-
-;; Sleep ms milliseconds without consuming mailbox messages.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
 
 ;; Counter actor messages for server-side accept and PSK-resume telemetry.
 (data CntMsg
@@ -63,16 +60,20 @@
           (progn (net/acr-tcp-close fd) 'closed-stale)
           (h1-conn-loop fd cnt close-after n1))))))
 
-;; Accept loop for HTTP/1.1 test server until listener fd closes.
-(def- h1-accept-loop ((lfd i64) (cnt (pid CntMsg)) (close-after i64)) -> sym (!io !actors)
+;; Accept connections on lfd until its listener closes, handing each accepted fd to on-fd.
+(def- (accept-each !e) ((lfd i64) (on-fd (fn (i64) bool (!io !actors !e)))) -> sym (!io !actors !e)
   (let ((fd (net/acr-tcp-accept-opt lfd 200)))
     (cond
-      ((not (null fd))
-       (send cnt (CntInc 'accepts))
-       (spawn (lambda () (h1-conn-loop fd cnt close-after 0)) nil)
-       (h1-accept-loop lfd cnt close-after))
+      ((not (null fd)) (on-fd fd) (accept-each lfd on-fd))
       ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (h1-accept-loop lfd cnt close-after)))))
+      (t (accept-each lfd on-fd)))))
+
+;; Accept loop for HTTP/1.1 test server until listener fd closes.
+(def- h1-accept-loop ((lfd i64) (cnt (pid CntMsg)) (close-after i64)) -> sym (!io !actors)
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (send cnt (CntInc 'accepts))
+                     (spawn (lambda () (h1-conn-loop fd cnt close-after 0)) nil)
+                     t)))
 
 ;; Serve one HTTPS connection (supporting keep-alive and recording TLS 1.3 PSK resumptions).
 (def- https-conn-loop ((conn tls/TLSConnection) (cnt (pid CntMsg)) (delay-ms i64) (n i64))
@@ -102,14 +103,10 @@
 ;; TLS 1.3 HTTPS server accept loop.
 (def- https-accept-loop ((lfd i64) (cfg tls/TLSServerCfg) (cnt (pid CntMsg)) (delay-ms i64))
     -> sym (!io !fs-ro !actors !try)
-  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
-    (cond
-      ((not (null fd))
-       (send cnt (CntInc 'accepts))
-       (spawn (lambda () (https-accept-one fd cfg cnt delay-ms)) nil)
-       (https-accept-loop lfd cfg cnt delay-ms))
-      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (https-accept-loop lfd cfg cnt delay-ms)))))
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (send cnt (CntInc 'accepts))
+                     (spawn (lambda () (https-accept-one fd cfg cnt delay-ms)) nil)
+                     t)))
 
 ;; H2 test request handler returning 200 with echoed path.
 (def- h2-echo-handler ((req h2/H2ReqMap)) -> h2/H2RespMap
@@ -118,31 +115,35 @@
 
 ;; H2c accept loop counting TCP accepts and delegating each connection to acr-h2-serve-transport.
 (def- h2c-accept-loop ((lfd i64) (cnt (pid CntMsg))) -> sym (!io !actors)
-  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
-    (cond
-      ((not (null fd))
-       (send cnt (CntInc 'accepts))
-       (spawn (lambda () (h2/acr-h2-serve-transport (h2/H2TcpTransport fd) h2-echo-handler)) nil)
-       (h2c-accept-loop lfd cnt))
-      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (h2c-accept-loop lfd cnt)))))
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (send cnt (CntInc 'accepts))
+                     (spawn (lambda () (h2/acr-h2-serve-transport (h2/H2TcpTransport fd) h2-echo-handler)) nil)
+                     t)))
 
 ;; H2-over-TLS accept loop counting TCP accepts and delegating split TLS transports to acr-h2-serve-transport.
 (def- h2-tls-accept-loop ((lfd i64) (cfg tls/TLSServerCfg) (cnt (pid CntMsg))) -> sym (!io !fs-ro !actors !try)
-  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
-    (cond
-      ((not (null fd))
-       (send cnt (CntInc 'accepts))
-       (spawn (lambda ()
-                (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
-                  (if (null conn)
-                    'hs-fail
-                    (let ((sp (gt/tls-split conn)))
-                      (if (null sp) 'split-fail (h2/acr-h2-serve-transport (car sp) h2-echo-handler))))))
-         nil)
-       (h2-tls-accept-loop lfd cfg cnt))
-      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (h2-tls-accept-loop lfd cfg cnt)))))
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (send cnt (CntInc 'accepts))
+                     (spawn (lambda ()
+                              (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
+                                (if (null conn)
+                                  'hs-fail
+                                  (let ((sp (gt/tls-split conn)))
+                                    (if (null sp) 'split-fail (h2/acr-h2-serve-transport (car sp) h2-echo-handler))))))
+                       nil)
+                     t)))
+
+;; Open a loopback listener (lfd . port), failing the test when none is available.
+(def- listen-or-fail ((label str)) -> (pair i64 i64) !io
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (error (cat label " listen failed")) lp)))
+
+;; Assert pool closes cleanly (check label), then stop the listener lfd and the counter actor cnt.
+(def- finish ((label str) (pool hpool/HttpPool) (lfd i64) (cnt (pid CntMsg))) -> bool (!io !actors)
+  (check label (hpool/http-pool-close pool))
+  (net/acr-tcp-close lfd)
+  (send cnt (CntStop))
+  t)
 
 ;; Run n sequential HTTP/1.1 GET requests on pool and return t if all return 200.
 (def- run-h1-seq ((pool hpool/HttpPool) (port i64) (i i64) (n i64)) -> bool (!io !fs-ro !actors !try)
@@ -180,12 +181,11 @@
 ;; Part A: HTTP/1.1 keep-alive reuse, stale EOF retry, and idle TTL eviction.
 (def- test-http1-pool () -> bool (!io !fs-ro !actors !try)
   ;; 1. Keep-alive reuse: 12 requests over 1 TCP connection.
-  (let* ((lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "h1 listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+  (let* ((lp (listen-or-fail "h1"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map))))
          (pool (hpool/http-pool-new (hpool/http-pool-default-opts))))
-    (spawn (lambda () (h1-accept-loop lfd cnt 0)) nil)
+    (spawn (lambda () (h1-accept-loop (car lp) cnt 0)) nil)
     (check "h1 12 sequential requests ok" (run-h1-seq pool port 0 12))
     (let ((st (hpool/http-pool-stats pool))
           (accepts (cnt-read cnt 'accepts)))
@@ -193,17 +193,14 @@
       (check "h1 reuses == 11" (fx= (hpool/httppoolstats-reuses st) 11))
       (check "h1 server accepts == 1" (fx= accepts 1))
       (check "h1 idle-conns == 1" (fx= (hpool/httppoolstats-idle-conns st) 1)))
-    (check "h1 pool close" (hpool/http-pool-close pool))
-    (net/acr-tcp-close lfd)
-    (send cnt (CntStop)))
+    (finish "h1 pool close" pool (car lp) cnt))
 
   ;; 2. Stale keep-alive EOF transparent retry on idempotent GET.
-  (let* ((lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "stale listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+  (let* ((lp (listen-or-fail "stale"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map))))
          (pool (hpool/http-pool-new (hpool/http-pool-default-opts))))
-    (spawn (lambda () (h1-accept-loop lfd cnt 1)) nil)
+    (spawn (lambda () (h1-accept-loop (car lp) cnt 1)) nil)
     (let ((r1 (hpool/http-pool-request pool "http" "127.0.0.1" port "GET" "/first" (map) "")))
       (check "stale r1 ok" (and (not (null r1)) (fx= (hpool/httppoolresp-status r1) 200))))
     (sleep-ms 40)
@@ -211,17 +208,14 @@
           (st (hpool/http-pool-stats pool)))
       (check "stale r2 recovered transparently" (and (not (null r2)) (fx= (hpool/httppoolresp-status r2) 200)))
       (check "stale-retries >= 1" (fx>= (hpool/httppoolstats-stale-retries st) 1)))
-    (check "stale pool close" (hpool/http-pool-close pool))
-    (net/acr-tcp-close lfd)
-    (send cnt (CntStop)))
+    (finish "stale pool close" pool (car lp) cnt))
 
   ;; 3. Idle TTL eviction.
-  (let* ((lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "ttl listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+  (let* ((lp (listen-or-fail "ttl"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map))))
          (pool (hpool/http-pool-new (hpool/make-httppoolopts 4 120 5000 100 (map)))))
-    (spawn (lambda () (h1-accept-loop lfd cnt 0)) nil)
+    (spawn (lambda () (h1-accept-loop (car lp) cnt 0)) nil)
     (let ((r1 (hpool/http-pool-request pool "http" "127.0.0.1" port "GET" "/ttl" (map) "")))
       (check "ttl r1 ok" (and (not (null r1)) (fx= (hpool/httppoolresp-status r1) 200))))
     (check "ttl idle before expiry" (fx= (hpool/httppoolstats-idle-conns (hpool/http-pool-stats pool)) 1))
@@ -229,31 +223,25 @@
     (let ((st (hpool/http-pool-stats pool)))
       (check "ttl idle evicted" (fx= (hpool/httppoolstats-idle-conns st) 0))
       (check "ttl idle-evictions >= 1" (fx>= (hpool/httppoolstats-idle-evictions st) 1)))
-    (check "ttl pool close" (hpool/http-pool-close pool))
-    (net/acr-tcp-close lfd)
-    (send cnt (CntStop)))
+    (finish "ttl pool close" pool (car lp) cnt))
   t)
 
 ;; Part B: Concurrent HTTPS with verified automatic TLS 1.3 PSK session ticket caching & resumption.
 (def- test-https-psk-pool () -> bool (!io !fs-ro !actors !try)
   (let* ((cs (tls/acr-tls-self-signed-cert))
-         (cert (car cs))
-         (seed (cdr cs))
-         (pin (tls/acr-tls-cert-pubkey cert))
-         (sopts (put (put (put (put (map) 'cipher-pref "aes128gcm") 'alpn "http/1.1")
-                       'ticket-key "w11e-pool-ticket-key-secret")
-                  'ticket-lifetime "3600"))
-         (cfg (tls/acr-tls-server-cfg-opts cert seed sopts))
-         (lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "https listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+         (pin (tls/acr-tls-cert-pubkey (car cs)))
+         (sopts (map 'cipher-pref "aes128gcm" 'alpn "http/1.1" 'ticket-key "w11e-pool-ticket-key-secret"
+                     'ticket-lifetime "3600"))
+         (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) sopts))
+         (lp (listen-or-fail "https"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map)))))
     (check "https cfg+pin ok" (and (not (null cfg)) (not (null pin))))
     (if (and (not (null cfg)) (not (null pin)))
-      (let* ((copts (put (put (put (map) 'pin pin) 'cipher-pref "aes128gcm") 'sni "localhost"))
+      (let* ((copts (map 'pin pin 'cipher-pref "aes128gcm" 'sni "localhost"))
              (pool (hpool/http-pool-new (hpool/make-httppoolopts 8 30000 10000 100 copts)))
              ((me (pid bool)) (self)))
-        (spawn (lambda () (https-accept-loop lfd cfg cnt 50)) nil)
+        (spawn (lambda () (https-accept-loop (car lp) cfg cnt 50)) nil)
         ;; 1. First request performs full TLS 1.3 handshake and captures NewSessionTicket.
         (let ((r1 (hpool/http-pool-request pool "https" "127.0.0.1" port "GET" "/seed" (map) "")))
           (check "https seed ok" (and (not (null r1)) (fx= (hpool/httppoolresp-status r1) 200)
@@ -268,56 +256,48 @@
           (check "https pool psk-resumptions >= 1" (fx>= (hpool/httppoolstats-psk-resumptions st2) 1))
           (check "https server observed psk resumption >= 1" (fx>= srv-resumed 1)))
         (check "https pool close" (hpool/http-pool-close pool))))
-    (net/acr-tcp-close lfd)
+    (net/acr-tcp-close (car lp))
     (send cnt (CntStop))
     t))
+
+;; Fire 8 concurrent muxed requests on scheme and assert they shared 1 connection, 1 server accept and 8 streams.
+(def- check-mux8 ((label str) (pool hpool/HttpPool) (scheme str) (port i64) (cnt (pid CntMsg))) -> bool
+    (!io !fs-ro !actors !try)
+  (let (((me (pid bool)) (self)))
+    (spawn-concurrent-reqs pool scheme port 0 8 "h2" "h2:/mux/" me)
+    (check (cat label " 8 concurrent muxed requests ok") (collect-bools 8 t))
+    (let ((st (hpool/http-pool-stats pool))
+          (accepts (cnt-read cnt 'accepts)))
+      (check (cat label " 1 connection opened") (fx= (hpool/httppoolstats-h2-conns-opened st) 1))
+      (check (cat label " 1 TCP accept on server") (fx= accepts 1))
+      (check (cat label " 8 streams muxed") (fx= (hpool/httppoolstats-h2-streams-muxed st) 8)))))
 
 ;; Part C: Concurrent multiplexed HTTP/2 (h2c and h2 over TLS 1.3) sharing 1 TCP connection.
 (def- test-h2-mux-pool () -> bool (!io !fs-ro !actors !try)
   ;; 1. h2c multiplexed across 8 concurrent green actors sharing 1 TCP connection.
-  (let* ((lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "h2c listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+  (let* ((lp (listen-or-fail "h2c"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map))))
-         (pool (hpool/http-pool-new (hpool/http-pool-default-opts)))
-         ((me (pid bool)) (self)))
-    (spawn (lambda () (h2c-accept-loop lfd cnt)) nil)
-    (spawn-concurrent-reqs pool "h2c" port 0 8 "h2" "h2:/mux/" me)
-    (check "h2c 8 concurrent muxed requests ok" (collect-bools 8 t))
-    (let ((st (hpool/http-pool-stats pool))
-          (accepts (cnt-read cnt 'accepts)))
-      (check "h2c 1 connection opened" (fx= (hpool/httppoolstats-h2-conns-opened st) 1))
-      (check "h2c 1 TCP accept on server" (fx= accepts 1))
-      (check "h2c 8 streams muxed" (fx= (hpool/httppoolstats-h2-streams-muxed st) 8)))
-    (check "h2c pool close" (hpool/http-pool-close pool))
-    (net/acr-tcp-close lfd)
-    (send cnt (CntStop)))
+         (pool (hpool/http-pool-new (hpool/http-pool-default-opts))))
+    (spawn (lambda () (h2c-accept-loop (car lp) cnt)) nil)
+    (check-mux8 "h2c" pool "h2c" port cnt)
+    (finish "h2c pool close" pool (car lp) cnt))
 
   ;; 2. h2 over TLS 1.3 ALPN h2 multiplexed across 8 concurrent green actors sharing 1 TLS connection.
   (let* ((cs (tls/acr-tls-self-signed-cert))
-         (cert (car cs))
-         (seed (cdr cs))
-         (pin (tls/acr-tls-cert-pubkey cert))
-         (cfg (tls/acr-tls-server-cfg-opts cert seed (put (put (map) 'cipher-pref "aes128gcm") 'alpn "h2")))
-         (lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "h2-tls listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+         (pin (tls/acr-tls-cert-pubkey (car cs)))
+         (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'cipher-pref "aes128gcm" 'alpn "h2")))
+         (lp (listen-or-fail "h2-tls"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map)))))
     (check "h2-tls cfg+pin ok" (and (not (null cfg)) (not (null pin))))
     (if (and (not (null cfg)) (not (null pin)))
-      (let* ((copts (put (put (put (map) 'pin pin) 'cipher-pref "aes128gcm") 'sni "localhost"))
-             (pool (hpool/http-pool-new (hpool/make-httppoolopts 4 30000 10000 100 copts)))
-             ((me (pid bool)) (self)))
-        (spawn (lambda () (h2-tls-accept-loop lfd cfg cnt)) nil)
-        (spawn-concurrent-reqs pool "h2" port 0 8 "h2" "h2:/mux/" me)
-        (check "h2-tls 8 concurrent muxed requests ok" (collect-bools 8 t))
-        (let ((st (hpool/http-pool-stats pool))
-              (accepts (cnt-read cnt 'accepts)))
-          (check "h2-tls 1 connection opened" (fx= (hpool/httppoolstats-h2-conns-opened st) 1))
-          (check "h2-tls 1 TCP accept on server" (fx= accepts 1))
-          (check "h2-tls 8 streams muxed" (fx= (hpool/httppoolstats-h2-streams-muxed st) 8)))
+      (let ((pool (hpool/http-pool-new (hpool/make-httppoolopts 4 30000 10000 100
+                                         (map 'pin pin 'cipher-pref "aes128gcm" 'sni "localhost")))))
+        (spawn (lambda () (h2-tls-accept-loop (car lp) cfg cnt)) nil)
+        (check-mux8 "h2-tls" pool "h2" port cnt)
         (check "h2-tls pool close" (hpool/http-pool-close pool))))
-    (net/acr-tcp-close lfd)
+    (net/acr-tcp-close (car lp))
     (send cnt (CntStop)))
   t)
 
@@ -334,14 +314,10 @@
 
 ;; Accept loop for delayed-2nd-request HTTP/1.1 test server.
 (def- h1-delay2-accept ((lfd i64) (cnt (pid CntMsg)) (delay-ms i64)) -> sym (!io !actors)
-  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
-    (cond
-      ((not (null fd))
-       (send cnt (CntInc 'accepts))
-       (spawn (lambda () (h1-delay2-loop fd cnt 0 delay-ms)) nil)
-       (h1-delay2-accept lfd cnt delay-ms))
-      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (h1-delay2-accept lfd cnt delay-ms)))))
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (send cnt (CntInc 'accepts))
+                     (spawn (lambda () (h1-delay2-loop fd cnt 0 delay-ms)) nil)
+                     t)))
 
 ;; H2 handler: /slow sleeps 1500 ms, /mid sleeps 400 ms, others reply immediately.
 (def- h2-slow-mid-handler ((req h2/H2ReqMap)) -> h2/H2RespMap !actors
@@ -354,13 +330,9 @@
 
 ;; H2c accept loop serving h2-slow-mid-handler.
 (def- h2c-slow-accept ((lfd i64)) -> sym (!io !actors)
-  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
-    (cond
-      ((not (null fd))
-       (spawn (lambda () (h2/acr-h2-serve-transport (h2/H2TcpTransport fd) h2-slow-mid-handler)) nil)
-       (h2c-slow-accept lfd))
-      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (h2c-slow-accept lfd)))))
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (spawn (lambda () (h2/acr-h2-serve-transport (h2/H2TcpTransport fd) h2-slow-mid-handler)) nil)
+                     t)))
 
 ;; Convert non-negative integer to uppercase hexadecimal.
 (def- int->hex ((n i64)) -> str
@@ -382,33 +354,29 @@
   ;; H4: insecure-skip-verify pooled TLS conn MUST NEVER be reused by a pinned request on the same pool.
   (let* ((cs (tls/acr-tls-self-signed-cert))
          (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (put (map) 'alpn "http/1.1")))
-         (lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "h4 listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+         (lp (listen-or-fail "h4"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map))))
          (wrong-pin (sha256 "wrong-server-key-w11e"))
          (pool (hpool/http-pool-new (hpool/http-pool-default-opts))))
     (check "h4 cfg ok" (not (null cfg)))
     (if (not (null cfg))
       (progn
-        (spawn (lambda () (https-accept-loop lfd cfg cnt 0)) nil)
+        (spawn (lambda () (https-accept-loop (car lp) cfg cnt 0)) nil)
         (let ((r1 (hpool/http-pool-request-opts pool "https" "127.0.0.1" port "GET" "/a" (map) "" 3000
                     (put (map) 'insecure-skip-verify "true")))
               (r2 (hpool/http-pool-request-opts pool "https" "127.0.0.1" port "GET" "/b" (map) "" 3000
                     (put (map) 'pin wrong-pin))))
           (check "h4 insecure r1 ok" (not (null r1)))
           (check "h4 wrong-pin r2 rejected on same pool" (null r2)))))
-    (check "h4 pool close" (hpool/http-pool-close pool))
-    (net/acr-tcp-close lfd)
-    (send cnt (CntStop)))
+    (finish "h4 pool close" pool (car lp) cnt))
 
   ;; M1: read timeout on reused H1 keep-alive conn MUST NOT retry PUT/GET and MUST honor single deadline.
-  (let* ((lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "m1 listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+  (let* ((lp (listen-or-fail "m1"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map))))
          (pool (hpool/http-pool-new (hpool/http-pool-default-opts))))
-    (spawn (lambda () (h1-delay2-accept lfd cnt 800)) nil)
+    (spawn (lambda () (h1-delay2-accept (car lp) cnt 800)) nil)
     (check "m1 put1 ok"
       (not (null (hpool/http-pool-request-opts pool "http" "127.0.0.1" port "PUT" "/1" (map) "a" 3000 nil))))
     (let* ((t0 (net/acr-monotonic-ns))
@@ -418,17 +386,14 @@
       (check "m1 put2 timed out -> nil" (null r2))
       (check "m1 server saw exactly 2 reqs (no retry)" (fx= (cnt-read cnt 'reqs) 2))
       (check "m1 single deadline honored (< 550ms)" (fx< ms 550)))
-    (check "m1 pool close" (hpool/http-pool-close pool))
-    (net/acr-tcp-close lfd)
-    (send cnt (CntStop)))
+    (finish "m1 pool close" pool (car lp) cnt))
 
   ;; H5: H2 per-stream timeout keeps shared H2 connection healthy; sibling stream succeeds on same conn.
-  (let* ((lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "h5 listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+  (let* ((lp (listen-or-fail "h5"))
+         (port (cdr lp))
          (pool (hpool/http-pool-new (hpool/http-pool-default-opts)))
          ((me (pid (pair sym bool))) (self)))
-    (spawn (lambda () (h2c-slow-accept lfd)) nil)
+    (spawn (lambda () (h2c-slow-accept (car lp))) nil)
     (spawn (lambda ()
              (let ((r (hpool/http-pool-request-opts pool "h2c" "127.0.0.1" port "POST" "/slow" (map) "" 250 nil)))
                (send me (cons 'slow (null r))))) nil)
@@ -443,16 +408,15 @@
           (st (hpool/http-pool-stats pool)))
       (check "h5 conn stayed healthy and reused" (and (not (null r3)) (fx= (hpool/httppoolstats-h2-conns-opened st) 1))))
     (check "h5 pool close" (hpool/http-pool-close pool))
-    (net/acr-tcp-close lfd))
+    (net/acr-tcp-close (car lp)))
 
   ;; M2: killed holder reclaims active slot on 'down so max-conns=1 pool is never wedged.
-  (let* ((lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "m2 listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+  (let* ((lp (listen-or-fail "m2"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map))))
          ;; Pool with max-conns=1 to prove killed holder does NOT permanently wedge the origin.
          (pool1 (hpool/http-pool-new (hpool/make-httppoolopts 1 30000 5000 100 (map)))))
-    (spawn (lambda () (h1-delay2-accept lfd cnt 600)) nil)
+    (spawn (lambda () (h1-delay2-accept (car lp) cnt 600)) nil)
     ;; Seed 1 fast request on pool1, then spawn holder doing slow 2nd request and kill it mid-flight!
     (check "m2 seed ok" (not (null (hpool/http-pool-request pool1 "http" "127.0.0.1" port "GET" "/s" (map) ""))))
     (let ((victim (spawn (lambda ()
@@ -464,17 +428,14 @@
       ;; If slot was NOT reclaimed on 'down, max-conns=1 pool1 would block until timeout!
       (let ((after-kill (hpool/http-pool-request-opts pool1 "http" "127.0.0.1" port "GET" "/ok" (map) "" 1500 nil)))
         (check "m2 killed holder slot reclaimed immediately" (not (null after-kill)))))
-    (check "m2 pool1 close" (hpool/http-pool-close pool1))
-    (net/acr-tcp-close lfd)
-    (send cnt (CntStop)))
+    (finish "m2 pool1 close" pool1 (car lp) cnt))
   ;; M2b: http-pool-close during an in-flight request drains & closes the socket cleanly (0 ESTABLISHED).
-  (let* ((lp2 (net/acr-tcp-listen-opt 0))
-         (lfd2 (if (null lp2) (error "m2b listen failed") (car lp2)))
-         (port2 (if (null lp2) 0 (cdr lp2)))
+  (let* ((lp2 (listen-or-fail "m2b"))
+         (port2 (cdr lp2))
          (cnt2 (spawn cnt-loop (list (map))))
          (pool2 (hpool/http-pool-new (hpool/http-pool-default-opts)))
          ((me (pid i64)) (self)))
-    (spawn (lambda () (h1-delay2-accept lfd2 cnt2 350)) nil)
+    (spawn (lambda () (h1-delay2-accept (car lp2) cnt2 350)) nil)
     (check "m2b seed ok" (not (null (hpool/http-pool-request pool2 "http" "127.0.0.1" port2 "GET" "/s" (map) ""))))
     (spawn (lambda ()
              (let ((r (hpool/http-pool-request pool2 "http" "127.0.0.1" port2 "GET" "/inflight" (map) "")))
@@ -487,7 +448,7 @@
            (hx (cat "0000" (int->hex port2)))
            (needle (cat ":" (sub hx (fx- (len hx) 4) (len hx)) " ")))
       (check "m2 zero ESTABLISHED sockets leaked after close" (fx= (count-est-tcp tcp needle 0 0) 0)))
-    (net/acr-tcp-close lfd2)
+    (net/acr-tcp-close (car lp2))
     (send cnt2 (CntStop)))
   t)
 
@@ -568,12 +529,11 @@
 (def- test-goaway-drain-and-monitor-bound () -> bool (!io !fs-ro !actors !try)
   ;; N1: graceful GOAWAY(last=1) while stream 1 is in flight; new request B hits stream-failed-to-start,
   ;; marks slot draining (NEVER killing sibling A), and retries cleanly on a fresh H2 connection!
-  (let* ((lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "n1 listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+  (let* ((lp (listen-or-fail "n1"))
+         (port (cdr lp))
          (pool (hpool/http-pool-new (hpool/http-pool-default-opts)))
          ((me (pid (pair sym i64))) (self)))
-    (spawn (lambda () (goaway-accept-loop lfd 0)) nil)
+    (spawn (lambda () (goaway-accept-loop (car lp) 0)) nil)
     (spawn (lambda ()
              (let ((r (hpool/http-pool-request-opts pool "h2c" "127.0.0.1" port "POST" "/slow" (map) "" 5000 nil)))
                (send me (cons 'a (if (null r) -1 (hpool/httppoolresp-status r)))))) nil)
@@ -586,17 +546,16 @@
       (check "n1 graceful goaway sibling A and retried B both 200"
         (and (fx= (cdr r1) 200) (fx= (cdr r2) 200))))
     (check "n1 pool close" (hpool/http-pool-close pool))
-    (net/acr-tcp-close lfd))
+    (net/acr-tcp-close (car lp)))
 
   ;; N3: single long-lived caller executing thousands of sequential keep-alive requests is monitored once
   ;; (bounded RSS and instant stats/cleanup after caller exits).
-  (let* ((lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "n3 listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+  (let* ((lp (listen-or-fail "n3"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map))))
          (pool (hpool/http-pool-new (hpool/http-pool-default-opts)))
          ((me (pid (pair bool i64))) (self)))
-    (spawn (lambda () (h1-accept-loop lfd cnt 0)) nil)
+    (spawn (lambda () (h1-accept-loop (car lp) cnt 0)) nil)
     (spawn (lambda ()
              (let* ((ok1 (run-h1-seq pool port 0 500))
                     (rss1 (read-vm-rss-kb))
@@ -611,21 +570,18 @@
     (let ((st (hpool/http-pool-stats pool)))
       (check "n3 connects == 1" (fx= (hpool/httppoolstats-connects st) 1))
       (check "n3 reuses == 3499" (fx= (hpool/httppoolstats-reuses st) 3499)))
-    (check "n3 pool close" (hpool/http-pool-close pool))
-    (net/acr-tcp-close lfd)
-    (send cnt (CntStop)))
+    (finish "n3 pool close" pool (car lp) cnt))
   t)
 
 ;; Part F: HTTP/1.1 framing-header smuggling rejection on pooled connections & H2 dead-waiter reclamation.
 (def- test-pool-smuggle-and-h2-dead-waiter () -> bool (!io !fs-ro !actors !try)
   ;; 1. Caller-supplied Transfer-Encoding / Content-Length / Connection headers MUST be rejected pre-I/O
   ;;    so a caller cannot smuggle a pipelined request onto a shared keep-alive socket.
-  (let* ((lp (net/acr-tcp-listen-opt 0))
-         (lfd (if (null lp) (error "r439 h1 listen failed") (car lp)))
-         (port (if (null lp) 0 (cdr lp)))
+  (let* ((lp (listen-or-fail "r439 h1"))
+         (port (cdr lp))
          (cnt (spawn cnt-loop (list (map))))
          (pool (hpool/http-pool-new (hpool/http-pool-default-opts))))
-    (spawn (lambda () (h1-accept-loop lfd cnt 0)) nil)
+    (spawn (lambda () (h1-accept-loop (car lp) cnt 0)) nil)
     (let ((r0 (hpool/http-pool-request pool "http" "127.0.0.1" port "GET" "/clean1" (map) "")))
       (check "r439 seed h1 ok" (and (not (null r0)) (fx= (hpool/httppoolresp-status r0) 200))))
     (let ((smug "0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
@@ -647,9 +603,7 @@
         (fx> (hpool/httppoolreqopts-deadline-ns o-huge) (net/acr-monotonic-ns)))
       (check "huge timeout-ms pool request succeeds instead of spurious overflow timeout"
         (and (not (null r-huge)) (fx= (hpool/httppoolresp-status r-huge) 200))))
-    (check "r439 h1 pool close" (hpool/http-pool-close pool))
-    (net/acr-tcp-close lfd)
-    (send cnt (CntStop)))
+    (finish "r439 h1 pool close" pool (car lp) cnt))
 
   ;; 2. Dead H2 waiter in h2-waiters MUST be skipped cleanly without leaking in-flight slots or stalling pool close.
   (let* ((srv (h2/acr-h2-start 0 (lambda ((req h2/H2ReqMap)) -> h2/H2RespMap

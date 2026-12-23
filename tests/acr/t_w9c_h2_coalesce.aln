@@ -12,6 +12,7 @@
 
 (import acr_net :as net)
 (import acr_h2 :as h2)
+(import acr_test_helpers :only (now-ms))
 
 ;; Abort with a diagnostic message if ok is nil.
 (def- check ((label str) (ok bool)) -> bool
@@ -67,10 +68,6 @@
 ;; Sleep the calling actor for ms milliseconds.
 (def- sleep-ms ((ms i64)) -> bool !actors
   (if (fx<= ms 0) t (recv-match ((:after ms) t))))
-
-;; Wall-clock milliseconds.
-(def- now-ms () -> i64 !io
-  (fx/ (sys-time-ns) 1000000))
 
 ;; Decode a write payload into its frames, nil when it does not hold only whole frames.
 (def- frames-loop ((s str) (acc (list h2/H2Frame))) -> (? (list h2/H2Frame))
@@ -137,12 +134,11 @@
           (data-stats (cdr fs) sid (fx+ tot n) (if (fx> n mx) n mx)))
         (data-stats (cdr fs) sid tot mx)))))
 
-;; Concatenate every frame of every write.
-(def- all-frames ((ws (list str)) (acc (list h2/H2Frame))) -> (list h2/H2Frame)
+;; Concatenate every frame of every write in O(total) (acc holds the earlier writes' frame lists, newest first).
+(def- all-frames ((ws (list str)) (acc (list (list h2/H2Frame)))) -> (list h2/H2Frame)
   (if (null ws)
-    acc
-    (let ((fs (frames-of (car ws))))
-      (all-frames (cdr ws) (if (null fs) acc (append acc fs))))))
+    (apply append (reverse acc))
+    (all-frames (cdr ws) (cons (frames-of (car ws)) acc))))
 
 ;; Repeat chunk k times.
 (def- repeat-str ((chunk str) (k i64) (acc (list str))) -> str

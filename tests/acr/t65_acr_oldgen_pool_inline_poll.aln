@@ -65,6 +65,10 @@
       (v (collect-sum (fx- n 1) (fx+ acc (int v))))
       ((:after 20000) (fail (cat "collect timeout with " (str n) " pending"))))))
 
+;; Call (f i) for every i in i..k-1, where each call spawns one worker.
+(def- spawn-each ((k i64) (i i64) (f (fn (i64) pid !actors))) -> i64 !actors
+  (if (fx>= i k) 0 (progn (f i) (spawn-each k (fx+ i 1) f))))
+
 ;; Phase 1 worker: retain count * chunk-sz bytes across GC churn (stresses 64K..512K buckets).
 (def- slab-worker ((parent pid) (seed i64) (count i64) (chunk-sz i64)) -> i64 !actors
   (let* ((live (build-live count chunk-sz seed nil))
@@ -73,17 +77,11 @@
     (send parent chk)
     0))
 
-;; Spawn k slab workers for a given (count, chunk-sz) tier.
-(def- spawn-slab-loop ((me pid) (k i64) (i i64) (seed i64) (count i64) (chunk-sz i64)) -> i64 !actors
-  (if (fx>= i k) 0
-    (progn
-      (spawn slab-worker (list me (fx+ seed i) count chunk-sz))
-      (spawn-slab-loop me k (fx+ i 1) seed count chunk-sz))))
-
 ;; Spawn k slab workers for a given (count, chunk-sz) tier and verify their combined checksum.
 (def- run-slab-wave ((k i64) (seed i64) (count i64) (chunk-sz i64)) -> i64 !actors
-  (spawn-slab-loop (self) k 0 seed count chunk-sz)
-  (collect-sum k 0))
+  (let ((me (self)))
+    (spawn-each k 0 (lambda ((i i64)) -> pid (spawn slab-worker (list me (fx+ seed i) count chunk-sz))))
+    (collect-sum k 0)))
 
 ;; Phase 1: multi-wave churn across 64K, 128K, 256K, and 512K old-gen slab buckets.
 (def- phase1-slab-buckets () -> i64 !actors
@@ -119,17 +117,11 @@
           (send parent (fx+ c0 (fx+ c1 c2)))
           0)))))
 
-;; Spawn k large-old-worker actors with sequential seeds.
-(def- spawn-large-old-loop ((me pid) (k i64) (i i64)) -> i64 !actors
-  (if (fx>= i k) 0
-    (progn
-      (spawn large-old-worker (list me (fx+ 200 i)))
-      (spawn-large-old-loop me k (fx+ i 1)))))
-
 ;; Phase 2: verify zero-initialization and GC remset safety of recycled slabs under rt_w2s_alloc_old_large.
 (def- phase2-large-old-alloc () -> i64 !actors
-  (spawn-large-old-loop (self) 24 0)
-  (collect-sum 24 0))
+  (let ((me (self)))
+    (spawn-each 24 0 (lambda ((i i64)) -> pid (spawn large-old-worker (list me (fx+ 200 i)))))
+    (collect-sum 24 0)))
 
 ;; Phase 3: verify oversized (> 2 MiB) old-gen heaps bypass the pool cleanly via direct mmap/munmap.
 (def- phase3-oversized () -> i64 !actors
@@ -174,16 +166,10 @@
     (churn-garbage 400 (fx+ seed 1))
     0))
 
-;; Spawn k mv-sender actors with sequential seeds.
-(def- spawn-mv-loop ((me pid) (k i64) (i i64)) -> i64 !actors
-  (if (fx>= i k) 0
-    (progn
-      (spawn mv-sender (list me (fx+ 500 i)))
-      (spawn-mv-loop me k (fx+ i 1)))))
-
 ;; Phase 4: MREMAP_DONTUNMAP / MREMAP_FIXED split-VMA safety followed by normal slab-pool reuse.
 (def- phase4-split-vma () -> i64 !actors
-  (spawn-mv-loop (self) 16 0)
+  (let ((me (self)))
+    (spawn-each 16 0 (lambda ((i i64)) -> pid (spawn mv-sender (list me (fx+ 500 i))))))
   (let* ((s1 (collect-sum 16 0))
          ;; Verify pool remains completely healthy after 16 split-VMA actors reaped cleanly.
          (s2 (run-slab-wave 16 600 24 4096)))
@@ -231,19 +217,12 @@
       ((cons 'spin v) (collect-spin-sum (fx- n 1) (fx+ acc (int v))))
       ((:after 20000) (fail (cat "phase6 spin collect timeout with " (str n) " pending"))))))
 
-;; Spawn k CPU spinner actors.
-(def- spawn-spin-loop ((me pid) (k i64) (i i64) (iters i64)) -> i64 !actors
-  (if (fx>= i k) 0
-    (progn
-      (spawn spin-actor (list me iters))
-      (spawn-spin-loop me k (fx+ i 1) iters))))
-
 ;; Phase 6: verify tight CPU loops yield fairly under inline preemption fast path at W=1 and W=4.
 (def- phase6-inline-poll-fairness () -> i64 !actors
   (let* ((me (self))
          (iters 2500000)
          (pong (spawn pong-actor (list 40))))
-    (spawn-spin-loop me 4 0 iters)
+    (spawn-each 4 0 (lambda ((_i i64)) -> pid (spawn spin-actor (list me iters))))
     (let* ((pp (ping-loop pong 40 0))
            (sp (collect-spin-sum 4 0)))
       (if (and (fx= pp 860) (fx> sp 0))
@@ -280,6 +259,19 @@
              0)))))
     ((:after 20000) (fail "phase7 split-park-rx timeout"))))
 
+;; Split-VMA producer tail: park in recv so the TC detaches, then on 'wake churn and report (tx-done seed), or
+;; report 'still-attached on any other command.
+(def- split-tx-park ((parent pid) (seed i64)) -> i64 !actors
+  (let ((cmd (recv)))
+    (if (eq cmd 'wake)
+      (progn
+        (churn-garbage 200 (fx+ seed 1))
+        (send parent (list 'tx-done seed))
+        0)
+      (progn
+        (send parent 'still-attached)
+        0))))
+
 ;; Split-VMA producer that sends a 128 KiB !i64-vec from old-gen (MREMAP_DONTUNMAP -> TC+184=1), notifies parent,
 ;; parks in recv so its TC detaches, and continues cleanly on wake.
 (def- split-park-tx ((parent pid) (rx pid) (seed i64) (n i64)) -> i64 !actors
@@ -287,15 +279,7 @@
     (churn-garbage 300 seed)
     (send rx v0)
     (send parent 'sent)
-    (let ((cmd (recv)))
-      (if (eq cmd 'wake)
-        (progn
-          (churn-garbage 200 (fx+ seed 1))
-          (send parent (list 'tx-done seed))
-          0)
-        (progn
-          (send parent 'still-attached)
-          0)))))
+    (split-tx-park parent seed)))
 
 ;; Split-VMA producer that allocates & promotes v0 first, spawns rx and sends v0 before rx ever blocks (so rx adopts
 ;; without parking under ALIEN_ACR_SIM_TC_OOM=1), notifies parent, and parks in recv so its TC detaches.
@@ -305,15 +289,7 @@
     (let ((rx (spawn split-park-rx (list parent seed n))))
       (send rx v0)
       (send parent (list 'sent rx))
-      (let ((cmd (recv)))
-        (if (eq cmd 'wake)
-          (progn
-            (churn-garbage 200 (fx+ seed 1))
-            (send parent (list 'tx-done seed))
-            0)
-          (progn
-            (send parent 'still-attached)
-            0))))))
+      (split-tx-park parent seed))))
 
 ;; Await a (down who error) monitor notice for pid target, failing if target stayed attached instead.
 (def- expect-detach-oom ((label str) (target pid)) -> i64 !actors
@@ -430,12 +406,7 @@
          (ga (spawn-cold-parkers me n nil))
          (gb (spawn-cold-parkers me n nil)))
     ;; Warmup: activate ga then gb so both groups detach (spilling 4+ batches) and idle-reclaim marks batches cold.
-    (send-all ga 'round)
-    (await-tag n 'ack)
-    (recv-timeout 80)
-    (send-all gb 'round)
-    (await-tag n 'ack)
-    (recv-timeout 80)
+    (cold-alt-rounds ga gb n 2)
     (let ((r0 (th/read-status-kb "VmRSS:")))
       (cold-alt-rounds ga gb n 4)
       (let ((dr (fx- (th/read-status-kb "VmRSS:") r0)))
@@ -448,22 +419,23 @@
             (print "COLD-DETACH-OK=1")
             0))))))
 
+;; Re-exec self in mode under env-kvs (timeout tmo-s) and fail with label unless it exits 0 and prints marker.
+(def- check-child ((label str) (env-kvs (list str)) (mode str) (tmo-s str) (marker str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (reexec-self env-kvs mode tmo-s)))
+    (if (not (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) marker 0) 0)))
+      (fail (cat label " rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))))
+    0))
+
 ;; Run all three Phase 7 M2 regression child modes and verify each reports its OK marker.
 (def- phase7-m2-detach-regress () -> i64 (!io !fs-ro !exec)
-  (let* ((r1 (reexec-self (list "ALIEN_ACR_SIM_SEED=42" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_SIM_TC_OOM=1")
-               "--split-detach" "60"))
-         (r2 (reexec-self (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=0")
-               "--split-reattach" "60"))
-         (r3 (reexec-self (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=0"
-                                "ALIEN_ACR_POOL_CAP=16" "ALIEN_ACR_BUDGET=200")
-               "--cold-detach" "120")))
-    (if (not (and (fx= (nth 0 r1) 0) (fx>= (string-find (nth 1 r1) "SPLIT-DETACH-OK=2" 0) 0)))
-      (fail (cat "phase7 split-detach rc=" (str (nth 0 r1)) " out=" (nth 1 r1) " err=" (nth 2 r1))))
-    (if (not (and (fx= (nth 0 r2) 0) (fx>= (string-find (nth 1 r2) "SPLIT-REATTACH-OK=16" 0) 0)))
-      (fail (cat "phase7 split-reattach rc=" (str (nth 0 r2)) " out=" (nth 1 r2) " err=" (nth 2 r2))))
-    (if (not (and (fx= (nth 0 r3) 0) (fx>= (string-find (nth 1 r3) "COLD-DETACH-OK=1" 0) 0)))
-      (fail (cat "phase7 cold-detach rc=" (str (nth 0 r3)) " out=" (nth 1 r3) " err=" (nth 2 r3))))
-    19))
+  (check-child "phase7 split-detach" (list "ALIEN_ACR_SIM_SEED=42" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_SIM_TC_OOM=1")
+    "--split-detach" "60" "SPLIT-DETACH-OK=2")
+  (check-child "phase7 split-reattach" (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=0")
+    "--split-reattach" "60" "SPLIT-REATTACH-OK=16")
+  (check-child "phase7 cold-detach"
+    (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_POOL_CAP=16" "ALIEN_ACR_BUDGET=200")
+    "--cold-detach" "120" "COLD-DETACH-OK=1")
+  19)
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 8: pooled 1 MiB / 2 MiB buckets
@@ -506,24 +478,6 @@
     (spawn-big-slab-loop me k (fx+ i 1) r
       (cons (spawn big-slab-worker (list me (fx+ 1000 (fx* i 131)) (fx+ 24 (fx* 8 (fxmod i 5))) r)) acc))))
 
-;; Index of the start of the k-th space-separated token of s at or after i (len s when there is none).
-(def- tok-at ((s str) (i i64) (k i64)) -> i64
-  (cond
-    ((fx>= i (len s)) i)
-    ((fx= (byte s i) 32) (tok-at s (fx+ i 1) k))
-    ((fx= k 0) i)
-    (t (tok-at s (tok-end s i) (fx- k 1)))))
-
-;; Index just past the token of s that starts at i.
-(def- tok-end ((s str) (i i64)) -> i64
-  (if (or (fx>= i (len s)) (fx= (byte s i) 32)) i (tok-end s (fx+ i 1))))
-
-;; Minor page faults of this process so far: field 10 of /proc/self/stat (the 8th token after the comm's ") ").
-(def- minflt () -> i64 !fs-ro
-  (let* ((st (read-file "/proc/self/stat"))
-         (p (string-find st ") " 0)))
-    (if (fx< p 0) -1 (th/first-int st (tok-at st (fx+ p 2) 7) (len st) 0 nil))))
-
 ;; True when this executable is an x86-64 ELF (e_machine 62) and the host does not back every anonymous mapping
 ;; with transparent huge pages, so a fresh old-gen mapping costs one minor fault per 4 KiB page it touches.
 (def- page-faults-countable-p () -> bool !fs-ro
@@ -534,10 +488,10 @@
 
 ;; Send 'go to every Phase 8 worker and return (checksum minor-faults) once all have replied.
 (def- big-slab-wave ((ws (list pid))) -> (list i64) (!fs-ro !actors)
-  (let ((f0 (minflt)))
+  (let ((f0 (th/minflt)))
     (send-all ws 'go)
     (let ((sum (collect-sum (len ws) 0)))
-      (list sum (fx- (minflt) f0)))))
+      (list sum (fx- (th/minflt) f0)))))
 
 ;; Short-lived Phase 8 burst worker: three rounds on a 48-chunk (192 KiB) live set, whose to-spaces are 2 MiB slabs,
 ;; then a 160 KiB vector straight into its recycled old generation that must read back zero-filled; replies and exits.
@@ -549,20 +503,13 @@
       (fail "phase8 stale non-nil slot in a recycled (possibly cold) 2 MiB old generation"))
     0))
 
-;; Spawn k burst workers and return their summed checksum: k 2 MiB slabs pooled at once overflow the warm pool budget
-;; (32 MiB up to 4 workers), so the next burst also recycles slabs whose pages were dropped (rt_acr_old_zero).
+;; Spawn k burst workers (seeds 3000 + 17 i) and return their summed checksum: k 2 MiB slabs pooled at once overflow
+;; the warm pool budget (32 MiB up to 4 workers), so the next burst also recycles slabs whose pages were dropped
+;; (rt_acr_old_zero).
 (def- big-burst ((k i64)) -> i64 !actors
   (let ((me (self)))
-    (spawn-n-burst me k 0)
+    (spawn-each k 0 (lambda ((i i64)) -> pid (spawn big-burst-worker (list me (fx+ 3000 (fx* i 17))))))
     (collect-sum k 0)))
-
-;; Spawn burst workers i..k-1 with seeds 3000 + 17 i.
-(def- spawn-n-burst ((me pid) (k i64) (i i64)) -> i64 !actors
-  (if (fx>= i k)
-    0
-    (progn
-      (spawn big-burst-worker (list me (fx+ 3000 (fx* i 17))))
-      (spawn-n-burst me k (fx+ i 1)))))
 
 ;; Phase 8: eight long-lived workers (keep-alive shaped) run identical waves that recycle pooled 1 MiB / 2 MiB slabs
 ;; with matching checksums. The steady-state wave takes under half the minor faults of the first (which also grows
@@ -707,11 +654,9 @@
 
 ;; Phase 9: re-exec self under W=1 and ALIEN_ACR_OLD_POOL_CAP=3145728 to verify deferred idle trim wakes.
 (def- phase9-idle-trim-cap3m () -> i64 (!io !fs-ro !exec)
-  (let ((r (reexec-self (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_OLD_POOL_CAP=3145728")
-             "--idle-trim-cap3m" "60")))
-    (if (not (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "idle-trim-cap3m" 0) 0)))
-      (fail (cat "phase9 idle-trim-cap3m rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))))
-    29))
+  (check-child "phase9 idle-trim-cap3m" (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_OLD_POOL_CAP=3145728")
+    "--idle-trim-cap3m" "60" "idle-trim-cap3m")
+  29)
 
 ;; Run all nine phases (or a Phase 7 / Phase 9 child mode) and print the canonical PASS line.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)

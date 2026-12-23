@@ -10,6 +10,9 @@
 (import acr_net :as net)
 (import acr_tls :as tls)
 (import acr_http :as http)
+(import acr_https_helpers :only (tls-fd tls-c-iv tls-s-iv rec-nonce rec-header read-record-tag))
+(import acr_test_helpers :only (now-ms exec-file-p))
+(import acr_actor_helpers :only (sleep-ms))
 
 ;; Abort the fixture with a diagnostic when ok is false.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -17,65 +20,21 @@
     (progn (print (cat "  [ok] " label)) t)
     (error (cat "t56_acr_https_security FAIL: " label))))
 
-;; Current monotonic time in milliseconds.
-(def- now-ms () -> i64 !io
-  (fx/ (sys-time-ns) 1000000))
-
 ;; Current monotonic time in microseconds.
 (def- now-us () -> i64 !io
   (fx/ (sys-time-ns) 1000))
-
-;; Sleep the calling actor for ms milliseconds.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
-
-;; Whether s begins with prefix.
-(def- starts-with ((s str) (prefix str)) -> bool
-  (and (fx>= (len s) (len prefix)) (equal (sub s 0 (len prefix)) prefix)))
 
 ;; ---------------------------------------------------------------------------
 ;; TLS 1.3 record helpers: seal client records and open server records by sequence number
 ;; ---------------------------------------------------------------------------
 
-;; Raw TCP descriptor behind a TLSConnection (all 11 positions, fd first).
-(def- tls-fd ((conn tls/TLSConnection)) -> i64
-  (match conn
-    ((tls/TLSConnection fd _c _ck _civ _sk _siv _cs _ss _csec _ssec _m) fd)))
-
 ;; Client write SecretSlot handle of a TLSConnection (zero GC key copy).
 (def- tls-c-key ((conn tls/TLSConnection)) -> i64
   (at (tls/acr-tls-dir-slots conn) 1))
 
-;; Client write IV of a TLSConnection.
-(def- tls-c-iv ((conn tls/TLSConnection)) -> str
-  (match conn
-    ((tls/TLSConnection _fd _c _ck civ _sk _siv _cs _ss _csec _ssec _m) civ)))
-
 ;; Server write SecretSlot handle of a TLSConnection (zero GC key copy).
 (def- tls-s-key ((conn tls/TLSConnection)) -> i64
   (at (tls/acr-tls-dir-slots conn) 2))
-
-;; Server write IV of a TLSConnection.
-(def- tls-s-iv ((conn tls/TLSConnection)) -> str
-  (match conn
-    ((tls/TLSConnection _fd _c _ck _civ _sk siv _cs _ss _csec _ssec _m) siv)))
-
-;; XOR the right-aligned 8-byte record sequence number into a 12-byte IV (RFC 8446 5.3).
-(def- rec-nonce ((iv str) (seq i64)) -> str
-  (nonce-loop iv seq 0 nil))
-
-;; Build the nonce byte by byte, XORing the sequence number into the last 8 positions.
-(def- nonce-loop ((iv str) (seq i64) (i i64) (acc (list str))) -> str
-  (if (fx>= i 12)
-    (bytes-concat (reverse acc))
-    (let* ((shift (fx* (fx- 11 i) 8))
-           (sb (if (fx< i 4) 0 (fxand (fxshr seq shift) 255))))
-      (nonce-loop iv seq (fx+ i 1) (cons (bytes-byte (fxxor (byte iv i) sb)) acc)))))
-
-;; TLS 1.3 record header for an application data record of clen ciphertext bytes.
-(def- rec-header ((clen i64)) -> str
-  (bytes-concat (list (bytes-byte 23) (bytes-byte 3) (bytes-byte 3)
-                      (bytes-byte (fxand (fxshr clen 8) 255)) (bytes-byte (fxand clen 255)))))
 
 ;; Seal one TLS 1.3 application data record (inner content type 23) under key SecretSlot/iv at seq.
 (def- rec-seal ((cipher i64) (key i64) (iv str) (seq i64) (payload str)) -> str
@@ -94,21 +53,6 @@
     (if (or (null pt) (fx= (len pt) 0))
       nil
       (sub pt 0 (fx- (len pt) 1)))))
-
-;; Read one complete TLS record from fd starting with buf, tagged 'ok, 'eof (peer FIN) or 'timeout.
-(def- read-record-tag ((fd i64) (buf str) (deadline i64)) -> (pair sym (? (pair str str))) !io
-  (if (and (fx>= (len buf) 5)
-           (fx>= (len buf) (fx+ 5 (fxor (fxshl (byte buf 3) 8) (byte buf 4)))))
-    (let ((end (fx+ 5 (fxor (fxshl (byte buf 3) 8) (byte buf 4)))))
-      (cons 'ok (cons (sub buf 0 end) (sub buf end (len buf)))))
-    (let ((rem (fx- deadline (now-ms))))
-      (if (fx<= rem 0)
-        (cons 'timeout nil)
-        (let ((chunk (net/acr-tcp-read-opt fd 65536 (if (fx< rem 500) rem 500))))
-          (cond
-            ((null chunk) (read-record-tag fd buf deadline))
-            ((fx= (len chunk) 0) (cons 'eof nil))
-            (t (read-record-tag fd (cat buf chunk) deadline))))))))
 
 ;; First sequence number below limit under which a record body opens, or -1.
 (def- find-seq ((cipher i64) (key i64) (iv str) (hdr str) (body str) (sq i64) (limit i64)) -> i64
@@ -372,7 +316,7 @@
            r1)))
       ;; MEDIUM-3: /linger-spam-<k> starts k spammers that keep writing while the stream ends and the connection
       ;; closes, so the gate lingers under continuous producer traffic.
-      ((starts-with path "/linger-spam-")
+      ((string-eq-at path 0 "/linger-spam-")
        (let ((st (http/acr-http-stream-start req 200 hdrs)))
          (spawn-spammers st main (fx+ (now-ms) 2500) (int (sub path 13 (len path))))
          (if (has st ':tls-gate) (send main (GateReport (get st ':tls-gate))) nil)
@@ -416,19 +360,15 @@
 ;; Draining around a complete stream keeps the keep-alive session usable (a refused second start writes
 ;; nothing), and the client's strictly increasing read sequence decrypts every record.
 (def- test-high2-keepalive ((port i64) (pin str)) -> bool (!io !fs-ro)
-  (let ((sess (http/acr-https-connect-pinned "127.0.0.1" port pin 10000)))
-    (check "HIGH-2 keep-alive pinned session" (not (null sess)))
-    (if (null sess)
-      nil
-      (let ((k1 (http/acr-https-session-request sess "GET" "/recv-end-ka" (map) "" 10000)))
-        (check "HIGH-2 /recv-end-ka streamed body after drains"
-          (and (not (null k1)) (equal (get (cdr k1) ':body) "ka-chunk")))
-        (if (null k1)
-          nil
-          (let ((k2 (http/acr-https-session-request (car k1) "GET" "/ping" (map) "" 10000)))
-            (check "HIGH-2 keep-alive follow-up served after drained stream"
-              (and (not (null k2)) (equal (get (cdr k2) ':body) "pong")))
-            (if (null k2) nil (http/acr-https-session-close (car k2)))))))))
+  (let* ((sess (http/acr-https-connect-pinned "127.0.0.1" port pin 10000))
+         (_s (check "HIGH-2 keep-alive pinned session" (not (null sess))))
+         (k1 (if (null sess) nil (http/acr-https-session-request sess "GET" "/recv-end-ka" (map) "" 10000)))
+         (_k (check "HIGH-2 /recv-end-ka streamed body after drains"
+               (and (not (null k1)) (equal (get (cdr k1) ':body) "ka-chunk"))))
+         (k2 (if (null k1) nil (http/acr-https-session-request (car k1) "GET" "/ping" (map) "" 10000))))
+    (check "HIGH-2 keep-alive follow-up served after drained stream"
+      (and (not (null k2)) (equal (get (cdr k2) ':body) "pong")))
+    (if (null k2) nil (http/acr-https-session-close (car k2)))))
 
 ;; Bursts of every abort path leave no server socket open (each probe sees EOF) and no FD growth.
 (def- test-high2-fd-hygiene ((port i64) (pin str)) -> bool (!io !fs-ro)
@@ -446,12 +386,6 @@
 ;; MEDIUM-2: non-owner producers keep a clean mailbox
 ;; ---------------------------------------------------------------------------
 
-;; Wait for the producer's report.
-(def- await-report () -> (? T56Report) !actors
-  (recv-match
-    ((ProdReport a b c d e) (ProdReport a b c d e))
-    ((:after 15000) nil)))
-
 ;; One producer run on path: 50 chunks succeed, and the late chunk fails fast with 0 down notices and 0 stray
 ;; messages left in the producer's mailbox (a crashed handler sends no body, so want-body is nil there).
 (def- check-producer ((port i64) (pin str) (path str) (conn-hdr str) (want-body bool) (max-us i64))
@@ -465,7 +399,7 @@
         (check (cat "MEDIUM-2 " path " response (body bytes=" (str (len body)) ")")
           (if want-body (equal body (bytes-concat (repeat-str "x" 50))) (null k1)))
         ;; The session stays open until the producer reported, so /producer-ka's late chunk meets a live gate.
-        (let ((rep (await-report)))
+        (let ((rep (recv-match ((ProdReport a b c d e) (ProdReport a b c d e)) ((:after 15000) nil))))
           (if (not (null k1)) (http/acr-https-session-close (car k1)) nil)
           (match rep
             ((ProdReport ok-n late us downs strays)
@@ -486,23 +420,28 @@
   (check-producer port pin "/producer-dead" "close" t 100000)
   (check-producer port pin "/producer-crash" "keep-alive" nil 20000))
 
-;; The connection's gate exits once a Connection: close request on path completes (no actor leak); a gate that
-;; never streamed skips the producer grace period. Prints the exit latency.
-(def- check-gate-exit ((port i64) (pin str) (path str)) -> bool (!io !fs-ro !actors)
+;; GET path with Connection: close on a fresh pinned session, then close the session; returns (cons t0 response)
+;; where t0 is the time just before the close and response is nil when the request failed.
+(def- get-close ((port i64) (pin str) (path str)) -> (pair i64 (? http/HttpClientResp)) (!io !fs-ro)
   (let* ((sess (http/acr-https-connect-pinned "127.0.0.1" port pin 10000))
          (k1 (if (null sess) nil (http/acr-https-session-request sess "GET" path (map "connection" "close") "" 10000)))
          (t0 (now-ms)))
-    (if (not (null k1)) (http/acr-https-session-close (car k1)) nil)
-    (let ((g (recv-match ((GateReport gp) gp) ((:after 5000) nil))))
-      (check (cat "GATE " path " gate pid reported") (not (null g)))
-      (if (null g)
-        nil
-        (progn
-          (monitor g)
-          (let ((down (recv-match
-                        ((list 'down p _) :when (equal p g) t)
-                        ((:after 5000) nil))))
-            (check (cat "GATE " path " gate exits " (str (fx- (now-ms) t0)) " ms after its connection closed") down)))))))
+    (if (null k1) (cons t0 nil) (progn (http/acr-https-session-close (car k1)) (cons t0 (cdr k1))))))
+
+;; Wait for the next gate a handler reports (checked under label), monitor it, and return whether it exits
+;; within 5 s.
+(def- await-gate-down ((label str)) -> bool (!io !actors)
+  (let ((g (recv-match ((GateReport gp) gp) ((:after 5000) nil))))
+    (check label (not (null g)))
+    (and (not (null g))
+         (progn (monitor g) (recv-match ((list 'down p _) :when (equal p g) t) ((:after 5000) nil))))))
+
+;; The connection's gate exits once a Connection: close request on path completes (no actor leak); a gate that
+;; never streamed skips the producer grace period. Prints the exit latency.
+(def- check-gate-exit ((port i64) (pin str) (path str)) -> bool (!io !fs-ro !actors)
+  (let* ((t0 (car (get-close port pin path)))
+         (down (await-gate-down (cat "GATE " path " gate pid reported"))))
+    (check (cat "GATE " path " gate exits " (str (fx- (now-ms) t0)) " ms after its connection closed") down)))
 
 ;; Gate exit after a plain response, a finished stream and an aborted one.
 (def- test-gate-exits ((port i64) (pin str)) -> bool (!io !fs-ro !actors)
@@ -520,14 +459,11 @@
 
 ;; Keep-alive path for request i of a session, cycling plain, streamed, drained, and producer-ended responses.
 (def- ka-path ((i i64)) -> str
-  (let ((k (fxmod i 5)))
-    (cond ((fx= k 0) "/ping") ((fx= k 1) "/s-stream") ((fx= k 2) "/s-drain-end") ((fx= k 3) "/recv-end-ka")
-          (t "/s-prod"))))
+  (nth (fxmod i 5) (list "/ping" "/s-stream" "/s-drain-end" "/recv-end-ka" "/s-prod")))
 
 ;; Body ka-path i must return.
 (def- ka-body ((i i64)) -> str
-  (let ((k (fxmod i 5)))
-    (cond ((fx= k 0) "pong") ((fx= k 1) "abc") ((fx= k 2) "d") ((fx= k 3) "ka-chunk") (t "xxxxx"))))
+  (nth (fxmod i 5) (list "pong" "abc" "d" "ka-chunk" "xxxxx")))
 
 ;; Run m keep-alive requests from index i on sess, returning how many decrypted with the expected body (the
 ;; client reads records at strictly increasing sequence numbers, so any reused server nonce fails a request).
@@ -541,8 +477,7 @@
 
 ;; Abort path for probe i: drained plain reply, drained second start, or a second start after a chunk.
 (def- ab-path ((i i64)) -> str
-  (let ((k (fxmod i 3)))
-    (cond ((fx= k 0) "/recv-plain") ((fx= k 1) "/recv-twice") (t "/junk-twice"))))
+  (nth (fxmod i 3) (list "/recv-plain" "/recv-twice" "/junk-twice")))
 
 ;; Run r wire probes from index i, returning how many saw the first stream's exact records, 0 reuse and EOF.
 (def- ab-probes ((port i64) (pin str) (r i64) (i i64) (ok i64)) -> i64 (!io !fs-ro)
@@ -622,26 +557,18 @@
 ;; stopped 2.5 s in), and every producer must be released promptly with a clean mailbox.
 (def- test-linger-spam ((port i64) (pin str) (k i64)) -> bool (!io !fs-ro !actors)
   (let* ((path (cat "/linger-spam-" (str k)))
-         (sess (http/acr-https-connect-pinned "127.0.0.1" port pin 10000))
-         (k1 (if (null sess) nil (http/acr-https-session-request sess "GET" path (map "connection" "close") "" 10000)))
-         (t0 (now-ms)))
-    (if (not (null k1)) (http/acr-https-session-close (car k1)) nil)
+         (res (get-close port pin path))
+         (k1 (cdr res)))
     (check (cat "LINGER " path " streamed")
-      (and (not (null k1)) (fx>= (string-find (get (cdr k1) ':body) "spam-start" 0) 0)))
-    (let ((g (recv-match ((GateReport gp) gp) ((:after 5000) nil))))
-      (check "LINGER gate pid reported" (not (null g)))
-      (if (null g)
-        nil
-        (progn
-          (monitor g)
-          (let* ((down (recv-match ((list 'down p _) :when (equal p g) t) ((:after 5000) nil)))
-                 (dt (fx- (now-ms) t0))
-                 (r (collect-spam k 0 0 0 0)))
-            (check (cat "LINGER gate exits " (str dt) " ms after close under " (str k) " spamming producers (< 1300 ms)")
-              (and down (fx< dt 1300)))
-            (check (cat "LINGER " (str (at r 0)) " spam writes, slowest " (str (at r 1)) " us, stale downs="
-                        (str (at r 2)) " strays=" (str (at r 3)))
-              (and (fx> (at r 0) 0) (fx< (at r 1) 500000) (fx= (at r 2) 0) (fx= (at r 3) 0)))))))))
+      (and (not (null k1)) (fx>= (string-find (get k1 ':body) "spam-start" 0) 0)))
+    (let* ((down (await-gate-down "LINGER gate pid reported"))
+           (dt (fx- (now-ms) (car res)))
+           (r (collect-spam k 0 0 0 0)))
+      (check (cat "LINGER gate exits " (str dt) " ms after close under " (str k) " spamming producers (< 1300 ms)")
+        (and down (fx< dt 1300)))
+      (check (cat "LINGER " (str (at r 0)) " spam writes, slowest " (str (at r 1)) " us, stale downs="
+                  (str (at r 2)) " strays=" (str (at r 3)))
+        (and (fx> (at r 0) 0) (fx< (at r 1) 500000) (fx= (at r 2) 0) (fx= (at r 3) 0))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Tight mailbox cap (ALIEN_ACR_MAX_MBOX=1): the gate protocol adds no message beyond each reply
@@ -697,14 +624,9 @@
     (sleep-ms 200)
     (check-drain-path port pin "/recv-twice" "aes128gcm" 1)))
 
-;; A child-launch dependency that is a regular executable file.
-(def- executable-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
-
 ;; An executable qemu-aarch64 (QEMU_AARCH64, then PATH), or nil.
 (def- find-qemu () -> (? str) (!io !fs-ro !exec)
-  (if (not (executable-p "/bin/sh"))
+  (if (not (exec-file-p "/bin/sh"))
     nil
     (let* ((script (cat "q=${QEMU_AARCH64-}; "
                         "if ! { [ -f \"$q\" ] && [ -x \"$q\" ]; }; then q=$(command -v qemu-aarch64) || exit 1; fi; "
@@ -722,7 +644,7 @@
 ;; Re-run this fixture in tight mode under ALIEN_ACR_MAX_MBOX=1, returning 'ok, or 'skip when /usr/bin/env or the
 ;; emulator is missing (printed as [SKIP]).
 (def- run-tight-child () -> sym (!io !fs-ro !exec)
-  (let ((prefix (if (executable-p "/usr/bin/env") (exec-prefix (car (sys-argv))) nil)))
+  (let ((prefix (if (exec-file-p "/usr/bin/env") (exec-prefix (car (sys-argv))) nil)))
     (if (null prefix)
       (progn (print "[SKIP] ALIEN_ACR_MAX_MBOX=1 child: /usr/bin/env or qemu-aarch64 not found") 'skip)
       (let* ((r (sys-exec (append (list "/usr/bin/env" "ALIEN_ACR_MAX_MBOX=1") (append prefix (list "--" "tight"))) ""))

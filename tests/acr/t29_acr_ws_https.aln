@@ -36,6 +36,12 @@
     (error (cat "t29 FAIL (nil): " label))
     val))
 
+;; Wait for the bare symbol message tag, failing with "<label> timeout" after ms milliseconds.
+(def- await-sym ((tag sym) (ms i64) (label str)) -> bool !actors
+  (recv-match
+    (m :when (eq m tag) t)
+    ((:after ms) (error (cat "t29 FAIL: " label " timeout")))))
+
 ;; Extract raw TCP fd from an opaque TLSConnection using struct pattern match (all 11 fields, fd first).
 (def- tls-raw-fd ((conn tls/TLSConnection)) -> i64
   (match conn
@@ -93,26 +99,27 @@
          mask4
          (raw-xor-loop payload 0 (len payload) mask4 nil))))
 
+;; Byte string of the octet values in bs (acc collects converted bytes in reverse).
+(def- octets ((bs (list i64)) (acc (list str))) -> str
+  (if (null bs) (bytes-concat (reverse acc)) (octets (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
 ;; ---------------------------------------------------------------------------
 ;; Phase 1: RFC 3174 SHA-1, RFC 4648 Base64 & RFC 6455 Sec-WebSocket-Accept
 ;; ---------------------------------------------------------------------------
 
+;; Check one SHA-1 vector against its lowercase hex digest.
+(def- sha1-vec ((label str) (msg str) (want str)) -> bool
+  (assert-ok label (equal (bytes-to-hex (ws/acr-ws-sha1 msg)) want)))
+
 ;; Verify pure-Alien SHA-1, Base64, and RFC 6455 Sec-WebSocket-Accept against published RFC test vectors.
 (def- run-phase-1-vectors () -> i64
   ;; RFC 3174 / FIPS 180-4 SHA-1 test vectors
-  (assert-ok "sha1-empty"
-    (equal (bytes-to-hex (ws/acr-ws-sha1 "")) "da39a3ee5e6b4b0d3255bfef95601890afd80709"))
-  (assert-ok "sha1-abc"
-    (equal (bytes-to-hex (ws/acr-ws-sha1 "abc")) "a9993e364706816aba3e25717850c26c9cd0d89d"))
-  (assert-ok "sha1-448bit-2blk"
-    (equal (bytes-to-hex (ws/acr-ws-sha1 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
-           "84983e441c3bd26ebaae4aa1f95129e5e54670f1"))
-  (assert-ok "sha1-896bit-2blk"
-    (equal (bytes-to-hex
-             (ws/acr-ws-sha1
-               (cat "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
-                    "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")))
-           "a49b2446a02c645bf419f995b67091253a04a259"))
+  (sha1-vec "sha1-empty" "" "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+  (sha1-vec "sha1-abc" "abc" "a9993e364706816aba3e25717850c26c9cd0d89d")
+  (sha1-vec "sha1-448bit-2blk" "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq" "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
+  (sha1-vec "sha1-896bit-2blk" (cat "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
+                                    "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+    "a49b2446a02c645bf419f995b67091253a04a259")
   ;; RFC 4648 Base64 test vectors
   (assert-ok "b64-empty" (equal (ws/acr-ws-base64-encode "") ""))
   (assert-ok "b64-f" (equal (ws/acr-ws-base64-encode "f") "Zg=="))
@@ -152,6 +159,13 @@
            (send parent (cons 'echo-err (cons c (cons d nil))))
            nil))))))
 
+;; Receive one message and require its kind, length and exact data (labels ws-recv-<tag>, ws-<tag>-kind/-len/-data).
+(def- expect-msg ((conn ws/WsConn) (tag str) (kind sym) (data str)) -> bool !actors
+  (let ((m (require-val (cat "ws-recv-" tag) (ws/acr-ws-recv conn))))
+    (assert-ok (cat "ws-" tag "-kind") (eq (ws/wsmessage-kind m) kind))
+    (assert-ok (cat "ws-" tag "-len") (fx= (len (ws/wsmessage-data m)) (len data)))
+    (assert-ok (cat "ws-" tag "-data") (equal (ws/wsmessage-data m) data))))
+
 ;; Run Phase 2 verifying 7-bit text, 16-bit binary, >65KB 64-bit binary, fragmented text, Ping->Pong, and Close 1000.
 (def- run-phase-2-ws-echo () -> i64 (!io !fs-ro !actors !dyn)
   (let* ((me (self))
@@ -161,57 +175,40 @@
          (conn (require-val "ws-echo-connect" (ws/acr-ws-connect "127.0.0.1" port "/echo"))))
     ;; 1. Small text frame (7-bit payload length)
     (assert-ok "ws-send-small-text" (ws/acr-ws-send-text conn "hello-rfc6455"))
-    (let ((m1 (require-val "ws-recv-small-text" (ws/acr-ws-recv conn))))
-      (assert-ok "ws-small-text-kind" (eq (ws/wsmessage-kind m1) 'text))
-      (assert-ok "ws-small-text-data" (equal (ws/wsmessage-data m1) "hello-rfc6455")))
+    (expect-msg conn "small-text" 'text "hello-rfc6455")
     ;; 2. Medium binary frame (2048 bytes -> 16-bit extended length 126)
     (let ((bin16 (make-binary-payload 2048)))
       (assert-ok "ws-send-bin16" (ws/acr-ws-send-binary conn bin16))
-      (let ((m2 (require-val "ws-recv-bin16" (ws/acr-ws-recv conn))))
-        (assert-ok "ws-bin16-kind" (eq (ws/wsmessage-kind m2) 'binary))
-        (assert-ok "ws-bin16-len" (fx= (len (ws/wsmessage-data m2)) 2048))
-        (assert-ok "ws-bin16-data" (equal (ws/wsmessage-data m2) bin16))))
+      (expect-msg conn "bin16" 'binary bin16))
     ;; 3. Large >65KB binary frame (70000 bytes -> 64-bit extended length 127)
     (let ((bin64 (make-binary-payload 70000)))
       (assert-ok "ws-send-bin64" (ws/acr-ws-send-binary conn bin64))
-      (let ((m3 (require-val "ws-recv-bin64" (ws/acr-ws-recv conn))))
-        (assert-ok "ws-bin64-kind" (eq (ws/wsmessage-kind m3) 'binary))
-        (assert-ok "ws-bin64-len" (fx= (len (ws/wsmessage-data m3)) 70000))
-        (assert-ok "ws-bin64-data" (equal (ws/wsmessage-data m3) bin64))))
+      (expect-msg conn "bin64" 'binary bin64))
     ;; 4. Multi-frame fragmented text message with an interleaved Ping and split 4-byte UTF-8 emoji (F0 9F 98 80)!
-    (let* ((utf8-part1 (cat "frag-one|" (bytes-byte 240) (bytes-byte 159)))
-           (utf8-part2 (cat (bytes-byte 152) (bytes-byte 128) "|frag-two|"))
+    (let* ((utf8-part1 (cat "frag-one|" (octets (list 240 159) nil)))
+           (utf8-part2 (cat (octets (list 152 128) nil) "|frag-two|"))
            (utf8-full (cat utf8-part1 utf8-part2 "frag-three")))
       (assert-ok "ws-frag-1" (ws/acr-ws-send-fragment conn 1 nil utf8-part1))
       (assert-ok "ws-frag-interleaved-ping" (ws/acr-ws-ping conn "mid-frag-ping"))
       (assert-ok "ws-frag-2" (ws/acr-ws-send-fragment conn 0 nil utf8-part2))
       (assert-ok "ws-frag-3" (ws/acr-ws-send-fragment conn 0 t "frag-three"))
       ;; Server auto-replies Pong immediately when it sees the interleaved Ping, then echoes reassembled text.
-      (let ((mp (require-val "ws-recv-mid-pong" (ws/acr-ws-recv conn))))
-        (assert-ok "ws-mid-pong-kind" (eq (ws/wsmessage-kind mp) 'pong))
-        (assert-ok "ws-mid-pong-data" (equal (ws/wsmessage-data mp) "mid-frag-ping")))
-      (let ((mf (require-val "ws-recv-frag" (ws/acr-ws-recv conn))))
-        (assert-ok "ws-frag-kind" (eq (ws/wsmessage-kind mf) 'text))
-        (assert-ok "ws-frag-data" (equal (ws/wsmessage-data mf) utf8-full))))
+      (expect-msg conn "mid-pong" 'pong "mid-frag-ping")
+      (expect-msg conn "frag" 'text utf8-full))
     ;; 5. Outbound strict UTF-8 rejection (invalid UTF-8 text, fragment, and close reason must return nil)
-    (let ((bad-overlong (cat (bytes-byte 192) (bytes-byte 175)))
-          (bad-surrogate (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))))
+    (let ((bad-overlong (octets (list 192 175) nil))
+          (bad-surrogate (octets (list 237 160 128) nil)))
       (assert-ok "ws-outbound-bad-utf8-text" (not (ws/acr-ws-send-text conn bad-overlong)))
       (assert-ok "ws-outbound-bad-utf8-frag" (not (ws/acr-ws-send-fragment conn 1 t bad-overlong)))
       (assert-ok "ws-outbound-bad-utf8-close" (not (ws/acr-ws-close conn 1000 bad-surrogate))))
     ;; 6. Standalone Ping -> automatic Pong
     (assert-ok "ws-send-ping" (ws/acr-ws-ping conn "heartbeat-99"))
-    (let ((m4 (require-val "ws-recv-pong" (ws/acr-ws-recv conn))))
-      (assert-ok "ws-pong-kind" (eq (ws/wsmessage-kind m4) 'pong))
-      (assert-ok "ws-pong-data" (equal (ws/wsmessage-data m4) "heartbeat-99")))
+    (expect-msg conn "pong" 'pong "heartbeat-99")
     ;; 7. Clean Close handshake with status code 1000 (+ idempotent second acr-ws-close check)
     (assert-ok "ws-close-1000" (ws/acr-ws-close conn 1000 "clean-bye"))
     (assert-ok "ws-close-idempotent" (ws/acr-ws-close conn 1000 "clean-bye"))
-    (let ((srv-close (recv-match
-                       ((list 'echo-closed code reason)
-                        (and (fx= code 1000) (equal reason "clean-bye")))
-                       ((:after 5000) nil))))
-      (assert-ok "ws-srv-saw-close-1000" srv-close))
+    (assert-ok "ws-srv-saw-close-1000"
+      (recv-match ((list 'echo-closed code reason) (and (fx= code 1000) (equal reason "clean-bye"))) ((:after 5000) nil)))
     (assert-ok "ws-echo-stop" (ws/acr-ws-stop srv))
     7))
 
@@ -226,19 +223,13 @@
   (HubBroadcast (text str))
   (HubStop (reply-to (pid sym))))
 
-;; Broadcast text to all currently subscribed WebSocket connections in conns.
-(def- hub-broadcast-all ((conns (list ws/WsConn)) (text str)) -> bool !actors
-  (if (null conns)
+;; Broadcast text to the WebSocket connections subscribed in subs under the keys ks, in order.
+(def- hub-broadcast-all ((subs (map i64 ws/WsConn)) (ks (list i64)) (text str)) -> bool !actors
+  (if (null ks)
     t
     (progn
-      (ws/acr-ws-send-text (car conns) text)
-      (hub-broadcast-all (cdr conns) text))))
-
-;; Collect all WsConn values from subscribers map by keys.
-(def- map-vals-loop ((m (map i64 ws/WsConn)) (ks (list i64)) (acc (list ws/WsConn))) -> (list ws/WsConn)
-  (if (null ks)
-    acc
-    (map-vals-loop m (cdr ks) (cons (get m (car ks)) acc))))
+      (ws/acr-ws-send-text (get subs (car ks)) text)
+      (hub-broadcast-all subs (cdr ks) text))))
 
 ;; Pub/sub broadcast hub actor maintaining active subscribers and pushing broadcasts concurrently.
 (def- ws-hub-loop ((subs (map i64 ws/WsConn)) (expected-joins i64) (ready-to (pid sym)) (notified bool)) -> sym !actors
@@ -254,7 +245,7 @@
       ((HubLeave id)
        (ws-hub-loop (if (has subs id) (del subs id) subs) expected-joins ready-to notified))
       ((HubBroadcast text)
-       (hub-broadcast-all (map-vals-loop subs (map-keys subs) nil) text)
+       (hub-broadcast-all subs (reverse (map-keys subs)) text)
        (ws-hub-loop subs expected-joins ready-to notified))
       ((HubStop reply-to)
        (send reply-to 'hub-stopped)
@@ -295,9 +286,7 @@
   (let ((conn (require-val "pubsub-connect"
                 (ws/acr-ws-connect "127.0.0.1" port (cat "/room?id=" (str cid))))))
     (send parent (cons 'client-connected (cons cid nil)))
-    (recv-match
-      ('go-publish t)
-      ((:after 10000) (error "t29 FAIL: pubsub go-publish timeout")))
+    (await-sym 'go-publish 10000 "pubsub go-publish")
     ;; Full-duplex test: spawn a sibling actor sending our 3 publishes WHILE this actor receives all 24 broadcasts!
     (let ((pub-done-parent (self)))
       (spawn (lambda ()
@@ -305,9 +294,7 @@
         (send pub-done-parent 'pub-done))
         nil)
       (let ((unique-got (pubsub-recv-loop conn total-expected (map))))
-        (recv-match
-          ('pub-done t)
-          ((:after 10000) (error "t29 FAIL: pubsub pub-done timeout")))
+        (await-sym 'pub-done 10000 "pubsub pub-done")
         (ws/acr-ws-close conn 1000 "pubsub-done")
         (send parent (cons 'pubsub-client-ok (cons cid (cons unique-got nil))))
         'ok))))
@@ -369,16 +356,12 @@
          (port (ws/acr-ws-port srv))
          (client-pids (spawn-pubsub-clients port 0 n-clients n-msgs total-per-client me nil)))
     (await-connected n-clients)
-    (recv-match
-      ('hub-all-joined t)
-      ((:after 10000) (error "t29 FAIL: hub-all-joined timeout")))
+    (await-sym 'hub-all-joined 10000 "hub-all-joined")
     (send-go-all client-pids)
     (let ((delivered (await-pubsub-done n-clients total-per-client 0)))
       (assert-ok "pubsub-delivered-192" (fx= delivered (fx* n-clients total-per-client)))
       (send hub (HubStop me))
-      (recv-match
-        ('hub-stopped t)
-        ((:after 5000) (error "t29 FAIL: hub-stopped timeout")))
+      (await-sym 'hub-stopped 5000 "hub-stopped")
       (assert-ok "ws-hub-stop" (ws/acr-ws-stop srv))
       delivered)))
 
@@ -402,15 +385,19 @@
       (assert-ok "proto-raw-read-least-nonempty" (fx> (len chunk) 0))
       (raw-read-at-least fd (cat buf chunk) want))))
 
+;; Raw HTTP/1.1 Upgrade request for /proto with a Host header line (or ""), Sec-WebSocket-Key and extra headers.
+(def- upgrade-req ((host str) (key str) (extra str)) -> str
+  (cat "GET /proto HTTP/1.1\r\n" host "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " key
+       "\r\nSec-WebSocket-Version: 13\r\n" extra "\r\n"))
+
+;; Valid RFC 6455 Upgrade request for 127.0.0.1:port plus extra header lines.
+(def- std-upgrade ((port i64) (extra str)) -> str
+  (upgrade-req (cat "Host: 127.0.0.1:" (str port) "\r\n") "dGhlIHNhbXBsZSBub25jZQ==" extra))
+
 ;; Connect raw TCP socket and complete a valid RFC 6455 HTTP/1.1 Upgrade handshake, returning (cons fd rest).
 (def- raw-ws-handshake ((port i64)) -> (pair i64 str) !io
   (let* ((fd (require-val "proto-tcp-connect" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
-         (req (cat "GET /proto HTTP/1.1\r\n"
-                   "Host: 127.0.0.1:" (str port) "\r\n"
-                   "Upgrade: websocket\r\n"
-                   "Connection: Upgrade\r\n"
-                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                   "Sec-WebSocket-Version: 13\r\n\r\n"))
+         (req (std-upgrade port ""))
          (nw (net/acr-tcp-write-opt fd req 5000))
          (_cw (assert-ok "proto-hs-write" (and (not (null nw)) (fx= nw (len req)))))
          (raw (raw-read-until fd "" "\r\n\r\n"))
@@ -478,11 +465,8 @@
                                       (kp (string-find req "Sec-WebSocket-Key: " 0))
                                       (key (if (fx>= kp 0) (sub req (fx+ kp 19) (fx+ kp 43)) ""))
                                       (acc (ws/acr-ws-accept-key key))
-                                      (resp (cat "HTTP/1.1 101 Switching Protocols\r\n"
-                                                 "Upgrade: websocket\r\n"
-                                                 "Connection: Upgrade\r\n"
-                                                 "Sec-WebSocket-Accept: " acc "\r\n"
-                                                 extra-hdr "\r\n\r\n")))
+                                      (resp (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                                 "Sec-WebSocket-Accept: " acc "\r\n" extra-hdr "\r\n\r\n")))
                                  (net/acr-tcp-write-opt cfd resp 5000)
                                  (net/acr-tcp-close cfd)
                                  t))))
@@ -497,19 +481,12 @@
 
 ;; Verify server rejects Upgrade requests with body framing headers and client rejects 101 responses with body framing.
 (def- check-ws-upgrade-smuggling ((port i64)) -> i64 (!io !fs-ro !actors)
-  (let ((base (cat "GET /proto HTTP/1.1\r\n"
-                   "Host: 127.0.0.1:" (str port) "\r\n"
-                   "Upgrade: websocket\r\n"
-                   "Connection: Upgrade\r\n"
-                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                   "Sec-WebSocket-Version: 13\r\n")))
-    (expect-upgrade-400 "smuggle-upgrade-te" port (cat base "Transfer-Encoding: chunked\r\n\r\n"))
-    (expect-upgrade-400 "smuggle-upgrade-cl" port (cat base "Content-Length: 10\r\n\r\n"))
-    (expect-upgrade-400 "smuggle-upgrade-dup-cl" port
-      (cat base "Content-Length: 0\r\nContent-Length: 0\r\n\r\n"))
-    (expect-client-reject-101-hdr "smuggle-101-te" "Transfer-Encoding: chunked")
-    (expect-client-reject-101-hdr "smuggle-101-cl" "Content-Length: 0")
-    5))
+  (expect-upgrade-400 "smuggle-upgrade-te" port (std-upgrade port "Transfer-Encoding: chunked\r\n"))
+  (expect-upgrade-400 "smuggle-upgrade-cl" port (std-upgrade port "Content-Length: 10\r\n"))
+  (expect-upgrade-400 "smuggle-upgrade-dup-cl" port (std-upgrade port "Content-Length: 0\r\nContent-Length: 0\r\n"))
+  (expect-client-reject-101-hdr "smuggle-101-te" "Transfer-Encoding: chunked")
+  (expect-client-reject-101-hdr "smuggle-101-cl" "Content-Length: 0")
+  5)
 
 ;; Run Phase 4 verifying server rejection of RFC 6455 protocol, UTF-8, length, handshake, and empty-Close rules.
 (def- run-phase-4-proto-violations () -> i64 (!io !fs-ro !actors !dyn)
@@ -534,81 +511,37 @@
       (check-mask-boundaries (car hs) (cdr hs) 0)
       (net/acr-tcp-close (car hs)))
     ;; 1. Unmasked client text frame (FIN=1 op=1, MASK=0 len=5, "hello") -> 1002
-    (expect-proto-close "unmasked-client" port
-      (cat (bytes-byte 129) (bytes-byte 5) "hello")
-      1002)
+    (expect-proto-close "unmasked-client" port (cat (octets (list 129 5) nil) "hello") 1002)
     ;; 2. Oversized control frame (Ping with len7=126 -> > 125 bytes) -> 1002
-    (expect-proto-close "oversized-ctrl" port
-      (cat (bytes-byte 137) (bytes-byte 254) (bytes-byte 0) (bytes-byte 128) "ABCD")
-      1002)
+    (expect-proto-close "oversized-ctrl" port (cat (octets (list 137 254 0 128) nil) "ABCD") 1002)
     ;; 3. Fragmented control frame (Ping with FIN=0, MASK=1 len=2) -> 1002
-    (expect-proto-close "fragmented-ctrl" port
-      (cat (bytes-byte 9) (bytes-byte 130) "ABCD" "hi")
-      1002)
+    (expect-proto-close "fragmented-ctrl" port (cat (octets (list 9 130) nil) "ABCD" "hi") 1002)
     ;; 4. Non-zero RSV1 bit on text frame (0xC1 = 193, MASK=1 len=2) -> 1002
-    (expect-proto-close "nonzero-rsv" port
-      (cat (bytes-byte 193) (bytes-byte 130) "ABCD" "hi")
-      1002)
+    (expect-proto-close "nonzero-rsv" port (cat (octets (list 193 130) nil) "ABCD" "hi") 1002)
     ;; 5. Huge 64-bit length frame (> max-frame-bytes=1024, claims 10 MiB, fail-closed without sending payload!) -> 1009
-    (expect-proto-close "huge-frame-cap" port
-      (cat (bytes-byte 130) (bytes-byte 255)
-           (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
-           (bytes-byte 0) (bytes-byte 160) (bytes-byte 0) (bytes-byte 0))
-      1009)
+    (expect-proto-close "huge-frame-cap" port (octets (list 130 255 0 0 0 0 0 160 0 0) nil) 1009)
     ;; 6. Non-minimal 16-bit payload length (len7=126 with length=125 < 126) -> 1002
-    (expect-proto-close "non-minimal-len16" port
-      (cat (bytes-byte 130) (bytes-byte 254) (bytes-byte 0) (bytes-byte 125))
-      1002)
+    (expect-proto-close "non-minimal-len16" port (octets (list 130 254 0 125) nil) 1002)
     ;; 7. Non-minimal 64-bit payload length (len7=127 with length=65535 < 65536) -> 1002 (not 1009!)
-    (expect-proto-close "non-minimal-len64" port
-      (cat (bytes-byte 130) (bytes-byte 255)
-           (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
-           (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255))
-      1002)
+    (expect-proto-close "non-minimal-len64" port (octets (list 130 255 0 0 0 0 0 0 255 255) nil) 1002)
     ;; 8. Invalid UTF-8 in single text frame (overlong 0xC0 0xAF) -> 1007
-    (expect-proto-close "bad-utf8-overlong" port
-      (raw-masked-frame 129 (cat (bytes-byte 192) (bytes-byte 175)))
-      1007)
+    (expect-proto-close "bad-utf8-overlong" port (raw-masked-frame 129 (octets (list 192 175) nil)) 1007)
     ;; 9. Invalid UTF-8 in single text frame (UTF-16 surrogate U+D800: 0xED 0xA0 0x80) -> 1007
-    (expect-proto-close "bad-utf8-surrogate" port
-      (raw-masked-frame 129 (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
-      1007)
+    (expect-proto-close "bad-utf8-surrogate" port (raw-masked-frame 129 (octets (list 237 160 128) nil)) 1007)
     ;; 10. Invalid UTF-8 in single text frame (>U+10FFFF: 0xF4 0x90 0x80 0x80) -> 1007
-    (expect-proto-close "bad-utf8-gt-10ffff" port
-      (raw-masked-frame 129 (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
-      1007)
+    (expect-proto-close "bad-utf8-gt-10ffff" port (raw-masked-frame 129 (octets (list 244 144 128 128) nil)) 1007)
     ;; 11. Invalid UTF-8 in reassembled fragmented text message (truncated 3-byte seq across fragments) -> 1007
     (expect-proto-close "bad-utf8-fragmented" port
-      (cat (raw-masked-frame 1 "valid-")
-           (raw-masked-frame 128 (cat (bytes-byte 226) (bytes-byte 130))))
-      1007)
+      (cat (raw-masked-frame 1 "valid-") (raw-masked-frame 128 (octets (list 226 130) nil))) 1007)
     ;; 12. Invalid UTF-8 in Close frame reason (code 1000 + 0xFF 0xFE) -> 1007
-    (expect-proto-close "bad-utf8-close-reason" port
-      (raw-masked-frame 136 (cat (bytes-byte 3) (bytes-byte 232) (bytes-byte 255) (bytes-byte 254)))
-      1007)
+    (expect-proto-close "bad-utf8-close-reason" port (raw-masked-frame 136 (octets (list 3 232 255 254) nil)) 1007)
     ;; 13. Non-canonical Sec-WebSocket-Key (char 21 is 'R', non-zero low 4 pad bits) -> HTTP 400
     (expect-upgrade-400 "non-canonical-ws-key" port
-      (cat "GET /proto HTTP/1.1\r\n"
-           "Host: 127.0.0.1:" (str port) "\r\n"
-           "Upgrade: websocket\r\n"
-           "Connection: Upgrade\r\n"
-           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZR==\r\n"
-           "Sec-WebSocket-Version: 13\r\n\r\n"))
+      (upgrade-req (cat "Host: 127.0.0.1:" (str port) "\r\n") "dGhlIHNhbXBsZSBub25jZR==" ""))
     ;; 14. Empty/whitespace-only Host header -> HTTP 400
-    (expect-upgrade-400 "empty-host-header" port
-      (cat "GET /proto HTTP/1.1\r\n"
-           "Host:    \r\n"
-           "Upgrade: websocket\r\n"
-           "Connection: Upgrade\r\n"
-           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-           "Sec-WebSocket-Version: 13\r\n\r\n"))
+    (expect-upgrade-400 "empty-host-header" port (upgrade-req "Host:    \r\n" "dGhlIHNhbXBsZSBub25jZQ==" ""))
     ;; 15. Missing Host header -> HTTP 400
-    (expect-upgrade-400 "missing-host-header" port
-      (cat "GET /proto HTTP/1.1\r\n"
-           "Upgrade: websocket\r\n"
-           "Connection: Upgrade\r\n"
-           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-           "Sec-WebSocket-Version: 13\r\n\r\n"))
+    (expect-upgrade-400 "missing-host-header" port (upgrade-req "" "dGhlIHNhbXBsZSBub25jZQ==" ""))
     ;; 16. Empty incoming Close frame MUST be echoed as 0-byte Close payload while reporting local code 1005
     (let* ((hs (raw-ws-handshake port))
            (fd (car hs))
@@ -621,11 +554,8 @@
            (b1 (byte buf 1)))
       (net/acr-tcp-close fd)
       (assert-ok "empty-close-echo-hdr" (and (fx= b0 136) (fx= b1 0)))
-      (let ((srv-saw (recv-match
-                       ((list 'proto-close code reason)
-                        (and (fx= code 1005) (equal reason "")))
-                       ((:after 5000) nil))))
-        (assert-ok "empty-close-local-1005" srv-saw)))
+      (assert-ok "empty-close-local-1005"
+        (recv-match ((list 'proto-close code reason) (and (fx= code 1005) (equal reason ""))) ((:after 5000) nil))))
     (let ((smug (check-ws-upgrade-smuggling port)))
       (assert-ok "proto-srv-stop" (ws/acr-ws-stop srv))
       (fx+ 16 smug))))
@@ -673,6 +603,14 @@
         (if (and (mapp hdrs) (has hdrs k)) (get hdrs k) ""))
       "")))
 
+;; Pinned one-shot HTTPS GET of path with no extra headers and an empty body.
+(def- get-pinned ((port i64) (path str) (pub str)) -> (? http/HttpClientResp) (!io !fs-ro)
+  (http/acr-https-fetch-pinned "127.0.0.1" port "GET" path (map) "" pub 10000))
+
+;; Body-less keep-alive request on sess that must succeed (else fail with label); returns (session . response).
+(def- ka-req ((label str) (sess http/HttpsSession) (method str) (path str)) -> (pair http/HttpsSession http/HttpClientResp) !io
+  (require-val label (http/acr-https-session-request sess method path (map) "" 10000)))
+
 ;; Run Phase 5 verifying unified acr_http HTTPS routing, pinned fetch, wrong-pin rejection, SSE, and keep-alive.
 (def- run-phase-5-https () -> i64 (!io !fs-ro !actors !dyn)
   (let* ((cp (tls/acr-tls-self-signed-cert))
@@ -690,8 +628,7 @@
          (_csrv (assert-ok "https-srv-started" (mapp srv)))
          (port (http/acr-http-port srv)))
     ;; 1. Pinned GET /ping
-    (let ((r1 (http/acr-https-fetch-pinned "127.0.0.1" port "GET" "/ping" (map) "" pub 10000)))
-      (assert-ok "https-get-ping" (resp-ok-p r1 200 "https-pong")))
+    (assert-ok "https-get-ping" (resp-ok-p (get-pinned port "/ping" pub) 200 "https-pong"))
     ;; 2. Pinned POST /echo with custom header + JSON body
     (let* ((payload "{\"tls\":1.3,\"unified\":true}")
            (r2 (http/acr-https-fetch-pinned "127.0.0.1" port "POST" "/echo"
@@ -701,38 +638,34 @@
         (and (resp-ok-p r2 200 payload)
              (equal (resp-hdr r2 "x-server-tag") "pin-ok"))))
     ;; 3. Pinned GET prefix route with query string
-    (let ((r3 (http/acr-https-fetch-pinned "127.0.0.1" port "GET" "/v1/items?k=9" (map) "" pub 10000)))
-      (assert-ok "https-prefix" (resp-ok-p r3 200 "v1:/v1/items?k=9")))
+    (assert-ok "https-prefix" (resp-ok-p (get-pinned port "/v1/items?k=9" pub) 200 "v1:/v1/items?k=9"))
     ;; 4. Pinned GET 404 route
-    (let ((r4 (http/acr-https-fetch-pinned "127.0.0.1" port "GET" "/no-such-route" (map) "" pub 10000)))
-      (assert-ok "https-404" (resp-ok-p r4 404 "Not Found")))
+    (assert-ok "https-404" (resp-ok-p (get-pinned port "/no-such-route" pub) 404 "Not Found"))
     ;; 5. Pinned chunked SSE stream over HTTPS
-    (let ((r5 (http/acr-https-fetch-pinned "127.0.0.1" port "GET" "/sse" (map) "" pub 10000)))
+    (let ((r5 (get-pinned port "/sse" pub)))
       (assert-ok "https-sse"
         (and (resp-ok-p r5 200 "data: tls-event-1\n\ndata: tls-event-2\n\n")
              (equal (resp-hdr r5 "transfer-encoding") "chunked"))))
     ;; 6. Wrong Ed25519 pin MUST be rejected!
-    (let ((r-bad (http/acr-https-fetch-pinned "127.0.0.1" port "GET" "/ping" (map) "" wrong-pub 10000)))
-      (assert-ok "https-wrong-pin-rejected" (null r-bad)))
+    (assert-ok "https-wrong-pin-rejected" (null (get-pinned port "/ping" wrong-pub)))
     ;; 7. Persistent TLS 1.3 HTTP/1.1 Keep-Alive session (GET + POST + 404 + SSE over ONE TLS connection!)
     (let* ((s0 (require-val "https-ka-connect" (http/acr-https-connect-pinned "127.0.0.1" port pub 10000)))
-           (ex1 (require-val "https-ka-1" (http/acr-https-session-request s0 "GET" "/ping" (map) "" 10000)))
+           (ex1 (ka-req "https-ka-1" s0 "GET" "/ping"))
            (_c1 (assert-ok "https-ka-1" (resp-ok-p (cdr ex1) 200 "https-pong")))
            (ex2 (require-val "https-ka-2" (http/acr-https-session-request (car ex1) "POST" "/echo"
                   (map "X-Client-Tag" "ka-2") "keep-alive-body-2" 10000)))
            (_c2 (assert-ok "https-ka-2"
                   (and (resp-ok-p (cdr ex2) 200 "keep-alive-body-2")
                        (equal (resp-hdr (cdr ex2) "x-server-tag") "ka-2"))))
-           (ex3 (require-val "https-ka-3" (http/acr-https-session-request (car ex2) "GET" "/missing-ka" (map) "" 10000)))
+           (ex3 (ka-req "https-ka-3" (car ex2) "GET" "/missing-ka"))
            (_c3 (assert-ok "https-ka-3-404" (resp-ok-p (cdr ex3) 404 "Not Found")))
-           (ex4 (require-val "https-ka-4" (http/acr-https-session-request (car ex3) "GET" "/sse" (map) "" 10000)))
-           (_c4 (assert-ok "https-ka-4-sse"
-                  (resp-ok-p (cdr ex4) 200 "data: tls-event-1\n\ndata: tls-event-2\n\n")))
-           (ex5 (require-val "https-ka-5" (http/acr-https-session-request (car ex4) "HEAD" "/sse" (map) "" 10000)))
+           (ex4 (ka-req "https-ka-4" (car ex3) "GET" "/sse"))
+           (_c4 (assert-ok "https-ka-4-sse" (resp-ok-p (cdr ex4) 200 "data: tls-event-1\n\ndata: tls-event-2\n\n")))
+           (ex5 (ka-req "https-ka-5" (car ex4) "HEAD" "/sse"))
            (_c5 (assert-ok "https-ka-5-head"
                   (and (resp-ok-p (cdr ex5) 200 "")
                        (equal (resp-hdr (cdr ex5) "transfer-encoding") ""))))
-           (ex6 (require-val "https-ka-6" (http/acr-https-session-request (car ex5) "GET" "/ping" (map) "" 10000))))
+           (ex6 (ka-req "https-ka-6" (car ex5) "GET" "/ping")))
       (assert-ok "https-ka-6-after-head" (resp-ok-p (cdr ex6) 200 "https-pong"))
       (assert-ok "https-ka-close" (http/acr-https-session-close (car ex6))))
     (assert-ok "https-srv-stop" (http/acr-http-stop srv))
@@ -781,6 +714,29 @@
      (flood-stream-chunks st payload (fx- rem 1)))
     (t t)))
 
+;; Raw HTTP/1.1 GET of path for Host 127.0.0.1:port with the given Connection header value.
+(def- raw-get ((path str) (port i64) (conn str)) -> str
+  (cat "GET " path " HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: " conn "\r\n\r\n"))
+
+;; Open a pinned TLS connection to port (else fail with conn-label) and write req (else fail with write-label).
+(def- tls-send ((conn-label str) (write-label str) (port i64) (pub str) (req str)) -> tls/TLSConnection (!io !fs-ro)
+  (let ((c (require-val conn-label (tls/acr-tls-connect-pinned "127.0.0.1" port pub 10000))))
+    (require-val write-label (tls/acr-tls-write c req))))
+
+;; Await the connection actor pid announced as (tag pid), failing with "<label> timeout" after 5 s.
+(def- await-pid ((tag sym) (label str)) -> (pid sym) !actors
+  (recv-match
+    ((list t2 p) :when (eq t2 tag) p)
+    ((:after 5000) (error (cat "t29 FAIL: " label " timeout")))))
+
+;; Wait up to 5 s for the 'down of p: want 'any accepts every exit reason, 'normal only a normal exit and
+;; 'crash only an abnormal one.
+(def- await-down ((p (pid sym)) (want sym)) -> bool !actors
+  (recv-match
+    ((list 'down q reason) :when (equal q p)
+     (cond ((eq want 'any) t) ((eq want 'normal) (eq reason 'normal)) (t (not (eq reason 'normal)))))
+    ((:after 5000) nil)))
+
 ;; Run Phase 6 verifying:
 ;;   1. WS server stop kills active connections & closes fds (Finding #2)
 ;;   2. HTTPS crash after req #1 closes raw TCP fd with ZERO stale-nonce TLS record (Finding #1)
@@ -798,15 +754,10 @@
                          t))))
            (ws-port (ws/acr-ws-port ws-srv))
            (ws-cli (require-val "ws-stop-cli" (ws/acr-ws-connect "127.0.0.1" ws-port "/hold")))
-           (ws-cpid (recv-match
-                      ((list 'ws-conn-pid p) p)
-                      ((:after 5000) (error "t29 FAIL: ws-stop-cpid timeout")))))
+           (ws-cpid (await-pid 'ws-conn-pid "ws-stop-cpid")))
       (monitor ws-cpid)
       (assert-ok "ws-stop-with-active-conn" (ws/acr-ws-stop ws-srv))
-      (let ((ws-down (recv-match
-                       ((list 'down p _) :when (equal p ws-cpid) t)
-                       ((:after 5000) nil))))
-        (assert-ok "ws-active-actor-killed-on-stop" ws-down))
+      (assert-ok "ws-active-actor-killed-on-stop" (await-down ws-cpid 'any))
       (assert-ok "ws-client-sees-eof-on-stop" (null (ws/acr-ws-recv-timeout ws-cli 2000)))
       (ws/acr-ws-close ws-cli 1000 ""))
     ;; 2. Unified HTTPS crash, invalid-session close, stream timeout/orphan cleanup, and server stop
@@ -843,22 +794,15 @@
            (_hs-ok (assert-ok "lc-https-srv-ok" (mapp https-srv)))
            (hport (http/acr-http-port https-srv)))
       ;; 2a. HTTPS handler crash after 1 successful keep-alive request MUST close raw TCP fd with ZERO TLS record!
-      (let* ((c0 (require-val "crash-tls-connect" (tls/acr-tls-connect-pinned "127.0.0.1" hport pub 10000)))
-             (req1 (cat "GET /ok HTTP/1.1\r\nHost: 127.0.0.1:" (str hport) "\r\nConnection: keep-alive\r\n\r\n"))
-             (c1 (require-val "crash-write-req1" (tls/acr-tls-write c0 req1)))
+      (let* ((c1 (tls-send "crash-tls-connect" "crash-write-req1" hport pub (raw-get "/ok" hport "keep-alive")))
              (rd1 (tls-read-until c1 "" "alive"))
              (c2 (car rd1))
-             (crash-cpid (recv-match
-                           ((list 'https-conn-pid p) p)
-                           ((:after 5000) (error "t29 FAIL: crash-cpid timeout")))))
+             (crash-cpid (await-pid 'https-conn-pid "crash-cpid")))
         (monitor crash-cpid)
         ;; Send request #2 triggering handler crash (server already encrypted record seq=0 for req #1!)
-        (let* ((req2 (cat "GET /crash HTTP/1.1\r\nHost: 127.0.0.1:" (str hport) "\r\nConnection: keep-alive\r\n\r\n"))
-               (c3 (require-val "crash-write-req2" (tls/acr-tls-write c2 req2)))
+        (let* ((c3 (require-val "crash-write-req2" (tls/acr-tls-write c2 (raw-get "/crash" hport "keep-alive"))))
                (raw-fd (tls-raw-fd c3))
-               (down-ok (recv-match
-                          ((list 'down p reason) :when (equal p crash-cpid) (not (eq reason 'normal)))
-                          ((:after 5000) nil)))
+               (down-ok (await-down crash-cpid 'crash))
                ;; Read RAW TCP bytes: MUST be "" (clean EOF, ZERO bytes -> NO stale-nonce close_notify record!)
                (raw-after (net/acr-tcp-read-opt raw-fd 4096 5000)))
           (net/acr-tcp-close raw-fd)
@@ -868,23 +812,15 @@
       ;; 2b. Finding #9: acr-https-session-request invalid method closes session TLS socket cleanly!
       (let* ((s-bad0 (require-val "https-bad-sess-connect"
                        (http/acr-https-connect-pinned "127.0.0.1" hport pub 10000)))
-             (ex-ok (require-val "https-bad-sess-warmup"
-                      (http/acr-https-session-request s-bad0 "GET" "/ok" (map) "" 10000)))
+             (ex-ok (ka-req "https-bad-sess-warmup" s-bad0 "GET" "/ok"))
              (_c-ok (assert-ok "https-bad-sess-warmup" (resp-ok-p (cdr ex-ok) 200 "alive")))
-             (bad-cpid (recv-match
-                         ((list 'https-conn-pid p) p)
-                         ((:after 5000) (error "t29 FAIL: bad-cpid timeout")))))
+             (bad-cpid (await-pid 'https-conn-pid "bad-cpid")))
         (monitor bad-cpid)
         (let ((r-bad-meth (http/acr-https-session-request (car ex-ok) "BAD METHOD" "/ok" (map) "" 5000)))
           (assert-ok "https-bad-sess-returns-nil" (null r-bad-meth))
-          (let ((srv-closed (recv-match
-                              ((list 'down p reason) :when (equal p bad-cpid) (eq reason 'normal))
-                              ((:after 5000) nil))))
-            (assert-ok "https-bad-sess-closed-conn" srv-closed))))
+          (assert-ok "https-bad-sess-closed-conn" (await-down bad-cpid 'normal))))
       ;; 2c. Finding #3a: Orphaned HTTPS stream (handler exits without calling stream-end) closes TLS fd!
-      (let* ((co0 (require-val "orphan-tls-connect" (tls/acr-tls-connect-pinned "127.0.0.1" hport pub 10000)))
-             (oreq (cat "GET /orphan-stream HTTP/1.1\r\nHost: 127.0.0.1:" (str hport) "\r\nConnection: close\r\n\r\n"))
-             (co1 (require-val "orphan-write" (tls/acr-tls-write co0 oreq)))
+      (let* ((co1 (tls-send "orphan-tls-connect" "orphan-write" hport pub (raw-get "/orphan-stream" hport "close")))
              (ord1 (tls-read-until co1 "" "transfer-encoding: chunked"))
              (co2 (car ord1))
              (oraw-fd (tls-raw-fd co2))
@@ -892,9 +828,7 @@
         (net/acr-tcp-close oraw-fd)
         (assert-ok "https-orphan-stream-closed-fd" eof-ok))
       ;; 2d. Finding #3b: HTTPS stream write timeout cancels writer actor and closes TLS fd (no orphan)!
-      (let* ((ct0 (require-val "timeout-tls-connect" (tls/acr-tls-connect-pinned "127.0.0.1" hport pub 10000)))
-             (treq (cat "GET /timeout-stream HTTP/1.1\r\nHost: 127.0.0.1:" (str hport) "\r\nConnection: close\r\n\r\n"))
-             (ct1 (require-val "timeout-write" (tls/acr-tls-write ct0 treq)))
+      (let* ((ct1 (tls-send "timeout-tls-connect" "timeout-write" hport pub (raw-get "/timeout-stream" hport "close")))
              (traw-fd (tls-raw-fd ct1))
              ;; Do NOT read from traw-fd until server's stream write times out (150ms)!
              (tmo-hit (recv-match
@@ -906,30 +840,20 @@
         (assert-ok "https-stream-timeout-triggered" tmo-hit)
         (assert-ok "https-stream-timeout-closed-fd" drain-eof))
       ;; 2d2. Non-streaming HTTPS 1xx response forces Connection: close & EOF (no pipelined response desync).
-      (let* ((ch0 (require-val "hint103-tls-connect" (tls/acr-tls-connect-pinned "127.0.0.1" hport pub 10000)))
-             (hreq (cat "GET /hint-103 HTTP/1.1\r\nHost: 127.0.0.1:" (str hport)
-                        "\r\nConnection: keep-alive\r\n\r\n"
-                        "GET /ping-200 HTTP/1.1\r\nHost: 127.0.0.1:" (str hport)
-                        "\r\nConnection: keep-alive\r\n\r\n"))
-             (ch1 (require-val "hint103-write" (tls/acr-tls-write ch0 hreq)))
+      (let* ((ch1 (tls-send "hint103-tls-connect" "hint103-write" hport pub
+                    (cat (raw-get "/hint-103" hport "keep-alive") (raw-get "/ping-200" hport "keep-alive"))))
              (hraw (tls-read-all-eof ch1 "" 32)))
         (assert-ok "https-nonstream-103-status" (fx>= (string-find hraw "HTTP/1.1 103" 0) 0))
         (assert-ok "https-nonstream-103-close" (fx>= (string-find hraw "connection: close" 0) 0))
         (assert-ok "https-nonstream-103-no-pipelined-pong" (fx< (string-find hraw "pong" 0) 0)))
       ;; 2e. Finding #2: Stopping HTTPS server kills active keep-alive connection actor & closes TCP fd!
       (let* ((s0 (require-val "https-stop-sess" (http/acr-https-connect-pinned "127.0.0.1" hport pub 10000)))
-             (ex1 (require-val "https-post-crash-healthy"
-                    (http/acr-https-session-request s0 "GET" "/ok" (map) "" 10000)))
+             (ex1 (ka-req "https-post-crash-healthy" s0 "GET" "/ok"))
              (_c1 (assert-ok "https-post-crash-healthy" (resp-ok-p (cdr ex1) 200 "alive")))
-             (ka-cpid (recv-match
-                        ((list 'https-conn-pid p) p)
-                        ((:after 5000) (error "t29 FAIL: ka-cpid timeout")))))
+             (ka-cpid (await-pid 'https-conn-pid "ka-cpid")))
         (monitor ka-cpid)
         (assert-ok "https-stop-with-active-conn" (http/acr-http-stop https-srv))
-        (let ((ka-down (recv-match
-                         ((list 'down p _) :when (equal p ka-cpid) t)
-                         ((:after 5000) nil))))
-          (assert-ok "https-active-actor-killed-on-stop" ka-down))
+        (assert-ok "https-active-actor-killed-on-stop" (await-down ka-cpid 'any))
         (let ((ex2 (http/acr-https-session-request (car ex1) "GET" "/ok" (map) "" 2000)))
           (assert-ok "https-client-sees-closed-on-stop" (null ex2)))))
     7))

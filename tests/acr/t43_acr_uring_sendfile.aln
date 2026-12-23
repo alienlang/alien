@@ -13,6 +13,8 @@
 
 (import acr_net :as net)
 (import acr_http :as http)
+(import acr_actor_helpers :only (sleep-ms))
+(import acr_net_helpers :only (read-all))
 
 ;; Builds n deterministic bytes cycling through 61 printable characters.
 (def- pattern-bytes ((n i64)) -> str
@@ -32,22 +34,6 @@
   (if (fx>= i m)
     (bytes-concat (reverse acc))
     (pattern-chunk off m (fx+ i 1) (cons (bytes-byte (fx+ 48 (mod (fx+ off i) 61))) acc))))
-
-;; Reads fd until EOF (or a read timeout), returning every byte received.
-(def- read-all ((fd i64) (acc (list str))) -> str !io
-  (let ((chunk (net/acr-tcp-read-opt fd 4096 3000)))
-    (if (or (null chunk) (fx= (len chunk) 0))
-      (bytes-concat (reverse acc))
-      (read-all fd (cons chunk acc)))))
-
-;; Reads exactly want bytes from fd (fewer on EOF or timeout).
-(def- read-n ((fd i64) (want i64) (acc (list str)) (got i64)) -> str !io
-  (if (fx>= got want)
-    (bytes-concat (reverse acc))
-    (let ((chunk (net/acr-tcp-read-opt fd (if (fx> (fx- want got) 4096) 4096 (fx- want got)) 3000)))
-      (if (or (null chunk) (fx= (len chunk) 0))
-        (bytes-concat (reverse acc))
-        (read-n fd want (cons chunk acc) (fx+ got (len chunk)))))))
 
 ;; Fails the test with msg.
 (def- fail ((msg str)) -> bool
@@ -76,11 +62,17 @@
              (me (self))
              (_s (spawn sendfile-server (list lfd me path head off cnt)))
              (cfd (net/acr-tcp-connect-opt "127.0.0.1" port 3000))
-             (got (if (null cfd) "" (read-all cfd nil)))
+             (got (if (null cfd) "" (read-all cfd 4096 nil)))
              (res (recv-match ((cons 'sent r) r) ((:after 5000) nil))))
         (if (null cfd) nil (net/acr-tcp-close cfd))
         (net/acr-tcp-close lfd)
         (cons got res)))))
+
+;; Runs one sendfile case, failing with label unless the client got want-bytes and the server returned want-res.
+(def- check-sendfile ((label str) (path str) (head str) (off i64) (cnt i64) (want-bytes str) (want-res (? i64)))
+                     -> bool (!io !actors !fs-ro)
+  (let ((r (run-sendfile path head off cnt)))
+    (if (and (equal (car r) want-bytes) (equal (cdr r) want-res)) t (fail label))))
 
 ;; Client feeding the splice relay: connects, writes data, then closes.
 (def- splice-feeder ((port i64) (data str)) -> bool !io
@@ -99,7 +91,7 @@
     (if (or (null src) (null dst))
       (progn (send parent (cons 'spliced nil)) nil)
       (let* ((r (net/acr-net-splice src dst cnt 5000))
-             (rest (if (fx>= cnt 0) (read-all src nil) ""))
+             (rest (if (fx>= cnt 0) (read-all src 4096 nil) ""))
              (_w (if (fx> (len rest) 0) (net/acr-tcp-write-opt dst rest 5000) 0)))
         (net/acr-tcp-close src)
         (net/acr-tcp-close dst)
@@ -116,7 +108,7 @@
              (_r (spawn splice-relay (list (car lin) (car lout) cnt me)))
              (sink (net/acr-tcp-connect-opt "127.0.0.1" (cdr lout) 3000))
              (_f (spawn splice-feeder (list (cdr lin) data)))
-             (got (if (null sink) "" (read-all sink nil)))
+             (got (if (null sink) "" (read-all sink 4096 nil)))
              (res (recv-match ((cons 'spliced r) r) ((:after 5000) nil))))
         (if (null sink) nil (net/acr-tcp-close sink))
         (net/acr-tcp-close (car lin))
@@ -128,38 +120,13 @@
   (let ((i (string-find s needle pos)))
     (if (fx< i 0) acc (count-occ s needle (fx+ i (len needle)) (fx+ acc 1)))))
 
-;; Pipelines two GETs (the second asking to close) on one connection and returns everything received.
-(def- raw-pipelined ((port i64)) -> str !io
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
-    (if (null fd)
-      ""
-      (let ((_w (net/acr-tcp-write-opt fd
-                  (cat "GET /file HTTP/1.1\r\nHost: t43\r\n\r\n"
-                       "GET /file HTTP/1.1\r\nHost: t43\r\nConnection: close\r\n\r\n")
-                  3000))
-            (got (read-all fd nil)))
-        (net/acr-tcp-close fd)
-        got))))
-
-;; Sends a HEAD request and returns the raw response bytes.
-(def- raw-head ((port i64)) -> str !io
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
-    (if (null fd)
-      ""
-      (let ((_w (net/acr-tcp-write-opt fd "HEAD /file HTTP/1.1\r\nHost: t43\r\nConnection: close\r\n\r\n" 3000))
-            (got (read-all fd nil)))
-        (net/acr-tcp-close fd)
-        got))))
-
 ;; Exercises acr-http-send-file through a live server and returns the number of checks passed.
 (def- http-checks ((path str) (content str)) -> i64 (!io !actors !dyn !fs-ro !try)
-  (let* ((router (http/acr-http-router
-                   (list (list "GET" "/file"
-                           (lambda ((req http/HttpReq)) -> http/HttpHandlerOut
-                             (http/acr-http-send-file req 200 (map "content-type" "application/octet-stream") path)))
-                         (list "HEAD" "/file"
-                           (lambda ((req http/HttpReq)) -> http/HttpHandlerOut
-                             (http/acr-http-send-file req 200 (map "content-type" "application/octet-stream") path)))
+  (let* ((file-h (lambda ((req http/HttpReq)) -> http/HttpHandlerOut
+                   (http/acr-http-send-file req 200 (map "content-type" "application/octet-stream") path)))
+         (router (http/acr-http-router
+                   (list (list "GET" "/file" file-h)
+                         (list "HEAD" "/file" file-h)
                          (list "GET" "/missing"
                            (lambda ((req http/HttpReq)) -> http/HttpHandlerOut
                              (http/acr-http-send-file req 200 nil (cat path ".missing")))))))
@@ -170,11 +137,13 @@
          (ok1 (and (not (null r1)) (fx= (get r1 ':status) 200) (equal (get r1 ':body) content)))
          (r2 (http/acr-http-get "127.0.0.1" port "/missing"))
          (ok2 (and (not (null r2)) (fx= (get r2 ':status) 404)))
-         (hd (raw-head port))
+         (hd (raw-request port "HEAD /file HTTP/1.1\r\nHost: t43\r\nConnection: close\r\n\r\n"))
          (ok3 (and (s-prefix-p hd "HTTP/1.1 200 ")
                    (fx>= (string-find hd (cat "content-length: " (str size) "\r\n") 0) 0)
                    (fx= (fx+ (string-find hd "\r\n\r\n" 0) 4) (len hd))))
-         (pp (raw-pipelined port))
+         ;; Two pipelined GETs on one connection, the second asking to close.
+         (pp (raw-request port (cat "GET /file HTTP/1.1\r\nHost: t43\r\n\r\n"
+                                    "GET /file HTTP/1.1\r\nHost: t43\r\nConnection: close\r\n\r\n")))
          (ok4 (pipelined-ok-p pp content)))
     (http/acr-http-stop srv)
     (if (not ok1) (fail "http GET send-file body") nil)
@@ -225,10 +194,6 @@
 (def- flood-writer ((fd i64) (data str)) -> bool !io
   (progn (net/acr-tcp-write-opt fd data 4000) t))
 
-;; Sleeps ms milliseconds inside the current actor.
-(def- nap ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
-
 ;; Starts an infinite splice relay, then closes the destination handle while the source is idle
 ;; (close-dst) or the source handle while the relay is parked on a destination whose reader never reads.
 ;; Returns t when the relay reported a failed splice within 3 s of the close.
@@ -246,7 +211,7 @@
              (ok (if (or (null feeder) (null sink) (null src) (null dst))
                    nil
                    (let* ((_f (if close-dst nil (spawn flood-writer (list feeder flood))))
-                          (_n (nap (if close-dst 200 600)))
+                          (_n (sleep-ms (if close-dst 200 600)))
                           (_c (net/acr-tcp-close (if close-dst dst src)))
                           (res (recv-match ((cons 'spliced r) (cons t r)) ((:after 3000) (cons nil nil)))))
                      (and (car res) (null (cdr res)))))))
@@ -264,7 +229,7 @@
       (if (or (null chunk) (fx= (len chunk) 0))
         got
         (progn
-          (nap 25)
+          (sleep-ms 25)
           (slow-read fd (fx- rounds 1) (fx+ got (len chunk))))))))
 
 ;; Sends a big file with a 300 ms whole-transfer timeout to a slow reader and returns (pair
@@ -303,7 +268,7 @@
     (if (null fd)
       ""
       (let ((_w (net/acr-tcp-write-opt fd wire 3000))
-            (got (read-all fd nil)))
+            (got (read-all fd 4096 nil)))
         (net/acr-tcp-close fd)
         got))))
 
@@ -385,22 +350,14 @@
          (size 300000)
          (content (pattern-bytes size))
          (_wf (write-file path content))
-         (a (run-sendfile path "" 0 -1))
-         (_a (if (and (equal (car a) content) (equal (cdr a) size)) t (fail "sendfile whole file")))
-         (b (run-sendfile path "" 1000 5000))
-         (_b (if (and (equal (car b) (sub content 1000 6000)) (equal (cdr b) 5000)) t (fail "sendfile slice")))
-         (c (run-sendfile path "HEAD-BYTES\n" 299990 10))
-         (_c (if (and (equal (car c) (cat "HEAD-BYTES\n" (sub content 299990 300000))) (equal (cdr c) 21))
-               t
-               (fail "sendfile with head")))
-         (d (run-sendfile (cat path ".nope") "X" 0 -1))
-         (_d (if (and (equal (car d) "") (null (cdr d))) t (fail "sendfile missing path sent bytes")))
-         (e (run-sendfile "/tmp" "X" 0 -1))
-         (_e (if (and (equal (car e) "") (null (cdr e))) t (fail "sendfile directory sent bytes")))
-         (f (run-sendfile path "X" 299000 5000))
-         (_f (if (and (equal (car f) "") (null (cdr f))) t (fail "sendfile count past EOF sent bytes")))
-         (g (run-sendfile path "" 300000 -1))
-         (_g (if (and (equal (car g) "") (equal (cdr g) 0)) t (fail "sendfile empty tail")))
+         (_a (check-sendfile "sendfile whole file" path "" 0 -1 content size))
+         (_b (check-sendfile "sendfile slice" path "" 1000 5000 (sub content 1000 6000) 5000))
+         (_c (check-sendfile "sendfile with head" path "HEAD-BYTES\n" 299990 10
+               (cat "HEAD-BYTES\n" (sub content 299990 300000)) 21))
+         (_d (check-sendfile "sendfile missing path sent bytes" (cat path ".nope") "X" 0 -1 "" nil))
+         (_e (check-sendfile "sendfile directory sent bytes" "/tmp" "X" 0 -1 "" nil))
+         (_f (check-sendfile "sendfile count past EOF sent bytes" path "X" 299000 5000 "" nil))
+         (_g (check-sendfile "sendfile empty tail" path "" 300000 -1 "" 0))
          (sp (run-splice content -1))
          (_sp (if (and (equal (car sp) content) (equal (cdr sp) size)) t (fail "splice until EOF")))
          (sq (run-splice content 1000))
@@ -436,8 +393,7 @@
          (have-chmod (fx= (car (sys-exec (list "/usr/bin/chmod" "000" locked0) "")) 0))
          (locked (if (and have-chmod (not (root-p))) locked0 nil))
          (_ls (if (null locked) (print "  [SKIP] t43 unreadable-file case: chmod unavailable or running as root") nil))
-         (ls (if (null locked) (cons "" nil) (run-sendfile locked "X" 0 -1)))
-         (_lk (if (and (equal (car ls) "") (null (cdr ls))) t (fail "sendfile unreadable file sent bytes")))
+         (_lk (or (null locked) (check-sendfile "sendfile unreadable file sent bytes" locked "X" 0 -1 "" nil)))
          (he (http-edge-checks path size fifo locked)))
     (sys-unlink path)
     (sys-unlink bigpath)
