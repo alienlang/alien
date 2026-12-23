@@ -1589,8 +1589,8 @@
            (let ((c-err (xat-ms-check-all root want
                           (list (cons "tools/xa_cli.aln" "xac-compiler-modules")
                                 (cons "tools/xa_run_tests.aln" "xrt-compiler-modules")
-                                (cons "tests/run_air_m5b_selftest.aln" "compiler-module-paths")
-                                (cons "tests/run_alien_s_num_selftest.aln" "compiler-modules")))))
+                                (cons "tests/air/run_air_m5b_selftest.aln" "compiler-module-paths")
+                                (cons "tests/alien_s/run_alien_s_num_selftest.aln" "compiler-modules")))))
              (if (not (null c-err))
                c-err
                (xat-phase0-selftest-modlist-sync root mk-txt)))))))))

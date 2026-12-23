@@ -42,7 +42,7 @@ Status: Part 1 (warp-per-row kernels, opt-in dispatch behind `ALIEN_ML_LN_WARP_R
   - Backward kernel wiring and launch emission defensively guard `one-k` with `(not warp)` (today `dwdb-1k-p` already requires `cols >= 4096`, disjoint from `cols <= 64`, so the guard protects against any future threshold overlap).
 - bf16 exports: all 17 bf16 kernel ASTs and cache keys are exported alongside `dt`-parameterized dW/dB launch-arg builders (`ln-warp-dwdb-s1-args`, `ln-warp-dwdb-s2-args`, `swish-ln-warp-dwdb-s2-args`). Forward and dX launch-arg builders (`ln-fast-fwd-args`, `ln-fast-dx-args`, `swish-ln-fwd-args`, `swish-ln-bwd-dx-args`, `swish-ln-bwd-dx-add-args`) remain f32-only until a bf16 LayerNorm planner path is added.
 
-### 1.5 Automated verification (`tests/ml/m39_plan_ln_warp_row_test.aln` and `tests/ml/m1b_ptx_test.aln`)
+### 1.5 Automated verification (`tests/ml/gpu/m39_plan_ln_warp_row_test.aln` and `tests/ml/gpu/m1b_ptx_test.aln`)
 
 - T1 (all 34 kernels): parse and verify, emit `sm_80` and `sm_90` via `ptx_emit_sm80`, `sm_90a` via `ptx_emit_sm90a`, plus legacy and C11 output (including all 8 Stage-2 kernels), parse all four PTX outputs with `ptx_parse`, verify `.reqntid 128, 1, 1`, 0 `bar.`, and 0 `st.global.u32`; bf16 kernels move tensor elements only via `ld/st.global.u16`.
 - T2/T3 (SIMT parity): 32 f32 forward/backward checks and 32 bitwise bf16 RNE parity checks across every claimed width (`64, 63, 48, 33, 32, 17, 1`) in both forward and backward, plus 3 cross-checks against the 128-thread kernels.

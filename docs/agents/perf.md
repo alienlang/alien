@@ -22,7 +22,7 @@ build/alien --lib-dir lib --file <entry.aln> -O2 --check-only \
   --opt-notes --opt-notes-pass loop_vec,loop_slp,sroa --opt-notes-fn <fn>
 ```
 
-- **Lock In Every Fixed Hot Kernel:** Annotate critical functions with `;; @opt-hot` (immediately above `def`/`def-`/`defun`/`defun-local`) or target them via `--opt-notes-fn`, and enforce `-O2 --check-only --fail-on-opt-fallback` (exit code `2`; staged build outputs are discarded, so nothing is published) in [`tests/opt_notes_hot_kernels_test.aln`](../../tests/opt_notes_hot_kernels_test.aln) or the owning package suite (`tests/run_pkg_test.aln`).
+- **Lock In Every Fixed Hot Kernel:** Annotate critical functions with `;; @opt-hot` (immediately above `def`/`def-`/`defun`/`defun-local`) or target them via `--opt-notes-fn`, and enforce `-O2 --check-only --fail-on-opt-fallback` (exit code `2`; staged build outputs are discarded, so nothing is published) in [`tests/tooling/opt_notes_hot_kernels_test.aln`](../../tests/tooling/opt_notes_hot_kernels_test.aln) or the owning package suite (`tests/run_pkg_test.aln`).
 
 ## 3. Landed `-O2` Vectorization & Alias Promotion Capabilities
 

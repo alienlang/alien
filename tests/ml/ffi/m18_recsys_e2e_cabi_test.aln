@@ -1,0 +1,725 @@
+;;; tests/ml/ffi/m18_recsys_e2e_cabi_test.aln
+;;; Pure-Alien C-ABI verification suite for ext/ml/alien_recsys_e2e.c and freestanding
+;;; Typed Alien-S leaves in ext/ml/rt_recsys_e2e_leaves.aln (zero GPU needed).
+;;; Retires the legacy C --self-test-cpu checks (plan, ring, state, metrics, paths, PTX ABI)
+;;; with 100% parity plus bit-exact synthetic, IEEE-754 math, and telemetry sorting coverage.
+
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; C ABI imports (libc, freestanding rt_recsys_e2e_leaves.o, and thin test shim)
+;; ---------------------------------------------------------------------------
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-strstr "strstr" ((hay c-ptr) (needle c-str)) -> c-ptr)
+
+;; Freestanding Typed Alien-S leaves in rt_recsys_e2e_leaves.o + rt_recsys_math_leaves.o
+(extern-c as-synthetic "rs_as_synthetic" ((buf c-ptr) (blen i64) (params c-ptr) (plen i64)) -> i64)
+(extern-c as-metrics "rs_as_metrics" ((m c-ptr) (mlen i64) (logits c-ptr) (llen i64) (yw c-ptr) (ywlen i64)) -> i64)
+(extern-c as-metric-values "rs_as_metric_values" ((m c-ptr) (mlen i64) (out c-ptr) (olen i64)) -> i64)
+(extern-c as-report-stats "rs_as_report_stats" ((s c-ptr) (slen i64) (meta c-ptr) (mlen i64) (out c-ptr) (olen i64)) -> i64)
+(extern-c as-f64-exp-nonpos "rs_as_f64_exp_nonpos" ((x u64)) -> u64)
+(extern-c as-f64-log "rs_as_f64_log" ((x u64)) -> u64)
+(extern-c as-f64-log1p-unit "rs_as_f64_log1p_unit" ((u u64)) -> u64)
+(extern-c as-softplus "rs_as_softplus" ((x u64)) -> u64)
+(extern-c as-sigmoid "rs_as_sigmoid" ((x u64)) -> u64)
+(extern-c as-bf16 "rs_as_bf16" ((bits i64)) -> i64)
+
+;; Thin C shim wrappers over alien_recsys_e2e.c and its headers
+(extern-c sh-config-test "rs_shim_config_test" () -> i32)
+(extern-c sh-checkpoint-test "rs_shim_checkpoint_test" ((dir c-str)) -> i32)
+(extern-c sh-shard-test "rs_shim_shard_test" ((dir c-str)) -> i32)
+(extern-c sh-plan-default "rs_shim_plan_default" ((plan-out c-ptr) (cfg-out c-ptr)) -> i32)
+(extern-c sh-plan-with-batch "rs_shim_plan_with_batch" ((batch u32)) -> i32)
+(extern-c sh-state-create "rs_shim_state_create" () -> c-ptr)
+(extern-c sh-state-destroy "rs_shim_state_destroy" ((h c-ptr)) -> void)
+(extern-c sh-state-valid "rs_shim_state_valid" ((h c-ptr)) -> i32)
+(extern-c sh-state-tensor-data "rs_shim_state_tensor_data" ((h c-ptr) (idx i32)) -> c-ptr)
+(extern-c sh-state-emb-name "rs_shim_state_emb_name" ((h c-ptr) (dense-mean f32) (out c-ptr) (cap u64)) -> i32)
+(extern-c sh-bf16-u32 "rs_shim_bf16_u32" ((bits u32)) -> u32)
+(extern-c sh-paths-safe "rs_shim_paths_safe" ((shard c-str) (spec c-str) (ckpt-save c-str) (out-json c-str)) -> i32)
+(extern-c sh-cfg-spec "rs_shim_cfg_spec" ((path c-str)) -> i32)
+(extern-c sh-ckpt-load-dummy "rs_shim_ckpt_load_dummy" ((path c-str)) -> i32)
+(extern-c sh-link "rs_shim_link" ((a c-str) (b c-str)) -> i32)
+(extern-c sh-unlink "rs_shim_unlink" ((p c-str)) -> i32)
+(extern-c sh-mkfifo "rs_shim_mkfifo" ((p c-str)) -> i32)
+(extern-c sh-ring-open "rs_shim_ring_open" ((steps u32) (batch-bytes u64)) -> c-ptr)
+(extern-c sh-ring-acquire "rs_shim_ring_acquire" ((ctx c-ptr) (slot u32)) -> c-ptr)
+(extern-c sh-ring-release "rs_shim_ring_release" ((ctx c-ptr) (slot u32)) -> void)
+(extern-c sh-ring-close "rs_shim_ring_close" ((ctx c-ptr)) -> void)
+(extern-c sh-report-json "rs_shim_report_json" ((out c-str) (m c-ptr) (samples c-ptr) (steps u32) (start f64) (wall f64) (cpu f64) (fp8 i32)) -> i32)
+(extern-c sh-ptx "rs_shim_ptx" ((fp8 i32)) -> c-ptr)
+(extern-c sh-kcount "rs_shim_kernel_count" ((fp8 i32)) -> i32)
+(extern-c sh-kname "rs_shim_kernel_name" ((fp8 i32) (i i32)) -> c-ptr)
+(extern-c sh-ref-math "rs_shim_ref_math" ((op i32) (a f64) (b f64)) -> f64)
+
+;; ---------------------------------------------------------------------------
+;; Pure numeric & assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Fails immediately when cond is false.
+(def- check! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "FAIL m18_recsys_e2e: " msg))))
+
+;; Allocates zeroed heap memory and asserts non-null.
+(def- alloc-z! ((n i64) (sz i64) (tag str)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (check! (cat "calloc " tag) (not (= p 0)))
+    p))
+
+;; Returns true iff f64 x is NaN.
+(def- isnan-f64? ((x f64)) -> bool
+  (not (f64= x x)))
+
+;; Returns absolute difference |a - b|.
+(def- f64-abs-diff ((a f64) (b f64)) -> f64
+  (let ((d (f64- a b)))
+    (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+;; Returns true iff |a - b| < tol (false on NaN).
+(def- near? ((a f64) (b f64) (tol f64)) -> bool
+  (and (f64= a a) (f64= b b) (f64< (f64-abs-diff a b) tol)))
+
+;; Writes a single f32 value (from f64) at base + byte-off.
+(def- poke-f32! ((base int) (off i64) (v f64)) -> i64 !ffi
+  (ffi-write-i32 base off (f64->f32-bits v))
+  0)
+
+;; Writes a single f64 value as raw IEEE-754 bits at base + byte-off.
+(def- poke-f64! ((base int) (off i64) (v f64)) -> i64 !ffi
+  (ffi-write-u64 base off (f64->bits v))
+  0)
+
+;; Reads an f64 value at base + byte-off.
+(def- peek-f64 ((base int) (off i64)) -> f64 !ffi
+  (bits->f64 (ffi-read-u64 base off)))
+
+;; Converts an unsigned 32-bit bit pattern to signed i64 for ffi-write-i32.
+(def- u32-to-i32 ((u i64)) -> i64
+  (if (fx>= u 2147483648) (fx- u 4294967296) u))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: Plan layout & alignment (parity with retired rs_plan_test)
+;; ---------------------------------------------------------------------------
+
+;; Verifies per-layer relative offsets against layer 0 and emb_grad bounds.
+(def- check-plan-layers-loop! ((plan int) (grads i64) (emb-grad i64) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 3)
+    t
+    (let* ((lo (fx* i 104))
+           (nw (ffi-read-u32 plan (fx+ lo 20)))
+           (lg (ffi-read-i64 plan (fx+ lo 64)))
+           (rel (fx- lg grads)))
+      (check! "layer g relative aligned to 256" (fx= (fxand rel 255) 0))
+      (check! "layer g fits before emb_grad" (fx<= (fx+ lg (fx* nw 4)) emb-grad))
+      (check-plan-wfields-loop! plan lo rel 0)
+      (check-plan-layers-loop! plan grads emb-grad (fx+ i 1)))))
+
+;; Verifies all 4 weight/optimizer fields on layer at lo match relative offset rel.
+(def- check-plan-wfields-loop! ((plan int) (lo i64) (rel i64) (j i64)) -> bool (!io !ffi)
+  (if (fx>= j 4)
+    t
+    (let ((w-cur (ffi-read-i64 plan (fx+ (fx+ lo 24) (fx* j 8))))
+          (w-fst (ffi-read-i64 plan (fx+ 24 (fx* j 8)))))
+      (check! "layer weight field relative offset matches" (fx= (fx- w-cur w-fst) rel))
+      (check-plan-wfields-loop! plan lo rel (fx+ j 1)))))
+
+;; Verifies default RsPlan invariants and UINT32_MAX batch rejection.
+(def- test-plan! () -> bool (!io !ffi)
+  (let* ((plan (alloc-z! 1 536 "plan"))
+         (cfg (alloc-z! 1 256 "cfg"))
+         (ok (sh-plan-default plan cfg)))
+    (check! "default plan succeeds" (fx= ok 1))
+    (let ((inw (ffi-read-u32 plan 312))
+          (l0-k (ffi-read-u32 plan 0))
+          (l2-n (ffi-read-u32 plan (fx+ (fx* 2 104) 4)))
+          (dwords (ffi-read-u32 plan 340))
+          (bytes (ffi-read-i64 plan 344))
+          (raw (ffi-read-i64 plan 360))
+          (ido (ffi-read-i64 plan 384))
+          (emb-grad (ffi-read-i64 plan 424))
+          (grads (ffi-read-i64 plan 488)))
+      (check! "input_width == 127" (fx= inw 127))
+      (check! "layers[0].k == 128" (fx= l0-k 128))
+      (check! "layers[2].n == 16" (fx= l2-n 16))
+      (check! "grads % 256 == 0" (fx= (fxand grads 255) 0))
+      (check! "raw % 256 == 0" (fx= (fxand raw 255) 0))
+      (check! "id_offset % 8 == 0" (fx= (fxand ido 7) 0))
+      (check! "emb_grad >= grads" (fx>= emb-grad grads))
+      (check! "bytes % 256 == 0" (fx= (fxand bytes 255) 0))
+      (check-plan-layers-loop! plan grads emb-grad 0)
+      (check! "emb_grad - grads == dense_words * 4" (fx= (fx- emb-grad grads) (fx* dwords 4)))
+      (check! "UINT32_MAX batch rejected" (fx= (sh-plan-with-batch 4294967295) 0)))
+    (c-free cfg)
+    (c-free plan)
+    (print "[PASS] arena plan")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: Synthetic batch generator bit-exactness & ring protocol
+;; ---------------------------------------------------------------------------
+
+;; Writes the 10 x u64 parameter vector for rs_as_synthetic.
+(def- pack-synth-params! ((sp int) (seed i64) (ngpu i64) (step i64) (rank i64)
+                          (batch i64) (dense i64) (nids i64) (ido i64) (lbl i64) (wgt i64)) -> i64 !ffi
+  (ffi-write-u64 sp 0 seed)  (ffi-write-u64 sp 8 ngpu)
+  (ffi-write-u64 sp 16 step) (ffi-write-u64 sp 24 rank)
+  (ffi-write-u64 sp 32 batch) (ffi-write-u64 sp 40 dense)
+  (ffi-write-u64 sp 48 nids) (ffi-write-u64 sp 56 ido)
+  (ffi-write-u64 sp 64 lbl)  (ffi-write-u64 sp 72 wgt)
+  0)
+
+;; Compares rs_as_synthetic byte-for-byte against C reference across steps 0..n-1.
+;; Pure-Alien u32 hash PRNG matching rs_random(uint32_t x) without 61-bit fixnum wraparound.
+(def- ref-rand-u32 ((x int)) -> int
+  (let* ((m (u64 4294967295))
+         (v0 (u64-and x m))
+         (v1 (u64-and (u64* (u64-xor v0 (u64-shr v0 16)) (u64 2146121005)) m))
+         (v2 (u64-and (u64* (u64-xor v1 (u64-shr v1 15)) (u64 2221713035)) m)))
+    (u64-and (u64-xor v2 (u64-shr v2 16)) m)))
+
+;; Rounds an f64 to exact IEEE-754 binary32 precision and returns it as f64.
+(def- f32-rnd ((v f64)) -> f64
+  (f32-bits->f64 (f64->f32-bits v)))
+
+;; Pure-Alien binary32 uniform in [0, 1) matching rs_uniform(uint32_t i) (24-bit integer * 2^-24 is exact).
+(def- ref-uniform-f32 ((x int)) -> f64
+  (f64* (f64 (u64-shr (ref-rand-u32 x) 8)) 5.9604644775390625e-08))
+
+;; Fills dense[i, 0..dense) = 4.0f * rs_uniform(seed++); returns updated u32 seed.
+(def- ref-synth-dense! ((buf int) (row-off i64) (d i64) (dense i64) (seed int)) -> int !ffi
+  (if (fx>= d dense)
+    seed
+    (progn
+      (poke-f32! buf (fx+ row-off (fx* d 4)) (f32-rnd (f64* 4.0 (ref-uniform-f32 seed))))
+      (ref-synth-dense! buf row-off (fx+ d 1) dense (u64-and (u64+ seed (u64 1)) (u64 4294967295))))))
+
+;; Fills synthetic batch rows [i..batch) (dense, labels, weights) into buf; returns updated u32 seed.
+(def- ref-synth-rows! ((buf int) (lbl i64) (wgt i64) (i i64) (batch i64) (dense i64) (seed int)) -> int !ffi
+  (if (fx>= i batch)
+    seed
+    (let* ((row-off (fx* (fx* i dense) 4))
+           (s1 (ref-synth-dense! buf row-off 0 dense seed))
+           (score (f32-bits->f64 (ffi-read-u32 buf row-off)))
+           (yo (fx+ lbl (fx* (fx* i 3) 4)))
+           (wo (fx+ wgt (fx* (fx* i 3) 4)))
+           (cls (u64-rem (ref-rand-u32 s1) (u64 7)))
+           (s2 (u64-and (u64+ s1 (u64 1)) (u64 4294967295)))
+           (y1 (f32-rnd (f64+ (f32-rnd 0.1) (f32-rnd (f64* (f32-rnd 0.2) score))))))
+      (poke-f32! buf yo (if (f64> score 2.0) 1.0 0.0))
+      (poke-f32! buf (fx+ yo 4) y1)
+      (poke-f32! buf (fx+ yo 8) (f64 cls))
+      (poke-f32! buf wo 1.0)
+      (poke-f32! buf (fx+ wo 4) 1.0)
+      (poke-f32! buf (fx+ wo 8) 1.0)
+      (ref-synth-rows! buf lbl wgt (fx+ i 1) batch dense s2))))
+
+;; Fills synthetic sparse IDs [i..nids) into buf at ido.
+(def- ref-synth-ids! ((buf int) (ido i64) (i i64) (nids i64) (seed int)) -> bool !ffi
+  (if (fx>= i nids)
+    t
+    (progn
+      (ffi-write-u64 buf (fx+ ido (fx* i 8)) (ref-rand-u32 seed))
+      (ref-synth-ids! buf ido (fx+ i 1) nids (u64-and (u64+ seed (u64 1)) (u64 4294967295))))))
+
+;; Pure-Alien independent reference oracle for rs_as_synthetic (no C reference loops).
+(def- ref-synthetic! ((buf int) (seed i64) (ngpu i64) (step i64) (rank i64)
+                      (batch i64) (dense i64) (nids i64) (ido i64) (lbl i64) (wgt i64)) -> bool !ffi
+  (->> (ref-rand-u32 (u64-and (u64 (fx+ seed (fx+ (fx* step ngpu) rank))) (u64 4294967295)))
+    (ref-synth-rows! buf lbl wgt 0 batch dense)
+    (ref-synth-ids! buf ido 0 nids)))
+
+;; Runs rs_as_synthetic vs Pure-Alien ref-synthetic! across steps [step..n) and asserts bit-exact parity.
+(def- check-synth-steps-loop! ((cfg int) (plan int) (got int) (ref int) (sp int)
+                               (bbytes i64) (step i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= step n)
+    t
+    (let ((seed (ffi-read-u32 cfg 28))
+          (batch (ffi-read-u32 cfg 32))
+          (dense (ffi-read-u32 cfg 0))
+          (ngpu (ffi-read-u32 cfg 44))
+          (nids (ffi-read-u32 plan 320))
+          (ido (ffi-read-i64 plan 384))
+          (lbl (ffi-read-i64 plan 368))
+          (wgt (ffi-read-i64 plan 376)))
+      (pack-synth-params! sp seed ngpu step 0 batch dense nids ido lbl wgt)
+      (check! "rs_as_synthetic returns 1" (fx= (as-synthetic got bbytes sp 80) 1))
+      (ref-synthetic! ref seed ngpu step 0 batch dense nids ido lbl wgt)
+      (check! (cat "synthetic bit-exact at step " (str step)) (fx= (c-memcmp got ref bbytes) 0))
+      (check-synth-steps-loop! cfg plan got ref sp bbytes (fx+ step 1) n))))
+
+;; Drives the 3-slot producer-ring consumer loop in Pure Alien: acquires slot (i % 3), asserts byte-exact
+;; parity against rs_as_synthetic, and releases each slot before advancing.
+(def- check-ring-steps-loop! ((rctx int) (expect int) (sp int) (cfg int) (plan int)
+                              (bbytes i64) (i i64) (steps i64)) -> bool (!io !ffi)
+  (if (fx>= i steps)
+    t
+    (let* ((slot (fxmod i 3))
+           (slot-ptr (sh-ring-acquire rctx slot))
+           (seed (ffi-read-u32 cfg 28))
+           (batch (ffi-read-u32 cfg 32))
+           (dense (ffi-read-u32 cfg 0))
+           (ngpu (ffi-read-u32 cfg 44))
+           (nids (ffi-read-u32 plan 320))
+           (ido (ffi-read-i64 plan 384))
+           (lbl (ffi-read-i64 plan 368))
+           (wgt (ffi-read-i64 plan 376)))
+      (check! (cat "ring acquire non-null step " (str i)) (not (u64= slot-ptr (u64 0))))
+      (pack-synth-params! sp seed ngpu i 0 batch dense nids ido lbl wgt)
+      (check! "expect synth succeeds" (fx= (as-synthetic expect bbytes sp 80) 1))
+      (check! (cat "ring slot parity step " (str i)) (fx= (c-memcmp expect slot-ptr bbytes) 0))
+      (sh-ring-release rctx slot)
+      (check-ring-steps-loop! rctx expect sp cfg plan bbytes (fx+ i 1) steps))))
+
+;; Verifies bit-exact synthetic generation, short-buffer fail-closed, and Pure-Alien-driven pthread ring protocol.
+(def- test-synthetic-and-ring! () -> bool (!io !ffi)
+  (let* ((plan (alloc-z! 1 536 "plan"))
+         (cfg (alloc-z! 1 256 "cfg"))
+         (_ok (check! "plan default" (fx= (sh-plan-default plan cfg) 1)))
+         (bbytes (ffi-read-i64 plan 352))
+         (got (alloc-z! 1 bbytes "got"))
+         (ref (alloc-z! 1 bbytes "ref"))
+         (sp (alloc-z! 1 80 "sp"))
+         (steps 7)
+         (rctx (sh-ring-open steps bbytes)))
+    (check-synth-steps-loop! cfg plan got ref sp bbytes 0 12)
+    (check! "rs_as_synthetic rejects short buffer" (fx= (as-synthetic got (fx- bbytes 1) sp 80) 0))
+    (check! "rs_as_synthetic rejects short params" (fx= (as-synthetic got bbytes sp 40) 0))
+    (check! "pthread ring open succeeds" (not (u64= rctx (u64 0))))
+    (check-ring-steps-loop! rctx ref sp cfg plan bbytes 0 steps)
+    (sh-ring-close rctx)
+    (c-free sp)
+    (c-free ref)
+    (c-free got)
+    (c-free cfg)
+    (c-free plan)
+    (print "[PASS] synthetic batch generator & pinned-ring protocol (CPU buffers)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 3: Checkpoint model state & BF16 negative-NaN invariants
+;; ---------------------------------------------------------------------------
+
+;; Verifies rs_initialize, rs_state_valid, BF16 boundary & negative NaNs, and embedding name sensitivity.
+(def- test-state! () -> bool (!io !ffi)
+  (let* ((h (sh-state-create))
+         (_h (check! "state create" (not (= h 0))))
+         (pow-p (sh-state-tensor-data h 3))
+         (w0-p (sh-state-tensor-data h 4))
+         (emb-p (sh-state-tensor-data h 1))
+         (nm-a (alloc-z! 1 128 "nm-a"))
+         (nm-b (alloc-z! 1 128 "nm-b")))
+    (check! "initial state valid" (fx= (sh-state-valid h) 1))
+    (check! "adam power[0] == 1.0f" (fx= (ffi-read-u32 pow-p 0) 1065353216))
+    (let ((saved (ffi-read-u32 w0-p 0)))
+      ;; 0x7f7f7fff = 0x1.fefffep127f (largest FP32 that rounds to finite BF16)
+      (ffi-write-i32 w0-p 0 2139062271)
+      (check! "0x1.fefffep127f valid" (fx= (sh-state-valid h) 1))
+      ;; 0x7f7f8000 = 0x1.ffp127f (rounds to Inf in BF16)
+      (ffi-write-i32 w0-p 0 2139062272)
+      (check! "0x1.ffp127f rejected" (fx= (sh-state-valid h) 0))
+      (ffi-write-i32 w0-p 0 (u32-to-i32 saved)))
+    ;; Negative NaN bit patterns must never wrap rs_bf16 to finite 0x0000
+    (check! "rs_bf16(0xffff8000) == 0x7fff"
+            (and (fx= (sh-bf16-u32 4294934528) 32767) (fx= (as-bf16 4294934528) 32767)))
+    (check! "rs_bf16(0xffffffff) == 0x7fff"
+            (and (fx= (sh-bf16-u32 4294967295) 32767) (fx= (as-bf16 4294967295) 32767)))
+    ;; Embedding FP32 NaN rejected
+    (ffi-write-i32 emb-p 0 2143289344)
+    (check! "embedding FP32 NaN rejected" (fx= (sh-state-valid h) 0))
+    ;; Embedding architecture name changes when dense_mean changes
+    (check! "emb name a" (fx= (sh-state-emb-name h 0.0 nm-a 128) 1))
+    (check! "emb name b" (fx= (sh-state-emb-name h 0.5 nm-b 128) 1))
+    (let ((sa (ffi-read-cstr nm-a 128))
+          (sb (ffi-read-cstr nm-b 128)))
+      (check! "embedding name reflects dense_mean" (and (stringp sa) (stringp sb) (not (equal sa sb)))))
+    (c-free nm-b)
+    (c-free nm-a)
+    (sh-state-destroy h)
+    (print "[PASS] checkpoint model state")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 4: IEEE-754 f64 freestanding math & task metrics (parity with rs_metrics_test)
+;; ---------------------------------------------------------------------------
+
+;; Maps an IEEE-754 f64 bit pattern to a monotonically ordered u64 (normalizing -0.0 to +0.0, exact across 0).
+(def- f64-bits-ord ((b int)) -> int
+  (let* ((sb (u64-shl 1 63))
+         (mag (u64-and b (u64- sb 1))))
+    (cond
+      ((u64= mag 0) sb)
+      ((not (u64= (u64-and b sb) 0)) (u64- sb mag))
+      (t (u64+ sb mag)))))
+
+;; Computes exact ULP distance between two finite IEEE-754 f64 bit patterns.
+(def- f64-ulp-diff ((gb int) (wb int)) -> int
+  (let ((a (f64-bits-ord gb))
+        (b (f64-bits-ord wb)))
+    (if (u64>= a b) (u64- a b) (u64- b a))))
+
+;; Checks one freestanding f64 transcendental leaf against libm within exact max-ulps.
+(def- check-f64-ulp! ((label str) (got-bits int) (want f64) (max-ulps int)) -> bool !io
+  (let* ((wb (f64->bits want))
+         (d (f64-ulp-diff got-bits wb)))
+    (check! (cat label " ulp=" (str d) " max=" (str max-ulps)) (u64<= d max-ulps))))
+
+;; Verifies hardware-f64 exp/log/log1p/softplus/sigmoid leaves against IEEE-754/libm ULP & boundary contracts.
+(def- test-f64-math-leaves! () -> bool (!io !ffi)
+  (let ((xs (list -710.0 -700.0 -50.0 -8.1 -2.5 -0.34657359 -1e-6 -0.0 0.0 1e-6 0.34657359 2.5 8.1 50.0)))
+    (check-softplus-sig-loop! xs)
+    (check-exp-loop! (list -745.0 -708.0 -100.0 -10.0 -1.0 -0.34657359 -1e-9 -0.0 0.0))
+    (check-log-loop! (list 1e-300 1e-10 0.1 0.5 0.7071067811865475 1.0 1.2833122032726354 1.4142135623730951 2.0 7.0 1e100))
+    (check-log1p-loop! (list 0.0 1.1102230246251565e-16 2.220446049250313e-16 4.440892098500626e-16
+                             8.544220557948552e-16 1e-15 1e-12 1e-9 1e-7 1e-6 0.01 0.414 0.415 0.45211261631825128 0.75 1.0))
+    ;; Boundary exactness: smallest positive subnormal f64 (bits == 1), unclamped sigmoid(-710) == 0.0, exp(-800) == 0.0
+    (check! "log1p(DBL_TRUE_MIN) exact" (= (as-f64-log1p-unit 1) 1))
+    (check! "sigmoid(-710.0) == 0.0 matching C w/(1+exp(-x))" (= (as-sigmoid (f64->bits -710.0)) 0))
+    (check! "exp(-800) underflows to 0" (= (as-f64-exp-nonpos (f64->bits -800.0)) 0))
+    ;; Positive exp cutoff parity at log(DBL_MAX) = 709.782712893384 via sigmoid(-x) = 1/(1+exp(x)):
+    ;; -709.782712893384 -> finite positive subnormal (<= 4 ULP of libm); -709.7827128933841 -> exact 0.0 (+inf denom).
+    (let ((sg-lo (as-sigmoid (f64->bits -709.782712893384)))
+          (sg-ov (as-sigmoid (f64->bits -709.7827128933841))))
+      (check! "sigmoid(-709.782712893384) finite > 0" (and (> sg-lo 0) (f64> (bits->f64 sg-lo) 0.0)))
+      (check-f64-ulp! "sigmoid(-709.782712893384)" sg-lo (sh-ref-math 4 -709.782712893384 0.0) 4)
+      (check! "sigmoid(-709.7827128933841) == 0.0" (= sg-ov 0)))
+    t))
+
+;; Tests rs_as_softplus (<= 5 ULP) and rs_as_sigmoid (<= 4 ULP) on every x in xs against libm.
+(def- check-softplus-sig-loop! ((xs (list f64))) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((x (car xs))
+           (xb (f64->bits x)))
+      (check-f64-ulp! (cat "softplus(" (str x) ")") (as-softplus xb) (sh-ref-math 3 x 0.0) 5)
+      (check-f64-ulp! (cat "sigmoid(" (str x) ")") (as-sigmoid xb) (sh-ref-math 4 x 0.0) 4)
+      (check-softplus-sig-loop! (cdr xs)))))
+
+;; Tests rs_as_f64_exp_nonpos (<= 3 ULP) on every x <= 0 in xs against libm exp.
+(def- check-exp-loop! ((xs (list f64))) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((x (car xs))
+           (want (sh-ref-math 0 x 0.0)))
+      (check-f64-ulp! (cat "exp(" (str x) ")") (as-f64-exp-nonpos (f64->bits x)) want 3)
+      (check-exp-loop! (cdr xs)))))
+
+;; Tests rs_as_f64_log (<= 2 ULP) on every positive x in xs against libm log.
+(def- check-log-loop! ((xs (list f64))) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((x (car xs))
+           (want (sh-ref-math 1 x 0.0)))
+      (check-f64-ulp! (cat "log(" (str x) ")") (as-f64-log (f64->bits x)) want 2)
+      (check-log-loop! (cdr xs)))))
+
+;; Tests rs_as_f64_log1p_unit (<= 3 ULP) on every u in [0, 1] against libm log1p.
+(def- check-log1p-loop! ((xs (list f64))) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((u (car xs))
+           (want (sh-ref-math 2 u 0.0)))
+      (check-f64-ulp! (cat "log1p(" (str u) ")") (as-f64-log1p-unit (f64->bits u)) want 3)
+      (check-log1p-loop! (cdr xs)))))
+
+;; Populates the 7-sample zero-logit test batch into contiguous yw buffer (7*3*2 floats = 168 B).
+(def- fill-metrics-case1-loop! ((yw int) (i i64)) -> i64 !ffi
+  (if (fx>= i 7)
+    0
+    (let ((yo (fx* i 12))
+          (wo (fx+ 84 (fx* i 12))))
+      (poke-f32! yw yo 1.0)
+      (poke-f32! yw (fx+ yo 4) 0.5)
+      (poke-f32! yw (fx+ yo 8) (f64 i))
+      (poke-f32! yw wo 1.0)
+      (poke-f32! yw (fx+ wo 4) 1.0)
+      (poke-f32! yw (fx+ wo 8) 1.0)
+      (fill-metrics-case1-loop! yw (fx+ i 1)))))
+
+;; Verifies task metrics exact parity with retired rs_metrics_test plus nonfinite/label/warmup guards.
+(def- test-metrics! () -> bool (!io !ffi)
+  (test-f64-math-leaves!)
+  (let* ((m (alloc-z! 3 88 "m"))
+         (v (alloc-z! 3 32 "v"))
+         (logits (alloc-z! 63 4 "logits"))
+         (yw (alloc-z! 42 4 "yw"))
+         (ln2 (sh-ref-math 1 2.0 0.0))
+         (ln7 (sh-ref-math 1 7.0 0.0)))
+    (fill-metrics-case1-loop! yw 0)
+    (check! "rs_as_metrics case 1" (fx= (as-metrics m 264 logits 252 yw 168) 1))
+    (check! "rs_as_metric_values case 1" (fx= (as-metric-values m 264 v 96) 1))
+    ;; Task 0 (click): loss=log(2), ne=NaN, cal=0.5, ctr=1.0
+    (check! "click.loss" (near? (peek-f64 v 0) ln2 1e-8))
+    (check! "click.ne is NaN" (isnan-f64? (peek-f64 v 8)))
+    (check! "click.cal" (near? (peek-f64 v 16) 0.5 1e-8))
+    (check! "click.ctr" (near? (peek-f64 v 24) 1.0 1e-8))
+    ;; Task 1 (soft): loss=log(2), ne=1, cal=1, ctr=0.5
+    (check! "soft.loss" (near? (peek-f64 v 32) ln2 1e-8))
+    (check! "soft.ne" (near? (peek-f64 v 40) 1.0 1e-8))
+    (check! "soft.cal" (near? (peek-f64 v 48) 1.0 1e-8))
+    (check! "soft.ctr" (near? (peek-f64 v 56) 0.5 1e-8))
+    ;; Task 2 (cls): loss=log(7), ne=1, cal=1, ctr=1/7
+    (check! "cls.loss" (near? (peek-f64 v 64) ln7 1e-8))
+    (check! "cls.ne" (near? (peek-f64 v 72) 1.0 1e-8))
+    (check! "cls.cal" (near? (peek-f64 v 80) 1.0 1e-8))
+    (check! "cls.ctr" (near? (peek-f64 v 88) (f64/ 1.0 7.0) 1e-8))
+
+    ;; Case 2: loss-weighted constant prior for NE (batch=2, y0={1,0}, z0=log(1/0.8432))
+    (let* ((m2 (alloc-z! 3 88 "m2"))
+           (yw2 (alloc-z! 12 4 "yw2"))
+           (lg2 (alloc-z! 18 4 "lg2"))
+           (prior-z (sh-ref-math 1 (f64/ 1.0 0.8432) 0.0)))
+      (poke-f32! lg2 0 prior-z)
+      (poke-f32! lg2 36 prior-z)
+      (poke-f32! yw2 0 1.0)  (poke-f32! yw2 4 0.5)  (poke-f32! yw2 8 0.0)
+      (poke-f32! yw2 12 0.0) (poke-f32! yw2 16 0.5) (poke-f32! yw2 20 1.0)
+      (poke-f32! yw2 24 1.0) (poke-f32! yw2 28 1.0) (poke-f32! yw2 32 1.0)
+      (poke-f32! yw2 36 1.0) (poke-f32! yw2 40 1.0) (poke-f32! yw2 44 1.0)
+      (check! "rs_as_metrics case 2" (fx= (as-metrics m2 264 lg2 72 yw2 48) 1))
+      (check! "rs_as_metric_values case 2" (fx= (as-metric-values m2 264 v 96) 1))
+      (check! "weighted prior click.ne == 1" (near? (peek-f64 v 8) 1.0 1e-8))
+      (check! "weighted prior click.ctr == 0.5" (near? (peek-f64 v 24) 0.5 1e-8))
+      ;; Warmup mode (NULL m, mlen=0): finite passes, NaN/Inf rejected
+      (check! "warmup finite ok" (fx= (as-metrics 0 0 lg2 72 yw2 48) 1))
+      (ffi-write-i32 lg2 16 2139095040)
+      (check! "warmup +Inf rejected" (fx= (as-metrics 0 0 lg2 72 yw2 48) 0))
+      (ffi-write-i32 lg2 16 2143289344)
+      (check! "measured NaN rejected" (fx= (as-metrics m2 264 lg2 72 yw2 48) 0))
+      ;; Invalid categorical label >= 7 fails closed
+      (ffi-write-i32 lg2 16 0)
+      (poke-f32! yw2 8 7.0)
+      (check! "invalid class label 7 rejected" (fx= (as-metrics m2 264 lg2 72 yw2 48) 0))
+      (c-free lg2)
+      (c-free yw2)
+      (c-free m2))
+    (c-free yw)
+    (c-free logits)
+    (c-free v)
+    (c-free m)
+    (print "[PASS] task metrics & freestanding IEEE-754 math")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 5: Telemetry O(N) Introselect percentiles and rs_report JSON
+;; ---------------------------------------------------------------------------
+
+;; Writes a list of f64 values into buf starting at element index i.
+(def- write-f64-list! ((buf int) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    i
+    (progn
+      (poke-f64! buf (fx* i 8) (car xs))
+      (write-f64-list! buf (cdr xs) (fx+ i 1)))))
+
+;; Fills buf[i..n) with constant f64 value v.
+(def- fill-const-f64! ((buf int) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (poke-f64! buf (fx* i 8) v)
+      (fill-const-f64! buf (fx+ i 1) n v))))
+
+;; Fills buf[i..n) with pattern mode 0=sorted (0..n-1), 1=reversed (n-1..0), 2=organ-pipe (0..n/2-1, n/2-1..0).
+(def- fill-seq-f64! ((buf int) (i i64) (n i64) (mode i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((half (fxshr n 1))
+           (v (cond
+                ((fx= mode 0) (f64 i))
+                ((fx= mode 1) (f64 (fx- (fx- n 1) i)))
+                (t (f64 (if (fx< i half) i (fx- (fx- n 1) i)))))))
+      (poke-f64! buf (fx* i 8) v)
+      (fill-seq-f64! buf (fx+ i 1) n mode))))
+
+;; Verifies rs_as_report_stats O(N) Introselect percentiles, NaN safety, and rs_report JSON output.
+(def- test-report-stats! ((dir str)) -> bool (!io !fs-ro !ffi)
+  (let* ((n 20)
+         (samples (alloc-z! n 8 "samples"))
+         (meta (alloc-z! 7 8 "meta"))
+         (out (alloc-z! 7 8 "out"))
+         ;; Unsorted 1.0..20.0 permutation (sum = 210.0, mean = 10.5, p50 idx=9 -> 10.0, p95 idx=18 -> 19.0)
+         (vals (list 14.0 3.0 19.0 1.0 11.0 8.0 20.0 5.0 16.0 2.0
+                     18.0 7.0 13.0 4.0 15.0 9.0 17.0 6.0 12.0 10.0)))
+    (write-f64-list! samples vals 0)
+    (poke-f64! meta 0 12.5)
+    (poke-f64! meta 8 200.0)
+    (poke-f64! meta 16 150.0)
+    (ffi-write-u64 meta 24 20)
+    (ffi-write-u64 meta 32 8)
+    (ffi-write-u64 meta 40 2)
+    (ffi-write-u64 meta 48 500000000)
+    (check! "rs_as_report_stats succeeds" (fx= (as-report-stats samples 160 meta 56 out 56) 1))
+    (check! "start == 12.5" (near? (peek-f64 out 0) 12.5 1e-12))
+    (check! "steady_step_ms == 10.5" (near? (peek-f64 out 8) 10.5 1e-12))
+    (check! "p50_ms == 10.0" (near? (peek-f64 out 16) 10.0 1e-12))
+    (check! "p95_ms == 19.0" (near? (peek-f64 out 24) 19.0 1e-12))
+    (check! "qps_global == 1000*20*8*2/210" (near? (peek-f64 out 32) (f64/ 320000.0 210.0) 1e-9))
+    (check! "peak_hbm_gb == 1.0" (near? (peek-f64 out 40) 1.0 1e-12))
+    (check! "cpu_util_cores == 0.75" (near? (peek-f64 out 48) 0.75 1e-12))
+    ;; NaN + negative values total-order Introselect safety (NaN sorts last -> p50=0.0, p95=NaN for n=5)
+    (let ((mix (alloc-z! 5 8 "mix"))
+          (m5 (alloc-z! 7 8 "m5"))
+          (o5 (alloc-z! 7 8 "o5")))
+      (poke-f64! mix 0 2.5)
+      (ffi-write-i64 mix 8 9221120237041090560)
+      (poke-f64! mix 16 -3.5)
+      (poke-f64! mix 24 0.0)
+      (poke-f64! mix 32 -0.5)
+      (poke-f64! m5 0 1.0)
+      (poke-f64! m5 8 10.0)
+      (poke-f64! m5 16 5.0)
+      (ffi-write-u64 m5 24 5)
+      (ffi-write-u64 m5 32 1)
+      (ffi-write-u64 m5 40 1)
+      (ffi-write-u64 m5 48 1024)
+      (check! "rs_as_report_stats mixed+NaN" (fx= (as-report-stats mix 40 m5 56 o5 56) 1))
+      (check! "mixed+NaN p50 == 0.0" (near? (peek-f64 o5 16) 0.0 1e-12))
+      (check! "mixed+NaN p95 is NaN (sorts last)" (isnan-f64? (peek-f64 o5 24)))
+      (c-free o5)
+      (c-free m5)
+      (c-free mix))
+    ;; All-equal large input (N=8192) exercises 3-way Dutch National Flag O(N) Introselect fast path
+    (let ((eqs (alloc-z! 8192 8 "eqs"))
+          (meq (alloc-z! 7 8 "meq"))
+          (oeq (alloc-z! 7 8 "oeq")))
+      (fill-const-f64! eqs 0 8192 4.25)
+      (poke-f64! meq 0 1.0)
+      (poke-f64! meq 8 100.0)
+      (poke-f64! meq 16 50.0)
+      (ffi-write-u64 meq 24 8192)
+      (ffi-write-u64 meq 32 4)
+      (ffi-write-u64 meq 40 1)
+      (ffi-write-u64 meq 48 1000000)
+      (check! "rs_as_report_stats all-equal N=8192" (fx= (as-report-stats eqs 65536 meq 56 oeq 56) 1))
+      (check! "all-equal p50 == 4.25" (near? (peek-f64 oeq 16) 4.25 1e-12))
+      (check! "all-equal p95 == 4.25" (near? (peek-f64 oeq 24) 4.25 1e-12))
+      ;; Sorted, reversed, and organ-pipe (N=4096) exercise Bentley-McIlroy 3-way partition order preservation
+      (fill-seq-f64! eqs 0 4096 0)
+      (ffi-write-u64 meq 24 4096)
+      (check! "rs_as_report_stats sorted N=4096" (fx= (as-report-stats eqs 32768 meq 56 oeq 56) 1))
+      (check! "sorted p50 == 2047.0" (near? (peek-f64 oeq 16) 2047.0 1e-12))
+      (check! "sorted p95 == 3891.0" (near? (peek-f64 oeq 24) 3891.0 1e-12))
+      (fill-seq-f64! eqs 0 4096 1)
+      (check! "rs_as_report_stats reversed N=4096" (fx= (as-report-stats eqs 32768 meq 56 oeq 56) 1))
+      (check! "reversed p50 == 2047.0" (near? (peek-f64 oeq 16) 2047.0 1e-12))
+      (check! "reversed p95 == 3891.0" (near? (peek-f64 oeq 24) 3891.0 1e-12))
+      (fill-seq-f64! eqs 0 4096 2)
+      (check! "rs_as_report_stats organ-pipe N=4096" (fx= (as-report-stats eqs 32768 meq 56 oeq 56) 1))
+      (check! "organ-pipe p50 == 1023.0" (near? (peek-f64 oeq 16) 1023.0 1e-12))
+      (check! "organ-pipe p95 == 1945.0" (near? (peek-f64 oeq 24) 1945.0 1e-12))
+      ;; Fail-closed 30-bit packing bound guard: steps == 2^30 must return 0 even if slen >= steps*8
+      (ffi-write-u64 meq 24 1073741824)
+      (check! "rs_as_report_stats rejects steps >= 2^30" (fx= (as-report-stats eqs 8589934592 meq 56 oeq 56) 0))
+      (c-free oeq)
+      (c-free meq)
+      (c-free eqs))
+    ;; End-to-end rs_report JSON emission check
+    (let ((m (alloc-z! 3 88 "rep-m"))
+          (jp (cat dir "/report.json")))
+      (write-f64-list! samples vals 0)
+      (check! "rs_report writes JSON" (fx= (sh-report-json jp m samples 20 12.5 200.0 150.0 0) 1))
+      (let ((txt (read-file jp)))
+        (check! "JSON has steady_step_ms" (s/contains txt "\"steady_step_ms\": 10.5"))
+        (check! "JSON has p50_ms" (s/contains txt "\"p50_ms\": 10"))
+        (check! "JSON has p95_ms" (s/contains txt "\"p95_ms\": 19"))
+        (check! "JSON has fp8_active false" (s/contains txt "\"fp8_active\": false"))
+        (check! "JSON has world_size 1" (s/contains txt "\"world_size\": 1")))
+      (check! "unlink report.json" (fx= (sh-unlink jp) 0))
+      (c-free m))
+    (c-free out)
+    (c-free meta)
+    (c-free samples)
+    (print "[PASS] telemetry sorting, percentiles & JSON report")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 6: Output path safety & non-regular FIFO rejection (parity with rs_paths_test)
+;; ---------------------------------------------------------------------------
+
+;; Verifies hardlink collision rejection, existing out_json rejection, and non-blocking FIFO rejection.
+(def- test-paths! ((dir str)) -> bool (!io !fs !fs-ro !ffi)
+  (let ((path (cat dir "/source"))
+        (alias (cat dir "/linked"))
+        (fifo (cat dir "/nonreg.fifo")))
+    (write-file path "keep")
+    (check! "link source -> linked" (fx= (sh-link path alias) 0))
+    (check! "reject shard == ckpt_save alias" (fx= (sh-paths-safe path "" alias "") 0))
+    (check! "reject existing out_json alias" (fx= (sh-paths-safe path "" "" alias) 0))
+    (check! "unlink alias" (fx= (sh-unlink alias) 0))
+    (check! "reject out_json == ckpt_save" (fx= (sh-paths-safe path "" alias alias) 0))
+    (check! "accept non-colliding fresh paths" (fx= (sh-paths-safe path "" alias (cat dir "/fresh.json")) 1))
+    (check! "mkfifo nonreg.fifo" (fx= (sh-mkfifo fifo) 0))
+    (check! "rs_cfg_spec rejects FIFO without blocking" (fx= (sh-cfg-spec fifo) 0))
+    (check! "rs_checkpoint rejects FIFO without blocking" (fx= (sh-ckpt-load-dummy fifo) 0))
+    (check! "unlink fifo" (fx= (sh-unlink fifo) 0))
+    (check! "source contents untouched" (equal (read-file path) "keep"))
+    (check! "unlink source" (fx= (sh-unlink path) 0))
+    (print "[PASS] output path safety & FIFO rejection")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 7: Embedded PTX entry ABI (parity with retired rs_ptx_entries)
+;; ---------------------------------------------------------------------------
+
+;; Counts occurrences of ".visible .entry " starting at ptx pointer p.
+(def- count-ptx-entries-loop! ((p int) (acc i64)) -> i64 !ffi
+  (let ((hit (c-strstr p ".visible .entry ")))
+    (if (= hit 0)
+      acc
+      (count-ptx-entries-loop! (+ hit 1) (fx+ acc 1)))))
+
+;; Checks every kernel name i in 0..count-1 appears as ".visible .entry <name>(".
+(def- check-ptx-names-loop! ((ptx int) (fp8 i64) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (let* ((np (sh-kname fp8 i))
+           (nm (if (= np 0) "" (let ((r (ffi-read-cstr np 64))) (if (null r) "" r))))
+           (pat (cat ".visible .entry " nm "(")))
+      (check! (cat "missing PTX entry " nm) (not (= (c-strstr ptx pat) 0)))
+      (check-ptx-names-loop! ptx fp8 (fx+ i 1) n))))
+
+;; Verifies one embedded PTX pack (BF16 sm_80 or FP8 sm_89) header, target, and exact kernel set.
+(def- check-ptx-pack! ((fp8 i64) (target str)) -> bool (!io !ffi)
+  (let* ((ptx (sh-ptx fp8))
+         (cnt (sh-kcount fp8))
+         (hdr (ffi-read-str ptx 9)))
+    (check! "ptx non-null" (not (= ptx 0)))
+    (check! "ptx starts with .version " (equal hdr ".version "))
+    (check! (cat "ptx has " target) (not (= (c-strstr ptx target) 0)))
+    (check! "ptx has .address_size 64" (not (= (c-strstr ptx ".address_size 64\n") 0)))
+    (check! "exact PTX entry count" (fx= (count-ptx-entries-loop! ptx 0) cnt))
+    (check-ptx-names-loop! ptx fp8 0 cnt)))
+
+;; Verifies both BF16 sm_80 and FP8 sm_89 embedded PTX modules and NaN/overflow instructions.
+(def- test-ptx-entries! () -> bool (!io !ffi)
+  (check-ptx-pack! 0 ".target sm_80\n")
+  (check-ptx-pack! 1 ".target sm_89\n")
+  (let ((ptx (sh-ptx 0)))
+    (check! "BF16 PTX has max.NaN.f32" (not (= (c-strstr ptx "max.NaN.f32") 0)))
+    (check! "BF16 PTX has min.NaN.f32" (not (= (c-strstr ptx "min.NaN.f32") 0)))
+    (check! "BF16 PTX has BF16 overflow clamp" (not (= (c-strstr ptx "setp.lt.f32 end,q,0f7f7f8000;") 0))))
+  (print "[PASS] embedded PTX entry ABI")
+  t)
+
+;; Entrypoint: runs all 9 RecSys E2E CPU suites in Pure Alien (argv[1] = scratch temp dir).
+(def main () -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((args (sys-argv))
+         (dir (if (fx>= (len args) 2) (nth 1 args) "")))
+    (check! "scratch temp dir argument required" (fx> (len dir) 0))
+    (check! "CLI and JSON (rs_config_test)" (fx= (sh-config-test) 1))
+    (print "[PASS] CLI and JSON")
+    (test-plan!)
+    (test-synthetic-and-ring!)
+    (check! "ALNCKPT integrity (rs_checkpoint_test)" (fx= (sh-checkpoint-test dir) 1))
+    (print "[PASS] ALNCKPT integrity")
+    (test-state!)
+    (check! "ALDW parser (rs_shard_test)" (fx= (sh-shard-test dir) 1))
+    (print "[PASS] ALDW parser")
+    (test-metrics!)
+    (test-report-stats! dir)
+    (test-paths! dir)
+    (test-ptx-entries!)
+    (print "[PASS] m18_recsys_e2e_cabi_test: all RecSys E2E CPU/leaf/ring/metrics/PTX checks passed")
+    0))

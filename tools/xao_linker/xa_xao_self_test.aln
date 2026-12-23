@@ -1309,11 +1309,11 @@
           nil
           (cat label ": scanner defuns " (format-sexp (map-keys got)) " differ from the compiler reader's " (format-sexp (map-keys want))))))))
 
-;; Locate tests/reader_corpus.aln relative to the current directory or parent directory.
+;; Locate tests/tooling/reader_corpus.aln relative to the current directory or parent directory.
 (def xal-rc-corpus-path () !fs-ro
   (cond
-    ((not (null (sys-stat "tests/reader_corpus.aln"))) "tests/reader_corpus.aln")
-    ((not (null (sys-stat "../tests/reader_corpus.aln"))) "../tests/reader_corpus.aln")
+    ((not (null (sys-stat "tests/tooling/reader_corpus.aln"))) "tests/tooling/reader_corpus.aln")
+    ((not (null (sys-stat "../tests/tooling/reader_corpus.aln"))) "../tests/tooling/reader_corpus.aln")
     (t nil)))
 
 ;; Self-test checking signature-scanner parity with the compiler's reader on |...| escapes, strings, comments, and reader_corpus.aln.

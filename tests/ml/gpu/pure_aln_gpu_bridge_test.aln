@@ -1,0 +1,1769 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/gpu/pure_aln_gpu_bridge_test.aln -- Pure Lean 4 + Alien verify-ml bridge test (P2-W1).
+;;;
+;;; ZERO C11, ZERO ptxas, ZERO CUDA runtime dependency.
+;;; Verifies:
+;;;   1. Oracle 1: live Lean 4 #eval on bench/verify/ml/PureAlnGpuProofs.lean == live .aln verifiers
+;;;      across 25+ positive & negative fixtures (T1..T6, sparse FP8 reject, sm_120 ISA 8.7,
+;;;      structured 13-arg T6 VC-matrix coordinate recycle incl. ragged matrix & intervening sync,
+;;;      T5 cache-record auth & P2P complete graph, bijective :in-place-safe exact alias,
+;;;      byte-vs-element & strided physAliasValid overlaps, staged invalid-view rejection).
+;;;   2. End-to-end GIR v2 + mixed v1/v2 verify-kernel-v2 -> ptx_opt -> emit-ptx-v2 -> Oracle 2
+;;;      (ml.ptx_parse included on every module, including .extern .shared), plus all Round-1 &
+;;;      Round-2 negative/positive regressions (ill-typed stores, branch shadowing, cp.async alignment
+;;;      & OOB, FP8 MMA inside s-while, rotating/prologue loops, 65536*gid & branch-divergent
+;;;      in-place races, predicated waits, branch-skipped fences, bogus opcode suffixes, sm_120 ISA).
+;;;   3. Dedicated ptx_opt (a__0 collision-free scalarize, warp-collective operands, bounded unroll,
+;;;      u32 wrap loop retention, s-e2m1-decode4 alpha-renaming, 8192/8193 hard cap, CSE/LICM,
+;;;      D=32/V=256 O(I+V) nested-loop liveness, pos-0 param extension, TRUE >=256 live watermark
+;;;      recycling with asserted slot reuse), gpu_math (BigDyadic exact f32 oracle, signed-zero
+;;;      parity, non-finite tolerance, Payne-Hanek :ieee sincosf passing Oracle 2 + ptx_parse),
+;;;      and gpu_bank_check v2 (FP4/v2 nested SMEM OOB + fail-closed unknown nodes).
+
+(import sh :as sh)
+(import str :as s)
+(import result :as res)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_emit_sm80 :as sm80)
+(import ml.gpu_math :as gm)
+(import ml.ptx_opt :as opt)
+(import ml.gpu_verify_v2 :as gv2)
+(import ml.gpu_bank_check :as gbc)
+(import ml.ptx_parse :as pp)
+(import ml.cuda_ops :as cops)
+(import dw.gpu_kernels_jagged :as dwj)
+
+;; Runs a list of (ok . label) checks, printing any failures and returning updated (pass . fail).
+(def- run-checks! ((cs (list (pair bool str))) (tally (pair i64 i64))) -> (pair i64 i64) !io
+  (if (null cs)
+    tally
+    (let* ((c (car cs))
+           (ok (car c))
+           (lbl (cdr c))
+           (p (car tally))
+           (f (cdr tally)))
+      (if ok
+        (run-checks! (cdr cs) (cons (+ p 1) f))
+        (progn
+          (print (cat "  [FAIL] " lbl))
+          (run-checks! (cdr cs) (cons p (+ f 1))))))))
+
+;; Returns t iff needle occurs inside hay.
+(def- has-sub-p ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Builds a 192-byte valid little-endian ELF64 ET_EXEC EM_CUDA CUBIN with e_flags=sm-hex and
+;; 1 nonempty executable SHT_PROGBITS section (sh_type=1, sh_flags=SHF_ALLOC|SHF_EXECINSTR=6, off=0x80, sz=0x40).
+(def- mk-valid-cubin-payload ((sm-hex str)) -> str
+  (s/hex-to-bytes
+    (cat "7f454c46020101" (s/repeat "00" 9)
+         "0200be0001000000" (s/repeat "00" 16)
+         "4000000000000000" sm-hex "000000"
+         "400000000000400001000000"
+         ;; Section header 0 (64 bytes): sh_name=0, sh_type=1 (SHT_PROGBITS), sh_flags=6 (ALLOC|EXECINSTR),
+         ;; sh_addr=0, sh_offset=0x80, sh_size=0x40, rest 0.
+         "00000000010000000600000000000000"
+         "00000000000000008000000000000000"
+         "4000000000000000" (s/repeat "00" 24)
+         ;; 64-byte section payload (nonempty code bytes).
+         (s/repeat "00" 64))))
+
+;; Builds a 128-byte ELF64 EM_CUDA CUBIN stub whose only section header is all-zero SHT_NULL (must be rejected).
+(def- mk-null-stub-cubin-payload ((sm-hex str)) -> str
+  (s/hex-to-bytes
+    (cat "7f454c46020101" (s/repeat "00" 9)
+         "0200be0001000000" (s/repeat "00" 16)
+         "4000000000000000" sm-hex "000000"
+         "400000000000400001000000"
+         (s/repeat "00" 64))))
+
+;; Builds a minimal valid sm_120 PTX 8.7 module string for PAG-5 cache tests.
+(def- mk-valid-ptx-image ((ver str) (tgt str)) -> str
+  (cat ".version " ver "\n.target " tgt "\n.address_size 64\n"
+       ".visible .entry k_cache(\n)\n{\nret;\n}\n"))
+
+;; Parses CLI --lean <path> override, returning the path or nil when not provided.
+(def- parse-lean-arg ((args (list str))) -> any
+  (cond
+    ((null args) nil)
+    ((and (equal (car args) "--lean") (not (null (cdr args)))) (car (cdr args)))
+    ((and (>= (len (car args)) 7) (equal (sub (car args) 0 7) "--lean=")) (sub (car args) 7 (len (car args))))
+    (t (parse-lean-arg (cdr args)))))
+
+;; Parses Lean #eval stdout lines ("true" / "false") into a list of booleans.
+(def- parse-lean-bools ((txt str) (pos i64) (n i64) (acc (list bool))) -> (list bool)
+  (if (>= pos n)
+    (reverse acc)
+    (let* ((nl (string-find txt "\n" pos))
+           (end (if (< nl 0) n nl))
+           (line (s/trim (sub txt pos end)))
+           (next (if (< nl 0) n (+ nl 1))))
+      (cond
+        ((equal line "true") (parse-lean-bools txt next n (cons t acc)))
+        ((equal line "false") (parse-lean-bools txt next n (cons nil acc)))
+        (t (parse-lean-bools txt next n acc))))))
+
+;; Converts a list of Lean expressions into "#eval <expr>" lines under "open AlienML.PureAlnGpu".
+(def- mk-eval-lines ((exprs (list str)) (acc (list str))) -> (list str)
+  (if (null exprs)
+    (reverse acc)
+    (mk-eval-lines (cdr exprs) (cons (cat "#eval " (car exprs)) acc))))
+
+;; Extracts the Lean expression string (nth 1) from each fixture tuple.
+(def- fx-exprs ((fxs (list any)) (acc (list str))) -> (list str)
+  (if (null fxs)
+    (reverse acc)
+    (fx-exprs (cdr fxs) (cons (nth 1 (car fxs)) acc))))
+
+;; Evaluates a batch of AlienML.PureAlnGpu boolean expressions in live Lean 4 via temp file.
+(def- eval-lean-batch! ((lean-bin str) (exprs (list str))) -> any (!io !fs !exec !try)
+  (let* ((eval-lines (mk-eval-lines exprs nil))
+         (body (cat (read-file "bench/verify/ml/PureAlnGpuProofs.lean")
+                    "\n\nopen AlienML.PureAlnGpu\n"
+                    (string-join eval-lines "\n")
+                    "\n")))
+    (sh/with-temp-dir "pure_aln_gpu_bridge_"
+      (lambda ((tmpd str)) -> (pair sym any)
+        (let ((fp (cat tmpd "/eval_batch.lean")))
+          (write-file fp body)
+          (let* ((res (sh/exec-timeout 120 nil (list lean-bin fp) nil))
+                 (rc (at res 0))
+                 (out (at res 1))
+                 (err-s (at res 2)))
+            (if (= rc 0)
+              (cons 'ok (parse-lean-bools out 0 (len out) nil))
+              (cons 'err (cat "lean rc=" (str rc) ": " out "\n" err-s)))))))))
+
+;; --- Canonical GIR v2 kernels ---
+
+;; Builds a clean sm_80 MMA + cp.async.cg 16B + drained ldmatrix + extern SMEM kernel (F01).
+(def- mk-sm80-mma-kernel () -> ir/GirKernel
+  (let* ((p-a (ir/make-girparam "a" 'slice-ro 'f16))
+         (p-b (ir/make-girparam "b" 'slice-ro 'f16))
+         (p-c (ir/make-girparam "c" 'slice-mut 'f32))
+         (sm (ir/make-girsmem "tile" 'f16 256))
+         (z (ir/e-lit 'u32 0))
+         (iz (ir/e-lit 'i32 0))
+         (r0 (ir/e-lit 'u32 0))
+         (f0 (ir/e-lit 'f32 0.0)))
+    (ir/make-girkernel "sm80_mma_f01" (list p-a p-b p-c) 128 1 1 (list sm) nil nil
+      (list
+        (ir/s-extern-smem 128 "dyn_s")
+        (ir/s-reg-array "acc" 'f32 4)
+        (ir/s-let "m0" 'u32 r0)
+        (ir/s-let "m1" 'u32 r0)
+        (ir/s-let "m2" 'u32 r0)
+        (ir/s-let "m3" 'u32 r0)
+        (ir/s-let "d0" 'f32 f0)
+        (ir/s-let "d1" 'f32 f0)
+        (ir/s-let "d2" 'f32 f0)
+        (ir/s-let "d3" 'f32 f0)
+        (ir/s-cp-async-v2 'cg 16 "tile" z "a" z)
+        (ir/s-cp-async-commit)
+        (ir/s-cp-async-wait 0)
+        (ir/s-sync)
+        (ir/s-ldmatrix 'x4 nil "tile" z (list "m0" "m1" "m2" "m3"))
+        (ir/s-mma-sync 'm16n8k16 'f16 'f16 'f32 'f32
+                       (list (ir/e-var 'u32 "m0") (ir/e-var 'u32 "m1")
+                             (ir/e-var 'u32 "m2") (ir/e-var 'u32 "m3"))
+                       (list r0 r0) (list f0 f0 f0 f0)
+                       (list "d0" "d1" "d2" "d3") nil nil)
+        (ir/s-reg-array-set "acc" 'f32 iz (ir/e-var 'f32 "d0"))
+        (ir/s-st-mem 'relaxed 'gpu 'f32 "c" z (ir/e-reg-array-get 'f32 "acc" iz))))))
+
+;; Builds an sm_89 packed FP8 cvt-only kernel (SOL-R9-06: min .version 8.1) testing f32->e4m3x2->f16x2 too.
+(def- mk-sm89-fp8-cvt-kernel () -> ir/GirKernel
+  (let* ((p-x (ir/make-girparam "x" 'slice-ro 'f32))
+         (p-y (ir/make-girparam "y" 'slice-mut 'u32))
+         (z (ir/e-lit 'u32 0)))
+    (ir/make-girkernel "sm89_fp8_cvt" (list p-x p-y) 64 1 1 nil nil nil
+      (list
+        (ir/s-let "v" 'f32 (ir/e-ld-mem 'f32 'relaxed 'gpu "x" z))
+        (ir/s-let "q" 'e4m3x2 (ir/e-cvt-fp8x2 'e4m3x2 'f32-to-e4m3x2 (ir/e-var 'f32 "v") (ir/e-var 'f32 "v")))
+        (ir/s-let "u" 'f16x2 (ir/e-cvt-fp8x2 'f16x2 'e4m3x2-to-f16x2 (ir/e-var 'e4m3x2 "q") nil))
+        (ir/s-st-mem 'relaxed 'gpu 'u32 "y" z (ir/e-cast 'u32 'f16x2 (ir/e-var 'f16x2 "u")))))))
+
+;; Builds an sm_89 FP8 MMA kernel (SOL-R9-06: min .version 8.4).
+(def- mk-sm89-fp8-mma-kernel () -> ir/GirKernel
+  (let* ((p-c (ir/make-girparam "c" 'slice-mut 'f32))
+         (r0 (ir/e-lit 'u32 0))
+         (f0 (ir/e-lit 'f32 0.0)))
+    (ir/make-girkernel "sm89_fp8_mma" (list p-c) 64 1 1 nil nil nil
+      (list
+        (ir/s-let "d0" 'f32 f0)
+        (ir/s-let "d1" 'f32 f0)
+        (ir/s-let "d2" 'f32 f0)
+        (ir/s-let "d3" 'f32 f0)
+        (ir/s-mma-sync 'm16n8k32 'e4m3 'e4m3 'f32 'f32
+                       (list r0 r0 r0 r0) (list r0 r0) (list f0 f0 f0 f0)
+                       (list "d0" "d1" "d2" "d3") nil nil)
+        (ir/s-st-mem 'relaxed 'gpu 'f32 "c" r0 (ir/e-var 'f32 "d0"))))))
+
+;; Builds a clean bijective :in-place-safe kernel (gid = tid.x + bid.x * bdim.x) for F09.
+(def- mk-inplace-kernel () -> ir/GirKernel
+  (let* ((p-in (ir/make-girparam "in" 'slice-ro 'f32))
+         (p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (gid (ir/e-binop 'i32 'add (ir/e-coord 'tid-x)
+                          (ir/e-binop 'i32 'mul (ir/e-coord 'bid-x) (ir/e-coord 'bdim-x)))))
+    (ir/make-girkernel "elem_inplace" (list p-in p-out) 128 1 1 nil nil nil
+      (list
+        (ir/s-let "gid" 'i32 gid)
+        (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "in" (ir/e-var 'i32 "gid")))
+        (ir/s-store-global "out" 'f32 (ir/e-var 'i32 "gid")
+                           (ir/e-binop 'f32 'add (ir/e-var 'f32 "x") (ir/e-lit 'f32 1.0)))))))
+
+;; --- Oracle 1: Core Fixtures (Lean == Alien == Expected) ---
+
+;; Builds Oracle 1 T1..T4 and target-floor fixtures (F01..F10d).
+(def- mk-oracle1-core-fixtures () -> (list any)
+  (let* ((k-ip (mk-inplace-kernel))
+         (ip-safe (gv2/verify-in-place-safe-kernel-p k-ip "in" "out"))
+         (rec-120-86 (sm80/drv-make-auth-cache-record "k1" "r1" 'ptx (mk-valid-ptx-image "8.6" "sm_120") 'sm_120 86 nil nil nil))
+         (rec-120-87 (sm80/drv-make-auth-cache-record "k1" "r1" 'ptx (mk-valid-ptx-image "8.7" "sm_120") 'sm_120 87 nil nil nil)))
+    (list
+      (list "F01_pos_sm80_mma_cp_async"
+            "(mmaFormValid 0 0 0 7 7 false 0 && cpAsyncV2Valid 1 16 && cpAsyncSeqDrained 0 1 0 0)"
+            (and (gv2/verify-mma-form-p 'm16n8k16 'f16 'f16 'f32 'f32 nil 'sm_80)
+                 (gv2/verify-cp-async-v2-p 'cg 16)
+                 (gv2/verify-cp-async-seq-drain-p 0 1 0 0))
+            t)
+      (list "F02_neg_cp_async_cg_8B"
+            "cpAsyncV2Valid 1 8"
+            (gv2/verify-cp-async-v2-p 'cg 8)
+            nil)
+      (list "F03a_neg_illegal_mma_i8_m16n8k16"
+            "mmaFormValid 0 3 3 8 8 false 0"
+            (gv2/verify-mma-form-p 'm16n8k16 's8 's8 's32 's32 nil 'sm_80)
+            nil)
+      (list "F03b_neg_sparse_fp8_mma_rejected"
+            "mmaFormValid 2 5 5 7 7 true 2"
+            (gv2/verify-mma-form-p 'm16n8k32 'e4m3 'e4m3 'f32 'f32 t 'sm_89)
+            nil)
+      (list "F04_neg_redux_add_f32"
+            "reduxFormValid 0 3"
+            (gv2/verify-redux-form-p 'add 'f32)
+            nil)
+      (list "F05a_pos_sm89_fp8_cvt_v81"
+            "sm89Fp8VersionAdmits true false 81"
+            (gv2/verify-sm89-fp8-version-p t nil 81)
+            t)
+      (list "F05b_neg_sm89_base_v70"
+            "sm89Fp8VersionAdmits false false 70"
+            (gv2/verify-sm89-fp8-version-p nil nil 70)
+            nil)
+      (list "F06a_neg_sm89_fp8_mma_v81"
+            "sm89Fp8VersionAdmits false true 81"
+            (gv2/verify-sm89-fp8-version-p nil t 81)
+            nil)
+      (list "F06b_pos_sm89_fp8_mma_v84"
+            "sm89Fp8VersionAdmits false true 84"
+            (gv2/verify-sm89-fp8-version-p nil t 84)
+            t)
+      (list "F07_subpartition_occupancy_matrix"
+            "(subpartitionOccupancyValid 64 256 4 0 0 256 && !subpartitionOccupancyValid 129 416 1 0 0 256 && !subpartitionOccupancyValid 176 320 1 0 0 256 && !subpartitionOccupancyValid 112 192 3 0 0 256)"
+            (and (gv2/verify-subpartition-occupancy-p 64 256 4 0 0 256)
+                 (not (gv2/verify-subpartition-occupancy-p 129 416 1 0 0 256))
+                 (not (gv2/verify-subpartition-occupancy-p 176 320 1 0 0 256))
+                 (not (gv2/verify-subpartition-occupancy-p 112 192 3 0 0 256)))
+            t)
+      (list "F08_suffix_ptxas_and_sm120_isa87"
+            "(ptxasTargetAdmits 4 4 && !ptxasTargetAdmits 5 4 && ptxasTargetAdmits 8 10 && !ptxasTargetAdmits 7 10 && !ptxasTargetAdmits 9 10 && !ptxasTargetIsaAdmits 9 9 86 && ptxasTargetIsaAdmits 9 9 87)"
+            (and (gv2/ptxas-target-admits-code-p 4 4)
+                 (not (gv2/ptxas-target-admits-code-p 5 4))
+                 (gv2/ptxas-target-admits-code-p 8 10)
+                 (not (gv2/ptxas-target-admits-code-p 7 10))
+                 (not (gv2/ptxas-target-admits-code-p 9 10))
+                 (not (sm80/ptxas-target-admits-p 'sm_100 'sm_90a))
+                 (sm80/ptxas-target-admits-p 'sm_103a 'sm_100f)
+                 (not (sm80/ptxas-target-admits-p 'sm_103 'sm_100f))
+                 (not (sm80/ptxas-target-admits-p 'sm_120 'sm_100f))
+                 (not (sm80/drv-ptx-may-load-p rec-120-86 "k1" "r1" 12 8 120))
+                 (sm80/drv-ptx-may-load-p rec-120-87 "k1" "r1" 12 8 120))
+            t)
+      (list "F08b_canonical_all11_target_ptx_floors"
+            "(targetMinPtxIsa 0 == 70 && targetMinPtxIsa 1 == 71 && targetMinPtxIsa 2 == 78 && targetMinPtxIsa 3 == 78 && targetMinPtxIsa 4 == 80 && targetMinPtxIsa 5 == 86 && targetMinPtxIsa 6 == 86 && targetMinPtxIsa 7 == 88 && targetMinPtxIsa 8 == 88 && targetMinPtxIsa 9 == 87 && targetMinPtxIsa 10 == 90 && targetMinPtxIsa 11 == 0)"
+            (and (= (gv2/target-ptx-floor 'sm_80) 70) (= (gv2/target-ptx-floor 'sm_86) 71)
+                 (= (gv2/target-ptx-floor 'sm_89) 78) (= (gv2/target-ptx-floor 'sm_90) 78)
+                 (= (gv2/target-ptx-floor 'sm_90a) 80) (= (gv2/target-ptx-floor 'sm_100) 86)
+                 (= (gv2/target-ptx-floor 'sm_100a) 86) (= (gv2/target-ptx-floor 'sm_103) 88)
+                 (= (gv2/target-ptx-floor 'sm_103a) 88) (= (gv2/target-ptx-floor 'sm_120) 87)
+                 (= (gv2/target-ptx-floor 'sm_100f) 90) (= (gv2/target-ptx-floor 'sm_75) 0))
+            t)
+      (list "F09_pos_exact_alias_bijective_inplace"
+            "physAliasValid 0 42 0 1024 1 4 0 42 0 1024 1 4 true false"
+            (and ip-safe (gv2/verify-phys-alias-p 0 42 0 1024 1 4 0 42 0 1024 1 4 ip-safe nil))
+            t)
+      (list "F10a_neg_byte_vs_elem_overlap_0_16_vs_8_24"
+            "physAliasValid 0 42 0 4 1 4 0 42 8 4 1 4 false false"
+            (gv2/verify-phys-alias-p 0 42 0 4 1 4 0 42 8 4 1 4 nil nil)
+            nil)
+      (list "F10b_neg_strided_overlap_s8_vs_off20"
+            "physAliasValid 0 42 0 4 8 4 0 42 20 4 1 4 false false"
+            (gv2/verify-phys-alias-p 0 42 0 4 8 4 0 42 20 4 1 4 nil nil)
+            nil)
+      (list "F10c_pos_contiguous_disjoint_0_16_vs_16_32"
+            "physAliasValid 0 42 0 4 1 4 0 42 16 4 1 4 false false"
+            (gv2/verify-phys-alias-p 0 42 0 4 1 4 0 42 16 4 1 4 nil nil)
+            t)
+      (list "F10d_neg_staged_still_validates_dom_len_stride_eb"
+            "(physAliasValid 2 42 0 4 1 4 0 42 16 4 1 4 false true || physAliasValid 0 42 0 0 1 4 0 42 16 4 1 4 false true || physAliasValid 0 42 0 4 0 4 0 42 16 4 1 4 false true || physAliasValid 0 42 0 4 1 0 0 42 16 4 1 4 false true)"
+            (or (gv2/verify-phys-alias-p 2 42 0 4 1 4 0 42 16 4 1 4 nil t)
+                (gv2/verify-phys-alias-p 0 42 0 0 1 4 0 42 16 4 1 4 nil t)
+                (gv2/verify-phys-alias-p 0 42 0 4 0 4 0 42 16 4 1 4 nil t)
+                (gv2/verify-phys-alias-p 0 42 0 4 1 0 0 42 16 4 1 4 nil t))
+            nil))))
+
+;; Builds Oracle 1 T5/T6/DSU/broadcast/floor-parity fixtures (F11..F20).
+(def- mk-oracle1-t5-t6-fixtures () -> (list any)
+  (let* ((mat-ok '((5 0 2) (0 0 0) (3 0 4)))
+         (mat-bad-col '((5 1 2) (0 0 0) (3 0 4)))
+         (mat-bad-row '((5 0 2) (0 0 1) (3 0 4)))
+         (mat-ragged '((0 0) (0)))
+         (sids-ok '(10 20 30))
+         (h-clean '((0 1) (2 1)))
+         (h-live-k '((0 1) (1 5) (2 1)))
+         (lean-mat-ok "[[5,0,2],[0,0,0],[3,0,4]]")
+         (lean-mat-bc "[[5,1,2],[0,0,0],[3,0,4]]")
+         (lean-mat-br "[[5,0,2],[0,0,1],[3,0,4]]")
+         (lean-sids "[10,20,30]")
+         (lean-h-ok "[(0,1),(2,1)]")
+         (lean-h-bad "[(0,1),(1,5),(2,1)]")
+         (p-o (ir/make-girparam "out" 'slice-mut 'i32))
+         (k-dsu (ir/make-girkernel "k_dsu" (list p-o) 64 1 1 nil nil nil
+                  (list (ir/s-let "x" 'i32 (ir/e-lit 'i32 1))
+                        (ir/s-while (ir/e-binop 'bool 'lt (ir/e-coord 'bid-x) (ir/e-lit 'i32 2))
+                          (list (ir/s-while (ir/e-binop 'bool 'lt (ir/e-coord 'bid-x) (ir/e-lit 'i32 2))
+                                  (list (ir/s-store-global "out" 'i32 (ir/e-lit 'i32 0) (ir/e-var 'i32 "x"))) t))
+                          t))))
+         (r-dsu (opt/opt-sparse-liveness k-dsu (opt/default-opt-config)))
+         (rep-dsu (cdr r-dsu))
+         (wi-dsu (+ (opt/livenessreport-insn-count rep-dsu) (opt/livenessreport-var-count rep-dsu)))
+         (rec-120-70 (sm80/drv-make-auth-cache-record "k1" "r1" 'ptx (mk-valid-ptx-image "7.0" "sm_120") 'sm_120 70 nil nil nil))
+         (rec-120-87 (sm80/drv-make-auth-cache-record "k1" "r1" 'ptx (mk-valid-ptx-image "8.7" "sm_120") 'sm_120 87 nil nil nil)))
+    (list
+      (list "F11_pos_T6_matrix_recycle"
+            (cat "coordRecycleMatrixValid 1 3 " lean-mat-ok " " lean-sids " 20 3 true 5 6 " lean-h-ok " 0 7 7")
+            (gv2/verify-coord-recycle-matrix-p 1 3 mat-ok sids-ok 20 3 t 5 6 h-clean 0 7 7)
+            t)
+      (list "F12_neg_T6_matrix_nonzero_col_k"
+            (cat "coordRecycleMatrixValid 1 3 " lean-mat-bc " " lean-sids " 20 3 true 5 6 " lean-h-ok " 0 7 7")
+            (gv2/verify-coord-recycle-matrix-p 1 3 mat-bad-col sids-ok 20 3 t 5 6 h-clean 0 7 7)
+            nil)
+      (list "F13_neg_T6_matrix_nonzero_row_k"
+            (cat "coordRecycleMatrixValid 1 3 " lean-mat-br " " lean-sids " 20 3 true 5 6 " lean-h-ok " 0 7 7")
+            (gv2/verify-coord-recycle-matrix-p 1 3 mat-bad-row sids-ok 20 3 t 5 6 h-clean 0 7 7)
+            nil)
+      (list "F14_neg_T6_matrix_sid_mismatch"
+            (cat "coordRecycleMatrixValid 1 3 " lean-mat-ok " " lean-sids " 99 3 true 5 6 " lean-h-ok " 0 7 7")
+            (gv2/verify-coord-recycle-matrix-p 1 3 mat-ok sids-ok 99 3 t 5 6 h-clean 0 7 7)
+            nil)
+      (list "F15_neg_T6_matrix_live_handle"
+            (cat "coordRecycleMatrixValid 1 3 " lean-mat-ok " " lean-sids " 20 3 true 5 6 " lean-h-bad " 0 7 7")
+            (gv2/verify-coord-recycle-matrix-p 1 3 mat-ok sids-ok 20 3 t 5 6 h-live-k 0 7 7)
+            nil)
+      (list "F16a_neg_T6_matrix_wait_not_completed"
+            (cat "coordRecycleMatrixValid 1 3 " lean-mat-ok " " lean-sids " 20 2 true 5 6 " lean-h-ok " 0 7 7")
+            (gv2/verify-coord-recycle-matrix-p 1 3 mat-ok sids-ok 20 2 t 5 6 h-clean 0 7 7)
+            nil)
+      (list "F16b_neg_T6_matrix_ragged_rows"
+            "coordRecycleMatrixValid 0 2 [[0,0],[0]] [10,20] 10 3 true 5 6 [] 0 7 7"
+            (gv2/verify-coord-recycle-matrix-p 0 2 mat-ragged '(10 20) 10 3 t 5 6 nil 0 7 7)
+            nil)
+      (list "F16c_neg_T6_matrix_intervening_sync"
+            (cat "(coordRecycleMatrixValid 1 3 " lean-mat-ok " " lean-sids " 20 3 true 5 6 " lean-h-ok
+                 " 1 7 7 || coordRecycleMatrixValid 1 3 " lean-mat-ok " " lean-sids " 20 3 true 5 6 " lean-h-ok " 0 7 8)")
+            (or (gv2/verify-coord-recycle-matrix-p 1 3 mat-ok sids-ok 20 3 t 5 6 h-clean 1 7 7)
+                (gv2/verify-coord-recycle-matrix-p 1 3 mat-ok sids-ok 20 3 t 5 6 h-clean 0 7 8))
+            nil)
+      (list "F17_T5_cache_auth_and_transplant_reject"
+            "(cacheRecordAuthValid 101 101 7 7 1 1 true && !cacheRecordAuthValid 101 102 7 7 1 1 true && !cacheRecordAuthValid 101 101 7 8 1 1 true)"
+            (and (gv2/cache-record-auth-valid-p 101 101 7 7 1 1 t)
+                 (not (gv2/cache-record-auth-valid-p 101 102 7 7 1 1 t))
+                 (not (gv2/cache-record-auth-valid-p 101 101 7 8 1 1 t)))
+            t)
+      (list "F18_T5_p2p_complete_graph"
+            "(p2pCompleteGraphValid 3 6 && !p2pCompleteGraphValid 3 4 && !p2pCompleteGraphValid 1 0)"
+            (and (sm80/p2p-sys-atomic-admitted-p '(0 1 2)
+                   '((0 1 1 1) (1 0 1 1) (0 2 1 1) (2 0 1 1) (1 2 1 1) (2 1 1 1)))
+                 (not (sm80/p2p-sys-atomic-admitted-p '(0 1 2) '((0 1 1 1) (1 0 1 1) (0 2 1 1) (2 0 1 1))))
+                 (not (sm80/p2p-sys-atomic-admitted-p '(0) nil)))
+            t)
+      (list "F19_R5_ctas_cap32_live_broadcast_and_dsu_work"
+            "(ctasPerSm 8 32 == 32 && !subpartitionOccupancyValid 8 32 33 0 0 256 && strideConflictDegree 0 == 1 && strideConflictDegree 32 == 32 && (dsuInterleavedStep 2 [1, 2, 2] (DsuInterleavedOp.findVisit 0 2)).2 == 4)"
+            (and (= (gv2/subpartition-ctas-per-sm 8 32) 32)
+                 (not (gv2/verify-subpartition-occupancy-p 8 32 33 0 0 256))
+                 (= (gbc/stride-conflict-degree 0) 1)
+                 (= (gbc/stride-conflict-degree 32) 32)
+                 (eq (car r-dsu) 'ok)
+                 (> (opt/livenessreport-work-steps rep-dsu) 0)
+                 (<= (opt/livenessreport-work-steps rep-dsu) (* 12 wi-dsu)))
+            t)
+      (list "F20_R5_T5_drvPtxMayLoad_floor_parity"
+            "(!drvPtxMayLoad true true 70 90 12 0 9 && drvPtxMayLoad true true 87 90 12 0 9)"
+            (and (not (sm80/drv-ptx-may-load-p rec-120-70 "k1" "r1" 13 0 120))
+                 (sm80/drv-ptx-may-load-p rec-120-87 "k1" "r1" 13 0 120))
+            t))))
+
+;; Returns list of (label lean-expr aln-val expected) tuples for Oracle 1.
+(def- mk-oracle1-fixtures () -> (list any)
+  (append (mk-oracle1-core-fixtures) (mk-oracle1-t5-t6-fixtures)))
+
+;; Collects (ok . label) checks for Oracle 1 (3-way parity when Lean present, or Alien == Expected when skipped).
+(def- collect-oracle1-checks ((fxs (list any)) (lvals any) (has-lean bool)
+                              (acc (list (pair bool str)))) -> (list (pair bool str))
+  (if (null fxs)
+    (reverse acc)
+    (let* ((fx (car fxs))
+           (lbl (nth 0 fx))
+           (av (nth 2 fx))
+           (ev (nth 3 fx))
+           (lv (if (or (not has-lean) (null lvals)) av (car lvals))))
+      (collect-oracle1-checks (cdr fxs) (if (or (not has-lean) (null lvals)) nil (cdr lvals)) has-lean
+        (cons (cons (and (equal lv av) (equal av ev))
+                    (cat "Oracle1 " lbl " lean=" (if has-lean (str lv) "SKIP") " aln=" (str av) " exp=" (str ev)))
+              acc)))))
+
+;; --- End-to-End GIR v2 Negative/Positive Verifier & Emitter Checks ---
+
+;; Verifies Round-1 & Round-2 GIR v2 negative rejection checks.
+(def- collect-pipeline-neg-checks () -> (list (pair bool str))
+  (let* ((p-a (ir/make-girparam "a" 'slice-ro 'f32))
+         (p-o (ir/make-girparam "out" 'slice-mut 'f32))
+         (p-ob (ir/make-girparam "out" 'slice-mut 'u8))
+         (p-u (ir/make-girparam "u" 'slice-ro 'u32))
+         (sm (ir/make-girsmem "tile" 'u32 256))
+         (sm2 (ir/make-girsmem "tiny" 'u32 2))
+         (z0 (ir/e-lit 'u32 0))
+         (tid (ir/e-coord 'tid-x))
+         (divc (ir/e-binop 'bool 'lt tid (ir/e-lit 'i32 16)))
+         (unifc (ir/e-binop 'bool 'lt (ir/e-coord 'bid-x) (ir/e-lit 'i32 1)))
+         (k-forged (ir/make-girkernel "k_forged" (list p-o) 128 1 1 nil nil nil
+                     (list (ir/s-if divc (list (ir/s-sync)) nil t))))
+         (k-loop-race (ir/make-girkernel "k_lbrace" (list p-u p-o) 128 1 1 (list sm) nil nil
+                        (list (ir/s-let "i" 'i32 (ir/e-lit 'i32 0))
+                              (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-lit 'i32 4))
+                                (list (ir/s-let "x" 'u32 (ir/e-load-shared 'u32 "tile" z0))
+                                      (ir/s-cp-async-v2 'cg 16 "tile" z0 "u" z0)
+                                      (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1))))
+                                t)
+                              (ir/s-cp-async-wait-all))))
+         (k-opus (ir/make-girkernel "k_opus" (list p-u p-o) 128 1 1 (list sm) nil nil
+                   (list (ir/s-cp-async-v2 'cg 16 "tile" z0 "u" z0)
+                         (ir/s-if unifc (list (ir/s-cp-async-commit)) nil t)
+                         (ir/s-cp-async-commit)
+                         (ir/s-cp-async-wait 1)
+                         (ir/s-let "v" 'u32 (ir/e-load-shared 'u32 "tile" z0)))))
+         (k-div-mma (ir/make-girkernel "k_dmma" (list p-o) 128 1 1 nil nil nil
+                      (list (ir/s-if divc
+                              (list (ir/s-mma-sync 'm16n8k16 'f16 'f16 'f32 'f32
+                                                   (list z0 z0 z0 z0) (list z0 z0)
+                                                   (list (ir/e-lit 'f32 0.0) (ir/e-lit 'f32 0.0)
+                                                         (ir/e-lit 'f32 0.0) (ir/e-lit 'f32 0.0))
+                                                   (list "d0" "d1" "d2" "d3") nil nil))
+                              nil nil))))
+         (k-nonwarp (ir/make-girkernel "k_nw" (list p-o) 16 1 1 nil nil nil
+                      (list (ir/s-let "r" 'i32 (ir/e-redux-sync 'i32 'add (ir/e-lit 'u32 -1) (ir/e-lit 'i32 1))))))
+         (k-undecl-ra (ir/make-girkernel "k_ura" (list p-o) 64 1 1 nil nil nil
+                        (list (ir/s-let "x" 'f32 (ir/e-reg-array-get 'f32 "nope" (ir/e-lit 'i32 0))))))
+         (k-dyn-ra (ir/make-girkernel "k_dra" (list p-o) 64 1 1 nil nil nil
+                     (list (ir/s-reg-array "ra" 'f32 4)
+                           (ir/s-let "x" 'f32 (ir/e-reg-array-get 'f32 "ra" tid)))))
+         (k-ro-write (ir/make-girkernel "k_row" (list p-a p-o) 64 1 1 nil nil nil
+                       (list (ir/s-st-mem 'relaxed 'gpu 'f32 "a" z0 (ir/e-lit 'f32 1.0)))))
+         (k-vote-uni (ir/make-girkernel "k_vuni" (list p-o) 64 1 1 nil nil nil
+                       (list (ir/s-let "v" 'u32 (ir/e-vote-sync 'u32 'uni (ir/e-lit 'u32 -1) (ir/e-lit 'bool t))))))
+         (k-cg8 (ir/make-girkernel "k_cg8" (list p-u p-o) 64 1 1 (list sm) nil nil
+                  (list (ir/s-cp-async-v2 'cg 8 "tile" z0 "u" z0) (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-wide-st (ir/make-girkernel "k_wst" (list p-ob) 64 1 1 nil nil nil
+                      (list (ir/s-store-global "out" 'i32 (ir/e-lit 'i32 0) (ir/e-lit 'i32 7)))))
+         (k-flt-idx (ir/make-girkernel "k_fidx" (list p-o) 64 1 1 nil nil nil
+                      (list (ir/s-store-global "out" 'f32 (ir/e-lit 'f32 0.0) (ir/e-lit 'f32 1.0)))))
+         (k-alias-v2 (ir/make-girkernel "k_alv2" (list p-a p-o) 64 1 1 nil (list (cons "a" "out")) nil
+                       (list (ir/s-store-global "out" 'f32 (ir/e-lit 'i32 0) (ir/e-lit 'f32 1.0)))))
+         (k-shadow (ir/make-girkernel "k_shd" (list p-o) 64 1 1 nil nil nil
+                     (list (ir/s-let "p" 'bool divc)
+                           (ir/s-if unifc
+                             (list (ir/s-let "p" 'i32 (ir/e-lit 'i32 1)))
+                             (list (ir/s-let "p" 'i32 (ir/e-lit 'i32 1)))
+                             t)
+                           (ir/s-if (ir/e-var 'bool "p") (list (ir/s-sync)) nil t))))
+         (k-cp-unalign (ir/make-girkernel "k_cpu" (list p-u p-o) 64 1 1 (list sm) nil nil
+                         (list (ir/s-cp-async-v2 'cg 16 "tile" tid "u" z0)
+                               (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-cp-oob (ir/make-girkernel "k_cpoob" (list p-u p-o) 64 1 1 (list sm2) nil nil
+                     (list (ir/s-cp-async-v2 'cg 16 "tiny" z0 "u" z0)
+                           (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-fp8-loop (ir/make-girkernel "k_f8l" (list p-o) 64 1 1 nil nil nil
+                       (list (ir/s-let "d0" 'f32 (ir/e-cast 'f32 'i32 tid))
+                             (ir/s-let "d1" 'f32 (ir/e-cast 'f32 'i32 tid))
+                             (ir/s-let "d2" 'f32 (ir/e-cast 'f32 'i32 tid))
+                             (ir/s-let "d3" 'f32 (ir/e-cast 'f32 'i32 tid))
+                             (ir/s-while unifc
+                               (list (ir/s-mma-sync 'm16n8k32 'e4m3 'e4m3 'f32 'f32
+                                                    (list z0 z0 z0 z0) (list z0 z0)
+                                                    (list (ir/e-var 'f32 "d0") (ir/e-var 'f32 "d1")
+                                                          (ir/e-var 'f32 "d2") (ir/e-var 'f32 "d3"))
+                                                    (list "d0" "d1" "d2" "d3") nil nil))
+                               t)))))
+    (list
+      (cons (eq (car (gv2/verify-kernel-v2 k-forged 'sm_80 70)) 'err) "Neg: forged uniform-p rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-loop-race 'sm_80 70)) 'err) "Neg: loop back-edge cp.async race rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-opus 'sm_80 70)) 'err) "Neg: unequal branch commit wait_group 1 rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-div-mma 'sm_80 70)) 'err) "Neg: divergent MMA rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-nonwarp 'sm_80 70)) 'err) "Neg: non-warp-aligned redux rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-undecl-ra 'sm_80 70)) 'err) "Neg: undeclared reg-array rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-dyn-ra 'sm_80 70)) 'err) "Neg: dynamic reg-array index rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-ro-write 'sm_80 70)) 'err) "Neg: slice-ro write rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-vote-uni 'sm_80 70)) 'err) "Neg: vote.sync.uni rejected")
+      (cons (eq (car (pe/emit-ptx-v2 k-cg8 'sm_80 nil)) 'err) "Neg: emit-ptx-v2 fails closed on cg 8B")
+      (cons (eq (car (gv2/verify-kernel-v2 (mk-sm89-fp8-cvt-kernel) 'sm_80 81)) 'err) "Neg: FP8 cvt rejected on sm_80")
+      (cons (eq (car (gv2/verify-kernel-v2 k-wide-st 'sm_80 70)) 'err) "R2 Neg: i32 store to slice-mut u8 rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-flt-idx 'sm_80 70)) 'err) "R2 Neg: float global index rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-alias-v2 'sm_80 70)) 'err) "R2 Neg: declared aliases in v2 rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-shadow 'sm_80 70)) 'err) "R2 Neg: branch-local s-let shadowing rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-cp-unalign 'sm_80 70)) 'err) "R2 Neg: unaligned tid.x cp.async 16B rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-cp-oob 'sm_80 70)) 'err) "R2 Neg: OOB cp.async 16B into u32[2] rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-fp8-loop 'sm_89 81)) 'err) "R2 Neg: FP8 MMA in s-while rejected at ISA 8.1"))))
+
+;; Verifies positive GIR v2 rotating/prologue loops, FP4 decode, f16-acc MMA, mixed v1+v2, and checked v2 fail-closed.
+(def- collect-pipeline-pos-checks () -> (list (pair bool str))
+  (let* ((p-a (ir/make-girparam "a" 'slice-ro 'f32))
+         (p-o (ir/make-girparam "out" 'slice-mut 'f32))
+         (p-ou (ir/make-girparam "out" 'slice-mut 'u32))
+         (p-u (ir/make-girparam "u" 'slice-ro 'u32))
+         (p-n (ir/make-girparam "n" 'scalar 'i32))
+         (sm (ir/make-girsmem "tile" 'u32 256))
+         (z0 (ir/e-lit 'u32 0))
+         (tid (ir/e-coord 'tid-x))
+         (k-rot-loop (ir/make-girkernel "k_rot" (list p-a p-o p-n) 128 1 1 nil nil nil
+                       (list (ir/s-let "a0" 'f32 (ir/e-lit 'f32 0.0))
+                             (ir/s-let "b0" 'f32 (ir/e-lit 'f32 0.0))
+                             (ir/s-let "c0" 'f32 (ir/e-lit 'f32 0.0))
+                             (ir/s-let "i" 'i32 (ir/e-lit 'i32 0))
+                             (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-var 'i32 "n"))
+                               (list (ir/s-set "a0" 'f32 (ir/e-var 'f32 "b0"))
+                                     (ir/s-set "b0" 'f32 (ir/e-var 'f32 "c0"))
+                                     (ir/s-set "c0" 'f32 (ir/e-load-global 'f32 "a" tid))
+                                     (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1))))
+                               t)
+                             (ir/s-store-global "out" 'f32 tid (ir/e-var 'f32 "a0")))))
+         (k-cp-prol (ir/make-girkernel "k_cppr" (list p-u p-o p-n) 64 1 1 (list sm) nil nil
+                      (list (ir/s-let "i" 'i32 (ir/e-lit 'i32 0))
+                            (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-var 'i32 "n"))
+                              (list (ir/s-cp-async-v2 'cg 16 "tile" z0 "u" z0)
+                                    (ir/s-cp-async-commit)
+                                    (ir/s-cp-async-wait 0)
+                                    (ir/s-sync)
+                                    (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1))))
+                              t)
+                            (ir/s-sync)
+                            (ir/s-let "v" 'u32 (ir/e-load-shared 'u32 "tile" z0)))))
+         (k-fp4 (ir/make-girkernel "k_fp4" (list p-u p-o) 64 1 1 nil nil nil
+                  (list (ir/s-let "pk" 'u32 (ir/e-ld-mem 'u32 'relaxed 'gpu "u" z0))
+                        (ir/s-let "f0" 'f32 (ir/e-lit 'f32 0.0))
+                        (ir/s-let "f1" 'f32 (ir/e-lit 'f32 0.0))
+                        (ir/s-let "f2" 'f32 (ir/e-lit 'f32 0.0))
+                        (ir/s-let "f3" 'f32 (ir/e-lit 'f32 0.0))
+                        (ir/s-e2m1-decode4 "f0" "f1" "f2" "f3" (ir/e-var 'u32 "pk"))
+                        (ir/s-let "l3" 'f32 (ir/e-e2m1-decode4-lane (ir/e-var 'u32 "pk") 3))
+                        (ir/s-st-mem 'relaxed 'gpu 'f32 "out" z0
+                                     (ir/e-binop 'f32 'add (ir/e-var 'f32 "f1") (ir/e-var 'f32 "l3"))))))
+         (k-f16acc (ir/make-girkernel "k_f16acc" (list p-ou) 64 1 1 nil nil nil
+                     (list (ir/s-let "d0" 'u32 z0)
+                           (ir/s-let "d1" 'u32 z0)
+                           (ir/s-mma-sync 'm16n8k16 'f16 'f16 'f16 'f16
+                                          (list z0 z0 z0 z0) (list z0 z0) (list z0 z0)
+                                          (list "d0" "d1") nil nil)
+                           (ir/s-st-mem 'relaxed 'gpu 'u32 "out" z0 (ir/e-var 'u32 "d0")))))
+         (k-mixed (ir/make-girkernel "k_mixed" (list p-a p-o) 64 1 1 nil nil nil
+                    (list (ir/s-extern-smem 16 "es")
+                          (ir/s-let "n64" 'i64 (ir/e-slice-len "a"))
+                          (ir/s-let "n" 'i32 (ir/e-cast 'i32 'i64 (ir/e-var 'i64 "n64")))
+                          (ir/s-if (ir/e-binop 'bool 'lt tid (ir/e-var 'i32 "n"))
+                            (list (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "a" tid))
+                                  (ir/s-store-global "out" 'f32 tid (ir/e-var 'f32 "x")))
+                            nil nil))))
+         (k-checked (ir/make-girkernel "k_chk" (list p-a p-o) 64 1 1 nil nil t
+                      (list (ir/s-extern-smem 16 "es"))))
+         (r-fp4 (pe/emit-ptx-v2 k-fp4 'sm_80 nil))
+         (r-f16 (pe/emit-ptx-v2 k-f16acc 'sm_80 nil))
+         (r-mix (pe/emit-ptx-v2 k-mixed 'sm_80 nil))
+         (r-chk (sm80/emit-ptx-sm80-module k-checked 'sm_80 nil)))
+    (list
+      (cons (eq (car (gv2/verify-kernel-v2 k-rot-loop 'sm_80 70)) 'ok) "R2 Pos: 4-stage rotating loop converges cleanly")
+      (cons (eq (car (gv2/verify-kernel-v2 k-cp-prol 'sm_80 70)) 'ok) "R2 Pos: dynamic-trip prologue cp.async loop converges")
+      (cons (and (eq (car r-fp4) 'ok) (eq (car (gv2/verify-lowered-ptx-structure (cdr r-fp4))) 'ok))
+            "Pos: s-e2m1-decode4 + lane emit passes Oracle 2 + ptx_parse")
+      (cons (and (eq (car r-f16) 'ok) (eq (car (gv2/verify-lowered-ptx-structure (cdr r-f16))) 'ok))
+            "Pos: f16-acc MMA (.b32 pairs) passes Oracle 2 + ptx_parse")
+      (cons (and (eq (car r-mix) 'ok) (eq (car (gv2/verify-lowered-ptx-structure (cdr r-mix))) 'ok))
+            "Pos: mixed v1+v2 kernel with e-slice-len + .extern .shared passes Oracle 2 + ptx_parse")
+      (cons (eq (car r-chk) 'err) "Neg: v2 checked kernel fails closed"))))
+
+;; Verifies Round-1 & Round-2 GIR v2 negative rejection and positive v1+v2/FP4/FP16-MMA/loop emission.
+(def- collect-full-pipeline-checks () -> (list (pair bool str))
+  (append (collect-pipeline-neg-checks) (collect-pipeline-pos-checks)))
+
+;; Verifies Round-1 & Round-2 in-place-safe & VMM multi-interval alias checks.
+(def- collect-inplace-and-vmm-checks () -> (list (pair bool str))
+  (let* ((p-a (ir/make-girparam "a" 'slice-ro 'f32))
+         (p-o (ir/make-girparam "out" 'slice-mut 'f32))
+         (tid (ir/e-coord 'tid-x))
+         (divc (ir/e-binop 'bool 'lt tid (ir/e-lit 'i32 16)))
+         (gid (ir/e-binop 'i32 'add tid (ir/e-binop 'i32 'mul (ir/e-coord 'bid-x) (ir/e-coord 'bdim-x))))
+         (k-ip-const (ir/make-girkernel "k_ipc" (list p-a p-o) 64 1 1 nil nil nil
+                       (list (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "a" (ir/e-lit 'i32 0)))
+                             (ir/s-store-global "out" 'f32 (ir/e-lit 'i32 0) (ir/e-var 'f32 "x")))))
+         (k-ip-tid (ir/make-girkernel "k_ipt" (list p-a p-o) 64 1 1 nil nil nil
+                     (list (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "a" tid))
+                           (ir/s-store-global "out" 'f32 tid (ir/e-var 'f32 "x")))))
+         (k-ip-shr (ir/make-girkernel "k_ips" (list p-a p-o) 64 1 1 nil nil nil
+                     (list (ir/s-let "ix" 'i32 (ir/e-binop 'i32 'shr tid (ir/e-lit 'i32 1)))
+                           (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "a" (ir/e-var 'i32 "ix")))
+                           (ir/s-store-global "out" 'f32 (ir/e-var 'i32 "ix") (ir/e-var 'f32 "x")))))
+         (k-ip-onesided (ir/make-girkernel "k_ipo" (list p-a p-o) 64 1 1 nil nil nil
+                          (list (ir/s-let "g" 'i32 gid)
+                                (ir/s-if divc
+                                  (list (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "a" (ir/e-var 'i32 "g")))
+                                        (ir/s-store-global "out" 'f32 (ir/e-var 'i32 "g") (ir/e-var 'f32 "x")))
+                                  (list (ir/s-let "y" 'f32 (ir/e-load-global 'f32 "a" (ir/e-var 'i32 "g"))))
+                                  nil))))
+         (k-ip-raset (ir/make-girkernel "k_ipr" (list p-a p-o) 64 1 1 nil nil nil
+                       (list (ir/s-reg-array "ra" 'f32 2)
+                             (ir/s-let "g" 'i32 gid)
+                             (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "a" (ir/e-var 'i32 "g")))
+                             (ir/s-store-global "out" 'f32 (ir/e-var 'i32 "g") (ir/e-var 'f32 "x"))
+                             (ir/s-reg-array-set "ra" 'f32 (ir/e-lit 'i32 0) (ir/e-load-global 'f32 "a" (ir/e-lit 'i32 0))))))
+         ;; Round 2 negative: 65536*gid wrap collision, 2*gid even mul, branch-divergent indices.
+         (k-ip-65536 (ir/make-girkernel "k_ip65k" (list p-a p-o) 64 1 1 nil nil nil
+                       (list (ir/s-let "g" 'i32 (ir/e-binop 'i32 'mul (ir/e-lit 'i32 65536) gid))
+                             (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "a" (ir/e-var 'i32 "g")))
+                             (ir/s-store-global "out" 'f32 (ir/e-var 'i32 "g") (ir/e-var 'f32 "x")))))
+         (k-ip-mul2 (ir/make-girkernel "k_ip2g" (list p-a p-o) 64 1 1 nil nil nil
+                      (list (ir/s-let "g" 'i32 (ir/e-binop 'i32 'mul (ir/e-lit 'i32 2) gid))
+                            (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "a" (ir/e-var 'i32 "g")))
+                            (ir/s-store-global "out" 'f32 (ir/e-var 'i32 "g") (ir/e-var 'f32 "x")))))
+         (k-ip-bdiv (ir/make-girkernel "k_ipbd" (list p-a p-o) 64 1 1 nil nil nil
+                      (list (ir/s-let "g" 'i32 gid)
+                            (ir/s-let "gp" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "g") (ir/e-lit 'i32 1)))
+                            (ir/s-if (ir/e-binop 'bool 'eq (ir/e-var 'i32 "g") (ir/e-lit 'i32 0))
+                              (list (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "a" (ir/e-var 'i32 "gp")))
+                                    (ir/s-store-global "out" 'f32 (ir/e-var 'i32 "gp") (ir/e-var 'f32 "x")))
+                              (list (ir/s-let "y" 'f32 (ir/e-load-global 'f32 "a" (ir/e-var 'i32 "g")))
+                                    (ir/s-store-global "out" 'f32 (ir/e-var 'i32 "g") (ir/e-var 'f32 "y")))
+                              nil)))))
+    (list
+      (cons (not (gv2/verify-in-place-safe-kernel-p k-ip-const "a" "out")) "Neg: constant in[0]/out[0] rejected")
+      (cons (not (gv2/verify-in-place-safe-kernel-p k-ip-tid "a" "out")) "Neg: bare tid.x multi-CTA rejected")
+      (cons (not (gv2/verify-in-place-safe-kernel-p k-ip-shr "a" "out")) "Neg: tid.x>>1 non-injective rejected")
+      (cons (not (gv2/verify-in-place-safe-kernel-p k-ip-onesided "a" "out")) "Neg: one-sided if branch rejected")
+      (cons (not (gv2/verify-in-place-safe-kernel-p k-ip-raset "a" "out")) "Neg: hidden read in s-reg-array-set rejected")
+      (cons (not (gv2/verify-in-place-safe-kernel-p k-ip-65536 "a" "out")) "R2 Neg: 65536*gid i32 wrap collision rejected")
+      (cons (not (gv2/verify-in-place-safe-kernel-p k-ip-mul2 "a" "out")) "R2 Neg: 2*gid non-bijective rejected")
+      (cons (not (gv2/verify-in-place-safe-kernel-p k-ip-bdiv "a" "out")) "R2 Neg: branch-divergent in-place race rejected")
+      (cons (not (gv2/verify-phys-views-p '((1 7 0 64) (1 8 0 64)) '((1 8 32 64)) 4 4 nil nil))
+            "Neg: multi-interval VMM overlap rejected")
+      (cons (gv2/verify-phys-views-p '((1 7 0 64) (1 8 0 64)) '((1 8 256 64)) 4 4 nil nil)
+            "Pos: multi-interval VMM disjoint accepted"))))
+
+;; --- Oracle 2 (PTX Structural + Full ml.ptx_parse) + PAG-5 Auth Checks ---
+
+;; Verifies emitted v2 PTX modules through Oracle 2 + ml.ptx_parse and Round-1/2 PTX + PAG-5 mutants.
+(def- collect-oracle2-and-pag5-checks () -> (list (pair bool str))
+  (let* ((r-sm80 (pe/emit-ptx-v2 (mk-sm80-mma-kernel) 'sm_80 nil))
+         (r-f8c (pe/emit-ptx-v2 (mk-sm89-fp8-cvt-kernel) 'sm_89 nil))
+         (r-f8m (pe/emit-ptx-v2 (mk-sm89-fp8-mma-kernel) 'sm_89 nil))
+         (r-ip (pe/emit-ptx-v2 (mk-inplace-kernel) 'sm_80 nil))
+         (wg-pos (cat ".version 8.5\n.target sm_90a\n.address_size 64\n"
+                      ".visible .entry wg_ok(\n)\n{\n"
+                      ".reg .f32 %f<2>;\n.reg .b64 %rd<2>;\n"
+                      "wgmma.fence.sync.aligned;\n"
+                      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%f0}, %rd0, %rd1;\n"
+                      "wgmma.commit_group.sync.aligned;\n"
+                      "wgmma.wait_group.sync.aligned 0;\nret;\n}\n"))
+         (wg-bad (cat ".version 8.5\n.target sm_90a\n.address_size 64\n"
+                      ".visible .entry wg_bad(\n)\n{\n"
+                      ".reg .f32 %f<2>;\n.reg .b64 %rd<2>;\n"
+                      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%f0}, %rd0, %rd1;\n"
+                      "wgmma.fence.sync.aligned;\n"
+                      "wgmma.commit_group.sync.aligned;\n"
+                      "wgmma.wait_group.sync.aligned 0;\nret;\n}\n"))
+         (bad-local (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                         ".visible .entry bad(\n)\n{\n.local .align 4 .b8 buf[16];\nret;\n}\n"))
+         (bad-op (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                      ".visible .entry bad_op(\n)\n{\n.reg .u32 %r<2>;\nbogus.fake.op %r0, %r1;\nret;\n}\n"))
+         (bad-sfx (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                       ".visible .entry bad_sfx(\n)\n{\n.reg .u32 %r<2>;\nmov.not_a_type %r0, %r1;\nret;\n}\n"))
+         (bad-120 (mk-valid-ptx-image "7.0" "sm_120"))
+         (bad-pwait (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                         ".visible .entry bad_pw(\n)\n{\n"
+                         ".reg .pred %p<2>;\n.reg .u32 %r<2>;\n.reg .u64 %rd<2>;\n"
+                         ".shared .align 16 .b8 sm[64];\n"
+                         "cp.async.cg.shared.global [sm], [%rd0], 16;\n"
+                         "cp.async.commit_group;\n"
+                         "@%p0 cp.async.wait_all;\n"
+                         "ld.shared.u32 %r0, [sm];\nret;\n}\n"))
+         (bad-bfence (cat ".version 8.5\n.target sm_90a\n.address_size 64\n"
+                          ".visible .entry bad_bf(\n)\n{\n"
+                          ".reg .pred %p<2>;\n.reg .f32 %f<2>;\n.reg .u32 %r<2>;\n.reg .b64 %rd<2>;\n"
+                          ".shared .align 16 .b8 sm[64];\n"
+                          "st.shared.u32 [sm], %r0;\n"
+                          "@%p0 bra L_skip;\n"
+                          "fence.proxy.async.shared::cta;\n"
+                          "L_skip:\n"
+                          "wgmma.fence.sync.aligned;\n"
+                          "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%f0}, %rd0, %rd1;\n"
+                          "wgmma.commit_group.sync.aligned;\n"
+                          "wgmma.wait_group.sync.aligned 0;\nret;\n}\n"))
+         (bad-f8v (cat ".version 8.1\n.target sm_89\n.address_size 64\n"
+                       ".visible .entry bad_f8(\n)\n{\n.reg .f32 %f<4>;\n.reg .b32 %r<6>;\n"
+                       "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%f0,%f1,%f2,%f3}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%f0,%f1,%f2,%f3};\nret;\n}\n"))
+         (r-wgb (gv2/verify-lowered-ptx-structure wg-bad))
+         ;; PAG-5 authenticated cache records (valid + tampered/header-only/NUL/ELF mutants).
+         (rm "generic:49152:0")
+         (rm2 "flash-b128:49152:0")
+         (ptx-good (mk-valid-ptx-image "8.1" "sm_89"))
+         (ptx-rec (sm80/drv-make-auth-cache-record "sha_good" rm 'ptx ptx-good 'sm_89 81 nil nil nil))
+         (ptx-tamper (put ptx-rec "payload" (mk-valid-ptx-image "8.4" "sm_89")))
+         (ptx-hdronly (sm80/drv-make-auth-cache-record "sha_hdr" rm 'ptx ".version 8.1\n" 'sm_89 81 nil nil nil))
+         (ptx-nul (sm80/drv-make-auth-cache-record "sha_nul" rm 'ptx (cat ptx-good (s/hex-to-bytes "00")) 'sm_89 81 nil nil nil))
+         (cub-rec (sm80/drv-make-auth-cache-record "sha_cub" rm 'cubin (mk-valid-cubin-payload "5a") nil nil 9 0 nil))
+         (cub-short (sm80/drv-make-auth-cache-record "sha_elf" rm 'cubin "ELF" nil nil 9 0 nil))
+         (cub-badarch (sm80/drv-make-auth-cache-record "sha_x86" rm 'cubin
+                        (s/hex-to-bytes (cat "7f454c46020101" (s/repeat "00" 11) "3e00" (s/repeat "00" 44)))
+                        nil nil 9 0 nil)))
+    (list
+      (cons (and (eq (car r-sm80) 'ok) (eq (car (gv2/verify-lowered-ptx-structure (cdr r-sm80))) 'ok)
+                 (eq (car (pp/ptx-parse (cdr r-sm80))) 'ok))
+            "Oracle2+ptx_parse: sm_80 MMA + .extern .shared PASS")
+      (cons (and (eq (car r-f8c) 'ok) (has-sub-p (cdr r-f8c) ".version 8.1")
+                 (not (has-sub-p (cdr r-f8c) "mov. "))
+                 (not (has-sub-p (cdr r-f8c) "cvt.u16.u32"))
+                 (eq (car (gv2/verify-lowered-ptx-structure (cdr r-f8c))) 'ok))
+            "Oracle2+SOL-R9-06: sm_89 FP8 cvt .version 8.1 + clean packed regs PASS")
+      (cons (and (eq (car r-f8m) 'ok) (has-sub-p (cdr r-f8m) ".version 8.4")
+                 (eq (car (gv2/verify-lowered-ptx-structure (cdr r-f8m))) 'ok))
+            "Oracle2+SOL-R9-06: sm_89 FP8 MMA .version 8.4 PASS")
+      (cons (and (eq (car r-ip) 'ok) (eq (car (gv2/verify-lowered-ptx-structure (cdr r-ip))) 'ok))
+            "Oracle2: bijective in-place kernel PASS")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure wg-pos)) 'ok) "Oracle2 pos: valid wgmma sequence PASS")
+      (cons (and (eq (car r-wgb) 'err) (has-sub-p (str (cdr r-wgb)) "fence"))
+            (cat "Oracle2 neg: moved wgmma.fence hits exact fence diagnostic (got " (str r-wgb) ")"))
+      (cons (eq (car (gv2/verify-lowered-ptx-structure bad-local)) 'err) "Oracle2 neg: .local rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure bad-op)) 'err) "Oracle2 neg: bogus opcode rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure bad-sfx)) 'err) "R2 Oracle2 neg: mov.not_a_type suffix rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure bad-120)) 'err) "R2 Oracle2 neg: .version 7.0 + sm_120 rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure bad-pwait)) 'err) "R2 Oracle2 neg: predicated cp.async.wait_all rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure bad-bfence)) 'err) "R2 Oracle2 neg: branch-skipped fence.proxy.async rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure bad-f8v)) 'err) "Oracle2 neg: FP8 MMA under .version 8.1 rejected")
+      (cons (sm80/drv-ptx-may-load-p ptx-rec "sha_good" rm 12 4 89) "PAG5 pos: authenticated PTX load")
+      (cons (not (sm80/drv-ptx-may-load-p ptx-rec "sha_other" rm 12 4 89)) "PAG5 neg: PTX key transplant rejected")
+      (cons (not (sm80/drv-ptx-may-load-p ptx-rec "sha_good" rm2 12 4 89)) "PAG5 neg: PTX route mismatch rejected")
+      (cons (not (sm80/drv-ptx-may-load-p ptx-tamper "sha_good" rm 12 4 89)) "R2 PAG5 neg: same-key tampered PTX rejected")
+      (cons (not (sm80/drv-ptx-may-load-p ptx-hdronly "sha_hdr" rm 12 4 89)) "R2 PAG5 neg: header-only PTX rejected")
+      (cons (not (sm80/drv-ptx-may-load-p ptx-nul "sha_nul" rm 12 4 89)) "R2 PAG5 neg: NUL-smuggled PTX rejected")
+      (cons (sm80/drv-cubin-may-load-p cub-rec "sha_cub" rm 90) "PAG5 pos: authenticated ELF64 EM_CUDA CUBIN")
+      (cons (not (sm80/drv-cubin-may-load-p cub-short "sha_elf" rm 90)) "R2 PAG5 neg: bare 'ELF' CUBIN rejected")
+      (cons (not (sm80/drv-cubin-may-load-p cub-badarch "sha_x86" rm 90)) "R2 PAG5 neg: non-EM_CUDA ELF rejected")
+      (cons (not (sm80/drv-cubin-may-load-p cub-rec "sha_bad" rm 90)) "PAG5 neg: CUBIN key transplant rejected")
+      (cons (not (sm80/drv-cubin-may-load-p cub-rec "sha_cub" rm 100)) "PAG5 neg: sm_90 CUBIN on sm_100 rejected")
+      (cons (not (sm80/p2p-sys-atomic-admitted-p '(0 1) '((1 1)))) "PAG5 neg: legacy 2-tuple P2P rejected")
+      (cons (not (sm80/p2p-sys-atomic-admitted-p '(0 1 2 3)
+                   '((0 1 1 1) (1 0 1 1) (2 3 1 1) (3 2 1 1)))) "PAG5 neg: disconnected P2P islands rejected"))))
+
+;; --- Dedicated ptx_opt, gpu_math, and gpu_bank_check v2 Suites ---
+
+;; Builds V sequential let definitions v_0..v_{V-1}.
+(def- mk-var-defs ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (>= i n)
+    (reverse acc)
+    (mk-var-defs (+ i 1) n (cons (ir/s-let (cat "v" (str i)) 'i32 (ir/e-lit 'i32 i)) acc))))
+
+;; Builds a list of uses reading v_0..v_{V-1}.
+(def- mk-var-uses ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (>= i n)
+    (reverse acc)
+    (mk-var-uses (+ i 1) n (cons (ir/s-let (cat "u" (str i)) 'i32 (ir/e-var 'i32 (cat "v" (str i)))) acc))))
+
+;; Builds a sum expression adding v_0..v_{n-1} so all n vars stay simultaneously live until the sum.
+(def- mk-var-sum-expr ((i i64) (n i64) (acc any)) -> any
+  (if (>= i n)
+    acc
+    (mk-var-sum-expr (+ i 1) n (ir/e-binop 'i32 'add acc (ir/e-var 'i32 (cat "v" (str i)))))))
+
+;; Builds m fresh i32 definitions w_0..w_{m-1} after v_0..v_{n-1} die so watermark recycling reuses slots.
+(def- mk-post-defs ((i i64) (m i64) (acc (list any))) -> (list any)
+  (if (>= i m)
+    (reverse acc)
+    (mk-post-defs (+ i 1) m
+      (cons (ir/s-let (cat "w" (str i)) 'i32 (ir/e-binop 'i32 'add (ir/e-coord 'tid-x) (ir/e-lit 'i32 (+ i 1000))))
+            acc))))
+
+;; Wraps inner statements inside d nested s-while loops.
+(def- wrap-nested-loops ((d i64) (body (list any))) -> (list any)
+  (if (<= d 0)
+    body
+    (wrap-nested-loops (- d 1)
+      (list (ir/s-while (ir/e-binop 'bool 'lt (ir/e-coord 'bid-x) (ir/e-lit 'i32 2)) body t)))))
+
+;; Returns t iff any statement in ss has tag tgt.
+(def- has-stmt-tag-p ((ss (list any)) (tgt sym)) -> bool
+  (cond ((null ss) nil)
+        ((and (pairp (car ss)) (eq (car (car ss)) tgt)) t)
+        (t (has-stmt-tag-p (cdr ss) tgt))))
+
+;; Exercises ptx_opt (scalarize collision, warp collectives, unroll, u32 wrap, s-e2m1-decode4 rename, 8192 cap, D=32, watermark).
+(def- collect-ptx-opt-checks () -> (list (pair bool str))
+  (let* ((p-o (ir/make-girparam "out" 'slice-mut 'i32))
+         (p-of (ir/make-girparam "out" 'slice-mut 'f32))
+         (p-u (ir/make-girparam "u" 'slice-ro 'u32))
+         (p-k (ir/make-girparam "k" 'scalar 'i32))
+         (k-col (ir/make-girkernel "k_col" (list p-o) 64 1 1 nil nil nil
+                  (list (ir/s-let "a__0" 'i32 (ir/e-lit 'i32 77))
+                        (ir/s-reg-array "a" 'i32 2)
+                        (ir/s-reg-array-set "a" 'i32 (ir/e-lit 'i32 0) (ir/e-lit 'i32 11))
+                        (ir/s-let "s" 'i32 (ir/e-shfl-sync 'i32 'idx (ir/e-lit 'u32 -1)
+                                             (ir/e-reg-array-get 'i32 "a" (ir/e-lit 'i32 0)) (ir/e-lit 'i32 0) (ir/e-lit 'i32 31)))
+                        (ir/s-store-global "out" 'i32 (ir/e-lit 'i32 0)
+                                           (ir/e-binop 'i32 'add (ir/e-var 'i32 "a__0") (ir/e-var 'i32 "s"))))))
+         (r-col (opt/optimize-kernel k-col (opt/default-opt-config)))
+         (k-unroll (ir/make-girkernel "k_unr" (list p-o) 64 1 1 nil nil nil
+                     (list (ir/s-let "i" 'i32 (ir/e-lit 'i32 0))
+                           (ir/s-let "acc" 'i32 (ir/e-lit 'i32 0))
+                           (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-lit 'i32 4))
+                             (list (ir/s-set "acc" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "acc") (ir/e-var 'i32 "i")))
+                                   (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1))))
+                             t)
+                           (ir/s-store-global "out" 'i32 (ir/e-lit 'i32 0) (ir/e-var 'i32 "acc")))))
+         (r-unr (opt/optimize-kernel k-unroll (opt/default-opt-config)))
+         ;; R2: u32 i = 4294967296 wraps to 0 in PTX -> optimizer MUST NOT delete the loop!
+         (k-u32wrap (ir/make-girkernel "k_u32w" (list p-o) 64 1 1 nil nil nil
+                      (list (ir/s-let "i" 'u32 (ir/e-lit 'u32 4294967296))
+                            (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'u32 "i") (ir/e-lit 'u32 1))
+                              (list (ir/s-store-global "out" 'i32 (ir/e-lit 'i32 0) (ir/e-lit 'i32 42))
+                                    (ir/s-set "i" 'u32 (ir/e-binop 'u32 'add (ir/e-var 'u32 "i") (ir/e-lit 'u32 1))))
+                              t))))
+         (r-u32w (opt/optimize-kernel k-u32wrap (opt/default-opt-config)))
+         ;; R2: counted loop with s-let + s-e2m1-decode4 alpha-renames all 4 destinations cleanly.
+         (k-dec-unr (ir/make-girkernel "k_du" (list p-u p-of) 64 1 1 nil nil nil
+                      (list (ir/s-let "i" 'i32 (ir/e-lit 'i32 0))
+                            (ir/s-let "acc" 'f32 (ir/e-lit 'f32 0.0))
+                            (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-lit 'i32 2))
+                              (list (ir/s-let "pk" 'u32 (ir/e-ld-mem 'u32 'relaxed 'gpu "u" (ir/e-var 'i32 "i")))
+                                    (ir/s-let "d0" 'f32 (ir/e-lit 'f32 0.0))
+                                    (ir/s-let "d1" 'f32 (ir/e-lit 'f32 0.0))
+                                    (ir/s-let "d2" 'f32 (ir/e-lit 'f32 0.0))
+                                    (ir/s-let "d3" 'f32 (ir/e-lit 'f32 0.0))
+                                    (ir/s-e2m1-decode4 "d0" "d1" "d2" "d3" (ir/e-var 'u32 "pk"))
+                                    (ir/s-set "acc" 'f32 (ir/e-binop 'f32 'add (ir/e-var 'f32 "acc") (ir/e-var 'f32 "d1")))
+                                    (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1))))
+                              t)
+                            (ir/s-st-mem 'relaxed 'gpu 'f32 "out" (ir/e-lit 'i32 0) (ir/e-var 'f32 "acc")))))
+         (r-du (pe/emit-ptx-v2 k-dec-unr 'sm_80 nil))
+         (k-big (ir/make-girkernel "k_big" (list p-o) 64 1 1 nil nil nil (mk-var-defs 0 8193 nil)))
+         (r-big (opt/optimize-kernel k-big (opt/make-optconfig 99999 256 t t)))
+         (k-deep (ir/make-girkernel "k_deep" (list p-o) 64 1 1 nil nil nil
+                   (append (mk-var-defs 0 256 nil)
+                           (wrap-nested-loops 32 (mk-var-uses 0 256 nil)))))
+         (r-deep (opt/opt-sparse-liveness k-deep (opt/default-opt-config)))
+         (rep-deep (cdr r-deep))
+         (wi-deep (+ (opt/livenessreport-insn-count rep-deep) (opt/livenessreport-var-count rep-deep)))
+         (k-p0 (ir/make-girkernel "k_p0" (list p-k p-o) 64 1 1 nil nil nil
+                 (list (ir/s-while (ir/e-binop 'bool 'lt (ir/e-coord 'bid-x) (ir/e-lit 'i32 2))
+                         (list (ir/s-let "t0" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "k") (ir/e-lit 'i32 1)))
+                               (ir/s-store-global "out" 'i32 (ir/e-lit 'i32 0) (ir/e-var 'i32 "t0")))
+                         t))))
+         (r-p0 (opt/opt-sparse-liveness k-p0 (opt/default-opt-config)))
+         (rep-p0 (cdr r-p0))
+         ;; R2: TRUE >= 256 simultaneously live virtuals followed by fresh vars asserting real slot reuse!
+         (k-wm (ir/make-girkernel "k_wm" (list p-o) 64 1 1 nil nil nil
+                 (append (mk-var-defs 0 264 nil)
+                         (cons (ir/s-let "sumv" 'i32 (mk-var-sum-expr 1 264 (ir/e-var 'i32 "v0")))
+                               (append (mk-post-defs 0 8 nil)
+                                       (list (ir/s-store-global "out" 'i32 (ir/e-lit 'i32 0)
+                                               (ir/e-binop 'i32 'add (ir/e-var 'i32 "sumv") (ir/e-var 'i32 "w7")))))))))
+         (r-wm-opt (opt/optimize-kernel k-wm (opt/default-opt-config)))
+         (rep-wm (if (eq (car r-wm-opt) 'ok) (nth 1 (cdr r-wm-opt)) nil))
+         (r-wm (sm80/emit-ptx-sm80-module k-wm 'sm_80 nil)))
+    (list
+      (cons (eq (car r-col) 'ok) "ptx_opt: a__0 collision-free scalarize + warp collective PASS")
+      (cons (and (eq (car r-unr) 'ok) (eq (car (gv2/verify-kernel-v2 (car (cdr r-unr)) 'sm_80 70)) 'ok))
+            "ptx_opt: bounded constant-trip loop unroll PASS")
+      (cons (and (eq (car r-u32w) 'ok) (has-stmt-tag-p (ir/girkernel-body (car (cdr r-u32w))) 's-while))
+            "R2 ptx_opt: u32 wrap loop (4294967296 < 1) retained intact (not deleted)")
+      (cons (and (eq (car r-du) 'ok) (eq (car (gv2/verify-lowered-ptx-structure (cdr r-du))) 'ok))
+            "R2 ptx_opt: unrolled s-e2m1-decode4 alpha-renames all 4 destinations + passes Oracle 2")
+      (cons (eq (car r-big) 'err) "ptx_opt: hard 8192 insn cap rejects 8193 even if caller asks 99999")
+      (cons (and (> wi-deep 0) (<= (opt/livenessreport-work-steps rep-deep) (* 12 wi-deep)))
+            (cat "ptx_opt: D=32 V=256 O(I+V) work=" (str (opt/livenessreport-work-steps rep-deep))
+                 " I+V=" (str wi-deep)))
+      (cons (and (has (opt/livenessreport-last-use rep-p0) "k")
+                 (>= (get (opt/livenessreport-last-use rep-p0) "k") 3))
+            "ptx_opt: pos-0 scalar param extended through statement-0 s-while")
+      (cons (and (eq (car r-wm-opt) 'ok)
+                 (>= (opt/livenessreport-max-live rep-wm) 256)
+                 (eq (opt/livenessreport-watermark-triggered rep-wm) t)
+                 (> (len (opt/livenessreport-recycled-map rep-wm)) 0)
+                 (eq (car r-wm) 'ok)
+                 (eq (car (gv2/verify-lowered-ptx-structure (cdr r-wm))) 'ok))
+            (cat "R2 ptx_opt+emit: TRUE >=256 peak-live (" (str (if rep-wm (opt/livenessreport-max-live rep-wm) -1))
+                 ") triggers real slot reuse (" (str (if rep-wm (len (opt/livenessreport-recycled-map rep-wm)) 0))
+                 " slots) & passes Oracle 2")))))
+
+;; Computes exact BigInt 2^k.
+(def- pow2 ((k i64) (acc any)) -> any
+  (if (<= k 0) acc (pow2 (- k 1) (* acc 2))))
+
+;; Exercises gpu_math (BigDyadic exact f32 oracle, signed zero, Payne-Hanek :ieee sincosf) & gpu_bank_check v2.
+(def- collect-math-and-bank-checks () -> (list (pair bool str))
+  (let* ((trap-m (+ (+ (pow2 80 1) (pow2 56 1)) 1))
+         (bd-trap (gm/make-bigdyadic trap-m trap-m -80 128))
+         (bits-trap (gm/dyadic-round-f32-bits trap-m -80))
+         (bd-sub (gm/make-bigdyadic 1 1 -149 64))
+         (bits-sub (gm/dyadic-round-f32-bits 1 -149))
+         (bd-ovf (gm/dyadic-round-f32-bits 1 128))
+         (p-exp (gm/emit-math-unary-ptx 'expf 'ieee "%f1" "%f0" "%t"))
+         (p-log (gm/emit-math-unary-ptx 'logf 'ieee "%f1" "%f0" "%t"))
+         (p-cos (gm/emit-math-unary-ptx 'cosf 'ieee "%f1" "%f0" "%t"))
+         (p-th (gm/emit-math-unary-ptx 'tanhf 'ieee "%f1" "%f0" "%t"))
+         (p-erf (gm/emit-math-unary-ptx 'erff 'ieee "%f1" "%f0" "%t"))
+         (p-pow (gm/emit-math-binary-ptx 'powf 'ieee "%f2" "%f0" "%f1" "%t"))
+         (p-sc (gm/emit-sincosf-ptx "%f1" "%f2" "%f0" 'ieee "%t"))
+         (p-fma (gm/emit-fma-rn-ptx "%f3" "%f0" "%f1" "%f2"))
+         ;; Wrap emitted Payne-Hanek sincosf PTX in a full .entry to verify via Oracle 2 + ml.ptx_parse!
+         (sc-decls (cat ".reg .f32 %f<4>;\n.reg .f32 %t_f<8>;\n.reg .f64 %t_d<6>;\n"
+                        ".reg .u32 %t_r<12>;\n.reg .s32 %t_i0;\n.reg .u64 %t_u<8>;\n.reg .s64 %t_s0;\n"
+                        ".reg .pred %t_p<8>;\n.reg .pred %t_q<8>;\n"))
+         (sc-ptx (if (eq (car p-sc) 'ok)
+                   (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k_sc(\n)\n{\n"
+                        sc-decls (string-join (cdr p-sc) "\n") "\nret;\n}\n")
+                   ""))
+         (p-a (ir/make-girparam "a" 'slice-ro 'u32))
+         (sm (ir/make-girsmem "tile" 'u32 32))
+         (tid (ir/e-coord 'tid-x))
+         (k-nonaff (ir/make-girkernel "k_na" (list p-a) 32 1 1 (list sm) nil nil
+                     (list (ir/s-let "sq" 'i32 (ir/e-binop 'i32 'mul tid tid))
+                           (ir/s-let "x" 'u32 (ir/e-load-shared 'u32 "tile" (ir/e-var 'i32 "sq"))))))
+         ;; R2: OOB e-load-shared nested inside s-e2m1-decode4 MUST be caught by gpu_bank_check!
+         (k-fp4-oob (ir/make-girkernel "k_f4oob" (list p-a) 32 1 1 (list sm) nil nil
+                      (list (ir/s-let "d0" 'f32 (ir/e-lit 'f32 0.0))
+                            (ir/s-let "d1" 'f32 (ir/e-lit 'f32 0.0))
+                            (ir/s-let "d2" 'f32 (ir/e-lit 'f32 0.0))
+                            (ir/s-let "d3" 'f32 (ir/e-lit 'f32 0.0))
+                            (ir/s-e2m1-decode4 "d0" "d1" "d2" "d3"
+                              (ir/e-load-shared 'u32 "tile" (ir/e-lit 'i32 40))))))
+         (r-bv2 (gbc/analyze-kernel-smem-banks-v2 (mk-sm80-mma-kernel) 166912 64 2))
+         (r-f4oob (gbc/analyze-kernel-smem-banks k-fp4-oob))
+         (mode-na (gbc/classify-smem-access-mode k-nonaff)))
+    (list
+      (cons (and (gm/interval-f32-converged-p bd-trap) (= bits-trap 1065353217))
+            (cat "gpu_math: BigDyadic avoids 80-bit double-rounding trap (got " (str bits-trap) ")"))
+      (cons (and (gm/interval-f32-converged-p bd-sub) (= bits-sub 1) (= bd-ovf 2139095040))
+            "gpu_math: BigDyadic exact subnormal 2^-149 and overflow +Inf")
+      (cons (not (gm/f32-ulp-within-p 0.0 -0.0 1)) "gpu_math: signed-zero parity rejects +0.0 vs -0.0")
+      (cons (not (gm/f32-cancel-safe-within-p 1.0 2.0 1.0e308 100 1.0e10 1.0 0.0))
+            "gpu_math: non-finite / overflowed cancellation tolerance rejected")
+      (cons (and (eq (car p-exp) 'ok) (eq (car p-log) 'ok) (eq (car p-cos) 'ok)
+                 (eq (car p-th) 'ok) (eq (car p-erf) 'ok) (eq (car p-pow) 'ok)
+                 (eq (car p-sc) 'ok) (eq (car p-fma) 'ok))
+            "gpu_math: all :ieee PTX lowerings + explicit sincosf + ternary fma-rn emit OK")
+      (cons (and (has-sub-p sc-ptx "_ph") (eq (car (gv2/verify-lowered-ptx-structure sc-ptx)) 'ok))
+            "R2 gpu_math: Payne-Hanek :ieee sincosf passes Oracle 2 + ml.ptx_parse")
+      (cons (and (eq (car r-bv2) 'ok) (gbc/check-tile-bijection-p 8 8 8 7))
+            "gpu_bank_check v2: v2 sm_80 kernel + tile bijection PASS")
+      (cons (and (eq (car r-f4oob) 'ok) (> (get-or (cdr r-f4oob) "oob-count" 0) 0))
+            "R2 gpu_bank_check: OOB e-load-shared inside s-e2m1-decode4 caught")
+      (cons (not (eq mode-na 'affine))
+            (cat "gpu_bank_check v2: tid.x*tid.x classified conservative (got " (str mode-na) ")")))))
+
+;; Round 3 verifier regressions: Claude H1, GPT H1/H2/H3/M5/M8, Gemini H5.
+(def- collect-round3-verifier-checks () -> (list (pair bool str))
+  (let* ((p-a (ir/make-girparam "a" 'slice-ro 'f32))
+         (p-o (ir/make-girparam "out" 'slice-mut 'f32))
+         (p-u (ir/make-girparam "u" 'slice-ro 'u32))
+         (p-n (ir/make-girparam "n" 'scalar 'i32))
+         (sm4 (ir/make-girsmem "sm4" 'u32 4))
+         (sm8 (ir/make-girsmem "sm8" 'u32 8))
+         (tid (ir/e-coord 'tid-x))
+         (gid (ir/e-binop 'i32 'add tid (ir/e-binop 'i32 'mul (ir/e-coord 'bid-x) (ir/e-coord 'bdim-x))))
+         (z0 (ir/e-lit 'i32 0))
+         (divc (ir/e-binop 'bool 'lt tid (ir/e-lit 'i32 16)))
+         ;; Claude H1: warp-collective in divergent s-while condition.
+         (k-wshfl (ir/make-girkernel "k_ws" (list p-o) 64 1 1 nil nil nil
+                    (list (ir/s-if divc
+                            (list (ir/s-while (ir/e-binop 'bool 'lt
+                                                (ir/e-shfl-sync 'i32 'idx (ir/e-lit 'u32 -1) tid z0 (ir/e-lit 'i32 31))
+                                                (ir/e-lit 'i32 1))
+                                    (list (ir/s-store-global "out" 'f32 z0 (ir/e-lit 'f32 1.0))) nil))
+                            nil nil))))
+         ;; GPT H1: shifted one-sided read without write in branch + nested s-if race.
+         (k-ip-shift (ir/make-girkernel "k_ipsh" (list p-a p-o) 64 1 1 nil nil nil
+                       (list (ir/s-let "g" 'i32 gid)
+                             (ir/s-let "g1" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "g") (ir/e-lit 'i32 1)))
+                             (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "a" (ir/e-var 'i32 "g")))
+                             (ir/s-if divc
+                               (list (ir/s-let "y" 'f32 (ir/e-load-global 'f32 "a" (ir/e-var 'i32 "g1"))))
+                               nil nil)
+                             (ir/s-store-global "out" 'f32 (ir/e-var 'i32 "g") (ir/e-var 'f32 "x")))))
+         ;; GPT H2: undeclared var, forged var type, s-let mismatch, immutable param s-set, non-bool cond, shfl/ldmatrix checks.
+         (k-undec (ir/make-girkernel "k_ud" (list p-o) 64 1 1 nil nil nil
+                    (list (ir/s-store-global "out" 'f32 z0 (ir/e-var 'f32 "ghost")))))
+         (k-fvar (ir/make-girkernel "k_fv" (list p-o) 64 1 1 nil nil nil
+                   (list (ir/s-let "x" 'i32 z0) (ir/s-store-global "out" 'f32 z0 (ir/e-var 'f32 "x")))))
+         (k-slen (ir/make-girkernel "k_sl" (list p-a p-o) 64 1 1 nil nil nil
+                   (list (ir/s-let "n" 'i32 (ir/e-slice-len "a")))))
+         (k-setp (ir/make-girkernel "k_sp" (list p-n p-o) 64 1 1 nil nil nil
+                   (list (ir/s-set "n" 'i32 (ir/e-lit 'i32 7)))))
+         (k-ifnb (ir/make-girkernel "k_nb" (list p-o) 64 1 1 nil nil nil
+                   (list (ir/s-if z0 (list (ir/s-store-global "out" 'f32 z0 (ir/e-lit 'f32 1.0))) nil nil))))
+         (k-shfl64 (ir/make-girkernel "k_s64" (list p-o) 64 1 1 nil nil nil
+                     (list (ir/s-let "s" 'f64 (ir/e-shfl-sync 'f64 'idx (ir/e-lit 'u32 -1)
+                                                (ir/e-lit 'f64 1.0) z0 (ir/e-lit 'i32 31))))))
+         (k-ldm-oob (ir/make-girkernel "k_ldmo" (list p-o) 64 1 1 (list sm8) nil nil
+                      (list (ir/s-let "m0" 'u32 (ir/e-lit 'u32 0))
+                            (ir/s-ldmatrix 'x1 nil "sm8" (ir/e-lit 'i32 8) (list "m0")))))
+         ;; GPT H3: constant-expr cp.async 4+0 OOB into u32[4], vs 0+0 valid.
+         (k-cp-oob4 (ir/make-girkernel "k_c4" (list p-u p-o) 64 1 1 (list sm4) nil nil
+                      (list (ir/s-cp-async-v2 'cg 16 "sm4" (ir/e-binop 'i32 'add (ir/e-lit 'i32 4) z0) "u" z0)
+                            (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-cp-ok0 (ir/make-girkernel "k_c0" (list p-u p-o) 64 1 1 (list sm4) nil nil
+                     (list (ir/s-cp-async-v2 'cg 16 "sm4" (ir/e-binop 'i32 'add z0 z0) "u" z0)
+                           (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         ;; Gemini H5: LICM loop-local name reuse across two sequential loops + post-loop s-let.
+         (k-licm-dup (ir/make-girkernel "k_ldup" (list p-o) 64 1 1 nil nil nil
+                       (list (ir/s-let "i" 'i32 z0)
+                             (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-lit 'i32 2))
+                               (list (ir/s-let "k" 'f32 (ir/e-lit 'f32 1.0))
+                                     (ir/s-store-global "out" 'f32 z0 (ir/e-var 'f32 "k"))
+                                     (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1))))
+                               t)
+                             (ir/s-let "j" 'i32 z0)
+                             (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "j") (ir/e-lit 'i32 2))
+                               (list (ir/s-let "k" 'f32 (ir/e-lit 'f32 2.0))
+                                     (ir/s-store-global "out" 'f32 z0 (ir/e-var 'f32 "k"))
+                                     (ir/s-set "j" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "j") (ir/e-lit 'i32 1))))
+                               t)
+                             (ir/s-let "k" 'f32 (ir/e-lit 'f32 3.0))
+                             (ir/s-store-global "out" 'f32 z0 (ir/e-var 'f32 "k")))))
+         (r-ldup (sm80/emit-ptx-sm80-module k-licm-dup 'sm_80 nil))
+         ;; GPT M5: depth-32 nested s-while verifies & optimizes cleanly.
+         (k-n32 (ir/make-girkernel "k_n32" (list p-o) 64 1 1 nil nil nil
+                  (wrap-nested-loops 32 (list (ir/s-store-global "out" 'f32 z0 (ir/e-lit 'f32 1.0))))))
+         ;; GPT M8: gpu_bank_check fails closed on nil required child in e-binop, accepts 1-op e-cvt-fp8x2.
+         (k-bc-nil (ir/make-girkernel "k_bcn" (list p-o) 32 1 1 (list sm4) nil nil
+                     (list (ir/s-let "x" 'i32 (list 'e-binop 'i32 'add z0 nil)))))
+         (r-bcn (gbc/analyze-kernel-smem-banks k-bc-nil)))
+    (list
+      (cons (eq (car (gv2/verify-kernel-v2 k-wshfl 'sm_80 70)) 'err) "R3 Claude H1: divergent s-while e-shfl-sync rejected")
+      (cons (not (gv2/verify-in-place-safe-kernel-p k-ip-shift "a" "out")) "R3 GPT H1: shifted branch possible-read rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-undec 'sm_80 70)) 'err) "R3 GPT H2: undeclared e-var rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-fvar 'sm_80 70)) 'err) "R3 GPT H2: forged e-var type rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-slen 'sm_80 70)) 'err) "R3 GPT H2: i32 <- i64 e-slice-len mismatch rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-setp 'sm_80 70)) 'err) "R3 GPT H2: s-set on immutable scalar param rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-ifnb 'sm_80 70)) 'err) "R3 GPT H2: non-bool s-if condition rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-shfl64 'sm_80 70)) 'err) "R3 GPT H2: 64-bit e-shfl-sync rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-ldm-oob 'sm_80 70)) 'err) "R3 GPT H2: OOB s-ldmatrix rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-cp-oob4 'sm_80 70)) 'err) "R3 GPT H3: cp.async 4+0 OOB into u32[4] rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-cp-ok0 'sm_80 70)) 'ok) "R3 GPT H3: cp.async 0+0 into u32[4] accepted")
+      (cons (and (eq (car r-ldup) 'ok) (eq (car (gv2/verify-lowered-ptx-structure (cdr r-ldup))) 'ok))
+            "R3 Gemini H5: LICM loop-local name reuse compiles & passes Oracle 2")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-n32 'sm_80 70)) 'ok)
+                 (eq (car (opt/optimize-kernel k-n32 (opt/default-opt-config))) 'ok))
+            "R3 GPT M5: depth-32 nested s-while verifies & optimizes cleanly")
+      (cons (and (eq (car r-bcn) 'ok) (> (get-or (cdr r-bcn) "unverified-nodes" 0) 0))
+            "R3 GPT M8: gpu_bank_check fails closed on nil required operand"))))
+
+;; Verifies emit -> Oracle 2 round-trip across all targets in ts.
+(def- check-all-targets-roundtrip ((k ir/GirKernel) (ts (list sym))) -> bool
+  (if (null ts)
+    t
+    (let ((r (sm80/emit-ptx-sm80-module k (car ts) nil)))
+      (and (eq (car r) 'ok)
+           (eq (car (gv2/verify-lowered-ptx-structure (cdr r))) 'ok)
+           (check-all-targets-roundtrip k (cdr ts))))))
+
+;; Round 3 codegen, math, PAG-5 cache, and Oracle 2 regressions (Claude M1/M2, GPT H4/H5/M1/M2/M3/M4/M7).
+(def- collect-round3-codegen-oracle2-checks () -> (list (pair bool str))
+  (let* ((p-x (ir/make-girparam "x" 'slice-ro 'f32))
+         (p-u (ir/make-girparam "y" 'slice-mut 'u64))
+         (z (ir/e-lit 'u32 0))
+         (k-min (ir/make-girkernel "k_min" (list p-x) 64 1 1 nil nil nil
+                  (list (ir/s-let "v" 'f32 (ir/e-ld-mem 'f32 'relaxed 'gpu "x" z)))))
+         (k-xwid (ir/make-girkernel "k_xw" (list p-x p-u) 64 1 1 nil nil nil
+                   (list (ir/s-let "v" 'f32 (ir/e-ld-mem 'f32 'relaxed 'gpu "x" z))
+                         (ir/s-let "q" 'e4m3x2 (ir/e-cvt-fp8x2 'e4m3x2 'f32-to-e4m3x2 (ir/e-var 'f32 "v") (ir/e-var 'f32 "v")))
+                         (ir/s-let "u" 'f16x2 (ir/e-cvt-fp8x2 'f16x2 'e4m3x2-to-f16x2 (ir/e-var 'e4m3x2 "q") nil))
+                         (ir/s-st-mem 'relaxed 'gpu 'u64 "y" z (ir/e-cast 'u64 'f16x2 (ir/e-var 'f16x2 "u"))))))
+         (r-f8c (pe/emit-ptx-v2 (mk-sm89-fp8-cvt-kernel) 'sm_89 nil))
+         (r-xwid (sm80/emit-ptx-sm80-module k-xwid 'sm_89 nil))
+         (p-pow (gm/emit-math-binary-ptx 'powf 'ieee "%f2" "%f0" "%f1" "%p"))
+         (pow-ptx (if (eq (car p-pow) 'ok)
+                    (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k_pow(\n)\n{\n"
+                         ".reg .f32 %f<4>;\n.reg .f32 %p_ax;\n.reg .f32 %p_ay;\n.reg .f32 %p_ty;\n"
+                         ".reg .f32 %p_xc;\n.reg .f32 %p_yc;\n.reg .f32 %p_res;\n.reg .f32 %p_ef0;\n.reg .f32 %p_l_f<5>;\n"
+                         ".reg .f64 %p_d<4>;\n.reg .s32 %p_sr0;\n.reg .s32 %p_rk;\n.reg .s32 %p_l_r<4>;\n"
+                         ".reg .u32 %p_ur0;\n.reg .s64 %p_sk;\n"
+                         ".reg .pred %p_py0;\n.reg .pred %p_px1;\n.reg .pred %p_pnan;\n.reg .pred %p_pxn;\n"
+                         ".reg .pred %p_pyi;\n.reg .pred %p_pint;\n.reg .pred %p_pt;\n.reg .pred %p_podd;\n"
+                         ".reg .pred %p_px0;\n.reg .pred %p_pxi;\n.reg .pred %p_pnni;\n.reg .pred %p_po;\n"
+                         ".reg .pred %p_pu2;\n.reg .pred %p_pc;\n.reg .pred %p_pu;\n.reg .pred %p_l_ps;\n"
+                         (string-join (cdr p-pow) "\n") "\nret;\n}\n")
+                    ""))
+         (p-scf (gm/emit-sincosf-ptx "%f0" "%f1" "%f0" 'fast "%t"))
+         (scf-lines (if (eq (car p-scf) 'ok) (cdr p-scf) nil))
+         ;; Oracle 2 mutants (Claude M1, GPT M2/M3).
+         (o2-vol (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                      ".reg .u32 %r<2>;\n.reg .u64 %rd<2>;\n.shared .align 16 .b8 sm[64];\n"
+                      "cp.async.cg.shared.global [sm], [%rd0], 16;\ncp.async.commit_group;\n"
+                      "ld.volatile.shared.u32 %r0, [sm];\nret;\n}\n"))
+         (o2-exit (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                       ".reg .pred %p<2>;\n.reg .u64 %rd<2>;\n.shared .align 16 .b8 sm[64];\n"
+                       "cp.async.cg.shared.global [sm], [%rd0], 16;\ncp.async.commit_group;\n"
+                       "@%p0 exit;\ncp.async.wait_all;\nret;\n}\n"))
+         (o2-stsh (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                       ".reg .u32 %r<2>;\n.reg .u64 %rd<2>;\n.shared .align 16 .b8 sm[64];\n"
+                       "cp.async.cg.shared.global [sm], [%rd0], 16;\ncp.async.commit_group;\n"
+                       "st.shared.u32 [sm], %r0;\ncp.async.wait_all;\nret;\n}\n"))
+         (o2-mrel (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                       ".reg .u32 %r<2>;\nmov.release.u32 %r0, %r1;\nret;\n}\n"))
+         (o2-cvtb (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                       ".reg .u32 %r<2>;\ncvt.u32.b32 %r0, %r1;\nret;\n}\n"))
+         (o2-bulk (cat ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                       ".reg .u64 %rd<3>;\ncp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%rd0], [%rd1], 16, [%rd2];\nret;\n}\n"))
+         (o2-prol (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                       ".reg .pred %p<2>;\n.reg .u32 %r<2>;\n.reg .u64 %rd<2>;\n.shared .align 16 .b8 sm[64];\n"
+                       "L_hd:\n@%p0 bra L_dn;\ncp.async.cg.shared.global [%r1], [%rd0], 16;\n"
+                       "cp.async.commit_group;\nbra L_hd;\nL_dn:\ncp.async.wait_all;\nbar.sync 0;\n"
+                       "ld.shared.u32 %r0, [%r1];\nret;\n}\n"))
+         ;; PAG-5 cache metadata tamper & CUBIN e_flags/stub checks (GPT M1).
+         (rm "generic:49152:0")
+         (ptx-rec (sm80/drv-make-auth-cache-record "k" rm 'ptx (mk-valid-ptx-image "8.1" "sm_89") 'sm_89 81 nil nil nil))
+         (cub-ok (sm80/drv-make-auth-cache-record "k" rm 'cubin (mk-valid-cubin-payload "5a") nil nil 9 0 'a))
+         (cub-efl (sm80/drv-make-auth-cache-record "k" rm 'cubin (mk-valid-cubin-payload "50") nil nil 9 0 nil))
+         (cub-stub (sm80/drv-make-auth-cache-record "k" rm 'cubin
+                     (s/hex-to-bytes (cat "7f454c46020101" (s/repeat "00" 9) "0200be0001000000" (s/repeat "00" 24)
+                                          "5a000000400000000000000000000000"))
+                     nil nil 9 0 nil)))
+    (list
+      (cons (check-all-targets-roundtrip k-min '(sm_80 sm_86 sm_89 sm_90 sm_90a sm_100 sm_100a sm_103 sm_103a sm_120 sm_100f))
+            "R3 Claude M2+GPT M7: emit -> Oracle 2 round-trip passes for all 11 targets")
+      (cons (and (eq (car r-f8c) 'ok) (has-sub-p (cdr r-f8c) "mov.b32") (not (has-sub-p (cdr r-f8c) "cvt.u32.b32")))
+            "R3 GPT H4: f16x2 -> u32 cast emits mov.b32 (not cvt.u32.b32)")
+      (cons (eq (car r-xwid) 'err) "R3 GPT H4: cross-width f16x2 -> u64 bit cast fails closed")
+      (cons (and (has-sub-p pow-ptx "cvt.f64.f32") (eq (car (gv2/verify-lowered-ptx-structure pow-ptx)) 'ok)
+                 (eq (car (pp/ptx-parse pow-ptx)) 'ok))
+            "R3 GPT H5: f64-path :ieee powf passes Oracle 2 + ml.ptx_parse")
+      (cons (and (= (length scf-lines) 2) (has-sub-p (car scf-lines) "cos.approx") (has-sub-p (cadr scf-lines) "sin.approx"))
+            "R3 GPT M4: fast sincosf with dst-sin == src emits cos before sin")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure o2-vol)) 'err) "R3 Claude M1: ld.volatile.shared before drain rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure o2-exit)) 'err) "R3 Claude M1: predicated @%p0 exit with undrained cp.async rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure o2-stsh)) 'err) "R3 Claude M1: st.shared before cp.async drain rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure o2-mrel)) 'err) "R3 GPT M2: mov.release.u32 rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure o2-cvtb)) 'err) "R3 GPT M2: cvt.u32.b32 rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure o2-bulk)) 'err) "R3 Claude M1: unmodeled cp.async.bulk rejected")
+      (cons (eq (car (gv2/verify-lowered-ptx-structure o2-prol)) 'ok) "R3 GPT M3: dynamic cp.async prologue loop CFG fixpoint passes")
+      (cons (and (not (sm80/drv-auth-cache-record-valid-p (put ptx-rec "ptx-target" 'sm_80) "k" rm))
+                 (not (sm80/drv-auth-cache-record-valid-p (put ptx-rec "min-ptx-isa" 70) "k" rm))
+                 (not (sm80/drv-auth-cache-record-valid-p (put cub-ok "cc-suffix" nil) "k" rm))
+                 (sm80/drv-cubin-may-load-p cub-ok "k" rm 90)
+                 (not (sm80/drv-cubin-may-load-p cub-efl "k" rm 90))
+                 (not (sm80/drv-cubin-may-load-p cub-stub "k" rm 90)))
+            "R3 GPT M1: cache auth binds all compatibility metadata + rejects e_flags/stub ELF"))))
+
+;; Round 4 verifier & optimizer regressions (Gemini H3, Claude H1, GPT H2/H3/M1/M3/M4/M11/M12/M14).
+(def- collect-round4-verifier-opt-checks () -> (list (pair bool str))
+  (let* ((p-u (ir/make-girparam "u" 'slice-ro 'u32))
+         (p-o (ir/make-girparam "out" 'slice-mut 'i32))
+         (p-of (ir/make-girparam "out" 'slice-mut 'f32))
+         (sm4 (ir/make-girsmem "sm4" 'u32 4))
+         (z0 (ir/e-lit 'i32 0))
+         (u0 (ir/e-lit 'u32 0))
+         ;; GPT H2: canonical 64-bit limb pair (cons 4 0) OOB cp.async rejected; (cons 0 0) accepted.
+         (k-u64-oob (ir/make-girkernel "k_u64oob" (list p-u p-o) 64 1 1 (list sm4) nil nil
+                      (list (ir/s-cp-async-v2 'cg 16 "sm4" (ir/e-lit 'u64 (cons 4 0)) "u" u0)
+                            (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-u64-ok (ir/make-girkernel "k_u64ok" (list p-u p-o) 64 1 1 (list sm4) nil nil
+                     (list (ir/s-cp-async-v2 'cg 16 "sm4" (ir/e-lit 'u64 (cons 0 0)) "u" u0)
+                           (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         ;; Claude H1 + GPT H3: CSE must NOT merge select(false, 1, 2) with select(true, 1, 2).
+         (k-cse-b (ir/make-girkernel "k_cseb" (list p-o) 64 1 1 nil nil nil
+                    (list (ir/s-let "a" 'i32 (ir/e-select 'i32 (ir/e-lit 'bool nil) (ir/e-lit 'i32 1) (ir/e-lit 'i32 2)))
+                          (ir/s-let "b" 'i32 (ir/e-select 'i32 (ir/e-lit 'bool t) (ir/e-lit 'i32 1) (ir/e-lit 'i32 2)))
+                          (ir/s-store-global "out" 'i32 z0 (ir/e-var 'i32 "a"))
+                          (ir/s-store-global "out" 'i32 (ir/e-lit 'i32 1) (ir/e-var 'i32 "b")))))
+         (r-cseb (opt/optimize-kernel k-cse-b (opt/default-opt-config)))
+         (cseb-st (if (eq (car r-cseb) 'ok) (ir/girkernel-body (car (cdr r-cseb))) nil))
+         (cseb-b-rhs (if (>= (length cseb-st) 2) (nth 3 (nth 1 cseb-st)) nil))
+         ;; Gemini H3 + GPT M1: dest checks & operand type checks.
+         (k-ldm-dup (ir/make-girkernel "k_ldd" (list p-o) 64 1 1 (list sm4) nil nil
+                      (list (ir/s-let "m0" 'u32 u0) (ir/s-ldmatrix 'x2 nil "sm4" u0 (list "m0" "m0")))))
+         (k-mma-dup (ir/make-girkernel "k_mmd" (list p-of) 64 1 1 nil nil nil
+                      (list (ir/s-let "d0" 'f32 (ir/e-lit 'f32 0.0))
+                            (ir/s-mma-sync 'm16n8k16 'f16 'f16 'f32 'f32 (list u0 u0 u0 u0) (list u0 u0)
+                                           (list (ir/e-lit 'f32 0.0) (ir/e-lit 'f32 0.0) (ir/e-lit 'f32 0.0) (ir/e-lit 'f32 0.0))
+                                           (list "d0" "d0" "d0" "d0") nil nil))))
+         (k-dec-dup (ir/make-girkernel "k_dcd" (list p-of) 64 1 1 nil nil nil
+                      (list (ir/s-let "d0" 'f32 (ir/e-lit 'f32 0.0))
+                            (ir/s-e2m1-decode4 "d0" "d0" "d0" "d0" u0))))
+         (k-shfl-flt (ir/make-girkernel "k_sf" (list p-o) 64 1 1 nil nil nil
+                       (list (ir/s-let "s" 'i32 (ir/e-shfl-sync 'i32 'idx (ir/e-lit 'u32 -1) z0 (ir/e-lit 'f32 1.0) (ir/e-lit 'i32 31))))))
+         (k-ra-ty (ir/make-girkernel "k_raty" (list p-of) 64 1 1 nil nil nil
+                    (list (ir/s-reg-array "ra" 'f32 2)
+                          (ir/s-let "x" 'i32 (ir/e-reg-array-get 'i32 "ra" z0)))))
+         ;; GPT M3: let off = 0 + 4 survives CSE and verifies cleanly.
+         (sm8 (ir/make-girsmem "sm8" 'u32 8))
+         (k-cse-cp (ir/make-girkernel "k_ccp" (list p-u p-o) 64 1 1 (list sm8) nil nil
+                     (list (ir/s-let "off" 'i32 (ir/e-binop 'i32 'add z0 (ir/e-lit 'i32 4)))
+                           (ir/s-cp-async-v2 'cg 16 "sm8" (ir/e-var 'i32 "off") "u" u0)
+                           (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (r-ccp (pe/emit-ptx-v2 k-cse-cp 'sm_80 nil))
+         ;; GPT M4: tight max-expanded-insns=10 skips optional unroll instead of aborting later.
+         (k-cap10 (ir/make-girkernel "k_c10" (list p-o) 64 1 1 nil nil nil
+                    (list (ir/s-let "i" 'i32 z0)
+                          (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-lit 'i32 4))
+                            (list (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1)))) t)
+                          (ir/s-reg-array "ra" 'i32 4)
+                          (ir/s-store-global "out" 'i32 z0 (ir/e-reg-array-get 'i32 "ra" 0)))))
+         (r-c10 (opt/optimize-kernel k-cap10 (opt/make-optconfig 10 256 t t)))
+         ;; GPT M14: unified raw fixnum 0 and (e-lit 'u64 (cons 0 0)) reg-array index across all modules.
+         (k-ra-u64 (ir/make-girkernel "k_rau64" (list p-o) 64 1 1 nil nil nil
+                     (list (ir/s-reg-array "ra" 'i32 2)
+                           (ir/s-reg-array-set "ra" 'i32 0 (ir/e-lit 'i32 7))
+                           (ir/s-store-global "out" 'i32 z0 (ir/e-reg-array-get 'i32 "ra" (ir/e-lit 'u64 (cons 0 0)))))))
+         (r-rau64 (pe/emit-ptx-v2 k-ra-u64 'sm_80 nil))
+         (r-ra-bc (gbc/analyze-kernel-smem-banks k-ra-u64)))
+    (list
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-u64-oob 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-u64-ok 'sm_80 70)) 'ok))
+            "R4 GPT H2: canonical u64 limb pair (4 . 0) cp.async OOB rejected & (0 . 0) accepted")
+      (cons (and (eq (car r-cseb) 'ok) (pairp cseb-b-rhs) (eq (car cseb-b-rhs) 'e-select))
+            "R4 Claude H1+GPT H3: CSE does not alias select(false,1,2) with select(true,1,2)")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-ldm-dup 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-mma-dup 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-dec-dup 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-shfl-flt 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-ra-ty 'sm_80 70)) 'err))
+            "R4 Gemini H3+GPT M1: duplicate dests, float shfl offset, and reg-array type mismatch rejected")
+      (cons (and (eq (car r-ccp) 'ok) (eq (car (gv2/verify-lowered-ptx-structure (cdr r-ccp))) 'ok))
+            "R4 GPT M3: let off=0+4 cp.async survives CSE + passes verify-kernel-v2 & Oracle 2")
+      (cons (eq (car r-c10) 'ok)
+            "R4 GPT M4: tight expansion budget skips optional unroll and preserves whole kernel")
+      (cons (= (gv2/v2-static-smem-layout-bytes (list (ir/make-girsmem "a" 'f32 1) (ir/make-girsmem "b" 'f32 32))) 256)
+            "R4 GPT M11: v2-static-smem-layout-bytes pads f32[1]+f32[32] to 256 bytes")
+      (cons (and (eq (car r-rau64) 'ok) (eq (car (gv2/verify-lowered-ptx-structure (cdr r-rau64))) 'ok)
+                 (eq (car r-ra-bc) 'ok) (= (get-or (cdr r-ra-bc) "unverified-nodes" -1) 0))
+            "R4 GPT M14: raw fixnum 0 and (e-lit u64 (0 . 0)) reg-array index unified across all passes"))))
+
+;; Round 4 codegen, Oracle 2, ptx_parse, bank_check, and gpu_math regressions (Gemini H1/H2/M1, GPT H1/M2/M5-M13/M17).
+(def- collect-round4-codegen-bank-math-checks () -> (list (pair bool str))
+  (let* ((p-b8i (ir/make-girparam "in" 'slice-ro 'b8))
+         (p-b8o (ir/make-girparam "out" 'slice-mut 'b8))
+         (p-f (ir/make-girparam "f" 'slice-ro 'f32))
+         (p-o (ir/make-girparam "out" 'slice-mut 'f32))
+         (p-u64 (ir/make-girparam "u64" 'slice-mut 'b64))
+         (sm-b8 (ir/make-girsmem "sb" 'b8 16))
+         (z0 (ir/e-lit 'u32 0))
+         ;; Gemini H1 + GPT H1: b8 load/store uses .b8 storage width, never .b32.
+         (k-b8 (ir/make-girkernel "k_b8" (list p-b8i p-b8o) 64 1 1 (list sm-b8) nil nil
+                 (list (ir/s-let "v" 'b8 (ir/e-ld-mem 'b8 'relaxed 'gpu "in" z0))
+                       (ir/s-store-shared "sb" 'b8 z0 (ir/e-var 'b8 "v"))
+                       (ir/s-let "w" 'b8 (ir/e-load-shared 'b8 "sb" z0))
+                       (ir/s-st-mem 'relaxed 'gpu 'b8 "out" z0 (ir/e-var 'b8 "w")))))
+         (r-b8 (pe/emit-ptx-v2 k-b8 'sm_80 nil))
+         ;; Gemini H2 + GPT M2: legal f32<->f16/bf16 casts and b64 shift (no cvt.u32.b64); illegal scalar FP8 cast rejected.
+         (k-cast (ir/make-girkernel "k_cast" (list p-f p-o p-u64) 64 1 1 nil nil nil
+                   (list (ir/s-let "x" 'f32 (ir/e-ld-mem 'f32 'relaxed 'gpu "f" z0))
+                         (ir/s-let "h" 'f16 (ir/e-cast 'f16 'f32 (ir/e-var 'f32 "x")))
+                         (ir/s-let "bf" 'bf16 (ir/e-cast 'bf16 'f32 (ir/e-var 'f32 "x")))
+                         (ir/s-let "y" 'f32 (ir/e-binop 'f32 'add (ir/e-cast 'f32 'f16 (ir/e-var 'f16 "h"))
+                                                        (ir/e-cast 'f32 'bf16 (ir/e-var 'bf16 "bf"))))
+                         (ir/s-st-mem 'relaxed 'gpu 'f32 "out" z0 (ir/e-var 'f32 "y"))
+                         (ir/s-let "q" 'b64 (ir/e-binop 'b64 'shl (ir/e-lit 'b64 1) (ir/e-lit 'b64 3)))
+                         (ir/s-st-mem 'relaxed 'gpu 'b64 "u64" z0 (ir/e-var 'b64 "q")))))
+         (r-cast (pe/emit-ptx-v2 k-cast 'sm_80 nil))
+         (k-bad-fp8 (ir/make-girkernel "k_bf8" (list p-f p-o) 64 1 1 nil nil nil
+                      (list (ir/s-let "q" 'e4m3 (ir/e-cast 'e4m3 'f32 (ir/e-lit 'f32 1.0))))))
+         ;; GPT M7: ABI param collision (x + x_ptr) and static/extern SMEM collision.
+         (k-col-p (ir/make-girkernel "k_cp" (list (ir/make-girparam "x" 'slice-ro 'f32)
+                                                  (ir/make-girparam "x_ptr" 'scalar 'u64)) 64 1 1 nil nil nil nil))
+         (k-col-s (ir/make-girkernel "k_cs" (list p-o) 64 1 1 (list (ir/make-girsmem "foo" 'u32 4)) nil nil
+                    (list (ir/s-extern-smem 16 "smem_foo"))))
+         ;; GPT M8: pe/emit-ptx & pe/emit-ptx-launch-abi succeed on sm_90a & sm_100f and reject sm_70.
+         (k-ret (ir/make-girkernel "k_ret" (list p-o) 64 1 1 nil nil nil (list (ir/s-return))))
+         ;; Gemini M1 + GPT M5/M6: Oracle 2 stmatrix, fence.proxy.async.global, duplicate mods, .reqntid garbage, bra.uni.
+         (o2-stm-ok (cat ".version 7.8\n.target sm_90\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                         ".reg .u32 %r<2>;\n.shared .align 16 .b8 sm[64];\n"
+                         "mov.u32 %r1, sm;\nstmatrix.sync.aligned.m8n8.x1.shared.b16 [%r1], {%r0};\nret;\n}\n"))
+         (o2-stm-80 (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                         ".reg .u32 %r<2>;\n.shared .align 16 .b8 sm[64];\n"
+                         "mov.u32 %r1, sm;\nstmatrix.sync.aligned.m8n8.x1.shared.b16 [%r1], {%r0};\nret;\n}\n"))
+         (o2-fglob (cat ".version 8.5\n.target sm_90a\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                        ".reg .f32 %f<2>;\n.reg .u32 %r<2>;\n.reg .b64 %rd<2>;\n.shared .align 16 .b8 sm[64];\n"
+                        "st.shared.u32 [sm], %r0;\nfence.proxy.async.global;\n"
+                        "wgmma.fence.sync.aligned;\nwgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%f0}, %rd0, %rd1;\n"
+                        "wgmma.commit_group.sync.aligned;\nwgmma.wait_group.sync.aligned 0;\nret;\n}\n"))
+         (o2-dupm (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\n"
+                       ".reg .u32 %r<2>;\nmov.u32.u32 %r0, %r1;\nret;\n}\n"))
+         (o2-baddir (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n.reqntid garbage\n{\nret;\n}\n"))
+         (o2-brau (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\nbra.uni L0;\nL0:\nret;\n}\n"))
+         ;; GPT M9: all-zero SHT_NULL CUBIN stub rejected.
+         (cub-null (sm80/drv-make-auth-cache-record "k_ns" "generic:49152:0" 'cubin (mk-null-stub-cubin-payload "5a") nil nil 9 0 nil))
+         ;; GPT M10/M11/M12/M13: gpu_bank_check latched async, aligned SMEM, CTA cap=32, control taint.
+         (p-u32 (ir/make-girparam "u" 'slice-ro 'u32))
+         (sm32 (ir/make-girsmem "t" 'u32 32))
+         (k-bc-lat (ir/make-girkernel "k_bcl" (list p-u32) 32 1 1 (list sm32) nil nil
+                     (list (ir/s-cp-async-v2 'cg 16 "t" z0 "u" z0)
+                           (ir/s-let "x" 'u32 (ir/e-load-shared 'u32 "t" z0))
+                           (ir/s-cp-async-wait-all))))
+         (k-bc-al (ir/make-girkernel "k_bcal" (list p-o) 32 1 1
+                    (list (ir/make-girsmem "a" 'f32 1) (ir/make-girsmem "b" 'f32 32)) nil nil nil))
+         (k-bc-ct (ir/make-girkernel "k_bcct" (list p-u32) 32 1 1 (list sm32) nil nil
+                    (list (ir/s-if (ir/e-binop 'bool 'ne (ir/e-load-global 'u32 "u" z0) z0)
+                            (list (ir/s-store-shared "t" 'u32 z0 z0)) nil nil))))
+         (r-bcl (gbc/analyze-kernel-smem-banks k-bc-lat))
+         (r-bcal (gbc/analyze-kernel-smem-banks-v2 k-bc-al 166912 8 33)))
+    (list
+      (cons (and (eq (car r-b8) 'ok) (has-sub-p (cdr r-b8) "ld.relaxed.gpu.global.b8")
+                 (has-sub-p (cdr r-b8) "st.relaxed.gpu.global.b8")
+                 (has-sub-p (cdr r-b8) "st.shared.b8") (has-sub-p (cdr r-b8) "ld.shared.b8")
+                 (not (has-sub-p (cdr r-b8) "ld.relaxed.gpu.global.b32"))
+                 (not (has-sub-p (cdr r-b8) "st.shared.b32"))
+                 (eq (car (gv2/verify-lowered-ptx-structure (cdr r-b8))) 'ok)
+                 (eq (car (pp/ptx-parse (cdr r-b8))) 'ok))
+            "R4 Gemini H1+GPT H1: b8 global/shared load+store uses .b8 width & passes Oracle 2 + ptx_parse")
+      (cons (and (eq (car r-cast) 'ok) (not (has-sub-p (cdr r-cast) "cvt.u32.b64"))
+                 (eq (car (gv2/verify-lowered-ptx-structure (cdr r-cast))) 'ok)
+                 (eq (car (pp/ptx-parse (cdr r-cast))) 'ok)
+                 (eq (car (pe/emit-ptx-v2 k-bad-fp8 'sm_89 nil)) 'err))
+            "R4 Gemini H2+GPT M2: f32<->f16/bf16 & b64 shift pass Oracle 2 + ptx_parse; scalar FP8 cast rejected")
+      (cons (and (eq (car (sm80/emit-ptx-sm80-module k-col-p 'sm_80 nil)) 'err)
+                 (eq (car (sm80/emit-ptx-sm80-module k-col-s 'sm_80 nil)) 'err))
+            "R4 GPT M7: ABI param collision & static/extern SMEM collision rejected")
+      (cons (and (eq (car (pe/emit-ptx k-ret 'sm_90a)) 'ok)
+                 (eq (car (pe/emit-ptx k-ret 'sm_100f)) 'ok)
+                 (eq (car (pe/emit-ptx-launch-abi k-ret 'sm_120)) 'ok)
+                 (eq (car (pe/emit-ptx k-ret 'sm_70)) 'err))
+            "R4 GPT M8: pe/emit-ptx & launch-abi support all 11 targets and reject sm_70")
+      (cons (and (eq (car (gv2/verify-lowered-ptx-structure o2-stm-ok)) 'ok)
+                 (eq (car (gv2/verify-lowered-ptx-structure o2-stm-80)) 'err)
+                 (eq (car (gv2/verify-lowered-ptx-structure o2-fglob)) 'err)
+                 (eq (car (gv2/verify-lowered-ptx-structure o2-dupm)) 'err)
+                 (eq (car (gv2/verify-lowered-ptx-structure o2-baddir)) 'err)
+                 (eq (car (gv2/verify-lowered-ptx-structure o2-brau)) 'ok)
+                 (eq (car (pp/ptx-parse o2-brau)) 'ok))
+            "R4 Gemini M1+GPT M5/M6: Oracle 2 stmatrix/fence.global/dup-mods/.reqntid & ptx_parse bra.uni")
+      (cons (not (sm80/drv-cubin-may-load-p cub-null "k_ns" "generic:49152:0" 90))
+            "R4 GPT M9: all-zero SHT_NULL-only ELF64 CUBIN stub rejected")
+      (cons (and (eq (car r-bcl) 'ok) (not (get-or (cdr r-bcl) "cp-async-ok" t))
+                 (eq (car r-bcal) 'ok) (= (get-or (cdr r-bcal) "smem-bytes" 0) 256)
+                 (= (get-or (cdr r-bcal) "ctas-per-sm" 0) 32)
+                 (not (get-or (cdr r-bcal) "occupancy-ok" t))
+                 (eq (gbc/classify-smem-access-mode k-bc-ct) 'data-dependent))
+            "R4 GPT M10/M11/M12/M13: bank_check latches async, aligns SMEM=256, caps CTAs=32, taints control")
+      (cons (and (eq (car (gm/emit-sincosf-ptx "%t_f4" "%f2" "%f0" 'ieee "%t")) 'err)
+                 (eq (car (gm/emit-math-unary-ptx 'expf 'ieee "%t_f0" "%f0" "t")) 'err)
+                 (eq (car (gm/emit-math-binary-ptx 'powf 'ieee "%f2" "%f0" "%t_d0" "%t")) 'err)
+                 (eq (car (gm/emit-sincosf-ptx "%f0" "%f1" "%f0" 'ieee "%t")) 'ok))
+            "R4 GPT M17: gpu_math rejects operand/tmp-prefix collisions while allowing dst-sin == src"))))
+
+;; Builds a depth-d nested s-if with fresh branch-local s-let to verify O(d) non-quadratic branch joins.
+(def- mk-nested-if-r5 ((d i64) (inner (list any))) -> (list any)
+  (if (<= d 0)
+    inner
+    (let ((vn (cat "loc_" (str d))))
+      (list (ir/s-if (ir/e-binop 'bool 'lt (ir/e-coord 'bid-x) (ir/e-lit 'i32 2))
+              (cons (ir/s-let vn 'i32 (ir/e-lit 'i32 d)) (mk-nested-if-r5 (- d 1) inner))
+              nil t)))))
+
+;; Round 5 verifier & optimizer regressions (GPT H1/H2/M1/M2/M4/M9/M10/M12, Gemini H1/M1/M2, Claude M1/M2).
+(def- collect-round5-verifier-opt-checks () -> (list (pair bool str))
+  (let* ((p-g (ir/make-girparam "g" 'slice-mut 'u32))
+         (p-o (ir/make-girparam "out" 'slice-mut 'i32))
+         (p-ob16 (ir/make-girparam "out" 'slice-mut 'b16))
+         (p-od (ir/make-girparam "out" 'slice-mut 'f64))
+         (p-a (ir/make-girparam "a" 'scalar 'f64))
+         (p-b (ir/make-girparam "b" 'scalar 'f64))
+         (sm4 (ir/make-girsmem "tile" 'u32 4))
+         (sm128 (ir/make-girsmem "t128" 'u32 128))
+         (z0 (ir/e-lit 'i32 0))
+         (u0 (ir/e-lit 'u32 0))
+         (tid (ir/e-coord 'tid-x))
+         (k-sm-oob (ir/make-girkernel "k_smo" (list p-o) 32 1 1 (list sm4) nil nil
+                     (list (ir/s-store-shared "tile" 'u32 (ir/e-lit 'i32 4) u0))))
+         (k-cp-dyn (ir/make-girkernel "k_cpd" (list p-g) 32 1 1 (list sm4) nil nil
+                     (list (ir/s-cp-async-v2 'cg 16 "tile" (ir/e-binop 'i32 'mul (ir/e-lit 'i32 4) tid) "g" u0)
+                           (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-src-wr (ir/make-girkernel "k_sw" (list p-g) 32 1 1 (list sm128) nil nil
+                     (list (ir/s-cp-async-v2 'cg 16 "t128" (ir/e-binop 'i32 'mul (ir/e-lit 'i32 4) tid) "g" u0)
+                           (ir/s-store-global "g" 'u32 u0 u0)
+                           (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-inj (ir/make-girkernel "k_inj" (list p-ob16) 64 1 1 nil nil nil
+                  (list (ir/s-store-global "out" 'b16 u0 (ir/e-lit 'b16 "0;\n    mov.u32 %ru0, 42")))))
+         (k-bad-add (ir/make-girkernel "k_ba" (list p-o) 64 1 1 nil nil nil
+                      (list (ir/s-let "x" 'u32 (ir/e-binop 'u32 'add (ir/e-lit 'f64 1.0) (ir/e-lit 'f64 2.0))))))
+         (k-bad-lit (ir/make-girkernel "k_bl" (list p-o) 64 1 1 nil nil nil
+                      (list (ir/s-let "big" 'i32 (ir/e-lit 'i32 4294967301)))))
+         (k-tiled (ir/make-girkernel "k_tl" (list p-o) 64 1 1 nil nil nil
+                    (list (ir/s-let "t" 'i32 z0)
+                          (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "t") (ir/e-lit 'i32 2))
+                            (list (ir/s-let "kk" 'i32 z0)
+                                  (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "kk") (ir/e-lit 'i32 4))
+                                    (list (ir/s-sync)
+                                          (ir/s-set "kk" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "kk") (ir/e-lit 'i32 1))))
+                                    t)
+                                  (ir/s-set "t" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "t") (ir/e-lit 'i32 1))))
+                            t))))
+         (k-pred-ra (ir/make-girkernel "k_pra" (list p-o) 64 1 1 nil nil nil (list (ir/s-reg-array "ps" 'pred 2))))
+         (k-bool-ra (ir/make-girkernel "k_bra" (list p-o) 64 1 1 nil nil nil
+                      (list (ir/s-reg-array "bs" 'bool 2) (ir/s-reg-array-set "bs" 'bool z0 (ir/e-lit 'bool t)))))
+         (k-ext-dup (ir/make-girkernel "k_ed" (list p-o) 64 1 1 nil nil nil
+                      (list (ir/s-extern-smem 16 "dyn") (ir/s-extern-smem 16 "dyn"))))
+         (k-ext-unr (ir/make-girkernel "k_eu" (list p-o) 64 1 1 nil nil nil
+                      (list (ir/s-let "i" 'i32 z0)
+                            (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-lit 'i32 2))
+                              (list (ir/s-extern-smem 16 "dyn")
+                                    (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1))))
+                              t))))
+         (r-eu (opt/optimize-kernel k-ext-unr (opt/default-opt-config)))
+         (k-f64-min (ir/make-girkernel "k_fm" (list p-a p-b p-od) 64 1 1 nil nil nil
+                      (list (ir/s-let "m1" 'f64 (ir/e-binop 'f64 'min (ir/e-var 'f64 "a") (ir/e-var 'f64 "b")))
+                            (ir/s-let "m2" 'f64 (ir/e-binop 'f64 'min (ir/e-var 'f64 "b") (ir/e-var 'f64 "a")))
+                            (ir/s-store-global "out" 'f64 z0 (ir/e-var 'f64 "m1"))
+                            (ir/s-store-global "out" 'f64 (ir/e-lit 'i32 1) (ir/e-var 'f64 "m2")))))
+         (r-fm (opt/optimize-kernel k-f64-min (opt/default-opt-config)))
+         (fm-s1 (if (eq (car r-fm) 'ok) (nth 3 (nth 1 (ir/girkernel-body (car (cdr r-fm))))) nil))
+         (k-sp-bf16 (ir/make-girkernel "k_sbf" (list p-o) 64 1 1 nil nil nil
+                      (list (ir/s-let "d0" 'f32 (ir/e-lit 'f32 0.0)) (ir/s-let "d1" 'f32 (ir/e-lit 'f32 0.0))
+                            (ir/s-let "d2" 'f32 (ir/e-lit 'f32 0.0)) (ir/s-let "d3" 'f32 (ir/e-lit 'f32 0.0))
+                            (ir/s-mma-sync 'm16n8k32 'bf16 'bf16 'f32 'f32 (list u0 u0 u0 u0) (list u0 u0 u0 u0)
+                                           (list (ir/e-lit 'f32 0.0) (ir/e-lit 'f32 0.0) (ir/e-lit 'f32 0.0) (ir/e-lit 'f32 0.0))
+                                           (list "d0" "d1" "d2" "d3") t u0))))
+         (k-d120 (ir/make-girkernel "k_d120" (list p-o) 64 1 1 nil nil nil (mk-nested-if-r5 120 nil))))
+    (list
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-sm-oob 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-cp-dyn 'sm_80 70)) 'err))
+            "R5 GPT H1: static SMEM store OOB & dynamic 4*tid.x cp.async OOB rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-src-wr 'sm_80 70)) 'err)
+            "R5 GPT H2: write to pending cp.async source slice rejected")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-inj 'sm_80 70)) 'err)
+                 (eq (car (sm80/emit-ptx-sm80-module k-inj 'sm_80 nil)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-bad-add 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-bad-lit 'sm_80 70)) 'err))
+            "R5 Gemini H1+Claude M1+GPT M1: PTX literal injection, ill-typed binop & out-of-range i32 rejected")
+      (cons (eq (car (gv2/verify-kernel-v2 k-tiled 'sm_80 70)) 'ok)
+            "R5 Claude M2: inner-loop s-let tiled k-loop with sync verifies ok")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-pred-ra 'sm_80 70)) 'err)
+                 (eq (car (pe/emit-ptx-v2 k-bool-ra 'sm_80 nil)) 'ok))
+            "R5 Gemini M1: 'pred reg-array rejected and 'bool reg-array compiles cleanly")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-ext-dup 'sm_80 70)) 'err)
+                 (eq (car r-eu) 'ok) (has-stmt-tag-p (ir/girkernel-body (car (cdr r-eu))) 's-while))
+            "R5 Gemini M2: duplicate s-extern-smem rejected & counted loop with s-extern-smem not unrolled")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-sp-bf16 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-sp-bf16 'sm_80 71)) 'ok)
+                 (eq (gv2/verify-mma-form-p 'm16n8k32 's8 's8 'i32 'i32 nil 'sm_80)
+                     (sm80/mma-sync-legal-p 'm16n8k32 's8 's8 'i32 'i32 nil 'sm_80))
+                 (not (gv2/verify-mma-form-p 'm16n8k32 's8 's8 'i32 's32 nil 'sm_80)))
+            "R5 GPT M2+Gemini L1: sparse bf16 ISA 71 & dense s8 i32/s32 verifier/emitter parity")
+      (cons (and (eq (car r-fm) 'ok) (pairp fm-s1) (eq (car fm-s1) 'e-binop))
+            "R5 GPT M4: CSE preserves f64 min(a,b) vs min(b,a) NaN payload order")
+      (cons (and (not (gv2/verify-coord-recycle-matrix-p 0 1 '((0)) '(-1) -1 3 t -1 -1 nil 0 0 0))
+                 (not (gv2/verify-phys-views-p '((1 7 0 64) (1 8 0 64)) '((1 7 0 64) (1 8 0 64)) 4 4 t nil))
+                 (eq (car (gv2/verify-kernel-v2 k-d120 'sm_80 70)) 'ok))
+            "R5 GPT M9/M10/M12: T6 rejects negative Nat, multi-seg exact-alias rejected, d=120 O(d) nested s-if ok"))))
+
+;; Round 5 codegen, Oracle 2, math, and bank_check regressions (Claude H1, GPT M3/M5/M6/M7).
+(def- collect-round5-codegen-bank-math-checks () -> (list (pair bool str))
+  (let* ((k-gemm (ir/gir-with-checked (cops/cuda-op-gemm-kernel 'f32 nil nil) nil))
+         (p-a (ir/make-girparam "a" 'slice-ro 'f32))
+         (p-o (ir/make-girparam "out" 'slice-mut 'f32))
+         (k-al (ir/make-girkernel "k_al_v1" (list p-a p-o) 64 1 1 nil (list (cons "a" "out")) nil
+                 (list (ir/s-store-global "out" 'f32 (ir/e-lit 'i32 0) (ir/e-load-global 'f32 "a" (ir/e-lit 'i32 0))))))
+         (o2-ld0 (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\nld.global.u32;\nret;\n}\n"))
+         (o2-2st (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n{\n.reg .u32 %r<2>;\nret; bogus.op %r0;\n}\n"))
+         (o2-req (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n.reqntid 1025\n{\nret;\n}\n"))
+         (o2-rm (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k(\n)\n.reqntid 64\n.maxntid 32\n{\nret;\n}\n"))
+         (k-bar-f (ir/make-girkernel "k_bf" (list p-o) 64 1 1 nil nil nil
+                    (list (ir/s-if (ir/e-binop 'bool 'eq (ir/e-coord 'tid-x) (ir/e-lit 'i32 0))
+                            (list (ir/s-sync)) nil t))))
+         (r-bf (gbc/analyze-kernel-smem-banks k-bar-f))
+         (k-occ (ir/make-girkernel "k_occ" (list p-o) 32 1 1 nil nil nil nil))
+         (r-89 (gbc/analyze-kernel-smem-banks-target k-occ 'sm_89 8 24))
+         (r-86 (gbc/analyze-kernel-smem-banks-target k-occ 'sm_86 8 16))
+         (r-huge (gbc/analyze-kernel-smem-banks-target k-occ 'sm_80 (pow2 56 1) 1)))
+    (list
+      (cons (and (eq (car (pe/emit-ptx k-gemm 'sm_80)) 'ok)
+                 (eq (car (pe/emit-ptx k-gemm 'sm_86)) 'ok)
+                 (eq (car (pe/emit-ptx k-gemm 'sm_89)) 'ok)
+                 (eq (car (pe/emit-ptx k-gemm 'sm_90)) 'ok)
+                 (eq (car (pe/emit-ptx k-gemm 'sm_100)) 'ok)
+                 (eq (car (pe/emit-ptx k-al 'sm_90)) 'ok))
+            "R5 Claude H1: unchecked v1 GEMM & :alias kernels emit cleanly on sm_80/86/89/90/100")
+      (cons (and (eq (car (gv2/verify-lowered-ptx-structure o2-ld0)) 'err)
+                 (eq (car (gv2/verify-lowered-ptx-structure o2-2st)) 'err)
+                 (eq (car (gv2/verify-lowered-ptx-structure o2-req)) 'err)
+                 (eq (car (gv2/verify-lowered-ptx-structure o2-rm)) 'err))
+            "R5 GPT M3+Claude Low: Oracle 2 rejects operandless ld, multi-stmt line, .reqntid 1025 & .reqntid>.maxntid")
+      (cons (and (= (gm/dyadic-round-f32-bits 2 (- (pow2 60 1) 1)) 2139095040)
+                 (> (gm/interval-next-prec (pow2 59 1)) 0))
+            "R5 GPT M5: dyadic-round-f32-bits & interval-next-prec overflow-free at 2^59..2^60")
+      (cons (and (eq (car r-bf) 'ok) (not (get-or (cdr r-bf) "bar-uniform-ok" t)))
+            "R5 GPT M6: gpu_bank_check computes CTA uniformity and rejects forged uniform-p barrier")
+      (cons (and (= (gv2/subpartition-ctas-per-sm (pow2 56 1) 32) 0)
+                 (eq (car r-89) 'ok) (= (get-or (cdr r-89) "ctas-per-sm" 0) 24)
+                 (eq (car r-86) 'ok) (= (get-or (cdr r-86) "ctas-per-sm" 0) 16)
+                 (eq (car r-huge) 'ok) (= (get-or (cdr r-huge) "ctas-per-sm" 0) 0))
+            "R5 GPT M7: sm_89=24 CTAs vs sm_86=16 CTAs & overflow-free 2^56 register occupancy"))))
+
+;; Builds n distinct static u32[4] SMEM arrays s0..s{n-1} for cp.async span-map scaling test.
+(def- mk-smems-r7 ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse acc)
+    (mk-smems-r7 (fx+ i 1) n (cons (ir/make-girsmem (cat "s" (str i)) 'u32 4) acc))))
+
+;; Builds n disjoint cp.async/commit/wait groups followed by n empty s-if branches to test O(n log n) span-map joins.
+(def- mk-cp-ifs-r7 ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse acc)
+    (let* ((a1 (cons (ir/s-cp-async-v2 'cg 16 (cat "s" (str i)) (ir/e-lit 'i32 0) "g" (ir/e-lit 'i32 0)) acc))
+           (a2 (cons (ir/s-cp-async-commit) a1))
+           (a3 (cons (ir/s-cp-async-wait 0) a2)))
+      (mk-cp-ifs-r7 (fx+ i 1) n a3))))
+
+;; Builds n empty uniform s-if branches (testing O(1) identity fast path in union-spans & set-union).
+(def- mk-empty-ifs-r7 ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse acc)
+    (mk-empty-ifs-r7 (fx+ i 1) n (cons (ir/s-if (ir/e-binop 'bool 'eq (ir/e-coord 'bid-x) (ir/e-lit 'i32 0)) nil nil t) acc))))
+
+;; Builds d outer s-let declarations x0..x{d-1} for Round 6 linear-time nested s-if scaling test.
+(def- mk-outer-lets-r6 ((i i64) (d i64) (acc (list any))) -> (list any)
+  (if (fx>= i d) (reverse acc)
+    (mk-outer-lets-r6 (fx+ i 1) d (cons (ir/s-let (cat "x" (str i)) 'i32 (ir/e-lit 'i32 0)) acc))))
+
+;; Builds d outer s-set assignments x0..x{d-1} for the innermost branch of Round 6 nested s-if test.
+(def- mk-outer-sets-r6 ((i i64) (d i64) (acc (list any))) -> (list any)
+  (if (fx>= i d) (reverse acc)
+    (mk-outer-sets-r6 (fx+ i 1) d (cons (ir/s-set (cat "x" (str i)) 'i32 (ir/e-lit 'i32 1)) acc))))
+
+;; Round 6 soundness regressions (GPT H1/H2/H3/H4/M2): .reqntid, extern SMEM align+bounds, CTA cp.async src, dst overlap, O(d) join.
+(def- collect-round6-soundness-checks () -> (list (pair bool str))
+  (let* ((p-g (ir/make-girparam "g" 'slice-mut 'u32))
+         (p-o (ir/make-girparam "out" 'slice-mut 'f32))
+         (p-n (ir/make-girparam "n" 'scalar 'i32))
+         (sm256 (ir/make-girsmem "tile" 'u32 256))
+         (sm4 (ir/make-girsmem "s4" 'u32 4))
+         (sm4b (ir/make-girsmem "s4b" 'u32 4))
+         (tid (ir/e-coord 'tid-x))
+         (u0 (ir/e-lit 'u32 0))
+         (t4 (ir/e-binop 'i32 'mul tid (ir/e-lit 'i32 4)))
+         (t4b (ir/e-binop 'i32 'add t4 (ir/e-lit 'i32 128)))
+         ;; GPT H1: emitted PTX carries .reqntid matching verified block shape, accepted by Oracle 2 + ptx_parse.
+         (k-req (ir/make-girkernel "k_req" (list p-o) 32 1 1 (list sm4) nil nil
+                  (list (ir/s-store-shared "s4" 'u32 (ir/e-binop 'i32 'sub (ir/e-coord 'bdim-x) (ir/e-lit 'i32 32)) u0))))
+         (r-req (sm80/emit-ptx-sm80-module k-req 'sm_80 nil))
+         ;; GPT H2: extern SMEM rejects misaligned tid.x, unbounded n*4, and OOB 262144; accepts aligned bounded tid.x*4 with req=128.
+         (k-em (ir/make-girkernel "k_em" (list p-o) 32 1 1 nil nil nil (list (ir/s-extern-smem 16 "es") (ir/s-store-shared "es" 'u32 tid u0))))
+         (k-eu (ir/make-girkernel "k_eu" (list p-o p-n) 32 1 1 nil nil nil
+                 (list (ir/s-extern-smem 16 "es") (ir/s-store-shared "es" 'u32 (ir/e-binop 'i32 'mul (ir/e-var 'i32 "n") (ir/e-lit 'i32 4)) u0))))
+         (k-eo (ir/make-girkernel "k_eo" (list p-o) 32 1 1 nil nil nil
+                 (list (ir/s-extern-smem 16 "es") (ir/s-store-shared "es" 'u32 (ir/e-lit 'i32 262144) u0))))
+         (k-eok (ir/make-girkernel "k_eok" (list p-o) 32 1 1 nil nil nil (list (ir/s-extern-smem 16 "es") (ir/s-store-shared "es" 'u32 t4 u0))))
+         (r-ereq (gv2/v2-required-extern-smem-bytes k-eok 'sm_80 70))
+         ;; GPT H3: 64-thread wait 0 without s-sync still rejects overwrite of source slice g; with s-sync admits it.
+         (k-src-nosync (ir/make-girkernel "k_sns" (list p-g) 64 1 1 (list sm256) nil nil
+                         (list (ir/s-cp-async-v2 'cg 16 "tile" t4 "g" t4) (ir/s-cp-async-commit) (ir/s-cp-async-wait 0)
+                               (ir/s-store-global "g" 'u32 (ir/e-lit 'i32 32) u0))))
+         (k-src-sync (ir/make-girkernel "k_ssy" (list p-g) 64 1 1 (list sm256) nil nil
+                       (list (ir/s-cp-async-v2 'cg 16 "tile" t4 "g" t4) (ir/s-cp-async-commit) (ir/s-cp-async-wait 0)
+                             (ir/s-sync) (ir/s-store-global "g" 'u32 (ir/e-lit 'i32 32) u0))))
+         ;; GPT H4: same-group & cross-group destination overlap rejected; same-group disjoint & double-buffered admitted.
+         (k-ov-same (ir/make-girkernel "k_ovs" (list p-g) 32 1 1 (list sm256) nil nil
+                      (list (ir/s-cp-async-v2 'cg 16 "tile" t4 "g" t4) (ir/s-cp-async-v2 'cg 16 "tile" t4 "g" t4b)
+                            (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-ov-grp (ir/make-girkernel "k_ovg" (list p-g) 32 1 1 (list sm256) nil nil
+                     (list (ir/s-cp-async-v2 'cg 16 "tile" t4 "g" t4) (ir/s-cp-async-commit)
+                           (ir/s-cp-async-v2 'cg 16 "tile" t4 "g" t4b) (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-ov-ok (ir/make-girkernel "k_ovo" (list p-g) 32 1 1 (list sm256 sm4 sm4b) nil nil
+                    (list (ir/s-cp-async-v2 'cg 16 "tile" t4 "g" t4) (ir/s-cp-async-v2 'cg 16 "tile" t4b "g" t4b)
+                          (ir/s-cp-async-commit) (ir/s-cp-async-wait 0) (ir/s-sync)
+                          (ir/s-cp-async-v2 'cg 16 "s4" u0 "g" u0) (ir/s-cp-async-commit)
+                          (ir/s-cp-async-v2 'cg 16 "s4b" u0 "g" u0) (ir/s-cp-async-commit)
+                          (ir/s-cp-async-wait 0) (ir/s-sync)
+                          (ir/s-cp-async-v2 'cg 16 "s4" u0 "g" u0)
+                          (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         ;; R7 GPT H1: 64-thread wait 0 without s-sync rejects cross-warp reversed-lane dst reuse; s-sync admits it;
+         ;; single-thread 1x1x1 double-buffering with wait 1 still passes without s-sync.
+         (t4-rev (ir/e-binop 'i32 'mul (ir/e-binop 'i32 'sub (ir/e-lit 'i32 63) tid) (ir/e-lit 'i32 4)))
+         (k-xwarp-bad (ir/make-girkernel "k_xwb" (list p-g) 64 1 1 (list sm256) nil nil
+                        (list (ir/s-cp-async-v2 'cg 16 "tile" t4 "g" t4) (ir/s-cp-async-commit) (ir/s-cp-async-wait 0)
+                              (ir/s-cp-async-v2 'cg 16 "tile" t4-rev "g" t4) (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-xwarp-ok (ir/make-girkernel "k_xwo" (list p-g) 64 1 1 (list sm256) nil nil
+                       (list (ir/s-cp-async-v2 'cg 16 "tile" t4 "g" t4) (ir/s-cp-async-commit) (ir/s-cp-async-wait 0)
+                             (ir/s-sync) (ir/s-cp-async-v2 'cg 16 "tile" t4-rev "g" t4)
+                             (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         (k-db-1t (ir/make-girkernel "k_db1" (list p-g) 1 1 1 (list sm4 sm4b) nil nil
+                    (list (ir/s-cp-async-v2 'cg 16 "s4" u0 "g" u0) (ir/s-cp-async-commit)
+                          (ir/s-cp-async-v2 'cg 16 "s4b" u0 "g" u0) (ir/s-cp-async-commit)
+                          (ir/s-cp-async-wait 1) (ir/s-cp-async-v2 'cg 16 "s4" u0 "g" u0)
+                          (ir/s-cp-async-commit) (ir/s-cp-async-wait 0))))
+         ;; GPT M2: d=256 nested s-if writing 256 outer locals in innermost branch runs in O(d) linear time.
+         (k-d256 (ir/make-girkernel "k_d256" (list p-o) 32 1 1 nil nil nil
+                   (append (mk-outer-lets-r6 0 256 nil) (mk-nested-if-r5 256 (mk-outer-sets-r6 0 256 nil)))))
+         (k-sp128 (ir/make-girkernel "k_sp128" (list p-g) 64 1 1 (mk-smems-r7 0 128 nil) nil nil
+                    (append (mk-cp-ifs-r7 0 128 nil) (mk-empty-ifs-r7 0 128 nil)))))
+    (list
+      (cons (and (eq (car r-req) 'ok) (s/contains (cdr r-req) ".reqntid 32, 1, 1")
+                 (eq (car (gv2/verify-lowered-ptx-structure (cdr r-req))) 'ok)
+                 (eq (car (pp/ptx-parse (cdr r-req))) 'ok))
+            "R6 GPT H1: sm80 emitter emits .reqntid matching verified block shape, accepted by Oracle 2 + ptx_parse")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-em 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-eu 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-eo 'sm_80 70)) 'err)
+                 (eq (car r-ereq) 'ok) (= (cdr r-ereq) 128))
+            "R6 GPT H2: extern SMEM rejects misaligned/unbounded/OOB and verifies aligned bounded extent (128B)")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-src-nosync 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-src-sync 'sm_80 70)) 'ok))
+            "R6 GPT H3: 64-thread wait 0 without s-sync retains cp.async source hazard; s-sync clears it")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-ov-same 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-ov-grp 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-ov-ok 'sm_80 70)) 'ok))
+            "R6 GPT H4: overlapping pending cp.async dsts rejected; disjoint & s-sync-reused admitted")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-xwarp-bad 'sm_80 70)) 'err)
+                 (eq (car (sm80/emit-ptx-sm80-module k-xwarp-bad 'sm_80 nil)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-xwarp-ok 'sm_80 70)) 'ok)
+                 (eq (car (gv2/verify-kernel-v2 k-db-1t 'sm_80 70)) 'ok))
+            "R7 GPT H1: 64-thread wait 0 without s-sync rejects reversed-lane dst reuse; s-sync & 1x1x1 wait 1 admitted")
+      (cons (eq (car (gv2/verify-kernel-v2 k-d256 'sm_80 70)) 'ok)
+            "R6 GPT M2: d=256 nested s-if writing 256 outer locals verifies cleanly in O(d) time")
+      (cons (eq (car (gv2/verify-kernel-v2 k-sp128 'sm_80 70)) 'ok)
+            "R7 GPT M1: 128 distinct pending SMEM arrays + 128 unchanged s-if joins verify cleanly in O(n log n)"))))
+
+;; Round 6 type-safety and legacy u16-slice compatibility regressions (Claude H1, GPT M1, Gemini M1/M2).
+(def- collect-round6-types-compat-checks () -> (list (pair bool str))
+  (let* ((p-o (ir/make-girparam "out" 'slice-mut 'f32))
+         (p-u16 (ir/make-girparam "out" 'slice-mut 'u16))
+         (dw-bf16 (match (dwj/dw-gpu-dense-preproc-bf16-kernel) ((res/Ok k) k) (_ nil)))
+         (dw-u (if (null dw-bf16) nil (ir/gir-with-checked dw-bf16 nil)))
+         (r-dw80 (if (null dw-bf16) (cons 'err "nil") (pe/emit-ptx dw-bf16 'sm_80)))
+         (r-dw86 (if (null dw-bf16) (cons 'err "nil") (pe/emit-ptx dw-bf16 'sm_86)))
+         (r-dw89 (if (null dw-bf16) (cons 'err "nil") (pe/emit-ptx dw-bf16 'sm_89)))
+         (r-dw90 (if (null dw-bf16) (cons 'err "nil") (pe/emit-ptx dw-bf16 'sm_90)))
+         (r-dw100 (if (null dw-bf16) (cons 'err "nil") (pe/emit-ptx dw-bf16 'sm_100)))
+         (r-dwu (if (null dw-u) (cons 'err "nil") (pe/emit-ptx dw-u 'sm_90)))
+         (r-dwabi (if (null dw-bf16) (cons 'err "nil") (pe/emit-ptx-launch-abi dw-bf16 'sm_80)))
+         (k-u16 (ir/make-girkernel "k_u16" (list p-u16) 32 1 1 nil nil t
+                  (list (ir/s-store-global "out" 'u32 (ir/e-lit 'i32 0) (ir/e-lit 'u32 7)))))
+         (k-cb (ir/make-girkernel "k_cb" (list p-o) 32 1 1 nil nil nil (list (ir/s-if (list 'e-coord 'bool 'bdim-x) nil nil nil))))
+         (k-cf (ir/make-girkernel "k_cf" (list p-o) 32 1 1 nil nil nil (list (ir/s-let "v" 'f32 (list 'e-coord 'f32 'tid-x)))))
+         (k-sl (ir/make-girkernel "k_sl" (list p-o) 32 1 1 nil nil nil (list (ir/s-let "v" 'f32 (list 'e-slice-len 'f32 "out")))))
+         (k-sd (ir/make-girkernel "k_sd" (list p-o) 32 1 1 nil nil nil
+                 (list (ir/s-let "v" 'f64 (list 'e-shfl-down 'f64 (ir/e-lit 'f64 1.0) (ir/e-lit 'f32 1.0))))))
+         (k-sx (ir/make-girkernel "k_sx" (list p-o) 32 1 1 nil nil nil
+                 (list (ir/s-let "v" 'bool (list 'e-shfl-xor 'bool (ir/e-lit 'i64 1) (ir/e-lit 'bool t))))))
+         (k-sok (ir/make-girkernel "k_sok" (list p-o) 32 1 1 nil nil nil
+                  (list (ir/s-let "v" 'f32 (ir/e-shfl-down 'f32 (ir/e-lit 'f32 1.0) (ir/e-lit 'i32 1))))))
+         (k-pbog (ir/make-girkernel "k_pbog" (list (ir/make-girparam "p" 'scalar 'bogus)) 32 1 1 nil nil nil nil))
+         (k-pe2 (ir/make-girkernel "k_pe2" (list (ir/make-girparam "p" 'scalar 'e2m1)) 32 1 1 nil nil nil nil))
+         (k-le2 (ir/make-girkernel "k_le2" (list (ir/make-girparam "s" 'slice-mut 'e2m1)) 32 1 1 nil nil nil
+                  (list (ir/s-let "x" 'e2m1 (ir/e-load-global 'e2m1 "s" (ir/e-lit 'i32 0)))))))
+    (list
+      (cons (and (eq (car r-dw80) 'ok) (s/contains (cdr r-dw80) "st.global.u16")
+                 (eq (car r-dw86) 'ok) (eq (car r-dw89) 'ok) (eq (car r-dw90) 'ok) (eq (car r-dw100) 'ok)
+                 (eq (car r-dwu) 'ok) (eq (car r-dwabi) 'ok)
+                 (eq (car (pe/emit-ptx k-u16 'sm_80)) 'ok) (eq (car (pe/emit-ptx k-u16 'sm_90)) 'ok))
+            "R6 Claude H1: v1 packed u16 slice & dw_gpu_dense_preproc_bf16 emit st.global.u16 on all 5 legacy targets")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-cb 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-cf 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-sl 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-sd 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-sx 'sm_80 70)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-sok 'sm_80 70)) 'ok))
+            "R6 GPT M1+Gemini M1: forged e-coord, e-slice-len, e-shfl-down/xor rejected; valid shfl-down accepted")
+      (cons (and (eq (car (gv2/verify-kernel-v2 k-pbog 'sm_80 70)) 'err)
+                 (eq (car (sm80/emit-ptx-sm80-module k-pbog 'sm_80 nil)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-pe2 'sm_80 70)) 'err)
+                 (eq (car (sm80/emit-ptx-sm80-module k-pe2 'sm_80 nil)) 'err)
+                 (eq (car (gv2/verify-kernel-v2 k-le2 'sm_80 70)) 'err)
+                 (eq (car (sm80/emit-ptx-sm80-module k-le2 'sm_80 nil)) 'err))
+            "R6 Gemini M2: bogus and zero-byte e2m1 parameter/s-let types fail closed in verifier and emitter")
+      (let* ((smf4 (ir/make-girsmem "sm" 'f32 4))
+             (c0 (ir/e-binop 'bool 'eq (ir/e-coord 'bid-x) (ir/e-lit 'i32 0)))
+             (c1 (ir/e-binop 'bool 'eq (ir/e-coord 'bid-y) (ir/e-lit 'i32 0)))
+             (c999 (ir/e-binop 'bool 'eq (ir/e-coord 'bid-x) (ir/e-lit 'i32 999)))
+             (inner-set (ir/s-if c1 (list (ir/s-set "x" 'i32 (ir/e-lit 'i32 0)))
+                                    (list (ir/s-set "x" 'i32 (ir/e-lit 'i32 0))) t))
+             (k-nif-oob (ir/make-girkernel "k_nif_oob" (list p-o) 128 1 1 (list smf4) nil nil
+                          (list (ir/s-let "x" 'i32 (ir/e-coord 'tid-x))
+                                (ir/s-if c0 (list inner-set) nil t)
+                                (ir/s-store-shared "sm" 'f32 (ir/e-var 'i32 "x") (ir/e-lit 'f32 1.0)))))
+             (k-nif-cp (ir/make-girkernel "k_nif_cp" (list p-o) 128 1 1 (list smf4) nil nil
+                         (list (ir/s-let "x" 'i32 (ir/e-coord 'tid-x))
+                               (ir/s-if c0 (list inner-set) nil t)
+                               (ir/s-cp-async-v2 'cg 16 "sm" (ir/e-var 'i32 "x") "out" (ir/e-var 'i32 "x"))
+                               (ir/s-cp-async-commit) (ir/s-cp-async-wait-all))))
+             (k-wh-oob (ir/make-girkernel "k_wh_oob" (list p-o) 128 1 1 (list smf4) nil nil
+                         (list (ir/s-let "x" 'i32 (ir/e-coord 'tid-x))
+                               (ir/s-while c999 (list inner-set) t)
+                               (ir/s-store-shared "sm" 'f32 (ir/e-var 'i32 "x") (ir/e-lit 'f32 1.0)))))
+             (k-nif-ok (ir/make-girkernel "k_nif_ok" (list p-o) 128 1 1 (list smf4) nil nil
+                         (list (ir/s-let "x" 'i32 (ir/e-coord 'tid-x))
+                               (ir/s-if c0 (list inner-set) (list (ir/s-set "x" 'i32 (ir/e-lit 'i32 0))) t)
+                               (ir/s-store-shared "sm" 'f32 (ir/e-var 'i32 "x") (ir/e-lit 'f32 1.0))))))
+        (cons (and (eq (car (gv2/verify-kernel-v2 k-nif-oob 'sm_80 70)) 'err)
+                   (eq (car (gv2/verify-kernel-v2 k-nif-cp 'sm_80 70)) 'err)
+                   (eq (car (gv2/verify-kernel-v2 k-wh-oob 'sm_80 70)) 'err)
+                   (eq (car (gv2/verify-kernel-v2 k-nif-ok 'sm_80 70)) 'ok))
+              "R7 Gemini H1: nested s-if & s-while joins preserve must-modified wset keys; all-arm zero admitted")))))
+
+;; Runs all Alien-side suites (and 3-way Lean parity when has-lean is true), printing summary & marker.
+(def- run-all-suites! ((fxs (list any)) (lvals any) (has-lean bool)) -> i64 !io
+  (let* ((t0 (if has-lean
+               (run-checks! (list (cons (= (length lvals) (length fxs))
+                                        (cat "Oracle1 Lean returned " (str (length lvals)) "/" (str (length fxs)) " booleans")))
+                            (cons 0 0))
+               (cons 0 0)))
+         (t1 (run-checks! (collect-oracle1-checks fxs lvals has-lean nil) t0))
+         (t2 (run-checks! (collect-full-pipeline-checks) t1))
+         (t3 (run-checks! (collect-inplace-and-vmm-checks) t2))
+         (t4 (run-checks! (collect-oracle2-and-pag5-checks) t3))
+         (t5 (run-checks! (collect-ptx-opt-checks) t4))
+         (t6 (run-checks! (collect-math-and-bank-checks) t5))
+         (t7 (run-checks! (collect-round3-verifier-checks) t6))
+         (t8 (run-checks! (collect-round3-codegen-oracle2-checks) t7))
+         (t9 (run-checks! (collect-round4-verifier-opt-checks) t8))
+         (t10 (run-checks! (collect-round4-codegen-bank-math-checks) t9))
+         (t11 (run-checks! (collect-round5-verifier-opt-checks) t10))
+         (t12 (run-checks! (collect-round5-codegen-bank-math-checks) t11))
+         (t13 (run-checks! (collect-round6-soundness-checks) t12))
+         (t14 (run-checks! (collect-round6-types-compat-checks) t13))
+         (p (car t14))
+         (f (cdr t14)))
+    (print (cat "=== Bridge Summary: " (str p) " passed, " (str f) " failed ==="))
+    (if (= f 0)
+      (progn (print "PURE_ALN_GPU_BRIDGE_ALL_PASSED") 0)
+      1)))
+
+;; Main entry point for the pure Lean 4 + Alien verify-ml bridge test.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cli-args))
+         (req-lean (not (null (member "--require-lean" args))))
+         (lean-override (parse-lean-arg args))
+         (lean-bin (cond ((and (stringp lean-override) (sh/safe-exe-p lean-override)) lean-override)
+                         ((and (stringp lean-override) (not (null (sh/which lean-override)))) (sh/which lean-override))
+                         ((not (null lean-override)) nil)
+                         (t (sh/find-lean))))
+         (fxs (mk-oracle1-fixtures))
+         (exprs (fx-exprs fxs nil)))
+    (print "=== Pure-Alien GPU P2-W1 Pure Lean + Alien Bridge Test ===")
+    (if (null lean-bin)
+      (if (or req-lean (not (null lean-override)))
+        (progn
+          (print (if (not (null lean-override))
+                   (cat "ERROR: --lean path not found: " (str lean-override))
+                   "ERROR: --require-lean set but lean not found"))
+          1)
+        (progn
+          (print "  [SKIP] Oracle 1 Lean #eval: lean not found; running Alien-side checks")
+          (run-all-suites! fxs nil nil)))
+      (let ((lres (eval-lean-batch! lean-bin exprs)))
+        (if (not (eq (car lres) 'ok))
+          (progn (print (cat "ERROR: Lean batch eval failed: " (str (cdr lres)))) 1)
+          (run-all-suites! fxs (cdr lres) t))))))

@@ -21,8 +21,8 @@ Slot revocation invalidates derived capabilities without revoking siblings. A cr
 
 ```bash
 # 1. Run native Layer-0 Typed Alien-S S1 & S2 kernel primitives (x86-64 + qemu-aarch64 + --strict-unpriv MIR)
-./build/alien-run --lib-dir lib tests/run_alien_s_os_selftest.aln
-./build/alien-run --lib-dir lib tests/run_alien_s_s2_mmio_test.aln
+./build/alien-run --lib-dir lib tests/alien_s/run_alien_s_os_selftest.aln
+./build/alien-run --lib-dir lib tests/alien_s/run_alien_s_s2_mmio_test.aln
 
 # 2. Run pure --caps none Layer-1 kernel + shell tests natively
 ./build/alien-run --lib-dir lib examples/alien_os/test_os_native.aln

@@ -18,7 +18,7 @@
 ;;;   * fuse.aln also pulls single-consumer pointwise producers into a cluster.
 ;;; Every rewrite keeps the CR6 plan's numerics node by node: comparison, cast and approximate unary
 ;;; nodes the CR6 plan ran as rt-ops use the cuda_ops rt-op expressions, so CR7 outputs are bitwise
-;;; equal to the CR6 plan (tests/ml/m13_cr7_bwd_fusion_test.aln). The CPU fuse-graph path passes no
+;;; equal to the CR6 plan (tests/ml/recsys_perf/m13_cr7_bwd_fusion_test.aln). The CPU fuse-graph path passes no
 ;;; context and is unchanged.
 
 (module ml.cuda_fuse_bwd
