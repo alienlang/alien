@@ -28,6 +28,11 @@
       (sub out 0 (fx- (len out) 1))
       "")))
 
+;; Resolve an AArch64 static linker (`ld.lld` first, falling back to GNU `aarch64-linux-gnu-ld`).
+(def- resolve-a64-ld () -> str (!io !exec)
+  (let ((p (resolve-cmd "ld.lld")))
+    (if (fx> (len p) 0) p (resolve-cmd "aarch64-linux-gnu-ld"))))
+
 ;; Read a binary file's raw bytes as an immutable string, or "".
 (def- slurp ((p str)) -> str (!fs-ro !try)
   (let ((r (xa-try (lambda () (read-file p)))))
@@ -360,10 +365,10 @@
 ;; Group 2: live AArch64 Linux `--lib` execution under `qemu-aarch64` (`-O1` and `-O2`).
 (def- test-group-a64 ((st vec) (tmp str) (src str)) -> vec (!io !fs !exec)
   (let* ((clang (resolve-cmd "clang"))
-         (lld (resolve-cmd "ld.lld"))
+         (lld (resolve-a64-ld))
          (qemu (resolve-cmd "qemu-aarch64"))
          (st0 (chk st (and (fx> (len clang) 0) (fx> (len lld) 0) (fx> (len qemu) 0))
-                   "preflight clang + ld.lld + qemu-aarch64 present"))
+                   "preflight clang + aarch64 ld (ld.lld/aarch64-linux-gnu-ld) + qemu-aarch64 present"))
          (s-p (sh/path-join tmp "a64_start.S"))
          (r-p (sh/path-join tmp "a64_stub.c"))
          (h-p (sh/path-join tmp "a64_host.c"))
@@ -950,7 +955,7 @@
 (def- test-group-acr-and-fused-unwind ((st vec) (tmp str)) -> vec (!io !fs !exec)
   (let* ((nm (resolve-cmd "llvm-nm"))
          (gcc (resolve-cmd "gcc"))
-         (lld (resolve-cmd "ld.lld"))
+         (lld (resolve-a64-ld))
          (qemu (resolve-cmd "qemu-aarch64"))
          (sa-src (sh/path-join tmp "sa_acr_cstr.aln"))
          (x64-o (sh/path-join tmp "sa_acr_x64.o"))
