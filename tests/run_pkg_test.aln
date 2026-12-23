@@ -323,6 +323,10 @@
 ;;;   pcap_checked pcap_checked classic libpcap 2.4 and PCAPNG 1.0 anti-CVE capture framing validator and
 ;;;         canonical classic libpcap 2.4 LE single-packet encoder (--strict-types --caps none,
 ;;;         -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
+;;;   net_pkt_checked net_pkt_checked Ethernet II / 802.1Q VLAN / IPv4 / IPv6 / TCP / UDP / ICMPv4 / ICMPv6
+;;;         anti-CVE packet framing validator and canonical Ethernet II + IPv4 + UDP encoder
+;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64,
+;;;         and Wasm32 compact).
 ;;;   jpeg_checked jpeg_checked ITU-T T.81 JPEG anti-CVE marker/frame/DQT/DHT/SOS/DRI/RST validator and
 ;;;         checked 1x1 baseline encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact; also run under jpeg and all without duplication).
@@ -4344,6 +4348,12 @@
 (def run-pcap-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (run-checked-codec repo-dir alien tmp-dir "pcap_checked" "tests/pcap_checked_test.aln" "PCAP_CHECKED_OK ALL_TESTS_PASSED" tally))
 
+;; Section net_pkt_checked: checked Ethernet II / 802.1Q VLAN / IPv4 / IPv6 / TCP / UDP / ICMPv4 / ICMPv6
+;; anti-CVE packet framing codec conformance on x86-64, AArch64, and Wasm32 compact.
+(def run-net-pkt-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (run-checked-codec repo-dir alien tmp-dir "net_pkt_checked" "tests/net_pkt_checked_test.aln"
+    "NET_PKT_CHECKED_OK ALL_TESTS_PASSED" tally))
+
 ;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_vm/text.peg, deterministic self-hosting/JSON-oracle/LR suite,
 ;; and crafted hostile + 80,000-mutant grammar/input fuzz suite across all modes and AArch64.
 (def run-peg ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -4945,7 +4955,8 @@
          (t74o (if (or all-p (equal section "ogg_checked")) (run-ogg-checked repo-dir alien tmp-dir t74mc) t74mc))
          (t74m (if (or all-p (equal section "mp4_checked")) (run-mp4-checked repo-dir alien tmp-dir t74o) t74o))
          (t74c (if (or all-p (equal section "pcap_checked")) (run-pcap-checked repo-dir alien tmp-dir t74m) t74m))
-         (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74c) t74c))
+         (t74np (if (or all-p (equal section "net_pkt_checked")) (run-net-pkt-checked repo-dir alien tmp-dir t74c) t74c))
+         (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74np) t74np))
          (t78 (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t75) t75))
          (t80 (if (or all-p (equal section "vision")) (run-vision repo-dir alien tmp-dir t78) t78))
          (t81 (if (or all-p (equal section "pathfind")) (run-pathfind repo-dir alien tmp-dir t80) t80))
@@ -5224,7 +5235,7 @@
     "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "jpeg_checked" "peg"
+    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "stack_depth"))
@@ -5275,7 +5286,7 @@
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
+    "pcap_checked" "net_pkt_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked"))
 
 ;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.
