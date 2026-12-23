@@ -81,6 +81,9 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_list_state(int64_t *st, int64_t op, const 
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_z_place(int64_t *zp, int64_t at, int64_t i, int64_t z, int64_t cnt);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_text_state(uint32_t *ts, int64_t op, int64_t a);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_photo_next(int64_t pk, int64_t off, uint8_t *out_base, int64_t out_len);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_sf_symbol(const uint8_t *name_base, int64_t name_len, int64_t burst,
+                                                uint8_t *out_base, int64_t out_len);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_nav_anim(int64_t flags, int64_t tx, double width, double *o);
 #ifdef __cplusplus
 }
 #endif

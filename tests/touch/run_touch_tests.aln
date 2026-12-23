@@ -798,6 +798,7 @@
       "tests/touch/test_core_leaf_s.aln"
       "tests/touch/test_anim_leaf_s.aln"
       "tests/touch/test_ios_leaf_s.aln"
+      "tests/touch/ios_uikit_leaf_s_fixtures.aln"
       "tests/touch/ios_smoke_abi_emit.aln"
       "tests/touch/test_ios_smoke.aln"
       "tests/touch/test_jni_leaf_s.aln"
