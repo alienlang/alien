@@ -1131,7 +1131,8 @@
                     (append (xa-air-opt-ptw-fbox-prefix-selftest)
                       (append (xa-air-opt-split-and-guards-selftest)
                         (append (xa-air-opt-w4j-bitop-selftest)
-                          (append (xa-air-opt-w4j-c2-selftest) (xa-air-opt-w4j-c3-selftest)))))))))))))))
+                          (append (xa-air-opt-w4j-c2-selftest)
+                            (append (xa-air-opt-w4j-c3-selftest) (xa-air-opt-w9-cwclo-funcall-selftest))))))))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -9613,4 +9614,34 @@
             (xa-air-opt-licm-st-check sysv-ok "w4j-c3-sysv-15ymm-hoists-one-more")
             (xa-air-opt-licm-st-check a64-ok "w4j-c3-a64-wasm-14-cap-preserved")
             (xa-air-opt-licm-st-check w64-ok "w4j-c3-win64-6-cap-guards-spills"))
+      nil)))
+
+;; Wave 9 regression: verify `xa-air-cwclo-mod` devirtualizes a `def-` caller whose sole closure site is non-tail `call.rt rt_b_funcall`.
+(def xa-air-opt-w9-cwclo-funcall-selftest ()
+  (let* ((src (cat "(air-module module\n"
+                   "  (func mk ((n val)) -> (val) (attrs (effects alloc move hp) loop-opt)\n"
+                   "    (block entry ((n val)) (= (c val) (h.clo.new (sym lam0) n)) (ret c)))\n"
+                   "  (func loop1 ((f val) (i val) (acc val)) -> (val)\n"
+                   "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                   "    (block entry ((f val) (i val) (acc val)) (attrs loop-header)\n"
+                   "      (= (z val) (h.const (i 0))) (= (c b1) (h.num.eq i z)) (br c b_done b_step))\n"
+                   "    (block b_done () (ret acc))\n"
+                   "    (block b_step ()\n"
+                   "      (= (r val) (call.rt (sym rt_b_funcall) f i))\n"
+                   "      (= (one val) (h.const (i 1))) (= (ni val) (h.sub i one))\n"
+                   "      (= (na val) (h.add acc r)) (jump entry f ni na)))\n"
+                   "  (func main () -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                   "    (block entry ()\n"
+                   "      (= (v0 val) (h.const (i 7))) (= (cl val) (call (sym mk) v0))\n"
+                   "      (= (n val) (h.const (i 10))) (= (z val) (h.const (i 0)))\n"
+                   "      (= (r val) (call (sym loop1) cl n z)) (ret r)))\n"
+                   "  (func lam0 ((y val)) -> (val) (attrs (effects read alloc move hp trap))\n"
+                   "    (block entry ((y val))\n"
+                   "      (= (sc val) (l.clo.self)) (= (cap val) (l.load (type val) sc (i 36)))\n"
+                   "      (= (r val) (h.add y cap)) (ret r))))\n"))
+         (out (xa-air-cwclo-mod-text src))
+         (devirt-ok (and (fx< (string-find out "rt_b_funcall" 0) 0)
+                         (fx>= (string-find out "(call (sym __ipa_cwclo_0)" 0) 0))))
+    (xa-air-opt-licm-st-fails
+      (list (xa-air-opt-licm-st-check devirt-ok "w9-cwclo-nontail-funcall-devirt"))
       nil)))

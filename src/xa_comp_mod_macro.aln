@@ -2124,14 +2124,26 @@
           (if (fx= (car fr) 0)
             (xa-umac-fw-tl (nth 1 fr) (cons (cons (nth 2 fr) (cons (nth 3 fr) done)) (nth 4 fr)) (nth 5 fr) ctx st rtk)
             (xa-umac-fw-tl (nth 1 fr) (xa-umac-fw-wrap-mtop (nth 2 fr) done (nth 3 fr)) (nth 4 fr) ctx st rtk)))))
-    (let ((f (car todo)) (rem (cdr todo)))
+    (let ((f (car todo))
+          (rem (cdr todo)))
       (cond
         ((and (pairp f) (symbolp (car f)))
          (let ((hn (string-downcase (str (car f)))))
            (cond
-             ((or (equal hn "module") (equal hn "import") (equal hn "defmacro")
+             ((or (equal hn "module") (equal hn "import")
                   (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem"))
               nil)
+             ((equal hn "defmacro")
+              (cond
+                ((and (pairp (cdr f)) (symbolp (nth 1 f)) (xa-sb-has-p (string-downcase (str (nth 1 f))) (at ctx 1)))
+                 (xa-umac-fw-tl rem acc own ctx st tk))
+                ((and (xa-umac-mentions-fast-spine f nil (at ctx 6)) (fx>= (xa-ffi-list-len-loop f 0) 4))
+                 (let* ((lex (xa-umac-fw-bind-ps (nth 2 f) (map)))
+                        (r (xa-umac-fw-ev-list (cdr (cdr (cdr f))) lex ctx st nil)))
+                   (if (null r)
+                     nil
+                     (xa-umac-fw-tl rem (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc) own ctx (cdr r) tk))))
+                (t (xa-umac-fw-tl rem (cons f acc) own ctx st tk))))
              ((xa-sb-has-p hn (at ctx 1))
               (let ((r (xa-umac-fw-top-mac f 0 (xa-umac-fw-ctx own) ctx st)))
                 (if (null r)

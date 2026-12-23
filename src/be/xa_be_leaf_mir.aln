@@ -2607,12 +2607,6 @@
         (and (or (fx= op 5) (fx= op 6)) (xa-be-x64-peep-local-lbl-p (nth 2 ins)))
         (xa-be-x64-dtl-safe-op-p ins))))
 
-;; True when `ir` contains any dynamic running-count store `(142 5 -8 c)` (forbids merging non-trap `call` stubs).
-(def- xa-be-x64-csb-has-rc-p (xs) -> bool
-  (cond ((null xs) nil)
-        ((and (fx= (car (car xs)) 142) (equal (nth 1 (car xs)) 5) (equal (nth 2 (car xs)) -8)) t)
-        (t (xa-be-x64-csb-has-rc-p (cdr xs)))))
-
 ;; True when `iv[i]` is a noreturn trap `pause` (`op 75` immediately after `(9 noreturn-lbl)`, never a `l.spin-hint` pause).
 (def xa-be-x64-csb-trap-pause-p ((iv vec) (i i64)) -> bool
   (and (fx= (car (vec-ref iv i)) 75) (fx> i 0) (fx= (car (vec-ref iv (fx- i 1))) 9)
@@ -2637,10 +2631,10 @@
       (if bad nil (xa-be-x64-csb-key iv (fx+ s 1) e forbid (cons (xa-be-x64-dtl-norm ins) acc))))))
 
 ;; Scan `iv[0..n)` deduplicating identical non-fallthrough labeled cold stubs (including `call` stubs when `allow-call`).
-(def- xa-be-x64-csb-scan ((iv vec) (i i64) (n i64) prev-nf allow-call addr-m seen redir drop-m)
+(def- xa-be-x64-csb-scan ((iv vec) (i i64) (n i64) prev-nf allow-call addr-m (seen !map) (redir !map) (drop-m !map))
   (if (fx>= i n) (cons redir drop-m)
     (let* ((ins (vec-ref iv i)) (op (car ins)))
-      (if (and prev-nf (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has addr-m (nth 1 ins))))
+      (if (and prev-nf (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (or (null addr-m) (not (has addr-m (nth 1 ins)))))
         (let* ((clbl (nth 1 ins))
                (ej (xa-be-x64-csb-find-end iv (fx+ i 1) (let ((m (fx+ i 25))) (if (fx< m n) m n)) allow-call))
                (key (if (fx> ej i) (xa-be-x64-csb-key iv (fx+ i 1) ej clbl nil) nil))
@@ -2654,29 +2648,52 @@
         (let ((nf (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (xa-be-x64-csb-trap-pause-p iv i))))
           (xa-be-x64-csb-scan iv (fx+ i 1) n nf allow-call addr-m seen redir drop-m))))))
 
-;; Zero-alloc precheck: true when `ir` has `>= 2` non-fallthrough local labels eligible for cold-stub dedup.
-(def xa-be-x64-csb-has2-p (xs prev-nf prev-nr (cnt i64)) -> bool
+;; Insert local labels from `xs` into linear `!map` set `m`.
+(def- xa-be-x64-csb-addr-set (xs (m !map)) -> !map
+  (if (null xs) m (xa-be-x64-csb-addr-set (cdr xs) (put m (car xs) t))))
+
+;; Single-pass fused precheck over `xs` (caller verified `len >= 40`): checks `unsafe-ir` (aborts with `nil` when
+;; `chk-unsafe`), `>= 2` non-fallthrough local labels (bit 1), dynamic running-count `(142 5 -8 _)` (bit 2), and
+;; collects local-label non-branch address targets into `laddrs`. Returns `(cons flags laddrs)` or `nil`.
+(def- xa-be-x64-csb-precheck (xs prev-nf prev-nr (cnt i64) (has-rc i64) laddrs chk-unsafe)
   (if (null xs)
-    nil
+    (cons (fxor (if (fx>= cnt 2) 2 0) has-rc) laddrs)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
+        ((and chk-unsafe
+              (or (fx= op 60) (fx= op 47)
+                  (and (fx= op 70) (equal (nth 2 ins) 208))
+                  (and (fx= op 71) (equal (nth 1 ins) 208))
+                  (and (fx= op 9) (or (equal (nth 1 ins) "rt_catch_push") (equal (nth 1 ins) "rt_arena_enter")))))
+         nil)
         ((and prev-nf (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
-         (if (fx>= cnt 1) t (xa-be-x64-csb-has2-p (cdr xs) nil nil (fx+ cnt 1))))
+         (xa-be-x64-csb-precheck (cdr xs) nil nil (if (fx< cnt 2) (fx+ cnt 1) cnt) has-rc laddrs chk-unsafe))
         (t
-         (xa-be-x64-csb-has2-p (cdr xs)
-           (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (and prev-nr (fx= op 75)))
-           (and (fx= op 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins)))
-           cnt))))))
+         (let* ((rc1 (if (and (fx= has-rc 0) (fx= op 142) (equal (nth 1 ins) 5) (equal (nth 2 ins) -8)) 4 has-rc))
+                (la1 (cond
+                       ((or (fx= op 9) (fx= op 17) (fx= op 47))
+                        (let ((t1 (nth 1 ins))) (if (xa-be-x64-peep-local-lbl-p t1) (cons t1 laddrs) laddrs)))
+                       ((or (fx= op 15) (fx= op 16) (fx= op 180))
+                        (let ((t2 (nth 2 ins))) (if (xa-be-x64-peep-local-lbl-p t2) (cons t2 laddrs) laddrs)))
+                       (t laddrs)))
+                (nf (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (and prev-nr (fx= op 75))))
+                (nr (and (fx= op 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins)))))
+           (xa-be-x64-csb-precheck (cdr xs) nf nr cnt rc1 la1 chk-unsafe)))))))
+
+;; Run cold-stub dedup on prechecked `ir` with known `allow-call` and local-label address list `laddrs`.
+(def- xa-be-x64-dedup-cold-stubs-go (ir allow-call laddrs)
+  (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+         (addr-m (if (null laddrs) nil (xa-be-x64-csb-addr-set laddrs (map))))
+         (r (xa-be-x64-csb-scan iv 0 n nil allow-call addr-m (map) (map) (map))))
+    (if (fx= (map-len (car r)) 0) ir
+      (xa-be-x64-dtl-apply iv 0 n (car r) (map) (cdr r) (map) nil))))
 
 ;; Public O(N) MIR pass: deduplicate identical non-fallthrough cold stubs with 0 extra jumps (skips non-trap `call` on running-count fns).
 (def xa-be-x64-dedup-cold-stubs (ir)
-  (if (or (not (xa-be-x64-dtl-len-ge-p ir 40)) (not (xa-be-x64-csb-has2-p ir nil nil 0))) ir
-    (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
-           (allow-call (not (xa-be-x64-csb-has-rc-p ir)))
-           (addr-m (xa-be-x64-dts-addr-only ir (map)))
-           (r (xa-be-x64-csb-scan iv 0 n nil allow-call addr-m (map) (map) (map))))
-      (if (fx= (map-len (car r)) 0) ir
-        (xa-be-x64-dtl-apply iv 0 n (car r) (map) (cdr r) (map) nil)))))
+  (if (not (xa-be-x64-dtl-len-ge-p ir 40)) ir
+    (let ((pc (xa-be-x64-csb-precheck ir nil nil 0 0 nil nil)))
+      (if (fx= (fxand (car pc) 2) 0) ir
+        (xa-be-x64-dedup-cold-stubs-go ir (fx= (fxand (car pc) 4) 0) (cdr pc))))))
 
 ;; True when `ir` contains indirect jumps (`60`), jump-table label quads (`47`), or inline catch-stack ops (`gs:[208]`).
 (def xa-be-x64-dtl-unsafe-ir-p (xs) -> bool
@@ -2880,13 +2897,17 @@
                        (ir2 (xa-be-x64-cse-imm-regs ir2a)))
                   (car (xa-be-x64-hoist-imm-stores-st ir2 (cdr r1))))
                 (xa-be-x64-fwd-stack-reload ir)))
-         (need-dt (and (pairp ir3) (fx= (car (car ir3)) 0) (xa-be-x64-dtl-len-ge-p ir3 40)
-                       (or deep-p (xa-be-x64-csb-has2-p ir3 nil nil 0))))
-         (safe-dt (and need-dt (not (xa-be-x64-dtl-unsafe-ir-p ir3))))
-         (fn-lbl (if safe-dt (nth 1 (car ir3)) nil))
-         (rt-fn-p (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
-         (ir4 (if (and deep-p safe-dt (not rt-fn-p)) (xa-be-x64-merge-tails ir3 fn-lbl) ir3)))
-    (if safe-dt (xa-be-x64-dedup-cold-stubs ir4) ir4)))
+         (pc (if (and (pairp ir3) (fx= (car (car ir3)) 0) (xa-be-x64-dtl-len-ge-p ir3 40))
+               (xa-be-x64-csb-precheck ir3 nil nil 0 0 nil t) nil)))
+    (if (or (null pc) (and (not deep-p) (fx= (fxand (car pc) 2) 0)))
+      ir3
+      (let* ((fn-lbl (nth 1 (car ir3)))
+             (rt-fn-p (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
+             (ir4 (if (and deep-p (not rt-fn-p)) (xa-be-x64-merge-tails ir3 fn-lbl) ir3)))
+        (cond
+          ((not (eq ir4 ir3)) (xa-be-x64-dedup-cold-stubs ir4))
+          ((fx= (fxand (car pc) 2) 0) ir3)
+          (t (xa-be-x64-dedup-cold-stubs-go ir3 (fx= (fxand (car pc) 4) 0) (cdr pc))))))))
 
 ;; Swap 2-address `(1 rB rA); (34|35|36 rB k); (23|24|25|26|27 rB rA); [0..1 indep add/sub/lea]; (1 rA rB)` ->
 ;; `(1 rB rA); (34|35|36 rA k); (23|24|25|26|27 rA rB); [indep]` when `rB` is dead after `(1 rA rB)`.

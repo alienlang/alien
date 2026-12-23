@@ -472,22 +472,34 @@
                             (list (car bpr) (cdr bpr) (if (null erecs) nil (xa-pgo-bind-exp-edges erecs (xa-pgo-cfg-edge-idx rpo nil "" 0 0 blocks blkidx rr cmv (map)) cc pc nil))))))
                    (bw0 (nth 0 t12)) (expl (nth 2 t12)) (t3 (xa-pgo-tier3-loop rpo 0 blocks blkidx pgo (fx= (map-len bw0) 0) bw0 (nth 1 t12) nil (map))))
               (if (and (fx= (map-len (nth 0 t3)) 0) (null expl) (null (nth 2 t3))) nil (vec (nth 0 t3) (nth 1 t3) expl (nth 2 t3))))))))))
+;; Read projected PGO block weight for `bid` from dense `!i64-vec` or sparse `!map` (`-1` when absent).
+(def- xa-pgo-bw-get (bv (bid i64)) -> i64
+  (cond ((fx< bid 0) -1)
+        ((i64-vecp bv) (if (fx< bid (i64-vec-len bv)) (i64-vec-ref bv bid) -1))
+        ((mapp bv) (let ((w (get bv bid))) (if (null w) -1 w)))
+        (t -1)))
 ;; Linear `!i64-vec` projection of matched block weights onto post-legalization candidate `air-fn` (`O(B)`).
-(def- xa-pgo-proj-blks (blocks (i i64) (nb i64) bw-nm (bv !i64-vec) n2i) (if (fx>= i nb) (cons bv n2i) (let* ((bn (str (xa-air-blk-name (vec-ref blocks i)))) (w (get bw-nm bn))) (xa-pgo-proj-blks blocks (fx+ i 1) nb bw-nm (if (null w) bv (i64-vec-set bv i w)) (put n2i bn i)))))
+(def- xa-pgo-proj-blks (blocks (i i64) (nb i64) bw-nm (bv !i64-vec) (n2i !map)) (if (fx>= i nb) (cons bv n2i) (let* ((bn0 (xa-air-blk-name (vec-ref blocks i))) (bn (if (stringp bn0) bn0 (str bn0))) (w (get bw-nm bn))) (xa-pgo-proj-blks blocks (fx+ i 1) nb bw-nm (if (null w) bv (i64-vec-set bv i w)) (put n2i bn i)))))
+;; Sparse `!map` fallback projection of matched block weights for Stage-0 or functions above the dense cap (`O(B)`).
+(def- xa-pgo-proj-blks-m (blocks (i i64) (nb i64) bw-nm (bm !map) (n2i !map)) (if (fx>= i nb) (cons bm n2i) (let* ((bn0 (xa-air-blk-name (vec-ref blocks i))) (bn (if (stringp bn0) bn0 (str bn0))) (w (get bw-nm bn))) (xa-pgo-proj-blks-m blocks (fx+ i 1) nb bw-nm (if (null w) bm (put bm i w)) (put n2i bn i)))))
 ;; Project flat `(u-nm . (v-nm . w))` edge list onto post-legalization candidate block IDs in `O(E)` (zero `map-keys`).
-(def- xa-pgo-proj-elist (el n2i acc) (if (null el) acc (let* ((e (car el)) (uid (get n2i (car e))) (vp (cdr e)) (vid (if (null uid) nil (get n2i (car vp))))) (xa-pgo-proj-elist (cdr el) n2i (if (or (null uid) (null vid)) acc (put acc uid (put (or (get acc uid) (map)) vid (cdr vp))))))))
+(def- xa-pgo-proj-elist (el n2i (acc !map)) -> !map (if (null el) acc (let* ((e (car el)) (uid (get n2i (car e))) (vp (cdr e)) (vid (if (null uid) nil (get n2i (car vp))))) (xa-pgo-proj-elist (cdr el) n2i (if (or (null uid) (null vid)) acc (put acc uid (put (or (get acc uid) (map)) vid (cdr vp))))))))
 ;; Project `fn-pgo` onto candidate `air-fn`, returning `nil` on `_bmi2_disp` candidates (Section 2.2).
 (def xa-pgo-project-fn-pgo (fn-pgo air-fn)
   (if (null fn-pgo) nil
     (let* ((blocks (xa-air-fn-blocks air-fn)) (nb (vec-len blocks)))
       (if (or (fx<= nb 0) (equal (str (xa-air-blk-name (vec-ref blocks 0))) "_bmi2_disp")) nil
-        (let* ((pr (xa-pgo-proj-blks blocks 0 nb (at fn-pgo 0) (i64-vec-make nb -1) (map))) (n2i (cdr pr))) (vec (car pr) (at fn-pgo 1) (xa-pgo-proj-elist (at fn-pgo 2) n2i (map)) (xa-pgo-proj-elist (at fn-pgo 3) n2i (map))))))))
+        (let* ((pr (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb))
+                     (xa-pgo-proj-blks blocks 0 nb (at fn-pgo 0) (i64-vec-make nb -1) (map))
+                     (xa-pgo-proj-blks-m blocks 0 nb (at fn-pgo 0) (map) (map))))
+               (n2i (cdr pr)))
+          (vec (car pr) (at fn-pgo 1) (xa-pgo-proj-elist (at fn-pgo 2) n2i (map)) (xa-pgo-proj-elist (at fn-pgo 3) n2i (map))))))))
 ;; Consumer 2 helpers: saturating RA add (`W_CAP = 2^29 = 536870912`) & block scale (`<= 200000`, Section 5.2).
 (def- xa-pgo-ra-sat-add (a b) (if (or (fx>= a 536870912) (fx>= b 536870912) (fx> b (fx- 536870912 a))) 536870912 (fx+ a b)))
 ;; Scale RA block weight `bw` (structural cold `blk[2]` stays `1`; hot clamped at `200000`; gated on `fmax >= 4`).
 (def- xa-pgo-ra-blk-scale (cand-pgo blk bid bw)
   (cond ((not (null (vec-ref blk 2))) 1) ((null cand-pgo) bw)
-        (t (let* ((bv (at cand-pgo 0)) (fmax (at cand-pgo 1)) (wb (if (and (fx>= bid 0) (fx< bid (i64-vec-len bv))) (i64-vec-ref bv bid) -1)))
+        (t (let* ((fmax (at cand-pgo 1)) (wb (xa-pgo-bw-get (at cand-pgo 0) bid)))
              (cond ((or (fx< wb 0) (fx< fmax 4)) bw) ((fx>= wb (fx- fmax 1)) (let ((s (fxshl bw 2))) (if (fx> s 200000) 200000 s)))
                    ((fx>= wb (fx- fmax 3)) (let ((s (fxshl bw 1))) (if (fx> s 200000) 200000 s))) ((fx= wb 0) (let ((s (fxshr bw 2))) (if (fx< s 1) 1 s))) (t bw))))))
 ;; Saturating dense RA vreg weight add into `!i64-vec` `wm`.
@@ -499,10 +511,14 @@
   (cond ((pairp ps) (let ((p (car ps))) (xa-pgo-ra-wv-ecs ecs (cdr ps) delta (if (fx= (car p) (cdr p)) wm (xa-pgo-ra-wv-add (car p) delta (xa-pgo-ra-wv-add (cdr p) delta wm)))))) ((null ecs) wm) (t (xa-pgo-ra-wv-ecs (cdr ecs) (nth 1 (car ecs)) delta wm))))
 ;; PGO-scaled saturating dense RA block weight pass (`W_CAP = 2^29`, `pbw <= 2^29`).
 (def xa-pgo-ra-wv-blks-c (ord blks dv sp x64-p cand-pgo ms (i i64) (nm i64) (bw i64) (wm !i64-vec) pcands) -> !i64-vec
-  (cond ((fx< i nm) (let* ((mi (vec-ref ms i)) (us (vec-ref mi 1)) (ds (vec-ref mi 2)) (np (if (and x64-p (null us) (pairp ds) (null (cdr ds)) (equal (vec-ref mi 0) "l.add")) (cons (vec-ref (car ds) 1) pcands) pcands)))
+  (cond ((fx< i nm) (let* ((mi (vec-ref ms i)) (us (vec-ref mi 1)) (ds (vec-ref mi 2))
+                           (np (if (and x64-p (null us) (pairp ds) (null (cdr ds))
+                                        (let ((op (vec-ref mi 0))) (and (stringp op) (fx= (len op) 5) (equal op "l.add"))))
+                                 (cons (vec-ref (car ds) 1) pcands) pcands)))
            (xa-pgo-ra-wv-blks-c ord blks dv sp x64-p cand-pgo ms (fx+ i 1) nm bw (xa-pgo-ra-wv-xs ds t bw (xa-pgo-ra-wv-xs us t bw wm)) np)))
         ((not (null ms)) (let* ((blk (vec-ref blks (car ord))) ((w1 !i64-vec) (xa-pgo-ra-wv-ecs (vec-ref blk 6) nil bw wm)) (tm (if (fx>= nm 2) (vec-ref ms (fx- nm 1)) nil))
-                (tus (if (and (not (null tm)) (equal (vec-ref tm 0) "br")) (vec-ref tm 1) nil)) (cv (if (and (pairp tus) (null (cdr tus))) (vec-ref (car tus) 1) -1))
+                (tus (if (and (not (null tm)) (let ((to (vec-ref tm 0))) (and (stringp to) (fx= (len to) 2) (equal to "br")))) (vec-ref tm 1) nil))
+                (cv (if (and (pairp tus) (null (cdr tus))) (vec-ref (car tus) 1) -1))
                 (np (if (and (numberp cv) (fx>= cv 0) (xa-air-ra-fused-cmp-def-p (vec-ref ms (fx- nm 2)) cv)) (cons (cons cv bw) pcands) pcands)))
            (xa-pgo-ra-wv-blks-c (cdr ord) blks dv sp x64-p cand-pgo nil 0 0 0 w1 np)))
         ((null ord) (xa-air-ra-wv-post-apply (reverse pcands) wm))
@@ -748,17 +764,17 @@
 (def- xa-pgo-band-of (w) (cond ((null w) 1) ((fx> w 0) 2) (t 0)))
 ;; Resolve `(vec band score prov_tier)` (`prov_tier`: `2 = e`, `1 = syn`, `0 = bw`, neutral `(vec 1 0 0)`).
 (def xa-pgo-succ-pref (cand-pgo u v)
-  (let* ((eu (get (at cand-pgo 2) u)) (ev (if (null eu) nil (get eu v))) (su (get (at cand-pgo 3) u)) (sv (if (null su) nil (get su v))) (bv (at cand-pgo 0)) (wb (if (and (fx>= v 0) (fx< v (i64-vec-len bv))) (i64-vec-ref bv v) -1)))
+  (let* ((eu (get (at cand-pgo 2) u)) (ev (if (null eu) nil (get eu v))) (su (get (at cand-pgo 3) u)) (sv (if (null su) nil (get su v))) (wb (xa-pgo-bw-get (at cand-pgo 0) v)))
     (cond ((not (null ev)) (vec (xa-pgo-band-of ev) ev 2)) ((not (null sv)) (vec (xa-pgo-band-of sv) sv 1)) ((and (fx>= wb 0) (fx>= (at cand-pgo 1) 4)) (vec (xa-pgo-band-of wb) wb 0)) (t (vec 1 0 0)))))
 ;; True iff `hot-ord` carries at least one distinguishing PGO hint (Section 5.3.C).
 (def- xa-pgo-hot-has-hint-p (ord cand-pgo)
-  (if (null ord) nil (let* ((u (car ord)) (bv (at cand-pgo 0))) (if (or (has (at cand-pgo 2) u) (has (at cand-pgo 3) u) (and (fx>= (at cand-pgo 1) 4) (fx< u (i64-vec-len bv)) (fx>= (i64-vec-ref bv u) 0))) t (xa-pgo-hot-has-hint-p (cdr ord) cand-pgo)))))
+  (if (null ord) nil (let* ((u (car ord))) (if (or (has (at cand-pgo 2) u) (has (at cand-pgo 3) u) (and (fx>= (at cand-pgo 1) 4) (fx>= (xa-pgo-bw-get (at cand-pgo 0) u) 0))) t (xa-pgo-hot-has-hint-p (cdr ord) cand-pgo)))))
 ;; True when `bid` appears within the first `k` elements of `xs` (mirrors stock 8-block nearby search).
 (def- xa-pgo-in-k-p (xs bid k) (cond ((or (null xs) (fx<= k 0)) nil) ((fx= (car xs) bid) t) (t (xa-pgo-in-k-p (cdr xs) bid (fx- k 1)))))
 ;; Reserve mutually-disjoint `(head, body, exit)` loop triples matching stock `xa-air-opt-loop-layout` + `-body` (`O(B)`).
 (def- xa-pgo-reserve-triples (ord blocks bmap cand-pgo resm)
   (if (null ord) resm
-    (let* ((h (car ord)) (rem (cdr ord)) (bv (at cand-pgo 0)) (h-cold (and (fx>= (at cand-pgo 1) 4) (fx< h (i64-vec-len bv)) (fx= (i64-vec-ref bv h) 0)))
+    (let* ((h (car ord)) (rem (cdr ord)) (h-cold (and (fx>= (at cand-pgo 1) 4) (fx= (xa-pgo-bw-get (at cand-pgo 0) h) 0)))
            (blk (vec-ref blocks h)) (hat (xa-air-blk-attrs blk)) (tm (xa-air-blk-term blk)))
       (if (or (fx<= h 0) h-cold (has resm h) (not (pairp hat)) (not (xa-air-v-has-attr-p hat "loop-header")) (xa-air-v-has-attr-p hat "cold") (xa-air-v-has-attr-p hat "handler") (null tm) (not (equal (str (xa-air-term-op tm)) "br")))
         (xa-pgo-reserve-triples rem blocks bmap cand-pgo resm)
@@ -790,7 +806,7 @@
 ;; Partition `hot-ord` into non-demoted `nhot` and PGO-cold `pcold` (exempting entry `0` and loop triples).
 (def- xa-pgo-split-pgo-cold (hot-ord cand-pgo resm h-acc c-acc)
   (if (null hot-ord) (cons (reverse h-acc) (reverse c-acc))
-    (let* ((b (car hot-ord)) (bv (at cand-pgo 0)) (w (if (and (fx>= b 0) (fx< b (i64-vec-len bv))) (i64-vec-ref bv b) -1)))
+    (let* ((b (car hot-ord)) (w (xa-pgo-bw-get (at cand-pgo 0) b)))
       (if (and (not (fx= b 0)) (not (has resm b)) (fx= w 0) (fx>= (at cand-pgo 1) 4)) (xa-pgo-split-pgo-cold (cdr hot-ord) cand-pgo resm h-acc (cons b c-acc)) (xa-pgo-split-pgo-cold (cdr hot-ord) cand-pgo resm (cons b h-acc) c-acc)))))
 ;; Index list elements `xs` to their `0..n-1` positions in HAMT map `m`.
 (def- xa-pgo-pos-map (xs i m) (if (null xs) m (xa-pgo-pos-map (cdr xs) (fx+ i 1) (put m (car xs) i))))
@@ -834,7 +850,7 @@
       (xa-pgo-wasm-rel (cdr vs) u ind1
         (if (fx= d 0) (let* ((sc (get parents v)) (cb (if (and (not (null (get cold v))) (null (get dsuccs v))) 1 0))
                (item (if (null cand-pgo) (vec cb 1 0 0 v)
-                       (let* ((ev (get em2 v)) (sv (get sm2 v)) (bv (at cand-pgo 0)) (bid (vec-ref rpo-vec v)) (wb (if (and (fx>= bid 0) (fx< bid (i64-vec-len bv))) (i64-vec-ref bv bid) -1)))
+                       (let* ((ev (get em2 v)) (sv (get sm2 v)) (bid (vec-ref rpo-vec v)) (wb (xa-pgo-bw-get (at cand-pgo 0) bid)))
                          (cond ((not (null ev)) (vec cb (xa-pgo-band-of ev) ev 2 v)) ((not (null sv)) (vec cb (xa-pgo-band-of sv) sv 1 v)) ((and (fx>= wb 0) (fx>= (at cand-pgo 1) 4)) (vec cb (xa-pgo-band-of wb) wb 0 v)) (t (vec cb 1 0 0 v)))))))
           (put ready sc (xa-pgo-sh-merge-l (get ready sc) (vec item nil nil) nil))) ready)
         parents cold dsuccs cand-pgo rpo-vec em2 sm2))))
@@ -2364,11 +2380,12 @@
        (or (xa-word-rt-f64-p rn) (equal rn "rt_b_bytes_u64_at") (equal rn "rt_b_bytes_i64_at")
            (and ext-p (xa-word-rt-fix-p rn)))))
 
-;; True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper.
+;; True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper (zero `str` alloc).
 (def- xa-air-sroa-insts-bytes-rt-p ((insts vec) (i i64) (n i64) ext-p)
   (if (fx>= i n) nil
-    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
-      (if (and (equal op "call.rt") (xa-air-sroa-bytes-rt-name-p (xa-air-v-callee-name (xa-air-inst-args ins)) ext-p))
+    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)))
+      (if (and (or (eq op0 'call.rt) (and (stringp op0) (fx= (len op0) 7) (fx= (byte op0 0) 99) (equal op0 "call.rt")))
+               (xa-air-sroa-bytes-rt-name-p (xa-air-v-callee-name (xa-air-inst-args ins)) ext-p))
         t
         (xa-air-sroa-insts-bytes-rt-p insts (fx+ i 1) n ext-p)))))
 

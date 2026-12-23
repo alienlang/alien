@@ -1609,63 +1609,69 @@
 (def- xa-air-r1-mem-i64-p ((b i64) xs)
   (cond ((null xs) nil) ((fx= (car xs) b) t) (t (xa-air-r1-mem-i64-p b (cdr xs)))))
 
-;; Track up to 4 distinct using blocks per var (capped at `'many` beyond 4).
-(def- xa-air-r1-mark-use (v (b i64) um)
-  (let ((cur (get um v)))
-    (cond
-      ((null cur) (put um v (list b)))
-      ((or (eq cur 'many) (xa-air-r1-mem-i64-p b cur)) um)
-      ((fx< (xa-list-len cur) 4) (put um v (cons b cur)))
-      (t (put um v 'many)))))
+;; Track up to 4 distinct using blocks per var (capped at `'many` beyond 4) in linear `!map` `um`.
+;; When `filt` is non-nil, ignore vars absent from `filt`; when `cold-m` is non-nil, non-cold use marks `'many`.
+(def- xa-air-r1-mark-use (v (b i64) filt cold-m (um !map)) -> !map
+  (if (and (not (null filt)) (not (has filt v))) um
+    (let ((cur (get um v)))
+      (cond
+        ((eq cur 'many) um)
+        ((and (not (null cold-m)) (not (has cold-m b))) (put um v 'many))
+        ((null cur) (put um v (list b)))
+        ((xa-air-r1-mem-i64-p b cur) um)
+        ((fx< (xa-list-len cur) 4) (put um v (cons b cur)))
+        (t (put um v 'many))))))
 
-(def- xa-air-r1-mark-bargs (as (b i64) um)
+;; Record var uses from block-arg list `as` in block `b` into linear `!map` `um`.
+(def- xa-air-r1-mark-bargs (as (b i64) filt cold-m (um !map)) -> !map
   (if (null as) um
     (let ((a (car as)))
-      (xa-air-r1-mark-bargs (cdr as) b
-        (if (eq (xa-air-v-op-tag a) 'var) (xa-air-r1-mark-use (xa-air-v-op-arg1 a) b um) um)))))
-
-(def- xa-air-r1-mark-ops (as (b i64) um)
+      (xa-air-r1-mark-bargs (cdr as) b filt cold-m
+        (if (eq (xa-air-v-op-tag a) 'var) (xa-air-r1-mark-use (xa-air-v-op-arg1 a) b filt cold-m um) um)))))
+;; Record var uses across operand list `as` (including `blk-ref`/`sw-arm` args) in block `b` into `um`.
+(def- xa-air-r1-mark-ops (as (b i64) filt cold-m (um !map)) -> !map
   (if (null as) um
     (let* ((a (car as)) (tg (xa-air-v-op-tag a)))
       (cond
-        ((eq tg 'var) (xa-air-r1-mark-ops (cdr as) b (xa-air-r1-mark-use (xa-air-v-op-arg1 a) b um)))
-        ((eq tg 'blk-ref) (xa-air-r1-mark-ops (cdr as) b (xa-air-r1-mark-bargs (xa-air-v-op-arg2 a) b um)))
+        ((eq tg 'var) (xa-air-r1-mark-ops (cdr as) b filt cold-m (xa-air-r1-mark-use (xa-air-v-op-arg1 a) b filt cold-m um)))
+        ((eq tg 'blk-ref) (xa-air-r1-mark-ops (cdr as) b filt cold-m (xa-air-r1-mark-bargs (xa-air-v-op-arg2 a) b filt cold-m um)))
         ((eq tg 'sw-arm)
          (let ((br (xa-air-v-op-arg2 a)))
-           (xa-air-r1-mark-ops (cdr as) b
-             (if (eq (xa-air-v-op-tag br) 'blk-ref) (xa-air-r1-mark-bargs (xa-air-v-op-arg2 br) b um) um))))
-        (t (xa-air-r1-mark-ops (cdr as) b um))))))
-
-(def- xa-air-r1-uses-insts ((insts vec) (i i64) (n i64) (b i64) um)
+           (xa-air-r1-mark-ops (cdr as) b filt cold-m
+             (if (eq (xa-air-v-op-tag br) 'blk-ref) (xa-air-r1-mark-bargs (xa-air-v-op-arg2 br) b filt cold-m um) um))))
+        (t (xa-air-r1-mark-ops (cdr as) b filt cold-m um))))))
+;; Record var uses across instruction vector `insts[i..n)` in block `b` into linear `!map` `um`.
+(def- xa-air-r1-uses-insts ((insts vec) (i i64) (n i64) (b i64) filt cold-m (um !map)) -> !map
   (if (fx>= i n) um
-    (xa-air-r1-uses-insts insts (fx+ i 1) n b (xa-air-r1-mark-ops (xa-air-inst-args (vec-ref insts i)) b um))))
-
-(def xa-air-r1-uses-blks ((blocks vec) (b i64) (nb i64) um)
+    (xa-air-r1-uses-insts insts (fx+ i 1) n b filt cold-m (xa-air-r1-mark-ops (xa-air-inst-args (vec-ref insts i)) b filt cold-m um))))
+;; Record var uses across `blocks[b..nb)` restricted to `filt` (when non-nil) and marking `cold-m` uses into `um`.
+(def xa-air-r1-uses-filt-blks ((blocks vec) (b i64) (nb i64) filt cold-m (um !map)) -> !map
   (if (fx>= b nb) um
     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (um1 (xa-air-r1-uses-insts insts 0 (vec-len insts) b um))
-           (um2 (if (null tm) um1 (xa-air-r1-mark-ops (xa-air-term-args tm) b um1))))
-      (xa-air-r1-uses-blks blocks (fx+ b 1) nb um2))))
-
+           ((um1 !map) (xa-air-r1-uses-insts insts 0 (vec-len insts) b filt cold-m um))
+           ((um2 !map) (if (null tm) um1 (xa-air-r1-mark-ops (xa-air-term-args tm) b filt cold-m um1))))
+      (xa-air-r1-uses-filt-blks blocks (fx+ b 1) nb filt cold-m um2))))
 ;; Never sink `l.sext`/`l.zext` away from their producing `l.load`/`l.loadx` (preserves fused `movslq`/`movzbl`).
 (def xa-air-r1-pure-sink-op-p (op)
-  (or (equal op "l.add") (equal op "l.sub") (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.shl")
-      (equal op "l.sar") (equal op "l.shr") (equal op "l.trunc") (equal op "l.fix.word") (equal op "h.const")))
-
+  (and (stringp op)
+       (case (len op)
+         (4 (equal op "l.or"))
+         (5 (case (byte op 2) (97 (or (equal op "l.add") (equal op "l.and"))) (115 (or (equal op "l.sub") (equal op "l.shl") (equal op "l.sar") (equal op "l.shr"))) (120 (equal op "l.xor")) (else nil)))
+         (7 (case (byte op 0) (108 (equal op "l.trunc")) (104 (equal op "h.const")) (else nil)))
+         (10 (equal op "l.fix.word"))
+         (else nil))))
 ;; True when no var operand of `as` has GC-managed `val` type (safe to sink across any block without extending GC roots).
 (def xa-air-r1-no-val-args-p (as vt)
   (cond
     ((null as) t)
-    ((and (eq (xa-air-v-op-tag (car as)) 'var) (equal (str (xa-air-v-val-type (xa-air-v-op-arg1 (car as)) vt)) "val")) nil)
+    ((and (eq (xa-air-v-op-tag (car as)) 'var)
+          (let ((ty (xa-air-v-val-type (xa-air-v-op-arg1 (car as)) vt)))
+            (or (eq ty 'val) (and (stringp ty) (fx= (len ty) 3) (equal ty "val"))))) nil)
     (t (xa-air-r1-no-val-args-p (cdr as) vt))))
-
-;; True when instruction `ins` is a pinned op (such as `h.refine`) that must stay in the leading prefix of its block.
+;; True when instruction `ins` is a pinned op (`h.refine` is the sole AIR op with flag bit 4).
 (def xa-air-r1-pinned-inst-p (ins)
-  (let* ((op (xa-air-inst-op ins)) (opstr (if (stringp op) op (str op))))
-    (if (equal opstr "h.refine")
-      t
-      (let ((info (xa-air-op-info opstr)))
-        (and (not (null info)) (not (fx= (fxand (nth 5 info) 4) 0)))))))
+  (let ((op (xa-air-inst-op ins)))
+    (or (eq op 'h.refine) (and (stringp op) (fx= (len op) 8) (fx= (byte op 0) 104) (equal op "h.refine")))))
 
 ;; Strictly tail-recursive check whether variable name `dn` appears in fact S-expression worklist `wl`.
 (def- xa-air-r1-sexp-has-var-wl (wl dn)
@@ -1778,7 +1784,7 @@
         (t (xa-air-r1-sink-scan-blk insts (fx- i 1) b cold-m um frefs vt taken sink-m csub-m sunk-from (cons ins kept) chg))))))
 
 ;; Map each cold block `b` to its pinned-prefix var-set (or `t` when it has no leading pinned op).
-(def- xa-air-r1-cold-set ((blocks vec) (b i64) (nb i64) m)
+(def- xa-air-r1-cold-set ((blocks vec) (b i64) (nb i64) (m !map)) -> !map
   (if (fx>= b nb) m
     (let* ((blk (vec-ref blocks b)) (is-c (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")))
       (xa-air-r1-cold-set blocks (fx+ b 1) nb
@@ -1842,13 +1848,16 @@
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (vt (xa-air-fn-valtbl fn))
          (cold-m (xa-air-r1-cold-set blocks 0 nb (map))))
     (if (fx= (map-len cold-m) 0) fn
-      (let* ((pri (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn))) (rpo (nth 1 pri)))
-        (if (not (fx= (xa-list-len rpo) nb)) fn
-          (let* ((um (xa-air-r1-uses-blks blocks 0 nb (map)))
-                 (frefs (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))))
-                 (r (xa-air-r1-sink-blks blocks (reverse rpo) cold-m um frefs vt (map) (map) (map) (map) (map) nil)))
-            (if (not (nth 3 r)) fn
-              (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))))
+      (let ((cands (xa-air-r1-cold-cands blocks 0 nb cold-m vt (map))))
+        (if (fx= (map-len cands) 0) fn
+          (let ((um (xa-air-r1-uses-filt-blks blocks 0 nb cands cold-m (map))))
+            (if (not (map-fold (lambda (acc _k v) (or acc (pairp v))) nil um)) fn
+              (let* ((pri (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn))) (rpo (nth 1 pri)))
+                (if (not (fx= (xa-list-len rpo) nb)) fn
+                  (let* ((frefs (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))))
+                         (r (xa-air-r1-sink-blks blocks (reverse rpo) cold-m um frefs vt (map) (map) (map) (map) (map) nil)))
+                    (if (not (nth 3 r)) fn
+                      (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))))))))
 
 (def xa-air-opt-r1-sink-cold-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
@@ -2011,7 +2020,7 @@
 (def xa-air-opt-r1-bce-win-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
-      (if (fx< nb 3) fn
+      (if (or (fx< nb 3) (not (xa-air-r1-has-ult-br-p blocks 0 nb))) fn
         (let* ((blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
                (idom (cdr (xa-air-opt-blks-rpo-idom blocks blkidx)))
                (len-m (xa-air-bp-objlen-def-blk blocks 0 nb vt (map)))

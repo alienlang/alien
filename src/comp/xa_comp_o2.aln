@@ -988,32 +988,31 @@
         (let ((hit (xa-o2-case-find-loop k cls)))
           (if (null hit) (cons hd (cons keye cls)) (xa-mac-mk-progn (cdr hit))))))))
 
-;; Entry point for `-O2` bottom-up call simplification, bypassing non-special calls when the head is shadowed.
+;; Dispatches bottom-up `-O2` simplifications across `if`, `and`, `or`, `eq`, `fx*` folding, SRA, and slice fusion via O(1) symbol `case`.
 (def xa-o2-simplify-call (hd args shad)
-  (let ((hn (str hd)))
-    (if (and (null (equal hn "if")) (null (equal hn "and")) (null (equal hn "or")) (xa-o2-shadowed-p hn shad))
-      (cons hd args)
-      (xa-o2-simplify-call-core hd args shad))))
-
-;; Dispatches bottom-up `-O2` simplifications across `if`, `and`, `or`, `eq`, `fx*` folding, SRA, and slice fusion.
-(def- xa-o2-simplify-call-core (hd args shad)
-  (let* ((hn (str hd))
-         (argc (xa-list-len args)))
-    (cond
-      ((equal hn "if") (xa-o2-simplify-if hd args argc shad))
-      ((equal hn "and") (xa-o2-simplify-and args shad))
-      ((equal hn "or") (xa-o2-simplify-or args shad))
-      ((xa-avl-get hn shad) (cons hd args))
-      ((equal hn "eq") (xa-o2-simplify-eq hd args argc shad))
-      ((and (equal argc 2)
-         (or (equal hn "fx+") (equal hn "fx-") (equal hn "fx*") (equal hn "fx<") (equal hn "fx>") (equal hn "fx<=")
-           (equal hn "fx>=") (equal hn "fx=") (equal hn "fxand") (equal hn "fxor") (equal hn "fxxor")
-           (equal hn "fxshl") (equal hn "fxshr")))
-       (xa-o2-simplify-fx2 hd hn (car args) (nth 1 args) shad))
-      ((or (equal hn "car") (equal hn "cdr") (equal hn "vec-ref") (equal hn "at") (equal hn "vec-len")
-         (equal hn "len") (equal hn "__xa_raw_f64_ref") (equal hn "__xa_raw_i64_ref"))
-       (xa-o2-simplify-sra hd hn args argc shad))
-      (t (xa-o2-simplify-slice-call hd hn args argc shad)))))
+  (case hd
+    (if (xa-o2-simplify-if hd args (xa-list-len args) shad))
+    (and (xa-o2-simplify-and args shad))
+    (or (xa-o2-simplify-or args shad))
+    (eq (if (xa-o2-shadowed-p "eq" shad) (cons hd args) (xa-o2-simplify-eq hd args (xa-list-len args) shad)))
+    ((fx+ fx- fx* fx< fx> fx<= fx>= fx= fxand fxor fxxor fxshl fxshr)
+     (let ((hn (str hd)))
+       (if (or (xa-o2-shadowed-p hn shad) (not (and (pairp args) (pairp (cdr args)) (null (cddr args)))))
+         (cons hd args)
+         (xa-o2-simplify-fx2 hd hn (car args) (cadr args) shad))))
+    ((car cdr vec-ref at vec-len len)
+     (let ((hn (str hd)))
+       (if (xa-o2-shadowed-p hn shad) (cons hd args) (xa-o2-simplify-sra hd hn args (xa-list-len args) shad))))
+    ((slice-to-symbol sym slice-to-string str map-get get slice-eq)
+     (let ((hn (str hd)))
+       (if (xa-o2-shadowed-p hn shad) (cons hd args) (xa-o2-simplify-slice-call hd hn args (xa-list-len args) shad))))
+    (else
+     (let ((hn (str hd)))
+       (if (and (fx= (len hn) 16) (fx= (byte hn 0) 95)
+                (or (equal hn "__xa_raw_f64_ref") (equal hn "__xa_raw_i64_ref"))
+                (not (xa-o2-shadowed-p hn shad)))
+         (xa-o2-simplify-sra hd hn args (xa-list-len args) shad)
+         (cons hd args))))))
 
 ;; Lowers `(mv-let (v1 ... vn) (values e1 ... en) body...)` with matching arity directly into a plain `let`.
 (def xa-o2-simplify-mvlet (vars prod body)

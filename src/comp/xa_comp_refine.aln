@@ -1616,12 +1616,106 @@
         ((equal k 2) (xa-ref-qq-eval (nth 1 fr) (nth 2 fr) (nth 3 fr) rtab tnames (nth 4 fr) (cons (list 3 val) rem)))
         ((equal k 3) (xa-ref-lam-cont (cons (nth 1 fr) val) rtab tnames rem))
         (t (xa-ref-lam-cont (list (nth 1 fr) val) rtab tnames rem))))))
+;; True when symbol `s` (case-insensitive) names one of the 8 container write/merge builtins (tags 1..4 in `opm`).
+(def- xa-ref-wr-op-sym-p (s) -> bool
+  (if (not (and (symbolp s) (not (null s)))) nil
+    (let* ((nm (xa-ref-low s)) (ln (len nm)))
+      (case ln
+        (3 (equal nm "put"))
+        (7 (or (equal nm "vec-set") (equal nm "map-put")))
+        (8 (or (equal nm "vec-push") (equal nm "pvec-set")))
+        (9 (or (equal nm "pvec-push") (equal nm "map-merge")))
+        (10 (equal nm "vec-append"))
+        (else nil)))))
+
+;; Fast conservative single-pass textual gate for `xa-ref-wr-body`: returns `(has-write . has-binder)` across all pairs.
+(def xa-ref-wr-scan-body (stk (n i64) hw hb)
+  (cond
+    ((and hw hb) (cons t t))
+    ((null stk) (cons hw hb))
+    ((fx> n 200000) (cons t t))
+    ((pairp (car stk))
+     (let ((x (car stk)) (rem (cdr stk)))
+       (if (not (and (symbolp (car x)) (not (null (car x)))))
+         (xa-ref-wr-scan-body (xa-ref-push-list x rem) (fx+ n 1) hw hb)
+         (let* ((hd (car x)) (hs (xa-ref-low hd)) (hl (len hs))
+                (hw1 (or hw (xa-ref-wr-op-sym-p hd)
+                         (and (or (eq hd 'funcall) (and (fx= hl 7) (equal hs "funcall")))
+                              (pairp (cdr x)) (xa-ref-wr-op-sym-p (nth 1 x)))))
+                (hb1 (or hb
+                         (case hl
+                           (3 (equal hs "let"))
+                           (4 (or (equal hs "let*") (equal hs "bind")))
+                           (6 (or (equal hs "lambda") (equal hs "mv-let")))
+                           (7 (or (equal hs "par-let") (equal hs "if-some")))
+                           (9 (equal hs "when-some"))
+                           (else nil)))))
+           (xa-ref-wr-scan-body (xa-ref-push-list (cdr x) rem) (fx+ n 1) hw1 hb1)))))
+    (t (xa-ref-wr-scan-body (cdr stk) (fx+ n 1) hw hb))))
+
+;; True when binding list `bs` contains any typed binder `((x T) rhs)`.
+(def- xa-ref-bnds-has-typed-p (bs) -> bool
+  (cond
+    ((not (pairp bs)) nil)
+    ((and (pairp (car bs)) (pairp (car (car bs)))) t)
+    (t (xa-ref-bnds-has-typed-p (cdr bs)))))
+
+;; True when var list `vs` contains any typed binder `(x T)`.
+(def- xa-ref-vars-has-typed-p (vs) -> bool
+  (cond
+    ((not (pairp vs)) nil)
+    ((pairp (car vs)) t)
+    (t (xa-ref-vars-has-typed-p (cdr vs)))))
+
+;; Fast conservative pre-scan: true when form `f` contains any `lambda` or typed `let`/`bind`/`if-some` binder anywhere.
+(def- xa-ref-form-needs-lam-pass-p (stk) -> bool
+  (cond
+    ((null stk) nil)
+    ((not (pairp (car stk))) (xa-ref-form-needs-lam-pass-p (cdr stk)))
+    (t (let* ((x (car stk)) (rem (cdr stk)) (hd (car x)))
+         (if (not (and (symbolp hd) (not (null hd))))
+           (xa-ref-form-needs-lam-pass-p (xa-ref-push-list x rem))
+           (let* ((hs (xa-ref-low hd)) (hl (len hs)))
+             (cond
+               ((or (eq hd 'lambda) (and (fx= hl 6) (equal hs "lambda"))) t)
+               ((and (pairp (cdr x))
+                     (case hl
+                       (3 (and (equal hs "let") (xa-ref-bnds-has-typed-p (nth 1 x))))
+                       (4 (or (and (equal hs "let*") (xa-ref-bnds-has-typed-p (nth 1 x)))
+                              (and (equal hs "bind") (xa-ref-vars-has-typed-p (nth 1 x)))))
+                       (6 (and (equal hs "mv-let") (xa-ref-vars-has-typed-p (nth 1 x))))
+                       (7 (or (and (equal hs "par-let") (xa-ref-bnds-has-typed-p (nth 1 x)))
+                              (and (equal hs "if-some") (xa-ref-bnds-has-typed-p (nth 1 x)))))
+                       (9 (and (equal hs "when-some") (xa-ref-bnds-has-typed-p (nth 1 x))))
+                       (else nil)))
+                t)
+               (t (xa-ref-form-needs-lam-pass-p (xa-ref-push-list (cdr x) rem))))))))))
+
+;; True when any record or container alias entry in HAMT `m` contains a `lambda` or typed local binder.
+(def- xa-ref-alias-map-needs-lam-p (m) -> bool
+  (if (or (null m) (fx= (map-len m) 0))
+    nil
+    (map-fold (lambda (acc _k v) (if acc t (xa-ref-form-needs-lam-pass-p (if (pairp v) (list v (cdr v)) (list v))))) nil m)))
+
 ;; Rewrites refined `lambda` binders across every top-level form of the unit, each in declaration position.
-(def- xa-ref-rw-lams (forms rtab tnames acc)
+(def- xa-ref-rw-lams-go (forms rtab tnames al-hit acc)
   (if (null forms)
     (reverse acc)
-    (let ((_hy (xa-ref-hy-chk-form (car forms) rtab tnames)))
-      (xa-ref-rw-lams (cdr forms) rtab tnames (cons (xa-ref-lam-decl (car forms) rtab tnames nil) acc)))))
+    (let* ((f (car forms)) (hit (xa-ref-form-needs-lam-pass-p (list f))))
+      (cond
+        (hit
+         (let ((_hy (xa-ref-hy-chk-form f rtab tnames)))
+           (xa-ref-rw-lams-go (cdr forms) rtab tnames al-hit (cons (xa-ref-lam-decl f rtab tnames nil) acc))))
+        (al-hit
+         (let ((_hy (xa-ref-hy-chk-form f rtab tnames)))
+           (xa-ref-rw-lams-go (cdr forms) rtab tnames al-hit (cons f acc))))
+        (t (xa-ref-rw-lams-go (cdr forms) rtab tnames al-hit (cons f acc)))))))
+
+;; Runs refinement hygiene and `lambda`/typed-binder rewriting across top-level forms, scanning alias maps once.
+(def- xa-ref-rw-lams (forms rtab tnames acc)
+  (let ((al-hit (or (xa-ref-alias-map-needs-lam-p (xa-sb-get-val " ?recalias" tnames))
+                    (xa-ref-alias-map-needs-lam-p (xa-sb-get-val " ?ctralias" tnames)))))
+    (xa-ref-rw-lams-go forms rtab tnames al-hit acc)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Pass driver
@@ -2417,52 +2511,75 @@
       (if (xa-fn-eff-syntax-p r)
         r
         (error "Type error: a type alias effect parameter needs an effect argument")))))
-;; Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` or `__xa_contract_check`
-;; marker. The worklist holds element forms only, so a list tail such as the `(quasiquote ...)` of
-;; `(list quasiquote (let ...))` is never read as a form and skipped with the marker inside it.
+;; Fast conservative pre-scan checking whether an expression tree contains any `__xa_contract_assert` or
+;; `__xa_contract_check` marker (walks all pairs so clause keys like `quote`/`quasiquote` never mask a marker).
 (def- xa-ref-has-assert-p (stk)
   (cond
     ((null stk) nil)
     ((null (pairp (car stk))) (xa-ref-has-assert-p (cdr stk)))
     (t
      (let* ((x (car stk)) (rem (cdr stk)) (hd (car x)))
-       (cond
-         ((or (eq hd 'quote) (eq hd 'quasiquote)) (xa-ref-has-assert-p rem))
-         ((or (eq hd '__xa_contract_assert) (eq hd '__xa_contract_check)) t)
-         ((and (symbolp hd) (not (null hd)) (fx= (xa-ref-lam-head-kind hd) 1)) (xa-ref-has-assert-p rem))
-         (t
-          (let ((rem1 (xa-ref-lam-push-spine (cdr x) rem)))
-            (xa-ref-has-assert-p (if (pairp hd) (cons hd rem1) rem1)))))))))
+       (if (or (eq hd '__xa_contract_assert) (eq hd '__xa_contract_check))
+         t
+         (let ((rem1 (xa-ref-lam-push-spine (cdr x) rem)))
+           (xa-ref-has-assert-p (if (pairp hd) (cons hd rem1) rem1))))))))
 ;; Explicit-stack post-order walk lowering every `(__xa_contract_assert pred msg)` marker to an active
 ;; `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise, and
-;; every `__xa_contract_check` write-check marker through `xa-ref-lower-check`. `elem` marks an element form: only one
-;; is a quoted datum or a marker, never a list tail.
+;; every `__xa_contract_check` write-check marker through `xa-ref-lower-check`. `elem` marks node position:
+;; `t` = expression, `nil` = expression spine, `'cl-all` = `cond`/`match`/`recv-match` clauses, `'cl-cdr` = `case`/binders.
 (def- xa-ref-lower-assert-ev (x check-p elem kstk)
   (cond
     ((null (pairp x)) (xa-ref-lower-assert-cont x check-p kstk))
-    ((and elem (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote"))
-     (xa-ref-lower-assert-cont x check-p kstk))
+    ((eq elem 'cl-all)
+     (let ((k1 (cons (list 3 (cdr x) 'cl-all) kstk)))
+       (if (pairp (car x)) (xa-ref-lower-assert-ev (car x) check-p nil k1) (xa-ref-lower-assert-cont (car x) check-p k1))))
+    ((eq elem 'cl-cdr)
+     (let ((cl (car x)) (k1 (cons (list 3 (cdr x) 'cl-cdr) kstk)))
+       (if (pairp cl)
+         (xa-ref-lower-assert-ev (cdr cl) check-p nil (cons (list 1 (car cl) nil) k1))
+         (xa-ref-lower-assert-cont cl check-p k1))))
+    ((and (eq elem t) (symbolp (car x)))
+     (let ((hs (xa-ref-low (car x))))
+       (cond
+         ((xa-str-in hs "quote" "quasiquote") (xa-ref-lower-assert-cont x check-p kstk))
+         ((and (xa-str-in hs "cond" "recv-match") (pairp (cdr x)))
+          (xa-ref-lower-assert-ev (cdr x) check-p 'cl-all (cons (list 1 (car x) nil) kstk)))
+         ((and (equal hs "match") (pairp (cdr x)))
+          (xa-ref-lower-assert-ev (car (cdr x)) check-p t (cons (list 2 (car x) (cdr (cdr x)) 'cl-all) kstk)))
+         ((and (equal hs "case") (pairp (cdr x)))
+          (xa-ref-lower-assert-ev (car (cdr x)) check-p t (cons (list 2 (car x) (cdr (cdr x)) 'cl-cdr) kstk)))
+         ((and (equal hs "lambda") (pairp (cdr x)))
+          (xa-ref-lower-assert-ev (cdr (cdr x)) check-p nil
+            (cons (list 1 (car (cdr x)) nil) (cons (list 1 (car x) nil) kstk))))
+         ((and (xa-str-in hs "let" "let*" "par-let" "if-some" "when-some") (pairp (cdr x)) (pairp (car (cdr x))))
+          (let* ((bs (car (cdr x))) (k2 (cons (list 2 (car x) (cdr (cdr x)) nil) kstk)))
+            (if (and (xa-str-in hs "if-some" "when-some") (not (pairp (car bs))))
+              (xa-ref-lower-assert-ev (cdr bs) check-p nil (cons (list 1 (car bs) nil) k2))
+              (xa-ref-lower-assert-ev bs check-p 'cl-cdr k2))))
+         (t (xa-ref-lower-assert-ev (car x) check-p t (cons (list 0 (cdr x) elem) kstk))))))
     (t (xa-ref-lower-assert-ev (car x) check-p t (cons (list 0 (cdr x) elem) kstk)))))
 ;; Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` and
-;; `__xa_contract_check` element nodes.
+;; `__xa_contract_check` element nodes while rebuilding clause/binder spines (`tag 2`/`tag 3`).
 (def- xa-ref-lower-assert-cont (val check-p kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk)) (rem (cdr kstk)))
-      (if (equal (car fr) 0)
-        (xa-ref-lower-assert-ev (nth 1 fr) check-p nil (cons (list 1 val (nth 2 fr)) rem))
-        (let* ((node (cons (nth 1 fr) val))
-               (out (cond
-                      ((and (nth 2 fr) (symbolp (car node)) (equal (str (car node)) "__xa_contract_assert")
-                            (pairp (cdr node)) (pairp (cdr (cdr node))))
-                       (if check-p
-                         (list 'if (nth 1 node) nil (list '__xa_contract_fail (nth 2 node)))
-                         nil))
-                      ((and (nth 2 fr) (symbolp (car node)) (equal (str (car node)) "__xa_contract_check")
-                            (xa-asm-proper-list-p node) (equal (xa-list-len node) 5))
-                       (xa-ref-lower-check node check-p))
-                      (t node))))
-          (xa-ref-lower-assert-cont out check-p rem))))))
+    (let* ((fr (car kstk)) (tag (car fr)) (rem (cdr kstk)))
+      (cond
+        ((equal tag 0) (xa-ref-lower-assert-ev (nth 1 fr) check-p nil (cons (list 1 val (nth 2 fr)) rem)))
+        ((equal tag 2)
+         (xa-ref-lower-assert-ev (nth 2 fr) check-p (nth 3 fr) (cons (list 1 val nil) (cons (list 1 (nth 1 fr) nil) rem))))
+        ((equal tag 3) (xa-ref-lower-assert-ev (nth 1 fr) check-p (nth 2 fr) (cons (list 1 val nil) rem)))
+        (t
+         (let* ((node (cons (nth 1 fr) val))
+                (out (cond
+                       ((and (nth 2 fr) (symbolp (car node)) (equal (str (car node)) "__xa_contract_assert")
+                             (pairp (cdr node)) (pairp (cdr (cdr node))))
+                        (if check-p (list 'if (nth 1 node) nil (list '__xa_contract_fail (nth 2 node))) nil))
+                       ((and (nth 2 fr) (symbolp (car node)) (equal (str (car node)) "__xa_contract_check")
+                             (xa-asm-proper-list-p node) (equal (xa-list-len node) 5))
+                        (xa-ref-lower-check node check-p))
+                       (t node))))
+           (xa-ref-lower-assert-cont out check-p rem)))))))
 ;; Lowers one `(__xa_contract_check expr var pred msg)` write-check marker: under `--check-contracts` the value is
 ;; bound once to `var` and returned only when `pred` holds, otherwise the marker erases to `expr` itself.
 (def- xa-ref-lower-check (node check-p)
@@ -2470,9 +2587,12 @@
     (list 'let (list (list (nth 2 node) (nth 1 node)))
       (list 'if (nth 3 node) (nth 2 node) (list '__xa_contract_fail (nth 4 node))))
     (nth 1 node)))
-;; Entry point lowering `__xa_contract_assert` markers inside `x` only when the fast pre-scan finds one.
+;; Entry point lowering `__xa_contract_assert` / `__xa_contract_check` markers inside single expression `x`.
 (def xa-ref-lower-asserts (x check-p)
   (if (xa-ref-has-assert-p (list x)) (xa-ref-lower-assert-ev x check-p t nil) x))
+;; Entry point lowering markers across an expression list `xs` (such as a `defun` body), skipping allocation when clean.
+(def xa-ref-lower-assert-body (xs check-p)
+  (if (xa-ref-has-assert-p (xa-ref-lam-push-spine xs nil)) (xa-ref-lower-assert-ev xs check-p nil nil) xs))
 ;; `xa-ref-lower-asserts` over each expression of a contract clause list (`requires`, `ensures`, `decreases` and the
 ;; inline parameter and return refinements folded into them), in order. A refined typed `let` or `bind` inside a
 ;; contract, or inside an alias predicate a contract carries, leaves its marker there: lowering only the body spliced
@@ -2506,28 +2626,37 @@
       (t 'all))
     'all))
 
-;; Zero-alloc precheck returning a 2-bit mask over `iv[i..n)`: bit 0 = fact/attr-free `l.sext` to `i64`,
-;; bit 1 = backward narrow-demand origin (`l.and`, `l.trunc`, `l.shl`, `l.shr`, `l.sar`, or `l.fix.word`).
-(def- xa-air-opt-l-dm-sext-mask-iv ((iv vec) (i i64) (n i64) (m i64)) -> i64
+;; Zero-alloc precheck returning a 2-bit mask over `iv[i..n)`: bit 0 = fact/attr-free `l.sext` of `i8`/`i16`/`i32` to `i64`
+;; with empty val-facts, bit 1 = backward narrow-demand origin (`l.and`, `l.trunc`, `l.shl`, `l.shr`, `l.sar`, or `l.fix.word`).
+(def- xa-air-opt-l-dm-sext-mask-iv ((iv vec) (i i64) (n i64) vt (m i64)) -> i64
   (if (or (fx>= i n) (fx= m 3)) m
-    (let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins)) (op (if (stringp o) o (str o)))
-           (m1 (if (and (fx= (fxand m 1) 0) (equal op "l.sext")
-                        (let ((ds (xa-air-inst-dsts ins)))
-                          (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")))
-                        (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins)))
+    (let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins)) (op (if (stringp o) o (str o))) (ln (len op))
+           (m1 (if (and (fx= (fxand m 1) 0) (fx= ln 6) (equal op "l.sext")
+                        (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
+                        (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+                          (and (pairp ds) (null (cdr ds)) (pairp as) (pairp (cdr as)) (null (cddr as))
+                               (eq (xa-air-v-op-tag (cadr as)) 'var)
+                               (let ((dt (xa-air-v-param-type (car ds))))
+                                 (or (eq dt 'i64) (and (stringp dt) (fx= (len dt) 3) (equal dt "i64"))))
+                               (let ((st (str (xa-air-v-op-type (cadr as) vt))))
+                                 (or (equal st "i32") (equal st "i16") (equal st "i8")))
+                               (null (xa-air-v-val-facts (xa-air-v-dst-name (car ds)) vt)))))
                  (fxor m 1) m))
            (m2 (if (and (fx= (fxand m1 2) 0)
-                        (or (equal op "l.and") (equal op "l.trunc") (equal op "l.shl")
-                            (equal op "l.shr") (equal op "l.sar") (equal op "l.fix.word")))
+                        (case ln
+                          (5 (or (equal op "l.and") (equal op "l.shl") (equal op "l.shr") (equal op "l.sar")))
+                          (7 (equal op "l.trunc"))
+                          (10 (equal op "l.fix.word"))
+                          (else nil)))
                  (fxor m1 2) m1)))
-      (xa-air-opt-l-dm-sext-mask-iv iv (fx+ i 1) n m2))))
+      (xa-air-opt-l-dm-sext-mask-iv iv (fx+ i 1) n vt m2))))
 
-;; Zero-alloc precheck across `blocks[b..nb)` for `xa-air-opt-l-dm-sext-zext-fn` (requires both `l.sext -> i64` and a narrowing consumer).
-(def- xa-air-opt-l-dm-has-sext-blks ((blocks vec) (b i64) (nb i64) (m i64)) -> bool
+;; Zero-alloc precheck across `blocks[b..nb)` for `xa-air-opt-l-dm-sext-zext-fn` (requires both eligible `l.sext` and a narrowing consumer).
+(def- xa-air-opt-l-dm-has-sext-blks ((blocks vec) (b i64) (nb i64) vt (m i64)) -> bool
   (cond ((fx= m 3) t)
         ((fx>= b nb) nil)
         (t (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
-             (xa-air-opt-l-dm-has-sext-blks blocks (fx+ b 1) nb (xa-air-opt-l-dm-sext-mask-iv iv 0 (vec-len iv) m))))))
+             (xa-air-opt-l-dm-has-sext-blks blocks (fx+ b 1) nb vt (xa-air-opt-l-dm-sext-mask-iv iv 0 (vec-len iv) vt m))))))
 
 ;; Rewrite `l.sext -> l.zext` in `iv[i..n)` when converged `dm` proves bits `w..63` of `dnm` are dead.
 (def- xa-air-opt-l-dm-sext-zext-iv ((iv vec) (i i64) (n i64) dm vt acc chg)
@@ -2561,13 +2690,13 @@
 ;; `i64.load32_s -> i64.load32_u`) whenever converged 58-bit backward demand proves bits `w..63` are dead.
 (def xa-air-opt-l-dm-sext-zext-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
-    (if (or (fx<= nb 0) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-opt-l-dm-has-sext-blks blocks 0 nb 0)))
-      fn
-      (let* ((vt (xa-air-fn-valtbl fn))
-             (dm (xa-air-opt-l-dm-back-fix blocks nb vt (map) 8)))
-        (if (null dm) fn
-          (let ((r (xa-air-opt-l-dm-sext-zext-blks blocks 0 nb dm vt nil nil)))
-            (if (not (cdr r)) fn (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)))))))))
+    (if (or (fx<= nb 0) (not (xa-air-opt-loop-enabled-p fn))) fn
+      (let ((vt (xa-air-fn-valtbl fn)))
+        (if (not (xa-air-opt-l-dm-has-sext-blks blocks 0 nb vt 0)) fn
+          (let ((dm (xa-air-opt-l-dm-back-fix blocks nb vt (map) 8)))
+            (if (null dm) fn
+              (let ((r (xa-air-opt-l-dm-sext-zext-blks blocks 0 nb dm vt nil nil)))
+                (if (not (cdr r)) fn (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)))))))))))
 
 ;; Preheader immediate `[0, 2^57 - 1]` value on `pre-as[j]`, or `-1` when not a non-negative `f57` immediate.
 (def xa-air-dsb-pre-imm-f57 (pre-as (j i64)) -> i64

@@ -173,39 +173,41 @@
     (let* ((it (car stk))
            (x (car it))
            (bnd (cdr it))
-           (rem (cdr stk))
-           (hn (if (pairp x) (xa-mpat-hn x) "")))
-      (cond
-        ((null (pairp x)) (xa-mod-uses-loop rem acc))
-        ((xa-str-in hn "quote" "__xa_vec_lit") (xa-mod-uses-loop rem acc))
-        ((equal hn "quasiquote")
-         (xa-mod-uses-loop (xa-nt-gref-push-pol (xa-chk-push-qq-unq-raw (list (cons (xa-list-nth-safe x 1) 0)) nil) bnd rem) acc))
-        ((xa-str-in hn "let" "let*" "par-let") (xa-mod-uses-loop (xa-mod-uses-let x hn bnd rem) acc))
-        ((xa-str-in hn "lambda" "bind" "mv-let")
-         (xa-mod-uses-loop
-           (xa-nt-gref-push-pol (xa-list-tail-safe x (if (equal hn "lambda") 2 3))
-             (xa-mod-uses-pat-names (list (xa-list-nth-safe x 1)) bnd)
-             (if (equal hn "lambda") rem (xa-nt-gref-push-pol (list (xa-list-nth-safe x 2)) bnd rem)))
-           acc))
-        ((equal hn "match")
-         (xa-mod-uses-loop
-           (xa-mod-uses-clauses (xa-list-tail-safe x 2) bnd t nil (xa-mod-uses-push (list (xa-list-nth-safe x 1)) bnd rem))
-           acc))
-        ((equal hn "recv-match") (xa-mod-uses-loop (xa-mod-uses-clauses (xa-list-tail-safe x 1) bnd t t rem) acc))
-        ((xa-str-in hn "if-some" "when-some") (xa-mod-uses-loop (xa-mod-uses-some x hn bnd rem) acc))
-        ((xa-str-in hn "if-match" "when-match") (xa-mod-uses-loop (xa-mod-uses-ifmatch x hn bnd rem) acc))
-        ((equal hn "case")
-         (xa-mod-uses-loop
-           (xa-mod-uses-clauses (xa-list-tail-safe x 2) bnd nil nil (xa-mod-uses-push (list (xa-list-nth-safe x 1)) bnd rem))
-           acc))
-        ((equal hn "cond") (xa-mod-uses-loop (xa-mod-uses-cond-clauses (xa-list-tail-safe x 1) bnd rem) acc))
-        ((xa-str-in hn "->>" "->") (xa-mod-uses-loop (xa-mod-uses-steps (xa-list-tail-safe x 1) bnd rem) acc))
-        ((equal hn "call-c-fn") (xa-mod-uses-loop (xa-nt-gref-push-pol (xa-list-tail-safe x 2) bnd rem) acc))
-        (t
-         (let* ((h (car x))
-                (nm (if (and (symbolp h) (not (null h))) (string-downcase (str h)) nil))
-                (acc2 (if (or (null nm) (not (null (xa-sb-has-p nm bnd)))) acc (xa-avl-put nm t acc))))
-           (xa-mod-uses-loop (xa-nt-gref-push-pol (if (pairp h) x (xa-list-tail-safe x 1)) bnd rem) acc2)))))))
+           (rem (cdr stk)))
+      (if (null (pairp x))
+        (xa-mod-uses-loop rem acc)
+        (let ((h (car x)))
+          (if (not (and (symbolp h) (not (null h))))
+            (xa-mod-uses-loop (xa-nt-gref-push-pol (if (pairp h) x (cdr x)) bnd rem) acc)
+            (let* ((s (str h))
+                   (ln (len s))
+                   (hn (if (xa-str-has-upper-p s 0 ln) (string-downcase s) s))
+                   (c0 (if (fx> ln 0) (at hn 0) 0)))
+              (cond
+                ((not (or (fx= c0 113) (fx= c0 95) (fx= c0 108) (fx= c0 112) (fx= c0 98) (fx= c0 109)
+                          (fx= c0 114) (fx= c0 105) (fx= c0 119) (fx= c0 99) (fx= c0 45)))
+                 (xa-mod-uses-loop (xa-nt-gref-push-pol (cdr x) bnd rem)
+                   (if (not (null (xa-sb-has-p hn bnd))) acc (xa-avl-put hn t acc))))
+                ((xa-str-in hn "quote" "__xa_vec_lit") (xa-mod-uses-loop rem acc))
+                ((equal hn "quasiquote")
+                 (xa-mod-uses-loop (xa-nt-gref-push-pol (xa-chk-push-qq-unq-raw (list (cons (xa-list-nth-safe x 1) 0)) nil) bnd rem) acc))
+                ((xa-str-in hn "let" "let*" "par-let") (xa-mod-uses-loop (xa-mod-uses-let x hn bnd rem) acc))
+                ((xa-str-in hn "lambda" "bind" "mv-let")
+                 (xa-mod-uses-loop (xa-nt-gref-push-pol (xa-list-tail-safe x (if (equal hn "lambda") 2 3))
+                   (xa-mod-uses-pat-names (list (xa-list-nth-safe x 1)) bnd)
+                   (if (equal hn "lambda") rem (xa-nt-gref-push-pol (list (xa-list-nth-safe x 2)) bnd rem))) acc))
+                ((equal hn "match")
+                 (xa-mod-uses-loop (xa-mod-uses-clauses (xa-list-tail-safe x 2) bnd t nil (xa-mod-uses-push (list (xa-list-nth-safe x 1)) bnd rem)) acc))
+                ((equal hn "recv-match") (xa-mod-uses-loop (xa-mod-uses-clauses (xa-list-tail-safe x 1) bnd t t rem) acc))
+                ((xa-str-in hn "if-some" "when-some") (xa-mod-uses-loop (xa-mod-uses-some x hn bnd rem) acc))
+                ((xa-str-in hn "if-match" "when-match") (xa-mod-uses-loop (xa-mod-uses-ifmatch x hn bnd rem) acc))
+                ((equal hn "case")
+                 (xa-mod-uses-loop (xa-mod-uses-clauses (xa-list-tail-safe x 2) bnd nil nil (xa-mod-uses-push (list (xa-list-nth-safe x 1)) bnd rem)) acc))
+                ((equal hn "cond") (xa-mod-uses-loop (xa-mod-uses-cond-clauses (xa-list-tail-safe x 1) bnd rem) acc))
+                ((xa-str-in hn "->>" "->") (xa-mod-uses-loop (xa-mod-uses-steps (xa-list-tail-safe x 1) bnd rem) acc))
+                ((equal hn "call-c-fn") (xa-mod-uses-loop (xa-nt-gref-push-pol (xa-list-tail-safe x 2) bnd rem) acc))
+                (t (xa-mod-uses-loop (xa-nt-gref-push-pol (cdr x) bnd rem)
+                     (if (not (null (xa-sb-has-p hn bnd))) acc (xa-avl-put hn t acc))))))))))))
 
 ;; Pushes a `let` family form: the body sees every binder, while a `let*` initializer sees only the binders before
 ;; it and a `let` or `par-let` initializer only the outer ones.
@@ -590,15 +592,27 @@
 ;; `<mod>/<fn>__xat_<suffix>` as its template `<mod>/<fn>`, so a macro synthesizing such a name reaches nothing
 ;; the module keeps private.
 (def xa-mod-priv-hit (low privmap)
-  (let ((hit (xa-avl-get low privmap)))
-    (if (not (null hit))
-      (cons low (cdr hit))
-      (let* ((tr (xa-tr-helper-trait low))
-             (cut (if (null tr) (xa-tr-last-xat low 0 -1) -1)))
-        (cond
-          ((not (null tr)) (if (< (string-find tr "/" 0) 0) nil (xa-mod-priv-hit tr privmap)))
-          ((and (> cut 0) (>= (string-find low "/" 0) 0)) (xa-mod-priv-hit (sub low 0 cut) privmap))
-          (t nil))))))
+  (if (null privmap) nil
+    (let* ((ln (len low))
+           (has-sl (cond ((fx= ln 0) nil) ((fx= ln 1) (fx= (at low 0) 47))
+                         ((fx= ln 2) (or (fx= (at low 0) 47) (fx= (at low 1) 47)))
+                         ((fx= ln 3) (or (fx= (at low 0) 47) (fx= (at low 1) 47) (fx= (at low 2) 47)))
+                         (t (fx>= (string-find low "/" 0) 0)))))
+      (if (not has-sl)
+        (if (and (fx> ln 10) (fx= (at low 0) 95) (fx= (at low 4) 116))
+          (let ((hit (xa-avl-get low privmap)))
+            (if (not (null hit)) (cons low (cdr hit))
+              (let ((tr (xa-tr-helper-trait low)))
+                (if (and (not (null tr)) (fx>= (string-find tr "/" 0) 0)) (xa-mod-priv-hit tr privmap) nil))))
+          nil)
+        (let ((hit (xa-avl-get low privmap)))
+          (if (not (null hit)) (cons low (cdr hit))
+            (let ((tr (if (and (fx> ln 11) (fx= (at low 0) 95) (fx= (at low 4) 116)) (xa-tr-helper-trait low) nil)))
+              (cond
+                ((not (null tr)) (if (fx< (string-find tr "/" 0) 0) nil (xa-mod-priv-hit tr privmap)))
+                ((and (fx>= ln 8) (fx>= (string-find low "__xat_" 0) 0))
+                 (let ((cut (xa-tr-last-xat low 0 -1))) (if (fx> cut 0) (xa-mod-priv-hit (sub low 0 cut) privmap) nil)))
+                (t nil)))))))))
 
 ;; Drops the `__xa_trait_meta` / impl records of traits a module keeps private, so a sibling unit never sees (or can
 ;; name) a trait its owner does not export. A private trait named in a public signature stays visible so that
@@ -2136,52 +2150,59 @@
       (xa-air-cwclo-poison-sat-blks blocks (fx+ b 1) nb
         (xa-air-cwclo-poison-sat-insts insts 0 (vec-len insts) cap-fm)))))
 
+;; Zero-alloc scan: `all-p = nil` checks `h.clo.new`; `all-p = t` also checks `call.clo`/`call.rt rt_b_funcall`/`tailcall.clo`.
+(def- xa-air-cwclo-blks-hit-p ((blks vec) (b i64) (nb i64) iv (i i64) (ni i64) all-p) -> bool
+  (cond
+    ((fx< i ni)
+     (let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins)))
+       (if (or (eq o 'h.clo.new) (and (stringp o) (equal o "h.clo.new"))
+               (and all-p (or (eq o 'call.clo) (and (stringp o) (equal o "call.clo"))
+                              (and (or (eq o 'call.rt) (and (stringp o) (equal o "call.rt")))
+                                   (let ((as (xa-air-inst-args ins)))
+                                     (and (pairp as) (pairp (cdr as)) (equal (xa-air-v-callee-name as) "rt_b_funcall")))))))
+         t (xa-air-cwclo-blks-hit-p blks b nb iv (fx+ i 1) ni all-p))))
+    ((fx>= b nb) nil)
+    (t (let* ((blk (vec-ref blks b)) (tm (if all-p (xa-air-blk-term blk) nil)) (to (if (null tm) nil (xa-air-term-op tm))))
+         (if (and all-p (or (eq to 'tailcall.clo) (and (stringp to) (equal to "tailcall.clo"))))
+           t (let ((niv (xa-air-blk-insts blk))) (xa-air-cwclo-blks-hit-p blks (fx+ b 1) nb niv 0 (vec-len niv) all-p)))))))
+;; True when any function in `funcs` contains an `h.clo.new` instruction.
+(def- xa-air-cwclo-has-new-p (funcs) -> bool
+  (if (null funcs) nil
+    (let ((blks (xa-air-fn-blocks (car funcs))))
+      (or (xa-air-cwclo-blks-hit-p blks 0 (vec-len blks) nil 0 0 nil) (xa-air-cwclo-has-new-p (cdr funcs))))))
 ;; Scan all reachable functions collecting `(fn-sites-map cap-fm arg-fm tc-val targets-map)`, or `'overflow` fail-closed.
-(def- xa-air-cwclo-collect-all (funcs st dk fn-sites cap-fm arg-fm tc-val tgts)
+(def- xa-air-cwclo-collect-all (funcs st dk (fn-sites !map) cap-fm arg-fm tc-val (tgts !map))
   (if (null funcs)
     (list fn-sites cap-fm arg-fm tc-val tgts)
-    (let* ((fn (car funcs))
-           (nm (xa-air-fn-name fn)))
+    (let* ((fn (car funcs)) (nm (xa-air-fn-name fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (cond
         ((not (has (vec-ref st 4) nm))
          (xa-air-cwclo-collect-all (cdr funcs) st dk fn-sites cap-fm arg-fm tc-val tgts))
         ((xa-air-cwclo-sat-p (vec-ref st 17) nm)
-         (let ((blks (xa-air-fn-blocks fn)))
-           (xa-air-cwclo-collect-all (cdr funcs) st dk fn-sites
-             (xa-air-cwclo-poison-sat-blks blks 0 (vec-len blks) cap-fm) arg-fm tc-val tgts)))
-        (t
-         (let ((ar (xa-air-cwclo-analyze-one fn st)))
-           (if (eq ar 'overflow)
-             'overflow
-             (let* ((lm (nth 0 ar))
-                    (live-m (nth 1 ar))
-                    (blks (xa-air-fn-blocks fn))
-                    (cc (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
-                    (cr (xa-air-cwclo-collect-blks blks 0 (vec-len blks) live-m (xa-air-fn-rets fn) cc
-                          (xa-air-fn-valtbl fn) dk lm (vec-ref st 11) (map) (map) cap-fm arg-fm tc-val))
-                    (s0 (nth 0 cr))
-                    (ts0 (nth 1 cr))
-                    (hit (or (fx> (map-len s0) 0) (fx> (map-len ts0) 0)))
-                    (ntgts (if hit (xa-air-cwclo-add-tgts ts0 (xa-air-cwclo-add-tgts s0 tgts)) tgts)))
-               (xa-air-cwclo-collect-all (cdr funcs) st dk
-                 (if hit (put fn-sites nm (cons s0 ts0)) fn-sites)
-                 (nth 2 cr) (nth 3 cr) (nth 4 cr) ntgts)))))))))
-
-;; Record each target `(L . nc)` appearing in `site-map` into `tgts` keyed by `"L#nc"`.
-(def- xa-air-cwclo-add-tgts-ks (ks sm tgts)
-  (if (null ks)
-    tgts
-    (let* ((m (get sm (car ks)))
-           (tk (xa-air-cwclo-key2 (nth 1 m) (nth 2 m))))
+         (xa-air-cwclo-collect-all (cdr funcs) st dk fn-sites
+           (xa-air-cwclo-poison-sat-blks blks 0 nb cap-fm) arg-fm tc-val tgts))
+        ((not (xa-air-cwclo-blks-hit-p blks 0 nb nil 0 0 t))
+         (xa-air-cwclo-collect-all (cdr funcs) st dk fn-sites cap-fm arg-fm tc-val tgts))
+        (t (let ((ar (xa-air-cwclo-analyze-one fn st)))
+             (if (eq ar 'overflow) 'overflow
+               (let* ((cc (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
+                      (cr (xa-air-cwclo-collect-blks blks 0 nb (nth 1 ar) (xa-air-fn-rets fn) cc
+                            (xa-air-fn-valtbl fn) dk (nth 0 ar) (vec-ref st 11) (map) (map) cap-fm arg-fm tc-val))
+                      (s0 (nth 0 cr)) (ts0 (nth 1 cr))
+                      (hit (or (fx> (map-len s0) 0) (fx> (map-len ts0) 0))))
+                 (xa-air-cwclo-collect-all (cdr funcs) st dk (if hit (put fn-sites nm (cons s0 ts0)) fn-sites)
+                   (nth 2 cr) (nth 3 cr) (nth 4 cr) (if hit (xa-air-cwclo-add-tgts ts0 (xa-air-cwclo-add-tgts s0 tgts)) tgts))))))))))
+;; Record each target `(L . nc)` in key list `ks` of `sm` into linear `!map` `tgts` keyed by `"L#nc"`.
+(def- xa-air-cwclo-add-tgts-ks (ks sm (tgts !map)) -> !map
+  (if (null ks) tgts
+    (let* ((m (get sm (car ks))) (tk (xa-air-cwclo-key2 (nth 1 m) (nth 2 m))))
       (xa-air-cwclo-add-tgts-ks (cdr ks) sm (put tgts tk (cons (nth 1 m) (nth 2 m)))))))
-
-(def- xa-air-cwclo-add-tgts (sm tgts) (xa-air-cwclo-add-tgts-ks (map-keys sm) sm tgts))
-
+;; Insert every `(L . nc)` target from `sm` into `tgts` in O(|sm|) via unordered `map-fold`.
+(def- xa-air-cwclo-add-tgts (sm (tgts !map)) -> !map (if (fx= (map-len sm) 0) tgts (xa-air-cwclo-add-tgts-ks (map-fold (lambda (a k _v) (cons k a)) nil sm) sm tgts)))
 ;; True when `rtn` is a runtime builtin that always returns a freshly boxed `f64` value (never aliases an input `val`).
 (def- xa-air-cwclo-fresh-f64-rt-p (rtn)
   (and (stringp rtn)
        (xa-set-has rtn " rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f32_round rt_b_f64_fma rt_b_f32_fma rt_b_f64_vec_sum rt_b_f64_vec_dot rt_b_f32_vec_sum rt_b_f32_vec_dot rt_b_bytes_f64_at rt_b_bytes_f32_at rt_b_bytes_f64be_at ")))
-
 ;; Push every incoming edge argument at parameter index `pos` onto worklist `acc`, or return `'bad` on missing arg.
 (def- xa-air-cwclo-push-edge-ops (edges (pos i64) acc)
   (if (null edges)
@@ -2670,33 +2691,25 @@
 
 ;; Module-wide closed-world -O2 closure devirtualization and unboxed-f64 specialization over `funcs` with `mod-data`.
 (def xa-air-cwclo-fns (funcs data-kinds mod-data)
-  (if (not (xa-air-cwclo-mod-ok-loop funcs nil nil))
+  (if (or (not (xa-air-cwclo-mod-ok-loop funcs nil nil)) (not (xa-air-cwclo-has-new-p funcs)))
     funcs
     (let ((dbad (xa-air-cwclo-scan-data mod-data (map))))
-      (if (or (eq dbad 'fail) (eq dbad 'overflow))
-        funcs
+      (if (or (eq dbad 'fail) (eq dbad 'overflow)) funcs
         (let* ((ps (xa-air-cwclo-prescan funcs (map) (map) dbad (map) nil))
-               (fm (nth 0 ps)) (cm (nth 1 ps)) (bad-s (nth 2 ps)) (taken (nth 3 ps)) (roots (nth 4 ps))
-               (rq (xa-air-cwclo-enq-list roots (cons nil nil) (map)))
-               (st0 (vec (map) (map) (map) (map) (cdr rq) bad-s (map) (map) (map)
-                      (car rq) (cdr rq) fm cm taken nil 0 (map) (map)))
-               (st1 (xa-air-cwclo-wl-run st0 (fx* 8 (fx+ (xa-list-len funcs) 32)))))
-          (if (eq st1 'overflow)
-            funcs
-            (let ((cr (xa-air-cwclo-collect-all funcs st1 data-kinds (map) (map) (map) (map) (map))))
-              (if (eq cr 'overflow)
-                funcs
-                (let* ((fn-sites (nth 0 cr))
-                       (tgts (nth 4 cr)))
-                  (if (fx= (map-len tgts) 0)
-                    funcs
-                    (let* ((hr (xa-air-cwclo-build-helpers (map-keys tgts) tgts fm
+               (fm (nth 0 ps)) (cm (nth 1 ps)) (bad-s (nth 2 ps)) (taken (nth 3 ps)) (roots (nth 4 ps)))
+          (if (fx= (map-len taken) 0) funcs
+            (let* ((rq (xa-air-cwclo-enq-list roots (cons nil nil) (map)))
+                   (st0 (vec (map) (map) (map) (map) (cdr rq) bad-s (map) (map) (map)
+                          (car rq) (cdr rq) fm cm taken nil 0 (map) (map)))
+                   (st1 (xa-air-cwclo-wl-run st0 (fx* 8 (fx+ (xa-list-len funcs) 32)))))
+              (if (eq st1 'overflow) funcs
+                (let ((cr (xa-air-cwclo-collect-all funcs st1 data-kinds (map) (map) (map) (map) (map))))
+                  (if (or (eq cr 'overflow) (fx= (map-len (nth 4 cr)) 0)) funcs
+                    (let* ((hr (xa-air-cwclo-build-helpers (map-keys (nth 4 cr)) (nth 4 cr) fm
                                  (nth 1 cr) (nth 2 cr) (nth 3 cr) data-kinds 0 0 (map) nil))
-                           (specs (car hr))
-                           (new-fns (cdr hr)))
-                      (if (fx= (map-len specs) 0)
-                        funcs
-                        (xa-append-fast (xa-air-cwclo-rw-fns funcs fn-sites specs nil) new-fns)))))))))))))
+                           (specs (car hr)))
+                      (if (fx= (map-len specs) 0) funcs
+                        (xa-append-fast (xa-air-cwclo-rw-fns funcs (nth 0 cr) specs nil) (cdr hr))))))))))))))
 
 ;; True when `cmod` is a closed-world -O2 standalone executable eligible for closed-world closure devirtualization.
 (def xa-air-cwclo-cmod-ok-p (cmod)

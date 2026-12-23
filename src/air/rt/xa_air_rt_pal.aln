@@ -19,10 +19,10 @@
     (t -1)))
 
 ;; Build a list of n zero bytes tail-recursively for static zero-initialized AIR data buffers.
-(def xa-air-rt-pal-zeros (n acc)
-  (if (<= n 0)
+(def xa-air-rt-pal-zeros ((n i64) acc)
+  (if (fx<= n 0)
     acc
-    (xa-air-rt-pal-zeros (- n 1) (cons 0 acc))))
+    (xa-air-rt-pal-zeros (fx- n 1) (cons 0 acc))))
 
 ;; Tail-recursively flatten a list of routine lists into one list in declaration order.
 (def xa-air-rt-pal-concat-rev (groups acc)
