@@ -53,7 +53,7 @@
                       (t (list "rt_w2s_qs_prefault" "rt_w2s_qs_pf_kick" "rt_w2p_alloc_vec_nil" "rt_rem_slot"
                                "rt_b_cons" "rt_b_map_from_pairs" "rt_f64_box" "rt_cstr_to_num"))))
            (u-all (xa-append-fast bclo-fns (xa-append-fast init-q q-extra)))
-           (full-cmp-p (eq compact-p t))
+           (full-cmp-p (or (eq compact-p t) (eq compact-p 'o0)))
            (nonjit-p (eq compact-p 'nonjit))
            (cmp-any-p (or full-cmp-p nonjit-p))
            (er0 (if full-cmp-p
@@ -69,7 +69,8 @@
            (has-repl-p (and (not cli-main-p) (xa-air-m4b-exports-has-repl-step-p cmod0b)))
            (alts (cond
                    (full-cmp-p
-                    (xa-air-rt-compact-elf-alts-ext u-refs u-all roots daemon-p cmod0b cli-main-p all-zero-p has-repl-p))
+                    (let ((a (xa-air-rt-compact-elf-alts-ext u-refs u-all roots daemon-p cmod0b cli-main-p all-zero-p has-repl-p)))
+                      (if (eq compact-p 'o0) (xa-air-rt-o0-gc-diet-alts a) a)))
                    (nonjit-p (xa-air-rt-standalone-jit-alts-for u-refs u-all roots))
                    (t nil)))
            (par-p (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p roots)))
@@ -332,18 +333,18 @@
     cmod
     (xa-cmod-upd cmod :data (cons '(0 "xbx_df64_0") (xa-cmod-xcmdata cmod)))))
 ;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note) reusing a hoisted `bclo-tbl`.
-(def- xa-air-m4b-stage2-rt-opts-tbl (lmod cmod0b uses-jit-p bclo-refs0 jit-note-p bclo-tbl)
+(def- xa-air-m4b-stage2-rt-opts-tbl (lmod cmod0b uses-jit-p bclo-refs0 jit-note-p bclo-tbl compact-p)
   (let* ((lfuncs (if (or uses-jit-p (null lmod)) nil (xa-air-mod-funcs lmod)))
          (u-refs (if (null lfuncs) nil (xa-air-rt-shake-scan-mod-fns lfuncs nil)))
          (q-roots (if (or uses-jit-p (null lmod))
                     nil
                     (xa-air-m4b-mod-init-roots lfuncs (xa-air-mod-data lmod))))
          (cmod-sel (if uses-jit-p cmod0b (xa-air-m4b-cmod-sel-f64 lfuncs cmod0b))))
-    (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod0b cmod-sel uses-jit-p bclo-refs0 q-roots jit-note-p nil t bclo-tbl)))
+    (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod0b cmod-sel uses-jit-p bclo-refs0 q-roots jit-note-p nil compact-p bclo-tbl)))
 ;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
 ;; compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
 (def xa-air-m4b-stage2-rt-opts (lmod cmod0b uses-jit-p bclo-refs0 jit-note-p)
-  (xa-air-m4b-stage2-rt-opts-tbl lmod cmod0b uses-jit-p bclo-refs0 jit-note-p nil))
+  (xa-air-m4b-stage2-rt-opts-tbl lmod cmod0b uses-jit-p bclo-refs0 jit-note-p nil t))
 ;; True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
 ;; so it carries the `M4B_X64_JIT_V01` ELF note that `alien --jit-aln` requires.
 ;; Get the named export's membership without rebuilding the full ordered exports list.
@@ -1656,7 +1657,7 @@
          (_pgo-cap (if (xa-pgo-capture-p (xa-cmod-pgo cmod0b)) (xa-pgo-cap-raise-fns (xa-cmod-pgo cmod0b) (xa-air-mod-funcs lmod)) nil))
          (lmod (xa-pgo-order-lmod-pin lmod (xa-cmod-pgo cmod0b) top-fn))
          (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmod0b))
-         (s2 (xa-air-m4b-stage2-rt-opts-tbl lmod cmod0b uses-jit-p bclo-refs0 jit-note-p bclo-tbl))
+         (s2 (xa-air-m4b-stage2-rt-opts-tbl lmod cmod0b uses-jit-p bclo-refs0 jit-note-p bclo-tbl (if o0-p 'o0 t)))
          (cmod0d0 (nth 0 s2))
          (cmod0d (if on-p (xa-on-cmod-set-fns cmod0d0 (xa-air-mod-funcs lmod)) cmod0d0))
          (sst2 (nth 1 s2))
