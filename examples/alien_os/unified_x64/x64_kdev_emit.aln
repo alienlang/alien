@@ -15,18 +15,16 @@
   ;; +30=capstone_inp_wake_slot +31=kcore_leaf_dom_table_op +32=sched_set
   ;; +33=emit_fmt +34=print +35=panic
   (def- kdev-exts () -> (list (pair str bool))
-    (list (cons "kdev_kd" t) (cons "kdev_dev_lock" t) (cons "kdev_io_lock" t) (cons "kdev_inp_lock" t)
-          (cons "frame_lock" t) (cons "sched_lock" t) (cons "objs" t) (cons "percpu" t)
-          (cons "doms" t) (cons "st" t) (cons "kglob" t)
-          (cons "memcpy" nil) (cons "memset" nil) (cons "kc7_kdev_step" nil)
-          (cons "spin_lock" nil) (cons "spin_lock_irqsave" nil) (cons "spin_unlock_irqrestore" nil)
-          (cons "uk_rdtsc" nil) (cons "clock_ns" nil) (cons "kern_exec" nil) (cons "cpu_id" nil)
-          (cons "kdom_dir" nil) (cons "kc6_leaf_call" nil) (cons "kc6_tri_call" nil)
-          (cons "blk_done" nil) (cons "vdev_reset" nil)
-          (cons "capstone_afs_dev_complete_locked" nil) (cons "capstone_afs_dev_submit_locked" nil)
-          (cons "capstone_afs_resv_authority_lost_framelocked" nil) (cons "netbroker_ctl" nil)
-          (cons "capstone_inp_wake_slot" nil) (cons "kcore_leaf_dom_table_op" nil)
-          (cons "sched_set" nil) (cons "emit_fmt" nil) (cons "print" nil) (cons "panic" nil)))
+    (a/ext-pairs
+      (list "kdev_kd" "kdev_dev_lock" "kdev_io_lock" "kdev_inp_lock" "frame_lock" "sched_lock"
+            "objs" "percpu" "doms" "st" "kglob")
+      (list "memcpy" "memset" "kc7_kdev_step" "spin_lock" "spin_lock_irqsave"
+            "spin_unlock_irqrestore" "uk_rdtsc" "clock_ns" "kern_exec" "cpu_id" "kdom_dir"
+            "kc6_leaf_call" "kc6_tri_call" "blk_done" "vdev_reset"
+            "capstone_afs_dev_complete_locked" "capstone_afs_dev_submit_locked"
+            "capstone_afs_resv_authority_lost_framelocked" "netbroker_ctl"
+            "capstone_inp_wake_slot" "kcore_leaf_dom_table_op" "sched_set" "emit_fmt" "print"
+            "panic")))
 
   ;; Local helper kd_bp(rax=b, r10=off, rbx=base) -> rax.
   (def- kdev-bp-fn () -> (list any)
@@ -46,8 +44,10 @@
   ;; [720..767] base[6], [768..807] lks[5], [808] d, [816] buf_va, [824] srf_out, [832] rl.
   ;; Regs: r12=ctx, r13=c(ctx+416), r14=buf4k, r15=&kdev_kd, rbx=base, rbp=rf.
   (def- kdev-prologue ((eb i64)) -> (list any)
-    (list
-      (a/lbl "kdev_exec")
+    (a/x-concat
+      (list
+        (list
+          (a/lbl "kdev_exec")
       (a/x-push (a/RBX)) (a/x-push (a/RBP)) (a/x-push (a/R12))
       (a/x-push (a/R13)) (a/x-push (a/R14)) (a/x-push (a/R15))
       (a/x-sub-ri (a/RSP) 856)
@@ -89,15 +89,10 @@
       (a/x-test-rr (a/RAX) (a/RAX))
       (a/x-cmove (a/RAX) (a/R12))
       (a/x-st64 (a/RBX) 16 (a/RAX))
-      (a/x-lea-rip (a/RAX) 2 0) (a/x-st64 (a/RBX) 24 (a/RAX))
-      (a/x-lea-rip (a/RAX) (fx+ eb 6) 0) (a/x-st64 (a/RBX) 32 (a/RAX))
-      (a/x-lea-rip (a/RAX) (fx+ eb 7) 0) (a/x-st64 (a/RBX) 40 (a/RAX))
-      ;; lks[0..4] = {&kdev_dev_lock, &frame_lock, &kdev_io_lock, &kdev_inp_lock, &sched_lock}
-      (a/x-lea-rip (a/RAX) (fx+ eb 1) 0) (a/x-st64 (a/RSP) 768 (a/RAX))
-      (a/x-lea-rip (a/RAX) (fx+ eb 4) 0) (a/x-st64 (a/RSP) 776 (a/RAX))
-      (a/x-lea-rip (a/RAX) (fx+ eb 2) 0) (a/x-st64 (a/RSP) 784 (a/RAX))
-      (a/x-lea-rip (a/RAX) (fx+ eb 3) 0) (a/x-st64 (a/RSP) 792 (a/RAX))
-      (a/x-lea-rip (a/RAX) (fx+ eb 5) 0) (a/x-st64 (a/RSP) 800 (a/RAX))
+      (a/x-lea-rip (a/RAX) 2 0) (a/x-st64 (a/RBX) 24 (a/RAX)))
+      (a/x-lea-st64-run (a/RBX) 32 eb (list 6 7))
+      (a/x-lea-st64-run (a/RSP) 768 eb (list 1 4 2 3 5))
+      (list
       ;; Main loop
       (a/lbl "loop")
       (a/x-ld64 (a/RAX) (a/R12) 512)
@@ -117,11 +112,9 @@
       (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "done")
       (a/x-cmp-ri (a/RAX) 15) (a/x-je "loop")
       (a/x-cmp-ri (a/RAX) 1) (a/x-je "act12")
-      (a/x-cmp-ri (a/RAX) 2) (a/x-je "act12")
-      (a/x-cmp-ri (a/RAX) 3) (a/x-je "act3")
-      (a/x-cmp-ri (a/RAX) 4) (a/x-je "act4")
-      (a/x-cmp-ri (a/RAX) 5) (a/x-je "act5")
-      (a/x-cmp-ri (a/RAX) 6) (a/x-je "act6")
+      (a/x-cmp-ri (a/RAX) 2) (a/x-je "act12"))
+      (a/x-cmp-je-tbl (a/RAX) "act" (list 3 4 5 6))
+      (list
       (a/x-jmp "loop")
       ;; Done epilogue
       (a/lbl "done")
@@ -134,7 +127,7 @@
       (a/x-add-ri (a/RSP) 856)
       (a/x-pop (a/R15)) (a/x-pop (a/R14)) (a/x-pop (a/R13))
       (a/x-pop (a/R12)) (a/x-pop (a/RBP)) (a/x-pop (a/RBX))
-      (a/x-ret)))
+      (a/x-ret)))))
 
   ;; Actions 1, 2 (locks/IRQs) and 3 (clocks/pause/hlt/cpu_id).
   (def- kdev-act123 ((eb i64)) -> (list any)
@@ -359,29 +352,16 @@
     (let* ((kd (kdev-kd-data)))
       (if (not (fx= (len kd) 1464)) nil
         (let* ((eb 5)
-               (defs (put (put (put (put (map)
-                       "kdev_kd" (vec 4 0 1464))
-                       "kdev_dev_lock" (vec 3 1024 4))
-                       "kdev_io_lock" (vec 3 1028 4))
-                       "kdev_inp_lock" (vec 3 1032 4)))
-               (ro (bytes-concat (list "gpuinput result=fail reason=devices-down\n" (bytes-byte 0)
-                                       "ioapic_route" (bytes-byte 0)
-                                       "block request never completed" (bytes-byte 0))))
-               (insns (append (kdev-bp-fn)
-                              (append (kdev-prologue eb)
-                                      (append (kdev-act123 eb)
-                                              (append (kdev-act45 eb) (kdev-act6 eb))))))
-               (lk (a/asm-link insns))
-               (text (str (at lk 0)))
-               (r-tx (str (at lk 1)))
+               (defs (a/bss-def-map
+                       (list (vec "kdev_kd" 4 0 1464) (vec "kdev_dev_lock" 3 1024 4)
+                             (vec "kdev_io_lock" 3 1028 4) (vec "kdev_inp_lock" 3 1032 4))))
+               (ro (a/ro-cstrs (list "gpuinput result=fail reason=devices-down\n" "ioapic_route"
+                                     "block request never completed")))
+               (lk (a/asm-link (a/x-concat (list (kdev-bp-fn) (kdev-prologue eb) (kdev-act123 eb)
+                                                 (kdev-act45 eb) (kdev-act6 eb)))))
                (lbls (at lk 2))
-               (bp-off (get lbls "kd_bp"))
-               (fn-off (get lbls "kdev_exec"))
-               (end-off (get lbls "_end"))
-               (syms (append (list (vec "" 0 0 0 0 0)
-                                   (vec "" 0 3 2 0 0)
-                                   (vec "" 0 3 3 0 0)
-                                   (vec "kd_bp" 0 2 1 bp-off (fx- fn-off bp-off))
-                                   (vec "kdev_exec" 1 2 1 fn-off (fx- end-off fn-off)))
+               (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 2 0 0) (vec "" 0 3 3 0 0))
+                             (a/loc-fn-syms-from-lbls (list "kd_bp" "kdev_exec") lbls)
+                             (a/fn-syms-from-lbls (list "kdev_exec" "_end") lbls nil)
                              (a/build-ext-or-def-syms (kdev-exts) defs nil))))
-          (a/write-elf-obj-data out-path text ro 1040 kd r-tx syms 4))))))
+          (a/write-elf-obj-data out-path (str (at lk 0)) ro 1040 kd (str (at lk 1)) syms 4))))))

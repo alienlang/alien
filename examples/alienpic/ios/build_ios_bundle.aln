@@ -5,13 +5,7 @@
 ;;; Pure Alien replacement for the deprecated build_ios_bundle.sh wrapper.
 
 (import sh :as sh)
-
-(def- repo-root () -> str (!fs-ro !exec)
-  (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
-         (rp (if (stringp sp) (let ((r (sh/realpath sp))) (if (null r) sp r)) nil)))
-    (if (stringp rp)
-      (sh/dirname (sh/dirname (sh/dirname (sh/dirname rp))))
-      (sh/getenv-or "PWD" "."))))
+(import ios_cli_common :as ic)
 
 (struct Opts
   (direct bool)
@@ -28,29 +22,26 @@
     (t (progn (print-err (cat "Unknown argument: " (car args)))
               (make-opts (opts-direct acc) nil t)))))
 
-(def- run-cmd ((label str) (argv (list str))) -> i64 (!io !exec)
-  (let* ((r (sh/exec-cmd argv ""))
-         (rc (at r 0)))
-    (if (fx> (len (at r 1)) 0) (print (at r 1)) nil)
-    (if (fx> (len (at r 2)) 0) (print-err (at r 2)) nil)
-    (if (fx= rc 0) 0
-      (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) rc))))
+;; Emit one Typed Alien-S leaf Mach-O object for an Apple target after path safety checks.
+(def- emit-ios-leaf ((alien-bin str) (root str) (leaf-dir str) (label str)
+                     (src-rel str) (out-name str) (target str) (fp-simd bool)) -> i64 (!io !exec !fs-ro)
+  (let ((out (sh/path-join leaf-dir out-name)))
+    (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out))
+      (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
+      (let ((base (list alien-bin "--alien-s" "--hidden"))
+            (tail (list "--target" target "--minos" "17.0" "-O2" "--verify-ir"
+                        "--file" (sh/path-join root src-rel) "--out-obj" out)))
+        (ic/run-cmd (cat "emit " label)
+          (append (if fp-simd (append base (list "--allow-fp-simd")) base) tail))))))
 
-;; Emit the AMUIKitHost.m FP/chrome Typed Alien-S leaf (`am_uikit_s_*`, --allow-fp-simd) for one Apple target.
-(def- emit-uikit-leaf ((alien-bin str) (root str) (leaf-dir str) (out str) (target str)) -> i64 (!io !exec !fs-ro)
-  (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out))
-    (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
-    (run-cmd (cat "emit am_uikit_leaf_s (" target ")")
-      (list alien-bin "--alien-s" "--hidden" "--allow-fp-simd" "--target" target "--minos" "17.0" "-O2"
-            "--verify-ir" "--file" (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln") "--out-obj" out))))
-
-;; Emit the integer-only am_anim.c slot-pool Typed Alien-S leaf (`am_anim_s_*`) for one Apple target.
-(def- emit-anim-leaf ((alien-bin str) (root str) (leaf-dir str) (out str) (target str)) -> i64 (!io !exec !fs-ro)
-  (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out))
-    (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
-    (run-cmd (cat "emit am_anim_leaf_s (" target ")")
-      (list alien-bin "--alien-s" "--hidden" "--target" target "--minos" "17.0" "-O2"
-            "--verify-ir" "--file" (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln") "--out-obj" out))))
+;; Emit a table of (label src-rel out-name target fp-simd) Typed Alien-S leaves in sequence.
+(def- emit-ios-leaves ((alien-bin str) (root str) (leaf-dir str)
+                       (specs (list (vec any)))) -> i64 (!io !exec !fs-ro)
+  (if (null specs)
+    0
+    (let* ((sp (car specs))
+           (rc (emit-ios-leaf alien-bin root leaf-dir (at sp 0) (at sp 1) (at sp 2) (at sp 3) (at sp 4))))
+      (if (not (fx= rc 0)) rc (emit-ios-leaves alien-bin root leaf-dir (cdr specs))))))
 
 (def- root-contents-json () -> str "{\"info\":{\"author\":\"xcode\",\"version\":1}}")
 
@@ -70,7 +61,7 @@
       (progn (print-err (cat "[FAIL] missing asset: " src)) 1)
       (progn
         (sh/mkdir-p img-set)
-        (let ((rc (run-cmd (cat "copy " fname) (list "cp" src dst))))
+        (let ((rc (ic/run-cmd (cat "copy " fname) (list "cp" src dst))))
           (if (not (fx= rc 0)) rc
             (progn (write-file (sh/path-join img-set "Contents.json") (imageset-contents-json fname)) 0)))))))
 
@@ -86,7 +77,7 @@
          (icon-json (sh/path-join icon-set "Contents.json"))
          (alien-run (let ((b (sh/path-join root "build/alien-run")))
                       (if (sh/file-p b) b "alien-run")))
-         (rc (run-cmd "gen_icons --ios"
+         (rc (ic/run-cmd "gen_icons --ios"
                (list alien-run "--lib-dir" (sh/path-join root "lib") gen-src icon-set "--ios"))))
     (if (fx= rc 0)
       (progn (write-file icon-json (icon-contents-json)) 0)
@@ -94,7 +85,7 @@
 
 ;; Entry point for building the AlienPic iOS app bundle and generated resources.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
-  (let* ((root (repo-root))
+  (let* ((root (ic/repo-root))
          (opts (parse-opts (cdr (sys-argv)) (make-opts nil nil nil)))
          (ios-dir (sh/path-join root "examples/alienpic/ios"))
          (out-dir (sh/path-join ios-dir "GeneratedResources"))
@@ -119,97 +110,32 @@
          (sh/mkdir-p out-dir)
          (sh/mkdir-p leaf-dir)
          (print (cat "==> Compiling " app-src " -> " (sh/path-join out-dir "alienpic.ambc")))
-         (let* ((rc1 (run-cmd "emit bytecode"
+         (let* ((rc1 (ic/run-cmd "emit bytecode"
                        (list (sh/path-join root "build/alien-run")
                              "--lib-dir" (sh/path-join root "lib")
                              (sh/path-join root "examples/touch/emit_bytecode.aln")
                              app-src (sh/path-join out-dir "alienpic.ambc"))))
                 (alien-bin (let ((b (sh/path-join root "build/alien")))
                              (if (sh/file-p b) b "alien")))
-                (leaf-ios (sh/path-join leaf-dir "am_ios_leaf_s_ios_arm64.o"))
-                (leaf-sim (sh/path-join leaf-dir "am_ios_leaf_s_sim_arm64.o"))
-                (core-ios (sh/path-join leaf-dir "am_core_leaf_s_ios_arm64.o"))
-                (core-sim (sh/path-join leaf-dir "am_core_leaf_s_sim_arm64.o"))
-                (aot-ios (sh/path-join leaf-dir "am_core_aot_leaf_s_ios_arm64.o"))
-                (aot-sim (sh/path-join leaf-dir "am_core_aot_leaf_s_sim_arm64.o"))
-                (uikit-ios (sh/path-join leaf-dir "am_uikit_leaf_s_ios_arm64.o"))
-                (uikit-sim (sh/path-join leaf-dir "am_uikit_leaf_s_sim_arm64.o"))
-                (anim-ios (sh/path-join leaf-dir "am_anim_leaf_s_ios_arm64.o"))
-                (anim-sim (sh/path-join leaf-dir "am_anim_leaf_s_sim_arm64.o"))
-                (rc1b
-                  (cond
-                    ((not (fx= rc1 0)) rc1)
-                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p leaf-ios) (sh/dir-p leaf-ios))
-                     (progn (print-err (cat "[FAIL] unsafe output path: " leaf-ios)) 1))
-                    (t
-                     (run-cmd "emit am_ios_leaf_s (iphoneos)"
-                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_ios_leaf_s.aln")
-                             "--out-obj" leaf-ios)))))
-                (rc1c
-                  (cond
-                    ((not (fx= rc1b 0)) rc1b)
-                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p leaf-sim) (sh/dir-p leaf-sim))
-                     (progn (print-err (cat "[FAIL] unsafe output path: " leaf-sim)) 1))
-                    (t
-                     (run-cmd "emit am_ios_leaf_s (iphonesimulator)"
-                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
-                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_ios_leaf_s.aln")
-                             "--out-obj" leaf-sim)))))
-                (rc1d
-                  (cond
-                    ((not (fx= rc1c 0)) rc1c)
-                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p core-ios) (sh/dir-p core-ios))
-                     (progn (print-err (cat "[FAIL] unsafe output path: " core-ios)) 1))
-                    (t
-                     (run-cmd "emit am_core_leaf_s (iphoneos)"
-                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_core_leaf_s.aln")
-                             "--out-obj" core-ios)))))
-                (rc1e
-                  (cond
-                    ((not (fx= rc1d 0)) rc1d)
-                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p core-sim) (sh/dir-p core-sim))
-                     (progn (print-err (cat "[FAIL] unsafe output path: " core-sim)) 1))
-                    (t
-                     (run-cmd "emit am_core_leaf_s (iphonesimulator)"
-                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
-                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_core_leaf_s.aln")
-                             "--out-obj" core-sim)))))
-                (rc1f
-                  (cond
-                    ((not (fx= rc1e 0)) rc1e)
-                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p aot-ios) (sh/dir-p aot-ios))
-                     (progn (print-err (cat "[FAIL] unsafe output path: " aot-ios)) 1))
-                    (t
-                     (run-cmd "emit am_core_aot_leaf_s (iphoneos)"
-                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_core_aot_leaf_s.aln")
-                             "--out-obj" aot-ios)))))
-                (rc1g
-                  (cond
-                    ((not (fx= rc1f 0)) rc1f)
-                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p aot-sim) (sh/dir-p aot-sim))
-                     (progn (print-err (cat "[FAIL] unsafe output path: " aot-sim)) 1))
-                    (t
-                     (run-cmd "emit am_core_aot_leaf_s (iphonesimulator)"
-                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
-                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_core_aot_leaf_s.aln")
-                             "--out-obj" aot-sim)))))
-                (rc1h (if (not (fx= rc1g 0)) rc1g
-                        (emit-uikit-leaf alien-bin root leaf-dir uikit-ios "aarch64-apple-ios")))
-                (rc1i (if (not (fx= rc1h 0)) rc1h
-                        (emit-uikit-leaf alien-bin root leaf-dir uikit-sim "aarch64-apple-ios-sim")))
-                (rc1j (if (not (fx= rc1i 0)) rc1i
-                        (emit-anim-leaf alien-bin root leaf-dir anim-ios "aarch64-apple-ios")))
-                (rc1k (if (not (fx= rc1j 0)) rc1j
-                        (emit-anim-leaf alien-bin root leaf-dir anim-sim "aarch64-apple-ios-sim"))))
+                (leaf-specs
+                  (list
+                    (vec "am_ios_leaf_s (iphoneos)" "lib/touch/am_ios_leaf_s.aln" "am_ios_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
+                    (vec "am_ios_leaf_s (iphonesimulator)" "lib/touch/am_ios_leaf_s.aln" "am_ios_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)
+                    (vec "am_core_leaf_s (iphoneos)" "lib/touch/am_core_leaf_s.aln" "am_core_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
+                    (vec "am_core_leaf_s (iphonesimulator)" "lib/touch/am_core_leaf_s.aln" "am_core_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)
+                    (vec "am_core_aot_leaf_s (iphoneos)" "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
+                    (vec "am_core_aot_leaf_s (iphonesimulator)" "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)
+                    (vec "am_uikit_leaf_s (aarch64-apple-ios)" "ext/touch/ios/am_uikit_leaf_s.aln" "am_uikit_leaf_s_ios_arm64.o" "aarch64-apple-ios" t)
+                    (vec "am_uikit_leaf_s (aarch64-apple-ios-sim)" "ext/touch/ios/am_uikit_leaf_s.aln" "am_uikit_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" t)
+                    (vec "am_anim_leaf_s (aarch64-apple-ios)" "ext/touch/core/am_anim_leaf_s.aln" "am_anim_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
+                    (vec "am_anim_leaf_s (aarch64-apple-ios-sim)" "ext/touch/core/am_anim_leaf_s.aln" "am_anim_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)))
+                (rc1k (if (not (fx= rc1 0)) rc1 (emit-ios-leaves alien-bin root leaf-dir leaf-specs))))
            (if (not (fx= rc1k 0)) rc1k
              (let ((rc2 (if (opts-direct opts)
                           (progn
                             (print (cat "==> Emitting zero-clang Direct ARM64 Mach-O -> "
                                         (sh/path-join out-dir "alienpic_ios_arm64.o")))
-                            (run-cmd "emit Direct ARM64 Mach-O"
+                            (ic/run-cmd "emit Direct ARM64 Mach-O"
                               (list (sh/path-join root "build/alien-run")
                                     "--lib-dir" (sh/path-join root "lib")
                                     (sh/path-join root "examples/touch/emit_arm64.aln")

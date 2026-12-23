@@ -13,11 +13,8 @@
   ;; +50: "capstone reaper queue overflow\0" (31 B)
   ;; +81: "capstone dom obj\0" (17 B)
   (def- kcap3-rodata () -> str
-    (bytes-concat
-      (list "capstone fsm ring overflow" (bytes-byte 0)
-            "capstone sub-fsm depth" (bytes-byte 0)
-            "capstone reaper queue overflow" (bytes-byte 0)
-            "capstone dom obj" (bytes-byte 0))))
+    (a/ro-cstrs (list "capstone fsm ring overflow" "capstone sub-fsm depth"
+                      "capstone reaper queue overflow" "capstone dom obj")))
 
   ;; Release external symbols for x64_kcap3.o (eb = 6: 0=null, 1=.rodata, 2=.bss,
   ;; 3=cap_merge_prov_locked, 4=capstone_cut1_fault, 5=cap_run_fsm).
@@ -48,41 +45,28 @@
   ;;   +86=afs_unread_request_retired_framelocked +87=uk_rdtsc +88=afs_keystore_gate
   ;;   +89=kkeystore_syscall
   (def- kcap3-exts () -> (list (pair str bool))
-    (list
-      (cons "doms" t) (cons "st" t) (cons "caps_all" t) (cons "objs" t)
-      (cons "g_tickets" t) (cons "g_ticket_slot_ep" t) (cons "frame_owner" t)
-      (cons "dma_owner" t) (cons "kcs" t) (cons "g_cap32_tbl" t)
-      (cons "g_consent_bind" t) (cons "g_consent_tickets" t) (cons "g_reaper_q" t)
-      (cons "g_snaps" t) (cons "percpu" t) (cons "g_reap_buf" t)
-      (cons "s1" t) (cons "kglob" t) (cons "sched_lock" t) (cons "frame_lock" t)
-      (cons "permit_lock" t) (cons "prov_lock" t) (cons "lifecycle_lock" t)
-      (cons "print_lock" t) (cons "g_reaper_lock" t) (cons "g_afs_resv" t)
-      (cons "g_afs_frontier_poison" t) (cons "g_kcap_fsm_cfg" t)
-      (cons "cpu_id" nil) (cons "panic" nil) (cons "memset" nil) (cons "memcpy" nil)
-      (cons "kcap8_fsm_step" nil) (cons "spin_lock" nil) (cons "spin_lock_irqsave" nil)
-      (cons "spin_unlock_irqrestore" nil) (cons "kc4_core_op" nil) (cons "kcap5_misc_op" nil)
-      (cons "kdev_dir" nil) (cons "kkeystore_op" nil) (cons "netbroker_ctl" nil)
-      (cons "kdom_dir" nil) (cons "clock_ns" nil) (cons "dom_pt" nil)
-      (cons "upt_lookup" nil) (cons "upt_map" nil) (cons "kpool_op" nil)
-      (cons "cap_scrub_free_batch" nil) (cons "sched_set" nil) (cons "kern_exec" nil)
-      (cons "capstone_consent_mint_admit" nil) (cons "cap_egress_allowed" nil)
-      (cons "capstone_afs_halt_serialized" nil) (cons "afs_store_fence_op" nil)
-      (cons "afs_ticket_prov" nil) (cons "afs_policy_info" nil) (cons "afs_space_op" nil)
-      (cons "capstone_afs_halted_schedlocked" nil) (cons "capstone_blk_io" nil)
-      (cons "uart_write" nil) (cons "capstone_gpu_commit_user" nil)
-      (cons "afs_ready_commit_locked" nil) (cons "cap_mint" nil)
-      (cons "afs_recv_gate_prov_framelocked" nil) (cons "afs_recv_fold_prov_framelocked" nil)
-      (cons "netbroker_ipc_in" nil) (cons "afs_request_gate_locked" nil)
-      (cons "afs_kernel_reply_gate_locked" nil) (cons "cap_tlb_shoot_dom" nil)
-      (cons "afs_reply_gate_locked" nil) (cons "capstone_afs_writer_reserved_locked" nil)
-      (cons "afs_writer_frozen_locked" nil) (cons "afs_ticket_admit_locked" nil)
-      (cons "afs_commit_locked" nil) (cons "cap_fsm" nil) (cons "sched_wake" nil)
-      (cons "kick_idle_cpus" nil) (cons "elf_hdr_check" nil) (cons "fs_snap_copy_frames" nil)
-      (cons "afs_cut1_halt" nil) (cons "fpu_scrub" nil)
-      (cons "afs_ticket_expired_framelocked" nil) (cons "afs_reap_ticket_framelocked" nil)
-      (cons "afs_blk_reset_framelocked" nil) (cons "afs_fence_latch_locked" nil)
-      (cons "afs_cut1_latched_locked" nil) (cons "afs_unread_request_retired_framelocked" nil)
-      (cons "uk_rdtsc" nil) (cons "afs_keystore_gate" nil) (cons "kkeystore_syscall" nil)))
+    (a/ext-pairs
+      (list "doms" "st" "caps_all" "objs" "g_tickets" "g_ticket_slot_ep" "frame_owner" "dma_owner"
+            "kcs" "g_cap32_tbl" "g_consent_bind" "g_consent_tickets" "g_reaper_q" "g_snaps"
+            "percpu" "g_reap_buf" "s1" "kglob" "sched_lock" "frame_lock" "permit_lock" "prov_lock"
+            "lifecycle_lock" "print_lock" "g_reaper_lock" "g_afs_resv" "g_afs_frontier_poison"
+            "g_kcap_fsm_cfg")
+      (list "cpu_id" "panic" "memset" "memcpy" "kcap8_fsm_step" "spin_lock" "spin_lock_irqsave"
+            "spin_unlock_irqrestore" "kc4_core_op" "kcap5_misc_op" "kdev_dir" "kkeystore_op"
+            "netbroker_ctl" "kdom_dir" "clock_ns" "dom_pt" "upt_lookup" "upt_map" "kpool_op"
+            "cap_scrub_free_batch" "sched_set" "kern_exec" "capstone_consent_mint_admit"
+            "cap_egress_allowed" "capstone_afs_halt_serialized" "afs_store_fence_op"
+            "afs_ticket_prov" "afs_policy_info" "afs_space_op" "capstone_afs_halted_schedlocked"
+            "capstone_blk_io" "uart_write" "capstone_gpu_commit_user" "afs_ready_commit_locked"
+            "cap_mint" "afs_recv_gate_prov_framelocked" "afs_recv_fold_prov_framelocked"
+            "netbroker_ipc_in" "afs_request_gate_locked" "afs_kernel_reply_gate_locked"
+            "cap_tlb_shoot_dom" "afs_reply_gate_locked" "capstone_afs_writer_reserved_locked"
+            "afs_writer_frozen_locked" "afs_ticket_admit_locked" "afs_commit_locked" "cap_fsm"
+            "sched_wake" "kick_idle_cpus" "elf_hdr_check" "fs_snap_copy_frames" "afs_cut1_halt"
+            "fpu_scrub" "afs_ticket_expired_framelocked" "afs_reap_ticket_framelocked"
+            "afs_blk_reset_framelocked" "afs_fence_latch_locked" "afs_cut1_latched_locked"
+            "afs_unread_request_retired_framelocked" "uk_rdtsc" "afs_keystore_gate"
+            "kkeystore_syscall")))
 
   ;; Emit cap_merge_prov_locked(rdi=slot, rsi=hwm, rdx=fhwm, rcx=sinks) and
   ;; capstone_cut1_fault(rdi=f, rsi=c, rdx=vec).
@@ -134,21 +118,6 @@
       (a/x-add-ri (a/RSP) 56)
       (a/x-pop (a/R14)) (a/x-pop (a/R13)) (a/x-pop (a/R12)) (a/x-pop (a/RBX)) (a/x-ret)))
 
-  ;; Prepend reversed items from xs onto acc in O(|xs|).
-  (def- rev-prepend ((xs (list any)) (acc (list any))) -> (list any)
-    (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
-
-  ;; Generate sequential cmp-ri / jne / lea-rip dispatch chain for register r from idx..end in O(n-i).
-  (def- emit-idx-lea-chain ((r i64) (pfx str) (i i64) (n i64) (eb i64) (tail (list any)) (acc (list any))) -> (list any)
-    (if (fx> i n)
-      (reverse acc)
-      (let* ((nxt (cat pfx (str (fx+ i 1))))
-             (a1 (cons (a/x-lea-rip (a/RAX) (fx+ eb i) 0)
-                   (cons (a/x-jne nxt)
-                     (cons (a/x-cmp-ri r i)
-                       (cons (a/lbl (cat pfx (str i))) acc))))))
-        (emit-idx-lea-chain r pfx (fx+ i 1) n eb tail (rev-prepend tail a1)))))
-
   ;; Emit local helper cap_bp_fn(rdi=f, rsi=vm, rdx=b, rcx=off) -> rax.
   ;; Preserves rbx, r12..r15; clobbers rax only.
   (def- emit-cap-bp ((eb i64)) -> (list any)
@@ -162,7 +131,7 @@
         (a/x-cmp-ri (a/RDX) 20) (a/x-jne "bp_19") (a/x-lea-idx (a/RAX) (a/RSI) (a/RCX) 1 0) (a/x-ret)
         (a/lbl "bp_19")
         (a/x-cmp-ri (a/RDX) 19) (a/x-jne "bp_1") (a/x-lea-idx (a/RAX) (a/RDI) (a/RCX) 1 0) (a/x-ret))
-      (emit-idx-lea-chain (a/RDX) "bp_" 1 14 (fx- eb 1) (list (a/x-jmp "bp_add")) nil)
+      (a/x-idx-lea-chain (a/RDX) "bp_" 1 14 (fx- eb 1) (list (a/x-jmp "bp_add")))
       (list
         (a/lbl "bp_15") (a/x-cmp-ri (a/RDX) 15) (a/x-jne "bp_16") (a/x-ld64-rip (a/RAX) (fx+ eb 27) 8) (a/x-jmp "bp_add")
         (a/lbl "bp_16") (a/x-cmp-ri (a/RDX) 16) (a/x-jne "bp_17") (a/x-ld64-rip (a/RAX) (fx+ eb 27) 16) (a/x-jmp "bp_add")
@@ -174,7 +143,7 @@
   (def- emit-lock-ptr ((eb i64)) -> (list any)
     (append
       (list (a/lbl "cap_lock_ptr"))
-      (emit-idx-lea-chain (a/RDI) "lp_" 0 5 (fx+ eb 18) (list (a/x-ret)) nil)
+      (a/x-idx-lea-chain (a/RDI) "lp_" 0 5 (fx+ eb 18) (list (a/x-ret)))
       (list (a/lbl "lp_6") (a/x-lea-rip (a/RAX) (fx+ eb 24) 0) (a/x-ret))))
 
   ;; cap_run_fsm frame (5 pushes + ret = 48 -> 0 mod 16; sub rsp, 320 -> 0 mod 16):
@@ -192,8 +161,10 @@
   ;; Callee-saved regs during loop: rbx=vm, r12=f, r13=test_cb, r14=a0, r15=a1.
   ;; Emit prologue, VM init, loop header, and dispatch table.
   (def- fsm-prologue-loop ((eb i64)) -> (list any)
-    (list
-      (a/lbl "cap_run_fsm")
+    (a/x-concat
+      (list
+        (list
+          (a/lbl "cap_run_fsm")
       (a/x-push (a/RBX)) (a/x-push (a/R12)) (a/x-push (a/R13)) (a/x-push (a/R14)) (a/x-push (a/R15))
       (a/x-sub-ri (a/RSP) 320)
       (a/x-mov-rr (a/R14) (a/RDI)) (a/x-mov-rr (a/R15) (a/RSI)) (a/x-mov-rr (a/RBX) (a/RDX))
@@ -242,15 +213,9 @@
       (a/x-call-sym (fx+ eb 32))
       (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "fsm_done")
       (a/x-cmp-ri (a/RAX) 99) (a/x-je "fsm_loop")
-      (a/x-ld64 (a/R14) (a/RBX) 32) (a/x-ld64 (a/R15) (a/RBX) 40)
-      (a/x-cmp-ri (a/RAX) 1) (a/x-je "act_1") (a/x-cmp-ri (a/RAX) 2) (a/x-je "act_2")
-      (a/x-cmp-ri (a/RAX) 3) (a/x-je "act_3") (a/x-cmp-ri (a/RAX) 4) (a/x-je "act_4")
-      (a/x-cmp-ri (a/RAX) 5) (a/x-je "act_5") (a/x-cmp-ri (a/RAX) 6) (a/x-je "act_6")
-      (a/x-cmp-ri (a/RAX) 7) (a/x-je "act_7") (a/x-cmp-ri (a/RAX) 8) (a/x-je "act_8")
-      (a/x-cmp-ri (a/RAX) 9) (a/x-je "act_9") (a/x-cmp-ri (a/RAX) 10) (a/x-je "act_10")
-      (a/x-cmp-ri (a/RAX) 11) (a/x-je "act_11") (a/x-cmp-ri (a/RAX) 12) (a/x-je "act_12")
-      (a/x-cmp-ri (a/RAX) 13) (a/x-je "act_13") (a/x-cmp-ri (a/RAX) 14) (a/x-je "act_14")
-      (a/x-jmp "fsm_loop")))
+      (a/x-ld64 (a/R14) (a/RBX) 32) (a/x-ld64 (a/R15) (a/RBX) 40))
+      (a/x-cmp-je-tbl (a/RAX) "act_" (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14))
+      (list (a/x-jmp "fsm_loop")))))
 
   ;; Emit act 1, 2 (locks), act 3 (core/misc leaf), act 4 (user copy), act 5 (clock_ns), act 8, 10..14.
   (def- fsm-acts-basic ((eb i64)) -> (list any)
@@ -450,19 +415,13 @@
 
   ;; Emit act 9 dispatch and a0 cases 1..56.
   (def- fsm-act9-lo ((eb i64)) -> (list any)
-    (list
-      (a/lbl "act_9")
-      (a/x-cmp-ri (a/R14) 1) (a/x-je "a9_1") (a/x-cmp-ri (a/R14) 10) (a/x-je "a9_10")
-      (a/x-cmp-ri (a/R14) 16) (a/x-je "a9_16") (a/x-cmp-ri (a/R14) 21) (a/x-je "a9_21")
-      (a/x-cmp-ri (a/R14) 23) (a/x-je "a9_23") (a/x-cmp-ri (a/R14) 25) (a/x-je "a9_25")
-      (a/x-cmp-ri (a/R14) 27) (a/x-je "a9_27") (a/x-cmp-ri (a/R14) 33) (a/x-je "a9_33")
-      (a/x-cmp-ri (a/R14) 34) (a/x-je "a9_34") (a/x-cmp-ri (a/R14) 41) (a/x-je "a9_41")
-      (a/x-cmp-ri (a/R14) 43) (a/x-je "a9_43") (a/x-cmp-ri (a/R14) 45) (a/x-je "a9_45")
-      (a/x-cmp-ri (a/R14) 50) (a/x-je "a9_50") (a/x-cmp-ri (a/R14) 51) (a/x-je "a9_51")
-      (a/x-cmp-ri (a/R14) 53) (a/x-je "a9_53") (a/x-cmp-ri (a/R14) 56) (a/x-je "a9_56")
-      (a/x-cmp-ri (a/R14) 57) (a/x-je "a9_57") (a/x-cmp-ri (a/R14) 66) (a/x-je "a9_66")
-      (a/x-cmp-ri (a/R14) 74) (a/x-je "a9_74") (a/x-cmp-ri (a/R14) 77) (a/x-je "a9_77")
-      (a/x-cmp-ri (a/R14) 85) (a/x-je "a9_85") (a/x-jmp "fsm_loop")
+    (a/x-concat
+      (list
+        (list (a/lbl "act_9"))
+        (a/x-cmp-je-tbl (a/R14) "a9_"
+          (list 1 10 16 21 23 25 27 33 34 41 43 45 50 51 53 56 57 66 74 77 85))
+        (list
+          (a/x-jmp "fsm_loop")
 
       (a/lbl "a9_1")
       (a/x-call-sym (fx+ eb 52)) (a/x-mov32-rr (a/RAX) (a/RAX)) (a/x-test-rr (a/RAX) (a/RAX))
@@ -577,7 +536,7 @@
       (a/x-mov32-rr (a/RDI) (a/R15)) (a/x-ld64 (a/RSI) (a/RBX) 48)
       (a/x-call-sym (fx+ eb 68)) (a/x-mov32-rr (a/RAX) (a/RAX))
       (a/x-mov-imm (a/RCX) -1) (a/x-zero (a/RDX)) (a/x-test-rr (a/RAX) (a/RAX))
-      (a/x-cmovne (a/RDX) (a/RCX)) (a/x-st64 (a/RBX) 24 (a/RDX)) (a/x-jmp "fsm_loop")))
+      (a/x-cmovne (a/RDX) (a/RCX)) (a/x-st64 (a/RBX) 24 (a/RDX)) (a/x-jmp "fsm_loop")))))
 
   ;; Emit act 9 case 57 (AFS send/reply gate & commit).
   (def- fsm-act9-57 ((eb i64)) -> (list any)
@@ -653,18 +612,13 @@
 
   ;; Emit act 9 case 66 (sub-ops 16..47).
   (def- fsm-act9-66 ((eb i64)) -> (list any)
-    (list
-      (a/lbl "a9_66")
-      (a/x-cmp-ri (a/R15) 16) (a/x-je "a66_16") (a/x-cmp-ri (a/R15) 17) (a/x-je "a66_17")
-      (a/x-cmp-ri (a/R15) 18) (a/x-je "a66_18") (a/x-cmp-ri (a/R15) 19) (a/x-je "a66_19")
-      (a/x-cmp-ri (a/R15) 22) (a/x-je "a66_22") (a/x-cmp-ri (a/R15) 23) (a/x-je "a66_23")
-      (a/x-cmp-ri (a/R15) 25) (a/x-je "a66_25") (a/x-cmp-ri (a/R15) 28) (a/x-je "a66_28")
-      (a/x-cmp-ri (a/R15) 32) (a/x-je "a66_32") (a/x-cmp-ri (a/R15) 33) (a/x-je "a66_33")
-      (a/x-cmp-ri (a/R15) 37) (a/x-je "a66_37") (a/x-cmp-ri (a/R15) 38) (a/x-je "a66_38")
-      (a/x-cmp-ri (a/R15) 40) (a/x-je "a66_40") (a/x-cmp-ri (a/R15) 45) (a/x-je "a66_45")
-      (a/x-cmp-ri (a/R15) 47) (a/x-je "a66_47") (a/x-cmp-ri (a/R15) 49) (a/x-je "a66_49")
-      (a/x-cmp-ri (a/R15) 53) (a/x-je "a66_53") (a/x-cmp-ri (a/R15) 54) (a/x-je "a66_54")
-      (a/x-jmp "fsm_loop")
+    (a/x-concat
+      (list
+        (list (a/lbl "a9_66"))
+        (a/x-cmp-je-tbl (a/R15) "a66_"
+          (list 16 17 18 19 22 23 25 28 32 33 37 38 40 45 47 49 53 54))
+        (list
+          (a/x-jmp "fsm_loop")
 
       (a/lbl "a66_16")
       (a/x-ld64 (a/RAX) (a/RBX) 48) (a/x-lea-rip (a/RDI) 1 81)
@@ -748,7 +702,7 @@
       (a/x-st64 (a/RBX) 24 (a/RAX))
       (a/x-test-rr (a/R13) (a/R13)) (a/x-je "fsm_loop")
       (a/x-mov-imm (a/RDI) 47) (a/x-mov-rr (a/RSI) (a/RAX)) (a/x-ld64 (a/RDX) (a/RBX) 56)
-      (a/x-zero (a/RCX)) (a/x-call-reg (a/R13)) (a/x-jmp "fsm_loop")))
+      (a/x-zero (a/RCX)) (a/x-call-reg (a/R13)) (a/x-jmp "fsm_loop")))))
 
   ;; Emit act 9 case 66 (sub-ops 49..54), cases 74, 77, 85, cap_run_fsm epilogue, and cap_rd_u16.
   (def- fsm-act9-tail ((eb i64)) -> (list any)
@@ -819,22 +773,15 @@
   ;; Owned Ring-0 release Capstone .data/.bss definitions appended after internal 63,504 B workspace
   ;; (starting at 63,552 = 993 * 64 for 64 B alignment on g_cap32_tbl). Zero test symbols.
   (def- kcap3-rel-defs () -> (map str (vec i64))
-    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
-      "kcs" (vec 4 0 336))
-      "g_cap32_tbl" (vec 3 63552 1024))
-      "g_consent_bind" (vec 3 64576 3584))
-      "g_consent_tickets" (vec 3 68160 2560))
-      "g_snaps" (vec 3 70720 4288))
-      "g_tickets" (vec 3 75008 13312))
-      "g_ticket_slot_ep" (vec 3 88320 512))
-      "g_reaper_q" (vec 3 88832 512))
-      "s1" (vec 3 89344 398248))
-      "g_reap_buf" (vec 3 487592 536))
-      "lifecycle_lock" (vec 3 488128 4))
-      "permit_lock" (vec 3 488132 4))
-      "prov_lock" (vec 3 488136 4))
-      "g_reaper_lock" (vec 3 488140 4))
-      "cap_scratch" (vec 3 488144 8192)))
+    (a/bss-def-map
+      (list (vec "kcs" 4 0 336) (vec "g_cap32_tbl" 3 63552 1024)
+            (vec "g_consent_bind" 3 64576 3584) (vec "g_consent_tickets" 3 68160 2560)
+            (vec "g_snaps" 3 70720 4288) (vec "g_tickets" 3 75008 13312)
+            (vec "g_ticket_slot_ep" 3 88320 512) (vec "g_reaper_q" 3 88832 512)
+            (vec "s1" 3 89344 398248) (vec "g_reap_buf" 3 487592 536)
+            (vec "lifecycle_lock" 3 488128 4) (vec "permit_lock" 3 488132 4)
+            (vec "prov_lock" 3 488136 4) (vec "g_reaper_lock" 3 488140 4)
+            (vec "cap_scratch" 3 488144 8192))))
 
   ;; Extra release .bss symbols exported for external C/emitter users not in kcap3-exts.
   (def- kcap3-extra-rel-syms () -> (list (vec any))
@@ -878,24 +825,17 @@
   ;; +27=panic +28=capstone_afs_halted_schedlocked +29=spin_lock_irqsave +30=obj_revoke_all
   ;; +31=spin_unlock_irqrestore +32=cap_fsm +33=cap_test_apply_sys_hook
   (def- kcap-test3-exts () -> (list (pair str bool))
-    (list
-      (cons "g_ap_tsc_offset_cyc" t) (cons "kglob" t) (cons "g_test_spawn_parked" t)
-      (cons "g_lifecycle_lock_owner" t) (cons "g_test_sched_lock_seq" t)
-      (cons "g_b3_pf_watch_slot" t) (cons "g_b3_pf_start_ns" t)
-      (cons "g_test_force_tlb_fail" t) (cons "g_test_recv_ser_slot" t)
-      (cons "st" t) (cons "sched_lock" t) (cons "g_test_recv_held_bits" t)
-      (cons "g_test_recv_seq_map" t) (cons "g_test_revoke_before_step3" t)
-      (cons "permit_lock" t) (cons "objs" t) (cons "g_test_svc_ready_kill_slot" t)
-      (cons "g_test_svc_ready_post_store_kill_slot" t) (cons "g_test_spawn_cut1_kill_slot" t)
-      (cons "doms" t) (cons "g_test_spawn_saw_dying_before_inval" t)
-      (cons "g_v21_init_saw_files_ready" t)
-      (cons "kcap_test_all_op" nil) (cons "cpu_id" nil) (cons "afs_test_cut1_pause_wait" nil)
-      (cons "k4_test" nil) (cons "kern_exec" nil) (cons "panic" nil)
-      (cons "capstone_afs_halted_schedlocked" nil) (cons "spin_lock_irqsave" nil)
-      (cons "obj_revoke_all" nil) (cons "spin_unlock_irqrestore" nil)
-      (cons "cap_fsm" nil) (cons "cap_test_apply_sys_hook" nil)
-      (cons "k4_misc2" nil) (cons "cap_sys_call" nil)
-      (cons "nb_test_ctrl" nil) (cons "nb_test_script" nil)))
+    (a/ext-pairs
+      (list "g_ap_tsc_offset_cyc" "kglob" "g_test_spawn_parked" "g_lifecycle_lock_owner"
+            "g_test_sched_lock_seq" "g_b3_pf_watch_slot" "g_b3_pf_start_ns" "g_test_force_tlb_fail"
+            "g_test_recv_ser_slot" "st" "sched_lock" "g_test_recv_held_bits" "g_test_recv_seq_map"
+            "g_test_revoke_before_step3" "permit_lock" "objs" "g_test_svc_ready_kill_slot"
+            "g_test_svc_ready_post_store_kill_slot" "g_test_spawn_cut1_kill_slot" "doms"
+            "g_test_spawn_saw_dying_before_inval" "g_v21_init_saw_files_ready")
+      (list "kcap_test_all_op" "cpu_id" "afs_test_cut1_pause_wait" "k4_test" "kern_exec" "panic"
+            "capstone_afs_halted_schedlocked" "spin_lock_irqsave" "obj_revoke_all"
+            "spin_unlock_irqrestore" "cap_fsm" "cap_test_apply_sys_hook" "k4_misc2" "cap_sys_call"
+            "nb_test_ctrl" "nb_test_script")))
 
   ;; Emit test-only kcap_fsm_test_cb(rdi=kind, rsi=a0, rdx=a1, rcx=a2) parts 0..54.
   (def- test3-lo ((eb i64)) -> (list any)
@@ -1216,22 +1156,16 @@
 
   ;; Test-only .data (8 ints initialized to -1) and .bss definitions strictly in x64_kcap_test3.o.
   (def- test3-data-defs () -> (map str (vec i64))
-    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
-      "g_test_svc_ready_kill_slot" (vec 4 0 4))
-      "g_test_svc_ready_post_store_kill_slot" (vec 4 4 4))
-      "g_test_revoke_before_step3" (vec 4 8 4))
-      "g_test_spawn_cut1_kill_slot" (vec 4 12 4))
-      "g_test_recv_ser_slot" (vec 4 20 4))
-      "g_b3_pf_watch_slot" (vec 4 24 4))
-      "g_lifecycle_lock_owner" (vec 4 28 4))
-      "g_test_recv_seq_map" (vec 3 4656 8))
-      "g_test_sched_lock_seq" (vec 3 4664 8))
-      "g_b3_pf_start_ns" (vec 3 4672 8))
-      "g_test_spawn_parked" (vec 3 4688 4))
-      "g_test_spawn_saw_dying_before_inval" (vec 3 4692 4))
-      "g_test_recv_held_bits" (vec 3 4700 4))
-      "g_v21_init_saw_files_ready" (vec 3 4712 4))
-      "g_test_force_tlb_fail" (vec 3 4716 4)))
+    (a/bss-def-map
+      (list (vec "g_test_svc_ready_kill_slot" 4 0 4)
+            (vec "g_test_svc_ready_post_store_kill_slot" 4 4 4)
+            (vec "g_test_revoke_before_step3" 4 8 4) (vec "g_test_spawn_cut1_kill_slot" 4 12 4)
+            (vec "g_test_recv_ser_slot" 4 20 4) (vec "g_b3_pf_watch_slot" 4 24 4)
+            (vec "g_lifecycle_lock_owner" 4 28 4) (vec "g_test_recv_seq_map" 3 4656 8)
+            (vec "g_test_sched_lock_seq" 3 4664 8) (vec "g_b3_pf_start_ns" 3 4672 8)
+            (vec "g_test_spawn_parked" 3 4688 4) (vec "g_test_spawn_saw_dying_before_inval" 3 4692 4)
+            (vec "g_test_recv_held_bits" 3 4700 4) (vec "g_v21_init_saw_files_ready" 3 4712 4)
+            (vec "g_test_force_tlb_fail" 3 4716 4))))
 
   ;; Extra test-only .data/.bss symbols not referenced in kcap-test3-exts.
   (def- test3-extra-syms () -> (list (vec any))
@@ -1249,11 +1183,8 @@
            (defs (test3-data-defs))
            (tdata (bytes-concat (list (a/u32le -1) (a/u32le -1) (a/u32le -1) (a/u32le -1)
                                       (a/u32le -1) (a/u32le -1) (a/u32le -1) (a/u32le -1))))
-           (items (append (test3-lo eb)
-                          (append (test3-act10 eb)
-                                  (append (test3-sys-stubs eb)
-                                          (append (test3-nb-ctrl-stubs eb)
-                                                  (test3-nb-script-stubs eb))))))
+           (items (a/x-concat (list (test3-lo eb) (test3-act10 eb) (test3-sys-stubs eb)
+                                    (test3-nb-ctrl-stubs eb) (test3-nb-script-stubs eb))))
            (lnk (a/asm-link items))
            (lbls (at lnk 2))
            (fn-syms (a/fn-syms-from-lbls (test3-fn-names) lbls nil))
@@ -1261,5 +1192,5 @@
                          fn-syms
                          (a/build-ext-or-def-syms (kcap-test3-exts) defs nil)
                          (test3-extra-syms)))
-           (ro (cat "afs lock discipline: sched_lock not held" (bytes-byte 0))))
+           (ro (a/ro-cstrs (list "afs lock discipline: sched_lock not held"))))
       (a/write-elf-obj-data out-path (str (at lnk 0)) ro 4720 tdata (str (at lnk 1)) syms 2))))

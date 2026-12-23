@@ -15,32 +15,22 @@
   ;;   g_cache_blk, g_sb_next, g_store_uuid
   ;; Functions (+33..+73): uapp3_op..handle_request
   (def- ufiles-exts () -> (list (pair str bool))
-    (list (cons "g_fspol_cfg" t) (cons "g_ufiles_pol" t)
-          (cons "S" t) (cons "B" t) (cons "G_CKPT" t) (cons "G_FRAME" t) (cons "G_PAD" t)
-          (cons "g_commit_pl" t) (cons "g_v1_saw_aosk" t) (cons "g_v21_mode" t)
-          (cons "g_store_halted" t) (cons "g_blk_gen" t) (cons "g_sp3_keys" t)
-          (cons "g_sp3_nkeys" t) (cons "g_blk_buf" t) (cons "g_pend" t) (cons "g_pend_head" t)
-          (cons "g_pend_n" t) (cons "g_sb_seq" t) (cons "g_durable_seq" t)
-          (cons "g_ckpt_seq" t) (cons "g_log_start" t) (cons "g_ring_cap" t)
-          (cons "g_ring_head" t) (cons "g_ring_tail" t) (cons "g_sb_flags" t)
-          (cons "g_erase_blk" t) (cons "g_key_epoch" t) (cons "g_max_rec_payload" t)
-          (cons "g_prog_unit" t) (cons "g_cache_blk" t) (cons "g_sb_next" t)
-          (cons "g_store_uuid" t)
-          (cons "uapp3_op" nil) (cons "uapp3_files_step" nil) (cons "uapp_files_sys" nil)
-          (cons "fs_files_init_heap" nil) (cons "fs_unpack_sb" nil) (cons "fs_files_prep_pol" nil)
-          (cons "afs_mutate_ok" nil) (cons "afs_frame_check" nil) (cons "afs_blob_check" nil)
-          (cons "u_memcpy" nil) (cons "u_memeq" nil) (cons "cap_fs_aosp1_view_ok" nil)
-          (cons "cap_fs_aosbs1_view_ok" nil) (cons "cap_fs_grant" nil)
-          (cons "enc_checkpoint" nil) (cons "space_snap_bytes" nil)
-          (cons "space_ordinary_bytes" nil) (cons "fs_sha256" nil) (cons "entries_root" nil)
-          (cons "space_root_cid" nil) (cons "blob_find" nil) (cons "blob_index" nil)
-          (cons "maybe_compact" nil) (cons "v21_publish_state" nil) (cons "publish_op" nil)
-          (cons "v21_wait_attach_keystore" nil) (cons "blk_flush_recovery" nil)
-          (cons "v21_mount_region3" nil) (cons "blk_read_4k" nil) (cons "log_read_bytes" nil)
-          (cons "scan_superblocks" nil) (cons "aosb1_leaf_cid" nil) (cons "apply_checkpoint" nil)
-          (cons "apply_space_create" nil) (cons "apply_commit" nil) (cons "apply_snap_op" nil)
-          (cons "scan_block" nil) (cons "blk_twophase_write_verify" nil)
-          (cons "write_mirror" nil) (cons "store_halt" nil) (cons "handle_request" nil)))
+    (a/ext-pairs
+      (list "g_fspol_cfg" "g_ufiles_pol" "S" "B" "G_CKPT" "G_FRAME" "G_PAD" "g_commit_pl"
+            "g_v1_saw_aosk" "g_v21_mode" "g_store_halted" "g_blk_gen" "g_sp3_keys" "g_sp3_nkeys"
+            "g_blk_buf" "g_pend" "g_pend_head" "g_pend_n" "g_sb_seq" "g_durable_seq" "g_ckpt_seq"
+            "g_log_start" "g_ring_cap" "g_ring_head" "g_ring_tail" "g_sb_flags" "g_erase_blk"
+            "g_key_epoch" "g_max_rec_payload" "g_prog_unit" "g_cache_blk" "g_sb_next"
+            "g_store_uuid")
+      (list "uapp3_op" "uapp3_files_step" "uapp_files_sys" "fs_files_init_heap" "fs_unpack_sb"
+            "fs_files_prep_pol" "afs_mutate_ok" "afs_frame_check" "afs_blob_check" "u_memcpy"
+            "u_memeq" "cap_fs_aosp1_view_ok" "cap_fs_aosbs1_view_ok" "cap_fs_grant"
+            "enc_checkpoint" "space_snap_bytes" "space_ordinary_bytes" "fs_sha256" "entries_root"
+            "space_root_cid" "blob_find" "blob_index" "maybe_compact" "v21_publish_state"
+            "publish_op" "v21_wait_attach_keystore" "blk_flush_recovery" "v21_mount_region3"
+            "blk_read_4k" "log_read_bytes" "scan_superblocks" "aosb1_leaf_cid" "apply_checkpoint"
+            "apply_space_create" "apply_commit" "apply_snap_op" "scan_block"
+            "blk_twophase_write_verify" "write_mirror" "store_halt" "handle_request")))
 
   ;; Part 1: files_eval, rebuild_sp3_index, eff_policy, sp3_quota_check, verify_policy_view.
   (def- ufiles-part1 ((eb i64)) -> (list any)
@@ -558,16 +548,9 @@
   ;; Emit x64_ufiles.o exporting AlienFS service helpers, files_fsm, user_main, and send_env_reply.
   (def emit-ufiles-obj ((out-path str)) -> bool !fs
     (let* ((eb 17)
-           (insns (append (ufiles-part1 eb)
-                          (append (ufiles-part2a eb)
-                                  (append (ufiles-part2b eb)
-                                          (append (ufiles-fsm-head eb)
-                                                  (append (ufiles-fsm-act5 eb)
-                                                          (append (ufiles-fsm-act4a eb)
-                                                                  (ufiles-fsm-act4b eb))))))))
-           (lk (a/asm-link insns))
-           (text (str (at lk 0)))
-           (r-tx (str (at lk 1)))
+           (lk (a/asm-link (a/x-concat (list (ufiles-part1 eb) (ufiles-part2a eb) (ufiles-part2b eb)
+                                             (ufiles-fsm-head eb) (ufiles-fsm-act5 eb)
+                                             (ufiles-fsm-act4a eb) (ufiles-fsm-act4b eb)))))
            (lbls (at lk 2))
            (fnames (list "files_eval" "rebuild_sp3_index" "eff_policy" "sp3_quota_check"
                          "verify_policy_view" "files_reply" "obj_check" "fold_add" "mutate_ok"
@@ -576,4 +559,4 @@
            (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 3 0 0))
                          (a/fn-syms-from-lbls fnames lbls nil)
                          (a/build-ext-syms (ufiles-exts) nil))))
-      (a/write-elf-obj out-path text "" 640 r-tx syms 2))))
+      (a/write-elf-obj out-path (str (at lk 0)) "" 640 (str (at lk 1)) syms 2))))
