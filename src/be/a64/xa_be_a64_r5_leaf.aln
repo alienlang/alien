@@ -796,26 +796,44 @@
             nil))))))
 
 ;; Adjacent + safe-slot gap-1 `ldp`/`stp` pairing pass run after `post-peep` to fuse newly exposed `xzr`, spill-reload, and CSE-cleared pairs.
-(def- xa-be-a64-pp-re-pair-loop (xs fp-only safe-min x16-ok acc)
+(def- xa-be-a64-pp-re-pair-loop (xs orig fp-only safe-min x16-ok acc chg)
   (cond
-    ((null xs) (reverse acc))
-    ((null (cdr xs)) (reverse (cons (car xs) acc)))
-    (t (let* ((i0 (car xs)) (i1 (cadr xs))
-              (q4 (if (and (not fp-only) (or (eq (car i0) 'ldur-q) (eq (car i0) 'stur-q)))
-                    (xa-be-a64-pp-pair-q4-x16 xs x16-ok) nil)))
-         (if (not (null q4))
-           (xa-be-a64-pp-re-pair-loop (car q4) fp-only safe-min x16-ok (xa-rev-prepend (cdr q4) acc))
-           (let* ((m0 (if fp-only (xa-be-a64-peep-mem-info i0) nil))
-                  (p (if (and fp-only (or (null m0) (not (fx= (nth 3 m0) 29)))) nil
-                       (xa-be-a64-peep-try-pair-ldst i0 i1))))
-             (if (not (null p))
-               (xa-be-a64-pp-re-pair-loop (cddr xs) fp-only safe-min x16-ok (cons p acc))
-               (let ((g1 (if (null (cddr xs)) nil
-                           (or (if fp-only nil (xa-be-a64-pp-gap1-safe xs safe-min))
-                               (xa-be-a64-pp-gap1-load xs fp-only safe-min)))))
-                 (if (not (null g1))
-                   (xa-be-a64-pp-re-pair-loop (car g1) fp-only safe-min x16-ok (xa-rev-prepend (cdr g1) acc))
-                   (xa-be-a64-pp-re-pair-loop (cdr xs) fp-only safe-min x16-ok (cons i0 acc)))))))))))
+    ((null xs) (if chg (reverse acc) orig))
+    ((null (cdr xs)) (if chg (reverse (cons (car xs) acc)) orig))
+    (t (let* ((i0 (car xs)) (op0 (car i0)))
+         (if (not (case op0
+                    ((ldr-x ldur-x str-x stur-x ldr-w ldur-w str-w stur-w
+                      ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s
+                      ldr-q ldur-q str-q stur-q) t)
+                    (else nil)))
+           (xa-be-a64-pp-re-pair-loop (cdr xs) orig fp-only safe-min x16-ok (cons i0 acc) chg)
+           (let* ((r1 (cdr xs)) (i1 (car r1)) (op1 (car i1))
+                  (q4 (if (and (not fp-only) (or (eq op0 'ldur-q) (eq op0 'stur-q)) (eq op1 op0))
+                        (xa-be-a64-pp-pair-q4-x16 xs x16-ok) nil)))
+             (if (not (null q4))
+               (xa-be-a64-pp-re-pair-loop (car q4) orig fp-only safe-min x16-ok (xa-rev-prepend (cdr q4) acc) t)
+               (let* ((op1-mem (case op1
+                                 ((ldr-x ldur-x str-x stur-x ldr-w ldur-w str-w stur-w
+                                   ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s
+                                   ldr-q ldur-q str-q stur-q) t)
+                                 (else nil)))
+                      (m0 (if (and op1-mem fp-only) (xa-be-a64-peep-mem-info i0) nil))
+                      (p (if (or (not op1-mem) (and fp-only (or (null m0) (not (fx= (nth 3 m0) 29))))) nil
+                           (xa-be-a64-peep-try-pair-ldst i0 i1))))
+                 (if (not (null p))
+                   (xa-be-a64-pp-re-pair-loop (cdr r1) orig fp-only safe-min x16-ok (cons p acc) t)
+                   (let* ((r2 (cdr r1))
+                          (op2 (if (pairp r2) (car (car r2)) nil))
+                          (g1 (cond
+                                ((null r2) nil)
+                                ((and (not fp-only) (or (eq op0 'str-x) (eq op0 'stur-x)) (or (eq op2 'str-x) (eq op2 'stur-x)))
+                                 (xa-be-a64-pp-gap1-safe xs safe-min))
+                                ((and (or (eq op0 'ldr-x) (eq op0 'ldur-x)) (or (eq op2 'ldr-x) (eq op2 'ldur-x)))
+                                 (xa-be-a64-pp-gap1-load xs fp-only safe-min))
+                                (t nil))))
+                     (if (not (null g1))
+                       (xa-be-a64-pp-re-pair-loop (car g1) orig fp-only safe-min x16-ok (xa-rev-prepend (cdr g1) acc) t)
+                       (xa-be-a64-pp-re-pair-loop r1 orig fp-only safe-min x16-ok (cons i0 acc) chg))))))))))))
 
 ;; Safe gap-1 store pairing after `post-peep`: either middle op loads a private `[x29, safe-min..-16]` slot while
 ;; storing to heap `b != 29`, OR stores target private `[x29, safe-min..-16]` slots while middle op loads heap `lb < 29`.
@@ -854,10 +872,10 @@
              (cons tail (list i1 (list 'stp-off rlo rhi b q)))))
           (t nil))))))
 
-;; Run lightweight adjacent + safe-slot gap-1 `ldp`/`stp` pairing after `post-peep` rules.
+;; Run lightweight adjacent + safe-slot gap-1 `ldp`/`stp` pairing after `post-peep` rules (returns `xs` eq-identical when unchanged).
 (def xa-be-a64-pp-re-pair (xs fp-only safe-min)
   (let ((x16-ok (if fp-only nil (not (xa-be-a64-peep-x16-ue-p xs nil)))))
-    (xa-be-a64-pp-re-pair-loop xs fp-only safe-min x16-ok nil)))
+    (xa-be-a64-pp-re-pair-loop xs xs fp-only safe-min x16-ok nil nil)))
 
 ;; True when opcode `op` is a pure single-GPR-def whose operand 1 can be retargeted to an immediately following `mov-rr`.
 (def- xa-be-a64-pp-retgt-ok-op-p (op)
@@ -1226,36 +1244,154 @@
       (else nil))
     nil))
 
-;; Transfer one basic block's instruction list `insns` through available-expression alist `vm`, returning `out-vm`.
-(def- xa-be-a64-acse-xfer (insns vm)
+;; True when AArch64 IR opcode `op` never defines any GPR `0..28` (zero-alloc fast skip for `peep-live-ud`).
+(def- xa-be-a64-acse-nodef-p (op)
+  (case op
+    ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
+      cmp-i cmn-i cmp-i12 cmn-i12 cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr ccmp-i
+      tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr
+      str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off
+      str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-d-off stp-q-off
+      ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
+      fcmp-d fcmp-s fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-dx scvtf-dx
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd
+      ret brk nop yield dmb-ish dmb-osh dmb-ishld dmb-oshld dsb-ish dsb-ishst dsb-sy isb) t)
+    (else nil)))
+
+;; 29-bit dependency bitmask (dst + optional src reg) of one available-expression entry `(d . e)`.
+(def- xa-be-a64-vcse-ebit ((d i64) e) -> i64
+  (let ((db (fxshl 1 d)))
+    (if (and (pairp e) (case (car e) ((add-i sub-i add-off sbfm ubfm) t) (else nil)))
+      (fxor db (fxshl 1 (cadr e))) db)))
+
+;; Compute 29-bit dependency bitmask of all entries in available-expression alist `vm`.
+(def- xa-be-a64-vcse-vm-mask (vm (acc i64)) -> i64
+  (if (null vm) acc
+    (let ((ent (car vm))) (xa-be-a64-vcse-vm-mask (cdr vm) (fxor acc (xa-be-a64-vcse-ebit (car ent) (cdr ent)))))))
+
+;; Kill entries in `vm` hit by `dm`, using 29-bit `vm-mask` for a 1-instruction zero-alloc fast skip when disjoint.
+(def- xa-be-a64-vcse-kill-m (vm (vm-mask i64) (dm i64))
+  (cond
+    ((or (null vm) (fx= (fxand vm-mask dm) 0)) (cons vm vm-mask))
+    (t (let ((vm1 (xa-be-a64-vcse-kill-loop vm dm nil))) (cons vm1 (xa-be-a64-vcse-vm-mask vm1 0))))))
+
+;; Transfer one basic block's instruction list `insns` through available-expression alist `vm` + 29-bit `vm-mask`.
+(def- xa-be-a64-acse-xfer-h (insns vm (vm-mask i64) hit)
   (if (null insns)
-    vm
+    (cons vm hit)
     (let* ((ins (car insns))
            (op (car ins))
            (r1 (cdr insns)))
-      (if (or (eq op 'bl) (eq op 'blr) (eq op 'svc))
-        (xa-be-a64-acse-xfer r1 nil)
-        (let ((a2 (xa-be-a64-acse-add2-match ins r1)))
-          (if (not (null a2))
-            (let* ((d (nth 0 a2)) (b (nth 1 a2)) (c1 (nth 2 a2))
-                   (vm1 (cons (cons d (list 'add-off b c1)) (xa-be-a64-vcse-kill vm (fxshl 1 d)))))
-              (xa-be-a64-acse-xfer (cdr r1) vm1))
-            (let ((e (xa-be-a64-vcse-expr ins)))
-              (cond
-                ((not (null e))
-                 (let* ((d (nth 1 ins)) (cur (if (null vm) nil (xa-air-ra-alist-get-int d vm))))
-                   (if (and (not (null cur)) (equal cur e))
-                     (xa-be-a64-acse-xfer r1 vm)
-                     (xa-be-a64-acse-xfer r1 (cons (cons d e) (xa-be-a64-vcse-kill vm (fxshl 1 d)))))))
-                ((null vm) (xa-be-a64-acse-xfer r1 nil))
-                (t
-                 (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
-                        (dm0 (fxshr ud 29))
-                        (dm (if (and (eq op 'movk) (fx< (nth 1 ins) 29)) (fxor dm0 (fxshl 1 (nth 1 ins))) dm0))
-                        (vm1 (cond ((fx= ud 536870911) nil) ((fx= dm 0) vm) (t (xa-be-a64-vcse-kill vm dm)))))
-                   (xa-be-a64-acse-xfer r1 vm1)))))))))))
+      (case op
+        ((bl blr svc) (xa-be-a64-acse-xfer-h r1 nil 0 hit))
+        (add-i12
+          (let ((a2 (xa-be-a64-acse-add2-match ins r1)))
+            (cond
+              ((not (null a2))
+               (let* ((d (nth 0 a2)) (b (nth 1 a2)) (c1 (nth 2 a2)) (e (list 'add-off b c1))
+                      (km (xa-be-a64-vcse-kill-m vm vm-mask (fxshl 1 d))))
+                 (xa-be-a64-acse-xfer-h (cdr r1) (cons (cons d e) (car km))
+                   (fxor (cdr km) (fxor (fxshl 1 d) (fxshl 1 b))) (or hit (not (null vm))))))
+              ((null vm) (xa-be-a64-acse-xfer-h r1 nil 0 hit))
+              (t
+               (let* ((d (nth 1 ins)) (km (if (fx< d 29) (xa-be-a64-vcse-kill-m vm vm-mask (fxshl 1 d)) (cons vm vm-mask))))
+                 (xa-be-a64-acse-xfer-h r1 (car km) (cdr km) hit))))))
+        ((add-i sub-i movz movn orr-bm orr-bm0 sbfm ubfm)
+          (let ((e (xa-be-a64-vcse-expr ins)))
+            (cond
+              ((not (null e))
+               (let* ((d (nth 1 ins)) (db (fxshl 1 d))
+                      (cur (if (fx= (fxand vm-mask db) 0) nil (xa-air-ra-alist-get-int d vm))))
+                 (if (and (not (null cur)) (equal cur e))
+                   (xa-be-a64-acse-xfer-h r1 vm vm-mask t)
+                   (let ((km (xa-be-a64-vcse-kill-m vm vm-mask db)))
+                     (xa-be-a64-acse-xfer-h r1 (cons (cons d e) (car km)) (fxor (cdr km) (xa-be-a64-vcse-ebit d e)) hit)))))
+              ((null vm) (xa-be-a64-acse-xfer-h r1 nil 0 hit))
+              (t
+               (let* ((d (nth 1 ins)) (km (if (fx< d 29) (xa-be-a64-vcse-kill-m vm vm-mask (fxshl 1 d)) (cons vm vm-mask))))
+                 (xa-be-a64-acse-xfer-h r1 (car km) (cdr km) hit))))))
+        ((and-r orr-r eor-r tst-r)
+         (if (null vm) (xa-be-a64-acse-xfer-h r1 nil 0 hit)
+           (let ((km (if (and (not (eq op 'tst-r)) (fx< (nth 1 ins) 29)) (xa-be-a64-vcse-kill-m vm vm-mask (fxshl 1 (nth 1 ins))) (cons vm vm-mask))))
+             (xa-be-a64-acse-xfer-h r1 (car km) (cdr km) t))))
+        (else
+         (cond
+           ((or (null vm) (xa-be-a64-acse-nodef-p op)) (xa-be-a64-acse-xfer-h r1 vm vm-mask hit))
+           (t (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
+                     (dm0 (fxshr ud 29))
+                     (dm (if (and (eq op 'movk) (fx< (nth 1 ins) 29)) (fxor dm0 (fxshl 1 (nth 1 ins))) dm0)))
+                (cond
+                  ((fx= ud 536870911) (xa-be-a64-acse-xfer-h r1 nil 0 hit))
+                  ((fx= (fxand vm-mask dm) 0) (xa-be-a64-acse-xfer-h r1 vm vm-mask hit))
+                  (t (let ((vm1 (xa-be-a64-vcse-kill-loop vm dm nil)))
+                       (xa-be-a64-acse-xfer-h r1 vm1 (xa-be-a64-vcse-vm-mask vm1 0) hit))))))))))))
 
-;; Propagate `out-vm` across a basic-block boundary into `in-v[tbid]` (slot `nb` stores `chg`), stripping `x16`/`x17`.
+;; Transfer one basic block's instruction list `insns` through available-expression alist `vm`, returning `out-vm`.
+(def- xa-be-a64-acse-xfer (insns vm) (car (xa-be-a64-acse-xfer-h insns vm (xa-be-a64-vcse-vm-mask vm 0) nil)))
+
+;; Pre-resolve each block's branch target label to its block id (`-1` if none/external) into `!i64-vec`.
+(def- xa-be-a64-acse-tbids (bvec (i i64) (nb i64) lbl-m (tv !i64-vec)) -> !i64-vec
+  (if (fx>= i nb) tv
+    (let* ((succs (nth 1 (vec-ref bvec i)))
+           (tb (if (pairp succs) (get lbl-m (car succs)) nil)))
+      (xa-be-a64-acse-tbids bvec (fx+ i 1) nb lbl-m (if (numberp tb) (i64-vec-set tv i tb) tv)))))
+
+;; Propagate `out-vm` across an edge `from -> tbid` into single-level `!vec` `st` (`0..nb-1` = in-vm, `nb` = chg bits:
+;; bit 0 = back/self edge, bit 1 = any edge, `nb+1` = may-hit, `nb+2..2*nb+1` = dirty flags), stripping `x16`/`x17`.
+(def- xa-be-a64-acse-prop-d ((from i64) (tbid i64) (nb i64) out-vm (st !vec)) -> !vec
+  (if (or (fx< tbid 0) (fx>= tbid nb))
+    st
+    (let* ((safe-vm (xa-be-a64-vcse-kill out-vm 196608))
+           (old (vec-ref st tbid))
+           (nw (xa-be-a64-acse-meet old safe-vm)))
+      (if (xa-be-a64-acse-state-eq-p old nw)
+        st
+        (let* (((s1 !vec) (vec-set (vec-set st tbid nw) (fx+ nb (fx+ 2 tbid)) t))
+               (b (if (fx<= tbid from) 3 2)))
+          (vec-set s1 nb (fxor (vec-ref s1 nb) b)))))))
+
+;; Dirty-tracked forward Kildall sweep over `bvec[0..nb)` updating `!vec` `st` in place (1 sweep on acyclic CFGs).
+(def- xa-be-a64-acse-sweep-d (bvec (i i64) (nb i64) (tv i64-vec) (st !vec)) -> !vec
+  (if (fx>= i nb)
+    st
+    (let ((di (fx+ nb (fx+ 2 i))))
+      (if (not (vec-ref st di))
+        (xa-be-a64-acse-sweep-d bvec (fx+ i 1) nb tv st)
+        (let* ((in-vm (vec-ref st i))
+               ((s0 !vec) (vec-set st di nil)))
+          (if (eq in-vm 'top)
+            (xa-be-a64-acse-sweep-d bvec (fx+ i 1) nb tv s0)
+            (let* ((blk (vec-ref bvec i))
+                   (xr (xa-be-a64-acse-xfer-h (nth 0 blk) in-vm (xa-be-a64-vcse-vm-mask in-vm 0) (vec-ref s0 (fx+ nb 1))))
+                   (out-vm (car xr))
+                   ((s1 !vec) (if (and (cdr xr) (not (vec-ref s0 (fx+ nb 1)))) (vec-set s0 (fx+ nb 1) t) s0))
+                   (tbid (i64-vec-ref tv i))
+                   ((s2 !vec) (if (fx>= tbid 0) (xa-be-a64-acse-prop-d i tbid nb out-vm s1) s1))
+                   ((s3 !vec) (if (nth 2 blk) (xa-be-a64-acse-prop-d i (fx+ i 1) nb out-vm s2) s2)))
+              (xa-be-a64-acse-sweep-d bvec (fx+ i 1) nb tv s3))))))))
+
+;; Iterate dirty-tracked dense Kildall sweeps (`<= rem` sweeps), returning `st` or nil if unconverged.
+(def- xa-be-a64-acse-solve-d (bvec (nb i64) (tv i64-vec) (st !vec) (rem i64))
+  (if (fx<= rem 0)
+    nil
+    (let* (((s1 !vec) (xa-be-a64-acse-sweep-d bvec 0 nb tv (vec-set st nb 0)))
+           (flg (vec-ref s1 nb)))
+      (cond
+        ((fx= flg 0) s1)
+        ((fx= rem 1) nil)
+        ((fx= (fxand flg 1) 0) s1)
+        (t (xa-be-a64-acse-solve-d bvec nb tv s1 (fx- rem 1)))))))
+
+;; Seed `st` (`in-vm` = nil and `dirty` = t) for every local label whose address is taken via `adr-lbl`/`adr-lbl-add`.
+(def- xa-be-a64-acse-seed-adr-d (xs lbl-m (nb i64) (st !vec)) -> !vec
+  (if (null xs)
+    st
+    (let* ((ins (car xs)) (op (car ins))
+           (bid (if (or (eq op 'adr-lbl) (eq op 'adr-lbl-add)) (get lbl-m (nth 2 ins)) nil)))
+      (xa-be-a64-acse-seed-adr-d (cdr xs) lbl-m nb
+        (if (null bid) st (vec-set (vec-set st bid nil) (fx+ nb (fx+ 2 bid)) t))))))
+
+;; Propagate `out-vm` across a basic-block boundary into `in-v[tbid]` (Stage-0 fallback).
 (def- xa-be-a64-acse-prop-edge ((tbid i64) (nb i64) out-vm (in-v !vec)) -> !vec
   (if (or (fx< tbid 0) (fx>= tbid nb))
     in-v
@@ -1264,7 +1400,7 @@
            (nw (xa-be-a64-acse-meet old safe-vm)))
       (if (xa-be-a64-acse-state-eq-p old nw) in-v (vec-set (vec-set in-v tbid nw) nb t)))))
 
-;; One forward sweep of Kildall available-expression dataflow over `bvec[0..nb)` updating `!vec` `in-v` in place.
+;; One forward sweep of Kildall available-expression dataflow over `bvec[0..nb)` (Stage-0 fallback).
 (def- xa-be-a64-acse-sweep (bvec (i i64) (nb i64) lbl-m (in-v !vec)) -> !vec
   (if (fx>= i nb)
     in-v
@@ -1280,7 +1416,7 @@
                ((v2 !vec) (if ft-p (xa-be-a64-acse-prop-edge (fx+ i 1) nb out-vm v1) v1)))
           (xa-be-a64-acse-sweep bvec (fx+ i 1) nb lbl-m v2))))))
 
-;; Iterate available-expression dataflow to exact fixpoint (`<= rem` sweeps), returning `in-v` or nil if unconverged.
+;; Iterate available-expression dataflow to exact fixpoint (`<= rem` sweeps, Stage-0 fallback).
 (def- xa-be-a64-acse-solve (bvec (nb i64) lbl-m (in-v !vec) (rem i64))
   (if (fx<= rem 0)
     nil
@@ -1291,49 +1427,102 @@
 (def- xa-be-a64-acse-rw-blk (insns vm acc chg)
   (if (null insns)
     (cons chg acc)
-    (let* ((ins (car insns))
-           (op (car ins))
-           (r1 (cdr insns)))
-      (if (or (eq op 'bl) (eq op 'blr) (eq op 'svc))
-        (xa-be-a64-acse-rw-blk r1 nil (cons ins acc) chg)
-        (let ((a2 (xa-be-a64-acse-add2-match ins r1)))
-          (if (not (null a2))
-            (let* ((d (nth 0 a2)) (b (nth 1 a2)) (c1 (nth 2 a2))
-                   (cur (if (null vm) nil (xa-air-ra-alist-get-int d vm)))
-                   (c0 (xa-be-a64-acse-cur-off cur b))
-                   (di (if (null c0) nil (xa-be-a64-acse-delta-ins d c0 c1)))
-                   (vm1 (cons (cons d (list 'add-off b c1)) (xa-be-a64-vcse-kill vm (fxshl 1 d)))))
-              (cond
-                ((eq di 'drop) (xa-be-a64-acse-rw-blk (cdr r1) vm1 acc t))
-                ((not (null di)) (xa-be-a64-acse-rw-blk (cdr r1) vm1 (cons di acc) t))
-                (t (xa-be-a64-acse-rw-blk (cdr r1) vm1 (cons (car r1) (cons ins acc)) chg))))
-            (let ((e (xa-be-a64-vcse-expr ins)))
-              (if (not (null e))
-                (let* ((d (nth 1 ins)) (cur (if (null vm) nil (xa-air-ra-alist-get-int d vm))))
-                  (if (and (not (null cur)) (equal cur e))
-                    (xa-be-a64-acse-rw-blk r1 vm acc t)
-                    (xa-be-a64-acse-rw-blk r1 (cons (cons d e) (xa-be-a64-vcse-kill vm (fxshl 1 d))) (cons ins acc) chg)))
-                (let ((bf (if (or (null vm) (not (or (eq op 'and-r) (eq op 'orr-r) (eq op 'eor-r) (eq op 'tst-r))))
-                            nil (xa-be-a64-vcse-bm-fold ins vm))))
-                  (cond
-                    ((not (null bf))
-                     (let* ((dm (fxshr (xa-be-a64-peep-live-ud bf 0 0 nil) 29))
-                            (vm1 (xa-be-a64-vcse-kill vm dm)))
-                       (xa-be-a64-acse-rw-blk r1 vm1 (cons bf acc) t)))
-                    ((null vm) (xa-be-a64-acse-rw-blk r1 nil (cons ins acc) chg))
-                    (t
-                     (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
-                            (dm0 (fxshr ud 29))
-                            (dm (if (and (eq op 'movk) (fx< (nth 1 ins) 29)) (fxor dm0 (fxshl 1 (nth 1 ins))) dm0))
-                            (vm1 (cond ((fx= ud 536870911) nil) ((fx= dm 0) vm) (t (xa-be-a64-vcse-kill vm dm)))))
-                       (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc) chg)))))))))))))
+    (let* ((ins (car insns)) (op (car ins)) (r1 (cdr insns)))
+      (case op
+        ((bl blr svc) (xa-be-a64-acse-rw-blk r1 nil (cons ins acc) chg))
+        (add-i12
+         (let ((a2 (xa-be-a64-acse-add2-match ins r1)))
+           (if (not (null a2))
+             (let* ((d (nth 0 a2)) (b (nth 1 a2)) (c1 (nth 2 a2))
+                    (cur (if (null vm) nil (xa-air-ra-alist-get-int d vm)))
+                    (c0 (xa-be-a64-acse-cur-off cur b))
+                    (di (if (null c0) nil (xa-be-a64-acse-delta-ins d c0 c1)))
+                    (vm1 (cons (cons d (list 'add-off b c1)) (xa-be-a64-vcse-kill vm (fxshl 1 d)))))
+               (cond
+                 ((eq di 'drop) (xa-be-a64-acse-rw-blk (cdr r1) vm1 acc t))
+                 ((not (null di)) (xa-be-a64-acse-rw-blk (cdr r1) vm1 (cons di acc) t))
+                 (t (xa-be-a64-acse-rw-blk (cdr r1) vm1 (cons (car r1) (cons ins acc)) chg))))
+             (let ((vm1 (if (and (not (null vm)) (fx< (nth 1 ins) 29)) (xa-be-a64-vcse-kill vm (fxshl 1 (nth 1 ins))) vm)))
+               (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc) chg)))))
+        ((add-i sub-i movz movn orr-bm orr-bm0 sbfm ubfm)
+         (let ((e (xa-be-a64-vcse-expr ins)))
+           (if (not (null e))
+             (let* ((d (nth 1 ins)) (cur (if (null vm) nil (xa-air-ra-alist-get-int d vm))))
+               (if (and (not (null cur)) (equal cur e))
+                 (xa-be-a64-acse-rw-blk r1 vm acc t)
+                 (xa-be-a64-acse-rw-blk r1 (cons (cons d e) (xa-be-a64-vcse-kill vm (fxshl 1 d))) (cons ins acc) chg)))
+             (let ((vm1 (if (and (not (null vm)) (fx< (nth 1 ins) 29)) (xa-be-a64-vcse-kill vm (fxshl 1 (nth 1 ins))) vm)))
+               (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc) chg)))))
+        ((and-r orr-r eor-r tst-r)
+         (let ((bf (if (null vm) nil (xa-be-a64-vcse-bm-fold ins vm))))
+           (cond
+             ((not (null bf))
+              (let ((vm1 (if (and (not (eq op 'tst-r)) (fx< (nth 1 bf) 29)) (xa-be-a64-vcse-kill vm (fxshl 1 (nth 1 bf))) vm)))
+                (xa-be-a64-acse-rw-blk r1 vm1 (cons bf acc) t)))
+             ((null vm) (xa-be-a64-acse-rw-blk r1 nil (cons ins acc) chg))
+             (t (let ((vm1 (if (and (not (eq op 'tst-r)) (fx< (nth 1 ins) 29)) (xa-be-a64-vcse-kill vm (fxshl 1 (nth 1 ins))) vm)))
+                  (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc) chg))))))
+        (else
+         (cond
+           ((or (null vm) (xa-be-a64-acse-nodef-p op)) (xa-be-a64-acse-rw-blk r1 vm (cons ins acc) chg))
+           (t (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
+                     (dm0 (fxshr ud 29))
+                     (dm (if (and (eq op 'movk) (fx< (nth 1 ins) 29)) (fxor dm0 (fxshl 1 (nth 1 ins))) dm0))
+                     (vm1 (cond ((fx= ud 536870911) nil) ((fx= dm 0) vm) (t (xa-be-a64-vcse-kill vm dm)))))
+                (xa-be-a64-acse-rw-blk r1 vm1 (cons ins acc) chg)))))))))
 
-;; Emit rewritten IR across all blocks `bvec[0..nb)` using converged `in-v`; returns nil when nothing changed.
+;; Check whether any unreachable (`'top`) block in `in-v[0..nb)` has an intra-block CSE hit from empty state `nil`.
+(def- xa-be-a64-acse-unreach-hit-p (bvec (i i64) (nb i64) in-v) -> bool
+  (cond
+    ((fx>= i nb) nil)
+    ((eq (vec-ref in-v i) 'top)
+     (if (cdr (xa-be-a64-acse-xfer-h (nth 0 (vec-ref bvec i)) nil 0 nil))
+       t
+       (xa-be-a64-acse-unreach-hit-p bvec (fx+ i 1) nb in-v)))
+    (t (xa-be-a64-acse-unreach-hit-p bvec (fx+ i 1) nb in-v))))
+
+;; Seed sparse `!map` `in-m` with empty `nil` for local labels targeted by `adr-lbl`/`adr-lbl-add`.
+(def- xa-be-a64-acse-seed-adr-m (xs lbl-m (in-m !map)) -> !map
+  (if (null xs) in-m
+    (let* ((ins (car xs)) (op (car ins))
+           (bid (if (or (eq op 'adr-lbl) (eq op 'adr-lbl-add)) (get lbl-m (nth 2 ins)) nil)))
+      (xa-be-a64-acse-seed-adr-m (cdr xs) lbl-m (if (null bid) in-m (put in-m bid nil))))))
+
+;; Propagate `out-vm` into sparse `!map` `in-m[tbid]` (setting key `-1` to `t` on change).
+(def- xa-be-a64-acse-prop-m ((tbid i64) (nb i64) out-vm (in-m !map)) -> !map
+  (if (or (fx< tbid 0) (fx>= tbid nb)) in-m
+    (let* ((safe-vm (xa-be-a64-vcse-kill out-vm 196608))
+           (old (if (has in-m tbid) (get in-m tbid) 'top))
+           (nw (xa-be-a64-acse-meet old safe-vm)))
+      (if (xa-be-a64-acse-state-eq-p old nw) in-m (put (put in-m tbid nw) -1 t)))))
+
+;; Single forward Kildall sweep over `bvec[0..nb)` on sparse `!map` `in-m` (Stage-0 `nb >= 256` fallback).
+(def- xa-be-a64-acse-sweep-m (bvec (i i64) (nb i64) lbl-m (in-m !map)) -> !map
+  (if (fx>= i nb) in-m
+    (let ((st (if (has in-m i) (get in-m i) 'top)))
+      (if (eq st 'top) (xa-be-a64-acse-sweep-m bvec (fx+ i 1) nb lbl-m in-m)
+        (let* ((blk (vec-ref bvec i)) (out-vm (xa-be-a64-acse-xfer (nth 0 blk) st))
+               (succs (nth 1 blk)) (tbid (if (pairp succs) (get lbl-m (car succs)) nil))
+               ((m1 !map) (if (not (null tbid)) (xa-be-a64-acse-prop-m tbid nb out-vm in-m) in-m))
+               ((m2 !map) (if (nth 2 blk) (xa-be-a64-acse-prop-m (fx+ i 1) nb out-vm m1) m1)))
+          (xa-be-a64-acse-sweep-m bvec (fx+ i 1) nb lbl-m m2))))))
+
+;; Iterate sparse `!map` Kildall sweeps (`<= rem`), returning converged map or nil.
+(def- xa-be-a64-acse-solve-m (bvec (nb i64) lbl-m (in-m !map) (rem i64))
+  (if (fx<= rem 0) nil
+    (let (((m1 !map) (xa-be-a64-acse-sweep-m bvec 0 nb lbl-m (put in-m -1 nil))))
+      (if (not (get m1 -1)) m1 (xa-be-a64-acse-solve-m bvec nb lbl-m m1 (fx- rem 1))))))
+
+;; Emit rewritten IR across all blocks `bvec[0..nb)` using converged `in-v` (vec or map); returns nil when unchanged.
 (def- xa-be-a64-acse-rw-all (bvec (i i64) (nb i64) in-v acc chg)
   (if (fx>= i nb)
     (if chg (reverse acc) nil)
     (let* ((blk (vec-ref bvec i))
-           (st (vec-ref in-v i))
+           (st
+             (cond
+               ((vecp in-v) (vec-ref in-v i))
+               ((has in-v i) (get in-v i))
+               (t 'top)))
            (vm (if (eq st 'top) nil st))
            (r (xa-be-a64-acse-rw-blk (nth 0 blk) vm acc chg)))
       (xa-be-a64-acse-rw-all bvec (fx+ i 1) nb in-v (cdr r) (car r)))))
@@ -1376,13 +1565,35 @@
             ((fx= nb 1)
              (let ((r (xa-be-a64-acse-rw-blk (nth 0 (vec-ref bvec 0)) nil nil nil)))
                (if (car r) (reverse (cdr r)) xs)))
-            (t
+            ((and (not (xa-stage0-p)) (xa-dense-alloc-ok-p (fx+ (fx* nb 2) 2)))
+             (let* ((stlen (fx+ (fx* nb 2) 2))
+                    ((s0 !vec) (vec-set (vec-set (vec-set (vec-set (xa-air-mk-vec-fill stlen 'top) 0 nil) nb 0) (fx+ nb 1) nil) (fx+ nb 2) t))
+                    ((s1 !vec) (xa-be-a64-acse-clear-dirty (fx+ nb 3) stlen s0))
+                    ((s2 !vec) (xa-be-a64-acse-seed-adr-d xs lbl-m nb s1))
+                    (tv (xa-be-a64-acse-tbids bvec 0 nb lbl-m (i64-vec-make nb -1)))
+                    (in-v (xa-be-a64-acse-solve-d bvec nb tv s2 8)))
+               (if (or (null in-v) (and (not (vec-ref in-v (fx+ nb 1))) (not (xa-be-a64-acse-unreach-hit-p bvec 0 nb in-v))))
+                 xs
+                 (let ((out (xa-be-a64-acse-rw-all bvec 0 nb in-v nil nil)))
+                   (if (null out) xs out)))))
+            ((xa-dense-alloc-ok-p (fx+ nb 1))
              (let* (((in0 !vec) (xa-be-a64-acse-seed-adr xs lbl-m (vec-set (xa-air-mk-vec-fill (fx+ nb 1) 'top) 0 nil)))
                     (in-v (xa-be-a64-acse-solve bvec nb lbl-m in0 8)))
                (if (null in-v)
                  xs
                  (let ((out (xa-be-a64-acse-rw-all bvec 0 nb in-v nil nil)))
+                   (if (null out) xs out)))))
+            (t
+             (let* (((in0 !map) (xa-be-a64-acse-seed-adr-m xs lbl-m (put (map) 0 nil)))
+                    (in-m (xa-be-a64-acse-solve-m bvec nb lbl-m in0 8)))
+               (if (null in-m)
+                 xs
+                 (let ((out (xa-be-a64-acse-rw-all bvec 0 nb in-m nil nil)))
                    (if (null out) xs out)))))))))))
+
+;; Clear `dirty` slots `[i..lim)` of `st` to `nil` in place.
+(def- xa-be-a64-acse-clear-dirty ((i i64) (lim i64) (st !vec)) -> !vec
+  (if (fx>= i lim) st (xa-be-a64-acse-clear-dirty (fx+ i 1) lim (vec-set st i nil))))
 
 ;; Collect referenced branch/address-target labels into `!map`, or return `nil` if indirect `br` exists.
 (def- xa-be-a64-pp-ref-lbls (xs (m !map))
@@ -1510,6 +1721,13 @@
              (cons ins acc) chg)))
         ;; When no `[x29, off]` slot is tracked (`rm-mask == 0`), non-FP instructions cannot hit or kill anything.
         ((fx= rm-mask 0) (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st 0 (cons ins acc) chg))
+        ;; Pure non-def non-store ops cannot clobber `x29` or any tracked GPR.
+        ((case op ((b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
+                    cmp-i cmn-i cmp-i12 cmn-i12 cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr ccmp-i
+                    tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr nop ret brk yield
+                    fcmp-d fcmp-s fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-dx scvtf-dx
+                    fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd) t) (else nil))
+         (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st rm-mask (cons ins acc) chg))
         ;; Any other store to `x29` or `sp` (`31`), atomic/exclusive store, unknown opcode, or write to `x29` clears `fm`.
         ((or (and (case op ((stur-x str-x stur-w str-w stur-h str-h stur-b str-b stur-d str-d stur-s str-s stur-q str-q
                              str-rx str-rw str-rh str-rb str-rd str-rs str-rq stlr-x stlr-w stlr-h stlr-b) t) (else nil))
@@ -1598,9 +1816,39 @@
 ;; Public entry to `xa-be-a64-lh-index` for cold-diamond segment base hoisting.
 (def xa-be-a64-lh-index-pub (v i n lpos jcnt) (xa-be-a64-lh-index v i n lpos jcnt))
 
-;; Partition `[h..be]` into basic blocks and return `(cons p2b cyc-blks)` where `cyc-blks` is the set of block ids
-;; in `[h..be]` that can reach any branch targeting `hlbl`, or nil if `[h..be]` exceeds 64 blocks.
-(def- xa-be-a64-lh-split-slice (v (i i64) (be i64) (bid i64) (bstart i64) p2b bends)
+;; Zero-alloc loop-slice prescan over `v[i..be]`: reject immediately on any call/barrier, and require >=1 `(add/sub 16) + regoff` candidate.
+(def- xa-be-a64-lh-slice-ok-p (v (i i64) (be i64) has-cand)
+  (if (fx> i be)
+    has-cand
+    (let* ((ins (vec-ref v i)) (op (car ins)))
+      (case op
+        ((bl blr svc brk br adr-lbl adr-lbl-add adr-ldr-x adr-str-x b-far) nil)
+        ((add-i sub-i)
+         (let ((hc (or has-cand
+                       (and (equal (cadr ins) 16) (fx< (car (cddr ins)) 29)
+                            (not (fx= (car (cddr ins)) 16)) (not (fx= (car (cddr ins)) 17))
+                            (fx< i be)
+                            (let ((nx (vec-ref v (fx+ i 1))))
+                              (and (xa-be-a64-lh-regoff-op-p (car nx)) (equal (car (cddr nx)) 16)))))))
+           (xa-be-a64-lh-slice-ok-p v (fx+ i 1) be hc)))
+        (else (xa-be-a64-lh-slice-ok-p v (fx+ i 1) be has-cand))))))
+
+;; Dense `!i64-vec` slice partitioner for `v[h..be]` (`p2b[i - h] = bid`, `bends[bid] = end`), returning `(list p2b bends nb)` or nil if `> 64` blocks.
+(def- xa-be-a64-lh-split-d (v (i i64) (h i64) (be i64) (bid i64) (bstart i64) (p2b !i64-vec) (bends !i64-vec))
+  (cond
+    ((fx> bid 64) nil)
+    ((fx> i be) (if (fx<= bstart be) (list p2b (i64-vec-set bends bid be) (fx+ bid 1)) (list p2b bends bid)))
+    (t (let* ((op (car (vec-ref v i)))
+              (is-end (case op ((b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret br brk) t) (else nil))))
+         (cond
+           ((and (eq op 'lbl) (fx> i bstart))
+            (xa-be-a64-lh-split-d v i h be (fx+ bid 1) i p2b (i64-vec-set bends bid (fx- i 1))))
+           (is-end
+            (xa-be-a64-lh-split-d v (fx+ i 1) h be (fx+ bid 1) (fx+ i 1) (i64-vec-set p2b (fx- i h) bid) (i64-vec-set bends bid i)))
+           (t (xa-be-a64-lh-split-d v (fx+ i 1) h be bid bstart (i64-vec-set p2b (fx- i h) bid) bends)))))))
+
+;; Partition `[h..be]` into basic blocks (sparse `!map` fallback when `be - h + 1` exceeds `xa-dense-mut-cap`).
+(def- xa-be-a64-lh-split-slice (v (i i64) (be i64) (bid i64) (bstart i64) (p2b !map) (bends !map))
   (cond
     ((fx> bid 64) nil)
     ((fx> i be) (if (fx<= bstart be) (cons p2b (put bends bid (cons bstart be))) (cons p2b bends)))
@@ -1615,26 +1863,28 @@
           (xa-be-a64-lh-split-slice v (fx+ i 1) be (fx+ bid 1) (fx+ i 1) (put p2b i bid) (put bends bid (cons bstart i))))
          (t (xa-be-a64-lh-split-slice v (fx+ i 1) be bid bstart (put p2b i bid) bends)))))))
 
-;; Build reverse intra-slice CFG edges `preds-m` (`tbid -> list of pred bids`) and seed worklist of blocks targeting `hlbl`.
-(def- xa-be-a64-lh-slice-preds (v (bid i64) (nb i64) (h i64) (be i64) hlbl lpos p2b bends preds-m wl)
+;; Build reverse intra-slice CFG edges `!map` `preds-m` (`tbid -> list of pred bids`) and seed worklist of blocks targeting `hlbl`.
+(def- xa-be-a64-lh-slice-preds (v (bid i64) (nb i64) (h i64) (be i64) hlbl lpos p2b bends (preds-m !map) wl)
   (if (fx>= bid nb)
     (cons preds-m wl)
-    (let* ((rg (get bends bid)) (e (cdr rg)) (ins (vec-ref v e)) (op (car ins))
+    (let* ((e (if (i64-vecp bends) (i64-vec-ref bends bid) (cdr (get bends bid))))
+           (ins (vec-ref v e)) (op (car ins))
            (uncond (case op ((b b-far ret br brk) t) (else nil)))
-           (p1 (if (and (not uncond) (fx< (fx+ bid 1) nb))
-                 (put preds-m (fx+ bid 1) (cons bid (if (has preds-m (fx+ bid 1)) (get preds-m (fx+ bid 1)) nil)))
-                 preds-m))
+           ((p1 !map) (if (and (not uncond) (fx< (fx+ bid 1) nb))
+                        (put preds-m (fx+ bid 1) (cons bid (if (has preds-m (fx+ bid 1)) (get preds-m (fx+ bid 1)) nil)))
+                        preds-m))
            (tgt (xa-be-a64-lh-jmp-tgt ins))
            (tpos (if (and (not (null tgt)) (has lpos tgt)) (get lpos tgt) -1))
            (in-t (and (fx>= tpos h) (fx<= tpos be)))
-           (p2 (if in-t
-                 (let ((tb (get p2b tpos))) (put p1 tb (cons bid (if (has p1 tb) (get p1 tb) nil))))
-                 p1))
+           ((p2 !map) (if in-t
+                        (let ((tb (if (i64-vecp p2b) (i64-vec-ref p2b (fx- tpos h)) (get p2b tpos))))
+                          (put p1 tb (cons bid (if (has p1 tb) (get p1 tb) nil))))
+                        p1))
            (wl1 (if (equal tgt hlbl) (cons bid wl) wl)))
       (xa-be-a64-lh-slice-preds v (fx+ bid 1) nb h be hlbl lpos p2b bends p2 wl1))))
 
-;; Backward BFS over intra-slice predecessors returning set of block ids that can reach a backedge to `hlbl`.
-(def- xa-be-a64-lh-cyc-bfs (wl preds-m seen)
+;; Backward BFS over intra-slice predecessors returning `!map` set of block ids that can reach a backedge to `hlbl`.
+(def- xa-be-a64-lh-cyc-bfs (wl preds-m (seen !map)) -> !map
   (if (null wl)
     seen
     (let ((b (car wl)))
@@ -1645,12 +1895,18 @@
 
 ;; Compute `(cons p2b cyc-blks)` for `[h..be]` so early-exit-only `ret` blocks do not poison loop-cycle `def-m`.
 (def- xa-be-a64-lh-cycle-info (v (h i64) (be i64) hlbl lpos)
-  (let ((sp (xa-be-a64-lh-split-slice v h be 0 h (map) (map))))
-    (if (null sp)
-      nil
-      (let* ((p2b (car sp)) (bends (cdr sp)) (nb (map-len bends))
-             (pr (xa-be-a64-lh-slice-preds v 0 nb h be hlbl lpos p2b bends (map) nil)))
-        (cons p2b (xa-be-a64-lh-cyc-bfs (cdr pr) (car pr) (map)))))))
+  (let ((slen (fx+ (fx- be h) 1)))
+    (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p slen) (xa-dense-alloc-ok-p 65))
+      (let ((sp (xa-be-a64-lh-split-d v h h be 0 h (i64-vec-make slen 0) (i64-vec-make 65 0))))
+        (if (null sp) nil
+          (let* ((p2b (nth 0 sp)) (bends (nth 1 sp)) (nb (nth 2 sp))
+                 (pr (xa-be-a64-lh-slice-preds v 0 nb h be hlbl lpos p2b bends (map) nil)))
+            (cons p2b (xa-be-a64-lh-cyc-bfs (cdr pr) (car pr) (map))))))
+      (let ((sp (xa-be-a64-lh-split-slice v h be 0 h (map) (map))))
+        (if (null sp) nil
+          (let* ((p2b (car sp)) (bends (cdr sp)) (nb (map-len bends))
+                 (pr (xa-be-a64-lh-slice-preds v 0 nb h be hlbl lpos p2b bends (map) nil)))
+            (cons p2b (xa-be-a64-lh-cyc-bfs (cdr pr) (car pr) (map)))))))))
 
 ;; True when every label in `llist` receives 100% of its jumps from inside `[h..be]`, except optional `ex-lbl` which has +1.
 (def- xa-be-a64-lh-entries-ok-p (llist jcnt in-jcnt ex-lbl)
@@ -1689,7 +1945,8 @@
          (if (null cd) nil
            (list (fxor all-def-m (nth 1 cd)) (fxor tch-m (fxor (nth 0 cd) (nth 1 cd))) (fxor ex-m (nth 2 cd)) cands))))
       (t nil))
-    (let* ((ins (vec-ref v i)) (op (car ins)) (in-cyc (has cyc-m (get p2b i))))
+    (let* ((ins (vec-ref v i)) (op (car ins))
+           (in-cyc (has cyc-m (if (i64-vecp p2b) (i64-vec-ref p2b (fx- i h)) (get p2b i)))))
       (cond
         ((case op ((bl blr svc brk br adr-lbl adr-lbl-add adr-ldr-x adr-str-x b-far) t) (else nil)) nil)
         ((eq op 'ret)
@@ -1845,7 +2102,8 @@
         (let* ((lbl (cadr ins))
                (be (if (has jsrc lbl) (xa-be-a64-lh-max-be (get jsrc lbl) i -1) -1))
                (ep (if (fx> be i) (xa-be-a64-lh-entry-plan v i be min-pos lbl lpos jsrc) nil))
-               (ci (if (null ep) nil (xa-be-a64-lh-cycle-info v i be lbl lpos)))
+               (ci (if (and (not (null ep)) (xa-be-a64-lh-slice-ok-p v i be nil))
+                     (xa-be-a64-lh-cycle-info v i be lbl lpos) nil))
                (sc (if (null ci) nil
                      (xa-be-a64-lh-scan-loop v i i be n lpos jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p
                        (car ci) (cdr ci) (nth 2 ep) (nth 3 ep) 0 0 0 0 (map) nil nil))))

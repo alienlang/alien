@@ -187,16 +187,23 @@
 (def- xa-mac-defer-form-p (el) (and (pairp el) (xa-mac-sym-is-defer-p (car el))))
 
 ;; Explicit-stack scan testing whether any form in `stk` contains a `(defer ...)` statement (ignoring `quote`).
-(def- xa-mac-forms-has-defer-loop (stk)
-  (if (null stk)
-    nil
-    (let ((e (car stk)) (rem (cdr stk)))
-      (cond
-        ((null (pairp e)) (xa-mac-forms-has-defer-loop rem))
-        ((xa-mac-defer-form-p e) t)
-        ((and (symbolp (car e)) (or (eq (car e) 'quote) (eq (car e) '__xa_vec_lit)))
-         (xa-mac-forms-has-defer-loop rem))
-        (t (xa-mac-forms-has-defer-loop (xa-ffi-push-any e rem)))))))
+;; Zero-alloc spine walker checking whether any list in `xs` / `stk` contains a `(defer ...)` form outside quotes.
+(def- xa-mac-forms-has-defer-spine (xs stk)
+  (cond
+    ((pairp xs)
+     (let ((a (car xs)) (d (cdr xs)))
+       (if (pairp a)
+         (cond
+           ((xa-mac-defer-form-p a) t)
+           ((and (symbolp (car a)) (or (eq (car a) 'quote) (eq (car a) '__xa_vec_lit)))
+            (xa-mac-forms-has-defer-spine d stk))
+           (t (xa-mac-forms-has-defer-spine a (if (pairp d) (cons d stk) stk))))
+         (xa-mac-forms-has-defer-spine d stk))))
+    ((null stk) nil)
+    (t (xa-mac-forms-has-defer-spine (car stk) (cdr stk)))))
+
+;; Entry wrapper scanning top-level form stack `stk` for any `(defer ...)` form outside quotes.
+(def- xa-mac-forms-has-defer-loop (stk) (xa-mac-forms-has-defer-spine stk nil))
 
 ;; Zero-alloc check whether tail expression `e` is an unconditional lexical block needing a defer scope.
 (def- xa-mac-tail-needs-defer-p (e)
@@ -1042,18 +1049,25 @@
       (xa-mac-expand-top-counted forms stbl1 gid acc lim cnt))))
 
 ;; Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code.
+;; Identifies reserved compiler-internal `__xa_*` op names via O(1) prefix and byte-5 jump-table dispatch.
 (def xa-internal-op-name-p (hn)
-  (xa-str-in hn
-    "__xa_raw_f64_struct" "__xa_raw_f64_ref" "__xa_raw_i64_struct" "__xa_raw_i64_ref"
-    "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p" "__xa_plain_vec_p" "__xa_lam_ret"
-    "__xa_recv_stash_take" "__xa_recv_stash_put" "__xa_recv_deadline" "__xa_recv_mbox_raw"
-    "__xa_uniq" "__xa_while" "__xa_setq" "__xa_str_range_to_sym" "__xa_map_get_str_range"
-    "__xa_mod_priv_meta" "__xa_mod_meta" "__xa_mod_top" "__xa_contract_fail" "__xa_contract_nonnegative"
-    "__xa_contract_assert" "__xa_contract_check"
-    "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"
-    "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"
-    "__xa_unwind_protect" "__xa_defer_new" "__xa_defer_push"
-    "__xa_ffi_cb" "__xa_ffi_call_ind" "__xa_ntbase" "__xa_ntu" "__xa_ntb" "__xa_ntwrap" "__xa_ntunwrap" "__xa_newtype_meta" "__xa_ref_nom_p"))
+  (and (stringp hn) (fx>= (len hn) 8) (fx= (char-code-at hn 0) 95) (string-eq-at hn 0 "__xa_")
+       (case (char-code-at hn 5)
+         (99 (xa-str-in hn "__xa_contract_fail" "__xa_contract_nonnegative" "__xa_contract_assert" "__xa_contract_check"))
+         (100 (xa-str-in hn "__xa_data_meta" "__xa_defer_new" "__xa_defer_push"))
+         (102 (xa-str-in hn "__xa_future" "__xa_ffi_cb" "__xa_ffi_call_ind"))
+         (108 (equal hn "__xa_lam_ret"))
+         (109 (xa-str-in hn "__xa_map_get_str_range" "__xa_mod_priv_meta" "__xa_mod_meta" "__xa_mod_top"))
+         (110 (xa-str-in hn "__xa_ntbase" "__xa_ntu" "__xa_ntb" "__xa_ntwrap" "__xa_ntunwrap" "__xa_newtype_meta"))
+         (112 (xa-str-in hn "__xa_plain_vec_p" "__xa_par_run" "__xa_par_vec" "__xa_par_ref"))
+         (114 (xa-str-in hn "__xa_raw_f64_struct" "__xa_raw_f64_ref" "__xa_raw_i64_struct" "__xa_raw_i64_ref"
+                "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p" "__xa_recv_stash_take" "__xa_recv_stash_put"
+                "__xa_recv_deadline" "__xa_recv_mbox_raw" "__xa_ref_nom_p"))
+         (115 (xa-str-in hn "__xa_setq" "__xa_str_range_to_sym" "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"))
+         (116 (equal hn "__xa_type_meta"))
+         (117 (or (equal hn "__xa_uniq") (equal hn "__xa_unwind_protect")))
+         (119 (equal hn "__xa_while"))
+         (else nil))))
 
 ;; Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
 (def- xa-chk-licm-pfx-p (s)
@@ -1425,31 +1439,52 @@
           (xa-chk-case-dups (cdr cls) (xa-chk-case-keys (cond ((pairp hd) hd) ((null hd) nil) (t (list hd))) seen)))
         (xa-chk-case-dups (cdr cls) seen)))))
 
-;; Dispatches pre-expansion duplicate-binder and duplicate-case-key checks by special-form head.
+;; Dispatches pre-expansion duplicate-binder and duplicate-case-key checks by special-form head in O(1).
 (def xa-chk-dup-form (hn args)
-  (cond
-    ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
-     (let ((fn0 (if (pairp args) (xa-def-hdr-name (car args)) nil)))
-       (if (and (not (null fn0)) (pairp (cdr args))) (xa-chk-dup-binders (nth 1 args) nil "parameter" (str fn0)) t)))
-    ((equal hn "lambda") (if (pairp args) (xa-chk-dup-binders (car args) nil "parameter" "lambda") t))
-    ((or (equal hn "bind") (equal hn "mv-let")) (if (pairp args) (xa-chk-dup-binders (car args) nil "variable" hn) t))
-    ((or (equal hn "let") (equal hn "par-let")) (if (pairp args) (xa-chk-dup-let-bnds (car args) nil hn) t))
-    ((and (equal hn "case") (pairp args)) (xa-chk-case-dups (cdr args) nil))
-    (t t)))
+  (if (fx= (len hn) 0) t
+    (case (char-code-at hn 0)
+      (98 (if (and (equal hn "bind") (pairp args)) (xa-chk-dup-binders (car args) nil "variable" hn) t))
+      (99 (if (and (equal hn "case") (pairp args)) (xa-chk-case-dups (cdr args) nil) t))
+      (100 (if (xa-str-in hn "def" "defun" "def-" "defun-local")
+             (let ((fn0 (if (pairp args) (xa-def-hdr-name (car args)) nil)))
+               (if (and (not (null fn0)) (pairp (cdr args))) (xa-chk-dup-binders (nth 1 args) nil "parameter" (str fn0)) t))
+             t))
+      (108 (cond
+             ((equal hn "let") (if (pairp args) (xa-chk-dup-let-bnds (car args) nil hn) t))
+             ((equal hn "lambda") (if (pairp args) (xa-chk-dup-binders (car args) nil "parameter" "lambda") t))
+             (t t)))
+      (109 (if (and (equal hn "mv-let") (pairp args)) (xa-chk-dup-binders (car args) nil "variable" hn) t))
+      (112 (if (and (equal hn "par-let") (pairp args)) (xa-chk-dup-let-bnds (car args) nil hn) t))
+      (else t))))
 
 ;; Special-form shape checks (run on the raw user forms, so every pipeline -- AOT, JIT, sandbox, --eval-fast -- rejects
 ;; malformed special forms with a clear message instead of silently compiling them to nil / the first argument).
 ;; The messages mirror the reference evaluator's.
 ;; Computes the length of a proper list or returns `-1` if the list is improper (dotted).
-(def xa-chk-plen (xs n) (cond ((pairp xs) (xa-chk-plen (cdr xs) (+ n 1))) ((null xs) n) (t -1)))
+(def xa-chk-plen (xs (n i64)) -> i64 (cond ((pairp xs) (xa-chk-plen (cdr xs) (fx+ n 1))) ((null xs) n) (t -1)))
 
-;; Identifies special forms whose argument list shape and arity are strictly checked before expansion.
+;; Identifies special forms whose argument list shape and arity are strictly checked before expansion via O(1) first-byte dispatch.
 (def xa-chk-shape-special-p (hn)
-  (xa-str-in hn
-    "if" "let" "par-let" "let*" "quote" "setq" "while" "lambda" "bind" "mv-let"
-    "case" "cond" "defvar" "match" "recv-match" "def" "defun" "def-" "defun-local" "return-val"
-    "progn" "and" "or" "with-arena" "catch-return" "values" "future" "unwind-protect" "defer" "->>"
-    "quasiquote" "unquote" "unquote-splicing"))
+  (and (fx> (len hn) 0)
+       (case (char-code-at hn 0)
+         (45 (equal hn "->>"))
+         (97 (equal hn "and"))
+         (98 (equal hn "bind"))
+         (99 (xa-str-in hn "case" "cond" "catch-return"))
+         (100 (xa-str-in hn "def" "defun" "def-" "defun-local" "defvar" "defer"))
+         (102 (equal hn "future"))
+         (105 (equal hn "if"))
+         (108 (xa-str-in hn "let" "let*" "lambda"))
+         (109 (or (equal hn "match") (equal hn "mv-let")))
+         (111 (equal hn "or"))
+         (112 (or (equal hn "progn") (equal hn "par-let")))
+         (113 (or (equal hn "quote") (equal hn "quasiquote")))
+         (114 (or (equal hn "return-val") (equal hn "recv-match")))
+         (115 (equal hn "setq"))
+         (117 (xa-str-in hn "unquote" "unquote-splicing" "unwind-protect"))
+         (118 (equal hn "values"))
+         (119 (or (equal hn "while") (equal hn "with-arena")))
+         (else nil))))
 
 ;; Validates that a `let`/`let*`/`par-let` binding list is a proper list of 2-element `(binder init)` pairs.
 (def xa-chk-shape-let-bnds (bnds hn)
@@ -1612,6 +1647,25 @@
          (xa-check-internal-loop rem allow-stash)))
       (t (let ((_dup (xa-chk-dup-form hn args))) (xa-chk-internal-form-b hd hn args istop rem allow-stash))))))
 
+;; Classify quasiquote template head symbol `hd` as `'vlit`, `'unq`, `'qq`, or `nil` with O(1) first-byte pre-filtering.
+(def- xa-chk-qq-head-kind (hd)
+  (cond
+    ((eq hd 'unquote) 'unq)
+    ((eq hd 'unquote-splicing) 'unq)
+    ((eq hd 'quasiquote) 'qq)
+    ((eq hd '__xa_vec_lit) 'vlit)
+    ((symbolp hd)
+     (let* ((raw (str hd)) (n (len raw)))
+       (cond
+         ((and (or (fx= n 7) (fx= n 16)) (let ((c (at raw 0))) (or (fx= c 117) (fx= c 85))))
+          (let ((low (string-downcase raw))) (if (or (equal low "unquote") (equal low "unquote-splicing")) 'unq nil)))
+         ((and (fx= n 10) (let ((c (at raw 0))) (or (fx= c 113) (fx= c 81))))
+          (if (equal (string-downcase raw) "quasiquote") 'qq nil))
+         ((and (fx= n 12) (fx= (at raw 0) 95))
+          (if (equal (string-downcase raw) "__xa_vec_lit") 'vlit nil))
+         (t nil))))
+    (t nil)))
+
 ;; Extracts depth-0 `,` and `,@` unquoted expressions from a `quasiquote` template onto the top-level-tagged
 ;; check stack.
 (def xa-chk-push-qq-unq (stk out)
@@ -1620,19 +1674,15 @@
     (let* ((it (car stk)) (rem (cdr stk)) (e (car it)) (d (cdr it)))
       (if (null (pairp e))
         (xa-chk-push-qq-unq rem out)
-        (let ((hd (car e)) (tl (cdr e)))
+        (let* ((hd (car e)) (tl (cdr e)) (k (xa-chk-qq-head-kind hd)))
           (cond
-            ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
-             (xa-chk-push-qq-unq (xa-ffi-push-env-exprs tl d rem) out))
-            ((and (symbolp hd)
-                  (or (equal (string-downcase (str hd)) "unquote")
-                      (equal (string-downcase (str hd)) "unquote-splicing"))
-                  (pairp tl) (null (cdr tl)))
-             (if (equal d 0)
+            ((eq k 'vlit) (xa-chk-push-qq-unq (xa-ffi-push-env-exprs tl d rem) out))
+            ((and (eq k 'unq) (pairp tl) (null (cdr tl)))
+             (if (fx= d 0)
                (xa-chk-push-qq-unq rem (cons (cons (car tl) nil) out))
-               (xa-chk-push-qq-unq (cons (cons (car tl) (- d 1)) rem) out)))
-            ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
-             (xa-chk-push-qq-unq (cons (cons (car tl) (+ d 1)) rem) out))
+               (xa-chk-push-qq-unq (cons (cons (car tl) (fx- d 1)) rem) out)))
+            ((and (eq k 'qq) (pairp tl) (null (cdr tl)))
+             (xa-chk-push-qq-unq (cons (cons (car tl) (fx+ d 1)) rem) out))
             (t (xa-chk-push-qq-unq (cons (cons hd d) (cons (cons tl d) rem)) out))))))))
 
 ;; Extracts depth-0 `,` and `,@` unquoted expressions from a `quasiquote` template onto a flat symbol-check stack.
@@ -1642,19 +1692,15 @@
     (let* ((it (car stk)) (rem (cdr stk)) (e (car it)) (d (cdr it)))
       (if (null (pairp e))
         (xa-chk-push-qq-unq-raw rem out)
-        (let ((hd (car e)) (tl (cdr e)))
+        (let* ((hd (car e)) (tl (cdr e)) (k (xa-chk-qq-head-kind hd)))
           (cond
-            ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
-             (xa-chk-push-qq-unq-raw (xa-ffi-push-env-exprs tl d rem) out))
-            ((and (symbolp hd)
-                  (or (equal (string-downcase (str hd)) "unquote")
-                      (equal (string-downcase (str hd)) "unquote-splicing"))
-                  (pairp tl) (null (cdr tl)))
-             (if (equal d 0)
+            ((eq k 'vlit) (xa-chk-push-qq-unq-raw (xa-ffi-push-env-exprs tl d rem) out))
+            ((and (eq k 'unq) (pairp tl) (null (cdr tl)))
+             (if (fx= d 0)
                (xa-chk-push-qq-unq-raw rem (cons (car tl) out))
-               (xa-chk-push-qq-unq-raw (cons (cons (car tl) (- d 1)) rem) out)))
-            ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
-             (xa-chk-push-qq-unq-raw (cons (cons (car tl) (+ d 1)) rem) out))
+               (xa-chk-push-qq-unq-raw (cons (cons (car tl) (fx- d 1)) rem) out)))
+            ((and (eq k 'qq) (pairp tl) (null (cdr tl)))
+             (xa-chk-push-qq-unq-raw (cons (cons (car tl) (fx+ d 1)) rem) out))
             (t (xa-chk-push-qq-unq-raw (cons (cons hd d) (cons (cons tl d) rem)) out))))))))
 
 ;; Validates `defmacro` parameter lists (including dotted rest params) against forbidden internal compiler names.
@@ -1673,93 +1719,145 @@
        (xa-chk-defmacro-params-bad (cdr ps))))
     (t t)))
 
-;; Dispatches per-special-form traversal rules for the pre-expansion internal-op security and hygiene check; a top-level
-;; `module` body is walked as top-level forms (as in the frontend scan), so its definitions get definition rules.
+;; Dispatches per-special-form traversal rules for the pre-expansion internal-op security and hygiene check via O(1) first-byte dispatch;
+;; a top-level `module` body is walked as top-level forms (as in the frontend scan), so its definitions get definition rules.
 (def- xa-chk-internal-form-b (hd hn args istop rem allow-stash)
-  (cond
-    ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-check-internal-loop rem allow-stash))
-    ((equal hn "quasiquote")
-     (if (and (pairp args) (null (cdr args)))
-       (xa-check-internal-loop (xa-chk-push-qq-unq (list (cons (car args) 0)) rem) allow-stash)
-       (xa-check-internal-loop rem allow-stash)))
-    ((and istop (equal hn "defmacro"))
-     (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
-       (let* ((_mok (if (and (symbolp (car args)) (xa-chk-bad-bind-p (str (car args)) nil))
-                      (error (cat "Forbidden internal compiler op in user code: " (str (car args))))
-                      t))
-              (_pok (xa-chk-defmacro-params-bad (nth 1 args)))
-              (_ook (xa-otel-chk-no-enabled-in-macro (cdr (cdr args)))))
-         (xa-check-internal-loop (xa-chk-push-exprs (cdr (cdr args)) nil rem) allow-stash))
-       (xa-check-internal-loop rem allow-stash)))
-    ((xa-chk-bad-op-head-opts hn allow-stash) (error (cat "Forbidden internal compiler op in user code: " (str hd))))
-    ((and istop (equal hn "trait")) (xa-check-internal-loop (xa-chk-trait-args args rem) allow-stash))
-    ((and istop (equal hn "impl"))
-     (if (pairp args)
-       (let ((_dok (xa-chk-decl-loop (list (car args)))))
-         (xa-check-internal-loop (xa-chk-push-exprs (cdr args) t rem) allow-stash))
-       (xa-check-internal-loop rem allow-stash)))
-    ((or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
-     (if (pairp args)
-       (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil (xa-chk-let-bnds (car args) rem)) allow-stash)
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
-    ((equal hn "cond") (xa-check-internal-loop (xa-chk-cond-cls args rem) allow-stash))
-    ((equal hn "case")
-     (if (pairp args)
-       (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-case-cls (cdr args) rem)) allow-stash)
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
-    ((equal hn "match")
-     (if (pairp args)
-       (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-match-cls (cdr args) rem)) allow-stash)
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
-    ((equal hn "recv-match") (xa-check-internal-loop (xa-chk-recv-cls args rem) allow-stash))
-    ((equal hn "lambda")
-     (if (pairp args)
-       (let* ((_pok (xa-chk-typed-params (car args)))
-              (lh (xa-parse-lambda-hdr args))
-              (_rok (if (nth 2 lh) (xa-chk-decl-loop (list (nth 3 lh))) t)))
-         (xa-check-internal-loop (xa-chk-push-exprs (nth 4 lh) nil rem) allow-stash))
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
-    ((or (equal hn "mv-let") (equal hn "bind"))
-     (if (pairp args)
-       (let ((_pok (xa-chk-typed-params (car args))))
-         (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil rem) allow-stash))
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
-    ((or (equal hn "setq") (equal hn "defvar"))
-     (if (pairp args)
-       (let ((vn (car args)))
-         (if (symbolp vn)
-           (if (xa-chk-bad-local-bind-p (str vn) (equal hn "setq"))
-             (error (cat "Forbidden internal compiler op in user code: " (str vn)))
-             (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil rem) allow-stash))
-           (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
-       (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
-    ((and istop (or (equal hn "defun") (equal hn "def") (equal hn "def-") (equal hn "defun-local")))
-     (let ((fn (if (pairp args) (xa-def-hdr-name (car args)) nil)))
-       (if (and (not (null fn)) (pairp (cdr args)) (xa-chk-param-list-p (nth 1 args)))
-         (let* ((_fnok (if (xa-chk-bad-bind-p (str fn) nil)
-                         (error (cat "Forbidden internal compiler op in user code: " (str fn)))
-                         t))
-                (_hdok (if (pairp (car args)) (xa-chk-decl-loop (list (car args))) t))
-                (_pok (xa-chk-typed-params (nth 1 args)))
-                (rest (cdr (cdr args))))
-           (if (xa-defun-has-ret-p rest)
-             (let ((_rok (xa-chk-decl-loop (list (nth 1 rest)))))
-               (xa-check-internal-loop (xa-chk-push-exprs (cdr (cdr rest)) nil rem) allow-stash))
-             (xa-check-internal-loop (xa-chk-push-exprs rest nil rem) allow-stash)))
-         (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash))))
-    ((and istop (or (equal hn "defstruct") (equal hn "struct") (equal hn "data") (equal hn "type")))
-     (let ((_dok (xa-chk-decl-loop (xa-ffi-push-any (xa-nt-decl-args hn args) nil))))
-       (xa-check-internal-loop rem allow-stash)))
-    ((and istop (equal hn "export")) (xa-check-internal-loop (xa-chk-syms-or-exprs args nil rem) allow-stash))
-    ((and istop (or (equal hn "extern-c") (equal hn "export-c")))
-     (let ((_dok (xa-chk-decl-loop (xa-ffi-push-any args nil))))
-       (xa-check-internal-loop rem allow-stash)))
-    ((and (equal hn "call-c-fn") (pairp args))
-     (let ((_dok (xa-chk-decl-loop (list (car args)))))
-       (xa-check-internal-loop (xa-chk-push-proper-exprs (cdr args) nil rem) allow-stash)))
-    ((and istop (equal hn "module") (pairp args) (xa-asm-proper-list-p args))
-     (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-push-exprs (cdr args) t rem)) allow-stash))
-    (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
+  (if (fx= (len hn) 0)
+    (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash)
+    (case (char-code-at hn 0)
+      (95
+       (cond
+         ((equal hn "__xa_vec_lit") (xa-check-internal-loop rem allow-stash))
+         ((xa-chk-bad-op-head-opts hn allow-stash) (error (cat "Forbidden internal compiler op in user code: " (str hd))))
+         (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
+      (98
+       (if (and (equal hn "bind") (pairp args))
+         (let ((_pok (xa-chk-typed-params (car args))))
+           (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil rem) allow-stash))
+         (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash)))
+      (99
+       (cond
+         ((equal hn "cond") (xa-check-internal-loop (xa-chk-cond-cls args rem) allow-stash))
+         ((equal hn "case")
+          (if (pairp args)
+            (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-case-cls (cdr args) rem)) allow-stash)
+            (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
+         ((and (equal hn "call-c-fn") (pairp args))
+          (let ((_dok (xa-chk-decl-loop (list (car args)))))
+            (xa-check-internal-loop (xa-chk-push-proper-exprs (cdr args) nil rem) allow-stash)))
+         (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
+      (100
+       (cond
+         ((and istop (equal hn "defmacro"))
+          (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+            (let* ((_mok (if (and (symbolp (car args)) (xa-chk-bad-bind-p (str (car args)) nil))
+                           (error (cat "Forbidden internal compiler op in user code: " (str (car args)))) t))
+                   (_pok (xa-chk-defmacro-params-bad (nth 1 args)))
+                   (_ook (xa-otel-chk-no-enabled-in-macro (cdr (cdr args)))))
+              (xa-check-internal-loop (xa-chk-push-exprs (cdr (cdr args)) nil rem) allow-stash))
+            (xa-check-internal-loop rem allow-stash)))
+         ((equal hn "defvar")
+          (if (and (pairp args) (symbolp (car args)))
+            (if (xa-chk-bad-local-bind-p (str (car args)) nil)
+              (error (cat "Forbidden internal compiler op in user code: " (str (car args))))
+              (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil rem) allow-stash))
+            (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
+         ((and istop (xa-str-in hn "defun" "def" "def-" "defun-local"))
+          (let ((fn (if (pairp args) (xa-def-hdr-name (car args)) nil)))
+            (if (and (not (null fn)) (pairp (cdr args)) (xa-chk-param-list-p (nth 1 args)))
+              (let* ((_fnok (if (xa-chk-bad-bind-p (str fn) nil)
+                              (error (cat "Forbidden internal compiler op in user code: " (str fn))) t))
+                     (_hdok (if (pairp (car args)) (xa-chk-decl-loop (list (car args))) t))
+                     (_pok (xa-chk-typed-params (nth 1 args)))
+                     (rest (cdr (cdr args))))
+                (if (xa-defun-has-ret-p rest)
+                  (let ((_rok (xa-chk-decl-loop (list (nth 1 rest)))))
+                    (xa-check-internal-loop (xa-chk-push-exprs (cdr (cdr rest)) nil rem) allow-stash))
+                  (xa-check-internal-loop (xa-chk-push-exprs rest nil rem) allow-stash)))
+              (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash))))
+         ((and istop (or (equal hn "defstruct") (equal hn "data")))
+          (let ((_dok (xa-chk-decl-loop (xa-ffi-push-any (xa-nt-decl-args hn args) nil))))
+            (xa-check-internal-loop rem allow-stash)))
+         (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
+      (101
+       (cond
+         ((and istop (equal hn "export")) (xa-check-internal-loop (xa-chk-syms-or-exprs args nil rem) allow-stash))
+         ((and istop (or (equal hn "extern-c") (equal hn "export-c")))
+          (let ((_dok (xa-chk-decl-loop (xa-ffi-push-any args nil)))) (xa-check-internal-loop rem allow-stash)))
+         (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
+      (105
+       (if (and istop (equal hn "impl"))
+         (if (pairp args)
+           (let ((_dok (xa-chk-decl-loop (list (car args)))))
+             (xa-check-internal-loop (xa-chk-push-exprs (cdr args) t rem) allow-stash))
+           (xa-check-internal-loop rem allow-stash))
+         (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash)))
+      (108
+       (cond
+         ((or (equal hn "let") (equal hn "let*"))
+          (if (pairp args)
+            (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil (xa-chk-let-bnds (car args) rem)) allow-stash)
+            (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
+         ((equal hn "lambda")
+          (if (pairp args)
+            (let* ((_pok (xa-chk-typed-params (car args)))
+                   (lh (xa-parse-lambda-hdr args))
+                   (_rok (if (nth 2 lh) (xa-chk-decl-loop (list (nth 3 lh))) t)))
+              (xa-check-internal-loop (xa-chk-push-exprs (nth 4 lh) nil rem) allow-stash))
+            (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
+         (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
+      (109
+       (cond
+         ((equal hn "match")
+          (if (pairp args)
+            (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-match-cls (cdr args) rem)) allow-stash)
+            (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
+         ((equal hn "mv-let")
+          (if (pairp args)
+            (let ((_pok (xa-chk-typed-params (car args))))
+              (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil rem) allow-stash))
+            (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
+         ((and istop (equal hn "module") (pairp args) (xa-asm-proper-list-p args))
+          (xa-check-internal-loop (cons (cons (car args) nil) (xa-chk-push-exprs (cdr args) t rem)) allow-stash))
+         (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
+      (112
+       (if (equal hn "par-let")
+         (if (pairp args)
+           (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil (xa-chk-let-bnds (car args) rem)) allow-stash)
+           (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash))
+         (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash)))
+      (113
+       (cond
+         ((equal hn "quote") (xa-check-internal-loop rem allow-stash))
+         ((equal hn "quasiquote")
+          (if (and (pairp args) (null (cdr args)))
+            (xa-check-internal-loop (xa-chk-push-qq-unq (list (cons (car args) 0)) rem) allow-stash)
+            (xa-check-internal-loop rem allow-stash)))
+         (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
+      (114
+       (if (equal hn "recv-match")
+         (xa-check-internal-loop (xa-chk-recv-cls args rem) allow-stash)
+         (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash)))
+      (115
+       (cond
+         ((equal hn "setq")
+          (if (and (pairp args) (symbolp (car args)))
+            (if (xa-chk-bad-local-bind-p (str (car args)) t)
+              (error (cat "Forbidden internal compiler op in user code: " (str (car args))))
+              (xa-check-internal-loop (xa-chk-push-exprs (cdr args) nil rem) allow-stash))
+            (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash)))
+         ((and istop (equal hn "struct"))
+          (let ((_dok (xa-chk-decl-loop (xa-ffi-push-any (xa-nt-decl-args hn args) nil))))
+            (xa-check-internal-loop rem allow-stash)))
+         (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
+      (116
+       (cond
+         ((and istop (equal hn "trait")) (xa-check-internal-loop (xa-chk-trait-args args rem) allow-stash))
+         ((and istop (equal hn "type"))
+          (let ((_dok (xa-chk-decl-loop (xa-ffi-push-any (xa-nt-decl-args hn args) nil))))
+            (xa-check-internal-loop rem allow-stash)))
+         (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
+      (else (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash)))))
 
 ;; Explicit-stack driver checking all user forms for malformed special forms, duplicate binders, and
 ;; forbidden `__xa_*` ops.
@@ -1791,6 +1889,7 @@
 
 ;; Zero-alloc spine walker for `xa-chk-int-syms-loop`, walking list tails in place and filtering heads by identity
 ;; and first byte before calling `string-downcase`.
+;; Zero-alloc spine walker for `xa-chk-int-syms-loop`: checks plain atoms inline with a 2-byte `'_'` pre-guard.
 (def- xa-chk-int-syms-spine (xs rem allow-stash)
   (cond
     ((pairp xs)
@@ -1799,13 +1898,13 @@
          ((pairp e) (xa-chk-int-syms-loop (cons e (if (null tl) rem (cons (cons 0 tl) rem))) allow-stash))
          ((symbolp e)
           (let ((sn (str e)))
-            (if (xa-chk-bad-val-sym-p sn)
+            (if (and (fx>= (len sn) 5) (fx= (at sn 0) 95) (fx= (at sn 1) 95) (xa-chk-bad-val-sym-p sn))
               (error (cat "Forbidden internal compiler op in user code: " sn))
               (xa-chk-int-syms-spine tl rem allow-stash))))
          (t (xa-chk-int-syms-spine tl rem allow-stash)))))
     ((symbolp xs)
      (let ((sn (str xs)))
-       (if (xa-chk-bad-val-sym-p sn)
+       (if (and (fx>= (len sn) 5) (fx= (at sn 0) 95) (fx= (at sn 1) 95) (xa-chk-bad-val-sym-p sn))
          (error (cat "Forbidden internal compiler op in user code: " sn))
          (xa-chk-int-syms-loop rem allow-stash))))
     (t (xa-chk-int-syms-loop rem allow-stash))))

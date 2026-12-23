@@ -1045,6 +1045,35 @@
       (xa-air-m4b-o1-scan-mask blocks (fx+ b 1) nb
         (xa-air-m4b-o1-mask-insts iv 0 ni m (if (or (fx< ni 2) (not (fx= (fxand m 64) 0))) -1 0))))))
 
+;; Extract jump target block id of `blk` (or `-1` if `blk` does not end in a 1-arg `jump` `blk-ref`).
+(def- xa-air-m4b-ic-jtid (blk blkidx) -> i64
+  (let* ((tm (xa-air-blk-term blk)) (o0 (if (null tm) nil (xa-air-term-op tm))) (as (if (and (not (null tm)) (or (eq o0 'jump) (and (stringp o0) (equal o0 "jump")))) (xa-air-term-args tm) nil)))
+    (if (and (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'blk-ref))
+      (let ((id (get blkidx (nth 1 (car as))))) (if (numberp id) id -1)) -1)))
+
+;; True when `blk` ends in a single-value `ret`.
+(def- xa-air-m4b-ic-ret1-p (blk) -> bool
+  (let* ((tm (xa-air-blk-term blk)) (o0 (if (null tm) nil (xa-air-term-op tm))))
+    (and (not (null tm)) (or (eq o0 'ret) (and (stringp o0) (equal o0 "ret"))) (let ((as (xa-air-term-args tm))) (and (pairp as) (null (cdr as)))))))
+
+;; Zero-alloc O(B) structural pre-gate for `xa-air-opt-l-ifconv-fn` (checks Cases 1-5 on `br` terminators only).
+(def xa-air-m4b-has-ifconv-cand-p ((blocks vec) (b i64) (nb i64) blkidx) -> bool
+  (if (fx>= b nb) nil
+    (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk)) (o0 (if (null tm) nil (xa-air-term-op tm)))
+           (tas (if (and (not (null tm)) (or (eq o0 'br) (and (stringp o0) (equal o0 "br")))) (xa-air-term-args tm) nil))
+           (hit (and (pairp tas) (pairp (cdr tas)) (pairp (cddr tas)) (null (cdr (cddr tas)))
+                     (eq (xa-air-v-op-tag (nth 0 tas)) 'var) (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref)
+                     (let* ((tr (nth 1 tas)) (er (nth 2 tas)) (tid (get blkidx (nth 1 tr))) (eid (get blkidx (nth 1 er))))
+                       (and (numberp tid) (numberp eid) (not (fx= tid b)) (not (fx= eid b))
+                            (let* ((bt (vec-ref blocks tid)) (be (vec-ref blocks eid)) (tea (nth 2 tr)) (eea (nth 2 er))
+                                   (tj (if (null tea) (xa-air-m4b-ic-jtid bt blkidx) -1)) (ej (if (null eea) (xa-air-m4b-ic-jtid be blkidx) -1)))
+                              (or (and (fx= tid eid) (not (fx= tid 0)) (pairp (xa-air-blk-params bt)))
+                                  (and (fx> tj 0) (fx= tj ej) (not (fx= tid eid)) (pairp (xa-air-blk-params (vec-ref blocks tj))))
+                                  (and (null tea) (null eea) (not (fx= tid eid)) (xa-air-m4b-ic-ret1-p bt) (xa-air-m4b-ic-ret1-p be))
+                                  (and (fx= tj eid) (not (fx= eid 0)) (pairp (xa-air-blk-params be)))
+                                  (and (fx= ej tid) (not (fx= tid 0)) (pairp (xa-air-blk-params bt))))))))))
+      (if hit t (xa-air-m4b-has-ifconv-cand-p blocks (fx+ b 1) nb blkidx)))))
+
 ;;; =====================================================================
 ;;; 6. Single-Allocation Dense CHK Immediate Dominators (Lane B Zero-Tolerance)
 ;;; =====================================================================

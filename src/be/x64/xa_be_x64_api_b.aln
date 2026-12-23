@@ -1220,10 +1220,10 @@
          (let* ((d0 (if (pairp ds) (xa-air-v-dst-name (car ds)) nil))
                 (in-ov (and (not (null d0)) (has ok-val d0)))
                 (in-oi (and (not (null d0)) (not in-ov) (has ok-i64 d0)))
-                (op (xa-be-x64-r1w-opstr (xa-air-inst-op ins))))
-           (if (and (not in-ov) (not in-oi) (not has-dec) (not (equal op "l.sar")))
+                (op0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins))))
+           (if (and (not in-ov) (not in-oi) (not has-dec) (not (or (eq op0 'l.sar) (equal op0 "l.sar"))))
              (xa-be-x64-r1w-vk1-sweep blocks b nb (fx+ j 1) insts ni nil 0 nil gb dec-m ctx ov0 oi0 rem ok-val ok-i64)
-             (let* ((as (xa-air-inst-args ins)) (tm0 (vec-ref ctx 6))
+             (let* ((op (xa-be-x64-r1w-opstr op0)) (as (xa-air-inst-args ins)) (tm0 (vec-ref ctx 6))
                     (ov1
                      (cond
                        ((not in-ov) ok-val)
@@ -1985,10 +1985,12 @@
 (def xa-be-x64-jit-need-lbls (insts local-lbls need)
   (if (null insts)
     need
-    (let* ((ins (car insts))
-           (lbl (case (car ins) ((7 8 9 17 47) (nth 1 ins)) ((5 6 15 16 180) (nth 2 ins)) (else nil))))
-      (xa-be-x64-jit-need-lbls (cdr insts) local-lbls
-        (if (and (stringp lbl) (not (has local-lbls lbl)) (not (has need lbl))) (put need lbl t) need)))))
+    (let* ((ins (car insts)) (op (car ins)))
+      (if (or (fx< op 5) (and (fx> op 17) (not (fx= op 47)) (not (fx= op 180))))
+        (xa-be-x64-jit-need-lbls (cdr insts) local-lbls need)
+        (let ((lbl (case op ((7 8 9 17 47) (nth 1 ins)) ((5 6 15 16 180) (nth 2 ins)) (else nil))))
+          (xa-be-x64-jit-need-lbls (cdr insts) local-lbls
+            (if (and (stringp lbl) (not (has local-lbls lbl)) (not (has need lbl))) (put need lbl t) need)))))))
 ;; Collect the external labels referenced by every normalized function IR in `irs`.
 (def xa-be-x64-jit-need-irs (irs local-lbls need)
   (if (null irs)
@@ -2717,44 +2719,58 @@
 ;;   32-bit sign-extended value (`r == sext32(r)`). Uses exact CFG `lv-ctx` for deadness proofs.
 ;; ============================================================================
 
-;; Merge incoming `s32` into local label `tgt` in `in-m`, returning `(cons new-in-m chg)`.
-(def- xa-be-x64-pp-es32-merge (tgt (s32 i64) in-m (chg bool))
-  (cond
-    ((not (xa-be-x64-peep-local-lbl-p tgt)) (cons in-m chg))
-    ((not (has in-m tgt)) (cons (put in-m tgt s32) t))
-    (t
-     (let* ((old (get in-m tgt)) (nw (fxand old s32)))
-       (if (fx= nw old) (cons in-m chg) (cons (put in-m tgt nw) t))))))
-;; One forward pass of reachable-only `s32` CFG dataflow.
-(def- xa-be-x64-pp-es32-pass (xs (ft bool) (s32 i64) in-m (chg bool))
-  (if (null xs) (cons in-m chg)
+;; Reachable-only `s32` CFG dataflow fixed-point solver mutating linear `!map` `in-m` in place (zero per-edge consing).
+;; Fails closed to an empty map if `rem` passes exhaust before convergence.
+(def- xa-be-x64-pp-es32-pass (ir xs (ft bool) (s32 i64) (in-m !map) (chg bool) (rem i64)) -> !map
+  (if (null xs)
+    (cond
+      ((not chg) in-m)
+      ((fx<= rem 1) (map))
+      (t (xa-be-x64-pp-es32-pass ir ir t 0 in-m nil (fx- rem 1))))
     (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)))
       (cond
         ((fx= op 0)
          (let ((lbl (nth 1 ins)))
            (if (not (xa-be-x64-peep-local-lbl-p lbl))
-             (xa-be-x64-pp-es32-pass r1 t 0 in-m chg)
-             (let* ((mg (if ft (xa-be-x64-pp-es32-merge lbl s32 in-m chg) (cons in-m chg)))
-                    (im1 (car mg)) (ch1 (cdr mg)))
-               (if (has im1 lbl)
-                 (xa-be-x64-pp-es32-pass r1 t (get im1 lbl) im1 ch1)
-                 (xa-be-x64-pp-es32-pass r1 nil 0 im1 ch1))))))
-        ((not ft) (xa-be-x64-pp-es32-pass r1 nil 0 in-m chg))
+             (xa-be-x64-pp-es32-pass ir r1 t 0 in-m chg rem)
+             (let ((old (get in-m lbl)))
+               (cond
+                 ((not ft)
+                  (if (null old) (xa-be-x64-pp-es32-pass ir r1 nil 0 in-m chg rem)
+                    (xa-be-x64-pp-es32-pass ir r1 t old in-m chg rem)))
+                 ((null old) (xa-be-x64-pp-es32-pass ir r1 t s32 (put in-m lbl s32) t rem))
+                 (t
+                  (let ((nw (fxand old s32)))
+                    (if (fx= nw old) (xa-be-x64-pp-es32-pass ir r1 t old in-m chg rem)
+                      (xa-be-x64-pp-es32-pass ir r1 t nw (put in-m lbl nw) t rem)))))))))
+        ((not ft) (xa-be-x64-pp-es32-pass ir r1 nil 0 in-m chg rem))
         ((or (fx= op 5) (fx= op 6))
-         (let ((mg (xa-be-x64-pp-es32-merge (nth 2 ins) s32 in-m chg)))
-           (xa-be-x64-pp-es32-pass r1 t s32 (car mg) (cdr mg))))
+         (let ((tgt (nth 2 ins)))
+           (if (not (xa-be-x64-peep-local-lbl-p tgt))
+             (xa-be-x64-pp-es32-pass ir r1 t s32 in-m chg rem)
+             (let ((old (get in-m tgt)))
+               (cond
+                 ((null old) (xa-be-x64-pp-es32-pass ir r1 t s32 (put in-m tgt s32) t rem))
+                 (t (let ((nw (fxand old s32)))
+                      (if (fx= nw old) (xa-be-x64-pp-es32-pass ir r1 t s32 in-m chg rem)
+                        (xa-be-x64-pp-es32-pass ir r1 t s32 (put in-m tgt nw) t rem)))))))))
         ((or (fx= op 7) (fx= op 8))
-         (let ((mg (xa-be-x64-pp-es32-merge (nth 1 ins) s32 in-m chg)))
-           (xa-be-x64-pp-es32-pass r1 nil 0 (car mg) (cdr mg))))
-        ((or (fx= op 21) (fx= op 60)) (xa-be-x64-pp-es32-pass r1 nil 0 in-m chg))
+         (let ((tgt (nth 1 ins)))
+           (if (not (xa-be-x64-peep-local-lbl-p tgt))
+             (xa-be-x64-pp-es32-pass ir r1 nil 0 in-m chg rem)
+             (let ((old (get in-m tgt)))
+               (cond
+                 ((null old) (xa-be-x64-pp-es32-pass ir r1 nil 0 (put in-m tgt s32) t rem))
+                 (t (let ((nw (fxand old s32)))
+                      (if (fx= nw old) (xa-be-x64-pp-es32-pass ir r1 nil 0 in-m chg rem)
+                        (xa-be-x64-pp-es32-pass ir r1 nil 0 (put in-m tgt nw) t rem)))))))))
+        ((or (fx= op 21) (fx= op 60)) (xa-be-x64-pp-es32-pass ir r1 nil 0 in-m chg rem))
         ((and (fx= op 9) (xa-be-x64-pp-sld-trap-call-p (nth 1 ins)))
-         (xa-be-x64-pp-es32-pass r1 nil 0 in-m chg))
-        (t (xa-be-x64-pp-es32-pass r1 t (xa-be-x64-pp-es32-step ins s32) in-m chg))))))
+         (xa-be-x64-pp-es32-pass ir r1 nil 0 in-m chg rem))
+        (t (xa-be-x64-pp-es32-pass ir r1 t (xa-be-x64-pp-es32-step ins s32) in-m chg rem))))))
 ;; Fixed-point driver (fails closed to empty map if fuel exhausts before convergence).
-(def- xa-be-x64-pp-es32-solve (ir in-m (rem i64))
-  (if (fx<= rem 0) (map)
-    (let ((r (xa-be-x64-pp-es32-pass ir t 0 in-m nil)))
-      (if (not (cdr r)) (car r) (xa-be-x64-pp-es32-solve ir (car r) (fx- rem 1))))))
+(def- xa-be-x64-pp-es32-solve (ir (in-m !map) (rem i64)) -> !map
+  (if (fx<= rem 0) (map) (xa-be-x64-pp-es32-pass ir ir t 0 in-m nil rem)))
 ;; Try rewriting a single `(28|10|22)` consumer of `(145 32 d s)` when `d` is dead immediately after.
 (def- xa-be-x64-pp-es32-fold-cmp ((d i64) (s i64) nx)
   (let ((op (car nx)))

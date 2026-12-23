@@ -629,31 +629,26 @@
 
 ;; Emit an integer comparison (`cmp-i`/`cmn-i`/`cmp-i12`/`cmn-i12`, or `cmp-r`) into NZCV flags without clobbering live vregs.
 (def- xa-be-a64-emit-cmp-flags (forbid op-a op-b loc-map vmap fr data-map st)
-  (let* ((a-var-p (eq (xa-air-v-op-tag op-a) 'var))
-         (b-var-p (eq (xa-air-v-op-tag op-b) 'var))
-         (a-xloc (if a-var-p (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-a) loc-map vmap fr) nil))
-         (b-xloc (if b-var-p (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-b) loc-map vmap fr) nil))
-         (ag (if a-var-p (xa-be-x64-op-gpr-id a-xloc) -1))
-         (bg (if b-var-p (xa-be-x64-op-gpr-id b-xloc) -1))
-         (b-imm-p (eq (xa-air-v-op-tag op-b) 'imm-i))
-         (b-imm (if b-imm-p (xa-air-v-op-arg1 op-b) 0))
-         (c-imm (if (and b-imm-p (numberp b-imm) (not (f64p b-imm)))
-                  (xa-be-a64-mk-cmp-imm (if (fx>= ag 0) ag 16) b-imm)
+  (let* ((atg (xa-air-v-op-tag op-a)) (btg (xa-air-v-op-tag op-b))
+         (ag (if (eq atg 'var) (xa-be-x64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-a) loc-map vmap fr)) -1))
+         (c-imm (if (eq btg 'imm-i)
+                  (let ((bi (xa-air-v-op-arg1 op-b)))
+                    (if (and (numberp bi) (not (f64p bi))) (xa-be-a64-mk-cmp-imm (if (fx>= ag 0) ag 16) bi) nil))
                   nil)))
     (cond
       ((and (fx>= ag 0) (not (null c-imm))) (xa-be-a64-emit c-imm st))
-      ((and (fx>= ag 0) (fx>= bg 0)) (xa-be-a64-e3 'cmp-r ag bg st))
-      ((fx>= ag 0)
-       (->> st (xa-be-a64-load-op-gpr op-b 16 loc-map vmap fr nil data-map) (xa-be-a64-e3 'cmp-r ag 16)))
       ((not (null c-imm))
        (->> st (xa-be-a64-load-op-gpr op-a 16 loc-map vmap fr nil data-map) (xa-be-a64-emit c-imm)))
-      ((fx>= bg 0)
-       (->> st (xa-be-a64-load-op-gpr op-a 16 loc-map vmap fr nil data-map) (xa-be-a64-e3 'cmp-r 16 bg)))
       (t
-       (->> st
-         (xa-be-a64-load-op-gpr op-a 17 loc-map vmap fr nil data-map)
-         (xa-be-a64-load-op-gpr op-b 16 loc-map vmap fr nil data-map)
-         (xa-be-a64-e3 'cmp-r 17 16))))))
+       (let ((bg (if (eq btg 'var) (xa-be-x64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-b) loc-map vmap fr)) -1)))
+         (cond
+           ((and (fx>= ag 0) (fx>= bg 0)) (xa-be-a64-e3 'cmp-r ag bg st))
+           ((fx>= ag 0) (->> st (xa-be-a64-load-op-gpr op-b 16 loc-map vmap fr nil data-map) (xa-be-a64-e3 'cmp-r ag 16)))
+           ((fx>= bg 0) (->> st (xa-be-a64-load-op-gpr op-a 16 loc-map vmap fr nil data-map) (xa-be-a64-e3 'cmp-r 16 bg)))
+           (t (->> st
+                (xa-be-a64-load-op-gpr op-a 17 loc-map vmap fr nil data-map)
+                (xa-be-a64-load-op-gpr op-b 16 loc-map vmap fr nil data-map)
+                (xa-be-a64-e3 'cmp-r 17 16)))))))))
 
 ;; Emit an integer comparison and materialize a 0/1 boolean via `cset`.
 (def xa-be-a64-emit-cmp-b1 (cc d-xloc op-a op-b loc-map vmap fr data-map st)
@@ -2443,29 +2438,28 @@
 ;;; Wave 13 track B: AArch64 Tier-2 frame area, ABI lowering & `tier2-v1` evidence
 ;;; ============================================================================
 
-;; Lazy AArch64 Tier-2 max outgoing slot scan over `insts[i..n)`, allocating `(xa-air-ra-target-a64)` only on `(abi ...)`.
-(def- xa-be-a64-tier2-max-insts ((insts vec) (i i64) (n i64) tgt (acc i64))
+;; Lazy AArch64 Tier-2 max outgoing slot scan over `insts[i..n)`, tail-continuing into `xa-be-a64-tier2-max-blks` (zero cons alloc).
+(def- xa-be-a64-tier2-max-insts ((insts vec) (i i64) (n i64) (blks vec) (next-b i64) (nb i64) tgt (acc i64)) -> i64
   (if (fx>= i n)
-    (cons acc tgt)
+    (xa-be-a64-tier2-max-blks blks next-b nb tgt acc)
     (let* ((ins (vec-ref insts i)) (at (vec-ref ins 6)))
       (if (null at)
-        (xa-be-a64-tier2-max-insts insts (fx+ i 1) n tgt acc)
+        (xa-be-a64-tier2-max-insts insts (fx+ i 1) n blks next-b nb tgt acc)
         (let* ((op0 (vec-ref ins 2))
                (is-call (or (eq op0 'call) (eq op0 'call.u) (eq op0 'call.rt)
-                            (and (stringp op0) (or (equal op0 "call") (equal op0 "call.u") (equal op0 "call.rt"))))))
+                            (and (stringp op0) (fx= (byte op0 0) 99) (or (equal op0 "call") (equal op0 "call.u") (equal op0 "call.rt"))))))
           (if (or (not is-call) (null (xa-air-int-abi-attr ins)))
-            (xa-be-a64-tier2-max-insts insts (fx+ i 1) n tgt acc)
+            (xa-be-a64-tier2-max-insts insts (fx+ i 1) n blks next-b nb tgt acc)
             (let* ((t1 (if (null tgt) (xa-air-ra-target-a64) tgt))
                    (m (xa-air-int-tier2-count (xa-air-int-call-layout ins t1))))
-              (xa-be-a64-tier2-max-insts insts (fx+ i 1) n t1 (if (fx> m acc) m acc)))))))))
+              (xa-be-a64-tier2-max-insts insts (fx+ i 1) n blks next-b nb t1 (if (fx> m acc) m acc)))))))))
 
 ;; Lazy AArch64 Tier-2 max outgoing slot scan across `blks[b..nb)`.
-(def- xa-be-a64-tier2-max-blks ((blks vec) (b i64) (nb i64) tgt (acc i64))
+(def- xa-be-a64-tier2-max-blks ((blks vec) (b i64) (nb i64) tgt (acc i64)) -> i64
   (if (fx>= b nb)
     acc
-    (let* ((insts (vec-ref (vec-ref blks b) 4))
-           (r (xa-be-a64-tier2-max-insts insts 0 (vec-len insts) tgt acc)))
-      (xa-be-a64-tier2-max-blks blks (fx+ b 1) nb (cdr r) (car r)))))
+    (let ((insts (vec-ref (vec-ref blks b) 4)))
+      (xa-be-a64-tier2-max-insts insts 0 (vec-len insts) blks (fx+ b 1) nb tgt acc))))
 
 ;; Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
 ;; rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`).
