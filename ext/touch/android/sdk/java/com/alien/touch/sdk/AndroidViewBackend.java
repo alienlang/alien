@@ -207,7 +207,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     private final AndroidViewTypes.ScrollHost scrollHost = new AndroidViewTypes.ScrollHost() {
         @Override
-        public int pxToQ4(int px) { return AndroidViewBackend.this.pxToQ4(px); }
+        public float density() { return density; }
         @Override
         public ScrollListener scrollListener() { return scrollListener; }
     };
@@ -535,6 +535,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return false;
     }
 
+    /** True when `rec` is (or sits under) tinted chrome while any tinted chrome node is mounted. */
+    private boolean inTintedChrome(NodeRecord rec) {
+        return !tintedChromeNodes.isEmpty()
+            && (AndroidViewTypes.isTintedChromeRole(rec.chromeRole) || hasTintedChromeAncestor(rec.view));
+    }
+
     private void markBackgroundDirty(long nodeId, NodeRecord rec) {
         if (applyBatchDepth > 0) {
             if (!rec.hasFlag(TextMeasureCache.NF_BG_DIRTY)) {
@@ -819,33 +825,15 @@ public final class AndroidViewBackend implements AlienViewBackend {
             rec.setFlag(TextMeasureCache.NF_BG_DIRTY, false);
             dirtyBackgroundNodes.remove(id);
         }
-        if (rec.kind == AmProtocol.VIEW_NATIVE) {
-            destroyNativeHostedView(rec);
-        }
         if (rec.kind == AmProtocol.VIEW_IMAGE) {
-            cancelAndUnpinNodeImage(id, rec);
             AndroidViewTypes.clearNodeImage(rec);
         }
-        retireNodeViewCallbacks(rec);
+        retireNode(rec);
         if (rec.refreshSpinner != null) {
             if (rec.refreshSpinner.getParent() instanceof ViewGroup) {
                 ((ViewGroup) rec.refreshSpinner.getParent()).removeView(rec.refreshSpinner);
             }
             rec.refreshSpinner = null;
-        }
-        if (rec.scrollView != null) AndroidViewTypes.retireScrollView(rec.scrollView);
-        if (rec.textField != null) {
-            rec.textField.suppressCallback = true;
-            rec.textField.desiredFocused = false;
-            if (rec.view instanceof EditText) {
-                ((EditText) rec.view).clearComposingText();
-            }
-        }
-        if (rec.toggle != null) {
-            rec.toggle.suppressCallback = true;
-        }
-        if (rec.view.hasFocus()) {
-            rec.view.clearFocus();
         }
         if (rec.view.getParent() instanceof ViewGroup) {
             ((ViewGroup) rec.view.getParent()).removeView(rec.view);
@@ -870,7 +858,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
         viewPool.recycleRecord(rec);
     }
 
-    private void retireNodeViewCallbacks(NodeRecord rec) {
+    /** Stop the native host, image job, callbacks, animations, scroll fling, and input echo bound to `rec`. */
+    private void retireNode(NodeRecord rec) {
+        if (rec.kind == AmProtocol.VIEW_NATIVE) {
+            destroyNativeHostedView(rec);
+        }
+        if (rec.kind == AmProtocol.VIEW_IMAGE) {
+            cancelAndUnpinNodeImage(rec);
+        }
         AndroidViewChromeStyle.cancelLongPress(uiHandler, rec);
         View target = AndroidViewTypes.semanticView(rec);
         if (rec.gestureListener != null) {
@@ -881,6 +876,20 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if ((rec.dirtyFlags & AndroidViewTypes.DIRTY_A11Y_DELEGATE) != 0) target.setAccessibilityDelegate(null);
         AndroidViewChromeStyle.cancelTransformAnimation(rec);
         AndroidViewChromeStyle.cancelAlphaAnimation(rec);
+        if (rec.scrollView != null) AndroidViewTypes.retireScrollView(rec.scrollView);
+        if (rec.textField != null) {
+            rec.textField.suppressCallback = true;
+            rec.textField.desiredFocused = false;
+            if (rec.view instanceof EditText) {
+                ((EditText) rec.view).clearComposingText();
+            }
+        }
+        if (rec.toggle != null) {
+            rec.toggle.suppressCallback = true;
+        }
+        if (rec.view.hasFocus()) {
+            rec.view.clearFocus();
+        }
     }
 
     @Override
@@ -1005,7 +1014,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         /* Phase 2: release old keys now that all committedImageKeys are updated (draining waiting queue). */
         for (int i = 0; i < dirty.size(); i++) {
             DirtyImageCommit entry = dirty.get(i);
-            releaseImageKey(entry.nodeId, entry.oldKey, entry.wasPinned);
+            releaseImageKey(entry.oldKey, entry.wasPinned);
         }
         /* Phase 3: apply placeholders and enqueue cache misses off-Looper. */
         for (int i = 0; i < dirty.size(); i++) {
@@ -1059,21 +1068,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
-    private void releaseImageKey(long nodeId, AlienImageLruCache.Key oldKey, boolean unpin) {
-        if (oldKey == null) {
-            return;
-        }
-        boolean cancel = !committedImageRefCounts.containsKey(oldKey);
-        if (unpin && cancel) {
-            imageLoader.cancelAndUnpin(oldKey);
-        } else if (unpin) {
-            imageLoader.unpinOnly(oldKey);
-        } else if (cancel) {
-            imageLoader.cancelInFlightOnly(oldKey);
+    /** Unpin `oldKey` if this node pinned it; cancel its job once no committed node references it. */
+    private void releaseImageKey(AlienImageLruCache.Key oldKey, boolean unpin) {
+        if (oldKey != null) {
+            imageLoader.release(oldKey, !committedImageRefCounts.containsKey(oldKey), unpin);
         }
     }
 
-    private void cancelAndUnpinNodeImage(long nodeId, NodeRecord rec) {
+    private void cancelAndUnpinNodeImage(NodeRecord rec) {
         if (rec == null) {
             return;
         }
@@ -1085,7 +1087,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         decCommittedImageRef(oldKey);
         boolean unpin = rec.hasFlag(TextMeasureCache.NF_IMAGE_PINNED);
         rec.setFlag(TextMeasureCache.NF_IMAGE_PINNED, false);
-        releaseImageKey(nodeId, oldKey, unpin);
+        releaseImageKey(oldKey, unpin);
         rec.pendingImageKey = null;
         if (rec.hasFlag(TextMeasureCache.NF_IMAGE_DIRTY)) {
             rec.setFlag(TextMeasureCache.NF_IMAGE_DIRTY, false);
@@ -1151,9 +1153,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     public void insertChild(long parentId, long childId, int index) {
         checkUiThread();
         NodeRecord parentRec = nodes.get(parentId);
-        if (parentRec != null && !tintedChromeNodes.isEmpty()
-                && (AndroidViewTypes.isTintedChromeRole(parentRec.chromeRole)
-                    || hasTintedChromeAncestor(parentRec.view))) {
+        if (parentRec != null && inTintedChrome(parentRec)) {
             chromeDirty = true;
         }
         ViewGroup vg = resolveChildHost(parentId);
@@ -1176,10 +1176,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         ViewGroup vg = resolveChildHost(parentId);
         NodeRecord childRec = nodes.get(childId);
         if (vg != null && childRec != null) {
-            boolean wasInTintedChrome = parentRec != null && !tintedChromeNodes.isEmpty()
-                && !AndroidViewTypes.isTintedChromeRole(childRec.chromeRole)
-                && (AndroidViewTypes.isTintedChromeRole(parentRec.chromeRole)
-                    || hasTintedChromeAncestor(parentRec.view));
+            boolean wasInTintedChrome = !AndroidViewTypes.isTintedChromeRole(childRec.chromeRole)
+                && parentRec != null && inTintedChrome(parentRec);
             vg.removeView(childRec.view);
             if (wasInTintedChrome) {
                 AndroidViewChromeStyle.clearM3ChildTints(childRec.view, viewToNode);
@@ -1235,43 +1233,28 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
         }
 
-        AlienScrollView sv = rec.scrollView;
-        if (sv != null) {
-            boolean widthChanged = (sv.viewportWPx != wPx);
-            sv.viewportHQ4 = hQ4;
-            sv.viewportWPx = wPx;
-            if (!sv.isLazyList && sv.contentHQ4 > 0L) {
-                sv.surface.setSurfaceBounds(wPx, q4ToPxLong(sv.contentHQ4), 0L, 0L);
-            } else if (sv.isLazyList && sv.hasListWindow && widthChanged) {
-                /* Sol M-2: Refresh lazy surface width whenever LAZY_LIST container width changes. */
-                sv.surface.setSurfaceBounds(wPx, sv.lastSurfaceHPx, sv.logicalBaseYQ4, sv.windowOriginYQ4);
-            }
+        /* Scroll content surface, or a LAZY_LIST window surface whose container width changed (Sol M-2). */
+        if (rec.scrollView != null && rec.scrollView.hostOp(3, hQ4, wPx, 0L) == 1) {
+            rec.scrollView.applySurfaceBounds();
         }
 
         if (v.getParent() instanceof AlienLayoutViewGroup) {
             AlienLayoutViewGroup.setChildFrame(v, xPx, yPx, wPx, hPx);
-        } else {
-            ViewGroup.LayoutParams existing = v.getLayoutParams();
-            if (existing instanceof FrameLayout.LayoutParams) {
-                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) existing;
-                int targetGravity = Gravity.TOP | Gravity.LEFT;
-                if (lp.width == wPx && lp.height == hPx
-                        && lp.leftMargin == xPx && lp.topMargin == yPx
-                        && lp.gravity == targetGravity) {
-                    return;
-                }
-                lp.width = wPx;
-                lp.height = hPx;
-                lp.leftMargin = xPx;
-                lp.topMargin = yPx;
-                lp.gravity = targetGravity;
-                v.setLayoutParams(lp);
-            } else {
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(wPx, hPx, Gravity.TOP | Gravity.LEFT);
-                lp.leftMargin = xPx;
-                lp.topMargin = yPx;
-                v.setLayoutParams(lp);
-            }
+            return;
+        }
+        /* Reuse existing FrameLayout params; reassign (and relayout) only when a field actually changed. */
+        ViewGroup.LayoutParams existing = v.getLayoutParams();
+        FrameLayout.LayoutParams lp = (existing instanceof FrameLayout.LayoutParams)
+            ? (FrameLayout.LayoutParams) existing : new FrameLayout.LayoutParams(wPx, hPx);
+        int gravity = Gravity.TOP | Gravity.LEFT;
+        if (lp != existing || lp.width != wPx || lp.height != hPx || lp.leftMargin != xPx || lp.topMargin != yPx
+                || lp.gravity != gravity) {
+            lp.width = wPx;
+            lp.height = hPx;
+            lp.leftMargin = xPx;
+            lp.topMargin = yPx;
+            lp.gravity = gravity;
+            v.setLayoutParams(lp);
         }
     }
 
@@ -1286,42 +1269,20 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (sv == null) {
             return;
         }
-        long contentHQ4 = totalItems * (long) itemHQ4;
-        long sPhysQ4 = AmProtocol.lazyPhysSurfaceQ4(scaleQ4());
-        long physSurfaceQ4 = Math.min(contentHQ4, sPhysQ4);
-        int surfWPx = (sv.viewportWPx > 0) ? sv.viewportWPx : Math.max(1, sv.getWidth());
-        int surfHPx = Math.max(0, q4ToPxLong(physSurfaceQ4));
-
-        /* Atomically install surface bounds, physical offset (restoreScrollYQ4 - logicalBaseYQ4),
-         * scrollGen, and jumpSeq watermark under callback suppression BEFORE row reprojection. */
-        boolean zeroHeight = sv.viewportHQ4 == 0;
-        int wFlags = (sv.hasListWindow ? 1 : 0) | (sv.windowHadZeroHeight ? 2 : 0)
-            | (sv.hasJumpWatermark ? 4 : 0) | (zeroHeight ? 8 : 0);
-        long[] wOut = sv.scrollOut;
-        TextMeasureCache.scrollPlanOp(2, wFlags, sv.logicalBaseYQ4, logicalBaseYQ4,
-            sv.scrollGen, scrollGen, sv.lastJumpSeq, jumpSeq, restoreScrollYQ4, wOut);
-        boolean needsReposition = wOut[0] != 0L;
-        boolean updateJm = wOut[1] != 0L;
-        long physQ4 = wOut[2];
-
+        /* Saturating content height, surface bounds, scrollGen/jumpSeq watermarks, and the physical offset
+         * (restoreScrollYQ4 - logicalBaseYQ4) are planned and installed in am_sdk_s_list_window_op. */
+        int physPx = TextMeasureCache.scrollHostOp(sv.ss, 5, totalItems, itemHQ4, logicalBaseYQ4, windowOriginYQ4,
+            restoreScrollYQ4, scrollGen, jumpSeq, AmProtocol.lazyPhysSurfaceQ4(scaleQ4()), sv.getWidth(), density,
+            sv.scrollOut);
+        if (physPx < -1) {
+            return;
+        }
+        /* Install surface bounds and reposition under callback suppression BEFORE row reprojection. */
         sv.suppressScrollCallback = true;
         try {
-            sv.hasListWindow = true;
-            sv.windowHadZeroHeight = zeroHeight;
-            sv.listId = listId;
-            sv.contentHQ4 = contentHQ4;
-            sv.logicalBaseYQ4 = logicalBaseYQ4;
-            sv.windowOriginYQ4 = windowOriginYQ4;
-            sv.lastSurfaceHPx = surfHPx;
-            sv.scrollGen = scrollGen;
-            if (updateJm) {
-                sv.lastJumpSeq = jumpSeq;
-                sv.hasJumpWatermark = true;
-            }
-            sv.committedLogicalScrollYQ4 = restoreScrollYQ4;
-            sv.surface.setSurfaceBounds(surfWPx, surfHPx, logicalBaseYQ4, windowOriginYQ4);
-            if (needsReposition) {
-                sv.cancelFlingAndScrollToPhysicalLocked(q4ToPxLong(physQ4));
+            sv.applySurfaceBounds();
+            if (physPx >= 0) {
+                sv.cancelFlingAndScrollToPhysicalLocked(physPx);
             }
         } finally {
             sv.suppressScrollCallback = false;
@@ -1330,35 +1291,23 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     @Override
     public void scrollTo(long nodeId, long targetYQ4, long jumpSeq) {
-        checkUiThread();
-        NodeRecord rec = nodes.get(nodeId);
-        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
-        if (sv == null) {
-            return;
-        }
-        if (jumpSeq != 0L && sv.hasJumpWatermark && jumpSeq < sv.lastJumpSeq) {
-            return;
-        }
-        if (jumpSeq != 0L) {
-            sv.lastJumpSeq = jumpSeq;
-            sv.hasJumpWatermark = true;
-        }
-        sv.committedLogicalScrollYQ4 = targetYQ4;
-        sv.scrollToPhysicalSuppressed((int) TextMeasureCache.scalarPlan(8, targetYQ4, sv.logicalBaseYQ4, density));
+        scrollToLogical(nodeId, targetYQ4, jumpSeq, 0);
     }
 
     @Override
     public void scrollRestore(long nodeId, long restoreYQ4, long jumpSeq) {
+        scrollToLogical(nodeId, restoreYQ4, jumpSeq, 1);
+    }
+
+    /** Commit a logical offset (mode 0 = jumpSeq-gated, 1 = restore, 2 = committed restore) and scroll to it. */
+    private void scrollToLogical(long nodeId, long yQ4, long jumpSeq, int mode) {
         checkUiThread();
         NodeRecord rec = nodes.get(nodeId);
         AlienScrollView sv = (rec != null) ? rec.scrollView : null;
-        if (sv == null) {
-            return;
+        int physPx = (sv != null) ? sv.hostOp(0, yQ4, jumpSeq, mode) : -1;
+        if (sv != null && physPx >= 0) {
+            sv.scrollToPhysicalSuppressed(physPx);
         }
-        sv.lastJumpSeq = jumpSeq;
-        sv.hasJumpWatermark = true;
-        sv.committedLogicalScrollYQ4 = restoreYQ4;
-        sv.scrollToPhysicalSuppressed((int) TextMeasureCache.scalarPlan(8, restoreYQ4, sv.logicalBaseYQ4, density));
     }
 
     @Override
@@ -1372,10 +1321,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     public void ackScroll(long nodeId, long scrollGen, long sampleSeq, long committedLogicalYQ4) {
         checkUiThread();
         NodeRecord rec = nodes.get(nodeId);
-        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
-        if (sv != null && sv.scrollGen == scrollGen) {
-            sv.hasPendingScroll = false;
-            sv.committedLogicalScrollYQ4 = committedLogicalYQ4;
+        if (rec != null && rec.scrollView != null) {
+            rec.scrollView.hostOp(6, scrollGen, committedLogicalYQ4, 0L);
         }
     }
 
@@ -1387,7 +1334,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (sv == null) {
             return false;
         }
-        sv.syncPhysicalSuppressed((int) TextMeasureCache.scalarPlan(8, logicalYQ4, sv.logicalBaseYQ4, density));
+        int physPx = sv.hostOp(0, logicalYQ4, 0L, 3);
+        if (physPx >= 0) {
+            sv.syncPhysicalSuppressed(physPx);
+        }
         return true;
     }
 
@@ -1446,14 +1396,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     @Override
     public void restoreCommittedScroll(long nodeId, long committedLogicalScrollYQ4) {
-        checkUiThread();
-        NodeRecord rec = nodes.get(nodeId);
-        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
-        if (sv != null) {
-            sv.committedLogicalScrollYQ4 = committedLogicalScrollYQ4;
-            sv.scrollToPhysicalSuppressed(
-                (int) TextMeasureCache.scalarPlan(8, committedLogicalScrollYQ4, sv.logicalBaseYQ4, density));
-        }
+        scrollToLogical(nodeId, committedLogicalScrollYQ4, 0L, 2);
     }
 
     private ThreadPoolExecutor ensureAssetDecodeExecutor() {
@@ -1815,8 +1758,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         AndroidViewTypes.setNodeImageTint(rec, ColorStateList.valueOf(fgArgb));
                     }
                 }
-                if (!tintedChromeNodes.isEmpty()
-                        && (AndroidViewTypes.isTintedChromeRole(rec.chromeRole) || hasTintedChromeAncestor(v))) {
+                if (inTintedChrome(rec)) {
                     chromeDirty = true;
                 }
                 break;
@@ -1933,15 +1875,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
             case AmProtocol.PROP_TEXT_ALIGN:
                 AndroidViewTypes.applyTypo(v, 15, (int) TextMeasureCache.colorMathOp(9, value, 0), scaledDensity);
                 break;
-            case AmProtocol.PROP_SCROLL_CONTENT_H: {
-                AlienScrollView sv = rec.scrollView;
-                if (sv != null && !sv.isLazyList) {
-                    sv.contentHQ4 = value;
-                    int wPx = (sv.viewportWPx > 0) ? sv.viewportWPx : Math.max(1, sv.getWidth());
-                    sv.surface.setSurfaceBounds(wPx, q4ToPx(value), 0L, 0L);
+            case AmProtocol.PROP_SCROLL_CONTENT_H:
+                if (rec.scrollView != null && rec.scrollView.hostOp(4, value, rec.scrollView.getWidth(), 0L) == 1) {
+                    rec.scrollView.applySurfaceBounds();
                 }
                 break;
-            }
             case AmProtocol.PROP_IMAGE_FIT: {
                 TextMeasureCache.propIntOp(rec.state, propId, value, 0, propOut);
                 if (v instanceof ImageView && !rec.isIcon) {
@@ -2075,8 +2013,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                     if (resId != 0) AndroidViewTypes.setNodeImageResource(rec, resId);
                     if (rec.hasFgColor) AndroidViewTypes.setNodeImageTint(rec, ColorStateList.valueOf(rec.fgColorArgb));
-                    if (!tintedChromeNodes.isEmpty()
-                            && (AndroidViewTypes.isTintedChromeRole(rec.chromeRole) || hasTintedChromeAncestor(v))) {
+                    if (inTintedChrome(rec)) {
                         chromeDirty = true;
                     }
                 } else if (profile == AmProtocol.PROFILE_WAVE3_V1 && rec.kind == AmProtocol.VIEW_IMAGE) {
@@ -2398,28 +2335,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         int cap = nodes.capacity();
         for (int i = 0; i < cap; i++) {
             if (!nodes.isSlotOccupied(i)) continue;
-            long nid = nodes.keyAt(i);
-            NodeRecord rec = nodes.valueAt(i);
-            if (rec.kind == AmProtocol.VIEW_NATIVE) {
-                destroyNativeHostedView(rec);
-            }
-            if (rec.kind == AmProtocol.VIEW_IMAGE) {
-                cancelAndUnpinNodeImage(nid, rec);
-            }
-            retireNodeViewCallbacks(rec);
-            if (rec.scrollView != null) AndroidViewTypes.retireScrollView(rec.scrollView);
-            if (rec.textField != null) {
-                rec.textField.suppressCallback = true;
-                if (rec.view instanceof EditText) {
-                    ((EditText) rec.view).clearComposingText();
-                }
-            }
-            if (rec.toggle != null) {
-                rec.toggle.suppressCallback = true;
-            }
-            if (rec.view.hasFocus()) {
-                rec.view.clearFocus();
-            }
+            retireNode(nodes.valueAt(i));
         }
         dirtyImageCount = 0;
         applyBatchDepth = 0;
