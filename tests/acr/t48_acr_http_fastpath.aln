@@ -38,21 +38,28 @@
   (let ((n (net/acr-tcp-write-opt fd wire 10000)))
     (check "short request write" (and (not (null n)) (fx= n (len wire))))))
 
+;; Opens a loopback client socket within ms, or fails with msg.
+(def- connect-or ((port i64) (ms i64) (msg str)) -> i64 !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port ms)))
+    (if (null fd) (error msg) fd)))
+
+;; The exact response wire for body of media type ct and the given connection value.
+(def- resp-wire ((status str) (ct str) (body str) (conn str)) -> str
+  (cat "HTTP/1.1 " status "\r\ncontent-type: " ct "; charset=utf-8\r\ncontent-length: " (str (len body))
+       "\r\nconnection: " conn "\r\n\r\n" body))
+
 ;; Uses an independent socket so each case checks actual server framing and connection closure.
 (def- exchange ((port i64) (first str) (second str)) -> str !io
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 10000)))
-    (if (null fd)
-      (error "t48: connect failed")
+  (let ((fd (connect-or port 10000 "t48: connect failed")))
+    (write-piece fd first)
+    (if (fx> (len second) 0)
       (progn
-        (write-piece fd first)
-        (if (fx> (len second) 0)
-          (progn
-            (check "response before complete head" (null (net/acr-tcp-read-opt fd 1 20)))
-            (write-piece fd second))
-          nil)
-        (let ((wire (read-to-close fd nil)))
-          (net/acr-tcp-close fd)
-          wire)))))
+        (check "response before complete head" (null (net/acr-tcp-read-opt fd 1 20)))
+        (write-piece fd second))
+      nil)
+    (let ((wire (read-to-close fd nil)))
+      (net/acr-tcp-close fd)
+      wire)))
 
 ;; Collects the expected response without blocking on EOF on a live keep-alive socket.
 (def- check-response ((fd i64) (expected str) (i i64)) -> bool !io
@@ -65,66 +72,60 @@
           (check "keep-alive response bytes" (string-eq-at expected i part))
           (check-response fd expected (fx+ i (len part))))))))
 
+;; Writes one request on a live keep-alive socket and collects exactly its expected response.
+(def- send-check ((fd i64) (wire str) (expected str)) -> bool !io
+  (write-piece fd wire)
+  (check-response fd expected 0))
+
+;; Writes a request meant to close fd, checks the full wire up to EOF against expected, then closes fd.
+(def- close-check ((fd i64) (label str) (wire str) (expected str)) -> bool !io
+  (write-piece fd wire)
+  (let ((got (read-to-close fd nil)))
+    (net/acr-tcp-close fd)
+    (check label (equal got expected))))
+
 ;; Warms the exact-head path before changing one header, including its length and outer OWS.
 (def- check-repeated ((port i64)) -> bool !io
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 10000)))
-    (if (null fd)
-      (error "t48: repeated connect failed")
-      (let* ((request "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: one\r\n\r\n")
-             (expected (cat "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n"
-                         "content-length: 5\r\nconnection: keep-alive\r\n\r\nx|one")))
-        (write-piece fd request)
-        (check-response fd expected 0)
-        (write-piece fd request)
-        (check-response fd expected 0)
-        (write-piece fd "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: two\r\n\r\n")
-        (check-response fd (cat (sub expected 0 (fx- (len expected) 3)) "two") 0)
-        (write-piece fd "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note:\tlonger  \r\n\r\n")
-        (check-response fd (cat "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n"
-                             "content-length: 8\r\nconnection: keep-alive\r\n\r\nx|longer") 0)
-        (write-piece fd (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: two\r\n\r\n"
-                            "GET /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
-        (check-response fd (cat (sub expected 0 (fx- (len expected) 3)) "two") 0)
-        (let ((wire (read-to-close fd nil)))
-          (net/acr-tcp-close fd)
-          (check "pipelined 404 fallback and close" (string-eq-at wire 0 "HTTP/1.1 404 Not Found\r\n")))))))
+  (let* ((fd (connect-or port 10000 "t48: repeated connect failed"))
+         (request "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: one\r\n\r\n")
+         (expected (resp-wire "200 OK" "text/plain" "x|one" "keep-alive"))
+         (two (resp-wire "200 OK" "text/plain" "x|two" "keep-alive")))
+    (send-check fd request expected)
+    (send-check fd request expected)
+    (send-check fd "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: two\r\n\r\n" two)
+    (send-check fd "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note:\tlonger  \r\n\r\n"
+      (resp-wire "200 OK" "text/plain" "x|longer" "keep-alive"))
+    (send-check fd (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: two\r\n\r\n"
+                        "GET /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      two)
+    (let ((wire (read-to-close fd nil)))
+      (net/acr-tcp-close fd)
+      (check "pipelined 404 fallback and close" (string-eq-at wire 0 "HTTP/1.1 404 Not Found\r\n")))))
 
 ;; Changes the query and both application fields after warming the byte-identical path.
 ;; Leave Host last to exercise the header that ends at the head delimiter.
 (def- check-varied ((port i64)) -> bool !io
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000))
+  (let ((fd (connect-or port 3000 "t48: varied connect failed"))
         (first "GET /headers?a HTTP/1.1\r\nX-Note: a\r\nX-Alt: b\r\nHost: x\r\n\r\n")
-        (wire "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: "))
-    (if (null fd)
-      (error "t48: varied connect failed")
-      (let ((response (cat wire "7\r\nconnection: keep-alive\r\n\r\nx|a|b|a")))
-        (write-piece fd first)
-        (check-response fd response 0)
-        (write-piece fd first)
-        (check-response fd response 0)
-        (write-piece fd "GET /headers?b?c HTTP/1.1\r\nx-NOTE: c\r\nx-ALT: d\r\nhOsT: x\r\n\r\n")
-        (check-response fd (cat wire "9\r\nconnection: keep-alive\r\n\r\nx|c|d|b?c") 0)
-        (net/acr-tcp-close fd)))))
+        (response (resp-wire "200 OK" "text/plain" "x|a|b|a" "keep-alive")))
+    (send-check fd first response)
+    (send-check fd first response)
+    (send-check fd "GET /headers?b?c HTTP/1.1\r\nx-NOTE: c\r\nx-ALT: d\r\nhOsT: x\r\n\r\n"
+      (resp-wire "200 OK" "text/plain" "x|c|d|b?c" "keep-alive"))
+    (net/acr-tcp-close fd)))
+
+;; The exact 400 response the server sends before closing.
+(def- rejected-wire () -> str
+  (resp-wire "400 Bad Request" "text/plain" "Bad Request" "close"))
 
 ;; After an exact repeat, a malformed head must return one 400 and close without serving a suffix.
 (def- check-bad-after-repeat ((port i64) (label str) (bad str)) -> bool !io
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000))
+  (let ((fd (connect-or port 3000 "t48: repeated connect failed"))
         (head "GET /json HTTP/1.1\r\nHost: x\r\n\r\n")
-        (ok (cat "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\n"
-                 "content-length: 2\r\nconnection: keep-alive\r\n\r\n{}"))
-        (rejected (cat "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain; charset=utf-8\r\n"
-                       "content-length: 11\r\nconnection: close\r\n\r\nBad Request")))
-    (if (null fd)
-      (error "t48: repeated connect failed")
-      (progn
-        (write-piece fd head)
-        (check-response fd ok 0)
-        (write-piece fd head)
-        (check-response fd ok 0)
-        (write-piece fd bad)
-        (let ((wire (read-to-close fd nil)))
-          (net/acr-tcp-close fd)
-          (check label (equal wire rejected)))))))
+        (ok (resp-wire "200 OK" "application/json" "{}" "keep-alive")))
+    (send-check fd head ok)
+    (send-check fd head ok)
+    (close-check fd label bad (rejected-wire))))
 
 ;; Whitespace, line endings, and ambiguous framing must not survive the strict fallback.
 (def- check-invalid-repeated ((port i64)) -> bool !io
@@ -199,26 +200,27 @@
   (if (fx<= i 0)
     t
     (progn
-      (write-piece fd head)
-      (check-response fd ok 0)
+      (send-check fd head ok)
       (check-exact-limit-loop fd head ok (fx- i 1)))))
 
 ;; Sends varied X-Note values after entering memo-arena-batch and verifies each echoed body.
 (def- check-memo-vals-loop ((fd i64) (vals (list str)) (expect (list str))) -> bool !io
   (if (null vals)
     t
-    (let* ((v (car vals))
-           (ex (car expect))
-           (body (cat "x|" ex))
-           (resp (cat "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n"
-                      "content-length: " (str (len body)) "\r\nconnection: keep-alive\r\n\r\n" body)))
-      (write-piece fd (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: " v "\r\n\r\n"))
-      (check-response fd resp 0)
+    (progn
+      (send-check fd (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: " (car vals) "\r\n\r\n")
+        (resp-wire "200 OK" "text/plain" (cat "x|" (car expect)) "keep-alive"))
       (check-memo-vals-loop fd (cdr vals) (cdr expect)))))
 
 ;; Fills every byte of a unique 256 KiB u8-vec in place via FBIP put (regresses 10000x if an arena wraps handlers).
 (def- fill-u8-fbip ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
   (if (fx>= i n) v (fill-u8-fbip (put v i 1) (fx+ i 1) n)))
+
+;; Sends wire on fd, collects exactly ok, and checks the round trip took under 200 ms.
+(def- timed-send-check ((fd i64) (label str) (wire str) (ok str)) -> bool !io
+  (let ((t0 (sys-time-ns)))
+    (send-check fd wire ok)
+    (check label (fx< (fx- (sys-time-ns) t0) 200000000))))
 
 ;; Verifies keep-alive request #2+ never wraps user handlers in an arena (which blocks in-place FBIP on >=128 KiB vecs).
 (def- check-fbip-large-vec-keepalive () -> bool (!io !actors)
@@ -229,40 +231,28 @@
                              (if (fx= (at v 262143) 1) resp-ok (http/acr-http-text 500 "bad")))))))
          (srv (http/acr-http-start 0 (http/acr-http-router-typed routes) (map)))
          (port (http/acr-http-port srv))
-         (ok-wire (cat "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n"
-                       "content-length: 7\r\nconnection: keep-alive\r\n\r\nfbip-ok"))
-         (fd1 (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
-    (if (null fd1)
-      (error "t48: fbip exact connect failed")
-      (let ((head "GET /fbip HTTP/1.1\r\nHost: x\r\n\r\n"))
-        (write-piece fd1 head)
-        (check-response fd1 ok-wire 0)
-        (let ((t2 (sys-time-ns)))
-          (write-piece fd1 head)
-          (check-response fd1 ok-wire 0)
-          (check "exact keep-alive req #2 256KiB FBIP < 200ms" (fx< (fx- (sys-time-ns) t2) 200000000)))
-        (let ((t3 (sys-time-ns)))
-          (write-piece fd1 head)
-          (check-response fd1 ok-wire 0)
-          (check "exact keep-alive req #3 256KiB FBIP < 200ms" (fx< (fx- (sys-time-ns) t3) 200000000)))
-        (net/acr-tcp-close fd1)))
-    (let ((fd2 (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
-      (if (null fd2)
-        (error "t48: fbip memo connect failed")
-        (progn
-          (write-piece fd2 "GET /fbip HTTP/1.1\r\nHost: x\r\nX-Request-Id: 00000001\r\n\r\n")
-          (check-response fd2 ok-wire 0)
-          (let ((t2 (sys-time-ns)))
-            (write-piece fd2 "GET /fbip HTTP/1.1\r\nHost: x\r\nX-Request-Id: 00000002\r\n\r\n")
-            (check-response fd2 ok-wire 0)
-            (check "memo keep-alive req #2 256KiB FBIP < 200ms" (fx< (fx- (sys-time-ns) t2) 200000000)))
-          (let ((t3 (sys-time-ns)))
-            (write-piece fd2 "GET /fbip HTTP/1.1\r\nHost: x\r\nX-Request-Id: 00000003\r\n\r\n")
-            (check-response fd2 ok-wire 0)
-            (check "memo keep-alive req #3 256KiB FBIP < 200ms" (fx< (fx- (sys-time-ns) t3) 200000000)))
-          (net/acr-tcp-close fd2))))
+         (ok-wire (resp-wire "200 OK" "text/plain" "fbip-ok" "keep-alive"))
+         (head "GET /fbip HTTP/1.1\r\nHost: x\r\n\r\n")
+         (fd1 (connect-or port 3000 "t48: fbip exact connect failed")))
+    (send-check fd1 head ok-wire)
+    (timed-send-check fd1 "exact keep-alive req #2 256KiB FBIP < 200ms" head ok-wire)
+    (timed-send-check fd1 "exact keep-alive req #3 256KiB FBIP < 200ms" head ok-wire)
+    (net/acr-tcp-close fd1)
+    (let ((fd2 (connect-or port 3000 "t48: fbip memo connect failed")))
+      (send-check fd2 "GET /fbip HTTP/1.1\r\nHost: x\r\nX-Request-Id: 00000001\r\n\r\n" ok-wire)
+      (timed-send-check fd2 "memo keep-alive req #2 256KiB FBIP < 200ms"
+        "GET /fbip HTTP/1.1\r\nHost: x\r\nX-Request-Id: 00000002\r\n\r\n" ok-wire)
+      (timed-send-check fd2 "memo keep-alive req #3 256KiB FBIP < 200ms"
+        "GET /fbip HTTP/1.1\r\nHost: x\r\nX-Request-Id: 00000003\r\n\r\n" ok-wire)
+      (net/acr-tcp-close fd2))
     (http/acr-http-stop srv)
     t))
+
+;; After three memoized X-Note deltas on a fresh connection, bad must get exactly the 400 wire and a close.
+(def- memo-reject ((port i64) (msg str) (label str) (bad str)) -> bool !io
+  (let ((fd (connect-or port 3000 msg)))
+    (check-memo-vals-loop fd (list "00000001" "00000002" "00000003") (list "00000001" "00000002" "00000003"))
+    (close-check fd label bad (rejected-wire))))
 
 ;; Verifies keep-alive exact and single-header-delta max-keep-alive-requests accounting, OWS/SWAR edge values, and
 ;; RFC 9112 CTL/smuggling rejection from inside conn-serve-memo.
@@ -271,60 +261,28 @@
                        (http/acr-http-route "GET" "/json" json-handler)))
          (srv-ex (http/acr-http-start 0 (http/acr-http-router-typed routes) (map ':max-keep-alive-requests 35)))
          (p-ex (http/acr-http-port srv-ex))
-         (fd-ex (net/acr-tcp-connect-opt "127.0.0.1" p-ex 3000))
-         (head-ex "GET /json HTTP/1.1\r\nHost: x\r\n\r\n")
-         (ok-ka (cat "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\n"
-                     "content-length: 2\r\nconnection: keep-alive\r\n\r\n{}"))
-         (ok-cl (cat "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\n"
-                     "content-length: 2\r\nconnection: close\r\n\r\n{}")))
-    (if (null fd-ex)
-      (error "t48: exact-limit connect failed")
-      (progn
-        (check-exact-limit-loop fd-ex head-ex ok-ka 34)
-        (write-piece fd-ex head-ex)
-        (let ((tail (read-to-close fd-ex nil)))
-          (net/acr-tcp-close fd-ex)
-          (check "exact keep-alive closes on exact 35th request" (equal tail ok-cl)))))
+         (fd-ex (connect-or p-ex 3000 "t48: exact-limit connect failed"))
+         (head-ex "GET /json HTTP/1.1\r\nHost: x\r\n\r\n"))
+    (check-exact-limit-loop fd-ex head-ex (resp-wire "200 OK" "application/json" "{}" "keep-alive") 34)
+    (close-check fd-ex "exact keep-alive closes on exact 35th request" head-ex
+      (resp-wire "200 OK" "application/json" "{}" "close"))
     (http/acr-http-stop srv-ex)
     (let* ((srv-m (http/acr-http-start 0 (http/acr-http-router-typed routes) (map ':max-keep-alive-requests 12)))
            (p-m (http/acr-http-port srv-m))
-           (fd-m (net/acr-tcp-connect-opt "127.0.0.1" p-m 3000))
+           (fd-m (connect-or p-m 3000 "t48: memo-limit connect failed"))
            (vals (list "00000001" "00000002" "00000002" "abcdefghijkl" "z" "1234567"
                        "   padded   " "a b c d e f" (cat "caf" (bytes-byte 233) "1234") "00000009" "00000010"))
            (exps (list "00000001" "00000002" "00000002" "abcdefghijkl" "z" "1234567"
-                       "padded" "a b c d e f" (cat "caf" (bytes-byte 233) "1234") "00000009" "00000010"))
-           (last-resp (cat "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n"
-                           "content-length: 10\r\nconnection: close\r\n\r\nx|00000011"))
-           (rejected (cat "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain; charset=utf-8\r\n"
-                          "content-length: 11\r\nconnection: close\r\n\r\nBad Request")))
-      (if (null fd-m)
-        (error "t48: memo-limit connect failed")
-        (progn
-          (check-memo-vals-loop fd-m vals exps)
-          (write-piece fd-m "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: 00000011\r\n\r\n")
-          (let ((tail (read-to-close fd-m nil)))
-            (net/acr-tcp-close fd-m)
-            (check "memo keep-alive closes on exact 12th request" (equal tail last-resp)))))
-      (let ((fd-b (net/acr-tcp-connect-opt "127.0.0.1" p-m 3000)))
-        (if (null fd-b)
-          (error "t48: memo-bad connect failed")
-          (progn
-            (check-memo-vals-loop fd-b (list "00000001" "00000002" "00000003") (list "00000001" "00000002" "00000003"))
-            (write-piece fd-b (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: abcd" (bytes-byte 127) "efgh\r\n\r\n"))
-            (let ((wire (read-to-close fd-b nil)))
-              (net/acr-tcp-close fd-b)
-              (check "memo keep-alive rejects DEL CTL inside 8B value" (equal wire rejected))))))
-      (let ((fd-s (net/acr-tcp-connect-opt "127.0.0.1" p-m 3000)))
-        (if (null fd-s)
-          (error "t48: memo-smuggle connect failed")
-          (progn
-            (check-memo-vals-loop fd-s (list "00000001" "00000002" "00000003") (list "00000001" "00000002" "00000003"))
-            (write-piece fd-s
-              (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: 00000004\r\n"
-                   "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"))
-            (let ((wire (read-to-close fd-s nil)))
-              (net/acr-tcp-close fd-s)
-              (check "memo keep-alive rejects CL+TE smuggling" (equal wire rejected))))))
+                       "padded" "a b c d e f" (cat "caf" (bytes-byte 233) "1234") "00000009" "00000010")))
+      (check-memo-vals-loop fd-m vals exps)
+      (close-check fd-m "memo keep-alive closes on exact 12th request"
+        "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: 00000011\r\n\r\n"
+        (resp-wire "200 OK" "text/plain" "x|00000011" "close"))
+      (memo-reject p-m "t48: memo-bad connect failed" "memo keep-alive rejects DEL CTL inside 8B value"
+        (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: abcd" (bytes-byte 127) "efgh\r\n\r\n"))
+      (memo-reject p-m "t48: memo-smuggle connect failed" "memo keep-alive rejects CL+TE smuggling"
+        (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: 00000004\r\n"
+             "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"))
       (http/acr-http-stop srv-m)
       t)))
 
@@ -335,6 +293,16 @@
     (print "http_ka req/s: pass before and after load-generator medians after --"))
   t)
 
+;; Writes head, pauses 5 ms, writes trail, then checks the response status prefix want survives up to EOF.
+(def- linger-check ((port i64) (msg str) (label str) (head str) (trail str) (want str)) -> bool (!io !actors)
+  (let ((fd (connect-or port 10000 msg)))
+    (write-piece fd head)
+    (recv-match ((:after 5) nil))
+    (net/acr-tcp-write-opt fd trail 10000)
+    (let ((wire (read-to-close fd nil)))
+      (net/acr-tcp-close fd)
+      (check label (string-eq-at wire 0 want)))))
+
 ;; Verifies RFC 9112 9.6 linger-drain on plain HTTP early rejections (431 and 413) while the client
 ;; finishes writing trailing bytes: the server drains instead of provoking TCP RST that drops the response.
 (def- check-early-rejection-linger () -> bool (!io !actors)
@@ -343,27 +311,11 @@
          (srv (http/acr-http-start 0 (http/acr-http-router-typed routes)
                 (map ':max-header-bytes 4096 ':max-body-bytes 1024)))
          (port (http/acr-http-port srv))
-         (pad4k (padding "a" 12))
-         (fd1 (net/acr-tcp-connect-opt "127.0.0.1" port 10000)))
-    (if (null fd1)
-      (error "t48: linger 431 connect failed")
-      (progn
-        (write-piece fd1 (cat "GET /json HTTP/1.1\r\nHost: x\r\nX-Pad: " pad4k "aaaa"))
-        (recv-match ((:after 5) nil))
-        (net/acr-tcp-write-opt fd1 (cat pad4k "\r\n\r\n") 10000)
-        (let ((wire (read-to-close fd1 nil)))
-          (net/acr-tcp-close fd1)
-          (check "plain HTTP 431 preserved across trailing write" (string-eq-at wire 0 "HTTP/1.1 431 ")))))
-    (let ((fd2 (net/acr-tcp-connect-opt "127.0.0.1" port 10000)))
-      (if (null fd2)
-        (error "t48: linger 413 connect failed")
-        (progn
-          (write-piece fd2 "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 8192\r\n\r\n")
-          (recv-match ((:after 5) nil))
-          (net/acr-tcp-write-opt fd2 (cat pad4k pad4k) 10000)
-          (let ((wire (read-to-close fd2 nil)))
-            (net/acr-tcp-close fd2)
-            (check "plain HTTP 413 preserved across trailing body write" (string-eq-at wire 0 "HTTP/1.1 413 "))))))
+         (pad4k (padding "a" 12)))
+    (linger-check port "t48: linger 431 connect failed" "plain HTTP 431 preserved across trailing write"
+      (cat "GET /json HTTP/1.1\r\nHost: x\r\nX-Pad: " pad4k "aaaa") (cat pad4k "\r\n\r\n") "HTTP/1.1 431 ")
+    (linger-check port "t48: linger 413 connect failed" "plain HTTP 413 preserved across trailing body write"
+      "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 8192\r\n\r\n" (cat pad4k pad4k) "HTTP/1.1 413 ")
     (http/acr-http-stop srv)
     t))
 

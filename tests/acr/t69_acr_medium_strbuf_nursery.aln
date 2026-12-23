@@ -40,33 +40,6 @@
 ;; /proc readers
 ;; ---------------------------------------------------------------------------
 
-;; KiB value of a /proc/self/status field such as "VmHWM:", or -1 if unavailable.
-(def- status-kb ((key str)) -> i64 !fs-ro
-  (let* ((s (read-file "/proc/self/status"))
-         (i (string-find s key 0)))
-    (if (fx< i 0)
-      -1
-      (let ((j (string-find s "\n" i)))
-        (th/first-int s (fx+ i (len key)) (if (fx> j i) j (len s)) 0 nil)))))
-
-;; Index of the start of the k-th space-separated token of s at or after i.
-(def- tok-at ((s str) (i i64) (k i64)) -> i64
-  (cond
-    ((fx>= i (len s)) i)
-    ((fx= (byte s i) 32) (tok-at s (fx+ i 1) k))
-    ((fx= k 0) i)
-    (t (tok-at s (tok-end s i) (fx- k 1)))))
-
-;; Index just past the token of s that starts at i.
-(def- tok-end ((s str) (i i64)) -> i64
-  (if (or (fx>= i (len s)) (fx= (byte s i) 32)) i (tok-end s (fx+ i 1))))
-
-;; Minor page faults of this process so far (field 10 of /proc/self/stat).
-(def- minflt () -> i64 !fs-ro
-  (let* ((st (read-file "/proc/self/stat"))
-         (p (string-find st ") " 0)))
-    (if (fx< p 0) -1 (th/first-int st (tok-at st (fx+ p 2) 7) (len st) 0 nil))))
-
 ;; True when minor-fault and VmHWM bounds apply (x86-64 ELF, no always-on THP, no --gc-size, old-gen pool enabled).
 (def- bounds-meaningful-p () -> bool !fs-ro
   (let ((img (read-file "/proc/self/exe"))
@@ -141,14 +114,14 @@
   (let* ((blk "<tr><td>Post item &amp; comment row for medium strbuf test</td></tr>")
          (hs (spawn-medium (self) blk 32 nil))
          (_w (medium-rounds hs blk 1 16))
-         (f0 (minflt))
+         (f0 (th/minflt))
          (t0 (sys-time-ns))
          (_m (medium-rounds hs blk 17 80))
          (t1 (sys-time-ns))
-         (df (fx- (minflt) f0))
+         (df (fx- (th/minflt) f0))
          (ms (fx/ (fx- t1 t0) 1000000))
-         (hwm (status-kb "VmHWM:"))
-         (rss (status-kb "VmRSS:")))
+         (hwm (th/read-status-kb "VmHWM:"))
+         (rss (th/read-status-kb "VmRSS:")))
     (send-all hs 'stop)
     (print (cat "phase1 24K strbuf keep-alive: faults=" (str df) " ms=" (str ms)
                 " VmHWM_kB=" (str hwm) " VmRSS_kB=" (str rss)))

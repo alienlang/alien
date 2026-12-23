@@ -8,71 +8,12 @@
 (import sh :as sh)
 (import cli :as cli)
 (import testkit :as tk)
+(import acr_runner_helpers :only (mk-tally record-pass record-fail record-skip record-subskip record-subskips
+                                  parse-shard-spec shard-filter resolve-tool short-diag timed-exec script-args
+                                  hook-negative-cases hook-negative-one))
 
 (type StrList (list str))
 (type Tally (vec i64))
-
-;; Parse `--shard I/N` (`0 <= I < N`) into `(cons I N)`, or `nil` when malformed.
-(def- parse-shard-spec (spec)
-  (cond
-    ((or (null spec) (not (stringp spec)) (equal spec "")) (cons 0 1))
-    (t
-     (let ((sl (string-find spec "/" 0)))
-       (if (or (fx<= sl 0) (fx>= (fx+ sl 1) (len spec)) (fx>= (string-find spec "/" (fx+ sl 1)) 0))
-         nil
-         (let ((si (s/parse-int-strict (sub spec 0 sl)))
-               (sn (s/parse-int-strict (sub spec (fx+ sl 1) (len spec)))))
-           (if (and (not (null si)) (not (null sn)) (fx> sn 0) (fx>= si 0) (fx< si sn))
-             (cons si sn)
-             nil)))))))
-
-;; Tail-recursive modulo partition returning elements whose 0-based index satisfies `idx mod sn == si`.
-(def- shard-filter-loop ((xs StrList) (idx i64) (si i64) (sn i64) (acc StrList)) -> StrList
-  (cond
-    ((null xs) (reverse acc))
-    ((fx= (fxmod idx sn) si)
-     (shard-filter-loop (cdr xs) (fx+ idx 1) si sn (cons (car xs) acc)))
-    (t (shard-filter-loop (cdr xs) (fx+ idx 1) si sn acc))))
-
-;; Return the disjoint shard slice `si/sn` of fixture list `xs` (full list when `sn == 1`).
-(def- shard-filter ((xs StrList) (si i64) (sn i64)) -> StrList
-  (if (fx<= sn 1) xs (shard-filter-loop xs 0 si sn nil)))
-
-;; Return an initial #(pass fail stage-skip sub-skip) counter vector.
-(def- mk-tally () -> Tally
-  (vec 0 0 0 0))
-
-;; Increment the pass counter in tally and print a [PASS] status line.
-(def- record-pass ((tly Tally) (msg str)) -> Tally !io
-  (print (cat "[PASS] " msg))
-  (vec (fx+ (at tly 0) 1) (at tly 1) (at tly 2) (at tly 3)))
-
-;; Increment the fail counter in tally and print a [FAIL] diagnostic line.
-(def- record-fail ((tly Tally) (msg str) (detail str)) -> Tally !io
-  (print (cat "[FAIL] " msg))
-  (if (fx> (len detail) 0)
-    (print (cat "       " detail))
-    nil)
-  (vec (at tly 0) (fx+ (at tly 1) 1) (at tly 2) (at tly 3)))
-
-;; Increment the stage/fixture skip counter in tally and print a [SKIP] status line.
-(def- record-skip ((tly Tally) (msg str)) -> Tally !io
-  (print (cat "[SKIP] " msg))
-  (vec (at tly 0) (at tly 1) (fx+ (at tly 2) 1) (at tly 3)))
-
-;; Increment the optional-tool sub-check skip counter in tally and print a [SKIP] status line.
-(def- record-subskip ((tly Tally) (msg str)) -> Tally !io
-  (print (cat "[SKIP] " msg))
-  (vec (at tly 0) (at tly 1) (at tly 2) (fx+ (at tly 3) 1)))
-
-;; Records each distinct `[SKIP]` line of a passing fixture's output (from tk/skip-scan) as an optional sub-check skip
-;; of tag, so it is counted in SKIP (and fails --strict, while --strict-stages still rejects any skipped stage/fixture).
-(def- record-subskips ((tly Tally) (tag str) (lines StrList)) -> Tally !io
-  (if (null lines)
-    tly
-    (let* ((ln (car lines))
-           (why (if (s/starts-with ln "[SKIP] ") (sub ln 7 (len ln)) ln)))
-      (record-subskips (record-subskip tly (cat tag ": " why)) tag (cdr lines)))))
 
 ;; Print the suite summary and return 0 on pass or 1 on failure, 0-pass run, or disallowed skip.
 (def- finish-suite ((tly Tally) (strict-p bool) (strict-stages-p bool)) -> i64 !io
@@ -94,57 +35,18 @@
       0
       1)))
 
-;; Return the first executable file path from candidates, or nil if none exist.
-(def- find-first-exec ((cands StrList)) !fs-ro
-  (cond
-    ((null cands) nil)
-    ((and (sh/file-p (car cands)) (sh/exec-p (car cands))) (car cands))
-    (t (find-first-exec (cdr cands)))))
-
-;; Probe standard repo-relative locations for a toolchain binary (preferring explicit override).
-(def- resolve-tool (explicit (name str)) !fs-ro
-  (if (and (stringp explicit) (fx> (len explicit) 0))
-    explicit
-    (find-first-exec (list (sh/path-join "build" name)))))
-
-;; Keep the trailing max-len bytes of s so final failure/assertion lines remain visible.
-(def- tail-trunc ((s str) (max-len i64)) -> str
-  (let ((n (len s)))
-    (if (fx<= n max-len)
-      s
-      (cat "..." (sub s (fx- n (fx- max-len 3)) n)))))
-
-;; Truncate verbose command output for concise failure diagnostics, preserving stderr and stdout tail.
-(def- short-diag ((out str) (err str)) -> str
-  (let ((o (s/trim out))
-        (e (s/trim err)))
-    (cond
-      ((and (fx> (len o) 0) (fx> (len e) 0))
-       (cat (tail-trunc o 160) " | " (s/trunc e 240 "...")))
-      ((fx> (len e) 0) (s/trunc e 280 "..."))
-      (t (tail-trunc o 280)))))
-
 ;; Compile one fixture with build/alien-compiler using entry (O1/O2/coop), returning #(rc out err ms).
 (def- acr-compile-fixture ((acr-comp str) (entry str) (src str) (out-elf str)) (!io !fs-ro !exec)
-  (let* ((t0 (sys-time-ns))
-         (res (sh/exec-timeout 120 nil
-                (list acr-comp "--call" entry "--aln-file-arg" src "--out-elf" out-elf) ""))
-         (t1 (sys-time-ns))
-         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
-    (vec (at res 0) (at res 1) (at res 2) ms)))
+  (timed-exec 120 nil (list acr-comp "--call" entry "--aln-file-arg" src "--out-elf" out-elf)))
 
 ;; Run a compiled fixture binary with env-pairs, argv tail, and timeout, returning #(rc out err ms).
 (def- run-fixture-bin ((bin str) (extra-args StrList) env-pairs (tsecs i64)) (!io !fs-ro !exec)
-  (let* ((t0 (sys-time-ns))
-         (res (sh/exec-timeout tsecs env-pairs (cons bin extra-args) ""))
-         (t1 (sys-time-ns))
-         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
-    (vec (at res 0) (at res 1) (at res 2) ms)))
+  (timed-exec tsecs env-pairs (cons bin extra-args)))
 
 ;; Compile tests/acr/t_r98_acr_jtbl_restore.aln into an --acr -O2 x86-64 Android object (ACR objects take no
 ;; --strict-types), whose compile runs the same post-RA CFG verifier that once rejected its constant-forwarded
 ;; jump-table temp restores.
-(def- run-jtbl-android-obj ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str)) -> Tally (!io !fs-ro !exec)
+(def- run-jtbl-android-obj ((tly Tally) (acr-comp str) (alien-cli (? str)) (work-dir str)) -> Tally (!io !fs-ro !exec)
   (let ((label "compile t_r98_acr_jtbl_restore [x86-64-linux-android --out-obj O2]"))
     (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
       (record-skip tly (cat label ": build/alien CLI not found"))
@@ -159,7 +61,8 @@
 
 ;; Stage 1: Verify the CLI, runtime/verifier self-tests, the module-importing jump-table regression and the x86-64
 ;; Android object build of the jump-table restore fixture.
-(def- run-stage-selftests ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+(def- run-stage-selftests ((tly Tally) (acr-comp str) (alien-cli (? str)) (work-dir str) (verbose bool))
+  -> Tally (!io !fs-ro !exec)
   (let* ((tly1 (cond
                  ((or (null alien-cli) (not (sh/exec-p alien-cli)))
                   (record-skip tly "alien --acr CLI: build/alien not found"))
@@ -220,7 +123,8 @@
         (cat "rc=" (str (at res 0)) " " (short-diag (at res 1) (at res 2)))))))
 
 ;; Stage 2: Execute scheduler-model-test.aln at both O1 and O2 when present.
-(def- run-stage-model ((tly Tally) (alien-run str) (stock-comp str) (stock-cli str) (skip-p bool)) -> Tally (!io !fs-ro !exec)
+(def- run-stage-model ((tly Tally) (alien-run (? str)) (stock-comp (? str)) (stock-cli (? str)) (skip-p bool))
+  -> Tally (!io !fs-ro !exec)
   (cond
     (skip-p (record-skip tly "scheduler-model-test: skipped via --skip-model"))
     ((not (sh/file-p "tests/acr/scheduler-model-test.aln"))
@@ -429,7 +333,7 @@
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
          (let* ((fallback-p (and t56-p (s/contains out "backend=epoll-fallback")))
                 (passed (record-subskips (record-pass tly (cat tag (if fallback-p " [fallback]" "") " (" (str ms) " ms)"))
-                                         tag (tk/skip-scan out))))
+                                         tag (tk/skip-scan out) 3)))
            (cons (cond
                    ((not (equal name "t49_acr_reactor_inline_timers")) passed)
                    ((fx= workers 1) (run-t49-home-case passed bin tier "1" "busy-home"))
@@ -444,16 +348,66 @@
       (t
        (cons (record-fail tly tag (cat "rc=" (str rc) " " (short-diag out err))) outputs)))))
 
-;; Run kill switches and stalled-writer retirement at both widths; inject into one issuer at W=1.
-(def- run-w11c-extra ((tly Tally) (bin str) (verbose bool) (outputs (map str str)) (tiers StrList)) -> Tally (!io !fs-ro !exec)
+;; (tier . 1) then (tier . 4) cells for each tier, in order.
+(def- both-widths ((tiers StrList) (acc (list any))) -> (list any)
   (if (null tiers)
+    (reverse acc)
+    (both-widths (cdr tiers) (cons (cons (car tiers) 4) (cons (cons (car tiers) 1) acc)))))
+
+;; Extra (tier . workers) cells run on a lib fixture's O2 binary after its standard O2 W=1/W=4 pair, in order.
+(def- extra-o2-cells ((name str)) -> (list any)
+  (cond
+    ;; Wave 11C kill switches and stalled-writer retirement at both widths; injections into one issuer run at W=1.
+    ((equal name "t_w11c_uring_p3_udp_sendzc")
+     (append (both-widths (list "O2 epoll" "O2 default" "O2 UDP off" "O2 ZC off" "O2 both off" "O2 retire"
+                                "O2 lost terminal") nil)
+             (list (cons "O2 retire ZC" 1) (cons "O2 lost NOTIF" 1) (cons "O2 unsubmitted ZC" 1)
+                   (cons "O2 stalled ZC" 1) (cons "O2 stalled ZC" 4))))
+    ((equal name "t56_acr_io_uring_reactor")
+     (list (cons "O2 epoll" 1) (cons "O2 epoll" 4) (cons "O2 dedicated migrate" 1) (cons "O2 inline migrate" 1)))
+    ((or (equal name "t_r16_iouring_shutwr_udp_rebind") (equal name "t_r47_acr_uring_close_release"))
+     (both-widths (list "O2 uring coop" "O2 epoll") nil))
+    ((equal name "t66_acr_uring_p2")
+     (both-widths (list "O2 uring accept-default" "O2 uring accept" "O2 uring accept-off" "O2 epoll") nil))
+    ((equal name "t60_acr_uring_pbuf") (both-widths (list "O2 uring" "O2 uring pbuf=0" "O2 uring pbuf=8" "O2 uring retire") nil))
+    ((equal name "t67_acr_msg_mag_uring_send")
+     (list (cons "O2 uring send" 1) (cons "O2 uring send" 4) (cons "O2 uring pool=0" 4) (cons "O2 epoll" 4)))
+    ((equal name "t_w14a_rss_scale")
+     (list (cons "O2 explicit nursery" 4) (cons "O2 odd nursery" 4) (cons "O2 sparse nursery" 4)
+           (cons "O2 empty nursery cap" 4) (cons "O2 malformed nursery cap" 4)))
+    ((equal name "t65_acr_oldgen_pool_inline_poll") (list (cons "O2 old-pool=0" 4) (cons "O2 old-pool=3M" 1)))
+    ;; t68/t69: every recv park detaching its TC (grown nurseries must stay warm) or the medium strbuf nursery jump and
+    ;; scan loop, under tc-cache=0, GC64K, and 8 workers.
+    ((or (equal name "t68_acr_keepalive_nursery_pid_alive") (equal name "t69_acr_medium_strbuf_nursery"))
+     (list (cons "O2 tc-cache=0" 1) (cons "O2 tc-cache=0" 4) (cons "O2 GC64K" 4) (cons "O2" 8)))
+    ;; t70: TCP hazard pins, direct I/O handoff, close/ABA races and deferred timeouts; t71: 50k fanout barrier,
+    ;; lazy-armed green fan-in lane FIFO spill, kill storms and cap recovery.
+    ((or (equal name "t70_acr_tcp_pin_close_stress") (equal name "t71_acr_fanout_glane_stress"))
+     (list (cons "O2" 1) (cons "O2 GC64K" 4) (cons "O2" 8)))
+    ;; t72: Split Chase-Lev pop-vs-steal races, overflow spills, park/wake, kills, and non-power-of-2 (W=3) offload.
+    ((equal name "t72_acr_chaselev_steal_stress")
+     (list (cons "O2" 1) (cons "O2" 2) (cons "O2" 3) (cons "O2 GC64K" 4) (cons "O2" 8) (cons "O2" 16)))
+    ;; t73: 1M-slot TCP handle table (fd>=65,600 on epoll and io_uring, close/ABA) and the 256-worker ceiling.
+    ((equal name "t73_acr_scale_500k_256w")
+     (list (cons "O2" 1) (cons "O2 GC64K" 4) (cons "O2 uring" 4) (cons "O2" 8) (cons "O2" 64) (cons "O2" 96)
+           (cons "O2" 128) (cons "O2" 256)))
+    ;; t74: io_uring single-flight TCP RPC latency/pinning/repoll and ALIEN_ACR_SLAB=1 nursery/slab hysteresis.
+    ((equal name "t74_acr_uring_rtt_slab_hyst")
+     (list (cons "O2" 1) (cons "O2 GC64K" 4) (cons "O2 pool0" 4) (cons "O2 uring" 1) (cons "O2 uring" 4)
+           (cons "O2 uring retire" 4) (cons "O2 uring" 8)))
+    ;; t75: cap-exempt lifecycle signal delivery (trapped EXIT, local DOWN, remote DOWN) under ALIEN_ACR_MAX_MBOX.
+    ((equal name "t75_acr_mbox_lifecycle_signals") (list (cons "O2 GC64K" 4)))
+    ;; t76: atomic spawn-link, dead-watcher monitor cleanup, local id wrap, and two-node remote lifecycle contracts.
+    ((equal name "t76_acr_wave2_lifecycle") (list (cons "O2 GC64K" 4) (cons "O2" 8)))
+    (t nil)))
+
+;; Run (tier . workers) cells of fixture name on bin in order (stress flags when budget1-p), threading the tally.
+(def- run-cells ((tly Tally) (name str) (bin str) cells (budget1-p bool) (verbose bool))
+  -> Tally (!io !fs-ro !exec)
+  (if (null cells)
     tly
-    (let* ((name "t_w11c_uring_p3_udp_sendzc")
-           (a (run-acr-matrix-cell tly name (car tiers) bin 1 nil verbose outputs))
-           (b (if (or (equal (car tiers) "O2 retire ZC") (equal (car tiers) "O2 lost NOTIF")
-                     (equal (car tiers) "O2 unsubmitted ZC")) a
-                (run-acr-matrix-cell (car a) name (car tiers) bin 4 nil verbose (cdr a)))))
-      (run-w11c-extra (car b) bin verbose (cdr b) (cdr tiers)))))
+    (run-cells (car (run-acr-matrix-cell tly name (car (car cells)) bin (cdr (car cells)) budget1-p verbose (make-map)))
+               name bin (cdr cells) budget1-p verbose)))
 
 ;; Compile and run one fixture across O1/O2 and W=1/W=4, returning (cons tally outputs-map).
 (def- run-one-fixture-matrix ((tly Tally) (acr-comp str) (work-dir str) (name str) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
@@ -478,145 +432,30 @@
               (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2))))
             (cdr r1)))))
 
-;; Compile and run one module-importing ACR fixture (e.g. t12, t13) via build/alien --acr --lib-dir lib
-;; (plus --strict-types when strict-p) across O1/O2 and W=1/W=4.
-(def- run-one-lib-fixture-matrix ((tly Tally) (acr-comp str) (alien-cli str)
+;; Compile lib fixture name with build/alien --acr (plus --strict-types when strict-p) at opt (O1/O2) and run its W=1/W=4
+;; pair (stress flags for t13_lifecycle) and then the extra cells, recording a compile failure instead when it fails.
+(def- run-lib-tier ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str) (name str) (opt str) (strict-p bool)
+                    extra (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (let* ((tier (cat opt (if strict-p " strict" "")))
+         (bin (sh/path-join work-dir (cat name "_acr_" (if (equal opt "O1") "o1" "o2"))))
+         (c (sh/exec-timeout 120 nil
+              (append (list alien-cli "--acr") (if strict-p (list "--strict-types") nil)
+                      (list "--compiler" acr-comp "--lib-dir" "lib" (cat "-" opt)
+                            "--file" (sh/path-join "tests/acr" (cat name ".aln")) "--bin" bin))
+              "")))
+    (if (fx= (at c 0) 0)
+      (run-cells (run-cells tly name bin (list (cons tier 1) (cons tier 4)) (equal name "t13_lifecycle") verbose)
+                 name bin extra nil verbose)
+      (record-fail tly (cat "compile " name " [" tier "]") (cat "rc=" (str (at c 0)) " " (short-diag (at c 1) (at c 2)))))))
+
+;; Compile and run one module-importing ACR fixture (e.g. t12, t13) via build/alien --acr --lib-dir lib across O1/O2
+;; and W=1/W=4, plus its extra-o2-cells on the O2 binary.
+(def- run-one-lib-fixture-matrix ((tly Tally) (acr-comp str) (alien-cli (? str))
                                   (work-dir str) (name str) (verbose bool) (strict-p bool)) -> Tally (!io !fs-ro !exec)
-  (cond
-    ((or (null alien-cli) (not (sh/exec-p alien-cli)))
-     (record-skip tly (cat name ": build/alien CLI not found")))
-    (t
-     (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
-            (bin-o1 (sh/path-join work-dir (cat name "_acr_o1")))
-            (bin-o2 (sh/path-join work-dir (cat name "_acr_o2")))
-            (stress-p (equal name "t13_lifecycle"))
-            (flags (if strict-p (list "--acr" "--strict-types") (list "--acr")))
-            (tier1 (if strict-p "O1 strict" "O1"))
-            (tier2 (if strict-p "O2 strict" "O2"))
-            (c1 (sh/exec-timeout 120 nil
-                  (append (cons alien-cli flags)
-                          (list "--compiler" acr-comp "--lib-dir" "lib" "-O1" "--file" src "--bin" bin-o1))
-                  ""))
-            (t1 (if (fx= (at c1 0) 0)
-                  (let* ((a (run-acr-matrix-cell tly name tier1 bin-o1 1 stress-p verbose (make-map))))
-                    (car (run-acr-matrix-cell (car a) name tier1 bin-o1 4 stress-p verbose (cdr a))))
-                  (record-fail tly (cat "compile " name " [" tier1 "]")
-                    (cat "rc=" (str (at c1 0)) " " (short-diag (at c1 1) (at c1 2))))))
-            (c2 (sh/exec-timeout 120 nil
-                  (append (cons alien-cli flags)
-                          (list "--compiler" acr-comp "--lib-dir" "lib" "-O2" "--file" src "--bin" bin-o2))
-                  "")))
-       (if (fx= (at c2 0) 0)
-         (let* ((b (run-acr-matrix-cell t1 name tier2 bin-o2 1 stress-p verbose (make-map)))
-                (r (run-acr-matrix-cell (car b) name tier2 bin-o2 4 stress-p verbose (cdr b))))
-           (cond
-             ((equal name "t_w11c_uring_p3_udp_sendzc")
-              (run-w11c-extra (car r) bin-o2 verbose (cdr r)
-                (list "O2 epoll" "O2 default" "O2 UDP off" "O2 ZC off" "O2 both off" "O2 retire"
-                  "O2 lost terminal" "O2 retire ZC" "O2 lost NOTIF" "O2 unsubmitted ZC" "O2 stalled ZC")))
-             ((equal name "t56_acr_io_uring_reactor")
-              (let* ((e1 (run-acr-matrix-cell (car r) name "O2 epoll" bin-o2 1 nil verbose (cdr r)))
-                     (e4 (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))
-                     (d (run-acr-matrix-cell (car e4) name "O2 dedicated migrate" bin-o2 1 nil verbose (cdr e4))))
-                (car (run-acr-matrix-cell (car d) name "O2 inline migrate" bin-o2 1 nil verbose (cdr d)))))
-             ((or (equal name "t_r16_iouring_shutwr_udp_rebind") (equal name "t_r47_acr_uring_close_release"))
-              (let* ((c1 (run-acr-matrix-cell (car r) name "O2 uring coop" bin-o2 1 nil verbose (cdr r)))
-                     (c4 (run-acr-matrix-cell (car c1) name "O2 uring coop" bin-o2 4 nil verbose (cdr c1)))
-                     (e1 (run-acr-matrix-cell (car c4) name "O2 epoll" bin-o2 1 nil verbose (cdr c4))))
-                (car (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))))
-             ((equal name "t66_acr_uring_p2")
-              (let* ((d1 (run-acr-matrix-cell (car r) name "O2 uring accept-default" bin-o2 1 nil verbose (cdr r)))
-                     (d4 (run-acr-matrix-cell (car d1) name "O2 uring accept-default" bin-o2 4 nil verbose (cdr d1)))
-                     (u1 (run-acr-matrix-cell (car d4) name "O2 uring accept" bin-o2 1 nil verbose (cdr d4)))
-                     (u4 (run-acr-matrix-cell (car u1) name "O2 uring accept" bin-o2 4 nil verbose (cdr u1)))
-                     (o1 (run-acr-matrix-cell (car u4) name "O2 uring accept-off" bin-o2 1 nil verbose (cdr u4)))
-                     (o4 (run-acr-matrix-cell (car o1) name "O2 uring accept-off" bin-o2 4 nil verbose (cdr o1)))
-                     (e1 (run-acr-matrix-cell (car o4) name "O2 epoll" bin-o2 1 nil verbose (cdr o4))))
-                (car (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))))
-             ((equal name "t60_acr_uring_pbuf")
-              (let* ((u1 (run-acr-matrix-cell (car r) name "O2 uring" bin-o2 1 nil verbose (cdr r)))
-                     (u4 (run-acr-matrix-cell (car u1) name "O2 uring" bin-o2 4 nil verbose (cdr u1)))
-                     (p1 (run-acr-matrix-cell (car u4) name "O2 uring pbuf=0" bin-o2 1 nil verbose (cdr u4)))
-                     (p4 (run-acr-matrix-cell (car p1) name "O2 uring pbuf=0" bin-o2 4 nil verbose (cdr p1)))
-                     (s1 (run-acr-matrix-cell (car p4) name "O2 uring pbuf=8" bin-o2 1 nil verbose (cdr p4)))
-                     (s4 (run-acr-matrix-cell (car s1) name "O2 uring pbuf=8" bin-o2 4 nil verbose (cdr s1)))
-                     (x1 (run-acr-matrix-cell (car s4) name "O2 uring retire" bin-o2 1 nil verbose (cdr s4))))
-                (car (run-acr-matrix-cell (car x1) name "O2 uring retire" bin-o2 4 nil verbose (cdr x1)))))
-             ((equal name "t67_acr_msg_mag_uring_send")
-              (let* ((u1 (run-acr-matrix-cell (car r) name "O2 uring send" bin-o2 1 nil verbose (cdr r)))
-                     (u4 (run-acr-matrix-cell (car u1) name "O2 uring send" bin-o2 4 nil verbose (cdr u1)))
-                     (p4 (run-acr-matrix-cell (car u4) name "O2 uring pool=0" bin-o2 4 nil verbose (cdr u4))))
-                (car (run-acr-matrix-cell (car p4) name "O2 epoll" bin-o2 4 nil verbose (cdr p4)))))
-             ((equal name "t_w14a_rss_scale")
-              (let* ((wide (run-acr-matrix-cell (car r) name "O2 explicit nursery" bin-o2 4 nil verbose (cdr r)))
-                     (odd (run-acr-matrix-cell (car wide) name "O2 odd nursery" bin-o2 4 nil verbose (cdr wide)))
-                     (sparse (run-acr-matrix-cell (car odd) name "O2 sparse nursery" bin-o2 4 nil verbose (cdr odd)))
-                     (empty (run-acr-matrix-cell (car sparse) name "O2 empty nursery cap" bin-o2 4 nil verbose (cdr sparse))))
-                (car (run-acr-matrix-cell (car empty) name "O2 malformed nursery cap" bin-o2 4 nil verbose (cdr empty)))))
-             ((equal name "t65_acr_oldgen_pool_inline_poll")
-              (let ((p4 (run-acr-matrix-cell (car r) name "O2 old-pool=0" bin-o2 4 nil verbose (cdr r))))
-                (car (run-acr-matrix-cell (car p4) name "O2 old-pool=3M" bin-o2 1 nil verbose (cdr p4)))))
-             ;; t68: every recv park detaching its TC (grown nurseries must stay warm), GC64K parity, 8 workers.
-             ((equal name "t68_acr_keepalive_nursery_pid_alive")
-              (let* ((c1 (run-acr-matrix-cell (car r) name "O2 tc-cache=0" bin-o2 1 nil verbose (cdr r)))
-                     (c4 (run-acr-matrix-cell (car c1) name "O2 tc-cache=0" bin-o2 4 nil verbose (cdr c1)))
-                     (g4 (run-acr-matrix-cell (car c4) name "O2 GC64K" bin-o2 4 nil verbose (cdr c4))))
-                (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
-             ;; t69: medium strbuf nursery jump & scan-loop parity under tc-cache=0, GC64K, and 8 workers.
-             ((equal name "t69_acr_medium_strbuf_nursery")
-              (let* ((c1 (run-acr-matrix-cell (car r) name "O2 tc-cache=0" bin-o2 1 nil verbose (cdr r)))
-                     (c4 (run-acr-matrix-cell (car c1) name "O2 tc-cache=0" bin-o2 4 nil verbose (cdr c1)))
-                     (g4 (run-acr-matrix-cell (car c4) name "O2 GC64K" bin-o2 4 nil verbose (cdr c4))))
-                (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
-             ;; t70: asymmetric-barrier TCP hazard pins, direct I/O handoff, close/ABA races, and deferred timeouts.
-             ((equal name "t70_acr_tcp_pin_close_stress")
-              (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
-                     (g4 (run-acr-matrix-cell (car c1) name "O2 GC64K" bin-o2 4 nil verbose (cdr c1))))
-                (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
-             ;; t71: 50k fanout barrier, lazy-armed green fan-in lane (glane) FIFO spill, kill storms, and cap recovery.
-             ((equal name "t71_acr_fanout_glane_stress")
-              (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
-                     (g4 (run-acr-matrix-cell (car c1) name "O2 GC64K" bin-o2 4 nil verbose (cdr c1))))
-                (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
-             ;; t72: Split Chase-Lev 1-element pop-vs-steal races, 100k overflow spills, rapid park/wake, concurrent kills,
-             ;; and power-of-2 + non-power-of-2 (W=3) peer offload + napping-peer wakeups.
-             ((equal name "t72_acr_chaselev_steal_stress")
-              (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
-                     (c2 (run-acr-matrix-cell (car c1) name "O2" bin-o2 2 nil verbose (cdr c1)))
-                     (c3 (run-acr-matrix-cell (car c2) name "O2" bin-o2 3 nil verbose (cdr c2)))
-                     (g4 (run-acr-matrix-cell (car c3) name "O2 GC64K" bin-o2 4 nil verbose (cdr c3)))
-                     (c8 (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4))))
-                (car (run-acr-matrix-cell (car c8) name "O2" bin-o2 16 nil verbose (cdr c8)))))
-             ;; t73: 1M-slot TCP handle table (> 4,096 open sockets, fd>=65,600 epoll+uring, close/ABA) and 256-worker ceiling.
-             ((equal name "t73_acr_scale_500k_256w")
-              (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
-                     (g4 (run-acr-matrix-cell (car c1) name "O2 GC64K" bin-o2 4 nil verbose (cdr c1)))
-                     (u4 (run-acr-matrix-cell (car g4) name "O2 uring" bin-o2 4 nil verbose (cdr g4)))
-                     (c8 (run-acr-matrix-cell (car u4) name "O2" bin-o2 8 nil verbose (cdr u4)))
-                     (c64 (run-acr-matrix-cell (car c8) name "O2" bin-o2 64 nil verbose (cdr c8)))
-                     (c96 (run-acr-matrix-cell (car c64) name "O2" bin-o2 96 nil verbose (cdr c64)))
-                     (c128 (run-acr-matrix-cell (car c96) name "O2" bin-o2 128 nil verbose (cdr c96))))
-                (car (run-acr-matrix-cell (car c128) name "O2" bin-o2 256 nil verbose (cdr c128)))))
-             ;; t74: io_uring single-flight TCP RPC latency/pinning/repoll + ALIEN_ACR_SLAB=1 nursery/slab hysteresis.
-             ((equal name "t74_acr_uring_rtt_slab_hyst")
-              (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
-                     (g4 (run-acr-matrix-cell (car c1) name "O2 GC64K" bin-o2 4 nil verbose (cdr c1)))
-                     (p0 (run-acr-matrix-cell (car g4) name "O2 pool0" bin-o2 4 nil verbose (cdr g4)))
-                     (u1 (run-acr-matrix-cell (car p0) name "O2 uring" bin-o2 1 nil verbose (cdr p0)))
-                     (u4 (run-acr-matrix-cell (car u1) name "O2 uring" bin-o2 4 nil verbose (cdr u1)))
-                     (ur (run-acr-matrix-cell (car u4) name "O2 uring retire" bin-o2 4 nil verbose (cdr u4))))
-                (car (run-acr-matrix-cell (car ur) name "O2 uring" bin-o2 8 nil verbose (cdr ur)))))
-             ;; t75: cap-exempt lifecycle signal delivery (trapped EXIT, local DOWN, remote DOWN) under ALIEN_ACR_MAX_MBOX.
-             ((equal name "t75_acr_mbox_lifecycle_signals")
-              (car (run-acr-matrix-cell (car r) name "O2 GC64K" bin-o2 4 nil verbose (cdr r))))
-             ;; t76: atomic spawn-link, dead-watcher monitor cleanup, local id wrap, and two-node remote pid-alive /
-             ;; exit forwarding / per-actor overflow isolation / node incarnation epoch (Issue #7 Wave 2).
-             ((equal name "t76_acr_wave2_lifecycle")
-              (let ((g4 (run-acr-matrix-cell (car r) name "O2 GC64K" bin-o2 4 nil verbose (cdr r))))
-                (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
-             (t (car r))))
-         (record-fail t1 (cat "compile " name " [" tier2 "]")
-           (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
+  (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
+    (record-skip tly (cat name ": build/alien CLI not found"))
+    (run-lib-tier (run-lib-tier tly acr-comp alien-cli work-dir name "O1" strict-p nil verbose)
+                  acr-comp alien-cli work-dir name "O2" strict-p (extra-o2-cells name) verbose)))
 
 ;; Run one compiled rt-qos fixture binary under an explicit worker count and environment override list.
 (def- run-rt-qos-cell ((tly Tally) (tag str) (bin str) (workers i64) (extra-env (list any)) (verbose bool)) -> Tally (!io !fs-ro !exec)
@@ -632,58 +471,44 @@
         (record-pass tly (cat tag " W=" (str workers) " (" (str ms) " ms)")))
       (record-fail tly (cat tag " W=" (str workers)) (cat "rc=" (str rc) " " (short-diag out err))))))
 
+;; Compile t46_acr_rt_qos for each (opt flags env tag bin-name) mode in turn under --strict-types and run it at W=1 and
+;; W=4, recording a compile failure instead when the build fails.
+(def- run-rt-qos-modes ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str) (verbose bool) (modes (list any)))
+  -> Tally (!io !fs-ro !exec)
+  (if (null modes)
+    tly
+    (let* ((mode (car modes))
+           (env (nth 2 mode))
+           (tag (nth 3 mode))
+           (bin (sh/path-join work-dir (nth 4 mode)))
+           (c (sh/exec-timeout 120 nil
+                (append (list alien-cli "--acr") (nth 1 mode)
+                        (list "--strict-types" "--compiler" acr-comp "--lib-dir" "lib" (nth 0 mode)
+                              "--file" "tests/acr/t46_acr_rt_qos.aln" "--bin" bin))
+                ""))
+           (next (if (fx= (at c 0) 0)
+                   (run-rt-qos-cell (run-rt-qos-cell tly tag bin 1 env verbose) tag bin 4 env verbose)
+                   (record-fail tly (cat "compile " tag) (cat "rc=" (str (at c 0)) " " (short-diag (at c 1) (at c 2)))))))
+      (run-rt-qos-modes next acr-comp alien-cli work-dir verbose (cdr modes)))))
+
 ;; Verify t46_acr_rt_qos in both opt-in modes (compile-time --acr-rt-qos flag and ALIEN_ACR_RT_QOS=1 env)
 ;; across O1/O2 and W=1/W=4 under --strict-types.
-(def- run-stage-rt-qos ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+(def- run-stage-rt-qos ((tly Tally) (acr-comp str) (alien-cli (? str)) (work-dir str) (verbose bool))
+  -> Tally (!io !fs-ro !exec)
   (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
     (record-skip tly "t46_acr_rt_qos: build/alien CLI not found")
-    (let* ((src "tests/acr/t46_acr_rt_qos.aln")
-           (bin-f1 (sh/path-join work-dir "t46_rt_qos_flag_o1"))
-           (bin-f2 (sh/path-join work-dir "t46_rt_qos_flag_o2"))
-           (bin-e1 (sh/path-join work-dir "t46_rt_qos_env_o1"))
-           (bin-e2 (sh/path-join work-dir "t46_rt_qos_env_o2"))
-           (env-flag (list (cons "T46_EXPECT" "flag") (cons "ALIEN_ACR_RT_QOS" "")))
-           (env-rt (list (cons "T46_EXPECT" "env") (cons "ALIEN_ACR_RT_QOS" "1")))
-           (cf1 (sh/exec-timeout 120 nil
-                  (list alien-cli "--acr" "--acr-rt-qos" "--strict-types" "--compiler" acr-comp
-                        "--lib-dir" "lib" "-O1" "--file" src "--bin" bin-f1) ""))
-           (t1 (if (fx= (at cf1 0) 0)
-                 (run-rt-qos-cell
-                   (run-rt-qos-cell tly "t46_acr_rt_qos [O1 strict --acr-rt-qos]" bin-f1 1 env-flag verbose)
-                   "t46_acr_rt_qos [O1 strict --acr-rt-qos]" bin-f1 4 env-flag verbose)
-                 (record-fail tly "compile t46_acr_rt_qos [O1 strict --acr-rt-qos]"
-                   (cat "rc=" (str (at cf1 0)) " " (short-diag (at cf1 1) (at cf1 2))))))
-           (cf2 (sh/exec-timeout 120 nil
-                  (list alien-cli "--acr" "--acr-rt-qos" "--strict-types" "--compiler" acr-comp
-                        "--lib-dir" "lib" "-O2" "--file" src "--bin" bin-f2) ""))
-           (t2 (if (fx= (at cf2 0) 0)
-                 (run-rt-qos-cell
-                   (run-rt-qos-cell t1 "t46_acr_rt_qos [O2 strict --acr-rt-qos]" bin-f2 1 env-flag verbose)
-                   "t46_acr_rt_qos [O2 strict --acr-rt-qos]" bin-f2 4 env-flag verbose)
-                 (record-fail t1 "compile t46_acr_rt_qos [O2 strict --acr-rt-qos]"
-                   (cat "rc=" (str (at cf2 0)) " " (short-diag (at cf2 1) (at cf2 2))))))
-           (ce1 (sh/exec-timeout 120 nil
-                  (list alien-cli "--acr" "--strict-types" "--compiler" acr-comp
-                        "--lib-dir" "lib" "-O1" "--file" src "--bin" bin-e1) ""))
-           (t3 (if (fx= (at ce1 0) 0)
-                 (run-rt-qos-cell
-                   (run-rt-qos-cell t2 "t46_acr_rt_qos [O1 strict env]" bin-e1 1 env-rt verbose)
-                   "t46_acr_rt_qos [O1 strict env]" bin-e1 4 env-rt verbose)
-                 (record-fail t2 "compile t46_acr_rt_qos [O1 strict env]"
-                   (cat "rc=" (str (at ce1 0)) " " (short-diag (at ce1 1) (at ce1 2))))))
-           (ce2 (sh/exec-timeout 120 nil
-                  (list alien-cli "--acr" "--strict-types" "--compiler" acr-comp
-                        "--lib-dir" "lib" "-O2" "--file" src "--bin" bin-e2) "")))
-      (if (fx= (at ce2 0) 0)
-        (run-rt-qos-cell
-          (run-rt-qos-cell t3 "t46_acr_rt_qos [O2 strict env]" bin-e2 1 env-rt verbose)
-          "t46_acr_rt_qos [O2 strict env]" bin-e2 4 env-rt verbose)
-        (record-fail t3 "compile t46_acr_rt_qos [O2 strict env]"
-          (cat "rc=" (str (at ce2 0)) " " (short-diag (at ce2 1) (at ce2 2))))))))
+    (let ((env-flag (list (cons "T46_EXPECT" "flag") (cons "ALIEN_ACR_RT_QOS" "")))
+          (env-rt (list (cons "T46_EXPECT" "env") (cons "ALIEN_ACR_RT_QOS" "1")))
+          (qos (list "--acr-rt-qos")))
+      (run-rt-qos-modes tly acr-comp alien-cli work-dir verbose
+        (list (list "-O1" qos env-flag "t46_acr_rt_qos [O1 strict --acr-rt-qos]" "t46_rt_qos_flag_o1")
+              (list "-O2" qos env-flag "t46_acr_rt_qos [O2 strict --acr-rt-qos]" "t46_rt_qos_flag_o2")
+              (list "-O1" nil env-rt "t46_acr_rt_qos [O1 strict env]" "t46_rt_qos_env_o1")
+              (list "-O2" nil env-rt "t46_acr_rt_qos [O2 strict env]" "t46_rt_qos_env_o2"))))))
 
 ;; Run a list of module-importing ACR fixtures (t12, t13, ...) across O1/O2 and W=1/W=4, compiling each with
 ;; --strict-types when strict-p.
-(def- run-stage-lib-loop ((tly Tally) (acr-comp str) (alien-cli str)
+(def- run-stage-lib-loop ((tly Tally) (acr-comp str) (alien-cli (? str))
                           (work-dir str) (names StrList) (verbose bool) (strict-p bool)) -> Tally (!io !fs-ro !exec)
   (if (null names)
     tly
@@ -816,47 +641,23 @@
         (cat (cdr c) ": rc=" (str (at res 0)) " elf_exists=" (if elf-exists "true" "false") " "
              (short-diag (at res 1) (at res 2)))))))
 
-;; Stage 6b: Verify alien --acr fails closed on compile flags it cannot honor, for both an actor program and an
-;; actor-free one (which would otherwise be delegated to stock air-m4b).
-
-;; Return (fixture . expected-message) cases for forged or malformed __acr_rt_* hook stubs that acr-pass must reject
-;; for their own reason (wrong arity, unboxed f64 ABI, missing capability, first-class use).
-(def- hook-negative-cases () -> (list any)
-  (list (cons "t08_reject_hook_wrong_arity" "takes 1 parameter(s), expected 2")
-        (cons "t08_reject_hook_f64" "must return a single val")
-        (cons "t08_reject_hook_nocap" "must declare !io")
-        (cons "t08_reject_hook_first_class" "first-class value")))
-
-;; Compile one hook fixture with entry (O1 or O2) and return "" when it is rejected with needle and no ELF, else
-;; the failure detail.
-(def- hook-negative-one ((acr-comp str) (work-dir str) (name str) (needle str) (entry str) (tier str)) -> str (!io !fs !exec)
-  (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
-         (out-elf (sh/path-join work-dir (cat name "_" tier "_should_not_exist")))
-         (_rm (if (sh/exists-p out-elf) (sys-unlink out-elf) nil))
-         (res (acr-compile-fixture acr-comp entry src out-elf))
-         (rc (at res 0))
-         (diag (cat (at res 1) "\n" (at res 2)))
-         (elf-exists (sh/exists-p out-elf)))
-    (if (and (not (fx= rc 0)) (fx< rc 128) (not elf-exists) (s/contains diag "acr-pass:") (s/contains diag needle))
-      ""
-      (cat tier ": rc=" (str rc) " elf_exists=" (if elf-exists "true" "false") " expected \"" needle "\" "
-           (short-diag (at res 1) (at res 2))))))
-
 ;; Stage 6c: Verify each forged hook stub fixture is rejected at -O1 and -O2 for its own reason with no output ELF.
 (def- run-stage-hook-negatives ((tly Tally) (acr-comp str) (work-dir str) cases) -> Tally (!io !fs !exec)
   (if (null cases)
     tly
     (let* ((c (car cases))
-           (e1 (hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-elf-packed" "O1"))
+           (e1 (hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-elf-packed" "O1" nil))
            (e2 (if (equal e1 "")
-                 (hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-elf-o2-packed" "O2")
+                 (hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-elf-o2-packed" "O2" nil)
                  e1))
            (tly2 (if (equal e2 "")
                    (record-pass tly (cat "hook reject: " (car c) " (O1+O2, \"" (cdr c) "\", no ELF)"))
                    (record-fail tly (cat "hook reject: " (car c)) e2))))
       (run-stage-hook-negatives tly2 acr-comp work-dir (cdr cases)))))
 
-(def- run-stage-cli-fail-closed ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str)) -> Tally (!io !fs-ro !exec)
+;; Stage 6b: Verify alien --acr fails closed on compile flags it cannot honor, for both an actor program and an
+;; actor-free one (which would otherwise be delegated to stock air-m4b).
+(def- run-stage-cli-fail-closed ((tly Tally) (acr-comp str) (alien-cli (? str)) (work-dir str)) -> Tally (!io !fs-ro !exec)
   (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
     (record-skip tly "alien --acr fail-closed flags: build/alien not found")
     (let* ((e1 (run-fail-closed-loop acr-comp alien-cli work-dir "tests/acr/t01_basic_ping_pong.aln"
@@ -883,7 +684,7 @@
            (out (at res 1)))
       (if (and (fx= (at res 0) 0) (s/contains out "PASS t64_acr_dwarf_caps"))
         (record-subskips (record-pass tly (cat "t64_acr_dwarf_caps [x86-64 O1+O2] (" (str ms) " ms)"))
-                         "t64_acr_dwarf_caps" (tk/skip-scan out))
+                         "t64_acr_dwarf_caps" (tk/skip-scan out) 3)
         (record-fail tly "t64_acr_dwarf_caps [x86-64 O1+O2]" (cat "rc=" (str (at res 0)) " " (short-diag out (at res 2))))))))
 
 ;; Verify closed ELF runtime reachability in actor, TCP, distributed and dirty-I/O fixtures.
@@ -897,7 +698,7 @@
              (out (at r 1)))
         (cond
           ((and (fx= (at r 0) 0) (s/contains out "PASS t_w13b_tree_shake"))
-           (record-subskips (record-pass tly name) name (tk/skip-scan out)))
+           (record-subskips (record-pass tly name) name (tk/skip-scan out) 3))
           ((and (fx= (at r 0) 0) (s/contains out "[SKIP]")) (record-skip tly (s/trim out)))
           (t (record-fail tly name (short-diag out (at r 2)))))))))
 
@@ -984,193 +785,74 @@
         (print-err "ERROR: build/alien-compiler not found (pass --stock-compiler / --acr-compiler)")
         1)
       (let* ((acr-comp stock-comp)
-             (core-fixtures (list "t01_basic_ping_pong"
-                                  "t02_cpu_hog_fairness"
-                                  "t03_forced_budget1_stress"
-                                  "t04_recv_match_timers"
-                                  "t05_monitor_crash_isolation"
-                                  "t06_first_class_bclos"
-                                  "t07_multicore_mn_scale"
-                                  "t09_work_stealing"
-                                  "t10_pool_fsgsbase_churn"
-                                  "t11_dirty_io_nonblocking"
-                                  "t_w12a_dio_flock_mir"
-                                  "t31_acr_shm_ring_dio"
-                                  "t15_small_stack_deep_equal"
-                                  "t16_guard_headroom"
-                                  "t27_large_frame_stack_guard"
+             (core-fixtures (list "t01_basic_ping_pong" "t02_cpu_hog_fairness" "t03_forced_budget1_stress"
+                                  "t04_recv_match_timers" "t05_monitor_crash_isolation" "t06_first_class_bclos"
+                                  "t07_multicore_mn_scale" "t09_work_stealing" "t10_pool_fsgsbase_churn"
+                                  "t11_dirty_io_nonblocking" "t_w12a_dio_flock_mir" "t31_acr_shm_ring_dio"
+                                  "t15_small_stack_deep_equal" "t16_guard_headroom" "t27_large_frame_stack_guard"
                                   "t_r13_acr_switch_par"))
-             (parity-fixtures (list "t01_basic_ping_pong"
-                                    "t03_forced_budget1_stress"
-                                    "t04_recv_match_timers"
-                                    "t05_monitor_crash_isolation"
-                                    "t06_first_class_bclos"
-                                    "t15_small_stack_deep_equal"))
-             (neg-fixtures (list "t08_reject_mmap_file"
-                                 "t08_reject_jit"))
-             (lib-fixtures (list "t12_links_supervisor"
-                                 "t13_tcp_epoll_reactor"
-                                 "t13_lifecycle"
-                                 "t14_kill_during_io"
-                                 "t15_acr_par_future"
-                                 "t_pmap_adopted_capture"
-                                 "t16_acr_http"
-                                 "t17_acr_net_udp_dns_v6"
-                                 "t18_acr_proc_readline"
-                                 "t51_acr_churn_fastpath"
-                                 "t52_acr_timers_mbox_scale"
-                                 "t58_acr_http_crown"
-                                 "t_perf_acr_http_home_rr"
-                                 "t_r16_acr_tcp_rbuf"
-                                 "t59_acr_ring_handoff"
-                                 "t61_acr_darwin_kqueue"
-                                 "t54_acr_dio_hol_isolation"
-                                 "t56_acr_io_uring_reactor"
-                                 "t_r16_iouring_shutwr_udp_rebind"
-                                 "t_r47_acr_uring_close_release"
-                                 "t60_acr_uring_pbuf"
-                                 "t65_acr_oldgen_pool_inline_poll"
-                                 "t66_acr_uring_p2"
-                                 "t67_acr_msg_mag_uring_send"
-                                 "t68_acr_keepalive_nursery_pid_alive"
-                                 "t69_acr_medium_strbuf_nursery"
-                                 "t70_acr_tcp_pin_close_stress"
-                                 "t71_acr_fanout_glane_stress"
-                                 "t72_acr_chaselev_steal_stress"
-                                 "t73_acr_scale_500k_256w"
-                                 "t74_acr_uring_rtt_slab_hyst"
-                                 "t75_acr_mbox_lifecycle_signals"
-                                 "t76_acr_wave2_lifecycle"
-                                 "t_w11c_uring_p3_udp_sendzc"
-                                 "t19_acr_bugs_regress"
-                                 "t_bug_m4_acr_concurrency"
-                                 "t20_acr_hardening_regress"
-                                 "t20_acr_dist_nodes"
-                                 "t21_tc_lifetime_stress"
-                                 "t24_acr_kill_handles_http_regress"
-                                 "t25_reactor_dio_handoff" "t26_acr_dist_hook_audit"
-                                 "t49_acr_reactor_inline_timers"
-                                 "t_huntlib_http"
-                                 "t_hunta64_guard_frame"
-                                 "t_hunt2a_kill_io_hang"
-                                 "t_hunt2a_kill_read_hang"
-                                 "t_hunt3a_refcount_cap"
-                                 "t_hunt3a_ws_close_code"
-                                 "t_hunt3b_kill_proc_read"
-                                 "t_hunt14_kill_proc_line"
-                                 "t_hunt14_proc_pgrp"
-                                 "t29_acr_kind_guard_fold"
-                                 "t31_acr_slab_sim"
-                                 "t50_acr_fanout_stack_detach"
-                                 "t_r12_acr_kill_handoff"
-                                 "t_r14_acr_fanout_churn"
-                                 "t_r15_acr_timer_handoff_race"
-                                 "t_r15_acr_http_churn_rss"
-                                 "t_w12b_http_varied_rss"
-                                 "t_r15_acr_conc_lazy_timers"
-                                 "t_r15_acr_conc_send_pin"
-                                 "t_r28_acr_idle_reclaim"
-                                 "t_r16_acr_madvise_inward"
-                                 "t_w9d_cblk_msg_leak"
-                                 "t_w11b_scale_wake_n4"
-                                 "t_w12d_scale_footprint"
-                                 "t_w13d_linux_scale"
-                                 "t_w9b_runtime_perf"
-                                 "t_w9a_sched_chain"
-                                 "t_r48_acr_pfold_tree_spawn_args"
-                                 "t_r105_dw_lakehouse_cas_http"
-                                 "t_r107_dw_lakehouse_nonce_http"
-                                 "t_r52_acr_fut_reclaim"
-                                 "t_hunt_acr_rt"))
+             (parity-fixtures (list "t01_basic_ping_pong" "t03_forced_budget1_stress" "t04_recv_match_timers"
+                                    "t05_monitor_crash_isolation" "t06_first_class_bclos" "t15_small_stack_deep_equal"))
+             (neg-fixtures (list "t08_reject_mmap_file" "t08_reject_jit"))
+             (lib-fixtures (list "t12_links_supervisor" "t13_tcp_epoll_reactor" "t13_lifecycle" "t14_kill_during_io"
+                                 "t15_acr_par_future" "t_pmap_adopted_capture" "t16_acr_http" "t17_acr_net_udp_dns_v6"
+                                 "t18_acr_proc_readline" "t51_acr_churn_fastpath" "t52_acr_timers_mbox_scale"
+                                 "t58_acr_http_crown" "t_perf_acr_http_home_rr" "t_r16_acr_tcp_rbuf"
+                                 "t59_acr_ring_handoff" "t61_acr_darwin_kqueue" "t54_acr_dio_hol_isolation"
+                                 "t56_acr_io_uring_reactor" "t_r16_iouring_shutwr_udp_rebind"
+                                 "t_r47_acr_uring_close_release" "t60_acr_uring_pbuf"
+                                 "t65_acr_oldgen_pool_inline_poll" "t66_acr_uring_p2" "t67_acr_msg_mag_uring_send"
+                                 "t68_acr_keepalive_nursery_pid_alive" "t69_acr_medium_strbuf_nursery"
+                                 "t70_acr_tcp_pin_close_stress" "t71_acr_fanout_glane_stress"
+                                 "t72_acr_chaselev_steal_stress" "t73_acr_scale_500k_256w"
+                                 "t74_acr_uring_rtt_slab_hyst" "t75_acr_mbox_lifecycle_signals"
+                                 "t76_acr_wave2_lifecycle" "t_w11c_uring_p3_udp_sendzc" "t19_acr_bugs_regress"
+                                 "t_bug_m4_acr_concurrency" "t20_acr_hardening_regress" "t20_acr_dist_nodes"
+                                 "t21_tc_lifetime_stress" "t24_acr_kill_handles_http_regress"
+                                 "t25_reactor_dio_handoff" "t26_acr_dist_hook_audit" "t49_acr_reactor_inline_timers"
+                                 "t_huntlib_http" "t_hunta64_guard_frame" "t_hunt2a_kill_io_hang"
+                                 "t_hunt2a_kill_read_hang" "t_hunt3a_refcount_cap" "t_hunt3a_ws_close_code"
+                                 "t_hunt3b_kill_proc_read" "t_hunt14_kill_proc_line" "t_hunt14_proc_pgrp"
+                                 "t29_acr_kind_guard_fold" "t31_acr_slab_sim" "t50_acr_fanout_stack_detach"
+                                 "t_r12_acr_kill_handoff" "t_r14_acr_fanout_churn" "t_r15_acr_timer_handoff_race"
+                                 "t_r15_acr_http_churn_rss" "t_w12b_http_varied_rss" "t_r15_acr_conc_lazy_timers"
+                                 "t_r15_acr_conc_send_pin" "t_r28_acr_idle_reclaim" "t_r16_acr_madvise_inward"
+                                 "t_w9d_cblk_msg_leak" "t_w11b_scale_wake_n4" "t_w12d_scale_footprint"
+                                 "t_w13d_linux_scale" "t_w9b_runtime_perf" "t_w9a_sched_chain"
+                                 "t_r48_acr_pfold_tree_spawn_args" "t_r105_dw_lakehouse_cas_http"
+                                 "t_r107_dw_lakehouse_nonce_http" "t_r52_acr_fut_reclaim" "t_hunt_acr_rt"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
-             (strict-fixtures (list "t21_acr_tls_https"
-                                    "t22_acr_wave_t7_types"
-                                    "t26_acr_strict_libs"
-                                    "t27_recv_match_tco"
-                                    "t27_curve_square_vectors"
-                                    "t28_acr_tls_ca_p256"
-                                    "t29_acr_ws_https"
-                                    "t30_acr_dist_v2"
-                                    "t_huntlib_supervisor"
-                                    "t_huntlib_net_dns"
-                                    "t_huntlib_tls"
-                                    "t_hunt2b_http_te_token"
-                                    "t_hunt2b_tls_empty_ca"
-                                    "t_hunt2b_tls_sni_crlf"
-                                    "t_hunt2b_tls_san_ipv6_dns"
-                                    "t_hunt2b_tls_chain_time"
-                                    "t_hunt4c_x509_usage"
-                                    "t32_acr_sharded_epoll"
-                                    "t33_acr_otp_ets_wss"
-                                    "t34_acr_tls_mtls_aesgcm"
-                                    "t35_acr_raft_kv"
-                                    "t36_acr_h2"
-                                    "t37_acr_observer"
-                                    "t_w8g_obs_dns_rebind"
-                                    "t_w8g_obs_engine_cascade"
-                                    "t_w8h_obs_engine_restart"
-                                    "t38_acr_quic_h3"
-                                    "t63_acr_quic_rfc9001"
-                                    "t64_acr_quic_pq_hw_aead"
-                                    "t_w8_acr_ffi_hoist_poll"
-                                    "t_acr_o2_ffi_ptr_loop"
-                                    "t_w11d_quic_gso_qpack_ku"
-                                    "t_r79_quic_reasm_dos"
-                                    "t_r82_quic_ack_dos"
-                                    "t_r76_h3_conn_budget"
-                                    "t39_acr_chaos"
-                                    "t40_acr_crdt_swim"
-                                    "t41_acr_wire_drivers"
-                                    "t42_acr_sessions"
-                                    "t43_acr_uring_sendfile"
-                                    "t44_acr_linear_send"
-                                    "t45_acr_hot_reload"
-                                    "t47_acr_grpc_h2_tls"
-                                    "t_r16_acr_grpc_handler_isolation"
-                                    "t48_acr_http_fastpath"
-                                    "t_w13a_http_fast"
-                                    "t53_acr_tls_crypto_perf"
-                                    "t62_acr_hw_aead_tls_psk"
-                                    "t63_acr_tls_aes256_mldsa_pq"
-                                    "t55_acr_proto_hotpath"
-                                    "t57_acr_wire_raft_perf"
-                                    "t_hunt_acr_w3"
-                                    "t_r15_acr_h2_tls_https_sec"
-                                    "t56_acr_https_security"
-                                    "t_r42_acr_https_linger_close"
-                                    "t_r42_acr_https_gate_stress"
-                                    "t_r45_acr_https_tiny_records"
-                                    "t_w9e_tls_perf"
-                                    "t_m4_tls_hardening"
-                                    "t_r15_acr_readfile_pipe_fifo"
-                                    "t_r16_acr_remset_detach_and_w4g"
-                                    "t_hunt_acr_cluster"
-                                    "t_hunt_acr_libs_w2"
-                                    "t_r23_wss_ping_flood"
-                                    "t_r72_ws_fragment_flood"
-                                    "t_r72_ws_handshake_deadline"
-                                    "t_w8f_ws_hardening"
-                                    "t_w8f_h2_ping_leak"
-                                    "t_w9c_h2_coalesce"
-                                    "t_w9f_h2_reuse_pool"
-                                    "t_r66_h2_pool_big_body"
-                                    "t_r23_pubsub_monitor_churn"
-                                    "t_r12_acr_perf_ws"
-                                    "t_r12_acr_net_sup_cluster"
-                                    "t_w11e_grpc_bidi_health"
-                                    "t_w11e_http_pool_psk"
-                                    "t_w13e_browser_pool"
-                                    "t_w14a_rss_scale"
-                                    "t_w12e_grpc_h3_psk"
-                                    "t_w13h_h3_browser_echo"
-                                    "t_w14b_quic_tx_chunked"
-                                    "t_w11e_raft_wal_membership"
-                                    "t_w12c_raft_perf"
-                                    "t_r98_acr_jtbl_restore"
-                                    "t_w65_peer_signal"
+             (strict-fixtures (list "t21_acr_tls_https" "t22_acr_wave_t7_types" "t26_acr_strict_libs"
+                                    "t27_recv_match_tco" "t27_curve_square_vectors" "t28_acr_tls_ca_p256"
+                                    "t29_acr_ws_https" "t30_acr_dist_v2" "t_huntlib_supervisor" "t_huntlib_net_dns"
+                                    "t_huntlib_tls" "t_hunt2b_http_te_token" "t_hunt2b_tls_empty_ca"
+                                    "t_hunt2b_tls_sni_crlf" "t_hunt2b_tls_san_ipv6_dns" "t_hunt2b_tls_chain_time"
+                                    "t_hunt4c_x509_usage" "t32_acr_sharded_epoll" "t33_acr_otp_ets_wss"
+                                    "t34_acr_tls_mtls_aesgcm" "t35_acr_raft_kv" "t36_acr_h2" "t37_acr_observer"
+                                    "t_w8g_obs_dns_rebind" "t_w8g_obs_engine_cascade" "t_w8h_obs_engine_restart"
+                                    "t38_acr_quic_h3" "t63_acr_quic_rfc9001" "t64_acr_quic_pq_hw_aead"
+                                    "t_w8_acr_ffi_hoist_poll" "t_acr_o2_ffi_ptr_loop" "t_w11d_quic_gso_qpack_ku"
+                                    "t_r79_quic_reasm_dos" "t_r82_quic_ack_dos" "t_r76_h3_conn_budget" "t39_acr_chaos"
+                                    "t40_acr_crdt_swim" "t41_acr_wire_drivers" "t42_acr_sessions"
+                                    "t43_acr_uring_sendfile" "t44_acr_linear_send" "t45_acr_hot_reload"
+                                    "t47_acr_grpc_h2_tls" "t_r16_acr_grpc_handler_isolation" "t48_acr_http_fastpath"
+                                    "t_w13a_http_fast" "t53_acr_tls_crypto_perf" "t62_acr_hw_aead_tls_psk"
+                                    "t63_acr_tls_aes256_mldsa_pq" "t55_acr_proto_hotpath" "t57_acr_wire_raft_perf"
+                                    "t_hunt_acr_w3" "t_r15_acr_h2_tls_https_sec" "t56_acr_https_security"
+                                    "t_r42_acr_https_linger_close" "t_r42_acr_https_gate_stress"
+                                    "t_r45_acr_https_tiny_records" "t_w9e_tls_perf" "t_m4_tls_hardening"
+                                    "t_r15_acr_readfile_pipe_fifo" "t_r16_acr_remset_detach_and_w4g"
+                                    "t_hunt_acr_cluster" "t_hunt_acr_libs_w2" "t_r23_wss_ping_flood"
+                                    "t_r72_ws_fragment_flood" "t_r72_ws_handshake_deadline" "t_w8f_ws_hardening"
+                                    "t_w8f_h2_ping_leak" "t_w9c_h2_coalesce" "t_w9f_h2_reuse_pool"
+                                    "t_r66_h2_pool_big_body" "t_r23_pubsub_monitor_churn" "t_r12_acr_perf_ws"
+                                    "t_r12_acr_net_sup_cluster" "t_w11e_grpc_bidi_health" "t_w11e_http_pool_psk"
+                                    "t_w13e_browser_pool" "t_w14a_rss_scale" "t_w12e_grpc_h3_psk"
+                                    "t_w13h_h3_browser_echo" "t_w14b_quic_tx_chunked" "t_w11e_raft_wal_membership"
+                                    "t_w12c_raft_perf" "t_r98_acr_jtbl_restore" "t_w65_peer_signal"
                                     "t74_acr_ets_packed"))
              (strict-p (get opts "strict"))
-             (sh-pair (parse-shard-spec (get opts "shard")))
+             (sh-pair (or (parse-shard-spec (get opts "shard")) (cons 0 1)))
              (si (car sh-pair))
              (sn (cdr sh-pair))
              (run-core-p (fx= si (fxmod 0 sn)))
@@ -1186,7 +868,7 @@
                                     " lib=" (str (len lib-slice)) "/" (str (len lib-fixtures))
                                     " strict=" (str (len strict-slice)) "/" (str (len strict-fixtures)) ") ==="))
                         nil))
-             (t0 (mk-tally))
+             (t0 (mk-tally 0 1))
              (t1 (if run-meta-p (run-stage-selftests t0 acr-comp stock-cli work-dir verbose) t0))
              (t2 (if run-meta-p (run-stage-model t1 alien-run stock-comp stock-cli (get opts "skip-model")) t1))
              (st3 (if run-core-p
@@ -1233,11 +915,6 @@
     (list "strict" 'flag nil nil "Exit non-zero if any stage or optional sub-check is [SKIP] in addition to [FAIL]")
     (list "strict-stages" 'flag nil nil "Exit non-zero if any stage/fixture is [SKIP] (allows optional host-tool sub-skips inside passing fixtures)")
     (list "verbose" 'flag "-v" nil "Print fixture stdout on pass")))
-
-;; Script argv after program name, stripping an optional leading `--` separator passed via `alien-run`.
-(def- script-args () -> (list str) !io
-  (let ((a (cdr (sys-argv))))
-    (if (and (not (null a)) (equal (car a) "--")) (cdr a) a)))
 
 ;; CLI entry point parsing flags, managing scratch work-dir lifecycle, and running the ACR suite.
 (def xa-cli-main () (!io !fs !exec !try)

@@ -255,13 +255,16 @@
 ;; Combined cipher/key-exchange preference.
 (def- pref ((cipher i64) (kex i64)) -> i64 (fxor cipher kex))
 
-;; Hand-built ClientHello body offering AES-128-GCM with key_share entries ks and supported_groups groups.
-(def- mk-ch ((ks str) (groups str)) -> str
+;; Hand-built ClientHello body offering only cipher, with key_share entries ks, supported_groups groups and
+;; signature_algorithms algs.
+(def- ch-body ((cipher i64) (ks str) (groups str) (algs str)) -> str
   (let ((exts (cat (mk-ext 43 (cat (qw/b1 2) (u16 772))) (mk-ext 10 (cat (u16 (len groups)) groups))
-                   (mk-ext 13 (cat (u16 2) (u16 2055))) (mk-ext 51 (cat (u16 (len ks)) ks))
+                   (mk-ext 13 (cat (u16 (len algs)) algs)) (mk-ext 51 (cat (u16 (len ks)) ks))
                    (mk-ext 16 (cat (u16 3) (qw/b1 2) "h3")) (mk-ext 57 ""))))
-    (cat (u16 771) (sha256 "t64-rnd") (qw/b1 0) (u16 2) (u16 (qc/cipher-aes-128-gcm)) (qw/b1 1) (qw/b1 0)
-         (u16 (len exts)) exts)))
+    (cat (u16 771) (sha256 "t64-rnd") (qw/b1 0) (u16 2) (u16 cipher) (qw/b1 1) (qw/b1 0) (u16 (len exts)) exts)))
+
+;; Hand-built ClientHello body offering AES-128-GCM and Ed25519 with key_share entries ks and supported_groups groups.
+(def- mk-ch ((ks str) (groups str)) -> str (ch-body (qc/cipher-aes-128-gcm) ks groups (u16 2055)))
 
 ;; key_share entry for group with key k.
 (def- ks-entry ((group i64) (k str)) -> str (cat (u16 group) (u16 (len k)) k))
@@ -575,13 +578,7 @@
     (cat p0 p1 lp)))
 
 ;; Hand-built X25519 ClientHello body offering AES-256-GCM with signature_algorithms list algs.
-(def- ch-sig ((algs str)) -> str
-  (let* ((ks (ks-entry 29 (sub (sha256 "t64-x") 0 32)))
-         (exts (cat (mk-ext 43 (cat (qw/b1 2) (u16 772))) (mk-ext 10 (cat (u16 2) (u16 29)))
-                    (mk-ext 13 (cat (u16 (len algs)) algs)) (mk-ext 51 (cat (u16 (len ks)) ks))
-                    (mk-ext 16 (cat (u16 3) (qw/b1 2) "h3")) (mk-ext 57 ""))))
-    (cat (u16 771) (sha256 "t64-rnd") (qw/b1 0) (u16 2) (u16 (qc/cipher-aes-256-gcm)) (qw/b1 1) (qw/b1 0)
-         (u16 (len exts)) exts)))
+(def- ch-sig ((algs str)) -> str (ch-body (qc/cipher-aes-256-gcm) (ks-entry 29 (sub (sha256 "t64-x") 0 32)) (u16 29) algs))
 
 ;; ClientHello / ServerHello negotiation of 0x1302 and the Ed25519 / ML-DSA signature_algorithms offer.
 (def- test-aes256-codec () -> i64

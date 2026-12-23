@@ -10,10 +10,7 @@
 (import acr_tls_msg :as tmsg)
 (import acr_tls_asn1 :as tasn1)
 (import acr_net :as net)
-
-;; Convert integer to decimal string.
-(def- number-to-string ((n i64)) -> str
-  (str n))
+(import acr_pure_helpers :only (hex-digit))
 
 ;; Decode test vector literals directly into a forward list of single-byte strings.
 (def- hex-to-bytes-loop ((s str) (i i64) (acc (list str))) -> str
@@ -23,14 +20,6 @@
 
 ;; Decode an even-length hexadecimal fixture.
 (def- hex-to-bytes ((s str)) -> str (hex-to-bytes-loop s (fx- (len s) 2) nil))
-
-;; Convert a hex digit character code to integer.
-(def- hex-digit ((c i64)) -> i64
-  (cond
-    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-    (t 0)))
 
 ;; Encode byte strings for clear assertion diagnostics.
 (def- bytes-to-hex-loop ((s str) (i i64) (acc str)) -> str
@@ -65,17 +54,14 @@
 
 ;; RFC 7748 Section 5.2 X25519 vectors and public-input reduction rules.
 (def- test-x25519-rfc7748 () -> bool !io
-  (let* ((scalar (hex-to-bytes "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"))
-         (u-coord (hex-to-bytes "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))
-         (expected (hex-to-bytes "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"))
-         (result (tls/x25519-scalarmult scalar u-coord)))
-    (assert-eq "x25519-rfc7748-5.2a" result expected))
-  ;; Second test vector
-  (let* ((scalar (hex-to-bytes "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"))
-         (u-coord (hex-to-bytes "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"))
-         (expected (hex-to-bytes "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"))
-         (result (tls/x25519-scalarmult scalar u-coord)))
-    (assert-eq "x25519-rfc7748-5.2b" result expected))
+  (assert-eq "x25519-rfc7748-5.2a"
+    (tls/x25519-scalarmult (hex-to-bytes "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+      (hex-to-bytes "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))
+    (hex-to-bytes "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"))
+  (assert-eq "x25519-rfc7748-5.2b"
+    (tls/x25519-scalarmult (hex-to-bytes "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+      (hex-to-bytes "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"))
+    (hex-to-bytes "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"))
   (let* ((key (hex-to-bytes "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
          (pub (hex-to-bytes "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
          (p-plus-nine (hex-to-bytes "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
@@ -174,13 +160,10 @@
 
 ;; SHA-512 test vector (empty string).
 (def- test-sha512 () -> bool !io
-  (let* ((h (tls/sha512 ""))
-         (expected (hex-to-bytes "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")))
-    (assert-eq "sha512-empty" h expected))
-  ;; SHA-512 of "abc"
-  (let* ((h (tls/sha512 "abc"))
-         (expected (hex-to-bytes "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")))
-    (assert-eq "sha512-abc" h expected))
+  (assert-eq "sha512-empty" (tls/sha512 "")
+    (hex-to-bytes "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"))
+  (assert-eq "sha512-abc" (tls/sha512 "abc")
+    (hex-to-bytes "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"))
   (let* ((msg (cat "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
                    "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"))
          (digest (hex-to-bytes (cat "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb68890185"
@@ -250,11 +233,7 @@
       (assert-ok "tls-close-notify-eof" (eq (cdr eof) 'eof))
       (tls/acr-tls-close (car eof)))
     ;; Wait for server
-    (let ((srv-result (recv-match
-                        ((list 'server-ok n) (list 'ok n))
-                        ((list 'server-err e) (list 'err e))
-                        ((:after 15000) (list 'timeout)))))
-      (assert-ok "tls-server-ok" (and (pairp srv-result) (eq (car srv-result) 'ok))))
+    (assert-ok "tls-server-ok" (recv-match ((list 'server-ok _n) t) ((list 'server-err _e) nil) ((:after 15000) nil)))
     (net/acr-tcp-close lfd)
     ;; Tamper detection test
     (print "  loopback echo (>20KB): PASS")
@@ -287,20 +266,20 @@
 (def- collect-https-clients ((w i64) (i i64) (ok i64) (fail i64) (handle (map sym i64))) -> bool (!io !actors)
   (if (fx>= i w)
     (progn
-      (print (cat "  W=" (number-to-string w) " ok=" (number-to-string ok) " fail=" (number-to-string fail)))
+      (print (cat "  W=" (str w) " ok=" (str ok) " fail=" (str fail)))
       (tls/acr-https-stop handle)
-      (assert-ok (cat "https-W" (number-to-string w)) (= ok w)))
+      (assert-ok (cat "https-W" (str w)) (= ok w)))
     (recv-match
       ((list 'client-done 'ok) (collect-https-clients w (fx+ i 1) (fx+ ok 1) fail handle))
       ((list 'client-done 'fail) (collect-https-clients w (fx+ i 1) ok (fx+ fail 1) handle))
       ((:after 30000)
-       (print (cat "  TIMEOUT at i=" (number-to-string i)))
+       (print (cat "  TIMEOUT at i=" (str i)))
        (tls/acr-https-stop handle)
        (error "t21 FAIL: https-timeout")))))
 
 ;; Test HTTPS server with concurrent pinned clients + wrong-pin rejection.
 (def- test-https ((w i64)) -> bool (!io !fs-ro !actors !dyn)
-  (print (cat "[HTTPS W=" (number-to-string w) "]"))
+  (print (cat "[HTTPS W=" (str w) "]"))
   (let* ((cert-pair (tls/acr-tls-self-signed-cert))
          (cert-der (car cert-pair))
          (priv-seed (cdr cert-pair))
@@ -497,36 +476,20 @@
 ;; Construct binary padding and zero-valued fixtures.
 (def- zero-bytes-t ((n i64)) -> str (sub (test-repeat (bytes-u64 0) 4) 0 n))
 
-;; RFC 8032's exact scalar boundary, expressed in little-endian form.
-(def- ed-L-bytes () -> str
-  (hex-to-bytes "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
-
-;; Test ed25519-verify rejects S >= L.
-(def- test-ed25519-reject-s-ge-L () -> bool !io
+;; Test ed25519-verify rejects S >= L, the identity pubkey, and an invalid curve point (y >= p).
+(def- test-ed25519-rejects () -> bool !io
   (let* ((seed (hex-to-bytes "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
          (pub (hex-to-bytes "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
          (sig (tls/ed25519-sign seed ""))
-         ;; Forge sig with S = L (should be rejected)
-         (R-bytes (sub sig 0 32))
-         (bad-sig (cat R-bytes (ed-L-bytes))))
-    (assert-ok "ed25519-reject-S>=L" (not (tls/ed25519-verify pub "" bad-sig))))
-  (print "  ed25519-reject-S>=L: PASS") t)
-
-;; Test ed25519-verify rejects identity pubkey with S=0.
-(def- test-ed25519-reject-identity () -> bool !io
-  (let* ((identity-pub (cat (bytes-byte 1) (zero-bytes-t 31)))
-         (seed (hex-to-bytes "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
-         (bad-sig (tls/ed25519-sign seed "")))
-    (assert-ok "ed25519-reject-identity" (not (tls/ed25519-verify identity-pub "" bad-sig))))
-  (print "  ed25519-reject-identity: PASS") t)
-
-;; Test ed25519-verify rejects invalid curve point (y >= p).
-(def- test-ed25519-reject-invalid-point () -> bool !io
-  (let* ((bad-pub (hex-to-bytes "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"))
-         (seed (hex-to-bytes "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
-         (sig (tls/ed25519-sign seed "")))
-    (assert-ok "ed25519-reject-bad-point" (not (tls/ed25519-verify bad-pub "" sig))))
-  (print "  ed25519-reject-bad-point: PASS") t)
+         ;; Forge sig with S = L, RFC 8032's exact scalar boundary in little-endian form (should be rejected)
+         (bad-sig (cat (sub sig 0 32) (hex-to-bytes "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))))
+    (assert-ok "ed25519-reject-S>=L" (not (tls/ed25519-verify pub "" bad-sig)))
+    (print "  ed25519-reject-S>=L: PASS")
+    (assert-ok "ed25519-reject-identity" (not (tls/ed25519-verify (cat (bytes-byte 1) (zero-bytes-t 31)) "" sig)))
+    (print "  ed25519-reject-identity: PASS")
+    (assert-ok "ed25519-reject-bad-point"
+      (not (tls/ed25519-verify (hex-to-bytes "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff") "" sig)))
+    (print "  ed25519-reject-bad-point: PASS") t))
 
 ;; Test x25519-scalarmult with all-zero peer share produces all-zero.
 (def- test-x25519-zero-share () -> bool !io
@@ -549,10 +512,7 @@
                     (if (not (null cfd))
                       (let* ((_ (net/acr-tcp-read cfd 1024 2000))
                              ;; Send a TLS handshake record containing a truncated 5-byte ServerHello
-                             (bad-rec (cat (bytes-byte 22) (bytes-byte 3) (bytes-byte 3)
-                                           (bytes-byte 0) (bytes-byte 5)
-                                           (bytes-byte 2) (bytes-byte 0) (bytes-byte 0)
-                                           (bytes-byte 1) (bytes-byte 0))))
+                             (bad-rec (hex-to-bytes "16030300050200000100")))
                         (net/acr-tcp-write cfd bad-rec 2000)
                         (net/acr-tcp-close cfd)))
                     (send parent 'rogue-done)))
@@ -566,9 +526,7 @@
 ;; Run all negative security tests.
 (def- test-negative-security () -> bool (!io !fs-ro !actors)
   (print "[Negative Security Tests]")
-  (test-ed25519-reject-s-ge-L)
-  (test-ed25519-reject-identity)
-  (test-ed25519-reject-invalid-point)
+  (test-ed25519-rejects)
   (test-x25519-zero-share)
   (test-bad-hello-resilience)
   (assert-ok "TLS record sizes, sequence limits, padding and key-share rejection" (tls/acr-tls-self-check))
@@ -826,7 +784,8 @@
         (t (cat (bytes-byte 131) (bytes-byte (fxshr n 16)) (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255)))))
       val)))
 
-;; Build a synthetic Ed25519 X.509 v3 DER certificate with custom RDN entries and optional large non-critical ext.
+;; Build a synthetic Ed25519 X.509 v3 DER certificate with custom RDN entries and an optional large non-critical
+;; ext of pad-ext-len (at most 128 KiB) zero bytes, rounded up to whole 64-byte chunks.
 (def- mk-test-ed25519-cert ((cn-tag i64) (cn-val str) (org-tag i64) (org-val str) (pad-ext-len i64)) -> str
   (let* ((seed (hex-to-bytes "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
          (pub32 (hex-to-bytes "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
@@ -837,9 +796,7 @@
          (validity (der-tlv 48 (cat (der-tlv 23 "250101000000Z") (der-tlv 23 "350101000000Z"))))
          (spki (der-tlv 48 (cat alg-ed (der-tlv 3 (cat (bytes-byte 0) pub32)))))
          (ext-body (if (fx> pad-ext-len 0)
-                     (let* ((chunk (bytes-concat (list (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)
-                                                       (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0))))
-                            (big (bytes-repeat chunk (fx/ (fx+ pad-ext-len 63) 64)))
+                     (let* ((big (sub (test-repeat (zero-bytes-t 64) 11) 0 (fx* 64 (fx/ (fx+ pad-ext-len 63) 64))))
                             (ext (der-tlv 48 (cat (der-tlv 6 (hex-to-bytes "2a03040506")) (der-tlv 4 big)))))
                        (der-tlv 163 (der-tlv 48 ext)))
                      ""))
@@ -849,31 +806,20 @@
          (sig (tls/ed25519-sign seed tbs)))
     (der-tlv 48 (cat tbs alg-ed (der-tlv 3 (cat (bytes-byte 0) sig))))))
 
-;; Repeat byte string s n times.
-(def- bytes-repeat ((s str) (n i64)) -> str
-  (bytes-repeat-loop s n nil))
+;; Require tls13_checked's plaintext-record verdict want for header hdr and body.
+(def- plain-check ((label str) (hdr str) (body str) (want bool)) -> bool
+  (let ((ok (tmsg/tls-plain-record-checked-ok hdr body))) (assert-ok label (if want ok (not ok)))))
 
-(def- bytes-repeat-loop ((s str) (n i64) (acc (list str))) -> str
-  (if (fx<= n 0) (bytes-concat acc) (bytes-repeat-loop s (fx- n 1) (cons s acc))))
+;; Require tls13_checked's record-header verdict want for the 5-byte header given in hex.
+(def- hdr-check ((label str) (hdr-hex str) (want bool)) -> bool
+  (let ((ok (tmsg/tls-record-header-ok (hex-to-bytes hdr-hex)))) (assert-ok label (if want ok (not ok)))))
 
 ;; Anti-CVE regressions for Lean-verified tls13_checked (acr_tls_msg) and asn1_checked (acr_tls_asn1).
 (def- test-tls-asn1-checked-anticve () -> bool !io
   (let* (;; RFC 8446 5.1 / Appendix D: plaintext records ignore legacy_record_version (incl. 0x0300, 0x0301, 0x0304),
          ;; while malformed lengths, unknown ct, and bad ct=23 ciphertext headers/versions remain rejected.
-         (hs-0300-hdr (cat (bytes-byte 22) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 10)))
-         (hs-0300-body (hex-to-bytes "01000006030300000000"))
-         (ccs-0300-hdr (cat (bytes-byte 20) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
-         (alrt-0300-hdr (cat (bytes-byte 21) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 2)))
-         (bad-hs-zero (cat (bytes-byte 22) (bytes-byte 3) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0)))
-         (bad-hs-big (cat (bytes-byte 22) (bytes-byte 3) (bytes-byte 0) (bytes-byte 64) (bytes-byte 1)))
-         (bad-ct-unk (cat (bytes-byte 24) (bytes-byte 3) (bytes-byte 3) (bytes-byte 0) (bytes-byte 1)))
-         (bad-app-ver (cat (bytes-byte 23) (bytes-byte 3) (bytes-byte 1) (bytes-byte 0) (bytes-byte 32)))
-         (bad-app-0300 (cat (bytes-byte 23) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 32)))
-         (bad-app-short (cat (bytes-byte 23) (bytes-byte 3) (bytes-byte 3) (bytes-byte 0) (bytes-byte 16)))
-         (ok-hs-ver (cat (bytes-byte 22) (bytes-byte 3) (bytes-byte 1) (bytes-byte 0) (bytes-byte 10)))
-         (alrt-0301 (hex-to-bytes "15030100020228"))
-         (alrt-0301-hdr (sub alrt-0301 0 5))
-         (alrt-0301-body (sub alrt-0301 5 7))
+         (hs-0300-hdr (hex-to-bytes "160300000a"))
+         (alrt-0301-hdr (hex-to-bytes "1503010002"))
          (ccs-0301-hdr (hex-to-bytes "1403010001"))
          ;; Valid ClientHello + hostile duplicate-extension & NUL-in-SNI ClientHellos
          (z32 (cat (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))
@@ -884,37 +830,30 @@
          (legacy-cert (mk-test-ed25519-cert 19 "*.example.com" 19 "AT&T Corp" 0))
          (big-cert (mk-test-ed25519-cert 12 "big.example.com" 12 "Large Cert Org" 66560))
          (trailing-cert (cat big-cert (bytes-byte 0)))
-         (indef-ber (cat (bytes-byte 48) (bytes-byte 128) (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0)))
-         (nonmin-der (cat (bytes-byte 48) (bytes-byte 129) (bytes-byte 3) (bytes-byte 2) (bytes-byte 1) (bytes-byte 1))))
-    (assert-ok "RFC 8446 5.1 plaintext Handshake with legacy_ver 0x0300 accepted"
-      (tmsg/tls-plain-record-checked-ok hs-0300-hdr hs-0300-body))
-    (assert-ok "RFC 8446 5.1 plaintext CCS with legacy_ver 0x0300 accepted"
-      (tmsg/tls-plain-record-checked-ok ccs-0300-hdr (bytes-byte 1)))
-    (assert-ok "RFC 8446 5.1 plaintext Alert with legacy_ver 0x0300 accepted"
-      (tmsg/tls-plain-record-checked-ok alrt-0300-hdr (hex-to-bytes "0228")))
+         (indef-ber (hex-to-bytes "30800201010000"))
+         (nonmin-der (hex-to-bytes "308103020101")))
+    (plain-check "RFC 8446 5.1 plaintext Handshake with legacy_ver 0x0300 accepted" hs-0300-hdr
+      (hex-to-bytes "01000006030300000000") t)
+    (plain-check "RFC 8446 5.1 plaintext CCS with legacy_ver 0x0300 accepted" (hex-to-bytes "1403000001") (bytes-byte 1) t)
+    (plain-check "RFC 8446 5.1 plaintext Alert with legacy_ver 0x0300 accepted" (hex-to-bytes "1503000002")
+      (hex-to-bytes "0228") t)
     (assert-ok "RFC 8446 5.1 caller header bytes preserved unnormalized after check"
       (and (fx= (byte hs-0300-hdr 1) 3) (fx= (byte hs-0300-hdr 2) 0)))
-    (assert-ok "tls13_checked rejects zero-length Handshake record" (not (tmsg/tls-record-header-ok bad-hs-zero)))
-    (assert-ok "tls13_checked rejects >16384-byte Handshake record" (not (tmsg/tls-record-header-ok bad-hs-big)))
-    (assert-ok "tls13_checked rejects body/header length mismatch on plaintext record"
-      (not (tmsg/tls-plain-record-checked-ok hs-0300-hdr (bytes-byte 1))))
-    (assert-ok "tls13_checked rejects unknown record content_type 24" (not (tmsg/tls-record-header-ok bad-ct-unk)))
-    (assert-ok "tls13_checked rejects AppData record with legacy_ver 0x0301" (not (tmsg/tls-record-header-ok bad-app-ver)))
-    (assert-ok "tls13_checked rejects AppData record with legacy_ver 0x0300" (not (tmsg/tls-record-header-ok bad-app-0300)))
-    (assert-ok "tls13_checked rejects short AppData record (len=16)" (not (tmsg/tls-record-header-ok bad-app-short)))
-    (assert-ok "tls13_checked rejects AppData ct=23 passed to plaintext validator"
-      (not (tmsg/tls-plain-record-checked-ok (cat (bytes-byte 23) (bytes-byte 3) (bytes-byte 3) (bytes-byte 0) (bytes-byte 17))
-             (hex-to-bytes "0000000000000000000000000000000000"))))
-    (assert-ok "tls13_checked accepts Handshake record with legacy_ver 0x0301" (tmsg/tls-record-header-ok ok-hs-ver))
-    (assert-ok "RFC 8446 5.1 plaintext Alert in 0x0301 header accepted" (tmsg/tls-record-header-ok alrt-0301-hdr))
-    (assert-ok "RFC 8446 5.1 plaintext Alert 15030100020228 passes checked validator"
-      (tmsg/tls-plain-record-checked-ok alrt-0301-hdr alrt-0301-body))
-    (assert-ok "RFC 8446 5.1 plaintext Alert with invalid level 3 rejected"
-      (not (tmsg/tls-plain-record-checked-ok alrt-0301-hdr (hex-to-bytes "0328"))))
-    (assert-ok "RFC 8446 5.1 plaintext CCS in 0x0301 passes checked validator"
-      (tmsg/tls-plain-record-checked-ok ccs-0301-hdr (bytes-byte 1)))
-    (assert-ok "RFC 8446 5.1 plaintext CCS with bad body 0x02 rejected"
-      (not (tmsg/tls-plain-record-checked-ok ccs-0301-hdr (bytes-byte 2))))
+    (hdr-check "tls13_checked rejects zero-length Handshake record" "1603030000" nil)
+    (hdr-check "tls13_checked rejects >16384-byte Handshake record" "1603004001" nil)
+    (plain-check "tls13_checked rejects body/header length mismatch on plaintext record" hs-0300-hdr (bytes-byte 1) nil)
+    (hdr-check "tls13_checked rejects unknown record content_type 24" "1803030001" nil)
+    (hdr-check "tls13_checked rejects AppData record with legacy_ver 0x0301" "1703010020" nil)
+    (hdr-check "tls13_checked rejects AppData record with legacy_ver 0x0300" "1703000020" nil)
+    (hdr-check "tls13_checked rejects short AppData record (len=16)" "1703030010" nil)
+    (plain-check "tls13_checked rejects AppData ct=23 passed to plaintext validator" (hex-to-bytes "1703030011")
+      (hex-to-bytes "0000000000000000000000000000000000") nil)
+    (hdr-check "tls13_checked accepts Handshake record with legacy_ver 0x0301" "160301000a" t)
+    (hdr-check "RFC 8446 5.1 plaintext Alert in 0x0301 header accepted" "1503010002" t)
+    (plain-check "RFC 8446 5.1 plaintext Alert 15030100020228 passes checked validator" alrt-0301-hdr (hex-to-bytes "0228") t)
+    (plain-check "RFC 8446 5.1 plaintext Alert with invalid level 3 rejected" alrt-0301-hdr (hex-to-bytes "0328") nil)
+    (plain-check "RFC 8446 5.1 plaintext CCS in 0x0301 passes checked validator" ccs-0301-hdr (bytes-byte 1) t)
+    (plain-check "RFC 8446 5.1 plaintext CCS with bad body 0x02 rejected" ccs-0301-hdr (bytes-byte 2) nil)
     (assert-ok "tls13_checked accepts valid ClientHello" (not (null (tmsg/tls-parse-client-hello good-ch))))
     (assert-ok "tls13_checked rejects ClientHello with NUL byte in SNI" (null (tmsg/tls-parse-client-hello nul-sni-ch)))
     (assert-ok "tls13_checked rejects ClientHello with CRLF in SNI" (null (tmsg/tls-parse-client-hello crlf-sni-ch)))

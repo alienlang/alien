@@ -10,20 +10,20 @@
 (import acr_net :as net)
 (import acr_h2 :as h2)
 (import acr_tls :as tls)
-(import acr_h2 :as h2)
 (import acr_grpc :as grpc)
 (import acr_grpc_codec :as gc)
 (import acr_grpc_stream :as gs)
 (import acr_grpc_health :as health)
 (import result)
+(import acr_actor_helpers :only (sleep-ms))
 
 ;; Fail loudly with a diagnostic message when ok is nil.
 (def- check ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "FAIL " label))))
 
-;; Sleep ms milliseconds without consuming mailbox messages.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
+;; Unwrap a value that must be present, failing like check otherwise.
+(def- (need v) ((label str) (value (? v))) -> v
+  (if (null value) (error (cat "FAIL " label)) value))
 
 ;; Audit log actor messages used to verify interceptor execution counts.
 (data AuditMsg
@@ -150,14 +150,33 @@
         (send done (cons wid all-ok))
         all-ok))))
 
+;; True when the next message on cs is exactly want.
+(def- recv-is ((cs grpc/GrpcClientStream) (want str)) -> bool (!io !actors)
+  (match (grpc/grpc-client-recv cs)
+    ((gs/GrpcRecvMsg p) (equal p want))
+    (_ nil)))
+
+;; Half-close cs and wait for its final status, trailers and messages.
+(def- close-finish ((cs grpc/GrpcClientStream)) -> grpc/GrpcStreamResponse (!io !actors)
+  (grpc/grpc-client-close-send cs)
+  (grpc/grpc-client-finish cs))
+
+;; Open a test.Stream/Aggregate client stream, failing the suite with label and what when it cannot open.
+(def- open-agg ((sc grpc/GrpcStreamConn) (label str) (what str) (md (map str str)) (tmo i64))
+    -> grpc/GrpcClientStream (!io !actors)
+  (need (cat label what) (grpc/grpc-open-client-stream sc "test.Stream" "Aggregate" md tmo)))
+
+;; True when a Health/Check of svc answers with gRPC status code and serving status serving.
+(def- health-is ((uc grpc/GrpcClient) (svc str) (code i64) (serving i64)) -> bool (!io !actors)
+  (let ((r (health/grpc-health-check uc svc 5000)))
+    (and (fx= (health/grpchealthcheckres-grpc-status r) code) (fx= (health/grpchealthcheckres-serving-status r) serving))))
+
 ;; Send and receive n interleaved messages on one bidi stream.
 (def- bidi-worker-steps ((cs grpc/GrpcClientStream) (wid i64) (i i64) (n i64)) -> bool (!io !actors)
   (if (fx>= i n) t
     (let* ((msg (cat "w" (str wid) "-m" (str i)))
            (sent (grpc/grpc-client-send cs msg))
-           (got (match (grpc/grpc-client-recv cs)
-                  ((gs/GrpcRecvMsg p) (equal p (cat "echo[" (str i) ",alice]:" msg)))
-                  (_ nil))))
+           (got (recv-is cs (cat "echo[" (str i) ",alice]:" msg))))
       (if (and sent got) (bidi-worker-steps cs wid (fx+ i 1) n) nil))))
 
 ;; Collect n worker results from done channel.
@@ -167,12 +186,12 @@
       ((cons _ r) (collect-workers (fx- n 1) (and ok r)))
       ((:after 15000) nil))))
 
-;; Send count client-stream messages "p0", "p1", ...
-(def- send-n-msgs ((cs grpc/GrpcClientStream) (i i64) (n i64)) -> bool (!io !actors)
+;; Send client-stream messages i..n-1 as "p<i>,", or as zero-length messages when blank (O(1) MsgQueue accounting).
+(def- send-n-msgs ((cs grpc/GrpcClientStream) (i i64) (n i64) (blank bool)) -> bool (!io !actors)
   (cond
     ((fx>= i n) t)
-    ((grpc/grpc-client-send cs (cat "p" (str i) ","))
-     (send-n-msgs cs (fx+ i 1) n))
+    ((grpc/grpc-client-send cs (if blank "" (cat "p" (str i) ",")))
+     (send-n-msgs cs (fx+ i 1) n blank))
     (t nil)))
 
 ;; Run the full Part 1 verification suite against a running server (h2c or TLS 1.3).
@@ -193,35 +212,24 @@
         (equal (get-or (grpc/grpcresponse-trailers u-ok) "x-audited" "") "yes")))
 
     ;; 2. Client-streaming aggregation + auth deny on client-stream + zero-message client stream.
-    (let ((cs-deny (grpc/grpc-open-client-stream sc "test.Stream" "Aggregate" bad-md 5000)))
-      (check (cat label " cs-deny opened") (not (null cs-deny)))
-      (if (not (null cs-deny))
-        (let ((_ (grpc/grpc-client-close-send cs-deny))
-              (fin (grpc/grpc-client-finish cs-deny)))
-          (check (cat label " cs-deny status")
-            (fx= (grpc/grpcstreamresponse-status fin) (grpc/GRPC-UNAUTHENTICATED))))))
-    (let ((cs (grpc/grpc-open-client-stream sc "test.Stream" "Aggregate" auth-md 10000)))
-      (check (cat label " cs opened") (not (null cs)))
-      (if (not (null cs))
-        (let* ((s-ok (send-n-msgs cs 0 6))
-               (c-ok (grpc/grpc-client-close-send cs))
-               (fin (grpc/grpc-client-finish cs))
-               (msgs (grpc/grpcstreamresponse-messages fin)))
-          (check (cat label " cs send+close") (and s-ok c-ok))
-          (check (cat label " cs status ok") (fx= (grpc/grpcstreamresponse-status fin) 0))
-          (check (cat label " cs aggregated payload")
-            (and (fx= (len msgs) 1) (equal (car msgs) "6:p0,p1,p2,p3,p4,p5,|user=alice")))
-          (check (cat label " cs trailers")
-            (and (equal (get-or (grpc/grpcstreamresponse-trailers fin) "x-count" "") "6")
-                 (equal (get-or (grpc/grpcstreamresponse-trailers fin) "x-audited" "") "yes"))))))
-    (let ((cs0 (grpc/grpc-open-client-stream sc "test.Stream" "Aggregate" auth-md 5000)))
-      (check (cat label " cs0 opened") (not (null cs0)))
-      (if (not (null cs0))
-        (let* ((_ (grpc/grpc-client-close-send cs0))
-               (fin (grpc/grpc-client-finish cs0)))
-          (check (cat label " cs0 zero-msg")
-            (and (fx= (grpc/grpcstreamresponse-status fin) 0)
-                 (equal (car (grpc/grpcstreamresponse-messages fin)) "0:|user=alice"))))))
+    (let ((fin (close-finish (open-agg sc label " cs-deny opened" bad-md 5000))))
+      (check (cat label " cs-deny status") (fx= (grpc/grpcstreamresponse-status fin) (grpc/GRPC-UNAUTHENTICATED))))
+    (let* ((cs (open-agg sc label " cs opened" auth-md 10000))
+           (s-ok (send-n-msgs cs 0 6 nil))
+           (c-ok (grpc/grpc-client-close-send cs))
+           (fin (grpc/grpc-client-finish cs))
+           (msgs (grpc/grpcstreamresponse-messages fin)))
+      (check (cat label " cs send+close") (and s-ok c-ok))
+      (check (cat label " cs status ok") (fx= (grpc/grpcstreamresponse-status fin) 0))
+      (check (cat label " cs aggregated payload")
+        (and (fx= (len msgs) 1) (equal (car msgs) "6:p0,p1,p2,p3,p4,p5,|user=alice")))
+      (check (cat label " cs trailers")
+        (and (equal (get-or (grpc/grpcstreamresponse-trailers fin) "x-count" "") "6")
+             (equal (get-or (grpc/grpcstreamresponse-trailers fin) "x-audited" "") "yes"))))
+    (let ((fin (close-finish (open-agg sc label " cs0 opened" auth-md 5000))))
+      (check (cat label " cs0 zero-msg")
+        (and (fx= (grpc/grpcstreamresponse-status fin) 0)
+             (equal (car (grpc/grpcstreamresponse-messages fin)) "0:|user=alice"))))
 
     ;; 3. Concurrent bidirectional streaming (4 parallel green actors sharing 1 H2 connection).
     (let (((me (pid (pair i64 bool))) (self)))
@@ -232,85 +240,50 @@
       (check (cat label " 4 concurrent bidi streams") (collect-workers 4 t)))
 
     ;; 4. Deadline cancellation mid-stream + RST_STREAM cancel + max-recv limit.
-    (let ((dl (grpc/grpc-open-bidi sc "test.Stream" "BidiSlow" auth-md 250)))
-      (check (cat label " dl opened") (not (null dl)))
-      (if (not (null dl))
-        (let* ((_ (grpc/grpc-client-send dl "slow-ping"))
-               (first-ok (match (grpc/grpc-client-recv dl)
-                           ((gs/GrpcRecvMsg p) (equal p "got:slow-ping"))
-                           (_ nil)))
-               (fin (grpc/grpc-client-finish dl)))
-          (check (cat label " dl first msg") first-ok)
-          (check (cat label " dl deadline exceeded")
-            (fx= (grpc/grpcstreamresponse-status fin) (grpc/GRPC-DEADLINE-EXCEEDED))))))
-    (let ((rc (grpc/grpc-open-bidi sc "test.Stream" "BidiEcho" auth-md 10000)))
-      (check (cat label " rst opened") (not (null rc)))
-      (if (not (null rc))
-        (progn
-          (grpc/grpc-client-send rc "before-cancel")
-          (check (cat label " rst first echo")
-            (match (grpc/grpc-client-recv rc)
-              ((gs/GrpcRecvMsg p) (equal p "echo[0,alice]:before-cancel"))
-              (_ nil)))
-          (check (cat label " rst cancel") (grpc/grpc-client-cancel rc)))))
+    (let* ((dl (need (cat label " dl opened") (grpc/grpc-open-bidi sc "test.Stream" "BidiSlow" auth-md 250)))
+           (_ (grpc/grpc-client-send dl "slow-ping"))
+           (first-ok (recv-is dl "got:slow-ping"))
+           (fin (grpc/grpc-client-finish dl)))
+      (check (cat label " dl first msg") first-ok)
+      (check (cat label " dl deadline exceeded")
+        (fx= (grpc/grpcstreamresponse-status fin) (grpc/GRPC-DEADLINE-EXCEEDED))))
+    (let ((rc (need (cat label " rst opened") (grpc/grpc-open-bidi sc "test.Stream" "BidiEcho" auth-md 10000))))
+      (grpc/grpc-client-send rc "before-cancel")
+      (check (cat label " rst first echo") (recv-is rc "echo[0,alice]:before-cancel"))
+      (check (cat label " rst cancel") (grpc/grpc-client-cancel rc)))
     ;; Max-recv limit (server configured with max-recv = 4096 B; send 5000 B payload).
-    (let ((big-cs (grpc/grpc-open-client-stream sc "test.Stream" "Aggregate" auth-md 5000))
-          (big-msg (make-string 5000 65)))
-      (check (cat label " max-recv opened") (not (null big-cs)))
-      (if (not (null big-cs))
-        (let* ((_ (grpc/grpc-client-send big-cs big-msg))
-               (_ (grpc/grpc-client-close-send big-cs))
-               (fin (grpc/grpc-client-finish big-cs)))
-          (check (cat label " max-recv RESOURCE_EXHAUSTED")
-            (fx= (grpc/grpcstreamresponse-status fin) (grpc/GRPC-RESOURCE-EXHAUSTED))))))
+    (let* ((big-cs (open-agg sc label " max-recv opened" auth-md 5000))
+           (_ (grpc/grpc-client-send big-cs (make-string 5000 65)))
+           (fin (close-finish big-cs)))
+      (check (cat label " max-recv RESOURCE_EXHAUSTED")
+        (fx= (grpc/grpcstreamresponse-status fin) (grpc/GRPC-RESOURCE-EXHAUSTED))))
 
     ;; 5. Handler crash isolation: crashing bidi stream returns UNKNOWN while sibling bidi succeeds!
-    (let ((sib (grpc/grpc-open-bidi sc "test.Stream" "BidiEcho" auth-md 10000))
-          (cr (grpc/grpc-open-bidi sc "test.Stream" "BidiCrash" auth-md 10000)))
-      (check (cat label " crash+sib opened") (and (not (null sib)) (not (null cr))))
-      (if (and (not (null sib)) (not (null cr)))
-        (let* ((_ (grpc/grpc-client-send sib "alive-1"))
-               (_ (grpc/grpc-client-send cr "die-now"))
-               (cr-msg (match (grpc/grpc-client-recv cr)
-                         ((gs/GrpcRecvMsg p) (equal p "before-crash:die-now"))
-                         (_ nil)))
-               (cr-fin (grpc/grpc-client-finish cr))
-               (sib-m1 (match (grpc/grpc-client-recv sib)
-                         ((gs/GrpcRecvMsg p) (equal p "echo[0,alice]:alive-1"))
-                         (_ nil)))
-               (_ (grpc/grpc-client-send sib "alive-2"))
-               (_ (grpc/grpc-client-close-send sib))
-               (sib-m2 (match (grpc/grpc-client-recv sib)
-                         ((gs/GrpcRecvMsg p) (equal p "echo[1,alice]:alive-2"))
-                         (_ nil)))
-               (sib-fin (grpc/grpc-client-finish sib)))
-          (check (cat label " crash pre-msg") cr-msg)
-          (check (cat label " crash -> UNKNOWN")
-            (fx= (grpc/grpcstreamresponse-status cr-fin) (grpc/GRPC-UNKNOWN)))
-          (check (cat label " crash post-interceptor trailer")
-            (equal (get-or (grpc/grpcstreamresponse-trailers cr-fin) "x-audited" "") "yes"))
-          (check (cat label " sibling unaffected")
-            (and sib-m1 sib-m2 (fx= (grpc/grpcstreamresponse-status sib-fin) 0))))))
+    (let* ((sib (need (cat label " crash+sib opened") (grpc/grpc-open-bidi sc "test.Stream" "BidiEcho" auth-md 10000)))
+           (cr (need (cat label " crash+sib opened") (grpc/grpc-open-bidi sc "test.Stream" "BidiCrash" auth-md 10000)))
+           (_ (grpc/grpc-client-send sib "alive-1"))
+           (_ (grpc/grpc-client-send cr "die-now"))
+           (cr-msg (recv-is cr "before-crash:die-now"))
+           (cr-fin (grpc/grpc-client-finish cr))
+           (sib-m1 (recv-is sib "echo[0,alice]:alive-1"))
+           (_ (grpc/grpc-client-send sib "alive-2"))
+           (_ (grpc/grpc-client-close-send sib))
+           (sib-m2 (recv-is sib "echo[1,alice]:alive-2"))
+           (sib-fin (grpc/grpc-client-finish sib)))
+      (check (cat label " crash pre-msg") cr-msg)
+      (check (cat label " crash -> UNKNOWN") (fx= (grpc/grpcstreamresponse-status cr-fin) (grpc/GRPC-UNKNOWN)))
+      (check (cat label " crash post-interceptor trailer")
+        (equal (get-or (grpc/grpcstreamresponse-trailers cr-fin) "x-audited" "") "yes"))
+      (check (cat label " sibling unaffected") (and sib-m1 sib-m2 (fx= (grpc/grpcstreamresponse-status sib-fin) 0))))
 
     ;; 6. gRPC Health Checking Protocol (SERVING / NOT_SERVING / SERVICE_UNKNOWN).
     (check (cat label " health set svc SERVING") (health/grpc-health-set h "test.Stream" (health/GRPC-HEALTH-SERVING)))
-    (let ((h0 (health/grpc-health-check uc "" 5000))
-          (h1 (health/grpc-health-check uc "test.Stream" 5000))
-          (h-unk (health/grpc-health-check uc "test.DoesNotExist" 5000)))
-      (check (cat label " health overall SERVING")
-        (and (fx= (health/grpchealthcheckres-grpc-status h0) 0)
-             (fx= (health/grpchealthcheckres-serving-status h0) (health/GRPC-HEALTH-SERVING))))
-      (check (cat label " health svc SERVING")
-        (and (fx= (health/grpchealthcheckres-grpc-status h1) 0)
-             (fx= (health/grpchealthcheckres-serving-status h1) (health/GRPC-HEALTH-SERVING))))
-      (check (cat label " health missing SERVICE_UNKNOWN")
-        (and (fx= (health/grpchealthcheckres-grpc-status h-unk) (grpc/GRPC-NOT-FOUND))
-             (fx= (health/grpchealthcheckres-serving-status h-unk) (health/GRPC-HEALTH-SERVICE-UNKNOWN)))))
+    (check (cat label " health overall SERVING") (health-is uc "" 0 (health/GRPC-HEALTH-SERVING)))
+    (check (cat label " health svc SERVING") (health-is uc "test.Stream" 0 (health/GRPC-HEALTH-SERVING)))
+    (check (cat label " health missing SERVICE_UNKNOWN")
+      (health-is uc "test.DoesNotExist" (grpc/GRPC-NOT-FOUND) (health/GRPC-HEALTH-SERVICE-UNKNOWN)))
     (check (cat label " health set NOT_SERVING") (health/grpc-health-set h "test.Stream" (health/GRPC-HEALTH-NOT-SERVING)))
-    (let ((h2 (health/grpc-health-check uc "test.Stream" 5000)))
-      (check (cat label " health svc NOT_SERVING")
-        (and (fx= (health/grpchealthcheckres-grpc-status h2) 0)
-             (fx= (health/grpchealthcheckres-serving-status h2) (health/GRPC-HEALTH-NOT-SERVING)))))
+    (check (cat label " health svc NOT_SERVING") (health-is uc "test.Stream" 0 (health/GRPC-HEALTH-NOT-SERVING)))
     (check (cat label " audit interceptor count > 0") (fx> (audit-get audit) 0))
     ;; LOW #7: long unknown service name (> 200 B) is truncated cleanly in grpc-message trailer.
     (let ((h-long (health/grpc-health-check uc (make-string 300 122) 5000)))
@@ -330,13 +303,6 @@
      (bidi-large-handler _md strm))
     ((gs/GrpcRecvEof) (grpc/grpc-status-ok))
     ((gs/GrpcRecvErr code detail) (grpc/grpc-status-error code detail))))
-
-;; Send n zero-length messages on cs to exercise O(1) MsgQueue & per-message overhead accounting.
-(def- send-n-empty ((cs grpc/GrpcClientStream) (i i64) (n i64)) -> bool (!io !actors)
-  (cond
-    ((fx>= i n) t)
-    ((grpc/grpc-client-send cs "") (send-n-empty cs (fx+ i 1) n))
-    (t nil)))
 
 ;; Verify H6 (2 MiB single message in both directions without deadlock), H7 (O(1) queue on 5000 zero-length msgs),
 ;; and LOW #7 (health codec last-wins + UTF-8 validation).
@@ -363,43 +329,30 @@
          (r2 (grpc/grpc-route-client-stream r1 "t.Big" "Count"
                (lambda ((md (map str str)) (strm grpc/GrpcStream)) -> grpc/GrpcReply
                  (sum-client-stream md strm 0 nil))))
-         (srv (grpc/grpc-server-start-opts 0 r2 (grpc/grpc-default-server-opts))))
-    (check "h6 server started" (not (null srv)))
-    (if (not (null srv))
-      (let* ((port (grpc/grpc-server-port srv))
-             (sc (grpc/grpc-stream-connect "127.0.0.1" port)))
-        (check "h6 client connected" (not (null sc)))
-        (if (not (null sc))
-          (progn
-            ;; H6: 2 MiB client->server AND 2 MiB server->client on default 4 MiB max-recv.
-            (let ((cs (grpc/grpc-open-bidi sc "t.Big" "Echo" (map) 10000)))
-              (check "h6 bidi opened" (not (null cs)))
-              (if (not (null cs))
-                (progn
-                  (check "h6 send 2 MiB" (grpc/grpc-client-send cs (make-string 2097152 97)))
-                  (check "h6 recv 2 MiB ack"
-                    (match (grpc/grpc-client-recv-timeout cs 8000)
-                      ((gs/GrpcRecvMsg p) (equal p "len=2097152"))
-                      (_ nil)))
-                  (check "h6 request 2 MiB reply" (grpc/grpc-client-send cs "big"))
-                  (check "h6 recv 2 MiB reply"
-                    (match (grpc/grpc-client-recv-timeout cs 8000)
-                      ((gs/GrpcRecvMsg p) (fx= (len p) 2097152))
-                      (_ nil)))
-                  (grpc/grpc-client-close-send cs)
-                  (check "h6 finish ok" (fx= (grpc/grpcstreamresponse-status (grpc/grpc-client-finish cs)) 0)))))
-            ;; H7: 5000 zero-length messages aggregated smoothly in O(1) queue time.
-            (let ((zcs (grpc/grpc-open-client-stream sc "t.Big" "Count" (map) 10000)))
-              (check "h7 zero-len stream opened" (not (null zcs)))
-              (if (not (null zcs))
-                (let* ((sent (send-n-empty zcs 0 5000))
-                       (_ (grpc/grpc-client-close-send zcs))
-                       (fin (grpc/grpc-client-finish zcs)))
-                  (check "h7 5000 zero-len sent & counted"
-                    (and sent (fx= (grpc/grpcstreamresponse-status fin) 0)
-                         (equal (car (grpc/grpcstreamresponse-messages fin)) "5000:|user=anon"))))))
-            (check "h6 stream close" (grpc/grpc-stream-close sc))))
-        (check "h6 server stop" (grpc/grpc-server-stop srv))))
+         (srv (need "h6 server started" (grpc/grpc-server-start-opts 0 r2 (grpc/grpc-default-server-opts))))
+         (sc (need "h6 client connected" (grpc/grpc-stream-connect "127.0.0.1" (grpc/grpc-server-port srv))))
+         ;; H6: 2 MiB client->server AND 2 MiB server->client on default 4 MiB max-recv.
+         (cs (need "h6 bidi opened" (grpc/grpc-open-bidi sc "t.Big" "Echo" (map) 10000))))
+    (check "h6 send 2 MiB" (grpc/grpc-client-send cs (make-string 2097152 97)))
+    (check "h6 recv 2 MiB ack"
+      (match (grpc/grpc-client-recv-timeout cs 8000)
+        ((gs/GrpcRecvMsg p) (equal p "len=2097152"))
+        (_ nil)))
+    (check "h6 request 2 MiB reply" (grpc/grpc-client-send cs "big"))
+    (check "h6 recv 2 MiB reply"
+      (match (grpc/grpc-client-recv-timeout cs 8000)
+        ((gs/GrpcRecvMsg p) (fx= (len p) 2097152))
+        (_ nil)))
+    (check "h6 finish ok" (fx= (grpc/grpcstreamresponse-status (close-finish cs)) 0))
+    ;; H7: 5000 zero-length messages aggregated smoothly in O(1) queue time.
+    (let* ((zcs (need "h7 zero-len stream opened" (grpc/grpc-open-client-stream sc "t.Big" "Count" (map) 10000)))
+           (sent (send-n-msgs zcs 0 5000 t))
+           (fin (close-finish zcs)))
+      (check "h7 5000 zero-len sent & counted"
+        (and sent (fx= (grpc/grpcstreamresponse-status fin) 0)
+             (equal (car (grpc/grpcstreamresponse-messages fin)) "5000:|user=anon"))))
+    (check "h6 stream close" (grpc/grpc-stream-close sc))
+    (check "h6 server stop" (grpc/grpc-server-stop srv))
     t))
 
 ;; Feed a frame a byte at a time, crossing many segment batches without emitting premature messages.
@@ -416,19 +369,15 @@
 ;; Exercise the decoder shared by the server and streaming client with tiny fragments and a split prefix.
 (def- test-fragment-decoder () -> bool !io
   (let* ((payload (cat (make-string 65536 97) (make-string 65536 98) "end"))
-         (prefix (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte (fxshr (len payload) 16))
-                   (bytes-byte (fxand (fxshr (len payload) 8) 255)) (bytes-byte (fxand (len payload) 255))))
-         (r (feed-one-byte (gs/grpc-input-empty) (cat prefix payload) 0))
-         (tr (gs/grpc-feed-frames (gs/grpc-input-empty) prefix 262144 t)))
+         (framed (mk-grpc-frame payload))
+         (r (feed-one-byte (gs/grpc-input-empty) framed 0))
+         (tr (gs/grpc-feed-frames (gs/grpc-input-empty) (sub framed 0 5) 262144 t)))
     (check "131K one-byte fragments assemble exactly once"
       (and (null (gs/grpcfeedres-err r)) (equal (gs/grpcfeedres-msgs r) (list payload))
            (not (gs/grpc-input-pending-p (gs/grpcfeedres-buf r)))))
     (check "a parsed prefix without its payload is still incomplete"
       (let ((e (gs/grpcfeedres-err tr))) (and (not (null e)) (fx= (car e) 13))))
-    (let* ((z5 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
-           (z10 (cat z5 z5 z5 z5 z5 z5 z5 z5 z5 z5))
-           (z100 (cat z10 z10 z10 z10 z10 z10 z10 z10 z10 z10))
-           (zr (gs/grpc-feed-frames (gs/grpc-input-empty) z100 262144 nil))
+    (let* ((zr (gs/grpc-feed-frames (gs/grpc-input-empty) (repeat-str (mk-grpc-frame "") 100 nil) 262144 nil))
            (zmq (gs/mq-push-list (gs/mq-empty) (gs/grpcfeedres-msgs zr))))
       (check "zero-length queued messages charge 64 B overhead in grpc-in-buffered"
         (and (fx= (gs/msgqueue-count zmq) 100)
@@ -542,42 +491,37 @@
                  (_ (grpc/grpc-stream-close sc)))
             (and (fx= r1 0) (fx= r3 0))))))))
 
+;; Run one mock attack on an opened stream, requiring the client's want-ft frame with code want-err and final status st.
+(def- expect-attack ((label str) (wire str) (want-ft i64) (want-err i64) (st i64)) -> bool (!io !actors !try)
+  (let ((r (run-mock-h2-attack wire t want-ft want-err)))
+    (check label (and (car r) (fx= (cdr r) st)))))
+
 ;; Verify streaming gRPC client rejects RFC 9113 flow-control/SETTINGS/CONTINUATION/premature-DATA attacks.
 (def- test-client-h2-protocol-hardening () -> bool (!io !actors !try)
-  (let* ((ok-settings (h2/acr-h2-frame-settings nil))
-         ;; 1. SETTINGS_INITIAL_WINDOW_SIZE = 2^31 (2147483648) > 2^31-1 -> GOAWAY(FLOW_CONTROL_ERROR=3).
-         (bad-win-set (h2/acr-h2-frame-settings (list (cons 4 2147483648))))
-         (r1 (run-mock-h2-attack bad-win-set t 7 3))
-         ;; 2. Connection WINDOW_UPDATE overflow (65535 + 2147483647 > 2^31-1) -> GOAWAY(FLOW_CONTROL_ERROR=3).
-         (conn-wu-ovf (cat ok-settings (h2/acr-h2-frame-window-update 0 2147483647)))
-         (r2 (run-mock-h2-attack conn-wu-ovf t 7 3))
-         ;; 3. Stream WINDOW_UPDATE overflow (65535 + 2147483647 > 2^31-1) -> RST_STREAM(FLOW_CONTROL_ERROR=3) + INTERNAL.
-         (strm-wu-ovf (cat ok-settings (h2/acr-h2-frame-window-update 1 2147483647)))
-         (r3 (run-mock-h2-attack strm-wu-ovf t 3 3))
-         ;; 4. Unsolicited CONTINUATION with no open header block -> GOAWAY(PROTOCOL_ERROR=1).
-         (unsol-cont (cat ok-settings (h2/acr-h2-encode-frame 9 4 1 "")))
-         (r4 (run-mock-h2-attack unsol-cont t 7 1))
-         ;; 5. Premature DATA before initial response HEADERS -> RST_STREAM(PROTOCOL_ERROR=1) + INTERNAL.
-         (early-data (cat ok-settings (h2/acr-h2-encode-frame 0 1 1
-                                        (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 2) "hi"))))
-         (r5 (run-mock-h2-attack early-data t 3 1))
-         ;; 6. Server SETTINGS_ENABLE_PUSH = 1 -> GOAWAY(PROTOCOL_ERROR=1) per RFC 9113 Sections 6.5.2 & 8.4.
-         (push-set (h2/acr-h2-frame-settings (list (cons 2 1))))
-         (r6 (run-mock-h2-attack push-set t 7 1))
-         ;; 7. Zero WINDOW_UPDATE on idle/unopened stream 99 -> GOAWAY(PROTOCOL_ERROR=1), not RST_STREAM.
-         (idle-wu0 (cat ok-settings (h2/acr-h2-frame-window-update 99 0)))
-         (r7 (run-mock-h2-attack idle-wu0 t 7 1))
-         ;; 8. Completed stream still in map skipped by SETTINGS_INITIAL_WINDOW_SIZE overflow check.
-         (r8 (test-finished-stream-settings-win)))
-    (check "h2-cli: bad SETTINGS_INITIAL_WINDOW_SIZE triggers GOAWAY(FLOW_CONTROL_ERROR)" (and (car r1) (fx= (cdr r1) 14)))
-    (check "h2-cli: conn WINDOW_UPDATE overflow triggers GOAWAY(FLOW_CONTROL_ERROR)" (and (car r2) (fx= (cdr r2) 14)))
-    (check "h2-cli: stream WINDOW_UPDATE overflow triggers RST_STREAM(FLOW_CONTROL_ERROR)" (and (car r3) (fx= (cdr r3) 13)))
-    (check "h2-cli: unsolicited CONTINUATION triggers GOAWAY(PROTOCOL_ERROR)" (and (car r4) (fx= (cdr r4) 14)))
-    (check "h2-cli: DATA before HEADERS triggers RST_STREAM(PROTOCOL_ERROR)" (and (car r5) (fx= (cdr r5) 13)))
-    (check "h2-cli: server SETTINGS_ENABLE_PUSH=1 triggers GOAWAY(PROTOCOL_ERROR)" (and (car r6) (fx= (cdr r6) 14)))
-    (check "h2-cli: zero WINDOW_UPDATE on idle stream triggers GOAWAY(PROTOCOL_ERROR)" (and (car r7) (fx= (cdr r7) 14)))
-    (check "h2-cli: finished stream skipped during SETTINGS initial window increase" r8)
-    t))
+  (let ((ok-settings (h2/acr-h2-frame-settings nil)))
+    ;; 1. SETTINGS_INITIAL_WINDOW_SIZE = 2^31 (2147483648) > 2^31-1 -> GOAWAY(FLOW_CONTROL_ERROR=3).
+    (expect-attack "h2-cli: bad SETTINGS_INITIAL_WINDOW_SIZE triggers GOAWAY(FLOW_CONTROL_ERROR)"
+      (h2/acr-h2-frame-settings (list (cons 4 2147483648))) 7 3 14)
+    ;; 2. Connection WINDOW_UPDATE overflow (65535 + 2147483647 > 2^31-1) -> GOAWAY(FLOW_CONTROL_ERROR=3).
+    (expect-attack "h2-cli: conn WINDOW_UPDATE overflow triggers GOAWAY(FLOW_CONTROL_ERROR)"
+      (cat ok-settings (h2/acr-h2-frame-window-update 0 2147483647)) 7 3 14)
+    ;; 3. Stream WINDOW_UPDATE overflow (65535 + 2147483647 > 2^31-1) -> RST_STREAM(FLOW_CONTROL_ERROR=3) + INTERNAL.
+    (expect-attack "h2-cli: stream WINDOW_UPDATE overflow triggers RST_STREAM(FLOW_CONTROL_ERROR)"
+      (cat ok-settings (h2/acr-h2-frame-window-update 1 2147483647)) 3 3 13)
+    ;; 4. Unsolicited CONTINUATION with no open header block -> GOAWAY(PROTOCOL_ERROR=1).
+    (expect-attack "h2-cli: unsolicited CONTINUATION triggers GOAWAY(PROTOCOL_ERROR)"
+      (cat ok-settings (h2/acr-h2-encode-frame 9 4 1 "")) 7 1 14)
+    ;; 5. Premature DATA before initial response HEADERS -> RST_STREAM(PROTOCOL_ERROR=1) + INTERNAL.
+    (expect-attack "h2-cli: DATA before HEADERS triggers RST_STREAM(PROTOCOL_ERROR)"
+      (cat ok-settings (h2/acr-h2-encode-frame 0 1 1 (mk-grpc-frame "hi"))) 3 1 13)
+    ;; 6. Server SETTINGS_ENABLE_PUSH = 1 -> GOAWAY(PROTOCOL_ERROR=1) per RFC 9113 Sections 6.5.2 & 8.4.
+    (expect-attack "h2-cli: server SETTINGS_ENABLE_PUSH=1 triggers GOAWAY(PROTOCOL_ERROR)"
+      (h2/acr-h2-frame-settings (list (cons 2 1))) 7 1 14)
+    ;; 7. Zero WINDOW_UPDATE on idle/unopened stream 99 -> GOAWAY(PROTOCOL_ERROR=1), not RST_STREAM.
+    (expect-attack "h2-cli: zero WINDOW_UPDATE on idle stream triggers GOAWAY(PROTOCOL_ERROR)"
+      (cat ok-settings (h2/acr-h2-frame-window-update 99 0)) 7 1 14)
+    ;; 8. Completed stream still in map skipped by SETTINGS_INITIAL_WINDOW_SIZE overflow check.
+    (check "h2-cli: finished stream skipped during SETTINGS initial window increase" (test-finished-stream-settings-win))))
 
 ;; Concatenate n copies of s in O(n * len(s)) time.
 (def- repeat-str ((s str) (n i64) (acc (list str))) -> str
@@ -620,30 +564,25 @@
   (let* ((ok-settings (h2/acr-h2-frame-settings nil))
          (h101 (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) (list (cons ":status" "101")) nil)))
          (h103 (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) (list (cons ":status" "103")) nil)))
-         (f101 (h2/acr-h2-encode-frame 1 4 1 h101))
          (f103 (h2/acr-h2-encode-frame 1 4 1 h103))
-         (r101 (run-mock-h2-attack (cat ok-settings f101) t 3 1))
-         (r8ok (test-client-interim-8-ok))
-         (r9 (run-mock-h2-attack (cat ok-settings (repeat-str f103 9 nil)) t 3 11))
          ;; PUSH_PROMISE (ftype=5) payload: promised stream ID 2 (4 bytes) + dummy HPACK block.
          (pp-payload (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 2) h103))
-         (rpp (run-mock-h2-attack (cat ok-settings (h2/acr-h2-encode-frame 5 4 1 pp-payload)) t 7 1))
-         ;; Missing initial server SETTINGS: PING or SETTINGS ACK as first frame -> GOAWAY(PROTOCOL_ERROR=1).
-         (ping-frame (h2/acr-h2-frame-ping "12345678" nil))
-         (rnoset-ping (run-mock-h2-attack ping-frame t 7 1))
-         (rnoset-ack (run-mock-h2-attack (h2/acr-h2-frame-settings-ack) t 7 1))
-         ;; Control-frame flood: initial SETTINGS (1) + 1024 PINGs = 1025 > acr-h2-max-ctl-frames (1024).
-         (rping-flood (run-mock-h2-attack (cat ok-settings (repeat-str ping-frame 1024 nil)) t 7 11))
-         (rset-flood (run-mock-h2-attack (repeat-str ok-settings 1025 nil) t 7 11)))
-    (check "c3-m1: status 101 triggers RST_STREAM(PROTOCOL_ERROR)" (and (car r101) (fx= (cdr r101) 13)))
-    (check "c3-m1: 8 interim 103 responses followed by 200 OK succeed" r8ok)
-    (check "c3-m1: 9th interim 103 triggers RST_STREAM(ENHANCE_YOUR_CALM)" (and (car r9) (fx= (cdr r9) 13)))
-    (check "c3-m1: PUSH_PROMISE triggers GOAWAY(PROTOCOL_ERROR)" (and (car rpp) (fx= (cdr rpp) 14)))
-    (check "c3-m1: PING before initial SETTINGS triggers GOAWAY(PROTOCOL_ERROR)" (and (car rnoset-ping) (fx= (cdr rnoset-ping) 14)))
-    (check "c3-m1: SETTINGS ACK before initial SETTINGS triggers GOAWAY(PROTOCOL_ERROR)" (and (car rnoset-ack) (fx= (cdr rnoset-ack) 14)))
-    (check "c3-m1: PING flood triggers GOAWAY(ENHANCE_YOUR_CALM)" (and (car rping-flood) (fx= (cdr rping-flood) 14)))
-    (check "c3-m1: SETTINGS flood triggers GOAWAY(ENHANCE_YOUR_CALM)" (and (car rset-flood) (fx= (cdr rset-flood) 14)))
-    t))
+         (ping-frame (h2/acr-h2-frame-ping "12345678" nil)))
+    (expect-attack "c3-m1: status 101 triggers RST_STREAM(PROTOCOL_ERROR)" (cat ok-settings (h2/acr-h2-encode-frame 1 4 1 h101))
+      3 1 13)
+    (check "c3-m1: 8 interim 103 responses followed by 200 OK succeed" (test-client-interim-8-ok))
+    (expect-attack "c3-m1: 9th interim 103 triggers RST_STREAM(ENHANCE_YOUR_CALM)" (cat ok-settings (repeat-str f103 9 nil))
+      3 11 13)
+    (expect-attack "c3-m1: PUSH_PROMISE triggers GOAWAY(PROTOCOL_ERROR)"
+      (cat ok-settings (h2/acr-h2-encode-frame 5 4 1 pp-payload)) 7 1 14)
+    ;; Missing initial server SETTINGS: PING or SETTINGS ACK as first frame -> GOAWAY(PROTOCOL_ERROR=1).
+    (expect-attack "c3-m1: PING before initial SETTINGS triggers GOAWAY(PROTOCOL_ERROR)" ping-frame 7 1 14)
+    (expect-attack "c3-m1: SETTINGS ACK before initial SETTINGS triggers GOAWAY(PROTOCOL_ERROR)"
+      (h2/acr-h2-frame-settings-ack) 7 1 14)
+    ;; Control-frame flood: initial SETTINGS (1) + 1024 PINGs = 1025 > acr-h2-max-ctl-frames (1024).
+    (expect-attack "c3-m1: PING flood triggers GOAWAY(ENHANCE_YOUR_CALM)" (cat ok-settings (repeat-str ping-frame 1024 nil))
+      7 11 14)
+    (expect-attack "c3-m1: SETTINGS flood triggers GOAWAY(ENHANCE_YOUR_CALM)" (repeat-str ok-settings 1025 nil) 7 11 14)))
 
 ;; Build a deterministic repeated ASCII string of length n.
 (def- make-string ((n i64) (ch i64)) -> str
@@ -706,55 +645,45 @@
       (if (not (raw-write-all fd b16 0)) nil
         (send-stream-4mib fd sid chunk16k (fx- batches 1) (raw-drain fd buf 25))))))
 
+;; HPACK block (zero-size dynamic table) for a localhost gRPC POST to path, followed by any extra headers.
+(def- post-hblk ((path str) (extra (list (pair str str)))) -> str
+  (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 0)
+         (append (list (cons ":method" "POST") (cons ":scheme" "http") (cons ":path" path) (cons ":authority" "localhost")
+                       (cons "content-type" "application/grpc") (cons "te" "trailers"))
+                 extra)
+         nil)))
+
 ;; C2-M3: verify the 16 MiB per-connection buffered request-body cap resets the 5th open stream with
 ;; ENHANCE_YOUR_CALM (11), and releasing a buffered stream via RST_STREAM frees capacity for new requests.
 (def- test-conn-buf-cap ((routes (grpc/GrpcRoutesOf (!io !actors)))) -> bool (!io !fs-ro !actors !try)
   (let* ((sopts (grpc/make-grpcserveropts 4194304 4194304 64 0 4 10000 15000))
-         (srv (grpc/grpc-server-start-opts 0 routes sopts)))
-    (check "C2-M3 server started" (not (null srv)))
-    (if (null srv) nil
-      (let* ((port (grpc/grpc-server-port srv))
-             (fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
-        (check "C2-M3 raw connect" (not (null fd)))
-        (if (null fd) (progn (grpc/grpc-server-stop srv) nil)
-          (let* ((hblk (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 0)
-                              (list (cons ":method" "POST") (cons ":scheme" "http")
-                                    (cons ":path" "/test.Echo/Ping") (cons ":authority" "localhost")
-                                    (cons "content-type" "application/grpc") (cons "te" "trailers")
-                                    (cons "authorization" "Bearer ok-token"))
-                              nil)))
-                 (chunk16k (make-string 16384 65))
-                 (preface (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil)
-                               (h2/acr-h2-frame-settings-ack)
-                               (h2/acr-h2-encode-frame 1 4 1 hblk) (h2/acr-h2-encode-frame 1 4 3 hblk)
-                               (h2/acr-h2-encode-frame 1 4 5 hblk) (h2/acr-h2-encode-frame 1 4 7 hblk)
-                               (h2/acr-h2-encode-frame 1 4 9 hblk))))
-            (check "C2-M3 send preface+5 unary streams" (raw-write-all fd preface 0))
-            (let* ((b0 (raw-drain fd "" 100))
-                   (b1 (send-stream-4mib fd 1 chunk16k 16 b0))
-                   (b2 (if (null b1) nil (send-stream-4mib fd 3 chunk16k 16 b1)))
-                   (b3 (if (null b2) nil (send-stream-4mib fd 5 chunk16k 16 b2)))
-                   (b4 (if (null b3) nil (send-stream-4mib fd 7 chunk16k 16 b3))))
-              (check "C2-M3 buffered 16 MiB across 4 unary streams" (not (null b4)))
-              (if (null b4) (progn (net/acr-tcp-close fd) (grpc/grpc-server-stop srv) nil)
-                (progn
-                  ;; 5th stream pushes connection past 16 MiB -> server MUST reset with ENHANCE_YOUR_CALM (11).
-                  (check "C2-M3 send overflow byte on stream 9"
-                    (raw-write-all fd (h2/acr-h2-encode-frame 0 0 9 "overflow-16mib!!") 0))
-                  (let ((rr (raw-wait-rst fd b4 9 500)))
-                    (check (cat "C2-M3 stream 9 reset with ENHANCE_YOUR_CALM (got " (str (car rr)) ")")
-                      (fx= (car rr) 11))
-                    ;; Release stream 1 via RST_STREAM(CANCEL) -> frees 4 MiB, so stream 11 succeeds cleanly.
-                    (let ((ok-body (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 2) "hi")))
-                      (check "C2-M3 release stream 1 + send stream 11"
-                        (raw-write-all fd (cat (h2/acr-h2-frame-rst-stream 1 8)
-                                               (h2/acr-h2-encode-frame 1 4 11 hblk)
-                                               (h2/acr-h2-encode-frame 0 1 11 ok-body)) 0))
-                      (check "C2-M3 stream 11 completes after buffer release"
-                        (raw-wait-end fd (cdr rr) 11 500))))
-                  (net/acr-tcp-close fd)
-                  (check "C2-M3 server stop" (grpc/grpc-server-stop srv))
-                  t)))))))))
+         (srv (need "C2-M3 server started" (grpc/grpc-server-start-opts 0 routes sopts)))
+         (fd (need "C2-M3 raw connect" (net/acr-tcp-connect-opt "127.0.0.1" (grpc/grpc-server-port srv) 5000)))
+         (hblk (post-hblk "/test.Echo/Ping" (list (cons "authorization" "Bearer ok-token"))))
+         (chunk16k (make-string 16384 65))
+         (preface (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil)
+                       (h2/acr-h2-frame-settings-ack)
+                       (h2/acr-h2-encode-frame 1 4 1 hblk) (h2/acr-h2-encode-frame 1 4 3 hblk)
+                       (h2/acr-h2-encode-frame 1 4 5 hblk) (h2/acr-h2-encode-frame 1 4 7 hblk)
+                       (h2/acr-h2-encode-frame 1 4 9 hblk))))
+    (check "C2-M3 send preface+5 unary streams" (raw-write-all fd preface 0))
+    (let* ((b0 (raw-drain fd "" 100))
+           (b1 (send-stream-4mib fd 1 chunk16k 16 b0))
+           (b2 (if (null b1) nil (send-stream-4mib fd 3 chunk16k 16 b1)))
+           (b3 (if (null b2) nil (send-stream-4mib fd 5 chunk16k 16 b2)))
+           (b4 (need "C2-M3 buffered 16 MiB across 4 unary streams"
+                 (if (null b3) nil (send-stream-4mib fd 7 chunk16k 16 b3)))))
+      ;; 5th stream pushes connection past 16 MiB -> server MUST reset with ENHANCE_YOUR_CALM (11).
+      (check "C2-M3 send overflow byte on stream 9" (raw-write-all fd (h2/acr-h2-encode-frame 0 0 9 "overflow-16mib!!") 0))
+      (let ((rr (raw-wait-rst fd b4 9 500)))
+        (check (cat "C2-M3 stream 9 reset with ENHANCE_YOUR_CALM (got " (str (car rr)) ")") (fx= (car rr) 11))
+        ;; Release stream 1 via RST_STREAM(CANCEL) -> frees 4 MiB, so stream 11 succeeds cleanly.
+        (check "C2-M3 release stream 1 + send stream 11"
+          (raw-write-all fd (cat (h2/acr-h2-frame-rst-stream 1 8) (h2/acr-h2-encode-frame 1 4 11 hblk)
+                                 (h2/acr-h2-encode-frame 0 1 11 (mk-grpc-frame "hi"))) 0))
+        (check "C2-M3 stream 11 completes after buffer release" (raw-wait-end fd (cdr rr) 11 500)))
+      (net/acr-tcp-close fd)
+      (check "C2-M3 server stop" (grpc/grpc-server-stop srv)))))
 
 ;; True iff buf holds a complete RST_STREAM frame with error code code on any stream in sids.
 (def- raw-rst-in ((buf str) (sids (list i64)) (code i64)) -> bool
@@ -786,131 +715,92 @@
          (r2 (grpc/grpc-route-unary r1 "t.Fin" "Hold"
                (lambda ((req str) (_md (map str str))) -> grpc/GrpcReply (grpc/grpc-ok req))))
          (sopts (grpc/make-grpcserveropts 4194304 4194304 64 0 4 10000 15000))
-         (srv (grpc/grpc-server-start-opts 0 r2 sopts)))
-    (check "fin-buf server started" (not (null srv)))
-    (if (null srv) nil
-      (let* ((port (grpc/grpc-server-port srv))
-             (fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
-        (check "fin-buf connect" (not (null fd)))
-        (if (null fd) (progn (grpc/grpc-server-stop srv) nil)
-          (let* ((h-fin (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 0)
-                               (list (cons ":method" "POST") (cons ":scheme" "http")
-                                     (cons ":path" "/t.Fin/Early") (cons ":authority" "localhost")
-                                     (cons "content-type" "application/grpc") (cons "te" "trailers"))
-                               nil)))
-                 (h-hold (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 0)
-                                (list (cons ":method" "POST") (cons ":scheme" "http")
-                                      (cons ":path" "/t.Fin/Hold") (cons ":authority" "localhost")
-                                      (cons "content-type" "application/grpc") (cons "te" "trailers"))
-                                nil)))
-                 (m16k (mk-grpc-frame (make-string 16379 66)))
-                 (chunk16k (make-string 16384 65))
-                 (preface (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil)
-                               (h2/acr-h2-frame-settings-ack)
-                               (h2/acr-h2-encode-frame 1 4 1 h-fin))))
-            (check "fin-buf send preface+stream 1" (raw-write-all fd preface 0))
-            (let* ((b0 (raw-drain fd "" 30))
-                   ;; Buffer 4 x 16 KiB unread messages on stream 1 before handler finishes, then let it finish & stall on response window.
-                   (b1 (send-stream-4mib fd 1 m16k 1 b0))
-                   (_wait (sleep-ms 160))
-                   ;; Send another 16 KiB post-finish DATA frame on stream 1 (must be discarded, not buffered).
-                   (_post (raw-write-all fd (h2/acr-h2-encode-frame 0 0 1 m16k) 0))
-                   (b2 (if (null b1) nil (raw-drain fd b1 50)))
-                   ;; Now buffer a full 16 MiB across 4 sibling unary streams (3, 5, 7, 9): succeeds iff stream 1 released all input bytes.
-                   (_open (raw-write-all fd (cat (h2/acr-h2-encode-frame 1 4 3 h-hold) (h2/acr-h2-encode-frame 1 4 5 h-hold)
-                                                 (h2/acr-h2-encode-frame 1 4 7 h-hold) (h2/acr-h2-encode-frame 1 4 9 h-hold)) 0))
-                   (b3 (if (null b2) nil (send-stream-4mib fd 3 chunk16k 16 b2)))
-                   (b4 (if (null b3) nil (send-stream-4mib fd 5 chunk16k 16 b3)))
-                   (b5 (if (null b4) nil (send-stream-4mib fd 7 chunk16k 16 b4)))
-                   (b6a (if (null b5) nil (send-stream-4mib fd 9 chunk16k 16 b5)))
-                   (b6 (if (null b6a) nil (raw-drain fd b6a 200)))
-                   ;; Release stream 3 and open connection send window (leaving stream 1's stream window at 0 so it stays open/finished),
-                   ;; then run stream 11 unary to verify stream 9 was NOT reset and conn is healthy.
-                   (ok-body (mk-grpc-frame "ok"))
-                   (_fin (if (null b6) nil
-                           (raw-write-all fd (cat (h2/acr-h2-frame-window-update 0 262144)
-                                                  (h2/acr-h2-frame-rst-stream 3 8)
-                                                  (h2/acr-h2-encode-frame 1 4 11 h-hold)
-                                                  (h2/acr-h2-encode-frame 0 1 11 ok-body)) 0))))
-              (check "fin-buf sibling streams buffered full 16 MiB" (not (null b6)))
-              (check "fin-buf no sibling stream reset with ENHANCE_YOUR_CALM at exactly 16 MiB"
-                (and (not (null b6)) (not (raw-rst-in b6 (list 3 5 7 9) 11))))
-              (check "fin-buf stream 11 completes cleanly"
-                (and (not (null b6)) (raw-wait-end fd b6 11 500)))
-              (net/acr-tcp-close fd)
-              (check "fin-buf server stop" (grpc/grpc-server-stop srv))
-              t)))))))
+         (srv (need "fin-buf server started" (grpc/grpc-server-start-opts 0 r2 sopts)))
+         (fd (need "fin-buf connect" (net/acr-tcp-connect-opt "127.0.0.1" (grpc/grpc-server-port srv) 5000)))
+         (h-hold (post-hblk "/t.Fin/Hold" nil))
+         (m16k (mk-grpc-frame (make-string 16379 66)))
+         (chunk16k (make-string 16384 65))
+         (preface (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil) (h2/acr-h2-frame-settings-ack)
+                       (h2/acr-h2-encode-frame 1 4 1 (post-hblk "/t.Fin/Early" nil)))))
+    (check "fin-buf send preface+stream 1" (raw-write-all fd preface 0))
+    (let* ((b0 (raw-drain fd "" 30))
+           ;; Buffer 4 x 16 KiB unread messages on stream 1 before handler finishes, then let it finish & stall on response window.
+           (b1 (send-stream-4mib fd 1 m16k 1 b0))
+           (_wait (sleep-ms 160))
+           ;; Send another 16 KiB post-finish DATA frame on stream 1 (must be discarded, not buffered).
+           (_post (raw-write-all fd (h2/acr-h2-encode-frame 0 0 1 m16k) 0))
+           (b2 (if (null b1) nil (raw-drain fd b1 50)))
+           ;; Now buffer a full 16 MiB across 4 sibling unary streams (3, 5, 7, 9): succeeds iff stream 1 released all input bytes.
+           (_open (raw-write-all fd (cat (h2/acr-h2-encode-frame 1 4 3 h-hold) (h2/acr-h2-encode-frame 1 4 5 h-hold)
+                                         (h2/acr-h2-encode-frame 1 4 7 h-hold) (h2/acr-h2-encode-frame 1 4 9 h-hold)) 0))
+           (b3 (if (null b2) nil (send-stream-4mib fd 3 chunk16k 16 b2)))
+           (b4 (if (null b3) nil (send-stream-4mib fd 5 chunk16k 16 b3)))
+           (b5 (if (null b4) nil (send-stream-4mib fd 7 chunk16k 16 b4)))
+           (b6a (if (null b5) nil (send-stream-4mib fd 9 chunk16k 16 b5)))
+           (b6 (need "fin-buf sibling streams buffered full 16 MiB" (if (null b6a) nil (raw-drain fd b6a 200)))))
+      ;; Release stream 3 and open connection send window (leaving stream 1's stream window at 0 so it stays open/finished),
+      ;; then run stream 11 unary to verify stream 9 was NOT reset and conn is healthy.
+      (raw-write-all fd (cat (h2/acr-h2-frame-window-update 0 262144) (h2/acr-h2-frame-rst-stream 3 8)
+                             (h2/acr-h2-encode-frame 1 4 11 h-hold) (h2/acr-h2-encode-frame 0 1 11 (mk-grpc-frame "ok")))
+        0)
+      (check "fin-buf no sibling stream reset with ENHANCE_YOUR_CALM at exactly 16 MiB" (not (raw-rst-in b6 (list 3 5 7 9) 11)))
+      (check "fin-buf stream 11 completes cleanly" (raw-wait-end fd b6 11 500))
+      (net/acr-tcp-close fd)
+      (check "fin-buf server stop" (grpc/grpc-server-stop srv)))))
 
-;; Return validation error string of gRPC request header pairs ps.
-(def- grpc-req-hdr-err ((ps (list (pair str str)))) -> str
-  (gc/gsreqhdrs-err (gc/gs-req-hdrs ps)))
+;; True when the gRPC request header validator rejects POST /s/m carrying the extra header pairs.
+(def- req-hdr-rejected ((extra (list (pair str str)))) -> bool
+  (let ((base (list (cons ":method" "POST") (cons ":scheme" "http") (cons ":path" "/s/m"))))
+    (not (equal (gc/gsreqhdrs-err (gc/gs-req-hdrs (append base extra))) ""))))
 
-;; Return validation error string of gRPC trailer pairs ps.
-(def- grpc-trl-hdr-err ((ps (list (pair str str)))) -> str
-  (gc/gsreqhdrs-err (gc/gs-parse-hdrs ps t nil (gc/make-gsreqhdrs "" (map) (map)) (map))))
+;; True when the gRPC trailer validator rejects the single trailer field name: value.
+(def- trl-hdr-rejected ((name str) (value str)) -> bool
+  (not (equal (gc/gsreqhdrs-err (gc/gs-parse-hdrs (list (cons name value)) t nil (gc/make-gsreqhdrs "" (map) (map)) (map))) "")))
 
 ;; Verify gRPC server header/trailer validation, parse-digits overflow guard, and streaming client
 ;; RFC 9113 response-header/idle-stream enforcement.
 (def- test-grpc-header-and-stream-hardening () -> bool (!io !actors !try)
-  (let* ((base (list (cons ":method" "POST") (cons ":scheme" "http") (cons ":path" "/s/m")))
+  (let* ((ok (h2/acr-h2-frame-settings nil))
          (hp (h2/acr-h2-hpack-new 4096))
          (hb-bad-hdr (car (h2/acr-h2-hpack-encode hp
                             (list (cons ":status" "200") (cons "connection" "keep-alive") (cons "grpc-status" "0")) nil)))
+         ;; Also the smuggled grpc-status: 0 initial HEADERS of the missing-trailers case below.
          (hb-idle (car (h2/acr-h2-hpack-encode hp
-                         (list (cons ":status" "200") (cons "content-type" "application/grpc") (cons "grpc-status" "0")) nil))))
+                         (list (cons ":status" "200") (cons "content-type" "application/grpc") (cons "grpc-status" "0")) nil)))
+         (hb-cl10 (car (h2/acr-h2-hpack-encode hp
+                         (list (cons ":status" "200") (cons "content-type" "application/grpc") (cons "content-length" "10")) nil)))
+         (d5 (mk-grpc-frame "")))
     (check "grpc rejects conflicting host vs :authority"
-      (not (equal (grpc-req-hdr-err (append base (list (cons ":authority" "a.example") (cons "host" "evil.example")))) "")))
-    (check "grpc rejects duplicate host header"
-      (not (equal (grpc-req-hdr-err (append base (list (cons "host" "a.example") (cons "host" "a.example")))) "")))
-    (check "grpc rejects invalid :authority port"
-      (not (equal (grpc-req-hdr-err (append base (list (cons ":authority" "a.example:99999")))) "")))
-    (check "grpc rejects duplicate te: trailers"
-      (not (equal (grpc-req-hdr-err (append base (list (cons "te" "trailers") (cons "te" "trailers")))) "")))
-    (check "grpc rejects malformed content-length"
-      (not (equal (grpc-req-hdr-err (append base (list (cons "content-length" "abc")))) "")))
+      (req-hdr-rejected (list (cons ":authority" "a.example") (cons "host" "evil.example"))))
+    (check "grpc rejects duplicate host header" (req-hdr-rejected (list (cons "host" "a.example") (cons "host" "a.example"))))
+    (check "grpc rejects invalid :authority port" (req-hdr-rejected (list (cons ":authority" "a.example:99999"))))
+    (check "grpc rejects duplicate te: trailers" (req-hdr-rejected (list (cons "te" "trailers") (cons "te" "trailers"))))
+    (check "grpc rejects malformed content-length" (req-hdr-rejected (list (cons "content-length" "abc"))))
     (check "grpc rejects conflicting content-length"
-      (not (equal (grpc-req-hdr-err (append base (list (cons "content-length" "5") (cons "content-length" "6")))) "")))
+      (req-hdr-rejected (list (cons "content-length" "5") (cons "content-length" "6"))))
     (check "grpc rejects forbidden content-length/host/te trailers"
-      (and (not (equal (grpc-trl-hdr-err (list (cons "content-length" "5"))) ""))
-           (not (equal (grpc-trl-hdr-err (list (cons "host" "a.example"))) ""))
-           (not (equal (grpc-trl-hdr-err (list (cons "te" "trailers"))) ""))))
+      (and (trl-hdr-rejected "content-length" "5") (trl-hdr-rejected "host" "a.example") (trl-hdr-rejected "te" "trailers")))
     (check "grpc parse-digits rejects 61-bit overflow"
       (fx= (gc/parse-digits "99999999999999999999" 0 20 0) -1))
     ;; Streaming client rejects connection-specific response header with RST_STREAM(PROTOCOL_ERROR=1).
-    (let ((r-bad (run-mock-h2-attack
-                   (cat (h2/acr-h2-frame-settings nil) (h2/acr-h2-encode-frame 1 5 1 hb-bad-hdr)) t 3 1)))
-      (check "grpc client rejects connection-specific resp hdr with RST_STREAM(1)" (car r-bad)))
+    (check "grpc client rejects connection-specific resp hdr with RST_STREAM(1)"
+      (car (run-mock-h2-attack (cat ok (h2/acr-h2-encode-frame 1 5 1 hb-bad-hdr)) t 3 1)))
     ;; Streaming client rejects HEADERS on idle stream 9 with GOAWAY(PROTOCOL_ERROR=1).
-    (let ((r-idle (run-mock-h2-attack
-                    (cat (h2/acr-h2-frame-settings nil) (h2/acr-h2-encode-frame 1 5 9 hb-idle)) t 7 1)))
-      (check "grpc client rejects HEADERS on idle stream with GOAWAY(1)" (car r-idle)))
+    (check "grpc client rejects HEADERS on idle stream with GOAWAY(1)"
+      (car (run-mock-h2-attack (cat ok (h2/acr-h2-encode-frame 1 5 9 hb-idle)) t 7 1)))
     ;; Streaming client rejects WINDOW_UPDATE(inc>0) on idle stream 9 with GOAWAY(PROTOCOL_ERROR=1).
-    (let ((r-wu (run-mock-h2-attack
-                  (cat (h2/acr-h2-frame-settings nil) (h2/acr-h2-frame-window-update 9 64)) t 7 1)))
-      (check "grpc client rejects WINDOW_UPDATE on idle stream with GOAWAY(1)" (car r-wu)))
+    (check "grpc client rejects WINDOW_UPDATE on idle stream with GOAWAY(1)"
+      (car (run-mock-h2-attack (cat ok (h2/acr-h2-frame-window-update 9 64)) t 7 1)))
     ;; Streaming client enforces response content-length mismatch with RST_STREAM(PROTOCOL_ERROR=1) + GRPC-INTERNAL.
-    (let* ((hb-cl10 (car (h2/acr-h2-hpack-encode hp
-                           (list (cons ":status" "200") (cons "content-type" "application/grpc")
-                                 (cons "content-length" "10")) nil)))
-           (d5 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
-           (r-cl (run-mock-h2-attack
-                   (cat (h2/acr-h2-frame-settings nil) (h2/acr-h2-encode-frame 1 4 1 hb-cl10)
-                        (h2/acr-h2-encode-frame 0 1 1 d5)) t 3 1)))
-      (check "grpc client rejects response content-length mismatch with RST_STREAM(1)" (and (car r-cl) (fx= (cdr r-cl) 13))))
+    (expect-attack "grpc client rejects response content-length mismatch with RST_STREAM(1)"
+      (cat ok (h2/acr-h2-encode-frame 1 4 1 hb-cl10) (h2/acr-h2-encode-frame 0 1 1 d5)) 3 1 13)
     ;; Streaming client MUST NOT accept smuggled grpc-status: 0 in initial HEADERS when DATA(END_STREAM) omits trailers.
-    (let* ((hb-smug (car (h2/acr-h2-hpack-encode hp
-                           (list (cons ":status" "200") (cons "content-type" "application/grpc")
-                                 (cons "grpc-status" "0")) nil)))
-           (d5 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
-           (r-notrl (run-mock-h2-attack
-                      (cat (h2/acr-h2-frame-settings nil) (h2/acr-h2-encode-frame 1 4 1 hb-smug)
-                           (h2/acr-h2-encode-frame 0 1 1 d5)) t 0 0)))
-      (check "grpc client rejects DATA(END_STREAM) without trailers even if initial headers set grpc-status: 0"
-        (fx= (cdr r-notrl) 13)))
+    (check "grpc client rejects DATA(END_STREAM) without trailers even if initial headers set grpc-status: 0"
+      (fx= (cdr (run-mock-h2-attack (cat ok (h2/acr-h2-encode-frame 1 4 1 hb-idle) (h2/acr-h2-encode-frame 0 1 1 d5)) t 0 0))
+           13))
     ;; Streaming client sends GOAWAY(FRAME_SIZE_ERROR=6) when reader encounters malformed PING length 4.
-    (let ((r-fse (run-mock-h2-attack
-                   (cat (h2/acr-h2-frame-settings nil) (h2/acr-h2-encode-frame 6 0 0 "1234")) t 7 6)))
-      (check "grpc client sends GOAWAY(FRAME_SIZE_ERROR=6) on malformed frame" (car r-fse)))
+    (check "grpc client sends GOAWAY(FRAME_SIZE_ERROR=6) on malformed frame"
+      (car (run-mock-h2-attack (cat ok (h2/acr-h2-encode-frame 6 0 0 "1234")) t 7 6)))
     t))
 
 ;; Build n malformed gRPC HEADERS frames (missing :path) on odd streams starting at sid.
@@ -941,6 +831,18 @@
 (def- grpc-read-err-frame ((fd i64) (buf str) (want-ftype i64) (want-sid i64) (left i64)) -> i64 !io
   (grpc-read-err-loop fd buf want-ftype want-sid left (let ((r (fx* left 4))) (if (fx< r 64) 64 r))))
 
+;; Send wire on a fresh raw connection to port and require the first ftype frame (on sid for RST_STREAM) within budget
+;; frames to carry error code want; conn-label fails instead when the connection is refused.
+(def- expect-raw-err ((label str) (conn-label str) (port i64) (wire str) (ftype i64) (sid i64) (budget i64) (want i64))
+    -> bool !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) (check conn-label nil)
+      (progn
+        (raw-write-all fd wire 0)
+        (check label (fx= (grpc-read-err-frame fd "" ftype sid budget) want))
+        (net/acr-tcp-close fd)
+        t))))
+
 ;; Verify gRPC server enforces RFC 9113 content-length on requests, rejects closed-stream HEADERS with
 ;; GOAWAY(PROTOCOL_ERROR), and terminates MadeYouReset malformed-HEADERS floods with GOAWAY(ENHANCE_YOUR_CALM).
 (def- test-grpc-server-clen-closed-and-madeyoureset ((port i64)) -> bool !io
@@ -958,60 +860,27 @@
          (hb-trl (car (h2/acr-h2-hpack-encode hp (list (cons "x-trl" "1")) nil)))
          (hb-ok (car (h2/acr-h2-hpack-encode hp base nil)))
          (hb-bad (car (h2/acr-h2-hpack-encode hp (list (cons ":method" "POST") (cons ":scheme" "http")) nil)))
-         (d5 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (d5 (mk-grpc-frame ""))
          (d10 (cat d5 d5)))
     ;; 1. HEADERS(END_STREAM) with content-length: 5 -> RST_STREAM(PROTOCOL_ERROR=1).
-    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
-      (if (not (null fd))
-        (progn
-          (raw-write-all fd (cat pre (h2/acr-h2-encode-frame 1 5 1 hb-cl5)) 0)
-          (check "grpc server rejects HEADERS(ES) with content-length > 0" (fx= (grpc-read-err-frame fd "" 3 1 16) 1))
-          (net/acr-tcp-close fd))
-        (check "grpc clen-es connect" nil)))
+    (expect-raw-err "grpc server rejects HEADERS(ES) with content-length > 0" "grpc clen-es connect" port
+      (cat pre (h2/acr-h2-encode-frame 1 5 1 hb-cl5)) 3 1 16 1)
     ;; 2. HEADERS(content-length: 5) + 10-byte DATA -> RST_STREAM(PROTOCOL_ERROR=1).
-    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
-      (if (not (null fd))
-        (progn
-          (raw-write-all fd (cat pre (h2/acr-h2-encode-frame 1 4 1 hb-cl5) (h2/acr-h2-encode-frame 0 1 1 d10)) 0)
-          (check "grpc server rejects DATA > content-length" (fx= (grpc-read-err-frame fd "" 3 1 16) 1))
-          (net/acr-tcp-close fd))
-        (check "grpc clen-over connect" nil)))
+    (expect-raw-err "grpc server rejects DATA > content-length" "grpc clen-over connect" port
+      (cat pre (h2/acr-h2-encode-frame 1 4 1 hb-cl5) (h2/acr-h2-encode-frame 0 1 1 d10)) 3 1 16 1)
     ;; 3. HEADERS(content-length: 10) + 5-byte DATA(END_STREAM) -> RST_STREAM(PROTOCOL_ERROR=1).
-    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
-      (if (not (null fd))
-        (progn
-          (raw-write-all fd (cat pre (h2/acr-h2-encode-frame 1 4 1 hb-cl10) (h2/acr-h2-encode-frame 0 1 1 d5)) 0)
-          (check "grpc server rejects DATA(ES) < content-length" (fx= (grpc-read-err-frame fd "" 3 1 16) 1))
-          (net/acr-tcp-close fd))
-        (check "grpc clen-under connect" nil)))
+    (expect-raw-err "grpc server rejects DATA(ES) < content-length" "grpc clen-under connect" port
+      (cat pre (h2/acr-h2-encode-frame 1 4 1 hb-cl10) (h2/acr-h2-encode-frame 0 1 1 d5)) 3 1 16 1)
     ;; 3b. Bidi stream HEADERS(content-length: 10) + 5-byte DATA + trailing HEADERS(ES) -> RST_STREAM(PROTOCOL_ERROR=1).
-    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
-      (if (not (null fd))
-        (progn
-          (raw-write-all fd (cat pre (h2/acr-h2-encode-frame 1 4 1 hb-bidi-cl10)
-                                 (h2/acr-h2-encode-frame 0 0 1 d5) (h2/acr-h2-encode-frame 1 5 1 hb-trl)) 0)
-          (check "grpc server rejects bidi trailers with DATA < content-length"
-            (fx= (grpc-read-err-frame fd "" 3 1 24) 1))
-          (net/acr-tcp-close fd))
-        (check "grpc bidi-clen-trl connect" nil)))
+    (expect-raw-err "grpc server rejects bidi trailers with DATA < content-length" "grpc bidi-clen-trl connect" port
+      (cat pre (h2/acr-h2-encode-frame 1 4 1 hb-bidi-cl10) (h2/acr-h2-encode-frame 0 0 1 d5) (h2/acr-h2-encode-frame 1 5 1 hb-trl))
+      3 1 24 1)
     ;; 4. HEADERS on already-closed stream 1 (sid <= last-sid) -> GOAWAY(PROTOCOL_ERROR=1).
-    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
-      (if (not (null fd))
-        (progn
-          (raw-write-all fd (cat pre (h2/acr-h2-encode-frame 1 5 3 hb-ok) (h2/acr-h2-encode-frame 1 5 1 hb-ok)) 0)
-          (check "grpc server rejects non-increasing/closed stream HEADERS with GOAWAY(1)"
-            (fx= (grpc-read-err-frame fd "" 7 0 24) 1))
-          (net/acr-tcp-close fd))
-        (check "grpc closed-hdr connect" nil)))
+    (expect-raw-err "grpc server rejects non-increasing/closed stream HEADERS with GOAWAY(1)" "grpc closed-hdr connect" port
+      (cat pre (h2/acr-h2-encode-frame 1 5 3 hb-ok) (h2/acr-h2-encode-frame 1 5 1 hb-ok)) 7 0 24 1)
     ;; 5. MadeYouReset: 220 malformed HEADERS (> opened/2 + 100) -> GOAWAY(ENHANCE_YOUR_CALM=11).
-    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
-      (if (not (null fd))
-        (progn
-          (raw-write-all fd (cat pre (grpc-bad-hdr-flood 1 220 hb-bad nil)) 0)
-          (check "grpc server MadeYouReset malformed HEADERS flood -> GOAWAY(ENHANCE_YOUR_CALM=11)"
-            (fx= (grpc-read-err-frame fd "" 7 0 400) 11))
-          (net/acr-tcp-close fd))
-        (check "grpc madeyoureset connect" nil)))
+    (expect-raw-err "grpc server MadeYouReset malformed HEADERS flood -> GOAWAY(ENHANCE_YOUR_CALM=11)" "grpc madeyoureset connect"
+      port (cat pre (grpc-bad-hdr-flood 1 220 hb-bad nil)) 7 0 400 11)
     t))
 
 ;; Serve scripted chunks directly over H2TransportCmd (single actor hop, zero per-read timers,
@@ -1168,59 +1037,46 @@
          (routes (build-routes h audit))
          (sopts (grpc/make-grpcserveropts 4096 4194304 64 0 4 10000 15000))
          ;; --- h2c run ---
-         (srv-h2c (grpc/grpc-server-start-opts 0 routes sopts)))
-    (check "h2c server started" (not (null srv-h2c)))
-    (if (not (null srv-h2c))
-      (let* ((port (grpc/grpc-server-port srv-h2c))
-             (uc (grpc/grpc-connect "127.0.0.1" port))
-             (sc (grpc/grpc-stream-connect "127.0.0.1" port)))
-        (check "h2c clients connected" (and (not (null uc)) (not (null sc))))
-        (if (and (not (null uc)) (not (null sc)))
-          (progn
-            (run-suite "h2c" uc sc h audit)
-            (check "h2c stream close" (grpc/grpc-stream-close sc))
-            (check "h2c unary close" (grpc/grpc-close uc))))
-        (test-conn-buf-cap routes)
-        (test-finished-stream-releases-buf)
-        (test-grpc-server-clen-closed-and-madeyoureset port)
-        (check "h2c server stop" (grpc/grpc-server-stop srv-h2c))))
+         (srv-h2c (need "h2c server started" (grpc/grpc-server-start-opts 0 routes sopts)))
+         (port (grpc/grpc-server-port srv-h2c))
+         (uc (need "h2c clients connected" (grpc/grpc-connect "127.0.0.1" port)))
+         (sc (need "h2c clients connected" (grpc/grpc-stream-connect "127.0.0.1" port))))
+    (run-suite "h2c" uc sc h audit)
+    (check "h2c stream close" (grpc/grpc-stream-close sc))
+    (check "h2c unary close" (grpc/grpc-close uc))
+    (test-conn-buf-cap routes)
+    (test-finished-stream-releases-buf)
+    (test-grpc-server-clen-closed-and-madeyoureset port)
+    (check "h2c server stop" (grpc/grpc-server-stop srv-h2c))
     ;; --- TLS 1.3 ALPN h2 run ---
     (let* ((cs (tls/acr-tls-self-signed-cert))
-           (cert (car cs))
-           (seed (cdr cs))
-           (pin (tls/acr-tls-cert-pubkey cert))
-           (srv-tls (grpc/grpc-server-start-tls-opts 0 routes cert seed (put (map) 'cipher-pref "aes128gcm") sopts)))
-      (check "tls server started" (and (not (null srv-tls)) (not (null pin))))
-      (if (and (not (null srv-tls)) (not (null pin)))
-        (let* ((port (grpc/grpc-server-port srv-tls))
-               (copts (map 'pin pin 'cipher-pref "aes128gcm"))
-               (uc (grpc/grpc-connect-tls "127.0.0.1" port "localhost" copts))
-               (sc (grpc/grpc-stream-connect-tls "127.0.0.1" port "localhost" copts)))
-          (check "tls clients connected" (and (not (null uc)) (not (null sc))))
-          (if (and (not (null uc)) (not (null sc)))
-            (progn
-              (check "tls alpn h2" (equal (grpc/grpcstreamconn-alpn sc) "h2"))
-              (run-suite "tls13" uc sc h audit)
-              (let ((dead-cs (grpc/grpc-open-bidi sc "echo.Echo" "Bidi" (map) 60000)))
-                (check "tls stream close" (grpc/grpc-stream-close sc))
-                ;; Regression: streaming client calls on a closed GrpcStreamConn fast-fail (< 500ms), never hanging 60s.
-                (let* ((t0 (sys-time-ns))
-                       (op2 (grpc/grpc-open-bidi sc "echo.Echo" "Bidi" (map) 60000))
-                       (s2 (if (null dead-cs) nil (grpc/grpc-client-send dead-cs "x")))
-                       (cs2 (if (null dead-cs) nil (grpc/grpc-client-close-send dead-cs)))
-                       (rv2 (if (null dead-cs) (gs/GrpcRecvErr 14 "closed") (grpc/grpc-client-recv dead-cs)))
-                       (fn2 (if (null dead-cs) (gs/make-grpcstreamresponse 14 "closed" nil (map) (map)) (grpc/grpc-client-finish dead-cs)))
-                       (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
-                  (check "closed stream open returns nil" (null op2))
-                  (check "closed stream send returns nil" (not s2))
-                  (check "closed stream close-send returns nil" (not cs2))
-                  (check "closed stream recv returns UNAVAILABLE (14)"
-                    (match rv2 ((gs/GrpcRecvErr code _) (fx= code 14)) (_ nil)))
-                  (check "closed stream finish returns UNAVAILABLE (14)"
-                    (fx= (grpc/grpcstreamresponse-status fn2) 14))
-                  (check "closed stream RPCs fast-fail (< 500ms)" (fx< dt-ms 500))))
-              (check "tls unary close" (grpc/grpc-close uc))))
-          (check "tls server stop" (grpc/grpc-server-stop srv-tls)))))
+           (pin (need "tls server started" (tls/acr-tls-cert-pubkey (car cs))))
+           (srv-tls (need "tls server started"
+                      (grpc/grpc-server-start-tls-opts 0 routes (car cs) (cdr cs) (put (map) 'cipher-pref "aes128gcm") sopts)))
+           (port (grpc/grpc-server-port srv-tls))
+           (copts (map 'pin pin 'cipher-pref "aes128gcm"))
+           (uc (need "tls clients connected" (grpc/grpc-connect-tls "127.0.0.1" port "localhost" copts)))
+           (sc (need "tls clients connected" (grpc/grpc-stream-connect-tls "127.0.0.1" port "localhost" copts))))
+      (check "tls alpn h2" (equal (grpc/grpcstreamconn-alpn sc) "h2"))
+      (run-suite "tls13" uc sc h audit)
+      (let ((dead-cs (grpc/grpc-open-bidi sc "echo.Echo" "Bidi" (map) 60000)))
+        (check "tls stream close" (grpc/grpc-stream-close sc))
+        ;; Regression: streaming client calls on a closed GrpcStreamConn fast-fail (< 500ms), never hanging 60s.
+        (let* ((t0 (sys-time-ns))
+               (op2 (grpc/grpc-open-bidi sc "echo.Echo" "Bidi" (map) 60000))
+               (s2 (if (null dead-cs) nil (grpc/grpc-client-send dead-cs "x")))
+               (cs2 (if (null dead-cs) nil (grpc/grpc-client-close-send dead-cs)))
+               (rv2 (if (null dead-cs) (gs/GrpcRecvErr 14 "closed") (grpc/grpc-client-recv dead-cs)))
+               (fn2 (if (null dead-cs) (gs/make-grpcstreamresponse 14 "closed" nil (map) (map)) (grpc/grpc-client-finish dead-cs)))
+               (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+          (check "closed stream open returns nil" (null op2))
+          (check "closed stream send returns nil" (not s2))
+          (check "closed stream close-send returns nil" (not cs2))
+          (check "closed stream recv returns UNAVAILABLE (14)" (match rv2 ((gs/GrpcRecvErr code _) (fx= code 14)) (_ nil)))
+          (check "closed stream finish returns UNAVAILABLE (14)" (fx= (grpc/grpcstreamresponse-status fn2) 14))
+          (check "closed stream RPCs fast-fail (< 500ms)" (fx< dt-ms 500))))
+      (check "tls unary close" (grpc/grpc-close uc))
+      (check "tls server stop" (grpc/grpc-server-stop srv-tls)))
     (check "health stop" (health/grpc-health-stop h))
     ;; Regression: idempotent second stop + post-stop RPCs fast-fail with zero leaked DOWN mail.
     (let* ((t0 (sys-time-ns))

@@ -24,75 +24,56 @@
     ((Ok s) s)
     ((Err e) (error (cat "t57_acr_wire_raft_perf FAIL (" label "): " e)))))
 
-;; Compute integer operations per second from count and elapsed nanoseconds.
-(def- ops-per-sec ((count i64) (ns i64)) -> i64
+;; Print one BENCH line for n ops measured over ns nanoseconds next to the recorded baseline text before.
+(def- print-bench ((name str) (before str) (n i64) (ns i64)) -> bool !io
   (let ((safe-ns (if (fx<= ns 0) 1 ns)))
-    (fx/ (fx* count 1000000000) safe-ns)))
+    (print (cat "BENCH " name ": before=" before " -> after=" (str (fx/ (fx* n 1000000000) safe-ns)) " ops/s ("
+                (str (fx/ ns 1000000)) " ms)"))
+    t))
 
 ;; ============================================================================
 ;; 1. Protobuf v3 Correctness & 50,000-Cycle Encode+Decode Benchmark
 ;; ============================================================================
 
-;; Verify varint round-trip for a signed 61-bit i64 value.
-(def- check-varint-rt ((label str) (v i64)) -> bool
-  (let ((enc (pb/proto-encode-varint v)))
-    (match (pb/proto-decode-varint enc 0)
-      ((Err _) (check label nil))
-      ((Ok p) (check label (and (fx= (car p) v) (fx= (cdr p) (len enc))))))))
-
-;; Verify sint64 ZigZag round-trip for a signed 61-bit i64 value.
-(def- check-sint64-rt ((label str) (v i64)) -> bool
-  (let ((enc (pb/proto-encode-sint64 v)))
-    (match (pb/proto-decode-sint64 enc 0)
-      ((Err _) (check label nil))
-      ((Ok p) (check label (and (fx= (car p) v) (fx= (cdr p) (len enc))))))))
+;; Verify varint (ZigZag sint64 when zz) round trips of every value in vs, each consuming exactly its encoding.
+(def- check-int-rts ((zz bool) (vs (list i64))) -> bool
+  (if (null vs)
+    t
+    (let* ((v (car vs))
+           (enc (if zz (pb/proto-encode-sint64 v) (pb/proto-encode-varint v)))
+           (dec (if zz (pb/proto-decode-sint64 enc 0) (pb/proto-decode-varint enc 0))))
+      (check (cat (if zz "pb sint64 " "pb varint ") (str v))
+        (match dec
+          ((Ok p) (and (fx= (car p) v) (fx= (cdr p) (len enc))))
+          ((Err _) nil)))
+      (check-int-rts zz (cdr vs)))))
 
 ;; Verify Protobuf varint/sint64/fixed64/fields edge cases before benchmarking.
 (def- verify-proto-edges () -> bool
-  (check-varint-rt "pb varint 0" 0)
-  (check-varint-rt "pb varint 1" 1)
-  (check-varint-rt "pb varint 127" 127)
-  (check-varint-rt "pb varint 128" 128)
-  (check-varint-rt "pb varint 16383" 16383)
-  (check-varint-rt "pb varint 16384" 16384)
-  (check-varint-rt "pb varint 2097151" 2097151)
-  (check-varint-rt "pb varint 2097152" 2097152)
-  (check-varint-rt "pb varint 268435455" 268435455)
-  (check-varint-rt "pb varint 268435456" 268435456)
-  (check-varint-rt "pb varint 34359738367" 34359738367)
-  (check-varint-rt "pb varint 34359738368" 34359738368)
-  (check-varint-rt "pb varint -1" -1)
-  (check-varint-rt "pb varint -42" -42)
-  (check-varint-rt "pb varint -128" -128)
-  (check-varint-rt "pb varint 2^59" (fxshl 1 59))
-  (check-varint-rt "pb varint -2^59" (fx- 0 (fxshl 1 59)))
-  (check-sint64-rt "pb sint64 0" 0)
-  (check-sint64-rt "pb sint64 -1" -1)
-  (check-sint64-rt "pb sint64 1" 1)
-  (check-sint64-rt "pb sint64 -100000" -100000)
-  (check-sint64-rt "pb sint64 100000" 100000)
-  (check-sint64-rt "pb sint64 -2^58" (fx- 0 (fxshl 1 58)))
-  (check-sint64-rt "pb sint64 2^58" (fxshl 1 58))
+  (check-int-rts nil
+    (list 0 1 127 128 16383 16384 2097151 2097152 268435455 268435456 34359738367 34359738368 -1 -42 -128
+          (fxshl 1 59) (fx- 0 (fxshl 1 59))))
+  (check-int-rts t (list 0 -1 1 -100000 100000 (fx- 0 (fxshl 1 58)) (fxshl 1 58)))
   (let* ((umax (pb/make-protou64 4294967295 4294967295))
          (enc (pb/proto-encode-varint-u64 umax)))
     (check "pb u64 max len 10" (fx= (len enc) 10))
-    (match (pb/proto-decode-varint-u64 enc 0)
-      ((Err _) (check "pb u64 max decode" nil))
-      ((Ok p)
-       (check "pb u64 max roundtrip"
+    (check "pb u64 max roundtrip"
+      (match (pb/proto-decode-varint-u64 enc 0)
+        ((Ok p)
          (and (fx= (pb/protou64-hi (car p)) 4294967295)
               (fx= (pb/protou64-lo (car p)) 4294967295)
-              (fx= (cdr p) 10))))))
+              (fx= (cdr p) 10)))
+        ((Err _) nil))))
   (let* ((fields (list
                    (pb/make-protofield 1 0 (pb/PbVarint (pb/proto-i64-to-u64 42)))
                    (pb/make-protofield 2 2 (pb/PbBytes "hello-proto"))
                    (pb/make-protofield 3 5 (pb/PbFixed32 305419896))
                    (pb/make-protofield 4 1 (pb/PbFixed64 (pb/proto-i64-to-u64 9876543210)))))
          (wire (ok-str "pb fields enc" (pb/proto-encode-fields fields))))
-    (match (pb/proto-decode-message wire)
-      ((Err _) (check "pb fields decode" nil))
-      ((Ok decoded)
-       (check "pb fields count" (fx= (len decoded) 4))))))
+    (check "pb fields count"
+      (match (pb/proto-decode-message wire)
+        ((Ok decoded) (fx= (len decoded) 4))
+        ((Err _) nil)))))
 
 ;; Run one Protobuf encode+decode cycle with varint, sint64, string, fixed32/64, nested, and packed fields.
 (def- proto-cycle ((i i64)) -> i64
@@ -241,23 +222,17 @@
   (let* ((pb-n 50000)
          (t0 (sys-time-ns))
          (pb-sum (bench-proto-loop 0 pb-n 0))
-         (pb-ns (fx- (sys-time-ns) t0))
-         (pb-ms (fx/ pb-ns 1000000))
-         (pb-ops (ops-per-sec pb-n pb-ns)))
+         (pb-ns (fx- (sys-time-ns) t0)))
     (check "proto checksum" (fx= pb-sum (fx* pb-n 17)))
-    (print (cat "BENCH proto_50k: before=387487 ops/s (129 ms) -> after="
-                (str pb-ops) " ops/s (" (str pb-ms) " ms)")))
+    (print-bench "proto_50k" "387487 ops/s (129 ms)" pb-n pb-ns))
 
   ;; 2. RESP3 20,000 cycles (baseline on 6019fe75: 32 ms, 617,319 ops/s)
   (let* ((resp-n 20000)
          (t1 (sys-time-ns))
          (resp-bytes (bench-resp-loop 0 resp-n 0))
-         (resp-ns (fx- (sys-time-ns) t1))
-         (resp-ms (fx/ resp-ns 1000000))
-         (resp-ops (ops-per-sec resp-n resp-ns)))
+         (resp-ns (fx- (sys-time-ns) t1)))
     (check "resp bytes > 0" (fx> resp-bytes 0))
-    (print (cat "BENCH resp3_20k: before=617319 ops/s (32 ms) -> after="
-                (str resp-ops) " ops/s (" (str resp-ms) " ms)")))
+    (print-bench "resp3_20k" "617319 ops/s (32 ms)" resp-n resp-ns))
 
   ;; 3. PGv3 20,000 cycles (baseline on 6019fe75: 33 ms, 588,799 ops/s)
   (let* ((pg-n 20000)
@@ -268,12 +243,9 @@
                  (pg/make-pgcoldesc "note" 16384 4 25 -1 -1 0)))
          (t2 (sys-time-ns))
          (pg-bytes (bench-pg-loop 0 pg-n cols 0))
-         (pg-ns (fx- (sys-time-ns) t2))
-         (pg-ms (fx/ pg-ns 1000000))
-         (pg-ops (ops-per-sec pg-n pg-ns)))
+         (pg-ns (fx- (sys-time-ns) t2)))
     (check "pg bytes > 0" (fx> pg-bytes 0))
-    (print (cat "BENCH pgv3_20k: before=588799 ops/s (33 ms) -> after="
-                (str pg-ops) " ops/s (" (str pg-ms) " ms)")))
+    (print-bench "pgv3_20k" "588799 ops/s (33 ms)" pg-n pg-ns))
 
   ;; 4. 5-node Raft replicated KV commit throughput (baseline on 6019fe75: 11 ms, 25,383 ops/s)
   (let* ((cluster (raft/raft-cluster-start 5))
@@ -282,14 +254,11 @@
     (let* ((raft-n 300)
            (t3 (sys-time-ns))
            (done (raft-put-loop cluster 0 raft-n))
-           (raft-ns (fx- (sys-time-ns) t3))
-           (raft-ms (fx/ raft-ns 1000000))
-           (raft-ops (ops-per-sec raft-n raft-ns)))
+           (raft-ns (fx- (sys-time-ns) t3)))
       (check "raft puts completed" (fx= done raft-n))
       (verify-raft-reads cluster raft-n)
       (raft/raft-cluster-stop cluster)
-      (print (cat "BENCH raft_5node_300: before=25383 ops/s (11 ms) -> after="
-                  (str raft-ops) " ops/s (" (str raft-ms) " ms)"))))
+      (print-bench "raft_5node_300" "25383 ops/s (11 ms)" raft-n raft-ns)))
 
   (print "PASS t57_acr_wire_raft_perf: proto=ok resp3=ok pgv3=ok raft5=ok")
   0)

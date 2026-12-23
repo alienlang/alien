@@ -175,21 +175,14 @@
          (i (string-find s key 0)))
     (if (fx< i 0) 0 (digits-at s (fx+ i (len key)) 0))))
 
-;; Move n fresh 4 MiB buffers to a dead PID, returning how many sends emptied the sender's vector (moved).
-(def- dead-sends ((dead (pid i64-vec)) (i i64) (n i64) (moved i64)) -> i64 !actors
-  (if (fx= i n)
-    moved
-    (let* (((buf !i64-vec) (i64-vec-make (mid-n) 91))
-           (r (send dead buf)))
-      (dead-sends dead (fx+ i 1) n (if (fx= (len r) 0) (fx+ moved 1) moved)))))
-
-;; Move k fresh 4 MiB buffers into p's mailbox, returning how many were moved.
-(def- flood ((p (pid i64-vec)) (k i64) (moved i64)) -> i64 !actors
+;; Move k fresh 4 MiB buffers filled with x to p (a dead PID or a live mailbox), returning how many sends emptied
+;; the sender's vector (moved).
+(def- move-bufs ((p (pid i64-vec)) (k i64) (x i64) (moved i64)) -> i64 !actors
   (if (fx= k 0)
     moved
-    (let* (((buf !i64-vec) (i64-vec-make (mid-n) 17))
+    (let* (((buf !i64-vec) (i64-vec-make (mid-n) x))
            (r (send p buf)))
-      (flood p (fx- k 1) (if (fx= (len r) 0) (fx+ moved 1) moved)))))
+      (move-bufs p (fx- k 1) x (if (fx= (len r) 0) (fx+ moved 1) moved)))))
 
 ;; Crash n receivers that each die holding 4 unread moved 4 MiB buffers; returns the moved-buffer count.
 (def- crash-rounds ((i i64) (n i64) (moved i64)) -> i64 (!actors !io)
@@ -197,7 +190,7 @@
     moved
     (let ((p (spawn stuck (list (fx+ (sys-time-ns) 30000000)))))
       (monitor p)
-      (let ((m (flood p 4 0)))
+      (let ((m (move-bufs p 4 17 0)))
         (check "crashed receiver DOWN" (equal (cdr (recv-timeout 20000)) (list 'down p 'error)))
         (crash-rounds (fx+ i 1) n (fx+ moved m))))))
 
@@ -287,9 +280,9 @@
          (_m (monitor dead))
          (_s (send dead 'retire))
          (_d (check "dead actor monitor" (equal (cdr (recv-timeout 20000)) (list 'down dead 'normal))))
-         (_w (dead-sends dead 0 100 0))
+         (_w (move-bufs dead 100 91 0))
          (rss0 (status-kb "VmRSS:"))
-         (dmoved (dead-sends dead 0 500 0))
+         (dmoved (move-bufs dead 500 91 0))
          (_c1 (churn 12000 nil))
          (rss1 (status-kb "VmRSS:"))
          (cmoved (crash-rounds 0 40 0))

@@ -16,34 +16,12 @@
 
 (import acr_net :as net)
 (import acr_h2_conn :as h2c)
+(import acr_test_helpers :only (env-get))
+(import acr_pure_helpers :only (repeat-to))
 
 ;; Abort with a t67 diagnostic unless cond-ok is truthy.
 (def- assert-ok ((label str) cond-ok)
-  (if cond-ok
-    t
-    (error (cat "t67 FAIL: " label))))
-
-;; Index of the first NUL byte at or after i in s, or n when none remains.
-(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
-  (if (or (fx>= i n) (fx= (byte s i) 0))
-    i
-    (env-nul-at s (fx+ i 1) n)))
-
-;; Value of the NUL-separated KEY=VALUE record with the exact prefix pfx, or nil.
-(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
-  (if (fx>= i n)
-    nil
-    (let ((e (env-nul-at env i n)))
-      (if (string-eq-at env i pfx)
-        (sub env (fx+ i (len pfx)) e)
-        (env-scan env pfx (fx+ e 1) n)))))
-
-;; Value of environment variable name, or nil when unset or /proc is unavailable.
-(def- env-get ((name str)) -> (? str) !fs-ro
-  (if (null (sys-stat "/proc/self/environ"))
-    nil
-    (let ((env (read-file "/proc/self/environ")))
-      (env-scan env (cat name "=") 0 (len env)))))
+  (if cond-ok t (error (cat "t67 FAIL: " label))))
 
 ;; Keep a local test hook stub so the ACR pass can rewrite the counter query.
 (def- __acr_rt_tcp_write ((fd i64) (spec (vec any)) (timeout-ms i64)) -> (? i64) !io
@@ -57,12 +35,6 @@
 ;; Milliseconds elapsed since monotonic t0 (ns).
 (def- elapsed-ms ((t0 i64)) -> i64 !io
   (fx/ (fx- (sys-time-ns) t0) 1000000))
-
-;; Repeat s until it is exactly n bytes long, doubling to keep copies logarithmic.
-(def- repeat-to ((s str) (n i64)) -> str
-  (if (fx>= (len s) n)
-    (sub s 0 n)
-    (repeat-to (cat s s) n)))
 
 ;; Deterministic printable payload of n bytes rotated by seed.
 (def- make-payload ((n i64) (seed i64)) -> str
@@ -379,14 +351,10 @@
 (def- run-all () -> i64 (!io !actors !fs-ro)
   (let* ((pool0 (equal (env-get "T67_POOL0") "1"))
          (require-ring (equal (env-get "T67_REQUIRE_RING") "1"))
-         (_p0 (print "t67 phase flood"))
-         (flood (run-flood))
-         (_p1 (print "t67 phase hysteresis"))
-         (hyst (run-hysteresis pool0))
-         (_p2 (print "t67 phase send"))
-         (send-stats (run-send pool0 require-ring))
-         (_p3 (print "t67 phase clock"))
-         (clock (run-clock)))
+         (flood (progn (print "t67 phase flood") (run-flood)))
+         (hyst (progn (print "t67 phase hysteresis") (run-hysteresis pool0)))
+         (send-stats (progn (print "t67 phase send") (run-send pool0 require-ring)))
+         (clock (progn (print "t67 phase clock") (run-clock))))
     (print (cat "PASS t67_acr_msg_mag_uring_send flood=" (str flood) " " hyst " " send-stats " " clock
                 " pool0=" (if pool0 "1" "0")))
     0))

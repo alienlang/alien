@@ -1,0 +1,101 @@
+;;; tests/acr/acr_pure_helpers.aln -- Shared effect-free byte, hex, decimal, environ and token helpers for ACR fixtures
+;;; Fixtures import the names they need unqualified, e.g. `(import acr_pure_helpers :only (hex u16-be))`. Every
+;;; definition is pure (no capabilities, no actor or runtime hooks), so closed-world link shaking sees nothing new.
+
+(module acr_pure_helpers
+  (export hex-digit hex-loop hex u16-be u32-be parse-dec-loop parse-dec env-nul-at env-scan tok-end tok-at skip-qname
+          has-sub repeat-to dbl-str sum-list xor-mask-bytes)
+
+  ;; Value 0..15 of one ASCII hex digit (either case), or 0 for any other byte.
+  (def hex-digit ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      (t 0)))
+
+  ;; Decode hex digit pairs of s from offset i down to 0, prepending each byte to acc.
+  (def hex-loop ((s str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (bytes-concat acc)
+      (hex-loop s (fx- i 2) (cons (bytes-byte (fxor (fxshl (hex-digit (byte s i)) 4) (hex-digit (byte s (fx+ i 1))))) acc))))
+
+  ;; Raw bytes of the even-length hex string s.
+  (def hex ((s str)) -> str
+    (hex-loop s (fx- (len s) 2) nil))
+
+  ;; Unsigned 16-bit big-endian encoding of v.
+  (def u16-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Unsigned 32-bit big-endian encoding of v.
+  (def u32-be ((v i64)) -> str
+    (cat (u16-be (fxshr v 16)) (u16-be v)))
+
+  ;; Accumulate the leading decimal digits of s[i..n) onto acc, stopping at the first non-digit.
+  (def parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          acc))))
+
+  ;; Value of the leading decimal digits of s (0 when s starts with a non-digit).
+  (def parse-dec ((s str)) -> i64
+    (parse-dec-loop s 0 (len s) 0))
+
+  ;; Index of the first NUL byte in s[i..n), or n.
+  (def env-nul-at ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 0)) i (env-nul-at s (fx+ i 1) n)))
+
+  ;; Value of the first NUL-separated `NAME=value` record of env[i..n) that starts with pfx (`NAME=`), or nil.
+  (def env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
+    (if (fx>= i n)
+      nil
+      (let ((e (env-nul-at env i n))
+            (plen (len pfx)))
+        (if (and (fx>= (fx- e i) plen) (string-eq-at env i pfx))
+          (sub env (fx+ i plen) e)
+          (env-scan env pfx (fx+ e 1) n)))))
+
+  ;; End index of the space-delimited token starting at i.
+  (def tok-end ((s str) (i i64)) -> i64
+    (if (or (fx>= i (len s)) (fx= (byte s i) 32)) i (tok-end s (fx+ i 1))))
+
+  ;; Start index of the k-th (0-based) space-delimited token at or after i.
+  (def tok-at ((s str) (i i64) (k i64)) -> i64
+    (cond
+      ((fx>= i (len s)) i)
+      ((fx= (byte s i) 32) (tok-at s (fx+ i 1) k))
+      ((fx= k 0) i)
+      (t (tok-at s (tok-end s i) (fx- k 1)))))
+
+  ;; Offset just past the trailing zero label of the uncompressed DNS QNAME at off in pkt[0..plen), or -1.
+  (def skip-qname ((pkt str) (off i64) (plen i64)) -> i64
+    (if (fx>= off plen)
+      -1
+      (let ((b (char-code-at pkt off)))
+        (if (fx= b 0) (fx+ off 1) (skip-qname pkt (fx+ (fx+ off 1) b) plen)))))
+
+  ;; True when needle occurs in hay.
+  (def has-sub ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; s doubled until it holds at least n bytes, then cut to exactly n (O(n) total copying).
+  (def repeat-to ((s str) (n i64)) -> str
+    (if (fx>= (len s) n) (sub s 0 n) (repeat-to (cat s s) n)))
+
+  ;; s doubled k times (length (len s) * 2^k).
+  (def dbl-str ((s str) (k i64)) -> str
+    (if (fx<= k 0) s (dbl-str (cat s s) (fx- k 1))))
+
+  ;; acc plus the sum of xs.
+  (def sum-list ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))
+
+  ;; data[i..n) XOR-ed with the repeating 4-byte mask (RFC 6455 masking), appended to the reversed bytes in acc.
+  (def xor-mask-bytes ((data str) (mask str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (xor-mask-bytes data mask (fx+ i 1) n (cons (bytes-byte (fxxor (byte data i) (byte mask (fxand i 3)))) acc)))))
