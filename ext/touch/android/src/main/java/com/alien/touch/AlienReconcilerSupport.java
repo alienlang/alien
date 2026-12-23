@@ -144,8 +144,8 @@ final class AlienReconcilerSupport {
             int r = (int) AlienJniBridge.leaf(AlienJniBridge.LEAF_W3_NODE, n.kind, f, n.a11yTraits,
                 (role == null) ? -1 : role.ordinal(), 0L, 0L, 0L);
             if (r != 0) {
-                throw new AlienViewReconciler.PatchValidationException("Wave 3 " + W3_ERR[Math.min(r, 9)] + " on node "
-                    + id + (r == 9 ? " ('" + n.a11yRole + "')" : ""));
+                throw new AlienViewReconciler.PatchValidationException("Wave 3 " + W3_ERR[Math.min(r, 9)]
+                    + (r == 1 ? " " : " on node ") + id + (r == 9 ? " ('" + n.a11yRole + "')" : ""));
             }
         }
     }
@@ -390,87 +390,5 @@ final class AlienReconcilerSupport {
                 throw new AlienViewReconciler.PatchValidationException("VIEW_NATIVE " + id + " missing required PROP_NATIVE_KIND");
             }
         }
-    }
-
-    static boolean isWave3I32Prop(int propId) {
-        return propId == AmProtocol.PROP_IMAGE_FIT || propId == AmProtocol.PROP_IMAGE_ASPECT_Q4
-            || propId == AmProtocol.PROP_REFRESHING || propId == AmProtocol.PROP_NAV_TRANSITION
-            || propId == AmProtocol.PROP_A11Y_TRAITS || propId == AmProtocol.PROP_ENABLED;
-    }
-
-    static boolean isWave3StrProp(int propId) {
-        return propId == AmProtocol.PROP_ASSET_ID || propId == AmProtocol.PROP_IMAGE_URI
-            || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER || propId == AmProtocol.PROP_A11Y_LABEL
-            || propId == AmProtocol.PROP_A11Y_ROLE;
-    }
-
-    static boolean isWave3UnsettableProp(int propId) { return isWave3I32Prop(propId) || isWave3StrProp(propId); }
-
-    static AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stageWave3I32Prop(
-            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
-            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
-            int opCount, AlienViewReconciler.ShadowNode node, long nodeId, int propId, int val) {
-        if ((propId == AmProtocol.PROP_IMAGE_FIT || propId == AmProtocol.PROP_IMAGE_ASPECT_Q4) && node.kind != AmProtocol.VIEW_IMAGE) {
-            throw new AlienViewReconciler.PatchValidationException("OP_SET_PROP_I32: Wave 3 IMAGE prop on non-IMAGE node " + nodeId);
-        }
-        if (propId == AmProtocol.PROP_REFRESHING && node.kind != AmProtocol.VIEW_SCROLL_VIEW && node.kind != AmProtocol.VIEW_LAZY_LIST) {
-            throw new AlienViewReconciler.PatchValidationException("OP_SET_PROP_I32: Wave 3 PROP_REFRESHING on non-scroll node " + nodeId);
-        }
-        if (stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode>(Math.min(opCount + 4, 64));
-        AlienViewReconciler.ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_I32");
-        switch (propId) {
-            case AmProtocol.PROP_IMAGE_FIT:       mut.imageFit = val; break;
-            case AmProtocol.PROP_IMAGE_ASPECT_Q4: mut.imageAspectQ4 = val; break;
-            case AmProtocol.PROP_REFRESHING:      mut.refreshing = (val != 0); break;
-            case AmProtocol.PROP_NAV_TRANSITION:  mut.navTransition = val; break;
-            case AmProtocol.PROP_A11Y_TRAITS:     mut.a11yTraits = val; break;
-            case AmProtocol.PROP_ENABLED:         mut.enabled = (val != 0); break;
-            default: break;
-        }
-        return stagedNodes;
-    }
-
-    static AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stageWave3StrProp(
-            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
-            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
-            int opCount, AlienViewReconciler.ShadowNode node, long nodeId, int propId, String decoded) {
-        if ((propId == AmProtocol.PROP_ASSET_ID || propId == AmProtocol.PROP_IMAGE_URI
-                || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) && node.kind != AmProtocol.VIEW_IMAGE) {
-            throw new AlienViewReconciler.PatchValidationException("OP_SET_PROP_STR: Wave 3 IMAGE prop on non-IMAGE node " + nodeId);
-        }
-        if (stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode>(Math.min(opCount + 4, 64));
-        AlienViewReconciler.ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_STR");
-        switch (propId) {
-            case AmProtocol.PROP_ASSET_ID:          mut.assetId = decoded; break;
-            case AmProtocol.PROP_IMAGE_URI:         mut.imageUri = decoded; break;
-            case AmProtocol.PROP_IMAGE_PLACEHOLDER: mut.imagePlaceholder = decoded; break;
-            case AmProtocol.PROP_A11Y_LABEL:        mut.a11yLabel = decoded; break;
-            case AmProtocol.PROP_A11Y_ROLE:         mut.a11yRole = decoded; break;
-            default: break;
-        }
-        return stagedNodes;
-    }
-
-    static AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stageWave3UnsetProp(
-            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
-            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
-            int opCount, long nodeId, int propId) {
-        if (stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode>(Math.min(opCount + 4, 64));
-        AlienViewReconciler.ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_UNSET_PROP");
-        switch (propId) {
-            case AmProtocol.PROP_IMAGE_FIT:         mut.imageFit = 0; break;
-            case AmProtocol.PROP_IMAGE_ASPECT_Q4:   mut.imageAspectQ4 = 0; break;
-            case AmProtocol.PROP_REFRESHING:        mut.refreshing = false; break;
-            case AmProtocol.PROP_NAV_TRANSITION:    mut.navTransition = 0; break;
-            case AmProtocol.PROP_A11Y_TRAITS:       mut.a11yTraits = 0; break;
-            case AmProtocol.PROP_ENABLED:           mut.enabled = true; break;
-            case AmProtocol.PROP_ASSET_ID:          mut.assetId = ""; break;
-            case AmProtocol.PROP_IMAGE_URI:         mut.imageUri = ""; break;
-            case AmProtocol.PROP_IMAGE_PLACEHOLDER: mut.imagePlaceholder = ""; break;
-            case AmProtocol.PROP_A11Y_LABEL:        mut.a11yLabel = ""; break;
-            case AmProtocol.PROP_A11Y_ROLE:         mut.a11yRole = ""; break;
-            default: break;
-        }
-        return stagedNodes;
     }
 }

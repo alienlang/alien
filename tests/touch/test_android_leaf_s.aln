@@ -550,7 +550,7 @@
     "  CHK(am_and_s_nav(z, 24, (uint8_t *)o, 32, 0, 0, 1, 1) == -1 && am_and_s_nav(lg, 24, NULL, 24, 0, 0, 1, 1) == "
     "-1,\n"
     "      199);\n"
-    "  CHK(C(9, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1 && C(15, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1, "
+    "  CHK(C(9, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1 && C(16, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1, "
     "199);\n"
     "  return 0;\n"
     "}\n"
@@ -808,6 +808,106 @@
     "  return 0;\n"
     "}\n"))
 
+;; Unit C part 8: UTF-16 byte counter vs a C port of the original Java countUtf8Seg (whole and chunked as
+;; AmProtocol streams it), Wave 3 prop policy, viewport plan and receipt gate vs the original Java formulas.
+(def- unit-c-part8 () -> str
+  (cat
+    "#define PEND (1LL << 62)\n"
+    "static int64_t ref_u16(const uint16_t *u, int64_t n, int64_t st, int64_t max) {\n"
+    "  int64_t b = st & (PEND - 1); int pend = (int)(st >> 62);\n"
+    "  for (int64_t i = 0; i < n; ++i) {\n"
+    "    uint16_t c = u[i]; int lo = c >= 0xDC00 && c <= 0xDFFF, hi = c >= 0xD800 && c <= 0xDBFF;\n"
+    "    if (pend) { pend = 0; if (lo) { b += 4; if (b > max) break; continue; } b += 1; if (b > max) break; }\n"
+    "    if (c < 0x80) b += 1; else if (c < 0x800) b += 2; else if (hi) pend = 1; else if (lo) b += 1; else b += 3;\n"
+    "    if (b > max) break;\n"
+    "  }\n"
+    "  return b | ((int64_t)pend << 62);\n"
+    "}\n"
+    "/* AmProtocol.countUtf8Seg: chunks of k units while the state is valid and the count stays <= max. */\n"
+    "static int64_t drive_u16(const uint16_t *u, int64_t n, int64_t st, int64_t max, int64_t k) {\n"
+    "  for (int64_t i = 0; i < n && st >= 0 && (st & ~PEND) <= max; i += k) {\n"
+    "    int64_t m = (n - i < k) ? n - i : k;\n"
+    "    st = C(15, u + i, 2 * m, NULL, 0, NULL, 0, st, max, 0, 0);\n"
+    "  }\n"
+    "  return st;\n"
+    "}\n"
+    "static int64_t ref_w3p(int64_t mode, int64_t p, int64_t kind, int64_t val) {\n"
+    "  int i32 = p == 18 || p == 19 || p == 20 || p == 21 || p == 22 || p == 11;\n"
+    "  int str = p == 102 || p == 106 || p == 107 || p == 103 || p == 104, img = p == 18 || p == 19 || p == 102\n"
+    "            || p == 106 || p == 107;\n"
+    "  if (mode < 0 || mode > 2 || (mode == 0 && !i32) || (mode == 1 && !str) || (!i32 && !str)) return 0;\n"
+    "  if (mode < 2 && img && kind != 7) return (1LL << 40) | 1;\n"
+    "  if (mode == 0 && p == 20 && kind != 8 && kind != 9) return (1LL << 40) | 2;\n"
+    "  return (1LL << 32) | (uint32_t)(mode == 0 ? val : (mode == 2 && p == 11) ? 1 : 0);\n"
+    "}\n"
+    "static int64_t ref_vp(int64_t ep, int64_t cs, int64_t s, int64_t g, int64_t cg, int64_t bump) {\n"
+    "  int sc = ep > 0 && cs != s;\n"
+    "  int64_t gen = (bump == 1 && sc && g <= cg) ? g + 1 : g;\n"
+    "  if (gen < 0 || gen >= LIM) return -1;\n"
+    "  return gen * 2 + (ep > 0 && (sc || g != cg));\n"
+    "}\n"
+    "static int64_t ref_rcpt(int64_t c, int64_t t, int64_t s, int64_t rl) {\n"
+    "  if (c < 0 || c > 1024 || t < 0 || t > 1024 || s < 0 || s > 1024) return 1;\n"
+    "  return (c + t + s > 1024 || (rl >= 0 && 2 * c + 2 * t + 3 * s > rl)) ? 2 : 0;\n"
+    "}\n"
+    "static int64_t VP(int64_t ep, int64_t cs, int64_t s, int64_t g, int64_t cg, int64_t b) {\n"
+    "  return am_and_s_scalar(22, ep, cs, s, g, cg, b, 0);\n"
+    "}\n"
+    "static int test_host4(void) {\n"
+    "  static uint16_t u[1200];\n"
+    "  const uint16_t al[3] = {0xD83D, 0xDC7D, 'a'}, bad[3] = {0xDC00, 0xD800, 'b'}, mix[3] = {0xE9, 0x20AC, 0xD800};\n"
+    "  const uint8_t *a8 = (const uint8_t *)al;\n"
+    "  CHK(am_and_s_u16(a8, 6, 0, 100) == 5 && am_and_s_u16(a8, 2, 0, 100) == PEND, 300);\n"
+    "  CHK(am_and_s_u16(a8 + 2, 4, PEND, 9) == 5, 300);\n"
+    "  CHK(am_and_s_u16((const uint8_t *)bad, 6, 0, 100) == 3 && am_and_s_u16((const uint8_t *)mix, 6, 0, 100)\n"
+    "      == (5 | PEND), 301);\n"
+    "  CHK(am_and_s_u16(a8, 6, 0, 3) == 4 && am_and_s_u16(a8, 6, 0, 4) == 5 && am_and_s_u16(a8, 6, 0, 0) == 4, 302);\n"
+    "  CHK(am_and_s_u16(a8 + 4, 2, PEND, 1) == 2 && am_and_s_u16(a8 + 4, 2, PEND, 0) == 1, 303);\n"
+    "  CHK(am_and_s_u16(NULL, 2, 0, 9) == -1 && am_and_s_u16(a8, 3, 0, 9) == -1 && am_and_s_u16(a8, -2, 0, 9) == -1, "
+    "304);\n"
+    "  CHK(am_and_s_u16(a8, 2, -1, 9) == -1 && am_and_s_u16(a8, 2, 0, -1) == -1 && am_and_s_u16(a8, 2, 1LL << 61, 9)\n"
+    "      == -1, 305);\n"
+    "  CHK(am_and_s_u16(NULL, 0, 7 | PEND, 9) == (7 | PEND) && am_and_s_u16(a8, 6, 0, INT64_MAX) == 5, 306);\n"
+    "  CHK(C(15, a8, 6, NULL, 0, NULL, 0, 0, 100, 0, 0) == 5, 307);\n"
+    "  CHK(C(15, a8, 6, NULL, 0, NULL, 0, 0, -1, 0, 0) == -1, 307);\n"
+    "  for (int it = 0; it < 200000; ++it) {\n"
+    "    int64_t n = (int64_t)(nx() % 1200), max = (int64_t)(nx() % 4000), k = 1 + (int64_t)(nx() % 300);\n"
+    "    int64_t st = (nx() % 4) ? 0 : (int64_t)(nx() % 50) | (int64_t)(nx() & 1) << 62;\n"
+    "    for (int64_t i = 0; i < n; ++i) {\n"
+    "      uint64_t z = nx() % 10;\n"
+    "      u[i] = (uint16_t)(z < 3 ? nx() % 128 : z < 5 ? 128 + nx() % 1920 : z < 7 ? 0xD800 + nx() % 2048 : nx());\n"
+    "    }\n"
+    "    if (nx() % 8 == 0) max = INT32_MAX;\n"
+    "    CHK(am_and_s_u16((const uint8_t *)u, 2 * n, st, max) == ref_u16(u, n, st, max), 308);\n"
+    "    CHK((st & ~PEND) > max || drive_u16(u, n, st, max, k) == ref_u16(u, n, st, max), 309);\n"
+    "  }\n"
+    "  const int64_t ks[] = {-1, 0, 4, 6, 7, 8, 9, 10, 12, 13}, vs[] = {0, 1, -5, 4096, INT32_MIN};\n"
+    "  for (int64_t m = -1; m <= 3; ++m)\n"
+    "    for (int64_t p = -1; p <= 130; ++p)\n"
+    "      for (int ki = 0; ki < 10; ++ki)\n"
+    "        for (int vi = 0; vi < 5; ++vi)\n"
+    "          CHK(am_and_s_scalar(21, m, p, ks[ki], vs[vi], 0, 0, 0) == ref_w3p(m, p, ks[ki], vs[vi]), 310);\n"
+    "  CHK(S(21, 2, 11, 4, 0) == ((1LL << 32) | 1) && S(21, 0, 18, 4, 1) == ((1LL << 40) | 1), 311);\n"
+    "  CHK(S(21, 0, 20, 4, 1) == ((1LL << 40) | 2) && S(21, 1, 103, 4, 0) == (1LL << 32) && S(21, 0, 3, 4, 1) == 0, "
+    "311);\n"
+    "  CHK(VP(1, 16, 32, 5, 5, 1) == 13 && VP(1, 16, 32, 5, 5, 0) == 11 && VP(0, 16, 32, 5, 4, 1) == 10, 312);\n"
+    "  CHK(VP(1, 16, 16, 6, 5, 1) == 13 && VP(1, 16, 16, 5, 5, 1) == 10, 312);\n"
+    "  CHK(VP(1, 16, 32, LIM - 1, LIM, 1) == -1 && VP(1, 16, 16, LIM, LIM, 1) == -1, 313);\n"
+    "  for (int it = 0; it < 200000; ++it) {\n"
+    "    int64_t ep = (int64_t)(nx() % 3) - 1, cs = 16 + (int64_t)(nx() % 3), s = 16 + (int64_t)(nx() % 3);\n"
+    "    int64_t g = (nx() & 1) ? (int64_t)(nx() % 8) - 1 : LIM - 3 + (int64_t)(nx() % 5);\n"
+    "    int64_t cg = g + (int64_t)(nx() % 5) - 2, b = (int64_t)(nx() % 3);\n"
+    "    CHK(VP(ep, cs, s, g, cg, b) == ref_vp(ep, cs, s, g, cg, b), 314);\n"
+    "    int64_t c = (int64_t)(nx() % 1100) - 20, t = (int64_t)(nx() % 1100) - 20, a = (int64_t)(nx() % 1100) - 20;\n"
+    "    int64_t rl = (nx() % 4) ? (int64_t)(nx() % 3200) - 1 : 3072;\n"
+    "    if (nx() & 1) { c %= 400; t %= 400; a %= 300; }\n"
+    "    CHK(S(23, c, t, a, rl) == ref_rcpt(c, t, a, rl), 315);\n"
+    "  }\n"
+    "  CHK(S(23, 1024, 0, 0, -1) == 0 && S(23, 1025, 0, 0, -1) == 1 && S(23, 0, 0, 342, 1026) == 0, 316);\n"
+    "  CHK(S(23, 0, 0, 342, 1025) == 2 && S(23, 600, 425, 0, -1) == 2 && S(23, -1, 0, 0, 0) == 1, 316);\n"
+    "  return 0;\n"
+    "}\n"))
+
 ;; Unit C source part 3: native-service flat JSON, https_url and Wave 3 URI grammars, fuzz loop and main.
 (def- unit-c-part3 () -> str
   (cat
@@ -951,9 +1051,10 @@
     "  r = test_host3(); if (r) return r;\n"
     "  r = fuzz_ins(); if (r) return r;\n"
     "  r = fuzz_dl(); if (r) return r;\n"
+    "  r = test_host4(); if (r) return r;\n"
     "  printf(\"[OK] test_android_leaf_s (unit vectors + NULL/negative-length C-ABI rejects + 20,000-case wire "
     "fuzz + 200,000-op image ledger fuzz + 400,000-op insets / deep-link model fuzz + 1,000,000-case IEEE Q4 "
-    "rounding diff)\\n\");\n"
+    "rounding diff + 200,000-case chunked UTF-16 count diff + Wave 3 prop / viewport / receipt policy diffs)\\n\");\n"
     "  return 0;\n}\n"))
 
 ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
@@ -998,7 +1099,7 @@
              (obj (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))
              (src (sh/path-join wd "am_android_leaf_unit.c"))
              (_ (write-file src (cat (unit-c-part1) (unit-c-part2) (unit-c-part4) (unit-c-part5) (unit-c-part6)
-                                    (unit-c-part7) (unit-c-part3))))
+                                    (unit-c-part7) (unit-c-part8) (unit-c-part3))))
              (bin (sh/path-join wd "unit_o2"))
              (r0 (check-shared cc re wd obj inc))
              (r1 (if (= r0 0) (build-run cc "O2 unit + fuzz" src obj inc bin nil) -1))
@@ -1310,6 +1411,37 @@
     "    }\n"
     "  }\n"))
 
+;; Java source of the fresh-JVM probe, part 5: UTF-8 byte bounds (am_and_s_u16 over 256-unit chunks) against
+;; String.getBytes(UTF_8) for random Strings / StringBuilders with lone surrogates, plus 0 heap bytes on 1 MiB.
+(def- jvm-probe-5 () -> str
+  (cat
+    "  private static int u8(String s) { return s.getBytes(java.nio.charset.StandardCharsets.UTF_8).length; }\n"
+    "  private static void checkUtf16(ThreadMXBean t) {\n"
+    "    java.util.Random rnd = new java.util.Random(11);\n"
+    "    char[] pool = {'a', '\\u00e9', '\\u20ac', '\\uD83D', '\\uDC7D', '\\uD800', '\\uDFFF'};\n"
+    "    for (int it = 0; it < 3000; it++) {\n"
+    "      StringBuilder sb = new StringBuilder();\n"
+    "      for (int i = 0, n = rnd.nextInt(700); i < n; i++) sb.append(pool[rnd.nextInt(pool.length)]);\n"
+    "      String s = sb.toString();\n"
+    "      int n = s.length(), b = u8(s), lim = Math.max(0, b - 2 + rnd.nextInt(5)), d0 = rnd.nextInt(n + 1);\n"
+    "      int d1 = d0 + rnd.nextInt(n - d0 + 1), s0 = rnd.nextInt(n + 1), s1 = s0 + rnd.nextInt(n - s0 + 1);\n"
+    "      int e = u8(s.substring(0, d0) + s.substring(s0, s1) + s.substring(d1));\n"
+    "      chk(AmProtocol.utf8Exceeds(s, 0, n, lim) == (b > lim)\n"
+    "          && AmProtocol.utf8Exceeds(sb, 0, n, lim) == (b > lim), \"utf8Exceeds parity\");\n"
+    "      chk(AmProtocol.utf8EditExceeds(sb, d0, d1, s, s0, s1, lim) == (e > lim)\n"
+    "          && AmProtocol.utf8EditExceeds(s, d0, d1, sb, s0, s1, e) == false, \"utf8EditExceeds parity\");\n"
+    "    }\n"
+    "    char[] big = new char[1 << 20];\n"
+    "    java.util.Arrays.fill(big, '\\u00e9');\n"
+    "    String huge = new String(big);\n"
+    "    for (int w = 0; w < 2; w++) {\n"
+    "      long a0 = alloc(t);\n"
+    "      chk(!AmProtocol.utf8Exceeds(huge, 0, huge.length(), 1 << 21)\n"
+    "          && AmProtocol.utf8Exceeds(huge, 0, huge.length(), (1 << 21) - 1), \"1 MiB utf8Exceeds\");\n"
+    "      chk(w == 0 || alloc(t) - a0 < 4096L, \"utf8Exceeds heap: \" + (alloc(t) - a0));\n"
+    "    }\n"
+    "  }\n"))
+
 ;; Java source of the fresh-JVM probe, part 2: mismatched array classes and AMBP pre-allocation rejects.
 (def- jvm-probe-2 () -> str
   (cat
@@ -1333,7 +1465,13 @@
     "    chk(call(AlienJniBridge.LEAF_AMBP, new byte[20], 0, 20, new byte[4096], null, 0) == -1L, \"byte[] tape\");\n"
     "    chk(call(AlienJniBridge.LEAF_AMMQ, new byte[24], 0, 24, new byte[64], new int[16], 0) == -1L, \"int[] "
     "recs\");\n"
-    "    chk(call(15, abc, 0, 3, null, null, 0) == -1L && call(-1, abc, 0, 3, null, null, 0) == -1L, \"op range\");\n"
+    "    chk(call(16, abc, 0, 3, null, null, 0) == -1L && call(-1, abc, 0, 3, null, null, 0) == -1L, \"op range\");\n"
+    "    char[] u16 = {'a', '\\u00e9', '\\uD83D', '\\uDC7D'};\n"
+    "    chk(call(AlienJniBridge.LEAF_U16, u16, 0, 4, null, null, 99) == 7L\n"
+    "        && call(AlienJniBridge.LEAF_U16, u16, 1, 2, null, null, 99) == (2L | 1L << 62), \"char[] utf16 count\");\n"
+    "    chk(call(AlienJniBridge.LEAF_U16, abc, 0, 3, null, null, 99) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_UTF8, u16, 0, 4, null, null, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_U16, u16, 3, 2, null, null, 99) == -1L, \"char[] kind / region\");\n"
     "    chk(call(AlienJniBridge.LEAF_IMG, null, 0, 0, new long[1640], null, 0) == 1L, \"long[] image ledger\");\n"
     "    chk(call(AlienJniBridge.LEAF_IMG, null, 0, 0, new byte[13120], null, 0) == -1L\n"
     "        && call(AlienJniBridge.LEAF_IMG, null, 0, 0, new long[1639], null, 0) == -1L, \"bad ledger\");\n"
@@ -1381,6 +1519,7 @@
     "    checkBodyCaps(t);\n"
     "    checkStreams(t);\n"
     "    checkAmev();\n"
+    "    checkUtf16(t);\n"
     "    for (int w = 0; w < 2; w++) {\n"
     "      chk(rejectsSmall(r, over, t) || w == 0, \"> 4 MiB AMBP rejected before tape allocation\");\n"
     "      chk(rejectsSmall(r, bad, t) || w == 0, \"bad-magic AMBP rejected before tape allocation\");\n"
@@ -1457,7 +1596,7 @@
              (pdir (sh/path-join wd "probe/com/alien/touch"))
              (_ (sh/mkdir-p pdir))
              (_ (write-file (sh/path-join pdir "LeafJvmProbe.java")
-                            (cat (jvm-probe-1) (jvm-probe-3) (jvm-probe-4) (jvm-probe-2))))
+                            (cat (jvm-probe-1) (jvm-probe-3) (jvm-probe-4) (jvm-probe-5) (jvm-probe-2))))
              (srcs (prefix-paths jdir
                         (list "AlienAccessibility.java" "AlienDeepLinkQueue.java" "AlienGestureClassifier.java"
                               "AlienImageLruCache.java" "AlienImageUriValidator.java" "AlienInsetsTracker.java"
@@ -1478,7 +1617,8 @@
         (t (progn
              (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR"
                          " libalientouch-only lazy load, O(1) caps, array kinds, AMBP pre-allocation + op 8 header"
-                         " rejects, body/path caps, streamed mode-3 paths, broken-trace and AMEV bounds)"))
+                         " rejects, body/path caps, streamed mode-3 paths, broken-trace and AMEV bounds, UTF-8 bound"
+                         " parity)"))
              (run-jvm-san root wd jc obj cc jh java cls))))))))
 
 ;; ASan/UBSan DSO under a preloaded dynamic ASan runtime (clang -shared-libsan or gcc libasan.so); 0 / 1 / -1.
