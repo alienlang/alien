@@ -581,7 +581,8 @@
       ((fx< i start) (blocks-done words blocks))
       ((fx= count 256) (pack-f32-pvec pv i start 0 nil (cons (bytes-concat words) blocks)))
       (t
-       (let ((word (bytes-u32 (bc/f32-rounded-to-bits (val-to-f64 (pvec-ref pv i))))))
+       (let* ((v (if (f32-vecp pv) (f32-vec-ref pv i) (val-to-f64 (pvec-ref pv i))))
+              (word (bytes-u32 (bc/f32-rounded-to-bits v))))
          (pack-f32-pvec pv (fx- i 1) start (fx+ count 1) (cons word words) blocks)))))
 
   ;; Packs a contiguous f64 pvec range into 4-byte LE limb chunks, blocked like pack-f32-pvec (one chunk pair and
@@ -659,7 +660,7 @@
   (def- pack-bool-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
     (pack-byte-words-body pack-bool-pvec t))
 
-  ;; Reads a contiguous tensor view directly from the backing pvec (materializing non-contiguous pure views first).
+  ;; Reads a contiguous tensor view directly from backing storage (f32-vec or pvec).
   (def- pack-tensor-bytes ((dt sym) (tval ten/Tensor)) -> str
     (let* ((real0 (if (ten/tensor-is-pure-p tval) tval (ten/ml-eval-pure tval)))
            (real (if (and (ten/tensor-is-pure-p real0) (not (ten/tensor-contiguous-p real0)))

@@ -366,14 +366,14 @@
       acc
       (bytes->bool-list-loop raw (fx- i 1) (cons (if (fx= (byte raw i) 0) nil t) acc))))
 
-  ;; Packs f32 lanes directly from a contiguous pure-buf pvec into one pre-sized !strbuf (zero per-lane alloc).
+  ;; Packs f32 lanes directly from a contiguous pure-buf (f32-vec or pvec) into one pre-sized !strbuf.
   (def- pack-f32-pvec-sb ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i end) sb
-      (let* ((raw (pvec-ref pv i))
+      (let* ((raw (if (f32-vecp pv) (f32-vec-ref pv i) (pvec-ref pv i)))
              (x (if (f64p raw) raw (to-f64 raw))))
         (pack-f32-pvec-sb pv (fx+ i 1) end (strbuf-push-u32! sb (bc/f32-to-bits x))))))
 
-  ;; Packs f32 lanes from contiguous pure-buf pvec into a single little-endian byte string.
+  ;; Packs f32 lanes from contiguous pure-buf (f32-vec or pvec) into a single little-endian byte string.
   (def- pack-f32-pvec-bytes ((pv any) (end i64)) -> str
     (strbuf-to-str (pack-f32-pvec-sb pv 0 end (strbuf-new (fxshl end 2)))))
 
