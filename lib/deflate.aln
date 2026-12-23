@@ -1206,15 +1206,15 @@
            (base-est (if (fx<= fl 8388608) (imax (fxshl fl 1) est) (imax (fx+ fl 65536) est))))
       (imin lim (pow2-up base-est 524288 67108864))))
 
-  ;; Initial !strbuf cap at rollover 0 for exact-end raw/zlib: in-tot <= 768 KiB & >= 5% consumed & ratio (2.5x..32x] -> max(bcap, min(lim, 16 MiB, p1)).
+  ;; Initial !strbuf cap at rollover 0 for exact-end raw/zlib: ratio (2.5x..32x] -> 16 MiB (<=768 KiB); (32x..128x] -> 8 MiB (<=256 KiB).
   (def- win-probe-cap ((fl i64) (d-out i64) (d-in i64) (pn i64) (start i64) (end i64) (lim i64) (exact-end bool)) -> i64
     (let ((bcap (win-init-cap fl start end lim exact-end)))
       (if (not exact-end) bcap
-        (let* ((in-done (imax 1 (fx- pn start))) (in-tot (imin (fx- end start) 67108864)) (in-rem (imax 0 (fx- in-tot in-done))))
-          (if (or (fx> in-tot 786432) (fx<= (fxshl d-out 1) (fx* d-in 5)) (fx> d-out (fxshl d-in 5)) (fx< (fx* in-done 20) in-tot))
+        (let* ((in-done (imax 1 (fx- pn start))) (in-tot (imin (fx- end start) 67108864)) (in-rem (imax 0 (fx- in-tot in-done))) (hi-r (fx> d-out (fxshl d-in 5))))
+          (if (or (fx> in-tot (if hi-r 262144 786432)) (fx<= (fxshl d-out 1) (fx* d-in 5)) (fx> d-out (fxshl d-in 7)) (fx< (fx* in-done 20) in-tot))
             bcap
             (let* ((p0 (fx+ fl (fx/ (fx* d-out in-rem) d-in))) (p1 (fx+ p0 (fx+ (fxshr p0 3) 4096))))
-              (imax bcap (imin (imin lim 16777216) p1))))))))
+              (imax bcap (imin (imin lim (if hi-r 8388608 16777216)) p1))))))))
 
   ;; True when up to `steps` valid stored blocks starting at p cover >= need bytes (or reach BFINAL=1 when allow-fin is t).
   (def- stored-skip-win? ((src str) (p i64) (end i64) (need i64) (steps i64) (allow-fin bool)) -> bool
