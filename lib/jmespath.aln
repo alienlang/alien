@@ -76,18 +76,6 @@
   (def- int-jval ((cx Cx) (n i64)) -> jp/JVal
     (if (and (fx>= n 0) (fx<= n 128)) (at (cx-ints cx) n) (jp/JInt n)))
 
-  ;; Builds the 129-entry small-integer JVal cache 0..128.
-  (def- make-int-cache ((i i64) (dst (!vec jp/JVal))) -> (vec jp/JVal)
-    (if (fx> i 128) (let ((done dst)) done) (make-int-cache (fx+ i 1) (put dst i (jp/JInt i)))))
-
-  ;; Builds the 129-entry cached (res/Ok (JInt i)) table 0..128 from ints.
-  (def- make-ok-int-cache ((ints (vec jp/JVal)) (i i64) (dst (!vec (res/Result jp/JVal str)))) -> (vec (res/Result jp/JVal str))
-    (if (fx> i 128) (let ((done dst)) done) (make-ok-int-cache ints (fx+ i 1) (put dst i (res/Ok (at ints i))))))
-
-  ;; Clamps a cap (an exact integer of any size) into [1, hi].
-  (def- clamp ((x int) (hi i64)) -> i64
-    (cond ((fixnump x) (cond ((fx< x 1) 1) ((fx> x hi) hi) (t x))) ((< x 1) 1) (t hi)))
-
   ;; Compiles an expression under the default caps.
   (def jmes-compile ((expr str)) -> (res/Result JmQuery str)
     (jmes-compile-opts expr (default-jm-opts)))
@@ -95,33 +83,39 @@
   ;; Compiles an expression (syntax, unknown functions and arities are checked here).
   (def jmes-compile-opts ((expr str) (opts JmOpts)) -> (res/Result JmQuery str)
     (let ((compat (jmopts-compat opts)))
-      (match (ps/jm-parse expr (clamp (jmopts-max-bytes opts) 16777216) (clamp (jmopts-max-depth opts) 1024) compat)
+      (match (ps/jm-parse expr (ps/jp-clamp (jmopts-max-bytes opts) 16777216) (ps/jp-clamp (jmopts-max-depth opts) 1024) compat)
         ((res/Err e) (res/Err e))
         ((res/Ok ast)
          (let* ((nl (jp/JNull))
                 (tr (jp/JBool t))
                 (fl (jp/JBool nil))
                 (ea (jp/JArr (vec)))
-                (ints (make-int-cache 0 (vec-make 129 nl)))
+                (ints (ps/jp-make-int-cache 0 (vec-make 129 nl)))
                 (ok-nl (res/Ok nl))
-                (ok-ints (make-ok-int-cache ints 0 (vec-make 129 ok-nl)))
+                (ok-ints (ps/jp-make-ok-int-cache ints 0 (vec-make 129 ok-nl)))
                 (cx (make-cx nl tr fl ea ints ok-nl (res/Ok tr) (res/Ok fl) (res/Ok ea) ok-ints
-                             (clamp (jmopts-max-steps opts) 1000000000)
-                             (clamp (jmopts-max-nodes opts) 1000000000) compat))
+                             (ps/jp-clamp (jmopts-max-steps opts) 1000000000)
+                             (ps/jp-clamp (jmopts-max-nodes opts) 1000000000) compat))
                 (deep (ps/ast-deep? ast))
                 (plan (if deep (ps/fb-plan ast) (ps/compile-plan ast compat))))
            (res/Ok (make-jmquery expr ast plan cx deep)))))))
 
   ;; Evaluates a compiled expression against doc using its specialized plan when applicable.
+  ;; Unwraps JObj once here so eval-plan/eval-plan-hi/eval-mhash-entry take (map str jp/JVal) with zero JVal ADT entry guard!
   (def jmes-eval ((q JmQuery) (doc jp/JVal)) -> (res/Result jp/JVal str)
-    (let* ((cx (jmquery-cx q))
-           (p (jmquery-plan q))
-           (tg (ps/jmplan-tag p)))
-      (cond
-        ((fx= tg 0) (eval-ast cx (jmquery-ast q) doc (jmquery-deep q)))
-        ((fx<= tg 6) (eval-plan cx p doc tg))
-        ((fx= tg 10) (eval-mhash-entry cx p doc))
-        (t (eval-plan-hi cx p doc tg)))))
+    (let* ((cx (jmquery-cx q)) (p (jmquery-plan q)) (tg (ps/jmplan-tag p)))
+      (if (fx= tg 0)
+        (eval-ast cx (jmquery-ast q) doc (jmquery-deep q))
+        (match doc
+          ((jp/JObj m)
+           (cond
+             ((fx<= tg 6) (eval-plan cx p m tg))
+             ((fx= tg 10) (eval-mhash-entry cx p m))
+             (t (eval-plan-hi cx p m tg))))
+          (_ (cond
+               ((and (or (fx= tg 1) (fx= tg 2)) (fx>= (cx-max-steps cx) (fxshl tg 1))) (cx-ok-null cx))
+               ((and (fx= tg 11) (fx>= (cx-max-steps cx) 16)) (cx-ok-fls cx))
+               (t (eval-ast cx (jmquery-ast q) doc nil))))))))
 
   ;; General AST evaluator (direct fast path <= 32 depth, O(1)-stack trampoline deeper) with exact cap checks.
   (def- eval-ast ((cx Cx) (ast ps/Jm) (doc jp/JVal) (deep bool)) -> (res/Result jp/JVal str)
@@ -938,7 +932,7 @@
 
   ;; Stable sort of interleaved [k, v] pairs in affine kv, charging n * (1 + floor(log2 n)) steps.
   (def- sort-kv ((cx Cx) (kv (!vec jp/JVal)) (n i64) (s i64)) -> ER
-    (let ((cost (fx* n (fx+ 1 (log2 n 0)))))
+    (let ((cost (fx* n (fx+ 1 (ps/jp-log2 n 0)))))
       (if (fx> cost s)
         (out-of-steps cx)
         (let ((sorted (cond
@@ -1008,10 +1002,6 @@
       out
       (let ((x (at xs i)) (p (fxshl i 1)))
         (pack-self-kv xs (fx+ i 1) n (put (put out p x) (fx+ p 1) x)))))
-
-  ;; floor(log2 n).
-  (def- log2 ((n i64) (acc i64)) -> i64
-    (if (fx<= n 1) acc (fx+ acc (fx- 63 (i64-clz n)))))
 
   ;; Fused sum(l[*].r) avoiding intermediate projected array allocation while preserving exact step/type semantics.
   (def- ev-sum-proj ((cx Cx) (l ps/Jm) (r ps/Jm) (cur jp/JVal) (s i64)) -> ER
@@ -1152,7 +1142,7 @@
                  (let ((n (len xs)))
                    (if (fx= n 0)
                      (if (fx<= s1 0) (out-of-steps cx) (values (cx-null cx) (fx- s1 1) nil))
-                     (let ((cost (fx* n (fx+ 1 (log2 n 0)))))
+                     (let ((cost (fx* n (fx+ 1 (ps/jp-log2 n 0)))))
                        (bind ((v jp/JVal) (s2 i64) (e2 (? str)))
                              (best-ref-loop cx 18 r1 xs 0 n s1 0 (cx-null cx) (cx-null cx) nil)
                          (cond ((not (null e2)) (values v s2 e2))
@@ -1550,11 +1540,10 @@
            (if (null v) (plan-sum-fx cx xs (fx+ i 1) n s1 acc)
              (match v
                ((jp/JInt y)
-                (if (and (fx>= acc -288230376151711743) (fx<= acc 288230376151711743)
-                         (fx>= y -288230376151711743) (fx<= y 288230376151711743))
+                (if (fx= (fxshr (fxor (fxxor acc (fxshr acc 60)) (fxxor y (fxshr y 60))) 58) 0)
                   (plan-sum-fx cx xs (fx+ i 1) n s1 (fx+ acc y)) nil))
                ((jp/JNull) (plan-sum-fx cx xs (fx+ i 1) n s1 acc))
-               ((jp/JFloat y) (plan-sum-flt xs (fx+ i 1) n s1 (f64+ (f64 acc) y)))
+               ((jp/JFloat y) (plan-sum-flt xs (fx+ i 1) n s1 (f64+ (fx->f64 acc) (as-f64 y))))
                (_ nil)))))
         (_ (plan-sum-fx cx xs (fx+ i 1) n s1 acc)))))
 
@@ -1566,13 +1555,13 @@
          (let ((v (obj-get em s1)))
            (if (null v) (plan-sum-flt xs (fx+ i 1) n s1 acc)
              (match v
-               ((jp/JFloat y) (plan-sum-flt xs (fx+ i 1) n s1 (f64+ acc y)))
-               ((jp/JInt y) (plan-sum-flt xs (fx+ i 1) n s1 (f64+ acc (f64 y))))
+               ((jp/JFloat y) (plan-sum-flt xs (fx+ i 1) n s1 (f64+ acc (as-f64 y))))
+               ((jp/JInt y) (plan-sum-flt xs (fx+ i 1) n s1 (f64+ acc (fx->f64 y))))
                ((jp/JNull) (plan-sum-flt xs (fx+ i 1) n s1 acc))
                (_ nil)))))
         (_ (plan-sum-flt xs (fx+ i 1) n s1 acc)))))
 
-  ;; Unboxed i64 max/min loop over xs[i..n)[s1] (zero cross-module calls, promotes cleanly to plan-ext-flt on JFloat).
+  ;; Unboxed i64 max/min loop over xs[i..n)[s1] (zero cross-module calls, unpacked i/n for BCE!).
   (def- plan-ext-fx ((xs (vec jp/JVal)) (s1 str) (i i64) (n i64) (max? bool) (bk i64) (bv jp/JVal)) -> (? jp/JVal)
     (if (fx>= i n) bv
       (match (at xs i)
@@ -1582,16 +1571,17 @@
              (match v
                ((jp/JInt y)
                 (if (if max? (fx> y bk) (fx< y bk)) (plan-ext-fx xs s1 (fx+ i 1) n max? y v) (plan-ext-fx xs s1 (fx+ i 1) n max? bk bv)))
-               ((jp/JFloat y)
-                (if (and (f64= y y) (fx>= bk -9007199254740992) (fx<= bk 9007199254740992))
-                  (let ((bf (f64 bk)))
-                    (if (if max? (f64> y bf) (f64< y bf)) (plan-ext-flt xs s1 (fx+ i 1) n max? y v) (plan-ext-flt xs s1 (fx+ i 1) n max? bf bv)))
-                  nil))
+               ((jp/JFloat y0)
+                (let ((y (as-f64 y0)))
+                  (if (and (f64= y y) (fx>= bk -9007199254740992) (fx<= bk 9007199254740992))
+                    (let ((bf (fx->f64 bk)))
+                      (if (if max? (f64> y bf) (f64< y bf)) (plan-ext-flt xs s1 (fx+ i 1) n max? y v) (plan-ext-flt xs s1 (fx+ i 1) n max? bf bv)))
+                    nil)))
                ((jp/JNull) (plan-ext-fx xs s1 (fx+ i 1) n max? bk bv))
                (_ nil)))))
         (_ (plan-ext-fx xs s1 (fx+ i 1) n max? bk bv)))))
 
-  ;; Unboxed f64 max/min loop over xs[i..n)[s1] using typed as-f64 / fx->f64 (pure ucomisd, zero rt_b_f64_* calls!).
+  ;; Unboxed f64 max/min loop over xs[i..n)[s1] (6 GP + 1 XMM, zero TLS spill, unpacked i/n for BCE, pure ucomisd!).
   (def- plan-ext-flt ((xs (vec jp/JVal)) (s1 str) (i i64) (n i64) (max? bool) (bf f64) (bv jp/JVal)) -> (? jp/JVal)
     (if (fx>= i n) bv
       (match (at xs i)
@@ -1626,56 +1616,54 @@
                (_ nil)))))
         (_ (plan-ext-start xs s1 (fx+ i 1) n max? nul)))))
 
-  ;; Unboxed i64 min-key finder for sort_by(arr, &s1)[0] (zero cross-module calls).
-  (def- plan-minby-fx ((xs (vec jp/JVal)) (s1 str) (i i64) (n i64) (bk i64) (bv jp/JVal)) -> (? jp/JVal)
-    (if (fx>= i n) bv
-      (let ((x (at xs i)))
-        (match x
-          ((jp/JObj em)
-           (let ((kv (obj-get em s1)))
-             (if (null kv) nil
-               (match kv
-                 ((jp/JInt y) (if (fx< y bk) (plan-minby-fx xs s1 (fx+ i 1) n y x) (plan-minby-fx xs s1 (fx+ i 1) n bk bv)))
-                 ((jp/JFloat y0)
-                  (let ((y (as-f64 y0)))
-                    (if (and (f64= y y) (fx>= bk -9007199254740992) (fx<= bk 9007199254740992))
-                      (let ((bf (fx->f64 bk))) (if (f64< y bf) (plan-minby-flt xs s1 (fx+ i 1) n y x) (plan-minby-flt xs s1 (fx+ i 1) n bf bv)))
-                      nil)))
-                 (_ nil)))))
-          (_ nil)))))
-
-  ;; Unboxed f64 min-key finder for sort_by(arr, &s1)[0] (pure ucomisd, zero rt_b_f64_* calls!).
-  (def- plan-minby-flt ((xs (vec jp/JVal)) (s1 str) (i i64) (n i64) (bf f64) (bv jp/JVal)) -> (? jp/JVal)
-    (if (fx>= i n) bv
-      (let ((x (at xs i)))
-        (match x
-          ((jp/JObj em)
-           (let ((kv (obj-get em s1)))
-             (if (null kv) nil
-               (match kv
-                 ((jp/JFloat y0)
-                  (let ((y (as-f64 y0)))
-                    (cond ((not (f64= y y)) nil)
-                          ((f64< y bf) (plan-minby-flt xs s1 (fx+ i 1) n y x))
-                          (t (plan-minby-flt xs s1 (fx+ i 1) n bf bv)))))
-                 ((jp/JInt y)
-                  (if (or (fx< y -9007199254740992) (fx> y 9007199254740992)) nil
-                    (let ((fy (fx->f64 y))) (if (f64< fy bf) (plan-minby-flt xs s1 (fx+ i 1) n fy x) (plan-minby-flt xs s1 (fx+ i 1) n bf bv)))))
-                 (_ nil)))))
-          (_ nil)))))
-
-  ;; Entry for sort_by(arr, &s1)[0]: seeds unboxed plan-minby-flt / plan-minby-fx from xs[0].
-  (def- plan-minby-start ((xs (vec jp/JVal)) (s1 str) (n i64)) -> (? jp/JVal)
-    (let ((x0 (at xs 0)))
-      (match x0
+  ;; 6-register unboxed i64 min-key index loop for sort_by(arr, &s1)[0] (unpacked i/n for BCE, zero ADT param guard!).
+  (def- plan-minby-fx ((xs (vec jp/JVal)) (s1 str) (i i64) (n i64) (bk i64) (bi i64)) -> i64
+    (if (fx>= i n) bi
+      (match (at xs i)
         ((jp/JObj em)
          (let ((kv (obj-get em s1)))
-           (if (null kv) nil
+           (if (null kv) -1
              (match kv
-               ((jp/JFloat y0) (let ((y (as-f64 y0))) (if (f64= y y) (plan-minby-flt xs s1 1 n y x0) nil)))
-               ((jp/JInt y) (plan-minby-fx xs s1 1 n y x0))
-               (_ nil)))))
-        (_ nil))))
+               ((jp/JInt y) (if (fx< y bk) (plan-minby-fx xs s1 (fx+ i 1) n y i) (plan-minby-fx xs s1 (fx+ i 1) n bk bi)))
+               ((jp/JFloat y0)
+                (let ((y (as-f64 y0)))
+                  (if (and (f64= y y) (fx>= bk -9007199254740992) (fx<= bk 9007199254740992))
+                    (let ((bf (fx->f64 bk))) (if (f64< y bf) (plan-minby-flt xs s1 (fx+ i 1) n y i) (plan-minby-flt xs s1 (fx+ i 1) n bf bi)))
+                    -1)))
+               (_ -1)))))
+        (_ -1))))
+
+  ;; 5-GP+1-XMM unboxed f64 min-key index loop for sort_by(arr, &s1)[0] (unpacked i/n for BCE, zero ADT param guard!).
+  (def- plan-minby-flt ((xs (vec jp/JVal)) (s1 str) (i i64) (n i64) (bf f64) (bi i64)) -> i64
+    (if (fx>= i n) bi
+      (match (at xs i)
+        ((jp/JObj em)
+         (let ((kv (obj-get em s1)))
+           (if (null kv) -1
+             (match kv
+               ((jp/JFloat y0)
+                (let ((y (as-f64 y0)))
+                  (cond ((not (f64= y y)) -1)
+                        ((f64< y bf) (plan-minby-flt xs s1 (fx+ i 1) n y i))
+                        (t (plan-minby-flt xs s1 (fx+ i 1) n bf bi)))))
+               ((jp/JInt y)
+                (if (or (fx< y -9007199254740992) (fx> y 9007199254740992)) -1
+                  (let ((fy (fx->f64 y))) (if (f64< fy bf) (plan-minby-flt xs s1 (fx+ i 1) n fy i) (plan-minby-flt xs s1 (fx+ i 1) n bf bi)))))
+               (_ -1)))))
+        (_ -1))))
+
+  ;; Entry for sort_by(arr, &s1)[0]: seeds unboxed index-tracking plan-minby-flt / plan-minby-fx from xs[0].
+  (def- plan-minby-start ((xs (vec jp/JVal)) (s1 str) (n i64)) -> (? jp/JVal)
+    (match (at xs 0)
+      ((jp/JObj em)
+       (let ((kv (obj-get em s1)))
+         (if (null kv) nil
+           (let ((bi (match kv
+                       ((jp/JFloat y0) (let ((y (as-f64 y0))) (if (f64= y y) (plan-minby-flt xs s1 1 n y 0) -1)))
+                       ((jp/JInt y) (plan-minby-fx xs s1 1 n y 0))
+                       (_ -1))))
+             (if (fx< bi 0) nil (at xs bi))))))
+      (_ nil)))
 
   ;; Inline macro for cached (res/Ok (JInt n)) on 0..128 (avoids function call on hot sum/length/count queries).
   (defmacro ok-int-m (cx n)
@@ -1717,6 +1705,9 @@
                             ((3) (or (f64< x# y#) (f64= x# y#))) ((4) (f64> x# y#)) (else (or (f64> x# y#) (f64= x# y#)))) 1 0)))))
            (_ (ps/cmp-val-cold v# (fxand opp# 15)))))))
 
+  ;; Inline scalar predicate for JVal (true on JNull/JBool/JInt/JFloat/JStr/JBig; nil on JArr/JObj).
+  (defmacro jval-sc? (v) `(match ,v ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t)))
+
   ;; Hoisted single-pass filter+project for integer-literal predicates (f0 pre-hoisted in xmm; returns nil on bail).
   ;; inko packs i:18 | n:18 | k:2 | all-sc:1 | op1:4 (n < 262144).
   (def- plan-filter-1pass-i ((cx Cx) (xs (vec jp/JVal)) (s1 str) (s2 str) (i0 i64) (f0 f64) (inko i64)
@@ -1736,7 +1727,7 @@
                 (let ((pv (obj-get em s2)))
                   (if (or (null pv) (match pv ((jp/JNull) t) (_ nil)))
                     (plan-filter-1pass-i cx xs s1 s2 i0 f0 (fx+ inko 1) v0 v1 v2)
-                    (let* ((sc (and all-sc (match pv ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t))))
+                    (let* ((sc (and all-sc (jval-sc? pv)))
                            (ninko (fx+ (if sc inko (fxand inko -274877906945)) 68719476737)))
                       (case k
                         ((0) (plan-filter-1pass-i cx xs s1 s2 i0 f0 ninko pv v1 v2))
@@ -1764,8 +1755,7 @@
               (let ((pv (obj-get em s2)))
                 (if (or (null pv) (match pv ((jp/JNull) t) (_ nil)))
                   (plan-filter-wide-i cx xs s1 s2 i0 f0 op1 (fx+ i 1) n buf k cap all-sc)
-                  (let ((sc (and all-sc (match pv ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t)))))
-                    (plan-filter-wide-i cx xs s1 s2 i0 f0 op1 (fx+ i 1) n (put buf k pv) (fx+ k 1) cap sc)))))
+                  (plan-filter-wide-i cx xs s1 s2 i0 f0 op1 (fx+ i 1) n (put buf k pv) (fx+ k 1) cap (and all-sc (jval-sc? pv))))))
              (t (plan-filter-wide-i cx xs s1 s2 i0 f0 op1 (fx+ i 1) n buf k cap all-sc)))))
         (_ (if (fx= op1 1) nil (plan-filter-wide-i cx xs s1 s2 i0 f0 op1 (fx+ i 1) n buf k cap all-sc))))))
 
@@ -1798,187 +1788,158 @@
                  (t (plan-len-filter-1 p xs (fx+ i 1) n cnt)))))
         (_ (if (fx= (fxand (ps/jmplan-op1 p) 15) 1) -1 (plan-len-filter-1 p xs (fx+ i 1) n cnt))))))
 
-  ;; Evaluates one simple JmMHash child plan (tag 1 field1, tag 2 field2, tag 3 len-field) with shared s0 lookup.
-  (def- eval-mhash-kid ((cx Cx) (kp ps/JmPlan) (m (map str jp/JVal))) -> (? jp/JVal)
-    (let ((v1 (obj-get m (ps/jmplan-s0 kp))))
-      (case (ps/jmplan-tag kp)
-        ((1) (if (null v1) (cx-null cx) v1))
-        ((2) (if (null v1) (cx-null cx) (match v1 ((jp/JObj m2) (mget m2 (ps/jmplan-s1 kp) (cx-null cx))) (_ (cx-null cx)))))
-        (else (if (null v1) nil (match v1 ((jp/JArr xs) (int-jval cx (vec-len xs))) ((jp/JObj m2) (int-jval cx (obj-len m2))) (_ nil)))))))
+  ;; Inline macro evaluating one simple JmMHash child plan (tag 1 field1, tag 2 field2, tag 3 len-field) without call/union guard.
+  (defmacro mhash-kid-m (cx kp m)
+    `(let* ((kp# ,kp) (v1# (obj-get ,m (ps/jmplan-s0 kp#))))
+       (case (ps/jmplan-tag kp#)
+         ((1) (if (null v1#) (cx-null ,cx) v1#))
+         ((2) (if (null v1#) (cx-null ,cx)
+                (match v1# ((jp/JObj m2#) (let ((v2# (obj-get m2# (ps/jmplan-s1 kp#)))) (if (null v2#) (cx-null ,cx) v2#))) (_ (cx-null ,cx)))))
+         (else (if (null v1#) nil (match v1# ((jp/JArr xs#) (int-jval ,cx (vec-len xs#))) ((jp/JObj m2#) (int-jval ,cx (obj-len m2#))) (_ nil)))))))
 
   ;; Inline scalar fast path for ok-checked (avoids function call on JStr/JInt/JFloat/JBool/JNull).
-  (defmacro ok-fast (cx v)
-    `(let ((ov# ,v))
-       (if (match ov# ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t)) (res/Ok ov#) (ok-checked ,cx ov#))))
+  (defmacro ok-fast (cx v) `(let ((ov# ,v)) (if (jval-sc? ov#) (res/Ok ov#) (ok-checked ,cx ov#))))
 
   ;; Populates affine !map for a compiled JmMHash plan and returns Result directly (zero bind closure allocation).
-  (def- eval-mhash-plan ((cx Cx) (p ps/JmPlan) (doc jp/JVal) (ks (vec str)) (kids (vec ps/JmPlan)) (i i64) (n i64)
+  (def- eval-mhash-plan ((cx Cx) (p ps/JmPlan) (ks (vec str)) (kids (vec ps/JmPlan)) (i i64) (n i64)
                          (m (map str jp/JVal)) (acc (!map str jp/JVal)) (all-sc bool)) -> (res/Result jp/JVal str)
     (if (fx>= i n)
       (let ((obj (jp/JObj acc))) (if (and all-sc (fx<= (fx+ 1 n) (cx-max-nodes cx))) (res/Ok obj) (ok-checked cx obj)))
-      (let ((v (eval-mhash-kid cx (at kids i) m)))
-        (if (null v) (eval-ast cx (ps/jmplan-ast p) doc nil)
-          (eval-mhash-plan cx p doc ks kids (fx+ i 1) n m (put acc (at ks i) v)
-            (and all-sc (match v ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t))))))))
+      (let ((v (mhash-kid-m cx (at kids i) m)))
+        (if (null v) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)
+          (eval-mhash-plan cx p ks kids (fx+ i 1) n m (put acc (at ks i) v) (and all-sc (jval-sc? v)))))))
 
-  ;; Direct entry point for compiled JmMHash plans (tag 10), specializing 3-key hashes without recursion.
-  (def- eval-mhash-entry ((cx Cx) (p ps/JmPlan) (doc jp/JVal)) -> (res/Result jp/JVal str)
-    (match doc
-      ((jp/JObj m)
-       (let* ((ks (ps/jmplan-ks p)) (n (vec-len ks)) (kids (ps/jmplan-kids p)))
+  ;; Direct entry point for compiled JmMHash plans (tag 10), taking unwrapped JObj map m directly (zero JVal ADT entry guard!).
+  (def- eval-mhash-entry ((cx Cx) (p ps/JmPlan) (m (map str jp/JVal))) -> (res/Result jp/JVal str)
+    (let* ((ks (ps/jmplan-ks p)) (n (vec-len ks)) (kids (ps/jmplan-kids p)))
+      (cond
+        ((fx< (cx-max-steps cx) (fx+ 4 (fx* n 4))) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+        ((fx= n 3)
+         (let ((v0 (mhash-kid-m cx (at kids 0) m)) (v1 (mhash-kid-m cx (at kids 1) m)) (v2 (mhash-kid-m cx (at kids 2) m)))
+           (if (or (null v0) (null v1) (null v2)) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)
+             (let* (((m0 (!map str jp/JVal)) (make-map))
+                    ((m1 (!map str jp/JVal)) (put (put (put m0 (at ks 0) v0) (at ks 1) v1) (at ks 2) v2))
+                    (obj (jp/JObj m1)))
+               (if (and (fx<= 4 (cx-max-nodes cx)) (jval-sc? v0) (jval-sc? v1) (jval-sc? v2)) (res/Ok obj) (ok-checked cx obj))))))
+        (t (eval-mhash-plan cx p ks kids 0 n m (make-map) t)))))
+
+  ;; Evaluates tag 7/8/9/11 compiled plans on unwrapped JObj map m with one hoisted root lookup (s0).
+  (def- eval-plan-hi ((cx Cx) (p ps/JmPlan) (m (map str jp/JVal)) (tg i64)) -> (res/Result jp/JVal str)
+    (let ((ms (cx-max-steps cx)) (v (obj-get m (ps/jmplan-s0 p))))
+      (case tg
+        ((7)
+         (if (null v) (if (fx< ms 6) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil) (cx-ok-null cx))
+           (match v
+             ((jp/JArr xs)
+              (let ((n (vec-len xs)))
+                (cond
+                  ((fx= n 0) (if (fx< ms 6) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil) (cx-ok-empty cx)))
+                  ((fx< ms (fx+ 6 (fx* n 8))) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+                  (t (let* ((nl (cx-null cx)) (op1 (ps/jmplan-op1 p)) (i0 (ps/jmplan-i0 p))
+                            (rv (if (and (not (fx= (fxand op1 16) 0)) (fx< n 262144))
+                                  (plan-filter-1pass-i cx xs (ps/jmplan-s1 p) (ps/jmplan-s2 p) i0 (fx->f64 i0)
+                                    (fxor (fxshl n 18) (fxor (fxshl 1 38) (fxshl (fxand op1 15) 39))) nl nl nl)
+                                  nil)))
+                       (if (null rv) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil) rv))))))
+             (_ (if (fx< ms 6) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil) (cx-ok-null cx))))))
+        ((8)
+         (if (null v) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)
+           (match v
+             ((jp/JArr xs)
+              (let ((n (vec-len xs)))
+                (if (fx< ms (fx+ 8 (fx* n 14))) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)
+                  (let ((cnt (if (fx= (ps/jmplan-flags p) 1)
+                               (let ((o1 (ps/jmplan-op1 p)) (o2 (ps/jmplan-op2 p)))
+                                 (if (and (not (fx= (fxand o1 16) 0)) (not (fx= (fxand o2 16) 0)) (fx< n 262144))
+                                   (let ((i0 (ps/jmplan-i0 p)) (i1 (ps/jmplan-i1 p)))
+                                     (plan-len-filter-2i xs (fxshl n 18) (ps/jmplan-s1 p) (ps/jmplan-s2 p)
+                                       (fxor (fxand o1 15) (fxshl (fxand o2 15) 4)) i0 i1 (fx->f64 i0) (fx->f64 i1)))
+                                   -1))
+                               (plan-len-filter-1 p xs 0 n 0))))
+                    (if (fx< cnt 0) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil) (ok-int-m cx cnt))))))
+             (_ (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)))))
+        ((9)
          (cond
-           ((fx< (cx-max-steps cx) (fx+ 4 (fx* n 4))) (eval-ast cx (ps/jmplan-ast p) doc nil))
-           ((fx= n 3)
-            (let ((v0 (eval-mhash-kid cx (at kids 0) m)) (v1 (eval-mhash-kid cx (at kids 1) m)) (v2 (eval-mhash-kid cx (at kids 2) m)))
-              (if (or (null v0) (null v1) (null v2)) (eval-ast cx (ps/jmplan-ast p) doc nil)
-                (let* (((m0 (!map str jp/JVal)) (make-map))
-                       ((m1 (!map str jp/JVal)) (put (put (put m0 (at ks 0) v0) (at ks 1) v1) (at ks 2) v2))
-                       (obj (jp/JObj m1)))
-                  (if (and (fx<= 4 (cx-max-nodes cx))
-                           (match v0 ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t))
-                           (match v1 ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t))
-                           (match v2 ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t)))
-                    (res/Ok obj) (ok-checked cx obj))))))
-           (t (eval-mhash-plan cx p doc ks kids 0 n m (make-map) t)))))
-      (_ (eval-ast cx (ps/jmplan-ast p) doc nil))))
+           ((fx< ms 12) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+           ((or (null v) (not (truthy? v)))
+            (if (fx= (ps/jmplan-flags p) 1) (cx-ok-fls cx) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)))
+           (t
+            (match v
+              ((jp/JArr xs)
+               (let ((n (vec-len xs)))
+                 (cond ((fx< ms (fx+ 12 (fx* n 2))) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+                       ((elem-str? xs 0 n (ps/jmplan-s1 p)) (cx-ok-tru cx))
+                       (t (cx-ok-fls cx)))))
+              ((jp/JStr x)
+               (cond ((fx< ms (fx+ 12 (fxshr (string-length x) 6))) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+                     ((fx>= (string-find x (ps/jmplan-s1 p) 0) 0) (cx-ok-tru cx))
+                     (t (cx-ok-fls cx))))
+              (_ (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))))))
+        (else
+         (cond
+           ((fx< ms 16) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+           ((null v) (cx-ok-fls cx))
+           (t
+            (match v
+              ((jp/JStr s)
+               (if (not (str-same? s (ps/jmplan-s1 p))) (cx-ok-fls cx)
+                 (let ((c2 (cmp-val-fast-m (obj-get m (ps/jmplan-s2 p)) (ps/jmplan-op2 p) (ps/jmplan-i0 p) (ps/jmplan-f0 p))))
+                   (cond ((fx= c2 -1) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+                         ((fx= c2 -2) (cx-ok-null cx))
+                         ((fx= c2 1) (cx-ok-tru cx))
+                         (t (cx-ok-fls cx))))))
+              ((jp/JArr _) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+              ((jp/JObj _) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+              (_ (cx-ok-fls cx)))))))))
 
-  ;; Evaluates tag 7/8/9/11 compiled plans with one hoisted root lookup (s0) shared across all four tags.
-  (def- eval-plan-hi ((cx Cx) (p ps/JmPlan) (doc jp/JVal) (tg i64)) -> (res/Result jp/JVal str)
-    (let ((ms (cx-max-steps cx)))
-      (match doc
-        ((jp/JObj m)
-          (let ((v (obj-get m (ps/jmplan-s0 p))))
-            (case tg
-              ((7)
-               (if (null v)
-                 (if (fx< ms 6) (eval-ast cx (ps/jmplan-ast p) doc nil) (cx-ok-null cx))
-                 (match v
-                   ((jp/JArr xs)
-                    (let ((n (vec-len xs)))
-                      (cond
-                        ((fx= n 0) (if (fx< ms 6) (eval-ast cx (ps/jmplan-ast p) doc nil) (cx-ok-empty cx)))
-                        ((fx< ms (fx+ 6 (fx* n 8))) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                        (t (let* ((nl (cx-null cx)) (op1 (ps/jmplan-op1 p)) (i0 (ps/jmplan-i0 p))
-                                  (rv (if (and (not (fx= (fxand op1 16) 0)) (fx< n 262144))
-                                        (plan-filter-1pass-i cx xs (ps/jmplan-s1 p) (ps/jmplan-s2 p) i0 (fx->f64 i0)
-                                          (fxor (fxshl n 18) (fxor (fxshl 1 38) (fxshl (fxand op1 15) 39))) nl nl nl)
-                                        nil)))
-                             (if (null rv) (eval-ast cx (ps/jmplan-ast p) doc nil) rv))))))
-                   (_ (if (fx< ms 6) (eval-ast cx (ps/jmplan-ast p) doc nil) (cx-ok-null cx))))))
-              ((8)
-               (if (null v) (eval-ast cx (ps/jmplan-ast p) doc nil)
-                 (match v
-                   ((jp/JArr xs)
-                    (let ((n (vec-len xs)))
-                      (if (fx< ms (fx+ 8 (fx* n 14))) (eval-ast cx (ps/jmplan-ast p) doc nil)
-                        (let ((cnt (if (fx= (ps/jmplan-flags p) 1)
-                                     (let ((o1 (ps/jmplan-op1 p)) (o2 (ps/jmplan-op2 p)))
-                                       (if (and (not (fx= (fxand o1 16) 0)) (not (fx= (fxand o2 16) 0)) (fx< n 262144))
-                                         (let ((i0 (ps/jmplan-i0 p)) (i1 (ps/jmplan-i1 p)))
-                                           (plan-len-filter-2i xs (fxshl n 18) (ps/jmplan-s1 p) (ps/jmplan-s2 p)
-                                             (fxor (fxand o1 15) (fxshl (fxand o2 15) 4)) i0 i1 (fx->f64 i0) (fx->f64 i1)))
-                                         -1))
-                                     (plan-len-filter-1 p xs 0 n 0))))
-                          (if (fx< cnt 0) (eval-ast cx (ps/jmplan-ast p) doc nil) (ok-int-m cx cnt))))))
-                   (_ (eval-ast cx (ps/jmplan-ast p) doc nil)))))
-              ((9)
+  ;; Top-level compiled ps/JmPlan dispatcher for tags 1..6 on unwrapped JObj map m (zero JVal ADT entry guard!).
+  (def- eval-plan ((cx Cx) (p ps/JmPlan) (m (map str jp/JVal)) (tg i64)) -> (res/Result jp/JVal str)
+    (let ((ms (cx-max-steps cx)) (v (obj-get m (ps/jmplan-s0 p))))
+      (case tg
+        ((1) (cond ((fx< ms 2) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)) ((null v) (cx-ok-null cx)) (t (ok-fast cx v))))
+        ((2)
+         (cond
+           ((fx< ms 4) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+           ((null v) (cx-ok-null cx))
+           (t (match v ((jp/JObj m2) (let ((v2 (obj-get m2 (ps/jmplan-s1 p)))) (if (null v2) (cx-ok-null cx) (ok-fast cx v2)))) (_ (cx-ok-null cx))))))
+        ((3)
+         (if (or (fx< ms 4) (null v)) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)
+           (match v
+             ((jp/JArr xs) (ok-int-m cx (vec-len xs)))
+             ((jp/JObj m2) (ok-int-m cx (obj-len m2)))
+             ((jp/JStr x) (if (fx> (fx+ 2 (fxshr (string-length x) 6)) ms) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil) (ok-int-m cx (jpt/json-codepoints x))))
+             (_ (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)))))
+        ((4)
+         (if (null v) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)
+           (match v
+             ((jp/JArr xs)
+              (let ((n (vec-len xs)))
+                (if (fx< ms (fx+ 4 (fx* n 3))) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)
+                  (let ((rv (plan-sum-fx cx xs 0 n (ps/jmplan-s1 p) 0)))
+                    (if (null rv) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil) rv)))))
+             (_ (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)))))
+        ((5)
+         (if (null v) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)
+           (match v
+             ((jp/JArr xs)
+              (let ((n (vec-len xs)))
+                (if (fx< ms (fx+ 4 (fx* n 3))) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)
+                  (let ((rv (plan-ext-start xs (ps/jmplan-s1 p) 0 n (fx= (ps/jmplan-flags p) 1) (cx-null cx))))
+                    (if (null rv) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil) (res/Ok rv))))))
+             (_ (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)))))
+        (else
+         (if (null v) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)
+           (match v
+             ((jp/JArr xs)
+              (let ((n (vec-len xs)))
                 (cond
-                  ((fx< ms 12) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                  ((or (null v) (not (truthy? v)))
-                   (if (fx= (ps/jmplan-flags p) 1) (cx-ok-fls cx) (eval-ast cx (ps/jmplan-ast p) doc nil)))
-                  (t
-                   (match v
-                     ((jp/JArr xs)
-                      (let ((n (vec-len xs)))
-                        (cond ((fx< ms (fx+ 12 (fx* n 2))) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                              ((elem-str? xs 0 n (ps/jmplan-s1 p)) (cx-ok-tru cx))
-                              (t (cx-ok-fls cx)))))
-                     ((jp/JStr x)
-                      (cond ((fx< ms (fx+ 12 (fxshr (string-length x) 6))) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                            ((fx>= (string-find x (ps/jmplan-s1 p) 0) 0) (cx-ok-tru cx))
-                            (t (cx-ok-fls cx))))
-                     (_ (eval-ast cx (ps/jmplan-ast p) doc nil))))))
-              (else
-                (cond
-                  ((fx< ms 16) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                  ((null v) (cx-ok-fls cx))
-                  (t
-                   (match v
-                     ((jp/JStr s)
-                      (if (not (str-same? s (ps/jmplan-s1 p))) (cx-ok-fls cx)
-                        (let ((c2 (cmp-val-fast-m (obj-get m (ps/jmplan-s2 p)) (ps/jmplan-op2 p) (ps/jmplan-i0 p) (ps/jmplan-f0 p))))
-                          (cond ((fx= c2 -1) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                                ((fx= c2 -2) (cx-ok-null cx))
-                                ((fx= c2 1) (cx-ok-tru cx))
-                                (t (cx-ok-fls cx))))))
-                     ((jp/JArr _) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                     ((jp/JObj _) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                     (_ (cx-ok-fls cx)))))))))
-        (_ (if (and (fx= tg 11) (fx>= ms 16)) (cx-ok-fls cx) (eval-ast cx (ps/jmplan-ast p) doc nil))))))
-
-  ;; Top-level compiled ps/JmPlan dispatcher for tags 1..6 with one hoisted root lookup (s0) shared across all six tags.
-  (def- eval-plan ((cx Cx) (p ps/JmPlan) (doc jp/JVal) (tg i64)) -> (res/Result jp/JVal str)
-    (let ((ms (cx-max-steps cx)))
-      (match doc
-        ((jp/JObj m)
-          (let ((v (obj-get m (ps/jmplan-s0 p))))
-            (case tg
-              ((1)
-                (cond
-                  ((fx< ms 2) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                  ((null v) (cx-ok-null cx))
-                  (t (ok-fast cx v))))
-              ((2)
-                (cond
-                  ((fx< ms 4) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                  ((null v) (cx-ok-null cx))
-                  (t
-                   (match v
-                     ((jp/JObj m2) (let ((v2 (obj-get m2 (ps/jmplan-s1 p)))) (if (null v2) (cx-ok-null cx) (ok-fast cx v2))))
-                     (_ (cx-ok-null cx))))))
-              ((3)
-               (if (or (fx< ms 4) (null v)) (eval-ast cx (ps/jmplan-ast p) doc nil)
-                 (match v
-                   ((jp/JArr xs) (ok-int-m cx (vec-len xs)))
-                   ((jp/JObj m2) (ok-int-m cx (obj-len m2)))
-                   ((jp/JStr x)
-                    (if (fx> (fx+ 2 (fxshr (string-length x) 6)) ms) (eval-ast cx (ps/jmplan-ast p) doc nil) (ok-int-m cx (jpt/json-codepoints x))))
-                   (_ (eval-ast cx (ps/jmplan-ast p) doc nil)))))
-              ((4)
-               (if (null v) (eval-ast cx (ps/jmplan-ast p) doc nil)
-                 (match v
-                   ((jp/JArr xs)
-                    (let ((n (vec-len xs)))
-                      (if (fx< ms (fx+ 4 (fx* n 3))) (eval-ast cx (ps/jmplan-ast p) doc nil)
-                        (let ((rv (plan-sum-fx cx xs 0 n (ps/jmplan-s1 p) 0)))
-                          (if (null rv) (eval-ast cx (ps/jmplan-ast p) doc nil) rv)))))
-                   (_ (eval-ast cx (ps/jmplan-ast p) doc nil)))))
-              ((5)
-               (if (null v) (eval-ast cx (ps/jmplan-ast p) doc nil)
-                 (match v
-                   ((jp/JArr xs)
-                    (let ((n (vec-len xs)))
-                      (if (fx< ms (fx+ 4 (fx* n 3))) (eval-ast cx (ps/jmplan-ast p) doc nil)
-                        (let ((rv (plan-ext-start xs (ps/jmplan-s1 p) 0 n (fx= (ps/jmplan-flags p) 1) (cx-null cx))))
-                          (if (null rv) (eval-ast cx (ps/jmplan-ast p) doc nil) (res/Ok rv))))))
-                   (_ (eval-ast cx (ps/jmplan-ast p) doc nil)))))
-              (else
-               (if (null v) (eval-ast cx (ps/jmplan-ast p) doc nil)
-                 (match v
-                   ((jp/JArr xs)
-                    (let ((n (vec-len xs)))
-                      (cond
-                        ((fx= n 0) (if (fx< ms 6) (eval-ast cx (ps/jmplan-ast p) doc nil) (cx-ok-null cx)))
-                        ((fx< ms (fx+ 10 (fx* n (fx+ 3 (log2 n 0))))) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                        (t (let ((best (plan-minby-start xs (ps/jmplan-s1 p) n)))
-                             (cond
-                               ((null best) (eval-ast cx (ps/jmplan-ast p) doc nil))
-                               ((fx= (ps/jmplan-flags p) 0) (ok-fast cx best))
-                               (t (match best
-                                    ((jp/JObj bm) (let ((v2 (obj-get bm (ps/jmplan-s2 p)))) (if (null v2) (cx-ok-null cx) (ok-fast cx v2))))
-                                    (_ (cx-ok-null cx))))))))))
-                   (_ (eval-ast cx (ps/jmplan-ast p) doc nil))))))))
-        (_ (case tg
-             ((1) (if (fx< ms 2) (eval-ast cx (ps/jmplan-ast p) doc nil) (cx-ok-null cx)))
-             ((2) (if (fx< ms 4) (eval-ast cx (ps/jmplan-ast p) doc nil) (cx-ok-null cx)))
-             (else (eval-ast cx (ps/jmplan-ast p) doc nil))))))))
+                  ((fx= n 0) (if (fx< ms 6) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil) (cx-ok-null cx)))
+                  ((fx< ms (fx+ 10 (fx* n (fx+ 3 (ps/jp-log2 n 0))))) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+                  (t (let ((best (plan-minby-start xs (ps/jmplan-s1 p) n)))
+                       (cond
+                         ((null best) (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil))
+                         ((fx= (ps/jmplan-flags p) 0) (ok-fast cx best))
+                         (t (match best
+                              ((jp/JObj bm) (let ((v2 (obj-get bm (ps/jmplan-s2 p)))) (if (null v2) (cx-ok-null cx) (ok-fast cx v2))))
+                              (_ (cx-ok-null cx))))))))))
+             (_ (eval-ast cx (ps/jmplan-ast p) (jp/JObj m) nil)))))))))
