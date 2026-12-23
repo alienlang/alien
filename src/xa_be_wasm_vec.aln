@@ -1301,7 +1301,7 @@
       "l.eq" "l.ne" "l.lt" "l.le" "l.gt" "l.ge" "l.ult" "l.ule" "l.ugt" "l.uge"
       "l.shl" "l.shr" "l.sar" "l.not" "l.neg" "l.clz" "l.ctz" "l.popcnt"
       "l.zext" "l.sext" "l.trunc" "l.bitcast"
-      "l.fadd" "l.fsub" "l.fmul" "l.fdiv" "l.fsqrt" "l.ffloor" "l.fceil" "l.ftrunc" "l.cvt.f64.i64" "l.cvt.f32.f64" "l.cvt.f64.f32"
+      "l.fadd" "l.fsub" "l.fmul" "l.fdiv" "l.fsqrt" "l.fneg" "l.fabs" "l.ffloor" "l.fceil" "l.ftrunc" "l.cvt.f64.i64" "l.cvt.f32.f64" "l.cvt.f64.f32"
       "l.tag" "l.addr" "l.fix.word" "l.val.bits" "l.ptr.to.i64" "l.i64.to.ptr" "l.val.from.i64" "h.refine"
       "l.select" "l.rotr32" "l.alloca" "l.sym.addr"
       "v.add" "v.sub" "v.mul" "v.div" "v.sqrt" "v.min" "v.max" "v.umin" "v.umax" "v.uadd.sat" "v.usub.sat" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt" "v.select")
@@ -2357,49 +2357,6 @@
         ((and unr (or (equal nm "rt_wasm_static_str_t") (equal nm "rt_wasm_static_sym_t")))
          (xa-be-wasm-shake-own-data (xa-be-wasm-drop-n xs 5) ref-final has-thunks compact-p acc))
         (t (xa-be-wasm-shake-own-data (cdr xs) ref-final has-thunks compact-p (cons x acc)))))))
-;; Body of rt_wasm_host_return(target_rec: i64): cold recovery when a host import returns with `$act != 2` or
-;; `$imp_rec != target_rec` (a re-entered export trapped or unwound through a nested host JS exception). Walks the
-;; `$imp_rec` chain to the outermost abandoned record above `target_rec`, restores its saved state, poisons busy
-;; handles, and sets `$act = 1`.
-(def xa-be-wasm-host-return-body (mc)
-  (let ((tg-p (xa-be-wasm-has-tg-p mc))
-        (try-p (xa-be-wasm-uses-try-p mc))
-        (scr56 (+ (xa-be-wasm-scratch mc) 56))
-        (scr60 (+ (xa-be-wasm-scratch mc) 60))
-        (scr72 (+ (xa-be-wasm-scratch mc) 72)))
-    (xa-be-wasm-asm nil
-      (call-fn "rt_wasm_sync_memlim" mc)
-      (gget (xa-be-wasm-g-imp-rec)) (ltee 3) (i64 0) (op 82)
-      (lget 3) (lget 0) (op 82) (op 113)
-      (if 64)
-      (xa-obj-wasm-block 64) (xa-obj-wasm-loop 64)
-      (lget 3) (op 167) (mem 41 3 0) (ltee 4)
-      (lget 0) (op 81) (lget 4) (op 80) (op 114)
-      (xa-obj-wasm-br-if 1)
-      (lget 4) (lset 3) (br 0)
-      (end) (end)
-      (lget 3) (gset (xa-be-wasm-g-imp-rec))
-      (xa-be-wasm-restore-imp-rec-at 1 2 mc)
-      (xa-be-wasm-poison-busy-handles mc)
-      (xa-be-wasm-acc-append
-        (if try-p
-          (xa-be-wasm-asm nil
-            (i32 scr56) (lget 1) (mem 40 2 40) (mem 54 2 0)
-            (i32 scr60) (lget 1) (mem 40 2 44) (mem 54 2 0)
-            (i32 scr72) (lget 1) (mem 41 3 64) (mem 55 3 0))
-          nil))
-      (xa-be-wasm-acc-append
-        (if tg-p
-          (xa-be-wasm-asm nil
-            (lget 1) (mem 41 3 48) (gset (xa-be-wasm-g-tg-ssp))
-            (lget 1) (mem 41 3 56) (gset (xa-be-wasm-g-tg-state)))
-          nil))
-      (lget 1) (mem 41 3 0) (gset (xa-be-wasm-g-imp-rec))
-      (lget 1) (op 173) (i64 (xa-be-wasm-host-rec-size-mc mc)) (op 124) (gset (xa-be-wasm-g-ssp))
-      (else)
-      (xa-be-wasm-poison-busy-handles mc)
-      (end)
-      (gget (xa-be-wasm-g-imp-rec)) (op 167) (i32 1) (op 114) (gset (xa-be-wasm-g-act)))))
 ;; True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`).
 (def- xa-be-wasm-ctc-safe-callee-p (cn)
   (and (stringp cn)
