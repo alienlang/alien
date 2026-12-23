@@ -31,10 +31,6 @@
   ;; Exact IEEE-754 bit encoding and decoding via native f64->bits / bits->f64
   ;; ---------------------------------------------------------------------------
 
-  ;; Narrows a fixnum-safe u64 result (< 2^60) to i64 with zero runtime cost under --strict-types.
-  (defmacro u64->fx (v)
-    `(let ((x# ,v)) (if (fixnump x#) x# 0)))
-
   ;; Rounds sig53 right by shift bits (1 <= shift <= 53) using exact IEEE round-to-nearest-even.
   (def- rne-shift-sig53 ((sig53 i64) (shift i64)) -> i64
     (let* ((q (fxshr sig53 shift))
@@ -57,8 +53,10 @@
       ((fx< (len tag) 0) (f64-to-bits-impl x tag))
       ((not (f64= x x)) (pair-i64-id (cons 0 2146959360) ""))
       (t
-       (let ((b (f64->bits x)))
-         (pair-i64-id (cons (u64->fx (u64-and b 4294967295)) (u64->fx (u64-shr b 32))) "")))))
+       (let* ((b (f64->bits x))
+              (lo0 (u64-and b 4294967295))
+              (hi0 (u64-shr b 32)))
+         (pair-i64-id (cons (if (fixnump lo0) lo0 0) (if (fixnump hi0) hi0 0)) "")))))
 
   ;; Encodes an f64 into IEEE-754 binary64 bits as (lo32 . hi32); canonical quiet NaN is (0 . 0x7ff80000).
   (def f64-to-bits ((x f64)) -> (pair i64 i64)
@@ -77,9 +75,12 @@
     (if (fx< (len tag) 0)
       (encode-ieee-rne x eb mb tag)
       (let* ((b (f64->bits x))
-             (sign (fxshl (u64->fx (u64-shr b 63)) (fx+ eb mb)))
-             (exp11 (u64->fx (u64-and (u64-shr b 52) 2047)))
-             (mant52 (u64->fx (u64-and b 4503599627370495)))
+             (s0 (u64-shr b 63))
+             (sign (fxshl (if (fixnump s0) s0 0) (fx+ eb mb)))
+             (e0 (u64-and (u64-shr b 52) 2047))
+             (exp11 (if (fixnump e0) e0 0))
+             (m0 (u64-and b 4503599627370495))
+             (mant52 (if (fixnump m0) m0 0))
              (exp-mask (fx- (fxshl 1 eb) 1))
              (inf-bits (fxshl exp-mask mb))
              (bias (fxshr exp-mask 1))
