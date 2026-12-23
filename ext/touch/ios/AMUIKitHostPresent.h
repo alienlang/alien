@@ -311,14 +311,9 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
                                     }];
           UISheetPresentationControllerDetent *medDetent =
               [UISheetPresentationControllerDetent mediumDetent];
-          if (n.sheetDetent == AM_SHEET_DETENT_MEDIUM) {
-            sp.detents = @[medDetent];
-          } else if (n.sheetDetent == AM_SHEET_DETENT_MEDIUM_AND_LARGE) {
-            sp.detents = @[medDetent, largeDetent];
-            sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
-          } else {
-            sp.detents = @[largeDetent];
-          }
+          int64_t dm = am_uikit_s_ui_enum(6, n.sheetDetent); /* Typed Alien-S: 1 medium | 2 large | 4 select medium */
+          sp.detents = dm == 1 ? @[medDetent] : dm == 2 ? @[largeDetent] : @[medDetent, largeDetent];
+          if (dm & 4) sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
           sp.prefersGrabberVisible = YES;
         }
         UIViewController *presenter = vc;
@@ -429,35 +424,6 @@ static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq,
   vc.suppressCallbacks = wasSuppressed;
   return AM_OK;
 }
-/* Pack (fid,fw,fs) into a single 64-bit key. fid and fw are 16-bit; fs is
- * 32-bit, so the tuple fits with zero collisions. */
-static NSNumber *measureAttrKey(uint16_t fid, uint16_t fw, int32_t fs) {
-  uint64_t k = ((uint64_t)fid << 48) | ((uint64_t)fw << 32) | (uint32_t)fs;
-  return @(k);
-}
-
-/* Build or reuse the cached (font, attributes-dict) bag for one
- * (fid,fw,fs) tuple. Called exclusively from ui_measure which runs on the
- * owner (main) thread; NSCache is internally synchronized, but we never
- * race the lookup+insert against a concurrent flush because flushing is
- * also main-thread-only. */
-static NSDictionary<NSAttributedStringKey, id> *
-measureAttrsFor(AMUIKitViewController *vc, uint16_t fid, uint16_t fw,
-                int32_t fs) {
-  NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *cache =
-      vc.measureAttrCache;
-  NSNumber *key = measureAttrKey(fid, fw, fs);
-  NSDictionary<NSAttributedStringKey, id> *attrs = [cache objectForKey:key];
-  if (attrs)
-    return attrs;
-  CGFloat scaled =
-      [[UIFontMetrics defaultMetrics] scaledValueForValue:pt(fs)];
-  UIFont *font = [UIFont systemFontOfSize:scaled weight:weight(fw)];
-  attrs = @{NSFontAttributeName : font};
-  [cache setObject:attrs forKey:key];
-  return attrs;
-}
-
 /* Wave 26D: Apply AM_PROP_INPUT_TYPE / AM_PROP_RETURN_KEY / AM_PROP_FOCUSED to UITextField. */
 static void applyTextFieldFormProp(AMUIKitNode *n, uint16_t p, int32_t x) {
   if (n.kind != AM_VIEW_TEXT_FIELD || ![n.view isKindOfClass:[UITextField class]]) return;
