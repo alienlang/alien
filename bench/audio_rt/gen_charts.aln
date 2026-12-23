@@ -23,16 +23,9 @@
     (make-theme "#0d1117" "#161b22" "#30363d" "#f0f6fc" "#8b949e" "#3fb950" "#58a6ff" "#21262d" "#1f3d2b" "#56d364")
     (make-theme "#ffffff" "#f6f8fa" "#d0d7de" "#1f2328" "#59636e" "#1a7f37" "#0969da" "#eaeef2" "#dafbe1" "#116329")))
 
-;; XML-escape `<`, `>`, `&`, `"` in SVG text nodes.
-(def- xml-esc-loop ((t0 str) (i i64) (n i64) (acc str)) -> str
-  (if (fx>= i n) acc
-    (let ((b (byte t0 i)))
-      (xml-esc-loop t0 (fx+ i 1) n
-        (cat acc (cond ((fx= b 38) "&amp;") ((fx= b 60) "&lt;") ((fx= b 62) "&gt;")
-                       ((fx= b 34) "&quot;") (t (sub t0 i (fx+ i 1)))))))))
-
-;; Escape XML special characters for safe SVG text interpolation.
-(def- xml-esc ((t0 str)) -> str (xml-esc-loop t0 0 (len t0) ""))
+;; Escape XML special characters, replacing ampersands before creating other entities.
+(def- xml-esc ((txt str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all (s/replace-all txt "&" "&amp;") "<" "&lt;") ">" "&gt;") "\"" "&quot;"))
 
 ;; Format non-negative f64 with 2 decimal places (`x.yy`).
 (def- fmt2 ((x f64)) -> str
@@ -79,6 +72,10 @@
       "  <rect x=\"16\" y=\"" (str y2) "\" width=\"" (str bw2) "\" height=\"16\" rx=\"4\" fill=\"" (theme-bar2 th) "\"/>\n"
       "  <text x=\"228\" y=\"" (str (fx+ y2 13)) "\" font-size=\"14.5\" fill=\"" (theme-muted th) "\">" (xml-esc l2) ": " (fmt2 v2) " " (xml-esc unit) "</text>\n")))
 
+;; Render two latency bars with their speedup ratio.
+(def- speed-row ((th Theme) (y i64) (title str) (l1 str) (v1 f64) (l2 str) (v2 f64) (suffix str)) -> str
+  (svg-row th y title l1 v1 l2 v2 (f64* v2 1.1) "us" (cat (fmt2 (f64/ v2 v1)) "x" suffix)))
+
 ;; Find entry matching `("workload" == wl, "arm" == arm)` in decoded JSON result vector `arr`.
 (def- find-res-loop ((arr (vec any)) (i i64) (n i64) (wl str) (arm str)) -> (map str any)
   (cond
@@ -92,6 +89,20 @@
 (def- find-us ((arr (vec any)) (wl str) (arm str)) -> f64
   (let ((v (sj/jget-f64 (find-res-loop arr 0 (len arr) wl arm) "us_median" 0.0)))
     (if (f64> v 0.0) v (error (cat "gen_charts: invalid us_median for " wl "/" arm)))))
+
+;; Render an escaped caption in the theme's muted color.
+(def- caption ((th Theme) (y i64) (text str)) -> str
+  (cat "  <text x=\"16\" y=\"" (str y) "\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">" (xml-esc text) "</text>\n"))
+
+;; Open an accessible themed SVG with its title, subtitle, and note.
+(def- svg-header ((th Theme) (height i64) (label str) (title str) (subtitle str) (note str)) -> str
+  (let ((h (str height)))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 " h "\" width=\"390\" height=\"" h
+         "\" role=\"img\" aria-label=\"" (xml-esc label) "\">\n"
+         "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
+         "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"" h "\" rx=\"12\" fill=\"" (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
+         "  <text x=\"16\" y=\"30\" font-size=\"18.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">" (xml-esc title) "</text>\n"
+         (caption th 51 subtitle) (caption th 69 note))))
 
 ;; Render Apple M4 Pro `[MAC]` Direct NEON vs JUCE 8.0.6 chart directly from parsed `results_mac_a64.json`.
 (def- render-mac-svg ((dark-p bool) (mac-doc (map str any))) -> str
@@ -110,18 +121,15 @@
          (n3 (find-us nr "W3_synth64" "alien_a64_neon"))
          (j3 (find-us jr "W3_synth64" "juce_8_0_6")))
     (cat
-      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 526\" width=\"390\" height=\"526\" role=\"img\" aria-label=\"Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6\">\n"
-      "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
-      "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"526\" rx=\"12\" fill=\"" (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
-      "  <text x=\"16\" y=\"30\" font-size=\"18.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">Alien Audio DSP: Apple M4 Pro [MAC]</text>\n"
-      "  <text x=\"16\" y=\"51\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Direct NEON Mach-O vs JUCE 8.0.6 (48 kHz, 128 fr)</text>\n"
-      "  <text x=\"16\" y=\"69\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Lower us/block is faster; 0-ULP vs reference</text>\n"
-      (svg-row th 88 "W1 Biquad8 (8-sec IIR)" "NEON" n1 "JUCE" j1 (f64* j1 1.1) "us" (cat (fmt2 (f64/ j1 n1)) "x vs JUCE"))
-      (svg-row th 170 "W2 SVF16 (16 filters)" "NEON" n2 "JUCE" j2 (f64* j2 1.1) "us" (cat (fmt2 (f64/ j2 n2)) "x vs JUCE"))
-      (svg-row th 252 "W5 Stereo Freeverb" "NEON" n5 "JUCE" j5 (f64* j5 1.1) "us" (cat (fmt2 (f64/ j5 n5)) "x vs JUCE"))
-      (svg-row th 334 "W6 Comp + Limiter" "NEON" n6 "JUCE" j6 (f64* j6 1.1) "us" (cat (fmt2 (f64/ j6 n6)) "x vs JUCE"))
+      (svg-header th 526 "Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6"
+                  "Alien Audio DSP: Apple M4 Pro [MAC]" "Direct NEON Mach-O vs JUCE 8.0.6 (48 kHz, 128 fr)"
+                  "Lower us/block is faster; 0-ULP vs reference")
+      (speed-row th 88 "W1 Biquad8 (8-sec IIR)" "NEON" n1 "JUCE" j1 " vs JUCE")
+      (speed-row th 170 "W2 SVF16 (16 filters)" "NEON" n2 "JUCE" j2 " vs JUCE")
+      (speed-row th 252 "W5 Stereo Freeverb" "NEON" n5 "JUCE" j5 " vs JUCE")
+      (speed-row th 334 "W6 Comp + Limiter" "NEON" n6 "JUCE" j6 " vs JUCE")
       (svg-row th 416 "W3 Synth64 (64-voice)" "NEON" n3 "JUCE" j3 (f64* n3 1.1) "us" (cat (fmt2 (f64/ 2666.67 n3)) "x RT"))
-      "  <text x=\"16\" y=\"510\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: bench/audio_rt/results_mac_a64.json</text>\n"
+      (caption th 510 "Source: bench/audio_rt/results_mac_a64.json")
       "</svg>\n")))
 
 ;; Render Wave 4 & Wave 5 Voice/Spectral chart directly from parsed `results_w45.json`.
@@ -151,19 +159,16 @@
                  t
                  (error "gen_charts: missing or non-positive results_w45.json timing/quality metrics"))))
     (cat
-      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 462\" width=\"390\" height=\"462\" role=\"img\" aria-label=\"Alien Audio DSP Voice and Spectral Performance\">\n"
-      "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
-      "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"462\" rx=\"12\" fill=\"" (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
-      "  <text x=\"16\" y=\"30\" font-size=\"18.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">Alien Audio DSP: Spectral &amp; Voice</text>\n"
-      "  <text x=\"16\" y=\"51\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">C11 [LINUX] vs WebRTC 1.3 / Wasm [ENGINE]</text>\n"
-      "  <text x=\"16\" y=\"69\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">W9 Speech AEC: " (fmt2 erle-s) " dB ERLE, " (fmt2 dt-s) " dB DT</text>\n"
-      (svg-row th 88 "W9 AEC vs AEC3 (10 ms)" "Alien" a9s "AEC3" r9s (f64* r9s 1.1) "us" (cat (fmt2 (f64/ r9s a9s)) "x AEC3"))
-      (svg-row th 170 "W8 NS 16 kHz (10 ms)" "Alien" a8 "WebRTC" r8 (f64* r8 1.1) "us" (cat (fmt2 (f64/ r8 a8)) "x WebRTC"))
-      (svg-row th 252 "W10b Voice 16k (10 ms)" "Alien" a10 "WebRTC" r10 (f64* r10 1.1) "us" (cat (fmt2 (f64/ r10 a10)) "x WebRTC"))
+      (svg-header th 462 "Alien Audio DSP Voice and Spectral Performance"
+                  "Alien Audio DSP: Spectral & Voice" "C11 [LINUX] vs WebRTC 1.3 / Wasm [ENGINE]"
+                  (cat "W9 Speech AEC: " (fmt2 erle-s) " dB ERLE, " (fmt2 dt-s) " dB DT"))
+      (speed-row th 88 "W9 AEC vs AEC3 (10 ms)" "Alien" a9s "AEC3" r9s " AEC3")
+      (speed-row th 170 "W8 NS 16 kHz (10 ms)" "Alien" a8 "WebRTC" r8 " WebRTC")
+      (speed-row th 252 "W10b Voice 16k (10 ms)" "Alien" a10 "WebRTC" r10 " WebRTC")
       (svg-row th 334 "W4 1s Stereo Conv" "C11" a4 "Wasm" m4 (f64* vmax4 1.1) "us"
                (cat (fmt0 (f64/ b4 a4)) "x / " (fmt0 (f64/ b4 m4)) "x RT"))
-      "  <text x=\"16\" y=\"426\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">W5 Freeverb: " (fmt2 a5) "/" (fmt2 m5) " us (C11/Wasm)</text>\n"
-      "  <text x=\"16\" y=\"446\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: bench/audio_rt/results_w45.json</text>\n"
+      (caption th 426 (cat "W5 Freeverb: " (fmt2 a5) "/" (fmt2 m5) " us (C11/Wasm)"))
+      (caption th 446 "Source: bench/audio_rt/results_w45.json")
       "</svg>\n")))
 
 ;; Render Phase 3 Neural Speech Enhancer (`W8b_neural_ns` vs `xiph/rnnoise`) & Opus DSP (`libopus 1.5.2`) chart
@@ -190,18 +195,15 @@
                  t
                  (error "gen_charts: missing or non-positive phase3_linux_x64 / phase3_mac_a64 metrics"))))
     (cat
-      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 526\" width=\"390\" height=\"526\" role=\"img\" aria-label=\"Alien Audio DSP Neural RNNoise and Opus SIMD Performance\">\n"
-      "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
-      "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"526\" rx=\"12\" fill=\"" (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
-      "  <text x=\"16\" y=\"30\" font-size=\"18.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">Alien Audio DSP: Neural &amp; Opus</text>\n"
-      "  <text x=\"16\" y=\"51\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">W8b Neural NS vs xiph/rnnoise &amp; Opus vs libopus</text>\n"
-      "  <text x=\"16\" y=\"69\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">48 kHz real-time; lower us/frame is faster</text>\n"
-      (svg-row th 88 "RNNoise x64 Direct AVX2" "Alien" lx64 "xiph C" lxc (f64* lxc 1.1) "us" (cat (fmt2 (f64/ lxc lx64)) "x vs C"))
-      (svg-row th 170 "RNNoise Linux C11" "Alien" lc11 "xiph C" lxc (f64* lxc 1.1) "us" (cat (fmt2 (f64/ lxc lc11)) "x vs C"))
-      (svg-row th 252 "RNNoise Browser Wasm32" "Wasm" lwsm "xiph C" lxc (f64* lxc 1.1) "us" (cat (fmt2 (f64/ lxc lwsm)) "x vs C"))
-      (svg-row th 334 "RNNoise M4 Pro NEON" "NEON" ma64 "xiph C" mc (f64* mc 1.1) "us" (cat (fmt2 (f64/ mc ma64)) "x vs C"))
-      (svg-row th 416 "Opus SILK 16k Resamp" "x64" ox64 "libopus" olib (f64* olib 1.1) "us" (cat (fmt2 (f64/ olib ox64)) "x libopus"))
-      "  <text x=\"16\" y=\"510\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: bench/audio_rt/results*.json (83.1 dB SNR)</text>\n"
+      (svg-header th 526 "Alien Audio DSP Neural RNNoise and Opus SIMD Performance"
+                  "Alien Audio DSP: Neural & Opus" "W8b Neural NS vs xiph/rnnoise & Opus vs libopus"
+                  "48 kHz real-time; lower us/frame is faster")
+      (speed-row th 88 "RNNoise x64 Direct AVX2" "Alien" lx64 "xiph C" lxc " vs C")
+      (speed-row th 170 "RNNoise Linux C11" "Alien" lc11 "xiph C" lxc " vs C")
+      (speed-row th 252 "RNNoise Browser Wasm32" "Wasm" lwsm "xiph C" lxc " vs C")
+      (speed-row th 334 "RNNoise M4 Pro NEON" "NEON" ma64 "xiph C" mc " vs C")
+      (speed-row th 416 "Opus SILK 16k Resamp" "x64" ox64 "libopus" olib " libopus")
+      (caption th 510 "Source: bench/audio_rt/results*.json (83.1 dB SNR)")
       "</svg>\n")))
 
 ;; Write or check one SVG file at `path`.
