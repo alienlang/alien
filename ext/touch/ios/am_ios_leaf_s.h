@@ -70,6 +70,10 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_cost(double w, double h, double scale)
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_q4_vec(const double *in, uint32_t *out, int64_t n);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_scroll_sample(int64_t *st);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_rgba_unit(int64_t rgba, double *out);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_style(int64_t id, int64_t dark, double *out);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_out(const uint32_t *rec, uint16_t *hs, int64_t *st, uint32_t *xf, double *dv);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_kind_bits(int64_t k);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_gate(const uint8_t *d_base, int64_t d_len, int64_t mode, int64_t a, int64_t b);
 #ifdef __cplusplus
 }
 #endif
