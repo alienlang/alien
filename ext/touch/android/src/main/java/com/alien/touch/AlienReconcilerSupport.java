@@ -285,26 +285,4 @@ final class AlienReconcilerSupport {
             }
         }
     }
-
-    static AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> validateAndStageNativeStrProp(
-            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
-            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
-            int opCount, AlienViewReconciler.ShadowNode node, long nodeId, int propId, String decoded) {
-        /* am_and_s_ambp already enforced the ASCII-id grammar and the config byte cap / NUL ban on the wire. */
-        if (propId == AmProtocol.PROP_NATIVE_KIND) {
-            if (node.kind != AmProtocol.VIEW_NATIVE
-                    || (!node.nativeKind.isEmpty() && !node.nativeKind.equals(decoded))) {
-                throw new AlienViewReconciler.PatchValidationException("OP_SET_PROP_STR: invalid PROP_NATIVE_KIND on node " + nodeId);
-            }
-            if (node.nativeKind.isEmpty()) {
-                if (stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode>(Math.min(opCount + 4, 64));
-                requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_STR").nativeKind = decoded;
-            }
-        } else if (propId == AmProtocol.PROP_NATIVE_CONFIG) {
-            if (node.kind != AmProtocol.VIEW_NATIVE) {
-                throw new AlienViewReconciler.PatchValidationException("OP_SET_PROP_STR: invalid PROP_NATIVE_CONFIG on node " + nodeId);
-            }
-        }
-        return stagedNodes;
-    }
 }

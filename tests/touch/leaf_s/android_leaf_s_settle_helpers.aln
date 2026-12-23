@@ -82,7 +82,7 @@
       "  /* Every op 27 verdict carries the valid bit (kind-0 create probe, rollover, INVALID flag words); an op\n"
       "   * the dispatcher does not know returns 0, the stale prebuilt leaf case the host rejects. */\n"
       "  CHK(SETTLE(0, 0, 0, 0, 0, 0, 0) == SV(0, 0) && VALID(SETTLE(4 | 1024, 0, 5, 5, 6, 2, 4)) &&\n"
-      "      VALID(SETTLE(-1, 0, 0, 0, 0, 0, 0)) && am_and_s_scalar(30, 0, 0, 0, 0, 0, 0, 0) == 0, 540);\n"
+      "      VALID(SETTLE(-1, 0, 0, 0, 0, 0, 0)) && am_and_s_scalar(32, 0, 0, 0, 0, 0, 0, 0) == 0, 540);\n"
       "  /* An OK rollover reset turn reports the edit STALE_EVENT. */\n"
       "  CHK((int32_t)SETTLE(4 | 1024, 0, 5, 5, 6, 2, 4) == -102 &&\n"
       "      (int32_t)SETTLE(4 | 1024, -3, 5, 5, 6, 2, 4) == -3, 541);\n"

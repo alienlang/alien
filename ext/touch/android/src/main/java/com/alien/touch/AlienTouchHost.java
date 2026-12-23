@@ -85,6 +85,7 @@ public final class AlienTouchHost implements AutoCloseable {
         }
         trackPlan(0, 0, 0L, 0L);
         AlienViewReconciler.scrollOk(0, 0, 0, 0, 0, 0, 0);
+        AlienViewReconciler.stagePlan(0, profile, 0, 0, 0, 0, 0);
         this.instanceGen = NEXT_INSTANCE_GEN.getAndIncrement();
         this.deepLinkQueue = new AlienDeepLinkQueue(this.instanceGen, null);
         this.ownerThread = Thread.currentThread();

@@ -253,7 +253,7 @@
       (return 9))
     (return 0)))
 
-;; Wave 3 Pass-1 prop staging policy (AlienViewReconciler.PatchCtx.stageWave3) for mode 0 SET_PROP_I32 of value val,
+;; Wave 3 Pass-1 prop staging policy (also used by am_and_s_stage) for mode 0 SET_PROP_I32 of value val,
 ;; 1 SET_PROP_STR or 2 UNSET_PROP of prop on a node of view kind: 0 when prop is not a Wave 3 prop of that op, 1 << 40 |
 ;; reason when the kind cannot take it (1 IMAGE prop on a non-IMAGE node, 2 PROP_REFRESHING on a non-scroll node),
 ;; else 1 << 32 | the i32 to stage (val, the prop default when unsetting, 0 for a string prop).
@@ -436,6 +436,30 @@
          (y i64 (call-leaf am_and_s_clamp target 0 (if (> limit 0) limit 0))))
     (return (if (and (= kind 9) (= seq jump) (= y restore)) 1025 1024))))
 
+;; Plan a wire-validated SET_I32 / SET_STR / UNSET (mode 0/1/2). Prior is checked on toggles, content height
+;; on scroll views. Native kind state: empty 0, same 1, different 2. High word: valid 1024, write 1, Wave 3
+;; candidate 2, reject 256. Low word: staged int or error (1/2 Wave 3, 3 text unset, 4/5 native kind/config).
+(def am_and_s_stage ((mode i64) (profile i64) (kind i64) (prop i64) (val i64) (prior i64) (native i64)) -> i64
+  (let ((skip i64 (shl 1024 32)) (v i64 (if (= mode 0) val 0)))
+    (if (or (< mode 0) (> mode 2) (< profile 0) (> profile 2)) (return skip))
+    (if (and (= kind 6) (or (= prop 13) (= prop 16) (= prop 100)))
+      (return (if (= mode 2) (call-leaf am_and_s_tv 1280 3) (call-leaf am_and_s_tv 1025 v))))
+    (if (or (and (= kind 8) (= prop 17)) (and (= kind 10) (= prop 10)))
+      (return (if (= prior v) skip (call-leaf am_and_s_tv 1025 v))))
+    (if (= profile 1)
+      (let ((w i64 (call-leaf am_and_s_w3_prop mode prop kind val)))
+        (if (= w 0) (return skip))
+        (return (call-leaf am_and_s_tv (if (= (shr w 40) 0) 1027 1280) w))))
+    (if (= profile 2)
+      (progn
+        (if (= prop 21) (return (call-leaf am_and_s_tv 1025 v)))
+        (if (and (= mode 1) (= prop 108))
+          (progn
+            (if (or (!= kind 12) (!= (bit-and native -2) 0)) (return (call-leaf am_and_s_tv 1280 4)))
+            (if (= native 0) (return (call-leaf am_and_s_tv 1025 0)))))
+        (if (and (= mode 1) (= prop 109) (!= kind 12)) (return (call-leaf am_and_s_tv 1280 5)))))
+    (return skip)))
+
 ;; Scalar dispatcher behind the single `nativeLeafScalar` JNI entry point (op codes in AlienJniBridge.LEAF_*).
 (def am_and_s_scalar ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= op 0) (return (call-leaf am_and_s_prop_ok a b)))
@@ -474,6 +498,7 @@
   (if (= op 27) (return (call-leaf am_and_s_settle a b c d e f g)))
   (if (= op 28) (return (call-leaf am_and_s_track a b c d)))
   (if (= op 29) (return (call-leaf am_and_s_scroll_ok a b c d e f g)))
+  (if (= op 30) (return (call-leaf am_and_s_stage a b c d e f g)))
   (return 0))
 
 ;; 1 iff slice s is a well-formed C-ABI region: length >= 0 and a NULL base only when empty. Every slice
