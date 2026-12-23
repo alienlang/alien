@@ -503,22 +503,21 @@
              (pk (u64+ (u64 (i64-vec-ref ch p)) (u64-shl (u64 (i64-vec-ref ch (fx- p 1))) 32))))
         (pack-swar-warmup-at (i64-vec-set ch p (u64->i64 pk)) base (fx- k 1)))))
 
-  ;; Packs two order <= 8 zero-padded LPC coef blocks at cbuf[off0..off0+8) and cbuf[off1..off1+8) plus (cap, sh0, sh1)
-  ;; into one 13-lane dual SWAR vector so lpcsw8-dual stays at exactly 8 params (unboxed .lambda worker, zero BigInt!).
-  (def- pack-dual-swar-from ((cbuf &i64-vec) (off0 i64) (off1 i64) (cap i64) (sh0 i64) (sh1 i64)) -> i64-vec
-    (let* (((cp !i64-vec) (i64-vec-make 13 0))
+  ;; Packs two order <= 8 zero-padded LPC coef blocks at cbuf[off0..off0+8) and cbuf[off1..off1+8) plus (32+sh0, 32+sh1)
+  ;; into one 10-lane dual full-SWAR vector (4 imuls/ch instead of 5, single sarx shift, 7-param lpcsw8-dual!).
+  (def- pack-dual-swar-from ((cbuf &i64-vec) (off0 i64) (off1 i64) (sh0 i64) (sh1 i64)) -> i64-vec
+    (let* (((cp !i64-vec) (i64-vec-make 10 0))
+           (p00 (u64->i64 (u64+ (u64 (i64-vec-ref cbuf (fx+ off0 1))) (u64-shl (u64 (i64-vec-ref cbuf off0)) 32))))
            (p02 (u64->i64 (u64+ (u64 (i64-vec-ref cbuf (fx+ off0 3))) (u64-shl (u64 (i64-vec-ref cbuf (fx+ off0 2))) 32))))
            (p04 (u64->i64 (u64+ (u64 (i64-vec-ref cbuf (fx+ off0 5))) (u64-shl (u64 (i64-vec-ref cbuf (fx+ off0 4))) 32))))
            (p06 (u64->i64 (u64+ (u64 (i64-vec-ref cbuf (fx+ off0 7))) (u64-shl (u64 (i64-vec-ref cbuf (fx+ off0 6))) 32))))
+           (p10 (u64->i64 (u64+ (u64 (i64-vec-ref cbuf (fx+ off1 1))) (u64-shl (u64 (i64-vec-ref cbuf off1)) 32))))
            (p12 (u64->i64 (u64+ (u64 (i64-vec-ref cbuf (fx+ off1 3))) (u64-shl (u64 (i64-vec-ref cbuf (fx+ off1 2))) 32))))
            (p14 (u64->i64 (u64+ (u64 (i64-vec-ref cbuf (fx+ off1 5))) (u64-shl (u64 (i64-vec-ref cbuf (fx+ off1 4))) 32))))
            (p16 (u64->i64 (u64+ (u64 (i64-vec-ref cbuf (fx+ off1 7))) (u64-shl (u64 (i64-vec-ref cbuf (fx+ off1 6))) 32)))))
-      (i64-vec-set (i64-vec-set (i64-vec-set
-        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set cp 0 (i64-vec-ref cbuf off0))
-            1 (i64-vec-ref cbuf (fx+ off0 1))) 2 p02) 3 p04) 4 p06)
-          5 (i64-vec-ref cbuf off1)) 6 (i64-vec-ref cbuf (fx+ off1 1))) 7 p12) 8 p14) 9 p16)
-        10 cap) 11 sh0) 12 sh1)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set cp 0 p00) 1 p02) 2 p04) 3 p06)
+        4 p10) 5 p12) 6 p14) 7 p16) 8 (fx+ 32 sh0)) 9 (fx+ 32 sh1))))
 
   ;; Scalar dot product using coefs at buf[coff..coff+o) for prefix samples base+o .. base+8; returns split (lo32, hi32) fixnums.
   (def- lpc-pfx-dot ((buf &i64-vec) (coff i64) (p i64) (j i64) (o i64) (acc int)) -> (values i64 i64)
@@ -538,32 +537,29 @@
                  ((b2 !i64-vec) (if (u64= (u64-shr (u64+ v 131072) 18) 0) b1 (i64-vec-set b1 ovf-slot 1))))
             (lpc-pfx-at b2 coff base (fx+ i 1) o sh ovf-slot))))))
 
-  ;; Dual-channel stereo pre-packed SWAR order<=8 LPC restore for bs <= 4096 (single (fx>= i stop) exit -> #505 loop
-  ;; versioning proves ZERO bounds checks on cbuf[i-k], cbuf[i+4108-k], and cp[0..12]!). Consumes ch0 (pa->ta->va)
-  ;; before ch1 (pb->tb->vb) so every intermediate stays in GPRs (zero stack spills!) while OOO overlaps both 6-cycle chains.
+  ;; 7-param 4-imul/ch dual-channel full-SWAR order<=8 LPC restore for bs <= 4096 (single exit -> #505 BCE eliminates
+  ;; all bounds checks on cbuf and cp[0..9]). Carries pka = s1 + (s2<<32) & pkb directly so every tap pair is 1 imulq
+  ;; (8 imulq/pair instead of 10, zero a2/b2 unpack, single fused sarx (32+sh) shift). Exact for sum|c0..c7| < 16384.
   (def- lpcsw8-dual ((cbuf !i64-vec) (cp i64-vec) (i i64) (stop i64)
-                     (a1 int) (b1 int) (a2b2 int) (ovf int)) -> !i64-vec
+                     (pka int) (pkb int) (ovf int)) -> !i64-vec
     (if (fx>= i stop)
       (if (u64= ovf 0) cbuf (i64-vec-set cbuf (fx+ stop 1) -12))
-      (let* ((a2 (u64-sar (u64-shl a2b2 32) 32))
-             (pa0 (u64* (u64 (i64-vec-ref cp 2)) (u64 (i64-vec-ref cbuf (fx- i 3)))))
-             (pa1 (u64+ pa0 (u64* (u64 (i64-vec-ref cp 3)) (u64 (i64-vec-ref cbuf (fx- i 5))))))
-             (pa (u64+ pa1 (u64* (u64 (i64-vec-ref cp 4)) (u64 (i64-vec-ref cbuf (fx- i 7))))))
-             (ta0 (u64+ (u64-sar (u64+ pa 2147483648) 32) (u64* (u64 (i64-vec-ref cp 1)) a2)))
-             (va (u64+ (u64-sar (u64+ ta0 (u64* (u64 (i64-vec-ref cp 0)) a1)) (u64 (i64-vec-ref cp 11)))
-                       (u64 (i64-vec-ref cbuf i))))
-             ((c1 !i64-vec) (i64-vec-set cbuf i (u64->i64 (u64+ va (u64-shl a1 32)))))
-             (b2 (u64-sar (u64+ a2b2 2147483648) 32))
-             (pb0 (u64* (u64 (i64-vec-ref cp 7)) (u64 (i64-vec-ref c1 (fx+ i 4105)))))
-             (pb1 (u64+ pb0 (u64* (u64 (i64-vec-ref cp 8)) (u64 (i64-vec-ref c1 (fx+ i 4103))))))
-             (pb (u64+ pb1 (u64* (u64 (i64-vec-ref cp 9)) (u64 (i64-vec-ref c1 (fx+ i 4101))))))
-             (tb0 (u64+ (u64-sar (u64+ pb 2147483648) 32) (u64* (u64 (i64-vec-ref cp 6)) b2)))
-             (vb (u64+ (u64-sar (u64+ tb0 (u64* (u64 (i64-vec-ref cp 5)) b1)) (u64 (i64-vec-ref cp 12)))
-                       (u64 (i64-vec-ref c1 (fx+ i 4108)))))
-             ((c2 !i64-vec) (i64-vec-set c1 (fx+ i 4108) (u64->i64 (u64+ vb (u64-shl b1 32)))))
-             (ab (u64+ a1 (u64-shl b1 32)))
+      (let* ((pa1 (u64* (u64 (i64-vec-ref cp 1)) (u64 (i64-vec-ref cbuf (fx- i 3)))))
+             (pa2 (u64+ pa1 (u64* (u64 (i64-vec-ref cp 2)) (u64 (i64-vec-ref cbuf (fx- i 5))))))
+             (pa3 (u64+ (u64+ pa2 (u64* (u64 (i64-vec-ref cp 3)) (u64 (i64-vec-ref cbuf (fx- i 7))))) 2147483648))
+             (pa (u64+ pa3 (u64* (u64 (i64-vec-ref cp 0)) pka)))
+             (va (u64+ (u64-sar pa (u64 (i64-vec-ref cp 8))) (u64 (i64-vec-ref cbuf i))))
+             (pka1 (u64+ va (u64-shl pka 32)))
+             ((c1 !i64-vec) (i64-vec-set cbuf i (u64->i64 pka1)))
+             (pb1 (u64* (u64 (i64-vec-ref cp 5)) (u64 (i64-vec-ref c1 (fx+ i 4105)))))
+             (pb2 (u64+ pb1 (u64* (u64 (i64-vec-ref cp 6)) (u64 (i64-vec-ref c1 (fx+ i 4103))))))
+             (pb3 (u64+ (u64+ pb2 (u64* (u64 (i64-vec-ref cp 7)) (u64 (i64-vec-ref c1 (fx+ i 4101))))) 2147483648))
+             (pb (u64+ pb3 (u64* (u64 (i64-vec-ref cp 4)) pkb)))
+             (vb (u64+ (u64-sar pb (u64 (i64-vec-ref cp 9))) (u64 (i64-vec-ref c1 (fx+ i 4108)))))
+             (pkb1 (u64+ vb (u64-shl pkb 32)))
+             ((c2 !i64-vec) (i64-vec-set c1 (fx+ i 4108) (u64->i64 pkb1)))
              (ov1 (u64-or ovf (u64-shr (u64-or (u64+ va 131072) (u64+ vb 131072)) 18))))
-        (lpcsw8-dual c2 cp (fx+ i 1) stop va vb ab ov1))))
+        (lpcsw8-dual c2 cp (fx+ i 1) stop pka1 pkb1 ov1))))
 
   ;; Packs warm-up samples ch[k] = ch[k] + (ch[k-1] << 32) descending from k down to 1 before entering lpcsw<n>.
   (def- pack-swar-warmup ((ch !i64-vec) (k i64)) -> !i64-vec
@@ -1290,29 +1286,28 @@
           (if (or (fx= prec 16) (fx< sh 0) (fx> method 1) (not (fx= (fxshl psize po) bs)) (fx< psize order))
             (i64-vec-set cbuf (fx+ slot 1) -1)
             (let* (((c0 !i64-vec) (read-lpc-coefs-at s cbuf (fx+ slot 4) 0 order prec (fx+ bit1 9))))
-              (if (fx>= (coef-abs-sum-at c0 (fx+ slot 4) 2 order 0) 16384)
+              (if (fx>= (coef-abs-sum-at c0 (fx+ slot 4) 0 order 0) 16384)
                 (i64-vec-set c0 (fx+ slot 1) -1)
                 (let* (((c1 !i64-vec) (read-sbits-buf s c0 base (fx+ base order) sb (fx+ bit 8)))
                        ((c2 !i64-vec) (res-parts-at s c1 base 0 (fxshl 1 po) psize order (fx+ method 4)
                                                     (fx+ bit2 6) fend8 bs luts)))
                   (i64-vec-set (i64-vec-set c2 (fx+ slot 2) order) (fx+ slot 3) sh)))))))))
 
-  ;; Restores two dual-eligible order<=8 SWAR LPC channels in parallel inside cbuf (ch0 at 0, ch1 at cap).
+  ;; Restores two dual-eligible order<=8 full-SWAR LPC channels in parallel inside cbuf (ch0 at 0, ch1 at cap).
   ;; Writes -12 to cbuf[bs+1] on overflow, else 0.
   (def- restore-dual-lpc ((cbuf !i64-vec) (bs i64) (cap i64)) -> !i64-vec
     (let* ((o0 (i64-vec-ref cbuf (fx+ bs 2))) (sh0 (i64-vec-ref cbuf (fx+ bs 3)))
            (s1 (fx+ cap bs)) (o1 (i64-vec-ref cbuf (fx+ s1 2))) (sh1 (i64-vec-ref cbuf (fx+ s1 3)))
-           (cp (pack-dual-swar-from cbuf (fx+ bs 4) (fx+ s1 4) cap sh0 sh1))
+           (cp (pack-dual-swar-from cbuf (fx+ bs 4) (fx+ s1 4) sh0 sh1))
            ((c0 !i64-vec) (i64-vec-set cbuf (fx+ bs 1) 0))
            ((c1 !i64-vec) (lpc-pfx-at c0 (fx+ bs 4) 0 o0 o0 sh0 (fx+ bs 1)))
            ((c2 !i64-vec) (lpc-pfx-at c1 (fx+ s1 4) cap o1 o1 sh1 (fx+ bs 1)))
            (ovf0 (u64 (i64-vec-ref c2 (fx+ bs 1))))
-           (a1 (u64 (i64-vec-ref c2 7))) (a2 (u64 (i64-vec-ref c2 6)))
-           (b1 (u64 (i64-vec-ref c2 (fx+ cap 7)))) (b2 (u64 (i64-vec-ref c2 (fx+ cap 6))))
-           (a2b2 (u64+ a2 (u64-shl b2 32)))
            ((c3 !i64-vec) (pack-swar-warmup-at c2 0 7))
-           ((c4 !i64-vec) (pack-swar-warmup-at c3 cap 7)))
-      (lpcsw8-dual c4 cp 8 bs a1 b1 a2b2 ovf0)))
+           ((c4 !i64-vec) (pack-swar-warmup-at c3 cap 7))
+           (pka (u64 (i64-vec-ref c4 7)))
+           (pkb (u64 (i64-vec-ref c4 (fx+ cap 7)))))
+      (lpcsw8-dual c4 cp 8 bs pka pkb ovf0)))
 
   ;; Decodes stereo frames (with optional L2-hot MD5 folding when do-md5 is true), using dual-channel SWAR-LPC whenever
   ;; both channels qualify and falling back seamlessly to per-channel decode otherwise.
