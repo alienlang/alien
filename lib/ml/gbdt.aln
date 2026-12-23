@@ -306,13 +306,18 @@
         (grad-hess-mse preds y w (f64-vec-set g i gi) (fx+ i 1) n
           (if (f64> gi gmax) gi gmax) (if (f64< gi gmin) gi gmin)))))
 
+  ;; Clamps a finite logit into [-50.0, 50.0], preserving NaN (private unboxed helper for grad-hess-log).
+  (def- clamp-logit-g ((z f64)) -> f64
+    (cond ((not (f64= z z)) z) ((f64< z -50.0) -50.0) ((f64> z 50.0) 50.0) (t z)))
+
   ;; Fill logistic gradients and Hessians in one sigmoid pass; returns #(g h max|g|).
+  ;; @opt-hot
   (def- grad-hess-log ((preds f64-vec) (y f64-vec) (w f64-vec)
                        (g !f64-vec) (h !f64-vec) (i i64) (n i64) (gmax f64) (gmin f64)) -> vec
     (if (fx>= i n)
       (vec g h (if (f64> (f64- 0.0 gmin) gmax) (f64- 0.0 gmin) gmax))
       (let* ((wi (f64-vec-ref w i))
-             (pi (ev/sigmoid-clamped (f64-vec-ref preds i)))
+             (pi (mp/sigmoid (clamp-logit-g (f64-vec-ref preds i))))
              (gi (f64* wi (f64- pi (f64-vec-ref y i))))
              (hi (f64* wi (f64* pi (f64- 1.0 pi)))))
         (grad-hess-log preds y w (f64-vec-set g i gi) (f64-vec-set h i hi) (fx+ i 1) n
@@ -633,25 +638,22 @@
                     0.0)))
         (compute-leaf-vals lg lh (f64-vec-set out lf val) lr l2 min-h g-scale g-pre (fx+ lf 1) n-leaves))))
 
+  ;; Grows oblivious GBDT levels lvl..depth-1, accumulating split features and bins in order.
   (def- grow-levels ((qmat i64-vec) (g f64-vec) (h f64-vec) (leaf-id i64-vec)
-                     (feats !i64-vec) (bins !i64-vec) (lvl i64) (depth i64) (n-leaves i64)
+                     (facc (list i64)) (bacc (list i64)) (lvl i64) (depth i64) (n-leaves i64)
                      (n i64) (d i64) (nb i64) (l2 f64) (min-h f64)
                      (col-sub f64) (rng i64)) -> vec
     (if (fx>= lvl depth)
-      (vec leaf-id feats bins rng)
-      (let* (((lg0 !f64-vec) (f64-vec-make n-leaves 0.0))
-             ((lh0 !f64-vec) (f64-vec-make n-leaves 0.0))
-             (lt (accum-leaf-totals leaf-id g h lg0 lh0 0 n))
+      (vec leaf-id (i64-vec-from-list (reverse facc)) (i64-vec-from-list (reverse bacc)) rng)
+      (let* ((lt (accum-leaf-totals leaf-id g h (f64-vec-make n-leaves 0.0) (f64-vec-make n-leaves 0.0) 0 n))
              (sp (pick-best-split qmat leaf-id g h (at lt 0) (at lt 1) n d nb n-leaves
                    l2 min-h col-sub rng 0 0 0 2 -1.0))
              (bf (at sp 0))
              (bb (at sp 1))
              (rng2 (at sp 3))
              ((lbuf !i64-vec) (i64-vec-make n 0))
-             (lid2 (advance-leaf-ids qmat leaf-id lbuf (fx* bf n) bb 0 n))
-             ((f2 !i64-vec) (i64-vec-set feats lvl bf))
-             ((b2 !i64-vec) (i64-vec-set bins lvl bb)))
-        (grow-levels qmat g h lid2 f2 b2 (fx+ lvl 1) depth (fx* n-leaves 2)
+             (lid2 (advance-leaf-ids qmat leaf-id lbuf (fx* bf n) bb 0 n)))
+        (grow-levels qmat g h lid2 (cons bf facc) (cons bb bacc) (fx+ lvl 1) depth (fx* n-leaves 2)
           n d nb l2 min-h col-sub rng2))))
 
   ;; Adds tree leaf updates to running predictions, failing closed if a prediction leaves finite f64 range.
@@ -687,9 +689,7 @@
              (g-scale (at gn 1))
              (hv (at gh 1))
              (lid0 (i64-vec-make n 0))
-             ((f0 !i64-vec) (i64-vec-make depth 0))
-             ((b0 !i64-vec) (i64-vec-make depth 0))
-             (gr (grow-levels qmat gv hv lid0 f0 b0 0 depth 1 n d nb
+             (gr (grow-levels qmat gv hv lid0 nil nil 0 depth 1 n d nb
                    l2 min-h (gbdtcfg-col-subsample cfg) rng))
              (lid-fin (at gr 0))
              (feats-fin (at gr 1))
