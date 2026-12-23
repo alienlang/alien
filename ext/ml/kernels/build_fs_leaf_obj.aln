@@ -1132,7 +1132,20 @@
           (list "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "auto" "rt_w7_cpufused_verbs_leaves.o"))
     nil))
 
-;; Returns all selected Wave 1B + Wave 2 + Wave 5A + Wave 3 + Wave 4 + Wave 7A + Wave 7C + Wave W6-Plan + Wave 7-CPU-Fused freestanding Typed Alien-S leaf specs.
+;; Returns true iff batch selector sel includes Wave 7-PostPTX-CUDA freestanding Typed Alien-S leaves.
+(def- w7-cuda-ops-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "w7") (equal sel "w7-cuda-ops") (equal sel "fs-leaves")))
+
+;; Returns Wave 7-PostPTX-CUDA (rt_cuda_elastic_tbe, rt_cuda_optim, rt_cuda_plan_ops) leaf specs matching sel.
+(def- w7-cuda-ops-leaf-specs ((sel str)) -> (list (list str))
+  (if (w7-cuda-ops-selected-p sel)
+    (list (list "ext/ml/kernels/rt_w7_etbe_leaves.aln" "auto" "rt_w7_etbe_leaves.o")
+          (list "ext/ml/kernels/rt_w7_optim_leaves.aln" "auto" "rt_w7_optim_leaves.o")
+          (list "ext/ml/kernels/rt_w7_planops_leaves.aln" "auto" "rt_w7_planops_leaves.o"))
+    nil))
+
+;; Returns all selected Wave 1B + Wave 2 + Wave 5A + Wave 3 + Wave 4 + Wave 7A + Wave 7C + Wave W6-Plan + Wave 7-CPU-Fused + Wave 7-PostPTX-CUDA freestanding Typed Alien-S leaf specs.
 (def- w2-leaf-specs ((sel str)) -> (list (list str))
   (let* ((want-b2 (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2b2")))
          (want-w5a (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w5a")))
@@ -1159,7 +1172,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (w7-cpufused-leaf-specs sel)))))))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (w7-cuda-ops-leaf-specs sel))))))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1224,7 +1237,8 @@
       (if (w7a-selected-p sel) (list "-DALIEN_ML_HAVE_W7A_LEAVES") nil)
       (if (w7c-selected-p sel) (list "-DALIEN_ML_HAVE_W7C_LEAVES") nil)
       (if (w6-plan-selected-p sel) (list "-DALIEN_ML_HAVE_W6_PLAN_LEAVES") nil)
-      (if (w7-cpufused-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES") nil))))
+      (if (w7-cpufused-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES") nil)
+      (if (w7-cuda-ops-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES") nil))))
 
 ;; Tail-recursively builds each leaf in specs and collects its output object path.
 (def- run-batch-loop ((rem (list (list str))) (repo str) (out-dir str) (alien str) (comp str) (verifier str)
