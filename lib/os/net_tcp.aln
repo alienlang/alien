@@ -271,22 +271,53 @@
 
   ;; Read unsigned 16-bit big-endian integer at offset off in s.
   (def- rd-u16 ((s str) (off i64)) -> i64
-    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
+    (bytes-u16be-at s off))
 
   ;; Read unsigned 32-bit big-endian integer at offset off in s.
   (def- rd-u32 ((s str) (off i64)) -> i64
-    (fxor (fxor (fxshl (byte s off) 24) (fxshl (byte s (fx+ off 1)) 16))
-          (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3)))))
+    (bytes-u32be-at s off))
 
-  ;; Compute TCP checksum over IPv4 pseudo-header + raw TCP segment bytes.
+  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..end) in 4-byte strides (zero alloc).
+  (def- csum-sum-range ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let ((w (bytes-u32be-at s i)))
+         (csum-sum-range s (fx+ i 4) end (fx+ acc (fx+ (fxshr w 16) (fxand w 65535))))))
+      ((fx<= (fx+ i 2) end)
+       (csum-sum-range s (fx+ i 2) end (fx+ acc (bytes-u16be-at s i))))
+      ((fx< i end) (fx+ acc (fxshl (byte s i) 8)))
+      (t acc)))
+
+  ;; Fold one's-complement accumulator to 16-bit complement (exact for sums < 2^48, i.e., buffers up to ~8.5 GiB).
+  (def- csum-fold16 ((acc i64)) -> i64
+    (let* ((s1 (fx+ (fxand acc 65535) (fxshr acc 16)))
+           (s2 (fx+ (fxand s1 65535) (fxshr s1 16)))
+           (s3 (fx+ (fxand s2 65535) (fxshr s2 16))))
+      (fxand (fxxor s3 65535) 65535)))
+
+  ;; Accumulate IPv4 or IPv6 TCP pseudo-header one's-complement sum without allocating.
+  (def- tcp-pseudo-sum ((family i64) (src-ip str) (dst-ip str) (tlen i64)) -> i64
+    (let* ((s0 (csum-sum-range src-ip 0 (len src-ip) 0))
+           (s1 (csum-sum-range dst-ip 0 (len dst-ip) s0)))
+      (if (fx= family 4)
+        (fx+ (fx+ s1 6) (fxand tlen 65535))
+        (fx+ (fx+ s1 6) (fx+ (fxand (fxshr tlen 16) 65535) (fxand tlen 65535))))))
+
+  ;; Compute TCP checksum over IPv4 pseudo-header + raw TCP segment bytes (zero copy, zero alloc; preserves 64 MiB cap).
   (def os-net-tcp-checksum-v4 ((src-ip str) (dst-ip str) (tcp-bytes str)) -> i64
-    (let ((pseudo (cat src-ip dst-ip (b2 0 6) (u16-be (len tcp-bytes)) tcp-bytes)))
-      (l2/l2l3-inet-checksum pseudo 0 (len pseudo))))
+    (let ((tlen (len tcp-bytes)))
+      (if (and (fx= (len src-ip) 4) (fx= (len dst-ip) 4) (fx<= tlen 67108852))
+        (csum-fold16 (csum-sum-range tcp-bytes 0 tlen (tcp-pseudo-sum 4 src-ip dst-ip tlen)))
+        (let ((pseudo (cat src-ip dst-ip (b2 0 6) (u16-be tlen) tcp-bytes)))
+          (l2/l2l3-inet-checksum pseudo 0 (len pseudo))))))
 
-  ;; Compute TCP checksum over IPv6 pseudo-header + raw TCP segment bytes.
+  ;; Compute TCP checksum over IPv6 pseudo-header + raw TCP segment bytes (zero copy, zero alloc; preserves 64 MiB cap).
   (def os-net-tcp-checksum-v6 ((src-ip str) (dst-ip str) (tcp-bytes str)) -> i64
-    (let ((pseudo (cat src-ip dst-ip (u32-be (len tcp-bytes)) (b4 0 0 0 6) tcp-bytes)))
-      (l2/l2l3-inet-checksum pseudo 0 (len pseudo))))
+    (let ((tlen (len tcp-bytes)))
+      (if (and (fx= (len src-ip) 16) (fx= (len dst-ip) 16) (fx<= tlen 67108824))
+        (csum-fold16 (csum-sum-range tcp-bytes 0 tlen (tcp-pseudo-sum 6 src-ip dst-ip tlen)))
+        (let ((pseudo (cat src-ip dst-ip (u32-be tlen) (b4 0 0 0 6) tcp-bytes)))
+          (l2/l2l3-inet-checksum pseudo 0 (len pseudo))))))
 
   ;; Parse TCP options (accepting only EOL=0, NOP=1, MSS kind=2 len=4; skipping others safely).
   (def- parse-tcp-opts ((raw str) (pos i64) (end i64) (mss i64)) -> (res/Result i64 str)
@@ -319,22 +350,24 @@
         ((and (fx= family 6) (or (not (fx= (len src-ip) 16)) (not (fx= (len dst-ip) 16))))
          (res/Err "ERR_ARG"))
         ((and (not (fx= family 4)) (not (fx= family 6))) (res/Err "ERR_ARG"))
+        ((and (fx= family 6) (fx> rlen 67108824))
+         (error "String length limit exceeded (limit 67108864 bytes)\n"))
         (t
          (let* ((doff-flags (rd-u16 raw 12))
                 (doff (fxand (fxshr doff-flags 12) 15))
                 (hdr-len (fx* doff 4))
                 (resv (fxand doff-flags (TCP-FLAG-RESERVED-MASK)))
                 (flags (fxand doff-flags 63))
-                (urg (rd-u16 raw 18))
-                (csum (if (fx= family 4)
-                        (os-net-tcp-checksum-v4 src-ip dst-ip raw)
-                        (os-net-tcp-checksum-v6 src-ip dst-ip raw))))
+                (urg (rd-u16 raw 18)))
            (cond
              ((or (fx< doff 5) (fx> doff 15) (fx> hdr-len rlen)) (res/Err "ERR_NET_PROTO"))
              ((not (fx= resv 0)) (res/Err "ERR_NET_PROTO"))
              ((or (not (fx= (fxand flags (TCP-FLAG-URG)) 0)) (not (fx= urg 0)))
               (res/Err "ERR_NET_PROTO"))
-             ((not (fx= csum 0)) (res/Err "ERR_NET_PROTO"))
+             ((not (fx= (if (fx= family 4)
+                          (os-net-tcp-checksum-v4 src-ip dst-ip raw)
+                          (os-net-tcp-checksum-v6 src-ip dst-ip raw)) 0))
+              (res/Err "ERR_NET_PROTO"))
              (t
               (match (parse-tcp-opts raw 20 hdr-len -1)
                 ((res/Err e) (res/Err e))
@@ -344,24 +377,68 @@
                            doff flags (rd-u16 raw 14) (rd-u16 raw 16) urg mss-opt
                            (sub raw hdr-len rlen))))))))))))
 
-  ;; Build a wire TCP segment with optional MSS option (when mss-opt > 0) and computed checksum.
+  ;; Push a big-endian u16 into !strbuf.
+  (def- push-be16! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
+
+  ;; Push a big-endian u32 into !strbuf.
+  (def- push-be32! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u32! sb (fxor (fxor (fxshl (fxand v 255) 24) (fxshl (fxand (fxshr v 8) 255) 16))
+                               (fxor (fxshl (fxand (fxshr v 16) 255) 8) (fxand (fxshr v 24) 255)))))
+
+  ;; Build a wire TCP segment with optional MSS option (when mss-opt > 0) and computed checksum (single alloc/copy).
   (def os-net-tcp-build-segment ((family i64) (src-ip str) (dst-ip str)
                                  (src-port i64) (dst-port i64) (seq i64) (ack i64)
                                  (flags i64) (wnd i64) (mss-opt i64) (payload str)) -> str
     (let* ((has-mss (fx> mss-opt 0))
            (doff (if has-mss 6 5))
-           (clean-flags (fxand flags 31))
-           (doff-flags (fxor (fxshl doff 12) clean-flags))
-           (opts (if has-mss (cat (b2 2 4) (u16-be mss-opt)) ""))
-           (hdr0 (cat (u16-be src-port) (u16-be dst-port)
-                      (u32-be (ta/os-net-tcp-u32 seq)) (u32-be (ta/os-net-tcp-u32 ack))
-                      (u16-be doff-flags) (u16-be (fxand wnd 65535))
-                      (u16-be 0) (u16-be 0) opts))
-           (raw0 (cat hdr0 payload))
-           (csum (if (fx= family 4)
-                   (os-net-tcp-checksum-v4 src-ip dst-ip raw0)
-                   (os-net-tcp-checksum-v6 src-ip dst-ip raw0))))
-      (cat (sub hdr0 0 16) (u16-be csum) (sub hdr0 18 (len hdr0)) payload)))
+           (hdr-len (if has-mss 24 20))
+           (plen (len payload))
+           (tlen (fx+ hdr-len plen))
+           (sp (fxand src-port 65535))
+           (dp (fxand dst-port 65535))
+           (seq32 (ta/os-net-tcp-u32 seq))
+           (ack32 (ta/os-net-tcp-u32 ack))
+           (doff-flags (fxor (fxshl doff 12) (fxand flags 31)))
+           (w16 (fxand wnd 65535))
+           (m16 (fxand mss-opt 65535))
+           (hsum (fx+ (fx+ sp dp)
+                      (fx+ (fx+ (fxshr seq32 16) (fxand seq32 65535))
+                           (fx+ (fx+ (fxshr ack32 16) (fxand ack32 65535))
+                                (fx+ (fx+ doff-flags w16)
+                                     (if has-mss (fx+ 516 m16) 0))))))
+           (pseudo-lim (if (fx= family 4) 67108852 67108824))
+           (canon-ip (if (fx= family 4)
+                       (and (fx= (len src-ip) 4) (fx= (len dst-ip) 4))
+                       (and (fx= (len src-ip) 16) (fx= (len dst-ip) 16)))))
+      (if (and canon-ip (fx<= tlen pseudo-lim))
+        (let* ((csum (csum-fold16 (csum-sum-range payload 0 plen (fx+ (tcp-pseudo-sum family src-ip dst-ip tlen) hsum))))
+               ((sb !strbuf) (strbuf-new tlen))
+               ((sb !strbuf) (push-be16! sb sp))
+               ((sb !strbuf) (push-be16! sb dp))
+               ((sb !strbuf) (push-be32! sb seq32))
+               ((sb !strbuf) (push-be32! sb ack32))
+               ((sb !strbuf) (push-be16! sb doff-flags))
+               ((sb !strbuf) (push-be16! sb w16))
+               ((sb !strbuf) (push-be16! sb csum))
+               ((sb !strbuf) (push-be16! sb 0))
+               ((sb !strbuf) (if has-mss (push-be16! (push-be16! sb 516) m16) sb)))
+          (strbuf-to-str (if (fx> plen 0) (strbuf-push-str! sb payload) sb)))
+        (let* (((hb !strbuf) (strbuf-new hdr-len))
+               ((hb !strbuf) (push-be16! hb sp))
+               ((hb !strbuf) (push-be16! hb dp))
+               ((hb !strbuf) (push-be32! hb seq32))
+               ((hb !strbuf) (push-be32! hb ack32))
+               ((hb !strbuf) (push-be16! hb doff-flags))
+               ((hb !strbuf) (push-be16! hb w16))
+               ((hb !strbuf) (push-be16! hb 0))
+               ((hb !strbuf) (push-be16! hb 0))
+               ((hb !strbuf) (if has-mss (push-be16! (push-be16! hb 516) m16) hb))
+               (raw0 (cat (strbuf-to-str hb) payload))
+               (csum (if (fx= family 4)
+                       (os-net-tcp-checksum-v4 src-ip dst-ip raw0)
+                       (os-net-tcp-checksum-v6 src-ip dst-ip raw0))))
+          (cat (sub raw0 0 16) (u16-be csum) (sub raw0 18 (len raw0)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. TcpTwTable (Open-Reserved, Full 4-Tuple Keyed, Fence-Surviving)
@@ -1110,29 +1187,55 @@
   (def- ooo-insert-sorted ((segs (list TcpOooSeg)) (item TcpOooSeg)) -> (list TcpOooSeg)
     (ooo-insert-sorted-loop segs item nil))
 
-  ;; Walk the ENTIRE sorted OOO list after rcv-nxt advances: drop fully covered segments,
-  ;; trim partially covered segments, accumulate exact freed byte credit, and coalesce contiguous bytes (H3).
-  (def- ooo-prune-and-coalesce ((segs (list TcpOooSeg)) (rcv-nxt i64) (rx-buf str)
-                                (deliv str) (freed i64))
-    -> (pair (pair i64 i64) (pair (pair str str) (list TcpOooSeg)))
+  ;; Push ordered chunk list into !strbuf in one linear pass.
+  (def- push-str-list! ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (push-str-list! (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Join prefix base with reversed chunk list rcs of known byte total tot in O(N).
+  (def- join-rev-chunks ((base str) (rcs (list str)) (tot i64)) -> str
+    (cond
+      ((or (null rcs) (fx<= tot 0)) base)
+      ((null (cdr rcs)) (if (fx= (len base) 0) (car rcs) (cat base (car rcs))))
+      (t
+       (let* ((blen (len base))
+              ((sb !strbuf) (strbuf-new (fx+ blen tot)))
+              ((sb !strbuf) (if (fx> blen 0) (strbuf-push-str! sb base) sb)))
+         (push-str-list! (reverse rcs) sb)))))
+
+  ;; Linear-time O(N) OOO prune/coalesce worker collecting contiguous tails into a chunk list.
+  (def- ooo-prune-loop ((segs (list TcpOooSeg)) (rcv-nxt i64) (tails (list str))
+                        (tlen i64) (freed i64))
+    -> (pair (pair i64 i64) (pair (pair (list str) i64) (list TcpOooSeg)))
     (if (null segs)
-      (cons (cons rcv-nxt freed) (cons (cons rx-buf deliv) nil))
+      (cons (cons rcv-nxt freed) (cons (cons tails tlen) nil))
       (let* ((s (car segs))
              (sseq (tcpoooseg-seq s))
              (spay (tcpoooseg-payload s))
              (slen (len spay))
              (send (ta/os-net-tcp-u32 (fx+ sseq slen))))
         (cond
-          ;; Fully covered by [..., rcv-nxt): drop and release all slen bytes of credit.
           ((ta/os-net-tcp-seq-le send rcv-nxt)
-           (ooo-prune-and-coalesce (cdr segs) rcv-nxt rx-buf deliv (fx+ freed slen)))
-          ;; Partially covered or exact contiguous head (sseq <= rcv-nxt < send): trim overlap & coalesce!
+           (ooo-prune-loop (cdr segs) rcv-nxt tails tlen (fx+ freed slen)))
           ((ta/os-net-tcp-seq-le sseq rcv-nxt)
            (let* ((ov (ta/os-net-tcp-seq-diff sseq rcv-nxt))
-                  (tail (sub spay ov slen)))
-             (ooo-prune-and-coalesce (cdr segs) send (cat rx-buf tail) (cat deliv tail) (fx+ freed ov))))
-          ;; Strictly ahead of rcv-nxt: gap remains, stop scanning.
-          (t (cons (cons rcv-nxt freed) (cons (cons rx-buf deliv) segs)))))))
+                  (tail (if (fx= ov 0) spay (sub spay ov slen))))
+             (ooo-prune-loop (cdr segs) send (cons tail tails) (fx+ tlen (len tail)) (fx+ freed ov))))
+          (t (cons (cons rcv-nxt freed) (cons (cons tails tlen) segs)))))))
+
+  ;; Walk the ENTIRE sorted OOO list after rcv-nxt advances: drop fully covered segments,
+  ;; trim partially covered segments, accumulate exact freed byte credit, and coalesce contiguous bytes in O(N) (H3).
+  (def- ooo-prune-and-coalesce ((segs (list TcpOooSeg)) (rcv-nxt i64) (rx-buf str)
+                                (deliv str) (freed i64))
+    -> (pair (pair i64 i64) (pair (pair str str) (list TcpOooSeg)))
+    (let* ((res (ooo-prune-loop segs rcv-nxt nil 0 freed))
+           (rf (car res))
+           (rest (cdr res))
+           (td (car rest))
+           (tails (car td))
+           (tlen (cdr td)))
+      (cons rf (cons (cons (join-rev-chunks rx-buf tails tlen)
+                           (join-rev-chunks deliv tails tlen))
+                     (cdr rest)))))
 
   ;; Determine active header-only control permit via os.net_tcp_access/os-net-tcp-classify-permit.
   (def- ctrl-permit-for ((c TcpConn) (ctrl-budget i64)) -> i64

@@ -1049,10 +1049,10 @@
   ;; Build 16 zero bytes for f6 r=0 field.
   (def- zeros16 () -> str
     (let* (((sb !strbuf) (strbuf-new 16))
-           ((sb !strbuf) (strbuf-push-str! sb (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0))))))
-           ((sb !strbuf) (strbuf-push-str! sb (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0))))))
-           ((sb !strbuf) (strbuf-push-str! sb (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0))))))
-           ((sb !strbuf) (strbuf-push-str! sb (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))
+           ((sb !strbuf) (strbuf-push-u32! sb 0))
+           ((sb !strbuf) (strbuf-push-u32! sb 0))
+           ((sb !strbuf) (strbuf-push-u32! sb 0))
+           ((sb !strbuf) (strbuf-push-u32! sb 0)))
       (strbuf-to-str sb)))
 
   ;; Build both 65-byte f6 CMAC inputs (Ea . Eb) bound to exact validated bonded Request/Response fields.
@@ -1069,8 +1069,8 @@
                                             (lesc/blepairingparams-oob rsp)
                                             (lesc/blepairingparams-io-cap rsp)))
              (z16 (zeros16))
-             (ea (cat na16 (cat nb16 (cat z16 (cat ioc-a (cat a7 b7))))))
-             (eb (cat nb16 (cat na16 (cat z16 (cat ioc-b (cat b7 a7)))))))
+             (ea (cat na16 nb16 z16 ioc-a a7 b7))
+             (eb (cat nb16 na16 z16 ioc-b b7 a7)))
         (res/Ok (cons ea eb)))))
 
   ;; True iff every byte in s is zero.

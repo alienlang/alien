@@ -70,30 +70,25 @@
 
   ;; Read unsigned 16-bit little-endian integer from s at offset off.
   (def- u16-le ((s str) (off i64)) -> i64
-    (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+    (bytes-u16-at s off))
 
   ;; Read unsigned 32-bit little-endian integer from s at offset off.
   (def- u32-le ((s str) (off i64)) -> i64
-    (fxor (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))
-          (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24))))
+    (bytes-u32-at s off))
 
   ;; Append unsigned 16-bit little-endian integer to affine strbuf.
   (def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
-    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255))))
-      (strbuf-push-byte! s1 (fxand (fxshr v 8) 255))))
+    (strbuf-push-u16! sb v))
 
   ;; Append unsigned 32-bit little-endian integer to affine strbuf.
   (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
-    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
-           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
-      (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+    (strbuf-push-u32! sb v))
 
   ;; True iff URI or scheme string uses canonical alnr:// (rejects alnr-tls:// and all others).
   (def os-net-alnr-scheme-canonical-p ((uri-or-scheme str)) -> bool
     (or (equal uri-or-scheme "alnr")
         (and (fx>= (len uri-or-scheme) 7)
-             (equal (sub uri-or-scheme 0 7) "alnr://"))))
+             (string-eq-at uri-or-scheme 0 "alnr://"))))
 
   ;; True iff kind is in the closed ALNR frame-kind range 1..6.
   (def os-net-alnr-kind-valid-p ((kind i64)) -> bool

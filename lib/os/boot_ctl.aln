@@ -86,43 +86,31 @@
     (flags i64) (bcb-seq i64) (boot-seq i64) (active i64) (state-a i64) (tries-a i64) (state-b i64) (tries-b i64)
     (release-a str) (release-b str) (svn-a i64) (svn-b i64) (rel-seq-a i64) (rel-seq-b i64))
 
-  ;; Little-endian u32 (local: os.boot_ctl imports no codec module).
-  (def- le32 ((x i64)) -> str
-    (cat (bytes-byte (fxand x 255)) (bytes-byte (fxand (fxshr x 8) 255)) (bytes-byte (fxand (fxshr x 16) 255))
-         (bytes-byte (fxand (fxshr x 24) 255))))
-
-  ;; Eight little-endian bytes of x (0 <= x <= BA-MAX-ID).
-  (def- le64 ((x i64)) -> str
-    (cat (le32 (fxand x 4294967295)) (le32 (fxshr x 32))))
-
-  ;; u16 little-endian.
-  (def- le16 ((x i64)) -> str
-    (cat (bytes-byte (fxand x 255)) (bytes-byte (fxand (fxshr x 8) 255))))
-
   ;; Read u16 at p.
   (def- rd16 ((b str) (p i64)) -> i64
-    (fx+ (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+    (bytes-u16-at b p))
 
   ;; Read u32 at p.
   (def- rd32 ((b str) (p i64)) -> i64
-    (fx+ (rd16 b p) (fxshl (rd16 b (fx+ p 2)) 16)))
+    (bytes-u32-at b p))
 
   ;; Read u64 at p, or -1 above BA-MAX-ID (never valid).
   (def- rd64 ((b str) (p i64)) -> i64
-    (let ((hi (rd32 b (fx+ p 4))))
-      (if (fx> hi 1048575) -1 (fx+ (rd32 b p) (fxshl hi 32)))))
+    (let ((hi (bytes-u32-at b (fx+ p 4))))
+      (if (fx> hi 1048575) -1 (fx+ (bytes-u32-at b p) (fxshl hi 32)))))
 
-  ;; n zero bytes.
+  ;; n zero bytes (fast 4x u64 path for n=32, single !strbuf otherwise).
   (def- zeros ((n i64)) -> str
-    (zeros-acc n ""))
+    (if (fx= n 32)
+        (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 32) 0) 0) 0) 0))
+      (repeat-byte 0 n (strbuf-new (if (fx> n 0) n 0)))))
 
-  ;; Accumulate zeros.
-  (def- zeros-acc ((n i64) (acc str)) -> str
-    (if (fx<= n 0) acc (zeros-acc (fx- n 1) (cat acc (bytes-byte 0)))))
-
-  ;; True when every byte of b is zero.
+  ;; True when every byte of b is zero (fast u32-word path for 32-byte digests).
   (def- all-zero-p ((b str)) -> bool
-    (all-zero-from b 0))
+    (if (fx= (len b) 32)
+        (fx= (fxor (fxor (fxor (bytes-u32-at b 0) (bytes-u32-at b 4)) (fxor (bytes-u32-at b 8) (bytes-u32-at b 12)))
+                   (fxor (fxor (bytes-u32-at b 16) (bytes-u32-at b 20)) (fxor (bytes-u32-at b 24) (bytes-u32-at b 28)))) 0)
+      (all-zero-from b 0)))
 
   ;; Check from i.
   (def- all-zero-from ((b str) (i i64)) -> bool
@@ -131,6 +119,18 @@
   ;; Castagnoli CRC32C of all of b (the runtime builtin).
   (def bpk-crc32c ((b str)) -> i64
     (bytes-crc32c b 0 (len b)))
+
+  ;; Little-endian u32 (single !strbuf).
+  (def- le32 ((x i64)) -> str
+    (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) x)))
+
+  ;; Eight little-endian bytes of x (0 <= x <= BA-MAX-ID).
+  (def- le64 ((x i64)) -> str
+    (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) x)))
+
+  ;; u16 little-endian.
+  (def- le16 ((x i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxand x 255)) (fxand (fxshr x 8) 255))))
 
   ;; The 124 bytes before the CRC.
   (def- aosc-body ((r BootControl)) -> str
@@ -168,9 +168,10 @@
   (def bpk-aosc-decode ((b str)) -> (res/Result BootControl str)
     (cond
       ((not (fx= (len b) 128)) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC record length")))
-      ((not (fx= (rd32 b 124) (bytes-crc32c b 0 124))) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC CRC")))
-      ((not (and (equal (sub b 0 4) "AOSC") (fx= (rd16 b 4) 1))) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC magic or version")))
-      ((not (and (all-zero-p (sub b 29 32)) (all-zero-p (sub b 120 124)))) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC reserved bytes")))
+      ((not (fx= (bytes-u32-at b 124) (bytes-crc32c b 0 124))) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC CRC")))
+      ((not (and (fx= (bytes-u32-at b 0) 1129533249) (fx= (bytes-u16-at b 4) 1))) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC magic or version")))
+      ((not (and (fx= (fxor (byte b 29) (fxor (byte b 30) (byte b 31))) 0) (fx= (bytes-u32-at b 120) 0)))
+       (res/Err (sys/os-err "ERR_CORRUPT" "AOSC reserved bytes")))
       (t (let ((r (make-bootcontrol (rd16 b 6) (rd64 b 8) (rd64 b 16) (byte b 24) (byte b 25) (byte b 26) (byte b 27) (byte b 28)
                                     (sub b 32 64) (sub b 64 96) (rd32 b 96) (rd32 b 100) (rd64 b 104) (rd64 b 112))))
            (if (bpk-aosc-valid-p r) (res/Ok r) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC validity predicate")))))))
@@ -265,17 +266,23 @@
           (unknown (make-blockscan (BPK-BK-UNKNOWN) (bpk-no-record) high hboot))
           (blank (make-blockscan (BPK-BK-BLANK) (bpk-no-record) 0 0))
           ((null top) (make-blockscan (BPK-BK-NOVALID) (bpk-no-record) 0 0))
-          ((all-same-p top (car top)) (make-blockscan (BPK-BK-VALID) (car top) high hboot))
+          ((all-same-p (cdr top) (car top)) (make-blockscan (BPK-BK-VALID) (car top) high hboot))
           (t (make-blockscan (BPK-BK-CONFLICT) (bpk-no-record) high hboot)))
-      (let* ((c (bpk-slot-class (car rs))) (k (car c)) (r (cdr c))
-             (hb (if (and (fx= k (BPK-SL-VALID)) (fx> (bootcontrol-boot-seq r) hboot)) (bootcontrol-boot-seq r) hboot)))
+      (let* ((sr (car rs)) (st (slotread-status sr)))
         (cond
-          ((fx= k (BPK-SL-UNKNOWN)) (scan-acc (cdr rs) nil t high hboot top))
-          ((fx= k (BPK-SL-BLANK)) (scan-acc (cdr rs) blank unknown high hboot top))
-          ((fx= k (BPK-SL-INVALID)) (scan-acc (cdr rs) nil unknown high hboot top))
-          ((fx> (bootcontrol-bcb-seq r) high) (scan-acc (cdr rs) nil unknown (bootcontrol-bcb-seq r) hb (list r)))
-          ((fx= (bootcontrol-bcb-seq r) high) (scan-acc (cdr rs) nil unknown high hb (cons r top)))
-          (t (scan-acc (cdr rs) nil unknown high hb top))))))
+          ((fx= st 0) (scan-acc (cdr rs) blank unknown high hboot top))
+          ((and (fx= st 1) (fx= (len (slotread-bytes sr)) 128))
+           (let ((d (bpk-aosc-decode (slotread-bytes sr))))
+             (if (res/err-p d)
+                 (scan-acc (cdr rs) nil unknown high hboot top)
+               (let* ((r (res/ok-val d))
+                      (bs (bootcontrol-bcb-seq r))
+                      (hb (if (fx> (bootcontrol-boot-seq r) hboot) (bootcontrol-boot-seq r) hboot)))
+                 (cond
+                   ((fx> bs high) (scan-acc (cdr rs) nil unknown bs hb (list r)))
+                   ((fx= bs high) (scan-acc (cdr rs) nil unknown high hb (cons r top)))
+                   (t (scan-acc (cdr rs) nil unknown high hb top)))))))
+          (t (scan-acc (cdr rs) nil t high hboot top))))))
 
   ;; True when every record in rs encodes identically to r (identical duplicates count as one).
   (def- all-same-p ((rs (list BootControl)) (r BootControl)) -> bool
@@ -287,14 +294,23 @@
   (def bpk-scan-sig ((g BootGeom) (rs (list SlotRead))) -> str
     (let ((b (bpk-block-scan g rs)))
       (cat (bytes-byte (blockscan-class b)) (bpk-aosc-encode (blockscan-record b)) (le64 (fxand (blockscan-high b) (ba/BA-MAX-ID)))
-           (le64 (fxand (blockscan-high-boot b) (ba/BA-MAX-ID))) (slot-sigs rs ""))))
+           (le64 (fxand (blockscan-high-boot b) (ba/BA-MAX-ID))) (slot-sigs-buf rs (strbuf-new 256) 0))))
 
-  ;; Each slot's class byte, followed by its bytes when it is a complete data read.
-  (def- slot-sigs ((rs (list SlotRead)) (acc str)) -> str
+  ;; Append each slot's class byte and (for complete 128-byte data reads) raw bytes into !strbuf in O(N),
+  ;; preserving the exact 64 MiB string-length ceiling during accumulation.
+  (def- slot-sigs-buf ((rs (list SlotRead)) (sb !strbuf) (n i64)) -> str
     (if (null rs)
-        acc
-      (slot-sigs (cdr rs) (cat acc (bytes-byte (car (bpk-slot-class (car rs))))
-                               (if (and (fx= (slotread-status (car rs)) 1) (fx= (len (slotread-bytes (car rs))) 128)) (slotread-bytes (car rs)) "")))))
+        (strbuf-to-str sb)
+      (let* ((sr (car rs)) (st (slotread-status sr))
+             (is-data (and (fx= st 1) (fx= (len (slotread-bytes sr)) 128)))
+             (n1 (fx+ n (if is-data 129 1))))
+        (cond
+          ((fx> n1 67108864) (error "String length limit exceeded (limit 67108864 bytes)\n"))
+          (is-data
+           (let* ((raw (slotread-bytes sr))
+                  (cls (if (res/ok-p (bpk-aosc-decode raw)) (BPK-SL-VALID) (BPK-SL-INVALID))))
+             (slot-sigs-buf (cdr rs) (strbuf-push-str! (strbuf-push-byte! sb cls) raw) n1)))
+          (t (slot-sigs-buf (cdr rs) (strbuf-push-byte! sb (if (fx= st 0) (BPK-SL-BLANK) (BPK-SL-UNKNOWN))) n1))))))
 
   ;; Selection outcomes.
   (def BPK-SEL-RESTRICTED () -> i64 1)
@@ -823,11 +839,14 @@
   ;; Result of executing a publication or reset over a BootBackend.
   (struct ExecResult (state any) (outcome i64) (done i64) (frozen bool) (record BootControl) (err str))
 
-  ;; Pad record bytes w (128 B) to stride bytes with erased-byte using a strbuf.
+  ;; Pad record bytes w (128 B) to stride bytes with erased-byte using a single strbuf (preserving exact runtime
+  ;; 256 MiB padding-size strbuf-new OOB and 64 MiB string-limit errors without allocating oversized buffers).
   (def- pad-slot ((w str) (stride i64) (eb i64)) -> str
-    (if (fx<= stride (len w))
-        w
-      (cat w (repeat-byte eb (fx- stride (len w)) (strbuf-new (fx- stride (len w)))))))
+    (cond
+      ((fx<= stride (len w)) w)
+      ((fx> (fx- stride (len w)) 268435456) (error "Index out of bounds\n"))
+      ((fx> stride 67108864) (error "String length limit exceeded (limit 67108864 bytes)\n"))
+      (t (repeat-byte eb (fx- stride (len w)) (strbuf-push-str! (strbuf-new stride) w)))))
 
   ;; Build a string of n copies of byte b.
   (def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
