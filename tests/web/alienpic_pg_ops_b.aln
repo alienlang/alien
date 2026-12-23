@@ -2,7 +2,7 @@
 ;;; for tests/web/alienpic_playground_e2e_test.aln.
 
 (module alienpic_pg_ops_b
-  (export build-pg-seq w8e-regress-script)
+  (export build-pg-seq w8e-regress-script w10m-regress-script)
 
   (import web_bridge :as b)
   (import alienpic_pg_ops_a :as pga)
@@ -49,6 +49,8 @@
       (b/s-call "osEngine" (list "pe" "createPlaygroundEngine") (list (b/jmap (list
         (cons "compilerWasmBytes" (b/r "compBytes")) (cons "backendWasmBytes" (b/r "backBytes")) (cons "storage" (b/r "sharedStore"))
         (cons "osGate" (b/jmap (list
+          (cons "getBootId" (b/jfn nil (list (b/s-call "_b" (list "osHost" "getBootId") nil)) (b/r "_b")))
+          (cons "probeDbWrite" (b/jfn (list "d") (list (b/s-call "_p" (list "osHost" "probeDbWrite") (list (b/r "d")))) (b/r "_p")))
           (cons "checkDbRead" (b/jfn (list "l") (list (b/s-call "_r" (list "osHost" "checkDbRead") (list (b/r "l")))) (b/r "_r")))
           (cons "checkDbWrite" (b/jfn (list "l") (list (b/s-call "_r" (list "osHost" "checkDbWrite") (list (b/r "l")))) (b/r "_r")))
           (cons "authorizeConfirmedLike" (b/jfn (list "rec") (list (b/s-call "_r" (list "osHost" "authorizeConfirmedLike") (list (b/r "rec")))) (b/r "_r")))
@@ -113,6 +115,7 @@
         (cons "compilerWasmBytes" (b/r "compBytes")) (cons "backendWasmBytes" (b/r "backBytes")) (cons "storage" (b/r "_sm"))
         (cons "osGate" (b/jmap (list
           (cons "getBootId" (b/jfn nil (list (b/s-call "_b" (list "osHost" "getBootId") nil)) (b/r "_b")))
+          (cons "probeDbWrite" (b/jfn (list "d") (list (b/s-call "_p" (list "osHost" "probeDbWrite") (list (b/r "d")))) (b/r "_p")))
           (cons "checkDbRead" (b/jfn (list "l" "d") (list (b/s-call "_r" (list "osHost" "checkDbRead") (list (b/r "l") (b/jcond (b/jeq (b/jtypeof (b/r "d")) "undefined") "workbench" (b/r "d"))))) (b/r "_r")))
           (cons "checkDbWrite" (b/jfn (list "l" "d") (list (b/s-call "_r" (list "osHost" "checkDbWrite") (list (b/r "l") (b/jcond (b/jeq (b/jtypeof (b/r "d")) "undefined") "workbench" (b/r "d"))))) (b/r "_r")))
           (cons "authorizeConfirmedLike" (b/jfn (list "rec") (list (b/s-call "_r" (list "osHost" "authorizeConfirmedLike") (list (b/r "rec")))) (b/r "_r")))
@@ -775,4 +778,178 @@
       "  batch: rows.slice(0, 8), lr: 0.035, optimizer: 'adamw' })).error, /stale OS boot ID/);\n"
       "assert.equal((await send({ id: 22, type: 'TRAIN_STEP', staged: true, expectModelGen: ip20.modelGen, batch: rows.slice(0, 8) })).ok, true);\n"
       "console.log('W8E_STEP_MACHINES_OK');\n"))
-)
+
+
+  ;; Node.js W10M host-flow regressions, part A: AlienAI QA line + pgCoreCall op routing, throwing host_script 403.
+  (def- w10m-js-a () -> str
+    (cat
+      "import assert from 'node:assert/strict';\n"
+      "import fs from 'node:fs';\n"
+      "import os from 'node:os';\n"
+      "import path from 'node:path';\n"
+      "import { pathToFileURL } from 'node:url';\n"
+      "const d = process.argv[1], imp = (f) => import(pathToFileURL(d + '/' + f).href);\n"
+      "const br = await imp('playground_core_bridge.mjs'), pkm = await imp('playground_packs.mjs');\n"
+      "const eng = await imp('playground_engine.mjs');\n"
+      "const cWasm = fs.readFileSync(d + '/alien_touch_compiler.wasm');\n"
+      "const bWasm = fs.readFileSync(d + '/alienpic_backend.wasm');\n"
+      "// (a) AlienAI Chat QA line; every literal pgCoreCall op in the shipped .mjs bundle is routed\n"
+      "const qa = br.pgCoreCall('app_ai_qa_line',\n"
+      "  { q: 'hi', status: 'complete', ms: 12.4, tokPerSec: 45.6, text: 'Hello' });\n"
+      "assert.equal(qa.ok, true); assert.equal(qa.text, 'Q: \"hi\" -> [complete, 12 ms, 46 tok/s] Hello');\n"
+      "assert.match(fs.readFileSync(d + '/playground_app.mjs', 'utf8'), /pgCoreCall\\(\"app_ai_qa_line\"/);\n"
+      "const ops = new Set();\n"
+      "for (const f of fs.readdirSync(d).filter((x) => x.endsWith('.mjs'))) {\n"
+      "  const src = fs.readFileSync(d + '/' + f, 'utf8');\n"
+      "  for (const m of src.matchAll(/pgCoreCall\\(\"([a-z0-9_]+)\"/g)) ops.add(m[1]);\n"
+      "}\n"
+      "assert.ok(ops.size > 20, 'pgCoreCall op scan');\n"
+      "for (const op of ops) {\n"
+      "  let r = null;\n"
+      "  try { r = br.pgCoreCall(op, {}, 1 << 20); } catch (e) { r = { error: String(e?.message || e) }; }\n"
+      "  assert.doesNotMatch(String(r?.error || ''), /Unknown pg_core_call op/, op);\n"
+      "}\n"
+      "// (b) a throwing host_script front-half core call fails closed: 403 request_classification_failed\n"
+      "const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'w10m-r2-'));\n"
+      "try {\n"
+      "  const stubP = path.join(tmp, 'stub_br.mjs'), engP = path.join(tmp, 'eng_copy.mjs');\n"
+      "  const rtU = pathToFileURL(d + '/playground_wasm_rt.mjs').href;\n"
+      "  const brU = pathToFileURL(d + '/playground_core_bridge.mjs').href;\n"
+      "  fs.writeFileSync(stubP, `import { pgCoreCall as real } from '${brU}'; export * from '${brU}';\n"
+      "export const failOps = new Set();\n"
+      "export function pgCoreCall(op, p, c) {\n"
+      "  if (failOps.has(op)) throw new Error('boom:' + op);\n"
+      "  return real(op, p, c);\n"
+      "}`);\n"
+      "  fs.writeFileSync(engP, fs.readFileSync(d + '/playground_engine.mjs', 'utf8')\n"
+      "    .replace('./playground_wasm_rt.mjs', rtU).replace('./playground_core_bridge.mjs', './stub_br.mjs'));\n"
+      "  const stub = await import(pathToFileURL(stubP).href), eng2 = await import(pathToFileURL(engP).href);\n"
+      "  const e1 = await eng2.createPlaygroundEngine({ compilerWasmBytes: cWasm, backendWasmBytes: bWasm });\n"
+      "  try {\n"
+      "    await e1.init(''); stub.failOps.add('host_script');\n"
+      "    const r = await e1.request({ method: 'GET', path: '/api/feed' });\n"
+      "    assert.equal(r.status, 403); assert.equal(r.route, 'request_classification_failed');\n"
+      "    assert.match(r.body, /boom:host_script/);\n"
+      "  } finally { stub.failOps.clear(); e1.close(); }\n"
+      "} finally { fs.rmSync(tmp, { recursive: true, force: true }); }\n"))
+
+  ;; Node.js W10M host-flow regressions, part B: Cache API verify/evict/recheck and same-turn gate -> dispatch binding.
+  (def- w10m-js-b () -> str
+    (cat
+      "// (c) Cache API: verified hit, tampered bytes evicted + network fallback, put-time capability recheck\n"
+      "const payload = new Uint8Array([10, 20, 30, 40]), sha = await pkm.sha256Hex(payload);\n"
+      "const man = { packs: { ok: { file: 'ok.bin', bytes: 4, sha256: sha } } }, store = new Map(), log = [];\n"
+      "const cachesImpl = { open: async () => ({\n"
+      "  match: async (u) => (store.has(u) ? new Response(store.get(u).slice()) : undefined),\n"
+      "  delete: async (u) => { log.push('del'); return store.delete(u); },\n"
+      "  put: async (u, resp) => { log.push('put'); store.set(u, new Uint8Array(await resp.arrayBuffer())); },\n"
+      "}) };\n"
+      "let fetches = 0;\n"
+      "const fetchImpl = async (u) => (u.endsWith('manifest.json') ? { ok: true, json: async () => man }\n"
+      "  : (fetches++, { ok: true, headers: { get: () => '4' }, arrayBuffer: async () => payload.slice().buffer }));\n"
+      "const mk = () => pkm.createPackManager({ framedReadOnly: false, cachesImpl, fetchImpl });\n"
+      "let checks = 0;\n"
+      "const n1 = await mk().loadPack('ok', { preCacheCheck: async () => { checks++; } });\n"
+      "assert.equal(n1.fromCache, false); assert.equal(fetches, 1); assert.equal(checks, 2);\n"
+      "assert.deepEqual(log, ['put']);\n"
+      "const h1 = await mk().loadPack('ok', { preCacheCheck: {} }); // a non-function preCacheCheck is ignored\n"
+      "assert.equal(h1.fromCache, true); assert.equal(fetches, 1);\n"
+      "assert.deepEqual(Array.from(h1.bytes), [10, 20, 30, 40]);\n"
+      "store.set('./packs/ok.bin', new Uint8Array([10, 20, 30, 41])); // tampered cached bytes\n"
+      "const t1 = await mk().loadPack('ok');\n"
+      "assert.equal(t1.fromCache, false); assert.equal(fetches, 2); assert.deepEqual(log, ['put', 'del', 'put']);\n"
+      "assert.deepEqual(Array.from(store.get('./packs/ok.bin')), [10, 20, 30, 40]);\n"
+      "store.clear(); log.length = 0;\n"
+      "let n = 0;\n"
+      "const pmR = mk(), revokeAt2 = async () => { if (++n === 2) throw new Error('ERR_REVOKED'); };\n"
+      "await assert.rejects(() => pmR.loadPack('ok', { preCacheCheck: revokeAt2 }), /ERR_REVOKED/);\n"
+      "assert.deepEqual(log, []); assert.equal(store.size, 0); // revoked before the put: no durable cache write\n"
+      "assert.equal((await pmR.loadPack('ok')).fromCache, false); assert.equal(fetches, 4); // nor a memory entry\n"
+      "// (d) synchronous AlienOS gate -> backend dispatch in one JS turn; writes re-bind to live authority\n"
+      "let yielded = false, sameTurn = null, revoke = false, boot = 1;\n"
+      "const gate = {\n"
+      "  getBootId: () => boot, probeDbWrite: () => !revoke, checkDbWrite: () => ({ ok: true }),\n"
+      "  checkDbRead: () => { yielded = false; queueMicrotask(() => { yielded = true; }); return { ok: true }; },\n"
+      "};\n"
+      "const mem = new Map(), storage = { // the durable commit checks its guard after a tick (like IndexedDB)\n"
+      "  get: async (k) => mem.get(k) ?? null, set: async (k, v) => { mem.set(k, v); },\n"
+      "  del: async (k) => { mem.delete(k); }, clear: async () => { mem.clear(); }, loadAllMedia: async () => new"
+      " Map(),\n"
+      "  async commitBundleAtomic({ bundle, guard }) {\n"
+      "    await null;\n"
+      "    if (guard && !guard()) throw Object.assign(new Error('stale'), { code: 'ERR_CONFIRM_STALE' });\n"
+      "    mem.set('db_bundle', bundle);\n"
+      "  },\n"
+      "};\n"
+      "const onNetwork = () => { if (sameTurn === null) sameTurn = !yielded; };\n"
+      "const e3 = await eng.createPlaygroundEngine({ compilerWasmBytes: cWasm, backendWasmBytes: bWasm,\n"
+      "  osGate: gate, storage, onNetwork });\n"
+      "try {\n"
+      "  await e3.init('');\n"
+      "  const g1 = await e3.request({ method: 'GET', path: '/api/feed' });\n"
+      "  assert.equal(g1.status, 200); assert.equal(sameTurn, true, 'sync gate must dispatch before any yield');\n"
+      "  const like = () => e3.request({ method: 'POST', path: '/api/posts/24/like' });\n"
+      "  assert.equal((await like()).status, 200);\n"
+      "  gate.checkDbWrite = () => { queueMicrotask(() => { revoke = true; }); return { ok: true }; };\n"
+      "  await assert.rejects(like, (e) => e.code === 'ERR_CONFIRM_STALE'); // revoked before commit\n"
+      "  revoke = false; gate.checkDbWrite = () => { queueMicrotask(() => { boot = 2; }); return { ok: true }; };\n"
+      "  await assert.rejects(like, (e) => e.code === 'ERR_CONFIRM_STALE'); // rebooted before commit\n"
+      "  gate.checkDbWrite = () => ({ ok: false, error: 'ERR_CAP_DENIED' });\n"
+      "  const w4 = await like(); assert.equal(w4.status, 403); assert.equal(w4.route, 'alienos_cap_denied');\n"
+      "  gate.checkDbWrite = () => undefined; // a missing gate ack fails closed\n"
+      "  assert.equal((await like()).route, 'alienos_cap_denied');\n"
+      "  gate.checkDbWrite = async () => ({ ok: true }); // async gate acks are awaited\n"
+      "  assert.equal((await like()).status, 200);\n"
+      "} finally { e3.close(); }\n"))
+
+  ;; Node.js W10M host-flow regressions, part C: per-domain live write authority at commit and malformed fallback reloads.
+  (def- w10m-js-c () -> str
+    (cat
+      "// (e) real osHost: a gated write's durable commit re-binds to its CALLER domain's live o_db authority + domain gen\n"
+      "const osh = await imp('playground_os_host.mjs'), oh = await osh.createAlienOsHost({ osWasmBytes: fs.readFileSync(d + '/alien_os.wasm') });\n"
+      "let onW = null;\n"
+      "const og = { getBootId: () => oh.getBootId(), probeDbWrite: (x) => oh.probeDbWrite(x), getDomainGen: (x) => oh.getDomainGen(x),\n"
+      "  checkDbRead: (l, x) => oh.checkDbRead(l, x), checkDbWrite: (l, x) => { const r = oh.checkDbWrite(l, x); onW?.(); onW = null; return r; } };\n"
+      "const revokeW = (dom) => { for (let s; (s = oh.findSlot(dom, 'o_db', osh.OS_W));) assert.equal(oh.revokeSlot(s).ok, true); };\n"
+      "const e5 = await eng.createPlaygroundEngine({ compilerWasmBytes: cWasm, backendWasmBytes: bWasm, osGate: og, storage });\n"
+      "try {\n"
+      "  await e5.init('');\n"
+      "  const like = (dom) => e5.request({ method: 'POST', path: '/api/posts/24/like', callerDomain: dom });\n"
+      "  const stale = (e) => e.code === 'ERR_CONFIRM_STALE';\n"
+      "  revokeW('workbench'); assert.equal(oh.probeDbWrite(), false); assert.equal(oh.probeDbWrite('alienpic-ui'), true);\n"
+      "  assert.equal((await like('alienpic-ui')).status, 200); // (a) workbench revoked, alienpic-ui keeps its own write slot\n"
+      "  assert.equal((await like('workbench')).route, 'alienos_cap_denied');\n"
+      "  assert.equal(oh.restoreDefaults().ok, true); assert.equal((await like('workbench')).status, 200);\n"
+      "  onW = () => revokeW('alienpic-ui'); // (b) alienpic-ui revoked after its gate while workbench keeps write rights\n"
+      "  await assert.rejects(() => like('alienpic-ui'), stale); assert.equal(oh.probeDbWrite(), true);\n"
+      "  assert.equal(oh.restoreDefaults().ok, true); assert.equal((await like('alienpic-ui')).status, 200);\n"
+      "  let crash = null; onW = () => { crash = oh.crashDomain('alienpic-ui'); }; // (b') crash + respawn bumps the domain gen before the commit\n"
+      "  await assert.rejects(() => like('alienpic-ui'), stale); assert.equal((await crash).ok, true);\n"
+      "  assert.equal(oh.restoreDefaults().ok, true); assert.equal((await like('alienpic-ui')).status, 200);\n"
+      "  for (const k of ['probeDbWrite', 'getBootId']) { // (c) a gated write missing a live-authority hook fails closed\n"
+      "    const h = og[k]; delete og[k];\n"
+      "    try { await assert.rejects(() => like('workbench'), stale); } finally { og[k] = h; }\n"
+      "  }\n"
+      "  assert.equal((await like('workbench')).status, 200);\n"
+      "} finally { e5.close(); }\n"
+      "// (f) app adapter: a malformed plain-fallback reload reply restores the prior base (never remounts, applied:false)\n"
+      "const app = await imp('playground_app.mjs'), els = new Map(), st = [], calls = [];\n"
+      "const el = () => new Proxy({ children: [], style: {}, dataset: {}, classList: { toggle() {}, add() {}, remove() {}, contains: () => false } },\n"
+      "  { get: (o, k) => (k in o ? o[k] : (o[k] = typeof k === 'string' && /^[a-z]+[A-Z]|^(append|prepend|remove|focus|blur|click|select)/.test(k) ? () => el() : '')) });\n"
+      "const $ = (id) => els.get(id) ?? (els.set(id, el()), els.get(id));\n"
+      "const call = (n, ...a) => (calls.push(n), n === 'am_wasm_hot_reload_live' ? -1 : n === 'am_wasm_hot_reload' ? 'x' : 0);\n"
+      "const host = { state: 'READY', busy: false, x: { am_wasm_hot_reload_live() {}, am_wasm_hot_reload() {} }, guard: (f) => f(), write: () => true,\n"
+      "  pump: (r) => r, call, drain() {}, transact() {} };\n"
+      "const engine = { compileUi: () => ({ ok: true, ambc: new Uint8Array([7, 7]), amdp: new Uint8Array(0), mode: 2, schemaHash: 'h0', ms: 1 }),\n"
+      "  setUiBase: (...a) => calls.push(['restore', ...a]) };\n"
+      "const ctx = { doc: { getElementById: $, querySelectorAll: () => [], addEventListener() {}, createElement: el }, win: {}, $, framed: false,\n"
+      "  ui: { setStatus: (k, m) => st.push([k, m]) }, presets: {}, files: { ui: '' }, tabRev: {}, applyChain: Promise.resolve(), engine, host,\n"
+      "  currentAmbc: new Uint8Array([1]), currentSchemaHash: 'h0', lastAppliedUiSrc: 'old', mountVm: async () => log.push('mount') };\n"
+      "const tabs = app.createEditorAndTabs(ctx);\n"
+      "assert.equal(await tabs.applyUiSource('(new)'), false);\n"
+      "assert.deepEqual(calls, ['am_wasm_hot_reload_live', 'am_wasm_hot_reload', ['restore', 'old', ctx.currentAmbc, 'h0']]);\n"
+      "assert.deepEqual(st.at(-1), ['err', 'UI reload failed: malformed reload result']); assert.equal(ctx.lastAppliedUiSrc, 'old');\n"
+      "console.log('W10M_HOST_FLOWS_OK');\n"))
+
+  ;; Node.js regression script for the Wave 10M Pure-Alien host flows (engine_req, pack_load, app_ai_qa_line).
+  (def w10m-regress-script () -> str (cat (w10m-js-a) (w10m-js-b) (w10m-js-c))))

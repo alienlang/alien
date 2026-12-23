@@ -2,7 +2,7 @@
 // Thin browser Fetch + Cache API + WebCrypto SHA-256 pack loader backed by Pure-Alien pg_packs_core.aln.
 
 import { base64ToBytes, bytesToBase64 } from "./playground_wasm_rt.mjs";
-import { pgCoreCall } from "./playground_core_bridge.mjs";
+import { pgCoreCall, pgRunScript } from "./playground_core_bridge.mjs";
 export { base64ToBytes, bytesToBase64 };
 
 const CACHE_NAME = "alienpic-playground-packs-v2";
@@ -71,51 +71,49 @@ export function createPackManager({
     return manifestPromise;
   }
 
+  /** Run the Pure-Alien "pack_load" flow: manifest plan, memory hit, Cache API hit, then network (all verified). */
   async function loadPack(key, opts = {}) {
-    const k = String(key), onProgress = opts?.onProgress ?? null, optional = Boolean(opts?.optional), preCacheCheck = opts?.preCacheCheck ?? null;
-    if (optional && framedReadOnly) throw new Error("Optional pack downloads are disabled inside framed read-only preview. Open in a new tab.");
-    const man = await loadManifest();
-    const rawPacks = man?.packs, packsObj = rawPacks && typeof rawPacks === "object" ? rawPacks : null;
-    const entry = packsObj && Object.prototype.hasOwnProperty.call(packsObj, k) ? packsObj[k] : null;
-    const plan = pgCoreCall("pack_plan_load", { entry, key: k, optional, framedReadOnly: Boolean(framedReadOnly), packsBase });
-    if (!plan.ok) throw new Error(plan.error);
-    const { url, cacheKey, maxBytes, expectedBytes, expectedSha256, file } = plan;
-    const hitMem = memCache.get(cacheKey);
-    if (hitMem && hitMem.sha256 === expectedSha256 && hitMem.expectedBytes === expectedBytes && hitMem.bytes.length === expectedBytes) {
-      onProgress?.(hitMem.bytes.length, hitMem.bytes.length);
-      return { bytes: hitMem.bytes.slice(), entry, fromCache: true };
-    }
-    if (!framedReadOnly && cachesImpl) {
-      try {
-        const cache = await cachesImpl.open(CACHE_NAME), hit = await cache.match(url);
-        if (hit?.ok) {
-          const owned = (await readResponseBounded(hit, maxBytes, onProgress)).slice();
-          const v = pgCoreCall("pack_verify_bytes", { file, gotBytes: owned.length, expectedBytes, gotSha256: await sha256Hex(owned), expectedSha256 });
-          if (v.ok) {
-            memCache.set(cacheKey, { bytes: owned, sha256: expectedSha256, expectedBytes });
-            return { bytes: owned.slice(), entry, fromCache: true };
-          }
-          await cache.delete(url);
-        }
-      } catch { /* fall back to network */ }
-    }
-    if (!fetchImpl) throw new Error("fetch unavailable");
-    const resp = await fetchImpl(url);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${file}`);
-    const owned = (await readResponseBounded(resp, maxBytes, onProgress)).slice(), digest = await sha256Hex(owned);
-    const ver = pgCoreCall("pack_verify_bytes", { file, gotBytes: owned.length, expectedBytes, gotSha256: digest, expectedSha256 });
-    if (!ver.ok) throw new Error(ver.error);
-    if (typeof preCacheCheck === "function") await preCacheCheck();
-    memCache.set(cacheKey, { bytes: owned, sha256: expectedSha256, expectedBytes });
-    if (!framedReadOnly && cachesImpl) {
-      let cache = null;
-      try { cache = await cachesImpl.open(CACHE_NAME); } catch {}
-      if (cache) {
-        if (typeof preCacheCheck === "function") { try { await preCacheCheck(); } catch (e) { memCache.delete(cacheKey); throw e; } }
-        try { await cache.put(url, new Response(owned.slice(), { headers: { "Content-Type": "application/octet-stream", "X-Pack-SHA256": digest } })); } catch {}
-      }
-    }
-    return { bytes: owned.slice(), entry, fromCache: false };
+    const k = String(key), onProgress = opts?.onProgress ?? null;
+    const preCacheCheck = typeof opts?.preCacheCheck === "function" ? opts.preCacheCheck : null;
+    let entry = null, plan = null, owned = null, digest = "";
+    const read = async (resp) => { // bounded read + SHA-256 of an owned copy (never a caller-mutable buffer)
+      owned = (await readResponseBounded(resp, plan.maxBytes, onProgress)).slice(); digest = await sha256Hex(owned);
+      return { n: owned.length, sha: digest };
+    };
+    const cacheOp = async (fn) => { // Cache API failures fall back to the network (never fatal)
+      try { return await fn(await cachesImpl.open(CACHE_NAME)); } catch { return null; }
+    };
+    const args = { key: k, optional: Boolean(opts?.optional), framed: Boolean(framedReadOnly), base: packsBase,
+      caches: Boolean(!framedReadOnly && cachesImpl) };
+    const r = await pgRunScript("host_script", "pack_load", args, {
+      manifest: async () => {
+        const packs = (await loadManifest())?.packs, obj = packs && typeof packs === "object" ? packs : null;
+        return (entry = obj && Object.prototype.hasOwnProperty.call(obj, k) ? obj[k] : null);
+      },
+      mem: (p) => {
+        plan = p; const hit = memCache.get(p.cacheKey);
+        if (!hit || hit.sha256 !== p.expectedSha256 || hit.bytes.length !== p.expectedBytes) return false;
+        onProgress?.(hit.bytes.length, hit.bytes.length); owned = hit.bytes; return true;
+      },
+      cached: () => cacheOp(async (c) => { const hit = await c.match(plan.url); return hit?.ok ? read(hit) : null; }),
+      evict: () => cacheOp((c) => c.delete(plan.url)),
+      fetch: async () => {
+        if (!fetchImpl) throw new Error("fetch unavailable");
+        const resp = await fetchImpl(plan.url);
+        return resp.ok ? read(resp) : { status: resp.status };
+      },
+      pre: () => preCacheCheck?.(),
+      remember: () => void memCache.set(plan.cacheKey, { bytes: owned, sha256: plan.expectedSha256 }),
+      put: async () => { // re-check the capability right before the durable Cache API write
+        const cache = await cacheOp((c) => c);
+        if (!cache) return;
+        if (preCacheCheck) try { await preCacheCheck(); } catch (e) { memCache.delete(plan.cacheKey); throw e; }
+        const headers = { "Content-Type": "application/octet-stream", "X-Pack-SHA256": digest };
+        try { await cache.put(plan.url, new Response(owned.slice(), { headers })); } catch {}
+      },
+    });
+    if (!r.ok) throw new Error(r.error);
+    return { bytes: owned.slice(), entry, fromCache: r.fromCache === true };
   }
 
   async function readLocalImportFile(file, kind) {

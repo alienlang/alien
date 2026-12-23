@@ -8,7 +8,6 @@ import { buildTree, pgBuildMultipart, pgCoreCall, pgRunScript } from "./playgrou
 
 const SAFE_ASSET_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const PLAYGROUND_POLICY_MASK = 1 | 2 | 4 | 8 | 16 | 32;
-const SVG_NS = "http://www.w3.org/2000/svg";
 const TD = new TextDecoder("utf-8", { ignoreBOM: true });
 const asText = (p) => (p instanceof Uint8Array ? TD.decode(p) : String(p ?? ""));
 
@@ -17,14 +16,11 @@ export function packFeedItemEvent(post) { return pgCoreCall("pack_feed_event", {
 
 /** Construct exact binary RFC 7578 multipart/form-data bytes via Pure-Alien pg_live_core.aln. */
 export function buildMultipartBody({ world, caption, photoBytes = null }) {
-  const seeds = [];
-  for (let i = 0; i < 8; i++) {
-    if (globalThis.crypto?.getRandomValues) {
-      const b = new Uint8Array(12); globalThis.crypto.getRandomValues(b);
-      seeds.push(Array.from(b, (x) => x.toString(16).padStart(2, "0")).join(""));
-    } else seeds.push(Math.random().toString(16).slice(2) + Date.now().toString(16));
-  }
-  return pgBuildMultipart({ world: String(world ?? ""), caption: String(caption ?? ""), seeds, fallback: `----AlienPic_${Date.now()}_${Math.random().toString(36).slice(2)}` }, photoBytes);
+  const rnd = new Uint8Array(112); // 8 x 12-byte boundary seeds + 16-byte fallback, hex-encoded in Pure-Alien
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(rnd);
+  else for (let i = 0; i < rnd.length; i++) rnd[i] = Math.floor(Math.random() * 256);
+  const meta = { world: String(world ?? ""), caption: String(caption ?? ""), rnd: Array.from(rnd) };
+  return pgBuildMultipart(meta, photoBytes);
 }
 
 /** Render a crisp Alien-branded SVG bar chart for the Warehouse world conversion funnel. */
@@ -167,9 +163,7 @@ function createFeedPusher(st, { engine, onRankFeed, onCheckDbRead }) {
             if (ranked?.denied) return { denied: true, error: ranked.error };
             if (!ranked || !Array.isArray(ranked.posts)) return {};
             validate = typeof ranked.validateCommit === "function" ? ranked.validateCommit : null;
-            const sm = ranked.scoreMap || null;
-            const scores = sm && Object.fromEntries(Array.from(sm.entries(), ([k, v]) => [String(k), v]));
-            return { posts: ranked.posts, scores, hasVal: Boolean(validate) };
+            return { posts: ranked.posts, scores: ranked.scores ?? null, hasVal: Boolean(validate) };
           } catch { return {}; }
         },
         validate: () => validate(), dbChk: () => onCheckDbRead?.(callerDomain), pre: () => beforeCommit?.(),
@@ -250,5 +244,3 @@ export function createLiveAlienPicHost({
   host.syncWorldFilterToVm = (worldIdx) => st.syncEmit?.(8000000, worldIdx | 0, 0, "");
   return host;
 }
-
-export { SAFE_ASSET_RE, PLAYGROUND_POLICY_MASK, SVG_NS, asText, generateNebulaJpeg };
