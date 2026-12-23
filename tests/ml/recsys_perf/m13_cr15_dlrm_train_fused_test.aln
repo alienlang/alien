@@ -36,6 +36,7 @@
 (import ml.simt_sim :as sim)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Aborts the test with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -46,41 +47,20 @@
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr15_dlrm_train_fused_test " label ": " (format-sexp r)))))
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-;; Fills v[i..n) with values in (-scale, scale).
-(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (lcg seed))
-           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
-           ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-f32! v1 (fx+ i 1) n nx scale))))
-
 ;; Generates n deterministic f32 values in (-scale, scale).
 (def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 19)) scale))
+  (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 19)) scale))
 
 ;; Generates n deterministic binary targets (0.0 or 1.0) in f32-vec.
 (def- fill-bin! ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed))
+    (let* ((nx (mh/lcg seed))
            ((v1 !f32-vec) (put v i (if (fx= (fxand (fxshr nx 4) 1) 1) 1.0 0.0))))
       (fill-bin! v1 (fx+ i 1) n nx))))
 
 ;; Generates n deterministic 0/1 targets.
 (def- gen-targets ((n i64) (seed i64)) -> f32-vec
-  (fill-bin! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 31))))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
-;; True when thunk raises an error.
-(def- fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
+  (fill-bin! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 31))))
 
 ;; Positive f64 square root via ml.math_pure/rsqrt.
 (def- my-sqrt ((x f64)) -> f64
@@ -100,12 +80,6 @@
     (let* ((bv (at b i)) (diff (f64- (at a i) bv)))
       (rel-l2-f32 a b (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* bv bv))))))
 
-;; True when two f32-vecs are bit-identical at every element.
-(def- f32-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((not (f64= (at a i) (at b i))) nil)
-        (t (f32-bit-eq a b (fx+ i 1) n))))
-
 ;; Tolerance by dtype for training gradient parity.
 (def- dt-tol ((d sym)) -> f64
   (cond ((eq d 'f32) 1e-5) ((eq d 'f16) 5e-2) (t 1e-1)))
@@ -114,22 +88,14 @@
 ;; Gate 1: --caps none, 0 !dyn, 0 bra.uni, fail-closed, ptxas -v
 ;; ---------------------------------------------------------------------------
 
-;; Strips ; comments from source lines.
-(def- strip-comments ((lines (list str)) (acc (list str))) -> str
-  (if (null lines) (string-join (reverse acc) "\n")
-    (let* ((ln (car lines))
-           (i (string-find ln ";" 0))
-           (clean (if (fx< i 0) ln (sub ln 0 i))))
-      (strip-comments (cdr lines) (cons clean acc)))))
-
 ;; Verifies ml.cuda_dlrm_train_fused and ml.cuda_dlrm_train_kernels compile under --caps none with 0 !dyn and 0 bra.uni.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
-  (let* ((code1 (strip-comments (s/split-lines (read-file "lib/ml/cuda_dlrm_train_fused.aln")) nil))
-         (code2 (strip-comments (s/split-lines (read-file "lib/ml/cuda_dlrm_train_kernels.aln")) nil))
-         (_nd1 (check "zero !dyn in cuda_dlrm_train_fused.aln" (fx= 0 (count-sub code1 "!dyn" 0 0))))
-         (_nb1 (check "zero bra.uni in cuda_dlrm_train_fused.aln" (fx= 0 (count-sub code1 "bra.uni" 0 0))))
-         (_nd2 (check "zero !dyn in cuda_dlrm_train_kernels.aln" (fx= 0 (count-sub code2 "!dyn" 0 0))))
-         (_nb2 (check "zero bra.uni in cuda_dlrm_train_kernels.aln" (fx= 0 (count-sub code2 "bra.uni" 0 0))))
+  (let* ((code1 (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_dlrm_train_fused.aln")) nil))
+         (code2 (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_dlrm_train_kernels.aln")) nil))
+         (_nd1 (check "zero !dyn in cuda_dlrm_train_fused.aln" (fx= 0 (mh/count-sub code1 "!dyn" 0 0))))
+         (_nb1 (check "zero bra.uni in cuda_dlrm_train_fused.aln" (fx= 0 (mh/count-sub code1 "bra.uni" 0 0))))
+         (_nd2 (check "zero !dyn in cuda_dlrm_train_kernels.aln" (fx= 0 (mh/count-sub code2 "!dyn" 0 0))))
+         (_nb2 (check "zero bra.uni in cuda_dlrm_train_kernels.aln" (fx= 0 (mh/count-sub code2 "bra.uni" 0 0))))
          (alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
          (r1 (sh/exec-cmd (list alien "--file" "lib/ml/cuda_dlrm_train_fused.aln"
                                 "--lib-dir" "lib" "--caps" "none" "--check-only") ""))
@@ -162,10 +128,10 @@
     (check "top last != 1 rejected" (not (dt/dlrm-train-cfg-ok-p (dt/make-dlrmtraincfg 'f32 17 7 3 13 '(11 13) '(19 2) 'bce))))
     (check "u32 overflow rejected" (not (dt/dlrm-train-cfg-ok-p (dt/make-dlrmtraincfg 'f32 1000000 7 3 64 '(5000 64) '(64 1) 'bce))))
     (check "huge nt overflow rejected" (not (dt/dlrm-train-cfg-ok-p (dt/make-dlrmtraincfg 'f32 1 7 10000000000 4 '(4) '(1) 'bce))))
-    (check "bad cfg build fails" (fails-p (lambda () (dt/dlrm-fused-train-plan-build
+    (check "bad cfg build fails" (mh/fails-p (lambda () (dt/dlrm-fused-train-plan-build
                                                        (dt/make-dlrmtraincfg 'f32 0 7 3 13 '(11 13) '(19 1) 'bce) kids refs))))
-    (check "missing kid fails" (fails-p (lambda () (dt/dlrm-fused-train-plan-build good (map) refs))))
-    (check "missing ref fails" (fails-p (lambda () (dt/dlrm-fused-train-plan-build good kids (map)))))
+    (check "missing kid fails" (mh/fails-p (lambda () (dt/dlrm-fused-train-plan-build good (map) refs))))
+    (check "missing ref fails" (mh/fails-p (lambda () (dt/dlrm-fused-train-plan-build good kids (map)))))
     ;; compile! must return (err . msg) without raising or loading kernels when refs or n-in are invalid
     (let* ((r-miss (dt/dlrm-fused-train-plan-compile!
                      (lambda ((nm str) (ptx str) (bx i64)) (error "should not load on missing ref"))
@@ -525,15 +491,6 @@
 ;; Runtime helpers for Gate 2 & Gate 3
 ;; ---------------------------------------------------------------------------
 
-;; Returns current live handle count on sess via INFO.
-(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let* ((info (ok "INFO" (rt/rt-rpc sess "INFO")))
-         (i (string-find info "live_handles=" 0)))
-    (if (fx< i 0) -1
-      (let* ((s0 (sub info (fx+ i 13) (len info)))
-             (j (string-find s0 " " 0)))
-        (int (if (fx< j 0) s0 (sub s0 0 j)))))))
-
 ;; Uploads f32-vec to device and casts to target dt when dt != 'f32.
 (def- upload-dt! ((sess rt/RtSession) (v f32-vec) (d sym)) -> i64 (!io !fs !net !try)
   (let ((h32 (ok "up" (rt/rt-upload-f32 sess v))))
@@ -550,10 +507,6 @@
            (v (ok "dl" (rt/rt-download-f32 sess h32)))
            (_f (rt/rt-free sess h32)))
       v)))
-
-;; Frees every handle in hs.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-all! sess (cdr hs)))))
 
 ;; Frees every handle in a string->handle map.
 (def- free-hmap! ((sess rt/RtSession) (m (map str i64)) (ks (list str))) -> bool (!io !net !try)
@@ -674,7 +627,7 @@
 (def- verify-bit-eq! ((label str) (names (list str)) (a1 (map str f32-vec)) (a2 (map str f32-vec))) -> bool
   (if (null names) t
     (let* ((nm (car names)) (v1 (get a1 nm)) (v2 (get a2 nm)))
-      (check (cat label " A2!=A1 bit-identical on " nm) (f32-bit-eq v1 v2 0 (len v1)))
+      (check (cat label " A2!=A1 bit-identical on " nm) (mh/f32-eq-p v1 v2 0 (len v1)))
       (verify-bit-eq! label (cdr names) a1 a2))))
 
 ;; ---------------------------------------------------------------------------
@@ -710,7 +663,7 @@
                              (ga1 (download-outs! sess c okeys oa1 (map)))
                              (gb1 (download-outs! sess c okeys ob1 (map)))
                              (ga2 (download-outs! sess c okeys oa2 (map)))
-                             (_fa (free-all! sess (append oa1 (append ob1 oa2))))
+                             (_fa (mh/free-all! sess (append oa1 (append ob1 oa2))))
                              (lbl (cat tag "_" (str d) "_" (str lk))))
                         (verify-vs-f64! (cat lbl "_A1") okeys ga1 ref-a (dt-tol d))
                         (verify-vs-f64! (cat lbl "_B1") okeys gb1 ref-b (dt-tol d))
@@ -718,7 +671,7 @@
                         t))))
          (_pf (free-live-plan! sess th))
          (_fh (free-hmap! sess hmap-a ikeys))
-         (_fb (free-all! sess in-b)))
+         (_fb (mh/free-all! sess in-b)))
     (if (eq (at r 0) 'err) (error (str (at r 1))) t)))
 
 ;; Tests odd small shape (B=17, nt=3, D=13) for (d, lk).
@@ -849,7 +802,7 @@
 (def- run-th-n! ((sess rt/RtSession) (th dt/DlrmTrainHandle) (ins (list i64)) (n i64)) -> bool (!io !net !try)
   (if (fx<= n 0) t
     (let* ((outs (run-live-plan! sess th ins))
-           (_f (free-all! sess outs)))
+           (_f (mh/free-all! sess outs)))
       (run-th-n! sess th ins (fx- n 1)))))
 
 ;; Computes max |a[i] - b[i]| over [0, n).
@@ -935,7 +888,7 @@
          (oa2 (run-live-plan! sess th in-a))
          (ga1 (download-outs! sess c okeys oa1 (map)))
          (ga2 (download-outs! sess c okeys oa2 (map)))
-         (_fo (free-all! sess (append oa1 (append ob1 oa2))))
+         (_fo (mh/free-all! sess (append oa1 (append ob1 oa2))))
          (_chk-p (verify-vs-f32! (cat "prod_" (str d)) d okeys ga1 ref-map (dt-tol d)))
          (_chk-eq (verify-bit-eq! (cat "prod_" (str d)) okeys ga1 ga2))
          (fused-us (if (fx> iters 0)
@@ -949,7 +902,7 @@
                      0.0))
          (_pf (free-live-plan! sess th))
          (_fh (free-hmap! sess hmap-a ikeys))
-         (_fb (free-all! sess in-b)))
+         (_fb (mh/free-all! sess in-b)))
     (if (fx> iters 0)
       (print (cat "[BENCH] DLRM-Train B=4096 nt=8 D=64 " (str d) " ("
                   (str (length (dt/dlrmtrainplan-lines (dt/dlrmtrainhandle-plan th)))) " ops): "
@@ -1079,25 +1032,9 @@
   (test-extra-paths-dt! sess 'f16)
   t)
 
-;; Runs sanitize-work! under compute-sanitizer --tool <tool> with ALIEN_ML_PLAN_CGRAPH=1.
+;; Run sanitize-work! under compute-sanitizer --tool <tool> with ALIEN_ML_PLAN_CGRAPH=1.
 (def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((log (sh/path-join dir (cat tool ".log")))
-         (path (sh/path-join dir (cat "cuda-" tool)))
-         (_w (check (cat "write " tool " launcher")
-                    (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" cs
-                                               "' --tool " tool " --log-file '" log "' '"
-                                               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
-         (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
-         (_b (check (cat "compute-sanitizer " tool " backend==cuda") (equal (rt/rtsession-backend sess) "cuda")))
-         (_r (sanitize-work! sess))
-         (_s (rt/rt-stop sess))
-         (txt (read-file log)))
-    (check (cat "compute-sanitizer " tool ": " txt)
-           (if (equal tool "racecheck")
-             (s/contains txt "RACECHECK SUMMARY: 0 hazards")
-             (s/contains txt "ERROR SUMMARY: 0 errors")))
-    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards)"))
-    t))
+  (mh/sanitize-tool! dir bin cs tool t sanitize-work!))
 
 ;; Opt-in Gate 3 (ALIEN_CR15_SANITIZE=1).
 (def- gate3! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -1117,16 +1054,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
-
-;; True when CUDA is explicitly disabled via CUDA_VISIBLE_DEVICES="".
-(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
-  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (and (stringp cvd) (equal cvd ""))))
-
-;; Returns ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
-(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
 
 ;; Writes a launcher wrapper enabling CUDA Graph plan replay.
 (def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
@@ -1508,9 +1435,9 @@
          (_g1b (gate1b-fail-closed!))
          (_g1c (gate1c-ptxas! dir))
          (_g1d (gate1d-ptx-interp!)))
-    (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
+    (if (and (mh/cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
       (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
-      (let* ((bin (daemon-bin))
+      (let* ((bin (mh/daemon-bin))
              (launcher (cg-launcher! dir bin))
              (gpu-r (rt/rt-start launcher "cuda")))
         (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
@@ -1519,14 +1446,14 @@
             (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
               (error (cat "CR15-W6: CUDA daemon unavailable: " (format-sexp gpu-r)))
               (print "[SKIP] Gate 2 / 3: CUDA daemon unavailable")))
-          (let* ((gpu (cdr gpu-r)) (h0 (live-handles gpu)))
+          (let* ((gpu (cdr gpu-r)) (h0 (mh/live-handles-rpc gpu)))
             (if (equal (sh/getenv-or "ALIEN_CR15_SANITIZE" "") "1")
               (progn (rt/rt-stop gpu) (print "[SKIP] Gate 2: ALIEN_CR15_SANITIZE=1 runs Gate 1 + Gate 3 only"))
               (progn
                 (ok "no-tf32" (rt/rt-set-tf32 gpu nil))
                 (gate2a-small-parity! gpu)
                 (gate2b-prod! gpu)
-                (let ((h1 (live-handles gpu)))
+                (let ((h1 (mh/live-handles-rpc gpu)))
                   (rt/rt-stop gpu)
                   (check (cat "GPU handle leak: " (str h0) " -> " (str h1)) (fx= h0 h1))
                   (print "[PASS] Gate 2: 0 GPU handle leaks"))

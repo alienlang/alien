@@ -36,6 +36,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
+(import ml_common_helpers :as mh)
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (pass bool)) -> bool
@@ -45,15 +46,6 @@
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "CR9 bf16 " label ": " (format-sexp r)))))
 
-;; LCG step for deterministic data.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
 ;; ---------------------------------------------------------------------------
 ;; Gate 1a: ptxas certification of the CAST kernels
 ;; ---------------------------------------------------------------------------
@@ -62,7 +54,7 @@
 (def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (optional bool)) -> bool (!io !exec)
   (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
          (txt (cat (at r 1) (at r 2)))
-         (zeros (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+         (zeros (mh/count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
     (cond
       ((and optional (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
        (print (cat "[SKIP] ptxas " arch ": not supported by this ptxas")))
@@ -97,9 +89,9 @@
       (print "[SKIP] CR9 ptxas gate: cc or ptxas not found (set ALIEN_ML_PTXAS)")
       (let* ((txt (extract! cc dir))
              (path (sh/path-join dir "cast.ptx")))
-        (check "CAST PTX has 6 entries" (fx= 6 (count-sub txt ".visible .entry" 0 0)))
+        (check "CAST PTX has 6 entries" (fx= 6 (mh/count-sub txt ".visible .entry" 0 0)))
         (check "CAST PTX uses 128-bit loads and stores"
-               (and (fx= (count-sub txt "ld.global.nc.v4." 0 0) 8) (fx= (count-sub txt "st.global.v4." 0 0) 8)))
+               (and (fx= (mh/count-sub txt "ld.global.nc.v4." 0 0) 8) (fx= (mh/count-sub txt "st.global.v4." 0 0) 8)))
         (check "f32 -> bf16 rounds with integer RNE (no canonical-NaN cvt.rn.bf16)" (not (s/contains txt "cvt.rn.bf16")))
         (check "write PTX" (sh/write-atomic path txt 384))
         (ptxas-arch! ptxas path dir "sm_80" nil)
@@ -199,14 +191,14 @@
 
 ;; n source elements: the specials, then LCG bit patterns of the dtype's width.
 (def- pattern ((dt sym) (n i64)) -> (list i64)
-  (pattern-loop (specials dt) (if (eq dt 'f32) 4294967295 65535) n 0 (lcg (fx+ n 77)) nil))
+  (pattern-loop (specials dt) (if (eq dt 'f32) 4294967295 65535) n 0 (mh/lcg (fx+ n 77)) nil))
 
 ;; Tail loop of pattern.
 (def- pattern-loop ((sp (list i64)) (mask i64) (n i64) (i i64) (x i64) (acc (list i64))) -> (list i64)
   (cond
     ((fx>= i n) (reverse acc))
     ((pairp sp) (pattern-loop (cdr sp) mask n (fx+ i 1) x (cons (car sp) acc)))
-    (t (let ((y (lcg x)))
+    (t (let ((y (mh/lcg x)))
          (pattern-loop sp mask n (fx+ i 1) y (cons (fxand (fxor (fxshl y 9) (fxshr x 7)) mask) acc))))))
 
 ;; Little-endian bytes of the w-byte elements vals.
@@ -243,14 +235,6 @@
 (def- cast-eager! ((sess rt/RtSession) (dst sym) (h i64)) -> i64 (!io !fs !net !try)
   (car (ok (cat "CAST " (str dst)) (rt/rt-batch-run sess nil (list 0) (list (cat "CAST " (str dst) " h:" (str h)))))))
 
-;; Frees handles, ignoring stale ones.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
-
-;; Live handles of a daemon (leak checks).
-(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles")))) (if (null v) -1 v)))
-
 ;; ---------------------------------------------------------------------------
 ;; Gate 2a: CAST known answers
 ;; ---------------------------------------------------------------------------
@@ -277,7 +261,7 @@
            (h (ok "upload" (rt/rt-upload-bytes sess src 1 (pack (list (at c 2)) (dt-bytes src)))))
            (o (cast-eager! sess dst h))
            (got (elem (bytes! sess o) 0 (dt-bytes dst))))
-      (free-all! sess (list h o))
+      (mh/free-all! sess (list h o))
       (check (cat label " CAST " (str src) " -> " (str dst) " of " (str (at c 2)) ": got " (str got) ", want " (str (at c 3)))
              (fx= got (at c 3)))
       (answers! sess label (cdr cases)))))
@@ -290,14 +274,14 @@
 ;; returns the replayed bytes (every handle and the graph freed).
 (def- capture-cast! ((sess rt/RtSession) (src sym) (dst sym) (n i64)) -> str (!io !fs !fs-ro !net !try)
   (let* ((h (up-pattern! sess src n))
-         (_b (raw! sess "CGRAPH_BEGIN"))
+         (_b (mh/raw! sess "CGRAPH_BEGIN"))
          (o (car (ok (cat "CAST " (str src) " -> " (str dst) " inside a fresh capture")
                      (rt/rt-batch-run sess nil (list 0) (list (cat "CAST " (str dst) " h:" (str h)))))))
-         (gid (raw! sess "CGRAPH_END"))
-         (_r (raw! sess (cat "CGRAPH_RUN " gid " 1 1")))
+         (gid (mh/raw! sess "CGRAPH_END"))
+         (_r (mh/raw! sess (cat "CGRAPH_RUN " gid " 1 1")))
          (got (bytes! sess o)))
-    (raw! sess (cat "CGRAPH_FREE " gid))
-    (free-all! sess (list h o))
+    (mh/raw! sess (cat "CGRAPH_FREE " gid))
+    (mh/free-all! sess (list h o))
     got))
 
 ;; Starts a fresh daemon through launcher and runs its very first CASTs inside captures (every pair); returns
@@ -306,9 +290,9 @@
   (let* ((sess (ok "fresh cuda daemon" (rt/rt-start launcher "cuda")))
          (r (xa-try (lambda ()
                       (check (cat "fresh daemon backend " (rt/rtsession-backend sess)) (equal (rt/rtsession-backend sess) "cuda"))
-                      (let ((l0 (live sess))
+                      (let ((l0 (mh/live-handles sess))
                             (outs (fresh-pairs! sess (pairs) n)))
-                        (check (cat "fresh capture handle leak " (str l0) " -> " (str (live sess))) (fx= l0 (live sess)))
+                        (check (cat "fresh capture handle leak " (str l0) " -> " (str (mh/live-handles sess))) (fx= l0 (mh/live-handles sess)))
                         outs)))))
     (rt/rt-stop sess)
     (check (cat "fresh capture: " (str (at r 1))) (eq (at r 0) 'ok))
@@ -351,13 +335,13 @@
 
 ;; A deterministic f32 tensor of shape sh with values in (-scale, scale).
 (def- rand-t ((seed i64) (sh (list i64)) (scale f64)) -> ten/Tensor
-  (ten/tensor-from-f32-list sh (rand-list (lcg seed) (shape-n sh) scale nil)))
+  (ten/tensor-from-f32-list sh (rand-list (mh/lcg seed) (shape-n sh) scale nil)))
 
 ;; n deterministic values in (-scale, scale).
 (def- rand-list ((x i64) (n i64) (scale f64) (acc (list f64))) -> (list f64)
   (if (fx<= n 0)
     acc
-    (rand-list (lcg x) (fx- n 1) scale (cons (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)) acc))))
+    (rand-list (mh/lcg x) (fx- n 1) scale (cons (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)) acc))))
 
 ;; Element count of a shape.
 (def- shape-n ((sh (list i64))) -> i64
@@ -365,11 +349,11 @@
 
 ;; n ids in [0, m).
 (def- ids ((x i64) (n i64) (m i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) acc (ids (lcg x) (fx- n 1) m (cons (fxmod (fxshr x 5) m) acc))))
+  (if (fx<= n 0) acc (ids (mh/lcg x) (fx- n 1) m (cons (fxmod (fxshr x 5) m) acc))))
 
 ;; n labels in {0, 1}.
 (def- labels ((x i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (labels (lcg x) (fx- n 1) (cons (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0) acc))))
+  (if (fx<= n 0) acc (labels (mh/lcg x) (fx- n 1) (cons (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0) acc))))
 
 ;; 0, step, 2 * step, ... (n values).
 (def- ramp ((n i64) (step i64) (acc (list i64))) -> (list i64)
@@ -527,7 +511,7 @@
          (ei (worst i16 gi 0.0))
          (el (rel-err (car t16) (car gt)))
          (et (global-err (cdr t16) (cdr gt) 0.0 0.0)))
-    (free-all! sess (map-handles m (map-keys m)))
+    (mh/free-all! sess (map-handles m (map-keys m)))
     (check (cat label " " (model-name md) " FP32 vs golden: " (str e32)) (f64< e32 tol32))
     (check (cat label " " (model-name md) " BF16 infer vs FP32 golden: " (str ei)) (f64< ei 3.0e-2))
     (check (cat label " " (model-name md) " BF16 train loss vs FP32 golden: " (str el)) (f64< el 1.0e-2))
@@ -581,27 +565,21 @@
          (pid (ok "plan" (rt/rt-plan-create gpu 1 (list 0) (list (cat "CAST " (str dst) " p:0")))))
          (ph (car (ok "plan run" (rt/rt-plan-run gpu pid (list hg) nil))))
          (planned (bytes! gpu ph))
-         (_b (raw! gpu "CGRAPH_BEGIN"))
+         (_b (mh/raw! gpu "CGRAPH_BEGIN"))
          (gh (cast-eager! gpu dst hg))
-         (gid (raw! gpu "CGRAPH_END"))
-         (_r (raw! gpu (cat "CGRAPH_RUN " gid " 1 3")))
+         (gid (mh/raw! gpu "CGRAPH_END"))
+         (_r (mh/raw! gpu (cat "CGRAPH_RUN " gid " 1 3")))
          (replayed (bytes! gpu gh)))
-    (raw! gpu (cat "CGRAPH_FREE " gid))
+    (mh/raw! gpu (cat "CGRAPH_FREE " gid))
     (rt/rt-plan-free gpu pid)
-    (free-all! cpu (list hc oc))
-    (free-all! gpu (list hg og ph gh))
+    (mh/free-all! cpu (list hc oc))
+    (mh/free-all! gpu (list hg og ph gh))
     (check (cat "CAST " (str src) " -> " (str dst) " n=" (str n) ": " (str (len want)) " bytes")
            (fx= (len want) (fx* n (dt-bytes dst))))
     (check (cat "eager CUDA CAST " (str src) " -> " (str dst) " n=" (str n) " bit-identical to CPU") (equal eager want))
     (check (cat "PLAN_RUN CUDA CAST " (str src) " -> " (str dst) " n=" (str n) " bit-identical to CPU") (equal planned want))
     (check (cat "CUDA Graph CAST " (str src) " -> " (str dst) " n=" (str n) " bit-identical to CPU") (equal replayed want))
     t))
-
-;; One raw daemon request; returns the payload after "OK 7" (fails on an error reply).
-(def- raw! ((sess rt/RtSession) (line str)) -> str (!io !net !try)
-  (let ((r (s/trim (ok line (rt/rt-raw-rpc sess (cat "V1 7 " line))))))
-    (check (cat line ": " r) (or (equal r "OK 7") (s/starts-with r "OK 7 ")))
-    (if (equal r "OK 7") "" (s/trim (sub r 5 (len r))))))
 
 ;; Every pair at every size.
 (def- cast-suite! ((cpu rt/RtSession) (gpu rt/RtSession) (ps (list (pair sym sym))) (ns (list i64))) -> i64
@@ -626,8 +604,8 @@
     (check (cat "auto-captured plan replays: " info) (and (s/contains info "cgraph=1") (not (s/contains info "replays=0 "))))
     (check "auto-captured plan CAST chains bit-identical to CPU"
            (and (equal (bytes! pg (car runs)) (bytes! cpu (car want))) (equal (bytes! pg (cadr runs)) (bytes! cpu (cadr want)))))
-    (free-all! cpu (cons hc want))
-    (free-all! pg (cons hg runs))
+    (mh/free-all! cpu (cons hc want))
+    (mh/free-all! pg (cons hg runs))
     (rt/rt-plan-free cpu pc)
     (rt/rt-plan-free pg pid)
     (print (cat "[PASS] auto-captured plan CUDA Graph: CAST chains bit-identical to CPU (" info ")"))
@@ -637,7 +615,7 @@
 (def- plan-runs! ((sess rt/RtSession) (pid i64) (h i64) (n i64) (prev (list i64))) -> (list i64) (!io !net !try)
   (if (fx<= n 0)
     prev
-    (let ((_f (free-all! sess prev)))
+    (let ((_f (mh/free-all! sess prev)))
       (plan-runs! sess pid h (fx- n 1) (ok "plan run" (rt/rt-plan-run sess pid (list h) nil))))))
 
 ;; A fresh CUDA daemon whose very first CAST of each pair runs inside a capture: replays bit-identical to the CPU.
@@ -655,7 +633,7 @@
     (let* ((h (up-pattern! cpu (car (car ps)) n))
            (o (cast-eager! cpu (cdr (car ps)) h))
            (b (bytes! cpu o)))
-      (free-all! cpu (list h o))
+      (mh/free-all! cpu (list h o))
       (cons b (cpu-casts! cpu (cdr ps) n)))))
 
 ;; Loaded kernel count of a daemon (KERNEL_LIST entries).
@@ -676,7 +654,7 @@
          (o2 (download-all! gpu (ok "exec 2" (frt/ml-exec-compiled! gpu cg (list xh) nil))))
          (k2 (kernels gpu)))
     (frt/ml-free-compiled! gpu cg)
-    (free-all! gpu (list (ten/tensor-rt-handle x) (ten/tensor-rt-handle xh)))
+    (mh/free-all! gpu (list (ten/tensor-rt-handle x) (ten/tensor-rt-handle xh)))
     (check (cat "bf16 full-tensor sum kernel leak: " (str k0) " -> " (str k1) " -> " (str k2)) (and (fx= k0 k1) (fx= k1 k2)))
     (check (cat "bf16 full-tensor sum: " (format-sexp (car o1))) (and (equal (car o1) (list 1536.0)) (equal o1 o2)))
     (print (cat "[PASS] bf16 full-tensor sum via eager ml-exec-compiled!: 0 kernels loaded per run (" (str k0) " loaded)"))
@@ -704,7 +682,7 @@
          (outs (ok "run grad" (xr/ml-plan-run! sess plan (list x w) nil)))
          (r (list (bytes! sess (ten/tensor-rt-handle (car outs))) (bytes! sess (ten/tensor-rt-handle (cadr outs))))))
     (xr/ml-plan-free! sess plan)
-    (free-all! sess (list (ten/tensor-rt-handle x) (ten/tensor-rt-handle w) (ten/tensor-rt-handle (car outs))
+    (mh/free-all! sess (list (ten/tensor-rt-handle x) (ten/tensor-rt-handle w) (ten/tensor-rt-handle (car outs))
                           (ten/tensor-rt-handle (cadr outs))))
     r))
 
@@ -718,7 +696,7 @@
          (got-i (run-fast! gpu md ks specs m nil))
          (got-t (run-fast! gpu md ks specs m t))
          (e (f64max (worst got-i want-i 0.0) (worst got-t want-t 0.0))))
-    (free-all! gpu (map-handles m (map-keys m)))
+    (mh/free-all! gpu (map-handles m (map-keys m)))
     (check (cat "ml-compile-fast " (model-name md) " BF16 vs ml-plan-compile!: " (str e)) (f64< e 1.0e-5))
     (print (cat "[PASS] ml-compile-fast " (model-name md) " BF16 infer + train match ml-plan-compile! (err " (str e) ")"))
     t))
@@ -750,8 +728,8 @@
 ;; Every live gate with leak checks on both daemons.
 (def- live-suite! ((cpu rt/RtSession) (gpu rt/RtSession) (pg rt/RtSession) (golden (list any)) (only str)) -> bool
   (!io !fs !fs-ro !net !exec !try)
-  (let* ((l0c (live cpu))
-         (l0g (live gpu)))
+  (let* ((l0c (mh/live-handles cpu))
+         (l0g (mh/live-handles gpu)))
     (if (want only "cast")
       (progn (answers! gpu "CUDA" (answers))
              (print (cat "[PASS] " (str (cast-suite! cpu gpu (pairs) (list 0 1 3 7 15 16 17 65537)))
@@ -762,8 +740,8 @@
     (if (want only "autograd") (autograd-live! cpu gpu) t)
     (if (want only "models") (gpu-models! gpu (models) golden) t)
     (if (want only "fast") (and (fast-case! gpu (car (models))) (fast-case! gpu (cadr (models)))) t)
-    (check (cat "CPU handle leak " (str l0c) " -> " (str (live cpu))) (fx= l0c (live cpu)))
-    (check (cat "CUDA handle leak " (str l0g) " -> " (str (live gpu))) (fx= l0g (live gpu)))
+    (check (cat "CPU handle leak " (str l0c) " -> " (str (mh/live-handles cpu))) (fx= l0c (mh/live-handles cpu)))
+    (check (cat "CUDA handle leak " (str l0g) " -> " (str (mh/live-handles gpu))) (fx= l0g (mh/live-handles gpu)))
     (print (cat "[PASS] zero leaked handles (cpu " (str l0c) ", cuda " (str l0g) ")"))
     t))
 
@@ -794,17 +772,9 @@
     (rt/rt-stop pg)
     (check (cat "live suite: " (str (at r 1))) (eq (at r 0) 'ok))))
 
-;; Resolves only a caller-supplied executable or the source-fingerprinted build cache.
-(def- daemon () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; The daemon gates: CPU known answers and models, then the opt-in live CUDA suite.
 (def- daemon-gates! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((bin (daemon))
+  (let* ((bin (mh/resolve-daemon!))
          (cpu (ok "cpu daemon" (rt/rt-start bin "cpu")))
          (r (xa-try (lambda ()
                       (mock-capture-gate! bin dir)

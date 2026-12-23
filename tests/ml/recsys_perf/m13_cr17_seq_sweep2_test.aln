@@ -29,6 +29,7 @@
 (import ml.math_pure :as mp)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a descriptive label.
 (def- check ((label str) (pass bool)) -> bool
@@ -52,11 +53,6 @@
 (def- f2 ((x f64)) -> str
   (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
     (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
-
-;; Counts non-overlapping occurrences of needle in hay from pos.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; Deterministic LCG step.
 (def- lcg ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))
@@ -83,7 +79,7 @@
 (def- dyn-lines ((ls (list str)) (acc i64)) -> i64
   (cond ((null ls) acc)
         ((s/starts-with (s/trim (car ls)) ";") (dyn-lines (cdr ls) acc))
-        (t (dyn-lines (cdr ls) (fx+ acc (count-sub (car ls) (cat "!" "dyn") 0 0))))))
+        (t (dyn-lines (cdr ls) (fx+ acc (mh/count-sub (car ls) (cat "!" "dyn") 0 0))))))
 
 ;; Source of the --caps none purity probe.
 (def- caps-probe-src () -> str
@@ -328,11 +324,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live CUDA parity, edge cases, +2B scalar, A/B/A replay, 719 traps, timings
 ;; ---------------------------------------------------------------------------
-
-;; Current live daemon handle count.
-(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles"))))
-    (if (null v) -1 v)))
 
 ;; Frees a list of tensors whose handles live on sess.
 (def- free-tens! ((sess rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
@@ -898,7 +889,7 @@
       ((eq (car rs) 'err)
        (error (cat "m13_cr17_seq_sweep2_test: ALIEN_ML_REQUIRE_CUDA=1 but " (str (cdr rs)))))
       (t
-       (let* ((sess (cdr rs)) (h0 (live-handles sess)))
+       (let* ((sess (cdr rs)) (h0 (mh/live-handles sess)))
          (let ((res (xa-try
                       (lambda ()
                         (test-lnb-parity! sess 'bf16 33 128 nil)
@@ -925,7 +916,7 @@
                         (bench-bwd! sess 'bf16 65536 384 t)
                         (bench-bwd! sess 'bf16 16384 512 nil)
                         (bench-bwd! sess 'f16  16384 512 nil)
-                        (let ((h1 (live-handles sess)))
+                        (let ((h1 (mh/live-handles sess)))
                           (check (cat "handle leak: before=" (str h0) " after=" (str h1)) (fx= h0 h1)))
                         t))))
            (rt/rt-stop sess)
@@ -985,18 +976,10 @@
          (print "[PASS] Gate 3: compute-sanitizer memcheck (0 errors) + racecheck (0 hazards) + initcheck (0 errors) over aligned, +2B & partial-CTA rows")
          t)))))
 
-;; Resolves the CUDA daemon binary via ALIEN_ML_RT_BIN (empty string forces skip) or rt-build-daemon.
-(def- find-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "__UNSET__")))
-    (if (not (equal env "__UNSET__"))
-      env
-      (let ((r (rt/rt-build-daemon "." nil)))
-        (if (and (pairp r) (eq (car r) 'ok)) (cdr r) "")))))
-
 ;; Entry point: runs Gate 1, Gate 2, and Gate 3 with guaranteed xa-try temp-dir cleanup.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien_cr17_sweep2"))
-         (bin (find-daemon!))
+         (bin (mh/find-daemon!))
          (res (xa-try
                 (lambda ()
                   (gate1-caps! dir)

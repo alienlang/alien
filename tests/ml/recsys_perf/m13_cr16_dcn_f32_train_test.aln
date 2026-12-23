@@ -28,6 +28,7 @@
 (import ml.tensor :as ten)
 (import ml.exec_rt :as xr)
 (import ml.math_pure :as mp)
+(import ml_common_helpers :as mh)
 
 ;; Asserts cond, aborting with msg on failure.
 (def- check ((msg str) (ok bool)) -> bool
@@ -51,24 +52,9 @@
   (let ((b (sh/getenv-or "ALIEN_BIN" "build/alien")))
     (if (sh/exec-p b) b (let ((w (sh/which "alien"))) (if (null w) b w)))))
 
-;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: pure --caps none, plan structure, ptxas -v 0-stack/0-spill/0-warn
 ;; ---------------------------------------------------------------------------
-
-;; Counts non-comment lines containing needle.
-(def- count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
-  (if (null ls) acc
-    (let ((tr (s/trim-left (car ls))))
-      (count-code-lines (cdr ls) needle
-                        (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
 
 ;; Verifies ml.plan_dcn_fuse and ml.cuda_dcn_fused pass --caps none with 0 !dyn.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -83,8 +69,8 @@
                      "         (k2 (dcn/dcn-kernel-verified (pdf/dcn-dy-kernel-ast 'f32 2048))))\n"
                      "    (if (and (fx> (length (pdf/dcnplan-lines p)) 10) (eq (car k1) 'ok) (eq (car k2) 'ok)) 0 1)))\n"))
          (src (sh/path-join dir "caps_probe.aln")))
-    (check "plan_dcn_fuse 0 !dyn" (fx= (count-code-lines (s/split-lines s1) "!dyn" 0) 0))
-    (check "cuda_dcn_fused 0 !dyn" (fx= (count-code-lines (s/split-lines s2) "!dyn" 0) 0))
+    (check "plan_dcn_fuse 0 !dyn" (fx= (mh/count-code-lines (s/split-lines s1) "!dyn" 0) 0))
+    (check "cuda_dcn_fused 0 !dyn" (fx= (mh/count-code-lines (s/split-lines s2) "!dyn" 0) 0))
     (write-file src probe)
     (let ((r (sh/exec-cmd (list (alien-bin) "-O1" "--caps" "none" "--lib-dir" "lib" "--file" src "--run" "main") "")))
       (check (cat "--caps none probe failed: " (at r 1) (at r 2)) (fx= (at r 0) 0)))
@@ -410,10 +396,6 @@
   (if (null ts) t
     (progn (ok "free" (rt/rt-free sess (ten/tensor-rt-handle (car ts)))) (free-ts! sess (cdr ts)))))
 
-;; Live device handle count.
-(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles")))) (if (null v) -1 v)))
-
 ;; Builds L layer weight/bias f32-vecs and f64-vecs.
 (def- make-layers ((l i64) (n i64) (seed i64) (sc f64) (ws (list f32-vec)) (bs (list f32-vec)))
   -> (pair (list f32-vec) (list f32-vec))
@@ -448,7 +430,7 @@
 ;; Runs one strict-FP32 dcn-fused-plan-compile! case, checking float64 parity, bit-identical replay, and 0 leaks.
 (def- run-case! ((sess rt/RtSession) (label str) (m i64) (n i64) (layers i64) (train bool) (kn bool)) -> bool
   (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live sess))
+  (let* ((h0 (mh/live-handles sess))
          (sc (f64/ 0.4 (f64sqrt (f64 n))))
          (x0 (rnd-vec 101 (fx* m n) 0.5))
          (wb (make-layers layers n 200 sc nil nil))
@@ -474,7 +456,7 @@
     (free-ts! sess o1) (free-ts! sess o2)
     (ok "free-plan" (xr/ml-plan-free! sess pl))
     (free-ts! sess ins)
-    (check (cat label ": handle leak " (str h0) " -> " (str (live sess))) (fx= h0 (live sess)))
+    (check (cat label ": handle leak " (str h0) " -> " (str (mh/live-handles sess))) (fx= h0 (mh/live-handles sess)))
     (print (cat "[PASS] " label ": f64 parity <= 1e-5, bit-identical replay, 0 leaks"))
     t))
 
@@ -492,7 +474,7 @@
 ;; Runs a large strict-FP32 inference plan and checks sampled rows against float64 reference, bit-identical replay, and 0 leaks.
 (def- run-sampled-infer-case! ((sess rt/RtSession) (label str) (m i64) (n i64) (layers i64) (kn bool) (rows (list i64))) -> bool
   (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live sess))
+  (let* ((h0 (mh/live-handles sess))
          (sc (f64/ 0.4 (f64sqrt (f64 n))))
          (x0 (rnd-vec 101 (fx* m n) 0.5))
          (wb (make-layers layers n 200 sc nil nil))
@@ -519,7 +501,7 @@
     (free-ts! sess o1) (free-ts! sess o2)
     (ok "free-plan" (xr/ml-plan-free! sess pl))
     (free-ts! sess ins)
-    (check (cat label ": handle leak " (str h0) " -> " (str (live sess))) (fx= h0 (live sess)))
+    (check (cat label ": handle leak " (str h0) " -> " (str (mh/live-handles sess))) (fx= h0 (mh/live-handles sess)))
     (print (cat "[PASS] " label ": sampled f64 parity <= 1e-5 (" (str k) " rows), bit-identical replay, 0 leaks"))
     t))
 
@@ -570,7 +552,7 @@
 ;; Runs one compact compile+run+free pass (no host f64 ref) for sanitizer coverage, verifying 0 handle leaks.
 (def- run-san-one! ((sess rt/RtSession) (m i64) (n i64) (layers i64) (train bool) (kn bool)) -> bool
   (!io !fs !net !try)
-  (let* ((h0 (live sess))
+  (let* ((h0 (mh/live-handles sess))
          (x-t (up-t! sess (rnd-vec 11 (fx* m n) 0.5) (list m n)))
          (wb (make-layers layers n 21 0.05 nil nil))
          (w-ts (up-list! sess (car wb) (list n n) kn n nil))
@@ -586,7 +568,7 @@
     (free-ts! sess o1) (free-ts! sess o2)
     (ok "san free-plan" (xr/ml-plan-free! sess pl))
     (free-ts! sess ins)
-    (check (cat "san leak " (str m) "x" (str n)) (fx= h0 (live sess)))
+    (check (cat "san leak " (str m) "x" (str n)) (fx= h0 (mh/live-handles sess)))
     t))
 
 ;; Exercises odd, narrow, wide, and w-kn=t edge shapes under compute-sanitizer.
@@ -766,7 +748,7 @@
          (_3 (gate-ptxas! dir))
          (_4 (gate-simt-diff!))
          (req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1"))
-         (bin (resolve-daemon!))
+         (bin (mh/resolve-daemon!))
          (probe (rt/rt-start bin "cuda")))
     (cond
       ((and (pairp probe) (eq (car probe) 'ok))

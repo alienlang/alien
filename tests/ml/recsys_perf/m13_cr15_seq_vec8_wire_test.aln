@@ -30,6 +30,7 @@
 (import ml.math_pure :as mp)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a descriptive label.
 (def- check ((label str) (pass bool)) -> bool
@@ -56,11 +57,6 @@
 (def- f2 ((x f64)) -> str
   (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
     (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
-
-;; Counts non-overlapping occurrences of needle in hay from pos.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Graph builders for the 5 sequence ops (standard ml.ops DAGs)
@@ -105,7 +101,7 @@
 (def- dyn-lines ((ls (list str)) (acc i64)) -> i64
   (cond ((null ls) acc)
         ((s/starts-with (s/trim (car ls)) ";") (dyn-lines (cdr ls) acc))
-        (t (dyn-lines (cdr ls) (fx+ acc (count-sub (car ls) (cat "!" "dyn") 0 0))))))
+        (t (dyn-lines (cdr ls) (fx+ acc (mh/count-sub (car ls) (cat "!" "dyn") 0 0))))))
 
 ;; Source of the --caps none probe over the CR15-W4 pure modules.
 (def- caps-probe-src () -> str
@@ -231,14 +227,6 @@
     (print "[PASS] Gate 1b: all 5 pure sequence-op matchers accept valid DAGs and fail closed on invalid shapes/dtypes")
     t))
 
-;; Finds ptxas in PATH or standard CUDA directories.
-(def- find-ptxas () -> (? str) (!fs-ro !exec)
-  (let ((p (sh/which "ptxas")))
-    (cond ((not (null p)) p)
-          ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
-          ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
-          (t nil))))
-
 ;; Certifies one PTX module on arch: 0 stack, 0 spills, 0 warnings.
 (def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (what str)) -> bool (!io !exec)
   (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
@@ -249,7 +237,7 @@
       (t (check (cat "ptxas " what " " arch ": " txt) (fx= 0 (at r 0)))
          (check (cat "ptxas warning " what " " arch ": " txt) (not (s/contains txt "arning")))
          (check (cat "ptxas spill " what " " arch ": " txt)
-                (fx= 1 (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))))
+                (fx= 1 (mh/count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))))
     t))
 
 ;; Verifies PTX predicate-clobber, scalar-fallback and grid-wrap invariants for all 5 vec8 kernel families.
@@ -299,7 +287,7 @@
                   (cons "ln_f16_768" (lw/ln-pk-module 'f16 768))
                   (cons "ln_bf16_1024" (lw/ln-pk-module 'bf16 1024))
                   (cons "ln_f16_1024" (lw/ln-pk-module 'f16 1024))))
-        (ptxas (find-ptxas)))
+        (ptxas (mh/find-ptxas-opt)))
     (check-no-bra-uni! ms)
     (check-guards-and-fallbacks!)
     (if (null ptxas)
@@ -365,11 +353,6 @@
   (if (null ts) t
     (let ((_f (rt/rt-free sess (ten/tensor-rt-handle (car ts)))))
       (free-tens! sess (cdr ts)))))
-
-;; Active daemon handles.
-(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles"))))
-    (if (null v) -1 v)))
 
 ;; Resolves the alien-ml-rt daemon binary path via ALIEN_ML_RT_BIN or rt/rt-build-daemon.
 (def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
@@ -856,7 +839,7 @@
        (error (cat "m13_cr15_seq_vec8_wire_test: ALIEN_ML_REQUIRE_CUDA=1 but " (str (cdr rs)))))
       (t
        (let* ((sess (cdr rs))
-              (h0 (live-handles sess)))
+              (h0 (mh/live-handles sess)))
          (test-shape! sess 'bf16 17 384 t)
          (test-shape! sess 'f16 17 384 t)
          (test-shape! sess 'bf16 131 37 nil)
@@ -873,7 +856,7 @@
          (test-dwdb-rank-mismatch! sess)
          (test-bar-multitrip! sess)
          (bench-65536! sess)
-         (let ((h1 (live-handles sess)))
+         (let ((h1 (mh/live-handles sess)))
            (rt/rt-stop sess)
            (check (cat "handle leak: before=" (str h0) " after=" (str h1)) (fx= h0 h1)))
          (print "[PASS] Gate 2: ml-plan-compile! auto-lowers all 5 vec8 sequence ops with FP64 parity & 0 leaks")

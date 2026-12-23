@@ -20,6 +20,7 @@
 (import ml.math_pure :as mp)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a descriptive message.
 (def- check ((label str) (pass bool)) -> bool
@@ -29,21 +30,17 @@
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr11_rope_lnv2_test " label ": " (format-sexp r)))))
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; Fills an f32-vec with deterministic values in (-scale, scale) + bias.
 (def- fill-vec! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64) (bias f64)) -> !f32-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed))
+    (let* ((nx (mh/lcg seed))
            (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
            ((v1 !f32-vec) (put v i (f64+ bias (f64* scale u)))))
       (fill-vec! v1 (fx+ i 1) n nx scale bias))))
 
 ;; Allocates and fills an f32-vec of length n.
 (def- gen-vec ((n i64) (seed i64) (scale f64) (bias f64)) -> f32-vec
-  (fill-vec! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 17)) scale bias))
+  (fill-vec! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 17)) scale bias))
 
 ;; Tiny GPU kernel tiling src[0..tlen) into dst[0..total) (f32 or 16-bit u32 when both even).
 (def- tile-kernel-ast ((dt sym)) -> any
@@ -75,8 +72,8 @@
 (def- up-tiled! ((sess rt/RtSession) (dt sym) (src f32-vec) (total i64)) -> i64 (!io !fs !net !try)
   (let ((tlen (f32-vec-len src)))
     (if (fx= tlen total)
-      (up! sess dt src)
-      (let* ((h-src (up! sess dt src))
+      (mh/up! sess dt src)
+      (let* ((h-src (mh/up! sess dt src))
              (h-dst (ok "tile-dst" (rt/rt-fill sess (str dt) total 0.0)))
              (kt (kload! sess "tile" (rr/rope-kernel-verified (tile-kernel-ast dt))))
              (w-tlen (if (eq dt 'f32) tlen (fx/ tlen 2)))
@@ -96,7 +93,7 @@
 ;; Downloads a contiguous slice [off..off+tlen) from a GPU buffer of total elements.
 (def- down-slice! ((sess rt/RtSession) (dt sym) (h i64) (total i64) (off i64) (tlen i64)) -> f32-vec (!io !fs !fs-ro !net !try)
   (if (and (fx= off 0) (fx= tlen total))
-    (down! sess dt h)
+    (mh/down! sess dt h)
     (let* ((h-tmp (ok "sl-dst" (rt/rt-fill sess (str dt) tlen 0.0)))
            (ks (kload! sess "slice" (rr/rope-kernel-verified (slice-kernel-ast dt))))
            (w-off (if (eq dt 'f32) off (fx/ off 2)))
@@ -110,7 +107,7 @@
            (_r (ok "sl-run" (rt/rt-kernel-launch sess ks (list gx 1 1) '(256 1 1) nil
                                                  (list (list 'ro dt h) (list 'mut dt h-tmp)
                                                        (list 's 'i32 w-off) (list 's 'i32 w-tlen)))))
-           (v (down! sess dt h-tmp)))
+           (v (mh/down! sess dt h-tmp)))
       (rt/rt-free sess h-tmp)
       v)))
 
@@ -133,50 +130,22 @@
 ;; Fills an i32-vec of packed CSR positions in [0, max-t).
 (def- fill-pos! ((v !i32-vec) (i i64) (n i64) (max-t i64) (seed i64)) -> !i32-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed))
+    (let* ((nx (mh/lcg seed))
            ((v1 !i32-vec) (put v i (fxmod nx max-t))))
       (fill-pos! v1 (fx+ i 1) n max-t nx))))
 
 ;; Generates a deterministic i32-vec of token positions in [0, max-t).
 (def- make-positions ((n i64) (max-t i64) (seed i64)) -> i32-vec
-  (fill-pos! (i32-vec-make n 0) 0 n max-t (lcg (fx+ seed 29))))
-
-;; Uploads an f32-vec as dt (f32, bf16, or f16).
-(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
-  (ok (cat "upload " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v))
-            ((eq dt 'f16) (rt/rt-upload-f16 sess v))
-            (t (rt/rt-upload-f32 sess v)))))
-
-;; Downloads a dt handle widened to f32-vec.
-(def- down! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
-  (ok (cat "download " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
-            ((eq dt 'f16) (rt/rt-download-f16 sess h))
-            (t (rt/rt-download-f32 sess h)))))
+  (fill-pos! (i32-vec-make n 0) 0 n max-t (mh/lcg (fx+ seed 29))))
 
 ;; Uploads a 16-bit buffer of length n+1 prefilled with canary 7.0 at index n.
 (def- up-canary! ((sess rt/RtSession) (dt sym) (n i64)) -> i64 (!io !fs !net !try)
   (let ((buf (put (f32-vec-make (fx+ n 1) 0.0) n 7.0)))
-    (up! sess dt buf)))
-
-;; Frees a list of handles.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
-
-;; Live active handles from daemon INFO.
-(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles"))))
-    (if (null v) -1 v)))
+    (mh/up! sess dt buf)))
 
 ;; Loads a verified GirKernel unchecked into the CUDA daemon.
 (def- kload! ((sess rt/RtSession) (label str) (vr (pair sym any))) -> i64 (!io !fs !net !try)
   (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label vr) nil))))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; Relative L2 error between f32-vec got[g0..g0+n) and f64-vec ref[r0..r0+n).
 (def- rel-l2-slice ((got f32-vec) (g0 i64) (ref f64-vec) (r0 i64) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
@@ -230,7 +199,7 @@
 (def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (opt bool) (what str)) -> bool (!io !exec)
   (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
          (txt (cat (at r 1) (at r 2)))
-         (zeros (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+         (zeros (mh/count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
     (cond
       ((and opt (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
        (print (cat "[SKIP] ptxas " arch " " what ": target not supported")))
@@ -559,11 +528,11 @@
          (cs (make-cos-sin seq-len half-d))
          (x0 (gen-vec n seed 0.7 0.0))
          (pos-v (if use-pos (make-positions nt seq-len seed) nil))
-         (h-x (up! sess dt x0))
-         (h-y (if inplace h-x (up! sess dt (f32-vec-make n 0.0))))
-         (h-c (up! sess 'f32 (car cs))) (h-s (up! sess 'f32 (cdr cs)))
+         (h-x (mh/up! sess dt x0))
+         (h-y (if inplace h-x (mh/up! sess dt (f32-vec-make n 0.0))))
+         (h-c (mh/up! sess 'f32 (car cs))) (h-s (mh/up! sess 'f32 (cdr cs)))
          (h-p (if use-pos (ok "up-pos" (rt/rt-upload-i32 sess pos-v)) -1))
-         (qx (down! sess dt h-x))
+         (qx (mh/down! sess dt h-x))
          (kf (kload! sess "rope-f" (rr/rope-kernel-verified
                                      (if inplace (rr/rope-fwd-inplace-ast dt layout use-pos hd)
                                        (rr/rope-fwd-ast dt layout use-pos hd)))))
@@ -578,19 +547,19 @@
          (args (if inplace (cons (list 'mut dt h-x) tail-a)
                  (cons (list 'ro dt h-x) (cons (list 'mut dt h-y) tail-a))))
          (_rf (ok "rope-f" (rt/rt-kernel-launch sess kf grid blk nil args)))
-         (got-f (down! sess dt h-y))
+         (got-f (mh/down! sess dt h-y))
          (ref-f (ref-rope! qx (f64-vec-make n 0.0) (car cs) (cdr cs) pos-v 0 nt seq-len nh hd (eq layout 'interleaved) nil))
-         (h-b (if inplace h-y (up! sess dt (f32-vec-make n 0.0))))
-         (qy (down! sess dt h-y))
+         (h-b (if inplace h-y (mh/up! sess dt (f32-vec-make n 0.0))))
+         (qy (mh/down! sess dt h-y))
          (bargs (if inplace (cons (list 'mut dt h-y) tail-a)
                   (cons (list 'ro dt h-y) (cons (list 'mut dt h-b) tail-a))))
          (_rb (ok "rope-b" (rt/rt-kernel-launch sess kb grid blk nil bargs)))
-         (got-b (down! sess dt h-b))
+         (got-b (mh/down! sess dt h-b))
          (ref-b (ref-rope! qy (f64-vec-make n 0.0) (car cs) (cdr cs) pos-v 0 nt seq-len nh hd (eq layout 'interleaved) t))
          (tol (tol-for dt))
          (ef (rel-l2 got-f ref-f n)) (eb (rel-l2 got-b ref-b n))
          (hs (append (list h-x h-c h-s) (if inplace '() (list h-y h-b)) (if use-pos (list h-p) '()))))
-    (free-all! sess hs)
+    (mh/free-all! sess hs)
     (check (cat "rope-fwd " (str dt) " " (str layout) " D=" (str hd) " err=" (str ef)) (f64< ef tol))
     (check (cat "rope-bwd " (str dt) " " (str layout) " D=" (str hd) " err=" (str eb)) (f64< eb tol))
     t))
@@ -605,8 +574,8 @@
          (x-t (gen-vec tn seed 0.7 0.0)) (dy-t (gen-vec tn (fx+ seed 3) 0.5 0.0))
          (w0 (gen-vec cols (fx+ seed 5) 0.3 1.0))
          (pos-v (if use-pos (make-positions nt seq-len seed) nil))
-         (h-x (up-tiled! sess dt x-t n)) (h-dy (up-tiled! sess dt dy-t n)) (h-w (up! sess dt w0))
-         (h-c (up! sess 'f32 (car cs))) (h-s (up! sess 'f32 (cdr cs)))
+         (h-x (up-tiled! sess dt x-t n)) (h-dy (up-tiled! sess dt dy-t n)) (h-w (mh/up! sess dt w0))
+         (h-c (mh/up! sess 'f32 (car cs))) (h-s (mh/up! sess 'f32 (cdr cs)))
          (h-p (if use-pos (ok "up-pos" (rt/rt-upload-i32 sess pos-v)) -1))
          (h-y (ok "y" (rt/rt-fill sess (str dt) n 0.0)))
          (h-r (ok "r" (rt/rt-fill sess "f32" nt 0.0)))
@@ -642,9 +611,9 @@
          (_b1b (ok "rr-b1b" (rt/rt-kernel-launch sess kb1 sgrid (rr/rmsnorm-rope-bwd-stage1-block dt layout nh hd) nil b1args)))
          (_b2b (ok "rr-b2b" (rt/rt-kernel-launch sess kb2 (rr/rmsnorm-rope-bwd-stage2-grid 'f32 cols)
                                                  (rr/rmsnorm-rope-bwd-stage2-block) nil b2a2)))
-         (qx (down-slice! sess dt h-x n 0 tn)) (qdy (down-slice! sess dt h-dy n 0 tn)) (qw (down! sess dt h-w))
+         (qx (down-slice! sess dt h-x n 0 tn)) (qdy (down-slice! sess dt h-dy n 0 tn)) (qw (mh/down! sess dt h-w))
          (got-y (down-slice! sess dt h-y n 0 tn)) (got-r (down-slice! sess 'f32 h-r nt 0 tile-nt))
-         (got-dx (down-slice! sess dt h-dx n 0 tn)) (got-dg1 (down! sess 'f32 h-dg1)) (got-dg2 (down! sess 'f32 h-dg2))
+         (got-dx (down-slice! sess dt h-dx n 0 tn)) (got-dg1 (mh/down! sess 'f32 h-dg1)) (got-dg2 (mh/down! sess 'f32 h-dg2))
          (fref (ref-rms-rope-fwd-loop qx qw (car cs) (cdr cs) pos-v (f64-vec-make tn 0.0) (f64-vec-make tile-nt 0.0)
                                       0 tile-nt seq-len nh hd 1.0e-5 (eq layout 'interleaved)))
          (du-ref (ref-rope! qdy (f64-vec-make tn 0.0) (car cs) (cdr cs) pos-v 0 tile-nt seq-len nh hd (eq layout 'interleaved) t))
@@ -654,7 +623,7 @@
          (ey (rel-l2 got-y (car fref) tn)) (er (rel-l2 got-r (cdr fref) tile-nt))
          (edx (rel-l2 got-dx (car bref) tn)) (edg (rel-l2 got-dg1 dg-ref cols))
          (hs (append (list h-x h-dy h-w h-c h-s h-y h-r h-dx h-pdg h-dg1 h-dg2) (if use-pos (list h-p) '()))))
-    (free-all! sess hs)
+    (mh/free-all! sess hs)
     (check (cat "rr-fwd y " (str dt) " " (str nt) "x" (str cols) " err=" (str ey)) (f64< ey tol))
     (check (cat "rr-fwd rstd " (str dt) " err=" (str er)) (f64< er tol))
     (check (cat "rr-bwd dx " (str dt) " " (str nt) "x" (str cols) " err=" (str edx)) (f64< edx tol))
@@ -672,7 +641,7 @@
          (h-x (up-tiled! sess dt x-t n))
          (h-dy (up-tiled! sess dt dy-t n))
          (h-dr (up-tiled! sess dt dr-t n))
-         (h-g (up! sess dt g0))
+         (h-g (mh/up! sess dt g0))
          (h-dx (ok "dx" (rt/rt-fill sess (str dt) n 0.0)))
          (s (ln/lnv2-num-splits rows cols dt)) (tu (ln/lnv2-tile-units rows cols dt s))
          (h-pdg (ok "pdg" (rt/rt-fill sess "f32" (fx* s cols) 0.0)))
@@ -695,9 +664,9 @@
          (_r3 (ok "ln-s1b" (rt/rt-kernel-launch sess ks1 g1 b1 nil a1)))
          (_r4 (ok "ln-s2b" (rt/rt-kernel-launch sess ks2 g2 b2 nil a2b)))
          (qx (down-slice! sess dt h-x n 0 tn)) (qdy (down-slice! sess dt h-dy n 0 tn))
-         (qdr (down-slice! sess dt h-dr n 0 tn)) (qg (down! sess dt h-g))
-         (got-dx (down-slice! sess dt h-dx n 0 tn)) (got-dg1 (down! sess 'f32 h-dg1)) (got-db1 (down! sess 'f32 h-db1))
-         (got-dg2 (down! sess 'f32 h-dg2)) (got-db2 (down! sess 'f32 h-db2))
+         (qdr (down-slice! sess dt h-dr n 0 tn)) (qg (mh/down! sess dt h-g))
+         (got-dx (down-slice! sess dt h-dx n 0 tn)) (got-dg1 (mh/down! sess 'f32 h-dg1)) (got-db1 (mh/down! sess 'f32 h-db1))
+         (got-dg2 (mh/down! sess 'f32 h-dg2)) (got-db2 (mh/down! sess 'f32 h-db2))
          (ref (ref-ln-bwd-loop (f32->f64 qdy) (f32->f64 qdr) qx qg
                                (f64-vec-make tn 0.0) (f64-vec-make cols 0.0) (f64-vec-make cols 0.0)
                                0 tile-r cols 1.0e-5))
@@ -705,7 +674,7 @@
          (db-ref (if (fx= rep 1) (nth 2 ref) (scale-f64 (nth 2 ref) cols (f64 rep))))
          (tol (tol-for dt))
          (edx (rel-l2 got-dx (nth 0 ref) tn)) (edg (rel-l2 got-dg1 dg-ref cols)) (edb (rel-l2 got-db1 db-ref cols)))
-    (free-all! sess (list h-x h-dy h-dr h-g h-dx h-pdg h-pdb h-dg1 h-db1 h-dg2 h-db2))
+    (mh/free-all! sess (list h-x h-dy h-dr h-g h-dx h-pdg h-pdb h-dg1 h-db1 h-dg2 h-db2))
     (check (cat "ln-split dx " (str dt) " " (str rows) "x" (str cols) " err=" (str edx)) (f64< edx tol))
     (check (cat "ln-split dg " (str dt) " " (str rows) "x" (str cols) " err=" (str edg)) (f64< edg tol))
     (check (cat "ln-split db " (str dt) " " (str rows) "x" (str cols) " err=" (str edb)) (f64< edb tol))
@@ -725,7 +694,7 @@
          (h-x1 (up-tiled! sess dt x1-t n))
          (h-dy2 (up-tiled! sess dt dy2-t n))
          (h-dr2 (up-tiled! sess dt dr2-t n))
-         (h-g2 (up! sess dt g20)) (h-g1 (up! sess dt g10))
+         (h-g2 (mh/up! sess dt g20)) (h-g1 (mh/up! sess dt g10))
          (h-dx1 (ok "dx1" (rt/rt-fill sess (str dt) n 0.0)))
          (s (ln/lnv2-num-splits rows cols dt)) (tu (ln/lnv2-tile-units rows cols dt s))
          (h-pdg2 (ok "p" (rt/rt-fill sess "f32" (fx* s cols) 0.0))) (h-pdb2 (ok "p" (rt/rt-fill sess "f32" (fx* s cols) 0.0)))
@@ -747,9 +716,9 @@
                                                 (ln/chained-ln-bwd-split-s2-block) nil a2)))
          (qx2 (down-slice! sess dt h-x2 n 0 tn)) (qx1 (down-slice! sess dt h-x1 n 0 tn))
          (qdy2 (down-slice! sess dt h-dy2 n 0 tn)) (qdr2 (down-slice! sess dt h-dr2 n 0 tn))
-         (qg2 (down! sess dt h-g2)) (qg1 (down! sess dt h-g1))
-         (got-dx1 (down-slice! sess dt h-dx1 n 0 tn)) (got-dg2 (down! sess 'f32 h-dg2)) (got-db2 (down! sess 'f32 h-db2))
-         (got-dg1 (down! sess 'f32 h-dg1)) (got-db1 (down! sess 'f32 h-db1))
+         (qg2 (mh/down! sess dt h-g2)) (qg1 (mh/down! sess dt h-g1))
+         (got-dx1 (down-slice! sess dt h-dx1 n 0 tn)) (got-dg2 (mh/down! sess 'f32 h-dg2)) (got-db2 (mh/down! sess 'f32 h-db2))
+         (got-dg1 (mh/down! sess 'f32 h-dg1)) (got-db1 (mh/down! sess 'f32 h-db1))
          (ref2 (ref-ln-bwd-loop (f32->f64 qdy2) (f32->f64 qdr2) qx2 qg2
                                 (f64-vec-make tn 0.0) (f64-vec-make cols 0.0) (f64-vec-make cols 0.0)
                                 0 tile-r cols 1.0e-5))
@@ -765,7 +734,7 @@
          (edx1 (rel-l2 got-dx1 (nth 0 ref1) tn))
          (edg2 (rel-l2 got-dg2 dg2-r cols)) (edb2 (rel-l2 got-db2 db2-r cols))
          (edg1 (rel-l2 got-dg1 dg1-r cols)) (edb1 (rel-l2 got-db1 db1-r cols)))
-    (free-all! sess (list h-x2 h-x1 h-dy2 h-dr2 h-g2 h-g1 h-dx1 h-pdg2 h-pdb2 h-pdg1 h-pdb1 h-dg2 h-db2 h-dg1 h-db1))
+    (mh/free-all! sess (list h-x2 h-x1 h-dy2 h-dr2 h-g2 h-g1 h-dx1 h-pdg2 h-pdb2 h-pdg1 h-pdb1 h-dg2 h-db2 h-dg1 h-db1))
     (check (cat "cln-split dx1 " (str dt) " " (str rows) "x" (str cols) " err=" (str edx1)) (f64< edx1 tol))
     (check (cat "cln-split dg2 " (str dt) " err=" (str edg2)) (f64< edg2 tol))
     (check (cat "cln-split db2 " (str dt) " err=" (str edb2)) (f64< edb2 tol))
@@ -778,8 +747,8 @@
   (let* ((n (fx* rows cols)) (half-d (fx/ cols 2)) (cs (make-cos-sin rows half-d))
          (x0 (gen-vec n 503 0.7 0.1)) (dy0 (gen-vec n 509 0.5 0.0))
          (dr0 (gen-vec n 521 0.3 0.0)) (w0 (gen-vec cols 523 0.3 1.0))
-         (h-x (up! sess dt x0)) (h-dy (up! sess dt dy0)) (h-dr (up! sess dt dr0)) (h-w (up! sess dt w0))
-         (h-c (up! sess 'f32 (car cs))) (h-s (up! sess 'f32 (cdr cs)))
+         (h-x (mh/up! sess dt x0)) (h-dy (mh/up! sess dt dy0)) (h-dr (mh/up! sess dt dr0)) (h-w (mh/up! sess dt w0))
+         (h-c (mh/up! sess 'f32 (car cs))) (h-s (mh/up! sess 'f32 (cdr cs)))
          (h-ry (up-canary! sess dt n)) (h-rry (up-canary! sess dt n))
          (h-rrdx (up-canary! sess dt n)) (h-rrdg (up-canary! sess dt cols))
          (h-lndx (up-canary! sess dt n)) (h-lndg (up-canary! sess dt cols)) (h-lndb (up-canary! sess dt cols))
@@ -833,12 +802,12 @@
                                               (list (list 'ro 'f32 h-pdg) (list 'ro 'f32 h-pdb) (list 'ro 'f32 h-pdg1) (list 'ro 'f32 h-pdb1)
                                                     (list 'mut dt h-cdg2) (list 'mut dt h-cdb2) (list 'mut dt h-cdg1) (list 'mut dt h-cdb1)
                                                     (list 's 'i32 cols) (list 's 'i32 s-ln)))))
-         (qx (down! sess dt h-x)) (qdy (down! sess dt h-dy)) (qdr (down! sess dt h-dr)) (qw (down! sess dt h-w))
-         (g-ry (down! sess dt h-ry)) (g-rry (down! sess dt h-rry))
-         (g-rrdx (down! sess dt h-rrdx)) (g-rrdg (down! sess dt h-rrdg)) (g-rstd (down! sess 'f32 h-rstd))
-         (g-lndx (down! sess dt h-lndx)) (g-lndg (down! sess dt h-lndg)) (g-lndb (down! sess dt h-lndb))
-         (g-clndx (down! sess dt h-clndx)) (g-cdg2 (down! sess dt h-cdg2)) (g-cdb2 (down! sess dt h-cdb2))
-         (g-cdg1 (down! sess dt h-cdg1)) (g-cdb1 (down! sess dt h-cdb1))
+         (qx (mh/down! sess dt h-x)) (qdy (mh/down! sess dt h-dy)) (qdr (mh/down! sess dt h-dr)) (qw (mh/down! sess dt h-w))
+         (g-ry (mh/down! sess dt h-ry)) (g-rry (mh/down! sess dt h-rry))
+         (g-rrdx (mh/down! sess dt h-rrdx)) (g-rrdg (mh/down! sess dt h-rrdg)) (g-rstd (mh/down! sess 'f32 h-rstd))
+         (g-lndx (mh/down! sess dt h-lndx)) (g-lndg (mh/down! sess dt h-lndg)) (g-lndb (mh/down! sess dt h-lndb))
+         (g-clndx (mh/down! sess dt h-clndx)) (g-cdg2 (mh/down! sess dt h-cdg2)) (g-cdb2 (mh/down! sess dt h-cdb2))
+         (g-cdg1 (mh/down! sess dt h-cdg1)) (g-cdb1 (mh/down! sess dt h-cdb1))
          (ref-ry (ref-rope! qx (f64-vec-make n 0.0) (car cs) (cdr cs) nil 0 rows rows 1 cols t nil))
          (ref-rrf (ref-rms-rope-fwd-loop qx qw (car cs) (cdr cs) nil (f64-vec-make n 0.0) (f64-vec-make rows 0.0)
                                          0 rows rows 1 cols 1.0e-5 t))
@@ -849,7 +818,7 @@
          (ref-c1 (ref-ln-bwd-loop (nth 0 ref-ln) (nth 0 ref-ln) qx qw
                                   (f64-vec-make n 0.0) (f64-vec-make cols 0.0) (f64-vec-make cols 0.0) 0 rows cols 1.0e-5))
          (tol (tol-for dt)) (tag (cat (str dt) " " (str rows) "x" (str cols))))
-    (free-all! sess (list h-x h-dy h-dr h-w h-c h-s h-ry h-rry h-rrdx h-rrdg
+    (mh/free-all! sess (list h-x h-dy h-dr h-w h-c h-s h-ry h-rry h-rrdx h-rrdg
                           h-lndx h-lndg h-lndb h-clndx h-cdg2 h-cdb2 h-cdg1 h-cdb1
                           h-rstd h-rpdg h-pdg h-pdb h-pdg1 h-pdb1))
     (check-canary (cat "canary rope-y " tag) g-ry ref-ry n tol)
@@ -887,8 +856,8 @@
                    (list 's 'i32 rows) (list 's 'i32 cols) (list 's 'i32 rows) (list 's 'f64 1.0e-5)))
          (_r1 (ok "fc1" (rt/rt-kernel-launch sess k1 '(1 1 1) (ln/ln-res-bwd-split-s1-block dt 2048) nil a1)))
          (_r2 (ok "fc2" (rt/rt-kernel-launch sess k2 '(1 1 1) (ln/chained-ln-bwd-split-s1-block dt 2048) nil a2)))
-         (gdx (down! sess dt h-dx)) (gpd (down! sess 'f32 h-pdg)))
-    (free-all! sess (list h-in h-g h-dx h-pdg h-pdb h-pdg1 h-pdb1))
+         (gdx (mh/down! sess dt h-dx)) (gpd (mh/down! sess 'f32 h-pdg)))
+    (mh/free-all! sess (list h-in h-g h-dx h-pdg h-pdb h-pdg1 h-pdb1))
     (check (cat "fc 9x2049 dx " (str dt)) (f64= (at gdx 0) 3.0))
     (check (cat "fc 9x2049 pdg " (str dt)) (f64= (at gpd 0) 3.0))
     t))
@@ -928,23 +897,18 @@
   (test-ln-fail-closed-device! sess dt)
   t)
 
-;; Resolves ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
-(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
-
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr11-w7"))
          (_g1 (gate1! dir))
-         (bin (daemon-bin))
+         (bin (mh/daemon-bin))
          (gpu-r (rt/rt-start bin "cuda")))
     (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
       (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
         (error (cat "CR11-W7: CUDA daemon unavailable: " (format-sexp gpu-r)))
         (print (cat "[SKIP] Gate 2: CUDA daemon unavailable: " (format-sexp gpu-r))))
       (let* ((gpu (cdr gpu-r))
-             (h0 (live-handles gpu))
+             (h0 (mh/live-handles gpu))
              (_f32 (run-dt-tests! gpu 'f32))
              (_bf16 (run-dt-tests! gpu 'bf16))
              (_f16 (run-dt-tests! gpu 'f16))
@@ -967,7 +931,7 @@
              (_c4 (test-canary-suite! gpu 'f16 1 31))
              (_c5 (test-canary-suite! gpu 'f16 3 31))
              (_c6 (test-canary-suite! gpu 'f16 7 127))
-             (h1 (live-handles gpu)))
+             (h1 (mh/live-handles gpu)))
         (rt/rt-stop gpu)
         (check (cat "GPU handle leak: " (str h0) " -> " (str h1)) (fx= h0 h1))
         (print "[PASS] Gate 2: Live GPU 1 FP64 parity (f32/bf16/f16) + odd/canary + 9x2049 FC + bitwise det + 0 leaks")))

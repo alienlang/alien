@@ -20,6 +20,7 @@
 (import ml.cuda_mmoe_ple_fused :as ple)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Aborts the test with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -30,26 +31,14 @@
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr17_mmoe_ple_fused_test " label ": " (format-sexp r)))))
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
-(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (lcg seed))
-           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
-           ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-f32! v1 (fx+ i 1) n nx scale))))
-
 ;; Generates n deterministic f32 values in (-scale, scale).
 (def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 23)) scale))
+  (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 23)) scale))
 
 ;; Generates n deterministic binary targets (0.0 or 1.0) in f32-vec.
 (def- gen-bin ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed))
+    (let* ((nx (mh/lcg seed))
            (b (if (fx= (fxand nx 1) 0) 0.0 1.0))
            ((v1 !f32-vec) (put v i b)))
       (gen-bin v1 (fx+ i 1) n nx))))
@@ -57,14 +46,10 @@
 ;; Generates n positive task weights in [0.5, 1.5].
 (def- gen-tw ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed))
+    (let* ((nx (mh/lcg seed))
            (w (f64+ 0.5 (f64/ (f64 nx) 2147483647.0)))
            ((v1 !f32-vec) (put v i w)))
       (gen-tw v1 (fx+ i 1) n nx))))
-
-;; True when thunk raises an error.
-(def- fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
 
 ;; Positive f64 square root via ml.math_pure/rsqrt.
 (def- my-sqrt ((x f64)) -> f64
@@ -76,12 +61,6 @@
     (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
     (let* ((rv (at ref i)) (diff (f64- (at a i) rv)))
       (rel-l2 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
-
-;; True when two f32-vecs are bit-equal over [0, n).
-(def- f32-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((not (f64= (at a i) (at b i))) nil)
-        (t (f32-bit-eq a b (fx+ i 1) n))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none, fail-closed validation, and ptxas -v audit
@@ -167,7 +146,7 @@
                         (lambda ((ni i64) (ors (list i64)) (ls (list str))) (cons 'ok 0))
                         ok-c ok-refs 5))
                  'err)))
-    (check "reject bad arch" (fails-p (lambda () (ple/mmoe-gate-combine-ptx-for "sm_70" 'f32))))
+    (check "reject bad arch" (mh/fails-p (lambda () (ple/mmoe-gate-combine-ptx-for "sm_70" 'f32))))
     (check "compile! bad cfg" (eq (car r-bad) 'err))
     (check "compile! missing ref" (eq (car r-miss) 'err))
     (check "train compile! missing ref" (eq (car r-tbad) 'err))
@@ -428,20 +407,6 @@
   (let ((v (s/parse-int-strict (map-get-or (ok "rt-info" (rt/rt-info sess)) "active_handles" "-1"))))
     (if (null v) -1 v)))
 
-;; Loads or reuses a PTX kernel on sess via BLOB_ALLOC + KERNEL_LOAD ptx.
-(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-  (let* ((kl (rt/rt-kernel-list sess))
-         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
-    (if (fx> dhit 0) (cons 'ok dhit)
-      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-        (if (eq (car ra) 'err) ra
-          (let* ((sra (str (cdr ra)))
-                 (sp (s/index-of sra " "))
-                 (bid (sub sra 0 sp))
-                 (path (sub sra (fx+ sp 1) (len sra)))
-                 (_w (write-file path ptx)))
-            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
-
 ;; Builds p:0..p:(n-1) input ref map for keys ks.
 (def- make-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
   (if (null ks) acc (make-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
@@ -452,7 +417,7 @@
          (refs (make-refs ks 0 (map))))
     (ok "compile-infer"
         (ple/mmoe-ple-plan-compile!
-          (lambda ((nm str) (ptx str) (th i64)) (load-ptx! sess nm ptx th))
+          (lambda ((nm str) (ptx str) (th i64)) (mh/load-ptx-blob! sess nm ptx th))
           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
           c refs (length ks)))))
 
@@ -462,7 +427,7 @@
          (refs (make-refs ks 0 (map))))
     (ok "compile-train"
         (ple/mmoe-ple-train-plan-compile!
-          (lambda ((nm str) (ptx str) (th i64)) (load-ptx! sess nm ptx th))
+          (lambda ((nm str) (ptx str) (th i64)) (mh/load-ptx-blob! sess nm ptx th))
           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
           c refs (length ks)))))
 
@@ -599,7 +564,7 @@
     (check (cat tag " logits relL2=" (str e-log)) (f64< e-log tol))
     (check (cat tag " probs relL2=" (str e-pr)) (f64< e-pr tol))
     (check (cat tag " y_mix relL2=" (str e-ym)) (f64< e-ym tol))
-    (check (cat tag " train==infer logits") (f32-bit-eq gi-log gt-log 0 (fx* tt bb)))
+    (check (cat tag " train==infer logits") (mh/f32-eq-p gi-log gt-log 0 (fx* tt bb)))
     (check (cat tag " loss relErr=" (str e-ls)) (f64< e-ls tol))
     (if do-fd
       (check-train-fd! tag c vx vtgt vtw vwe vwg vwt0 vwt1 gt-dx gt-dwe gt-dwg gt-dwt0 gt-dwt1)
@@ -609,7 +574,7 @@
 ;; Tests NaN and all--Inf gate_logits in mmoe-gate-combine -> exact uniform 1/E_k, zero NaN!
 (def- test-nan-inf-gate! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((bb 4) (dd 8) (tt 2) (es 2) (et 2) (ek 4) (etot 6)
-         (kid (ok "kload" (load-ptx! sess (ple/mmoe-gate-combine-name 'f32)
+         (kid (ok "kload" (mh/load-ptx-blob! sess (ple/mmoe-gate-combine-name 'f32)
                                      (ple/mmoe-gate-combine-ptx 'f32) 256)))
          (neg-inf (f64/ -1.0 0.0))
          (nan-v (f64/ 0.0 0.0))
@@ -651,7 +616,7 @@
          ((v1 !f32-vec) (put (put (put v0 0 nan-v) 1 -1.0) 2 2.0))
          (ha (upload-dt! sess v1 dt))
          (ho (ok "relu-o" (rt/rt-fill sess dt n 0.0)))
-         (kid (ok "kload" (load-ptx! sess (ple/mmoe-relu-fwd-name dt) (ple/mmoe-relu-fwd-ptx dt) 256)))
+         (kid (ok "kload" (mh/load-ptx-blob! sess (ple/mmoe-relu-fwd-name dt) (ple/mmoe-relu-fwd-ptx dt) 256)))
          (grid (ple/mmoe-relu-bwd-grid dt n))
          (dts (str dt))
          (line (cat "KERNEL_LAUNCH " (str kid) " " (str (car grid)) " 1 1 256 1 1 0 4 r:" dts
@@ -699,9 +664,9 @@
          (hdl (ok "dl" (rt/rt-fill sess 'f32 n 0.0)))
          (hpart (ok "pt" (rt/rt-fill sess 'f32 g1 0.0)))
          (hloss (ok "ls" (rt/rt-fill sess 'f32 1 0.0)))
-         (k1 (ok "k1" (load-ptx! sess (ple/mmoe-mt-loss-bwd-name 'bce 'f32)
+         (k1 (ok "k1" (mh/load-ptx-blob! sess (ple/mmoe-mt-loss-bwd-name 'bce 'f32)
                                  (ple/mmoe-mt-loss-bwd-ptx 'bce 'f32) 256)))
-         (k2 (ok "k2" (load-ptx! sess (ple/mmoe-mt-loss-final-name)
+         (k2 (ok "k2" (mh/load-ptx-blob! sess (ple/mmoe-mt-loss-final-name)
                                  (ple/mmoe-mt-loss-final-ptx) 256)))
          (l1 (cat "KERNEL_LAUNCH " (str k1) " " (str g1) " 1 1 256 1 1 0 7 "
                   "r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:200"))
@@ -744,14 +709,14 @@
          (gcn (ple/mmoe-gate-combine-name dt))
          (ben (ple/mmoe-gate-combine-bwd-exp-name dt))
          (rbn (ple/mmoe-relu-bwd-name dt))
-         (kgc1 (ok "kgc1" (load-ptx! sess gcn (ple/mmoe-gate-combine-ptx dt) 256)))
-         (kgc2 (ok "kgc2" (load-ptx! sess (cat gcn "_fsc")
+         (kgc1 (ok "kgc1" (mh/load-ptx-blob! sess gcn (ple/mmoe-gate-combine-ptx dt) 256)))
+         (kgc2 (ok "kgc2" (mh/load-ptx-blob! sess (cat gcn "_fsc")
                                      (patch-forced-scalar gcn (cat gcn "_fsc") (ple/mmoe-gate-combine-ptx dt)) 256)))
-         (kbe1 (ok "kbe1" (load-ptx! sess ben (ple/mmoe-gate-combine-bwd-exp-ptx dt) 256)))
-         (kbe2 (ok "kbe2" (load-ptx! sess (cat ben "_fsc")
+         (kbe1 (ok "kbe1" (mh/load-ptx-blob! sess ben (ple/mmoe-gate-combine-bwd-exp-ptx dt) 256)))
+         (kbe2 (ok "kbe2" (mh/load-ptx-blob! sess (cat ben "_fsc")
                                      (patch-forced-scalar ben (cat ben "_fsc") (ple/mmoe-gate-combine-bwd-exp-ptx dt)) 256)))
-         (krb1 (ok "krb1" (load-ptx! sess rbn (ple/mmoe-relu-bwd-ptx dt) 256)))
-         (krb2 (ok "krb2" (load-ptx! sess (cat rbn "_fsc")
+         (krb1 (ok "krb1" (mh/load-ptx-blob! sess rbn (ple/mmoe-relu-bwd-ptx dt) 256)))
+         (krb2 (ok "krb2" (mh/load-ptx-blob! sess (cat rbn "_fsc")
                                      (patch-forced-scalar rbn (cat rbn "_fsc") (ple/mmoe-relu-bwd-ptx dt)) 256)))
          (ggc (ple/mmoe-gate-combine-grid dt bb dd))
          (gbe (ple/mmoe-gate-combine-bwd-exp-grid dt bb dd etot))
@@ -785,9 +750,9 @@
     (free-all! sess outs)
     (ok "pfree" (rt/rt-plan-free sess pid))
     (free-all! sess (list hgl heo hdy hy1 hy2 hp1 hp2 hde1 hde2 hr1 hr2))
-    (check (cat "forced-scalar gc bit-eq " dts " D=" (str dd)) (f32-bit-eq vy1 vy2 0 (len vy1)))
-    (check (cat "forced-scalar bwd-exp bit-eq " dts " D=" (str dd)) (f32-bit-eq vde1 vde2 0 (len vde1)))
-    (check (cat "forced-scalar relu-bwd bit-eq " dts " D=" (str dd)) (f32-bit-eq vr1 vr2 0 (len vr1)))
+    (check (cat "forced-scalar gc bit-eq " dts " D=" (str dd)) (mh/f32-eq-p vy1 vy2 0 (len vy1)))
+    (check (cat "forced-scalar bwd-exp bit-eq " dts " D=" (str dd)) (mh/f32-eq-p vde1 vde2 0 (len vde1)))
+    (check (cat "forced-scalar relu-bwd bit-eq " dts " D=" (str dd)) (mh/f32-eq-p vr1 vr2 0 (len vr1)))
     t))
 
 ;; C source for the standalone CUDA driver probe testing unmodified misaligned Lgc_un and odd-byte 719 traps.
@@ -938,10 +903,10 @@
          (_fa2 (free-all! sess oa2)))
     (free-plan! sess ht)
     (free-all! sess (list xa xb tgta tgtb htw hwe hwg hwt0 hwt1))
-    (check "A2==A1 loss" (f32-bit-eq l1 l2 0 1))
-    (check "A2==A1 d_x" (f32-bit-eq dx1 dx2 0 (fx* bb id)))
-    (check "A2==A1 d_w_exp" (f32-bit-eq dwe1 dwe2 0 (fx* (fx* etot dd) id)))
-    (check "A2==A1 d_w_gate" (f32-bit-eq dwg1 dwg2 0 (fx* (fx* tt ek) id)))
+    (check "A2==A1 loss" (mh/f32-eq-p l1 l2 0 1))
+    (check "A2==A1 d_x" (mh/f32-eq-p dx1 dx2 0 (fx* bb id)))
+    (check "A2==A1 d_w_exp" (mh/f32-eq-p dwe1 dwe2 0 (fx* (fx* etot dd) id)))
+    (check "A2==A1 d_w_gate" (mh/f32-eq-p dwg1 dwg2 0 (fx* (fx* tt ek) id)))
     (check "0 leaked handles after A/B/A" (fx= (active-handles! sess) 0))
     (print "[PASS] Gate 2b: A/B/A CUDA Graph replay bit-identical (A2 == A1 across loss + grads, 0 leaks)")
     t))
@@ -955,7 +920,7 @@
                   (mk-ins (fn (rt/RtSession) (list i64) (!io !fs !net !try)))
                   (ok-line (fn (i64) str)) (bad-line (fn (i64) str))) -> bool (!io !fs !net !exec !try)
   (let* ((sess (ok (cat "start " tag) (rt/rt-start launcher "cuda")))
-         (kid (ok (cat "kload " tag) (load-ptx! sess kname kptx 256)))
+         (kid (ok (cat "kload " tag) (mh/load-ptx-blob! sess kname kptx 256)))
          (ins (funcall mk-ins sess))
          (p-ok (ok (cat "pc-ok " tag) (rt/rt-plan-create sess n-in nil (list (funcall ok-line kid)))))
          (o-ok (ok (cat "run-ok " tag) (rt/rt-plan-run sess p-ok ins nil)))
@@ -1097,25 +1062,9 @@
   (test-relu-nan! sess)
   t)
 
-;; Runs sanitize-work! under compute-sanitizer --tool <tool> with ALIEN_ML_PLAN_CGRAPH=1.
+;; Run sanitize-work! under compute-sanitizer --tool <tool> with ALIEN_ML_PLAN_CGRAPH=1.
 (def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((log (sh/path-join dir (cat tool ".log")))
-         (path (sh/path-join dir (cat "cuda-" tool)))
-         (_w (check (cat "write " tool " launcher")
-                    (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" cs
-                                               "' --tool " tool " --log-file '" log "' '"
-                                               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
-         (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
-         (_b (check (cat "compute-sanitizer " tool " backend==cuda") (equal (rt/rtsession-backend sess) "cuda")))
-         (_r (sanitize-work! sess))
-         (_s (rt/rt-stop sess))
-         (txt (read-file log)))
-    (check (cat "compute-sanitizer " tool ": " txt)
-           (if (equal tool "racecheck")
-             (s/contains txt "RACECHECK SUMMARY: 0 hazards")
-             (s/contains txt "ERROR SUMMARY: 0 errors")))
-    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards)"))
-    t))
+  (mh/sanitize-tool! dir bin cs tool t sanitize-work!))
 
 ;; Opt-in Gate 3 (ALIEN_CR17_SANITIZE=1).
 (def- gate3! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -1136,24 +1085,6 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; True when CUDA is explicitly disabled via CUDA_VISIBLE_DEVICES="".
-(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
-  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (and (stringp cvd) (equal cvd ""))))
-
-;; Returns ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
-(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
-
-;; Writes a launcher wrapper enabling CUDA Graph plan replay.
-(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
-  (let ((path (sh/path-join dir "cuda-cg-daemon")))
-    (check "write launcher"
-           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '"
-                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
-    path))
-
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr17-w3"))
@@ -1162,11 +1093,11 @@
                  (gate1a-caps!)
                  (gate1b-fail-closed!)
                  (gate1c-ptxas! dir)
-                 (if (and (cuda-masked-p)
+                 (if (and (mh/cuda-masked-p)
                           (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
                    (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
-                   (let* ((bin (daemon-bin))
-                          (launcher (cg-launcher! dir bin))
+                   (let* ((bin (mh/daemon-bin))
+                          (launcher (mh/cg-launcher! dir bin))
                           (gpu-r (rt/rt-start launcher "cuda")))
                      (if (or (not (eq (car gpu-r) 'ok))
                              (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
