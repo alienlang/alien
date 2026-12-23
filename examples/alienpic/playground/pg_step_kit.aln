@@ -3,7 +3,7 @@
 
 (module pg_step_kit
   (export k-step k-done done-err done-ok0 ok-map ok1 fail-map err-map r-ok r-err r-get r-out r-str vs vi vf as-i64 num-or
-          list-vec vec-push js-str js-fixed1 ms1 refused-p)
+          list-vec vec-push js-str js-fixed1 ms1 refused-p st2)
   (import sjson :as j)
 
   ;; Request the host step `step` and resume script v at program counter pc with its result.
@@ -19,6 +19,9 @@
 
   ;; {ok: true, k: x} result map.
   (def ok1 ((k str) (x any)) -> (map str any) (put (ok-map) k x))
+
+  ;; Two-argument status host step ["status", kind, msg].
+  (def st2 ((kind str) (msg str)) -> (vec any) (vec "status" kind msg))
 
   ;; Fresh {ok: false} result map.
   (def fail-map () -> (map str any) (put (map) "ok" (j/json-false)))
