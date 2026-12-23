@@ -1103,6 +1103,7 @@
            ((not (and (fixnump sc) (fx>= sc 0) (fx<= sc 3)))
             (values (xct-viol c (cat (xcb-where c idx) ": invalid SIB scale in SSE load (fail closed)")) st 3 nil))
            (t (xcb-ld-xmm-sc c st idx (nth 1 ins) (nth 2 ins) (nth 3 ins) (fxshl 1 sc) (nth 4 ins) (if (fx= op 196) 8 4) nil 0)))))
+      ((fx= op 419) (xcb-step-op419 c st ins al idx))
       ((fx= op 210)
        (let ((sc (nth 5 ins))
              (kd (nth 6 ins)))
@@ -2135,7 +2136,7 @@
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 1 4 14 56 141 145 148 163 287 288)) (xcb-step-mov c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 52 61 62 63 64 65 66 238 69 77 78 189 137 138 207 139 284 405)) (xcb-step-unary c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                       (list 2 3 18 19 20 38 39 40 41 42 43 44 187 45 188 190 196 197 210 211 245 246 247 248 81 95 96 97 98 106 107 111 114 115 120 121 122 126 127 128 134 135 136 142 143 144 151 171 261 291 292 294 306 307 309 326 327 339 340 342 344 373 388 389 390 391))
+                       (list 2 3 18 19 20 38 39 40 41 42 43 44 187 45 188 190 196 197 210 211 245 246 247 248 81 95 96 97 98 106 107 111 114 115 120 121 122 126 127 128 134 135 136 142 143 144 151 171 261 291 292 294 306 307 309 326 327 339 340 342 344 373 388 389 390 391 419))
        (xcb-step-mem c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 15 16 17 70 71 150 180)) (xcb-step-global c st ins idx))
       ((or (fx= op 5) (fx= op 6)) (xcb-step-jcc c st ins idx))
@@ -2483,7 +2484,7 @@
                  (xcb-avx2-all-fail-p c0 st-sec (list (list 290 8 1 2) (list 290 8 2 1)) 56 0 "floating-point MIR opcode 290")
                  (xcb-avx2-all-fail-p c0 st-sec (list (list 296 8 1 2) (list 297 8 1 2) (list 298 8 1 2) (list 299 8 2 1) (list 300 8 1) (list 301 8 1 2) (list 302 8 1 2) (list 303 8 1 2) (list 304 8 1 2) (list 310 8 1 2) (list 311 8 1 2) (list 312 8 1 2) (list 313 8 2 1) (list 314 8 1) (list 315 8 1 2) (list 316 8 1 2) (list 317 8 1 2) (list 318 8 1 2) (list 321 8 1 2) (list 322 8 2 1) (list 323 8 1) (list 324 8 1 2) (list 325 8 1 2) (list 406 8 1 2) (list 407 8 1 2) (list 408 8 1 2) (list 409 8 1 2)) 58 0 "floating-point MIR opcode")
                  (xcb-avx2-all-fail-p c0 st-pub (list (list 291 8 0 0) (list 292 0 0 1) (list 294 8 0 0) (list 306 8 0 0) (list 307 0 0 1) (list 309 8 0 0) (list 326 8 0 0) (list 327 0 0 1) (list 339 8 0 0) (list 340 0 0 1) (list 342 8 0 0) (list 344 8 0 0) (list 373 8 0 0)) 68 0 "secret")
-                 (xcb-avx2-all-fail-p c0 st-pub bad-ops 72 3 "invalid x86-64 SIMD operand"))))))))
+                 (xcb-avx2-all-fail-p c0 st-pub bad-ops 72 3 "invalid x86-64 SIMD operand") (xcb-w4k-selftest-ok-p c0 st-sec st-pub))))))))
 
 ;; Direct unit checks for l.tag (unaligned secret pointer + invalid immediate 0/7/arity) and l.fix.word without tag0.
 (def- xcb-unop-selftest-ok-p () -> bool

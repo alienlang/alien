@@ -256,6 +256,7 @@
          (or (xa-be-leaf-x64-fp-sp-p (nth 1 ins)) (xa-be-leaf-x64-fp-sp-p (nth 2 ins))))
         ((3 39 136 144) (or (xa-be-leaf-x64-fp-sp-p (nth 1 ins)) (xa-be-leaf-x64-fp-sp-p (nth 3 ins))))
         ((76 145 196 197 210) (or (xa-be-leaf-x64-fp-sp-p (nth 2 ins)) (xa-be-leaf-x64-fp-sp-p (nth 3 ins))))
+        (419 (or (xa-be-leaf-x64-fp-sp-p (nth 3 ins)) (and (fx>= (nth 4 ins) 0) (xa-be-leaf-x64-fp-sp-p (nth 4 ins)))))
         ((40 41 42 43 44 45 120 148 187 188 246 247 248 287 389)
          (or (xa-be-leaf-x64-fp-sp-p (nth 1 ins)) (xa-be-leaf-x64-fp-sp-p (nth 2 ins)) (xa-be-leaf-x64-fp-sp-p (nth 3 ins))))
         (else (or (xa-be-x64-leaf-in-p 4 (cdr ins)) (xa-be-x64-leaf-in-p 5 (cdr ins))))))))
@@ -315,6 +316,7 @@
             (or (equal (nth 2 ins) 5) (and (fx> (xa-list-len ins) 3) (not (fx= op 14)) (equal (nth 3 ins) 5))))
        (cons 'bad 0))
       ((and (xa-be-x64-leaf-in-p op '(41 43 45 188 211 248 389)) (or (equal (nth 1 ins) 5) (equal (nth 2 ins) 5))) (cons 'bad 0))
+      ((and (fx= op 419) (xa-op419-uses-gpr-p ins 5)) (if (fx< (nth 4 ins) 0) (cons 'load (nth 5 ins)) (cons 'bad 0)))
       (t nil))))
 
 ;; Classify an AArch64 instruction touching x29 (29) as a memory base: `('load . disp)`, `('store . disp)`,
@@ -2723,6 +2725,7 @@
       ((3 39 72 73 74 96 98 107 115 122 128 136 142 144 146 147 151 292 307 327 340 390)
        (let ((b (nth 1 ins))) (not (or (equal b 4) (equal b 5)))))
       ((40 41 42 43 44 45 55 120 187 188 190 196 197 210 211 246 247 248 389) t)
+      (419 (or (fx>= (nth 4 ins) 0) (let ((b (nth 3 ins))) (not (or (equal b 4) (equal b 5))))))
       (else nil))))
 
 ;; True when direct call `(9 tgt)` is safe inside a merged `-O1`/`-Os` non-running-count tail (closed allowlist

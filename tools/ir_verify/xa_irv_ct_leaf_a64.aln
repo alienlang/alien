@@ -1769,7 +1769,7 @@
           (bind (mkind base disp width) (xav-amir-mem-info ins)
             (bind (rm wm xr xw) (xav-amir-rw-masks ins)
               (let* ((src-m (fxor (xav-amir-s-sum-or-mask t0 rm 0 0) (if (fx= xr 0) 0 (xav-amir-s-sum-or-mask xm xr 0 0))))
-                     (idx (cond ((fx= mkind 6) (xav-i3 ins)) ((fx= mkind 7) (xav-i2 ins)) (t -1))) (direct-fp (or (fx= base 4) (fx= base 5)))
+                     (idx (cond ((fx= mkind 6) (xav-amir-sib-idx ins)) ((fx= mkind 7) (xav-i2 ins)) (t -1))) (direct-fp (or (fx= base 4) (fx= base 5)))
                      (is-fp (or (and (fx>= base 0) (fx< base 16) (not (fx= (fxand fpr (xav-bit base)) 0))) (and (fx>= idx 0) (fx< idx 16) (not (fx= (fxand fpr (xav-bit idx)) 0))))))
                 (cond
                   ((fx= op 21) (let ((rv (fxor (at t0 0) (xav-amir-s-sum-or-mask xm 65535 0 0)))) (xav-amir-s-sum-fn rest fn psm pem prm nil lm ps (fxor pe rv) (fxor pr rv))))
@@ -2488,7 +2488,7 @@
                 (xav-ws-check-call-args ws (put pw0 k (xav-pw-join (at pw0 k) (xav-pw-join req-c req-s))) cpw (fx+ j 1) np is-x64)))))))))
 ;; Explicit allowlist of pure x86-64 RFLAGS-preserving opcodes for `cmp-info` (excludes all ALU/RMW/compare ops).
 (def- xav-amir-flag-pres-p ((op i64)) -> bool (case op
-  ((0 1 2 3 4 5 6 7 8 14 18 19 38 39 40 41 42 43 44 45 50 51 81 95 96 97 98 106 107 111 114 115 121 122 126 127 128 134 135 136 141 142 143 144 148 151 171 187 188 191 196 197 210 211 245 246 247 248 261 267 389) t) (else nil)))
+  ((0 1 2 3 4 5 6 7 8 14 18 19 38 39 40 41 42 43 44 45 50 51 81 95 96 97 98 106 107 111 114 115 121 122 126 127 128 134 135 136 141 142 143 144 148 151 171 187 188 191 196 197 210 211 245 246 247 248 261 267 389 419) t) (else nil)))
 ;; Step x86-64 write/read-safety state `ws` across one basic block `imap[i..e)`, returning `(values ws1 pw1 pr1 cmp-info)`.
 (def- xav-amir-pw-step-blk ((imap xai-inst-vec) (i i64) (e i64) (l2b xai-str-int-map) (pwm map) (prm map) (ws vec) (pw vec) (pr vec) cmp-info)
                            -> (values vec vec vec any)
@@ -2497,7 +2497,7 @@
       (bind (mkind base disp width) (xav-amir-mem-info ins)
         (bind (rm wm xr xw) (xav-amir-rw-masks ins)
           (let* ((src-m (fxor (xav-amir-s-sum-or-mask t0 rm 0 0) (if (fx= xr 0) 0 xm)))
-                 (idx (cond ((fx= mkind 6) (xav-i3 ins)) ((fx= mkind 7) (xav-i2 ins)) (t -1)))
+                 (idx (cond ((fx= mkind 6) (xav-amir-sib-idx ins)) ((fx= mkind 7) (xav-i2 ins)) (t -1)))
                  (direct-fp (or (fx= base 4) (fx= base 5)))
                  (is-fp (or (and (fx>= base 0) (fx< base 16) (not (fx= (fxand fpr (xav-bit base)) 0)))
                             (and (fx>= idx 0) (fx< idx 16) (not (fx= (fxand fpr (xav-bit idx)) 0)))))
@@ -2560,7 +2560,7 @@
               ((or (fx= mkind 1) (fx= mkind 2) (fx= mkind 6))
                (let* ((lt (if is-fp (fxor stk (if (xav-x64-css-load-p css direct-fp mkind base disp width) 64 0)) 0))
                       (lv (if (fx= op 391) (fxor lt src-m) lt)) (w1 (xav-ws-kill-mask ws wm lv 0 16))
-                      (pr1 (cond ((fx= mkind 6) (let ((g (xav-amir-sib-geom ins 6))) (cond ((and direct-fp (fx= (at t0 (xav-i3 ins)) 0)) pr) ((null g) (xav-pw-mark-bits pr (fxor (at t0 base) (at t0 (xav-i3 ins))) -1 0 7)) (t (xav-ws-check-idx-st ws pr base (at g 0) (at g 1) (at g 3) (at g 2) 6)))))
+                      (pr1 (cond ((fx= mkind 6) (let ((g (xav-amir-sib-geom ins 6))) (cond ((and direct-fp (fx= (at t0 idx) 0)) pr) ((null g) (xav-pw-mark-bits pr (fxor (at t0 base) (at t0 idx)) -1 0 7)) (t (xav-ws-check-idx-st ws pr base (at g 0) (at g 1) (at g 3) (at g 2) 6)))))
                                  (direct-fp pr) (t (xav-ws-check-fixed-st ws pr base (if (fixnump disp) disp -1) (if (fixnump width) width 0) 6)))))
                  (xav-amir-pw-step-blk imap (fx+ i 1) e l2b pwm prm (if (fx= xw 0) w1 (put w1 2 (fxor (at w1 2) lv))) pw pr1 ci1)))
               ((fx= op 1) (xav-amir-pw-step-blk imap (fx+ i 1) e l2b pwm prm (xav-ws-copy-reg ws (xav-i1 ins) (xav-i2 ins)) pw pr ci1))

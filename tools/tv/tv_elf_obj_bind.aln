@@ -15,7 +15,8 @@
           verify-a64-elf-obj-binding
           build-elf-obj-spec-lean
           emit-obj-manifest-sexp
-          verify-obj-cert)
+          verify-obj-cert
+          emit-x64-mir-to-gas)
 
   ;; ============================================================================
   ;; 1. Low-Level Little-Endian Binary & Lean Formatting Primitives
@@ -1736,6 +1737,35 @@
                          (else "  vmovdqu "))))
           (cons t (if st-p (cat mn m ", " rn "\n") (cat mn rn ", " m "\n")))))))
 
+  ;; True when `v` is a 61-bit fixnum in `[lo, hi]`; `fixnump` runs first so f64s and boxed bigints fail closed
+  ;; before any `fx>=`/`fx<=` (which raise `Expected integer` on a bigint).
+  (def- x64-fix-in-p ((v any) (lo i64) (hi i64)) -> bool
+    (and (fixnump v) (fx>= v lo) (fx<= v hi)))
+
+  ;; True when `r` is an integer x86-64 register index in `0..15` (bigint-safe).
+  (def- x64-reg16-ok-p ((r any)) -> bool (x64-fix-in-p r 0 15))
+
+  ;; Format Wave-4K AVX2 memory-operand op 419 `(419 dst src1 base idx disp sc kind)` in Intel-syntax GAS (fail-closed).
+  (def- fmt-x64-vex-ym-op ((it any)) -> any
+    (if (not (fx= (length it) 8))
+      (cons nil (cat "malformed op 419 arity: " (format-sexp it)))
+      (let ((d (nth 1 it)) (s1 (nth 2 it)) (b (nth 3 it)) (ix (nth 4 it))
+            (dp (nth 5 it)) (sc (nth 6 it)) (k (nth 7 it)))
+        (if (not (and (x64-reg16-ok-p d) (x64-reg16-ok-p s1) (x64-reg16-ok-p b)
+                      (fixnump ix) (or (fx= ix -1) (and (x64-reg16-ok-p ix) (not (fx= ix 4))))
+                      (x64-fix-in-p dp -2147483648 2147483647) (x64-fix-in-p sc 0 3) (x64-fix-in-p k 0 23)))
+          (cons nil (cat "invalid op 419 operands: " (format-sexp it)))
+          (let* ((sub (if (fx>= k 12) (fx- k 12) k))
+                 (sfx (if (fx>= k 12) "pd " "ps "))
+                 (mn (case sub (0 "  vadd") (1 "  vsub") (2 "  vmul") (3 "  vdiv") (4 "  vmin") (5 "  vmax")
+                       (6 "  vfmadd231") (7 "  vfmadd132") (8 "  vfmadd213") (else "  vcmp")))
+                 (mem (cat "ymmword ptr " (if (fx< ix 0) (x64-mem b dp) (x64-idxmem b ix (fxshl 1 sc) dp))))
+                 (tail (if (and (fx>= sub 9) (fx<= sub 11))
+                         (cat ", " (str (case sub (9 1) (10 14) (else 0))) "\n")
+                         "\n")))
+            (cons t (cat mn sfx "ymm" (str d) ", ymm" (str s1) ", " mem tail)))))))
+
+  ;; Format one x86-64 MIR instruction into Intel-syntax GAS for ELF translation validation (fail-closed).
   (def- fmt-x64-mir-inst ((it any)) -> any
     (if (or (not (pairp it)) (not (numberp (car it))))
       (cons nil (cat "malformed x64 MIR inst: " (format-sexp it)))
@@ -1816,6 +1846,7 @@
           (287 (cons t (cat "  lea " (x64-r32 (nth 1 it)) ", " (x64-idxmem (nth 2 it) (nth 3 it) (fxshl 1 (nth 4 it)) (nth 5 it)) "\n")))
           (288 (cons t (cat "  lea " (x64-r32 (nth 1 it)) ", " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
           (388 (cons t (cat "  cmp " (x64-r64 (nth 1 it)) ", qword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
+          (419 (fmt-x64-vex-ym-op it))
           (else (cons nil (cat "unsupported x64 MIR opcode in TCB MIR->GAS printer: " (str op))))))))
 
   (def- emit-x64-mir-insts ((xs any) (acc (list str))) -> any
@@ -1844,7 +1875,8 @@
               (emit-x64-mir-req-loop (cdr req) fn-m
                 (cons (cat hdr (cdr r) ".size " lbl ", .-" lbl "\n  .p2align 4\n") acc))))))))
 
-  (def- emit-x64-mir-to-gas ((mir-sx any) (req-lbls (list str))) -> any
+  ;; Emit Intel-syntax GNU assembler text for the requested x86-64 MIR functions.
+  (def emit-x64-mir-to-gas ((mir-sx any) (req-lbls (list str))) -> any
     (let* ((mfns (if (and (pairp mir-sx) (pairp (cdr (cdr (cdr (cdr mir-sx)))))) (nth 4 mir-sx) nil))
            (fn-m (index-x64-mir-fns mfns (map))))
       (emit-x64-mir-req-loop req-lbls fn-m (list ".intel_syntax noprefix\n.text\n"))))
