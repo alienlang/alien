@@ -60,7 +60,7 @@
 (def- hk-hot-specs () -> (list (list any))
   (list
     (list "dsp-lib-all" "bench/dsp/alien_arm.aln"
-          (list "--opt-notes-fn" "dsp_spectral/mel-sparse-spans,dsp_spectral/mel-sparse-fill,ml.math_pure/sin,ml.math_pure/pow"))
+          (list "--opt-notes-fn" "num.dsp_spectral/mel-sparse-spans,num.dsp_spectral/mel-sparse-fill,ml.math_pure/sin,ml.math_pure/pow"))
     (list "linalg-fft-lib-all" "bench/linalg_fft/alien_arm.aln"
           (list "--opt-notes-fn" "num.fft/fft-with-plan,num.fft/rfft-with-plan,num.linalg/mat-mul,num.linalg/lu-solve,num.linalg/chol,num.linalg/qr"))
     (list "audio-opus-lib-all" "bench/audio_rt/bench_opus.aln"

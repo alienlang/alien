@@ -10,13 +10,13 @@
 ;;;      checked against an independent f64 TPT SVF oracle + high-scale saturation), NDelayInt & NDelayFrac
 ;;;      (nonzero feedback echoes, d=cap-0.5 & d=cap, opposite-sign +-FLT_MAX at d=1.0, clamps, +Inf/NaN recovery),
 ;;;      and non-topological node-ID graph lowering.
-;;;   3. Offline parity of W1 (`adsp_w1_biquad8`) against `lib/dsp_filter.aln` (fail-closed on NaN/length),
+;;;   3. Offline parity of W1 (`adsp_w1_biquad8`) against `lib/num/dsp_filter.aln` (fail-closed on NaN/length),
 ;;;      split invariance, live partial 5-coef bank group, and +Inf recovery vs clean control.
 ;;;   4. IR-level Lean certificate emission (`audio_rt.cert_emit`): checks AllInRange/wordEval/staticBound
 ;;;      presence, zero-access kernel (`:= trivial`), period-1 control + block kernel, and bad-program refusal.
 
 (import result :as res)
-(import dsp_filter :as df)
+(import num.dsp_filter :as df)
 (import audio_rt.ir :as ir)
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.eval :as ev)
@@ -341,7 +341,7 @@
                (let ((d (fe/f-abs (f64- a b))))
                  (max-diff-checked (cdr xs) v (fx+ i 1) (if (f64< acc d) d acc))))))))
 
-;; Group 3: offline parity of W1 (`adsp_w1_biquad8`) against `lib/dsp_filter.aln` (fail-closed), plus live
+;; Group 3: offline parity of W1 (`adsp_w1_biquad8`) against `lib/num/dsp_filter.aln` (fail-closed), plus live
 ;; partial 5-coef bank group + +Inf recovery vs clean control!
 (def- t-biquad-dsp-parity () -> bool
   (match (df/dsp-butter-sos 16 2000.0 48000.0 'lowpass)

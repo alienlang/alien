@@ -1,6 +1,6 @@
-;;; lib/dsp_core.aln -- Shared core of the dsp signal processing suite: limits, validation, special functions
+;;; lib/num/dsp_core.aln -- Shared core of the dsp signal processing suite: limits, validation, special functions
 ;;; Usage:
-;;;   (import dsp_core :as dc)
+;;;   (import num.dsp_core :as dc)
 ;;;   (dc/dsp-default-limits)               ; -> DspLimits, checked before any allocation
 ;;;   (dc/dsp-check-signal x lim)           ; -> "" for a finite, non-empty, bounded signal, else "dsp: ..."
 ;;;   (dc/dsp-bessel-i0 x)                  ; -> f64, modified Bessel function of the first kind, order 0
@@ -10,7 +10,7 @@
 ;;; message otherwise, so callers turn them into (res/Err msg) without raising. Every size is compared with
 ;;; DspLimits, whose fields are clamped to the runtime's 33,554,432-lane vector ceiling, before allocation.
 
-(module dsp_core
+(module num.dsp_core
   (export DspLimits make-dsplimits dsplimits-p dsplimits-max-samples dsplimits-max-taps dsplimits-max-order
           dsplimits-max-ratio dsplimits-max-work
           dsp-max-lanes dsp-default-limits dsp-limits-clamp dsp-cap-samples dsp-cap-taps dsp-cap-order

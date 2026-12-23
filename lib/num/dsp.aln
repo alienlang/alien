@@ -1,7 +1,7 @@
-;;; lib/dsp.aln -- Pure signal processing and audio DSP facade: filters, spectral analysis, PolyBLEP synthesis,
+;;; lib/num/dsp.aln -- Pure signal processing and audio DSP facade: filters, spectral analysis, PolyBLEP synthesis,
 ;;; ADSR envelopes, feed-forward compression, brickwall limiting, audio metrics and wav round trips
 ;;; Usage:
-;;;   (import dsp :as dsp)
+;;;   (import num.dsp :as dsp)
 ;;;   (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass)          ; -> (res/Result Sos str)
 ;;;   (dsp/dsp-sos-filtfilt sos x)                            ; -> zero-phase (res/Result f64-vec str)
 ;;;   (dsp/dsp-fft-convolve x ir)                             ; -> partitioned FFT overlap-add convolution
@@ -10,13 +10,13 @@
 ;;;   (dsp/dsp-lufs x 48000.0)                                ; -> integrated loudness (BS.1770, mono)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
 ;;;
-;;; 100% pure (`--caps none --strict-types`). The facade re-exports dsp_filter (biquads, SOS, Butterworth,
-;;; filtfilt, firwin, FIR, polyphase resampling) and dsp_spectral (FFT convolution, mel, MFCC, YIN) and adds
+;;; 100% pure (`--caps none --strict-types`). The facade re-exports num.dsp_filter (biquads, SOS, Butterworth,
+;;; filtfilt, firwin, FIR, polyphase resampling) and num.dsp_spectral (FFT convolution, mel, MFCC, YIN) and adds
 ;;; synthesis, dynamics and metering. Every entry point checks rates, frequencies, times and lengths against
 ;;; DspLimits before allocating and returns (res/Err "dsp: ...") instead of raising on empty, huge, NaN, Inf or
 ;;; out-of-band input.
 
-(module dsp
+(module num.dsp
   (export DspLimits Sos DspFrames
           dsp-default-limits dsp-db-to-amp dsp-amp-to-db dsp-bessel-i0
           dsp-sos-new dsp-sos-coefs dsp-sos-sections dsp-biquad-coeffs dsp-biquad-filter dsp-sos-filter
@@ -35,9 +35,9 @@
   (import num.fft :as fft)
   (import audio_pcm :as pcm)
   (import wav :as wav)
-  (import dsp_core :as dc)
-  (import dsp_filter :as df)
-  (import dsp_spectral :as dsx)
+  (import num.dsp_core :as dc)
+  (import num.dsp_filter :as df)
+  (import num.dsp_spectral :as dsx)
 
   (type DspLimits dc/DspLimits)
   (type Sos df/Sos)

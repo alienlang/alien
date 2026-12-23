@@ -1,10 +1,10 @@
 ;;; Pure scalar, multivariate, and constrained optimization.
-(module optim
+(module num.optim
   (import result :as res)
-  (import optim_scalar :as s)
-  (import optim_diff :as d)
-  (import optim_nm :as nm)
-  (import optim_lp :as lp)
+  (import num.optim_scalar :as s)
+  (import num.optim_diff :as d)
+  (import num.optim_nm :as nm)
+  (import num.optim_lp :as lp)
   (export Evaluation make-evaluation Solution solution-x solution-value solution-iterations LPSolution lpsolution-x lpsolution-value
     brent-root brent-min lbfgs-minimize cg-minimize nelder-mead lp-simplex)
 

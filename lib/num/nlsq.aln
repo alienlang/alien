@@ -1,5 +1,5 @@
 ;;; Pure dense nonlinear least squares with exact Jacobians and projected LM steps.
-(module nlsq
+(module num.nlsq
   (export NlsqOptions make-nlsqoptions nlsq-options nlsq-with-bounds nlsq-gauss-newton
           NlsqResult nlsqresult-x nlsqresult-cost nlsqresult-residuals nlsqresult-status
           nlsqresult-evals nlsqresult-accepted nlsqresult-rejected
@@ -8,9 +8,9 @@
   (import num.autodiff_rules :as ad)
   (import num.autodiff :as fwd)
   (import num.autodiff_rev :as rev)
-  (import nlsq_linear :as lin)
+  (import num.nlsq_linear :as lin)
 
-  ;; IEEE-754 less-than-or-equal (nil on NaN), keeping nlsq independent of raster_math.
+  ;; IEEE-754 less-than-or-equal (nil on NaN), keeping num.nlsq independent of raster_math.
   (def- f64-le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
 
   (type ResidualFn (fn (f64-vec) f64-vec))

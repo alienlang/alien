@@ -1,7 +1,7 @@
-;;; lib/dsp_spectral.aln -- Pure spectral DSP over num.fft: partitioned FFT overlap-add convolution, STFT power,
+;;; lib/num/dsp_spectral.aln -- Pure spectral DSP over num.fft: partitioned FFT overlap-add convolution, STFT power,
 ;;; Slaney/HTK mel filterbanks, log-mel spectrograms, DCT-II MFCCs and YIN pitch estimation
 ;;; Usage:
-;;;   (import dsp_spectral :as dsx)
+;;;   (import num.dsp_spectral :as dsx)
 ;;;   (dsx/dsp-fft-convolve x ir)                                ; -> (res/Result f64-vec str), full linear convolution
 ;;;   (dsx/dsp-mel-spectrogram x 48000.0 2048 512 128 0.0 24000.0 nil)  ; -> (res/Result DspFrames str), frames x mels
 ;;;   (dsx/dsp-mfcc x 48000.0 20 2048 512 128)                   ; -> (res/Result DspFrames str), frames x coeffs
@@ -14,7 +14,7 @@
 ;;; returned row-major as frames x features, ready for ml. Every entry point validates its inputs and the
 ;;; DspLimits budget first and returns (res/Err "dsp: ...") instead of raising.
 
-(module dsp_spectral
+(module num.dsp_spectral
   (export DspFrames dspframes-p dspframes-rows dspframes-cols dspframes-data
           dsp-convolve-direct dsp-fft-convolve dsp-fft-convolve-mode dsp-fft-convolve-par
           dsp-hz-to-mel dsp-mel-to-hz dsp-mel-filterbank dsp-stft-power dsp-mel-spectrogram dsp-mel-spectrogram-par
@@ -23,7 +23,7 @@
   (import result :as res)
   (import ml.math_pure :as mp)
   (import num.fft :as fft)
-  (import dsp_core :as dc)
+  (import num.dsp_core :as dc)
   (import common_util :as _cu)
 
   ;; A row-major matrix of rows x cols features (spectrogram frames x bins, mels or coefficients).
@@ -401,23 +401,23 @@
                      (hre f64-vec) (him f64-vec) (kf f64-vec)
                      (tc f64-vec) (ts f64-vec) (fp Fft4sPlan))
 
-  ;; Shared 4-store %zmm Radix-4 & cmul dispatchers delegated to dsp_core.
+  ;; Shared 4-store %zmm Radix-4 & cmul dispatchers delegated to num.dsp_core.
   (def- ola4s-j0-re ((dre !f64-vec) (sre &f64-vec) (sim &f64-vec) (p0 i64) (qs i64) (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
     (dc/dsp-ola4s-j0-re dre sre sim p0 qs d0 snc nc inv))
 
-  ;; Shared 4-store %zmm twiddle-free Radix-4 imag combine delegated to dsp_core.
+  ;; Shared 4-store %zmm twiddle-free Radix-4 imag combine delegated to num.dsp_core.
   (def- ola4s-j0-im ((dim !f64-vec) (sre &f64-vec) (sim &f64-vec) (p0 i64) (qs i64) (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
     (dc/dsp-ola4s-j0-im dim sre sim p0 qs d0 snc nc inv))
 
-  ;; Shared 4-store %zmm twiddled Radix-4 real combine delegated to dsp_core.
+  ;; Shared 4-store %zmm twiddled Radix-4 real combine delegated to num.dsp_core.
   (def- ola4s-gen-re ((dre !f64-vec) (sre &f64-vec) (ab &f64-vec) (p0 i64) (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
     (dc/dsp-ola4s-gen-re dre sre ab p0 d0 snc nc inv))
 
-  ;; Shared 4-store %zmm twiddled Radix-4 imag combine delegated to dsp_core.
+  ;; Shared 4-store %zmm twiddled Radix-4 imag combine delegated to num.dsp_core.
   (def- ola4s-gen-im ((dim !f64-vec) (sim &f64-vec) (ab &f64-vec) (p0 i64) (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
     (dc/dsp-ola4s-gen-im dim sim ab p0 d0 snc nc inv))
 
-  ;; Shared 4-store + 2-store %zmm 3-leg scalar-twiddle cmul delegated to dsp_core.
+  ;; Shared 4-store + 2-store %zmm 3-leg scalar-twiddle cmul delegated to num.dsp_core.
   (def- ab-cmul-3legs ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (p0 i64) (qs i64)
                        (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64) (cnt i64)) -> !f64-vec
     (dc/dsp-ab-cmul-3legs ab sre sim p0 qs w1r w1i w2r w2i w3r w3i cnt))
@@ -1068,7 +1068,7 @@
   (def- span-dot ((p &f64-vec) (fb f64-vec) (woff i64) (k i64) (hi i64) (acc f64)) -> f64
     (if (fx>= k hi) acc (span-dot p fb (fx+ woff 1) (fx+ k 1) hi (f64+ acc (f64* (f64-vec-ref fb woff) (f64-vec-ref p k))))))
 
-  ;; Runs all 3 twiddle legs of one slab from packed stage tw into packed ab (delegated to dsp_core).
+  ;; Runs all 3 twiddle legs of one slab from packed stage tw into packed ab (delegated to num.dsp_core).
   (def- slab-cmul-3legs ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (tw f64-vec)
                          (p0 i64) (qs i64) (sb i64) (sc i64)) -> !f64-vec
     (dc/dsp-slab-cmul-3legs ab sre sim tw p0 qs sb sc))
