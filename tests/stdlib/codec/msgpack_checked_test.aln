@@ -1,12 +1,12 @@
 ;;; tests/stdlib/codec/msgpack_checked_test.aln -- Conformance, RFC 3629 UTF-8, canonical minimal-encoding,
-;;; adversarial bomb/depth/budget, differential (vs lib/msgpack.aln), and 11-encoder roundtrip
+;;; adversarial bomb/depth/budget, differential (vs lib/data/msgpack.aln), and 11-encoder roundtrip
 ;;; suite for lib/msgpack_checked.aln (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
 (import result :as res)
 (import msgpack_checked :as mc)
-(import msgpack :as mp)
+(import data.msgpack :as mp)
 
 (def- hex-nib ((c i64)) -> i64
   (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
@@ -75,7 +75,7 @@
 
 (def- test-all-format-families () -> bool
   (and
-    ;; All canonical scalar, string, bin, ext, float, fixint, array, map families + diff vs lib/msgpack.
+    ;; All canonical scalar, string, bin, ext, float, fixint, array, map families + diff vs lib/data/msgpack.
     (check-strict-ok
       (list "00" "01" "7f" "e0" "ff" "c0" "c2" "c3"
             "cc80" "ccff" "cd0100" "cdffff" "ce00010000" "ceffffffff"

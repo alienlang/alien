@@ -3,10 +3,10 @@
 ;;; Usage: build/alien -O2 --caps io,fs-ro,try --lib-dir lib --file tests/stdlib/formats/parquet_fuzz_test.aln --run main
 ;;;        (or a built binary: --call main -- [iterations [seed]]; default 1500 iterations, seed 12345).
 ;;; Prints PARQUET_FUZZ_OK with statistics on success.
-(import parquet :as pq)
+(import data.parquet :as pq)
 (import snappy :as sn)
-(import thrift_compact :as tc)
-(import columnar_wire :as w)
+(import data.thrift_compact :as tc)
+(import data.columnar_wire :as w)
 (import result :as r)
 
 ;; One step of a 31-bit xorshift generator (deterministic, fixnum-only).

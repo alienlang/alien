@@ -3,7 +3,7 @@
 ;;; UTF-8 text, prefix decoding), every rejection class (indefinite lengths, non-shortest heads, tags, floats,
 ;;; undefined, other simple values, duplicate keys, depth 5, 65 items, 257 document items, length heads beyond the
 ;;; input, out-of-range integers, invalid UTF-8, bytes keys, trailing bytes) and a seeded differential against
-;;; lib/cbor.aln on canonical subset inputs (outside-subset inputs classified, never counted as disagreements),
+;;; lib/data/cbor.aln on canonical subset inputs (outside-subset inputs classified, never counted as disagreements),
 ;;; plus authenticator-shaped attestationObject fixtures.
 ;;; Run with:
 ;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_cbor_pure_test.aln --run main
@@ -13,7 +13,7 @@
 
 (import result :as res)
 (import crypto :as crypto)
-(import cbor :as cbor)
+(import data.cbor :as cbor)
 (import mvc.auth_cbor :as cb)
 
 ;; Fail loudly with a descriptive message if ok is nil.
@@ -104,7 +104,7 @@
 (def- diag-list ((xs (list cb/CborV)) (acc str)) -> str
   (if (null xs) acc (diag-list (cdr xs) (cat acc (if (equal acc "") "" ", ") (diag (car xs))))))
 
-;; Map entries in canonical key order (as lib/cbor prints a deterministic map).
+;; Map entries in canonical key order (as lib/data/cbor prints a deterministic map).
 (def- sort-diag ((kvs (list (pair cb/CborV cb/CborV)))) -> (list (pair cb/CborV cb/CborV))
   (sort-kv kvs nil))
 
@@ -168,7 +168,7 @@
     (let* ((g (gen-v s d)) (k (if (fx= (fxmod (gen-seed g) 2) 0) (cb/CbInt (fx- i 3)) (cb/CbText (cat "k" (str i))))))
       (gen-map (gen-seed g) (fx- n 1) d (cons (cons k (gen-val g)) acc) (fx+ i 1)))))
 
-;; lib/cbor's diagnostic of a deterministic decode, or nil.
+;; lib/data/cbor's diagnostic of a deterministic decode, or nil.
 (def- ref-diag ((s str)) -> (? str)
   (match (cbor/cbor-decode-deterministic s)
     ((res/Ok v) (match (cbor/cbor-to-diag v) ((res/Ok d) d) ((res/Err _) nil)))
@@ -183,13 +183,13 @@
         (and (not (null theirs)) (equal ours theirs) (equal (enc (dec "re-encode" wire)) wire)))
       (diff-loop (gen-seed g) (fx- n 1) (fx+ agree 1)))))
 
-;; Outside-subset inputs lib/cbor accepts (float, tag, undefined, simple): rejected here, classified not counted.
+;; Outside-subset inputs lib/data/cbor accepts (float, tag, undefined, simple): rejected here, classified not counted.
 (def- outside-subset () -> i64
   (let ((xs (list (bs (list 249 60 0)) (bs (list 250 63 128 0 0)) (bs (list 251 63 240 0 0 0 0 0 0)) (bs (list 193 26 0 0 0 1))
                   (bs (list 247)) (bs (list 248 32)))))
     (count-outside xs 0)))
 
-;; Count inputs accepted by lib/cbor and rejected by the subset.
+;; Count inputs accepted by lib/data/cbor and rejected by the subset.
 (def- count-outside ((xs (list str)) (n i64)) -> i64
   (if (null xs) n
     (count-outside (cdr xs) (if (and (not (null (match (cbor/cbor-decode (car xs)) ((res/Ok _) 1) ((res/Err _) nil)))) (bad-p (car xs))) (fx+ n 1) n))))
@@ -355,6 +355,6 @@
   (test-reject)
   (test-fixtures)
   (test-cbor-checked-strict)
-  (chk "differential vs lib/cbor on 400 canonical subset inputs" (fx= (diff-loop 20261208 400 0) 400))
+  (chk "differential vs lib/data/cbor on 400 canonical subset inputs" (fx= (diff-loop 20261208 400 0) 400))
   (chk "outside-subset inputs classified, not counted" (fx= (outside-subset) 6))
   42)

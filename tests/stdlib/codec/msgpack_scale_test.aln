@@ -1,5 +1,5 @@
 ;;; Native MessagePack gates. Timers exclude fixture construction and compiler startup.
-(import msgpack :as mp)
+(import data.msgpack :as mp)
 (import result :as res)
 
 ;; Unwraps well-formed fixtures; the null fallback cannot satisfy the expected sizes.

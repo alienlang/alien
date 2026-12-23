@@ -7,7 +7,7 @@
 ;;; repeated strings with both encoders, string-keyed map entries, unknown length-delimited records and
 ;;; pb-encode-fields. Run with `--strict-types --caps io` at -O1 and -O2.
 
-(import protobuf :as pb)
+(import data.protobuf :as pb)
 (import result :as res)
 
 ;; s repeated k times by doubling.

@@ -1,5 +1,5 @@
 ;;; Native CBOR throughput and resource gates. The codec itself runs without capabilities.
-(import cbor :as c)
+(import data.cbor :as c)
 (import result :as res)
 
 ;; A canonical encoding and its decoded fixture, prepared outside the timed loop.

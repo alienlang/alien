@@ -1,12 +1,12 @@
 ;;; tests/stdlib/codec/proto_checked_test.aln -- Compact conformance, Protobuf v2/v3 wire, malformed
-;;; rejection, and differential parity suite for lib/proto_checked.aln vs lib/protobuf_wire.aln
+;;; rejection, and differential parity suite for lib/proto_checked.aln vs lib/data/protobuf_wire.aln
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
 (import result :as res)
 (import proto_checked :as pc)
-(import protobuf_wire :as pw)
+(import data.protobuf_wire :as pw)
 
 (def- hex-nib ((c i64)) -> i64
   (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))

@@ -25,7 +25,7 @@
   (import acr_grpc_stream :as gs)
   (import acr_http_client :as hc)
   (import json_scan :as js)
-  (import protobuf_wire :as pbw)
+  (import data.protobuf_wire :as pbw)
   (import otel.context :as oct)
   (import otel.env :as oenv)
   (import otel.proto_wire :as pw)
