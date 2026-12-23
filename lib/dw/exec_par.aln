@@ -209,14 +209,14 @@
     (amt-c i64)
     (cap i64))
 
-  ;; Fast Q2 worker chunk loop (non-null + zone-map proven [0..cap-1]; ONLY 7 params in GPRs!).
+  ;; Fast Q2 worker chunk loop (untagged u64 cnts -> 0 mul.ovf!, preserves __pwf!, ONLY 7 params in GPRs!).
   (def- par-q2-chunk-in ((ctx ParQ2Ctx) (kv i32-vec) (av f64-vec) (i i64) (n i64)
                          (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx>= i n)
       (par-q2-worker (parq2ctx-chs ctx) (fx+ (parq2ctx-ci ctx) 1) (parq2ctx-hi ctx)
                      (parq2ctx-key-c ctx) (parq2ctx-amt-c ctx) (parq2ctx-cap ctx) cnts sums)
       (let* ((g (i32-vec-ref kv i))
-             ((c1 !i64-vec) (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) 1)))
+             ((c1 !i64-vec) (i64-vec-set cnts g (u64->i64 (u64+ (u64 (i64-vec-ref cnts g)) 1))))
              ((s1 !f64-vec) (f64-vec-set sums g (f64+ (f64-vec-ref sums g) (f64-vec-ref av i)))))
         (par-q2-chunk-in ctx kv av (fx+ i 1) n c1 s1))))
 
@@ -451,23 +451,34 @@
     (amt-c i64)
     (base-k i64))
 
-  ;; Phase-1 positive-only dense inner loop when base-k == 0 (6 params in GPRs, zero seen writes!).
+  ;; 2x-unrolled Phase-1 positive-only dense inner loop when base-k == 0 (untagged u64 key load -> 0 mul.ovf!).
   (def- p3-dense-row0-pos ((ctx ParQ3DenseCtx) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
                            (sums !f64-vec)) -> f64-vec
-    (if (fx>= i n)
-      (p3-dense-chunks-pos (parq3densectx-chs ctx) (fx+ (parq3densectx-ci ctx) 1) (parq3densectx-hi ctx)
-                           (parq3densectx-key-c ctx) (parq3densectx-amt-c ctx) 0 sums)
-      (let* ((idx (i64-vec-ref ks i))
-             ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i)))))
-        (p3-dense-row0-pos ctx ks vs (fx+ i 1) n s1))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((u0 (u64-and (u64 (i64-vec-ref ks i)) 1152921504606846975))
+              (u1 (u64-and (u64 (i64-vec-ref ks (fx+ i 1))) 1152921504606846975))
+              (i0 (if (fixnump u0) u0 0)) (i1 (if (fixnump u1) u1 0))
+              ((s1 !f64-vec) (f64-vec-set sums i0 (f64+ (f64-vec-ref sums i0) (f64-vec-ref vs i))))
+              ((s2 !f64-vec) (f64-vec-set s1 i1 (f64+ (f64-vec-ref s1 i1) (f64-vec-ref vs (fx+ i 1))))))
+         (p3-dense-row0-pos ctx ks vs (fx+ i 2) n s2)))
+      ((fx< i n)
+       (let* ((u0 (u64-and (u64 (i64-vec-ref ks i)) 1152921504606846975))
+              (i0 (if (fixnump u0) u0 0))
+              ((s1 !f64-vec) (f64-vec-set sums i0 (f64+ (f64-vec-ref sums i0) (f64-vec-ref vs i)))))
+         (p3-dense-row0-pos ctx ks vs (fx+ i 1) n s1)))
+      (t
+       (p3-dense-chunks-pos (parq3densectx-chs ctx) (fx+ (parq3densectx-ci ctx) 1) (parq3densectx-hi ctx)
+                            (parq3densectx-key-c ctx) (parq3densectx-amt-c ctx) 0 sums))))
 
-  ;; Phase-1 positive-only dense inner loop for arbitrary base-k (zero seen writes!).
+  ;; Phase-1 positive-only dense inner loop for arbitrary base-k (untagged u64 diff -> 0 mul.ovf!).
   (def- p3-dense-row-pos ((ctx ParQ3DenseCtx) (base-k i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
                           (sums !f64-vec)) -> f64-vec
     (if (fx>= i n)
       (p3-dense-chunks-pos (parq3densectx-chs ctx) (fx+ (parq3densectx-ci ctx) 1) (parq3densectx-hi ctx)
                            (parq3densectx-key-c ctx) (parq3densectx-amt-c ctx) base-k sums)
-      (let* ((idx (- (i64-vec-ref ks i) base-k))
+      (let* ((u0 (u64-and (u64- (u64 (i64-vec-ref ks i)) (u64 base-k)) 1152921504606846975))
+             (idx (if (fixnump u0) u0 0))
              ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i)))))
         (p3-dense-row-pos ctx base-k ks vs (fx+ i 1) n s1))))
 
@@ -891,7 +902,7 @@
     (base i64)
     (span i64))
 
-  ;; Interior non-null parallel Q4 PerfectHashJoin loop (8 register-resident params; 1 L2 load per row!).
+  ;; Interior non-null parallel Q4 PerfectHashJoin loop (untagged u64 uidv/cnts -> 0 mul.ovf!, 8 GPR params!).
   (def- pq4-dense-in0 ((ctx ParQ4DenseCtx) (lut i32-vec) (uidv i64-vec) (amtv f64-vec)
                        (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx>= i n)
@@ -899,14 +910,15 @@
                         (parq4densectx-chs ctx) (fx+ (parq4densectx-ci ctx) 1) (parq4densectx-hi ctx)
                         (parq4densectx-e-ts ctx) (parq4densectx-e-uid ctx) (parq4densectx-e-amt ctx) (parq4densectx-t0 ctx)
                         cnts sums)
-      (let ((seg (i32-vec-ref lut (i64-vec-ref uidv i))))
+      (let* ((u0 (u64-and (u64 (i64-vec-ref uidv i)) 1152921504606846975))
+             (seg (i32-vec-ref lut (if (fixnump u0) u0 0))))
         (if (fx>= seg 0)
-          (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
+          (let* (((c1 !i64-vec) (i64-vec-set cnts seg (u64->i64 (u64+ (u64 (i64-vec-ref cnts seg)) 1))))
                  ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref amtv i)))))
             (pq4-dense-in0 ctx lut uidv amtv (fx+ i 1) n c1 s1))
           (pq4-dense-in0 ctx lut uidv amtv (fx+ i 1) n cnts sums)))))
 
-  ;; Null-free parallel Q4 PerfectHashJoin loop for zone-boundary chunks (base 0, uid in-span, per-row ts >= t0 test).
+  ;; Null-free parallel Q4 PerfectHashJoin loop for zone-boundary chunks (untagged u64 uidv/cnts -> 0 mul.ovf!).
   (def- pq4-dense-ts0 ((ctx ParQ4DenseCtx) (lut i32-vec) (tsv i64-vec) (uidv i64-vec) (amtv f64-vec)
                        (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (cond
@@ -916,9 +928,10 @@
                          (parq4densectx-e-ts ctx) (parq4densectx-e-uid ctx) (parq4densectx-e-amt ctx) (parq4densectx-t0 ctx)
                          cnts sums))
       ((fx>= (i64-vec-ref tsv i) (parq4densectx-t0 ctx))
-       (let ((seg (i32-vec-ref lut (i64-vec-ref uidv i))))
+       (let* ((u0 (u64-and (u64 (i64-vec-ref uidv i)) 1152921504606846975))
+              (seg (i32-vec-ref lut (if (fixnump u0) u0 0))))
          (if (fx>= seg 0)
-           (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
+           (let* (((c1 !i64-vec) (i64-vec-set cnts seg (u64->i64 (u64+ (u64 (i64-vec-ref cnts seg)) 1))))
                   ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref amtv i)))))
              (pq4-dense-ts0 ctx lut tsv uidv amtv (fx+ i 1) n c1 s1))
            (pq4-dense-ts0 ctx lut tsv uidv amtv (fx+ i 1) n cnts sums))))
@@ -942,7 +955,7 @@
          (if (and (>= uid base) (<= uid hi))
            (let ((seg (i32-vec-ref lut (- uid base))))
              (if (fx>= seg 0)
-               (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
+               (let* (((c1 !i64-vec) (i64-vec-set cnts seg (u64->i64 (u64+ (u64 (i64-vec-ref cnts seg)) 1))))
                       (a-add (if (c/dw-valid-get amt-bm i) (f64-vec-ref amtv i) 0.0))
                       ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) a-add))))
                  (pq4-dense-gen ctx lut tsv ts-bm uidv uid-bm amtv amt-bm all-ge (fx+ i 1) n c1 s1))
