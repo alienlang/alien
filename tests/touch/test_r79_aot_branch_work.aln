@@ -6,7 +6,7 @@
 ;;; `err` and the turn reported AM_ERR_INVALID instead of the VM's AM_ERR_FUEL. `match` tag tests
 ;;; and struct predicates charged no work at all, so the AOT returned a value where the VM trapped,
 ;;; and wildcard-only `match` / default-only `case` failed to build under -Werror. Emits every
-;;; fixture with both back ends, links them into tests/touch/test_r79_aot_branch_work_c.aln and runs it
+;;; fixture with both back ends, links them into tests/touch/c11/test_r79_aot_branch_work_c.aln and runs it
 ;;; natively, under trapping UBSan (clang) and under Valgrind, printing [SKIP] for a missing tool.
 
 (import touch.bc_emit :as bc)
@@ -102,7 +102,7 @@
          (core-o (cat dir "/am_core_leaf_s.o"))
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
-         (rc0 (tp/compile-probe-and-leaves (cat label " Alien .o") "tests/touch/test_r79_aot_branch_work_c.aln"
+         (rc0 (tp/compile-probe-and-leaves (cat label " Alien .o") "tests/touch/c11/test_r79_aot_branch_work_c.aln"
                 obj core-o aot-o rl-o t nil))
          (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
                              "-DAM_TEST_VTABLES_R79_BRANCH")

@@ -344,8 +344,8 @@
            (uj (ds/session-inspect-json u0))
            (ud (j/decode uj)))
       (assert-true (and (eq (car ud) 'ok) (mapp (cdr ud))) "UTF-8 truncated inspect JSON failed to parse!"))
-    ;; 2e. Canonical Event ABI on repo fixture tests/touch/r15_textfield.aln!
-    (let ((tf-src (sh/read-file-or "tests/touch/r15_textfield.aln" "")))
+    ;; 2e. Canonical Event ABI on repo fixture tests/touch/fixtures/r15_textfield.aln!
+    (let ((tf-src (sh/read-file-or "tests/touch/fixtures/r15_textfield.aln" "")))
       (if (fx> (len tf-src) 0)
         (let* ((ts0 (unwrap-ok (ds/session-start "r15_textfield.aln" "touch" tf-src 390 844) "r15 start"))
                (ts1 (unwrap-ok (ds/session-input-text ts0 0 "hello") "r15 text input")))

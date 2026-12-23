@@ -174,10 +174,10 @@
         (run "emit counter.ambc" (list eb "examples/touch/counter.aln" (cat dir "/counter.ambc")))
         (+ (run "emit pulse_feed.ambc" (list eb "examples/touch/pulse_feed.aln" (cat dir "/pulse_feed.ambc")))
            (+ (run "emit alienpic.ambc" (list eb "examples/touch/alienpic.aln" (cat dir "/alienpic.ambc")))
-              (+ (run "emit r15_textfield.ambc" (list eb "tests/touch/r15_textfield.aln" (cat dir "/r15_textfield.ambc")))
-                 (+ (run "emit r72_mcache_thrash.ambc" (list eb "tests/touch/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc")))
+              (+ (run "emit r15_textfield.ambc" (list eb "tests/touch/fixtures/r15_textfield.aln" (cat dir "/r15_textfield.ambc")))
+                 (+ (run "emit r72_mcache_thrash.ambc" (list eb "tests/touch/fixtures/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc")))
                     (run "emit ui_v1_native_fixture.ambc"
-                      (list eb "tests/touch/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc")))))))))))
+                      (list eb "tests/touch/fixtures/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc")))))))))))
 
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
@@ -190,14 +190,14 @@
          (f1 (run "Phase 0 Alien contract compile"
                (list "build/alien" "--lib-dir" "lib" "--strict-types"
                      "--caps" "io" "--file"
-                     "tests/touch/test_phase0_contracts.aln" "--bin" alien-bin)))
+                     "tests/touch/unit/test_phase0_contracts.aln" "--bin" alien-bin)))
          (f2 (if (= f1 0)
                (run "Phase 0 Alien contracts" (list alien-bin "--call" "main"))
                1))
          (p0-o (cat dir "/phase0_c.o"))
          (f3a (if (null clang-opt)
                 0
-                (build-aln-obj "Phase 0 C11 contracts" "tests/touch/test_phase0_c.aln" "ffi,io" p0-o)))
+                (build-aln-obj "Phase 0 C11 contracts" "tests/touch/c11/test_phase0_c.aln" "ffi,io" p0-o)))
          (f3 (cond
                ((null clang-opt) (progn (print "[SKIP] Phase 0 C11 contracts: clang not found") 0))
                ((not (= f3a 0)) 1)
@@ -306,15 +306,15 @@
 (def- ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
   (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c" (ios-leaf-obj dir)))
 
-;; Emit ios_smoke_abi.c and compile Pure-Alien tests/touch/test_ios_smoke.aln into dir; returns (rc . srcs).
+;; Emit ios_smoke_abi.c and compile Pure-Alien tests/touch/c11/test_ios_smoke.aln into dir; returns (rc . srcs).
 (def- ios-smoke-prepare ((dir str)) -> (pair i64 (list str)) (!io !exec !fs-ro)
   (let* ((shim-c (cat dir "/ios_smoke_abi.c"))
          (obj (cat dir "/test_ios_smoke.o"))
          (e1 (run "Emit iOS smoke C-ABI boundary forwarder"
                (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                     "tests/touch/ios_smoke_abi_emit.aln" shim-c)))
+                     "tests/touch/c11/ios_smoke_abi_emit.aln" shim-c)))
          (e2 (if (= e1 0)
-               (build-aln-obj "iOS smoke" "tests/touch/test_ios_smoke.aln" "ffi,io,fs,fs-ro" obj)
+               (build-aln-obj "iOS smoke" "tests/touch/c11/test_ios_smoke.aln" "ffi,io,fs,fs-ro" obj)
                1)))
     (cons (+ e1 e2) (list obj shim-c))))
 
@@ -347,7 +347,7 @@
                        (cat assets "/pulse_feed.ambc")))
                1))
          (counter-o (cat dir "/counter_ios_mock.o"))
-         (f4a (build-aln-obj "iOS checked-counter mock" "tests/touch/test_counter_ios_mock.aln" "ffi,io,fs-ro" counter-o))
+         (f4a (build-aln-obj "iOS checked-counter mock" "tests/touch/c11/test_counter_ios_mock.aln" "ffi,io,fs-ro" counter-o))
          (f4 (if (= f4a 0)
                (run "iOS checked-counter mock compile"
                  (append common
@@ -366,7 +366,7 @@
          (ap-o (cat dir "/alienpic_ios_host.o"))
          (ap-bin (cat dir "/ios-alienpic"))
          (ap-bc (cat dir "/consumer-alienpic-ios.ambc"))
-         (f6a (+ (build-aln-obj "AlienPic iOS host" "tests/touch/test_alienpic_ios_host.aln" "ffi,io,fs-ro" ap-o)
+         (f6a (+ (build-aln-obj "AlienPic iOS host" "tests/touch/c11/test_alienpic_ios_host.aln" "ffi,io,fs-ro" ap-o)
                  (run "emit consumer alienpic.ambc for iOS host"
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                          "examples/touch/emit_bytecode.aln" "examples/alienpic/alienpic.aln" ap-bc))))
@@ -402,7 +402,7 @@
                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
                 1))
          (r15-o (cat dir "/r15_regress_asan.o"))
-         (f8d (if (= (build-aln-obj "R15 iOS regressions ASan" "tests/touch/test_r15_regress.aln" "ffi,io,fs-ro" r15-o) 0)
+         (f8d (if (= (build-aln-obj "R15 iOS regressions ASan" "tests/touch/c11/test_r15_regress.aln" "ffi,io,fs-ro" r15-o) 0)
                 (ios-asan "R15 iOS regressions" (cat dir "/r15-asan")
                   (cons "-DAM_TEST_WITH_IOS" (cons r15-o (cons "tests/touch/touch_test_abi.c" (append (core-link dir) adapter))))
                   (list (cat assets "/r15_textfield.ambc")))
@@ -551,9 +551,9 @@
          (f4 (run "Android Java host compile"
                (append (list javac "-Xlint:all" "-Werror" "-d" classes)
                  (append (java-srcs)
-                   (list "tests/touch/AndroidCounterSmoke.java" "tests/touch/AndroidPulseFeedSmoke.java"
-                         "tests/touch/AndroidBridgeHardening.java" "tests/touch/AndroidUiV1Test.java"
-                         "tests/touch/AndroidWave3Test.java")))))
+                   (list "tests/touch/android/AndroidCounterSmoke.java" "tests/touch/android/AndroidPulseFeedSmoke.java"
+                         "tests/touch/android/AndroidBridgeHardening.java" "tests/touch/android/AndroidUiV1Test.java"
+                         "tests/touch/android/AndroidWave3Test.java")))))
          (counter (cat assets "/counter.ambc")) (pulse (cat assets "/pulse_feed.ambc"))
          (uiv1 (cat assets "/ui_v1_native_fixture.ambc"))
          (f5 (if (and (= f1 0) (= f4 0))
@@ -755,35 +755,35 @@
       "tests/touch/run_touch_smoke.aln"
       "tests/touch/run_touch_tests.aln"
       "tests/touch/test_touch_cli.aln"
-      "tests/touch/test_phase0_contracts.aln"
-      "tests/touch/test_phase1_diff_fuzz.aln"
-      "tests/touch/test_wave1a_alien.aln"
+      "tests/touch/unit/test_phase0_contracts.aln"
+      "tests/touch/unit/test_phase1_diff_fuzz.aln"
+      "tests/touch/unit/test_wave1a_alien.aln"
       "tests/touch/test_wave1c_verify.aln"
-      "tests/touch/test_wave2a_fe_bc.aln"
+      "tests/touch/unit/test_wave2a_fe_bc.aln"
       "tests/touch/test_wave2_aot_reload.aln"
-      "tests/touch/test_r48_identity_regress.aln"
-      "tests/touch/test_r57_touch_parity_regress.aln"
-      "tests/touch/test_r60_view_order_regress.aln"
+      "tests/touch/unit/test_r48_identity_regress.aln"
+      "tests/touch/unit/test_r57_touch_parity_regress.aln"
+      "tests/touch/unit/test_r60_view_order_regress.aln"
       "tests/touch/test_r79_aot_branch_work.aln"
-      "tests/touch/test_ui_v1_dsl.aln"
-      "tests/touch/test_touch_primitives.aln"
-      "tests/touch/test_touch_layout_v2.aln"
-      "tests/touch/test_ambp_stream.aln"
-      "tests/touch/test_touch_devtools.aln"
-      "tests/touch/test_r79_aot_const_str.aln"
-      "tests/touch/test_r79_vnode_admission.aln"
-      "tests/touch/test_r79_aot_str_pool.aln"
-      "tests/touch/test_wave3_amev_validation.aln"
-      "tests/touch/test_aot_arm64_minimal.aln"
-      "tests/touch/test_r80_arm64_m4_fuzz.aln"
-      "tests/touch/test_touch_mvc.aln"
-      "tests/touch/test_touch_mvc_sync.aln"
-      "tests/touch/test_touch_offline_sync.aln"
-      "tests/touch/test_touch_anim.aln"
-      "tests/touch/test_touch_bench_charts.aln"
-      "tests/touch/test_aot_wasm32.aln"
-      "tests/touch/test_desktop_host.aln"
-      "tests/touch/ui_v1_native_fixture.aln"
+      "tests/touch/unit/test_ui_v1_dsl.aln"
+      "tests/touch/unit/test_touch_primitives.aln"
+      "tests/touch/unit/test_touch_layout_v2.aln"
+      "tests/touch/unit/test_ambp_stream.aln"
+      "tests/touch/unit/test_touch_devtools.aln"
+      "tests/touch/aot/test_r79_aot_const_str.aln"
+      "tests/touch/unit/test_r79_vnode_admission.aln"
+      "tests/touch/aot/test_r79_aot_str_pool.aln"
+      "tests/touch/unit/test_wave3_amev_validation.aln"
+      "tests/touch/aot/test_aot_arm64_minimal.aln"
+      "tests/touch/aot/test_r80_arm64_m4_fuzz.aln"
+      "tests/touch/unit/test_touch_mvc.aln"
+      "tests/touch/unit/test_touch_mvc_sync.aln"
+      "tests/touch/unit/test_touch_offline_sync.aln"
+      "tests/touch/unit/test_touch_anim.aln"
+      "tests/touch/tooling/test_touch_bench_charts.aln"
+      "tests/touch/aot/test_aot_wasm32.aln"
+      "tests/touch/unit/test_desktop_host.aln"
+      "tests/touch/fixtures/ui_v1_native_fixture.aln"
       "lib/touch/am_core_leaf_s.aln"
       "lib/touch/am_core_aot_leaf_s.aln"
       "lib/touch/am_core_reload_leaf_s.aln"
@@ -795,60 +795,60 @@
       "ext/touch/android/am_android_leaf_s.aln"
       "ext/touch/android/gen_android_leaf_jni.aln"
       "lib/touch/gen_proto_ids.aln"
-      "tests/touch/test_core_leaf_s.aln"
-      "tests/touch/test_anim_leaf_s.aln"
-      "tests/touch/test_ios_leaf_s.aln"
-      "tests/touch/ios_uikit_leaf_s_fixtures.aln"
-      "tests/touch/ios_smoke_abi_emit.aln"
-      "tests/touch/test_ios_smoke.aln"
-      "tests/touch/test_jni_leaf_s.aln"
-      "tests/touch/test_android_sdk_leaf_s.aln"
-      "tests/touch/android_sdk_leaf_s_fixtures.aln"
-      "tests/touch/test_android_leaf_s.aln"
-      "tests/touch/android_leaf_s_helpers.aln"
-      "tests/touch/r15_textfield.aln"
-      "tests/touch/r72_mcache_thrash.aln"
-      "tests/touch/touch_ffi_core.aln"
-      "tests/touch/touch_bc_builder.aln"
-      "tests/touch/diff_reload_common.aln"
-      "tests/touch/diff_reload_mods.aln"
-      "tests/touch/wave1b_apps.aln"
-      "tests/touch/wave1b_part1.aln"
-      "tests/touch/wave1b_part2.aln"
-      "tests/touch/wave1b_part3.aln"
-      "tests/touch/wave1b_part4.aln"
-      "tests/touch/phase1_fuzz_gen.aln"
-      "tests/touch/test_compact_slab.aln"
-      "tests/touch/test_adversarial_fuzz.aln"
-      "tests/touch/test_ui_v1_core.aln"
-      "tests/touch/test_diff_reload_fuzz.aln"
-      "tests/touch/test_diff_reload_release.aln"
-      "tests/touch/test_wave1b_core.aln"
-      "tests/touch/test_phase1_diff_fuzz_c.aln"
-      "tests/touch/test_anim_engine.aln"
-      "tests/touch/touch_vnode_helper.aln"
-      "tests/touch/touch_ios_ffi.aln"
-      "tests/touch/test_alienpic_ios_host.aln"
-      "tests/touch/test_ambp_stream_c.aln"
-      "tests/touch/test_counter_ios_mock.aln"
-      "tests/touch/test_counter_smoke.aln"
-      "tests/touch/test_ios_ui_v1.aln"
-      "tests/touch/test_ios_wave3.aln"
-      "tests/touch/test_layout_v2_e2e.aln"
-      "tests/touch/test_phase0_c.aln"
-      "tests/touch/test_r15_regress.aln"
-      "tests/touch/test_r60_view_order_regress_c.aln"
-      "tests/touch/test_r72_mcache_thrash.aln"
-      "tests/touch/test_r79_aot_branch_work_c.aln"
-      "tests/touch/test_r79_aot_const_str_c.aln"
-      "tests/touch/test_r79_aot_str_pool_c.aln"
-      "tests/touch/test_r79_vnode_admission_c.aln"
-      "tests/touch/test_touch_dev_push.aln"
-      "tests/touch/test_touch_layout_v2_c.aln"
-      "tests/touch/test_touch_primitives_c.aln"
-      "tests/touch/test_varlist_prim_e2e.aln"
-      "tests/touch/test_wave2_aot_harness.aln"
-      "tests/touch/test_wave3_amev_validation_c.aln"
+      "tests/touch/leaf_s/test_core_leaf_s.aln"
+      "tests/touch/leaf_s/test_anim_leaf_s.aln"
+      "tests/touch/leaf_s/test_ios_leaf_s.aln"
+      "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln"
+      "tests/touch/c11/ios_smoke_abi_emit.aln"
+      "tests/touch/c11/test_ios_smoke.aln"
+      "tests/touch/leaf_s/test_jni_leaf_s.aln"
+      "tests/touch/leaf_s/test_android_sdk_leaf_s.aln"
+      "tests/touch/leaf_s/android_sdk_leaf_s_fixtures.aln"
+      "tests/touch/leaf_s/test_android_leaf_s.aln"
+      "tests/touch/leaf_s/android_leaf_s_helpers.aln"
+      "tests/touch/fixtures/r15_textfield.aln"
+      "tests/touch/fixtures/r72_mcache_thrash.aln"
+      "tests/touch/c11/touch_ffi_core.aln"
+      "tests/touch/c11/touch_bc_builder.aln"
+      "tests/touch/c11/diff_reload_common.aln"
+      "tests/touch/c11/diff_reload_mods.aln"
+      "tests/touch/c11/wave1b_apps.aln"
+      "tests/touch/c11/wave1b_part1.aln"
+      "tests/touch/c11/wave1b_part2.aln"
+      "tests/touch/c11/wave1b_part3.aln"
+      "tests/touch/c11/wave1b_part4.aln"
+      "tests/touch/c11/phase1_fuzz_gen.aln"
+      "tests/touch/c11/test_compact_slab.aln"
+      "tests/touch/c11/test_adversarial_fuzz.aln"
+      "tests/touch/c11/test_ui_v1_core.aln"
+      "tests/touch/c11/test_diff_reload_fuzz.aln"
+      "tests/touch/c11/test_diff_reload_release.aln"
+      "tests/touch/c11/test_wave1b_core.aln"
+      "tests/touch/c11/test_phase1_diff_fuzz_c.aln"
+      "tests/touch/c11/test_anim_engine.aln"
+      "tests/touch/c11/touch_vnode_helper.aln"
+      "tests/touch/c11/touch_ios_ffi.aln"
+      "tests/touch/c11/test_alienpic_ios_host.aln"
+      "tests/touch/c11/test_ambp_stream_c.aln"
+      "tests/touch/c11/test_counter_ios_mock.aln"
+      "tests/touch/c11/test_counter_smoke.aln"
+      "tests/touch/c11/test_ios_ui_v1.aln"
+      "tests/touch/c11/test_ios_wave3.aln"
+      "tests/touch/c11/test_layout_v2_e2e.aln"
+      "tests/touch/c11/test_phase0_c.aln"
+      "tests/touch/c11/test_r15_regress.aln"
+      "tests/touch/c11/test_r60_view_order_regress_c.aln"
+      "tests/touch/c11/test_r72_mcache_thrash.aln"
+      "tests/touch/c11/test_r79_aot_branch_work_c.aln"
+      "tests/touch/c11/test_r79_aot_const_str_c.aln"
+      "tests/touch/c11/test_r79_aot_str_pool_c.aln"
+      "tests/touch/c11/test_r79_vnode_admission_c.aln"
+      "tests/touch/c11/test_touch_dev_push.aln"
+      "tests/touch/c11/test_touch_layout_v2_c.aln"
+      "tests/touch/c11/test_touch_primitives_c.aln"
+      "tests/touch/c11/test_varlist_prim_e2e.aln"
+      "tests/touch/c11/test_wave2_aot_harness.aln"
+      "tests/touch/c11/test_wave3_amev_validation_c.aln"
       "bench/touch/native_bench.aln"
       "bench/touch/run_touch_bench.aln"
       "bench/touch/bench_aot_arm64.aln"
@@ -955,7 +955,7 @@
       (let* ((adapter (ios-adapter dir))
              (tf (cat assets "/r15_textfield.ambc"))
              (w1b-o (cat dir "/w1b.o"))
-             (f1a (build-aln-obj "Wave 1B core" "tests/touch/test_wave1b_core.aln" "ffi,io" w1b-o))
+             (f1a (build-aln-obj "Wave 1B core" "tests/touch/c11/test_wave1b_core.aln" "ffi,io" w1b-o))
              (f1 (if (= f1a 0)
                    (ubsan-valgrind clang-opt "Wave 1B core" (cat dir "/w1b-ubsan")
                      (cons w1b-o (cons "tests/touch/touch_test_abi.c" (core-link dir)))
@@ -968,7 +968,7 @@
                      (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
                    1))
              (r15-o (cat dir "/r15_regress.o"))
-             (f3a (build-aln-obj "R15 iOS regressions" "tests/touch/test_r15_regress.aln" "ffi,io,fs-ro" r15-o))
+             (f3a (build-aln-obj "R15 iOS regressions" "tests/touch/c11/test_r15_regress.aln" "ffi,io,fs-ro" r15-o))
              (r15-srcs (cons r15-o (cons "tests/touch/touch_test_abi.c" (append (core-link dir) adapter))))
              (f3 (if (= f3a 0)
                    (ubsan-valgrind clang-opt "R15 iOS regressions" (cat dir "/r15-ubsan")
@@ -983,7 +983,7 @@
                    1))
              (f5 (if (= f4 0) (run "R15 iOS regressions release run" (list rel tf)) 1))
              (adv-o (cat dir "/adv_fuzz.o"))
-             (f6a (build-aln-obj "Adversarial wire-packet fuzz" "tests/touch/test_adversarial_fuzz.aln" "ffi,io,fs-ro" adv-o))
+             (f6a (build-aln-obj "Adversarial wire-packet fuzz" "tests/touch/c11/test_adversarial_fuzz.aln" "ffi,io,fs-ro" adv-o))
              (f6 (if (= f6a 0)
                    (ubsan-valgrind clang-opt "Adversarial wire-packet fuzz"
                      (cat dir "/adv-fuzz-ubsan")
@@ -1004,7 +1004,7 @@
                      (list adv-rel (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
                    1))
              (cs-o (cat dir "/compact_slab.o"))
-             (f9a (build-aln-obj "feat-compact-slab" "tests/touch/test_compact_slab.aln" "ffi,io,fs-ro" cs-o))
+             (f9a (build-aln-obj "feat-compact-slab" "tests/touch/c11/test_compact_slab.aln" "ffi,io,fs-ro" cs-o))
              (f9 (if (= f9a 0)
                    (ubsan-valgrind clang-opt "feat-compact-slab verify"
                      (cat dir "/compact-slab-ubsan")
@@ -1033,46 +1033,47 @@
                     (core-srcs) wasm-dir 0 0)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))))
 
-;; Build tests/touch/<name>.aln under strict types with only !io, then run its main; returns failures.
+;; Build tests/touch/<sub>/<name>.aln under strict types with only !io, then run its main; returns failures.
 (def- alien-regress ((dir str) (label str) (name str)) -> i64 (!io !exec)
-  (let* ((bin (cat dir "/" name))
+  (let* ((bin (cat dir "/" (sh/basename name)))
          (f1 (run (cat label " compile")
                (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "io"
                      "--file" (cat "tests/touch/" name ".aln") "--bin" bin))))
     (+ f1 (if (= f1 0) (run label (list bin "--call" "main")) 1))))
 
 ;; R79 VNode admission parity: the pure mirror reproduces the C core's am_rt_mk_vnode verdicts and AMBP bytes
-;; (tests/touch/test_r79_vnode_admission{,_c}.aln); the C11-FFI side runs under trapping UBSan, Valgrind and ASan+UBSan.
+;; (tests/touch/unit/test_r79_vnode_admission.aln and tests/touch/c11/test_r79_vnode_admission_c.aln); the C11-FFI side
+;; runs under trapping UBSan, Valgrind and ASan+UBSan.
 (def- r79-admission-suite ((dir str)) -> i64 (!io !exec !fs-ro)
-  (let ((f1 (alien-regress dir "R79 touch VNode admission == C core" "test_r79_vnode_admission"))
+  (let ((f1 (alien-regress dir "R79 touch VNode admission == C core" "unit/test_r79_vnode_admission"))
         (clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] R79 C core VNode admission: clang not found") f1)
       (let* ((obj (cat dir "/r79_vnode_admission_c.o"))
-             (f2a (build-aln-obj "R79 C core VNode admission" "tests/touch/test_r79_vnode_admission_c.aln" "ffi,io" obj))
+             (f2a (build-aln-obj "R79 C core VNode admission" "tests/touch/c11/test_r79_vnode_admission_c.aln" "ffi,io" obj))
              (srcs (cons obj (cons "tests/touch/touch_test_abi.c" (core-link dir))))
              (f2 (if (= f2a 0) (ubsan-valgrind clang-opt "R79 C core VNode admission" (cat dir "/r79-adm-ubsan") srcs nil nil) 1))
              (f3 (if (= f2a 0) (ios-asan "R79 C core VNode admission" (cat dir "/r79-adm-asan") srcs nil) 1)))
         (+ f1 (+ f2 f3))))))
 
 ;; R60 whole-view admission order: the pure engine reports the C core's first construction, lay_build_roots/lay_fill
-;; or layout error across every root and lazy row (tests/touch/test_r60_view_order_regress{,_c}.aln); the C11-FFI side
-;; runs under trapping UBSan, Valgrind and ASan+UBSan.
+;; or layout error across every root and lazy row (tests/touch/unit/test_r60_view_order_regress.aln and
+;; tests/touch/c11/test_r60_view_order_regress_c.aln); the C11-FFI side runs under trapping UBSan, Valgrind and ASan+UBSan.
 (def- r60-order-suite ((dir str)) -> i64 (!io !exec !fs-ro)
-  (let ((f1 (alien-regress dir "R60 touch whole-view admission order == C core" "test_r60_view_order_regress"))
+  (let ((f1 (alien-regress dir "R60 touch whole-view admission order == C core" "unit/test_r60_view_order_regress"))
         (clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] R60 C core whole-view admission order: clang not found") f1)
       (let* ((obj (cat dir "/r60_view_order_regress_c.o"))
-             (f2a (build-aln-obj "R60 C core whole-view admission order" "tests/touch/test_r60_view_order_regress_c.aln" "ffi,io" obj))
+             (f2a (build-aln-obj "R60 C core whole-view admission order" "tests/touch/c11/test_r60_view_order_regress_c.aln" "ffi,io" obj))
              (srcs (cons obj (cons "tests/touch/touch_test_abi.c" (core-link dir))))
              (f2 (if (= f2a 0) (ubsan-valgrind clang-opt "R60 C core whole-view admission order" (cat dir "/r60-order-ubsan") srcs nil nil) 1))
              (f3 (if (= f2a 0) (ios-asan "R60 C core whole-view admission order" (cat dir "/r60-order-asan") srcs nil) 1)))
         (+ f1 (+ f2 f3))))))
 
-;; Round 48 presentation screen-id and nested lazy-row regressions (tests/touch/test_r48_identity_regress.aln).
+;; Round 48 presentation screen-id and nested lazy-row regressions (tests/touch/unit/test_r48_identity_regress.aln).
 (def- r48-suite ((dir str)) -> i64 (!io !exec)
-  (alien-regress dir "R48 identity regressions" "test_r48_identity_regress"))
+  (alien-regress dir "R48 identity regressions" "unit/test_r48_identity_regress"))
 
 ;; R72 gate: a measurement working set larger than the slab tier's cache fails closed with AM_ERR_OOM
 ;; instead of thrashing it (trapping UBSan + Valgrind, plus a release-mode run).
@@ -1082,7 +1083,7 @@
     (if (null clang-opt)
       (progn (print "[SKIP] R72 mcache thrash suite: clang not found") 0)
       (let* ((r72-o (cat dir "/r72_mcache_thrash.o"))
-             (f1a (build-aln-obj "R72 mcache thrash" "tests/touch/test_r72_mcache_thrash.aln" "ffi,io,fs-ro" r72-o))
+             (f1a (build-aln-obj "R72 mcache thrash" "tests/touch/c11/test_r72_mcache_thrash.aln" "ffi,io,fs-ro" r72-o))
              (r72-srcs (cons r72-o (cons "tests/touch/touch_test_abi.c" (core-link dir))))
              (f1 (if (= f1a 0)
                    (ubsan-valgrind clang-opt "R72 mcache thrash" (cat dir "/r72-ubsan")
@@ -1103,13 +1104,13 @@
   (let* ((dsl-bin (cat dir "/ui-v1-dsl"))
          (f1 (run "UI v1 DSL golden compile"
                (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "io"
-                     "--file" "tests/touch/test_ui_v1_dsl.aln" "--bin" dsl-bin)))
+                     "--file" "tests/touch/unit/test_ui_v1_dsl.aln" "--bin" dsl-bin)))
          (f2 (if (= f1 0) (run "UI v1 DSL golden vectors" (list dsl-bin "--call" "main")) 1))
          (clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] UI v1 C11 core suite: clang not found") (+ f1 f2))
       (let* ((uiv1-o (cat dir "/ui_v1_core.o"))
-             (f3a (build-aln-obj "UI v1 core" "tests/touch/test_ui_v1_core.aln" "ffi,io" uiv1-o))
+             (f3a (build-aln-obj "UI v1 core" "tests/touch/c11/test_ui_v1_core.aln" "ffi,io" uiv1-o))
              (f3 (if (= f3a 0)
                    (ubsan-valgrind clang-opt "UI v1 core" (cat dir "/ui-v1-core-ubsan")
                      (cons uiv1-o (cons "tests/touch/touch_test_abi.c" (core-link dir))) nil nil)
@@ -1124,7 +1125,7 @@
                    1))
              (f5 (if (= f4 0) (run "UI v1 core release run" (list rel)) 1))
              (ios-u1-o (cat dir "/ios_ui_v1.o"))
-             (f6a (build-aln-obj "UI v1 iOS host" "tests/touch/test_ios_ui_v1.aln" "ffi,io" ios-u1-o))
+             (f6a (build-aln-obj "UI v1 iOS host" "tests/touch/c11/test_ios_ui_v1.aln" "ffi,io" ios-u1-o))
              (ios-srcs (append (cons ios-u1-o (cons "tests/touch/touch_test_abi.c" (ios-adapter dir))) (core-link dir)))
              (f6 (if (= f6a 0)
                    (ubsan-valgrind clang-opt "UI v1 iOS host" (cat dir "/ui-v1-ios-ubsan")
@@ -1151,7 +1152,7 @@
          (aln-bin (cat dir "/wave3-amev-aln"))
          (f1 (run "Wave 3 AMEV validation Alien compile"
                (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "io"
-                     "--file" "tests/touch/test_wave3_amev_validation.aln"
+                     "--file" "tests/touch/unit/test_wave3_amev_validation.aln"
                      "--bin" aln-bin)))
          (f2 (if (= f1 0)
                (run "Wave 3 AMEV validation Alien run"
@@ -1161,7 +1162,7 @@
     (if (null clang-opt)
       (progn (print "[SKIP] Wave 3 C11 AMEV validation: clang not found") (+ f1 f2))
       (let* ((w3-o (cat dir "/wave3_amev_validation_c.o"))
-             (f3a (build-aln-obj "Wave 3 AMEV validation" "tests/touch/test_wave3_amev_validation_c.aln" "ffi,io" w3-o))
+             (f3a (build-aln-obj "Wave 3 AMEV validation" "tests/touch/c11/test_wave3_amev_validation_c.aln" "ffi,io" w3-o))
              (w3-srcs (cons w3-o (cons "tests/touch/touch_test_abi.c" (core-link dir))))
              (f3 (if (= f3a 0) (ubsan-valgrind clang-opt "Wave 3 AMEV validation" (cat dir "/wave3-amev-ubsan") w3-srcs nil nil) 1))
              (rel (cat dir "/wave3-amev-release"))
@@ -1173,7 +1174,7 @@
                    1))
              (f5 (if (= f4 0) (run "Wave 3 AMEV validation release run" (list rel)) 1))
              (ios-w3-o (cat dir "/ios_wave3.o"))
-             (f6a (build-aln-obj "Wave 3 iOS host" "tests/touch/test_ios_wave3.aln" "ffi,io,fs-ro" ios-w3-o))
+             (f6a (build-aln-obj "Wave 3 iOS host" "tests/touch/c11/test_ios_wave3.aln" "ffi,io,fs-ro" ios-w3-o))
              (ios-srcs (append (cons ios-w3-o (cons "tests/touch/touch_test_abi.c" (ios-adapter dir))) (core-link dir)))
              ;; Pass counter.ambc so the w6 bulk_update_in_progress reset
              ;; regression tests (hot_reload UAF guard + flag-reset proofs)
@@ -1205,7 +1206,7 @@
       (let* ((adapter (ios-adapter dir))
              (drf-o (cat dir "/diff_reload_fuzz.o"))
              (drr-o (cat dir "/diff_reload_rel.o"))
-             (f1a (build-aln-obj "Differential hot-reload fuzz" "tests/touch/test_diff_reload_fuzz.aln" "ffi,io" drf-o))
+             (f1a (build-aln-obj "Differential hot-reload fuzz" "tests/touch/c11/test_diff_reload_fuzz.aln" "ffi,io" drf-o))
              (srcs (cons drf-o (cons "tests/touch/touch_test_abi.c" (append (core-link dir) adapter))))
              (f1 (if (= f1a 0)
                    (ubsan-valgrind clang-opt "Differential hot-reload fuzz"
@@ -1220,7 +1221,7 @@
              (f3 (if (= f2 0)
                    (audit-no-reload "Differential hot-reload release am_reload.o 0 symbols" rel-obj nil)
                    1))
-             (f4a (build-aln-obj "Differential hot-reload release" "tests/touch/test_diff_reload_release.aln" "ffi,io" drr-o))
+             (f4a (build-aln-obj "Differential hot-reload release" "tests/touch/c11/test_diff_reload_release.aln" "ffi,io" drr-o))
              (rel-srcs (cons drr-o (cons "tests/touch/touch_test_abi.c" (append (core-rel-link dir) adapter))))
              (f4 (if (= f4a 0)
                    (run "Differential hot-reload release compile"
@@ -1236,7 +1237,7 @@
 
 ;; Compile and run a pure/host AlienTouch regression with explicit capability flags and exact final return value check.
 (def- alien-regress-checked ((dir str) (label str) (name str) (caps str) (want-ret str)) -> i64 (!io !fs-ro !exec)
-  (let* ((bin (cat dir "/" name))
+  (let* ((bin (cat dir "/" (sh/basename name)))
          (cr (sh/exec-cmd (list "build/alien" "--strict-types" "--caps" caps "--lib-dir" "lib"
                                 "--file" (cat "tests/touch/" name ".aln") "--bin" bin) "")))
     (if (not (= (at cr 0) 0))
@@ -1263,15 +1264,15 @@
 
 ;; Run MVC offline-sync and benchmark-chart AlienTouch suites with exact capability and return-value checks.
 (def- mvc-sync-and-charts-suite ((r48 str)) -> i64 (!io !fs-ro !exec)
-  (let* ((a (alien-regress-checked r48 "AlienMVC mobile sync (touch.mvc)" "test_touch_mvc_sync" "io,fs,fs-ro,actors,try" "42"))
-         (b (alien-regress-checked r48 "AlienTouch offline sync (touch.offline_sync)" "test_touch_offline_sync" "fs-ro,io,try" "0"))
-         (c (alien-regress-checked r48 "AlienTouch benchmark chart renderer" "test_touch_bench_charts" "fs,fs-ro,io,exec,actors,try" "0"))
-         (d (alien-regress-checked r48 "AlienTouch Direct Wasm32 AOT emitter/stubs" "test_aot_wasm32" "io" "0")))
+  (let* ((a (alien-regress-checked r48 "AlienMVC mobile sync (touch.mvc)" "unit/test_touch_mvc_sync" "io,fs,fs-ro,actors,try" "42"))
+         (b (alien-regress-checked r48 "AlienTouch offline sync (touch.offline_sync)" "unit/test_touch_offline_sync" "fs-ro,io,try" "0"))
+         (c (alien-regress-checked r48 "AlienTouch benchmark chart renderer" "tooling/test_touch_bench_charts" "fs,fs-ro,io,exec,actors,try" "0"))
+         (d (alien-regress-checked r48 "AlienTouch Direct Wasm32 AOT emitter/stubs" "aot/test_aot_wasm32" "io" "0")))
     (+ a (+ b (+ c d)))))
 
 ;; Use one strict invocation for both regression and differential modes.
 (def- primitives-alien () -> (list str)
-  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_touch_primitives.aln"))
+  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/unit/test_touch_primitives.aln"))
 
 ;; Compare complete parity rows and surface both sides on any mismatch or command error.
 (def- primitives-compare ((bin str)) -> i64 (!io !exec)
@@ -1304,7 +1305,7 @@
         (run "Pure touch primitives" (primitives-alien)))
       (let* ((bin (cat dir "/test-touch-primitives"))
              (pr-o (cat dir "/touch_primitives_c.o"))
-             (f0 (build-aln-obj "Touch primitives C11" "tests/touch/test_touch_primitives_c.aln" "ffi,io,fs-ro,fs" pr-o))
+             (f0 (build-aln-obj "Touch primitives C11" "tests/touch/c11/test_touch_primitives_c.aln" "ffi,io,fs-ro,fs" pr-o))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios"))
              (srcs (append (core-link dir) (append (ios-adapter dir) (list pr-o "tests/touch/touch_test_abi.c"))))
              (compile (if (= f0 0)
@@ -1327,7 +1328,7 @@
 
 ;; Strict invocation for the Pure-Alien touch.layout_v2 regression and parity suite.
 (def- layout-v2-alien () -> (list str)
-  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_touch_layout_v2.aln"))
+  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/unit/test_touch_layout_v2.aln"))
 
 ;; Run Pure-Alien layout_v2 regressions, C11 AmVarList stress + parity, and C11 sanitizers.
 (def- layout-v2-suite ((dir str)) -> i64 (!io !exec !fs-ro)
@@ -1338,7 +1339,7 @@
         (run "Pure touch layout_v2" (layout-v2-alien)))
       (let* ((bin (cat dir "/test-touch-layout-v2"))
              (lv2-o (cat dir "/touch_layout_v2_c.o"))
-             (f0 (build-aln-obj "Touch layout_v2 C11" "tests/touch/test_touch_layout_v2_c.aln" "ffi,io" lv2-o))
+             (f0 (build-aln-obj "Touch layout_v2 C11" "tests/touch/c11/test_touch_layout_v2_c.aln" "ffi,io" lv2-o))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"))
              (srcs (append (core-link dir) (list lv2-o "tests/touch/touch_test_abi.c")))
              (compile (if (= f0 0)
@@ -1431,7 +1432,7 @@
              (e5 (run "Emit w13b dyn-ok fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-ok-aln dyn-ok-bc)))
              (e6 (run "Emit w13b dyn-bad fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-bad-aln dyn-bad-bc)))
              (lv2e-o (cat dir "/layout_v2_e2e.o"))
-             (e7 (build-aln-obj "Wave 13B Layout v2 E2E" "tests/touch/test_layout_v2_e2e.aln" "ffi,io,fs-ro" lv2e-o))
+             (e7 (build-aln-obj "Wave 13B Layout v2 E2E" "tests/touch/c11/test_layout_v2_e2e.aln" "ffi,io,fs-ro" lv2e-o))
              (srcs (append (core-link dir) (append (ios-adapter dir) (list lv2e-o "tests/touch/touch_test_abi.c"))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios"))
              (cmp (if (= e7 0)
@@ -1469,7 +1470,7 @@
           "examples/alienpic/studio/studio_runner.aln" dir)))
 
 (def- ambp-stream-alien () -> (list str)
-  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_ambp_stream.aln"))
+  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/unit/test_ambp_stream.aln"))
 
 ;; Checks whether assembly text references bare or Mach-O-prefixed libc memcpy/memcmp symbols.
 (def- asm-has-libc-mem? ((asm str)) -> bool
@@ -1490,7 +1491,7 @@
          (aln-os (cat dir "/ambp_stream_os.o"))
          (c-aln (run "Compile -Os AOT-only Alien caller object"
                   (list "build/alien" "--target" (dbm-host-alien-target) "--strict-types"
-                        "--caps" "ffi,io" "-Os" "--file" "tests/touch/test_ambp_stream_c.aln"
+                        "--caps" "ffi,io" "-Os" "--file" "tests/touch/c11/test_ambp_stream_c.aln"
                         "--out-obj" aln-os)))
          (abi-os (cat dir "/touch_test_abi_aot_os.o"))
          (c-abi (run "Compile -Os AOT-only ABI bridge"
@@ -1549,7 +1550,7 @@
         (run "Pure touch ambp_stream" (ambp-stream-alien)))
       (let* ((bin (cat dir "/test-ambp-stream-aot-only"))
              (ambs-o (cat dir "/ambp_stream_c.o"))
-             (f0 (build-aln-obj "Touch ambp_stream AOT-only" "tests/touch/test_ambp_stream_c.aln" "ffi,io" ambs-o))
+             (f0 (build-aln-obj "Touch ambp_stream AOT-only" "tests/touch/c11/test_ambp_stream_c.aln" "ffi,io" ambs-o))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-DAM_TEST_WITH_IOS"
                         "-Iext/touch/core" "-Iext/touch/ios"))
@@ -1586,7 +1587,7 @@
       (progn (print "[SKIP] Touch Wave 14C VarList+Primitives host E2E: clang/cc not found") 0)
       (let* ((bin (cat dir "/test-varlist-prim-e2e"))
              (vlp-o (cat dir "/varlist_prim_e2e.o"))
-             (f0 (build-aln-obj "Wave 14C VarList+Primitives" "tests/touch/test_varlist_prim_e2e.aln" "ffi,io" vlp-o))
+             (f0 (build-aln-obj "Wave 14C VarList+Primitives" "tests/touch/c11/test_varlist_prim_e2e.aln" "ffi,io" vlp-o))
              (srcs (append (core-link dir) (append (ios-adapter dir) (list vlp-o "tests/touch/touch_test_abi.c"))))
              (defs (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_PTHREAD"))
              (cpp (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2")
@@ -1737,10 +1738,10 @@
                         1)))
              (+ e1 (+ e2 (+ c1 (+ c2 (+ c3 (+ c4 (+ c5 (+ c5b (+ lk qr))))))))))))))))
 
-;; Run the pure-Alien AM_PROFILE_UI_V1 desktop host verification suite (tests/touch/test_desktop_host.aln).
+;; Run the pure-Alien AM_PROFILE_UI_V1 desktop host verification suite (tests/touch/unit/test_desktop_host.aln).
 (def- desktop-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
   (run "Pure-Alien Desktop host suite (touch.desktop_host)"
-    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_desktop_host.aln")))
+    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_desktop_host.aln")))
 
 ;; Shard 1 (disjoint scratch root/s1): Phase 0, Wave 1C, CLI integration & web bundler.
 (def- run-shard-1 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1751,7 +1752,7 @@
          (f12 (run "Mobile CLI integration"
                 (list "build/alien-run" "--no-cache" "tests/touch/test_touch_cli.aln" (cat root "/cli"))))
          (f41 (run "Pure ES module IIFE core bundler (touch.web_bundle)"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_web_bundle.aln"))))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_web_bundle.aln"))))
     (+ f2 (+ f3 (+ f12 f41)))))
 
 ;; Shard 2 (disjoint scratch root/s2): Wave 1 smoke, size budgets, iOS, Android, Wave 3, Desktop host & Studio v12.
@@ -1767,17 +1768,17 @@
          (f1 (run "Wave 1A/1B smoke, checked counter, and differential fuzz"
                (list "build/alien-run" "--no-cache" "tests/touch/run_touch_smoke.aln" wave1)))
          (f40 (run "Binary-size ceilings, Wasm IP hygiene & zero-core-bloat gate"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_size_budgets.aln")))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/tooling/test_touch_size_budgets.aln")))
          (f7 (ios-suite ios assets))
          (f7b (run "iOS Typed Alien-S reconciler leaf 5-target/ABI/sanitizer suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_ios_leaf_s.aln")))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s.aln")))
          (f8 (android-suite android assets))
          (f8b (run "Android Typed Alien-S JNI leaf 4-target/ABI/sanitizer suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_jni_leaf_s.aln")))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_jni_leaf_s.aln")))
          (f8c (run "Android SDK Typed Alien-S leaf 4-target/ABI/sanitizer/JVM suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_android_sdk_leaf_s.aln")))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_sdk_leaf_s.aln")))
          (f8d (run "Android Typed Alien-S host leaf 4-target/header/sanitizer/fuzz suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_android_leaf_s.aln")))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_leaf_s.aln")))
          (f23 (wave3-suite (cat root "/wave3") assets))
          (f37 (studio-bridge-suite studio))
          (f42 (desktop-suite (cat root "/desktop") assets)))
@@ -1794,23 +1795,23 @@
          (_ (sh/mkdir-p pure))
          (_ (sh/mkdir-p r15))
          (f4 (run "Wave 2A frontend and bytecode verifier"
-               (list "build/alien-run" "--no-cache" "tests/touch/test_wave2a_fe_bc.aln" wave2a)))
+               (list "build/alien-run" "--no-cache" "tests/touch/unit/test_wave2a_fe_bc.aln" wave2a)))
          (f5 (run "Wave 2 AOT, parity, fuel, reload, security, and release gates"
                (list "build/alien-run" "--no-cache" "tests/touch/test_wave2_aot_reload.aln" wave2-aot)))
          (f7c (run "Core Typed Alien-S leaf 5-target/ABI/sanitizer suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_core_leaf_s.aln")))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_core_leaf_s.aln")))
          (f7d (run "am_anim slot-pool Typed Alien-S leaf 8-target/ABI/sanitizer/qemu/Wasm32 suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_anim_leaf_s.aln")))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_anim_leaf_s.aln")))
          (f9 (hygiene pure))
          (f10 (c11-warning-gate r15))
          (f11 (r15-sanitizer-suite r15 assets))
          (f14 (r72-mcache-suite r15 assets))
          (f24 (+ (run "Wave 3 direct ARM64 AOT minimal emitter"
-                   (list "build/alien-run" "--no-cache" "tests/touch/test_aot_arm64_minimal.aln" (cat root "/aot_arm64")))
+                   (list "build/alien-run" "--no-cache" "tests/touch/aot/test_aot_arm64_minimal.aln" (cat root "/aot_arm64")))
                  (arm64-struct-vec-qemu-suite (cat root "/aot_arm64_qemu"))))
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
-                (list "build/alien-run" "--no-cache" "tests/touch/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
+                (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
     (+ f4 (+ f5 (+ f7c (+ f7d (+ f9 (+ f10 (+ f11 (+ f14 (+ f24 (+ f26 f28))))))))))))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
@@ -1829,30 +1830,30 @@
                 (list "build/alien-run" "--no-cache" "tests/touch/test_r79_aot_branch_work.aln" (cat root "/r79"))))
          (f16 (ui-v1-suite r15))
          (f17 (run "R79 VM == AOT per-code-slot string literal interning parity"
-                (list "build/alien-run" "--no-cache" "tests/touch/test_r79_aot_const_str.aln" (cat root "/r79str"))))
+                (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r79_aot_const_str.aln" (cat root "/r79str"))))
          ;; R75: pure Alien mirror keeps C core's 8-screen and text-revision rollover rules.
-         (f18 (alien-regress r48 "R75 touch/C parity regressions" "test_r75_parity_regress"))
+         (f18 (alien-regress r48 "R75 touch/C parity regressions" "unit/test_r75_parity_regress"))
          ;; R79: pure Alien mirror admits VNodes like am_rt_mk_vnode (dups, handler-0 binds, raw u32).
          (f19 (r79-admission-suite r48))
          ;; R79: AOT module with over-budget string literal pool fails registration like the VM.
          (f20 (run "R79 VM == AOT admission of an over-budget string literal pool"
-                (list "build/alien-run" "--no-cache" "tests/touch/test_r79_aot_str_pool.aln" (cat root "/r79pool"))))
+                (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r79_aot_str_pool.aln" (cat root "/r79pool"))))
          ;; R57: lay_fill 256-level cap, lay_build_roots entry/OOM order and am_rt_mk_vnode rules.
-         (f21 (alien-regress r48 "R57 touch/C admission parity regressions" "test_r57_touch_parity_regress"))
+         (f21 (alien-regress r48 "R57 touch/C admission parity regressions" "unit/test_r57_touch_parity_regress"))
          ;; R60: construction -> lay_build_roots/lay_fill -> layout order across roots and lazy rows.
          (f22 (r60-order-suite r48))
-         (f25 (+ (alien-regress r48 "AlienMVC for Mobile seams (touch.mvc)" "test_touch_mvc")
+         (f25 (+ (alien-regress r48 "AlienMVC for Mobile seams (touch.mvc)" "unit/test_touch_mvc")
                  (mvc-sync-and-charts-suite r48)))
          ;; R101: direct ARM64 AOT div-zero traps AM_ERR_DIV_ZERO and out-of-range literal products stay checked.
-         (f27 (alien-regress r48 "R101 direct ARM64 AOT div-zero/fold parity" "test_r101_aot_arm64_arith_regress"))
+         (f27 (alien-regress r48 "R101 direct ARM64 AOT div-zero/fold parity" "aot/test_r101_aot_arm64_arith_regress"))
          (f29 (run "Incremental function compiler, AMDP, and VM parity"
-                (list "build/alien-run" "--no-cache" "-O2" "--lib-dir" "lib" "tests/touch/test_inc_compile.aln")))
+                (list "build/alien-run" "--no-cache" "-O2" "--lib-dir" "lib" "tests/touch/unit/test_inc_compile.aln")))
          (f30 (run "Mobile pillar bridge contracts (touch.bridges)"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_bridges.aln")))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_touch_bridges.aln")))
          (anim-o (cat s4 "/test_anim_engine.o"))
          (f31 (+ (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
-                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_anim.aln"))
-                 (if (= (build-aln-obj "Touch am_anim Pure-Alien" "tests/touch/test_anim_engine.aln" "ffi,io" anim-o) 0)
+                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_touch_anim.aln"))
+                 (if (= (build-aln-obj "Touch am_anim Pure-Alien" "tests/touch/c11/test_anim_engine.aln" "ffi,io" anim-o) 0)
                    (c11-sanitize s4 "Touch am_anim C11" "anim" (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM")
                                  (list "ext/touch/core/am_anim.c" (anim-leaf-obj s4) "tests/touch/touch_test_abi.c"
                                        anim-o "-lm"))
@@ -1861,13 +1862,13 @@
          (f33 (layout-v2-suite s4))
          (f34 (ambp-stream-suite s4))
          (f35 (run "DevTools inspector, telemetry & AmDevTape regression export (touch.devtools)"
-                (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_touch_devtools.aln")))
+                (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/unit/test_touch_devtools.aln")))
          (f36 (layout-v2-e2e-suite s4))
          (f38 (run "AlienPic embedded AlienDB (db.store) + ADML v1 WAL crash recovery"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/alienpic/mvc/test_alienpic_db.aln")))
          (f39 (varlist-prim-e2e-suite s4))
-         (f40 (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_native_codegen_parity.aln" (cat s4 "/native_codegen"))))
-         (f41 (run "Pure-Alien Touch iteration GIF & Full-HD video compositor suite" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_render_iteration_gif_video.aln"))))
+         (f40 (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln" (cat s4 "/native_codegen"))))
+         (f41 (run "Pure-Alien Touch iteration GIF & Full-HD video compositor suite" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/tooling/test_render_iteration_gif_video.aln"))))
     (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 f41))))))))))))))))))))))))
 
 ;; Run all 4 shards sequentially (--inner mode) after building shared AMBC fixtures once.

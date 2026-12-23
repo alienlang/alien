@@ -514,7 +514,7 @@
 (def- touch-aln-spec ((wd str) (h str)) -> any !exec
   (vec (cat "touch " h ".o build")
        (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--caps" "ffi,io" "-O2"
-             "--file" (cat "tests/touch/" h ".aln") "--out-obj" (sh/path-join wd (cat "touch_" h ".o")))
+             "--file" (cat "tests/touch/c11/" h ".aln") "--out-obj" (sh/path-join wd (cat "touch_" h ".o")))
        nil nil 300))
 
 ;; Build compile jobs for all Pure-Alien Touch harnesses in hs.
@@ -527,14 +527,14 @@
 (def- touch-str-pool-emit-spec ((wd str)) -> any !exec
   (vec "touch R79 str-pool fixtures emit"
        (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-             "tests/touch/test_r79_aot_str_pool.aln" "--emit-only" (cat wd "/touch-str-pool"))
+             "tests/touch/aot/test_r79_aot_str_pool.aln" "--emit-only" (cat wd "/touch-str-pool"))
        nil nil 300))
 
-;; Compile job for tests/touch/test_r79_aot_str_pool_c.aln (shared across sanitizer tiers).
+;; Compile job for tests/touch/c11/test_r79_aot_str_pool_c.aln (shared across sanitizer tiers).
 (def- touch-str-pool-aln-spec ((wd str)) -> any !exec
   (vec "touch test_r79_aot_str_pool_c.o build"
        (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
-             "--file" "tests/touch/test_r79_aot_str_pool_c.aln"
+             "--file" "tests/touch/c11/test_r79_aot_str_pool_c.aln"
              "--out-obj" (sh/path-join wd "touch_test_r79_aot_str_pool_c.o"))
        nil nil 300))
 
