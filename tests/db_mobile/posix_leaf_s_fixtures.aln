@@ -1,0 +1,377 @@
+;;; tests/db_mobile/posix_leaf_s_fixtures.aln -- Wave 12L table and C bridge fixtures imported by
+;;; posix_leaf_s_test.aln: Alien models of the pre-W12L errno ladders and path walker, the generated errno_status and
+;;; comp_next case tables, and the C bridge that runs them against the leaf and the pre-W12L legacy oracle leaves.
+(module posix_leaf_s_fixtures
+  (import str :as s)
+  (export l-tables l-bridge-a l-bridge-b)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave 12L: errno-policy and path-component tables (expected values from Alien models of the pre-W12L C ladders and
+  ;; walker) and the bridge's pre-W12L legacy oracles (the real adm_s_core_op_guard, adm_s_store_policy, and
+  ;; adm_s_path_next_comp leaves).
+  ;; ---------------------------------------------------------------------------
+
+  ;; One step of a 31-bit LCG so every generated table is deterministic.
+  (def- w-lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+  ;; Concatenate xs in order through one strbuf.
+  (def- w-join ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (w-join (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; A one-byte string holding NUL (embedded-NUL comp_next probes).
+  (def- w-nul () -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)))
+
+  ;; C string literal for s (NUL bytes as the 3-digit octal escape \000), or NULL.
+  (def- w-cstr ((s (? str))) -> str (if (null s) "NULL" (cat "\"" (s/replace-all s (w-nul) "\\000") "\"")))
+
+  ;; Errno slot names in the leaf's fixed table order.
+  (def- l-names () -> (vec any)
+    (vec "ENOENT" "ENOSPC" "EDQUOT" "ELOOP" "ENOTDIR" "EISDIR" "ENXIO" "EINVAL" "ENOMEM" "EAGAIN" "EWOULDBLOCK"
+         "EOPNOTSUPP" "ENOLCK" "EEXIST" "ESPIPE" "EBADF" "EROFS"))
+
+  ;; Platform errno values per slot: 1 = Apple (Darwin), 10 = Linux with a distinct EWOULDBLOCK (99, so slot 10 is the
+  ;; first match), any other k = Linux and Android (asm-generic, EAGAIN == EWOULDBLOCK).
+  (def- l-tbl ((k i64)) -> (vec any)
+    (cond
+      ((fx= k 1) (vec 2 28 69 62 20 21 6 22 12 35 35 102 77 17 29 9 30))
+      ((fx= k 10) (vec 2 28 122 40 20 21 6 22 12 11 99 95 37 17 29 9 30))
+      (t (vec 2 28 122 40 20 21 6 22 12 11 11 95 37 17 29 9 30))))
+
+  ;; Malformed 17-entry tables the leaf must reject: 7 all zero, 8 Linux with EROFS (last slot) 0, 9 Linux with
+  ;; EINVAL -1 (a negative int32); every other k is its l-tbl table.
+  (def- l-tbl-raw ((k i64)) -> (vec any)
+    (cond
+      ((fx= k 7) (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+      ((fx= k 8) (vec 2 28 122 40 20 21 6 22 12 11 11 95 37 17 29 9 0))
+      ((fx= k 9) (vec 2 28 122 40 20 21 6 -1 12 11 11 95 37 17 29 9 30))
+      (t (l-tbl k))))
+
+  ;; Slot index of errno name nm (every caller passes a tabled name).
+  (def- l-idx ((nm str) (i i64)) -> i64
+    (if (equal (at (l-names) i) nm) i (l-idx nm (fx+ i 1))))
+
+  ;; True iff err is the platform value of errno nm in table tb.
+  (def- l-is ((err i64) (tb (vec any)) (nm str)) -> bool
+    (fx= err (at tb (l-idx nm 0))))
+
+  ;; Pre-W12L errno_status class ladder: ENOENT, ENOSPC or EDQUOT, ELOOP, ENOTDIR, EISDIR, ENXIO, EINVAL, ENOMEM, other.
+  (def- l-ec ((e i64) (tb (vec any))) -> i64
+    (cond
+      ((l-is e tb "ENOENT") 0)
+      ((or (l-is e tb "ENOSPC") (l-is e tb "EDQUOT")) 1)
+      ((l-is e tb "ELOOP") 2)
+      ((l-is e tb "ENOTDIR") 3)
+      ((l-is e tb "EISDIR") 4)
+      ((l-is e tb "ENXIO") 5)
+      ((l-is e tb "EINVAL") 6)
+      ((l-is e tb "ENOMEM") 7)
+      (t 8)))
+
+  ;; Pre-W12L adm_s_core_op_guard mode 0 (errno_status ops 0..8) over class ec.
+  (def- l-op ((op i64) (ec i64)) -> i64
+    (cond
+      ((fx= op 0) (cond ((fx= ec 0) -3) ((or (fx= ec 2) (fx= ec 3)) -6) (t -7)))
+      ((fx= op 1) (cond ((or (fx= ec 2) (fx= ec 3)) -6) ((fx= ec 0) -7) (t 0)))
+      ((fx= op 2) (cond ((fx= ec 0) -3) ((or (fx= ec 2) (fx= ec 4) (fx= ec 5)) -6) (t -16)))
+      ((fx= op 3) (if (fx= ec 1) -10 -7))
+      ((fx= op 4) (if (fx= ec 7) -11 -16))
+      ((fx= op 5) (cond ((fx= ec 0) -3) ((or (fx= ec 2) (fx= ec 3)) -1) (t -16)))
+      ((fx= op 6) (if (or (fx= ec 3) (fx= ec 4) (fx= ec 6)) -1 -16))
+      ((fx= op 7) (cond ((fx= ec 0) -3) ((or (fx= ec 2) (fx= ec 5)) -6) (t -16)))
+      (t (cond ((fx= ec 0) -3) ((or (fx= ec 2) (fx= ec 4) (fx= ec 5)) -1) (t -16)))))
+
+  ;; Pre-W12L outcome of the open-family sites 9..13: flock, regular engine file open (11: EISDIR is CORRUPT), and the
+  ;; no-follow path component open (13: while creating).
+  (def- l-model-open ((site i64) (e i64) (tb (vec any))) -> i64
+    (cond
+      ((fx= site 9)
+       (cond
+         ((or (l-is e tb "EWOULDBLOCK") (l-is e tb "EAGAIN")) -5)
+         ((or (l-is e tb "EOPNOTSUPP") (l-is e tb "ENOLCK") (l-is e tb "EINVAL")) -12)
+         (t -7)))
+      ((fx<= site 11)
+       (cond
+         ((l-is e tb "ENOENT") -3)
+         ((l-is e tb "ELOOP") -6)
+         ((l-is e tb "EISDIR") (if (fx= site 11) -6 -7))
+         ((or (l-is e tb "ENOSPC") (l-is e tb "EDQUOT")) -10)
+         (t -7)))
+      ((l-is e tb "ENOENT") (if (fx= site 12) -3 -7))
+      ((or (l-is e tb "ELOOP") (l-is e tb "ENOTDIR")) -6)
+      (t -7)))
+
+  ;; Pre-W12L per-site errno outcome (the C ladders, adm_s_core_op_guard, adm_s_store_policy mode 6); -1 off 0..19.
+  (def- l-model ((site i64) (e i64) (tb (vec any))) -> i64
+    (cond
+      ((or (fx< site 0) (fx> site 19)) -1)
+      ((fx<= site 8) (l-op site (l-ec e tb)))
+      ((fx<= site 13) (l-model-open site e tb))
+      ((fx= site 14) (if (or (l-is e tb "ELOOP") (l-is e tb "EISDIR") (l-is e tb "EEXIST")) -6 (l-op 3 (l-ec e tb))))
+      ((fx= site 15) (if (l-is e tb "ENOENT") 0 -7))
+      ((fx= site 16) (if (l-is e tb "ENOENT") -3 -7))
+      ((fx= site 17) (if (l-is e tb "ENOENT") -3 -16))
+      ((fx= site 18) (if (or (l-is e tb "EISDIR") (l-is e tb "ESPIPE")) -6 -16))
+      (t (if (or (l-is e tb "EINVAL") (l-is e tb "EBADF") (l-is e tb "EROFS")) 0 -16))))
+
+  ;; errno_status sites as (C literal, Alien proxy): -2..21 and the INT64 extremes (proxies keep every comparison).
+  (def- l-site ((i i64)) -> (vec any)
+    (cond
+      ((fx< i 24) (vec (str (fx- i 2)) (fx- i 2)))
+      ((fx= i 24) (vec "INT64_MIN" -99))
+      (t (vec "INT64_MAX" 99))))
+
+  ;; Untabled errno probes: 0, EPERM, EIO, EACCES, large and negative values, 64-bit values whose low 32 bits are a
+  ;; tabled errno, the INT64 extremes, and 99 (EWOULDBLOCK only in table 10).
+  (def- l-extra () -> (vec any)
+    (vec (vec "0" 0) (vec "1" 1) (vec "5" 5) (vec "13" 13) (vec "4095" 4095) (vec "-1" -1) (vec "-2" -2)
+         (vec "4294967298LL" 4294967298) (vec "4294967295LL" 4294967295) (vec "-4294967294LL" -4294967294)
+         (vec "INT64_MIN" -9000000000000) (vec "INT64_MAX" 9000000000000) (vec "99" 99)))
+
+  ;; Errno probe j of 47: the 17 Linux values, the 17 Apple values, then the 13 extra probes.
+  (def- l-probe ((j i64)) -> (vec any)
+    (cond
+      ((fx< j 17) (let ((v (at (l-tbl 0) j))) (vec (str v) v)))
+      ((fx< j 34) (let ((v (at (l-tbl 1) (fx- j 17)))) (vec (str v) v)))
+      (t (at (l-extra) (fx- j 34)))))
+
+  ;; One errno_status C row { site, err, table, want, legacy-comparable }. Tables: 0 Linux, 1 Apple, 4 Linux with a
+  ;; trailing 18th entry the leaf must ignore, 10 Linux with EWOULDBLOCK 99; 2 / 6 NULL, 3 short (64 bytes), 5
+  ;; negative length, and the malformed 7 / 8 / 9 of l-tbl-raw (all fail closed with ADM_ERR_BAD_ARG).
+  (def- l-err-line ((s (vec any)) (e (vec any)) (k i64)) -> str
+    (let* ((ok (or (fx= k 0) (fx= k 1) (fx= k 4) (fx= k 10)))
+           (want (if ok (l-model (at s 1) (at e 1) (l-tbl k)) -1))
+           (i32 (and (fx>= (at e 1) -2147483648) (fx<= (at e 1) 2147483647)))
+           (cmp (and ok i32 (fx>= (at s 1) 0) (fx<= (at s 1) 19))))
+      (cat "  { " (at s 0) ", " (at e 0) ", " (str k) ", " (str want) ", " (if cmp "1" "0") " },\n")))
+
+  ;; All 13,442 errno_status rows: 26 sites x 47 errno probes x 11 tables.
+  (def- l-err-loop ((i i64) (acc (list str))) -> (list str)
+    (if (fx>= i 13442)
+      acc
+      (l-err-loop (fx+ i 1)
+                  (cons (l-err-line (l-site (fxmod i 26)) (l-probe (fxmod (fx/ i 26) 47)) (fx/ i 1222)) acc))))
+
+  ;; The six stored tables as C rows 0..5 = tables 0, 1, 7, 8, 9, 10 (an extra 18th entry, EIO, past the 17 slots).
+  (def- l-tab-c () -> str
+    (w-join (cons "static const int32_t k_ltab[6][18] = {\n" (l-tab-rows (list 0 1 7 8 9 10))) (strbuf-new 1024)))
+
+  ;; C initializer rows for tables ks, then the closing brace.
+  (def- l-tab-rows ((ks (list i64))) -> (list str)
+    (if (null ks)
+      (list "};\n")
+      (cons (cat "  { " (w-join (l-csv (l-tbl-raw (car ks)) 0 nil) (strbuf-new 256)) ", 5 },\n")
+            (l-tab-rows (cdr ks)))))
+
+  ;; Comma-separated decimal values of v[i..17) as a reversed-then-joined list.
+  (def- l-csv ((v (vec any)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i 17)
+      (reverse acc)
+      (l-csv v (fx+ i 1) (cons (if (fx= i 0) (str (at v i)) (cat ", " (str (at v i)))) acc))))
+
+  ;; First index at or after p whose byte is (slash) or is not (not slash) '/', bounded by len s.
+  (def- c-skip ((s str) (p i64) (slash bool)) -> i64
+    (if (and (fx< p (len s)) (if slash (fx= (char-code-at s p) 47) (not (fx= (char-code-at s p) 47))))
+      (c-skip s (fx+ p 1) slash)
+      p))
+
+  ;; Pre-W12L walk step (adm_s_path_next_comp + the 256-byte comp copy) with a cap-byte comp buffer: (next-pos comp)
+  ;; on success, (0 nil) when only '/' remain, (-1 nil) on ".", "..", an oversized component, or a bad pos/cap. Wave
+  ;; 12L also rejects a component with an embedded NUL byte (the legacy walker copied it).
+  (def- c-model ((rel str) (pos i64) (cap i64)) -> (vec any)
+    (let ((n (len rel)))
+      (if (or (fx< cap 1) (fx< pos 0) (fx> pos n))
+        (vec -1 nil)
+        (let ((p (c-skip rel pos t)))
+          (if (fx>= p n)
+            (vec 0 nil)
+            (let* ((q (c-skip rel p nil)) (cl (fx- q p)) (c (sub rel p q)))
+              (if (or (fx>= cl 256) (fx>= cl cap) (equal c ".") (equal c "..") (s/contains c (w-nul)))
+                (vec -1 nil)
+                (vec (c-skip rel q t) c))))))))
+
+  ;; Fixed walker edge-case paths (long components straddle the 255/256-byte limit; the last six embed NUL bytes).
+  (def- c-templates () -> (vec any)
+    (let ((z (w-nul)))
+      (vec "" "/" "//" "a" "/a" "a/" "//a//b//" "." ".." "a/./b" "a/../b" "..." ".a" "a." "./a" "/.." "a//..//b"
+           "/data/app/files/db" "ab/c.d/../e" (s/repeat "x" 255) (cat "/" (s/repeat "y" 256))
+           (cat "a/" (s/repeat "z" 300)) (cat (s/repeat "w" 254) "/b") (cat "q/" (s/repeat "v" 255) "/") "...."
+           ".../..."
+           (cat z "abc") (cat "a" z "b") (cat "/x/" z) (cat "ab/c" z "d/e") (cat (s/repeat "u" 254) z)
+           (cat (s/repeat "t" 256) z))))
+
+  ;; Random path over "ab./" from LCG state x (lengths 0..39, 1 in 16 with a 250..259-byte component), built in O(L)
+  ;; through one affine strbuf.
+  (def- c-rand ((x i64) (n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= n 0) (strbuf-to-str sb))
+      ((fx= (fxmod (fx/ x 16) 61) 0)
+       (c-rand (w-lcg x) (fx- n 1) (strbuf-push-str! sb (s/repeat "k" (fx+ 250 (fxmod (fx/ x 8) 10))))))
+      (t (c-rand (w-lcg x) (fx- n 1) (strbuf-push-byte! sb (char-code-at "ab./" (fxmod (fx/ x 16) 4)))))))
+
+  ;; comp_next positions as (C literal, Alien proxy) for a path of length n: 0, n, n + 1, -1, a middle point, extremes.
+  (def- c-pos ((k i64) (n i64) (x i64)) -> (vec any)
+    (cond
+      ((fx= k 0) (vec "0" 0))
+      ((fx= k 1) (vec (str n) n))
+      ((fx= k 2) (vec (str (fx+ n 1)) (fx+ n 1)))
+      ((fx= k 3) (vec "-1" -1))
+      ((fx= k 4) (let ((m (fxmod x (fx+ n 1)))) (vec (str m) m)))
+      ((fx= k 5) (vec "INT64_MIN" -1000000000))
+      (t (vec "INT64_MAX" 1000000000))))
+
+  ;; comp_next buffer capacities as (C literal, Alien proxy); 256 is the walker's real comp[256].
+  (def- c-cap ((k i64)) -> (vec any)
+    (at (vec (vec "256" 256) (vec "1" 1) (vec "2" 2) (vec "3" 3) (vec "0" 0) (vec "-1" -1) (vec "300" 300)
+             (vec "INT64_MAX" 1000000000) (vec "INT64_MIN" -1000000000) (vec "255" 255))
+        k))
+
+  ;; One comp_next C row { rel, len, pos, cap, comp-null, want, want-comp, legacy-comparable } (rel NULL when rnull;
+  ;; a path with a NUL byte is not legacy-comparable since the pre-W12L walker copied embedded NULs).
+  (def- c-line ((rel str) (p (vec any)) (c (vec any)) (cnull bool) (rnull bool)) -> str
+    (let* ((m (if (or cnull rnull) (vec -1 nil) (c-model rel (at p 1) (at c 1))))
+           (cmp (and (not cnull) (not rnull) (fx= (at c 1) 256) (not (s/contains rel (w-nul))))))
+      (cat "  { " (if rnull "NULL" (w-cstr rel)) ", " (str (len rel)) ", " (at p 0) ", " (at c 0) ", "
+           (if cnull "1" "0") ", " (str (at m 0)) ", " (w-cstr (at m 1)) ", " (if cmp "1" "0") " },\n")))
+
+  ;; Template rows: every template at all 7 positions with the real 256-byte buffer, then at position 0 with
+  ;; capacities 1, 3, 300, and INT64_MAX (a 256-byte component must fail even when it would fit the buffer).
+  ;; tv is the c-templates vector, built once by the caller.
+  (def- c-fixed ((tv (vec any)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (fx* 11 (len tv)))
+      acc
+      (let* ((rel (at tv (fx/ i 11))) (k (fxmod i 11))
+             (row (if (fx< k 7)
+                    (c-line rel (c-pos k (len rel) 7) (c-cap 0) nil nil)
+                    (c-line rel (c-pos 0 (len rel) 0) (c-cap (at (vec 1 3 6 7) (fx- k 7))) nil nil))))
+        (c-fixed tv (fx+ i 1) (cons row acc)))))
+
+  ;; 3,000 LCG rows: random path, position, capacity (256 in 5 of 13), and 1 in 32 with a NULL comp or rel.
+  (def- c-loop ((i i64) (x i64) (acc (list str))) -> (list str)
+    (if (fx>= i 3000)
+      acc
+      (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (x3 (w-lcg x2)) (x4 (w-lcg x3))
+             (rel (c-rand x1 (fxmod (fx/ x1 8) 40) (strbuf-new 64)))
+             (ck (fxmod (fx/ x3 8) 13))
+             (nl (fxmod (fx/ x4 8) 32)))
+        (c-loop (fx+ i 1) x4
+                (cons (c-line rel (c-pos (fxmod (fx/ x2 8) 7) (len rel) (fx/ x2 64)) (c-cap (if (fx< ck 10) ck 0))
+                              (fx= nl 0) (fx= nl 1))
+                      acc)))))
+
+  ;; Both Wave 12L tables as C source.
+  (def l-tables () -> str
+    (cat (l-tab-c)
+         "typedef struct LErr { int64_t site, err, tbl, want, cmp; } LErr;\n"
+         (w-join (append (list "static const LErr k_lerr[] = {\n") (append (reverse (l-err-loop 0 nil)) (list "};\n")))
+                 (strbuf-new 1048576))
+         "typedef struct LComp { const char *s; int64_t n, pos, cap, cnull, want; const char *wc; int64_t cmp; }"
+         " LComp;\n"
+         (w-join (append (list "static const LComp k_lcomp[] = {\n")
+                         (append (reverse (c-fixed (c-templates) 0 nil)) (append (reverse (c-loop 0 4242 nil)) (list "};\n"))))
+                 (strbuf-new 524288))))
+
+  ;; W12L C bridge part 1: the pre-W12L errno ladders over a platform table t (slot order of the leaf), feeding the real
+  ;; adm_s_core_op_guard / adm_s_store_policy leaves exactly as adm_store_posix.c did before Wave 12L.
+  (def l-bridge-a () -> str
+    (cat "#define LE(i) ((int64_t)t[i])\n"
+         "static int64_t ref_ec(const int32_t *t, int64_t e) {\n"
+         "  if (e == LE(0)) return 0;\n"
+         "  if (e == LE(1) || e == LE(2)) return 1;\n"
+         "  if (e == LE(3)) return 2;\n"
+         "  if (e == LE(4)) return 3;\n"
+         "  if (e == LE(5)) return 4;\n"
+         "  if (e == LE(6)) return 5;\n"
+         "  if (e == LE(7)) return 6;\n"
+         "  return (e == LE(8)) ? 7 : 8;\n}\n"
+         "static int64_t ref_open(int64_t site, int64_t e, const int32_t *t) {\n"
+         "  int64_t v[3] = { 0, 0, 0 };\n"
+         "  if (site == 9) {\n"
+         "    v[1] = (e == LE(10) || e == LE(9)) ? 0 : (e == LE(11) || e == LE(12) || e == LE(7)) ? 1 : 2;\n"
+         "    return adm_s_store_policy(6, v, NULL);\n"
+         "  }\n"
+         "  if (site <= 11) {\n"
+         "    v[0] = 1;\n"
+         "    v[1] = (e == LE(0)) ? 0 : (e == LE(3)) ? 1 : (e == LE(5)) ? 2 : (e == LE(1) || e == LE(2)) ? 3 : 4;\n"
+         "    v[2] = site - 10;\n"
+         "    return adm_s_store_policy(6, v, NULL);\n"
+         "  }\n"
+         "  v[0] = 2;\n"
+         "  v[1] = (e == LE(0)) ? 0 : (e == LE(3) || e == LE(4)) ? 1 : 2;\n"
+         "  v[2] = site - 12;\n"
+         "  return adm_s_store_policy(6, v, NULL);\n}\n"
+         "static int64_t ref_errno(int64_t site, int64_t e, const int32_t *t) {\n"
+         "  int64_t v[2] = { site, 0 };\n"
+         "  if (site >= 9 && site <= 13) return ref_open(site, e, t);\n"
+         "  if (site == 14 && (e == LE(3) || e == LE(5) || e == LE(13))) return -6;\n"
+         "  if (site <= 8 || site == 14) {\n"
+         "    v[0] = (site == 14) ? 3 : site;\n"
+         "    v[1] = ref_ec(t, e);\n"
+         "    return adm_s_core_op_guard(0, v, NULL);\n"
+         "  }\n"
+         "  if (site == 15) return (e == LE(0)) ? 0 : -7;\n"
+         "  if (site == 16) return (e == LE(0)) ? -3 : -7;\n"
+         "  if (site == 17) return (e == LE(0)) ? -3 : -16;\n"
+         "  if (site == 18) return (e == LE(5) || e == LE(14)) ? -6 : -16;\n"
+         "  return (e == LE(7) || e == LE(15) || e == LE(16)) ? 0 : -16;\n}\n"))
+
+  ;; W12L C bridge part 2: the pre-W12L walker step (adm_s_path_next_comp + memcpy into comp[256]), the table walk with
+  ;; byte-exact comp effects, and full-path walks compared component by component against the legacy walker.
+  (def l-bridge-b () -> str
+    (cat "static const int32_t *l_trow(int64_t k) {\n"
+         "  static const int8_t rows[11] = { 0, 1, -1, 0, 0, 0, -1, 2, 3, 4, 5 };\n"
+         "  return (rows[k] < 0) ? NULL : k_ltab[rows[k]];\n}\n"
+         "static const uint8_t *l_tbase(int64_t k) {\n"
+         "  return (const uint8_t *)l_trow(k);\n}\n"
+         "static int64_t l_tlen(int64_t k) {\n"
+         "  static const int64_t lens[11] = { 68, 68, 68, 64, 72, -1, 0, 68, 68, 68, 68 };\n"
+         "  return lens[k];\n}\n"
+         "static uint8_t g_lc[320], g_lr[320], g_le[320];\n"
+         "static int64_t l_len(const char *s) {\n"
+         "  int64_t n = 0;\n"
+         "  while (s[n] != 0) n++;\n"
+         "  return n;\n}\n"
+         "static int64_t ref_comp(const char *rel, int64_t n, int64_t pos, uint8_t *dst) {\n"
+         "  int64_t cv[3] = { 0, 0, 0 };\n"
+         "  int64_t cr = adm_s_path_next_comp((const uint8_t *)rel, n, pos, cv);\n"
+         "  if (cr <= 0) return cr;\n"
+         "  w_copy(dst, (const uint8_t *)rel + cv[0], cv[1]);\n"
+         "  dst[cv[1]] = 0;\n"
+         "  return cv[2];\n}\n"
+         "static int l_walk(int64_t i, const char *rel, int64_t n) {\n"
+         "  int64_t pa = 0, pb = 0;\n"
+         "  for (int steps = 0; steps <= n; steps++) {\n"
+         "    w_fill(g_lc, 320);\n"
+         "    w_fill(g_lr, 320);\n"
+         "    pa = adm_sp_s_comp_next(g_lc, 256, (const uint8_t *)rel, n, pa);\n"
+         "    pb = ref_comp(rel, n, pb, g_lr);\n"
+         "    W_EQ(\"w12l comp_next walk\", i, pa, pb);\n"
+         "    W_EQ(\"w12l comp_next walk bytes\", i, w_same(g_lc, g_lr, 320), 1);\n"
+         "    if (pa <= 0) return 0;\n"
+         "  }\n"
+         "  return w_bad(\"w12l comp_next walk length\", i, pa, 0);\n}\n"
+         "static int l_run(void) {\n"
+         "  for (int64_t i = 0; i < W_N(k_lerr); i++) {\n"
+         "    const LErr *c = &k_lerr[i];\n"
+         "    int64_t got = adm_sp_s_errno_status(c->site, c->err, l_tbase(c->tbl), l_tlen(c->tbl));\n"
+         "    W_EQ(\"w12l errno_status\", i, got, c->want);\n"
+         "    if (c->cmp) W_EQ(\"w12l errno_status legacy\", i, got, ref_errno(c->site, c->err, l_trow(c->tbl)));\n"
+         "  }\n"
+         "  for (int64_t i = 0; i < W_N(k_lcomp); i++) {\n"
+         "    const LComp *c = &k_lcomp[i];\n"
+         "    w_fill(g_lc, 320);\n"
+         "    w_fill(g_le, 320);\n"
+         "    int64_t got = adm_sp_s_comp_next(c->cnull ? NULL : g_lc, c->cap, (const uint8_t *)c->s, c->n, c->pos);\n"
+         "    W_EQ(\"w12l comp_next\", i, got, c->want);\n"
+         "    if (c->wc != NULL) w_copy(g_le, (const uint8_t *)c->wc, l_len(c->wc) + 1);\n"
+         "    W_EQ(\"w12l comp_next bytes\", i, w_same(g_lc, g_le, 320), 1);\n"
+         "    if (c->cmp) {\n"
+         "      w_fill(g_lr, 320);\n"
+         "      W_EQ(\"w12l comp_next legacy\", i, got, ref_comp(c->s, c->n, c->pos, g_lr));\n"
+         "      W_EQ(\"w12l comp_next legacy bytes\", i, w_same(g_lc, g_lr, 320), 1);\n"
+         "    }\n"
+         "    if (c->cmp && c->pos == 0) {\n"
+         "      int rc = l_walk(i, c->s, c->n);\n"
+         "      if (rc != 0) return rc;\n"
+         "    }\n"
+         "  }\n"
+         "  return 0;\n}\n")))
