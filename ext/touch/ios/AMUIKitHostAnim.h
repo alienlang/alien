@@ -120,7 +120,8 @@
 }
 - (int)applyAmbsChunk:(NSData *)chunk {
   NSCAssert([NSThread isMainThread], @"Alien applyAmbsChunk off main thread");
-  return am_ios_host_apply_ambs_chunk(_alienHost, chunk.bytes, chunk.length, NULL); /* NULL host / empty: invalid */
+  /* NULL host: AM_ERR_INVALID; else off the owner thread: AM_ERR_THREAD; else an empty chunk: AM_ERR_INVALID. */
+  return am_ios_host_apply_ambs_chunk(_alienHost, chunk.bytes, chunk.length, NULL);
 }
 - (int)varlistInitCount:(uint32_t)count defaultHeightQ4:(int32_t)defaultHeightQ4 {
   NSCAssert([NSThread isMainThread], @"Alien varlistInit off main thread");

@@ -59,31 +59,17 @@ _Static_assert(sizeof(AmAnimOut) == 12U && _Alignof(AmAnimOut) >= _Alignof(uint3
                AM_ANIM_PROP_OPACITY_Q8 == 8 && AM_ANIM_PROP_SCALE_Q8 == 23 && AM_ANIM_PROP_TRANSLATE_X_Q4 == 24 &&
                AM_ANIM_PROP_TRANSLATE_Y_Q4 == 25 && AM_ANIM_PROP_ROTATE_Q4 == 26 &&
                AM_ANIM_PROP_HERO_PROGRESS_Q8 == 32, "am_uikit_s_anim_out AmAnimOut / AmAnimHandle ABI");
-/* am_uikit_s_list_state / list_window read AmIosListWindow as i64[9]: list_id low half of word 0, first_idx | end_idx
- * << 32 word 1, item_h_q4 low half of word 2, content / base / origin / restore words 3 / 4 / 5 / 6, scroll_gen |
- * jump_seq << 32 word 7, bind_incarnation word 8; the surface is am_lazy_phys_surface_q4 of AM_WINDOW_SPAN_MAX_PX. */
-_Static_assert(sizeof(AmIosListWindow) == 72U && _Alignof(AmIosListWindow) == 8U &&
-               AMH_F(AmIosListWindow, first_idx, 8U, uint32_t) && AMH_F(AmIosListWindow, end_idx, 12U, uint32_t) &&
-               AMH_F(AmIosListWindow, item_h_q4, 16U, int32_t) && AM_WINDOW_SPAN_MAX_PX == 2097152 &&
-               AMH_F(AmIosListWindow, window_origin_y_q4, 40U, int64_t) &&
-               AMH_F(AmIosListWindow, list_id, 0U, uint32_t) && AMH_F(AmIosListWindow, content_h_q4, 24U, int64_t) &&
-               AMH_F(AmIosListWindow, logical_base_y_q4, 32U, int64_t) &&
-               AMH_F(AmIosListWindow, restore_scroll_y_q4, 48U, int64_t) &&
-               AMH_F(AmIosListWindow, scroll_gen, 56U, uint32_t) && AMH_F(AmIosListWindow, jump_seq, 60U, uint32_t) &&
-               AMH_F(AmIosListWindow, bind_incarnation, 64U, uint64_t), "am_uikit_s_list_state AmIosListWindow ABI");
 #undef AMH_F
-/* am_uikit_s_gesture_bind / am_uikit_s_gesture_fire mirror these AM_EV_* recognizer events. */
+/* am_uikit_s_gesture_bind / am_uikit_s_gesture_fire_v2 mirror these AM_EV_* recognizer events. */
 _Static_assert(AM_EV_TAP == 2 && AM_EV_LONG_PRESS == 3 && AM_EV_SWIPE == 11 && AM_EV_REFRESH == 12 &&
                AM_EV_PINCH == 15 && AM_EV_PAN == 16 && AM_EV_DOUBLE_TAP == 17 && AM_EV_KIND_MAX_UI == 18,
                "am_uikit_s_gesture_* mirrored AM_EV_* events");
-/* n->_gr recognizer slots (0 tap .. 8 swipe; gesture_fire 9 button, 10 refresh control) and n->_ls state words. */
+/* n->_gr recognizer slots (0 tap .. 8 swipe; gesture_fire 9 button, 10 refresh control) and n->_ls state words
+ * (am_ios_reconciler.c pins the AmIosListWindow layout that am_uikit_s_list_state / list_window read as i64[9]). */
 enum { AMG_SLOTS = 9, AMG_BUTTON = 9, AMG_REFRESH = 10 };
 enum { AMP_LABEL = 1, AMP_IMAGE, AMP_BOX }; /* am_uikit_s_kind_bits reuse pool codes (bits 1..2) */
 enum { AML_PARKED, AML_BASE, AML_CONTENT_H, AML_LIST_ID, AML_INC, AML_GEN, AML_JUMP, AML_WIN_JUMP, AML_COMMITTED,
        AML_N };
-_Static_assert(AMG_SLOTS == 9 && AMG_BUTTON == 9 && AMG_REFRESH == 10 && AML_PARKED == 0 && AML_BASE == 1 &&
-               AML_CONTENT_H == 2 && AML_LIST_ID == 3 && AML_INC == 4 && AML_GEN == 5 && AML_JUMP == 6 &&
-               AML_WIN_JUMP == 7 && AML_COMMITTED == 8 && AML_N == 9, "am_uikit_s_gesture/list slot ABI");
 /* am_uikit_s_kind_bits / view_slot and am_uikit_s_ui_enum(6) mirror AmViewKind and AM_SHEET_DETENT_*. */
 _Static_assert(AM_VIEW_BOX == 0 && AM_VIEW_VSTACK == 1 && AM_VIEW_HSTACK == 2 && AM_VIEW_ZSTACK == 3 &&
                AM_VIEW_TEXT == 4 && AM_VIEW_BUTTON == 5 && AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_IMAGE == 7 &&
@@ -156,6 +142,13 @@ static UIFontWeight weight(int32_t w) {
 }
 @end
 
+/* The text styling accessors that UILabel and UITextField share. */
+@protocol AMTextStyle
+@property(nonatomic, strong) UIFont *font;
+@property(nonatomic, strong) UIColor *textColor;
+@property(nonatomic) NSTextAlignment textAlignment;
+@end
+
 @interface AMUIKitNode : NSObject {
 @public
   uint32_t _handlers[AM_EV_KIND_MAX_UI + 1];
@@ -201,54 +194,11 @@ static UIFontWeight weight(int32_t w) {
 #define PS_HAS(n, p) (((n)->_ps[0] >> ((p) - 1)) & 1U)
 #define PS_VAL(n, p) ((int32_t)(n)->_ps[p])
 
-/* Enforces host allowlist on every HTTP redirect for remote image fetches. */
-@interface AMUIKitViewController (AMImageAllowlist)
-- (NSSet<NSString *> *)allowedImageHostSet;
-@end
-
-@interface AMAllowlistedImageSessionDelegate : NSObject <NSURLSessionTaskDelegate>
-@property(nonatomic, weak) AMUIKitViewController *controller;
-@end
-@implementation AMAllowlistedImageSessionDelegate
-- (void)URLSession:(NSURLSession *)session
-              task:(NSURLSessionTask *)task
-willPerformHTTPRedirection:(NSHTTPURLResponse *)response
-        newRequest:(NSURLRequest *)request
- completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
-  (void)session; (void)task; (void)response;
-  NSURL *u = request.URL;
-  NSData *ud = [u.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
-  /* am_ios_valid_image_uri admits only bundle:// keys and https://<lowercase LDH host>/<[A-Za-z0-9_.-] segments> (no
-   * ":@?#%"), so a Typed Alien-S route 5 (https fetch) redirect has no port, user, password, query or fragment. */
-  BOOL ok = ud && am_ios_valid_image_uri(ud.bytes, ud.length) &&
-            (am_uikit_s_img_src(ud.bytes, (int64_t)ud.length, 5, 0) & 7) == 5 && u.host &&
-            [[self.controller allowedImageHostSet] containsObject:u.host];
-  completionHandler(ok ? request : nil);
-}
-@end
-
 @interface AMUIKitDismissControl : UIButton
 @property(nonatomic) uint32_t screenId;
 @property(nonatomic) uint32_t resultingDepth;
 @end
 @implementation AMUIKitDismissControl
-@end
-
-@interface AMUIKitViewController (AMAnimTick)
-- (void)onAnimDisplayLink:(CADisplayLink *)link;
-@end
-
-@interface AMUIKitDisplayLinkProxy : NSObject
-@property(nonatomic, weak) AMUIKitViewController *target;
-@end
-@implementation AMUIKitDisplayLinkProxy
-- (void)onTick:(CADisplayLink *)link {
-  AMUIKitViewController *vc = self.target;
-  if (vc)
-    [vc onAnimDisplayLink:link];
-  else
-    [link invalidate];
-}
 @end
 
 @interface AMUIKitViewController () <UITextFieldDelegate, UIScrollViewDelegate> {
@@ -298,6 +248,42 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (void)stopAnimDisplayLink;
 - (void)keyboardWillChangeFrame:(NSNotification *)n;
 - (void)keyboardWillHide:(NSNotification *)n;
+- (void)onAnimDisplayLink:(CADisplayLink *)link;
+@end
+
+/* Enforces host allowlist on every HTTP redirect for remote image fetches. */
+@interface AMAllowlistedImageSessionDelegate : NSObject <NSURLSessionTaskDelegate>
+@property(nonatomic, weak) AMUIKitViewController *controller;
+@end
+@implementation AMAllowlistedImageSessionDelegate
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+  (void)session; (void)task; (void)response;
+  NSURL *u = request.URL;
+  NSData *ud = [u.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
+  /* am_ios_valid_image_uri admits only bundle:// keys and https://<lowercase LDH host>/<[A-Za-z0-9_.-] segments> (no
+   * ":@?#%"), so a Typed Alien-S route 5 (https fetch) redirect has no port, user, password, query or fragment. */
+  BOOL ok = ud && am_ios_valid_image_uri(ud.bytes, ud.length) &&
+            (am_uikit_s_img_src(ud.bytes, (int64_t)ud.length, 5, 0) & 7) == 5 && u.host &&
+            [self.controller.allowedImageHostSet containsObject:u.host];
+  completionHandler(ok ? request : nil);
+}
+@end
+
+@interface AMUIKitDisplayLinkProxy : NSObject
+@property(nonatomic, weak) AMUIKitViewController *target;
+@end
+@implementation AMUIKitDisplayLinkProxy
+- (void)onTick:(CADisplayLink *)link {
+  AMUIKitViewController *vc = self.target;
+  if (vc)
+    [vc onAnimDisplayLink:link];
+  else
+    [link invalidate];
+}
 @end
 
 static AMUIKitViewController *VC(void *p) {
@@ -496,8 +482,7 @@ static int ui_reset(void *c) {
   return AM_OK;
 }
 static void resetPooledView(UIView *v) {
-  for (UIGestureRecognizer *g in [v.gestureRecognizers copy])
-    [v removeGestureRecognizer:g];
+  v.gestureRecognizers = nil;
   if ([v isKindOfClass:UIImageView.class]) ((UIImageView *)v).image = nil;
   if (!CGAffineTransformIsIdentity(v.transform)) v.transform = CGAffineTransformIdentity;
   if (v.alpha != 1.0) v.alpha = 1.0;
@@ -548,7 +533,6 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   case AM_VIEW_TEXT: {
     UILabel *x = popPooled(vc->_pools[AMP_LABEL], UILabel.class);
     x.numberOfLines = 0;
-    x.text = nil;
     x.textColor = UIColor.labelColor;
     x.textAlignment = NSTextAlignmentNatural;
     v = x;
@@ -581,7 +565,6 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   }
   case AM_VIEW_IMAGE: {
     UIImageView *x = popPooled(vc->_pools[AMP_IMAGE], UIImageView.class);
-    x.image = nil;
     x.tintColor = nil;
     x.contentMode = UIViewContentModeScaleAspectFit;
     v = x;
@@ -632,9 +615,8 @@ static int ui_destroy(void *c, uint32_t id) {
   NSMutableArray *pl = v->_pools[pool]; /* nil for pool 0 */
   if (pl && pl.count < 64 && n.view.subviews.count == 0 && n.chromeRole.length == 0) {
     resetPooledView(n.view);
-    UILabel *lb = pool == AMP_LABEL ? (UILabel *)n.view : nil;
-    lb.attributedText = nil;
-    lb.text = nil;
+    if (pool == AMP_LABEL)
+      ((UILabel *)n.view).text = nil; /* also clears attributedText */
     [pl addObject:n.view];
   }
   node_map_erase(&v->_nodes, id);
@@ -842,8 +824,8 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   case AM_PROP_MAX_LINES:
     ((UILabel *)v).numberOfLines = x;
     break;
-  case AM_PROP_TEXT_ALIGN: /* a text field takes the same selector */
-    ((UILabel *)v).textAlignment = (NSTextAlignment)(r >> 16);
+  case AM_PROP_TEXT_ALIGN:
+    ((NSObject<AMTextStyle> *)v).textAlignment = (NSTextAlignment)(r >> 16);
     break;
   case AM_PROP_SCROLL_CONTENT_H:
     n->_ls[AML_CONTENT_H] = x;
@@ -1279,29 +1261,29 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   if (!serviceId.length || !handler) return;
   _nativeEffectHandlers[serviceId] = [handler copy];
 }
+/* Validated JSON args of a standard native service body; an invalid body completes `done` with `err`. */
+static BOOL nativeArgs(NSString *svc, NSString *body, NSString *err, AMNativeEffectCompleteBlock done,
+                       AmNativeServiceArgs *args) {
+  NSData *d = [body dataUsingEncoding:NSUTF8StringEncoding];
+  BOOL ok = d && am_validate_native_service_json(svc.UTF8String, d.bytes, d.length, args) == AM_OK;
+  if (!ok) done(AM_ERR_DISPATCH_FAILED, err);
+  return ok;
+}
 - (void)registerStandardNativeEffects {
   __weak AMUIKitViewController *weakSelf = self;
   [self registerNativeEffectService:@"native.clipboard"
                             handler:^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
-    (void)eid; (void)svc;
-    NSData *d = [(body ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+    (void)eid;
     AmNativeServiceArgs args;
-    if (!d || am_validate_native_service_json("native.clipboard", d.bytes, d.length, &args) != AM_OK) {
-      done(AM_ERR_DISPATCH_FAILED, @"invalid clipboard payload");
-      return;
-    }
+    if (!nativeArgs(svc, body, @"invalid clipboard payload", done, &args)) return;
     UIPasteboard.generalPasteboard.string = S(args.text, (uint16_t)args.text_len);
     done(AM_OK, @"");
   }];
   [self registerNativeEffectService:@"native.open_url"
                             handler:^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
-    (void)eid; (void)svc;
-    NSData *d = [(body ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+    (void)eid;
     AmNativeServiceArgs args;
-    if (!d || am_validate_native_service_json("native.open_url", d.bytes, d.length, &args) != AM_OK) {
-      done(AM_ERR_DISPATCH_FAILED, @"invalid url payload");
-      return;
-    }
+    if (!nativeArgs(svc, body, @"invalid url payload", done, &args)) return;
     NSURL *u = [NSURL URLWithString:S(args.url, (uint16_t)args.url_len)];
     if (!u) { done(AM_ERR_DISPATCH_FAILED, @"bad url"); return; }
     [UIApplication.sharedApplication openURL:u options:@{} completionHandler:^(BOOL ok) {
@@ -1310,19 +1292,12 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   }];
   [self registerNativeEffectService:@"native.share"
                             handler:^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
-    (void)eid; (void)svc;
-    AMUIKitViewController *strongSelf = weakSelf;
-    NSData *d = [(body ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+    (void)eid;
+    AMUIKitViewController *strongSelf = weakSelf; /* alive: dispatchCommittedEffects runs this handler */
     AmNativeServiceArgs args;
-    if (!strongSelf || !d || am_validate_native_service_json("native.share", d.bytes, d.length, &args) != AM_OK) {
-      done(AM_ERR_DISPATCH_FAILED, @"invalid share payload");
-      return;
-    }
+    if (!nativeArgs(svc, body, @"invalid share payload", done, &args)) return;
     NSMutableArray *items = [NSMutableArray new];
-    if (args.has_text) {
-      NSString *t = [[NSString alloc] initWithBytes:args.text length:args.text_len encoding:NSUTF8StringEncoding];
-      if (t) [items addObject:t];
-    }
+    if (args.has_text) [items addObject:S(args.text, (uint16_t)args.text_len)]; /* validated UTF-8 */
     if (args.has_url) {
       NSURL *u = [NSURL URLWithString:S(args.url, (uint16_t)args.url_len)];
       if (u) [items addObject:u];
@@ -1391,7 +1366,8 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 }
 #ifndef ALIEN_TOUCH_AOT_ONLY
 - (int)loadBytecodeData:(NSData *)d {
-  return am_ios_host_load_bytecode(_alienHost, d.bytes, d.length); /* NULL host or empty module: invalid */
+  /* NULL host: AM_ERR_INVALID; else off the owner thread: AM_ERR_THREAD; else an empty module: AM_ERR_INVALID. */
+  return am_ios_host_load_bytecode(_alienHost, d.bytes, d.length);
 }
 #endif
 - (int)registerAotModule:(const AmAotVTable *)vtable {
@@ -1574,7 +1550,7 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
   if (n) pressFeedback(b, n, 1, NO);
 }
 /* Every n->_gr recognizer slot (0 tap .. 8 swipe), the button TouchUpInside target and the UIRefreshControl fire
- * here: the Typed Alien-S plan maps slot + state to AM_EV_* | phase << 8 | tap pop << 16 with a quantized payload q. */
+ * here: the Typed Alien-S plan maps slot + state to AM_EV_* | tap pop << 16 with its quantized event args q. */
 - (void)touchFired:(id)sender {
   NSCAssert([NSThread isMainThread], @"Alien touch off main thread");
   UIGestureRecognizer *g = [sender isKindOfClass:UIGestureRecognizer.class] ? (UIGestureRecognizer *)sender : nil;
@@ -1592,27 +1568,15 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
   CGPoint tr = pg ? [pg translationInView:pv] : CGPointZero, vel = pg ? [pg velocityInView:pv] : CGPointZero;
   CGFloat sc = [g isKindOfClass:UIPinchGestureRecognizer.class] ? ((UIPinchGestureRecognizer *)g).scale : 1.0;
   double gv[8] = {loc.x, loc.y, tr.x, tr.y, vel.x, vel.y, sc, n.pinchStartScale};
-  int32_t q[10] = {0};
-  int64_t ev = am_uikit_s_gesture_fire(k, g ? (int64_t)g.state : 0, gv, (uint32_t *)(void *)q);
+  int32_t q[4]; /* AM_EV_* record args a0, a1, a2, a4 */
+  int64_t ev = am_uikit_s_gesture_fire_v2(k, g ? (int64_t)g.state : 0, gv, (uint32_t *)(void *)q);
   n.pinchStartScale = gv[7]; /* a pinch begin captures the clamped start scale */
-  uint32_t hd = ev > 0 && (ev & 255) <= AM_EV_KIND_MAX_UI ? n->_handlers[ev & 255] : 0U;
-  uint32_t ph = (uint32_t)((ev >> 8) & 255), nid = n.nodeId, ep = am_ios_host_view_epoch(_alienHost);
+  uint32_t nid = n.nodeId, hd = ev > 0 && (ev & 255) <= AM_EV_KIND_MAX_UI ? n->_handlers[ev & 255] : 0U;
   if (hd == 0U) {
     [rc endRefreshing];
     return;
   }
-  switch (ev & 255) {
-  case AM_EV_TAP: (void)am_ios_host_send_tap(_alienHost, nid, hd, ep, 0); break;
-  case AM_EV_DOUBLE_TAP: (void)am_ios_host_send_double_tap(_alienHost, nid, hd, ep, q[0], q[1], 0); break;
-  case AM_EV_PINCH: (void)am_ios_host_send_pinch(_alienHost, nid, hd, ep, q[6], q[0], q[1], ph, 0); break;
-  case AM_EV_PAN:
-    (void)am_ios_host_send_pan(_alienHost, nid, hd, ep, q[2], q[3], (int16_t)q[4], (int16_t)q[5], ph, 0);
-    break;
-  case AM_EV_LONG_PRESS: (void)am_ios_host_send_long_press(_alienHost, nid, hd, ep, 0); break;
-  case AM_EV_SWIPE: (void)am_ios_host_send_swipe(_alienHost, nid, hd, ep, q[7], (uint32_t)q[9], q[8], 120, 0); break;
-  case AM_EV_REFRESH: (void)am_ios_host_send_refresh(_alienHost, nid, hd, ep, q[7], 0); break;
-  default: return;
-  }
+  (void)am_ios_host_send_gesture(_alienHost, (uint8_t)ev, nid, hd, am_ios_host_view_epoch(_alienHost), q, 0);
   [self dispatchCommittedEffects];
   AMUIKitNode *after = N(self, nid);
   if ((ev & 0x10000) && after == n && after.view == tapped)
@@ -1748,8 +1712,7 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
 #else
 #include "AMUIKitHost.h"
 AMUIKitOps am_uikit_host_ops(void) {
-  AMUIKitOps o;
-  am_memset(&o, 0, sizeof(o));
+  AMUIKitOps o = {0};
   return o;
 }
 #endif

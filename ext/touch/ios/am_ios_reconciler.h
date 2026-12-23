@@ -169,6 +169,9 @@ int am_ios_host_send_swipe(AmIosHost *host, uint32_t node_id, uint32_t handler_i
                            int32_t dy_q4, uint32_t elapsed_ms, uint32_t timestamp_ms);
 int am_ios_host_send_refresh(AmIosHost *host, uint32_t node_id, uint32_t handler_id,
                              uint32_t origin_view_epoch, int64_t pull_q4, uint32_t timestamp_ms);
+/* One of the 7 gesture events above with its AMEV args {a0, a1, a2, a4}, as am_uikit_s_gesture_fire_v2 packs them. */
+int am_ios_host_send_gesture(AmIosHost *host, uint8_t ev_kind, uint32_t node_id, uint32_t handler_id,
+                             uint32_t origin_view_epoch, const int32_t args[4], uint32_t timestamp_ms);
 int am_ios_host_send_deep_link(AmIosHost *host, const uint8_t *route_utf8, uint16_t route_len,
                                uint32_t timestamp_ms);
 int am_ios_host_send_lifecycle(AmIosHost *host, uint32_t lifecycle_kind, uint32_t timestamp_ms);
