@@ -29,7 +29,7 @@
   ;; True for generator-owned runtime template shards under top-level src/ (exact 7-shard manifest). Rejects loader xa_air_rt_x64_tmpl.aln, empty suffix xa_air_rt_x64_tmpl_.aln, and any unknown suffix.
   (def rt-tmpl-shard-p ((name str)) -> bool (str-in-list-p name (rt-tmpl-shard-names)))
   ;; True for top-level generator-owned src/ files excluded from hand-written LOC and file-cap checks.
-  (def generated-src-p ((name str)) -> bool (or (equal name "xa_compiler_all.aln") (rt-tmpl-shard-p name)))
+  (def generated-src-p ((name str)) -> bool (rt-tmpl-shard-p name))
   ;; Reads a regular file's bytes, or "" if the path does not exist as a file.
   (def- read-file-or-empty ((path str)) -> str (!fs-ro !try) (if (sh/file-p path) (read-file path) ""))
   ;; Extracts a NUL-padded fixed-width ASCII string from b[off..off+max-n).
@@ -415,13 +415,12 @@
   ;; True when all 7 generator-owned template shards exist as regular files directly inside dir.
   (def- all-shards-reg-p ((dir str) (names (list str))) -> bool (!fs-ro !try)
     (cond ((null names) t) ((not (lstat-reg-p (try-lstat (cat dir "/" (car names))))) nil) (t (all-shards-reg-p dir (cdr names)))))
-  ;; True for generator-owned src/ relative paths excluded from hand-written LOC and file-cap checks: top-level xa_compiler_all.aln plus the 7 template shards at the active complete layout only.
+  ;; True for generator-owned src/ relative paths excluded from hand-written LOC and file-cap checks: the 7 template shards at the active complete layout only.
   (def- generated-src-rel-p ((rel str) (nested-tmpl bool) (shards-ok bool)) -> bool
-    (or (equal rel "xa_compiler_all.aln")
-        (and shards-ok
-             (if nested-tmpl
-               (and (s/starts-with rel "air/rt/x64_tmpl/") (rt-tmpl-shard-p (sub rel 16 (len rel))))
-               (rt-tmpl-shard-p rel)))))
+    (and shards-ok
+         (if nested-tmpl
+           (and (s/starts-with rel "air/rt/x64_tmpl/") (rt-tmpl-shard-p (sub rel 16 (len rel))))
+           (rt-tmpl-shard-p rel))))
   ;; Internal loop of scan-aln-paths enforcing strict root containment (no ./.. segments), memoized non-symlink intermediate ancestors, and active-layout-only shard exemption.
   (def- scan-aln-paths-ex ((paths (list str)) (rnorm str) (pfx str) (skip-gen bool) (nested-tmpl bool) (shards-ok bool) (seen (map str bool)) (acc (list any))) -> (vec any) (!fs-ro !try)
     (if (null paths) (vec t acc "") (let* ((p (car paths)) (n (sh/basename p)))
@@ -588,8 +587,10 @@
           (if (equal tdir "") -1 (sum-shard-bytes (rt-tmpl-shard-paths tdir (rt-tmpl-shard-names) nil)))))))
   ;; Checks src/ (3000), lib/ (2000), and tools/ (3000) file caps; returns #(src_loc src_over src_max lib_loc lib_over tools_over near_notes scan_errs tools_loc lib_recs) with -1 on failed trees.
   (def check-file-caps ((root str)) -> (vec any) (!io !fs-ro !exec !try) (let* ((gen-all (cat root "/src/xa_compiler_all.aln")) (gen-st (try-lstat gen-all))
-           (sr0 (scan-aln-locs (cat root "/src") t nil)) (sr (if (and (pairp gen-st) (not (lstat-reg-p gen-st))) (vec nil nil (cat "not a regular file: " gen-all))
-                 sr0)) (lr (scan-aln-locs (cat root "/lib") nil nil)) (tr (scan-aln-locs (cat root "/tools") nil t))
+           (sr (if (pairp gen-st)
+                 (vec nil nil (cat "not a regular file / forbidden build artifact (use build/xa_compiler_all.aln): " gen-all))
+                 (scan-aln-locs (cat root "/src") t nil)))
+           (lr (scan-aln-locs (cat root "/lib") nil nil)) (tr (scan-aln-locs (cat root "/tools") nil t))
            (ss (if (at sr 0) (summarize-locs (at sr 1) 3000 0 0 0) (vec -1 -1 -1))) (ls (if (at lr 0) (summarize-locs (at lr 1) 2000 0 0 0) (vec -1 -1 -1)))
            (ts (if (at tr 0) (summarize-locs (at tr 1) 3000 0 0 0) (vec -1 -1 -1)))
            (notes (if (at sr 0) (fmt-near-notes (top-k-loc-desc (near-cap-recs (at sr 1) nil) 3) nil) nil))

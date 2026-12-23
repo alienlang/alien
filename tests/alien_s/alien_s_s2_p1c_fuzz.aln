@@ -1,6 +1,6 @@
 ;; tests/alien_s/alien_s_s2_p1c_fuzz.aln -- Typed Alien-S Phase S2 (MMIO, I/O fences) + P1c (SIB, tzcnt, read-modify-write,
 ;; loop versioning, eager conditions) differential fuzz driver.
-;; Appended to src/xa_compiler_all.aln by tests/alien_s/run_alien_s_s2_p1c_fuzz.aln, which generates the random leaves
+;; Appended to build/xa_compiler_all.aln by tests/alien_s/run_alien_s_s2_p1c_fuzz.aln, which generates the random leaves
 ;; (progs-N.sexp) plus their C translation and compares every emitted ELF with gcc -O2 C oracles.
 ;; Each ELF reads `seed ncases log2-nprog` from stdin and runs every case in one process: a bounds, alignment or value
 ;; trap re-enters the case loop from the saved stack pointer (no frame survives a trap: every leaf is noguard and the

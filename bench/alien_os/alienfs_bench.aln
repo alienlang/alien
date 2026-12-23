@@ -1552,7 +1552,7 @@
          (src (sh/path-join tdir "afs_s2_emit.aln"))
          (emit (sh/path-join tdir "afs_s2_emitter"))
          (_w (if (equal c-err "")
-               (write-file src (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+               (write-file src (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                                    (read-file "tests/alien_s_os_selftest.aln") "\n"
                                                    leaves-src "\n"
                                                    (s2-emitter-src fix cm) "\n")))

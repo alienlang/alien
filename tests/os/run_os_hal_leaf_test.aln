@@ -1150,7 +1150,7 @@
          (asm-chk (tk/check-assembled ".")))
     (cond
       ((not (car asm-chk))
-       (progn (print-err (cat "FAIL: src/xa_compiler_all.aln stale: " (cdr asm-chk))) 1))
+       (progn (print-err (cat "FAIL: build/xa_compiler_all.aln stale: " (cdr asm-chk))) 1))
       ((or (null work) (not (sh/mkdir-p work)) (not (sh/exec-p verifier)))
        (progn (print-err "FAIL: missing work dir or alien-ir-verify") 1))
       ((not (check-pure-codec))
@@ -1166,7 +1166,7 @@
               (trace-s (format-sexp (dma-trace-harness-src)))
               (src-path (cat work "/driver.aln"))
               (st-bin (cat work "/driver.elf"))
-              (combined (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+              (combined (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                             (read-file "tests/alien_s_os_selftest.aln") "\n"
                                             (driver-extra-src mmio-s x64-s a64-s e2e-s trap-s px64-s pa64-s trace-s))))
               (_ (write-file src-path combined))

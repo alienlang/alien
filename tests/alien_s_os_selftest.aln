@@ -1,5 +1,5 @@
 ;; tests/alien_s_os_selftest.aln -- Phase S1 Typed Alien-S & Layer-0 Microkernel Primitives self-test
-;; Appended to src/xa_compiler_all.aln by tests/alien_s/run_alien_s_os_selftest.aln.
+;; Appended to build/xa_compiler_all.aln by tests/alien_s/run_alien_s_os_selftest.aln.
 ;; Verifies S1.1 ALU ops, S1.2 multi-width checked slice loads/stores & BCE/shaker,
 ;; S1.3 struct-layout (natural + :packed, negative base-off trap, sizeof/offsetof BCE),
 ;; S1.4 call-leaf (DAG rejection, mutability lint, AArch64 + x86-64 safepoint-p = nil),

@@ -236,9 +236,10 @@
 ;; Counts `worktree ` records in porcelain lines ls.
 (def- count-wt-lines ((ls (list str)) (n i64)) -> i64
   (cond ((null ls) n) ((s/starts-with (car ls) "worktree ") (count-wt-lines (cdr ls) (fx+ n 1))) (t (count-wt-lines (cdr ls) n))))
-;; Minimal synthetic Makefile with real assembly rules for build/xa_{cli,run}_all.aln (GNU make or the Pure-Alien parser).
+;; Minimal synthetic Makefile with real assembly rules for build/xa_{compiler,cli,run}_all.aln (GNU make or the Pure-Alien parser).
 (def- synthetic-makefile () -> str
-  (cat "CLI_MODULES := tools/xa_cli.aln\nRUN_MODULES := tools/xa_run.aln\n"
+  (cat "COMPILER_MODULES := src/xa_stub.aln\nCLI_MODULES := tools/xa_cli.aln\nRUN_MODULES := tools/xa_run.aln\n"
+       "build/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile | build\n\tcat $(COMPILER_MODULES) > $@\n"
        "build/xa_cli_all.aln: $(CLI_MODULES) Makefile | build\n\tcat $(CLI_MODULES) > $@\n"
        "build/xa_run_all.aln: $(RUN_MODULES) Makefile | build\n\tcat $(RUN_MODULES) > $@\n"
        "build:\n\tmkdir -p build\n"))
@@ -284,7 +285,7 @@
          (_e (progn (put-file! work "tests/web/alienpic_playground_e2e_test.aln" (stub-e2e-src nil)) (commit! work "break e2e")))
          (re (deploy root work (list "--force"))) (p2 (pages-oid bare))
          (_f (progn (put-file! work "tests/web/alienpic_playground_e2e_test.aln" (stub-e2e-src t)) (commit! work "fix e2e")))
-         (_s (progn (put-file! work "src/xa_compiler_all.aln" "(def broken (\n")
+         (_s (progn (put-file! work "src/xa_stub.aln" "(def broken (\n")
                     (put-file! work "tools/xa_cli.aln" "(def cli () 1)\n") (put-file! work "tools/xa_run.aln" "(def run () 1)\n")
                     (put-file! work "Makefile" (synthetic-makefile)) (commit! work "unbuildable compiler src")))
          (rs (deploy root work (list "--force"))) (p3 (pages-oid bare))
@@ -303,7 +304,7 @@
          (_r5 (progn (put-file! work "Makefile" (cat (synthetic-makefile) "override CLI_MODULES := tools/xa_cli.aln\n"))
                      (commit! work "override CLI_MODULES repro Makefile")))
          (rr5 (deploy root work (list "--dry-run" "--no-fetch")))
-         (_t (progn (git! work (list "rm" "-q" "src/xa_compiler_all.aln" "Makefile" "tools/xa_cli.aln" "tools/xa_run.aln"))
+         (_t (progn (git! work (list "rm" "-q" "src/xa_stub.aln" "Makefile" "tools/xa_cli.aln" "tools/xa_run.aln"))
                     (git! work (list "commit" "-q" "-m" "drop src")))))
     (->> fails
          (chk (and (fx= (at rd 0) 0) (s/contains (at rd 1) "[DRY-RUN]") (equal p0 p1)) "--dry-run stages and verifies but never pushes")
@@ -581,10 +582,11 @@
          (_m (put-file! work "Makefile" (cat "CLI_MODULES := tools/elsewhere/x.aln tools/xa_cli.aln\n"
                                              "RUN_MODULES := tools/xa_run.aln\n")))
          (rb (deploy root work (list "--print-mk-modules")))
-         (_t (put-file! work "Makefile" (cat "CLI_MODULES := tools/common/../../tests/web/sample.aln tools/xa_cli.aln\n"
+         (_t (put-file! work "Makefile" (cat "COMPILER_MODULES := src/xa_stub.aln\n"
+                                             "CLI_MODULES := tools/common/../../tests/web/sample.aln tools/xa_cli.aln\n"
                                              "RUN_MODULES := tools/xa_run.aln\n")))
          (rt (deploy root work (list "--print-mk-modules")))
-         (_s (put-file! work "src/xa_compiler_all.aln" "(def stub () 0)\n"))
+         (_s (put-file! work "src/xa_stub.aln" "(def stub () 0)\n"))
          (_c (commit! work "traversal Makefile snapshot test"))
          (rdr (deploy root work (list "--dry-run" "--no-fetch"))))
     (->> fails

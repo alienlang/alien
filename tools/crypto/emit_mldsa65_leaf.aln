@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/crypto/emit_mldsa65_leaf.aln -- Standalone emitter and strict-unpriv MIR gate for `cap_mldsa65_verify`.
 ;;; Usage: ./tools/crypto/emit_mldsa65_leaf.aln --out-dir <dir> [--arch x64|a64|both] [--keep-tmp]
-;;; Builds the self-contained Typed Alien-S emitter (`src/xa_compiler_all.aln` + `tools/crypto/mldsa65_leaf.aln`),
+;;; Builds the self-contained Typed Alien-S emitter (`build/xa_compiler_all.aln` + `tools/crypto/mldsa65_leaf.aln`),
 ;;; emits freestanding x86-64 and/or AArch64 ELF blobs, `.elf.map`, sized `.S` wrappers, `cap_mldsa65_verify.h`,
 ;;; and MIR dumps, then verifies every emitted dump with `build/alien-ir-verify --strict-unpriv` (20/20 leaves).
 
@@ -92,12 +92,12 @@
 (def- rm-if-present ((path str)) -> bool (!fs-ro !fs)
   (or (null (sys-lstat path)) (eq (sys-unlink path) t)))
 
-;; Locate repository root containing `tools/crypto/mldsa65_leaf.aln` and `src/xa_compiler_all.aln`.
+;; Locate repository root containing `tools/crypto/mldsa65_leaf.aln` and `src/xa_comp_mod.aln`.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
   (cond
     ((or (null dir) (equal dir "")) nil)
     ((and (sh/file-p (sh/path-join dir "tools/crypto/mldsa65_leaf.aln"))
-          (sh/file-p (sh/path-join dir "src/xa_compiler_all.aln"))) dir)
+          (sh/file-p (sh/path-join dir "src/xa_comp_mod.aln"))) dir)
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
@@ -150,7 +150,7 @@
                       (do-x64 (or (equal arch "x64") (equal arch "both")))
                       (do-a64 (or (equal arch "a64") (equal arch "both"))))
                  (write-file emit-src
-                   (bytes-concat (list (read-file (sh/path-join root "src/xa_compiler_all.aln")) "\n"
+                   (bytes-concat (list (read-file (sh/path-join root "build/xa_compiler_all.aln")) "\n"
                                        (read-file (sh/path-join root "tools/crypto/mldsa65_leaf.aln")) "\n")))
                  (let* ((ok-build (run-ok (list compiler "--call" "xa-compile-air-m4b-elf-packed"
                                                 "--aln-file-arg" emit-src "--out-elf" emit-exe)

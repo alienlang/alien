@@ -2862,7 +2862,7 @@
         (if (not (equal tmp-src "")) (sys-exec (list "/bin/rm" "-f" "--" tmp-src) "") nil)
         (if (not (equal tmp-bin "")) (sys-exec (list "/bin/rm" "-f" "--" tmp-bin) "") nil)
         (cat "Regress: failed to create temp files under " bdir))
-      (let* ((files (xat-rg-prefix-paths repo (cons "src/xa_compiler_all.aln" (xat-rg-selftest-modules))))
+      (let* ((files (xat-rg-prefix-paths repo (cons "build/xa_compiler_all.aln" (xat-rg-selftest-modules))))
              (_w (write-file tmp-src (xat-rg-concat-files files nil)))
              (res (sys-exec (list comp "--call" "xa-compile-air-m4b-elf-packed"
                                   "--aln-file-arg" tmp-src "--out-elf" tmp-bin) "")))
@@ -2898,7 +2898,7 @@
               (st (if (eq (at st-r 0) 'ok) (at st-r 1) nil))
               (exec-p (and (not (null st)) (not (nth 3 st)) (not (fx= (fxand (nth 2 st) 73) 0))))
               (bin-mt (if exec-p (nth 1 st) -1))
-              (inputs (cons comp (xat-rg-prefix-paths repo (cons "src/xa_compiler_all.aln" (xat-rg-selftest-modules)))))
+              (inputs (cons comp (xat-rg-prefix-paths repo (cons "build/xa_compiler_all.aln" (xat-rg-selftest-modules)))))
               (err
                 (if (and (fx> bin-mt 0) (xat-rg-inputs-older-p inputs bin-mt))
                   ""

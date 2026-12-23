@@ -718,7 +718,7 @@
                 (vmm-o (sh/path-join ktd "stage1_vmm.o"))
                 (vmm-bin (sh/path-join ktd "stage1_vmm"))
                 (_w (write-file emit-src
-                      (bytes-concat (list (read-file (sh/path-join root "src/xa_compiler_all.aln")) "\n"
+                      (bytes-concat (list (read-file (sh/path-join root "build/xa_compiler_all.aln")) "\n"
                                           (read-file (sh/path-join root "tests/alien_s_os_selftest.aln")) "\n"
                                           (read-file (sh/path-join root "bench/alien_os/kvm/kvm_os_inline.aln")) "\n"
                                           (read-file (sh/path-join root "bench/alien_os/kvm/kvm_os_kernels.aln")) "\n"

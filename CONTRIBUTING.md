@@ -29,7 +29,7 @@ Apache-2.0:
 - Mouhamadou Tidiane El Bachir Diop (`@diopisemou`):
   - PR `#6` (commit `5c087c4193`; file: `tests/run_alienfs_extensions_test.aln`)
   - PR `#8` (commit `31d0b79545`; files: `docs/designs/media/alien-mobile-media-w6-addendum.md`,
-    `src/{xa_be_a64_prog_b.aln,xa_be_x64_api_b.aln,xa_comp_mod_b.aln,xa_compiler_all.aln}`,
+    `src/{xa_be_a64_prog_b.aln,xa_be_x64_api_b.aln,xa_comp_mod_b.aln}`,
     `tools/self_test/xa_st_phases18plus.aln`)
   - PR `#9` (commit `f61364a0af`; files: `lib/csv.aln`, `tests/stdlib/formats/csv_test.aln`)
 
@@ -75,7 +75,7 @@ proprietary, confidential, or employer-internal code, paths, or identifiers.
   - Run `make test-quick` (or the relevant subsystem test suite) and `make check`
     for broader changes.
   - When modifying compiler modules under `src/xa_*.aln`, keep Stage-0
-    compliance, regenerate `src/xa_compiler_all.aln` (`make assemble`), and
+    compliance, regenerate `build/xa_compiler_all.aln` (`make assemble`), and
     verify the Stage-2 == Stage-3 fixed point.
   - Run `make check-pre-push` to verify formatting, link hygiene, and repo
     guardrails.

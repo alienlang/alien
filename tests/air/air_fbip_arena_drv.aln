@@ -1,4 +1,4 @@
-;;; air_fbip_arena_drv.aln -- test-only driver appended to src/xa_compiler_all.aln by tests/run_air_m4b_selftest.aln
+;;; air_fbip_arena_drv.aln -- test-only driver appended to build/xa_compiler_all.aln by tests/run_air_m4b_selftest.aln
 ;;; (never part of the shipped compiler). It compiles a one-function AIR-H module (a `main` that replaces the stub
 ;;; program's `main`) into an x86-64 ELF, so runtime routines can be driven by AIR facts that Alien source cannot express
 ;;; (e.g. h.map.put.reuse on an h.arena.exit result).

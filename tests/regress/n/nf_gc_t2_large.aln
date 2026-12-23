@@ -3,7 +3,7 @@
 ;; JIT-compiling 25 helpers. The runtime once sent it to old-gen and sized the major-GC to-space for 4 x 60 MiB,
 ;; doubling 96 -> 384 MiB while old space was still mapped: mmap failed (rt_gc_oom). The JIT and the isolated worker
 ;; exist only in a compiler binary, so this drives build/alien-compiler's JIT and an AOT build of
-;; src/xa_compiler_all.aln plus the driver, each running the same probes.
+;; build/xa_compiler_all.aln plus the driver, each running the same probes.
 ;; Driver source: 25 heavy helpers plus a main that touches a fresh mb-MiB u8-vec, run in xa-jit-sandbox-isolated.
 (def t2l-driver-src ()
   (string-join
@@ -41,7 +41,7 @@
          (bin (cat "/tmp/alien_nf_gc_t2_aot_" stamp))
          (_w (write-file drv (t2l-driver-src)))
          (jit (t2l-exec (list "./build/alien-compiler" "--jit-aln" drv "--call" "t2l-run")))
-         (_f (write-file full (cat (read-file "src/xa_compiler_all.aln") "\n" (t2l-driver-src))))
+         (_f (write-file full (cat (read-file "build/xa_compiler_all.aln") "\n" (t2l-driver-src))))
          (built (t2l-exec (list "./build/alien" "--file" full "--bin" bin)))
          (aot (t2l-exec (list bin "--call" "t2l-run")))
          (_u1 (sys-unlink drv))

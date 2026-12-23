@@ -560,7 +560,7 @@
          (unit-src (cat tmp "/rt2_unit.aln"))
          (unit-bin (cat tmp "/rt2_unit_bin"))
          (_wu (write-file unit-src
-                (cat (read-file "src/xa_compiler_all.aln")
+                (cat (read-file "build/xa_compiler_all.aln")
                      "\n(def main () (!io !try)\n"
                      "  (let* ((local-m (put (map) \"loc_fn\" (xa-obj-mk-sym \"loc_fn\" 'text 64 0 'func)))\n"
                      "         (r (xa-obj-mk-treloc 8 'x64-plt32 'text \"loc_fn\" 0 12))\n"

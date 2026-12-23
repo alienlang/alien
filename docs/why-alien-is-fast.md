@@ -43,7 +43,7 @@ Immutability alone would still pay copy overhead on container updates. Alien clo
 
 ### One Compact Self-Hosted Compiler, Direct Machine Code, Zero External Toolchain
 
-Alien compiles itself and user programs through a single modular self-hosted compiler (assembled into [`xa_compiler_all.aln`](../src/xa_compiler_all.aln); see [`internals.md`](internals.md) for the live module inventory) with **zero LLVM, GCC, `as`, `ld`, or `libc` dependencies**:
+Alien compiles itself and user programs through a single modular self-hosted compiler (assembled into `build/xa_compiler_all.aln`; see [`internals.md`](internals.md) for the live module inventory) with **zero LLVM, GCC, `as`, `ld`, or `libc` dependencies**:
 
 - **Direct multi-target emission ([`multi-target.md`](multi-target.md)):** One pipeline (`AST -> AIR-H -> AIR-L -> target MIR -> raw machine bytes`) emits static Linux ELF64, relocatable ELF64, Apple Mach-O 64, Win64 COFF64, WebAssembly (`wasm32`), authenticated `XAO7`/`XAO8` objects, and in-process W^X JIT buffers directly.
 - **Preassembled x86-64 runtime template shards ([`xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln)):** Runtime routines link directly as preassembled machine-code shards instead of being re-lowered on every compile.
