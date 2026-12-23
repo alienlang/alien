@@ -1327,7 +1327,7 @@ build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
 
 .PHONY: alien-dev test-dev-studio
 alien-dev: build/alien-dev
-DEV_STUDIO_DEPS := tools/alien_dev.aln $(wildcard lib/*.aln lib/touch/*.aln lib/game/*.aln lib/browser/*.aln lib/db_mobile/*.aln lib/ml/*.aln) build/alien build/alien-compiler
+DEV_STUDIO_DEPS := tools/alien_dev.aln $(wildcard lib/*.aln lib/devtools/*.aln lib/touch/*.aln lib/game/*.aln lib/browser/*.aln lib/db_mobile/*.aln lib/ml/*.aln) build/alien build/alien-compiler
 build/alien-dev: $(DEV_STUDIO_DEPS)
 	build/alien --acr -O2 --lib-dir lib --file tools/alien_dev.aln --out-elf $@
 

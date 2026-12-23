@@ -1,4 +1,4 @@
-;;; tests/core/prop_test.aln -- Pure regression suite for lib/prop.aln (run with --caps none --strict-types)
+;;; tests/core/prop_test.aln -- Pure regression suite for lib/devtools/prop.aln (run with --caps none --strict-types)
 ;;;
 ;;; Covers the SplitMix64 reference vectors, uniform draws, every generator's range and edge-case weighting, shrink
 ;;; trees (integer, list, pair, bind, filter), UTF-8 helpers, S-expression rendering, the runner (pass, fail,
@@ -7,7 +7,7 @@
 ;;; Prints "PROP_TESTS_PASSED <digest>" when every check holds (digest: SHA-256 prefix of rendered reports and
 ;;; samples, equal in every execution mode), otherwise "FAIL: <labels>".
 
-(import prop :as p)
+(import devtools.prop :as p)
 
 ;; Adds label to the failure list unless the check holds.
 (def- check ((label str) (ok-p bool) (fails (list str))) -> (list str)

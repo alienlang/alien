@@ -18,8 +18,8 @@
 (import base64 :as b64)
 (import acr_supervisor :as sup)
 (import touch.devtools :as dt)
-(import dev_studio_lint :as lint)
-(import dev_studio_session :as ds)
+(import devtools.dev_studio_lint :as lint)
+(import devtools.dev_studio_session :as ds)
 
 ;; Maximum source or replay tape file size read by CLI/daemon (4 MiB).
 (def- MAX-FILE-BYTES () -> i64 4194304)

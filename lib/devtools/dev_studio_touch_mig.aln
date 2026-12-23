@@ -1,8 +1,8 @@
-;;; lib/dev_studio_touch_mig.aln -- Pure-Alien O(V+E) Tarjan coinductive Touch schema index & equivalence.
-;;; Split from lib/dev_studio_touch.aln to keep every pure module well below the 2,000 LOC cap with full docblocks.
+;;; lib/devtools/dev_studio_touch_mig.aln -- Pure-Alien O(V+E) Tarjan coinductive Touch schema index & equivalence.
+;;; Split from lib/devtools/dev_studio_touch.aln to keep every pure module well below the 2,000 LOC cap with full docblocks.
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 
-(module dev_studio_touch_mig
+(module devtools.dev_studio_touch_mig
   (import touch.fe :as fe)
   (export SchemaIdx schemaidx-ot-map schemaidx-nt-map schemaidx-oct-id schemaidx-nct-nm
           build-schema-idx mir-schema-identical? mirtype-equiv?)

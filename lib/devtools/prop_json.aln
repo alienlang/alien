@@ -1,15 +1,15 @@
-;;; lib/prop_json.aln -- JSON encoding of prop reports through sjson
+;;; lib/devtools/prop_json.aln -- JSON encoding of prop reports through sjson
 ;;; Usage:
-;;;   (import prop_json :as pj)
+;;;   (import devtools.prop_json :as pj)
 ;;;   (print (pj/prop-format-suite-json reports))
 ;;;   Compile with: build/alien --lib-dir lib --caps none --file app.aln ...
 ;;;
-;;; Pure (`--caps none`). Kept apart from prop because sjson holds gradual JSON values, which
+;;; Pure (`--caps none`). Kept apart from devtools.prop because sjson holds gradual JSON values, which
 ;;; `--strict-types` rejects. Shown counterexamples are made valid UTF-8 first (invalid bytes become \xNN text), since
 ;;; sjson refuses to encode invalid UTF-8.
 
-(module prop_json
-  (import prop :as p)
+(module devtools.prop_json
+  (import devtools.prop :as p)
   (import sjson :as j)
   (export prop-report-json-value prop-suite-json-value prop-format-report-json prop-format-suite-json)
 
