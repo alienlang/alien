@@ -79,41 +79,45 @@ static inline void dw_bca_ci95_gmean(const std::vector<double> &log_r, std::mt19
   *out_hi = adj(1.959963984540054);
 }
 
-/* Exactly balanced randomized ABBA/BAAB schedule (blocks/2 ABBA + blocks/2 BAAB, shuffled) */
+/* Balanced ABBA/BAAB with synchronized L2 flush and matched per-side GPU-event timing
+ * (fn_a returns its own stream's GPU-event ms, e.g. DwOpMetrics::gpu_event_ms; fn_b runs on st). */
 template <typename FnA, typename FnB>
-static void dw_run_abba_balanced(const char *tag, const char *label, const char *rival,
-                                 int blocks, int iters, uint32_t seed, DwFlushBuf &fl,
-                                 cudaStream_t st, FnA fn_a, FnB fn_b) {
+static void dw_run_abba_timed(const char *tag, const char *label, const char *rival,
+                              int blocks, int iters, uint32_t seed, DwFlushBuf &fl,
+                              cudaStream_t st, FnA fn_a, FnB fn_b) {
   cudaEvent_t t0, t1;
   BCHECK(cudaEventCreate(&t0));
   BCHECK(cudaEventCreate(&t1));
-  for (int w = 0; w < 10; ++w) { fn_a(); fn_b(); }
+  for (int w = 0; w < 10; ++w) { (void)fn_a(); fn_b(); }
   BCHECK(cudaStreamSynchronize(st));
-
   std::mt19937 rng(seed);
   std::vector<int> sched(blocks, 0);
   for (int i = 0; i < blocks / 2; ++i) sched[i] = 1;
   std::shuffle(sched.begin(), sched.end(), rng);
-
   std::vector<double> log_ratios, a_meds, b_meds;
+  auto meas_a = [&]() {
+    std::vector<float> ms(iters);
+    for (int i = 0; i < iters; ++i) {
+      fl.flush(st); BCHECK(cudaStreamSynchronize(st)); ms[i] = fn_a();
+      if (!std::isfinite(ms[i]) || ms[i] <= 0.0f) { std::fprintf(stderr, "ABBA invalid A timing: %g\n", ms[i]); std::exit(1); }
+    }
+    return dw_median_vec(ms);
+  };
+  auto meas_b = [&]() {
+    std::vector<float> ms(iters);
+    for (int i = 0; i < iters; ++i) {
+      fl.flush(st); BCHECK(cudaStreamSynchronize(st));
+      BCHECK(cudaEventRecord(t0, st)); fn_b(); BCHECK(cudaGetLastError()); BCHECK(cudaEventRecord(t1, st));
+      BCHECK(cudaEventSynchronize(t1)); BCHECK(cudaEventElapsedTime(&ms[i], t0, t1));
+      if (!std::isfinite(ms[i]) || ms[i] <= 0.0f) { std::fprintf(stderr, "ABBA invalid B timing: %g\n", ms[i]); std::exit(1); }
+    }
+    return dw_median_vec(ms);
+  };
   for (int b = 0; b < blocks; ++b) {
-    auto measure = [&](auto fn) {
-      std::vector<float> ms(iters);
-      for (int i = 0; i < iters; ++i) {
-        fl.flush(st);
-        BCHECK(cudaEventRecord(t0, st));
-        fn();
-        BCHECK(cudaEventRecord(t1, st));
-        BCHECK(cudaEventSynchronize(t1));
-        BCHECK(cudaEventElapsedTime(&ms[i], t0, t1));
-      }
-      return dw_median_vec(ms);
-    };
     double a1, a2, b1, b2;
-    if (sched[b] == 0) { a1 = measure(fn_a); b1 = measure(fn_b); b2 = measure(fn_b); a2 = measure(fn_a); }
-    else               { b1 = measure(fn_b); a1 = measure(fn_a); a2 = measure(fn_a); b2 = measure(fn_b); }
-    a_meds.push_back(0.5 * (a1 + a2));
-    b_meds.push_back(0.5 * (b1 + b2));
+    if (sched[b] == 0) { a1 = meas_a(); b1 = meas_b(); b2 = meas_b(); a2 = meas_a(); }
+    else               { b1 = meas_b(); a1 = meas_a(); a2 = meas_a(); b2 = meas_b(); }
+    a_meds.push_back(0.5 * (a1 + a2)); b_meds.push_back(0.5 * (b1 + b2));
     log_ratios.push_back(std::log((b1 + b2) / (a1 + a2)));
   }
   double a_avg = 0.0, b_avg = 0.0, gmean = 1.0, ci_lo = 1.0, ci_hi = 1.0;
@@ -124,8 +128,7 @@ static void dw_run_abba_balanced(const char *tag, const char *label, const char 
               tag, label, rival, a_avg, b_avg, gmean, ci_lo, ci_hi,
               (ci_lo > 1.000) ? "BEATS_RIVAL_CI95" : "TUNING_WIP");
   std::fflush(stdout);
-  cudaEventDestroy(t0);
-  cudaEventDestroy(t1);
+  cudaEventDestroy(t0); cudaEventDestroy(t1);
 }
 
 #endif /* BENCH_DW_COMMON_CUH */

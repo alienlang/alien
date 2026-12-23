@@ -1,0 +1,766 @@
+;;; ext/ml/dw_gpu/dw_ops_vec.aln -- Pure-Alien Vector Search Operators (Exact, IVF-PQ, CAGRA/HNSW).
+;;;
+;;; Zero runtime heap allocations (Gate Z certified). Every function <= 150 LOC.
+
+(module dw_ops_vec
+  (import dw_cuda_ffi :as cu)
+  (import dw_state :as st)
+  (export dw-vec-upload-common dw-vec-upload-aux-fp32 dw-vec-download-results-impl
+          dw-vec-exact-search-impl dw-vec-ivfpq-load-prebuilt-impl dw-vec-ivfpq-build-impl
+          dw-vec-ivfpq-search-impl dw-vec-graph-load-impl dw-vec-graph-search-impl)
+
+  ;; ============================================================================
+  ;; 1. Vector Upload / Auxiliary FP32 Upload / Download Results
+  ;; ============================================================================
+  (def- check-scales ((sc int) (i i64) (cnt i64)) -> bool !ffi
+    (cond
+      ((fx>= i cnt) t)
+      ((st/dw-validate-scale-f32 (ffi-read-f32 sc (fx* i 4)))
+       (check-scales sc (fx+ i 1) cnt))
+      (t nil)))
+
+  ;; Stage per-row FP32 quantization scales into pinned memory (or 1.0f defaults).
+  (def- fill-pin-scales ((pin int) (sc int) (needs bool) (sc-cnt i64) (done i64) (i i64) (ch i64)) -> i64 !ffi
+    (if (fx>= i ch) 0
+      (let ((v (if needs (ffi-read-f32 sc (fx* (if (fx= sc-cnt 1) 0 (fx+ done i)) 4)) 1.0)))
+        (ffi-write-f32 pin (fx* i 4) v)
+        (fill-pin-scales pin sc needs sc-cnt done (fx+ i 1) ch))))
+
+  ;; Stream per-row quantization scales to R2 in pinned staging chunks.
+  (def- upload-scales-loop ((e int) (dst-sc int) (sc int) (needs bool) (sc-cnt i64)
+                            (done i64) (cnt i64) (capf i64) (sh int)) -> i64 !ffi
+    (if (fx>= done cnt) 0
+      (let* ((rem (fx- cnt done))
+             (ch (if (fx< rem capf) rem capf))
+             (pin (ffi-read-u64 e 560)))
+        (fill-pin-scales pin sc needs sc-cnt done 0 ch)
+        (let* ((r0 (cu/cu-htod-async (+ dst-sc (* done 4)) pin (* ch 4) sh))
+               (r1 (if (fx= r0 0) (cu/cu-stream-sync sh) r0)))
+          (if (not (fx= r1 0)) r1
+            (upload-scales-loop e dst-sc sc needs sc-cnt (fx+ done ch) cnt capf sh))))))
+
+  ;; Upload base or query vectors (2D pitched DMA), scales, and norms under op_mu.
+  (def- upload-vec-locked ((e int) (is-q i64) (hptr int) (cnt i64) (dim i64) (stride i64)
+                           (dt i64) (sc-opt int) (sc-cnt i64) (needs bool)) -> i64 !ffi
+    (cond
+      ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+      ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+      (t
+       (let* ((vp (st/dw-fill-vec-ptrs e))
+              (vm (+ e 35160))
+              (eb (st/dw-dtype-bytes dt))
+              (dpad (st/dw-align-up dim (fx/ 16 eb)))
+              (f (if (fx= is-q 1) (+ vm 184) (+ vm 160)))
+              (dv (ffi-read-u64 vp (if (fx= is-q 1) 0 56)))
+              (dn (ffi-read-u64 vp (if (fx= is-q 1) 16 72)))
+              (dsc (ffi-read-u64 vp (if (fx= is-q 1) 24 80)))
+              (dn2 (ffi-read-u64 vp (if (fx= is-q 1) 32 88)))
+              (sh (ffi-read-u64 e 616)))
+         (if (fx= is-q 1)
+           (progn (ffi-write-i32 vm 4 0) (ffi-write-i32 vm 12 0)
+                  (ffi-write-u64 vm 104 (+ (ffi-read-u64 vm 104) 1)) 0)
+           (progn (ffi-write-i32 vm 0 0) (ffi-write-i32 vm 8 0)
+                  (ffi-write-i32 vm 16 0) (ffi-write-i32 vm 20 0)
+                  (ffi-write-u64 vm 96 (+ (ffi-read-u64 vm 96) 1)) 0))
+         (let* ((r0 (st/dw-fence-wait-writer sh f))
+                (r1
+                  (if (or (not (fx= r0 0)) (fx= cnt 0))
+                    r0
+                    (let* ((drb (* dpad eb))
+                           (srb (* stride eb))
+                           (a0 (cu/cu-memset-async dv 0 (* cnt drb) sh))
+                           (a1
+                             (cond
+                               ((not (fx= a0 0)) a0)
+                               ((and (= drb srb) (= dim dpad))
+                                (cu/cu-htod-async dv hptr (* cnt drb) sh))
+                               (t
+                                (st/dw-memcpy2d-h2d-async e dv drb hptr srb (* dim eb) cnt sh))))
+                           (capf (fx/ (ffi-read-i64 e 600) 4))
+                           (a2 (if (fx= a1 0) (upload-scales-loop e dsc sc-opt needs sc-cnt 0 cnt capf sh) a1)))
+                      (if (not (fx= a2 0)) a2
+                        (let ((gr (fx/ (fx+ cnt 7) 8)))
+                          (st/dw-karg-u64 e 0 dv) (st/dw-karg-u64 e 1 dsc)
+                          (st/dw-karg-u64 e 2 dn) (st/dw-karg-u64 e 3 dn2)
+                          (st/dw-karg-u32 e 4 cnt) (st/dw-karg-u32 e 5 dim)
+                          (st/dw-karg-u32 e 6 dpad) (st/dw-karg-u32 e 7 dt) (st/dw-karg-u32 e 8 0)
+                          (st/dw-klaunch e 4 gr 1 256 sh))))))
+                (r2 (if (fx= r1 0) (st/dw-fence-record-writer sh f) r1))
+                (r3 (let ((se (cu/cu-stream-sync sh))) (if (fx= r2 0) se r2))))
+           (st/dw-eng-ctx-leave e)
+           (if (not (fx= r3 0))
+             (progn (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+             (progn
+               (if (fx= is-q 1)
+                 (progn (ffi-write-i32 vm 4 1) (ffi-write-i32 vm 36 cnt) (ffi-write-i32 vm 40 dim) 0)
+                 (progn (ffi-write-i32 vm 0 1) (ffi-write-i32 vm 28 cnt) (ffi-write-i32 vm 32 dim) 0))
+               (cu/DW_OK))))))))
+
+  ;; Validate vector upload parameters, host finiteness/quant bounds, and dispatch upload-vec-locked.
+  (def dw-vec-upload-common ((e int) (is-q i64) (hptr int) (hbytes int) (cnt i64) (dim i64)
+                             (stride i64) (dt i64) (sc-opt int) (sc-cnt i64)) -> i64 !ffi
+    (if (or (= e 0) (fx= (st/dw-eng-cfg-u32 e 48) 0)
+            (not (fx= dt (st/dw-eng-cfg-u32 e 48))) (fx< dim 1) (fx> dim (st/dw-eng-cfg-u32 e 44))
+            (fx< stride dim))
+      (cu/DW_ERR_INVALID_ARG)
+      (let* ((mcnt (st/dw-eng-cfg-u32 e (if (fx= is-q 1) 52 40)))
+             (eb (st/dw-dtype-bytes dt))
+             (need (* (* cnt stride) eb))
+             (needs (or (fx= dt 9) (fx= dt 11))))
+        (cond
+          ((or (fx= mcnt 0) (fx> cnt mcnt) (and (fx> cnt 0) (or (= hptr 0) (< hbytes need))))
+           (cu/DW_ERR_INVALID_ARG))
+          ((and needs (fx> cnt 0)
+                (or (= sc-opt 0) (and (not (fx= sc-cnt cnt)) (not (fx= sc-cnt 1)))
+                    (not (check-scales sc-opt 0 sc-cnt))))
+           (cu/DW_ERR_INVALID_ARG))
+          ((and (not needs) (not (= sc-opt 0))) (cu/DW_ERR_INVALID_ARG))
+          ((not (fx= (st/dw-validate-quant-host-elems hptr cnt dim stride dt) 0)) (cu/DW_ERR_INVALID_ARG))
+          (t (cu/c-mu-lock e)
+             (let ((rc (upload-vec-locked e is-q hptr cnt dim stride dt sc-opt sc-cnt needs)))
+               (cu/c-mu-unlock e) rc))))))
+
+  ;; Verify all FP32 auxiliary rerank elements are finite.
+  (def- check-f32-finite ((ptr int) (r i64) (cnt i64) (c i64) (dim i64) (stride i64)) -> bool !ffi
+    (cond
+      ((fx>= r cnt) t)
+      ((fx>= c dim) (check-f32-finite ptr (fx+ r 1) cnt 0 dim stride))
+      (t (let ((v (ffi-read-f32 ptr (fx* (fx+ (fx* r stride) c) 4))))
+           (if (and (f64= v v) (f64= (- v v) 0.0)) (check-f32-finite ptr r cnt (fx+ c 1) dim stride) nil)))))
+
+  ;; Upload auxiliary FP32 base or query vectors for exact/IVF/graph reranking.
+  (def dw-vec-upload-aux-fp32 ((e int) (is-q i64) (hf int) (hb int) (cnt i64) (dim i64) (stride i64)) -> i64 !ffi
+    (if (or (= e 0) (fx= (st/dw-eng-cfg-u32 e 100) 0) (fx< stride dim)
+            (and (fx> cnt 0) (or (= hf 0) (< hb (* (* cnt stride) 4)))))
+      (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let* ((vm (+ e 35160))
+               (pok (ffi-read-u32 vm (if (fx= is-q 1) 4 0)))
+               (ecnt (ffi-read-u32 vm (if (fx= is-q 1) 36 28)))
+               (edim (ffi-read-u32 vm (if (fx= is-q 1) 40 32)))
+               (rc
+                 (cond
+                   ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+                   ((or (fx= pok 0) (not (fx= cnt ecnt)) (not (fx= dim edim))) (cu/DW_ERR_INVALID_ARG))
+                   ((and (not (fx= (st/dw-eng-cfg-u32 e 48) 5)) (not (check-f32-finite hf 0 cnt 0 dim stride)))
+                    (cu/DW_ERR_INVALID_ARG))
+                   ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                   (t
+                    (let* ((vp (st/dw-fill-vec-ptrs e)) (df (st/dw-align-up dim 4))
+                           (dst (ffi-read-u64 vp (if (fx= is-q 1) 8 64)))
+                           (f (if (fx= is-q 1) (+ vm 184) (+ vm 160)))
+                           (sh (ffi-read-u64 e 616))
+                           (r0 (st/dw-fence-wait-writer sh f))
+                           (r1 (if (or (not (fx= r0 0)) (fx= cnt 0)) r0
+                                 (let ((a0 (cu/cu-memset-async dst 0 (* (* cnt df) 4) sh)))
+                                   (if (fx= a0 0)
+                                     (st/dw-memcpy2d-h2d-async e dst (* df 4) hf (* stride 4) (* dim 4) cnt sh) a0))))
+                           (r2 (if (fx= r1 0) (st/dw-fence-record-writer sh f) r1))
+                           (r3 (let ((se (cu/cu-stream-sync sh))) (if (fx= r2 0) se r2))))
+                      (st/dw-eng-ctx-leave e)
+                      (if (not (fx= r3 0)) (progn (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                        (progn
+                          (if (fx= is-q 1)
+                            (progn (ffi-write-i32 vm 12 1) (ffi-write-u64 vm 120 (ffi-read-u64 vm 104)) 0)
+                            (progn (ffi-write-i32 vm 8 1) (ffi-write-u64 vm 112 (ffi-read-u64 vm 96)) 0))
+                          (cu/DW_OK))))))))
+          (cu/c-mu-unlock e) rc))))
+
+  ;; Download last vector search distances and IDs from R2 to host buffers.
+  (def dw-vec-download-results-impl ((e int) (hd int) (dcap int) (hi int) (icap int) (oq int) (ok int)) -> i64 !ffi
+    (if (or (= e 0) (= hd 0) (= hi 0)) (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let* ((vm (+ e 35160))
+               (lq (ffi-read-u32 vm 44)) (lk (ffi-read-u32 vm 48)) (need (* lq lk))
+               (rc
+                 (cond
+                   ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+                   ((fx= (ffi-read-u32 vm 24) 0) (cu/DW_ERR_INVALID_ARG))
+                   ((or (< dcap need) (< icap need)) (cu/DW_ERR_OUT_CAPACITY))
+                   ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                   (t
+                    (let* ((vp (st/dw-fill-vec-ptrs e)) (sd (ffi-read-u64 e 624))
+                           (r0 (st/dw-fence-wait-reader sd (+ vm 208)))
+                           (r1 (if (or (not (fx= r0 0)) (= need 0)) r0
+                                 (let ((a0 (cu/cu-dtoh-async hd (ffi-read-u64 vp 40) (* need 4) sd)))
+                                   (if (fx= a0 0) (cu/cu-dtoh-async hi (ffi-read-u64 vp 48) (* need 4) sd) a0))))
+                           (r2 (if (fx= r1 0) (st/dw-fence-record-reader sd (+ vm 208) 1) r1))
+                           (r3 (let ((se (cu/cu-stream-sync sd))) (if (fx= r2 0) se r2))))
+                      (st/dw-eng-ctx-leave e)
+                      (if (not (fx= r3 0)) (progn (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                        (progn
+                          (if (not (= oq 0)) (ffi-write-i32 oq 0 lq) 0)
+                          (if (not (= ok 0)) (ffi-write-i32 ok 0 lk) 0)
+                          (cu/DW_OK))))))))
+          (cu/c-mu-unlock e) rc))))
+
+  ;; ============================================================================
+  ;; 2. Exact Vector Search
+  ;; ============================================================================
+  (def- exact-search-locked ((e int) (sp int) (met int)) -> i64 !ffi
+    (let* ((vm (+ e 35160))
+           (n (ffi-read-u32 sp 8))
+           (q (ffi-read-u32 sp 12))
+           (dim (ffi-read-u32 sp 16))
+           (k (ffi-read-u32 sp 20))
+           (r (ffi-read-u32 sp 24))
+           (mt (ffi-read-u32 sp 28))
+           (pn (ffi-read-u32 sp 32))
+           (rr (ffi-read-u32 sp 36))
+           (vdt (st/dw-eng-cfg-u32 e 48)))
+      (cond
+        ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+        ((or (fx= (ffi-read-u32 vm 0) 0) (fx= (ffi-read-u32 vm 4) 0)
+             (not (fx= (ffi-read-u32 vm 32) (ffi-read-u32 vm 40)))
+             (not (fx= dim (ffi-read-u32 vm 32))) (fx< q 1) (fx> q (ffi-read-u32 vm 36))
+             (fx> n (ffi-read-u32 vm 28)) (fx< k 1) (fx> k (st/dw-eng-cfg-u32 e 56)))
+         (cu/DW_ERR_INVALID_ARG))
+        ((and (fx= rr 1) (or (fx= (st/dw-eng-cfg-u32 e 100) 0) (fx< r k) (fx> r (st/dw-eng-cfg-u32 e 60))))
+         (cu/DW_ERR_PLAN_INVALID))
+        ((and (fx= rr 1) (not (fx= vdt 5))
+              (or (fx= (ffi-read-u32 vm 8) 0) (not (= (ffi-read-u64 vm 112) (ffi-read-u64 vm 96)))
+                  (fx= (ffi-read-u32 vm 12) 0) (not (= (ffi-read-u64 vm 120) (ffi-read-u64 vm 104)))))
+         (cu/DW_ERR_INVALID_ARG))
+        ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+        (t
+         (let* ((sc (ffi-read-u64 e 608))
+                (vp (st/dw-fill-vec-ptrs e))
+                (eb (st/dw-dtype-bytes vdt))
+                (dp (st/dw-align-up dim (fx/ 16 eb)))
+                (df (st/dw-align-up dim 4))
+                (ke (if (fx= rr 1) r k))
+                (w0 (st/dw-fence-wait-reader sc (+ vm 160)))
+                (w1 (if (fx= w0 0) (st/dw-fence-wait-reader sc (+ vm 184)) w0))
+                (w2 (if (fx= w1 0) (st/dw-fence-wait-writer sc (+ vm 208)) w1))
+                (w3 (if (and (fx= w2 0) (not (= met 0))) (cu/cu-ev-rec (ffi-read-u64 e 632) sc) w2))
+                (krc
+                  (cond
+                    ((not (fx= w3 0)) w3)
+                    ((fx= n 0)
+                     (let ((qk (fx* q k)))
+                       (st/dw-karg-u64 e 0 (ffi-read-u64 vp 40)) (st/dw-karg-u64 e 1 (ffi-read-u64 vp 48))
+                       (st/dw-karg-u64 e 2 qk) (st/dw-karg-f32 e 3 (st/dw-worst-score-f32 mt)) (st/dw-karg-u32 e 4 0)
+                       (st/dw-klaunch e 30 (fx/ (fx+ qk 255) 256) 1 256 sc)))
+                    (t
+                     (let* ((sp0 (fx/ (fx+ n 1023) 1024))
+                            (szr4 (st/dw-eng-plan-u64 e 88))
+                            (rres (if (fx= rr 1) (st/dw-align256 (* (* q ke) 8)) 0))
+                            (avail (if (> szr4 rres) (- szr4 rres) 0))
+                            (persp (* (* q ke) 8))
+                            (maxsp (if (> persp 0) (/ avail persp) 64))
+                            (fast-sp (and (fx= vdt 5) (fx= mt 0) (fx= dim 128) (= dp 128)
+                                          (fx<= ke 16) (fx<= q 16)))
+                            (mps (ffi-read-i32 e 468))
+                            (waves (cond ((fx>= mps 120) 3) ((fx>= mps 80) 4) ((fx>= mps 32) 6) (t 8)))
+                            (t0 (fx* (if (fx> mps 0) mps 32) waves))
+                            (tsp
+                              (cond
+                                ((fx> t0 512) 512)
+                                ((fx< t0 64) 64)
+                                (t t0)))
+                            (capsp (cond ((and fast-sp (>= maxsp tsp)) tsp)
+                                         ((and fast-sp (>= maxsp 256)) 256)
+                                         ((and fast-sp (>= maxsp 128)) 128)
+                                         (t 64)))
+                            (spn (cond ((fx< sp0 1) 1) ((fx> sp0 capsp) capsp) (t sp0)))
+                            (parts (st/dw-r4-ptr e))
+                            (mrp (+ parts (st/dw-align256 (* (* (* q spn) ke) 8)))))
+                       (st/dw-karg-u64 e 0 (ffi-read-u64 vp 0))
+                       (st/dw-karg-u64 e 1 (ffi-read-u64 vp 16))
+                       (st/dw-karg-u64 e 2 (ffi-read-u64 vp 24))
+                       (st/dw-karg-u64 e 3 (ffi-read-u64 vp 32))
+                       (st/dw-karg-u64 e 4 (ffi-read-u64 vp 56))
+                       (st/dw-karg-u64 e 5 (ffi-read-u64 vp 72))
+                       (st/dw-karg-u64 e 6 (ffi-read-u64 vp 80))
+                       (st/dw-karg-u64 e 7 (ffi-read-u64 vp 88))
+                       (st/dw-karg-u32 e 8 n)
+                       (st/dw-karg-u32 e 9 q)
+                       (st/dw-karg-u32 e 10 dim)
+                       (st/dw-karg-u32 e 11 dp)
+                       (st/dw-karg-u32 e 12 ke)
+                       (st/dw-karg-u32 e 13 vdt)
+                       (st/dw-karg-u32 e 14 mt)
+                       (st/dw-karg-u32 e 15 pn)
+                       (st/dw-karg-u32 e 16 spn)
+                       (st/dw-karg-u64 e 17 parts)
+                       (st/dw-karg-u64 e 18 0)
+                       (st/dw-karg-u32 e 19 0)
+                       (let ((a0 (st/dw-klaunch e 31 q spn 256 sc)))
+                         (cond
+                           ((not (fx= a0 0)) a0)
+                           ((fx= rr 0)
+                            (progn
+                              (st/dw-karg-u64 e 0 parts) (st/dw-karg-u32 e 1 q) (st/dw-karg-u32 e 2 spn)
+                              (st/dw-karg-u32 e 3 ke) (st/dw-karg-u32 e 4 k) (st/dw-karg-u32 e 5 mt)
+                              (st/dw-karg-u64 e 6 0) (st/dw-karg-u64 e 7 (ffi-read-u64 vp 40))
+                              (st/dw-karg-u64 e 8 (ffi-read-u64 vp 48)) (st/dw-karg-u32 e 9 0)
+                              (st/dw-klaunch e 32 q 1 256 sc)))
+                           (t
+                            (progn
+                              (st/dw-karg-u64 e 0 parts) (st/dw-karg-u32 e 1 q) (st/dw-karg-u32 e 2 spn)
+                              (st/dw-karg-u32 e 3 ke) (st/dw-karg-u32 e 4 ke) (st/dw-karg-u32 e 5 mt)
+                              (st/dw-karg-u64 e 6 mrp) (st/dw-karg-u64 e 7 0) (st/dw-karg-u64 e 8 0)
+                              (st/dw-karg-u32 e 9 0)
+                              (let ((a1 (st/dw-klaunch e 32 q 1 256 sc)))
+                                (if (not (fx= a1 0)) a1
+                                  (let ((qf (ffi-read-u64 vp (if (fx= vdt 5) 0 8)))
+                                        (bf (ffi-read-u64 vp (if (fx= vdt 5) 56 64))))
+                                    (st/dw-karg-u64 e 0 qf) (st/dw-karg-u64 e 1 bf) (st/dw-karg-u64 e 2 mrp)
+                                    (st/dw-karg-u32 e 3 q) (st/dw-karg-u32 e 4 dim) (st/dw-karg-u32 e 5 df)
+                                    (st/dw-karg-u32 e 6 ke) (st/dw-karg-u32 e 7 k) (st/dw-karg-u32 e 8 mt)
+                                    (st/dw-karg-u32 e 9 pn) (st/dw-karg-u64 e 10 (ffi-read-u64 vp 40))
+                                    (st/dw-karg-u64 e 11 (ffi-read-u64 vp 48)) (st/dw-karg-u32 e 12 0)
+                                    (st/dw-klaunch e 33 q 1 256 sc))))))))))))
+                (f0 (if (and (fx= krc 0) (not (= met 0))) (cu/cu-ev-rec (ffi-read-u64 e 640) sc) krc))
+                (f1 (if (fx= f0 0) (st/dw-fence-record-reader sc (+ vm 160) 0) f0))
+                (f2 (if (fx= f1 0) (st/dw-fence-record-reader sc (+ vm 184) 0) f1))
+                (f3 (if (fx= f2 0) (st/dw-fence-record-writer sc (+ vm 208)) f2))
+                (f4 (if (fx= f3 0) (cu/cu-stream-sync sc) f3)))
+           (if (not (fx= f4 0))
+             (progn (st/dw-eng-poison! e) (st/dw-eng-ctx-leave e) (cu/DW_ERR_CUDA))
+             (progn
+               (ffi-write-i32 vm 24 1) (ffi-write-i32 vm 44 q) (ffi-write-i32 vm 48 k)
+               (st/dw-metrics-end e met (* q n) (* q k))
+               (st/dw-eng-ctx-leave e) (cu/DW_OK))))))))
+
+  ;; Validate DwVecExactSpec and dispatch exact Top-K search (split-N, merge, optional FP32 rerank).
+  (def dw-vec-exact-search-impl ((e int) (sp int) (met int)) -> i64 !ffi
+    (if (or (= e 0) (= sp 0) (not (fx= (ffi-read-u32 sp 0) 1)) (not (fx= (ffi-read-u32 sp 4) 48))
+            (fx> (ffi-read-u32 sp 28) 2) (not (st/dw-is-bool (ffi-read-u32 sp 32)))
+            (not (st/dw-is-bool (ffi-read-u32 sp 36))) (not (fx= (st/dw-metrics-begin met) 0)))
+      (cu/DW_ERR_INVALID_ARG)
+      (progn (cu/c-mu-lock e) (let ((rc (exact-search-locked e sp met))) (cu/c-mu-unlock e) rc))))
+
+  ;; ============================================================================
+  ;; 3. IVF-PQ Load / Build / Search
+  ;; ============================================================================
+  (def- check-ivf-offs ((offs int) (lens int) (c i64) (nl i64)) -> bool !ffi
+    (if (fx>= c nl) t
+      (let* ((o0 (ffi-read-u32 offs (fx* c 4)))
+             (o1 (ffi-read-u32 offs (fx* (fx+ c 1) 4)))
+             (ln (ffi-read-u32 lens (fx* c 4)))
+             (ep (fxand (fx+ ln 31) -32)))
+        (if (or (< o1 o0) (not (= (- o1 o0) ep))) nil (check-ivf-offs offs lens (fx+ c 1) nl)))))
+
+  ;; Validate and upload a prebuilt IVF-PQ index (centroids, codebooks, postings) into R2.
+  (def dw-vec-ivfpq-load-prebuilt-impl
+    ((e int) (nl i64) (ms i64) (mt i64) (pn i64) (im i64)
+     (cents int) (clen int) (cbs int) (cblen int)
+     (offs int) (olen int) (lens int) (llen int)
+     (codes int) (cdlen int) (ids int) (idlen int)) -> i64 !ffi
+    (if (or (= e 0) (fx> mt 2) (not (st/dw-is-bool pn)) (and (fx= mt 2) (fx= pn 0))
+            (and (not (fx= im 0)) (not (fx= im 1)))
+            (= cents 0) (= cbs 0) (= offs 0) (= lens 0))
+      (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let* ((vm (+ e 35160)) (N (ffi-read-u32 vm 28)) (D (ffi-read-u32 vm 32))
+               (rc
+                 (cond
+                   ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+                   ((or (fx= (ffi-read-u32 vm 0) 0) (fx< nl 1) (fx> nl (st/dw-eng-cfg-u32 e 64))
+                        (fx< ms 1) (fx> ms (st/dw-eng-cfg-u32 e 68)) (not (fx= (mod D ms) 0))
+                        (not (= clen (* nl D))) (not (= cblen (* 256 D)))
+                        (not (= olen (+ nl 1))) (not (= llen nl)) (not (fx= (ffi-read-u32 offs 0) 0))
+                        (not (check-ivf-offs offs lens 0 nl)))
+                    (cu/DW_ERR_INVALID_ARG))
+                   (t
+                    (let ((tp (ffi-read-u32 offs (fx* nl 4)))
+                          (bb (+ (* (fx/ (fx+ N 31) 32) 4) 64)))
+                      (cond
+                        ((or (> tp (+ N (* 31 nl))) (not (= cdlen (* tp ms))) (not (= idlen tp))
+                             (and (> tp 0) (or (= codes 0) (= ids 0))))
+                         (cu/DW_ERR_INVALID_ARG))
+                        ((> bb (st/dw-eng-plan-u64 e 88)) (cu/DW_ERR_PLAN_INVALID))
+                        ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                        (t
+                         (let* ((vp (st/dw-fill-vec-ptrs e)) (sc (ffi-read-u64 e 608))
+                                (df (st/dw-align-up D 4))
+                                (r3 (st/dw-r3-ptr e)) (bs (st/dw-r4-ptr e)) (pout0 (ffi-read-u64 e 576)))
+                           (ffi-write-i32 vm 16 0) (ffi-write-u64 vm 128 (+ (ffi-read-u64 vm 128) 1))
+                           (let* ((a0 (st/dw-fence-wait-writer sc (+ vm 232)))
+                                  (a1 (if (fx= a0 0) (cu/cu-memset-async (ffi-read-u64 vp 96) 0 (* (* nl df) 4) sc) a0))
+                                  (a2 (if (fx= a1 0) (st/dw-memcpy2d-h2d-async e (ffi-read-u64 vp 96) (* df 4) cents (* D 4) (* D 4) nl sc) a1))
+                                  (a3 (if (fx= a2 0) (cu/cu-htod-async (ffi-read-u64 vp 104) cbs (* (* 256 D) 4) sc) a2))
+                                  (a4 (if (fx= a3 0) (cu/cu-htod-async (ffi-read-u64 vp 112) offs (* (+ nl 1) 4) sc) a3))
+                                  (a5 (if (fx= a4 0) (cu/cu-htod-async (ffi-read-u64 vp 120) lens (* nl 4) sc) a4))
+                                  (a6 (if (and (fx= a5 0) (> tp 0)) (cu/cu-htod-async (ffi-read-u64 vp 128) codes (* tp ms) sc) a5))
+                                  (a7 (if (and (fx= a6 0) (> tp 0)) (cu/cu-htod-async (ffi-read-u64 vp 136) ids (* tp 4) sc) a6))
+                                  (a8 (if (fx= a7 0) (cu/cu-memset-async bs 0 bb sc) a7))
+                                  (a9 (if (fx= a8 0) (cu/cu-memset-async (+ r3 4) 0 4 sc) a8))
+                                  (a10 (if (not (fx= a9 0)) a9
+                                         (progn
+                                           (st/dw-karg-u64 e 0 (ffi-read-u64 vp 112)) (st/dw-karg-u64 e 1 (ffi-read-u64 vp 120))
+                                           (st/dw-karg-u64 e 2 (ffi-read-u64 vp 136)) (st/dw-karg-u32 e 3 nl)
+                                           (st/dw-karg-u32 e 4 N) (st/dw-karg-u64 e 5 bs)
+                                           (st/dw-karg-u64 e 6 r3) (st/dw-karg-u32 e 7 0)
+                                           (st/dw-klaunch e 34 nl 1 256 sc))))
+                                  (a11 (if (fx= a10 0) (cu/cu-dtoh-async pout0 (+ r3 4) 4 sc) a10))
+                                  (a12 (if (fx= a11 0) (st/dw-fence-record-writer sc (+ vm 232)) a11))
+                                  (a13 (let ((se (cu/cu-stream-sync sc))) (if (fx= a12 0) se a12))))
+                             (if (not (fx= a13 0))
+                               (progn (st/dw-eng-poison! e) (st/dw-eng-ctx-leave e) (cu/DW_ERR_CUDA))
+                               (let ((derr (ffi-read-u32 pout0 0)))
+                                 (if (not (fx= derr 0))
+                                   (progn (cu/cu-memset-async (+ r3 4) 0 4 sc) (st/dw-eng-ctx-leave e) derr)
+                                   (progn
+                                     (ffi-write-i32 vm 16 1) (ffi-write-i32 vm 52 nl) (ffi-write-i32 vm 56 ms)
+                                     (ffi-write-i32 vm 60 mt) (ffi-write-i32 vm 64 pn) (ffi-write-i32 vm 68 im)
+                                     (ffi-write-u64 vm 136 (ffi-read-u64 vm 96))
+                                     (st/dw-eng-ctx-leave e) (cu/DW_OK))))))))))))))
+          (cu/c-mu-unlock e) rc))))
+
+  ;; Validate IVF-PQ on-GPU build request (returns DW_ERR_PLAN_INVALID when build is disabled).
+  (def dw-vec-ivfpq-build-impl ((e int) (nl i64) (ms i64) (pn i64)) -> i64 !ffi
+    (if (or (= e 0) (not (st/dw-is-bool pn))) (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let* ((vm (+ e 35160))
+               (rc (cond
+                     ((fx= (st/dw-eng-cfg-u32 e 104) 0) (cu/DW_ERR_PLAN_INVALID))
+                     ((or (fx= (ffi-read-u32 vm 0) 0) (fx< nl 1) (fx> nl (st/dw-eng-cfg-u32 e 64))
+                          (fx< ms 1) (fx> ms (st/dw-eng-cfg-u32 e 68))
+                          (not (fx= (mod (ffi-read-u32 vm 32) ms) 0)))
+                      (cu/DW_ERR_INVALID_ARG))
+                     (t (cu/DW_ERR_UNSUPPORTED)))))
+          (cu/c-mu-unlock e) rc))))
+
+  ;; Execute IVF-PQ coarse selection, ADC posting probe, merge, and optional FP32 rerank under op_mu.
+  (def- ivf-search-locked ((e int) (sp int) (met int)) -> i64 !ffi
+    (let* ((vm (+ e 35160))
+           (n (ffi-read-u32 sp 8)) (q (ffi-read-u32 sp 12)) (dim (ffi-read-u32 sp 16))
+           (k (ffi-read-u32 sp 20)) (r (ffi-read-u32 sp 24)) (np (ffi-read-u32 sp 28))
+           (mt (ffi-read-u32 sp 32)) (pn (ffi-read-u32 sp 36)) (rr (ffi-read-u32 sp 40))
+           (vdt (st/dw-eng-cfg-u32 e 48)))
+      (cond
+        ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+        ((or (fx= (ffi-read-u32 vm 0) 0) (fx= (ffi-read-u32 vm 4) 0) (fx= (ffi-read-u32 vm 16) 0)
+             (not (= (ffi-read-u64 vm 136) (ffi-read-u64 vm 96)))
+             (not (fx= mt (ffi-read-u32 vm 60))) (not (fx= pn (ffi-read-u32 vm 64)))
+             (and (fx= mt 2) (fx= pn 0)) (not (fx= (ffi-read-u32 vm 32) (ffi-read-u32 vm 40)))
+             (not (fx= dim (ffi-read-u32 vm 32))) (not (fx= n (ffi-read-u32 vm 28)))
+             (fx< q 1) (fx> q (ffi-read-u32 vm 36)) (fx< k 1) (fx> k (st/dw-eng-cfg-u32 e 56))
+             (fx< r k) (fx> r (st/dw-eng-cfg-u32 e 60))
+             (fx< np 1) (fx> np 256) (fx> np (ffi-read-u32 vm 52)))
+         (cu/DW_ERR_INVALID_ARG))
+        ((and (fx= rr 1) (fx= (st/dw-eng-cfg-u32 e 100) 0)) (cu/DW_ERR_PLAN_INVALID))
+        ((and (fx= rr 1) (not (fx= vdt 5))
+              (or (fx= (ffi-read-u32 vm 8) 0) (not (= (ffi-read-u64 vm 112) (ffi-read-u64 vm 96)))
+                  (fx= (ffi-read-u32 vm 12) 0) (not (= (ffi-read-u64 vm 120) (ffi-read-u64 vm 104)))))
+         (cu/DW_ERR_INVALID_ARG))
+        ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+        (t
+         (let* ((sc (ffi-read-u64 e 608)) (vp (st/dw-fill-vec-ptrs e))
+                (eb (st/dw-dtype-bytes vdt)) (dp (st/dw-align-up dim (fx/ 16 eb))) (df (st/dw-align-up dim 4))
+                (work (st/dw-r4-ptr e))
+                (a0 (st/dw-align256 (* (* q 256) 8)))
+                (a1 (st/dw-align256 (* (* (* q np) r) 8)))
+                (a2 (st/dw-align256 (* (* q r) 8)))
+                (probes work) (parts (+ work a0)) (mrp (+ parts a1)) (luts (+ mrp a2))
+                (ag0 (fx* q np)) (ag (if (fx> ag0 512) 512 ag0))
+                (w0 (st/dw-fence-wait-reader sc (+ vm 160)))
+                (w1 (if (fx= w0 0) (st/dw-fence-wait-reader sc (+ vm 184)) w0))
+                (w2 (if (fx= w1 0) (st/dw-fence-wait-reader sc (+ vm 232)) w1))
+                (w3 (if (fx= w2 0) (st/dw-fence-wait-writer sc (+ vm 208)) w2))
+                (w4 (if (and (fx= w3 0) (not (= met 0))) (cu/cu-ev-rec (ffi-read-u64 e 632) sc) w3))
+                (k0 (if (not (fx= w4 0)) w4
+                      (progn
+                        (st/dw-karg-u64 e 0 (ffi-read-u64 vp 0)) (st/dw-karg-u64 e 1 (ffi-read-u64 vp 24))
+                        (st/dw-karg-u64 e 2 (ffi-read-u64 vp 96)) (st/dw-karg-u32 e 3 q)
+                        (st/dw-karg-u32 e 4 (ffi-read-u32 vm 52)) (st/dw-karg-u32 e 5 dim)
+                        (st/dw-karg-u32 e 6 dp) (st/dw-karg-u32 e 7 df) (st/dw-karg-u32 e 8 np)
+                        (st/dw-karg-u32 e 9 vdt) (st/dw-karg-u32 e 10 mt) (st/dw-karg-u32 e 11 pn)
+                        (st/dw-karg-u64 e 12 probes) (st/dw-karg-u32 e 13 0)
+                        (st/dw-klaunch e 35 q 1 256 sc))))
+                (k1 (if (not (fx= k0 0)) k0
+                      (progn
+                        (st/dw-karg-u64 e 0 (ffi-read-u64 vp 0)) (st/dw-karg-u64 e 1 (ffi-read-u64 vp 24))
+                        (st/dw-karg-u64 e 2 (ffi-read-u64 vp 96)) (st/dw-karg-u64 e 3 (ffi-read-u64 vp 104))
+                        (st/dw-karg-u64 e 4 (ffi-read-u64 vp 112)) (st/dw-karg-u64 e 5 (ffi-read-u64 vp 120))
+                        (st/dw-karg-u64 e 6 (ffi-read-u64 vp 128)) (st/dw-karg-u64 e 7 (ffi-read-u64 vp 136))
+                        (st/dw-karg-u64 e 8 probes) (st/dw-karg-u32 e 9 q) (st/dw-karg-u32 e 10 np)
+                        (st/dw-karg-u32 e 11 dim) (st/dw-karg-u32 e 12 dp) (st/dw-karg-u32 e 13 df)
+                        (st/dw-karg-u32 e 14 (ffi-read-u32 vm 56)) (st/dw-karg-u32 e 15 r)
+                        (st/dw-karg-u32 e 16 vdt) (st/dw-karg-u32 e 17 mt)
+                        (st/dw-karg-u32 e 18 (ffi-read-u32 vm 68)) (st/dw-karg-u64 e 19 luts)
+                        (st/dw-karg-u64 e 20 parts) (st/dw-karg-u32 e 21 0)
+                        (st/dw-klaunch e 36 ag 1 256 sc))))
+                (k2 (cond
+                      ((not (fx= k1 0)) k1)
+                      ((fx= rr 0)
+                       (st/dw-karg-u64 e 0 parts) (st/dw-karg-u32 e 1 q) (st/dw-karg-u32 e 2 np)
+                       (st/dw-karg-u32 e 3 r) (st/dw-karg-u32 e 4 k) (st/dw-karg-u32 e 5 mt)
+                       (st/dw-karg-u64 e 6 0) (st/dw-karg-u64 e 7 (ffi-read-u64 vp 40))
+                       (st/dw-karg-u64 e 8 (ffi-read-u64 vp 48)) (st/dw-karg-u32 e 9 0)
+                       (st/dw-klaunch e 32 q 1 256 sc))
+                      (t
+                       (st/dw-karg-u64 e 0 parts) (st/dw-karg-u32 e 1 q) (st/dw-karg-u32 e 2 np)
+                       (st/dw-karg-u32 e 3 r) (st/dw-karg-u32 e 4 r) (st/dw-karg-u32 e 5 mt)
+                       (st/dw-karg-u64 e 6 mrp) (st/dw-karg-u64 e 7 0) (st/dw-karg-u64 e 8 0)
+                       (st/dw-karg-u32 e 9 0)
+                       (let ((m0 (st/dw-klaunch e 32 q 1 256 sc)))
+                         (if (not (fx= m0 0)) m0
+                           (let ((qf (ffi-read-u64 vp (if (fx= vdt 5) 0 8)))
+                                 (bf (ffi-read-u64 vp (if (fx= vdt 5) 56 64))))
+                             (st/dw-karg-u64 e 0 qf) (st/dw-karg-u64 e 1 bf) (st/dw-karg-u64 e 2 mrp)
+                             (st/dw-karg-u32 e 3 q) (st/dw-karg-u32 e 4 dim) (st/dw-karg-u32 e 5 df)
+                             (st/dw-karg-u32 e 6 r) (st/dw-karg-u32 e 7 k) (st/dw-karg-u32 e 8 mt)
+                             (st/dw-karg-u32 e 9 pn) (st/dw-karg-u64 e 10 (ffi-read-u64 vp 40))
+                             (st/dw-karg-u64 e 11 (ffi-read-u64 vp 48)) (st/dw-karg-u32 e 12 0)
+                             (st/dw-klaunch e 33 q 1 256 sc)))))))
+                (f0 (if (and (fx= k2 0) (not (= met 0))) (cu/cu-ev-rec (ffi-read-u64 e 640) sc) k2))
+                (f1 (if (fx= f0 0) (st/dw-fence-record-reader sc (+ vm 160) 0) f0))
+                (f2 (if (fx= f1 0) (st/dw-fence-record-reader sc (+ vm 184) 0) f1))
+                (f3 (if (fx= f2 0) (st/dw-fence-record-reader sc (+ vm 232) 0) f2))
+                (f4 (if (fx= f3 0) (st/dw-fence-record-writer sc (+ vm 208)) f3))
+                (f5 (if (fx= f4 0) (cu/cu-stream-sync sc) f4)))
+           (if (not (fx= f5 0))
+             (progn (st/dw-eng-poison! e) (st/dw-eng-ctx-leave e) (cu/DW_ERR_CUDA))
+             (progn
+               (ffi-write-i32 vm 24 1) (ffi-write-i32 vm 44 q) (ffi-write-i32 vm 48 k)
+               (st/dw-metrics-end e met (* q np) (* q k))
+               (st/dw-eng-ctx-leave e) (cu/DW_OK))))))))
+
+  ;; Validate DwIvfPqSearchSpec and dispatch locked IVF-PQ search execution.
+  (def dw-vec-ivfpq-search-impl ((e int) (sp int) (met int)) -> i64 !ffi
+    (cond
+      ((or (= e 0) (= sp 0) (not (fx= (ffi-read-u32 sp 0) 1)) (not (fx= (ffi-read-u32 sp 4) 56))
+           (fx> (ffi-read-u32 sp 32) 2) (not (st/dw-is-bool (ffi-read-u32 sp 36)))
+           (not (st/dw-is-bool (ffi-read-u32 sp 40))) (not (st/dw-is-bool (ffi-read-u32 sp 44)))
+           (not (fx= (st/dw-metrics-begin met) 0)))
+       (cu/DW_ERR_INVALID_ARG))
+      ((not (fx= (ffi-read-u32 sp 44) 0)) (cu/DW_ERR_UNSUPPORTED))
+      (t (cu/c-mu-lock e) (let ((rc (ivf-search-locked e sp met))) (cu/c-mu-unlock e) rc))))
+
+  ;; ============================================================================
+  ;; 4. Graph ANN Load & Search (Flat CAGRA + Multi-Level HNSW)
+  ;; ============================================================================
+  (def- check-adj ((adj int) (i i64) (alen i64) (nvecs i64)) -> bool !ffi
+    (if (fx>= i alen) t
+      (let ((v (ffi-read-u32 adj (fx* i 4))))
+        (if (and (not (= v 4294967295)) (>= v nvecs)) nil (check-adj adj (fx+ i 1) alen nvecs)))))
+
+  ;; Validate monotonic HNSW upper-layer level_offsets array.
+  (def- check-lo ((lo int) (ul i64) (lm i64) (nu i64)) -> bool !ffi
+    (if (fx>= ul lm) t
+      (let ((a (ffi-read-u32 lo (fx* ul 4))) (b (ffi-read-u32 lo (fx* (fx+ ul 1) 4))))
+        (if (or (> a b) (> b nu)) nil (check-lo lo (fx+ ul 1) lm nu)))))
+
+  ;; Validate HNSW upper-layer CSR row_ptr and node_id bounds.
+  (def- check-rp ((rp int) (ni int) (u i64) (nu i64) (ne i64) (N i64)) -> bool !ffi
+    (if (fx>= u nu) t
+      (let ((a (ffi-read-u32 rp (fx* u 4))) (b (ffi-read-u32 rp (fx* (fx+ u 1) 4)))
+            (id (ffi-read-u32 ni (fx* u 4))))
+        (if (or (> a b) (> b ne) (>= id N)) nil (check-rp rp ni (fx+ u 1) nu ne N)))))
+
+  ;; Validate HNSW upper-layer edge endpoints fall within current layer node range [lo, hi).
+  (def- check-edges ((ci int) (ei i64) (hi-e i64) (lo i64) (hi i64)) -> bool !ffi
+    (if (fx>= ei hi-e) t
+      (let ((v (ffi-read-u32 ci (fx* ei 4))))
+        (if (or (< v lo) (>= v hi)) nil (check-edges ci (fx+ ei 1) hi-e lo hi)))))
+
+  ;; Validate all HNSW upper-layer nodes and down-pointers at level ul.
+  (def- check-ul-nodes ((lo-arr int) (rp int) (ci int) (ni int) (dp int) (ul i64) (u i64) (lo i64) (hi i64)) -> bool !ffi
+    (if (fx>= u hi) t
+      (let* ((r0 (ffi-read-u32 rp (fx* u 4))) (r1 (ffi-read-u32 rp (fx* (fx+ u 1) 4)))
+             (du (ffi-read-u32 dp (fx* u 4))) (nu (ffi-read-u32 ni (fx* u 4))))
+        (cond
+          ((not (check-edges ci r0 r1 lo hi)) nil)
+          ((fx>= ul 1)
+           (let ((dlo (ffi-read-u32 lo-arr (fx* (fx- ul 1) 4)))
+                 (dhi (ffi-read-u32 lo-arr (fx* ul 4))))
+             (if (or (< du dlo) (>= du dhi) (not (fx= (ffi-read-u32 ni (fx* du 4)) nu))) nil
+               (check-ul-nodes lo-arr rp ci ni dp ul (fx+ u 1) lo hi))))
+          ((not (fx= du nu)) nil)
+          (t (check-ul-nodes lo-arr rp ci ni dp ul (fx+ u 1) lo hi))))))
+
+  ;; Validate HNSW upper-layer topology across all levels 0..lm-1.
+  (def- check-hnsw-levels ((lo-arr int) (rp int) (ci int) (ni int) (dp int) (ul i64) (lm i64)) -> bool !ffi
+    (if (fx>= ul lm) t
+      (let ((lo (ffi-read-u32 lo-arr (fx* ul 4))) (hi (ffi-read-u32 lo-arr (fx* (fx+ ul 1) 4))))
+        (if (not (check-ul-nodes lo-arr rp ci ni dp ul lo lo hi)) nil
+          (check-hnsw-levels lo-arr rp ci ni dp (fx+ ul 1) lm)))))
+
+  ;; Validate and upload a flat CAGRA or multi-level HNSW graph index into R2.
+  (def dw-vec-graph-load-impl
+    ((e int) (deg i64) (lm i64) (nu i64) (ne i64) (ent i64)
+     (adj int) (alen i64) (lo int) (olen i64) (rp int) (rlen i64)
+     (ci int) (clen i64) (ni int) (nlen i64) (dp int) (dlen i64)) -> i64 !ffi
+    (if (or (= e 0) (= adj 0)) (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let* ((vm (+ e 35160)) (N (ffi-read-u32 vm 28))
+               (rc
+                 (cond
+                   ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+                   ((or (fx= (ffi-read-u32 vm 0) 0) (fx= N 0) (not (fx= deg (st/dw-eng-cfg-u32 e 72)))
+                        (and (not (fx= deg 32)) (not (fx= deg 64)))
+                        (fx> lm (st/dw-eng-cfg-u32 e 76)) (fx> nu (st/dw-eng-cfg-u32 e 80))
+                        (fx> ne (st/dw-eng-cfg-u32 e 84)) (not (= alen (* N deg)))
+                        (not (check-adj adj 0 alen N)))
+                    (cu/DW_ERR_INVALID_ARG))
+                   ((and (fx= lm 0)
+                         (or (not (fx= nu 0)) (not (fx= ne 0)) (>= ent N)
+                             (not (= lo 0)) (not (= rp 0)) (not (= ci 0)) (not (= ni 0)) (not (= dp 0))))
+                    (cu/DW_ERR_INVALID_ARG))
+                   ((and (fx> lm 0)
+                         (or (fx= (st/dw-eng-cfg-u32 e 80) 0) (= lo 0) (= rp 0) (= ni 0) (= dp 0)
+                             (and (fx> ne 0) (= ci 0)) (not (= olen (+ lm 1))) (not (= rlen (+ nu 1)))
+                             (not (= clen ne)) (not (= nlen nu)) (not (= dlen nu))
+                             (not (fx= (ffi-read-u32 lo 0) 0)) (not (fx= (ffi-read-u32 lo (fx* lm 4)) nu))
+                             (not (fx= (ffi-read-u32 rp 0) 0)) (not (fx= (ffi-read-u32 rp (fx* nu 4)) ne))
+                             (not (check-lo lo 0 lm nu))
+                             (< ent (ffi-read-u32 lo (fx* (fx- lm 1) 4)))
+                             (>= ent (ffi-read-u32 lo (fx* lm 4)))
+                             (not (check-rp rp ni 0 nu ne N))
+                             (not (check-hnsw-levels lo rp ci ni dp 0 lm))))
+                    (cu/DW_ERR_INVALID_ARG))
+                   ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                   (t
+                    (let* ((vp (st/dw-fill-vec-ptrs e)) (sh (ffi-read-u64 e 616)))
+                      (ffi-write-i32 vm 20 0) (ffi-write-u64 vm 144 (+ (ffi-read-u64 vm 144) 1))
+                      (let* ((a0 (st/dw-fence-wait-writer sh (+ vm 256)))
+                             (a1 (if (fx= a0 0) (cu/cu-htod-async (ffi-read-u64 vp 144) adj (* alen 4) sh) a0))
+                             (a2 (if (and (fx= a1 0) (fx> lm 0)) (cu/cu-htod-async (ffi-read-u64 vp 152) lo (* olen 4) sh) a1))
+                             (a3 (if (and (fx= a2 0) (fx> lm 0)) (cu/cu-htod-async (ffi-read-u64 vp 160) rp (* rlen 4) sh) a2))
+                             (a4 (if (and (fx= a3 0) (fx> lm 0) (fx> ne 0)) (cu/cu-htod-async (ffi-read-u64 vp 168) ci (* clen 4) sh) a3))
+                             (a5 (if (and (fx= a4 0) (fx> lm 0)) (cu/cu-htod-async (ffi-read-u64 vp 176) ni (* nlen 4) sh) a4))
+                             (a6 (if (and (fx= a5 0) (fx> lm 0)) (cu/cu-htod-async (ffi-read-u64 vp 184) dp (* dlen 4) sh) a5))
+                             (a7 (if (fx= a6 0) (st/dw-fence-record-writer sh (+ vm 256)) a6))
+                             (a8 (let ((se (cu/cu-stream-sync sh))) (if (fx= a7 0) se a7))))
+                        (st/dw-eng-ctx-leave e)
+                        (if (not (fx= a8 0)) (progn (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                          (progn
+                            (ffi-write-i32 vm 20 1) (ffi-write-i32 vm 72 deg) (ffi-write-i32 vm 76 lm)
+                            (ffi-write-i32 vm 80 nu) (ffi-write-i32 vm 84 ne) (ffi-write-i32 vm 88 ent)
+                            (ffi-write-u64 vm 152 (ffi-read-u64 vm 96)) (cu/DW_OK)))))))))
+          (cu/c-mu-unlock e) rc))))
+
+  ;; Return largest power of two <= vcap for open-addressed visited table sizing.
+  (def- p2-le ((vcap i64) (p i64)) -> i64
+    (if (fx<= (fx* p 2) vcap) (p2-le vcap (fx* p 2)) p))
+
+  ;; Launch dw_vec_graph_search_kernel for query chunk [q0, q0+qc).
+  (def- launch-graph-k ((e int) (vp int) (vm int) (sp int) (q0 i64) (qc i64) (ko i64)
+                        (dp int) (vdt i64) (eb i64) (vis int) (p2 i64) (oc int) (od int) (oi int) (gr i64) (sc int)) -> i64 !ffi
+    (st/dw-karg-u64 e 0 (+ (ffi-read-u64 vp 0) (* (* q0 dp) eb)))
+    (st/dw-karg-u64 e 1 (+ (ffi-read-u64 vp 16) (* q0 4)))
+    (st/dw-karg-u64 e 2 (+ (ffi-read-u64 vp 24) (* q0 4)))
+    (st/dw-karg-u64 e 3 (+ (ffi-read-u64 vp 32) (* q0 8)))
+    (st/dw-karg-u64 e 4 (ffi-read-u64 vp 56)) (st/dw-karg-u64 e 5 (ffi-read-u64 vp 72))
+    (st/dw-karg-u64 e 6 (ffi-read-u64 vp 80)) (st/dw-karg-u64 e 7 (ffi-read-u64 vp 88))
+    (st/dw-karg-u64 e 8 (ffi-read-u64 vp 144)) (st/dw-karg-u64 e 9 (ffi-read-u64 vp 152))
+    (st/dw-karg-u64 e 10 (ffi-read-u64 vp 160)) (st/dw-karg-u64 e 11 (ffi-read-u64 vp 168))
+    (st/dw-karg-u64 e 12 (ffi-read-u64 vp 176)) (st/dw-karg-u64 e 13 (ffi-read-u64 vp 184))
+    (st/dw-karg-u32 e 14 (ffi-read-u32 sp 8)) (st/dw-karg-u32 e 15 qc)
+    (st/dw-karg-u32 e 16 (ffi-read-u32 sp 16)) (st/dw-karg-u32 e 17 dp)
+    (st/dw-karg-u32 e 18 (ffi-read-u32 vm 72)) (st/dw-karg-u32 e 19 (ffi-read-u32 vm 76))
+    (st/dw-karg-u32 e 20 (ffi-read-u32 vm 88)) (st/dw-karg-u32 e 21 ko)
+    (st/dw-karg-u32 e 22 (ffi-read-u32 sp 28)) (st/dw-karg-u32 e 23 (ffi-read-u32 sp 32))
+    (st/dw-karg-u32 e 24 (ffi-read-u32 sp 36)) (st/dw-karg-u32 e 25 vdt)
+    (st/dw-karg-u32 e 26 (ffi-read-u32 sp 40)) (st/dw-karg-u32 e 27 (ffi-read-u32 sp 44))
+    (st/dw-karg-u32 e 28 (ffi-read-u32 sp 52)) (st/dw-karg-copy8 e 29 (+ sp 64))
+    (st/dw-karg-u32 e 30 q0) (st/dw-karg-u64 e 31 vis) (st/dw-karg-u32 e 32 p2)
+    (st/dw-karg-u64 e 33 oc) (st/dw-karg-u64 e 34 od) (st/dw-karg-u64 e 35 oi)
+    (st/dw-karg-u32 e 36 0)
+    (st/dw-klaunch e 37 gr 1 256 sc))
+
+  ;; Run chunked graph beam search with optional FP32 reranking over queries [q0, q).
+  (def- graph-rerank-chunks ((e int) (vp int) (vm int) (sp int) (q0 i64) (q i64) (dp int) (df int)
+                             (vdt i64) (eb i64) (vis int) (p2 i64) (cr int) (sc int)) -> i64 !ffi
+    (if (fx>= q0 q) 0
+      (let* ((rem (fx- q q0)) (qc (if (fx< rem 512) rem 512))
+             (r (ffi-read-u32 sp 24)) (k (ffi-read-u32 sp 20)) (dim (ffi-read-u32 sp 16))
+             (mt (ffi-read-u32 sp 40)) (pn (ffi-read-u32 sp 44))
+             (a0 (launch-graph-k e vp vm sp q0 qc r dp vdt eb vis p2 cr 0 0 qc sc)))
+        (if (not (fx= a0 0)) a0
+          (let ((qf (+ (ffi-read-u64 vp (if (fx= vdt 5) 0 8)) (* (* q0 df) 4)))
+                (bf (ffi-read-u64 vp (if (fx= vdt 5) 56 64))))
+            (st/dw-karg-u64 e 0 qf) (st/dw-karg-u64 e 1 bf) (st/dw-karg-u64 e 2 cr)
+            (st/dw-karg-u32 e 3 qc) (st/dw-karg-u32 e 4 dim) (st/dw-karg-u32 e 5 df)
+            (st/dw-karg-u32 e 6 r) (st/dw-karg-u32 e 7 k) (st/dw-karg-u32 e 8 mt)
+            (st/dw-karg-u32 e 9 pn)
+            (st/dw-karg-u64 e 10 (+ (ffi-read-u64 vp 40) (* (* q0 k) 4)))
+            (st/dw-karg-u64 e 11 (+ (ffi-read-u64 vp 48) (* (* q0 k) 4)))
+            (st/dw-karg-u32 e 12 0)
+            (let ((a1 (st/dw-klaunch e 33 qc 1 256 sc)))
+              (if (not (fx= a1 0)) a1
+                (graph-rerank-chunks e vp vm sp (fx+ q0 512) q dp df vdt eb vis p2 cr sc))))))))
+
+  ;; Execute CAGRA/HNSW graph beam search under op_mu.
+  (def- graph-search-locked ((e int) (sp int) (met int)) -> i64 !ffi
+    (let* ((vm (+ e 35160))
+           (n (ffi-read-u32 sp 8))
+           (q (ffi-read-u32 sp 12))
+           (dim (ffi-read-u32 sp 16))
+           (k (ffi-read-u32 sp 20))
+           (r (ffi-read-u32 sp 24))
+           (itk (ffi-read-u32 sp 28))
+           (sw (ffi-read-u32 sp 32))
+           (rr (ffi-read-u32 sp 48))
+           (vdt (st/dw-eng-cfg-u32 e 48))
+           (vcap (st/dw-eng-cfg-u32 e 88)))
+      (cond
+        ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+        ((or (fx= (ffi-read-u32 vm 0) 0) (fx= (ffi-read-u32 vm 4) 0) (fx= (ffi-read-u32 vm 20) 0)
+             (not (= (ffi-read-u64 vm 152) (ffi-read-u64 vm 96)))
+             (not (fx= (ffi-read-u32 vm 32) (ffi-read-u32 vm 40)))
+             (not (fx= dim (ffi-read-u32 vm 32))) (not (fx= n (ffi-read-u32 vm 28)))
+             (fx< q 1) (fx> q (ffi-read-u32 vm 36)) (fx< k 1) (fx> k (st/dw-eng-cfg-u32 e 56))
+             (fx< itk k) (fx> itk (st/dw-eng-cfg-u32 e 92)) (fx> itk 256)
+             (fx< sw 1) (fx> sw (st/dw-eng-cfg-u32 e 96)) (fx> sw 16)
+             (> (* sw (ffi-read-u32 vm 72)) 512) (fx< vcap 64))
+         (cu/DW_ERR_INVALID_ARG))
+        ((and (fx= rr 1) (or (fx= (st/dw-eng-cfg-u32 e 100) 0) (fx< r k)
+                             (fx> r (st/dw-eng-cfg-u32 e 60)) (fx> r itk)))
+         (cu/DW_ERR_PLAN_INVALID))
+        ((and (fx= rr 1) (not (fx= vdt 5))
+              (or (fx= (ffi-read-u32 vm 8) 0) (not (= (ffi-read-u64 vm 112) (ffi-read-u64 vm 96)))
+                  (fx= (ffi-read-u32 vm 12) 0) (not (= (ffi-read-u64 vm 120) (ffi-read-u64 vm 104)))))
+         (cu/DW_ERR_INVALID_ARG))
+        ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+        (t
+         (let* ((sc (ffi-read-u64 e 608))
+                (vp (st/dw-fill-vec-ptrs e))
+                (eb (st/dw-dtype-bytes vdt))
+                (dp (st/dw-align-up dim (fx/ 16 eb)))
+                (df (st/dw-align-up dim 4))
+                (p2 (p2-le vcap 64))
+                (gr (if (fx< q 512) q 512))
+                (vis (st/dw-r4-ptr e))
+                (cr (+ vis (st/dw-align256 (* (* 512 vcap) 8))))
+                (w0 (st/dw-fence-wait-reader sc (+ vm 160)))
+                (w1 (if (fx= w0 0) (st/dw-fence-wait-reader sc (+ vm 184)) w0))
+                (w2 (if (fx= w1 0) (st/dw-fence-wait-reader sc (+ vm 256)) w1))
+                (w3 (if (fx= w2 0) (st/dw-fence-wait-writer sc (+ vm 208)) w2))
+                (w4 (if (and (fx= w3 0) (not (= met 0))) (cu/cu-ev-rec (ffi-read-u64 e 632) sc) w3))
+                (krc
+                  (cond
+                    ((not (fx= w4 0)) w4)
+                    ((fx= rr 0)
+                     (launch-graph-k e vp vm sp 0 q k dp vdt eb vis p2 0 (ffi-read-u64 vp 40) (ffi-read-u64 vp 48) gr sc))
+                    (t
+                     (graph-rerank-chunks e vp vm sp 0 q dp df vdt eb vis p2 cr sc))))
+                (f0 (if (and (fx= krc 0) (not (= met 0))) (cu/cu-ev-rec (ffi-read-u64 e 640) sc) krc))
+                (f1 (if (fx= f0 0) (st/dw-fence-record-reader sc (+ vm 160) 0) f0))
+                (f2 (if (fx= f1 0) (st/dw-fence-record-reader sc (+ vm 184) 0) f1))
+                (f3 (if (fx= f2 0) (st/dw-fence-record-reader sc (+ vm 256) 0) f2))
+                (f4 (if (fx= f3 0) (st/dw-fence-record-writer sc (+ vm 208)) f3))
+                (f5 (if (fx= f4 0) (cu/cu-stream-sync sc) f4)))
+           (if (not (fx= f5 0))
+             (progn (st/dw-eng-poison! e) (st/dw-eng-ctx-leave e) (cu/DW_ERR_CUDA))
+             (progn
+               (ffi-write-i32 vm 24 1) (ffi-write-i32 vm 44 q) (ffi-write-i32 vm 48 k)
+               (st/dw-metrics-end e met q (* q k))
+               (st/dw-eng-ctx-leave e) (cu/DW_OK))))))))
+
+  ;; Validate DwGraphSearchSpec and dispatch locked graph search execution.
+  (def dw-vec-graph-search-impl ((e int) (sp int) (met int)) -> i64 !ffi
+    (if (or (= e 0) (= sp 0) (not (fx= (ffi-read-u32 sp 0) 1)) (not (fx= (ffi-read-u32 sp 4) 72))
+            (fx> (ffi-read-u32 sp 40) 2) (fx> (ffi-read-u32 sp 52) 1)
+            (not (st/dw-is-bool (ffi-read-u32 sp 44))) (not (st/dw-is-bool (ffi-read-u32 sp 48)))
+            (not (fx= (st/dw-metrics-begin met) 0)))
+      (cu/DW_ERR_INVALID_ARG)
+      (progn (cu/c-mu-lock e) (let ((rc (graph-search-locked e sp met))) (cu/c-mu-unlock e) rc)))))

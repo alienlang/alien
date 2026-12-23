@@ -1,0 +1,690 @@
+;;; ext/ml/dw_gpu/test_dw_gpu_live.aln -- Pure-Alien Live GPU Verification & Regression Suite.
+;;;
+;;; Exercises libalien_dw_gpu_cuda.so across all relational operators (Filter wave + Lookback,
+;;; SQL Radix Sort with monotonicity check, Hash Join INNER/LEFT_OUTER/LEFT_SEMI/LEFT_ANTI +
+;;; deterministic CSR + 100-iter stability loop, Hash Group-By AVG/SKIP_NAN, TPC-H Q6),
+;;; all vector operators (Exact FP32 & INT8, prebuilt IVF-PQ, flat CAGRA graph),
+;;; and safe FFI _aln lease lifecycle, verifying exact output values on live GPU.
+
+(import dw_gpu_ffi :as df)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dw-create "dw_engine_create" ((cfg c-ptr) (oe c-ptr)) -> i32)
+(extern-c c-dw-eng-destroy "dw_engine_destroy" ((e c-ptr)) -> void)
+(extern-c c-dw-vram "dw_engine_get_vram_stats" ((e c-ptr) (out c-ptr)) -> i32)
+(extern-c c-dw-upload "dw_col_upload" ((e c-ptr) (c u32) (d c-ptr) (db u64) (v c-ptr) (vb u64) (n u64) (dt u32)) -> i32)
+(extern-c c-dw-download "dw_col_download" ((e c-ptr) (c u32) (d c-ptr) (dc u64) (v c-ptr) (vc u64) (on c-ptr) (od c-ptr)) -> i32)
+(extern-c c-dw-filter "dw_op_filter_scan" ((e c-ptr) (sp c-ptr) (oc c-ptr) (m c-ptr)) -> i32)
+(extern-c c-dw-sort "dw_op_radix_sort" ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
+(extern-c c-dw-jbuild "dw_op_hash_join_build" ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
+(extern-c c-dw-jprobe "dw_op_hash_join_probe" ((e c-ptr) (sp c-ptr) (om c-ptr) (m c-ptr)) -> i32)
+(extern-c c-dw-groupby "dw_op_hash_groupby" ((e c-ptr) (sp c-ptr) (og c-ptr) (m c-ptr)) -> i32)
+(extern-c c-dw-tpch "dw_op_tpch_query" ((e c-ptr) (sp c-ptr) (orw c-ptr) (m c-ptr)) -> i32)
+(extern-c c-dw-vbase "dw_vec_upload_base" ((e c-ptr) (p c-ptr) (b u64) (n u32) (d u32) (st u32) (dt u32) (sc c-ptr) (scc u32)) -> i32)
+(extern-c c-dw-vqry "dw_vec_upload_queries" ((e c-ptr) (p c-ptr) (b u64) (q u32) (d u32) (st u32) (dt u32) (sc c-ptr) (scc u32)) -> i32)
+(extern-c c-dw-vdl "dw_vec_download_results" ((e c-ptr) (hd c-ptr) (dc u64) (hi c-ptr) (ic u64) (oq c-ptr) (ok c-ptr)) -> i32)
+(extern-c c-dw-vexact "dw_vec_exact_search" ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
+(extern-c c-dw-ivfload "dw_test_ivf_load_packed" ((args c-ptr)) -> i32)
+(extern-c c-dw-ivfbld "dw_vec_ivfpq_build" ((e c-ptr) (nl u32) (ms u32) (mt u32) (pn u32) (im u32) (ki u32) (sd u64) (m c-ptr)) -> i32)
+(extern-c c-dw-ivfsrch "dw_vec_ivfpq_search" ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
+(extern-c c-dw-gload "dw_test_graph_load_packed" ((args c-ptr)) -> i32)
+(extern-c c-dw-gsrch "dw_vec_graph_search" ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
+
+;; Fail-closed assertion helper.
+(def- chk! ((msg str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL: " msg "\n")) (error msg))))
+
+;; Builds a hybrid relational + vector DwConfig for dtype vdt (5=F32, 9=I8).
+(def- make-cfg ((vdt i64)) -> int !ffi
+  (let ((c (c-calloc 1 176)))
+    (ffi-write-i32 c 0 1) (ffi-write-i32 c 4 176) (ffi-write-i32 c 12 16)
+    (ffi-write-i32 c 16 8192) (ffi-write-i32 c 20 8) (ffi-write-i32 c 24 4)
+    (ffi-write-i32 c 28 16) (ffi-write-i32 c 32 4) (ffi-write-i32 c 36 1024)
+    (ffi-write-u64 c 112 4096) (ffi-write-u64 c 120 4096) (ffi-write-u64 c 160 262144)
+    (ffi-write-i32 c 48 vdt)
+    (if (not (fx= vdt 0))
+      (progn
+        (ffi-write-i32 c 40 1024) (ffi-write-i32 c 44 128) (ffi-write-i32 c 52 16)
+        (ffi-write-i32 c 56 16) (ffi-write-i32 c 60 32) (ffi-write-i32 c 64 16)
+        (ffi-write-i32 c 68 16) (ffi-write-i32 c 72 32) (ffi-write-i32 c 88 64)
+        (ffi-write-i32 c 92 256) (ffi-write-i32 c 96 8) 0) 0)
+    c))
+
+;; Populates nullable i32 column and returns expected match count for BETWEEN [10, 30].
+(def- fill-filter-col ((col int) (val int) (i i64) (n i64) (exp i64)) -> i64 !ffi
+  (if (fx>= i n) exp
+    (let* ((v (fx- (fxmod i 100) 50))
+           (ok (not (fx= (fxmod i 7) 0))))
+      (ffi-write-i32 col (fx* i 4) v)
+      (if ok
+        (let* ((wi (fxshr i 5)) (sh (fxand i 31))
+               (w (ffi-read-u32 val (fx* wi 4))))
+          (ffi-write-i32 val (fx* wi 4) (fxor w (fxshl 1 sh))) 0) 0)
+      (fill-filter-col col val (fx+ i 1) n (if (and ok (fx>= v 10) (fx<= v 30)) (fx+ exp 1) exp)))))
+
+;; Verifies two u32 host arrays of length n match element-for-element.
+(def- eq-u32? ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (ffi-read-u32 a (fx* i 4)) (ffi-read-u32 b (fx* i 4)))) nil)
+    (t (eq-u32? a b (fx+ i 1) n))))
+
+;; Verifies sorted i32 non-null prefix (bits set in vbits) is monotonically non-decreasing.
+(def- sorted-i32-ok? ((a int) (vb int) (i i64) (n i64) (prev i64) (seen bool)) -> bool !ffi
+  (if (fx>= i n)
+    seen
+    (let* ((w (ffi-read-u32 vb (fx* (fxshr i 5) 4)))
+           (valid (not (fx= (fxand w (fxshl 1 (fxand i 31))) 0)))
+           (cur (ffi-read-i32 a (fx* i 4))))
+      (cond
+        ((not valid) (sorted-i32-ok? a vb (fx+ i 1) n prev seen))
+        ((and seen (fx< cur prev)) nil)
+        (t (sorted-i32-ok? a vb (fx+ i 1) n cur t))))))
+
+;; Runs 100 repeated join-probe iterations verifying identical count and exact (probe_row, build_row) order.
+(def- join-stability-loop ((e int) (jps int) (cnt int) (refp int) (refb int) (curp int) (curb int) (i i64) (n i64) (exp i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (and (fx= (c-dw-jprobe e jps cnt 0) 0) (fx= (ffi-read-i64 cnt 0) exp)
+               (fx= (c-dw-download e 3 curp (fx* exp 4) 0 0 0 0) 0)
+               (fx= (c-dw-download e 4 curb (fx* exp 4) 0 0 0 0) 0)
+               (eq-u32? refp curp 0 exp) (eq-u32? refb curb 0 exp)))
+     nil)
+    (t (join-stability-loop e jps cnt refp refb curp curb (fx+ i 1) n exp))))
+
+;; Exercises Filter (wave + lookback + parity), Sort (monotonicity), Join (all 4 modes + det + 100x).
+(def- run-filter-sort-join ((e int)) -> i64 (!io !ffi)
+  (let* ((N 5000) (col0 (c-calloc N 4)) (val0 (c-calloc 160 4))
+         (out0 (c-calloc N 4)) (out1 (c-calloc N 4)) (ov (c-calloc 160 4))
+         (fs (c-calloc 1 488)) (ss (c-calloc 1 48)) (cnt (c-calloc 1 8))
+         (jbs (c-calloc 1 32)) (jps (c-calloc 1 48)) (exp (fill-filter-col col0 val0 0 N 0)))
+    (chk! "upload col0" (fx= (c-dw-upload e 0 col0 (* N 4) val0 628 N 1) 0))
+    (ffi-write-i32 fs 0 1) (ffi-write-i32 fs 4 488) (ffi-write-i32 fs 8 1)
+    (ffi-write-i32 fs 16 1) (ffi-write-i32 fs 24 0) (ffi-write-i32 fs 56 7)
+    (ffi-write-u64 fs 152 N) (ffi-write-u64 fs 160 5)
+    (ffi-write-i64 fs 168 10) (ffi-write-i64 fs 232 30)
+    (chk! "filter out_cap" (and (fx= (c-dw-filter e fs cnt 0) 6) (fx= (ffi-read-i64 cnt 0) exp)))
+    (ffi-write-u64 fs 160 N)
+    (chk! "filter 3-step" (and (fx= (c-dw-filter e fs cnt 0) 0) (fx= (ffi-read-i64 cnt 0) exp)))
+    (chk! "filter dl0" (fx= (c-dw-download e 1 out0 (* N 4) 0 0 0 0) 0))
+    (ffi-write-i32 fs 20 4)
+    (chk! "filter lookback" (and (fx= (c-dw-filter e fs cnt 0) 0) (fx= (ffi-read-i64 cnt 0) exp)))
+    (chk! "filter dl1" (fx= (c-dw-download e 1 out1 (* N 4) 0 0 0 0) 0))
+    (chk! "filter wave==lb" (eq-u32? out0 out1 0 exp))
+    (ffi-write-i32 ss 0 1) (ffi-write-i32 ss 4 48) (ffi-write-i32 ss 8 0)
+    (ffi-write-i32 ss 16 2) (ffi-write-u64 ss 40 N)
+    (chk! "radix sort" (fx= (c-dw-sort e ss 0) 0))
+    (chk! "sort dl" (fx= (c-dw-download e 2 out0 (* N 4) ov 628 0 0) 0))
+    (chk! "sort monotonic" (sorted-i32-ok? out0 ov 0 N 0 nil))
+    (ffi-write-i32 jbs 0 1) (ffi-write-i32 jbs 4 32) (ffi-write-i32 jbs 8 0)
+    (ffi-write-i32 jbs 12 2) (ffi-write-i32 jbs 20 1) (ffi-write-u64 jbs 24 64)
+    (chk! "join build det" (fx= (c-dw-jbuild e jbs 0) 0))
+    (ffi-write-i32 jps 0 1) (ffi-write-i32 jps 4 48) (ffi-write-i32 jps 8 0)
+    (ffi-write-i32 jps 12 2) (ffi-write-i32 jps 16 3) (ffi-write-i32 jps 20 4)
+    (ffi-write-i32 jps 28 1) (ffi-write-u64 jps 32 64) (ffi-write-u64 jps 40 8192)
+    (chk! "join inner" (and (fx= (c-dw-jprobe e jps cnt 0) 0) (fx> (ffi-read-i64 cnt 0) 0)))
+    (let* ((exp-m (ffi-read-i64 cnt 0))
+           (rp (c-calloc exp-m 4)) (rb (c-calloc exp-m 4))
+           (cp (c-calloc exp-m 4)) (cb (c-calloc exp-m 4)))
+      (chk! "join ref dl" (and (fx= (c-dw-download e 3 rp (fx* exp-m 4) 0 0 0 0) 0)
+                               (fx= (c-dw-download e 4 rb (fx* exp-m 4) 0 0 0 0) 0)))
+      (chk! "join 100x exact order" (join-stability-loop e jps cnt rp rb cp cb 0 100 exp-m))
+      (c-free rp) (c-free rb) (c-free cp) (c-free cb))
+    (ffi-write-i32 jps 24 1)
+    (chk! "join left_outer" (and (fx= (c-dw-jprobe e jps cnt 0) 0) (fx>= (ffi-read-i64 cnt 0) 64)))
+    (ffi-write-i32 jps 24 2)
+    (chk! "join left_semi" (fx= (c-dw-jprobe e jps cnt 0) 0))
+    (ffi-write-i32 jps 24 3)
+    (chk! "join left_anti" (fx= (c-dw-jprobe e jps cnt 0) 0))
+    (c-free col0) (c-free val0) (c-free out0) (c-free out1) (c-free ov)
+    (c-free fs) (c-free ss) (c-free cnt) (c-free jbs) (c-free jps) 0))
+
+;; Ordered finite float equality check (fails closed on NaN, unlike negated < / >).
+(def- f64-near? ((got f64) (want f64) (eps f64)) -> bool
+  (let ((d (- got want)))
+    (and (f64> d (- 0.0 eps)) (f64< d eps))))
+
+;; Exercises Group-By (MIN/MAX SKIP_NAN, AVG IEEE-754 NaN propagation & finite AVG) and TPC-H Q6 exact sum.
+(def- run-groupby-and-q6 ((e int)) -> i64 (!io !ffi)
+  (let* ((gk (c-calloc 6 4)) (gv (c-calloc 6 8)) (ags (c-calloc 1 160)) (cnt (c-calloc 1 8))
+         (ok (c-calloc 4 4)) (oavg (c-calloc 4 8)) (omin (c-calloc 4 8)) (omax (c-calloc 4 8))
+         (sd (c-calloc 4 4)) (dc (c-calloc 4 8)) (qt (c-calloc 4 8)) (ex (c-calloc 4 8))
+         (qs (c-calloc 1 160)) (rev (c-calloc 1 8)))
+    (ffi-write-i32 gk 0 1) (ffi-write-i32 gk 4 1) (ffi-write-i32 gk 8 1)
+    (ffi-write-i32 gk 12 2) (ffi-write-i32 gk 16 2) (ffi-write-i32 gk 20 2)
+    (ffi-write-f64 gv 0 10.0) (ffi-write-f64 gv 8 20.0)
+    (ffi-write-i32 gv 16 0) (ffi-write-i32 gv 20 2146959360) ;; quiet NaN f64
+    (ffi-write-f64 gv 24 30.0) (ffi-write-f64 gv 32 50.0) (ffi-write-f64 gv 40 40.0)
+    (chk! "gb up k" (fx= (c-dw-upload e 5 gk 24 0 0 6 1) 0))
+    (chk! "gb up v" (fx= (c-dw-upload e 6 gv 48 0 0 6 6) 0))
+    ;; Test MIN(3) + MAX(4) + AVG(5) with DW_AGG_SKIP_NAN(1):
+    ;; Per spec, SKIP_NAN skips NaN in MIN/MAX (10.0/20.0) while AVG propagates IEEE-754 NaN for group 1.
+    (ffi-write-i32 ags 0 1) (ffi-write-i32 ags 4 160) (ffi-write-i32 ags 8 5)
+    (ffi-write-i32 ags 12 12) (ffi-write-i32 ags 16 3) (ffi-write-i32 ags 24 1) ;; SKIP_NAN
+    (ffi-write-i32 ags 32 6) (ffi-write-i32 ags 36 6) (ffi-write-i32 ags 40 6)
+    (ffi-write-i32 ags 64 13) (ffi-write-i32 ags 68 14) (ffi-write-i32 ags 72 15)
+    (ffi-write-i32 ags 96 5) (ffi-write-i32 ags 100 3) (ffi-write-i32 ags 104 4) ;; AVG, MIN, MAX
+    (ffi-write-u64 ags 128 6) (ffi-write-u64 ags 136 16)
+    (chk! "gb nan_modes" (and (fx= (c-dw-groupby e ags cnt 0) 0) (fx= (ffi-read-i64 cnt 0) 2)))
+    (chk! "gb dl k" (fx= (c-dw-download e 12 ok 16 0 0 0 0) 0))
+    (chk! "gb dl avg" (fx= (c-dw-download e 13 oavg 32 0 0 0 0) 0))
+    (chk! "gb dl min" (fx= (c-dw-download e 14 omin 32 0 0 0 0) 0))
+    (chk! "gb dl max" (fx= (c-dw-download e 15 omax 32 0 0 0 0) 0))
+    (let* ((k0 (ffi-read-i32 ok 0))
+           (avg1 (ffi-read-f64 oavg (if (fx= k0 1) 0 8)))
+           (avg2 (ffi-read-f64 oavg (if (fx= k0 1) 8 0)))
+           (min1 (ffi-read-f64 omin (if (fx= k0 1) 0 8)))
+           (max1 (ffi-read-f64 omax (if (fx= k0 1) 0 8))))
+      (chk! "gb avg1 is NaN" (and (not (f64< avg1 1.0e308)) (not (f64> avg1 -1.0e308))))
+      (chk! "gb avg2==40" (f64-near? avg2 40.0 1.0e-9))
+      (chk! "gb min1 skip_nan==10" (f64-near? min1 10.0 1.0e-9))
+      (chk! "gb max1 skip_nan==20" (f64-near? max1 20.0 1.0e-9)))
+    ;; Finite-value AVG check (replace row 2 NaN with 15.0 -> group 1 avg = 15.0)
+    (ffi-write-f64 gv 16 15.0)
+    (chk! "gb up fin" (fx= (c-dw-upload e 6 gv 48 0 0 6 6) 0))
+    (ffi-write-i32 ags 16 1) (ffi-write-i32 ags 24 0)
+    (chk! "gb avg fin" (and (fx= (c-dw-groupby e ags cnt 0) 0) (fx= (ffi-read-i64 cnt 0) 2)))
+    (chk! "gb dl k2" (fx= (c-dw-download e 12 ok 16 0 0 0 0) 0))
+    (chk! "gb dl avg2" (fx= (c-dw-download e 13 oavg 32 0 0 0 0) 0))
+    (let* ((k0 (ffi-read-i32 ok 0))
+           (avg1 (ffi-read-f64 oavg (if (fx= k0 1) 0 8)))
+           (avg2 (ffi-read-f64 oavg (if (fx= k0 1) 8 0))))
+      (chk! "gb fin avg1==15" (f64-near? avg1 15.0 1.0e-9))
+      (chk! "gb fin avg2==40" (f64-near? avg2 40.0 1.0e-9)))
+    (ffi-write-i32 sd 0 8800) (ffi-write-i32 sd 4 8800) (ffi-write-i32 sd 8 9200) (ffi-write-i32 sd 12 8800)
+    (ffi-write-f64 dc 0 0.06) (ffi-write-f64 dc 8 0.08) (ffi-write-f64 dc 16 0.06) (ffi-write-f64 dc 24 0.05)
+    (ffi-write-f64 qt 0 10.0) (ffi-write-f64 qt 8 10.0) (ffi-write-f64 qt 16 10.0) (ffi-write-f64 qt 24 20.0)
+    (ffi-write-f64 ex 0 100.0) (ffi-write-f64 ex 8 200.0) (ffi-write-f64 ex 16 300.0) (ffi-write-f64 ex 24 50.0)
+    (chk! "q6 up0" (fx= (c-dw-upload e 7 sd 16 0 0 4 1) 0))
+    (chk! "q6 up1" (fx= (c-dw-upload e 8 dc 32 0 0 4 6) 0))
+    (chk! "q6 up2" (fx= (c-dw-upload e 9 qt 32 0 0 4 6) 0))
+    (chk! "q6 up3" (fx= (c-dw-upload e 10 ex 32 0 0 4 6) 0))
+    (ffi-write-i32 qs 0 1) (ffi-write-i32 qs 4 160) (ffi-write-i32 qs 8 1)
+    (ffi-write-i32 qs 16 7) (ffi-write-i32 qs 20 8) (ffi-write-i32 qs 24 9) (ffi-write-i32 qs 28 10)
+    (ffi-write-i32 qs 64 11) (ffi-write-u64 qs 144 4) (ffi-write-u64 qs 152 1)
+    (chk! "tpch q6" (and (fx= (c-dw-tpch e qs cnt 0) 0) (fx= (ffi-read-i64 cnt 0) 1)))
+    (chk! "q6 dl" (fx= (c-dw-download e 11 rev 8 0 0 0 0) 0))
+    (chk! "q6 exact value" (f64-near? (ffi-read-f64 rev 0) 8.5 1.0e-12))
+    (c-free gk) (c-free gv) (c-free ags) (c-free cnt) (c-free ok) (c-free oavg) (c-free omin) (c-free omax)
+    (c-free sd) (c-free dc) (c-free qt) (c-free ex) (c-free qs) (c-free rev) 0))
+
+;; Populates 64x16 FP32 base vectors where base[0] == q[0] and base[1] == q[1].
+(def- fill-vecs-f32 ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((r (fxshr i 4)) (c (fxand i 15)))
+      (ffi-write-f32 p (fx* i 4) (+ (* (f64 r) 0.5) (* (f64 c) 0.03125)))
+      (fill-vecs-f32 p (fx+ i 1) n))))
+
+;; Populates flat degree-32 CAGRA adjacency list on 64 nodes (32 distinct neighbors per node).
+(def- fill-cagra-adj ((adj int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((b (fx* i 128)))
+      (let ((f (lambda (j) (ffi-write-i32 adj (fx+ b (fx* j 4)) (fxmod (fx+ i (fx+ j 1)) n)))))
+        (f 0) (f 1) (f 2) (f 3) (f 4) (f 5) (f 6) (f 7)
+        (f 8) (f 9) (f 10) (f 11) (f 12) (f 13) (f 14) (f 15)
+        (f 16) (f 17) (f 18) (f 19) (f 20) (f 21) (f 22) (f 23)
+        (f 24) (f 25) (f 26) (f 27) (f 28) (f 29) (f 30) (f 31))
+      (fill-cagra-adj adj (fx+ i 1) n))))
+
+;; Populates 64 posting IDs (0..63) for 2-list prebuilt IVF-PQ fixture.
+(def- fill-ivf-ids ((ids int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-i32 ids (fx* i 4) i) (fill-ivf-ids ids (fx+ i 1) n))))
+
+;; Exercises Exact FP32, prebuilt IVF-PQ search, flat CAGRA graph search, INT8 exact, and _aln FFI.
+(def- run-vec-and-ffi-tests ((e int)) -> i64 (!io !ffi)
+  (let* ((bv (c-calloc 1024 4)) (od (c-calloc 16 4)) (oi (c-calloc 16 4))
+         (oq (c-calloc 1 4)) (ok (c-calloc 1 4)) (es (c-calloc 1 48))
+         (ct (c-calloc 32 4)) (cb (c-calloc 4096 4)) (lo (c-calloc 3 4)) (ll (c-calloc 2 4))
+         (cd (c-calloc 256 1)) (ids (c-calloc 64 4)) (ia (c-calloc 18 8)) (is (c-calloc 1 56))
+         (adj (c-calloc 2048 4)) (ga (c-calloc 18 8)) (gs (c-calloc 1 72)))
+    (fill-vecs-f32 bv 0 1024)
+    (chk! "vbase" (fx= (c-dw-vbase e bv 4096 64 16 16 5 0 0) 0))
+    (chk! "vqry" (fx= (c-dw-vqry e bv 128 2 16 16 5 0 0) 0))
+    (ffi-write-i32 es 0 1) (ffi-write-i32 es 4 48) (ffi-write-i32 es 8 64)
+    (ffi-write-i32 es 12 2) (ffi-write-i32 es 16 16) (ffi-write-i32 es 20 5)
+    (chk! "vexact" (fx= (c-dw-vexact e es 0) 0))
+    (chk! "vdl exact" (and (fx= (c-dw-vdl e od 16 oi 16 oq ok) 0)
+                           (fx= (ffi-read-u32 oi 0) 0) (fx= (ffi-read-u32 oi 20) 1)))
+    (chk! "ivf build rej" (fx= (c-dw-ivfbld e 2 4 1 0 1 5 1 0) 2))
+    ;; Prebuilt IVF-PQ load + search (2 lists x 32 vecs, M=4, D=16)
+    (ffi-write-i32 lo 0 0) (ffi-write-i32 lo 4 32) (ffi-write-i32 lo 8 64)
+    (ffi-write-i32 ll 0 32) (ffi-write-i32 ll 4 32) (fill-ivf-ids ids 0 64)
+    (ffi-write-u64 ia 0 e) (ffi-write-u64 ia 8 2) (ffi-write-u64 ia 16 4)
+    (ffi-write-u64 ia 48 ct) (ffi-write-u64 ia 56 32) (ffi-write-u64 ia 64 cb)
+    (ffi-write-u64 ia 72 4096) (ffi-write-u64 ia 80 lo) (ffi-write-u64 ia 88 3)
+    (ffi-write-u64 ia 96 ll) (ffi-write-u64 ia 104 2) (ffi-write-u64 ia 112 cd)
+    (ffi-write-u64 ia 120 256) (ffi-write-u64 ia 128 ids) (ffi-write-u64 ia 136 64)
+    (chk! "ivf load" (fx= (c-dw-ivfload ia) 0))
+    (ffi-write-i32 is 0 1) (ffi-write-i32 is 4 56) (ffi-write-i32 is 8 64)
+    (ffi-write-i32 is 12 2) (ffi-write-i32 is 16 16) (ffi-write-i32 is 20 5)
+    (ffi-write-i32 is 24 5) (ffi-write-i32 is 28 2)
+    (chk! "ivf search" (fx= (c-dw-ivfsrch e is 0) 0))
+    (chk! "ivf dl" (and (fx= (c-dw-vdl e od 16 oi 16 oq ok) 0) (fx< (ffi-read-u32 oi 0) 64)))
+    ;; Flat CAGRA graph load + search (N=64, deg=32, entry=0), including visited-saturation + itopk=256 parity!
+    (fill-cagra-adj adj 0 64)
+    (ffi-write-u64 ga 0 e) (ffi-write-u64 ga 8 32) (ffi-write-u64 ga 48 adj) (ffi-write-u64 ga 56 2048)
+    (chk! "graph load" (fx= (c-dw-gload ga) 0))
+    (ffi-write-i32 gs 0 1) (ffi-write-i32 gs 4 72) (ffi-write-i32 gs 8 64)
+    (ffi-write-i32 gs 12 2) (ffi-write-i32 gs 16 16) (ffi-write-i32 gs 20 5)
+    (ffi-write-i32 gs 24 5) (ffi-write-i32 gs 28 16) (ffi-write-i32 gs 32 2)
+    (ffi-write-i32 gs 36 8)
+    (chk! "graph search" (fx= (c-dw-gsrch e gs 0) 0))
+    (chk! "graph dl" (and (fx= (c-dw-vdl e od 16 oi 16 oq ok) 0)
+                          (fx= (ffi-read-u32 oi 0) 0) (fx= (ffi-read-u32 oi 20) 1)))
+    ;; Stress O(B log B + itk) dedup merge at itopk=256 with saturated visited table (vc=64, sw=8, steps=8)
+    (ffi-write-i32 gs 28 256) (ffi-write-i32 gs 32 8) (ffi-write-i32 gs 36 8)
+    (chk! "graph search itopk=256" (fx= (c-dw-gsrch e gs 0) 0))
+    (chk! "graph dl itopk=256 distinct"
+          (and (fx= (c-dw-vdl e od 16 oi 16 oq ok) 0)
+               (fx= (ffi-read-u32 oi 0) 0) (fx= (ffi-read-u32 oi 4) 1)
+               (fx= (ffi-read-u32 oi 8) 2) (fx= (ffi-read-u32 oi 12) 3)
+               (fx= (ffi-read-u32 oi 20) 1) (not (fx= (ffi-read-u32 oi 20) (ffi-read-u32 oi 24)))))
+    (c-free bv) (c-free od) (c-free oi) (c-free oq) (c-free ok) (c-free es)
+    (c-free ct) (c-free cb) (c-free lo) (c-free ll) (c-free cd) (c-free ids)
+    (c-free ia) (c-free is) (c-free adj) (c-free ga) (c-free gs))
+  ;; INT8 exact vector engine test
+  (let* ((icfg (make-cfg 9)) (iep (c-calloc 1 8)) (ib (c-calloc 256 1))
+         (isc (c-calloc 16 4)) (od (c-calloc 8 4)) (oi (c-calloc 8 4)) (es (c-calloc 1 48)))
+    (chk! "i8 create" (fx= (c-dw-create icfg iep) 0))
+    (let ((ie (ffi-read-u64 iep 0)))
+      (ffi-write-f32 isc 0 1.0) (ffi-write-f32 isc 4 1.0) (ffi-write-f32 isc 8 1.0) (ffi-write-f32 isc 12 1.0)
+      (ffi-write-i32 ib 0 16909060) (ffi-write-i32 ib 16 33818120)
+      (chk! "i8 base" (fx= (c-dw-vbase ie ib 64 4 16 16 9 isc 4) 0))
+      (chk! "i8 qry" (fx= (c-dw-vqry ie ib 16 1 16 16 9 isc 1) 0))
+      (ffi-write-i32 es 0 1) (ffi-write-i32 es 4 48) (ffi-write-i32 es 8 4)
+      (ffi-write-i32 es 12 1) (ffi-write-i32 es 16 16) (ffi-write-i32 es 20 2)
+      (chk! "i8 exact" (fx= (c-dw-vexact ie es 0) 0))
+      (chk! "i8 dl" (and (fx= (c-dw-vdl ie od 8 oi 8 0 0) 0) (fx= (ffi-read-u32 oi 0) 0)))
+      (c-dw-eng-destroy ie))
+    (c-free icfg) (c-free iep) (c-free ib) (c-free isc) (c-free od) (c-free oi) (c-free es))
+  ;; Safe FFI _aln round-trip
+  (let ((h (df/dw-ffi-create-rel 0 8 256 8)))
+    (chk! "ffi create" (fx>= h 1))
+    (let ((tok (df/dw-ffi-acquire-lease h)))
+      (chk! "ffi lease" (fx>= tok 1))
+      (chk! "ffi write" (fx= (df/dw-ffi-write-i32 h tok 0 42) 0))
+      (chk! "ffi read" (fx= (df/dw-ffi-read-i32 h tok 0) 42))
+      (chk! "ffi begin" (fx= (df/dw-ffi-begin-col h tok 0 1 1 0) 0))
+      (chk! "ffi commit" (fx= (df/dw-ffi-commit-chunk h tok 0 0 1 0) 0))
+      (chk! "ffi finalize" (fx= (df/dw-ffi-finalize-col h tok 0) 0))
+      (chk! "ffi destroy" (fx= (df/dw-ffi-destroy h) 0)))) 0)
+
+;; Fill 64x16 FP32 base vectors and degree-32 adjacency list for HNSW L_max=2 regression.
+(def- fill-hnsw-data ((bb int) (qb int) (adj int) (i i64)) -> i64 !ffi
+  (if (fx>= i 64) 0
+    (let ((v (* (f64 i) 0.25)) (b (fx* i 128)))
+      (let ((df (lambda (d)
+                  (ffi-write-f32 bb (fx* (fx+ (fx* i 16) d) 4) v)
+                  (if (fx= i 5)
+                    (progn (ffi-write-f32 qb (fx* d 4) v)
+                           (ffi-write-f32 qb (fx* (fx+ 16 d) 4) v)
+                           (ffi-write-f32 qb (fx* (fx+ 32 d) 4) v)
+                           (ffi-write-f32 qb (fx* (fx+ 48 d) 4) v)) 0))))
+        (df 0) (df 1) (df 2) (df 3) (df 4) (df 5) (df 6) (df 7)
+        (df 8) (df 9) (df 10) (df 11) (df 12) (df 13) (df 14) (df 15))
+      (let ((af (lambda (j) (ffi-write-i32 adj (fx+ b (fx* j 4)) (fxmod (fx+ i (fx+ j 1)) 64)))))
+        (af 0) (af 1) (af 2) (af 3) (af 4) (af 5) (af 6) (af 7)
+        (af 8) (af 9) (af 10) (af 11) (af 12) (af 13) (af 14) (af 15)
+        (af 16) (af 17) (af 18) (af 19) (af 20) (af 21) (af 22) (af 23)
+        (af 24) (af 25) (af 26) (af 27) (af 28) (af 29) (af 30) (af 31))
+      (fill-hnsw-data bb qb adj (fx+ i 1)))))
+
+;; Exercises empty exact search beyond staging_bytes and 2-level HNSW improving hop with rerank=1.
+(def- run-oracle-vec-regressions () -> i64 (!io !ffi)
+  (let* ((vc (c-calloc 1 176)) (ep (c-calloc 1 8)) (qb (c-calloc 2048 4)) (bb (c-calloc 1024 4))
+         (od (c-calloc 2048 4)) (oi (c-calloc 2048 4)) (oq (c-calloc 1 4)) (ok (c-calloc 1 4))
+         (es (c-calloc 1 48)) (adj (c-calloc 2048 4)) (lo (c-calloc 3 4)) (rp (c-calloc 5 4))
+         (ci (c-calloc 2 4)) (nids (c-calloc 4 4)) (dp (c-calloc 4 4)) (ga (c-calloc 18 8)) (gs (c-calloc 1 72)))
+    (ffi-write-i32 vc 0 1) (ffi-write-i32 vc 4 176) (ffi-write-i32 vc 12 2) (ffi-write-i32 vc 16 64)
+    (ffi-write-i32 vc 20 8) (ffi-write-i32 vc 24 1) (ffi-write-i32 vc 28 16) (ffi-write-i32 vc 32 4)
+    (ffi-write-i32 vc 36 16) (ffi-write-u64 vc 112 16) (ffi-write-i32 vc 48 5) (ffi-write-i32 vc 40 64)
+    (ffi-write-i32 vc 44 16) (ffi-write-i32 vc 52 128) (ffi-write-i32 vc 56 16) (ffi-write-i32 vc 60 16)
+    (ffi-write-i32 vc 72 32) (ffi-write-i32 vc 76 2) (ffi-write-i32 vc 80 8) (ffi-write-i32 vc 84 16)
+    (ffi-write-i32 vc 88 128) (ffi-write-i32 vc 92 32) (ffi-write-i32 vc 96 4)
+    (ffi-write-i32 vc 100 1) (ffi-write-u64 vc 160 4096)
+    (chk! "vec regress create" (fx= (c-dw-create vc ep) 0))
+    (let ((ve (ffi-read-u64 ep 0)))
+      (chk! "empty vbase" (fx= (c-dw-vbase ve qb 0 0 16 16 5 0 0) 0))
+      (chk! "empty vqry" (fx= (c-dw-vqry ve qb 8192 128 16 16 5 0 0) 0))
+      (ffi-write-i32 es 0 1) (ffi-write-i32 es 4 48) (ffi-write-i32 es 8 0)
+      (ffi-write-i32 es 12 128) (ffi-write-i32 es 16 16) (ffi-write-i32 es 20 16)
+      (chk! "empty exact n=0" (fx= (c-dw-vexact ve es 0) 0))
+      (chk! "empty exact dl" (and (fx= (c-dw-vdl ve od 2048 oi 2048 oq ok) 0)
+                                  (fx= (ffi-read-u32 oq 0) 128) (fx= (ffi-read-u32 ok 0) 16)
+                                  (fx= (ffi-read-u32 oi 8188) 4294967295)
+                                  (f64> (ffi-read-f32 od 8188) 1e30)))
+      (fill-hnsw-data bb qb adj 0)
+      (chk! "hnsw vbase" (fx= (c-dw-vbase ve bb 4096 64 16 16 5 0 0) 0))
+      (chk! "hnsw vqry" (fx= (c-dw-vqry ve qb 256 4 16 16 5 0 0) 0))
+      (ffi-write-i32 lo 0 0) (ffi-write-i32 lo 4 999) (ffi-write-i32 lo 8 4)
+      (ffi-write-i32 rp 0 0) (ffi-write-i32 rp 4 1) (ffi-write-i32 rp 8 1) (ffi-write-i32 rp 12 2) (ffi-write-i32 rp 16 2)
+      (ffi-write-i32 ci 0 1) (ffi-write-i32 ci 4 3)
+      (ffi-write-i32 nids 0 0) (ffi-write-i32 nids 4 5) (ffi-write-i32 nids 8 0) (ffi-write-i32 nids 12 5)
+      (ffi-write-i32 dp 0 0) (ffi-write-i32 dp 4 5) (ffi-write-i32 dp 8 0) (ffi-write-i32 dp 12 1)
+      (ffi-write-u64 ga 0 ve) (ffi-write-u64 ga 8 32) (ffi-write-u64 ga 16 2) (ffi-write-u64 ga 24 4)
+      (ffi-write-u64 ga 32 2) (ffi-write-u64 ga 40 2) (ffi-write-u64 ga 48 adj) (ffi-write-u64 ga 56 2048)
+      (ffi-write-u64 ga 64 lo) (ffi-write-u64 ga 72 3) (ffi-write-u64 ga 80 rp) (ffi-write-u64 ga 88 5)
+      (ffi-write-u64 ga 96 ci) (ffi-write-u64 ga 104 2) (ffi-write-u64 ga 112 nids) (ffi-write-u64 ga 120 4)
+      (ffi-write-u64 ga 128 dp) (ffi-write-u64 ga 136 4)
+      (chk! "hnsw bad csr reject" (fx= (c-dw-gload ga) 1))
+      (ffi-write-i32 lo 4 2)
+      (chk! "hnsw good load" (fx= (c-dw-gload ga) 0))
+      (ffi-write-i32 gs 0 1) (ffi-write-i32 gs 4 72) (ffi-write-i32 gs 8 64) (ffi-write-i32 gs 12 4)
+      (ffi-write-i32 gs 16 16) (ffi-write-i32 gs 20 4) (ffi-write-i32 gs 24 8) (ffi-write-i32 gs 28 16)
+      (ffi-write-i32 gs 32 2) (ffi-write-i32 gs 36 8) (ffi-write-i32 gs 44 1)
+      (chk! "hnsw L2 search" (fx= (c-dw-gsrch ve gs 0) 0))
+      (chk! "hnsw hop=5 rerank" (and (fx= (c-dw-vdl ve od 2048 oi 2048 oq ok) 0)
+                                     (fx= (ffi-read-u32 oq 0) 4) (fx= (ffi-read-u32 ok 0) 4)
+                                     (fx= (ffi-read-u32 oi 0) 5) (f64-near? (ffi-read-f32 od 0) 0.0 1e-4)))
+      (c-dw-eng-destroy ve))
+    (c-free vc) (c-free ep) (c-free qb) (c-free bb) (c-free od) (c-free oi) (c-free oq) (c-free ok)
+    (c-free es) (c-free adj) (c-free lo) (c-free rp) (c-free ci) (c-free nids) (c-free dp) (c-free ga) (c-free gs) 0))
+
+;; Fill sequential u32 array modulo m.
+(def- fill-u32-mod ((p int) (i i64) (n i64) (m i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-i32 p (fx* i 4) (fxand i m)) (fill-u32-mod p (fx+ i 1) n m))))
+
+;; Verify 40K wave-scan join output op[i]==i and ob[i]==(i&8191).
+(def- chk-40k-join ((op int) (ob int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((and (fx= (ffi-read-u32 op (fx* i 4)) i) (fx= (ffi-read-u32 ob (fx* i 4)) (fxand i 8191)))
+     (chk-40k-join op ob (fx+ i 1) n))
+    (t nil)))
+
+;; Fill constant u32 value across n elements.
+(def- fill-u32-const ((p int) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i32 p (fx* i 4) v) (fill-u32-const p (fx+ i 1) n v))))
+
+;; Verify ascending u32 sequence [0..n-1].
+(def- chk-u32-asc ((p int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u32 p (fx* i 4)) i) (chk-u32-asc p (fx+ i 1) n))
+    (t nil)))
+
+;; Populate 4-split K=256 Q=2 tournament merge oracle vectors.
+(def- fill-split4-base ((vb int) (i i64)) -> i64 !ffi
+  (if (fx>= i 4096) 0
+    (progn (ffi-write-f32 vb (fx* i 64) 10000.0) (fill-split4-base vb (fx+ i 1)))))
+
+;; Place 256 interleaved targets across 4 splits for q0 and q1.
+(def- fill-split4-targets ((vb int) (r i64)) -> i64 !ffi
+  (if (fx>= r 256) 0
+    (let* ((sp (fxand r 3)) (sl (fxshr r 2))
+           (id0 (fx+ (fx* sp 1024) sl)) (id1 (fx+ id0 512)))
+      (ffi-write-f32 vb (fx* id0 64) (f64 r))
+      (ffi-write-f32 vb (fx* id1 64) (+ 1000.0 (f64 r)))
+      (fill-split4-targets vb (fx+ r 1)))))
+
+;; Verify all 256 top-K IDs and L2 distances for both q0 and q1 across 4 splits.
+(def- chk-split4-merge ((od int) (oi int) (r i64)) -> bool !ffi
+  (if (fx>= r 256) t
+    (let* ((sp (fxand r 3)) (sl (fxshr r 2))
+           (e0 (fx+ (fx* sp 1024) sl)) (e1 (fx+ e0 512))
+           (ed (* (f64 r) (f64 r))))
+      (if (and (fx= (ffi-read-u32 oi (fx* r 4)) e0)
+               (f64-near? (ffi-read-f32 od (fx* r 4)) ed 1e-2)
+               (fx= (ffi-read-u32 oi (fx* (fx+ 256 r) 4)) e1)
+               (f64-near? (ffi-read-f32 od (fx* (fx+ 256 r) 4)) ed 1e-2))
+        (chk-split4-merge od oi (fx+ r 1))
+        nil))))
+
+;; Exercises 40K wave scan, 4K deterministic duplicate-key join order, and 4-split Q=2 K=256 merge.
+(def- run-oracle-scale-regressions () -> i64 (!io !ffi)
+  (let* ((wc (c-calloc 1 176)) (ep (c-calloc 1 8)) (cnt (c-calloc 1 8))
+         (hb (c-calloc 8192 4)) (hp (c-calloc 40000 4)) (op (c-calloc 40000 4)) (ob (c-calloc 40000 4))
+         (jb (c-calloc 1 32)) (jp (c-calloc 1 48)) (vb (c-calloc 65536 4)) (vq (c-calloc 32 4))
+         (od (c-calloc 512 4)) (oi (c-calloc 512 4)) (oq (c-calloc 1 4)) (ok (c-calloc 1 4)) (es (c-calloc 1 48)))
+    (ffi-write-i32 wc 0 1) (ffi-write-i32 wc 4 176) (ffi-write-i32 wc 12 6) (ffi-write-i32 wc 16 40000)
+    (ffi-write-i32 wc 20 4) (ffi-write-i32 wc 24 2) (ffi-write-i32 wc 28 16) (ffi-write-i32 wc 32 4)
+    (ffi-write-i32 wc 36 16) (ffi-write-u64 wc 112 8192) (ffi-write-u64 wc 120 4096)
+    (ffi-write-i32 wc 48 5) (ffi-write-i32 wc 40 4096) (ffi-write-i32 wc 44 16)
+    (ffi-write-i32 wc 52 4) (ffi-write-i32 wc 56 256) (ffi-write-i32 wc 60 256)
+    (chk! "scale regress create" (fx= (c-dw-create wc ep) 0))
+    (let ((we (ffi-read-u64 ep 0)))
+      (fill-u32-mod hb 0 8192 8191) (fill-u32-mod hp 0 40000 8191)
+      (chk! "40k up b" (fx= (c-dw-upload we 0 hb 32768 0 0 8192 2) 0))
+      (chk! "40k up p" (fx= (c-dw-upload we 1 hp 160000 0 0 40000 2) 0))
+      (ffi-write-i32 jb 0 1) (ffi-write-i32 jb 4 32) (ffi-write-i32 jb 8 0)
+      (ffi-write-i32 jb 12 0) (ffi-write-i32 jb 16 1) (ffi-write-u64 jb 24 8192)
+      (chk! "40k jbuild" (fx= (c-dw-jbuild we jb 0) 0))
+      (ffi-write-i32 jp 0 1) (ffi-write-i32 jp 4 48) (ffi-write-i32 jp 8 0)
+      (ffi-write-i32 jp 12 1) (ffi-write-i32 jp 16 2) (ffi-write-i32 jp 20 3)
+      (ffi-write-u64 jp 32 40000) (ffi-write-u64 jp 40 40000)
+      (chk! "40k jprobe" (and (fx= (c-dw-jprobe we jp cnt 0) 0) (fx= (ffi-read-i64 cnt 0) 40000)))
+      (chk! "40k dl" (and (fx= (c-dw-download we 2 op 160000 0 0 0 0) 0)
+                          (fx= (c-dw-download we 3 ob 160000 0 0 0 0) 0)))
+      (chk! "40k wave exact" (chk-40k-join op ob 0 40000))
+      (fill-u32-const hb 0 4096 77) (ffi-write-i32 hp 0 77)
+      (chk! "4k dup up" (and (fx= (c-dw-upload we 4 hb 16384 0 0 4096 2) 0)
+                             (fx= (c-dw-upload we 5 hp 4 0 0 1 2) 0)))
+      (ffi-write-i32 jb 8 1) (ffi-write-i32 jb 12 4) (ffi-write-i32 jb 16 0)
+      (ffi-write-i32 jb 20 0) (ffi-write-u64 jb 24 4096)
+      (chk! "4k dup build unord" (fx= (c-dw-jbuild we jb 0) 0))
+      (ffi-write-i32 jp 8 1) (ffi-write-i32 jp 12 5) (ffi-write-i32 jp 28 1)
+      (ffi-write-u64 jp 32 1) (ffi-write-u64 jp 40 4096)
+      (chk! "4k dup reject det-on-unord" (fx= (c-dw-jprobe we jp cnt 0) 1))
+      (ffi-write-i32 jb 20 1)
+      (chk! "4k dup build det" (fx= (c-dw-jbuild we jb 0) 0))
+      (chk! "4k dup probe det" (and (fx= (c-dw-jprobe we jp cnt 0) 0) (fx= (ffi-read-i64 cnt 0) 4096)))
+      (chk! "4k dup dl" (fx= (c-dw-download we 3 ob 16384 0 0 0 0) 0))
+      (chk! "4k dup exact asc" (chk-u32-asc ob 0 4096))
+      (fill-split4-base vb 0) (fill-split4-targets vb 0)
+      (ffi-write-f32 vq 0 0.0) (ffi-write-f32 vq 64 1000.0)
+      (chk! "split4 vbase" (fx= (c-dw-vbase we vb 262144 4096 16 16 5 0 0) 0))
+      (chk! "split4 vqry" (fx= (c-dw-vqry we vq 128 2 16 16 5 0 0) 0))
+      (ffi-write-i32 es 0 1) (ffi-write-i32 es 4 48) (ffi-write-i32 es 8 4096)
+      (ffi-write-i32 es 12 2) (ffi-write-i32 es 16 16) (ffi-write-i32 es 20 256)
+      (chk! "split4 exact" (fx= (c-dw-vexact we es 0) 0))
+      (chk! "split4 dl" (and (fx= (c-dw-vdl we od 512 oi 512 oq ok) 0)
+                             (fx= (ffi-read-u32 oq 0) 2) (fx= (ffi-read-u32 ok 0) 256)))
+      (chk! "split4 K=256 Q=2 merge exact" (chk-split4-merge od oi 0))
+      (c-dw-eng-destroy we))
+    (c-free wc) (c-free ep) (c-free cnt) (c-free hb) (c-free hp) (c-free op) (c-free ob)
+    (c-free jb) (c-free jp) (c-free vb) (c-free vq) (c-free od) (c-free oi) (c-free oq) (c-free ok) (c-free es) 0))
+
+;; Fill high-contention 32-bit/64-bit keys (mod 8) and F64 values (k + 1.0) for join/agg race testing.
+(def- fill-hot-keys ((k32 int) (k64 int) (fv int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((k (fxand i 7)))
+      (ffi-write-i32 k32 (fx* i 4) k)
+      (ffi-write-u64 k64 (fx* i 8) (fx+ 1000000000000 k))
+      (ffi-write-f64 fv (fx* i 8) (f64 (fx+ k 1)))
+      (fill-hot-keys k32 k64 fv (fx+ i 1) n))))
+
+;; Verify high-contention join output pair membership & exact multiplicity (16,384 unique build rows, 2,048 per probe key 0..7).
+(def- chk-hot-join ((ob int) (op int) (seen int) (pcnt int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    (chk-hot-join-counts seen pcnt 0 0)
+    (let ((b (ffi-read-u32 ob (fx* i 4))) (p (ffi-read-u32 op (fx* i 4))))
+      (if (or (fx>= b 16384) (fx>= p 8) (not (fx= (fxand b 7) p))
+              (not (fx= (ffi-read-u8 seen b) 0)))
+        nil
+        (progn
+          (ffi-write-u8 seen b 1)
+          (ffi-write-i32 pcnt (fx* p 4) (fx+ (ffi-read-i32 pcnt (fx* p 4)) 1))
+          (chk-hot-join ob op seen pcnt (fx+ i 1) n))))))
+
+;; Verify every build row 0..16383 was seen once and every probe row 0..7 appeared 2,048 times.
+(def- chk-hot-join-counts ((seen int) (pcnt int) (bi i64) (pi i64)) -> bool !ffi
+  (cond
+    ((fx< bi 16384)
+     (if (fx= (ffi-read-u8 seen bi) 1) (chk-hot-join-counts seen pcnt (fx+ bi 1) pi) nil))
+    ((fx< pi 8)
+     (if (fx= (ffi-read-i32 pcnt (fx* pi 4)) 2048) (chk-hot-join-counts seen pcnt bi (fx+ pi 1)) nil))
+    (t t)))
+
+;; Verify 8 distinct group keys 0..7 appear exactly once (mask == 255) with exact sum 2048*(k+1).
+(def- chk-hot-agg ((gk int) (gs int) (is64 bool) (i i64) (n i64) (mask i64)) -> bool !ffi
+  (if (fx>= i n) (fx= mask 255)
+    (let* ((k (if is64 (fx- (ffi-read-i64 gk (fx* i 8)) 1000000000000) (ffi-read-u32 gk (fx* i 4))))
+           (bit (if (and (fx>= k 0) (fx< k 8)) (fxshl 1 k) 0))
+           (exp (* 2048.0 (f64 (fx+ k 1))))
+           (got (ffi-read-f64 gs (fx* i 8))))
+      (if (and (fx> bit 0) (fx= (fxand mask bit) 0) (f64-near? got exp 1e-6))
+        (chk-hot-agg gk gs is64 (fx+ i 1) n (fxor mask bit))
+        nil))))
+
+;; High-contention 32-bit & 64-bit key join + group-by regression (16,384 rows -> 8 hot buckets).
+(def- run-contention-regressions () -> i64 (!io !ffi)
+  (let* ((k32 (c-calloc 16384 4)) (k64 (c-calloc 16384 8)) (fv (c-calloc 16384 8))
+         (p32 (c-calloc 8 4)) (p64 (c-calloc 8 8)) (gk (c-calloc 16 8)) (gs (c-calloc 16 8))
+         (ob (c-calloc 16384 4)) (op (c-calloc 16384 4)) (seen (c-calloc 16384 1)) (pcnt (c-calloc 8 4))
+         (ep (c-calloc 1 8)) (cnt (c-calloc 1 8)) (jb (c-calloc 1 32)) (jp (c-calloc 1 48))
+         (ag (c-calloc 1 160)) (c32 (c-calloc 1 176)) (c64 (c-calloc 1 176)))
+    (fill-hot-keys k32 k64 fv 0 16384)
+    (fill-hot-keys p32 p64 gs 0 8)
+    (ffi-write-i32 c32 0 1) (ffi-write-i32 c32 4 176) (ffi-write-i32 c32 12 6) (ffi-write-i32 c32 16 16384)
+    (ffi-write-i32 c32 20 8) (ffi-write-i32 c32 24 1) (ffi-write-i32 c32 28 16) (ffi-write-i32 c32 32 4)
+    (ffi-write-i32 c32 36 16) (ffi-write-u64 c32 112 16384)
+    (ffi-write-i32 c64 0 1) (ffi-write-i32 c64 4 176) (ffi-write-i32 c64 12 6) (ffi-write-i32 c64 16 16384)
+    (ffi-write-i32 c64 20 8) (ffi-write-i32 c64 24 1) (ffi-write-i32 c64 28 16) (ffi-write-i32 c64 32 8)
+    (ffi-write-i32 c64 36 16) (ffi-write-u64 c64 112 16384)
+    (chk! "hot32 create" (fx= (c-dw-create c32 ep) 0))
+    (let ((e32 (ffi-read-u64 ep 0)))
+      (chk! "hot32 up" (and (fx= (c-dw-upload e32 0 k32 65536 0 0 16384 2) 0)
+                            (fx= (c-dw-upload e32 1 p32 32 0 0 8 2) 0)
+                            (fx= (c-dw-upload e32 2 fv 131072 0 0 16384 6) 0)))
+      (ffi-write-i32 jb 0 1) (ffi-write-i32 jb 4 32) (ffi-write-i32 jb 8 0)
+      (ffi-write-i32 jb 12 0) (ffi-write-i32 jb 16 0) (ffi-write-u64 jb 24 16384)
+      (chk! "hot32 jbuild" (fx= (c-dw-jbuild e32 jb 0) 0))
+      (ffi-write-i32 jp 0 1) (ffi-write-i32 jp 4 48) (ffi-write-i32 jp 8 0)
+      (ffi-write-i32 jp 12 1) (ffi-write-i32 jp 16 3) (ffi-write-i32 jp 20 4)
+      (ffi-write-u64 jp 32 8) (ffi-write-u64 jp 40 16384)
+      (chk! "hot32 jprobe exact 16384" (and (fx= (c-dw-jprobe e32 jp cnt 0) 0) (fx= (ffi-read-i64 cnt 0) 16384)))
+      (chk! "hot32 jprobe dl" (and (fx= (c-dw-download e32 4 ob 65536 0 0 0 0) 0)
+                                   (fx= (c-dw-download e32 3 op 65536 0 0 0 0) 0)))
+      (chk! "hot32 jprobe exact pairs" (chk-hot-join ob op seen pcnt 0 16384))
+      (ffi-write-i32 ag 0 1) (ffi-write-i32 ag 4 160) (ffi-write-i32 ag 8 0) (ffi-write-i32 ag 12 3)
+      (ffi-write-i32 ag 16 1) (ffi-write-i32 ag 32 2) (ffi-write-i32 ag 64 4) (ffi-write-i32 ag 96 2)
+      (ffi-write-u64 ag 128 16384) (ffi-write-u64 ag 136 16)
+      (chk! "hot32 agg 8 groups" (and (fx= (c-dw-groupby e32 ag cnt 0) 0) (fx= (ffi-read-i64 cnt 0) 8)))
+      (chk! "hot32 agg dl" (and (fx= (c-dw-download e32 3 gk 32 0 0 0 0) 0)
+                                (fx= (c-dw-download e32 4 gs 64 0 0 0 0) 0)))
+      (chk! "hot32 agg sums exact" (chk-hot-agg gk gs nil 0 8 0))
+      (c-dw-eng-destroy e32))
+    (c-free seen) (c-free pcnt)
+    (let ((seen64 (c-calloc 16384 1)) (pcnt64 (c-calloc 8 4)))
+      (chk! "hot64 create" (fx= (c-dw-create c64 ep) 0))
+      (let ((e64 (ffi-read-u64 ep 0)))
+        (chk! "hot64 up" (and (fx= (c-dw-upload e64 0 k64 131072 0 0 16384 4) 0)
+                              (fx= (c-dw-upload e64 1 p64 64 0 0 8 4) 0)
+                              (fx= (c-dw-upload e64 2 fv 131072 0 0 16384 6) 0)))
+        (chk! "hot64 jbuild" (fx= (c-dw-jbuild e64 jb 0) 0))
+        (chk! "hot64 jprobe exact 16384" (and (fx= (c-dw-jprobe e64 jp cnt 0) 0) (fx= (ffi-read-i64 cnt 0) 16384)))
+        (chk! "hot64 jprobe dl" (and (fx= (c-dw-download e64 4 ob 65536 0 0 0 0) 0)
+                                     (fx= (c-dw-download e64 3 op 65536 0 0 0 0) 0)))
+        (chk! "hot64 jprobe exact pairs" (chk-hot-join ob op seen64 pcnt64 0 16384))
+        (chk! "hot64 agg 8 groups" (and (fx= (c-dw-groupby e64 ag cnt 0) 0) (fx= (ffi-read-i64 cnt 0) 8)))
+        (chk! "hot64 agg dl" (and (fx= (c-dw-download e64 3 gk 64 0 0 0 0) 0)
+                                  (fx= (c-dw-download e64 4 gs 64 0 0 0 0) 0)))
+        (chk! "hot64 agg sums exact" (chk-hot-agg gk gs t 0 8 0))
+        (c-dw-eng-destroy e64))
+      (c-free seen64) (c-free pcnt64))
+    (c-free k32) (c-free k64) (c-free fv) (c-free p32) (c-free p64) (c-free gk) (c-free gs) (c-free ob) (c-free op)
+    (c-free ep) (c-free cnt) (c-free jb) (c-free jp) (c-free ag) (c-free c32) (c-free c64) 0))
+
+;; Populate i32 test column with values i - 2048 for lookback s64-bounds parity.
+(def- fill-lb-seq ((col int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-i32 col (fx* i 4) (fx- i 2048)) (fill-lb-seq col (fx+ i 1) n))))
+
+;; Verify wave == lookback filter parity on non-null I32 BETWEEN for given N and s64 bounds [lo, hi].
+(def- chk-lb-s64-case ((e int) (fs int) (cnt int) (o0 int) (o1 int) (n i64) (lo i64) (hi i64) (exp i64)) -> bool !ffi
+  (ffi-write-u64 fs 152 n)
+  (ffi-write-u64 fs 160 n)
+  (ffi-write-i64 fs 168 lo)
+  (ffi-write-i64 fs 232 hi)
+  (ffi-write-i32 fs 20 0)
+  (let ((r0 (c-dw-filter e fs cnt 0))
+        (c0 (ffi-read-i64 cnt 0)))
+    (if (or (not (fx= r0 0)) (not (fx= c0 exp)))
+      nil
+      (let ((d0 (if (fx> exp 0) (c-dw-download e 1 o0 (fx* exp 4) 0 0 0 0) 0)))
+        (ffi-write-i32 fs 20 4)
+        (let ((r1 (c-dw-filter e fs cnt 0))
+              (c1 (ffi-read-i64 cnt 0)))
+          (cond
+            ((or (not (fx= d0 0)) (not (fx= r1 0)) (not (fx= c1 exp))) nil)
+            ((fx= exp 0) t)
+            (t
+             (and (fx= (c-dw-download e 1 o1 (fx* exp 4) 0 0 0 0) 0)
+                  (eq-u32? o0 o1 0 exp)))))))))
+
+;; Fill 16x128 FP32 base vectors exercising canonical strided fma, NaN, +Inf, and exact score ties.
+(def- fill-d128-rows ((bv int) (r i64)) -> i64 !ffi
+  (if (fx>= r 16) 0
+    (let ((off (fx* r 512)))
+      (cond
+        ((or (fx= r 0) (fx= r 4)) (ffi-write-i32 bv off 2143289344)) ;; quiet NaN 0x7fc00000
+        ((or (fx= r 1) (fx= r 3))
+         (ffi-write-i32 bv (fx+ off 256) 1036831949) ;; dim 64 = 0.1f (0x3dcccccd)
+         (ffi-write-i32 bv (fx+ off 384) 1045220557)) ;; dim 96 = 0.2f (0x3e4ccccd)
+        ((fx= r 2) (ffi-write-i32 bv off 2139095040)) ;; +Inf 0x7f800000
+        (t (ffi-write-f32 bv off (f64 (fx- r 4)))))
+      (fill-d128-rows bv (fx+ r 1)))))
+
+;; Exercises lookback s64 BETWEEN bounds parity (full tile + tail) and D=128 FP32 canonical + NaN/Inf/tie exact search.
+(def- run-fastpath-edge-regressions () -> i64 (!io !ffi)
+  (let* ((cfg (make-cfg 5)) (ep (c-calloc 1 8)) (col (c-calloc 4101 4))
+         (o0 (c-calloc 4101 4)) (o1 (c-calloc 4101 4)) (fs (c-calloc 1 488)) (cnt (c-calloc 1 8))
+         (bv (c-calloc 2048 4)) (qv (c-calloc 128 4)) (od (c-calloc 16 4)) (oi (c-calloc 16 4))
+         (oq (c-calloc 1 4)) (ok (c-calloc 1 4)) (es (c-calloc 1 48)))
+    (chk! "edge cfg create" (fx= (c-dw-create cfg ep) 0))
+    (let ((e (ffi-read-u64 ep 0)))
+      (fill-lb-seq col 0 4101)
+      (chk! "lb s64 up" (fx= (c-dw-upload e 0 col 16404 0 0 4101 1) 0))
+      (ffi-write-i32 fs 0 1) (ffi-write-i32 fs 4 488) (ffi-write-i32 fs 8 1)
+      (ffi-write-i32 fs 16 1) (ffi-write-i32 fs 24 0) (ffi-write-i32 fs 56 7)
+      (chk! "lb s64 [2^32,2^32] 4096" (chk-lb-s64-case e fs cnt o0 o1 4096 4294967296 4294967296 0))
+      (chk! "lb s64 [2^32,2^32] 4101" (chk-lb-s64-case e fs cnt o0 o1 4101 4294967296 4294967296 0))
+      (chk! "lb s64 [-3e9,3e9] 4096" (chk-lb-s64-case e fs cnt o0 o1 4096 -3000000000 3000000000 4096))
+      (chk! "lb s64 [-3e9,3e9] 4101" (chk-lb-s64-case e fs cnt o0 o1 4101 -3000000000 3000000000 4101))
+      (chk! "lb s64 [-100,100] 4096" (chk-lb-s64-case e fs cnt o0 o1 4096 -100 100 201))
+      (chk! "lb s64 [-100,100] 4101" (chk-lb-s64-case e fs cnt o0 o1 4101 -100 100 201))
+      (fill-d128-rows bv 0)
+      (chk! "d128 vbase" (fx= (c-dw-vbase e bv 8192 16 128 128 5 0 0) 0))
+      (chk! "d128 vqry" (fx= (c-dw-vqry e qv 512 1 128 128 5 0 0) 0))
+      (ffi-write-i32 es 0 1) (ffi-write-i32 es 4 48) (ffi-write-i32 es 8 16)
+      (ffi-write-i32 es 12 1) (ffi-write-i32 es 16 128) (ffi-write-i32 es 20 1)
+      (chk! "d128 k=1 run" (fx= (c-dw-vexact e es 0) 0))
+      (chk! "d128 k=1 exact+nan"
+            (and (fx= (c-dw-vdl e od 16 oi 16 oq ok) 0)
+                 (fx= (ffi-read-u32 oi 0) 1)
+                 (fx= (ffi-read-u32 od 0) 1028443341))) ;; 0x3d4ccccd canonical fmaf(0.2,0.2,fmaf(0.1,0.1,0))
+      (ffi-write-i32 es 20 16)
+      (chk! "d128 k=16 run" (fx= (c-dw-vexact e es 0) 0))
+      (chk! "d128 k=16 exact+tie+inf+nan"
+            (and (fx= (c-dw-vdl e od 16 oi 16 oq ok) 0)
+                 (fx= (ffi-read-u32 oi 0) 1) (fx= (ffi-read-u32 od 0) 1028443341)
+                 (fx= (ffi-read-u32 oi 4) 3) (fx= (ffi-read-u32 od 4) 1028443341)
+                 (fx= (ffi-read-u32 oi 8) 5) (fx= (ffi-read-u32 oi 48) 15)
+                 (fx= (ffi-read-u32 oi 52) 2) (fx= (ffi-read-u32 od 52) 2139095040)
+                 (fx= (ffi-read-u32 oi 56) 0) (fx= (ffi-read-u32 oi 60) 4)))
+      (c-dw-eng-destroy e))
+    (c-free cfg) (c-free ep) (c-free col) (c-free o0) (c-free o1) (c-free fs) (c-free cnt)
+    (c-free bv) (c-free qv) (c-free od) (c-free oi) (c-free oq) (c-free ok) (c-free es) 0))
+
+;; CLI entrypoint for Pure-Alien live GPU suite.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((cfg (make-cfg 5)) (ep (c-calloc 1 8)) (vs (c-calloc 1 72)))
+    (chk! "engine_create" (fx= (c-dw-create cfg ep) 0))
+    (let ((e (ffi-read-u64 ep 0)))
+      (ffi-write-i32 vs 0 1) (ffi-write-i32 vs 4 72)
+      (chk! "vram_stats" (fx= (c-dw-vram e vs) 0))
+      (print (cat "AlienDW-GPU Pure-Alien Live: sm_" (str (ffi-read-u32 vs 8)) (str (ffi-read-u32 vs 12))
+                  " SMs=" (str (ffi-read-u32 vs 20)) " slab=" (str (ffi-read-u64 vs 24)) " B\n"))
+      (run-filter-sort-join e)
+      (run-groupby-and-q6 e)
+      (run-vec-and-ffi-tests e)
+      (c-dw-eng-destroy e))
+    (run-oracle-vec-regressions)
+    (run-oracle-scale-regressions)
+    (run-contention-regressions)
+    (run-fastpath-edge-regressions)
+    (c-free cfg) (c-free ep) (c-free vs)
+    (print "PURE_ALIEN_DW_GPU_LIVE_PASS\n") 0))
