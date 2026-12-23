@@ -10,7 +10,8 @@
   (import touch.codec :as cod)
   (export sort-props-i32 keep-props-i32 sort-props-str keep-props-str
           field-text-default sort-binds
-          diff-props-i32 diff-props-str diff-binds)
+          diff-props-i32 diff-props-str diff-binds
+          str-eq-fast op-order-id ops-id-bounds index-ops-vec index-ops)
 
   ;; Tail-recursive reverse-prepend of rev-head onto tail (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- rev-append-i32 ((rev-head (list ui/PropI32)) (tail (list ui/PropI32))) -> (list ui/PropI32)
@@ -372,4 +373,45 @@
                         (cons (cod/BpBindEvent nid ok 0) acc)))
            (t
             (diff-binds nid old (cdr cur)
-                        (cons (cod/BpBindEvent nid ck (ui/eventbind-handler-id c)) acc)))))))))
+                        (cons (cod/BpBindEvent nid ck (ui/eventbind-handler-id c)) acc))))))))
+
+  ;; Fast string equality skipping polymorphic rt_b_equal for identity and 0..2-byte strings.
+  (def str-eq-fast ((a str) (b str)) -> bool
+    (if (eq a b) t
+      (let ((na (len a)))
+        (cond
+          ((not (fx= na (len b))) nil)
+          ((fx= na 0) t)
+          ((not (fx= (byte a 0) (byte b 0))) nil)
+          ((fx= na 1) t)
+          ((fx= na 2) (fx= (byte a 1) (byte b 1)))
+          (t (equal a b))))))
+
+  ;; Extract the canonical ordering node-id for one staged structural op.
+  (def op-order-id ((op cod/BpOp)) -> i64
+    (match op
+      ((cod/BpInsertChild parent _ _) parent)
+      ((cod/BpMoveChild parent _ _) parent)
+      ((cod/BpRemoveChild _ child) child)
+      ((cod/BpDestroy node) node)
+      (_ 0)))
+
+  ;; Scan staged ops for (values min-id max-id) to select single-node or flat-bucket canonicalization.
+  (def ops-id-bounds ((ops (list cod/BpOp)) (mn i64) (mx i64)) -> (values i64 i64)
+    (if (null ops)
+      (values mn mx)
+      (let ((id (op-order-id (car ops))))
+        (ops-id-bounds (cdr ops) (if (fx< id mn) id mn) (if (fx> id mx) id mx)))))
+
+  ;; Bucket ops into a dense affine vector indexed by (id - mn) for O(1) lookup without HAMT map allocation.
+  (def index-ops-vec ((ops (list cod/BpOp)) (mn i64) (bks (!vec (list cod/BpOp)))) -> (vec (list cod/BpOp))
+    (if (null ops)
+      bks
+      (let* ((op (car ops)) (idx (fx- (op-order-id op) mn)))
+        (index-ops-vec (cdr ops) mn (put bks idx (cons op (at bks idx)))))))
+
+  ;; Index operations by the node that determines their canonical traversal order (wide-span fallback).
+  (def index-ops ((ops (list cod/BpOp)) (out (!map i64 (list cod/BpOp)))) -> (!map i64 (list cod/BpOp))
+    (if (null ops) out
+      (let* ((op (car ops)) (id (op-order-id op)))
+        (index-ops (cdr ops) (put out id (cons op (get-or out id nil))))))))

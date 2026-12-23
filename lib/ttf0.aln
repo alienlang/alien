@@ -67,8 +67,13 @@
     (cmap-fmt i64)
     (cmap-off i64)
     (cmap-end i64)
+    (cmap-fsc i64)
+    (cmap-fec i64)
+    (cmap-fdelta i64)
     (kern-off i64)
     (kern-npairs i64)
+    (kern-min-key i64)
+    (kern-max-key i64)
     (limits TtfLimits)
     (fallback (? TtfFont)))
 
@@ -93,10 +98,6 @@
   (def- v-at ((v i64-vec) (i i64)) -> i64 (if (fx< (len v) 0) (v-at v i) (at v i)))
   ;; Out-of-line mutable !i64-vec write helper keeping Q12 decoder compact.
   (def- v-set! ((v !i64-vec) (i i64) (x i64)) -> !i64-vec (if (fx< (i64-vec-len v) 0) (v-set! v i x) (i64-vec-set v i x)))
-  ;; Out-of-line i32-vec read helper keeping contour emission compact.
-  (def- i32-at ((v i32-vec) (i i64)) -> i64 (if (fx< (i32-vec-len v) 0) (i32-at v i) (i32-vec-ref v i)))
-  ;; Out-of-line u8-vec read helper keeping contour emission compact.
-  (def- u8-at ((v u8-vec) (i i64)) -> i64 (if (fx< (u8-vec-len v) 0) (u8-at v i) (u8-vec-ref v i)))
   ;; Signed 16-bit big-endian integer at s[off..off+2).
   (def- i16be ((s str) (off i64)) -> i64
     (let ((u (u16b s off)))
@@ -197,6 +198,28 @@
               ((res/Err er) (res/Err er))
               ((res/Ok dir) (validate-tables data dir clim))))))))
 
+  ;; Extracts O(1) ASCII cmap fast-range packed as `fsc | (fec << 16) | ((fdelta + 65536) << 32)` (0 when absent).
+  (def- fast-cmap-pk ((data str) (cfmt i64) (sub i64) (ng i64)) -> i64
+    (if (fx= cfmt 12)
+      (let ((ngrp (u32b data (fx+ sub 12))))
+        (if (fx<= ngrp 0) 0
+          (let* ((sc (u32b data (fx+ sub 16))) (ec (u32b data (fx+ sub 20))) (sg (u32b data (fx+ sub 24))))
+            (if (and (fx<= sc 65) (fx>= ec 65) (fx<= ec 65535) (fx>= sc 0) (fx< (fx+ sg (fx- ec sc)) ng))
+              (fxor sc (fxor (fxshl ec 16) (fxshl (fx+ (fx- sg sc) 65536) 32)))
+              0))))
+      (let* ((segx2 (u16b data (fx+ sub 6))) (segc (fxshr segx2 1))
+             (end-base (fx+ sub 14)) (st-base (fx+ (fx+ end-base segx2) 2))
+             (dl-base (fx+ st-base segx2)) (ro-base (fx+ dl-base segx2)))
+        (if (fx<= segc 0) 0
+          (let* ((ec0 (u16b data end-base))
+                 (idx (if (and (fx< ec0 65) (fx> segc 1) (fx> (u16b data (fx+ end-base 2)) ec0)) 1 0))
+                 (o2 (fxshl idx 1)) (ec (u16b data (fx+ end-base o2))) (sc (u16b data (fx+ st-base o2)))
+                 (ro (u16b data (fx+ ro-base o2))) (dl (i16be data (fx+ dl-base o2))))
+            (if (and (fx= ro 0) (or (fx= idx 0) (fx> sc ec0)) (fx<= sc 65) (fx>= ec 65)
+                     (fx>= (fx+ sc dl) 0) (fx< (fx+ ec dl) ng) (fx<= (fx+ ec dl) 65535))
+              (fxor sc (fxor (fxshl ec 16) (fxshl (fx+ dl 65536) 32)))
+              0))))))
+
   ;; Validates required TrueType tables (head, hhea, maxp, hmtx, cmap, loca, glyf) and builds TtfFont.
   (def- validate-tables ((data str) (d i64-vec) (lim TtfLimits)) -> (res/Result TtfFont str)
     (let ((ho (v-at d 0)) (hl (v-at d 1)) (hho (v-at d 2)) (hhl (v-at d 3))
@@ -220,10 +243,21 @@
             (let* ((cp (pick-cmap-loop data cmo cme 0 cntab 0 0)) (cfmt (fxand cp 15)))
               (if (fx= cfmt 0)
                 (res/Err "ttf: no supported Unicode cmap")
-                (let ((kp (parse-kern data ko (if (fx< ko 0) 0 kl))))
+                (let* ((csub (fxand (fxshr cp 4) 268435455))
+                       (cend (fxshr cp 32))
+                       (fpk (fast-cmap-pk data cfmt csub ng))
+                       (fsc (if (fx= fpk 0) 1 (fxand fpk 65535)))
+                       (fec (if (fx= fpk 0) 0 (fxand (fxshr fpk 16) 65535)))
+                       (fdelta (if (fx= fpk 0) 0 (fx- (fxshr fpk 32) 65536)))
+                       (kp (parse-kern data ko (if (fx< ko 0) 0 kl)))
+                       (koff (if (fx< kp 0) -1 (fxand kp 4294967295)))
+                       (knp (if (fx< kp 0) 0 (fxshr kp 32)))
+                       (kmin (if (fx> knp 0) (u32b data koff) 1))
+                       (kmax (if (fx> knp 0) (u32b data (fx+ koff (fx* (fx- knp 1) 6))) 0)))
                   (res/Ok (make-ttffont data upem asc desc lgap ng nhm lfmt hmo lo go gl
-                                        cfmt (fxand (fxshr cp 4) 268435455) (fxshr cp 32)
-                                        (if (fx< kp 0) -1 (fxand kp 4294967295)) (if (fx< kp 0) 0 (fxshr kp 32)) lim nil))))))))))
+                                        cfmt csub cend fsc fec fdelta
+                                        koff knp (if (fx<= kmin kmax) kmin 0) (if (fx<= kmin kmax) kmax 4294967295)
+                                        lim nil))))))))))
 
   ;; Parses TrueType (.ttf) SFNT bytes under default TtfLimits.
   (def ttf-parse ((data str)) -> (res/Result TtfFont str)
@@ -234,7 +268,9 @@
     (make-ttffont (ttffont-data f) (ttffont-units-per-em f) (ttffont-ascender f) (ttffont-descender f) (ttffont-line-gap f)
                   (ttffont-num-glyphs f) (ttffont-num-hmetrics f) (ttffont-loca-fmt f) (ttffont-hmtx-off f)
                   (ttffont-loca-off f) (ttffont-glyf-off f) (ttffont-glyf-len f) (ttffont-cmap-fmt f)
-                  (ttffont-cmap-off f) (ttffont-cmap-end f) (ttffont-kern-off f) (ttffont-kern-npairs f) (ttffont-limits f) fb))
+                  (ttffont-cmap-off f) (ttffont-cmap-end f) (ttffont-cmap-fsc f) (ttffont-cmap-fec f)
+                  (ttffont-cmap-fdelta f) (ttffont-kern-off f) (ttffont-kern-npairs f)
+                  (ttffont-kern-min-key f) (ttffont-kern-max-key f) (ttffont-limits f) fb))
 
   ;; Truncate fallback chain at depth cap (<= 8 fonts) and cumulative glyph cap (<= 1048576) for O(1) Wasm32 stack safety.
   (def- clamp-fb-chain ((fb (? TtfFont)) (rem-d i64) (used-ng i64)) -> (? TtfFont)
@@ -266,7 +302,7 @@
     (if (fx>= lo hi)
       lo
       (let* ((mid (fxshr (fx+ lo hi) 1))
-             (ec (u16b data (fx+ end-base (fxshl mid 1)))))
+             (ec (bytes-u16be-at data (fx+ end-base (fxshl mid 1)))))
         (if (fx< ec cp)
           (cmap4-bsearch data end-base cp (fx+ mid 1) hi)
           (cmap4-bsearch data end-base cp lo mid)))))
@@ -308,21 +344,23 @@
       0
       (let* ((mid (fxshr (fx+ lo hi) 1))
              (rec (fx+ base (fx* mid 12)))
-             (sc (u32b data rec))
-             (ec (u32b data (fx+ rec 4))))
+             (sc (bytes-u32be-at data rec))
+             (ec (bytes-u32be-at data (fx+ rec 4))))
         (cond
           ((fx< cp sc) (cmap12-bsearch data base cp lo mid ng))
           ((fx> cp ec) (cmap12-bsearch data base cp (fx+ mid 1) hi ng))
-          (t (let ((gid (fx+ (u32b data (fx+ rec 8)) (fx- cp sc))))
+          (t (let ((gid (fx+ (bytes-u32be-at data (fx+ rec 8)) (fx- cp sc))))
                (if (fx< gid ng) gid 0)))))))
 
   ;; Maps a codepoint to a glyph ID in font's own cmap only (0 = unmapped).
   (def- glyph-id-own ((font TtfFont) (codepoint i64)) -> i64
     (cond
+      ((and (fx>= codepoint (ttffont-cmap-fsc font)) (fx<= codepoint (ttffont-cmap-fec font)))
+       (fx+ codepoint (ttffont-cmap-fdelta font)))
       ((or (fx< codepoint 0) (fx> codepoint 1114111)) 0)
       ((fx= (ttffont-cmap-fmt font) 12)
        (let* ((sub (ttffont-cmap-off font)) (data (ttffont-data font)))
-         (cmap12-bsearch data (fx+ sub 16) codepoint 0 (u32b data (fx+ sub 12)) (ttffont-num-glyphs font))))
+         (cmap12-bsearch data (fx+ sub 16) codepoint 0 (bytes-u32be-at data (fx+ sub 12)) (ttffont-num-glyphs font))))
       (t (cmap4-lookup (ttffont-data font) (ttffont-cmap-off font) (ttffont-cmap-end font) (ttffont-num-glyphs font) codepoint))))
 
   ;; Tail-recursive O(1)-stack lookup across fallback chain (bounded depth <= 8).
@@ -362,7 +400,7 @@
   ;; Returns horizontal advance width in font units for glyph ID gid without allocating GlyphMetrics.
   (def- glyph-advance-width ((font TtfFont) (gid i64)) -> i64
     (let* ((nhm (ttffont-num-hmetrics font)) (g (if (or (fx< gid 0) (fx>= gid (ttffont-num-glyphs font))) 0 gid)))
-      (u16b (ttffont-data font) (fx+ (ttffont-hmtx-off font) (fxshl (if (fx< g nhm) g (fx- nhm 1)) 2)))))
+      (bytes-u16be-at (ttffont-data font) (fx+ (ttffont-hmtx-off font) (fxshl (if (fx< g nhm) g (fx- nhm 1)) 2)))))
 
   ;; Returns horizontal metrics from font's own hmtx table (out-of-range gid maps to glyph 0).
   (def- glyph-metrics-own ((font TtfFont) (gid i64)) -> GlyphMetrics
@@ -371,17 +409,26 @@
            (lsb-off (if (fx< g nhm) (fx+ (fx+ ho (fxshl g 2)) 2) (fx+ (fx+ ho (fxshl nhm 2)) (fxshl (fx- g nhm) 1)))))
       (make-glyphmetrics (glyph-advance-width font g) (i16be data lsb-off))))
 
-  ;; Binary searches Format 0 kern pairs for key = (left << 16) | right.
-  (def- kern-bsearch ((data str) (base i64) (key i64) (lo i64) (hi i64)) -> i64
+  ;; Lower-bound binary search over Format 0 kern pairs for first index with pair-key >= key.
+  (def- kern-lb ((data str) (base i64) (key i64) (lo i64) (hi i64)) -> i64
     (if (fx>= lo hi)
-      0
+      lo
       (let* ((mid (fxshr (fx+ lo hi) 1))
-             (rec (fx+ base (fx+ (fxshl mid 2) (fxshl mid 1))))
-             (k (u32b data rec)))
-        (cond
-          ((fx< key k) (kern-bsearch data base key lo mid))
-          ((fx> key k) (kern-bsearch data base key (fx+ mid 1) hi))
-          (t (i16be data (fx+ rec 4)))))))
+             (k (bytes-u32be-at data (fx+ base (fx* mid 6)))))
+        (if (fx< k key)
+          (kern-lb data base key (fx+ mid 1) hi)
+          (kern-lb data base key lo mid)))))
+
+  ;; Looks up Format 0 kern value for key = (left << 16) | right using 1-branch lower-bound search.
+  (def- kern-lookup ((data str) (base i64) (np i64) (key i64)) -> i64
+    (let ((idx (kern-lb data base key 0 np)))
+      (if (fx>= idx np)
+        0
+        (let ((rec (fx+ base (fx* idx 6))))
+          (if (fx= (bytes-u32be-at data rec) key)
+            (let ((u (bytes-u16be-at data (fx+ rec 4))))
+              (if (fx>= u 32768) (fx- u 65536) u))
+            0)))))
 
   ;; Returns kerning adjustment in font units for glyph pair (left-gid, right-gid) from Format 0 kern table.
   (def ttf-kern-advance ((font TtfFont) (left-gid i64) (right-gid i64)) -> i64
@@ -389,7 +436,10 @@
       (if (or (fx< koff 0) (fx<= np 0) (fx>= left-gid ng) (fx>= right-gid ng)
               (fx< left-gid 0) (fx> left-gid 65535) (fx< right-gid 0) (fx> right-gid 65535))
         0
-        (kern-bsearch (ttffont-data font) koff (fxor (fxshl left-gid 16) right-gid) 0 np))))
+        (let ((key (fxor (fxshl left-gid 16) right-gid)))
+          (if (or (fx< key (ttffont-kern-min-key font)) (fx> key (ttffont-kern-max-key font)))
+            0
+            (kern-lookup (ttffont-data font) koff np key))))))
 
   ;; Reads byte offset of glyph gid inside the glyf table via loca.
   (def- loca-offset ((font TtfFont) (gid i64)) -> i64
@@ -398,86 +448,97 @@
         (fxshl (u16b data (fx+ lo (fxshl gid 1))) 1)
         (u32b data (fx+ lo (fxshl gid 2))))))
 
-  ;; Reads endPtsOfContours verifying strictly increasing order; returns `(end-pts . total-pts)` (`-1` on error).
-  (def- read-end-pts ((data str) (base i64) (i i64) (nc i64) (prev i64) (max-pts i64) (out !i32-vec)) -> (pair i32-vec i64)
-    (if (fx>= i nc) (cons out (fx+ prev 1))
-      (let ((ep (u16b data (fx+ base (fxshl i 1)))))
-        (if (or (fx<= ep prev) (fx>= ep max-pts)) (cons out -1)
-          (read-end-pts data base (fx+ i 1) nc ep max-pts (i32-vec-set out i ep))))))
+  ;; Reads endPtsOfContours into ep[1..nc] verifying strictly increasing order; writes total-pts (or -1) to ep[0].
+  (def- read-end-pts! ((data str) (base i64) (i i64) (nc i64) (prev i64) (max-pts i64) (ep !i32-vec)) -> !i32-vec
+    (if (fx>= i nc) (i32-vec-set ep 0 (fx+ prev 1))
+      (let ((e (u16b data (fx+ base (fxshl i 1)))))
+        (if (or (fx<= e prev) (fx>= e max-pts)) (i32-vec-set ep 0 -1)
+          (read-end-pts! data base (fx+ i 1) nc e max-pts (i32-vec-set ep (fx+ i 1) e))))))
 
   ;; Fills count copies of flag byte fl into affine flags[idx .. end) (#505 BCE).
-  (def- fill-flag-rep ((flags !u8-vec) (idx i64) (end i64) (fl i64)) -> !u8-vec
-    (if (fx>= idx end) flags (fill-flag-rep (u8-vec-set flags idx fl) (fx+ idx 1) end fl)))
+  (def- fill-flag-rep! ((flags !u8-vec) (idx i64) (end i64) (fl i64)) -> !u8-vec
+    (if (fx>= idx end) flags (fill-flag-rep! (u8-vec-set flags idx fl) (fx+ idx 1) end fl)))
 
-  ;; Decodes repeat-compressed simple-glyph flag bytes; returns `(flags . next-pos)` (`-1` on error).
+  ;; Decodes repeat-compressed simple-glyph flag bytes into flags[0..npts); returns `(flags . next-pos)` (`-1` on error).
   (def- read-flags ((data str) (pos i64) (gend i64) (idx i64) (npts i64) (flags !u8-vec)) -> (pair u8-vec i64)
     (cond
       ((fx>= idx npts) (cons flags pos))
       ((fx>= pos gend) (cons flags -1))
-      (t (let ((fl (b-at data pos)))
+      (t (let ((fl (byte data pos)))
            (if (not (fx= (fxand fl 8) 0))
              (if (fx>= (fx+ pos 1) gend) (cons flags -1)
-               (let ((rep (fx+ (b-at data (fx+ pos 1)) 1)))
+               (let ((rep (fx+ (byte data (fx+ pos 1)) 1)))
                  (if (fx> rep (fx- npts idx)) (cons flags -1)
-                   (read-flags data (fx+ pos 2) gend (fx+ idx rep) npts (fill-flag-rep flags idx (fx+ idx rep) fl)))))
+                   (read-flags data (fx+ pos 2) gend (fx+ idx rep) npts (fill-flag-rep! flags idx (fx+ idx rep) fl)))))
              (read-flags data (fx+ pos 1) gend (fx+ idx 1) npts (u8-vec-set flags idx fl)))))))
 
-  ;; Decodes delta-encoded coordinate array (short-bit = 2 for X / 4 for Y, same-bit = 16 for X / 32 for Y); returns `(out . next-pos)` (`-1` on error).
-  (def- read-coords ((data str) (pos i64) (gend i64) (flags u8-vec) (i i64) (npts i64)
-                     (short-bit i64) (same-bit i64) (cur i64) (out !i32-vec)) -> (pair i32-vec i64)
-    (if (fx>= i npts) (cons out pos)
-      (let* ((fl (u8-at flags i))
-             (is-short (not (fx= (fxand fl short-bit) 0)))
-             (is-same (not (fx= (fxand fl same-bit) 0)))
-             (step (cond (is-short 1) (is-same 0) (t 2))))
-        (if (fx> (fx+ pos step) gend) (cons out -1)
-          (let ((ncur (cond (is-short (let ((b (b-at data pos))) (if is-same (fx+ cur b) (fx- cur b))))
-                            (is-same cur)
-                            (t (fx+ cur (i16be data pos))))))
-            (read-coords data (fx+ pos step) gend flags (fx+ i 1) npts short-bit same-bit ncur (i32-vec-set out i ncur)))))))
+  ;; Decodes delta-encoded coordinate array into xy[out-off + i] reading flags from u8-vec (sh=0 X, sh=1 Y); writes next-pos (or -1) to xy[0].
+  (def- read-coords-axis! ((data str) (flags u8-vec) (xy !i32-vec) (pos i64) (gend i64)
+                           (i i64) (npts i64) (out-off i64) (sh i64) (cur i64)) -> !i32-vec
+    (if (fx>= i npts)
+      (i32-vec-set xy 0 pos)
+      (let* ((f (fxshr (u8-vec-ref flags i) sh))
+             (is-short (not (fx= (fxand f 2) 0)))
+             (is-same (not (fx= (fxand f 16) 0))))
+        (cond
+          (is-short
+           (if (fx>= pos gend)
+             (i32-vec-set xy 0 -1)
+             (let* ((b (byte data pos))
+                    (ncur (if is-same (fx+ cur b) (fx- cur b))))
+               (read-coords-axis! data flags (i32-vec-set xy (fx+ out-off i) ncur) (fx+ pos 1) gend (fx+ i 1) npts out-off sh ncur))))
+          (is-same
+           (read-coords-axis! data flags (i32-vec-set xy (fx+ out-off i) cur) pos gend (fx+ i 1) npts out-off sh cur))
+          ((fx> (fx+ pos 2) gend) (i32-vec-set xy 0 -1))
+          (t
+           (let* ((u (bytes-u16be-at data pos))
+                  (d (if (fx>= u 32768) (fx- u 65536) u))
+                  (ncur (fx+ cur d)))
+             (read-coords-axis! data flags (i32-vec-set xy (fx+ out-off i) ncur) (fx+ pos 2) gend (fx+ i 1) npts out-off sh ncur)))))))
 
-  ;; Out-of-line affine transform X-row helper (avoids 6x inline expansion across contour emitters).
-  (def- tx ((mt m/Matrix) (rx f64) (ry f64)) -> f64
-    (f64+ (f64+ (f64* (m/matrix-a mt) rx) (f64* (m/matrix-c mt) ry)) (m/matrix-e mt)))
-  ;; Out-of-line affine transform Y-row helper.
-  (def- ty ((mt m/Matrix) (rx f64) (ry f64)) -> f64
-    (f64+ (f64+ (f64* (m/matrix-b mt) rx) (f64* (m/matrix-d mt) ry)) (m/matrix-f mt)))
-
-  ;; Walks contour points [i .. end] with affine transform mt.
-  (def- emit-contour-pts ((xs i32-vec) (ys i32-vec) (flags u8-vec) (mt m/Matrix)
-                          (i i64) (end i64) (sx f64) (sy f64)
-                          (has-off bool) (ox f64) (oy f64) (p rp/Path)) -> rp/Path
+  ;; Walks contour points [i .. end] with unpacked affine transform `(a, b, c, d, e, f)` reading packed xy (xs at 1+i, ys at yoff+i).
+  (def- emit-contour-pts ((xy i32-vec) (flags u8-vec) (yoff i64) (i i64) (end i64)
+                          (a f64) (b f64) (c f64) (d f64) (e f64) (f f64)
+                          (sx f64) (sy f64) (has-off bool) (ox f64) (oy f64) (p rp/Path)) -> rp/Path
     (if (fx> i end)
       (rp/path-close (if has-off (rp/path-quad-to p ox oy sx sy) p))
-      (let* ((rx (f64 (i32-at xs i))) (ry (f64 (i32-at ys i)))
-             (px (tx mt rx ry)) (py (ty mt rx ry))
-             (on (not (fx= (fxand (u8-at flags i) 1) 0)))
+      (let* ((rx (f64 (i32-vec-ref xy (fx+ 1 i))))
+             (ry (f64 (i32-vec-ref xy (fx+ yoff i))))
+             (px (f64+ (f64+ (f64* a rx) (f64* c ry)) e))
+             (py (f64+ (f64+ (f64* b rx) (f64* d ry)) f))
+             (on (not (fx= (fxand (u8-vec-ref flags i) 1) 0)))
              (p2 (cond (on (if has-off (rp/path-quad-to p ox oy px py) (rp/path-line-to p px py)))
                        (has-off (rp/path-quad-to p ox oy (f64* 0.5 (f64+ ox px)) (f64* 0.5 (f64+ oy py))))
                        (t p))))
-        (emit-contour-pts xs ys flags mt (fx+ i 1) end sx sy (not on) (if on 0.0 px) (if on 0.0 py) p2))))
+        (emit-contour-pts xy flags yoff (fx+ i 1) end a b c d e f sx sy (not on) (if on 0.0 px) (if on 0.0 py) p2))))
 
   ;; Emits one TrueType quadratic B-spline contour spanning points [c0 .. c1] onto p.
-  (def- emit-one-contour ((xs i32-vec) (ys i32-vec) (flags u8-vec) (mt m/Matrix)
+  (def- emit-one-contour ((xy i32-vec) (flags u8-vec) (yoff i64)
+                          (a f64) (b f64) (c f64) (d f64) (e f64) (f f64)
                           (c0 i64) (c1 i64) (p rp/Path)) -> rp/Path
     (if (fx< c1 c0) p
-      (let* ((x0r (f64 (i32-at xs c0))) (y0r (f64 (i32-at ys c0)))
-             (x0 (tx mt x0r y0r)) (y0 (ty mt x0r y0r))
-             (on0 (not (fx= (fxand (u8-at flags c0) 1) 0)))
-             (on1 (and (not on0) (not (fx= (fxand (u8-at flags c1) 1) 0))))
-             (x1r (if on0 0.0 (f64 (i32-at xs c1)))) (y1r (if on0 0.0 (f64 (i32-at ys c1))))
-             (x1 (if on0 0.0 (tx mt x1r y1r))) (y1 (if on0 0.0 (ty mt x1r y1r)))
+      (let* ((rx0 (f64 (i32-vec-ref xy (fx+ 1 c0)))) (ry0 (f64 (i32-vec-ref xy (fx+ yoff c0))))
+             (x0 (f64+ (f64+ (f64* a rx0) (f64* c ry0)) e))
+             (y0 (f64+ (f64+ (f64* b rx0) (f64* d ry0)) f))
+             (on0 (not (fx= (fxand (u8-vec-ref flags c0) 1) 0)))
+             (on1 (and (not on0) (not (fx= (fxand (u8-vec-ref flags c1) 1) 0))))
+             (rx1 (if on0 0.0 (f64 (i32-vec-ref xy (fx+ 1 c1)))))
+             (ry1 (if on0 0.0 (f64 (i32-vec-ref xy (fx+ yoff c1)))))
+             (x1 (if on0 0.0 (f64+ (f64+ (f64* a rx1) (f64* c ry1)) e)))
+             (y1 (if on0 0.0 (f64+ (f64+ (f64* b rx1) (f64* d ry1)) f)))
              (sx (cond (on0 x0) (on1 x1) (t (f64* 0.5 (f64+ x0 x1)))))
              (sy (cond (on0 y0) (on1 y1) (t (f64* 0.5 (f64+ y0 y1))))))
-        (emit-contour-pts xs ys flags mt (if on0 (fx+ c0 1) c0) (if on1 (fx- c1 1) c1)
-                          sx sy nil 0.0 0.0 (rp/path-move-to p sx sy)))))
+        (emit-contour-pts xy flags yoff (if on0 (fx+ c0 1) c0) (if on1 (fx- c1 1) c1)
+                          a b c d e f sx sy nil 0.0 0.0 (rp/path-move-to p sx sy)))))
 
-  ;; Emits all contours 0..nc-1 of a simple glyph onto p.
-  (def- emit-contours ((end-pts i32-vec) (xs i32-vec) (ys i32-vec) (flags u8-vec)
-                       (mt m/Matrix) (c i64) (nc i64) (c0 i64) (p rp/Path)) -> rp/Path
-    (if (fx>= c nc) p
-      (let ((c1 (i32-at end-pts c)))
-        (emit-contours end-pts xs ys flags mt (fx+ c 1) nc (fx+ c1 1) (emit-one-contour xs ys flags mt c0 c1 p)))))
+  ;; Emits all contours 0..nc-1 of a simple glyph onto p (end-pts in ep[1..nc]).
+  (def- emit-contours ((ep i32-vec) (xy i32-vec) (flags u8-vec) (yoff i64)
+                       (a f64) (b f64) (c f64) (d f64) (e f64) (f f64)
+                       (ci i64) (nc i64) (c0 i64) (p rp/Path)) -> rp/Path
+    (if (fx>= ci nc) p
+      (let ((c1 (i32-vec-ref ep (fx+ ci 1))))
+        (emit-contours ep xy flags yoff a b c d e f (fx+ ci 1) nc (fx+ c1 1)
+                       (emit-one-contour xy flags yoff a b c d e f c0 c1 p)))))
 
   ;; Cumulative glyph decoding state threading output path and remaining total component/point budgets.
   (struct GlyphDecodeOut
@@ -495,19 +556,27 @@
         ((fx= nc 0) (res/Ok (make-glyphdecodeout p rem-comps rem-pts)))
         ((or (fx> nc (ttflimits-max-contours lim)) (fx> (fx+ ep-end 2) gend) (fx<= pt-cap 0))
          (res/Err "ttf: invalid simple glyph"))
-        (t (let* ((ep-r (read-end-pts data (fx+ goff 10) 0 nc -1 pt-cap (i32-vec-make nc 0))) (npts (cdr ep-r)))
-             (if (fx< npts 0) (res/Err "ttf: invalid simple glyph")
-               (let ((fpos (fx+ (fx+ ep-end 2) (u16b data ep-end))))
-                 (if (or (fx>= fpos gend) (fx> npts (fx+ (fxshl (fxshr (fx- gend fpos) 1) 8) (fxand (fx- gend fpos) 1))))
-                   (res/Err (if (fx> fpos gend) "ttf: invalid simple glyph" "ttf: truncated simple glyph flags"))
-                   (let* ((fl-r (read-flags data fpos gend 0 npts (u8-vec-make npts 0))) (xpos (cdr fl-r)))
-                     (if (fx< xpos 0) (res/Err "ttf: truncated simple glyph flags")
-                       (let* ((x-r (read-coords data xpos gend (car fl-r) 0 npts 2 16 0 (i32-vec-make npts 0))) (ypos (cdr x-r)))
-                         (if (fx< ypos 0) (res/Err "ttf: invalid simple glyph")
-                           (let ((y-r (read-coords data ypos gend (car fl-r) 0 npts 4 32 0 (i32-vec-make npts 0))))
-                             (if (fx< (cdr y-r) 0) (res/Err "ttf: invalid simple glyph")
-                               (res/Ok (make-glyphdecodeout (emit-contours (car ep-r) (car x-r) (car y-r) (car fl-r) mt 0 nc 0 p)
-                                                            rem-comps (fx- rem-pts npts)))))))))))))))))
+        (t
+         (let* ((ep (read-end-pts! data (fx+ goff 10) 0 nc -1 pt-cap (i32-vec-make (fx+ nc 1) 0)))
+                (npts (i32-vec-ref ep 0)))
+           (if (fx< npts 0) (res/Err "ttf: invalid simple glyph")
+             (let ((fpos (fx+ (fx+ ep-end 2) (u16b data ep-end))))
+               (if (or (fx>= fpos gend) (fx> npts (fx+ (fxshl (fxshr (fx- gend fpos) 1) 8) (fxand (fx- gend fpos) 1))))
+                 (res/Err (if (fx> fpos gend) "ttf: invalid simple glyph" "ttf: truncated simple glyph flags"))
+                 (let* ((fl-r (read-flags data fpos gend 0 npts (u8-vec-make npts 0)))
+                        (fl (car fl-r)) (xpos (cdr fl-r)))
+                   (if (fx< xpos 0) (res/Err "ttf: truncated simple glyph flags")
+                     (let* (((xy1 !i32-vec) (read-coords-axis! data fl (i32-vec-make (fx+ (fxshl npts 1) 1) 0) xpos gend 0 npts 1 0 0))
+                            (ypos (i32-vec-ref xy1 0)))
+                       (if (fx< ypos 0) (res/Err "ttf: invalid simple glyph")
+                         (let ((xy2 (read-coords-axis! data fl xy1 ypos gend 0 npts (fx+ npts 1) 1 0)))
+                           (if (fx< (i32-vec-ref xy2 0) 0) (res/Err "ttf: invalid simple glyph")
+                             (res/Ok (make-glyphdecodeout
+                                       (emit-contours ep xy2 fl (fx+ npts 1)
+                                                      (m/matrix-a mt) (m/matrix-b mt) (m/matrix-c mt)
+                                                      (m/matrix-d mt) (m/matrix-e mt) (m/matrix-f mt)
+                                                      0 nc 0 p)
+                                       rem-comps (fx- rem-pts npts)))))))))))))))))
 
   ;; Reads optional F2Dot14 2x2 matrix for a compound glyph component -> `(? (pair m/Matrix i64))` (`nil` on truncation).
   (def- read-comp-xform ((data str) (pos i64) (gend i64) (flags i64) (mt m/Matrix) (dx i64) (dy i64)) -> (? (pair m/Matrix i64))
@@ -618,6 +687,35 @@
                           (cp (utf8-cont-acc s (fx+ pos 1) (fx- step 1) (fxand b0 mask))))
                      (if (fx< cp 0) 16842749 (fxor cp (fxshl step 24))))))))))))
 
+  ;; Fast zero-alloc single-font UTF-8 measurement loop (no fallback chain): inline ASCII cmap + direct hmtx + 1-branch kern.
+  (def- measure-loop-fast ((font TtfFont) (text str) (pos i64) (n i64) (px-size f64) (sc f64)
+                           (pow2-upem bool) (prev-gid i64) (pen f64)) -> f64
+    (if (fx>= pos n)
+      pen
+      (let* ((b0 (byte text pos))
+             (ascii (fx< b0 128))
+             (u (if ascii 0 (utf8-next-pk text pos n)))
+             (cp (if ascii b0 (fxand u 16777215)))
+             (npos (if ascii (fx+ pos 1) (fx+ pos (fxshr u 24))))
+             (gid (if (and (fx>= cp (ttffont-cmap-fsc font)) (fx<= cp (ttffont-cmap-fec font)))
+                    (fx+ cp (ttffont-cmap-fdelta font))
+                    (glyph-id-own font cp)))
+             (np (ttffont-kern-npairs font))
+             (k-u (if (and (fx>= prev-gid 0) (fx> np 0))
+                    (let ((key (fxor (fxshl prev-gid 16) gid)))
+                      (if (or (fx< key (ttffont-kern-min-key font)) (fx> key (ttffont-kern-max-key font)))
+                        0
+                        (kern-lookup (ttffont-data font) (ttffont-kern-off font) np key)))
+                    0))
+             (pen1 (if (fx= k-u 0) pen (f64+ pen (f64* (f64 k-u) sc))))
+             (nhm (ttffont-num-hmetrics font))
+             (g (if (or (fx< gid 0) (fx>= gid (ttffont-num-glyphs font))) 0 gid))
+             (adv-u (bytes-u16be-at (ttffont-data font) (fx+ (ttffont-hmtx-off font) (fxshl (if (fx< g nhm) g (fx- nhm 1)) 2))))
+             (adv (if pow2-upem
+                    (f64* (f64 adv-u) sc)
+                    (f64/ (f64* (f64 adv-u) px-size) (f64 (ttffont-units-per-em font))))))
+        (measure-loop-fast font text npos n px-size sc pow2-upem gid (f64+ pen1 adv)))))
+
   ;; Accumulates horizontal advance width of UTF-8 text in pixels including Format 0 kerning (zero struct alloc).
   (def- measure-loop ((font TtfFont) (text str) (pos i64) (n i64) (px-size f64) (sc f64) (prev-gid i64) (pen f64)) -> f64
     (if (fx>= pos n) pen
@@ -631,7 +729,13 @@
   (def ttf-measure-text ((font TtfFont) (text str) (px-size f64)) -> f64
     (if (or (not (f64= (f64- px-size px-size) 0.0)) (not (f64> px-size 0.0)))
       0.0
-      (measure-loop font text 0 (len text) px-size (f64/ px-size (f64 (ttffont-units-per-em font))) -1 0.0)))
+      (let* ((upem (ttffont-units-per-em font))
+             (sc (f64/ px-size (f64 upem))))
+        (if (null (ttffont-fallback font))
+          (measure-loop-fast font text 0 (len text) px-size sc
+                             (and (fx= (fxand upem (fx- upem 1)) 0) (f64> px-size 1.0e-200) (f64< px-size 1.0e200))
+                             -1 0.0)
+          (measure-loop font text 0 (len text) px-size sc -1 0.0)))))
 
   ;; Builds combined glyph outlines for UTF-8 text along baseline y starting at pen-x under a cumulative point budget.
   (def- text-path-loop ((font TtfFont) (text str) (pos i64) (n i64) (y f64) (sc f64)
@@ -639,12 +743,17 @@
     (cond
       ((fx< rem-pts 0) (res/Err "ttf: invalid glyph"))
       ((fx>= pos n) (res/Ok p))
-      (t (let* ((u (utf8-next-pk text pos n)) (npos (fx+ pos (fxshr u 24)))
-                (lim (ttffont-limits font)) (gid (ttf-glyph-id font (fxand u 16777215)))
-                (kern (if (fx>= prev-gid 0) (f64* (f64 (ttf-kern-advance font prev-gid gid)) sc) 0.0))
-                (gx (f64+ pen kern))
+      (t (let* ((b0 (byte text pos))
+                (ascii (fx< b0 128))
+                (u (if ascii 0 (utf8-next-pk text pos n)))
+                (cp (if ascii b0 (fxand u 16777215)))
+                (npos (if ascii (fx+ pos 1) (fx+ pos (fxshr u 24))))
+                (lim (ttffont-limits font))
+                (gid (ttf-glyph-id font cp))
+                (k-u (if (fx>= prev-gid 0) (ttf-kern-advance font prev-gid gid) 0))
+                (gx (if (fx= k-u 0) pen (f64+ pen (f64* (f64 k-u) sc))))
                 (per-cap (let ((mp (ttflimits-max-points lim))) (if (fx< rem-pts mp) rem-pts mp))))
-           (bind (lf lg ls) (glyph-leaf font gid sc)
+           (bind (lf lg ls) (if (null (ttffont-fallback font)) (values font gid sc) (glyph-leaf font gid sc))
              (match (decode-glyph-into lf lg (m/make-matrix ls 0.0 0.0 (f64- 0.0 ls) gx y) 0 nil
                                        (ttflimits-max-components (ttffont-limits lf)) per-cap p)
                ((res/Err e) (res/Err e))
@@ -705,14 +814,10 @@
 
   ;; Transform integer font-unit point `(rx, ry)` by row `row` (`0`=X, `1`=Y) of Q24 matrix `mt` into clamped Q12.
   (def- q12-tr ((mt i64-vec) (row i64) (rx i64) (ry i64)) -> i64
-    (if (fx< row 0) (q12-tr mt 0 rx ry)
-      (let ((x (q12-clamp rx -1048576 1048576)) (y (q12-clamp ry -1048576 1048576)))
-        (q12-clamp (fxshr (fx+ (fx+ (fx* (v-at mt row) x) (fx* (v-at mt (fx+ row 2)) y)) (fx+ (v-at mt (fx+ row 4)) 2048)) 12) -67108864 67108864))))
-
-  ;; Update bbox slots `[1..4]` of `ed` for one Q12 point `(x, y)`.
-  (def- q12-mm! ((ed !i64-vec) (idx i64) (v i64) (hi? bool)) -> !i64-vec
-    (if (fx< idx 0) (q12-mm! ed 0 v hi?)
-      (let ((m (i64-vec-ref ed idx))) (if (if hi? (fx> v m) (fx< v m)) (v-set! ed idx v) ed))))
+    (let* ((x (cond ((fx< rx -1048576) -1048576) ((fx> rx 1048576) 1048576) (t rx)))
+           (y (cond ((fx< ry -1048576) -1048576) ((fx> ry 1048576) 1048576) (t ry)))
+           (v (fxshr (fx+ (fx+ (fx* (i64-vec-ref mt row) x) (fx* (i64-vec-ref mt (fx+ row 2)) y)) (fx+ (i64-vec-ref mt (fx+ row 4)) 2048)) 12)))
+      (cond ((fx< v -67108864) -67108864) ((fx> v 67108864) 67108864) (t v))))
 
   ;; Append flattened Q12 edge `(x0, y0) -> (x1, y1)` and update bbox `[1..4]`, growing `ed` up to 65541 words.
   (def- q12-push-edge! ((ed !i64-vec) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> !i64-vec
@@ -721,62 +826,75 @@
         (let* (((ed1 !i64-vec) (if (fx<= (fx+ pos 4) cap) ed
                                  (let* ((nc0 (fxshl cap 1)) (nc (if (fx> nc0 65541) 65541 nc0)))
                                    (q12-copy! (i64-vec-make nc 0) ed 0 pos))))
-               ((ed2 !i64-vec) (q12-mm! (q12-mm! (q12-mm! (q12-mm! (q12-mm! (q12-mm! (q12-mm! (q12-mm! ed1 1 x0 nil) 2 y0 nil) 3 x0 t) 4 y0 t) 1 x1 nil) 2 y1 nil) 3 x1 t) 4 y1 t)))
-          (v-set! (v-set! (v-set! (v-set! (v-set! ed2 0 (fx+ pos 4)) pos x0) (fx+ pos 1) y0) (fx+ pos 2) x1) (fx+ pos 3) y1)))))
+               (lx (if (fx< x0 x1) x0 x1)) (hx (if (fx> x0 x1) x0 x1))
+               (ly (if (fx< y0 y1) y0 y1)) (hy (if (fx> y0 y1) y0 y1))
+               ((ed2 !i64-vec) (if (fx< lx (i64-vec-ref ed1 1)) (i64-vec-set ed1 1 lx) ed1))
+               ((ed3 !i64-vec) (if (fx< ly (i64-vec-ref ed2 2)) (i64-vec-set ed2 2 ly) ed2))
+               ((ed4 !i64-vec) (if (fx> hx (i64-vec-ref ed3 3)) (i64-vec-set ed3 3 hx) ed3))
+               ((ed5 !i64-vec) (if (fx> hy (i64-vec-ref ed4 4)) (i64-vec-set ed4 4 hy) ed4))
+               ((ed6 !i64-vec) (i64-vec-set ed5 0 (fx+ pos 4)))
+               ((ed7 !i64-vec) (i64-vec-set ed6 pos x0))
+               ((ed8 !i64-vec) (i64-vec-set ed7 (fx+ pos 1) y0))
+               ((ed9 !i64-vec) (i64-vec-set ed8 (fx+ pos 2) x1)))
+          (i64-vec-set ed9 (fx+ pos 3) y1)))))
 
   ;; Subdivide Q12 quadratic Bezier `(x0, y0) -> (qx, qy) -> (x1, y1)` into `n = 1 << sh` linear edges.
   (def- q12-quad-loop! ((ed !i64-vec) (x0 i64) (y0 i64) (qx i64) (qy i64) (x1 i64) (y1 i64)
                         (px i64) (py i64) (k i64) (n i64) (sh2 i64)) -> !i64-vec
-    (if (fx> k n) ed
+    (if (fx>= k n)
+      (q12-push-edge! ed px py x1 y1)
       (let* ((u (fx- n k)) (w0 (fx* u u)) (w1 (fxshl (fx* u k) 1)) (w2 (fx* k k))
-             (nx (if (fx= k n) x1 (fxshr (fx+ (fx* w0 x0) (fx+ (fx* w1 qx) (fx* w2 x1))) sh2)))
-             (ny (if (fx= k n) y1 (fxshr (fx+ (fx* w0 y0) (fx+ (fx* w1 qy) (fx* w2 y1))) sh2))))
+             (nx (fxshr (fx+ (fx* w0 x0) (fx+ (fx* w1 qx) (fx* w2 x1))) sh2))
+             (ny (fxshr (fx+ (fx* w0 y0) (fx+ (fx* w1 qy) (fx* w2 y1))) sh2)))
         (q12-quad-loop! (q12-push-edge! ed px py nx ny) x0 y0 qx qy x1 y1 nx ny (fx+ k 1) n sh2))))
 
   ;; Emit flattened Q12 quadratic Bezier `(x0, y0) -> (qx, qy) -> (x1, y1)` with flatness-adaptive subdivision.
   (def- q12-quad! ((ed !i64-vec) (x0 i64) (y0 i64) (qx i64) (qy i64) (x1 i64) (y1 i64)) -> !i64-vec
     (let* ((adx (q12-abs (fx- (fx+ x0 x1) (fxshl qx 1))))
            (ady (q12-abs (fx- (fx+ y0 y1) (fxshl qy 1))))
-           (d (if (fx> adx ady) adx ady))
-           (sh (cond ((fx< d 2458) 0) ((fx< d 9830) 1) ((fx< d 39322) 2) ((fx< d 157286) 3) (t 4))))
-      (q12-quad-loop! ed x0 y0 qx qy x1 y1 x0 y0 1 (fxshl 1 sh) (fxshl sh 1))))
+           (d (if (fx> adx ady) adx ady)))
+      (if (fx< d 2458)
+        (q12-push-edge! ed x0 y0 x1 y1)
+        (let ((sh (cond ((fx< d 9830) 1) ((fx< d 39322) 2) ((fx< d 157286) 3) (t 4))))
+          (q12-quad-loop! ed x0 y0 qx qy x1 y1 x0 y0 1 (fxshl 1 sh) (fxshl sh 1))))))
 
   ;; Close contour from `(cx, cy)` back to `(sx, sy)` when non-degenerate.
   (def- q12-close! ((ed !i64-vec) (cx i64) (cy i64) (sx i64) (sy i64)) -> !i64-vec
     (if (or (not (fx= cx sx)) (not (fx= cy sy))) (q12-push-edge! ed cx cy sx sy) ed))
 
-  ;; Walk simple-glyph contour points `[i .. end]` emitting Q12 edges directly into `ed`.
-  (def- q12-contour-pts! ((xs i32-vec) (ys i32-vec) (flags u8-vec) (mt i64-vec) (i i64) (end i64)
+  ;; Walk simple-glyph contour points `[i .. end]` emitting Q12 edges directly into `ed` from packed xy + u8 flags.
+  (def- q12-contour-pts! ((xy i32-vec) (flags u8-vec) (yoff i64) (mt i64-vec) (i i64) (end i64)
                           (sx i64) (sy i64) (cx i64) (cy i64) (has-off bool) (ox i64) (oy i64) (ed !i64-vec)) -> !i64-vec
     (if (fx> i end)
       (if has-off (q12-quad! ed cx cy ox oy sx sy) (q12-close! ed cx cy sx sy))
-      (let* ((rx (i32-at xs i)) (ry (i32-at ys i)) (px (q12-tr mt 0 rx ry)) (py (q12-tr mt 1 rx ry))
-             (on (not (fx= (fxand (u8-at flags i) 1) 0))))
+      (let* ((rx (i32-vec-ref xy (fx+ 1 i))) (ry (i32-vec-ref xy (fx+ yoff i)))
+             (px (q12-tr mt 0 rx ry)) (py (q12-tr mt 1 rx ry))
+             (on (not (fx= (fxand (u8-vec-ref flags i) 1) 0))))
         (cond
           (on (let (((ed1 !i64-vec) (if has-off (q12-quad! ed cx cy ox oy px py) (q12-push-edge! ed cx cy px py))))
-                (q12-contour-pts! xs ys flags mt (fx+ i 1) end sx sy px py nil 0 0 ed1)))
+                (q12-contour-pts! xy flags yoff mt (fx+ i 1) end sx sy px py nil 0 0 ed1)))
           (has-off (let* ((mx (fxshr (fx+ ox px) 1)) (my (fxshr (fx+ oy py) 1))
                           ((ed1 !i64-vec) (q12-quad! ed cx cy ox oy mx my)))
-                     (q12-contour-pts! xs ys flags mt (fx+ i 1) end sx sy mx my t px py ed1)))
-          (t (q12-contour-pts! xs ys flags mt (fx+ i 1) end sx sy cx cy t px py ed))))))
+                     (q12-contour-pts! xy flags yoff mt (fx+ i 1) end sx sy mx my t px py ed1)))
+          (t (q12-contour-pts! xy flags yoff mt (fx+ i 1) end sx sy cx cy t px py ed))))))
 
-  ;; Emit all contours `c .. nc-1` of a simple glyph directly into Q12 edge buffer `ed`.
-  (def- q12-contours! ((end-pts i32-vec) (xs i32-vec) (ys i32-vec) (flags u8-vec)
+  ;; Emit all contours `c .. nc-1` of a simple glyph directly into Q12 edge buffer `ed` from packed ep + xy + u8 flags.
+  (def- q12-contours! ((ep i32-vec) (xy i32-vec) (flags u8-vec) (yoff i64)
                        (mt i64-vec) (c i64) (nc i64) (c0 i64) (ed !i64-vec)) -> !i64-vec
     (if (fx>= c nc) ed
-      (let* ((c1 (i32-at end-pts c))
+      (let* ((c1 (i32-vec-ref ep (fx+ c 1)))
              ((ed1 !i64-vec)
               (if (fx< c1 c0) ed
-                (let* ((rx0 (i32-at xs c0)) (ry0 (i32-at ys c0))
+                (let* ((rx0 (i32-vec-ref xy (fx+ 1 c0))) (ry0 (i32-vec-ref xy (fx+ yoff c0)))
                        (x0 (q12-tr mt 0 rx0 ry0)) (y0 (q12-tr mt 1 rx0 ry0))
-                       (on0 (not (fx= (fxand (u8-at flags c0) 1) 0)))
-                       (on1 (and (not on0) (not (fx= (fxand (u8-at flags c1) 1) 0))))
-                       (rx1 (if on0 0 (i32-at xs c1))) (ry1 (if on0 0 (i32-at ys c1)))
+                       (on0 (not (fx= (fxand (u8-vec-ref flags c0) 1) 0)))
+                       (on1 (and (not on0) (not (fx= (fxand (u8-vec-ref flags c1) 1) 0))))
+                       (rx1 (if on0 0 (i32-vec-ref xy (fx+ 1 c1)))) (ry1 (if on0 0 (i32-vec-ref xy (fx+ yoff c1))))
                        (x1 (if on0 0 (q12-tr mt 0 rx1 ry1))) (y1 (if on0 0 (q12-tr mt 1 rx1 ry1)))
                        (sx (cond (on0 x0) (on1 x1) (t (fxshr (fx+ x0 x1) 1))))
                        (sy (cond (on0 y0) (on1 y1) (t (fxshr (fx+ y0 y1) 1)))))
-                  (q12-contour-pts! xs ys flags mt (if on0 (fx+ c0 1) c0) (if on1 (fx- c1 1) c1) sx sy sx sy nil 0 0 ed)))))
-        (q12-contours! end-pts xs ys flags mt (fx+ c 1) nc (fx+ c1 1) ed1))))
+                  (q12-contour-pts! xy flags yoff mt (if on0 (fx+ c0 1) c0) (if on1 (fx- c1 1) c1) sx sy sx sy nil 0 0 ed)))))
+        (q12-contours! ep xy flags yoff mt (fx+ c 1) nc (fx+ c1 1) ed1))))
 
   ;; Decode simple glyph `data[goff..gend)` into Q12 edge buffer `ed`; packs `end | (new-rem-pts << 20)` in `ed[0]` (`-1` on error).
   (def- q12-simple! ((font TtfFont) (goff i64) (gend i64) (nc i64) (mt i64-vec) (rem-pts i64) (ed !i64-vec)) -> !i64-vec
@@ -785,20 +903,24 @@
       (cond
         ((fx= nc 0) (let ((e0 (i64-vec-ref ed 0))) (v-set! ed 0 (fxor e0 (fxshl rem-pts 20)))))
         ((or (fx> nc (ttflimits-max-contours lim)) (fx> (fx+ ep-end 2) gend) (fx<= pt-cap 0)) (v-set! ed 0 -1))
-        (t (let* ((ep-r (read-end-pts data (fx+ goff 10) 0 nc -1 pt-cap (i32-vec-make nc 0))) (npts (cdr ep-r)))
-             (if (fx< npts 0) (v-set! ed 0 -1)
-               (let ((fpos (fx+ (fx+ ep-end 2) (u16b data ep-end))))
-                 (if (or (fx>= fpos gend) (fx> npts (fx+ (fxshl (fxshr (fx- gend fpos) 1) 8) (fxand (fx- gend fpos) 1))))
-                   (v-set! ed 0 -1)
-                   (let* ((fl-r (read-flags data fpos gend 0 npts (u8-vec-make npts 0))) (xpos (cdr fl-r)))
-                     (if (fx< xpos 0) (v-set! ed 0 -1)
-                       (let* ((x-r (read-coords data xpos gend (car fl-r) 0 npts 2 16 0 (i32-vec-make npts 0))) (ypos (cdr x-r)))
-                         (if (fx< ypos 0) (v-set! ed 0 -1)
-                           (let ((y-r (read-coords data ypos gend (car fl-r) 0 npts 4 32 0 (i32-vec-make npts 0))))
-                             (if (fx< (cdr y-r) 0) (v-set! ed 0 -1)
-                               (let* (((ed1 !i64-vec) (q12-contours! (car ep-r) (car x-r) (car y-r) (car fl-r) mt 0 nc 0 ed))
-                                      (e1 (i64-vec-ref ed1 0)))
-                                 (v-set! ed1 0 (fxor e1 (fxshl (fx- rem-pts npts) 20))))))))))))))))))
+        (t
+         (let* ((ep (read-end-pts! data (fx+ goff 10) 0 nc -1 pt-cap (i32-vec-make (fx+ nc 1) 0)))
+                (npts (i32-vec-ref ep 0)))
+           (if (fx< npts 0) (v-set! ed 0 -1)
+             (let ((fpos (fx+ (fx+ ep-end 2) (u16b data ep-end))))
+               (if (or (fx>= fpos gend) (fx> npts (fx+ (fxshl (fxshr (fx- gend fpos) 1) 8) (fxand (fx- gend fpos) 1))))
+                 (v-set! ed 0 -1)
+                 (let* ((fl-r (read-flags data fpos gend 0 npts (u8-vec-make npts 0)))
+                        (fl (car fl-r)) (xpos (cdr fl-r)))
+                   (if (fx< xpos 0) (v-set! ed 0 -1)
+                     (let* (((xy1 !i32-vec) (read-coords-axis! data fl (i32-vec-make (fx+ (fxshl npts 1) 1) 0) xpos gend 0 npts 1 0 0))
+                            (ypos (i32-vec-ref xy1 0)))
+                       (if (fx< ypos 0) (v-set! ed 0 -1)
+                         (let ((xy2 (read-coords-axis! data fl xy1 ypos gend 0 npts (fx+ npts 1) 1 0)))
+                           (if (fx< (i32-vec-ref xy2 0) 0) (v-set! ed 0 -1)
+                             (let* (((ed1 !i64-vec) (q12-contours! ep xy2 fl (fx+ npts 1) mt 0 nc 0 ed))
+                                    (e1 (i64-vec-ref ed1 0)))
+                               (v-set! ed1 0 (fxor e1 (fxshl (fx- rem-pts npts) 20))))))))))))))))))
 
   ;; Multiply one linear component `(x1*x2 + y1*y2) >> 14` clamped to `+/- 2^28`.
   (def- q12-mmul ((x1 i64) (y1 i64) (x2 i64) (y2 i64)) -> i64

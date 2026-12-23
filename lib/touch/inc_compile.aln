@@ -36,15 +36,16 @@
     (if (fx>= i n) n
       (let ((b (byte src i)))
         (cond
+          ((fx= b 32) (skip-trivia src (fx+ i 1) n))
           ((fx> b 32)
            (if (fx= b 59)
              (let ((end (bytes-find-byte src (fx+ i 1) 10)))
                (if (fx< end 0) n (skip-trivia src (fx+ end 1) n)))
              i))
-          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-trivia src (fx+ i 1) n))
+          ((or (fx= b 10) (fx= b 9) (fx= b 13)) (skip-trivia src (fx+ i 1) n))
           (t i)))))
 
-  ;; Scan one list to its matching close without computing FNV-1a-64 (used by stage-edits where topform-hash is unused).
+  ;; Scan one list to its matching close without computing FNV-1a-64 (lowercase/space fast paths for stage-edits).
   (def- scan-form-end ((src str) (i i64) (n i64) (depth i64) (state i64) (quote-byte i64)) -> i64
     (if (fx>= i n)
       -1
@@ -53,9 +54,9 @@
         (cond
           ((fx<= state 1)
            (cond
-             ((and (fx> b 59) (not (fx= b 96)) (not (fx= b 124)))
-              (scan-form-end src next n depth 1 0))
+             ((and (fx>= b 97) (fx<= b 122)) (scan-form-end src next n depth 1 0))
              ((fx= b 32) (scan-form-end src next n depth 0 0))
+             ((and (fx> b 59) (not (fx= b 96)) (not (fx= b 124))) (scan-form-end src next n depth 1 0))
              ((fx= b 40) (scan-form-end src next n (fx+ depth 1) 0 0))
              ((fx= b 41) (if (fx= depth 1) next (scan-form-end src next n (fx- depth 1) 0 0)))
              ((fx= b 59)
@@ -150,11 +151,11 @@
     (count i64))
 
   ;; Snapshot of the cold declarations, immutable pool prefixes and compiled functions.
-  ;; `mods` is empty for single-source sessions.
+  ;; `forms` is a flat vector for O(1) scan lookup during stage-edits; `mods` is empty for single-source sessions.
   (struct IncSession
     (env fe/FeEnv)
     (meta fe/MirMod)
-    (forms (pvec CachedForm))
+    (forms (vec CachedForm))
     (fns (pvec bc/CompiledFn))
     (pools bc/BcPools)
     (pool-bytes bc/BcPoolBytes)
@@ -174,15 +175,21 @@
     (IncOk (session IncSession) (ambc str) (delta-amdp str) (stats IncStats))
     (IncErr (code i64) (msg str)))
 
-  ;; Pair raw forms with the frontend's actual declaration positions.
-  (def- cache-forms ((forms (list TopForm)) (env fe/FeEnv) (fns (list fe/MirFn)) (i i64)
-                     (acc (pvec CachedForm))) -> (pvec CachedForm)
-    (if (null forms) acc
+  ;; Fill flat affine CachedForm vector from raw forms and frontend declaration indices.
+  (def- fill-cached-forms ((forms (list TopForm)) (env fe/FeEnv) (fns (list fe/MirFn)) (i i64)
+                           (out (!vec CachedForm))) -> (vec CachedForm)
+    (if (null forms) out
       (let ((idx (fe/fe-form-fn-index env i)))
         (if (fx< idx 0)
-          (cache-forms (cdr forms) env fns (fx+ i 1) (pvec-push acc (make-cachedform (car forms) -1 "")))
-          (cache-forms (cdr forms) env (cdr fns) (fx+ i 1)
-            (pvec-push acc (make-cachedform (car forms) idx (fe/mirfn-name (car fns)))))))))
+          (fill-cached-forms (cdr forms) env fns (fx+ i 1) (put out i (make-cachedform (car forms) -1 "")))
+          (fill-cached-forms (cdr forms) env (cdr fns) (fx+ i 1)
+            (put out i (make-cachedform (car forms) idx (fe/mirfn-name (car fns)))))))))
+
+  ;; Pair raw forms with the frontend's actual declaration positions into an O(1)-indexed flat vector.
+  (def- cache-forms ((forms (list TopForm)) (env fe/FeEnv) (fns (list fe/MirFn))) -> (vec CachedForm)
+    (if (null forms)
+      (vec-make 0 (make-cachedform (make-topform 0 0 "" "") -1 ""))
+      (fill-cached-forms forms env fns 0 (vec-make (len forms) (make-cachedform (car forms) -1 "")))))
 
   ;; Keep checked module metadata, not the cold MIR bodies already represented by code chunks.
   (def- mod-meta ((m fe/MirMod)) -> fe/MirMod
@@ -211,7 +218,7 @@
               (match (bc/bc-assemble mir packed fns)
                 ((bc/BcErr c m) (IncErr c m))
                 ((bc/BcOk ambc)
-                 (let* ((forms (cache-forms split env (fe/mirmod-fns mir) 0 (pvec-empty)))
+                 (let* ((forms (cache-forms split env (fe/mirmod-fns mir)))
                         (sess (make-incsession env (mod-meta mir) forms fns (bc/bc-pool-checkpoint pools)
                                 packed ambc (digest ambc) (bc/bcpools-const-count pools) (bc/bcpools-str-count pools)
                                 mods))
@@ -314,12 +321,22 @@
       (incsession-pools s) (incsession-pool-bytes s) (incsession-ambc s) (incsession-ambc-sha256 s)
       (incsession-base-const-count s) (incsession-base-str-count s) mods))
 
-  ;; Stage the edit and keep patched slots in reverse source order until commit.
+  ;; Stage the edit, deferring flat CachedForm vector patching to publish (zero copy on NOOP, single copy on FAST).
   (struct StagedEdit
-    (forms (pvec CachedForm))
+    (form-patches (list (pair i64 CachedForm)))
     (fns (pvec bc/CompiledFn))
     (pools bc/BcPools)
     (changed (list i64)))
+
+  ;; Copy src CachedForm vector into a fresh affine buffer [i..n).
+  (def- clone-forms-loop ((src (vec CachedForm)) (i i64) (n i64) (dst (!vec CachedForm))) -> (!vec CachedForm)
+    (if (fx>= i n) dst (clone-forms-loop src (fx+ i 1) n (put dst i (at src i)))))
+
+  ;; Apply deferred (pos . CachedForm) patches in place onto the cloned form vector.
+  (def- apply-form-patches ((ps (list (pair i64 CachedForm))) (dst (!vec CachedForm))) -> (vec CachedForm)
+    (if (null ps) dst
+      (let ((p (car ps)))
+        (apply-form-patches (cdr ps) (put dst (car p) (cdr p))))))
 
   ;; Lower/emit only a slot whose source changed and whose declaration still matches.
   (def- stage-one ((sess IncSession) (new TopForm) (old CachedForm) (pos i64) (edit StagedEdit)) -> (res/Option StagedEdit)
@@ -333,24 +350,25 @@
                ((res/Err _) (res/None))
                ((res/Ok fp)
                 (res/Some (make-stagededit
-                            (pvec-set (stagededit-forms edit) pos (make-cachedform new idx (cachedform-fn-name old)))
+                            (cons (cons pos (make-cachedform new idx (cachedform-fn-name old)))
+                                  (stagededit-form-patches edit))
                             (pvec-set (stagededit-fns edit) idx (car fp)) (cdr fp)
                             (cons idx (stagededit-changed edit))))))))))))
 
-  ;; Recognize unchanged forms by bulk comparison at a known reader boundary.
+  ;; Recognize unchanged forms by bulk comparison at a known reader boundary with O(1) flat vector lookup.
   ;; Byte equality proves their hash and closing offset without scanning them again.
-  (def- stage-edits ((sess IncSession) (src str) (pos i64) (n i64) (i i64) (nf i64)
+  (def- stage-edits ((sess IncSession) (forms (vec CachedForm)) (src str) (pos i64) (n i64) (i i64) (nf i64)
                      (edit StagedEdit)) -> (res/Option StagedEdit)
     (let ((start (skip-trivia src pos n)))
       (cond
         ((fx= start n) (if (fx= i nf) (res/Some edit) (res/None)))
         ((fx= i nf) (res/None))
         (t
-         (let* ((old (pvec-ref (incsession-forms sess) i))
+         (let* ((old (at forms i))
                 (raw (topform-raw (cachedform-form old))))
            (cond
              ((string-eq-at src start raw)
-              (stage-edits sess src (fx+ start (len raw)) n (fx+ i 1) nf edit))
+              (stage-edits sess forms src (fx+ start (len raw)) n (fx+ i 1) nf edit))
              ((or (fx< (cachedform-fn-idx old) 0) (not (fx= (byte src start) 40))) (res/None))
              (t
               (let ((end (scan-form-end src start n 0 0 0)))
@@ -358,7 +376,7 @@
                   (let ((form (make-topform start end (sub src start end) "")))
                     (match (stage-one sess form old i edit)
                       ((res/None) (res/None))
-                      ((res/Some e) (stage-edits sess src end n (fx+ i 1) nf e)))))))))))))
+                      ((res/Some e) (stage-edits sess forms src end n (fx+ i 1) nf e)))))))))))))
 
   ;; Encode only newly appended strings as AMDP (len:u32, raw bytes) records.
   (def- delta-strings! ((off-tbl str) (raw str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -431,7 +449,12 @@
            (match (bc/bc-assemble meta packed fns)
              ((bc/BcErr _ _) (recompile in schema))
              ((bc/BcOk ambc)
-              (let ((next (make-incsession (incsession-env sess) meta (stagededit-forms edit) fns
+              (let* ((old-forms (incsession-forms sess))
+                     (nf (len old-forms))
+                     (new-forms (if (fx= nf 0) old-forms
+                                  (apply-form-patches (reverse (stagededit-form-patches edit))
+                                    (clone-forms-loop old-forms 0 nf (vec-make nf (at old-forms 0))))))
+                     (next (make-incsession (incsession-env sess) meta new-forms fns
                             (bc/bc-pool-checkpoint pools) packed ambc (digest ambc)
                             (incsession-base-const-count sess) (incsession-base-str-count sess) mods)))
                 (IncOk next ambc (make-delta sess next ids) (make-incstats (INC-MODE-FAST) (len ids)))))))))))
@@ -439,16 +462,18 @@
   ;; Compile an edit against a reusable snapshot; full fallback preserves cold diagnostics.
   (def inc-update ((sess IncSession) (new-src str)) -> IncResult
     (let* ((old (incsession-forms sess))
+           (nf (len old))
            (schema (fe/mirmod-schema-hash-bytes (incsession-meta sess)))
-           (initial (make-stagededit old (incsession-fns sess) (incsession-pools sess) nil)))
-      (if (fx= (pvec-len old) 0) (cold-one new-src schema)
-        (match (stage-edits sess new-src (shebang-end new-src) (len new-src) 0 (pvec-len old) initial)
+           (initial (make-stagededit nil (incsession-fns sess) (incsession-pools sess) nil)))
+      (if (fx= nf 0) (cold-one new-src schema)
+        (match (stage-edits sess old new-src (shebang-end new-src) (len new-src) 0 nf initial)
           ((res/None) (cold-one new-src schema))
           ((res/Some edit) (publish sess edit (ColdOne new-src) schema (pvec-empty)))))))
 
   ;; Stage modules in order. A module whose SHA-256 is unchanged is skipped
   ;; without splitting; a changed one is diffed form by form against its cache slice.
-  (def- stage-mods ((sess IncSession) (mods (list (pair str str))) (cached (pvec CachedMod)) (i i64)
+  (def- stage-mods ((sess IncSession) (forms (vec CachedForm)) (mods (list (pair str str)))
+                    (cached (pvec CachedMod)) (i i64)
                     (edit StagedEdit) (acc (pvec CachedMod))) -> (res/Option (pair StagedEdit (pvec CachedMod)))
     (if (null mods) (res/Some (cons edit acc))
       (let* ((name (car (car mods)))
@@ -459,12 +484,12 @@
              (count (cachedmod-count old)))
         (cond
           ((not (equal name (cachedmod-name old))) (res/None))
-          ((equal sha (cachedmod-sha old)) (stage-mods sess (cdr mods) cached (fx+ i 1) edit (pvec-push acc old)))
+          ((equal sha (cachedmod-sha old)) (stage-mods sess forms (cdr mods) cached (fx+ i 1) edit (pvec-push acc old)))
           (t
-           (match (stage-edits sess src (mod-start src i) (len src) first (fx+ first count) edit)
+           (match (stage-edits sess forms src (mod-start src i) (len src) first (fx+ first count) edit)
              ((res/None) (res/None))
              ((res/Some e)
-              (stage-mods sess (cdr mods) cached (fx+ i 1) e (pvec-push acc (make-cachedmod name sha first count))))))))))
+              (stage-mods sess forms (cdr mods) cached (fx+ i 1) e (pvec-push acc (make-cachedmod name sha first count))))))))))
 
   ;; Edit a module session. Renamed, added, removed or reordered modules, and any
   ;; edit the per-def path cannot prove safe, rebuild cold (SCHEMA when State changed).
@@ -472,8 +497,8 @@
     (let* ((old (incsession-forms sess))
            (cached (incsession-mods sess))
            (schema (fe/mirmod-schema-hash-bytes (incsession-meta sess)))
-           (initial (make-stagededit old (incsession-fns sess) (incsession-pools sess) nil)))
-      (if (or (null mods) (fx= (pvec-len old) 0) (not (fx= (pvec-len cached) (len mods)))) (cold-mods mods schema)
-        (match (stage-mods sess mods cached 0 initial (pvec-empty))
+           (initial (make-stagededit nil (incsession-fns sess) (incsession-pools sess) nil)))
+      (if (or (null mods) (fx= (len old) 0) (not (fx= (pvec-len cached) (len mods)))) (cold-mods mods schema)
+        (match (stage-mods sess old mods cached 0 initial (pvec-empty))
           ((res/None) (cold-mods mods schema))
           ((res/Some st) (publish sess (car st) (ColdMods mods) schema (cdr st))))))))
