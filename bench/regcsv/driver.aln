@@ -3,7 +3,7 @@
 
 (import regex :as rx)
 (import csv :as csv)
-(import template :as tpl)
+(import text.template :as tpl)
 (import datetime :as dt)
 (import crypto :as crypto)
 (import str :as s)

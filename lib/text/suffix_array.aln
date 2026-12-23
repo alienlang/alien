@@ -1,8 +1,8 @@
 ;;; SA-IS with direct dense-radix LMS sorting (O(n) SA-IS fallback), ASCII packed induction, and leaf Phi-PLCP.
-(module suffix_array
+(module text.suffix_array
   (export SuffixArray sa-build sa-build-with-limits sa-order sa-lcp sa-count sa-locate sa-longest-repeated-substring)
   (import result :as res)
-  (import automata_limits :as lim)
+  (import text.automata_limits :as lim)
 
   ;; Private unexported challenge key for O(1) unforgeable SuffixArray seal verification.
   (struct SaKey (k i64))

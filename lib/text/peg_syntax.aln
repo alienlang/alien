@@ -1,10 +1,10 @@
-;;; lib/peg_syntax.aln -- Internal to peg: PEG limits, AST, Ford 2004 grammar parser,
+;;; lib/text/peg_syntax.aln -- Internal to text.peg: PEG limits, AST, Ford 2004 grammar parser,
 ;;; static validator (nullable-loop rejection, undefined/duplicate rules, empty classes),
 ;;; direct and indirect left-recursion detection, and FIRST-set analysis.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Imports only `result`.
 
-(module peg_syntax
+(module text.peg_syntax
   (import result :as r)
   (import common_util :as _cu)
   (export PegLimits make-peglimits peglimits-p

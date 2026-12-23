@@ -1,6 +1,6 @@
-;;; lib/diff.aln -- Pure Myers O(ND) and patience diff, GNU unified diff format/parse/apply and 3-way merge
+;;; lib/text/diff.aln -- Pure Myers O(ND) and patience diff, GNU unified diff format/parse/apply and 3-way merge
 ;;; Usage:
-;;;   (import diff :as df)
+;;;   (import text.diff :as df)
 ;;;   (df/unified-format "a" "b" old new)       ; -> (res/Ok "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n")
 ;;;   (df/unified-apply old patch)             ; -> (res/Ok new); unified-apply-reverse maps new back to old
 ;;;   (df/merge3 base ours theirs)             ; -> (res/Ok Merge3); merge3-format renders conflict markers
@@ -13,11 +13,11 @@
 ;;; newline are compared and reproduced byte for byte. diff-lines-gnu-with reproduces GNU diff's own, not always
 ;;; shortest, script; merge3 runs it the way GNU diff3 does and builds diff3's blocks from it.
 
-(module diff
+(module text.diff
   (import result :as res)
-  (import diff_myers :only (DBox make-dbox dbox-x0 dbox-x1 dbox-y0 dbox-y1
+  (import text.diff_myers :only (DBox make-dbox dbox-x0 dbox-x1 dbox-y0 dbox-y1
                                 intern-all myers-marks patience-marks gnu-marks shift-all gnu-region))
-  (import diff_fast :only (unified-format-fast))
+  (import text.diff_fast :only (unified-format-fast))
   (export Edit Same Delete Insert Diff make-diff diff-a diff-b diff-edits DiffLimits make-difflimits difflimits-max-lines
           difflimits-max-edit-d difflimits-max-output-bytes difflimits-max-work default-limits
           split-lines split-words diff-tokens diff-tokens-patience diff-lines diff-lines-with diff-lines-patience

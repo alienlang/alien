@@ -1,4 +1,4 @@
-;;; lib/posting_query.aln -- Iterative-Stack Sethi-Ullman Boolean Query Engine & Lazy 64-Doc ScoreAccum.
+;;; lib/text/posting_query.aln -- Iterative-Stack Sethi-Ullman Boolean Query Engine & Lazy 64-Doc ScoreAccum.
 ;;; 100% pure (`--caps none --strict-types`), zero recursion stack overflow on unbounded query depth,
 ;;; symbolic SignedSet complements + direct zero-intermediate posting-set-complement + O(log N)-memory
 ;;; streaming binary-counter QOr + bounded positive-AND universe clipping on sparse huge universes,
@@ -8,7 +8,7 @@
 ;;; 256 B exact i32 hits + 64-bit active mask per chunk, 0 B alloc per hot add, ~3.3 KiB initial footprint,
 ;;; dense active-chunk topk scan, and split !f64-vec/!i32-vec dynamic topk min-heap up to 33,554,431 hits).
 
-(module posting_query
+(module text.posting_query
   (export
     Query QEmpty QAll QLeaf QAnd QOr QAndNot QNot
     query-p qempty-p qall-p qleaf-p qand-p qor-p qandnot-p qnot-p
@@ -23,7 +23,7 @@
     score-accum-add! score-accum-add-chunk! score-accum-add-chunk-deltas!
     score-accum-add-posting! score-accum-topk)
 
-  (import posting_set :as ps)
+  (import text.posting_set :as ps)
 
   ;; ==========================================================================
   ;; 1. Boolean Query AST & Constructors

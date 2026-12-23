@@ -1,14 +1,14 @@
-;;; lib/bm25_build.aln -- High-throughput CSR BM25 inverted index builder with zero-alloc ASCII fast path.
+;;; lib/text/bm25_build.aln -- High-throughput CSR BM25 inverted index builder with zero-alloc ASCII fast path.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Uses zero-mispredict ASCII scan+hash, cache-line-fused SWAR hash table,
 ;;; L1-cache per-doc aggregation, compact 1-or-2-lane raw postings, heapsort, and zero-dest CSR scatter.
 
-(module bm25_build
+(module text.bm25_build
   (export bm25-build bm25-build-cfg bm25-build-list)
   (import result :as res)
-  (import search_limits :as lim)
-  (import bm25_tok :as tok)
-  (import bm25_core :as core)
+  (import text.search_limits :as lim)
+  (import text.bm25_tok :as tok)
+  (import text.bm25_core :as core)
   (import internal_util :only (u64->fx))
 
   ;; Builder limit bundle passed through document-level driver loops.

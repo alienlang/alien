@@ -6,7 +6,7 @@
 
 (module git_rev
   (import result :as res)
-  (import diff :as df)
+  (import text.diff :as df)
   (import git_obj :as obj)
   (import git_pack :as pk)
   (export GitTreePathEntry make-gittreepathentry gittreepathentry-mode gittreepathentry-mode-str
@@ -880,7 +880,7 @@
          ((res/Err m) (res/Err m))
          ((res/Ok pr) (res/Ok (cons (obj/gitobject-data (car pr)) (cdr pr))))))))
 
-  ;; Render unified diffs for each entry in diffs using diff/unified-format.
+  ;; Render unified diffs for each entry in diffs using text.diff/unified-format.
   (def- (render-unified-loop s !e)
     ((st s) (diffs (list GitTreeDiffEntry)) (sb !strbuf)
      (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
