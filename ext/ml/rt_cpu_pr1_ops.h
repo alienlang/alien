@@ -3,13 +3,8 @@
 
 #include <stddef.h>
 
-/* -------------------------------------------------------------------------
- * Fused multi-threaded runtime-CPUID AVX-512/scalar CPU ops for PR #1 workloads
- * (thin C + bulk-copy + AVX-512 microkernel shell; all pure-integer validation,
- * geometry/stride planning, 128-bit active-overlap & tiling/scheduling planners,
- * bit-level non-finite scans, and iSTFT planning/seam/NOLA/band-mask leaves live
- * in freestanding Typed Alien-S under ext/ml/kernels/rt_cpu_pr1{_istft}_leaves.aln).
- * ------------------------------------------------------------------------- */
+/* Fused multi-threaded AVX-512/scalar CPU PR #1 ops: thin C + SIMD shell;
+ * validation/planning/NF/iSTFT leaves live in ext/ml/kernels/rt_cpu_pr1{_istft}_leaves.aln. */
 
 enum {
     PR1_OK = 0,
@@ -1203,9 +1198,9 @@ static inline int rt_pr1_fp_daz_active(void) {
     __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
     return (int)((mxcsr >> 6) & 1u);
 #elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-    unsigned long long fpcr = 0;
+    uint64_t fpcr = 0;
     __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return (int)((fpcr >> 24) & 1ull);
+    return (int)((fpcr & 1ull) || (!(fpcr & 2ull) && (fpcr & (1ull << 24))));
 #else
     return 0;
 #endif
@@ -2870,7 +2865,7 @@ static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const doubl
                     ola_b[idx * OLA_NB + bi] += ldexp(ldexp(tm, -te), true_e - (-1144 + 52 * bi));
                 }
             }
-            if (!fs.multi_band || mo.lo_cut_bits == 0u) break;
+            if (!fs.multi_band || mo.lo_cut_bits <= (uint64_t)min_nz_bits) break;
             hi_cap_bits = mo.lo_cut_bits;
         }
     }

@@ -233,7 +233,8 @@
         (t
          (let* ((parts (if (fx> (len ln) 0) (s/split-ws ln) nil))
                 (defd (and (fx>= (len parts) 8) (not (equal (at parts 6) "UND"))))
-                (nm (if defd (at parts 7) ""))
+                (raw-nm (if defd (at parts 7) ""))
+                (nm (if (and defd (s/contains raw-nm "@")) (car (s/split-str raw-nm "@")) raw-nm))
                 (new-dyn (if (and defd (fx= sec 1)) (put dyn-m nm t) dyn-m))
                 (bind-ok (and defd (fx= sec 2)
                               (if want-local (equal (at parts 4) "LOCAL")
@@ -839,6 +840,12 @@
                         (h1 (cond (is-mac mac-1) (is-a64 a64-1) (t x64-1)))
                         (h2 (cond (is-mac mac-2) (is-a64 a64-2) (t x64-2))))
                    (print "[OK] W7C leaves verified (--strict-unpriv, 0 UND, 0 relocs) on x86-64 ELF64 + AArch64 ELF64 & Mach-O64")
+                   (let* ((ver-p (collect-elf-rt-syms
+                                   (list "Symbol table '.dynsym' contains 1 entries:"
+                                         "   1: 0000000000001000    64 FUNC    GLOBAL DEFAULT   14 pr1_as_worker_range@@W7C_V1")
+                                   0 nil (map) (map))))
+                     (chk! "versioned dynsym suffix must be stripped and caught"
+                           (get-or (cdr ver-p) "pr1_as_worker_range" nil)))
                    (test-batch-w7c! tmp)
                    (audit-symbols-and-rt! x64-1 x64-2 a64-1 a64-2 mac-1 mac-2 is-mac)
                    (run-direct-cabi! tmp h1 h2)
