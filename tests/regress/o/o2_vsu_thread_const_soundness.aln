@@ -1,0 +1,90 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for `xa-air-vsu-thread-const` (`src/xa_opt_notes.aln`):
+;; 1) Swapped/rotated backedge arguments on constant-decided loop-header exits
+;;    must use simultaneous (non-transitive) substitution.
+;; 2) Dominated backedges must not bypass the loop header to a target whose
+;;    reachable subgraph reads stale header defs (dropped final updates).
+;; 3) Dominated backedges must not thread into the loop body itself, which
+;;    previously created an unmarked infinite loop that still passed --verify-ir.
+
+;; Signed 8-bit decode pattern recognized by v.sdot autovectorization.
+(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))
+
+;; Case 1: Swapped params (pa, pb) -> exit feeds join block (if m == 0 ...).
+(def- swap-loop ((i i64) (pa i64) (pb i64) (fl i64)) -> i64
+  (if (fx< i 2)
+    (if (fx= fl 0)
+      (swap-loop 2 pb pa fl)
+      (swap-loop (fx+ i 1) (fx+ pa 1) (fx+ pb 2) fl))
+    pa))
+
+;; Case 1 host: 2-step v.sdot loop unroll triggers xa-air-vsu-thread-const.
+(def- dot-and-swap ((w u8-vec) (a u8-vec) (j i64) (acc i64) (m i64)
+                    (i0 i64) (x i64) (y i64) (fl i64)) -> i64
+  (if (fx>= j 32)
+    (fx+ acc (if (fx= m 0) (swap-loop i0 x y fl) (fx+ x 100)))
+    (dot-and-swap w a (fx+ j 1)
+      (fx+ acc (fx* (s8 (u8-vec-ref w j)) (s8 (u8-vec-ref a j))))
+      m i0 x y fl)))
+
+;; Case 2: Dominated backedge updates (pa+50, pb+7) before 0-param exit block.
+(def- upd-loop ((i i64) (pa i64) (pb i64) (acc i64) (fl i64)) -> i64
+  (if (fx< i 2)
+    (if (fx= fl 0)
+      (upd-loop 2 (fx+ pa 50) (fx+ pb 7) acc fl)
+      (upd-loop (fx+ i 1) (fx+ pa 1) (fx+ pb 2) acc fl))
+    (fx+ acc (fx+ (fx* pa 100) pb))))
+
+;; Case 2 host: bypassing loop header must not drop final backedge updates.
+(def- dot-and-upd ((w u8-vec) (a u8-vec) (j i64) (acc i64)
+                   (i0 i64) (x i64) (y i64) (fl i64)) -> i64
+  (if (fx>= j 32)
+    (upd-loop i0 x y acc fl)
+    (dot-and-upd w a (fx+ j 1)
+      (fx+ acc (fx* (s8 (u8-vec-ref w j)) (s8 (u8-vec-ref a j))))
+      i0 x y fl)))
+
+;; Case 3: Constant i = 1 < 2 on backedge must not bypass header into body.
+(def- body-loop ((i i64) (pa i64) (pb i64) (acc i64) (fl i64)) -> i64
+  (if (fx< i 2)
+    (if (fx= fl 0)
+      (body-loop 1 (fx+ pa 50) (fx+ pb 7) acc 1)
+      (body-loop (fx+ i 1) (fx+ pa 1) (fx+ pb 2) acc fl))
+    (fx+ acc (fx+ (fx* pa 100) pb))))
+
+;; Case 3 host: must terminate with 5480 (never hang in unmarked inner cycle).
+(def- dot-and-body ((w u8-vec) (a u8-vec) (j i64) (acc i64)
+                    (i0 i64) (x i64) (y i64) (fl i64)) -> i64
+  (if (fx>= j 32)
+    (body-loop i0 x y acc fl)
+    (dot-and-body w a (fx+ j 1)
+      (fx+ acc (fx* (s8 (u8-vec-ref w j)) (s8 (u8-vec-ref a j))))
+      i0 x y fl)))
+
+;; Case 4: 3-argument cyclic rotation (pa, pb, pc) -> (pb, pc, pa) at exit.
+(def- rot3-loop ((i i64) (pa i64) (pb i64) (pc i64) (fl i64)) -> i64
+  (if (fx< i 2)
+    (if (fx= fl 0)
+      (rot3-loop 2 pb pc pa fl)
+      (rot3-loop (fx+ i 1) (fx+ pa 1) (fx+ pb 2) (fx+ pc 3) fl))
+    pa))
+
+;; Case 4 host: 3-cycle edge substitution must return pb (70), not pa (3).
+(def- dot-and-rot3 ((w u8-vec) (a u8-vec) (j i64) (acc i64) (m i64)
+                    (i0 i64) (x i64) (y i64) (z i64) (fl i64)) -> i64
+  (if (fx>= j 32)
+    (fx+ acc (if (fx= m 0) (rot3-loop i0 x y z fl) (fx+ x 100)))
+    (dot-and-rot3 w a (fx+ j 1)
+      (fx+ acc (fx* (s8 (u8-vec-ref w j)) (s8 (u8-vec-ref a j))))
+      m i0 x y z fl)))
+
+(def main () -> i64 !io
+  (let* ((k (i64-vec-ref (i64-vec-make 1 0) 0))
+         (u (u8-vec-make 64 1))
+         (v (u8-vec-make 64 2))
+         (r1 (dot-and-swap u v 0 0 k k (fx+ k 3) (fx+ k 70) k))
+         (r2 (dot-and-upd u v 0 0 k (fx+ k 3) (fx+ k 7) k))
+         (r3 (dot-and-body u v 0 0 k (fx+ k 3) (fx+ k 7) k))
+         (r4 (dot-and-rot3 u v 0 0 k k (fx+ k 3) (fx+ k 70) (fx+ k 900) k)))
+    (print (cat (str r1) " " (str r2) " " (str r3) " " (str r4)))
+    0))
