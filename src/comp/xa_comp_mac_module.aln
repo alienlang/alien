@@ -2762,11 +2762,8 @@
   (and (stringp lbl)
        (or (fx>= (string-find lbl "xbx_df64_" 0) 0) (fx>= (string-find lbl "xba_df64_" 0) 0))))
 
-;; True when slot-22 `xcmqlbls` map `tbl` contains any static `.data` f64 box key (`"F:..."`) in O(|tbl|).
-(def- xa-qlbls-has-f64-p (tbl)
-  (map-fold (lambda (hit k _v)
-              (or hit (and (stringp k) (fx>= (len k) 2) (string-eq-at k 0 "F:"))))
-    nil tbl))
+;; True when slot-22 `xcmqlbls` map `tbl` contains any static `.data` f64 box key (`"F:..."`), maintained in O(1) via `"F"`.
+(def- xa-qlbls-has-f64-p (tbl) (and (fx> (map-len tbl) 0) (has tbl "F")))
 
 ;; True when reversed `.data` directive list `xs` defines any static `.data` f64 box (`(0 *xbx_df64_*)` / `*xba_df64_*`).
 (def xa-xcmdata-has-static-f64-p (xs)
@@ -2801,7 +2798,7 @@
                    (xa-cmod-emit-data (list 46 bits))))
              (v (cdr (cdr (cdr m1))))
              (tbl1 (at v 22)))
-        (cons dlbl (xa-cmod-with-v m1 (put v 22 (xa-sb-put key dlbl tbl1))))))))
+        (cons dlbl (xa-cmod-with-v m1 (put v 22 (put (xa-sb-put key dlbl tbl1) "F" t))))))))
 
 ;; Pre-registers the quote of one `vec` data entry or static `.data` box of one `f64` data entry so inlined and
 ;; parallel references share one `eq`-identical object without needing `xq_*` runtime quotes for floats.

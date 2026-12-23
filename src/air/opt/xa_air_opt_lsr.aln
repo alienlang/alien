@@ -4,7 +4,7 @@
 ;;; Provides LSR cold-dominance, x86-64 caller-saved GPR clobber union, exact backward CFG liveness
 ;;; for invariant live-through GPR pressure (`xa-air-opt-loop-lsr-*`), and the PTW pass-order parity
 ;;; debugging entry (`xa-air-opt-ptw-order-dump`), plus the range-proven remainder narrowing and bounded-dividend
-;;; division magic helpers of `xa-air-opt-kd-fn` (`xa-air-opt-kd-rem-st`, `xa-air-opt-kd-umagic`, `xa-air-opt-kd-div-rw`).
+;;; division magic helpers of `xa-air-opt-kd-fn` (`xa-air-opt-kd-umagic`, `xa-air-opt-kd-div-rw`).
 
 ;; True when block `b` is tagged `cold` or `pwf-cold`, or is dominated inside the loop (below `h`) by such a block.
 (def xa-air-opt-loop-lsr-cold-dom-p ((b i64) (h i64) blocks idom (fuel i64))
@@ -1180,7 +1180,7 @@
            (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
       (if (not (fx= (xa-list-len rpo) nb)) fn
         (let* ((def-m (xa-air-r4d3-all-defs blks 0 nb (map)))
-               (uc-m (xa-air-opt-count-uses-blks blks 0 nb (map)))
+               (uc-m (xa-air-opt-count-uses-blks-u blks 0 nb (vec) 0 0 (map)))
                (nn0 (xa-air-r17sf-scan-nn blks 0 nb bi preds-m def-m (xa-air-r17sf-param-nn (xa-air-fn-params fn) (map))))
                (nn-m (xa-air-r17sf-scan-nn-joins blks 0 nb bi vt preds-m def-m idom nn0))
                (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))

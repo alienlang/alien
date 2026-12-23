@@ -155,13 +155,20 @@
 ;; Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation.
 (def- xa-alist-get-val (k xs)
   (if (null xs) nil (let ((e (car xs))) (if (equal (car e) k) (cdr e) (xa-alist-get-val k (cdr xs))))))
-;; Looks up a label in a polymorphic table (`nil`, small alist, or hash map), returning its bound value or `nil`.
+;; Looks up a label in a polymorphic table (dense `#(lo i64-vec ov [vbase])`, `nil`, small alist, or hash map).
 (def xa-lbl-get-val (lbl tbl)
-  (cond ((null tbl) nil) ((pairp tbl) (xa-alist-get-val lbl tbl)) (t (get tbl lbl))))
+  (cond
+    ((vecp tbl)
+     (if (and (numberp lbl) (not (f64p lbl)))
+       (let* ((lo (vec-ref tbl 0)) (v (vec-ref tbl 1)) (nv (i64-vec-len v)))
+         (if (and (fx> nv 0) (>= lbl lo) (<= lbl (fx+ lo (fx- nv 1))))
+           (let ((r (i64-vec-ref v (fx- lbl lo))))
+             (if (fx>= r 0) (if (fx>= (vec-len tbl) 4) (fx+ (vec-ref tbl 3) r) r) (let ((ov (vec-ref tbl 2))) (if (null ov) nil (get ov lbl)))))
+           (let ((ov (vec-ref tbl 2))) (if (null ov) nil (get ov lbl)))))
+       (let ((ov (vec-ref tbl 2))) (if (null ov) nil (get ov lbl)))))
+    ((null tbl) nil) ((pairp tbl) (xa-alist-get-val lbl tbl)) (t (get tbl lbl))))
 ;; Resolve a label's virtual address from the symbol table or abort on an undefined label.
-(def xa-lookup-label (lbl tbl)
-  (let ((dst (xa-lbl-get-val lbl tbl)))
-    (if (null dst) (error (cat "Unknown x86 label: " (xa-gas-lbl lbl))) dst)))
+(def xa-lookup-label (lbl tbl) (let ((dst (xa-lbl-get-val lbl tbl))) (if (null dst) (error (cat "Unknown x86 label: " (xa-gas-lbl lbl))) dst)))
 ;; Represent cnt zero-padding bytes compactly as a negative integer run-length chunk.
 (def xa-push-zeros-raw (cnt acc) (if (fx<= cnt 0) acc (cons (fx- 0 cnt) acc)))
 ;; Push a non-empty raw byte string directly onto the packed machine-code chunk list.
@@ -1401,19 +1408,23 @@
 ;; Copy just the prefix leading up to a rewrite. The unchanged tail can be shared with the original IR.
 (def xa-x64-compact-tc-prefix (xs end acc)
   (if (eq xs end) acc (xa-x64-compact-tc-prefix (cdr xs) end (cons (car xs) acc))))
-;; Replace immediate TC stores after existing producers, saving four bytes without new instructions or clobbers.
-(def- xa-x64-compact-tc-loop (xs prev start acc)
-  (cond
-    ((null xs) (xa-rev-prepend acc start))
-    ((eq (caar xs) 150)
-     (let ((reg (xa-x64-tc-store-src prev (car xs))))
-       (if (null reg)
-         (xa-x64-compact-tc-loop (cdr xs) (car xs) start acc)
-         (xa-x64-compact-tc-loop (cdr xs) (car xs) (cdr xs)
-           (cons (list 71 (cadr (car xs)) reg) (xa-x64-compact-tc-prefix start xs acc))))))
-    (t (xa-x64-compact-tc-loop (cdr xs) (car xs) start acc))))
+;; Single-pass numeric check, TC immediate store compaction, and explicit short-branch (op 6/8) scan.
+(def- xa-x64-compact-tc-loop (orig xs prev start acc no-sb want-pr)
+  (if (null xs)
+    (let ((res (if (null acc) start (xa-rev-prepend acc start)))) (if want-pr (cons res no-sb) res))
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((not (numberp op))
+         (let ((ni (xa-norm-insts-loop orig nil))) (xa-x64-compact-tc-loop ni ni nil ni nil t want-pr)))
+        ((fx= op 150)
+         (let ((reg (if (null prev) nil (xa-x64-tc-store-src prev ins))))
+           (if (null reg)
+             (xa-x64-compact-tc-loop orig (cdr xs) ins start acc no-sb want-pr)
+             (xa-x64-compact-tc-loop orig (cdr xs) ins (cdr xs)
+               (cons (list 71 (cadr ins) reg) (xa-x64-compact-tc-prefix start xs acc)) no-sb want-pr))))
+        (t (xa-x64-compact-tc-loop orig (cdr xs) ins start acc (and no-sb (not (fx= op 6)) (not (fx= op 8))) want-pr))))))
 ;; Compact numeric x86 code after the IR optimizers and ABI checks, before sizing and relocations.
-(def xa-x64-compact-tc-stores (insts) (xa-x64-compact-tc-loop insts nil insts nil))
+(def xa-x64-compact-tc-stores (insts) (xa-x64-compact-tc-loop insts insts nil insts nil t nil))
 ;; Normalize, pre-measure, and relax a code IR chunk into final size, label table, and shrunk IR.
 (def xa-relax-code-chunk (insts startpos vbase seedtbl)
   (let* ((ninsts (xa-x64-compact-tc-stores (xa-norm-insts insts)))
@@ -1629,7 +1640,7 @@
                (xa-stream-pass1-align-cursor (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) fuse-p))
              (xa-stream-pass1-align-cursor rest pos pos ev1 m1 fuse-p))))
         (1
-         (if (and fuse-p (xa-stream-leave-pair-p ins rest))
+         (if (and fuse-p (fx= (cadr ins) 4) (fx= (car (cdr (cdr ins))) 5) (xa-stream-leave-pair-p ins rest))
            (xa-stream-p1-fuse-step rest pos 1 origin evts meta fuse-p)
            (xa-stream-pass1-align-cursor rest (fx+ pos 3) origin evts meta fuse-p)))
         ((22 23 24 25 26 27 28 29 30) (xa-stream-pass1-align-cursor rest (fx+ pos 3) origin evts meta fuse-p))
@@ -1710,22 +1721,23 @@
          (let* ((t1 (cdr ins)) (sz (xa-testri-size (car t1) (car (cdr t1)))))
            (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
         (15
-         (if (and fuse-p (xa-stream-lea-tag-p (xa-fenv-mode fuse-p) (xa-fenv-rk fuse-p) ins rest))
+         (if (and fuse-p (pairp rest)
+                  (let ((o1 (car (car rest)))) (and (numberp o1) (or (fx= o1 10) (fx= o1 11) (fx= o1 0))))
+                  (xa-stream-lea-tag-p (xa-fenv-mode fuse-p) (xa-fenv-rk fuse-p) ins rest))
            (xa-stream-p1-fuse-step rest pos 7 origin evts meta fuse-p)
            (xa-stream-pass1-align-cursor rest (fx+ pos 7) origin evts meta fuse-p)))
         (16
-         (if (and fuse-p (fx> (xa-stream-rip-cmp-opc ins rest (xa-fenv-r11 fuse-p)) 0))
+         (if (and fuse-p (fx= (cadr ins) 11) (pairp rest) (fx> (xa-stream-rip-cmp-opc ins rest (xa-fenv-r11 fuse-p)) 0))
            (xa-stream-p1-fuse-step rest pos 7 origin evts meta fuse-p)
            (xa-stream-pass1-align-cursor rest (fx+ pos 7) origin evts meta fuse-p)))
         (17 (xa-stream-pass1-align-cursor rest (fx+ pos 7) origin evts meta fuse-p))
-        ((18 19)
-         (let ((sz (if (fx>= (car (cdr ins)) 8) 2 1)))
-           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
+        ((18 19) (xa-stream-pass1-align-cursor rest (fx+ pos (if (fx>= (cadr ins) 8) 2 1)) origin evts meta fuse-p))
         (21 (xa-stream-pass1-align-cursor rest (fx+ pos 1) origin evts meta fuse-p))
         ((34 35 36) (xa-stream-pass1-align-cursor rest (fx+ pos (xa-shiftri-size (nth 2 ins))) origin evts meta fuse-p))
         (37 (xa-stream-pass1-align-cursor rest (fx+ pos 4) origin evts meta fuse-p))
         (70
-         (if (and fuse-p (fx>= (xa-stream-gs-cmp-reg ins rest (xa-fenv-cmpmi fuse-p)) 0))
+         (if (and fuse-p (let ((r (cadr ins))) (or (fx= r 10) (fx= r 11))) (pairp rest)
+                  (fx>= (xa-stream-gs-cmp-reg ins rest (xa-fenv-cmpmi fuse-p)) 0))
            (xa-stream-p1-fuse-step rest pos 9 origin evts meta fuse-p)
            (xa-stream-pass1-align-cursor rest (fx+ pos 9) origin evts meta fuse-p)))
         ((50 51)
@@ -1741,57 +1753,86 @@
                 (cons (fxor (fxshl (fx- pos origin) 6) m) evts) (fx+ meta (if (fx= op 267) 10 6)) fuse-p)))
            ((numberp op) (xa-stream-pass1-align-cursor rest (fx+ pos (xa-inst-size ins pos)) origin evts meta fuse-p))
            (t nil)))))))
-;; Populates a hash map of label -> packed `(pos, acnt)` from compact pass-1 events for branch-relaxation lookup (>8 labels).
-(def xa-build-tbla-map (fevts tbl)
-  (if (null fevts)
-    tbl
+;; Fill dense `#(lo i64-vec ov)` of label -> packed `(pos, acnt)` from compact pass-1 events.
+(def- xa-build-tbla-dense (fevts (lo i64) (lv !i64-vec) (ov !map))
+  (if (null fevts) (vec lo lv (if (fx= (map-len ov) 0) nil ov))
     (let ((ev (car fevts)))
       (if (and (pairp ev) (fx= (fxand (car ev) 63) 0))
-        (let ((pl (cdr ev))) (xa-build-tbla-map (cdr fevts) (put tbl (cdr pl) (car pl))))
-        (xa-build-tbla-map (cdr fevts) tbl)))))
+        (let* ((pl (cdr ev)) (pa (car pl)) (lbl (cdr pl)))
+          (if (and (numberp lbl) (not (pairp pa)) (fx>= pa 0))
+            (xa-build-tbla-dense (cdr fevts) lo (i64-vec-set lv (fx- lbl lo) pa) ov)
+            (xa-build-tbla-dense (cdr fevts) lo lv (put ov lbl pa))))
+        (xa-build-tbla-dense (cdr fevts) lo lv ov)))))
+;; Sparse `!map` loop for `xa-build-tbla-map-sp`.
+(def- xa-build-tbla-map-lp (fevts (tbl !map)) -> !map
+  (if (null fevts) tbl
+    (let ((ev (car fevts)))
+      (xa-build-tbla-map-lp (cdr fevts) (if (and (pairp ev) (fx= (fxand (car ev) 63) 0)) (put tbl (cdr (cdr ev)) (car (cdr ev))) tbl)))))
+;; Populates dense `#(lo i64-vec ov)` (using precomputed span `sp`) or `!map` fallback for branch relaxation (>8 labels).
+(def xa-build-tbla-map-sp (fevts (tbl !map) sp)
+  (if (and (pairp sp) (fx= (map-len tbl) 0)) (xa-build-tbla-dense fevts (car sp) (i64-vec-make (fx+ (fx- (cdr sp) (car sp)) 1) -1) tbl)
+    (xa-build-tbla-map-lp fevts tbl)))
+;; Entry wrapper computing numeric span once and delegating to `xa-build-tbla-map-sp`.
+(def xa-build-tbla-map (fevts (tbl !map)) (let ((sp (if (fx= (map-len tbl) 0) (xa-fevts-num-span fevts 0 0 0) nil))) (xa-build-tbla-map-sp fevts tbl sp)))
 ;; Builds an alist of `(lbl . packed (pos, acnt))` from compact pass-1 events for branch relaxation (<=8 labels).
 (def xa-build-tbla-alist (fevts tbl)
-  (if (null fevts)
-    tbl
+  (if (null fevts) tbl
+    (let ((ev (car fevts)))
+      (xa-build-tbla-alist (cdr fevts) (if (and (pairp ev) (fx= (fxand (car ev) 63) 0)) (cons (cons (cdr (cdr ev)) (car (cdr ev))) tbl) tbl)))))
+;; Dense `!i64-vec` helper for `xa-apply-evts-nobr` (stores relative `p0 >= 0`, returns `#(lo lv nil vbase)`).
+(def- xa-apply-evts-nobr-d (fevts vbase gtbl (lo i64) (lv !i64-vec))
+  (if (null fevts) (cons gtbl (vec lo lv nil vbase))
     (let ((ev (car fevts)))
       (if (and (pairp ev) (fx= (fxand (car ev) 63) 0))
-        (let ((pl (cdr ev))) (xa-build-tbla-alist (cdr fevts) (cons (cons (cdr pl) (car pl)) tbl)))
-        (xa-build-tbla-alist (cdr fevts) tbl)))))
-;; Commits final global and local label virtual addresses directly from compact pass-1 events when a function has no relaxable branches.
-(def xa-apply-evts-nobr (fevts vbase usemap gtbl ltbl)
-  (if (null fevts)
-    (cons gtbl ltbl)
-    (let ((ev (car fevts)))
-      (if (and (pairp ev) (fx= (fxand (car ev) 63) 0))
-        (let* ((pl (cdr ev))
-               (pa (car pl))
-               (lbl (cdr pl))
-               (pos (if (pairp pa) (car pa) (fxshr pa 20)))
-               (addr (fx+ vbase pos)))
+        (let* ((pl (cdr ev)) (pa (car pl)) (lbl (cdr pl)) (p0 (if (pairp pa) (car pa) (fxshr pa 20))))
           (if (numberp lbl)
-            (xa-apply-evts-nobr (cdr fevts) vbase usemap gtbl (xa-lbl-local-put-strict lbl addr usemap ltbl))
-            (xa-apply-evts-nobr (cdr fevts) vbase usemap (xa-lbl-put-strict lbl addr gtbl) ltbl)))
-        (xa-apply-evts-nobr (cdr fevts) vbase usemap gtbl ltbl)))))
-;; Relax and stream-encode a top-level IR chunk, updating position, global labels, and chunk accumulator.
+            (let* ((idx (fx- lbl lo)) (old (i64-vec-ref lv idx)))
+              (if (fx>= old 0) (error (cat "xa-asm: duplicate label definition: " (str lbl)))
+                (xa-apply-evts-nobr-d (cdr fevts) vbase gtbl lo (i64-vec-set lv idx p0))))
+            (xa-apply-evts-nobr-d (cdr fevts) vbase (xa-lbl-put-strict lbl (fx+ vbase p0) gtbl) lo lv)))
+        (xa-apply-evts-nobr-d (cdr fevts) vbase gtbl lo lv)))))
+;; Affine `!map` loop for `xa-apply-evts-nobr` when dense span is unavailable.
+(def- xa-apply-evts-nobr-u (fevts vbase gtbl (ltbl !map))
+  (if (null fevts) (cons gtbl ltbl)
+    (let ((ev (car fevts)))
+      (if (and (pairp ev) (fx= (fxand (car ev) 63) 0))
+        (let* ((pl (cdr ev)) (pa (car pl)) (lbl (cdr pl)) (addr (fx+ vbase (if (pairp pa) (car pa) (fxshr pa 20)))))
+          (if (numberp lbl) (xa-apply-evts-nobr-u (cdr fevts) vbase gtbl (xa-lbl-local-put-u lbl addr ltbl))
+            (xa-apply-evts-nobr-u (cdr fevts) vbase (xa-lbl-put-strict lbl addr gtbl) ltbl)))
+        (xa-apply-evts-nobr-u (cdr fevts) vbase gtbl ltbl)))))
+;; Small-function alist loop for `xa-apply-evts-nobr`.
+(def- xa-apply-evts-nobr-lp (fevts vbase gtbl ltbl)
+  (if (null fevts) (cons gtbl ltbl)
+    (let ((ev (car fevts)))
+      (if (and (pairp ev) (fx= (fxand (car ev) 63) 0))
+        (let* ((pl (cdr ev)) (pa (car pl)) (lbl (cdr pl)) (addr (fx+ vbase (if (pairp pa) (car pa) (fxshr pa 20)))))
+          (if (numberp lbl) (xa-apply-evts-nobr-lp (cdr fevts) vbase gtbl (xa-lbl-local-put-strict lbl addr nil ltbl))
+            (xa-apply-evts-nobr-lp (cdr fevts) vbase (xa-lbl-put-strict lbl addr gtbl) ltbl)))
+        (xa-apply-evts-nobr-lp (cdr fevts) vbase gtbl ltbl)))))
+;; Commits final global and local label virtual addresses when a function has no relaxable branches.
+(def xa-apply-evts-nobr (fevts vbase usemap gtbl ltbl)
+  (let* ((em (and usemap (mapp ltbl) (fx= (map-len ltbl) 0))) (sp (if em (xa-fevts-num-span fevts 0 0 0) nil)))
+    (cond ((pairp sp) (xa-apply-evts-nobr-d fevts vbase gtbl (car sp) (i64-vec-make (fx+ (fx- (cdr sp) (car sp)) 1) -1)))
+          (em (xa-apply-evts-nobr-u fevts vbase gtbl (map)))
+          (usemap (xa-apply-evts-nobr-u fevts vbase gtbl (xa-air-rt-clone-umap ltbl)))
+          (t (xa-apply-evts-nobr-lp fevts vbase gtbl ltbl)))))
+;; Legacy entry wrapper delegating to `xa-stream-add-fn-ir`.
 (def xa-stream-add-ir (insts vbase sst) (xa-stream-add-fn-ir insts vbase sst))
 ;; Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl.
 (def xa-stream-fn-enc-inst (ins vaddr gtbl ltbl acc)
-  (let ((op (car ins)))
-    (case op
-      (7 (let ((lbl (nth 1 ins))) (xa-stream-enc-rel5 233 lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
-      (9 (let ((lbl (nth 1 ins))) (xa-stream-enc-rel5 232 lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
-      (5 (let ((lbl (nth 2 ins))) (xa-stream-enc-jcc (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
-      (15 (let ((lbl (nth 2 ins))) (xa-stream-enc-ripop 141 (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
-      (16 (let ((lbl (nth 2 ins))) (xa-stream-enc-ripop 139 (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
-      (17 (let ((lbl (nth 1 ins))) (xa-stream-enc-ripop 137 (nth 2 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
-      (180 (let ((lbl (nth 2 ins))) (xa-stream-enc-movdqu-xrip (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
-      (6 (let ((lbl (nth 2 ins))) (xa-enc-jccs-raw (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
-      (8 (let ((lbl (nth 1 ins))) (xa-enc-jmps-raw-to lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
-      (47 (let ((lbl (nth 1 ins))) (xa-enc-inst-raw ins vaddr (if (numberp lbl) ltbl gtbl) acc)))
-      (else (xa-enc-inst-raw ins vaddr gtbl acc)))))
+  (case (car ins)
+    (7 (let ((lbl (nth 1 ins))) (xa-stream-enc-rel5 233 lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (9 (let ((lbl (nth 1 ins))) (xa-stream-enc-rel5 232 lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (5 (let ((lbl (nth 2 ins))) (xa-stream-enc-jcc (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (15 (let ((lbl (nth 2 ins))) (xa-stream-enc-ripop 141 (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (16 (let ((lbl (nth 2 ins))) (xa-stream-enc-ripop 139 (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (17 (let ((lbl (nth 1 ins))) (xa-stream-enc-ripop 137 (nth 2 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (180 (let ((lbl (nth 2 ins))) (xa-stream-enc-movdqu-xrip (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (6 (let ((lbl (nth 2 ins))) (xa-enc-jccs-raw (nth 1 ins) lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (8 (let ((lbl (nth 1 ins))) (xa-enc-jmps-raw-to lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (47 (let ((lbl (nth 1 ins))) (xa-enc-inst-raw ins vaddr (if (numberp lbl) ltbl gtbl) acc)))
+    (else (xa-enc-inst-raw ins vaddr gtbl acc))))
 ;; 5-register direct self-TCO pass-2 encoder (`penv = #(gtbl ltbl mode r11-env rk cmpmi-env avx-env)`), valid when `vbase` is aligned.
-;; Inlines hot `memop`/`movri`/`aluri`/`testri` encoders plus streaming `leave`, stack-guard, `lea [rip+lbl+tag]`,
-;; `cmp r,[rip+lbl]`, `and32-ri`, `cmp [base+disp],imm`, `movzx32`, `xor0`, and `bt` fusions.
 (def- xa-stream-fn-pass2-core (insts va penv brflags acc)
   (if (null insts) acc
     (let* ((ins (car insts)) (rest (cdr insts)) (op (car ins)))
@@ -1802,10 +1843,10 @@
                  (xa-stream-fn-pass2-core (nth 0 r) (nth 1 r) penv brflags (nth 2 r)))
                (xa-stream-fn-pass2-core rest va penv brflags acc))))
         (1
-         (if (xa-stream-leave-pair-p ins rest)
-           (xa-stream-fn-pass2-core (cdr (xa-stream-skip-xdbg rest)) (fx+ va 1) penv brflags (cons 72057594037928137 acc))
-           (let ((fields (cdr ins)))
-             (xa-stream-fn-pass2-core rest (fx+ va 3) penv brflags (cons (xa-enc-rr-word 137 (car fields) (car (cdr fields))) acc)))))
+         (let* ((f1 (cdr ins)) (d1 (car f1)) (s1 (car (cdr f1))))
+           (if (and (fx= d1 4) (fx= s1 5) (xa-stream-leave-pair-p ins rest))
+             (xa-stream-fn-pass2-core (cdr (xa-stream-skip-xdbg rest)) (fx+ va 1) penv brflags (cons 72057594037928137 acc))
+             (xa-stream-fn-pass2-core rest (fx+ va 3) penv brflags (cons (xa-enc-rr-word 137 d1 s1) acc)))))
         ((2 14)
          (let ((imm (if (and (fx= op 2) (at penv 5) (pairp rest)
                              (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 28) (fx= o1 0))))
@@ -1902,12 +1943,14 @@
                (xa-stream-fn-pass2-core rest (fx+ va 7) penv brflags (cons (fxor 504403158265558784 (fxor rex (fxor (fxshl mrm 16) (fxshl (fxand (xa-chk-i32 imm "test-ri") 4294967295) 24)))) acc))))))
         (15
          (let* ((t1 (cdr ins)) (r (car t1)) (lbl (car (cdr t1))) (tbl (if (numberp lbl) (at penv 1) (at penv 0))))
-           (if (xa-stream-lea-tag-p (at penv 2) (at penv 4) ins rest)
+           (if (and (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 11) (fx= o1 0)))
+                    (xa-stream-lea-tag-p (at penv 2) (at penv 4) ins rest))
              (let ((r1 (xa-stream-skip-xdbg rest)))
                (xa-stream-fn-pass2-core (cdr r1) (fx+ va 7) penv brflags (xa-stream-enc-ripop-off 141 r lbl (nth 2 (car r1)) va tbl acc)))
              (xa-stream-fn-pass2-core rest (fx+ va 7) penv brflags (xa-stream-enc-ripop 141 r lbl va tbl acc)))))
         (16
-         (let* ((t1 (cdr ins)) (r (car t1)) (lbl (car (cdr t1))) (copc (xa-stream-rip-cmp-opc ins rest (at penv 3))))
+         (let* ((t1 (cdr ins)) (r (car t1)) (lbl (car (cdr t1)))
+                (copc (if (and (fx= r 11) (pairp rest)) (xa-stream-rip-cmp-opc ins rest (at penv 3)) 0)))
            (if (fx> copc 0)
              (let ((r1 (xa-stream-skip-xdbg rest)))
                (xa-stream-fn-pass2-core (cdr r1) (fx+ va 7) penv brflags
@@ -1927,10 +1970,11 @@
         ((34 35 36) (let* ((args (cdr ins)) (dst (car args)) (cnt (cadr args)))
                       (xa-stream-fn-pass2-core rest (fx+ va (xa-shiftri-size cnt)) penv brflags (xa-enc-shiftr-raw op dst cnt acc))))
         (37 (let ((t1 (cdr ins))) (xa-stream-fn-pass2-core rest (fx+ va 4) penv brflags (xa-enc-imulrr-raw (car t1) (car (cdr t1)) acc))))
-        (70 (let ((gr (xa-stream-gs-cmp-reg ins rest (at penv 5))))
+        (70 (let* ((r (cadr ins))
+                   (gr (if (and (or (fx= r 10) (fx= r 11)) (pairp rest)) (xa-stream-gs-cmp-reg ins rest (at penv 5)) -1)))
               (if (fx>= gr 0)
                 (xa-stream-fn-pass2-core (cdr (xa-stream-skip-xdbg rest)) (fx+ va 9) penv brflags (xa-enc-gsop-raw 59 gr (nth 2 ins) acc))
-                (xa-stream-fn-pass2-core rest (fx+ va 9) penv brflags (xa-enc-gsop-raw 139 (nth 1 ins) (nth 2 ins) acc)))))
+                (xa-stream-fn-pass2-core rest (fx+ va 9) penv brflags (xa-enc-gsop-raw 139 r (nth 2 ins) acc)))))
         (else (let* ((sz (xa-inst-size ins va)) (nacc (xa-stream-fn-enc-inst ins va (at penv 0) (at penv 1) acc)))
                 (xa-stream-fn-pass2-core rest (fx+ va sz) penv brflags nacc)))))))
 ;; Fallback pass-2 loop for rare unaligned `vbase` values or functions with explicit short branches (`fuse-p = nil`).
@@ -2046,26 +2090,24 @@
                   (gtbl1 (car tp)) (ltbl1 (cdr tp)))
              (list endpos gtbl1 (xa-stream-fn-pass2-fenv ninsts pos vbase gtbl1 ltbl1 nil acc fenv))))
           (t
-           (let* ((fevts (reverse evts)) (usemap (fx> nlbls 8))
-                  (tbla (if usemap (xa-build-tbla-map fevts (map)) (xa-build-tbla-alist fevts nil)))
-                  (rel (xa-relax-fn-events-2pass-opts fevts pos vbase usemap gtbl
-                         (xa-relax-fn-events fevts pos vbase tbla usemap gtbl (if usemap (map) nil) nil)
-                         (not (null fuse-p))))
+           (let* ((fevts (reverse evts)) (usemap (fx> nlbls 8)) (sp (if usemap (xa-fevts-num-span fevts 0 0 0) nil))
+                  (tbla (if usemap (xa-build-tbla-map-sp fevts (map) sp) (xa-build-tbla-alist fevts nil)))
+                  (rel (xa-relax-fn-events-2pass-sp fevts pos vbase usemap gtbl
+                         (xa-relax-fn-events-sp fevts pos vbase tbla usemap gtbl (if usemap (map) nil) nil sp)
+                         (not (null fuse-p)) sp))
                   (newpos (fx+ (car rel) tailrun)) (gtbl1 (nth 1 rel)))
              (list newpos gtbl1 (xa-stream-fn-pass2-fenv ninsts pos vbase gtbl1 (nth 2 rel) (nth 3 rel) acc fenv)))))))))
 ;; Relax and stream-encode one function's IR without polluting the global label table with numeric local labels.
 (def xa-stream-add-fn-ir (insts vbase sst)
-  (xa-stream-add-fn-ir-norm (xa-x64-compact-tc-stores (xa-norm-insts insts))
-    (car sst) vbase (nth 1 sst) (nth 2 sst) nil))
+  (xa-stream-add-fn-ir-norm (xa-x64-compact-tc-stores insts) (car sst) vbase (nth 1 sst) (nth 2 sst) nil))
 ;; Stream-encode runtime/template AIR->x64 IR with zero-addend fusions when no explicit short branches appear.
 (def xa-stream-add-fn-ir-fused (insts vbase sst)
-  (let ((ninsts (xa-x64-compact-tc-stores (xa-norm-insts insts))))
-    (xa-stream-add-fn-ir-norm ninsts (car sst) vbase (nth 1 sst) (nth 2 sst) (xa-stream-no-short-br-p ninsts))))
+  (let ((pr (xa-x64-compact-tc-loop insts insts nil insts nil t t)))
+    (xa-stream-add-fn-ir-norm (car pr) (car sst) vbase (nth 1 sst) (nth 2 sst) (cdr pr))))
 ;; Stream-encode user AIR->x64 IR with explicit user fusion mode (`'user` or single-value `'user1`).
 (def xa-stream-add-fn-ir-user-mode (insts vbase sst mode)
-  (let ((ninsts (xa-x64-compact-tc-stores (xa-norm-insts insts))))
-    (xa-stream-add-fn-ir-norm ninsts (car sst) vbase (nth 1 sst) (nth 2 sst)
-      (if (xa-stream-no-short-br-p ninsts) mode nil))))
+  (let ((pr (xa-x64-compact-tc-loop insts insts nil insts nil t t)))
+    (xa-stream-add-fn-ir-norm (car pr) (car sst) vbase (nth 1 sst) (nth 2 sst) (if (cdr pr) mode nil))))
 ;; Stream-encode user AIR->x64 IR with full user-ELF fusions (including tagged `lea [rip+lbl+tag]`).
 (def xa-stream-add-fn-ir-user (insts vbase sst) (xa-stream-add-fn-ir-user-mode insts vbase sst 'user))
 ;; Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
@@ -2438,8 +2480,7 @@
 (def xa-obj-x64-str-set (xs m) (if (null xs) m (xa-obj-x64-str-set (cdr xs) (put m (car xs) t))))
 ;; Build a lookup map from an alist of (name . off) pairs and produce corresponding .bss local symbol records.
 (def xa-obj-x64-index-bss (pairs m syms)
-  (if (null pairs)
-    (cons m (reverse syms))
+  (if (null pairs) (cons m (reverse syms))
     (let* ((p (car pairs)) (nm (car p)) (off (cdr p)))
       (xa-obj-x64-index-bss (cdr pairs) (put m nm off) (cons (list nm 'bss off 0 'obj) syms)))))
 ;; Build a name -> sym-record lookup map from local symbol definitions.
@@ -2457,26 +2498,20 @@
               (cons (if hid (list (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit) (nth 4 hit) 'hidden) hit) acc))))))))
 ;; Look up an optional key in opts alist, returning default when absent.
 (def xa-obj-x64-opt-get (opts key defval)
-  (cond
-    ((null opts) defval)
-    ((and (pairp (car opts)) (equal (car (car opts)) key)) (cdr (car opts)))
-    (t (xa-obj-x64-opt-get (cdr opts) key defval))))
+  (cond ((null opts) defval) ((and (pairp (car opts)) (equal (car (car opts)) key)) (cdr (car opts)))
+        (t (xa-obj-x64-opt-get (cdr opts) key defval))))
 ;; Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
 (def- xa-obj-x64-apply-sym-names (syms name-m acc)
-  (if (null syms)
-    (reverse acc)
+  (if (null syms) (reverse acc)
     (let* ((s (car syms)) (hit (if (null name-m) nil (get name-m (nth 0 s)))))
       (xa-obj-x64-apply-sym-names (cdr syms) name-m
         (cons (if (stringp hit) (list (nth 0 s) (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) hit) s) acc)))))
 ;; Keep raw list output for direct assembler callers without a target request; the CLI uses flat payloads.
 (def- xa-obj-x64-section-payload (chunks flat-p)
   (if flat-p (xa-obj-chunks-str chunks) (xa-obj-unpack-chunks-loop (reverse chunks) nil)))
-;; Fails closed unless pass 2 emitted exactly the `sz` bytes pass 1 sized for a section (`what`): every label,
-;; relocation and symbol size was placed from the pass-1 sizes, so an opcode the two passes read differently (the
-;; old Win64 probe pseudo-op 180 sized as a 9-byte movdqu-xrip) would otherwise shift them silently.
+;; Fails closed unless pass 2 emitted exactly the `sz` bytes pass 1 sized for a section (`what`).
 (def- xa-obj-x64-chk-sec-size (bytes sz what)
-  (if (fx= (len bytes) sz)
-    bytes
+  (if (fx= (len bytes) sz) bytes
     (error (cat "xa-emit-x64-obj-bundle: pass 2 emitted " (cat (str (len bytes)) (cat " " (cat what (cat " bytes but pass 1 sized " (str sz)))))))))
 ;; Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
 (def- xa-emit-x64-obj-bundle-format (code-insts data-insts bss-size global-defs ext-syms opts flat-p)
@@ -2484,29 +2519,21 @@
          (gc-p (and lib-p flat-p (xa-tgt-gc-sec-p (xa-obj-x64-opt-get opts 'target nil))))
          (gset (if gc-p (xa-be-a64-gdef-lbl-set global-defs (map)) nil))
          (ncode0 (xa-norm-insts code-insts))
-         ;; Same-section offsets survive linking, including a PIE load bias. Externals and cross-section calls stay rel32/PLT32.
          (ncode1 (if flat-p (nth 2 (xa-relax-code-chunk ncode0 0 0 nil)) ncode0))
          (ncode (if gc-p (xa-obj-x64-unrelax-cross-g ncode1 nil gset) ncode1))
          (ndata (xa-norm-insts data-insts))
          (cp1 (xa-obj-x64-pass1 ncode 0 (map) nil))
-         (text-sz (nth 0 cp1))
-         (text-m (nth 1 cp1))
-         (text-ord (nth 2 cp1))
+         (text-sz (nth 0 cp1)) (text-m (nth 1 cp1)) (text-ord (nth 2 cp1))
          (gcr (if (and gc-p (fx> text-sz 0)) (xa-obj-x64-gc-roots-g ncode nil nil nil gset) nil))
          (roots-v (if gcr (car gcr) nil))
          (dp1 (xa-obj-x64-pass1 ndata 0 (map) nil))
-         (data-sz (nth 0 dp1))
-         (data-m (nth 1 dp1))
-         (data-ord (nth 2 dp1))
+         (data-sz (nth 0 dp1)) (data-m (nth 1 dp1)) (data-ord (nth 2 dp1))
          (bss-pairs0 (xa-obj-x64-opt-get opts 'bss-labels nil))
-         (bss-pairs (if (null (assoc "xa_bss_base" bss-pairs0))
-                      (cons (cons "xa_bss_base" 0) bss-pairs0)
-                      bss-pairs0))
+         (bss-pairs (if (null (assoc "xa_bss_base" bss-pairs0)) (cons (cons "xa_bss_base" 0) bss-pairs0) bss-pairs0))
          (bss-r (xa-obj-x64-index-bss bss-pairs (map) nil))
          (rt-bss-labels (xa-obj-x64-opt-get opts 'rt-bss-labels nil))
          (bss-m (xa-rt-bss-bind-labels rt-bss-labels 0 (car bss-r)))
-         (bss-syms (xa-append-fast (cdr bss-r)
-                     (xa-obj-x64-mk-sec-syms rt-bss-labels 'bss bss-size 'obj nil)))
+         (bss-syms (xa-append-fast (cdr bss-r) (xa-obj-x64-mk-sec-syms rt-bss-labels 'bss bss-size 'obj nil)))
          (ext-m (xa-obj-x64-str-set ext-syms (map)))
          (sym-names (xa-obj-x64-opt-get opts 'sym-names nil))
          (text-syms0 (xa-obj-x64-mk-sec-syms text-ord 'text text-sz 'func nil))
@@ -2519,16 +2546,12 @@
          (text-bytes (xa-obj-x64-chk-sec-size (xa-obj-x64-section-payload (car cp2) flat-p) text-sz ".text"))
          (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
          (data-bytes (xa-obj-x64-chk-sec-size (xa-obj-x64-section-payload (car dp2) flat-p) data-sz ".data"))
-         ;; Numeric AIR block labels (catch-return handlers) referenced by relocations get local `.Lxa_blk_<n>` defs.
          (tmap (xa-obj-map-num-trelocs (cdr cp2) text-m data-m (map) nil nil))
          (dmap (xa-obj-map-num-drelocs (cdr dp2) text-m data-m (nth 2 tmap) (nth 1 tmap) nil))
-         (trelocs (nth 0 tmap))
-         (drelocs (nth 0 dmap))
          (local-defs-all (xa-append-fast local-defs (reverse (nth 1 dmap))))
          (lib-pfx (xa-obj-x64-opt-get opts 'lib-pfx ""))
-         (bundle (list "x86-64" "linux" "elf64" lib-p lib-pfx 0 0
-                   text-bytes data-bytes bss-size
-                   trelocs drelocs local-defs-all gdefs-resolved ext-syms)))
+         (bundle (list "x86-64" "linux" "elf64" lib-p lib-pfx 0 0 text-bytes data-bytes bss-size
+                   (nth 0 tmap) (nth 0 dmap) local-defs-all gdefs-resolved ext-syms)))
     (xa-obj-set-x64-gc-roots bundle gcr)))
 ;; Preserve the byte-list bundle interface for direct, unoptioned assembler callers.
 (def xa-emit-x64-obj-bundle (code-insts data-insts bss-size global-defs ext-syms opts)
@@ -2543,38 +2566,29 @@
 (def- xa-enc-mov-r15i64-raw (off imm acc)
   (let* ((o32 (xa-chk-i32 off "tc-r15-imm-off")) (i32 (xa-chk-i32 imm "tc-r15-imm-val")))
     (->> acc (cons (xa-pk3-u32 73 199 135 o32)) (cons (xa-pk-u32 i32)))))
-;; Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150; the Win64 probe
-;; pseudo-op 182 is always the 8-byte `test [rsp-disp32], rsp`, so pass 1 matches pass 2 whatever the tc-r15 setting.
+;; Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe 182.
 (def xa-inst-size-opts (ins pos tc-r15-p)
   (let ((op (car ins)))
-    (cond
-      ((fx= op 182) 8)
-      ((and tc-r15-p (or (fx= op 70) (fx= op 71))) 7)
-      ((and tc-r15-p (fx= op 150)) 11)
-      (t (xa-inst-size ins pos)))))
+    (cond ((fx= op 182) 8) ((and tc-r15-p (or (fx= op 70) (fx= op 71))) 7)
+          ((and tc-r15-p (fx= op 150)) 11) (t (xa-inst-size ins pos)))))
 ;; Encode one x86-64 IR instruction honoring tc-r15 TC lowering and fail-closed target checks.
 (def xa-enc-inst-raw-opts (ins vaddr lbls acc tc-r15-p win64-p)
   (let ((op (car ins)))
     (cond
-      ((and win64-p (fx= op 53))
-       (error "xa-enc-inst-raw-opts: raw syscall instruction (op 53) is forbidden on Windows x64 / AlienOS"))
-      ((and tc-r15-p (or (fx= op 177) (fx= op 178)))
-       (error "xa-enc-inst-raw-opts: rdgsbase/wrgsbase (ops 177/178) are forbidden in tc-r15 mode"))
+      ((and win64-p (fx= op 53)) (error "xa-enc-inst-raw-opts: raw syscall instruction (op 53) is forbidden on Windows x64 / AlienOS"))
+      ((and tc-r15-p (or (fx= op 177) (fx= op 178))) (error "xa-enc-inst-raw-opts: rdgsbase/wrgsbase (ops 177/178) are forbidden in tc-r15 mode"))
       ((and tc-r15-p (fx= op 70)) (xa-enc-r15op-raw 139 (nth 1 ins) (nth 2 ins) acc))
       ((and tc-r15-p (fx= op 71)) (xa-enc-r15op-raw 137 (nth 2 ins) (nth 1 ins) acc))
       ((and tc-r15-p (fx= op 150)) (xa-enc-mov-r15i64-raw (nth 1 ins) (nth 2 ins) acc))
-      ((and (eq win64-p t) (fx= op 182))
-       (cons (xa-pk-u32 (xa-chk-i32 (nth 1 ins) "win64-probe")) (cons (xa-pk4 72 133 164 36) acc)))
+      ((and (eq win64-p t) (fx= op 182)) (cons (xa-pk-u32 (xa-chk-i32 (nth 1 ins) "win64-probe")) (cons (xa-pk4 72 133 164 36) acc)))
       (t (xa-enc-inst-raw ins vaddr lbls acc)))))
 ;; Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing (duplicate labels are a hard error).
 (def- xa-obj-x64-pass1-opts (insts pos lmap rev-ord tc-r15-p)
-  (if (null insts)
-    (list pos lmap (reverse rev-ord))
+  (if (null insts) (list pos lmap (reverse rev-ord))
     (let* ((ins (car insts)) (op (car ins)))
       (if (fx= op 0)
         (let ((lbl (nth 1 ins)))
-          (if (has lmap lbl)
-            (error (cat "xa-emit-x64-obj-bundle-opts: duplicate label definition: " (str lbl)))
+          (if (has lmap lbl) (error (cat "xa-emit-x64-obj-bundle-opts: duplicate label definition: " (str lbl)))
             (xa-obj-x64-pass1-opts (cdr insts) pos (put lmap lbl pos) (cons (cons lbl pos) rev-ord) tc-r15-p)))
         (xa-obj-x64-pass1-opts (cdr insts) (fx+ pos (xa-inst-size-opts ins pos tc-r15-p)) lmap rev-ord tc-r15-p)))))
 ;; Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes, and optional per-function section roots `roots-v`
@@ -2828,8 +2842,7 @@
          (flat-p (not (null (assoc 'target opts)))))
     (if (and (not tc-r15-p) (not win64-p))
       (xa-emit-x64-obj-bundle-format code-insts data-insts bss-size global-defs ext-syms opts flat-p)
-      (let* ((lib-p (xa-obj-x64-opt-get opts 'lib-p nil))
-             (td (xa-obj-x64-opt-get opts 'target nil))
+      (let* ((lib-p (xa-obj-x64-opt-get opts 'lib-p nil)) (td (xa-obj-x64-opt-get opts 'target nil))
              (gc-p (and lib-p (not win64-p) flat-p (xa-tgt-gc-sec-p td)))
              (gset (if gc-p (xa-be-a64-gdef-lbl-set global-defs (map)) nil))
              (ncode0 (xa-norm-insts code-insts))
@@ -2837,24 +2850,17 @@
              (ncode (if gc-p (xa-obj-x64-unrelax-cross-g ncode1 tc-r15-p gset) ncode1))
              (ndata (xa-norm-insts data-insts))
              (cp1 (xa-obj-x64-pass1-opts ncode 0 (map) nil tc-r15-p))
-             (text-sz (nth 0 cp1))
-             (text-m (nth 1 cp1))
-             (text-ord (nth 2 cp1))
+             (text-sz (nth 0 cp1)) (text-m (nth 1 cp1)) (text-ord (nth 2 cp1))
              (gcr (if (and gc-p (fx> text-sz 0)) (xa-obj-x64-gc-roots-g ncode tc-r15-p nil nil gset) nil))
              (roots-v (if gcr (car gcr) nil))
              (dp1 (xa-obj-x64-pass1-opts ndata 0 (map) nil nil))
-             (data-sz (nth 0 dp1))
-             (data-m (nth 1 dp1))
-             (data-ord (nth 2 dp1))
+             (data-sz (nth 0 dp1)) (data-m (nth 1 dp1)) (data-ord (nth 2 dp1))
              (bss-pairs0 (xa-obj-x64-opt-get opts 'bss-labels nil))
-             (bss-pairs (if (null (assoc "xa_bss_base" bss-pairs0))
-                          (cons (cons "xa_bss_base" 0) bss-pairs0)
-                          bss-pairs0))
+             (bss-pairs (if (null (assoc "xa_bss_base" bss-pairs0)) (cons (cons "xa_bss_base" 0) bss-pairs0) bss-pairs0))
              (bss-r (xa-obj-x64-index-bss bss-pairs (map) nil))
              (rt-bss-labels (xa-obj-x64-opt-get opts 'rt-bss-labels nil))
              (bss-m (xa-rt-bss-bind-labels rt-bss-labels 0 (car bss-r)))
-             (bss-syms (xa-append-fast (cdr bss-r)
-                         (xa-obj-x64-mk-sec-syms rt-bss-labels 'bss bss-size 'obj nil)))
+             (bss-syms (xa-append-fast (cdr bss-r) (xa-obj-x64-mk-sec-syms rt-bss-labels 'bss bss-size 'obj nil)))
              (ext-m (xa-obj-x64-str-set ext-syms (map)))
              (text-syms (xa-obj-x64-mk-sec-syms text-ord 'text text-sz 'func nil))
              (data-syms (xa-obj-x64-data-defs ndata data-m nil nil))
@@ -2867,22 +2873,17 @@
              (data-bytes (xa-obj-x64-chk-sec-size (xa-obj-x64-section-payload (car dp2) flat-p) data-sz ".data"))
              (tmap (xa-obj-map-num-trelocs (cdr cp2) text-m data-m (map) nil nil))
              (dmap (xa-obj-map-num-drelocs (cdr dp2) text-m data-m (nth 2 tmap) (nth 1 tmap) nil))
-             (trelocs (nth 0 tmap))
-             (drelocs (nth 0 dmap))
              (local-defs-all (xa-append-fast local-defs (reverse (nth 1 dmap))))
              (lib-pfx (xa-obj-x64-opt-get opts 'lib-pfx ""))
              (os-name (cond (win64-p "windows") ((pairp td) (nth 2 td)) (t "android")))
              (obj-fmt (if win64-p "coff64" "elf64")))
         (if win64-p
-          (let ((unw (xa-obj-x64-collect-unwind ncode 0 tc-r15-p nil 0 'pre 0 nil 0 nil)))
-            (list "x86-64" os-name obj-fmt lib-p lib-pfx 0 0
-                  text-bytes data-bytes bss-size
-                  trelocs drelocs local-defs-all gdefs-resolved ext-syms unw))
+          (list "x86-64" os-name obj-fmt lib-p lib-pfx 0 0 text-bytes data-bytes bss-size
+                (nth 0 tmap) (nth 0 dmap) local-defs-all gdefs-resolved ext-syms
+                (xa-obj-x64-collect-unwind ncode 0 tc-r15-p nil 0 'pre 0 nil 0 nil))
           (xa-obj-set-x64-gc-roots
-            (list "x86-64" os-name obj-fmt lib-p lib-pfx 0 0
-                  text-bytes data-bytes bss-size
-                  trelocs drelocs local-defs-all gdefs-resolved ext-syms)
-            gcr))))))
+            (list "x86-64" os-name obj-fmt lib-p lib-pfx 0 0 text-bytes data-bytes bss-size
+                  (nth 0 tmap) (nth 0 dmap) local-defs-all gdefs-resolved ext-syms) gcr))))))
 
 ;; Emit EVEX `vmovdqu64` load (opc=111) or store (opc=127) for `zmm16..24` at `[base + disp]` (`disp` in 0/64/128/192).
 (def- xa-rt-zmm-m (opc z base disp acc)

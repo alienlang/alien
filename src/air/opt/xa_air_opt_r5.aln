@@ -951,19 +951,19 @@
   (if (fx>= i n) (cons (if chg (xa-air-list-to-vec (reverse acc)) iv) chg)
     (let* ((ins (vec-ref iv i)) (d (xa-air-sroa-dst1 ins)) (u (if (null d) nil (get ul-m d))))
       (if (or (null u) (not (null (xa-air-inst-facts ins))))
-        (xa-air-r5sb-rw-iv iv (fx+ i 1) n b blocks idom pc it sh-m ul-m eq-m (cons ins acc) chg)
+        (xa-air-r5sb-rw-iv iv (fx+ i 1) n b blocks idom pc it sh-m ul-m eq-m (if chg (cons ins acc) acc) chg)
         (let* ((s (nth 0 u)) (c (nth 1 u)) (lv (nth 2 u)) (m0 (get sh-m s)) (m (if (null m0) 0 m0)))
           (cond
             ((xa-air-r5sb-dom-covered-p b blocks idom pc it ul-m s c lv m 48)
-             (let ((ni (xa-air-mk-inst (xa-air-inst-dsts ins) "l.eq" (list (xa-air-iop 0) (xa-air-iop 0))
+             (let ((ni (xa-air-mk-inst (xa-air-inst-dsts ins) "l.eq" '((imm-i 0) (imm-i 0))
                          nil (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
-               (xa-air-r5sb-rw-iv iv (fx+ i 1) n b blocks idom pc it sh-m ul-m eq-m (cons ni acc) t)))
+               (xa-air-r5sb-rw-iv iv (fx+ i 1) n b blocks idom pc it sh-m ul-m eq-m (cons ni (if chg acc (xa-air-opt-gvn-prefix iv 0 i nil))) t)))
             ((and (fx> m 0) (fx> c 0) (fx<= c m) (fx< c lv)
                   (or (fx< c m) (xa-air-r5sb-dom-ne-p b blocks idom pc it eq-m s (fx- 0 m) 24)))
              (let ((ni (xa-air-mk-inst (xa-air-inst-dsts ins) "l.ult" (list (xa-air-vop s) (xa-air-iop (fx- lv c)))
                          nil (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
-               (xa-air-r5sb-rw-iv iv (fx+ i 1) n b blocks idom pc it sh-m ul-m eq-m (cons ni acc) t)))
-            (t (xa-air-r5sb-rw-iv iv (fx+ i 1) n b blocks idom pc it sh-m ul-m eq-m (cons ins acc) chg))))))))
+               (xa-air-r5sb-rw-iv iv (fx+ i 1) n b blocks idom pc it sh-m ul-m eq-m (cons ni (if chg acc (xa-air-opt-gvn-prefix iv 0 i nil))) t)))
+            (t (xa-air-r5sb-rw-iv iv (fx+ i 1) n b blocks idom pc it sh-m ul-m eq-m (if chg (cons ins acc) acc) chg))))))))
 (def- xa-air-r5sb-rw-blks ((blks vec) (b i64) (nb i64) idom pc it sh-m ul-m eq-m acc chg)
   (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blks) chg)
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
@@ -1788,22 +1788,28 @@
   (or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.add") (equal op "l.sub")
       (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.sext") (equal op "l.zext")
       (equal op "l.trunc") (equal op "l.select") (equal op "h.const")))
-;; Collect `v -> blk-id` (or `'multi` if used in > 1 block) across all blocks & terminators.
-(def- xa-air-r5scu-use-blks ((blks vec) (b i64) (nb i64) m)
-  (if (fx>= b nb) m
-    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (vs (xa-air-r4jt-blk-vars iv 0 (vec-len iv)
-                 (if (null tm) (map) (xa-air-r4-collect-vars-ops (xa-air-term-args tm) (map))))))
-      (xa-air-r5scu-use-blks blks (fx+ b 1) nb (xa-air-r5scu-mark-vs (map-keys vs) b m)))))
-;; Collect `v -> list of blk-ids` (up to 16) where `v` is used across all blocks & terminators (or `'many`).
-(def- xa-air-r5scu-mark-vs (ks (b i64) m)
-  (if (null ks) m
-    (let* ((v (car ks)) (old (get m v))
-           (nw (cond ((eq old 'many) 'many)
-                     ((null old) (list b))
-                     ((fx>= (xa-list-len old) 16) 'many)
-                     (t (cons b old)))))
-      (xa-air-r5scu-mark-vs (cdr ks) b (put m v nw)))))
+;; Single-pass `!map` collector mapping `v -> list of distinct using block ids` (up to 16, else `'many`).
+(def- xa-air-r5scu-ub-u ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) (cb i64) wl (m !map)) -> !map
+  (cond
+    ((pairp wl)
+     (let* ((a (car wl)) (rem (cdr wl)) (tg (if (pairp a) (car a) nil)))
+       (cond
+         ((eq tg 'var)
+          (let* ((v (cadr a)) (old (get m v)))
+            (if (or (eq old 'many) (and (pairp old) (fx= (car old) cb)))
+              (xa-air-r5scu-ub-u blks b nb iv i ni cb rem m)
+              (let ((nw (cond ((null old) (list cb)) ((fx>= (xa-list-len old) 16) 'many) (t (cons cb old)))))
+                (xa-air-r5scu-ub-u blks b nb iv i ni cb rem (put m v nw))))))
+         ((eq tg 'blk-ref) (let ((as (nth 2 a))) (xa-air-r5scu-ub-u blks b nb iv i ni cb (if (null rem) as (xa-rev-prepend as rem)) m)))
+         ((eq tg 'sw-arm) (xa-air-r5scu-ub-u blks b nb iv i ni cb (cons (nth 2 a) rem) m))
+         (t (xa-air-r5scu-ub-u blks b nb iv i ni cb rem m)))))
+    ((fx< i ni) (xa-air-r5scu-ub-u blks b nb iv (fx+ i 1) ni cb (vec-ref (vec-ref iv i) 3) m))
+    ((fx>= b nb) m)
+    (t (let* ((blk (vec-ref blks b)) (is (vec-ref blk 4)) (tm (vec-ref blk 5)))
+         (xa-air-r5scu-ub-u blks (fx+ b 1) nb is 0 (vec-len is) b (if (null tm) nil (vec-ref tm 2)) m)))))
+;; Map each SSA var in `blks[b..nb)` to its list of distinct using block IDs in linear `!map` `m`.
+(def- xa-air-r5scu-use-blks ((blks vec) (b i64) (nb i64) (m !map)) -> !map
+  (xa-air-r5scu-ub-u blks b nb (vec) 0 0 0 nil m))
 (def- xa-air-r5scu-all-cold-dom (tbs (b i64) (blks vec) (nb i64) idom)
   (cond
     ((null tbs) t)
@@ -2149,7 +2155,8 @@
 (def xa-air-opt-r5-post-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn))
     fn
-    (let* ((inv0 (xa-air-r5ai-inv-rounds-cx (xa-air-opt-l-cfg-dce fn) 6 nil)) (fn0 (car inv0))
+    (let* ((fn-dce (xa-air-opt-l-cfg-dce fn))
+           (inv0 (xa-air-r5ai-inv-rounds-cx fn-dce 6 nil)) (fn0 (car inv0))
            (fl0 (xa-air-r5-fn-flags fn0))
            (f0 (if (not (fx= (fxand fl0 2) 0)) (xa-air-opt-r6-vec-len-opt-fn fn0) fn0))
            (fl1 (if (eq f0 fn0) fl0 (xa-air-r5-fn-flags f0)))
@@ -2159,7 +2166,7 @@
            (f1c (if (not (fx= (fxand fl1b 8) 0)) (xa-air-opt-r6-untag-shl-fn f1b) f1b))
            (fl1c (if (eq f1c f1b) fl1b (xa-air-r5-fn-flags f1c)))
            (f2a (if (not (fx= (fxand fl1c 16) 0)) (xa-air-opt-r5-stride-bce-fn f1c) f1c))
-           (f2 (if (or (not (eq f1c fn0)) (not (fx= (fxand fl1c 16) 0))) (xa-air-opt-l-cfg-dce f2a) f2a))
+           (f2 (if (or (and (eq fn-dce fn) (eq f2a fn-dce)) (and (eq f1c fn0) (fx= (fxand fl1c 16) 0))) f2a (xa-air-opt-l-cfg-dce f2a)))
            (fl2 (if (eq f2 f1c) fl1c (xa-air-r5-fn-flags f2)))
            (f3 (if (not (fx= (fxand fl2 1) 0)) (xa-air-opt-r5-unbox-bits-lh-fn f2) f2))
            (f4 (if (and (eq f3 fn0) (not (cdr inv0))) (xa-air-r5ai-rounds (xa-air-r5ai-hoist-eb-fn f3) 2) (xa-air-opt-r5-unbox-affine-iv-fn f3)))

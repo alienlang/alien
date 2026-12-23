@@ -2601,7 +2601,7 @@
            (op0 (if (or (equal dty "i64") (equal dty "b1")) (vec-ref ins 2) nil))
            (op (cond ((null op0) "") ((stringp op0) op0) (t (str op0)))))
       (if (or (fx< (len op) 4) (not (fx= (at op 0) 108)))
-        (xa-air-r18rf-fold-iv iv (fx+ i 1) n vt def-m href-m rm um s3-m sub-m b1-m (cons ins acc) chg)
+        (xa-air-r18rf-fold-iv iv (fx+ i 1) n vt def-m href-m rm um s3-m sub-m b1-m (if chg (cons ins acc) acc) chg)
         (let* ((as (vec-ref ins 3))
                (one-d (and (null (vec-ref ins 4))
                            (or (null (vec-ref ins 6)) (and (equal dty "b1") (xa-air-r18rf-safe-attrs-p (vec-ref ins 6))))))
@@ -2610,7 +2610,7 @@
           (if (and (not is-b1) (not (fx= (at op 2) 115)))
             (let ((nr (if (and one-d (or (fx> (map-len rm) 0) (let ((c2 (at op 2))) (or (fx= c2 97) (fx= c2 122) (fx= c2 108) (fx= c2 118)))))
                         (xa-air-r18rf-inst-rng op as vt def-m rm) nil)))
-              (xa-air-r18rf-fold-iv iv (fx+ i 1) n vt def-m href-m (if (pairp nr) (put rm dnm nr) rm) um s3-m sub-m b1-m (cons ins acc) chg))
+              (xa-air-r18rf-fold-iv iv (fx+ i 1) n vt def-m href-m (if (pairp nr) (put rm dnm nr) rm) um s3-m sub-m b1-m (if chg (cons ins acc) acc) chg))
             (let* ((repl0
                      (cond
                        ((not one-d) nil)
@@ -2694,23 +2694,23 @@
                  (let ((ni (xa-air-mk-inst ds "l.eq"
                              (if (eq repl 'b1-true) '((imm-i 0) (imm-i 0)) '((imm-i 0) (imm-i 1)))
                              nil (xa-air-inst-src ins) nil)))
-                   (xa-air-r18rf-fold-iv iv (fx+ i 1) n vt def-m href-m rm um s3-m sub-m (put b1-m dnm repl) (cons ni acc) 'cfg)))
+                   (xa-air-r18rf-fold-iv iv (fx+ i 1) n vt def-m href-m rm um s3-m sub-m (put b1-m dnm repl) (cons ni (if chg acc (xa-air-opt-gvn-prefix iv 0 i nil))) 'cfg)))
                 ((eq (xa-air-v-op-tag repl) 'inst)
                  (let* ((ni (xa-air-mk-inst ds (nth 1 repl) (nth 2 repl) nil (xa-air-inst-src ins) nil))
                         (nr (xa-air-r18rf-inst-rng (nth 1 repl) (nth 2 repl) vt def-m rm)))
                    (xa-air-r18rf-fold-iv iv (fx+ i 1) n vt def-m href-m (if (pairp nr) (put rm dnm nr) rm) um s3-m
-                     sub-m b1-m (cons ni acc) (if (eq chg 'cfg) 'cfg 'alu))))
+                     sub-m b1-m (cons ni (if chg acc (xa-air-opt-gvn-prefix iv 0 i nil))) (if (eq chg 'cfg) 'cfg 'alu))))
                 ((and (not (null repl))
                       (or (not (has href-m dnm))
                           (eq (xa-air-v-op-tag (xa-air-opt-subst-resolve repl sub-m 0)) 'var)))
                  (let ((nr (xa-air-r18rf-op-rng repl rm)))
                    (xa-air-r18rf-fold-iv iv (fx+ i 1) n vt def-m href-m (if (pairp nr) (put rm dnm nr) rm) um s3-m
-                     (put sub-m dnm repl) b1-m acc (if (eq chg 'cfg) 'cfg 'alu))))
+                     (put sub-m dnm repl) b1-m (if chg acc (xa-air-opt-gvn-prefix iv 0 i nil)) (if (eq chg 'cfg) 'cfg 'alu))))
                 (t
                  (let ((nr (if (and one-d (not is-b1) (or (fx> (map-len rm) 0) (equal op "l.sext")))
                              (xa-air-r18rf-inst-rng op as vt def-m rm) nil)))
                    (xa-air-r18rf-fold-iv iv (fx+ i 1) n vt def-m href-m (if (pairp nr) (put rm dnm nr) rm) um s3-m
-                     sub-m b1-m (cons ins acc) chg)))))))))))
+                     sub-m b1-m (if chg (cons ins acc) acc) chg)))))))))))
 ;; Propagate R18 range/unsigned facts across blocks in RPO order and collect rewritten block edits.
 (def- xa-air-r18rf-rpo (rpo (blks vec) bi preds-m idom vt def-m href-m iref-m eidx bp-rm s3-m has-lh has-ult has-sx has-dag-bp
                          (nb i64) rm-entry out-rm-m out-um-m sub-m edits chg)

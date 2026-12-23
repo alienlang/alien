@@ -2033,87 +2033,70 @@
 ;; Detect pure boolean-join trampoline blocks J(p) -> (br p T F) [with optional 1-insn b1-normalize/eq0/ne0]
 ;; Soundness: p (and optional q) have total function use-cnt == 1, so neither T nor F nor any block reads p/q.
 (def xa-be-x64-bool-join-info (blk bid use-cnt-m)
-  (if (fx= bid 0)
-    nil
-    (let ((battrs (xa-air-blk-attrs blk)))
-      (if (and (pairp battrs) (or (xa-air-v-has-attr-p battrs "handler") (xa-air-v-has-attr-p battrs "loop-header")))
-        nil
-        (let ((params (xa-air-blk-params blk)) (tm (xa-air-blk-term blk)))
-          (if (or (null params) (pairp (cdr params)) (null tm) (not (equal (str (xa-air-term-op tm)) "br")))
-            nil
-            (let* ((p0 (car params))
-                   (pname (xa-air-v-param-name p0))
-                   (pty (xa-air-v-param-type p0))
-                   (bname (xa-air-blk-name blk))
-                   (targs (xa-air-term-args tm))
-                   (tc (car targs))
-                   (tbref (nth 1 targs))
-                   (fbref (nth 2 targs))
-                   (insts (xa-air-blk-insts blk))
-                   (ni (xa-air-v-ninsts insts)))
-              (if (or (xa-air-v-type-is-p pty "val") (not (eq (xa-air-v-op-tag tc) 'var))
-                      (not (equal (xa-be-x64-use-cnt use-cnt-m pname) 1)) (equal (xa-air-v-op-arg1 tbref) bname)
-                      (equal (xa-air-v-op-arg1 fbref) bname))
-                nil
-                (let ((cname (xa-air-v-op-arg1 tc)))
-                  (cond
-                    ((and (fx= ni 0) (equal cname pname)) (list tbref fbref))
-                    ((fx= ni 1)
-                     (let* ((ins0 (xa-air-v-inst-at insts 0))
-                            (op0-raw (xa-air-inst-op ins0))
-                            (op0 (if (stringp op0-raw) op0-raw (str op0-raw)))
-                            (d0s (xa-air-inst-dsts ins0))
-                            (a0s (xa-air-inst-args ins0)))
-                       (cond
-                         ((not (and (pairp d0s) (null (cdr d0s)) (equal (xa-air-v-dst-name (car d0s)) cname)
-                                    (equal (xa-be-x64-use-cnt use-cnt-m cname) 1)))
-                          nil)
-                         ((and (or (equal op0 "l.ne") (equal op0 "l.eq"))
-                               (let ((x0 (nth 0 a0s)) (x1 (nth 1 a0s)))
-                                 (or (and (eq (xa-air-v-op-tag x0) 'var) (equal (xa-air-v-op-arg1 x0) pname)
-                                          (eq (xa-air-v-op-tag x1) 'imm-i) (equal (xa-air-v-op-arg1 x1) 0))
-                                     (and (eq (xa-air-v-op-tag x1) 'var) (equal (xa-air-v-op-arg1 x1) pname)
-                                          (eq (xa-air-v-op-tag x0) 'imm-i) (equal (xa-air-v-op-arg1 x0) 0)))))
-                          (if (equal op0 "l.eq") (list fbref tbref) (list tbref fbref)))
-                         ((and (xa-air-v-type-is-p pty "b1") (equal op0 "l.and")
-                               (let ((x0 (nth 0 a0s)) (x1 (nth 1 a0s)))
-                                 (or (and (eq (xa-air-v-op-tag x0) 'var) (equal (xa-air-v-op-arg1 x0) pname)
-                                          (eq (xa-air-v-op-tag x1) 'imm-i) (equal (xa-air-v-op-arg1 x1) 1))
-                                     (and (eq (xa-air-v-op-tag x1) 'var) (equal (xa-air-v-op-arg1 x1) pname)
-                                          (eq (xa-air-v-op-tag x0) 'imm-i) (equal (xa-air-v-op-arg1 x0) 1)))))
-                          (list tbref fbref))
-                         ((and (xa-air-v-type-is-p pty "b1") (equal op0 "l.zext"))
-                          (let* ((has-ty (and (pairp a0s) (eq (xa-air-v-op-tag (car a0s)) 'imm-type)))
-                                 (s0 (if has-ty (nth 1 a0s) (car a0s))))
-                            (if (and (eq (xa-air-v-op-tag s0) 'var) (equal (xa-air-v-op-arg1 s0) pname))
-                              (list tbref fbref)
-                              nil)))
-                         (t nil))))
-                    (t nil)))))))))))
+  (let ((params (if (fx= bid 0) nil (xa-air-blk-params blk))))
+    (if (or (null params) (pairp (cdr params))) nil
+      (let ((tm (xa-air-blk-term blk)))
+        (if (or (null tm) (let ((top (xa-air-term-op tm))) (not (or (eq top 'br) (equal top "br"))))) nil
+          (let ((battrs (xa-air-blk-attrs blk)))
+            (if (and (pairp battrs) (or (xa-air-v-has-attr-p battrs "handler") (xa-air-v-has-attr-p battrs "loop-header"))) nil
+              (let* ((p0 (car params)) (pname (xa-air-v-param-name p0)) (pty (xa-air-v-param-type p0))
+                     (bname (xa-air-blk-name blk)) (targs (xa-air-term-args tm))
+                     (tc (car targs)) (tbref (nth 1 targs)) (fbref (nth 2 targs))
+                     (insts (xa-air-blk-insts blk)) (ni (xa-air-v-ninsts insts)))
+                (if (or (xa-air-v-type-is-p pty "val") (not (eq (xa-air-v-op-tag tc) 'var))
+                        (not (equal (xa-be-x64-use-cnt use-cnt-m pname) 1)) (equal (xa-air-v-op-arg1 tbref) bname)
+                        (equal (xa-air-v-op-arg1 fbref) bname))
+                  nil
+                  (let ((cname (xa-air-v-op-arg1 tc)))
+                    (cond
+                      ((and (fx= ni 0) (equal cname pname)) (list tbref fbref))
+                      ((fx= ni 1)
+                       (let* ((ins0 (xa-air-v-inst-at insts 0)) (op0-raw (xa-air-inst-op ins0))
+                              (op0 (if (stringp op0-raw) op0-raw (str op0-raw)))
+                              (d0s (xa-air-inst-dsts ins0)) (a0s (xa-air-inst-args ins0)))
+                         (cond
+                           ((not (and (pairp d0s) (null (cdr d0s)) (equal (xa-air-v-dst-name (car d0s)) cname)
+                                      (equal (xa-be-x64-use-cnt use-cnt-m cname) 1))) nil)
+                           ((and (or (equal op0 "l.ne") (equal op0 "l.eq"))
+                                 (let ((x0 (nth 0 a0s)) (x1 (nth 1 a0s)))
+                                   (or (and (eq (xa-air-v-op-tag x0) 'var) (equal (xa-air-v-op-arg1 x0) pname)
+                                            (eq (xa-air-v-op-tag x1) 'imm-i) (equal (xa-air-v-op-arg1 x1) 0))
+                                       (and (eq (xa-air-v-op-tag x1) 'var) (equal (xa-air-v-op-arg1 x1) pname)
+                                            (eq (xa-air-v-op-tag x0) 'imm-i) (equal (xa-air-v-op-arg1 x0) 0)))))
+                            (if (equal op0 "l.eq") (list fbref tbref) (list tbref fbref)))
+                           ((and (xa-air-v-type-is-p pty "b1") (equal op0 "l.and")
+                                 (let ((x0 (nth 0 a0s)) (x1 (nth 1 a0s)))
+                                   (or (and (eq (xa-air-v-op-tag x0) 'var) (equal (xa-air-v-op-arg1 x0) pname)
+                                            (eq (xa-air-v-op-tag x1) 'imm-i) (equal (xa-air-v-op-arg1 x1) 1))
+                                       (and (eq (xa-air-v-op-tag x1) 'var) (equal (xa-air-v-op-arg1 x1) pname)
+                                            (eq (xa-air-v-op-tag x0) 'imm-i) (equal (xa-air-v-op-arg1 x0) 1)))))
+                            (list tbref fbref))
+                           ((and (xa-air-v-type-is-p pty "b1") (equal op0 "l.zext"))
+                            (let* ((has-ty (and (pairp a0s) (eq (xa-air-v-op-tag (car a0s)) 'imm-type)))
+                                   (s0 (if has-ty (nth 1 a0s) (car a0s))))
+                              (if (and (eq (xa-air-v-op-tag s0) 'var) (equal (xa-air-v-op-arg1 s0) pname)) (list tbref fbref) nil)))
+                           (t nil))))
+                      (t nil))))))))))))
 
 ;; Build a map of single-parameter boolean-join blocks that branch directly on their parameter for jump threading.
-(def xa-be-x64-build-bool-joins (blks i n use-cnt-m m)
-  (if (fx>= i n)
-    m
+(def xa-be-x64-build-bool-joins (blks i n use-cnt-m (m !map)) -> !map
+  (if (fx>= i n) m
     (let* ((blk (xa-air-v-blk-at blks i)) (info (xa-be-x64-bool-join-info blk i use-cnt-m)))
       (xa-be-x64-build-bool-joins blks (fx+ i 1) n use-cnt-m (if (null info) m (put m (xa-air-blk-name blk) info))))))
 
 ;; Thread a block reference with a constant integer argument through boolean-join blocks up to `hops` steps.
 (def xa-be-x64-resolve-bref (bref bjoin-m hops)
-  (if (or (fx<= hops 0) (null bjoin-m))
-    bref
-    (let* ((bname (xa-air-v-op-arg1 bref))
-           (bargs (xa-air-v-op-arg2 bref))
-           (ent (if (and (pairp bargs) (null (cdr bargs))) (get bjoin-m bname) nil)))
+  (if (or (fx<= hops 0) (null bjoin-m)) bref
+    (let* ((bargs (xa-air-v-op-arg2 bref))
+           (ent (if (and (pairp bargs) (null (cdr bargs))) (get bjoin-m (xa-air-v-op-arg1 bref)) nil)))
       (if (and (not (null ent)) (eq (xa-air-v-op-tag (car bargs)) 'imm-i))
-        (let ((nxt (if (equal (xa-air-v-op-arg1 (car bargs)) 0) (nth 1 ent) (nth 0 ent))))
-          (xa-be-x64-resolve-bref nxt bjoin-m (fx- hops 1)))
+        (xa-be-x64-resolve-bref (if (equal (xa-air-v-op-arg1 (car bargs)) 0) (nth 1 ent) (nth 0 ent)) bjoin-m (fx- hops 1))
         bref))))
 
 ;; Rewrite a `jump` into a boolean-join block into a direct `br` (for var arg) or threaded `jump` (for const arg).
 (def- xa-be-x64-norm-term-bjoin (term bjoin-m)
   (if (or (null term) (null bjoin-m)
-          (let ((top (xa-air-term-op term))) (not (equal (if (stringp top) top (str top)) "jump"))))
+          (let ((top (xa-air-term-op term))) (not (or (eq top 'jump) (equal top "jump")))))
     term
     (let* ((bref (car (xa-air-term-args term)))
            (bname (xa-air-v-op-arg1 bref))

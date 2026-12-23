@@ -794,7 +794,70 @@
 
 ;; Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 ;; full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
-(def xa-be-a64-selftest ()
+;; Build `n` synthetic AArch64 RA vregs `(0..n-1)` and matching location map for `build-xlocs` dense/list parity checks.
+(def- xa-be-a64-w7-mk-vregs ((i i64) (n i64) va (lm !map))
+  (if (fx>= i n) (cons (xa-air-list-to-vec (reverse va)) lm)
+    (xa-be-a64-w7-mk-vregs (fx+ i 1) n (cons (vec i "x" "i64") va) (put lm i (cat "x" (str (fx+ 19 (mod i 8))))))))
+
+;; Wave 7 AArch64 regressions: wide-span/BigInt numeric labels, exact fast-word diagnostics, and `build-xlocs` cap parity.
+(def xa-be-a64-w7-selftest () (!try)
+  (let* ((st0 (xa-be-a64-stream-new 0 nil))
+         ;; 1. Wide-span fixnum labels (-2^60, 2^60-17, 0) + branch to 0 must assemble via sparse fallback.
+         (ir-wide '((lbl "xfn_a64_w7_wide") (lbl -1152921504606846976) (lbl 1152921504606846959) (b 0) (lbl 0) (ret)))
+         (r-wide (xa-try (lambda () (xa-be-a64-stream-add-fn-ir ir-wide 4194304 st0))))
+         ;; 2. Defined BigInt label (2^60) + branch to it must assemble cleanly via sparse fallback.
+         (ir-big '((lbl "xfn_a64_w7_big") (lbl 0) (lbl 1) (b 1152921504606846976) (lbl 1152921504606846976) (ret)))
+         (r-big (xa-try (lambda () (xa-be-a64-stream-add-fn-ir ir-big 4194304 st0))))
+         ;; 3. Undefined BigInt reference against dense local table must raise "Unknown AArch64 label".
+         (ir-ubig '((lbl "xfn_a64_w7_ubig") (lbl 0) (lbl 1) (lbl 2) (b 1152921504606846976) (ret)))
+         (r-ubig (xa-try (lambda () (xa-be-a64-stream-add-fn-ir ir-ubig 4194304 st0))))
+         ;; 4. Fast-word invalid operands must preserve exact baseline diagnostics (`Invalid AArch64 imm12` / `scaled offset`).
+         (r-cmp (xa-try (lambda () (xa-be-a64-stream-add-fn-ir '((lbl "xfn_a64_bad_cmp") (cmp-i 0 nil) (ret)) 4194304 st0))))
+         (r-ldr (xa-try (lambda () (xa-be-a64-stream-add-fn-ir '((lbl "xfn_a64_bad_ldr") (ldr-x 0 0 1152921504606846984) (ret)) 4194304 st0))))
+         ;; 5. Negative vbase (`-4`) dense numeric labels resolve local branches and catch duplicates cleanly.
+         (r-neg (xa-try (lambda () (xa-be-a64-stream-add-fn-ir '((lbl "xfn_a64_neg") (lbl 1) (lbl 2) (b 1) (ret)) -4 (xa-be-a64-stream-new 0 nil)))))
+         (r-neg-dup (xa-try (lambda () (xa-be-a64-stream-add-fn-ir '((lbl "xfn_a64_neg_d") (lbl 1) (lbl 2) (lbl 1) (ret)) -4 (xa-be-a64-stream-new 0 nil)))))
+         ;; 6. Non-string symbol condition `(bcond eq 1)` must reject with `Unknown AArch64 cond: eq`.
+         (r-symcc (xa-try (lambda () (xa-be-a64-stream-add-fn-ir '((lbl "xfn_a64_symcc") (lbl 1) (bcond eq 1) (ret)) 4194304 st0))))
+         ;; 7. Consecutive duplicate `(lbl 1) (lbl "L")` before an instruction must diagnose `"L"` first (exact baseline reverse-pending order).
+         (r-dup-ord (xa-try (lambda () (xa-be-a64-stream-add-fn-ir '((lbl "L") (lbl 1) (lbl 2) (ret) (lbl 1) (lbl "L") (ret)) 4194304 st0))))
+         ;; 8. Production `xa-be-a64-build-xlocs-auto` dispatcher parity against `xa-be-a64-build-xlocs-list` across 300 vregs (respects Stage-0 256 cap).
+         (vp (xa-be-a64-w7-mk-vregs 0 300 nil (map))) (vregs (car vp)) (lmap (cdr vp))
+         (fr (vec 'a64-frame nil nil nil 0 0 0 nil nil nil nil (map) -8 -16 -24 -32 64 (map) nil (map) nil 0 0 (map) nil nil 0 nil nil))
+         (xl-a (xa-be-a64-build-xlocs-auto vregs 300 lmap fr))
+         (xl-l (xa-be-a64-build-xlocs-list vregs 0 300 lmap fr nil))
+         ;; 9. Streaming `movz` fast-path lane index contract (`hw` in 0..3): invalid `hw=16`/`4` rejected, lanes 0..3 match `inst-word`.
+         (r-mz16 (xa-try (lambda () (xa-be-a64-stream-add-fn-ir '((lbl "xfn_a64_mz16") (movz 0 1 16) (ret)) 4194304 st0))))
+         (r-mz4 (xa-try (lambda () (xa-be-a64-stream-add-fn-ir '((lbl "xfn_a64_mz4") (movz 0 1 4) (ret)) 4194304 st0))))
+         (mz-forms '((movz 0 4660 0) (movz 1 22136 1) (movz 2 39612 2) (movz 3 57086 3) (ret)))
+         (r-mzok (xa-try (lambda () (xa-be-a64-stream-add-fn-ir (cons '(lbl "xfn_a64_mzok") mz-forms) 4194304 st0))))
+         (mz-exp (list (xa-pk-u32 (xa-be-a64-inst-word '(ret) 0 nil))
+                       (xa-pk-u32 (xa-be-a64-inst-word '(movz 3 57086 3) 0 nil))
+                       (xa-pk-u32 (xa-be-a64-inst-word '(movz 2 39612 2) 0 nil))
+                       (xa-pk-u32 (xa-be-a64-inst-word '(movz 1 22136 1) 0 nil))
+                       (xa-pk-u32 (xa-be-a64-inst-word '(movz 0 4660 0) 0 nil)))))
+    (and (eq (at r-wide 0) 'ok)
+         (eq (at r-big 0) 'ok)
+         (eq (at r-ubig 0) 'err)
+         (fx>= (string-find (str (at r-ubig 1)) "Unknown AArch64 label" 0) 0)
+         (eq (at r-cmp 0) 'err)
+         (fx>= (string-find (str (at r-cmp 1)) "Invalid AArch64 imm12" 0) 0)
+         (eq (at r-ldr 0) 'err)
+         (fx>= (string-find (str (at r-ldr 1)) "Invalid AArch64 scaled offset" 0) 0)
+         (eq (at r-neg 0) 'ok)
+         (eq (at r-neg-dup 0) 'err)
+         (fx>= (string-find (str (at r-neg-dup 1)) "Duplicate AArch64 local label" 0) 0)
+         (eq (at r-symcc 0) 'err)
+         (fx>= (string-find (str (at r-symcc 1)) "Unknown AArch64 cond" 0) 0)
+         (eq (at r-dup-ord 0) 'err)
+         (fx>= (string-find (str (at r-dup-ord 1)) "Duplicate AArch64 label: L" 0) 0)
+         (equal xl-a xl-l)
+         (eq (at r-mz16 0) 'err) (fx>= (string-find (str (at r-mz16 1)) "Invalid AArch64 movw hw" 0) 0)
+         (eq (at r-mz4 0) 'err) (fx>= (string-find (str (at r-mz4 1)) "Invalid AArch64 movw hw" 0) 0)
+         (eq (at r-mzok 0) 'ok) (equal (nth 2 (at r-mzok 1)) mz-exp))))
+
+;; Main AArch64 backend selftest suite.
+(def xa-be-a64-selftest () (!try)
   (let* ((_encoder-bit-pattern-spot-vals (xa-be-a64-selftest-encoder-bit-pattern-spot))
          (lmod (car _encoder-bit-pattern-spot-vals))
          (cmod0 (nth 1 _encoder-bit-pattern-spot-vals))
@@ -869,7 +932,7 @@
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-align-enc-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-opt-codegen-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-w7-selftest) (xa-be-a64-far-unconditional-selftest) (xa-be-a64-align-enc-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-opt-codegen-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok
