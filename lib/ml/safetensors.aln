@@ -54,51 +54,49 @@
     (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
         (fx= b 46) (fx= b 95) (fx= b 47) (fx= b 45)))
 
-  ;; Hex digit string for a nibble.
-  (def- hex1 ((v i64)) -> str
-    (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 55 v))))
+  ;; Uppercase ASCII hex byte for nibble v in [0..15].
+  (def- hex-byte ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 55 v)))
 
-  ;; Accumulates percent-encoded chunks of raw[i..n) in reverse.
-  (def- pct-loop ((raw str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((b (byte raw i)))
-        (pct-loop raw (fx+ i 1) n
-                  (cons (if (plain-byte-p b) (bytes-byte b) (cat "%" (cat (hex1 (fxshr b 4)) (hex1 (fxand b 15)))))
-                        acc)))))
+  ;; Scans raw[i..n) for the first byte needing percent-encoding; returns n when all bytes are plain.
+  ;; @opt-hot
+  (def- pct-first-special ((raw str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n) ((plain-byte-p (byte raw i)) (pct-first-special raw (fx+ i 1) n)) (t i)))
 
-  ;; Percent-encodes a tensor name or path into a single whitespace-free protocol token.
+  ;; Collects percent-encoded chunks of raw[i..n) in reverse using bulk plain-span slices (zero strbuf templates).
+  (def- pct-chunks ((raw str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let* ((p (pct-first-special raw i n))
+             (a1 (if (fx> p i) (cons (sub raw i p) acc) acc)))
+        (if (fx>= p n) (bytes-concat (reverse a1))
+          (let ((b (byte raw p)))
+            (pct-chunks raw (fx+ p 1) n
+              (cons (bytes-byte (hex-byte (fxand b 15)))
+                    (cons (bytes-byte (hex-byte (fxshr b 4))) (cons "%" a1)))))))))
+
+  ;; Percent-encodes a tensor name or path into a single whitespace-free protocol token (zero-alloc when plain).
   (def st-pct-encode ((raw str)) -> str
-    (pct-loop raw 0 (len raw) nil))
+    (let* ((n (len raw)) (first (pct-first-special raw 0 n)))
+      (if (fx= first n) raw (pct-chunks raw first n (if (fx> first 0) (list (sub raw 0 first)) nil)))))
+
+  ;; Shared RPC helper for SAFETENSORS_OPEN and SAFETENSORS_OPEN_INDEX.
+  (def- open-rpc! ((sess rt/RtSession) (op str) (path str)) -> (pair sym any) (!io !net !try)
+    (let ((r (rpc! sess (cat op " " (st-pct-encode path)))))
+      (if (eq (car r) 'err) r
+        (let ((vals (map-ints-loop (s/split-ws (cdr r)) nil)))
+          (if (or (not (fx= (length vals) 4)) (has-nil vals))
+            (cons 'err (cat op ": bad reply " (cdr r))) (cons 'ok vals))))))
 
   ;; Opens and validates a file: (ok . (fid ntensors data-bytes header-bytes)).
   (def st-open! ((sess rt/RtSession) (path str)) -> (pair sym any) (!io !net !try)
-    (let ((r (rpc! sess (cat "SAFETENSORS_OPEN " (st-pct-encode path)))))
-      (if (eq (car r) 'err)
-        r
-        (let ((vals (map-ints (s/split-ws (cdr r)))))
-          (if (or (not (fx= (length vals) 4)) (has-nil vals))
-            (cons 'err (cat "SAFETENSORS_OPEN: bad reply " (cdr r)))
-            (cons 'ok vals))))))
+    (open-rpc! sess "SAFETENSORS_OPEN" path))
 
-  ;; Opens and validates a HuggingFace model.safetensors.index.json and all referenced shards:
-  ;; (ok . (fid ntensors data-bytes header-bytes)).
+  ;; Opens and validates a HuggingFace model.safetensors.index.json and all referenced shards.
   (def st-open-index! ((sess rt/RtSession) (path str)) -> (pair sym any) (!io !net !try)
-    (let ((r (rpc! sess (cat "SAFETENSORS_OPEN_INDEX " (st-pct-encode path)))))
-      (if (eq (car r) 'err)
-        r
-        (let ((vals (map-ints (s/split-ws (cdr r)))))
-          (if (or (not (fx= (length vals) 4)) (has-nil vals))
-            (cons 'err (cat "SAFETENSORS_OPEN_INDEX: bad reply " (cdr r)))
-            (cons 'ok vals))))))
+    (open-rpc! sess "SAFETENSORS_OPEN_INDEX" path))
 
   ;; Tail-recursively parses each token as a strict integer (nil for bad tokens) onto acc.
   (def- map-ints-loop ((toks (list str)) (acc (list any))) -> (list any)
     (if (null toks) (reverse acc) (map-ints-loop (cdr toks) (cons (s/parse-int-strict (car toks)) acc))))
-
-  ;; Parses each token as a strict integer (nil for bad tokens) in O(1) stack.
-  (def- map-ints ((toks (list str))) -> (list any)
-    (map-ints-loop toks nil))
 
   ;; Returns t when the list holds a nil.
   (def- has-nil ((xs (list any))) -> bool
@@ -108,34 +106,43 @@
   (def st-close! ((sess rt/RtSession) (fid i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "SAFETENSORS_CLOSE " (str fid))))
 
+  ;; Prepends formatted dims separated by sep onto reverse chunk list acc.
+  (def- join-dims-acc ((xs (list any)) (sep str) (first bool) (acc (list str))) -> (list str)
+    (if (null xs) acc
+      (join-dims-acc (cdr xs) sep nil (cons (str (car xs)) (if first acc (cons sep acc))))))
+
   ;; Formats a shape as d0xd1x... ("s" for a scalar).
   (def st-shape-spec ((shape (list i64))) -> str
-    (if (null shape) "s" (string-join (map-str shape) "x")))
-
-  ;; Formats integers as strings in O(1) stack.
-  (def- map-str ((xs (list i64))) -> (list str)
-    (_cu/join-ints-loop xs nil))
+    (if (null shape) "s" (bytes-concat (reverse (join-dims-acc shape "x" t nil)))))
 
   ;; Parses d0xd1x... into a list of dims (nil list for "s").
   (def- parse-shape ((spec str)) -> (list any)
-    (if (equal spec "s") nil (map-ints (s/split-char spec "x"))))
+    (if (equal spec "s") nil (map-ints-loop (s/split-char spec "x") nil)))
 
-  ;; Decodes %XX escapes produced by the daemon's percent encoder.
-  (def- pct-decode-loop ((raw str) (i i64) (n i64) (acc (list str))) -> str
-    (cond
-      ((fx>= i n) (bytes-concat (reverse acc)))
-      ((and (fx= (byte raw i) 37) (fx< (fx+ i 2) n)
-            (fx>= (_cu/hex-val (byte raw (fx+ i 1))) 0) (fx>= (_cu/hex-val (byte raw (fx+ i 2))) 0))
-       (pct-decode-loop raw (fx+ i 3) n
-                        (cons (bytes-byte (fx+ (fx* 16 (_cu/hex-val (byte raw (fx+ i 1)))) (_cu/hex-val (byte raw (fx+ i 2))))) acc)))
-      (t (pct-decode-loop raw (fx+ i 1) n (cons (bytes-byte (byte raw i)) acc)))))
+  ;; Collects percent-decoded chunks of raw[i..n) onto acc using SIMD % jumps (zero strbuf templates).
+  ;; @opt-hot
+  (def- pct-decode-chunks ((raw str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let ((p (bytes-find-byte raw i 37)))
+        (if (fx< p 0) (bytes-concat (reverse (cons (sub raw i n) acc)))
+          (let ((h1 (if (fx< (fx+ p 2) n) (_cu/hex-val (byte raw (fx+ p 1))) -1))
+                (h2 (if (fx< (fx+ p 2) n) (_cu/hex-val (byte raw (fx+ p 2))) -1)))
+            (if (and (fx>= h1 0) (fx>= h2 0))
+              (pct-decode-chunks raw (fx+ p 3) n
+                (cons (bytes-byte (fx+ (fxshl h1 4) h2)) (if (fx> p i) (cons (sub raw i p) acc) acc)))
+              (pct-decode-chunks raw (fx+ p 1) n (cons (sub raw i (fx+ p 1)) acc))))))))
+
+  ;; Decodes %XX escapes produced by the daemon's percent encoder (zero-alloc when no % present).
+  (def- pct-decode ((raw str)) -> str
+    (let ((p (bytes-find-byte raw 0 37)))
+      (if (fx< p 0) raw (pct-decode-chunks raw p (len raw) (if (fx> p 0) (list (sub raw 0 p)) nil)))))
 
   ;; Parses one "i:name:DTYPE:shape:nbytes" LIST entry into (i name dtype shape nbytes).
   (def- parse-entry ((tok str)) -> (list any)
     (let ((f (s/split-char tok ":")))
       (if (not (fx= (length f) 5))
         nil
-        (list (s/parse-int-strict (nth 0 f)) (pct-decode-loop (nth 1 f) 0 (len (nth 1 f)) nil) (nth 2 f)
+        (list (s/parse-int-strict (nth 0 f)) (pct-decode (nth 1 f)) (nth 2 f)
               (parse-shape (nth 3 f)) (s/parse-int-strict (nth 4 f))))))
 
   ;; Fetches LIST pages from start until every entry is collected (acc reversed).
@@ -194,13 +201,12 @@
     (rpc! sess (string-join (list "SAFETENSORS_LOAD_SLICE_INTO" (str fid) (st-pct-encode name) (str dst)
                                   (str r0) (str nr) (str c0) (str nc)) " ")))
 
-  ;; Quantizes 2-D tensors (rows concatenated, shared K) into a W4T packed u32 slot and f32 scales
-  ;; [N, K/group]; codes is 0 or a u32 [N, ceil(K/8)] slot that keeps the row-major INT4 codes.
+  ;; Quantizes 2-D tensors (rows concatenated, shared K) into a W4T packed u32 slot and f32 scales.
   (def st-load-quant-w4! ((sess rt/RtSession) (fid i64) (packed i64) (scales i64) (codes i64) (group i64)
                           (names (list str))) -> (pair sym any) (!io !net !try)
     (rpc! sess (string-join (append (list "SAFETENSORS_LOAD_QUANT_W4" (str fid) (str packed) (str scales) (str codes)
                                           (str group))
-                                    (map-pct names)) " ")))
+                                    (map-pct-loop names nil)) " ")))
 
   ;; Stream-quantizes a 2-D slice [r0:r0+nr, c0:c0+nc] directly into row-major S18 INT4 codes and f32 scales.
   (def st-load-quant-w4-slice! ((sess rt/RtSession) (fid i64) (codes i64) (scales i64) (group i64)
@@ -212,10 +218,6 @@
   (def- map-pct-loop ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (map-pct-loop (cdr xs) (cons (st-pct-encode (car xs)) acc))))
 
-  ;; Percent-encodes every name in O(1) stack.
-  (def- map-pct ((xs (list str))) -> (list str)
-    (map-pct-loop xs nil))
-
   ;; Returns the loader statistics line as a (map str str).
   (def st-stat! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
     (let ((r (rpc! sess "SAFETENSORS_STAT")))
@@ -223,8 +225,7 @@
 
   ;; Folds key=value tokens into a map.
   (def- kv-map ((toks (list str)) (m (map str str))) -> (map str str)
-    (if (null toks)
-      m
+    (if (null toks) m
       (let* ((tok (car toks)) (eqi (s/index-of tok "=")))
         (kv-map (cdr toks) (if (fx< eqi 0) m (put m (sub tok 0 eqi) (sub tok (fx+ eqi 1) (len tok))))))))
 
@@ -235,8 +236,7 @@
   ;; Adds a live slot under name with an explicit shape (nil = 1-D).
   (def st-save-add! ((sess rt/RtSession) (wid i64) (name str) (shape any) (h i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "SAFETENSORS_SAVE_ADD " (str wid) " "
-                    (cat (st-pct-encode name) (if (null shape) "" (cat ":" (st-shape-spec shape))))
-                    " " (str h))))
+                    (cat (st-pct-encode name) (if (null shape) "" (cat ":" (st-shape-spec shape)))) " " (str h))))
 
   ;; Writes the file (temporary file + rename): (ok . total-bytes).
   (def st-save-commit! ((sess rt/RtSession) (wid i64)) -> (pair sym any) (!io !net !try)
@@ -248,21 +248,16 @@
 
   ;; Adds (name shape handle) entries in order; stops at the first error.
   (def- save-add-all ((sess rt/RtSession) (wid i64) (entries (list any))) -> (pair sym any) (!io !net !try)
-    (if (null entries)
-      (cons 'ok wid)
-      (let* ((e (car entries))
-             (r (st-save-add! sess wid (nth 0 e) (nth 1 e) (nth 2 e))))
+    (if (null entries) (cons 'ok wid)
+      (let* ((e (car entries)) (r (st-save-add! sess wid (nth 0 e) (nth 1 e) (nth 2 e))))
         (if (eq (car r) 'err) r (save-add-all sess wid (cdr entries))))))
 
   ;; Saves (name shape handle) entries of live slots to path: (ok . total-bytes).
   (def st-save! ((sess rt/RtSession) (path str) (entries (list any))) -> (pair sym any) (!io !net !try)
     (let ((b (st-save-begin! sess path)))
-      (if (eq (car b) 'err)
-        b
+      (if (eq (car b) 'err) b
         (let ((r (save-add-all sess (cdr b) entries)))
-          (if (eq (car r) 'err)
-            (let ((_a (st-save-abort! sess (cdr b)))) r)
-            (st-save-commit! sess (cdr b)))))))
+          (if (eq (car r) 'err) (let ((_a (st-save-abort! sess (cdr b)))) r) (st-save-commit! sess (cdr b)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure writer
@@ -277,50 +272,48 @@
       ((or (equal dt "U8") (equal dt "I8") (equal dt "BOOL") (equal dt "F8_E4M3") (equal dt "F8_E5M2")) 1)
       (t 0)))
 
-  ;; JSON-escapes raw bytes [i, n) (quotes, backslashes, control bytes) onto acc in reverse.
-  (def- esc-loop ((raw str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((b (byte raw i)))
-        (esc-loop raw (fx+ i 1) n
-                  (cons (cond ((fx= b 34) "\\\"")
-                              ((fx= b 92) "\\\\")
-                              ((fx< b 32) (cat "\\u00" (cat (hex1 (fxshr b 4)) (hex1 (fxand b 15)))))
-                              (t (bytes-byte b)))
-                        acc)))))
+  ;; Scans raw[i..n) for the first byte needing JSON escaping (< 32, '"', or '\'), returning n if plain.
+  ;; @opt-hot
+  (def- esc-first-special ((raw str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte raw i))) (if (or (fx< b 32) (fx= b 34) (fx= b 92)) i (esc-first-special raw (fx+ i 1) n)))))
 
-  ;; Formats a JSON integer array.
-  (def- int-array ((xs (list i64))) -> str
-    (cat "[" (cat (string-join (map-str xs) ",") "]")))
+  ;; Prepends JSON-escaped chunks of raw[i..n) onto reverse chunk list acc, skipping plain ASCII spans in bulk.
+  ;; @opt-hot
+  (def- esc-chunks ((raw str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) acc
+      (let* ((p (esc-first-special raw i n))
+             (a1 (if (fx> p i) (cons (if (and (fx= i 0) (fx= p n)) raw (sub raw i p)) acc) acc)))
+        (if (fx>= p n) a1
+          (let ((b (byte raw p)))
+            (esc-chunks raw (fx+ p 1) n
+              (cond
+                ((fx= b 34) (cons "\\\"" a1))
+                ((fx= b 92) (cons "\\\\" a1))
+                (t (cons (bytes-byte (hex-byte (fxand b 15)))
+                         (cons (bytes-byte (hex-byte (fxshr b 4))) (cons "\\u00" a1)))))))))))
 
-  ;; Builds the header JSON for (name dtype shape raw) entries laid out back to back.
-  (def- header-go ((entries (list any)) (off i64) (acc (list str))) -> str
-    (if (null entries)
-      (string-join (reverse acc) ",")
-      (let* ((e (car entries))
-             (nb (len (nth 3 e)))
-             (item (cat "\"" (cat (esc-loop (nth 0 e) 0 (len (nth 0 e)) nil)
-                    (cat "\":{\"dtype\":\"" (cat (nth 1 e)
-                    (cat "\",\"shape\":" (cat (int-array (nth 2 e))
-                    (cat ",\"data_offsets\":" (cat (int-array (list off (fx+ off nb))) "}"))))))))))
-        (header-go (cdr entries) (fx+ off nb) (cons item acc)))))
+  ;; Prepends header JSON chunks for (name dtype shape raw) entries onto reverse chunk list acc.
+  (def- header-chunks ((entries (list any)) (off i64) (acc (list str))) -> (list str)
+    (if (null entries) acc
+      (let* ((e (car entries)) (nb (len (nth 3 e)))
+             (a1 (esc-chunks (nth 0 e) 0 (len (nth 0 e)) (cons ",\"" acc)))
+             (a2 (join-dims-acc (nth 2 e) "," t (cons "\",\"shape\":[" (cons (nth 1 e) (cons "\":{\"dtype\":\"" a1)))))
+             (a3 (cons "]}" (cons (str (fx+ off nb)) (cons "," (cons (str off) (cons "],\"data_offsets\":[" a2)))))))
+        (header-chunks (cdr entries) (fx+ off nb) a3))))
 
   ;; Header JSON (with a small __metadata__ block) for (name dtype shape raw-bytes) entries.
+  ;; Uses bytes-concat directly so >64 MiB headers enforce the exact runtime string-length cap without strbuf templates.
   (def st-header-json ((entries (list any))) -> str
-    (let ((body (header-go entries 0 nil)))
-      (cat "{\"__metadata__\":{\"format\":\"pt\"}" (cat (if (fx= (len body) 0) "" (cat "," body)) "}"))))
-
-  ;; Little-endian u64 of a non-negative length.
-  (def- u64le ((v i64)) -> str
-    (cat (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295))))
+    (bytes-concat (reverse (cons "}" (header-chunks entries 0 (list "{\"__metadata__\":{\"format\":\"pt\"}"))))))
 
   ;; Frames an arbitrary header string and data bytes as a safetensors file image (no validation).
   (def st-frame ((header str) (data str)) -> str
-    (cat (u64le (len header)) (cat header data)))
+    (cat (bytes-u64 (len header)) (cat header data)))
 
-  ;; Raw payloads of validated entries, in order.
-  (def- payloads ((entries (list any)) (acc (list str))) -> (list str)
-    (if (null entries) (reverse acc) (payloads (cdr entries) (cons (nth 3 (car entries)) acc))))
+  ;; Prepends raw tensor payload strings of validated entries onto reverse chunk list acc for one exact bytes-concat.
+  (def- payloads-chunks ((entries (list any)) (acc (list str))) -> (list str)
+    (if (null entries) (reverse acc) (payloads-chunks (cdr entries) (cons (nth 3 (car entries)) acc))))
 
   ;; Spaces that pad a header of hl bytes so the data section starts 8-byte aligned.
   (def- pad-len ((hl i64)) -> i64
@@ -350,7 +343,7 @@
 
   ;; True when a tensor name survives the loader: valid UTF-8 (escaped NUL is refused), at most 4096 bytes,
   ;; not the reserved "__metadata__" member and not already used by an earlier entry.
-  (def- name-ok ((name any) (seen (map str bool))) -> bool
+  (def- name-ok ((name any) (seen (&map str bool))) -> bool
     (and (stringp name) (fx<= (len name) (max-name-bytes)) (fx< (bytes-find-byte name 0 0) 0)
          (js/valid-utf8-p name) (not (equal name "__metadata__")) (not (has seen name))))
 
@@ -378,7 +371,7 @@
       (if (or (< numel 0) (>= nb (u64-limit))) -1 nb)))
 
   ;; Why the loader would refuse entry e (whose name must not be in seen), or nil when it is valid.
-  (def- entry-error ((e any) (seen (map str bool))) -> (? str)
+  (def- entry-error ((e any) (seen (&map str bool))) -> (? str)
     (cond
       ((not (entry4-p e)) "not a (name dtype shape raw-bytes) list")
       ((not (name-ok (car e) seen))
@@ -393,32 +386,33 @@
              (t nil))))))
 
   ;; Decimal digits of a nonnegative fixnum (acc starts at 1).
+  ;; @opt-hot
   (def- dec-len ((v i64) (acc i64)) -> i64
     (if (fx< v 10) acc (dec-len (fx/ v 10) (fx+ acc 1))))
 
-  ;; Bytes int-array prints between the brackets of validated dims xs.
+  ;; Bytes dims-chunks prints between the brackets of validated dims xs.
   (def- dims-json-len ((xs (list any)) (acc i64)) -> i64
     (if (null xs) acc (dims-json-len (cdr xs) (fx+ acc (fx+ (dec-len (car xs) 1) (if (null (cdr xs)) 0 1))))))
 
-  ;; Bytes esc-loop writes for raw[i..n): 2 for a quote or backslash, 6 for a control byte, 1 otherwise.
+  ;; Bytes esc-chunks writes for raw[i..n), skipping plain ASCII runs in bulk.
+  ;; @opt-hot
   (def- esc-len ((raw str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((b (byte raw i)))
-        (esc-len raw (fx+ i 1) n (fx+ acc (cond ((or (fx= b 34) (fx= b 92)) 2) ((fx< b 32) 6) (t 1)))))))
+    (if (fx>= i n) acc
+      (let* ((p (esc-first-special raw i n)) (a1 (fx+ acc (fx- p i))))
+        (if (fx>= p n) a1
+          (let ((b (byte raw p)))
+            (esc-len raw (fx+ p 1) n (fx+ a1 (if (or (fx= b 34) (fx= b 92)) 2 6))))))))
 
-  ;; Bytes header-go writes for a validated entry whose data starts at off, with its separating comma: 41 literal
-  ;; bytes (quotes, keys, braces, comma), the escaped name, the dtype, and the shape and [off, off + nb] arrays.
+  ;; Bytes header-chunks writes for a validated entry whose data starts at off, with its separating comma.
   (def- member-len ((e any) (off i64) (nb i64)) -> i64
     (fx+ (fx+ 41 (esc-len (nth 0 e) 0 (len (nth 0 e)) 0))
          (fx+ (fx+ (len (nth 1 e)) (fx+ 2 (dims-json-len (nth 2 e) 0)))
               (fx+ 3 (fx+ (dec-len off 1) (dec-len (fx+ off nb) 1))))))
 
-  ;; Validates entries[idx..] like rt_st_parse_header: (ok . exact image bytes) or (err . why). hb counts the
-  ;; header so far (the 32-byte metadata block and braces, then each member and comma) and db the payload bytes.
-  (def- scan-entries ((xs any) (idx i64) (seen (map str bool)) (hb i64) (db i64)) -> (pair sym any)
+  ;; Validates entries[idx..] like rt_st_parse_header: (ok . (hb . exact-total)) or (err . why).
+  (def- scan-entries ((xs any) (idx i64) (seen (!map str bool)) (hb i64) (db i64)) -> (pair sym any)
     (cond
-      ((null xs) (cons 'ok (fx+ (fx+ 8 (fx+ hb (pad-len hb))) db)))
+      ((null xs) (cons 'ok (cons hb (fx+ (fx+ 8 (fx+ hb (pad-len hb))) db))))
       ((not (pairp xs)) (cons 'err "st-encode-raw: entries must be a proper list"))
       (t
        (let* ((e (car xs)) (why (entry-error e seen)))
@@ -427,27 +421,29 @@
            (let ((nb (len (nth 3 e))))
              (scan-entries (cdr xs) (fx+ idx 1) (put seen (nth 0 e) t) (fx+ hb (member-len e db nb)) (fx+ db nb))))))))
 
-  ;; Exact byte length of the image st-encode-raw builds for entries, as (ok . bytes), or (err . why) for an entry
-  ;; set the native loader refuses (more than 1048576 tensors, or any invalid entry). Pure: nothing is built.
-  (def st-encoded-size ((entries (list any))) -> (pair sym any)
+  ;; Validates entries and returns (ok . (hb . total-bytes)) or (err . why).
+  (def- encoded-size-info ((entries (list any))) -> (pair sym any)
     (if (fx> (spine-len entries (max-tensors) 0) (max-tensors))
       (cons 'err "st-encode-raw: more than 1048576 tensors (the loader's RT_ST_MAX_TENSORS)")
-      (scan-entries entries 0 (make-map) 32 0)))
+      (let (((s0 (!map str bool)) (make-map))) (scan-entries entries 0 s0 32 0))))
 
-  ;; Encodes (name dtype shape raw-bytes) entries as a valid safetensors image with an 8-byte aligned data start;
-  ;; any entry set the native loader would reject, or whose image exceeds the 64 MiB string cap, is an Err (never
-  ;; a malformed image or a raise).
+  ;; Exact byte length of the image st-encode-raw builds for entries, as (ok . bytes), or (err . why).
+  (def st-encoded-size ((entries (list any))) -> (pair sym any)
+    (let ((r (encoded-size-info entries))) (if (eq (car r) 'err) r (cons 'ok (cdr (cdr r))))))
+
+  ;; Encodes (name dtype shape raw-bytes) entries as a valid safetensors image with an 8-byte aligned data start.
   (def st-encode-raw ((entries (list any))) -> (pair sym any)
-    (let ((sz (st-encoded-size entries)))
+    (let ((sz (encoded-size-info entries)))
       (cond
         ((eq (car sz) 'err) sz)
-        ((> (cdr sz) (max-image-bytes))
-         (cons 'err (cat "st-encode-raw: the image needs " (str (cdr sz)) " bytes, over the 67108864-byte string cap")))
+        ((> (cdr (cdr sz)) (max-image-bytes))
+         (cons 'err (cat "st-encode-raw: the image needs " (str (cdr (cdr sz))) " bytes, over the 67108864-byte string cap")))
         (t
-         (let* ((h (st-header-json entries))
-                (pad (pad-len (len h))))
-           (cons 'ok (bytes-concat (cons (u64le (fx+ (len h) pad))
-                                         (cons h (cons (s/repeat " " pad) (payloads entries nil)))))))))))
+         (let* ((hb (car (cdr sz))) (pad (pad-len hb))
+                (a0 (list "{\"__metadata__\":{\"format\":\"pt\"}" (bytes-u64 (fx+ hb pad))))
+                (a1 (cons "}" (header-chunks entries 0 a0)))
+                (a2 (if (fx> pad 0) (cons (sub "       " 0 pad) a1) a1)))
+           (cons 'ok (bytes-concat (payloads-chunks entries a2))))))))
 
   ;; Writes a pure-Alien safetensors file atomically enough for tests (write-file).
   (def st-write-raw! ((path str) (entries (list any))) -> (pair sym any) (!fs !try)
