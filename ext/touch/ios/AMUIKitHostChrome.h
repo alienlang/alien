@@ -388,27 +388,22 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
 
 /* Normative bounds + center frame application (NEVER view.frame, ALIEN-UI-DESIGN §2.2.B). */
 static void applyFrame(AMUIKitViewController *vc, AMUIKitNode *n) {
-  CGRect frame = n.layoutFrame;
+  CGRect f = n.layoutFrame;
   UIScrollView *body = n.presentationContent;
   BOOL presented = body && n.view.superview == body;
-  if (presented)
-    frame.origin.y -= pt(q4(vc.view.safeAreaInsets.top));
-  CGRect targetBounds = CGRectMake(0, 0, frame.size.width, frame.size.height);
-  CGPoint targetCenter = CGPointMake(frame.origin.x + frame.size.width * 0.5,
-                                     frame.origin.y + frame.size.height * 0.5);
+  /* Typed Alien-S: g = {bounds w, h, center x, y, body extent w, h}; presented roots shift up by the Q4 safe top. */
+  double g[6] = {f.origin.x, f.origin.y, f.size.width, f.size.height, presented ? vc.view.safeAreaInsets.top : 0.0};
+  (void)am_uikit_s_frame_geom(g);
+  CGRect targetBounds = CGRectMake(0, 0, g[0], g[1]);
+  CGPoint targetCenter = CGPointMake(g[2], g[3]);
   if (!CGRectEqualToRect(n.view.bounds, targetBounds))
     n.view.bounds = targetBounds;
   if (!CGPointEqualToPoint(n.view.center, targetCenter))
     n.view.center = targetCenter;
   syncChromeLayout(vc, n);
-  if (n.kind == AM_VIEW_NATIVE && n.nativeHostedView) {
+  if (n.kind == AM_VIEW_NATIVE && n.nativeHostedView)
     n.nativeHostedView.frame = n.view.bounds;
-  }
   n.hasAppliedInitialFrame = YES;
-  if (presented) {
-    CGSize extent = CGSizeMake(MAX(0, CGRectGetMaxX(frame)),
-                               MAX(0, CGRectGetMaxY(frame)));
-    if (!CGSizeEqualToSize(body.contentSize, extent))
-      body.contentSize = extent;
-  }
+  if (presented && !CGSizeEqualToSize(body.contentSize, CGSizeMake(g[4], g[5])))
+    body.contentSize = CGSizeMake(g[4], g[5]);
 }

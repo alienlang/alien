@@ -43,7 +43,7 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_weight_idx(int64_t w);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_rgba_dark(int64_t rgba);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_magic_ok(const uint8_t *d_base, int64_t d_len);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_utf8_clamp(const uint8_t *s_base, int64_t s_len, int64_t max_bytes);
-AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_dt_us(double ts, double last);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_dt_us(double ts, double *last);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_plan(int64_t dur_ms, int64_t curve, int64_t flags, double *out);
 AM_IOS_LEAF_HIDDEN double am_uikit_s_kb_inset(double view_w, double view_h, double kb_y, double kb_w, double kb_h);
 AM_IOS_LEAF_HIDDEN double am_uikit_s_scroll_offset(int64_t y, int64_t base, int64_t parked, double content_h,
@@ -63,9 +63,11 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_deep_link(const uint8_t *r_base, int64_t r
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_pres_layout(int64_t kind, double *io);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_frame(int64_t id, double *io);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_hero_geom(const float *hr, double *out);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_frame_geom(double *io);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_xform(int64_t tx, int64_t ty, int64_t rot, int64_t sc, double *out);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_cost(double w, double h, double scale);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_q4_vec(const double *in, uint32_t *out, int64_t n);
-AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_scroll_sample(int64_t *st);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_scroll_sample(int64_t *st, int64_t ep, int64_t y, int64_t ch, int64_t vh);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_rgba_unit(int64_t rgba, double *out);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_style(int64_t id, int64_t dark, double *out);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_out(const uint32_t *rec, uint16_t *hs, int64_t *st, uint32_t *xf, double *dv);
@@ -78,6 +80,7 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_gesture_bind(int64_t ev, int64_t kind, dou
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_gesture_fire(int64_t slot, int64_t state, double *gv, uint32_t *q);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_list_state(int64_t *st, int64_t op, const int64_t *w,
                                                  int64_t a, int64_t b, int64_t c);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_list_window(int64_t *st, const int64_t *w, int64_t scale_q4, double *io);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_z_place(int64_t *zp, int64_t at, int64_t i, int64_t z, int64_t cnt);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_text_state(uint32_t *ts, int64_t op, int64_t a);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_photo_next(int64_t pk, int64_t off, uint8_t *out_base, int64_t out_len);
