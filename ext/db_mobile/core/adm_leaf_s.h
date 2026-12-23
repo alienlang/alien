@@ -153,6 +153,9 @@ int64_t adm_s_ckpt_persist_walk(int64_t *ws, int64_t rc, int64_t *rq);
 int64_t adm_s_rotate_walk(int64_t *ws, int64_t rc, int64_t *rq);
 int64_t adm_s_open_scan_walk(int64_t *ws, int64_t rc, int64_t *rq);
 int64_t adm_s_durable_plan(int64_t op, int64_t phase, int64_t rc, int64_t bl, const int64_t *v);
+int64_t adm_s_vec_heap_need(const uint8_t *rows_base, int64_t rows_len, int64_t cnt, int64_t cap,
+                            int64_t sid, int64_t mapped);
+int64_t adm_s_vec_export_next(int64_t attempt, int64_t cls, int64_t need, int64_t held, int64_t *extra);
 
 #ifdef __cplusplus
 }

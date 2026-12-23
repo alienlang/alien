@@ -1099,7 +1099,7 @@
         (ptr-put-i64! out 4 feat) (ptr-put-i64! out 5 (if (!= (bit-and feat 1) 0) 2 1)))))
   (return 1))
 
-;; Core lifecycle & readback planners: mode 0=ckpt_readback, 1=dur_lsn, 2=ext_attach, 3=vec_export_retry, 4=sync_seal_plan, 5=arg_check.
+;; Core lifecycle & readback planners: mode 0=ckpt_readback, 1=dur_lsn, 2=ext_attach, 4=sync_seal_plan, 5=arg_check.
 (def adm_s_core_lifecycle_plan ((mode i64) (vals (ptr i64)) (out (ptr i64 mut))) -> i64
   (if (ptr-null? vals) (return -1))
   (if (= mode 0)
@@ -1148,17 +1148,6 @@
           (if (!= e 0) (return (if (!= b 0) b -11)))
           (if (or (= b -6) (= b -21) (= b -17)) (return b))
           (return 0)))))
-  (if (= mode 3)
-    (let ((cst i64 (ptr-load-i64 vals 0)) (erc i64 (ptr-load-i64 vals 1))
-          (need i64 (ptr-load-i64 vals 2)) (rcap i64 (ptr-load-i64 vals 3)))
-      (if (!= cst 0) (return cst))
-      (if (= erc 0) (return 0))
-      (if (= erc 1)
-        (progn
-          (if (<= need 0) (return -11))
-          (if (not (ptr-null? out)) (ptr-put-i64! out 0 (if (u> need rcap) (- need rcap) 0)))
-          (return 1)))
-      (return erc)))
   (if (= mode 4)
     (let ((isp i64 (ptr-load-i64 vals 0)) (role i64 (ptr-load-i64 vals 1)) (inl i64 (ptr-load-i64 vals 2))
           (v0 i64 (ptr-load-i64 vals 3)) (v1 i64 (ptr-load-i64 vals 4)) (pl i64 (ptr-load-i64 vals 5)))
