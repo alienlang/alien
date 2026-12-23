@@ -1,10 +1,10 @@
-def inFix61 (n : Int) : Prop := -aFxHalf ≤ n ∧ n < aFxHalf
+def inFix61 (n : Int) : Prop := -aFxHalf <= n /\ n < aFxHalf
 
 def avalLiveAlive : AVal := AVal.vec [AVal.err "__data_8:liveness:livealive"]
 
 def avalLiveDeleted : AVal := AVal.vec [AVal.err "__data_8:liveness:livedeleted"]
 
-def livenessToAVal : Liveness → AVal
+def livenessToAVal : Liveness -> AVal
   | .livealive => avalLiveAlive
   | .livedeleted => avalLiveDeleted
 
@@ -14,73 +14,73 @@ def mkLiveRegAVal (h r : Int) (st : Liveness) : AVal :=
 def mkVal (hi31 lo30 : Nat) : Nat := hi31 * 1073741824 + lo30
 
 theorem dbm_scalar_constants_exact :
-    dbm_u60_max_typed = 1152921504606846975 ∧
-    dbm_i61_max_typed = 1152921504606846975 ∧
-    dbm_i61_min_typed = -1152921504606846976 ∧
+    dbm_u60_max_typed = 1152921504606846975 /\
+    dbm_i61_max_typed = 1152921504606846975 /\
+    dbm_i61_min_typed = -1152921504606846976 /\
     dbm_i61_min_typed = -aFxHalf
 
 theorem dbm_u60_valid_p_iff (n : Int) (hn : inFix61 n) :
-    dbm_u60_valid_p_typed n = true ↔ 0 ≤ n ∧ n ≤ 1152921504606846975
+    dbm_u60_valid_p_typed n = true <-> 0 <= n /\ n <= 1152921504606846975
 
 theorem dbm_u60_valid_p_aval_bridge (n : Int) (hn : inFix61 n) :
     aTruth (dbm_u60_valid_p (AVal.int n)) = dbm_u60_valid_p_typed n
 
 theorem dbm_u60_boundary_edges :
-    dbm_u60_valid_p_typed (-1) = false ∧
-    dbm_u60_valid_p_typed 0 = true ∧
+    dbm_u60_valid_p_typed (-1) = false /\
+    dbm_u60_valid_p_typed 0 = true /\
     dbm_u60_valid_p_typed 1152921504606846975 = true
 
 theorem hlc_constants_exact :
-    hlc_ceiling_ms_typed = 2 ^ 44 - 2 ^ 36 ∧
-    hlc_max_counter_typed = 65535 ∧
-    hlc_default_max_skew_ms_typed = 86400000 ∧
-    (hlc_ceiling_ms_typed - 1) * 65536 + hlc_max_counter_typed ≤ dbm_u60_max_typed
+    hlc_ceiling_ms_typed = 2 ^ 44 - 2 ^ 36 /\
+    hlc_max_counter_typed = 65535 /\
+    hlc_default_max_skew_ms_typed = 86400000 /\
+    (hlc_ceiling_ms_typed - 1) * 65536 + hlc_max_counter_typed <= dbm_u60_max_typed
 
 theorem hlc_valid_p_iff (ms c : Int) (hms : inFix61 ms) (hc : inFix61 c) :
-    aTruth (hlc_valid_p (make_hlc (AVal.int ms) (AVal.int c))) = true ↔
-    0 ≤ ms ∧ ms < hlc_ceiling_ms_typed ∧ 0 ≤ c ∧ c ≤ hlc_max_counter_typed
+    aTruth (hlc_valid_p (make_hlc (AVal.int ms) (AVal.int c))) = true <->
+    0 <= ms /\ ms < hlc_ceiling_ms_typed /\ 0 <= c /\ c <= hlc_max_counter_typed
 
 theorem hlc_valid_boundaries :
-    aTruth (hlc_valid_p hlc_zero) = true ∧
-    aTruth (hlc_valid_p (make_hlc (AVal.int (hlc_ceiling_ms_typed - 1)) (AVal.int 65535))) = true ∧
-    aTruth (hlc_valid_p (make_hlc (AVal.int hlc_ceiling_ms_typed) (AVal.int 0))) = false ∧
-    aTruth (hlc_valid_p (make_hlc (AVal.int 0) (AVal.int 65536))) = false ∧
+    aTruth (hlc_valid_p hlc_zero) = true /\
+    aTruth (hlc_valid_p (make_hlc (AVal.int (hlc_ceiling_ms_typed - 1)) (AVal.int 65535))) = true /\
+    aTruth (hlc_valid_p (make_hlc (AVal.int hlc_ceiling_ms_typed) (AVal.int 0))) = false /\
+    aTruth (hlc_valid_p (make_hlc (AVal.int 0) (AVal.int 65536))) = false /\
     aTruth (hlc_valid_p (make_hlc (AVal.int (-1)) (AVal.int 0))) = false
 
 theorem cmp_pair_total_order (a0 a1 b0 b1 c0 c1 : Int)
     (ha0 : inFix61 a0) (ha1 : inFix61 a1) (hb0 : inFix61 b0) (hb1 : inFix61 b1)
     (hc0 : inFix61 c0) (hc1 : inFix61 c1) :
-    (cmp_pair_typed a0 a1 b0 b1 = -1 ∨ cmp_pair_typed a0 a1 b0 b1 = 0 ∨ cmp_pair_typed a0 a1 b0 b1 = 1) ∧
-    (cmp_pair_typed a0 a1 b0 b1 = 0 ↔ a0 = b0 ∧ a1 = b1) ∧
-    cmp_pair_typed a0 a1 b0 b1 = -cmp_pair_typed b0 b1 a0 a1 ∧
-    (cmp_pair_typed a0 a1 b0 b1 < 0 → cmp_pair_typed b0 b1 c0 c1 < 0 → cmp_pair_typed a0 a1 c0 c1 < 0)
+    (cmp_pair_typed a0 a1 b0 b1 = -1 \/ cmp_pair_typed a0 a1 b0 b1 = 0 \/ cmp_pair_typed a0 a1 b0 b1 = 1) /\
+    (cmp_pair_typed a0 a1 b0 b1 = 0 <-> a0 = b0 /\ a1 = b1) /\
+    cmp_pair_typed a0 a1 b0 b1 = -cmp_pair_typed b0 b1 a0 a1 /\
+    (cmp_pair_typed a0 a1 b0 b1 < 0 -> cmp_pair_typed b0 b1 c0 c1 < 0 -> cmp_pair_typed a0 a1 c0 c1 < 0)
 
 theorem hlc_cmp_strict_total_order (a b c : Hlc)
     (ham : inFix61 a.ms) (hac : inFix61 a.counter)
     (hbm : inFix61 b.ms) (hbc : inFix61 b.counter)
     (hcm : inFix61 c.ms) (hcc : inFix61 c.counter) :
-    (hlc_cmp_typed a b = 0 ↔ a = b) ∧
-    hlc_cmp_typed a b = -hlc_cmp_typed b a ∧
-    (hlc_cmp_typed a b < 0 → hlc_cmp_typed b c < 0 → hlc_cmp_typed a c < 0) ∧
+    (hlc_cmp_typed a b = 0 <-> a = b) /\
+    hlc_cmp_typed a b = -hlc_cmp_typed b a /\
+    (hlc_cmp_typed a b < 0 -> hlc_cmp_typed b c < 0 -> hlc_cmp_typed a c < 0) /\
     hlc_cmp (make_hlc (AVal.int a.ms) (AVal.int a.counter))
             (make_hlc (AVal.int b.ms) (AVal.int b.counter)) = AVal.int (hlc_cmp_typed a b)
 
 theorem regver_bottom_p_iff (h r : Int) (hh : inFix61 h) (hr : inFix61 r) :
-    (aTruth (regver_bottom_p (make_regver (AVal.int h) (AVal.int r))) = true ↔ h = 0 ∧ r = 0) ∧
+    (aTruth (regver_bottom_p (make_regver (AVal.int h) (AVal.int r))) = true <-> h = 0 /\ r = 0) /\
     aTruth (regver_bottom_p regver_bottom) = true
 
 theorem regver_cmp_strict_total_order (a b c : Regver)
     (hah : inFix61 a.hlc) (har : inFix61 a.replica)
     (hbh : inFix61 b.hlc) (hbr : inFix61 b.replica)
     (hch : inFix61 c.hlc) (hcr : inFix61 c.replica) :
-    (regver_cmp_typed a b = 0 ↔ a = b) ∧
-    regver_cmp_typed a b = -regver_cmp_typed b a ∧
-    (regver_cmp_typed a b < 0 → regver_cmp_typed b c < 0 → regver_cmp_typed a c < 0)
+    (regver_cmp_typed a b = 0 <-> a = b) /\
+    regver_cmp_typed a b = -regver_cmp_typed b a /\
+    (regver_cmp_typed a b < 0 -> regver_cmp_typed b c < 0 -> regver_cmp_typed a c < 0)
 
 theorem liveness_rank_exact :
-    liveness_rank_typed .livealive = 0 ∧
-    liveness_rank_typed .livedeleted = 1 ∧
-    liveness_rank avalLiveAlive = AVal.int 0 ∧
+    liveness_rank_typed .livealive = 0 /\
+    liveness_rank_typed .livedeleted = 1 /\
+    liveness_rank avalLiveAlive = AVal.int 0 /\
     liveness_rank avalLiveDeleted = AVal.int 1
 
 theorem live_reg_join_comm (ha ra hb rb : Int) (sa sb : Liveness)
@@ -100,13 +100,13 @@ theorem live_reg_join_assoc (ha ra hb rb hc rc : Int) (sa sb sc : Liveness)
 
 theorem live_reg_join_delete_dominant (h r : Int) (hh : inFix61 h) (hr : inFix61 r) :
     live_reg_join (mkLiveRegAVal h r .livealive) (mkLiveRegAVal h r .livedeleted) =
-      mkLiveRegAVal h r .livedeleted ∧
+      mkLiveRegAVal h r .livedeleted /\
     live_reg_join (mkLiveRegAVal h r .livedeleted) (mkLiveRegAVal h r .livealive) =
       mkLiveRegAVal h r .livedeleted
 
 theorem live_reg_join_bottom_ident (h r : Int) (sa : Liveness)
-    (hh0 : 0 ≤ h) (hh : inFix61 h) (hr0 : 0 ≤ r) (hr : inFix61 r) :
-    live_reg_join (mkLiveRegAVal h r sa) livereg_bottom = mkLiveRegAVal h r sa ∧
+    (hh0 : 0 <= h) (hh : inFix61 h) (hr0 : 0 <= r) (hr : inFix61 r) :
+    live_reg_join (mkLiveRegAVal h r sa) livereg_bottom = mkLiveRegAVal h r sa /\
     live_reg_join livereg_bottom (mkLiveRegAVal h r sa) = mkLiveRegAVal h r sa
 
 theorem digest_xor_comm (ha la hb lb : Int)
@@ -132,15 +132,15 @@ theorem digest_xor_self_zero (ha la : Int) (hha : inFix61 ha) (hla : inFix61 la)
 
 theorem digest_xor_zero_ident (ha la : Int) (hha : inFix61 ha) (hla : inFix61 la) :
     digest_xor (make_rowdigest (AVal.int ha) (AVal.int la)) rowdigest_zero =
-      make_rowdigest (AVal.int ha) (AVal.int la) ∧
+      make_rowdigest (AVal.int ha) (AVal.int la) /\
     digest_xor rowdigest_zero (make_rowdigest (AVal.int ha) (AVal.int la)) =
       make_rowdigest (AVal.int ha) (AVal.int la)
 
 theorem digest_eq_iff (ha la hb lb : Int)
     (hha : inFix61 ha) (hla : inFix61 la) (hhb : inFix61 hb) (hlb : inFix61 lb) :
     aTruth (digest_eq (make_rowdigest (AVal.int ha) (AVal.int la))
-                      (make_rowdigest (AVal.int hb) (AVal.int lb))) = true ↔
-    ha = hb ∧ la = lb
+                      (make_rowdigest (AVal.int hb) (AVal.int lb))) = true <->
+    ha = hb /\ la = lb
 
 theorem xorshr31_involutive (hi31 lo30 : Nat) (hhi : hi31 < 2147483648) (hlo : lo30 < 1073741824) :
     xorshr31 (xorshr31 (make_mixedkey (AVal.int (hi31 : Int)) (AVal.int (lo30 : Int)))) =
@@ -151,118 +151,118 @@ theorem mul_mod_2p61_in_range (hi31 lo30 m2 m1 m0 : Nat)
     (hm2 : m2 < 2097152) (hm1 : m1 < 1048576) (hm0 : m0 < 1048576) :
     let out := mul_mod_2p61_typed (hi31 : Int) (lo30 : Int) (m2 : Int) (m1 : Int) (m0 : Int)
     let prod := (mkVal hi31 lo30 * (m2 * 1099511627776 + m1 * 1048576 + m0)) % 2305843009213693952
-    0 ≤ out.hi31 ∧ out.hi31 < 2147483648 ∧
-    0 ≤ out.lo30 ∧ out.lo30 < 1073741824 ∧
+    0 <= out.hi31 /\ out.hi31 < 2147483648 /\
+    0 <= out.lo30 /\ out.lo30 < 1073741824 /\
     out.hi31 * 1073741824 + out.lo30 = (prod : Int)
 
 theorem mul_mod_2p61_shipped_bijection (hi31 lo30 : Nat)
     (hhi : hi31 < 2147483648) (hlo : lo30 < 1073741824) :
     let fwd := mul_mod_2p61_typed (hi31 : Int) (lo30 : Int) 1484928 483 489913
     let inv := mul_mod_2p61_typed (hi31 : Int) (lo30 : Int) 436010 166212 834697
-    mul_mod_2p61_typed fwd.hi31 fwd.lo30 436010 166212 834697 = Mixedkey.mk (hi31 : Int) (lo30 : Int) ∧
+    mul_mod_2p61_typed fwd.hi31 fwd.lo30 436010 166212 834697 = Mixedkey.mk (hi31 : Int) (lo30 : Int) /\
     mul_mod_2p61_typed inv.hi31 inv.lo30 1484928 483 489913 = Mixedkey.mk (hi31 : Int) (lo30 : Int)
 
 theorem mixedkey_cmp_strict_total_order (a b c : Mixedkey)
     (hah : inFix61 a.hi31) (hal : inFix61 a.lo30)
     (hbh : inFix61 b.hi31) (hbl : inFix61 b.lo30)
     (hch : inFix61 c.hi31) (hcl : inFix61 c.lo30) :
-    (mixedkey_cmp_typed a b = 0 ↔ a = b) ∧
-    mixedkey_cmp_typed a b = -mixedkey_cmp_typed b a ∧
-    (mixedkey_cmp_typed a b < 0 → mixedkey_cmp_typed b c < 0 → mixedkey_cmp_typed a c < 0)
+    (mixedkey_cmp_typed a b = 0 <-> a = b) /\
+    mixedkey_cmp_typed a b = -mixedkey_cmp_typed b a /\
+    (mixedkey_cmp_typed a b < 0 -> mixedkey_cmp_typed b c < 0 -> mixedkey_cmp_typed a c < 0)
 
 theorem adml_constants_well_formed :
-    adml_version_typed = 1 ∧
-    adml_header_bytes_typed = 36 ∧
-    adml_frame_overhead_typed = 24 ∧
-    adml_max_frame_bytes_typed = 3670016 ∧
-    adml_max_log_bytes_typed = 16777216 ∧
+    adml_version_typed = 1 /\
+    adml_header_bytes_typed = 36 /\
+    adml_frame_overhead_typed = 24 /\
+    adml_max_frame_bytes_typed = 3670016 /\
+    adml_max_log_bytes_typed = 16777216 /\
     adml_header_bytes_typed + adml_max_frame_bytes_typed < adml_max_log_bytes_typed
 
 theorem adml_op_valid_p_iff (op : Int) (hop : inFix61 op) :
-    (adml_op_valid_p_typed op = true ↔ 1 ≤ op ∧ op ≤ 5) ∧
+    (adml_op_valid_p_typed op = true <-> 1 <= op /\ op <= 5) /\
     aTruth (adml_op_valid_p (AVal.int op)) = adml_op_valid_p_typed op
 
 theorem admp_constants_well_formed :
-    admp_version_typed = 1 ∧
-    admp_header_bytes_typed = 16 ∧
-    admp_min_bytes_typed = 21 ∧
-    admq_max_bytes_typed = 16777216 ∧
-    admr_max_bytes_typed = 4194304 ∧
-    admp_max_depth_typed = 8 ∧
-    admp_max_list_items_typed = 65536 ∧
-    admp_value_charge_typed = 64 ∧
-    admp_slot_charge_typed = 32 ∧
-    admp_max_heap_bytes_typed = 25165824 ∧
-    admp_max_total_bytes_typed = 35651584 ∧
-    admp_wasm_total_cap_typed = 12582912 ∧
-    admq_max_bytes_typed + admp_value_charge_typed ≤ admp_max_total_bytes_typed
+    admp_version_typed = 1 /\
+    admp_header_bytes_typed = 16 /\
+    admp_min_bytes_typed = 21 /\
+    admq_max_bytes_typed = 16777216 /\
+    admr_max_bytes_typed = 4194304 /\
+    admp_max_depth_typed = 8 /\
+    admp_max_list_items_typed = 65536 /\
+    admp_value_charge_typed = 64 /\
+    admp_slot_charge_typed = 32 /\
+    admp_max_heap_bytes_typed = 25165824 /\
+    admp_max_total_bytes_typed = 35651584 /\
+    admp_wasm_total_cap_typed = 12582912 /\
+    admq_max_bytes_typed + admp_value_charge_typed <= admp_max_total_bytes_typed
 
 theorem admq_wasm_budget_sound (raw_len caller_budget : Int)
     (hr : inFix61 raw_len) (hb : inFix61 caller_budget)
     (hsub : inFix61 (admp_wasm_total_cap_typed - raw_len)) :
     let res := admq_wasm_budget_typed raw_len caller_budget
-    0 ≤ res ∧
-    res ≤ admp_wasm_total_cap_typed ∧
-    ((raw_len < 0 ∨ caller_budget < 0 ∨ raw_len ≥ admp_wasm_total_cap_typed) → res = 0) ∧
-    (0 ≤ raw_len → raw_len ≤ admp_wasm_total_cap_typed → raw_len + res ≤ admp_wasm_total_cap_typed) ∧
-    (0 ≤ caller_budget → res ≤ caller_budget) ∧
+    0 <= res /\
+    res <= admp_wasm_total_cap_typed /\
+    ((raw_len < 0 \/ caller_budget < 0 \/ raw_len >= admp_wasm_total_cap_typed) -> res = 0) /\
+    (0 <= raw_len -> raw_len <= admp_wasm_total_cap_typed -> raw_len + res <= admp_wasm_total_cap_typed) /\
+    (0 <= caller_budget -> res <= caller_budget) /\
     admq_wasm_budget (AVal.int raw_len) (AVal.int caller_budget) = AVal.int res
 
 theorem admq_op_valid_p_iff (op : Int) (hop : inFix61 op) :
-    (admq_op_valid_p_typed op = true ↔
-      (1 ≤ op ∧ op ≤ 10) ∨ (16 ≤ op ∧ op ≤ 21) ∨ (32 ≤ op ∧ op ≤ 34) ∨
-      (48 ≤ op ∧ op ≤ 52) ∨ (64 ≤ op ∧ op ≤ 72)) ∧
-    admq_op_valid_p_typed 0 = false ∧ admq_op_valid_p_typed 11 = false ∧
-    admq_op_valid_p_typed 22 = false ∧ admq_op_valid_p_typed 35 = false ∧
-    admq_op_valid_p_typed 53 = false ∧ admq_op_valid_p_typed 73 = false
+    (admq_op_valid_p_typed op = true <->
+      (1 <= op /\ op <= 10) \/ (16 <= op /\ op <= 21) \/ (32 <= op /\ op <= 34) \/
+      (48 <= op /\ op <= 52) \/ (64 <= op /\ op <= 72)) /\
+    admq_op_valid_p_typed 0 = false /\ admq_op_valid_p_typed 11 = false /\
+    admq_op_valid_p_typed 22 = false /\ admq_op_valid_p_typed 35 = false /\
+    admq_op_valid_p_typed 53 = false /\ admq_op_valid_p_typed 73 = false
 
 theorem admr_status_valid_p_iff (status : Int) (hs : inFix61 status) :
-    (admr_status_valid_p_typed status = true ↔ 0 ≤ status ∧ status < 65536) ∧
-    admr_status_valid_p_typed (-1) = false ∧
-    admr_status_valid_p_typed 0 = true ∧
-    admr_status_valid_p_typed 65535 = true ∧
+    (admr_status_valid_p_typed status = true <-> 0 <= status /\ status < 65536) /\
+    admr_status_valid_p_typed (-1) = false /\
+    admr_status_valid_p_typed 0 = true /\
+    admr_status_valid_p_typed 65535 = true /\
     admr_status_valid_p_typed 65536 = false
 
 theorem admit_constants_well_formed :
-    admit_max_frame_bytes_typed = adml_max_frame_bytes_typed ∧
-    admit_max_staged_txns_typed = 64 ∧
-    admit_max_staged_bytes_typed = 4194304 ∧
-    admit_normal_max_frame_typed = 262144 ∧
-    admit_normal_window_bytes_typed = 1048576 ∧
-    admit_normal_window_txns_typed = 256 ∧
-    admit_log_rotate_bytes_typed = 8388608 ∧
-    admit_log_hard_bytes_typed = 16777216 ∧
-    admit_max_op_logs_typed = 12 ∧
-    admit_max_total_logs_typed = 16 ∧
-    admit_max_op_logs_typed + 4 = admit_max_total_logs_typed ∧
-    admit_max_segs_typed = 448 ∧
-    admit_max_table_rows_typed = 2147483647 ∧
-    admit_search_delta_docs_typed = 4096 ∧
-    admit_search_delta_bytes_typed = 4194304 ∧
-    admit_manifest_slot_bytes_typed = 65536 ∧
-    admit_rotation_overhead_typed = 69632 ∧
+    admit_max_frame_bytes_typed = adml_max_frame_bytes_typed /\
+    admit_max_staged_txns_typed = 64 /\
+    admit_max_staged_bytes_typed = 4194304 /\
+    admit_normal_max_frame_typed = 262144 /\
+    admit_normal_window_bytes_typed = 1048576 /\
+    admit_normal_window_txns_typed = 256 /\
+    admit_log_rotate_bytes_typed = 8388608 /\
+    admit_log_hard_bytes_typed = 16777216 /\
+    admit_max_op_logs_typed = 12 /\
+    admit_max_total_logs_typed = 16 /\
+    admit_max_op_logs_typed + 4 = admit_max_total_logs_typed /\
+    admit_max_segs_typed = 448 /\
+    admit_max_table_rows_typed = 2147483647 /\
+    admit_search_delta_docs_typed = 4096 /\
+    admit_search_delta_bytes_typed = 4194304 /\
+    admit_manifest_slot_bytes_typed = 65536 /\
+    admit_rotation_overhead_typed = 69632 /\
     admit_manifest_slot_bytes_typed < admit_rotation_overhead_typed
 
 theorem fresh_ckpt_net_gain_sound (ckpt_sz avail_post gross_drop : Int)
-    (hc0 : 0 ≤ ckpt_sz) (hc : inFix61 ckpt_sz)
+    (hc0 : 0 <= ckpt_sz) (hc : inFix61 ckpt_sz)
     (ha : inFix61 avail_post)
-    (hg0 : 0 ≤ gross_drop) (hg : inFix61 gross_drop) :
+    (hg0 : 0 <= gross_drop) (hg : inFix61 gross_drop) :
     let gain := fresh_ckpt_net_gain_typed ckpt_sz avail_post gross_drop
-    0 ≤ gain ∧
-    (gain > 0 ↔ ckpt_sz ≤ avail_post ∧ ckpt_sz < gross_drop) ∧
-    (ckpt_sz ≤ avail_post → ckpt_sz < gross_drop → gain = gross_drop - ckpt_sz) ∧
+    0 <= gain /\
+    (gain > 0 <-> ckpt_sz <= avail_post /\ ckpt_sz < gross_drop) /\
+    (ckpt_sz <= avail_post -> ckpt_sz < gross_drop -> gain = gross_drop - ckpt_sz) /\
     fresh_ckpt_net_gain (AVal.int ckpt_sz) (AVal.int avail_post) (AVal.int gross_drop) = AVal.int gain
 
 theorem sync_and_fpt_bounds_well_formed :
-    sync_proto_version_typed = 1 ∧
-    sync_max_tables_typed = 256 ∧
-    sync_max_batch_items_typed = 16 ∧
-    sync_max_slice_keys_typed = 64 ∧
-    sync_max_slice_keys_typed = fpt_leaf_max_typed ∧
-    fpt_merge_max_typed = 32 ∧
-    fpt_merge_max_typed < fpt_leaf_max_typed ∧
-    fpt_max_depth_typed = 16 ∧
-    sync_max_msg_rows_typed = 10000 ∧
-    sync_max_row_bytes_typed = 2621440 ∧
-    sync_max_fp_keys_typed = 4096 ∧
+    sync_proto_version_typed = 1 /\
+    sync_max_tables_typed = 256 /\
+    sync_max_batch_items_typed = 16 /\
+    sync_max_slice_keys_typed = 64 /\
+    sync_max_slice_keys_typed = fpt_leaf_max_typed /\
+    fpt_merge_max_typed = 32 /\
+    fpt_merge_max_typed < fpt_leaf_max_typed /\
+    fpt_max_depth_typed = 16 /\
+    sync_max_msg_rows_typed = 10000 /\
+    sync_max_row_bytes_typed = 2621440 /\
+    sync_max_fp_keys_typed = 4096 /\
     sync_max_passes_typed = 4

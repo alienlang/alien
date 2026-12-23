@@ -37,7 +37,7 @@
                               "#print axioms GameProofs.gp1_clamp_dt_bounds\n"))
          (m-shd (replace-once raw "open GameExtracted\n"
                               "open GameExtracted\ndef game_core_step_ag_clamp_dt_typed (_ : Int) : Int := 0\n"))
-         (m-wk (replace-once raw "game_core_step_ag_clamp_dt_typed dt ≤ 100000 := by" "True := by"))
+         (m-wk (replace-once raw "game_core_step_ag_clamp_dt_typed dt <= 100000 := by" "True := by"))
          (m-cc (replace-once raw "end GameProofs\n"
                              "end GameProofs\nnamespace _ContractCheck\ndef decoy : Nat := 0\nend _ContractCheck\n"))
          (f1 (expect-audit-reject runner rv-path tmp "import Lean" m-imp))
