@@ -1,11 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/playground_pages_test.aln -- End-to-end test wrapper for the AlienDB Mobile Web Playground
 ;;; Builds and verifies the /db-mobile/ Pages bundle via examples/db_mobile/playground/publish_pages.aln,
-;;; runs the Pure-Alien native playground_core_suite.aln over the pg_*.aln core modules, negative stray-file and
-;;; symlink-refusal security checks, executes e2e_test.mjs under Node, and runs the Pure-Alien E2E scenario program
-;;; (integrity, bridge, C-ABI, OPFS, all live panels, search races, reopen, coalescing, lane exhaustion, Worker
-;;; fallback, and seal races) on tests/web/desktop_e2e_shim.mjs.
-;;; With DB_MOBILE_NO_WASM=1 only the native core suite runs (the rest prints [SKIP]); prints 0 on pass, 1 on fail.
+;;; runs the Pure-Alien native playground_core_suite.aln and playground_ctrl_suite.aln (boot plan) over the pg_*.aln
+;;; core modules, negative stray-file and symlink-refusal security checks, executes e2e_test.mjs under Node, and
+;;; runs the Pure-Alien E2E scenario program (buildTree refusals, integrity, bridge, C-ABI, OPFS, all live panels,
+;;; search races, reopen, coalescing, lane exhaustion, Worker fallback, and seal races) on
+;;; tests/web/desktop_e2e_shim.mjs.
+;;; With DB_MOBILE_NO_WASM=1 only the native core suites run (the rest prints [SKIP]); prints 0 on pass, 1 on fail.
 
 (import sh :as sh)
 (import sjson :as j)
@@ -47,15 +48,15 @@
       (write-file (sh/path-join dst-dir (car names)) (read-file (sh/path-join src-dir (car names))))
       (copy-files src-dir dst-dir (cdr names)))))
 
-;; Stage tests/db_mobile/playground_core_suite.aln beside verbatim copies of the pg_*.aln core modules (the compiler
-;; resolves sibling imports next to the entry file) and run it natively with --caps none -O2 --strict-types.
-(def- run-core-suite ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+;; Stage tests/db_mobile/<name>.aln beside verbatim copies of the pg_*.aln core modules (the compiler resolves
+;; sibling imports next to the entry file) and run it natively with --caps none -O2 --strict-types.
+(def- run-pure-suite ((root str) (name str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((pg-dir (sh/path-join root "examples/db_mobile/playground"))
          (mods (core-modules (sys-readdir pg-dir) nil))
          (wd (sh/mktemp-dir "dbm-pg-core-suite"))
          (_c (copy-files pg-dir wd mods))
-         (suite (sh/path-join wd "playground_core_suite.aln"))
-         (_s (write-file suite (read-file (sh/path-join root "tests/db_mobile/playground_core_suite.aln"))))
+         (suite (sh/path-join wd (cat name ".aln")))
+         (_s (write-file suite (read-file (sh/path-join root (cat "tests/db_mobile/" name ".aln")))))
          (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--caps" "none"
                                "-O2" "--strict-types" "--file" suite "--run" "main")
                          ""))
@@ -63,9 +64,14 @@
          (last (if (null lines) "" (car (reverse lines)))))
     (sh/rm-rf wd)
     (if (and (fx= (at r 0) 0) (fx>= (len mods) 4) (equal last "0"))
-      (progn (print (cat "[PASS] playground_core_suite: " (str (len mods)) " pg_*.aln modules (native, --caps none)"))
+      (progn (print (cat "[PASS] " name ": " (str (len mods)) " pg_*.aln modules (native, --caps none)"))
              0)
-      (progn (print-err (cat "[FAIL] playground_core_suite: rc=" (str (at r 0)) " group=" last " " (at r 2))) 1))))
+      (progn (print-err (cat "[FAIL] " name ": rc=" (str (at r 0)) " group=" last " " (at r 2))) 1))))
+
+;; Run the pure playground core suite, then the controller boot-plan suite.
+(def- run-core-suite ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((rc (run-pure-suite root "playground_core_suite")))
+    (if (fx= rc 0) (run-pure-suite root "playground_ctrl_suite") rc)))
 
 ;; Run the Node.js E2E test suite standalone against the built bundle in wd (no DBM_WEB_CODEC_WASM override).
 (def- run-node-e2e ((root str) (node str) (wd str)) -> i64 (!io !exec !try)
@@ -472,6 +478,47 @@
                   (s-call "" (list "ex" "alien_wasm_free") (list (rf (list "o")) "1024"))
                   (s-call "" (list "ex" "alien_wasm_free") (list (rf (list "p")) "33792"))))))
 
+;; Core render specs buildTree must refuse: foreign tags and namespaces, inline handlers, styles, srcdoc, file inputs,
+;; script / data URLs (also behind leading or embedded control characters), and unknown events.
+(def- refused-specs () -> (list str)
+  (list "{\"g\":\"script\"}" "{\"g\":\"svg\"}" "{\"g\":\"div\",\"at\":{\"onclick\":\"x\"}}"
+        "{\"g\":\"div\",\"at\":{\"style\":\"x\"}}" "{\"g\":\"input\",\"at\":{\"type\":\"file\"}}"
+        "{\"g\":\"span\",\"at\":{\"id\":\" javascript:x\"}}" "{\"g\":\"div\",\"at\":{\"srcdoc\":\"x\"}}"
+        "{\"g\":\"span\",\"at\":{\"aria-label\":\"data:x\"}}"
+        "{\"g\":\"span\",\"at\":{\"id\":\"java\\tscript:x\"}}" "{\"g\":\"p\",\"ns\":\"math\"}"
+        "{\"g\":\"div\",\"ns\":\"\"}" "{\"g\":\"#t\",\"t\":\"x\",\"ns\":\"svg2\"}"
+        "{\"g\":\"svg\",\"ns\":\"svg\",\"k\":[{\"g\":\"foreignObject\"}]}"
+        "{\"g\":\"rect\",\"ns\":\"svg\",\"at\":{\"href\":\"#\"}}"
+        "{\"g\":\"button\",\"a\":\"sync\",\"on\":\"mouseover\"}"))
+
+;; Expression: the code of try result tv when it threw a bundle AlienDBError, else "not-alien-db-error".
+(def- alien-code ((tv str)) -> str
+  (ex "cond" (ja (list (ex "instof" (ja (list (rf-opt (list tv "raw") t) (rf (list "idx" "AlienDBError")))))
+                       (rf-opt (list tv "raw" "code") t) (jq "not-alien-db-error")))))
+
+;; Try buildTree on each spec of specs (numbered from i) as bt<i>, collecting the AlienDBError code expressions.
+(def- refusal-steps ((specs (list str)) (i i64) (steps (list str)) (acc (list str))) -> (pair (list str) (list str))
+  (if (null specs)
+    (cons (reverse steps) (reverse acc))
+    (let ((k (cat "bt" (str i))))
+      (refusal-steps (cdr specs) (fx+ i 1) (cons (s-try k (list "app" "buildTree") (list (car specs) "null")) steps)
+                     (cons (alien-code k) acc)))))
+
+;; buildTree refusal steps over the shim's fake document (installed as the global document, then removed).
+(def- dsl-buildtree () -> (list str)
+  (let ((pr (refusal-steps (refused-specs) 0 nil nil))
+        (doc (ja (list (jq "global")))))
+    (append (list (st "mk" (list (jq "fdoc") (jq "fake_doc") "{}"))
+                  (st "set" (list doc (jq "document") (rf (list "fdoc")))))
+            (car pr) (list (st "del" (list doc (jq "document"))) (s-out "refused" (ja (cdr pr)))))))
+
+;; True when every decoded code of JSON array v from index i on is protocol-error.
+(def- all-protocol-p ((v any) (i i64)) -> bool
+  (cond
+    ((fx>= i (len v)) t)
+    ((not (equal (at v i) "protocol-error")) nil)
+    (t (all-protocol-p v (fx+ i 1)))))
+
 ;; In-memory OPFS provider steps: geometric-growth append, truncate down / up, and zero-filled regrowth.
 (def- dsl-opfs () -> (list str)
   (list (s-call "pv" (list "app" "createInMemoryOpfsProvider") nil)
@@ -694,6 +741,22 @@
                                        (rf-opt (list "f5" "raw" "code") t))))
           (st "set" (list (ja (list (jq "global"))) (jq "fetch") (rf (list "fetch")))))))
 
+;; Steps building controller c over the bundle manifest plus raw members extra, then trying its method m as c + "r".
+(def- src-try ((c str) (extra str) (m str)) -> (list str)
+  (list (st "new" (list (jq c) (ja (jqs (list "app" "PlaygroundController") nil))
+                       (ja (list (cat "{\"manifest\":" (rf (list "mf")) extra "}")))))
+        (s-try (cat c "r") (list c m) nil)))
+
+;; Empty module sources fail as AlienDBErrors (never a TypeError): an empty full / seal URL is a missing source,
+;; while a configured seal loader yielding null or undefined fails integrity.
+(def- dsl-empty-src () -> (list str)
+  (append (src-try "es1" ",\"fullWasmUrl\":\"\"" "_ensureFullWasmBytes")
+          (src-try "es2" ",\"sealWasmUrl\":\"\"" "_loadSealWasmOnce")
+          (src-try "es3" (cat ",\"loadSealWasm\":" (cb t nil nil "null" nil)) "_loadSealWasmOnce")
+          (src-try "es4" (cat ",\"loadSealWasm\":" (cb t nil nil "{\"$undef\":1}" nil)) "_loadSealWasmOnce")
+          (list (s-out "empty-src" (ja (list (alien-code "es1r") (alien-code "es2r") (alien-code "es3r")
+                                             (alien-code "es4r")))))))
+
 ;; Form ops for the note-add action script on controller c4: the body input holds a lone UTF-16 surrogate, the
 ;; offline toggle is on (no auto-sync), and the remaining DOM ops are no-ops.
 (def- surrogate-form-ops () -> str
@@ -827,21 +890,47 @@
     (ex "cond" (ja (list (var-is (list "msg" "cmd") "checkCapabilities") (worker-ok "{\"ok\":true}")
                          (ex "cond" (ja (list (var-is (list "msg" "cmd") "setPersisted") persisted quota))))))))
 
+;; Expression: true when the current mock Worker message is a handshake or open the stall Worker answers at once.
+(def- stall-prompt () -> str
+  (ex "or" (ja (list (var-is (list "msg" "cmd") "checkCapabilities") (var-is (list "msg" "cmd") "setPersisted")
+                     (var-is (list "msg" "cmd") "open")))))
+
+;; Serialize the stall-after-open reply: the probe, persistence, and catalog open succeed; anything later gets an
+;; empty success only after the boot deadline (a late reply).
+(def- stall-reply () -> str
+  (ex "cond" (ja (list (var-is (list "msg" "cmd") "checkCapabilities") (worker-ok "{\"ok\":true}")
+                       (ex "cond" (ja (list (var-is (list "msg" "cmd") "setPersisted")
+                                            (worker-ok "{\"persisted\":false}")
+                                            (ex "cond" (ja (list (var-is (list "msg" "cmd") "open")
+                                                                 (worker-ok (cat "{\"dbId\":7,\"name\":\"stalled\","
+                                                                                 "\"profile\":\"full\"}"))
+                                                                 (worker-ok "{}")))))))))))
+
+;; Expression: the stall Worker's reply delay (1 ms when prompt, else 400 ms, far past the 30 ms deadline).
+(def- stall-delay () -> str
+  (ex "cond" (ja (list (stall-prompt) "1" "400"))))
+
 ;; Serialize the mock Worker postMessage body for fallback mode: error / messageerror fire that event, a
-;; fail-after-catalog worker replies per command, and a hang worker never answers.
+;; fail-after-catalog worker replies per command, a stall worker opens the catalog then only replies late, and a
+;; hang worker never answers.
 (def- worker-post ((mode str)) -> (list str)
   (cond
     ((or (equal mode "error") (equal mode "messageerror"))
      (list (emit-later (jq mode) (cat "{\"type\":" (jq mode) ",\"message\":\"worker load failed\"}") "5")))
     ((equal mode "fail-after-catalog") (list (emit-later (jq "message") (cat "{\"data\":" (catalog-reply) "}") "1")))
+    ((equal mode "stall") (list (emit-later (jq "message") (cat "{\"data\":" (stall-reply) "}") (stall-delay))))
     (t nil)))
 
-;; Serialize a mock Worker class for fallback mode with listener registration, emission, and mode-driven replies.
+;; Serialize a mock Worker class for fallback mode with listener registration, emission (dispatchEvent included),
+;; and mode-driven replies.
 (def- worker-class ((mode str)) -> str
   (let* ((ls (cat "{\"$r\":[\"$this\",\"_ls\",{\"$r\":\"type\"}],\"$opt\":true}"))
          (fns (ex "nullish" (ja (list ls "[]")))))
     (ex "class"
-        (ja (list (cb nil nil (list (st "set" (list (ja (list (jq "$this"))) (jq "_ls") "{}"))) "null" nil)
+        (ja (list (cb nil nil
+                      (list (st "set" (list (ja (list (jq "$this"))) (jq "_ls") "{}"))
+                            (st "set" (list (ja (list (jq "global"))) (jq "pgLastWorker") (rf (list "$this")))))
+                      "null" nil)
                   (cat "{\"addEventListener\":"
                        (cb nil (list "type" "fn")
                            (list (st "set" (list (ja (list (jq "$this") (jq "_ls"))) (rf (list "type"))
@@ -852,7 +941,12 @@
                            (list
                              (st "each" (list (jq "f") fns (ja (list (s-call-var "" "f" (list (rf (list "ev")))))))))
                            "null" nil)
-                       ",\"terminate\":" (cb nil nil nil "null" nil)
+                       ",\"dispatchEvent\":"
+                       (cb nil (list "ev")
+                           (list (s-call "" (list "$this" "_emit") (list (rf (list "ev" "type")) (rf (list "ev")))))
+                           "null" nil)
+                       ",\"terminate\":"
+                       (cb nil nil (list (st "set" (list (ja (list (jq "$this"))) (jq "_term") "true"))) "null" nil)
                        ",\"postMessage\":" (cb nil (list "msg") (worker-post mode) "null" nil) "}"))))))
 
 ;; Serialize the mock secure-context Worker environment for fallback mode.
@@ -860,44 +954,89 @@
   (cat "{\"isSecureContext\":true,\"WebAssembly\":" (rf (list "WebAssembly")) ",\"FileSystemSyncAccessHandle\":true,"
        "\"navigator\":{\"storage\":{\"getDirectory\":" (cb t nil nil "{}" nil) ",\"persist\":"
        (cb t nil nil "false" nil)
-       "},\"locks\":{\"request\":" (cb t nil nil "null" nil) "}},\"Worker\":" (worker-class mode) "}"))
+       "},\"locks\":{\"request\":" (cb t nil nil "null" nil) "}}"
+       (if (equal mode "none") "" (cat ",\"Worker\":" (worker-class mode))) "}"))
 
-;; Boot behind a mock OPFS Worker in fallback mode and emit [isOpfs, storageMode, fallbackReason, docCount, hits].
+;; Boot behind a mock OPFS Worker in fallback mode (30 ms deadline when stalling, else 120 ms; a stall run then
+;; outlives the Worker's late replies) and emit under key k the controller's [isOpfs, storageMode, fallbackReason,
+;; docCount, hits, fallbackMessage, boot wall ms, last Worker terminated] plus the extra expressions.
+(def- fallback-run ((mode str) (k str) (extra (list str))) -> (list str)
+  (let ((stall (equal mode "stall")))
+    (append
+      (list (st "set" (list (ja (list (jq "global"))) (jq "pgLastWorker") "null"))
+            (st "new" (list (jq "fb") (ja (jqs (list "app" "PlaygroundController") nil))
+                            (ja (list (cat "{\"manifest\":" (rf (list "mf")) ",\"coreWasmBytes\":" (rf (list "core"))
+                                           ",\"fullWasmBytes\":" (rf (list "full")) ",\"codecWasmBytes\":"
+                                           (rf (list "codec")) ",\"preferOpfsWorker\":true,\"opfsTimeoutMs\":"
+                                           (if stall "30" "120") ",\"workerEnv\":" (worker-env mode)
+                                           ",\"workerUrl\":\"mock://worker.mjs\"}")))))
+            (st "let" (list (jq "fbt0") "{\"$now\":1}")) (s-call "fbb" (list "fb" "boot") (list (small-boot)))
+            (st "let" (list (jq "fbt1") "{\"$now\":1}")))
+      (if stall (list (st "sleep" (list "500"))) nil)
+      (list (s-call "fbw" (list "fb" "searchBm25") (list (jq "wasm") (bi "4")))
+            (s-out k
+                   (ja (append (list (rf (list "fb" "isOpfs")) (rf (list "fb" "storageMode"))
+                                     (rf (list "fb" "fallbackReason")) (rf (list "fb" "docCount"))
+                                     (ex "len" (rf (list "fbw" "hits"))) (rf (list "fb" "fallbackMessage"))
+                                     (ex "sub" (ja (list (rf (list "fbt1")) (rf (list "fbt0")))))
+                                     (rf-opt (list "global" "pgLastWorker" "_term") t))
+                               extra)))
+            (s-call "" (list "fb" "dispose") nil)))))
+
+;; Boot behind a mock OPFS Worker in fallback mode, emitting under key fb-<mode>.
 (def- fallback-steps ((mode str)) -> (list str)
-  (let ((k (cat "fb-" mode)))
-    (list (st "new" (list (jq "fb") (ja (jqs (list "app" "PlaygroundController") nil))
-                          (ja (list (cat "{\"manifest\":" (rf (list "mf")) ",\"coreWasmBytes\":" (rf (list "core"))
-                                         ",\"fullWasmBytes\":" (rf (list "full")) ",\"codecWasmBytes\":"
-                                         (rf (list "codec"))
-                                         ",\"preferOpfsWorker\":true,\"opfsTimeoutMs\":120,\"workerEnv\":"
-                                         (worker-env mode)
-                                         ",\"workerUrl\":\"mock://worker.mjs\"}")))))
-          (s-call "fbb" (list "fb" "boot") (list (small-boot)))
-          (s-call "fbw" (list "fb" "searchBm25") (list (jq "wasm") (bi "4")))
-          (s-out k
-                 (ja (list (rf (list "fbb" "isOpfs")) (rf (list "fbb" "storageMode")) (rf (list "fbb" "fallbackReason"))
-                             (rf (list "fbb" "docCount")) (ex "len" (rf (list "fbw" "hits"))))))
-          (s-call "" (list "fb" "dispose") nil))))
+  (fallback-run mode (cat "fb-" mode) nil))
 
-;; Worker error, messageerror, hang (boot deadline), and quota failures all fall back to the in-memory store.
+;; Two Workers on the SAME URL: an SDK handle keeps shared Worker #1 (mock://worker.mjs) open, then a controller on
+;; that same URL opens its catalog on its own dedicated Worker #2 and stalls; the fallback must terminate only
+;; Worker #2, leaving Worker #1 alive so a follow-up RPC on w1db still succeeds before the shared Worker is disposed.
+(def- dsl-two-workers () -> (list str)
+  (append
+    (list (st "set" (list (ja (list (jq "global"))) (jq "pgLastWorker") "null"))
+          (s-call "w1db" (list "idx" "AlienDBMobile" "open")
+                  (list (cat "{\"name\":\"w1\",\"profile\":\"full\",\"workerUrl\":\"mock://worker.mjs\",\"env\":"
+                             (worker-env "stall") "}")))
+          (st "let" (list (jq "w1") (rf (list "global" "pgLastWorker")))))
+    (fallback-run "stall" "fb-two" (list (rf-opt (list "w1" "_term") t) (rf (list "w1db" "closed"))))
+    (list (s-call "" (list "w1db" "close") nil)
+          (s-call "" (list "idx" "AlienDBMobile" "disposeSharedWorker") nil))))
+
+;; Worker error, messageerror, hang (boot deadline), quota, and stall-after-open failures, plus a context with no
+;; Worker at all, all fall back to the in-memory store.
 (def- dsl-fallback () -> (list str)
   (append (fallback-steps "error") (fallback-steps "messageerror") (fallback-steps "hang")
-          (fallback-steps "fail-after-catalog")))
+          (fallback-steps "fail-after-catalog") (fallback-steps "stall") (dsl-two-workers) (fallback-steps "none")))
 
-;; True when fallback output k booted in memory with reason and 40 searchable docs.
-(def- fallback-ok ((o any) (k str) (reason str)) -> bool
+;; True when fallback output k booted in memory with reason, a message containing needle, and 40 searchable docs.
+(def- fallback-ok ((o any) (k str) (reason str) (needle str)) -> bool
   (let ((v (ov o k)))
     (and (j/json-false-p (va v 0)) (is-str (va v 1) "In-Memory Fallback") (is-str (va v 2) reason) (is-int (va v 3) 40)
-         (fixnump (va v 4)) (fx>= (va v 4) 1))))
+         (fixnump (va v 4)) (fx>= (va v 4) 1) (stringp (va v 5)) (s/contains (va v 5) needle))))
+
+;; True when stall-after-open run k fell back on its 30 ms deadline without waiting out the 400 ms stalled replies
+;; (under a CI-safe 250 ms of boot wall time), terminated the wedged Worker, and stayed in memory after them.
+(def- stall-ok ((o any) (k str)) -> bool
+  (let ((v (ov o k)))
+    (and (fallback-ok o k "timeout" "timed out after 30ms") (finite-ms-p (va v 6)) (f64< (numf (va v 6)) 250.0)
+         (j/json-true-p (va v 7)))))
+
+;; True when the two-Worker run fell back like a lone stall while shared Worker #1 stayed alive (never terminated)
+;; and its SDK handle stayed open.
+(def- two-workers-ok ((o any)) -> bool
+  (let ((v (ov o "fb-two")))
+    (and (stall-ok o "fb-two") (j/json-null-p (va v 8)) (j/json-false-p (va v 9)))))
 
 ;; Coordinator race and Worker fallback checks over decoded outputs o.
 (def- checks-races ((o any)) -> (list any)
   (list (cons "coord-p1" (equal (j/encode (ov o "coord-p1")) "[true,true,false,\"\"]"))
         (cons "coord-p2" (equal (j/encode (ov o "coord-p2")) "[true,false,\"vector\",5]"))
         (cons "fallback"
-              (and (fallback-ok o "fb-error" "handle-poisoned") (fallback-ok o "fb-messageerror" "handle-poisoned")
-                              (fallback-ok o "fb-hang" "timeout")
-                              (fallback-ok o "fb-fail-after-catalog" "quota-exceeded")))))
+              (and (fallback-ok o "fb-error" "handle-poisoned" "worker load failed")
+                   (fallback-ok o "fb-messageerror" "handle-poisoned" "worker load failed")
+                   (fallback-ok o "fb-hang" "timeout" "timed out after 120ms")
+                   (fallback-ok o "fb-fail-after-catalog" "quota-exceeded" "simulated quota")
+                   (fallback-ok o "fb-none" "opfs-unavailable" "Web Locks unavailable") (stall-ok o "fb-stall")
+                   (two-workers-ok o)))))
 
 ;; Serialize a controller toggleSeal invocation expression (on, optional payload text JSON) for "all".
 (def- toggle-inv ((on bool) (text str)) -> str
@@ -972,9 +1111,10 @@
 ;; Return the full ported scenario step program over the bundle in wd.
 (def- dsl-program ((wd str)) -> str
   (cat "{\"steps\":"
-       (ja (append (dsl-init wd) (dsl-integrity) (dsl-bridge) (dsl-cabi) (dsl-opfs) (dsl-search) (dsl-coordinator)
+       (ja (append (dsl-init wd) (dsl-buildtree) (dsl-integrity) (dsl-bridge) (dsl-cabi) (dsl-opfs) (dsl-search)
+                   (dsl-coordinator)
                    (dsl-notes) (dsl-bulk)
-                   (dsl-scale-bench) (dsl-reopen) (dsl-coalesce) (dsl-fetch-integrity)
+                   (dsl-scale-bench) (dsl-reopen) (dsl-coalesce) (dsl-fetch-integrity) (dsl-empty-src)
                    (dsl-max-lanes) (dsl-fallback) (dsl-seal-race wd)))
        "}"))
 
@@ -1078,9 +1218,14 @@
                 (and (code-is o "badbytes" ie) (j/json-false-p (ov o "has0")) (j/json-true-p (ov o "toctou"))
                                   (j/json-true-p (ov o "has1")) (code-is o "loaded-bad" ie)))
           (cons "manifest" (and (j/json-false-p (ov o "vm-ok")) (j/json-true-p (ov o "vm-bad"))))
+          (cons "build-tree" (let ((rv (ov o "refused")))
+                               (and (vecp rv) (fx= (len rv) 15) (all-protocol-p rv 0))))
           (cons "fetch" (equal (j/encode (ov o "fetch-int"))
                                (cat "[\"integrity-error\",\"integrity-error\",true,"
                                     "\"integrity-error\",\"integrity-error\"]")))
+          (cons "empty-src" (equal (j/encode (ov o "empty-src"))
+                                   (cat "[\"bad-argument\",\"unsupported-profile\",\"integrity-error\","
+                                        "\"integrity-error\"]")))
           (cons "revive" (equal (j/encode (ov o "rb")) "[\"string\",\"bigint\",42,\"object\",1]"))
           (cons "embed" (and (unit-l2-p (ov o "e1") 0 0.0) (embed-ref-ok (ov o "e2"))
                              (same-json (va (ov o "e34") 0) (va (ov o "e34") 1))))
