@@ -39,6 +39,7 @@
     ;; Takes a free record, links it at the head of its bucket and zeroes its header; returns its offset or -1.
     (def conn_new ((q (slice u8 mut)) (pip i64) (pport i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (and (= (load-u64 q K-H-CFREE) 0) (> (load-u64 q K-H-ZCNPEND) 0)) (call-leaf tx_reclaim q))
       (let ((nfree i64 (load-u64 q K-H-CFREE)))
         (if (or (<= nfree 0) (> nfree K-NCONN)) (progn (cnt! q K-S-CFULL) (return -1)))
         (set! nfree (- nfree 1))
@@ -102,8 +103,17 @@
         (put-u64! q (+ c K-CF-GEN) (+ (load-u64 q (+ c K-CF-GEN)) 1))
         (call-leaf rdy_set q (- idx 1))
         (call-leaf live_set q (- idx 1) 0)
-        (put-u16! q (+ K-CFREES (shl nfree 1)) (- idx 1))
-        (put-u64! q K-H-CFREE (+ nfree 1))
+        ;; Zero-copy TX: a slot whose ring bytes an in-flight ZC frame still references (K-CF-ZCINFL > 0) is
+        ;; quarantined (not reusable, so a new connection cannot overwrite bytes the device has yet to read) until
+        ;; zc_done sees its last frame complete and releases it. O(1).
+        (if (> (load-u64 q (+ c K-CF-ZCINFL)) 0)
+          (let ((np i64 (load-u64 q K-H-ZCNPEND)))
+            (if (>= np K-NCONN) (return (at q -1)))
+            (put-u64! q K-H-ZCNPEND (+ np 1))
+            (cnt! q K-S-ZCQUAR))
+          (progn
+            (put-u16! q (+ K-CFREES (shl nfree 1)) (- idx 1))
+            (put-u64! q K-H-CFREE (+ nfree 1))))
         (cnt! q K-S-CLOSE)
         (return 0)))
 
@@ -199,6 +209,8 @@
           (return 0))
         (if (< cw wnd) (set! wnd cw))
         (if (or (< sent 0) (> sent txlen)) (return (at q -1)))
+        ;; Nothing unsent and no close requested: no segment, FIN, SND.MAX or timer change can follow.
+        (if (and (= sent txlen) (= (bit-and fl K-FL-CLOSEREQ) 0)) (return 0))
         (while (and (< sent txlen) (< inflight wnd) (= finb 0))
           ;; One segment of at most the MSS, or (HOST_TSO4 with a large slot free) one TSO segment of up to
           ;; K-TSOMAX bytes (gso_size = MSS: a host that forwards it segments it at the MSS; a local receiver,
@@ -208,6 +220,12 @@
                            K-TSOMAX mss)))
             (if (> n lim) (set! n lim))
             (if (> n (- wnd inflight)) (set! n (- wnd inflight)))
+            ;; Zero-copy (TSO, longer than the MSS) segments never straddle the circular ring end: the stream wraps
+            ;; between two segments (the next starts at ring offset 0), counted as a two-span TX wrap like a copied
+            ;; straddling segment.
+            (if (and (!= (load-u64 q K-H-ZC) 0) (> n mss))
+              (let ((troom i64 (- K-CF-TXCAP (bit-and (+ (load-u64 q (+ c K-CF-TXOFF)) sent) 16383))))
+                (if (> n troom) (progn (set! n troom) (cnt! q K-S-TXWRAP)))))
             ;; Count an MSS-sized send that TSO would have carried had a large slot been free (an attempt: a full
             ;; TX ring may still defer it, and a later retry may find a slot).
             (if (and (= lim mss) (!= (bit-and (load-u64 q K-H-FEAT) K-F-TSO4) 0) (> (- txlen sent) mss)
@@ -234,7 +252,8 @@
                   (put-u64! q (+ c K-CF-FINSEQ) nxt)
                   (if (= st K-ST-ESTAB)
                     (put-u64! q (+ c K-CF-ST) (if (= (bit-and fl K-FL-PEERFIN) 0) K-ST-FINWAIT1 K-ST-LASTACK)))))
-              (put-u64! q (+ c K-CF-FLAGS) (bit-or fl (bit-or K-FL-FINSENT K-FL-FINEVER)))
+              ;; Fresh flags: the FIN's tx_alloc may have reclaimed a ZC completion (zc_done clears K-FL-ZCWAIT).
+              (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) (bit-or K-FL-FINSENT K-FL-FINEVER)))
               (set! nxt (call-leaf sadd nxt 1))
               (set! segs (+ segs 1)))))
         (put-u64! q (+ c K-CF-SNXT) nxt)
@@ -264,7 +283,10 @@
       (win! q c K-CS)
       (return (call-leaf tcp_emit q c (bit-or (shl K-TF-ACK 32) (load-u64 q (+ c K-CF-SMAX))) 0 0)))
 
-    ;; Drops `n` acknowledged bytes from the front of the circular response ring (O(1) offset bump, no copy).
+    ;; Drops `n` acknowledged bytes from the front of the circular response ring (O(1) offset bump, no copy). An
+    ;; ACK can never be refused, and resetting TXOFF to 0 on a full ACK is safe with zero-copy frames still in
+    ;; flight: every ring writer (aos_tcp_tx_claim / res_avail / reserve_ptr / write, tx_reserve) first passes
+    ;; zc_busy, so no byte of the ring, wherever TXOFF now points, is rewritten until those frames complete.
     (def tx_consume ((q (slice u8 mut)) (c i64) (n i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q c K-CS)
@@ -283,9 +305,11 @@
       (let ((txlen i64 (load-u64 q (+ c K-CF-TXLEN)))
             (off i64 (load-u64 q (+ c K-CF-TXOFF)))
             (b i64 (+ c K-CF-TXB)))
-        (if (or (< need 0) (> (+ txlen need) K-CF-TXCAP)) (return -2))
+        (if (or (< need 0) (> (+ txlen need) K-CF-TXCAP) (!= (call-leaf zc_busy q c) 0)) (return -2))
         (if (> (+ (+ off txlen) need) K-CF-TXCAP)
           (progn
+            ;; Compaction moves unacknowledged bytes, which zero-copy heads may still reference.
+            (if (and (> txlen 0) (!= (load-u64 q K-H-ZC) 0)) (return -2))
             (if (> txlen 0) (call-leaf copy_fwd q b (+ b off) txlen))
             (put-u64! q (+ c K-CF-TXOFF) 0)
             (set! off 0)))
@@ -328,12 +352,16 @@
                             (set! fl (bit-and fl (bit-not K-FL-NEEDACK)))
                             (put-u64! q (+ c K-CF-FLAGS) fl))))
                       (if (!= (bit-and fl K-FL-NEEDACK) 0)
-                        (if (= (call-leaf tcp_ack_now q c) 0)
-                          (progn
-                            (set! segs (+ segs 1))
-                            (set! fl (bit-and fl (bit-not K-FL-NEEDACK)))
-                            (put-u64! q (+ c K-CF-FLAGS) fl))
-                          (put-u64! q K-H-TXBLK 1))))
+                        (let ((ar i64 (call-leaf tcp_ack_now q c)))
+                          ;; The ACK's tx_alloc may have reclaimed a ZC completion (zc_done clears K-FL-ZCWAIT):
+                          ;; re-read the flags before any write-back.
+                          (set! fl (load-u64 q (+ c K-CF-FLAGS)))
+                          (if (= ar 0)
+                            (progn
+                              (set! segs (+ segs 1))
+                              (set! fl (bit-and fl (bit-not K-FL-NEEDACK)))
+                              (put-u64! q (+ c K-CF-FLAGS) fl))
+                            (put-u64! q K-H-TXBLK 1)))))
                     (if (!= (bit-and fl K-FL-TXWAIT) 0)
                       (progn
                         (put-u64! q (+ c K-CF-FLAGS) (bit-and fl (bit-not K-FL-TXWAIT)))
@@ -818,20 +846,44 @@
               (put-u64! q K-P-SEGLEN seglen)
               (return c))))))
 
+    ;; Header prediction (RFC 9293 3.10.7.4 fast path): an ESTABLISHED connection that has neither requested close
+    ;; nor seen the peer's FIN receives an in-order (SEG.SEQ = RCV.NXT) ACK segment without SYN/RST/FIN whose
+    ;; payload fits the receive window. Such a segment is acceptable, passes every pre-ACK check, cannot change
+    ;; state through the ACK (no FIN was ever sent) and is taken whole, so the generic acceptability, RST/SYN,
+    ;; trimming and clipping steps reduce to the ACK processing plus a direct append. Returns 1 when it applies.
+    (def tcp_fast_ok ((q (slice u8)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((fl i64 (load-u64 q K-P-A))
+            (cf i64 (load-u64 q (+ c K-CF-FLAGS)))
+            (rxlen i64 (load-u64 q (+ c K-CF-RXLEN))))
+        (return (if (and (= (load-u64 q (+ c K-CF-ST)) K-ST-ESTAB)
+                         (= (bit-and fl (bit-or (bit-or K-TF-SYN K-TF-RST) (bit-or K-TF-FIN K-TF-ACK))) K-TF-ACK)
+                         (= (bit-and cf (bit-or K-FL-CLOSEREQ K-FL-PEERFIN)) 0)
+                         (= (load-u64 q K-P-B) (load-u64 q (+ c K-CF-RNXT)))
+                         (>= rxlen 0) (<= (load-u64 q K-P-F) (- K-CF-RXCAP rxlen)))
+                  1 0))))
+
     ;; Decoupled AlienOS TCP connection receive (zero HTTP/KV/W4 calls): sets K-FL-NEEDACK and raises K-H-RDY
-    ;; on RX data or PEERFIN so ordinary Alien applications serve the stream asynchronously.
+    ;; on RX data or PEERFIN so ordinary Alien applications serve the stream asynchronously. Segments that pass
+    ;; tcp_fast_ok skip the generic pre-ACK checks and payload trimming.
     (def tcp_conn_rx_os ((q (slice u8 mut)) (c i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q c K-CS)
-      (let ((go i64 (if (= (load-u64 q (+ c K-CF-ST)) K-ST-SYNRCVD)
-                      (call-leaf tcp_synrcvd_rx q c)
-                      (call-leaf tcp_sync_rx q c))))
+      (let* ((fast i64 (call-leaf tcp_fast_ok q c))
+             (go i64 (if (= fast 1) 1
+                       (if (= (load-u64 q (+ c K-CF-ST)) K-ST-SYNRCVD)
+                         (call-leaf tcp_synrcvd_rx q c)
+                         (call-leaf tcp_sync_rx q c)))))
         (if (= go 0) (return 0))
         (let ((ar i64 (call-leaf tcp_ack_in q c (load-u64 q K-P-C) (load-u64 q K-P-B))))
           (if (= ar 2) (return 0))
           (if (< ar 0) (return (call-leaf tcp_ack_now q c))))
         (put-u64! q (+ c K-CF-LASTRX) (load-u64 q K-H-NOW))
-        (let* ((need-ack i64 (call-leaf tcp_data_rx q c))
+        (let* ((plen i64 (load-u64 q K-P-F))
+               (need-ack i64 (if (= fast 0) (call-leaf tcp_data_rx q c)
+                               (if (= plen 0) 0
+                                 (if (= (call-leaf tcp_take q c (load-u64 q K-P-E) plen) plen) 1 (at q -1)))))
                (st i64 (load-u64 q (+ c K-CF-ST)))
                (rxlen i64 (load-u64 q (+ c K-CF-RXLEN)))
                (fl i64 (load-u64 q (+ c K-CF-FLAGS)))

@@ -186,8 +186,16 @@
     (def ip_hdr_emit ((q (slice u8 mut)) (tb i64) (pmac i64) (pip i64) (tot i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q tb 2048)
-      (let ((mac i64 (load-u64 q K-H-MAC))
-            (ipid i64 (bit-and (+ (load-u64 q K-H-IPID) 1) 65535)))
+      ;; The header checksum is the RFC 1071 sum of exactly the ten 16-bit words stored below (the little-endian
+      ;; word view csum_add uses), formed from the stored values instead of re-reading the header.
+      (let* ((mac i64 (load-u64 q K-H-MAC))
+             (ipid i64 (bit-and (+ (load-u64 q K-H-IPID) 1) 65535))
+             (our-ip i64 (load-u64 q K-BP-IP))
+             (totw i64 (call-leaf bswap16 tot))
+             (idw i64 (call-leaf bswap16 ipid))
+             (sum i64 (+ (+ (+ 69 totw) (+ idw 64))
+                         (+ (+ (le-word 64 6) (bit-and our-ip 65535))
+                            (+ (bit-and (shr our-ip 16) 65535) (+ (bit-and pip 65535) (bit-and (shr pip 16) 65535)))))))
         (put-u64! q K-H-IPID ipid)
         (put-u64! q tb 0)
         (put-u32! q (+ tb 8) 0)
@@ -197,14 +205,13 @@
         (put-u16! q (+ tb 22) (shr mac 32))
         (put-u16! q (+ tb 24) 8)
         (put-u16! q (+ tb 26) 69)
-        (put-u16! q (+ tb 28) (call-leaf bswap16 tot))
-        (put-u16! q (+ tb 30) (call-leaf bswap16 ipid))
+        (put-u16! q (+ tb 28) totw)
+        (put-u16! q (+ tb 30) idw)
         (put-u16! q (+ tb 32) 64)
         (put-u16! q (+ tb 34) (le-word 64 6))
-        (put-u16! q (+ tb 36) 0)
-        (put-u32! q (+ tb 38) (load-u64 q K-BP-IP))
+        (put-u16! q (+ tb 36) (bit-xor (call-leaf csum_fold sum) 65535))
+        (put-u32! q (+ tb 38) our-ip)
         (put-u32! q (+ tb 42) pip)
-        (put-u16! q (+ tb 36) (bit-xor (call-leaf csum_fold (call-leaf csum_add q (+ tb 26) 20 0)) 65535))
         (return 0)))
 
     ;; Writes the TCP checksum of the `tl`-byte segment at tb+46 to peer `pip`.
@@ -216,12 +223,97 @@
         (put-u16! q (+ tb 62) (bit-xor (call-leaf csum_fold (call-leaf csum_add q (+ tb 46) tl ph)) 65535))
         (return 0)))
 
+    ;; Completion of TX descriptor `id` in zero-copy mode (called by tx_reclaim, O(1)). A ZC head (owner 1..K-NCONN)
+    ;; and its chained payload descriptor are restored to plain single-buffer descriptors (own 2 KiB slot, no
+    ;; VIRTQ_DESC_F_NEXT) and the owner's in-flight count drops; its last completion releases the slot to the free
+    ;; stack when the connection was closed meanwhile (quarantine, see conn_free) and otherwise wakes a writer that
+    ;; zc_busy refused. Returns payload id + 1 for tx_reclaim to free, or 0 when `id` was no ZC head.
+    (def zc_done ((q (slice u8 mut)) (id i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< id 0) (>= id K-Q)) (return (at q -1)))
+      (let ((own i64 (load-u16 q (+ K-ZCOWN (shl id 1))))
+            (pd1 i64 (load-u16 q (+ K-ZCTAIL (shl id 1))))
+            (base i64 (+ (load-u64 q K-BP-QGPA) K-TXB)))
+        (if (= own 0) (return 0))
+        (if (or (> own K-NCONN) (< pd1 1) (> pd1 K-Q)) (return (at q -1)))
+        (let* ((c i64 (+ K-CONN (* (- own 1) K-CS)))
+               (n i64 (load-u64 q (+ c K-CF-ZCINFL)))
+               (fl i64 (load-u64 q (+ c K-CF-FLAGS))))
+          (if (<= n 0) (return (at q -1)))
+          (put-u64! q (+ K-TXD (shl id 4)) (+ base (shl id K-BUFSH)))
+          (put-u16! q (+ (+ K-TXD (shl id 4)) 12) 0)
+          (put-u64! q (+ K-TXD (shl (- pd1 1) 4)) (+ base (shl (- pd1 1) K-BUFSH)))
+          (put-u16! q (+ K-ZCOWN (shl id 1)) 0)
+          (put-u16! q (+ K-ZCTAIL (shl id 1)) 0)
+          (put-u64! q (+ c K-CF-ZCINFL) (- n 1))
+          (if (= n 1)
+            (progn
+              (if (!= (bit-and fl K-FL-ZCWAIT) 0)
+                (let ((zw i64 (load-u64 q K-H-ZCWAIT)))
+                  ;; A marked waiter is always counted: an empty count is corrupted state (fail closed).
+                  (if (<= zw 0) (return (at q -1)))
+                  (put-u64! q (+ c K-CF-FLAGS) (bit-and fl (bit-not K-FL-ZCWAIT)))
+                  (put-u64! q K-H-ZCWAIT (- zw 1))
+                  (if (!= (load-u64 q (+ c K-CF-ST)) K-ST-FREE) (call-leaf rdy_set q (- own 1)))))
+              (if (= (load-u64 q (+ c K-CF-ST)) K-ST-FREE)
+                (let ((nf i64 (load-u64 q K-H-CFREE))
+                      (np i64 (load-u64 q K-H-ZCNPEND)))
+                  (if (or (>= nf K-NCONN) (<= np 0)) (return (at q -1)))
+                  (put-u16! q (+ K-CFREES (shl nf 1)) (- own 1))
+                  (put-u64! q K-H-CFREE (+ nf 1))
+                  (put-u64! q K-H-ZCNPEND (- np 1))))))
+          (return pd1))))
+
+    ;; Ring write gate of record `c`: bytes of its circular TX ring may still be read by the device while a ZC
+    ;; frame of it is in flight (K-CF-ZCINFL > 0), even after the peer acknowledged them (an early ACK, a TXOFF
+    ;; reset to 0 by tx_consume, or a ring wrap). Reclaims TX completions first; if frames remain in flight, marks the
+    ;; record K-FL-ZCWAIT (counted in K-H-ZCWAIT, which keeps TX completion interrupts and polling on) and returns 1:
+    ;; the caller refuses the write (backpressure) and zc_done wakes the record once the last frame completes.
+    ;; Returns 0 when writing is safe (always outside zero-copy mode).
+    (def zc_busy ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (if (or (= (load-u64 q K-H-ZC) 0) (= (load-u64 q (+ c K-CF-ZCINFL)) 0)) (return 0))
+      (call-leaf tx_reclaim q)
+      (let ((fl i64 (load-u64 q (+ c K-CF-FLAGS))))
+        (if (= (load-u64 q (+ c K-CF-ZCINFL)) 0) (return 0))
+        (if (= (bit-and fl K-FL-ZCWAIT) 0)
+          (progn
+            (put-u64! q (+ c K-CF-FLAGS) (bit-or fl K-FL-ZCWAIT))
+            (put-u64! q K-H-ZCWAIT (+ (load-u64 q K-H-ZCWAIT) 1))))
+        (return 1)))
+
+    ;; Zero-copy payload: chains head `id` (headers in its own slot) to payload descriptor `pd`, which points at the
+    ;; `plen` contiguous TX-ring bytes at q[po..], records connection index `ci` as the head's owner and counts the
+    ;; frame in the connection's K-CF-ZCINFL until zc_done sees the head complete.
+    (def tx_head_zc ((q (slice u8 mut)) (id i64) (pd i64) (po i64) (plen i64) (ci i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< id 0) (>= id K-Q) (< pd 0) (>= pd K-Q) (= pd id) (< ci 0) (>= ci K-NCONN) (<= plen 0)
+              (> plen K-CF-TXCAP) (< po K-CONN) (> po (- K-BIGB plen)) (!= (load-u16 q (+ K-ZCTAIL (shl id 1))) 0))
+        (return (at q -1)))
+      (let ((d i64 (+ K-TXD (shl id 4)))
+            (pdo i64 (+ K-TXD (shl pd 4)))
+            (zo i64 (+ (+ K-CONN (* ci K-CS)) K-CF-ZCINFL)))
+        (put-u64! q pdo (+ (load-u64 q K-BP-QGPA) po))
+        (put-u32! q (+ pdo 8) plen)
+        (put-u16! q (+ pdo 12) 0)
+        (put-u16! q (+ d 12) 1)
+        (put-u16! q (+ d 14) pd)
+        (put-u16! q (+ K-ZCTAIL (shl id 1)) (+ pd 1))
+        (put-u16! q (+ K-ZCOWN (shl id 1)) (+ ci 1))
+        (put-u64! q zo (+ (load-u64 q zo) 1))
+        (cnt! q K-S-ZCTX)
+        (cnt+! q K-S-TXB plen)
+        (return 0)))
+
     ;; Frames one TCP segment of record `c` (offset in q): `sf` = (flags << 32) | seq, and `plen` payload bytes
     ;; taken from the record's unacknowledged response stream at offset `doff`. SYN segments carry an MSS option.
     ;; With VIRTIO_NET_F_CSUM the virtio_net_hdr asks the device to complete the TCP checksum (the field holds the
     ;; pseudo-header sum); a payload longer than the peer MSS (HOST_TSO4 only, at most K-TSOMAX) goes out as one
-    ;; TCPv4 GSO segment in a large slot. Queues the TX descriptor; returns 0, -1 when the TX ring is full, or -2
-    ;; when a TSO segment finds no free large slot.
+    ;; TCPv4 GSO segment. In zero-copy mode (K-H-ZC) such a TSO payload contiguous in the TX ring is not copied: the
+    ;; head descriptor carries only the headers and chains a second descriptor pointing into the ring. Otherwise
+    ;; the payload is copied behind the headers (a TSO segment then needs a large slot). Queues the TX descriptor;
+    ;; returns 0, -1 when the TX ring is full, or -2 when a copied TSO segment finds no free large slot.
     (def tcp_emit ((q (slice u8 mut)) (c i64) (sf i64) (doff i64) (plen i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q c K-CS)
@@ -231,18 +323,24 @@
              (txlen i64 (load-u64 q (+ c K-CF-TXLEN)))
              (feat i64 (load-u64 q K-H-FEAT))
              (mss i64 (load-u64 q (+ c K-CF-MSS)))
-             (tso i64 (if (> plen mss) 1 0)))
+             (tso i64 (if (> plen mss) 1 0))
+             (pos i64 (bit-and (+ txoff doff) 16383))
+             (zc i64 (if (and (= tso 1) (!= (load-u64 q K-H-ZC) 0) (!= (bit-and feat K-F-CSUM) 0) (<= (+ pos plen) K-CF-TXCAP)) 1 0)))
         (if (or (< plen 0) (> plen (if (= (bit-and feat K-F-TSO4) 0) K-MSS K-TSOMAX)) (< doff 0)
                 (< txoff 0) (>= txoff K-CF-TXCAP) (< txlen 0) (> txlen K-CF-TXCAP) (> (+ doff plen) txlen)
                 (and (= tso 1) (or (= (bit-and feat K-F-TSO4) 0) (< mss K-MINMSS) (!= (bit-and flags K-TF-SYN) 0))))
           (return (at q -1)))
         (let ((id i64 (call-leaf tx_alloc q)))
           (if (< id 0) (return -1))
-          (let ((tb i64 (if (= tso 0) (+ K-TXB (shl id K-BUFSH)) (call-leaf big_attach q id))))
+          ;; A ZC frame needs a second descriptor; without one the payload is copied (large slot for TSO).
+          (let* ((pd i64 (if (= zc 1) (call-leaf tx_alloc q) -1))
+                 (zcf i64 (if (>= pd 0) 1 0))
+                 (tb i64 (if (or (= tso 0) (= zcf 1)) (+ K-TXB (shl id K-BUFSH)) (call-leaf big_attach q id))))
             (if (< tb 0) (progn (call-leaf tx_unalloc q id) (return -2)))
             (let* ((thl i64 (if (= (bit-and flags K-TF-SYN) 0) 20 24))
                    (pip i64 (load-u64 q (+ c K-CF-PIP)))
-                   (space i64 (call-leaf rcv_wnd q c)))
+                   (space i64 (call-leaf rcv_wnd q c))
+                   (ring i64 (+ c K-CF-TXB)))
               (win! q tb 2048)
               (call-leaf ip_hdr_emit q tb (load-u64 q (+ c K-CF-PMAC)) pip (+ (+ 20 thl) plen))
               (put-u16! q (+ tb 46) (load-u64 q K-H-PORTBE))
@@ -255,16 +353,18 @@
               (put-u16! q (+ tb 60) (call-leaf bswap16 space))
               (put-u32! q (+ tb 62) 0)
               (if (= thl 24) (put-u32! q (+ tb 66) (le-word 2 4 5 180)))
-              (if (> plen 0)
-                (let* ((pos i64 (bit-and (+ txoff doff) 16383))
-                       (tail-room i64 (- K-CF-TXCAP pos))
-                       (p1 i64 (if (< plen tail-room) plen tail-room))
-                       (dst i64 (+ (+ tb 46) thl)))
-                  (call-leaf copy_fwd q dst (+ (+ c K-CF-TXB) pos) p1)
-                  (if (> plen p1)
-                    (progn
-                      (call-leaf copy_fwd q (+ dst p1) (+ c K-CF-TXB) (- plen p1))
-                      (cnt! q K-S-TXWRAP)))))
+              (if (= zcf 1)
+                (call-leaf tx_head_zc q id pd (+ ring pos) plen (load-u64 q (+ c K-CF-IDX)))
+                (progn
+                  (if (> plen 0)
+                    (let* ((tail-room i64 (- K-CF-TXCAP pos))
+                           (p1 i64 (if (< plen tail-room) plen tail-room))
+                           (dst i64 (+ (+ tb 46) thl)))
+                      (call-leaf copy_fwd q dst (+ ring pos) p1)
+                      (if (> plen p1)
+                        (progn
+                          (call-leaf copy_fwd q (+ dst p1) ring (- plen p1))
+                          (cnt! q K-S-TXWRAP)))))))
               (if (= (bit-and feat K-F-CSUM) 0)
                 (call-leaf tcp_csum_put q tb pip (+ thl plen))
                 (progn
@@ -279,7 +379,7 @@
                   (put-u16! q (+ tb 62) (call-leaf csum_fold (call-leaf tcp_pseudo (load-u64 q K-BP-IP) pip (+ thl plen))))
                   (cnt! q K-S-TXOFF)))
               (if (= tso 1) (progn (cnt! q K-S-TSO) (cnt+! q K-S-TSOB plen)))
-              (return (call-leaf tx_queue q id (+ 12 (+ 34 (+ thl plen))))))))))
+              (return (call-leaf tx_queue q id (+ 12 (+ 34 (+ thl (if (= zcf 1) 0 plen)))))))))))
 
     ;; Replies with RST to a segment that matches no connection (RFC 9293 3.10.7.1), built from the RX frame
     ;; at rb with the TCP header at th: seq = SEG.ACK if ACK was set, else seq 0 + ACK = SEG.SEQ + SEG.LEN.

@@ -434,7 +434,11 @@
     (let ((r (collect-obj-globals (car objs) vas bss-cur gmap 0)))
       (collect-all-globals (cdr objs) vas (at r 0) (at r 1)))))
 
-;; Collect named local symbols from one object for output .symtab emission.
+;; Keep only local symbols required by VMM validation (alienos_pal_ctx / uk_fatal_ret); still validate all spans.
+(def- keep-local-sym-p ((nm str)) -> bool
+  (or (s/ends-with nm "alienos_pal_ctx") (equal nm "uk_fatal_ret")))
+
+;; Validate all named local symbols from one object and retain only VMM-required locals in output .symtab.
 (def- collect-obj-locals ((obj ObjFile) (vas (vec int)) (i i64) (acc (list OutSym))) -> (list OutSym)
   (let ((syms (objfile-syms obj))
         (secs (objfile-secs obj)))
@@ -450,7 +454,7 @@
            (collect-obj-locals obj vas (+ i 1) acc))
           ((= shndx 65521)
            (collect-obj-locals obj vas (+ i 1)
-             (cons (make-outsym nm 0 stype 65521 (insym-val sy) (insym-size sy) nil) acc)))
+             (if (keep-local-sym-p nm) (cons (make-outsym nm 0 stype 65521 (insym-val sy) (insym-size sy) nil) acc) acc)))
           ((< shndx (len secs))
            (let* ((sc (at secs shndx))
                   (bkt (insec-bucket sc))
@@ -461,9 +465,11 @@
                (progn
                  (chk-sym-span sc sv sz nm "local symbol")
                  (collect-obj-locals obj vas (+ i 1)
-                   (cons (make-outsym nm 0 stype (bucket-shndx bkt)
-                           (+ (bucket-va bkt vas) (+ (insec-out-off sc) sv)) sz nil)
-                         acc))))))
+                   (if (keep-local-sym-p nm)
+                     (cons (make-outsym nm 0 stype (bucket-shndx bkt)
+                             (+ (bucket-va bkt vas) (+ (insec-out-off sc) sv)) sz nil)
+                           acc)
+                     acc))))))
           (t (collect-obj-locals obj vas (+ i 1) acc)))))))
 
 ;; Collect named local symbols across all input objects.

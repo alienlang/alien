@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Pinned apples-to-apples web benchmark (Wave 3): real ordinary GC-managed AlienWeb (`lib/web/h1.aln` + shared
+;;; Pinned apples-to-apples web benchmark (Wave 4): real ordinary GC-managed AlienWeb (`lib/web/h1.aln` + shared
 ;;; `bench/web/bench_web_handlers.aln` compiled with `--target x86-64-alienos --lib`) running on top of the
 ;;; freestanding Typed Alien-S AlienOS Ring-0 kernel (`/dev/kvm` + `vhost-net` + AlienNet TCP/IP, `aw-*` arms),
 ;;; plus Wave 2's pure Typed Alien-S ceiling reference (`uk-*`), Linux TCP loopback (`alienweb-*`, `c-*`, `go-4`,
@@ -10,6 +10,7 @@
 ;;; Usage from the repository root:
 ;;;   run_uk_web_bench.aln [--rounds N] [--quick] [--srv-cpus A,B,C,D] [--vhost-cpus E,F,G,H]
 ;;;                        [--lg-cpus I,J,...] [--arms a,b,...] [--out-json PATH]
+;;;   run_uk_web_bench.aln --cpu-mask LIST    (prints the load generator's hex `--cpu-mask` for a CPU list)
 
 (import sh :as sh)
 (import str :as s)
@@ -115,6 +116,60 @@
 ;; Pushes lo..hi (as strings) onto acc in reverse.
 (def- push-range ((lo i64) (hi i64) (acc (list str))) -> (list str)
   (if (> lo hi) acc (push-range (+ lo 1) hi (cons (str lo) acc))))
+
+;; ---------------------------------------------------------------------------------------------------------
+;; Server pinning: the load generator takes a ready-made `--cpu-mask=<hex>` (no CPU-list parsing in Go, no
+;; taskset(1) exec hop), so every arm's server is pinned the same way.
+
+;; Highest CPU id a mask may name (the load generator hands sched_setaffinity a 1024-CPU mask).
+(def- max-cpu () -> i64 1023)
+
+;; Lowercase hex sched_setaffinity mask of a CPU list ("0-3,64,71"): CPU i is bit (i & 7) of byte i >> 3, padded
+;; to whole 64-bit words. Raises on an empty list, a non-decimal or inverted entry, or a CPU above max-cpu.
+(def- cpu-mask-hex ((cl str)) -> str
+  (let ((rs (cpu-ranges (s/split-char cl 44) nil)))
+    (if (null rs) (error (cat "empty CPU list: " cl)))
+    (let ((n (fx* 8 (fx+ (fxshr (ranges-max rs 0) 6) 1))))
+      (mask-hex (set-ranges rs (u8-vec-make n 0)) 0 n (strbuf-new (fx* 2 n))))))
+
+;; (lo hi) pairs of "a" / "a-b" CPU list entries; raises on a malformed entry.
+(def- cpu-ranges ((xs (list str)) (acc (list any))) -> (list any)
+  (if (null xs) acc
+    (let* ((x (car xs))
+           (d (string-find x "-" 0))
+           (lo (s/parse-uint (if (< d 0) x (sub x 0 d))))
+           (hi (s/parse-uint (if (< d 0) x (sub x (+ d 1) (len x))))))
+      (if (or (null lo) (null hi) (> lo hi) (> hi (max-cpu))) (error (cat "bad CPU list entry: " x)))
+      (cpu-ranges (cdr xs) (cons (list lo hi) acc)))))
+
+;; Highest CPU of the ranges.
+(def- ranges-max ((rs (list any)) (m i64)) -> i64
+  (if (null rs) m (ranges-max (cdr rs) (if (> (nth 1 (car rs)) m) (nth 1 (car rs)) m))))
+
+;; Sets the bits of every range in mask v.
+(def- set-ranges ((rs (list any)) (v !u8-vec)) -> !u8-vec
+  (if (null rs) v (set-ranges (cdr rs) (set-bits v (nth 0 (car rs)) (nth 1 (car rs))))))
+
+;; Sets bits c..hi of mask v.
+(def- set-bits ((v !u8-vec) (c i64) (hi i64)) -> !u8-vec
+  (if (fx> c hi) v
+    (let ((b (u8-vec-ref v (fxshr c 3))))
+      (set-bits (u8-vec-set v (fxshr c 3) (fxor b (fxshl 1 (fxand c 7)))) (fx+ c 1) hi))))
+
+;; Lowercase hex digit of a nibble.
+(def- hex-digit ((d i64)) -> i64
+  (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))
+
+;; Lowercase hex of mask bytes v[i..n), byte 0 first.
+(def- mask-hex ((v !u8-vec) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (let ((b (u8-vec-ref v i)))
+      (mask-hex v (fx+ i 1) n
+                (strbuf-push-byte! (strbuf-push-byte! out (hex-digit (fxshr b 4))) (hex-digit (fxand b 15)))))))
+
+;; Load generator argument pinning the server to CPU list cl.
+(def- pin-arg ((cl str)) -> str
+  (cat "--cpu-mask=" (cpu-mask-hex cl)))
 
 ;; True when every element of xs occurs in ys.
 (def- subset-p ((xs (list str)) (ys (list str))) -> bool
@@ -302,19 +357,28 @@
 (def- veth-arm-p ((arm str)) -> bool
   (s/contains arm "-veth-"))
 
-;; uk_vmm argv for Wave 3 `uk_alienweb.elf` (`aw-*` arms).
+;; uk_vmm argv for Wave 3 `uk_alienweb.elf` (`aw-*` arms). Poll arms whose vhost workers share a core (`vpins`
+;; repeats a CPU) get busyloop 0: busy-polling workers on one core would only starve each other.
 (def- aw-cmd ((work str) (cpus i64) (queues i64) (mode str) (amode str) (pins str) (vpins str) (allowed str)
               (extra (list str))) -> (list (? str)) (!fs-ro !exec)
-  (append (list "taskset" "-c" allowed (cat work "/uk_vmm") "--kernel" (cat work "/uk_alienweb.elf")
+  (append (list (pin-arg allowed) (cat work "/uk_vmm") "--kernel" (cat work "/uk_alienweb.elf")
                 "--cpus" (str cpus) "--queues" (str queues) "--tap" "tap0" "--ip" (guest-ip) "--port" (str (port))
                 "--mode" mode "--app-mode" amode "--pin" pins "--vhost-pin" vpins
-                "--busyloop-us" (if (equal mode "poll") (busyloop-us) "0"))
+                "--busyloop-us" (if (and (equal mode "poll") (distinct-p (csv vpins))) (busyloop-us) "0"))
           extra))
+
+;; `n` copies of CPU `c` joined by commas (one vhost core driving n queues).
+(def- rep-cpu ((c str) (n i64)) -> str
+  (string-join (rep-cpu-loop c n nil) ","))
+
+;; Helper loop for rep-cpu.
+(def- rep-cpu-loop ((c str) (n i64) (acc (list str))) -> (list str)
+  (if (<= n 0) acc (rep-cpu-loop c (- n 1) (cons c acc))))
 
 ;; uk_vmm argv for Wave 2 `uk_guest.bin` (`uk-*` ceiling reference arms).
 (def- uk-cmd ((work str) (cpus i64) (mode str) (pins str) (vpins str) (allowed str) (extra (list str)))
   -> (list (? str)) (!fs-ro !exec)
-  (append (list "taskset" "-c" allowed (cat work "/uk_vmm") "--kernel" (cat work "/uk_guest.bin")
+  (append (list (pin-arg allowed) (cat work "/uk_vmm") "--kernel" (cat work "/uk_guest.bin")
                 "--entry-off" (s/trim (read-file (cat work "/uk_guest.entry"))) "--cpus" (str cpus)
                 "--tap" "tap0" "--ip" (guest-ip) "--port" (str (port)) "--mode" mode "--pin" pins "--vhost-pin" vpins
                 "--busyloop-us" (if (equal mode "poll") (busyloop-us) "0"))
@@ -334,7 +398,8 @@
     ((member arm (list "aw-2v-halt-2c" "aw-1v-poll-2c" "uk-1v-poll" "uk-1v-halt" "uk-2v-halt-2c"
                        "alienweb-2" "alienweb-veth-2" "c-2" "c-veth-2"))
      2)
-    ((member arm (list "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "uk-4v-poll" "uk-4v-poll-hash"
+    ((member arm (list "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "aw-6v2h-poll-8c" "aw-7v1h-poll-8c"
+                       "uk-4v-poll" "uk-4v-poll-hash"
                        "uk-8v-halt-8c" "alienweb-8" "alienweb-veth-8" "c-8" "c-veth-8"))
      8)
     (t 4)))
@@ -373,6 +438,15 @@
       ((equal arm "aw-8v-halt-8c") (aw-cmd work 8 8 "halt" amode cl cl cl nil))
       ((equal arm "aw-2v6q-poll-8c")
        (aw-cmd work 2 6 "poll" amode (string-join (take-n cpus 2) ",") (string-join (drop-n cpus 2) ",") cl nil))
+      ;; Asymmetric vCPU:vhost poll layouts: N polling vCPUs (zero HLT exits) plus fewer dedicated vhost cores, each
+      ;; driving several TAP queues.
+      ((equal arm "aw-3v1h-poll-4c")
+       (aw-cmd work 3 3 "poll" amode (string-join (take-n cpus 3) ",") (rep-cpu (nth 3 cpus) 3) cl nil))
+      ((equal arm "aw-6v2h-poll-8c")
+       (aw-cmd work 6 6 "poll" amode (string-join (take-n cpus 6) ",")
+               (cat (rep-cpu (nth 6 cpus) 3) "," (rep-cpu (nth 7 cpus) 3)) cl nil))
+      ((equal arm "aw-7v1h-poll-8c")
+       (aw-cmd work 7 7 "poll" amode (string-join (take-n cpus 7) ",") (rep-cpu (nth 7 cpus) 7) cl nil))
       ((equal arm "uk-1v-halt-1c") (uk-cmd work 1 "halt" (nth 0 cpus) (nth 0 cpus) cl nil))
       ((equal arm "uk-1v-halt-1c-nooff") (uk-cmd work 1 "halt" (nth 0 cpus) (nth 0 cpus) cl (list "--offload" "0")))
       ((equal arm "uk-1v-poll") (uk-cmd work 1 "poll" (nth 0 cpus) (nth 1 cpus) cl nil))
@@ -386,25 +460,25 @@
        (uk-cmd work 4 "poll" (string-join sc ",") (string-join vc ",") cl (list "--steer" "hash")))
       ((equal arm "uk-8v-halt-8c") (uk-cmd work 8 "halt" cl cl cl nil))
       ((s/starts-with arm "alienweb-veth-")
-       (list (cat "--env=ALIEN_ACR_WORKERS=" n) "nsenter" "-t" nsp "-n" "taskset" "-c" cl
+       (list (cat "--env=ALIEN_ACR_WORKERS=" n) (pin-arg cl) "nsenter" "-t" nsp "-n"
              (cat work "/bench_web_alien") "--" amode p "--bind-any"))
       ((s/starts-with arm "alienweb-")
-       (list (cat "--env=ALIEN_ACR_WORKERS=" n) "taskset" "-c" cl (cat work "/bench_web_alien") "--" amode p))
+       (list (cat "--env=ALIEN_ACR_WORKERS=" n) (pin-arg cl) (cat work "/bench_web_alien") "--" amode p))
       ((s/starts-with arm "c-veth-")
-       (list (cat "--env=BENCH_BIND_ADDR=" (veth-ip)) "nsenter" "-t" nsp "-n" "taskset" "-c" cl
+       (list (cat "--env=BENCH_BIND_ADDR=" (veth-ip)) (pin-arg cl) "nsenter" "-t" nsp "-n"
              (cat work "/bench_web_c") "http" p n))
-      ((s/starts-with arm "c-") (list "taskset" "-c" cl (cat work "/bench_web_c") "http" p n))
-      ((equal arm "go-4") (list "--env=GOMAXPROCS=4" "taskset" "-c" cl (cat work "/bench_web_go") "http" p))
-      ((equal arm "node-4") (list "taskset" "-c" cl (sh/which "node") "bench/web/bench_web_node.mjs" "http" p))
+      ((s/starts-with arm "c-") (list (pin-arg cl) (cat work "/bench_web_c") "http" p n))
+      ((equal arm "go-4") (list "--env=GOMAXPROCS=4" (pin-arg cl) (cat work "/bench_web_go") "http" p))
+      ((equal arm "node-4") (list (pin-arg cl) (sh/which "node") "bench/web/bench_web_node.mjs" "http" p))
       (t (error (cat "unknown arm " arm))))))
 
-;; Default Wave 3 arms, grouped by reserved host cores (1, 2, 4, 8).
+;; Default Wave 4 arms, grouped by reserved host cores (1, 2, 4, 8).
 (def- default-arms () -> (list str)
   (list "aw-1v-halt-1c" "aw-1v-halt-1c-nopf" "uk-1v-halt-1c" "alienweb-1" "alienweb-veth-1" "c-1" "c-veth-1"
         "aw-2v-halt-2c" "aw-1v-poll-2c" "uk-2v-halt-2c" "alienweb-2" "alienweb-veth-2" "c-2" "c-veth-2"
-        "aw-2v-poll-4c" "aw-4v-halt-4c" "aw-1v3q-poll-4c" "uk-2v-poll" "uk-4v-halt"
+        "aw-2v-poll-4c" "aw-4v-halt-4c" "aw-1v3q-poll-4c" "aw-3v1h-poll-4c" "uk-2v-poll" "uk-4v-halt"
         "alienweb-4" "alienweb-veth-4" "c-4" "c-veth-4" "go-4" "node-4"
-        "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "uk-4v-poll" "uk-8v-halt-8c"
+        "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "aw-6v2h-poll-8c" "aw-7v1h-poll-8c" "uk-4v-poll" "uk-8v-halt-8c"
         "alienweb-8" "alienweb-veth-8" "c-8" "c-veth-8"))
 
 ;; Workload request budget: (clients reqs-per-client ready-path).
@@ -813,6 +887,7 @@
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
   (let ((args (cdr (sys-argv))))
     (cond
+      ((and (pairp args) (equal (car args) "--cpu-mask")) (print (cpu-mask-hex (opt args "--cpu-mask" ""))) 0)
       ((not (and (sh/exists-p "/dev/kvm") (sh/exists-p "/dev/vhost-net") (sh/exists-p "/dev/net/tun")))
        (print "[SKIP] uk_web bench: /dev/kvm, /dev/vhost-net or /dev/net/tun missing") 0)
       ((not (and (sh/which "go") (sh/which "gcc") (sh/which "unshare") (sh/which "ip") (sh/which "taskset")
