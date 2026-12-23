@@ -498,16 +498,37 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
     if (nc <= 0 || !st->cu.cuStreamSynchronize) return true;
     rt_nccl_p2p_resolve(st);
     int64_t timeout = meta[2];
+    if (timeout <= 0) timeout = 5000;
+    if (teardown && !g_nccl_p2p.cuStreamQuery && (g_rt_teardown_deadline_ms > 0 || g_rt_sync_comm_budget_ms != 0)) {
+        g_rt_sync_comm_status = 2;
+        st->poisoned = true;
+        return false;
+    }
     if (!g_nccl_p2p.cuStreamQuery || (!teardown && meta[1] == 0)) {
         for (int64_t i = 0; i < nc; ++i)
             if (!rt_streams_sync_handle(st, cstreams[i], NULL, NULL, 0)) return false;
         return true;
     }
     const char *ov = getenv("ALIEN_ML_NCCL_TIMEOUT_MS");
-    if (ov && ov[0])
+    int64_t hard_cap = (teardown && g_rt_sync_comm_budget_ms != 0) ? g_rt_sync_comm_budget_ms : 0;
+    if (hard_cap < 0) {
+        g_rt_sync_comm_status = 2;
+        st->poisoned = true;
+        return false;
+    }
+    if (hard_cap > 0) {
+        timeout = hard_cap;
+    } else if (ov && ov[0]) {
         timeout = stm_as_parse_timeout_ms((const uint8_t *)ov, (int64_t)strlen(ov), teardown ? 1 : 0, timeout);
+    }
+    int64_t cap_t0 = dist_now_ms();
+    int64_t grace_ms = (hard_cap <= 1) ? 0 : (hard_cap >= 200 ? hard_cap / 5 : hard_cap / 2);
+    if (hard_cap > 1 && grace_ms < 1) grace_ms = 1;
     for (int phase = 0; phase < 2; ++phase) {
-        int64_t max_wait = phase == 0 ? timeout : 10000, started = dist_now_ms();
+        int64_t max_wait = hard_cap > 0 ? (phase == 0 ? (hard_cap - grace_ms) : (hard_cap - (dist_now_ms() - cap_t0)))
+                                        : (phase == 0 ? timeout : 10000);
+        int64_t started = dist_now_ms();
+        if (hard_cap > 0 && phase == 1 && max_wait <= 0) break;
         for (;;) {
             bool all_done = true;
             for (int64_t i = 0; all_done && i < nc; ++i) {
@@ -518,7 +539,10 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
                 }
                 if (q != CUDA_SUCCESS) all_done = false;
             }
-            if (all_done) return true;
+            if (all_done) {
+                if (phase == 1 && hard_cap > 0) g_rt_sync_comm_status = 1;
+                return true;
+            }
             if (max_wait > 0 && dist_now_ms() - started >= max_wait) break;
             struct timespec sl = {0, 100000L};
             nanosleep(&sl, NULL);
@@ -528,6 +552,7 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
             for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i)
                 if ((meta[3] & (1LL << i)) != 0) rt_nccl_abort_comm(&g_dist_groups[i]);
     }
+    if (hard_cap > 0) g_rt_sync_comm_status = 2;
     st->poisoned = true;
     return false;
 }
@@ -571,6 +596,27 @@ static CUresult rt_streams_wait_event(RtState *st, CUstream stream, CUevent ev) 
 static bool rt_streams_sync_copy(RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded || !st->streams_state) return true;
     RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
+    if (!ss->h2d_stream && !ss->d2h_stream) return true;
+    if (g_rt_teardown_deadline_ms > 0 || g_rt_sync_comm_budget_ms != 0) {
+        rt_nccl_p2p_resolve(st);
+        CUstream cs[2] = {ss->h2d_stream, ss->d2h_stream};
+        for (int i = 0; i < 2; ++i) {
+            if (!cs[i]) continue;
+            int64_t rem = g_rt_teardown_deadline_ms > 0 ? (g_rt_teardown_deadline_ms - dist_now_ms())
+                                                        : g_rt_sync_comm_budget_ms;
+            if (!g_nccl_p2p.cuStreamQuery || rem <= 0 || rt_p2p_poll_cu(cs[i], NULL, rem, 1, NULL, NULL) != 0) {
+                g_rt_sync_comm_status = 2;
+                st->poisoned = true;
+                return false;
+            }
+            if (st->cu.async_dma_pending && st->cu.async_dma_stream == cs[i]) {
+                st->cu.async_dma_pending = false;
+                st->cu.async_dma_stream = NULL;
+            }
+            st->cuda_syncs++;
+        }
+        return true;
+    }
     return (!ss->h2d_stream || rt_streams_sync_handle(st, ss->h2d_stream, NULL, NULL, 0)) &&
            (!ss->d2h_stream || rt_streams_sync_handle(st, ss->d2h_stream, NULL, NULL, 0));
 }
@@ -578,8 +624,8 @@ static bool rt_streams_sync_copy(RtState *st) {
 /* Drains async collectives and copy streams before a group or session is destroyed. */
 static void rt_cuda_streams_sync_comm(RtState *st) {
     if (!st || st->cu.is_capturing || st->cu.capture_stuck) return;
-    (void)rt_streams_wait_comm(st, true);
-    (void)rt_streams_sync_copy(st);
+    bool ok = rt_streams_wait_comm(st, true);
+    if (ok && !st->poisoned && g_rt_sync_comm_status == 0) (void)rt_streams_sync_copy(st);
 }
 
 /* Drains every stream before a graph changes ownership of buffers. Check the bounded
