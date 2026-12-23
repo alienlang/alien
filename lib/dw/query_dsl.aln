@@ -204,21 +204,21 @@
             (vec ctx1 (dw-col-get-i32-vec kc) k-bm (dw-col-get-f64-vec ac) a-bm (c/dwchunk-rows ch)
                  (and ir1 (null k-bm) (null a-bm))))))))
 
-  ;; Zone-map proven in-range DirectArray inner loop: 7 GPR params, 2x unrolled, affine FBIP in-place, O(1) Wasm32 stack.
+  ;; Zone-map proven in-range DirectArray inner loop: 7 GPR params, 2x unrolled, untagged u64 cnts (0 mul.ovf!), O(1) stack.
   (def- qdg-chunk-in ((ctx (tuple (pvec c/DwStripe) i64 i64 (pvec c/DwChunk) i64 i64 i64 i64 i64 str))
                       (kv i32-vec) (av f64-vec) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
     (cond
       ((fx<= (fx+ i 2) n)
        (let* ((g0 (i32-vec-ref kv i))
               (g1 (i32-vec-ref kv (fx+ i 1)))
-              ((c1 !i64-vec) (i64-vec-set cnts g0 (fx+ (i64-vec-ref cnts g0) 1)))
+              ((c1 !i64-vec) (i64-vec-set cnts g0 (u64->i64 (u64+ (u64 (i64-vec-ref cnts g0)) 1))))
               ((s1 !f64-vec) (f64-vec-set sums g0 (f64+ (f64-vec-ref sums g0) (f64-vec-ref av i))))
-              ((c2 !i64-vec) (i64-vec-set c1 g1 (fx+ (i64-vec-ref c1 g1) 1)))
+              ((c2 !i64-vec) (i64-vec-set c1 g1 (u64->i64 (u64+ (u64 (i64-vec-ref c1 g1)) 1))))
               ((s2 !f64-vec) (f64-vec-set s1 g1 (f64+ (f64-vec-ref s1 g1) (f64-vec-ref av (fx+ i 1))))))
          (qdg-chunk-in ctx kv av (fx+ i 2) n c2 s2)))
       ((fx< i n)
        (let* ((g (i32-vec-ref kv i))
-              ((c1 !i64-vec) (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) 1)))
+              ((c1 !i64-vec) (i64-vec-set cnts g (u64->i64 (u64+ (u64 (i64-vec-ref cnts g)) 1))))
               ((s1 !f64-vec) (f64-vec-set sums g (f64+ (f64-vec-ref sums g) (f64-vec-ref av i)))))
          (qdg-chunk-in ctx kv av (fx+ i 1) n c1 s1)))
       (t
