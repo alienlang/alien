@@ -1907,19 +1907,20 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Public Theorems:** 38
   - **Total Theorems:** 71
   - **Make Target / Notes:** `make verify-x509-checked` (also run by `make verify` and `make check`;
-    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 125 production roots from
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of 129 roots from
     [`lib/x509_checked.aln`](../lib/x509_checked.aln) via
     [`check-x509-extraction.aln`](../bench/verify/x509_checked/check-x509-extraction.aln), Init-only Lean
-    4.36.0 proofs (22 public / 55 total in `X509CheckedProof.lean` plus 16 extracted `*_spec` theorems in
+    4.36.0 proofs (22 public / 55 total in `X509CheckedProof.lean` plus 16 `*_spec` proofs in
     `X509CheckedExtracted.lean`). **Universal theorems:** metadata init/clearing, `flags` `0..7` bounds, DER
     length, universal-tag (forbidding X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`,
-    and primitive `0x10`/`0x11`), and schema-less DER primitive content non-malleability (BOOLEAN
+    and primitive `0x08`/`0x0B`/`0x10`/`0x11`/`0x1D`), and DER primitive checks (BOOLEAN
     `0x00`/`0xFF`, minimal INTEGER & ENUMERATED `0x0A`, BIT STRING, NULL, OID, RELATIVE-OID `0x0D`, RFC 3629
     non-NUL UTF8String, NumericString `0x12`, X.680 PrintableString, ITU-T T.61 TeletexString `0x14`
     repertoire with diacritic+base pairing rejecting unassigned `0x23`/NUL/DEL/C1/`0xFF`, IA5/Visible
     strings, BMPString `0x1E` non-NUL/non-surrogate UTF-16BE scalars, and UniversalString `0x1C`
-    non-NUL/non-surrogate UCS-4 scalars `<= U+10FFFF`; schema-dependent open-type `SET OF` order inside
-    opaque `0x31` and fractional time syntax require schema knowledge and are outside schema-less checking),
+    non-NUL/non-surrogate UCS-4 scalars `<= U+10FFFF`, legacy string NUL rejection, DER UTCTime
+    and GeneralizedTime including canonical fractions; schema-dependent `SET OF` order inside
+    opaque `0x31` remains outside schema-less checking),
     undersized-meta rejection, reused-metadata overwrite independence, explicit v1 `[0] 0` &
     `FLAG-REQUIRE-V3` rejection `-6`, byte-exact `tbs.signature == outer.signatureAlgorithm`
     algorithm-substitution impossibility `-7`, structural `O(n)` DER `Name` RDN `SET OF` X.690 Section 11.6
@@ -1929,8 +1930,14 @@ promotion into `.github/workflows/multi-target.yml`).
     unique-ID version gating `-8`, strict positive `<= 20`-octet DER serial numbers `-9`, RFC 5280
     `Validity` calendar/leap-year & `notBefore <= notAfter` chronological enforcement `-10`,
     `BasicConstraints` DER default & `pathLen` coherence `-12`, canonical X.690 Section 11.2.2 `KeyUsage`
-    NamedBitList bits `0..8` & `keyCertSign`/`pathLen` coherence `-13`, fail-closed critical extensions
-    recognizing and validating only `{BasicConstraints, KeyUsage, SAN, EKU}` `-14`, deep DER `GeneralName`
+    NamedBitList bits `0..8`, `keyCertSign` requiring critical CA `BasicConstraints` and
+    `pathLen` requiring `keyCertSign` (`-13`), preservation of CA/pathLen and BC criticality
+    through KeyUsage, SAN, EKU and unknown extensions, and rejection of critical extensions
+    outside `{BasicConstraints, KeyUsage, SAN, EKU}` (`-14`). Unknown non-critical extensions
+    require one outer canonical DER TLV (short tag or 1..4 base-128 high-tag octets).
+    Constructed contents are opaque. Truncation returns `-2`, non-canonical length `-3`,
+    invalid tags, trailing bytes or invalid checked primitives `-12`.
+    Other universal results include deep DER `GeneralName`
     checks (rejecting constructed `0xA2`/`0xA7`, validating `directoryName` via `validate-name`, `otherName`
     OID+`[0]` with schema-less primitive checks, `ediPartyName` optional `[0]`+mandatory `[1]`,
     bounded-depth `x400Address` incl. depth-first empty constructed rejection, printable ASCII
@@ -1949,7 +1956,7 @@ promotion into `.github/workflows/multi-target.yml`).
     CA & leaf certificates across all 16 metadata slots, and checked DER builder round-trips +
     error-unchanged destination safety (`x509_all_15_error_codes_pinned`,
     `x509_end_to_end_valid_certs_witnesses`, `x509_encoders_roundtrip_and_untouched_witnesses`);
-    100% `#print axioms`-audited, plus 102/102 target-pinned strictly non-equivalent real-production
+    100% `#print axioms`-audited, plus 147/147 target-pinned non-equivalent production
     semantic mutant kills via [`test-x509-mutants.aln`](../bench/verify/x509_checked/test-x509-mutants.aln);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9052 / RFC 9053 / RFC 8392 COSE_Sign1, COSE_Mac0 & CWT Claims Anti-CVE Codec (`bench/verify/cose_checked/`):**

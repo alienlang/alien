@@ -13,8 +13,10 @@
 ;;;   -9  invalid serialNumber (negative, non-minimal DER INTEGER, >20 DER content octets, or 0 without FLAG-ALLOW-ZERO-SERIAL)
 ;;;  -10  invalid Validity (UTCTime/GeneralizedTime syntax, pre-2050 GeneralizedTime, invalid calendar date, or notBefore > notAfter)
 ;;;  -11  duplicate extension OID (RFC 5280 §4.2 anti-shadow-BasicConstraints guard)
-;;;  -12  invalid Extension (DER default critical=FALSE 0x00 on wire / bad structure), BasicConstraints (2.5.29.19), or ExtKeyUsage (2.5.29.37)
-;;;  -13  invalid KeyUsage (2.5.29.15) or RFC 5280 §4.2.1.3/§4.2.1.9 coherence failure (keyCertSign without cA=TRUE, or pathLenConstraint without keyCertSign)
+;;;  -12  invalid Extension (explicit FALSE, structure or unknown-extension framing),
+;;;       BasicConstraints or ExtKeyUsage; truncation/length errors retain -2/-3
+;;;  -13  invalid KeyUsage, keyCertSign without critical BasicConstraints asserting
+;;;       cA=TRUE, or pathLenConstraint without keyCertSign (RFC 5280 4.2.1.3/4.2.1.9)
 ;;;  -14  unknown critical extension (critical=TRUE outside the 4 validated RFC 5280 2.5.29.{15,17,19,37} OIDs)
 ;;;  -15  invalid SubjectAltName (2.5.29.17: empty SAN, invalid GeneralName tag, non-printable/NUL/CTL in rfc822/dNS/URI CVE-2009-2408 [0x21..0x7e ASCII only, not full RFC 5322/3986 grammar], iPAddress len not in {4,16}, bad OID, or invalid constructed otherName/x400Address/directoryName/ediPartyName)
 ;;; Flags (0..7): 1=REQUIRE-V3, 2=ALLOW-ZERO-SERIAL, 4=ALLOW-TRAILING (default 0 = strict RFC 5280).
@@ -197,13 +199,17 @@
       (t (x509-der-read-len buf (+ pos 1) end))))
 
   ;; Strict RFC 5280 DER profile tag gate: reject EOC (0x00), X.680 reserved universal tag
-  ;; (0x0F), high-tag-number (low 5 bits == 31), primitive SEQUENCE/SET (0x10/0x11, always
-  ;; constructed in BER/DER), and all universal constructed tags other than SEQUENCE (0x30) and SET (0x31).
+  ;; (0x0F), high-tag-number (low 5 bits == 31), always-constructed universal tags encoded
+  ;; primitive (0x08 EXTERNAL, 0x0B EMBEDDED PDV, 0x10 SEQUENCE, 0x11 SET, 0x1D CHAR STR),
+  ;; and all universal constructed tags other than SEQUENCE (0x30) and SET (0x31).
   (def- der-tag-valid? ((tag i64)) -> bool
     (and (not (= tag 0))
          (not (= tag 15))
          (not (= tag 16))
          (not (= tag 17))
+         (not (= tag 8))
+         (not (= tag 11))
+         (not (= tag 29))
          (not (= (mod tag 32) 31))
          (not (and (>= tag 32) (< tag 64) (not (= tag 48)) (not (= tag 49))))))
 
@@ -273,11 +279,16 @@
                   nil))))
            (t (t61-seq-ok-loop buf (+ i 1) end (- rem 1))))))))
 
+  (def- der-str-tag? ((tag i64)) -> bool
+    (or (= tag 7) (= tag 18) (= tag 19) (= tag 21)
+        (= tag 22) (= tag 25) (= tag 26) (= tag 27)))
+
   (def- str-byte-ok? ((tag i64) (b i64)) -> bool
     (cond
       ((= tag 18) (or (= b 32) (and (>= b 48) (<= b 57))))
       ((= tag 19) (printable-char? b))
       ((= tag 22) (and (>= b 1) (<= b 127)))
+      ((= tag 24) (ascii-digit? b))
       ((= tag 26) (and (>= b 32) (<= b 126)))
       (t (not (= b 0)))))
 
@@ -290,11 +301,38 @@
       ((str-byte-ok? tag (get-u8 buf i)) (str-bytes-ok-loop buf tag (+ i 1) end (- rem 1)))
       (t nil)))
 
+  ;; Strict ITU-T X.690 Sec. 11.7 DER GeneralizedTime for open-type DER values:
+  ;; any 4-digit Gregorian year (0000..9999), mandatory seconds, UTC 'Z', and
+  ;; optional '.' fractional digits with no trailing '0'.
+  (def- der-gentime-valid? ((buf &u8-vec) (pos i64) (n i64)) -> bool
+    (if (or (< n 15) (not (check-span (u8-vec-len buf) pos n))
+            (not (= (get-u8 buf (- (+ pos n) 1)) 90)))
+      nil
+      (let ((cc (parse-2d buf pos))
+            (yy (parse-2d buf (+ pos 2)))
+            (mo (parse-2d buf (+ pos 4)))
+            (da (parse-2d buf (+ pos 6)))
+            (hh (parse-2d buf (+ pos 8)))
+            (mi (parse-2d buf (+ pos 10)))
+            (ss (parse-2d buf (+ pos 12))))
+        (cond
+          ((or (< cc 0) (< yy 0)
+               (< (pack-timestamp (+ (* cc 100) yy) mo da hh mi ss) 0))
+           nil)
+          ((= n 15) t)
+          ((< n 17) nil)
+          ((or (not (= (get-u8 buf (+ pos 14)) 46))
+               (= (get-u8 buf (- (+ pos n) 2)) 48))
+           nil)
+          (t (str-bytes-ok-loop buf 24 (+ pos 15) (- (+ pos n) 1) (- n 16)))))))
+
   ;; Schema-less DER primitive content validator for universal primitive tags:
   ;; BOOLEAN (0x01), INTEGER (0x02), BIT STRING (0x03), NULL (0x05), OID (0x06),
-  ;; ENUMERATED (0x0A), UTF8String (0x0C, RFC 3629 non-NUL), RELATIVE-OID (0x0D),
-  ;; NumericString (0x12), PrintableString (0x13), TeletexString (0x14, T.61 repertoire
-  ;; with diacritic+base pairing), IA5String (0x16), VisibleString (0x1A),
+  ;; ObjectDescriptor (0x07), ENUMERATED (0x0A), UTF8String (0x0C, RFC 3629 non-NUL),
+  ;; RELATIVE-OID (0x0D), NumericString (0x12), PrintableString (0x13),
+  ;; TeletexString (0x14, T.61 repertoire with diacritic+base pairing), VideotexString
+  ;; (0x15), IA5String (0x16), UTCTime (0x17, X.690 Sec. 11.8), GeneralizedTime
+  ;; (0x18, X.690 Sec. 11.7), GraphicString (0x19), VisibleString (0x1A), GeneralString (0x1B),
   ;; UniversalString (0x1C, UCS-4 non-NUL scalars <= U+10FFFF, no surrogates),
   ;; and BMPString (0x1E, UTF-16BE non-NUL BMP scalars, no surrogates).
   ;; Certificate Validity enforces RFC 5280 time rules separately; schema-dependent
@@ -310,7 +348,9 @@
         ((der-oid-tag? tag) (der-oid-valid? buf vp ve))
         ((= tag 12) (utf8-no-nul-loop buf vp ve vl))
         ((= tag 20) (t61-seq-ok-loop buf vp ve vl))
-        ((or (= tag 18) (= tag 19) (= tag 22) (= tag 26)) (str-bytes-ok-loop buf tag vp ve vl))
+        ((der-str-tag? tag) (str-bytes-ok-loop buf tag vp ve vl))
+        ((= tag 23) (>= (x509-parse-time-utc buf vp vl) 0))
+        ((= tag 24) (der-gentime-valid? buf vp vl))
         ((= tag 30) (and (= (mod vl 2) 0) (wide-scalars-ok-loop buf vp ve 2 (/ vl 2))))
         ((= tag 28) (and (= (mod vl 4) 0) (wide-scalars-ok-loop buf vp ve 4 (/ vl 4))))
         (t t))))
@@ -1033,39 +1073,102 @@
             ((>= vp se) -12)
             (t (eku-loop buf vp se (- se vp))))))))
 
+  ;; Read a bounded canonical X.690 Sec. 8.1.2 DER identifier at `buf[pos..end)`
+  ;; for an unknown non-critical Extension.extnValue envelope. Supports short tags
+  ;; (`der-tag-valid?`) and canonical high-tag-number tags (1..4 subsequent base-128
+  ;; octets, tag numbers 31..268435455, forbidding universal constructed 0x3F,
+  ;; non-canonical `< 31`, and leading `0x80`). Returns length-field offset `>= 0`,
+  ;; `-2` on truncated identifier, or `-12` on invalid/overlong identifier.
+  (def- der-read-ext-tag ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (let ((b0 (get-u8 buf pos)))
+      (cond
+        ((not (= (mod b0 32) 31))
+         (if (der-tag-valid? b0) (+ pos 1) -12))
+        ((= b0 63) -12)
+        ((>= (+ pos 1) end) -2)
+        (t
+         (let ((b1 (get-u8 buf (+ pos 1))))
+           (cond
+             ((or (< b1 31) (= b1 128)) -12)
+             ((< b1 128) (+ pos 2))
+             ((>= (+ pos 2) end) -2)
+             ((< (get-u8 buf (+ pos 2)) 128) (+ pos 3))
+             ((>= (+ pos 3) end) -2)
+             ((< (get-u8 buf (+ pos 3)) 128) (+ pos 4))
+             ((>= (+ pos 4) end) -2)
+             ((< (get-u8 buf (+ pos 4)) 128) (+ pos 5))
+             (t -12)))))))
+
+  ;; Validate an unknown non-critical Extension.extnValue (RFC 5280 Sec. 4.1):
+  ;; require one outer canonical DER TLV with a short or bounded high-tag
+  ;; identifier (1..4 base-128 octets), minimal definite length and no trailing
+  ;; bytes. Check known primitive content; constructed contents remain opaque.
+  ;; Preserve `-2` on truncation and `-3` on non-canonical lengths.
+  (def- validate-ext-der-tlv ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (>= pos end) (> end (u8-vec-len buf)))
+      -12
+      (let ((lpos (der-read-ext-tag buf pos end)))
+        (if (< lpos 0)
+          lpos
+          (let ((ivp (x509-der-read-len buf lpos end)))
+            (if (< ivp 0)
+              ivp
+              (let ((itag (get-u8 buf pos))
+                    (ivl (der-len-val buf lpos)))
+                (cond
+                  ((not (= (+ ivp ivl) end)) -12)
+                  ((der-constructed-tag? itag) 0)
+                  ((der-prim-val-ok? buf itag ivp ivl) 0)
+                  (t -12)))))))))
+
   (def- ca-state-code ((ca-state i64)) -> i64
     (cond ((< ca-state 0) 0) ((= ca-state 100) 100) (t (+ ca-state 1))))
 
-  (def- pack-ext-step ((ca-code i64) (ku-bits i64) (san-crit bool)) -> i64
-    (+ (if san-crit 8388608 0) (+ (* ca-code 65536) ku-bits)))
+  (def- pack-ext-step ((ca-code i64) (ku-bits i64) (san-crit bool) (bc-crit bool)) -> i64
+    (+ (if bc-crit 16777216 0)
+       (+ (if san-crit 8388608 0) (+ (* ca-code 65536) ku-bits))))
 
-  (def- pack-ext-summary ((ca-state i64) (ext-cnt i64) (ku-bits i64) (san-crit bool)) -> i64
+  (def- pack-ext-summary ((ca-state i64) (ext-cnt i64) (ku-bits i64)
+                          (san-crit bool) (bc-crit bool)) -> i64
     (let ((key-cert-sign (= (mod (/ ku-bits 1024) 2) 1)))
       (cond
         ((and key-cert-sign (< ca-state 0)) -13)
+        ((and key-cert-sign (not bc-crit)) -13)
         ((and (>= ca-state 0) (<= ca-state 64) (not key-cert-sign)) -13)
         (t
          (+ (if san-crit 536870912 0)
             (+ (* (ca-state-code ca-state) 4194304) (+ (* ext-cnt 65536) ku-bits)))))))
 
-  ;; Parse and validate one `Extension` TLV at `buf[p..end)`, advancing into `validate-exts-loop`.
+  ;; Parse and validate one `Extension` TLV at `buf[p..end)`, advancing into
+  ;; `validate-exts-loop`.
   (def- validate-one-ext-payload ((buf &u8-vec) (ovp i64) (ovl i64) (vvp i64) (ve i64)
-                                  (crit bool) (ca-state i64) (ku-bits i64) (san-crit bool)) -> i64
+                                  (crit bool) (ca-state i64) (ku-bits i64)
+                                  (san-crit bool) (bc-crit bool)) -> i64
     (cond
       ((and crit (not (x509-known-crit-oid? buf ovp ovl))) -14)
       ((oid-is-2-5-29? buf ovp ovl 19)
        (let ((bcr (x509-validate-basic-constraints buf vvp ve)))
-         (if (< bcr 0) bcr (pack-ext-step bcr ku-bits san-crit))))
+         (if (< bcr 0) bcr (pack-ext-step bcr ku-bits san-crit (or bc-crit crit)))))
       ((oid-is-2-5-29? buf ovp ovl 15)
        (let ((kur (x509-validate-key-usage buf vvp ve)))
-         (if (< kur 0) kur (pack-ext-step (ca-state-code ca-state) kur san-crit))))
+         (if (< kur 0)
+           kur
+           (pack-ext-step (ca-state-code ca-state) kur san-crit bc-crit))))
       ((oid-is-2-5-29? buf ovp ovl 17)
        (let ((sr (x509-validate-san buf vvp ve)))
-         (if (< sr 0) sr (pack-ext-step (ca-state-code ca-state) ku-bits (or san-crit crit)))))
+         (if (< sr 0)
+           sr
+           (pack-ext-step (ca-state-code ca-state) ku-bits (or san-crit crit) bc-crit))))
       ((oid-is-2-5-29? buf ovp ovl 37)
        (let ((er (x509-validate-eku buf vvp ve)))
-         (if (< er 0) er (pack-ext-step (ca-state-code ca-state) ku-bits san-crit))))
-      (t (pack-ext-step (ca-state-code ca-state) ku-bits san-crit))))
+         (if (< er 0)
+           er
+           (pack-ext-step (ca-state-code ca-state) ku-bits san-crit bc-crit))))
+      (t
+       (let ((ur (validate-ext-der-tlv buf vvp ve)))
+         (if (< ur 0)
+           ur
+           (pack-ext-step (ca-state-code ca-state) ku-bits san-crit bc-crit))))))
 
   (def- ext-next-pos ((buf &u8-vec) (p i64) (end i64)) -> i64
     (let ((evp (x509-der-read-len buf (+ p 1) end)))
@@ -1078,7 +1181,8 @@
     (and has-crit (or (not (= clen 1)) (not (= cbyte 255)))))
 
   (def- validate-ext-step ((buf &u8-vec) (p i64) (end i64) (exts-start i64)
-                           (ext-cnt i64) (ca-state i64) (ku-bits i64) (san-crit bool)) -> i64
+                           (ext-cnt i64) (ca-state i64) (ku-bits i64)
+                           (san-crit bool) (bc-crit bool)) -> i64
     (let ((evp (x509-der-read-tlv buf p end 48 -12)))
       (if (< evp 0)
         evp
@@ -1090,13 +1194,15 @@
                    (oe (+ ovp ovl)))
               (cond
                 ((not (der-oid-valid? buf ovp oe)) -12)
-                ((and (> ext-cnt 0) (dup-oid-needed? ext-cnt) (has-dup-oid-loop buf exts-start p ovp oe ext-cnt)) -11)
+                ((and (> ext-cnt 0) (dup-oid-needed? ext-cnt)
+                      (has-dup-oid-loop buf exts-start p ovp oe ext-cnt)) -11)
                 (t
                  (let* ((has-crit (and (< oe ee) (= (get-u8 buf oe) 1)))
                         (cvp (if has-crit (x509-der-read-len buf (+ oe 1) ee) oe)))
                    (cond
                      ((< cvp 0) cvp)
-                     ((ext-crit-bad? has-crit (der-len-val buf (+ oe 1)) (get-u8 buf cvp)) -12)
+                     ((ext-crit-bad? has-crit (der-len-val buf (+ oe 1))
+                                     (get-u8 buf cvp)) -12)
                      (t
                       (let* ((val-pos (if has-crit (+ cvp 1) oe))
                              (vvp (x509-der-read-tlv buf val-pos ee 4 -12)))
@@ -1106,28 +1212,33 @@
                             (if (not (= ve ee))
                               -12
                               (validate-one-ext-payload buf ovp ovl vvp ve has-crit
-                                                        ca-state ku-bits san-crit))))))))))))))))
+                                                        ca-state ku-bits
+                                                        san-crit bc-crit))))))))))))))))
 
   (def- validate-exts-loop ((buf &u8-vec) (p i64) (end i64) (exts-start i64)
                             (ext-cnt i64) (max-exts i64) (ca-state i64)
-                            (ku-bits i64) (san-crit bool) (rem i64)) -> i64
+                            (ku-bits i64) (san-crit bool) (bc-crit bool)
+                            (rem i64)) -> i64
     (requires (>= rem 0))
     (decreases rem)
     (cond
-      ((= p end) (pack-ext-summary ca-state ext-cnt ku-bits san-crit))
+      ((= p end) (pack-ext-summary ca-state ext-cnt ku-bits san-crit bc-crit))
       ((<= rem 0) -8)
       ((>= ext-cnt max-exts) -8)
       (t
-       (let ((pr (validate-ext-step buf p end exts-start ext-cnt ca-state ku-bits san-crit)))
+       (let ((pr (validate-ext-step buf p end exts-start ext-cnt ca-state
+                                    ku-bits san-crit bc-crit)))
          (if (< pr 0)
            pr
-           (let* ((nsc (= (/ pr 8388608) 1))
-                  (pr-lo (mod pr 8388608))
+           (let* ((nbc (= (/ pr 16777216) 1))
+                  (pr1 (mod pr 16777216))
+                  (nsc (= (/ pr1 8388608) 1))
+                  (pr-lo (mod pr1 8388608))
                   (nc (/ pr-lo 65536))
                   (nca (cond ((= nc 0) -1) ((= nc 100) 100) (t (- nc 1))))
                   (nku (mod pr-lo 65536)))
              (validate-exts-loop buf (ext-next-pos buf p end) end exts-start (+ ext-cnt 1)
-                                 max-exts nca nku nsc (- rem 1))))))))
+                                 max-exts nca nku nsc nbc (- rem 1))))))))
 
   ;; ==========================================================================
   ;; 6. Outer Certificate & tbsCertificate Zero-Alloc `-into` Validator
@@ -1169,7 +1280,8 @@
                                ((or (not (= xse x3e)) (>= xsvp xse)) -8)
                                ((< max-exts 0) -1)
                                (t
-                                (validate-exts-loop buf xsvp xse xsvp 0 max-exts -1 0 nil (+ max-exts 1)))))))))))))
+                                (validate-exts-loop buf xsvp xse xsvp 0 max-exts
+                                                    -1 0 nil nil (+ max-exts 1)))))))))))))
             ((or (= (get-u8 buf p2) 129) (= (get-u8 buf p2) 130)
                  (= (get-u8 buf p2) 161) (= (get-u8 buf p2) 162))
              -8)
