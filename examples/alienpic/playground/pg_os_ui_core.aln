@@ -5,6 +5,7 @@
   (export os-ui-health-model os-ui-term-class os-ui-inspector-model os-ui-inspector-tree
           os-ui-health-tree os-ui-term-entry os-ui-static)
   (import sjson :as j)
+  (import pg_step_kit :as sk)
   (import str :as s)
   (import pg_os_core :as osc)
   (import pg_view_tree :as vt)
@@ -78,7 +79,7 @@
            (ro-tag (if (j/jget-bool snap "framed_ro" nil) (cat " " (mdot) " RO") ""))
            (badge (cat "AlienOS b" (str (j/jget-int snap "boot_id" 1))
                        " " (mdot) " t=" (str (j/jget-int snap "tick" 0)) ro-tag)))
-      (put (put (put (map) "ok" (j/json-true)) "pills" pills) "badge" badge)))
+      (put (sk/ok1 "pills" pills) "badge" badge)))
 
   ;; ---------------------------------------------------------------------------
   ;; O(N log N) Stable Bottom-Up Merge Sort for Domain ID Ordering
@@ -349,7 +350,7 @@
                                  (vfs-rows-lp (j/jget-vec snap "vfs_files" (vec)) 0 nil 0)))))
               (t
                (vec (blk-list (audit-items-lp (j/jget-vec snap "audit" (vec)) 0 nil 0)))))))
-      (put (put (map) "ok" (j/json-true)) "blocks" blocks)))
+      (sk/ok1 "blocks" blocks)))
 
   ;; ---------------------------------------------------------------------------
   ;; Kernel Inspector & Health Strip View Trees (rendered by buildTree in playground_core_bridge.mjs)
@@ -421,13 +422,13 @@
   ;; Build the Kernel Inspector tab view tree for the AlienOS DOM shell.
   (def os-ui-inspector-tree ((tab str) (snap (map str any)) (focus str) (ro bool)) -> (map str any)
     (let ((blocks (j/jget-vec (os-ui-inspector-model tab snap focus ro) "blocks" (vec))))
-      (put (put (map) "ok" (j/json-true)) "tree" (vt/tnode "div" "pg-os-tab-wrap" nil (vmap blocks "blk")))))
+      (sk/ok1 "tree" (vt/tnode "div" "pg-os-tab-wrap" nil (vmap blocks "blk")))))
 
   ;; Build health-strip pill button view trees plus tick badge text.
   (def os-ui-health-tree ((snap (map str any)) (idle (map str any))) -> (map str any)
     (let* ((hm (os-ui-health-model snap idle))
            (pills (j/jget-vec hm "pills" (vec))))
-      (put (put (put (map) "ok" (j/json-true)) "pills" (pills-lp pills 0 (vec-make (len pills) nil)))
+      (put (sk/ok1 "pills" (pills-lp pills 0 (vec-make (len pills) nil)))
            "badge" (j/jget-str hm "badge" ""))))
 
   ;; Build one AlienOS terminal entry view tree (optional `alien-os> cmd` echo + classified output block).

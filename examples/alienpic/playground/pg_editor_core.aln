@@ -4,6 +4,7 @@
 (module pg_editor_core
   (export tokenize-aln tokenize-src tokenize-tree warehouse-presets-map db-presets-map build-presets-map)
   (import sjson :as j)
+  (import pg_step_kit :as sk)
   (import str :as s)
   (import pg_view_tree :as vt)
 
@@ -133,7 +134,7 @@
   (def tokenize-aln ((text str)) -> (map str any)
     (let* ((toks (tok-loop text 0 (len text) (kw-map) nil 0))
            (lines (fx+ 1 (count-newlines text 0 (len text) 0))))
-      (put (put (put (map) "ok" (j/json-true)) "tokens" toks) "lines" lines)))
+      (put (sk/ok1 "tokens" toks) "lines" lines)))
 
   ;; Alien-H (.al) reserved keyword set (the 41 keywords of lib/surface/lex.aln) for syntax highlighting.
   (def- al-kw-map () -> (map str bool)
@@ -229,7 +230,7 @@
   ;; Tokenize editor text as Alien-H (.al) when lang is "al", else Alien (.aln) / AlienQL, plus line gutter text.
   (def tokenize-src ((text str) (lang str)) -> (map str any)
     (let* ((base (if (equal lang "al")
-                   (put (put (map) "ok" (j/json-true)) "tokens" (al-tok-loop text 0 (len text) (al-kw-map) nil 0))
+                   (sk/ok1 "tokens" (al-tok-loop text 0 (len text) (al-kw-map) nil 0))
                    (tokenize-aln text)))
            (lines (fx+ 1 (count-newlines text 0 (len text) 0))))
       (put (put base "lines" lines) "gutter" (gutter-lp 1 lines (strbuf-new (fx* 4 lines))))))
@@ -245,7 +246,7 @@
   (def tokenize-tree ((text str) (lang str)) -> (map str any)
     (let* ((r (tokenize-src text lang))
            (toks (j/jget-vec r "tokens" (vec))))
-      (put (put (put (map) "ok" (j/json-true)) "gutter" (j/jget-str r "gutter" ""))
+      (put (sk/ok1 "gutter" (j/jget-str r "gutter" ""))
            "tree" (vt/tnode "span" "" nil (tok-spans-lp toks 0 (vec-make (len toks) nil))))))
 
   ;; Count newline characters in s[i..n).

@@ -21,9 +21,7 @@ function base64DecodedLen(b64) {
   return Math.max(0, Math.floor((n * 3) / 4) - pad);
 }
 
-function concatBytes(a, b) {
-  if (!a.length) return b.slice();
-  if (!b.length) return a.slice();
+function concatBytes(a, b) { // always a fresh copy
   const out = new Uint8Array(a.length + b.length);
   out.set(a, 0); out.set(b, a.length);
   return out;

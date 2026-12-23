@@ -3,13 +3,14 @@
 
 (module pg_wh_app_core
   (export wh-delta-append wh-delta-reset wh-delta-filter wh-admit-reply wh-table-field
-          app-db-cards app-db-card-trees app-ssr-doc app-ui-status app-vfs-tab app-tab-vfs-path app-tab-stack
-          app-rank-posts app-ml-eval-line app-wh-stats-line app-agent-ro-plan app-share-diff
+          app-db-cards app-db-card-trees app-ssr-doc app-ui-status app-vfs-tab app-vfs-files app-tab-vfs-path app-tab-stack
+          app-rank-posts app-ml-eval-line app-val-eval-line app-wh-stats-line app-agent-ro-plan app-share-diff
           app-net-row-model app-table-meta app-ml-train-plan app-ml-epoch-line
           app-ml-commit-status app-ml-config-line app-ai-qa-line app-parse-route
           app-share-status app-share-restore-plan app-tab-meta app-ui-reload-err app-table-tree
           app-confirm-card app-static-ui app-mdot)
   (import sjson :as j)
+  (import pg_step_kit :as sk)
   (import str :as s)
   (import pg_os_core :as osc)
   (import pg_view_tree :as vt)
@@ -101,7 +102,7 @@
   (def wh-delta-append ((cur (map str any)) (table str) (row (map str any)) (exp-ep i64) (max-rows i64)) -> (map str any)
     (let ((cur-ep (j/jget-int cur "resetEpoch" 1)))
       (if (not (fx= cur-ep exp-ep))
-        (put (put (put (map) "ok" (j/json-true)) "committed" (j/json-false)) "state" cur)
+        (put (sk/ok1 "committed" (j/json-false)) "state" cur)
         (let* ((prev-id (j/jget-int cur "nextEventId" 900000))
                (next-id (fx+ (if (fx= prev-id 0) 900000 prev-id) 1))
                (tagged (put (put row "event_id" next-id) "_epoch" cur-ep))
@@ -118,7 +119,7 @@
                           "nextEventId" next-id)
                           "accountDeltas" a-next)
                           "engagementDeltas" e-next)))
-          (put (put (put (map) "ok" (j/json-true)) "committed" (j/json-true)) "state" next-st)))))
+          (put (sk/ok1 "committed" (j/json-true)) "state" next-st)))))
 
   ;; Compute reset delta store state with bumped resetEpoch and stateRev.
   (def wh-delta-reset ((cur (map str any))) -> (map str any)
@@ -208,7 +209,7 @@
                             (esc-html-lp body 0 (len body) (strbuf-new (fx+ (len body) 16)))
                             "</pre></body></html>")))
            (meta-txt (cat "GET /p/" (str pid) " -> HTTP " (str status) " (" (fmt-f1 ms) " ms) via web.html SafeHtml")))
-      (put (put (put (map) "ok" (j/json-true)) "meta" meta-txt) "html" doc-html)))
+      (put (sk/ok1 "meta" meta-txt) "html" doc-html)))
 
   ;; Build status label and metrics string for live Alien-UI hot reload.
   (def app-ui-status ((tape-turns i64) (schema-chg bool) (delta-used bool)
@@ -224,17 +225,27 @@
                    (cat (str amdp-len) " B AMDP delta (" (str recomp-fns) " fn)")
                    (cat (str ambc-len) " B AMBC")))
            (metrics (cat (fmt-f2 ms) " ms " md " " wire " " md " schema " sh8)))
-      (put (put (put (map) "ok" (j/json-true)) "label" label) "metrics" metrics)))
+      (put (sk/ok1 "label" label) "metrics" metrics)))
+
+  ;; The five editor tab IDs that own a canonical /apps/alienpic/ VFS file.
+  (def- vfs-tabs () -> (list str) (list "ui" "backend" "ml" "aql" "wh"))
 
   ;; Map canonical VFS path under /apps/alienpic/ to editor tab ID (or "").
-  (def app-vfs-tab ((p str)) -> str
-    (cond
-      ((equal p "/apps/alienpic/ui.aln") "ui")
-      ((equal p "/apps/alienpic/backend.aln") "backend")
-      ((equal p "/apps/alienpic/model.aln") "ml")
-      ((equal p "/apps/alienpic/aql/console.aql") "aql")
-      ((equal p "/apps/alienpic/aql/warehouse.aql") "wh")
-      (t "")))
+  (def app-vfs-tab ((p str)) -> str (vfs-tab-lp p (vfs-tabs)))
+
+  ;; First tab in tabs whose canonical VFS path is p (or "").
+  (def- vfs-tab-lp ((p str) (tabs (list str))) -> str
+    (cond ((null tabs) "") ((equal (app-tab-vfs-path (car tabs)) p) (car tabs)) (t (vfs-tab-lp p (cdr tabs)))))
+
+  ;; Initial AlienOS VFS files {path: source} for the tab sources in preset dflt.
+  (def app-vfs-files ((dflt (map str any))) -> (map str any) (vfs-files-lp dflt (vfs-tabs) (map)))
+
+  ;; Add each tab's canonical VFS path -> dflt[tab] (string sources only) to m.
+  (def- vfs-files-lp ((dflt (map str any)) (tabs (list str)) (m (map str any))) -> (map str any)
+    (if (null tabs)
+      m
+      (let ((x (get-or dflt (car tabs) nil)))
+        (vfs-files-lp dflt (cdr tabs) (if (stringp x) (put m (app-tab-vfs-path (car tabs)) x) m)))))
 
   ;; Map editor tab ID to parent workbench stack tab ID.
   (def app-tab-stack ((tab str)) -> str
@@ -304,7 +315,7 @@
                       (let* ((scored (build-scored-lp posts 0 n smap (vec-make n nil)))
                              (sorted (msort-desc-pass scored n 1)))
                         (strip-scores-lp sorted 0 n (vec-make n nil))))))
-      (put (put (put (map) "ok" (j/json-true)) "posts" ordered) "scoreMap" smap)))
+      (put (sk/ok1 "posts" ordered) "scoreMap" smap)))
 
   ;; Format Alien-ML evaluation summary banner text.
   (def app-ml-eval-line ((ev (map str any))) -> str
@@ -314,6 +325,11 @@
            " (base " (fmt-f3 (j/jget-f64 ev "base_eng_auc" 0.0)) ")"
            " " md " Vir AUC=" (fmt-f3 (j/jget-f64 ev "vir_auc" 0.0))
            " (base " (fmt-f3 (j/jget-f64 ev "base_vir_auc" 0.0)) ")")))
+
+  ;; ML eval button status "Val Eval: Eng AUC=x.xxx, Vir AUC=y.yyy" (3-decimal fmt-fixed) for EVAL_SPLIT reply ev.
+  (def app-val-eval-line ((ev any)) -> str
+    (let ((d (if (and (mapp ev) (mapp (get-or ev "data" nil))) (get ev "data") (map))))
+      (cat "Val Eval: Eng AUC=" (fmt-f3 (j/jget-f64 d "eng_auc" 0.0)) ", Vir AUC=" (fmt-f3 (j/jget-f64 d "vir_auc" 0.0)))))
 
   ;; Format AlienDW Warehouse summary stats line.
   (def app-wh-stats-line ((sum (map str any)) (delta-cnt i64) (reset-ep i64)) -> str
@@ -337,15 +353,15 @@
        (let* ((w (j/jget-str args "world" "All"))
               (so (j/jget-str args "sort" "newest"))
               (q (if (equal w "All") (cat "sort=" so) (cat "world=" w "&sort=" so))))
-         (put (put (put (map) "ok" (j/json-true)) "worldIdx" (world-idx w)) "query" q)))
+         (put (sk/ok1 "worldIdx" (world-idx w)) "query" q)))
       ((equal action "query_warehouse_preset")
-       (put (put (put (map) "ok" (j/json-true)) "insp" "wh") "preset" (j/jget-str args "preset" "funnel")))
+       (put (sk/ok1 "insp" "wh") "preset" (j/jget-str args "preset" "funnel")))
       ((equal action "query_db_preset")
-       (put (put (put (map) "ok" (j/json-true)) "insp" "db") "preset" (j/jget-str args "preset" "summary")))
+       (put (sk/ok1 "insp" "db") "preset" (j/jget-str args "preset" "summary")))
       ((equal action "inspect_ml")
-       (put (put (put (map) "ok" (j/json-true)) "tab" "ml") "insp" "ml"))
+       (put (sk/ok1 "tab" "ml") "insp" "ml"))
       ((equal action "set_ml_rank")
-       (put (put (map) "ok" (j/json-true)) "mode" (j/jget-str args "mode" "off")))
+       (sk/ok1 "mode" (j/jget-str args "mode" "off")))
       (t (put (map) "ok" (j/json-true)))))
 
   ;; Build minimal share snapshot (canonical .aln code, omitting the active file when identical to default; syn only for Alien-H).
@@ -373,7 +389,7 @@
            (row (vt/tnode "div" "pg-net-row" nil
                           (vec (vt/tnode "span" (cat "pg-net-code " cls) (str status) (vec)) (vt/tnode "span" "" method (vec))
                                (vt/tnode "span" "pg-net-path" path (vec)) (vt/tnode "span" "pg-net-ms" (cat ms1 "ms") (vec))))))
-      (put (put (put (put (put (map) "ok" (j/json-true)) "codeCls" (cat "pg-net-code " cls))
+      (put (put (put (sk/ok1 "codeCls" (cat "pg-net-code " cls))
                      "msText" (cat ms1 "ms"))
                 "detailHeader" hdr)
            "row" row)))
@@ -462,7 +478,7 @@
            (bsz (clamp-i (let ((b (j/jget-int cfg "batch_size" 48))) (if (fx= b 0) 48 b)) 16 64))
            (hdr (cat "Training " arch " (lr=" (str lr) ", opt=" opt ", " (str epochs)
                      " epoch(s), " (str tr-rows) " rows, batch=" (str bsz) ")...")))
-      (put (put (put (put (put (map) "ok" (j/json-true)) "maxTrain" max-tr)
+      (put (put (put (sk/ok1 "maxTrain" max-tr)
                 "epochs" epochs) "batchSize" bsz) "header" hdr)))
 
   ;; Format one ML training epoch log line (either measured metrics or skipped/hidden reason).
@@ -488,7 +504,7 @@
                       (cat "arch=" arch " " md " committed (validation unavailable)")
                       (cat "arch=" arch " " md " committed (eval hidden: " dg-err ")")))
            (log-line (cat "Trained " arch " committed (metrics hidden: " dg-err ")")))
-      (put (put (put (put (map) "ok" (j/json-true)) "status" status) "metrics" metrics) "logLine" log-line)))
+      (put (put (sk/ok1 "status" status) "metrics" metrics) "logLine" log-line)))
 
   ;; Format validated model.aln configuration log line.
   (def app-ml-config-line ((cfg (map str any))) -> str
@@ -511,7 +527,7 @@
            (qp (string-find raw "?" 0))
            (path (if (fx>= qp 0) (sub raw 0 qp) raw))
            (query (if (fx>= qp 0) (sub raw (fx+ qp 1) (len raw)) "")))
-      (put (put (put (put (map) "ok" (j/json-true)) "raw" raw) "path" path) "query" query)))
+      (put (put (sk/ok1 "raw" raw) "path" path) "query" query)))
 
   ;; Format zero-server share permalink status message.
   (def app-share-status ((hash-len i64) (copied bool) (framed bool)) -> str
@@ -525,7 +541,7 @@
     (let* ((tab (j/jget-str shared "tab" ""))
            (ws (j/jget-str shared "ws" ""))
            (insp (cond ((equal tab "aql") "db") ((equal tab "wh") "wh") ((equal tab "ml") "ml") (t ""))))
-      (put (put (put (put (put (map) "ok" (j/json-true)) "tab" tab) "ws" ws) "insp" insp) "syn" (j/jget-str shared "syn" ""))))
+      (put (put (put (sk/ok1 "tab" tab) "ws" ws) "insp" insp) "syn" (j/jget-str shared "syn" ""))))
 
   ;; Return tab execution metadata (framed-RO block, canonical VFS path, file label, busy message, inspector).
   (def app-tab-meta ((tab str) (framed-ro bool)) -> (map str any)
@@ -539,7 +555,7 @@
                    ((equal tab "ml") "Checking model.aln configuration...")
                    (t "Compiling alienpic.aln in Wasm...")))
            (insp (cond ((equal tab "aql") "db") ((equal tab "wh") "wh") ((equal tab "ml") "ml") (t ""))))
-      (put (put (put (put (put (put (map) "ok" (j/json-true)) "roBlocked" (j/json-bool ro-blk))
+      (put (put (put (put (sk/ok1 "roBlocked" (j/json-bool ro-blk))
                 "vfsPath" vfs) "label" lbl) "busy" busy) "insp" insp)))
 
   ;; Format UI hot-reload rollback/fallback status messages safely.
@@ -559,7 +575,7 @@
                       ((equal kind "noop") (cat (fmt-f2 ms) " ms " md " 0 B delta " md " schema " sh8))
                       ((or (equal kind "tape") (equal kind "rollback")) (cat (fmt-f2 ms) " ms"))
                       (t (cat (fmt-f1 ms) " ms " md " " (str ambc-len) " B AMBC " md " schema " sh8)))))
-      (put (put (put (map) "ok" (j/json-true)) "label" msg) "metrics" metrics)))
+      (put (sk/ok1 "label" msg) "metrics" metrics)))
 
   ;; Build the AlienAI mutating-tool Confirm card view tree (summary + canonical args, Confirm / Cancel buttons).
   (def app-confirm-card ((summary str) (args str)) -> (map str any)
