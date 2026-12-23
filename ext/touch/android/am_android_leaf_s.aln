@@ -151,6 +151,35 @@
     (let ((p i64 (call-leaf am_and_s_round_div (* v scale) 256)))
       (return (if (and (>= p -2147483648) (<= p 2147483647)) p (bit-or err 3))))))
 
+;; floor(fl(|x| * 16 + 0.5)) of the IEEE-754 double with raw bits b, exactly as Java / C double arithmetic rounds
+;; it, saturated at 2^31 (-1 for NaN / infinity). Integer-only: |x| * 16 = m * 2^q is exact and the sum only rounds
+;; across an integer for m * 2^q = 0.5 - 2^-54 (to 1); every other sum floors exactly.
+(def am_and_s_q4_round ((b i64)) -> i64
+  (let* ((e i64 (bit-and (shr b 52) 2047))
+         (f i64 (bit-and b 4503599627370495))
+         (m i64 (if (= e 0) f (bit-or f 4503599627370496)))
+         (q i64 (if (= e 0) -1070 (- e 1071))))
+    (if (= e 2047) (return -1))
+    (if (= m 0) (return 0))
+    (if (>= q 31) (return 2147483648))
+    (if (>= q 0) (return (if (!= (shr m (- 31 q)) 0) 2147483648 (shl m q))))
+    (if (>= q -53)
+      (let ((r i64 (shr (+ m (shl 1 (- -1 q))) (neg q)))) (return (if (> r 2147483648) 2147483648 r))))
+    (return (if (and (= q -54) (= m 9007199254740991)) 1 0))))
+
+;; Java point / density -> Q4 rounding over raw double bits b (AlienInsetsTracker): mode 0 non-negative point (-0.0
+;; allowed) -> [0, 2^29 - 1], 1 signed point -> [-2^29, 2^29 - 1], 2 px-per-dp density (> 0) -> scale_q4 clamped
+;; to [16, 128]. Returns the value, or 1 << 40 | reason (1 non-finite / out of domain, 2 magnitude, 3 signed range).
+(def am_and_s_pt_q4 ((b i64) (mode i64)) -> i64
+  (let ((r i64 (call-leaf am_and_s_q4_round b)) (err i64 (shl 1 40)) (sgn i64 (if (< b 0) 1 0))
+        (zero i64 (if (= (bit-and b 0x7fffffffffffffff) 0) 1 0)))
+    (if (or (< r 0) (< mode 0) (> mode 2)) (return (bit-or err 1)))
+    (if (= mode 2) (return (if (or (= sgn 1) (= zero 1)) (bit-or err 1) (call-leaf am_and_s_clamp r 16 128))))
+    (if (and (= mode 0) (= sgn 1) (= zero 0)) (return (bit-or err 1)))
+    (if (> r (if (= mode 0) 536870911 536870912)) (return (bit-or err 2)))
+    (if (and (= sgn 0) (= r 536870912)) (return (bit-or err 3)))
+    (return (if (= sgn 1) (neg r) r))))
+
 ;; Docked IME bottom inset in px. mode 0: IME rect (l, t, r, b) must span the container's full width and
 ;; bottom edge; mode 1: edge insets (l, t, r, b) count only a pure bottom inset. Returns >= 0, or -1
 ;; non-positive container, -2 negative coordinate, -3 bottom inset taller than the container.
@@ -202,6 +231,26 @@
     (return (bit-or (bit-or r 128) (bit-or (if (or (!= (bit-and traits 1) 0) (= r 3)) 16 0)
                                            (if (!= (bit-and traits 2) 0) 32 0))))))
 
+;; Wave 3 Pass-1 node gate (AlienReconcilerSupport.validateWave3CandidateNodes) for a view kind, a11y trait mask, role
+;; ordinal (-1 unparsed) and fact bits f: 1 IMAGE fit / aspect set, 2 / 4 asset_id set / valid, 8 / 16 image_uri set /
+;; valid, 32 / 64 image_placeholder set / valid, 128 refreshing, 256 REFRESH bound, 512 nav transition set, 1024
+;; PRES_NAV root, 2048 a11y role set. Returns 0, or the first failing check (1 IMAGE prop on a non-IMAGE node, 2
+;; asset_id and image_uri, 3 asset_id, 4 image_placeholder, 5 image_uri, 6 refreshing, 7 nav transition, 8 traits,
+;; 9 role).
+(def am_and_s_w3_node ((kind i64) (f i64) (traits i64) (role i64)) -> i64
+  (let ((img i64 (if (= kind 7) 1 0)))
+    (if (and (!= (bit-and f 43) 0) (= img 0)) (return 1))
+    (if (and (= img 1) (= (bit-and f 10) 10)) (return 2))
+    (if (and (= img 1) (= (bit-and f 6) 2)) (return 3))
+    (if (and (= img 1) (= (bit-and f 96) 32)) (return 4))
+    (if (and (= img 1) (= (bit-and f 24) 8)) (return 5))
+    (if (and (!= (bit-and f 128) 0) (or (and (!= kind 8) (!= kind 9)) (= (bit-and f 256) 0))) (return 6))
+    (if (= (bit-and f 1536) 512) (return 7))
+    (if (!= (bit-and traits -8) 0) (return 8))
+    (if (and (!= (bit-and f 2048) 0) (or (< role 0) (> role 6) (and (> role 0) (or (= kind 6) (= kind 10)))))
+      (return 9))
+    (return 0)))
+
 ;; Scalar dispatcher behind the single `nativeLeafScalar` JNI entry point (op codes in AlienJniBridge.LEAF_*).
 (def am_and_s_scalar ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= op 0) (return (call-leaf am_and_s_prop_ok a b)))
@@ -229,6 +278,8 @@
   (if (= op 16) (return (call-leaf am_and_s_img_src_ok a b)))
   (if (= op 17) (return (call-leaf am_and_s_lazy_check a b c d e f g)))
   (if (= op 18) (return (call-leaf am_and_s_a11y a b c)))
+  (if (= op 19) (return (call-leaf am_and_s_w3_node a b c d)))
+  (if (= op 20) (return (call-leaf am_and_s_pt_q4 a b)))
   (return 0))
 
 ;; 1 iff slice s is a well-formed C-ABI region: length >= 0 and a NULL base only when empty. Every slice
@@ -870,13 +921,31 @@
       (set! i (+ i 1)))
     (return 1)))
 
+;; Wave 3 PROP_A11Y_ROLE grammar: AlienAccessibility.Role ordinal + 1 for "" (NATURAL), button, image, header, link,
+;; text and progress / progressbar (PROGRESS), else 0.
+(def am_and_s_role ((s (slice u8))) -> i64
+  (if (= (call-leaf am_and_s_ok s) 0) (return 0))
+  (let ((n i64 (len s)))
+    (if (= n 0) (return 1))
+    (if (and (= n 6) (= (load-u32 s 0) 0x74747562) (= (load-u16 s 4) 0x6e6f)) (return 2))
+    (if (and (= n 5) (= (load-u32 s 0) 0x67616d69) (= (at s 4) 101)) (return 3))
+    (if (and (= n 6) (= (load-u32 s 0) 0x64616568) (= (load-u16 s 4) 0x7265)) (return 4))
+    (if (and (= n 4) (= (load-u32 s 0) 0x6b6e696c)) (return 5))
+    (if (and (= n 4) (= (load-u32 s 0) 0x74786574)) (return 6))
+    (if (and (= n 8) (= (load-u64 s 0) 0x73736572676f7270)) (return 7))
+    (if (and (= n 11) (= (load-u64 s 0) 0x73736572676f7270) (= (load-u16 s 8) 0x6162) (= (at s 10) 114)) (return 7))
+    (return 0)))
+
 ;; Wave 3 URI / asset-id / deep-link grammar. mode 0 asset id, 1 bundle://<asset> (<= 2,048 B), 2 https host,
 ;; 3 image path, 4 deep-link route (<= 2,048 B), 5 / 6 https://host/path image / deep-link URL (returns the
-;; byte index of the path's leading '/'). Returns 1 (or the split index) when valid, else 0.
+;; byte index of the path's leading '/'), 7 a11y role (am_and_s_role), 8 ASCII id [a-z0-9._-]{1,2048}. Returns 1 (or
+;; the split index / role code) when valid, else 0.
 (def am_and_s_uri ((s (slice u8)) (mode i64)) -> i64
-  (if (or (< mode 0) (> mode 6) (= (call-leaf am_and_s_ok s) 0)) (return 0))
+  (if (or (< mode 0) (> mode 8) (= (call-leaf am_and_s_ok s) 0)) (return 0))
   (let ((n i64 (len s)))
     (if (= mode 0) (return (call-leaf am_and_s_asset_ok s 0 n)))
+    (if (= mode 7) (return (call-leaf am_and_s_role s)))
+    (if (= mode 8) (return (call-leaf am_and_s_ascii_id s 2048)))
     (if (= mode 1)
       (progn
         (if (or (< n 10) (> n 2048) (!= (load-u64 s 0) 0x2f3a656c646e7562) (!= (at s 8) 47)) (return 0))
@@ -1239,6 +1308,262 @@
       (if (and (= r0 0) (= r1 0)) (call-leaf am_and_s_img_report lg s)))
     (return r)))
 
+;; 1 iff the 8 Wave 3 geometry words at e[o] (scale_q4, w, h, safe top / bottom / left / right, keyboard bottom; Q4)
+;; hold a scale in [16, 128] and every other word in the non-negative Q4 envelope [0, 2^29 - 1].
+(def am_and_s_geom_ok ((e (slice u8)) (o i64)) -> i64
+  (if (or (= (call-leaf am_and_s_ok e) 0) (< o 0) (> o (- (len e) 64))) (return 0))
+  (let ((k i64 8) (sc i64 (load-u64 e o)))
+    (if (or (< sc 16) (> sc 128)) (return 0))
+    (while (< k 64)
+      (let ((v i64 (load-u64 e (+ o k)))) (if (or (< v 0) (> v 536870911)) (return 0)))
+      (set! k (+ k 8)))
+    (return 1)))
+
+;; 1 iff the 9-word insets env at e[o] (8 geometry words then measure_env_gen) is valid: am_and_s_geom_ok and a gen in
+;; [1, 0xFFFFFF00) (AlienInsetsTracker.isValidEnv).
+(def am_and_s_env_ok ((e (slice u8)) (o i64)) -> i64
+  (if (= (call-leaf am_and_s_geom_ok e o) 0) (return 0))
+  (if (> o (- (len e) 72)) (return 0))
+  (let ((g i64 (load-u64 e (+ o 64))))
+    (return (if (and (> g 0) (< g 0xffffff00)) 1 0))))
+
+;; 1 iff the 8 geometry words at a[ao] and b[bo] are equal (0 when either 64-byte region is out of bounds).
+(def am_and_s_geom_eq ((a (slice u8)) (ao i64) (b (slice u8)) (bo i64)) -> i64
+  (if (or (= (call-leaf am_and_s_ok a) 0) (= (call-leaf am_and_s_ok b) 0) (< ao 0) (< bo 0)
+          (> ao (- (len a) 64)) (> bo (- (len b) 64))) (return 0))
+  (let ((k i64 0))
+    (while (< k 64) (if (!= (load-u64 a (+ ao k)) (load-u64 b (+ bo k))) (return 0)) (set! k (+ k 8)))
+    (return 1)))
+
+;; Wave 3 offered root rect of insets env e (geometry words as for am_and_s_geom_ok): the window minus the safe-area
+;; and keyboard insets, each operand clamped to [0, INT32_MAX] first (exact for Java int inputs, overflow-free for any
+;; i64). Every input word is read before out = [x, y, w, h] is written (e may alias out); returns 0 or -1.
+(def am_and_s_root ((e (slice u8)) (out (slice u8 mut))) -> i64
+  (if (or (= (call-leaf am_and_s_ok e) 0) (= (call-leaf am_and_s_ok out) 0) (< (len e) 64) (< (len out) 32))
+    (return -1))
+  (let* ((w i64 (call-leaf am_and_s_clamp (load-u64 e 8) 0 2147483647))
+         (h i64 (call-leaf am_and_s_clamp (load-u64 e 16) 0 2147483647))
+         (x i64 (call-leaf am_and_s_clamp (load-u64 e 40) 0 w))
+         (y i64 (call-leaf am_and_s_clamp (load-u64 e 24) 0 h))
+         (r i64 (call-leaf am_and_s_clamp (load-u64 e 48) 0 2147483647))
+         (b0 i64 (call-leaf am_and_s_clamp (load-u64 e 32) 0 2147483647))
+         (kb i64 (call-leaf am_and_s_clamp (load-u64 e 56) 0 2147483647))
+         (ww i64 (- (- w x) r))
+         (hh i64 (- (- h y) (if (> kb b0) kb b0))))
+    (put-u64! out 0 x) (put-u64! out 8 y)
+    (put-u64! out 16 (if (< ww 0) 0 ww)) (put-u64! out 24 (if (< hh 0) 0 hh))
+    (return 0)))
+
+;; Insets tracker state (AlienInsetsTracker): 22 LE i64 words. Words 0..8 the committed env (8 geometry words +
+;; measure_env_gen) and word 9 its presence, words 10..18 / 19 the pending env / presence, 20 next_gen, 21 the forced
+;; generation bump latch. 1 iff st is such a state.
+(def am_and_s_ins_ok ((st (slice u8))) -> i64
+  (if (= (call-leaf am_and_s_ok st) 0) (return 0))
+  (return (if (= (len st) 176) 1 0)))
+
+;; Copy the 10-word env + presence block at st[from] to st[to] (from / to in {0, 80}: disjoint blocks).
+(def am_and_s_ins_copy ((st (slice u8 mut)) (from i64) (to i64)) -> i64
+  (if (or (= (call-leaf am_and_s_ins_ok st) 0) (and (!= from 0) (!= from 80)) (and (!= to 0) (!= to 80)))
+    (return -1))
+  (let ((k i64 0))
+    (while (< k 80) (put-u64! st (+ to k) (load-u64 st (+ from k))) (set! k (+ k 8)))
+    (return 0)))
+
+;; Stage the pending env from the 8 absolute geometry words a[0..64): the committed env itself when no bump is forced
+;; and the geometry is unchanged, else a fresh env at next_gen that must pass am_and_s_env_ok. All 8 input words are
+;; read before st is written (a may alias st). Returns 0, or -1 on an out-of-envelope / rollover env.
+(def am_and_s_ins_set ((a (slice u8)) (st (slice u8 mut))) -> i64
+  (if (or (= (call-leaf am_and_s_ok a) 0) (= (call-leaf am_and_s_ins_ok st) 0) (< (len a) 64)) (return -1))
+  (let* ((g0 i64 (load-u64 a 0)) (g1 i64 (load-u64 a 8)) (g2 i64 (load-u64 a 16)) (g3 i64 (load-u64 a 24))
+         (g4 i64 (load-u64 a 32)) (g5 i64 (load-u64 a 40)) (g6 i64 (load-u64 a 48)) (g7 i64 (load-u64 a 56))
+         (same i64 (if (and (= (load-u64 st 168) 0) (!= (load-u64 st 72) 0)
+                            (= (call-leaf am_and_s_geom_eq a 0 st 0) 1)) 1 0))
+         (ok i64 (call-leaf am_and_s_geom_ok a 0))
+         (gen i64 (load-u64 st 160)))
+    (if (= same 1) (return (call-leaf am_and_s_ins_copy st 0 80)))
+    (if (or (= ok 0) (<= gen 0) (>= gen 0xffffff00)) (return -1))
+    (put-u64! st 80 g0) (put-u64! st 88 g1) (put-u64! st 96 g2) (put-u64! st 104 g3)
+    (put-u64! st 112 g4) (put-u64! st 120 g5) (put-u64! st 128 g6) (put-u64! st 136 g7)
+    (put-u64! st 144 gen) (put-u64! st 152 1)
+    (return 0)))
+
+;; Font-change bump: advance next_gen unless a committed env exists and no bump is forced yet, latch the bump and
+;; restamp the pending env. Returns the new next_gen, or -2 at the 0xFFFFFF00 rollover limit (-1 on a bad state).
+(def am_and_s_ins_bump ((st (slice u8 mut))) -> i64
+  (if (= (call-leaf am_and_s_ins_ok st) 0) (return -1))
+  (let ((ng i64 (load-u64 st 160)))
+    (if (< ng 0) (return -1))
+    (if (or (= (load-u64 st 72) 0) (!= (load-u64 st 168) 0))
+      (progn (if (>= ng 4294967039) (return -2)) (set! ng (+ ng 1)))
+      (if (>= ng 0xffffff00) (return -2)))
+    (put-u64! st 160 ng)
+    (put-u64! st 168 1)
+    (if (!= (load-u64 st 152) 0) (put-u64! st 144 ng))
+    (return ng)))
+
+;; Raise next_gen to min_gen m (m <= 0 is a no-op), forcing a bump when m passes the committed gen and lifting a stale
+;; pending gen. Returns 0, or -2 when m reaches the rollover limit.
+(def am_and_s_ins_sync ((st (slice u8 mut)) (m i64)) -> i64
+  (if (= (call-leaf am_and_s_ins_ok st) 0) (return -1))
+  (if (<= m 0) (return 0))
+  (if (>= m 0xffffff00) (return -2))
+  (if (> m (load-u64 st 160)) (put-u64! st 160 m))
+  (if (and (!= (load-u64 st 72) 0) (> m (load-u64 st 64))) (put-u64! st 168 1))
+  (if (and (!= (load-u64 st 152) 0) (< (load-u64 st 144) (load-u64 st 160))) (put-u64! st 144 (load-u64 st 160)))
+  (return 0))
+
+;; Commit the pending env: a geometry-identical one keeps the committed env and gen unless a bump is forced, else it
+;; becomes committed at next_gen (post-incremented). Returns 0, -2 at the rollover limit, -3 with no env at all.
+(def am_and_s_ins_commit ((st (slice u8 mut))) -> i64
+  (if (= (call-leaf am_and_s_ins_ok st) 0) (return -1))
+  (if (= (load-u64 st 152) 0) (return (if (= (load-u64 st 72) 0) -3 0)))
+  (if (and (= (load-u64 st 168) 0) (!= (load-u64 st 72) 0) (= (call-leaf am_and_s_geom_eq st 80 st 0) 1))
+    (progn (put-u64! st 152 0) (return 0)))
+  (let ((ng i64 (load-u64 st 160)))
+    (if (or (< ng 0) (>= ng 0xffffff00)) (return -2))
+    (call-leaf am_and_s_ins_copy st 80 0)
+    (put-u64! st 64 ng) (put-u64! st 152 0) (put-u64! st 160 (+ ng 1)) (put-u64! st 168 0)
+    (return 0)))
+
+;; Staged-env freshness check of the 9-word env a[0..72): -1 (AM_ERR_INVALID) when invalid, -15 (AM_ERR_MEASURE_ENV)
+;; when its gen is older than the committed gen, or equal with different geometry, else 0. Reads only.
+(def am_and_s_ins_check ((a (slice u8)) (st (slice u8))) -> i64
+  (if (or (= (call-leaf am_and_s_env_ok a 0) 0) (= (call-leaf am_and_s_ins_ok st) 0)) (return -1))
+  (if (= (load-u64 st 72) 0) (return 0))
+  (let ((g i64 (load-u64 a 64)) (cg i64 (load-u64 st 64)))
+    (if (or (< g cg) (and (= g cg) (= (call-leaf am_and_s_geom_eq a 0 st 0) 0))) (return -15))
+    (return 0)))
+
+;; Insets tracker dispatcher (op codes in AlienInsetsTracker.INS_*): 0 SET_PENDING (a = 8 geometry words), 1 BUMP,
+;; 2 SYNC_MIN (v = min gen), 3 COMMIT, 4 CHECK (a = 9-word staged env); -1 on bad operands.
+(def am_and_s_ins ((a (slice u8)) (st (slice u8 mut)) (op i64) (v i64)) -> i64
+  (if (or (= (call-leaf am_and_s_ok a) 0) (= (call-leaf am_and_s_ins_ok st) 0)) (return -1))
+  (if (= op 0) (return (call-leaf am_and_s_ins_set a st)))
+  (if (= op 1) (return (call-leaf am_and_s_ins_bump st)))
+  (if (= op 2) (return (call-leaf am_and_s_ins_sync st v)))
+  (if (= op 3) (return (call-leaf am_and_s_ins_commit st)))
+  (if (= op 4) (return (call-leaf am_and_s_ins_check a st)))
+  (return -1))
+
+;; Deep-link FIFO ledger (AlienDeepLinkQueue): 75 LE i64 words. Word 0 count (<= 16), 1 committed code epoch (-1
+;; unresolved), 2 next ingress id, 3 overflow / 4 stale-epoch / 5 invalid-route / 6 post-teardown drop counters,
+;; 7 mounted, 8 torn down, 9 bits 0..15 occupancy mask + bits 16..19 ring head (0..15), 10 report count, 11..26
+;; reported slots, 27..42 ring FIFO order (slot ids, oldest at ring head), 43..58 ingress id and 59..74 code epoch
+;; per slot. 1 iff lg is such a ledger.
+(def am_and_s_dl_ok ((lg (slice u8))) -> i64
+  (if (= (call-leaf am_and_s_ok lg) 0) (return 0))
+  (if (!= (len lg) 600) (return 0))
+  (return (if (and (>= (load-u64 lg 0) 0) (<= (load-u64 lg 0) 16)) 1 0)))
+
+;; Slot at FIFO position i (ring-indexed from head in word 9 bits 16..19, masked to the 16-slot range).
+(def am_and_s_dl_at ((lg (slice u8)) (i i64)) -> i64
+  (if (or (= (call-leaf am_and_s_dl_ok lg) 0) (< i 0) (>= i 16)) (return 0))
+  (let ((h i64 (bit-and (shr (load-u64 lg 72) 16) 15)))
+    (return (bit-and (load-u64 lg (shl (+ 27 (bit-and (+ h i) 15)) 3)) 15))))
+
+;; 0 ENQUEUE (v = 1 iff the route passed its grammar): the new ingress id (stamped with the committed epoch once
+;; mounted, else -1; its slot reported), or 0 with word 11 = drop reason (0 torn down, 1 invalid route, 2 FIFO full),
+;; each drop counted, or -1 (lg untouched) if nextIngressId is nonpositive/exhausted. Never negative after a write.
+(def am_and_s_dl_enq ((lg (slice u8 mut)) (ok i64)) -> i64
+  (if (= (call-leaf am_and_s_dl_ok lg) 0) (return 0))
+  (let ((n i64 (load-u64 lg 0)) (mh i64 (load-u64 lg 72)) (id i64 (load-u64 lg 16))
+        (why i64 (cond ((!= (load-u64 lg 64) 0) 0) ((= ok 0) 1) (t 2))))
+    (let ((free i64 (bit-and (bit-not mh) 65535)) (h i64 (bit-and (shr mh 16) 15)))
+      (if (and (= (load-u64 lg 64) 0) (!= ok 0) (< n 16) (!= free 0) (or (<= id 0) (= id 9223372036854775807)))
+        (return -1))
+      (put-u64! lg 80 0)
+      (if (or (!= (load-u64 lg 64) 0) (= ok 0) (>= n 16) (= free 0))
+        (let ((co i64 (if (= why 0) 48 (if (= why 1) 40 24))))
+          (put-u64! lg co (+ (load-u64 lg co) 1))
+          (put-u64! lg 88 why)
+          (return 0)))
+      (let ((s i64 (call-leaf am_and_s_ctz64 free)))
+        (put-u64! lg 72 (bit-or mh (shl 1 s)))
+        (put-u64! lg (shl (+ 27 (bit-and (+ h n) 15)) 3) s)
+        (put-u64! lg 0 (+ n 1))
+        (put-u64! lg 16 (+ id 1))
+        (put-u64! lg (shl (+ 43 s) 3) id)
+        (put-u64! lg (shl (+ 59 s) 3) (if (!= (load-u64 lg 56) 0) (load-u64 lg 8) -1))
+        (put-u64! lg 80 1)
+        (put-u64! lg 88 s)
+        (return id)))))
+
+;; 2 ADVANCE to code epoch e (> 0, never below a positive committed epoch: else -1 / -2 with lg untouched; a no-op 0
+;; once torn down): keeps entries stamped e, restamps unresolved ones and drops (counts and reports, in FIFO order)
+;; every stale one in one O(n) in-place ring compaction (w <= i guarantees zero overwrite).
+(def am_and_s_dl_adv ((lg (slice u8 mut)) (e i64)) -> i64
+  (if (= (call-leaf am_and_s_dl_ok lg) 0) (return -3))
+  (let ((down i64 (load-u64 lg 64)) (n i64 (load-u64 lg 0)) (h i64 (bit-and (shr (load-u64 lg 72) 16) 15))
+        (i i64 0) (w i64 0) (rep i64 0))
+    (if (and (= down 0) (<= e 0)) (return -1))
+    (if (and (= down 0) (> (load-u64 lg 8) 0) (< e (load-u64 lg 8))) (return -2))
+    (put-u64! lg 80 0)
+    (if (!= down 0) (return 0))
+    (put-u64! lg 8 e)
+    (if (= (load-u64 lg 56) 0) (return 0))
+    (while (< i n)
+      (let* ((s i64 (call-leaf am_and_s_dl_at lg i)) (eo i64 (shl (+ 59 s) 3)) (se i64 (load-u64 lg eo)))
+        (if (or (= se e) (= se -1))
+          (progn (put-u64! lg eo e) (put-u64! lg (shl (+ 27 (bit-and (+ h w) 15)) 3) s) (set! w (+ w 1)))
+          (progn
+            (put-u64! lg 32 (+ (load-u64 lg 32) 1))
+            (put-u64! lg 72 (bit-and (load-u64 lg 72) (bit-not (shl 1 s))))
+            (put-u64! lg (shl (+ 11 rep) 3) s)
+            (set! rep (+ rep 1)))))
+      (set! i (+ i 1)))
+    (put-u64! lg 0 w)
+    (put-u64! lg 80 rep)
+    (return 0)))
+
+;; 1 MOUNT at code epoch e: the first mount validates e like ADVANCE, latches mounted and stamps every unresolved
+;; entry with e; a later mount at a new epoch is an ADVANCE. Returns 0, or -1 / -2 (lg untouched) on a bad epoch.
+(def am_and_s_dl_mount ((lg (slice u8 mut)) (e i64)) -> i64
+  (if (= (call-leaf am_and_s_dl_ok lg) 0) (return -3))
+  (let ((down i64 (load-u64 lg 64)) (up i64 (load-u64 lg 56)) (n i64 (load-u64 lg 0)) (i i64 0))
+    (if (and (= down 0) (!= up 0) (!= e (load-u64 lg 8))) (return (call-leaf am_and_s_dl_adv lg e)))
+    (if (and (= down 0) (= up 0) (<= e 0)) (return -1))
+    (if (and (= down 0) (= up 0) (> (load-u64 lg 8) 0) (< e (load-u64 lg 8))) (return -2))
+    (put-u64! lg 80 0)
+    (if (or (!= down 0) (!= up 0)) (return 0))
+    (put-u64! lg 56 1)
+    (put-u64! lg 8 e)
+    (while (< i n)
+      (let ((eo i64 (shl (+ 59 (call-leaf am_and_s_dl_at lg i)) 3)))
+        (if (= (load-u64 lg eo) -1) (put-u64! lg eo e)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; 4 POP the head iff its ingress id is id in O(1) (advances ring head in word 9 bits 16..19); returns its slot,
+;; else -1 (also when torn down or empty, lg untouched).
+(def am_and_s_dl_pop ((lg (slice u8 mut)) (id i64)) -> i64
+  (if (or (= (call-leaf am_and_s_dl_ok lg) 0) (!= (load-u64 lg 64) 0) (= (load-u64 lg 0) 0)) (return -1))
+  (let ((s i64 (call-leaf am_and_s_dl_at lg 0)) (n i64 (load-u64 lg 0)) (mh i64 (load-u64 lg 72)))
+    (if (!= (load-u64 lg (shl (+ 43 s) 3)) id) (return -1))
+    (let ((m i64 (bit-and (bit-and mh 65535) (bit-not (shl 1 s))))
+          (nh i64 (bit-and (+ (bit-and (shr mh 16) 15) 1) 15)))
+      (put-u64! lg 0 (- n 1))
+      (put-u64! lg 72 (bit-or m (shl nh 16)))
+      (return s))))
+
+;; Deep-link FIFO dispatcher (op codes in AlienDeepLinkQueue.DL_*): 0 ENQUEUE, 1 MOUNT, 2 ADVANCE, 3 PEEK (head slot
+;; iff mounted and stamped with the positive committed epoch, else -1), 4 POP, 5 TEARDOWN (latches torn down, empties
+;; the FIFO, clears mounted; returns the dropped count, 0 when already torn down). Every negative result leaves lg
+;; byte-identical, so the JNI wrapper's JNI_ABORT release never drops a mutation.
+(def am_and_s_dl ((lg (slice u8 mut)) (op i64) (v i64)) -> i64
+  (if (= (call-leaf am_and_s_dl_ok lg) 0) (return -3))
+  (if (= op 0) (return (call-leaf am_and_s_dl_enq lg v)))
+  (if (= op 1) (return (call-leaf am_and_s_dl_mount lg v)))
+  (if (= op 2) (return (call-leaf am_and_s_dl_adv lg v)))
+  (if (= op 4) (return (call-leaf am_and_s_dl_pop lg v)))
+  (let ((n i64 (load-u64 lg 0)) (down i64 (load-u64 lg 64)))
+    (if (= op 3)
+      (let ((s i64 (call-leaf am_and_s_dl_at lg 0)))
+        (if (or (!= down 0) (= (load-u64 lg 56) 0) (= n 0)) (return -1))
+        (return (if (and (= (load-u64 lg (shl (+ 59 s) 3)) (load-u64 lg 8)) (> (load-u64 lg 8) 0)) s -1))))
+    (if (or (!= op 5) (!= down 0)) (return (if (= op 5) 0 -3)))
+    (put-u64! lg 64 1) (put-u64! lg 0 0) (put-u64! lg 72 0) (put-u64! lg 56 0) (put-u64! lg 80 0)
+    (return n)))
+
 ;; Array-leaf dispatcher behind the single `nativeLeafCall` JNI entry point: a = read-only input region,
 ;; b / c = output arrays, s0..s5 = scalars (op codes and operand roles in AlienJniBridge.LEAF_*).
 (def am_and_s_call ((op i64) (a (slice u8)) (b (slice u8 mut)) (c (slice u8 mut))
@@ -1257,4 +1582,7 @@
   (if (= op 9) (return (call-leaf am_and_s_img b s0 s1 s2 s3 s4)))
   (if (= op 10) (return (call-leaf am_and_s_draw_rect b s0 s1 s2 s3 s4)))
   (if (= op 11) (return (call-leaf am_and_s_nav a b s0 s1 s2 s3)))
+  (if (= op 12) (return (call-leaf am_and_s_ins a b s0 s1)))
+  (if (= op 13) (return (if (= s0 0) (call-leaf am_and_s_env_ok a 0) (call-leaf am_and_s_root a b))))
+  (if (= op 14) (return (call-leaf am_and_s_dl b s0 s1)))
   (return -1))
