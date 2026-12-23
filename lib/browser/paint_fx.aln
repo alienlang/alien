@@ -94,16 +94,34 @@
       (let* ((rc (clamp-px rad 0 256)) (rr (fxand (fxshr rgba 24) 255)) (gg (fxand (fxshr rgba 16) 255))
              (bb (fxand (fxshr rgba 8) 255)) (body (make-rgba-span rw rr gg bb 255)))
         (build-rrect-caps-loop rw rc 0 rr gg bb (list body)))))
-  ;; Unchecked inner scanline loop for fill-row-px! after entry bounds validation.
-  (def- fill-row-px-go! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec (cond
+  ;; Unchecked inner scanline loop for opaque fill-row-px! using single 32-bit word stores (channels proven in 0..255).
+  (def- fill-row-opq-go! ((buf !u8-vec) (off i64) (rem i64) (px32 i64)) -> !u8-vec
+    (if (fx<= rem 0) buf (fill-row-opq-go! (u8-vec-set-u32 buf off px32) (fx+ off 4) (fx- rem 1) px32)))
+  ;; Unchecked inner scanline loop for alpha-blended fill-row-px! with hoisted premultiplied channels (proven in 0..255).
+  (def- fill-row-alp-go! ((buf !u8-vec) (off i64) (rem i64) (rra i64) (gga i64) (bba i64) (inv i64)) -> !u8-vec
+    (if (fx<= rem 0) buf
+      (let* ((nr (fxshr (fx+ rra (fx* (u8-vec-ref buf off) inv)) 8))
+             (ng (fxshr (fx+ gga (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 8))
+             (nb (fxshr (fx+ bba (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 8))
+             (px32 (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) 4278190080)))))
+        (fill-row-alp-go! (u8-vec-set-u32 buf off px32) (fx+ off 4) (fx- rem 1) rra gga bba inv))))
+  ;; Cold byte-checked fallback preserving exact u8-vec-set range trap when any channel is outside [0, 255].
+  (def- fill-row-px-slow! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec (cond
       ((fx<= rem 0) buf) ((fx= aa 255) (let* (((b1 !u8-vec) (u8-vec-set buf off rr))
               ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) gg)) ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) bb))
-              ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255))) (fill-row-px-go! b4 (fx+ off 4) (fx- rem 1) rr gg bb aa))) (t
-       (let* ((inv (fx- 255 aa)) (dr (at buf off)) (dg (at buf (fx+ off 1))) (db (at buf (fx+ off 2)))
+              ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255))) (fill-row-px-slow! b4 (fx+ off 4) (fx- rem 1) rr gg bb aa))) (t
+       (let* ((inv (fx- 255 aa)) (dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1))) (db (u8-vec-ref buf (fx+ off 2)))
               (nr (fxshr (fx+ (fx* rr aa) (fx* dr inv)) 8)) (ng (fxshr (fx+ (fx* gg aa) (fx* dg inv)) 8))
               (nb (fxshr (fx+ (fx* bb aa) (fx* db inv)) 8)) ((b1 !u8-vec) (u8-vec-set buf off nr))
               ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) ng)) ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) nb))
-              ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255))) (fill-row-px-go! b4 (fx+ off 4) (fx- rem 1) rr gg bb aa)))))
+              ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255))) (fill-row-px-slow! b4 (fx+ off 4) (fx- rem 1) rr gg bb aa)))))
+  ;; Unchecked inner scanline loop for fill-row-px! after entry bounds validation.
+  (def- fill-row-px-go! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
+    (if (and (fx>= rr 0) (fx<= rr 255) (fx>= gg 0) (fx<= gg 255) (fx>= bb 0) (fx<= bb 255) (fx>= aa 0) (fx<= aa 255))
+      (if (fx= aa 255)
+        (fill-row-opq-go! buf off rem (fxor rr (fxor (fxshl gg 8) (fxor (fxshl bb 16) 4278190080))))
+        (fill-row-alp-go! buf off rem (fx* rr aa) (fx* gg aa) (fx* bb aa) (fx- 255 aa)))
+      (fill-row-px-slow! buf off rem rr gg bb aa)))
   ;; Blend or overwrite rem pixels along one scanline starting at byte offset off (bounds-checked once at entry).
   (def fill-row-px! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
     (let ((blen (u8-vec-len buf))) (if (or (fx<= rem 0) (fx< off 0) (fx> off blen) (fx> rem (fxshr (fx- blen off) 2))) buf
@@ -319,7 +337,7 @@
   (def fnv-u32 ((h i64) (v i64)) -> i64 (fnv-byte (fnv-byte (fnv-byte (fnv-byte h v) (fxshr v 8)) (fxshr v 16)) (fxshr v 24)))
   ;; Unchecked inner loop for fnv-str after bounds validation.
   (def- fnv-str-go ((h i64) (s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) h (fnv-str-go (fnv-byte h (lim/lim-b-at s i)) s (fx+ i 1) n)))
+    (if (fx>= i n) h (fnv-str-go (fnv-byte h (byte s i)) s (fx+ i 1) n)))
   ;; Mix string bytes s[i..n) into an FNV-1a hash accumulator (bounds-checked once at entry).
   (def fnv-str ((h i64) (s str) (i i64) (n i64)) -> i64 (let ((sl (len s)))
       (if (or (fx< i 0) (fx>= i n) (fx> n sl)) h (fnv-str-go h s i n))))
@@ -328,7 +346,7 @@
   ;; Unchecked inner loop for hash-tile-span! after bounds validation.
   (def- hash-tile-span-go! ((hs !i64-vec) (nx i64) (ty i64) (ty1 i64) (tx0 i64) (tx i64) (tx1 i64) (mix i64)) -> !i64-vec
     (cond ((fx> ty ty1) hs) ((fx> tx tx1) (hash-tile-span-go! hs nx (fx+ ty 1) ty1 tx0 tx0 tx1 mix)) (t
-       (let* ((idx (fx+ (fx* ty nx) tx)) (h1 (fnv-u32 (at hs idx) mix)) ((hs1 !i64-vec) (i64-vec-set hs idx h1)))
+       (let* ((idx (fx+ (fx* ty nx) tx)) (h1 (fnv-u32 (i64-vec-ref hs idx) mix)) ((hs1 !i64-vec) (i64-vec-set hs idx h1)))
          (hash-tile-span-go! hs1 nx ty ty1 tx0 (fx+ tx 1) tx1 mix)))))
   ;; Mix command hash into every tile bucket in [tx0..tx1] x [ty..ty1] (bounds-checked once at entry).
   (def hash-tile-span! ((hs !i64-vec) (nx i64) (ty i64) (ty1 i64) (tx0 i64) (tx i64) (tx1 i64) (mix i64)) -> !i64-vec
