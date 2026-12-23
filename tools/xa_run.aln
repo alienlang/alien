@@ -44,13 +44,13 @@
                      (compiler (xar-resolve-tool (get-or opts "compiler" nil) self-dir (list "alien-compiler" "xa_stage2") "compiler" "--compiler" mnts)))
                     (let ((repo-root (xar-detect-repo-root self-dir cli)))
                       (xar-let-ok-with (e (xar-err e 1))
-                        ((lib-dir (xar-resolve-lib-dir (get-or opts "lib-dir" nil) repo-root)))
+                        ((lib-dirs (xar-resolve-lib-dirs (xar-lib-dirs opts) repo-root)))
                         (let* ((env-no-cache (equal (xar-getenv proc-env "ALIEN_SCRIPT_NO_CACHE") "1"))
                                (no-cache (or (get-or opts "no-cache" nil)
                                              (and env-no-cache (not (get-or opts "build-only" nil))))))
                           (if no-cache
-                            (xar-run-no-cache opts cli compiler lib-dir)
-                            (xar-run-cached opts cli compiler lib-dir repo-root proc-env proc-st mnts))))))))))))))))
+                            (xar-run-no-cache opts cli compiler lib-dirs)
+                            (xar-run-cached opts cli compiler lib-dirs repo-root proc-env proc-st mnts))))))))))))))))
 
 ;; Return true when `--self-test` is combined with a script path or script-execution flags (only `--cli`, `--compiler`, and `--gc-size`/`--gc-thresh` are allowed).
 (def- xar-self-test-conflict-p ((opts xar-Opts)) -> bool
