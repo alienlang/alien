@@ -41,7 +41,7 @@
 (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
   (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-;; Return the canonical list of all 38 expected `am_sdk_s_*` Typed Alien-S leaf symbol names.
+;; Return the canonical list of all 40 expected `am_sdk_s_*` Typed Alien-S leaf symbol names.
 (def- expected-sdk-leaf-names () -> (list str)
   (list "am_sdk_s_is_simple_ltr" "am_sdk_s_tcache_hash" "am_sdk_s_tcache_op"
         "am_sdk_s_scroll_vel_q4" "am_sdk_s_color_math_op" "am_sdk_s_match_suffix"
@@ -54,16 +54,16 @@
         "am_sdk_s_modal_geom" "am_sdk_s_touch_fsm_op" "am_sdk_s_f32_round" "am_sdk_s_f64_round"
         "am_sdk_s_scalar_plan" "am_sdk_s_chrome_apply_d" "am_sdk_s_f32_eq" "am_sdk_s_xform_apply"
         "am_sdk_s_compositor_plan" "am_sdk_s_clip_plan" "am_sdk_s_px_q4_rational" "am_sdk_s_viewport_op"
-        "am_sdk_s_child_frame_plan" "am_sdk_s_bench_stats"))
+        "am_sdk_s_child_frame_plan" "am_sdk_s_bench_stats" "am_sdk_s_viewport_plan" "am_sdk_s_measured_q4"))
 
-;; Map `nm` to its index 0..37 in `names`, or -1 if unexpected.
+;; Map `nm` to its index 0..39 in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
   (cond
     ((null names) -1)
     ((equal nm (car names)) idx)
     (t (leaf-bit nm (cdr names) (fx+ idx 1)))))
 
-;; Mark `nm` in 38-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
+;; Mark `nm` in 40-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
 (def- mark-leaf-sym ((nm str) (seen i64)) -> i64
   (let ((b (leaf-bit nm (expected-sdk-leaf-names) 0)))
     (if (fx< b 0)
@@ -71,7 +71,7 @@
       (let ((bit (fxshl 1 b)))
         (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
 
-;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 38 STB_GLOBAL+STV_HIDDEN leaves.
+;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 40 STB_GLOBAL+STV_HIDDEN leaves.
 (def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64)
                      (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
   (if (fx>= i nsyms)
@@ -93,7 +93,7 @@
                 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
             (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
 
-;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 38 hidden leaves (274877906943).
+;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 40 hidden leaves (1099511627775).
 (def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
   (if (fx>= i shnum)
     -1
@@ -115,10 +115,10 @@
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
                 ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz)
-                        stroff (fx+ stroff strsz) 1 0) 274877906943) 0)
+                        stroff (fx+ stroff strsz) 1 0) 1099511627775) 0)
                 (t -1)))))))))
 
-;; Verify ELF64 relocatable object magic, e_machine, 0 UND, and exact 38 hidden leaves (0=ok, 1=skip, -1=fail).
+;; Verify ELF64 relocatable object magic, e_machine, 0 UND, and exact 40 hidden leaves (0=ok, 1=skip, -1=fail).
 (def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
   (let* ((bs (read-file obj))
          (blen (len bs)))
@@ -157,7 +157,7 @@
         (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s target " tgt ":\n" (at rc 1) (at rc 2))) -1)
         (progn
           (print (cat "[OK] test_android_sdk_leaf_s target " tgt
-                      " (" (str (len (read-file obj))) " B, 0 UND, 38 hidden)"))
+                      " (" (str (len (read-file obj))) " B, 0 UND, 40 hidden)"))
           (run-target-specs alien src wd hdr nm irv (cdr xs) nil (fx+ skips vr)))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
@@ -588,10 +588,12 @@
     "  }\n"
     "  assert(am_sdk_s_px_q4_rational(3, 48) == 16 && am_sdk_s_px_q4_rational(-3, 96) == -8);\n"
     "  assert(am_sdk_s_px_q4_rational(33554432, 16) == -2147483649LL);\n"
-    "  int64_t vp[19] = {0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0}, q4[8];\n"
-    "  assert(am_sdk_s_viewport_op(NULL, 19, 0, 10, 10, 0, fbits(2.0f), q4) == -1);\n"
-    "  assert(am_sdk_s_viewport_op(vp, 18, 0, 10, 10, 0, fbits(2.0f), q4) == -1);\n"
-    "  assert(am_sdk_s_viewport_op(vp, 19, 0, 0, 10, 0, fbits(2.0f), q4) == -1);\n"
+    "  int64_t vp[22] = {0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0}, q4[8];\n"
+    "  assert(am_sdk_s_viewport_op(NULL, 22, 0, 10, 10, 0, fbits(2.0f), q4) == -1);\n"
+    "  assert(am_sdk_s_viewport_op(vp, 21, 0, 10, 10, 0, fbits(2.0f), q4) == -1);\n"
+    "  assert(am_sdk_s_viewport_op(vp, 22, 0, 10, 10, 0, fbits(2.0f), NULL) == -1);\n"
+    "  assert(am_sdk_s_viewport_plan(vp, 18, 10, 10, 0, fbits(2.0f), q4) == -1);\n"
+    "  assert(am_sdk_s_viewport_plan(vp, 22, 0, 10, 0, fbits(2.0f), q4) == -1);\n"
     "  for (long i = 0; i < 300000; i++) {\n"
     "    int mode = (int)(xs64() & 1), force = (int)((xs64() & 7) == 0);\n"
     "    int64_t w = 1 + (int64_t)(xs64() % 3000), h = 1 + (int64_t)(xs64() % 3000);\n"
@@ -605,7 +607,7 @@
     "    int64_t ime = pv[4] < h ? pv[4] : h, cand[7] = {w, h, top, bot, left, right, ime};\n"
     "    int changed = 0; for (int k = 0; k < 7; k++) changed |= cand[k] != vp[5 + k];\n"
     "    int64_t dbv = fbits(d) | (int64_t)(xs64() & 0x7FFFFFFF00000000ULL);\n"
-    "    int64_t r = am_sdk_s_viewport_op(vp, 19, 0, w, h, force | (mode << 1), dbv, q4);\n"
+    "    int64_t r = am_sdk_s_viewport_plan(vp, 22, w, h, force | (mode << 1), dbv, q4);\n"
     "    assert(memcmp(&vp[12], cand, sizeof cand) == 0);\n"
     "    if (!changed && !force) { assert(r == 0); continue; }\n"
     "    if (mode == 0) {\n"
@@ -619,32 +621,110 @@
     "      for (int k = 0; k < 7; k++) assert(q4[k + 1] == ref_px_q4_rational(cand[k], s));\n"
     "    }\n"
     "    if (xs64() & 3) {\n"
-    "      assert(am_sdk_s_viewport_op(vp, 19, 1, 0, 0, 0, 0, q4) == 0);\n"
+    "      assert(am_sdk_s_viewport_op(vp, 22, 1, 0, 0, 0, 0, q4) == 0);\n"
     "      assert(memcmp(&vp[5], cand, sizeof cand) == 0);\n"
     "    }\n"
     "  }\n"
-    "  assert(am_sdk_s_viewport_op(vp, 19, 0, 50, 50, 3, fbits(INFINITY), q4) == -1);\n"
+    "  assert(am_sdk_s_viewport_plan(vp, 22, 50, 50, 3, fbits(INFINITY), q4) == -1);\n"
     "  /* INT64_MIN insets clamp to 0 (no wrap); +Inf with dirty upper 32 bits still fails closed */\n"
     "  for (int mode = 0; mode <= 1; mode++) {\n"
-    "    int64_t vm[19] = {INT64_MIN, INT64_MIN, INT64_MIN, INT64_MIN, INT64_MIN, -1, -1, -1, -1, -1, -1, -1,\n"
-    "                      0, 0, 0, 0, 0, 0, 0}, qm[8];\n"
+    "    int64_t vm[22] = {INT64_MIN, INT64_MIN, INT64_MIN, INT64_MIN, INT64_MIN, -1, -1, -1, -1, -1, -1, -1,\n"
+    "                      0, 0, 0, 0, 0, 0, 0, -1, -1, 0}, qm[8];\n"
     "    int64_t dirty_db = fbits(2.0f) | (int64_t)0x7FFFFFFF00000000LL;\n"
-    "    assert(am_sdk_s_viewport_op(vm, 19, 0, 100, 200, 1 | (mode << 1), dirty_db, qm) == 1);\n"
+    "    assert(am_sdk_s_viewport_op(vm, 22, 0, 100, 200, 1 | (mode << 1), dirty_db, qm) == 3);\n"
     "    assert(vm[0] == INT64_MIN && vm[12] == 100 && vm[13] == 200);\n"
     "    for (int k = 14; k < 19; k++) assert(vm[k] == 0);\n"
     "    assert(qm[0] == 32 && qm[1] == (mode ? 800 : ref_pxq4(100, 2.0f)) && qm[3] == 0 && qm[7] == 0);\n"
     "    vm[0] = INT64_MAX; vm[1] = INT64_MAX;\n"
-    "    assert(am_sdk_s_viewport_op(vm, 19, 0, 100, 200, 1 | (mode << 1), dirty_db, qm) == 1);\n"
+    "    assert(am_sdk_s_viewport_plan(vm, 22, 100, 200, 1 | (mode << 1), dirty_db, qm) == 1);\n"
     "    assert(vm[14] == 200 && vm[15] == 0);\n"
-    "    if (mode) assert(am_sdk_s_viewport_op(vm, 19, 0, 50, 50, 3, (int64_t)0x5A5A5A5A7F800000LL, qm) == -1);\n"
+    "    if (mode) assert(am_sdk_s_viewport_plan(vm, 22, 50, 50, 3, (int64_t)0x5A5A5A5A7F800000LL, qm) == -1);\n"
     "  }\n"
+    (c11-unit-src-8)
     (c11-unit-src-6)
     (c11-unit-src-7)
     "  printf(\"[OK] test_android_sdk_leaf_s (C11 caller ASan/UBSan + header parity\"\n"
-    "         \" + ABI boundary checks: all 38 leaves verified%s)\\n\",\n"
+    "         \" + ABI boundary checks: all 40 leaves verified%s)\\n\",\n"
     "         full ? \", exhaustive 2^32 f32_round sweep\" : \"\");\n"
     "  return 0;\n"
     "}\n"))
+
+;; Emit part 8 of the C11 unit (Activity viewport host state machine vs the replaced Java, measured_q4 packing).
+(def- c11-unit-src-8 () -> str
+  (cat
+    "  /* 13. viewport_op host ops 0..3 vs a model of the replaced Activity Java fields (pending size, posted,\n"
+    "   * env-invalidate latch), with op 0 plans checked against viewport_plan on a state copy */\n"
+    "  {\n"
+    "    int64_t hv[22] = {0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0};\n"
+    "    int64_t hq[8], pq[8], pv[22], rpw = -1, rph = -1;\n"
+    "    int rposted = 0, rlatch = 0;\n"
+    "    long seen[10] = {0};\n"
+    "    static const int64_t dims[6] = {INT32_MIN, -1, 0, 1, 720, 1080};\n"
+    "    assert(am_sdk_s_viewport_op(hv, 22, 4, 0, 0, 0, 0, hq) == -1);\n"
+    "    assert(am_sdk_s_viewport_op(hv, 22, -1, 0, 0, 0, 0, hq) == -1);\n"
+    "    for (long i = 0; i < 1000000; i++) {\n"
+    "      int ev = (int)(xs64() % 5);\n"
+    "      int64_t a = (xs64() & 3) ? dims[xs64() % 6] : (int64_t)(xs64() % 3000);\n"
+    "      int64_t b = (xs64() & 3) ? dims[xs64() % 6] : (int64_t)(xs64() % 3000);\n"
+    "      if ((xs64() & 7) == 0) hv[xs64() % 5] = (int64_t)(xs64() % 300) - 20;\n"
+    "      if ((xs64() & 63) == 0) hv[5 + (xs64() & 1)] = (xs64() & 1) ? -1 : 0;\n"
+    "      if (ev == 0) {\n"
+    "        int want = 0;\n"
+    "        if (a > 0 && b > 0 && (a != rpw || b != rph)) {\n"
+    "          rpw = a; rph = b;\n"
+    "          if (!rposted) { rposted = 1; want = 1; }\n"
+    "        }\n"
+    "        assert(am_sdk_s_viewport_op(hv, 22, 2, a, b, 0, 0, hq) == want);\n"
+    "        seen[want]++;\n"
+    "      } else if (ev == 1 || ev == 2) {\n"
+    "        int force = ev == 2, canp = (xs64() & 7) != 0, want = 0;\n"
+    "        if (force && (hv[5] <= 0 || hv[6] <= 0)) {\n"
+    "          want = 2;\n"
+    "        } else {\n"
+    "          if (force) rlatch = 1;\n"
+    "          if (!rposted && canp) { rposted = 1; want = 1; }\n"
+    "        }\n"
+    "        assert(am_sdk_s_viewport_op(hv, 22, 3, force, canp, 0, 0, hq) == want);\n"
+    "        seen[2 + want]++;\n"
+    "      } else if (ev == 3) {\n"
+    "        int alive = (xs64() & 7) != 0, mode = (int)(xs64() & 1);\n"
+    "        float d = dens_tab[xs64() % 9];\n"
+    "        int64_t cw = rpw > 0 ? rpw : a, ch = rph > 0 ? rph : b, want = -2;\n"
+    "        rposted = 0;\n"
+    "        memcpy(pv, hv, sizeof pv);\n"
+    "        if (alive && cw > 0 && ch > 0) {\n"
+    "          int inv = rlatch;\n"
+    "          rlatch = 0;\n"
+    "          want = am_sdk_s_viewport_plan(pv, 22, cw, ch, (mode << 1) | inv, fbits(d), pq);\n"
+    "          if (want == 1 && inv) want = 3;\n"
+    "        }\n"
+    "        int64_t got = am_sdk_s_viewport_op(hv, 22, 0, a, b, (alive ? 0 : 4) | (mode << 1), fbits(d), hq);\n"
+    "        assert(got == want && memcmp(&hv[5], &pv[5], 14 * sizeof hv[0]) == 0);\n"
+    "        if (got == 1 || got == 3) assert(memcmp(hq, pq, sizeof hq) == 0 && hv[12] == cw && hv[13] == ch);\n"
+    "        seen[got == -2 ? 5 : (got == 0 ? 6 : (got == 1 ? 7 : 8))]++;\n"
+    "      } else if (xs64() & 1) {\n"
+    "        assert(am_sdk_s_viewport_op(hv, 22, 1, 0, 0, 0, 0, hq) == 0);\n"
+    "        assert(memcmp(&hv[5], &hv[12], 7 * sizeof hv[0]) == 0);\n"
+    "        seen[9]++;\n"
+    "      }\n"
+    "      assert(hv[19] == rpw && hv[20] == rph && hv[21] == (int64_t)(rposted | (rlatch << 1)));\n"
+    "    }\n"
+    "    for (int k = 0; k < 10; k++) {\n"
+    "      if (seen[k] <= 1000) { fprintf(stderr, \"viewport host seen[%d]=%ld\\n\", k, seen[k]); abort(); }\n"
+    "    }\n"
+    "  }\n"
+    "  /* 14. measured_q4 == clampQ4Coord(pxToQ4(w), maxW) | clampQ4Coord(pxToQ4(h)) << 32 (one crossing) */\n"
+    "  for (long i = 0; i < 2000000; i++) {\n"
+    "    int32_t w = (int32_t)xs64(), h = (int32_t)xs64();\n"
+    "    int32_t mx = (i & 1) ? (int32_t)(xs64() % 100000) - 1000 : (int32_t)xs64();\n"
+    "    if (i & 2) { w = (int32_t)(xs64() % 5000) - 10; h = (int32_t)(xs64() % 5000) - 10; }\n"
+    "    float d = dens_tab[xs64() % 9];\n"
+    "    int64_t rw = ref_pxq4(w, d), rh = ref_pxq4(h, d);\n"
+    "    rw = rw < 0 ? 0 : rw; rh = rh < 0 ? 0 : rh;\n"
+    "    if (mx > 0 && rw > mx) rw = mx;\n"
+    "    rw = rw > 536870911 ? 536870911 : rw; rh = rh > 536870911 ? 536870911 : rh;\n"
+    "    assert(am_sdk_s_measured_q4(w, h, mx, fbits(d)) == (rw | (rh << 32)));\n"
+    "  }\n"))
 
 ;; Emit part 6 of the C11 unit (child frame planner, onMeasure child skip, rgba8 admission vs Java logic).
 (def- c11-unit-src-6 () -> str
@@ -736,7 +816,7 @@
     "    assert(am_sdk_s_scalar_plan(8, y, base, fbits(d)) == ref_q4px(q, d));\n"
     "  }\n"))
 
-;; Assemble full C11 unit + header-parity + ASan/UBSan test source covering all 38 SDK leaves.
+;; Assemble full C11 unit + header-parity + ASan/UBSan test source covering all 40 SDK leaves.
 (def- c11-unit-src () -> str
   (cat (c11-unit-src-1) (c11-unit-src-2) (c11-unit-src-3) (c11-unit-src-4) (c11-unit-src-5)))
 
@@ -756,7 +836,7 @@
               (progn (print "[SKIP] test_android_sdk_leaf_s (Valgrind): valgrind not found") 1)
               (let ((rv (sh/exec-cmd (list vg "-q" "--error-exitcode=97" "--leak-check=full" pbin) "")))
                 (if (fx= (at rv 0) 0)
-                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 38 leaves)") 0)
+                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 40 leaves)") 0)
                   (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s (Valgrind):\n" (at rv 1) (at rv 2)))
                          -1))))))))))
 
@@ -1340,17 +1420,18 @@
            "  public void registerOnBackInvokedCallback(int p, OnBackInvokedCallback c) {}\n"
            "  public void unregisterOnBackInvokedCallback(OnBackInvokedCallback c) {}\n}\n"))))
 
-;; Compile-check AlienCounterActivity + AlienPulseFeedActivity (Typed Alien-S viewport callers) against the stubs.
+;; Compile-check AndroidViewTypes.HostActivity + its Counter and PulseFeed subclasses (viewport host) vs stubs.
 (def- compile-activities ((root str) (wd str) (javac str) (stubs str) (cls str)) -> i64 (!io !fs !exec)
   (let* ((acls (sh/path-join wd "activity-classes"))
          (_ (sh/mkdir-p acls))
          (jsdk (sh/path-join root "ext/touch/android/sdk/java/com/alien/touch/sdk"))
          (srcp (cat stubs ":" (sh/path-join root "ext/touch/android/src/main/java")))
          (r (sh/exec-cmd (list javac "-Xlint:all,-deprecation" "-Werror" "-cp" cls "-sourcepath" srcp "-d" acls
+                               (sh/path-join jsdk "AndroidViewTypes.java")
                                (sh/path-join jsdk "AlienCounterActivity.java")
                                (sh/path-join jsdk "AlienPulseFeedActivity.java")) "")))
     (if (fx= (at r 0) 0)
-      (progn (print "[OK] test_android_sdk_leaf_s (javac -Xlint:all -Werror: Counter + PulseFeed viewport callers)") 0)
+      (progn (print "[OK] test_android_sdk_leaf_s (javac -Xlint:all -Werror: Host + Counter + PulseFeed activities)") 0)
       (progn (print-err (cat "[FAIL] javac activities:\n" (at r 1) (at r 2))) -1))))
 
 ;; Write minimal Android framework stubs (part 4: widget classes).
@@ -1725,7 +1806,7 @@
       "      chk(TextMeasureCache.scalarPlan(3, 3, 0, d) == Math.max(1, (int) Math.round(0.75 * d)), \"bw075\");\n"
       "      chk((int) TextMeasureCache.scalarPlan(4, 16, 0, d) == Float.floatToRawIntBits(16f * d), \"rad16\");\n"
       "      int sJ = com.alien.touch.AlienInsetsTracker.computeScaleQ4FromPxPerDp(d);\n"
-      "      long[] vp = {48, 96, 12, 20, 300, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0};\n"
+      "      long[] vp = {48, 96, 12, 20, 300, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0};\n"
       "      long[] q = new long[8];\n"
       "      chk(TextMeasureCache.viewportOp(vp, 0, 1080, 2400, 2, d, q) == 1 && q[0] == sJ, \"rational scale\");\n"
       "      int[] px = {1080, 2400, 48, 96, 12, 20, 300};\n"
@@ -1736,9 +1817,9 @@
       "      chk(TextMeasureCache.viewportOp(vp, 1, 0, 0, 0, 0f, q) == 0 && vp[5] == 1080 && vp[11] == 300,\n"
       "          \"commit\");\n"
       "      chk(TextMeasureCache.viewportOp(vp, 0, 1080, 2400, 2, d, q) == 0, \"unchanged skip\");\n"
-      "      chk(TextMeasureCache.viewportOp(vp, 0, 1080, 2400, 3, d, q) == 1, \"forced invalidate\");\n"
+      "      chk(TextMeasureCache.viewportOp(vp, 0, 1080, 2400, 3, d, q) == 3, \"forced invalidate\");\n"
       "    }\n"
-      "    long[] vp0 = {30, 5000, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0};\n"
+      "    long[] vp0 = {30, 5000, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0};\n"
       "    long[] q0 = new long[8];\n"
       "    chk(TextMeasureCache.viewportOp(vp0, 0, 720, 1280, 0, b.getDensity(), q0) == 1 && q0[0] == b.scaleQ4()\n"
       "        && q0[1] == b.pxToQ4(720) && q0[2] == b.pxToQ4(1280) && q0[3] == b.pxToQ4(30)\n"
@@ -1828,6 +1909,7 @@
       "    nc.densityDpi = android.content.res.Configuration.DENSITY_DPI_UNDEFINED;\n"
       "    chk(b.refreshConfiguration(nc) && b.getDensity() == 2.0f, \"undefined dpi -> DisplayMetrics 2.0f\");\n"
       "    runScrollPxBenchChecks(b);\n"
+      "    runViewportHostChecks(b);\n"
       "    System.out.println(\"[OK] test_android_sdk_leaf_s (live JVM float32 leaf parity: units, viewport,\"\n"
       "        + \" transforms, clip)\");\n"
       "  }\n"))
@@ -1996,6 +2078,95 @@
       "        + \" + scroll phys px 200k vs original Java)\");\n"
       "  }\n"))
 
+;; Return part 9 of the live JVM test runner (viewport host state machine and measured q4 vs replaced Java).
+(def- jvm-runner-part-9 () -> str
+  (cat
+      "  /* viewportOp ops 0..3 vs a model of the replaced Activity Java (pending size, posted, invalidate latch,\n"
+      "   * inset clamping, backend / AlienInsetsTracker q4), and scalarOp 7 vs the replaced measure q4 pair. */\n"
+      "  private static void runViewportHostChecks(AndroidViewBackend b) {\n"
+      "    java.util.Random r = new java.util.Random(0x10ACL);\n"
+      "    long[] vp = {0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0};\n"
+      "    long[] q = new long[8], pq = new long[8];\n"
+      "    int[] dims = {Integer.MIN_VALUE, -1, 0, 1, 720, 1080}, seen = new int[10];\n"
+      "    int pw = -1, ph = -1;\n"
+      "    boolean posted = false, latch = false;\n"
+      "    float d0 = b.getDensity();\n"
+      "    chk(TextMeasureCache.viewportOp(vp, 3, 0, 1, 0, 0f, vp) == -1\n"
+      "        && TextMeasureCache.viewportOp(vp, 4, 0, 0, 0, 0f, q) == -1\n"
+      "        && TextMeasureCache.viewportOp(new long[21], 1, 0, 0, 0, 0f, q) == -1\n"
+      "        && TextMeasureCache.viewportOp(vp, 3, 0, 1, 0, 0f, null) == -1 && vp[21] == 0L,\n"
+      "        \"viewportOp guards\");\n"
+      "    for (int i = 0; i < 200000; i++) {\n"
+      "      int ev = r.nextInt(5), a = r.nextBoolean() ? dims[r.nextInt(6)] : r.nextInt(3000);\n"
+      "      int c = r.nextBoolean() ? dims[r.nextInt(6)] : r.nextInt(3000), want = 0;\n"
+      "      if (r.nextInt(4) == 0) vp[r.nextInt(5)] = r.nextInt(300) - 20;\n"
+      "      if (r.nextInt(64) == 0) vp[5 + r.nextInt(2)] = r.nextBoolean() ? -1 : 0;\n"
+      "      if (ev == 0) {\n"
+      "        if (a > 0 && c > 0 && (a != pw || c != ph)) {\n"
+      "          pw = a;\n          ph = c;\n"
+      "          if (!posted) { posted = true; want = 1; }\n"
+      "        }\n"
+      "        chk(TextMeasureCache.viewportOp(vp, 2, a, c, 0, 0f, q) == want, \"layout change #\" + i);\n"
+      "        seen[want]++;\n"
+      "      } else if (ev <= 2) {\n"
+      "        boolean force = ev == 2, canPost = r.nextInt(8) != 0;\n"
+      "        if (force && !(vp[5] > 0L && vp[6] > 0L)) {\n"
+      "          want = 2;\n"
+      "        } else {\n"
+      "          latch |= force;\n"
+      "          if (!posted && canPost) { posted = true; want = 1; }\n"
+      "        }\n"
+      "        chk(TextMeasureCache.viewportOp(vp, 3, force ? 1 : 0, canPost ? 1 : 0, 0, 0f, q) == want,\n"
+      "            \"schedule #\" + i);\n"
+      "        seen[2 + want]++;\n"
+      "      } else if (ev == 3) {\n"
+      "        boolean alive = r.nextInt(8) != 0;\n"
+      "        int mode = r.nextInt(2), w = pw > 0 ? pw : a, h = ph > 0 ? ph : c;\n"
+      "        posted = false;\n"
+      "        want = -2;\n"
+      "        long[] cand = new long[7];\n"
+      "        if (alive && w > 0 && h > 0) {\n"
+      "          boolean inv = latch;\n"
+      "          latch = false;\n"
+      "          long[] p = new long[5];\n"
+      "          for (int k = 0; k < 5; k++) p[k] = Math.max(0L, vp[k]);\n"
+      "          cand[0] = w; cand[1] = h; cand[2] = Math.min(p[0], h); cand[3] = Math.min(p[1], h - cand[2]);\n"
+      "          cand[4] = Math.min(p[2], w); cand[5] = Math.min(p[3], w - cand[4]); cand[6] = Math.min(p[4], h);\n"
+      "          boolean changed = false;\n"
+      "          for (int k = 0; k < 7; k++) changed |= cand[k] != vp[5 + k];\n"
+      "          want = inv ? 3 : (changed ? 1 : 0);\n"
+      "          pq[0] = mode == 0 ? b.scaleQ4() : com.alien.touch.AlienInsetsTracker.computeScaleQ4FromPxPerDp(d0);\n"
+      "          for (int k = 0; k < 7; k++) {\n"
+      "            pq[k + 1] = mode == 0 ? b.pxToQ4((int) cand[k])\n"
+      "                : com.alien.touch.AlienInsetsTracker.pxToQ4Android(cand[k], (int) pq[0]);\n"
+      "          }\n"
+      "        }\n"
+      "        int got = TextMeasureCache.viewportOp(vp, 0, a, c, (alive ? 0 : 4) | (mode << 1), d0, q);\n"
+      "        chk(got == want && (got < 0 || (vp[12] == w && vp[13] == h && vp[18] == cand[6]))\n"
+      "            && (got <= 0 || java.util.Arrays.equals(q, pq)), \"apply #\" + i);\n"
+      "        seen[got == -2 ? 5 : (got == 0 ? 6 : (got == 1 ? 7 : 8))]++;\n"
+      "      } else if (r.nextBoolean()) {\n"
+      "        chk(TextMeasureCache.viewportOp(vp, 1, 0, 0, 0, 0f, q) == 0 && vp[5] == vp[12] && vp[11] == vp[18],\n"
+      "            \"commit #\" + i);\n"
+      "        seen[9]++;\n"
+      "      }\n"
+      "      chk(vp[19] == pw && vp[20] == ph && vp[21] == ((posted ? 1 : 0) | (latch ? 2 : 0)),\n"
+      "          \"host state #\" + i);\n"
+      "    }\n"
+      "    for (int k = 0; k < 10; k++) chk(seen[k] > 100, \"viewport host coverage \" + k + \": \" + seen[k]);\n"
+      "    for (int i = 0; i < 200000; i++) {\n"
+      "      int w = (i & 1) == 0 ? r.nextInt() : r.nextInt(5000) - 10;\n"
+      "      int h = (i & 4) == 0 ? r.nextInt() : r.nextInt(5000);\n"
+      "      int mx = (i & 2) == 0 ? r.nextInt() : r.nextInt(100000) - 1000;\n"
+      "      long p = TextMeasureCache.scalarOp(7, w, h, mx, Float.floatToRawIntBits(d0), 0);\n"
+      "      chk((int) p == (int) TextMeasureCache.colorMathOp(5, b.pxToQ4(w), mx)\n"
+      "          && (int) (p >>> 32) == (int) TextMeasureCache.colorMathOp(5, b.pxToQ4(h), 0),\n"
+      "          \"measured q4 #\" + i);\n"
+      "    }\n"
+      "    System.out.println(\"[OK] test_android_sdk_leaf_s (live JVM viewport host 200k vs replaced Activity Java\"\n"
+      "        + \" + measured q4 200k vs replaced colorMathOp(5, pxToQ4) pair)\");\n"
+      "  }\n"))
+
 ;; Return part 6 of the live JVM test runner (immediate compositor parity, 1 JNI crossing, 0 B, ns/op).
 (def- jvm-runner-part-6 () -> str
   (cat
@@ -2092,7 +2263,7 @@
   (progn
     (emit-java dir "com/alien/touch/sdk/SdkLeafJvmRunner.java"
       (cat (jvm-runner-part-1) (jvm-runner-part-2) (jvm-runner-part-3) (jvm-runner-part-4) (jvm-runner-part-5)
-           (jvm-runner-part-7) (jvm-runner-part-8) (jvm-runner-part-6)))
+           (jvm-runner-part-7) (jvm-runner-part-8) (jvm-runner-part-9) (jvm-runner-part-6)))
     (emit-java dir "com/alien/touch/sdk/SdkLeafJniProbe.java"
       (cat "package com.alien.touch.sdk;\n"
            "/** Test-only JNI crossing counter exported by the instrumented test .so. */\n"
@@ -2224,7 +2395,8 @@
                                         (sh/path-join jcore "AlienJniBridge.java")) ""))
                           (r-jc (if (fx= (at r-br 0) 0)
                                   (sh/exec-cmd
-                                    (list javac "-Xlint:all,-deprecation" "-Werror" "-cp" cls "-sourcepath" stubs
+                                    (list javac "-Xlint:all,-deprecation" "-Werror" "-cp" cls "-sourcepath"
+                                          (cat stubs ":" (sh/path-join root "ext/touch/android/src/main/java"))
                                           "-d" cls
                                           (sh/path-join jcore "AlienAccessibility.java")
                                           (sh/path-join jcore "AlienGestureClassifier.java")
@@ -2311,7 +2483,7 @@
                   1
                   (let ((tot (fx+ s0 (fx+ s1 (fx+ s2 (fx+ s3 s4))))))
                     (if (fx= tot 0)
-                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 38 hidden, 0 UND, "
+                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 40 hidden, 0 UND, "
                                   "C11 caller ASan/UBSan, live JVM -Xcheck:jni BackendReuseTest + Wave3Loader)"))
                       (print "[PASS-WITH-SKIPS] test_android_sdk_leaf_s (verified; see [SKIP] lines above)"))
                     0))))))))))

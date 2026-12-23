@@ -505,10 +505,10 @@ public final class BackendReuseTest extends Instrumentation {
             && a != backend.measureText(0, 400, (1 << 30) | 224, 0, 0, "Aa")
             && a != backend.measureText(0, 400, 224, 1, 0, "Aa")
             && a != backend.measureText(0, 400, 224, 0, 1, "Aa"), "all measurement inputs key the cache");
-        check(AndroidViewTypes.isSimplePrintableAscii("3m \u00B7 42 likes \u2014 caf\u00E9\u2026"),
+        check(TextMeasureCache.isSimpleSingleLineLtr("3m \u00B7 42 likes \u2014 caf\u00E9\u2026"),
             "fast-measure admits Latin-1 / General Punctuation metadata rows");
-        check(!AndroidViewTypes.isSimplePrintableAscii("line1\nline2")
-            && !AndroidViewTypes.isSimplePrintableAscii("a\u2028b"),
+        check(!TextMeasureCache.isSimpleSingleLineLtr("line1\nline2")
+            && !TextMeasureCache.isSimpleSingleLineLtr("a\u2028b"),
             "fast-measure rejects line breaks");
         check(backend.refreshConfiguration(context.getResources().getConfiguration()), "restore configuration");
         check(a != backend.measureText(0, 400, 224, 0, 0, "Aa"), "invalidate cached sizes after configuration change");
