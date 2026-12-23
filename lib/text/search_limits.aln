@@ -1,8 +1,8 @@
-;;; lib/search_limits.aln -- Shared limits, numeric guards, vector helpers, and SplitMix64 PRNG for bm25, hnsw, and search.
+;;; lib/text/search_limits.aln -- Shared limits, numeric guards, vector helpers, and SplitMix64 PRNG for text.bm25, hnsw, and text.search.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Imports only `result` and `ml.bin_codec`.
 
-(module search_limits
+(module text.search_limits
   (export SearchLimits make-searchlimits searchlimits-p
           searchlimits-max-bytes searchlimits-max-docs searchlimits-max-terms
           searchlimits-max-postings searchlimits-max-positions

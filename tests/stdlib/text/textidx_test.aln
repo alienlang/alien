@@ -1,8 +1,8 @@
 ;;; Independent ordering, substring and edit-distance oracles over deterministic byte fixtures.
 (import result :as r)
-(import textidx_sais :as s)
-(import textidx_fm :as f)
-(import textidx_myers :as m)
+(import text.textidx_sais :as s)
+(import text.textidx_fm :as f)
+(import text.textidx_myers :as m)
 
 ;; Fast assertion failures are represented in the final pure transcript, not raised.
 (def- same-i32? ((a i32-vec) (b i32-vec) (i i64)) -> bool

@@ -5,7 +5,7 @@
 ;;;   <bin> --call main -- run8 <dir>
 
 (import result :as res)
-(import search_limits :as lim)
+(import text.search_limits :as lim)
 (import hnsw :as hnsw)
 (import ml.bin_codec :as bc)
 

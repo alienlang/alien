@@ -1,7 +1,7 @@
 ;;; Myers (1999) bit-parallel edit distance on native unboxed 64-bit words.
-(module textidx_myers
+(module text.textidx_myers
   (import result :as r)
-  (import textidx_sais :as s)
+  (import text.textidx_sais :as s)
   (export TextIdxSearch TextIdxTrace textidx-myers-distance textidx-myers-search textidx-myers-traceback)
 
   ;; Best distance and parallel arrays of exclusive text ends and exact distances.

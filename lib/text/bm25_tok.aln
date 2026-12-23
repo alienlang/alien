@@ -1,9 +1,9 @@
-;;; lib/bm25_tok.aln -- Fast ASCII/Unicode case-folding tokenizer, English stemmer, stopword filter, and zero-alloc slice hashing.
+;;; lib/text/bm25_tok.aln -- Fast ASCII/Unicode case-folding tokenizer, English stemmer, stopword filter, and zero-alloc slice hashing.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Pure ASCII inputs run on a zero-allocation byte scanner;
 ;;; inputs with bytes >= 0x80 sanitize ill-formed UTF-8 and apply Unicode 16.0 case folding via unicode.
 
-(module bm25_tok
+(module text.bm25_tok
   (export TokOpts make-tokopts tokopts-p
           tokopts-stem tokopts-stopwords tokopts-min-len tokopts-max-token-len
           tokopts-with-stem tokopts-with-stopwords tokopts-with-min-len tokopts-with-max-token-len

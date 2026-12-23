@@ -6,11 +6,11 @@
 ;;; Capabilities: --strict-types --caps none (runs identically under -O1, -O2, GC64K, and AArch64 -O2).
 
 (import result :as r)
-(import peg :as peg)
-(import peg_syntax :as psyn)
-(import peg_vm :as pvm)
-(import peg_opt :as popt)
-(import peg_fast :as pfast)
+(import text.peg :as peg)
+(import text.peg_syntax :as psyn)
+(import text.peg_vm :as pvm)
+(import text.peg_opt :as popt)
+(import text.peg_fast :as pfast)
 (import json :as j)
 
 ;; ---------------------------------------------------------------------------

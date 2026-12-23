@@ -1,5 +1,5 @@
 ;;; Bounded Mustache-style templates for trusted HTML layouts and untrusted data.
-(module template
+(module text.template
   (import result :as res)
   (import common_util :as _cu)
   (export TplVal TNull TBool TInt TFloat TStr TList TMap

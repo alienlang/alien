@@ -9,7 +9,7 @@
 (module hnsw_build
   (export hnsw-build hnsw-build-cfg hnsw-build-empty hnsw-insert)
   (import result :as res)
-  (import search_limits :as lim)
+  (import text.search_limits :as lim)
   (import hnsw_core :as core)
   (import ml.math_pure :as mp)
 

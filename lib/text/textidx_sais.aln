@@ -1,5 +1,5 @@
 ;;; Exact byte suffix ordering by Nong, Zhang and Chan's SA-IS (2009).
-(module textidx_sais
+(module text.textidx_sais
   (import result :as r)
   (export TextIdxBytes TextIdxIntLanes TextIdxLimits textidx-limits textidx-default-limits textidx-budget?
           textidx-suffix-array textidx-lcp-array textidx-verify-sa-lcp

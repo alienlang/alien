@@ -9,7 +9,7 @@
 
 (import result :as res)
 (import sh :as sh)
-(import merge3 :as m3)
+(import text.merge3 :as m3)
 
 ;; One side edit: base lines [s, e) replaced by lines.
 (struct Ed (s i64) (e i64) (lines (list str)))

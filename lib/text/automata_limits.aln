@@ -1,5 +1,5 @@
 ;;; Shared resource policy and byte primitives for the library automata.
-(module automata_limits
+(module text.automata_limits
   (export AutomataLimits automata-limits default-automata-limits automata-limits-valid? automatalimits-text
     automatalimits-lanes automatalimits-results automatalimits-bytes common-prefix byte-compare sort-offsets)
   (import result :as res)

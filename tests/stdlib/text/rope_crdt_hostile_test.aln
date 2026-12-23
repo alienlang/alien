@@ -12,9 +12,9 @@
 ;;; under 1 GiB. Prints "HOSTILE_STATS ..." then "ALL_TESTS_PASSED <n> inputs" or "FAIL: ...".
 
 (import result :as r)
-(import rope :as rp)
-(import merge3 :as m3)
-(import diff :as df)
+(import text.rope :as rp)
+(import text.merge3 :as m3)
+(import text.diff :as df)
 (import crdt :as cr)
 (import crdt_rga :as rga)
 (import crdt_wire :as cw)

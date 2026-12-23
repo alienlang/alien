@@ -24,7 +24,7 @@
           dist-l2-exact dist-raw dist-to-score dist-worse? dist-better?
           hnsw-encode hnsw-encode-limits hnsw-decode hnsw-decode-limits)
   (import result :as res)
-  (import search_limits :as lim)
+  (import text.search_limits :as lim)
 
   ;; Closed union of supported HNSW vector distance metrics.
   (type HnswMetric (or 'cosine 'ip 'l2))

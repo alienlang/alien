@@ -3,7 +3,7 @@
 ;;; Prints one line per check: an id and a canonical rendering of the result (or of the raised error) that never
 ;;; depends on map iteration order, so two builds compare byte for byte. bench/json_web/difftest.aln builds it
 ;;; against two library trees (each beside its own jwdiff_compat module) in several modes and compares the output.
-;;; Usage: alien-run --lib-dir lib bench/json_web/diff_cases.aln [CASES-PER-FAMILY] (default 600, ten families)
+;;; Usage: alien-run --lib-dir lib bench/json_web/diff_cases.aln [CASES-PER-FAMILY] (4..1000000, default 600, ten families)
 
 (import json :as json)
 (import sjson :as sjson)
@@ -12,7 +12,7 @@
 (import sse :as sse)
 (import webauth :as wa)
 (import semver :as sv)
-(import glob :as glob)
+(import text.glob :as glob)
 (import crypto :as crypto)
 (import result :as r)
 (import jwdiff_compat :as compat)
@@ -522,27 +522,50 @@
                     ((r/Err e) (cat "Err:" e))))
                  ((r/Err e) (cat "Err:" e)))))))
 
-;; Runs cases i..count of one family with seeds derived from the family tag.
-(def- run-family ((f (fn (i64 i64) i64 (!io !try))) (tag i64) (i i64) (count i64) (acc i64)) -> i64 (!io !try)
+;; Runs cases i..count of one family with seeds derived from the family tag; returns (cases-run . checks-printed).
+(def- run-family ((f (fn (i64 i64) i64 (!io !try))) (tag i64) (i i64) (count i64) (cases i64) (acc i64))
+  -> (pair i64 i64) (!io !try)
   (if (fx>= i count)
-    acc
-    (run-family f tag (fx+ i 1) count (fx+ acc (funcall f (kid (fx* tag 1000003) i) i)))))
+    (cons cases acc)
+    (run-family f tag (fx+ i 1) count (fx+ cases 1) (fx+ acc (funcall f (kid (fx* tag 1000003) i) i)))))
 
-;; Prints every family's checks and a final count line (Ed25519 and JWT cases are a quarter as many, being slower).
+;; Sums the case and check counts of the family results rs.
+(def- sum-runs ((rs (list (pair i64 i64))) (cases i64) (checks i64)) -> (pair i64 i64)
+  (if (null rs)
+    (cons cases checks)
+    (sum-runs (cdr rs) (fx+ cases (car (car rs))) (fx+ checks (cdr (car rs))))))
+
+;; The value of the ASCII decimal digits arg[i..), or -1 on any other byte or a value above 1000000.
+(def- digits-value ((arg str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i (len arg)) acc)
+    ((or (fx< (byte arg i) 48) (fx> (byte arg i) 57)) -1)
+    (t (let ((v (fx+ (fx* acc 10) (fx- (byte arg i) 48)))) (if (fx> v 1000000) -1 (digits-value arg (fx+ i 1) v))))))
+
+;; Rejects a CASES-PER-FAMILY that is not a plain ASCII decimal integer in 4..1000000 (exit 2), else prints every
+;; family's checks and a final count line (Ed25519 and JWT cases are a quarter as many, being slower).
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((args (sys-argv))
-         (count (if (fx> (len args) 1) (int (at args 1)) 600))
-         (q (fx/ count 4))
-         (c1 (run-family case-json-parse 1 0 count 0))
-         (c2 (run-family case-json-write 2 0 count 0))
-         (c3 (run-family case-sjson 3 0 count 0))
-         (c4 (run-family case-jsonl 4 0 count 0))
-         (c5 (run-family case-jsonrpc 5 0 count 0))
-         (c6 (run-family case-sse 6 0 count 0))
-         (c7 (run-family case-glob 7 0 count 0))
-         (c8 (run-family case-semver 8 0 count 0))
-         (c9 (run-family case-jwt 9 0 q 0))
-         (c10 (run-family case-ed25519 10 0 q 0)))
-    (print (cat "cases " (str (fx+ (fx* 8 count) (fx* 2 q))) " checks "
-                (str (fx+ (fx+ (fx+ c1 c2) (fx+ c3 c4)) (fx+ (fx+ c5 c6) (fx+ (fx+ c7 c8) (fx+ c9 c10)))))))
+         (arg (if (fx> (len args) 1) (at args 1) "600"))
+         (count (if (fx= (len arg) 0) -1 (digits-value arg 0 0))))
+    (if (or (fx< count 4) (fx> count 1000000))
+      (progn (print-err (cat "diff_cases: CASES-PER-FAMILY must be an integer in 4..1000000, got '" arg "'")) 2)
+      (run-all count))))
+
+;; Runs every family with count cases (a quarter as many Ed25519 and JWT cases) in order and prints the cases
+;; actually run and the checks printed.
+(def- run-all ((count i64)) -> i64 (!io !try)
+  (let* ((q (fx/ count 4))
+         (c1 (run-family case-json-parse 1 0 count 0 0))
+         (c2 (run-family case-json-write 2 0 count 0 0))
+         (c3 (run-family case-sjson 3 0 count 0 0))
+         (c4 (run-family case-jsonl 4 0 count 0 0))
+         (c5 (run-family case-jsonrpc 5 0 count 0 0))
+         (c6 (run-family case-sse 6 0 count 0 0))
+         (c7 (run-family case-glob 7 0 count 0 0))
+         (c8 (run-family case-semver 8 0 count 0 0))
+         (c9 (run-family case-jwt 9 0 q 0 0))
+         (c10 (run-family case-ed25519 10 0 q 0 0))
+         (tot (sum-runs (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10) 0 0)))
+    (print (cat "cases " (str (car tot)) " checks " (str (cdr tot))))
     0))

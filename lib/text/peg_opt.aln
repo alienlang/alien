@@ -1,13 +1,13 @@
-;;; lib/peg_opt.aln -- Internal to peg: general-purpose PEG optimizing compiler producing
+;;; lib/text/peg_opt.aln -- Internal to text.peg: general-purpose PEG optimizing compiler producing
 ;;; a compact stride-4 FastPlan for memo-free grammars (direct left-recursion elimination
 ;;; to iterative seed+suffix loops, deterministic prefix left-factoring, fast-span and
 ;;; delimited-span rewriting, sound backtrack-free memo-elision analysis, acyclic rule
 ;;; inlining, tail-call optimization, 256-entry FIRST-set jump tables, and peephole fusion).
 ;;;
-;;; 100% pure (`--caps none --strict-types`). Imports only `peg_syntax`.
+;;; 100% pure (`--caps none --strict-types`). Imports only `text.peg_syntax`.
 
-(module peg_opt
-  (import peg_syntax :as syn)
+(module text.peg_opt
+  (import text.peg_syntax :as syn)
   (export FastPlan make-fastplan fastplan-p
           fastplan-code fastplan-bsets fastplan-luts fastplan-lits
           fastplan-cap-names fastplan-rule-pcs fastplan-start-rule fastplan-has-lr

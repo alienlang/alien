@@ -9,7 +9,7 @@
 ;; Rational digit cap as a refined newtype: only the clamping constructor below can build one.
 (newtype RatLimits (i64 d (and (>= d 64) (<= d 4000000))) max-digits)
 
-;; Clamps a rope byte cap into [0, 64 MiB] exactly as rope.aln reads it.
+;; Clamps a rope byte cap into [0, 64 MiB] exactly as lib/text/rope.aln reads it.
 (def- rope-cap ((lim RopeLimits)) -> i64
   (let ((x (ropelimits-max-bytes lim)))
     (cond ((fx< x 0) 0) ((fx> x 67108864) 67108864) (t x))))
