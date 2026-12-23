@@ -164,16 +164,19 @@
            (push-text-loop s (fx+ p 1) n
              (push-entity! (if (fx= i p) sb (flush-run! s i p sb)) (byte s p))))))))
 
-  ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations.
+  ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations. Short texts (< 32 B,
+  ;; e.g. table cells) take the inline clean-run scanner directly: a SIMD search costs more to set up than it saves.
   (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf
     (let ((n (len s)))
-      (if (fx= n 0)
-        sb
-        (let ((p (bytes-find-html-special s 0)))
-          (if (fx< p 0)
-            (strbuf-push-str! sb s)
-            (push-text-loop s (fx+ p 1) n
-              (push-entity! (if (fx= p 0) sb (flush-run! s 0 p sb)) (byte s p))))))))
+      (cond
+        ((fx= n 0) sb)
+        ((fx< n 32) (push-text-run! s 0 0 n sb))
+        (t
+         (let ((p (bytes-find-html-special s 0)))
+           (if (fx< p 0)
+             (strbuf-push-str! sb s)
+             (push-text-loop s (fx+ p 1) n
+               (push-entity! (if (fx= p 0) sb (flush-run! s 0 p sb)) (byte s p)))))))))
 
   ;; True iff 7-byte word w contains no C0 control byte (<= 31).
   (def- no-c0-word-p ((w i64)) -> bool

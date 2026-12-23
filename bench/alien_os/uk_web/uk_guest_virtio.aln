@@ -141,7 +141,38 @@
       (if (!= (call-leaf vnet_mac mmio q) 0) (return -10))
       (mmio-put-u32! mmio K-M-STATUS 15)
       (fence-seq)
-      (return (if (= (mmio-load-u32 mmio K-M-STATUS) 15) 0 -11)))))
+      (return (if (= (mmio-load-u32 mmio K-M-STATUS) 15) 0 -11)))
+
+    ;; BCFG v1 batched bring-up in one MMIO exit (instead of 47 register exits): when the VMM offers it in the boot
+    ;; block, negotiates from the published device features, builds the rings, publishes the driver features and both
+    ;; queue layouts, and commits them with one vendor-register write; the VMM replays the standard register sequence
+    ;; through its VirtIO-MMIO state machine and mirrors the MAC and final status. Falls back to vnet_init otherwise.
+    (def vnet_init_batch ((mmio (slice u8 mut)) (q (slice u8 mut))) -> i64
+      (if (or (< (len mmio) 512) (< (len q) K-QLEN)) (return -1))
+      (if (!= (load-u64 q K-BC-OFFER) K-BC-MAGIC) (return (call-leaf vnet_init mmio q)))
+      (let* ((df i64 (load-u64 q K-BC-DFEAT))
+             (base i64 (load-u64 q K-BP-QGPA))
+             (cs i64 (bit-and df (bit-or K-F-CSUM K-F-GCSUM)))
+             (tso i64 (if (= (bit-and cs K-F-CSUM) 0) 0 (bit-and df K-F-TSO4))))
+        (if (or (= (bit-and df K-F-MAC) 0) (= (bit-and (shr df 32) 1) 0)) (return -4))
+        (if (or (<= base 0) (!= (bit-and base 4095) 0)) (return -6))
+        (put-u64! q K-H-FEAT (bit-or K-F-MAC (bit-or cs tso)))
+        (if (!= (call-leaf vnet_rings q) 0) (return -7))
+        (put-u64! q K-BC-GFEAT (bit-or (load-u64 q K-H-FEAT) (shl 1 32)))
+        (put-u64! q K-BC-QNUM K-Q)
+        (put-u64! q K-BC-Q0 (+ base K-RXD))
+        (put-u64! q (+ K-BC-Q0 8) (+ base (+ K-RXD 4096)))
+        (put-u64! q (+ K-BC-Q0 16) (+ base (+ K-RXD 8192)))
+        (put-u64! q K-BC-Q1 (+ base K-TXD))
+        (put-u64! q (+ K-BC-Q1 8) (+ base (+ K-TXD 4096)))
+        (put-u64! q (+ K-BC-Q1 16) (+ base (+ K-TXD 8192)))
+        (put-u64! q K-BC-STATUS 0)
+        (fence-seq)
+        (mmio-put-u32! mmio K-M-BATCH K-BC-MAGIC)
+        (fence-seq)
+        (if (!= (load-u64 q K-BC-STATUS) 15) (return -11))
+        (put-u64! q K-H-MAC (load-u64 q K-BC-MAC))
+        (return 0)))))
 
 ;; Steady-state ring operations.
 (def uk-ring-src () -> list
@@ -164,27 +195,53 @@
         (if (> d K-Q) (return (at q -1)))
         (return d)))
 
-    ;; Moves completed TX descriptors from the used ring back onto the free stack; returns the free count.
+    ;; Moves completed TX descriptors from the used ring back onto the free stack; returns the free count. In
+    ;; zero-copy mode a completed ZC head also returns its chained payload descriptor (zc_done, O(1) per completion).
     (def tx_reclaim ((q (slice u8 mut))) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (let* ((used i64 (load-u16 q (+ K-TXU 2)))
              (last i64 (load-u64 q K-H-TXLAST))
              (nfree i64 (load-u64 q K-H-TXNFREE))
-             (n i64 (call-leaf used_delta q used last)))
-        (fence-acq)
-        (while (> n 0)
-          (let ((id i64 (load-u32 q (+ (+ K-TXU 4) (shl (bit-and last K-QM) 3)))))
-            ;; More completions than published descriptors, or an unpublished id, is a device fault.
-            (if (or (>= id K-Q) (>= nfree K-Q)) (return (at q -1)))
-            (call-leaf own_flip q K-TXINFL id 1)
-            (call-leaf big_release q id)
-            (set! n (- n 1))
-            (put-u16! q (+ K-TXFREES (shl nfree 1)) id)
-            (set! nfree (+ nfree 1))
-            (set! last (+ last 1))))
-        (put-u64! q K-H-TXLAST (bit-and last 65535))
-        (put-u64! q K-H-TXNFREE nfree)
-        (return nfree)))
+             (zc i64 (load-u64 q K-H-ZC)))
+        (if (= used last) (return nfree))
+        (let ((n i64 (bit-and (- used last) 65535))
+              (has_big i64 (if (< (load-u64 q K-H-BIGN) K-NBIG) 1 0)))
+          (if (> n K-Q) (return (at q -1)))
+          (fence-acq)
+          (while (> n 0)
+            (let ((id i64 (load-u32 q (+ (+ K-TXU 4) (shl (bit-and last K-QM) 3)))))
+              ;; More completions than published descriptors, or an unpublished id, is a device fault.
+              (if (or (>= id K-Q) (>= nfree K-Q)) (return (at q -1)))
+              (let* ((oo i64 (+ K-TXINFL (shl (shr id 6) 3)))
+                     (ow i64 (load-u64 q oo))
+                     (ob i64 (shl 1 (bit-and id 63))))
+                (if (= (bit-and ow ob) 0) (return (at q -1)))
+                (put-u64! q oo (bit-xor ow ob)))
+              (if (!= has_big 0)
+                (let* ((bo i64 (+ K-TXBIG (shl id 1)))
+                       (b i64 (load-u16 q bo)))
+                  (if (!= b 0)
+                    (let ((nb i64 (load-u64 q K-H-BIGN)))
+                      (if (or (> b K-NBIG) (>= nb K-NBIG)) (return (at q -1)))
+                      (put-u16! q (+ K-BIGFREES (shl nb 1)) (- b 1))
+                      (put-u64! q K-H-BIGN (+ nb 1))
+                      (put-u16! q bo 0)
+                      (field-put! VirtqDesc addr q (+ K-TXD (shl id 4))
+                                  (+ (load-u64 q K-BP-QGPA) (+ K-TXB (shl id K-BUFSH))))))))
+              (if (!= zc 0)
+                (let ((pd i64 (call-leaf zc_done q id)))
+                  (if (> pd 0)
+                    (progn
+                      (if (>= nfree (- K-Q 1)) (return (at q -1)))
+                      (put-u16! q (+ K-TXFREES (shl nfree 1)) (- pd 1))
+                      (set! nfree (+ nfree 1))))))
+              (set! n (- n 1))
+              (put-u16! q (+ K-TXFREES (shl nfree 1)) id)
+              (set! nfree (+ nfree 1))
+              (set! last (+ last 1))))
+          (put-u64! q K-H-TXLAST (bit-and last 65535))
+          (put-u64! q K-H-TXNFREE nfree)
+          (return nfree))))
 
     ;; Returns the large slot held by completed TX descriptor `id` (if any) to the free stack and points the
     ;; descriptor back at its own 2 KiB slot.
@@ -243,7 +300,7 @@
     (def tx_queue ((q (slice u8 mut)) (id i64) (n i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (if (or (< id 0) (>= id K-Q) (< n 12)
-              (> n (if (= (load-u16 q (+ K-TXBIG (shl id 1))) 0) K-BUF K-BIGSZ)))
+              (and (> n K-BUF) (or (= (load-u16 q (+ K-TXBIG (shl id 1))) 0) (> n K-BIGSZ))))
         (return (at q -1)))
       (let ((av i64 (load-u64 q K-H-TXAV)))
         (field-put! VirtqDesc len q (+ K-TXD (shl id 4)) n)
@@ -254,37 +311,67 @@
         (cnt+! q K-S-TXB (- n 12))
         (return 0)))
 
-    ;; Publishes queued TX entries and reposted RX buffers, then kicks each queue the device did not mute.
+    ;; Publishes queued TX entries and reposted RX buffers, then kicks each queue the device did not mute (the device
+    ;; clears VIRTQ_USED_F_NO_NOTIFY once it waits for buffers, so any RX repost must kick then, however small).
+    ;; Shared-core halt coalescing (K-H-KICKMODE 1, set by the VMM only for a 1-queue vCPU sharing its vhost core
+    ;; without adaptive spin) with ample TX headroom defers both kicks to the imminent HLT exit (uk_vmm halt_wait
+    ;; writes the eventfds); KICKMODE 2 (dedicated busy-polling vhost core) briefly waits for the TX completion
+    ;; instead of kicking.
     (def ring_flush ((q (slice u8 mut)) (mmio (slice u8 mut))) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
-      (let ((kicked i64 0))
-        (fence-rel)
-        (if (> (load-u64 q K-H-RXPUB) 0)
-          (progn
-            (put-u16! q (+ K-RXA 2) (bit-and (load-u64 q K-H-RXAV) 65535))
-            (put-u64! q K-H-RXPUB 0)
-            (fence-seq)
-            (if (= (bit-and (load-u16 q K-RXU) 1) 0)
-              (progn (mmio-put-u32! mmio K-M-NOTIFY 0) (cnt! q K-S-KICK) (set! kicked (+ kicked 1))))))
-        (if (> (load-u64 q K-H-TXPUB) 0)
+      (let ((kicked i64 0)
+            (rxp i64 (load-u64 q K-H-RXPUB))
+            (txp i64 (load-u64 q K-H-TXPUB)))
+        (if (and (= rxp 0) (= txp 0)) (return 0))
+        (if (> txp 0)
           (let ((av i64 (load-u64 q K-H-TXPUBAV))
                 (end i64 (load-u64 q K-H-TXAV)))
             (while (!= av end)
-              (call-leaf own_flip q K-TXINFL (load-u16 q (+ (+ K-TXA 4) (shl (bit-and av K-QM) 1))) 0)
+              (let* ((id i64 (load-u16 q (+ (+ K-TXA 4) (shl (bit-and av K-QM) 1))))
+                     (oo i64 (+ K-TXINFL (shl (shr id 6) 3)))
+                     (ow i64 (load-u64 q oo))
+                     (ob i64 (shl 1 (bit-and id 63))))
+                (if (or (>= id K-Q) (!= (bit-and ow ob) 0)) (return (at q -1)))
+                (put-u64! q oo (bit-xor ow ob)))
               (set! av (bit-and (+ av 1) 65535)))
-            (put-u64! q K-H-TXPUBAV end)
-            (fence-rel)
-            (put-u16! q (+ K-TXA 2) (bit-and end 65535))
-            (put-u64! q K-H-TXPUB 0)
-            (fence-seq)
-            (if (= (bit-and (load-u16 q K-TXU) 1) 0)
-              (progn (mmio-put-u32! mmio K-M-NOTIFY 1) (cnt! q K-S-KICK) (set! kicked (+ kicked 1)))
-              (cnt! q K-S-KSKIP))))
+            (put-u64! q K-H-TXPUBAV end)))
+        (fence-rel)
+        (if (> rxp 0)
+          (progn
+            (put-u16! q (+ K-RXA 2) (bit-and (load-u64 q K-H-RXAV) 65535))
+            (put-u64! q K-H-RXPUB 0)))
+        (if (> txp 0)
+          (progn
+            (put-u16! q (+ K-TXA 2) (bit-and (load-u64 q K-H-TXAV) 65535))
+            (put-u64! q K-H-TXPUB 0)))
+        (if (and (= (load-u64 q K-H-KICKMODE) 1) (> (load-u64 q K-S-RX) 0) (>= (load-u64 q K-H-TXNFREE) 64))
+          (progn
+            (if (> rxp 0) (put-u64! q K-H-RXDEFER 1))
+            (if (> txp 0) (progn (put-u64! q K-H-TXDEFER 1) (cnt! q K-S-KSKIP)))
+            (return 0)))
+        (fence-seq)
+        (if (and (> rxp 0) (= (bit-and (load-u16 q K-RXU) 1) 0))
+          (progn (mmio-put-u32! mmio K-M-NOTIFY 0) (cnt! q K-S-KICK) (set! kicked (+ kicked 1))))
+        (if (> txp 0)
+          (if (= (bit-and (load-u16 q K-TXU) 1) 0)
+            (let ((skip i64 0))
+              (if (and (= (load-u64 q K-H-KICKMODE) 2) (> (load-u64 q K-S-RX) 0))
+                (let ((end16 i64 (bit-and (load-u64 q K-H-TXAV) 65535))
+                      (t0 i64 (x64-rdtsc)))
+                  (while (= skip 0)
+                    (if (or (!= (bit-and (load-u16 q K-TXU) 1) 0) (= (load-u16 q (+ K-TXU 2)) end16))
+                      (set! skip 1)
+                      (if (>= (- (x64-rdtsc) t0) 8000) (set! skip -1))))))
+              (if (= skip 1)
+                (cnt! q K-S-KSKIP)
+                (progn (mmio-put-u32! mmio K-M-NOTIFY 1) (cnt! q K-S-KICK) (set! kicked (+ kicked 1)))))
+            (cnt! q K-S-KSKIP)))
         (return kicked)))))
 
 ;; Multi-queue-per-vCPU ring helpers across `ndev` (1..8) contiguous K-QLEN device regions.
 (def uk-multiq-src () -> list
-  '(;; 1 when any of the `ndev` contiguous devices has unconsumed RX completions (or TX completions while blocked).
+  '(;; 1 when any of the `ndev` contiguous devices has unconsumed RX completions (or TX completions while blocked on
+    ;; TX descriptors or on in-flight zero-copy frames).
     (def vnet_rings_pending ((q (slice u8)) (ndev i64)) -> i64
       (if (or (< ndev 1) (> ndev 8) (< (len q) (* ndev K-QLEN))) (return (at q -1)))
       (fence-acq)
@@ -292,7 +379,7 @@
         (while (< d ndev)
           (let ((base i64 (* d K-QLEN)))
             (if (!= (load-u16 q (+ base (+ K-RXU 2))) (load-u64 q (+ base K-H-RXLAST))) (return 1))
-            (if (and (!= (load-u64 q (+ base K-H-TXBLK)) 0)
+            (if (and (!= (bit-or (load-u64 q (+ base K-H-TXBLK)) (load-u64 q (+ base K-H-ZCWAIT))) 0)
                      (!= (load-u16 q (+ base (+ K-TXU 2))) (load-u64 q (+ base K-H-TXLAST))))
               (return 1)))
           (set! d (+ d 1))))
@@ -305,7 +392,17 @@
         (while (< d ndev)
           (let ((base i64 (* d K-QLEN)))
             (put-u16! q (+ base K-RXA) mute)
-            (if (or (= mute 1) (!= (load-u64 q (+ base K-H-TXBLK)) 0))
+            (if (or (= mute 1) (!= (bit-or (load-u64 q (+ base K-H-TXBLK)) (load-u64 q (+ base K-H-ZCWAIT))) 0))
               (put-u16! q (+ base K-TXA) mute)))
+          (set! d (+ d 1))))
+      (return 0))
+
+    ;; 1 when any of the `ndev` contiguous devices has a TX or RX kick deferred to the next HLT exit (K-H-KICKMODE 1).
+    (def vnet_kick_deferred ((q (slice u8)) (ndev i64)) -> i64
+      (if (or (< ndev 1) (> ndev 8) (< (len q) (* ndev K-QLEN))) (return (at q -1)))
+      (let ((d i64 0))
+        (while (< d ndev)
+          (let ((base i64 (* d K-QLEN)))
+            (if (!= (bit-or (load-u64 q (+ base K-H-TXDEFER)) (load-u64 q (+ base K-H-RXDEFER))) 0) (return 1)))
           (set! d (+ d 1))))
       (return 0))))
