@@ -156,30 +156,24 @@
   ;; Emit x64_kcap_test_shims.o exporting 8 test-only kcapstone.c shims.
   (def emit-kcap-test-shims-obj ((out-path str)) -> bool !fs
     (let* ((eb 11)
-           (items (append (kcap-test-fns eb) (list (a/lbl "kt_end"))))
-           (lnk (a/asm-link items))
-           (text (str (at lnk 0)))
-           (r-tx (str (at lnk 1)))
+           (lnk (a/asm-link (append (kcap-test-fns eb) (list (a/lbl "kt_end")))))
            (lbls (at lnk 2))
            (exp-names (list "k4_test" "cap_test_set_health_state" "v21_drv" "v21_cut1_fault"
                             "rebind_files_blk_cap_locked" "ipc_wait_transition_sched_locked"
-                            "cap_sys_call" "afs_test_cut1_pause_wait"))
-           (ext-ps (list (cons "kcap_test_all_op" nil) (cons "k4_misc2" nil)
-                         (cons "kcap_test_v21_drv" nil) (cons "kcs" t) (cons "doms" t)
-                         (cons "st" t) (cons "caps_all" t) (cons "objs" t)
-                         (cons "sched_lock" t) (cons "kglob" t) (cons "g_v21_fc" t)
-                         (cons "g_test_sched_lock_seq" t) (cons "g_test_afs_cut1_pause" t)
-                         (cons "g_test_afs_cut1_entered" t) (cons "g_test_afs_cut1_slot" t)
-                         (cons "spin_lock_irqsave" nil) (cons "spin_unlock_irqrestore" nil)
-                         (cons "cap_fsm" nil) (cons "cap_run_fsm" nil)
-                         (cons "cap_find_live_slot_by_dom_id" nil) (cons "cap_dom_is_live_slot" nil)
-                         (cons "cap_mint" nil) (cons "sched_set" nil) (cons "kern_exec" nil)
-                         (cons "cpu_id" nil) (cons "uk_rdtsc" nil)))
-           (fn-syms (a/fn-syms-from-lbls (append exp-names (list "kt_end")) lbls nil))
-           (ext-syms (a/build-ext-syms ext-ps nil))
+                            "cap_sys_call" "afs_test_cut1_pause_wait" "kt_end"))
+           (ext-ps (append (a/tag-syms (list "kcap_test_all_op" "k4_misc2" "kcap_test_v21_drv") nil)
+                           (a/ext-pairs
+                             (list "kcs" "doms" "st" "caps_all" "objs" "sched_lock" "kglob"
+                                   "g_v21_fc" "g_test_sched_lock_seq" "g_test_afs_cut1_pause"
+                                   "g_test_afs_cut1_entered" "g_test_afs_cut1_slot")
+                             (list "spin_lock_irqsave" "spin_unlock_irqrestore" "cap_fsm"
+                                   "cap_run_fsm" "cap_find_live_slot_by_dom_id"
+                                   "cap_dom_is_live_slot" "cap_mint" "sched_set" "kern_exec"
+                                   "cpu_id" "uk_rdtsc"))))
            (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 2 0 0) (vec "" 0 3 3 0 0))
-                         (append fn-syms ext-syms))))
-      (a/write-elf-obj-ro-bss16 out-path text "" 0 r-tx syms 3)))
+                         (a/fn-syms-from-lbls exp-names lbls nil)
+                         (a/build-ext-syms ext-ps nil))))
+      (a/write-elf-obj-ro-bss16 out-path (str (at lnk 0)) "" 0 (str (at lnk 1)) syms 3)))
 
   ;; ============================================================================
   ;; 2. kkeystore_run_v21_test (x64_kks_v21_test.o, test-only)
@@ -303,26 +297,18 @@
   ;; Emit x64_kks_v21_test.o exporting kkeystore_run_v21_test.
   (def emit-kks-v21-test-obj ((out-path str)) -> bool !fs
     (let* ((eb 4)
-           (items (append (kks-v21-test-fn eb) (list (a/lbl "kv_done"))))
-           (lnk (a/asm-link items))
-           (text (str (at lnk 0)))
-           (r-tx (str (at lnk 1)))
+           (lnk (a/asm-link (append (kks-v21-test-fn eb) (list (a/lbl "kv_done")))))
            (lbls (at lnk 2))
-           (rodata (cat "CAPSTONE_V21_TEST PASS " (bytes-byte 0)
-                        "CAPSTONE_V21_TEST FAIL " (bytes-byte 0)
-                        "ks_script_fail" (bytes-byte 0)
-                        "\n" (bytes-byte 0)))
-           (exp-names (list "kkeystore_run_v21_test"))
-           (ext-ps (list (cons "kkeystore_op" nil) (cons "memset" nil) (cons "g_tpm_io" t)
-                         (cons "g_ks" t) (cons "g_ks_caps" t) (cons "ks_test_leaf_step" nil)
-                         (cons "print" nil) (cons "poweroff" nil) (cons "kkeystore_syscall" nil)
-                         (cons "ks_aead_run2" nil) (cons "blk_xfer" nil)
-                         (cons "memcpy" nil) (cons "ks_run_fsm" nil) (cons "ktpm_op" nil)
-                         (cons "cap_test_set_health_state" nil)
-                         (cons "kkeystore_stage1_verify_sigs" nil)
-                         (cons "cap_sha256" nil) (cons "uk_rdtsc" nil)))
-           (fn-syms (a/fn-syms-from-lbls (append exp-names (list "kv_done")) lbls nil))
-           (ext-syms (a/build-ext-syms ext-ps nil))
+           (rodata (a/ro-cstrs (list "CAPSTONE_V21_TEST PASS " "CAPSTONE_V21_TEST FAIL "
+                                     "ks_script_fail" "\n")))
+           (ext-ps (append (a/tag-syms (list "kkeystore_op" "memset") nil)
+                           (a/ext-pairs
+                             (list "g_tpm_io" "g_ks" "g_ks_caps")
+                             (list "ks_test_leaf_step" "print" "poweroff" "kkeystore_syscall"
+                                   "ks_aead_run2" "blk_xfer" "memcpy" "ks_run_fsm" "ktpm_op"
+                                   "cap_test_set_health_state" "kkeystore_stage1_verify_sigs"
+                                   "cap_sha256" "uk_rdtsc"))))
            (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 2 0 0) (vec "" 0 3 3 0 0))
-                         (append fn-syms ext-syms))))
-      (a/write-elf-obj-ro-bss16 out-path text rodata 38144 r-tx syms 3))))
+                         (a/fn-syms-from-lbls (list "kkeystore_run_v21_test" "kv_done") lbls nil)
+                         (a/build-ext-syms ext-ps nil))))
+      (a/write-elf-obj-ro-bss16 out-path (str (at lnk 0)) rodata 38144 (str (at lnk 1)) syms 3))))

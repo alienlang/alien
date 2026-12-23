@@ -10,48 +10,16 @@
 (import crypto_safe :as cs)
 (import os_vault_hw_uv :as vhw)
 (import os_vault_pq_sync :as pqs)
+(import desktop_wire_util :only (i64-str json-esc jbool write-out-1m err-json-1m))
 
 (def- mk-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
   (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 lbl seed "avpq-wasm-drbg-v1" n)))
 
-(def- i64-pos-loop ((n i64) (acc (list str))) -> str
-  (if (fx<= n 0) (bytes-concat acc)
-    (i64-pos-loop (fx/ n 10) (cons (bytes-byte (fx+ 48 (fxmod n 10))) acc))))
+;; Write UTF-8 JSON output into the 1 MiB Wasm response buffer.
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi (write-out-1m s out-buf out-cap))
 
-(def- i64-str ((n i64)) -> str
-  (cond ((fx= n 0) "0")
-        ((fx= n -1152921504606846976) "-1152921504606846976")
-        ((fx< n 0) (cat "-" (i64-pos-loop (fx- 0 n) nil)))
-        (t (i64-pos-loop n nil))))
-
-(def- hex-nib ((n i64)) -> i64 (byte "0123456789abcdef" (fxand n 15)))
-
-(def- json-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (let ((c (byte s i)))
-      (json-esc-loop s (fx+ i 1) n
-        (cond
-          ((or (fx= c 34) (fx= c 92)) (strbuf-push-byte! (strbuf-push-byte! sb 92) c))
-          ((fx= c 10) (strbuf-push-byte! (strbuf-push-byte! sb 92) 110))
-          ((fx= c 13) (strbuf-push-byte! (strbuf-push-byte! sb 92) 114))
-          ((fx= c 9)  (strbuf-push-byte! (strbuf-push-byte! sb 92) 116))
-          ((or (fx< c 32) (fx= c 127))
-           (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-             (strbuf-push-byte! (strbuf-push-byte! sb 92) 117) 48) 48) (hex-nib (fxshr c 4))) (hex-nib c)))
-          (t (strbuf-push-byte! sb c)))))))
-
-(def- json-esc ((s str)) -> str (json-esc-loop s 0 (len s) (strbuf-new (len s))))
-(def- jbool ((b bool)) -> str (if b "true" "false"))
-
-(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let ((n (len s))
-        (cap (if (fx> out-cap 1048576) 1048576 out-cap)))
-    (if (or (ffi-ptr-null? out-buf) (fx< cap n))
-      (fx- -1 n)
-      (progn (ffi-write-bytes out-buf cap s) n))))
-
-(def- err-json ((msg str) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc msg) "\"}") out-ptr out-cap))
+;; Write a JSON error envelope into the 1 MiB Wasm response buffer.
+(def- err-json ((msg str) (out-ptr any) (out-cap i64)) -> i64 !ffi (err-json-1m msg out-ptr out-cap))
 
 ;; Pure non-trapping 3-device PQ Hybrid execution (zero res/ok-val calls!).
 (def- run-pq-hybrid-core ((seed str)) -> (res/Result str str)
