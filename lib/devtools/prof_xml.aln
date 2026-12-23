@@ -1,10 +1,10 @@
-;;; lib/prof_xml.aln -- Internal zero-dependency XML well-formedness scanner of prof (SVG self-check)
+;;; lib/devtools/prof_xml.aln -- Internal zero-dependency XML well-formedness scanner of prof (SVG self-check)
 ;;;
-;;; Macro-free, 100% pure helper module imported only by lib/prof.aln, which keeps the public xml-check entry.
+;;; Macro-free, 100% pure helper module imported only by lib/devtools/prof.aln, which keeps the public xml-check entry.
 
-(module prof_xml
+(module devtools.prof_xml
   (import result :as r)
-  (import prof_text)
+  (import devtools.prof_text)
   (export xml-chars-ok xc-loop)
 
   ;; True for a code point allowed by the XML 1.0 Char production.

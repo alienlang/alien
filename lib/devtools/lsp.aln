@@ -1,4 +1,4 @@
-;;; lib/lsp.aln -- Pure core of the zero-dependency Alien language server (LSP over JSON-RPC 2.0)
+;;; lib/devtools/lsp.aln -- Pure core of the zero-dependency Alien language server (LSP over JSON-RPC 2.0)
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Holds a strict JSON codec, Content-Length framing (incremental and
 ;;; line-driven), UTF-8/UTF-16/UTF-32 position mapping, the file:// URI codec, a position-tracking Alien reader that
@@ -7,13 +7,13 @@
 ;;; imperative shell tools/scripts/alien-lsp.aln executes and feeds back through server-check-done,
 ;;; server-format-done and server-add-module.
 
-(module lsp
+(module devtools.lsp
   (import result :as r)
   (import json_scan :as scan)
   (import path :as path)
-  (import lsp_util)
-  (import lsp_docs)
-  (import lsp_sx)
+  (import devtools.lsp_util)
+  (import devtools.lsp_docs)
+  (import devtools.lsp_sx)
   (export Json JNull JBool JInt JNum JStr JArr JObj json-parse json-encode json-quote jget jget-str jget-int jget-bool jmember
           max-body-bytes max-header-bytes frame-encode
           HdrSt hdr-new HdrStep HsMore HsDone HsBad HsSkip hdr-feed hdr-resync

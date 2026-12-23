@@ -825,7 +825,7 @@ Standalone ELF64 executables produced by Alien (for programs that do not define 
 
 ### Profiling Reports & Flamegraphs (`tools/scripts/alien-flamegraph.aln`)
 
-[`tools/scripts/alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln) is the zero-dependency front end over the pure [`prof`](../lib/prof.aln) core: it reads Alien `--profile-json`, `--profile` and `--trace` output, `--gc-stats` lines, folded stacks (`root;child;leaf 42`) or `perf script` text, prints a hotspot table (or one `--json` object) and writes a self-contained SVG.
+[`tools/scripts/alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln) is the zero-dependency front end over the pure [`devtools.prof`](../lib/devtools/prof.aln) core: it reads Alien `--profile-json`, `--profile` and `--trace` output, `--gc-stats` lines, folded stacks (`root;child;leaf 42`) or `perf script` text, prints a hotspot table (or one `--json` object) and writes a self-contained SVG.
 
 ```bash
 # Build app.aln with --profile-json, run it under ALIEN_PROFILE_JSON=1 ALIEN_GC_STATS=1, write flame.svg
@@ -1240,7 +1240,7 @@ build/alien-run --self-test
 - **Capabilities & flags**:
   - `--caps <list>` accepts `none`, `all`, `*`, or a comma list of `io,fs-ro,fs-rw,fs,net,exec,actors,jit,try`.
   - `--gc-size <N>` / `--gc-thresh <N>` before `<script.aln>` tune `alien-run` itself, while after `<script.aln>` they tune the script; all args after `<script.aln>` (or `--`) forward verbatim to [`(def xa-cli-main () ...)`](../tools/xa_run.aln#L7).
-- See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete `alien-run` guide and opt-in [`lib/`](../lib/) scripting modules ([`{str,sjson,cli,sh,bench,testkit,san_probe,prof}`](api-reference.md#scripting-extensions)).
+- See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete `alien-run` guide and opt-in [`lib/`](../lib/) scripting modules ([`{str,sjson,cli,sh,bench,testkit,san_probe,devtools.prof}`](api-reference.md#scripting-extensions)).
 ### AlienOS Release Tool (`build/alien-pkg` / `tools/scripts/alien-pkg.aln`)
 
 `build/alien-pkg` (built by `make build/alien-pkg` or `make tools` from [`tools/scripts/alien-pkg.aln`](../tools/scripts/alien-pkg.aln)) builds and checks AlienOS boot-pkg artifacts ([AlienOS Boot, Packages & Keystore Design](designs/os/alien-os-boot-pkg-keystore-design.md) Sections 4, 5 and 9.1, Appendix B) over the shared codecs, so its envelope, signature and CID checks are the boot path's own; `verify` is codec-level slot verification and does not cover executable image admission or the kernel's companion-policy bindings (`AOSP1`, `AOSN1`, `AOSD1`, `AOSH1`):
@@ -1305,7 +1305,7 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Runner / Behavior:** `tests/db/run_all_db_tests.aln` (parallel fail-closed runner over all `tests/db/*.aln` suites)
   - **Parallelism & Tier Knobs:** `DB_TEST_JOBS=16` (`--jobs N`, `--filter SUBSTR`)
 - **`make test-db-mobile`:**
-  - **Runner / Behavior:** [`tests/db_mobile/run_db_mobile_tests.aln`](../tests/db_mobile/run_db_mobile_tests.aln) over [`lib/suite_runner.aln`](../lib/suite_runner.aln): runs `tests/db_mobile/*_test.aln` in parallel temp dirs (`--caps none --strict-types -O2` for pure suites, `build/alien-run` for scripts), then re-runs pure suites as `wasm32-wasi` under Node `>= 20` (`[SKIP]` if Node or trusted `timeout` is absent); part of `make check`.
+  - **Runner / Behavior:** [`tests/db_mobile/run_db_mobile_tests.aln`](../tests/db_mobile/run_db_mobile_tests.aln) over [`lib/devtools/suite_runner.aln`](../lib/devtools/suite_runner.aln): runs `tests/db_mobile/*_test.aln` in parallel temp dirs (`--caps none --strict-types -O2` for pure suites, `build/alien-run` for scripts), then re-runs pure suites as `wasm32-wasi` under Node `>= 20` (`[SKIP]` if Node or trusted `timeout` is absent); part of `make check`.
   - **Parallelism & Tier Knobs:** `DB_MOBILE_TEST_JOBS=8` (`1..16`), plus direct `--filter SUBSTR` and `--no-wasm` (skips wasm32 pass and Node fixtures with `[SKIP]`).
 - **`make test-audio-rt`:**
   - **Runner / Behavior:** `tests/audio_rt/run_audio_rt_tests.aln` (fail-closed runner over the `audio_rt` suites listed in its manifest: pure suites run in parallel with `--caps none --strict-types -O2`, effectful toolchain audit/oracle suites run with `-O2`, plus the Lean gate of `make verify-audio-rt`, skipped with a `[SKIP]` line when `lean` is missing)
