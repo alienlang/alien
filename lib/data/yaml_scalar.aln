@@ -7,6 +7,7 @@
           normalize-tag yaml-f64-eq?
           parse-int-slice classify-core-slice
           scan-fast-dquote scan-fast-squote scan-fast-block-scalar scan-fast-flow-plain
+          scan-dq-swar yblk-hash16 scan-fast-quoted-nl
           scan-and-intern-key scan-and-classify-plain check-coll-tag
           push-spaces-loop ascii-plain-safe? emit-map-key! push-json-str!
           fast-skip-lines fast-skip-doc-start fast-doc-end-ok? normalize-cr-to-lf
@@ -1082,6 +1083,22 @@
                     (let* ((nxt1 (if (fx< nl1 0) n (fx+ nl1 1)))
                            ((sb0 !strbuf) (strbuf-push-slice! (strbuf-new 288) s sp1 eol1)))
                       (if (fx< nl1 0) (values (strbuf-to-str sb0) n) (scan-fast-bs-loop s nxt1 n cind folded? sb0 0 t))))))))))))
+
+  ;; Compact 4-bit prefix hash (0..15) over u32 windows (+8,+12,+20) for repeated YAML block-item/map-tail caching.
+  (def yblk-hash16 ((s str) (pos i64) (n i64)) -> i64
+    (if (fx<= (fx+ pos 24) n)
+      (let ((x (fxxor (bytes-u32-at s (fx+ pos 8))
+                      (fxxor (fx* (bytes-u32-at s (fx+ pos 12)) 31) (fx* (bytes-u32-at s (fx+ pos 20)) 131)))))
+        (fxand (fxshr (fx* x 65599) 16) 15))
+      0))
+
+  ;; Direct quoted (`"` / `'`) or block (`|` / `>`) scalar scanner for fast-shape-map returning (values text next-ls).
+  (def scan-fast-quoted-nl ((s str) (p1 i64) (n i64) (b1 i64) (mi i64)) -> (values str i64)
+    (if (or (fx= b1 124) (fx= b1 62))
+      (scan-fast-block-scalar s p1 n mi)
+      (bind (txt p2) (if (fx= b1 34) (scan-fast-dquote s p1 n) (scan-fast-squote s p1 n))
+        (if (fx< p2 0) (values "" -1)
+          (values txt (if (and (fx< p2 n) (fx= (byte s p2) 10)) (fx+ p2 1) (fast-tail-ok? s p2 n)))))))
 
   ;; Static 64-space string for zero-allocation block indentation slices.
   (def- spaces64 () -> str "                                                                ")
