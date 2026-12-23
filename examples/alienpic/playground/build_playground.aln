@@ -219,25 +219,16 @@
 (def- gz-bytes ((path str)) -> i64 !exec
   (len (run-cmd (list "gzip" "-9nc" path))))
 
-;; Copy and minify a list of JS files from src-dir into dst-dir atomically.
-(def- copy-min-js-files ((src-dir str) (dst-dir str) (names (list str))) -> bool (!fs-ro !fs !try)
-  (if (null names)
-    t
-    (let* ((nm (car names))
-           (raw (wb/minify-glue-js (read-file (cat src-dir "/" nm))))
-           (dst (cat dst-dir "/" nm)))
-      (need (sh/write-atomic dst raw 420) (cat "write failed: " dst))
-      (copy-min-js-files src-dir dst-dir (cdr names)))))
-
 ;; Copy a list of files from src-dir into dst-dir atomically.
-(def- copy-files ((src-dir str) (dst-dir str) (names (list str))) -> bool (!fs-ro !fs !try)
+(def- copy-files ((src-dir str) (dst-dir str) (names (list str)) (minify-js bool)) -> bool (!fs-ro !fs !try)
   (if (null names)
     t
     (let* ((nm (car names))
-           (raw (read-file (cat src-dir "/" nm)))
+           (src (read-file (cat src-dir "/" nm)))
+           (raw (if minify-js (wb/minify-glue-js src) src))
            (dst (cat dst-dir "/" nm)))
       (need (sh/write-atomic dst raw 420) (cat "write failed: " dst))
-      (copy-files src-dir dst-dir (cdr names)))))
+      (copy-files src-dir dst-dir (cdr names) minify-js))))
 
 ;; Build photo_0.jpg .. photo_n.jpg filename list.
 (def- photo-names ((i i64) (acc (list str))) -> (list str)
@@ -308,6 +299,38 @@
     (print (cat "  warehouse=" (str wh-gz) "B gz  ml=" (str ml-gz) "B gz  llm=" (str llm-gz) "B gz  os=" (str os-gz) "B gz  ambc=" (str ambc-gz) "B gz  alien-h=" (str ah-gz) "B gz"))
     0))
 
+;; Source paths are relative to the repository; options are profile-specific.
+(struct PgWasmBuild (src str) (file str) (target str) (profile (list str)))
+
+;; Pair each Playground Wasm module with its target and size or speed profile.
+(def- wasm-build-specs () -> (list PgWasmBuild)
+  (let ((web "wasm32-web") (pg "examples/alienpic/playground/")
+        (eager (list "-O1" "--wasm-compact" "--wasm-stack-size" "512"))
+        (compute (list "-O1" "--wasm-compact" "--wasm-stack-size" "256")))
+    (list
+      (make-pgwasmbuild (cat pg "touch_compiler_wasm.aln") "alien_touch_compiler.wasm" web eager)
+      (make-pgwasmbuild (cat pg "backend_wasm.aln") "alienpic_backend.wasm" web eager)
+      (make-pgwasmbuild (cat pg "warehouse_wasm.aln") "alienpic_warehouse.wasm" web compute)
+      (make-pgwasmbuild (cat pg "ml_wasm.aln") "alienpic_ml.wasm" web compute)
+      ;; Mini-GPT keeps its full-speed SIMD profile, without --wasm-compact.
+      (make-pgwasmbuild (cat pg "llm_wasm.aln") "alienpic_llm.wasm" web (list "-O1" "--wasm-stack-size" "256"))
+      (make-pgwasmbuild "examples/alien_os/os_wasm_live.aln" "alien_os.wasm" web (cons "--lib" eager))
+      (make-pgwasmbuild (cat pg "playground_core_wasm.aln") "playground_core.wasm" "wasm32-unknown-unknown"
+                       (list "--lib" "-Os" "--wasm-compact" "--wasm-no-eh" "--wasm-stack-size" "512"))
+      ;; The H surface keeps EH: smaller output and fail-closed traps.
+      (make-pgwasmbuild "lib/surface/alien_h_wasm.aln" "alien_h_surface.wasm" web (list "-Os" "--wasm-compact")))))
+
+;; Compile the listed Wasm artifacts in order with common verification flags.
+(def- compile-wasms ((alien str) (root str) (out str) (specs (list PgWasmBuild))) -> bool (!fs-ro !io !exec !try)
+  (if (null specs) t
+    (let ((spec (car specs)))
+      (run-cmd (append (list alien "--target" (pgwasmbuild-target spec) "--no-macro-cache"
+                            "--verify-ir" "--warn=non-exhaustive" "--wasm-strip" "--wasm-min-pages" "16")
+                       (pgwasmbuild-profile spec)
+                       (list "--lib-dir" (cat root "/lib") "--file" (cat root "/" (pgwasmbuild-src spec))
+                             "--out-obj" (cat out "/" (pgwasmbuild-file spec)))))
+      (compile-wasms alien root out (cdr specs)))))
+
 ;; Build all 9 Wasm artifacts, compile starter AMBC, stage brand SVGs + hashed packs, and assemble static dist.
 (def- build-bundle ((root str) (out-dir str) (retrain bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((play-dir (cat root "/examples/alienpic/playground"))
@@ -352,62 +375,7 @@
     (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
                    (cat web-core "/build_wasm.aln") "--dev" "--out-dir" out-dir))
     (strip-wasm-custom-file (cat out-dir "/alien_touch_vm_dev.wasm"))
-    ;; 2. Build browser AMBC v1 compiler (alien_touch_compiler.wasm -- eager cold-boot: --wasm-compact + 512 KiB stack)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
-                   "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "512"
-                   "--lib-dir" (cat root "/lib")
-                   "--file" (cat play-dir "/touch_compiler_wasm.aln")
-                   "--out-obj" (cat out-dir "/alien_touch_compiler.wasm")))
-    ;; 3. Build browser AlienWeb + AlienDB backend (alienpic_backend.wasm -- eager cold-boot: --wasm-compact + 512 KiB stack)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
-                   "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "512"
-                   "--lib-dir" (cat root "/lib")
-                   "--file" (cat play-dir "/backend_wasm.aln")
-                   "--out-obj" (cat out-dir "/alienpic_backend.wasm")))
-    ;; 4. Build browser AlienDW Warehouse engine (alienpic_warehouse.wasm -- lazy compute worker: --wasm-compact + fused Star-Join/StrDict)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
-                   "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "256"
-                   "--lib-dir" (cat root "/lib")
-                   "--file" (cat play-dir "/warehouse_wasm.aln")
-                   "--out-obj" (cat out-dir "/alienpic_warehouse.wasm")))
-    ;; 5. Build browser Alien-ML RecSys engine (alienpic_ml.wasm -- lazy compute worker: --wasm-compact + flat f32-vec AD)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
-                   "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "256"
-                   "--lib-dir" (cat root "/lib")
-                   "--file" (cat play-dir "/ml_wasm.aln")
-                   "--out-obj" (cat out-dir "/alienpic_ml.wasm")))
-    ;; 6. Build browser Alien-ML KV-cached Mini-GPT engine (alienpic_llm.wasm -- lazy compute worker: full-speed SIMD + 256 KiB stack)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
-                   "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "256"
-                   "--lib-dir" (cat root "/lib")
-                   "--file" (cat play-dir "/llm_wasm.aln")
-                   "--out-obj" (cat out-dir "/alienpic_llm.wasm")))
-    ;; 6b. Build stateful AlienOS microkernel binary (alien_os.wasm -- eager cold-boot: --wasm-compact + 512 KiB stack)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--lib" "--no-macro-cache" "-O1"
-                   "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "512"
-                   "--lib-dir" (cat root "/lib")
-                   "--file" (cat root "/examples/alien_os/os_wasm_live.aln")
-                   "--out-obj" (cat out-dir "/alien_os.wasm")))
-    ;; 6c. Build Pure-Alien Playground core library (playground_core.wasm -- share codec, tokenizer, presets, packs, engine, OS host/UI models, WH/App logic)
-    (run-cmd (list alien-bin "--target" "wasm32-unknown-unknown" "--lib" "--no-macro-cache" "-Os"
-                   "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--wasm-min-pages" "16" "--wasm-stack-size" "512"
-                   "--lib-dir" (cat root "/lib")
-                   "--file" (cat play-dir "/playground_core_wasm.aln")
-                   "--out-obj" (cat out-dir "/playground_core.wasm")))
-    ;; 6d. Build lazy Alien-H (.al <-> .aln) transpiler + ALMAP1 remapper from lib/surface/alien_h_wasm.aln (EH kept: 2.3x smaller than --wasm-no-eh, traps fail closed)
-    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-Os"
-                   "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16"
-                   "--lib-dir" (cat root "/lib")
-                   "--file" (cat root "/lib/surface/alien_h_wasm.aln")
-                   "--out-obj" (cat out-dir "/alien_h_surface.wasm")))
+    (compile-wasms alien-bin root out-dir (wasm-build-specs))
     ;; 7. Compile initial alienpic_live.aln -> alienpic_live.ambc
     (let* ((ui-src (read-file (cat play-dir "/alienpic_live.aln")))
            (ambc (match (bc/bc-compile-src ui-src)
@@ -415,7 +383,7 @@
                    ((bc/BcOk bytes) bytes))))
       (need (sh/write-atomic (cat out-dir "/alienpic_live.ambc") ambc 420) "write ambc failed"))
     ;; 8. Copy source templates, consolidated slim alien_touch_web.mjs (+ dev client), minified IDE web UI, brand SVGs, starter photos, and content-hashed packs
-    (copy-files play-dir out-dir (list "alienpic_live.aln" "backend_default.aln" "model_default.aln"))
+    (copy-files play-dir out-dir (list "alienpic_live.aln" "backend_default.aln" "model_default.aln") nil)
     (let* ((core-js (wb/bundle-core-js-slim
                       (read-file (cat web-core "/am_web_protocol.mjs"))
                       (read-file (cat web-core "/am_web_codec.mjs"))
@@ -431,11 +399,11 @@
       (need (sh/write-atomic (cat out-dir "/playground_app.mjs") app-js 420) "write playground_app.mjs failed")
       (need (sh/write-atomic (cat out-dir "/playground_live_host.mjs") live-js 420) "write playground_live_host.mjs failed")
       (need (sh/write-atomic (cat out-dir "/playground.css") pg-css 420) "write playground.css failed"))
-    (copy-min-js-files web-core out-dir (list "am_web_dev_client.mjs"))
-    (copy-files (cat play-dir "/web") out-dir (list "index.html"))
-    (copy-min-js-files (cat play-dir "/web") out-dir play-js)
-    (copy-files brand-src out-brand brand-svgs)
-    (copy-files pic-assets out-assets photos)
+    (copy-files web-core out-dir (list "am_web_dev_client.mjs") t)
+    (copy-files (cat play-dir "/web") out-dir (list "index.html") nil)
+    (copy-files (cat play-dir "/web") out-dir play-js t)
+    (copy-files brand-src out-brand brand-svgs nil)
+    (copy-files pic-assets out-assets photos nil)
     (stage-all-packs packs-src out-packs)
     (need (sh/write-atomic (cat out-dir "/.nojekyll") "" 420) "write .nojekyll failed")
     ;; 9. Fail-closed Wasm32 post-build gate across all 9 binaries and print gz9 summary

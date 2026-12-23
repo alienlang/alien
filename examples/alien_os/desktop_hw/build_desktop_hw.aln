@@ -9,6 +9,7 @@
 ;;; Usage: build_desktop_hw.aln [--check-only] [OUT_DIR]
 
 (import sh :as sh)
+(import desktop_hw_paths :as paths)
 (import str :as s)
 (import result :as res)
 (import os.ui_profiles :as prof)
@@ -19,68 +20,6 @@
 ;; Required bare-metal artifacts emitted into the output directory.
 (def- required-artifacts () -> (list str)
   (list "desktop_hw_vmm" "desktop_hw_guest.elf"))
-
-;; Strip trailing '/' bytes while keeping a single leading '/' for root paths.
-(def- strip-slashes ((p str)) -> str
-  (let ((n (len p)))
-    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
-      (strip-slashes (sub p 0 (fx- n 1)))
-      p)))
-
-;; Parse an octal permission string (e.g. "700", "755") into an integer, or -1 on invalid digits.
-(def- parse-octal ((txt str) (i i64) (acc i64)) -> i64
-  (if (fx>= i (len txt))
-    (if (fx> (len txt) 0) acc -1)
-    (let ((c (byte txt i)))
-      (if (and (fx>= c 48) (fx<= c 55))
-        (parse-octal txt (fx+ i 1) (fx+ (fx* acc 8) (fx- c 48)))
-        -1))))
-
-;; Query current effective UID as a decimal string via `id -u`, or "" on failure.
-(def- current-uid () -> str (!fs-ro !exec)
-  (let ((r (sh/exec-timeout 10 nil (list "id" "-u") "")))
-    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
-
-;; Verify existing path p via lstat (`stat -c`) is a real directory (not a symlink), owned by current UID,
-;; and neither group- nor world-writable (mode & 0022 == 0).
-(def- validate-safe-dir ((p str)) -> (res/Result str str) (!fs-ro !exec)
-  (let* ((clean (strip-slashes p))
-         (uid (current-uid)))
-    (cond
-      ((or (fx= (len clean) 0) (equal clean "/"))
-       (res/Err (cat "invalid directory path: " p)))
-      ((sh/symlink-p clean)
-       (res/Err (cat "unsafe directory (symlink rejected): " clean)))
-      ((fx= (len uid) 0)
-       (res/Err "cannot determine current UID"))
-      (t
-       (let ((r (sh/exec-timeout 10 nil (list "stat" "-c" "%F|%u|%a" "--" clean) "")))
-         (if (not (fx= (at r 0) 0))
-           (res/Err (cat "cannot stat directory: " clean))
-           (let* ((parts (s/split-str (s/trim (at r 1)) "|"))
-                  (ftype (if (pairp parts) (car parts) ""))
-                  (owner (if (and (pairp parts) (pairp (cdr parts))) (cadr parts) ""))
-                  (mode-s (if (and (pairp parts) (pairp (cdr parts)) (pairp (cddr parts))) (car (cddr parts)) ""))
-                  (mode (parse-octal mode-s 0 0)))
-             (cond
-               ((not (equal ftype "directory"))
-                (res/Err (cat "unsafe directory (expected directory, got " ftype "): " clean)))
-               ((not (equal owner uid))
-                (res/Err (cat "unsafe directory (owner uid=" owner " != current uid=" uid "): " clean)))
-               ((or (fx< mode 0) (not (fx= (fxand mode 18) 0)))
-                (res/Err (cat "unsafe directory (group- or world-writable mode=" mode-s "): " clean)))
-               (t (res/Ok clean))))))))))
-
-;; Create a fresh private 0700 directory via mktemp -d owned by current UID.
-(def- make-private-dir () -> (res/Result str str) (!fs-ro !fs !exec)
-  (let* ((r (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-desktop-hw-build-XXXXXX") ""))
-         (d (s/trim (at r 1))))
-    (if (or (not (fx= (at r 0) 0)) (fx= (len d) 0))
-      (res/Err "mktemp -d failed for private build directory")
-      (let ((rc (sh/exec-timeout 10 nil (list "chmod" "0700" "--" d) "")))
-        (if (not (fx= (at rc 0) 0))
-          (res/Err (cat "chmod 0700 failed on " d))
-          (validate-safe-dir d))))))
 
 ;; Resolve and validate output directory: explicit arg / ALIEN_DESKTOP_HW_OUT, or private mktemp -d when building.
 (def- resolve-out-dir ((pos str) (check-only bool)) -> (res/Result str str) (!fs-ro !fs !exec)
@@ -93,16 +32,16 @@
       ((fx= (len raw) 0)
        (if check-only
          (res/Err "explicit OUT_DIR or ALIEN_DESKTOP_HW_OUT required for --check-only")
-         (make-private-dir)))
+         (paths/make-private-dir "/tmp/alien-desktop-hw-build-XXXXXX" "directory" "private build directory")))
       (t
-       (let ((clean (strip-slashes raw)))
+       (let ((clean (paths/strip-slashes raw)))
          (cond
            ((or (fx= (len clean) 0) (equal clean "/"))
             (res/Err (cat "invalid output directory: " raw)))
            ((sh/symlink-p clean)
             (res/Err (cat "unsafe output directory (symlink rejected): " clean)))
            ((sh/exists-p clean)
-            (validate-safe-dir clean))
+            (paths/validate-safe-entry clean "directory" "directory"))
            (check-only
             (res/Err (cat "output directory does not exist: " clean)))
            ((not (sh/mkdir-p clean))
@@ -110,7 +49,7 @@
            (t
             (progn
               (sh/exec-timeout 10 nil (list "chmod" "0700" "--" clean) "")
-              (validate-safe-dir clean)))))))))
+              (paths/validate-safe-entry clean "directory" "directory")))))))))
 
 ;; Parse CLI arguments into #(check-only out-dir-arg err-msg).
 (def- parse-args ((args (list str)) (check-only bool) (pos str)) -> (vec any)

@@ -1,0 +1,40 @@
+;;; Shared font-slot layout for the full and lean web Wasm profiles.
+(module browser_wasm_fonts
+  (export load-slot)
+  (import browser.limits :as lim)
+  (import browser.glyph_atlas :as ga)
+  (import ttf0 :as ttf)
+
+  ;; Decode the punctuation literal at compile time rather than on every font load.
+  (defmacro hex-bytes-lit (h)
+    (let* ((hv (lambda (c) (if (<= c 57) (- c 48) (- c 87))))
+           (n (len h))
+           (go (lambda (self i acc)
+                 (if (>= i n) (bytes-concat (reverse acc))
+                   (self self (+ i 2) (cons (bytes-byte (+ (* (hv (byte h i)) 16) (hv (byte h (+ i 1))))) acc))))))
+      (go go 0 nil)))
+
+  ;; Use the same standard CSS sizes and punctuation in both profiles.
+  (def- warm-metrics ((font ttf/TtfFont) (lims lim/BrowserLimits)) -> ga/GlyphAtlas
+    (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) font (list 14 16 20 24 28 32 36 40 48 56 60)
+      (hex-bytes-lit "e28093e28094e28098e28099e2809ce2809de280a2e280a6c2a9c2b7e28690e28692") lims))
+
+  ;; Primary slot k stores the font, paint atlas, and metrics atlas in consecutive entries.
+  (def- set-primary ((st (map i64 any)) (k i64) (font ttf/TtfFont) (atlas any) (lims lim/BrowserLimits)) -> (map i64 any)
+    (let ((b (fx* k 3)))
+      (put (put (put st b font) (fx+ b 1) atlas) (fx+ b 2) (warm-metrics font lims))))
+
+  ;; Re-chain already loaded primaries in order, clearing the paint atlas for each changed font.
+  (def- chain-fallback ((st (map i64 any)) (k i64) (fb ttf/TtfFont) (lims lim/BrowserLimits)) -> (map i64 any)
+    (if (fx>= k 3) st
+      (let ((font (get-or st (fx* k 3) nil)))
+        (chain-fallback (if (null font) st (set-primary st k (ttf/ttf-with-fallback font fb) nil lims))
+                        (fx+ k 1) fb lims))))
+
+  ;; Install a parsed font in a validated slot (0..2 primary, 3 fallback).
+  ;; The caller owns its generation and presented-frame invalidation.
+  (def load-slot ((st (map i64 any)) (k i64) (font ttf/TtfFont)) -> (map i64 any)
+    (let ((lims (lim/browser-default-limits)))
+      (if (fx= k 3) (chain-fallback (put st 9 font) 0 font lims)
+        (let ((fb (get-or st 9 nil)))
+          (set-primary st k (if (null fb) font (ttf/ttf-with-fallback font fb)) (ga/glyph-atlas-new) lims))))))

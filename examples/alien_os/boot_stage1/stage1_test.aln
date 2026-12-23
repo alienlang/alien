@@ -187,20 +187,36 @@
   (loaded-ok bool) (entered bool) (tpm-cls-ov i64) (prov-ran bool) (full-rec-reads i64)
   (pres-held bool) (prov-rc i64) (cleanup-ran bool) (full-sys-reads i64))
 
+;; Update named mock platform fields in one allocation and reject unknown keys during expansion.
+(defmacro platst-update (p &rest overrides)
+  (let* ((keys '((slots . platst-slots) (anc0 . platst-anc0) (anc1 . platst-anc1)
+                 (cer-req . platst-cer-req) (cer-ok . platst-cer-ok) (cer-asked . platst-cer-asked)
+                 (rec-trig . platst-rec-trig) (dev-trig . platst-dev-trig) (dma-ok . platst-dma-ok)
+                 (dma-called . platst-dma-called) (wdt-ok . platst-wdt-ok) (wdt-calls . platst-wdt-calls)
+                 (otp-locked . platst-otp-locked) (uds-locked . platst-uds-locked) (rec-wp-called . platst-rec-wp-called)
+                 (exit-bs-called . platst-exit-bs-called) (retire-ok . platst-retire-ok) (retire-calls . platst-retire-calls)
+                 (ph-code . platst-ph-code) (sweep-ok . platst-sweep-ok) (sweep-calls . platst-sweep-calls)
+                 (pcr13-rc . platst-pcr13-rc) (pcr13-events . platst-pcr13-events) (srk-name . platst-srk-name)
+                 (loaded-ok . platst-loaded-ok) (entered . platst-entered) (tpm-cls-ov . platst-tpm-cls-ov)
+                 (prov-ran . platst-prov-ran) (full-rec-reads . platst-full-rec-reads) (pres-held . platst-pres-held)
+                 (prov-rc . platst-prov-rc) (cleanup-ran . platst-cleanup-ran) (full-sys-reads . platst-full-sys-reads)))
+         (check (lambda (self xs)
+                  (if (null xs) t
+                    (let ((key (caar xs)))
+                      (if (assoc key keys) (self self (cdr xs))
+                        (error (cat "unknown field: " (format-sexp key))))))))
+         (values-for (lambda (self entries)
+                       (if (null entries) nil
+                         (let* ((entry (car entries)) (override (assoc (car entry) overrides)))
+                           (cons (if (null override) (list (cdr entry) p) (cadr override))
+                                 (self self (cdr entries))))))))
+    (check check overrides)
+    (cons 'make-platst (values-for values-for keys))))
+
 ;; Default healthy PlatSt with pinned 34-byte SRK Name.
 (def- make-plat ((slots (map i64 s1/Stage1Slot)) (anc0 str) (anc1 str)) -> PlatSt
   (make-platst slots anc0 anc1 "" nil nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
                (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
-
-;; Helper to clone PlatSt with selectively updated fields.
-(def- plat-upd ((p PlatSt) (cer-asked bool) (dma-called bool) (wdt-calls i64) (otp-l bool) (uds-l bool)
-                (rec-wp bool) (ebs bool) (ret-c i64) (sw-c i64) (evs (list str)) (ld-ok bool) (ent bool)) -> PlatSt
-  (make-platst (platst-slots p) (platst-anc0 p) (platst-anc1 p) (platst-cer-req p) (platst-cer-ok p) cer-asked
-               (platst-rec-trig p) (platst-dev-trig p) (platst-dma-ok p) dma-called (platst-wdt-ok p) wdt-calls
-               otp-l uds-l rec-wp ebs (platst-retire-ok p) ret-c (platst-ph-code p) (platst-sweep-ok p) sw-c
-               (platst-pcr13-rc p) evs (platst-srk-name p) ld-ok ent
-               (platst-tpm-cls-ov p) (platst-prov-ran p) (platst-full-rec-reads p)
-               (platst-pres-held p) (platst-prov-rc p) (platst-cleanup-ran p) (platst-full-sys-reads p)))
 
 ;; Platform callback: read slot id bounded by pre-allocation cap max-bytes with explicit prefix-only flag!
 ;; prefix-only=t slices framing prefix; prefix-only=nil rejects oversize BEFORE allocating payload (io-err=t)!
@@ -208,14 +224,7 @@
   (let* ((p pst)
          (fr (if (and (not prefix-only) (or (fx= id 2) (fx= id 3))) (fx+ (platst-full-rec-reads p) 1) (platst-full-rec-reads p)))
          (fs (if (and (not prefix-only) (or (fx= id 0) (fx= id 1))) (fx+ (platst-full-sys-reads p) 1) (platst-full-sys-reads p)))
-         (p1 (make-platst (platst-slots p) (platst-anc0 p) (platst-anc1 p) (platst-cer-req p) (platst-cer-ok p)
-                          (platst-cer-asked p) (platst-rec-trig p) (platst-dev-trig p) (platst-dma-ok p) (platst-dma-called p)
-                          (platst-wdt-ok p) (platst-wdt-calls p) (platst-otp-locked p) (platst-uds-locked p)
-                          (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-ok p) (platst-retire-calls p)
-                          (platst-ph-code p) (platst-sweep-ok p) (platst-sweep-calls p) (platst-pcr13-rc p)
-                          (platst-pcr13-events p) (platst-srk-name p) (platst-loaded-ok p) (platst-entered p)
-                          (platst-tpm-cls-ov p) (platst-prov-ran p) fr
-                          (platst-pres-held p) (platst-prov-rc p) (platst-cleanup-ran p) fs)))
+         (p1 (platst-update p (full-rec-reads fr) (full-sys-reads fs))))
     (if (not (has (platst-slots p1) id))
         (cons p1 (s1/make-stage1slot id nil nil "" 0))
       (let* ((sl (get (platst-slots p1) id)) (raw (s1/stage1slot-bytes sl)))
@@ -234,62 +243,43 @@
 ;; Platform callback: confirm ceremony action with operator (records cer-asked = true).
 (def- cb-conf-cer ((pst any) (act i64) (raw str)) -> (pair any bool)
   (let ((p pst))
-    (cons (plat-upd p t (platst-dma-called p) (platst-wdt-calls p) (platst-otp-locked p) (platst-uds-locked p)
-                    (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-calls p) (platst-sweep-calls p)
-                    (platst-pcr13-events p) (platst-loaded-ok p) (platst-entered p)) (platst-cer-ok p))))
+    (cons (platst-with-cer-asked p t) (platst-cer-ok p))))
 ;; Platform callback: sample physical recovery and development triggers.
 (def- cb-trigs ((pst any)) -> (pair bool bool) (let ((p pst)) (cons (platst-rec-trig p) (platst-dev-trig p))))
 ;; Platform callback: pre-secret DMA isolation cut.
 (def- cb-dma ((pst any)) -> (pair any bool)
   (let ((p pst))
-    (cons (plat-upd p (platst-cer-asked p) t (platst-wdt-calls p) (platst-otp-locked p) (platst-uds-locked p)
-                    (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-calls p) (platst-sweep-calls p)
-                    (platst-pcr13-events p) (platst-loaded-ok p) (platst-entered p)) (platst-dma-ok p))))
+    (cons (platst-with-dma-called p t) (platst-dma-ok p))))
 ;; Platform callback: arm hardware watchdog.
 (def- cb-wdt ((pst any) (ms i64)) -> (pair any bool)
   (let ((p pst))
-    (cons (plat-upd p (platst-cer-asked p) (platst-dma-called p) (fx+ (platst-wdt-calls p) 1) (platst-otp-locked p)
-                    (platst-uds-locked p) (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-calls p)
-                    (platst-sweep-calls p) (platst-pcr13-events p) (platst-loaded-ok p) (platst-entered p)) (platst-wdt-ok p))))
+    (cons (platst-with-wdt-calls p (fx+ (platst-wdt-calls p) 1)) (platst-wdt-ok p))))
 ;; Platform callback: lock OTP program registers.
 (def- cb-otp ((pst any)) -> (pair any bool)
   (let ((p pst))
-    (cons (plat-upd p (platst-cer-asked p) (platst-dma-called p) (platst-wdt-calls p) t (platst-uds-locked p)
-                    (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-calls p) (platst-sweep-calls p)
-                    (platst-pcr13-events p) (platst-loaded-ok p) (platst-entered p)) t)))
+    (cons (platst-with-otp-locked p t) t)))
 ;; Platform callback: sticky OTP UDS lock.
 (def- cb-uds ((pst any)) -> (pair any bool)
   (let ((p pst))
-    (cons (plat-upd p (platst-cer-asked p) (platst-dma-called p) (platst-wdt-calls p) (platst-otp-locked p) t
-                    (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-calls p) (platst-sweep-calls p)
-                    (platst-pcr13-events p) (platst-loaded-ok p) (platst-entered p)) t)))
+    (cons (platst-with-uds-locked p t) t)))
 ;; Platform callback: power-on write protect recovery partitions before non-vendor handoff.
 (def- cb-rec-wp ((pst any)) -> (pair any bool)
   (let ((p pst))
-    (cons (plat-upd p (platst-cer-asked p) (platst-dma-called p) (platst-wdt-calls p) (platst-otp-locked p)
-                    (platst-uds-locked p) t (platst-exit-bs-called p) (platst-retire-calls p) (platst-sweep-calls p)
-                    (platst-pcr13-events p) (platst-loaded-ok p) (platst-entered p)) t)))
+    (cons (platst-with-rec-wp-called p t) t)))
 ;; Platform callback: ExitBootServices.
 (def- cb-exit-bs ((pst any)) -> (pair any bool)
   (let ((p pst))
-    (cons (plat-upd p (platst-cer-asked p) (platst-dma-called p) (platst-wdt-calls p) (platst-otp-locked p)
-                    (platst-uds-locked p) (platst-rec-wp-called p) t (platst-retire-calls p) (platst-sweep-calls p)
-                    (platst-pcr13-events p) (platst-loaded-ok p) (platst-entered p)) t)))
+    (cons (platst-with-exit-bs-called p t) t)))
 ;; Platform callback: fallible TPM transport command/response buffer retirement.
 (def- cb-retire ((pst any)) -> (pair any bool)
   (let ((p pst))
-    (cons (plat-upd p (platst-cer-asked p) (platst-dma-called p) (platst-wdt-calls p) (platst-otp-locked p)
-                    (platst-uds-locked p) (platst-rec-wp-called p) (platst-exit-bs-called p)
-                    (fx+ (platst-retire-calls p) 1) (platst-sweep-calls p) (platst-pcr13-events p)
-                    (platst-loaded-ok p) (platst-entered p)) (platst-retire-ok p))))
+    (cons (platst-with-retire-calls p (fx+ (platst-retire-calls p) 1)) (platst-retire-ok p))))
 ;; Platform callback: check/disable TPM platform hierarchy.
 (def- cb-ph ((pst any)) -> (pair any i64) (let ((p pst)) (cons p (platst-ph-code p))))
 ;; Platform callback: sweep loaded and saved TPM sessions.
 (def- cb-sweep ((pst any)) -> (pair any bool)
   (let ((p pst))
-    (cons (plat-upd p (platst-cer-asked p) (platst-dma-called p) (platst-wdt-calls p) (platst-otp-locked p)
-                    (platst-uds-locked p) (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-calls p)
-                    (fx+ (platst-sweep-calls p) 1) (platst-pcr13-events p) (platst-loaded-ok p) (platst-entered p))
+    (cons (platst-with-sweep-calls p (fx+ (platst-sweep-calls p) 1))
           (platst-sweep-ok p))))
 ;; Platform callback: TPM pre-unseal classification (checks SimKs provisioned = OPERATIONAL class 2).
 (def- cb-tpm-pre ((pst any) (kst any)) -> (pair (pair any any) (res/Result i64 str))
@@ -301,26 +291,12 @@
 ;; Platform callback: execute Section 8.2 EMPTY TPM provisioning, close PCR 12, and signal platform reset!
 (def- cb-tpm-cleanup ((pst any) (kst any)) -> (pair (pair any any) (res/Result i64 str))
   (let* ((p pst)
-         (p1 (make-platst (platst-slots p) (platst-anc0 p) (platst-anc1 p) (platst-cer-req p) (platst-cer-ok p)
-                          (platst-cer-asked p) (platst-rec-trig p) (platst-dev-trig p) (platst-dma-ok p) (platst-dma-called p)
-                          (platst-wdt-ok p) (platst-wdt-calls p) (platst-otp-locked p) (platst-uds-locked p)
-                          (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-ok p) (platst-retire-calls p)
-                          (platst-ph-code p) (platst-sweep-ok p) (platst-sweep-calls p) (platst-pcr13-rc p)
-                          (platst-pcr13-events p) (platst-srk-name p) (platst-loaded-ok p) (platst-entered p)
-                          0 (platst-prov-ran p) (platst-full-rec-reads p) (platst-pres-held p) (platst-prov-rc p)
-                          t (platst-full-sys-reads p))))
+         (p1 (platst-update p (tpm-cls-ov 0) (cleanup-ran t))))
     (cons (cons p1 kst) (res/Ok 0))))
 ;; Platform callback: execute Section 8.2 EMPTY TPM provisioning WITHOUT closing PCR 12 (Stage 1 closes PCR 12!).
 (def- cb-tpm-prov ((pst any) (kst any)) -> (pair (pair any any) (res/Result i64 str))
   (let* ((p pst) (rc (platst-prov-rc p))
-         (p1 (make-platst (platst-slots p) (platst-anc0 p) (platst-anc1 p) (platst-cer-req p) (platst-cer-ok p)
-                          (platst-cer-asked p) (platst-rec-trig p) (platst-dev-trig p) (platst-dma-ok p) (platst-dma-called p)
-                          (platst-wdt-ok p) (platst-wdt-calls p) (platst-otp-locked p) (platst-uds-locked p)
-                          (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-ok p) (platst-retire-calls p)
-                          (platst-ph-code p) (platst-sweep-ok p) (platst-sweep-calls p) (platst-pcr13-rc p)
-                          (platst-pcr13-events p) (platst-srk-name p) (platst-loaded-ok p) (platst-entered p)
-                          -1 (fx= rc 0) (platst-full-rec-reads p) (platst-pres-held p) rc (platst-cleanup-ran p)
-                          (platst-full-sys-reads p))))
+         (p1 (platst-update p (tpm-cls-ov -1) (prov-ran (fx= rc 0)) (prov-rc rc))))
     (cond
       ((fx= rc 2) (cons (cons p1 kst) (res/Err "ERR_IO: indeterminate TPM provision transport failure")))
       ((not (fx= rc 0)) (cons (cons p1 kst) (res/Ok rc)))
@@ -336,9 +312,7 @@
 ;; Platform callback: extend TPM PCR 13 returning 0 OK, 1 IDLE-INDET, or 2 FATAL.
 (def- cb-pcr13 ((pst any) (ev str)) -> (pair any i64)
   (let ((p pst))
-    (cons (plat-upd p (platst-cer-asked p) (platst-dma-called p) (platst-wdt-calls p) (platst-otp-locked p)
-                    (platst-uds-locked p) (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-calls p)
-                    (platst-sweep-calls p) (cons ev (platst-pcr13-events p)) (platst-loaded-ok p) (platst-entered p))
+    (cons (platst-with-pcr13-events p (cons ev (platst-pcr13-events p)))
           (platst-pcr13-rc p))))
 ;; Platform callback: load verified kernel ElfSegs, init copy, and SysBundle slice into owned RAM & build allowlist!
 (def- cb-load ((pst any) (segs (list bc/ElfSeg)) (kbytes str) (ibytes str) (sbslice str))
@@ -348,9 +322,7 @@
          (kspans (map-elf-spans segs nil))
          (allow0 (if (fx> (len ibytes) 0) (cons (bc/make-ramspan init-base (len ibytes)) kspans) kspans))
          (allow1 (if (fx> (len sbslice) 0) (cons (bc/make-ramspan reg-base (len sbslice)) allow0) allow0))
-         (p1 (plat-upd p (platst-cer-asked p) (platst-dma-called p) (platst-wdt-calls p) (platst-otp-locked p)
-                       (platst-uds-locked p) (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-calls p)
-                       (platst-sweep-calls p) (platst-pcr13-events p) t (platst-entered p))))
+         (p1 (platst-with-loaded-ok p t)))
     (cons p1 (res/Ok (cons init-base (cons reg-base allow1))))))
 ;; Convert ElfSeg list to RamSpan list.
 (def- map-elf-spans ((xs (list bc/ElfSeg)) (acc (list bc/RamSpan))) -> (list bc/RamSpan)
@@ -359,9 +331,7 @@
 ;; Platform callback: scrub RAM outside allowlist and enter admitted kernel image.
 (def- cb-enter ((pst any) (entry i64) (allow (list bc/RamSpan)) (scrub bool) (ho str) (sp str)) -> (pair any bool)
   (let ((p pst))
-    (cons (plat-upd p (platst-cer-asked p) (platst-dma-called p) (platst-wdt-calls p) (platst-otp-locked p)
-                    (platst-uds-locked p) (platst-rec-wp-called p) (platst-exit-bs-called p) (platst-retire-calls p)
-                    (platst-sweep-calls p) (platst-pcr13-events p) (platst-loaded-ok p) t) t)))
+    (cons (platst-with-entered p t) t)))
 
 ;; Build Stage1Platform bound to ks-be and BcbMem BootBackend.
 (def- make-s1-plat ((ks be/KeystoreBackend)) -> s1/Stage1Platform
@@ -444,13 +414,22 @@
         3 (s1/make-stage1slot 3 t nil (car (fix-rec-e2 f)) 2))
    4 (s1/make-stage1slot 4 t nil (fix-dev-elf f) 1)))
 
+;; Seed the healthy platform with the fixture's slots and first anchor.
+(def- default-plat ((f Fix)) -> PlatSt
+  (make-plat (base-slots f) (fix-aost1-e1 f) ""))
+
+;; Initialize the simulated TPM from the fixture, optionally clearing recovery intent.
+(def- fixture-tpm ((f Fix) (clear-ri bool)) -> sim/SimKs
+  (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f))
+                (fix-dev-id f) (fix-root-r f) (fix-salt0 f) clear-ri))
+
 ;; Scenarios 1 & 2: Vendor happy path (all Step 0..10 hooks + SRK Name + real loaded RAM bases/allowlist),
 ;; PENDING commit-evidence fallback, SINGLE-FROZEN peer-UNKNOWN fallback, and W3 ledger exhaustion!
 (def- test-vendor-and-pending ((f Fix)) -> bool !io
   (let* ((ks (sim/os-ks-sim-backend)) (plat (make-s1-plat ks))
-         (sm0 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm0 (fixture-tpm f t))
          (r0 (mk-bc 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
-         (out1 (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "") sm0 (seed-bcb r0 nil)))
+         (out1 (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f) sm0 (seed-bcb r0 nil)))
          (ho1 (must-ho "out1" out1)) (sp1 (res/ok-val (bc/bpk-secret-page-decode (s1/stage1outcome-secret-page out1))))
          (ps1 (s1/stage1outcome-plat-state out1))
          (exp-cdi (res/ok-val (bk/bpk-kdf-derive (fix-root-r f) (bk/bpk-kdf-dom-cdi-auth (bc/boothandoff-auth-meas ho1)))))
@@ -494,24 +473,23 @@
 ;; AOSCR1 replay rejection, CTR-BOOT exhaustion, AND CTR-BOOT step-OK + readback-fail no double-increment!
 (def- test-recovery-dev-ctrboot ((f Fix)) -> bool !io
   (let* ((ks (sim/os-ks-sim-backend)) (plat (make-s1-plat ks))
-         (sm0 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm0 (fixture-tpm f t))
          (r0 (mk-bc 1 5 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
-         (p-rec (make-platst (base-slots f) (fix-aost1-e1 f) "" "" nil nil t nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                             (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
+         (p-rec (let ((healthy (default-plat f)))
+                   (platst-update healthy (rec-trig t))))
          (out-rec (s1/stage1-boot (fix-cfg-tpm f) plat p-rec sm0 (seed-bcb r0 nil)))
          (ho-rec (must-ho "rec" out-rec)) (ps-rec (s1/stage1outcome-plat-state out-rec))
          ;; 3b: AOSCR1 DEV-ENABLE + dev_trig on a BCB-RESET-flagged BCB -> 0 AOSC writes, empty rec-a/rec-b/peer!
          (sm1 (sim/os-ks-sim-boot-reset (s1/stage1outcome-ks-state out-rec)))
          (req-en (bc/bpk-aoscr1-encode (bc/make-ceremonyrequest 3 (fix-dev-id f) 1 (s/repeat "N" 16))))
          (r-rst (ctl/make-bootcontrol 4 1 5 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0 1 0))
-         (p-dev (make-platst (base-slots f) (fix-aost1-e1 f) "" req-en t nil nil t t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                             (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
+         (p-dev (let ((healthy (default-plat f)))
+                   (platst-update healthy (cer-req req-en) (cer-ok t) (dev-trig t))))
          (out-dev (s1/stage1-boot (fix-cfg-tpm f) plat p-dev sm1 (seed-bcb r-rst nil)))
          (ho-dev (must-ho "dev" out-dev)) (ps-dev (s1/stage1outcome-plat-state out-dev))
          (bcb-dev (s1/stage1outcome-bcb-state out-dev))
          ;; 3c: CTR-BOOT step succeeds, then post-step counter-read faults -> MUST NOT double-increment (stays 1)!
-         (sm-cb0 (sim/os-ks-sim-set-fault (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f)
-                                                        (fix-root-r f) (fix-salt0 f) t)
+         (sm-cb0 (sim/os-ks-sim-set-fault (fixture-tpm f t)
                                           "counter-read" (be/BE-CTR-BOOT) (sim/SIM-FAULT-CLEAN) 1))
          ;; Note: first counter-read of CTR-BOOT in step2 succeeds (before op fires? Let's count exact op or wrap ks!).
          (ks-rb-fail (be/make-keystorebackend
@@ -527,8 +505,8 @@
                        (be/keystorebackend-fresh-commit ks) (be/keystorebackend-salt-read ks)
                        (be/keystorebackend-salt-write ks) (be/keystorebackend-record-read ks)
                        (be/keystorebackend-record-write ks) (be/keystorebackend-random ks)))
-         (sm-cb1 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
-         (out-cb (s1/stage1-boot (fix-cfg-tpm f) (make-s1-plat ks-rb-fail) (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (sm-cb1 (fixture-tpm f t))
+         (out-cb (s1/stage1-boot (fix-cfg-tpm f) (make-s1-plat ks-rb-fail) (default-plat f)
                                  sm-cb1 (seed-bcb r0 nil)))
          (ho-cb (must-ho "cb-rb" out-cb))
          (cb-val (be/beres-num ((be/keystorebackend-counter-read ks) (sim/os-ks-sim-boot-reset (s1/stage1outcome-ks-state out-cb))
@@ -557,8 +535,8 @@
                    (be/keystorebackend-salt-read ks) (be/keystorebackend-salt-write ks)
                    (be/keystorebackend-record-read ks) (be/keystorebackend-record-write ks)
                    (lambda ((st any) (n i64)) -> be/BeRes (error "GetRandom MUST NOT be called after non-idle CTR-BOOT!"))))
-         (sm-ind (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
-         (out-ind (s1/stage1-boot (fix-cfg-tpm f) (make-s1-plat ks-ind) (make-plat (base-slots f) (fix-aost1-e1 f) "") sm-ind (seed-bcb r0 nil)))
+         (sm-ind (fixture-tpm f t))
+         (out-ind (s1/stage1-boot (fix-cfg-tpm f) (make-s1-plat ks-ind) (default-plat f) sm-ind (seed-bcb r0 nil)))
          (ok (chk (fx= (s1/stage1outcome-exit-kind out-ind) (s1/S1-EXIT-EARLY-HALT))
                   "S3c: indeterminate CTR-BOOT transport failure triggers EARLY HALT (0 GetRandom calls)" ok))
          (ok (chk (and (fx= (bc/boothandoff-mode ho-cb) 3) (fx= (bc/boothandoff-boot-index-persistent ho-cb) 0)
@@ -569,13 +547,13 @@
 ;; Scenario 4: C3 rotation commit (READY=2, BLOCKED=3, COMMITTED=1 on DURABLE-SINGLE too, interrupted C3 Step 2)!
 (def- test-c3-rotation ((f Fix)) -> bool !io
   (let* ((ks (sim/os-ks-sim-backend)) (plat (make-s1-plat ks))
-         (sm0 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm0 (fixture-tpm f t))
          (r-pend (mk-bc 2 2 1 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-PENDING) 3 (cdr (fix-slot-a f)) (cdr (fix-slot-b-rot f)) 1 2))
          (p-both (make-plat (base-slots f) (fix-aost1-e1 f) (fix-aost1-e2 f)))
          (ho-rdy (must-ho "c3-rdy" (s1/stage1-boot (fix-cfg-tpm f) plat p-both sm0 (seed-bcb r-pend nil))))
          ;; C3 commits even on DURABLE-SINGLE (one valid mirror, other blank, zero UNKNOWN blocks)!
          (r-good (mk-bc 3 3 1 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-GOOD) 3 (cdr (fix-slot-a f)) (cdr (fix-slot-b-rot f)) 1 2))
-         (sm1 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm1 (fixture-tpm f t))
          (ho-c3 (must-ho "c3-ok" (s1/stage1-boot (fix-cfg-tpm f) plat p-both sm1 (seed-bcb-ext r-good nil -1 t))))
          ;; 4c: C3 recovery write-gen drift between envelope scan (prefix-only=t) and full verify (prefix-only=nil)
          ;; MUST block C3 (c3_state=3, reason=3) WITHOUT mutating HwAnchor or CTR-TRUST-EPOCH!
@@ -589,7 +567,7 @@
                            r)))
                      cb-read-anc cb-read-cer cb-pres-held cb-conf-cer cb-trigs cb-dma cb-wdt cb-otp cb-uds cb-rec-wp cb-exit-bs
                      cb-retire cb-ph cb-sweep cb-tpm-pre cb-tpm-cleanup cb-tpm-prov cb-tpm-vop cb-pcr13 cb-load cb-enter))
-         (sm-drf (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm-drf (fixture-tpm f t))
          (ho-drf (must-ho "c3-drf" (s1/stage1-boot (fix-cfg-tpm f) plat-drf p-both sm-drf (seed-bcb r-good nil))))
          (ok t)
          (ok (chk (and (fx= (bc/boothandoff-c3-state ho-rdy) (s1/S1-C3-READY))
@@ -608,25 +586,25 @@
 ;; Scenario 5: Factory-reset preflight-before-confirm + replay-idempotent Phase 1 salt retention + completion fence!
 (def- test-factory-reset ((f Fix)) -> bool !io
   (let* ((ks (sim/os-ks-sim-backend)) (plat (make-s1-plat ks))
-         (sm0 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm0 (fixture-tpm f t))
          (r0 (mk-bc 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
-         (out0 (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "") sm0 (seed-bcb r0 nil)))
+         (out0 (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f) sm0 (seed-bcb r0 nil)))
          ;; 5a: Preflight MUST refuse BEFORE calling confirm-ceremony when AOSC release doesn't join any admitted slot!
          (r-bad (mk-bc 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (sha256 "UNJOINED") (bc/bpk-zero32) 1 0))
          (sm1 (sim/os-ks-sim-boot-reset (s1/stage1outcome-ks-state out0)))
          (req-fr (bc/bpk-aoscr1-encode (bc/make-ceremonyrequest 5 (fix-dev-id f) 1 (s/repeat "R" 16))))
-         (p-fr (make-platst (base-slots f) (fix-aost1-e1 f) "" req-fr t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                            (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
+         (p-fr (let ((healthy (default-plat f)))
+                  (platst-update healthy (cer-req req-fr) (cer-ok t))))
          (out-pf (s1/stage1-boot (fix-cfg-tpm f) plat p-fr sm1 (seed-bcb r-bad nil)))
          ;; 5b: Interrupted Phase 1 after wipe salt(epoch=1) ALREADY written -> MUST retain existing salt idempotently!
-         (sm-cut0 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm-cut0 (fixture-tpm f t))
          (pre-salt (sha256 "ALREADY-INSTALLED-SALT-EP1"))
          (sm-cut1 (be/beres-state ((be/keystorebackend-record-write ks) sm-cut0 (be/BE-WRITER-CEREMONY)
                                     (be/BE-REC-RESET-INTENT) (bc/bpk-reset-intent-encode (bc/make-resetintent 1 1 0)))))
          (sm-cut2 (be/beres-state ((be/keystorebackend-counter-step ks) sm-cut1 (be/BE-WRITER-CEREMONY) (be/BE-CTR-WIPE-EPOCH))))
          (sm-cut3 (be/beres-state ((be/keystorebackend-salt-write ks) sm-cut2 (be/BE-WRITER-CEREMONY)
                                     (bc/bpk-wipe-salt-encode (bc/make-wipesalt 1 pre-salt)))))
-         (out-idem (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "") sm-cut3 (seed-bcb r0 nil)))
+         (out-idem (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f) sm-cut3 (seed-bcb r0 nil)))
          (ho-idem (must-ho "idem" out-idem))
          (dsk-idem (find-sec (res/ok-val (bc/bpk-secret-page-decode (s1/stage1outcome-secret-page out-idem))) 5))
          (exp-cdi (res/ok-val (bk/bpk-kdf-derive (fix-root-r f) (bk/bpk-kdf-dom-cdi-auth (bc/boothandoff-auth-meas ho-idem)))))
@@ -640,8 +618,8 @@
                                        1 t nil nil t t 5000 30000 (list (bc/make-ramspan 1048576 16777216))
                                        (list (bc/make-ramspan 0 65536)) 65536 16777216 4194304))
          (req-mal (bc/bpk-aoscr1-encode (bc/make-ceremonyrequest 3 (fix-dev-id f) 1 (s/repeat "M" 16))))
-         (p-nc (make-platst (base-slots f) (fix-aost1-e1 f) "" req-mal t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                            (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 t 0 nil 0))
+         (p-nc (let ((healthy (default-plat f)))
+                  (platst-update healthy (cer-req req-mal) (cer-ok t) (pres-held t))))
          (sm-nc (sim/os-ks-sim-boot-reset (s1/stage1outcome-ks-state out0)))
          (ho-nc (must-ho "nc-fr" (s1/stage1-boot cfg-nc plat p-nc sm-nc (seed-bcb r0 nil))))
          ;; 5e: Preflight refuses GOOD slot with tries==0 BEFORE calling confirm-ceremony!
@@ -650,20 +628,20 @@
          ;; 5f: Resumed Phase 2 (ResetIntent.phase=2) on terminal/exhausted BCB (bcb_seq=BA-MAX-ID) -> routes to recovery, phase2_boot=0!
          (r-max (mk-bc (ba/BA-MAX-ID) 5 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
          (sm-p2 (be/beres-state ((be/keystorebackend-record-write ks)
-                                  (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t)
+                                  (fixture-tpm f t)
                                   (be/BE-WRITER-CEREMONY) (be/BE-REC-RESET-INTENT)
                                   (bc/bpk-reset-intent-encode (bc/make-resetintent 2 0 0)))))
-         (ho-p2r (must-ho "p2-rec" (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "") sm-p2 (seed-bcb r-max nil))))
+         (ho-p2r (must-ho "p2-rec" (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f) sm-p2 (seed-bcb r-max nil))))
          ;; 5g: Resumed Phase 2 with untrusted AOSC.flags bit 0 set STILL runs Phase-2 vendor boot (Section 6.2 Step 6)!
          (r-f1 (ctl/make-bootcontrol 1 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0 1 0))
-         (ho-p2f1 (must-ho "p2-f1" (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (ho-p2f1 (must-ho "p2-f1" (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                                    (sim/os-ks-sim-boot-reset sm-p2) (seed-bcb r-f1 nil))))
          ;; 5h: Resumed Phase 2 whose Step 7 decrement fails (write-failing BCB!) retains intent & falls back to recovery!
-         (ho-p2wf (must-ho "p2-wf" (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (ho-p2wf (must-ho "p2-wf" (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                                    (sim/os-ks-sim-boot-reset sm-p2) (seed-bcb r0 t))))
          ;; 5i: Console board with NO AOSCR1 record + physical presence hold triggers FACTORY-RESET Phase 1!
-         (p-hold (make-platst (base-slots f) (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                              (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 t 0 nil 0))
+         (p-hold (let ((healthy (default-plat f)))
+                    (platst-update healthy (cer-ok t) (pres-held t))))
          (ho-hold (must-ho "c-hold" (s1/stage1-boot (fix-cfg-tpm f) plat p-hold
                                                     (sim/os-ks-sim-boot-reset (s1/stage1outcome-ks-state out0)) (seed-bcb r0 nil))))
          (ok t)
@@ -691,7 +669,7 @@
 ;; PCR 13 IDLE-INDET vs FATAL, and chosen HALT normalized 32B zero digests!
 (def- test-security-and-faults ((f Fix)) -> bool !io
   (let* ((ks (sim/os-ks-sim-backend)) (plat (make-s1-plat ks))
-         (sm0 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm0 (fixture-tpm f t))
          (r0 (mk-bc 1 7 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
          ;; 6a: Counterless T1 (has-otp-floors=nil) boots with svn_bound=BA-MAX-U32; OTP-required T1 halts on counter fail!
          (sa-t1 (build-slot 1 1 1 1 1 (sha256 "AOSP1") (fix-pin f) (bc/bpk-zero32) (fix-kern-a f) (fix-init-a f)
@@ -702,19 +680,19 @@
          (sm-ofail (sim/os-ks-sim-set-fault sm0 "counter-read" (be/BE-CTR-SVN) (sim/SIM-FAULT-CLEAN) 0))
          (out-ofail (s1/stage1-boot (fix-cfg-otp f) plat (make-plat sl-t1 "" "") sm-ofail (seed-bcb r-t1 nil)))
          ;; 6b: Pre-secret DMA isolation failure -> EARLY HALT!
-         (p-nodma (make-platst (base-slots f) (fix-aost1-e1 f) "" "" nil nil nil nil nil nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                               (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
+         (p-nodma (let ((healthy (default-plat f)))
+                     (platst-update healthy (dma-ok nil))))
          (out-dma (s1/stage1-boot (fix-cfg-tpm f) plat p-nodma (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          ;; 6c: Fallible buffer retirement failure -> EARLY HALT!
-         (p-noret (make-platst (base-slots f) (fix-aost1-e1 f) "" "" nil nil nil nil t nil t 0 nil nil nil nil nil 0 0 t 0 0 nil
-                               (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
+         (p-noret (let ((healthy (default-plat f)))
+                     (platst-update healthy (retire-ok nil))))
          (out-ret (s1/stage1-boot (fix-cfg-tpm f) plat p-noret (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          ;; 6d: PCR 13 IDLE-INDET -> handoff with meas_complete=0; PCR 13 FATAL -> LATE HALT!
-         (p-p13i (make-platst (base-slots f) (fix-aost1-e1 f) "" "" nil nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 1 nil
-                              (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
+         (p-p13i (let ((healthy (default-plat f)))
+                    (platst-update healthy (pcr13-rc 1))))
          (ho-p13i (must-ho "p13i" (s1/stage1-boot (fix-cfg-tpm f) plat p-p13i (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil))))
-         (p-p13f (make-platst (base-slots f) (fix-aost1-e1 f) "" "" nil nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 2 nil
-                              (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
+         (p-p13f (let ((healthy (default-plat f)))
+                    (platst-update healthy (pcr13-rc 2))))
          (out-p13f (s1/stage1-boot (fix-cfg-tpm f) plat p-p13f (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          ;; 6e: P2 authenticate-before-parse: unsigned/zero-sig slot rejected cleanly (proven failure -> HALT)!
          (unsig-a (bc/bpk-slot-encode "UNAUTHENTICATED-GARBAGE" (bc/bpk-sigblock-encode nil) "" ""))
@@ -731,11 +709,11 @@
                             (res/ok-val (bk/bpk-kdf-derive (fix-root-r f) (bk/bpk-kdf-dom-tpm-bind (fix-lin-id f)))))))
          ;; 6g: GOOD slot at terminal bcb_seq==BA-MAX-ID -> Step 7 BPK-PUB-REFUSED sets degraded=1, frozen=1, pred_tag=0!
          (r-term (mk-bc (ba/BA-MAX-ID) 7 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
-         (ho-term (must-ho "term" (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (ho-term (must-ho "term" (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                                   (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-term nil))))
          ;; 6h: Chosen HALT (no candidates) with fatal PCR 13 -> s1-halt-raw issues 0 extra sweep/retire calls!
-         (p-hf (make-platst (map) (fix-aost1-e1 f) "" "" nil nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 2 nil
-                            (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
+         (p-hf (let ((healthy (make-plat (map) (fix-aost1-e1 f) "")))
+                  (platst-update healthy (pcr13-rc 2))))
          (out-hf (s1/stage1-boot (fix-cfg-tpm f) plat p-hf (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          (ps-hf (s1/stage1outcome-plat-state out-hf))
          ;; 6i: Unseal BE-ST-INDET -> raw EARLY HALT with 0 retire-bufs and 0 close-root calls!
@@ -750,7 +728,7 @@
                     (be/keystorebackend-salt-read ks) (be/keystorebackend-salt-write ks)
                     (be/keystorebackend-record-read ks) (be/keystorebackend-record-write ks)
                     (be/keystorebackend-random ks)))
-         (out-uind (s1/stage1-boot (fix-cfg-tpm f) (make-s1-plat ks-uind) (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (out-uind (s1/stage1-boot (fix-cfg-tpm f) (make-s1-plat ks-uind) (default-plat f)
                                    (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          (ps-dma (s1/stage1outcome-plat-state out-dma))
          ;; 6l: Step 9 salt-read BE-ST-INDET -> raw LATE HALT with 0 Step-9 retire-bufs calls!
@@ -763,11 +741,11 @@
                     (lambda ((st any) (w i64)) -> be/BeRes (be/be-err-indet st "ERR_DEV_TIMEOUT" "salt-read non-idle"))
                     (be/keystorebackend-salt-write ks) (be/keystorebackend-record-read ks)
                     (be/keystorebackend-record-write ks) (be/keystorebackend-random ks)))
-         (out-sind (s1/stage1-boot (fix-cfg-tpm f) (make-s1-plat ks-sind) (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (out-sind (s1/stage1-boot (fix-cfg-tpm f) (make-s1-plat ks-sind) (default-plat f)
                                    (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          ;; 6n: Negative ph-check (-1) -> raw EARLY HALT with 0 extra sweeps!
-         (p-phneg (make-platst (base-slots f) (fix-aost1-e1 f) "" "" nil nil nil nil t nil t 0 nil nil nil nil t 0 -1 t 0 0 nil
-                               (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
+         (p-phneg (let ((healthy (default-plat f)))
+                     (platst-update healthy (ph-code -1))))
          (out-phn (s1/stage1-boot (fix-cfg-tpm f) plat p-phneg (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          (ok t)
          (ok (chk (and (fx= (bc/boothandoff-svn-bound ho-n) (ba/BA-MAX-U32))
@@ -800,18 +778,18 @@
 ;; Scenario 7: 3-seg shared-page union, non-TPM DMA fail, SINGLE-FROZEN BCB-RESET boot_index, & pre-allocation cap!
 (def- test-memory-and-reset-faults ((f Fix)) -> bool !io
   (let* ((ks (sim/os-ks-sim-backend)) (plat (make-s1-plat ks))
-         (sm0 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm0 (fixture-tpm f t))
          (r0 (mk-bc 1 7 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
          (sa-t1 (build-slot 1 1 1 1 1 (sha256 "AOSP1") (fix-pin f) (bc/bpk-zero32) (fix-kern-a f) (fix-init-a f)
                             "" (bc/bpk-zero32) 0 (list (fix-k1-rel f))))
          (r-t1 (mk-bc 1 7 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr sa-t1) (bc/bpk-zero32) 1 0))
          (sl-t1 (put (map) 0 (s1/make-stage1slot 0 t nil (car sa-t1) 1)))
-         (ho-gfail (must-ho "gfail" (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (ho-gfail (must-ho "gfail" (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                                     (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 t))))
          (r-rst2 (ctl/make-bootcontrol 4 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0 1 0))
-         (ho-rst-f (must-ho "rst-f" (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (ho-rst-f (must-ho "rst-f" (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                                     (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-rst2 t))))
-         (ho-rst-sf (must-ho "rst-sf" (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (ho-rst-sf (must-ho "rst-sf" (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                                       (sim/os-ks-sim-boot-reset sm0) (seed-bcb-ext r-rst2 nil 1 nil))))
          (eh3 (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (zbytes 9)
                    (u16le 2) (u16le 62) (u32le 1) (u64le 1048576) (u64le 64) (u64le 0) (u32le 0)
@@ -824,8 +802,8 @@
          (sm-dv (be/beres-state ((be/keystorebackend-record-write ks) (sim/os-ks-sim-boot-reset sm0)
                                   (be/BE-WRITER-CEREMONY) (be/BE-REC-MODE) (bc/bpk-mode-encode (bc/make-moderecord 1)))))
          (sl-e3 (put (base-slots f) 4 (s1/make-stage1slot 4 t nil elf3 1)))
-         (p-e3 (make-platst sl-e3 (fix-aost1-e1 f) "" "" nil nil nil t t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                            (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 nil 0 nil 0))
+         (p-e3 (let ((healthy (make-plat sl-e3 (fix-aost1-e1 f) "")))
+                  (platst-update healthy (dev-trig t))))
          (b-1pg (fx+ 724992 (fx+ (len elf3) 4096))) (b-2pg (fx+ 724992 (fx+ (len elf3) 8192)))
          (cfg-1pg (s1/make-stage1config 2 1 1 4096 1 1 (sha256 "STAGE1-CID") (fix-aost1-e1 f) (fix-lin-id f) (fix-aosh1 f)
                                         1 t nil t t t 5000 30000 (list (bc/make-ramspan 1048576 16777216))
@@ -835,13 +813,14 @@
                                         (list (bc/make-ramspan 0 65536)) 65536 16777216 b-2pg))
          (out-e3-lo (s1/stage1-boot cfg-1pg plat p-e3 sm-dv (seed-bcb r0 nil)))
          (out-e3-ok (s1/stage1-boot cfg-2pg plat p-e3 (sim/os-ks-sim-boot-reset sm-dv) (seed-bcb r0 nil)))
-         (p-nt-nodma (make-platst sl-t1 "" "" "" nil nil nil nil nil nil t 0 nil nil nil nil t 0 0 t 0 0 nil "" nil nil -1 nil 0 nil 0 nil 0))
+         (p-nt-nodma (let ((healthy (make-plat sl-t1 "" "")))
+                        (platst-update healthy (dma-ok nil) (srk-name ""))))
          (out-nt-dma (s1/stage1-boot (fix-cfg-nootp f) plat p-nt-nodma sm0 (seed-bcb r-t1 nil)))
          (cfg-nt2 (s1/make-stage1config 2 1 1 4096 1 1 (sha256 "STAGE1-CID") (fix-aost1-e1 f) (fix-lin-id f) (fix-aosh1 f)
                                         1 nil nil t t t 5000 30000 (list (bc/make-ramspan 1048576 16777216))
                                         (list (bc/make-ramspan 0 65536)) 65536 16777216 4194304))
          (r-nt2 (ctl/make-bootcontrol 4 1 7 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0 1 0))
-         (ho-nt-sf (must-ho "nt-sf" (s1/stage1-boot cfg-nt2 plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (ho-nt-sf (must-ho "nt-sf" (s1/stage1-boot cfg-nt2 plat (default-plat f)
                                                     sm0 (seed-bcb-ext r-nt2 nil 1 nil))))
          (cfg-tiny (s1/make-stage1config 2 1 1 4096 1 1 (sha256 "STAGE1-CID") (fix-aost1-e1 f) (fix-lin-id f) (fix-aosh1 f)
                                          1 t nil t t t 5000 30000 (list (bc/make-ramspan 1048576 16777216))
@@ -866,9 +845,8 @@
          (cfg-ov (s1/make-stage1config 2 1 1 4096 1 1 (sha256 "STAGE1-CID") (fix-aost1-e1 f) (fix-lin-id f) (fix-aosh1 f)
                                        1 t nil t t t 5000 30000 (list (bc/make-ramspan 1048576 16777216))
                                        (list (bc/make-ramspan 0 65536)) 65536 16777216 760000))
-         (p-ov-fr (make-platst (put (map) 0 (s1/make-stage1slot 0 t nil (car (fix-slot-a f)) 1))
-                               (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                               (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")) nil nil -1 nil 0 t 0 nil 0))
+         (p-ov-fr (let ((healthy (make-plat (put (map) 0 (s1/make-stage1slot 0 t nil (car (fix-slot-a f)) 1)) (fix-aost1-e1 f) "")))
+                     (platst-update healthy (cer-ok t) (pres-held t))))
          (out-ov-fr (s1/stage1-boot cfg-ov plat p-ov-fr (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          ;; 7b: Signed current-epoch manifest with nonzero trust_pkg_digest/next_recovery but OMITTED TrustPackage -> rejected!
          (m-miss-tp (bc/bpk-aosu1-encode
@@ -911,38 +889,38 @@
 ;; cleanup->EMPTY->PROVISION, definite vs indet provision fail, GetRandom non-idle raw halt, close-root fail, TAMPERED).
 (def- test-tpm-provision-lifecycle ((f Fix)) -> bool !io
   (let* ((ks (sim/os-ks-sim-backend)) (plat (make-s1-plat ks))
-         (sm0 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm0 (fixture-tpm f t))
          (r0 (mk-bc 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
          (srk (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")))
          ;; 8a: EMPTY (0) accepted -> Stage 1 itself closes PCR 12, sweeps, retires, returns PROVISIONED; next boot OPERATIONAL!
-         (p-em-ok (make-platst (base-slots f) (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                               srk nil nil 0 nil 0 nil 0 nil 0))
+         (p-em-ok (let ((healthy (default-plat f)))
+                     (platst-update healthy (cer-ok t) (srk-name srk) (tpm-cls-ov 0))))
          (out-em-ok (s1/stage1-boot (fix-cfg-tpm f) plat p-em-ok (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          (ps-em-ok (s1/stage1outcome-plat-state out-em-ok))
-         (out-post (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (out-post (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                    (sim/os-ks-sim-boot-reset (s1/stage1outcome-ks-state out-em-ok)) (seed-bcb r0 nil)))
          ;; 8b: INCOMPLETE (1) -> reverse-order cleanup -> EMPTY (0) -> PROVISIONED -> follow-up OPERATIONAL boot!
-         (p-inc (make-platst (base-slots f) (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                             srk nil nil 1 nil 0 nil 0 nil 0))
+         (p-inc (let ((healthy (default-plat f)))
+                   (platst-update healthy (cer-ok t) (srk-name srk) (tpm-cls-ov 1))))
          (out-inc (s1/stage1-boot (fix-cfg-tpm f) plat p-inc (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
-         (out-inc-op (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (out-inc-op (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                      (sim/os-ks-sim-boot-reset (s1/stage1outcome-ks-state out-inc)) (seed-bcb r0 nil)))
          ;; 8c: Declined PROVISION & preflight-failed PROVISION & TAMPERED (3) early halts
-         (p-em-no (make-platst (base-slots f) (fix-aost1-e1 f) "" "" nil nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                               srk nil nil 0 nil 0 nil 0 nil 0))
+         (p-em-no (let ((healthy (default-plat f)))
+                     (platst-update healthy (srk-name srk) (tpm-cls-ov 0))))
          (out-em-no (s1/stage1-boot (fix-cfg-tpm f) plat p-em-no (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
-         (p-em-pf (make-platst (map) (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                               srk nil nil 0 nil 0 nil 0 nil 0))
+         (p-em-pf (let ((healthy (make-plat (map) (fix-aost1-e1 f) "")))
+                     (platst-update healthy (cer-ok t) (srk-name srk) (tpm-cls-ov 0))))
          (out-em-pf (s1/stage1-boot (fix-cfg-tpm f) plat p-em-pf (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
-         (p-tamp (make-platst (base-slots f) (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                              srk nil nil 3 nil 0 nil 0 nil 0))
+         (p-tamp (let ((healthy (default-plat f)))
+                    (platst-update healthy (cer-ok t) (srk-name srk) (tpm-cls-ov 3))))
          (out-tamp (s1/stage1-boot (fix-cfg-tpm f) plat p-tamp (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          ;; 8d: Definite provision fail (Ok 1 -> Stage 1 closes PCR 12 + sweeps + retires) vs Indet fail (Err -> raw halt!)
-         (p-df (make-platst (base-slots f) (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                            srk nil nil 0 nil 0 nil 1 nil 0))
+         (p-df (let ((healthy (default-plat f)))
+                  (platst-update healthy (cer-ok t) (srk-name srk) (tpm-cls-ov 0) (prov-rc 1))))
          (out-df (s1/stage1-boot (fix-cfg-tpm f) plat p-df (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
-         (p-ind (make-platst (base-slots f) (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                             srk nil nil 0 nil 0 nil 2 nil 0))
+         (p-ind (let ((healthy (default-plat f)))
+                   (platst-update healthy (cer-ok t) (srk-name srk) (tpm-cls-ov 0) (prov-rc 2))))
          (out-ind (s1/stage1-boot (fix-cfg-tpm f) plat p-ind (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          ;; 8e: Non-idle GetRandom on EMPTY -> raw halt (0 confirmation, PCR 12 untouched); close-root fail after Ok(0) -> halt!
          (ks-ind-rng (be/make-keystorebackend
@@ -999,7 +977,7 @@
 ;; plus C3 over-budget recovery witness blocked with ZERO full-slot recovery reads!
 (def- test-preflight-and-c3-budget ((f Fix)) -> bool !io
   (let* ((ks (sim/os-ks-sim-backend)) (plat (make-s1-plat ks))
-         (sm0 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm0 (fixture-tpm f t))
          (r0 (mk-bc 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
          (srk (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")))
          ;; 9a: Large-BSS ELF64 sole candidate fails FACTORY-RESET preflight (intent/wipe/salt intact); control offers confirm!
@@ -1010,17 +988,15 @@
          (cfg-2m (s1/make-stage1config 2 1 1 4096 1 1 (sha256 "STAGE1-CID") (fix-aost1-e1 f) (fix-lin-id f) (fix-aosh1 f)
                                        1 t nil t t t 5000 30000 (list (bc/make-ramspan 1048576 16777216))
                                        (list (bc/make-ramspan 0 65536)) 65536 16777216 2097152))
-         (p-bss (make-platst (put (map) 0 (s1/make-stage1slot 0 t nil (car sl-bss) 1))
-                             (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                             srk nil nil -1 nil 0 t 0 nil 0))
+         (p-bss (let ((healthy (make-plat (put (map) 0 (s1/make-stage1slot 0 t nil (car sl-bss) 1)) (fix-aost1-e1 f) "")))
+                   (platst-update healthy (cer-ok t) (srk-name srk) (pres-held t))))
          (out-bss (s1/stage1-boot cfg-2m plat p-bss (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-bss nil)))
          (ks-bss (s1/stage1outcome-ks-state out-bss))
          (ri-bss (bc/bpk-reset-intent-decode (be/beres-bytes ((be/keystorebackend-record-read ks) ks-bss (be/BE-REC-RESET-INTENT)))))
          (we-bss (be/beres-num ((be/keystorebackend-counter-read ks) ks-bss (be/BE-CTR-WIPE-EPOCH))))
          (ws-bss (bc/bpk-wipe-salt-decode (be/beres-bytes ((be/keystorebackend-salt-read ks) ks-bss (be/BE-WRITER-CEREMONY)))))
-         (p-ctl (make-platst (put (map) 0 (s1/make-stage1slot 0 t nil (car (fix-slot-a f)) 1))
-                             (fix-aost1-e1 f) "" "" nil nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                             srk nil nil -1 nil 0 t 0 nil 0))
+         (p-ctl (let ((healthy (make-plat (put (map) 0 (s1/make-stage1slot 0 t nil (car (fix-slot-a f)) 1)) (fix-aost1-e1 f) "")))
+                   (platst-update healthy (srk-name srk) (pres-held t))))
          (out-ctl (s1/stage1-boot cfg-2m plat p-ctl (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))
          ;; 9b: Valid multi-chunk (160 KiB) SysBundle at tight max-mem-bytes boundary passes normal boot, FACTORY-RESET,
          ;; & PROVISION via chunk-streamed verify-blob-range-loop; corrupt SysBundle with same layout fails BOTH!
@@ -1046,24 +1022,20 @@
                                              (fx+ (len sl-sb-ok) (fx+ (len (fix-kern-a f)) (fx+ (len (fix-init-a f)) (fx+ (len ok-sb) 745472))))))
          (out-sb-boot (s1/stage1-boot cfg-sb-tight plat (make-plat (put (map) 0 (s1/make-stage1slot 0 t nil sl-sb-ok 1)) (fix-aost1-e1 f) "")
                                       (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-sb-ok nil)))
-         (p-sb-ok-fr (make-platst (put (map) 0 (s1/make-stage1slot 0 t nil sl-sb-ok 1))
-                                  (fix-aost1-e1 f) "" "" nil nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                                  srk nil nil -1 nil 0 t 0 nil 0))
+         (p-sb-ok-fr (let ((healthy (make-plat (put (map) 0 (s1/make-stage1slot 0 t nil sl-sb-ok 1)) (fix-aost1-e1 f) "")))
+                        (platst-update healthy (srk-name srk) (pres-held t))))
          (out-sb-ok-fr (s1/stage1-boot cfg-sb-tight plat p-sb-ok-fr (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-sb-ok nil)))
-         (p-sb-ok-pr (make-platst (put (map) 0 (s1/make-stage1slot 0 t nil sl-sb-ok 1))
-                                  (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                                  srk nil nil 0 nil 0 nil 0 nil 0))
+         (p-sb-ok-pr (let ((healthy (make-plat (put (map) 0 (s1/make-stage1slot 0 t nil sl-sb-ok 1)) (fix-aost1-e1 f) "")))
+                        (platst-update healthy (cer-ok t) (srk-name srk) (tpm-cls-ov 0))))
          (out-sb-ok-pr (s1/stage1-boot cfg-sb-tight plat p-sb-ok-pr (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-sb-ok nil)))
          ;; Paired corrupt SysBundle (same layout, tampered 1 byte in big-ent) -> refused by BOTH FACTORY-RESET & PROVISION!
          (bad-sb (cat (bc/bpk-u32 (len aosa-w)) aosa-w "X" (sub big-ent 1 (len big-ent))))
          (sl-sb-bad (bc/bpk-slot-encode m-sb-ok (sign-doc (list (fix-k1-rel f)) 2 m-sb-ok) "" (cat (fix-kern-a f) (fix-init-a f) bad-sb)))
-         (p-sb-fr (make-platst (put (map) 0 (s1/make-stage1slot 0 t nil sl-sb-bad 1))
-                               (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                               srk nil nil -1 nil 0 t 0 nil 0))
+         (p-sb-fr (let ((healthy (make-plat (put (map) 0 (s1/make-stage1slot 0 t nil sl-sb-bad 1)) (fix-aost1-e1 f) "")))
+                     (platst-update healthy (cer-ok t) (srk-name srk) (pres-held t))))
          (out-sb-fr (s1/stage1-boot cfg-sb-tight plat p-sb-fr (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-sb-ok nil)))
-         (p-sb-pr (make-platst (put (map) 0 (s1/make-stage1slot 0 t nil sl-sb-bad 1))
-                               (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                               srk nil nil 0 nil 0 nil 0 nil 0))
+         (p-sb-pr (let ((healthy (make-plat (put (map) 0 (s1/make-stage1slot 0 t nil sl-sb-bad 1)) (fix-aost1-e1 f) "")))
+                     (platst-update healthy (cer-ok t) (srk-name srk) (tpm-cls-ov 0))))
          (out-sb-pr (s1/stage1-boot cfg-sb-tight plat p-sb-pr (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-sb-ok nil)))
          ;; 9c: C3 over-budget recovery witness -> c3_state=3, reason=3, epoch stays 1, AND 0 full-slot reads on RecA/RecB!
          (kbig (cat (fix-kern-a f) (zbytes 131072)))
@@ -1119,22 +1091,22 @@
 ;; readback halt, AArch64 unaligned vs aligned preflight, 4 x 64 KiB envelopes, and restricted GOOD tries==0 routing!
 (def- test-ctrboot-idle-a64-envmem ((f Fix)) -> bool !io
   (let* ((ks (sim/os-ks-sim-backend)) (plat (make-s1-plat ks))
-         (sm0 (make-tpm-sim (fix-lin-id f) (sha256 (fix-aost1-e1 f)) (fix-dev-id f) (fix-root-r f) (fix-salt0 f) t))
+         (sm0 (fixture-tpm f t))
          (r0 (mk-bc 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
          (srk (cat (bytes-byte 0) (bytes-byte 11) (sha256 "PINNED-SRK")))
          ;; 10a: Real os.keystore_sim fault injection: SIM-FAULT-INDET-IDLE -> signed recovery (mode=3, bpers=0);
          ;; SIM-FAULT-INDET-NOOP -> EARLY-HALT; corrupt BE-ST-OK readback returning num=1 when want=2 -> EARLY-HALT!
          (sm-idle (sim/os-ks-sim-set-fault (sim/os-ks-sim-boot-reset sm0) "counter-step" (be/BE-CTR-BOOT)
                                            (sim/SIM-FAULT-INDET-IDLE) -1))
-         (ho-idle (must-ho "sim-indet-idle" (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (ho-idle (must-ho "sim-indet-idle" (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                                             sm-idle (seed-bcb r0 nil))))
          (sm-noidle (sim/os-ks-sim-set-fault (sim/os-ks-sim-boot-reset sm0) "counter-step" (be/BE-CTR-BOOT)
                                              (sim/SIM-FAULT-INDET-NOOP) -1))
-         (out-noidle (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (out-noidle (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                      sm-noidle (seed-bcb r0 nil)))
          ;; Corrupt BE-ST-OK post-step CTR-BOOT readback returning 1 when bt-v=1, want=2 MUST HALT (never alias IDLE=1)!
          (sm-cb1 (sim/os-ks-sim-boot-reset (s1/stage1outcome-ks-state
-                                             (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+                                             (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                                              (sim/os-ks-sim-boot-reset sm0) (seed-bcb r0 nil)))))
          (ks-cor1 (be/make-keystorebackend
                     (be/keystorebackend-caps ks) (be/keystorebackend-root-secret ks) (be/keystorebackend-close-root ks)
@@ -1147,7 +1119,7 @@
                     (be/keystorebackend-fresh-commit ks) (be/keystorebackend-salt-read ks)
                     (be/keystorebackend-salt-write ks) (be/keystorebackend-record-read ks)
                     (be/keystorebackend-record-write ks) (be/keystorebackend-random ks)))
-         (out-cor1 (s1/stage1-boot (fix-cfg-tpm f) (make-s1-plat ks-cor1) (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (out-cor1 (s1/stage1-boot (fix-cfg-tpm f) (make-s1-plat ks-cor1) (default-plat f)
                                    sm-cb1 (seed-bcb r0 nil)))
          ;; 10b: AArch64 unaligned entry (0x100002) refused preflight (no mutation); aligned twin (0x100000) passes!
          (ka64-bad (make-arch-elf64 183 1048576 1048578)) (ka64-ok (make-arch-elf64 183 1048576 1048576))
@@ -1161,17 +1133,15 @@
          (cfg-a64 (s1/make-stage1config 2 1 2 4096 1 1 (sha256 "STAGE1-CID") (fix-aost1-e1 f) (fix-lin-id f) (fix-aosh1 f)
                                         1 t nil t t t 5000 30000 (list (bc/make-ramspan 1048576 16777216))
                                         (list (bc/make-ramspan 0 65536)) 65536 16777216 4194304))
-         (p-a64 (make-platst (put (map) 0 (s1/make-stage1slot 0 t nil (car sl-a64) 1))
-                             (fix-aost1-e1 f) "" "" t nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                             srk nil nil -1 nil 0 t 0 nil 0))
+         (p-a64 (let ((healthy (make-plat (put (map) 0 (s1/make-stage1slot 0 t nil (car sl-a64) 1)) (fix-aost1-e1 f) "")))
+                   (platst-update healthy (cer-ok t) (srk-name srk) (pres-held t))))
          (out-a64 (s1/stage1-boot cfg-a64 plat p-a64 (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-a64 nil)))
          (ks-a64 (s1/stage1outcome-ks-state out-a64))
          (ri-a64 (bc/bpk-reset-intent-decode (be/beres-bytes ((be/keystorebackend-record-read ks) ks-a64 (be/BE-REC-RESET-INTENT)))))
          (we-a64 (be/beres-num ((be/keystorebackend-counter-read ks) ks-a64 (be/BE-CTR-WIPE-EPOCH))))
          (ws-a64 (bc/bpk-wipe-salt-decode (be/beres-bytes ((be/keystorebackend-salt-read ks) ks-a64 (be/BE-WRITER-CEREMONY)))))
-         (p-a64-ok (make-platst (put (map) 0 (s1/make-stage1slot 0 t nil (car sl-a64-ok) 1))
-                                (fix-aost1-e1 f) "" "" nil nil nil nil t nil t 0 nil nil nil nil t 0 0 t 0 0 nil
-                                srk nil nil -1 nil 0 t 0 nil 0))
+         (p-a64-ok (let ((healthy (make-plat (put (map) 0 (s1/make-stage1slot 0 t nil (car sl-a64-ok) 1)) (fix-aost1-e1 f) "")))
+                      (platst-update healthy (srk-name srk) (pres-held t))))
          (out-a64-ok (s1/stage1-boot cfg-a64 plat p-a64-ok (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-a64-ok nil)))
          ;; 10c: Four max-size (~64 KiB each = 257 KiB combined) AOSU1 envelopes across A/B/RecA/RecB boot cleanly!
          (mk-big-slot
@@ -1200,7 +1170,7 @@
                                        1 t nil t nil nil 5000 30000 (list (bc/make-ramspan 1048576 16777216))
                                        (list (bc/make-ramspan 0 65536)) 65536 16777216 4194304))
          (r-tr0-ro (mk-bc 1 1 0 (ctl/BPK-ST-GOOD) 0 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
-         (ho-ro0 (must-ho "ro-good-tr0" (s1/stage1-boot cfg-ro plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (ho-ro0 (must-ho "ro-good-tr0" (s1/stage1-boot cfg-ro plat (default-plat f)
                                                         (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-tr0-ro nil))))
          (slots-ab (put (base-slots f) 1 (s1/make-stage1slot 1 t nil (car (fix-slot-a f)) 2)))
          (r-fb0 (mk-bc 2 2 0 (ctl/BPK-ST-PENDING) 2 (ctl/BPK-ST-GOOD) 0 (cdr (fix-slot-a f)) (cdr (fix-slot-a f)) 1 1))
@@ -1208,17 +1178,17 @@
                                                            (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-fb0 t))))
          ;; 10e: Exhausted terminal BCB (bcb_seq == BA-MAX-ID) with GOOD slot tries==0 boots restricted with 0 writes!
          (r-term0 (mk-bc (ba/BA-MAX-ID) 5 0 (ctl/BPK-ST-GOOD) 0 (ctl/BPK-ST-EMPTY) 0 (cdr (fix-slot-a f)) (bc/bpk-zero32) 1 0))
-         (out-term0 (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "")
+         (out-term0 (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f)
                                     (sim/os-ks-sim-boot-reset sm0) (seed-bcb r-term0 nil)))
          (ho-term0 (must-ho "term-good-tr0" out-term0))
          ;; 10f: Corrupt initial CTR-BOOT value (-1) AND corrupt initial bound (-1 via SIM-FAULT-CORRUPT-READ) BOTH halt
          ;; BEFORE dispatching any counter-step (simks-boot-stepped == nil)!
          (sm-cval (sim/os-ks-sim-set-fault (sim/os-ks-sim-boot-reset sm0) "counter-read" (be/BE-CTR-BOOT)
                                            (sim/SIM-FAULT-CORRUPT-READ) -1))
-         (out-cval (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "") sm-cval (seed-bcb r0 nil)))
+         (out-cval (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f) sm-cval (seed-bcb r0 nil)))
          (sm-cbnd (sim/os-ks-sim-set-fault (sim/os-ks-sim-boot-reset sm0) "counter-bound" (be/BE-CTR-BOOT)
                                            (sim/SIM-FAULT-CORRUPT-READ) -1))
-         (out-cbnd (s1/stage1-boot (fix-cfg-tpm f) plat (make-plat (base-slots f) (fix-aost1-e1 f) "") sm-cbnd (seed-bcb r0 nil)))
+         (out-cbnd (s1/stage1-boot (fix-cfg-tpm f) plat (default-plat f) sm-cbnd (seed-bcb r0 nil)))
          (ok t)
          (ok (chk (and (fx= (bc/boothandoff-mode ho-idle) 3) (fx= (bc/boothandoff-boot-index-persistent ho-idle) 0)
                        (fx= (s1/stage1outcome-exit-kind out-noidle) (s1/S1-EXIT-EARLY-HALT))

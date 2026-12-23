@@ -81,6 +81,23 @@
     (sc i32-vec) (pf f64-vec) (cells u8-vec) (probes i32-vec) (items i32-vec)
     (sfx f64-vec) (hap f64-vec) (params f64-vec))
 
+  ;; Update named state fields in one allocation and reject unknown keys during expansion.
+  (defmacro kdstate-update (st &rest fields)
+    (let* ((keys '((sc . kdstate-sc) (pf . kdstate-pf) (cells . kdstate-cells) (probes . kdstate-probes)
+                   (items . kdstate-items) (sfx . kdstate-sfx) (hap . kdstate-hap) (params . kdstate-params)))
+           (check (lambda (self xs)
+                    (if (null xs) t
+                      (let ((key (caar xs)))
+                        (if (assoc key keys) (self self (cdr xs))
+                          (error (cat "unknown field: " (format-sexp key))))))))
+           (args (lambda (self entries)
+                   (if (null entries) nil
+                     (let* ((entry (car entries)) (replacement (assoc (car entry) fields)))
+                       (cons (if (null replacement) (list (cdr entry) st) (cadr replacement))
+                             (self self (cdr entries))))))))
+      (check check fields)
+      (cons 'make-kdstate (args args keys))))
+
   (def kd-state-tick ((st KdState)) -> i64 (u32-at (kdstate-sc st) 0))
   (def kd-state-score ((st KdState)) -> i64 (i32-vec-ref (kdstate-sc st) 1))
   (def kd-state-world ((st KdState)) -> i64 (i32-vec-ref (kdstate-sc st) 2))
@@ -143,6 +160,7 @@
            (params (gcore/ag-param-contract-defaults (kd-param-contract))))
       (build-sector-state sc1 params (f64-vec-make 32 0.0) (f64-vec-make 16 0.0))))
 
+  ;; Queue one sound cue if the frame's sound buffer has room.
   (def- add-sfx ((st KdState) (cue i64) (pit f64) (gain f64) (pan f64)) -> KdState
     (let* ((sc (kdstate-sc st)) (cnt (i32-vec-ref sc 19)))
       (if (fx>= cnt 8) st
@@ -150,9 +168,9 @@
                (s1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (kdstate-sfx st)
                      b (gcore/ag-i64->f64 cue)) (fx+ b 1) (gcore/ag-f64-clamp pit 0.5 2.0))
                      (fx+ b 2) (gcore/ag-f64-clamp gain 0.05 1.0)) (fx+ b 3) (gcore/ag-f64-clamp pan -1.0 1.0))))
-          (make-kdstate (i32-vec-set sc 19 (fx+ cnt 1)) (kdstate-pf st) (kdstate-cells st)
-                        (kdstate-probes st) (kdstate-items st) s1 (kdstate-hap st) (kdstate-params st))))))
+          (kdstate-update st (sc (i32-vec-set sc 19 (fx+ cnt 1))) (sfx s1))))))
 
+  ;; Queue one haptic cue if the frame's haptic buffer has room.
   (def- add-hap ((st KdState) (pat i64) (ms i64) (inten f64)) -> KdState
     (let* ((sc (kdstate-sc st)) (cnt (i32-vec-ref sc 20)))
       (if (fx>= cnt 4) st
@@ -160,8 +178,7 @@
                (h1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (kdstate-hap st)
                      b (gcore/ag-i64->f64 pat)) (fx+ b 1) (gcore/ag-i64->f64 ms))
                      (fx+ b 2) (gcore/ag-f64-clamp inten 0.1 1.0)) (fx+ b 3) 0.0)))
-          (make-kdstate (i32-vec-set sc 20 (fx+ cnt 1)) (kdstate-pf st) (kdstate-cells st)
-                        (kdstate-probes st) (kdstate-items st) (kdstate-sfx st) h1 (kdstate-params st))))))
+          (kdstate-update st (sc (i32-vec-set sc 20 (fx+ cnt 1))) (hap h1))))))
 
   (def- stun-nearby-probes ((pr i32-vec) (px i64) (py i64) (stuns i64) (i i64)) -> i32-vec
     (if (fx>= i 6) pr
@@ -184,8 +201,7 @@
                                      (gproc/procgen-tile-open? cells px ny))))))
         (if (not can-step)
           st
-          (let* ((st1 (make-kdstate (i32-vec-set (i32-vec-set sc 8 nx) 9 ny) (kdstate-pf st) cells
-                                    (kdstate-probes st) (kdstate-items st) (kdstate-sfx st) (kdstate-hap st) (kdstate-params st)))
+          (let* ((st1 (kdstate-update st (sc (i32-vec-set (i32-vec-set sc 8 nx) 9 ny)) (cells cells)))
                  (st2 (collect-items st1 nx ny 0)))
             (dash-and-collect st2 dx dy (fx- steps 1)))))))
 
@@ -202,16 +218,14 @@
               (let* ((rel1 (fx+ (i32-vec-ref sc0 7) 1))
                      (pts (f64->int (f64* 100.0 smult)))
                      (sc1 (i32-vec-set (i32-vec-set sc0 1 (fx+ (i32-vec-ref sc0 1) pts)) 7 rel1))
-                     (st1 (make-kdstate sc1 (kdstate-pf st) (kdstate-cells st) (kdstate-probes st) it1
-                                        (kdstate-sfx st) (kdstate-hap st) pv)))
+                     (st1 (kdstate-update st (sc sc1) (items it1) (params pv))))
                 (collect-items (add-sfx st1 (gsfx/sfx-merge-cue (fx+ 2 rel1)) 1.15 0.5 0.0) px py (fx+ i 1)))
               ;; Blue Ramen Bowl (+HP + 150 pts)!
               (let* ((heal (f64->int (f64-vec-ref pv 10)))
                      (hp1 (let ((h (fx+ (i32-vec-ref sc0 6) heal))) (if (fx> h 5) 5 h)))
                      (pts (f64->int (f64* 150.0 smult)))
                      (sc1 (i32-vec-set (i32-vec-set sc0 1 (fx+ (i32-vec-ref sc0 1) pts)) 6 hp1))
-                     (st1 (make-kdstate sc1 (kdstate-pf st) (kdstate-cells st) (kdstate-probes st) it1
-                                        (kdstate-sfx st) (kdstate-hap st) pv)))
+                     (st1 (kdstate-update st (sc sc1) (items it1) (params pv))))
                 (collect-items (add-sfx st1 (gsfx/SFX_POWERUP) 1.1 0.5 0.0) px py (fx+ i 1)))))
           (collect-items st px py (fx+ i 1))))))
 
@@ -246,9 +260,7 @@
              (x (f64->int (gcore/ag-f64-clamp (gcore/agspawn-x sp) 1.0 9.0)))
              (y (f64->int (gcore/ag-f64-clamp (gcore/agspawn-y sp) 1.0 15.0))))
         (if (and (fx= (i32-vec-ref it 18) 0) (gproc/procgen-tile-open? (kdstate-cells st) x y))
-          (apply-spawns (make-kdstate (kdstate-sc st) (kdstate-pf st) (kdstate-cells st) (kdstate-probes st)
-                                      (i32-vec-set (i32-vec-set (i32-vec-set it 18 2) 19 x) 20 y)
-                                      (kdstate-sfx st) (kdstate-hap st) (kdstate-params st)) (cdr sps))
+          (apply-spawns (kdstate-update st (items (i32-vec-set (i32-vec-set (i32-vec-set it 18 2) 19 x) 20 y))) (cdr sps))
           (apply-spawns st (cdr sps))))))
 
   ;; Extract cardinal swipe direction from touch input, pre-clamping float coordinates before `f64->int`.
@@ -273,6 +285,7 @@
             (t (values 0 0 0 sx sy))))
         (values 0 0 0 sx sy))))
 
+  ;; Advance one fixed tick using the input and optional parameter override.
   (def- step-one-tick ((st KdState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (keep-sfx bool)) -> KdState
     (let* ((dt 0.016667)
            (sc0 (kdstate-sc st))
@@ -309,11 +322,9 @@
          (let* ((ns (kd-init (fx+ (u32-at sc1 3) (u32-at sc1 0)) vwi vhi))
                 (nsc (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (kdstate-sc ns)
                        0 (i32-vec-ref sc1 0)) 2 wid1) 17 mgen) 18 has-agov)))
-           (make-kdstate nsc (kdstate-pf ns) (kdstate-cells ns) (kdstate-probes ns) (kdstate-items ns)
-                         (kdstate-sfx ns) (kdstate-hap ns) params)))
+           (kdstate-update ns (sc nsc) (params params))))
         ((fx> (i32-vec-ref sc1 10) 0)
-         (make-kdstate sc1 (kdstate-pf st) (kdstate-cells st) (kdstate-probes st) (kdstate-items st)
-                       (kdstate-sfx st) (kdstate-hap st) params))
+         (kdstate-update st (sc sc1) (params params)))
         (t
          (mv-let (sdx sdy td sx sy) (swipe-dir in sc1)
            (let* ((sc2 (i32-vec-set (i32-vec-set (i32-vec-set sc1 21 td) 22 sx) 23 sy))
@@ -329,8 +340,7 @@
                   (py0 (i32-vec-ref sc2 9))
                   (moved (and (or (not (fx= dx 0)) (not (fx= dy 0))) (not (f64> mcd 0.0))))
                   (dsteps (f64->int (f64-vec-ref params 7)))
-                  (st-base (make-kdstate sc2 pf0 (kdstate-cells st) (kdstate-probes st) (kdstate-items st)
-                                         (kdstate-sfx st) (kdstate-hap st) params))
+                  (st-base (kdstate-update st (sc sc2) (pf pf0) (params params)))
                   (st-moved (if moved (dash-and-collect st-base dx dy dsteps) st-base))
                   (px1 (i32-vec-ref (kdstate-sc st-moved) 8))
                   (py1 (i32-vec-ref (kdstate-sc st-moved) 9))
@@ -345,8 +355,7 @@
                   (pcd1 (if (not (f64> pcd 0.0)) (f64-vec-ref params 1) pcd))
                   (pf1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set pf0
                          0 mcd1) 1 pcd1) 2 sht1) 3 shcd1) 4 invt))
-                  (st0 (make-kdstate (kdstate-sc st-moved) pf1 (kdstate-cells st-moved) pr1 (kdstate-items st-moved)
-                                     (kdstate-sfx st-moved) (kdstate-hap st-moved) params))
+                  (st0 (kdstate-update st-moved (pf pf1) (probes pr1) (params params)))
                   (st-sh (if use-sh (add-hap (add-sfx st0 (gsfx/SFX_SAUCER_ZAP) 1.35 0.5 0.0) 0 18 0.6) st0))
                   (st-ov (match ov-opt ((r/None) st-sh) ((r/Some ov) (apply-spawns st-sh (gcore/agoverride-spawns ov)))))
                   (st-it (collect-items st-ov px1 py1 0))
@@ -370,18 +379,17 @@
                        (go (if (fx<= hp1 0) 1 0))
                        (scd1 (i32-vec-set (i32-vec-set scd 6 (if (fx< hp1 0) 0 hp1)) 10 go))
                        (pfd1 (f64-vec-set (kdstate-pf st-it) 4 (f64-vec-ref params 8)))
-                       (std (make-kdstate scd1 pfd1 (kdstate-cells st-it) (kdstate-probes st-it) (kdstate-items st-it)
-                                          (kdstate-sfx st-it) (kdstate-hap st-it) params)))
+                       (std (kdstate-update st-it (sc scd1) (pf pfd1) (params params))))
                   (add-hap (add-sfx std (if (fx> go 0) (gsfx/SFX_GAME_OVER) (gsfx/SFX_ORB_DROP)) 0.8 0.6 0.0) 0 32 0.85)))
                (t st-it))))))))
 
+  ;; Update scheduler bookkeeping and optionally clear the frame's cue counts.
   (def- with-sched ((st KdState) (naccum i64) (ncrem i64) (nedges i64) (ncseq i64) (clr-sfx bool)) -> KdState
     (let* ((sc0 (kdstate-sc st))
            (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc0
                   13 naccum) 14 ncrem) 15 nedges) 16 (u32->i32 ncseq)))
            (sc2 (if clr-sfx (i32-vec-set (i32-vec-set sc1 19 0) 20 0) sc1)))
-      (make-kdstate sc2 (kdstate-pf st) (kdstate-cells st) (kdstate-probes st) (kdstate-items st)
-                    (kdstate-sfx st) (kdstate-hap st) (kdstate-params st))))
+      (kdstate-update st (sc sc2))))
 
   (def- step-multi ((st KdState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (rem i64) (first bool)) -> KdState
     (if (fx<= rem 0) st
@@ -515,9 +523,7 @@
            (d15 (emit-hap st d14 0 (i32-vec-ref sc 20))))
       (gdraw/agdl-finish d15)))
 
-  (def- push-zero-f64s ((sb !strbuf) (k i64)) -> str
-    (if (fx<= k 0) (strbuf-to-str sb) (push-zero-f64s (strbuf-push-f64! sb 0.0) (fx- k 1))))
-
+  ;; Pack current maze, player and cue state into the telemetry frame.
   (def kd-telemetry ((st KdState)) -> str
     (let* ((sc (kdstate-sc st))
            ((sb !strbuf) (strbuf-new 512))
@@ -530,19 +536,14 @@
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 9))))
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 2))))
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 10)))))
-      (push-zero-f64s sb 55)))
+      (strbuf-to-str (push-f64-zeros sb 55))))
 
   ;; AGST v1 snapshot & fail-closed restore
   ;; Body: 10 u32 (40 B) + 6 f64 (48 B) + 188 u8 (187 cells + 1 pad) + 24 i32 probes (96 B) + 24 i32 items (96 B) = 468 B (div by 4!)
-  (def- push-u8-n ((sb !strbuf) (v u8-vec) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) sb (push-u8-n (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))
-
   (def- push-i32-n ((sb !strbuf) (v i32-vec) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb (push-i32-n (strbuf-push-u32! sb (i32-vec-ref v i)) v (fx+ i 1) n)))
 
-  (def- push-f64-n ((sb !strbuf) (v f64-vec) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) sb (push-f64-n (strbuf-push-f64! sb (f64-vec-ref v i)) v (fx+ i 1) n)))
-
+  ;; Serialize the maze and simulation state for deterministic restore.
   (def kd-snapshot ((st KdState)) -> str
     (let* ((sc (kdstate-sc st))
            ((sb !strbuf) (strbuf-new 468))
@@ -551,8 +552,8 @@
            ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
                            (i32-vec-ref sc 7)) (i32-vec-ref sc 8)) (i32-vec-ref sc 9)) (i32-vec-ref sc 10)))
            ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb (i32-vec-ref sc 11)) (i32-vec-ref sc 12)))
-           ((sb !strbuf) (push-f64-n sb (kdstate-pf st) 0 6))
-           ((sb !strbuf) (strbuf-push-byte! (push-u8-n sb (kdstate-cells st) 0 187) 0))
+           ((sb !strbuf) (gcore/ag-pack-f64-vec sb (kdstate-pf st) 0 6))
+           ((sb !strbuf) (strbuf-push-byte! (gcore/ag-pack-u8-vec sb (kdstate-cells st) 0 187) 0))
            ((sb !strbuf) (push-i32-n sb (kdstate-probes st) 0 24))
            ((sb !strbuf) (push-i32-n sb (kdstate-items st) 0 24))
            (body (strbuf-to-str sb))
