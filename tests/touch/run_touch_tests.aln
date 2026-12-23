@@ -502,7 +502,7 @@
                   (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
                         "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-obj))
                 (+ (run "Android SDK Typed Alien-S leaf compile"
-                     (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                     (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir" "--allow-fp-simd"
                            "--emit-header" sdk-leaf-h
                            "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--out-obj" sdk-leaf-obj))
                    (run "Android SDK JNI shim emit"

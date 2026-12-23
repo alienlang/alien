@@ -40,12 +40,10 @@ public final class AlienCounterActivity extends Activity {
     private boolean pendingEnvInvalidate = false;
     private int pendingWidthPx = -1;
     private int pendingHeightPx = -1;
-    private int pendingSafeTopPx = 0;
-    private int pendingSafeBotPx = 0;
-    private int lastWidthPx = -1;
-    private int lastHeightPx = -1;
-    private int lastSafeTopPx = -1;
-    private int lastSafeBotPx = -1;
+    /* Typed Alien-S viewport state (am_sdk_s_viewport_op): [0..1] pending safe top/bot px,
+     * [5..8] last committed w/h/top/bot px (-1 = never sent), [12..18] candidate geometry. */
+    private final long[] viewport = {0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0};
+    private final long[] viewportQ4 = new long[8];
     private OnBackInvokedCallback backCallback;
 
     private final Runnable applyViewportRunnable = new Runnable() {
@@ -93,8 +91,8 @@ public final class AlienCounterActivity extends Activity {
             topPx = Math.max(0, insets.getSystemWindowInsetTop());
             botPx = Math.max(0, insets.getSystemWindowInsetBottom());
         }
-        pendingSafeTopPx = topPx;
-        pendingSafeBotPx = botPx;
+        viewport[0] = topPx;
+        viewport[1] = botPx;
     }
 
     private void scheduleViewportUpdate(boolean forceEnvInvalidate) {
@@ -123,30 +121,20 @@ public final class AlienCounterActivity extends Activity {
         if (rootInsets != null) {
             updateSafeInsets(rootInsets);
         }
-        int topPx = Math.min(pendingSafeTopPx, h);
-        int botPx = Math.min(pendingSafeBotPx, Math.max(0, h - topPx));
-        boolean geomChanged = (w != lastWidthPx || h != lastHeightPx
-            || topPx != lastSafeTopPx || botPx != lastSafeBotPx);
         boolean doInvalidate = pendingEnvInvalidate;
         pendingEnvInvalidate = false;
-        if (!geomChanged && !doInvalidate) {
+        /* Inset clamping, change detection, and backend-density scale/px -> q4 conversion run in Typed Alien-S. */
+        long[] q = viewportQ4;
+        if (TextMeasureCache.viewportOp(viewport, 0, w, h, doInvalidate ? 1 : 0, backend.getDensity(), q) != 1) {
             return;
         }
-        int scale = backend.scaleQ4();
-        int vpW = backend.pxToQ4(w);
-        int vpH = backend.pxToQ4(h);
-        int safeTopQ4 = backend.pxToQ4(topPx);
-        int safeBotQ4 = backend.pxToQ4(botPx);
         int rc = doInvalidate
-            ? host.invalidateMeasureEnv(scale, vpW, vpH, safeTopQ4, safeBotQ4)
-            : host.sendViewport(scale, vpW, vpH, safeTopQ4, safeBotQ4);
+            ? host.invalidateMeasureEnv((int) q[0], (int) q[1], (int) q[2], (int) q[3], (int) q[4])
+            : host.sendViewport((int) q[0], (int) q[1], (int) q[2], (int) q[3], (int) q[4]);
         if (rc != AmProtocol.AM_OK) {
             throw new IllegalStateException("Counter viewport failed: " + rc);
         }
-        lastWidthPx = w;
-        lastHeightPx = h;
-        lastSafeTopPx = topPx;
-        lastSafeBotPx = botPx;
+        TextMeasureCache.viewportOp(viewport, 1, 0, 0, 0, 0f, q);
     }
 
     @Override
@@ -235,7 +223,7 @@ public final class AlienCounterActivity extends Activity {
         super.onConfigurationChanged(newConfig);
         if (backend != null && host != null && !host.isClosed()) {
             if (backend.refreshConfiguration(newConfig)) {
-                if (lastWidthPx > 0 && lastHeightPx > 0) {
+                if (viewport[5] > 0L && viewport[6] > 0L) {
                     scheduleViewportUpdate(true);
                 } else {
                     int rc = host.invalidateMeasureEnv();
