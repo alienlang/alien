@@ -1,0 +1,675 @@
+;;; Pure, zero-alloc, single-pass Apple Mach-O 64-Bit (LE/BE) & Universal Fat
+;;; Binary Anti-CVE Checked Codec and Minimal Canonical Mach-O 64 Encoder
+;;; (`--caps none --strict-types`, ZERO imports, 100% tail-recursive,
+;;; Wasm32 `--wasm-no-tail-call` safe).
+;;; Error codes (-1..-12):
+;;;   -1  bad args/bounds/flags/caps or < 10-slot meta (slots 0..len-1 -> -1)
+;;;   -2  truncated (< 32 B Mach-O 64, < 8 B Fat) or bad magic (FAT w/o flag 1)
+;;;   -3  invalid Fat header/arch table (nfat, align > 30, OOB/unaligned/overlap)
+;;;   -4  invalid Mach-O 64 header (filetype, reserved, caps, sizeofcmds, cputype) or Fat arch mismatch/dup
+;;;   -5  invalid load command framing (cmdsize < 8, unaligned, OOB, trailing)
+;;;   -6  invalid LC_SEGMENT_64 / section_64 (caps, size, overflow, filesize > vmsize, VM/file OOB, prot) or LC_SEGMENT
+;;;   -7  auxiliary load command malformed/OOB (SYMTAB, linkedit incl. DYLIB_CODE_SIGN_DRS, MAIN entryoff, DYLD_INFO)
+;;;   -8  W^X policy violation under FLAG-FORBID-WX (WRITE & EXECUTE in prot)
+;;;   -9  PIE policy violation under FLAG-REQUIRE-PIE (MH_EXECUTE w/o MH_PIE)
+;;;  -10  overlapping or non-monotonic LC_SEGMENT_64 virtual/file regions
+;;;  -11  duplicate LC_SYMTAB/LC_MAIN, LC_UNIXTHREAD + LC_MAIN conflict, or malformed LC_UUID (cmdsize != 24)
+;;;  -12  encoder destination buffer too small (leaves dst untouched)
+;;; Flags (0..15): 1=ALLOW-FAT, 2=FORBID-WX, 4=REQUIRE-PIE, 8=REQUIRE-A64-OR-X64.
+;;; Meta `!i64-vec` (len 10): [0]=rc, [1]=is_fat, [2]=slices, [3]=cputype,
+;;;   [4]=filetype, [5]=ncmds, [6]=nsegments, [7]=nsects, [8]=mh_flags,
+;;;   [9]=features (1=be, 2=symtab, 4=main, 8=uuid, 16=codesig, 32=dyld, 64=pie).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module macho_checked
+  (export macho-flags-valid? macho-has-magic?
+          macho-meta-new macho-meta-rc
+          macho-validate-into macho-validate macho-valid?
+          macho-encode-min64-size macho-encode-min64-check macho-encode-min64-into
+          macho-err-msg)
+
+  ;; 1. Overflow-Free Bounds, Safe Access, Endian Readers & 10-Slot Metadata
+
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  (def- read-u32 ((buf &u8-vec) (off i64) (be bool)) -> i64
+    (let ((b0 (get-u8 buf off))
+          (b1 (get-u8 buf (+ off 1)))
+          (b2 (get-u8 buf (+ off 2)))
+          (b3 (get-u8 buf (+ off 3))))
+      (if be
+        (+ (+ (+ (* b0 16777216) (* b1 65536)) (* b2 256)) b3)
+        (+ (+ (+ b0 (* b1 256)) (* b2 65536)) (* b3 16777216)))))
+
+  ;; Strict 61-bit-safe u64 reader: returns -1 if top 4 bits are non-zero (>= 2^60).
+  (def- read-u64-at ((buf &u8-vec) (off i64) (be bool)) -> i64
+    (let ((top (get-u8 buf (if be off (+ off 7)))))
+      (cond
+        ((>= top 16) -1)
+        (be
+         (let ((hi (+ (+ (+ (* top 16777216) (* (get-u8 buf (+ off 1)) 65536))
+                         (* (get-u8 buf (+ off 2)) 256))
+                      (get-u8 buf (+ off 3))))
+               (lo (+ (+ (+ (* (get-u8 buf (+ off 4)) 16777216) (* (get-u8 buf (+ off 5)) 65536))
+                         (* (get-u8 buf (+ off 6)) 256))
+                      (get-u8 buf (+ off 7)))))
+           (+ (* hi 4294967296) lo)))
+        (t
+         (let ((lo (+ (+ (+ (get-u8 buf off) (* (get-u8 buf (+ off 1)) 256))
+                         (* (get-u8 buf (+ off 2)) 65536))
+                      (* (get-u8 buf (+ off 3)) 16777216)))
+               (hi (+ (+ (+ (get-u8 buf (+ off 4)) (* (get-u8 buf (+ off 5)) 256))
+                         (* (get-u8 buf (+ off 6)) 65536))
+                      (* top 16777216))))
+           (+ (* hi 4294967296) lo))))))
+
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255))
+        (+ p 2) (fxand (fxshr v 16) 255))
+      (+ p 3) (fxand (fxshr v 24) 255)))
+
+  (def- put-le64 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (let ((lo (mod v 4294967296))
+          (hi (/ v 4294967296)))
+      (put-le32 (put-le32 dst p lo) (+ p 4) hi)))
+
+  ;; True when `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
+  (def macho-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  (def- feat-or ((mask i64) (bit i64)) -> i64
+    (fxor mask bit))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer.
+  (def macho-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / validated byte span from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def macho-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; 2. Magic Detection, Bit Predicates & Range Helpers
+
+  (def- is-macho64-le? ((buf &u8-vec) (pos i64)) -> bool
+    (and (= (get-u8 buf pos) 207)
+         (= (get-u8 buf (+ pos 1)) 250)
+         (= (get-u8 buf (+ pos 2)) 237)
+         (= (get-u8 buf (+ pos 3)) 254)))
+
+  (def- is-macho64-be? ((buf &u8-vec) (pos i64)) -> bool
+    (and (= (get-u8 buf pos) 254)
+         (= (get-u8 buf (+ pos 1)) 237)
+         (= (get-u8 buf (+ pos 2)) 250)
+         (= (get-u8 buf (+ pos 3)) 207)))
+
+  (def- is-fat-magic? ((buf &u8-vec) (pos i64)) -> bool
+    (and (= (get-u8 buf pos) 202)
+         (= (get-u8 buf (+ pos 1)) 254)
+         (= (get-u8 buf (+ pos 2)) 186)
+         (= (get-u8 buf (+ pos 3)) 190)))
+
+  ;; True iff `buf[pos..end)` begins with Mach-O 64 (LE/BE) or Universal Fat magic.
+  (def macho-has-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (>= (- end pos) 4)
+         (or (is-macho64-le? buf pos)
+             (is-macho64-be? buf pos)
+             (is-fat-magic? buf pos))))
+
+  (def- cputype-allowed? ((cpu i64) (flags i64)) -> bool
+    (or (not (flag-set? flags 8)) (= cpu 16777223) (= cpu 16777228)))
+
+  (def- pie-set? ((mh-flags i64)) -> bool
+    (not (= (fxand mh-flags 2097152) 0)))
+
+  (def- wx-prot? ((prot i64)) -> bool
+    (= (fxand prot 6) 6))
+
+  (def- pow2-u32 ((k i64)) -> i64
+    (case k
+      (0 1) (1 2) (2 4) (3 8) (4 16) (5 32) (6 64) (7 128) (8 256) (9 512) (10 1024)
+      (11 2048) (12 4096) (13 8192) (14 16384) (15 32768) (16 65536) (17 131072)
+      (18 262144) (19 524288) (20 1048576) (21 2097152) (22 4194304) (23 8388608)
+      (24 16777216) (25 33554432) (26 67108864) (27 134217728) (28 268435456)
+      (29 536870912) (30 1073741824) (else 1)))
+
+  (def- span-in-slice? ((off i64) (sz i64) (slice-len i64)) -> bool
+    (and (>= off 0) (>= sz 0) (<= off slice-len) (<= sz (- slice-len off))))
+
+  (def- ranges-overlap? ((a-off i64) (a-sz i64) (b-off i64) (b-sz i64)) -> bool
+    (and (> a-sz 0) (> b-sz 0) (< a-off (+ b-off b-sz)) (< b-off (+ a-off a-sz))))
+
+  ;; 3. Mach-O 64 Segment, Section, Single-Pass Monotonicity & Auxiliary Load Command Checks
+
+  (def- zerofill-sect? ((stype i64)) -> bool
+    (or (= stype 1) (= stype 12) (= stype 18)))
+
+  (def- seen-bit? ((seen i64) (bit i64)) -> bool
+    (not (= (fxand seen bit) 0)))
+
+  (def- cmd-seen-bit ((cmd i64)) -> i64
+    (cond
+      ((= cmd 2) 1)
+      ((= cmd 2147483688) 2)
+      ((= cmd 5) 4)
+      (t 0)))
+
+  (def- validate-sects-loop ((buf &u8-vec) (slice-len i64) (be bool) (base i64)
+                             (seg-vmaddr i64) (seg-vmsize i64)
+                             (fileoff i64) (filesize i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      0
+      (let* ((addr (read-u64-at buf (+ base 32) be))
+             (sz (read-u64-at buf (+ base 40) be))
+             (off (read-u32 buf (+ base 48) be))
+             (sflags (read-u32 buf (+ base 64) be))
+             (stype (fxand sflags 255)))
+        (cond
+          ((or (< addr 0) (< sz 0)
+               (< addr seg-vmaddr)
+               (> addr (+ seg-vmaddr seg-vmsize))
+               (> sz (- (+ seg-vmaddr seg-vmsize) addr)))
+           -6)
+          ((and (> sz 0) (not (zerofill-sect? stype))
+                (or (not (span-in-slice? off sz slice-len))
+                    (< off fileoff)
+                    (> off (+ fileoff filesize))
+                    (> sz (- (+ fileoff filesize) off))))
+           -6)
+          (t
+           (validate-sects-loop buf slice-len be (+ base 80) seg-vmaddr seg-vmsize
+                                fileoff filesize (- rem 1)))))))
+
+  ;; Validate one LC_SEGMENT_64 command in O(1 + nsects); returns `nsects >= 0` on OK or `-6`/`-8`/`-10`.
+  (def- validate-segment64 ((buf &u8-vec) (pos i64) (slice-len i64) (be bool) (flags i64)
+                            (cur i64) (cmdsize i64)
+                            (prev-vm-end i64) (prev-file-end i64)
+                            (max-nsects i64) (total-sects i64)) -> i64
+    (if (< cmdsize 72)
+      -6
+      (let* ((p (+ pos cur))
+             (vmaddr (read-u64-at buf (+ p 24) be))
+             (vmsize (read-u64-at buf (+ p 32) be))
+             (fileoff (read-u64-at buf (+ p 40) be))
+             (filesize (read-u64-at buf (+ p 48) be))
+             (maxprot (read-u32 buf (+ p 56) be))
+             (initprot (read-u32 buf (+ p 60) be))
+             (nsects (read-u32 buf (+ p 64) be)))
+        (cond
+          ((or (< nsects 0)
+               (> nsects max-nsects)
+               (> nsects (- max-nsects total-sects))
+               (not (= cmdsize (+ 72 (* 80 nsects))))
+               (< vmaddr 0) (< vmsize 0) (< fileoff 0) (< filesize 0)
+               (> filesize vmsize)
+               (> vmsize (- (max-fixnum) vmaddr))
+               (not (span-in-slice? fileoff filesize slice-len))
+               (> maxprot 7) (> initprot 7)
+               (not (= (fxand initprot maxprot) initprot)))
+           -6)
+          ((and (flag-set? flags 2) (or (wx-prot? initprot) (wx-prot? maxprot))) -8)
+          (t
+           (let ((src (validate-sects-loop buf slice-len be (+ p 72) vmaddr vmsize
+                                           fileoff filesize nsects)))
+             (cond
+               ((< src 0) src)
+               ((or (and (> vmsize 0) (< vmaddr prev-vm-end))
+                    (and (> filesize 0) (< fileoff prev-file-end)))
+                -10)
+               (t nsects))))))))
+
+  (def- validate-dyld-info ((buf &u8-vec) (p i64) (slice-len i64) (be bool) (cmdsize i64)) -> i64
+    (cond
+      ((not (= cmdsize 48)) -7)
+      ((and (span-in-slice? (read-u32 buf (+ p 8) be) (read-u32 buf (+ p 12) be) slice-len)
+            (span-in-slice? (read-u32 buf (+ p 16) be) (read-u32 buf (+ p 20) be) slice-len)
+            (span-in-slice? (read-u32 buf (+ p 24) be) (read-u32 buf (+ p 28) be) slice-len)
+            (span-in-slice? (read-u32 buf (+ p 32) be) (read-u32 buf (+ p 36) be) slice-len)
+            (span-in-slice? (read-u32 buf (+ p 40) be) (read-u32 buf (+ p 44) be) slice-len))
+       0)
+      (t -7)))
+
+  (def- linkedit-data-cmd? ((cmd i64)) -> bool
+    (or (= cmd 29) (= cmd 38) (= cmd 41) (= cmd 43) (= cmd 2147483699) (= cmd 2147483700)))
+
+  (def- validate-aux-cmd ((buf &u8-vec) (p i64) (slice-len i64) (hdr-end i64) (be bool)
+                          (cmd i64) (cmdsize i64) (seen i64)) -> i64
+    (cond
+      ((= cmd 1) -6)
+      ((= cmd 2)
+       (cond
+         ((seen-bit? seen 1) -11)
+         ((not (= cmdsize 24)) -7)
+         (t
+          (let ((symoff (read-u32 buf (+ p 8) be))
+                (nsyms (read-u32 buf (+ p 12) be))
+                (stroff (read-u32 buf (+ p 16) be))
+                (strsize (read-u32 buf (+ p 20) be)))
+            (if (and (span-in-slice? symoff (* nsyms 16) slice-len)
+                     (span-in-slice? stroff strsize slice-len))
+              0
+              -7)))))
+      ((= cmd 5)
+       (if (seen-bit? seen 2) -11 0))
+      ((linkedit-data-cmd? cmd)
+       (cond
+         ((not (= cmdsize 16)) -7)
+         ((span-in-slice? (read-u32 buf (+ p 8) be) (read-u32 buf (+ p 12) be) slice-len)
+          0)
+         (t -7)))
+      ((= cmd 2147483688)
+       (cond
+         ((or (seen-bit? seen 2) (seen-bit? seen 4)) -11)
+         ((not (= cmdsize 24)) -7)
+         (t
+          (let ((eoff (read-u64-at buf (+ p 8) be)))
+            (if (or (< eoff hdr-end) (>= eoff slice-len)) -7 0)))))
+      ((or (= cmd 34) (= cmd 2147483682))
+       (validate-dyld-info buf p slice-len be cmdsize))
+      ((= cmd 27)
+       (if (= cmdsize 24) 0 -11))
+      (t 0)))
+
+  (def- cmd-feat-bit ((cmd i64)) -> i64
+    (cond
+      ((= cmd 2) 2)
+      ((= cmd 2147483688) 4)
+      ((= cmd 27) 8)
+      ((= cmd 29) 16)
+      ((or (= cmd 34) (= cmd 2147483682)) 32)
+      (t 0)))
+
+  (def- scan-cmds-loop ((buf &u8-vec) (pos i64) (slice-len i64) (hdr-end i64) (be bool) (flags i64)
+                        (cputype i64) (filetype i64) (ncmds i64) (mh-flags i64)
+                        (max-nsects i64) (cur i64) (rem-bytes i64)
+                        (nsegs i64) (nsects i64) (feats i64) (seen i64)
+                        (prev-vm-end i64) (prev-file-end i64)
+                        (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0)
+       (if (not (= rem-bytes 0))
+         (meta-fail meta -5)
+         (meta-write meta slice-len 0 1 cputype filetype ncmds nsegs nsects mh-flags feats)))
+      ((< rem-bytes 8) (meta-fail meta -5))
+      (t
+       (let* ((p (+ pos cur))
+              (cmd (read-u32 buf p be))
+              (cmdsize (read-u32 buf (+ p 4) be)))
+         (cond
+           ((or (< cmdsize 8) (not (= (mod cmdsize 8) 0)) (> cmdsize rem-bytes))
+            (meta-fail meta -5))
+           ((= cmd 25)
+            (let ((sc (validate-segment64 buf pos slice-len be flags cur cmdsize
+                                          prev-vm-end prev-file-end max-nsects nsects)))
+              (if (< sc 0)
+                (meta-fail meta sc)
+                (let* ((vmaddr (read-u64-at buf (+ p 24) be))
+                       (vmsize (read-u64-at buf (+ p 32) be))
+                       (fileoff (read-u64-at buf (+ p 40) be))
+                       (filesize (read-u64-at buf (+ p 48) be))
+                       (nve (if (> vmsize 0) (+ vmaddr vmsize) prev-vm-end))
+                       (nfe (if (> filesize 0) (+ fileoff filesize) prev-file-end)))
+                  (scan-cmds-loop buf pos slice-len hdr-end be flags cputype filetype ncmds mh-flags
+                                  max-nsects (+ cur cmdsize) (- rem-bytes cmdsize)
+                                  (+ nsegs 1) (+ nsects sc) feats seen nve nfe meta (- rem 1))))))
+           (t
+            (let ((rc (validate-aux-cmd buf p slice-len hdr-end be cmd cmdsize seen)))
+              (if (< rc 0)
+                (meta-fail meta rc)
+                (scan-cmds-loop buf pos slice-len hdr-end be flags cputype filetype ncmds mh-flags
+                                max-nsects (+ cur cmdsize) (- rem-bytes cmdsize)
+                                nsegs nsects (feat-or feats (cmd-feat-bit cmd))
+                                (feat-or seen (cmd-seen-bit cmd))
+                                prev-vm-end prev-file-end meta (- rem 1))))))))))
+
+  ;; 4. Single-Slice Mach-O 64 & Universal Fat Container Validators
+
+  (def- validate-macho64-slice ((buf &u8-vec) (pos i64) (slice-len i64) (flags i64)
+                                (max-ncmds i64) (max-nsects i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< slice-len 32) (meta-fail meta -2))
+      ((and (not (is-macho64-le? buf pos)) (not (is-macho64-be? buf pos)))
+       (meta-fail meta -2))
+      (t
+       (let* ((be (is-macho64-be? buf pos))
+              (cputype (read-u32 buf (+ pos 4) be))
+              (filetype (read-u32 buf (+ pos 12) be))
+              (ncmds (read-u32 buf (+ pos 16) be))
+              (sizeofcmds (read-u32 buf (+ pos 20) be))
+              (mh-flags (read-u32 buf (+ pos 24) be))
+              (reserved (read-u32 buf (+ pos 28) be)))
+         (cond
+           ((or (< filetype 1) (> filetype 12)
+                (not (= reserved 0))
+                (< ncmds 0)
+                (> ncmds max-ncmds)
+                (> sizeofcmds (- slice-len 32))
+                (not (= (mod sizeofcmds 8) 0))
+                (not (cputype-allowed? cputype flags)))
+            (meta-fail meta -4))
+           ((and (flag-set? flags 4) (= filetype 2) (not (pie-set? mh-flags)))
+            (meta-fail meta -9))
+           (t
+            (if (< ncmds 0)
+              (meta-fail meta -4)
+              (let ((f0 (feat-or (if be 1 0) (if (pie-set? mh-flags) 64 0))))
+                (scan-cmds-loop buf pos slice-len (+ 32 sizeofcmds) be flags cputype filetype ncmds mh-flags
+                                max-nsects 32 sizeofcmds 0 0 f0 0 0 0 meta ncmds)))))))))
+
+  (def- fat-overlap-inner ((buf &u8-vec) (pos i64) (cpu-i i64) (sub-i i64)
+                           (off-i i64) (sz-i i64) (j i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      0
+      (let* ((ej (+ pos (+ 8 (* 20 j))))
+             (cpu-j (read-u32 buf ej t))
+             (sub-j (read-u32 buf (+ ej 4) t))
+             (off-j (read-u32 buf (+ ej 8) t))
+             (sz-j (read-u32 buf (+ ej 12) t)))
+        (cond
+          ((ranges-overlap? off-i sz-i off-j sz-j) -3)
+          ((and (= cpu-i cpu-j) (= sub-i sub-j)) -4)
+          (t (fat-overlap-inner buf pos cpu-i sub-i off-i sz-i (+ j 1) (- rem 1)))))))
+
+  (def- fat-check-one-arch ((buf &u8-vec) (pos i64) (avail i64) (hdr-end i64)
+                            (i i64) (rem-j i64)) -> i64
+    (let* ((ei (+ pos (+ 8 (* 20 i))))
+           (cpu (read-u32 buf ei t))
+           (sub (read-u32 buf (+ ei 4) t))
+           (off (read-u32 buf (+ ei 8) t))
+           (sz (read-u32 buf (+ ei 12) t))
+           (aln (read-u32 buf (+ ei 16) t))
+           (p2 (pow2-u32 aln)))
+      (cond
+        ((or (< aln 0) (> aln 30)
+             (< off hdr-end)
+             (< sz 32)
+             (not (span-in-slice? off sz avail)))
+         -3)
+        ((<= p2 0) -3)
+        ((not (= (mod off p2) 0)) -3)
+        ((<= rem-j 0) 0)
+        (t (fat-overlap-inner buf pos cpu sub off sz (+ i 1) rem-j)))))
+
+  (def- fat-check-arches-loop ((buf &u8-vec) (pos i64) (avail i64) (hdr-end i64)
+                               (i i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      0
+      (let ((rc (fat-check-one-arch buf pos avail hdr-end i (- rem 1))))
+        (if (< rc 0) rc (fat-check-arches-loop buf pos avail hdr-end (+ i 1) (- rem 1))))))
+
+  (def- fat-validate-slices-loop ((buf &u8-vec) (pos i64) (avail i64) (flags i64)
+                                  (max-ncmds i64) (max-nsects i64) (nfat i64)
+                                  (i i64) (cpu0 i64) (ft0 i64) (mhf0 i64)
+                                  (tot-cmds i64) (tot-segs i64) (tot-sects i64)
+                                  (tot-feats i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (meta-write meta avail 1 nfat cpu0 ft0 tot-cmds tot-segs tot-sects mhf0 tot-feats)
+      (let* ((ei (+ pos (+ 8 (* 20 i))))
+             (fcpu (read-u32 buf ei t))
+             (fsub (read-u32 buf (+ ei 4) t))
+             (off (read-u32 buf (+ ei 8) t))
+             (sz (read-u32 buf (+ ei 12) t))
+             (sp (+ pos off))
+             ((m1 !i64-vec)
+              (validate-macho64-slice buf sp sz flags max-ncmds max-nsects meta))
+             (rc (get-i64 m1 0)))
+        (if (< rc 0)
+          m1
+          (let* ((sbe (is-macho64-be? buf sp))
+                 (scpu (read-u32 buf (+ sp 4) sbe))
+                 (ssub (read-u32 buf (+ sp 8) sbe)))
+            (if (or (not (= fcpu scpu)) (not (= fsub ssub)))
+              (meta-fail m1 -4)
+              (let ((ncpu0 (if (= i 0) (get-i64 m1 3) cpu0))
+                    (nft0 (if (= i 0) (get-i64 m1 4) ft0))
+                    (nmhf0 (if (= i 0) (get-i64 m1 8) mhf0))
+                    (nc (+ tot-cmds (get-i64 m1 5)))
+                    (nsg (+ tot-segs (get-i64 m1 6)))
+                    (nsc (+ tot-sects (get-i64 m1 7)))
+                    (nf (feat-or tot-feats (get-i64 m1 9))))
+                (fat-validate-slices-loop buf pos avail flags max-ncmds max-nsects nfat
+                                          (+ i 1) ncpu0 nft0 nmhf0 nc nsg nsc nf m1 (- rem 1)))))))))
+
+  (def- validate-fat ((buf &u8-vec) (pos i64) (avail i64) (flags i64)
+                      (max-ncmds i64) (max-nsects i64) (max-fat-arches i64)
+                      (meta !i64-vec)) -> !i64-vec
+    (let ((nfat (read-u32 buf (+ pos 4) t)))
+      (cond
+        ((or (<= nfat 0) (> nfat max-fat-arches)) (meta-fail meta -3))
+        (t
+         (let ((hdr-end (+ 8 (* 20 nfat))))
+           (if (> hdr-end avail)
+             (meta-fail meta -3)
+             (let ((arc (fat-check-arches-loop buf pos avail hdr-end 0 nfat)))
+               (if (< arc 0)
+                 (meta-fail meta arc)
+                 (fat-validate-slices-loop buf pos avail flags max-ncmds max-nsects
+                                           nfat 0 -1 -1 -1 0 0 0 0 meta nfat)))))))))
+
+  ;; 5. Public Validator APIs & Error Messages
+
+  ;; Zero-alloc anti-CVE Mach-O 64 & Universal Fat validator writing all 10 slots into `meta`.
+  (def macho-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                            (max-ncmds i64) (max-nsects i64) (max-fat-arches i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (macho-flags-valid? flags))
+           (< max-ncmds 1) (> max-ncmds 4096)
+           (< max-nsects 1) (> max-nsects 4096)
+           (< max-fat-arches 1) (> max-fat-arches 16))
+       (meta-fail meta -1))
+      (t
+       (let ((avail (- end pos)))
+         (cond
+           ((< avail 8) (meta-fail meta -2))
+           ((is-fat-magic? buf pos)
+            (if (flag-set? flags 1)
+              (validate-fat buf pos avail flags max-ncmds max-nsects max-fat-arches meta)
+              (meta-fail meta -2)))
+           ((or (is-macho64-le? buf pos) (is-macho64-be? buf pos))
+            (validate-macho64-slice buf pos avail flags max-ncmds max-nsects meta))
+           (t (meta-fail meta -2)))))))
+
+  ;; Convenience Mach-O 64 / Universal Fat validator returning validated byte span or `-1..-11`.
+  (def macho-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                       (max-ncmds i64) (max-nsects i64) (max-fat-arches i64)) -> i64
+    (if (or (not (check-bounds (u8-vec-len buf) pos end))
+            (not (macho-flags-valid? flags))
+            (< max-ncmds 1) (> max-ncmds 4096)
+            (< max-nsects 1) (> max-nsects 4096)
+            (< max-fat-arches 1) (> max-fat-arches 16))
+      -1
+      (macho-meta-rc
+        (macho-validate-into buf pos end flags max-ncmds max-nsects max-fat-arches (macho-meta-new)))))
+
+  ;; Boolean convenience predicate returning true iff `buf[pos..end)` is a valid Mach-O 64 or Fat binary.
+  (def macho-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                     (max-ncmds i64) (max-nsects i64) (max-fat-arches i64)) -> bool
+    (>= (macho-validate buf pos end flags max-ncmds max-nsects max-fat-arches) 0))
+
+  ;; Human-readable diagnostic string for error codes `-1..-12`.
+  (def macho-err-msg ((rc i64)) -> str
+    (case rc
+      (-1 "macho: bad args/bounds/flags/caps/meta")
+      (-2 "macho: truncated or invalid magic")
+      (-3 "macho: invalid universal fat header or overlapping slice")
+      (-4 "macho: invalid mach-o 64 header or fat arch mismatch/duplicate")
+      (-5 "macho: invalid load command framing")
+      (-6 "macho: invalid LC_SEGMENT_64, section_64, or 32-bit LC_SEGMENT")
+      (-7 "macho: auxiliary load command malformed or out of bounds")
+      (-8 "macho: W^X policy violation")
+      (-9 "macho: PIE policy violation")
+      (-10 "macho: overlapping or non-monotonic LC_SEGMENT_64 regions")
+      (-11 "macho: duplicate/conflicting load command or malformed LC_UUID")
+      (-12 "macho: encoder destination buffer too small")
+      (else "macho: malformed")))
+
+  ;; 6. Minimal Canonical Mach-O 64 Encoder (Error Leaves `dst` Untouched)
+
+  (def- zero-u8-loop ((dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) dst (zero-u8-loop (put-u8 dst wp 0) (+ wp 1) (- rem 1))))
+
+  (def- copy-u8-loop ((src &u8-vec) (sp i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-u8-loop src (+ sp 1) (put-u8 dst wp (get-u8 src sp)) (+ wp 1) (- rem 1))))
+
+  (def- write-seg-name-text ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 (put-u8 (put-u8 dst wp 95) (+ wp 1) 95) (+ wp 2) 84)
+          (+ wp 3) 69)
+        (+ wp 4) 88)
+      (+ wp 5) 84))
+
+  (def- write-sect-name-text ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 (put-u8 (put-u8 dst wp 95) (+ wp 1) 95) (+ wp 2) 116)
+          (+ wp 3) 101)
+        (+ wp 4) 120)
+      (+ wp 5) 116))
+
+  (def- write-min64-hdr ((dst !u8-vec) (wp i64) (cputype i64) (filetype i64)) -> !u8-vec
+    (let* ((subcpu (if (= cputype 16777223) 3 0))
+           (mh-fl (if (= filetype 2) 2097285 8192))
+           ((d0 !u8-vec) (put-le32 dst wp 4277009103))
+           ((d1 !u8-vec) (put-le32 d0 (+ wp 4) cputype))
+           ((d2 !u8-vec) (put-le32 d1 (+ wp 8) subcpu))
+           ((d3 !u8-vec) (put-le32 d2 (+ wp 12) filetype))
+           ((d4 !u8-vec) (put-le32 d3 (+ wp 16) 2))
+           ((d5 !u8-vec) (put-le32 d4 (+ wp 20) 176))
+           ((d6 !u8-vec) (put-le32 d5 (+ wp 24) mh-fl)))
+      (put-le32 d6 (+ wp 28) 0)))
+
+  (def- write-min64-seg ((dst !u8-vec) (wp i64) (filetype i64) (code-len i64)) -> !u8-vec
+    (let* ((vmaddr (if (= filetype 2) 4294967296 0))
+           (total (+ 208 code-len))
+           (sc-off (if (> code-len 0) 208 0))
+           ((d0 !u8-vec) (put-le32 (put-le32 dst wp 25) (+ wp 4) 152))
+           ((d1 !u8-vec) (write-seg-name-text d0 (+ wp 8)))
+           ((d2 !u8-vec) (put-le64 (put-le64 d1 (+ wp 24) vmaddr) (+ wp 32) total))
+           ((d3 !u8-vec) (put-le64 (put-le64 d2 (+ wp 40) 0) (+ wp 48) total))
+           ((d4 !u8-vec) (put-le32 (put-le32 d3 (+ wp 56) 5) (+ wp 60) 5))
+           ((d5 !u8-vec) (put-le32 (put-le32 d4 (+ wp 64) 1) (+ wp 68) 0))
+           ((d6 !u8-vec) (write-sect-name-text d5 (+ wp 72)))
+           ((d7 !u8-vec) (write-seg-name-text d6 (+ wp 88)))
+           ((d8 !u8-vec) (put-le64 (put-le64 d7 (+ wp 104) (+ vmaddr 208)) (+ wp 112) code-len))
+           ((d9 !u8-vec) (put-le32 (put-le32 d8 (+ wp 120) sc-off) (+ wp 124) 2)))
+      (put-le32 d9 (+ wp 136) 2147484672)))
+
+  (def- write-min64-uuid ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-le32 (put-le32 dst wp 27) (+ wp 4) 24))
+           ((d1 !u8-vec) (put-le32 (put-le32 d0 (+ wp 8) 1162431553) (+ wp 12) 1095585102)))
+      (put-le32 (put-le32 d1 (+ wp 16) 875972675) (+ wp 20) 16777216)))
+
+  ;; Exact encoded byte size for a minimal canonical Mach-O 64 binary (`208 + code-len`, or `-1`).
+  (def macho-encode-min64-size ((code-len i64)) -> i64
+    (if (or (< code-len 0) (> code-len 1048576)) -1 (+ 208 code-len)))
+
+  ;; Validate encoder parameters and destination capacity (`208 + code-len` on OK, `-1` or `-12`).
+  (def macho-encode-min64-check ((cputype i64) (filetype i64) (code-len i64)
+                                 (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (not (or (= cputype 16777223) (= cputype 16777228)))
+           (not (or (= filetype 1) (= filetype 2)))
+           (< code-len 0) (> code-len 1048576)
+           (< dst-len 0) (< wp 0) (> wp dst-len))
+       -1)
+      ((> (+ 208 code-len) (- dst-len wp)) -12)
+      (t (+ 208 code-len))))
+
+  ;; Write a canonical W^X-clean, PIE-enabled ARM64 or x86-64 Mach-O 64 binary into `dst[wp..)`.
+  ;; Returns `dst` untouched on `-1` or `-12`.
+  (def macho-encode-min64-into ((cputype i64) (filetype i64)
+                                (code &u8-vec) (code-pos i64) (code-len i64)
+                                (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (not (check-span (u8-vec-len code) code-pos code-len))
+            (< (macho-encode-min64-check cputype filetype code-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* (((d0 !u8-vec) (zero-u8-loop dst wp 208))
+             ((d1 !u8-vec) (write-min64-hdr d0 wp cputype filetype))
+             ((d2 !u8-vec) (write-min64-seg d1 (+ wp 32) filetype code-len))
+             ((d3 !u8-vec) (write-min64-uuid d2 (+ wp 184))))
+        (if (<= code-len 0) d3 (copy-u8-loop code code-pos d3 (+ wp 208) code-len))))))
