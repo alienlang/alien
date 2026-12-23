@@ -1,10 +1,10 @@
 # Design Review Guide
 
-Read this guide when you write, revise, or review a design doc (new ones are named `docs/ALIEN-*-DESIGN.md`). Other work does not need it.
+Read this guide when you write, revise, or review a design doc (new ones live canonically in GitHub at `docs/designs/<domain>/<kebab>.md`, indexed from [`docs/designs/README.md`](designs/README.md)). Other work does not need it.
 
 ## 1. When a Design Review Is Required
 
-- A new workstream or subsystem, and any redesign of an existing one, starts with a design doc.
+- A new workstream or subsystem, and any redesign of an existing one, starts with an in-repo design doc in GitHub (`docs/designs/<domain>/<kebab>.md`; standalone engineering audits and benchmark studies belong in `docs/reports/<kebab>.md`, indexed from [`docs/README.md`](README.md), rather than off-repo external trackers).
 - No product implementation starts before the doc is approved and merged to `main`. Implementation waves then follow the code review rules in [`AGENTS.md`](../AGENTS.md).
 - Throwaway spikes are allowed while the doc is under review, to answer questions the design depends on:
   - they live in scratch directories or topic branches that may be pushed for safekeeping but are never merged, and are deleted once the doc lands;
