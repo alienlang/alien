@@ -20,11 +20,13 @@
   (export TVal TVNil TVBool TVInt TVStr TVPair TVVec TVStruct TVVNode TVEffect
           TouchRt touchrt-p touchrt-vw touchrt-vh touchrt-clock-ms touchrt-seq
           touchrt-reload-mode touchrt-recompiled-fns touchrt-ambc-bytes touchrt-amdp-bytes
+          touchrt-last-ambc touchrt-last-amdp
           touchrt-diffs touchrt-boxes touchrt-step-us touchrt-schema-hash
           TouchSnap touch-rt-init touch-rt-reload touch-rt-tap touch-rt-scroll
           touch-rt-drag touch-rt-text touch-rt-key touch-rt-resize touch-rt-step
           touch-rt-snapshot touch-rt-restore touch-rt-with-measured-us
-          touch-rt-state-hash touch-rt-inspect touch-rt-render-rgba)
+          touch-rt-state-hash touch-rt-retained-bytes touch-snap-retained-bytes
+          touch-rt-inspect touch-rt-render-rgba)
 
   ;; Maximum MIR evaluation fuel per hook invocation.
   (def- EVAL-FUEL () -> i64 250000)
@@ -59,6 +61,7 @@
     (active-screen i64) (spring anim/SpringState)
     (vw i64) (vh i64) (clock-ms i64) (seq i64)
     (reload-mode str) (recompiled-fns i64) (ambc-bytes i64) (amdp-bytes i64)
+    (last-ambc str) (last-amdp str)
     (step-us i64) (diffs (list dt/DevStateDiff)) (boxes (list lint/StudioBox))
     (binds-map (map i64 (list ui/EventBind))) (last-hit str))
 
@@ -1516,7 +1519,7 @@
                       (let ((sp (anim/spring-start 0.0 0.0 0.0)))
                         (res/Ok (make-touchrt app sess env rforms mir fns st0 (map) (flatres-scroll-keys fr)
                                               (flatres-active-screen fr) sp w0 h0 0 1 "cold"
-                                              (ic/incstats-recompiled-fns stats) (len ambc) 0 0
+                                              (ic/incstats-recompiled-fns stats) (len ambc) 0 ambc "" 0
                                               nil (flatres-boxes fr) (flatres-binds fr) "")))))))))))))))
 
   ;; Incremental hot-reload: uses fe-lower-single-def on INC-MODE-FAST, full compile only on schema/sig change.
@@ -1531,7 +1534,7 @@
                                   (touchrt-mir rt) (touchrt-fn-vec rt) (touchrt-state rt)
                                   (touchrt-scroll-map rt) (touchrt-scroll-keys rt) (touchrt-active-screen rt)
                                   (touchrt-spring rt) (touchrt-vw rt) (touchrt-vh rt) (touchrt-clock-ms rt)
-                                  (fx+ (touchrt-seq rt) 1) "noop" 0 (len ambc) 0 elapsed-us
+                                  (fx+ (touchrt-seq rt) 1) "noop" 0 (len ambc) 0 ambc "" elapsed-us
                                   nil (touchrt-boxes rt) (touchrt-binds-map rt) (touchrt-last-hit rt))))
            ((fx= m-code (ic/INC-MODE-FAST))
             (let ((new-rforms (forms->raw-pvec (ic/inc-split-forms src) (pvec-empty))))
@@ -1552,7 +1555,7 @@
                                               (touchrt-spring rt) (touchrt-vw rt) (touchrt-vh rt)
                                               (touchrt-clock-ms rt) (fx+ (touchrt-seq rt) 1) "incremental-mir"
                                               (ic/incstats-recompiled-fns stats) (len ambc) (len amdp)
-                                              elapsed-us diffs (flatres-boxes fr) (flatres-binds fr)
+                                              ambc amdp elapsed-us diffs (flatres-boxes fr) (flatres-binds fr)
                                               (touchrt-last-hit rt))))))))
                 (touch-rt-reload-full rt next-sess src ambc amdp stats m-code elapsed-us))))
            (t (touch-rt-reload-full rt next-sess src ambc amdp stats m-code elapsed-us)))))))
@@ -1581,7 +1584,7 @@
                                      (touchrt-spring rt) (touchrt-vw rt) (touchrt-vh rt)
                                      (touchrt-clock-ms rt) (fx+ (touchrt-seq rt) 1)
                                      (inc-mode-str m-code) (ic/incstats-recompiled-fns stats)
-                                     (len ambc) (len amdp) elapsed-us (cdr mp)
+                                     (len ambc) (len amdp) ambc amdp elapsed-us (cdr mp)
                                      (flatres-boxes fr) (flatres-binds fr)
                                      (touchrt-last-hit rt)))))))))))
 
@@ -1598,7 +1601,8 @@
                 (bm (map i64 (list ui/EventBind))) (hit str)) -> TouchRt
     (make-touchrt (touchrt-app rt) (touchrt-inc rt) (touchrt-fe-env rt) (touchrt-raw-forms rt)
                   (touchrt-mir rt) (touchrt-fn-vec rt) st sm sks ascr sp vw vh clk seq rm
-                  (touchrt-recompiled-fns rt) (touchrt-ambc-bytes rt) (touchrt-amdp-bytes rt) sus dfs bs bm hit))
+                  (touchrt-recompiled-fns rt) (touchrt-ambc-bytes rt) (touchrt-amdp-bytes rt)
+                  (touchrt-last-ambc rt) (touchrt-last-amdp rt) sus dfs bs bm hit))
 
   ;; Run update(state, ev) and re-layout the Touch UI tree.
   (def- dispatch-ev ((rt TouchRt) (ev TVal) (hit-key str) (sm (map i64 i64)) (sp anim/SpringState)) -> (res/Result TouchRt str)
@@ -1839,6 +1843,66 @@
                   (h2 (lint/hash-mix (lint/hash-mix h1 (touchrt-active-screen rt)) (touchrt-clock-ms rt))))
              (res/Ok (lint/hash-f64 (lint/hash-f64 (lint/hash-f64 h2 (anim/springstate-pos sp))
                                                    (anim/springstate-vel sp)) (anim/springstate-target sp)))))))))
+
+  ;; Sum retained bytes across a TVal pvec under explicit node budget.
+  (def- tval-pvec-bytes ((xs (pvec TVal)) (i i64) (n i64) (acc i64) (rem i64)) -> (pair i64 i64)
+    (if (or (fx>= i n) (fx<= rem 0))
+      (cons acc rem)
+      (let ((r (tval-bytes-go (pvec-ref xs i) (fx- rem 1))))
+        (tval-pvec-bytes xs (fx+ i 1) n (fx+ acc (car r)) (cdr r)))))
+
+  ;; Estimate retained bytes of a TVal tree under bounded traversal budget (65536 nodes).
+  (def- tval-bytes-go ((v TVal) (rem i64)) -> (pair i64 i64)
+    (if (fx<= rem 0)
+      (cons 32 0)
+      (match v
+        ((TVNil) (cons 16 rem))
+        ((TVBool _) (cons 16 rem))
+        ((TVInt _) (cons 16 rem))
+        ((TVStr s) (cons (fx+ (len s) 32) rem))
+        ((TVPair a b)
+         (let* ((ra (tval-bytes-go a (fx- rem 1)))
+                (rb (tval-bytes-go b (cdr ra))))
+           (cons (fx+ 32 (fx+ (car ra) (car rb))) (cdr rb))))
+        ((TVVec xs) (tval-pvec-bytes xs 0 (pvec-len xs) 32 rem))
+        ((TVStruct _ _ fs) (tval-pvec-bytes fs 0 (pvec-len fs) 48 rem))
+        ((TVVNode _) (cons 128 rem))
+        ((TVEffect _) (cons 64 rem)))))
+
+  ;; Sum byte lengths of all raw source forms retained in TouchRt pvec.
+  (def- raw-forms-bytes ((rf (pvec str)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (raw-forms-bytes rf (fx+ i 1) n (fx+ acc (fx+ (len (pvec-ref rf i)) 24)))))
+
+  ;; Sum retained string & struct bytes across StudioBox list.
+  (def- boxes-retained-bytes ((bs (list lint/StudioBox)) (acc i64)) -> i64
+    (if (null bs)
+      acc
+      (let ((b (car bs)))
+        (boxes-retained-bytes (cdr bs)
+          (fx+ acc (fx+ 160 (fx+ (len (lint/studiobox-kind b))
+                                 (fx+ (len (lint/studiobox-key b)) (len (lint/studiobox-text b))))))))))
+
+  ;; Estimate retained memory bytes of one TouchSnap payload (state + scroll map + compiled MIR).
+  (def touch-snap-retained-bytes ((sn TouchSnap)) -> i64
+    (let ((sb (car (tval-bytes-go (touchsnap-state sn) 65536))))
+      (fx+ 512 (fx+ sb (fx+ (fx* (map-len (touchsnap-scroll-map sn)) 32)
+                            (fx* (len (fe/mirmod-fns (touchsnap-mir sn))) 512))))))
+
+  ;; Estimate retained memory bytes of live TouchRt (AMBC/AMDP, raw forms, MIR, state, boxes, scroll/bind maps).
+  (def touch-rt-retained-bytes ((rt TouchRt)) -> i64
+    (let ((sb (car (tval-bytes-go (touchrt-state rt) 65536))))
+      (fx+ 1024
+           (fx+ (len (touchrt-app rt))
+                (fx+ (len (touchrt-last-hit rt))
+                     (fx+ (len (touchrt-last-ambc rt))
+                          (fx+ (len (touchrt-last-amdp rt))
+                               (fx+ (raw-forms-bytes (touchrt-raw-forms rt) 0 (pvec-len (touchrt-raw-forms rt)) 0)
+                                    (fx+ sb
+                                         (fx+ (boxes-retained-bytes (touchrt-boxes rt) 0)
+                                              (fx+ (fx* (pvec-len (touchrt-fn-vec rt)) 512)
+                                                   (fx+ (fx* (map-len (touchrt-scroll-map rt)) 32)
+                                                        (fx+ (fx* (map-len (touchrt-binds-map rt)) 64)
+                                                             (fx* (len (touchrt-diffs rt)) 96))))))))))))))
 
   ;; Render current Touch UI boxes to a contiguous RGBA8 u8-vec framebuffer honoring clip rects.
   (def touch-rt-render-rgba ((rt TouchRt)) -> u8-vec

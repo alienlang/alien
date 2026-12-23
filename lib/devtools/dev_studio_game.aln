@@ -19,7 +19,9 @@
           gamert-goal-reached gamert-seq gamert-diffs gamert-step-us gamert-agdl-bytes
           game-rt-init game-rt-reload game-rt-key game-rt-tap game-rt-resize
           game-rt-step game-rt-step-ms game-rt-snapshot game-rt-restore game-rt-ring-restore
-          game-rt-with-measured-us game-rt-state-hash game-rt-inspect game-rt-render-rgba)
+          game-rt-with-measured-us game-rt-state-hash
+          game-rt-retained-bytes game-snap-retained-bytes
+          game-rt-inspect game-rt-render-rgba)
 
   ;; Fixed 60 Hz simulation timestep in seconds (1/60 s).
   (def- FIXED-DT-S () -> f64 0.016666666666666666)
@@ -1233,6 +1235,44 @@
            (h7 (hash-str-list (lint/sort-str-list (map-keys (gamesnap-collected s))) h6)))
       (hash-str-list (lint/sort-str-list (map-keys (gamesnap-keys-down s)))
                      (lint/hash-str h7 (gamesnap-pulse-key s)))))
+
+  ;; Sum key byte lengths across a string-keyed map in O(K).
+  (def- (g-map-key-bytes a) ((ks (list str)) (acc i64)) -> i64
+    (if (null ks) acc (g-map-key-bytes (cdr ks) (fx+ acc (fx+ (len (car ks)) 32)))))
+
+  ;; Sum retained bytes across a GameHudBox list.
+  (def- g-hud-bytes ((hs (list GameHudBox)) (acc i64)) -> i64
+    (if (null hs)
+      acc
+      (let ((h (car hs)))
+        (g-hud-bytes (cdr hs) (fx+ acc (fx+ 96 (fx+ (len (gamehudbox-key h)) (len (gamehudbox-text h)))))))))
+
+  ;; Estimate retained memory bytes of one GameSnap payload.
+  (def game-snap-retained-bytes ((sn GameSnap)) -> i64
+    (fx+ 256
+         (fx+ (g-map-key-bytes (map-keys (gamesnap-collected sn)) 0)
+              (fx+ (g-map-key-bytes (map-keys (gamesnap-keys-down sn)) 0)
+                   (len (gamesnap-pulse-key sn))))))
+
+  ;; Sum retained bytes across GameSnap timeline ring.
+  (def- g-ring-bytes ((rs (list GameSnap)) (acc i64)) -> i64
+    (if (null rs) acc (g-ring-bytes (cdr rs) (fx+ acc (game-snap-retained-bytes (car rs))))))
+
+  ;; Estimate retained memory bytes of live GameRt (spec, sim, timeline ring, AGDL bytes, diffs).
+  (def game-rt-retained-bytes ((rt GameRt)) -> i64
+    (let ((sp (gamert-spec rt)))
+      (fx+ 512
+           (fx+ (len (gamert-app rt))
+                (fx+ (len (gamespec-title sp))
+                     (fx+ (g-map-key-bytes (map-keys (gamespec-params sp)) 0)
+                          (fx+ (fx* (len (gamespec-plats sp)) 96)
+                               (fx+ (fx* (len (gamespec-hazards sp)) 64)
+                                    (fx+ (fx* (len (gamespec-coins sp)) 64)
+                                         (fx+ (g-hud-bytes (gamespec-hud sp) 0)
+                                              (fx+ (game-snap-retained-bytes (gamert-sim rt))
+                                                   (fx+ (g-ring-bytes (gamert-ring rt) 0)
+                                                        (fx+ (gamert-agdl-bytes rt)
+                                                             (fx* (len (gamert-diffs rt)) 96))))))))))))))
 
   ;; Render current 2D game world, entities, goal, player, and HUD to RGBA8 u8-vec.
   (def game-rt-render-rgba ((rt GameRt)) -> u8-vec
