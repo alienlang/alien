@@ -87,60 +87,60 @@
 ;;      raw-off-map tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
 ;;      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes csp-call-sites)
 ;; Frame accessor: whether the prologue writes a GC-scanned slot count at `[x29 - 8]`.
-(def xa-be-a64-fr-counted-p (fr) (at fr 1))
+(def xa-be-a64-fr-counted-p ((fr vec)) (vec-ref fr 1))
 ;; Frame accessor: whether the leaf function omits `stp x29, x30` and stack frame allocation.
-(def xa-be-a64-fr-frameless-p (fr) (at fr 2))
+(def xa-be-a64-fr-frameless-p ((fr vec)) (vec-ref fr 2))
 ;; Frame accessor: total GC-scanned slots below `[x29 - 8]`, padded so `(1 + n-tot)` is even for 16B alignment.
-(def xa-be-a64-fr-n-tot (fr) (at fr 5))
+(def xa-be-a64-fr-n-tot ((fr vec)) (vec-ref fr 5))
 ;; Frame accessor: starting GC-slot index of the reusable call/closure staging area.
-(def xa-be-a64-fr-stage-start (fr) (at fr 6))
+(def xa-be-a64-fr-stage-start ((fr vec)) (vec-ref fr 6))
 ;; Frame accessor: callee-saved GC-root GPR names (`x19..x22`) preserved by this function.
-(def xa-be-a64-fr-saved-roots (fr) (at fr 7))
+(def xa-be-a64-fr-saved-roots ((fr vec)) (vec-ref fr 7))
 ;; Frame accessor: `(reg . fp-off)` save offsets for callee-saved root GPRs in uncounted frames.
-(def xa-be-a64-fr-saved-raw-offs (fr) (at fr 8))
+(def xa-be-a64-fr-saved-raw-offs ((fr vec)) (vec-ref fr 8))
 ;; Frame accessor: `(reg . fp-off)` save offsets for raw callee-saved GPRs (`x23..x25`).
-(def xa-be-a64-fr-saved-rawsave (fr) (at fr 9))
+(def xa-be-a64-fr-saved-rawsave ((fr vec)) (vec-ref fr 9))
 ;; Frame accessor: `(reg . fp-off)` save offsets for callee-saved FP registers (`d8..d15`).
-(def xa-be-a64-fr-saved-fpsave (fr) (at fr 10))
+(def xa-be-a64-fr-saved-fpsave ((fr vec)) (vec-ref fr 10))
 ;; Frame accessor: map from RA raw/SIMD spill slot index to negative `x29` byte offset.
-(def xa-be-a64-fr-raw-map (fr) (at fr 11))
+(def xa-be-a64-fr-raw-map ((fr vec)) (vec-ref fr 11))
 ;; Frame accessor: negative `x29` offset of 16B-aligned backend scratch slot tmp0.
-(def xa-be-a64-fr-tmp0 (fr) (at fr 12))
+(def xa-be-a64-fr-tmp0 ((fr vec)) (vec-ref fr 12))
 ;; Frame accessor: negative `x29` offset of 16B-aligned backend scratch slot tmp1.
-(def xa-be-a64-fr-tmp1 (fr) (at fr 13))
+(def xa-be-a64-fr-tmp1 ((fr vec)) (vec-ref fr 13))
 ;; Frame accessor: negative `x29` offset of 16B-aligned backend scratch slot tmp2.
-(def xa-be-a64-fr-tmp2 (fr) (at fr 14))
+(def xa-be-a64-fr-tmp2 ((fr vec)) (vec-ref fr 14))
 ;; Frame accessor: negative `x29` offset of 16B-aligned backend scratch slot tmp3.
-(def xa-be-a64-fr-tmp3 (fr) (at fr 15))
+(def xa-be-a64-fr-tmp3 ((fr vec)) (vec-ref fr 15))
 ;; Frame accessor: total 16B-aligned bytes subtracted from `sp` below saved `(x29, x30)`.
-(def xa-be-a64-fr-tot-below (fr) (at fr 16))
+(def xa-be-a64-fr-tot-below ((fr vec)) (vec-ref fr 16))
 ;; Frame accessor: map from vreg id to normalized representation (`"val"`, `"f64"`, `"simd"`, etc.).
-(def xa-be-a64-fr-vrep-m (fr) (at fr 17))
+(def xa-be-a64-fr-vrep-m ((fr vec)) (vec-ref fr 17))
 ;; Frame accessor: whether any vreg uses 128-bit SIMD, forcing 16-byte Q-register saves/moves.
-(def xa-be-a64-fr-has-simd (fr) (at fr 18))
+(def xa-be-a64-fr-has-simd ((fr vec)) (vec-ref fr 18))
 ;; Frame accessor: lookup set of live vreg ids used to elide stores to dead parameters/destinations.
-(def xa-be-a64-fr-live-m (fr) (at fr 19))
+(def xa-be-a64-fr-live-m ((fr vec)) (vec-ref fr 19))
 ;; Frame accessor: profiler function id from `(prof-fid N)`, or nil when unprofiled.
-(def xa-be-a64-fr-prof-fid (fr) (at fr 20))
+(def xa-be-a64-fr-prof-fid ((fr vec)) (vec-ref fr 20))
 ;; Frame accessor: negative `x29` offset of the 8-byte `CNTVCT_EL0` entry timestamp slot.
-(def xa-be-a64-fr-prof-off (fr) (at fr 21))
+(def xa-be-a64-fr-prof-off ((fr vec)) (vec-ref fr 21))
 ;; Frame accessor: lowest negative `x29` offset anchoring `l.alloca` raw stack buffers.
-(def xa-be-a64-fr-alloca-base (fr) (at fr 22))
+(def xa-be-a64-fr-alloca-base ((fr vec)) (vec-ref fr 22))
 ;; Frame accessor: map from `l.alloca` destination vreg name to offset relative to `alloca-base`.
-(def xa-be-a64-fr-alloca-map (fr) (at fr 23))
+(def xa-be-a64-fr-alloca-map ((fr vec)) (vec-ref fr 23))
 ;; Frame accessor: byte offset below `x29` immediately after spills and optional profiler slot.
-(def xa-be-a64-fr-pos-after-prof (fr) (at fr 24))
+(def xa-be-a64-fr-pos-after-prof ((fr vec)) (vec-ref fr 24))
 ;; Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
 ;; frame trimming never shrinks it.
-(def xa-be-a64-fr-tier2-out-bytes (fr) (if (fx> (vec-len fr) 26) (at fr 26) 0))
+(def xa-be-a64-fr-tier2-out-bytes ((fr vec)) (if (fx> (vec-len fr) 26) (vec-ref fr 26) 0))
 
 ;; Frame accessor: the cold-safepoint call sites `((ins . saves) ...)` of xa-be-a64-csp-call-sites (nil for hand-built
 ;; frames, which hold no cold-safepoint call).
-(def- xa-be-a64-fr-csp-call-sites (fr) (if (fx> (vec-len fr) 27) (at fr 27) nil))
+(def- xa-be-a64-fr-csp-call-sites ((fr vec)) (if (fx> (vec-len fr) 27) (vec-ref fr 27) nil))
 
 ;; Frame accessor: true when deep private spill slots (`off < -256`) use single-instruction SP-relative scaled
 ;; `ldr`/`str` (`sp == x29 - total-below` constant throughout the body; frame trimming disabled).
-(def- xa-be-a64-fr-sp-rel-p (fr) (if (fx> (vec-len fr) 28) (at fr 28) nil))
+(def- xa-be-a64-fr-sp-rel-p ((fr vec)) (if (fx> (vec-len fr) 28) (vec-ref fr 28) nil))
 
 ;; Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
 (def xa-be-a64-attr-flag-p (attrs key)
@@ -390,14 +390,20 @@
 ;; Read a vreg's allocated location from the dense RA result, or a legacy fixture map.
 (def xa-be-a64-ra-loc (locs vid) (cond ((vecp locs) (if (null vid) nil (vec-ref locs vid))) (t (get locs vid))))
 
-;; Resolve static locations once in vreg order, including nil for unallocated registers.
-(def- xa-be-a64-build-xlocs (vregs i n locs fr acc)
-  (if (fx>= i n)
-    (xa-air-list-to-vec (reverse acc))
+;; Resolve static locations once in vreg order into pre-allocated `!vec`, including nil for unallocated registers.
+(def- xa-be-a64-build-xlocs ((vregs vec) (i i64) (n i64) locs fr (acc !vec)) -> !vec
+  (if (fx>= i n) acc
     (let* ((vr (vec-ref vregs i))
            (loc (xa-be-a64-ra-loc locs (xa-air-ra-vreg-id vr)))
            (xloc (if (null loc) nil (xa-be-a64-resolve-loc-typed loc (equal (xa-air-ra-vreg-rep vr) "simd") fr))))
-      (xa-be-a64-build-xlocs vregs (fx+ i 1) n locs fr (cons xloc acc)))))
+      (xa-be-a64-build-xlocs vregs (fx+ i 1) n locs fr (vec-set acc i xloc)))))
+;; O(nv) list-accumulator fallback for `xa-be-a64-build-xlocs` when `nv` exceeds `xa-dense-mut-cap` (Stage-0 / LOS safety).
+(def- xa-be-a64-build-xlocs-list ((vregs vec) (i i64) (n i64) locs fr acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (let* ((vr (vec-ref vregs i))
+           (loc (xa-be-a64-ra-loc locs (xa-air-ra-vreg-id vr)))
+           (xloc (if (null loc) nil (xa-be-a64-resolve-loc-typed loc (equal (xa-air-ra-vreg-rep vr) "simd") fr))))
+      (xa-be-a64-build-xlocs-list vregs (fx+ i 1) n locs fr (cons xloc acc)))))
 
 ;; True when block instruction vector `insts` contains any op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP.
 (def- xa-be-a64-blk-has-atomic-p (insts i n)
@@ -507,7 +513,13 @@
              saved-rawsave-offs saved-fpsave-offs rmap1 tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m
              has-simd live-m prof-fid prof-off alloca-base-fp-off alloca-offs-map (if sp-rel-p nil pos-after-prof) nil
              t2-out (xa-be-a64-csp-call-sites air-fn ra-res) sp-rel-p)))
-    (put fr 25 (xa-be-a64-build-xlocs vregs 0 nv loc-map fr nil))))
+    (put fr 25 (xa-be-a64-build-xlocs-auto vregs nv loc-map fr))))
+
+;; Production xloc-vector builder dispatching to mutable `!vec` natively under `xa-dense-alloc-ok-p`, else O(nv) list fallback.
+(def xa-be-a64-build-xlocs-auto ((vregs vec) (nv i64) loc-map fr)
+  (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p nv))
+    (xa-be-a64-build-xlocs vregs 0 nv loc-map fr (vec-make nv nil))
+    (xa-be-a64-build-xlocs-list vregs 0 nv loc-map fr nil)))
 
 ;; Resolve an 8-byte aligned private frame offset `off < 0`: use `(cons 'mem-sp (cons off uoff))` when `sp-rel-p`
 ;; holds and `off < -256` with `uoff = S + off` in `[0, 4080]`, else `(cons 'mem off)`.
@@ -999,11 +1011,11 @@
       (t (xa-be-a64-e4 'movz reg 7 0 st)))))
 
 ;; Look up an AIR vreg's concrete AArch64 operand by id, preserving missing-vreg diagnostics.
-(def xa-be-a64-vreg-loc (vname loc-map vmap fr)
+(def xa-be-a64-vreg-loc (vname loc-map vmap (fr vec))
   (let ((vid (xa-air-ra-vmap-get vmap vname)))
     (if (null vid)
       (error (cat "Unknown AIR vreg: " vname))
-      (let* ((tbl (at fr 25)) (xloc (if (vecp tbl) (vec-ref tbl vid) (get tbl vname))))
+      (let* ((tbl (vec-ref fr 25)) (xloc (if (vecp tbl) (vec-ref tbl vid) (get tbl vname))))
         (if (not (null xloc))
           xloc
           (let ((loc (xa-be-a64-ra-loc loc-map vid)))
@@ -1188,9 +1200,9 @@
     (t (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m nil nil 0 nil nil 0 0 nil nil))))
 
 ;; Lower one AIR instruction using its already-decoded opcode string and leading byte without symbol interning.
-(def- xa-be-a64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs)
-  (let* ((raw-args (xa-air-inst-args ins))
-         (dsts (xa-air-inst-dsts ins))
+(def- xa-be-a64-mir-inst-op ((ins vec) (opstr str) (c0 i64) vmap vrep-m target all-caller-clobs)
+  (let* ((raw-args (vec-ref ins 3))
+         (dsts (vec-ref ins 1))
          (def-vids
            (cond
              ((null dsts) nil)
@@ -1201,45 +1213,46 @@
     (cond
       ((fx= c0 108)
        (let ((c2 (if (fx> (len opstr) 2) (char-code-at opstr 2) 0)))
-         (cond
-           ((and (fx= c2 99) (equal opstr "l.clo.self"))
-            (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) nil nil 0))
-           ((and (fx= c2 97) (equal opstr "l.alloc"))
-            (let* ((dir-p (xa-be-a64-attr-flag-p (xa-air-inst-attrs ins) "alloc-direct"))
-                   (cold-const-p (and (not dir-p) (xa-be-a64-alloc-const-fast-p raw-args)))
-                   (clobbers (cond (dir-p all-caller-clobs) (cold-const-p nil) (t '("x0" "x1"))))
-                   (uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
-                   (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
-              (xa-air-ra-mk-minst opstr uses defs clobbers (if dir-p 1 257))))
-           ((and (fx= c2 97) (equal opstr "l.alloc.fill"))
-            (let ((uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
-                  (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
-              (xa-air-ra-mk-minst opstr uses defs all-caller-clobs 1)))
-           ((and (fx= c2 115) (equal opstr "l.store.wb"))
-            (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) nil all-caller-clobs 0))
-           ((and (fx= c2 109) (or (equal opstr "l.memcpy") (equal opstr "l.memset")))
-            (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(1 nil nil nil 0) 0 0 nil nil))
-                  (clobbers (if (equal opstr "l.memset") all-caller-clobs '("x0" "x1" "x2" "x3"))))
-              (xa-air-ra-mk-minst opstr uses nil clobbers 0)))
-           ((and (fx= c2 115) (equal opstr "l.sys"))
-            (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(2 nil nil nil 0) 0 0 nil nil))
-                  (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m t nil 0 nil nil 0 0 nil nil))))
-              (xa-air-ra-mk-minst opstr uses defs '("x0" "x1" "x2" "x3" "x4" "x5" "x8") 0)))
-           ((and (fx= c2 105) (equal opstr "l.isa"))
-            (let* ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa"))
-                   (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) ""))
-                   (clobbers
-                     (cond
-                       ((or (equal kind "a64-hvc0") (equal kind "a64-smc0")) (cons "flags" all-caller-clobs))
-                       ((or (equal kind "a64-rndr") (equal kind "a64-rndrrs")) '("flags"))
-                       (t nil)))
-                   (uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
-                   (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
-              (xa-air-ra-mk-minst opstr uses defs clobbers 0)))
-           (t
-            (let ((uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
-                  (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
-              (xa-air-ra-mk-minst opstr uses defs nil 0))))))
+         (case c2
+           (99
+            (if (equal opstr "l.clo.self")
+              (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) nil nil 0)
+              (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) (xa-be-a64-mir-plain-defs def-vids vrep-m) nil 0)))
+           (97
+            (cond
+              ((equal opstr "l.alloc")
+               (let* ((dir-p (xa-be-a64-attr-flag-p (vec-ref ins 6) "alloc-direct"))
+                      (cold-const-p (and (not dir-p) (xa-be-a64-alloc-const-fast-p raw-args)))
+                      (clobbers (cond (dir-p all-caller-clobs) (cold-const-p nil) (t '("x0" "x1")))))
+                 (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) (xa-be-a64-mir-plain-defs def-vids vrep-m) clobbers (if dir-p 1 257))))
+              ((equal opstr "l.alloc.fill")
+               (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) (xa-be-a64-mir-plain-defs def-vids vrep-m) all-caller-clobs 1))
+              (t (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) (xa-be-a64-mir-plain-defs def-vids vrep-m) nil 0))))
+           (115
+            (cond
+              ((equal opstr "l.store.wb")
+               (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) nil all-caller-clobs 0))
+              ((equal opstr "l.sys")
+               (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(2 nil nil nil 0) 0 0 nil nil))
+                     (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m t nil 0 nil nil 0 0 nil nil))))
+                 (xa-air-ra-mk-minst opstr uses defs '("x0" "x1" "x2" "x3" "x4" "x5" "x8") 0)))
+              (t (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) (xa-be-a64-mir-plain-defs def-vids vrep-m) nil 0))))
+           (109
+            (if (or (equal opstr "l.memcpy") (equal opstr "l.memset"))
+              (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(1 nil nil nil 0) 0 0 nil nil))
+                    (clobbers (if (equal opstr "l.memset") all-caller-clobs '("x0" "x1" "x2" "x3"))))
+                (xa-air-ra-mk-minst opstr uses nil clobbers 0))
+              (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) (xa-be-a64-mir-plain-defs def-vids vrep-m) nil 0)))
+           (105
+            (if (equal opstr "l.isa")
+              (let* ((ka (xa-air-v-get-attr (vec-ref ins 6) "isa"))
+                     (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) ""))
+                     (clobbers (cond ((or (equal kind "a64-hvc0") (equal kind "a64-smc0")) (cons "flags" all-caller-clobs))
+                                     ((or (equal kind "a64-rndr") (equal kind "a64-rndrrs")) '("flags")) (t nil))))
+                (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) (xa-be-a64-mir-plain-defs def-vids vrep-m) clobbers 0))
+              (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) (xa-be-a64-mir-plain-defs def-vids vrep-m) nil 0)))
+           (else
+            (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) (xa-be-a64-mir-plain-defs def-vids vrep-m) nil 0)))))
       ((or (fx= c0 118) (and (fx= c0 104) (or (equal opstr "h.const") (equal opstr "h.refine"))))
        (let ((uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
              (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
@@ -1501,22 +1514,23 @@
 ;; Compact 7-arg fused MIR + frame/callee-mask instruction loop
 ;; (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay csp-ok)`); bit 1024 of
 ;; the seed `fmask` marks a cold block whose safepoint calls become cold safepoints (xa-be-a64-mir-cold-call).
-(def- xa-be-a64-mir-insts-rev-scan (insts i n menv acc fmask cs-sc)
+(def- xa-be-a64-mir-insts-rev-scan ((insts vec) (i i64) (n i64) (menv vec) acc (fmask i64) cs-sc)
   (if (fx>= i n)
     (list acc fmask (car cs-sc) (cdr cs-sc))
-    (let* ((ins (xa-air-v-inst-at insts i))
-           (op (xa-be-a64-op-str (xa-air-inst-op ins)))
+    (let* (((ins vec) (vec-ref insts i))
+           (op0 (vec-ref ins 2))
+           (op (if (stringp op0) op0 (str op0)))
            (c0 (if (fx> (len op) 0) (char-code-at op 0) 0))
-           (vmap (at menv 3))
-           (mi0 (xa-be-a64-nhr-demote-call (xa-be-a64-mir-inst-op ins op c0 vmap (at menv 4) (at menv 6) (at menv 7))
-                  ins op c0 (at menv 10)))
+           (vmap (vec-ref menv 3))
+           (mi0 (xa-be-a64-nhr-demote-call (xa-be-a64-mir-inst-op ins op c0 vmap (vec-ref menv 4) (vec-ref menv 6) (vec-ref menv 7))
+                  ins op c0 (vec-ref menv 10)))
            (mi (if (fx= (fxand fmask 1024) 0) mi0 (xa-be-a64-mir-cold-call op mi0)))
            (cs0 (car cs-sc))
            (sc0 (cdr cs-sc))
            (cs1 (if (and (fx= c0 108) (fx> (len op) 2) (fx= (char-code-at op 2) 99) (equal op "l.clo.self"))
-                  (xa-rev-prepend (xa-air-ra-bridge-dst-vids (xa-air-inst-dsts ins) vmap nil) cs0)
+                  (xa-rev-prepend (xa-air-ra-bridge-dst-vids (vec-ref ins 1) vmap nil) cs0)
                   cs0))
-           (sc1 (xa-be-a64-mir-scan-inst ins op c0 (at menv 8) (at menv 9) sc0))
+           (sc1 (xa-be-a64-mir-scan-inst ins op c0 (vec-ref menv 8) (vec-ref menv 9) sc0))
            (extra (cond ((and (fx= c0 104) (equal op "h.case")) 512)
                         ((and (fx= c0 108) (fx> (len op) 2) (fx= (char-code-at op 2) 116) (equal op "l.trunc")) 2048)
                         (t 0))))

@@ -286,7 +286,7 @@
          (lafns (nth 4 ir))
          (sqfns (nth 5 ir))
          (info1 (xa-fncap-fp-loop depnames fncaps info0 globs0 stypes))
-         (trec (xa-fncap-scan-exprs (xa-cmod-xcmtops mod) nil funs globs0 (list stypes "<top-level>" nil notc nil nil fidx)))
+         (trec (xa-fncap-scan-exprs (xa-cmod-xcmtops mod) nil funs globs0 (vec stypes "<top-level>" nil notc nil nil fidx)))
          (hasu (fxor hasu0 (nth 9 trec)))
          (p1 (xa-fncap-pass1-loop names fncaps funs info1 globs0 stypes check-mod-p allowed hasmc nil))
          (ee1 (car p1))

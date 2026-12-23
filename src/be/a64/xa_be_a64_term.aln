@@ -1873,20 +1873,21 @@
           (xa-be-a64-v-put d1-xloc rd fr (xa-be-a64-e5 'v-dup-elt (xa-be-a64-v-arr-of d1ty) rd 31 0 s0)))))))
 
 ;; Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes.
-(def- xa-be-a64-lower-blk-insts-fuse (insts i n bstart air-fn ctx st ins op0 c0)
+(def- xa-be-a64-lower-blk-insts-fuse ((insts vec) (i i64) (n i64) (bstart i64) air-fn (ctx vec) st (ins vec) (op0 str) (c0 i64))
   (cond
     ((fx>= i n) st)
     ((fx< (fx+ i 1) n)
-     (let* ((ins1 (xa-air-v-inst-at insts (fx+ i 1)))
-            (op1 (xa-be-a64-op-str (xa-air-inst-op ins1)))
+     (let* (((ins1 vec) (vec-ref insts (fx+ i 1)))
+            (op10 (vec-ref ins1 2))
+            (op1 (if (stringp op10) op10 (str op10)))
             (c01 (if (fx> (len op1) 0) (char-code-at op1 0) 0)))
        (if (and (fx= c0 108) (fx= c01 108))
          (let* ((c20 (if (fx> (len op0) 2) (char-code-at op0 2) 0))
                 (c21 (if (fx> (len op1) 2) (char-code-at op1 2) 0))
-                (use-cnt-m (at ctx 8))
-                (loc-map (at ctx 2))
-                (vmap (at ctx 3))
-                (fr (at ctx 4)))
+                (use-cnt-m (vec-ref ctx 8))
+                (loc-map (vec-ref ctx 2))
+                (vmap (vec-ref ctx 3))
+                (fr (vec-ref ctx 4)))
            (cond
              ((and (or (and (fx= c21 122) (equal op1 "l.zext")) (and (fx= c21 115) (equal op1 "l.sext")))
                    (fx= c20 108)
@@ -1894,15 +1895,15 @@
                        (equal op0 "l.load.acq") (equal op0 "l.load.sc") (equal op0 "l.loadx"))
                    (not (null (xa-be-a64-fusible-load-ext-kind ins ins1 use-cnt-m))))
               (let* ((zext-p (equal op1 "l.zext"))
-                     (zd0 (car (xa-air-inst-dsts ins1)))
+                     (zd0 (car (vec-ref ins1 1)))
                      (zd0-xloc (xa-be-a64-vreg-loc (xa-air-v-dst-name zd0) loc-map vmap fr))
-                     (dty0 (xa-air-v-param-type (car (xa-air-inst-dsts ins))))
+                     (dty0 (xa-air-v-param-type (car (vec-ref ins 1))))
                      (st1 (if (equal op0 "l.loadx")
-                            (xa-be-a64-emit-loadx-ex zd0-xloc (xa-air-inst-args ins) dty0 zext-p
-                              loc-map vmap fr (at ctx 1) st)
-                            (xa-be-a64-emit-load-ex zd0-xloc (xa-air-inst-args ins) dty0
+                            (xa-be-a64-emit-loadx-ex zd0-xloc (vec-ref ins 3) dty0 zext-p
+                              loc-map vmap fr (vec-ref ctx 1) st)
+                            (xa-be-a64-emit-load-ex zd0-xloc (vec-ref ins 3) dty0
                               (or (equal op0 "l.load.acq") (equal op0 "l.load.sc")) zext-p
-                              loc-map vmap fr (at ctx 1) st))))
+                              loc-map vmap fr (vec-ref ctx 1) st))))
                 (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx st1)))
              ((and (fx= c21 115) (equal op1 "l.select"))
               (let ((cs-m (xa-be-a64-match-cmp-select ins ins1 use-cnt-m loc-map vmap fr)))

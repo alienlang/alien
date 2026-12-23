@@ -1515,43 +1515,34 @@
       (xa-air-l-cw-and-proofs (cdr pg) (if (pairp kinds) (cdr kinds) nil) (if (pairp old) (cdr old) nil)
         (cons (if ok t nil) acc)))))
 
-;; Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
-;; guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
+;; Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and guard proofs.
 (def- xa-air-l-cw-record (nm kinds ctx0)
   (let ((lg (vec-ref ctx0 7)))
     (if (not (null lg))
       (if (or (xa-sb-has-p nm (vec-ref ctx0 0)) (xa-cwh-elig-p nm ctx0))
-        (xa-air-l-cw-ctx-set ctx0 7 (cons 'log (cons (cons 'rec (cons nm kinds)) (cdr lg))))
-        ctx0)
-      (let* ((ctx1 (xa-cwh-note nm kinds ctx0))
-             (cs (vec-ref ctx1 12))
-             (cand-p (xa-sb-has-p nm (vec-ref ctx1 0)))
-             (ctx (if (or (not cand-p) (xa-sb-has-p nm cs)) ctx1 (xa-air-l-cw-ctx-set ctx1 12 (xa-sb-put nm t cs))))
-             (pg (xa-sb-get-val nm (vec-ref ctx 0))))
-        (if (not (null pg))
-          (let* ((old (xa-sb-get-val nm (vec-ref ctx 2)))
-                 (np (xa-air-l-cw-and-proofs pg kinds old nil)))
-            (if (equal np old) ctx (xa-air-l-cw-ctx-set ctx 2 (xa-sb-put nm np (vec-ref ctx 2)))))
-          ctx)))))
-
+        (xa-air-l-cw-ctx-set ctx0 7 (cons 'log (cons (cons 'rec (cons nm kinds)) (cdr lg)))) ctx0)
+      (let* ((ctx1 (xa-cwh-note nm kinds ctx0)) (c0 (vec-ref ctx1 0)))
+        (if (not (has c0 nm)) ctx1
+          (let* ((cs (vec-ref ctx1 12))
+                 (ctx (if (has cs nm) ctx1 (xa-air-l-cw-ctx-set ctx1 12 (put cs nm t))))
+                 (pg (get c0 nm)))
+            (if (null pg) ctx
+              (let* ((old (get (vec-ref ctx 2) nm)) (np (xa-air-l-cw-and-proofs pg kinds old nil)))
+                (if (equal np old) ctx (xa-air-l-cw-ctx-set ctx 2 (put (vec-ref ctx 2) nm np)))))))))))
 ;; Single-value views of a kind list (builtin arguments).
 (def xa-air-l-cw-k1-all (ks acc)
   (if (null ks) (reverse acc) (xa-air-l-cw-k1-all (cdr ks) (cons (xa-air-l-cw-k1 (car ks)) acc))))
-
-;; True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
-;; (`list`, `vec`); every other builtin's result kind depends on its name alone.
-(def- xa-air-l-cw-bi-dep-p (bn)
-  (or (equal bn "put") (equal bn "at") (equal bn "list") (equal bn "vec") (equal bn "vec-set")
-      (equal bn "cons") (equal bn "cdr")))
-
-;; Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
-;; nil, so a nil read is a miss). Returns `(kind . ctx)`.
+;; True for builtins whose result kind reads argument kinds/count (`at`/`cons`/`cdr`/`list`/`put`/`vec`/`vec-set`).
+(def- xa-air-l-cw-bi-dep-p ((bn str)) -> bool
+  (let ((n (len bn)))
+    (and (fx>= n 2) (fx<= n 7)
+         (case (byte bn 0) (97 (equal bn "at")) (99 (or (equal bn "cons") (equal bn "cdr"))) (108 (equal bn "list"))
+           (112 (equal bn "put")) (118 (or (equal bn "vec") (equal bn "vec-set"))) (else nil)))))
+;; Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo; returns `(kind . ctx)`.
 (def- xa-air-l-cw-bi-memo (bn ctx)
-  (let ((hit (xa-sb-get-val bn (vec-ref ctx 8))))
-    (if (not (null hit))
-      (cons hit ctx)
-      (let ((k (xa-air-l-cw-bi-kind bn 0 nil)))
-        (cons k (xa-air-l-cw-ctx-set ctx 8 (xa-sb-put bn k (vec-ref ctx 8))))))))
+  (let* ((bm (vec-ref ctx 8)) (hit (get bm bn)))
+    (if (not (null hit)) (cons hit ctx)
+      (let ((k (xa-air-l-cw-bi-kind bn 0 nil))) (cons k (xa-air-l-cw-ctx-set ctx 8 (put bm bn k)))))))
 
 ;; Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
 ;; `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
@@ -1581,24 +1572,21 @@
          (let ((pr (xa-air-l-cw-pop-join vs (car (cdr fr)) 'bot)))
            (xa-air-l-cw-run rem (cons (car pr) (cdr pr)) ctx)))
         ((eq tag 'bi)
-         (let* ((d (cdr fr))
-                (bn (car d))
-                (n (car (cdr d))))
+         (let* ((d (cdr fr)) (bn (car d)) (n (car (cdr d))))
            (if (xa-air-l-cw-bi-dep-p bn)
              (let ((pr (xa-air-l-cw-take vs n nil)))
                (xa-air-l-cw-run rem (cons (xa-air-l-cw-bi-kind bn n (xa-air-l-cw-k1-all (car pr) nil)) (cdr pr)) ctx))
-             (let ((mk (xa-air-l-cw-bi-memo bn ctx)))
-               (xa-air-l-cw-run rem (cons (car mk) (xa-obj-bss-drop vs n)) (cdr mk))))))
+             (let ((hit (get (vec-ref ctx 8) bn)))
+               (if (not (null hit)) (xa-air-l-cw-run rem (cons hit (xa-obj-bss-drop vs n)) ctx)
+                 (let ((mk (xa-air-l-cw-bi-memo bn ctx))) (xa-air-l-cw-run rem (cons (car mk) (xa-obj-bss-drop vs n)) (cdr mk))))))))
         ((eq tag 'bit)
-         (if (xa-air-l-cw-bi-dep-p (nth 1 fr))
-           (let* ((pr (xa-air-l-cw-take vs (fx- (nth 2 fr) 1) nil))
-                  (prev (if (pairp (cdr pr)) (car (cdr pr)) 'none)))
-             (xa-air-l-cw-run rem
-               (cons (xa-air-l-cw-bi-kind (nth 1 fr) (nth 2 fr) (xa-air-l-cw-k1-all (xa-append-fast (car pr) (list prev)) nil))
-                 (xa-obj-bss-drop (cdr pr) 1))
-               ctx))
-           (let ((mk (xa-air-l-cw-bi-memo (nth 1 fr) ctx)))
-             (xa-air-l-cw-run rem (cons (car mk) (xa-obj-bss-drop vs (nth 2 fr))) (cdr mk)))))
+         (let ((bn (nth 1 fr)) (n (nth 2 fr)))
+           (if (xa-air-l-cw-bi-dep-p bn)
+             (let* ((pr (xa-air-l-cw-take vs (fx- n 1) nil)) (prev (if (pairp (cdr pr)) (car (cdr pr)) 'none)))
+               (xa-air-l-cw-run rem (cons (xa-air-l-cw-bi-kind bn n (xa-air-l-cw-k1-all (xa-append-fast (car pr) (list prev)) nil)) (xa-obj-bss-drop (cdr pr) 1)) ctx))
+             (let ((hit (get (vec-ref ctx 8) bn)))
+               (if (not (null hit)) (xa-air-l-cw-run rem (cons hit (xa-obj-bss-drop vs n)) ctx)
+                 (let ((mk (xa-air-l-cw-bi-memo bn ctx))) (xa-air-l-cw-run rem (cons (car mk) (xa-obj-bss-drop vs n)) (cdr mk))))))))
         ((eq tag 'call)
          ;; One read of the callee's inferred kind serves both its result kind and the caller-set update (recording
          ;; proofs never changes `ret-kinds`).
