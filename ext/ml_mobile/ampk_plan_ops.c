@@ -35,10 +35,12 @@ _Static_assert(AMPK_OP_SLOTS <= 8u && ACC_RW <= 3u && SRC_TEN_SLICE <= 3u && AMP
                AMPK_ROLE_MAX < 32u && AMPK_VIEW_COUNT_MAX <= 65536u &&
                (uint64_t)AMPK_BUF_MAX_OPS_PER_PROG * AMPK_OP_SLOTS <= 16384u, "packed bitfield bounds");
 static inline uint64_t align_up64(uint64_t v, uint64_t a) { return (v + a - 1u) & ~(a - 1u); }
-#if defined(__wasm__)
-PLAN_NOINLINE uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
-#else
+#if !defined(__wasm__)
+#define PLAN_STAGE PLAN_NOINLINE
 static inline uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
+#else
+#define PLAN_STAGE static
+PLAN_NOINLINE uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 #endif
 static inline int f32_finite_pos(uint32_t bits) { return bits != 0u && bits < 0x7F800000u; }
 static inline int view_is_tensor(const uint8_t *v) { return (ampk_le32(v + AMPK_V_TARGET) & AMPK_VIEW_TENSOR) != 0u; }
@@ -183,7 +185,8 @@ static int rope_tens(op_desc *d, const op_views *ov, uint32_t s0, uint32_t hd, u
     for (uint32_t k = 0u; k < 2u; k++) { if (!ten_f32(ov, s0 + k, hd / 2u, tmax, 0)) return 0; set_ten_r(d, s0 + k, ov->v[s0 + k], SRC_TEN, tmax); }
     return 1;
 }
-static int decode_op(const uint8_t *o, const uint8_t *v0, const uint8_t *ts, const ampk_prefix_info *pi, uint32_t prog, op_desc *out) {
+PLAN_STAGE int decode_op(const uint8_t *o, const uint8_t *v0, const uint8_t *ts,
+                         const ampk_prefix_info *pi, uint32_t prog, op_desc *out) {
     uint32_t op = ampk_le16(o + AMPK_O_OPCODE), fl = ampk_le16(o + AMPK_O_FLAGS), n = o[AMPK_O_OPERANDS];
     uint32_t f0 = ampk_le32(o + AMPK_O_F32), f1 = ampk_le32(o + AMPK_O_F32 + 4u), p_max = prog == AMPK_PROG_STEP ? M32(AMPK_M_P) : 1u, iv[6];
     op_views ov = {v0, ts, {0}};
@@ -489,7 +492,7 @@ static int check_op_operands(uint32_t i, uint32_t op, const op_desc *desc, work_
     }
     return AMPK_OK;
 }
-static int check_one_op(uint32_t i, work_ctx *wc, prog_df *df) {
+PLAN_STAGE int check_one_op(uint32_t i, work_ctx *wc, prog_df *df) {
     ampk_diag *d = wc->d; const ampk_prefix_info *pi = wc->pi; const uint8_t *o = wc->o0 + 64u * i, *v0 = wc->v0, *ts = wc->ts;
     uint32_t op = ampk_le16(o + AMPK_O_OPCODE), fl = ampk_le16(o + AMPK_O_FLAGS), prog = wc->prog, p_max = wc->p_max, kind = M32(AMPK_M_MODEL_KIND);
     uint64_t per_thread = wc->per_thread;
@@ -569,7 +572,7 @@ PLAN_NOINLINE int check_liveness(work_ctx *wc, int32_t p_lo, int32_t p_hi) {
     }
     return AMPK_OK;
 }
-static int check_one_program(work_ctx *wc, uint32_t prog, uint32_t first, uint32_t count) {
+PLAN_STAGE int check_one_program(work_ctx *wc, uint32_t prog, uint32_t first, uint32_t count) {
     const ampk_prefix_info *pi = wc->pi;
     ampk_diag *d = wc->d;
     uint32_t kind = M32(AMPK_M_MODEL_KIND), layers = M32(AMPK_M_LAYERS), p_max = prog == AMPK_PROG_STEP ? M32(AMPK_M_P) : 1u;
