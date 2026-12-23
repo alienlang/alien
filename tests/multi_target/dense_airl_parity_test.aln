@@ -338,22 +338,19 @@
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#0" "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#1"
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#2" "xa_ir_asm_enc.aln:xa-stream-resolve-rels#0"))
 
-;; Exact pinned set (36 sites) of pre-existing constructors (outside the Lane B scope) that the Stage-0-sim self-compile
+;; Exact pinned set (30 sites) of pre-existing constructors (outside the Lane B scope) that the Stage-0-sim self-compile
 ;; of `src/xa_compiler_all.aln` takes above 256: 23 workload sites (all of `s0-allow-w` but `xa-air-r24-try-disp#0`)
-;; plus 13 self-compile-only RA / verifier / x86-64 / object-writer sites. The observed hit set must EQUAL it.
+;; plus 7 self-compile-only RA / x86-64 / object-writer sites. The observed hit set must EQUAL it.
 (def- s0-allow-s () -> (list str)
   (list "xa_air_ra.aln:xa-air-ra-loop-depths#0" "xa_air_ra.aln:xa-air-ra-loop-depths#1"
         "xa_air_ra_alloc.aln:xa-air-ra-ls-run#0" "xa_air_ra_alloc.aln:xa-air-ra-raw-pressure-maxp#0"
         "xa_air_ra_alloc.aln:xa-air-ra-raw-pressure-maxp#1"
         "xa_air_ra_emit.aln:xa-air-ra-compute-weights-impl-dv-pgo#0"
         "xa_air_ra_live.aln:xa-air-ra-build-intervals-tgt-opt#0" "xa_air_ra_live.aln:xa-air-ra-build-intervals-tgt-opt#1"
-        "xa_air_ra_live.aln:xa-air-ra-cc-roots#0" "xa_air_ra_live.aln:xa-air-ra-cc-roots#1"
-        "xa_air_ra_live.aln:xa-air-ra-cc-roots#2" "xa_air_ra_live.aln:xa-air-ra-liv-preds-pv#0"
+        "xa_air_ra_live.aln:xa-air-ra-cc-roots#0" "xa_air_ra_live.aln:xa-air-ra-liv-preds-pv#0"
         "xa_air_ra_live.aln:xa-air-ra-liv-st-new#0" "xa_air_ra_live.aln:xa-air-ra-rngd-build#0"
         "xa_air_ra_live.aln:xa-air-ra-st-build-loop#0" "xa_air_ra_live.aln:xa-air-ra-xq-context#0"
-        "xa_air_ra_live.aln:xa-air-ra-xq-context#1" "xa_air_verify_b.aln:xa-air-v-p1-run#1"
-        "xa_air_verify_b.aln:xa-air-v-p1-run#2" "xa_air_verify_b.aln:xa-air-v-p1-run#3"
-        "xa_air_verify_b.aln:xa-air-v-p1-run#4" "xa_be_x64_isel_a.aln:xa-be-x64-live-vids#0"
+        "xa_air_ra_live.aln:xa-air-ra-xq-context#1" "xa_be_x64_isel_a.aln:xa-be-x64-live-vids#0"
         "xa_be_x64_isel_c.aln:xa-be-x64-mv-fwd-run#0" "xa_be_x64_isel_c.aln:xa-be-x64-mv-fwd-run#1"
         "xa_be_x64_isel_c.aln:xa-be-x64-mv-fwd-run#2" "xa_be_x64_opts_a2.aln:xa-be-x64-crf-demote-one#0"
         "xa_be_x64_opts_a2.aln:xa-be-x64-drop-dead-blks#0" "xa_be_x64_peep.aln:xa-be-x64-peep-label-info-r2#0"

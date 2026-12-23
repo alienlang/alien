@@ -400,8 +400,13 @@
         (chk (fx= (at br 0) 0) (cat lbl " (Bun)") (at br 2) f1))
       (progn (print (cat "  [SKIP] " lbl " (Bun): bun not found")) f1))))
 
+;; Probe whether `wld` accepts `--no-stack-first` (LLD 22+; older LLD defaults to stack-after-data).
+(def- wld-has-no-stack-first-p ((wld str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list wld "--help") "")))
+    (s/contains (cat (at r 1) (at r 2)) "--no-stack-first")))
+
 ;; Verify static strings + `reloc.DATA` (`bool`/`rt_val_t`) across `-O1`/`-O2`/`-Os` at two linker bases.
-(def- test-d2-reloc-strings ((alien str) (wld str) (wd str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+(def- test-d2-reloc-strings ((alien str) (wld str) (nsf (list str)) (wd str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
   (if (null opts) fail
     (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
            (src (cat wd "/d2_str.aln"))
@@ -413,7 +418,8 @@
                  (cat "d2 --wasm-reloc static strings + reloc.DATA " opt " (0 globals, linking v2, reloc.CODE + reloc.DATA)")
                  (at cr 2) fail))
            (lw1 (cat wd "/d2_str_" tag "_1024.wasm")) (lw2 (cat wd "/d2_str_" tag "_131072.wasm"))
-           (l1 (sh/exec-cmd (list wld "--no-entry" "--export=get_b" "--export=get_b2" "--export=is_pos" "--no-stack-first" "--global-base=1024" obj "-o" lw1) ""))
+           (l1 (sh/exec-cmd (append (list wld "--no-entry" "--export=get_b" "--export=get_b2" "--export=is_pos")
+                              (append nsf (list "--global-base=1024" obj "-o" lw1))) ""))
            (l2 (sh/exec-cmd (list wld "--no-entry" "--export=get_b" "--export=get_b2" "--export=is_pos" "--stack-first" "--global-base=131072" obj "-o" lw2) ""))
            (js "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.get_b(0)!==65||e.get_b(7)!==72||e.get_b2(0)!==110||e.get_b2(4)!==99||e.is_pos(5)!==1||e.is_pos(-3)!==0) process.exit(1);")
            (f2 (if (and (fx= (at l1 0) 0) (fx= (at l2 0) 0))
@@ -421,10 +427,10 @@
                    (run-wasm-js-both lw1 js (cat "d2 static strings + reloc.DATA " opt " @ base=1024"))
                    (run-wasm-js-both lw2 js (cat "d2 static strings + reloc.DATA " opt " @ base=131072")))
                  (chk nil (cat "d2 wasm-ld static strings " opt) (cat (at l1 2) " " (at l2 2)) f1))))
-      (test-d2-reloc-strings alien wld wd (cdr opts) f2))))
+      (test-d2-reloc-strings alien wld nsf wd (cdr opts) f2))))
 
 ;; Stress-test `--wasm-reloc` with C11 40 KiB stack buffer, base=1024 C static array, NULL trap, and 2 Alien `.o` + C11 `.o`.
-(def- test-d2-reloc-multi-and-mem ((alien str) (clang str) (wld str) (wd str) (obj str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+(def- test-d2-reloc-multi-and-mem ((alien str) (clang str) (wld str) (nsf (list str)) (wd str) (obj str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((scs (cat wd "/d2_stk.c")) (sco (cat wd "/d2_stk.o"))
          (_ws (write-file scs
                 (cat "#include <stdint.h>\n"
@@ -456,8 +462,8 @@
                     "--export=c_check_40k_stack" "--export=alien_sum_buf" obj sco "-o" lw-stk) "")
                   (vec 1 "" (at ccr 2))))
          (l-low (if (fx= (at ccr 0) 0)
-                  (sh/exec-cmd (list wld "--no-entry" "--no-stack-first" "--global-base=1024"
-                    "--export=c_check_low_base" "--export=alien_sum_buf" obj sco "-o" lw-low) "")
+                  (sh/exec-cmd (append (list wld "--no-entry")
+                                 (append nsf (list "--global-base=1024" "--export=c_check_low_base" "--export=alien_sum_buf" obj sco "-o" lw-low))) "")
                   (vec 1 "" (at ccr 2))))
          (js-stk "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.c_check_40k_stack()!==63) process.exit(1); let trapped=false; try{e.alien_sum_buf(0,1);}catch(_){trapped=true;} if(!trapped) process.exit(2);")
          (js-low "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.c_check_low_base()!==199) process.exit(1); let trapped=false; try{e.alien_sum_buf(0,1);}catch(_){trapped=true;} if(!trapped) process.exit(2);")
@@ -965,11 +971,12 @@
                       "(export-c \"get_b2\" get-b2 ((i i32)) -> i32)\n"
                       "(export-c \"is_pos\" is-pos ((x i32)) -> bool)\n")))
          (f3b (if (and (fx= (at cr 0) 0) (stringp clang) (stringp wld))
-                (->> f3
-                  (test-d2-reloc-strings alien wld wd '("-O1" "-O2" "-Os"))
-                  (test-d2-reloc-multi-and-mem alien clang wld wd obj)
-                  (test-d2-reloc-r3-matrix alien clang wld wd)
-                  (test-d2-reloc-header-and-onerror alien clang wld wd))
+                (let ((nsf (if (wld-has-no-stack-first-p wld) (list "--no-stack-first") nil)))
+                  (->> f3
+                    (test-d2-reloc-strings alien wld nsf wd '("-O1" "-O2" "-Os"))
+                    (test-d2-reloc-multi-and-mem alien clang wld nsf wd obj)
+                    (test-d2-reloc-r3-matrix alien clang wld wd)
+                    (test-d2-reloc-header-and-onerror alien clang wld wd)))
                 f3))
          (r-nolib (sh/exec-cmd (list alien "--target" "wasm32" "--wasm-embedded" "--wasm-reloc" "-O2" "--file" src "--out-obj" (cat wd "/bad1.o")) ""))
          (r-noemb (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-reloc" "-O2" "--file" src "--out-obj" (cat wd "/bad2.o")) ""))
