@@ -1849,7 +1849,7 @@
            (x16-ok (not (xa-be-a64-peep-x16-ue-p ir1s nil)))
            (stk16-allow (if no-stk16-p 0 (xa-be-a64-peep-stk16-allow-off ir1s 0 0)))
            (cfg (vec (nth 0 info) (nth 1 info) (if raw-mv-p (map) (nth 2 info)) (nth 3 info) sv-m x16-ok stk16-allow))
-           (ir2 (xa-be-a64-peep-run-r6 ir1s cfg safe-slot-min
+           (ir2 (xa-be-a64-peep-run-r6-u ir1s cfg safe-slot-min
                   (xa-be-a64-peep-fpd-env ir1s safe-slot-min) 0
                   nil nil nil nil nil (cons nil nil) nil nil (map) nil))
            (ir2d (xa-be-a64-peep-strip-dead-blks ir2))

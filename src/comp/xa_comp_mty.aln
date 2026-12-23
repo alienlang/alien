@@ -2820,9 +2820,9 @@
 ;; (such as a preceding unrolled loop's hot backedge) never speculatively execute `l.val.bits`/`l.sar 3`.
 ;; `pidx` caches only pre-existing instructions in `b` (never mutated with newly emitted `eads`), so every
 ;; `pidx` entry resides in `b` and strictly dominates all split trampolines of `b` with zero sibling leakage.
-(def- xa-air-uiv2-rw-bref-ex (op (b i64) hname sel-pos sel-nm valtbl blocks idom (tid i64) adds pidx split-p blkidx (nb i64) new-blks taken (eid i64) (nid i64))
+(def- xa-air-uiv2-rw-bref-ex (op (b i64) hname sel-pos sel-nm valtbl blocks idom (tid i64) adds pidx cf-p split-p blkidx (nb i64) new-blks taken (eid i64) (nid i64))
   (if (and (eq (xa-air-v-op-tag op) 'blk-ref) (equal (str (xa-air-v-op-arg1 op)) hname))
-    (let* ((r (xa-air-uiv2-rw-ea (xa-air-v-op-arg2 op) 0 b sel-pos sel-nm valtbl blocks idom tid pidx nil nil))
+    (let* ((r (xa-air-uiv2-rw-ea (xa-air-v-op-arg2 op) 0 b sel-pos sel-nm valtbl blocks idom tid pidx cf-p nil nil))
            (nbref (xa-air-bref (xa-air-v-op-arg1 op) (nth 0 r)))
            (eads (nth 1 r)) (tid1 (nth 2 r)) (pidx1 (nth 3 r)))
       (if (and split-p (pairp eads))
@@ -2835,36 +2835,36 @@
     (list op adds tid nil pidx new-blks taken eid nid)))
 
 ;; Rewrite all `blk-ref` and `sw-arm` terminator operands targeting `hname` for block `b`, splitting critical entry edges.
-(def- xa-air-uiv2-rw-tops-ex (ops (b i64) hname sel-pos sel-nm valtbl blocks idom (tid i64) pidx split-p blkidx (nb i64) acc adds chg new-blks taken (eid i64) (nid i64))
+(def- xa-air-uiv2-rw-tops-ex (ops (b i64) hname sel-pos sel-nm valtbl blocks idom (tid i64) pidx cf-p split-p blkidx (nb i64) acc adds chg new-blks taken (eid i64) (nid i64))
   (if (null ops)
     (list (reverse acc) adds tid chg new-blks taken eid nid)
     (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
       (cond
         ((eq tg 'blk-ref)
-         (let ((r (xa-air-uiv2-rw-bref-ex op b hname sel-pos sel-nm valtbl blocks idom tid adds pidx split-p blkidx nb new-blks taken eid nid)))
-           (xa-air-uiv2-rw-tops-ex (cdr ops) b hname sel-pos sel-nm valtbl blocks idom (nth 2 r) (nth 4 r) split-p blkidx nb
+         (let ((r (xa-air-uiv2-rw-bref-ex op b hname sel-pos sel-nm valtbl blocks idom tid adds pidx cf-p split-p blkidx nb new-blks taken eid nid)))
+           (xa-air-uiv2-rw-tops-ex (cdr ops) b hname sel-pos sel-nm valtbl blocks idom (nth 2 r) (nth 4 r) cf-p split-p blkidx nb
              (cons (nth 0 r) acc) (nth 1 r) (or chg (nth 3 r)) (nth 5 r) (nth 6 r) (nth 7 r) (nth 8 r))))
         ((eq tg 'sw-arm)
-         (let ((r (xa-air-uiv2-rw-bref-ex (nth 2 op) b hname sel-pos sel-nm valtbl blocks idom tid adds pidx split-p blkidx nb new-blks taken eid nid)))
-           (xa-air-uiv2-rw-tops-ex (cdr ops) b hname sel-pos sel-nm valtbl blocks idom (nth 2 r) (nth 4 r) split-p blkidx nb
+         (let ((r (xa-air-uiv2-rw-bref-ex (nth 2 op) b hname sel-pos sel-nm valtbl blocks idom tid adds pidx cf-p split-p blkidx nb new-blks taken eid nid)))
+           (xa-air-uiv2-rw-tops-ex (cdr ops) b hname sel-pos sel-nm valtbl blocks idom (nth 2 r) (nth 4 r) cf-p split-p blkidx nb
              (cons (list 'sw-arm (nth 1 op) (nth 0 r)) acc) (nth 1 r) (or chg (nth 3 r)) (nth 5 r) (nth 6 r) (nth 7 r) (nth 8 r))))
-        (t (xa-air-uiv2-rw-tops-ex (cdr ops) b hname sel-pos sel-nm valtbl blocks idom tid pidx split-p blkidx nb
+        (t (xa-air-uiv2-rw-tops-ex (cdr ops) b hname sel-pos sel-nm valtbl blocks idom tid pidx cf-p split-p blkidx nb
              (cons op acc) adds chg new-blks taken eid nid))))))
 
 ;; Rewrite all incoming edges targeting `hname`, emitting edge-untag pre-insts on jump/backedge blocks and
 ;; splitting multi-target (`br`/`switch`) non-body entry edges onto dedicated `uiv2_edg_*` trampolines.
 ;; Returns `(list add-m tm-m tid new-blks nid-out)` with monotonic suffix cursor `nid-out` for cross-round O(1) naming.
-(def xa-air-uiv2-rw-edges-ex ((blocks vec) (b i64) (nb i64) hname sel-pos sel-nm valtbl idom body-set blkidx (tid i64) add-m tm-m new-blks taken (eid i64) (nid i64))
+(def xa-air-uiv2-rw-edges-ex ((blocks vec) (b i64) (nb i64) hname sel-pos sel-nm valtbl idom body-set blkidx cf-p (tid i64) add-m tm-m new-blks taken (eid i64) (nid i64))
   (if (fx>= b nb)
     (list add-m tm-m tid (reverse new-blks) nid)
     (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk)))
       (if (null tm)
-        (xa-air-uiv2-rw-edges-ex blocks (fx+ b 1) nb hname sel-pos sel-nm valtbl idom body-set blkidx tid add-m tm-m new-blks taken eid nid)
+        (xa-air-uiv2-rw-edges-ex blocks (fx+ b 1) nb hname sel-pos sel-nm valtbl idom body-set blkidx cf-p tid add-m tm-m new-blks taken eid nid)
         (let* ((top (str (xa-air-term-op tm)))
                (split-p (and (not (has body-set b)) (or (equal top "br") (equal top "switch"))
                              (not (xa-air-has-disp-p (xa-air-blk-attrs blk)))))
-               (r (xa-air-uiv2-rw-tops-ex (xa-air-term-args tm) b hname sel-pos sel-nm valtbl blocks idom tid nil split-p blkidx nb nil nil nil new-blks taken eid nid)))
-          (xa-air-uiv2-rw-edges-ex blocks (fx+ b 1) nb hname sel-pos sel-nm valtbl idom body-set blkidx (nth 2 r)
+               (r (xa-air-uiv2-rw-tops-ex (xa-air-term-args tm) b hname sel-pos sel-nm valtbl blocks idom tid nil cf-p split-p blkidx nb nil nil nil new-blks taken eid nid)))
+          (xa-air-uiv2-rw-edges-ex blocks (fx+ b 1) nb hname sel-pos sel-nm valtbl idom body-set blkidx cf-p (nth 2 r)
             (if (null (nth 1 r)) add-m (put add-m b (reverse (nth 1 r))))
             (if (nth 3 r) (put tm-m b (xa-air-mk-term (xa-air-term-op tm) (nth 0 r) (xa-air-term-src tm) (xa-air-term-attrs tm))) tm-m)
             (nth 4 r) (nth 5 r) (nth 6 r) (nth 7 r)))))))
