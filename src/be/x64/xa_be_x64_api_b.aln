@@ -605,9 +605,12 @@
   (xa-be-x64-compile-fn-with-facts-ipra air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx nil))
 ;; As xa-be-x64-compile-fn-with-facts-nhr, also narrowing the clobbers of raw leaf calls to the callee masks in `ipra-m`.
 (def xa-be-x64-compile-fn-with-facts-ipra (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra-m)
+  (xa-be-x64-compile-fn-with-facts-td air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra-m nil))
+(def- xa-be-x64-compile-fn-with-facts-td (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra-m td)
   (let ((wide-site (xa-be-x64-wide-abi-site air-l-fn)))
     (if (null wide-site)
-      (xa-be-x64-compile-fn-ra-sv-td-ipra air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nogc-fns nhr-ctx ipra-m)
+      (xa-be-x64-compile-fn-ra-sv-td-ipra air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
+        td nogc-fns nhr-ctx ipra-m)
       (xa-air-err (cat "x64 SIMD: 256-bit vector crosses a function boundary as "
                     (cat wide-site (cat " in " (str (xa-air-fn-name air-l-fn)))))))))
 ;; Compile one AIR-L function to x86-64 IR, returning an error value (fail closed) when a 256-bit vector would cross
@@ -1901,11 +1904,11 @@
 ;; the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
 ;; caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
 ;; Optional `keep-call-trap-p` (default `nil`) enforces direct call-trap preservation for `"rt_prim_oob"`.
-(def- xa-be-x64-compile-mod-loop-facts-ex (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra keep-call-trap-p acc)
+(def- xa-be-x64-compile-mod-loop-facts-ex (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra keep-call-trap-p td acc)
   (if (null funcs)
     (xa-air-ok (list (reverse acc) cmod))
-    (let ((res (xa-be-x64-compile-fn-with-facts-ipra (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
-                 nogc-fns nhr-ctx (if (null ipra) nil (vec-ref ipra 1)))))
+    (let ((res (xa-be-x64-compile-fn-with-facts-td (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
+                 nogc-fns nhr-ctx (if (null ipra) nil (vec-ref ipra 1)) td)))
       (if (xa-air-err-p res)
         res
         (let* ((payload (cdr res))
@@ -1918,7 +1921,7 @@
           (if e
             (xa-air-err e)
             (xa-be-x64-compile-mod-loop-facts-ex (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
-              nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) keep-call-trap-p
+              nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) keep-call-trap-p td
               (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc))))))))
 ;; Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
 ;; leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
@@ -1929,7 +1932,7 @@
   (let* ((o2-p (xa-cmod-o2-strict-p cmod)) (nhr-ctx (if fast-ra-p nil (xa-be-x64-mk-nhr-ctx-o2 funcs target o2-p))))
     (xa-be-x64-compile-mod-loop-facts-ex funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map
       (xa-pgo-cmod-with-noguard cmod funcs) fast-ra-p check-p target sv-m
-      (xa-be-x64-compute-nogc-fns-o2 funcs o2-p) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx)) nil acc)))
+      (xa-be-x64-compute-nogc-fns-o2 funcs o2-p) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx)) nil nil acc)))
 ;; Compile every function in an AIR-L module sequentially while threading updated cmod intern tables.
 (def xa-be-x64-compile-mod-loop-opts (funcs fn-lbl-map data-map cmod fast-ra-p check-p acc)
   (let ((tfuncs (xa-air-ipa-svnm-tag-fns-x64 funcs fn-lbl-map)))
@@ -1942,6 +1945,7 @@
       (xa-air-err (cat "AIR module verification failed: " (xa-be-x64-join-errs (nth 1 vres))))
       (let* ((dm0 (xa-be-x64-build-data-map-loop (xa-air-mod-data air-l-mod) (map)))
              (dm (if no-rodata-p (put dm0 'xa-fs-no-rodata t) dm0))
+             (td (if (and no-rodata-p (xa-cmod-mt-opts cmod)) (xa-cmod-target-desc cmod) nil))
              (funcs (xa-air-ipa-svnm-tag-fns-x64 (xa-air-mod-funcs air-l-mod) fn-lbl-map))
              (target (xa-air-ra-target-x64))
              (sv-m (xa-be-x64-compute-sv-lbls funcs fn-lbl-map))
@@ -1950,7 +1954,7 @@
         (xa-be-x64-compile-mod-loop-facts-ex funcs (xa-be-x64-fpx-label-map fn-lbl-map) dm
           (xa-pgo-cmod-with-noguard cmod funcs) fast-ra-p check-p target
           sv-m (xa-be-x64-compute-nogc-fns-o2 funcs o2-p) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx))
-          keep-call-trap-p nil)))))
+          keep-call-trap-p td nil)))))
 ;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags.
 (def xa-be-x64-compile-mod-full-opts-ex (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p)
   (xa-be-x64-compile-mod-full-opts-fs air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p nil))

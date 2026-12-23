@@ -124,6 +124,31 @@ The expander ([`xa_air_rt_expand.aln`](../src/air/rt/xa_air_rt_expand.aln)) is a
     `.o`).
   - Neither `/` nor `mod` is ever speculatively evaluated across short-circuit `and`/`or` or `if` branches; positive constant divisors `d > 1` strength-reduce automatically to shifts or `mulh` magic sequences, and range-proven non-negative operands refine to unsigned `l.udiv`/`l.urem` at `-O2` and `-Os`.
 - **Checked 64-bit integer division & remainder (`udiv`, `urem`, `sdiv`, `srem`):** Uniformly trap `bounds` (`rt_prim_oob`, zero `rt_div_zero` undefined symbols) on `divisor == 0` across all targets and on `INT64_MIN / -1` for signed `sdiv`/`srem`, while constant non-zero divisors strength-reduce automatically at `-O2`.
+- **Raw Linux system calls (opt-in):** `(linux-syscall nr [a0 ... a5]) -> i64` accepts an `i64` or `u64`
+  syscall number and up to six `i64`, `u64`, or `(ptr T [mut])` arguments. A pointer is passed as an
+  unchecked address word, and omitted argument registers are zeroed. Use target-specific Linux syscall
+  numbers and layouts. The result is the raw kernel `i64`, including `-errno` (`-4095..-1`), with no libc
+  call or TLS `errno` access. For example, `(linux-syscall 39)` on x86-64 and `(linux-syscall 172)` on
+  AArch64 call `getpid`.
+  - Requires `--allow-syscall` with an explicit `--target x86-64-linux`, `aarch64-linux`,
+    `x86-64-linux-android`, or `aarch64-linux-android`. `*-none` is not Linux. Android app seccomp can deny
+    a call with `SIGSYS`.
+- **Bare-metal scalar system calls (opt-in):** Do not use Linux syscall numbers unless the kernel actually
+  implements that ABI. These forms accept the same scalar number and argument types as `linux-syscall` and
+  return one `i64`.
+  - `(a64-svc0 nr a0 a1 a2 a3)` requires `--target aarch64-none --allow-syscall`. It issues `svc #0` with
+    `nr` in `x8`, arguments in `x0..x3`, and the result in `x0`. It clobbers `x0..x18` and discards
+    secondary IPC results in `x1` and `x2`.
+  - `(x64-syscall0 nr a0 [a1 ... a5])` requires `--target x86-64-none --allow-syscall`. It puts `nr` in
+    `rax` and arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, and `r9`, zero-filling omitted arguments. It
+    clobbers those seven registers plus `rcx` and `r11`, returns `rax`, and discards secondary IPC results
+    in `rdx` and `r8`.
+- **Trust boundary:** None of the three forms is accepted on Apple, WebAssembly, or Win64, in ISR leaves,
+  or by `alien-lean --alien-s`. `--verify-ir` forwards the CLI opt-in and target to the independent
+  verifier, which checks register liveness across the trap. It does not validate service numbers, buffer
+  lengths, pointer validity, or kernel side effects. Callers must use the actual kernel ABI, check results
+  before using returned addresses or handles, and exclude calls that return on a different stack or restore
+  an unrelated context.
 - **Hardware Castagnoli CRC32C (fail-closed CPU-feature baseline):** `(crc32c-u8 crc b)`,
   `(crc32c-u16 crc h)`, `(crc32c-u32 crc w)`, `(crc32c-u64 crc q)` lower directly to SSE4.2 `crc32` /
   ARMv8.1 `crc32c{b,h,w,x}`, and `(crc32c-slice seed s)` runs an inline bounds-checked 8B/4B/2B/1B
@@ -637,22 +662,22 @@ build/alien --lean --alien-s --standalone-leaves --import-prelude \
   --module ExtractedRuntimeLeaves --out /tmp/ExtractedRuntimeLeaves.lean
 ```
 
-### Phase 3 Roadmap Toward Bootstrap-Only C
+### Current Capabilities and Limits
 
-Typed Alien-S is actively expanding so that host runtime, driver, GPU-plan, and mobile-bridge C/C++ helpers can migrate into pure `.aln`, with the long-term goal of reserving C strictly for the Stage-0 bootstrapper ([`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c)).
+Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers in pure `.aln`, keeping C reserved for the Stage-0 bootstrapper ([`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c)).
 
-- **Landed today:** `i64`/`u64` leaves, 7..16 flattened ABI words, checked `(slice u8 [mut])` and
-  `(ptr T [mut])`, `(slice-null? s)`, stack-allocated `local-buf`, `.rodata` constant tables and
+- **Supported in `--alien-s`:** `i64`/`u64` leaves, 7..16 flattened ABI words, checked `(slice u8 [mut])`
+  and `(ptr T [mut])`, `(slice-null? s)`, stack-allocated `local-buf`, `.rodata` constant tables and
   `(bytes ...)`, `struct-layout`, acyclic `call-leaf`, signed `/` and `mod` + checked
   `udiv`/`urem`/`sdiv`/`srem`, hardware `crc32c*`, `secure-wipe!`, checked MMIO + fences + 32/64-bit
   atomics + `(attrs isr)`, opt-in `--allow-fp-simd` (`f32`/`f64`/`v128`) across
-  x86-64/AArch64/`wasm32-none`, `--emit-header` / `--header-size-t` / `--hidden`, `--verify-ir` (which
-  invokes `alien-ir-verify --strict-unpriv` internally on native targets), and direct `alien-lean --alien-s`
-  Lean 4 extraction.
-- **Active Phase 3 workstreams (in progress, not yet landed in `--alien-s`):**
+  x86-64/AArch64/`wasm32-none`, opt-in `--allow-syscall` (`linux-syscall` on Linux/Android, `a64-svc0` on
+  `aarch64-none`, `x64-syscall0` on `x86-64-none`), `--emit-header` / `--header-size-t` / `--hidden`,
+  `--verify-ir` (which invokes `alien-ir-verify --strict-unpriv` internally on native targets), and direct
+  `alien-lean --alien-s` Lean 4 extraction.
+- **Not yet supported in `--alien-s`:**
   - External C/host function declarations and indirect function-pointer calls (`extern-fn` / `call-indirect`) inside Typed Alien-S modules.
   - Writable `.bss` / `.data` module-static buffers and globals alongside existing `.rodata` tables.
   - Wider SIMD and low-precision lanes (`v256`/`v512`, `f16`/`bf16`, NEON `SDOT`) beyond portable 128-bit `v128`.
-  - Opt-in `--allow-syscall` lowering for direct OS/kernel system-call leaves.
   - Cross-module Typed Alien-S imports, multi-return values, and bounded recursion (bounded recursion is unsupported today, and `alien-ir-verify --verify-wasm-fs --allow-bounded-recursion` fails closed).
   - Expanded `--allow-priv-isa` interrupt-handler and bare-metal boot intrinsics.

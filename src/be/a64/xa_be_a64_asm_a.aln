@@ -2063,7 +2063,8 @@
        (xa-be-a64-peep-fpd-set (nth 2 ins) esc fpd))
       ((ldp-off ldp-post) (xa-be-a64-peep-fpd-set (nth 2 ins) esc (xa-be-a64-peep-fpd-set (nth 1 ins) esc fpd)))
       ((bl blr hvc smc) (if esc (fxor fpd 262143) (fxxor fpd (fxand fpd 262143))))
-      (svc (xa-be-a64-peep-fpd-set 0 esc fpd))
+      (svc (let ((km (if (and (pairp (cdr (cdr ins))) (eq (nth 2 ins) 'a64-svc0)) 524287 319)))
+             (if esc (fxor fpd km) (fxand fpd (fxxor km 536870911)))))
       ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q stur-q
         stlr-x stlr-w stlr-h stlr-b str-rx str-rw str-rh str-rb str-rd str-rs str-rq
         stp-off stp-pre stp-d-off stp-q-off
@@ -2122,6 +2123,7 @@
     ((adr-str-x msr-tpidr msr-sysreg) (xa-be-a64-peep-fpd-src-p (nth 1 ins) fpd))
     ((fmov-dx fmov-sx scvtf-dx) (xa-be-a64-peep-fpd-src-p (nth 2 ins) fpd))
     (v-dup-gpr (xa-be-a64-peep-fpd-src-p (nth 3 ins) fpd))
+    (svc (not (fx= (fxand fpd (if (and (pairp (cdr (cdr ins))) (eq (nth 2 ins) 'a64-svc0)) 271 319)) 0)))
     (else nil)))
 
 ;; Collects the labels whose address is taken (`adr-lbl`, `adr-lbl-add`, `u64-lbl`, `addr`): indirect-entry points.

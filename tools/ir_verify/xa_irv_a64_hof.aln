@@ -753,7 +753,7 @@
      (let* ((disp-k (xav-a64-sa-has-disp-adr (nth 0 cfg) 0 (vec-len (nth 0 cfg)) 0))
             (fctx-n (vec (nth 0 cfg) (nth 3 cfg) sums clo-gen ret-m clo-stin 0 clo-astin (at wmeta 0)
                       (fxor fn-fl 12) clo-cs (cons (nth 4 cfg) (at (nth 5 cfg) 0)) (at wmeta 5) nil
-                      clo-rno clo-oc disp-k e-caoc e-cag fn-sclo nil))
+                      clo-rno clo-oc disp-k e-caoc e-cag fn-sclo nil (if (fx>= (vec-len wmeta) 15) (at wmeta 14) nil)))
             (pn (xav-a64-sa-run-pass cfg fctx-n 4504149450301441 2147745824 0 0 0 0 0 0
                   (xav-a64-spm-pack 536870912 0 31 0 31) 576460751498117120 nil)))
        (and (not (fx= (fxand (at pn 1) 255) 0)) (not (fx= (fxand (at pn 8) 1099511627776) 0)))))))
@@ -776,7 +776,7 @@
        (let* ((disp-k (xav-a64-sa-has-disp-adr (nth 0 cfg) 0 (vec-len (nth 0 cfg)) 0))
               (fctx-n (vec (nth 0 cfg) (nth 3 cfg) sums clo-gen ret-m clo-stin 0 clo-astin (at wmeta 0)
                         (fxor fn-fl 12) clo-cs (cons (nth 4 cfg) (at (nth 5 cfg) 0)) (at wmeta 5) nil
-                        clo-rno clo-oc disp-k e-caoc e-cag fn-sclo clo-nrsh))
+                        clo-rno clo-oc disp-k e-caoc e-cag fn-sclo clo-nrsh (if (fx>= (vec-len wmeta) 15) (at wmeta 14) nil)))
               (pn (xav-a64-sa-run-pass cfg fctx-n 4504149450301441 2147745824 0 0 0 0 0 0
                     (xav-a64-spm-pack 536870912 0 31 0 31) 576460751498117120 nil))
               (nt5-m (fxand st-m (fxor (fxand st-m 768) (fxand (at pn 5) 255)))))
@@ -798,7 +798,7 @@
 
 ;; Tail finalizer of `xav-a64-step-inst`: updates `consts` (including `xtry` and OTel), `sa`, `fsa`, and post-call state.
 (def xav-a64-step-inst-fin ((op sym) (ins list) (st vec) (wmask i64) (w30 i64) (is-call bool) (nonst-gpr bool)
-                            (pure-alu bool) (csa i64) (idx i64) (ctx vec) (nsp i64) (nfr bool) (nfps bool) (nfpo i64)
+                            (pure-alu bool) (csa i64) (idx i64) (ctx vec) (fn-name str) (nsp i64) (nfr bool) (nfps bool) (nfpo i64)
                             (ndirty i64) (nsaves xai-int-int-map) (nub xai-int-int-map) (num i64) (nhp-pre xai-int-int-map)
                             (hp-cand i64) (nhp-rem i64) (clo-m i64) (clofn-m i64) (nconsts1 xai-int-int-map)
                             (ntc xai-int-int-map) (nstk xai-int-int-map) (nunk i64) (nctop i64) (nccand i64)
@@ -831,10 +831,12 @@
                 (t (let ((nsa0 (xav-a64-step-sa ins st wmask csa
                                  (or (and (or (eq op 'ldr-rb) (eq op 'ldr-rx) (eq op 'ldr-rw) (eq op 'ldr-rh))
                                           (xav-a64-ro-load-ok-p ins (get-or (at st 13) (xav-i2 ins) 0) (at st 6) (at st 7)))
-                                     (xav-a64-main-vec-len-ld-p op ins st ctx idx)))))
+                                     (xav-a64-main-vec-len-ld-p op ins st ctx idx)
+                                     (xav-a64-s-clean-load-p op ins st ctx fn-name)))))
                      (xav-a64-vlen-call-cleanse-sa op ins st ctx idx nsa0)))))
          (nfsa (if (and sa-zero (or (not (fx= w30 0)) (fx= lw 0)))
                  0 (xav-a64-step-fsa ins st csa)))
+         (nsys (xav-a64-step-sys-d op ins st wmask is-call ctx))
          (nst0 (xav-a64-mk-st nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre
                  hp-cand nhp-rem clo-m clofn-m nconsts ntc nstk nunk nctop nccand ncrec f2b nx9s
                  (if (fx= ncd 0) nelig (fxand nelig (fxxor ncd 2147483647))) neslots ntcf
@@ -846,7 +848,7 @@
                    0 (xav-a64-step-fuel ins st wmask))
                  (if (and (fx= (at st 30) 0) (not (eq op 'mov-rr)) (not (eq op 'ldur-x)))
                    0 (xav-a64-step-env ins st wmask clofn-m))
-                 (at st 31) nus ncd)))
+                 (at st 31) nus ncd nsys)))
     (values t
       (if (and (fx= (at st 31) 0)
                (or (and nonst-gpr (or (fx= (map-len (at st 23)) 0)
@@ -888,7 +890,7 @@
                     (clr (if both-p 18 16)))
                (if (or (fx= (fxand ov clr) 0) (and (not both-p) (not (fx= (fxand ov 32) 0))))
                  st
-                 (let ((nv (fxand ov (fxxor clr 63))))
+                 (let ((nv (fxand ov (fxxor clr 127))))
                    (put (xav-a64-st-clone st) 23 (if (fx= nv 0) (del es w) (put es w nv))))))
              st)))))))
 

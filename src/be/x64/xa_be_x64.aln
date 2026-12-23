@@ -1801,7 +1801,7 @@
         ((and (fx= ukind 2) (pairp (cdr raw-args)) (not (eq (xa-air-v-op-tag (cadr raw-args)) 'imm-i))) '("rcx"))
         ((or (fx= ukind 3) (fx= ukind 6)) '("rax"))
         ((fx= ukind 4) '("rdi" "rsi" "rdx" "rcx"))
-        ((fx= ukind 5) '("rax" "rcx" "r11" "rdi" "rsi" "rdx" "r10" "r8" "r9"))
+        ((fx= ukind 5) '("rax" "rcx" "r11" "rdi" "rsi" "rdx" "r10" "r8" "r9" "flags"))
         (t nil)))))
 ;; True when `flm` (`fn-lbl-map`) enables trusted x86-64 BMI1+BMI2 lowering (`shlx`/`shrx`/`sarx`/`bzhi`/`tzcnt`).
 (def xa-be-x64-bmi2-enabled-p (flm) -> bool

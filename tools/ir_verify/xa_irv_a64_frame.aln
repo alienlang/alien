@@ -287,7 +287,7 @@
     ((has tc-ptrs base) (values t (get tc-ptrs base)))
     (t (values nil 0))))
 
-;; Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
+;; Verify heap/TC (`x26`, `x27`, `x28`) and platform (`x18`) writes, excluding bare SVC's implicit x18 clobber. Return
 ;; `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
 (def- xav-a64-check-reserved-writes ((ins list) (st vec) (wmask i64) (strict-p bool)
                                      (fn-name str) (idx i64)) -> (values str i64)
@@ -297,7 +297,7 @@
         (tc-ptrs (at st 14))
         (flags (at st 20)))
     (cond
-      ((not (fx= (fxand wmask (xav-bit 18)) 0))
+      ((and (not (eq op 'svc)) (not (fx= (fxand wmask (xav-bit 18)) 0)))
        (values (cat fn-name "@" (str idx) ": forbidden write to platform register x18") 0))
       ((not (fx= (fxand wmask (xav-bit 28)) 0))
        (values (cat fn-name "@" (str idx) ": forbidden modification of TC register x28") 0))
@@ -427,14 +427,14 @@
                ((xav-us-hit-p (at st 32) boff end)
                 (cat fn-name "@" (str idx) ": staged-array footprint [" (str boff) ".." (str end)
                      ") contains unwritten stack bytes for " tgt))
-               ((xav-a64-word-bit-overlap-p (at st 23) boff end 12)
+               ((xav-a64-word-bit-overlap-p (at st 23) boff end 76)
                 (cat fn-name "@" (str idx) ": staged-array footprint [" (str boff) ".." (str end)
                      ") contains dead scratch spill for " tgt))
                (t "")))))))))
 
 ;; Format the diagnostic for passing a pointer or call-clobbered dead register in `bad` (`x0..x30`) to `tgt`.
 (def- xav-a64-arg-bad-msg ((bad i64) (pm-ptr i64) (tgt str) (fn-name str) (idx i64)) -> str
-  (let ((r (xav-first-bit-loop bad 0)))
+  (let ((r (xav-a64-first-bit bad 0)))
     (cat fn-name "@" (str idx) ": "
          (if (not (fx= (fxand pm-ptr (xav-bit r)) 0))
            "frame/stack/TC pointer passed in x"
