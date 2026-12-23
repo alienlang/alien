@@ -102,7 +102,7 @@
 
 ;; Plan input element counts used by the rewrite cases.
 (def- case-nels () -> (list any)
-  (list (cons "p:2" 32) (cons "p:5" 32) (cons "p:6" 31)))
+  (list (cons "p:1" 128) (cons "p:2" 32) (cons "p:5" 32) (cons "p:6" 31)))
 
 ;; Runs one rewrite case and checks lines, outputs and fusion counts.
 (def- rw-case ((label str) (lines (list str)) (outs (list i64)) (want (list str)) (want-outs (list i64))
@@ -152,6 +152,8 @@
                    "EW_BINARY add r:0 p:2") '(3))
     (funcall same "bgradb: wrong axis" (list "GEMM p:0 p:1 4 8 16 0 0" "REDUCE_AXIS sum p:1 16 8 1") '(0 1))
     (funcall same "bgradb: max reduce" (list "GEMM p:0 p:1 4 8 16 0 0" "REDUCE_AXIS max p:1 1 16 8") '(0 1))
+    (funcall same "bgradb: reduced B numel unknown" (list "GEMM p:1 p:0 4 8 16 0 0" "REDUCE_AXIS sum p:0 1 16 8") '(0 1))
+    (funcall same "bgradb: reduced B numel 32 != K * N" (list "GEMM p:0 p:2 4 8 16 0 0" "REDUCE_AXIS sum p:2 1 16 8") '(0 1))
     (funcall same "bgradb: A defined after the reduce"
              (list "REDUCE_AXIS sum p:1 1 16 8" "EW_UNARY exp p:0" "GEMM r:1 p:1 4 8 16 0 0") '(0 2))
     (funcall same "bgradb: TOPK barrier"
@@ -322,7 +324,7 @@
          (y1 (car (run-lines! cpu 3 (pdf/pdfused-out-regs f) (pdf/pdfused-lines f) (list a b c))))
          (borig (list (cat "GEMM p:0 p:1 " (str m) " " (str n) " " (str k) " 1 0") (cat "REDUCE_AXIS sum p:1 1 " (str k) " " (str n))))
          (bdts (list (cons "p:0" "f32") (cons "p:1" "f32")))
-         (bf (pdf/fuse-acc-bgrad-lines borig '(0 1) bdts nil t t nil nil))
+         (bf (pdf/fuse-acc-bgrad-lines borig '(0 1) bdts (list (cons "p:1" (fx* k n))) t t nil nil))
          (a2 (mh/up! cpu 'f32 (rnd 4 (fx* m k) 0.5)))
          (r0 (run-lines! cpu 2 '(0 1) borig (list a2 b)))
          (r1 (run-lines! cpu 2 (pdf/pdfused-out-regs bf) (pdf/pdfused-lines bf) (list a2 b))))

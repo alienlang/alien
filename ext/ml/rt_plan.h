@@ -651,7 +651,7 @@ _Static_assert(CF_INPUT == 0 && CF_LITERAL == 1 && CF_SUM == 2 && CF_ADD == 3 &&
 _Static_assert(RT_LT_NONE == 1 && RT_LT_RELU == 2 && RT_LT_BIAS == 4 && RT_LT_RELU_BIAS == 6 &&
                RT_LT_GELU == 32 && RT_LT_GELU_BIAS == 36 && RT_LT_RELU_AUX_BIAS == 134 &&
                RT_LT_DRELU_BGRAD == 152 && RT_LT_GELU_AUX_BIAS == 164 && RT_LT_DGELU_BGRAD == 208 &&
-               RT_LT_BGRADB == 256 && RT_LT_SILU == 65537 && RT_LT_SILU_BIAS == 65540,
+               RT_LT_BGRADB == 256 && RT_LT_BGRADA == 512 && RT_LT_SILU == 65537 && RT_LT_SILU_BIAS == 65540,
                "LtEpilogue enum");
 _Static_assert(RT_OPTIM_STATE_LANES == 64 && RT_OPTIM_MAX_STATES == 64 &&
                RT_OPTIM_F_USE_NORM == 1u && RT_OPTIM_F_USE_SCALER == 2u && RT_OPTIM_F_DECOUPLED == 4u &&
@@ -1708,7 +1708,7 @@ static bool rt_plan_exec_alloc(RtState *st, const RtPlanOp *op, uint64_t *out_h,
 
 
 /* CR10-W1 / CR12-W2 begin */
-/* Parses "LT_GEMM ep A B bias|none M N K ta tb [odt]" (forward epilogues + bgradb),
+/* Parses "LT_GEMM ep A B bias|none M N K ta tb [odt]" (forward epilogues + bgradb / bgrada),
  * "LT_GEMM drelu_bgrad A B dbias aux M N K ta tb [odt]", and
  * "LT_GEMM_ACC ep A B bias|none C_in M N K ta tb [odt]" (forward epilogues, beta=1.0). */
 /* CR10-W1 / CR12-W2: LT_GEMM / LT_GEMM_ACC parsed by w6p_parse_lt_gemm via w6p_parse_op_line. */
@@ -1727,7 +1727,7 @@ static inline void rt_plan_lt_store(RtSlot *s, int64_t i, float x) {
     else ((float *)s->host_ptr)[i] = x;
 }
 
-/* Exact CPU reference of POP_LT_GEMM / LT_GEMM_ACC (forward epilogues, optional C_in, bgradb, drelu_bgrad). */
+/* Exact CPU reference of POP_LT_GEMM / LT_GEMM_ACC (forward epilogues, optional C_in, bgradb, bgrada, drelu_bgrad). */
 static bool rt_plan_lt_gemm_cpu(RtState *st, RtLtEpilogue ep, const RtSlot *a, const RtSlot *b,
                                 RtSlot *bias, const RtSlot *c_in, const RtSlot *aux,
                                 RtDtype odt, int64_t M, int64_t N, int64_t K, bool ta, bool tb,
@@ -1754,6 +1754,11 @@ static bool rt_plan_lt_gemm_cpu(RtState *st, RtLtEpilogue ep, const RtSlot *a, c
     bool is_bgrad = lio[12] != 0;
     int oslot = rt_alloc_slot_ex(st, odt, mn, false, out_h, errbuf, errsz);
     if (oslot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[oslot];
+    if (is_bgrad && rt_slots_overlap(out, bias)) { /* A / B / aux byte-range aliases: w6v_lt_gemm_cpu_check */
+        rt_free_slot_idx(st, oslot); *out_h = 0;
+        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "LT_GEMM output aliases bias");
+    }
     uint64_t g_h = 0;
     if (!rt_gemm2_op(st, a, b, M, N, K, ta, tb, &g_h, errcode, errbuf, errsz)) {
         rt_free_slot_idx(st, oslot);
@@ -1761,17 +1766,18 @@ static bool rt_plan_lt_gemm_cpu(RtState *st, RtLtEpilogue ep, const RtSlot *a, c
         return false;
     }
     const RtSlot *g = &st->slots[rt_handle_slot(g_h)];
-    RtSlot *out = &st->slots[oslot];
     if (is_bgrad) {
         int32_t bsl = rt_plan_slot_idx(st, bias);
         if (bsl >= 0) rt_wpack_invalidate_slot(st, rt_make_handle(bsl, bias->gen), bias->host_ptr);
     }
-    if (ep == RT_LT_BGRADB) {
+    if (ep == RT_LT_BGRADB || ep == RT_LT_BGRADA) { /* dbias[o] = sum_k op(B)[k, o] (N) or op(A)[o, k] (M) */
+        bool is_a = ep == RT_LT_BGRADA, rows = is_a ? !ta : tb;
+        int64_t bl = is_a ? M : N;
         for (int64_t i = 0; i < mn; ++i) rt_plan_lt_store(out, i, rt_plan_lt_widen(g, i));
-        for (int64_t c = 0; c < N; ++c) {
+        for (int64_t o = 0; o < bl; ++o) {
             float acc = 0.0f;
-            for (int64_t k = 0; k < K; ++k) acc += rt_plan_lt_widen(b, tb ? c * K + k : k * N + c);
-            rt_plan_lt_store(bias, c, acc);
+            for (int64_t k = 0; k < K; ++k) acc += rt_plan_lt_widen(is_a ? a : b, rows ? o * K + k : k * bl + o);
+            rt_plan_lt_store(bias, o, acc);
         }
     } else if (ep == RT_LT_DRELU_BGRAD) {
         const uint8_t *mask = (const uint8_t *)aux->host_ptr;
@@ -3340,9 +3346,10 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
         case POP_QUANT_MATMUL: return rt_op_quant_matmul(st, (uint32_t)d[3], s[0], s[1], s[2], s[3], s[4], d[0], d[1], d[2], op->dtype, E_OUT);
         case POP_LT_GEMM: {
             RtLtEpilogue ep = (RtLtEpilogue)d[5];
+            bool bext = op->refs[2].kind != REF_REG || (s[2] && s[2]->is_view);
             bool ok = st->is_cuda
                 ? rt_cuda_op_lt_gemm(st, ep, (int)d[6], op->dtype, s[0], s[1], s[2], s[3], s[4], d[7] != 0,
-                                     d[0], d[1], d[2], d[3] != 0, d[4] != 0, op->lt_route, op->dscratch, E_OUT)
+                                     d[0], d[1], d[2], d[3] != 0, d[4] != 0, bext, op->lt_route, op->dscratch, E_OUT)
                 : rt_plan_lt_gemm_cpu(st, ep, s[0], s[1], s[2], s[3], s[4], d[7] ? op->dtype : s[0]->dtype,
                                       d[0], d[1], d[2], d[3] != 0, d[4] != 0, E_OUT);
             if (ok) NOTE_MUT();

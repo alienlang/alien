@@ -12,7 +12,7 @@
           lt-gemm-bias-relu-aux! lt-gemm-bias-gelu-aux!
           lt-gemm-acc-prepare! lt-gemm-acc! lt-gemm-acc-bias!
           lt-gemm-acc-bias-relu! lt-gemm-acc-bias-gelu!
-          lt-gemm-bgradb! lt-gemm-drelu-bgrad! lt-gemm-dgelu-bgrad!)
+          lt-gemm-bgradb! lt-gemm-bgrada! lt-gemm-drelu-bgrad! lt-gemm-dgelu-bgrad!)
 
   ;; Sends a GEMM command and checks that the empty success reply matches its request.
   (def- lt-rpc! ((sess rt/RtSession) (verb str) (ep str) (a i64) (b i64) (d i64)
@@ -32,15 +32,16 @@
             (t (cons 'err (cat "cuBLASLt RPC: unexpected response for " rid " got " resp))))))))
 
   ;; Prepares a cache entry without writing outputs. Tuning may read inputs and wait on the stream.
-  ;; Pass initialized inputs and 0 for unused bias and aux slots.
+  ;; Pass initialized inputs and 0 for unused bias and aux slots. ep may carry a "_tf32" suffix (e.g. "bgrada_tf32").
   (def lt-gemm-prepare! ((sess rt/RtSession) (ep str) (a i64) (b i64) (d i64)
                        (m i64) (n i64) (k i64) (ta bool) (tb bool) (bias i64) (aux i64))
     -> (pair sym any) (!io !net !try)
-    (if (or (equal ep "none") (equal ep "bias") (equal ep "relu_bias")
-            (equal ep "relu_aux_bias") (equal ep "gelu_bias") (equal ep "gelu_aux_bias")
-            (equal ep "bgradb") (equal ep "drelu_bgrad") (equal ep "dgelu_bgrad"))
-      (lt-rpc! sess "LT_GEMM_PREPARE" ep a b d m n k ta tb bias aux)
-      (cons 'err "lt-gemm-prepare!: invalid epilogue")))
+    (let ((e (if (s/ends-with ep "_tf32") (sub ep 0 (fx- (len ep) 5)) ep)))
+      (if (or (equal e "none") (equal e "bias") (equal e "relu_bias")
+              (equal e "relu_aux_bias") (equal e "gelu_bias") (equal e "gelu_aux_bias")
+              (equal e "bgradb") (equal e "bgrada") (equal e "drelu_bgrad") (equal e "dgelu_bgrad"))
+        (lt-rpc! sess "LT_GEMM_PREPARE" ep a b d m n k ta tb bias aux)
+        (cons 'err "lt-gemm-prepare!: invalid epilogue"))))
 
   ;; Writes the matrix product into a preallocated D slot.
   (def lt-gemm! ((sess rt/RtSession) (a i64) (b i64) (d i64)
@@ -83,6 +84,13 @@
                       (m i64) (n i64) (k i64) (ta bool) (tb bool) (dbias i64))
     -> (pair sym any) (!io !net !try)
     (lt-rpc! sess "LT_GEMM" "bgradb" a b d m n k ta tb dbias 0))
+
+  ;; Writes the product and reduces op(A) over its K columns into length-M dbias.
+  ;; With ta clear, a stream-ordered layout conversion precedes the fused GEMM (Lt BGRADB needs transb = T).
+  (def lt-gemm-bgrada! ((sess rt/RtSession) (a i64) (b i64) (d i64)
+                      (m i64) (n i64) (k i64) (ta bool) (tb bool) (dbias i64))
+    -> (pair sym any) (!io !net !try)
+    (lt-rpc! sess "LT_GEMM" "bgrada" a b d m n k ta tb dbias 0))
 
   ;; Applies the saved ReLU mask to the product and reduces over output rows into dbias.
   (def lt-gemm-drelu-bgrad! ((sess rt/RtSession) (a i64) (b i64) (d i64)
