@@ -11,7 +11,7 @@
 #include "rt_cuda_topk_fast.h" /* CR7-W2 */
 
 /* Built-in PTX 7.0 GPU plan op kernels (sm_80+, 0 spills, stream-ordered & CUDA-Graph-safe):
- * 9 single-table ops + 3 batched multi-table ops (emb_bag_multi, emb_bag_bwd_multi, rwad_multi).
+ * Single-table and batched multi-table ops.
  * Emitted into rt_cuda_plan_ops_ptx.h from ext/ml/kernels/emit_plan_ops*.aln. */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_plan_ops_ptx.h"
@@ -1687,25 +1687,23 @@ static bool rt_cuda_copy_many(RtState *st, const RtCudaCopy *c, int n, bool allo
     return true;
 }
 
-/* Batched multi-table EmbeddingBag fwd/bwd + RowwiseAdagrad CUDA launchers & CPU refs. */
-__attribute__((unused))
-static bool rt_cuda_plan_multi_get_fns(RtState *st, CUfunction *fwd, CUfunction *bwd, CUfunction *rwad,
-                                       char *ec, char *eb, size_t esz) {
+extern int64_t w5a_cp_emb_atom_mode(const uint8_t *d, int64_t dl, int64_t k, int64_t det);
+extern int64_t w5a_cp_emb_blk(const uint8_t *d, int64_t dl, int64_t k, int64_t mode, uint8_t *b, int64_t bl);
+
+/* Load both backward modes before graph capture, without adding single-table cold-start lookups. */
+static inline bool rt_cuda_plan_ops_ready(RtState *st, char *ec, char *eb, size_t esz) {
     if (!rt_cuda_ensure_plan_ops_mod(st, ec, eb, esz)) return false;
-    CUmodule mod = st->cu.plan_ops_mod;
-    if (fwd && !*fwd && st->cu.cuModuleGetFunction(fwd, mod, "alien_plan_emb_bag_multi_f32") != CUDA_SUCCESS)
-        return rt_cuda_plan_err(ec, eb, esz, "ERR_CUDA", "cuModuleGetFunction(emb_bag_multi) failed");
-    if (bwd && !*bwd && st->cu.cuModuleGetFunction(bwd, mod, "alien_plan_emb_bag_bwd_multi_f32") != CUDA_SUCCESS)
-        return rt_cuda_plan_err(ec, eb, esz, "ERR_CUDA", "cuModuleGetFunction(emb_bag_bwd_multi) failed");
-    if (rwad && !*rwad && st->cu.cuModuleGetFunction(rwad, mod, "alien_plan_rwad_multi_f32") != CUDA_SUCCESS)
-        return rt_cuda_plan_err(ec, eb, esz, "ERR_CUDA", "cuModuleGetFunction(rwad_multi) failed");
+    if (st->cu.fn_plan_rwad_multi) return true;
+    CUmodule mod = st->cu.plan_ops_mod; CUfunction ready;
+    if (st->cu.cuModuleGetFunction(&st->cu.fn_plan_emb_bag_multi, mod, "alien_plan_emb_bag_multi_f32") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&st->cu.fn_plan_emb_bag_bwd_multi, mod, "alien_plan_emb_bag_bwd_multi_f32") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&st->cu.fn_plan_emb_bag_bwd_atom, mod, "alien_plan_emb_bag_bwd_atom_f32") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&ready, mod, "alien_plan_rwad_multi_f32") != CUDA_SUCCESS)
+        return rt_cuda_plan_err(ec, eb, esz, "ERR_CUDA", "cuModuleGetFunction(plan multi) failed");
+    st->cu.fn_plan_rwad_multi = ready;
     return true;
 }
 
-static inline bool rt_cuda_plan_ops_ready(RtState *st, char *ec, char *eb, size_t esz) {
-    return rt_cuda_plan_multi_get_fns(st, &st->cu.fn_plan_emb_bag_multi, &st->cu.fn_plan_emb_bag_bwd_multi,
-                                      &st->cu.fn_plan_rwad_multi, ec, eb, esz);
-}
 static inline int rt_plan_emb_dt_code(RtDtype dt) { return dt == DT_F32 ? 0 : dt == DT_F16 ? 1 : dt == DT_BF16 ? 2 : -1; }
 /* Takes the one-shot CUDA Graph arena binding when (dt, nbytes) match; any allocation clears it. */
 static inline bool rt_cuda_arena_take(RtState *st, RtDtype dt, size_t nb, CUdeviceptr *p) {
@@ -1713,25 +1711,6 @@ static inline bool rt_cuda_arena_take(RtState *st, RtDtype dt, size_t nb, CUdevi
     if (hit) { *p = st->cuda_arena_bind_ptr; st->arena_slot_reuses++; }
     st->cuda_arena_bind_ptr = 0; st->cuda_arena_bind_nbytes = 0;
     return hit;
-}
-
-__attribute__((unused))
-static bool rt_plan_emb_multi_build_blk(const RtPlanEmbMultiDesc *d, int K, bool is_bwd,
-                                        uint64_t *blk, uint32_t *out_nblk, uint32_t *out_gy) {
-    if (!out_nblk || K < 0) return false;
-    uint64_t info[2] = { 0 };
-    int64_t dlen = K > 0 ? (int64_t)K * (int64_t)sizeof(*d) : 0;
-    if (w7_po_emb_multi_build_blk((const uint8_t *)d, dlen, K, is_bwd ? 1 : 0, NULL, 0,
-                                  (uint8_t *)info, (int64_t)sizeof(info)) != 1)
-        return false;
-    if (blk && info[0] > 0 &&
-        w7_po_emb_multi_build_blk((const uint8_t *)d, dlen, K, is_bwd ? 1 : 0,
-                                  (uint8_t *)blk, (int64_t)(info[0] * sizeof(uint64_t)),
-                                  (uint8_t *)info, (int64_t)sizeof(info)) != 1)
-        return false;
-    *out_nblk = (uint32_t)info[0];
-    if (out_gy) *out_gy = (uint32_t)info[1];
-    return true;
 }
 
 __attribute__((unused))
@@ -1753,12 +1732,10 @@ static bool rt_plan_rwad_multi_build_blk(const RtPlanRwadMultiDesc *d, int K, ui
 
 __attribute__((unused))
 static bool rt_cuda_launch_emb_bag_multi_dev(RtState *st, CUfunction fn, CUdeviceptr d_desc, CUdeviceptr d_blk,
-                                             uint32_t nblk, uint32_t gy, bool is_bwd,
-                                             char *ec, char *eb, size_t esz) {
-    if (nblk == 0 || (!is_bwd && gy == 0)) return true;
-    void *params[3] = { &d_desc, &d_blk, &nblk };
-    return rt_pr_launch(st, fn, nblk, is_bwd ? 1u : gy, 1u, 64u, 1u, 0u, params,
-                        is_bwd ? "emb_bag_bwd_multi" : "emb_bag_multi", ec, eb, esz);
+                                             uint32_t nblk, uint32_t p2, char *ec, char *eb, size_t esz) {
+    if (nblk == 0) return true;
+    void *params[3] = { &d_desc, &d_blk, &p2 };
+    return rt_pr_launch(st, fn, nblk, 1u, 1u, 64u, 1u, 0u, params, "emb_bag_multi", ec, eb, esz);
 }
 
 __attribute__((unused))

@@ -3,7 +3,7 @@
 ;;;
 ;;; Gates:
 ;;;   1. Pure-Alien emitter purity (--caps none) and check-pure-aln-gpu --check (0 violations).
-;;;   2. PTX emission via emit_ml_ptx --only plan-ops, verify-cabi-ptx (3 multi entries, 0 .local),
+;;;   2. PTX emission via emit_ml_ptx --only plan-ops, verify-cabi-ptx (4 multi entries, 0 .local),
 ;;;      and structural invariants (0 atomics in bwd, 0 div.s64 in rwad, .reqntid 64 / 128).
 ;;;   3. Pure-Alien Philox-4x32-10 + IEEE-754 FP16 stochastic rounding unbiasedness (normals,
 ;;;      subnormals, special values) and deterministic multi-table reference checks.
@@ -229,7 +229,7 @@
          (_r (assert-true (cat "emit_ml_ptx --only plan-ops: " (at r 2)) (fx= (at r 0) 0)))
          (hdr (read-file (sh/path-join pdir "rt_cuda_plan_ops_ptx.h")))
          (ptx (extract-plan-ops-ptx hdr))
-         (_tot (assert-true "12 total plan-ops entries" (fx= (count-sub ptx ".visible .entry ") 12)))
+         (_tot (assert-true "13 total plan-ops entries" (fx= (count-sub ptx ".visible .entry ") 13)))
          (k-fwd (slice-kernel-ptx ptx "alien_plan_emb_bag_multi_f32"))
          (k-bwd (slice-kernel-ptx ptx "alien_plan_emb_bag_bwd_multi_f32"))
          (k-rwad (slice-kernel-ptx ptx "alien_plan_rwad_multi_f32"))
@@ -251,7 +251,7 @@
                                 (s/contains k-rwad "cvt.f32.f16")
                                 (s/contains k-rwad "ld.global.f64")
                                 (s/contains k-rwad "st.global.u16")))))
-    (print (cat "[PASS] Gate 2: verify-cabi-ptx PASS (3/3 multi entries, " (str (len mod3))
+    (print (cat "[PASS] Gate 2: verify-cabi-ptx PASS (4/4 multi entries, " (str (len mod3))
                 " B PTX, 0 .local, 0 bwd atomics, 0 rwad div.s64)"))
     t))
 
