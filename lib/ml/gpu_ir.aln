@@ -23,7 +23,7 @@
           girkernel-with-checked girkernel-with-body
           gir-block-size gir-smem-bytes smem-align8 gir-find-param gir-find-smem
           gir-with-body gir-with-checked
-          e-lit e-var e-coord e-slice-len
+          e-lit e-var e-coord e-slice-len e-slice-aligned
           e-unop e-binop e-fma e-cast e-select
           e-load-global e-load-shared
           e-shfl-down e-shfl-xor e-atomic-add
@@ -31,8 +31,10 @@
           e-reg-array-get e-cvt-fp8x2 e-e2m1-decode4 e-e2m1-decode4-lane
           e-ld-mem e-atom-mem
           e-wgmma-desc e-elect-sync e-mapa-cluster gir-sm90a-expr-tag-p
+          vec-slice-ty-ok-p vec-align-ok-p vec-width-ok-p
           expr-tag expr-ty expr-pure-non-trapping-p
           s-let s-set s-store-global s-store-shared s-atomic-add-void
+          s-load-global-vec s-store-global-vec
           s-cp-async s-cp-async-commit s-cp-async-wait s-mma-m16n8k16
           s-mma-sync s-ldmatrix s-cp-async-v2 s-cp-async-wait-all
           s-reg-array s-reg-array-set s-extern-smem
@@ -262,6 +264,25 @@
   (def e-select ((ty sym) (cond-e any) (t-e any) (f-e any)) -> (list any)
     (list 'e-select ty cond-e t-e f-e))
 
+  ;; Constructs a typed global slice pointer-alignment check expression node (align in {4, 8, 16}).
+  (def e-slice-aligned ((sname str) (align i64)) -> (list any)
+    (list 'e-slice-aligned 'bool sname align))
+
+  ;; Returns t iff align is a valid power-of-two byte alignment for e-slice-aligned.
+  (def vec-align-ok-p ((align any)) -> bool
+    (and (fixnump align) (or (fx= align 4) (fx= align 8) (fx= align 16))))
+
+  ;; Returns t iff w is a valid vector width (2 or 4 32-bit words) for global vector load/store.
+  (def vec-width-ok-p ((w any)) -> bool
+    (and (fixnump w) (or (fx= w 2) (fx= w 4))))
+
+  ;; Returns t iff (slice elem-ty, register val-ty) is legal for global vector load/store.
+  (def vec-slice-ty-ok-p ((elem-ty sym) (val-ty sym)) -> bool
+    (or (and (eq elem-ty 'f32) (eq val-ty 'f32))
+        (and (eq elem-ty 'u16) (eq val-ty 'u32))
+        (and (eq elem-ty 'u32) (eq val-ty 'u32))
+        (and (eq elem-ty 'i32) (eq val-ty 'i32))))
+
   ;; Constructs a typed global slice load expression node.
   (def e-load-global ((ty sym) (sname str) (idx-e any)) -> (list any)
     (list 'e-load-global ty sname idx-e))
@@ -346,7 +367,7 @@
   (def expr-pure-non-trapping-p ((e any)) -> bool
     (let ((tag (expr-tag e)))
       (cond
-        ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len)) t)
+        ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) t)
         ((eq tag 'e-unop) (expr-pure-non-trapping-p (nth 3 e)))
         ((eq tag 'e-binop)
           (let ((op (nth 2 e)))
@@ -390,6 +411,14 @@
   ;; Constructs a global slice store statement node.
   (def s-store-global ((sname str) (ty sym) (idx-e any) (val-e any)) -> (list any)
     (list 's-store-global sname ty idx-e val-e))
+
+  ;; Constructs a vectorized global slice load statement node (width in {2, 4} 32-bit words into local dvars).
+  (def s-load-global-vec ((sname str) (ty sym) (width i64) (idx-e any) (dvars (list str))) -> (list any)
+    (list 's-load-global-vec sname ty width idx-e dvars))
+
+  ;; Constructs a vectorized global slice store statement node (width in {2, 4} 32-bit words from val-es).
+  (def s-store-global-vec ((sname str) (ty sym) (width i64) (idx-e any) (val-es (list any))) -> (list any)
+    (list 's-store-global-vec sname ty width idx-e val-es))
 
   ;; Constructs a shared memory store statement node.
   (def s-store-shared ((aname str) (ty sym) (idx-e any) (val-e any)) -> (list any)
@@ -643,6 +672,8 @@
             (cat "(coord " (str (nth 2 e)) ")"))
           ((eq tag 'e-slice-len)
             (cat "(len " (nth 2 e) ")"))
+          ((eq tag 'e-slice-aligned)
+            (cat "(slice-aligned " (nth 2 e) " " (str (nth 3 e)) ")"))
           ((eq tag 'e-unop)
             (cat "(" (str (nth 2 e)) ":" (str ty) " " (fmt-expr (nth 3 e)) ")"))
           ((eq tag 'e-binop)
@@ -772,6 +803,12 @@
           (cat pad "(set " (nth 1 s) " " (str (nth 2 s)) " " (fmt-expr (nth 3 s)) ")"))
         ((eq tag 's-store-global)
           (cat pad "(store-global " (nth 1 s) " " (str (nth 2 s)) " " (fmt-expr (nth 3 s)) " " (fmt-expr (nth 4 s)) ")"))
+        ((eq tag 's-load-global-vec)
+          (cat pad "(load-global-vec " (nth 1 s) " " (str (nth 2 s)) " " (str (nth 3 s)) " "
+               (fmt-expr (nth 4 s)) " (" (string-join (nth 5 s) " ") "))"))
+        ((eq tag 's-store-global-vec)
+          (cat pad "(store-global-vec " (nth 1 s) " " (str (nth 2 s)) " " (str (nth 3 s)) " "
+               (fmt-expr (nth 4 s)) " (" (fmt-expr-list (nth 5 s) nil) "))"))
         ((eq tag 's-store-shared)
           (cat pad "(store-shared " (nth 1 s) " " (str (nth 2 s)) " " (fmt-expr (nth 3 s)) " " (fmt-expr (nth 4 s)) ")"))
         ((eq tag 's-atomic-add-void)

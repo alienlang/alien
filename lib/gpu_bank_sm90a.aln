@@ -35,6 +35,11 @@
           sm90a-tma-mcast-ty-ok-p
           sm90a-binop-common-ty
           sm90a-expr-ops-ok-p
+          sm90a-init-params
+          sm90a-init-smems
+          sm90a-alias-set
+          sm90a-slice-aligned-err
+          sm90a-vec-mem-err
           sm90a-vis-set
           sm90a-vis-join
           sm90a-set-inter
@@ -424,6 +429,7 @@
         (cond
           ((eq tag 'e-coord) (if (eq ty 'i32) 'i32 nil))
           ((eq tag 'e-slice-len) (if (eq ty 'i64) 'i64 nil))
+          ((eq tag 'e-slice-aligned) (if (eq ty 'bool) 'bool nil))
           ((eq tag 'e-wgmma-desc) (if (eq ty 'u64) 'u64 nil))
           ((eq tag 'e-elect-sync) (if (eq ty 'bool) 'bool nil))
           ((eq tag 'e-mapa-cluster) (if (eq ty 'u32) 'u32 nil))
@@ -565,6 +571,85 @@
           ((eq tag 'e-select) (sm90a-select-ok-p (nth 1 e) (nth 2 e) (nth 3 e) (nth 4 e)))
           (t t)))))
 
+  ;; Returns t iff x is a proper nil-terminated list.
+  (def- plist-p ((x any)) -> bool
+    (cond ((null x) t) ((pairp x) (plist-p (cdr x))) (t nil)))
+
+  ;; Builds initial (pmap decl-vars unif-vars) from GirParam list, or an error string.
+  (def sm90a-init-params ((ps any) (pm any) (dm any) (uv any)) -> any
+    (cond ((null ps) (list pm dm uv))
+          ((not (and (pairp ps) (ir/girparam-p (car ps)))) "sm90a: malformed parameter list")
+          ((has pm (ir/girparam-name (car ps))) (cat "sm90a: duplicate parameter " (ir/girparam-name (car ps))))
+          (t (let* ((p (car ps)) (nm (ir/girparam-name p)) (kd (ir/girparam-kind p)) (et (ir/girparam-elem-ty p)))
+               (sm90a-init-params (cdr ps) (put pm nm (cons kd et))
+                                  (if (eq kd 'scalar) (put dm nm et) dm)
+                                  (if (eq kd 'scalar) (put uv nm t) uv))))))
+
+  ;; Builds (smem-set smem-bytes-map aligned-total-bytes) from GirSmem list with 1024B alignment matching emitter, or nil.
+  (def sm90a-init-smems ((ss any) (smap any) (bmap any) (tot i64)) -> any
+    (cond ((null ss) (list smap bmap tot))
+          ((not (and (pairp ss) (ir/girsmem-p (car ss)) (stringp (ir/girsmem-name (car ss))))) nil)
+          ((has smap (ir/girsmem-name (car ss))) nil)
+          (t (let* ((m (car ss)) (eb (ir/ty-bytes (ir/girsmem-elem-ty m)))
+                    (cnt (ir/girsmem-count m))
+                    (raw (fx* eb cnt)) (aln (fx* (fx/ (fx+ raw 1023) 1024) 1024)))
+               (if (or (fx<= eb 0) (fx<= cnt 0)) nil
+                 (sm90a-init-smems (cdr ss) (put smap (ir/girsmem-name m) t)
+                                   (put bmap (ir/girsmem-name m) raw) (fx+ tot aln)))))))
+
+  ;; Validates e-slice-aligned slice existence and kind against pmap.
+  (def sm90a-slice-aligned-err ((e any) (pmap any)) -> any
+    (let* ((sn (nth 2 e)) (pi (if (stringp sn) (get-or pmap sn nil) nil)))
+      (if (or (null pi) (not (sym-in-p (car pi) '(slice-ro slice-mut))))
+        "sm90a: e-slice-aligned undeclared global slice"
+        nil)))
+
+  ;; Validates distinct declared mutable-local destinations of type ty for s-load-global-vec.
+  (def- vec-dvars-err ((ds (list any)) (ty sym) (pmap any) (dvars any) (seen any)) -> any
+    (if (null ds) nil
+      (let ((v (car ds)))
+        (cond
+          ((not (stringp v)) "sm90a: s-load-global-vec destination must be string")
+          ((has seen v) (cat "sm90a: s-load-global-vec duplicate destination '" v "'"))
+          ((has pmap v) (cat "sm90a: s-load-global-vec destination '" v "' cannot be a kernel parameter"))
+          ((not (has dvars v)) (cat "sm90a: s-load-global-vec undeclared destination '" v "'"))
+          ((not (sm90a-ty-eq-p (get dvars v) ty))
+           (cat "sm90a: s-load-global-vec destination type mismatch for '" v "'"))
+          (t (vec-dvars-err (cdr ds) ty pmap dvars (put seen v t)))))))
+
+  ;; Returns t iff every value expression in es is compatible with GIR type ty.
+  (def- vec-vals-ok-p ((es (list any)) (ty sym)) -> bool
+    (cond ((null es) t) ((sm90a-expr-ty-compat-p (car es) ty) (vec-vals-ok-p (cdr es) ty)) (t nil)))
+
+  ;; Collects all slice names participating in GirKernel :alias pairs into a map-set.
+  (def sm90a-alias-set ((as any) (acc any)) -> any
+    (cond ((null as) acc)
+          ((not (pairp as)) acc)
+          ((pairp (car as))
+           (let* ((p (car as))
+                  (a1 (if (stringp (car p)) (put acc (car p) t) acc))
+                  (a2 (if (stringp (cdr p)) (put a1 (cdr p) t) a1)))
+             (sm90a-alias-set (cdr as) a2)))
+          (t (sm90a-alias-set (cdr as) acc))))
+
+  ;; Validates s-load-global-vec / s-store-global-vec header, slice mutability, :alias, i64 index, width, and operands.
+  (def sm90a-vec-mem-err ((s any) (pmap any) (dvars any) (aliases any)) -> any
+    (let ((tag (car s)))
+      (if (not (fx= (length s) 6)) (cat "sm90a: malformed " (str tag))
+        (let* ((is-ld (eq tag 's-load-global-vec)) (sn (nth 1 s)) (ty (nth 2 s)) (w (nth 3 s))
+               (ie (nth 4 s)) (arg5 (nth 5 s)) (pi (if (stringp sn) (get-or pmap sn nil) nil)))
+          (cond
+            ((or (null pi) (not (sym-in-p (car pi) (if is-ld '(slice-ro slice-mut) '(slice-mut)))))
+             (cat "sm90a: " (str tag) " invalid or read-only slice"))
+            ((has aliases sn) (cat "sm90a: " (str tag) " cannot access aliased slice '" sn "'"))
+            ((not (ir/vec-width-ok-p w)) (cat "sm90a: " (str tag) " width must be 2 or 4"))
+            ((not (ir/vec-slice-ty-ok-p (cdr pi) ty)) (cat "sm90a: " (str tag) " incompatible slice/value type"))
+            ((not (eq (sm90a-expr-ty ie) 'i64)) (cat "sm90a: " (str tag) " index must be i64"))
+            ((or (not (plist-p arg5)) (not (fx= (length arg5) w))) (cat "sm90a: " (str tag) " operand count mismatch"))
+            (is-ld (vec-dvars-err arg5 ty pmap dvars (map)))
+            ((not (vec-vals-ok-p arg5 ty)) "sm90a: s-store-global-vec value type mismatch")
+            (t nil))))))
+
   ;; Sets every mbarrier key in ks to cluster-visibility stage v in acc.
   (def- sm90a-vis-set-go ((ks (list any)) (v i64) (acc any)) -> any
     (if (null ks) acc (sm90a-vis-set-go (cdr ks) v (put acc (car ks) v))))
@@ -631,7 +716,7 @@
   (def sm90a-expr-cluster-sym-p ((e any) (csv any)) -> bool
     (let ((tag (car e)))
       (cond
-        ((sym-in-p tag '(e-lit e-slice-len e-elect-sync)) t)
+        ((sym-in-p tag '(e-lit e-slice-len e-slice-aligned e-elect-sync)) t)
         ((eq tag 'e-coord) (cluster-sym-coord-p (nth 2 e)))
         ((eq tag 'e-var) (eq (get-or csv (nth 2 e) nil) t))
         ((sym-in-p tag '(e-unop e-cast)) (sm90a-expr-cluster-sym-p (nth 3 e) csv))

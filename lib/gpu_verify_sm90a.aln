@@ -194,7 +194,7 @@
   ;; === Full static Hopper sm_90a GirKernel verifier state & uniformity helpers ===
 
   ;; Immutable kernel context for the sm_90a static walk.
-  (struct Sm90Ctx (target sym) (max-isa i64) (bx i64) (by i64) (bz i64) (ntid i64) (pmap any))
+  (struct Sm90Ctx (target sym) (max-isa i64) (bx i64) (by i64) (bz i64) (ntid i64) (pmap any) (aliases any))
 
   ;; Threaded state for the Hopper sm_90a static kernel verifier.
   (struct Sm90State
@@ -242,7 +242,7 @@
     (and (gj90/node-p e)
          (let ((tag (car e)))
            (cond
-             ((gj90/mem-sym-p tag '(e-lit e-slice-len)) t)
+             ((gj90/mem-sym-p tag '(e-lit e-slice-len e-slice-aligned)) t)
              ((eq tag 'e-coord) (cluster-unif-coord-p (nth 2 e)))
              ((eq tag 'e-var) (eq (get-or uv (nth 2 e) nil) t))
              ((gj90/mem-sym-p tag '(e-unop e-cast)) (expr-cluster-unif-p (nth 3 e) uv))
@@ -256,7 +256,7 @@
     (and (gj90/node-p e)
          (let ((tag (car e)))
            (cond
-             ((gj90/mem-sym-p tag '(e-lit e-slice-len)) t)
+             ((gj90/mem-sym-p tag '(e-lit e-slice-len e-slice-aligned)) t)
              ((eq tag 'e-coord) (cta-unif-coord-p (nth 2 e)))
              ((eq tag 'e-var) (eq (get-or uv (nth 2 e) nil) t))
              ((gj90/mem-sym-p tag '(e-unop e-cast)) (expr-cta-unif-p (nth 3 e) uv))
@@ -278,7 +278,7 @@
     (and (gj90/node-p e)
          (let ((tag (car e)))
            (cond
-             ((gj90/mem-sym-p tag '(e-lit e-slice-len)) t)
+             ((gj90/mem-sym-p tag '(e-lit e-slice-len e-slice-aligned)) t)
              ((eq tag 'e-coord) (or (cta-unif-coord-p (nth 2 e)) (and (fx= mult 32) (eq (nth 2 e) 'warp-id))))
              ((eq tag 'e-var) (eq (get-or cuv (nth 2 e) nil) t))
              ((gj90/mem-sym-p tag '(e-unop e-cast)) (expr-cohort-unif-p (nth 3 e) cuv bx mult shift-min))
@@ -463,6 +463,7 @@
     (let ((tag (car e)) (n (length e)))
       (cond
         ((gj90/mem-sym-p tag '(e-lit e-var e-coord e-slice-len)) (if (fx= n 3) nil 'bad))
+        ((eq tag 'e-slice-aligned) (if (and (fx= n 4) (eq (nth 1 e) 'bool) (ir/vec-align-ok-p (nth 3 e))) nil 'bad))
         ((gj90/mem-sym-p tag '(e-unop e-cast e-load-global e-load-shared)) (if (fx= n 4) (list (nth 3 e)) 'bad))
         ((eq tag 'e-reg-array-get) (if (fx= n 4) (if (gj90/node-p (nth 3 e)) (list (nth 3 e)) nil) 'bad))
         ((gj90/mem-sym-p tag '(e-binop e-atomic-add e-vote-sync e-redux-sync)) (if (fx= n 5) (list (nth 3 e) (nth 4 e)) 'bad))
@@ -505,6 +506,9 @@
                                   nil (sm90state-wg-fenced st))))
                         (cons 'ok (sm90-thread st (sm90state-with-wg-fenced wf)
                                     (sm90state-with-ord-dirty (put (sm90state-ord-dirty st) nm t)))))))))
+              ((eq tag 'e-slice-aligned)
+               (let ((er (gb90/sm90a-slice-aligned-err e (sm90ctx-pmap cx))))
+                 (if (null er) (cons 'ok st) (cons 'err er))))
               ((gj90/mem-sym-p tag '(e-load-global e-ld-mem))
                (let* ((gn (if (eq tag 'e-load-global) (nth 2 e) (nth 4 e)))
                       (pi (if (stringp gn) (get-or (sm90ctx-pmap cx) gn nil) nil)))
@@ -1874,10 +1878,20 @@
                            (let* ((s1 (cdr re))
                                   (s2 (if (stringp (nth 3 s)) (clu-rd-dirty s1 (nth 3 s)) s1)))
                              (check-ord-reg-writes (nth 5 s) s2)))))))
+             ((gj90/mem-sym-p tag '(s-load-global-vec s-store-global-vec))
+              (let ((er (gb90/sm90a-vec-mem-err s (sm90ctx-pmap cx) (sm90state-decl-vars st) (sm90ctx-aliases cx))))
+                (cond
+                  ((not (null er)) (cons 'err er))
+                  ((eq tag 's-load-global-vec)
+                   (let ((re (sm90-check-expr (nth 4 s) cx st)))
+                     (if (eq (car re) 'ok) (check-ord-reg-writes (nth 5 s) (cdr re)) re)))
+                  (t (sm90-check-exprs (cons (nth 4 s) (nth 5 s)) cx st)))))
              ((eq tag 's-e2m1-decode4)
               (if (not (fx= n 6)) (cons 'err "sm90a: malformed s-e2m1-decode4")
                 (let ((re (sm90-check-expr (nth 5 s) cx st)))
-                  (if (eq (car re) 'ok) (check-ord-reg-writes (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)) (cdr re)) re))))
+                  (if (eq (car re) 'ok)
+                    (check-ord-reg-writes (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)) (cdr re))
+                    re))))
              ((eq tag 's-mma-m16n8k16)
               (cond ((not (fx= n 5)) (cons 'err "sm90a: malformed s-mma-m16n8k16"))
                     ((or (fx> (sm90state-warp-div st) 0) (sm90state-saw-wdiv-ret st)) (cons 'err "sm90a: divergent s-mma-m16n8k16"))
@@ -1896,27 +1910,6 @@
   (def- sm90-check-stmts ((ss (list any)) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
     (if (null ss) (cons 'ok st)
       (let ((r (sm90-check-stmt (car ss) cx st))) (if (eq (car r) 'ok) (sm90-check-stmts (cdr ss) cx (cdr r)) r))))
-
-  ;; Builds initial (pmap decl-vars unif-vars) from GirParam list, or an error string.
-  (def- sm90-init-params ((ps any) (pm any) (dm any) (uv any)) -> any
-    (cond ((null ps) (list pm dm uv))
-          ((not (and (pairp ps) (ir/girparam-p (car ps)))) "sm90a: malformed parameter list")
-          ((has pm (ir/girparam-name (car ps))) (cat "sm90a: duplicate parameter " (ir/girparam-name (car ps))))
-          (t (let* ((p (car ps)) (nm (ir/girparam-name p)) (kd (ir/girparam-kind p)) (et (ir/girparam-elem-ty p)))
-               (sm90-init-params (cdr ps) (put pm nm (cons kd et))
-                                 (if (eq kd 'scalar) (put dm nm et) dm) (if (eq kd 'scalar) (put uv nm t) uv))))))
-
-  ;; Builds (smem-set smem-bytes-map aligned-total-bytes) from GirSmem list with 1024B alignment matching emitter, or nil.
-  (def- sm90-init-smems ((ss any) (smap any) (bmap any) (tot i64)) -> any
-    (cond ((null ss) (list smap bmap tot))
-          ((not (and (pairp ss) (ir/girsmem-p (car ss)) (stringp (ir/girsmem-name (car ss))))) nil)
-          ((has smap (ir/girsmem-name (car ss))) nil)
-          (t (let* ((m (car ss)) (eb (ir/ty-bytes (ir/girsmem-elem-ty m)))
-                    (cnt (ir/girsmem-count m))
-                    (raw (fx* eb cnt)) (aln (fx* (fx/ (fx+ raw 1023) 1024) 1024)))
-               (if (or (fx<= eb 0) (fx<= cnt 0)) nil
-                 (sm90-init-smems (cdr ss) (put smap (ir/girsmem-name m) t)
-                                  (put bmap (ir/girsmem-name m) raw) (fx+ tot aln)))))))
 
   ;; Pre-scans kernel body for s-sm90a-hints to validate uniqueness and range before seeding initial Sm90State.
   (def- prescan-sm90a-hints ((ss any) (saw bool) (mc i64) (cr i64)) -> (pair sym any)
@@ -1956,8 +1949,8 @@
       (t
        (let* ((bx (ir/girkernel-bx k)) (by (ir/girkernel-by k)) (bz (ir/girkernel-bz k))
               (ntid (fx* (fx* bx by) bz))
-              (pr (sm90-init-params (ir/girkernel-params k) (map) (map) (map)))
-              (smi (sm90-init-smems (ir/girkernel-smem k) (map) (map) 0)))
+              (pr (gb90/sm90a-init-params (ir/girkernel-params k) (map) (map) (map)))
+              (smi (gb90/sm90a-init-smems (ir/girkernel-smem k) (map) (map) 0)))
          (cond
            ((or (fx<= bx 0) (fx> bx 1024) (fx<= by 0) (fx> by 1024)
                 (fx<= bz 0) (fx> bz 64) (fx<= ntid 0) (fx> ntid 1024))
@@ -1974,7 +1967,8 @@
               (if (not (eq (car hr) 'ok))
                 hr
                 (let* ((h-saw (nth 0 (cdr hr))) (h-mc (nth 1 (cdr hr))) (h-cr (nth 2 (cdr hr)))
-                       (cx (make-sm90ctx target max-ptx-isa bx by bz ntid (nth 0 pr)))
+                       (cx (make-sm90ctx target max-ptx-isa bx by bz ntid (nth 0 pr)
+                                         (gb90/sm90a-alias-set (ir/girkernel-aliases k) (map))))
                        (p2 (nth 2 pr)) (em (map))
                        (st0 (make-sm90state (nth 0 smi) (nth 1 smi) (nth 1 pr) em em em
                                             p2 p2 p2 p2 p2 em em em em em em em em

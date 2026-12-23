@@ -914,6 +914,13 @@
              (let* ((rd (alloc-reg st 'rd))
                     (s1 (emit-line (cdr rd) (cat "cvt.s64.u64 " (car rd) ", " (nth 2 sinfo) ";"))))
                (cons 'ok (cons (car rd) s1))))))
+        ((eq tag 'e-slice-aligned)
+         (let ((sinfo (map-get-or (emitstate-slices st) (nth 2 e) nil)))
+           (if (null sinfo) (cons 'err (cat "unknown slice in slice-aligned: " (nth 2 e)))
+             (let* ((rm (alloc-reg st 'rdu)) (rp (alloc-reg (cdr rm) 'p))
+                    (s1 (emit-line (cdr rp) (cat "and.b64 " (car rm) ", " (nth 1 sinfo) ", " (str (fx- (nth 3 e) 1)) ";")))
+                    (s2 (emit-line s1 (cat "setp.eq.u64 " (car rp) ", " (car rm) ", 0;"))))
+               (cons 'ok (cons (car rp) s2))))))
         ((eq tag 'e-unop)
          (with-emitted ((ra (emit-expr st (nth 3 e)))) (emit-unop (cdr (cdr ra)) ty (nth 2 e) (car (cdr ra)))))
         ((eq tag 'e-binop) (emit-binop-expr st ty (nth 2 e) (nth 3 e) (nth 4 e)))
@@ -965,6 +972,47 @@
         (t (cons 'err (cat "unsupported expression tag: " (str tag)))))))
 
   ;; --- Statement code generation ---
+
+  ;; Resolves local variable registers for a vector load destination list, checking exact GIR type parity.
+  (def- emit-resolve-dvars ((st EmitState) (dvars (list str)) (ty sym) (acc (list str))) -> (pair sym any)
+    (if (null dvars) (cons 'ok (reverse acc))
+      (let ((vi (map-get-or (emitstate-vars st) (car dvars) nil)))
+        (cond
+          ((null vi) (cons 'err (cat "unbound variable in load-global-vec: " (car dvars))))
+          ((not (eq (car vi) ty))
+           (cons 'err (cat "type mismatch in load-global-vec destination " (car dvars)
+                           ": expected " (str ty) ", got " (str (car vi)))))
+          (t (emit-resolve-dvars st (cdr dvars) ty (cons (cdr vi) acc)))))))
+
+  ;; Emits PTX for s-load-global-vec (ld.global.v{2,4}.<ty> {d...}, [addr]); rejected in :checked kernels.
+  (def- emit-load-global-vec ((st EmitState) (sname str) (ty sym) (w i64) (idx-e any) (dvars (list str))) -> (pair sym any)
+    (if (emitstate-checked st)
+      (cons 'err "ptx_emit: s-load-global-vec is not supported in :checked kernels")
+      (let ((sinfo (map-get-or (emitstate-slices st) sname nil)))
+        (if (null sinfo) (cons 'err (cat "unknown slice in load-global-vec: " sname))
+          (let ((dr (emit-resolve-dvars st dvars ty nil)))
+            (if (eq (car dr) 'err) dr
+              (let ((ri (emit-expr st idx-e)))
+                (if (eq (car ri) 'err) ri
+                  (let* ((ap (emit-global-addr (cdr (cdr ri)) (nth 1 sinfo) (car (cdr ri)) (car sinfo)))
+                         (line (cat "ld.global.v" (str w) "." (gir-to-ptx-ty ty) " {"
+                                    (string-join (cdr dr) ", ") "}, [" (car ap) "];")))
+                    (cons 'ok (emit-line (cdr ap) line)))))))))))
+
+  ;; Emits PTX for s-store-global-vec (st.global.v{2,4}.<ty> [addr], {v...}); rejected in :checked kernels.
+  (def- emit-store-global-vec ((st EmitState) (sname str) (ty sym) (w i64) (idx-e any) (val-es (list any))) -> (pair sym any)
+    (if (emitstate-checked st)
+      (cons 'err "ptx_emit: s-store-global-vec is not supported in :checked kernels")
+      (let ((sinfo (map-get-or (emitstate-slices st) sname nil)))
+        (if (null sinfo) (cons 'err (cat "unknown slice in store-global-vec: " sname))
+          (let ((ri (emit-expr st idx-e)))
+            (if (eq (car ri) 'err) ri
+              (let ((rv (emit-expr-list (cdr (cdr ri)) val-es nil)))
+                (if (eq (car rv) 'err) rv
+                  (let* ((ap (emit-global-addr (cdr (cdr rv)) (nth 1 sinfo) (car (cdr ri)) (car sinfo)))
+                         (line (cat "st.global.v" (str w) "." (gir-to-ptx-ty ty) " ["
+                                    (car ap) "], {" (string-join (car (cdr rv)) ", ") "};")))
+                    (cons 'ok (emit-line (cdr ap) line)))))))))))
 
   ;; Emits PTX for global slice store statement with optional checked OOB handling.
   (def- emit-store-global ((st EmitState) (sname str) (idx-reg str) (val-reg str)) -> (pair sym any)
@@ -1132,6 +1180,10 @@
                  (let ((rv (emit-expr (cdr (cdr ri)) (nth 4 s))))
                    (if (eq (car rv) 'err) rv
                      (emit-store-global (cdr (cdr rv)) (nth 1 s) (car (cdr ri)) (car (cdr rv))))))))))
+        ((eq tag 's-load-global-vec)
+         (emit-load-global-vec st (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) (nth 5 s)))
+        ((eq tag 's-store-global-vec)
+         (emit-store-global-vec st (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) (nth 5 s)))
         ((eq tag 's-store-shared)
          (let ((ri (emit-expr st (nth 3 s))))
            (if (eq (car ri) 'err) ri
@@ -1229,6 +1281,8 @@
                      ((or (eq tag 's-let) (eq tag 's-set)) (collect-expr-lens (nth 3 s) acc))
                      ((or (eq tag 's-store-global) (eq tag 's-store-shared) (eq tag 's-atomic-add-void))
                       (collect-expr-lens (nth 4 s) (collect-expr-lens (nth 3 s) acc)))
+                     ((eq tag 's-load-global-vec) (collect-expr-lens (nth 4 s) acc))
+                     ((eq tag 's-store-global-vec) (collect-exprs-lens (nth 5 s) (collect-expr-lens (nth 4 s) acc)))
                      ((eq tag 's-cp-async) (collect-expr-lens (nth 5 s) (collect-expr-lens (nth 3 s) acc)))
                      ((eq tag 's-mma-m16n8k16)
                       (collect-exprs-lens (nth 3 s) (collect-exprs-lens (nth 2 s) (collect-exprs-lens (nth 1 s) acc))))

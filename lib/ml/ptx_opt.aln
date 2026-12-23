@@ -55,7 +55,7 @@
 
   ;; Returns t iff tag is any recognized v1 or v2 GIR expression tag symbol.
   (def- expr-tag-p ((tag sym)) -> bool
-    (or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-unop)
+    (or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned) (eq tag 'e-unop)
         (eq tag 'e-binop) (eq tag 'e-fma) (eq tag 'e-cast) (eq tag 'e-select) (eq tag 'e-load-global)
         (eq tag 'e-load-shared) (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor) (eq tag 'e-atomic-add)
         (eq tag 'e-shfl-sync) (eq tag 'e-vote-sync) (eq tag 'e-redux-sync) (eq tag 'e-reg-array-get)
@@ -83,7 +83,7 @@
     (let ((tag (ir/stmt-tag s)))
       (cond
         ((or (eq tag 's-let) (eq tag 's-set) (eq tag 's-reg-array) (eq tag 's-reg-array-set)) (list (nth 1 s)))
-        ((or (mma-stmt-tag-p tag) (eq tag 's-ldmatrix) (eq tag 's-e2m1-decode4))
+        ((or (mma-stmt-tag-p tag) (eq tag 's-ldmatrix) (eq tag 's-e2m1-decode4) (eq tag 's-load-global-vec))
          (scan-dest-fields (cdr s) (eq tag 's-e2m1-decode4) nil))
         (t nil))))
 
@@ -163,7 +163,7 @@
              (cond
                ((eq tag 'e-var) (used-fields (cdr xs) (put m (nth 2 x) t)))
                ((eq tag 'e-reg-array-get) (used-fields (cdr xs) (used-fields (list (nth 3 x)) (put m (nth 2 x) t))))
-               ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len)) (used-fields (cdr xs) m))
+               ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) (used-fields (cdr xs) m))
                (t (used-fields (cdr xs) (used-fields (cdr (cdr x)) m))))))
           ((expr-list-p x) (used-fields (cdr xs) (used-fields x m)))
           (t (used-fields (cdr xs) m))))))
@@ -245,7 +245,7 @@
                                           (cond ((null ent) x)
                                                 ((eq (car ent) 'lit) (cdr ent))
                                                 (t (ir/e-var (ir/expr-ty x) (cdr ent))))))
-                                       ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len)) x)
+                                       ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) x)
                                        (t (cons tag (cons (ir/expr-ty x) (apply-env-fields (cdr (cdr x)) env nil)))))
                                      acc))))
           ((expr-list-p x) (apply-env-fields (cdr xs) env (cons (apply-env-fields x env nil) acc)))
@@ -371,7 +371,7 @@
                              (cons (ir/s-if (apply-env-expr (nth 1 s) env) (reverse (nth 0 rt))
                                             (reverse (nth 0 re)) (nth 4 s)) acc)))))
           (t (let ((s1 (if (fx= (len env) 0) s (cons tag (apply-env-fields (cdr s) env nil))))
-                   (cv1 (if (or (mma-stmt-tag-p tag) (eq tag 's-ldmatrix)) (map) cvars)))
+                   (cv1 (if (or (mma-stmt-tag-p tag) (eq tag 's-ldmatrix) (eq tag 's-load-global-vec)) (map) cvars)))
                (unroll-stmts (cdr ss) cv1 env (fx+ cnt 1) proj limit used seq lmeta lid (cons s1 acc))))))))
 
   ;; Resolves constant-indexed reg-array access into its allocated collision-free scalar slot name.
@@ -393,7 +393,7 @@
                ((eq tag 'e-reg-array-get)
                 (let-ok sl (resolve-reg-slot (nth 2 x) (nth 3 x) arrs)
                   (scal-fields (cdr xs) arrs (cons (ir/e-var (ir/expr-ty x) sl) acc))))
-               ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len))
+               ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned))
                 (scal-fields (cdr xs) arrs (cons x acc)))
                (t (let-ok fs (scal-fields (cdr (cdr x)) arrs nil)
                     (scal-fields (cdr xs) arrs (cons (cons tag (cons (ir/expr-ty x) fs)) acc)))))))
@@ -545,6 +545,8 @@
              (list (cdr p) e (car p) t)))
           ((or (eq tag 'e-coord) (eq tag 'e-slice-len))
            (let ((p (intern-vn c0 (cat (if (eq tag 'e-coord) "C:" "S:") (str (nth 2 e)))))) (list (cdr p) e (car p) t)))
+          ((eq tag 'e-slice-aligned)
+           (let ((p (intern-vn c0 (cat "A:" (nth 2 e) ":" (str (nth 3 e)))))) (list (cdr p) e (car p) t)))
           ((or (eq tag 'e-unop) (eq tag 'e-cast))
            (let* ((op (nth 2 e)) (ra (cse-expr c0 (nth 3 e) vv avail)) (e1 (list tag ty op (nth 1 ra)))
                   (trap (and (eq tag 'e-cast) (ir/float-ty-p op) (ir/int-ty-p ty))))
@@ -625,7 +627,7 @@
     (if (not (expr-node-p e)) (ok (list ctx e hrev nil nil))
       (let ((tag (ir/expr-tag e)) (ty (ir/expr-ty e)) (c0 (optctx-with-work ctx (fx+ (optctx-work ctx) 1))))
         (cond
-          ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len)) (ok (list c0 e hrev t t)))
+          ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) (ok (list c0 e hrev t t)))
           ((eq tag 'e-var)
            (let* ((v (nth 2 e)) (lw (nth 1 lrec)) (mut (and (has lw v) (fx>= (get lw v) (nth 0 lrec)))))
              (ok (list c0 e hrev t (and (or (not mut) (has hv v)) (or (has dv v) (has hv v)))))))
@@ -751,7 +753,7 @@
                  ((eq tag 'e-var) (live-record-var st1 (nth 2 x) (ir/expr-ty x) pos pin-u nil))
                  ((eq tag 'e-reg-array-get)
                   (live-walk-fields (live-record-var st1 (nth 2 x) (ir/expr-ty x) pos t nil) (list (nth 3 x)) pos pin-u nil nil nil))
-                 ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len)) st1)
+                 ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) st1)
                  (t (live-walk-fields st1 (cdr (cdr x)) pos pin-u nil nil nil)))
                (cdr xs) pos pin-u pin-d def-s def-str)))
           ((expr-list-p x)
@@ -776,6 +778,7 @@
                                              (nth 1 s) (nth 2 s) pos t t) (cdr ss)))
           ((mma-stmt-tag-p tag) (live-walk-stmts (live-walk-fields st1 (cdr s) pos t t t nil) (cdr ss)))
           ((eq tag 's-ldmatrix) (live-walk-stmts (live-walk-fields st1 (cdr s) pos nil t t nil) (cdr ss)))
+          ((eq tag 's-load-global-vec) (live-walk-stmts (live-walk-fields st1 (cdr s) pos nil nil t nil) (cdr ss)))
           ((eq tag 's-e2m1-decode4) (live-walk-stmts (live-walk-fields st1 (cdr s) pos nil nil t t) (cdr ss)))
           ((eq tag 's-if)
            (live-walk-stmts (live-walk-stmts (live-walk-stmts (live-walk-fields st1 (list (nth 1 s)) pos nil nil nil nil)
