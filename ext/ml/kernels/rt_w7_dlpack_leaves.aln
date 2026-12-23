@@ -1,0 +1,854 @@
+;;; ext/ml/kernels/rt_w7_dlpack_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/alien_ml_dlpack.c.
+;;;
+;;; Implements external CUDA/host slot allocation & rebind, pointer-arg validation & synthetic
+;;; RtSlot initialization, CUDA Graph output/reuse/static/eager range & candidate builders,
+;;; captured buffer detachment (outputs, scratch, isolated pool transfer), O(N)/O(N + k log N)
+;;; heap-based pool eviction, O(1)-dedup plan REF_HANDLE probing & resumable collection, per-output
+;;; eager output verification, lazy CUDA Graph / CG_PATCH policy, and telemetry packing.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Pinned LP64 flat struct offsets (all verified with _Static_assert in ext/ml/alien_ml_dlpack.c):
+;;   RtSlot          (224 B): +0 in_use, +4 next_free, +8 gen, +16 epoch, +20 dtype, +24 numel,
+;;                            +32 nbytes, +40 alloc_bytes, +48 is_cuda, +56 is_optim_state,
+;;                            +96 host_ptr, +104 dev_ptr, +128 is_external, +136 ext_free_fn,
+;;                            +144 ext_free_ctx, +160 last_use_epoch, +216 dlp_ref_seen
+;;   RtDlPtrArg       (24 B): +0 dev_ptr, +8 numel, +16 dtype, +20 flags
+;;   RtDlpInterval    (24 B): +0 lo, +8 last, +16 out_idx
+;;   RtPlanCgBuf      (16 B): +0 dev_ptr, +8 alloc_bytes
+;;   CudaPoolEntry    (24 B): +0 alloc_bytes, +8 dev_ptr, +16 free_epoch
+;;   RtPlanOp        (552 B): +0 kind, +32 refs[8](128 B), +480 klaunch, +544 adamw_multi
+;;   RtCompiledPlan(905736 B): +8 n_outputs, +12 n_ops, +88 cgraph_enable, +89 cg_captured,
+;;                            +90 cg_disabled, +91 cg_tf32, +92 has_adamw_multi_in_ref,
+;;                            +128 cg_captures, +136 cg_replays, +160 cg_exec, +168 cg_n_in,
+;;                            +176 cg_in_bufs, +147632 cg_n_out, +147640 cg_out_bufs,
+;;                            +213176 cg_out_nbytes, +245944 cg_out_numel, +278712 cg_out_dtype,
+;;                            +295096 cg_n_scratch, +295104 cg_scratch_bufs, +622784 cg_in_ptrs,
+;;                            +655552 cg_in_bound, +659648 cg_bind_want, +663744 cg_bind_never,
+;;                            +667840 cg_last_ptr, +700608 cg_ptr_streak, +716992 cg_bind_enable,
+;;                            +716993 cg_bind_pending, +717000 cg_binds, +717016 cg_in_copies,
+;;                            +717024 cg_in_skipped, +717040 cg_out_src, +733424 cg_bcopy_enable,
+;;                            +733432 cg_copy_batches, +733440 cg_patch, +733448 cg_patch_enable,
+;;                            +733449 cg_patch_release, +741644 cg_patch_n_in, +741648 cg_patch_n_out,
+;;                            +741656 cg_patch_hits, +741664 cg_patch_fallbacks,
+;;                            +741672 cg_d2d_bytes_saved, +741680 cg_patch_released
+;;   RtDlpackScratch(3563520 B): +0 patch_dst, +32768 copy_dst, +360448 in_ranges, +425984 out_ranges,
+;;                            +491520 cand_mask, +495616 detached_for_reg, +561152 is_out,
+;;                            +839680 cap_in_slots, +1757184 cap_in_ptrs, +2412544 eager_reg_to_out,
+;;                            +2478080 run_in_slots, +3395584 run_in_ptrs
+
+(def xa-w7dl-core-src ()
+  '(
+    ;; Sign-extends low 32 bits of v to i64.
+    (def- w7dl_sext32 ((v i64)) -> i64
+      (return (sar (shl v 32) 32)))
+
+    ;; Returns 1 iff non-empty non-null [a, a+na) and [b, b+nb) share at least one byte.
+    (def- w7dl_ovlp ((a i64) (na i64) (b i64) (nb i64)) -> i64
+      (if (or (= a 0) (= b 0) (= na 0) (= nb 0)) (return 0))
+      (if (u<= a b)
+        (return (if (u< (- b a) na) 1 0))
+        (return (if (u< (- a b) nb) 1 0))))
+
+    ;; Zeroes one 224-byte RtSlot at byte offset off inside buf.
+    (def- w7dl_zero_slot ((buf (slice u8 mut)) (off i64)) -> i64
+      (if (or (slice-null? buf) (< off 0) (< (len buf) 224) (> off (- (len buf) 224)))
+        (return -1))
+      (let ((k i64 0))
+        (while (< k 224)
+          (put-u64! buf (+ off k) 0)
+          (set! k (+ k 8)))
+        (return 0)))
+
+    ;; Looks up opaque handle h in slots (224 B stride, clamped to RT_MAX_SLOTS=32768).
+    ;; Matches rt_lookup_handle / rt_lookup_any: updates last_use_epoch on live CUDA slots
+    ;; before rejecting is_optim_state when allow_optim==0.
+    (def- w7dl_lookup_off ((slots (slice u8 mut)) (h i64) (comp_epoch i64) (allow_optim i64)) -> i64
+      (if (or (slice-null? slots) (< (len slots) 224) (= h 0)) (return -1))
+      (let* ((slot i64 (bit-and h 32767))
+             (gen i64 (shr h 15))
+             (ms0 i64 (udiv (len slots) 224))
+             (max_slots i64 (if (> ms0 32768) 32768 ms0)))
+        (if (or (<= slot 0) (>= slot max_slots) (= gen 0)) (return -1))
+        (let ((off i64 (* slot 224)))
+          (if (or (= (at slots off) 0) (!= (load-u64 slots (+ off 8)) gen)) (return -1))
+          (if (!= (at slots (+ off 48)) 0)
+            (put-u64! slots (+ off 160) (if (!= comp_epoch 0) comp_epoch 1)))
+          (if (and (= allow_optim 0) (!= (at slots (+ off 56)) 0)) (return -1))
+          (return off))))
+
+    ;; Returns 1 iff RtPlanOpKind uses op->adamw_multi (matches rt_plan_is_multi_op).
+    (def- w7dl_is_multi_op ((k i64)) -> i64
+      (return (if (or (= k 50) (= k 51) (= k 52) (= k 54) (= k 55) (= k 56) (= k 57)) 1 0)))
+
+    ;; Max-heap sift-down on 24-byte CudaPoolEntry[0..n) keyed by unsigned alloc_bytes (+0).
+    (def- w7dl_pool_sift_down ((cu_pool (slice u8 mut)) (n i64) (root_in i64)) -> i64
+      (let* ((root i64 root_in)
+             (ro i64 (* root 24))
+             (ab i64 (load-u64 cu_pool ro))
+             (dp i64 (load-u64 cu_pool (+ ro 8)))
+             (fe i64 (load-u64 cu_pool (+ ro 16))))
+        (while (< (+ (shl root 1) 1) n)
+          (let* ((ch i64 (+ (shl root 1) 1))
+                 (ch_ab i64 (load-u64 cu_pool (* ch 24))))
+            (if (< (+ ch 1) n)
+              (let ((r_ab i64 (load-u64 cu_pool (* (+ ch 1) 24))))
+                (if (u> r_ab ch_ab) (progn (set! ch (+ ch 1)) (set! ch_ab r_ab)))))
+            (if (u>= ab ch_ab) (break))
+            (let ((dst_o i64 (* root 24)) (src_o i64 (* ch 24)))
+              (put-u64! cu_pool dst_o ch_ab)
+              (put-u64! cu_pool (+ dst_o 8) (load-u64 cu_pool (+ src_o 8)))
+              (put-u64! cu_pool (+ dst_o 16) (load-u64 cu_pool (+ src_o 16))))
+            (set! root ch)))
+        (let ((fo i64 (* root 24)))
+          (put-u64! cu_pool fo ab)
+          (put-u64! cu_pool (+ fo 8) dp)
+          (put-u64! cu_pool (+ fo 16) fe))
+        (return 0)))))
+
+;; External slot allocation, rebind, and synthetic pointer-run slot initialization
+;; (buffer validation performed by Wave 5 dlp_as_validate_buf / dlp_as_validate_ptr_args).
+(def xa-w7dl-slots-src ()
+  '(
+    ;; Allocates an external RtSlot from free list or tail (max_slots clamped <= 32768).
+    ;; st_meta[0..6] u64: free_head, last_new, handle_seed, active_handles, active_bytes, peak_bytes, out_handle.
+    (def w7dl_alloc_ext_slot ((slots (slice u8 mut)) (st_meta (slice u8 mut))
+                              (epoch i64) (dt i64) (numel i64) (nb i64) (is_cuda i64)
+                              (ptr_val i64) (free_fn i64) (free_ctx i64) (comp_epoch i64)) -> i64
+      (if (or (slice-null? slots) (slice-null? st_meta) (< (len slots) 448) (< (len st_meta) 56))
+        (return -6))
+      (if (or (< dt 0) (> dt 9) (< numel 0)) (return -1))
+      (if (or (< nb 0) (> nb 68719476736)) (return -2))
+      (if (and (> nb 0) (= ptr_val 0)) (return -3))
+      (let* ((ms0 i64 (udiv (len slots) 224))
+             (max_slots i64 (if (> ms0 32768) 32768 ms0))
+             (fh i64 (load-u64 st_meta 0))
+             (ln i64 (load-u64 st_meta 8)))
+        (if (and (= fh 0) (or (< ln 0) (>= ln (- max_slots 1)))) (return -6))
+        (let ((slot i64 (if (!= fh 0) fh (+ ln 1))))
+          (if (or (<= slot 0) (>= slot max_slots)) (return -6))
+          (let* ((off i64 (* slot 224))
+                 (old_nf i64 (call-leaf w7dl_sext32 (load-u32 slots (+ off 4))))
+                 (old_gen i64 (load-u64 slots (+ off 8)))
+                 (bg i64 (if (= old_gen 0) (load-u64 st_meta 16) old_gen))
+                 (g0 i64 (bit-and (+ bg 1) 35184372088831))
+                 (ngen i64 (if (= g0 0) 1 g0)))
+            (if (!= fh 0) (put-u64! st_meta 0 old_nf) (put-u64! st_meta 8 slot))
+            (call-leaf w7dl_zero_slot slots off)
+            (put! slots off 1)
+            (put-u64! slots (+ off 8) ngen)
+            (put-u32! slots (+ off 16) (bit-and epoch 4294967295))
+            (put-u32! slots (+ off 20) (bit-and dt 4294967295))
+            (put-u64! slots (+ off 24) numel)
+            (put-u64! slots (+ off 32) nb)
+            (put! slots (+ off 48) (if (!= is_cuda 0) 1 0))
+            (put-u64! slots (+ off 96) (if (!= is_cuda 0) 0 ptr_val))
+            (put-u64! slots (+ off 104) (if (!= is_cuda 0) ptr_val 0))
+            (put! slots (+ off 128) 1)
+            (put-u64! slots (+ off 136) free_fn)
+            (put-u64! slots (+ off 144) free_ctx)
+            (put-u64! slots (+ off 160) (if (!= comp_epoch 0) comp_epoch 1))
+            (let* ((ah i64 (+ (load-u64 st_meta 24) 1))
+                   (ab i64 (+ (load-u64 st_meta 32) nb))
+                   (pb i64 (load-u64 st_meta 40)))
+              (put-u64! st_meta 24 ah)
+              (put-u64! st_meta 32 ab)
+              (if (u> ab pb) (put-u64! st_meta 40 ab))
+              (put-u64! st_meta 48 (bit-or (shl ngen 15) (bit-and slot 32767)))
+              (return 0))))))
+
+    ;; Rebinds an external CUDA slot without deleter using nb validated by Wave 5 dlp_as_validate_buf;
+    ;; acct[0..1] = [active_bytes, peak_bytes].
+    (def w7dl_rebind_ext_slot ((slot_buf (slice u8 mut)) (acct (slice u8 mut))
+                               (dev_ptr i64) (numel i64) (nb i64)) -> i64
+      (if (or (slice-null? slot_buf) (slice-null? acct) (< (len slot_buf) 224) (< (len acct) 16))
+        (return -7))
+      (if (or (= (at slot_buf 128) 0) (= (at slot_buf 48) 0) (!= (load-u64 slot_buf 136) 0))
+        (return -7))
+      (if (< numel 0) (return -1))
+      (if (or (< nb 0) (> nb 68719476736)) (return -2))
+      (if (and (> nb 0) (= dev_ptr 0)) (return -3))
+      (let* ((old_nb i64 (load-u64 slot_buf 32))
+             (ab0 i64 (load-u64 acct 0))
+             (ab1 i64 (if (u>= ab0 old_nb) (- ab0 old_nb) 0))
+             (ab2 i64 (+ ab1 nb)))
+        (put-u64! slot_buf 104 dev_ptr)
+        (put-u64! slot_buf 24 numel)
+        (put-u64! slot_buf 32 nb)
+        (put-u64! acct 0 ab2)
+        (if (u> ab2 (load-u64 acct 8)) (put-u64! acct 8 ab2))
+        (return 0)))
+
+    ;; Populates ds->run_in_slots and ds->run_in_ptrs from inputs & in_nbytes validated by Wave 5 dlp_as_validate_ptr_args.
+    ;; Returns 1 ok, 0 on bad bounds.
+    (def w7dl_fill_run_slots ((inputs (slice u8)) (in_nbytes (slice u8)) (n_in i64)
+                              (ds (slice u8 mut)) (is_cuda i64) (ds_base i64)) -> i64
+      (if (or (< n_in 0) (> n_in 4096) (slice-null? ds) (< (len ds) 3563520)) (return 0))
+      (if (= n_in 0) (return 1))
+      (if (or (slice-null? inputs) (< (len inputs) (* n_in 24))
+              (slice-null? in_nbytes) (< (len in_nbytes) (* n_in 8)))
+        (return 0))
+      (let ((i i64 0) (cuda_b i64 (if (!= is_cuda 0) 1 0)))
+        (while (< i n_in)
+          (let* ((ao i64 (* i 24))
+                 (dp i64 (load-u64 inputs ao))
+                 (ne i64 (load-u64 inputs (+ ao 8)))
+                 (dt i64 (call-leaf w7dl_sext32 (load-u32 inputs (+ ao 16))))
+                 (nb i64 (load-u64 in_nbytes (* i 8)))
+                 (so i64 (+ 2478080 (* i 224))))
+            (call-leaf w7dl_zero_slot ds so)
+            (put! ds so 1)
+            (put-u32! ds (+ so 20) (bit-and dt 4294967295))
+            (put-u64! ds (+ so 24) ne)
+            (put-u64! ds (+ so 32) nb)
+            (put-u64! ds (+ so 40) nb)
+            (put! ds (+ so 48) cuda_b)
+            (put-u64! ds (+ so 96) (if (!= cuda_b 0) 0 dp))
+            (put-u64! ds (+ so 104) (if (!= cuda_b 0) dp 0))
+            (put! ds (+ so 128) 1)
+            (put-u64! ds (+ 3395584 (* i 8)) (+ ds_base so)))
+          (set! i (+ i 1))))
+      (return 1))))
+
+;; Range builders, candidate masks, output checks, and static-input pre-arming.
+(def xa-w7dl-ranges-src ()
+  '(
+    ;; Prepares ds->patch_dst (zeroed), ds->out_ranges (from outputs/out_nbytes when outputs non-null),
+    ;; and ds->cand_mask[0..n_out) from pl->cg_patch->ok[cg_n_in + j]. Returns candidate count.
+    (def w7dl_prep_patch ((pl (slice u8)) (ds (slice u8 mut)) (outputs (slice u8))
+                          (out_nbytes (slice u8)) (patch_ok (slice u8))
+                          (n_out i64) (nbuf i64)) -> i64
+      (if (or (<= n_out 0) (> n_out 4096) (slice-null? ds) (< (len ds) 3563520)) (return 0))
+      (if (not (slice-null? outputs))
+        (let ((k i64 0))
+          (while (< k n_out)
+            (put-u64! ds (* k 8) 0)
+            (set! k (+ k 1)))))
+      (if (or (slice-null? pl) (< (len pl) 905736) (slice-null? patch_ok) (<= nbuf 0)) (return 0))
+      (let ((cg_n_in i64 (call-leaf w7dl_sext32 (load-u32 pl 168))))
+        (if (or (< cg_n_in 0) (> cg_n_in 1048576)) (return 0))
+        (if (not (slice-null? outputs))
+          (progn
+            (if (or (< (len outputs) (* n_out 24)) (slice-null? out_nbytes)
+                    (< (len out_nbytes) (* n_out 8)))
+              (return 0))
+            (let ((j i64 0))
+              (while (< j n_out)
+                (put-u64! ds (+ 425984 (* j 16)) (load-u64 outputs (* j 24)))
+                (put-u64! ds (+ (+ 425984 (* j 16)) 8) (load-u64 out_nbytes (* j 8)))
+                (set! j (+ j 1))))))
+        (let* ((ok_len i64 (if (< (len patch_ok) nbuf) (len patch_ok) nbuf))
+               (cnt i64 0) (j i64 0))
+          (while (< j n_out)
+            (let* ((idx i64 (+ cg_n_in j))
+                   (ok i64 (if (and (>= idx 0) (< idx ok_len) (!= (at patch_ok idx) 0)) 1 0)))
+              (put! ds (+ 491520 j) ok)
+              (if (!= ok 0) (set! cnt (+ cnt 1))))
+            (set! j (+ j 1)))
+          (return cnt))))
+
+    ;; Validates outputs[0..n_out) against pl's captured dtype/numel/nbytes & source buffers,
+    ;; optionally filling copy_dst[j] = outputs[j].dev_ptr.
+    ;; Returns -1 ok, (j << 1) shape/dtype mismatch, or ((j << 1) | 1) invalid graph buffer.
+    (def w7dl_cg_check_outputs ((pl (slice u8)) (outputs (slice u8)) (out_nbytes (slice u8))
+                                (patch_ok (slice u8)) (copy_dst (slice u8 mut))
+                                (n_out i64) (nbuf i64)) -> i64
+      (if (<= n_out 0) (return -1))
+      (if (or (> n_out 4096) (slice-null? pl) (< (len pl) 905736)
+              (slice-null? outputs) (< (len outputs) (* n_out 24))
+              (slice-null? out_nbytes) (< (len out_nbytes) (* n_out 8)))
+        (return 0))
+      (let* ((want_cp i64 (if (and (not (slice-null? copy_dst)) (>= (len copy_dst) (* n_out 8))) 1 0))
+             (cg_n_in i64 (call-leaf w7dl_sext32 (load-u32 pl 168)))
+             (cg_n_out i64 (call-leaf w7dl_sext32 (load-u32 pl 147632)))
+             (has_pk i64 (if (and (not (slice-null? patch_ok)) (>= cg_n_in 0)
+                                  (<= cg_n_in 1048576) (> nbuf 0)) 1 0))
+             (pk_lim i64 (if (!= has_pk 0) (if (< (len patch_ok) nbuf) (len patch_ok) nbuf) 0))
+             (j i64 0))
+        (while (< j n_out)
+          (let* ((ao i64 (* j 24))
+                 (dp i64 (load-u64 outputs ao))
+                 (ne i64 (load-u64 outputs (+ ao 8)))
+                 (dt i64 (call-leaf w7dl_sext32 (load-u32 outputs (+ ao 16))))
+                 (nb i64 (load-u64 out_nbytes (* j 8))))
+            (if (or (!= (call-leaf w7dl_sext32 (load-u32 pl (+ 278712 (* j 4)))) dt)
+                    (!= (load-u64 pl (+ 245944 (* j 8))) ne)
+                    (!= (load-u64 pl (+ 213176 (* j 8))) nb))
+              (return (shl j 1)))
+            (if (> nb 0)
+              (let ((src i64 (call-leaf w7dl_sext32 (load-u32 pl (+ 717040 (* j 4)))))
+                    (src_ok i64 0))
+                (if (= dp 0) (return (bit-or (shl j 1) 1)))
+                (if (and (>= src 0) (<= src j) (< src cg_n_out))
+                  (if (!= (load-u64 pl (+ 147640 (* src 16))) 0)
+                    (set! src_ok 1)
+                    (if (and (!= has_pk 0) (< (+ cg_n_in src) pk_lim)
+                             (!= (at patch_ok (+ cg_n_in src)) 0))
+                      (set! src_ok 1))))
+                (if (= src_ok 0) (return (bit-or (shl j 1) 1)))))
+            (if (!= want_cp 0) (put-u64! copy_dst (* j 8) dp)))
+          (set! j (+ j 1)))
+        (return -1)))
+
+    ;; Static-input pre-arming: phase=0 populates ds->in_ranges/out_ranges/cand_mask from caller
+    ;; in_slots[] and out_nbytes[]; phase=1 applies surviving ds->cand_mask into pl->cg_bind_want.
+    ;; n_io = (n_in << 32) | n_out; mode = (phase << 32) | streak_val.
+    (def w7dl_prearm_static ((pl (slice u8 mut)) (ds (slice u8 mut)) (inputs (slice u8))
+                             (in_slots (slice u8)) (outputs (slice u8)) (out_nbytes (slice u8))
+                             (n_io i64) (mode i64)) -> i64
+      (let ((n_in i64 (shr n_io 32)) (n_out i64 (bit-and n_io 4294967295))
+            (phase i64 (shr mode 32)) (sv i64 (bit-and mode 4294967295)))
+        (if (or (<= n_in 0) (> n_in 4096) (< n_out 0) (> n_out 4096)
+                (slice-null? pl) (< (len pl) 905736) (slice-null? ds) (< (len ds) 3563520)
+                (slice-null? inputs) (< (len inputs) (* n_in 24))
+                (slice-null? in_slots) (< (len in_slots) (* n_in 224)))
+          (return 0))
+        (if (= (at pl 716992) 0) (return 0))
+        (if (= phase 0)
+          (progn
+            (if (and (> n_out 0) (or (slice-null? outputs) (< (len outputs) (* n_out 24))
+                                     (slice-null? out_nbytes) (< (len out_nbytes) (* n_out 8))))
+              (return 0))
+            (let ((i i64 0) (cnt i64 0))
+              (while (< i n_in)
+                (let* ((ao i64 (* i 24))
+                       (dp i64 (load-u64 inputs ao))
+                       (fl i64 (load-u32 inputs (+ ao 20)))
+                       (nb i64 (load-u64 in_slots (+ (* i 224) 32)))
+                       (ok i64 (if (and (!= (bit-and fl 1) 0) (= (at pl (+ 663744 i)) 0) (!= dp 0)) 1 0)))
+                  (put-u64! ds (+ 360448 (* i 16)) dp)
+                  (put-u64! ds (+ (+ 360448 (* i 16)) 8) nb)
+                  (put! ds (+ 491520 i) ok)
+                  (if (!= ok 0) (set! cnt (+ cnt 1))))
+                (set! i (+ i 1)))
+              (let ((j i64 0))
+                (while (< j n_out)
+                  (put-u64! ds (+ 425984 (* j 16)) (load-u64 outputs (* j 24)))
+                  (put-u64! ds (+ (+ 425984 (* j 16)) 8) (load-u64 out_nbytes (* j 8)))
+                  (set! j (+ j 1))))
+              (return cnt))))
+        (let ((i i64 0) (armed i64 0))
+          (while (< i n_in)
+            (if (!= (at ds (+ 491520 i)) 0)
+              (progn
+                (put! pl (+ 659648 i) 1)
+                (put-u64! pl (+ 667840 (* i 8)) (load-u64 inputs (* i 24)))
+                (put-u32! pl (+ 700608 (* i 4)) sv)
+                (set! armed (+ armed 1))))
+            (set! i (+ i 1)))
+          (return armed))))))
+
+;; Capture buffer detachment (O(1) slot dedup + exact base output-then-scratch free order).
+(def xa-w7dl-cap-pool-src ()
+  '(
+    ;; Detaches captured output & scratch buffers from slots[] into pl, clears reg_h[], updates
+    ;; pl capture counters, and writes deduplicated slot indices to free into free_slots[0..n_free)
+    ;; in exact base order (outputs j=0..n_out-1 first, then non-output scratch i=0..n_ops-1).
+    ;; Returns ((overflow << 32) | n_free), or -1 on bad inputs.
+    (def w7dl_cg_detach_all ((pl (slice u8 mut)) (ds (slice u8 mut)) (slots (slice u8 mut))
+                             (out_regs (slice u8)) (reg_h (slice u8 mut)) (free_slots (slice u8 mut))
+                             (comp_epoch i64) (tf32 i64) (seen_gen i64)) -> i64
+      (if (or (slice-null? pl) (< (len pl) 905736) (slice-null? ds) (< (len ds) 3563520)
+              (slice-null? slots) (< (len slots) 224))
+        (return -1))
+      (let ((n_out i64 (call-leaf w7dl_sext32 (load-u32 pl 8)))
+            (n_ops i64 (call-leaf w7dl_sext32 (load-u32 pl 12)))
+            (sg i64 (bit-and seen_gen 4294967295)))
+        (if (or (< n_out 0) (> n_out 4096) (< n_ops 0) (> n_ops 16384)) (return -1))
+        (if (and (> n_out 0) (or (slice-null? out_regs) (< (len out_regs) (* n_out 4)))) (return -1))
+        (if (and (> n_ops 0) (or (slice-null? reg_h) (< (len reg_h) (* n_ops 8))
+                                 (slice-null? free_slots) (< (len free_slots) (* n_ops 4))))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i n_ops)
+            (put! ds (+ 561152 i) 0)
+            (put-u32! ds (+ 495616 (* i 4)) 4294967295)
+            (set! i (+ i 1))))
+        (let ((j i64 0))
+          (while (< j n_out)
+            (let ((ri i64 (call-leaf w7dl_sext32 (load-u32 out_regs (* j 4)))))
+              (if (or (< ri 0) (>= ri n_ops)) (return -1))
+              (put! ds (+ 561152 ri) 1))
+            (set! j (+ j 1))))
+        (let ((nf i64 0) (j i64 0))
+          (while (< j n_out)
+            (let* ((ri i64 (call-leaf w7dl_sext32 (load-u32 out_regs (* j 4))))
+                   (prev i64 (call-leaf w7dl_sext32 (load-u32 ds (+ 495616 (* ri 4))))))
+              (if (>= prev 0)
+                (progn
+                  (put-u32! pl (+ 717040 (* j 4)) (bit-and prev 4294967295))
+                  (put-u64! pl (+ 213176 (* j 8)) (load-u64 pl (+ 213176 (* prev 8))))
+                  (put-u64! pl (+ 245944 (* j 8)) (load-u64 pl (+ 245944 (* prev 8))))
+                  (put-u32! pl (+ 278712 (* j 4)) (load-u32 pl (+ 278712 (* prev 4))))
+                  (put-u64! pl (+ 147640 (* j 16)) 0)
+                  (put-u64! pl (+ (+ 147640 (* j 16)) 8) 0))
+                (progn
+                  (put-u32! pl (+ 717040 (* j 4)) (bit-and j 4294967295))
+                  (let* ((h i64 (load-u64 reg_h (* ri 8)))
+                         (off i64 (call-leaf w7dl_lookup_off slots h comp_epoch 0)))
+                    (if (and (>= off 0) (!= (load-u32 slots (+ off 216)) sg))
+                      (let ((ext i64 (at slots (+ off 128))))
+                        (put-u32! slots (+ off 216) sg)
+                        (put-u64! pl (+ 147640 (* j 16)) (load-u64 slots (+ off 104)))
+                        (put-u64! pl (+ (+ 147640 (* j 16)) 8) (if (!= ext 0) 0 (load-u64 slots (+ off 40))))
+                        (put-u64! pl (+ 213176 (* j 8)) (load-u64 slots (+ off 32)))
+                        (put-u64! pl (+ 245944 (* j 8)) (load-u64 slots (+ off 24)))
+                        (put-u32! pl (+ 278712 (* j 4)) (load-u32 slots (+ off 20)))
+                        (if (= ext 0)
+                          (progn
+                            (put-u64! slots (+ off 104) 0)
+                            (put-u64! slots (+ off 40) 0)
+                            (put-u64! slots (+ off 32) 0)))
+                        (if (< nf n_ops)
+                          (progn (put-u32! free_slots (* nf 4) (bit-and h 32767)) (set! nf (+ nf 1))))
+                        (put-u32! ds (+ 495616 (* ri 4)) (bit-and j 4294967295))
+                        (put-u64! reg_h (* ri 8) 0)))))))
+            (set! j (+ j 1)))
+          (let ((ns i64 (call-leaf w7dl_sext32 (load-u32 pl 295096))) (ovf i64 0) (i i64 0))
+            (if (< ns 0) (set! ns 0))
+            (while (< i n_ops)
+              (if (= (at ds (+ 561152 i)) 0)
+                (let ((h i64 (load-u64 reg_h (* i 8))))
+                  (if (!= h 0)
+                    (progn
+                      (let ((off i64 (call-leaf w7dl_lookup_off slots h comp_epoch 0)))
+                        (if (and (>= off 0) (!= (load-u32 slots (+ off 216)) sg))
+                          (progn
+                            (put-u32! slots (+ off 216) sg)
+                            (if (and (= (at slots (+ off 128)) 0) (!= (load-u64 slots (+ off 104)) 0))
+                              (if (< ns 20480)
+                                (progn
+                                  (put-u64! pl (+ 295104 (* ns 16)) (load-u64 slots (+ off 104)))
+                                  (put-u64! pl (+ (+ 295104 (* ns 16)) 8) (load-u64 slots (+ off 40)))
+                                  (set! ns (+ ns 1))
+                                  (put-u64! slots (+ off 104) 0)
+                                  (put-u64! slots (+ off 40) 0)
+                                  (put-u64! slots (+ off 32) 0))
+                                (set! ovf 1)))
+                            (if (< nf n_ops)
+                              (progn (put-u32! free_slots (* nf 4) (bit-and h 32767)) (set! nf (+ nf 1)))))))
+                      (put-u64! reg_h (* i 8) 0)))))
+              (set! i (+ i 1)))
+            (put-u32! pl 147632 (bit-and n_out 4294967295))
+            (put-u32! pl 295096 (bit-and ns 4294967295))
+            (put! pl 89 1)
+            (put! pl 91 (if (!= tf32 0) 1 0))
+            (put-u64! pl 128 (+ (load-u64 pl 128) 1))
+            (let ((cg_n_in i64 (call-leaf w7dl_sext32 (load-u32 pl 168))) (any_b i64 0) (k i64 0))
+              (if (> cg_n_in 4096) (set! cg_n_in 4096))
+              (while (< k cg_n_in)
+                (if (!= (at pl (+ 655552 k)) 0) (set! any_b 1))
+                (set! k (+ k 1)))
+              (if (!= any_b 0) (put-u64! pl 717000 (+ (load-u64 pl 717000) 1))))
+            (put! pl 716993 0)
+            (return (bit-or (shl ovf 32) nf))))))))
+
+;; Part 4b: Capture pool transfer, cap-in prep, and O(N)/O(N + k log N) heap pool eviction.
+(def xa-w7dl-pool-src ()
+  '(
+    ;; Transfers non-zero blocks from isolated capture cu_pool[] into pl->cg_scratch_bufs[].
+    ;; Updates pl->cg_n_scratch; returns 1 on overflow else 0.
+    (def w7dl_cg_transfer_pool ((pl (slice u8 mut)) (cu_pool (slice u8 mut)) (pool_len i64)) -> i64
+      (if (<= pool_len 0) (return 0))
+      (if (or (> pool_len 20480) (slice-null? pl) (< (len pl) 905736)
+              (slice-null? cu_pool) (< (len cu_pool) (* pool_len 24)))
+        (return 1))
+      (let ((ns i64 (call-leaf w7dl_sext32 (load-u32 pl 295096))) (ovf i64 0) (p i64 0))
+        (if (< ns 0) (set! ns 0))
+        (while (< p pool_len)
+          (let* ((po i64 (* p 24)) (dp i64 (load-u64 cu_pool (+ po 8))))
+            (if (!= dp 0)
+              (if (< ns 20480)
+                (progn
+                  (put-u64! pl (+ 295104 (* ns 16)) dp)
+                  (put-u64! pl (+ (+ 295104 (* ns 16)) 8) (load-u64 cu_pool po))
+                  (set! ns (+ ns 1))
+                  (put-u64! cu_pool (+ po 8) 0))
+                (set! ovf 1))))
+          (set! p (+ p 1)))
+        (put-u32! pl 295096 (bit-and ns 4294967295))
+        (return ovf)))
+
+    ;; Builds ds->cap_in_slots[0..n_in) & ds->cap_in_ptrs[0..n_in) from explicit in_slots & pl.
+    (def w7dl_prep_cap_in ((pl (slice u8)) (ds (slice u8 mut)) (in_slots (slice u8))
+                           (n_in i64) (ds_base i64)) -> i64
+      (if (<= n_in 0) (return 1))
+      (if (or (> n_in 4096) (slice-null? pl) (< (len pl) 905736)
+              (slice-null? ds) (< (len ds) 3563520)
+              (slice-null? in_slots) (< (len in_slots) (* n_in 224)))
+        (return 0))
+      (let ((i i64 0))
+        (while (< i n_in)
+          (let ((src_o i64 (* i 224))
+                (dst_o i64 (+ 839680 (* i 224)))
+                (k i64 0))
+            (while (< k 224)
+              (put-u64! ds (+ dst_o k) (load-u64 in_slots (+ src_o k)))
+              (set! k (+ k 8)))
+            (put-u64! ds (+ dst_o 104) (load-u64 pl (+ 622784 (* i 8))))
+            (if (= (at pl (+ 655552 i)) 0)
+              (put-u64! ds (+ dst_o 40) (load-u64 pl (+ (+ 176 (* i 16)) 8))))
+            (put-u64! ds (+ dst_o 96) 0)
+            (put! ds (+ dst_o 48) 1)
+            (put! ds dst_o 1)
+            (put-u64! ds (+ 1757184 (* i 8)) (+ ds_base dst_o)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Evicts cached blocks from cu_pool[0..pool_len) until pool_bytes <= cap_bytes or out_ptrs fills.
+    ;; cap_bytes == 0: O(k) tail pop (O(N) total drain).
+    ;; cap_bytes > 0: O(N) Floyd max-heapify (skipped when is_heap != 0 across batches) + O(k log N) extract-max.
+    ;; Writes evicted dev_ptrs to out_ptrs[] and [new_len, new_bytes] to out_meta[].
+    (def w7dl_pool_evict_to_cap ((cu_pool (slice u8 mut)) (pool_len i64) (pool_bytes i64)
+                                 (cap_bytes i64) (is_heap i64) (out_ptrs (slice u8 mut))
+                                 (out_meta (slice u8 mut))) -> i64
+      (if (or (slice-null? out_meta) (< (len out_meta) 16)) (return 0))
+      (put-u64! out_meta 0 pool_len)
+      (put-u64! out_meta 8 pool_bytes)
+      (if (or (<= pool_len 0) (u<= pool_bytes cap_bytes)
+              (slice-null? cu_pool) (slice-null? out_ptrs)
+              (< (len cu_pool) 24) (> pool_len (udiv (len cu_pool) 24)) (< (len out_ptrs) 8))
+        (return 0))
+      (let ((out_cap i64 (shr (len out_ptrs) 3))
+            (cur_len i64 pool_len) (cur_b i64 pool_bytes) (ne i64 0))
+        (if (= cap_bytes 0)
+          (while (and (> cur_len 0) (u> cur_b 0) (< ne out_cap))
+            (set! cur_len (- cur_len 1))
+            (let* ((lo i64 (* cur_len 24))
+                   (ab i64 (load-u64 cu_pool lo))
+                   (dp i64 (load-u64 cu_pool (+ lo 8))))
+              (set! cur_b (if (u>= cur_b ab) (- cur_b ab) 0))
+              (if (!= dp 0)
+                (progn (put-u64! out_ptrs (* ne 8) dp) (set! ne (+ ne 1))))))
+          (progn
+            (if (and (= is_heap 0) (> cur_len 1))
+              (let ((idx i64 (shr cur_len 1)))
+                (while (> idx 0)
+                  (set! idx (- idx 1))
+                  (call-leaf w7dl_pool_sift_down cu_pool cur_len idx))))
+            (while (and (> cur_len 0) (u> cur_b cap_bytes) (< ne out_cap))
+              (let ((best_ab i64 (load-u64 cu_pool 0))
+                    (dp i64 (load-u64 cu_pool 8)))
+                (set! cur_len (- cur_len 1))
+                (if (> cur_len 0)
+                  (let ((lo i64 (* cur_len 24)))
+                    (put-u64! cu_pool 0 (load-u64 cu_pool lo))
+                    (put-u64! cu_pool 8 (load-u64 cu_pool (+ lo 8)))
+                    (put-u64! cu_pool 16 (load-u64 cu_pool (+ lo 16)))
+                    (call-leaf w7dl_pool_sift_down cu_pool cur_len 0)))
+                (set! cur_b (if (u>= cur_b best_ab) (- cur_b best_ab) 0))
+                (if (!= dp 0)
+                  (progn (put-u64! out_ptrs (* ne 8) dp) (set! ne (+ ne 1))))))))
+        (put-u64! out_meta 0 cur_len)
+        (put-u64! out_meta 8 cur_b)
+        (return ne)))))
+
+;; Plan REF_HANDLE O(1)-dedup overlap probe and resumable interval collector.
+(def xa-w7dl-refs-policy-src ()
+  '(
+    ;; Probes one handle against [base, base+nbytes), deduplicating via RtSlot.dlp_ref_seen.
+    (def- w7dl_probe_one_h ((slots (slice u8 mut)) (h i64) (seen_gen i64) (comp_epoch i64)
+                            (base i64) (nbytes i64)) -> i64
+      (let ((off i64 (call-leaf w7dl_lookup_off slots h comp_epoch 1)))
+        (if (or (< off 0) (= (at slots (+ off 48)) 0)) (return 0))
+        (let ((dp i64 (load-u64 slots (+ off 104)))
+              (nb i64 (load-u64 slots (+ off 32)))
+              (sg i64 (bit-and seen_gen 4294967295)))
+          (if (or (= dp 0) (= nb 0) (= (load-u32 slots (+ off 216)) sg)) (return 0))
+          (put-u32! slots (+ off 216) sg)
+          (return (call-leaf w7dl_ovlp base nbytes dp nb)))))
+
+    ;; Appends one deduplicated live CUDA handle as raw (dev_ptr, nbytes, -1) into iv[io_n].
+    ;; Caller converts nbytes -> inclusive last via Wave 5 dlp_as_interval_last.
+    (def- w7dl_collect_one_h ((slots (slice u8 mut)) (h i64) (seen_gen i64) (comp_epoch i64)
+                              (iv (slice u8 mut)) (io_n i64) (cap i64)) -> i64
+      (let ((off i64 (call-leaf w7dl_lookup_off slots h comp_epoch 1)))
+        (if (or (< off 0) (= (at slots (+ off 48)) 0)) (return 0))
+        (let ((dp i64 (load-u64 slots (+ off 104)))
+              (nb i64 (load-u64 slots (+ off 32)))
+              (sg i64 (bit-and seen_gen 4294967295)))
+          (if (or (= dp 0) (= nb 0) (= (load-u32 slots (+ off 216)) sg)) (return 0))
+          (if (or (< io_n 0) (>= io_n cap) (slice-null? iv) (< (len iv) 24)
+                  (>= io_n (udiv (len iv) 24)))
+            (return -1))
+          (put-u32! slots (+ off 216) sg)
+          (let ((io i64 (* io_n 24)))
+            (put-u64! iv io dp)
+            (put-u64! iv (+ io 8) nb)
+            (put-u32! iv (+ io 16) 4294967295))
+          (return 1))))
+
+    ;; Scans all inline op->refs[0..7] across ops[0..n_ops) for overlap with [base, base+nbytes).
+    (def w7dl_ref_probe_ops ((ops (slice u8)) (n_ops i64) (slots (slice u8 mut))
+                             (seen_gen i64) (comp_epoch i64) (base i64) (nbytes i64)) -> i64
+      (if (or (<= n_ops 0) (= base 0) (= nbytes 0)
+              (slice-null? ops) (slice-null? slots) (< (len ops) 552)
+              (> n_ops (udiv (len ops) 552)))
+        (return 0))
+      (let ((i i64 0) (extra i64 0))
+        (while (< i n_ops)
+          (let* ((oo i64 (* i 552))
+                 (k i64 (call-leaf w7dl_sext32 (load-u32 ops oo)))
+                 (r i64 0))
+            (while (< r 8)
+              (let ((ro i64 (+ (+ oo 32) (* r 16))))
+                (if (= (at ops ro) 3)
+                  (if (!= (call-leaf w7dl_probe_one_h slots (load-u64 ops (+ ro 8)) seen_gen comp_epoch base nbytes) 0)
+                    (return 1))))
+              (set! r (+ r 1)))
+            (if (and (!= (call-leaf w7dl_is_multi_op k) 0) (!= (load-u64 ops (+ oo 544)) 0))
+              (set! extra 2))
+            (if (and (= k 36) (!= (load-u64 ops (+ oo 480)) 0))
+              (set! extra 2)))
+          (set! i (+ i 1)))
+        (return extra)))
+
+    ;; Scans RtPlanRef or RtPlanKernelArg array for overlap with [base, base+nbytes).
+    ;; ak_off == -1 denotes no arg_kind field (RtPlanRef); otherwise requires 0 <= ak_off <= stride - 8.
+    (def w7dl_ref_probe_arr ((arr (slice u8)) (n i64) (stride i64) (ref_off i64) (ak_off i64)
+                             (slots (slice u8 mut)) (seen_gen i64) (comp_epoch i64)
+                             (base i64) (nbytes i64)) -> i64
+      (if (or (<= n 0) (< stride 16) (< ref_off 0) (> ref_off (- stride 16))
+              (< ak_off -1) (and (>= ak_off 0) (> ak_off (- stride 8)))
+              (= base 0) (= nbytes 0) (slice-null? arr) (slice-null? slots)
+              (< (len arr) stride) (> n (udiv (len arr) stride)))
+        (return 0))
+      (let ((i i64 0))
+        (while (< i n)
+          (let ((eo i64 (* i stride)) (ak_ok i64 1))
+            (if (>= ak_off 0)
+              (let ((ak i64 (at arr (+ eo ak_off))))
+                (set! ak_ok (if (or (= ak 1) (= ak 2)) 1 0))))
+            (if (and (!= ak_ok 0) (= (at arr (+ eo ref_off)) 3))
+              (if (!= (call-leaf w7dl_probe_one_h slots (load-u64 arr (+ (+ eo ref_off) 8))
+                                                  seen_gen comp_epoch base nbytes) 0)
+                (return 1))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Resumable collector for inline op->refs[0..7]. cursor[0..2] u64 = [op_i, ref_r, has_extra].
+    (def w7dl_ref_collect_ops ((ops (slice u8)) (n_ops i64) (slots (slice u8 mut))
+                               (seen_gen i64) (comp_epoch i64) (iv (slice u8 mut))
+                               (cur_n i64) (cap i64) (cursor (slice u8 mut))) -> i64
+      (if (or (slice-null? cursor) (< (len cursor) 24) (< cur_n 0) (< cap 0)) (return -1))
+      (if (= n_ops 0) (return cur_n))
+      (if (or (< n_ops 0) (slice-null? ops) (slice-null? slots) (< (len ops) 552)
+              (> n_ops (udiv (len ops) 552)))
+        (return -1))
+      (let ((i i64 (load-u64 cursor 0)) (r0 i64 (load-u64 cursor 8))
+            (extra i64 (load-u64 cursor 16)) (n i64 cur_n))
+        (if (< i 0) (set! i 0))
+        (if (< r0 0) (set! r0 0))
+        (while (< i n_ops)
+          (let* ((oo i64 (* i 552))
+                 (k i64 (call-leaf w7dl_sext32 (load-u32 ops oo)))
+                 (r i64 r0))
+            (set! r0 0)
+            (while (< r 8)
+              (let ((ro i64 (+ (+ oo 32) (* r 16))))
+                (if (= (at ops ro) 3)
+                  (let ((st i64 (call-leaf w7dl_collect_one_h slots (load-u64 ops (+ ro 8))
+                                                              seen_gen comp_epoch iv n cap)))
+                    (if (< st 0)
+                      (progn
+                        (put-u64! cursor 0 i) (put-u64! cursor 8 r) (put-u64! cursor 16 extra)
+                        (return (- 0 (+ n 1)))))
+                    (set! n (+ n st)))))
+              (set! r (+ r 1)))
+            (if (and (!= (call-leaf w7dl_is_multi_op k) 0) (!= (load-u64 ops (+ oo 544)) 0))
+              (set! extra 1))
+            (if (and (= k 36) (!= (load-u64 ops (+ oo 480)) 0))
+              (set! extra 1)))
+          (set! i (+ i 1)))
+        (put-u64! cursor 0 n_ops) (put-u64! cursor 8 0) (put-u64! cursor 16 extra)
+        (return n)))
+
+    ;; Resumable collector for RtPlanRef or RtPlanKernelArg array. cursor[0] = next index.
+    (def w7dl_ref_collect_arr ((arr (slice u8)) (count i64) (stride i64) (ref_off i64) (ak_off i64)
+                               (slots (slice u8 mut)) (seen_gen i64) (comp_epoch i64)
+                               (iv (slice u8 mut)) (cur_n i64) (cap i64) (cursor (slice u8 mut))) -> i64
+      (if (or (slice-null? cursor) (< (len cursor) 8) (< cur_n 0) (< cap 0)) (return -1))
+      (if (= count 0) (return cur_n))
+      (if (or (< count 0) (< stride 16) (< ref_off 0) (> ref_off (- stride 16))
+              (< ak_off -1) (and (>= ak_off 0) (> ak_off (- stride 8)))
+              (slice-null? arr) (slice-null? slots) (< (len arr) stride)
+              (> count (udiv (len arr) stride)))
+        (return -1))
+      (let ((i i64 (load-u64 cursor 0)) (n i64 cur_n))
+        (if (< i 0) (set! i 0))
+        (while (< i count)
+          (let ((eo i64 (* i stride)) (ak_ok i64 1))
+            (if (>= ak_off 0)
+              (let ((ak i64 (at arr (+ eo ak_off))))
+                (set! ak_ok (if (or (= ak 1) (= ak 2)) 1 0))))
+            (if (and (!= ak_ok 0) (= (at arr (+ eo ref_off)) 3))
+              (let ((st i64 (call-leaf w7dl_collect_one_h slots (load-u64 arr (+ (+ eo ref_off) 8))
+                                                          seen_gen comp_epoch iv n cap)))
+                (if (< st 0) (progn (put-u64! cursor 0 i) (return (- 0 (+ n 1)))))
+                (set! n (+ n st)))))
+          (set! i (+ i 1)))
+        (put-u64! cursor 0 count)
+        (return n)))))
+
+;; Part 5b: Eager direct-output planner, per-output verifier, and stream switch.
+(def xa-w7dl-eager-policy-src ()
+  '(
+    ;; Eager direct-output planner (ds->cand_mask[0..n_out) populated via Wave 5 dlp_as_can_direct_output_op):
+    ;; phase=0 clears ds->eager_reg_to_out, fills ds->out_ranges from explicit outputs/out_nbytes,
+    ;; and returns candidate count (caller populates ds->in_ranges from explicit in_ptrs only when > 0);
+    ;; phase=1 maps surviving ds->cand_mask into first-claim ds->eager_reg_to_out[ri] = j.
+    (def w7dl_prep_eager ((ds (slice u8 mut)) (out_regs (slice u8)) (outputs (slice u8))
+                          (out_nbytes (slice u8)) (n_ops i64) (n_out i64) (phase i64)) -> i64
+      (if (or (< n_ops 0) (> n_ops 16384) (< n_out 0) (> n_out 4096)
+              (slice-null? ds) (< (len ds) 3563520))
+        (return 0))
+      (if (= phase 0)
+        (progn
+          (let ((i i64 0))
+            (while (< i n_ops)
+              (put-u32! ds (+ 2412544 (* i 4)) 4294967295)
+              (set! i (+ i 1))))
+          (if (or (<= n_out 0) (slice-null? outputs) (< (len outputs) (* n_out 24))
+                  (slice-null? out_nbytes) (< (len out_nbytes) (* n_out 8)))
+            (return 0))
+          (let ((j i64 0) (cnt i64 0))
+            (while (< j n_out)
+              (put-u64! ds (+ 425984 (* j 16)) (load-u64 outputs (* j 24)))
+              (put-u64! ds (+ (+ 425984 (* j 16)) 8) (load-u64 out_nbytes (* j 8)))
+              (if (!= (at ds (+ 491520 j)) 0) (set! cnt (+ cnt 1)))
+              (set! j (+ j 1)))
+            (return cnt))))
+      (if (or (<= n_out 0) (slice-null? out_regs) (< (len out_regs) (* n_out 4))) (return 0))
+      (let ((j i64 0) (mapped i64 0))
+        (while (< j n_out)
+          (if (!= (at ds (+ 491520 j)) 0)
+            (let ((ri i64 (call-leaf w7dl_sext32 (load-u32 out_regs (* j 4)))))
+              (if (and (>= ri 0) (< ri n_ops)
+                       (< (call-leaf w7dl_sext32 (load-u32 ds (+ 2412544 (* ri 4)))) 0))
+                (progn
+                  (put-u32! ds (+ 2412544 (* ri 4)) (bit-and j 4294967295))
+                  (set! mapped (+ mapped 1))))))
+          (set! j (+ j 1)))
+        (return mapped)))
+
+    ;; Verifies single eager output out_idx using explicit reg_h & out_nb;
+    ;; writes source dev_ptr/host_ptr to out_src[0]. Returns 0 ok, -1 mismatch.
+    (def w7dl_check_eager_out ((reg_h (slice u8)) (slots (slice u8 mut)) (out_regs (slice u8))
+                               (outputs (slice u8)) (out_idx i64) (out_nb i64) (n_ops i64)
+                               (is_cuda i64) (comp_epoch i64) (out_src (slice u8 mut))) -> i64
+      (if (or (< out_idx 0) (>= out_idx 4096) (< out_nb 0) (< n_ops 0) (> n_ops 16384)
+              (slice-null? reg_h) (< (len reg_h) (* n_ops 8)) (slice-null? slots)
+              (slice-null? out_regs) (< (len out_regs) (* (+ out_idx 1) 4))
+              (slice-null? outputs) (< (len outputs) (* (+ out_idx 1) 24))
+              (slice-null? out_src) (< (len out_src) 8))
+        (return -1))
+      (let ((ri i64 (call-leaf w7dl_sext32 (load-u32 out_regs (* out_idx 4)))))
+        (if (or (< ri 0) (>= ri n_ops)) (return -1))
+        (let* ((h i64 (load-u64 reg_h (* ri 8)))
+               (off i64 (call-leaf w7dl_lookup_off slots h comp_epoch 0)))
+          (if (< off 0) (return -1))
+          (let* ((ao i64 (* out_idx 24))
+                 (dt i64 (call-leaf w7dl_sext32 (load-u32 outputs (+ ao 16))))
+                 (ne i64 (load-u64 outputs (+ ao 8))))
+            (if (or (!= (call-leaf w7dl_sext32 (load-u32 slots (+ off 20))) dt)
+                    (!= (load-u64 slots (+ off 24)) ne)
+                    (!= (load-u64 slots (+ off 32)) out_nb))
+              (return -1))
+            (put-u64! out_src 0 (load-u64 slots (+ off (if (!= is_cuda 0) 104 96))))
+            (return 0)))))
+
+    ;; Computes next stream target, saved_stream, and active flag for alien_ml_dlpack_set_stream.
+    (def w7dl_stream_switch_plan ((cu_stream i64) (cur_stream i64) (saved_stream i64)
+                                  (active i64) (out_plan (slice u8 mut))) -> i64
+      (if (or (slice-null? out_plan) (< (len out_plan) 24)) (return 0))
+      (if (= cu_stream -1)
+        (progn
+          (if (= active 0) (return 0))
+          (put-u64! out_plan 0 saved_stream)
+          (put-u64! out_plan 8 saved_stream)
+          (put-u64! out_plan 16 0)
+          (return 1)))
+      (put-u64! out_plan 0 cu_stream)
+      (put-u64! out_plan 8 (if (= active 0) cur_stream saved_stream))
+      (put-u64! out_plan 16 1)
+      (return 1))))
+
+;; Lazy 4-phase CUDA Graph / CG_PATCH opt-in policy and RtDlPlanStats / RtDlPlanPatchStats packing.
+(def xa-w7dl-run-stats-src ()
+  '(
+    ;; Lazy 4-phase policy for alien_ml_dlpack_plan_run_ptrs (separates read-only planning from commit):
+    ;;   phase=0 (query, read-only): caps bits 0=is_cu_loaded, 1=is_cuda, 2=cm_ge0, 3=not_cap.
+    ;;           returns bit0=need_auto, bit1=need_patch_check, bit2=may_use_cg.
+    ;;   phase=1 (commit auto-enable): caps bits 0=cm_gt0, 1=env_cg_off, 2=env_b_off, 3=env_bc_off.
+    ;;           returns 1 iff pl->cgraph_enable committed (caller must then invoke rt_plan_cgp_env(pl)).
+    ;;   phase=2 (patch plan, read-only, called AFTER rt_plan_cgp_env): caps bit0=is_cuda.
+    ;;           returns 0=no-op, 1=commit directly, 2=must rt_plan_cg_destroy(st, pl) BEFORE phase=3.
+    ;;   phase=3 (commit CG_PATCH, called ONLY AFTER destroy succeeded or phase=2==1): caps bit0=env_pr_off.
+    (def w7dl_plan_run_policy ((pl (slice u8 mut)) (run_flags i64) (phase i64)
+                               (caps_mask i64) (max_pool i64)) -> i64
+      (if (or (slice-null? pl) (< (len pl) 905736)) (return 0))
+      (let ((no_cg i64 (bit-and run_flags 2))
+            (want_patch i64 (bit-and run_flags 4)))
+        (if (= phase 0)
+          (let* ((is_cu_ld i64 (bit-and caps_mask 1))
+                 (is_cu i64 (bit-and (shr caps_mask 1) 1))
+                 (cm_ge0 i64 (bit-and (shr caps_mask 2) 1))
+                 (not_cap i64 (bit-and (shr caps_mask 3) 1))
+                 (n_ops i64 (call-leaf w7dl_sext32 (load-u32 pl 12)))
+                 (need_auto i64 (if (and (= (at pl 88) 0) (= (at pl 90) 0) (= no_cg 0)
+                                         (!= cm_ge0 0) (!= is_cu_ld 0)) 1 0))
+                 (need_patch i64 (if (and (!= want_patch 0) (= (at pl 733448) 0)
+                                          (= (at pl 92) 0) (!= is_cu 0)) 2 0))
+                 (may_cg i64 (if (and (!= is_cu_ld 0) (!= not_cap 0) (= (at pl 90) 0)
+                                      (!= cm_ge0 0) (= no_cg 0) (<= n_ops max_pool)
+                                      (or (!= (at pl 88) 0) (!= need_auto 0))) 4 0)))
+            (return (bit-or (bit-or need_auto need_patch) may_cg))))
+        (if (= phase 1)
+          (let ((cm_gt0 i64 (bit-and caps_mask 1))
+                (env_cg_off i64 (bit-and (shr caps_mask 1) 1))
+                (env_b_off i64 (bit-and (shr caps_mask 2) 1))
+                (env_bc_off i64 (bit-and (shr caps_mask 3) 1)))
+            (if (or (!= cm_gt0 0) (= env_cg_off 0))
+              (progn
+                (put! pl 88 1)
+                (put! pl 716992 (if (= env_b_off 0) 1 0))
+                (put! pl 733424 (if (= env_bc_off 0) 1 0))
+                (return 1)))
+            (return 0)))
+        (if (= phase 2)
+          (let ((is_cu i64 (bit-and caps_mask 1)))
+            (if (and (!= want_patch 0) (= (at pl 733448) 0) (= (at pl 92) 0) (!= is_cu 0))
+              (return (if (or (!= (load-u64 pl 160) 0) (!= (at pl 89) 0)) 2 1)))
+            (return 0)))
+        (if (= phase 3)
+          (let ((env_pr_off i64 (bit-and caps_mask 1)))
+            (put! pl 733448 1)
+            (put! pl 733449 (if (= env_pr_off 0) 1 0))
+            (return 1)))
+        (return 0)))
+
+    ;; Populates RtDlPlanStats (kind=0, 56 B) or RtDlPlanPatchStats (kind=1, 56 B) from RtCompiledPlan.
+    (def w7dl_fill_plan_stats ((pl (slice u8)) (kind i64) (node_sets i64) (out_buf (slice u8 mut))) -> i64
+      (if (or (slice-null? pl) (< (len pl) 905736) (slice-null? out_buf) (< (len out_buf) 56))
+        (return 0))
+      (if (= kind 0)
+        (progn
+          (put-u32! out_buf 0 (load-u32 pl 12))
+          (put-u32! out_buf 4 (if (!= (at pl 88) 0) 1 0))
+          (put-u32! out_buf 8 (if (!= (at pl 89) 0) 1 0))
+          (put-u32! out_buf 12 (if (!= (at pl 90) 0) 1 0))
+          (put-u64! out_buf 16 (load-u64 pl 128))
+          (put-u64! out_buf 24 (load-u64 pl 136))
+          (put-u64! out_buf 32 (load-u64 pl 717016))
+          (put-u64! out_buf 40 (load-u64 pl 717024))
+          (put-u64! out_buf 48 (load-u64 pl 733432))
+          (return 1)))
+      (put-u32! out_buf 0 (if (!= (at pl 733448) 0) 1 0))
+      (put-u32! out_buf 4 (if (!= (load-u64 pl 733440) 0) 1 0))
+      (put-u32! out_buf 8 (load-u32 pl 741644))
+      (put-u32! out_buf 12 (load-u32 pl 741648))
+      (put-u64! out_buf 16 (load-u64 pl 741656))
+      (put-u64! out_buf 24 (load-u64 pl 741664))
+      (put-u64! out_buf 32 (load-u64 pl 741672))
+      (put-u64! out_buf 40 (if (!= (load-u64 pl 733440) 0) node_sets 0))
+      (put-u64! out_buf 48 (load-u64 pl 741680))
+      (return 1))))

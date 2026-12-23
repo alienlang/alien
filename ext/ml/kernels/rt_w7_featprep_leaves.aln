@@ -1,0 +1,464 @@
+;;; ext/ml/kernels/rt_w7_featprep_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_featprep_ops.h.
+;;;
+;;; Implements exact 128-bit Barrett FastDiv reciprocal init, 128-bit overflow-safe worker splitting,
+;;; open-addressing vocab sizing/validation, O(N) 4-pass 256-bucket LSD radix sort quantiles (with
+;;; O(1) k==1 fast path and DAZ subnormal canonicalization), LIST_SLICE overflow-safe planning/
+;;; up-offs/pack validation, and RPC verb/hash/hex/plan helpers.
+;;; Hot per-element hash/offsets-scan/vocab-build/vocab-probe/slice-copy/dedup loops and hardware-FP
+;;; DENSE_STATS/DENSE_TRANSFORM paths remain in native C11 inside ext/ml/rt_featprep_ops.h.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Pinned struct layouts (verified with _Static_assert in ext/ml/rt_featprep_ops.h):
+;;   FpFastDiv  (24 B): +0 d(u64), +8 m(u64), +16 shift(u32), +20 pow2(u8)
+;;   FpSeen     (16 B): +0 key(u64), +8 stamp(u64)
+
+;; Part 1: FastDiv and 128-bit overflow-safe split.
+(def xa-w7fp-hash-core-src ()
+  '(
+    ;; Returns 1 iff n != 0 and n is a power of two.
+    (def- w7fp_pow2 ((n i64)) -> i64
+      (return (if (and (!= n 0) (= (bit-and n (- n 1)) 0)) 1 0)))
+
+    ;; Exact 128-bit Barrett reciprocal m = floor(2^(64+p) / d) for non-pow2 d in [3, INT64_MAX].
+    ;; Uses 2 unsigned 64-bit divisions for p <= 31 (d < 2^32), and 2 divisions + <= 12 umulh steps for p >= 32.
+    (def- w7fp_fastdiv_m ((d i64) (p i64)) -> i64
+      (if (<= p 31)
+        (let* ((top i64 (shl 1 (+ 32 p)))
+               (q1 i64 (udiv top d))
+               (r1 i64 (- top (* q1 d)))
+               (q0 i64 (udiv (shl r1 32) d)))
+          (return (bit-or (shl q1 32) q0))))
+      (let* ((v i64 (shl d (- 63 p)))
+             (d1 i64 (+ (shr v 32) 1))
+             (q_hi i64 (if (= d1 4294967296) 2147483648 (udiv (shl 1 63) d1)))
+             (q i64 (shl q_hi 32))
+             (hi i64 (umulh q d))
+             (lo i64 (* q d))
+             (tgt i64 (shl 1 p))
+             (r_hi i64 (- (- tgt hi) (if (!= lo 0) 1 0)))
+             (r_lo i64 (- 0 lo))
+             (sh i64 (- p 30))
+             (r_top i64 (bit-or (shl r_hi (- 64 sh)) (shr r_lo sh)))
+             (d_top i64 (+ (shr d sh) 1)))
+        (set! q (+ q (udiv r_top d_top)))
+        (while (u< (umulh (+ q 1) d) tgt)
+          (set! q (+ q 1)))
+        (return q)))
+
+    ;; Exact unsigned 128-by-64 division floor(((hi << 64) | lo) / d) given 0 <= hi < d.
+    (def- w7fp_udiv128_64 ((hi i64) (lo i64) (d i64)) -> i64
+      (let ((rem i64 hi) (q i64 0) (bit i64 63))
+        (while (>= bit 0)
+          (let* ((cy i64 (shr rem 63))
+                 (r2 i64 (bit-or (shl rem 1) (bit-and (shr lo bit) 1))))
+            (if (or (!= cy 0) (u>= r2 d))
+              (progn (set! rem (- r2 d)) (set! q (bit-or q (shl 1 bit))))
+              (set! rem r2)))
+          (set! bit (- bit 1)))
+        (return q)))
+
+    ;; Initializes FpFastDiv (24 B) for divisor d in [0, INT64_MAX].
+    (def w7fp_fastdiv_init ((d i64) (out_fd (slice u8 mut))) -> i64
+      (if (or (slice-null? out_fd) (< (len out_fd) 24)) (return 0))
+      (let ((p2 i64 (if (or (= d 0) (!= (call-leaf w7fp_pow2 d) 0)) 1 0)))
+        (put-u64! out_fd 0 d)
+        (put-u64! out_fd 8 0)
+        (put-u32! out_fd 16 0)
+        (put! out_fd 20 p2)
+        (if (and (= p2 0) (> d 0))
+          (let* ((p i64 (- 63 (clz d)))
+                 (m i64 (call-leaf w7fp_fastdiv_m d p)))
+            (put-u64! out_fd 8 m)
+            (put-u32! out_fd 16 (bit-and p 4294967295))))
+        (return 1)))
+
+    ;; Overflow-safe work partition floor(n * tid / nt) = (n / nt) * tid + floor(((n % nt) * tid) / nt).
+    (def w7fp_split ((n i64) (tid i64) (nt i64)) -> i64
+      (if (or (<= n 0) (<= nt 0) (<= tid 0)) (return 0))
+      (if (>= tid nt) (return n))
+      (let* ((q i64 (udiv n nt))
+             (r i64 (urem n nt))
+             (hi i64 (umulh r tid))
+             (lo i64 (* r tid))
+             (extra i64 (if (= hi 0) (udiv lo nt) (call-leaf w7fp_udiv128_64 hi lo nt))))
+        (return (+ (* q tid) extra))))))
+
+;; Part 2: Open-addressing vocab sizing and header/bounds validation.
+(def xa-w7fp-vocab-src ()
+  '(
+    ;; Computes smallest power-of-2 capacity c >= 2*n with c * entry_size <= max_bytes, or 0 on overflow.
+    (def w7fp_table_capacity ((n i64) (entry_size i64) (max_bytes i64)) -> i64
+      (if (or (< n 0) (<= entry_size 0) (<= max_bytes 0)) (return 0))
+      (if (!= (umulh n 2) 0) (return 0))
+      (let ((need i64 (* n 2)) (c i64 1))
+        (while (u< c need)
+          (if (!= (shr c 63) 0) (return 0))
+          (set! c (shl c 1)))
+        (if (or (!= (umulh c entry_size) 0) (u> (* c entry_size) max_bytes)) (return 0))
+        (return c)))
+
+    ;; Validates vocab tensor header, backing byte capacity, and OOV bucket range; returns cap (> 0) or 0 if invalid.
+    (def w7fp_vocab_validate ((base (slice u8)) (numel i64) (oov i64)) -> i64
+      (if (or (< numel 4) (!= (bit-and numel 1) 0) (<= oov 0) (slice-null? base)
+              (< (len base) 16) (> numel (shr (len base) 3)))
+        (return 0))
+      (let ((cap i64 (shr (- numel 2) 1))
+            (magic i64 (load-u64 base 0))
+            (cnt i64 (load-u64 base 8)))
+        (if (or (!= magic 5066644479222563377) (= (call-leaf w7fp_pow2 cap) 0)
+                (u> cnt (shr cap 1)) (u> oov (- 9223372036854775807 cnt)))
+          (return 0))
+        (return cap)))))
+
+;; Part 3: O(N) 4-pass 256-bucket LSD radix sort quantiles extraction (with O(1) k==1 fast path).
+(def xa-w7fp-quant-src ()
+  '(
+    ;; Zeros 4x256 u64 histogram hist[0..8192), filters finite f32s into tmp_f32[0..n) as order-preserving
+    ;; 32-bit unsigned keys, and builds all 4 byte histograms in one pass. When daz != 0, subnormals
+    ;; ((bits & 0x7FFFFFFF) < 0x00800000) are canonicalized to +0.0f (0) matching x86 DAZ hardware semantics.
+    (def- w7fp_quant_filter_hist ((in_f32 (slice u8)) (tmp_f32 (slice u8 mut))
+                                  (hist (slice u8 mut)) (numel i64) (daz i64)) -> i64
+      (let ((z i64 0))
+        (while (< z 8192)
+          (put-u64! hist z 0)
+          (set! z (+ z 8))))
+      (let ((zlim i64 (if (!= daz 0) 8388608 1)) (n i64 0) (i i64 0))
+        (while (< i numel)
+          (let ((u i64 (load-u32 in_f32 (* i 4))))
+            (if (!= (bit-and u 2139095040) 2139095040)
+              (let* ((u0 i64 (if (< (bit-and u 2147483647) zlim) 0 u))
+                     (key i64 (if (!= (bit-and u0 2147483648) 0)
+                                (bit-and (bit-not u0) 4294967295)
+                                (bit-xor u0 2147483648)))
+                     (p0 i64 (shl (bit-and key 255) 3))
+                     (p1 i64 (+ 2048 (shl (bit-and (shr key 8) 255) 3)))
+                     (p2 i64 (+ 4096 (shl (bit-and (shr key 16) 255) 3)))
+                     (p3 i64 (+ 6144 (shl (bit-and (shr key 24) 255) 3))))
+                (put-u32! tmp_f32 (* n 4) key)
+                (put-u64! hist p0 (+ (load-u64 hist p0) 1))
+                (put-u64! hist p1 (+ (load-u64 hist p1) 1))
+                (put-u64! hist p2 (+ (load-u64 hist p2) 1))
+                (put-u64! hist p3 (+ (load-u64 hist p3) 1))
+                (set! n (+ n 1)))))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Runs one 256-bucket LSD radix pass src[0..n) -> dst[0..n) using hist[hoff..hoff+2048).
+    ;; Returns 1 if scattered, 0 if all keys share one byte (pass skipped).
+    (def- w7fp_quant_lsd_pass ((src (slice u8)) (dst (slice u8 mut)) (hist (slice u8 mut))
+                               (hoff i64) (shift i64) (n i64)) -> i64
+      (let ((sum i64 0) (b i64 0))
+        (while (< b 256)
+          (let* ((ho i64 (+ hoff (shl b 3))) (c i64 (load-u64 hist ho)))
+            (if (= c n) (return 0))
+            (put-u64! hist ho sum)
+            (set! sum (+ sum c)))
+          (set! b (+ b 1))))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((ky i64 (load-u32 src (* i 4)))
+                 (po i64 (+ hoff (shl (bit-and (shr ky shift) 255) 3)))
+                 (pos i64 (load-u64 hist po)))
+            (put-u64! hist po (+ pos 1))
+            (put-u32! dst (* pos 4) ky))
+          (set! i (+ i 1))))
+      (return 1))))
+
+;; Part 4c: Quantile boundary extraction and top-level export.
+(def xa-w7fp-quant-emit-src ()
+  '(
+    ;; Extracts deduplicated quantile boundaries in-place from sorted keys in tmp_f32[0..n) -> tmp_f32[0..m).
+    (def- w7fp_quant_emit_self ((tmp_f32 (slice u8 mut)) (n i64) (k i64)) -> i64
+      (let ((m i64 0))
+        (if (u> k n)
+          (let ((idx i64 0))
+            (while (< idx n)
+              (let* ((ky i64 (load-u32 tmp_f32 (* idx 4)))
+                     (fb i64 (if (!= (bit-and ky 2147483648) 0)
+                               (bit-xor ky 2147483648)
+                               (bit-and (bit-not ky) 4294967295))))
+                (if (or (= m 0) (!= fb (load-u32 tmp_f32 (* (- m 1) 4))))
+                  (progn (put-u32! tmp_f32 (* m 4) fb) (set! m (+ m 1)))))
+              (set! idx (+ idx 1))))
+          (let ((q i64 (udiv n k)) (rm i64 (urem n k)) (qi i64 1))
+            (while (u< qi k)
+              (let* ((rk i64 (+ (* qi q) (udiv (* qi rm) k)))
+                     (ky i64 (load-u32 tmp_f32 (* rk 4)))
+                     (fb i64 (if (!= (bit-and ky 2147483648) 0)
+                               (bit-xor ky 2147483648)
+                               (bit-and (bit-not ky) 4294967295))))
+                (if (or (= m 0) (!= fb (load-u32 tmp_f32 (* (- m 1) 4))))
+                  (progn (put-u32! tmp_f32 (* m 4) fb) (set! m (+ m 1)))))
+              (set! qi (+ qi 1)))))
+        (return m)))
+
+    ;; Extracts deduplicated quantile boundaries from disjoint sorted[0..n) -> tmp_f32[0..m).
+    (def- w7fp_quant_emit_from ((sorted (slice u8)) (tmp_f32 (slice u8 mut)) (n i64) (k i64)) -> i64
+      (let ((m i64 0))
+        (if (u> k n)
+          (let ((idx i64 0))
+            (while (< idx n)
+              (let* ((ky i64 (load-u32 sorted (* idx 4)))
+                     (fb i64 (if (!= (bit-and ky 2147483648) 0)
+                               (bit-xor ky 2147483648)
+                               (bit-and (bit-not ky) 4294967295))))
+                (if (or (= m 0) (!= fb (load-u32 tmp_f32 (* (- m 1) 4))))
+                  (progn (put-u32! tmp_f32 (* m 4) fb) (set! m (+ m 1)))))
+              (set! idx (+ idx 1))))
+          (let ((q i64 (udiv n k)) (rm i64 (urem n k)) (qi i64 1))
+            (while (u< qi k)
+              (let* ((rk i64 (+ (* qi q) (udiv (* qi rm) k)))
+                     (ky i64 (load-u32 sorted (* rk 4)))
+                     (fb i64 (if (!= (bit-and ky 2147483648) 0)
+                               (bit-xor ky 2147483648)
+                               (bit-and (bit-not ky) 4294967295))))
+                (if (or (= m 0) (!= fb (load-u32 tmp_f32 (* (- m 1) 4))))
+                  (progn (put-u32! tmp_f32 (* m 4) fb) (set! m (+ m 1)))))
+              (set! qi (+ qi 1)))))
+        (return m)))
+
+    ;; Filters finite f32s, sorts in O(N) via 1-pass-histogram + 4-pass 256-bucket LSD radix sort
+    ;; (using caller-stack 8 KiB hist[1024] + scratch_f32), and writes deduplicated quantile edges
+    ;; into tmp_f32[0..m). Returns 0 in O(1) when k == 1 or numel == 0; returns -1 on invalid args.
+    (def w7fp_quantiles_extract ((in_f32 (slice u8)) (tmp_f32 (slice u8 mut))
+                                 (scratch_f32 (slice u8 mut)) (hist (slice u8 mut))
+                                 (numel i64) (k i64) (daz i64)) -> i64
+      (if (or (< numel 0) (<= k 0)) (return -1))
+      (if (= numel 0) (return 0))
+      (if (or (slice-null? in_f32) (slice-null? tmp_f32) (slice-null? scratch_f32) (slice-null? hist)
+              (< (len in_f32) 0) (< (len tmp_f32) 0) (< (len scratch_f32) 0) (< (len hist) 8192)
+              (> numel (shr (len in_f32) 2)) (> numel (shr (len tmp_f32) 2))
+              (> numel (shr (len scratch_f32) 2)))
+        (return -1))
+      (if (= k 1) (return 0))
+      (let ((n i64 (call-leaf w7fp_quant_filter_hist in_f32 tmp_f32 hist numel daz)))
+        (if (= n 0) (return 0))
+        (if (<= n 16)
+          (let ((a i64 1))
+            (while (< a n)
+              (let ((kv i64 (load-u32 tmp_f32 (* a 4))) (j i64 (- a 1)))
+                (while (and (>= j 0) (> (load-u32 tmp_f32 (* j 4)) kv))
+                  (put-u32! tmp_f32 (* (+ j 1) 4) (load-u32 tmp_f32 (* j 4)))
+                  (set! j (- j 1)))
+                (put-u32! tmp_f32 (* (+ j 1) 4) kv))
+              (set! a (+ a 1)))
+            (return (call-leaf w7fp_quant_emit_self tmp_f32 n k))))
+        (let ((in_tmp i64 1) (pass i64 0))
+          (while (< pass 4)
+            (let ((moved i64 0))
+              (if (!= in_tmp 0)
+                (set! moved (call-leaf w7fp_quant_lsd_pass tmp_f32 scratch_f32 hist (shl pass 11) (shl pass 3) n))
+                (set! moved (call-leaf w7fp_quant_lsd_pass scratch_f32 tmp_f32 hist (shl pass 11) (shl pass 3) n)))
+              (if (!= moved 0) (set! in_tmp (- 1 in_tmp))))
+            (set! pass (+ pass 1)))
+          (if (!= in_tmp 0)
+            (return (call-leaf w7fp_quant_emit_self tmp_f32 n k))
+            (return (call-leaf w7fp_quant_emit_from scratch_f32 tmp_f32 n k))))))))
+
+;; Part 5: LIST_SLICE pack validation/prefix-sum and up-offs workers (overflow-free, 0 arbitrary caps).
+(def xa-w7fp-dedup-rpc-src ()
+  '(
+    ;; Validates row_lens & chunk copy bounds and writes prefix-sum offsets into out_packed[begin+1..end].
+    ;; Caller performs the bulk native memcpy of nvals u64s from scratch_vals[up_off..] into out_packed[rows+1+chunk_dst..].
+    (def w7fp_slice_pack_range ((row_lens (slice u8)) (scratch_vals (slice u8)) (out_packed (slice u8 mut))
+                                (rows i64) (begin i64) (end i64) (chunk_dst i64)
+                                (up_off i64) (nvals i64)) -> i64
+      (if (or (< begin 0) (< end begin) (< rows end) (< chunk_dst 0) (< up_off 0) (< nvals 0)) (return 0))
+      (if (= begin end) (return (if (= nvals 0) 1 0)))
+      (if (or (slice-null? row_lens) (slice-null? out_packed) (< (len row_lens) 0) (< (len out_packed) 8)
+              (> end (shr (len row_lens) 3)) (>= rows (shr (len out_packed) 3)))
+        (return 0))
+      (let* ((pk_n i64 (shr (len out_packed) 3)) (base i64 (+ rows 1)) (pk_rem i64 (- pk_n base)))
+        (if (> chunk_dst pk_rem) (return 0))
+        (if (> nvals 0)
+          (progn
+            (if (or (slice-null? scratch_vals) (< (len scratch_vals) 0)) (return 0))
+            (let ((sv_n i64 (shr (len scratch_vals) 3)))
+              (if (or (> up_off sv_n) (> nvals (- sv_n up_off)) (> nvals (- pk_rem chunk_dst)))
+                (return 0)))))
+        (let ((used i64 0) (i i64 begin))
+          (while (< i end)
+            (let ((rl i64 (load-u64 row_lens (* i 8))))
+              (if (or (< rl 0) (> rl (- nvals used))) (return 0))
+              (set! used (+ used rl)))
+            (set! i (+ i 1))))
+        (let ((cur i64 chunk_dst) (i i64 begin))
+          (while (< i end)
+            (set! cur (+ cur (load-u64 row_lens (* i 8))))
+            (put-u64! out_packed (* (+ i 1) 8) cur)
+            (set! i (+ i 1))))
+        (return 1)))
+
+    ;; Computes per-thread upper-bound scratch offsets up_off[0..nt] for parallel LIST_SLICE dedup.
+    (def w7fp_slice_up_offs ((off (slice u8)) (rows i64) (limit i64) (nt i64)
+                             (up_off (slice u8 mut))) -> i64
+      (if (or (< rows 0) (<= nt 0) (> nt 64)
+              (slice-null? off) (slice-null? up_off) (< (len off) 8) (< (len up_off) 8)
+              (>= rows (shr (len off) 3)) (>= nt (shr (len up_off) 3)))
+        (return 0))
+      (let ((acc i64 0) (ti i64 0))
+        (while (< ti nt)
+          (put-u64! up_off (* ti 8) acc)
+          (let ((r0 i64 (call-leaf w7fp_split rows ti nt))
+                (r1 i64 (call-leaf w7fp_split rows (+ ti 1) nt)))
+            (while (< r0 r1)
+              (let ((s0 i64 (load-u64 off (* r0 8))) (e i64 (load-u64 off (* (+ r0 1) 8))))
+                (if (or (< s0 0) (< e s0)) (return 0))
+                (let ((ln i64 (- e s0)))
+                  (if (u> ln limit) (set! ln limit))
+                  (if (> ln (- 9223372036854775807 acc)) (return 0))
+                  (set! acc (+ acc ln))))
+              (set! r0 (+ r0 1))))
+          (set! ti (+ ti 1)))
+        (put-u64! up_off (* nt 8) acc)
+        (return 1)))))
+
+;; Part 5c: RPC verb/hash-algorithm classification and hex decoding.
+(def xa-w7fp-rpc-src ()
+  '(
+    ;; Classifies featprep RPC verb string into 1..11, or 0 if not a featprep verb.
+    (def w7fp_verb_id ((v (slice u8))) -> i64
+      (if (slice-null? v) (return 0))
+      (let ((n i64 (len v)))
+        (if (= n 8)
+          (if (and (= (load-u32 v 0) 1213415752) (= (load-u32 v 4) 1396984159)) (return 1)))
+        (if (= n 10)
+          (progn
+            (if (and (= (load-u32 v 0) 1213415752) (= (load-u32 v 4) 1415135839)
+                     (= (load-u16 v 8) 21317)) (return 2))
+            (if (and (= (load-u32 v 0) 1414744396) (= (load-u32 v 4) 1229738847)
+                     (= (load-u16 v 8) 17731)) (return 10))))
+        (if (= n 11)
+          (progn
+            (if (and (= (load-u32 v 0) 1213415752) (= (load-u32 v 4) 1129661023)
+                     (= (load-u16 v 8) 17739) (= (at v 10) 84)) (return 3))
+            (if (and (= (load-u32 v 0) 1094930262) (= (load-u32 v 4) 1430413122)
+                     (= (load-u16 v 8) 19529) (= (at v 10) 68)) (return 5))
+            (if (and (= (load-u32 v 0) 1094930262) (= (load-u32 v 4) 1163026242)
+                     (= (load-u16 v 8) 16717) (= (at v 10) 80)) (return 6))
+            (if (and (= (load-u32 v 0) 1397638468) (= (load-u32 v 4) 1414750021)
+                     (= (load-u16 v 8) 21569) (= (at v 10) 83)) (return 8))))
+        (if (= n 12)
+          (progn
+            (if (and (= (load-u32 v 0) 1213415752) (= (load-u32 v 4) 1130316869)
+                     (= (load-u32 v 8) 1397968722)) (return 4))
+            (if (and (= (load-u32 v 0) 1145130828) (= (load-u32 v 4) 1095059039)
+                     (= (load-u32 v 8) 1163023700)) (return 11))))
+        (if (= n 15)
+          (if (and (= (load-u32 v 0) 1397638468) (= (load-u32 v 4) 1381261125)
+                   (= (load-u32 v 8) 1179864641) (= (load-u16 v 12) 21071) (= (at v 14) 77)) (return 7)))
+        (if (= n 19)
+          (if (and (= (load-u32 v 0) 1312904529) (= (load-u32 v 4) 1162627412)
+                   (= (load-u32 v 8) 1431257695) (= (load-u32 v 12) 1380009038)
+                   (= (load-u16 v 16) 17737) (= (at v 18) 83)) (return 9)))
+        (return 0)))
+
+    ;; Parses hash algorithm name ("murmur32"=0, "murmur128"=1, "xxh64"=2) & validates seed range; else -1.
+    (def w7fp_parse_hash_alg ((s (slice u8)) (seed i64)) -> i64
+      (if (slice-null? s) (return -1))
+      (let ((n i64 (len s)))
+        (if (and (= n 5) (= (load-u32 s 0) 912816248) (= (at s 4) 52)) (return 2))
+        (if (u> seed 4294967295) (return -1))
+        (if (and (= n 8) (= (load-u32 s 0) 1836217709) (= (load-u32 s 4) 842232437)) (return 0))
+        (if (and (= n 9) (= (load-u32 s 0) 1836217709) (= (load-u32 s 4) 842101365) (= (at s 8) 56)) (return 1))
+        (return -1)))
+
+    ;; Decodes 2*nbytes ASCII hex digits into dst[0..nbytes); returns 1 ok, 0 invalid length/digit.
+    (def w7fp_hex_decode ((hex (slice u8)) (dst (slice u8 mut)) (nbytes i64)) -> i64
+      (if (= nbytes 0) (return (if (or (slice-null? hex) (= (len hex) 0)) 1 0)))
+      (if (or (< nbytes 0) (slice-null? hex) (slice-null? dst) (< (len hex) 0) (< (len dst) 0)
+              (!= (bit-and (len hex) 1) 0) (!= (shr (len hex) 1) nbytes) (< (len dst) nbytes))
+        (return 0))
+      (let ((i i64 0))
+        (while (< i nbytes)
+          (let* ((c0 i64 (at hex (shl i 1))) (c1 i64 (at hex (+ (shl i 1) 1)))
+                 (h0 i64 (if (and (>= c0 48) (<= c0 57)) (- c0 48)
+                           (if (and (>= c0 97) (<= c0 102)) (- c0 87)
+                             (if (and (>= c0 65) (<= c0 70)) (- c0 55) -1))))
+                 (h1 i64 (if (and (>= c1 48) (<= c1 57)) (- c1 48)
+                           (if (and (>= c1 97) (<= c1 102)) (- c1 87)
+                             (if (and (>= c1 65) (<= c1 70)) (- c1 55) -1)))))
+            (if (or (< h0 0) (< h1 0)) (return 0))
+            (put! dst i (bit-or (shl h0 4) h1)))
+          (set! i (+ i 1)))
+        (return 1)))))
+
+;; Part 5d: LOAD_FEATURE header/length validation and LIST_SLICE / HASH path planners.
+(def xa-w7fp-plan-src ()
+  '(
+    ;; Validates LOAD_FEATURE header & length (dt in {0=F32,1=F64,4=I64,9=U8}).
+    ;; Returns bytes >= 0 ok, -1 invalid header, -2 invalid payload length.
+    (def w7fp_load_feature_check ((batch i64) (dt i64) (n i64) (nt i64) (hex_len i64)) -> i64
+      (if (or (= batch 0) (< nt 3) (> nt 4) (< n 0)) (return -1))
+      (let ((esz i64 (if (= dt 0) 4 (if (or (= dt 1) (= dt 4)) 8 (if (= dt 9) 1 0)))))
+        (if (= esz 0) (return -1))
+        (if (> n (udiv 4096 esz)) (return -1))
+        (let ((bytes i64 (* n esz)))
+          (if (= bytes 0) (return (if (= nt 3) 0 -2)))
+          (if (or (!= nt 4) (!= hex_len (shl bytes 1))) (return -2))
+          (return bytes))))
+
+    ;; Plans LIST_SLICE execution in O(1) from pre-scanned (rows, tot, mx):
+    ;; computes [cap, cells, nt, path] (32 B). path: 0=copy, 1=small_2pass, 2=par_dedup, 3=seq_dedup.
+    ;; Returns 0 on overflow/limit exceeded, 2 if dedup with rows>=4096 needs rt_pool_init (pool_nt<=0), else 1.
+    (def w7fp_slice_plan ((rows i64) (tot i64) (mx i64) (unique i64)
+                          (pool_nt i64) (max_nt i64) (max_slot_bytes i64)
+                          (out_plan (slice u8 mut))) -> i64
+      (if (or (< rows 0) (< tot 0) (< mx 0) (<= max_slot_bytes 16)
+              (slice-null? out_plan) (< (len out_plan) 32))
+        (return 0))
+      (if (> rows (- (- 9223372036854775807 1) tot)) (return 0))
+      (let ((cells i64 (+ (+ rows 1) tot)) (cap i64 0))
+        (if (or (!= (umulh cells 8) 0) (u> (* cells 8) max_slot_bytes)) (return 0))
+        (if (and (!= unique 0) (> mx 16))
+          (progn
+            (set! cap (call-leaf w7fp_table_capacity mx 16 (- max_slot_bytes 16)))
+            (if (<= cap 0) (return 0))))
+        (let ((nt i64 1) (path i64 0) (rc i64 1))
+          (if (and (!= unique 0) (> mx 1))
+            (if (and (>= rows 4096) (<= pool_nt 0))
+              (progn
+                (set! nt 0)
+                (set! path (if (<= mx 16) 1 2))
+                (set! rc 2))
+              (progn
+                (if (>= rows 4096)
+                  (let ((want i64 (+ (udiv rows 4096) (if (!= (urem rows 4096) 0) 1 0))))
+                    (if (and (> pool_nt 0) (> want pool_nt)) (set! want pool_nt))
+                    (if (and (> max_nt 0) (> want max_nt)) (set! want max_nt))
+                    (if (> want 1) (set! nt want))))
+                (if (and (<= mx 16) (>= rows 1024))
+                  (set! path 1)
+                  (progn
+                    (if (and (> mx 16) (or (!= (umulh nt (* cap 16)) 0)
+                                           (u> (* nt (* cap 16)) 16777216)))
+                      (set! nt 1))
+                    (set! path (if (> nt 1) 2 3)))))))
+          (put-u64! out_plan 0 cap)
+          (put-u64! out_plan 8 cells)
+          (put-u64! out_plan 16 nt)
+          (put-u64! out_plan 24 path)
+          (return rc))))
+
+    ;; Plans HASH_IDS/HASH_BYTES/HASH_BUCKET/HASHED_CROSS token positions & validates arity/buckets.
+    ;; Writes [mode(0=ids,1=bytes,2=cross), first_slot_idx, arity] (24 B) to out_plan;
+    ;; returns 1 ok, 0 parse error, -1 invalid arg.
+    (def w7fp_hash_plan ((vid i64) (nt i64) (buckets i64) (out_plan (slice u8 mut))) -> i64
+      (if (or (slice-null? out_plan) (< (len out_plan) 24)) (return 0))
+      (if (= vid 4)
+        (progn
+          (if (and (!= nt 5) (!= nt 6)) (return 0))
+          (if (<= buckets 0) (return -1))
+          (put-u64! out_plan 0 2)
+          (put-u64! out_plan 8 3)
+          (put-u64! out_plan 16 (- nt 3))
+          (return 1)))
+      (let* ((is_bk i64 (if (= vid 3) 1 0))
+             (first i64 (if (!= is_bk 0) 4 3))
+             (is_str i64 (if (!= is_bk 0) (if (= nt 6) 1 0) (if (= vid 2) 1 0))))
+        (if (!= nt (+ (+ first 1) is_str)) (return 0))
+        (if (and (!= is_bk 0) (<= buckets 0)) (return -1))
+        (put-u64! out_plan 0 is_str)
+        (put-u64! out_plan 8 first)
+        (put-u64! out_plan 16 1)
+        (return 1)))))
