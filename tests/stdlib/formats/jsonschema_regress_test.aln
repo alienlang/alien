@@ -10,7 +10,7 @@
 (import jsonschema :as js)
 (import jsonschema_dfa :as jdfa)
 (import json_scan :as jscan)
-(import jmespath :as jm)
+(import query.jmespath :as jm)
 (import result :as res)
 (import formats_test_helpers :as th)
 

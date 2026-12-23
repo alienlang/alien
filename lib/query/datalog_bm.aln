@@ -1,4 +1,4 @@
-;;; lib/datalog_bm.aln -- Bitmatrix Relational Algebra Fast Paths for Stratified Datalog
+;;; lib/query/datalog_bm.aln -- Bitmatrix Relational Algebra Fast Paths for Stratified Datalog
 ;;;
 ;;; General-purpose dense-domain boolean matrix evaluators for single-predicate recursive binary strata:
 ;;;   1. Linear transitive closure (R = B o E^* or E^* o B): iterative Tarjan SCC condensation + DAG bitset OR.
@@ -9,8 +9,8 @@
 ;;; mutating the arena and falls back cleanly untouched to standard semi-naive evaluation when near any limit.
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
 
-(module datalog_bm
-  (import datalog_arena :as ar)
+(module query.datalog_bm
+  (import query.datalog_arena :as ar)
   (export try-tc-scc try-chain3-bm)
 
   ;; Sets bit (b & 31) of signed 32-bit word w.

@@ -1,4 +1,4 @@
-;;; lib/jmespath_parse.aln -- Internal to jmespath: JMESPath lexer, Pratt parser and AST
+;;; lib/query/jmespath_parse.aln -- Internal to jmespath: JMESPath lexer, Pratt parser and AST
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). The lexer turns an expression into a token vector (identifiers, quoted
 ;;; identifiers, raw strings, JSON literals through jsonpath, numbers and operators); the parser is a Pratt
@@ -6,7 +6,7 @@
 ;;; pipes and comparisons exactly as the specification requires. Function names and arities are resolved here.
 ;;; Nesting past max-depth, expressions over max-bytes and every malformed construct are Err results.
 
-(module jmespath_parse
+(module query.jmespath_parse
   (export Jm JmField JmCurrent JmLit JmSub JmIndex JmSlice JmProj JmVProj JmFilter JmFlatten JmCmp JmOr JmAnd JmNot
           JmPipe JmMList JmMHash JmCall JmRef jm-parse slice-none fn-name
           ast-deep? JmPlan make-jmplan jmplan-tag jmplan-flags jmplan-op1 jmplan-op2 jmplan-i0 jmplan-i1 jmplan-f0
