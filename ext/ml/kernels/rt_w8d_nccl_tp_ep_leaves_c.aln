@@ -1,0 +1,1047 @@
+;;; ext/ml/kernels/rt_w8d_nccl_tp_ep_leaves_c.aln -- Wave 8D freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_ep8_train.h (w8d_ep8_*) and ext/ml/rt_cuda_8gpu_scale.h (w8d_s8_*).
+;;;
+;;; Implements EP8 MoE Train cache/shutdown handle collectors, unified scratch/comm-checkpoint
+;;; buffer planners, batched/per-expert W4+LoRA projection GEMM/dequant step builders, variable-
+;;; length AllToAllv transfer schedules, shard-load job & tensor-name generators, plan key/cache
+;;; routing, MOE scalar parsing; and 8-GPU Scale verb+arg dispatch parsing, temp-event pool
+;;; management, MoE EP-N chunk handle/buffer/copy/pipeline planners, and ring-exchange plans.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared C-ABI struct layouts (pinned with _Static_assert in rt_cuda_ep8_train.h & rt_cuda_8gpu_scale.h).
+(def xa-w8d-c-layout-src ()
+  '(
+    ;; Token span (8 B).
+    (struct-layout W8cSpan
+      (off u32) (slen u32))
+
+    ;; EP8 buffer-ensure + optional D2D copy request (24 B, 3 x i64).
+    ;; target_id: 0..23 = g_ep8t.scr[id]; 100..109 = pl->c_{local_x,gate,up,act,recv,ret,probs,ids,wts,perm}.
+    (struct-layout W8dEp8BufReq
+      (target_id i64) (need_bytes i64) (copy_src u64))
+
+    ;; EP8 projection step context (96 B, 12 x i64).
+    ;; proj_kind: 0=GATE_FWD, 1=UP_FWD, 2=DOWN_FWD, 3=DOWN_BWD, 4=GATE_BWD, 5=UP_BWD.
+    (struct-layout W8dEp8ProjCtx
+      (proj_kind i64) (le i64) (r i64) (lalpha_bits i64)
+      (g_cw i64) (g_sc i64) (d_cw i64) (d_sc i64)
+      (d_lx u64) (d_out0 u64) (d_out1 u64) (d_tmp_base u64))
+
+    ;; One emitted EP8 execution op (96 B, 12 x i64).
+    ;; kind: 1=DEQUANT(a=codes,b=scales,c=wtmp,m=N,n=K,k=gx),
+    ;;       2=GEMM(a,b,c,m,n,k,flags,alpha_bits,beta_bits),
+    ;;       3=GEMM_BATCHED(same + sa,sb,sc,bcnt in flags>>16).
+    ;; flags: bit0=ta, bit1=tb, bit2=cdt_f32 (else bf16), bits 16..31=B_cnt.
+    (struct-layout W8dEp8Op
+      (kind i64) (a u64) (b u64) (c u64)
+      (sa i64) (sb i64) (sc i64) (m i64)
+      (n i64) (k i64) (flags i64) (ab_bits i64))
+
+    ;; EP8 AllToAllv transfer op (48 B, 6 x i64).
+    (struct-layout W8dEp8A2aOp
+      (to i64) (send_ptr u64) (send_numel i64)
+      (from i64) (recv_ptr u64) (recv_numel i64))
+
+    ;; EP8 shard-load job descriptor (48 B, 6 x i64).
+    (struct-layout W8dEp8ShardJob
+      (rows i64) (cols i64) (dc_off u64) (ds_off u64) (quant_grid i64) (slot_pair i64))
+
+    ;; EP8 plan key / comm-remat pointer block (80 B, 10 x i64).
+    (struct-layout W8dEp8KeyOut
+      (key_ok i64) (from_comm i64) (p_ret u64) (p_probs u64) (p_ids u64)
+      (p_wts u64) (p_perm u64) (c_lx u64) (c_gt u64) (c_up_ac u64))
+
+    ;; Parsed 8-GPU scale dispatch request (160 B, 20 x i64).
+    (struct-layout W8dS8Req
+      (vid i64) (pg_id i64) (seq i64) (n_pairs i64)
+      (a0 i64) (a1 i64) (a2 i64) (a3 i64)
+      (a4 i64) (a5 i64) (a6 i64) (h0 u64)
+      (h1 u64) (h2 u64) (h3 u64) (h4 u64)
+      (h5 u64) (h6 u64) (h7 u64) (ntoks i64))
+
+    ;; One 8-GPU MoE EP-N chunk alloc spec (24 B, 3 x i64).
+    (struct-layout W8dS8AllocSpec
+      (ch_off i64) (dtype i64) (numel i64))
+
+    ;; One 8-GPU MoE EP-N 2-chunk pipeline stage (48 B, 6 x i64).
+    ;; op: 1=SEND_PACK, 2=EXP_FWD, 3=FWD_FIN_BWD_START, 4=STITCH_OUT, 5=EXP_BWD, 6=BWD_FIN, 7=STITCH_DX.
+    (struct-layout W8dS8PipeStage
+      (op i64) (chunk i64) (ev_wait i64) (ev_rec i64) (ev_done i64) (accum i64))
+
+    ;; One 8-GPU ring-exchange transfer op (40 B, 5 x i64).
+    (struct-layout W8dS8RingOp
+      (send_ptr u64) (recv_ptr u64) (count i64) (ndt i64) (is_self i64))))
+
+;; Private parsing, ASCII literal, and EP8 op-emitter helpers.
+(def xa-w8d-c-util-src ()
+  '(
+    ;; Appends k bytes (k <= 8) packed little-endian in w to dst[pos..lim); returns new pos or -1.
+    (def- w8c_put_lit ((dst (slice u8 mut)) (pos i64) (lim i64) (w i64) (k i64)) -> i64
+      (if (or (< pos 0) (< k 0) (> k (- lim pos))) (return -1))
+      (let ((i i64 0) (v i64 w))
+        (while (< i k)
+          (put! dst (+ pos i) (bit-and v 255))
+          (set! v (shr v 8))
+          (set! i (+ i 1)))
+        (return (+ pos k))))
+
+    ;; Appends unsigned decimal u64 to dst[pos..lim); returns new pos or -1.
+    (def- w8c_put_u64 ((dst (slice u8 mut)) (pos i64) (lim i64) (val i64)) -> i64
+      (if (or (< pos 0) (>= pos lim)) (return -1))
+      (let ((cur i64 val) (start i64 pos) (p i64 pos))
+        (while (= 1 1)
+          (if (>= p lim) (return -1))
+          (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
+                 (r i64 (- cur (* q 10))))
+            (put! dst p (+ 48 r))
+            (set! p (+ p 1))
+            (set! cur q)
+            (if (= cur 0) (break))))
+        (let ((lo i64 start) (hi i64 (- p 1)))
+          (while (< lo hi)
+            (let ((tmp i64 (at dst lo)))
+              (put! dst lo (at dst hi))
+              (put! dst hi tmp)
+              (set! lo (+ lo 1))
+              (set! hi (- hi 1)))))
+        (return p)))
+
+    ;; Strict u64 decimal parser over flat[off..off+n); writes out[ooff..ooff+8), returns 1 ok / 0 fail.
+    (def- w8c_parse_u64_span ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (let ((fl i64 (len flat)) (ol i64 (len out)))
+        (if (or (< fl 0) (< ol 8) (< off 0) (<= n 0) (> n fl) (> off (- fl n)) (< ooff 0) (> ooff (- ol 8)))
+          (return 0))
+        (let ((v i64 0) (i i64 0) (m10 i64 1844674407370955161))
+          (while (< i n)
+            (let ((d i64 (- (at flat (+ off i)) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v m10) (and (= v m10) (> d 5))) (return 0))
+              (set! v (+ (* v 10) d))
+              (set! i (+ i 1))))
+          (put-u64! out ooff v)
+          (return 1))))
+
+    ;; Strict i64 decimal parser over flat[off..off+n); writes out[ooff..ooff+8), returns 1 ok / 0 fail.
+    (def- w8c_parse_i64_span ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (let ((fl i64 (len flat)))
+        (if (or (< fl 0) (< off 0) (<= n 0) (> n fl) (> off (- fl n))) (return 0))
+        (let ((neg i64 (if (= (at flat off) 45) 1 0)))
+          (if (= (call-leaf w8c_parse_u64_span flat (+ off neg) (- n neg) out ooff) 0) (return 0))
+          (let* ((v i64 (load-u64 out ooff))
+                 (lim i64 (+ 9223372036854775807 neg)))
+            (if (u> v lim) (return 0))
+            (if (= neg 1)
+              (put-u64! out ooff (if (u> v 9223372036854775807) (shl 1 63) (- 0 v))))
+            (return 1)))))
+
+    ;; Parses span k as mode (0=i32, 1=i64, 2=u64) into out at byte offset ooff; returns 1 ok / 0 fail.
+    (def- w8c_parse_tok ((flat (slice u8)) (spans (slice u8)) (k i64) (mode i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (let ((so i64 (shl k 3)))
+        (if (or (< k 0) (< (len spans) (+ so 8))) (return 0))
+        (let ((o i64 (field-get W8cSpan off spans so))
+              (l i64 (field-get W8cSpan slen spans so)))
+          (if (= mode 2) (return (call-leaf w8c_parse_u64_span flat o l out ooff)))
+          (if (= (call-leaf w8c_parse_i64_span flat o l out ooff) 0) (return 0))
+          (if (= mode 0)
+            (let ((v i64 (load-i64 out ooff)))
+              (if (or (< v -2147483648) (> v 2147483647)) (return 0))))
+          (return 1))))
+
+    ;; Appends one non-zero RtEp8tBuf (ptr@off, cap@off+8) from src into out_bufs[nb*16] and clears src.
+    (def- w8c_take_buf ((src (slice u8 mut)) (off i64) (out_bufs (slice u8 mut)) (nb i64) (cap i64)) -> i64
+      (let ((p i64 (load-u64 src off)) (c i64 (load-u64 src (+ off 8))))
+        (put-u64! src off 0)
+        (put-u64! src (+ off 8) 0)
+        (if (or (= p 0) (>= nb cap)) (return nb))
+        (put-u64! out_bufs (shl nb 4) p)
+        (put-u64! out_bufs (+ (shl nb 4) 8) c)
+        (return (+ nb 1))))
+
+    ;; Appends one W8dEp8BufReq entry at index idx (24 B stride).
+    (def- w8c_put_breq ((out (slice u8 mut)) (idx i64) (tid i64) (nb i64) (csrc i64)) -> i64
+      (let ((oo i64 (* idx 24)))
+        (field-put! W8dEp8BufReq target_id out oo tid)
+        (field-put! W8dEp8BufReq need_bytes out oo nb)
+        (field-put! W8dEp8BufReq copy_src out oo csrc)
+        (return (+ idx 1))))
+
+    ;; Appends one W8dEp8Op entry at index idx (96 B stride).
+    (def- w8c_put_op ((out (slice u8 mut)) (idx i64) (kind i64) (a i64) (b i64) (c i64)
+                      (sa i64) (sb i64) (sc i64) (m i64) (n i64) (k i64) (fl i64) (ab i64)) -> i64
+      (let ((oo i64 (* idx 96)))
+        (field-put! W8dEp8Op kind out oo kind)
+        (field-put! W8dEp8Op a out oo a)
+        (field-put! W8dEp8Op b out oo b)
+        (field-put! W8dEp8Op c out oo c)
+        (field-put! W8dEp8Op sa out oo sa)
+        (field-put! W8dEp8Op sb out oo sb)
+        (field-put! W8dEp8Op sc out oo sc)
+        (field-put! W8dEp8Op m out oo m)
+        (field-put! W8dEp8Op n out oo n)
+        (field-put! W8dEp8Op k out oo k)
+        (field-put! W8dEp8Op flags out oo fl)
+        (field-put! W8dEp8Op ab_bits out oo ab)
+        (return (+ idx 1))))
+
+    ;; Computes W4 dequant grid gx = min(ceil(N*(K>>3)/256), 65535) (overflow-safe).
+    (def- w8c_deq_gx ((n i64) (k i64)) -> i64
+      (if (or (<= n 0) (<= k 0)) (return 0))
+      (let ((k8 i64 (shr k 3)))
+        (if (or (= k8 0) (!= (umulh n k8) 0)) (return (if (= k8 0) 0 65535)))
+        (let ((w i64 (* n k8)))
+          (if (u> w -256) (return 65535))
+          (let ((gx i64 (shr (+ w 255) 8)))
+            (return (if (u> gx 65535) 65535 gx))))))))
+
+;; EP8 MoE Train leaves (w8d_ep8_*, 7 exported functions).
+(def xa-w8d-c-ep8-src ()
+  '(
+    ;; Collects & clears buffers/events in RtEp8tState (3451944 B).
+    ;; mode_pi: low 8 bits = mode (0=plan_comm, 2=release_all, 3=release_idle_comm, 4=shutdown),
+    ;;          bits 8..15 = plan_idx (for mode 0).
+    ;; out_bufs: >= 96 B (mode 0), >= 10240 B (modes 2, 3), >= 10624 B (mode 4);
+    ;; out_evs: >= 8192 B (mode 4; empty for modes 0, 2, 3).
+    ;; Returns packed (n_bufs | (n_evs << 20) | (had_any_flag << 40)), or -1 on invalid mode/bounds.
+    (def w8d_ep8_collect_cleanup ((st (slice u8 mut)) (mode_pi i64) (out_bufs (slice u8 mut)) (out_evs (slice u8 mut))) -> i64
+      (if (< (len st) 3451944) (return -1))
+      (let* ((mode i64 (bit-and mode_pi 255))
+             (pi i64 (bit-and (shr mode_pi 8) 255))
+             (bcap i64 (shr (len out_bufs) 4))
+             (ecap i64 (shr (len out_evs) 3))
+             (nb i64 0) (ne i64 0) (any i64 0))
+        (if (or (< mode 0) (= mode 1) (> mode 4)) (return -1))
+        (if (and (= mode 0) (or (< pi 0) (>= pi 64) (< (len out_bufs) 96))) (return -1))
+        (if (and (or (= mode 2) (= mode 3)) (< (len out_bufs) 10240)) (return -1))
+        (if (and (= mode 4) (or (< (len out_bufs) 10624) (< (len out_evs) 8192))) (return -1))
+        (let ((lo i64 (if (= mode 0) pi 0))
+              (hi i64 (if (= mode 0) (+ pi 1) 64))
+              (i i64 0))
+          (set! i lo)
+          (while (< i hi)
+            (let ((pb i64 (+ 120 (* i 53800))))
+              (if (= mode 3)
+                (if (= (at st (+ pb 2)) 0)
+                  (let ((k i64 0))
+                    (while (< k 6)
+                      (if (!= (load-u64 st (+ (+ pb 53704) (shl k 4))) 0) (set! any 1))
+                      (set! nb (call-leaf w8c_take_buf st (+ (+ pb 53704) (shl k 4)) out_bufs nb bcap))
+                      (set! k (+ k 1)))))
+                (progn
+                  (if (or (!= (at st pb) 0) (!= (at st (+ pb 1)) 0) (!= (at st (+ pb 2)) 0)) (set! any 1))
+                  (let ((k0 i64 (if (= mode 0) 4 0)) (k i64 0))
+                    (set! k k0)
+                    (while (< k 10)
+                      (let ((bo i64 (+ (+ pb 53640) (shl k 4))))
+                        (if (!= (load-u64 st bo) 0) (set! any 1))
+                        (set! nb (call-leaf w8c_take_buf st bo out_bufs nb bcap)))
+                      (set! k (+ k 1))))
+                  (put! st (+ pb 2) 0)
+                  (if (!= mode 0)
+                    (progn (put! st pb 0) (put! st (+ pb 1) 0))))))
+            (set! i (+ i 1))))
+        (if (= mode 4)
+          (progn
+            (let ((si i64 0))
+              (while (< si 24)
+                (set! nb (call-leaf w8c_take_buf st (+ 3443320 (shl si 4)) out_bufs nb bcap))
+                (set! si (+ si 1))))
+            (let ((ei i64 0))
+              (while (< ei 512)
+                (let ((es i64 (load-u64 st (+ 3443704 (shl ei 3))))
+                      (ee i64 (load-u64 st (+ 3447800 (shl ei 3)))))
+                  (if (and (!= es 0) (< ne ecap)) (progn (put-u64! out_evs (shl ne 3) es) (set! ne (+ ne 1))))
+                  (if (and (!= ee 0) (< ne ecap)) (progn (put-u64! out_evs (shl ne 3) ee) (set! ne (+ ne 1))))
+                  (put-u64! st (+ 3443704 (shl ei 3)) 0)
+                  (put-u64! st (+ 3447800 (shl ei 3)) 0))
+                (set! ei (+ ei 1))))
+            (put-u32! st 3451896 0)))
+        (return (bit-or nb (bit-or (shl ne 20) (shl any 40))))))
+
+    ;; Plans scratch/plan-cache buffer ensures + optional D2D copy sources (up to 20 W8dEp8BufReq = 480 B).
+    ;; cfg: i64[8] = {kind (0=fwd_local, 1=bwd_scr, 2=comm_ckpt), cache_bwd/from_comm, R, T, E, tk, send_bytes, logits_bytes};
+    ;;      plus for kind=2: copy_srcs[5] at cfg[64..104] (len >= 104).
+    (def w8d_ep8_plan_buf_reqs ((pl (slice u8)) (cfg (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len pl) 53800) (< (len cfg) 64) (< (len out) 480)) (return -1))
+      (let* ((kind i64 (load-i64 cfg 0))
+             (mode i64 (load-i64 cfg 8))
+             (r i64 (load-i64 cfg 16))
+             (t_tok i64 (load-i64 cfg 24))
+             (e i64 (load-i64 cfg 32))
+             (tk i64 (load-i64 cfg 40))
+             (send_b i64 (load-i64 cfg 48))
+             (log_b i64 (load-i64 cfg 56))
+             (ns i64 (load-i64 pl 64))
+             (lrows i64 (load-i64 pl 72))
+             (recv_b i64 (load-i64 pl 80))
+             (ld_b i64 (load-i64 pl 88))
+             (int_b i64 (load-i64 pl 96))
+             (wtmp_b i64 (load-i64 pl 104))
+             (n i64 0))
+        (if (or (< r 0) (< lrows 0) (< ns 0) (> ns 768614336404564650)
+                (< t_tok 0) (< e 0) (< tk 0) (< send_b 0) (< log_b 0)
+                (< recv_b 0) (< ld_b 0) (< int_b 0) (< wtmp_b 0)) (return -1))
+        (if (= kind 0)
+          (let ((c1 i64 (if (= mode 1) 1 0)))
+            (set! n (call-leaf w8c_put_breq out n 4 recv_b 0))
+            (set! n (call-leaf w8c_put_breq out n (if (!= c1 0) 100 8) ld_b 0))
+            (set! n (call-leaf w8c_put_breq out n 9 ld_b 0))
+            (set! n (call-leaf w8c_put_breq out n (if (!= c1 0) 101 10) int_b 0))
+            (set! n (call-leaf w8c_put_breq out n (if (!= c1 0) 102 11) int_b 0))
+            (set! n (call-leaf w8c_put_breq out n (if (!= c1 0) 103 12) int_b 0))
+            (set! n (call-leaf w8c_put_breq out n 5 wtmp_b 0))
+            (if (and (> r 0) (> lrows 0))
+              (progn
+                (if (or (!= (umulh lrows r) 0) (u>= (* lrows r) 4611686018427387904)) (return -1))
+                (set! n (call-leaf w8c_put_breq out n 6 (shl (* lrows r) 1) 0))))
+            (if (> ns 0) (set! n (call-leaf w8c_put_breq out n 2 (* ns 12) 0)))
+            (return n)))
+        (if (= kind 1)
+          (progn
+            (if (or (!= (umulh t_tok e) 0) (u>= (* t_tok e) 4611686018427387904)
+                    (u>= tk 2305843009213693952) (u>= e 2305843009213693952)) (return -1))
+            (set! n (call-leaf w8c_put_breq out n 13 (shl tk 2) 0))
+            (set! n (call-leaf w8c_put_breq out n 14 send_b 0))
+            (set! n (call-leaf w8c_put_breq out n 15 (shl (* t_tok e) 1) 0))
+            (set! n (call-leaf w8c_put_breq out n 16 (shl e 2) 0))
+            (set! n (call-leaf w8c_put_breq out n 17 recv_b 0))
+            (set! n (call-leaf w8c_put_breq out n 18 ld_b 0))
+            (set! n (call-leaf w8c_put_breq out n 19 ld_b 0))
+            (set! n (call-leaf w8c_put_breq out n 20 int_b 0))
+            (set! n (call-leaf w8c_put_breq out n 21 int_b 0))
+            (set! n (call-leaf w8c_put_breq out n 22 int_b 0))
+            (set! n (call-leaf w8c_put_breq out n 23 send_b 0))
+            (set! n (call-leaf w8c_put_breq out n 5 wtmp_b 0))
+            (if (and (> r 0) (> lrows 0))
+              (progn
+                (if (or (!= (umulh lrows r) 0) (u>= (* lrows r) 4611686018427387904)) (return -1))
+                (set! n (call-leaf w8c_put_breq out n 7 (shl (* lrows r) 1) 0))
+                (set! n (call-leaf w8c_put_breq out n 6 (shl (* lrows r) 1) 0))))
+            (if (> ns 0) (set! n (call-leaf w8c_put_breq out n 2 (* ns 12) 0)))
+            (if (!= mode 0)
+              (progn
+                (set! n (call-leaf w8c_put_breq out n 8 ld_b 0))
+                (set! n (call-leaf w8c_put_breq out n 10 int_b 0))
+                (set! n (call-leaf w8c_put_breq out n 11 int_b 0))
+                (set! n (call-leaf w8c_put_breq out n 12 int_b 0))))
+            (return n)))
+        (if (= kind 2)
+          (progn
+            (if (or (< (len cfg) 104) (u>= tk 2305843009213693952)) (return -1))
+            (set! n (call-leaf w8c_put_breq out n 105 send_b (load-u64 cfg 64)))
+            (set! n (call-leaf w8c_put_breq out n 106 log_b (load-u64 cfg 72)))
+            (set! n (call-leaf w8c_put_breq out n 107 (shl tk 2) (load-u64 cfg 80)))
+            (set! n (call-leaf w8c_put_breq out n 108 (shl tk 2) (load-u64 cfg 88)))
+            (set! n (call-leaf w8c_put_breq out n 109 (shl tk 2) (load-u64 cfg 96)))
+            (return n)))
+        (return -1)))))
+
+;; EP8 projection op builder & AllToAllv transfer planner.
+(def xa-w8d-c-ep8-b-src ()
+  '(
+    ;; Emits DEQUANT + GEMM/GEMM_BATCHED ops (0..7 W8dEp8Op = 672 B) for one EP8 projection.
+    ;; slots_ptrs: u64[28] (dev_ptr of sl[0..27], 224 B).
+    ;; ctx: W8dEp8ProjCtx (96 B) + extra u64[2] (d_htmp, d_gtmp) at offsets 96..112 (112 B total).
+    ;; proj_kind: 0=GATE_FWD, 1=UP_FWD, 2=DOWN_FWD, 3=DOWN_BWD, 4=GATE_BWD, 5=UP_BWD.
+    (def w8d_ep8_build_proj_ops ((pl (slice u8)) (ctx (slice u8)) (slots_ptrs (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len pl) 53800) (< (len ctx) 112) (< (len slots_ptrs) 224) (< (len out) 672)) (return -1))
+      (let* ((pk i64 (field-get W8dEp8ProjCtx proj_kind ctx 0))
+             (le i64 (field-get W8dEp8ProjCtx le ctx 0))
+             (r i64 (field-get W8dEp8ProjCtx r ctx 0))
+             (lab i64 (bit-and (field-get W8dEp8ProjCtx lalpha_bits ctx 0) 4294967295))
+             (g_cw i64 (field-get W8dEp8ProjCtx g_cw ctx 0))
+             (g_sc i64 (field-get W8dEp8ProjCtx g_sc ctx 0))
+             (d_cw i64 (field-get W8dEp8ProjCtx d_cw ctx 0))
+             (d_sc i64 (field-get W8dEp8ProjCtx d_sc ctx 0))
+             (el i64 (call-leaf w3_sext32 (load-u32 pl 16)))
+             (d i64 (call-leaf w3_sext32 (load-u32 pl 24)))
+             (inter i64 (call-leaf w3_sext32 (load-u32 pl 28)))
+             (bat i64 (if (!= (load-i64 pl 56) 0) 1 0))
+             (cm i64 (load-i64 pl 48)))
+        (if (or (< pk 0) (> pk 5) (< el 1) (> el 256) (< d 128) (< inter 128) (< r 0)) (return -1))
+        (if (and (= bat 0) (or (< le 0) (>= le el))) (return -1))
+        (if (and (!= bat 0) (< cm 0)) (return -1))
+        (let* ((r0 i64 (if (!= bat 0) 0 (call-leaf w3_sext32 (load-u32 pl (+ 384 (shl le 2))))))
+               (r1 i64 (if (!= bat 0) cm (call-leaf w3_sext32 (load-u32 pl (+ 384 (shl (+ le 1) 2)))))))
+          (if (or (< r0 0) (< r1 0)) (return -1))
+          (let ((m i64 (if (!= bat 0) cm (- r1 r0))))
+            (if (<= m 0) (return 0))
+            (let* ((is_bwd i64 (if (>= pk 3) 1 0))
+                   (is_dn i64 (if (or (= pk 2) (= pk 3)) 1 0))
+                   (n_out i64 (if (!= is_dn 0) d inter))
+                   (k_in i64 (if (!= is_dn 0) inter d))
+                   (cw i64 (if (!= is_dn 0) d_cw g_cw))
+                   (sc_w i64 (if (!= is_dn 0) d_sc g_sc)))
+              (if (or (< cw 0) (< sc_w 0)
+                      (!= (umulh m k_in) 0) (!= (umulh m n_out) 0) (!= (umulh m r) 0)
+                      (!= (umulh n_out k_in) 0) (!= (umulh r k_in) 0) (!= (umulh n_out r) 0)
+                      (!= (umulh el n_out) 0))
+                (return -1))
+              (let* ((sx i64 (* m k_in)) (sy i64 (* m n_out)) (sh i64 (* m r))
+                     (sw i64 (* n_out k_in)) (sa i64 (* r k_in)) (sb i64 (* n_out r))
+                     (deq_n i64 (if (!= bat 0) (* el n_out) n_out)))
+                (if (or (< sx 0) (< sy 0) (< sh 0) (< sw 0) (< sa 0) (< sb 0) (< deq_n 0)) (return -1))
+                (if (= bat 0)
+                  (if (or (!= (umulh le cw) 0) (u>= (* le cw) 2305843009213693952)
+                          (!= (umulh le sc_w) 0) (u>= (* le sc_w) 2305843009213693952)
+                          (!= (umulh r0 k_in) 0) (u>= (* r0 k_in) 4611686018427387904)
+                          (!= (umulh r0 n_out) 0) (u>= (* r0 n_out) 4611686018427387904)
+                          (and (> r 0) (or (!= (umulh le sa) 0) (u>= (* le sa) 2305843009213693952)
+                                           (!= (umulh le sb) 0) (u>= (* le sb) 2305843009213693952))))
+                    (return -1)))
+                (let* ((c_idx i64 (if (= pk 0) 3 (if (= pk 1) 5 (if (= pk 2) 7 (if (= pk 3) 7 (if (= pk 4) 3 5))))))
+                       (a_idx i64 (if (= pk 0) 9 (if (= pk 1) 11 (if (= pk 2) 13 (if (= pk 3) 13 (if (= pk 4) 9 11))))))
+                       (da_idx i64 (if (= pk 3) 26 (if (= pk 4) 22 24)))
+                       (codes i64 (+ (load-u64 slots_ptrs (shl c_idx 3)) (if (!= bat 0) 0 (shl (* le cw) 2))))
+                       (scales i64 (+ (load-u64 slots_ptrs (shl (+ c_idx 1) 3)) (if (!= bat 0) 0 (shl (* le sc_w) 2))))
+                       (a16 i64 (if (> r 0) (+ (load-u64 slots_ptrs (shl a_idx 3))
+                                               (if (!= bat 0) 0 (shl (* le sa) 1))) 0))
+                       (b16 i64 (if (> r 0) (+ (load-u64 slots_ptrs (shl (+ a_idx 1) 3))
+                                               (if (!= bat 0) 0 (shl (* le sb) 1))) 0))
+                       (da i64 (if (and (!= is_bwd 0) (> r 0))
+                                 (+ (load-u64 slots_ptrs (shl da_idx 3)) (if (!= bat 0) 0 (shl (* le sa) 2))) 0))
+                       (db i64 (if (and (!= is_bwd 0) (> r 0))
+                                 (+ (load-u64 slots_ptrs (shl (+ da_idx 1) 3)) (if (!= bat 0) 0 (shl (* le sb) 2))) 0))
+                       (x_p i64 (+ (field-get W8dEp8ProjCtx d_lx ctx 0) (if (!= bat 0) 0 (shl (* r0 k_in) 1))))
+                       (y_p i64 (+ (field-get W8dEp8ProjCtx d_out0 ctx 0) (if (!= bat 0) 0 (shl (* r0 n_out) 1))))
+                       (dx_p i64 (+ (field-get W8dEp8ProjCtx d_out1 ctx 0) (if (!= bat 0) 0 (shl (* r0 k_in) 1))))
+                       (wtmp i64 (field-get W8dEp8ProjCtx d_tmp_base ctx 0))
+                       (htmp i64 (load-u64 ctx 96)) (gtmp i64 (load-u64 ctx 104))
+                       (use_lora i64 (if (and (> r 0) (!= (bit-and lab 2147483647) 0)) 1 0))
+                       (gk i64 (if (!= bat 0) 3 2))
+                       (bf i64 (if (!= bat 0) (shl el 16) 0))
+                       (one_b i64 1065353216) (n i64 0))
+                  (set! n (call-leaf w8c_put_op out n 1 codes scales wtmp 0 0 0 deq_n k_in
+                                     (call-leaf w8c_deq_gx deq_n k_in) 0 0))
+                  (if (= is_bwd 0)
+                    (progn
+                      (set! n (call-leaf w8c_put_op out n gk x_p wtmp y_p sx sw sy m n_out k_in (bit-or bf 2) one_b))
+                      (if (!= use_lora 0)
+                        (progn
+                          (set! n (call-leaf w8c_put_op out n gk x_p a16 htmp sx sa sh m r k_in (bit-or bf 2) one_b))
+                          (set! n (call-leaf w8c_put_op out n gk htmp b16 y_p sh sb sy m n_out r
+                                             (bit-or bf 2) (bit-or lab (shl one_b 32))))))
+                      (return n)))
+                  (let ((dxb i64 (if (= pk 5) one_b 0)))
+                    (set! n (call-leaf w8c_put_op out n gk y_p wtmp dx_p sy sw sx m k_in n_out
+                                       bf (bit-or one_b (shl dxb 32))))
+                    (if (!= use_lora 0)
+                      (progn
+                        (set! n (call-leaf w8c_put_op out n gk y_p b16 gtmp sy sb sh m r n_out bf one_b))
+                        (set! n (call-leaf w8c_put_op out n gk gtmp a16 dx_p sh sa sx m k_in r
+                                           bf (bit-or lab (shl one_b 32))))
+                        (set! n (call-leaf w8c_put_op out n gk x_p a16 htmp sx sa sh m r k_in (bit-or bf 2) one_b))
+                        (set! n (call-leaf w8c_put_op out n gk y_p htmp db sy sh sb n_out r m
+                                           (bit-or bf 5) lab))
+                        (set! n (call-leaf w8c_put_op out n gk gtmp x_p da sh sx sa r k_in m
+                                           (bit-or bf 5) lab))))
+                    (return n)))))))))
+
+    ;; Plans ring-ordered variable-length AllToAllv transfers for rt_ep8t_alltoallv.
+    ;; meta: i64[6] = {W, rank, D, send_ptr, recv_ptr, 0}; out_ops: W8dEp8A2aOp[W] (self at [0], peers at [1..n]).
+    ;; cnts_offs: packed i32[4*W] = send_cnt, send_off, recv_cnt, recv_off. Returns total entries (1+peers) or -1.
+    (def w8d_ep8_plan_a2av ((meta (slice u8)) (cnts_offs (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len meta) 48) (< (len out) 48)) (return -1))
+      (let* ((w i64 (load-i64 meta 0)) (r i64 (load-i64 meta 8)) (d i64 (load-i64 meta 16))
+             (sp i64 (load-u64 meta 24)) (rp i64 (load-u64 meta 32)))
+        (if (or (< w 1) (> w 16) (< r 0) (>= r w) (< d 1) (> d 65536)
+                (< (len cnts_offs) (shl w 4)) (< (len out) (* w 48))) (return -1))
+        (let* ((rb i64 (shl d 1))
+               (b_so i64 (shl w 2)) (b_rc i64 (shl w 3)) (b_ro i64 (+ b_rc b_so))
+               (sc_r i64 (call-leaf w3_sext32 (load-u32 cnts_offs (shl r 2))))
+               (so_r i64 (call-leaf w3_sext32 (load-u32 cnts_offs (+ b_so (shl r 2)))))
+               (ro_r i64 (call-leaf w3_sext32 (load-u32 cnts_offs (+ b_ro (shl r 2))))))
+          (if (or (< sc_r 0) (< so_r 0) (< ro_r 0)) (return -1))
+          ;; Slot 0 encodes self D2D copy: send_ptr=src, recv_ptr=dst, send_numel=bytes.
+          (field-put! W8dEp8A2aOp to out 0 r)
+          (field-put! W8dEp8A2aOp send_ptr out 0 (+ sp (* so_r rb)))
+          (field-put! W8dEp8A2aOp send_numel out 0 (* sc_r rb))
+          (field-put! W8dEp8A2aOp from out 0 r)
+          (field-put! W8dEp8A2aOp recv_ptr out 0 (+ rp (* ro_r rb)))
+          (field-put! W8dEp8A2aOp recv_numel out 0 0)
+          (let ((k i64 1) (nop i64 1))
+            (while (< k w)
+              (let* ((t0 i64 (+ r k)) (to i64 (if (>= t0 w) (- t0 w) t0))
+                     (f0 i64 (- r k)) (fr i64 (if (< f0 0) (+ f0 w) f0))
+                     (sc i64 (call-leaf w3_sext32 (load-u32 cnts_offs (shl to 2))))
+                     (so i64 (call-leaf w3_sext32 (load-u32 cnts_offs (+ b_so (shl to 2)))))
+                     (rc i64 (call-leaf w3_sext32 (load-u32 cnts_offs (+ b_rc (shl fr 2)))))
+                     (ro i64 (call-leaf w3_sext32 (load-u32 cnts_offs (+ b_ro (shl fr 2))))))
+                (if (or (< sc 0) (< so 0) (< rc 0) (< ro 0)) (return -1))
+                (let ((oo i64 (* nop 48)))
+                  (field-put! W8dEp8A2aOp to out oo to)
+                  (field-put! W8dEp8A2aOp send_ptr out oo (+ sp (* so rb)))
+                  (field-put! W8dEp8A2aOp send_numel out oo (* sc d))
+                  (field-put! W8dEp8A2aOp from out oo fr)
+                  (field-put! W8dEp8A2aOp recv_ptr out oo (+ rp (* ro rb)))
+                  (field-put! W8dEp8A2aOp recv_numel out oo (* rc d))
+                  (set! nop (+ nop 1))))
+              (set! k (+ k 1)))
+            (return nop)))))))
+
+;; EP8 shard-load, plan key/cache routing, and MOE scalar parser leaves.
+(def xa-w8d-c-ep8-c-src ()
+  '(
+    ;; Builds one shard-load job descriptor & tensor name ("model.layers.L.mlp.experts.E.<proj>").
+    ;; req: i64[8] = {layer, e_start, le, p (0..2), I, D, g_cw, g_sc} + d_cw, d_sc at [64..80] (80 B).
+    ;; out_job: W8dEp8ShardJob (48 B); out_name: char[160] (NUL-terminated). Returns name len or -1.
+    (def w8d_ep8_plan_shard_load ((req (slice u8)) (out_job (slice u8 mut)) (out_name (slice u8 mut))) -> i64
+      (if (or (< (len req) 80) (< (len out_job) 48) (< (len out_name) 64)) (return -1))
+      (let* ((layer i64 (load-i64 req 0)) (es i64 (load-i64 req 8)) (le i64 (load-i64 req 16))
+             (pr i64 (load-i64 req 24)) (inter i64 (load-i64 req 32)) (d i64 (load-i64 req 40))
+             (g_cw i64 (load-i64 req 48)) (g_sc i64 (load-i64 req 56))
+             (d_cw i64 (load-i64 req 64)) (d_sc i64 (load-i64 req 72)))
+        (if (or (< layer 0) (< es 0) (< le 0) (> le (- 9223372036854775807 es))
+                (< pr 0) (> pr 2) (< inter 128) (< d 128)) (return -1))
+        (let* ((rows i64 (if (< pr 2) inter d)) (cols i64 (if (< pr 2) d inter))
+               (cw i64 (if (< pr 2) g_cw d_cw)) (sc i64 (if (< pr 2) g_sc d_sc))
+               (lim i64 (- (len out_name) 1)) (p i64 0))
+          (if (or (< cw 0) (< sc 0)
+                  (!= (umulh le cw) 0) (u>= (* le cw) 2305843009213693952)
+                  (!= (umulh le sc) 0) (u>= (* le sc) 2305843009213693952)
+                  (!= (umulh rows (shr cols 7)) 0)
+                  (u>= (* rows (shr cols 7)) 288230376151711744)) (return -1))
+          (field-put! W8dEp8ShardJob rows out_job 0 rows)
+          (field-put! W8dEp8ShardJob cols out_job 0 cols)
+          (field-put! W8dEp8ShardJob dc_off out_job 0 (shl (* le cw) 2))
+          (field-put! W8dEp8ShardJob ds_off out_job 0 (shl (* le sc) 2))
+          (field-put! W8dEp8ShardJob quant_grid out_job 0 (shl (* rows (shr cols 7)) 5))
+          (field-put! W8dEp8ShardJob slot_pair out_job 0 (shl pr 1))
+          (set! p (call-leaf w8c_put_lit out_name p lim 7020036962256187245 8))
+          (set! p (call-leaf w8c_put_lit out_name p lim 199505372537 5))
+          (set! p (call-leaf w8c_put_u64 out_name p lim layer))
+          (set! p (call-leaf w8c_put_lit out_name p lim 8104338779582262574 8))
+          (set! p (call-leaf w8c_put_lit out_name p lim 199505506917 5))
+          (set! p (call-leaf w8c_put_u64 out_name p lim (+ es le)))
+          (if (= pr 0)
+            (progn (set! p (call-leaf w8c_put_lit out_name p lim 8246195807064254254 8))
+                   (set! p (call-leaf w8c_put_lit out_name p lim 7523097587057846895 8))
+                   (set! p (call-leaf w8c_put_lit out_name p lim 116 1))))
+          (if (= pr 1)
+            (progn (set! p (call-leaf w8c_put_lit out_name p lim 7669474517398353198 8))
+                   (set! p (call-leaf w8c_put_lit out_name p lim 32765890657613614 7))))
+          (if (= pr 2)
+            (progn (set! p (call-leaf w8c_put_lit out_name p lim 8246195845770208302 8))
+                   (set! p (call-leaf w8c_put_lit out_name p lim 7523097587057846895 8))
+                   (set! p (call-leaf w8c_put_lit out_name p lim 116 1))))
+          (if (or (< p 0) (> p lim)) (progn (put! out_name 0 0) (return -1)))
+          (put! out_name p 0)
+          (return p))))
+
+    ;; Initializes or checks RtEp8tPlan key fields (W, rank, E, E_local, T, D, I, K) and selects bwd ptrs.
+    ;; mode 0: write key into pl; mode 1: check key + populate W8dEp8KeyOut (80 B; out[72] = c_up, out[80] = c_act -> 88 B).
+    ;; req: i64[8] = {W, rank, E, E_local, T, D, I, K} + optional sl_ptrs[5] (sl[15..19]) at req[64..104].
+    (def w8d_ep8_plan_key_init ((pl (slice u8 mut)) (req (slice u8)) (mode i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len pl) 53800) (< (len req) 64) (and (!= mode 0) (!= mode 1))) (return -1))
+      (if (= mode 0)
+        (let ((i i64 0))
+          (while (< i 8)
+            (put-u32! pl (+ 4 (shl i 2)) (bit-and (load-i64 req (shl i 3)) 4294967295))
+            (set! i (+ i 1)))
+          (return 0)))
+      (if (or (< (len req) 104) (< (len out) 88)) (return -1))
+      (let* ((kok i64 (if (and (= (call-leaf w3_sext32 (load-u32 pl 4)) (load-i64 req 0))
+                               (= (call-leaf w3_sext32 (load-u32 pl 8)) (load-i64 req 8))
+                               (= (call-leaf w3_sext32 (load-u32 pl 12)) (load-i64 req 16))
+                               (= (call-leaf w3_sext32 (load-u32 pl 20)) (load-i64 req 32))
+                               (= (call-leaf w3_sext32 (load-u32 pl 24)) (load-i64 req 40))
+                               (= (call-leaf w3_sext32 (load-u32 pl 28)) (load-i64 req 48))
+                               (= (call-leaf w3_sext32 (load-u32 pl 32)) (load-i64 req 56))) 1 0))
+             (fc i64 (if (and (!= (at pl 2) 0) (= (at pl 1) 0)) 1 0)))
+        (field-put! W8dEp8KeyOut key_ok out 0 kok)
+        (field-put! W8dEp8KeyOut from_comm out 0 fc)
+        (field-put! W8dEp8KeyOut p_ret out 0 (if (!= fc 0) (load-u64 pl 53720) (load-u64 req 96)))
+        (field-put! W8dEp8KeyOut p_probs out 0 (if (!= fc 0) (load-u64 pl 53736) (load-u64 req 64)))
+        (field-put! W8dEp8KeyOut p_ids out 0 (if (!= fc 0) (load-u64 pl 53752) (load-u64 req 72)))
+        (field-put! W8dEp8KeyOut p_wts out 0 (if (!= fc 0) (load-u64 pl 53768) (load-u64 req 80)))
+        (field-put! W8dEp8KeyOut p_perm out 0 (if (!= fc 0) (load-u64 pl 53784) (load-u64 req 88)))
+        (field-put! W8dEp8KeyOut c_lx out 0 (load-u64 pl 53640))
+        (field-put! W8dEp8KeyOut c_gt out 0 (load-u64 pl 53656))
+        (put-u64! out 72 (load-u64 pl 53672))
+        (put-u64! out 80 (load-u64 pl 53688))
+        (return kok)))
+
+    ;; Parses integer scalar args of EP8T_MOE_EP_FWD (is_bwd=0, 11 ints) or EP8T_MOE_EP_BWD (is_bwd=1, 10 ints).
+    ;; spans: 11 (or 10) W8cSpan entries for {pg_id, seq, plan_slot, [cache_bwd], T, D, I, E, K, R, norm_topk}.
+    ;; out_vals: i64[11] (88 B). Returns 0 ok, -1 bad parse or range.
+    (def w8d_ep8_parse_moe_scalars ((is_bwd i64) (flat (slice u8)) (spans (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n_int i64 (if (!= is_bwd 0) 10 11)))
+        (if (or (< (len flat) 0) (< (len spans) (shl n_int 3)) (< (len out) 88)) (return -1))
+        (put-u64! out 24 0)
+        (if (or (= (call-leaf w8c_parse_tok flat spans 0 0 out 0) 0)
+                (= (call-leaf w8c_parse_tok flat spans 1 1 out 8) 0)
+                (= (call-leaf w8c_parse_tok flat spans 2 0 out 16) 0))
+          (return -1))
+        (let ((ps i64 (load-i64 out 16)) (base i64 (if (!= is_bwd 0) 3 4)))
+          (if (or (< ps 0) (>= ps 64)) (return -1))
+          (if (= is_bwd 0)
+            (progn
+              (if (= (call-leaf w8c_parse_tok flat spans 3 0 out 24) 0) (return -1))
+              (let ((cb i64 (load-i64 out 24)))
+                (if (or (< cb 0) (> cb 2)) (return -1)))))
+          (let ((j i64 0))
+            (while (< j 7)
+              (if (= (call-leaf w8c_parse_tok flat spans (+ base j) 0 out (+ 32 (shl j 3))) 0) (return -1))
+              (set! j (+ j 1))))
+          (return 0))))))
+
+;; EP8 PTX kernel argument & launch geometry packer.
+(def xa-w8d-c-ep8-d-src ()
+  '(
+    ;; Packs (fn_idx, gx, gy, bx, nargs) into out[0..40) and up to 11 u64 kernel params into out[40..128).
+    ;; op: 0=route_fwd, 1=aux_loss, 2=build_perm, 3=gather_rows, 4=copy_spans, 5=swiglu_fwd,
+    ;;     6=combine_fwd, 7=combine_bwd, 8=route_bwd, 9=swiglu_bwd, 10=scatter_dx, 11=w4_quant, 12=bias_upd.
+    ;; ptrs: u64[8] device ptrs; sc: i64[8] scalars {T, D, I, E, K, aux_bits/norm_topk, extra0, extra1}.
+    (def w8d_ep8_plan_klaunch ((op i64) (ptrs (slice u8)) (sc (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len ptrs) 64) (< (len sc) 64) (< (len out) 128) (< op 0) (> op 12)) (return -1))
+      (let* ((p0 i64 (load-u64 ptrs 0)) (p1 i64 (load-u64 ptrs 8)) (p2 i64 (load-u64 ptrs 16))
+             (p3 i64 (load-u64 ptrs 24)) (p4 i64 (load-u64 ptrs 32)) (p5 i64 (load-u64 ptrs 40))
+             (p6 i64 (load-u64 ptrs 48))
+             (s0 i64 (load-i64 sc 0)) (s1 i64 (load-i64 sc 8)) (s2 i64 (load-i64 sc 16))
+             (s3 i64 (load-i64 sc 24)) (s4 i64 (load-i64 sc 32)) (s5 i64 (load-i64 sc 40))
+             (s6 i64 (load-i64 sc 48)) (s7 i64 (load-i64 sc 56)))
+        (put-u64! out 16 1) (put-u64! out 24 256)
+        (if (= op 0)
+          (progn
+            (put-u64! out 0 0) (put-u64! out 8 s6) (put-u64! out 24 128) (put-u64! out 32 11)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2) (put-u64! out 64 p3)
+            (put-u64! out 72 p4) (put-u64! out 80 p5) (put-u64! out 88 p6)
+            (put-u64! out 96 s0) (put-u64! out 104 s3) (put-u64! out 112 s4) (put-u64! out 120 s5)
+            (return 11)))
+        (if (= op 1)
+          (progn
+            (put-u64! out 0 2) (put-u64! out 8 1) (put-u64! out 32 7)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2)
+            (put-u64! out 64 s3) (put-u64! out 72 s6) (put-u64! out 80 s4) (put-u64! out 88 s5)
+            (return 7)))
+        (if (= op 2)
+          (progn
+            (put-u64! out 0 4) (put-u64! out 8 1) (put-u64! out 32 6)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2) (put-u64! out 64 p3)
+            (put-u64! out 72 s6) (put-u64! out 80 s3)
+            (return 6)))
+        (if (= op 3)
+          (progn
+            (put-u64! out 0 5) (put-u64! out 8 s6) (put-u64! out 32 6)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2)
+            (put-u64! out 64 s6) (put-u64! out 72 s1) (put-u64! out 80 s4)
+            (return 6)))
+        (if (= op 4)
+          (progn
+            (put-u64! out 0 6) (put-u64! out 8 s6) (put-u64! out 32 6)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2)
+            (put-u64! out 64 s6) (put-u64! out 72 s1) (put-u64! out 80 s7)
+            (return 6)))
+        (if (= op 5)
+          (progn
+            (put-u64! out 0 12) (put-u64! out 8 s6) (put-u64! out 32 4)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2) (put-u64! out 64 s7)
+            (return 4)))
+        (if (= op 6)
+          (progn
+            (put-u64! out 0 7) (put-u64! out 8 s0) (put-u64! out 32 7)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2) (put-u64! out 64 p3)
+            (put-u64! out 72 s0) (put-u64! out 80 s1) (put-u64! out 88 s4)
+            (return 7)))
+        (if (= op 7)
+          (progn
+            (put-u64! out 0 8) (put-u64! out 8 s0) (put-u64! out 16 s4) (put-u64! out 32 9)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2) (put-u64! out 64 p3)
+            (put-u64! out 72 p4) (put-u64! out 80 p5)
+            (put-u64! out 88 s0) (put-u64! out 96 s1) (put-u64! out 104 s4)
+            (return 9)))
+        (if (= op 8)
+          (progn
+            (put-u64! out 0 1) (put-u64! out 8 s6) (put-u64! out 24 128) (put-u64! out 32 11)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2) (put-u64! out 64 p3)
+            (put-u64! out 72 p4) (put-u64! out 80 p5)
+            (put-u64! out 88 s0) (put-u64! out 96 s3) (put-u64! out 104 s4) (put-u64! out 112 s5) (put-u64! out 120 s7)
+            (return 11)))
+        (if (= op 9)
+          (progn
+            (put-u64! out 0 13) (put-u64! out 8 s6) (put-u64! out 32 6)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2) (put-u64! out 64 p3)
+            (put-u64! out 72 p4) (put-u64! out 80 s7)
+            (return 6)))
+        (if (= op 10)
+          (progn
+            (put-u64! out 0 9) (put-u64! out 8 s0) (put-u64! out 32 6)
+            (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 p2)
+            (put-u64! out 64 s0) (put-u64! out 72 s1) (put-u64! out 80 s4)
+            (return 6)))
+        (if (= op 11)
+          (progn
+            (put-u64! out 0 11) (put-u64! out 8 s6) (put-u64! out 32 6)
+            (put-u64! out 40 p0) (put-u64! out 48 s5) (put-u64! out 56 p1) (put-u64! out 64 p2)
+            (put-u64! out 72 s0) (put-u64! out 80 s1)
+            (return 6)))
+        (put-u64! out 0 3) (put-u64! out 8 1) (put-u64! out 32 5)
+        (put-u64! out 40 p0) (put-u64! out 48 p1) (put-u64! out 56 s3) (put-u64! out 64 s5) (put-u64! out 72 s7)
+        (return 5)))))
+
+;; 8-GPU Scale leaves (w8d_s8_*, 7 exported functions).
+(def xa-w8d-c-s8-src ()
+  '(
+    ;; Classifies 8-GPU scale verbs (1..8) at flat[off..off+n); returns 0 if not one of these 8.
+    (def- w8c_classify_s8 ((flat (slice u8)) (off i64) (n i64)) -> i64
+      (let ((fl i64 (len flat)))
+        (if (or (< fl 0) (< off 0) (< n 14) (> n fl) (> off (- fl n))) (return 0))
+        (let ((w0 i64 (load-u64 flat off)))
+          (if (and (= n 14) (= w0 5791409516104991571) (= (load-u32 flat (+ off 8)) 1095779666)
+                   (= (load-u16 flat (+ off 12)) 17746)) (return 1))
+          (if (and (= n 15) (= w0 6076553674703653202) (= (load-u32 flat (+ off 8)) 1162698574)
+                   (= (load-u16 flat (+ off 12)) 18258) (= (at flat (+ off 14)) 69)) (return 2))
+          (if (and (= n 21) (= w0 6076553674703653202) (= (load-u64 flat (+ off 8)) 5716298578394898254)
+                   (= (load-u32 flat (+ off 16)) 1380929119) (= (at flat (+ off 20)) 77)) (return 3))
+          (if (and (= n 18) (= w0 4710545605536072531) (= (load-u64 flat (+ off 8)) 4705224007863977028)
+                   (= (load-u16 flat (+ off 16)) 17731)) (return 4))
+          (if (and (= n 19) (= w0 6076553674703653202) (= (load-u64 flat (+ off 8)) 6864967189088395086)
+                   (= (load-u16 flat (+ off 16)) 17747) (= (at flat (+ off 18)) 81)) (return 5))
+          (if (and (= n 24) (= w0 5641130577513104206) (= (load-u64 flat (+ off 8)) 5638867662525521735)
+                   (= (load-u64 flat (+ off 16)) 4849912062838523207)) (return 6))
+          (if (and (= n 16) (= w0 5647320716627234637))
+            (let ((w1 i64 (load-u64 flat (+ off 8))))
+              (if (= w1 4923069185968260703) (return 7))
+              (if (= w1 4924477694488823391) (return 8))))
+          (return 0))))
+
+    ;; Parses 8-GPU scale verbs 1..6 into W8dS8Req.
+    (def- w8c_parse_s8_1_6 ((vid i64) (ntoks i64) (flat (slice u8)) (spans (slice u8)) (req (slice u8 mut))) -> i64
+      (if (= vid 1) (return (if (= ntoks 3) 1 -1)))
+      (if (= vid 2)
+        (if (or (!= ntoks 9)
+                (= (call-leaf w8c_parse_tok flat spans 1 2 req 88) 0)
+                (= (call-leaf w8c_parse_tok flat spans 2 2 req 96) 0)
+                (= (call-leaf w8c_parse_tok flat spans 3 2 req 104) 0)
+                (= (call-leaf w8c_parse_tok flat spans 4 2 req 112) 0)
+                (= (call-leaf w8c_parse_tok flat spans 5 1 req 32) 0)
+                (= (call-leaf w8c_parse_tok flat spans 6 0 req 40) 0))
+          (return -2) (return 2)))
+      (if (= vid 3)
+        (if (or (!= ntoks 7)
+                (= (call-leaf w8c_parse_tok flat spans 1 2 req 88) 0)
+                (= (call-leaf w8c_parse_tok flat spans 2 2 req 96) 0)
+                (= (call-leaf w8c_parse_tok flat spans 3 1 req 32) 0)
+                (= (call-leaf w8c_parse_tok flat spans 4 0 req 40) 0))
+          (return -3) (return 3)))
+      (if (= vid 4)
+        (if (or (!= ntoks 6)
+                (= (call-leaf w8c_parse_tok flat spans 1 2 req 88) 0)
+                (= (call-leaf w8c_parse_tok flat spans 2 2 req 96) 0)
+                (= (call-leaf w8c_parse_tok flat spans 3 1 req 32) 0))
+          (return -4) (return 4)))
+      (if (= vid 5)
+        (if (or (!= ntoks 12)
+                (= (call-leaf w8c_parse_tok flat spans 1 2 req 88) 0)
+                (= (call-leaf w8c_parse_tok flat spans 2 2 req 96) 0)
+                (= (call-leaf w8c_parse_tok flat spans 3 1 req 32) 0)
+                (= (call-leaf w8c_parse_tok flat spans 4 1 req 40) 0)
+                (= (call-leaf w8c_parse_tok flat spans 5 1 req 48) 0)
+                (= (call-leaf w8c_parse_tok flat spans 6 1 req 56) 0)
+                (= (call-leaf w8c_parse_tok flat spans 7 1 req 64) 0)
+                (= (call-leaf w8c_parse_tok flat spans 8 1 req 72) 0)
+                (= (call-leaf w8c_parse_tok flat spans 9 1 req 80) 0))
+          (return -5) (return 5)))
+      ;; vid == 6: NCCL_RING_EXCHANGE_ASYNC
+      (if (or (< ntoks 9)
+              (= (call-leaf w8c_parse_tok flat spans 1 0 req 8) 0)
+              (= (call-leaf w8c_parse_tok flat spans 2 0 req 32) 0)
+              (= (call-leaf w8c_parse_tok flat spans 3 0 req 40) 0)
+              (= (call-leaf w8c_parse_tok flat spans 4 0 req 48) 0)
+              (= (call-leaf w8c_parse_tok flat spans 5 0 req 56) 0)
+              (= (call-leaf w8c_parse_tok flat spans 6 0 req 24) 0))
+        (return -6))
+      (let ((np i64 (field-get W8dS8Req n_pairs req 0)))
+        (if (or (< np 1) (> np 4) (!= ntoks (+ 9 (shl np 1)))) (return -6))
+        (let ((i i64 0))
+          (while (< i np)
+            (if (or (= (call-leaf w8c_parse_tok flat spans (+ 7 (shl i 1)) 2 req (+ 88 (shl i 4))) 0)
+                    (= (call-leaf w8c_parse_tok flat spans (+ 8 (shl i 1)) 2 req (+ 96 (shl i 4))) 0))
+              (return -16))
+            (set! i (+ i 1))))
+        (return 6)))
+
+    ;; Public C-ABI: classifies 8-GPU scale verb (span 0) & parses integer/u64 args into W8dS8Req (160 B).
+    ;; Input: req.ntoks set by caller. Returns 0 not handled, 1..8 valid, <0 parse error (-16 = ring handle err).
+    (def w8d_s8_parse_dispatch ((flat (slice u8)) (spans (slice u8)) (req (slice u8 mut))) -> i64
+      (if (or (< (len req) 160) (< (len spans) 8) (< (len flat) 0)) (return 0))
+      (let ((ntoks i64 (field-get W8dS8Req ntoks req 0))
+            (vo i64 (field-get W8cSpan off spans 0))
+            (vl i64 (field-get W8cSpan slen spans 0))
+            (zi i64 0))
+        (while (< zi 160) (put-u64! req zi 0) (set! zi (+ zi 8)))
+        (field-put! W8dS8Req ntoks req 0 ntoks)
+        (let ((vid i64 (call-leaf w8c_classify_s8 flat vo vl)))
+          (if (= vid 0) (return 0))
+          (if (<= vid 6)
+            (let ((rc i64 (call-leaf w8c_parse_s8_1_6 vid ntoks flat spans req)))
+              (field-put! W8dS8Req vid req 0 rc)
+              (return rc)))
+          ;; vid 7 = MOE_EP_N_FORWARD (ntoks 14), vid 8 = MOE_EP_N_FWD_BWD (ntoks 17).
+          (let ((want i64 (if (= vid 7) 14 17)) (nh i64 (if (= vid 7) 4 5)))
+            (if (or (!= ntoks want)
+                    (= (call-leaf w8c_parse_tok flat spans 1 0 req 8) 0)
+                    (= (call-leaf w8c_parse_tok flat spans 2 1 req 16) 0)
+                    (< (field-get W8dS8Req seq req 0) 0))
+              (progn (field-put! W8dS8Req vid req 0 (- 0 vid)) (return (- 0 vid))))
+            (let ((i i64 0))
+              (while (< i nh)
+                (if (= (call-leaf w8c_parse_tok flat spans (+ 3 i) 2 req (+ 88 (shl i 3))) 0)
+                  (progn (field-put! W8dS8Req vid req 0 (- 0 vid)) (return (- 0 vid))))
+                (set! i (+ i 1))))
+            (let ((sb i64 (+ 3 nh)) (j i64 0))
+              (while (< j 5)
+                (if (= (call-leaf w8c_parse_tok flat spans (+ sb j) 0 req (+ 32 (shl j 3))) 0)
+                  (progn (field-put! W8dS8Req vid req 0 (- 0 vid)) (return (- 0 vid))))
+                (set! j (+ j 1))))
+            (if (= vid 8)
+              (if (= (call-leaf w8c_parse_tok flat spans 14 0 req 72) 0)
+                (progn (field-put! W8dS8Req vid req 0 -8) (return -8))))
+            (field-put! W8dS8Req vid req 0 vid)
+            (return vid)))))))
+
+;; 8-GPU Scale event pool, chunk handle/alloc, pipeline schedule, and ring-plan leaves.
+(def xa-w8d-c-s8-b-src ()
+  '(
+    ;; Scans RtCudaStreamsState.event_used[1..63] (offset 800) and returns first free eid, or -1 if full.
+    (def w8d_s8_event_alloc_idx ((ss (slice u8))) -> i64
+      (if (< (len ss) 3488) (return -1))
+      (let ((i i64 1))
+        (while (< i 64)
+          (if (= (at ss (+ 800 i)) 0) (return i))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Updates RtCudaStreamsState event slot eid in-place.
+    ;; mode 1=alloc(bind ev_ptr, mark used, clear rec/cap/dep), 2=free(return old ev_ptr & clear),
+    ;; mode 3=record(mark rec=1, cap=0, store dep_val). Returns old ev_ptr (mode 2) or 0 / -1 on bad eid.
+    (def w8d_s8_event_slot_update ((ss (slice u8 mut)) (eid i64) (mode i64) (ev_or_dep i64)) -> i64
+      (if (< (len ss) 3488) (return -1))
+      (if (= mode 3)
+        (progn
+          (if (or (< eid 0) (>= eid 64)) (return -1))
+          (put! ss (+ 864 eid) 1)
+          (put! ss (+ 1848 eid) 0)
+          (put-u64! ss (+ 1912 (shl eid 3)) ev_or_dep)
+          (return 0)))
+      (if (or (< eid 1) (>= eid 64)) (return -1))
+      (let ((old i64 (load-u64 ss (+ 288 (shl eid 3)))))
+        (if (= mode 1)
+          (progn
+            (put-u64! ss (+ 288 (shl eid 3)) ev_or_dep)
+            (put! ss (+ 800 eid) 1)
+            (put! ss (+ 864 eid) 0)
+            (put! ss (+ 1848 eid) 0)
+            (put-u64! ss (+ 1912 (shl eid 3)) 0)
+            (return 0)))
+        (if (= mode 2)
+          (progn
+            (if (= (at ss (+ 800 eid)) 0) (return 0))
+            (put-u64! ss (+ 288 (shl eid 3)) 0)
+            (put! ss (+ 800 eid) 0)
+            (put! ss (+ 864 eid) 0)
+            (put! ss (+ 1848 eid) 0)
+            (put-u64! ss (+ 1912 (shl eid 3)) 0)
+            (return old)))
+        (return -1)))
+
+    ;; Collects all non-zero handles from RtMoeEpChunk (9800 B, handles at offsets 8..248 = 30 u64s) and zeroes them.
+    ;; drop_views=0 skips first 3 handles (x_h, logits_h, dy_h). Returns handle count (0..30), or -1 on bad bounds.
+    (def w8d_s8_chunk_collect_handles ((ch (slice u8 mut)) (drop_views i64) (out_hs (slice u8 mut))) -> i64
+      (if (or (< (len ch) 9800) (< (len out_hs) 240)) (return -1))
+      (let ((start i64 (if (!= drop_views 0) 0 3)) (i i64 0) (n i64 0))
+        (set! i start)
+        (while (< i 30)
+          (let* ((off i64 (+ 8 (shl i 3))) (h i64 (load-u64 ch off)))
+            (if (!= h 0)
+              (progn
+                (put-u64! out_hs (shl n 3) h)
+                (put-u64! ch off 0)
+                (set! n (+ n 1)))))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Builds per-chunk MoE EP-N allocation table (up to 11 W8dS8AllocSpec = 264 B).
+    ;; cfg: i64[8] = {dtype, local, padded, ch_tokens, topk, dim, rows, 0}. Returns spec count or -1 on overflow.
+    (def w8d_s8_epn_chunk_plan ((cfg (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len cfg) 64) (< (len out) 264)) (return -1))
+      (let* ((dt i64 (load-i64 cfg 0)) (local i64 (load-i64 cfg 8)) (padded i64 (load-i64 cfg 16))
+             (tok i64 (load-i64 cfg 24)) (topk i64 (load-i64 cfg 32))
+             (dim i64 (load-i64 cfg 40)) (rows i64 (load-i64 cfg 48)))
+        (if (or (< dt 0) (> dt 9) (< local 1) (< padded 0) (< tok 0) (< topk 1) (< dim 1) (< rows 0)) (return -1))
+        (if (or (!= (umulh tok topk) 0) (< (* tok topk) 0)
+                (!= (umulh (* tok topk) dim) 0) (< (* (* tok topk) dim) 0)
+                (!= (umulh rows dim) 0) (< (* rows dim) 0)) (return -1))
+        (let ((td i64 (* (* tok topk) dim)) (rd i64 (* rows dim)) (n i64 0))
+          ;; Chunk handle byte offsets inside RtMoeEpChunk:
+          ;; send_f=128, recv_f=136, ret_f=160, sorted_y=96, dsorted_x=120,
+          ;; send_b=168, recv_b=176, ret_b=200, local_x=144, local_y=152, local_dy=184.
+          (put-u64! out 0 128) (put-u64! out 8 dt) (put-u64! out 16 padded)
+          (put-u64! out 24 136) (put-u64! out 32 dt) (put-u64! out 40 padded)
+          (put-u64! out 48 160) (put-u64! out 56 dt) (put-u64! out 64 padded)
+          (put-u64! out 72 96) (put-u64! out 80 dt) (put-u64! out 88 td)
+          (put-u64! out 96 120) (put-u64! out 104 dt) (put-u64! out 112 td)
+          (put-u64! out 120 168) (put-u64! out 128 dt) (put-u64! out 136 padded)
+          (put-u64! out 144 176) (put-u64! out 152 dt) (put-u64! out 160 padded)
+          (put-u64! out 168 200) (put-u64! out 176 dt) (put-u64! out 184 padded)
+          (set! n 8)
+          (if (> rows 0)
+            (progn
+              (put-u64! out 192 144) (put-u64! out 200 dt) (put-u64! out 208 rd)
+              (put-u64! out 216 152) (put-u64! out 224 dt) (put-u64! out 232 rd)
+              (put-u64! out 240 184) (put-u64! out 248 dt) (put-u64! out 256 rd)
+              (set! n 11)))
+          (return n))))))
+
+;; 8-GPU Scale 2-chunk overlap pipeline schedule and ring-exchange planner.
+(def xa-w8d-c-s8-c-src ()
+  '(
+    ;; Emits MoE EP-N execution stage table (up to 12 x 48 B = 576 B).
+    ;; mode: 0=forward-only (3 stages), 1=nchunks 1 sync fwd+bwd (6 stages), 2=nchunks 2 async overlap fwd+bwd (12 stages).
+    ;; accum field: for sync modes (0/1), holds sync seq delta (2,3,4,5); for mode 2, holds grad-accum flag (0/1).
+    (def w8d_s8_epn_pipe_schedule ((mode i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 576) (< mode 0) (> mode 2)) (return -1))
+      (if (= mode 0)
+        (progn
+          (field-put! W8dS8PipeStage op out 0 1) (field-put! W8dS8PipeStage chunk out 0 0)
+          (field-put! W8dS8PipeStage ev_wait out 0 -1) (field-put! W8dS8PipeStage ev_rec out 0 -1)
+          (field-put! W8dS8PipeStage ev_done out 0 -1) (field-put! W8dS8PipeStage accum out 0 2)
+          (field-put! W8dS8PipeStage op out 48 2) (field-put! W8dS8PipeStage chunk out 48 0)
+          (field-put! W8dS8PipeStage ev_wait out 48 -1) (field-put! W8dS8PipeStage ev_rec out 48 -1)
+          (field-put! W8dS8PipeStage ev_done out 48 -1) (field-put! W8dS8PipeStage accum out 48 3)
+          (field-put! W8dS8PipeStage op out 96 8) (field-put! W8dS8PipeStage chunk out 96 0)
+          (field-put! W8dS8PipeStage ev_wait out 96 -1) (field-put! W8dS8PipeStage ev_rec out 96 -1)
+          (field-put! W8dS8PipeStage ev_done out 96 -1) (field-put! W8dS8PipeStage accum out 96 0)
+          (return 3)))
+      (if (= mode 1)
+        (progn
+          (field-put! W8dS8PipeStage op out 0 1) (field-put! W8dS8PipeStage chunk out 0 0)
+          (field-put! W8dS8PipeStage ev_wait out 0 -1) (field-put! W8dS8PipeStage ev_rec out 0 -1)
+          (field-put! W8dS8PipeStage ev_done out 0 -1) (field-put! W8dS8PipeStage accum out 0 2)
+          (field-put! W8dS8PipeStage op out 48 2) (field-put! W8dS8PipeStage chunk out 48 0)
+          (field-put! W8dS8PipeStage ev_wait out 48 -1) (field-put! W8dS8PipeStage ev_rec out 48 -1)
+          (field-put! W8dS8PipeStage ev_done out 48 -1) (field-put! W8dS8PipeStage accum out 48 3)
+          (field-put! W8dS8PipeStage op out 96 3) (field-put! W8dS8PipeStage chunk out 96 0)
+          (field-put! W8dS8PipeStage ev_wait out 96 -1) (field-put! W8dS8PipeStage ev_rec out 96 -1)
+          (field-put! W8dS8PipeStage ev_done out 96 -1) (field-put! W8dS8PipeStage accum out 96 4)
+          (field-put! W8dS8PipeStage op out 144 4) (field-put! W8dS8PipeStage chunk out 144 0)
+          (field-put! W8dS8PipeStage ev_wait out 144 -1) (field-put! W8dS8PipeStage ev_rec out 144 -1)
+          (field-put! W8dS8PipeStage ev_done out 144 -1) (field-put! W8dS8PipeStage accum out 144 0)
+          (field-put! W8dS8PipeStage op out 192 5) (field-put! W8dS8PipeStage chunk out 192 0)
+          (field-put! W8dS8PipeStage ev_wait out 192 -1) (field-put! W8dS8PipeStage ev_rec out 192 -1)
+          (field-put! W8dS8PipeStage ev_done out 192 -1) (field-put! W8dS8PipeStage accum out 192 5)
+          (field-put! W8dS8PipeStage op out 240 6) (field-put! W8dS8PipeStage chunk out 240 0)
+          (field-put! W8dS8PipeStage ev_wait out 240 -1) (field-put! W8dS8PipeStage ev_rec out 240 -1)
+          (field-put! W8dS8PipeStage ev_done out 240 -1) (field-put! W8dS8PipeStage accum out 240 0)
+          (return 6)))
+      ;; Stage 0: SEND_PACK c=0, rec=0, done=1
+      (field-put! W8dS8PipeStage op out 0 1) (field-put! W8dS8PipeStage chunk out 0 0)
+      (field-put! W8dS8PipeStage ev_wait out 0 -1) (field-put! W8dS8PipeStage ev_rec out 0 0)
+      (field-put! W8dS8PipeStage ev_done out 0 1) (field-put! W8dS8PipeStage accum out 0 0)
+      ;; Stage 1: SEND_PACK c=1, rec=2, done=3
+      (field-put! W8dS8PipeStage op out 48 1) (field-put! W8dS8PipeStage chunk out 48 1)
+      (field-put! W8dS8PipeStage ev_wait out 48 -1) (field-put! W8dS8PipeStage ev_rec out 48 2)
+      (field-put! W8dS8PipeStage ev_done out 48 3) (field-put! W8dS8PipeStage accum out 48 0)
+      ;; Stage 2: EXP_FWD c=0, wait=1, rec=0, done=4
+      (field-put! W8dS8PipeStage op out 96 2) (field-put! W8dS8PipeStage chunk out 96 0)
+      (field-put! W8dS8PipeStage ev_wait out 96 1) (field-put! W8dS8PipeStage ev_rec out 96 0)
+      (field-put! W8dS8PipeStage ev_done out 96 4) (field-put! W8dS8PipeStage accum out 96 0)
+      ;; Stage 3: EXP_FWD c=1, wait=3, rec=2, done=5
+      (field-put! W8dS8PipeStage op out 144 2) (field-put! W8dS8PipeStage chunk out 144 1)
+      (field-put! W8dS8PipeStage ev_wait out 144 3) (field-put! W8dS8PipeStage ev_rec out 144 2)
+      (field-put! W8dS8PipeStage ev_done out 144 5) (field-put! W8dS8PipeStage accum out 144 0)
+      ;; Stage 4: FWD_FIN_BWD_START c=0, wait=4, rec=0, done=1
+      (field-put! W8dS8PipeStage op out 192 3) (field-put! W8dS8PipeStage chunk out 192 0)
+      (field-put! W8dS8PipeStage ev_wait out 192 4) (field-put! W8dS8PipeStage ev_rec out 192 0)
+      (field-put! W8dS8PipeStage ev_done out 192 1) (field-put! W8dS8PipeStage accum out 192 0)
+      ;; Stage 5: FWD_FIN_BWD_START c=1, wait=5, rec=2, done=3
+      (field-put! W8dS8PipeStage op out 240 3) (field-put! W8dS8PipeStage chunk out 240 1)
+      (field-put! W8dS8PipeStage ev_wait out 240 5) (field-put! W8dS8PipeStage ev_rec out 240 2)
+      (field-put! W8dS8PipeStage ev_done out 240 3) (field-put! W8dS8PipeStage accum out 240 0)
+      ;; Stage 6: STITCH_OUT + ROUTER_BWD
+      (field-put! W8dS8PipeStage op out 288 4) (field-put! W8dS8PipeStage chunk out 288 0)
+      (field-put! W8dS8PipeStage ev_wait out 288 -1) (field-put! W8dS8PipeStage ev_rec out 288 -1)
+      (field-put! W8dS8PipeStage ev_done out 288 -1) (field-put! W8dS8PipeStage accum out 288 0)
+      ;; Stage 7: EXP_BWD c=0, accum=0, wait=1, rec=0, done=4
+      (field-put! W8dS8PipeStage op out 336 5) (field-put! W8dS8PipeStage chunk out 336 0)
+      (field-put! W8dS8PipeStage ev_wait out 336 1) (field-put! W8dS8PipeStage ev_rec out 336 0)
+      (field-put! W8dS8PipeStage ev_done out 336 4) (field-put! W8dS8PipeStage accum out 336 0)
+      ;; Stage 8: EXP_BWD c=1, accum=1, wait=3, rec=2, done=5
+      (field-put! W8dS8PipeStage op out 384 5) (field-put! W8dS8PipeStage chunk out 384 1)
+      (field-put! W8dS8PipeStage ev_wait out 384 3) (field-put! W8dS8PipeStage ev_rec out 384 2)
+      (field-put! W8dS8PipeStage ev_done out 384 5) (field-put! W8dS8PipeStage accum out 384 1)
+      ;; Stage 9: BWD_FIN c=0, wait=4
+      (field-put! W8dS8PipeStage op out 432 6) (field-put! W8dS8PipeStage chunk out 432 0)
+      (field-put! W8dS8PipeStage ev_wait out 432 4) (field-put! W8dS8PipeStage ev_rec out 432 -1)
+      (field-put! W8dS8PipeStage ev_done out 432 -1) (field-put! W8dS8PipeStage accum out 432 0)
+      ;; Stage 10: BWD_FIN c=1, wait=5
+      (field-put! W8dS8PipeStage op out 480 6) (field-put! W8dS8PipeStage chunk out 480 1)
+      (field-put! W8dS8PipeStage ev_wait out 480 5) (field-put! W8dS8PipeStage ev_rec out 480 -1)
+      (field-put! W8dS8PipeStage ev_done out 480 -1) (field-put! W8dS8PipeStage accum out 480 0)
+      ;; Stage 11: STITCH_DX
+      (field-put! W8dS8PipeStage op out 528 7) (field-put! W8dS8PipeStage chunk out 528 0)
+      (field-put! W8dS8PipeStage ev_wait out 528 -1) (field-put! W8dS8PipeStage ev_rec out 528 -1)
+      (field-put! W8dS8PipeStage ev_done out 528 -1) (field-put! W8dS8PipeStage accum out 528 0)
+      (return 12))))
+
+;; 8-GPU Scale ring-exchange planner and PTX kernel argument packer.
+(def xa-w8d-c-s8-d-src ()
+  '(
+    ;; Builds ring-exchange transfer list (0..4 W8dS8RingOp = 160 B) from RtS8SlotDesc[2*n_pairs] + RtS8PlanDesc.
+    ;; slots: 2*n_pairs * 64 B; plan: RtS8PlanDesc (88 B). Returns op count (0..4), or -1 on bad bounds.
+    (def w8d_s8_ring_plan ((n_pairs i64) (slots (slice u8)) (plan (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< n_pairs 1) (> n_pairs 4) (< (len slots) (shl n_pairs 7))
+              (< (len plan) 88) (< (len out) 160)) (return -1))
+      (let ((self_cp i64 (if (!= (load-i64 plan 40) 0) 1 0))
+            (tot_n i64 (load-i64 plan 24))
+            (n i64 0) (i i64 0))
+        (if (< tot_n 0) (return -1))
+        (if (and (= self_cp 0) (= tot_n 0)) (return 0))
+        (while (< i n_pairs)
+          (let* ((sb i64 (shl (shl i 1) 6)) (rb i64 (+ sb 64))
+                 (sp i64 (load-u64 slots sb)) (rp i64 (load-u64 slots rb))
+                 (cnt i64 (if (!= self_cp 0) (load-i64 slots (+ sb 16)) (load-i64 slots (+ sb 8))))
+                 (ndt i64 (load-i64 plan (+ 48 (shl i 3)))))
+            (if (< cnt 0) (return -1))
+            (if (> cnt 0)
+              (progn
+                (if (and (= self_cp 0) (or (< ndt 0) (> ndt 9))) (return -1))
+                (let ((oo i64 (* n 40)))
+                  (field-put! W8dS8RingOp send_ptr out oo sp)
+                  (field-put! W8dS8RingOp recv_ptr out oo rp)
+                  (field-put! W8dS8RingOp count out oo cnt)
+                  (field-put! W8dS8RingOp ndt out oo ndt)
+                  (field-put! W8dS8RingOp is_self out oo self_cp)
+                  (set! n (+ n 1))))))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Packs uint64_t[9] PTX kernel parameters for 8-GPU scale ops 1..4 (ADD_INPLACE, RING_MERGE, LSE_TO_NORM, SLICE_SEQ).
+    ;; req: W8dS8Req (160 B), sptrs: u64[4] (32 B), pl: RtS8PlanDesc (88 B), out_kargs: u64[9] (72 B). Returns nargs.
+    (def w8d_s8_pack_ptx_kargs ((op i64) (req (slice u8)) (sptrs (slice u8)) (pl (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 160) (< (len sptrs) 32) (< (len pl) 88) (< (len out) 72)) (return -1))
+      (let ((p0 i64 (load-u64 sptrs 0)) (p1 i64 (load-u64 sptrs 8))
+            (p2 i64 (load-u64 sptrs 16)) (p3 i64 (load-u64 sptrs 24)))
+        (if (= op 1)
+          (progn
+            (put-u64! out 0 p0) (put-u64! out 8 p1) (put-u64! out 16 (load-u64 pl 24))
+            (return 3)))
+        (if (= op 2)
+          (progn
+            (put-u64! out 0 p0) (put-u64! out 8 p1) (put-u64! out 16 p2) (put-u64! out 24 p3)
+            (put-u64! out 32 (field-get W8dS8Req a0 req 0))
+            (put-u64! out 40 (bit-and (field-get W8dS8Req a1 req 0) 4294967295))
+            (return 6)))
+        (if (= op 3)
+          (progn
+            (put-u64! out 0 p0) (put-u64! out 8 p1)
+            (put-u64! out 16 (field-get W8dS8Req a0 req 0)) (put-u64! out 24 0)
+            (return 4)))
+        (if (= op 4)
+          (progn
+            (put-u64! out 0 p0) (put-u64! out 8 p1)
+            (put-u64! out 16 (field-get W8dS8Req a0 req 0)) (put-u64! out 24 (field-get W8dS8Req a1 req 0))
+            (put-u64! out 32 (field-get W8dS8Req a2 req 0)) (put-u64! out 40 (field-get W8dS8Req a3 req 0))
+            (put-u64! out 48 (field-get W8dS8Req a4 req 0)) (put-u64! out 56 (field-get W8dS8Req a5 req 0))
+            (put-u64! out 64 (load-u64 pl 32))
+            (return 9)))
+        (return -1)))))

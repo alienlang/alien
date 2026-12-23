@@ -71,20 +71,108 @@ typedef struct {
     int64_t split[10], ws_elems, sem_elems;
 } RtL3tpPlanOut;
 
-_Static_assert(sizeof(RtL3tpShapeDesc) == 56 && offsetof(RtL3tpShapeDesc, dh) == 48, "RtL3tpShapeDesc mismatch");
-_Static_assert(sizeof(RtL3tpShardDims) == 104 && offsetof(RtL3tpShardDims, gu_bytes) == 96, "RtL3tpShardDims mismatch");
-_Static_assert(sizeof(RtL3tpMatLayout) == 40 && offsetof(RtL3tpMatLayout, pack_gx) == 32, "RtL3tpMatLayout mismatch");
-_Static_assert(sizeof(RtL3tpPartDesc) == 32 && offsetof(RtL3tpPartDesc, k) == 24, "RtL3tpPartDesc mismatch");
-_Static_assert(sizeof(RtL3tpConcatPlan) == 144 && offsetof(RtL3tpConcatPlan, wb) == 48 &&
-                   offsetof(RtL3tpConcatPlan, so) == 120,
-               "RtL3tpConcatPlan mismatch");
-_Static_assert(sizeof(RtL3tpHfReq) == 88 && offsetof(RtL3tpHfReq, es_and_raw) == 80, "RtL3tpHfReq mismatch");
-_Static_assert(sizeof(RtL3tpHfPlan) == 64 && offsetof(RtL3tpHfPlan, err) == 56, "RtL3tpHfPlan mismatch");
-_Static_assert(sizeof(RtL3tpSplitItem) == 40 && offsetof(RtL3tpSplitItem, default_sp) == 32,
-               "RtL3tpSplitItem mismatch");
-_Static_assert(sizeof(RtL3tpPlanReq) == 64 && offsetof(RtL3tpPlanReq, pad) == 56, "RtL3tpPlanReq mismatch");
-_Static_assert(sizeof(RtL3tpPlanOut) == 96 && offsetof(RtL3tpPlanOut, sem_elems) == 88, "RtL3tpPlanOut mismatch");
-_Static_assert(RT_PA_BLOCK == 16 && LLAMA3_GROUP == 128 && L3_MATRICES == 7, "L3TP leaf constants mismatch");
+#define _L3O(T, f, o) (offsetof(T, f) == (o))
+_Static_assert(sizeof(RtL3tpShapeDesc) == 56 && _L3O(RtL3tpShapeDesc, layers, 0) && _L3O(RtL3tpShapeDesc, dim, 8) &&
+                   _L3O(RtL3tpShapeDesc, heads, 16) && _L3O(RtL3tpShapeDesc, kv, 24) &&
+                   _L3O(RtL3tpShapeDesc, ffn, 32) && _L3O(RtL3tpShapeDesc, vocab, 40) && _L3O(RtL3tpShapeDesc, dh, 48) &&
+                   sizeof(RtL3tpShardDims) == 104 && _L3O(RtL3tpShardDims, hq, 0) && _L3O(RtL3tpShardDims, kv_dim, 8) &&
+                   _L3O(RtL3tpShardDims, ff, 16) && _L3O(RtL3tpShardDims, local_vocab, 24) &&
+                   _L3O(RtL3tpShardDims, blocks, 32) && _L3O(RtL3tpShardDims, q_len, 40) &&
+                   _L3O(RtL3tpShardDims, kv_len, 48) && _L3O(RtL3tpShardDims, max_rows, 56) &&
+                   _L3O(RtL3tpShardDims, max_pk, 64) && _L3O(RtL3tpShardDims, raw_bytes, 72) &&
+                   _L3O(RtL3tpShardDims, codes_bytes, 80) && _L3O(RtL3tpShardDims, qkv_bytes, 88) &&
+                   _L3O(RtL3tpShardDims, gu_bytes, 96) && sizeof(RtL3tpMatLayout) == 40 &&
+                   _L3O(RtL3tpMatLayout, padded_k, 0) && _L3O(RtL3tpMatLayout, words, 8) &&
+                   _L3O(RtL3tpMatLayout, scales, 16) && _L3O(RtL3tpMatLayout, raw_bytes, 24) &&
+                   _L3O(RtL3tpMatLayout, pack_gx, 32) && sizeof(RtL3tpPartDesc) == 32 &&
+                   _L3O(RtL3tpPartDesc, words, 0) && _L3O(RtL3tpPartDesc, scales, 8) && _L3O(RtL3tpPartDesc, n, 16) &&
+                   _L3O(RtL3tpPartDesc, k, 24) && sizeof(RtL3tpConcatPlan) == 144 && _L3O(RtL3tpConcatPlan, n, 0) &&
+                   _L3O(RtL3tpConcatPlan, k, 8) && _L3O(RtL3tpConcatPlan, padded_k, 16) &&
+                   _L3O(RtL3tpConcatPlan, groups, 24) && _L3O(RtL3tpConcatPlan, tot_wb, 32) &&
+                   _L3O(RtL3tpConcatPlan, tot_sb, 40) && _L3O(RtL3tpConcatPlan, wb, 48) &&
+                   _L3O(RtL3tpConcatPlan, sb, 72) && _L3O(RtL3tpConcatPlan, wo, 96) && _L3O(RtL3tpConcatPlan, so, 120) &&
+                   sizeof(RtL3tpHfReq) == 88 && _L3O(RtL3tpHfReq, rank, 0) && _L3O(RtL3tpHfReq, world, 8) &&
+                   _L3O(RtL3tpHfReq, n, 16) && _L3O(RtL3tpHfReq, k, 24) && _L3O(RtL3tpHfReq, row_sharded, 32) &&
+                   _L3O(RtL3tpHfReq, embedding, 40) && _L3O(RtL3tpHfReq, t_rank, 48) && _L3O(RtL3tpHfReq, t_sh0, 56) &&
+                   _L3O(RtL3tpHfReq, t_sh1, 64) && _L3O(RtL3tpHfReq, sdt, 72) && _L3O(RtL3tpHfReq, es_and_raw, 80) &&
+                   sizeof(RtL3tpHfPlan) == 64 && _L3O(RtL3tpHfPlan, padded_k, 0) && _L3O(RtL3tpHfPlan, words, 8) &&
+                   _L3O(RtL3tpHfPlan, scales, 16) && _L3O(RtL3tpHfPlan, dst_row_bytes, 24) &&
+                   _L3O(RtL3tpHfPlan, chunk_rows, 32) && _L3O(RtL3tpHfPlan, src_row_bytes, 40) &&
+                   _L3O(RtL3tpHfPlan, col_off, 48) && _L3O(RtL3tpHfPlan, err, 56) && sizeof(RtL3tpSplitItem) == 40 &&
+                   _L3O(RtL3tpSplitItem, present, 0) && _L3O(RtL3tpSplitItem, n, 8) && _L3O(RtL3tpSplitItem, k, 16) &&
+                   _L3O(RtL3tpSplitItem, force_sp, 24) && _L3O(RtL3tpSplitItem, default_sp, 32) &&
+                   sizeof(RtL3tpPlanReq) == 64 && _L3O(RtL3tpPlanReq, use_l3, 0) && _L3O(RtL3tpPlanReq, batch, 8) &&
+                   _L3O(RtL3tpPlanReq, batch_inv, 16) && _L3O(RtL3tpPlanReq, fuse_qkv, 24) &&
+                   _L3O(RtL3tpPlanReq, fuse_gu, 32) && _L3O(RtL3tpPlanReq, fast_norm, 40) &&
+                   _L3O(RtL3tpPlanReq, micro, 48) && _L3O(RtL3tpPlanReq, pad, 56) && sizeof(RtL3tpPlanOut) == 96 &&
+                   _L3O(RtL3tpPlanOut, split, 0) && _L3O(RtL3tpPlanOut, ws_elems, 80) &&
+                   _L3O(RtL3tpPlanOut, sem_elems, 88),
+               "RtL3tp flat descriptor layout mismatch");
+_Static_assert(RT_PA_BLOCK == 16 && LLAMA3_MAX_WORLD == 8 && LLAMA3_MAX_LAYERS == 80 && LLAMA3_MAX_BATCH == 64 &&
+                   LLAMA3_MAX_CONTEXT == 131072 && LLAMA3_GROUP == 128 && LLAMA3_MAX_RUN == 128 &&
+                   L3_MODE_EAGER == 0 && L3_MODE_LAYER == 1 && L3_MODE_STEP == 2 && L3_ATTN == 0 && L3_FFN == 1 &&
+                   L3_PHASES == 2 && L3_MATRICES == 7 && DT_I32 == 2 && DT_BF16 == 8 && sizeof(RtSlot) == 224 &&
+                   offsetof(RtSlot, dev_ptr) == 104,
+               "L3TP leaf constants and RtSlot mismatch");
+
+#ifndef ALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES
+#error "ext/ml/rt_cuda_llama3_tp4.h requires -DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES + rt_w8d_nccl_tp_ep_leaves_b.o"
+#endif
+
+typedef struct {
+    int64_t n_graphs, n_evs, n_ptrs;
+    uint64_t graphs[162], evs[335], ptrs[1856];
+} RtW8dL3Close;
+typedef struct {
+    int64_t n[7], k[7], rs[7], roff[7], coff[7];
+    uint32_t expect_hdr[10];
+    int64_t max_rows, tmp_bytes, scale_bits;
+} RtW8dL3WtTbl;
+typedef struct {
+    int64_t kind;
+    uint64_t p0, p1, p2, p3;
+    int64_t u0, u1, u2;
+} RtW8dL3Op;
+_Static_assert(sizeof(RtW8dL3Close) == 18848 && _L3O(RtW8dL3Close, n_graphs, 0) && _L3O(RtW8dL3Close, n_evs, 8) &&
+                   _L3O(RtW8dL3Close, n_ptrs, 16) && _L3O(RtW8dL3Close, graphs, 24) && _L3O(RtW8dL3Close, evs, 1320) &&
+                   _L3O(RtW8dL3Close, ptrs, 4000) && sizeof(RtW8dL3WtTbl) == 344 && _L3O(RtW8dL3WtTbl, n, 0) &&
+                   _L3O(RtW8dL3WtTbl, k, 56) && _L3O(RtW8dL3WtTbl, rs, 112) && _L3O(RtW8dL3WtTbl, roff, 168) &&
+                   _L3O(RtW8dL3WtTbl, coff, 224) && _L3O(RtW8dL3WtTbl, expect_hdr, 280) &&
+                   _L3O(RtW8dL3WtTbl, max_rows, 320) && _L3O(RtW8dL3WtTbl, tmp_bytes, 328) &&
+                   _L3O(RtW8dL3WtTbl, scale_bits, 336) && sizeof(RtW8dL3Op) == 64 && _L3O(RtW8dL3Op, kind, 0) &&
+                   _L3O(RtW8dL3Op, p0, 8) && _L3O(RtW8dL3Op, p1, 16) && _L3O(RtW8dL3Op, p2, 24) &&
+                   _L3O(RtW8dL3Op, p3, 32) && _L3O(RtW8dL3Op, u0, 40) && _L3O(RtW8dL3Op, u1, 48) &&
+                   _L3O(RtW8dL3Op, u2, 56),
+               "W8D L3 flat struct layout mismatch");
+
+extern int64_t w8d_l3_collect_close(uint8_t *m, int64_t mlen, uint8_t *out, int64_t olen);
+extern int64_t w8d_l3_plan_buffers(uint8_t *m, int64_t mlen, const uint8_t *sd, int64_t sdlen, uint8_t *out,
+                                   int64_t olen);
+extern int64_t w8d_l3_build_split_items(const uint8_t *m, int64_t mlen, const uint8_t *force, int64_t flen,
+                                        uint8_t *items, int64_t ilen);
+extern int64_t w8d_l3_apply_l3_plan(uint8_t *m, int64_t mlen, const uint8_t *items, int64_t ilen, const uint8_t *po,
+                                    int64_t plen);
+extern int64_t w8d_l3_weight_table(const uint8_t *m, int64_t mlen, const uint8_t *sd, int64_t sdlen, uint8_t *out,
+                                   int64_t olen);
+extern int64_t w8d_l3_hf_tensor_name(int64_t kind, int64_t g_layer, int64_t w_idx, uint8_t *out, int64_t olen);
+extern int64_t w8d_l3_hf_chunk_step(const uint8_t *req, int64_t rlen, int64_t r0, uint8_t *out, int64_t olen);
+extern int64_t w8d_l3_init_model_fields(uint8_t *m, int64_t mlen, const uint8_t *sd, int64_t sdlen, const uint8_t *cfg,
+                                        int64_t clen);
+extern int64_t w8d_l3_compute_plan(const uint8_t *m, int64_t mlen, int64_t layer_idx, int64_t phase, uint8_t *ops,
+                                   int64_t olen);
+extern int64_t w8d_l3_step_epilogue_plan(const uint8_t *m, int64_t mlen, int64_t flags, uint8_t *out, int64_t olen);
+extern int64_t w8d_l3_linear_w4t_plan(int64_t batch, int64_t n_k, int64_t x_ptr, int64_t out_ptr, uint8_t *out,
+                                      int64_t olen);
+extern int64_t w8d_l3_agree_and_graph_plan(uint8_t *m, int64_t mlen, const uint8_t *req, int64_t rlen, uint8_t *out,
+                                           int64_t olen);
+extern int64_t w8d_l3_dispatch_check(int64_t vid_argc, int64_t flags, const uint8_t *m, int64_t mlen,
+                                     const uint8_t *tok0, int64_t t0len, const uint8_t *tok1, int64_t t1len,
+                                     uint8_t *out, int64_t olen);
+extern int64_t w8d_l3_fmt_run_reply(int64_t kind, const uint8_t *hdr, int64_t hlen, const uint8_t *tokens, int64_t tlen,
+                                    uint8_t *out, int64_t olen);
+extern int64_t w8d_l3_init_signature(uint8_t *m, int64_t mlen, int64_t sig, int64_t step, int64_t pp_w,
+                                     const uint8_t *data, int64_t dlen);
+extern int64_t w8d_l3_norm_check(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
 
 #ifndef ALIEN_ML_HAVE_W3D_LEAVES
 #error "ext/ml/rt_cuda_llama3_tp4.h requires -DALIEN_ML_HAVE_W3D_LEAVES + rt_llama3_tp4_leaves.o"
@@ -195,6 +283,50 @@ typedef struct RtLlama3Model {
     int layer0, pp_world;
     struct RtL3pp *pp;
 } RtLlama3Model;
+_Static_assert(sizeof(RtLlama3Matrix) == 32 && _L3O(RtLlama3Matrix, words, 0) && _L3O(RtLlama3Matrix, scales, 8) &&
+                   _L3O(RtLlama3Matrix, n, 16) && _L3O(RtLlama3Matrix, k, 20) && _L3O(RtLlama3Matrix, l3_splits, 24) &&
+                   sizeof(RtLlama3Layer) == 1216 && _L3O(RtLlama3Layer, weight, 0) && _L3O(RtLlama3Layer, qkv, 224) &&
+                   _L3O(RtLlama3Layer, gu, 256) && _L3O(RtLlama3Layer, norm, 288) && _L3O(RtLlama3Layer, keys, 304) &&
+                   offsetof(RtLlama3Layer, keys) + offsetof(RtSlot, dev_ptr) == 408 &&
+                   _L3O(RtLlama3Layer, values, 528) &&
+                   offsetof(RtLlama3Layer, values) + offsetof(RtSlot, dev_ptr) == 632 &&
+                   _L3O(RtLlama3Layer, compute, 1200) && sizeof(RtLlama3Model) == 103512 &&
+                   _L3O(RtLlama3Model, shape.layers, 0) && _L3O(RtLlama3Model, shape.dim, 4) &&
+                   _L3O(RtLlama3Model, shape.heads, 8) && _L3O(RtLlama3Model, shape.kv, 12) &&
+                   _L3O(RtLlama3Model, shape.ffn, 16) && _L3O(RtLlama3Model, shape.vocab, 20) &&
+                   _L3O(RtLlama3Model, shape.dh, 24) && _L3O(RtLlama3Model, pg_id, 28) &&
+                   _L3O(RtLlama3Model, rank, 32) && _L3O(RtLlama3Model, world, 36) && _L3O(RtLlama3Model, batch, 40) &&
+                   _L3O(RtLlama3Model, capacity, 44) && _L3O(RtLlama3Model, blocks, 48) &&
+                   _L3O(RtLlama3Model, fixture, 60) && _L3O(RtLlama3Model, use_graphs, 61) &&
+                   _L3O(RtLlama3Model, ready, 62) && _L3O(RtLlama3Model, have_logits, 63) &&
+                   _L3O(RtLlama3Model, input_signature, 72) && _L3O(RtLlama3Model, embed, 448) &&
+                   _L3O(RtLlama3Model, head, 480) && _L3O(RtLlama3Model, layer, 512) &&
+                   _L3O(RtLlama3Model, final_norm, 97792) && _L3O(RtLlama3Model, pos, 97816) &&
+                   _L3O(RtLlama3Model, x, 97824) && _L3O(RtLlama3Model, attn, 97832) &&
+                   _L3O(RtLlama3Model, resid, 97840) && _L3O(RtLlama3Model, down, 97848) &&
+                   _L3O(RtLlama3Model, normed, 97856) && _L3O(RtLlama3Model, gate, 97864) &&
+                   _L3O(RtLlama3Model, up, 97872) && _L3O(RtLlama3Model, local_logits, 97880) &&
+                   _L3O(RtLlama3Model, gathered, 97888) && _L3O(RtLlama3Model, q, 97896) &&
+                   _L3O(RtLlama3Model, k, 98120) && _L3O(RtLlama3Model, v, 98344) &&
+                   _L3O(RtLlama3Model, attention, 98568) && _L3O(RtLlama3Model, block_table, 98792) &&
+                   _L3O(RtLlama3Model, lengths, 99016) && _L3O(RtLlama3Model, slots, 99240) &&
+                   _L3O(RtLlama3Model, tokens, 99464) && _L3O(RtLlama3Model, timing, 99696) &&
+                   _L3O(RtLlama3Model, mode, 102328) && _L3O(RtLlama3Model, dstep, 102336) &&
+                   _L3O(RtLlama3Model, control, 102344) && _L3O(RtLlama3Model, ctl_tokens, 102352) &&
+                   _L3O(RtLlama3Model, control_ev, 102576) && _L3O(RtLlama3Model, mode_reason, 102616) &&
+                   _L3O(RtLlama3Model, use_l3, 102848) && _L3O(RtLlama3Model, l3_ws, 102856) &&
+                   _L3O(RtLlama3Model, l3_sem, 102864) && _L3O(RtLlama3Model, fast_norm, 102872) &&
+                   _L3O(RtLlama3Model, fuse_qkv, 102873) && _L3O(RtLlama3Model, fuse_gu, 102874) &&
+                   _L3O(RtLlama3Model, qkv_alias, 102875) && _L3O(RtLlama3Model, qkv_out, 102880) &&
+                   _L3O(RtLlama3Model, gu_out, 102888) && _L3O(RtLlama3Model, gemm_name, 102896) &&
+                   _L3O(RtLlama3Model, rope_theta, 103000) && _L3O(RtLlama3Model, rms_eps, 103008) &&
+                   _L3O(RtLlama3Model, rope_desc, 103056) && _L3O(RtLlama3Model, kv_dtype, 103120) &&
+                   _L3O(RtLlama3Model, spec, 103136) && _L3O(RtLlama3Model, batch_inv, 103140) &&
+                   _L3O(RtLlama3Model, shared, 103392) && _L3O(RtLlama3Model, local_am, 103408) &&
+                   _L3O(RtLlama3Model, am_rec, 103416) && _L3O(RtLlama3Model, micro, 103424) &&
+                   _L3O(RtLlama3Model, layer0, 103492) && _L3O(RtLlama3Model, pp, 103504),
+               "W8D RtLlama3Model layout mismatch");
+#undef _L3O
 
 typedef struct {
     RtState *st;
@@ -271,72 +403,20 @@ static void rt_llama3_close(RtState *st) {
         if (!cap_blocked && gid) (void)rt_cgraph_discard(st, gid);
         m->step_graph = 0;
     }
-    if (m->control) {
-        if (!cap_blocked && st->cu.cuGraphExecDestroy) (void)st->cu.cuGraphExecDestroy(m->control);
-        else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)m->control);
-    }
-    for (int i = 0; i < m->shape.layers; i++) {
-        RtLlama3Layer *l = &m->layer[i];
-        for (int p = 0; p < L3_PHASES; p++) {
-            if (l->compute[p]) {
-                if (!cap_blocked && st->cu.cuGraphExecDestroy) (void)st->cu.cuGraphExecDestroy(l->compute[p]);
-                else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)l->compute[p]);
-            }
-            if (!m->shared) rt_llama3_free(st, l->norm[p]);
+    RtW8dL3Close cl;
+    if (w8d_l3_collect_close((uint8_t *)m, (int64_t)sizeof(*m), (uint8_t *)&cl, (int64_t)sizeof(cl)) == 0) {
+        bool cu_ok = st->cu.loaded && !st->poisoned && !cap_blocked;
+        for (int64_t i = 0; i < cl.n_graphs; ++i) {
+            if (!cap_blocked && st->cu.cuGraphExecDestroy)
+                (void)st->cu.cuGraphExecDestroy((CUgraphExec)(uintptr_t)cl.graphs[i]);
+            else if (cap_blocked)
+                (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)cl.graphs[i]);
         }
-        if (m->shared) continue;
-        for (int w = 0; w < L3_MATRICES; w++) rt_llama3_free_matrix(st, &l->weight[w]);
-        rt_llama3_free_matrix(st, &l->qkv);
-        rt_llama3_free_matrix(st, &l->gu);
-        rt_llama3_free(st, l->keys.dev_ptr);
-        rt_llama3_free(st, l->values.dev_ptr);
-    }
-    bool cu_ok = st->cu.loaded && !st->poisoned && !cap_blocked;
-    for (int i = 0; i < m->shape.layers * L3_PHASES + 3; i++)
-        for (int e = 0; e < 2; e++)
-            if (m->timing[i][e]) {
-                if (cu_ok && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(m->timing[i][e]);
-                else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)m->timing[i][e]);
-            }
-    for (int e = 0; e < 2; e++)
-        if (m->control_ev[e]) {
-            if (cu_ok && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(m->control_ev[e]);
-            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)m->control_ev[e]);
+        for (int64_t i = 0; i < cl.n_evs; ++i) {
+            if (cu_ok && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2((CUevent)(uintptr_t)cl.evs[i]);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)cl.evs[i]);
         }
-    if (m->qkv_alias) m->q.dev_ptr = m->k.dev_ptr = m->v.dev_ptr = 0;
-    if (m->shared) m->final_norm = 0;
-    CUdeviceptr scratch[] = {m->final_norm,
-                             m->cos,
-                             m->sin,
-                             m->pos,
-                             m->x,
-                             m->attn,
-                             m->resid,
-                             m->down,
-                             m->normed,
-                             m->gate,
-                             m->up,
-                             m->local_logits,
-                             m->gathered,
-                             m->q.dev_ptr,
-                             m->k.dev_ptr,
-                             m->v.dev_ptr,
-                             m->attention.dev_ptr,
-                             m->block_table.dev_ptr,
-                             m->lengths.dev_ptr,
-                             m->slots.dev_ptr,
-                             m->tokens.dev_ptr,
-                             m->dstep,
-                             m->ctl_tokens.dev_ptr,
-                             m->l3_ws,
-                             m->l3_sem,
-                             m->qkv_out,
-                             m->gu_out,
-                             m->am_rec};
-    for (size_t i = 0; i < sizeof(scratch) / sizeof(scratch[0]); i++) rt_llama3_free(st, scratch[i]);
-    if (!m->shared) {
-        rt_llama3_free_matrix(st, &m->embed);
-        rt_llama3_free_matrix(st, &m->head);
+        for (int64_t i = 0; i < cl.n_ptrs; ++i) rt_llama3_free(st, (CUdeviceptr)cl.ptrs[i]);
     }
     if (rt_lookup_handle(st, m->logits_handle)) rt_free_slot_idx(st, rt_handle_slot(m->logits_handle));
     void *outer_paged_state = st->cu.paged_attn;
@@ -482,61 +562,67 @@ static bool rt_llama3_fuse(RtLlama3Call c, RtLlama3Model *m) {
     return true;
 }
 
+static bool rt_llama3_bf16_ones(RtLlama3Call c, CUdeviceptr dst, size_t count, const char *what) {
+    return rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(dst, 0x3f80, count, c.st->cu.stream), what);
+}
+
 static bool rt_llama3_gain(RtLlama3Call c, RtLlama3Model *m, CUdeviceptr *w, int fd, uint8_t *io) {
     size_t count = (size_t)m->shape.dim;
     if (!rt_llama3_alloc(c, w, count * 2)) return false;
     m->weight_bytes += count * 2;
-    if (fd >= 0) return rt_llama3_load(c, fd, *w, count * 2, io);
-    return rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(*w, 0x3f80, count, c.st->cu.stream), "norm gain initialization");
+    return fd >= 0 ? rt_llama3_load(c, fd, *w, count * 2, io)
+                   : rt_llama3_bf16_ones(c, *w, count, "norm gain initialization");
 }
 
 #include "rt_cuda_llama3_tp4_hf.h"
 
-static bool rt_llama3_hf_norm(RtLlama3Call c, RtLlama3Model *m, RtStState *s, const RtStFile *f,
-                              const char *name, CUdeviceptr *dst) {
+static const RtStTensor *rt_llama3_hf_find(RtLlama3Call c, const RtStFile *f, const char *name, int *out_fc) {
     int ti = rt_st_bsearch_name(f->tensors, f->by_name, f->n, name, strlen(name));
     if (ti < 0) {
         strcpy(c.code, "ERR_NOT_FOUND");
-        snprintf(c.message, c.capacity, "HF checkpoint missing norm tensor %.160s", name);
-        return false;
+        snprintf(c.message, c.capacity, "HF checkpoint missing tensor %.160s", name);
+        return NULL;
     }
     const RtStTensor *t = &f->tensors[ti];
-    int rt = rt_st_dtypes[t->dtype].rt, fc = rt >= 0 ? rt_st_float_code((RtDtype)rt) : -1;
-    if (t->rank != 1 || t->shape[0] != (uint64_t)m->shape.dim || fc < 0) {
-        strcpy(c.code, "ERR_INVALID_ARG");
-        snprintf(c.message, c.capacity, "HF norm tensor %.160s must be 1-D float[%d]", name, m->shape.dim);
-        return false;
-    }
+    int rt = rt_st_dtypes[t->dtype].rt;
+    *out_fc = rt >= 0 ? rt_st_float_code((RtDtype)rt) : -1;
+    return t;
+}
+
+static bool rt_llama3_hf_norm(RtLlama3Call c, RtLlama3Model *m, RtStState *s, const RtStFile *f, const char *name,
+                              CUdeviceptr *dst) {
+    int fc = -1;
+    const RtStTensor *t = rt_llama3_hf_find(c, f, name, &fc);
+    if (!t) return false;
     const RtStShard *sh = &f->shards[t->shard];
     if (!rt_st_check_size(sh, c.code, c.message, c.capacity)) return false;
-    uint64_t off = sh->data_off + t->begin, nbytes = t->end - t->begin;
-    if (off > sh->map_len || nbytes > sh->map_len - off)
-        return rt_llama3_error(c, "ERR_INVALID_ARG", "HF norm tensor range outside mapping");
+    int64_t nreq[8] = {t->rank, (int64_t)t->shape[0], m->shape.dim, fc, (int64_t)sh->data_off, (int64_t)t->begin,
+                       (int64_t)t->end, (int64_t)sh->map_len};
+    uint64_t rng[2] = {0, 0};
+    int64_t nrc = w8d_l3_norm_check((const uint8_t *)nreq, 64, (uint8_t *)rng, 16);
+    if (nrc != 0)
+        return rt_llama3_error(c, "ERR_INVALID_ARG",
+                               nrc == -2 ? "HF norm tensor range outside mapping" : "HF norm tensor bad shape/dtype");
     size_t count = (size_t)m->shape.dim;
-    uint8_t *raw = (uint8_t *)malloc((size_t)nbytes);
+    uint8_t *raw = (uint8_t *)malloc((size_t)rng[1]);
     uint16_t *bf16 = (uint16_t *)malloc(count * sizeof(uint16_t));
     if (!raw || !bf16) {
         free(raw);
         free(bf16);
         return rt_llama3_error(c, "ERR_OOM", "cannot allocate norm staging");
     }
-    bool ok = rt_st_guarded_copy(raw, sh->map + off, (size_t)nbytes);
+    bool ok = rt_st_guarded_copy(raw, sh->map + rng[0], (size_t)rng[1]);
     if (!ok)
         rt_llama3_error(c, "ERR_IO", "HF checkpoint pages vanished while reading norm");
-    else if (l3tp_as_convert_norm_bf16(raw, (int64_t)nbytes, (uint8_t *)bf16, (int64_t)(count * 2u), (int64_t)count,
-                                       fc) != 0) {
-        ok = false;
-        rt_llama3_error(c, "ERR_INVALID_ARG", "non-finite norm gain in HF checkpoint");
-    }
+    else if (l3tp_as_convert_norm_bf16(raw, (int64_t)rng[1], (uint8_t *)bf16, (int64_t)(count * 2u), (int64_t)count,
+                                       fc) != 0)
+        ok = rt_llama3_error(c, "ERR_INVALID_ARG", "non-finite norm gain in HF checkpoint");
     free(raw);
-    if (ok) {
-        ok = rt_llama3_alloc(c, dst, count * 2) &&
-             rt_llama3_cuda(c, c.st->cu.cuMemcpyHtoD_v2(*dst, bf16, count * 2), "HF norm upload");
-        if (ok) {
-            m->weight_bytes += count * 2;
-            s->bytes_loaded += nbytes;
-            s->tensors_loaded++;
-        }
+    if (ok && (ok = rt_llama3_alloc(c, dst, count * 2) &&
+                    rt_llama3_cuda(c, c.st->cu.cuMemcpyHtoD_v2(*dst, bf16, count * 2), "HF norm upload"))) {
+        m->weight_bytes += count * 2;
+        s->bytes_loaded += rng[1];
+        s->tensors_loaded++;
     }
     free(bf16);
     return ok;
@@ -551,35 +637,17 @@ static bool rt_llama3_hf_matrix(RtLlama3Call c, RtLlama3Model *m, RtStState *s, 
                                 const char *name, RtLlama3Matrix *w, int n, int k, bool row_sharded,
                                 bool embedding, CUdeviceptr fold_gain, CUdeviceptr raw_dev, size_t raw_bytes,
                                 CUdeviceptr codes_dev, CUdeviceptr err_dev) {
-    int ti = rt_st_bsearch_name(f->tensors, f->by_name, f->n, name, strlen(name));
-    if (ti < 0) {
-        strcpy(c.code, "ERR_NOT_FOUND");
-        snprintf(c.message, c.capacity, "HF checkpoint missing weight tensor %.160s", name);
-        return false;
-    }
-    const RtStTensor *t = &f->tensors[ti];
-    int rt = rt_st_dtypes[t->dtype].rt, sdt = rt >= 0 ? rt_st_float_code((RtDtype)rt) : -1;
+    int sdt = -1;
+    const RtStTensor *t = rt_llama3_hf_find(c, f, name, &sdt);
+    if (!t) return false;
     uint64_t es = (uint64_t)rt_st_dtypes[t->dtype].size;
-    RtL3tpHfReq hr = {m->rank,
-                      m->world,
-                      n,
-                      k,
-                      row_sharded ? 1 : 0,
-                      embedding ? 1 : 0,
-                      t->rank,
-                      (int64_t)t->shape[0],
-                      (int64_t)t->shape[1],
-                      sdt,
-                      (int64_t)((es & 255u) | ((uint64_t)raw_bytes << 8))};
+    RtL3tpHfReq hr = {m->rank, m->world, n, k, row_sharded ? 1 : 0, embedding ? 1 : 0, t->rank, (int64_t)t->shape[0],
+                      (int64_t)t->shape[1], sdt, (int64_t)((es & 255u) | ((uint64_t)raw_bytes << 8))};
     RtL3tpHfPlan hp = {0};
     int64_t hrc =
         l3tp_as_hf_matrix_plan((const uint8_t *)&hr, (int64_t)sizeof(hr), (uint8_t *)&hp, (int64_t)sizeof(hp));
     if (hrc == -2) return rt_llama3_error(c, "ERR_OOM", "HF quantization staging buffer smaller than one row");
-    if (hrc != 0) {
-        strcpy(c.code, "ERR_INVALID_ARG");
-        snprintf(c.message, c.capacity, "HF tensor %.140s bad rank/shape/dtype", name);
-        return false;
-    }
+    if (hrc != 0) return rt_llama3_error(c, "ERR_INVALID_ARG", "HF tensor bad rank/shape/dtype");
     w->n = (uint32_t)n;
     w->k = (uint32_t)k;
     uint32_t padded_k = (uint32_t)hp.padded_k, chunk_rows = (uint32_t)hp.chunk_rows, g32 = LLAMA3_GROUP;
@@ -588,30 +656,25 @@ static bool rt_llama3_hf_matrix(RtLlama3Call c, RtLlama3Model *m, RtStState *s, 
     m->weight_bytes += (words + scales) * 4;
     CUdeviceptr codes_dst = embedding ? w->words : codes_dev;
     const RtStShard *sh = &f->shards[t->shard];
+    int64_t creq[12] = {m->rank,          n,         k,         hp.padded_k,      row_sharded ? 1 : 0, hp.chunk_rows,
+                        (int64_t)es,      (int64_t)sh->data_off, (int64_t)t->begin, hp.src_row_bytes,  hp.col_off,
+                        hp.dst_row_bytes};
     for (uint32_t r0 = 0; r0 < (uint32_t)n; r0 += chunk_rows) {
-        uint32_t take = (uint32_t)n - r0;
-        if (take > chunk_rows) take = chunk_rows;
-        bool uok;
-        if (row_sharded && padded_k == (uint32_t)k) {
-            uint64_t off = sh->data_off + t->begin + ((uint64_t)m->rank * (uint64_t)n + r0) * (uint64_t)k * es;
-            uok = rt_st_upload(c.st, s, sh, off, (uint64_t)take * (uint64_t)k * es, raw_dev, NULL, c.code, c.message,
-                               c.capacity);
-        } else {
-            uint64_t row_base = row_sharded ? ((uint64_t)m->rank * (uint64_t)n + r0) : (uint64_t)r0;
-            uint64_t off = sh->data_off + t->begin + row_base * (uint64_t)hp.src_row_bytes;
-            uok = rt_st_upload_strided_rows(c.st, s, sh, off, take, (uint64_t)hp.src_row_bytes, (uint64_t)hp.col_off,
-                                            (uint64_t)k * es, (uint64_t)hp.dst_row_bytes, raw_dev, c.code, c.message,
-                                            c.capacity);
-        }
-        if (!uok) return false;
-        if (fold_gain && sdt == 1 &&
-            !rt_llama3_fold_gain_bf16(c.st, &m->kernels, raw_dev, fold_gain, take, padded_k, c.code, c.message,
-                                      c.capacity))
+        int64_t cs[8] = {0};
+        if (w8d_l3_hf_chunk_step((const uint8_t *)creq, 96, (int64_t)r0, (uint8_t *)cs, 64) != 0)
+            return rt_llama3_error(c, "ERR_INVALID_ARG", "HF chunk offset overflow");
+        uint32_t take = (uint32_t)cs[0];
+        bool uok = cs[1] ? rt_st_upload(c.st, s, sh, (uint64_t)cs[2], (uint64_t)cs[3], raw_dev, NULL, c.code, c.message,
+                                        c.capacity)
+                         : rt_st_upload_strided_rows(c.st, s, sh, (uint64_t)cs[2], take, (uint64_t)hp.src_row_bytes,
+                                                     (uint64_t)hp.col_off, (uint64_t)cs[4], (uint64_t)hp.dst_row_bytes,
+                                                     raw_dev, c.code, c.message, c.capacity);
+        if (!uok || (fold_gain && sdt == 1 &&
+                     !rt_llama3_fold_gain_bf16(c.st, &m->kernels, raw_dev, fold_gain, take, padded_k, c.code, c.message,
+                                               c.capacity)))
             return false;
         void *qparams[] = {&raw_dev, &sdt, &codes_dst, &w->scales, &take, &padded_k, &g32, &r0, &err_dev};
-        if (rt_st_launch(c.st, s->fn_quant, (uint64_t)take * (uint64_t)(padded_k / g32) * 32u, qparams, c.code,
-                         c.message, c.capacity) <= 0)
-            return false;
+        if (rt_st_launch(c.st, s->fn_quant, (uint64_t)cs[5], qparams, c.code, c.message, c.capacity) <= 0) return false;
     }
     if (!embedding) {
         void *pparams[] = {&codes_dev, &w->words, &w->n, &padded_k, &padded_k};
@@ -621,6 +684,23 @@ static bool rt_llama3_hf_matrix(RtLlama3Call c, RtLlama3Model *m, RtStState *s, 
     }
     s->tensors_loaded++;
     return true;
+}
+
+/* Opens a regular file strictly through rt_path_guard; returns fd >= 0 or -1 (sets err when report=true). */
+static int rt_llama3_open_reg(RtLlama3Call c, const char *path, bool report) {
+    RtPathRef ref;
+    const char *pcode = NULL, *pmsg = NULL;
+    if (!rt_pg_resolve(c.st, path, false, &ref, &pcode, &pmsg)) {
+        if (report) rt_llama3_error(c, pcode, pmsg);
+        return -1;
+    }
+    int fd = rt_pg_open_read(&ref);
+    rt_pg_release(&ref);
+    struct stat sb;
+    if (fd >= 0 && fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode)) return fd;
+    if (fd >= 0) close(fd);
+    if (report) rt_llama3_error(c, "ERR_IO", RT_PG_MSG_OPEN);
+    return -1;
 }
 
 static bool rt_llama3_weights_hf(RtLlama3Call c, RtLlama3Model *m, const char *dir) {
@@ -634,89 +714,59 @@ static bool rt_llama3_weights_hf(RtLlama3Call c, RtLlama3Model *m, const char *d
     int lo = snprintf(one_path, sizeof(one_path), "%s/model.safetensors", dir);
     if (li < 0 || (size_t)li >= sizeof(idx_path) || lo < 0 || (size_t)lo >= sizeof(one_path))
         return rt_llama3_error(c, "ERR_INVALID_ARG", "HF checkpoint path too long");
-    bool have_idx = false;
-    {
-        RtPathRef ref;
-        const char *pcode = NULL, *pmsg = NULL;
-        if (rt_pg_resolve(c.st, idx_path, false, &ref, &pcode, &pmsg)) {
-            int ifd = rt_pg_open_read(&ref);
-            rt_pg_release(&ref);
-            struct stat sb;
-            if (ifd >= 0) {
-                have_idx = fstat(ifd, &sb) == 0 && S_ISREG(sb.st_mode);
-                close(ifd);
-            }
-        }
-    }
-    RtStFile f;
-    memset(&f, 0, sizeof(f));
-    if (!(have_idx ? rt_st_open_index_into(c.st, idx_path, &f, c.code, c.message, c.capacity)
+    int ifd = rt_llama3_open_reg(c, idx_path, false);
+    if (ifd >= 0) close(ifd);
+    RtStFile f = {0};
+    if (!(ifd >= 0 ? rt_st_open_index_into(c.st, idx_path, &f, c.code, c.message, c.capacity)
                    : rt_st_open_single_into(c.st, one_path, &f, c.code, c.message, c.capacity)))
         return false;
     RtLlama3Shape sh = m->shape;
     RtL3tpShardDims sd;
     rt_llama3_compute_shard_dims(m, &sd);
-    const int n[] = {(int)sd.hq, (int)sd.kv_dim, (int)sd.kv_dim, sh.dim, (int)sd.ff, (int)sd.ff, sh.dim};
-    const int k[] = {sh.dim, sh.dim, sh.dim, (int)sd.hq, sh.dim, sh.dim, (int)sd.ff};
-    const bool row_sharded[] = {true, true, true, false, true, true, false};
-    static const char *const suffix[L3_MATRICES] = {
-        "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.o_proj.weight",
-        "mlp.gate_proj.weight",    "mlp.up_proj.weight",      "mlp.down_proj.weight"};
+    RtW8dL3WtTbl wt;
+    if (w8d_l3_weight_table((const uint8_t *)m, (int64_t)sizeof(*m), (const uint8_t *)&sd, (int64_t)sizeof(sd),
+                            (uint8_t *)&wt, (int64_t)sizeof(wt)) < 0) {
+        rt_st_close_file(&f);
+        return rt_llama3_error(c, "ERR_INVALID_ARG", "invalid Llama-3 weight table");
+    }
     size_t raw_bytes = (size_t)sd.raw_bytes, codes_bytes = (size_t)sd.codes_bytes;
     CUdeviceptr raw_dev = 0, codes_dev = 0, err_dev = 0;
+    bool fold_norm = !rt_llama3_env_off("ALIEN_ML_LLAMA3_FOLD_NORM");
     bool ok = rt_llama3_alloc(c, &raw_dev, raw_bytes) && rt_llama3_alloc(c, &codes_dev, codes_bytes) &&
               rt_llama3_alloc(c, &err_dev, 4u) &&
-              rt_llama3_cuda(c, c.st->cu.cuMemsetD32Async(err_dev, 0u, 1u, c.st->cu.stream), "quant error reset");
-    bool fold_norm = !rt_llama3_env_off("ALIEN_ML_LLAMA3_FOLD_NORM");
-    ok = ok && rt_llama3_hf_matrix(c, m, s, &f, "model.embed_tokens.weight", &m->embed, (int)sd.local_vocab, sh.dim,
-                                   true, true, 0, raw_dev, raw_bytes, codes_dev, err_dev);
-    char tname[128], qn[128], kn[128], vn[128], gn[128], un[128];
+              rt_llama3_cuda(c, c.st->cu.cuMemsetD32Async(err_dev, 0u, 1u, c.st->cu.stream), "quant error reset") &&
+              rt_llama3_hf_matrix(c, m, s, &f, "model.embed_tokens.weight", &m->embed, (int)sd.local_vocab, sh.dim,
+                                  true, true, 0, raw_dev, raw_bytes, codes_dev, err_dev);
+    char tname[128], wnames[L3_MATRICES][128];
     for (int i = 0; i < sh.layers && ok; ++i) {
         RtLlama3Layer *layer = &m->layer[i];
-        const int g = m->layer0 + i;
-        snprintf(tname, sizeof(tname), "model.layers.%d.input_layernorm.weight", g);
-        ok = rt_llama3_hf_norm(c, m, s, &f, tname, &layer->norm[L3_ATTN]);
-        if (ok) {
-            snprintf(tname, sizeof(tname), "model.layers.%d.post_attention_layernorm.weight", g);
-            ok = rt_llama3_hf_norm(c, m, s, &f, tname, &layer->norm[L3_FFN]);
+        int g = m->layer0 + i;
+        for (int p = 0; p < 2 && ok; ++p) {
+            (void)w8d_l3_hf_tensor_name(p, g, 0, (uint8_t *)tname, 128);
+            ok = rt_llama3_hf_norm(c, m, s, &f, tname, &layer->norm[p]);
         }
-        snprintf(qn, sizeof(qn), "model.layers.%d.%s", g, suffix[L3_Q]);
-        snprintf(kn, sizeof(kn), "model.layers.%d.%s", g, suffix[L3_K]);
-        snprintf(vn, sizeof(vn), "model.layers.%d.%s", g, suffix[L3_V]);
-        snprintf(gn, sizeof(gn), "model.layers.%d.%s", g, suffix[L3_GATE]);
-        snprintf(un, sizeof(un), "model.layers.%d.%s", g, suffix[L3_UP]);
-        bool fold_attn =
-            fold_norm && rt_llama3_hf_is_bf16(&f, qn) && rt_llama3_hf_is_bf16(&f, kn) && rt_llama3_hf_is_bf16(&f, vn);
-        bool fold_ffn = fold_norm && rt_llama3_hf_is_bf16(&f, gn) && rt_llama3_hf_is_bf16(&f, un);
+        for (int w = 0; w < L3_MATRICES; ++w) (void)w8d_l3_hf_tensor_name(2, g, w, (uint8_t *)wnames[w], 128);
+        bool fa = fold_norm && rt_llama3_hf_is_bf16(&f, wnames[L3_Q]) && rt_llama3_hf_is_bf16(&f, wnames[L3_K]) &&
+                  rt_llama3_hf_is_bf16(&f, wnames[L3_V]);
+        bool ff = fold_norm && rt_llama3_hf_is_bf16(&f, wnames[L3_GATE]) && rt_llama3_hf_is_bf16(&f, wnames[L3_UP]);
         for (int w = 0; w < L3_MATRICES && ok; ++w) {
-            snprintf(tname, sizeof(tname), "model.layers.%d.%s", g, suffix[w]);
-            CUdeviceptr fg = (fold_attn && (w == L3_Q || w == L3_K || w == L3_V))
-                                 ? layer->norm[L3_ATTN]
-                                 : ((fold_ffn && (w == L3_GATE || w == L3_UP)) ? layer->norm[L3_FFN] : 0);
-            ok = m->pp && !row_sharded[w]
-                     ? rt_l3pp_hf_rowpar(c, m, s, &f, tname, i, w, raw_dev, raw_bytes, codes_dev, err_dev)
-                     : rt_llama3_hf_matrix(c, m, s, &f, tname, &layer->weight[w], n[w], k[w], row_sharded[w], false, fg,
-                                           raw_dev, raw_bytes, codes_dev, err_dev);
+            CUdeviceptr fg = (fa && w <= L3_V) ? layer->norm[0] : ((ff && (w == L3_GATE || w == L3_UP)) ? layer->norm[1] : 0);
+            ok = m->pp && !wt.rs[w]
+                     ? rt_l3pp_hf_rowpar(c, m, s, &f, wnames[w], i, w, raw_dev, raw_bytes, codes_dev, err_dev)
+                     : rt_llama3_hf_matrix(c, m, s, &f, wnames[w], &layer->weight[w], (int)wt.n[w], (int)wt.k[w],
+                                           wt.rs[w] != 0, false, fg, raw_dev, raw_bytes, codes_dev, err_dev);
         }
-        if (ok && fold_attn)
-            ok = rt_llama3_cuda(
-                c, c.st->cu.cuMemsetD16Async(layer->norm[L3_ATTN], 0x3f80, (size_t)sh.dim, c.st->cu.stream),
-                "folded attn norm ones");
-        if (ok && fold_ffn)
-            ok = rt_llama3_cuda(c,
-                                c.st->cu.cuMemsetD16Async(layer->norm[L3_FFN], 0x3f80, (size_t)sh.dim, c.st->cu.stream),
-                                "folded ffn norm ones");
+        if (ok && fa) ok = rt_llama3_bf16_ones(c, layer->norm[0], (size_t)sh.dim, "folded attn norm ones");
+        if (ok && ff) ok = rt_llama3_bf16_ones(c, layer->norm[1], (size_t)sh.dim, "folded ffn norm ones");
     }
-    if (ok) ok = rt_llama3_hf_norm(c, m, s, &f, "model.norm.weight", &m->final_norm);
-    if (ok) {
-        const char *hn = "lm_head.weight";
-        if (tied && rt_st_bsearch_name(f.tensors, f.by_name, f.n, hn, strlen(hn)) < 0) hn = "model.embed_tokens.weight";
-        bool fold_head = fold_norm && rt_llama3_hf_is_bf16(&f, hn);
+    if (ok && (ok = rt_llama3_hf_norm(c, m, s, &f, "model.norm.weight", &m->final_norm))) {
+        const char *hn = (tied && rt_st_bsearch_name(f.tensors, f.by_name, f.n, "lm_head.weight", 14) < 0)
+                             ? "model.embed_tokens.weight"
+                             : "lm_head.weight";
+        bool fh = fold_norm && rt_llama3_hf_is_bf16(&f, hn);
         ok = rt_llama3_hf_matrix(c, m, s, &f, hn, &m->head, (int)sd.local_vocab, sh.dim, true, false,
-                                 fold_head ? m->final_norm : 0, raw_dev, raw_bytes, codes_dev, err_dev);
-        if (ok && fold_head)
-            ok = rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(m->final_norm, 0x3f80, (size_t)sh.dim, c.st->cu.stream),
-                                "folded final norm ones");
+                                 fh ? m->final_norm : 0, raw_dev, raw_bytes, codes_dev, err_dev) &&
+             (!fh || rt_llama3_bf16_ones(c, m->final_norm, (size_t)sh.dim, "folded final norm ones"));
     }
     uint32_t err_flag = 0;
     if (ok) {
@@ -742,9 +792,10 @@ static bool rt_llama3_weights(RtLlama3Call c, RtLlama3Model *m, const char *sour
     RtLlama3Shape s = m->shape;
     RtL3tpShardDims sd;
     rt_llama3_compute_shard_dims(m, &sd);
-    const int n[] = {(int)sd.hq, (int)sd.kv_dim, (int)sd.kv_dim, s.dim, (int)sd.ff, (int)sd.ff, s.dim};
-    const int k[] = {s.dim, s.dim, s.dim, (int)sd.hq, s.dim, s.dim, (int)sd.ff};
-    const bool row_parallel[] = {false, false, false, true, false, false, true};
+    RtW8dL3WtTbl wt;
+    if (w8d_l3_weight_table((const uint8_t *)m, (int64_t)sizeof(*m), (const uint8_t *)&sd, (int64_t)sizeof(sd),
+                            (uint8_t *)&wt, (int64_t)sizeof(wt)) < 0)
+        return rt_llama3_error(c, "ERR_INVALID_ARG", "invalid Llama-3 weight table");
     int fd = -1;
     uint8_t *io = NULL;
     if (!m->fixture) {
@@ -752,25 +803,12 @@ static bool rt_llama3_weights(RtLlama3Call c, RtLlama3Model *m, const char *sour
         int len = snprintf(path, sizeof(path), "%s.%d.bin", source, m->rank);
         if (source[0] != '/' || len < 0 || (size_t)len >= sizeof(path))
             return rt_llama3_error(c, "ERR_INVALID_ARG", "checkpoint prefix must be an absolute path");
-        RtPathRef ref;
-        const char *pcode = NULL, *pmsg = NULL;
-        if (!rt_pg_resolve(c.st, path, false, &ref, &pcode, &pmsg)) return rt_llama3_error(c, pcode, pmsg);
-        fd = rt_pg_open_read(&ref);
-        rt_pg_release(&ref);
-        struct stat info;
-        if (fd < 0 || fstat(fd, &info) || !S_ISREG(info.st_mode)) {
-            if (fd >= 0) close(fd);
-            return rt_llama3_error(c, "ERR_IO", RT_PG_MSG_OPEN);
-        }
-        const uint32_t expect[10] = {0x3154334c,         1,
-                                     (uint32_t)m->rank,  (uint32_t)m->world,
-                                     (uint32_t)s.layers, (uint32_t)s.dim,
-                                     (uint32_t)s.heads,  (uint32_t)s.kv,
-                                     (uint32_t)s.ffn,    (uint32_t)s.vocab};
+        fd = rt_llama3_open_reg(c, path, true);
+        if (fd < 0) return false;
         uint32_t header[10];
         if (!rt_llama3_read(c, fd, header, sizeof(header)) ||
-            !l3tp_as_check_bin_hdr((const uint8_t *)header, (int64_t)sizeof(header), (const uint8_t *)expect,
-                                   (int64_t)sizeof(expect))) {
+            !l3tp_as_check_bin_hdr((const uint8_t *)header, (int64_t)sizeof(header), (const uint8_t *)wt.expect_hdr,
+                                   (int64_t)sizeof(wt.expect_hdr))) {
             close(fd);
             return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 checkpoint header, shape or rank mismatch");
         }
@@ -781,21 +819,21 @@ static bool rt_llama3_weights(RtLlama3Call c, RtLlama3Model *m, const char *sour
         }
     }
     CUdeviceptr tmp = 0;
-    size_t max_rows = (size_t)(sd.local_vocab > sd.ff ? sd.local_vocab : sd.ff);
-    bool ok = rt_llama3_alloc(c, &tmp, max_rows * (size_t)s.dim / 2) &&
+    float scale = 0.0f;
+    uint32_t sbits = (uint32_t)wt.scale_bits;
+    memcpy(&scale, &sbits, sizeof(scale));
+    bool ok = rt_llama3_alloc(c, &tmp, (size_t)wt.tmp_bytes) &&
               rt_llama3_matrix(c, m, &m->embed, (int)sd.local_vocab, s.dim, (unsigned)(m->rank * (int)sd.local_vocab),
                                0, 101, 1.0f / 64, true, tmp, fd, io);
-    const float scale = s.dim == 1024 ? 1.0f / 512 : 1.0f / 2048;
     for (int i = 0; i < s.layers && ok; i++) {
         RtLlama3Layer *layer = &m->layer[i];
         ok = rt_llama3_gain(c, m, &layer->norm[L3_ATTN], fd, io) && rt_llama3_gain(c, m, &layer->norm[L3_FFN], fd, io);
         for (int w = 0; w < L3_MATRICES && ok; w++) {
-            unsigned r = row_parallel[w] ? 0 : (unsigned)(m->rank * n[w]);
-            unsigned col = row_parallel[w] ? (unsigned)(m->rank * k[w]) : 0;
-            ok = m->pp && row_parallel[w]
+            ok = m->pp && !wt.rs[w]
                      ? rt_l3pp_fixture_rowpar(c, m, i, w, scale, tmp, fd, io)
-                     : rt_llama3_matrix(c, m, &layer->weight[w], n[w], k[w], r, col,
-                                        (uint32_t)(1000 + 7 * (m->layer0 + i) + w), scale, false, tmp, fd, io);
+                     : rt_llama3_matrix(c, m, &layer->weight[w], (int)wt.n[w], (int)wt.k[w], (unsigned)wt.roff[w],
+                                        (unsigned)wt.coff[w], (uint32_t)(1000 + 7 * (m->layer0 + i) + w), scale, false,
+                                        tmp, fd, io);
         }
     }
     ok = ok && rt_llama3_gain(c, m, &m->final_norm, fd, io) &&
@@ -866,54 +904,33 @@ static bool rt_llama3_tables(RtLlama3Call c, RtLlama3Model *m) {
 static bool rt_llama3_buffers(RtLlama3Call c, RtLlama3Model *m) {
     RtL3tpShardDims sd;
     rt_llama3_compute_shard_dims(m, &sd);
-    int b = m->batch, d = m->shape.dim;
-    const struct {
-        CUdeviceptr *ptr;
-        size_t bytes;
-    } arrays[] = {{&m->x, (size_t)b * d * 2},
-                  {&m->attn, (size_t)b * d * 2},
-                  {&m->resid, (size_t)b * d * 2},
-                  {&m->down, (size_t)b * d * 2},
-                  {&m->normed, (size_t)b * d * 2},
-                  {&m->gate, (size_t)b * (size_t)sd.ff * 2},
-                  {&m->up, (size_t)b * (size_t)sd.ff * 2},
-                  {&m->pos, sizeof(int32_t)},
-                  {&m->dstep, sizeof(int32_t)},
-                  {&m->local_logits, (size_t)b * (size_t)sd.local_vocab * 2},
-                  {&m->gathered, (size_t)b * m->shape.vocab * 2}};
-    for (size_t i = 0; i < sizeof(arrays) / sizeof(arrays[0]); i++)
-        if (!rt_llama3_alloc(c, arrays[i].ptr, arrays[i].bytes)) return false;
-    if (!rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(m->gathered, 0, (size_t)b * m->shape.vocab, c.st->cu.stream),
-                        "gathered logits zero"))
-        return false;
-    if (m->fuse_qkv && !rt_llama3_alloc(c, &m->qkv_out, (size_t)sd.qkv_bytes)) return false;
-    if (m->fuse_gu && !rt_llama3_alloc(c, &m->gu_out, (size_t)sd.gu_bytes)) return false;
-    if (m->fuse_qkv && b == 1) {
-        m->q = (RtSlot){.is_cuda = true,
-                        .dtype = DT_BF16,
-                        .numel = sd.q_len,
-                        .nbytes = (size_t)sd.q_len * 2,
-                        .dev_ptr = m->qkv_out};
-        m->k = (RtSlot){.is_cuda = true,
-                        .dtype = DT_BF16,
-                        .numel = sd.kv_len,
-                        .nbytes = (size_t)sd.kv_len * 2,
-                        .dev_ptr = m->qkv_out + (size_t)sd.q_len * 2};
-        m->v = m->k;
-        m->v.dev_ptr = m->k.dev_ptr + (size_t)sd.kv_len * 2;
-        m->qkv_alias = true;
-    } else if (!rt_llama3_buffer(c, &m->q, DT_BF16, sd.q_len) || !rt_llama3_buffer(c, &m->k, DT_BF16, sd.kv_len) ||
-               !rt_llama3_buffer(c, &m->v, DT_BF16, sd.kv_len))
-        return false;
-    if (!rt_llama3_buffer(c, &m->attention, DT_BF16, sd.q_len) || !rt_llama3_buffer(c, &m->tokens, DT_I32, b) ||
-        !rt_llama3_buffer(c, &m->ctl_tokens, DT_I32, b) || !rt_llama3_buffer(c, &m->slots, DT_I32, b) ||
-        !rt_llama3_buffer(c, &m->lengths, DT_I32, b) || !rt_llama3_buffer(c, &m->block_table, DT_I32, b * m->blocks) ||
+    int64_t specs[26][5];
+    int64_t n = w8d_l3_plan_buffers((uint8_t *)m, (int64_t)sizeof(*m), (const uint8_t *)&sd, (int64_t)sizeof(sd),
+                                    (uint8_t *)specs, (int64_t)sizeof(specs));
+    if (n < 0) return rt_llama3_error(c, "ERR_INVALID_ARG", "invalid Llama-3 buffer dimensions");
+    if (m->local_am && !rt_l3am_ensure(c.st))
+        return rt_llama3_error(c, "ERR_UNSUPPORTED", "am=local kernels unavailable");
+    for (int64_t i = 0; i < n; ++i) {
+        if (specs[i][0] == 0) {
+            if (!rt_llama3_alloc(c, (CUdeviceptr *)((uint8_t *)m + specs[i][1]), (size_t)specs[i][2])) return false;
+        } else if (specs[i][0] == 1) {
+            if (!rt_llama3_buffer(c, (RtSlot *)((uint8_t *)m + specs[i][1]), (RtDtype)specs[i][3], specs[i][4]))
+                return false;
+        } else {
+            size_t qb = (size_t)specs[i][2] * 2u, kb = (size_t)specs[i][4] * 2u;
+            m->q = (RtSlot){.is_cuda = true, .dtype = DT_BF16, .numel = specs[i][2], .nbytes = qb, .dev_ptr = m->qkv_out};
+            m->k = (RtSlot){.is_cuda = true, .dtype = DT_BF16, .numel = specs[i][4], .nbytes = kb, .dev_ptr = m->qkv_out + qb};
+            m->v = m->k;
+            m->v.dev_ptr = m->k.dev_ptr + kb;
+            m->qkv_alias = true;
+        }
+    }
+    if (!rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(m->gathered, 0, (size_t)m->batch * m->shape.vocab, c.st->cu.stream),
+                        "gathered logits zero") ||
         !rt_llama3_tables(c, m) || !rt_l3t_cache(c, m) || !rt_l3t_spec_buffers(c, m))
         return false;
-    if (m->local_am && !rt_l3am_ensure(c.st)) return rt_llama3_error(c, "ERR_UNSUPPORTED", "am=local kernels unavailable");
-    if (m->local_am && !rt_llama3_alloc(c, &m->am_rec, (size_t)m->world * (size_t)b * 16u)) return false;
-    if (rt_alloc_slot_ex(c.st, DT_BF16, (int64_t)b * m->shape.vocab, false, &m->logits_handle, c.message, c.capacity) <
-        0) {
+    if (rt_alloc_slot_ex(c.st, DT_BF16, (int64_t)m->batch * m->shape.vocab, false, &m->logits_handle, c.message,
+                         c.capacity) < 0) {
         strcpy(c.code, "ERR_OOM");
         return false;
     }
@@ -930,7 +947,6 @@ static bool rt_llama3_buffers(RtLlama3Call c, RtLlama3Model *m) {
  * INFO llama3_gemm reports the plan, e.g. "l3:o1,d6,h1,qkv16,gu1|fuse=qkv+gu|norm=fast" (full shape, B = 1, 108 SMs). */
 static bool rt_llama3_l3_plan(RtLlama3Call c, RtLlama3Model *m) {
     enum { KINDS = L3_MATRICES + 3 };
-    static const char *const tag[KINDS] = {"q", "k", "v", "o", "g", "u", "d", "h", "qkv", "gu"};
     int32_t force[KINDS] = {0};
     const char *e = getenv("ALIEN_ML_LLAMA3_GEMM"), *sp_env = getenv("ALIEN_ML_LLAMA3_L3_SPLITS");
     if (sp_env && *sp_env &&
@@ -943,48 +959,22 @@ static bool rt_llama3_l3_plan(RtLlama3Call c, RtLlama3Model *m) {
         m->use_l3 = rt_l3_ensure_module(c.st, ec, eb, sizeof(eb));
     }
     RtL3tpSplitItem items[KINDS];
+    int64_t dmask = w8d_l3_build_split_items((const uint8_t *)m, (int64_t)sizeof(*m), (const uint8_t *)force,
+                                             (int64_t)sizeof(force), (uint8_t *)items, (int64_t)sizeof(items));
+    if (dmask < 0) return rt_llama3_error(c, "ERR_INVALID_ARG", "invalid Llama-3 split items");
     for (int i = 0; i < KINDS; i++) {
-        const RtLlama3Matrix *w =
-            i < L3_MATRICES
-                ? &m->layer[0].weight[i]
-                : (i == L3_MATRICES ? &m->head : (i == L3_MATRICES + 1 ? &m->layer[0].qkv : &m->layer[0].gu));
-        uint32_t dsp = (m->use_l3 && w->words && force[i] == 0 && w->n >= 8u && w->n % 8u == 0 && w->k % 128u == 0)
-                           ? rt_l3_default_splits(c.st, m->spec ? 1u : (uint32_t)m->batch, w->n, w->k)
-                           : 0u;
-        items[i] = (RtL3tpSplitItem){w->words ? 1 : 0, (int64_t)w->n, (int64_t)w->k, (int64_t)force[i], (int64_t)dsp};
+        if ((dmask & (1LL << i)) != 0)
+            items[i].default_sp = (int64_t)rt_l3_default_splits(c.st, m->spec ? 1u : (uint32_t)m->batch,
+                                                                (uint32_t)items[i].n, (uint32_t)items[i].k);
     }
-    RtL3tpPlanReq pr = {m->use_l3 ? 1 : 0,
-                        m->batch,
-                        m->batch_inv ? 1 : 0,
-                        m->fuse_qkv ? 1 : 0,
-                        m->fuse_gu ? 1 : 0,
-                        m->fast_norm ? 1 : 0,
-                        m->micro,
-                        0};
+    RtL3tpPlanReq pr = {m->use_l3 ? 1 : 0, m->batch, m->batch_inv ? 1 : 0, m->fuse_qkv ? 1 : 0, m->fuse_gu ? 1 : 0,
+                        m->fast_norm ? 1 : 0, m->micro, 0};
     RtL3tpPlanOut po = {0};
     (void)l3tp_as_plan_l3((const uint8_t *)&pr, (int64_t)sizeof(pr), (const uint8_t *)items, (int64_t)sizeof(items),
                           (uint8_t *)&po, (int64_t)sizeof(po));
-    int at = snprintf(m->gemm_name, sizeof(m->gemm_name), "%s", m->use_l3 ? "l3:" : "w4t");
-    for (int i = 0; m->use_l3 && i < KINDS; i++) {
-        if (!items[i].present) continue;
-        if (at > 0 && (size_t)at < sizeof(m->gemm_name)) {
-            int r = snprintf(m->gemm_name + at, sizeof(m->gemm_name) - (size_t)at, "%s%s%u", at > 3 ? "," : "", tag[i],
-                             (unsigned)po.split[i]);
-            if (r > 0)
-                at += ((size_t)r < sizeof(m->gemm_name) - (size_t)at) ? r : (int)(sizeof(m->gemm_name) - (size_t)at);
-        }
-    }
-    for (int l = 0; l < m->shape.layers; l++) {
-        for (int w = 0; w < L3_MATRICES; w++)
-            m->layer[l].weight[w].l3_splits = (uint32_t)po.split[w];
-        m->layer[l].qkv.l3_splits = (uint32_t)po.split[L3_MATRICES + 1];
-        m->layer[l].gu.l3_splits = (uint32_t)po.split[L3_MATRICES + 2];
-    }
-    m->head.l3_splits = (uint32_t)po.split[L3_MATRICES];
-    if (at > 0 && (size_t)at < sizeof(m->gemm_name))
-        snprintf(m->gemm_name + at, sizeof(m->gemm_name) - (size_t)at, "|fuse=%s|norm=%s%s%s",
-                 m->fuse_qkv && m->fuse_gu ? "qkv+gu" : m->fuse_qkv ? "qkv" : m->fuse_gu ? "gu" : "none",
-                 m->fast_norm ? "fast" : "xform", m->batch_inv ? "|bi" : "", m->micro ? "|mb2" : "");
+    if (w8d_l3_apply_l3_plan((uint8_t *)m, (int64_t)sizeof(*m), (const uint8_t *)items, (int64_t)sizeof(items),
+                             (const uint8_t *)&po, (int64_t)sizeof(po)) < 0)
+        return rt_llama3_error(c, "ERR_INVALID_ARG", "invalid Llama-3 L3 plan");
     if (!po.ws_elems) return true;
     return rt_llama3_alloc(c, &m->l3_ws, (size_t)po.ws_elems * 4) &&
            rt_llama3_alloc(c, &m->l3_sem, (size_t)po.sem_elems * 4) &&
@@ -1016,16 +1006,18 @@ static bool rt_llama3_linear(RtLlama3Call c, const RtLlama3Model *m, const RtLla
     if (w->l3_splits)
         return rt_l3_w4_linear_ptr(c.st, x, w->words, w->scales, 0, out, m->l3_ws, m->l3_sem, (uint32_t)m->batch, w->n,
                                    w->k, w->l3_splits, c.code, c.message, c.capacity) >= 0;
-    uint32_t n = w->n, k = w->k, group = LLAMA3_GROUP, dtype = DT_BF16, padded_k = rt_w4t_ceil_div(k, 128) * 128;
+    int64_t wp[42] = {0};
+    int64_t nc = w8d_l3_linear_w4t_plan(m->batch, (int64_t)((uint64_t)w->n | ((uint64_t)w->k << 32)), (int64_t)x,
+                                        (int64_t)out, (uint8_t *)wp, (int64_t)sizeof(wp));
+    if (nc < 0) return rt_llama3_error(c, "ERR_INVALID_ARG", "invalid W4T linear dimensions");
+    uint32_t n = w->n, k = w->k, group = LLAMA3_GROUP, dtype = DT_BF16, padded_k = (uint32_t)wp[40];
     CUdeviceptr absent = 0, packed = w->words, scales = w->scales;
-    bool fast = n % 8 == 0 && k % 128 == 0;
-    for (uint32_t at = 0; at < (uint32_t)m->batch; at += 8) {
-        uint32_t b = (uint32_t)m->batch - at;
-        if (b > 8) b = 8;
-        CUdeviceptr a = x + (size_t)at * k * 2, y = out + (size_t)at * n * 2;
+    for (int64_t i = 0; i < nc; ++i) {
+        CUdeviceptr a = (CUdeviceptr)wp[5 * i], y = (CUdeviceptr)wp[5 * i + 1];
+        uint32_t b = (uint32_t)wp[5 * i + 2];
         void *params[] = {&a, &packed, &scales, &absent, &absent, &absent, &y, &b, &n, &k, &padded_k, &group, &dtype};
-        if (rt_w4t_launch(c.st, c.st->cu.fn_w4t_gemv[fast ? 1 : 2], rt_w4t_ceil_div(n, 8), fast ? 1 : b, 0, params,
-                          c.code, c.message, c.capacity) < 0)
+        if (rt_w4t_launch(c.st, c.st->cu.fn_w4t_gemv[wp[41] ? 1 : 2], (uint32_t)wp[5 * i + 3], (uint32_t)wp[5 * i + 4],
+                          0, params, c.code, c.message, c.capacity) < 0)
             return false;
     }
     return true;
@@ -1044,49 +1036,41 @@ static bool rt_llama3_rope(RtLlama3Call c, RtLlama3Model *m, CUdeviceptr x, int 
                         c.capacity);
 }
 
-static bool rt_llama3_swiglu(RtLlama3Call c, RtLlama3Model *m) {
-    int b = m->batch, f = m->shape.ffn / m->world, dtype = 7, ld = m->fuse_gu ? 2 * f : f;
-    CUdeviceptr gate = m->fuse_gu ? m->gu_out : m->gate, up = m->fuse_gu ? m->gu_out + (size_t)f * 2 : m->up;
-    void *params[] = {&gate, &up, &m->gate, &b, &f, &ld, &dtype};
-    unsigned gx, gy;
-    rt_xf_ew_grid(c.st, b, f, &gx, &gy);
-    return rt_xf_launch(c.st, XF_FN_SWIGLU_FWD, gx, gy, 128, 1, 0, params, "Llama-3 SwiGLU", c.code, c.message,
-                        c.capacity);
-}
-
-static bool rt_llama3_paged(RtLlama3Call c, RtLlama3Model *m, RtLlama3Layer *layer, int q, int kv, int d) {
-    return rt_l3t_paged(c, m, layer, q, kv, d);
-}
-
 static bool rt_llama3_compute(RtLlama3Call c, RtLlama3Model *m, int i, int phase) {
-    RtLlama3Layer *layer = &m->layer[i];
-    const RtLlama3Matrix *w = layer->weight;
-    if (phase == L3_FFN) {
-        if (!rt_llama3_norm(c, m, m->x, m->attn, layer->norm[L3_FFN], m->resid)) return false;
-        bool up = m->fuse_gu ? rt_llama3_linear(c, m, &layer->gu, m->normed, m->gu_out)
-                             : rt_llama3_linear(c, m, &w[L3_GATE], m->normed, m->gate) &&
-                                   rt_llama3_linear(c, m, &w[L3_UP], m->normed, m->up);
-        return up && rt_llama3_swiglu(c, m) &&
-               (m->pp ? rt_l3pp_rowpar(c, m, i, L3_DOWN, m->gate, m->down)
-                      : rt_llama3_linear(c, m, &w[L3_DOWN], m->gate, m->down));
+    RtW8dL3Op ops[10];
+    int64_t n = w8d_l3_compute_plan((const uint8_t *)m, (int64_t)sizeof(*m), i, phase, (uint8_t *)ops,
+                                    (int64_t)sizeof(ops));
+    if (n < 0) return rt_llama3_error(c, "ERR_INVALID_ARG", "invalid Llama-3 compute plan");
+    for (int64_t k = 0; k < n; ++k) {
+        const RtW8dL3Op *op = &ops[k];
+        bool ok = false;
+        if (op->kind == 1)
+            ok = rt_llama3_norm(c, m, (CUdeviceptr)op->p0, (CUdeviceptr)op->p1, (CUdeviceptr)op->p2,
+                                (CUdeviceptr)op->p3);
+        else if (op->kind == 2)
+            ok = rt_llama3_linear(c, m, (const RtLlama3Matrix *)((const uint8_t *)m + op->u0), (CUdeviceptr)op->p0,
+                                  (CUdeviceptr)op->p1);
+        else if (op->kind == 3)
+            ok = rt_llama3_rope(c, m, (CUdeviceptr)op->p0, (int)op->u0, (int)op->u1);
+        else if (op->kind == 4)
+            ok = rt_llama3_qkv_split(c.st, &m->kernels, (CUdeviceptr)op->p0, (CUdeviceptr)op->p1, (CUdeviceptr)op->p2,
+                                     (CUdeviceptr)op->p3, (unsigned)m->batch, (unsigned)op->u0, (unsigned)op->u1,
+                                     c.code, c.message, c.capacity);
+        else if (op->kind == 5)
+            ok = rt_l3t_paged(c, m, &m->layer[i], (int)op->u0, (int)op->u1, (int)op->u2);
+        else if (op->kind == 6) {
+            int b = m->batch, f = (int)op->u0, ld = (int)op->u1, dtype = 7;
+            CUdeviceptr gp = (CUdeviceptr)op->p0, up = (CUdeviceptr)op->p1, outp = (CUdeviceptr)op->p2;
+            void *params[] = {&gp, &up, &outp, &b, &f, &ld, &dtype};
+            unsigned gx, gy;
+            rt_xf_ew_grid(c.st, b, f, &gx, &gy);
+            ok = rt_xf_launch(c.st, XF_FN_SWIGLU_FWD, gx, gy, 128, 1, 0, params, "Llama-3 SwiGLU", c.code, c.message,
+                              c.capacity);
+        } else if (op->kind == 7)
+            ok = rt_l3pp_rowpar(c, m, i, (int)op->u0, (CUdeviceptr)op->p0, (CUdeviceptr)op->p1);
+        if (!ok) return false;
     }
-    int q = m->shape.heads / m->world, kv = m->shape.kv / m->world, d = m->shape.dh;
-    bool first = i == 0 && m->layer0 == 0;
-    if (!rt_llama3_norm(c, m, first ? m->x : m->resid, first ? 0 : m->down, layer->norm[L3_ATTN], first ? 0 : m->x))
-        return false;
-    bool proj = m->fuse_qkv ? rt_llama3_linear(c, m, &layer->qkv, m->normed, m->qkv_out) &&
-                                  rt_llama3_rope(c, m, m->qkv_out, q + kv, (q + 2 * kv) * d) &&
-                                  (m->qkv_alias ||
-                                   rt_llama3_qkv_split(c.st, &m->kernels, m->qkv_out, m->q.dev_ptr, m->k.dev_ptr,
-                                                       m->v.dev_ptr, (unsigned)m->batch, (unsigned)(q * d),
-                                                       (unsigned)(kv * d), c.code, c.message, c.capacity))
-                            : rt_llama3_linear(c, m, &w[L3_Q], m->normed, m->q.dev_ptr) &&
-                                  rt_llama3_linear(c, m, &w[L3_K], m->normed, m->k.dev_ptr) &&
-                                  rt_llama3_linear(c, m, &w[L3_V], m->normed, m->v.dev_ptr) &&
-                                  rt_llama3_rope(c, m, m->q.dev_ptr, q, 0) && rt_llama3_rope(c, m, m->k.dev_ptr, kv, 0);
-    return proj && rt_llama3_paged(c, m, layer, q, kv, d) &&
-           (m->pp ? rt_l3pp_rowpar(c, m, i, L3_O, m->attention.dev_ptr, m->attn)
-                  : rt_llama3_linear(c, m, &w[L3_O], m->attention.dev_ptr, m->attn));
+    return true;
 }
 
 static bool rt_llama3_metadata_step(RtLlama3Call c, RtLlama3Model *m, unsigned step) {
@@ -1101,61 +1085,94 @@ static bool rt_llama3_capture_ar(RtLlama3Call c, RtLlama3Model *m, int64_t *seq,
                                                c.message, c.capacity);
 }
 
-/* C5: everything of one decode step after the metadata: embedding, the layers, head, logits and argmax. With comm the
- * collectives are captured into the open step graph; without, it is the compute-only control (tokens = ctl_tokens). */
-static bool rt_llama3_step_body(RtLlama3Call c, RtLlama3Model *m, bool comm, RtSlot *logits, RtSlot *tokens) {
-    unsigned local_vocab = (unsigned)m->shape.vocab / m->world;
-    size_t width = (size_t)m->batch * m->shape.dim;
+static bool rt_llama3_collective(RtLlama3Call c, RtDistGroup *pg, int kind, CUdeviceptr in, CUdeviceptr out,
+                                 size_t count) {
+    return rt_dist_nccl_launch_on_stream(pg, kind, (const void *)(uintptr_t)in, (void *)(uintptr_t)out, count,
+                                         ncclBfloat16, ncclSum, 0, c.st->cu.stream, c.code, c.message, c.capacity);
+}
+
+static bool rt_llama3_timed_collective(RtLlama3Call c, RtDistGroup *pg, int kind, CUdeviceptr in, CUdeviceptr out,
+                                       size_t count, CUevent stamp[2]) {
+    CudaApi *cu = &c.st->cu;
+    return rt_llama3_cuda(c, cu->cuEventRecord(stamp[0], cu->stream), "collective start event") &&
+           rt_llama3_collective(c, pg, kind, in, out, count) &&
+           rt_llama3_cuda(c, cu->cuEventRecord(stamp[1], cu->stream), "collective end event");
+}
+
+/* C5: everything of one decode step after the metadata: embedding, the layers, head, logits and argmax.
+ * dmode 0 = compute-only control (tokens = ctl_tokens), 1 = whole-step graph capture (collectives captured),
+ * 2 = timed eager/per-layer forward. */
+static bool rt_llama3_decode_body(RtLlama3Call c, RtLlama3Model *m, RtDistGroup *pg, int dmode, RtSlot *logits,
+                                  RtSlot *tokens) {
+    bool comm = dmode == 1, timed = dmode == 2;
+    RtDistGroup *gpg = comm ? rt_dist_get_group(m->pg_id, c.code, c.message, c.capacity) : pg;
+    if ((comm || timed) && !gpg) return false;
+    bool ar_gather = comm && rt_os_eligible(gpg, (size_t)m->batch * (size_t)m->shape.vocab * 2u, (int)DT_BF16, 0,
+                                            m->gathered, m->gathered);
+    int64_t ep[11] = {0};
+    if (w8d_l3_step_epilogue_plan((const uint8_t *)m, (int64_t)sizeof(*m), (comm ? 1 : 0) | (ar_gather ? 2 : 0),
+                                  (uint8_t *)ep, 88) < 0)
+        return rt_llama3_error(c, "ERR_INVALID_ARG", "invalid Llama-3 epilogue dimensions");
     int64_t seq = 0;
+    int edge = m->shape.layers * L3_PHASES;
+    CudaApi *cu = &c.st->cu;
+    if (timed && (!rt_llama3_cuda(c, cu->cuEventRecord(m->timing[edge + 2][0], cu->stream), "step start event") ||
+                  !rt_llama3_metadata_step(c, m, (unsigned)m->step)))
+        return false;
     if (!rt_llama3_embed(c.st, &m->kernels, m->x, m->embed.words, m->embed.scales, m->tokens.dev_ptr,
-                         (unsigned)m->batch, (unsigned)m->shape.dim, local_vocab, (unsigned)m->rank * local_vocab,
-                         c.code, c.message, c.capacity) ||
-        (comm && !rt_llama3_capture_ar(c, m, &seq, m->x, width)))
+                         (unsigned)m->batch, (unsigned)m->shape.dim, (unsigned)ep[0],
+                         (unsigned)m->rank * (unsigned)ep[0], c.code, c.message, c.capacity) ||
+        (comm && !rt_llama3_capture_ar(c, m, &seq, m->x, (size_t)ep[1])) ||
+        (timed && !rt_llama3_timed_collective(c, gpg, 1, m->x, m->x, (size_t)ep[1], m->timing[edge])))
         return false;
     if (comm && m->micro) {
         if (!rt_l3ov_layers(c, m, &seq)) return false;
     } else {
-        for (int i = 0; i < m->shape.layers; i++)
-            for (int phase = 0; phase < L3_PHASES; phase++)
-                if (!rt_llama3_compute(c, m, i, phase) ||
-                    (comm && !rt_llama3_capture_ar(c, m, &seq, phase == L3_ATTN ? m->attn : m->down, width)))
+        for (int i = 0; i < m->shape.layers; i++) {
+            for (int p = 0; p < L3_PHASES; p++) {
+                bool cok = (timed && m->use_graphs)
+                               ? rt_llama3_cuda(c, cu->cuGraphLaunch(m->layer[i].compute[p], cu->stream),
+                                                "compute graph launch")
+                               : rt_llama3_compute(c, m, i, p);
+                CUdeviceptr buf = p == L3_ATTN ? m->attn : m->down;
+                if (!cok || (comm && !rt_llama3_capture_ar(c, m, &seq, buf, (size_t)ep[1])) ||
+                    (timed &&
+                     !rt_llama3_timed_collective(c, gpg, 1, buf, buf, (size_t)ep[1], m->timing[i * L3_PHASES + p])))
                     return false;
+            }
+        }
     }
-    if (m->local_am) {
-        size_t rec = (size_t)m->world * (size_t)m->batch * 4u;
-        return rt_llama3_norm(c, m, m->resid, m->down, m->final_norm, 0) &&
-               rt_llama3_linear(c, m, &m->head, m->normed, m->local_logits) &&
-               rt_llama3_cuda(c, c.st->cu.cuMemsetD32Async(m->am_rec, 0u, rec, c.st->cu.stream),
-                              "argmax record zero") &&
+    if (!rt_llama3_norm(c, m, m->resid, m->down, m->final_norm, 0)) return false;
+    if (!timed && ep[10]) {
+        return rt_llama3_linear(c, m, &m->head, m->normed, (CUdeviceptr)ep[4]) &&
+               rt_llama3_cuda(c, cu->cuMemsetD32Async(m->am_rec, 0u, (size_t)ep[5], cu->stream), "argmax record zero") &&
                rt_llama3_cuda(c,
-                              rt_l3am_shard(c.st, m->local_logits, m->am_rec, (unsigned)m->batch, local_vocab,
-                                            (unsigned)m->rank, (unsigned)m->rank * local_vocab),
+                              rt_l3am_shard(c.st, m->local_logits, m->am_rec, (unsigned)m->batch, (unsigned)ep[0],
+                                            (unsigned)m->rank, (unsigned)m->rank * (unsigned)ep[0]),
                               "sharded argmax") &&
-               (!comm || rt_dist_graph_capture_allreduce_ptr(c.st, m->pg_id, seq++, 0, m->am_rec, m->am_rec,
-                                                             (int64_t)rec, DT_F32, c.code, c.message, c.capacity)) &&
-               rt_llama3_cuda(c,
-                              rt_l3am_merge(c.st, m->am_rec, tokens->dev_ptr, (unsigned)m->batch, (unsigned)m->world),
+               (!ep[6] || rt_dist_graph_capture_allreduce_ptr(c.st, m->pg_id, seq++, 0, (CUdeviceptr)ep[7],
+                                                              (CUdeviceptr)ep[8], ep[9], DT_F32, c.code, c.message,
+                                                              c.capacity)) &&
+               rt_llama3_cuda(c, rt_l3am_merge(c.st, m->am_rec, tokens->dev_ptr, (unsigned)m->batch, (unsigned)m->world),
                               "argmax merge");
     }
-    size_t shard = (size_t)m->batch * local_vocab;
-    RtDistGroup *gpg = comm ? rt_dist_get_group(m->pg_id, c.code, c.message, c.capacity) : NULL;
-    if (comm && !gpg) return false;
-    bool ar_gather = gpg && rt_os_eligible(gpg, shard * (size_t)m->world * 2u, (int)DT_BF16, 0, m->gathered, m->gathered);
-    CUdeviceptr head_out = ar_gather ? m->gathered + (CUdeviceptr)((size_t)m->rank * shard * 2u) : m->local_logits;
-    return rt_llama3_norm(c, m, m->resid, m->down, m->final_norm, 0) &&
-           (!ar_gather ||
-            rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(m->gathered, 0, shard * (size_t)m->world, c.st->cu.stream),
-                           "logits gather zero")) &&
-           rt_llama3_linear(c, m, &m->head, m->normed, head_out) &&
-           (!comm || (ar_gather ? rt_dist_graph_capture_allreduce_ptr(c.st, m->pg_id, seq++, 0, m->gathered,
-                                                                      m->gathered, (int64_t)(shard * (size_t)m->world),
-                                                                      DT_BF16, c.code, c.message, c.capacity)
-                                : rt_dist_graph_capture_allgather_ptr(c.st, m->pg_id, seq++, m->local_logits,
-                                                                      m->gathered, (int64_t)shard, DT_BF16, c.code,
-                                                                      c.message, c.capacity))) &&
-           rt_llama3_transpose_logits(c.st, &m->kernels, logits->dev_ptr, m->gathered, (unsigned)m->world,
-                                      (unsigned)m->batch, local_vocab, c.code, c.message, c.capacity) &&
-           rt_sampling_argmax(c.st, logits, tokens, m->batch, m->shape.vocab, c.code, c.message, c.capacity);
+    CUdeviceptr hout = timed ? m->local_logits : (CUdeviceptr)ep[4];
+    bool ok = (timed || !ep[5] ||
+               rt_llama3_cuda(c, cu->cuMemsetD16Async(m->gathered, 0, (size_t)ep[5], cu->stream), "logits gather zero")) &&
+              rt_llama3_linear(c, m, &m->head, m->normed, hout) &&
+              (timed ? rt_llama3_timed_collective(c, gpg, 2, m->local_logits, m->gathered, (size_t)m->batch * (size_t)ep[0],
+                                                  m->timing[edge + 1])
+                     : (!ep[6] || (ep[6] == 2 ? rt_dist_graph_capture_allreduce_ptr(c.st, m->pg_id, seq++, 0,
+                                                                                    (CUdeviceptr)ep[7], (CUdeviceptr)ep[8],
+                                                                                    ep[9], DT_BF16, c.code, c.message,
+                                                                                    c.capacity)
+                                              : rt_dist_graph_capture_allgather_ptr(c.st, m->pg_id, seq++, (CUdeviceptr)ep[7],
+                                                                                    (CUdeviceptr)ep[8], ep[9], DT_BF16,
+                                                                                    c.code, c.message, c.capacity)))) &&
+              rt_llama3_transpose_logits(c.st, &m->kernels, logits->dev_ptr, m->gathered, (unsigned)m->world,
+                                         (unsigned)m->batch, (unsigned)ep[0], c.code, c.message, c.capacity) &&
+              rt_sampling_argmax(c.st, logits, tokens, m->batch, m->shape.vocab, c.code, c.message, c.capacity);
+    return ok && (!timed || rt_llama3_cuda(c, cu->cuEventRecord(m->timing[edge + 2][1], cu->stream), "step end event"));
 }
 
 static bool rt_llama3_capture_local(RtLlama3Call c, RtLlama3Model *m, bool is_ctrl, int i, int phase,
@@ -1171,16 +1188,14 @@ static bool rt_llama3_capture_local(RtLlama3Call c, RtLlama3Model *m, bool is_ct
     cu->is_capturing = true;
     cu->cap_origin_stream = cap_s;
     cu->cap_origin_sid = rt_streams_get_active_sid(c.st);
-    bool ok = is_ctrl ? rt_llama3_step_body(c, m, false, logits, &m->ctl_tokens) : rt_llama3_compute(c, m, i, phase);
+    bool ok = is_ctrl ? rt_llama3_decode_body(c, m, NULL, 0, logits, &m->ctl_tokens) : rt_llama3_compute(c, m, i, phase);
     CUresult result = cu->cuStreamEndCapture(cap_s, &graph);
     bool unjoined_clean = false;
     if (!rt_cgraph_confirm_capture_ended(c.st, cap_s, result, &unjoined_clean)) {
         if (graph) (void)cu->cuGraphDestroy(graph);
         c.st->poisoned = true;
         cu->capture_stuck = true;
-        return rt_llama3_error(c, "ERR_SESSION_POISONED",
-                               is_ctrl ? "control end capture failed without confirmed exit"
-                                       : "graph end capture failed without confirmed exit");
+        return rt_llama3_error(c, "ERR_SESSION_POISONED", "graph end capture failed without confirmed exit");
     }
     cu->is_capturing = false;
     cu->capture_stuck = false;
@@ -1231,20 +1246,14 @@ static bool rt_llama3_warmup(RtLlama3Call c, RtLlama3Model *m) {
 /* C5: KEY's value in an NCCL config file, parsed like NCCL's setEnvFile: "KEY=VALUE" lines, '#' comment lines, the
  * value runs to the end of the line. Returns true if the file sets KEY. */
 static bool rt_llama3_conf_value(const char *path, const char *key, char *val, size_t vsz) {
-    if (!path || !path[0] || !key || !val || vsz == 0) return false;
     char line[1024];
-    size_t kl = strlen(key);
-    if (kl == 0 || kl >= sizeof(line) - 1) return false;
+    size_t kl = key ? strlen(key) : 0;
+    if (!path || !path[0] || !val || vsz == 0 || kl == 0 || kl >= sizeof(line) - 1) return false;
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return false;
     struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-        close(fd);
-        return false;
-    }
-    FILE *f = fdopen(fd, "r");
+    FILE *f = (fd >= 0 && fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode)) ? fdopen(fd, "r") : NULL;
     if (!f) {
-        close(fd);
+        if (fd >= 0) close(fd);
         return false;
     }
     bool found = false;
@@ -1252,14 +1261,13 @@ static bool rt_llama3_conf_value(const char *path, const char *key, char *val, s
         size_t ll = strlen(line);
         bool full = (ll > 0 && line[ll - 1] == '\n') || feof(f);
         if (l3tp_as_conf_match_line((const uint8_t *)line, (int64_t)ll, (const uint8_t *)key, (int64_t)kl,
-                                    (uint8_t *)val, (int64_t)vsz) != 0) {
+                                    (uint8_t *)val, (int64_t)vsz) != 0)
             found = true;
-            break;
-        }
-        while (!full) {
-            int ch = fgetc(f);
-            if (ch == '\n' || ch == EOF) full = true;
-        }
+        else
+            while (!full) {
+                int ch = fgetc(f);
+                if (ch == '\n' || ch == EOF) full = true;
+            }
     }
     fclose(f);
     return found;
@@ -1270,20 +1278,18 @@ static bool rt_llama3_conf_value(const char *path, const char *key, char *val, s
  * file's value), then NCCL_CONF_FILE (newer NCCL releases), ~/.nccl.conf (home from getpwuid, as NCCL), /etc/nccl.conf;
  * the first that sets the key decides; unset = SHM enabled (NCCL's default 0). *src names the deciding source. */
 static bool rt_llama3_nccl_shm_off(char *src, size_t srcsz) {
-    char val[256] = {0}, home[PATH_MAX];
+    char val[256] = {0}, home[PATH_MAX] = {0};
     const char *e = getenv("NCCL_SHM_DISABLE"), *from = NULL;
     if (e) {
         snprintf(val, sizeof(val), "%s", e);
         from = "env";
-    } else if (rt_llama3_conf_value(getenv("NCCL_CONF_FILE"), "NCCL_SHM_DISABLE", val, sizeof(val)))
-        from = "NCCL_CONF_FILE";
-    else {
+    } else {
         const struct passwd *pw = getpwuid(getuid());
-        int hn = (pw && pw->pw_dir) ? snprintf(home, sizeof(home), "%s/.nccl.conf", pw->pw_dir) : -1;
-        if (hn > 0 && (size_t)hn < sizeof(home) && rt_llama3_conf_value(home, "NCCL_SHM_DISABLE", val, sizeof(val)))
-            from = "~/.nccl.conf";
-        else if (rt_llama3_conf_value("/etc/nccl.conf", "NCCL_SHM_DISABLE", val, sizeof(val)))
-            from = "/etc/nccl.conf";
+        if (pw && pw->pw_dir) (void)snprintf(home, sizeof(home), "%s/.nccl.conf", pw->pw_dir);
+        const char *paths[3] = {getenv("NCCL_CONF_FILE"), home[0] ? home : NULL, "/etc/nccl.conf"};
+        static const char *const srcs[3] = {"NCCL_CONF_FILE", "~/.nccl.conf", "/etc/nccl.conf"};
+        for (int i = 0; i < 3 && !from; ++i)
+            if (rt_llama3_conf_value(paths[i], "NCCL_SHM_DISABLE", val, sizeof(val))) from = srcs[i];
     }
     bool off = from && l3tp_as_strtoll_nz((const uint8_t *)val, (int64_t)strlen(val)) != 0;
     snprintf(src, srcsz, "%s", from ? from : "default");
@@ -1306,22 +1312,39 @@ static int64_t rt_llama3_oneshot_bytes(int world, char *why, size_t whysz) {
     int64_t bytes = 0;
     int64_t kind = l3tp_as_oneshot_policy((const uint8_t *)(e ? e : ""), e ? (int64_t)strlen(e) : 0, world, off ? 1 : 0,
                                           (uint8_t *)&bytes, 8);
-    if (kind == 1)
-        snprintf(why, whysz, "ALIEN_ML_LLAMA3_ONESHOT_BYTES");
-    else if (kind == 2)
-        snprintf(why, whysz, "twoshot_1mib,tp%d,nccl_shm_%s(%s)", world, off ? "off" : "on", src);
-    else
-        snprintf(why, whysz, "nccl_shm_%s(%s)", off ? "off" : "on", src);
+    if (kind == 1) snprintf(why, whysz, "ALIEN_ML_LLAMA3_ONESHOT_BYTES");
+    else if (kind == 2) snprintf(why, whysz, "twoshot_1mib,tp%d,nccl_shm_%s(%s)", world, off ? "off" : "on", src);
+    else snprintf(why, whysz, "nccl_shm_%s(%s)", off ? "off" : "on", src);
     return bytes;
 }
 
 /* C5: ALIEN_ML_DIST_REJECT_TOGETHER=0 (C1 behavior, like dist_end_collective / rt_dist_graph_join_pending): a local
  * rejection returns without joining the pending exchange. */
-static bool rt_llama3_reject_together(void) {
-    return !rt_llama3_env_off("ALIEN_ML_DIST_REJECT_TOGETHER");
+static bool rt_llama3_reject_together(void) { return !rt_llama3_env_off("ALIEN_ML_DIST_REJECT_TOGETHER"); }
+
+static bool rt_llama3_stuck_abort(RtState *st, RtDistGroup *pg) {
+    if (!st->cu.is_capturing && !st->cu.capture_stuck) return false;
+    if (pg && pg->pg_id >= 0 && pg->pg_id < RT_MAX_DIST_GROUPS)
+        rt_dist_graph_abort_pg_stuck(pg->pg_id, g_dist_close_gen[pg->pg_id]);
+    return true;
 }
-static bool rt_llama3_step_env(void) {
-    return !rt_llama3_env_off("ALIEN_ML_LLAMA3_STEP_GRAPH");
+
+/* C5 INIT commit (collective, every graph mode) & agreement preflight helper: the local work after the agreement
+ * (per-layer captures, memory accounting) can still fail on one rank; this exchange (op 71 agreement / op 72 commit,
+ * poisoned on a local failure) makes INIT all-or-nothing, so no rank keeps a model whose peers closed theirs. */
+static bool rt_llama3_preflight_sync(RtLlama3Call c, RtDistGroup *pg, int op, bool local_ok, int64_t meta1,
+                                     int32_t meta3, bool check_all, int64_t *wants, const char *what) {
+    if (rt_llama3_stuck_abort(c.st, pg)) return false;
+    DistPreflight pf = {pg->pg_id, local_ok ? op : -1, 0, meta1, -1, meta3};
+    if (!local_ok && rt_llama3_env_off("ALIEN_ML_DIST_REJECT_TOGETHER")) return false;
+    char ec[64] = {0}, eb[256] = {0};
+    bool ok = dist_nccl_preflight(c.st, pg, &pf, check_all, wants, ec, eb, sizeof(eb));
+    if (!local_ok) return false;
+    if (!ok) {
+        strcpy(c.code, ec[0] ? ec : "ERR_INTERNAL");
+        snprintf(c.message, c.capacity, "Llama-3 INIT %s on pg %d: %s", what, pg->pg_id, eb);
+    }
+    return ok;
 }
 
 /* C5 INIT agreement (collective, one verified exchange on the model's group, every graph mode): every rank posts
@@ -1336,11 +1359,6 @@ static bool rt_llama3_step_env(void) {
 static bool rt_llama3_agree(RtLlama3Call c, RtLlama3Model *m, RtDistGroup *pg, int graphs, bool local_ok, bool want,
                             bool *step) {
     *step = false;
-    if (c.st->cu.is_capturing || c.st->cu.capture_stuck) {
-        if (pg && pg->pg_id >= 0 && pg->pg_id < RT_MAX_DIST_GROUPS)
-            rt_dist_graph_abort_pg_stuck(pg->pg_id, g_dist_close_gen[pg->pg_id]);
-        return false;
-    }
     if (local_ok && want && m) {
         if (pg->graph_req == 0) pg->graph_req = 1;
         char why[64];
@@ -1351,43 +1369,21 @@ static bool rt_llama3_agree(RtLlama3Call c, RtLlama3Model *m, RtDistGroup *pg, i
     }
     int64_t wants[RT_DIST_MAX_WORLD] = {0};
     int32_t meta3 = (int32_t)l3tp_as_agree_meta3((int64_t)(m ? m->input_signature : 0), graphs);
-    DistPreflight pf = {pg->pg_id, local_ok ? RT_LLAMA3_OP_AGREE : -1, 0, (local_ok && want) ? 1 : 0, -1, meta3};
-    if (!local_ok && !rt_llama3_reject_together()) return false;
-    char ec[64] = {0}, eb[256] = {0};
-    bool ok = dist_nccl_preflight(c.st, pg, &pf, false, wants, ec, eb, sizeof(eb));
-    if (!local_ok) return false;
-    if (!ok) {
-        strcpy(c.code, ec[0] ? ec : "ERR_INTERNAL");
-        snprintf(c.message, c.capacity, "Llama-3 INIT agreement on pg %d: %s", pg->pg_id, eb);
+    if (!rt_llama3_preflight_sync(c, pg, RT_LLAMA3_OP_AGREE, local_ok, (local_ok && want) ? 1 : 0, meta3, false, wants,
+                                  "agreement"))
         return false;
-    }
     bool all = l3tp_as_wants_all_one((const uint8_t *)wants, (int64_t)sizeof(wants), pg->world_size) != 0;
-    *step = graphs == 1 && all && pg->fx_graph_ok == 1u;
-    if (m && graphs == 1)
-        snprintf(m->mode_reason, sizeof(m->mode_reason), "%s",
-                 *step ? "step_graph" : (!all ? "a_rank_opted_out" : "graph_collectives_not_negotiated"));
+    if (m) {
+        int64_t mr[8] = {0, graphs, all ? 1 : 0, (int64_t)pg->fx_graph_ok, 0, 1, pg->pg_id, 0}, mo[6] = {0};
+        (void)w8d_l3_agree_and_graph_plan((uint8_t *)m, (int64_t)sizeof(*m), (const uint8_t *)mr, 64, (uint8_t *)mo, 48);
+        *step = mo[0] != 0;
+    } else
+        *step = graphs == 1 && all && pg->fx_graph_ok == 1u;
     return true;
 }
 
-/* C5 INIT commit (collective, every graph mode): the local work after the agreement (per-layer captures, memory
- * accounting) can still fail on one rank; this final exchange (op 72, poisoned on a local failure) makes INIT
- * all-or-nothing, so no rank keeps a model whose peers closed theirs. */
 static bool rt_llama3_commit(RtLlama3Call c, RtDistGroup *pg, bool local_ok) {
-    if (c.st->cu.is_capturing || c.st->cu.capture_stuck) {
-        if (pg && pg->pg_id >= 0 && pg->pg_id < RT_MAX_DIST_GROUPS)
-            rt_dist_graph_abort_pg_stuck(pg->pg_id, g_dist_close_gen[pg->pg_id]);
-        return false;
-    }
-    DistPreflight pf = {pg->pg_id, local_ok ? RT_LLAMA3_OP_COMMIT : -1, 0, 0, -1, 0};
-    if (!local_ok && !rt_llama3_reject_together()) return false;
-    char ec[64] = {0}, eb[256] = {0};
-    bool ok = dist_nccl_preflight(c.st, pg, &pf, true, NULL, ec, eb, sizeof(eb));
-    if (!local_ok) return false;
-    if (!ok) {
-        strcpy(c.code, ec[0] ? ec : "ERR_INTERNAL");
-        snprintf(c.message, c.capacity, "Llama-3 INIT commit on pg %d: %s", pg->pg_id, eb);
-    }
-    return ok;
+    return rt_llama3_preflight_sync(c, pg, RT_LLAMA3_OP_COMMIT, local_ok, 0, 0, true, NULL, "commit");
 }
 
 /* C5: captures the whole-step graph through the daemon's own graph path (CGRAPH_BEGIN <pg> semantics: declared
@@ -1407,7 +1403,7 @@ static bool rt_llama3_capture_step(RtLlama3Call c, RtLlama3Model *m) {
                        : rt_llama3_metadata_dev(st, &m->kernels, m->pos, m->lengths.dev_ptr, m->slots.dev_ptr, m->dstep,
                                                 (unsigned)m->batch, (unsigned)m->blocks * RT_PA_BLOCK, c.code,
                                                 c.message, c.capacity)) &&
-              rt_llama3_step_body(c, m, true, logits, m->spec ? &m->spec_out : &m->tokens);
+              rt_llama3_decode_body(c, m, NULL, 1, logits, m->spec ? &m->spec_out : &m->tokens);
     if (!ok) {
         if (!logits) rt_llama3_error(c, "ERR_INTERNAL", "Llama-3 logits buffer missing");
         (void)rt_cgraph_abort_capture(st);
@@ -1415,9 +1411,8 @@ static bool rt_llama3_capture_step(RtLlama3Call c, RtLlama3Model *m) {
         return false;
     }
     int rpc = rt_cgraph_end(st, c.code, c.message, c.capacity);
-    if (rpc < 0) return false;
-    int gid = rt_cgraph_lookup(st, rpc);
-    if (!gid) return rt_llama3_error(c, "ERR_INTERNAL", "Llama-3 step graph vanished after capture");
+    int gid = rpc >= 0 ? rt_cgraph_lookup(st, rpc) : 0;
+    if (!gid) return rpc < 0 ? false : rt_llama3_error(c, "ERR_INTERNAL", "Llama-3 step graph vanished after capture");
     st->cgraphs[gid].engine_owned = true;
     m->step_graph = rpc;
     m->graph_count = 1;
@@ -1437,17 +1432,14 @@ static bool rt_llama3_events(RtLlama3Call c, RtLlama3Model *m) {
  * commit must not run. */
 static bool rt_llama3_graphs(RtLlama3Call c, RtLlama3Model *m, int graphs, bool step, bool *collective) {
     *collective = false;
-    if (m->spec && !step && !m->pp)
-        return rt_llama3_error(c, "ERR_UNSUPPORTED", "Llama-3 spec mode requires the whole-step graph");
-    if (m->micro && !step) return rt_llama3_error(c, "ERR_UNSUPPORTED", "Llama-3 mb=2 requires the whole-step graph");
-    if (graphs == 0) {
-        m->mode = L3_MODE_EAGER;
-        snprintf(m->mode_reason, sizeof(m->mode_reason), "eager");
-        return true;
-    }
-    if (graphs == 2) snprintf(m->mode_reason, sizeof(m->mode_reason), "layer_graphs_requested");
-    if (step) {
-        m->mode = L3_MODE_STEP;
+    int64_t mr[8] = {1, graphs, 0, 0, step ? 1 : 0, 1, m->pg_id, 0}, mo[6] = {0};
+    int64_t rc = w8d_l3_agree_and_graph_plan((uint8_t *)m, (int64_t)sizeof(*m), (const uint8_t *)mr, 64, (uint8_t *)mo, 48);
+    if (rc < 0)
+        return rt_llama3_error(c, "ERR_UNSUPPORTED",
+                               rc == -1 ? "Llama-3 spec mode requires the whole-step graph"
+                                        : "Llama-3 mb=2 requires the whole-step graph");
+    if (mo[1] == L3_MODE_EAGER) return true;
+    if (mo[1] == L3_MODE_STEP) {
         *collective = true;
         return rt_llama3_capture_step(c, m);
     }
@@ -1455,61 +1447,10 @@ static bool rt_llama3_graphs(RtLlama3Call c, RtLlama3Model *m, int graphs, bool 
         (void)c.st->cu.cuGraphExecDestroy(m->control);
         m->control = NULL;
     }
-    m->mode = L3_MODE_LAYER;
     for (int i = 0; i < m->shape.layers; i++)
         for (int p = 0; p < L3_PHASES; p++)
             if (!rt_llama3_capture(c, m, i, p)) return false;
     return true;
-}
-
-static bool rt_llama3_collective(RtLlama3Call c, RtDistGroup *pg, int kind, CUdeviceptr in, CUdeviceptr out,
-                                 size_t count) {
-    return rt_dist_nccl_launch_on_stream(pg, kind, (const void *)(uintptr_t)in, (void *)(uintptr_t)out, count,
-                                         ncclBfloat16, ncclSum, 0, c.st->cu.stream, c.code, c.message, c.capacity);
-}
-
-static bool rt_llama3_timed_collective(RtLlama3Call c, RtDistGroup *pg, int kind, CUdeviceptr in, CUdeviceptr out,
-                                       size_t count, CUevent stamp[2]) {
-    CudaApi *cu = &c.st->cu;
-    return rt_llama3_cuda(c, cu->cuEventRecord(stamp[0], cu->stream), "collective start event") &&
-           rt_llama3_collective(c, pg, kind, in, out, count) &&
-           rt_llama3_cuda(c, cu->cuEventRecord(stamp[1], cu->stream), "collective end event");
-}
-
-static bool rt_llama3_forward(RtLlama3Call c, RtLlama3Model *m, RtDistGroup *pg, RtSlot *logits) {
-    CudaApi *cu = &c.st->cu;
-    unsigned lv = (unsigned)m->shape.vocab / m->world;
-    size_t width = (size_t)m->batch * m->shape.dim;
-    int edge = m->shape.layers * L3_PHASES;
-    CUevent *span = m->timing[edge + 2];
-    if (!rt_llama3_cuda(c, cu->cuEventRecord(span[0], cu->stream), "step start event") ||
-        !rt_llama3_metadata_step(c, m, (unsigned)m->step) ||
-        !rt_llama3_embed(c.st, &m->kernels, m->x, m->embed.words, m->embed.scales, m->tokens.dev_ptr,
-                         (unsigned)m->batch, (unsigned)m->shape.dim, lv, (unsigned)m->rank * lv, c.code, c.message,
-                         c.capacity) ||
-        !rt_llama3_timed_collective(c, pg, 1, m->x, m->x, width, m->timing[edge]))
-        return false;
-    for (int i = 0; i < m->shape.layers; i++) {
-        for (int phase = 0; phase < L3_PHASES; phase++) {
-            if (m->use_graphs) {
-                if (!rt_llama3_cuda(c, cu->cuGraphLaunch(m->layer[i].compute[phase], cu->stream),
-                                    "compute graph launch"))
-                    return false;
-            } else if (!rt_llama3_compute(c, m, i, phase))
-                return false;
-            CUdeviceptr partial = phase == L3_ATTN ? m->attn : m->down;
-            if (!rt_llama3_timed_collective(c, pg, 1, partial, partial, width, m->timing[i * L3_PHASES + phase]))
-                return false;
-        }
-    }
-    return rt_llama3_norm(c, m, m->resid, m->down, m->final_norm, 0) &&
-           rt_llama3_linear(c, m, &m->head, m->normed, m->local_logits) &&
-           rt_llama3_timed_collective(c, pg, 2, m->local_logits, m->gathered, (size_t)m->batch * lv,
-                                      m->timing[edge + 1]) &&
-           rt_llama3_transpose_logits(c.st, &m->kernels, logits->dev_ptr, m->gathered, (unsigned)m->world,
-                                      (unsigned)m->batch, lv, c.code, c.message, c.capacity) &&
-           rt_sampling_argmax(c.st, logits, &m->tokens, m->batch, m->shape.vocab, c.code, c.message, c.capacity) &&
-           rt_llama3_cuda(c, cu->cuEventRecord(span[1], cu->stream), "step end event");
 }
 
 static uint64_t rt_llama3_time_us(void) {
@@ -1595,7 +1536,7 @@ static bool rt_llama3_run(RtLlama3Call c, RtLlama3Model *m, int steps, char *rep
     uint64_t fp = (uint64_t)l3tp_as_fnv1a_u32s((int64_t)m->input_signature, (const uint8_t *)m->input_tokens,
                                                (int64_t)sizeof(m->input_tokens), m->batch);
     DistPreflight pf = {m->pg_id, lc[0] ? -1 : 70, (int64_t)m->next_run, (int64_t)(fp & INT64_MAX), steps, m->step};
-    bool pre = (lc[0] && !rt_llama3_reject_together()) ||
+    bool pre = (lc[0] && rt_llama3_env_off("ALIEN_ML_DIST_REJECT_TOGETHER")) ||
                dist_nccl_preflight(c.st, pg, &pf, true, NULL, c.code, c.message, c.capacity);
     if (lc[0]) {
         strcpy(c.code, lc);
@@ -1617,7 +1558,7 @@ static bool rt_llama3_run(RtLlama3Call c, RtLlama3Model *m, int steps, char *rep
     } else {
         for (int i = 0; i < steps; i++) {
             uint64_t start = rt_llama3_time_us();
-            if (!rt_llama3_forward(c, m, pg, logits) ||
+            if (!rt_llama3_decode_body(c, m, pg, 2, logits, &m->tokens) ||
                 !dist_nccl_wait(c.st, pg, "Llama-3 decode", c.code, c.message, c.capacity))
                 goto failed;
             elapsed += rt_llama3_time_us() - start;
@@ -1642,13 +1583,11 @@ static bool rt_llama3_run(RtLlama3Call c, RtLlama3Model *m, int steps, char *rep
         !rt_llama3_peak(c, m))
         goto failed;
     memcpy(m->input_tokens, tokens, (size_t)m->batch * sizeof(*tokens));
-    int n = snprintf(reply, size, "%" PRIu64 " %.0f %zu %d", elapsed, m->allreduce_ms * 1000.0, m->peak_vram,
-                     m->graph_count);
-    for (int i = 0; i < m->batch && n >= 0 && (size_t)n < size; i++) {
-        int k = snprintf(reply + n, size - (size_t)n, " %d", tokens[i]);
-        n = k < 0 ? -1 : n + k;
-    }
-    if (n < 0 || (size_t)n >= size) {
+    double ar_us_d = m->allreduce_ms * 1000.0;
+    int64_t ar_us = (isfinite(ar_us_d) && ar_us_d >= -9.0e18 && ar_us_d <= 9.0e18) ? (int64_t)llrint(ar_us_d) : 0;
+    int64_t rhdr[5] = {(int64_t)elapsed, ar_us, (int64_t)m->peak_vram, m->graph_count, m->batch};
+    if (w8d_l3_fmt_run_reply(0, (const uint8_t *)rhdr, (int64_t)sizeof(rhdr), (const uint8_t *)tokens,
+                             (int64_t)sizeof(tokens), (uint8_t *)reply, (int64_t)size) < 0) {
         rt_llama3_error(c, "ERR_INTERNAL", "Llama-3 reply overflow");
         goto failed;
     }
@@ -1718,44 +1657,30 @@ static bool rt_llama3_init(RtLlama3Call c, char **args, const char *opts) {
     if (ok && !m) ok = rt_llama3_error(c, "ERR_OOM", "cannot allocate Llama-3 model state");
     if (ok) {
         c.st->llama3_model = m;
-        m->shape = (RtLlama3Shape){(int)sd.layers, (int)sd.dim,   (int)sd.heads, (int)sd.kv,
-                                   (int)sd.ffn,    (int)sd.vocab, (int)sd.dh};
-        m->pg_id = pg_id;
-        m->rank = pg->rank;
-        m->world = pg->world_size;
-        m->batch = batch;
-        m->capacity = capacity;
-        m->blocks = (capacity + RT_PA_BLOCK - 1) / RT_PA_BLOCK;
-        m->fixture = strcmp(args[5], "fixture") == 0;
-        ok = rt_l3t_parse_opts(c, m, opts);
         const char *bi = getenv("ALIEN_ML_LLAMA3_BATCH_INVARIANT");
-        m->batch_inv = m->batch_inv || m->spec || (bi && strcmp(bi, "1") == 0);
+        bool bi_env = bi && strcmp(bi, "1") == 0;
+        int64_t icfg[8] = {pg_id,   pg->rank, pg->world_size, batch, capacity, graphs,
+                           strcmp(args[5], "fixture") == 0 ? 1 : 0, bi_env ? 1 : 0};
+        int64_t seed = w8d_l3_init_model_fields((uint8_t *)m, (int64_t)sizeof(*m), (const uint8_t *)&sd,
+                                                (int64_t)sizeof(sd), (const uint8_t *)icfg, 64);
+        ok = (seed < 0) ? rt_llama3_error(c, "ERR_INVALID_ARG", "invalid Llama-3 model dimensions or config")
+                        : rt_l3t_parse_opts(c, m, opts);
+        m->batch_inv = m->batch_inv || bi_env || m->spec;
         m->pa_pb = ok ? rt_l3t_pa_pb(c.st, m) : 0;
         ok = ok && rt_l3pp_setup(c, m, pg, graphs);
-        m->rope_theta = 500000.0;
-        m->rms_eps = 1e-5f;
-        snprintf(m->rope_desc, sizeof(m->rope_desc), "unscaled(theta=500000)");
         if (!m->fixture && args[5][0] == '/') {
             struct stat sb;
             if (stat(args[5], &sb) == 0 && S_ISDIR(sb.st_mode)) m->hf_ckpt = true;
         }
-        uint64_t sig = ((uint64_t)m->shape.dim << 32) | ((uint64_t)m->shape.kv << 24) | ((uint64_t)capacity << 8) |
-                       (uint64_t)batch;
-        sig = (uint64_t)l3tp_as_fnv1a_bytes((int64_t)sig, (const uint8_t *)args[5], (int64_t)strlen(args[5]));
-        static const char *const knobs[] = {"ALIEN_ML_LLAMA3_GEMM", "ALIEN_ML_LLAMA3_FUSE", "ALIEN_ML_LLAMA3_FAST_NORM",
-                                            "ALIEN_ML_LLAMA3_L3_SPLITS", "ALIEN_ML_LLAMA3_FOLD_NORM",
-                                            "ALIEN_ML_LLAMA3_BATCH_INVARIANT", "ALIEN_ML_LLAMA3_OV_BLOCKS"};
-        for (size_t k = 0; k < sizeof(knobs) / sizeof(knobs[0]); k++) {
-            const char *v = getenv(knobs[k]);
-            sig = (sig ^ (0x100u + k)) * UINT64_C(1099511628211);
-            if (v) sig = (uint64_t)l3tp_as_fnv1a_bytes((int64_t)sig, (const uint8_t *)v, (int64_t)strlen(v));
+        static const char *const knobs[7] = {"ALIEN_ML_LLAMA3_GEMM",     "ALIEN_ML_LLAMA3_FUSE",
+                                             "ALIEN_ML_LLAMA3_FAST_NORM", "ALIEN_ML_LLAMA3_L3_SPLITS",
+                                             "ALIEN_ML_LLAMA3_FOLD_NORM", "ALIEN_ML_LLAMA3_BATCH_INVARIANT",
+                                             "ALIEN_ML_LLAMA3_OV_BLOCKS"};
+        for (int k = 0; k < 9; ++k) {
+            const char *v = (k == 0) ? args[5] : (k <= 7 ? getenv(knobs[k - 1]) : "");
+            seed = w8d_l3_init_signature((uint8_t *)m, (int64_t)sizeof(*m), seed, k, (k == 8 && m->pp) ? m->pp->W : 0,
+                                         (const uint8_t *)(v ? v : ""), v ? (int64_t)strlen(v) : 0);
         }
-        uint32_t tags[7] = {0x200u + (unsigned)m->kv_dtype,           0x300u + (unsigned)m->spec,
-                            0x400u + (unsigned)m->batch_inv,          0x500u + (unsigned)m->shared,
-                            0x600u + (unsigned)m->local_am,           0x700u + (unsigned)m->micro,
-                            0x800u + (unsigned)(m->pp ? m->pp->W : 0)};
-        m->input_signature =
-            (uint64_t)l3tp_as_fnv1a_u32s((int64_t)sig, (const uint8_t *)tags, (int64_t)sizeof(tags), 7);
         ok = ok && rt_l3ov_check(c, m);
         m->use_graphs = graphs != 0;
         uint64_t load_t0 = rt_llama3_time_us();
@@ -1771,20 +1696,17 @@ static bool rt_llama3_init(RtLlama3Call c, char **args, const char *opts) {
                  rt_l3ov_setup(c, m) && rt_llama3_events(c, m) && (graphs == 0 || rt_llama3_warmup(c, m));
         }
     }
-    bool want = ok && graphs == 1 && rt_llama3_step_env() && rt_fx_enabled(c.st) && rt_dist_graph_req_capable(c.st, pg);
+    bool want = ok && graphs == 1 && !rt_llama3_env_off("ALIEN_ML_LLAMA3_STEP_GRAPH") && rt_fx_enabled(c.st) &&
+                rt_dist_graph_req_capable(c.st, pg);
     if (want && !m->spec) ok = rt_llama3_capture_control(c, m);
     bool step = false, collective = false;
-    if (c.st->cu.is_capturing || c.st->cu.capture_stuck) {
-        if (pg && pg->pg_id >= 0 && pg->pg_id < RT_MAX_DIST_GROUPS)
-            rt_dist_graph_abort_pg_stuck(pg->pg_id, g_dist_close_gen[pg->pg_id]);
+    if (rt_llama3_stuck_abort(c.st, pg))
         ok = false;
-    } else if (rt_llama3_agree(c, m, pg, graphs, ok, want, &step)) {
+    else if (rt_llama3_agree(c, m, pg, graphs, ok, want, &step)) {
         ok = rt_llama3_graphs(c, m, graphs, step, &collective);
-        if (c.st->cu.is_capturing || c.st->cu.capture_stuck) {
-            if (pg && pg->pg_id >= 0 && pg->pg_id < RT_MAX_DIST_GROUPS)
-                rt_dist_graph_abort_pg_stuck(pg->pg_id, g_dist_close_gen[pg->pg_id]);
+        if (rt_llama3_stuck_abort(c.st, pg))
             ok = false;
-        } else if (!collective || ok)
+        else if (!collective || ok)
             ok = rt_llama3_commit(c, pg, ok && rt_llama3_peak(c, m));
         if (ok && m->pp) ok = rt_l3pp_warm(c, m);
     } else
@@ -1817,83 +1739,81 @@ static int rt_llama3_try_dispatch(RtState *st, const char *verb, char **toks, in
     RtLlama3Call c = {st, errcode, errbuf, errsz};
     char **args = toks + 3;
     int argc = ntoks - 3;
-    if (vid == 1 && (argc == 6 || argc == 7)) return rt_llama3_init(c, args, argc == 7 ? args[6] : NULL) ? 1 : -1;
-    if (vid == 2 && argc == 0 && !st->cu.is_capturing) {
-        if (st->llama3_model && st->llama3_aux && st->llama3_aux->lender == st->llama3_model) {
-            rt_llama3_error(c, "ERR_INVALID_ARG", "close the parked share twin before its lender");
-            return -1;
+    RtLlama3Model *m = st->llama3_model;
+    bool allow_preseed = false;
+    if (vid == 4 && m) {
+        if (m->fixture) allow_preseed = true;
+        else {
+            const char *ps = getenv("ALIEN_ML_LLAMA3_ALLOW_PRESEED");
+            allow_preseed = ps && strcmp(ps, "1") == 0;
         }
+    }
+    int64_t dflags = (st->cu.is_capturing ? 1 : 0) | (m ? 2 : 0) |
+                     ((m && st->llama3_aux && st->llama3_aux->lender == m) ? 4 : 0) | (allow_preseed ? 8 : 0) |
+                     ((m && rt_lookup_handle(st, m->logits_handle)) ? 16 : 0);
+    bool need_t0 = argc >= 1 && (vid == 4 || vid == 6 || vid == 7 || vid == 9 || vid == 12);
+    bool need_t1 = argc >= 2 && vid == 12;
+    size_t l0 = need_t0 ? strnlen(args[0], 33) : 0, l1 = need_t1 ? strnlen(args[1], 33) : 0;
+    const char *t0 = (need_t0 && l0 <= 32) ? args[0] : "", *t1 = (need_t1 && l1 <= 32) ? args[1] : "";
+    if (l0 > 32) l0 = 0;
+    if (l1 > 32) l1 = 0;
+    int64_t dout[4] = {0};
+    int64_t va = (vid & 65535) | (int64_t)((uint64_t)(argc < 0 ? -1 : argc) << 16);
+    int64_t act = w8d_l3_dispatch_check(va, dflags, (const uint8_t *)m, m ? (int64_t)sizeof(*m) : 0,
+                                        (const uint8_t *)t0, (int64_t)l0, (const uint8_t *)t1, (int64_t)l1,
+                                        (uint8_t *)dout, 32);
+    if (act == -3) {
+        rt_llama3_error(c, "ERR_INVALID_ARG", "close the parked share twin before its lender");
+        return -1;
+    }
+    if (act == -2) {
+        rt_llama3_error(c, "ERR_INVALID_ARG", "no active Llama-3 model or external capture in progress");
+        return -1;
+    }
+    switch ((int)act) {
+    case 1:
+        return rt_llama3_init(c, args, argc == 7 ? args[6] : NULL) ? 1 : -1;
+    case 2:
         rt_llama3_close(st);
         return 1;
-    }
-    if (vid == 3 && argc == 0 && !st->cu.is_capturing) {
+    case 3: {
         RtLlama3Model *cur = st->llama3_model;
         st->llama3_model = st->llama3_aux;
         st->llama3_aux = cur;
         snprintf(reply, size, "%d %d", st->llama3_model ? 1 : 0, st->llama3_aux ? 1 : 0);
         return 1;
     }
-    RtLlama3Model *m = st->llama3_model;
-    if (!m || st->cu.is_capturing) {
-        rt_llama3_error(c, "ERR_INVALID_ARG", "no active Llama-3 model or external capture in progress");
+    case 4:
+        return rt_llama3_reset(c, m, (int)dout[1], args + 1) ? 1 : -1;
+    case 5:
+        return rt_l3t_spec_run(c, m, args, 0, reply, size) ? 1 : -1;
+    case 6:
+        return rt_l3t_spec_run(c, m, args + 1, (int)dout[1], reply, size) ? 1 : -1;
+    case 7:
+        return rt_l3t_resume(c, m, (int)dout[1], args + 1) ? 1 : -1;
+    case 8:
+        return rt_llama3_input(c, m, args) ? 1 : -1;
+    case 9:
+        return rt_llama3_run(c, m, (int)dout[1], reply, size) ? 1 : -1;
+    case 10:
+        snprintf(reply, size, "%" PRIu64, m->logits_handle);
+        return 1;
+    case 11:
+        snprintf(reply, size, "%.0f %.0f %.0f %.0f", m->gpu_ms * 1000.0, m->allreduce_ms * 1000.0,
+                 m->other_nccl_ms * 1000.0, fmax(0.0, m->gpu_ms - m->allreduce_ms - m->other_nccl_ms) * 1000.0);
+        return 1;
+    case 12:
+        return rt_l3pp_fill(c, m, (uint64_t)dout[2], (int)dout[1], reply, size) ? 1 : -1;
+    case 13: {
+        int64_t ihdr[5] = {(int64_t)m->weight_bytes, (int64_t)m->cache_bytes, m->graph_count, 0, 0};
+        (void)w8d_l3_fmt_run_reply(1, (const uint8_t *)ihdr, (int64_t)sizeof(ihdr), NULL, 0, (uint8_t *)reply,
+                                   (int64_t)size);
+        return 1;
+    }
+    default:
+        rt_llama3_error(c, "ERR_INVALID_ARG", "invalid Llama-3 request or arguments");
         return -1;
     }
-    int iv = 0;
-    uint64_t h = 0;
-    switch ((int)vid) {
-    case 4: {
-        const char *ps = getenv("ALIEN_ML_LLAMA3_ALLOW_PRESEED");
-        bool allow = m->fixture || (ps && strcmp(ps, "1") == 0);
-        if (argc == m->batch + 1 && rt_xf_int(args[0], 0, allow ? m->capacity - 1 : 0, &iv))
-            return rt_llama3_reset(c, m, iv, args + 1) ? 1 : -1;
-        break;
-    }
-    case 5:
-        if (m->spec && !m->pp && argc == m->spec + 1) return rt_l3t_spec_run(c, m, args, 0, reply, size) ? 1 : -1;
-        break;
-    case 6:
-        if (m->spec && !m->pp && argc == m->spec + 2 && rt_xf_int(args[0], 1, m->spec, &iv))
-            return rt_l3t_spec_run(c, m, args + 1, iv, reply, size) ? 1 : -1;
-        break;
-    case 7:
-        if (argc == m->batch + 1 && !m->spec && rt_xf_int(args[0], 0, m->capacity - 1, &iv))
-            return rt_l3t_resume(c, m, iv, args + 1) ? 1 : -1;
-        break;
-    case 8:
-        if (argc == m->batch && m->ready && !m->spec) return rt_llama3_input(c, m, args) ? 1 : -1;
-        break;
-    case 9:
-        if (argc == 1 && !m->spec && rt_xf_int(args[0], 1, LLAMA3_MAX_RUN, &iv))
-            return rt_llama3_run(c, m, iv, reply, size) ? 1 : -1;
-        break;
-    case 10:
-        if (argc == 0 && m->have_logits && !m->local_am && rt_lookup_handle(st, m->logits_handle)) {
-            snprintf(reply, size, "%" PRIu64, m->logits_handle);
-            return 1;
-        }
-        break;
-    case 11:
-        if (argc == 0 && m->have_logits) {
-            snprintf(reply, size, "%.0f %.0f %.0f %.0f", m->gpu_ms * 1000.0, m->allreduce_ms * 1000.0,
-                     m->other_nccl_ms * 1000.0, fmax(0.0, m->gpu_ms - m->allreduce_ms - m->other_nccl_ms) * 1000.0);
-            return 1;
-        }
-        break;
-    case 12:
-        if (m->pp && argc == 2 && rt_parse_u64(args[0], &h) && rt_xf_int(args[1], 1, m->capacity, &iv))
-            return rt_l3pp_fill(c, m, h, iv, reply, size) ? 1 : -1;
-        break;
-    case 13:
-        if (argc == 0) {
-            snprintf(reply, size, "%zu %zu %d", m->weight_bytes, m->cache_bytes, m->graph_count);
-            return 1;
-        }
-        break;
-    default:
-        break;
-    }
-    rt_llama3_error(c, "ERR_INVALID_ARG", "invalid Llama-3 request or arguments");
-    return -1;
 }
 
 #endif /* ALIEN_ML_RT_CUDA_LLAMA3_TP4_H */
