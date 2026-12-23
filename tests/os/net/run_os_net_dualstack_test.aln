@@ -29,6 +29,7 @@
 (import os.net_tcp_srv :as tsrv)
 (import os.net_loopback :as lb)
 (import os.net_native_dualstack :as ds)
+(import net_test_util :only (rep-byte))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Harness & Builders
@@ -534,10 +535,6 @@
 ;; Repeat a 10-byte chunk k times into sb.
 (def- rep-str-10 ((k i64) (sb !strbuf)) -> str
   (if (fx<= k 0) (strbuf-to-str sb) (rep-str-10 (fx- k 1) (strbuf-push-str! sb "XXXXXXXXXX"))))
-
-;; Repeat a byte b n times into sb.
-(def- rep-byte ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb) (rep-byte b (fx+ i 1) n (strbuf-push-byte! sb b))))
 
 ;; Regression checks for RFC 4861 NDP NA target validation and multi-carry IPv6 checksum folding.
 (def- test-d7-ndp-na-and-csum-regressions () -> (list (pair str bool))

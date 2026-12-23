@@ -5,12 +5,7 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Print one test result line and return 0 on pass, 1 on failure.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import compiler_test_io :only (report))
 
 ;; Count newline bytes (`wc -l` semantics) in string `txt`.
 (def- count-lines-loop ((txt str) (i i64) (n i64) (acc i64)) -> i64

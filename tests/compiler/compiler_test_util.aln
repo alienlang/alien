@@ -1,0 +1,182 @@
+;;; Shared pure text, parsing and slicing helpers for tests/compiler regression scripts.
+(module compiler_test_util
+  (export all-found bytes-to-hex-loop count-all count-lf0-blks count-lf0-ult count-of count-str count-sub cstr-at
+          expected-sum extract-fn extract-u64-after first-line gen-pad-fns harness-js has-sub join-lines
+          join-path parse-alloc per-op rd-u-loop wasi-js)
+
+  ;; True when every string of `names` occurs in `text`.
+  (def all-found ((text str) (names (list str))) -> bool
+    (cond
+      ((null names) t)
+      ((fx< (string-find text (car names) 0) 0) nil)
+      (t (all-found text (cdr names)))))
+
+  ;; Tail-recursive byte-to-hex encoder for SHA-256 digests.
+  (def bytes-to-hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((b (at bs i)))
+        (bytes-to-hex-loop bs (fx+ i 1) n
+          (cons (bytes-byte (hex-nib (fxand b 15)))
+            (cons (bytes-byte (hex-nib (fxand (fxshr b 4) 15))) acc))))))
+
+  ;; Total occurrences in `text` of every pattern of `pats`.
+  (def count-all ((text str) (pats (list str)) (n i64)) -> i64
+    (if (null pats) n (count-all text (cdr pats) (fx+ n (count-sub text (car pats) 0 0)))))
+
+  ;; Count `(block <name>_lf0 (` fast-loop blocks inside function text `ft`.
+  (def count-lf0-blks ((ft str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find ft "(block " pos)))
+      (if (fx< i 0)
+        acc
+        (let ((end (block-end ft i)))
+          (count-lf0-blks ft end (if (lf0-block-p ft i end) (fx+ acc 1) acc))))))
+
+  ;; Count `(l.ult ` instructions inside all `(block <name>_lf0 (` fast-loop blocks of function text `ft`.
+  (def count-lf0-ult ((ft str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find ft "(block " pos)))
+      (if (fx< i 0)
+        acc
+        (let* ((end (block-end ft i))
+               (add (if (lf0-block-p ft i end) (count-of (sub ft i end) "(l.ult " 0 0) 0)))
+          (count-lf0-ult ft end (fx+ acc add))))))
+
+  ;; End offset of the block opening at `i`: the next `(block ` opener, or the end of `ft`.
+  (def- block-end ((ft str) (i i64)) -> i64
+    (let ((nxt (string-find ft "(block " (fx+ i 7))))
+      (if (fx< nxt 0) (len ft) nxt)))
+
+  ;; True when the block's first ` (` follows `_lf0`. Searches a slice of this block plus one byte (a ` (` may end
+  ;; on the next opener), so a malformed block never rescans the suffix.
+  (def- lf0-block-p ((ft str) (i i64) (end i64)) -> bool
+    (let* ((blk (sub ft i (if (fx< end (len ft)) (fx+ end 1) end)))
+           (lp (string-find blk " (" 7)))
+      (and (fx>= lp 11) (equal (sub blk (fx- lp 4) lp) "_lf0"))))
+
+  ;; Number of occurrences of `pat` in `txt` from index `i`.
+  (def count-of ((txt str) (pat str) (i i64) (acc i64)) -> i64
+    (let ((j (string-find txt pat i)))
+      (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
+
+  ;; Same count as `count-sub` (non-overlapping matches from `pos`), under the name several suites use.
+  (def count-str ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (count-sub hay needle pos acc))
+
+  ;; Number of non-overlapping occurrences of `pat` in `text` from offset `i`; 0 for an empty `pat`.
+  (def count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
+    (if (fx= (len pat) 0)
+      0
+      (let ((j (string-find text pat i)))
+        (if (fx< j 0) n (count-sub text pat (fx+ j (len pat)) (fx+ n 1))))))
+
+  ;; NUL-terminated string of `b` at `off`.
+  (def cstr-at ((b str) (off i64)) -> str
+    (let ((e (string-find b (bytes-byte 0) off)))
+      (sub b off (if (fx< e 0) (len b) e))))
+
+  ;; Sum of the first `k` expected lines (the 8 hot loop results), the wasm32 checksum at 1000 iterations.
+  (def expected-sum ((xs (list str)) (k i64) (acc i64)) -> i64
+    (if (or (null xs) (fx<= k 0)) acc (expected-sum (cdr xs) (fx- k 1) (fx+ acc (int (car xs))))))
+
+  ;; Extracts the AIR-L text of function `name` from `--emit-air-l` output.
+  (def extract-fn ((air str) (name str)) -> str
+    (let* ((needle (cat "  (func " (cat name " ")))
+           (p (string-find air needle 0)))
+      (if (fx< p 0)
+        ""
+        (let ((q (string-find air "\n  (func " (fx+ p 1))))
+          (sub air p (if (fx< q 0) (len air) q))))))
+
+  ;; Extract non-negative integer immediately following `key` in `txt`, or -1 when absent.
+  (def extract-u64-after ((txt str) (key str)) -> i64
+    (let ((p (string-find txt key 0)))
+      (if (fx< p 0)
+        -1
+        (let ((st (fx+ p (len key))))
+          (if (or (fx>= st (len txt)) (fx< (at txt st) 48) (fx> (at txt st) 57))
+            -1
+            (parse-u64-loop txt st (len txt) 0))))))
+
+  ;; First line of `out` without its line ending.
+  (def first-line ((out str)) -> str
+    (let ((nl (string-find out "\n" 0)))
+      (if (fx< nl 0) out (sub out 0 nl))))
+
+  ;; Generate `n` small dummy functions so the program exceeds the 64-function M4b par-fused threshold.
+  (def gen-pad-fns ((i i64) (n i64) (acc str)) -> str
+    (bytes-concat (cons acc (pad-fn-lines i n nil))))
+
+  ;; Dummy function source lines `pad-fn-i .. pad-fn-(n-1)` in order, built in linear time for `gen-pad-fns`.
+  (def- pad-fn-lines ((i i64) (n i64) (out (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse out)
+      (pad-fn-lines (fx+ i 1) n (cons (cat "(def pad-fn-" (str i) " (x) (fx+ x " (str i) "))\n") out))))
+
+  ;; Minimal WASI runner for wasm32-wasi images under node (`node harness.mjs <file.wasm>`).
+  (def harness-js () -> str
+    (cat
+      "import fs from 'node:fs';\n"
+      "const bytes = fs.readFileSync(process.argv[2]);\n"
+      "const mod = new WebAssembly.Module(bytes);\n"
+      "let instance;\n"
+      "const view = () => new Uint8Array(instance.exports.memory.buffer);\n"
+      "const dview = () => new DataView(instance.exports.memory.buffer);\n"
+      "const imports = {wasi_snapshot_preview1: {\n"
+      "  fd_write(fd, iov, n, nw) { let t = 0; for (let i = 0; i < n; i++, iov += 8) {\n"
+      "    const s = dview().getUint32(iov, true), l = dview().getUint32(iov + 4, true);\n"
+      "    fs.writeSync(fd === 2 ? 2 : 1, view().subarray(s, s + l)); t += l; }\n"
+      "    dview().setUint32(nw, t, true); return 0; },\n"
+      "  fd_read(fd, iov, n, nr) { dview().setUint32(nr, 0, true); return 0; },\n"
+      "  clock_time_get(id, prec, out) { dview().setBigUint64(out, process.hrtime.bigint(), true); return 0; },\n"
+      "  proc_exit(c) { throw Object.assign(new Error('proc_exit'), {wasiCode: c}); }}};\n"
+      "instance = new WebAssembly.Instance(mod, imports);\n"
+      "let rc = 0;\n"
+      "try { instance.exports._start(); } catch (err) { if (err.wasiCode === undefined) throw err; rc = err.wasiCode; }\n"
+      "process.exit(rc);\n"))
+
+  ;; True when `hay` contains `needle`.
+  (def has-sub ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; Convert nibble 0..15 to lowercase ASCII hex byte.
+  (def- hex-nib ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Joins source lines, each followed by a newline, in one linear pass.
+  (def join-lines ((xs (list str))) -> str
+    (if (null xs) "" (cat (string-join xs "\n") "\n")))
+
+  ;; Joins a directory and a file name.
+  (def join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+
+  ;; `ALLOC_BYTES` reported by `--gc-stats` in a run's output, or -1.
+  (def parse-alloc ((out str)) -> i64
+    (let ((i (string-find out "ALLOC_BYTES=" 0)))
+      (if (fx< i 0)
+        -1
+        (let ((j (string-find out " " (fx+ i 12))))
+          (int (sub out (fx+ i 12) (if (fx< j 0) (len out) j)))))))
+
+  ;; Accumulate non-negative decimal digits in `txt` starting at `i` until a non-digit.
+  (def- parse-u64-loop ((txt str) (i i64) (n i64) (acc i64)) -> i64
+    (if (or (fx>= i n) (fx< (at txt i) 48) (fx> (at txt i) 57))
+      acc
+      (parse-u64-loop txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- (at txt i) 48)))))
+
+  ;; Per-operation difference of two whole-run measurements at n and 2n iterations (setup cancels), or -1.
+  (def per-op ((a i64) (b i64) (n i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0)) -1 (fx/ (fx- b a) n)))
+
+  ;; Tail-recursive accumulator for `rd-u`.
+  (def rd-u-loop ((b str) (off i64) (i i64) (w i64) (acc i64)) -> i64
+    (if (fx>= i w)
+      acc
+      (rd-u-loop b off (fx+ i 1) w (fxor acc (fxshl (char-code-at b (fx+ off i)) (fx* i 8))))))
+
+  ;; Node script running a wasm32-wasi module (argv[1]) through the WASI preview1 host, exiting with its exit code.
+  (def wasi-js () -> str
+    (cat "const fs=require('fs'),{WASI}=require('wasi');"
+         "(async()=>{const w=new WASI({version:'preview1',returnOnExit:true});"
+         "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+         "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
+         "process.exitCode=w.start(i)||0;})().catch(e=>{console.error(String(e));process.exit(2);});")))

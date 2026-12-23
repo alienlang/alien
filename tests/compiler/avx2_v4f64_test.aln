@@ -15,14 +15,9 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Directory and file name joined.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+(import compiler_test_util :only (join-path count-str))
+(import compiler_test_io :only (env-or has-avx2-p))
+(import compiler_test_text :only (air-fn perf-num))
 
 ;; Prints one PASS/FAIL line and returns its failure count.
 (def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
@@ -124,18 +119,6 @@
      (ymm-no-vzu (cdr ls) (car ls) nil nil (if (and ymm (not vzu)) (cons cur acc) acc)))
     (t (ymm-no-vzu (cdr ls) cur (or ymm (s/contains (car ls) "ymm")) (or vzu (s/contains (car ls) "vzeroupper")) acc))))
 
-;; AIR-L text of function `name` (from `(func name ` to the next `(func `), or "".
-(def- air-fn ((airl str) (name str)) -> str
-  (let ((p (s/index-of airl (cat "(func " (cat name " ")))))
-    (if (fx< p 0) ""
-      (let ((q (s/index-of (sub airl (fx+ p 6) (len airl)) "(func ")))
-        (if (fx< q 0) (sub airl p (len airl)) (sub airl p (fx+ p (fx+ 6 q))))))))
-
-;; Occurrences of `needle` in `hay` from position `i`.
-(def- occ ((hay str) (needle str) (i i64) (n i64)) -> i64
-  (let ((p (string-find hay needle i)))
-    (if (fx< p 0) n (occ hay needle (fx+ p (len needle)) (fx+ n 1)))))
-
 ;; AIR-L checks: dual kernels hold exactly one `lv-avx2` select and one `v.zeroupper` exit and 4-lane values; the
 ;; 2-lane-only kernels hold none.
 (def- check-airl ((airl str) (duals list) (narrow list)) -> i64 !io
@@ -149,9 +132,9 @@
   (if (null specs)
     fails
     (let* ((f (air-fn airl (nth 0 (car specs))))
-           (nsel (occ f "lv-avx2" 0 0))
-           (nzu (occ f "(v.zeroupper)" 0 0))
-           (n4 (occ f "(v f64 4)" 0 0)))
+           (nsel (count-str f "lv-avx2" 0 0))
+           (nzu (count-str f "(v.zeroupper)" 0 0))
+           (n4 (count-str f "(v f64 4)" 0 0)))
       (check-airl-dual airl (cdr specs)
         (fx+ fails (ck (and (fx= nsel 1) (fx= nzu 1) (fx> n4 0))
                      (cat "AIR-L " (cat (nth 0 (car specs)) ": one lv-avx2 select, one v.zeroupper exit, (v f64 4) arm"))
@@ -163,7 +146,7 @@
     (reverse acc)
     (let ((f (air-fn airl (car names))))
       (check-airl-narrow airl (cdr names)
-        (if (and (fx> (len f) 0) (fx= (occ f "lv-avx2" 0 0) 0) (fx= (occ f "(v f64 4)" 0 0) 0)) acc (cons (car names) acc))))))
+        (if (and (fx> (len f) 0) (fx= (count-str f "lv-avx2" 0 0) 0) (fx= (count-str f "(v f64 4)" 0 0) 0)) acc (cons (car names) acc))))))
 
 ;; A dual-width SLP loop over eight vectors at eight invariant offsets (19 live GPR values): its 256-bit arm's loads
 ;; spill both their base and their offset, which has no AVX lowering, so the x86-64 backend must send the select to the
@@ -209,7 +192,7 @@
          (nr (sh/exec-cmd (list "/usr/bin/env" "ALIEN_NO_AVX2=1" o2) ""))
          (f4 (cmp-run "k-gpr x86-64 -O2 ALIEN_NO_AVX2=1 == -O1" (cons (fx= (vec-ref nr 0) 0) (vec-ref nr 1)) base))
          (al (sh/exec-cmd (list alien "-O2" "--file" src "--emit-air-l") ""))
-         (f5 (ck (and (fx= (vec-ref al 0) 0) (fx= (occ (air-fn (vec-ref al 1) "k-gpr") "lv-avx2" 0 0) 1))
+         (f5 (ck (and (fx= (vec-ref al 0) 0) (fx= (count-str (air-fn (vec-ref al 1) "k-gpr") "lv-avx2" 0 0) 1))
                "k-gpr AIR-L keeps its dual-width select (the x86-64 backend drops the 256-bit arm)" (vec-ref al 2)))
          (wc (sh/exec-cmd (list alien "-O2" "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj"
                                 (join-path work "g.obj")) ""))
@@ -243,16 +226,6 @@
 ;; The perf CSV line naming `instructions`, or nil.
 (def- perf-line ((lns list)) -> (? str)
   (cond ((null lns) nil) ((s/contains (car lns) "instructions") (car lns)) (t (perf-line (cdr lns)))))
-
-;; Leading decimal count of a perf CSV line, or -1.
-(def- perf-num ((ln str)) -> int
-  (let ((c (s/index-of ln ",")))
-    (if (fx<= c 0) -1 (let ((v (s/parse-uint (sub ln 0 c)))) (if (null v) -1 v)))))
-
-;; True when /proc/cpuinfo lists the avx2 and fma flags.
-(def- has-avx2-p () -> bool !exec
-  (and (fx= (vec-ref (sh/exec-cmd (list "/bin/grep" "-qw" "avx2" "/proc/cpuinfo") "") 0) 0)
-       (fx= (vec-ref (sh/exec-cmd (list "/bin/grep" "-qw" "fma" "/proc/cpuinfo") "") 0) 0)))
 
 ;; perf check: with AVX2 the long map loop retires < 0.75x the fallback's instructions and prints the same value.
 (def- check-perf ((alien str) (work str)) -> i64 (!io !exec !fs)

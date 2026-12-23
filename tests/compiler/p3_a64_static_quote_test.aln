@@ -16,16 +16,9 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Return non-empty environment variable value or `fallback`.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Find an optional host binary via `command -v`, returning its path or empty string.
-(def- find-tool ((name str)) -> str !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name " || true")) "")))
-    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+(import compiler_test_util :only (extract-u64-after gen-pad-fns))
+(import compiler_test_io :only (env-or))
+(import compiler_test_check :only (ck find-tool))
 
 ;; Return trimmed `uname -sm` host identification string (e.g. `"Linux aarch64"`, `"Darwin arm64"`).
 (def- host-uname-sm () -> str !exec
@@ -33,7 +26,7 @@
     (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
 ;; Select execution runner for Linux AArch64 binaries: `"native"` on Linux aarch64, `qemu-aarch64` path, or `""`.
-(def- a64-linux-runner ((host-sm str)) -> str !exec
+(def- a64-linux-runner ((host-sm str)) -> str (!fs-ro !exec)
   (if (equal host-sm "Linux aarch64") "native" (find-tool "qemu-aarch64")))
 
 ;; Execute a Linux AArch64 binary natively or under `qemu-aarch64`.
@@ -41,12 +34,6 @@
   (if (equal runner "native")
     (sh/exec-cmd argv "")
     (sh/exec-cmd (cons runner argv) "")))
-
-;; Print one `[PASS]`/`[FAIL]` line and return 0 on pass or 1 on failure.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
 
 ;; Read little-endian unsigned 16-bit integer from byte string `b` at offset `o`.
 (def- u16-at ((b str) (o i64)) -> i64
@@ -72,12 +59,6 @@
 ;; Read NUL-terminated C string from byte string `b` at offset `o`.
 (def- cstr-at ((b str) (o i64)) -> str
   (cstr-loop b o o (len b)))
-
-;; Generate `n` small padding functions so a fixture can exceed the 64-function par-fused threshold.
-(def- gen-pad-fns ((i i64) (n i64) (acc str)) -> str
-  (if (fx>= i n)
-    acc
-    (gen-pad-fns (fx+ i 1) n (cat acc "(def pad-fn-" (str i) " (x) (fx+ x " (str i) "))\n"))))
 
 ;; Generate `n` repeated 20-cell quoted rows so an eager build would allocate >25 KB on startup heap.
 (def- gen-big-rows ((i i64) (n i64) (acc str)) -> str
@@ -205,22 +186,6 @@
     "  if (p3_alien_lib_shutdown() != 0) return 3;\n"
     "  return r == 42 ? 0 : 1;\n"
     "}\n"))
-
-;; Accumulate decimal digits starting at `i` in `txt`.
-(def- parse-u64-loop ((txt str) (i i64) (n i64) (acc i64)) -> i64
-  (if (or (fx>= i n) (fx< (at txt i) 48) (fx> (at txt i) 57))
-    acc
-    (parse-u64-loop txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- (at txt i) 48)))))
-
-;; Extract non-negative decimal integer immediately after `key` in `txt`, or -1 when absent.
-(def- extract-u64-after ((txt str) (key str)) -> i64
-  (let ((p (string-find txt key 0)))
-    (if (fx< p 0)
-      -1
-      (let ((st (fx+ p (len key))))
-        (if (or (fx>= st (len txt)) (fx< (at txt st) 48) (fx> (at txt st) 57))
-          -1
-          (parse-u64-loop txt st (len txt) 0))))))
 
 ;; Count `nop; nop; nop; adrp; ldr` 5-word sequences inside byte range `[off, end)` of an AArch64 ELF code segment.
 (def- scan-nop3-adrp-loop ((b str) (pos i64) (lim i64) (cnt i64)) -> i64

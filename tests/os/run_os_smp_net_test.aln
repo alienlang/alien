@@ -26,30 +26,18 @@
 (import os_kvm_test_helpers :only (apply-elf-patches field find-phdr host-cpu-flag-p ifield kvm-available-p patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
 (import sh :as sh)
 (import str :as s)
+(import os_test_util :only (bad-cli-whole bit drop-entry keep-lines patch-nth rep-cmd tcase vcase with-base))
+(import os_test_io :only (read-all write-fakes))
+(import os_test_text :only (lines-with map-off))
 
 ;; Host CPU protections #(smep smap umip) the live guests must report (UMIP may also be KVM-emulated).
 (def- host-prot () -> (vec bool) !fs-ro
   (vec (host-cpu-flag-p "smep") (host-cpu-flag-p "smap") (host-cpu-flag-p "umip")))
 
-;; "1" or "0" for a boolean, as the guests print protection bits.
-(def- bit ((b bool)) -> str
-  (if b "1" "0"))
-
-;; Lines of `ls` that contain `needle`, in order.
-(def- keep-lines ((ls (list str)) (needle str)) -> (list str)
-  (cond
-    ((null ls) nil)
-    ((fx>= (string-find (car ls) needle 0) 0) (cons (car ls) (keep-lines (cdr ls) needle)))
-    (t (keep-lines (cdr ls) needle))))
-
 ;; First output line containing `needle`, or "".
 (def- line-with ((out str) (needle str)) -> str
   (let ((hits (keep-lines (s/split-lines out) needle)))
     (if (null hits) "" (car hits))))
-
-;; Every output line containing `needle`.
-(def- lines-with ((out str) (needle str)) -> (list str)
-  (keep-lines (s/split-lines out) needle))
 
 ;; Runs the VMM on one guest image with a serial script; returns #(rc stdout stderr).
 (def- vmm ((work str) (kind str) (cpus i64) (extra (list str)) (script str)) -> (vec any) (!fs-ro !exec)
@@ -214,32 +202,6 @@
             (cond ((fx= (len verifier) 0) nil) ((equal verifier "-EMPTY-") (list "")) (t (list verifier))))
     nil))
 
-;; Removes the dump entry whose header starts with `head` up to the next entry header `next`.
-(def- drop-entry ((dump str) (head str) (next str)) -> str
-  (let* ((i (string-find dump head 0))
-         (j (if (fx< i 0) -1 (string-find dump next (fx+ i 1)))))
-    (if (fx< j 0) dump (cat (sub dump 0 i) (sub dump j (len dump))))))
-
-;; Copy of xs with element i replaced by v.
-(def- patch-nth ((xs (list str)) (i i64) (v str) (k i64)) -> (list str)
-  (if (null xs) nil (cons (if (fx= k i) v (car xs)) (patch-nth (cdr xs) i v (fx+ k 1)))))
-
-;; One tamper case: the five gate inputs with slot `slot` replaced, the default verifier and the wanted diagnostic.
-(def- tcase ((base (list str)) (slot i64) (text str) (want str)) -> (list str)
-  (append (patch-nth base slot text 0) (list "" want)))
-
-;; One verifier case: unmodified gate inputs run against `verifier`, with the wanted diagnostic ("PASS" = accept).
-(def- vcase ((base (list str)) (verifier str) (want str)) -> (list str)
-  (append base (list verifier want)))
-
-;; Writes one executable /bin/sh fake verifier per body; returns their paths in order.
-(def- write-fakes ((dir str) (bodies (list str)) (idx i64)) -> (list str) (!fs-ro !fs !exec)
-  (if (null bodies) nil
-    (let ((p (cat dir "/fake-verify-" (str idx))))
-      (write-file p (cat "#!/bin/sh\n" (car bodies) "\n"))
-      (sh/chmod "755" p)
-      (cons p (write-fakes dir (cdr bodies) (fx+ idx 1))))))
-
 ;; Fake verifiers: index 0 is an exact-format control (accepts 45/45 leaves + 7/7 non-strict ISA, rejects strict ISA
 ;; with the verifier's privileged-op diagnostic); 1..8 defeat non-anchored PASS checks; 9 accepts --strict-unpriv on
 ;; the privileged ISA dump; 10 exits 1 with generic "crash" (no privileged-op diagnostic) on strict ISA; 11 reports
@@ -284,16 +246,6 @@
                        bad-isa-count)))
     (sh/mkdir-p dir)
     (write-fakes dir bodies 0)))
-
-;; Decimal offset recorded for sym in a leaf map text, or "" when absent.
-(def- map-off ((m str) (sym str)) -> str
-  (map-off-loop (s/split-lines m) sym))
-
-;; Tail-recursive scan of `name offset` lines for an exact first-token match.
-(def- map-off-loop ((lines (list str)) (sym str)) -> str
-  (if (null lines) ""
-    (let ((parts (s/split-ws (car lines))))
-      (if (and (fx= (length parts) 2) (equal (car parts) sym)) (cadr parts) (map-off-loop (cdr lines) sym)))))
 
 ;; Dump, verifier and map tamper cases over the real gate inputs b = (wrapper map x64 a64 elf).
 (def- mir-dump-cases ((b (list str)) (fakes (list str))) -> (list (list str))
@@ -382,10 +334,6 @@
                       (not (s/contains (at r 1) "MIR-GATE PASS"))))))
       (if ok (run-mir-neg work base (cdr cases) (fx+ idx 1))
         (cat "case " (str idx) " (want \"" want "\"): rc=" (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2))))))))
-
-;; Read work/<name> for every name, in order.
-(def- read-all ((work str) (names (list str))) -> (list str) !fs-ro
-  (if (null names) nil (cons (read-file (cat work (car names))) (read-all work (cdr names)))))
 
 ;; The build's MIR gate passed (45/45 on both targets, 7/7 D4a ISA dual gate, 28/28 exports) and handles every
 ;; tampered dump, map, wrapper, blob and verifier set (including fake verifiers and unexpected A64 ISA dump).
@@ -704,21 +652,12 @@
         (list "--net-test" "--net-test") (list "--quiet" "--quiet") (list "--nosmap" "--nosmap")
         (list "--noumip" "--noumip") (list "--bogus") (list "-x") (list "positional") (list "--kernel" k)))
 
-;; Whole bad argument vectors (no kernel, empty or option-like kernel operand).
-(def- bad-cli-whole () -> (list (list str))
-  (list nil (list "--kernel") (list "--kernel" "") (list "--kernel" "--cpus" "1") (list "--cpus" "1")
-        (list "--script-text" "halt\n")))
-
 ;; First bad CLI vector that did not exit 2 with Usage: on stderr, or "".
 (def- run-bad-cli ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
   (if (null cases) ""
     (let ((r (sh/exec-timeout 15 nil (cons exe (car cases)) nil)))
       (if (and (fx= (at r 0) 2) (s/contains (at r 2) "Usage:")) (run-bad-cli exe (cdr cases) (fx+ idx 1))
         (cat "cli case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
-
-;; Prefixes every suffix with a valid kernel and script.
-(def- with-base ((k str) (cases (list (list str)))) -> (list (list str))
-  (if (null cases) nil (cons (append (list "--kernel" k "--script-text" "halt\n") (car cases)) (with-base k (cdr cases)))))
 
 ;; kvm_smp_net refuses malformed, repeated, conflicting or out-of-range options with exit 2 and Usage:.
 (def- check-vmm-args ((work str)) -> sym (!fs-ro !exec !io)
@@ -910,10 +849,6 @@
                     (equal (fields phases "digest") want))))
       (if ok (repeat-net-loop work mode (fx+ idx 1) total want)
         (cons nil (cat "iter " (str idx) "/" (str total) " failed: rc=" (str (at r 0)) " " (s/trim (at r 2))))))))
-
-;; Repeats `line` `n` times concatenated into a serial command script.
-(def- rep-cmd ((line str) (n i64) (acc str)) -> str
-  (if (fx<= n 0) acc (rep-cmd line (fx- n 1) (cat acc line))))
 
 ;; Extracts up to two CPU IDs from one comma-separated token ("N" or "LO-HI") of Cpus_allowed_list.
 (def- parse-cpu-token ((tok str)) -> (list i64)
@@ -1338,7 +1273,7 @@
                       (list "./build/alien" "--file" psrc "-O2" "--out-obj" pobj) ""))
                (rc2 (if (fx= (at rc1 0) 0)
                       (sh/exec-timeout 30 nil
-                        (list "cc" pobj lobj vobj nobj "-lpthread" "-lm" "-o" pbin) "")
+                        (list (sh/which "cc") pobj lobj vobj nobj "-lpthread" "-lm" "-o" pbin) "")
                       rc1))
                (rc3 (if (fx= (at rc2 0) 0) (sh/exec-timeout 15 nil (list pbin) "") rc2)))
           (sh/exec-timeout 10 nil (list "rm" "-f" "--" psrc pobj pbin) "")

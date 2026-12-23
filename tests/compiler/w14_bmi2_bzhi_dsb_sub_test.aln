@@ -15,21 +15,8 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Returns environment variable `name` if non-empty, else `fallback`.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Prints a `[PASS]`/`[FAIL]` diagnostic line and returns 0 on pass or 1 on failure.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Joins a list of source lines with trailing newlines.
-(def- join-lines ((xs (list str))) -> str
-  (if (null xs) "" (cat (car xs) (cat "\n" (join-lines (cdr xs))))))
+(import compiler_test_util :only (join-lines))
+(import compiler_test_io :only (env-or report))
 
 ;; Counts non-overlapping occurrences of `pat` in `text` inside `[i, lim)`.
 (def- count-sub-range ((text str) (pat str) (i i64) (lim i64) (n i64)) -> i64

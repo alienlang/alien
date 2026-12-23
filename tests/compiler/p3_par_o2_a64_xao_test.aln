@@ -16,16 +16,8 @@
 (import sh :as sh)
 (import sjson :as sj)
 (import testkit :as tk)
-
-;; Print one test result line and return 1 on failure, 0 on pass.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Trim trailing CR/LF from command output.
-(def- trim-nl ((txt str)) -> str
-  (s/trim-right txt))
+(import compiler_test_io :only (report))
+(import compiler_test_text :only (trim-nl))
 
 ;; Locate `qemu-aarch64` or `qemu-aarch64-static`, returning "" when absent.
 (def- find-qemu () -> str (!fs-ro !exec)

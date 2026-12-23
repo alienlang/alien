@@ -8,15 +8,8 @@
 
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
+(import compiler_test_util :only (extract-fn join-path))
+(import compiler_test_io :only (env-or))
 
 ;; Corpus part 1: fillers (signed, mixed-magnitude patterns) and the f32/f64 clamp kernels in both nestings.
 (def- corpus-float () -> str
@@ -258,15 +251,6 @@
     (let* ((body (extract-fn air (car names)))
            (ok (and (fx> (len body) 0) (fx< (string-find body "(v." 0) 0))))
       (check-scalar air (cdr names) (fx+ fails (report ok (cat "ir: " (cat (car names) " stays scalar (no v.* op)"))))))))
-
-;; Extracts the AIR-L text of function `name` from `--emit-air-l` output.
-(def- extract-fn ((air str) (name str)) -> str
-  (let* ((needle (cat "  (func " (cat name " ")))
-         (p (string-find air needle 0)))
-    (if (fx< p 0)
-      ""
-      (let ((q (string-find air "\n  (func " (fx+ p 1))))
-        (sub air p (if (fx< q 0) (len air) q))))))
 
 ;; Drops one trailing newline from engine output for single-line reports.
 (def- chomp ((s str)) -> str

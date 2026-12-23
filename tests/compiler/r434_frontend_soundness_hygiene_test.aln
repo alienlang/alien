@@ -19,42 +19,12 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Print one test line and return 0 on pass, 1 on failure.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import compiler_test_util :only (harness-js has-sub))
+(import compiler_test_io :only (report))
 
 ;; Join directory `a` and filename `b` with `/`.
 (def- jpath ((a str) (b str)) -> str
   (cat a (cat "/" b)))
-
-;; True when `hay` contains `needle`.
-(def- has-sub ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
-;; Minimal WASI preview1 runner for wasm32-wasi modules under node (`node harness.mjs <file.wasm>`).
-(def- harness-js () -> str
-  (cat
-    "import fs from 'node:fs';\n"
-    "const bytes = fs.readFileSync(process.argv[2]);\n"
-    "const mod = new WebAssembly.Module(bytes);\n"
-    "let instance;\n"
-    "const view = () => new Uint8Array(instance.exports.memory.buffer);\n"
-    "const dview = () => new DataView(instance.exports.memory.buffer);\n"
-    "const imports = {wasi_snapshot_preview1: {\n"
-    "  fd_write(fd, iov, n, nw) { let t = 0; for (let i = 0; i < n; i++, iov += 8) {\n"
-    "    const s = dview().getUint32(iov, true), l = dview().getUint32(iov + 4, true);\n"
-    "    fs.writeSync(fd === 2 ? 2 : 1, view().subarray(s, s + l)); t += l; }\n"
-    "    dview().setUint32(nw, t, true); return 0; },\n"
-    "  fd_read(fd, iov, n, nr) { dview().setUint32(nr, 0, true); return 0; },\n"
-    "  clock_time_get(id, prec, out) { dview().setBigUint64(out, process.hrtime.bigint(), true); return 0; },\n"
-    "  proc_exit(c) { throw Object.assign(new Error('proc_exit'), {wasiCode: c}); }}};\n"
-    "instance = new WebAssembly.Instance(mod, imports);\n"
-    "let rc = 0;\n"
-    "try { instance.exports._start(); } catch (err) { if (err.wasiCode === undefined) throw err; rc = err.wasiCode; }\n"
-    "process.exit(rc);\n"))
 
 ;; Shared positive parity corpus exercising all 5 fixes (strict-types clean, alien-eval & wasm32-safe).
 (def- corpus-src () -> str

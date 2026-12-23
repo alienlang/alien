@@ -22,6 +22,7 @@
 (import os.vault_sync_relay :as vrl)
 (import os.vault_pq_access :as pqa)
 (import os.vault_pq_sync :as pqs)
+(import os_test_util :only (u32-be has-flag))
 
 (def- chk ((b (pair i64 i64)) (ok bool) (lbl str)) -> (pair i64 i64) !io
   (if ok (cons (fx+ (car b) 1) (cdr b))
@@ -29,10 +30,6 @@
 
 (def- mk-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
   (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 seed lbl "av2-drbg" n)))
-
-(def- u32-be ((v i64)) -> str
-  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
-       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
 
 (def- hex-encode-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
@@ -909,11 +906,9 @@
     (chk s2 (and v1 v2 v3 v4 v5 p1 p2 p3 p4 p5)
          "KeePass mixed/split CDATA value concatenation & XML processing-instruction stripping")))
 
-(def- has-flag-p ((args (list str)) (f str)) -> bool
-  (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag-p (cdr args) f))))
-
+;; Entry point: runs the v2 vault check groups, threading a (pass . fail) tally; exits 0 only with zero failures.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((req-lean (has-flag-p (sys-argv) "--require-lean"))
+  (let* ((req-lean (has-flag (sys-argv) "--require-lean"))
          (t0 (cons 0 0))
          (t1 (run-v2-lean-checks t0 req-lean))
          (t2 (run-v2-mutant-suite t1))

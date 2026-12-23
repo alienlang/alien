@@ -5,27 +5,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Executes argv with timeout secs and returns true iff exit code is 0.
-(def- run-ok ((argv (list str)) (secs i64)) -> bool (!fs-ro !exec !io)
-  (let ((r (sh/exec-timeout secs nil argv "")))
-    (if (fx= (at r 0) 0)
-      t
-      (progn
-        (print-err (cat "FAIL cmd: " (str argv) "\n" (at r 1) (at r 2)))
-        nil))))
-
-;; Emits one x86-64 leaf blob + AArch64 MIR dump and verifies both --strict-unpriv.
-(def- emit-and-verify-pair
-  ((exe str) (x-fn str) (a-fn str) (work str) (pfx str)) -> bool (!fs-ro !exec !io)
-  (let* ((elf (cat work "/" pfx ".elf"))
-         (asm (cat work "/" pfx ".S"))
-         (xd (cat work "/" pfx ".x64.airdump"))
-         (ad (cat work "/" pfx ".a64.airdump")))
-    (and (run-ok (list exe "--call" x-fn "--args" (str (list elf asm xd))) 300)
-         (run-ok (list exe "--call" a-fn "--args" (str (list ad))) 300)
-         (run-ok (list "build/alien-ir-verify" "--air-file" xd "--strict-unpriv") 120)
-         (run-ok (list "build/alien-ir-verify" "--air-file" ad "--strict-unpriv") 120))))
+(import os_test_io :only (as-obj concat-files emit-and-verify-pair run-ok))
 
 ;; All 11 isolated regression cases covering Wave-19C/20C unified_x64 leaf fixes.
 (def- all-cases () -> (list str)
@@ -51,12 +31,6 @@
           (print-err (cat "  [FAIL] " c " exit=" (str rc) " "
                           (s/trim (cat (at r 1) " " (at r 2)))))
           (run-cases-loop bin (cdr cs) passed (fx+ failed 1)))))))
-
-;; Reads each path and concatenates with newline separators.
-(def- concat-files ((fs (list str)) (acc (list str))) -> str !fs-ro
-  (if (null fs)
-    (bytes-concat (reverse acc))
-    (concat-files (cdr fs) (cons "\n" (cons (read-file (car fs)) acc)))))
 
 ;; Concatenates the combined emitter source covering all Wave-19C/20C unified_x64 modules.
 (def- write-emitter-src ((out-path str)) -> bool (!fs-ro !fs !io)
@@ -99,10 +73,6 @@
                      "examples/alien_os/unified_x64/kvm_unified_vmm2_leaves.aln")))
     (write-file out-path (concat-files files nil))
     t))
-
-;; Assembles one .S leaf wrapper inside work/ to an x86-64 .o file.
-(def- as-obj ((as-p str) (work str) (asm-rel str) (obj-rel str)) -> bool (!fs-ro !exec !io)
-  (run-ok (list as-p "-I" work (cat work "/" asm-rel) "-o" (cat work "/" obj-rel)) 60))
 
 ;; Emits, verifies, assembles, and links all 8 leaf objects with the probe binary.
 (def- build-probe
