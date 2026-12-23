@@ -231,6 +231,7 @@ public final class AlienJniBridge {
     static final int LEAF_LAZY_CHECK = 17, LEAF_A11Y = 18, LEAF_W3_NODE = 19, LEAF_PT_Q4 = 20, LEAF_W3_PROP = 21;
     static final int LEAF_VP = 22, LEAF_RCPT = 23, LEAF_TURN = 24, LEAF_EPOCH = 25, LEAF_COMMIT = 26, LEAF_SETTLE = 27;
     static final int LEAF_TRACK = 28;
+    static final int LEAF_SCROLL_OK = 29;
     static final int LEAF_UTF8 = 0, LEAF_AMEF = 1, LEAF_AMBP = 2, LEAF_GESTURE = 3, LEAF_AMMQ = 4;
     static final int LEAF_SVC_JSON = 5, LEAF_URL = 6, LEAF_URI = 7, LEAF_AMBP_HDR = 8, LEAF_IMG = 9;
     static final int LEAF_DRAW_RECT = 10, LEAF_NAV = 11, LEAF_INSETS = 12, LEAF_ENV = 13, LEAF_DEEP_LINK = 14;
