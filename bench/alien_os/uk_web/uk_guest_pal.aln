@@ -330,13 +330,17 @@
 
 ;; Lossless sharded page-bitmap mmap, munmap (whole/partial/tail/cross-vCPU), and mprotect.
 (def uk-pal-mm-src () -> list
-  '(;; Zeroes `npages` 4 KiB pages starting at physical address `addr` relative to `ctx`.
+  '(;; Zeroes `npages` recycled 4 KiB pages at physical address `addr` relative to `ctx`. The word range is checked
+    ;; once up front (fail-closed -1 outside [0, 2^59)), so masking each 64-byte group base with 2^59 - 1 is the
+    ;; identity and lets the compiler prove all 8 constant-displacement stores in range: zero per-store checks.
     (def pal_zero_pages ((ctx (ptr u64 mut)) (addr i64) (npages i64)) -> i64
       (let ((woff i64 (shr (- addr (ptr-addr ctx)) 3))
             (nwords i64 (shl npages 9))
             (i i64 0))
+        (if (or (u< addr (ptr-addr ctx)) (< npages 0) (> npages 16384) (u> (+ woff nwords) 576460752303423487))
+          (return -1))
         (while (< i nwords)
-          (let ((b i64 (+ woff i)))
+          (let ((b i64 (bit-and (+ woff i) 576460752303423487)))
             (ptr-put-u64! ctx b 0)
             (ptr-put-u64! ctx (+ b 1) 0)
             (ptr-put-u64! ctx (+ b 2) 0)
@@ -349,6 +353,14 @@
         (return 0)))
 
     ;; Allocates ceil(sz/4096) contiguous 4 KiB zeroed pages from vCPU v's own 64 MiB shard in O(log P); returns addr or -12.
+    ;; Zero elision: shard word mbase+1 is the monotonic fresh high-water page hwm, the end of the highest run ever
+    ;; allocated. Invariant: every page in [0, hwm) was handed out before (it may hold stale data) and every page at
+    ;; or above hwm never was, so it is still free and virgin guest RAM that the VMM maps from host MAP_ANONYMOUS
+    ;; memory (prefault only uses the zero-preserving MADV_POPULATE_WRITE / KVM_PRE_FAULT_MEMORY). Proof of
+    ;; preservation: were leftmost-fit to return p > hwm, the free run [hwm, hwm + npages) would have come first, so
+    ;; p <= hwm (it may skip free holes below hwm that are too short, but those hold recycled pages); [p, endp) then
+    ;; extends the handed-out prefix contiguously and hwm becomes max(hwm, endp). Hence only the recycled prefix
+    ;; [p, min(endp, hwm)) is zeroed and the virgin tail [max(p, hwm), endp) is not.
     (def alienos_pal_mmap ((ctx (ptr u64 mut)) (sz i64) (sp i64)) -> i64
       (let ((v i64 (call-leaf pal_vcpu_from_sp ctx sp)))
         (if (< v 0) (return -12))
@@ -384,7 +396,7 @@
                 (if (> nalloc (ptr-load-u64 ctx (+ mbase 7))) (ptr-put-u64! ctx (+ mbase 7) nalloc))
                 (call-leaf pal_shard_unlock ctx v v)
                 (let ((addr i64 (+ (+ heap-base (* v shard-sz)) (shl p 12))))
-                  (if (< p zero-end) (call-leaf pal_zero_pages ctx addr (- zero-end p)))
+                  (if (and (< p zero-end) (< (call-leaf pal_zero_pages ctx addr (- zero-end p)) 0)) (return -12))
                   (return addr))))))))
 
     ;; Frees ceil(sz/4096) pages starting at `addr` in its owning shard (whole/partial/tail/cross-vCPU); returns 0 or -22.
