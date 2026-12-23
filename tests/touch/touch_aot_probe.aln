@@ -1,0 +1,86 @@
+;;; tests/touch/touch_aot_probe.aln -- Shared zero-dependency AOT/VM C11 probe helpers
+;;; for the branch-metering and hot-reload parity suites.
+
+(module touch_aot_probe
+  (export core-srcs have? shell run-labeled compile-probe-and-leaves clang-resource-include)
+
+  ;; Core C11 sources linked into every VM/AOT parity probe.
+  (def core-srcs () -> (list str)
+    (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+          "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+          "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
+
+  ;; Strip trailing CR/LF bytes from a single-line command stdout string.
+  (def- strip-nl ((s str)) -> str
+    (let ((n (len s)))
+      (cond
+        ((<= n 0) s)
+        ((or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)) (strip-nl (sub s 0 (- n 1))))
+        (t s))))
+
+  ;; Resolve the Alien --target triple for the current host OS and architecture.
+  (def- host-alien-target () -> str !exec
+    (let ((os-name (strip-nl (car (cdr (sys-exec (list "uname" "-s") "")))))
+          (arch (strip-nl (car (cdr (sys-exec (list "uname" "-m") ""))))))
+      (cond
+        ((and (equal os-name "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
+        ((equal os-name "Darwin") (error (cat "unsupported Darwin host arch: " arch)))
+        ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+        (t "x86-64-linux"))))
+
+  ;; True when a host tool is available on PATH.
+  (def have? ((tool str)) -> bool !exec
+    (= (car (sys-exec (list "sh" "-c" (cat "command -v " tool " >/dev/null 2>&1")) "")) 0))
+
+  ;; Execute argv, echo stdout and stderr, and return the raw exit status.
+  (def shell ((argv (list str))) -> i64 (!io !exec)
+    (let* ((r (sys-exec argv ""))
+           (rc (car r))
+           (out (car (cdr r)))
+           (err (car (cdr (cdr r)))))
+      (if (> (len out) 0) (print out) nil)
+      (if (> (len err) 0) (print-err err) nil)
+      rc))
+
+  ;; Emit the merged output and [PASS]/[FAIL] label on stdout, preserving the branch probe's format.
+  (def run-labeled ((label str) (argv (list str))) -> i64 (!io !exec)
+    (let* ((r (sys-exec argv ""))
+           (out (cat (car (cdr r)) (car (cdr (cdr r))))))
+      (if (> (len out) 0) (print out) nil)
+      (print (cat (if (= (car r) 0) "[PASS] " "[FAIL] ") label))
+      (if (= (car r) 0) 0 1)))
+
+  ;; Use the reload probe's split stream and raw status, or the branch probe's labeled stdout.
+  (def- run-step ((quiet bool) (lbl str) (cmd (list str))) -> i64 (!io !exec)
+    (if quiet (shell cmd) (run-labeled lbl cmd)))
+
+  ;; Compile one Pure-Alien probe object plus the core Alien-S leaf objects into target paths.
+  ;; Returns 0 when every object compiled cleanly, else non-zero.
+  (def compile-probe-and-leaves ((probe-label str) (probe-src str) (obj str)
+                                 (core-o str) (aot-o str) (rl-o str)
+                                 (with-reload bool) (quiet bool)) -> i64 (!io !exec)
+    (let* ((tgt (host-alien-target))
+           (f0 (run-step quiet probe-label
+                 (list "build/alien" "--target" tgt "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
+                       "--file" probe-src "--out-obj" obj)))
+           (f1 (run-step quiet "am_core_leaf_s build"
+                 (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                       "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o)))
+           (f2 (run-step quiet "am_core_aot_leaf_s build"
+                 (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                       "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o)))
+           (f3 (if with-reload
+                 (run-step quiet "am_core_reload_leaf_s build"
+                   (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                         "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
+                 0)))
+      (+ f0 (+ f1 (+ f2 f3)))))
+
+  ;; Discover clang's freestanding builtin-header include directory.
+  (def clang-resource-include () -> str (!exec !io)
+    (let* ((r (sys-exec (list "clang" "-print-resource-dir") ""))
+           (rc (car r))
+           (out (car (cdr r))))
+      (if (= rc 0)
+        (cat (strip-nl out) "/include")
+        "/usr/include"))))

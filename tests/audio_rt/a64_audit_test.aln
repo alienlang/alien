@@ -23,13 +23,7 @@
 (import audio_rt.a64_audit_flow :as af)
 (import audio_rt.a64_audit :as au)
 (import audio_rt.manifest :as man)
-
-;; True when `needle` occurs in `hay`.
-(def- has ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
-
-;; True when any error diagnostic in `errs` contains `needle`.
-(def- any-has ((errs (list str)) (needle str)) -> bool
-  (and (not (null errs)) (or (has (car errs) needle) (any-has (cdr errs) needle))))
+(import audio_rt_test_helpers :only (first-fail mini-model has any-has))
 
 ;; Unwrap emitted ELF64 bytes.
 (def- must-elf ((p sc/Program)) -> str
@@ -143,7 +137,7 @@
          (cs (list (sc/make-constinit "ct64" cvals))))
     (sc/program-build k 0 nil ts nil ds (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil cs nil)))
 
-;; ---- Group 1: Positive §6.5/§6.6 Audits on All Certified + Synthetic Kernels (ELF64 & Mach-O) ----
+;; ---- Group 1: Positive Section 6.5/6.6 Audits on All Certified + Synthetic Kernels (ELF64 & Mach-O) ----
 
 ;; Verify `p` passes full ELF64 and Mach-O (macOS, iOS, iOS Sim) audits cleanly.
 (def- check-pos-prog ((p sc/Program)) -> bool
@@ -157,6 +151,26 @@
   (let* ((st0 (ir/make-step "n0" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ir/XIn 0)))))
          (k (ir/make-kernel "adsp_empty_ro" 16 1 1 (list 48000) 4 8 4 t 8192 nil (list st0))))
     (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+
+;; Exact 224-byte `_process` prologue: frame record, callee-saved x19..x28 and d8..d15 spills, ABI moves x0..x3.
+(def- std-prol ((sp i64)) -> (list i64)
+  (list (enc/enc-sub-imm 1 sp sp 224 0)
+        (enc/enc-stp-off 29 30 sp 0) (enc/enc-add-imm 1 29 sp 0 0)
+        (enc/enc-stp-off 19 20 sp 16) (enc/enc-stp-off 21 22 sp 32) (enc/enc-stp-off 23 24 sp 48)
+        (enc/enc-stp-off 25 26 sp 64) (enc/enc-stp-off 27 28 sp 80)
+        (enc/enc-stp-d-off 8 9 sp 96) (enc/enc-stp-d-off 10 11 sp 112)
+        (enc/enc-stp-d-off 12 13 sp 128) (enc/enc-stp-d-off 14 15 sp 144)
+        (enc/enc-orr-reg 1 19 31 0) (enc/enc-orr-reg 1 20 31 1)
+        (enc/enc-orr-reg 1 21 31 2) (enc/enc-orr-reg 0 22 31 3)))
+
+;; Exact epilogue matching `std-prol`: restores d15..d8, x28..x19, the frame record, pops 224 bytes, and returns.
+(def- std-epi ((sp i64)) -> (list i64)
+  (list (enc/enc-ldp-d-off 14 15 sp 144) (enc/enc-ldp-d-off 12 13 sp 128)
+        (enc/enc-ldp-d-off 10 11 sp 112) (enc/enc-ldp-d-off 8 9 sp 96)
+        (enc/enc-ldp-off 27 28 sp 80) (enc/enc-ldp-off 25 26 sp 64)
+        (enc/enc-ldp-off 23 24 sp 48) (enc/enc-ldp-off 21 22 sp 32)
+        (enc/enc-ldp-off 19 20 sp 16) (enc/enc-ldp-off 29 30 sp 0)
+        (enc/enc-add-imm 1 sp sp 224 0) (enc/enc-ret 30)))
 
 ;; Group 1: all 6 certified kernels + synthetic feature kernel + empty-rodata kernel pass ELF64 and Mach-O audits.
 (def- t-positive () -> bool
@@ -450,13 +464,6 @@
 
 ;; ---- Group 5: Audited `A64Bundle` Manifest Verification ----
 
-;; Minimal valid Lean model text for pure `A64Bundle` tests.
-(def- mini-model () -> str
-  (cat "namespace AdspCertificates\n"
-       "theorem stub_ok : True := by\n"
-       "  trivial\n"
-       "end AdspCertificates\n"))
-
 ;; Group 5: `A64Bundle` builds, verifies all 6 artifact SHA-256 digests, rejects tampering and unfused profile.
 (def- t-a64-bundle ((bq-f sc/Program) (bq-u sc/Program)) -> bool
   (match (man/build-a64-bundle bq-f (mini-model))
@@ -528,20 +535,8 @@
          ;; 8. Infinite loop via `cbz wzr, -1`
          (e-cbzr (list (enc/enc-nop) (enc/enc-cbz 0 31 -1) (enc/enc-ret 30)))
          ;; 9. Branch jumping into epilogue interior (skipping callee-saved restores)
-         (prol (list (enc/enc-sub-imm 1 sp sp 224 0)
-                     (enc/enc-stp-off 29 30 sp 0) (enc/enc-add-imm 1 29 sp 0 0)
-                     (enc/enc-stp-off 19 20 sp 16) (enc/enc-stp-off 21 22 sp 32) (enc/enc-stp-off 23 24 sp 48)
-                     (enc/enc-stp-off 25 26 sp 64) (enc/enc-stp-off 27 28 sp 80)
-                     (enc/enc-stp-d-off 8 9 sp 96) (enc/enc-stp-d-off 10 11 sp 112)
-                     (enc/enc-stp-d-off 12 13 sp 128) (enc/enc-stp-d-off 14 15 sp 144)
-                     (enc/enc-orr-reg 1 19 31 0) (enc/enc-orr-reg 1 20 31 1)
-                     (enc/enc-orr-reg 1 21 31 2) (enc/enc-orr-reg 0 22 31 3)))
-         (epi (list (enc/enc-ldp-d-off 14 15 sp 144) (enc/enc-ldp-d-off 12 13 sp 128)
-                    (enc/enc-ldp-d-off 10 11 sp 112) (enc/enc-ldp-d-off 8 9 sp 96)
-                    (enc/enc-ldp-off 27 28 sp 80) (enc/enc-ldp-off 25 26 sp 64)
-                    (enc/enc-ldp-off 23 24 sp 48) (enc/enc-ldp-off 21 22 sp 32)
-                    (enc/enc-ldp-off 19 20 sp 16) (enc/enc-ldp-off 29 30 sp 0)
-                    (enc/enc-add-imm 1 sp sp 224 0) (enc/enc-ret 30)))
+         (prol (std-prol sp))
+         (epi (std-epi sp))
          (e-epjmp (append prol (append (list (enc/enc-b 10)) epi))))
     (and (neg-fn-flow "_param_set" p e-alias "unproven")
          (neg-fn-flow "_param_set" p e-w32 "unproven")
@@ -588,20 +583,8 @@
          (e-lh-wrap (if (fx< lh-mk3 0) "" (patch-u32 eb lh-mk3 (fxor (rd32 eb lh-mk3) (fxshl 8192 5)))))
          (ok-lh-wrap (neg-elf p e-lh-wrap "getter body"))
          ;; 5. CFG stack body: clobber x30 via `and x30, x0, #0xf` or branch back to pc=0 (`sub sp, sp, #fsz`)
-         (prol (list (enc/enc-sub-imm 1 sp sp 224 0)
-                     (enc/enc-stp-off 29 30 sp 0) (enc/enc-add-imm 1 29 sp 0 0)
-                     (enc/enc-stp-off 19 20 sp 16) (enc/enc-stp-off 21 22 sp 32) (enc/enc-stp-off 23 24 sp 48)
-                     (enc/enc-stp-off 25 26 sp 64) (enc/enc-stp-off 27 28 sp 80)
-                     (enc/enc-stp-d-off 8 9 sp 96) (enc/enc-stp-d-off 10 11 sp 112)
-                     (enc/enc-stp-d-off 12 13 sp 128) (enc/enc-stp-d-off 14 15 sp 144)
-                     (enc/enc-orr-reg 1 19 31 0) (enc/enc-orr-reg 1 20 31 1)
-                     (enc/enc-orr-reg 1 21 31 2) (enc/enc-orr-reg 0 22 31 3)))
-         (epi (list (enc/enc-ldp-d-off 14 15 sp 144) (enc/enc-ldp-d-off 12 13 sp 128)
-                    (enc/enc-ldp-d-off 10 11 sp 112) (enc/enc-ldp-d-off 8 9 sp 96)
-                    (enc/enc-ldp-off 27 28 sp 80) (enc/enc-ldp-off 25 26 sp 64)
-                    (enc/enc-ldp-off 23 24 sp 48) (enc/enc-ldp-off 21 22 sp 32)
-                    (enc/enc-ldp-off 19 20 sp 16) (enc/enc-ldp-off 29 30 sp 0)
-                    (enc/enc-add-imm 1 sp sp 224 0) (enc/enc-ret 30)))
+         (prol (std-prol sp))
+         (epi (std-epi sp))
          (e-lr-and (append prol (append (list (enc/enc-and-imm-mask 1 30 0 4)) epi)))
          (e-prol-jmp0 (append prol (append (list (enc/enc-cbz 0 22 -16)) epi)))
          ;; 6a. Register-offset stack read `ldr x9, [sp, x1]` with unverified x1
@@ -729,20 +712,8 @@
          (lp (list (enc/enc-movz 1 6 0 0) (enc/enc-add-imm 1 6 6 1 0) (enc/enc-subs-imm 1 31 6 4 0)
                    (enc/enc-bcond (enc/CC-CC) -2)))
          (l5 (append lp (append lp (append lp (append lp lp)))))
-         (prol (list (enc/enc-sub-imm 1 sp sp 224 0)
-                     (enc/enc-stp-off 29 30 sp 0) (enc/enc-add-imm 1 29 sp 0 0)
-                     (enc/enc-stp-off 19 20 sp 16) (enc/enc-stp-off 21 22 sp 32) (enc/enc-stp-off 23 24 sp 48)
-                     (enc/enc-stp-off 25 26 sp 64) (enc/enc-stp-off 27 28 sp 80)
-                     (enc/enc-stp-d-off 8 9 sp 96) (enc/enc-stp-d-off 10 11 sp 112)
-                     (enc/enc-stp-d-off 12 13 sp 128) (enc/enc-stp-d-off 14 15 sp 144)
-                     (enc/enc-orr-reg 1 19 31 0) (enc/enc-orr-reg 1 20 31 1)
-                     (enc/enc-orr-reg 1 21 31 2) (enc/enc-orr-reg 0 22 31 3)))
-         (epi (list (enc/enc-ldp-d-off 14 15 sp 144) (enc/enc-ldp-d-off 12 13 sp 128)
-                    (enc/enc-ldp-d-off 10 11 sp 112) (enc/enc-ldp-d-off 8 9 sp 96)
-                    (enc/enc-ldp-off 27 28 sp 80) (enc/enc-ldp-off 25 26 sp 64)
-                    (enc/enc-ldp-off 23 24 sp 48) (enc/enc-ldp-off 21 22 sp 32)
-                    (enc/enc-ldp-off 19 20 sp 16) (enc/enc-ldp-off 29 30 sp 0)
-                    (enc/enc-add-imm 1 sp sp 224 0) (enc/enc-ret 30))))
+         (prol (std-prol sp))
+         (epi (std-epi sp)))
     (append prol (append b (append l5 (append l5 (append l5 (append l5 (cons (enc/enc-nop) epi)))))))))
 
 ;; Group 10: `_process` protocol arms (frame admission, planar vector guard, seg/ev relations, event-unit bound) and
@@ -1289,10 +1260,6 @@
          (code (mk-a64-rev-cfg 0 2000 (strbuf-new 8000)))
          (ci (cfg/audit-fn-cfg "process" "process" code 0 t nil (map) p)))
     (and (fx= (cfg/cfginfo-nbb ci) 2000) (not (null (cfg/cfginfo-errs ci))))))
-
-;; Return 0 when all groups pass, else 1-based index of first failing group.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Run all positive audits, closed decoder checks, section 6.5/6.6 negative controls, bomb guards, and A64Bundle checks.
 (def main () -> i64

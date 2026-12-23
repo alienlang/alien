@@ -5,6 +5,7 @@
 ;;; --require-kvm fails closed on every skip (missing /dev/kvm, build tools, readelf, mkfifo, a skipped or disabled
 ;;; benchmark arm) except a legitimate host CPU feature skip (`skip-host`, a pre-UMIP host).
 
+(import os_kvm_test_helpers :only (patch-all patch-bytes tally u16-le u32-le u64-le))
 (import result :as r)
 (import elf :as elf)
 (import sh :as sh)
@@ -15,17 +16,6 @@
 ;; ===========================================================================
 ;; Pure Binary, ELF/PVH, Multiboot2, and Readelf Validators
 ;; ===========================================================================
-
-;; Read an unsigned 16-bit little-endian integer from buf at off.
-(def- u16-le ((buf str) (off i64)) -> i64
-  (fx+ (byte buf off) (fxshl (byte buf (fx+ off 1)) 8)))
-
-;; Read an unsigned 32-bit little-endian integer from buf at off.
-(def- u32-le ((buf str) (off i64)) -> i64
-  (fx+ (byte buf off)
-       (fx+ (fxshl (byte buf (fx+ off 1)) 8)
-            (fx+ (fxshl (byte buf (fx+ off 2)) 16)
-                 (fxshl (byte buf (fx+ off 3)) 24)))))
 
 ;; Round a non-negative byte length up to a multiple of a power-of-two alignment (4 or 8).
 (def- align-up ((n i64) (al i64)) -> i64
@@ -1866,10 +1856,6 @@
          (_ (write-file disk (zero-bytes 131072))))
     (equal (run-kvm-script vmm elf-path disk (cat work "/alienfs-full.script") "AlienFS paged listing" steps nil) "ok")))
 
-;; Splice replacement bytes into buf starting at byte offset off without changing total length.
-(def- patch-bytes ((buf str) (off i64) (rep str)) -> str
-  (cat (sub buf 0 off) rep (sub buf (fx+ off (len rep)) (len buf))))
-
 ;; Build a 512-byte sector with a valid CRC-32 over raw 508-byte payload bytes (including optional nonzero padding).
 (def- fs-raw-sector ((payload str)) -> str
   (if (not (fx= (len payload) 508))
@@ -2071,10 +2057,6 @@
         (vec "program headers out of bounds" (patch-bytes raw 32 (bytes-u64 (len raw))) "program headers out of bounds")
         (vec "truncated ELF64 header" (sub raw 0 32) "invalid kernel file")))
 
-;; Read an unsigned 64-bit little-endian integer (exact) from buf at off.
-(def- u64-le ((buf str) (off i64)) -> int
-  (+ (u32-le buf off) (* (u32-le buf (fx+ off 4)) 4294967296)))
-
 ;; Same-page W^X fixtures built from the real RX segment p0: RX bytes [rx, rx+2048) and RW bytes starting at
 ;; rx+2048 (NOBITS, then file-backed). #(sh1 sh2) only when the integer page floors of the last RX byte and the
 ;; first RW byte are equal, so the loader really sees one 4 KiB page with conflicting W/X; nil otherwise.
@@ -2091,10 +2073,6 @@
     (if (and (= (- rx-last (mod rx-last 4096)) (- wx-va (mod wx-va 4096))) (= (mod rx-off 4096) (mod rx-va 4096)))
       (vec sh1 sh2)
       nil)))
-
-;; Applies a list of (offset . bytes) patches to an image.
-(def- patch-all ((img str) (ps (list pair))) -> str
-  (if (null ps) img (patch-all (patch-bytes img (car (car ps)) (cdr (car ps))) (cdr ps))))
 
 ;; kvm_boot rejects malformed kernel ELF64 segment and note metadata with exit 1 before opening any KVM device
 ;; (--kvm-dev names a missing device, so a late rejection would exit 77 instead).
@@ -2921,10 +2899,6 @@
     ((or (equal v "ok-skip") (equal v "skip")) (list 'pass 'skip))
     ((or (equal v "skip-bench") (equal v "skip-kvm") (equal v "disabled")) (list 'skip))
     (t (list 'fail))))
-
-;; Count status symbols equal to want.
-(def- tally ((xs (list sym)) (want sym)) -> i64
-  (cond ((null xs) 0) ((eq (car xs) want) (fx+ 1 (tally (cdr xs) want))) (t (tally (cdr xs) want))))
 
 ;; Emit the final verdict and summary; exit 0 only without failures and, under --require-kvm, without any skip
 ;; other than a host CPU feature skip.

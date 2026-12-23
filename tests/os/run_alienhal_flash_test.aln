@@ -10,6 +10,7 @@
 ;;;   6. RAM FsBackend Rules 4, 5, 6, 8 (flush frontier, DevErrClean/Indet covered writes, power-fail, read ECC).
 ;;;   7. Deterministic power-cut injection with arbitrary reordering at write/flush/erase boundaries & fuzz.
 
+(import os_test_helpers :only (ck section sum-sections))
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -22,23 +23,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Helpers
 ;; ---------------------------------------------------------------------------
-
-;; One named check.
-(def- ck ((name str) (okp bool)) -> (pair str bool)
-  (cons name okp))
-
-;; Count failures of checks cs, printing each failing name.
-(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond
-    ((null cs) fails)
-    ((cdr (car cs)) (tally sect (cdr cs) fails))
-    (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs)))) (tally sect (cdr cs) (fx+ fails 1))))))
-
-;; Run one section, print its summary and return (vec checks fails).
-(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
 
 ;; True iff outcome is valid DevOk.
 (def- ok-p ((o ht/DevOutcome)) -> bool
@@ -1170,21 +1154,19 @@
 
 ;; Run all 10 sections and exit non-zero on any failure.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((s1 (test-section-1))
-         (s2 (test-section-2))
-         (s3 (test-section-3))
-         (s4 (test-section-4))
-         (s5 (test-section-5))
-         (s6 (test-section-6))
-         (s7 (test-section-7))
-         (s8 (test-section-8))
-         (s9 (test-section-9))
-         (s10 (test-section-10))
-         (tot (fx+ (at s1 0) (fx+ (at s2 0) (fx+ (at s3 0) (fx+ (at s4 0)
-                   (fx+ (at s5 0) (fx+ (at s6 0) (fx+ (at s7 0) (fx+ (at s8 0)
-                   (fx+ (at s9 0) (at s10 0)))))))))))
-         (fls (fx+ (at s1 1) (fx+ (at s2 1) (fx+ (at s3 1) (fx+ (at s4 1)
-                   (fx+ (at s5 1) (fx+ (at s6 1) (fx+ (at s7 1) (fx+ (at s8 1)
-                   (fx+ (at s9 1) (at s10 1))))))))))))
+  (let* ((summary (sum-sections
+                 (list
+                   (test-section-1)
+                   (test-section-2)
+                   (test-section-3)
+                   (test-section-4)
+                   (test-section-5)
+                   (test-section-6)
+                   (test-section-7)
+                   (test-section-8)
+                   (test-section-9)
+                   (test-section-10))))
+         (tot (at summary 0))
+         (fls (at summary 1)))
     (print (cat "run_alienhal_flash_test: " (str tot) " checks, " (str fls) " failed"))
     (if (fx= fls 0) 0 1)))

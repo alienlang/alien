@@ -1,11 +1,11 @@
 ;;; tests/audio_rt/rnn_vad_test.aln -- Pure (`--caps none --strict-types`) Wave P2-3 unit & 3-backend audit suite:
 ;;;   1. 480-pt real FFT (`nodes_rnn_vad_fft`) `< 1e-5` rel L2 error vs exact `f64` DFT at FloatS16 scale on both
 ;;;      `fused` and `unfused` profiles, plus exact `out[1] == 0.0` when `zero-nyq = t`.
-;;;   2. `TansigApproximated` / `SigmoidApproximated` NaN, `±Inf`, `±8.0`, sign-symmetry, and `tanh` accuracy.
+;;;   2. `TansigApproximated` / `SigmoidApproximated` NaN, `+/-Inf`, `+/-8.0`, sign-symmetry, and `tanh` accuracy.
 ;;;   3. `w7-rnn-vad-program` (`16/24/32/48 kHz`, `fused` + `unfused`) passes `check`, `bounds`, `guards`,
 ;;;      `work`, `program-violations`, `emit_c11`, `emit_wasm` + `wasm_audit`, and `emit_a64` (ELF + Mach-O).
 ;;;   4. `w10b-full-program` (`16/32/48 kHz`, `fused` + `unfused`) passes all checks & 3-backend audits.
-;;;   5. `w7-rnn-vad-program` silence, NaN/`±Inf` resilience, and irregular 128/112 split determinism via `sched`.
+;;;   5. `w7-rnn-vad-program` silence, NaN/`+/-Inf` resilience, and irregular 128/112 split determinism via `sched`.
 ;;; Pure (`--strict-types --caps none -O2`). Returns 0 on pass, else 1-based failing group index.
 (import result :as res)
 (import ml.math_pure :as mp)
@@ -23,10 +23,7 @@
 (import audio_rt.obj_macho :as om)
 (import audio_rt.cert :as cert)
 (import audio_rt.cert_emit :as ce)
-
-;; Repeat f64 `v` `n` times.
-(def- rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
+(import audio_rt_test_helpers :only (first-fail rep-f fabs take-n))
 
 ;; True when `p` passes `check`, `bounds`, `guards`, `work`, and `program-violations`.
 (def- check-ir ((p sc/Program)) -> bool
@@ -90,9 +87,6 @@
                           (f64+ err2 (f64+ (f64* dr dr) (f64* dm dm)))
                           (f64+ ref2 (f64+ (f64* rr rr) (f64* rm rm)))))))))
 
-;; Absolute value in f64.
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Run `fft480-test-program` on `sig` and verify rel L2 error `< 1e-5` (plus exact `0.0` Nyquist when `zero-nyq`).
 (def- check-fft480-one ((sig (list f64)) (sv f64-vec) (fused bool) (zero-nyq bool)) -> bool
   (let* ((p (rvfft/fft480-test-program fused zero-nyq))
@@ -122,7 +116,7 @@
   (let ((e2 (mp/exp (f64* 2.0 x))))
     (f64/ (f64- e2 1.0) (f64+ e2 1.0))))
 
-;; Verify `TansigApproximated` and `SigmoidApproximated` on NaN, `±Inf`, `±8`, `0`, sign symmetry, and `tanh`.
+;; Verify `TansigApproximated` and `SigmoidApproximated` on NaN, `+/-Inf`, `+/-8`, `0`, sign symmetry, and `tanh`.
 (def- check-tansig-one ((fused bool)) -> bool
   (let* ((p (nrv/tansig-test-program fused))
          (s0 (cdr (sc/sched-init p (sc/sched-empty p) 24000)))
@@ -169,10 +163,6 @@
        (check-3be (nrv/w10b-full-program 32000 t) (nrv/w10b-full-program 32000 nil))
        (check-3be (nrv/w10b-full-program 48000 t) (nrv/w10b-full-program 48000 nil))))
 
-;; Take first `n` elements of list `xs`.
-(def- take-n ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
-  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
 ;; Drop first `n` elements of list `xs`.
 (def- drop-n ((xs (list f64)) (n i64)) -> (list f64)
   (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
@@ -218,10 +208,6 @@
          (f64= (f64- p-bad p-bad) 0.0) (not (f64< p-bad 0.0)) (not (f64> p-bad 1.0))
          (f64= p-sil1 0.0)
          (f64= p-voi p-voi-split))))
-
-;; Return 0 when all groups pass, else 1-based failing group index.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; 6. Resampled `W7_rnn_vad` (16k) & `W10b_full` (16k) NaN/Inf resilience, speech->silence->speech,
 ;; and irregular 128-frame split determinism.

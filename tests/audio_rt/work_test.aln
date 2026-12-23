@@ -4,6 +4,7 @@
 
 (import audio_rt.ir :as ir)
 (import audio_rt.work :as wk)
+(import audio_rt_test_helpers :only (first-fail))
 
 ;; The f32 type.
 (def- f32 () -> ir/Ty (ir/TF32))
@@ -120,12 +121,6 @@
         (k1 (ir/make-kernel "b1" 128 1 1 (list 48000) 4 0 0 nil 1000000 nil (list (step-of (ir/SKBlock 1) 1)))))
     (and (= (wk/call-bound k0 t1 128) 130)
          (= (wk/call-bound k1 t1 1152921504606846975) (+ (* 1152921504606846975 3) 4)))))
-
-;; Return the 1-based index of the first false result, or 0 when all are true.
-(def- first-fail ((rs (list bool)) (i i64)) -> i64
-  (cond ((null rs) 0)
-        ((car rs) (first-fail (cdr rs) (fx+ i 1)))
-        (t i)))
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64

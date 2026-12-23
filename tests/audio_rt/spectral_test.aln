@@ -23,9 +23,7 @@
 (import audio_rt.wasm_audit :as wa)
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.obj_macho :as om)
-
-;; Absolute f64 difference.
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(import audio_rt_test_helpers :only (first-fail fabs take-n))
 
 ;; Deterministic test waveform sample `x(i)` for channel `ch`.
 (def- sig-at ((i i64) (ch i64)) -> f64
@@ -130,10 +128,6 @@
 ;; Drop first `k` items of a list.
 (def- drop-n ((xs (list f64)) (k i64)) -> (list f64)
   (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
-
-;; Take first `k` items of a list.
-(def- take-n ((xs (list f64)) (k i64) (acc (list f64))) -> (list f64)
-  (if (or (fx<= k 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
 ;; 2. STFT 50% overlap-add perfect COLA reconstruction (`N = 128`) + `N = 512` 3-backend audits.
 (def- t-stft-ola () -> bool
@@ -317,10 +311,6 @@
     (if (fx>= (fx+ i 1) n)
       (cons (nth 0 (sc/schedout-outs o)) (nth 1 (sc/schedout-outs o)))
       (run-zero-stereo p (sc/schedout-state o) (fx+ i 1) n))))
-
-;; Return 0 when all groups pass, else 1-based failing group index.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Verify hostile invalid inputs to nodes_spectral and nodes_fft fail closed without OOM/NaN/malformed IR.
 (def- t-spectral-hostile-bounds () -> bool

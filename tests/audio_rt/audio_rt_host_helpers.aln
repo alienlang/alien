@@ -1,0 +1,64 @@
+;;; tests/audio_rt/audio_rt_host_helpers.aln -- Shared host-probe and readelf-audit helpers for effectful
+;;; tests/audio_rt suites (not a suite itself). Suites import it as `(import audio_rt_host_helpers :only (...))`
+;;; to resolve the checkout root, locate host tools (qemu-aarch64, compilers, readelf), and scan readelf output.
+
+(module audio_rt_host_helpers
+  (export repo-root find-root-at find-qemu find-tool tok-at first-defined-dynsym)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Resolve repository root: `$ALIEN_AUDIO_RT_ROOT` when set, else the current directory.
+  (def repo-root () -> str (!fs-ro !exec)
+    (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+      (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
+
+  ;; Walk up from `dir` to the first directory containing `marker`, or "." when none does.
+  (def- find-root-up ((dir (? str)) (marker str)) -> str !fs-ro
+    (cond
+      ((or (null dir) (equal dir "")) ".")
+      ((sh/file-p (sh/path-join dir marker)) dir)
+      (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p marker))))))
+
+  ;; Resolve repository root: `$ALIEN_AUDIO_RT_ROOT` when set, else walk up from `dir` to the `marker` file.
+  (def find-root-at ((dir (? str)) (marker str)) -> str (!fs-ro !exec)
+    (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+      (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir marker))))
+
+  ;; Locate `qemu-aarch64` on PATH or `$HOME/bin`.
+  (def find-qemu () -> (? str) (!fs-ro !exec)
+    (let* ((q1 (or (sh/which "qemu-aarch64") ""))
+           (home (or (sh/getenv "HOME") ""))
+           (hq (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
+      (cond
+        ((not (equal q1 "")) q1)
+        ((and (not (equal hq "")) (sh/file-p hq)) hq)
+        (t nil))))
+
+  ;; Resolve a host tool via `command -v`, or nil when it is absent.
+  (def find-tool ((name str)) -> (? str) !exec
+    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+      (if (fx= (at r 0) 0)
+        (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+        nil)))
+
+  ;; Return token `i` of whitespace-split `toks`, or "" when `toks` is shorter.
+  (def tok-at ((toks (list str)) (i i64)) -> str
+    (cond
+      ((null toks) "")
+      ((fx= i 0) (car toks))
+      (t (tok-at (cdr toks) (fx- i 1)))))
+
+  ;; True when `toks` is a `readelf` symbol row (first token is a decimal index like `12:`).
+  (def- dynsym-row-p ((toks (list str))) -> bool
+    (let ((t0 (tok-at toks 0)))
+      (and (fx> (len t0) 1) (s/ends-with t0 ":") (fx>= (byte t0 0) 48) (fx<= (byte t0 0) 57))))
+
+  ;; Return first `readelf --dyn-syms -W` row whose exact `Ndx` column (token 6) is not `UND`, or "".
+  (def first-defined-dynsym ((lines (list str))) -> str
+    (cond
+      ((null lines) "")
+      ((let ((toks (s/split-ws (car lines))))
+         (and (dynsym-row-p toks) (not (equal (tok-at toks 6) "UND"))))
+       (car lines))
+      (t (first-defined-dynsym (cdr lines))))))

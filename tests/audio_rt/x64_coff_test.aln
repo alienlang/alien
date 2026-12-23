@@ -20,6 +20,7 @@
 (import audio_rt.x64_obj_coff_dec :as cd)
 (import audio_rt.emit_x64 :as ex64)
 (import audio_rt.x64_audit :as au)
+(import audio_rt_host_helpers :only (find-tool))
 
 ;; Replace bytes `[off, off + len(patch))` in `bs` with `patch`.
 (def- patch-bytes ((bs str) (off i64) (patch str)) -> str
@@ -570,13 +571,6 @@
             nil)))))))
 
 ;; ---- 4. Optional `lld-link` / `clang --target=x86_64-pc-windows-msvc` Cross-Link Check ----
-
-;; Probe a binary on PATH.
-(def- find-tool ((name str)) -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
-    (if (fx= (at r 0) 0)
-      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
-      nil)))
 
 ;; Cross-link a generated COFF `.obj` via `lld-link` if available, else print `[SKIP]`.
 (def- t-optional-lld-link () -> i64 (!io !fs !fs-ro !exec !try)
