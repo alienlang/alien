@@ -1,0 +1,75 @@
+;;; Shared constructors for repeated Web SDK test plan fragments.
+;;; These build syntax, not browser values: even a repeated operand is still
+;;; evaluated at each position by the host, in the original order.
+
+(module web_sdk_plan_helpers
+  (export await-db try-await try-db try-sync open-writable core-host host-with-exchange
+          insert-note write-note host-option tables-option subscribe-notes prefix-search-notes)
+
+  ;; Delay the operation until the host's error-capturing callback runs.
+  (def- try-call ((wrapper str) (expr any)) -> (list any)
+    `(call (ref ,wrapper) (callback () ((return ,expr)))))
+
+  ;; Preserve synchronous error capture without inserting an await.
+  (def try-sync ((expr any)) -> (list any)
+    (try-call "trySync" expr))
+
+  ;; Await the error-capturing call, not the operation inside its callback.
+  (def try-await ((expr any)) -> (list any)
+    `(await ,(try-call "tryAsync" expr)))
+
+  ;; Keep the name first and leave all other option entries in caller order.
+  (def- named-db-call ((receiver str) (method str) (name any) (entries (list any))) -> (list any)
+    `(call (field (ref ,receiver) ,method) (object (entry "name" ,name) ,@entries)))
+
+  ;; Invoke a named database operation and await its result.
+  (def await-db ((receiver str) (method str) (name any) &rest (entries (list any))) -> (list any)
+    `(await ,(named-db-call receiver method name entries)))
+
+  ;; Capture a named database operation's rejection using the same callback shape.
+  (def try-db ((receiver str) (method str) (name any) &rest (entries (list any))) -> (list any)
+    (try-await (named-db-call receiver method name entries)))
+
+  ;; Put the named host into a database option without changing its position.
+  (def host-option ((host str)) -> (list any)
+    `(entry "host" (ref ,host)))
+
+  ;; Refer to the suite's named schema, evaluated by the host when the call runs.
+  (def tables-option ((schema str)) -> (list any)
+    `(entry "tables" (ref ,schema)))
+
+  ;; Reopen a fixture through the SDK without allowing read-only fallback.
+  (def open-writable ((name str) (profile str) (host str)) -> (list any)
+    (await-db "AlienDBMobile" "open" name `(entry "profile" ,profile)
+      '(entry "requireWritable" (true)) (host-option host)))
+
+  ;; Get the same top five prefix matches from table 1 in the profile fixtures.
+  (def prefix-search-notes ((db str) (query str)) -> (list any)
+    `(call (field (ref ,db) "search")
+       (object (entry "tableId" (big "1")) (entry "query" ,query) (entry "k" (big "5")) (entry "allPrefix" (true)))))
+
+  ;; Subscribe to table 1 with the standard unfiltered notes query.
+  (def subscribe-notes ((db str)) -> (list any)
+    `(call
+       (field
+         (call (field (ref ,db) "subscribe")
+           (object (entry "targetTableIds" (array (big "1"))) (entry "query" (object (entry "tableId" (big "1"))))))
+         (field (ref "Symbol") "asyncIterator"))))
+
+  ;; Specify equal exchange buffer capacities in KiB on a host with explicit modules.
+  (def host-with-exchange ((opfs str) (seed i64) (modules any) (kib i64)) -> (list any)
+    `(call (ref "mkHost") (ref ,opfs) ,seed ,modules
+       (object (entry "reqBufBytes" (mul ,kib 1024)) (entry "respBufBytes" (mul ,kib 1024)))))
+
+  ;; Use the suite's core Wasm fixture for a host with equal exchange buffers.
+  (def core-host ((opfs str) (seed i64) (kib i64)) -> (list any)
+    (host-with-exchange opfs seed '(object (entry "core" (ref "coreWasmMod"))) kib))
+
+  ;; Build one insert into table 1 with both copies of the PK expression intact.
+  (def insert-note ((pk any) (title any) (rank any)) -> (list any)
+    `(object (entry "kind" "insert") (entry "tableId" (big "1"))
+       (entry "row" (object (entry "pk" ,pk) (entry "values" (array ,pk ,title ,rank))))))
+
+  ;; Share the single-note write shape while retaining any explicit write options.
+  (def write-note ((receiver str) (pk any) (title any) (rank any) &rest (options (list any))) -> (list any)
+    `(call (field (ref ,receiver) "write") (array ,(insert-note pk title rank)) ,@options)))

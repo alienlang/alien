@@ -10,6 +10,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
+(import os_kvm_samples :as samples)
 
 ;; Workloads in report order.
 (def- workloads () -> (list str)
@@ -102,57 +103,6 @@
                      "--file" "bench/alien_os/actors.aln" "--out-elf" out))
       out)))
 
-;; One parsed sample: raw cycles and wall nanoseconds keyed by "group workload arm".
-(struct Sample (key str) (group str) (wl str) (arm str) (iters i64) (ops i64) (cycles i64) (ns i64) (sum str))
-
-;; Parses one SAMPLE line, raising on any malformed field.
-(def- parse-sample ((line str) (w (list str))) -> Sample
-  (let* ((ok (= (length w) 10))
-         (iters (if ok (s/parse-uint (nth 5 w)) nil))
-         (ops (if ok (s/parse-uint (nth 6 w)) nil))
-         (cycles (if ok (s/parse-uint (nth 7 w)) nil))
-         (ns (if ok (s/parse-uint (nth 8 w)) nil)))
-    (if (or (null iters) (null ops) (null cycles) (null ns) (< iters 1))
-      (error (cat "malformed VMM line: " line))
-      (make-sample (cat (nth 1 w) " " (nth 2 w) " " (nth 3 w)) (nth 1 w) (nth 2 w) (nth 3 w)
-                   iters ops cycles ns (nth 9 w)))))
-
-;; Accumulated output: metadata, skip reasons, first-seen sample keys and samples by key.
-(struct Parsed (meta map) (skips (list str)) (keys (list str)) (samples map))
-
-;; True when `x` occurs in `xs` (skip reasons repeat once per VMM process).
-(def- has-str ((xs (list str)) (x str)) -> bool
-  (cond
-    ((null xs) nil)
-    ((equal (car xs) x) t)
-    (t (has-str (cdr xs) x))))
-
-;; Adds one sample under its key, remembering first-seen key order.
-(def- add-sample ((p Parsed) (smp Sample)) -> Parsed
-  (let* ((key (Sample-key smp))
-         (prev (get-or (Parsed-samples p) key nil)))
-    (make-parsed (Parsed-meta p) (Parsed-skips p) (if (null prev) (cons key (Parsed-keys p)) (Parsed-keys p))
-                 (put (Parsed-samples p) key (cons smp prev)))))
-
-;; Folds every output line into a Parsed record, rejecting malformed SAMPLE lines (keys stay reversed).
-(def- parse-lines ((lines (list str)) (p Parsed)) -> Parsed
-  (if (null lines)
-    p
-    (let* ((w (s/split-ws (car lines)))
-           (tag (if (pairp w) (car w) "")))
-      (cond
-        ((and (equal tag "META") (>= (length w) 3))
-         (parse-lines (cdr lines) (make-parsed (put (Parsed-meta p) (nth 1 w) (string-join (cddr w) " "))
-                                          (Parsed-skips p) (Parsed-keys p) (Parsed-samples p))))
-        ((equal tag "SKIP")
-         (let ((why (string-join (cdr w) " ")))
-           (parse-lines (cdr lines) (if (has-str (Parsed-skips p) why)
-                                      p
-                                      (make-parsed (Parsed-meta p) (cons why (Parsed-skips p)) (Parsed-keys p)
-                                                   (Parsed-samples p))))))
-        ((equal tag "SAMPLE") (parse-lines (cdr lines) (add-sample p (parse-sample (car lines) w))))
-        (t (parse-lines (cdr lines) p))))))
-
 ;; Optional Layer-2 ACR arms run between VMM processes: binary, taskset, arms and rounds per process.
 (struct AcrPlan (acr str) (taskset str) (arms (list AcrArm)) (rounds i64))
 
@@ -163,17 +113,17 @@
 
 ;; Keep stderr live and always reap the bounded child. Runtime proc-wait drains unread stdout
 ;; while the child runs, even after proc-read-line fails on an oversized line.
-(def- run-vmm ((argv (list str)) (p Parsed)) -> Parsed (!fs-ro !exec !try)
+(def- run-vmm ((argv (list str)) (p samples/Parsed)) -> samples/Parsed (!fs-ro !exec !try)
   (let* ((timeout (or (sh/sys-which "timeout") (error "timeout not found")))
          (h (proc-spawn (append (list timeout "-k" "2" "--" "7200") argv)))
          (result (xa-try (lambda () -> (list str) (proc-write h nil) (read-vmm h nil))))
          (rc (proc-wait h)))
     (cond ((eq (at result 0) 'err) (error "KVM multi-domain output:" (at result 1)))
           ((not (= rc 0)) (error "KVM multi-domain subprocess exited" rc))
-          (t (parse-lines (at result 1) p)))))
+          (t (samples/parse-lines (at result 1) p t)))))
 
 ;; Interleave independent VMM processes with the Layer-2 arm rounds.
-(def- run-procs ((argv (list str)) (procs i64) (k i64) (plan (? AcrPlan)) (p Parsed)) -> Parsed (!fs-ro !exec !io !try)
+(def- run-procs ((argv (list str)) (procs i64) (k i64) (plan (? AcrPlan)) (p samples/Parsed)) -> samples/Parsed (!fs-ro !exec !io !try)
   (if (>= k procs)
     p
     (let* ((_ (print-err (cat "KVM multi-domain VMM " (str (+ k 1)) "/" (str procs))))
@@ -225,7 +175,7 @@
                        (str cpu0)))))
 
 ;; Runs one ACR sample pinned with taskset and converts its "ns digest" line into a Sample.
-(def- acr-sample ((acr str) (taskset str) (a AcrArm) (round i64)) -> Sample (!fs-ro !exec !io)
+(def- acr-sample ((acr str) (taskset str) (a AcrArm) (round i64)) -> samples/Sample (!fs-ro !exec !io)
   (let* ((out (run 600 (list taskset "-c" (AcrArm-cpus a) "/usr/bin/env" "-i" "LC_ALL=C"
                              (cat "ALIEN_ACR_WORKERS=" (str (AcrArm-workers a))) acr (AcrArm-mode a)
                              (str (AcrArm-n a)))))
@@ -234,12 +184,12 @@
          (digest (if (= (length w) 2) (s/parse-uint (cadr w)) nil)))
     (if (or (null ns) (null digest) (not (= digest (AcrArm-n a))))
       (error (cat "ACR arm " (AcrArm-arm a) " returned " out))
-      (make-sample (cat "acr " (AcrArm-wl a) " " (AcrArm-arm a)) "acr" (AcrArm-wl a) (AcrArm-arm a)
+      (samples/make-sample (cat "acr " (AcrArm-wl a) " " (AcrArm-arm a)) "acr" (AcrArm-wl a) (AcrArm-arm a)
                    (AcrArm-n a) 2 ns ns (str digest)))))
 
 ;; Runs ACR rounds `round`..`end`-1, rotating the arm order each round.
-(def- run-acr ((acr str) (taskset str) (arms (list AcrArm)) (round i64) (end i64) (p Parsed))
-  -> Parsed (!fs-ro !exec !io)
+(def- run-acr ((acr str) (taskset str) (arms (list AcrArm)) (round i64) (end i64) (p samples/Parsed))
+  -> samples/Parsed (!fs-ro !exec !io)
   (if (>= round end)
     p
     (let* ((k (length arms))
@@ -248,20 +198,14 @@
       (run-acr acr taskset arms (+ round 1) end p2))))
 
 ;; One round of ACR arms.
-(def- run-acr-arms ((acr str) (taskset str) (arms (list AcrArm)) (round i64) (p Parsed)) -> Parsed (!fs-ro !exec !io)
+(def- run-acr-arms ((acr str) (taskset str) (arms (list AcrArm)) (round i64) (p samples/Parsed)) -> samples/Parsed (!fs-ro !exec !io)
   (if (null arms)
     p
-    (run-acr-arms acr taskset (cdr arms) round (add-sample p (acr-sample acr taskset (car arms) round)))))
+    (run-acr-arms acr taskset (cdr arms) round (samples/add-sample p (acr-sample acr taskset (car arms) round)))))
 
 ;; Summary of one arm: medians per iteration in TSC cycles and nanoseconds.
 (struct Summary (group str) (wl str) (arm str) (iters i64) (ops i64) (rounds i64)
   (cyc f64) (ns f64) (min-cyc f64) (wall-ns f64) (sum str) (raw (list i64)))
-
-;; Raw per-sample values (wall-ns when `wall` is set), oldest first.
-(def- sample-vals ((xs (list Sample)) (wall bool) (acc (list i64))) -> (list i64)
-  (if (null xs)
-    acc
-    (sample-vals (cdr xs) wall (cons (if wall (Sample-ns (car xs)) (Sample-cycles (car xs))) acc))))
 
 ;; Converts wall-clock nanoseconds to TSC cycles at `khz`.
 (def- ns-to-cycles ((xs (list i64)) (khz i64) (acc (list i64))) -> (list i64)
@@ -270,17 +214,17 @@
 ;; Reduces the samples of one key to per-iteration medians; guest cycles use the guest TSC rate, others
 ;; the host rate. ACR samples are wall-clock: their cycle fields (median, minimum, raw) are converted from
 ;; ns at the host rate so every cycle field of a summary has the same unit.
-(def- summarize ((xs (list Sample)) (gkhz i64) (hkhz i64)) -> Summary
+(def- summarize ((xs (list samples/Sample)) (gkhz i64) (hkhz i64)) -> Summary
   (let* ((x (car xs))
-         (iters (f64 (Sample-iters x)))
-         (khz (if (equal (Sample-group x) "guest") gkhz hkhz))
-         (acr (equal (Sample-group x) "acr"))
-         (cycles (if acr (ns-to-cycles (sample-vals xs nil nil) khz nil) (sample-vals xs nil nil)))
-         (wall (f64/ (f64 (s/median-i64 (sample-vals xs t nil))) iters))
+         (iters (f64 (samples/sample-iters x)))
+         (khz (if (equal (samples/sample-group x) "guest") gkhz hkhz))
+         (acr (equal (samples/sample-group x) "acr"))
+         (cycles (if acr (ns-to-cycles (samples/sample-vals xs nil nil) khz nil) (samples/sample-vals xs nil nil)))
+         (wall (f64/ (f64 (s/median-i64 (samples/sample-vals xs t nil))) iters))
          (med (f64/ (f64 (s/median-i64 cycles)) iters)))
-    (make-summary (Sample-group x) (Sample-wl x) (Sample-arm x) (Sample-iters x) (Sample-ops x) (length xs)
+    (make-summary (samples/sample-group x) (samples/sample-wl x) (samples/sample-arm x) (samples/sample-iters x) (samples/sample-ops x) (length xs)
                   med (if acr wall (f64/ (f64* med 1000000.0) (f64 khz)))
-                  (f64/ (f64 (s/min-i64 cycles)) iters) wall (Sample-sum x) cycles)))
+                  (f64/ (f64 (s/min-i64 cycles)) iters) wall (samples/sample-sum x) cycles)))
 
 ;; Summarizes every sample key in first-seen order.
 (def- summarize-all ((keys (list str)) (samples map) (gkhz i64) (hkhz i64) (acc (list Summary))) -> (list Summary)
@@ -309,10 +253,10 @@
         (t (check-sums (cdr sums) samples (put seen k (Summary-sum x))))))))
 
 ;; True when every sample carries checksum `sum`.
-(def- same-sum-p ((xs (list Sample)) (sum str)) -> bool
+(def- same-sum-p ((xs (list samples/Sample)) (sum str)) -> bool
   (cond
     ((null xs) t)
-    ((not (equal (Sample-sum (car xs)) sum)) nil)
+    ((not (equal (samples/sample-sum (car xs)) sum)) nil)
     (t (same-sum-p (cdr xs) sum))))
 
 ;; Finds the summary for one group/workload/arm, or nil when that arm did not run.
@@ -328,7 +272,7 @@
 (def- in-group ((sums (list Summary)) (group str) (wls (? (list str))) (acc (list Summary))) -> (list Summary)
   (cond
     ((null sums) (reverse acc))
-    ((and (equal (Summary-group (car sums)) group) (or (null wls) (has-str wls (Summary-wl (car sums)))))
+    ((and (equal (Summary-group (car sums)) group) (or (null wls) (member (Summary-wl (car sums)) wls)))
      (in-group (cdr sums) group wls (cons (car sums) acc)))
     (t (in-group (cdr sums) group wls acc))))
 
@@ -444,17 +388,13 @@
                       (append (plain-rows (in-group sums "linux" nil nil) nil) (plain-rows (in-group sums "acr" nil nil) nil))))
   nil)
 
-;; Builds a JSON object from a flat key/value list.
-(def- jobj ((kvs (list any)) (m map)) -> map
-  (if (pairp kvs) (jobj (cddr kvs) (put m (car kvs) (cadr kvs))) m))
-
 ;; Rounds to 0.01 for stable diffs.
 (def- r2 ((v f64)) -> f64
   (f64/ (f64 (int (f64+ (f64* v 100.0) 0.5))) 100.0))
 
 ;; JSON object for one arm summary.
 (def- summary-json ((x Summary)) -> map
-  (jobj (list "workload" (Summary-wl x)
+  (samples/jobj (list "workload" (Summary-wl x)
               "arm" (Summary-arm x)
               "iters_per_sample" (Summary-iters x)
               "ops_per_iter" (Summary-ops x)
@@ -472,14 +412,14 @@
   (if (null xs) (apply vec (reverse acc)) (group-json (cdr xs) (cons (summary-json (car xs)) acc))))
 
 ;; Full machine-readable result document.
-(def- result-json ((p Parsed) (sums (list Summary)) (rounds i64) (iters i64)) -> map
-  (jobj (list "schema" "alien-os-kvm-md-bench/1"
+(def- result-json ((p samples/Parsed) (sums (list Summary)) (rounds i64) (iters i64)) -> map
+  (samples/jobj (list "schema" "alien-os-kvm-md-bench/1"
               "harness" "bench/alien_os/run_kvm_md_bench.aln + bench/alien_os/kvm_md/"
               "rounds" rounds
               "base_iters" iters
               "units" "TSC cycles and ns per iteration; ns = cycles * 1e6 / meta.tsc_khz (KVM_GET_TSC_KHZ; host groups use meta.host_tsc_khz only if it differs by more than 0.5%); acr is wall clock"
-              "meta" (Parsed-meta p)
-              "skips" (apply vec (Parsed-skips p))
+              "meta" (samples/parsed-meta p)
+              "skips" (apply vec (samples/parsed-skips p))
               "guest" (group-json (in-group sums "guest" nil nil) nil)
               "sip" (group-json (in-group sums "sip" nil nil) nil)
               "acr" (group-json (in-group sums "acr" nil nil) nil)
@@ -536,7 +476,7 @@
            (svg-rows sums (cdr wls) (+ y 80))))))
 
 ;; Theme-aware chart comparing AlienOS, bare-metal C, the floor and host Linux per workload (log scale).
-(def- chart-svg ((p Parsed) (sums (list Summary)) (rounds i64) (procs str)) -> str
+(def- chart-svg ((p samples/Parsed) (sums (list Summary)) (rounds i64) (procs str)) -> str
   (let ((h (+ 96 (* 80 (length (workloads))))))
     (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 860 " (str h) "\" width=\"860\" height=\"" (str h)
          "\" role=\"img\" aria-labelledby=\"title desc\">\n"
@@ -552,13 +492,13 @@
          "  </style>\n"
          "  <rect class=\"bg\" x=\"1\" y=\"1\" width=\"858\" height=\"" (str (- h 2)) "\" rx=\"10\"/>\n"
          (svg-text "title" 24 30 nil "AlienOS hardware-MMU microkernel in /dev/kvm vs bare-metal C -O3 vs Linux")
-         (svg-text "muted" 24 48 nil (cat (get-or (Parsed-meta p) "cpu_model" "?") " | pinned CPUs "
-                                           (get-or (Parsed-meta p) "cpu0" "?") "," (get-or (Parsed-meta p) "cpu1" "?")
+         (svg-text "muted" 24 48 nil (cat (get-or (samples/parsed-meta p) "cpu_model" "?") " | pinned CPUs "
+                                           (get-or (samples/parsed-meta p) "cpu0" "?") "," (get-or (samples/parsed-meta p) "cpu1" "?")
                                            " | medians of " procs " processes x " (str rounds)
                                            " rounds | log scale 10 ns to 1 ms, lower is better"))
          (svg-rows sums (workloads) 60)
          (svg-text "muted" 24 (- h 12) nil
-                   (if (equal (get-or (Parsed-meta p) "host_is_vm" "0") "1")
+                   (if (equal (get-or (samples/parsed-meta p) "host_is_vm" "0") "1")
                      "Host is itself a KVM guest: the AlienOS/C VM is nested, so MMIO and IPI exits cross two hypervisors. Method: bench/alien_os/kvm_md/."
                      "Method, probes and raw samples: bench/alien_os/kvm_md/ and bench/alien_os/results/kvm_md_results.json."))
          "</svg>\n")))
@@ -577,8 +517,8 @@
     (t (count-prefix (cdr keys) pfx n))))
 
 ;; Prints the environment line and the correctness-probe summary.
-(def- print-header ((p Parsed) (khz i64) (cpu0 i64) (cpu1 i64) (procs i64) (rounds i64) (iters i64)) -> nil !io
-  (let ((m (Parsed-meta p)))
+(def- print-header ((p samples/Parsed) (khz i64) (cpu0 i64) (cpu1 i64) (procs i64) (rounds i64) (iters i64)) -> nil !io
+  (let ((m (samples/parsed-meta p)))
     (print (cat "CPU " (get-or m "cpu_model" "?") ", pinned cpus " (str cpu0) "," (str cpu1) ", guest TSC " (str khz)
                 " kHz, host is a VM: " (get-or m "host_is_vm" "?") ", guest PCID/INVPCID/SMEP: "
                 (get-or m "guest_pcid" "-") "/" (get-or m "guest_invpcid" "-") "/" (get-or m "guest_smep" "-")))
@@ -601,17 +541,17 @@
          (procs (or (s/parse-pos-int (sh/getenv-or "ALIEN_KVM_MD_PROCS" "3")) 3))
          (_ (if (and acr (null taskset)) (print "[SKIP] AlienOS Layer-2 ACR arms: taskset not found")))
          (plan (if (and acr taskset) (make-acrplan acr taskset (acr-arms iters cpu0 cpu1) rounds) nil))
-         (p1 (run-procs argv procs 0 plan (make-parsed (map) nil nil (map))))
-         (gkhz (s/parse-pos-int (get-or (Parsed-meta p1) "tsc_khz" "")))
-         (hcal (s/parse-pos-int (get-or (Parsed-meta p1) "host_tsc_khz" "")))
+         (p1 (run-procs argv procs 0 plan (samples/make-parsed (map) nil nil (map))))
+         (gkhz (s/parse-pos-int (get-or (samples/parsed-meta p1) "tsc_khz" "")))
+         (hcal (s/parse-pos-int (get-or (samples/parsed-meta p1) "host_tsc_khz" "")))
          (_ (if (or (null gkhz) (null hcal)) (error "VMM did not report its TSC rates")))
          ;; KVM_GET_TSC_KHZ is exact; the 50 ms host calibration only replaces it if the rates really differ.
          (hkhz (if (< (if (< hcal gkhz) (- gkhz hcal) (- hcal gkhz)) (/ gkhz 200)) gkhz hcal))
-         (p (make-parsed (put (Parsed-meta p1) "processes" (str procs)) (reverse (Parsed-skips p1))
-                         (reverse (Parsed-keys p1)) (Parsed-samples p1)))
-         (sums (summarize-all (Parsed-keys p) (Parsed-samples p) gkhz hkhz nil)))
-    (check-sums sums (Parsed-samples p) (map))
-    (print-skips (Parsed-skips p))
+         (p (samples/make-parsed (put (samples/parsed-meta p1) "processes" (str procs)) (reverse (samples/parsed-skips p1))
+                         (reverse (samples/parsed-keys p1)) (samples/parsed-samples p1)))
+         (sums (summarize-all (samples/parsed-keys p) (samples/parsed-samples p) gkhz hkhz nil)))
+    (check-sums sums (samples/parsed-samples p) (map))
+    (print-skips (samples/parsed-skips p))
     (print-header p gkhz cpu0 cpu1 procs rounds iters)
     (print-tables sums)
     (if out

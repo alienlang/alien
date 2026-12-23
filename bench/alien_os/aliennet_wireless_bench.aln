@@ -7,6 +7,9 @@
 ;;; T3-HW-WLAN, T3-HW-BLE, and T3-HW-WWAN, writing bench/alien_os/aliennet_wireless_results.json.
 ;;; Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Section 8.2.
 
+(import os_bench_stats :as stats)
+(import os_bench_collect :as timing)
+(import os_bench_artifacts :as art)
 (import result :as res)
 (import sjson :as json)
 (import str :as s)
@@ -32,36 +35,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 1. Sorting, Percentiles & Byte Construction Helpers
 ;; ---------------------------------------------------------------------------
-
-;; Insert an f64 value into an ascending sorted list.
-(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
-  (cond
-    ((null xs) (list x))
-    ((not (f64> x (car xs))) (cons x xs))
-    (t (cons (car xs) (insert-f64 x (cdr xs))))))
-
-;; Insertion-sort a list of f64 samples in ascending order.
-(def- sort-f64-loop ((xs (list f64)) (acc (list f64))) -> (list f64)
-  (if (null xs) acc (sort-f64-loop (cdr xs) (insert-f64 (car xs) acc))))
-
-;; Return a sorted copy of a list of f64 samples.
-(def- sort-f64 ((xs (list f64))) -> (list f64)
-  (sort-f64-loop xs nil))
-
-;; Return the element at 0-based index idx in a non-empty f64 list.
-(def- nth-f64 ((xs (list f64)) (idx i64)) -> f64
-  (if (or (fx<= idx 0) (null (cdr xs))) (car xs) (nth-f64 (cdr xs) (fx- idx 1))))
-
-;; Compute nearest-rank percentile pct (0..100) from a sorted non-empty f64 list.
-(def- percentile-f64 ((sorted (list f64)) (pct i64)) -> f64
-  (let* ((n (length sorted))
-         (raw (fx/ (fx* n pct) 100))
-         (idx (cond ((fx< raw 0) 0) ((fx>= raw n) (fx- n 1)) (t raw))))
-    (nth-f64 sorted idx)))
-
-;; Round an f64 to 2 decimal places for stable JSON serialization.
-(def- round2 ((x f64)) -> f64
-  (f64/ (f64 (int (f64+ (f64* x 100.0) 0.5))) 100.0))
 
 ;; Coerce a decoded JSON number (fixnum or f64) to f64.
 (def- as-f64 ((v any)) -> f64
@@ -109,11 +82,11 @@
 (def- make-bench-entry ((id str) (label str) (group str) (path-kind str)
                         (warmup i64) (batches i64) (iters i64)
                         (samples (list f64)) (checksum i64)) -> map
-  (let* ((sorted (sort-f64 samples))
-         (p50 (round2 (percentile-f64 sorted 50)))
-         (p99 (round2 (percentile-f64 sorted 99)))
-         (mn (round2 (car sorted)))
-         (mx (round2 (nth-f64 sorted (fx- (length sorted) 1)))))
+  (let* ((sorted (stats/sort-batches samples))
+         (p50 (stats/round2 (stats/percentile-f64 sorted 50)))
+         (p99 (stats/round2 (stats/percentile-f64 sorted 99)))
+         (mn (stats/round2 (car sorted)))
+         (mx (stats/round2 (stats/nth-f64 sorted (fx- (length sorted) 1)))))
     (map "id" id
          "label" label
          "group" group
@@ -146,6 +119,17 @@
 ;; 2. Decision Kernel Root Microbenchmarks (100,000 samples, accept & reject)
 ;; ---------------------------------------------------------------------------
 
+;; Define one decision benchmark with a direct warmup call and the corresponding collector.
+(defmacro def-decision-bench (name loop-fn collect-fn id label mismatch)
+  `(def- ,name ((accept-p bool)) -> map !io
+     (let* ((warm (,loop-fn 1000 accept-p 0))
+            (want-w (if accept-p 1000 0))
+            (res (,collect-fn 100 1000 accept-p nil 0))
+            (tag (if accept-p "accept" "reject")))
+       (if (not (fx= warm want-w)) (error (cat ,mismatch tag)))
+       (make-bench-entry (cat ,id tag) (cat ,label " (" tag ")")
+                         "decision_kernel" tag 1000 100 1000 (car res) (cdr res)))))
+
 ;; Run n iterations of os-wl-wifi-auth-ok on an accept (accept-p=t) or reject tuple.
 (def- loop-wifi-auth ((i i64) (accept-p bool) (acc i64)) -> i64
   (if (fx<= i 0)
@@ -156,25 +140,11 @@
       (loop-wifi-auth (fx- i 1) accept-p (fx+ acc (if ok 1 0))))))
 
 ;; Collect batch timings for os-wl-wifi-auth-ok.
-(def- collect-wifi-auth ((rem i64) (iters i64) (accept-p bool)
-                         (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           (c (loop-wifi-auth iters accept-p 0))
-           (dt (fx- (sys-time-ns) t0))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-wifi-auth (fx- rem 1) iters accept-p (cons ns-op samples) (fx+ chk c)))))
+(timing/def-batch-collector collect-wifi-auth ((accept-p bool)) (accept-p) iters (loop-wifi-auth iters accept-p 0))
 
 ;; Benchmark os-wl-wifi-auth-ok with 1,000 warmup and 100 x 1,000 = 100,000 samples.
-(def- bench-wifi-auth ((accept-p bool)) -> map !io
-  (let* ((warm (loop-wifi-auth 1000 accept-p 0))
-         (want-w (if accept-p 1000 0))
-         (res (collect-wifi-auth 100 1000 accept-p nil 0))
-         (tag (if accept-p "accept" "reject")))
-    (if (not (fx= warm want-w)) (error (cat "wifi-auth warmup mismatch: " tag)))
-    (make-bench-entry (cat "os_wl_wifi_auth_ok_" tag) (cat "os-wl-wifi-auth-ok (" tag ")")
-                      "decision_kernel" tag 1000 100 1000 (car res) (cdr res))))
+(def-decision-bench bench-wifi-auth loop-wifi-auth collect-wifi-auth
+  "os_wl_wifi_auth_ok_" "os-wl-wifi-auth-ok" "wifi-auth warmup mismatch: ")
 
 ;; Run n iterations of os-wl-eapol-rx-ok on a PTK-M3 accept or replay-reject tuple.
 (def- loop-eapol-rx ((i i64) (accept-p bool) (acc i64)) -> i64
@@ -186,25 +156,11 @@
       (loop-eapol-rx (fx- i 1) accept-p (fx+ acc (if ok 1 0))))))
 
 ;; Collect batch timings for os-wl-eapol-rx-ok.
-(def- collect-eapol-rx ((rem i64) (iters i64) (accept-p bool)
-                        (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           (c (loop-eapol-rx iters accept-p 0))
-           (dt (fx- (sys-time-ns) t0))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-eapol-rx (fx- rem 1) iters accept-p (cons ns-op samples) (fx+ chk c)))))
+(timing/def-batch-collector collect-eapol-rx ((accept-p bool)) (accept-p) iters (loop-eapol-rx iters accept-p 0))
 
 ;; Benchmark os-wl-eapol-rx-ok with 1,000 warmup and 100 x 1,000 = 100,000 samples.
-(def- bench-eapol-rx ((accept-p bool)) -> map !io
-  (let* ((warm (loop-eapol-rx 1000 accept-p 0))
-         (want-w (if accept-p 1000 0))
-         (res (collect-eapol-rx 100 1000 accept-p nil 0))
-         (tag (if accept-p "accept" "reject")))
-    (if (not (fx= warm want-w)) (error (cat "eapol-rx warmup mismatch: " tag)))
-    (make-bench-entry (cat "os_wl_eapol_rx_ok_" tag) (cat "os-wl-eapol-rx-ok (" tag ")")
-                      "decision_kernel" tag 1000 100 1000 (car res) (cdr res))))
+(def-decision-bench bench-eapol-rx loop-eapol-rx collect-eapol-rx
+  "os_wl_eapol_rx_ok_" "os-wl-eapol-rx-ok" "eapol-rx warmup mismatch: ")
 
 ;; Run n iterations of os-wl-ble-att-ok on an accept or provenance-reject tuple.
 (def- loop-ble-att ((i i64) (accept-p bool) (acc i64)) -> i64
@@ -220,25 +176,11 @@
       (loop-ble-att (fx- i 1) accept-p (fx+ acc (if ok 1 0))))))
 
 ;; Collect batch timings for os-wl-ble-att-ok.
-(def- collect-ble-att ((rem i64) (iters i64) (accept-p bool)
-                       (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           (c (loop-ble-att iters accept-p 0))
-           (dt (fx- (sys-time-ns) t0))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-ble-att (fx- rem 1) iters accept-p (cons ns-op samples) (fx+ chk c)))))
+(timing/def-batch-collector collect-ble-att ((accept-p bool)) (accept-p) iters (loop-ble-att iters accept-p 0))
 
 ;; Benchmark os-wl-ble-att-ok with 1,000 warmup and 100 x 1,000 = 100,000 samples.
-(def- bench-ble-att ((accept-p bool)) -> map !io
-  (let* ((warm (loop-ble-att 1000 accept-p 0))
-         (want-w (if accept-p 1000 0))
-         (res (collect-ble-att 100 1000 accept-p nil 0))
-         (tag (if accept-p "accept" "reject")))
-    (if (not (fx= warm want-w)) (error (cat "ble-att warmup mismatch: " tag)))
-    (make-bench-entry (cat "os_wl_ble_att_ok_" tag) (cat "os-wl-ble-att-ok (" tag ")")
-                      "decision_kernel" tag 1000 100 1000 (car res) (cdr res))))
+(def-decision-bench bench-ble-att loop-ble-att collect-ble-att
+  "os_wl_ble_att_ok_" "os-wl-ble-att-ok" "ble-att warmup mismatch: ")
 
 ;; Run n iterations of os-wl-wpan-rx-ok on an accept or replay-reject tuple.
 (def- loop-wpan-rx ((i i64) (accept-p bool) (acc i64)) -> i64
@@ -250,25 +192,11 @@
       (loop-wpan-rx (fx- i 1) accept-p (fx+ acc (if ok 1 0))))))
 
 ;; Collect batch timings for os-wl-wpan-rx-ok.
-(def- collect-wpan-rx ((rem i64) (iters i64) (accept-p bool)
-                       (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           (c (loop-wpan-rx iters accept-p 0))
-           (dt (fx- (sys-time-ns) t0))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-wpan-rx (fx- rem 1) iters accept-p (cons ns-op samples) (fx+ chk c)))))
+(timing/def-batch-collector collect-wpan-rx ((accept-p bool)) (accept-p) iters (loop-wpan-rx iters accept-p 0))
 
 ;; Benchmark os-wl-wpan-rx-ok with 1,000 warmup and 100 x 1,000 = 100,000 samples.
-(def- bench-wpan-rx ((accept-p bool)) -> map !io
-  (let* ((warm (loop-wpan-rx 1000 accept-p 0))
-         (want-w (if accept-p 1000 0))
-         (res (collect-wpan-rx 100 1000 accept-p nil 0))
-         (tag (if accept-p "accept" "reject")))
-    (if (not (fx= warm want-w)) (error (cat "wpan-rx warmup mismatch: " tag)))
-    (make-bench-entry (cat "os_wl_wpan_rx_ok_" tag) (cat "os-wl-wpan-rx-ok (" tag ")")
-                      "decision_kernel" tag 1000 100 1000 (car res) (cdr res))))
+(def-decision-bench bench-wpan-rx loop-wpan-rx collect-wpan-rx
+  "os_wl_wpan_rx_ok_" "os-wl-wpan-rx-ok" "wpan-rx warmup mismatch: ")
 
 ;; Run n iterations of os-wl-wwan-pdn-ok on a HOME accept or roaming-no-consent reject tuple.
 (def- loop-wwan-pdn ((i i64) (accept-p bool) (acc i64)) -> i64
@@ -280,25 +208,11 @@
       (loop-wwan-pdn (fx- i 1) accept-p (fx+ acc (if ok 1 0))))))
 
 ;; Collect batch timings for os-wl-wwan-pdn-ok.
-(def- collect-wwan-pdn ((rem i64) (iters i64) (accept-p bool)
-                        (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           (c (loop-wwan-pdn iters accept-p 0))
-           (dt (fx- (sys-time-ns) t0))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-wwan-pdn (fx- rem 1) iters accept-p (cons ns-op samples) (fx+ chk c)))))
+(timing/def-batch-collector collect-wwan-pdn ((accept-p bool)) (accept-p) iters (loop-wwan-pdn iters accept-p 0))
 
 ;; Benchmark os-wl-wwan-pdn-ok with 1,000 warmup and 100 x 1,000 = 100,000 samples.
-(def- bench-wwan-pdn ((accept-p bool)) -> map !io
-  (let* ((warm (loop-wwan-pdn 1000 accept-p 0))
-         (want-w (if accept-p 1000 0))
-         (res (collect-wwan-pdn 100 1000 accept-p nil 0))
-         (tag (if accept-p "accept" "reject")))
-    (if (not (fx= warm want-w)) (error (cat "wwan-pdn warmup mismatch: " tag)))
-    (make-bench-entry (cat "os_wl_wwan_pdn_ok_" tag) (cat "os-wl-wwan-pdn-ok (" tag ")")
-                      "decision_kernel" tag 1000 100 1000 (car res) (cdr res))))
+(def-decision-bench bench-wwan-pdn loop-wwan-pdn collect-wwan-pdn
+  "os_wl_wwan_pdn_ok_" "os-wl-wwan-pdn-ok" "wwan-pdn warmup mismatch: ")
 
 ;; Run n iterations of os-wl-tx-emit-ok on a DATA accept or link-down reject tuple.
 (def- loop-tx-emit ((i i64) (accept-p bool) (acc i64)) -> i64
@@ -310,25 +224,11 @@
       (loop-tx-emit (fx- i 1) accept-p (fx+ acc (if ok 1 0))))))
 
 ;; Collect batch timings for os-wl-tx-emit-ok.
-(def- collect-tx-emit ((rem i64) (iters i64) (accept-p bool)
-                       (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           (c (loop-tx-emit iters accept-p 0))
-           (dt (fx- (sys-time-ns) t0))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-tx-emit (fx- rem 1) iters accept-p (cons ns-op samples) (fx+ chk c)))))
+(timing/def-batch-collector collect-tx-emit ((accept-p bool)) (accept-p) iters (loop-tx-emit iters accept-p 0))
 
 ;; Benchmark os-wl-tx-emit-ok with 1,000 warmup and 100 x 1,000 = 100,000 samples.
-(def- bench-tx-emit ((accept-p bool)) -> map !io
-  (let* ((warm (loop-tx-emit 1000 accept-p 0))
-         (want-w (if accept-p 1000 0))
-         (res (collect-tx-emit 100 1000 accept-p nil 0))
-         (tag (if accept-p "accept" "reject")))
-    (if (not (fx= warm want-w)) (error (cat "tx-emit warmup mismatch: " tag)))
-    (make-bench-entry (cat "os_wl_tx_emit_ok_" tag) (cat "os-wl-tx-emit-ok (" tag ")")
-                      "decision_kernel" tag 1000 100 1000 (car res) (cdr res))))
+(def-decision-bench bench-tx-emit loop-tx-emit collect-tx-emit
+  "os_wl_tx_emit_ok_" "os-wl-tx-emit-ok" "tx-emit warmup mismatch: ")
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Pure Sans-I/O Wireless Codecs (10,000 samples, pre-validated)
@@ -354,16 +254,9 @@
       (loop-wpa3-m3 (fx- i 1) wire n out (fx+ acc cls)))))
 
 ;; Collect batch timings for WPA3 EAPOL-Key M3 parse + classify, reusing out across all batches.
-(def- collect-wpa3-m3 ((rem i64) (iters i64) (wire &u8-vec) (n i64) (out !u8-vec)
-                       (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           ((out !u8-vec) (loop-wpa3-m3 iters wire n out 0))
-           (dt (fx- (sys-time-ns) t0))
-           (c (u8-vec-u56-at out 168))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-wpa3-m3 (fx- rem 1) iters wire n out (cons ns-op samples) (fx+ chk c)))))
+(timing/def-affine-batch-collector collect-wpa3-m3
+  ((wire &u8-vec) (n i64) (out !u8-vec)) (wire n out) iters
+  () out (loop-wpa3-m3 iters wire n out 0) 168)
 
 ;; Pre-validate and benchmark IEEE 802.11-2020 SAE-H2E EAPOL-Key M3 parse and classify.
 (def- bench-wpa3-m3 () -> map !io
@@ -441,17 +334,9 @@
       (loop-ble-gatt (fx- i 1) pdu256 fbuf reasm (fx+ acc n)))))
 
 ;; Collect batch timings for BLE GATT 256 B fragment + HCI reassembly, reusing reasm across batches.
-(def- collect-ble-gatt ((rem i64) (iters i64) (pdu256 &u8-vec) (reasm !u8-vec)
-                        (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* (((fbuf !u8-vec) (u8-vec-make (gatt/BLE-FRAG-BUF-BYTES) 0))
-           (t0 (sys-time-ns))
-           ((reasm !u8-vec) (loop-ble-gatt iters pdu256 fbuf reasm 0))
-           (dt (fx- (sys-time-ns) t0))
-           (c (u8-vec-u56-at reasm 528))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-ble-gatt (fx- rem 1) iters pdu256 reasm (cons ns-op samples) (fx+ chk c)))))
+(timing/def-affine-batch-collector collect-ble-gatt
+  ((pdu256 &u8-vec) (reasm !u8-vec)) (pdu256 reasm) iters
+  (((fbuf !u8-vec) (u8-vec-make (gatt/BLE-FRAG-BUF-BYTES) 0))) reasm (loop-ble-gatt iters pdu256 fbuf reasm 0) 528)
 
 ;; Pre-validate and benchmark 256 B ATT PDU L2CAP fragmentation + arrival-order HCI reassembly.
 (def- bench-ble-gatt () -> map !io
@@ -572,18 +457,9 @@
     (wpan/wpan-6lo-ingest-frag-buf! t2 meta p3 0 (u8-vec-len p3) 1000)))
 
 ;; Collect batch timings for 1,280 B WPAN IPHC + 12-fragment reassembly, reusing tbl across batches.
-(def- collect-wpan-12frag ((rem i64) (iters i64) (tbl !u8-vec)
-                           (meta &u8-vec) (fpack &u8-vec) (flens &u8-vec)
-                           (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           ((tbl !u8-vec) (loop-wpan-12frag iters tbl meta fpack flens 0))
-           (dt (fx- (sys-time-ns) t0))
-           (c (u8-vec-u56-at tbl 6920))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-wpan-12frag (fx- rem 1) iters tbl meta fpack flens
-                           (cons ns-op samples) (fx+ chk c)))))
+(timing/def-affine-batch-collector collect-wpan-12frag
+  ((tbl !u8-vec) (meta &u8-vec) (fpack &u8-vec) (flens &u8-vec)) (tbl meta fpack flens) iters
+  () tbl (loop-wpan-12frag iters tbl meta fpack flens 0) 6920)
 
 ;; Pre-validate and benchmark 1,280 B WPAN IPHC + 12-frag reassembly (1 slot or 4 slots).
 (def- bench-wpan-12frag ((four-slots bool)) -> map !io
@@ -633,16 +509,9 @@
       (loop-wwan-ntb (fx- i 1) params ntb rx-len ws (fx+ acc cnt)))))
 
 ;; Collect batch timings for WWAN NTB16/NTB32 4-datagram deframing, reusing ws across batches.
-(def- collect-wwan-ntb ((rem i64) (iters i64) (params wwan/NtbParams) (ntb &u8-vec) (rx-len i64)
-                        (ws !u8-vec) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           ((ws !u8-vec) (loop-wwan-ntb iters params ntb rx-len ws 0))
-           (dt (fx- (sys-time-ns) t0))
-           (c (u8-vec-u56-at ws 6328))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-wwan-ntb (fx- rem 1) iters params ntb rx-len ws (cons ns-op samples) (fx+ chk c)))))
+(timing/def-affine-batch-collector collect-wwan-ntb
+  ((params wwan/NtbParams) (ntb &u8-vec) (rx-len i64) (ws !u8-vec)) (params ntb rx-len ws) iters
+  () ws (loop-wwan-ntb iters params ntb rx-len ws 0) 6328)
 
 ;; Pre-validate and benchmark MBIM NTB16 or NTB32 4 x 1,500 B datagram deframing.
 (def- bench-wwan-ntb ((is32 bool)) -> map !io
@@ -722,19 +591,6 @@
 ;; 5. --write & --check Modes and CLI Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; True iff every byte in s is 7-bit printable ASCII, LF, or TAB.
-(def- ascii-only-loop ((s str) (i i64) (n i64)) -> bool
-  (if (fx>= i n)
-    t
-    (let ((b (at s i)))
-      (if (or (and (fx>= b 32) (fx<= b 126)) (fx= b 10) (fx= b 9))
-        (ascii-only-loop s (fx+ i 1) n)
-        nil))))
-
-;; Check that a string contains only 7-bit ASCII bytes.
-(def- ascii-only-p ((s str)) -> bool
-  (ascii-only-loop s 0 (len s)))
-
 ;; Run all 12 decision-kernel benchmarks, 6 codec benchmarks, and 5 footprint builds, then write JSON.
 (def- run-write () -> i64 (!fs-ro !fs !exec !io)
   (let* ((k-wa (bench-wifi-auth t))
@@ -771,7 +627,7 @@
          (json-out (cat (json/encode-pretty report) "\n")))
     (if (not (fx= wired-wl-cnt 0))
       (error (cat "wired closure fixtures leaked wireless modules: " (str wired-wl-cnt))))
-    (if (not (ascii-only-p json-out))
+    (if (not (art/ascii-p json-out nil))
       (error "generated wireless benchmark JSON contains non-ASCII bytes"))
     (write-file (JSON-PATH) json-out)
     (print (cat "[WRITE] " (JSON-PATH)))
@@ -823,7 +679,7 @@
     (check-entries-loop dk 0 100000)
     (check-entries-loop cd 0 10000)
     (check-profiles-loop ps 0)
-    (if (not (ascii-only-p raw-json))
+    (if (not (art/ascii-p raw-json nil))
       (error "non-ASCII bytes in aliennet_wireless_results.json"))
     (print "[PASS] aliennet_wireless_bench --check: JSON valid (12 roots, 6 codecs, 5 profiles, 0 wired wireless closures)")
     0))

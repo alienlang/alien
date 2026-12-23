@@ -12,6 +12,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
+(import os_kvm_samples :as samples)
 
 ;; Layer-0 workload names in the VMM's output order.
 (def- workloads () -> (list str)
@@ -123,76 +124,20 @@
         (error (if (eq (at r 0) 'ok) "K1 staging cleanup failed" (at r 1)))))
     nil))
 
-;; One parsed SAMPLE line: raw cycles and wall nanoseconds keyed by "group kind arm".
-(struct Sample (key str) (group str) (kind str) (arm str) (iters i64) (syscalls i64) (cycles i64) (ns i64) (sum str))
-
-;; Parses one SAMPLE line, raising on any malformed field.
-(def- parse-sample ((line str) (w (list str))) -> Sample
-  (let* ((ok (= (length w) 10))
-         (iters (if ok (s/parse-uint (nth 5 w)) nil))
-         (calls (if ok (s/parse-uint (nth 6 w)) nil))
-         (cycles (if ok (s/parse-uint (nth 7 w)) nil))
-         (ns (if ok (s/parse-uint (nth 8 w)) nil)))
-    (if (or (null iters) (null calls) (null cycles) (null ns))
-      (error (cat "malformed VMM line: " line))
-      (make-sample (cat (nth 1 w) " " (nth 2 w) " " (nth 3 w)) (nth 1 w) (nth 2 w) (nth 3 w)
-                   iters calls cycles ns (nth 9 w)))))
-
-;; Accumulated VMM output: metadata, skip reasons, first-seen sample keys and samples by key.
-(struct Parsed (meta map) (skips (list str)) (keys (list str)) (samples map))
-
-;; True when `x` occurs in `xs` (skip reasons repeat once per VMM process).
-(def- has-str ((xs (list str)) (x str)) -> bool
-  (cond
-    ((null xs) nil)
-    ((equal (car xs) x) t)
-    (t (has-str (cdr xs) x))))
-
-;; Folds every output line into a Parsed record, rejecting malformed SAMPLE lines.
-(def- parse-lines ((lines (list str)) (p Parsed)) -> Parsed
-  (if (null lines)
-    (make-parsed (Parsed-meta p) (reverse (Parsed-skips p)) (reverse (Parsed-keys p)) (Parsed-samples p))
-    (let* ((w (s/split-ws (car lines)))
-           (tag (if (pairp w) (car w) "")))
-      (cond
-        ((and (equal tag "META") (>= (length w) 3))
-         (parse-lines (cdr lines) (make-parsed (put (Parsed-meta p) (nth 1 w) (string-join (cddr w) " "))
-                                          (Parsed-skips p) (Parsed-keys p) (Parsed-samples p))))
-        ((equal tag "SKIP")
-         (let ((why (string-join (cdr w) " ")))
-           (parse-lines (cdr lines) (if (has-str (Parsed-skips p) why)
-                                      p
-                                      (make-parsed (Parsed-meta p) (cons why (Parsed-skips p)) (Parsed-keys p)
-                                                   (Parsed-samples p))))))
-        ((equal tag "SAMPLE")
-         (let* ((smp (parse-sample (car lines) w))
-                (key (Sample-key smp))
-                (prev (get-or (Parsed-samples p) key nil)))
-           (parse-lines (cdr lines) (make-parsed (Parsed-meta p) (Parsed-skips p)
-                                            (if (null prev) (cons key (Parsed-keys p)) (Parsed-keys p))
-                                            (put (Parsed-samples p) key (cons smp prev))))))
-        (t (parse-lines (cdr lines) p))))))
-
 ;; Summary of one arm: medians per iteration in TSC cycles and nanoseconds.
 (struct Summary (group str) (kind str) (arm str) (iters i64) (syscalls i64) (rounds i64)
   (cyc f64) (ns f64) (min-cyc f64) (wall-ns f64) (sum str) (raw (list i64)))
 
-;; Raw per-sample cycle counts (wall-ns when `wall` is set), oldest first.
-(def- sample-vals ((xs (list Sample)) (wall bool) (acc (list i64))) -> (list i64)
-  (if (null xs)
-    acc
-    (sample-vals (cdr xs) wall (cons (if wall (Sample-ns (car xs)) (Sample-cycles (car xs))) acc))))
-
 ;; Reduces the samples of one key to medians normalized by iterations (cycles -> ns via the TSC rate).
-(def- summarize ((xs (list Sample)) (khz i64)) -> Summary
+(def- summarize ((xs (list samples/Sample)) (khz i64)) -> Summary
   (let* ((x (car xs))
-         (iters (f64 (Sample-iters x)))
-         (cycles (sample-vals xs nil nil))
+         (iters (f64 (samples/sample-iters x)))
+         (cycles (samples/sample-vals xs nil nil))
          (med (f64/ (f64 (s/median-i64 cycles)) iters)))
-    (make-summary (Sample-group x) (Sample-kind x) (Sample-arm x) (Sample-iters x) (Sample-syscalls x) (length xs)
+    (make-summary (samples/sample-group x) (samples/sample-wl x) (samples/sample-arm x) (samples/sample-iters x) (samples/sample-ops x) (length xs)
              med (f64/ (f64* med 1000000.0) (f64 khz)) (f64/ (f64 (s/min-i64 cycles)) iters)
-             (f64/ (f64 (s/median-i64 (sample-vals xs t nil))) iters)
-             (Sample-sum x) cycles)))
+             (f64/ (f64 (s/median-i64 (samples/sample-vals xs t nil))) iters)
+             (samples/sample-sum x) cycles)))
 
 ;; Summarizes every sample key in first-seen order.
 (def- summarize-all ((keys (list str)) (samples map) (khz i64) (acc (list Summary))) -> (list Summary)
@@ -296,14 +241,10 @@
                       (linux-rows (in-group sums "linux" nil) nil)))
   nil)
 
-;; Builds a JSON object from a flat key/value list.
-(def- jobj ((kvs (list any)) (m map)) -> map
-  (if (pairp kvs) (jobj (cddr kvs) (put m (car kvs) (cadr kvs))) m))
-
 ;; JSON object for one arm summary (floats rounded to 0.01 for stable diffs).
 (def- summary-json ((x Summary)) -> map
   (let ((r2 (lambda (v) (f64/ (f64 (int (f64+ (f64* v 100.0) 0.5))) 100.0))))
-    (jobj (list "workload" (Summary-kind x)
+    (samples/jobj (list "workload" (Summary-kind x)
                 "arm" (Summary-arm x)
                 "iters_per_sample" (Summary-iters x)
                 "syscalls_per_iter" (Summary-syscalls x)
@@ -320,15 +261,15 @@
   (if (null xs) (apply vec (reverse acc)) (group-json (cdr xs) (cons (summary-json (car xs)) acc))))
 
 ;; Full machine-readable result document.
-(def- result-json ((p Parsed) (sums (list Summary)) (rounds i64) (iters i64)) -> map
+(def- result-json ((p samples/Parsed) (sums (list Summary)) (rounds i64) (iters i64)) -> map
   (progn
-    (jobj (list "schema" "alien-os-kvm-bench/1"
+    (samples/jobj (list "schema" "alien-os-kvm-bench/1"
                 "harness" "bench/alien_os/run_kvm_bench.aln + bench/alien_os/kvm/kvm_os_bench.c"
                 "rounds" rounds
                 "iters" iters
                 "units" "TSC cycles and ns per iteration; ns = cycles * 1e6 / meta.tsc_khz"
-                "meta" (Parsed-meta p)
-                "skips" (apply vec (Parsed-skips p))
+                "meta" (samples/parsed-meta p)
+                "skips" (apply vec (samples/parsed-skips p))
                 "layer0" (group-json (in-group sums "layer0" nil) nil)
                 "linux" (group-json (in-group sums "linux" nil) nil)) (map))))
 
@@ -366,18 +307,20 @@
          (no-kvm (if (equal (sh/getenv-or "ALIEN_KVM_BENCH_NO_KVM" "") "1") (list "--no-kvm") nil))
          (argv (append (list vmm aos (cat work "/offsets.txt") (str rounds) (str iters) (str cpu)) extra no-kvm))
          (procs (or (s/parse-pos-int (sh/getenv-or "ALIEN_KVM_BENCH_PROCS" "3")) 3))
-         (p (parse-lines (run-procs argv procs nil) (make-parsed (map) nil nil (map))))
-         (p (make-parsed (put (Parsed-meta p) "processes" (str procs)) (Parsed-skips p) (Parsed-keys p) (Parsed-samples p)))
-         (khz (s/parse-pos-int (get-or (Parsed-meta p) "tsc_khz" "")))
+         (raw (samples/parse-lines (run-procs argv procs nil) (samples/make-parsed (map) nil nil (map)) nil))
+         (p (samples/make-parsed (samples/parsed-meta raw) (reverse (samples/parsed-skips raw))
+                                 (reverse (samples/parsed-keys raw)) (samples/parsed-samples raw)))
+         (p (samples/make-parsed (put (samples/parsed-meta p) "processes" (str procs)) (samples/parsed-skips p) (samples/parsed-keys p) (samples/parsed-samples p)))
+         (khz (s/parse-pos-int (get-or (samples/parsed-meta p) "tsc_khz" "")))
          (_ (if (null khz) (error "VMM did not report tsc_khz")))
-         (sums (summarize-all (Parsed-keys p) (Parsed-samples p) khz nil)))
+         (sums (summarize-all (samples/parsed-keys p) (samples/parsed-samples p) khz nil)))
     (check-sums sums (map))
-    (print-skips (Parsed-skips p))
-    (print (cat "CPU " (get-or (Parsed-meta p) "cpu_model" "?") ", pinned cpu " (str cpu) ", TSC " (str khz)
+    (print-skips (samples/parsed-skips p))
+    (print (cat "CPU " (get-or (samples/parsed-meta p) "cpu_model" "?") ", pinned cpu " (str cpu) ", TSC " (str khz)
                 " kHz, " (str procs) " VMM processes x " (str rounds) " interleaved rounds x " (str iters) " iterations"))
-    (print (cat "S1 checks: " (str (count-prefix (map-keys (Parsed-meta p)) "trap_probe_" 0))
+    (print (cat "S1 checks: " (str (count-prefix (map-keys (samples/parsed-meta p)) "trap_probe_" 0))
                 " trap probes stopped at the expected bounds/range trap; differential fuzz of "
-                (get-or (Parsed-meta p) "fuzz_steps" "0") " random syscalls agreed across all direct arms"))
+                (get-or (samples/parsed-meta p) "fuzz_steps" "0") " random syscalls agreed across all direct arms"))
     (print-tables sums (not (null baseline)))
     (if out
       (progn

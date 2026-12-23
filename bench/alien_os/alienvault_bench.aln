@@ -16,6 +16,7 @@
 ;;; `--check` re-renders BOTH SVGs from committed JSON, verifies byte-exact equality, and enforces mobile effective_px >= 12.0 on every <text>.
 ;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Section 8 (Wave av-4 / Track 3 maturation).
 
+(import os_bench_stats :as stats)
 (import result :as res)
 (import json :as json)
 (import sh :as sh)
@@ -225,15 +226,6 @@
        "         (_w (cs/gcm-siv256-slot-key-wipe! vmk))) s))\n"
        "(export-c \"run_siv_200\" run-siv-200 () -> i64)\n"))
 
-;; Pure-Alien insertion sort for f64 sample lists.
-(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
-  (cond ((null xs) (list x))
-        ((not (f64> x (car xs))) (cons x xs))
-        (t (cons (car xs) (insert-f64 x (cdr xs))))))
-
-(def- sort-f64 ((xs (list f64))) -> (list f64)
-  (if (null xs) nil (insert-f64 (car xs) (sort-f64 (cdr xs)))))
-
 (def- nth-f64 ((xs (list f64)) (idx i64)) -> f64
   (cond ((null xs) 0.0) ((fx<= idx 0) (car xs)) (t (nth-f64 (cdr xs) (fx- idx 1)))))
 
@@ -246,7 +238,7 @@
     (cond ((fx< i 0) 0) ((fx>= i n) (fx- n 1)) (t i))))
 
 (def- stats-map ((xs (list f64))) -> (map str any)
-  (let* ((ss (sort-f64 xs)) (n (len ss)))
+  (let* ((ss (stats/sort-f64 xs)) (n (len ss)))
     (map "n" n
          "min" (round3 (nth-f64 ss 0))
          "p50" (round3 (nth-f64 ss (pct-idx n 50)))
@@ -283,12 +275,6 @@
   (if (fx<= rem 0) acc
     (let ((s1 (exec-sample bin mode scale)))
       (solo-loop bin mode scale (fx- rem 1) (cons (car s1) acc)))))
-
-;; Format f64 to 2 decimal places cleanly.
-(def- fmt2 ((v f64)) -> str
-  (let* ((t100 (int (f64+ (f64* v 100.0) 0.5)))
-         (wh (fx/ t100 100)) (fr (fxmod t100 100)))
-    (cat (str wh) "." (if (fx< fr 10) "0" "") (str fr))))
 
 ;; Render mobile-readable Sovereign Violet SVG chart (386px viewBox, ALL fonts >= 13.0px -> >= 12.06px on iPhone 13!).
 (def- render-svg ((dark bool) (j (map str any))) -> str
@@ -337,46 +323,46 @@
          "  <rect width=\"386\" height=\"534\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
          "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"514\" rx=\"8\" fill=\"" card "\"/>\n"
          "  <text x=\"20\" y=\"36\" fill=\"" fg "\" font-size=\"16.5\" font-weight=\"700\">AlienKey Vault &amp; Blind Auth (p50)</text>\n"
-         "  <text x=\"20\" y=\"56\" fill=\"" mut "\" font-size=\"13\">x86-64 ABBA | v1 " (fmt2 vgz) " / v2 " (fmt2 v2gz) " / PQ " (fmt2 pqgz) " KiB</text>\n"
+         "  <text x=\"20\" y=\"56\" fill=\"" mut "\" font-size=\"13\">x86-64 ABBA | v1 " (stats/fmt2 vgz) " / v2 " (stats/fmt2 v2gz) " / PQ " (stats/fmt2 pqgz) " KiB</text>\n"
          ;; Row 1: All 18 Extracted Decision Roots
          "  <text x=\"20\" y=\"86\" fill=\"" fg "\" font-size=\"14\" font-weight=\"600\">All 18 Extracted Roots (os_vault_access)</text>\n"
-         "  <text x=\"20\" y=\"106\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien -O2: " (fmt2 r-a) " ns</text>\n"
-         "  <text x=\"366\" y=\"106\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"13.5\">C11 -O3: " (fmt2 r-c) " ns</text>\n"
+         "  <text x=\"20\" y=\"106\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien -O2: " (stats/fmt2 r-a) " ns</text>\n"
+         "  <text x=\"366\" y=\"106\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"13.5\">C11 -O3: " (stats/fmt2 r-c) " ns</text>\n"
          "  <rect x=\"20\" y=\"112\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"112\" width=\"" (str (bar-w r-a mx-r)) "\" height=\"9\" rx=\"4\" fill=\"" ac "\"/>\n"
          "  <rect x=\"20\" y=\"125\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"125\" width=\"" (str (bar-w r-c mx-r)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
          ;; Row 2: 256 B AES-256-GCM-SIV + Wipe (KAT + HKDF-Expand-Only)
          "  <text x=\"20\" y=\"156\" fill=\"" fg "\" font-size=\"14\" font-weight=\"600\">256 B Entry Seal/Open + Wipe (GCM-SIV)</text>\n"
-         "  <text x=\"20\" y=\"176\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien: " (fmt2 s-a) " us</text>\n"
-         "  <text x=\"366\" y=\"176\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"13.5\">OpenSSL 3.5: " (fmt2 s-c) " us</text>\n"
+         "  <text x=\"20\" y=\"176\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien: " (stats/fmt2 s-a) " us</text>\n"
+         "  <text x=\"366\" y=\"176\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"13.5\">OpenSSL 3.5: " (stats/fmt2 s-c) " us</text>\n"
          "  <rect x=\"20\" y=\"182\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"182\" width=\"" (str (bar-w s-a mx-s)) "\" height=\"9\" rx=\"4\" fill=\"" ac "\"/>\n"
          "  <rect x=\"20\" y=\"195\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"195\" width=\"" (str (bar-w s-c mx-s)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
          ;; Row 3: Two-Phase Blind Auth Cut
          "  <text x=\"20\" y=\"226\" fill=\"" fg "\" font-size=\"14\" font-weight=\"600\">Two-Phase Blind Auth Cut (Phase 1..3)</text>\n"
-         "  <text x=\"20\" y=\"246\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien: " (fmt2 b-a) " us</text>\n"
-         "  <text x=\"366\" y=\"246\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"13.5\">C11 -O3: " (fmt2 b-c) " us</text>\n"
+         "  <text x=\"20\" y=\"246\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien: " (stats/fmt2 b-a) " us</text>\n"
+         "  <text x=\"366\" y=\"246\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"13.5\">C11 -O3: " (stats/fmt2 b-c) " us</text>\n"
          "  <rect x=\"20\" y=\"252\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"252\" width=\"" (str (bar-w b-a mx-b)) "\" height=\"9\" rx=\"4\" fill=\"" ac "\"/>\n"
          "  <rect x=\"20\" y=\"265\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"265\" width=\"" (str (bar-w b-c mx-b)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
          ;; Row 4: Argon2id Master Unlock (19456 KiB, t=2, p=1)
          "  <text x=\"20\" y=\"296\" fill=\"" fg "\" font-size=\"14\" font-weight=\"600\">Argon2id Master Unlock (19.0 MiB, t=2)</text>\n"
-         "  <text x=\"20\" y=\"316\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien: " (fmt2 a-a) " ms</text>\n"
-         "  <text x=\"366\" y=\"316\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"13.5\">OpenSSL 3.5: " (fmt2 a-c) " ms</text>\n"
+         "  <text x=\"20\" y=\"316\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien: " (stats/fmt2 a-a) " ms</text>\n"
+         "  <text x=\"366\" y=\"316\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"13.5\">OpenSSL 3.5: " (stats/fmt2 a-c) " ms</text>\n"
          "  <rect x=\"20\" y=\"322\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"322\" width=\"" (str (bar-w a-a mx-a)) "\" height=\"9\" rx=\"4\" fill=\"" ac "\"/>\n"
          "  <rect x=\"20\" y=\"335\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"335\" width=\"" (str (bar-w a-c mx-a)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
          ;; Footer metrics (ALL >= 13.0px for iPhone 13 358px column readability!)
-         "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey (A/B CAS vs reseal): " (fmt2 pk-a) " vs " (fmt2 pk-c) " us</text>\n"
-         "  <text x=\"20\" y=\"392\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">v2 Sync Frame: " (fmt2 sy-a) " us vs OSSL " (fmt2 sy-c) " us</text>\n"
-         "  <text x=\"20\" y=\"414\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">PQ Wrap ML-KEM: " (fmt2 pqw-a) " us vs OSSL " (fmt2 pqw-c) " us</text>\n"
-         "  <text x=\"20\" y=\"436\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">PQ Sig ML-DSA65: " (fmt2 pqs-a) " us vs OSSL " (fmt2 pqs-c) " us</text>\n"
-         "  <text x=\"20\" y=\"458\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32: Argon2 " (fmt2 w-a) " ms | SIV " (fmt2 w-siv) " us (0 imp)</text>\n"
-         "  <text x=\"20\" y=\"482\" fill=\"" mut "\" font-size=\"13\">0 vault imp: Stage1/T0/T1/Browser | UI " (fmt2 akgz) " KiB | 184 Lean</text>\n"
+         "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey (A/B CAS vs reseal): " (stats/fmt2 pk-a) " vs " (stats/fmt2 pk-c) " us</text>\n"
+         "  <text x=\"20\" y=\"392\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">v2 Sync Frame: " (stats/fmt2 sy-a) " us vs OSSL " (stats/fmt2 sy-c) " us</text>\n"
+         "  <text x=\"20\" y=\"414\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">PQ Wrap ML-KEM: " (stats/fmt2 pqw-a) " us vs OSSL " (stats/fmt2 pqw-c) " us</text>\n"
+         "  <text x=\"20\" y=\"436\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">PQ Sig ML-DSA65: " (stats/fmt2 pqs-a) " us vs OSSL " (stats/fmt2 pqs-c) " us</text>\n"
+         "  <text x=\"20\" y=\"458\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32: Argon2 " (stats/fmt2 w-a) " ms | SIV " (stats/fmt2 w-siv) " us (0 imp)</text>\n"
+         "  <text x=\"20\" y=\"482\" fill=\"" mut "\" font-size=\"13\">0 vault imp: Stage1/T0/T1/Browser | UI " (stats/fmt2 akgz) " KiB | 184 Lean</text>\n"
          "  <text x=\"20\" y=\"504\" fill=\"" mut "\" font-size=\"13\">Lower is better | bench/alien_os/alienvault_bench.aln</text>\n"
          "</svg>\n")))
 
@@ -623,15 +609,15 @@
                     (_wl (write-file "bench/alien_os/charts/alienvault_bench_light.svg" (render-svg nil res-obj)))
                     (_wd (write-file "bench/alien_os/charts/alienvault_bench_dark.svg" (render-svg t res-obj))))
                (print (cat "[PASS] alienvault_bench v2 (pure Alien ABBA): "
-                           "roots18=" (fmt2 (f64 (get (get (get res-obj "alien_native_x64") "roots18_ns") "p50")))
-                           "ns vs C11=" (fmt2 (f64 (get (get (get res-obj "c11_o3_openssl35") "roots18_ns") "p50"))) "ns | "
-                           "siv=" (fmt2 (f64 (get (get (get res-obj "alien_native_x64") "entry_siv_256b_us") "p50")))
-                           "us vs OSSL=" (fmt2 (f64 (get (get (get res-obj "c11_o3_openssl35") "entry_siv_256b_us") "p50"))) "us | "
-                           "blind=" (fmt2 (f64 (get (get (get res-obj "alien_native_x64") "blind_cut_us") "p50")))
-                           "us vs C11=" (fmt2 (f64 (get (get (get res-obj "c11_o3_openssl35") "blind_cut_us") "p50"))) "us | "
-                           "pk=" (fmt2 (f64 (get (get (get res-obj "alien_native_x64") "passkey_assert_us") "p50"))) "us | "
-                           "a2=" (fmt2 (f64 (get (get (get res-obj "alien_native_x64") "argon2id_19mib_ms") "p50")))
-                           "ms vs OSSL=" (fmt2 (f64 (get (get (get res-obj "c11_o3_openssl35") "argon2id_19mib_ms") "p50"))) "ms | "
-                           "wasm_siv=" (fmt2 (f64 (get w-res "entry_siv_256b_us"))) "us | "
-                           "wasm_a2=" (fmt2 (f64 (get w-res "argon2_unlock_ms"))) "ms"))
+                           "roots18=" (stats/fmt2 (f64 (get (get (get res-obj "alien_native_x64") "roots18_ns") "p50")))
+                           "ns vs C11=" (stats/fmt2 (f64 (get (get (get res-obj "c11_o3_openssl35") "roots18_ns") "p50"))) "ns | "
+                           "siv=" (stats/fmt2 (f64 (get (get (get res-obj "alien_native_x64") "entry_siv_256b_us") "p50")))
+                           "us vs OSSL=" (stats/fmt2 (f64 (get (get (get res-obj "c11_o3_openssl35") "entry_siv_256b_us") "p50"))) "us | "
+                           "blind=" (stats/fmt2 (f64 (get (get (get res-obj "alien_native_x64") "blind_cut_us") "p50")))
+                           "us vs C11=" (stats/fmt2 (f64 (get (get (get res-obj "c11_o3_openssl35") "blind_cut_us") "p50"))) "us | "
+                           "pk=" (stats/fmt2 (f64 (get (get (get res-obj "alien_native_x64") "passkey_assert_us") "p50"))) "us | "
+                           "a2=" (stats/fmt2 (f64 (get (get (get res-obj "alien_native_x64") "argon2id_19mib_ms") "p50")))
+                           "ms vs OSSL=" (stats/fmt2 (f64 (get (get (get res-obj "c11_o3_openssl35") "argon2id_19mib_ms") "p50"))) "ms | "
+                           "wasm_siv=" (stats/fmt2 (f64 (get w-res "entry_siv_256b_us"))) "us | "
+                           "wasm_a2=" (stats/fmt2 (f64 (get w-res "argon2_unlock_ms"))) "ms"))
                0))))))))

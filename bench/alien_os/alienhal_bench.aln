@@ -11,6 +11,8 @@
 ;;;   bench/alien_os/alienhal_bench.aln          (full benchmark run, writes JSON + SVGs)
 ;;;   bench/alien_os/alienhal_bench.aln --check  (fast schema, XML/SVG, S2 leaf & Alien/C parity gate)
 
+(import os_bench_stats :as stats)
+(import os_bench_artifacts :as art)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -27,33 +29,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 1. Sorting, Percentiles, Formatting & Binary Packing Helpers
 ;; ---------------------------------------------------------------------------
-
-;; Insert x into ascending sorted list xs of f64 values.
-(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
-  (cond ((null xs) (list x))
-        ((not (f64> x (car xs))) (cons x xs))
-        (t (cons (car xs) (insert-f64 x (cdr xs))))))
-
-;; Sort list of f64 ascending.
-(def- sort-f64 ((xs (list f64))) -> (list f64)
-  (if (null xs) nil (insert-f64 (car xs) (sort-f64 (cdr xs)))))
-
-;; Return percentile (num/den) from ascending sorted f64 sample list: idx = (n - 1) * num / den.
-(def- pct-f64 ((sorted (list f64)) (num i64) (den i64)) -> f64
-  (let* ((n (len sorted))
-         (idx (if (fx<= n 1) 0 (fx/ (fx* (fx- n 1) num) den))))
-    (nth idx sorted)))
-
-;; Round f64 to 2 decimal places as f64 for clean JSON output.
-(def- round2 ((v f64)) -> f64
-  (f64/ (f64 (int (f64+ (f64* v 100.0) 0.5))) 100.0))
-
-;; Format f64 to 2 decimal places (exact ASCII).
-(def- fmt2 ((v f64)) -> str
-  (let* ((sc (int (f64+ (f64* v 100.0) 0.5)))
-         (whole (fx/ sc 100))
-         (frac (fxmod sc 100)))
-    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
 
 ;; Push one byte into strbuf.
 (def- pb ((sb !strbuf) (b i64)) -> !strbuf (strbuf-push-byte! sb (fxand b 255)))
@@ -364,20 +339,24 @@
                          o4) (len t4)) o5) (len t5)) o6) (len t6)) o7) (len t7))))
     (bytes-concat (list (strbuf-to-str sb) t0 t1 t2 t3 t4 t5 t6 t7))))
 
+;; Publish the same ordered ACPI table set for the canonical and negative fixtures.
+(def- write-acpi-tables ((dir str) (tbls (map str str)) (keys (list str))) -> nil !fs
+  (if (null keys) nil
+    (let ((k (car keys)))
+      (write-file (sh/path-join dir (cat k ".bin")) (get tbls k))
+      (write-acpi-tables dir tbls (cdr keys)))))
+
+;; Canonical fixture table names, in publication order.
+(def- acpi-table-keys () -> (list str)
+  '("rsdp" "xsdt" "madt" "mcfg" "dmar" "fadt" "hpet" "spcr"))
+
 ;; Build all 8 server ACPI tables as a map and write them into dir.
 (def- build-acpi-set ((dir str)) -> (map str str) (!fs !exec)
   (let* ((_m (sh/mkdir-p dir))
          (tbls (map "rsdp" (build-rsdp) "xsdt" (build-xsdt) "madt" (build-madt)
                     "mcfg" (build-mcfg) "dmar" (build-dmar) "fadt" (build-fadt)
                     "hpet" (build-hpet) "spcr" (build-spcr))))
-    (write-file (sh/path-join dir "rsdp.bin") (get tbls "rsdp"))
-    (write-file (sh/path-join dir "xsdt.bin") (get tbls "xsdt"))
-    (write-file (sh/path-join dir "madt.bin") (get tbls "madt"))
-    (write-file (sh/path-join dir "mcfg.bin") (get tbls "mcfg"))
-    (write-file (sh/path-join dir "dmar.bin") (get tbls "dmar"))
-    (write-file (sh/path-join dir "fadt.bin") (get tbls "fadt"))
-    (write-file (sh/path-join dir "hpet.bin") (get tbls "hpet"))
-    (write-file (sh/path-join dir "spcr.bin") (get tbls "spcr"))
+    (write-acpi-tables dir tbls (acpi-table-keys))
     tbls))
 
 ;; Build a published WALL TimePageSlot encoded canonically via os_time/time-page-encode.
@@ -638,7 +617,7 @@
 
 ;; Sample a zero-arg batch thunk k times, verifying its digest outside the timed interval.
 (def- sample-f64 ((k i64) (div f64) (thunk (fn () i64)) (check (fn (i64) bool)) (acc (list f64))) -> (list f64) !io
-  (if (fx<= k 0) (sort-f64 acc)
+  (if (fx<= k 0) (stats/sort-f64 acc)
     (let* ((t0 (sys-time-ns))
            (rv (funcall thunk))
            (dt (f64/ (f64 (fx- (sys-time-ns) t0)) div)))
@@ -1393,12 +1372,12 @@
 
 ;; Serialize a p50/p99 stat map to JSON.
 (def- jstat ((m (map str any))) -> str
-  (cat "{\"p50\":" (fmt2 (f64 (get m "p50"))) ",\"p99\":" (fmt2 (f64 (get m "p99"))) "}"))
+  (cat "{\"p50\":" (stats/fmt2 (f64 (get m "p50"))) ",\"p99\":" (stats/fmt2 (f64 (get m "p99"))) "}"))
 
 ;; Serialize the S2 leaf stat map with explicit boolean skipped field.
 (def- js2 ((m (map str any))) -> str
   (cat "{\"skipped\":" (jbool (if (get m "skipped") t nil))
-       ",\"p50\":" (fmt2 (f64 (get m "p50"))) ",\"p99\":" (fmt2 (f64 (get m "p99"))) "}"))
+       ",\"p50\":" (stats/fmt2 (f64 (get m "p50"))) ",\"p99\":" (stats/fmt2 (f64 (get m "p99"))) "}"))
 
 ;; Serialize the Wasm32 result map with explicit boolean skipped field.
 (def- jwasm ((m (map str any))) -> str
@@ -1467,8 +1446,8 @@
          (aw (if (fx< aw0 6) 6 aw0))
          (ow (if (fx< ow0 6) 6 ow0)))
     (cat "  <text x=\"20\" y=\"" (str y) "\" fill=\"" fg "\" font-size=\"14.5\" font-weight=\"600\">" lbl "</text>\n"
-         "  <text x=\"20\" y=\"" (str (fx+ y 20)) "\" fill=\"" al "\" font-size=\"14.5\" font-weight=\"600\">Alien: " (fmt2 a-val) " " unit "</text>\n"
-         "  <text x=\"366\" y=\"" (str (fx+ y 20)) "\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"14.5\">" o-name ": " (fmt2 o-val) " " unit "</text>\n"
+         "  <text x=\"20\" y=\"" (str (fx+ y 20)) "\" fill=\"" al "\" font-size=\"14.5\" font-weight=\"600\">Alien: " (stats/fmt2 a-val) " " unit "</text>\n"
+         "  <text x=\"366\" y=\"" (str (fx+ y 20)) "\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"14.5\">" o-name ": " (stats/fmt2 o-val) " " unit "</text>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 26)) "\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 26)) "\" width=\"" (str aw) "\" height=\"9\" rx=\"4\" fill=\"" al "\"/>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 39)) "\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
@@ -1512,80 +1491,22 @@
 ;; 7. Fast --check Mode (Schema, XML/SVG Value Parity, S2 Leaf & Alien/C Parity)
 ;; ---------------------------------------------------------------------------
 
-;; Return true iff every byte in s is printable ASCII, tab, LF, or CR.
-(def- ascii-ok-p ((s str) (i i64)) -> bool
-  (if (fx>= i (len s)) t
-    (let ((b (byte s i)))
-      (if (or (fx= b 9) (fx= b 10) (fx= b 13) (and (fx>= b 32) (fx<= b 126)))
-        (ascii-ok-p s (fx+ i 1))
-        nil))))
-
 ;; Verify all required keys exist in parsed map ts as explicit JSON booleans (never null).
 (def- check-target-bools ((ts (map str any)) (keys (list str))) -> bool
   (cond ((null keys) t)
         ((not (and (has ts (car keys)) (json/json-bool-p (get ts (car keys))))) nil)
         (t (check-target-bools ts (cdr keys)))))
 
-;; True iff s starting at '&' (index i) is a standard XML character entity.
-(def- xml-entity-ok-p ((s str) (i i64)) -> bool
-  (or (and (fx<= (fx+ i 5) (len s)) (equal (sub s i (fx+ i 5)) "&amp;"))
-      (and (fx<= (fx+ i 4) (len s)) (equal (sub s i (fx+ i 4)) "&lt;"))
-      (and (fx<= (fx+ i 4) (len s)) (equal (sub s i (fx+ i 4)) "&gt;"))
-      (and (fx<= (fx+ i 6) (len s)) (equal (sub s i (fx+ i 6)) "&quot;"))
-      (and (fx<= (fx+ i 6) (len s)) (equal (sub s i (fx+ i 6)) "&apos;"))))
-
-;; Scan XML element name bytes starting at i; return end index.
-(def- xml-scan-name ((s str) (i i64)) -> i64
-  (if (fx>= i (len s)) i
-    (let ((b (byte s i)))
-      (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
-              (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95) (fx= b 58))
-        (xml-scan-name s (fx+ i 1))
-        i))))
-
-;; Scan XML tag attributes from i to closing '>' checking balanced quotes and no stray '<'; return index of '>' or -1.
-(def- xml-scan-tag-end ((s str) (i i64) (in-q bool)) -> i64
-  (if (fx>= i (len s)) -1
-    (let ((b (byte s i)))
-      (cond ((fx= b 34) (xml-scan-tag-end s (fx+ i 1) (not in-q)))
-            ((and (not in-q) (fx= b 62)) i)
-            ((fx= b 60) -1)
-            ((and (fx= b 38) (not (xml-entity-ok-p s i))) -1)
-            (t (xml-scan-tag-end s (fx+ i 1) in-q))))))
-
-;; Pure-Alien XML single-root tag-balance and entity well-formedness loop over s.
-(def- xml-wf-loop ((s str) (i i64) (stk (list str)) (roots i64)) -> bool
-  (if (fx>= i (len s)) (and (fx= roots 1) (null stk))
-    (let ((b (byte s i)))
-      (cond
-        ((fx= b 38) (if (and (not (null stk)) (xml-entity-ok-p s i)) (xml-wf-loop s (fx+ i 1) stk roots) nil))
-        ((fx= b 62) nil)
-        ((not (fx= b 60))
-         (if (and (null stk) (not (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
-           nil
-           (xml-wf-loop s (fx+ i 1) stk roots)))
-        ((fx>= (fx+ i 1) (len s)) nil)
-        ((fx= (byte s (fx+ i 1)) 47)
-         (let* ((ne (xml-scan-name s (fx+ i 2)))
-                (ename (sub s (fx+ i 2) ne)))
-           (if (or (fx= ne (fx+ i 2)) (fx>= ne (len s)) (not (fx= (byte s ne) 62))
-                   (null stk) (not (equal (car stk) ename)))
-             nil
-             (xml-wf-loop s (fx+ ne 1) (cdr stk) roots))))
-        (t
-         (let* ((ne (xml-scan-name s (fx+ i 1)))
-                (ename (sub s (fx+ i 1) ne))
-                (gt (xml-scan-tag-end s ne nil))
-                (nroots (if (null stk) (fx+ roots 1) roots)))
-           (if (or (fx= ne (fx+ i 1)) (fx< gt 0) (fx> nroots 1)) nil
-             (let ((self-close (fx= (byte s (fx- gt 1)) 47)))
-               (if self-close
-                 (xml-wf-loop s (fx+ gt 1) stk nroots)
-                 (xml-wf-loop s (fx+ gt 1) (cons ename stk) nroots))))))))))
-
-;; Return true iff raw is well-formed XML with a single root <svg ...>...</svg> and balanced tags.
-(def- xml-well-formed-p ((raw str)) -> bool
-  (and (s/starts-with raw "<svg ") (s/ends-with raw "</svg>") (xml-wf-loop raw 0 nil 0)))
+;; Render either theme from the measured maps, whether live or read from the committed report.
+(def- svg-from-measurements ((dark bool) (nat map) (c11 map) (s2 map) (t0-txt i64) (t0-stk i64) (t3-gz i64)) -> str
+  (render-svg dark
+      (f64 (get (get nat "root5_ns") "p50")) (f64 (get (get c11 "root5_ns") "p50"))
+      (f64 (get (get nat "root14_ns") "p50")) (f64 (get (get c11 "root14_ns") "p50"))
+      (f64 (get (get s2 "timepage_seqlock_ns") "p50")) (f64 (get (get c11 "timepage_seqlock_ns") "p50"))
+      (f64 (get (get s2 "nvme_4k_qd1_ns") "p50")) (f64 (get (get c11 "nvme_4k_qd1_ns") "p50"))
+      (f64 (get (get s2 "fdt_64k_us") "p50")) (f64 (get (get c11 "fdt_64k_us") "p50"))
+      "ACPI 8-table walk (S2)" (f64 (get (get s2 "acpi_walk_us") "p50")) (f64 (get (get c11 "acpi_walk_us") "p50"))
+      t0-txt t0-stk t3-gz))
 
 ;; Re-render the canonical Light or Dark SVG directly from parsed alienhal_results.json map m.
 (def- canonical-svg-from-json ((dark bool) (m (map str any))) -> str
@@ -1597,19 +1518,12 @@
          (t0-txt (get t0 "hal_text_bytes"))
          (t0-stk (get t0 "static_stack_bytes"))
          (t3-gz (get (get fp "T3-Wasm") "stripped_gzip_bytes")))
-    (render-svg dark
-      (f64 (get (get nat "root5_ns") "p50")) (f64 (get (get c11 "root5_ns") "p50"))
-      (f64 (get (get nat "root14_ns") "p50")) (f64 (get (get c11 "root14_ns") "p50"))
-      (f64 (get (get s2 "timepage_seqlock_ns") "p50")) (f64 (get (get c11 "timepage_seqlock_ns") "p50"))
-      (f64 (get (get s2 "nvme_4k_qd1_ns") "p50")) (f64 (get (get c11 "nvme_4k_qd1_ns") "p50"))
-      (f64 (get (get s2 "fdt_64k_us") "p50")) (f64 (get (get c11 "fdt_64k_us") "p50"))
-      "ACPI 8-table walk (S2)" (f64 (get (get s2 "acpi_walk_us") "p50")) (f64 (get (get c11 "acpi_walk_us") "p50"))
-      t0-txt t0-stk t3-gz)))
+    (svg-from-measurements dark nat c11 s2 t0-txt t0-stk t3-gz)))
 
 ;; Validate SVG text for ASCII, pure-Alien single-root XML well-formedness, and byte-exact canonical rendering.
 (def- validate-svg-str ((raw str) (dark bool) (m (map str any))) -> bool
-  (and (ascii-ok-p raw 0)
-       (xml-well-formed-p (s/trim raw))
+  (and (art/ascii-p raw t)
+       (art/svg-well-formed-p (s/trim raw))
        (equal raw (canonical-svg-from-json dark m))))
 
 ;; Verify one SVG file using pure-Alien single-root XML + byte-exact canonical checks, plus xmllint when present.
@@ -1689,7 +1603,7 @@
                      "acpi_lt_50us" "nvme_le_1x_c" "fdt_le_1x_c" "t0_t1_zero_forbidden_bytes"
                      "t0_hal_text_le_24kib" "t0_hal_data_le_8kib" "t0_hal_stack_le_4kib"))
         (pr (json/parse-unique raw)))
-    (if (not (and (ascii-ok-p raw 0) (car pr)))
+    (if (not (and (art/ascii-p raw t) (car pr)))
       (res/None)
       (let* ((m (cdr pr))
              (nat (get m "alien_native_x64"))
@@ -1768,8 +1682,8 @@
          (t0-cur (jbool (json/json-true-p (get ts "t0_hal_text_le_24kib"))))
          (r5-cur (jbool (json/json-true-p (get ts "root5_native_lt_60ns"))))
          (r5-flip (jbool (not (json/json-true-p (get ts "root5_native_lt_60ns")))))
-         (nv-p99 (fmt2 (f64 (get (get s2-o "nvme_4k_qd1_ns") "p99"))))
-         (fdt-p99 (fmt2 (f64 (get (get s2-o "fdt_64k_us") "p99"))))
+         (nv-p99 (stats/fmt2 (f64 (get (get s2-o "nvme_4k_qd1_ns") "p99"))))
+         (fdt-p99 (stats/fmt2 (f64 (get (get s2-o "fdt_64k_us") "p99"))))
          (jmut (str-replace-first
                  (str-replace-first jraw (cat "\"t0_hal_text_le_24kib\":" t0-cur) "\"t0_hal_text_le_24kib\":null")
                  "\"schema\":" (cat "\"decoy\":{\"t0_hal_text_le_24kib\":" t0-cur "},\"schema\":")))
@@ -1780,15 +1694,15 @@
          (json-dup-ok (and (not (equal jdup jraw))
                            (match (validate-results-json-str jdup) ((res/None) t) ((res/Some _) nil))))
          (js2nv (str-replace-first jraw (cat "\"nvme_4k_qd1_ns\":{\"skipped\":false,\"p50\":"
-                  (fmt2 (f64 (get (get s2-o "nvme_4k_qd1_ns") "p50"))) ",\"p99\":" nv-p99)
+                  (stats/fmt2 (f64 (get (get s2-o "nvme_4k_qd1_ns") "p50"))) ",\"p99\":" nv-p99)
                   (cat "\"nvme_4k_qd1_ns\":{\"skipped\":false,\"p50\":"
-                  (fmt2 (f64 (get (get s2-o "nvme_4k_qd1_ns") "p50"))) ",\"p99\":-1.00")))
+                  (stats/fmt2 (f64 (get (get s2-o "nvme_4k_qd1_ns") "p50"))) ",\"p99\":-1.00")))
          (s2nv-neg-ok (and (not (equal js2nv jraw))
                            (match (validate-results-json-str js2nv) ((res/None) t) ((res/Some _) nil))))
          (js2fdt (str-replace-first jraw (cat "\"fdt_64k_us\":{\"skipped\":false,\"p50\":"
-                   (fmt2 (f64 (get (get s2-o "fdt_64k_us") "p50"))) ",\"p99\":" fdt-p99)
+                   (stats/fmt2 (f64 (get (get s2-o "fdt_64k_us") "p50"))) ",\"p99\":" fdt-p99)
                    (cat "\"fdt_64k_us\":{\"skipped\":false,\"p50\":"
-                   (fmt2 (f64 (get (get s2-o "fdt_64k_us") "p50"))) ",\"p99\":-1.00")))
+                   (stats/fmt2 (f64 (get (get s2-o "fdt_64k_us") "p50"))) ",\"p99\":-1.00")))
          (s2fdt-neg-ok (and (not (equal js2fdt jraw))
                             (match (validate-results-json-str js2fdt) ((res/None) t) ((res/Some _) nil))))
          (jtflip (str-replace-first jraw (cat "\"root5_native_lt_60ns\":" r5-cur)
@@ -1809,10 +1723,10 @@
          (svg-bar-ok (and (not (equal sbar sraw)) (not (validate-svg-str sbar nil m))))
          (strim (s/trim sraw))
          (xml-mut (str-replace-first strim "</svg>" "</g></svg>"))
-         (xml-neg-ok (and (not (equal xml-mut strim)) (not (xml-well-formed-p xml-mut))))
+         (xml-neg-ok (and (not (equal xml-mut strim)) (not (art/svg-well-formed-p xml-mut))))
          (smulti (cat strim "<svg></svg>"))
          (svg-multi-ok (and (not (equal smulti strim))
-                            (not (xml-well-formed-p smulti))
+                            (not (art/svg-well-formed-p smulti))
                             (not (validate-svg-str smulti nil m)))))
     (and json-neg-ok json-dup-ok s2nv-neg-ok s2fdt-neg-ok tflip-neg-ok c11-nan-ok
          svg-swap-ok svg-bar-ok xml-neg-ok svg-multi-ok)))
@@ -1924,14 +1838,7 @@
 (def- write-acpi-override ((dir str) (tbls (map str str)) (k str) (v str)) -> bool (!fs !exec)
   (let* ((_mk (sh/mkdir-p dir))
          (m (put tbls k v)))
-    (write-file (sh/path-join dir "rsdp.bin") (get m "rsdp"))
-    (write-file (sh/path-join dir "xsdt.bin") (get m "xsdt"))
-    (write-file (sh/path-join dir "madt.bin") (get m "madt"))
-    (write-file (sh/path-join dir "mcfg.bin") (get m "mcfg"))
-    (write-file (sh/path-join dir "dmar.bin") (get m "dmar"))
-    (write-file (sh/path-join dir "fadt.bin") (get m "fadt"))
-    (write-file (sh/path-join dir "hpet.bin") (get m "hpet"))
-    (write-file (sh/path-join dir "spcr.bin") (get m "spcr"))
+    (write-acpi-tables dir m (acpi-table-keys))
     t))
 
 ;; Return true when C11 parity binary rejects the ACPI directory (acpi_cnt == -1), or true if cbin is absent.
@@ -2297,11 +2204,11 @@
 
 ;; Build p50/p99 map rounded to 2 decimal places.
 (def- stat-map ((samps (list f64))) -> (map str f64)
-  (map "p50" (round2 (pct-f64 samps 50 100)) "p99" (round2 (pct-f64 samps 99 100))))
+  (map "p50" (stats/round2 (stats/pct-f64 samps 50 100)) "p99" (stats/round2 (stats/pct-f64 samps 99 100))))
 
 ;; Build S2 leaf stat map with explicit skipped=nil and rounded p50/p99.
 (def- s2-stat-map ((samps (list f64))) -> (map str any)
-  (map "skipped" nil "p50" (round2 (pct-f64 samps 50 100)) "p99" (round2 (pct-f64 samps 99 100))))
+  (map "skipped" nil "p50" (stats/round2 (stats/pct-f64 samps 50 100)) "p99" (stats/round2 (stats/pct-f64 samps 99 100))))
 
 ;; Compute all 13 Section 10 target booleans from measured maps.
 (def- compute-targets ((m-r5 (map str f64)) (m-r14 (map str f64)) (m-r24 (map str f64))
@@ -2445,24 +2352,24 @@
                        "c_r5" nil "c_r14" nil "c_r24" nil "c_tp" nil "c_nv" nil "c_fdt" nil "c_acpi" nil))
              (st (run-interleaved-rounds 5 slot qual nv-exp dtb a-nodes tbls acpi-packed a-acpi-dig
                                          tp-elf nv-elf fdt-elf acpi-elf c-argv st0))
-             (m-r5 (stat-map (sort-f64 (get st "a_r5"))))
-             (m-r14 (stat-map (sort-f64 (get st "a_r14"))))
-             (m-r24 (stat-map (sort-f64 (get st "a_r24"))))
-             (m-tp (stat-map (sort-f64 (get st "a_tp"))))
-             (m-nv (stat-map (sort-f64 (get st "a_nv"))))
-             (m-fdt (stat-map (sort-f64 (get st "a_fdt"))))
-             (m-acpi (stat-map (sort-f64 (get st "a_acpi"))))
-             (s2-m (map "timepage_seqlock_ns" (s2-stat-map (sort-f64 (get st "s2_tp")))
-                        "nvme_4k_qd1_ns" (s2-stat-map (sort-f64 (get st "s2_nv")))
-                        "fdt_64k_us" (s2-stat-map (sort-f64 (get st "s2_fdt")))
-                        "acpi_walk_us" (s2-stat-map (sort-f64 (get st "s2_ac")))))
-             (c-m (map "root5_ns" (stat-map (sort-f64 (get st "c_r5")))
-                       "root14_ns" (stat-map (sort-f64 (get st "c_r14")))
-                       "root24_ns" (stat-map (sort-f64 (get st "c_r24")))
-                       "timepage_seqlock_ns" (stat-map (sort-f64 (get st "c_tp")))
-                       "nvme_4k_qd1_ns" (stat-map (sort-f64 (get st "c_nv")))
-                       "fdt_64k_us" (stat-map (sort-f64 (get st "c_fdt")))
-                       "acpi_walk_us" (stat-map (sort-f64 (get st "c_acpi")))))
+             (m-r5 (stat-map (stats/sort-f64 (get st "a_r5"))))
+             (m-r14 (stat-map (stats/sort-f64 (get st "a_r14"))))
+             (m-r24 (stat-map (stats/sort-f64 (get st "a_r24"))))
+             (m-tp (stat-map (stats/sort-f64 (get st "a_tp"))))
+             (m-nv (stat-map (stats/sort-f64 (get st "a_nv"))))
+             (m-fdt (stat-map (stats/sort-f64 (get st "a_fdt"))))
+             (m-acpi (stat-map (stats/sort-f64 (get st "a_acpi"))))
+             (s2-m (map "timepage_seqlock_ns" (s2-stat-map (stats/sort-f64 (get st "s2_tp")))
+                        "nvme_4k_qd1_ns" (s2-stat-map (stats/sort-f64 (get st "s2_nv")))
+                        "fdt_64k_us" (s2-stat-map (stats/sort-f64 (get st "s2_fdt")))
+                        "acpi_walk_us" (s2-stat-map (stats/sort-f64 (get st "s2_ac")))))
+             (c-m (map "root5_ns" (stat-map (stats/sort-f64 (get st "c_r5")))
+                       "root14_ns" (stat-map (stats/sort-f64 (get st "c_r14")))
+                       "root24_ns" (stat-map (stats/sort-f64 (get st "c_r24")))
+                       "timepage_seqlock_ns" (stat-map (stats/sort-f64 (get st "c_tp")))
+                       "nvme_4k_qd1_ns" (stat-map (stats/sort-f64 (get st "c_nv")))
+                       "fdt_64k_us" (stat-map (stats/sort-f64 (get st "c_fdt")))
+                       "acpi_walk_us" (stat-map (stats/sort-f64 (get st "c_acpi")))))
              (wm-m (run-wasm-bench tdir))
              (fp-m (measure-footprints tdir))
              (nat-m (map "root5_ns" m-r5 "root14_ns" m-r14 "root24_ns" m-r24
@@ -2479,33 +2386,21 @@
              (_wj (write-file "bench/alien_os/alienhal_results.json"
                     (emit-results-json cc (len dtb) nat-m s2-m wm-m c-m fp-m targets fjr-json)))
              (_wl (write-file "bench/alien_os/charts/alienhal_bench_light.svg"
-                    (render-svg nil (get m-r5 "p50") (f64 (get (get c-m "root5_ns") "p50"))
-                                (get m-r14 "p50") (f64 (get (get c-m "root14_ns") "p50"))
-                                s2-tp-p50 (f64 (get (get c-m "timepage_seqlock_ns") "p50"))
-                                s2-nv-p50 (f64 (get (get c-m "nvme_4k_qd1_ns") "p50"))
-                                s2-fdt-p50 (f64 (get (get c-m "fdt_64k_us") "p50"))
-                                "ACPI 8-table walk (S2)" s2-ac-p50 (f64 (get (get c-m "acpi_walk_us") "p50"))
-                                t0-text t0-stk t3-gz)))
+                    (svg-from-measurements nil nat-m c-m s2-m t0-text t0-stk t3-gz)))
              (_wd (write-file "bench/alien_os/charts/alienhal_bench_dark.svg"
-                    (render-svg t (get m-r5 "p50") (f64 (get (get c-m "root5_ns") "p50"))
-                                (get m-r14 "p50") (f64 (get (get c-m "root14_ns") "p50"))
-                                s2-tp-p50 (f64 (get (get c-m "timepage_seqlock_ns") "p50"))
-                                s2-nv-p50 (f64 (get (get c-m "nvme_4k_qd1_ns") "p50"))
-                                s2-fdt-p50 (f64 (get (get c-m "fdt_64k_us") "p50"))
-                                "ACPI 8-table walk (S2)" s2-ac-p50 (f64 (get (get c-m "acpi_walk_us") "p50"))
-                                t0-text t0-stk t3-gz))))
-        (print (cat "NATIVE Root 5:       Alien=" (fmt2 (get m-r5 "p50")) " ns (p99=" (fmt2 (get m-r5 "p99")) ") vs C11=" (fmt2 (f64 (get (get c-m "root5_ns") "p50"))) " ns"))
-        (print (cat "NATIVE Root 14:      Alien=" (fmt2 (get m-r14 "p50")) " ns (p99=" (fmt2 (get m-r14 "p99")) ") vs C11=" (fmt2 (f64 (get (get c-m "root14_ns") "p50"))) " ns"))
-        (print (cat "NATIVE Root 24:      Alien=" (fmt2 (get m-r24 "p50")) " ns (p99=" (fmt2 (get m-r24 "p99")) ") vs C11=" (fmt2 (f64 (get (get c-m "root24_ns") "p50"))) " ns"))
-        (print (cat "TimePage Pure:       Alien=" (fmt2 (get m-tp "p50")) " ns (p99=" (fmt2 (get m-tp "p99")) ")"))
-        (print (cat "TimePage S2 Leaf:    Alien-S=" (fmt2 s2-tp-p50) " ns (p99=" (fmt2 (f64 (get (get s2-m "timepage_seqlock_ns") "p99"))) ") vs C11=" (fmt2 (f64 (get (get c-m "timepage_seqlock_ns") "p50"))) " ns"))
-        (print (cat "NVMe 4K QD1 Pure:    Alien=" (fmt2 (get m-nv "p50")) " ns (p99=" (fmt2 (get m-nv "p99")) ")"))
-        (print (cat "NVMe 4K QD1 S2 Leaf: Alien-S=" (fmt2 s2-nv-p50) " ns (p99=" (fmt2 (f64 (get (get s2-m "nvme_4k_qd1_ns") "p99"))) ") vs C11=" (fmt2 (f64 (get (get c-m "nvme_4k_qd1_ns") "p50"))) " ns"))
+                    (svg-from-measurements t nat-m c-m s2-m t0-text t0-stk t3-gz))))
+        (print (cat "NATIVE Root 5:       Alien=" (stats/fmt2 (get m-r5 "p50")) " ns (p99=" (stats/fmt2 (get m-r5 "p99")) ") vs C11=" (stats/fmt2 (f64 (get (get c-m "root5_ns") "p50"))) " ns"))
+        (print (cat "NATIVE Root 14:      Alien=" (stats/fmt2 (get m-r14 "p50")) " ns (p99=" (stats/fmt2 (get m-r14 "p99")) ") vs C11=" (stats/fmt2 (f64 (get (get c-m "root14_ns") "p50"))) " ns"))
+        (print (cat "NATIVE Root 24:      Alien=" (stats/fmt2 (get m-r24 "p50")) " ns (p99=" (stats/fmt2 (get m-r24 "p99")) ") vs C11=" (stats/fmt2 (f64 (get (get c-m "root24_ns") "p50"))) " ns"))
+        (print (cat "TimePage Pure:       Alien=" (stats/fmt2 (get m-tp "p50")) " ns (p99=" (stats/fmt2 (get m-tp "p99")) ")"))
+        (print (cat "TimePage S2 Leaf:    Alien-S=" (stats/fmt2 s2-tp-p50) " ns (p99=" (stats/fmt2 (f64 (get (get s2-m "timepage_seqlock_ns") "p99"))) ") vs C11=" (stats/fmt2 (f64 (get (get c-m "timepage_seqlock_ns") "p50"))) " ns"))
+        (print (cat "NVMe 4K QD1 Pure:    Alien=" (stats/fmt2 (get m-nv "p50")) " ns (p99=" (stats/fmt2 (get m-nv "p99")) ")"))
+        (print (cat "NVMe 4K QD1 S2 Leaf: Alien-S=" (stats/fmt2 s2-nv-p50) " ns (p99=" (stats/fmt2 (f64 (get (get s2-m "nvme_4k_qd1_ns") "p99"))) ") vs C11=" (stats/fmt2 (f64 (get (get c-m "nvme_4k_qd1_ns") "p50"))) " ns"))
         (print "[SKIP] NVMe PCIe hardware latency leg: no real NVMe PCIe controller in environment")
-        (print (cat "FDT 64 KiB Pure:     Alien=" (fmt2 (get m-fdt "p50")) " us (p99=" (fmt2 (get m-fdt "p99")) ")"))
-        (print (cat "FDT 64 KiB S2 Leaf:  Alien-S=" (fmt2 s2-fdt-p50) " us (p99=" (fmt2 (f64 (get (get s2-m "fdt_64k_us") "p99"))) ") vs C11=" (fmt2 (f64 (get (get c-m "fdt_64k_us") "p50"))) " us"))
-        (print (cat "ACPI Walk Pure:      Alien=" (fmt2 (get m-acpi "p50")) " us (p99=" (fmt2 (get m-acpi "p99")) ")"))
-        (print (cat "ACPI Walk S2 Leaf:   Alien-S=" (fmt2 s2-ac-p50) " us (p99=" (fmt2 (f64 (get (get s2-m "acpi_walk_us") "p99"))) ") vs C11=" (fmt2 (f64 (get (get c-m "acpi_walk_us") "p50"))) " us"))
+        (print (cat "FDT 64 KiB Pure:     Alien=" (stats/fmt2 (get m-fdt "p50")) " us (p99=" (stats/fmt2 (get m-fdt "p99")) ")"))
+        (print (cat "FDT 64 KiB S2 Leaf:  Alien-S=" (stats/fmt2 s2-fdt-p50) " us (p99=" (stats/fmt2 (f64 (get (get s2-m "fdt_64k_us") "p99"))) ") vs C11=" (stats/fmt2 (f64 (get (get c-m "fdt_64k_us") "p50"))) " us"))
+        (print (cat "ACPI Walk Pure:      Alien=" (stats/fmt2 (get m-acpi "p50")) " us (p99=" (stats/fmt2 (get m-acpi "p99")) ")"))
+        (print (cat "ACPI Walk S2 Leaf:   Alien-S=" (stats/fmt2 s2-ac-p50) " us (p99=" (stats/fmt2 (f64 (get (get s2-m "acpi_walk_us") "p99"))) ") vs C11=" (stats/fmt2 (f64 (get (get c-m "acpi_walk_us") "p50"))) " us"))
         (print (cat "FOOTPRINT T0 .text:  " (str t0-text) " B (target <= 24576 B) | T0/T1 forbidden=0 B | T3-Wasm stripped=" (str t3-gz) " B gz"))
         0))))
 

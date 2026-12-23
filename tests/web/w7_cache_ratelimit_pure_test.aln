@@ -8,10 +8,7 @@
 (import web.types :as wt)
 (import web.cache_core :as cc)
 (import web.ratelimit_core :as rlc)
-
-;; Assert ok with diagnostic label.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
+(import web_unit_helpers :only (chk require-ok))
 
 ;; Build a deterministic ASCII string of length n filled with byte ch.
 (def- repeat-byte ((n i64) (ch i64) (acc (list str))) -> str
@@ -65,9 +62,7 @@
 
 ;; Verify monotonic clock guards, TTL refusal/clamping, expiry, and Round 1 Phi=2 progress counterexample.
 (def- test-cache-clock-ttl-and-phi () -> bool
-  (let* ((cfg (match (cc/cache-cfg-validate (cc/make-cachecfg 1 4096 512 64 10 1 1000 5000 64))
-                ((res/Ok c) c)
-                ((res/Err e) (error e))))
+  (let* ((cfg (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 1 4096 512 64 10 1 1000 5000 64))))
          (c0 (cc/cache-new cfg))
          (k1 (cc/make-cachekey "t1" "ns1" "a"))
          (k2 (cc/make-cachekey "t1" "ns1" "b"))
@@ -105,9 +100,7 @@
 
 ;; Verify Round 2 small-shard ghost skip (max-bytes=4096, 512 B key > ghost reserve) and ghost-entries=0.
 (def- test-cache-ghost-and-replace () -> bool
-  (let* ((cfg-small (match (cc/cache-cfg-validate (cc/make-cachecfg 1 4096 1024 512 10 1 1000 60000 64))
-                      ((res/Ok c) c)
-                      ((res/Err e) (error e))))
+  (let* ((cfg-small (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 1 4096 1024 512 10 1 1000 60000 64))))
          (big-k1 (cc/make-cachekey "" "" (repeat-byte 500 97 nil)))
          (big-k2 (cc/make-cachekey "" "" (repeat-byte 500 98 nil)))
          (c0 (cc/cache-new cfg-small))
@@ -115,9 +108,7 @@
          (p2 (cc/cache-put (cdr p1) big-k2 "v2" 5000 200))
          (st-sm (cc/cache-stats (cdr p2)))
          ;; ghost-entries = 0 skips ghosts completely
-         (cfg-g0 (match (cc/cache-cfg-validate (cc/make-cachecfg 1 4096 512 64 10 0 1000 60000 64))
-                   ((res/Ok c) c)
-                   ((res/Err e) (error e))))
+         (cfg-g0 (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 1 4096 512 64 10 0 1000 60000 64))))
          (cg0 (cc/cache-new cfg-g0))
          (ka (cc/make-cachekey "t" "n" "a"))
          (kb (cc/make-cachekey "t" "n" "b"))
@@ -137,9 +128,7 @@
 
 ;; Verify synchronous O(log n) namespace purge, isolation, post-purge puts, and ns-record deletion at count=0.
 (def- test-cache-purge-ns () -> bool
-  (let* ((cfg (match (cc/cache-cfg-validate (cc/make-cachecfg 32 16384 512 128 10 16 1000 60000 64))
-                ((res/Ok c) c)
-                ((res/Err e) (error e))))
+  (let* ((cfg (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 32 16384 512 128 10 16 1000 60000 64))))
          (c0 (cc/cache-new cfg))
          (ka1 (cc/make-cachekey "t1" "alpha" "k1"))
          (ka2 (cc/make-cachekey "t1" "alpha" "k2"))
@@ -195,12 +184,8 @@
 
 ;; Run >= 10,000-op CacheCore invariant traces across normal and ghost-disabled configs.
 (def- test-cache-fuzz () -> bool
-  (let* ((cfg1 (match (cc/cache-cfg-validate (cc/make-cachecfg 16 4096 256 64 10 8 1000 60000 128))
-                 ((res/Ok c) c)
-                 ((res/Err e) (error e))))
-         (cfg2 (match (cc/cache-cfg-validate (cc/make-cachecfg 12 4096 256 64 25 0 1000 60000 32))
-                 ((res/Ok c) c)
-                 ((res/Err e) (error e)))))
+  (let* ((cfg1 (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 16 4096 256 64 10 8 1000 60000 128))))
+         (cfg2 (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 12 4096 256 64 25 0 1000 60000 32)))))
     (and (chk "cache-fuzz-10000" (cache-fuzz-loop (cc/cache-new cfg1) cfg1 42 0 10000))
          (chk "cache-fuzz-g0-2000" (cache-fuzz-loop (cc/cache-new cfg2) cfg2 99 0 2000)))))
 
@@ -214,8 +199,7 @@
 ;; Verify replace into M with freq=3 raises Phi by <= 5, queue fallback, scan resistance, and CachePutBusy invariants.
 (def- test-cache-phi-fallback-scan-busy () -> bool
   (let* (;; 1. Replace into M with freq=3 raises Phi by at most 5
-         (cfg-m (match (cc/cache-cfg-validate (cc/make-cachecfg 4 16384 256 64 25 4 1000 60000 64))
-                  ((res/Ok c) c) ((res/Err e) (error e))))
+         (cfg-m (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 4 16384 256 64 25 4 1000 60000 64))))
          (km (cc/make-cachekey "t" "m" "hot"))
          (c0 (cdr (cc/cache-put (cc/cache-new cfg-m) km "v0" 60000 100)))
          ;; Hit km once so freq=1 in S, then fill S to promote km into M
@@ -231,8 +215,7 @@
          (phi-post (cc/cache-potential (cdr rep-m)))
          (hit-m (cc/cache-get (cdr rep-m) km 110))
          ;; 2. Queue fallback when preferred queue is empty (S full, M empty, small-pct=50; and M populated, S empty)
-         (cfg-fb (match (cc/cache-cfg-validate (cc/make-cachecfg 2 8192 256 64 50 2 1000 60000 64))
-                   ((res/Ok c) c) ((res/Err e) (error e))))
+         (cfg-fb (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 2 8192 256 64 50 2 1000 60000 64))))
          (fb0 (cdr (cc/cache-put (cc/cache-new cfg-fb) (cc/make-cachekey "t" "fb" "a") "va" 60000 100)))
          (fb1 (cdr (cc/cache-put fb0 (cc/make-cachekey "t" "fb" "b") "vb" 60000 101)))
          ;; Both in S (M empty): inserting c must fall back/evict from S and succeed
@@ -242,8 +225,7 @@
                                  (cc/make-cachekey "t" "fb" "c") 104)))
          (fb4 (cc/cache-put fb3 (cc/make-cachekey "t" "fb" "d") "vd" 60000 105))
          ;; 3. Scan resistance: 4 hot keys promoted to M survive 200 one-hit scan keys in a 16-entry cache!
-         (cfg-sc (match (cc/cache-cfg-validate (cc/make-cachecfg 16 32768 256 64 25 16 1000 60000 64))
-                   ((res/Ok c) c) ((res/Err e) (error e))))
+         (cfg-sc (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 16 32768 256 64 25 16 1000 60000 64))))
          (h0 (cc/make-cachekey "t" "hot" "h0"))
          (h1 (cc/make-cachekey "t" "hot" "h1"))
          (h2 (cc/make-cachekey "t" "hot" "h2"))
@@ -259,8 +241,7 @@
          (sh2 (car (cc/cache-get sc-after h2 402)))
          (sh3 (car (cc/cache-get sc-after h3 403)))
          ;; 4. CachePutBusy invariants: evict-budget=1, max-entries=2, both entries in S with freq=1
-         (cfg-bz (match (cc/cache-cfg-validate (cc/make-cachecfg 2 8192 256 64 50 2 1000 60000 1))
-                   ((res/Ok c) c) ((res/Err e) (error e))))
+         (cfg-bz (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 2 8192 256 64 50 2 1000 60000 1))))
          (ka (cc/make-cachekey "t" "bz" "a"))
          (kb (cc/make-cachekey "t" "bz" "b"))
          (kc (cc/make-cachekey "t" "bz" "c"))

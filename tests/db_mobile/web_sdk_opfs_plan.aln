@@ -3,20 +3,17 @@
 (module web_sdk_opfs_plan
   (export run-opfs-faults)
   (import web_sdk_plan :as w)
+  (import web_sdk_plan_helpers :as wp)
 
   ;; Persistence failures, lock contention, quarantine, handle budgets, and free-space cache. Part 1.
   (def- run-opfs-faults-part-1 () -> (list any)
-    '(
+    `(
       (bind "o4" (call (ref "mkOpfs")))
       (bind "h4" (call (ref "mkHost") (ref "o4") 101))
       (call (field (field (ref "o4") "failWrite") "set") ".created" (call (ref "domErr") "AbortError" "crash"))
-      (bind "c1"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              ((return (call (field (ref "h4") "create") (object (entry "name" "CrashCre") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
+      (bind "c1" ,(wp/try-db "h4" "create" "CrashCre" (wp/tables-option "NOTES_SCHEMA")))
       (call (field (field (ref "o4") "failWrite") "clear"))
-      (bind "c2" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h4") "open") (object (entry "name" "CrashCre")))))))))
+      (bind "c2" ,(wp/try-db "h4" "open" "CrashCre"))
       (bind "c3"
         (field
           (field
@@ -24,11 +21,7 @@
             "children")
           "size"))
       (call (field (field (ref "o4") "failFlush") "set") ".stable" (call (ref "domErr") "AbortError" "fs"))
-      (bind "q1"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              ((return (call (field (ref "h4") "create") (object (entry "name" "QuarCreDb") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
+      (bind "q1" ,(wp/try-db "h4" "create" "QuarCreDb" (wp/tables-option "NOTES_SCHEMA")))
       (call (field (field (ref "o4") "failFlush") "clear"))
       (bind "qn"
         (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "QuarCreDb"))))
@@ -38,19 +31,12 @@
           (call (field (field (field (ref "h4") "adapter") "quarantineRegistry") "has")
             (interpolate (call (field (ref "C") "encodeDbName") "QuarCreDb") "/" (call (field (ref "qe") "slice") 3)))
           (call (field (field (call (field (field (ref "qn") "children") "get") (ref "qe")) "children") "has") ".write-failed")))
-      (bind "qRw"
-        (await
-          (call (ref "tryAsync")
-            (callback () ((return (call (field (ref "h4") "open") (object (entry "name" "QuarCreDb") (entry "requireWritable" (true))))))))))
-      (bind "qRo" (await (call (field (ref "h4") "open") (object (entry "name" "QuarCreDb") (entry "requireWritable" (false))))))
+      (bind "qRw" ,(wp/try-db "h4" "open" "QuarCreDb" '(entry "requireWritable" (true))))
+      (bind "qRo" ,(wp/await-db "h4" "open" "QuarCreDb" '(entry "requireWritable" (false))))
       (await (call (field (ref "h4") "close") (field (ref "qRo") "dbId")))
       (await (call (field (ref "h4") "destroy") "QuarCreDb"))
       (call (field (field (ref "o4") "failFlush") "set") ".created" (call (ref "domErr") "IOError" "fc"))
-      (bind "q2"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              ((return (call (field (ref "h4") "create") (object (entry "name" "QuarCreDb2") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
+      (bind "q2" ,(wp/try-db "h4" "create" "QuarCreDb2" (wp/tables-option "NOTES_SCHEMA")))
       (call (field (field (ref "o4") "failFlush") "clear"))
       (bind "q2n"
         (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "QuarCreDb2"))))
@@ -60,11 +46,7 @@
           (interpolate (call (field (ref "C") "encodeDbName") "QuarCreDb2") "/" (call (field (ref "q2e") "slice") 3))))
       (await (call (field (ref "h4") "destroy") "QuarCreDb2"))
       (call (field (field (ref "o4") "failWrite") "set") ".stable" (call (ref "domErr") "AbortError" "ws"))
-      (bind "u1"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              ((return (call (field (ref "h4") "create") (object (entry "name" "UnstableDb") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
+      (bind "u1" ,(wp/try-db "h4" "create" "UnstableDb" (wp/tables-option "NOTES_SCHEMA")))
       (call (field (field (ref "o4") "failWrite") "clear"))
       (bind "un"
         (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "UnstableDb"))))
@@ -72,25 +54,18 @@
       (call (field (ref "o4") "putRawFile")
         (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "UnstableDb") "/" (ref "ue") "/.stable")
         (new (ref "Uint8Array") (array 9 9 9)))
-      (bind "uEx"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              ((return (call (field (ref "h4") "create") (object (entry "name" "UnstableDb") (entry "tables" (ref "NOTES_SCHEMA"))))))))))
-      (bind "uOp" (await (call (field (ref "h4") "open") (object (entry "name" "UnstableDb")))))
+      (bind "uEx" ,(wp/try-db "h4" "create" "UnstableDb" (wp/tables-option "NOTES_SCHEMA")))
+      (bind "uOp" ,(wp/await-db "h4" "open" "UnstableDb"))
       (await (call (field (ref "h4") "close") (field (ref "uOp") "dbId")))
       (call (field (field (ref "o4") "failFlush") "set") ".created" (call (ref "domErr") "IOError" "bf"))
-      (bind "roFb" (await (call (field (ref "h4") "open") (object (entry "name" "UnstableDb") (entry "requireWritable" (false))))))
+      (bind "roFb" ,(wp/await-db "h4" "open" "UnstableDb" '(entry "requireWritable" (false))))
       (await (call (field (ref "h4") "close") (field (ref "roFb") "dbId")))
       (call (field (field (ref "o4") "failFlush") "clear"))
-      (bind "roRw"
-        (await
-          (call (ref "tryAsync")
-            (callback () ((return (call (field (ref "h4") "open") (object (entry "name" "UnstableDb") (entry "requireWritable" (true))))))))))
-      (bind "roQ" (await (call (field (ref "h4") "open") (object (entry "name" "UnstableDb") (entry "requireWritable" (false))))))
+      (bind "roRw" ,(wp/try-db "h4" "open" "UnstableDb" '(entry "requireWritable" (true))))
+      (bind "roQ" ,(wp/await-db "h4" "open" "UnstableDb" '(entry "requireWritable" (false))))
       (await (call (field (ref "h4") "close") (field (ref "roQ") "dbId")))
       (call (field (field (ref "o4") "failFlush") "set") ".destroying" (call (ref "domErr") "QuotaExceededError" "qd"))
-      (bind "qd1" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h4") "destroy") "UnstableDb")))))))
+      (bind "qd1" ,(wp/try-await '(call (field (ref "h4") "destroy") "UnstableDb")))
       (bind "qdRem"
         (call
           (field
@@ -103,13 +78,11 @@
       (call (field (field (ref "o4") "failFlush") "clear"))
       (await (call (field (ref "h4") "destroy") "UnstableDb"))
       (bind "unSz" (field (field (ref "un") "children") "size"))
-      (await
-        (call (field (ref "h4") "create")
-          (object (entry "name" "UnrDest") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "none"))))))
+      ,(wp/await-db "h4" "create" "UnrDest" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "none"))))
 
   ;; Persistence failures, lock contention, quarantine, handle budgets, and free-space cache. Part 2.
   (def- run-opfs-faults-part-2 () -> (list any)
-    '(
+    `(
       (bind "udn"
         (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (call (field (ref "C") "encodeDbName") "UnrDest"))))
       (bind (items "ude") (call (field (ref "Array") "from") (call (field (field (ref "udn") "children") "keys"))))
@@ -119,7 +92,7 @@
       (call (field (field (ref "o4") "failRead") "set") ".destroying" (call (ref "domErr") "NotReadableError" "ur"))
       (bind "flB" (field (ref "o4") "flushCount"))
       (bind "prB" (field (ref "h4") "classProbeCount"))
-      (bind "urR" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h4") "destroy") "UnrDest")))))))
+      (bind "urR" ,(wp/try-await '(call (field (ref "h4") "destroy") "UnrDest")))
       (bind "urNoFl" (and (same (field (ref "o4") "flushCount") (ref "flB")) (same (field (ref "h4") "classProbeCount") (ref "prB"))))
       (call (field (field (ref "o4") "failRead") "clear"))
       (await (call (field (ref "h4") "destroy") "UnrDest"))
@@ -141,17 +114,17 @@
             (entry "heapBudget" (big "16777216"))
             (entry "edId" (ref "edp"))
             (entry "encName" (ref "ep")))))
-      (bind "pw1" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h4") "destroy") "PowerDb")))))))
+      (bind "pw1" ,(wp/try-await '(call (field (ref "h4") "destroy") "PowerDb")))
       (call (field (ref "o4") "putRawFile") (interpolate (ref "OPFS_ROOT_DIR") "/" (ref "ep") "/ed-" (ref "edp") "/manifest.0")
         (new (ref "Uint8Array") 10))
       (await (call (field (ref "h4") "destroy") "PowerDb"))
       (bind "pwSz" (field (field (call (field (ref "o4") "getNode") (interpolate (ref "OPFS_ROOT_DIR") "/" (ref "ep"))) "children") "size"))
       (bind "o5" (call (ref "mkOpfs")))
       (bind "h5" (call (ref "mkHost") (ref "o5") 202))
-      (await (call (field (ref "h5") "create") (object (entry "name" "LockDb") (entry "tables" (ref "NOTES_SCHEMA")))))
-      (bind "db1" (await (call (field (ref "h5") "open") (object (entry "name" "LockDb")))))
-      (bind "lOp" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h5") "open") (object (entry "name" "LockDb")))))))))
-      (bind "lDs" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h5") "destroy") "LockDb")))))))
+      ,(wp/await-db "h5" "create" "LockDb" (wp/tables-option "NOTES_SCHEMA"))
+      (bind "db1" ,(wp/await-db "h5" "open" "LockDb"))
+      (bind "lOp" ,(wp/try-db "h5" "open" "LockDb"))
+      (bind "lDs" ,(wp/try-await '(call (field (ref "h5") "destroy") "LockDb")))
       (await (call (field (ref "h5") "close") (field (ref "db1") "dbId")))
       (bind "relExt" (undefined))
       (bind "extP"
@@ -160,11 +133,11 @@
           (object (entry "mode" "exclusive"))
           (callback () ((return (new (ref "Promise") (callback ("r") ((set (ref "relExt") (ref "r"))))))))))
       (await (call (field (ref "Promise") "resolve")))
-      (bind "lExt" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h5") "open") (object (entry "name" "LockDb")))))))))
+      (bind "lExt" ,(wp/try-db "h5" "open" "LockDb"))
       (call (ref "relExt"))
       (await (ref "extP"))
       (call (field (field (ref "o5") "failSyncLocked") "add") "manifest.0")
-      (bind "lSync" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "h5") "open") (object (entry "name" "LockDb")))))))))
+      (bind "lSync" ,(wp/try-db "h5" "open" "LockDb"))
       (call (field (field (ref "o5") "failSyncLocked") "clear"))
       (bind "reg" (new (ref "QuarantineRegistry") (field (ref "C") "STORE_QUAR_CAP")))
       (bind "preOk" (true))
@@ -180,22 +153,17 @@
       (bind "h6" (call (ref "mkHost") (ref "o6") 303))
       (bind "fl0" (field (ref "o6") "flushCount"))
       (bind "pr0" (field (ref "h6") "classProbeCount"))
-      (await
-        (call (field (ref "h6") "create")
-          (object (entry "name" "NoneDb") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "none"))))
-      (bind "ndb" (await (call (field (ref "h6") "open") (object (entry "name" "NoneDb")))))
+      ,(wp/await-db "h6" "create" "NoneDb" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "none"))
+      (bind "ndb" ,(wp/await-db "h6" "open" "NoneDb"))
       (await
         (call (field (ref "h6") "write") (field (ref "ndb") "dbId")
           (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "fast" (big "10")))))))))
+            ,(wp/insert-note '(big "1") "fast" '(big "10")))))
       (await (call (field (ref "h6") "close") (field (ref "ndb") "dbId")))
       (await (call (field (ref "h6") "destroy") "NoneDb"))
       (bind "noneZero" (and (same (field (ref "o6") "flushCount") (ref "fl0")) (same (field (ref "h6") "classProbeCount") (ref "pr0"))))
-      (await
-        (call (field (ref "h6") "create")
-          (object (entry "name" "SegDb") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "normal"))))
-      (bind "sdb" (await (call (field (ref "h6") "open") (object (entry "name" "SegDb")))))
+      ,(wp/await-db "h6" "create" "SegDb" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "normal"))
+      (bind "sdb" ,(wp/await-db "h6" "open" "SegDb"))
       (bind "sess" (field (call (field (ref "h6") "getDbInternalForTest") (field (ref "sdb") "dbId")) "session"))
       (set (field (ref "o6") "peakOpenHandleCount") (field (ref "o6") "openHandleCount"))
       (bind "lruOk" (true))
