@@ -178,7 +178,12 @@
     (let* ((vs (dbt/dbrow-vals row)) (n (len vs)))
       (strbuf-to-str (enc-vals (strbuf-push-u16! (strbuf-push-u64! (strbuf-new 64) (dbt/dbrow-pk row)) n) vs 0 n))))
 
-  ;; Decode values [i..n) from s[o..end) directly into affine out (6 args, zero cons/reverse/list-to-vec).
+  ;; True when r is a finite f64 (inline IEEE-754 bounds check avoids cross-module dbt/db-f64-finite-p call).
+  (defmacro finite-p (r)
+    `(and (or (f64> ,r -1.7976931348623157e308) (f64= ,r -1.7976931348623157e308))
+          (or (f64< ,r 1.7976931348623157e308) (f64= ,r 1.7976931348623157e308))))
+
+  ;; Decode values [i..n) from s[o..end) directly into affine out (6 args, typed vec-set, zero cons/reverse).
   (def- dec-vals-into ((s str) (o i64) (end i64) (i i64) (n i64) (out (!vec dbt/DbVal))) -> (? (vec dbt/DbVal))
     (cond
       ((fx>= i n) (if (fx= o end) out nil))
@@ -187,23 +192,23 @@
        (let ((tag (byte s o)))
          (cond
            ((fx= tag 0) (dec-vals-into s (fx+ o 1) end (fx+ i 1) n out))
-           ((fx= tag 4) (dec-vals-into s (fx+ o 1) end (fx+ i 1) n (put out i (dbt/DbBool nil))))
-           ((fx= tag 5) (dec-vals-into s (fx+ o 1) end (fx+ i 1) n (put out i (dbt/DbBool t))))
+           ((fx= tag 4) (dec-vals-into s (fx+ o 1) end (fx+ i 1) n (vec-set out i (dbt/DbBool nil))))
+           ((fx= tag 5) (dec-vals-into s (fx+ o 1) end (fx+ i 1) n (vec-set out i (dbt/DbBool t))))
            ((fx= tag 1)
             (if (fx> (fx+ o 9) end) nil
               (let ((x (bytes-i64-at s (fx+ o 1))))
-                (if (fixnump x) (dec-vals-into s (fx+ o 9) end (fx+ i 1) n (put out i (dbt/DbInt x))) nil))))
+                (if (fixnump x) (dec-vals-into s (fx+ o 9) end (fx+ i 1) n (vec-set out i (dbt/DbInt x))) nil))))
            ((fx= tag 2)
             (if (fx> (fx+ o 9) end) nil
               (let ((r (bytes-f64-at s (fx+ o 1))))
-                (if (dbt/db-f64-finite-p r) (dec-vals-into s (fx+ o 9) end (fx+ i 1) n (put out i (dbt/DbReal r))) nil))))
+                (if (finite-p r) (dec-vals-into s (fx+ o 9) end (fx+ i 1) n (vec-set out i (dbt/DbReal r))) nil))))
            ((or (fx= tag 3) (fx= tag 6))
             (if (fx> (fx+ o 5) end) nil
               (let* ((l (bytes-u32-at s (fx+ o 1))) (e (fx+ (fx+ o 5) l)))
                 (cond
                   ((fx> e end) nil)
-                  ((fx= tag 3) (dec-vals-into s e end (fx+ i 1) n (put out i (dbt/DbText (sub s (fx+ o 5) e)))))
-                  (t (dec-vals-into s e end (fx+ i 1) n (put out i (dbt/DbBytes (sub s (fx+ o 5) e)))))))))
+                  ((fx= tag 3) (dec-vals-into s e end (fx+ i 1) n (vec-set out i (dbt/DbText (sub s (fx+ o 5) e)))))
+                  (t (dec-vals-into s e end (fx+ i 1) n (vec-set out i (dbt/DbBytes (sub s (fx+ o 5) e)))))))))
            (t nil))))))
 
   ;; Decode and check the record read at loc for pk (its first len + 8 bytes; a mapped read may carry a few trailing
@@ -212,11 +217,14 @@
   (def- dec-record ((s str) (loc i64) (pk i64)) -> (? dbt/DbRow)
     (let ((ln (fxand loc 65535)))
       (if (or (fx< (len s) (fx+ ln 8)) (fx< ln 10) (not (fx= (bytes-u32-at s 0) ln))
-              (not (fx= (bytes-u32-at s 4) (crc32c-str 0 s 8 ln))) (not (= (bytes-i64-at s 8) pk)))
+              (not (fx= (bytes-u32-at s 4) (crc32c-str 0 s 8 ln))))
         nil
-        (let* ((nc (bytes-u16-at s 16))
-               (vs (dec-vals-into s 18 (fx+ ln 8) 0 nc (vec-make nc (dbt/DbNull)))))
-          (if (null vs) nil (dbt/make-dbrow pk vs))))))
+        (let ((rpk (bytes-i64-at s 8)))
+          (if (not (and (fixnump rpk) (fx= rpk pk)))
+            nil
+            (let* ((nc (bytes-u16-at s 16))
+                   (vs (dec-vals-into s 18 (fx+ ln 8) 0 nc (vec-make nc (dbt/DbNull)))))
+              (if (null vs) nil (dbt/make-dbrow pk vs))))))))
 
   ;; Read and decode the row at loc (from pschema-get, pschema-scan-range or an index query) for pk, or nil when the
   ;; read fails or the record does not check out. fd is the (pschema-ix-fd) register.
@@ -738,7 +746,7 @@
           (dbt/DbNull (row-size-check vs types (fx+ i 1) n (fx+ acc 1)))
           ((dbt/DbInt _) (if (fx= tc 1) (row-size-check vs types (fx+ i 1) n (fx+ acc 9)) -1))
           ((dbt/DbReal r)
-           (if (and (fx= tc 2) (dbt/db-f64-finite-p r)) (row-size-check vs types (fx+ i 1) n (fx+ acc 9)) -1))
+           (if (and (fx= tc 2) (finite-p r)) (row-size-check vs types (fx+ i 1) n (fx+ acc 9)) -1))
           ((dbt/DbText s)
            (if (fx= tc 3) (row-size-check vs types (fx+ i 1) n (fx+ acc (fx+ 5 (len s)))) -1))
           ((dbt/DbBool _) (if (fx= tc 4) (row-size-check vs types (fx+ i 1) n (fx+ acc 1)) -1))
@@ -1099,27 +1107,31 @@
         (results-down (wr (wr st d pk) (fx+ d 1) loc) (fx+ i 1) n))))
 
   ;; Rows whose column c lies in [lo, hi] (from: the index key to resume from, as the next register returned, or -1
-  ;; to start; clamped to the query's first key), at most limit (<= 512): the count register and the scan buffer get their (pk, loc) pairs in (prefix,
-  ;; pk) order (value order for exact prefixes), the next register the key to resume from (-1 when done).
+  ;; to start; clamped to the query's first key), at most limit (<= 512): skips IQ allocation on covering exact-bucket
+  ;; fast path and skips redundant checks when lo and hi are identical (pschema-idx-lookup).
   (def pschema-idx-range ((st !i64-vec) (c i64) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64) (from i64)) -> !i64-vec
     (!fs !fs-ro !try)
-    (let* ((s (if (and (fx>= c 0) (fx< c 20)) (col-slot (rd st (ux idx)) c 1) 0))
-           (tc (if (fx> s 0) (col-type (rd st (ux types)) c) 0))
-           (ok (and (fx> s 0) (query-val-ok-p lo tc) (query-val-ok-p hi tc)))
+    (let* ((idx (rd-fx st (ux idx)))
+           (s (if (and (fx>= c 0) (fx< c 20)) (col-slot idx c 1) 0))
+           (tc (if (fx> s 0) (col-type (rd-fx st (ux types)) c) 0))
+           (same (eq lo hi))
+           (ok (and (fx> s 0) (query-val-ok-p lo tc) (or same (query-val-ok-p hi tc))))
            (lim (cond ((fx< limit 0) 0) ((fx> limit 512) 512) (t limit))))
       (cond
         ((errp st) st)
         ((not ok) (set-err st (PS-ERR-IDX)))
-        ((or (fx= lim 0) (fx> (dbt/dbval-compare lo hi) 0)) (wr (wr st (ux count) 0) (ux next) -1))
+        ((or (fx= lim 0) (and (not same) (fx> (dbt/dbval-compare lo hi) 0))) (wr (wr st (ux count) 0) (ux next) -1))
         (t
-         (let* ((plo (val-prefix lo)) (phi (val-prefix hi)) (cov (or (inl-p st) (cov-p (rd st (ux idx)) s)))
-                (q (make-iq s c tc lo hi plo phi (ikey s phi (PKMASK)) cov))
+         (let* ((plo (val-prefix lo)) (phi (if same plo (val-prefix hi)))
+                (cov (or (inl-p st) (cov-p idx s)))
+                (khi (ikey s phi (PKMASK)))
                 (k0 (if (fx< from (ikey s plo 0)) (ikey s plo 0) from)))
            (cond
-             ((fx> k0 (iq-khi q)) (wr (wr st (ux count) 0) (ux next) -1))
-             ((and cov (exact-bucket-p tc plo) (exact-bucket-p tc phi)) (sync-err (iq-direct st k0 (iq-khi q) lim)))
-             (t (let* (((s1 !i64-vec) (if (inl-p st) (inl-iq-run st q k0 0 lim) (iq-run st q k0 0 lim)))
-                       (n (rd s1 (ux count))))
+             ((fx> k0 khi) (wr (wr st (ux count) 0) (ux next) -1))
+             ((and cov (exact-bucket-p tc plo) (or same (exact-bucket-p tc phi))) (sync-err (iq-direct st k0 khi lim)))
+             (t (let* ((q (make-iq s c tc lo hi plo phi khi cov))
+                       ((s1 !i64-vec) (if (inl-p st) (inl-iq-run st q k0 0 lim) (iq-run st q k0 0 lim)))
+                       (n (rd-fx s1 (ux count))))
                   (sync-err (results-down s1 0 n))))))))))
 
   ;; A covering query whose prefix range holds only exact buckets: the index scan itself is the answer, so the scan
@@ -1165,22 +1177,23 @@
   ;; keys to delete afterwards, and the number of new pks.
   (struct IPlan (heads (list i64)) (ks (list i64)) (vs (list i64)) (dels (list i64)) (new i64))
 
-  ;; Copy the m data words for keys k0 .. k0 + m - 1 from scan pairs [i, i1) into uv starting at byte offset dst;
-  ;; returns t when all m words matched and were valid, else nil. A borrow of the state.
-  (def- buf-fill-u8 ((st &i64-vec) (i i64) (i1 i64) (k0 i64) (m i64) (uv !u8-vec) (dst i64)) -> (? u8-vec)
-    (cond
-      ((fx<= m 0) uv)
-      ((fx>= i i1) nil)
-      (t
-       (let ((k (rd-fx st (pg/pager-ix-scan-key i))) (w (rd st (pg/pager-ix-scan-val i))))
-         (cond
-           ((fx< k k0) (buf-fill-u8 st (fx+ i 1) i1 k0 m uv dst))
-           ((and (fx= k k0) (il/inl-word-ok-p w))
-            (buf-fill-u8 st (fx+ i 1) i1 (fx+ k0 1) (fx- m 1) (u8-vec-set-u56 uv dst w) (fx+ dst 7)))
-           (t nil))))))
+  ;; Copy the m data words for keys k0 .. k0 + m - 1 from scan pairs [i, i1) (packed as (i<<16)|i1 for 6-arg zero-spill)
+  ;; into uv starting at byte offset dst; returns uv when all m words matched and were valid, else nil.
+  (def- buf-fill-u8 ((st &i64-vec) (ii i64) (k0 i64) (m i64) (uv !u8-vec) (dst i64)) -> (? u8-vec)
+    (let ((i (fxshr ii 16)) (i1 (fxand ii 65535)))
+      (cond
+        ((fx<= m 0) uv)
+        ((fx>= i i1) nil)
+        (t
+         (let ((k (rd-fx st (pg/pager-ix-scan-key i))) (w (rd st (pg/pager-ix-scan-val i))))
+           (cond
+             ((fx< k k0) (buf-fill-u8 st (fx+ ii 65536) k0 m uv dst))
+             ((and (fx= k k0) (il/inl-word-ok-p w))
+              (buf-fill-u8 st (fx+ ii 65536) (fx+ k0 1) (fx- m 1) (u8-vec-set-u56 uv dst w) (fx+ dst 7)))
+             (t nil)))))))
 
-  ;; The row of pk with head h: decoded directly from a compact u8-vec (zero strbuf / whole-row str) for an inline head,
-  ;; or read from the heap for a positive loc; nil on any missing entry or decode mismatch. A borrow of the state.
+  ;; The row of pk with head h: decoded directly from a compact u8-vec (fast-paths 1-data-word k=2 inline rows without
+  ;; buf-fill-u8), or read from the heap for a positive loc; nil on any missing entry or decode mismatch.
   (def- buf-row ((st &i64-vec) (i0 i64) (i1 i64) (pk i64) (h i64)) -> (? dbt/DbRow) (!fs-ro !try)
     (cond
       ((fx> h 0) (st-row st h pk))
@@ -1190,7 +1203,11 @@
               (d (fxxor h -1152921504606846976))
               ((u0 !u8-vec) (u8-vec-make (fx+ 6 (fx* 7 (fx- k 1))) 0))
               ((u1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u32 u0 0 (fxand d 4294967295)) 4 (fxand (fxshr d 32) 65535)))
-              (uv (buf-fill-u8 st i0 i1 (rkey pk (il/inl-head-base h)) (fx- k 1) u1 6))
+              (k0 (rkey pk (il/inl-head-base h)))
+              (uv (if (and (fx= k 2) (fx>= (fx- i1 2) i0) (fx= (rd-fx st (pg/pager-ix-scan-key (fx- i1 2))) k0))
+                    (let ((w (rd st (pg/pager-ix-scan-val (fx- i1 2)))))
+                      (if (il/inl-word-ok-p w) (u8-vec-set-u56 u1 6 w) nil))
+                    (buf-fill-u8 st (fxor (fxshl i0 16) i1) k0 (fx- k 1) u1 6)))
               (vs (if (null uv) nil (il/inl-decode-u8 uv k (rd-fx st (ux types)) (rd-fx st (ux ncols))))))
          (if (null vs) nil (dbt/make-dbrow pk vs))))))
 
@@ -1308,12 +1325,16 @@
   (def- data-words ((out !i64-vec) (w i64) (bs str) (o i64) (nb i64) (j i64) (k i64)) -> !i64-vec
     (if (fx>= j k) out (data-words (i64-vec-set out w (il/inl-batch-data bs o j nb)) (fx+ w 1) bs o nb (fx+ j 1) k)))
 
-  ;; Single-pass index key builder for rows[i..n) when column c has no nulls; returns nil on the first null so caller
-  ;; falls back to the sparse prefix/ikeys/ivals path (eliminates ps allocation and 2 passes on dense columns).
+  ;; Single-pass index key builder for rows[i..n) when column c has no nulls (inlines DbInt prefix before val-prefix);
+  ;; returns nil on the first null so caller falls back to the sparse prefix/ikeys/ivals path.
   (def- ikeys-dense ((rows (vec dbt/DbRow)) (c i64) (s i64) (out !i64-vec) (i i64) (n i64)) -> (? i64-vec)
     (if (fx>= i n)
       out
-      (let* ((r (at rows i)) (p (val-prefix (at (dbt/dbrow-vals r) c))))
+      (let* ((r (at rows i))
+             (v (at (dbt/dbrow-vals r) c))
+             (p (match v
+                  ((dbt/DbInt x) (cond ((fx< x -33554432) 0) ((fx> x 33554431) (PMAX)) (t (fx+ x 33554432))))
+                  (_ (val-prefix v)))))
         (if (fx< p 0)
           nil
           (ikeys-dense rows c s (i64-vec-set out i (ikey s p (dbt/dbrow-pk r))) (fx+ i 1) n)))))
