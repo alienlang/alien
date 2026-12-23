@@ -1,0 +1,12 @@
+;;; AIR text helpers shared by compiler regression scripts.
+
+(module air_fixture_text
+  (export func-text)
+
+  ;; Slice a function out of the compiler's printed AIR, or return empty text if absent.
+  (def func-text ((air str) (name str)) -> str
+    (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
+      (if (fx< i 0)
+        ""
+        (let ((j (string-find air "\n  (func " (fx+ i 1))))
+          (sub air i (if (fx< j 0) (len air) j)))))))

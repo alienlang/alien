@@ -12,6 +12,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import runner_fixtures :only (safe-home-bin wasi-runner-js))
 
 ;; Join directory and child file name.
 (def- jp ((dir str) (name str)) -> str (cat dir (cat "/" name)))
@@ -43,15 +44,6 @@
     ((fx= (byte ov 0) 47) (if (sh/safe-exe-p ov) ov nil))
     (t (sh/which ov))))
 
-;; Probe `$HOME/bin/<name>` and `$HOME/.local/bin/<name>` strictly via `sh/safe-exe-p`.
-(def- safe-home-bin ((bin-name str)) -> (? str) (!fs-ro !exec)
-  (let ((home (sh/getenv "HOME")))
-    (if (or (null home) (not (stringp home)) (fx= (len home) 0) (not (fx= (byte home 0) 47)))
-      nil
-      (let ((p1 (cat home (cat "/bin/" bin-name)))
-            (p2 (cat home (cat "/.local/bin/" bin-name))))
-        (cond ((sh/safe-exe-p p1) p1) ((sh/safe-exe-p p2) p2) (t nil))))))
-
 ;; Locate a JS runtime (node or bun) via env override, PATH, or safe `$HOME` bin.
 (def- find-js-rt ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
   (let ((ov (safe-override (sh/getenv env-name))))
@@ -68,38 +60,6 @@
         (if (not (null q0))
           q0
           (let ((w (sh/which "qemu-aarch64"))) (if (not (null w)) w (safe-home-bin "qemu-aarch64"))))))))
-
-;; Minimal pure JS WASI runner for Node and Bun.
-(def- wasi-runner-js () -> str
-  (cat
-    "import fs from 'node:fs';\n"
-    "const bytes = fs.readFileSync(process.argv[2]);\n"
-    "let mem = null; const out = [];\n"
-    "const wasi = {\n"
-    "  args_sizes_get(a,b){ const dv=new DataView(mem.buffer); dv.setUint32(a,0,true); dv.setUint32(b,0,true); return 0; },\n"
-    "  args_get(){ return 0; },\n"
-    "  environ_sizes_get(a,b){ const dv=new DataView(mem.buffer); dv.setUint32(a,0,true); dv.setUint32(b,0,true); return 0; },\n"
-    "  environ_get(){ return 0; },\n"
-    "  fd_write(fd,iovs,len,nwr){\n"
-    "    const dv=new DataView(mem.buffer); let tot=0;\n"
-    "    for(let i=0;i<len;i++){\n"
-    "      const p=dv.getUint32(iovs+i*8,true), l=dv.getUint32(iovs+i*8+4,true);\n"
-    "      if(fd===1) out.push(Buffer.from(mem.buffer,p,l).toString('utf8'));\n"
-    "      else if(fd===2) process.stderr.write(Buffer.from(mem.buffer,p,l).toString('utf8'));\n"
-    "      tot+=l;\n"
-    "    }\n"
-    "    dv.setUint32(nwr,tot,true); return 0;\n"
-    "  },\n"
-    "  fd_read(){ return 8; }, fd_close(){ return 0; }, fd_fdstat_get(){ return 8; }, fd_seek(){ return 0; },\n"
-    "  fd_prestat_get(){ return 8; }, fd_prestat_dir_name(){ return 8; },\n"
-    "  clock_time_get(id,p,outp){ new DataView(mem.buffer).setBigUint64(outp,1000000n,true); return 0; },\n"
-    "  random_get(buf,len){ new Uint8Array(mem.buffer,buf,len).fill(7); return 0; },\n"
-    "  proc_exit(code){ process.stdout.write(out.join('')); process.exit(code); },\n"
-    "};\n"
-    "const inst = await WebAssembly.instantiate(await WebAssembly.compile(bytes), { wasi_snapshot_preview1: wasi });\n"
-    "mem = inst.exports.memory;\n"
-    "inst.exports._start();\n"
-    "process.stdout.write(out.join(''));\n"))
 
 ;; Fixture 1: fixnum multiply accumulator loops (call-free and GC-allocating).
 (def- fxmul-fixture () -> str

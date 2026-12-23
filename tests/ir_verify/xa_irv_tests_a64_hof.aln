@@ -872,143 +872,148 @@
     (list 'xa-air-a64-mir-dump "a64-test" nil nil
       (list (list "xfn_t0_b" 0 32 t f-b) (list "xfn_t0_k" 0 32 t f-k) (list "xfn_t0_c" 0 32 t f-c)))))
 
-;; Negative AArch64 forgery fixtures (part 10): HOF empty-container `init` pass-through, FP/CS sinks, re-tag soundness,
-;; `rt_b_xa_try` `#(ok r)`/`#(err m)`/indirect/MV/nested vector laundering, static-closure & copy-alias guards.
+;; Resolve short error tag to expected AArch64 static-address rejection substring.
+(def- xav-hof-err ((tag any)) -> str
+  (if (stringp tag) tag
+    (case tag
+      (x0 "forbidden store through static code/data label address x0")
+      (x1 "forbidden store through static code/data label address x1")
+      (x2 "forbidden store through static code/data label address x2")
+      (x3 "forbidden store through static code/data label address x3")
+      (x19 "forbidden store through static code/data label address x19")
+      (mf-fp "passed in fp to rt_b_map_fold (stores through parameter)")
+      (mf-cs "passed in x24 to rt_b_map_fold (stores through parameter)")
+      (up-cs "passed in x23 to rt_b_unwind_protect (stores through parameter)")
+      (up-fp "passed in fp to rt_b_unwind_protect (stores through parameter)")
+      (w1-fp "passed in fp to xfn_t0_w (stores through parameter)")
+      (w2-fp "passed in fp to xfn_t0_w2 (stores through parameter)")
+      (w1-tc "passed in tc to xfn_t0_w (stores through parameter)")
+      (blr "passed in x0 to closure call blr (stores through parameter)")
+      (cc "in staged arguments to rt_call_clo (stores through parameter)")
+      (fc "in staged arguments to rt_b_funcall (stores through parameter)")
+      (dpush "runtime routine rt_b_defer_push called with an unverified closure value in x1")
+      (wx0 "passed in x0 to xfn_t0_w (stores through parameter)")
+      (wx1 "passed in x1 to xfn_t0_w (stores through parameter)")
+      (wx2 "passed in x2 to xfn_t0_w (stores through parameter)")
+      (wx3 "passed in x3 to xfn_t0_w (stores through parameter)")
+      (else (cat "passed in " (str tag) " to xfn_t0_w (stores through parameter)")))))
+
+;; Dispatch a compact tag0 fixture `(fn-tag kind sink-p)` to its AArch64 dump builder.
+(def- xav-hof-dump-by ((fn-tag any) (kind any) (sink-p bool)) -> list
+  (case fn-tag
+    (ind-cs (xav-a64-tag0-ind-cs-dump kind sink-p))
+    (sum-nt5 (xav-a64-tag0-sum-nt5-dump kind sink-p))
+    (sum-x1 (xav-a64-tag0-sum-nt5-x1-dump kind sink-p))
+    (ind-mv (xav-a64-tag0-ind-mv-x1-dump sink-p))
+    (hof (xav-a64-tag0-hof-dump kind sink-p))
+    (hof-w (xav-a64-tag0-hof-wrap-dump kind sink-p))
+    (hof-i (xav-a64-tag0-hof-init-dump kind sink-p))
+    (xtry (xav-a64-tag0-xtry-dump kind sink-p))
+    (xcfg (xav-a64-tag0-xtry-cfg-dump kind sink-p))
+    (xchn (xav-a64-tag0-xtry-chan-dump kind sink-p))
+    (gpin (xav-a64-tag0-guard-pin-dump kind sink-p))
+    (sclo (xav-a64-tag0-hof-sclo-dump kind sink-p))
+    (retag (xav-a64-tag0-retag-dump kind sink-p))
+    (up (xav-a64-tag0-up-dump kind))
+    (gpin2 (xav-a64-tag0-guard-pin2-dump kind sink-p))
+    (wprec (xav-a64-tag0-wrap-prec-dump kind sink-p))
+    (saddr (xav-a64-tag0-sclo-addr-dump kind sink-p))
+    (nt5p (xav-a64-tag0-nt5-pin-dump kind sink-p))
+    (fpb (xav-a64-tag0-fp-bank-dump kind sink-p))
+    (fps (xav-a64-tag0-fp-split-dump kind sink-p))
+    (fuel (xav-a64-tag0-sclo-fuel-dump sink-p))
+    (nrsh (xav-a64-tag0-nt5-nrsh-dump kind sink-p))
+    (nt5g (xav-a64-tag0-nt5-guard-dump kind sink-p))
+    (else (xav-a64-tag0-nt5-ext-dump kind sink-p))))
+
+;; Map compact `(stem flag fn-tag kind err)` rows into negative AArch64 forgery cases.
+(def- xav-hof-mk-neg ((rows list)) -> list
+  (xav-a64-csp-lmap
+    (lambda ((r list)) (list (cat "a64-neg-sa-tag0-" (car r)) (nth 1 r)
+                         (xav-hof-dump-by (nth 2 r) (nth 3 r) t) (xav-hof-err (nth 4 r))))
+    rows))
+
+;; Map compact `(stem flag fn-tag kind sink-p)` rows into positive AArch64 control cases.
+(def- xav-hof-mk-pos ((rows list)) -> list
+  (xav-a64-csp-lmap
+    (lambda ((r list)) (list (cat "a64-pos-sa-tag0-" (car r)) (nth 1 r)
+                         (xav-hof-dump-by (nth 2 r) (nth 3 r) (not (null (nth 4 r))))))
+    rows))
+
+;; Map paired negative rows `(stem flag fn-tag kind err [pos-stem])` into sink-free positive twins.
+(def- xav-hof-mk-sinkfree ((rows list)) -> list
+  (xav-a64-csp-lmap
+    (lambda ((r list))
+      (let ((ps (if (fx>= (xav-list-len r) 6) (nth 5 r) (cat (car r) "-sinkfree"))))
+        (list (cat "a64-pos-sa-tag0-" ps) (nth 1 r) (xav-hof-dump-by (nth 2 r) (nth 3 r) nil))))
+    rows))
+
+;; Negative AArch64 forgery fixtures (part 10): HOF empty-container `init`, FP/CS sinks, `rt_b_xa_try`, sclo & re-tag.
 (def xav-a64-neg-tag0-pro-cases-j () -> list
-  (let ((err "forbidden store through static code/data label address x0")
-        (err1 "forbidden store through static code/data label address x1")
-        (err2 "forbidden store through static code/data label address x2")
-        (err3 "forbidden store through static code/data label address x3")
-        (efp "passed in fp to rt_b_map_fold (stores through parameter)")
-        (ecs "passed in x24 to rt_b_map_fold (stores through parameter)")
-        (eup-cs "passed in x23 to rt_b_unwind_protect (stores through parameter)")
-        (eup-fp "passed in fp to rt_b_unwind_protect (stores through parameter)"))
-    (list
-      (list "a64-neg-sa-tag0-hof-up-cln-cs-store" t (xav-a64-tag0-up-dump 'cln-cs) eup-cs)
-      (list "a64-neg-sa-tag0-hof-up-cln-fp-store" t (xav-a64-tag0-up-dump 'cln-fp) eup-fp)
-      (list "a64-neg-sa-tag0-hof-up-direct-ret" t (xav-a64-tag0-up-dump 'dir-ret) err)
-      (list "a64-neg-sa-tag0-hof-dpush-forged-cln" t (xav-a64-tag0-up-dump 'dpush-forged)
-        "runtime routine rt_b_defer_push called with an unverified closure value in x1")
-      (list "a64-neg-sa-tag0-hof-dpush-static-cln" t (xav-a64-tag0-up-dump 'dpush-static)
-        "runtime routine rt_b_defer_push called with an unverified closure value in x1")
-      (list "a64-neg-sa-tag0-hof-map-fold-init" t (xav-a64-tag0-hof-init-dump 'map-fold-init t) err)
-      (list "a64-neg-sa-tag0-hof-map-fold-init-t5" t (xav-a64-tag0-hof-init-dump 'map-fold-init-t5 t) err)
-      (list "a64-neg-sa-tag0-hof-map-fold-init-tg" t (xav-a64-tag0-hof-init-dump 'map-fold-init-tg t) err)
-      (list "a64-neg-sa-tag0-hof-pfold-init" nil (xav-a64-tag0-hof-init-dump 'pfold-init t) err)
-      (list "a64-neg-sa-tag0-hof-acr-pfold-init" nil (xav-a64-tag0-hof-init-dump 'acr-pfold-init t) err)
-      (list "a64-neg-sa-tag0-hof-wrap-init" t (xav-a64-tag0-hof-init-dump 'wrap-init t) err)
-      (list "a64-neg-sa-tag0-hof-wrap-init-tg" t (xav-a64-tag0-hof-init-dump 'wrap-init-tg t) err)
-      (list "a64-neg-sa-tag0-hof-fp-stin" t (xav-a64-tag0-hof-init-dump 'fp-stin t) efp)
-      (list "a64-neg-sa-tag0-hof-fp-stin-dyn" t (xav-a64-tag0-hof-init-dump 'fp-stin-dyn t) efp)
-      (list "a64-neg-sa-tag0-hof-fp-stin-sclo" t (xav-a64-tag0-hof-init-dump 'fp-stin-sclo t) efp)
-      (list "a64-neg-sa-tag0-hof-fp-stin-tg" t (xav-a64-tag0-hof-init-dump 'fp-stin-tg t) efp)
-      (list "a64-neg-sa-tag0-hof-cs-stin" t (xav-a64-tag0-hof-init-dump 'cs-stin t) ecs)
-      (list "a64-neg-sa-tag0-hof-xa-try-spill" nil (xav-a64-tag0-xtry-dump 'spill t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-alu" nil (xav-a64-tag0-xtry-dump 'alu t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-at" nil (xav-a64-tag0-xtry-dump 'at t) err)
-      (list "a64-neg-sa-tag0-hof-xa-try-t5" nil (xav-a64-tag0-xtry-dump 't5 t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-wrap" nil (xav-a64-tag0-xtry-dump 'wrap t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-wrap-tail" nil (xav-a64-tag0-xtry-dump 'wrap-tail t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-wrap-unpk" nil (xav-a64-tag0-xtry-dump 'wrap-unpk t) err)
-      (list "a64-neg-sa-tag0-hof-xa-try-wrap-unpk-at" nil (xav-a64-tag0-xtry-dump 'wrap-unpk-at t) err)
-      (list "a64-neg-sa-tag0-hof-xa-try-mapfold-init" nil (xav-a64-tag0-xtry-dump 'mapfold-init t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-join" nil (xav-a64-tag0-xtry-cfg-dump 'join t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-spill-join" nil (xav-a64-tag0-xtry-cfg-dump 'spill-join t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-slot-reload" nil (xav-a64-tag0-xtry-cfg-dump 'slot-reload t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-wrap-spill" nil (xav-a64-tag0-xtry-cfg-dump 'wrap-spill t) err)
-      (list "a64-neg-sa-tag0-hof-xa-try-err-dyn" nil (xav-a64-tag0-xtry-chan-dump 'err-dyn t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-err-sclo" nil (xav-a64-tag0-xtry-chan-dump 'err-sclo t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-err-at" nil (xav-a64-tag0-xtry-chan-dump 'err-at t) err)
-      (list "a64-neg-sa-tag0-hof-xa-try-err-vecref" nil (xav-a64-tag0-xtry-chan-dump 'err-vecref t) err)
-      (list "a64-neg-sa-tag0-hof-xa-try-err-wrap" nil (xav-a64-tag0-xtry-chan-dump 'err-wrap t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-ind-blr" nil (xav-a64-tag0-xtry-chan-dump 'ind-blr t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-ind-callclo" nil (xav-a64-tag0-xtry-chan-dump 'ind-callclo t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-ind-mapfold" nil (xav-a64-tag0-xtry-chan-dump 'ind-mapfold t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-ind-mapfold-wrap" nil (xav-a64-tag0-xtry-chan-dump 'ind-mapfold-wrap t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-ind-nested" nil (xav-a64-tag0-xtry-chan-dump 'ind-nested t) err3)
-      (list "a64-neg-sa-tag0-hof-xa-try-ind-nested-wrap" nil (xav-a64-tag0-xtry-chan-dump 'ind-nested-wrap t) err3)
-      (list "a64-neg-sa-tag0-hof-xa-try-ind-mv-x1" nil (xav-a64-tag0-xtry-chan-dump 'ind-mv-x1 t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-ind-tail-br" nil (xav-a64-tag0-xtry-chan-dump 'ind-tail-br t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-err-trans" nil (xav-a64-tag0-xtry-chan-dump 'xtry-no-adr t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-ldp-b2" nil (xav-a64-tag0-guard-pin-dump 'xtry-ldp-b2 t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-pass-bl" nil (xav-a64-tag0-guard-pin-dump 'xtry-pass-bl t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-pass-b" nil (xav-a64-tag0-guard-pin-dump 'xtry-pass-b t) err2)
-      (list "a64-neg-sa-tag0-hof-xa-try-csel" nil (xav-a64-tag0-guard-pin-dump 'xtry-csel t) err2)
-      (list "a64-neg-sa-tag0-hof-sclo-bad" t (xav-a64-tag0-hof-sclo-dump 'sclo-bad t) err)
-      (list "a64-neg-sa-tag0-hof-sclo-ambig" t (xav-a64-tag0-guard-pin-dump 'sclo-ambig t) err)
-      (list "a64-neg-sa-tag0-hof-sclo-bl-clob" t (xav-a64-tag0-guard-pin-dump 'sclo-bl-clob t) err)
-      (list "a64-neg-sa-tag0-hof-sclo-wmask" t (xav-a64-tag0-guard-pin-dump 'sclo-wmask t) err)
-      (list "a64-neg-sa-tag0-hof-sclo-lbl" t (xav-a64-tag0-guard-pin-dump 'sclo-lbl t) err)
-      (list "a64-neg-sa-tag0-sum-alias-clob-d" t (xav-a64-tag0-guard-pin-dump 'alias-clob-d t) err)
-      (list "a64-neg-sa-tag0-sum-alias-clob-s" t (xav-a64-tag0-guard-pin-dump 'alias-clob-s t) err)
-      (list "a64-neg-sa-tag0-sum-t0-odd-imm" t (xav-a64-tag0-hof-sclo-dump 't0-odd t) err)
-      (list "a64-neg-sa-tag0-sum-t0-andbm-addi8" t (xav-a64-tag0-retag-dump 'andbm-addi8 t) err1)
-      (list "a64-neg-sa-tag0-sum-t0-andbm-addr8" t (xav-a64-tag0-retag-dump 'andbm-addr8 t) err1)
-      (list "a64-neg-sa-tag0-sum-t0-fixnum-addi16" t (xav-a64-tag0-retag-dump 'fixnum-addi16 t) err1)
-      (list "a64-neg-sa-tag0-sum-t0-fixnum-addi12" t (xav-a64-tag0-retag-dump 'fixnum-addi12 t) err1)
-      (list "a64-neg-sa-tag0-sum-t0-add-retag" t (xav-a64-tag0-retag-dump 't0-add-retag t) err1)
-      (list "a64-neg-sa-tag0-sum-t0-ubfm-lsl3" t (xav-a64-tag0-retag-dump 'ubfm-lsl3 t) err1)
-      (list "a64-neg-sa-tag0-sum-t0-andbm-addr65k" t (xav-a64-tag0-retag-dump 'andbm-addr65k t) err1)
-      (list "a64-neg-sa-tag0-retag-raw-nt5" t (xav-a64-tag0-retag-dump 'pa-raw t) err1)
-      (list "a64-neg-sa-tag0-andbm-imms61" t (xav-a64-tag0-retag-dump 'andbm-imms61 t) err)
-      (list "a64-neg-sa-tag0-taken-ne" t (xav-a64-tag0-retag-dump 't0-taken-ne t) err)
-      (list "a64-neg-sa-tag0-movz-odd" t (xav-a64-tag0-retag-dump 'movz-odd t) err)
-      (list "a64-neg-sa-tag0-join-mixed" t (xav-a64-tag0-retag-dump 't0-join t) err)
-      (list "a64-neg-sa-tag0-alias-overwrite" t (xav-a64-tag0-retag-dump 't0-alias-clob t) err))))
+  (xav-hof-mk-neg
+    '(("hof-up-cln-cs-store" t up cln-cs up-cs) ("hof-up-cln-fp-store" t up cln-fp up-fp)
+      ("hof-up-direct-ret" t up dir-ret x0) ("hof-dpush-forged-cln" t up dpush-forged dpush)
+      ("hof-dpush-static-cln" t up dpush-static dpush) ("hof-map-fold-init" t hof-i map-fold-init x0)
+      ("hof-map-fold-init-t5" t hof-i map-fold-init-t5 x0) ("hof-map-fold-init-tg" t hof-i map-fold-init-tg x0)
+      ("hof-pfold-init" nil hof-i pfold-init x0) ("hof-acr-pfold-init" nil hof-i acr-pfold-init x0)
+      ("hof-wrap-init" t hof-i wrap-init x0) ("hof-wrap-init-tg" t hof-i wrap-init-tg x0)
+      ("hof-fp-stin" t hof-i fp-stin mf-fp) ("hof-fp-stin-dyn" t hof-i fp-stin-dyn mf-fp)
+      ("hof-fp-stin-sclo" t hof-i fp-stin-sclo mf-fp) ("hof-fp-stin-tg" t hof-i fp-stin-tg mf-fp)
+      ("hof-cs-stin" t hof-i cs-stin mf-cs) ("hof-xa-try-spill" nil xtry spill x2)
+      ("hof-xa-try-alu" nil xtry alu x2) ("hof-xa-try-at" nil xtry at x0) ("hof-xa-try-t5" nil xtry t5 x2)
+      ("hof-xa-try-wrap" nil xtry wrap x2) ("hof-xa-try-wrap-tail" nil xtry wrap-tail x2)
+      ("hof-xa-try-wrap-unpk" nil xtry wrap-unpk x0) ("hof-xa-try-wrap-unpk-at" nil xtry wrap-unpk-at x0)
+      ("hof-xa-try-mapfold-init" nil xtry mapfold-init x2) ("hof-xa-try-join" nil xcfg join x2)
+      ("hof-xa-try-spill-join" nil xcfg spill-join x2) ("hof-xa-try-slot-reload" nil xcfg slot-reload x2)
+      ("hof-xa-try-wrap-spill" nil xcfg wrap-spill x0) ("hof-xa-try-err-dyn" nil xchn err-dyn x2)
+      ("hof-xa-try-err-sclo" nil xchn err-sclo x2) ("hof-xa-try-err-at" nil xchn err-at x0)
+      ("hof-xa-try-err-vecref" nil xchn err-vecref x0) ("hof-xa-try-err-wrap" nil xchn err-wrap x2)
+      ("hof-xa-try-ind-blr" nil xchn ind-blr x2) ("hof-xa-try-ind-callclo" nil xchn ind-callclo x2)
+      ("hof-xa-try-ind-mapfold" nil xchn ind-mapfold x2) ("hof-xa-try-ind-mapfold-wrap" nil xchn ind-mapfold-wrap x2)
+      ("hof-xa-try-ind-nested" nil xchn ind-nested x3) ("hof-xa-try-ind-nested-wrap" nil xchn ind-nested-wrap x3)
+      ("hof-xa-try-ind-mv-x1" nil xchn ind-mv-x1 x2) ("hof-xa-try-ind-tail-br" nil xchn ind-tail-br x2)
+      ("hof-xa-try-err-trans" nil xchn xtry-no-adr x2) ("hof-xa-try-ldp-b2" nil gpin xtry-ldp-b2 x2)
+      ("hof-xa-try-pass-bl" nil gpin xtry-pass-bl x2) ("hof-xa-try-pass-b" nil gpin xtry-pass-b x2)
+      ("hof-xa-try-csel" nil gpin xtry-csel x2) ("hof-sclo-bad" t sclo sclo-bad x0)
+      ("hof-sclo-ambig" t gpin sclo-ambig x0) ("hof-sclo-bl-clob" t gpin sclo-bl-clob x0)
+      ("hof-sclo-wmask" t gpin sclo-wmask x0) ("hof-sclo-lbl" t gpin sclo-lbl x0)
+      ("sum-alias-clob-d" t gpin alias-clob-d x0) ("sum-alias-clob-s" t gpin alias-clob-s x0)
+      ("sum-t0-odd-imm" t sclo t0-odd x0) ("sum-t0-andbm-addi8" t retag andbm-addi8 x1)
+      ("sum-t0-andbm-addr8" t retag andbm-addr8 x1) ("sum-t0-fixnum-addi16" t retag fixnum-addi16 x1)
+      ("sum-t0-fixnum-addi12" t retag fixnum-addi12 x1) ("sum-t0-add-retag" t retag t0-add-retag x1)
+      ("sum-t0-ubfm-lsl3" t retag ubfm-lsl3 x1) ("sum-t0-andbm-addr65k" t retag andbm-addr65k x1)
+      ("retag-raw-nt5" t retag pa-raw x1) ("andbm-imms61" t retag andbm-imms61 x0)
+      ("taken-ne" t retag t0-taken-ne x0) ("movz-odd" t retag movz-odd x0)
+      ("join-mixed" t retag t0-join x0) ("alias-overwrite" t retag t0-alias-clob x0))))
 
 ;; Positive controls for HOF `init` pass-through, `rt_b_xa_try` vector unpacking, static-closure HOF, re-tag & FP isolation.
 (def xav-a64-pos-tag0-pro-cases-e () -> list
-  (list
-    (list "a64-pos-sa-tag0-hof-up-clean" t (xav-a64-tag0-up-dump 'clean))
-    (list "a64-pos-sa-tag0-hof-map-fold-init-sinkfree" t (xav-a64-tag0-hof-init-dump 'map-fold-init nil))
-    (list "a64-pos-sa-tag0-hof-pfold-init-sinkfree" nil (xav-a64-tag0-hof-init-dump 'pfold-init nil))
-    (list "a64-pos-sa-tag0-hof-acr-pfold-init-sinkfree" nil (xav-a64-tag0-hof-init-dump 'acr-pfold-init nil))
-    (list "a64-pos-sa-tag0-hof-wrap-init-sinkfree" t (xav-a64-tag0-hof-init-dump 'wrap-init nil))
-    (list "a64-pos-sa-tag0-hof-fp-no-flood" t (xav-a64-tag0-hof-init-dump 'fp-no-flood t))
-    (list "a64-pos-sa-tag0-hof-fp-stin-sinkfree" t (xav-a64-tag0-hof-init-dump 'fp-stin nil))
-    (list "a64-pos-sa-tag0-hof-fp-stin-sclo-clean" t (xav-a64-tag0-hof-init-dump 'fp-stin-sclo-clean t))
-    (list "a64-pos-sa-tag0-hof-fp-stin-alloc-clean" t (xav-a64-tag0-hof-init-dump 'fp-stin-alloc-clean t))
-    (list "a64-pos-sa-tag0-hof-cs-stin-sinkfree" t (xav-a64-tag0-hof-init-dump 'cs-stin nil))
-    (list "a64-pos-sa-tag0-hasgen-lane4" t (xav-a64-tag0-hof-init-dump 'hasgen-lane4 t))
-    (list "a64-pos-sa-tag0-hof-xa-try-unpk-t1" nil (xav-a64-tag0-xtry-dump 'unpk-t1 t))
-    (list "a64-pos-sa-tag0-hof-xa-try-wrap-nt5" nil (xav-a64-tag0-xtry-dump 'wrap-nt5 t))
-    (list "a64-pos-sa-tag0-hof-xa-try-wrap-sinkfree" nil (xav-a64-tag0-xtry-dump 'wrap nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-wrap-unpk-sinkfree" nil (xav-a64-tag0-xtry-dump 'wrap-unpk nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-mapfold-init-sinkfree" nil (xav-a64-tag0-xtry-dump 'mapfold-init nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-join-sinkfree" nil (xav-a64-tag0-xtry-cfg-dump 'join nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-spill-join-sinkfree" nil (xav-a64-tag0-xtry-cfg-dump 'spill-join nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-slot-reload-sinkfree" nil (xav-a64-tag0-xtry-cfg-dump 'slot-reload nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-wrap-spill-sinkfree" nil (xav-a64-tag0-xtry-cfg-dump 'wrap-spill nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-wrap-spill-nt5" nil (xav-a64-tag0-xtry-cfg-dump 'wrap-spill-nt5 t))
-    (list "a64-pos-sa-tag0-hof-xa-try-err-dyn-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'err-dyn nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-err-sclo-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'err-sclo nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-err-wrap-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'err-wrap nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-ind-blr-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'ind-blr nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-ind-callclo-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'ind-callclo nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-ind-mapfold-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'ind-mapfold nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-ind-mapfold-wrap-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'ind-mapfold-wrap nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-ind-nested-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'ind-nested nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-ind-nested-wrap-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'ind-nested-wrap nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-ind-mv-x1-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'ind-mv-x1 nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-ind-tail-br-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'ind-tail-br nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-err-trans-sinkfree" nil (xav-a64-tag0-xtry-chan-dump 'xtry-no-adr nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-no-feedback" nil (xav-a64-tag0-xtry-chan-dump 'ind-no-feedback t))
-    (list "a64-pos-sa-tag0-hof-xa-try-ldp-b2-sinkfree" nil (xav-a64-tag0-guard-pin-dump 'xtry-ldp-b2 nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-pass-bl-sinkfree" nil (xav-a64-tag0-guard-pin-dump 'xtry-pass-bl nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-pass-b-sinkfree" nil (xav-a64-tag0-guard-pin-dump 'xtry-pass-b nil))
-    (list "a64-pos-sa-tag0-hof-xa-try-csel-sinkfree" nil (xav-a64-tag0-guard-pin-dump 'xtry-csel nil))
-    (list "a64-pos-sa-tag0-hof-sclo-bad-sinkfree" t (xav-a64-tag0-hof-sclo-dump 'sclo-bad nil))
-    (list "a64-pos-sa-tag0-hof-sclo-clean" t (xav-a64-tag0-hof-sclo-dump 'sclo-clean t))
-    (list "a64-pos-sa-tag0-hof-sclo-ambig-sinkfree" t (xav-a64-tag0-guard-pin-dump 'sclo-ambig nil))
-    (list "a64-pos-sa-tag0-hof-sclo-bl-clob-sinkfree" t (xav-a64-tag0-guard-pin-dump 'sclo-bl-clob nil))
-    (list "a64-pos-sa-tag0-hof-sclo-wmask-sinkfree" t (xav-a64-tag0-guard-pin-dump 'sclo-wmask nil))
-    (list "a64-pos-sa-tag0-hof-sclo-lbl-sinkfree" t (xav-a64-tag0-guard-pin-dump 'sclo-lbl nil))
-    (list "a64-pos-sa-tag0-sum-alias-clob-d-sinkfree" t (xav-a64-tag0-guard-pin-dump 'alias-clob-d nil))
-    (list "a64-pos-sa-tag0-sum-alias-clob-s-sinkfree" t (xav-a64-tag0-guard-pin-dump 'alias-clob-s nil))
-    (list "a64-pos-sa-tag0-sum-t0-odd-sinkfree" t (xav-a64-tag0-hof-sclo-dump 't0-odd nil))
-    (list "a64-pos-sa-tag0-sum-t0-add-retag-sinkfree" t (xav-a64-tag0-retag-dump 't0-add-retag nil))
-    (list "a64-pos-sa-tag0-retag-add8-keep-hi" t (xav-a64-tag0-retag-dump 'pa-add8-pos t))
-    (list "a64-pos-sa-tag0-sum-eq-alias" t (xav-a64-tag0-hof-sclo-dump 'eq-alias t))))
+  (xav-hof-mk-pos
+    '(("hof-up-clean" t up clean nil) ("hof-map-fold-init-sinkfree" t hof-i map-fold-init nil)
+      ("hof-pfold-init-sinkfree" nil hof-i pfold-init nil) ("hof-acr-pfold-init-sinkfree" nil hof-i acr-pfold-init nil)
+      ("hof-wrap-init-sinkfree" t hof-i wrap-init nil) ("hof-fp-no-flood" t hof-i fp-no-flood t)
+      ("hof-fp-stin-sinkfree" t hof-i fp-stin nil) ("hof-fp-stin-sclo-clean" t hof-i fp-stin-sclo-clean t)
+      ("hof-fp-stin-alloc-clean" t hof-i fp-stin-alloc-clean t) ("hof-cs-stin-sinkfree" t hof-i cs-stin nil)
+      ("hasgen-lane4" t hof-i hasgen-lane4 t) ("hof-xa-try-unpk-t1" nil xtry unpk-t1 t)
+      ("hof-xa-try-wrap-nt5" nil xtry wrap-nt5 t) ("hof-xa-try-wrap-sinkfree" nil xtry wrap nil)
+      ("hof-xa-try-wrap-unpk-sinkfree" nil xtry wrap-unpk nil) ("hof-xa-try-mapfold-init-sinkfree" nil xtry mapfold-init nil)
+      ("hof-xa-try-join-sinkfree" nil xcfg join nil) ("hof-xa-try-spill-join-sinkfree" nil xcfg spill-join nil)
+      ("hof-xa-try-slot-reload-sinkfree" nil xcfg slot-reload nil) ("hof-xa-try-wrap-spill-sinkfree" nil xcfg wrap-spill nil)
+      ("hof-xa-try-wrap-spill-nt5" nil xcfg wrap-spill-nt5 t) ("hof-xa-try-err-dyn-sinkfree" nil xchn err-dyn nil)
+      ("hof-xa-try-err-sclo-sinkfree" nil xchn err-sclo nil) ("hof-xa-try-err-wrap-sinkfree" nil xchn err-wrap nil)
+      ("hof-xa-try-ind-blr-sinkfree" nil xchn ind-blr nil) ("hof-xa-try-ind-callclo-sinkfree" nil xchn ind-callclo nil)
+      ("hof-xa-try-ind-mapfold-sinkfree" nil xchn ind-mapfold nil) ("hof-xa-try-ind-mapfold-wrap-sinkfree" nil xchn ind-mapfold-wrap nil)
+      ("hof-xa-try-ind-nested-sinkfree" nil xchn ind-nested nil) ("hof-xa-try-ind-nested-wrap-sinkfree" nil xchn ind-nested-wrap nil)
+      ("hof-xa-try-ind-mv-x1-sinkfree" nil xchn ind-mv-x1 nil) ("hof-xa-try-ind-tail-br-sinkfree" nil xchn ind-tail-br nil)
+      ("hof-xa-try-err-trans-sinkfree" nil xchn xtry-no-adr nil) ("hof-xa-try-no-feedback" nil xchn ind-no-feedback t)
+      ("hof-xa-try-ldp-b2-sinkfree" nil gpin xtry-ldp-b2 nil) ("hof-xa-try-pass-bl-sinkfree" nil gpin xtry-pass-bl nil)
+      ("hof-xa-try-pass-b-sinkfree" nil gpin xtry-pass-b nil) ("hof-xa-try-csel-sinkfree" nil gpin xtry-csel nil)
+      ("hof-sclo-bad-sinkfree" t sclo sclo-bad nil) ("hof-sclo-clean" t sclo sclo-clean t)
+      ("hof-sclo-ambig-sinkfree" t gpin sclo-ambig nil) ("hof-sclo-bl-clob-sinkfree" t gpin sclo-bl-clob nil)
+      ("hof-sclo-wmask-sinkfree" t gpin sclo-wmask nil) ("hof-sclo-lbl-sinkfree" t gpin sclo-lbl nil)
+      ("sum-alias-clob-d-sinkfree" t gpin alias-clob-d nil) ("sum-alias-clob-s-sinkfree" t gpin alias-clob-s nil)
+      ("sum-t0-odd-sinkfree" t sclo t0-odd nil) ("sum-t0-add-retag-sinkfree" t retag t0-add-retag nil)
+      ("retag-add8-keep-hi" t retag pa-add8-pos t) ("sum-eq-alias" t sclo eq-alias t))))
 
 ;; Build indirect `clo-cs`, `bl rt_tail_guard`, and `oc-ld` tag-5 fixtures (`kind`: `'blr`, `'blr-cond`, `'callclo`,
 ;; `'funcall`, `'apply`, `'tailguard`, `'oc-ld-tag5`; `sink-p`: nil emits a sink-free control).
@@ -1249,60 +1254,29 @@
             (list "xfn_t0_w" 0 32 t w nil (list 'ev 1 csp-w t2mv))
             (list "xfn_t0_g" 0 32 t g nil (list 'ev 1 (list 'csp-v1 0 -1 (list 'imap '(fn xfn_t0_g) (list 0 0 'main 0 (xav-list-len g))) '(def) '(use) '(calls)) t2mv))))))
 
-;; Negative AArch64 forgery fixtures (part 11): re-tag ALU demotion, raise-channel/tail/map_fold, MV `x1` wrapper,
-;; `cbnz` HOF, spilled/pm0 FP-store, HOF FP-wrapper propagation, and CFG-diamond closure join pins.
-(def xav-a64-neg-tag0-pro-cases-k () -> list
-  (let ((err0 "forbidden store through static code/data label address x0")
-        (err1 "forbidden store through static code/data label address x1")
-        (err2 "forbidden store through static code/data label address x2")
-        (efp "passed in fp to rt_b_map_fold (stores through parameter)")
-        (ew1 "passed in fp to xfn_t0_w (stores through parameter)")
-        (ew2 "passed in fp to xfn_t0_w2 (stores through parameter)"))
-    (list
-      (list "a64-neg-sa-tag0-retag-addr" t (xav-a64-tag0-guard-pin2-dump 'retag-addr t) err1)
-      (list "a64-neg-sa-tag0-retag-orrr" t (xav-a64-tag0-guard-pin2-dump 'retag-orrr t) err1)
-      (list "a64-neg-sa-tag0-xtry-err-b-error" nil (xav-a64-tag0-guard-pin2-dump 'err-b-error t) err2)
-      (list "a64-neg-sa-tag0-xtry-err-b-errstr" nil (xav-a64-tag0-guard-pin2-dump 'err-b-errstr t) err2)
-      (list "a64-neg-sa-tag0-xtry-err-param" nil (xav-a64-tag0-guard-pin2-dump 'err-param t) err2)
-      (list "a64-neg-sa-tag0-xtry-err-tail-br" nil (xav-a64-tag0-guard-pin2-dump 'err-tail-br t) err2)
-      (list "a64-neg-sa-tag0-xtry-err-tail-b" nil (xav-a64-tag0-guard-pin2-dump 'err-tail-b t) err2)
-      (list "a64-neg-sa-tag0-xtry-err-mf-t5" nil (xav-a64-tag0-guard-pin2-dump 'err-mf-t5 t) err2)
-      (list "a64-neg-sa-tag0-xtry-mv-x1-call" nil (xav-a64-tag0-guard-pin2-dump 'mv-x1-call t) err2)
-      (list "a64-neg-sa-tag0-xtry-mv-x1-tail" nil (xav-a64-tag0-guard-pin2-dump 'mv-x1-tail t) err2)
-      (list "a64-neg-sa-tag0-xtry-cbnz-wrap" nil (xav-a64-tag0-guard-pin2-dump 'cbnz-wrap t) err2)
-      (list "a64-neg-sa-tag0-hof-fp-stin-spill" t (xav-a64-tag0-guard-pin2-dump 'fp-stin-spill t) efp)
-      (list "a64-neg-sa-tag0-hof-fp-stin-pm0" t (xav-a64-tag0-guard-pin2-dump 'fp-stin-pm0 t) efp)
-      (list "a64-neg-sa-tag0-hof-fp-wrap-bl" t (xav-a64-tag0-wrap-prec-dump 'fp-wrap-bl t) ew1)
-      (list "a64-neg-sa-tag0-hof-fp-wrap-cbnz" t (xav-a64-tag0-wrap-prec-dump 'fp-wrap-cbnz t) ew1)
-      (list "a64-neg-sa-tag0-hof-fp-wrap-tg-b" t (xav-a64-tag0-wrap-prec-dump 'fp-wrap-tg-b t) ew1)
-      (list "a64-neg-sa-tag0-hof-fp-wrap-2lvl" t (xav-a64-tag0-wrap-prec-dump 'fp-wrap-2lvl t) ew2)
-      (list "a64-neg-sa-tag0-hof-sclo-diamond-hijack" t (xav-a64-tag0-wrap-prec-dump 'sclo-diamond-hijack t) err0))))
+;; Shared paired spec for part-11 negative pins and sink-free positive twins.
+(def- xav-hof-k-rows () -> list
+  '(("retag-addr" t gpin2 retag-addr x1) ("retag-orrr" t gpin2 retag-orrr x1)
+    ("xtry-err-b-error" nil gpin2 err-b-error x2) ("xtry-err-b-errstr" nil gpin2 err-b-errstr x2)
+    ("xtry-err-param" nil gpin2 err-param x2) ("xtry-err-tail-br" nil gpin2 err-tail-br x2)
+    ("xtry-err-tail-b" nil gpin2 err-tail-b x2) ("xtry-err-mf-t5" nil gpin2 err-mf-t5 x2)
+    ("xtry-mv-x1-call" nil gpin2 mv-x1-call x2) ("xtry-mv-x1-tail" nil gpin2 mv-x1-tail x2)
+    ("xtry-cbnz-wrap" nil gpin2 cbnz-wrap x2) ("hof-fp-stin-spill" t gpin2 fp-stin-spill mf-fp)
+    ("hof-fp-stin-pm0" t gpin2 fp-stin-pm0 mf-fp) ("hof-fp-wrap-bl" t wprec fp-wrap-bl w1-fp)
+    ("hof-fp-wrap-cbnz" t wprec fp-wrap-cbnz w1-fp) ("hof-fp-wrap-tg-b" t wprec fp-wrap-tg-b w1-fp)
+    ("hof-fp-wrap-2lvl" t wprec fp-wrap-2lvl w2-fp) ("hof-sclo-diamond-hijack" t wprec sclo-diamond-hijack x0)))
+
+;; Negative AArch64 forgery fixtures (part 11): re-tag ALU, raise-channel, MV `x1`, `cbnz` HOF, FP-wrapper & sclo diamond.
+(def xav-a64-neg-tag0-pro-cases-k () -> list (xav-hof-mk-neg (xav-hof-k-rows)))
 
 ;; Sink-free positive controls and precision fixtures for part-11 guards, HOF FP wrappers, spilled thunks, `apply`, and alloc diamonds.
 (def xav-a64-pos-tag0-pro-cases-f () -> list
-  (list
-    (list "a64-pos-sa-tag0-retag-addr-sinkfree" t (xav-a64-tag0-guard-pin2-dump 'retag-addr nil))
-    (list "a64-pos-sa-tag0-retag-orrr-sinkfree" t (xav-a64-tag0-guard-pin2-dump 'retag-orrr nil))
-    (list "a64-pos-sa-tag0-xtry-err-b-error-sinkfree" nil (xav-a64-tag0-guard-pin2-dump 'err-b-error nil))
-    (list "a64-pos-sa-tag0-xtry-err-b-errstr-sinkfree" nil (xav-a64-tag0-guard-pin2-dump 'err-b-errstr nil))
-    (list "a64-pos-sa-tag0-xtry-err-param-sinkfree" nil (xav-a64-tag0-guard-pin2-dump 'err-param nil))
-    (list "a64-pos-sa-tag0-xtry-err-tail-br-sinkfree" nil (xav-a64-tag0-guard-pin2-dump 'err-tail-br nil))
-    (list "a64-pos-sa-tag0-xtry-err-tail-b-sinkfree" nil (xav-a64-tag0-guard-pin2-dump 'err-tail-b nil))
-    (list "a64-pos-sa-tag0-xtry-err-mf-t5-sinkfree" nil (xav-a64-tag0-guard-pin2-dump 'err-mf-t5 nil))
-    (list "a64-pos-sa-tag0-xtry-mv-x1-call-sinkfree" nil (xav-a64-tag0-guard-pin2-dump 'mv-x1-call nil))
-    (list "a64-pos-sa-tag0-xtry-mv-x1-tail-sinkfree" nil (xav-a64-tag0-guard-pin2-dump 'mv-x1-tail nil))
-    (list "a64-pos-sa-tag0-xtry-cbnz-wrap-sinkfree" nil (xav-a64-tag0-guard-pin2-dump 'cbnz-wrap nil))
-    (list "a64-pos-sa-tag0-hof-fp-stin-spill-sinkfree" t (xav-a64-tag0-guard-pin2-dump 'fp-stin-spill nil))
-    (list "a64-pos-sa-tag0-hof-fp-stin-pm0-sinkfree" t (xav-a64-tag0-guard-pin2-dump 'fp-stin-pm0 nil))
-    (list "a64-pos-sa-tag0-hof-fp-wrap-bl-sinkfree" t (xav-a64-tag0-wrap-prec-dump 'fp-wrap-bl nil))
-    (list "a64-pos-sa-tag0-hof-fp-wrap-cbnz-sinkfree" t (xav-a64-tag0-wrap-prec-dump 'fp-wrap-cbnz nil))
-    (list "a64-pos-sa-tag0-hof-fp-wrap-tg-b-sinkfree" t (xav-a64-tag0-wrap-prec-dump 'fp-wrap-tg-b nil))
-    (list "a64-pos-sa-tag0-hof-fp-wrap-2lvl-sinkfree" t (xav-a64-tag0-wrap-prec-dump 'fp-wrap-2lvl nil))
-    (list "a64-pos-sa-tag0-hof-sclo-diamond-hijack-sinkfree" t (xav-a64-tag0-wrap-prec-dump 'sclo-diamond-hijack nil))
-    (list "a64-pos-sa-tag0-hof-fp-stin-spill-clean" t (xav-a64-tag0-guard-pin2-dump 'fp-stin-spill-clean t))
-    (list "a64-pos-sa-tag0-hof-xtry-rem-slot-clean" nil (xav-a64-tag0-wrap-prec-dump 'xtry-rem-slot-clean t))
-    (list "a64-pos-sa-tag0-hof-apply-pro-save-clean" t (xav-a64-tag0-wrap-prec-dump 'apply-pro-save-clean t))
-    (list "a64-pos-sa-tag0-hof-sclo-alloc-diamond" t (xav-a64-tag0-wrap-prec-dump 'sclo-alloc-diamond t))))
+  (append (xav-hof-mk-sinkfree (xav-hof-k-rows))
+    (xav-hof-mk-pos
+      '(("hof-fp-stin-spill-clean" t gpin2 fp-stin-spill-clean t)
+        ("hof-xtry-rem-slot-clean" nil wprec xtry-rem-slot-clean t)
+        ("hof-apply-pro-save-clean" t wprec apply-pro-save-clean t)
+        ("hof-sclo-alloc-diamond" t wprec sclo-alloc-diamond t)))))
 
 ;; Build targeted re-tag (`add-r`/`orr-r`), raised-error (`rt_b_error`/`rt_b_error_str`/param/tail/map_fold), MV `x1`
 ;; wrapper, `cbnz` HOF, and spilled/pm8=0 FP-store guard fixtures (`sink-p`: nil = sink-free positive control).
@@ -1838,54 +1812,38 @@
        (list 'xa-air-a64-mir-dump "a64-test" nil nil
          (list (list "xfn_t0_c" 0 32 t c) (list "xfn_t0_w" 0 32 t w) (list "xfn_t0_h" 0 32 t h)))))))
 
-;; Negative AArch64 forgery fixtures (part 12): address-taken CFG closure-specialization seals, specialization
-;; clobber/alias guards, conditional-tail `rt_call_clo` scan, `nt5` indirect-sink channel pins, FP bank soundness,
-;; and CFG specialization fuel-exhaustion fail-closed pins.
+;; Part-12 closure address and nt5 probe pins, shared with their sink-free controls.
+(def- xav-hof-l-addr-rows () -> list
+  '(("sclo-addr-diamond" t saddr addr-diamond x0) ("sclo-addr-xtry" nil saddr addr-xtry x2)
+    ("sclo-addr-slot" t saddr addr-slot x0) ("sclo-addr-chain" t saddr addr-chain x0)
+    ("sclo-addr-fall" t saddr addr-fall x0) ("sclo-cfg-bl-clob" t saddr cfg-bl-clob x0)
+    ("sclo-cfg-alias-st" t saddr cfg-alias-st x0) ("sclo-cfg-alu-clob" t saddr cfg-alu-clob x0)
+    ("sclo-slot-alias-st" t saddr slot-alias-st x0) ("scan-cbz-callclo" t saddr cbz-callclo x0)
+    ("nt5-xtry-xm-blr" nil nt5p xtry-xm blr) ("nt5-probe-sh-t1" t nt5p sh-t1 blr)
+    ("nt5-probe-sh-t1-so" t nt5p sh-t1-so blr) ("nt5-probe-polarity" t nt5p polarity blr)
+    ("nt5-probe-tag0" t nt5p tag0 blr) ("nt5-probe-stale-tag" t nt5p stale-tag blr)
+    ("nt5-probe-car-sh" t nt5p car-sh blr) ("nt5-probe-nth-sh" t nt5p nth-sh blr)))
+
+;; Part-12 FP-bank and fuel pins, shared with their sink-free controls.
+(def- xav-hof-l-fp-rows () -> list
+  '(("fp-d31-untouched-wrap" t fpb d31-untouched w1-fp "fp-d31-untouched-sinkfree")
+    ("fp-d31-postcall-untouched" t fpb d31-postcall-untouched w1-fp)
+    ("fp-d31-postcall-x0" t fpb d31-postcall-x0 wx0) ("fp-d31-postcall-gen" t fpb d31-postcall-gen x0)
+    ("fp-d31-postcall-static" t fps static x0) ("fp-d31-postcall-tc512" t fps tc512 w1-tc)
+    ("fp-d31-postcall-mv216" t fps mv216 w1-tc) ("fp-d31-postcall-x1" t fps x1 wx1)
+    ("fp-d31-postcall-x7" t fps x7 x7)
+    ("fp-d31-sibling-preserve" t fpb d31-sibling w1-fp "fp-d31-sibling-sinkfree")
+    ("fp-d8-sibling-preserve" t fpb d8-sibling w1-fp "fp-d8-sibling-sinkfree")
+    ("fp-xtry-wrap-d0" nil fpb xtry-wrap-d0 w1-fp) ("sclo-wl-fuel-exhaust" t fuel fuel x0)))
+
+;; Part-12 direct-callee retag pins, shared with their sink-free controls.
+(def- xav-hof-l-retag-rows () -> list
+  '(("nt5-nrsh-retag-funcall" t nrsh nrsh-retag blr) ("nt5-dir-sh-sink" t nrsh dir-sh blr)
+    ("nt5-alias-andbm-sh" t nrsh alias-sh blr) ("nt5-reverse-sh" t nrsh rev-sh blr)))
+
+;; Negative AArch64 forgery fixtures (part 12): CFG closure-specialization, `nt5`, FP bank, and fuel pins.
 (def xav-a64-neg-tag0-pro-cases-l () -> list
-  (let ((err0 "forbidden store through static code/data label address x0")
-        (err2 "forbidden store through static code/data label address x2")
-        (eblr "passed in x0 to closure call blr (stores through parameter)")
-        (efpw "passed in fp to xfn_t0_w (stores through parameter)")
-        (etcw "passed in tc to xfn_t0_w (stores through parameter)")
-        (ex0w "passed in x0 to xfn_t0_w (stores through parameter)")
-        (ex1w "passed in x1 to xfn_t0_w (stores through parameter)")
-        (ex7w "passed in x7 to xfn_t0_w (stores through parameter)"))
-    (list
-      (list "a64-neg-sa-tag0-sclo-addr-diamond" t (xav-a64-tag0-sclo-addr-dump 'addr-diamond t) err0)
-      (list "a64-neg-sa-tag0-sclo-addr-xtry" nil (xav-a64-tag0-sclo-addr-dump 'addr-xtry t) err2)
-      (list "a64-neg-sa-tag0-sclo-addr-slot" t (xav-a64-tag0-sclo-addr-dump 'addr-slot t) err0)
-      (list "a64-neg-sa-tag0-sclo-addr-chain" t (xav-a64-tag0-sclo-addr-dump 'addr-chain t) err0)
-      (list "a64-neg-sa-tag0-sclo-addr-fall" t (xav-a64-tag0-sclo-addr-dump 'addr-fall t) err0)
-      (list "a64-neg-sa-tag0-sclo-cfg-bl-clob" t (xav-a64-tag0-sclo-addr-dump 'cfg-bl-clob t) err0)
-      (list "a64-neg-sa-tag0-sclo-cfg-alias-st" t (xav-a64-tag0-sclo-addr-dump 'cfg-alias-st t) err0)
-      (list "a64-neg-sa-tag0-sclo-cfg-alu-clob" t (xav-a64-tag0-sclo-addr-dump 'cfg-alu-clob t) err0)
-      (list "a64-neg-sa-tag0-sclo-slot-alias-st" t (xav-a64-tag0-sclo-addr-dump 'slot-alias-st t) err0)
-      (list "a64-neg-sa-tag0-scan-cbz-callclo" t (xav-a64-tag0-sclo-addr-dump 'cbz-callclo t) err0)
-      (list "a64-neg-sa-tag0-nt5-xtry-xm-blr" nil (xav-a64-tag0-nt5-pin-dump 'xtry-xm t) eblr)
-      (list "a64-neg-sa-tag0-nt5-probe-sh-t1" t (xav-a64-tag0-nt5-pin-dump 'sh-t1 t) eblr)
-      (list "a64-neg-sa-tag0-nt5-probe-sh-t1-so" t (xav-a64-tag0-nt5-pin-dump 'sh-t1-so t) eblr)
-      (list "a64-neg-sa-tag0-nt5-probe-polarity" t (xav-a64-tag0-nt5-pin-dump 'polarity t) eblr)
-      (list "a64-neg-sa-tag0-nt5-probe-tag0" t (xav-a64-tag0-nt5-pin-dump 'tag0 t) eblr)
-      (list "a64-neg-sa-tag0-nt5-probe-stale-tag" t (xav-a64-tag0-nt5-pin-dump 'stale-tag t) eblr)
-      (list "a64-neg-sa-tag0-nt5-probe-car-sh" t (xav-a64-tag0-nt5-pin-dump 'car-sh t) eblr)
-      (list "a64-neg-sa-tag0-nt5-probe-nth-sh" t (xav-a64-tag0-nt5-pin-dump 'nth-sh t) eblr)
-      (list "a64-neg-sa-tag0-fp-d31-untouched-wrap" t (xav-a64-tag0-fp-bank-dump 'd31-untouched t) efpw)
-      (list "a64-neg-sa-tag0-fp-d31-postcall-untouched" t (xav-a64-tag0-fp-bank-dump 'd31-postcall-untouched t) efpw)
-      (list "a64-neg-sa-tag0-fp-d31-postcall-x0" t (xav-a64-tag0-fp-bank-dump 'd31-postcall-x0 t) ex0w)
-      (list "a64-neg-sa-tag0-fp-d31-postcall-gen" t (xav-a64-tag0-fp-bank-dump 'd31-postcall-gen t) err0)
-      (list "a64-neg-sa-tag0-fp-d31-postcall-static" t (xav-a64-tag0-fp-split-dump 'static t) err0)
-      (list "a64-neg-sa-tag0-fp-d31-postcall-tc512" t (xav-a64-tag0-fp-split-dump 'tc512 t) etcw)
-      (list "a64-neg-sa-tag0-fp-d31-postcall-mv216" t (xav-a64-tag0-fp-split-dump 'mv216 t) etcw)
-      (list "a64-neg-sa-tag0-fp-d31-postcall-x1" t (xav-a64-tag0-fp-split-dump 'x1 t) ex1w)
-      (list "a64-neg-sa-tag0-fp-d31-postcall-x7" t (xav-a64-tag0-fp-split-dump 'x7 t) ex7w)
-      (list "a64-neg-sa-tag0-fp-d31-sibling-preserve" t (xav-a64-tag0-fp-bank-dump 'd31-sibling t) efpw)
-      (list "a64-neg-sa-tag0-fp-d8-sibling-preserve" t (xav-a64-tag0-fp-bank-dump 'd8-sibling t) efpw)
-      (list "a64-neg-sa-tag0-fp-xtry-wrap-d0" nil (xav-a64-tag0-fp-bank-dump 'xtry-wrap-d0 t) efpw)
-      (list "a64-neg-sa-tag0-sclo-wl-fuel-exhaust" t (xav-a64-tag0-sclo-fuel-dump t) err0)
-      (list "a64-neg-sa-tag0-nt5-nrsh-retag-funcall" t (xav-a64-tag0-nt5-nrsh-dump 'nrsh-retag t) eblr)
-      (list "a64-neg-sa-tag0-nt5-dir-sh-sink" t (xav-a64-tag0-nt5-nrsh-dump 'dir-sh t) eblr)
-      (list "a64-neg-sa-tag0-nt5-alias-andbm-sh" t (xav-a64-tag0-nt5-nrsh-dump 'alias-sh t) eblr)
-      (list "a64-neg-sa-tag0-nt5-reverse-sh" t (xav-a64-tag0-nt5-nrsh-dump 'rev-sh t) eblr))))
+  (xav-hof-mk-neg (append (xav-hof-l-addr-rows) (append (xav-hof-l-fp-rows) (xav-hof-l-retag-rows)))))
 
 ;; Build direct-callee `nt5-stin8`, `clo-nrsh`, in-place `and-bm` copy-alias, and `rt_b_reverse` probe fixtures
 ;; (`nrsh-retag`, `dir-sh`, `alias-sh`, `rev-sh`, `clean`; `sink-p`: nil emits a sink-free control).
@@ -1957,55 +1915,19 @@
 ;; Sink-free positive controls and precision twins for part-12 CFG, specialization, `nt5`, FP-bank, and fuel pins.
 (def xav-a64-pos-tag0-pro-cases-g () -> list
   (append
-    (list
-      (list "a64-pos-sa-tag0-sclo-addr-diamond-sinkfree" t (xav-a64-tag0-sclo-addr-dump 'addr-diamond nil))
-      (list "a64-pos-sa-tag0-sclo-addr-xtry-sinkfree" nil (xav-a64-tag0-sclo-addr-dump 'addr-xtry nil))
-      (list "a64-pos-sa-tag0-sclo-addr-slot-sinkfree" t (xav-a64-tag0-sclo-addr-dump 'addr-slot nil))
-      (list "a64-pos-sa-tag0-sclo-addr-chain-sinkfree" t (xav-a64-tag0-sclo-addr-dump 'addr-chain nil))
-      (list "a64-pos-sa-tag0-sclo-addr-fall-sinkfree" t (xav-a64-tag0-sclo-addr-dump 'addr-fall nil))
-      (list "a64-pos-sa-tag0-sclo-cfg-bl-clob-sinkfree" t (xav-a64-tag0-sclo-addr-dump 'cfg-bl-clob nil))
-      (list "a64-pos-sa-tag0-sclo-cfg-alias-st-sinkfree" t (xav-a64-tag0-sclo-addr-dump 'cfg-alias-st nil))
-      (list "a64-pos-sa-tag0-sclo-cfg-alu-clob-sinkfree" t (xav-a64-tag0-sclo-addr-dump 'cfg-alu-clob nil))
-      (list "a64-pos-sa-tag0-sclo-slot-alias-st-sinkfree" t (xav-a64-tag0-sclo-addr-dump 'slot-alias-st nil))
-      (list "a64-pos-sa-tag0-scan-cbz-callclo-sinkfree" t (xav-a64-tag0-sclo-addr-dump 'cbz-callclo nil))
-      (list "a64-pos-sa-tag0-nt5-xtry-xm-blr-sinkfree" nil (xav-a64-tag0-nt5-pin-dump 'xtry-xm nil))
-      (list "a64-pos-sa-tag0-nt5-probe-sh-t1-sinkfree" t (xav-a64-tag0-nt5-pin-dump 'sh-t1 nil))
-      (list "a64-pos-sa-tag0-nt5-probe-sh-t1-so-sinkfree" t (xav-a64-tag0-nt5-pin-dump 'sh-t1-so nil))
-      (list "a64-pos-sa-tag0-nt5-probe-polarity-sinkfree" t (xav-a64-tag0-nt5-pin-dump 'polarity nil))
-      (list "a64-pos-sa-tag0-nt5-probe-tag0-sinkfree" t (xav-a64-tag0-nt5-pin-dump 'tag0 nil))
-      (list "a64-pos-sa-tag0-nt5-probe-stale-tag-sinkfree" t (xav-a64-tag0-nt5-pin-dump 'stale-tag nil))
-      (list "a64-pos-sa-tag0-nt5-probe-car-sh-sinkfree" t (xav-a64-tag0-nt5-pin-dump 'car-sh nil))
-      (list "a64-pos-sa-tag0-nt5-probe-nth-sh-sinkfree" t (xav-a64-tag0-nt5-pin-dump 'nth-sh nil))
-      (list "a64-pos-sa-tag0-sclo-two-sites-same-blk" nil (xav-a64-tag0-sclo-addr-dump 'two-sites-same-blk t))
-      (list "a64-pos-sa-tag0-sclo-tg-clean" nil (xav-a64-tag0-sclo-addr-dump 'tg-clean t))
-      (list "a64-pos-sa-tag0-nt5-t1-guard-clean" t (xav-a64-tag0-nt5-pin-dump 't1-clean t))
-      (list "a64-pos-sa-tag0-nt5-car-unsh-clean" t (xav-a64-tag0-nt5-pin-dump 'car-clean t))
-      (list "a64-pos-sa-tag0-fp-d31-diamond-clean" nil (xav-a64-tag0-fp-bank-dump 'd31-diamond t))
-      (list "a64-pos-sa-tag0-fp-d31-postcall-clean" nil (xav-a64-tag0-fp-bank-dump 'd31-postcall t))
-      (list "a64-pos-sa-tag0-fp-d31-reclobber-clean" nil (xav-a64-tag0-fp-bank-dump 'd31-reclobber t))
-      (list "a64-pos-sa-tag0-fp-d8-reclobber-clean" nil (xav-a64-tag0-fp-bank-dump 'd8-reclobber t))
-      (list "a64-pos-sa-tag0-fp-d31-zero-diamond-clean" nil (xav-a64-tag0-fp-bank-dump 'd31-zero-diamond t))
-      (list "a64-pos-sa-tag0-fp-d8-zero-diamond-clean" nil (xav-a64-tag0-fp-bank-dump 'd8-zero-diamond t))
-      (list "a64-pos-sa-tag0-fp-d31-postcall-gen-untouched-clean" t (xav-a64-tag0-fp-split-dump 'gen-untouched t))
-      (list "a64-pos-sa-tag0-fp-d31-untouched-sinkfree" t (xav-a64-tag0-fp-bank-dump 'd31-untouched nil))
-      (list "a64-pos-sa-tag0-fp-d31-postcall-untouched-sinkfree" t (xav-a64-tag0-fp-bank-dump 'd31-postcall-untouched nil))
-      (list "a64-pos-sa-tag0-fp-d31-postcall-x0-sinkfree" t (xav-a64-tag0-fp-bank-dump 'd31-postcall-x0 nil))
-      (list "a64-pos-sa-tag0-fp-d31-postcall-gen-sinkfree" t (xav-a64-tag0-fp-bank-dump 'd31-postcall-gen nil))
-      (list "a64-pos-sa-tag0-fp-d31-postcall-static-sinkfree" t (xav-a64-tag0-fp-split-dump 'static nil))
-      (list "a64-pos-sa-tag0-fp-d31-postcall-tc512-sinkfree" t (xav-a64-tag0-fp-split-dump 'tc512 nil))
-      (list "a64-pos-sa-tag0-fp-d31-postcall-mv216-sinkfree" t (xav-a64-tag0-fp-split-dump 'mv216 nil))
-      (list "a64-pos-sa-tag0-fp-d31-postcall-x1-sinkfree" t (xav-a64-tag0-fp-split-dump 'x1 nil))
-      (list "a64-pos-sa-tag0-fp-d31-postcall-x7-sinkfree" t (xav-a64-tag0-fp-split-dump 'x7 nil))
-      (list "a64-pos-sa-tag0-fp-d31-sibling-sinkfree" t (xav-a64-tag0-fp-bank-dump 'd31-sibling nil))
-      (list "a64-pos-sa-tag0-fp-d8-sibling-sinkfree" t (xav-a64-tag0-fp-bank-dump 'd8-sibling nil))
-      (list "a64-pos-sa-tag0-fp-xtry-wrap-d0-sinkfree" nil (xav-a64-tag0-fp-bank-dump 'xtry-wrap-d0 nil))
-      (list "a64-pos-sa-tag0-sclo-wl-fuel-exhaust-sinkfree" t (xav-a64-tag0-sclo-fuel-dump nil))
-      (list "a64-pos-sa-tag0-nt5-dir-alias-andbm-clean" t (xav-a64-tag0-nt5-nrsh-dump 'clean t))
-      (list "a64-pos-sa-tag0-nt5-nrsh-retag-funcall-sinkfree" t (xav-a64-tag0-nt5-nrsh-dump 'nrsh-retag nil))
-      (list "a64-pos-sa-tag0-nt5-dir-sh-sink-sinkfree" t (xav-a64-tag0-nt5-nrsh-dump 'dir-sh nil))
-      (list "a64-pos-sa-tag0-nt5-alias-andbm-sh-sinkfree" t (xav-a64-tag0-nt5-nrsh-dump 'alias-sh nil))
-      (list "a64-pos-sa-tag0-nt5-reverse-sh-sinkfree" t (xav-a64-tag0-nt5-nrsh-dump 'rev-sh nil)))
-    (xav-a64-pos-tag0-pro-cases-h)))
+    (xav-hof-mk-sinkfree (xav-hof-l-addr-rows))
+    (append
+      (xav-hof-mk-pos
+        '(("sclo-two-sites-same-blk" nil saddr two-sites-same-blk t) ("sclo-tg-clean" nil saddr tg-clean t)
+          ("nt5-t1-guard-clean" t nt5p t1-clean t) ("nt5-car-unsh-clean" t nt5p car-clean t)
+          ("fp-d31-diamond-clean" nil fpb d31-diamond t) ("fp-d31-postcall-clean" nil fpb d31-postcall t)
+          ("fp-d31-reclobber-clean" nil fpb d31-reclobber t) ("fp-d8-reclobber-clean" nil fpb d8-reclobber t)
+          ("fp-d31-zero-diamond-clean" nil fpb d31-zero-diamond t) ("fp-d8-zero-diamond-clean" nil fpb d8-zero-diamond t)
+          ("fp-d31-postcall-gen-untouched-clean" t fps gen-untouched t)))
+      (append
+        (xav-hof-mk-sinkfree (xav-hof-l-fp-rows))
+        (cons (list "a64-pos-sa-tag0-nt5-dir-alias-andbm-clean" t (xav-a64-tag0-nt5-nrsh-dump 'clean t))
+          (append (xav-hof-mk-sinkfree (xav-hof-l-retag-rows)) (xav-a64-pos-tag0-pro-cases-h)))))))
 
 ;; Build `nt5`-probe guard fixtures (`dir-n8`, `alias-stale`, `alias-stale-hi`, `kf-tst`, `kf-cmpr`, `kf-adds`,
 ;; `kf-cmpi`, `kf-subs`, `kf-subsi12`, `kf-ccmpi`, `kf-cmni`, `kf-tstr`, `w299-del`, `w250-src`, `cmp-tag2`,
@@ -2176,127 +2098,54 @@
              (k (list "xfn_t0_k" 0 32 t '((lbl "xfn_t0_k") (movz 0 7 0) (ret)))))
          (list 'xa-air-a64-mir-dump "a64-test" nil nil (list d c g k)))))))
 
-;; Negative AArch64 forgery fixtures (part 13): FP high-bank keep-mask pins (`x2..x6`) and `nt5` / `clo-nrsh` / staged
-;; / fail-closed raise / external-closure guard pins.
-(def xav-a64-neg-tag0-pro-cases-m () -> list
-  (let ((eblr "passed in x0 to closure call blr (stores through parameter)")
-        (err2 "forbidden store through static code/data label address x2")
-        (ecc "in staged arguments to rt_call_clo (stores through parameter)")
-        (efc "in staged arguments to rt_b_funcall (stores through parameter)"))
-    (list
-      (list "a64-neg-sa-tag0-fp-d31-postcall-x2" t (xav-a64-tag0-fp-split-dump 'x2 t)
-        "passed in x2 to xfn_t0_w (stores through parameter)")
-      (list "a64-neg-sa-tag0-fp-d31-postcall-x3" t (xav-a64-tag0-fp-split-dump 'x3 t)
-        "passed in x3 to xfn_t0_w (stores through parameter)")
-      (list "a64-neg-sa-tag0-fp-d31-postcall-x4" t (xav-a64-tag0-fp-split-dump 'x4 t)
-        "passed in x4 to xfn_t0_w (stores through parameter)")
-      (list "a64-neg-sa-tag0-fp-d31-postcall-x5" t (xav-a64-tag0-fp-split-dump 'x5 t)
-        "passed in x5 to xfn_t0_w (stores through parameter)")
-      (list "a64-neg-sa-tag0-fp-d31-postcall-x6" t (xav-a64-tag0-fp-split-dump 'x6 t)
-        "passed in x6 to xfn_t0_w (stores through parameter)")
-      (list "a64-neg-sa-tag0-nt5-dir-n8" t (xav-a64-tag0-nt5-guard-dump 'dir-n8 t) eblr)
-      (list "a64-neg-sa-tag0-nt5-alias-stale" t (xav-a64-tag0-nt5-guard-dump 'alias-stale t) eblr)
-      (list "a64-neg-sa-tag0-nt5-alias-stale-hi" t (xav-a64-tag0-nt5-guard-dump 'alias-stale-hi t) eblr)
-      (list "a64-neg-sa-tag0-nt5-kf-tst" t (xav-a64-tag0-nt5-guard-dump 'kf-tst t) eblr)
-      (list "a64-neg-sa-tag0-nt5-kf-cmpr" t (xav-a64-tag0-nt5-guard-dump 'kf-cmpr t) eblr)
-      (list "a64-neg-sa-tag0-nt5-kf-adds" t (xav-a64-tag0-nt5-guard-dump 'kf-adds t) eblr)
-      (list "a64-neg-sa-tag0-nt5-kf-cmpi" t (xav-a64-tag0-nt5-guard-dump 'kf-cmpi t) eblr)
-      (list "a64-neg-sa-tag0-nt5-kf-subs" t (xav-a64-tag0-nt5-guard-dump 'kf-subs t) eblr)
-      (list "a64-neg-sa-tag0-nt5-kf-subsi12" t (xav-a64-tag0-nt5-guard-dump 'kf-subsi12 t) eblr)
-      (list "a64-neg-sa-tag0-nt5-kf-ccmpi" t (xav-a64-tag0-nt5-guard-dump 'kf-ccmpi t) eblr)
-      (list "a64-neg-sa-tag0-nt5-kf-cmni" t (xav-a64-tag0-nt5-guard-dump 'kf-cmni t) eblr)
-      (list "a64-neg-sa-tag0-nt5-kf-tstr" t (xav-a64-tag0-nt5-guard-dump 'kf-tstr t) eblr)
-      (list "a64-neg-sa-tag0-nt5-w299-del" t (xav-a64-tag0-nt5-guard-dump 'w299-del t) eblr)
-      (list "a64-neg-sa-tag0-nt5-w250-src" t (xav-a64-tag0-nt5-guard-dump 'w250-src t) eblr)
-      (list "a64-neg-sa-tag0-nt5-cmp-tag2" t (xav-a64-tag0-nt5-guard-dump 'cmp-tag2 t) eblr)
-      (list "a64-neg-sa-tag0-nt5-andbm-imm" t (xav-a64-tag0-nt5-guard-dump 'andbm-imm t) eblr)
-      (list "a64-neg-sa-tag0-nt5-nrsh-retag-blr" t (xav-a64-tag0-nt5-ext-dump 'nrsh-blr t) eblr)
-      (list "a64-neg-sa-tag0-nt5-staged-callclo" t (xav-a64-tag0-nt5-ext-dump 'staged-callclo t) ecc)
-      (list "a64-neg-sa-tag0-nt5-staged-funcall" t (xav-a64-tag0-nt5-ext-dump 'staged-funcall t) efc)
-      (list "a64-neg-sa-tag0-nt5-topsum-raise45" nil (xav-a64-tag0-nt5-ext-dump 'topsum-raise45 t) err2)
-      (list "a64-neg-sa-tag0-nt5-extclo-cs-seed" nil (xav-a64-tag0-nt5-ext-dump 'extclo-cs-seed t) eblr))))
+;; Shared paired spec for part-13 FP keep-mask (`x2..x6`) and `nt5` / `clo-nrsh` / staged / raise / ext-clo pins.
+(def- xav-hof-m-rows () -> list
+  '(("fp-d31-postcall-x2" t fps x2 wx2) ("fp-d31-postcall-x3" t fps x3 wx3)
+    ("fp-d31-postcall-x4" t fps x4 x4) ("fp-d31-postcall-x5" t fps x5 x5)
+    ("fp-d31-postcall-x6" t fps x6 x6) ("nt5-dir-n8" t nt5g dir-n8 blr)
+    ("nt5-alias-stale" t nt5g alias-stale blr) ("nt5-alias-stale-hi" t nt5g alias-stale-hi blr)
+    ("nt5-kf-tst" t nt5g kf-tst blr) ("nt5-kf-cmpr" t nt5g kf-cmpr blr)
+    ("nt5-kf-adds" t nt5g kf-adds blr) ("nt5-kf-cmpi" t nt5g kf-cmpi blr)
+    ("nt5-kf-subs" t nt5g kf-subs blr) ("nt5-kf-subsi12" t nt5g kf-subsi12 blr)
+    ("nt5-kf-ccmpi" t nt5g kf-ccmpi blr) ("nt5-kf-cmni" t nt5g kf-cmni blr)
+    ("nt5-kf-tstr" t nt5g kf-tstr blr) ("nt5-w299-del" t nt5g w299-del blr)
+    ("nt5-w250-src" t nt5g w250-src blr) ("nt5-cmp-tag2" t nt5g cmp-tag2 blr)
+    ("nt5-andbm-imm" t nt5g andbm-imm blr) ("nt5-nrsh-retag-blr" t nt5e nrsh-blr blr)
+    ("nt5-staged-callclo" t nt5e staged-callclo cc) ("nt5-staged-funcall" t nt5e staged-funcall fc)
+    ("nt5-topsum-raise45" nil nt5e topsum-raise45 x2) ("nt5-extclo-cs-seed" nil nt5e extclo-cs-seed blr)))
+
+;; Negative AArch64 forgery fixtures (part 13): FP keep-mask (`x2..x6`) and `nt5` / `clo-nrsh` / staged / raise / ext-clo.
+(def xav-a64-neg-tag0-pro-cases-m () -> list (xav-hof-mk-neg (xav-hof-m-rows)))
 
 ;; Sink-free positive controls for part-13 FP keep-mask (`x2..x6`) and `nt5` / `clo-nrsh` / staged / raise / ext-clo pins.
-(def xav-a64-pos-tag0-pro-cases-h () -> list
-  (list
-    (list "a64-pos-sa-tag0-fp-d31-postcall-x2-sinkfree" t (xav-a64-tag0-fp-split-dump 'x2 nil))
-    (list "a64-pos-sa-tag0-fp-d31-postcall-x3-sinkfree" t (xav-a64-tag0-fp-split-dump 'x3 nil))
-    (list "a64-pos-sa-tag0-fp-d31-postcall-x4-sinkfree" t (xav-a64-tag0-fp-split-dump 'x4 nil))
-    (list "a64-pos-sa-tag0-fp-d31-postcall-x5-sinkfree" t (xav-a64-tag0-fp-split-dump 'x5 nil))
-    (list "a64-pos-sa-tag0-fp-d31-postcall-x6-sinkfree" t (xav-a64-tag0-fp-split-dump 'x6 nil))
-    (list "a64-pos-sa-tag0-nt5-dir-n8-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'dir-n8 nil))
-    (list "a64-pos-sa-tag0-nt5-alias-stale-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'alias-stale nil))
-    (list "a64-pos-sa-tag0-nt5-alias-stale-hi-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'alias-stale-hi nil))
-    (list "a64-pos-sa-tag0-nt5-kf-tst-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'kf-tst nil))
-    (list "a64-pos-sa-tag0-nt5-kf-cmpr-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'kf-cmpr nil))
-    (list "a64-pos-sa-tag0-nt5-kf-adds-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'kf-adds nil))
-    (list "a64-pos-sa-tag0-nt5-kf-cmpi-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'kf-cmpi nil))
-    (list "a64-pos-sa-tag0-nt5-kf-subs-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'kf-subs nil))
-    (list "a64-pos-sa-tag0-nt5-kf-subsi12-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'kf-subsi12 nil))
-    (list "a64-pos-sa-tag0-nt5-kf-ccmpi-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'kf-ccmpi nil))
-    (list "a64-pos-sa-tag0-nt5-kf-cmni-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'kf-cmni nil))
-    (list "a64-pos-sa-tag0-nt5-kf-tstr-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'kf-tstr nil))
-    (list "a64-pos-sa-tag0-nt5-w299-del-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'w299-del nil))
-    (list "a64-pos-sa-tag0-nt5-w250-src-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'w250-src nil))
-    (list "a64-pos-sa-tag0-nt5-cmp-tag2-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'cmp-tag2 nil))
-    (list "a64-pos-sa-tag0-nt5-andbm-imm-sinkfree" t (xav-a64-tag0-nt5-guard-dump 'andbm-imm nil))
-    (list "a64-pos-sa-tag0-nt5-nrsh-retag-blr-sinkfree" t (xav-a64-tag0-nt5-ext-dump 'nrsh-blr nil))
-    (list "a64-pos-sa-tag0-nt5-staged-callclo-sinkfree" t (xav-a64-tag0-nt5-ext-dump 'staged-callclo nil))
-    (list "a64-pos-sa-tag0-nt5-staged-funcall-sinkfree" t (xav-a64-tag0-nt5-ext-dump 'staged-funcall nil))
-    (list "a64-pos-sa-tag0-nt5-topsum-raise45-sinkfree" nil (xav-a64-tag0-nt5-ext-dump 'topsum-raise45 nil))
-    (list "a64-pos-sa-tag0-nt5-extclo-cs-seed-sinkfree" nil (xav-a64-tag0-nt5-ext-dump 'extclo-cs-seed nil))))
+(def xav-a64-pos-tag0-pro-cases-h () -> list (xav-hof-mk-sinkfree (xav-hof-m-rows)))
 
-;; Negative AArch64 forgery fixtures (part 9): indirect `clo-cs` bit-41 preservation (`blr`, `rt_call_clo`,
-;; `rt_b_funcall`, `rt_b_apply`, `bl rt_tail_guard`), `oc-ld` tag-5, summary-pass `nt5`/`nt5-1` (`x0`/`x1`) soundness,
-;; indirect MV `x1` high-lane, `call-oc` pass-through retention, HOF runtime helpers, and `mov-rr` tag-5 refinement.
+;; Negative AArch64 forgery fixtures (part 9): indirect `clo-cs`, `oc-ld`, `nt5`, MV `x1`, HOF helpers, and `mov-rr`.
 (def- xav-a64-neg-tag0-pro-cases-i () -> list
-  (let ((err "forbidden store through static code/data label address x0")
-        (err1 "forbidden store through static code/data label address x1")
-        (err2 "forbidden store through static code/data label address x2")
-        (err19 "forbidden store through static code/data label address x19"))
-    (append
-      (list
-      (list "a64-neg-sa-tag0-ind-cs-blr" t (xav-a64-tag0-ind-cs-dump 'blr t) err)
-      (list "a64-neg-sa-tag0-ind-cs-blr-cond" t (xav-a64-tag0-ind-cs-dump 'blr-cond t) err)
-      (list "a64-neg-sa-tag0-ind-cs-callclo" t (xav-a64-tag0-ind-cs-dump 'callclo t) err)
-      (list "a64-neg-sa-tag0-ind-cs-funcall" t (xav-a64-tag0-ind-cs-dump 'funcall t) err)
-      (list "a64-neg-sa-tag0-ind-cs-apply" t (xav-a64-tag0-ind-cs-dump 'apply t) err)
-      (list "a64-neg-sa-tag0-bl-tailguard-cs" t (xav-a64-tag0-ind-cs-dump 'tailguard t) err)
-      (list "a64-neg-sa-tag0-oc-ld-tag5" t (xav-a64-tag0-ind-cs-dump 'oc-ld-tag5 t) err)
-      (list "a64-neg-sa-tag0-sum-nt5-cs" t (xav-a64-tag0-sum-nt5-dump 'cs t) err)
-      (list "a64-neg-sa-tag0-sum-nt5-oc" t (xav-a64-tag0-sum-nt5-dump 'oc t) err)
-      (list "a64-neg-sa-tag0-sum-nt5-rsh" t (xav-a64-tag0-sum-nt5-dump 'rsh t) err)
-      (list "a64-neg-sa-tag0-sum-nt5-blr-oc" t (xav-a64-tag0-sum-nt5-dump 'blr-oc t) err)
-      (list "a64-neg-sa-tag0-sum-nt5-tail-rsh" t (xav-a64-tag0-sum-nt5-dump 'tail-rsh t) err)
-      (list "a64-neg-sa-tag0-sum-nt5-tail-oc" t (xav-a64-tag0-sum-nt5-dump 'tail-oc t) err)
-      (list "a64-neg-sa-tag0-sum-nt5-tail-br-oc" t (xav-a64-tag0-sum-nt5-dump 'tail-br-oc t) err)
-      (list "a64-neg-sa-tag0-sum-nt5-tail-tg-oc" t (xav-a64-tag0-sum-nt5-dump 'tail-tg-oc t) err)
-      (list "a64-neg-sa-tag0-sum-nt5-x1-cs" t (xav-a64-tag0-sum-nt5-x1-dump 'cs t) err1)
-      (list "a64-neg-sa-tag0-sum-nt5-x1-oc" t (xav-a64-tag0-sum-nt5-x1-dump 'oc t) err1)
-      (list "a64-neg-sa-tag0-sum-nt5-x1-rsh" t (xav-a64-tag0-sum-nt5-x1-dump 'rsh t) err1)
-      (list "a64-neg-sa-tag0-sum-nt5-x1-tail-rsh" t (xav-a64-tag0-sum-nt5-x1-dump 'tail-rsh t) err1)
-      (list "a64-neg-sa-tag0-sum-nt5-x1-tail-oc" t (xav-a64-tag0-sum-nt5-x1-dump 'tail-oc t) err1)
-      (list "a64-neg-sa-tag0-ind-mv-x1-hi-lane" t (xav-a64-tag0-ind-mv-x1-dump t) err1)
-      (list "a64-neg-sa-tag0-call-oc-keep-x1" t (xav-a64-tag0-sum-nt5-x1-dump 'oc-keep-x1 t) err1)
-      (list "a64-neg-sa-tag0-ind-tail-clogen-t5" t (xav-a64-tag0-sum-nt5-dump 'tail-br-t5 t) err)
-      (list "a64-neg-sa-tag0-hof-map-fold" t (xav-a64-tag0-hof-dump 'map-fold t) err)
-      (list "a64-neg-sa-tag0-hof-map-fold-oc" t (xav-a64-tag0-hof-dump 'map-fold-oc t) err)
-      (list "a64-neg-sa-tag0-hof-map-fold-cs" t (xav-a64-tag0-hof-dump 'map-fold-cs t) err)
-      (list "a64-neg-sa-tag0-hof-xa-try" nil (xav-a64-tag0-xtry-dump 'direct t) err2)
-      (list "a64-neg-sa-tag0-hof-pfold" nil (xav-a64-tag0-hof-dump 'pfold t) err)
-      (list "a64-neg-sa-tag0-hof-pfold-oc" nil (xav-a64-tag0-hof-dump 'pfold-oc t) err)
-      (list "a64-neg-sa-tag0-hof-acr-pfold" nil (xav-a64-tag0-hof-dump 'acr-pfold t) err)
-      (list "a64-neg-sa-tag0-hof-wrap" t (xav-a64-tag0-hof-wrap-dump 'wrap t) err)
-      (list "a64-neg-sa-tag0-hof-wrap-tg" t (xav-a64-tag0-hof-wrap-dump 'wrap-tg t) err)
-      (list "a64-neg-sa-tag0-hof-wrap-cs" t (xav-a64-tag0-hof-wrap-dump 'wrap-cs t) err)
-      (list "a64-neg-sa-tag0-hof-wrap-oc" t (xav-a64-tag0-hof-wrap-dump 'wrap-oc t) err)
-      (list "a64-neg-sa-tag0-hof-wrap-oc-sh" t (xav-a64-tag0-hof-wrap-dump 'wrap-oc-sh t) err)
-      (list "a64-neg-sa-tag0-movrr-tag5-src" t (xav-a64-tag0-hof-wrap-dump 'movrr-src t) err19)
-      (list "a64-neg-sa-tag0-movrr-tag5-clob" t (xav-a64-tag0-hof-wrap-dump 'movrr-clob t) err19)
-      (list "a64-neg-sa-tag0-movrr-tag5-andbm" t (xav-a64-tag0-hof-wrap-dump 'movrr-andbm t) err19))
-      (append (xav-a64-neg-tag0-pro-cases-j)
-        (append (xav-a64-neg-tag0-pro-cases-k)
-          (append (xav-a64-neg-tag0-pro-cases-l) (xav-a64-neg-tag0-pro-cases-m)))))))
+  (append
+    (xav-hof-mk-neg
+      '(("ind-cs-blr" t ind-cs blr x0) ("ind-cs-blr-cond" t ind-cs blr-cond x0)
+        ("ind-cs-callclo" t ind-cs callclo x0) ("ind-cs-funcall" t ind-cs funcall x0)
+        ("ind-cs-apply" t ind-cs apply x0) ("bl-tailguard-cs" t ind-cs tailguard x0)
+        ("oc-ld-tag5" t ind-cs oc-ld-tag5 x0) ("sum-nt5-cs" t sum-nt5 cs x0)
+        ("sum-nt5-oc" t sum-nt5 oc x0) ("sum-nt5-rsh" t sum-nt5 rsh x0)
+        ("sum-nt5-blr-oc" t sum-nt5 blr-oc x0) ("sum-nt5-tail-rsh" t sum-nt5 tail-rsh x0)
+        ("sum-nt5-tail-oc" t sum-nt5 tail-oc x0) ("sum-nt5-tail-br-oc" t sum-nt5 tail-br-oc x0)
+        ("sum-nt5-tail-tg-oc" t sum-nt5 tail-tg-oc x0) ("sum-nt5-x1-cs" t sum-x1 cs x1)
+        ("sum-nt5-x1-oc" t sum-x1 oc x1) ("sum-nt5-x1-rsh" t sum-x1 rsh x1)
+        ("sum-nt5-x1-tail-rsh" t sum-x1 tail-rsh x1) ("sum-nt5-x1-tail-oc" t sum-x1 tail-oc x1)
+        ("ind-mv-x1-hi-lane" t ind-mv mv x1) ("call-oc-keep-x1" t sum-x1 oc-keep-x1 x1)
+        ("ind-tail-clogen-t5" t sum-nt5 tail-br-t5 x0) ("hof-map-fold" t hof map-fold x0)
+        ("hof-map-fold-oc" t hof map-fold-oc x0) ("hof-map-fold-cs" t hof map-fold-cs x0)
+        ("hof-xa-try" nil xtry direct x2) ("hof-pfold" nil hof pfold x0)
+        ("hof-pfold-oc" nil hof pfold-oc x0) ("hof-acr-pfold" nil hof acr-pfold x0)
+        ("hof-wrap" t hof-w wrap x0) ("hof-wrap-tg" t hof-w wrap-tg x0)
+        ("hof-wrap-cs" t hof-w wrap-cs x0) ("hof-wrap-oc" t hof-w wrap-oc x0)
+        ("hof-wrap-oc-sh" t hof-w wrap-oc-sh x0) ("movrr-tag5-src" t hof-w movrr-src x19)
+        ("movrr-tag5-clob" t hof-w movrr-clob x19) ("movrr-tag5-andbm" t hof-w movrr-andbm x19)))
+    (append (xav-a64-neg-tag0-pro-cases-j)
+      (append (xav-a64-neg-tag0-pro-cases-k)
+        (append (xav-a64-neg-tag0-pro-cases-l) (xav-a64-neg-tag0-pro-cases-m))))))
 
 ;; Encode `0F AE /ext [rip + g-fma - off]; ret` for FPRE `0F AE` memory-form decoder unit tests.
 (def- xav-fp-u-ae-mem ((st i64) (g-fma i64) (ext i64) (off i64)) -> str
@@ -2694,236 +2543,85 @@
   (list 'xa-air-a64-mir-dump "a64-test" nil nil
     (xav-a64-csp-lmap (lambda (p) (list (car p) 0 64 t (cdr p))) fns)))
 
-;; First batch (9 pins): `k2`, `a64_exp1` `rt_call_clo`, `k5` direct/indirect CS shift, `k8`/`a64_exp6`/TC->TC shift, `k9`, HOF `fold`.
-(def- xav-a64-neg-vb-seal-a () -> list
-  (let* ((err "forbidden store through static code/data label address")
-         (pro '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)))
-         (snk (xav-a64-vb-gd-sink))
-         (mkd (lambda (body) (append (cons '(lbl "xfn_d") pro) (append body snk))))
-         (f-vb (cons "xfn_vb" '((lbl "xfn_vb") (adr-lbl-add 0 "xbx_df64_0" 5) (ret))))
-         (f-id (cons "xfn_id" '((lbl "xfn_id") (ret))))
-         (f-sh (cons "xfn_sh" '((lbl "xfn_sh") (add-i 0 0 16) (ret))))
-         (f-cs (cons "xfn_cs" '((lbl "xfn_cs") (add-i 0 19 16) (ret))))
-         (f-tcs (cons "xfn_tcs" '((lbl "xfn_tcs") (add-i 1 0 16) (str-x 1 28 512) (movz 0 7 0) (ret))))
-         (f-tcs2 (cons "xfn_tcs2" '((lbl "xfn_tcs2") (ldr-x 1 28 512) (add-i 1 1 16) (str-x 1 28 512) (movz 0 7 0) (ret))))
-         (f-tcr (cons "xfn_tcr" '((lbl "xfn_tcr") (ldr-x 0 28 512) (ret))))
-         (f-oc (cons "xfn_oc" (append '((lbl "xfn_oc") (stp-pre 29 30 31 -2) (mov-rr 29 31)) snk))))
-    (list
-      (list "a64-neg-vb-k2-ind-shift-ret" nil
-        (xav-a64-vb-mdump (list f-vb f-sh
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 9 "xclo_sh" 4) (adr-lbl-add 0 "xbx_df64_0" 5)
-                                       (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
-                                       (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le")
-                                       (ldur-x 16 9 4) (blr 16))))))
-        err)
-      (list "a64-neg-vb-exp1-callclo-staged" nil
-        (xav-a64-vb-mdump (list f-vb f-id
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (stur-x 3 29 -32)
-                                       (movz 3 7 0) (adr-lbl-add 0 "xclo_id" 4) (movz 1 1 0)
-                                       (sub-i 2 29 32) (bl "rt_call_clo"))))))
-        err)
-      (list "a64-neg-vb-k5-dir-cs-shift" nil
-        (xav-a64-vb-mdump (list f-cs
-          (cons "xfn_d" (append '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-                                  (stur-x 19 29 -16) (adr-lbl-add 19 "xbx_df64_0" 5) (bl "xfn_cs")
-                                  (ldur-x 19 29 -16)) snk))))
-        err)
-      (list "a64-neg-vb-exp2b-ind-cs-shift" nil
-        (xav-a64-vb-mdump (list f-vb f-cs
-          (cons "xfn_d" (append '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-                                  (stur-x 19 29 -16) (adr-lbl-add 19 "xbx_df64_0" 5)
-                                  (adr-lbl-add 9 "xclo_cs" 4) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
-                                  (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le")
-                                  (ldur-x 16 9 4) (blr 16) (ldur-x 19 29 -16)) snk))))
-        err)
-      (list "a64-neg-vb-k8-ind-tc-shift" nil
-        (xav-a64-vb-mdump (list f-vb f-tcs f-tcr
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 9 "xclo_tcs" 4) (adr-lbl-add 0 "xbx_df64_0" 5)
-                                       (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
-                                       (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le")
-                                       (ldur-x 16 9 4) (blr 16) (bl "xfn_tcr"))))))
-        err)
-      (list "a64-neg-vb-exp6-dir-tc-shift" nil
-        (xav-a64-vb-mdump (list f-tcs f-tcr
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_tcs") (bl "xfn_tcr"))))))
-        err)
-      (list "a64-neg-vb-dir-tc-to-tc-shift" nil
-        (xav-a64-vb-mdump (list f-tcs2 f-tcr
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_df64_0" 5) (str-x 0 28 512)
-                                       (bl "xfn_tcs2") (bl "xfn_tcr"))))))
-        err)
-      (list "a64-neg-vb-k9-oc-loop-sh-gen" nil
-        (xav-a64-vb-mdump (list f-oc
-          (cons "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-                          (adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16) (bl "xfn_oc")
-                          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-        "forbidden static code/data label address passed in x0 to xfn_oc")
-      (list "a64-neg-vb-exp5-hof-map-fold" nil
-        (xav-a64-vb-mdump (list f-sh
-          (cons "xfn_hw" '((lbl "xfn_hw") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-                           (adr-lbl-add 0 "xclo_sh" 4) (adr-lbl-add 1 "xbx_df64_0" 5) (movz 2 7 0)
-                           (bl "rt_b_map_fold") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (cons "xfn_d" (funcall mkd '((bl "xfn_hw"))))))
-        err))))
+;; Shared `vec-base` seal helper builders: framed function wrapper, `xfn_d` builder, closure call, and common helper fns.
+(def- xav-vb-framed ((nm str) (sub i64) (body list)) -> (pair str list)
+  (cons nm (append (cons (list 'lbl nm) (if (fx> sub 0) (list '(stp-pre 29 30 31 -2) '(mov-rr 29 31) (list 'sub-i 31 31 sub)) '((stp-pre 29 30 31 -2) (mov-rr 29 31))))
+             (append body '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
 
-;; Second batch (9 pins): HOF `pfold`, `stp-pre` r2 / `stp-off` r2 / 3-reg atomic `ldaddal-x` TC stores, tag-2/tag-4
-;; shifted bases, unguarded `ldur-x +3`, CFG diamond with shifted arm, `xba_df64_*` shifted, and `xbx_dtv_*` no-cleanse.
-(def- xav-a64-neg-vb-seal-b () -> list
-  (let* ((err "forbidden store through static code/data label address")
-         (pro '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)))
-         (snk (xav-a64-vb-gd-sink))
-         (mkd (lambda (body) (append (cons '(lbl "xfn_d") pro) (append body snk))))
-         (f-sh (cons "xfn_sh" '((lbl "xfn_sh") (add-i 0 0 16) (ret))))
-         (f-vb (cons "xfn_vb" '((lbl "xfn_vb") (adr-lbl-add 0 "xbx_df64_0" 5) (ret))))
-         (f-tcr (cons "xfn_tcr" '((lbl "xfn_tcr") (ldr-x 0 28 512) (ret)))))
-    (list
-      (list "a64-neg-vb-exp5-hof-pfold" nil
-        (xav-a64-vb-mdump (list f-sh
-          (cons "xfn_hw" '((lbl "xfn_hw") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-                           (adr-lbl-add 0 "xclo_sh" 4) (adr-lbl-add 1 "xclo_sh" 4)
-                           (adr-lbl-add 2 "xbx_df64_0" 5) (movz 3 7 0)
-                           (bl "rt_b_pfold") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (cons "xfn_d" (funcall mkd '((bl "xfn_hw"))))))
-        err)
-      (list "a64-neg-vb-stppre-r2-tc" nil
-        (xav-a64-vb-mdump (list f-tcr
-          (cons "xfn_d" (funcall mkd '((movz 1 7 0) (adr-lbl-add 2 "xbx_df64_0" 5) (add-i 2 2 16)
-                                       (stp-pre 1 2 28 8) (bl "xfn_tcr"))))))
-        "forbidden stp-pre writeback on non-sp base x28")
-      (list "a64-neg-vb-stpoff-r2-tc-shift" nil
-        (xav-a64-vb-mdump (list (cons "xfn_tcr2" '((lbl "xfn_tcr2") (ldr-x 0 28 520) (ret)))
-          (cons "xfn_d" (funcall mkd '((movz 1 7 0) (adr-lbl-add 2 "xbx_df64_0" 5) (add-i 2 2 16)
-                                       (add-i 3 28 512) (stp-off 1 2 3 0) (bl "xfn_tcr2"))))))
-        err)
-      (list "a64-neg-vb-atomic-ldaddal-rs-tc" nil
-        (xav-a64-vb-mdump (list f-tcr
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
-                                       (add-i 2 28 512) (ldaddal-x 1 0 2) (bl "xfn_tcr"))))))
-        "forbidden indexed/atomic store through frame/stack/TC base")
-      (list "a64-neg-vb-tag2-shifted" nil
-        (xav-a64-vb-mdump (list (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_db_0" 2) (add-i 0 0 16))))))
-        err)
-      (list "a64-neg-vb-tag4-shifted" nil
-        (xav-a64-vb-mdump (list f-vb (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xclo_vb" 4) (add-i 0 0 16))))))
-        err)
-      (list "a64-neg-vb-unguarded-ldur3" nil
-        (xav-a64-vb-mdump (list (cons "xfn_d"
-          '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-            (adr-lbl-add 0 "xbx_df64_0" 5) (ldur-x 0 0 3) (movz 5 7 0) (str-x 5 0 0)
-            (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-        err)
-      (list "a64-neg-vb-cfg-merge-shifted-arm" nil
-        (xav-a64-vb-mdump (list (cons "xfn_d"
-          (funcall mkd '((cbz 1 ".Ls") (adr-lbl-add 0 "xbx_df64_0" 5) (b ".Lj")
-                         (lbl ".Ls") (adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16) (lbl ".Lj"))))))
-        err)
-      (list "a64-neg-vb-xba-df64-shifted" nil
-        (xav-a64-vb-mdump (list (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xba_df64_0" 5) (add-i 0 0 16))))))
-        err)
-      (list "a64-neg-vb-dtv-no-cleanse" nil
-        (xav-a64-vb-mdump (list (cons "xfn_d"
-          '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-            (adr-lbl-add 0 "xbx_dtv_0" 5)
-            (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Le")
-            (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Le")
-            (movz 5 7 0) (str-x 5 0 0)
-            (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-        err))))
+;; Build `xfn_d` with `sub`-byte frame + `body` + standard `vec-base` guarded sink.
+(def- xav-vb-mkd ((sub i64) (body list)) -> (pair str list)
+  (cons "xfn_d" (append (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) (list 'sub-i 31 31 sub))
+                  (append body (xav-a64-vb-gd-sink)))))
 
-;; Third batch (8 pins): back-edge TC non-`vec-base` store, indirect TC `oc-ret`, 5 FP/SIMD TC store variants,
-;; and indirect TC-to-`x0` shift (`b55`) independent of `sv[8]` bit 40.
+;; Build a negative `vec-base` seal test entry `(name nil (mdump ...) err)` (nil `err` -> default static-store message).
+(def- xav-vb-case ((stem str) (fns list) (err (? str))) -> list
+  (list (cat "a64-neg-vb-" stem) nil (xav-a64-vb-mdump fns)
+    (or err "forbidden store through static code/data label address")))
+
+;; Indirect `blr` dispatch through closure in `x9` with expected arity `ar` and mismatch label `lbl`.
+(def- xav-vb-blr9 ((ar i64) (lbl str)) -> list
+  (list '(and-bm 17 9 0 2) '(cmp-i 17 4) (list 'bcond "ne" lbl)
+        '(ldur-x 17 9 12) (list 'cmp-i 17 ar) (list 'bcond "ne" lbl) '(ldur-x 16 9 4) '(blr 16)))
+
+;; Named reusable helper functions shared across `vec-base` seal batches A..D.
+(def- xav-vb-fn ((k sym)) -> (pair str list)
+  (case k
+    (vb (cons "xfn_vb" '((lbl "xfn_vb") (adr-lbl-add 0 "xbx_df64_0" 5) (ret))))
+    (id (cons "xfn_id" '((lbl "xfn_id") (ret))))
+    (sh (cons "xfn_sh" '((lbl "xfn_sh") (add-i 0 0 16) (ret))))
+    (cs (cons "xfn_cs" '((lbl "xfn_cs") (add-i 0 19 16) (ret))))
+    (tcs (cons "xfn_tcs" '((lbl "xfn_tcs") (add-i 1 0 16) (str-x 1 28 512) (movz 0 7 0) (ret))))
+    (tcs2 (cons "xfn_tcs2" '((lbl "xfn_tcs2") (ldr-x 1 28 512) (add-i 1 1 16) (str-x 1 28 512) (movz 0 7 0) (ret))))
+    (tcr (cons "xfn_tcr" '((lbl "xfn_tcr") (ldr-x 0 28 512) (ret))))
+    (tcr2 (cons "xfn_tcr2" '((lbl "xfn_tcr2") (ldr-x 0 28 520) (ret))))
+    (noop (cons "xfn_noop" '((lbl "xfn_noop") (movz 0 7 0) (ret))))
+    (mk (xav-vb-framed "xfn_mk" 0 '((adr-lbl 0 "xfn_vb") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo"))))
+    (else (cons "xfn_oc" (append '((lbl "xfn_oc") (stp-pre 29 30 31 -2) (mov-rr 29 31)) (xav-a64-vb-gd-sink))))))
+
+;; First & second batches (19 pins): `k2`/`k5`/`k8`/`k9`, HOF `fold`/`pfold`, TC/atomic/shifted/CFG/dtv seals.
+(def- xav-a64-neg-vb-seal-ab () -> list
+  (let ((f-vb (xav-vb-fn 'vb)) (f-sh (xav-vb-fn 'sh)) (f-cs (xav-vb-fn 'cs))
+        (f-tcs (xav-vb-fn 'tcs)) (f-tcr (xav-vb-fn 'tcr)) (b1 (xav-vb-blr9 1 ".Le")))
+    (list
+      (xav-vb-case "k2-ind-shift-ret" (list f-vb f-sh (xav-vb-mkd 32 (append '((adr-lbl-add 9 "xclo_sh" 4) (adr-lbl-add 0 "xbx_df64_0" 5)) b1))) nil)
+      (xav-vb-case "exp1-callclo-staged" (list f-vb (xav-vb-fn 'id) (xav-vb-mkd 32 '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (stur-x 3 29 -32) (movz 3 7 0) (adr-lbl-add 0 "xclo_id" 4) (movz 1 1 0) (sub-i 2 29 32) (bl "rt_call_clo")))) nil)
+      (xav-vb-case "k5-dir-cs-shift" (list f-cs (xav-vb-mkd 32 '((stur-x 19 29 -16) (adr-lbl-add 19 "xbx_df64_0" 5) (bl "xfn_cs") (ldur-x 19 29 -16)))) nil)
+      (xav-vb-case "exp2b-ind-cs-shift" (list f-vb f-cs (xav-vb-mkd 32 (append '((stur-x 19 29 -16) (adr-lbl-add 19 "xbx_df64_0" 5) (adr-lbl-add 9 "xclo_cs" 4)) (append b1 '((ldur-x 19 29 -16)))))) nil)
+      (xav-vb-case "k8-ind-tc-shift" (list f-vb f-tcs f-tcr (xav-vb-mkd 32 (append '((adr-lbl-add 9 "xclo_tcs" 4) (adr-lbl-add 0 "xbx_df64_0" 5)) (append b1 '((bl "xfn_tcr")))))) nil)
+      (xav-vb-case "exp6-dir-tc-shift" (list f-tcs f-tcr (xav-vb-mkd 32 '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_tcs") (bl "xfn_tcr")))) nil)
+      (xav-vb-case "dir-tc-to-tc-shift" (list (xav-vb-fn 'tcs2) f-tcr (xav-vb-mkd 32 '((adr-lbl-add 0 "xbx_df64_0" 5) (str-x 0 28 512) (bl "xfn_tcs2") (bl "xfn_tcr")))) nil)
+      (xav-vb-case "k9-oc-loop-sh-gen" (list (xav-vb-fn 'oc) (xav-vb-framed "xfn_d" 0 '((adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16) (bl "xfn_oc") (movz 0 7 0)))) "forbidden static code/data label address passed in x0 to xfn_oc")
+      (xav-vb-case "exp5-hof-map-fold" (list f-sh (xav-vb-framed "xfn_hw" 0 '((adr-lbl-add 0 "xclo_sh" 4) (adr-lbl-add 1 "xbx_df64_0" 5) (movz 2 7 0) (bl "rt_b_map_fold"))) (xav-vb-mkd 32 '((bl "xfn_hw")))) nil)
+      (xav-vb-case "exp5-hof-pfold" (list f-sh (xav-vb-framed "xfn_hw" 0 '((adr-lbl-add 0 "xclo_sh" 4) (adr-lbl-add 1 "xclo_sh" 4) (adr-lbl-add 2 "xbx_df64_0" 5) (movz 3 7 0) (bl "rt_b_pfold"))) (xav-vb-mkd 32 '((bl "xfn_hw")))) nil)
+      (xav-vb-case "stppre-r2-tc" (list f-tcr (xav-vb-mkd 32 '((movz 1 7 0) (adr-lbl-add 2 "xbx_df64_0" 5) (add-i 2 2 16) (stp-pre 1 2 28 8) (bl "xfn_tcr")))) "forbidden stp-pre writeback on non-sp base x28")
+      (xav-vb-case "stpoff-r2-tc-shift" (list (xav-vb-fn 'tcr2) (xav-vb-mkd 32 '((movz 1 7 0) (adr-lbl-add 2 "xbx_df64_0" 5) (add-i 2 2 16) (add-i 3 28 512) (stp-off 1 2 3 0) (bl "xfn_tcr2")))) nil)
+      (xav-vb-case "atomic-ldaddal-rs-tc" (list f-tcr (xav-vb-mkd 32 '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16) (add-i 2 28 512) (ldaddal-x 1 0 2) (bl "xfn_tcr")))) "forbidden indexed/atomic store through frame/stack/TC base")
+      (xav-vb-case "tag2-shifted" (list (xav-vb-mkd 32 '((adr-lbl-add 0 "xbx_db_0" 2) (add-i 0 0 16)))) nil)
+      (xav-vb-case "tag4-shifted" (list f-vb (xav-vb-mkd 32 '((adr-lbl-add 0 "xclo_vb" 4) (add-i 0 0 16)))) nil)
+      (xav-vb-case "unguarded-ldur3" (list (xav-vb-framed "xfn_d" 0 '((adr-lbl-add 0 "xbx_df64_0" 5) (ldur-x 0 0 3) (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0)))) nil)
+      (xav-vb-case "cfg-merge-shifted-arm" (list (xav-vb-mkd 32 '((cbz 1 ".Ls") (adr-lbl-add 0 "xbx_df64_0" 5) (b ".Lj") (lbl ".Ls") (adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16) (lbl ".Lj")))) nil)
+      (xav-vb-case "xba-df64-shifted" (list (xav-vb-mkd 32 '((adr-lbl-add 0 "xba_df64_0" 5) (add-i 0 0 16)))) nil)
+      (xav-vb-case "dtv-no-cleanse" (list (xav-vb-framed "xfn_d" 0 '((adr-lbl-add 0 "xbx_dtv_0" 5) (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Le") (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Le") (movz 5 7 0) (str-x 5 0 0) (lbl ".Le") (movz 0 7 0)))) nil))))
+
+;; Third batch (8 pins): back-edge TC non-`vec-base`, indirect TC `oc-ret`, 5 FP/SIMD TC stores, and `b55`.
 (def- xav-a64-neg-vb-seal-c () -> list
-  (let* ((err "forbidden store through static code/data label address")
-         (pro '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)))
-         (snk (xav-a64-vb-gd-sink))
-         (mkd (lambda (body) (append (cons '(lbl "xfn_d") pro) (append body snk))))
-         (f-vb (cons "xfn_vb" '((lbl "xfn_vb") (adr-lbl-add 0 "xbx_df64_0" 5) (ret))))
-         (f-tcr (cons "xfn_tcr" '((lbl "xfn_tcr") (ldr-x 0 28 512) (ret))))
-         (f-tcr2 (cons "xfn_tcr2" '((lbl "xfn_tcr2") (ldr-x 0 28 520) (ret)))))
+  (let ((f-vb (xav-vb-fn 'vb)) (f-tcr (xav-vb-fn 'tcr)) (f-tcr2 (xav-vb-fn 'tcr2)) (b0 (xav-vb-blr9 0 ".Le")))
     (list
-      ;; Back-edge loop body writes unshifted non-`vec-base` static addr to TC after header already called `xfn_tcr`.
-      (list "a64-neg-vb-loop-backedge-tc-nonvb" nil
-        (xav-a64-vb-mdump (list f-tcr
-          (cons "xfn_loop"
-            '((lbl "xfn_loop") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 2 "xbx_df64_0" 5) (str-x 2 28 512)
-              (lbl ".Lh") (bl "xfn_tcr") (cbz 1 ".Lx")
-              (adr-lbl 2 "xbx_df64_0") (str-x 2 28 512) (b ".Lh")
-              (lbl ".Lx") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (cons "xfn_d" (funcall mkd '((bl "xfn_loop"))))))
-        err)
-      ;; Indirect call to address-taken `xfn_oc_tc` reading TC and returning `oc`-elided `(ldur-x 0 0 3)`.
-      (list "a64-neg-vb-ind-tc-oc-ret" nil
-        (xav-a64-vb-mdump (list f-vb
-          (cons "xfn_oc_tc"
-            '((lbl "xfn_oc_tc") (ldr-x 0 28 512)
-              (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Lz")
-              (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz")
-              (ldur-x 0 0 3) (ret)
-              (lbl ".Lz") (movz 0 7 0) (ret)))
-          (cons "xfn_mk"
-            '((lbl "xfn_mk") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl 0 "xfn_vb") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
-              (adr-lbl 0 "xfn_oc_tc") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (cons "xfn_d" (funcall mkd '((bl "xfn_mk") (mov-rr 9 0)
-                                       (adr-lbl-add 2 "xbx_df64_0" 5) (str-x 2 28 512)
-                                       (movz 0 7 0) (movz 1 7 0) (movz 2 7 0)
-                                       (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
-                                       (ldur-x 17 9 12) (cmp-i 17 0) (bcond "ne" ".Le")
-                                       (ldur-x 16 9 4) (blr 16))))))
-        err)
-      ;; FP/SIMD TC store variant 1: direct `str-d` into `[x28 + 512]`.
-      (list "a64-neg-vb-fp-tc-str-d" nil
-        (xav-a64-vb-mdump (list f-tcr
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
-                                       (fmov-dx 0 1) (str-d 0 28 512) (bl "xfn_tcr"))))))
-        err)
-      ;; FP/SIMD TC store variant 2: `stp-d-off` via base reg `x10 = x28 + 512`.
-      (list "a64-neg-vb-fp-tc-stp-d-off" nil
-        (xav-a64-vb-mdump (list f-tcr2
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
-                                       (fmov-dx 1 1) (fmov-di 0 0) (add-i 10 28 512)
-                                       (stp-d-off 0 1 10 0) (bl "xfn_tcr2"))))))
-        err)
-      ;; FP/SIMD TC store variant 3: `v-dup-gpr` + `str-q` into `[x28 + 512]`.
-      (list "a64-neg-vb-fp-tc-vdup-str-q" nil
-        (xav-a64-vb-mdump (list f-tcr
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
-                                       (v-dup-gpr d2 0 1) (str-q 0 28 512) (bl "xfn_tcr"))))))
-        err)
-      ;; FP/SIMD TC store variant 4: stack spill -> `ldur-d` -> `str-d` into `[x28 + 512]`.
-      (list "a64-neg-vb-fp-tc-spill-ldur-d-str-d" nil
-        (xav-a64-vb-mdump (list f-tcr
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
-                                       (stur-x 1 29 -16) (ldur-d 2 29 -16)
-                                       (str-d 2 28 512) (bl "xfn_tcr"))))))
-        err)
-      ;; FP/SIMD TC store variant 5: `str-d` into `[x28 + 512]` alongside clean `vec-base` in `[x28 + 520]`.
-      (list "a64-neg-vb-fp-tc-str-d-with-clean-slot" nil
-        (xav-a64-vb-mdump (list f-tcr
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 2 "xbx_df64_0" 5) (str-x 2 28 520)
-                                       (adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
-                                       (fmov-dx 0 1) (str-d 0 28 512) (bl "xfn_tcr"))))))
-        err)
-      ;; Indirect TC-to-`x0` shift (`b55`) must stay active even when GPR `nt5` probe clears `sv[8]` bit 40.
-      (list "a64-neg-vb-ind-tc-b55-nt5-probe" nil
-        (xav-a64-vb-mdump (list
-          (cons "xfn_tc_sh" '((lbl "xfn_tc_sh") (ldr-x 0 28 512) (add-i 0 0 16) (ret)))
-          (cons "xfn_mid"
-            (append
-              '((lbl "xfn_mid") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-                (and-bm 16 0 0 2) (cmp-i 16 2) (bcond "ne" ".Le")
-                (str-x 0 28 512) (movz 0 7 0)
-                (adr-lbl-add 9 "xclo_tc_sh" 4)
-                (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
-                (ldur-x 17 9 12) (cmp-i 17 0) (bcond "ne" ".Le")
-                (ldur-x 16 9 4) (blr 16))
-              snk))
-          (cons "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 0 "xstr_0" 2) (bl "xfn_mid")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      (xav-vb-case "loop-backedge-tc-nonvb" (list f-tcr (xav-vb-framed "xfn_loop" 0 '((adr-lbl-add 2 "xbx_df64_0" 5) (str-x 2 28 512) (lbl ".Lh") (bl "xfn_tcr") (cbz 1 ".Lx") (adr-lbl 2 "xbx_df64_0") (str-x 2 28 512) (b ".Lh") (lbl ".Lx"))) (xav-vb-mkd 32 '((bl "xfn_loop")))) nil)
+      (xav-vb-case "ind-tc-oc-ret"
+        (list f-vb
+          (cons "xfn_oc_tc" '((lbl "xfn_oc_tc") (ldr-x 0 28 512) (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Lz") (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz") (ldur-x 0 0 3) (ret) (lbl ".Lz") (movz 0 7 0) (ret)))
+          (xav-vb-framed "xfn_mk" 0 '((adr-lbl 0 "xfn_vb") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo") (adr-lbl 0 "xfn_oc_tc") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")))
+          (xav-vb-mkd 32 (append '((bl "xfn_mk") (mov-rr 9 0) (adr-lbl-add 2 "xbx_df64_0" 5) (str-x 2 28 512) (movz 0 7 0) (movz 1 7 0) (movz 2 7 0)) b0))) nil)
+      (xav-vb-case "fp-tc-str-d" (list f-tcr (xav-vb-mkd 32 '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16) (fmov-dx 0 1) (str-d 0 28 512) (bl "xfn_tcr")))) nil)
+      (xav-vb-case "fp-tc-stp-d-off" (list f-tcr2 (xav-vb-mkd 32 '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16) (fmov-dx 1 1) (fmov-di 0 0) (add-i 10 28 512) (stp-d-off 0 1 10 0) (bl "xfn_tcr2")))) nil)
+      (xav-vb-case "fp-tc-vdup-str-q" (list f-tcr (xav-vb-mkd 32 '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16) (v-dup-gpr d2 0 1) (str-q 0 28 512) (bl "xfn_tcr")))) nil)
+      (xav-vb-case "fp-tc-spill-ldur-d-str-d" (list f-tcr (xav-vb-mkd 32 '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16) (stur-x 1 29 -16) (ldur-d 2 29 -16) (str-d 2 28 512) (bl "xfn_tcr")))) nil)
+      (xav-vb-case "fp-tc-str-d-with-clean-slot" (list f-tcr (xav-vb-mkd 32 '((adr-lbl-add 2 "xbx_df64_0" 5) (str-x 2 28 520) (adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16) (fmov-dx 0 1) (str-d 0 28 512) (bl "xfn_tcr")))) nil)
+      (xav-vb-case "ind-tc-b55-nt5-probe"
+        (list (cons "xfn_tc_sh" '((lbl "xfn_tc_sh") (ldr-x 0 28 512) (add-i 0 0 16) (ret)))
+          (cons "xfn_mid" (append '((lbl "xfn_mid") (stp-pre 29 30 31 -2) (mov-rr 29 31) (and-bm 16 0 0 2) (cmp-i 16 2) (bcond "ne" ".Le") (str-x 0 28 512) (movz 0 7 0) (adr-lbl-add 9 "xclo_tc_sh" 4)) (append b0 (xav-a64-vb-gd-sink))))
+          (xav-vb-framed "xfn_d" 0 '((adr-lbl-add 0 "xstr_0" 2) (bl "xfn_mid") (movz 0 7 0))))
         "forbidden static code/data label address passed in x0 to xfn_mid"))))
 
 ;; Build a valid framed catch-handler function for `vec-base` catch-unwind tests (free scratch `[x29 - 24]`, `[x29 - 32]`).
@@ -2971,181 +2669,36 @@
       (list "a64-pos-vb-stk-clean-callclo" nil (xav-a64-vb-stk-clean-dump nil cs-cc))
       (list "a64-pos-vb-stk-clean-apply" nil (xav-a64-vb-stk-clean-dump nil cs-ap)))))
 
-;; Catch-unwind throw-site TC-write pins: no-return throw and cleanup-after-throw before `ret`.
-(def- xav-a64-neg-vb-seal-d-catch ((err str) (f-tcr (pair str list)) (csnk list)) -> list
-  (list
-    ;; Callee writes shifted `vec-base` to TC `[x28 + 512]` and throws via no-return `rt_unwind_return` (no `ret` summary).
-    (list "a64-neg-vb-catch-noreturn-tc-write" nil
-      (xav-a64-vb-mdump (list f-tcr
-        (cons "xfn_tcw_nr"
-          '((lbl "xfn_tcw_nr") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-            (adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512)
-            (movz 3 7 0) (movz 0 7 0) (bl "rt_unwind_return") (brk 0)))
-        (xav-a64-vb-catch-fn "xfn_d" '((bl "xfn_tcw_nr")) (cons '(bl "xfn_tcr") csnk))))
-      err)
-    ;; Callee writes shifted TC, calls throwing `xfn_thr`, then overwrites TC with clean `7` before `ret`.
-    (list "a64-neg-vb-catch-cleanup-after-throw" nil
-      (xav-a64-vb-mdump (list f-tcr
-        (cons "xfn_thr"
-          '((lbl "xfn_thr") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-            (movz 0 7 0) (bl "rt_unwind_return") (brk 0)))
-        (cons "xfn_tcw_cln"
-          '((lbl "xfn_tcw_cln") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-            (adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512)
-            (movz 3 7 0) (bl "xfn_thr")
-            (movz 3 7 0) (str-x 3 28 512)
-            (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-        (xav-a64-vb-catch-fn "xfn_d" '((bl "xfn_tcw_cln")) (cons '(bl "xfn_tcr") csnk))))
-      err)))
-
-;; Fourth batch (15 pins): direct/indirect `oc`/`rno` TC writes, clean-register TC & stack subword/unaligned corruption
-;; (with positive twins), catch-unwind `consts[901]`/`consts[902]` & throw-site TC-write `tcf` preservation, direct `oc`
-;; param-shift forwarding (TC, ret, callee-saved), and no-closure module with static typed vector (`xbx_dtv_*`) `vlen`.
+;; Fourth batch (15 pins): direct/indirect `oc` TC writes, clean-reg TC/stack corruption, catch-unwind, param-shift & `dtv` vlen.
 (def- xav-a64-neg-vb-seal-d () -> list
   (let* ((err "forbidden store through static code/data label address")
-         (pro '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)))
-         (snk (xav-a64-vb-gd-sink))
-         (csnk '((and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Le")
-                 (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Le")
-                 (ldur-x 0 0 3) (movz 5 7 0) (str-x 5 0 0)))
-         (mkd (lambda (body) (append (cons '(lbl "xfn_d") pro) (append body snk))))
-         (f-tcr (cons "xfn_tcr" '((lbl "xfn_tcr") (ldr-x 0 28 512) (ret))))
-         (f-noop (cons "xfn_noop" '((lbl "xfn_noop") (movz 0 7 0) (ret))))
-         (f-vb (cons "xfn_vb" '((lbl "xfn_vb") (adr-lbl-add 0 "xbx_df64_0" 5) (ret))))
-         (f-mk (cons "xfn_mk"
-                 '((lbl "xfn_mk") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-                   (adr-lbl 0 "xfn_vb") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
-                   (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
-         (f-oc-tc-wr (cons "xfn_oc_tc_wr"
-                       '((lbl "xfn_oc_tc_wr")
-                         (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Lz")
-                         (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz")
-                         (ldur-x 1 0 3) (str-x 1 28 512)
-                         (lbl ".Lz") (movz 0 7 0) (ret))))
-         (f-oc-ret (cons "xfn_oc_ret"
-                     '((lbl "xfn_oc_ret")
-                       (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Lz")
-                       (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz")
-                       (ldur-x 0 0 3) (ret) (lbl ".Lz") (movz 0 7 0) (ret))))
-         (f-oc-cs (cons "xfn_oc_cs"
-                    '((lbl "xfn_oc_cs")
-                      (and-bm 16 19 0 2) (cmp-i 16 5) (bcond "ne" ".Lz")
-                      (ldur-x 16 19 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz")
-                      (ldur-x 0 19 3) (ret) (lbl ".Lz") (movz 0 7 0) (ret))))
+         (csnk '((and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Le") (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Le") (ldur-x 0 0 3) (movz 5 7 0) (str-x 5 0 0)))
+         (f-tcr (xav-vb-fn 'tcr)) (f-noop (xav-vb-fn 'noop)) (f-vb (xav-vb-fn 'vb)) (f-mk (xav-vb-fn 'mk))
+         (f-oc-tc (cons "xfn_oc_tc_wr" '((lbl "xfn_oc_tc_wr") (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Lz") (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz") (ldur-x 1 0 3) (str-x 1 28 512) (lbl ".Lz") (movz 0 7 0) (ret))))
+         (f-oc-ret (cons "xfn_oc_ret" '((lbl "xfn_oc_ret") (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Lz") (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz") (ldur-x 0 0 3) (ret) (lbl ".Lz") (movz 0 7 0) (ret))))
+         (f-oc-cs (cons "xfn_oc_cs" '((lbl "xfn_oc_cs") (and-bm 16 19 0 2) (cmp-i 16 5) (bcond "ne" ".Lz") (ldur-x 16 19 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz") (ldur-x 0 19 3) (ret) (lbl ".Lz") (movz 0 7 0) (ret))))
          (cs-cc '((ldur-x 0 29 -32) (movz 1 1 0) (sub-i 2 29 48) (bl "rt_call_clo")))
-         (cs-ap '((movz 4 7 0) (stur-x 4 29 -24) (stur-x 4 29 -16)
-                  (ldr-x 0 28 200) (cmp-i 0 3) (bcond "cs" ".Le")
-                  (sub-i 1 29 32) (bl "rt_b_apply"))))
-    (append (xav-a64-neg-vb-seal-d-catch err f-tcr csnk)
-      (list
-        ;; Direct `bl` to `oc`-cleansed TC-writer `xfn_oc_tc_wr` via `xfn_wrap` passing shifted `vec-base`.
-      (list "a64-neg-vb-dir-oc-tc-wr" nil
-        (xav-a64-vb-mdump (list f-oc-tc-wr f-tcr
-          (cons "xfn_wrap"
-            '((lbl "xfn_wrap") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16) (bl "xfn_oc_tc_wr")
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (cons "xfn_d" (funcall mkd '((bl "xfn_wrap") (bl "xfn_tcr"))))))
-        err)
-      ;; Indirect `blr` to address-taken `xfn_oc_tc_wr` (`rt_alloc_clo`) passing shifted `vec-base`.
-      (list "a64-neg-vb-ind-oc-tc-wr" nil
-        (xav-a64-vb-mdump (list f-oc-tc-wr f-tcr
-          (cons "xfn_mk"
-            '((lbl "xfn_mk") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl 0 "xfn_oc_tc_wr") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (cons "xfn_wrap"
-            '((lbl "xfn_wrap") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (bl "xfn_mk") (mov-rr 9 0)
-              (adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16)
-              (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Lw")
-              (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Lw")
-              (ldur-x 16 9 4) (blr 16)
-              (lbl ".Lw") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (cons "xfn_d" (funcall mkd '((bl "xfn_wrap") (bl "xfn_tcr"))))))
-        err)
-      ;; Clean-register subword TC store `(str-b 5 28 512)` corrupting spilled `vec-base` in `[x28 + 512]`.
-      (list "a64-neg-vb-tc-clean-subword-strb" nil
-        (xav-a64-vb-mdump (list f-tcr
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 3 "xbx_df64_0" 5) (str-x 3 28 512)
-                                       (movz 3 7 0) (movz 5 16 0) (str-b 5 28 512) (bl "xfn_tcr"))))))
-        err)
-      ;; Clean-register unaligned 64-bit stack store `(stur-x 5 29 -47)` corrupting spilled `vec-base` before `rt_b_apply`.
-      (list "a64-neg-vb-stk-clean-unaligned-sturx" nil
-        (xav-a64-vb-stk-clean-dump '((stur-x 5 29 -47)) cs-ap) err)
-      ;; Clean-register subword stack store `(stur-b 5 29 -48)` corrupting spilled `vec-base` before bounded `rt_call_clo`.
-      (list "a64-neg-vb-stk-clean-subword-callclo" nil
-        (xav-a64-vb-stk-clean-dump '((stur-b 5 29 -48)) cs-cc) err)
-      ;; Clean-register subword stack store `(stur-b 5 29 -48)` corrupting spilled `vec-base` before fallback `rt_b_apply`.
-      (list "a64-neg-vb-stk-clean-subword-apply" nil
-        (xav-a64-vb-stk-clean-dump '((stur-b 5 29 -48)) cs-ap) err)
-      ;; Catch unwind must propagate post-call `tcf` (`nst[24]`) when the throwing callee itself writes shifted TC.
-      (list "a64-neg-vb-catch-callee-tc-write" nil
-        (xav-a64-vb-mdump (list f-tcr f-noop
-          (cons "xfn_tcw"
-            '((lbl "xfn_tcw") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512)
-              (movz 3 7 0) (bl "xfn_noop")
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (xav-a64-vb-catch-fn "xfn_d" '((bl "xfn_tcw")) (cons '(bl "xfn_tcr") csnk))))
-        err)
-      ;; Catch unwind must preserve `consts[901]` fail-closed so shifted TC spill before throw cannot pass `xfn_tcr`.
-      (list "a64-neg-vb-catch-wipe-901" nil
-        (xav-a64-vb-mdump (list f-tcr f-noop
-          (xav-a64-vb-catch-fn "xfn_d"
-            '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512) (movz 3 7 0) (bl "xfn_noop"))
-            (cons '(bl "xfn_tcr") csnk))))
-        err)
-      ;; Catch unwind must preserve `consts[902]` fail-closed so shifted stack spill before throw cannot pass `rt_b_apply`.
-      (list "a64-neg-vb-catch-wipe-902" nil
-        (xav-a64-vb-mdump (list f-vb f-mk f-noop
-          (xav-a64-vb-catch-fn "xfn_d"
-            '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (stur-x 3 29 -24) (movz 3 7 0) (bl "xfn_noop"))
-            (append '((bl "xfn_mk") (stur-x 0 29 -32) (movz 4 7 0) (stur-x 4 29 -16)
-                      (ldr-x 0 28 200) (cmp-i 0 3) (bcond "cs" ".Le")
-                      (sub-i 1 29 32) (bl "rt_b_apply")) csnk))))
-        err)
-      ;; Direct param-shift wrapper `xfn_mid` forwarding shifted `x0` into `oc`-cleansed TC-writer `xfn_oc_tc_wr`.
-      (list "a64-neg-vb-dir-oc-tc-param-sh" nil
-        (xav-a64-vb-mdump (list f-oc-tc-wr f-tcr
-          (cons "xfn_mid"
-            '((lbl "xfn_mid") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (add-i 0 0 16) (bl "xfn_oc_tc_wr")
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_mid") (bl "xfn_tcr"))))))
-        err)
-      ;; Direct param-shift wrapper `xfn_mid_ret` forwarding shifted `x0` into `oc`-cleansed returner `xfn_oc_ret`.
-      (list "a64-neg-vb-dir-oc-ret-param-sh" nil
-        (xav-a64-vb-mdump (list f-oc-ret
-          (cons "xfn_mid_ret"
-            '((lbl "xfn_mid_ret") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (add-i 0 0 16) (bl "xfn_oc_ret")
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_mid_ret"))))))
-        err)
-      ;; Direct param-shift wrapper `xfn_mid_cs` forwarding shifted `x0` via `x19` into `oc`-cleansed `xfn_oc_cs`.
-      (list "a64-neg-vb-dir-oc-cs-param-sh" nil
-        (xav-a64-vb-mdump (list f-oc-cs
-          (cons "xfn_mid_cs"
-            '((lbl "xfn_mid_cs") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
-              (stur-x 19 29 -16) (add-i 19 0 16) (bl "xfn_oc_cs") (ldur-x 19 29 -16)
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_mid_cs"))))))
-        err)
-      ;; No-closure module with static typed vector `xbx_dtv_*` calling `rt_b_f64_vec_len` must keep `no-dtv = nil`.
-      (list "a64-neg-vb-noclo-dtv-vlen-no-cleanse" nil
-        (xav-a64-vb-mdump (list (cons "xfn_d"
-          '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
-            (stur-x 19 29 -16) (adr-lbl-add 19 "xbx_dtv_0" 5)
-            (mov-rr 0 19) (bl "rt_b_f64_vec_len")
-            (movz 5 7 0) (str-x 5 19 0)
-            (ldur-x 19 29 -16) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-        err)))))
+         (cs-ap '((movz 4 7 0) (stur-x 4 29 -24) (stur-x 4 29 -16) (ldr-x 0 28 200) (cmp-i 0 3) (bcond "cs" ".Le") (sub-i 1 29 32) (bl "rt_b_apply"))))
+    (list
+      (xav-vb-case "catch-noreturn-tc-write" (list f-tcr (cons "xfn_tcw_nr" '((lbl "xfn_tcw_nr") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512) (movz 3 7 0) (movz 0 7 0) (bl "rt_unwind_return") (brk 0))) (xav-a64-vb-catch-fn "xfn_d" '((bl "xfn_tcw_nr")) (cons '(bl "xfn_tcr") csnk))) nil)
+      (xav-vb-case "catch-cleanup-after-throw" (list f-tcr (cons "xfn_thr" '((lbl "xfn_thr") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0) (bl "rt_unwind_return") (brk 0))) (xav-vb-framed "xfn_tcw_cln" 0 '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512) (movz 3 7 0) (bl "xfn_thr") (movz 3 7 0) (str-x 3 28 512) (movz 0 7 0))) (xav-a64-vb-catch-fn "xfn_d" '((bl "xfn_tcw_cln")) (cons '(bl "xfn_tcr") csnk))) nil)
+      (xav-vb-case "dir-oc-tc-wr" (list f-oc-tc f-tcr (xav-vb-framed "xfn_wrap" 0 '((adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16) (bl "xfn_oc_tc_wr"))) (xav-vb-mkd 48 '((bl "xfn_wrap") (bl "xfn_tcr")))) nil)
+      (xav-vb-case "ind-oc-tc-wr" (list f-oc-tc f-tcr (xav-vb-framed "xfn_mk" 0 '((adr-lbl 0 "xfn_oc_tc_wr") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo"))) (xav-vb-framed "xfn_wrap" 0 (append '((bl "xfn_mk") (mov-rr 9 0) (adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16)) (append (xav-vb-blr9 1 ".Lw") '((lbl ".Lw") (movz 0 7 0))))) (xav-vb-mkd 48 '((bl "xfn_wrap") (bl "xfn_tcr")))) nil)
+      (xav-vb-case "tc-clean-subword-strb" (list f-tcr (xav-vb-mkd 48 '((adr-lbl-add 3 "xbx_df64_0" 5) (str-x 3 28 512) (movz 3 7 0) (movz 5 16 0) (str-b 5 28 512) (bl "xfn_tcr")))) nil)
+      (list "a64-neg-vb-stk-clean-unaligned-sturx" nil (xav-a64-vb-stk-clean-dump '((stur-x 5 29 -47)) cs-ap) err)
+      (list "a64-neg-vb-stk-clean-subword-callclo" nil (xav-a64-vb-stk-clean-dump '((stur-b 5 29 -48)) cs-cc) err)
+      (list "a64-neg-vb-stk-clean-subword-apply" nil (xav-a64-vb-stk-clean-dump '((stur-b 5 29 -48)) cs-ap) err)
+      (xav-vb-case "catch-callee-tc-write" (list f-tcr f-noop (xav-vb-framed "xfn_tcw" 0 '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512) (movz 3 7 0) (bl "xfn_noop"))) (xav-a64-vb-catch-fn "xfn_d" '((bl "xfn_tcw")) (cons '(bl "xfn_tcr") csnk))) nil)
+      (xav-vb-case "catch-wipe-901" (list f-tcr f-noop (xav-a64-vb-catch-fn "xfn_d" '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512) (movz 3 7 0) (bl "xfn_noop")) (cons '(bl "xfn_tcr") csnk))) nil)
+      (xav-vb-case "catch-wipe-902" (list f-vb f-mk f-noop (xav-a64-vb-catch-fn "xfn_d" '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (stur-x 3 29 -24) (movz 3 7 0) (bl "xfn_noop")) (append '((bl "xfn_mk") (stur-x 0 29 -32) (movz 4 7 0) (stur-x 4 29 -16) (ldr-x 0 28 200) (cmp-i 0 3) (bcond "cs" ".Le") (sub-i 1 29 32) (bl "rt_b_apply")) csnk))) nil)
+      (xav-vb-case "dir-oc-tc-param-sh" (list f-oc-tc f-tcr (xav-vb-framed "xfn_mid" 0 '((add-i 0 0 16) (bl "xfn_oc_tc_wr"))) (xav-vb-mkd 48 '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_mid") (bl "xfn_tcr")))) nil)
+      (xav-vb-case "dir-oc-ret-param-sh" (list f-oc-ret (xav-vb-framed "xfn_mid_ret" 0 '((add-i 0 0 16) (bl "xfn_oc_ret"))) (xav-vb-mkd 48 '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_mid_ret")))) nil)
+      (xav-vb-case "dir-oc-cs-param-sh" (list f-oc-cs (xav-vb-framed "xfn_mid_cs" 16 '((stur-x 19 29 -16) (add-i 19 0 16) (bl "xfn_oc_cs") (ldur-x 19 29 -16))) (xav-vb-mkd 48 '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_mid_cs")))) nil)
+      (xav-vb-case "noclo-dtv-vlen-no-cleanse" (list (xav-vb-framed "xfn_d" 16 '((stur-x 19 29 -16) (adr-lbl-add 19 "xbx_dtv_0" 5) (mov-rr 0 19) (bl "rt_b_f64_vec_len") (movz 5 7 0) (str-x 5 19 0) (ldur-x 19 29 -16) (movz 0 7 0)))) nil))))
 
 ;; Combined 42 AArch64 `vec-base` shift-laundering & soundness seal negative pins.
 (def xav-a64-neg-vb-seal-cases () -> list
-  (append (xav-a64-neg-vb-seal-a)
-    (append (xav-a64-neg-vb-seal-b) (append (xav-a64-neg-vb-seal-c) (xav-a64-neg-vb-seal-d)))))
+  (append (xav-a64-neg-vb-seal-ab) (append (xav-a64-neg-vb-seal-c) (xav-a64-neg-vb-seal-d))))
 
 ;; Negative AArch64 `crc32c*` & `rt_has_sse42` fixtures: unguarded, unmasked, numeric-label bypass, catch-handler bypass, and raw GC root.
 (def xav-a64-neg-crc32-cases () -> list
@@ -3208,172 +2761,60 @@
         '(("xjtbl_crc_mo" "xjta_crc_mo" "xjtd_crc_mo")))
       "AArch64 crc32cx requires proven (rt_has_sse42 & 1) != 0 guard")))
 
-;; Positive x86-64 MIR merge & jump-table fixtures for `xav-amir-fpx-guard-err` (both `jmp` and `jmp-r` guarded, plus local spill across call).
+;; Build single-function `xa-air-mir-dump` for x86-64 FPX merge/spill tests (`jtbl` optional).
+(def- xav-fpx-m-dump ((nm str) (fr i64) (body list) (jtbl list)) -> list
+  (list 'xa-air-mir-dump "v1pol" nil nil
+    (list (if (null jtbl) (list nm 0 fr t (cons (list 0 nm) body)) (list nm 0 fr t (cons (list 0 nm) body) jtbl)))))
+
+;; Build a framed `rt_has_sse42` spill-and-reload `crc32c` (op 405) body around `mid`, reloading from `disp` & branching to `lbl`.
+(def- xav-fpx-sp-body ((sub i64) (mid list) (disp i64) (lbl i64)) -> list
+  (append (list '(18 5) '(1 5 4) '(20 0) (list 12 4 sub))
+    (append mid (list (list 2 1 5 disp) '(4 0 0) '(4 6 0) '(13 1 1) (list 5 "e" lbl)
+                      '(405 0 6 8) (list 0 lbl) '(4 0 7) '(1 4 5) '(19 5) '(21)))))
+
+;; Positive x86-64 MIR merge & jump-table fixtures for `xav-amir-fpx-guard-err`.
 (def xav-x64-pos-fpx-merge-cases () -> list
   (list
     (list "fpx-pos-jtbl-guarded-jmpr-405" nil
-      (list 'xa-air-mir-dump "v1pol" nil nil
-        (list (list "xfn_fpx_m3" 0 48 t
-                '((0 "xfn_fpx_m3") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (13 1 1) (5 "e" 9421)
-                  (10 6 0) (5 "ne" 9422) (7 "xjta_fpxm3_0")
-                  (0 9422) (31 0 1) (15 11 "xjtbl_fpxm3") (44 11 11 0) (60 11)
-                  (0 "xjta_fpxm3_0") (405 0 6 8) (4 0 7) (21)
-                  (0 "xjta_fpxm3_1") (405 0 6 4) (4 0 7) (21)
-                  (0 9421) (4 0 7) (21))
-                '(("xjtbl_fpxm3" "xjta_fpxm3_0" "xjta_fpxm3_1"))))))
+      (xav-fpx-m-dump "xfn_fpx_m3" 48
+        '((4 0 0) (4 6 0) (16 1 "rt_has_sse42") (13 1 1) (5 "e" 9421) (10 6 0) (5 "ne" 9422) (7 "xjta_fpxm3_0")
+          (0 9422) (31 0 1) (15 11 "xjtbl_fpxm3") (44 11 11 0) (60 11) (0 "xjta_fpxm3_0") (405 0 6 8) (4 0 7) (21)
+          (0 "xjta_fpxm3_1") (405 0 6 4) (4 0 7) (21) (0 9421) (4 0 7) (21))
+        '(("xjtbl_fpxm3" "xjta_fpxm3_0" "xjta_fpxm3_1"))))
     (list "fpx-pos-spill-across-call-405" nil
-      (list 'xa-air-mir-dump "v1pol" nil nil
-        (list (list "xfn_fpx_m4" 0 48 t
-                '((0 "xfn_fpx_m4") (18 5) (1 5 4) (20 0) (12 4 24)
-                  (16 1 "rt_has_sse42") (3 5 -16 1) (4 7 7) (4 6 7) (9 "rt_b_cons")
-                  (2 1 5 -16) (4 0 0) (4 6 0) (13 1 1) (5 "e" 9431)
-                  (405 0 6 8) (0 9431) (4 0 7) (1 4 5) (19 5) (21))))))
+      (xav-fpx-m-dump "xfn_fpx_m4" 48 (xav-fpx-sp-body 24 '((16 1 "rt_has_sse42") (3 5 -16 1) (4 7 7) (4 6 7) (9 "rt_b_cons")) -16 9431) nil))
     (list "fpx-pos-spill-merge-flag-405" nil
-      (list 'xa-air-mir-dump "v1pol" nil nil
-        (list (list "xfn_fpx_m5p" 0 48 t
-                '((0 "xfn_fpx_m5p") (18 5) (1 5 4) (20 0) (12 4 24)
-                  (4 0 0) (10 0 0) (5 "ne" 9445)
-                  (16 1 "rt_has_sse42") (3 5 -16 1) (7 9446)
-                  (0 9445) (16 1 "rt_has_sse42") (3 5 -16 1)
-                  (0 9446) (2 1 5 -16) (4 0 0) (4 6 0) (13 1 1) (5 "e" 9447)
-                  (405 0 6 8) (0 9447) (4 0 7) (1 4 5) (19 5) (21))))))
+      (xav-fpx-m-dump "xfn_fpx_m5p" 48 (xav-fpx-sp-body 24 '((4 0 0) (10 0 0) (5 "ne" 9445) (16 1 "rt_has_sse42") (3 5 -16 1) (7 9446) (0 9445) (16 1 "rt_has_sse42") (3 5 -16 1) (0 9446)) -16 9447) nil))
     (list "fpx-pos-jmps-guarded-405" nil
-      (list 'xa-air-mir-dump "v1pol" nil nil
-        (list (list "xfn_fpx_m11" 0 48 t
-                '((0 "xfn_fpx_m11") (18 5) (1 5 4) (20 0) (12 4 24)
-                  (16 1 "rt_has_sse42") (3 5 -16 1) (8 9495)
-                  (0 9495) (2 1 5 -16) (4 0 0) (4 6 0) (13 1 1) (8 9496)
-                  (0 9496) (5 "e" 9497) (405 0 6 8) (0 9497) (4 0 7) (1 4 5) (19 5) (21))))))
+      (xav-fpx-m-dump "xfn_fpx_m11" 48 '((18 5) (1 5 4) (20 0) (12 4 24) (16 1 "rt_has_sse42") (3 5 -16 1) (8 9495) (0 9495) (2 1 5 -16) (4 0 0) (4 6 0) (13 1 1) (8 9496) (0 9496) (5 "e" 9497) (405 0 6 8) (0 9497) (4 0 7) (1 4 5) (19 5) (21)) nil))
     (list "fpx-pos-sse42-crc32c-405" nil
-      (xav-pol-dump "xfn_fpx_p405" 0
-        '((0 "xfn_fpx_p405") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (31 1 1) (5 "e" 9310)
-          (405 0 6 8) (405 0 6 4) (405 0 6 2) (405 0 6 1) (0 9310) (4 0 7) (21))))
+      (xav-pol-dump "xfn_fpx_p405" 0 '((0 "xfn_fpx_p405") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (31 1 1) (5 "e" 9310) (405 0 6 8) (405 0 6 4) (405 0 6 2) (405 0 6 1) (0 9310) (4 0 7) (21))))
     (list "fpx-pos-sse42-test1-after-and1" nil
-      (xav-pol-dump "xfn_fpx_p405t" 0
-        '((0 "xfn_fpx_p405t") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (31 1 1) (13 1 1) (5 "e" 9316)
-          (405 0 6 8) (0 9316) (4 0 7) (21))))
+      (xav-pol-dump "xfn_fpx_p405t" 0 '((0 "xfn_fpx_p405t") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (31 1 1) (13 1 1) (5 "e" 9316) (405 0 6 8) (0 9316) (4 0 7) (21))))
     (list "fpx-pos-nhr-crc32c-405" nil
-      (list 'xa-air-mir-dump "v1pol" nil nil
-        (list (list "xfn_fpx_nhr405" 0 48 t
-                '((0 "xfn_fpx_nhr405") (18 5) (1 5 4) (20 1515870752) (12 4 24)
-                  (3 5 -16 12) (4 12 16) (4 0 0) (16 1 "rt_has_sse42") (13 1 1) (5 "e" 9315)
-                  (405 0 12 8) (0 9315) (2 12 5 -16) (4 0 7) (1 4 5) (19 5) (21))))))
+      (xav-fpx-m-dump "xfn_fpx_nhr405" 48 '((18 5) (1 5 4) (20 1515870752) (12 4 24) (3 5 -16 12) (4 12 16) (4 0 0) (16 1 "rt_has_sse42") (13 1 1) (5 "e" 9315) (405 0 12 8) (0 9315) (2 12 5 -16) (4 0 7) (1 4 5) (19 5) (21)) nil))
     (list "fpx-pos-spill-unaligned-kill-keep-32-405" nil
-      (list 'xa-air-mir-dump "v1pol" nil nil
-        (list (list "xfn_fpx_m13p" 0 80 t
-                '((0 "xfn_fpx_m13p") (18 5) (1 5 4) (20 0) (12 4 56)
-                  (16 1 "rt_has_sse42") (3 5 -40 1) (3 5 -32 1) (3 5 -24 1) (3 5 -16 1)
-                  (4 1 0) (3 5 -20 1)
-                  (2 1 5 -32) (4 0 0) (4 6 0) (13 1 1) (5 "e" 9502)
-                  (405 0 6 8) (0 9502) (4 0 7) (1 4 5) (19 5) (21))))))))
+      (xav-fpx-m-dump "xfn_fpx_m13p" 80 (xav-fpx-sp-body 56 '((16 1 "rt_has_sse42") (3 5 -40 1) (3 5 -32 1) (3 5 -24 1) (3 5 -16 1) (4 1 0) (3 5 -20 1)) -32 9502) nil))))
 
 ;; Negative x86-64 MIR merge, jump-table, and spill-slot soundness fixtures for `xav-amir-fpx-guard-err`.
 (def xav-x64-neg-fpx-merge-cases () -> list
-  (let ((s42-msg "numeric SIMD opcode 405 requires proven rt_has_sse42 guard or byte-grounded CPU feature evidence"))
+  (let* ((s42 "numeric SIMD opcode 405 requires proven rt_has_sse42 guard or byte-grounded CPU feature evidence")
+         (mk (lambda (nm fn idx dmp) (list nm nil dmp (cat fn "@" (str idx) ": " s42)))))
     (list
-      (list "fpx-neg-unguarded-crc32c-405" nil
-        (xav-pol-dump "xfn_fpx_n405a" 0 '((0 "xfn_fpx_n405a") (4 0 8) (4 1 3) (405 0 1 8) (4 0 7) (21)))
-        (cat "xfn_fpx_n405a@3: " s42-msg))
-      (list "fpx-neg-unmasked-sse42-crc32c-405" nil
-        (xav-pol-dump "xfn_fpx_n405b" 0
-          '((0 "xfn_fpx_n405b") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (28 1 1) (5 "e" 9311)
-            (405 0 6 8) (0 9311) (4 0 7) (21)))
-        (cat "xfn_fpx_n405b@6: " s42-msg))
-      (list "fpx-neg-badwidth-crc32c-405" nil
-        (xav-pol-dump "xfn_fpx_n405c" 0
-          '((0 "xfn_fpx_n405c") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (31 1 1) (5 "e" 9312)
-            (405 0 6 3) (0 9312) (4 0 7) (21)))
-        "xfn_fpx_n405c@6: invalid crc32c-rr operands")
-      (list "fpx-neg-lbl-merge-crc32c-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_fpx_m1" 0 48 t
-                  '((0 "xfn_fpx_m1") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (13 1 1) (5 "e" 9401)
-                    (7 9402) (0 9401) (4 6 0) (0 9402) (405 0 6 8) (4 0 7) (21)))))
-        (cat "xfn_fpx_m1@10: " s42-msg))
-      (list "fpx-neg-jtbl-unguarded-jmpr-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_fpx_m2" 0 48 t
-                  '((0 "xfn_fpx_m2") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (13 1 1) (5 "e" 9411)
-                    (7 "xjta_fpxm2_0")
-                    (0 9411) (31 0 1) (15 11 "xjtbl_fpxm2") (44 11 11 0) (60 11)
-                    (0 "xjta_fpxm2_0") (405 0 6 8) (4 0 7) (21)
-                    (0 "xjta_fpxm2_1") (4 0 7) (21))
-                  '(("xjtbl_fpxm2" "xjta_fpxm2_0" "xjta_fpxm2_1")))))
-        (cat "xfn_fpx_m2@13: " s42-msg))
-      (list "fpx-neg-spill-merge-nonflag-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_fpx_m5" 0 48 t
-                  '((0 "xfn_fpx_m5") (18 5) (1 5 4) (20 0) (12 4 24)
-                    (4 0 0) (10 0 0) (5 "ne" 9441)
-                    (16 1 "rt_has_sse42") (3 5 -16 1) (4 1 0) (7 9442)
-                    (0 9441) (4 2 1) (3 5 -16 2) (4 1 0)
-                    (0 9442) (2 1 5 -16) (4 0 0) (4 6 0) (13 1 1) (5 "e" 9443)
-                    (405 0 6 8) (0 9443) (4 0 7) (1 4 5) (19 5) (21)))))
-        (cat "xfn_fpx_m5@22: " s42-msg))
-      (list "fpx-neg-spill-alias-store-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_fpx_m6" 0 48 t
-                  '((0 "xfn_fpx_m6") (18 5) (1 5 4) (20 0) (12 4 24)
-                    (16 1 "rt_has_sse42") (3 5 -16 1) (14 11 5 -16) (4 2 1) (3 11 0 2)
-                    (2 1 5 -16) (4 0 0) (4 6 0) (13 1 1) (5 "e" 9451)
-                    (405 0 6 8) (0 9451) (4 0 7) (1 4 5) (19 5) (21)))))
-        (cat "xfn_fpx_m6@15: " s42-msg))
-      (list "fpx-neg-spill-store16-clobber-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_fpx_m7" 0 48 t
-                  '((0 "xfn_fpx_m7") (18 5) (1 5 4) (20 0) (12 4 24)
-                    (16 1 "rt_has_sse42") (3 5 -16 1) (4 2 1) (144 5 -16 2)
-                    (2 1 5 -16) (4 0 0) (4 6 0) (13 1 1) (5 "e" 9461)
-                    (405 0 6 8) (0 9461) (4 0 7) (1 4 5) (19 5) (21)))))
-        (cat "xfn_fpx_m7@14: " s42-msg))
-      (list "fpx-neg-spill-scratch-f16w-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_fpx_m8" 0 48 t
-                  '((0 "xfn_fpx_m8") (18 5) (1 5 4) (20 0) (12 4 24)
-                    (16 1 "rt_has_sse42") (3 5 -24 1) (4 2 1) (3 5 -16 2)
-                    (14 7 5 -24) (4 6 0) (9 "rt_f16_widen_v")
-                    (2 1 5 -24) (4 0 0) (4 6 0) (13 1 1) (5 "e" 9471)
-                    (405 0 6 8) (0 9471) (4 0 7) (1 4 5) (19 5) (21)))))
-        (cat "xfn_fpx_m8@17: " s42-msg))
-      (list "fpx-neg-spill-scratch-fma-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_fpx_m9" 0 80 t
-                  '((0 "xfn_fpx_m9") (18 5) (1 5 4) (20 0) (12 4 56)
-                    (16 1 "rt_has_sse42") (3 5 -56 1) (4 2 1) (3 5 -48 2) (3 5 -40 2) (3 5 -32 2) (3 5 -24 2) (3 5 -16 2)
-                    (14 7 5 -56) (9 "rt_fma_soft_v4f32")
-                    (2 1 5 -56) (4 0 0) (4 6 0) (13 1 1) (5 "e" 9481)
-                    (405 0 6 8) (0 9481) (4 0 7) (1 4 5) (19 5) (21)))))
-        (cat "xfn_fpx_m9@20: " s42-msg))
-      (list "fpx-neg-jmps-unguarded-merge-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_fpx_m10" 0 48 t
-                  '((0 "xfn_fpx_m10") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (13 1 1) (5 "ne" 9491)
-                    (8 9492) (0 9491) (0 9492) (405 0 6 8) (4 0 7) (21)))))
-        (cat "xfn_fpx_m10@9: " s42-msg))
-      (list "fpx-neg-jmps-nonadj-over-ret-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_o8f" 0 48 t
-                  '((0 "xfn_o8f") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (13 1 1) (5 "e" 9601)
-                    (7 9602) (0 9601) (8 9602) (0 9603) (4 0 7) (21)
-                    (0 9602) (405 0 6 8) (4 0 7) (21)))))
-        (cat "xfn_o8f@13: " s42-msg))
-      (list "fpx-neg-spill-top-edge-overlap-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_fpx_m12" 0 64 t
-                  '((0 "xfn_fpx_m12") (18 5) (1 5 4) (20 0) (12 4 40)
-                    (16 1 "rt_has_sse42") (3 5 -24 1) (4 2 1) (3 5 -31 2)
-                    (2 1 5 -24) (4 0 0) (4 6 0) (13 1 1) (5 "e" 9499)
-                    (405 0 6 8) (0 9499) (4 0 7) (1 4 5) (19 5) (21)))))
-        (cat "xfn_fpx_m12@14: " s42-msg))
-      (list "fpx-neg-spill-unaligned-kill-multi-405" nil
-        (list 'xa-air-mir-dump "v1pol" nil nil
-          (list (list "xfn_fpx_m13" 0 80 t
-                  '((0 "xfn_fpx_m13") (18 5) (1 5 4) (20 0) (12 4 56)
-                    (16 1 "rt_has_sse42") (3 5 -40 1) (3 5 -32 1) (3 5 -24 1) (3 5 -16 1)
-                    (4 1 0) (3 5 -20 1)
-                    (2 1 5 -24) (4 0 0) (4 6 0) (13 1 1) (5 "e" 9501)
-                    (405 0 6 8) (0 9501) (4 0 7) (1 4 5) (19 5) (21)))))
-        (cat "xfn_fpx_m13@17: " s42-msg)))))
+      (funcall mk "fpx-neg-unguarded-crc32c-405" "xfn_fpx_n405a" 3 (xav-pol-dump "xfn_fpx_n405a" 0 '((0 "xfn_fpx_n405a") (4 0 8) (4 1 3) (405 0 1 8) (4 0 7) (21))))
+      (funcall mk "fpx-neg-unmasked-sse42-crc32c-405" "xfn_fpx_n405b" 6 (xav-pol-dump "xfn_fpx_n405b" 0 '((0 "xfn_fpx_n405b") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (28 1 1) (5 "e" 9311) (405 0 6 8) (0 9311) (4 0 7) (21))))
+      (list "fpx-neg-badwidth-crc32c-405" nil (xav-pol-dump "xfn_fpx_n405c" 0 '((0 "xfn_fpx_n405c") (4 0 0) (4 6 0) (16 1 "rt_has_sse42") (31 1 1) (5 "e" 9312) (405 0 6 3) (0 9312) (4 0 7) (21))) "xfn_fpx_n405c@6: invalid crc32c-rr operands")
+      (funcall mk "fpx-neg-lbl-merge-crc32c-405" "xfn_fpx_m1" 10 (xav-fpx-m-dump "xfn_fpx_m1" 48 '((4 0 0) (4 6 0) (16 1 "rt_has_sse42") (13 1 1) (5 "e" 9401) (7 9402) (0 9401) (4 6 0) (0 9402) (405 0 6 8) (4 0 7) (21)) nil))
+      (funcall mk "fpx-neg-jtbl-unguarded-jmpr-405" "xfn_fpx_m2" 13 (xav-fpx-m-dump "xfn_fpx_m2" 48 '((4 0 0) (4 6 0) (16 1 "rt_has_sse42") (13 1 1) (5 "e" 9411) (7 "xjta_fpxm2_0") (0 9411) (31 0 1) (15 11 "xjtbl_fpxm2") (44 11 11 0) (60 11) (0 "xjta_fpxm2_0") (405 0 6 8) (4 0 7) (21) (0 "xjta_fpxm2_1") (4 0 7) (21)) '(("xjtbl_fpxm2" "xjta_fpxm2_0" "xjta_fpxm2_1"))))
+      (funcall mk "fpx-neg-spill-merge-nonflag-405" "xfn_fpx_m5" 22 (xav-fpx-m-dump "xfn_fpx_m5" 48 (xav-fpx-sp-body 24 '((4 0 0) (10 0 0) (5 "ne" 9441) (16 1 "rt_has_sse42") (3 5 -16 1) (4 1 0) (7 9442) (0 9441) (4 2 1) (3 5 -16 2) (4 1 0) (0 9442)) -16 9443) nil))
+      (funcall mk "fpx-neg-spill-alias-store-405" "xfn_fpx_m6" 15 (xav-fpx-m-dump "xfn_fpx_m6" 48 (xav-fpx-sp-body 24 '((16 1 "rt_has_sse42") (3 5 -16 1) (14 11 5 -16) (4 2 1) (3 11 0 2)) -16 9451) nil))
+      (funcall mk "fpx-neg-spill-store16-clobber-405" "xfn_fpx_m7" 14 (xav-fpx-m-dump "xfn_fpx_m7" 48 (xav-fpx-sp-body 24 '((16 1 "rt_has_sse42") (3 5 -16 1) (4 2 1) (144 5 -16 2)) -16 9461) nil))
+      (funcall mk "fpx-neg-spill-scratch-f16w-405" "xfn_fpx_m8" 17 (xav-fpx-m-dump "xfn_fpx_m8" 48 (xav-fpx-sp-body 24 '((16 1 "rt_has_sse42") (3 5 -24 1) (4 2 1) (3 5 -16 2) (14 7 5 -24) (4 6 0) (9 "rt_f16_widen_v")) -24 9471) nil))
+      (funcall mk "fpx-neg-spill-scratch-fma-405" "xfn_fpx_m9" 20 (xav-fpx-m-dump "xfn_fpx_m9" 80 (xav-fpx-sp-body 56 '((16 1 "rt_has_sse42") (3 5 -56 1) (4 2 1) (3 5 -48 2) (3 5 -40 2) (3 5 -32 2) (3 5 -24 2) (3 5 -16 2) (14 7 5 -56) (9 "rt_fma_soft_v4f32")) -56 9481) nil))
+      (funcall mk "fpx-neg-jmps-unguarded-merge-405" "xfn_fpx_m10" 9 (xav-fpx-m-dump "xfn_fpx_m10" 48 '((4 0 0) (4 6 0) (16 1 "rt_has_sse42") (13 1 1) (5 "ne" 9491) (8 9492) (0 9491) (0 9492) (405 0 6 8) (4 0 7) (21)) nil))
+      (funcall mk "fpx-neg-jmps-nonadj-over-ret-405" "xfn_o8f" 13 (xav-fpx-m-dump "xfn_o8f" 48 '((4 0 0) (4 6 0) (16 1 "rt_has_sse42") (13 1 1) (5 "e" 9601) (7 9602) (0 9601) (8 9602) (0 9603) (4 0 7) (21) (0 9602) (405 0 6 8) (4 0 7) (21)) nil))
+      (funcall mk "fpx-neg-spill-top-edge-overlap-405" "xfn_fpx_m12" 14 (xav-fpx-m-dump "xfn_fpx_m12" 64 (xav-fpx-sp-body 40 '((16 1 "rt_has_sse42") (3 5 -24 1) (4 2 1) (3 5 -31 2)) -24 9499) nil))
+      (funcall mk "fpx-neg-spill-unaligned-kill-multi-405" "xfn_fpx_m13" 17 (xav-fpx-m-dump "xfn_fpx_m13" 80 (xav-fpx-sp-body 56 '((16 1 "rt_has_sse42") (3 5 -40 1) (3 5 -32 1) (3 5 -24 1) (3 5 -16 1) (4 1 0) (3 5 -20 1)) -24 9501) nil)))))
 
 ;; Fold `(disp . v)` pairs into hash-consed Patricia-trie `tr` threading per-function interner/memo table `hc`.
 (def- xav-pt-build ((ps list) (tr any) (hc any)) -> (values any any)

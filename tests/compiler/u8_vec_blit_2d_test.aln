@@ -21,6 +21,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import air_fixture_text :only (func-text))
 
 ;; Non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec
@@ -196,14 +197,6 @@
         (fx+ fails (ck (and x1 x2 a2 w2) (cat "uncaught trap on every target: " (nth 0 p))
                        (cat "x86-64 -O1=" (cat (str x1) (cat " -O2=" (cat (str x2) (cat " aarch64=" (cat (str a2)
                                                                                            (cat " wasm32=" (str w2))))))))))))))
-
-;; AIR-L text of function `name` (from its header to the next function header), or "".
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0)
-      ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
 
 ;; Checks the entry each corpus function calls at `opt`: `(fn in-place-p)` rows of the expected FBIP choice.
 (def- check-fbip-rows ((air str) (opt str) (rows list) (fails i64)) -> i64 !io

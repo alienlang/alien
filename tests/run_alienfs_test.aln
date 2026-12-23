@@ -56,6 +56,84 @@
          (pm ((fsbackend-promote-rw be) (car ro) (car pr) (cdr pr) wit)))
     (car pm)))
 
+;; Write recs at ring offset 16384 of m0 and publish a fresh plaintext AOSB (durable dseq, ckpt cseq) inheriting sb's UUID.
+(def- pub-ckpt-img ((be FsBackend) (m0 any) (sb Superblock) (dseq i64) (cseq i64) (recs str)) -> any
+  (car (os-fs-publish-aosb be (car ((fsbackend-write-slice be) m0 16384 recs))
+         (make-superblock 1 0 2 dseq cseq 16384 114688 16384 (fx+ 16384 (len recs))
+           4096 1 (superblock-store-uuid sb) (superblock-max-rec-payload sb) 1))))
+
+;; Append recs at sb's ring tail on st's media and publish the matching suffix AOSB (sb_seq + 1, durable dseq).
+(def- pub-suffix ((be FsBackend) (st FsStore) (sb Superblock) (dseq i64) (recs str)) -> any
+  (car (os-fs-publish-aosb be (car ((fsbackend-write-slice be) (fsstore-media st) (superblock-ring-tail sb) recs))
+         (make-superblock 1 0 (fx+ (superblock-sb-seq sb) 1) dseq
+           (superblock-ckpt-seq sb) (superblock-log-start sb) (superblock-ring-cap sb)
+           (superblock-ring-head sb) (fx+ (superblock-ring-tail sb) (len recs))
+           4096 1 (superblock-store-uuid sb) (superblock-max-rec-payload sb) 1))))
+
+;; Format a fresh tier-1 store on a zeroed sz-byte SimMedia and register domains 1 (named k) and 3 (named a).
+(def- fmt-doms ((be FsBackend) (sz i64) (u str) (nm str) (k str) (a str)) -> FsStore
+  (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be (os-fs-make-sim-media sz) 1 u nm)) 1 k nil) 3 a nil))
+
+;; fmt-doms (fresh UUID) plus one plaintext Space owned by domain 3 with the given quotas, then mint Space 1's root cap.
+(def- fmt-space-root ((be FsBackend) (sz i64) (nm str) (k str) (a str) (sp-nm str) (mb i64) (msb i64) (mo i64)
+                      (ms i64) (mcb i64) (cs i64)) -> (res/Result (pair FsStore acc/CapRecord) str)
+  (os-fs-mint-root-cap
+    (fsoutcome-store (os-fs-create-space (fmt-doms be sz (mk-uuid16) nm k a) 1 sp-nm 3 0 nil nil mb msb mo ms mcb cs)) 1))
+
+;; Backend with the given geometry whose read-slice is rd and whose other hooks delegate to be.
+(def- be-with-read ((be FsBackend) (nm str) (eb i64) (pu i64) (usable i64) (nor bool)
+                    (rd (fn (any i64 i64) (res/Result str str)))) -> FsBackend
+  (make-fsbackend nm eb pu usable nor t rd
+    (fsbackend-write-slice be) (fsbackend-erase-block be) (fsbackend-is-range-blank be)
+    (fsbackend-range-maybe-torn be) (fsbackend-range-pending-erase be) (fsbackend-open-ro be)
+    (fsbackend-promote-rw be) (fsbackend-read-key-block be) (fsbackend-write-key-block be) (fsbackend-flush be)))
+
+;; Read-only trap backend: reads via rd and be, while write/erase/promote/key-write/flush raise the given errors.
+(def- be-trap-writes ((be FsBackend) (nm str) (eb i64) (pu i64) (usable i64) (nor bool)
+                      (rd (fn (any i64 i64) (res/Result str str)))
+                      (w-msg str) (e-msg str) (p-msg str) (k-msg str) (f-msg str)) -> FsBackend
+  (make-fsbackend nm eb pu usable nor t rd
+    (lambda ((sm any) (off i64) (d str)) -> (pair any (res/Result bool str)) (error w-msg))
+    (lambda ((sm any) (blk i64)) -> (pair any (res/Result bool str)) (error e-msg))
+    (fsbackend-is-range-blank be) (fsbackend-range-maybe-torn be)
+    (fsbackend-range-pending-erase be) (fsbackend-open-ro be)
+    (lambda ((sm any) (tk i64) (ep i64) (w str)) -> (pair any (res/Result bool str)) (error p-msg))
+    (fsbackend-read-key-block be)
+    (lambda ((sm any) (sl i64) (d str)) -> (pair any (res/Result bool str)) (error k-msg))
+    (lambda ((sm any)) -> (pair any (res/Result bool str)) (error f-msg))))
+
+;; Geometry-only backend whose every hook raises "ERR_TEST: <tag> <op>" (must be rejected before any I/O).
+(def- be-all-trap ((nm str) (eb i64) (pu i64) (usable i64) (nor bool) (tag str)) -> FsBackend
+  (let ((pfx (cat "ERR_TEST: " tag " ")))
+    (make-fsbackend nm eb pu usable nor t
+      (lambda ((sm any) (off i64) (n i64)) -> (res/Result str str) (error (cat pfx "read")))
+      (lambda ((sm any) (off i64) (d str)) -> (pair any (res/Result bool str)) (error (cat pfx "write")))
+      (lambda ((sm any) (blk i64)) -> (pair any (res/Result bool str)) (error (cat pfx "erase")))
+      (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error (cat pfx "blank")))
+      (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error (cat pfx "torn")))
+      (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error (cat pfx "pend")))
+      (lambda ((sm any)) -> (pair any (res/Result (pair i64 i64) str)) (error (cat pfx "open-ro")))
+      (lambda ((sm any) (tk i64) (ep i64) (w str)) -> (pair any (res/Result bool str)) (error (cat pfx "promote")))
+      (lambda ((sm any) (sl i64)) -> (res/Result str str) (error (cat pfx "rkb")))
+      (lambda ((sm any) (sl i64) (d str)) -> (pair any (res/Result bool str)) (error (cat pfx "wkb")))
+      (lambda ((sm any)) -> (pair any (res/Result bool str)) (error (cat pfx "flush"))))))
+
+;; Plaintext tier-1 mount of media m with st's domains and no boot provisioning.
+(def- mnt-fx ((be FsBackend) (m any) (st FsStore) (nm str)) -> (res/Result FsStore str)
+  (os-fs-mount be m 1 nil 0 nm (fsstore-domains st) nil nil nil 4096))
+
+;; Plaintext SpaceState cloning sp's identity, root masks and limits with explicit counters, roots and maps.
+(def- sp-like ((sp SpaceState) (sid i64) (gen i64) (nid i64) (oep i64) (prev str) (root str) (used i64)
+               (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64))
+               (fcs (map str FenceEntry))) -> SpaceState
+  (make-spacestate sid (spacestate-name sp) (spacestate-owner-dom sp) (spacestate-min-cls sp)
+    (spacestate-chunk-size sp) gen 0 nid oep 0 nil nil nil nil nil
+    (spacestate-root-op-mask sp) (spacestate-root-type-mask sp) (spacestate-root-sink-mask sp)
+    (spacestate-root-meta-mask sp) (spacestate-root-max-cls sp) (spacestate-root-remint-allowed sp)
+    prev root (spacestate-max-bytes sp) used (spacestate-max-snap-bytes sp)
+    0 (spacestate-max-objs sp) (spacestate-max-snapshots sp) (spacestate-max-ckpt-bytes sp)
+    ents flrs lbls (map) fcs (map)))
+
 ;; 1. Appendix A.3 Part 1, Part 2 (including live Phase 1 replay!) & Part 3 negative vectors.
 (def- test-golden-vectors () -> bool !io
   (let* ((ok t)
@@ -256,9 +334,7 @@
                   "40 NOR commits trigger 4-step rollover & post-rollover remount recovers all 40 objects" ok))
          ;; Step 4 rollover peer-mirror failure MUST latch BOTH pending_aosb_mirror=t AND repair_pending=t (Section 5.1)!
          (be-s4 (os-fs-make-nor-backend 4096 2048 131072 t))
-         (st-s4a (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-s4 (os-fs-make-sim-media 131072) 1 u16 "s4-n"))
-                   1 "kernel" nil) 3 "app" nil))
+         (st-s4a (fmt-doms be-s4 131072 u16 "s4-n" "kernel" "app"))
          ;; prog_unit=2048 -> slots_per_block=2 (slot 0 used by format, slot 1 is the last free slot -> next commit triggers rollover!)
          ;; Rollover sequence on 2-slot NOR: write data(0)+flush(1) -> Step 2 erase X(2)+flush(3) -> Step 3 write X[0](4)+flush(5)
          ;; -> Step 4 erase Y(6) fails when fault-after = current op-count + 6!
@@ -293,15 +369,10 @@
          (fmt-kt (os-fs-format be-nor m-kt1 1 u16 "dup-kt"))
          (m-kecc (os-fs-sim-add-ecc-range m-kt0 8192 4096))
          (fmt-kecc (os-fs-format be-nor m-kecc 1 u16 "dup-kecc"))
-         (be-blk0-bad (make-fsbackend "blk0-rd-fail" 4096 16 131072 t t
+         (be-blk0-bad (be-with-read be-nor "blk0-rd-fail" 4096 16 131072 t
                         (lambda ((mst any) (off i64) (nb i64)) -> (res/Result str str)
                           (if (and (fx= off 0) (fx= nb 4096)) (res/Err "ERR_ECC: block 0 tail read fault")
-                            ((fsbackend-read-slice be-nor) mst off nb)))
-                        (fsbackend-write-slice be-nor) (fsbackend-erase-block be-nor)
-                        (fsbackend-is-range-blank be-nor) (fsbackend-range-maybe-torn be-nor)
-                        (fsbackend-range-pending-erase be-nor) (fsbackend-open-ro be-nor)
-                        (fsbackend-promote-rw be-nor) (fsbackend-read-key-block be-nor)
-                        (fsbackend-write-key-block be-nor) (fsbackend-flush be-nor)))
+                            ((fsbackend-read-slice be-nor) mst off nb)))))
          (fmt-b0bad (os-fs-format be-blk0-bad (os-fs-make-sim-media 131072) 1 u16 "b0bad"))
          ;; True CRC-valid version-1 INVALID_HEADER (bad eb=512) placed in slot 1 after valid genesis slot 0 -> non-genesis sb_seq=2 fails ERR_CORRUPT!
          (m-inv0 (mk-promoted-media be-nor 131072))
@@ -341,9 +412,7 @@
          ;; AOSB N+1: Block-0 N+1 ok + Block-1 N+1 write failure -> emergency_quarantine MUST NOT write conflicting N+1,
          ;; and reboot remount MUST recover via Row 3 (NOT Row 4 conflict)!
          (be-m2 (os-fs-make-nor-backend 4096 16 131072 t))
-         (st-m2a (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-m2 (os-fs-make-sim-media 131072) 1 u16 "m2-n"))
-                   1 "kernel" nil) 3 "app" nil))
+         (st-m2a (fmt-doms be-m2 131072 u16 "m2-n" "kernel" "app"))
          ;; Fault the 3rd write (write 0 = log record, write 1 = Block 0 N+1, write 2 = Block 1 N+1!)
          (o-m2 (os-fs-create-space (os-fs-set-media st-m2a (os-fs-sim-set-fault (fsstore-media st-m2a) "write-not-issued" 4))
                  1 "m2sp" 3 0 nil nil 65536 65536 16 4 6144 4096))
@@ -363,9 +432,7 @@
          (o-m2fleq (os-fs-emergency-quarantine (os-fs-set-media st-m2fl (os-fs-sim-set-fault (fsstore-media st-m2fl) "" 0))))
          ;; RAM backend with torn-faults on unpublished log tail rejects Stage-3 write BEFORE AOSB publication!
          (be-rt (os-fs-make-ram-backend 4096 1 131072))
-         (st-rt0 (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-rt (os-fs-make-sim-media 131072) 1 u16 "rt-n"))
-                   1 "kernel" nil) 3 "app" nil))
+         (st-rt0 (fmt-doms be-rt 131072 u16 "rt-n" "kernel" "app"))
          (st-rt1 (os-fs-set-media st-rt0 (os-fs-sim-mark-maybe-torn (fsstore-media st-rt0) 16384 4096)))
          (o-rt (os-fs-create-space st-rt1 1 "rtsp" 3 0 nil nil 65536 65536 16 4 6144 4096))
          (ok (chk (and (fsstore-pending-aosb-mirror st-m2fl) (fsstore-repair-pending st-m2fl)
@@ -385,53 +452,32 @@
                        (res/ok-p rm-rt) (not (fsstore-nor-dirty-tail st-rtm)) (fx= (superblock-sb-seq (fsstore-sb st-rtm)) 2) (os-fs-outcome-ok-p o-rtm))
                   "RAM Stage-3 ECC readback fails before AOSB; RAM mount detects & reclaims torn tail cleanly!" ok))
          ;; Same-length corrupted post-flush readback (non-wrapped & wrapped) MUST fail Stage-3 BEFORE AOSB!
-         (be-corrupt (make-fsbackend "corrupt-rb" 4096 1 131072 nil t
+         (be-corrupt (be-with-read be-rt "corrupt-rb" 4096 1 131072 nil
                        (lambda ((mst any) (off i64) (nb i64)) -> (res/Result str str)
                          (let ((r ((fsbackend-read-slice be-rt) mst off nb)))
                            (if (and (res/ok-p r) (fx>= off 16384) (fx> nb 0))
                              (res/Ok (cat "!" (sub (res/ok-val r) 1 nb)))
-                             r)))
-                       (fsbackend-write-slice be-rt) (fsbackend-erase-block be-rt)
-                       (fsbackend-is-range-blank be-rt) (fsbackend-range-maybe-torn be-rt)
-                       (fsbackend-range-pending-erase be-rt) (fsbackend-open-ro be-rt)
-                       (fsbackend-promote-rw be-rt) (fsbackend-read-key-block be-rt)
-                       (fsbackend-write-key-block be-rt) (fsbackend-flush be-rt)))
-         (st-cb0 (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-corrupt (os-fs-make-sim-media 131072) 1 u16 "cb-n"))
-                   1 "kernel" nil) 3 "app" nil))
+                             r)))))
+         (st-cb0 (fmt-doms be-corrupt 131072 u16 "cb-n" "kernel" "app"))
          (o-cb1 (os-fs-create-space st-cb0 1 "cbsp" 3 0 nil nil 65536 65536 16 4 6144 4096))
          ;; Wrapped cases with genuine free ring capacity (rh=130048, rt=131040 -> 992B used, 32B before wrap at 131072!):
          ;; Corrupt FIRST half (off >= 131040) and SECOND wrapped half (off == 16384) independently -> both return INDETERMINATE!
-         (be-corrupt-w1 (make-fsbackend "corrupt-w1" 4096 1 131072 nil t
+         (be-corrupt-w1 (be-with-read be-rt "corrupt-w1" 4096 1 131072 nil
                           (lambda ((mst any) (off i64) (nb i64)) -> (res/Result str str)
                             (let ((r ((fsbackend-read-slice be-rt) mst off nb)))
                               (if (and (res/ok-p r) (fx>= off 131040) (fx> nb 0))
-                                (res/Ok (cat "!" (sub (res/ok-val r) 1 nb))) r)))
-                          (fsbackend-write-slice be-rt) (fsbackend-erase-block be-rt)
-                          (fsbackend-is-range-blank be-rt) (fsbackend-range-maybe-torn be-rt)
-                          (fsbackend-range-pending-erase be-rt) (fsbackend-open-ro be-rt)
-                          (fsbackend-promote-rw be-rt) (fsbackend-read-key-block be-rt)
-                          (fsbackend-write-key-block be-rt) (fsbackend-flush be-rt)))
-         (be-corrupt-w2 (make-fsbackend "corrupt-w2" 4096 1 131072 nil t
+                                (res/Ok (cat "!" (sub (res/ok-val r) 1 nb))) r)))))
+         (be-corrupt-w2 (be-with-read be-rt "corrupt-w2" 4096 1 131072 nil
                           (lambda ((mst any) (off i64) (nb i64)) -> (res/Result str str)
                             (let ((r ((fsbackend-read-slice be-rt) mst off nb)))
                               (if (and (res/ok-p r) (fx= off 16384) (fx> nb 0))
-                                (res/Ok (cat "!" (sub (res/ok-val r) 1 nb))) r)))
-                          (fsbackend-write-slice be-rt) (fsbackend-erase-block be-rt)
-                          (fsbackend-is-range-blank be-rt) (fsbackend-range-maybe-torn be-rt)
-                          (fsbackend-range-pending-erase be-rt) (fsbackend-open-ro be-rt)
-                          (fsbackend-promote-rw be-rt) (fsbackend-read-key-block be-rt)
-                          (fsbackend-write-key-block be-rt) (fsbackend-flush be-rt)))
+                                (res/Ok (cat "!" (sub (res/ok-val r) 1 nb))) r)))))
          (sb-wr (make-superblock 1 1 1 1 0 16384 114688 130048 131040 4096 1 u16 16384 1))
-         (st-cw1 (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-corrupt-w1 (os-fs-make-sim-media 131072) 1 u16 "cw1"))
-                   1 "kernel" nil) 3 "app" nil))
+         (st-cw1 (fmt-doms be-corrupt-w1 131072 u16 "cw1" "kernel" "app"))
          (st-cw1b (os-fs-store-with-durable st-cw1 sb-wr (fsstore-media st-cw1) (fsstore-spaces st-cw1) (fsstore-blobs st-cw1)
                     (fsstore-next-space-id st-cw1) (fsstore-next-seq st-cw1) (fsstore-next-snap-id st-cw1) nil))
          (o-cw1 (os-fs-create-space st-cw1b 1 "cw1" 3 0 nil nil 65536 65536 16 4 6144 4096))
-         (st-cw2 (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-corrupt-w2 (os-fs-make-sim-media 131072) 1 u16 "cw2"))
-                   1 "kernel" nil) 3 "app" nil))
+         (st-cw2 (fmt-doms be-corrupt-w2 131072 u16 "cw2" "kernel" "app"))
          (st-cw2b (os-fs-store-with-durable st-cw2 sb-wr (fsstore-media st-cw2) (fsstore-spaces st-cw2) (fsstore-blobs st-cw2)
                     (fsstore-next-space-id st-cw2) (fsstore-next-seq st-cw2) (fsstore-next-snap-id st-cw2) nil))
          (o-cw2 (os-fs-create-space st-cw2b 1 "cw2" 3 0 nil nil 65536 65536 16 4 6144 4096))
@@ -1119,11 +1165,7 @@
                   "replay rejects hash-valid & CRC-valid plaintext fast-log leaf with overlong entry_len" ok))
          ;; Positive reboot tests for ALL THREE short zero-pad lengths (1B, 2B, 3B) on full 64B fast-log leaves!
          (be-sp (os-fs-make-ram-backend 4096 1 131072))
-         (st-sp0 (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-sp (os-fs-make-sim-media 131072) 1 (mk-uuid16) "spad-b"))
-                   1 "kernel" nil) 3 "app" nil))
-         (st-sp1 (fsoutcome-store (os-fs-create-space st-sp0 1 "pad64" 3 0 nil nil 65536 65536 16 4 6144 64)))
-         (rm-sp (os-fs-mint-root-cap st-sp1 1))
+         (rm-sp (fmt-space-root be-sp 131072 "spad-b" "kernel" "app" "pad64" 65536 65536 16 4 6144 64))
          (st-sp2 (car (res/ok-val rm-sp)))
          (c-sp (acc/caprecord-slot-id (cdr (res/ok-val rm-sp))))
          (o-l1 (os-fs-create st-sp2 c-sp 3 10 1 2 0 15 0 "pad1" nil (put (map) "alienfs.kind" "log") ""))
@@ -1306,10 +1348,7 @@
          (o-tx-pin-wr (os-fs-tx-commit st-pin1 (os-fs-tx-add-update (res/ok-val tx-pin-r) c-pin-wr oid-oc 1 15 nil (map) "pin-upd") 15))
          ;; Smaller-budget fork exact-fit + remount & over-budget rejection (T1 global ckpt budget = 16384B)!
          (be-fkb (os-fs-make-ram-backend 4096 1 131072))
-         (st-fkb0 (os-fs-register-domain (os-fs-register-domain
-                    (res/ok-val (os-fs-format be-fkb (os-fs-make-sim-media 131072) 1 (mk-uuid16) "fkb")) 1 "k" nil) 3 "a" nil))
-         (st-fkb1 (fsoutcome-store (os-fs-create-space st-fkb0 1 "big-src" 3 0 nil nil 65536 65536 16 4 28672 4096)))
-         (rm-fkb (os-fs-mint-root-cap st-fkb1 1))
+         (rm-fkb (fmt-space-root be-fkb 131072 "fkb" "k" "a" "big-src" 65536 65536 16 4 28672 4096))
          (st-fkb2 (car (res/ok-val rm-fkb))) (c-fkb (acc/caprecord-slot-id (cdr (res/ok-val rm-fkb))))
          (rem-ckpt (fx- (fx- (os-fs-profile-max-ckpt 1) 28672) (os-fs-security-reserve-min (os-fs-profile-max-spaces 1))))
          (o-fk-over (os-fs-fork-space st-fkb2 c-fkb 3 10 1 "too-big" 0))
@@ -1371,10 +1410,7 @@
          (o-fk-hwm4 (os-fs-fork-space st-hwm4 c-fkb 3 16 1 "bad-hwm4" 2048))
          ;; Pin-only historical stream payload counts against max_snap_bytes until closed!
          (be-psq (os-fs-make-ram-backend 4096 1 131072))
-         (st-psq0 (os-fs-register-domain (os-fs-register-domain
-                    (res/ok-val (os-fs-format be-psq (os-fs-make-sim-media 131072) 1 (mk-uuid16) "psq")) 1 "k" nil) 3 "a" nil))
-         (st-psq1 (fsoutcome-store (os-fs-create-space st-psq0 1 "psqsp" 3 0 nil nil 65536 5000 16 4 6144 4096)))
-         (rm-psq (os-fs-mint-root-cap st-psq1 1))
+         (rm-psq (fmt-space-root be-psq 131072 "psq" "k" "a" "psqsp" 65536 5000 16 4 6144 4096))
          (st-psq2 (car (res/ok-val rm-psq))) (c-psq (acc/caprecord-slot-id (cdr (res/ok-val rm-psq))))
          (o-pq1 (os-fs-create st-psq2 c-psq 3 10 1 2 0 15 0 "p4k-a" nil (map) (s/repeat "A" 4096)))
          (oid-pq1 (fsoutcome-val o-pq1))
@@ -1397,10 +1433,7 @@
          (st-eq-self (fsoutcome-store o-eq-self))
          ;; max_snap_bytes=0: live stream does NOT block delete; historical stream does NOT block erase; dead streams retired!
          (be-zsn (os-fs-make-ram-backend 4096 1 131072))
-         (st-zsn0 (os-fs-register-domain (os-fs-register-domain
-                    (res/ok-val (os-fs-format be-zsn (os-fs-make-sim-media 131072) 1 (mk-uuid16) "zsn")) 1 "k" nil) 3 "a" nil))
-         (st-zsn1 (fsoutcome-store (os-fs-create-space st-zsn0 1 "zsnsp" 3 0 nil nil 65536 0 16 4 6144 4096)))
-         (rm-zsn (os-fs-mint-root-cap st-zsn1 1))
+         (rm-zsn (fmt-space-root be-zsn 131072 "zsn" "k" "a" "zsnsp" 65536 0 16 4 6144 4096))
          (st-zsn2 (car (res/ok-val rm-zsn))) (c-zsn (acc/caprecord-slot-id (cdr (res/ok-val rm-zsn))))
          (o-z1 (os-fs-create st-zsn2 c-zsn 3 10 1 2 0 15 0 "live4k" nil (map) (s/repeat "L" 4096)))
          (r-zsh1 (res/ok-val (os-fs-open-stream (fsoutcome-store o-z1) c-zsn 3 10 1 (fsoutcome-val o-z1) 0)))
@@ -1413,8 +1446,7 @@
          (o-zupd (os-fs-update (car r-zsh3) c-zsn 3 15 1 (fsoutcome-val o-z3) 0 15 0 nil (map) (s/repeat "V" 4096)))
          ;; Negative mount fixture: suffix 2:COMMIT PUT with missing non-inline CID followed by DEL -> ERR_CORRUPT!
          (be-mc (os-fs-make-ram-backend 4096 1 131072))
-         (st-mc0 (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-mc (os-fs-make-sim-media 131072) 1 (mk-uuid16) "mc")) 1 "k" nil) 3 "a" nil))
+         (st-mc0 (fmt-doms be-mc 131072 (mk-uuid16) "mc" "k" "a"))
          (st-mc1 (fsoutcome-store (os-fs-create-space st-mc0 1 "mcsp" 3 0 nil nil 65536 65536 16 4 6144 4096)))
          (sp-mc (get (fsstore-spaces st-mc1) 1))
          (sb-mc (fsstore-sb st-mc1))
@@ -1428,13 +1460,7 @@
          (rec-mc2 (os-fs-encode-record (make-logrecord 2 0 (fx+ (fsstore-next-seq st-mc1) 1) 1
                     (os-fs-encode-commit-payload (make-commitpayload 2 r-mc1 r-mc2 2 1 0 0 0
                       (list (make-commitop 2 nil 0 "" 1)) nil nil)))))
-         (m-mc-w ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) (cat rec-mc1 rec-mc2)))
-         (sb-mc2 (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fx+ (fsstore-next-seq st-mc1) 1)
-                   (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                   (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (fx+ (len rec-mc1) (len rec-mc2)))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (p-mc (os-fs-publish-aosb be-mc (car m-mc-w) sb-mc2))
-         (rmnt-ghost (os-fs-mount be-mc (car p-mc) 1 nil 0 "mc-b2" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-ghost (mnt-fx be-mc (pub-suffix be-mc st-mc1 sb-mc (fx+ (fsstore-next-seq st-mc1) 1) (cat rec-mc1 rec-mc2)) st-mc1 "mc-b2"))
          ;; MED #1: Inline ERASE_OBJ fence + ghost PUT + DEL MUST NOT bypass live PUT CID check -> ERR_CORRUPT!
          (fe-g (make-fenceentry 1 1 1 0 ghost-cid (os-fs-fence-receipt-cid 1 1 1 0 ghost-cid)))
          (r-mc1f (os-fs-space-root-cid 1 1 (spacestate-root-cid sp-mc) (os-fs-entries-root (put (map) 1 om-ghost))
@@ -1447,69 +1473,35 @@
          (rec-mcf2 (os-fs-encode-record (make-logrecord 2 0 (fx+ (fsstore-next-seq st-mc1) 1) 1
                      (os-fs-encode-commit-payload (make-commitpayload 2 r-mc1f r-mc2f 2 1 0 0 0
                        (list (make-commitop 2 nil 0 "" 1)) nil nil)))))
-         (m-mcf-w ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) (cat rec-mcf1 rec-mcf2)))
-         (sb-mcf2 (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fx+ (fsstore-next-seq st-mc1) 1)
-                    (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                    (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (fx+ (len rec-mcf1) (len rec-mcf2)))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (p-mcf (os-fs-publish-aosb be-mc (car m-mcf-w) sb-mcf2))
-         (rmnt-fghost (os-fs-mount be-mc (car p-mcf) 1 nil 0 "mc-b3" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-fghost (mnt-fx be-mc (pub-suffix be-mc st-mc1 sb-mc (fx+ (fsstore-next-seq st-mc1) 1) (cat rec-mcf1 rec-mcf2)) st-mc1 "mc-b3"))
          ;; MED #2: Checkpoint with missing live blob CID followed by suffix DEL -> ERR_CORRUPT at checkpoint install!
-         (sp-ckg (make-spacestate 1 (spacestate-name sp-mc) (spacestate-owner-dom sp-mc) (spacestate-min-cls sp-mc)
-                   (spacestate-chunk-size sp-mc) 1 0 2 1 0 nil nil nil nil nil
-                   (spacestate-root-op-mask sp-mc) (spacestate-root-type-mask sp-mc) (spacestate-root-sink-mask sp-mc)
-                   (spacestate-root-meta-mask sp-mc) (spacestate-root-max-cls sp-mc) (spacestate-root-remint-allowed sp-mc)
-                   (spacestate-root-cid sp-mc) r-mc1 (spacestate-max-bytes sp-mc) 26 (spacestate-max-snap-bytes sp-mc)
-                   0 (spacestate-max-objs sp-mc) (spacestate-max-snapshots sp-mc) (spacestate-max-ckpt-bytes sp-mc)
-                   (put (map) 1 om-ghost) (put (map) 1 (make-policyfloor 1 0 15 0 0 1)) (put (map) "ghost" 1)
-                   (map) (map) (map)))
+         (sp-ckg (sp-like sp-mc 1 1 2 1 (spacestate-root-cid sp-mc) r-mc1 26
+                   (put (map) 1 om-ghost) (put (map) 1 (make-policyfloor 1 0 15 0 0 1)) (put (map) "ghost" 1) (map)))
          (ck-bytes (os-fs-encode-checkpoint 2 nil (put (map) 1 sp-ckg) (map)))
          (rec-ckp (os-fs-encode-record (make-logrecord 4 2 1 0 (os-fs-encode-ckpt-part-payload 1 0 1 ck-bytes))))
          (rec-ckd (os-fs-encode-record (make-logrecord 2 0 2 1
                     (os-fs-encode-commit-payload (make-commitpayload 2 r-mc1 r-mc2 2 1 0 0 0
                       (list (make-commitop 2 nil 0 "" 1)) nil nil)))))
          (m-ck0 (fsstore-media (res/ok-val (os-fs-format be-mc (os-fs-make-sim-media 131072) 1 (superblock-store-uuid sb-mc) "ckg"))))
-         (m-ckw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-ckp rec-ckd)))
-         (sb-ckg (make-superblock 1 0 2 2 1 16384 114688 16384 (fx+ 16384 (fx+ (len rec-ckp) (len rec-ckd)))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (p-ckg (os-fs-publish-aosb be-mc (car m-ckw) sb-ckg))
-         (rmnt-ckghost (os-fs-mount be-mc (car p-ckg) 1 nil 0 "ckg-b2" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-ckghost (mnt-fx be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 2 1 (cat rec-ckp rec-ckd)) st-mc1 "ckg-b2"))
          ;; MED #3: 2:COMMIT with next_obj_id==1 while allocating oid 1 (cursor collision!) -> ERR_CORRUPT!
          (om-inlo (make-objectmeta 1 (os-fs-leaf-cid "a") 2 0 0 15 0 1 3 1 1 1 1 "ok1" nil (map)))
          (r-cur1 (os-fs-space-root-cid 1 1 (spacestate-root-cid sp-mc) (os-fs-entries-root (put (map) 1 om-inlo)) (os-fs-fences-root (map))))
          (rec-cur (os-fs-encode-record (make-logrecord 2 0 (fsstore-next-seq st-mc1) 1
                     (os-fs-encode-commit-payload (make-commitpayload 1 (spacestate-root-cid sp-mc) r-cur1 1 1 0 0 0
                       (list (make-commitop 1 om-inlo 1 "a" 0)) nil nil)))))
-         (m-cur-w ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) rec-cur))
-         (sb-cur2 (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fsstore-next-seq st-mc1)
-                    (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                    (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (len rec-cur))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (p-cur (os-fs-publish-aosb be-mc (car m-cur-w) sb-cur2))
-         (rmnt-badcur (os-fs-mount be-mc (car p-cur) 1 nil 0 "mc-b4" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-badcur (mnt-fx be-mc (pub-suffix be-mc st-mc1 sb-mc (fsstore-next-seq st-mc1) rec-cur) st-mc1 "mc-b4"))
          ;; Plaintext Checkpoint with next_obj_id==1 while oid 1 is live -> ERR_CORRUPT: Checkpoint Space next_obj_id!
-         (sp-ck-bc (make-spacestate 1 (spacestate-name sp-mc) (spacestate-owner-dom sp-mc) (spacestate-min-cls sp-mc)
-                     (spacestate-chunk-size sp-mc) 1 0 1 1 0 nil nil nil nil nil
-                     (spacestate-root-op-mask sp-mc) (spacestate-root-type-mask sp-mc) (spacestate-root-sink-mask sp-mc)
-                     (spacestate-root-meta-mask sp-mc) (spacestate-root-max-cls sp-mc) (spacestate-root-remint-allowed sp-mc)
-                     (spacestate-root-cid sp-mc) r-cur1 (spacestate-max-bytes sp-mc) 1 (spacestate-max-snap-bytes sp-mc)
-                     0 (spacestate-max-objs sp-mc) (spacestate-max-snapshots sp-mc) (spacestate-max-ckpt-bytes sp-mc)
-                     (put (map) 1 om-inlo) (put (map) 1 (make-policyfloor 1 0 15 0 0 1)) (put (map) "ok1" 1)
-                     (map) (map) (map)))
+         (sp-ck-bc (sp-like sp-mc 1 1 1 1 (spacestate-root-cid sp-mc) r-cur1 1
+                     (put (map) 1 om-inlo) (put (map) 1 (make-policyfloor 1 0 15 0 0 1)) (put (map) "ok1" 1) (map)))
          (rec-bl1 (os-fs-encode-record (make-logrecord 1 0 1 1 (os-fs-encode-blob-payload (os-fs-leaf-cid "a") 0 "a"))))
          (rec-ckbc (os-fs-encode-record (make-logrecord 4 2 2 0 (os-fs-encode-ckpt-part-payload 1 0 1
                      (os-fs-encode-checkpoint 2 nil (put (map) 1 sp-ck-bc) (map))))))
-         (m-ckbcw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-bl1 rec-ckbc)))
-         (sb-ckbc (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-bl1) (len rec-ckbc)))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-ckbc (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-ckbcw) sb-ckbc)) 1 nil 0 "ckbc" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-ckbc (mnt-fx be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-bl1 rec-ckbc)) st-mc1 "ckbc"))
          ;; Empty Checkpoint with next_space_id==0 -> ERR_CORRUPT: Checkpoint next_space_id!
          (rec-ckz (os-fs-encode-record (make-logrecord 4 2 1 0 (os-fs-encode-ckpt-part-payload 1 0 1
                     (os-fs-encode-checkpoint 0 nil (map) (map))))))
-         (m-ckzw ((fsbackend-write-slice be-mc) m-ck0 16384 rec-ckz))
-         (sb-ckz (make-superblock 1 0 2 1 1 16384 114688 16384 (fx+ 16384 (len rec-ckz))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-ckz (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-ckzw) sb-ckz)) 1 nil 0 "ckz" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-ckz (mnt-fx be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 1 1 rec-ckz) st-mc1 "ckz"))
          ;; Suffix 2:COMMIT reusing retired oid=1 after normal DEL (not in snapshots) -> ERR_CORRUPT!
          (r-ret1 (os-fs-space-root-cid 1 1 (spacestate-root-cid sp-mc) (os-fs-entries-root (put (map) 1 om-inlo)) (os-fs-fences-root (map))))
          (r-ret2 (os-fs-space-root-cid 1 2 r-ret1 (os-fs-entries-root (map)) (os-fs-fences-root (map))))
@@ -1525,34 +1517,19 @@
                     (os-fs-encode-commit-payload (make-commitpayload 3 r-ret2 r-ret3 2 1 0 0 0
                       (list (make-commitop 1 om-inlo2 1 "b" 0)) nil nil)))))
          (rt-all (cat (cat rec-rt1 rec-rt2) rec-rt3))
-         (m-rtw ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) rt-all))
-         (sb-rt (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fx+ (fsstore-next-seq st-mc1) 2)
-                  (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                  (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (len rt-all))
-                  4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-ret (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-rtw) sb-rt)) 1 nil 0 "mc-b5" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-ret (mnt-fx be-mc (pub-suffix be-mc st-mc1 sb-mc (fx+ (fsstore-next-seq st-mc1) 2) rt-all) st-mc1 "mc-b5"))
          ;; Suffix 2:COMMIT adding ERASE_OBJ fence while leaving oid=1 live -> ERR_CORRUPT: live entry contradicts!
          (fe-live (make-fenceentry 1 1 1 0 (os-fs-leaf-cid "a") (os-fs-fence-receipt-cid 1 1 1 0 (os-fs-leaf-cid "a"))))
          (r-fl2 (os-fs-space-root-cid 1 2 r-ret1 (os-fs-entries-root (put (map) 1 om-inlo))
                   (os-fs-fences-root (put (map) (os-fs-fence-key 1 1) fe-live))))
          (rec-fl2 (os-fs-encode-record (make-logrecord 2 0 (fx+ (fsstore-next-seq st-mc1) 1) 1
                     (os-fs-encode-commit-payload (make-commitpayload 2 r-ret1 r-fl2 2 1 0 0 0 nil (list fe-live) nil)))))
-         (m-flw ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) (cat rec-rt1 rec-fl2)))
-         (sb-fl (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fx+ (fsstore-next-seq st-mc1) 1)
-                  (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                  (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (fx+ (len rec-rt1) (len rec-fl2)))
-                  4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-flive (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-flw) sb-fl)) 1 nil 0 "mc-b6" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-flive (mnt-fx be-mc (pub-suffix be-mc st-mc1 sb-mc (fx+ (fsstore-next-seq st-mc1) 1) (cat rec-rt1 rec-fl2)) st-mc1 "mc-b6"))
          ;; 52-bit cursor ceiling exhaustion guard in os-fs-create -> ERR_LIMIT (never publishes undecodable next_obj_id=2^52)!
          (rm-mc (os-fs-mint-root-cap st-mc1 1))
          (st-mc2 (car (res/ok-val rm-mc))) (c-mc (acc/caprecord-slot-id (cdr (res/ok-val rm-mc))))
-         (sp-maxid (make-spacestate 1 (spacestate-name sp-mc) (spacestate-owner-dom sp-mc) (spacestate-min-cls sp-mc)
-                     (spacestate-chunk-size sp-mc) 0 0 4503599627370495 1 0 nil nil nil nil nil
-                     (spacestate-root-op-mask sp-mc) (spacestate-root-type-mask sp-mc) (spacestate-root-sink-mask sp-mc)
-                     (spacestate-root-meta-mask sp-mc) (spacestate-root-max-cls sp-mc) (spacestate-root-remint-allowed sp-mc)
-                     (spacestate-prev-root-cid sp-mc) (spacestate-root-cid sp-mc) (spacestate-max-bytes sp-mc) 0
-                     (spacestate-max-snap-bytes sp-mc) 0 (spacestate-max-objs sp-mc) (spacestate-max-snapshots sp-mc)
-                     (spacestate-max-ckpt-bytes sp-mc) (map) (map) (map) (map) (map) (map)))
+         (sp-maxid (sp-like sp-mc 1 0 4503599627370495 1 (spacestate-prev-root-cid sp-mc) (spacestate-root-cid sp-mc) 0
+                     (map) (map) (map) (map)))
          (st-maxid (os-fs-store-with-durable st-mc2 (fsstore-sb st-mc2) (fsstore-media st-mc2)
                      (put (fsstore-spaces st-mc2) 1 sp-maxid) (fsstore-blobs st-mc2) (fsstore-next-space-id st-mc2)
                      (fsstore-next-seq st-mc2) (fsstore-next-snap-id st-mc2) nil))
@@ -1564,61 +1541,36 @@
          (o-maxsp-fk (os-fs-fork-space st-maxsp c-mc 3 10 1 "ovf-fk" 0))
          (sc-max (make-spacecreatepayload 3 0 0 0 0 63 4095 63 7 3 1 65536 65536 16 4 6144 4096 "ovf-rep"))
          (rec-scmax (os-fs-encode-record (make-logrecord 5 0 1 4503599627370495 (os-fs-encode-space-create-payload sc-max))))
-         (m-scmw ((fsbackend-write-slice be-mc) m-ck0 16384 rec-scmax))
-         (sb-scm (make-superblock 1 0 2 1 0 16384 114688 16384 (fx+ 16384 (len rec-scmax))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-scmax (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-scmw) sb-scm)) 1 nil 0 "scm" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-scmax (mnt-fx be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 1 0 rec-scmax) st-mc1 "scm"))
          ;; Plaintext Checkpoint with mismatched outer (sid=1) vs inner (sid=2) Space header -> ERR_CORRUPT!
-         (sp-in2 (make-spacestate 2 (spacestate-name sp-mc) (spacestate-owner-dom sp-mc) (spacestate-min-cls sp-mc)
-                   (spacestate-chunk-size sp-mc) 0 0 1 1 0 nil nil nil nil nil
-                   (spacestate-root-op-mask sp-mc) (spacestate-root-type-mask sp-mc) (spacestate-root-sink-mask sp-mc)
-                   (spacestate-root-meta-mask sp-mc) (spacestate-root-max-cls sp-mc) (spacestate-root-remint-allowed sp-mc)
-                   (os-fs-zero-cid) (os-fs-genesis-root-cid 2) (spacestate-max-bytes sp-mc) 0
-                   (spacestate-max-snap-bytes sp-mc) 0 (spacestate-max-objs sp-mc) (spacestate-max-snapshots sp-mc)
-                   (spacestate-max-ckpt-bytes sp-mc) (map) (map) (map) (map) (map) (map)))
+         (sp-in2 (sp-like sp-mc 2 0 1 1 (os-fs-zero-cid) (os-fs-genesis-root-cid 2) 0
+                   (map) (map) (map) (map)))
          (b-in2 (os-fs-encode-plain-space-body sp-in2))
          ;; Build exact valid Checkpoint envelope with outer hdr=sp-mc (sid=1) and body=sp-in2 (sid=2) via byte replacement!
          (ck-good1 (os-fs-encode-checkpoint 3 nil (put (map) 1 sp-mc) (map)))
          (b-in1 (os-fs-encode-plain-space-body sp-mc))
          (ck-badmm (cat (sub ck-good1 0 (fx- (len ck-good1) (len b-in1))) b-in2))
          (rec-ckmm (os-fs-encode-record (make-logrecord 4 2 1 0 (os-fs-encode-ckpt-part-payload 1 0 1 ck-badmm))))
-         (m-ckmmw ((fsbackend-write-slice be-mc) m-ck0 16384 rec-ckmm))
-         (sb-ckmm (make-superblock 1 0 2 1 1 16384 114688 16384 (fx+ 16384 (len rec-ckmm))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-ckmm (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-ckmmw) sb-ckmm)) 1 nil 0 "ckmm" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-ckmm (mnt-fx be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 1 1 rec-ckmm) st-mc1 "ckmm"))
          ;; Plaintext Checkpoint carrying REVOKE_SPACE fence while op_revoked=nil -> ERR_CORRUPT!
          (fe-rvbad (make-fenceentry 2 1 1 2 (os-fs-zero-cid) (os-fs-fence-receipt-cid 2 1 1 2 (os-fs-zero-cid))))
          (fcs-rvbad (put (map) (os-fs-fence-key 2 1) fe-rvbad))
          (r-rvbad (os-fs-space-root-cid 1 1 (spacestate-root-cid sp-mc) (os-fs-entries-root (map)) (os-fs-fences-root fcs-rvbad)))
-         (sp-rvbad (make-spacestate 1 (spacestate-name sp-mc) (spacestate-owner-dom sp-mc) (spacestate-min-cls sp-mc)
-                     (spacestate-chunk-size sp-mc) 1 0 1 1 0 nil nil nil nil nil
-                     (spacestate-root-op-mask sp-mc) (spacestate-root-type-mask sp-mc) (spacestate-root-sink-mask sp-mc)
-                     (spacestate-root-meta-mask sp-mc) (spacestate-root-max-cls sp-mc) (spacestate-root-remint-allowed sp-mc)
-                     (spacestate-root-cid sp-mc) r-rvbad (spacestate-max-bytes sp-mc) 0 (spacestate-max-snap-bytes sp-mc)
-                     0 (spacestate-max-objs sp-mc) (spacestate-max-snapshots sp-mc) (spacestate-max-ckpt-bytes sp-mc)
-                     (map) (map) (map) (map) fcs-rvbad (map)))
+         (sp-rvbad (sp-like sp-mc 1 1 1 1 (spacestate-root-cid sp-mc) r-rvbad 0
+                     (map) (map) (map) fcs-rvbad))
          (rec-ckrv (os-fs-encode-record (make-logrecord 4 2 1 0 (os-fs-encode-ckpt-part-payload 1 0 1
                      (os-fs-encode-checkpoint 2 nil (put (map) 1 sp-rvbad) (map))))))
-         (m-ckrvw ((fsbackend-write-slice be-mc) m-ck0 16384 rec-ckrv))
-         (sb-ckrv (make-superblock 1 0 2 1 1 16384 114688 16384 (fx+ 16384 (len rec-ckrv))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-ckrv (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-ckrvw) sb-ckrv)) 1 nil 0 "ckrv" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-ckrv (mnt-fx be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 1 1 rec-ckrv) st-mc1 "ckrv"))
          ;; Suffix 3:FENCE REVOKE_SPACE with mismatched target_id=2 on Space 1 -> ERR_CORRUPT!
          (fe-rvmm (make-fenceentry 2 1 2 2 (os-fs-zero-cid) (os-fs-fence-receipt-cid 2 1 2 2 (os-fs-zero-cid))))
          (fcs-rvmm (put (map) (os-fs-fence-key 2 2) fe-rvmm))
          (r-rvmm (os-fs-space-root-cid 1 1 (spacestate-root-cid sp-mc) (os-fs-entries-root (map)) (os-fs-fences-root fcs-rvmm)))
          (rec-fmm (os-fs-encode-record (make-logrecord 3 0 (fsstore-next-seq st-mc1) 1
                     (os-fs-encode-fence-payload 1 (spacestate-root-cid sp-mc) r-rvmm fe-rvmm))))
-         (m-fmmw ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) rec-fmm))
-         (sb-fmm (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fsstore-next-seq st-mc1)
-                   (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                   (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (len rec-fmm))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-fmm (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-fmmw) sb-fmm)) 1 nil 0 "fmm" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-fmm (mnt-fx be-mc (pub-suffix be-mc st-mc1 sb-mc (fsstore-next-seq st-mc1) rec-fmm) st-mc1 "fmm"))
          ;; Boot provisioning: out-of-order [2, 1] sorts & remounts cleanly; ceiling ID 2^52-1 rejected BEFORE any media write!
          (be-bp (os-fs-make-ram-backend 4096 1 131072))
-         (st-bp0 (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-bp (os-fs-make-sim-media 131072) 1 (mk-uuid16) "bp")) 1 "k" nil) 3 "a" nil))
+         (st-bp0 (fmt-doms be-bp 131072 (mk-uuid16) "bp" "k" "a"))
          (sp-b2 (prof/make-spacepolicy 2 "sp2" 3 0 nil nil 65536 65536 16 4096))
          (sp-b1 (prof/make-spacepolicy 1 "sp1" 3 0 nil nil 65536 65536 16 4096))
          (sp-bmax (prof/make-spacepolicy 4503599627370495 "spmax" 3 0 nil nil 65536 65536 16 4096))
@@ -1648,25 +1600,12 @@
          (r-wk (os-fs-space-root-cid 1 1 (spacestate-root-cid sp-mc) (os-fs-entries-root (map)) (os-fs-fences-root fcs-wk)))
          (rec-fwk (os-fs-encode-record (make-logrecord 3 0 (fsstore-next-seq st-mc1) 1
                     (os-fs-encode-fence-payload 1 (spacestate-root-cid sp-mc) r-wk fe-wk))))
-         (m-fwkw ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) rec-fwk))
-         (sb-fwk (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fsstore-next-seq st-mc1)
-                   (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                   (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (len rec-fwk))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-fwk (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-fwkw) sb-fwk)) 1 nil 0 "fwk" (fsstore-domains st-mc1) nil nil nil 4096))
-         (sp-ckwk (make-spacestate 1 (spacestate-name sp-mc) (spacestate-owner-dom sp-mc) (spacestate-min-cls sp-mc)
-                    (spacestate-chunk-size sp-mc) 1 0 1 1 0 nil nil nil nil nil
-                    (spacestate-root-op-mask sp-mc) (spacestate-root-type-mask sp-mc) (spacestate-root-sink-mask sp-mc)
-                    (spacestate-root-meta-mask sp-mc) (spacestate-root-max-cls sp-mc) (spacestate-root-remint-allowed sp-mc)
-                    (spacestate-root-cid sp-mc) r-wk (spacestate-max-bytes sp-mc) 0 (spacestate-max-snap-bytes sp-mc)
-                    0 (spacestate-max-objs sp-mc) (spacestate-max-snapshots sp-mc) (spacestate-max-ckpt-bytes sp-mc)
-                    (map) (map) (map) (map) fcs-wk (map)))
+         (rmnt-fwk (mnt-fx be-mc (pub-suffix be-mc st-mc1 sb-mc (fsstore-next-seq st-mc1) rec-fwk) st-mc1 "fwk"))
+         (sp-ckwk (sp-like sp-mc 1 1 1 1 (spacestate-root-cid sp-mc) r-wk 0
+                    (map) (map) (map) fcs-wk))
          (rec-ckwk (os-fs-encode-record (make-logrecord 4 2 1 0 (os-fs-encode-ckpt-part-payload 1 0 1
                      (os-fs-encode-checkpoint 2 nil (put (map) 1 sp-ckwk) (map))))))
-         (m-ckwkw ((fsbackend-write-slice be-mc) m-ck0 16384 rec-ckwk))
-         (sb-ckwk (make-superblock 1 0 2 1 1 16384 114688 16384 (fx+ 16384 (len rec-ckwk))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-ckwk (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-ckwkw) sb-ckwk)) 1 nil 0 "ckwk" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-ckwk (mnt-fx be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 1 1 rec-ckwk) st-mc1 "ckwk"))
          ;; Multi-leaf 5,000B (>4KiB) BootSealedSpec integration: cert CID == provisioned CID == remount CID at 4096B; rejected at 2048B!
          (big-pay (s/repeat "M" 5000))
          (cert-cid-5k (res/ok-val (cert/os-cert-merkle-root-raw (list (os-fs-leaf-cid (s/repeat "M" 4096)) (os-fs-leaf-cid (s/repeat "M" 904))))))
@@ -1690,42 +1629,22 @@
          ;; Plaintext Checkpoint with nonempty wiped_spaces=[1] -> ERR_CORRUPT!
          (rec-ckws (os-fs-encode-record (make-logrecord 4 2 1 0 (os-fs-encode-ckpt-part-payload 1 0 1
                      (os-fs-encode-checkpoint 2 (list 1) (map) (map))))))
-         (m-ckwsw ((fsbackend-write-slice be-mc) m-ck0 16384 rec-ckws))
-         (sb-ckws (make-superblock 1 0 2 1 1 16384 114688 16384 (fx+ 16384 (len rec-ckws))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-ckws (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-ckwsw) sb-ckws)) 1 nil 0 "ckws" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-ckws (mnt-fx be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 1 1 rec-ckws) st-mc1 "ckws"))
          ;; Pre-checkpoint (seq=1 < ckpt_seq=2) 3:FENCE WIPE_DEK on plaintext store -> ERR_CORRUPT!
          (rec-prewk (os-fs-encode-record (make-logrecord 3 0 1 1
                       (os-fs-encode-fence-payload 1 (spacestate-root-cid sp-mc) r-wk fe-wk))))
          (rec-ck2 (os-fs-encode-record (make-logrecord 4 2 2 0 (os-fs-encode-ckpt-part-payload 1 0 1
                     (os-fs-encode-checkpoint 2 nil (map) (map))))))
-         (m-prewkw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-prewk rec-ck2)))
-         (sb-prewk (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-prewk) (len rec-ck2)))
-                     4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-prewk (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc (car m-prewkw) sb-prewk)) 1 nil 0 "prewk" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-prewk (mnt-fx be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-prewk rec-ck2)) st-mc1 "prewk"))
          ;; Pre-checkpoint 5:SPACE_CREATE encrypted=1 on plaintext store -> ERR_CORRUPT + zero writes!
          (sc-enc1 (make-spacecreatepayload 3 0 1 0 0 63 4095 63 7 3 1 65536 65536 16 4 4096 4096 "pre-enc"))
          (rec-presc (os-fs-encode-record (make-logrecord 5 0 1 1 (os-fs-encode-space-create-payload sc-enc1))))
-         (m-prescw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-presc rec-ck2)))
-         (sb-presc (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-presc) (len rec-ck2)))
-                     4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (m-presc-pub (car (os-fs-publish-aosb be-mc (car m-prescw) sb-presc)))
+         (m-presc-pub (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-presc rec-ck2)))
          (ops-presc0 (simmedia-op-count m-presc-pub))
-         (be-ro-trap (make-fsbackend "ro-trap" 4096 1 131072 nil t
+         (be-ro-trap (be-trap-writes be-mc "ro-trap" 4096 1 131072 nil
                        (fsbackend-read-slice be-mc)
-                       (lambda ((mst any) (off i64) (d str)) -> (pair any (res/Result bool str))
-                         (error "ERR_TEST: unexpected write-slice during rejected mount"))
-                       (lambda ((mst any) (blk i64)) -> (pair any (res/Result bool str))
-                         (error "ERR_TEST: unexpected erase-block during rejected mount"))
-                       (fsbackend-is-range-blank be-mc) (fsbackend-range-maybe-torn be-mc)
-                       (fsbackend-range-pending-erase be-mc) (fsbackend-open-ro be-mc)
-                       (lambda ((mst any) (tk i64) (ep i64) (w str)) -> (pair any (res/Result bool str))
-                         (error "ERR_TEST: unexpected promote-rw during rejected mount"))
-                       (fsbackend-read-key-block be-mc)
-                       (lambda ((mst any) (s i64) (d str)) -> (pair any (res/Result bool str))
-                         (error "ERR_TEST: unexpected write-key-block during rejected mount"))
-                       (lambda ((mst any)) -> (pair any (res/Result bool str))
-                         (error "ERR_TEST: unexpected flush during rejected mount"))))
+                       "ERR_TEST: unexpected write-slice during rejected mount" "ERR_TEST: unexpected erase-block during rejected mount"
+                       "ERR_TEST: unexpected promote-rw during rejected mount" "ERR_TEST: unexpected write-key-block during rejected mount" "ERR_TEST: unexpected flush during rejected mount"))
          (rmnt-presc (os-fs-mount be-ro-trap m-presc-pub 1 nil 0 "presc" (fsstore-domains st-mc1) nil nil nil 4096))
          ;; Pre-checkpoint (seq=1 < ckpt_seq=2) plaintext 2:COMMIT with bad inline SHA-256 -> ERR_CORRUPT!
          (om-badinl (make-objectmeta 1 (os-fs-leaf-cid "expected-bytes") 2 0 0 15 0 1 3 14 1 1 1 "badinl" nil (map)))
@@ -1733,18 +1652,10 @@
          (rec-prebi (os-fs-encode-record (make-logrecord 2 0 1 1
                       (os-fs-encode-commit-payload (make-commitpayload 1 (spacestate-root-cid sp-mc) r-bi1 2 1 0 0 0
                         (list (make-commitop 1 om-badinl 1 "CORRUPT-BYTES!" 0)) nil nil)))))
-         (m-prebiw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-prebi rec-ck2)))
-         (sb-prebi (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-prebi) (len rec-ck2)))
-                     4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-prebi (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-prebiw) sb-prebi)) 1 nil 0 "prebi" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-prebi (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-prebi rec-ck2)) st-mc1 "prebi"))
          ;; Revoking a Space at obj_epoch == 2^52 - 1 rejects cleanly with ERR_LIMIT (0 media writes)!
-         (sp-maxep (make-spacestate 1 (spacestate-name sp-mc) (spacestate-owner-dom sp-mc) (spacestate-min-cls sp-mc)
-                     (spacestate-chunk-size sp-mc) 0 0 1 4503599627370495 0 nil nil nil nil nil
-                     (spacestate-root-op-mask sp-mc) (spacestate-root-type-mask sp-mc) (spacestate-root-sink-mask sp-mc)
-                     (spacestate-root-meta-mask sp-mc) (spacestate-root-max-cls sp-mc) (spacestate-root-remint-allowed sp-mc)
-                     (spacestate-prev-root-cid sp-mc) (spacestate-root-cid sp-mc) (spacestate-max-bytes sp-mc) 0
-                     (spacestate-max-snap-bytes sp-mc) 0 (spacestate-max-objs sp-mc) (spacestate-max-snapshots sp-mc)
-                     (spacestate-max-ckpt-bytes sp-mc) (map) (map) (map) (map) (map) (map)))
+         (sp-maxep (sp-like sp-mc 1 0 1 4503599627370495 (spacestate-prev-root-cid sp-mc) (spacestate-root-cid sp-mc) 0
+                     (map) (map) (map) (map)))
          (c-maxep-r (acc/caprecord-with-obj-epoch (get (fsstore-cap-table st-mc2) c-mc) 4503599627370495))
          (st-maxep (os-fs-store-with-caps
                      (os-fs-store-with-durable st-mc2 (fsstore-sb st-mc2) (fsstore-media st-mc2)
@@ -1756,29 +1667,16 @@
          ;; Pre-checkpoint 3:FENCE REVOKE_SPACE with mismatched target_id=2 on Space 1 -> ERR_CORRUPT (0 writes)!
          (rec-prefmm (os-fs-encode-record (make-logrecord 3 0 1 1
                        (os-fs-encode-fence-payload 1 (spacestate-root-cid sp-mc) r-rvmm fe-rvmm))))
-         (m-prefmmw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-prefmm rec-ck2)))
-         (sb-prefmm (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-prefmm) (len rec-ck2)))
-                      4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-prefmm (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-prefmmw) sb-prefmm)) 1 nil 0 "prefmm" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-prefmm (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-prefmm rec-ck2)) st-mc1 "prefmm"))
          ;; ObjectMeta 52-bit ceiling on rev & policy_epoch in os-fs-update -> clean ERR_LIMIT + 0 writes!
          (om-maxrev (make-objectmeta 1 (os-fs-leaf-cid "a") 2 0 0 15 0 1 3 1 1 1 4503599627370495 "mr" nil (map)))
          (om-maxpe (make-objectmeta 1 (os-fs-leaf-cid "a") 2 0 0 15 0 4503599627370495 3 1 1 1 1 "mp" nil (map)))
-         (sp-mrev (make-spacestate 1 (spacestate-name sp-mc) (spacestate-owner-dom sp-mc) (spacestate-min-cls sp-mc)
-                    (spacestate-chunk-size sp-mc) 1 0 2 1 0 nil nil nil nil nil
-                    (spacestate-root-op-mask sp-mc) (spacestate-root-type-mask sp-mc) (spacestate-root-sink-mask sp-mc)
-                    (spacestate-root-meta-mask sp-mc) (spacestate-root-max-cls sp-mc) (spacestate-root-remint-allowed sp-mc)
-                    (spacestate-root-cid sp-mc) (os-fs-space-root-cid 1 1 (spacestate-root-cid sp-mc) (os-fs-entries-root (put (map) 1 om-maxrev)) (os-fs-fences-root (map)))
-                    (spacestate-max-bytes sp-mc) 1 (spacestate-max-snap-bytes sp-mc) 0 (spacestate-max-objs sp-mc)
-                    (spacestate-max-snapshots sp-mc) (spacestate-max-ckpt-bytes sp-mc)
-                    (put (map) 1 om-maxrev) (put (map) 1 (make-policyfloor 1 0 15 0 0 1)) (put (map) "mr" 1) (map) (map) (map)))
-         (sp-mpe (make-spacestate 1 (spacestate-name sp-mc) (spacestate-owner-dom sp-mc) (spacestate-min-cls sp-mc)
-                   (spacestate-chunk-size sp-mc) 1 0 2 1 0 nil nil nil nil nil
-                   (spacestate-root-op-mask sp-mc) (spacestate-root-type-mask sp-mc) (spacestate-root-sink-mask sp-mc)
-                   (spacestate-root-meta-mask sp-mc) (spacestate-root-max-cls sp-mc) (spacestate-root-remint-allowed sp-mc)
-                   (spacestate-root-cid sp-mc) (os-fs-space-root-cid 1 1 (spacestate-root-cid sp-mc) (os-fs-entries-root (put (map) 1 om-maxpe)) (os-fs-fences-root (map)))
-                   (spacestate-max-bytes sp-mc) 1 (spacestate-max-snap-bytes sp-mc) 0 (spacestate-max-objs sp-mc)
-                   (spacestate-max-snapshots sp-mc) (spacestate-max-ckpt-bytes sp-mc)
-                   (put (map) 1 om-maxpe) (put (map) 1 (make-policyfloor 1 0 15 0 0 4503599627370495)) (put (map) "mp" 1) (map) (map) (map)))
+         (sp-mrev (sp-like sp-mc 1 1 2 1 (spacestate-root-cid sp-mc)
+                    (os-fs-space-root-cid 1 1 (spacestate-root-cid sp-mc) (os-fs-entries-root (put (map) 1 om-maxrev)) (os-fs-fences-root (map))) 1
+                    (put (map) 1 om-maxrev) (put (map) 1 (make-policyfloor 1 0 15 0 0 1)) (put (map) "mr" 1) (map)))
+         (sp-mpe (sp-like sp-mc 1 1 2 1 (spacestate-root-cid sp-mc)
+                   (os-fs-space-root-cid 1 1 (spacestate-root-cid sp-mc) (os-fs-entries-root (put (map) 1 om-maxpe)) (os-fs-fences-root (map))) 1
+                   (put (map) 1 om-maxpe) (put (map) 1 (make-policyfloor 1 0 15 0 0 4503599627370495)) (put (map) "mp" 1) (map)))
          (st-mrev (os-fs-store-with-durable st-mc2 (fsstore-sb st-mc2) (fsstore-media st-mc2) (put (fsstore-spaces st-mc2) 1 sp-mrev)
                     (put (fsstore-blobs st-mc2) (os-fs-leaf-cid "a") "a") (fsstore-next-space-id st-mc2) (fsstore-next-seq st-mc2) (fsstore-next-snap-id st-mc2) nil))
          (st-mpe (os-fs-store-with-durable st-mc2 (fsstore-sb st-mc2) (fsstore-media st-mc2) (put (fsstore-spaces st-mc2) 1 sp-mpe)
@@ -1802,206 +1700,113 @@
          ;; Encrypted-mode noncanonical WIPE_DEK (space_gen=1 != 0) rejected in BOTH suffix & pre-checkpoint replay!
          (rec-ncwk (os-fs-encode-record (make-logrecord 3 0 1 1
                      (os-fs-encode-fence-payload 1 (spacestate-root-cid sp-mc) r-wk fe-wk))))
-         (m-ncwkw ((fsbackend-write-slice be-mc) m-ck0 16384 rec-ncwk))
-         (sb-ncwk (make-superblock 1 0 2 1 0 16384 114688 16384 (fx+ 16384 (len rec-ncwk))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (r-ncwk-suf (os-fs-replay-phase1 be-mc (car (os-fs-publish-aosb be-mc (car m-ncwkw) sb-ncwk)) 1 t))
-         (m-ncwkpw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-ncwk rec-ck2)))
-         (sb-ncwkp (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-ncwk) (len rec-ck2)))
-                     4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (r-ncwk-pre (os-fs-replay-phase1 be-mc (car (os-fs-publish-aosb be-mc (car m-ncwkpw) sb-ncwkp)) 1 t))
+         (r-ncwk-suf (os-fs-replay-phase1 be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 1 0 rec-ncwk) 1 t))
+         (r-ncwk-pre (os-fs-replay-phase1 be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-ncwk rec-ck2)) 1 t))
          ;; Pre-checkpoint 5:SPACE_CREATE with chunk_size=0 rejected on be-ro-trap!
          (sc-badcs (make-spacecreatepayload 3 0 0 0 0 63 4095 63 7 3 1 65536 65536 16 4 4096 0 "badcs"))
          (rec-bcs (os-fs-encode-record (make-logrecord 5 0 1 1 (os-fs-encode-space-create-payload sc-badcs))))
-         (m-bcsw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-bcs rec-ck2)))
-         (sb-bcs (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-bcs) (len rec-ck2)))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-bcs (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-bcsw) sb-bcs)) 1 nil 0 "bcs" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-bcs (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-bcs rec-ck2)) st-mc1 "bcs"))
          ;; Pre-checkpoint 2:COMMIT with sync_enabled=0 + nonempty sync_deltas & inline REVOKE_SPACE fence -> ERR_CORRUPT!
          (rec-presd (os-fs-encode-record (make-logrecord 2 0 1 1
                       (os-fs-encode-commit-payload (make-commitpayload 1 (spacestate-root-cid sp-mc) (spacestate-root-cid sp-mc)
                         1 1 0 0 0 nil nil (list (make-syncdelta 1 1 1 nil nil nil)))))))
-         (m-presdw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-presd rec-ck2)))
-         (sb-presd (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-presd) (len rec-ck2)))
-                     4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-presd (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-presdw) sb-presd)) 1 nil 0 "presd" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-presd (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-presd rec-ck2)) st-mc1 "presd"))
          (rec-preif (os-fs-encode-record (make-logrecord 2 0 1 1
                       (os-fs-encode-commit-payload (make-commitpayload 1 (spacestate-root-cid sp-mc) (spacestate-root-cid sp-mc)
                         1 1 0 0 0 nil (list fe-rvbad) nil)))))
-         (m-preifw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-preif rec-ck2)))
-         (sb-preif (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-preif) (len rec-ck2)))
-                     4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-preif (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-preifw) sb-preif)) 1 nil 0 "preif" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-preif (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-preif rec-ck2)) st-mc1 "preif"))
          ;; Pre-checkpoint 5:SPACE_CREATE with max_objs=241 (T1 limit=240) and max_ckpt_bytes=0 -> ERR_CORRUPT!
          (sc-bado (make-spacecreatepayload 3 0 0 0 0 63 4095 63 7 3 1 65536 65536 241 4 4096 4096 "bado"))
          (rec-bo (os-fs-encode-record (make-logrecord 5 0 1 1 (os-fs-encode-space-create-payload sc-bado))))
-         (m-bow ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-bo rec-ck2)))
-         (sb-bo (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-bo) (len rec-ck2)))
-                  4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-bo (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-bow) sb-bo)) 1 nil 0 "bo" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-bo (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-bo rec-ck2)) st-mc1 "bo"))
          (sc-badck (make-spacecreatepayload 3 0 0 0 0 63 4095 63 7 3 1 65536 65536 16 4 0 4096 "badck"))
          (rec-bck (os-fs-encode-record (make-logrecord 5 0 1 1 (os-fs-encode-space-create-payload sc-badck))))
-         (m-bckw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-bck rec-ck2)))
-         (sb-bck (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-bck) (len rec-ck2)))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-bck (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-bckw) sb-bck)) 1 nil 0 "bck" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-bck (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-bck rec-ck2)) st-mc1 "bck"))
          ;; Pre-checkpoint 2:COMMIT inline ERASE_OBJ target_id==next_obj_id & 6:SNAP_OP(CREATE) snap_id!=snap_op_seq -> ERR_CORRUPT on be-ro-trap!
          (rec-prefhi (os-fs-encode-record (make-logrecord 2 0 1 1
                        (os-fs-encode-commit-payload (make-commitpayload 1 (spacestate-root-cid sp-mc) (spacestate-root-cid sp-mc)
                          1 1 0 0 0 nil (list fe-g) nil)))))
-         (m-prefhiw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-prefhi rec-ck2)))
-         (sb-prefhi (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-prefhi) (len rec-ck2)))
-                      4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-prefhi (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-prefhiw) sb-prefhi)) 1 nil 0 "prefhi" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-prefhi (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-prefhi rec-ck2)) st-mc1 "prefhi"))
          (rec-presn (os-fs-encode-record (make-logrecord 6 0 1 1
                       (os-fs-encode-snap-op-payload (make-snapoppayload 1 1 2 0 (spacestate-root-cid sp-mc) "bad-sn")))))
-         (m-presnw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-presn rec-ck2)))
-         (sb-presn (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-presn) (len rec-ck2)))
-                     4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-presn (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-presnw) sb-presn)) 1 nil 0 "presn" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-presn (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-presn rec-ck2)) st-mc1 "presn"))
          ;; Positive-ID & inline_len==meta.size record-local checks on be-ro-trap (0 writes)!
          (fe-z0 (make-fenceentry 1 1 0 0 (os-fs-leaf-cid "a") (os-fs-fence-receipt-cid 1 1 0 0 (os-fs-leaf-cid "a"))))
          (rec-fz0 (os-fs-encode-record (make-logrecord 2 0 1 1
                     (os-fs-encode-commit-payload (make-commitpayload 1 (spacestate-root-cid sp-mc) (spacestate-root-cid sp-mc)
                       1 1 0 0 0 nil (list fe-z0) nil)))))
-         (m-fz0w ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-fz0 rec-ck2)))
-         (sb-fz0 (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-fz0) (len rec-ck2)))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-fz0 (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-fz0w) sb-fz0)) 1 nil 0 "fz0" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-fz0 (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-fz0 rec-ck2)) st-mc1 "fz0"))
          (rec-del0 (os-fs-encode-record (make-logrecord 2 0 1 1
                      (os-fs-encode-commit-payload (make-commitpayload 1 (spacestate-root-cid sp-mc) (spacestate-root-cid sp-mc)
                        1 1 0 0 0 (list (make-commitop 2 nil 0 "" 0)) nil nil)))))
-         (m-del0w ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-del0 rec-ck2)))
-         (sb-del0 (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-del0) (len rec-ck2)))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-del0 (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-del0w) sb-del0)) 1 nil 0 "del0" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-del0 (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-del0 rec-ck2)) st-mc1 "del0"))
          (rec-sn0 (os-fs-encode-record (make-logrecord 6 0 1 0
                     (os-fs-encode-snap-op-payload (make-snapoppayload 1 1 1 0 (spacestate-root-cid sp-mc) "s0")))))
-         (m-sn0w ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-sn0 rec-ck2)))
-         (sb-sn0 (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-sn0) (len rec-ck2)))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-sn0 (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-sn0w) sb-sn0)) 1 nil 0 "sn0" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-sn0 (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-sn0 rec-ck2)) st-mc1 "sn0"))
          (om-szmm (make-objectmeta 1 (os-fs-leaf-cid "hello") 2 0 0 15 0 1 3 6 1 1 1 "szmm" nil (map)))
          (rec-szmm (os-fs-encode-record (make-logrecord 2 0 1 1
                      (os-fs-encode-commit-payload (make-commitpayload 1 (spacestate-root-cid sp-mc) (spacestate-root-cid sp-mc)
                        2 1 0 0 0 (list (make-commitop 1 om-szmm 1 "hello" 0)) nil nil)))))
-         (m-szmmw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-szmm rec-ck2)))
-         (sb-szmm (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-szmm) (len rec-ck2)))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-szmm (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-szmmw) sb-szmm)) 1 nil 0 "szmm" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-szmm (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-szmm rec-ck2)) st-mc1 "szmm"))
          ;; Duplicate inline ERASE_OBJ fence, REVOKE_SPACE space_gen=0, and mixed-mode cleartext encrypted=1 SPACE_CREATE!
          (rec-dfnc (os-fs-encode-record (make-logrecord 2 0 1 1
                      (os-fs-encode-commit-payload (make-commitpayload 1 (spacestate-root-cid sp-mc) (spacestate-root-cid sp-mc)
                        2 1 0 0 0 nil (list fe-g fe-g) nil)))))
-         (m-dfncw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-dfnc rec-ck2)))
-         (sb-dfnc (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-dfnc) (len rec-ck2)))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-dfnc (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-dfncw) sb-dfnc)) 1 nil 0 "dfnc" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-dfnc (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-dfnc rec-ck2)) st-mc1 "dfnc"))
          (rec-rvg0 (os-fs-encode-record (make-logrecord 3 0 1 1
                      (os-fs-encode-fence-payload 0 (spacestate-root-cid sp-mc) r-rvbad fe-rvbad))))
-         (m-rvg0w ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-rvg0 rec-ck2)))
-         (sb-rvg0 (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-rvg0) (len rec-ck2)))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-rvg0 (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-rvg0w) sb-rvg0)) 1 nil 0 "rvg0" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-rvg0 (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-rvg0 rec-ck2)) st-mc1 "rvg0"))
          (r-enc-pre (os-fs-replay-phase1 be-ro-trap m-presc-pub 1 t))
-         (m-encsufw ((fsbackend-write-slice be-mc) m-ck0 16384 rec-presc))
-         (sb-encsuf (make-superblock 1 0 2 1 0 16384 114688 16384 (fx+ 16384 (len rec-presc))
-                      4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (r-enc-suf (os-fs-replay-phase1 be-ro-trap (car (os-fs-publish-aosb be-mc (car m-encsufw) sb-encsuf)) 1 t))
+         (r-enc-suf (os-fs-replay-phase1 be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 1 0 rec-presc) 1 t))
          ;; Inline ERASE_OBJ without DEL (pre-ckpt), wrong erased_cid (suffix), SNAP_OP(DELETE) wrong root (suffix),
          ;; suffix dup-fence & zero-gen revoke, and Checkpoint live/ERASE_OBJ contradiction -- all on be-ro-trap!
          (rec-nodel (os-fs-encode-record (make-logrecord 2 0 1 1
                       (os-fs-encode-commit-payload (make-commitpayload 1 (spacestate-root-cid sp-mc) (spacestate-root-cid sp-mc)
                         2 1 0 0 0 nil (list fe-g) nil)))))
-         (m-nodelw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-nodel rec-ck2)))
-         (sb-nodel (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-nodel) (len rec-ck2)))
-                     4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-nodel (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-nodelw) sb-nodel)) 1 nil 0 "nodel" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-nodel (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-nodel rec-ck2)) st-mc1 "nodel"))
          (fe-badc (make-fenceentry 1 1 1 0 (os-fs-leaf-cid "WRONG") (os-fs-fence-receipt-cid 1 1 1 0 (os-fs-leaf-cid "WRONG"))))
          (r-badc2 (os-fs-space-root-cid 1 2 r-ret1 (os-fs-entries-root (map)) (os-fs-fences-root (put (map) (os-fs-fence-key 1 1) fe-badc))))
          (rec-badc2 (os-fs-encode-record (make-logrecord 2 0 (fx+ (fsstore-next-seq st-mc1) 1) 1
                       (os-fs-encode-commit-payload (make-commitpayload 2 r-ret1 r-badc2 2 1 0 0 0
                         (list (make-commitop 2 nil 0 "" 1)) (list fe-badc) nil)))))
-         (m-badcw ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) (cat rec-rt1 rec-badc2)))
-         (sb-badc (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fx+ (fsstore-next-seq st-mc1) 1)
-                    (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                    (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (fx+ (len rec-rt1) (len rec-badc2)))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-badc (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-badcw) sb-badc)) 1 nil 0 "badc" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-badc (mnt-fx be-ro-trap (pub-suffix be-mc st-mc1 sb-mc (fx+ (fsstore-next-seq st-mc1) 1) (cat rec-rt1 rec-badc2)) st-mc1 "badc"))
          ;; Suffix SNAP_OP(DELETE) with mismatched space_gen=99 -> ERR_CORRUPT!
          (rec-snc (os-fs-encode-record (make-logrecord 6 0 (fsstore-next-seq st-mc1) 1
                     (os-fs-encode-snap-op-payload (make-snapoppayload 1 1 1 0 (spacestate-root-cid sp-mc) "s1")))))
          (rec-snd (os-fs-encode-record (make-logrecord 6 0 (fx+ (fsstore-next-seq st-mc1) 1) 1
                     (os-fs-encode-snap-op-payload (make-snapoppayload 2 1 2 99 (spacestate-root-cid sp-mc) "")))))
-         (m-sndw ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) (cat rec-snc rec-snd)))
-         (sb-snd (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fx+ (fsstore-next-seq st-mc1) 1)
-                   (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                   (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (fx+ (len rec-snc) (len rec-snd)))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-snd (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-sndw) sb-snd)) 1 nil 0 "snd" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-snd (mnt-fx be-ro-trap (pub-suffix be-mc st-mc1 sb-mc (fx+ (fsstore-next-seq st-mc1) 1) (cat rec-snc rec-snd)) st-mc1 "snd"))
          ;; Suffix counterparts for duplicate inline ERASE_OBJ fence & zero-gen REVOKE_SPACE on be-ro-trap!
          (rec-df-s (os-fs-encode-record (make-logrecord 2 0 (fx+ (fsstore-next-seq st-mc1) 1) 1
                      (os-fs-encode-commit-payload (make-commitpayload 2 r-ret1 r-fl2 2 1 0 0 0
                        (list (make-commitop 2 nil 0 "" 1)) (list fe-live fe-live) nil)))))
-         (m-dfsw ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) (cat rec-rt1 rec-df-s)))
-         (sb-dfs (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fx+ (fsstore-next-seq st-mc1) 1)
-                   (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                   (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (fx+ (len rec-rt1) (len rec-df-s)))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-dfs (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-dfsw) sb-dfs)) 1 nil 0 "dfs" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-dfs (mnt-fx be-ro-trap (pub-suffix be-mc st-mc1 sb-mc (fx+ (fsstore-next-seq st-mc1) 1) (cat rec-rt1 rec-df-s)) st-mc1 "dfs"))
          (rec-rg0s (os-fs-encode-record (make-logrecord 3 0 (fsstore-next-seq st-mc1) 1
                      (os-fs-encode-fence-payload 0 (spacestate-root-cid sp-mc) r-rvbad fe-rvbad))))
-         (m-rg0sw ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) rec-rg0s))
-         (sb-rg0s (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fsstore-next-seq st-mc1)
-                    (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                    (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (len rec-rg0s))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-rg0s (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-rg0sw) sb-rg0s)) 1 nil 0 "rg0s" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-rg0s (mnt-fx be-ro-trap (pub-suffix be-mc st-mc1 sb-mc (fsstore-next-seq st-mc1) rec-rg0s) st-mc1 "rg0s"))
          ;; Checkpoint live entry contradicting ERASE_OBJ fence -> ERR_CORRUPT!
-         (sp-ckfl (make-spacestate 1 (spacestate-name sp-mc) (spacestate-owner-dom sp-mc) (spacestate-min-cls sp-mc)
-                    (spacestate-chunk-size sp-mc) 2 0 2 1 0 nil nil nil nil nil
-                    (spacestate-root-op-mask sp-mc) (spacestate-root-type-mask sp-mc) (spacestate-root-sink-mask sp-mc)
-                    (spacestate-root-meta-mask sp-mc) (spacestate-root-max-cls sp-mc) (spacestate-root-remint-allowed sp-mc)
-                    r-ret1 r-fl2 (spacestate-max-bytes sp-mc) 1 (spacestate-max-snap-bytes sp-mc)
-                    0 (spacestate-max-objs sp-mc) (spacestate-max-snapshots sp-mc) (spacestate-max-ckpt-bytes sp-mc)
+         (sp-ckfl (sp-like sp-mc 1 2 2 1 r-ret1 r-fl2 1
                     (put (map) 1 om-inlo) (put (map) 1 (make-policyfloor 1 0 15 0 0 1)) (put (map) "ok1" 1)
-                    (map) (put (map) (os-fs-fence-key 1 1) fe-live) (map)))
+                    (put (map) (os-fs-fence-key 1 1) fe-live)))
          (rec-ckfl (os-fs-encode-record (make-logrecord 4 2 2 0 (os-fs-encode-ckpt-part-payload 1 0 1
                      (os-fs-encode-checkpoint 2 nil (put (map) 1 sp-ckfl) (map))))))
-         (m-ckflw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-bl1 rec-ckfl)))
-         (sb-ckfl (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-bl1) (len rec-ckfl)))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-ckfl (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-ckflw) sb-ckfl)) 1 nil 0 "ckfl" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-ckfl (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-bl1 rec-ckfl)) st-mc1 "ckfl"))
          ;; Unreferenced malformed kind=1 Merkle node 1:BLOB (child_count=0, digest-valid) -> ERR_CORRUPT on be-ro-trap!
          (bad-mn (os-fs-zero-pad 4))
          (rec-bmn (os-fs-encode-record (make-logrecord 1 0 1 1 (os-fs-encode-blob-payload (os-fs-merkle-node-cid bad-mn) 1 bad-mn))))
-         (m-bmnw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-bmn rec-ck2)))
-         (sb-bmn (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-bmn) (len rec-ck2)))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-bmn (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-bmnw) sb-bmn)) 1 nil 0 "bmn" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-bmn (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-bmn rec-ck2)) st-mc1 "bmn"))
          ;; Unreferenced digest-valid 1-child Merkle wrapper (child_count=1, 36B body) -> ERR_CORRUPT on be-ro-trap!
          (one-mn (os-fs-merkle-node-bytes (list (os-fs-leaf-cid "a"))))
          (rec-1mn (os-fs-encode-record (make-logrecord 1 0 1 1 (os-fs-encode-blob-payload (os-fs-merkle-node-cid one-mn) 1 one-mn))))
-         (m-1mnw ((fsbackend-write-slice be-mc) m-ck0 16384 (cat rec-1mn rec-ck2)))
-         (sb-1mn (make-superblock 1 0 2 2 2 16384 114688 16384 (fx+ 16384 (fx+ (len rec-1mn) (len rec-ck2)))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-1mn (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-1mnw) sb-1mn)) 1 nil 0 "1mn" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-1mn (mnt-fx be-ro-trap (pub-ckpt-img be-mc m-ck0 sb-mc 2 2 (cat rec-1mn rec-ck2)) st-mc1 "1mn"))
          ;; Independent wrong-root_cid (matching space_gen=0!) suffix SNAP_OP(DELETE) -> ERR_CORRUPT on be-ro-trap!
          (rec-sndr (os-fs-encode-record (make-logrecord 6 0 (fx+ (fsstore-next-seq st-mc1) 1) 1
                      (os-fs-encode-snap-op-payload (make-snapoppayload 2 1 2 0 (os-fs-zero-cid) "")))))
-         (m-sndrw ((fsbackend-write-slice be-mc) (fsstore-media st-mc1) (superblock-ring-tail sb-mc) (cat rec-snc rec-sndr)))
-         (sb-sndr (make-superblock 1 0 (fx+ (superblock-sb-seq sb-mc) 1) (fx+ (fsstore-next-seq st-mc1) 1)
-                    (superblock-ckpt-seq sb-mc) (superblock-log-start sb-mc) (superblock-ring-cap sb-mc)
-                    (superblock-ring-head sb-mc) (fx+ (superblock-ring-tail sb-mc) (fx+ (len rec-snc) (len rec-sndr)))
-                    4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (rmnt-sndr (os-fs-mount be-ro-trap (car (os-fs-publish-aosb be-mc (car m-sndrw) sb-sndr)) 1 nil 0 "sndr" (fsstore-domains st-mc1) nil nil nil 4096))
+         (rmnt-sndr (mnt-fx be-ro-trap (pub-suffix be-mc st-mc1 sb-mc (fx+ (fsstore-next-seq st-mc1) 1) (cat rec-snc rec-sndr)) st-mc1 "sndr"))
          ;; T1 bounded payload residency: 20 x 4KiB (81,920B > 64KiB bare-metal RAM limit!) mounts with <= 16KiB resident,
          ;; reads cold uncached objects #1 & #20 on demand, compacts, and remounts cleanly with <= 16KiB resident!
          (be-t1r (os-fs-make-ram-backend 4096 1 262144))
-         (st-t1r0 (os-fs-register-domain (os-fs-register-domain
-                    (res/ok-val (os-fs-format be-t1r (os-fs-make-sim-media 262144) 1 (mk-uuid16) "t1r")) 1 "k" nil) 3 "a" nil))
-         (st-t1r1 (fsoutcome-store (os-fs-create-space st-t1r0 1 "t1r-sp" 3 0 nil nil 131072 131072 32 4 12288 4096)))
-         (rm-t1r (os-fs-mint-root-cap st-t1r1 1))
+         (rm-t1r (fmt-space-root be-t1r 262144 "t1r" "k" "a" "t1r-sp" 131072 131072 32 4 12288 4096))
          (st-t1r2 (create-n-4k-objs (car (res/ok-val rm-t1r)) (acc/caprecord-slot-id (cdr (res/ok-val rm-t1r))) 20 1))
          (res-live (os-fs-blobs-resident-bytes (fsstore-blobs st-t1r2)))
          (st-t1m (res/ok-val (os-fs-mount be-t1r (fsstore-media st-t1r2) 1 nil 0 "t1r-b2" (fsstore-domains st-t1r2) nil nil nil 4096)))
@@ -2019,16 +1824,11 @@
          ;; Relocation-pass (2nd-read) cold-blob ECC fault (all 16 preflight mark reads succeed while op-count==0;
          ;; first cold relocation read after destination erase sees op-count>0 -> ERR_ECC!) -> INDETERMINATE,
          ;; quarantined, old AOSB preserved & intact 20-object remount!
-         (be-t1r-ecc2 (make-fsbackend "t1r-ecc2" 4096 1 262144 nil t
+         (be-t1r-ecc2 (be-with-read be-t1r "t1r-ecc2" 4096 1 262144 nil
                         (lambda ((sm any) (off i64) (n i64)) -> (res/Result str str)
                           (if (and (fx> (simmedia-op-count sm) 0) (fx< off (superblock-ring-tail (fsstore-sb st-t1m))))
                             (res/Err "ERR_ECC: post-erase relocation cold read fault")
-                            ((fsbackend-read-slice be-t1r) sm off n)))
-                        (fsbackend-write-slice be-t1r) (fsbackend-erase-block be-t1r)
-                        (fsbackend-is-range-blank be-t1r) (fsbackend-range-maybe-torn be-t1r)
-                        (fsbackend-range-pending-erase be-t1r) (fsbackend-open-ro be-t1r)
-                        (fsbackend-promote-rw be-t1r) (fsbackend-read-key-block be-t1r)
-                        (fsbackend-write-key-block be-t1r) (fsbackend-flush be-t1r)))
+                            ((fsbackend-read-slice be-t1r) sm off n)))))
          (st-t1m-ecc2-in (res/ok-val (os-fs-mount be-t1r-ecc2 (os-fs-sim-set-fault (fsstore-media st-t1m) "" 0) 1 nil 0 "t1r-ecc2-m" (fsstore-domains st-t1m) nil nil nil 4096)))
          (o-t1cmp-ecc2 (os-fs-compact st-t1m-ecc2-in))
          (st-t1m-ecc2-rem (res/ok-val (os-fs-mount be-t1r (fsstore-media (fsoutcome-store o-t1cmp-ecc2)) 1 nil 0 "t1r-ecc2-ok" (fsstore-domains st-t1m) nil nil nil 4096)))
@@ -2037,25 +1837,22 @@
          (st-t1m2 (res/ok-val (os-fs-mount be-t1r (fsstore-media st-t1c) 1 nil 0 "t1r-b3" (fsstore-domains st-t1c) nil nil nil 4096)))
          ;; Phase-1 wrap-around compaction across log_end on BOTH RAM (pu=1) and NOR (pu=16, odd blob size 3003B)!
          (be-wram (os-fs-make-ram-backend 4096 1 131072))
-         (st-wr0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be-wram (os-fs-make-sim-media 131072) 1 (mk-uuid16) "wr-n")) 1 "k" nil) 3 "f" nil))
-         (st-wr1 (fsoutcome-store (os-fs-create-space st-wr0 1 "wrs" 3 0 nil nil 65536 65536 16 4 6144 4096)))
-         (rm-wr (os-fs-mint-root-cap st-wr1 1)) (st-wr2 (car (res/ok-val rm-wr))) (c-wr (acc/caprecord-slot-id (cdr (res/ok-val rm-wr))))
+         (rm-wr (fmt-space-root be-wram 131072 "wr-n" "k" "f" "wrs" 65536 65536 16 4 6144 4096))
+         (st-wr2 (car (res/ok-val rm-wr))) (c-wr (acc/caprecord-slot-id (cdr (res/ok-val rm-wr))))
          (st-wr3 (fill-wrap-objs st-wr2 c-wr 1 3003))
          (st-wrw (compact-until-wrap st-wr3 10))
          (r-wrm (os-fs-mount be-wram (fsstore-media st-wrw) 1 nil 0 "wr-b2" (fsstore-domains st-wrw) nil nil nil 4096))
          (be-wnor (os-fs-make-nor-backend 4096 16 131072 t))
-         (st-wn0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be-wnor (os-fs-make-sim-media 131072) 1 (mk-uuid16) "wn-n")) 1 "k" nil) 3 "f" nil))
-         (st-wn1 (fsoutcome-store (os-fs-create-space st-wn0 1 "wns" 3 0 nil nil 65536 65536 16 4 6144 4096)))
-         (rm-wn (os-fs-mint-root-cap st-wn1 1)) (st-wn2 (car (res/ok-val rm-wn))) (c-wn (acc/caprecord-slot-id (cdr (res/ok-val rm-wn))))
+         (rm-wn (fmt-space-root be-wnor 131072 "wn-n" "k" "f" "wns" 65536 65536 16 4 6144 4096))
+         (st-wn2 (car (res/ok-val rm-wn))) (c-wn (acc/caprecord-slot-id (cdr (res/ok-val rm-wn))))
          (st-wn3 (fill-wrap-objs st-wn2 c-wn 1 3003))
          (st-wnw (compact-until-wrap st-wn3 10))
          (r-wnm (os-fs-mount be-wnor (fsstore-media st-wnw) 1 nil 0 "wn-b2" (fsstore-domains st-wnw) nil nil nil 4096))
          ;; Pin 4096B full-chunk log payload via historical snapshot stream, remove ALL durable refs (delete snapshot + delete lg1),
          ;; compact (relocates pin-only blob before ckpt), flush identical 4096B into lg2 (dedups against pin-only blob!), remount & read!
          (be-pd (os-fs-make-ram-backend 4096 1 262144))
-         (st-pd0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be-pd (os-fs-make-sim-media 262144) 1 (mk-uuid16) "pd-n")) 1 "k" nil) 3 "f" nil))
-         (st-pd1 (fsoutcome-store (os-fs-create-space st-pd0 1 "pds" 3 0 nil nil 131072 131072 16 4 6144 4096)))
-         (rm-pd (os-fs-mint-root-cap st-pd1 1)) (st-pd2 (car (res/ok-val rm-pd))) (c-pd (acc/caprecord-slot-id (cdr (res/ok-val rm-pd))))
+         (rm-pd (fmt-space-root be-pd 262144 "pd-n" "k" "f" "pds" 131072 131072 16 4 6144 4096))
+         (st-pd2 (car (res/ok-val rm-pd))) (c-pd (acc/caprecord-slot-id (cdr (res/ok-val rm-pd))))
          (la-pd (put (map) "alienfs.kind" "log"))
          (o-pdl1 (os-fs-create st-pd2 c-pd 3 1 1 2 0 15 0 "lg1" nil la-pd ""))
          (o-pdl2 (os-fs-create (fsoutcome-store o-pdl1) c-pd 3 2 1 2 0 15 0 "lg2" nil la-pd ""))
@@ -2088,45 +1885,31 @@
          (r-enc-mn (if (res/ok-p r-encm) ((os-fs-store-node-getter (res/ok-val r-encm)) emnc) (res/Err "enc-m")))
          ;; Row-3 (stale mirror B erased) mount faulting ONLY on final cold-blob validation read (n==4096) fails ERR_ECC BEFORE Step C (0 writes/promotes)!
          (m-r3raw (car ((fsbackend-erase-block be-t1r) (fsstore-media st-t1m) 1)))
-         (be-r3trap (make-fsbackend "r3-trap" 4096 1 262144 nil t
+         (be-r3trap (be-trap-writes be-t1r "r3-trap" 4096 1 262144 nil
                       (lambda ((sm any) (off i64) (n i64)) -> (res/Result str str)
                         (if (and (fx>= off 16384) (fx= n 4096)) (res/Err "ERR_ECC: final replay cold read fault")
                           ((fsbackend-read-slice be-t1r) sm off n)))
-                      (lambda ((sm any) (off i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: Row-3 write before replay validation"))
-                      (lambda ((sm any) (blk i64)) -> (pair any (res/Result bool str)) (error "ERR_TEST: Row-3 erase before replay validation"))
-                      (fsbackend-is-range-blank be-t1r) (fsbackend-range-maybe-torn be-t1r)
-                      (fsbackend-range-pending-erase be-t1r) (fsbackend-open-ro be-t1r)
-                      (lambda ((sm any) (tk i64) (ep i64) (w str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: Row-3 promote before replay validation"))
-                      (fsbackend-read-key-block be-t1r)
-                      (lambda ((sm any) (sl i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: Row-3 kb write"))
-                      (lambda ((sm any)) -> (pair any (res/Result bool str)) (error "ERR_TEST: Row-3 flush"))))
+                      "ERR_TEST: Row-3 write before replay validation" "ERR_TEST: Row-3 erase before replay validation"
+                      "ERR_TEST: Row-3 promote before replay validation" "ERR_TEST: Row-3 kb write" "ERR_TEST: Row-3 flush"))
          (r-r3ecc (os-fs-mount be-r3trap m-r3raw 1 nil 0 "r3-ecc" (fsstore-domains st-t1m) nil nil nil 4096))
          ;; T1 blob-index cardinality cap (<= 512): admission rejects 516 distinct 64B chunks with ERR_LIMIT & 0 writes; replay rejects 513 1:BLOBs on be-ro-trap!
          (be-blim (os-fs-make-ram-backend 4096 1 131072))
-         (st-bl0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be-blim (os-fs-make-sim-media 131072) 1 (mk-uuid16) "bl-n")) 1 "k" nil) 3 "f" nil))
-         (st-bl1 (fsoutcome-store (os-fs-create-space st-bl0 1 "bls" 3 0 nil nil 65536 65536 16 4 6144 64)))
-         (rm-bl (os-fs-mint-root-cap st-bl1 1)) (st-bl2 (car (res/ok-val rm-bl))) (c-bl (acc/caprecord-slot-id (cdr (res/ok-val rm-bl))))
+         (rm-bl (fmt-space-root be-blim 131072 "bl-n" "k" "f" "bls" 65536 65536 16 4 6144 64))
+         (st-bl2 (car (res/ok-val rm-bl))) (c-bl (acc/caprecord-slot-id (cdr (res/ok-val rm-bl))))
          (o-bl-over (os-fs-create st-bl2 c-bl 3 1 1 2 0 15 0 "many64" nil (map) (mk-distinct-chunks 516 0 "")))
          ;; Compacted st-t1c checkpoint cold-read ECC fault on be-r3trap MUST pass ERR_ECC through verbatim (0 writes/promotes)!
          (r-ckecc (os-fs-mount be-r3trap (fsstore-media st-t1c) 1 nil 0 "ck-ecc" (fsstore-domains st-t1c) nil nil nil 4096))
-         (be-r3io (make-fsbackend "r3-io" 4096 1 262144 nil t
+         (be-r3io (be-trap-writes be-t1r "r3-io" 4096 1 262144 nil
                     (lambda ((sm any) (off i64) (n i64)) -> (res/Result str str)
                       (if (and (fx>= off 16384) (fx= n 4096)) (res/Err "ERR_IO: final replay cold read io fault")
                         ((fsbackend-read-slice be-t1r) sm off n)))
-                    (lambda ((sm any) (off i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: io write"))
-                    (lambda ((sm any) (blk i64)) -> (pair any (res/Result bool str)) (error "ERR_TEST: io erase"))
-                    (fsbackend-is-range-blank be-t1r) (fsbackend-range-maybe-torn be-t1r)
-                    (fsbackend-range-pending-erase be-t1r) (fsbackend-open-ro be-t1r)
-                    (lambda ((sm any) (tk i64) (ep i64) (w str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: io promote"))
-                    (fsbackend-read-key-block be-t1r)
-                    (lambda ((sm any) (sl i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: io kb"))
-                    (lambda ((sm any)) -> (pair any (res/Result bool str)) (error "ERR_TEST: io flush"))))
+                    "ERR_TEST: io write" "ERR_TEST: io erase"
+                    "ERR_TEST: io promote" "ERR_TEST: io kb" "ERR_TEST: io flush"))
          (r-ckio (os-fs-mount be-r3io (fsstore-media st-t1c) 1 nil 0 "ck-io" (fsstore-domains st-t1c) nil nil nil 4096))
          ;; Reusing a dead-but-still-durable historical CID at the exact 512 limit after remount MUST NOT trigger compaction!
          (be-512 (os-fs-make-ram-backend 4096 1 262144))
-         (st-512a (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be-512 (os-fs-make-sim-media 262144) 1 (mk-uuid16) "r512")) 1 "k" nil) 3 "f" nil))
-         (st-512b (fsoutcome-store (os-fs-create-space st-512a 1 "s512" 3 0 nil nil 65536 65536 16 4 6144 4096)))
-         (rm-512 (os-fs-mint-root-cap st-512b 1)) (st-512c (car (res/ok-val rm-512))) (c-512 (acc/caprecord-slot-id (cdr (res/ok-val rm-512))))
+         (rm-512 (fmt-space-root be-512 262144 "r512" "k" "f" "s512" 65536 65536 16 4 6144 4096))
+         (st-512c (car (res/ok-val rm-512))) (c-512 (acc/caprecord-slot-id (cdr (res/ok-val rm-512))))
          (o-512-0 (os-fs-create st-512c c-512 3 1 1 2 0 15 0 "t512" nil (map) "00"))
          (st-512d (update-n-tiny (fsoutcome-store o-512-0) c-512 (fsoutcome-val o-512-0) 1 511))
          (st-512m (res/ok-val (os-fs-mount be-512 (fsstore-media st-512d) 1 nil 0 "r512-b2" (fsstore-domains st-512d) nil nil nil 4096)))
@@ -2183,31 +1966,14 @@
          (raw-un16 (cat (os-fs-encode-superblock sb-un16) (os-fs-zero-pad 12)))
          (w-un16 ((fsbackend-write-slice be-nor16) m-ok16 112 raw-un16))
          (m-un16 (car ((fsbackend-flush be-nor16) (car w-un16))))
-         (be-nor16-trap (make-fsbackend "nor16-trap" 4096 16 131072 t t
+         (be-nor16-trap (be-trap-writes be-nor16 "nor16-trap" 4096 16 131072 t
                           (fsbackend-read-slice be-nor16)
-                          (lambda ((sm any) (off i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: unaligned write"))
-                          (lambda ((sm any) (blk i64)) -> (pair any (res/Result bool str)) (error "ERR_TEST: unaligned erase"))
-                          (fsbackend-is-range-blank be-nor16) (fsbackend-range-maybe-torn be-nor16)
-                          (fsbackend-range-pending-erase be-nor16) (fsbackend-open-ro be-nor16)
-                          (lambda ((sm any) (tk i64) (ep i64) (w str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: unaligned promote"))
-                          (fsbackend-read-key-block be-nor16)
-                          (lambda ((sm any) (sl i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: unaligned kb"))
-                          (lambda ((sm any)) -> (pair any (res/Result bool str)) (error "ERR_TEST: unaligned flush"))))
+                          "ERR_TEST: unaligned write" "ERR_TEST: unaligned erase"
+                          "ERR_TEST: unaligned promote" "ERR_TEST: unaligned kb" "ERR_TEST: unaligned flush"))
          (sc-un16 (os-fs-scan-superblocks be-nor16-trap m-un16))
          (r-un16 (os-fs-mount be-nor16-trap m-un16 1 nil 0 "un16" (fsstore-domains st-bl2) nil nil nil 4096))
          ;; ALL-11-callbacks-trapped backend proves ZERO I/O on invalid AOSB publications (key_epoch, ckpt>durable, empty rh!=rt)!
-         (be-nor16-alltrap (make-fsbackend "nor16-alltrap" 4096 16 131072 t t
-                             (lambda ((sm any) (off i64) (n i64)) -> (res/Result str str) (error "ERR_TEST: alltrap read"))
-                             (lambda ((sm any) (off i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: alltrap write"))
-                             (lambda ((sm any) (blk i64)) -> (pair any (res/Result bool str)) (error "ERR_TEST: alltrap erase"))
-                             (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error "ERR_TEST: alltrap blank"))
-                             (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error "ERR_TEST: alltrap torn"))
-                             (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error "ERR_TEST: alltrap pend"))
-                             (lambda ((sm any)) -> (pair any (res/Result (pair i64 i64) str)) (error "ERR_TEST: alltrap open-ro"))
-                             (lambda ((sm any) (tk i64) (ep i64) (w str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: alltrap promote"))
-                             (lambda ((sm any) (sl i64)) -> (res/Result str str) (error "ERR_TEST: alltrap rkb"))
-                             (lambda ((sm any) (sl i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: alltrap wkb"))
-                             (lambda ((sm any)) -> (pair any (res/Result bool str)) (error "ERR_TEST: alltrap flush"))))
+         (be-nor16-alltrap (be-all-trap "nor16-alltrap" 4096 16 131072 t "alltrap"))
          (sb-ke32 (make-superblock 1 1 2 0 0 16384 114688 16384 16384 4096 4294967296 u-n16 16384 16))
          (sb-ke0 (make-superblock 1 1 2 0 0 16384 114688 16384 16384 4096 0 u-n16 16384 16))
          (sb-ckgt (make-superblock 1 1 2 0 1 16384 114688 16384 16384 4096 1 u-n16 16384 16))
@@ -2250,34 +2016,12 @@
          (sc-2sb (os-fs-scan-superblocks be-2sl (car pa-2sb)))
          (rm-2sb (os-fs-mount be-2sl (car pa-2sb) 1 nil 0 "2sb-ok" (fsstore-domains st-bl2) nil nil nil 4096))
          ;; Zero-geometry backend (prog_unit=0, ALL callbacks trapped!) returns structured ERR_INVAL without div-by-zero or opening media!
-         (be-pu0 (make-fsbackend "pu0-trap" 4096 0 131072 t t
-                   (lambda ((sm any) (off i64) (n i64)) -> (res/Result str str) (error "ERR_TEST: pu0 read"))
-                   (lambda ((sm any) (off i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: pu0 write"))
-                   (lambda ((sm any) (blk i64)) -> (pair any (res/Result bool str)) (error "ERR_TEST: pu0 erase"))
-                   (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error "ERR_TEST: pu0 blank"))
-                   (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error "ERR_TEST: pu0 torn"))
-                   (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error "ERR_TEST: pu0 pend"))
-                   (lambda ((sm any)) -> (pair any (res/Result (pair i64 i64) str)) (error "ERR_TEST: pu0 open-ro"))
-                   (lambda ((sm any) (tk i64) (ep i64) (w str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: pu0 promote"))
-                   (lambda ((sm any) (sl i64)) -> (res/Result str str) (error "ERR_TEST: pu0 rkb"))
-                   (lambda ((sm any) (sl i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: pu0 wkb"))
-                   (lambda ((sm any)) -> (pair any (res/Result bool str)) (error "ERR_TEST: pu0 flush"))))
+         (be-pu0 (be-all-trap "pu0-trap" 4096 0 131072 t "pu0"))
          (r-pu0 (os-fs-mount be-pu0 m-ok16 1 nil 0 "pu0" (fsstore-domains st-bl2) nil nil nil 4096))
          (sc-pu0 (os-fs-scan-superblocks be-pu0 m-ok16))
          (rf-pu0 (os-fs-format be-pu0 m-ok16 1 u-n16 "f-pu0"))
          ;; Oversized erase_block_size = 2^56 (wrapping 20*eb negative!) trapped on ALL 11 callbacks across mount/scan/format!
-         (be-eb56 (make-fsbackend "eb56-trap" 72057594037927936 1 131072 t t
-                    (lambda ((sm any) (off i64) (n i64)) -> (res/Result str str) (error "ERR_TEST: eb56 read"))
-                    (lambda ((sm any) (off i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: eb56 write"))
-                    (lambda ((sm any) (blk i64)) -> (pair any (res/Result bool str)) (error "ERR_TEST: eb56 erase"))
-                    (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error "ERR_TEST: eb56 blank"))
-                    (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error "ERR_TEST: eb56 torn"))
-                    (lambda ((sm any) (off i64) (n i64)) -> (res/Result bool str) (error "ERR_TEST: eb56 pend"))
-                    (lambda ((sm any)) -> (pair any (res/Result (pair i64 i64) str)) (error "ERR_TEST: eb56 open-ro"))
-                    (lambda ((sm any) (tk i64) (ep i64) (w str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: eb56 promote"))
-                    (lambda ((sm any) (sl i64)) -> (res/Result str str) (error "ERR_TEST: eb56 rkb"))
-                    (lambda ((sm any) (sl i64) (d str)) -> (pair any (res/Result bool str)) (error "ERR_TEST: eb56 wkb"))
-                    (lambda ((sm any)) -> (pair any (res/Result bool str)) (error "ERR_TEST: eb56 flush"))))
+         (be-eb56 (be-all-trap "eb56-trap" 72057594037927936 1 131072 t "eb56"))
          (r-eb56 (os-fs-mount be-eb56 m-ok16 1 nil 0 "eb56" (fsstore-domains st-bl2) nil nil nil 4096))
          (sc-eb56 (os-fs-scan-superblocks be-eb56 m-ok16))
          (rf-eb56 (os-fs-format be-eb56 m-ok16 1 u-n16 "f-eb56"))
@@ -2305,9 +2049,8 @@
          (r-dag (os-fs-mount be-mc (car (os-fs-publish-aosb be-mc w-dag sb-dag)) 1 nil 0 "dag-ok" (fsstore-domains st-mc1) nil nil nil 4096))
          ;; Create 256x64B (261 CIDs) -> delete -> remount without compaction -> create 256x64B (disjoint!) -> remount & read!
          (be-cd (os-fs-make-ram-backend 4096 1 262144))
-         (st-cd0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be-cd (os-fs-make-sim-media 262144) 1 (mk-uuid16) "cd-n")) 1 "k" nil) 3 "f" nil))
-         (st-cd1 (fsoutcome-store (os-fs-create-space st-cd0 1 "cds" 3 0 nil nil 131072 131072 16 4 6144 64)))
-         (rm-cd (os-fs-mint-root-cap st-cd1 1)) (st-cd2 (car (res/ok-val rm-cd))) (c-cd (acc/caprecord-slot-id (cdr (res/ok-val rm-cd))))
+         (rm-cd (fmt-space-root be-cd 262144 "cd-n" "k" "f" "cds" 131072 131072 16 4 6144 64))
+         (st-cd2 (car (res/ok-val rm-cd))) (c-cd (acc/caprecord-slot-id (cdr (res/ok-val rm-cd))))
          (p-256a (mk-distinct-chunks 256 0 "")) (p-256b (mk-distinct-chunks 256 256 ""))
          (o-cd1 (os-fs-create st-cd2 c-cd 3 1 1 2 0 15 0 "c256a" nil (map) p-256a))
          (o-cdd (os-fs-delete (fsoutcome-store o-cd1) c-cd 3 2 1 (fsoutcome-val o-cd1)))
@@ -2319,9 +2062,8 @@
          (rd-cd2 (if (res/ok-p rm-cdm2) (cdr (os-fs-read (car (res/ok-val rm-cdm2)) (acc/caprecord-slot-id (cdr (res/ok-val rm-cdm2))) 3 4 1 (fsoutcome-val o-cd2))) (res/Err "cdrd")))
          ;; 513 distinct 2-byte updates of one object on T1 MUST compact dead cached versions and succeed on v513!
          (be-u513 (os-fs-make-ram-backend 4096 1 262144))
-         (st-u0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be-u513 (os-fs-make-sim-media 262144) 1 (mk-uuid16) "u5-n")) 1 "k" nil) 3 "f" nil))
-         (st-u1 (fsoutcome-store (os-fs-create-space st-u0 1 "u5s" 3 0 nil nil 65536 65536 16 4 6144 4096)))
-         (rm-u (os-fs-mint-root-cap st-u1 1)) (st-u2 (car (res/ok-val rm-u))) (c-u (acc/caprecord-slot-id (cdr (res/ok-val rm-u))))
+         (rm-u (fmt-space-root be-u513 262144 "u5-n" "k" "f" "u5s" 65536 65536 16 4 6144 4096))
+         (st-u2 (car (res/ok-val rm-u))) (c-u (acc/caprecord-slot-id (cdr (res/ok-val rm-u))))
          (o-u0 (os-fs-create st-u2 c-u 3 1 1 2 0 15 0 "tiny" nil (map) "00"))
          (st-u513 (update-n-tiny (fsoutcome-store o-u0) c-u (fsoutcome-val o-u0) 1 513))
          (r-u513m (os-fs-mount be-u513 (fsstore-media st-u513) 1 nil 0 "u5-b2" (fsstore-domains st-u513) nil nil nil 4096))
@@ -2358,22 +2100,13 @@
          (mn-enc (os-fs-merkle-node-bytes (list (os-fs-leaf-cid "a"))))
          (cid-mn-enc (os-fs-merkle-node-cid mn-enc))
          (rec-eb1 (os-fs-encode-record (make-logrecord 1 1 1 1 (os-fs-encode-blob-payload cid-mn-enc 1 mn-enc))))
-         (m-eb1w ((fsbackend-write-slice be-mc) m-ck0 16384 rec-eb1))
-         (sb-eb1 (make-superblock 1 0 2 1 0 16384 114688 16384 (fx+ 16384 (len rec-eb1))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (r-eb1 (os-fs-replay-phase1 be-mc (car (os-fs-publish-aosb be-mc (car m-eb1w) sb-eb1)) 1 t))
+         (r-eb1 (os-fs-replay-phase1 be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 1 0 rec-eb1) 1 t))
          (short27 (s/repeat "E" 27))
          (rec-eb2 (os-fs-encode-record (make-logrecord 1 1 1 1 (os-fs-encode-blob-payload (os-fs-leaf-cid short27) 0 short27))))
-         (m-eb2w ((fsbackend-write-slice be-mc) m-ck0 16384 rec-eb2))
-         (sb-eb2 (make-superblock 1 0 2 1 0 16384 114688 16384 (fx+ 16384 (len rec-eb2))
-                   4096 1 (superblock-store-uuid sb-mc) (superblock-max-rec-payload sb-mc) 1))
-         (r-eb2 (os-fs-replay-phase1 be-mc (car (os-fs-publish-aosb be-mc (car m-eb2w) sb-eb2)) 1 t))
+         (r-eb2 (os-fs-replay-phase1 be-mc (pub-ckpt-img be-mc m-ck0 sb-mc 1 0 rec-eb2) 1 t))
          ;; Reserve-exhaustion emergency quarantine during os-fs-revoke-space MUST stage op_revoked=t & obj_epoch+1!
          (be-req (os-fs-make-ram-backend 4096 1 131072))
-         (st-req0 (os-fs-register-domain (os-fs-register-domain
-                    (res/ok-val (os-fs-format be-req (os-fs-make-sim-media 131072) 1 (mk-uuid16) "req")) 1 "k" nil) 3 "a" nil))
-         (st-req1 (fsoutcome-store (os-fs-create-space st-req0 1 "reqsp" 3 0 nil nil 65536 65536 16 4 6144 4096)))
-         (rm-req (os-fs-mint-root-cap st-req1 1))
+         (rm-req (fmt-space-root be-req 131072 "req" "k" "a" "reqsp" 65536 65536 16 4 6144 4096))
          (st-req2 (car (res/ok-val rm-req))) (c-req (acc/caprecord-slot-id (cdr (res/ok-val rm-req))))
          (o-req-f1 (os-fs-create st-req2 c-req 3 10 1 2 0 15 0 "f1" nil (map) (s/repeat "X" 4096)))
          (o-req-f2 (os-fs-create (fsoutcome-store o-req-f1) c-req 3 11 1 2 0 15 0 "f2" nil (map) (s/repeat "Y" 4096)))
@@ -2391,10 +2124,7 @@
          (sp-rv-eq (get (fsstore-spaces (fsoutcome-store o-rv-eq)) 1))
          ;; Stage-2 prerequisite compaction fault during os-fs-revoke-space MUST NOT stage op_revoked/obj_epoch+1!
          (be-rs2 (os-fs-make-nor-backend 4096 16 131072 t))
-         (st-rs20 (os-fs-register-domain (os-fs-register-domain
-                    (res/ok-val (os-fs-format be-rs2 (os-fs-make-sim-media 131072) 1 (mk-uuid16) "rs2")) 1 "k" nil) 3 "a" nil))
-         (st-rs21 (fsoutcome-store (os-fs-create-space st-rs20 1 "rs2sp" 3 0 nil nil 65536 65536 16 4 6144 4096)))
-         (rm-rs2 (os-fs-mint-root-cap st-rs21 1))
+         (rm-rs2 (fmt-space-root be-rs2 131072 "rs2" "k" "a" "rs2sp" 65536 65536 16 4 6144 4096))
          (st-rs22 (car (res/ok-val rm-rs2))) (c-rs2 (acc/caprecord-slot-id (cdr (res/ok-val rm-rs2))))
          (ep-rs2 (spacestate-obj-epoch (get (fsstore-spaces st-rs22) 1)))
          (st-rs2-dirty (os-fs-store-with-durable st-rs22 (fsstore-sb st-rs22)
@@ -2411,9 +2141,7 @@
                   "CRIT #4: intent-only Tx allocates monotonic IDs, blocks ONESHOT reuse & rejects stale TxHandle" ok))
          ;; Live max_snap_bytes delta enforcement: 4096B snapshotted object cannot be overwritten/deleted when max_snap_bytes=1024!
          (be-sb (os-fs-make-ram-backend 4096 1 131072))
-         (st-sb0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be-sb (os-fs-make-sim-media 131072) 1 (mk-uuid16) "sb-n")) 1 "k" nil) 3 "f" nil))
-         (st-sb1 (fsoutcome-store (os-fs-create-space st-sb0 1 "sblim" 3 0 nil nil 65536 1024 16 4 6144 4096)))
-         (rm-sb (os-fs-mint-root-cap st-sb1 1))
+         (rm-sb (fmt-space-root be-sb 131072 "sb-n" "k" "f" "sblim" 65536 1024 16 4 6144 4096))
          (st-sb2 (car (res/ok-val rm-sb))) (csb (acc/caprecord-slot-id (cdr (res/ok-val rm-sb))))
          (o-big (os-fs-create st-sb2 csb 3 1 1 2 0 15 0 "big" nil (map) (s/repeat "B" 4096)))
          (st-sb3 (fsoutcome-store (os-fs-snapshot-create (fsoutcome-store o-big) csb 3 2 1 "sn-big")))
@@ -2753,9 +2481,7 @@
          ;; 5) Plaintext mount root-cap remint (dynamic + non-leased fork PRESENT; leased fork & revoked Space EXCLUDED)
          ;;    + expired short-lived grant reclamation freeing target domain quota!
          (be-rm (os-fs-make-ram-backend 4096 1 131072))
-         (st-rmx0 (os-fs-register-domain (os-fs-register-domain
-                    (res/ok-val (os-fs-format be-rm (os-fs-make-sim-media 131072) 1 (mk-uuid16) "rm-n"))
-                    1 "kernel" nil) 3 "app" nil))
+         (st-rmx0 (fmt-doms be-rm 131072 (mk-uuid16) "rm-n" "kernel" "app"))
          (st-rmx1 (fsoutcome-store (os-fs-create-space st-rmx0 1 "dyn1" 3 0 nil nil 65536 65536 16 4 6144 4096)))
          (st-rmx2 (fsoutcome-store (os-fs-create-space st-rmx1 1 "rev2" 3 0 nil nil 65536 65536 16 4 6144 4096)))
          (rm-x1 (os-fs-mint-root-cap st-rmx2 1))
@@ -2807,9 +2533,7 @@
                   "mount remints dynamic+durable-fork roots; inclusive lease GC (20 kept, 21 GCd); leased fork 128-cap pre-check OK!" ok))
          ;; 6) Empty fork preserves inherited next_obj_id across reboot + multi-Space snapshot IDs never reused after compact+reboot!
          (be-f2 (os-fs-make-ram-backend 4096 1 131072))
-         (st-f20 (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-f2 (os-fs-make-sim-media 131072) 1 (mk-uuid16) "f2-n"))
-                   1 "kernel" nil) 3 "app" nil))
+         (st-f20 (fmt-doms be-f2 131072 (mk-uuid16) "f2-n" "kernel" "app"))
          (st-f21 (fsoutcome-store (os-fs-create-space st-f20 1 "spA" 3 0 nil nil 65536 65536 16 4 6144 4096)))
          (st-f22 (fsoutcome-store (os-fs-create-space st-f21 1 "spB" 3 0 nil nil 65536 65536 16 4 6144 4096)))
          (rm-a (os-fs-mint-root-cap st-f22 1))
@@ -2833,11 +2557,7 @@
          (ok (chk (os-fs-outcome-ok-p o-cmp) "multi-Space snapshot compaction succeeded before remount" ok))
          ;; Create -> snapshot -> delete obj -> delete snapshot -> compact MUST reclaim PolicyFloor (0 stale floors)!
          (be-pf (os-fs-make-ram-backend 4096 1 131072))
-         (st-pf0 (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-pf (os-fs-make-sim-media 131072) 1 (mk-uuid16) "pf-n"))
-                   1 "kernel" nil) 3 "app" nil))
-         (st-pf1 (fsoutcome-store (os-fs-create-space st-pf0 1 "pfsp" 3 0 nil nil 65536 65536 16 4 6144 4096)))
-         (rm-pf (os-fs-mint-root-cap st-pf1 1))
+         (rm-pf (fmt-space-root be-pf 131072 "pf-n" "kernel" "app" "pfsp" 65536 65536 16 4 6144 4096))
          (st-pf2 (car (res/ok-val rm-pf)))
          (c-pf (acc/caprecord-slot-id (cdr (res/ok-val rm-pf))))
          (o-pfo (os-fs-create st-pf2 c-pf 3 10 1 2 2 15 0 "ephem" nil (map) "v"))
@@ -3200,9 +2920,7 @@
   (let* ((ok t)
          ;; C1a: create oid=1:"notes.txt" -> snap -> delete 1 -> create oid=2:"notes.txt" -> rollback -> remount!
          (be1 (os-fs-make-ram-backend 4096 16 131072))
-         (st0 (os-fs-register-domain (os-fs-register-domain
-                (res/ok-val (os-fs-format be1 (os-fs-make-sim-media 131072) 1 (mk-uuid16) "r1-c1"))
-                1 "kernel" nil) 3 "app" nil))
+         (st0 (fmt-doms be1 131072 (mk-uuid16) "r1-c1" "kernel" "app"))
          (st1 (fsoutcome-store (os-fs-create-space st0 1 "c1sp" 3 0 nil nil 65536 32768 64 4 16384 4096)))
          (rm1 (res/ok-val (os-fs-mint-root-cap st1 1)))
          (st2 (car rm1)) (c1 (acc/caprecord-slot-id (cdr rm1)))
@@ -3221,9 +2939,7 @@
                   "R1 C1a: rollback label-reuse (PUT 1:'notes.txt' + DEL 2) remounts cleanly" ok))
          ;; C1b: label swap rollback (oid=1:'a', oid=2:'b' -> snap -> del 1, create 3:'a', del 2, create 4:'b' -> rollback -> remount!)
          (be1b (os-fs-make-ram-backend 4096 16 131072))
-         (sb0 (os-fs-register-domain (os-fs-register-domain
-                (res/ok-val (os-fs-format be1b (os-fs-make-sim-media 131072) 1 (mk-uuid16) "r1-c1b"))
-                1 "kernel" nil) 3 "app" nil))
+         (sb0 (fmt-doms be1b 131072 (mk-uuid16) "r1-c1b" "kernel" "app"))
          (sb1 (fsoutcome-store (os-fs-create-space sb0 1 "swsp" 3 0 nil nil 65536 32768 64 4 16384 4096)))
          (rmb (res/ok-val (os-fs-mint-root-cap sb1 1)))
          (sb2 (car rmb)) (cb (acc/caprecord-slot-id (cdr rmb)))
@@ -3275,13 +2991,9 @@
                   (fsbackend-open-ro be1) (fsbackend-promote-rw be1)
                   (fsbackend-read-key-block be1) (fsbackend-write-key-block be1) (fsbackend-flush be1)))
          (sc-nb (os-fs-scan-superblocks be-nb (fsstore-media st-rb)))
-         (be-sr (make-fsbackend "non-nor-short-read" 4096 16 131072 nil t
+         (be-sr (be-with-read be1 "non-nor-short-read" 4096 16 131072 nil
                   (lambda ((st any) (off i64) (n i64)) -> (res/Result str str)
-                    (if (fx= n 4096) (res/Ok "short") ((fsbackend-read-slice be1) st off n)))
-                  (fsbackend-write-slice be1) (fsbackend-erase-block be1) (fsbackend-is-range-blank be1)
-                  (fsbackend-range-maybe-torn be1) (fsbackend-range-pending-erase be1)
-                  (fsbackend-open-ro be1) (fsbackend-promote-rw be1)
-                  (fsbackend-read-key-block be1) (fsbackend-write-key-block be1) (fsbackend-flush be1)))
+                    (if (fx= n 4096) (res/Ok "short") ((fsbackend-read-slice be1) st off n)))))
          (sc-sr (os-fs-scan-superblocks be-sr (fsstore-media st-rb)))
          (ok (chk (and (fx= (mountscanresult-row sc-nb) (FS-ROW-FALLBACK-QUARANTINE))
                        (fx= (mountscanresult-row sc-sr) (FS-ROW-CLEAN)))
@@ -3290,9 +3002,7 @@
          ;; > mpl=16,384): at c0 = le - 16384, pre-fix 6933d89 prosp-ub-blks underestimates (8 < 9 / 10 < 11) and fails,
          ;; while the wrap-aware formula stays sound (12 >= 9 / 14 >= 11) across all wrap-adjacent offsets!
          (be-wc (os-fs-make-ram-backend 4096 16 131072))
-         (swc0 (os-fs-register-domain (os-fs-register-domain
-                 (res/ok-val (os-fs-format be-wc (os-fs-make-sim-media 131072) 1 (mk-uuid16) "r1-wc"))
-                 1 "kernel" nil) 3 "app" nil))
+         (swc0 (fmt-doms be-wc 131072 (mk-uuid16) "r1-wc" "kernel" "app"))
          (swc1 (fsoutcome-store (os-fs-create-space swc0 1 "wcsp" 3 0 nil nil 65536 32768 128 4 16896 4096)))
          (rmwc (res/ok-val (os-fs-mint-root-cap swc1 1)))
          (swc2 (fill-ckpt-objs (car rmwc) (acc/caprecord-slot-id (cdr rmwc)) 0 60))
@@ -3303,9 +3013,7 @@
          ;; H1b: tight 22-block T1 ring (max_ckpt=3,072B; fast-skip active up to ~45% occupancy) driving 55 creates/deletes/snaps
          ;; across compaction and ring wrap with zero silent fallbacks, zero ERR_QUOTA, zero quarantine, and remount parity.
          (be-tw (os-fs-make-ram-backend 4096 16 106496))
-         (stw0 (os-fs-register-domain (os-fs-register-domain
-                 (res/ok-val (os-fs-format be-tw (os-fs-make-sim-media 106496) 1 (mk-uuid16) "r1-tw"))
-                 1 "kernel" nil) 3 "app" nil))
+         (stw0 (fmt-doms be-tw 106496 (mk-uuid16) "r1-tw" "kernel" "app"))
          (stw1 (fsoutcome-store (os-fs-create-space stw0 1 "twsp" 3 0 nil nil 32768 16384 64 4 3072 4096)))
          (rmw (res/ok-val (os-fs-mint-root-cap stw1 1)))
          (tw-res (tight-wrap-loop (car rmw) (acc/caprecord-slot-id (cdr rmw)) 0 55 nil))
@@ -3317,9 +3025,7 @@
                   "R1 H1: prosp-ub-blks >= exact across le-16384 wrap boundary & tight 22-block T1 ring wrap compaction" ok))
          ;; Adversarial cache-busting, differential, H1/H2/M1-M5 & Part-B regressions (per-finding chk calls):
          (be-ac (os-fs-make-ram-backend 4096 16 131072))
-         (st-ac0 (os-fs-register-domain (os-fs-register-domain
-                   (res/ok-val (os-fs-format be-ac (os-fs-make-sim-media 131072) 1 (mk-uuid16) "ac-bust"))
-                   1 "kernel" nil) 3 "app" nil))
+         (st-ac0 (fmt-doms be-ac 131072 (mk-uuid16) "ac-bust" "kernel" "app"))
          (st-ac1 (fsoutcome-store (os-fs-create-space st-ac0 1 "acsp" 3 0 nil nil 65536 32768 32 4 8192 4096)))
          (rmac (res/ok-val (os-fs-mint-root-cap st-ac1 1)))
          (st-ac2 (fsoutcome-store (os-fs-create (car rmac) (acc/caprecord-slot-id (cdr rmac)) 3 10 1 2 0 1 0 "a" nil (map) "payload")))
@@ -3705,7 +3411,7 @@
 ;; Commit 2 DELs oid=1 & oid=2 so end-of-mount state is valid and ONLY per-record replay floors catches Commit 1.
 (def- check-multi-op-replay-floors ((bad-idx i64)) -> bool
   (let* ((be (os-fs-make-ram-backend 4096 16 131072))
-         (st0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be (os-fs-make-sim-media 131072) 1 (mk-uuid16) "rf-b")) 1 "kernel" nil) 3 "app" nil))
+         (st0 (fmt-doms be 131072 (mk-uuid16) "rf-b" "kernel" "app"))
          (st1 (fsoutcome-store (os-fs-create-space st0 1 "rfsp" 3 1 nil nil 65536 32768 64 4 12288 4096)))
          (sp0 (get (fsstore-spaces st1) 1))
          (p1 "ok1") (p2 "ok2") (c1 (os-fs-leaf-cid p1)) (c2 (os-fs-leaf-cid p2))
@@ -3776,7 +3482,7 @@
          (trie-ok (and golden-ok leaf-del-ok (car r-del) (equal (entriestrie-h (cdr (cdr r-del))) (os-fs-empty-trie-cid))))
          ;; 4. Live create/update/supervisor-seal/delete/erase + SnapCache + fast-log flush + bulk/inc tx-commit + remount!
          (be (os-fs-make-nor-backend 4096 16 131072 t))
-         (st0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be (os-fs-make-sim-media 131072) 1 (mk-uuid16) "inc-b")) 1 "kernel" nil) 3 "app" nil))
+         (st0 (fmt-doms be 131072 (mk-uuid16) "inc-b" "kernel" "app"))
          (st1 (fsoutcome-store (os-fs-create-space st0 1 "inc" 3 0 nil nil 65536 32768 64 4 12288 4096)))
          (rmc (os-fs-mint-root-cap st1 1)) (st2 (car (res/ok-val rmc))) (cs (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
          (rds (os-fs-cap-derive st2 cs 3 9 (acc/make-caprecord 0 0 0 0 0 0 1 0 3 1 "" 1 1 1 1 63 4095 63 7 0 3 "" 0 t) 0))
@@ -3835,9 +3541,8 @@
                 (res/ok-p (os-fs-mount be (fsstore-media (fsoutcome-store o-stale)) 1 nil 0 "sc-r" (fsstore-domains (fsoutcome-store o-stale)) nil nil nil 4096))))
          ;; 6. Tight max_ckpt_bytes right around os-fs-seal (subtracting old wire length accurately) + 5 overwrites!
          (be-t (os-fs-make-nor-backend 4096 16 131072 t))
-         (st-t0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be-t (os-fs-make-sim-media 131072) 1 (mk-uuid16) "el-b")) 1 "kernel" nil) 3 "app" nil))
-         (st-t1 (fsoutcome-store (os-fs-create-space st-t0 1 "tight" 3 0 nil nil 65536 0 16 4 560 4096)))
-         (rm-t (os-fs-mint-root-cap st-t1 1)) (st-t2 (car (res/ok-val rm-t))) (cs-t (acc/caprecord-slot-id (cdr (res/ok-val rm-t))))
+         (rm-t (fmt-space-root be-t 131072 "el-b" "kernel" "app" "tight" 65536 0 16 4 560 4096))
+         (st-t2 (car (res/ok-val rm-t))) (cs-t (acc/caprecord-slot-id (cdr (res/ok-val rm-t))))
          (rd-ts (os-fs-cap-derive st-t2 cs-t 3 9 (acc/make-caprecord 0 0 0 0 0 0 1 0 3 1 "" 1 1 1 1 63 4095 63 7 0 3 "" 0 t) 0))
          (st-t2s (car (res/ok-val rd-ts))) (cs-tsup (acc/caprecord-slot-id (cdr (res/ok-val rd-ts))))
          (ot0 (fsoutcome-store (os-fs-create st-t2s cs-t 3 200 1 1 0 1 0 "" nil (map) "v0")))
@@ -3862,7 +3567,7 @@
                 (equal (os-fs-sort-i64 (list 30 10 50 20 40 60 5)) (list 5 10 20 30 40 50 60))
                 (equal (os-fs-sort-i64 (list 9 8 7 6 5 4 3 2 1)) (list 1 2 3 4 5 6 7 8 9))))
          (be-r (os-fs-make-nor-backend 4096 16 131072 t))
-         (sr0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be-r (os-fs-make-sim-media 131072) 1 (mk-uuid16) "rb-b")) 1 "kernel" nil) 3 "app" nil))
+         (sr0 (fmt-doms be-r 131072 (mk-uuid16) "rb-b" "kernel" "app"))
          (sr1 (fsoutcome-store (os-fs-create-space sr0 1 "rbsp" 3 0 nil nil 65536 32768 64 4 12288 4096)))
          (rmr (os-fs-mint-root-cap sr1 1)) (sr2 (car (res/ok-val rmr))) (cr (acc/caprecord-slot-id (cdr (res/ok-val rmr))))
          (rc1 (os-fs-create sr2 cr 3 10 1 1 0 1 0 "o1" nil (map) "v1"))
@@ -3937,7 +3642,7 @@
   (if (fx> i n) st (t1-mk-objs (fsoutcome-store (os-fs-create st cs 3 (fx+ 200 i) 1 1 0 1 0 (cat "o" (str i)) nil (map) "x")) cs (fx+ i 1) n)))
 ;; Pin tier-1 64-vs-65 live-object snapshot cap (64 OK, 65 ERR_QUOTA: exceeded, clean writable remount with 65 objs & 1 snap).
 (def- check-t1-snap-cap-64 () -> bool
-  (let* ((be (os-fs-make-nor-backend 4096 16 131072 t)) (st0 (os-fs-register-domain (os-fs-register-domain (res/ok-val (os-fs-format be (os-fs-make-sim-media 131072) 1 (mk-uuid16) "c64")) 1 "kernel" nil) 3 "app" nil))
+  (let* ((be (os-fs-make-nor-backend 4096 16 131072 t)) (st0 (fmt-doms be 131072 (mk-uuid16) "c64" "kernel" "app"))
          (rmc (os-fs-mint-root-cap (fsoutcome-store (os-fs-create-space st0 1 "cap" 3 0 nil nil 65536 32768 80 4 28672 4096)) 1))
          (cs (acc/caprecord-slot-id (cdr (res/ok-val rmc)))) (sn64 (os-fs-snapshot-create (t1-mk-objs (car (res/ok-val rmc)) cs 1 64) cs 3 300 1 "s64"))
          (st65 (fsoutcome-store (os-fs-create (fsoutcome-store sn64) cs 3 301 1 1 0 1 0 "o65" nil (map) "x"))) (sn65 (os-fs-snapshot-create st65 cs 3 302 1 "s65"))
