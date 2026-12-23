@@ -1,0 +1,76 @@
+;;; AlienDB Mobile Typed Alien-S POSIX storage adapter leaf (`ext/db_mobile/core/adm_store_posix_leaf_s.aln`).
+;;; Compiled via `build/alien --alien-s --hidden --out-obj` for Linux/Android x86-64+AArch64 and Apple Mach-O64
+;;; (iOS, iOS Simulator, macOS) with zero GC, zero runtime init, zero undefined symbols, and hidden visibility.
+;;; Retires the section 5 ancestry barrier path walk and the edition-delete directory batch filter from
+;;; ext/db_mobile/core/adm_store_posix.c; the syscalls (open, fsync, getdents64/readdir, unlinkat) stay in C.
+;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
+
+;; Batch geometry shared with delete_edition_contents_except_depth: 64 rows x 256 bytes (NUL-terminated names).
+(def- adm_sp_s_batch_rows () -> i64 (return 64))
+
+;; Row stride in bytes for the delete batch; names must be strictly shorter than this to fit with a NUL.
+(def- adm_sp_s_batch_stride () -> i64 (return 256))
+
+;; Return 1 iff a[0..n) equals all of b (same length, byte-for-byte), else 0; n is clamped by both lengths.
+(def- adm_sp_s_prefix_eq ((a (slice u8)) (n i64) (b (slice u8))) -> i64
+  (let ((bl i64 (len b)))
+    (if (or (< n 0) (!= n bl) (> n (len a))) (return 0))
+    (let ((i i64 0))
+      (while (< i n)
+        (if (!= (at a i) (at b i)) (return 0))
+        (set! i (+ i 1)))
+      (return 1))))
+
+;; Truncate cur[0..n) to its parent directory (last '/', keeping "/" for top-level) and NUL-terminate it.
+;; Returns the new length, or 0 when cur has no '/' (no parent to flush).
+(def- adm_sp_s_parent_into ((cur (slice u8 mut)) (n i64)) -> i64
+  (if (or (<= n 0) (>= n (len cur))) (return 0))
+  (let ((i i64 (- n 1)))
+    (while (>= i 0)
+      (if (= (at cur i) 47)
+        (let ((nl i64 (if (= i 0) 1 i)))
+          (put! cur nl 0)
+          (return nl)))
+      (set! i (- i 1)))
+    (return 0)))
+
+;; Section 5 ancestry barrier walk over cur (caller buffer, NUL-terminated on success).
+;; clen < 0 seeds cur from root and steps to its parent; clen >= 0 advances past the just-flushed cur[0..clen).
+;; Returns the next ancestor length to flush (> 0), 0 when the walk reached the container, "/", or a path with
+;; no parent (nothing left to flush), or -1 on NULL/oversized/inconsistent arguments (fail closed).
+(def adm_sp_s_ancestry_step ((cur (slice u8 mut)) (clen i64) (root (slice u8)) (cont (slice u8))) -> i64
+  (if (or (slice-null? cur) (slice-null? root)) (return -1))
+  (let ((cap i64 (len cur)) (rl i64 (len root)) (cl i64 (len cont)))
+    (if (or (< cap 2) (< rl 1) (>= rl cap) (< cl 0) (>= cl cap)) (return -1))
+    (if (and (> cl 0) (slice-null? cont)) (return -1))
+    (if (< clen 0)
+      (progn
+        (if (and (> cl 0) (= (call-leaf adm_sp_s_prefix_eq root rl cont) 1)) (return 0))
+        (let ((i i64 0))
+          (while (< i rl) (put! cur i (at root i)) (set! i (+ i 1))))
+        (put! cur rl 0)
+        (return (call-leaf adm_sp_s_parent_into cur rl))))
+    (if (>= clen cap) (return -1))
+    (if (= cl 0) (return 0))
+    (if (= (call-leaf adm_sp_s_prefix_eq cur clen cont) 1) (return 0))
+    (if (and (= clen 1) (= (at cur 0) 47)) (return 0))
+    (return (call-leaf adm_sp_s_parent_into cur clen))))
+
+;; Append directory entry dname as row cnt of the 64 x 256 delete batch unless it is ".", "..", or keep
+;; (keep may be NULL/empty for "keep nothing"). Returns the new row count (cnt when skipped, cnt+1 when
+;; appended), -4 when dname does not fit a 256-byte row (caller maps to ADM_ERR_CORRUPT), or -2 on
+;; NULL/undersized/out-of-range arguments (fail closed).
+(def adm_sp_s_batch_push ((batch (slice u8 mut)) (cnt i64) (dname (slice u8)) (keep (slice u8))) -> i64
+  (if (or (slice-null? batch) (slice-null? dname)) (return -2))
+  (let ((rows i64 (call-leaf adm_sp_s_batch_rows)) (stride i64 (call-leaf adm_sp_s_batch_stride))
+        (n i64 (len dname)) (kl i64 (len keep)))
+    (if (or (< (len batch) (* rows stride)) (< cnt 0) (>= cnt rows) (<= n 0) (< kl 0)) (return -2))
+    (if (and (> kl 0) (slice-null? keep)) (return -2))
+    (if (and (= n 1) (= (at dname 0) 46)) (return cnt))
+    (if (and (= n 2) (= (at dname 0) 46) (= (at dname 1) 46)) (return cnt))
+    (if (and (> kl 0) (= (call-leaf adm_sp_s_prefix_eq dname n keep) 1)) (return cnt))
+    (if (>= n stride) (return -4))
+    (let ((base i64 (* cnt stride)) (i i64 0))
+      (while (< i n) (put! batch (+ base i) (at dname i)) (set! i (+ i 1)))
+      (put! batch (+ base n) 0)
+      (return (+ cnt 1)))))
