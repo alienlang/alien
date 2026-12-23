@@ -614,6 +614,12 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
       (continue))
     ))
 
+;; Emit a tag-2 local DOWN decode check for `sym` (2-value return when `mv-p` is truthy), elided under acr-no-monitors.
+(def- xa-acr-rt-decode-down-form (sym mv-p)
+  `(impl (acr-no-monitors (progn))
+     (portable (if (== (and ,sym 7) 2)
+                 ,(if mv-p `(ret (call "rt_acr_decode_local_down" ,sym) 1) `(ret (call "rt_acr_decode_local_down" ,sym)))))))
+
 ;; Build the lock-free private mailbox batch pop (4 KiB immediate page or odd-tagged glane chain).
 (def- xa-acr-rt-abi-mailbox-pop-batch ()
   `(progn
@@ -642,7 +648,7 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
              (let ((vc val (if (== p_car 6) (true) (i64->val p_car)))
                    (vd val (if (== p_cdr 6) (true) (i64->val p_cdr))))
                (ret (call "rt_b_cons" vc vd) 1)))
-           (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
+           ,(xa-acr-rt-decode-down-form 'word t)
            (ret (if (== word 6) (true) (i64->val word)) 1))))))
 
 ;; Emit the non-parking wire-decode unwind helper for detached ACR mailbox nodes.
@@ -681,7 +687,7 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                   (let ((word i64 (xor hw 3)))
                     (store-rel i64 (i64->ptr (+ tc0 122960)) 0 0)
                     (if (== (and word 7) 0) (ret (i64->val word) 1))
-                    (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
+                    ,(xa-acr-rt-decode-down-form 'word t)
                     (ret (if (== word 6) (true) (i64->val word)) 1)))))
             ;; Private batch (act+232, free once spawn args are decoded): drained first, lock-free.
             ,(xa-acr-rt-abi-mailbox-pop-batch)
@@ -719,7 +725,7 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                         (store i64 (i64->ptr act) 168
                           (- (load i64 (i64->ptr act) 168) (if (== (and word 7) 2) 4294967296 1)))
                         (store-rel i64 (i64->ptr mlk) 0 0)
-                        (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
+                        ,(xa-acr-rt-decode-down-form 'word t)
                         (ret (if (== word 6) (true) (i64->val word)) 1))))
                   (set! m (load i64 (i64->ptr act) 72))
                   (if (!= m 0)
@@ -772,7 +778,7 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                             (let ((vc val (if (== p_car 6) (true) (i64->val p_car)))
                                   (vd val (if (== p_cdr 6) (true) (i64->val p_cdr))))
                               (ret (call "rt_b_cons" vc vd) 1)))
-                          (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
+                          ,(xa-acr-rt-decode-down-form 'word t)
                           (ret (if (== word 6) (true) (i64->val word)) 1))))
                     (if (!= is_green 0)
                       (let ((gh i64 (load-acq i64 (i64->ptr act) 152)))
@@ -792,7 +798,7 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                                     (if (> cnt 1) (store-rel i64 (i64->ptr act) 224 0)))
                                   (call-void "rt_acr_mlane_ret_one" f)
                                   (if (== (and word 7) 0) (ret (i64->val word) 1))
-                                  (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
+                                  ,(xa-acr-rt-decode-down-form 'word t)
                                   (ret (if (== word 6) (true) (i64->val word)) 1)))
                               (if (> cnt 1) (store-rel i64 (i64->ptr act) 224 0))
                               (continue)))))
@@ -833,13 +839,18 @@ data\"acr_d_msg_ref_ovf\"))(ret(nil))))"))
     ;; spawn-link (lnk = the linking parent's descriptor) takes both link nodes before the descriptor with the
     ;; non-raising allocator, so an allocation failure unwinds through the same rollback (live count, stack/TC region,
     ;; capture, argument message) and then raises out of memory, never leaving an unlinked child behind.
-    (let* ((ln1 i64 (if (and (!= lnk 0) (>= cap_b 0)) (call "rt_acr_mon_node_try") 0))
-           (ln2 i64 (if (!= ln1 0) (call "rt_acr_mon_node_try") 0))
-           (act i64 (if (or (< cap_b 0) (and (!= lnk 0) (== ln2 0))) 0 (call "rt_acr_desc_alloc"))))
+    (let ((ln1 i64 0) (ln2 i64 0) (act i64 0))
+      (impl (acr-no-spawn-link (if (>= cap_b 0) (set! act (call "rt_acr_desc_alloc"))))
+        (portable
+          (if (and (!= lnk 0) (>= cap_b 0)) (set! ln1 (call "rt_acr_mon_node_try")))
+          (if (!= ln1 0) (set! ln2 (call "rt_acr_mon_node_try")))
+          (if (and (>= cap_b 0) (or (== lnk 0) (!= ln2 0))) (set! act (call "rt_acr_desc_alloc")))))
       (if (== act 0)
         (progn
-          (if (!= ln1 0) (call-void "rt_w2p_mon_free" ln1))
-          (if (!= ln2 0) (call-void "rt_w2p_mon_free" ln2))
+          (impl (acr-no-spawn-link (progn))
+            (portable
+              (if (!= ln1 0) (call-void "rt_w2p_mon_free" ln1))
+              (if (!= ln2 0) (call-void "rt_w2p_mon_free" ln2))))
           ;; A slab actor without a spawn-time TC owns no registrations yet.
           (if (!= tc 0)
             (progn
@@ -870,18 +881,21 @@ data\"acr_d_msg_ref_ovf\"))(ret(nil))))"))
         )
       ;; spawn-link: install both link halves before the child is published or runnable, so it can never be seen (or
       ;; outlive) a parent it is not yet linked to.
-      (if (!= lnk 0) (call-void "rt_acr_spawn_link_install" lnk act ln1 ln2))
+      (impl (acr-no-spawn-link (progn))
+        (portable (if (!= lnk 0) (call-void "rt_acr_spawn_link_install" lnk act ln1 ln2))))
       ;; Commit point: publish (rt_acr_publish_actor: the id is checked and inserted under the actor-table bucket lock,
       ;; retried with a fresh id after a wrap). When publication is impossible (no table, no free id), the links are
       ;; undone and everything is rolled back before raising; the child never ran and was never visible.
       (let ((fl i64 (call "rt_acr_publish_actor" act (- (val->i64 pid_val) 5))))
         (if (== fl 0)
           (progn
-            (if (!= lnk 0)
-              (call-void "rt_acr_spawn_link_undo" lnk act)
-              (progn
-                (if (!= ln1 0) (call-void "rt_w2p_mon_free" ln1))
-                (if (!= ln2 0) (call-void "rt_w2p_mon_free" ln2))))
+            (impl (acr-no-spawn-link (progn))
+              (portable
+                (if (!= lnk 0)
+                  (call-void "rt_acr_spawn_link_undo" lnk act)
+                  (progn
+                    (if (!= ln1 0) (call-void "rt_w2p_mon_free" ln1))
+                    (if (!= ln2 0) (call-void "rt_w2p_mon_free" ln2))))))
             (store-rel i64 (i64->ptr act) 88 0) (store i64 (i64->ptr act) 112 0)
             (call-void "rt_acr_desc_release" act)
             (if (!= tc 0)
@@ -1285,7 +1299,7 @@ dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret m
                   (let ((word i64 (xor hw 3)))
                     (store-rel i64 (i64->ptr (+ tc 122960)) 0 0)
                     (if (== (and word 7) 0) (ret (i64->val word)))
-                    (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word)))
+                    ,(xa-acr-rt-decode-down-form 'word nil)
                     (ret (if (== word 6) (true) (i64->val word))))))
               (if (!= (load i64 (i64->ptr act) 232) 0) (tailcall "rt_acr_recv_pbatch"))
               (if (<= (load i64 (i64->ptr (sym-addr "acr_tc_attached")) 0)
@@ -1306,7 +1320,7 @@ dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret m
                         (store i64 (i64->ptr act) 168
                           (- (load i64 (i64->ptr act) 168) (if (== (and word 7) 2) 4294967296 1)))
                         (store-rel i64 (i64->ptr mlk) 0 0)
-                        (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word)))
+                        ,(xa-acr-rt-decode-down-form 'word nil)
                         (ret (if (== word 6) (true) (i64->val word))))))
                   ;; Armed glane actors decline the 1:1 direct handoff and handle Dekker park/drain in rt_acr_recv_slow.
                   (if (and (!= (load-acq i64 (i64->ptr (sym-addr "acr_glane_any")) 0) 0)
@@ -1348,7 +1362,7 @@ dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret m
                                                   (let ((word2 i64 (xor hw2 3)))
                                                     (store-rel i64 (i64->ptr (+ tc2 122960)) 0 0)
                                                     (if (== (and word2 7) 0) (ret (i64->val word2)))
-                                                    (if (== (and word2 7) 2) (ret (call "rt_acr_decode_local_down" word2)))
+                                                    ,(xa-acr-rt-decode-down-form 'word2 nil)
                                                     (ret (if (== word2 6) (true) (i64->val word2))))))))
                                           (tailcall "rt_acr_recv_slow"))
                                         (store-rel i64 (i64->ptr w) 80 next)))
