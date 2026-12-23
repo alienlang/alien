@@ -2,10 +2,10 @@
 ;;; tests/db_mobile/playground_pages_test.aln -- End-to-end test wrapper for the AlienDB Mobile Web Playground
 ;;; Builds and verifies the /db-mobile/ Pages bundle via examples/db_mobile/playground/publish_pages.aln,
 ;;; runs the Pure-Alien native playground_core_suite.aln and playground_ctrl_suite.aln (boot plan) over the pg_*.aln
-;;; core modules, negative stray-file and symlink-refusal security checks, executes e2e_test.mjs under Node, and
-;;; runs the Pure-Alien E2E scenario program (buildTree refusals, integrity, bridge, C-ABI, OPFS, all live panels,
-;;; search races, reopen, coalescing, lane exhaustion, Worker fallback, and seal races) on
-;;; tests/web/desktop_e2e_shim.mjs.
+;;; core modules, negative stray-file and symlink-refusal security checks, and two Pure-Alien E2E step programs on
+;;; tests/web/desktop_e2e_shim.mjs: the instrumented one (faulty cores and the core-scripted fake-DOM UI) and the
+;;; scenario one (buildTree refusals, integrity, bridge, C-ABI, OPFS, all live panels, search races, reopen,
+;;; coalescing, lane exhaustion, Worker fallback, and seal races).
 ;;; With DB_MOBILE_NO_WASM=1 only the native core suites run (the rest prints [SKIP]); prints 0 on pass, 1 on fail.
 
 (import sh :as sh)
@@ -72,16 +72,6 @@
 (def- run-core-suite ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((rc (run-pure-suite root "playground_core_suite")))
     (if (fx= rc 0) (run-pure-suite root "playground_ctrl_suite") rc)))
-
-;; Run the Node.js E2E test suite standalone against the built bundle in wd (no DBM_WEB_CODEC_WASM override).
-(def- run-node-e2e ((root str) (node str) (wd str)) -> i64 (!io !exec !try)
-  (let* ((e2e (sh/path-join root "examples/db_mobile/playground/e2e_test.mjs"))
-         (r (sh/exec-cmd (list node e2e wd) "")))
-    (if (not (equal (at r 1) "")) (print (s/rstrip-nl (at r 1))) 0)
-    (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)
-    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] AlienDB Mobile Playground E2E"))
-      0
-      (progn (print-err "[FAIL] playground_pages_test: Node E2E suite failed") 1))))
 
 ;; Verify publish_pages.aln --check-only rejects a bundle containing any stray file.
 (def- test-rejects-stray-file ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -305,7 +295,7 @@
     (if (fx= c1 0) (test-rejects-tampered-wasm root wd "web_codec.wasm") c1)))
 
 ;; ---- Pure-Alien E2E scenarios on the shared tests/web/desktop_e2e_shim.mjs step runner ----
-;; Ported from e2e_test.mjs: fail-closed integrity, the core bridge and C-ABI, the in-memory OPFS provider, all live
+;; Fail-closed integrity, the core bridge and C-ABI, the in-memory OPFS provider, all live
 ;; panels (BM25 chips, vector / hybrid modes, UTF-8 rejection, sync coalescing, pagination, PK lanes, pause /
 ;; resume, 10k scaling, bench bounds), non-destructive reopen + reset, and scale coalescing. Steps are JSON arrays
 ;; built here; every assertion (and the 140 KiB embedding reference vector) is computed natively below.
@@ -1342,7 +1332,588 @@
              (if (null o) 0 (print-err (clip (at r 1) 4000)))
              1))))
 
-;; CLI entrypoint: run publish_pages.aln + Node E2E + security regression checks in temp dirs.
+;; ---- Instrumented scenarios: faulty cores (hooked WebAssembly.Instance) and the core-scripted fake-DOM UI ----
+
+;; Expression invoking key k of target expression tgt over raw JSON args expression args (k "" calls tgt itself).
+(def- invk-x ((tgt str) (k str) (args str)) -> str
+  (ex "invoke" (ja (list tgt (if (equal k "") "{\"$undef\":1}" (jq k)) args))))
+
+;; Expression invoking key k of target expression tgt with raw JSON args (k "" calls tgt itself).
+(def- invk ((tgt str) (k str) (args (list str))) -> str
+  (invk-x tgt k (ja args)))
+
+;; Expression applying binary step-runner operator k to raw JSON operands a and b.
+(def- ex2 ((k str) (a str) (b str)) -> str
+  (ex k (ja (list a b))))
+
+;; Expression reading property path props from the value of raw JSON expression head.
+(def- rfx ((head str) (props (list str))) -> str
+  (cat "{\"$r\":" (ja (cons head (jqs props nil))) "}"))
+
+;; Step: set property k of the object at env path p to raw JSON value v.
+(def- set-at ((p (list str)) (k str) (v str)) -> str
+  (st "set" (list (ja (jqs p nil)) (jq k) v)))
+
+;; Step: run raw JSON steps body when expression c holds.
+(def- when-do ((c str) (body (list str))) -> str
+  (st "if" (list c (ja body))))
+
+;; Step: return x from the enclosing callback when expression c holds.
+(def- ret-if ((c str) (x str)) -> str
+  (when-do c (list (st "return" (list x)))))
+
+;; Step: bump numeric property k of env object o by raw JSON delta d.
+(def- bump ((o str) (k str) (d str)) -> str
+  (st "ignore" (list (ex "propInc" (ja (list (rf (list o)) (jq k) d))))))
+
+;; Expression: the code of try result tv when it threw a bundle AlienDBError (instanceof-checked via alien-code, else
+;; "not-alien-db-error"), or its raw message when msg.
+(def- raw-of ((tv str) (msg bool)) -> str
+  (if msg (rf-opt (list tv "raw" "message") t) (alien-code tv)))
+
+;; Step: call fn without awaiting it, so only a synchronous throw is caught into as (a returned Promise is ok).
+(def- s-try-sync ((as str) (fn (list str)) (args (list str))) -> str
+  (st "sync" (list (ja (list (s-try as fn args))))))
+
+;; Steps: call fn without awaiting it (as <as>0), then await the value it returned, binding {ok, v} or the caught
+;; rejection to as.
+(def- s-try-async ((as str) (fn (list str)) (args (list str))) -> (list str)
+  (list (s-try-sync (cat as "0") fn args) (st "try_await" (list (jq as) (rf-opt (list (cat as "0") "v") t)))))
+
+;; Expression: true when the s-try-async call as returned a real Promise instead of throwing synchronously.
+(def- promise-p ((as str)) -> str
+  (let ((v (rf-opt (list (cat as "0") "v") t)))
+    (ex "and" (ja (list (rf (list (cat as "0") "ok")) (ex "instof" (ja (list v (rf (list "global" "Promise"))))))))))
+
+;; Expression: true when faulty-core hook mode seen.mode is m and expression c holds.
+(def- mode-and ((m str) (c str)) -> str
+  (ex "and" (ja (list (ex2 "eq" (rf (list "seen" "mode")) (jq m)) c))))
+
+;; Expression: a real alloc of n bytes on the raw core exports e, as a Number.
+(def- raw-alloc ((n str)) -> str
+  (ex "num" (invk (rf (list "e")) "alien_wasm_alloc" (list n))))
+
+;; Faulty alien_wasm_alloc hook keyed by seen.mode: in (record the 128 KiB scratch input span), big (spans over
+;; 256 KiB alias seen.bad), tmp (over 1 MB fail, over 128 KiB alias seen.bad), same (one shared 1 MiB block).
+(def- faulty-alloc () -> str
+  (let ((n (rf (list "n")))
+        (bad (rf (list "seen" "bad"))))
+    (cb nil (list "n")
+        (list (when-do (mode-and "in" (ex2 "eq" n "131072"))
+                       (list (set-at (list "seen") "inPtr" (raw-alloc n))
+                             (st "return" (list (rf (list "seen" "inPtr"))))))
+              (ret-if (mode-and "big" (ex2 "gt" n "262144")) bad) (ret-if (mode-and "tmp" (ex2 "gt" n "1000000")) "0")
+              (ret-if (mode-and "tmp" (ex2 "gt" n "131072")) bad)
+              (when-do (mode-and "same" (ex2 "eq" (rf (list "seen" "scratch")) "0"))
+                       (list (set-at (list "seen") "scratch" (raw-alloc "1048576"))))
+              (ret-if (mode-and "same" "true") (rf (list "seen" "scratch"))))
+        (raw-alloc n) nil)))
+
+;; Faulty alien_wasm_free hook: frees of seen.bad are only counted; all others reach the real allocator.
+(def- faulty-free () -> str
+  (cb nil (list "p" "n")
+      (list (when-do (ex2 "eq" (rf (list "p")) (rf (list "seen" "bad")))
+                     (list (bump "seen" "frees" "1") (st "return" (list "null")))))
+      (invk (rf (list "e")) "alien_wasm_free" (list (rf (list "p")) (rf (list "n")))) nil))
+
+;; Faulty pg_step_json hook: writes the scripted reply seen.out (when non-null) into the output span instead.
+(def- faulty-step () -> str
+  (let ((span (ja (list (rf (list "e" "memory" "buffer")) (rf (list "o")) (rf (list "cap"))))))
+    (cb nil (list "i" "n" "o" "cap")
+        (list (when-do (ex2 "ne" (rf (list "seen" "out")) "null")
+                       (list (st "new" (list (jq "te") (ja (list (jq "TextEncoder"))) "[]"))
+                             (st "new" (list (jq "u") (ja (list (jq "Uint8Array"))) span))
+                             (s-call "w" (list "te" "encodeInto") (list (rf (list "seen" "out")) (rf (list "u"))))
+                             (st "return" (list (rf (list "w" "written")))))))
+        (invk-x (rf (list "e")) "pg_step_json" (rf (list "$args"))) nil)))
+
+;; WebAssembly.Instance stand-in for the faulty-core scenarios: a real instance (raw exports kept as seen.e) whose
+;; exports carry the alloc / free / view-count / scripted-step hooks.
+(def- faulty-instance () -> str
+  (let ((view (cb nil nil (list (bump "seen" "renders" "1")) (invk-x (rf (list "e")) "pg_view_json" (rf (list "$args")))
+                  nil)))
+    (cb nil (list "m" "i")
+        (list (st "new" (list (jq "inst") (ja (list (jq "RI"))) (ja (list (rf (list "m")) (rf (list "i"))))))
+              (st "let" (list (jq "e") (rf (list "inst" "exports")))) (set-at (list "seen") "e" (rf (list "e")))
+              (st "def_prop"
+                  (list (ja (list (jq "inst"))) (jq "exports")
+                        (ex "spread"
+                            (ja (list (rf (list "e"))
+                                      (cat "{\"alien_wasm_alloc\":" (faulty-alloc) ",\"alien_wasm_free\":" (faulty-free)
+                                           ",\"pg_view_json\":" view ",\"pg_step_json\":" (faulty-step) "}")))))))
+        (rf (list "inst")) nil)))
+
+;; Raw JSON args of a fresh Uint8Array over the 16 poisoned bytes at seen.bad of the latest core's memory.
+(def- bad-span () -> str
+  (ja (list (rf (list "seen" "e" "memory" "buffer")) (rf (list "seen" "bad")) "16")))
+
+;; Steps: re-instantiate the core recording its scratch input span, aim seen.bad at expression bad ("alloc" for a
+;; fresh 16 MiB block), switch the alloc hook to mode, and poison the 16 bytes at seen.bad with 0xa5.
+(def- alias-setup ((bad str) (mode str)) -> (list str)
+  (list (set-at (list "seen") "mode" (jq "in")) (s-call "" (list "app" "initPlaygroundCore") (list (rf (list "core"))))
+        (if (equal bad "alloc")
+          (s-call "bb" (list "seen" "e" "alien_wasm_alloc") (list "16777216"))
+          (st "let" (list (jq "bb") bad)))
+        (set-at (list "seen") "bad" (ex "num" (rf (list "bb")))) (set-at (list "seen") "mode" (jq mode))
+        (st "new" (list (jq "sp") (ja (list (jq "Uint8Array"))) (bad-span)))
+        (s-call "" (list "sp" "fill") (list "165"))))
+
+;; Steps: try a tel view over an n-byte pad, emitting under k [code, message, renders, frees, core kept, poisoned
+;; span untouched].
+(def- alias-try ((k str) (n str)) -> (list str)
+  (list (s-try-sync "at" (list "app" "playgroundView")
+                    (list (jq "tel") (cat "{\"pad\":" (ex "rep" (ja (list (jq "x") n))) "}")))
+        (s-call "hk" (list "app" "hasPlaygroundCore") nil)
+        (st "new" (list (jq "sp") (ja (list (jq "Uint8Array"))) (bad-span)))
+        (s-out k
+               (ja (list (raw-of "at" nil) (raw-of "at" t) (rf (list "seen" "renders")) (rf (list "seen" "frees"))
+                         (rf (list "hk"))
+                         (ex "not"
+                             (ex "some" (ja (list (rf (list "sp")) (jq "b") (ex2 "ne" (rf (list "b")) "165"))))))))))
+
+;; Faulty cores: mixed / unknown-op / malformed step shapes reject (as a Promise) with AlienDBErrors, overlapping
+;; temp / scratch spans throw synchronously and stay untouched (never written, wiped, freed, or rendered) while the
+;; faulty core is dropped, and a thrown null op is rejected as is.
+(def- dsl-faulty () -> (list str)
+  (let ((shapes (list "{\"s\":{},\"op\":{\"o\":\"now\"},\"done\":{}}" "{\"s\":{},\"op\":{\"o\":\"nope\"}}"
+                      "{\"done\":1}" "[]"))
+        (in-ptr (rf (list "seen" "inPtr"))))
+    (append
+      (list (st "let" (list (jq "seen") (cat "{\"mode\":\"\",\"bad\":-1,\"inPtr\":0,\"renders\":0,\"frees\":0,"
+                                             "\"out\":null,\"scratch\":0,\"e\":null}")))
+            (st "let" (list (jq "shapes") "[]")) (set-at (list "global" "WebAssembly") "Instance" (faulty-instance))
+            (s-call "" (list "app" "initPlaygroundCore") (list (rf (list "core"))))
+            (st "each"
+                (list (jq "so") (ja (jqs shapes nil))
+                      (ja (append (list (set-at (list "seen") "out" (rf (list "so"))))
+                                  (s-try-async "sr" (list "app" "runPlan")
+                                               (list (jq "scan") "{}" (cat "{\"now\":" (cb nil nil nil "0" nil) "}")
+                                                     "{}"))
+                                  (list (st "push" (list (jq "shapes") (ex "cond" (ja (list (promise-p "sr")
+                                                                                          (raw-of "sr" nil)
+                                                                                          (jq "sync-throw")))))))))))
+            (set-at (list "seen") "out" "null") (s-out "step-shapes" (rf (list "shapes"))))
+      (alias-setup "alloc" "big") (alias-try "alias-big" "300000")
+      (alias-setup (ex2 "add" in-ptr "65536") "big") (alias-try "alias-tail" "30000")
+      (alias-setup (ex2 "add" in-ptr "64") "tmp") (alias-try "alias-tmp" "140000")
+      (list (set-at (list "seen") "mode" (jq "same"))
+            (s-try-sync "ai" (list "app" "initPlaygroundCore") (list (rf (list "core"))))
+            (s-out "alias-init" (ja (list (raw-of "ai" nil) (raw-of "ai" t))))
+            (set-at (list "global" "WebAssembly") "Instance" (rf (list "RI")))
+            (s-call "" (list "app" "ensurePlaygroundCoreLoaded")
+                    (list (cat "{\"bytes\":" (rf (list "core")) ",\"expectedMeta\":"
+                               (rf (list "mf" "modules" "playground_core")) "}"))))
+      (s-try-async "tn" (list "app" "runPlan")
+                   (list (jq "tamper") "{}"
+                         (cat "{\"topen\":" (cb t nil (list (st "throw_val" (list "null"))) "null" nil) "}") "{}"))
+      (list (s-out "throw-null"
+                   (ja (list (promise-p "tn") (rf (list "tn" "ok")) (ex "isNull" (rf-opt (list "tn" "raw") t)))))))))
+
+;; Fake-DOM setAttribute reflecting class, value, id, and boolean disabled / checked / hidden attributes onto the
+;; element's properties, as a browser does.
+(def- ui-set-attr () -> str
+  (let ((k (rf (list "k")))
+        (v (rf (list "v")))
+        (self (ja (list (jq "$this")))))
+    (cb nil (list "k" "v")
+        (list (s-call "" (list "$this" "attrs" "set") (list k (ex "str" v)))
+              (when-do (ex2 "eq" k (jq "class")) (list (st "set" (list self (jq "className") v))))
+              (when-do (ex2 "includes" (ja (jqs (list "disabled" "checked" "hidden") nil)) k)
+                       (list (st "set" (list self k "true"))))
+              (when-do (ex2 "includes" (ja (jqs (list "value" "id") nil)) k) (list (st "set" (list self k v)))))
+        "null" nil)))
+
+;; Expression creating a fake-DOM element for tag expression tg in namespace expression ns via env factory mkEl.
+(def- mk-el ((tg str) (ns str)) -> str
+  (invk (rf (list "mkEl")) "" (list tg ns)))
+
+;; Global fake document: createElement throws for tag failTag (an injected layout failure), SVG nodes keep their
+;; namespace, text nodes are inert, and ids resolve from the shell root.
+(def- ui-document () -> str
+  (let ((tg (rf (list "t"))))
+    (cat "{\"createElement\":"
+         (cb nil (list "t")
+             (list (when-do (ex2 "eq" tg (rf (list "failTag")))
+                            (list (st "throw" (list (jq "injected layout failure"))))))
+             (mk-el tg (jq "")) nil)
+         ",\"createElementNS\":" (cb nil (list "ns" "t") nil (mk-el tg (rf (list "ns"))) nil)
+         ",\"createTextNode\":" (cb nil (list "t") nil (cat "{\"textContent\":" tg "}") nil)
+         ",\"getElementById\":"
+         (cb nil (list "id") nil (invk (rf (list "shell")) "findById" (list (rf (list "id")))) nil)
+         "}")))
+
+;; Global fake fetch serving bundle files from wd by basename (the manifest JSON and Wasm bytes).
+(def- ui-fetch ((wd str)) -> str
+  (let ((p (invk (rf (list "path")) "join"
+                 (list (jq wd) (invk (rf (list "path")) "basename" (list (ex "str" (rf (list "u")))))))))
+    (cb t (list "u") (list (st "read" (list (jq "raw") p (jq "bin"))))
+        (cat "{\"ok\":true,\"status\":200,\"json\":" (cb t nil nil (ex "parse" (ex "utf8of" (rf (list "raw")))) nil)
+             ",\"arrayBuffer\":" (cb t nil nil (rf (list "raw" "buffer")) nil) "}")
+        nil)))
+
+;; WebAssembly.Instance stand-in for the UI run: playground cores are recorded in cores, and each function export
+;; scans linear memory for the io.probe canary at entry and adds pg_step_json input bytes to io.stepBytes.
+(def- ui-instance () -> str
+  (let* ((fun (rf (list "kv" "1")))
+         (probe (rf (list "io" "probe")))
+         (mem (invk (rf (list "Buffer")) "from" (list (rf (list "e" "memory" "buffer")))))
+         (scan (when-do (ex "and" (ja (list probe (invk mem "includes" (list probe))))) (list (bump "io" "hits" "1"))))
+         (count (when-do (ex2 "eq" (rf (list "kv" "0")) (jq "pg_step_json"))
+                         (list (bump "io" "stepBytes" (rf (list "$args" "1"))))))
+         (wrap (cb nil nil (list scan count) (invk-x fun "" (rf (list "$args"))) t))
+         (entry (ex "cond" (ja (list (ex2 "eq" (ex "typeof" fun) (jq "function")) (ja (list (rf (list "kv" "0")) wrap))
+                                     (rf (list "kv")))))))
+    (cb nil (list "m" "i")
+        (list (st "new" (list (jq "inst") (ja (list (jq "RI"))) (ja (list (rf (list "m")) (rf (list "i"))))))
+              (st "let" (list (jq "e") (rf (list "inst" "exports"))))
+              (when-do (ex2 "eq" (ex "typeof" (rf (list "e" "pg_view_json"))) (jq "function"))
+                       (list (st "push" (list (jq "cores") (rf (list "e"))))
+                             (st "def_prop"
+                                 (list (ja (list (jq "inst"))) (jq "exports")
+                                       (ex "fromEnt"
+                                           (ex "map" (ja (list (ex "entries" (rf (list "e"))) (jq "kv") entry)))))))))
+        (rf (list "inst")) nil)))
+
+;; Fake-DOM textContent getter, as a browser computes it: own text followed by every child's text, in order.
+(def- ui-text-get () -> str
+  (let ((kids (ex "map" (ja (list (rf (list "$this" "children")) (jq "c") (rf (list "c" "textContent")))))))
+    (cb nil nil nil (ex "cat" (ja (list (rf (list "$this" "_text")) (ex "cat" kids)))) nil)))
+
+;; Steps: install the fake DOM (a reflecting FakeEl prototype with browser textContent concatenation, browser-exact
+;; tagName case, and the shell root), the probing WebAssembly.Instance, and the bundle-serving fetch.
+(def- ui-setup ((wd str)) -> (list str)
+  (list (st "mk" (list (jq "fe0") (jq "fake_el") "{}")) (st "let" (list (jq "FE") (rf (list "fe0" "constructor"))))
+        (s-call "P" (list "Object" "create") (list (rf (list "FE" "prototype"))))
+        (set-at (list "P") "setAttribute" (ui-set-attr))
+        (s-call "td" (list "Object" "getOwnPropertyDescriptor") (list (rf (list "FE" "prototype")) (jq "textContent")))
+        (s-call "" (list "Object" "defineProperty")
+                (list (rf (list "P")) (jq "textContent")
+                      (ex "spread" (ja (list (rf (list "td")) (cat "{\"get\":" (ui-text-get) "}"))))))
+        (st "let"
+            (list (jq "mkEl")
+                  (cb nil (list "t" "ns")
+                      (list (st "new" (list (jq "n") (ja (list (jq "FE"))) (ja (list (rf (list "t")) "null"))))
+                            (s-call "" (list "Object" "setPrototypeOf") (list (rf (list "n")) (rf (list "P"))))
+                            (set-at (list "n") "ns" (ex "nullish" (ja (list (rf (list "ns")) (jq "")))))
+                            (set-at (list "n") "tagName"
+                                    (ex "cond" (ja (list (rf (list "n" "ns")) (rf (list "t"))
+                                                         (invk (rf (list "t")) "toUpperCase" nil))))))
+                      (rf (list "n")) nil)))
+        (st "let" (list (jq "shell") (mk-el (jq "div") (jq "")))) (st "let" (list (jq "failTag") (jq "main")))
+        (st "let" (list (jq "cores") "[]")) (st "let" (list (jq "io") "{\"probe\":null,\"hits\":0,\"stepBytes\":0}"))
+        (st "let" (list (jq "fetch0") (rf (list "global" "fetch"))))
+        (set-at (list "global" "WebAssembly") "Instance" (ui-instance))
+        (set-at (list "global") "document" (ui-document))
+        (set-at (list "global") "fetch" (ui-fetch wd))))
+
+;; Steps creating fake-DOM div slot<i> for each id of ids.
+(def- slot-steps ((ids (list str)) (i i64) (acc (list str))) -> (list str)
+  (if (null ids)
+    (reverse acc)
+    (let ((v (cat "slot" (str i))))
+      (slot-steps (cdr ids) (fx+ i 1)
+                  (cons (s-call "" (list v "setAttribute") (list (jq "id") (jq (car ids))))
+                        (cons (st "let" (list (jq v) (mk-el (jq "div") (jq "")))) acc))))))
+
+;; Steps: give the shell root fresh index.html mount slots (pg-top, error-banner, pg-main).
+(def- ui-slots () -> (list str)
+  (append (slot-steps (list "pg-top" "error-banner" "pg-main") 0 nil)
+          (list (s-call "" (list "shell" "replaceChildren") (refs (list "slot0" "slot1" "slot2") nil)))))
+
+;; Expression: the fake-DOM element with id.
+(def- el ((id str)) -> str
+  (invk (rf (list "shell")) "findById" (list (jq id))))
+
+;; Expression: property path props of the fake-DOM element with id.
+(def- elv ((id str) (props (list str))) -> str
+  (rfx (el id) props))
+
+;; Expression: the text of the fake-DOM element with id.
+(def- txt ((id str)) -> str
+  (elv id (list "textContent")))
+
+;; Expression: the class of the fake-DOM element with id.
+(def- cls ((id str)) -> str
+  (elv id (list "className")))
+
+;; Expression dispatching event type on the element with id (each listener awaited in turn).
+(def- fire-x ((id str) (type str)) -> str
+  (invk (el id) "dispatchAsync" (list (jq type))))
+
+;; Step: await dispatching event type on the element with id.
+(def- fire ((id str) (type str)) -> str
+  (st "await" (list (jq "") (fire-x id type))))
+
+;; Step: set property k of the element with id to raw JSON value v.
+(def- set-el ((id str) (k str) (v str)) -> str
+  (st "set" (list (ja (list (el id))) (jq k) v)))
+
+;; Expression: the first node under the element with id (depth-first, via env walk list w) whose property k is v.
+(def- find-under ((w str) (k str) (v str)) -> str
+  (ex "find" (ja (list (rf (list w)) (jq "x") (ex2 "eq" (rf (list "x" k)) (jq v))))))
+
+;; Steps binding env walk list w to the depth-first nodes under the element with id.
+(def- walk-el ((w str) (id str)) -> str
+  (st "mk" (list (jq w) (jq "walk") (cat "{\"root\":" (el id) "}"))))
+
+;; Seal canary typed into the payload field: it must never reach any core call.
+(def- ui-canary () -> str
+  "READBACK_CANARY_7Q2X_NEVER_IN_CORE_9KZ4")
+
+;; Steps: SVG namespace inheritance with exact tagName case, text + child textContent order, an injected layout
+;; failure resolving autoBoot to exactly null ($isNull is === null, so undefined fails) without unhandled
+;; rejections, then a clean auto-boot over the index.html mount slots.
+(def- ui-boot ((wd str)) -> (list str)
+  (let ((app (bpath wd "playground_app.mjs"))
+        (bars (elv "footprint-bars" (list "children"))))
+    (append
+      (list (s-call "bar" (list "app" "buildTree")
+                    (list (cat "{\"g\":\"svg\",\"ns\":\"svg\",\"c\":\"bar-svg\","
+                               "\"k\":[{\"g\":\"rect\",\"c\":\"bar-fill\",\"at\":{\"width\":\"9\"}}]}")))
+            (s-out "bar" (ja (list (invk (rf (list "bar" "ns")) "endsWith" (list (jq "/svg")))
+                                   (ex2 "eq" (rf (list "bar" "children" "0" "ns")) (rf (list "bar" "ns")))
+                                   (rf (list "bar" "children" "0" "className")) (rf (list "bar" "tagName"))
+                                   (rf (list "bar" "children" "0" "tagName")))))
+            (s-call "tt" (list "app" "buildTree")
+                    (list (cat "{\"g\":\"span\",\"t\":\"A\","
+                               "\"k\":[{\"g\":\"#t\",\"t\":\"B\"},{\"g\":\"span\",\"t\":\"C\"}]}")))
+            (s-out "text-cat" (ja (list (rf (list "tt" "textContent")) (rf (list "tt" "tagName")))))
+            (st "let" (list (jq "unh") "0")) (st "let" (list (jq "onU") "{\"$inc\":\"unh\"}"))
+            (s-call "" (list "process" "on") (list (jq "unhandledRejection") (rf (list "onU")))))
+      (ui-slots)
+      (list (st "imp" (list (jq "m1") app (jq "?autoboot=layout-fail")))
+            (st "await" (list (jq "ab1") (rf (list "m1" "autoBoot")))) (st "sleep" (list "20"))
+            (s-call "" (list "process" "off") (list (jq "unhandledRejection") (rf (list "onU"))))
+            (s-out "layout-fail" (ja (list (ex "isNull" (rf (list "ab1"))) (rf (list "unh")) (txt "pg-main")
+                                           (elv "error-banner" (list "hidden")) (txt "error-banner"))))
+            (st "mut" (list (jq "failTag") "null")))
+      (ui-slots)
+      (list (st "imp" (list (jq "m2") app (jq "?autoboot=1"))) (st "await" (list (jq "ui") (rf (list "m2" "autoBoot"))))
+            (s-out "ui-boot"
+                   (ja (list (ex "isNull" (rf (list "ui"))) (ex "isNull" (el "search-input"))
+                             (ex "len" (rf (list "cores")))
+                             (txt "boot-status") (txt "error-banner") (txt "t-doc-count") (txt "rep-a-count")
+                             (ex "len" (elv "p1-results" (list "children"))) (ex "len" bars)
+                             (elv "btn-run-bench" (list "disabled"))
+                             (ex "not" (ex "some" (ja (list bars (jq "r") (ex "not" (svg-kid-p)))))))))))))
+
+;; Expression: true when the second child of footprint bar row r is an SVG-namespace svg node.
+(def- svg-kid-p () -> str
+  (ex "and" (ja (list (ex2 "eq" (rf-opt (list "r" "children" "1" "tagName") t) (jq "svg"))
+                      (rf-opt (list "r" "children" "1" "ns") t)))))
+
+;; Steps: chips, typing, sync, note edit, seal + tamper, the readback canary, O(query + k) search traffic, modes,
+;; the preset / mode race, the bench, and reset, all through core action ids.
+(def- ui-panels () -> (list str)
+  (let ((canary (jq (ui-canary)))
+        (q (jq "offline encrypted sync")))
+    (list (fire "chip-wasm" "click")
+          (s-out "ui-chip"
+                 (ja (list (txt "p1-query-echo") (elv "search-input" (list "value")) (cls "chip-wasm")
+                           (cls "chip-al"))))
+          (set-el "search-input" "value" (jq " sync ")) (fire "search-input" "input")
+          (s-out "ui-typed" (ja (list (txt "p1-query-echo") (cls "chip-sync")))) (fire "btn-sync-replicas" "click")
+          (s-out "ui-sync" (txt "p3-state")) (walk-el "na" "rep-a-list")
+          (st "await" (list (jq "") (invk (find-under "na" "tagName" "BUTTON") "dispatchAsync" (list (jq "click")))))
+          (walk-el "nb" "rep-a-list")
+          (s-out "ui-edit" (rfx (find-under "nb" "className" "note-body") (list "textContent")))
+          (set-el "seal-toggle" "checked" "true") (fire "seal-toggle" "change")
+          (s-out "ui-seal" (ja (list (txt "p4-tamper-status") (elv "seal-controls" (list "hidden")))))
+          (fire "btn-tamper-test" "click") (s-out "ui-tamper" (txt "p4-tamper-status"))
+          (set-el "seal-secret-input" "value" canary)
+          (set-at (list "io") "probe" (invk (rf (list "Buffer")) "from" (list canary)))
+          (fire "seal-form" "submit") (fire "btn-tamper-test" "click")
+          (s-out "ui-canary"
+                 (ja (list (txt "p4-readback")
+                           (invk (invk (rf (list "Buffer")) "from" (list (rf (list "cores" "1" "memory" "buffer"))))
+                                 "indexOf" (list canary))
+                           (rf (list "io" "hits")))))
+          (st "let" (list (jq "bigQ") (invk (ex "rep" (ja (list (jq "wasm ") "1600"))) "trim" nil)))
+          (st "let" (list (jq "b0") (rf (list "io" "stepBytes"))))
+          (s-call "wide" (list "ui" "searchBm25") (list (rf (list "bigQ")) (bi "32")))
+          (s-out "ui-wide" (ja (list (ex "len" (rf (list "wide" "hits")))
+                                     (ex2 "sub" (rf (list "io" "stepBytes")) (rf (list "b0")))
+                                     (ex "len" (rf (list "bigQ"))))))
+          (fire "mode-vector" "click")
+          (s-out "ui-mode" (ja (list (txt "p2-mode-label") (cls "mode-vector") (cls "mode-hybrid"))))
+          (st "let" (list (jq "calls") "[]"))
+          (st "let" (list (jq "realSearch") (rf (list "ui" "searchVectorOrHybrid"))))
+          (set-at (list "ui") "searchVectorOrHybrid"
+                  (cb t nil (list (st "push" (list (jq "calls") (ex "slice" (ja (list (rf (list "$args")) "0" "2")))))
+                                  (st "sleep" (list "30"))
+                                  (s-call "res" (list "realSearch" "apply")
+                                          (list (rf (list "ui")) (rf (list "$args")))))
+                      (rf (list "res")) nil))
+          (st "all" (list (jq "") (ja (list (fire-x "hchip-1" "click") (fire-x "mode-bm25" "click")))))
+          (st "del" (list (ja (list (jq "ui"))) (jq "searchVectorOrHybrid")))
+          (s-out "ui-race" (ja (list (rf (list "calls")) (elv "hybrid-input" (list "value")) q)))
+          (fire "btn-run-bench" "click") (s-out "ui-bench" (ja (list (txt "m-rrf") (txt "btn-run-bench"))))
+          (fire "btn-reset-playground" "click")
+          (s-out "ui-reset" (ja (list (txt "p3-state") (elv "seal-toggle" (list "checked"))))))))
+
+;; Raw JSON for 1,300-note list member i of replica w (256-byte title, 512-byte body).
+(def- big-note ((w str)) -> str
+  (cat "{\"pk\":" (ex "bi" (ex2 "add" (ex2 "mul" (rf (list "i")) "2") "1000")) ",\"title\":"
+       (invk (ex "cat" (ja (list (jq w) (rf (list "i"))))) "padEnd" (list "256" (jq "t"))) ",\"body\":"
+       (ex "rep" (ja (list (jq "b") "512"))) ",\"author\":" (jq (cat "Replica " w)) "}"))
+
+;; Expression: an async callback rejecting with AlienDBError('quota-exceeded', msg).
+(def- failing ((msg str)) -> str
+  (cb t nil (list (st "throw_val" (list (db-error "quota-exceeded" msg)))) "null" nil))
+
+;; Steps: swap ctrl method m for callback fn, fire event type on the element with id, and restore m.
+(def- with-stub ((m str) (fn str) (id str) (type str)) -> (list str)
+  (list (set-at (list "ui") m fn) (fire id type) (st "del" (list (ja (list (jq "ui"))) (jq m)))))
+
+;; Expression: [error banner, disabled, label] of the sync button after a failing action.
+(def- sync-btn () -> str
+  (ja (list (txt "error-banner") (elv "btn-sync-replicas" (list "disabled")) (txt "btn-sync-replicas"))))
+
+;; Steps: 1,300-note replica lists (over 2 MiB) render in bounded view chunks; failing actions surface the original
+;; error and restore only their own busy buttons; tamper diagnostics never reach any core call.
+(def- ui-failing () -> (list str)
+  (let ((diag "TAMPER_DIAG_CANARY_3MV8")
+        (refresh (cb t (list "w")
+                     (list (st "inc" (list (jq "listed")))
+                           (when-do (ex2 "gt" (rf (list "listed")) "2")
+                                    (list (st "throw" (list (jq "injected refresh failure")))))
+                           (s-call "rl" (list "realList" "call") (list (rf (list "ui")) (rf (list "w")))))
+                     (rf (list "rl")) nil)))
+    (append
+      (list (st "let" (list (jq "lists") "{\"A\":[],\"B\":[]}"))
+            (st "for" (list (jq "i") "0" "1300"
+                            (ja (list (st "push" (list (ja (jqs (list "lists" "A") nil)) (big-note "A")))
+                                      (st "push" (list (ja (jqs (list "lists" "B") nil)) (big-note "B"))))))))
+      (with-stub "listReplicaNotes" (cb t (list "w") nil "{\"$r\":[\"lists\",{\"$r\":[\"w\"]}]}" nil)
+                 "btn-sync-replicas" "click")
+      (list (s-out "ui-lists" (ja (list (txt "rep-a-count") (txt "rep-b-count")
+                                        (ex "len" (elv "rep-a-list" (list "children")))
+                                        (ex "len" (elv "rep-b-list" (list "children")))
+                                        (elv "error-banner" (list "hidden")) (txt "error-banner")))))
+      (with-stub "syncReplicas" (failing "injected sync failure") "btn-sync-replicas" "click")
+      (list (s-out "fail-sync" (sync-btn)) (st "let" (list (jq "listed") "0"))
+            (st "let" (list (jq "realList") (rf (list "ui" "listReplicaNotes")))))
+      (with-stub "listReplicaNotes" refresh "btn-sync-replicas" "click")
+      (list (s-out "fail-refresh" (sync-btn)) (set-el "btn-sync-replicas" "disabled" "true")
+            (set-el "rep-a-title" "value" (jq "Doomed note")))
+      (with-stub "addReplicaNote" (failing "injected add failure") "form-rep-a" "submit")
+      (list (s-out "fail-add" (ja (list (txt "error-banner") (elv "btn-rep-a-submit" (list "disabled"))
+                                        (elv "btn-sync-replicas" (list "disabled")))))
+            (set-el "btn-sync-replicas" "disabled" "false")
+            (set-at (list "io") "probe" (invk (rf (list "Buffer")) "from" (list (jq diag)))))
+      (with-stub "testSealTamper"
+                 (cb t nil nil (cat "{\"rejected\":true,\"code\":\"auth-failed\",\"message\":" (jq diag) "}") nil)
+                 "btn-tamper-test" "click")
+      (with-stub "testSealTamper" (failing diag) "btn-tamper-test" "click")
+      (list (set-at (list "io") "probe" "null")
+            (s-out "fail-diag" (ja (list (rf (list "io" "hits")) (txt "p4-tamper-status"))))
+            (s-call "" (list "ui" "dispose") nil) (st "del" (list (ja (list (jq "global"))) (jq "document")))
+            (set-at (list "global") "fetch" (rf (list "fetch0")))
+            (set-at (list "global" "WebAssembly") "Instance" (rf (list "RI")))))))
+
+;; Return the instrumented step program (faulty cores, then the fake-DOM UI) over the bundle in wd.
+(def- ui-program ((wd str)) -> str
+  (cat "{\"steps\":"
+       (ja (append (dsl-init wd) (list (st "let" (list (jq "RI") (rf (list "WebAssembly" "Instance"))))) (dsl-faulty)
+                   (ui-setup wd) (ui-boot wd) (ui-panels) (ui-failing)))
+       "}"))
+
+;; True when alias output k refused with a protocol-error overlap, rendered and freed nothing, dropped the faulty
+;; core, and left the poisoned span untouched.
+(def- alias-ok ((o any) (k str)) -> bool
+  (let ((v (ov o k)))
+    (and (is-str (va v 0) "protocol-error") (stringp (va v 1)) (s/contains (va v 1) "overlap") (is-int (va v 2) 0)
+         (is-int (va v 3) 0) (j/json-false-p (va v 4)) (j/json-true-p (va v 5)))))
+
+;; Faulty-core checks over decoded outputs o.
+(def- checks-faulty ((o any)) -> (list any)
+  (let ((ai (ov o "alias-init")))
+    (list (cons "step-shapes" (equal (j/encode (ov o "step-shapes"))
+                                     "[\"protocol-error\",\"protocol-error\",\"protocol-error\",\"protocol-error\"]"))
+          (cons "alias-big" (alias-ok o "alias-big")) (cons "alias-tail" (alias-ok o "alias-tail"))
+          (cons "alias-tmp" (alias-ok o "alias-tmp"))
+          (cons "alias-init"
+                (and (is-str (va ai 0) "protocol-error") (stringp (va ai 1)) (s/contains (va ai 1) "overlap")))
+          (cons "throw-null" (equal (j/encode (ov o "throw-null")) "[true,false,true]")))))
+
+;; True when decoded x is a string starting with prefix.
+(def- starts-p ((x any) (prefix str)) -> bool
+  (and (stringp x) (s/starts-with x prefix)))
+
+;; True when decoded array v holds exactly the strings xs from index i on.
+(def- strs-p ((v any) (i i64) (xs (list str))) -> bool
+  (cond
+    ((null xs) (and (vecp v) (fx= (len v) i)))
+    ((not (is-str (va v i) (car xs))) nil)
+    (t (strs-p v (fx+ i 1) (cdr xs)))))
+
+;; Fake-DOM UI boot and panel checks over decoded outputs o.
+(def- checks-ui-boot ((o any)) -> (list any)
+  (let ((lf (ov o "layout-fail"))
+        (b (ov o "ui-boot"))
+        (sl (ov o "ui-seal")))
+    (list (cons "svg-ns" (equal (j/encode (ov o "bar")) "[true,true,\"bar-fill\",\"svg\",\"rect\"]"))
+          (cons "text-cat" (equal (j/encode (ov o "text-cat")) "[\"ABC\",\"SPAN\"]"))
+          (cons "layout-fail" (and (j/json-true-p (va lf 0)) (is-int (va lf 1) 0) (is-str (va lf 2) "")
+                                   (j/json-false-p (va lf 3))
+                                   (starts-p (va lf 4) "Boot failed: injected layout failure")))
+          (cons "auto-boot" (and (j/json-false-p (va b 0)) (j/json-false-p (va b 1)) (is-int (va b 2) 2)
+                                 (starts-p (va b 3) "Ready (") (is-str (va b 5) "1,000") (is-str (va b 6) "2 notes")
+                                 (fixnump (va b 7)) (fx>= (va b 7) 1) (is-int (va b 8) 6) (j/json-false-p (va b 9))
+                                 (j/json-true-p (va b 10))))
+          (cons "chip" (strs-p (ov o "ui-chip") 0 (list "\"wasm\"" "wasm" "chip active" "chip")))
+          (cons "typed" (strs-p (ov o "ui-typed") 0 (list "\"sync\"" "chip active")))
+          (cons "sync" (is-str (ov o "ui-sync") "Converged"))
+          (cons "edit" (and (stringp (ov o "ui-edit")) (s/contains (ov o "ui-edit") "[edited on A @ ")))
+          (cons "seal" (and (is-str (va sl 0) "Ready to verify") (j/json-false-p (va sl 1))))
+          (cons "tamper" (is-str (ov o "ui-tamper") "PASS: Rejected (auth-failed)")))))
+
+;; Fake-DOM UI traffic, race, list, and failing-action checks over decoded outputs o.
+(def- checks-ui-flow ((o any)) -> (list any)
+  (let ((cv (ov o "ui-canary"))
+        (w (ov o "ui-wide"))
+        (rc (ov o "ui-race"))
+        (bn (ov o "ui-bench"))
+        (sync "Sync Replicas (ADMC v1)"))
+    (list (cons "canary"
+                (and (is-str (va cv 0) (cat (ui-canary) " (rev 2)")) (is-int (va cv 1) -1) (is-int (va cv 2) 0)))
+          (cons "o-query-k" (and (fixnump (va w 0)) (fx>= (va w 0) 16) (fixnump (va w 1)) (fixnump (va w 2))
+                                 (fx> (va w 1) 0) (fx< (va w 1) (fx+ (va w 2) 16384))))
+          (cons "mode" (strs-p (ov o "ui-mode") 0 (list "Vector ANN (HNSW)" "btn mode-btn active" "btn mode-btn")))
+          (cons "race" (and (stringp (va rc 2)) (strs-p (va (va rc 0) 0) 0 (list (va rc 2) "vector"))
+                            (strs-p (va (va rc 0) 1) 0 (list (va rc 2) "bm25")) (fx= (len (va rc 0)) 2)
+                            (is-str (va rc 1) (va rc 2))))
+          (cons "bench" (and (stringp (va bn 0)) (not (equal (va bn 0) "--")) (is-str (va bn 1) "Run Live Bench")))
+          (cons "reset" (equal (j/encode (ov o "ui-reset")) "[\"Diverged (Reset)\",false]"))
+          (cons "lists" (equal (j/encode (ov o "ui-lists")) "[\"1300 notes\",\"1300 notes\",1300,1300,true,\"\"]"))
+          (cons "fail-sync"
+                (equal (j/encode (ov o "fail-sync")) (cat "[\"injected sync failure\",false,\"" sync "\"]")))
+          (cons "fail-refresh"
+                (equal (j/encode (ov o "fail-refresh")) (cat "[\"injected refresh failure\",false,\"" sync "\"]")))
+          (cons "fail-add" (equal (j/encode (ov o "fail-add")) "[\"injected add failure\",false,true]"))
+          (cons "no-core-diag" (equal (j/encode (ov o "fail-diag")) "[0,\"FAIL: quota-exceeded\"]")))))
+
+;; Run the instrumented scenarios in their own step-runner process (they hook process-wide globals) and check them.
+(def- run-ui-e2e ((root str) (node str) (wd str)) -> i64 (!io !exec !try)
+  (let* ((r (sh/exec-cmd (list node (sh/path-join root "tests/web/desktop_e2e_shim.mjs")) (ui-program wd)))
+         (dec (if (fx= (at r 0) 0) (j/decode (at r 1)) (cons 'err (at r 2))))
+         (o (if (eq (car dec) 'ok) (cdr dec) nil))
+         (bad (if (null o)
+                "step runner"
+                (first-fail (append (checks-faulty o) (checks-ui-boot o) (checks-ui-flow o))))))
+    (if (equal bad "")
+      (progn
+        (print (cat "[PASS] playground instrumented E2E (Pure-Alien step program): faulty-core step / span refusals, "
+                    "core-scripted fake-DOM UI, failing-action cleanup, zero seal plaintext at core entry, "
+                    "O(query + k) search traffic"))
+        0)
+      (progn (print-err (cat "[FAIL] playground instrumented E2E check: " bad " rc=" (str (at r 0)) " "
+                             (clip (at r 2) 2000)))
+             (if (null o) 0 (print-err (clip (at r 1) 4000)))
+             1))))
+
+;; CLI entrypoint: run publish_pages.aln, the instrumented + scenario Pure-Alien step programs (on the Node step
+;; runner), and the security regression checks in temp dirs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
@@ -1364,7 +1935,7 @@
                   ((not (fx= rc1 0)) rc1)
                   ((null node)
                    (progn (print "[SKIP] playground_pages_test E2E: node not found") 0))
-                  (t (let ((rc (run-node-e2e root node wd))) (if (fx= rc 0) (run-dsl-e2e root node wd) rc)))))
+                  (t (let ((rc (run-ui-e2e root node wd))) (if (fx= rc 0) (run-dsl-e2e root node wd) rc)))))
               (rc3 (if (fx= rc2 0) (test-rejects-stray-file root wd) rc2))
               (rc4 (if (fx= rc3 0) (test-rejects-csp-bypasses root wd) rc3))
               (rc5 (if (fx= rc4 0) (test-rejects-tampered-core-wasm root wd) rc4))
