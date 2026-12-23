@@ -2,11 +2,11 @@
 (import result :as r)
 (import gf256 :as g)
 (import reed_solomon :as rs)
-(import qr :as qr)
-(import qr_layout :as q)
-(import qr_mask :as qm)
-(import qr_decode :as d)
-(import qr_segments :as seg)
+(import qr.qr :as qr)
+(import qr.qr_layout :as q)
+(import qr.qr_mask :as qm)
+(import qr.qr_decode :as d)
+(import qr.qr_segments :as seg)
 
 ;; Produces repeated bytes without constructing a list of intermediate strings.
 (def- repeat-byte ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
@@ -190,7 +190,7 @@
            ((r/Ok out) (equal out ""))
            ((r/Err _) nil)))))
 
-;; Verifies qr_layout and qr_mask reject invalid versions, n=0 div-by-zero, short buffers, and OOB routes.
+;; Verifies qr.qr_layout and qr.qr_mask reject invalid versions, n=0 div-by-zero, short buffers, and OOB routes.
 (def- layout-and-mask-edges? () -> bool
   (let ((b441 (repeat-byte 441 0))
         (empty-r (i32-vec-make 0 0))

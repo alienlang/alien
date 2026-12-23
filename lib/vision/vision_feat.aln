@@ -1,9 +1,9 @@
-;;; lib/vision_feat.aln -- Pure morphology (erode/dilate/open/close), Union-Find connected components, Harris & FAST-9 corners, and NCC template matching
-;;; Internal shard re-exported by vision; compiles with --caps none --strict-types.
+;;; lib/vision/vision_feat.aln -- Pure morphology (erode/dilate/open/close), Union-Find connected components, Harris & FAST-9 corners, and NCC template matching
+;;; Internal shard re-exported by vision.vision; compiles with --caps none --strict-types.
 ;;; Uses O(1)-amortized monotonic-deque separable morphology, linear-time path-halving Union-Find in !i32-vec,
 ;;; Dual-AVX2 Harris structure-tensor smoothing, FAST-9 with >= 2 cardinal pre-filter, and integral-image ZNCC.
 
-(module vision_feat
+(module vision.vision_feat
   (export CcResult ccresult-p make-ccresult
           ccresult-w ccresult-h ccresult-count ccresult-labels ccresult-areas ccresult-bboxes ccresult-cx ccresult-cy
           Corner corner-p make-corner corner-x corner-y corner-response
@@ -20,8 +20,8 @@
           vision-match-template vision-match-template-opts)
 
   (import result :as res)
-  (import vision_core :as c)
-  (import vision_conv :as vc)
+  (import vision.vision_core :as c)
+  (import vision.vision_conv :as vc)
 
   ;; Connected-component labeling output with raster-ordered labels (0=bg, 1..count), areas, bboxes [minx miny maxx maxy], and centroids.
   (struct CcResult

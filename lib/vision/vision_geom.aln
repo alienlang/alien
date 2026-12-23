@@ -1,6 +1,6 @@
-;;; lib/vision_geom.aln -- Pure separable resampling (Nearest/Bilinear/Bicubic/Mitchell/Lanczos-3), affine/perspective warps, color spaces, and histograms
+;;; lib/vision/vision_geom.aln -- Pure separable resampling (Nearest/Bilinear/Bicubic/Mitchell/Lanczos-3), affine/perspective warps, color spaces, and histograms
 ;;; Usage:
-;;;   (import vision_geom :as vg)
+;;;   (import vision.vision_geom :as vg)
 ;;;   (vg/vision-resize-par img 1024 1024 'lanczos3)
 ;;;   (vg/vision-otsu-threshold img)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
@@ -9,7 +9,7 @@
 ;;; downscale support and runs both horizontal and vertical passes through AVX2+FMA3 `f64-vec-axpy` with bit-exact
 ;;; `pmap-vec` parallelism. Enforces VisionLimits and singularity/finiteness checks before allocation with zero raises.
 
-(module vision_geom
+(module vision.vision_geom
   (export VisionLimits GrayImg RgbaImg BorderMode ResampleMode
           interp-nearest interp-bilinear interp-bicubic interp-mitchell interp-lanczos3
           vision-resize vision-resize-opts vision-resize-par vision-resize-par-opts
@@ -22,9 +22,9 @@
           vision-histogram vision-hist-eq vision-otsu-threshold vision-threshold)
 
   (import result :as res)
-  (import vision_core :as c)
+  (import vision.vision_core :as c)
 
-  ;; Re-exported core types for callers importing vision_geom directly.
+  ;; Re-exported core types for callers importing vision.vision_geom directly.
   (type VisionLimits c/VisionLimits)
   (type GrayImg c/GrayImg)
   (type RgbaImg c/RgbaImg)
