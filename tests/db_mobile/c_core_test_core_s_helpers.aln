@@ -1,10 +1,10 @@
 ;;; tests/db_mobile/c_core_test_core_s_helpers.aln -- adm_core_s.aln ASan/UBSan diff runners for c_core_test.aln.
 ;;; Builds and runs the Wave 6..11G ADRS/readback/scan differential, the Wave 11G engine-name differential, and the
-;;; Wave 11R load-walk, Wave 12H ckpt-persist, and Wave 12O rotate-walk checks: each Pure-Alien driver
-;;; (tests/db_mobile/c_core_load_walk_suite.aln, tests/db_mobile/c_core_ckpt_persist_suite.aln,
-;;; tests/db_mobile/c_core_rotate_walk_suite.aln) linked with a thin generated C shim (walker bridge, plus the
-;;; independent legacy C oracle for load and persist; the rotate-walk oracle is Pure Alien in its driver), then its
-;;; Section 7, 8, or 9 mutant check.
+;;; Wave 11R load-walk, Wave 12H ckpt-persist, Wave 12O rotate-walk, and Wave 12V open-scan checks: each Pure-Alien
+;;; driver (tests/db_mobile/c_core_load_walk_suite.aln, tests/db_mobile/c_core_ckpt_persist_suite.aln,
+;;; tests/db_mobile/c_core_rotate_walk_suite.aln, tests/db_mobile/c_core_open_scan_suite.aln) linked with a thin
+;;; generated C shim (walker bridge, plus the independent legacy C oracle for load and persist; the rotate-walk and
+;;; open-scan oracles are Pure Alien in their drivers), then its Section 7, 8, 9, or 10 mutant check.
 
 (module c_core_test_core_s_helpers
   (import sh :as sh)
@@ -340,6 +340,220 @@
           (vec "(or (> ph 2) (and (= ph 2) (>= rc 0)))" "(>= ph 2)" "[FAIL] core_s rotate walk edge 76 step 5")
           (vec "(and (= k -1) (!= m 2)" "(and (= k -1)" "[FAIL] core_s rotate walk edge 78 step 17")))
 
+  ;; Thin C shim for the Wave 12V open-scan check: only the ASan/UBSan-instrumented adm_s_open_scan_walk C-ABI bridge.
+  ;; The independent legacy oracle (a transcription of the retired adm_core.c open-phase scan) lives in Pure Alien in
+  ;; tests/db_mobile/c_core_open_scan_suite.aln, calling the real adm_s_open_flow_plan from adm_store_leaf_s.o.
+  (def- core-s-scan-shim-src () -> str
+    (cat "#include <stdint.h>\n"
+         "#include \"adm_leaf_s.h\"\n"
+         "/* C-ABI bridge: one adm_s_open_scan_walk step from an ASan/UBSan-instrumented caller. */\n"
+         "int64_t osw_walk(int64_t *ws, int64_t rc, int64_t *rq);\n"
+         "int64_t osw_walk(int64_t *ws, int64_t rc, int64_t *rq) { return adm_s_open_scan_walk(ws, rc, rq); }\n"))
+
+  ;; Section 10 mutants of adm_core_s.aln, part 1, with the exact driver diagnostic line each must produce (exit status
+  ;; 1): the list retry bound and allocation failure, the directory count and framed length checks, the parse 0
+  ;; status, the max log raise, round 0 obsolete names, the -2 capacity verdict, the suspect count and definitions
+  ;; bounds, the round limit raise, shrink, take, and next-round checks, the plaintext and sealed size bounds, the
+  ;; 68-byte threshold, the fit stop, and the batch bytes, sizing index, frame index, header position, and frame
+  ;; position checks.
+  (def- core-s-scan-mutants-a () -> (list (vec str))
+    (list (vec "(and (= rc -11) (< n 4))" "(and (= rc -11) (< n 5))" "[FAIL] core_s open scan edge 12 step 12")
+          (vec "(if (= rc 1) (return -11))" "" "[FAIL] core_s open scan edge 13 step 3")
+          (vec "(if (or (< fc 0) (> fc cap) (> (+ 44" "(if (or (< fc 0) (> (+ 44"
+               "[FAIL] core_s open scan edge 27 step 6")
+          (vec "(if (or (< pre 17) (> pre (+ 40 (* 68 fc)))) (return -1))" "(if (> pre (+ 40 (* 68 fc))) (return -1))"
+               "[FAIL] core_s open scan edge 30 step 7")
+          (vec "(if (or (< rc 0) (and (= ph 2) (< rc 17))) (return -11))" "(if (< rc 0) (return -11))"
+               "[FAIL] core_s open scan edge 23 step 5")
+          (vec "(if (= rc 0) (return -2))\n    (if (or (and (!= rc 1) (!= rc -2))"
+               "(if (= rc 0) (return -6))\n    (if (or (and (!= rc 1) (!= rc -2))"
+               "[FAIL] core_s open scan edge 32 step 15")
+          (vec "(if (> (ptr-load-i64 ws 20) (ptr-load-i64 ws 3))" "(if (< (ptr-load-i64 ws 20) (ptr-load-i64 ws 3))"
+               "[FAIL] core_s open scan edge 39 step 21")
+          (vec "(if (and (= (ptr-load-i64 ws 13) 0) (> ob 0)) (return 5))" "(if (> ob 0) (return 5))"
+               "[FAIL] core_s open scan edge 100 step 71")
+          (vec "(if (= pz -2) (return -11))" "" "[FAIL] core_s open scan edge 36 step 16")
+          (vec "(if (or (< sc 0) (> sc 4294967295)) (return -1))" "(if (< sc 0) (return -1))"
+               "[FAIL] core_s open scan edge 50 step 16")
+          (vec "(> (ptr-load-i64 ws 2) 16777196)) (return -11))" "(> (ptr-load-i64 ws 2) 16777197)) (return -11))"
+               "[FAIL] core_s open scan edge 48 step 15")
+          (vec "(set! mr (+ sc 2))" "(set! mr (+ sc 1))" "[FAIL] core_s open scan edge 52 step 18")
+          (vec "(u>= sc (ptr-load-i64 ws 15))" "(u> sc (ptr-load-i64 ws 15))" "[FAIL] core_s open scan edge 51 step 16")
+          (vec "(ptr-put-i64! ws 16 (if (< sc 32) sc 32))" "(ptr-put-i64! ws 16 (if (< sc 32) sc 31))"
+               "[FAIL] core_s open scan edge 53 step 17")
+          (vec "(if (or (u>= (+ r 1) mr) (u>= sc (ptr-load-i64 ws 15))) (return -6))"
+               "(if (u>= sc (ptr-load-i64 ws 15)) (return -6))"
+               "[FAIL] core_s open scan edge 110 step 18")
+          (vec "(if (!= sl 0) 28311552 16777216)" "(if (!= sl 0) 28311552 16777217)"
+               "[FAIL] core_s open scan edge 61 step 30")
+          (vec "(if (!= sl 0) 28311552 16777216)" "(if (!= sl 0) 28311553 16777216)"
+               "[FAIL] core_s open scan edge 63 step 30")
+          (vec "(u> fsz 16776192)) 68 (+ fsz 32)" "(u> fsz 16776193)) 68 (+ fsz 32)"
+               "[FAIL] core_s open scan edge 111 step 31")
+          (vec "(if (or (= ft 0) (u<= (+ bb wa) 16776192))" "(if (or (= ft 1) (u<= (+ bb wa) 16776192))"
+               "[FAIL] core_s open scan edge 66 step 32")
+          (vec "(< bb 256) (> bb 16777216) (< j 0))" "(< bb 255) (> bb 16777216) (< j 0))"
+               "[FAIL] core_s open scan edge 70 step 45")
+          (vec "(if (= p 8) (return (if (or (!= j ft) (>= j tk)) -1" "(if (= p 8) (return (if (>= j tk) -1"
+               "[FAIL] core_s open scan edge 69 step 30")
+          (vec "(if (or (< ft 1) (>= j ft)) (return -1))" "(if (< ft 1) (return -1))"
+               "[FAIL] core_s open scan edge 95 step 45")
+          (vec "(and (= ph 9) (!= rc 31))" "(and (= ph 9) (!= rc 32))" "[FAIL] core_s open scan edge 68 step 40")
+          (vec "(and (> ph 9) (<= rc pos))" "(and (> ph 9) (< rc pos))" "[FAIL] core_s open scan edge 90 step 47")
+          (vec "(and (= ph 15) (< rc 17))" "(and (= ph 15) (< rc 16))" "[FAIL] core_s open scan edge 97 step 64")
+          (vec "(if (= rc 0) (return -11))" "" "[FAIL] core_s open scan edge 92 step 50")))
+
+  ;; Section 10 mutants, part 2: the trailer bound, refused registration, the last-suspect step, the scanned frame
+  ;; bytes, the 36-byte unsealed header (consumed and re-checked), the header verdict range, the scan threshold, the
+  ;; tail any / suspect / definitions checks, the final-load flag, finalize, and load advance, the flags range,
+  ;; outstanding re-emission, entry definitions and dirty-slot checks (with the active log exemption), the round
+  ;; state, reply position, and body bounds, round 0 obsolete names, and the required name cap at the outstanding copy.
+  (def- core-s-scan-mutants-b () -> (list (vec str))
+    (list (vec "(if (>= (+ j 1) (ptr-load-i64 ws 18)) (return 15))" "(if (> (+ j 1) (ptr-load-i64 ws 18)) (return 15))"
+               "[FAIL] core_s open scan edge 96 step 60")
+          (vec "((> got 16776192) (* 36 hk))" "((> got 16776192) (* 35 hk))" "[FAIL] core_s open scan edge 83 step 46")
+          (vec "(if (= (ptr-load-i64 ws 9) 36) 13 -6)" "(if (= (ptr-load-i64 ws 9) 36) 13 13)"
+               "[FAIL] core_s open scan edge 79 step 48")
+          (vec "(if (or (and (!= sl 0) (!= got 36)) (< hk 0) (> hk 1)) (return -1))"
+               "(if (or (< hk 0) (> hk 1)) (return -1))"
+               "[FAIL] core_s open scan edge 81 step 50")
+          (vec "(< hk 0) (> hk 1))" "(< hk 0))" "[FAIL] core_s open scan edge 87 step 43")
+          (vec "(<= got 16776192)) 0" "(<= got 16776191)) 0" "[FAIL] core_s open scan edge 88 step 37")
+          (vec "(and (= an 1) (= rn 0))" "(and (= an 1) (= rn -1))" "[FAIL] core_s open scan edge 112 step 16")
+          (vec "(if (or (!= (ptr-load-i64 ws 29) 1) (!= (ptr-load-i64 ws 26) 0) (< rn 0)"
+               "(if (or (!= (ptr-load-i64 ws 29) 1) (< rn 0)"
+               "[FAIL] core_s open scan edge 113 step 24")
+          (vec "(if (!= (ptr-load-i64 ws 30) (+ dl 16)) (return -1))" "" "[FAIL] core_s open scan edge 114 step 25")
+          (vec "(if (= (+ i 1) rn) 1 0)" "(if (= i rn) 1 0)" "[FAIL] core_s open scan edge 102 step 30")
+          (vec "(return (if (= an 0) 0 (call-leaf adm_s_os_req ws rq 20 15 0 0 0)))" "(return 0)"
+               "[FAIL] core_s open scan edge 102 step 33")
+          (vec "(< (+ (ptr-load-i64 ws 17) 1) (ptr-load-i64 ws 24))"
+               "(<= (+ (ptr-load-i64 ws 17) 1) (ptr-load-i64 ws 24))"
+               "[FAIL] core_s open scan edge 102 step 32")
+          (vec "(if (or (< ph 0) (> ph 33) (< fl 0) (> fl 15)) (return -1))"
+               "(if (or (< ph 0) (> ph 33) (< fl 0)) (return -1))"
+               "[FAIL] core_s open scan edge 5 step 2")
+          (vec "(if (!= (call-leaf adm_s_os_emit ws rq ph) 1) (return -1))" "(call-leaf adm_s_os_emit ws rq ph)"
+               "[FAIL] core_s open scan edge 30 step 7")
+          (vec "(if (or (and (= df 0) (!= dl 0)) (and (!= df 0) (< dl 1))) (return -1))"
+               "(if (and (= df 0) (!= dl 0)) (return -1))"
+               "[FAIL] core_s open scan edge 7 step 2")
+          (vec "(dl i64 (ptr-load-i64 ws 2)) (i i64 5) (al" "(dl i64 (ptr-load-i64 ws 2)) (i i64 6) (al"
+               "[FAIL] core_s open scan edge 10 step 3")
+          (vec "(< dl 1))) (return -1))\n    (while (< i 96)" "(< dl 1))) (return -1))\n    (while (< i 95)"
+               "[FAIL] core_s open scan edge 9 step 3")
+          (vec "(if (and (!= i 64) (!= (ptr-load-i64 ws i) 0)) (return -1))"
+               "(if (!= (ptr-load-i64 ws i) 0) (return -1))"
+               "[FAIL] core_s open scan edge 11 step 5")
+          (vec "(< ps 1) (> ps 4294967295)" "(> ps 4294967295)" "[FAIL] core_s open scan edge 59 step 16")
+          (vec "(< mr 17) (> mr 4294967297)" "(< mr 16) (> mr 4294967297)" "[FAIL] core_s open scan edge 58 step 16")
+          (vec "(< pos 0) (> pos bl))" "(< pos 0) (> pos (+ bl 1)))" "[FAIL] core_s open scan edge 40 step 17")
+          (vec "(or (< bl 0) (> bl 4194304) (< pos 0)" "(or (< bl 0) (< pos 0)"
+               "[FAIL] core_s open scan edge 42 step 18")
+          (vec "(if (or (!= r 0) (> n 32768)" "(if (or (> n 32768)" "[FAIL] core_s open scan edge 115 step 19")
+          (vec "(if (= p 6) (return (if (> n 512) -1" "(if (= p 6) (return (if (> n 513) -1"
+               "[FAIL] core_s open scan edge 116 step 21")
+          (vec "(if (= p 7) (ptr-load-i64 ws 16) cnt)" "(if (= p 7) (ptr-load-i64 ws 26) cnt)"
+               "[FAIL] core_s open scan edge 53 step 17")))
+
+  ;; Section 10 mutants, part 3 (open-end): the suspect take source, the sealed 36-byte frame check, the finished-scan,
+  ;; max log (exhaustion CORRUPT only at a fresh defer verdict, never on entry), max checkpoint id (2^60 - 1), and
+  ;; active log (open-end and entry) checks, the next log, the defer verdict
+  ;; range, the BUSY fallback, the writable nonce skip, the deferred flag, parse 0, the reply flag range, the name span
+  ;; and length, the flow inputs, the deferred and read-only state, the writable requirement, the fence, reply
+  ;; writability, the next checkpoint, the rotation sequence, the deletion trigger, the obsolete count, the notice and
+  ;; commit has more, the progress, mode, verdict, and has-more checks, the positive-status rejection, and the
+  ;; nonce-to-send step.
+  (def- core-s-scan-mutants-c () -> (list (vec str))
+    (list (vec "(and (!= sl 0) (!= got 36))" "(and (!= sl 0) (!= got 35))" "[FAIL] core_s open scan edge 78 step 50")
+          (vec "(!= (ptr-load-i64 ws 26) 0) (< hm -1) (> hm 1)" "(< hm -1) (> hm 1)"
+               "[FAIL] core_s open scan edge 152 step 23")
+          (vec "((> (ptr-load-i64 ws 3) 1152921504606846974) 2)" "((> (ptr-load-i64 ws 3) 1152921504606846975) 2)"
+               "[FAIL] core_s open scan edge 153 step 23")
+          (vec "(if (!= f 1)\n" "(if (= f 0)\n" "[FAIL] core_s open scan edge 153 step 23")
+          (vec "(= (ptr-load-i64 ws 89) 0)) -6 -1)" "(= (ptr-load-i64 ws 89) 0)) -1 -1)"
+               "[FAIL] core_s open scan edge 170 step 21")
+          (vec "(if (or (!= (call-leaf adm_s_os_fin_ok ws) 1) (< v 1)" "(if (or (< v 1)"
+               "[FAIL] core_s open scan edge 175 step 41")
+          (vec "(if (or (!= (call-leaf adm_s_os_fin_ok ws) 1) (< v 1)"
+               "(if (or (= (call-leaf adm_s_os_fin_ok ws) 0) (< v 1)" "[FAIL] core_s open scan edge 175 step 41")
+          (vec "(> (ptr-load-i64 ws 4) 1152921504606846975)" "(> (ptr-load-i64 ws 4) 1152921504606846974)"
+               "[FAIL] core_s open scan edge 160 step 36")
+          (vec "(> (ptr-load-i64 ws 4) 1152921504606846975)" "(> (ptr-load-i64 ws 4) 1152921504606846976)"
+               "[FAIL] core_s open scan edge 161 step 36")
+          (vec "1152921504606846975) (< al 0) (> al (ptr-load-i64 ws 3)))" "1152921504606846975) (< al 0))"
+               "[FAIL] core_s open scan edge 162 step 36")
+          (vec "1152921504606846975) (< al 0) (> al (ptr-load-i64 ws 3)))"
+               "1152921504606846975) (> al (ptr-load-i64 ws 3)))" "[FAIL] core_s open scan edge 165 step 36")
+          (vec "(or (< al 0) (> al (ptr-load-i64 ws 3))) -1 1)" "(< al 0) -1 1)"
+               "[FAIL] core_s open scan edge 166 step 4")
+          (vec "(or (< al 0) (> al (ptr-load-i64 ws 3))" "(or (> al (ptr-load-i64 ws 3))"
+               "[FAIL] core_s open scan edge 167 step 4")
+          (vec "(> al (ptr-load-i64 ws 3))) -1 1)"
+               "(> al (ptr-load-i64 ws 3)) (> (ptr-load-i64 ws 3) 1152921504606846974)) -1 1)"
+               "[FAIL] core_s open scan edge 168 step 4")
+          (vec "(ns i64 (if (> ml 0) (+ ml 1) 2))" "(ns i64 (if (> ml 0) (+ ml 1) 1))"
+               "[FAIL] core_s open scan edge 156 step 17")
+          (vec "(if (or (< rc 0) (> rc 1)) (return -1))\n        (ptr-put-i64! ws 65"
+               "(if (< rc 0) (return -1))\n        (ptr-put-i64! ws 65"
+               "[FAIL] core_s open scan edge 117 step 22")
+          (vec "(if (and (= ph 22) (= rc -20)) (progn (ptr-put-i64! ws 65 2) (return 23)))" ""
+               "[FAIL] core_s open scan edge 120 step 23")
+          (vec "((= wr 0) 0)\n                (t (call-leaf adm_s_os_req ws rq 23 17 0 0 0))"
+               "(t (call-leaf adm_s_os_req ws rq 23 17 0 0 0))"
+               "[FAIL] core_s open scan edge 122 step 23")
+          (vec "(call-leaf adm_s_os_req ws rq 22 18 ns 1 0)" "(call-leaf adm_s_os_req ws rq 22 18 ns 0 0)"
+               "[FAIL] core_s open scan edge 119 step 25")
+          (vec "(if (= rc 0) (return -2))\n    (if (or (!= rc 1) (< w 0)"
+               "(if (= rc 0) (return -6))\n    (if (or (!= rc 1) (< w 0)"
+               "[FAIL] core_s open scan edge 126 step 26")
+          (vec "(< w 0) (> w 1)" "(< w 0)" "[FAIL] core_s open scan edge 127 step 26")
+          (vec "(> no (- bl nn))" "(> no bl)" "[FAIL] core_s open scan edge 128 step 27")
+          (vec "(> nn 63)" "(> nn 64)" "[FAIL] core_s open scan edge 129 step 27")
+          (vec "(ptr-put-i64! ws 83 (ptr-load-i64 ws 76))" "(ptr-put-i64! ws 83 (ptr-load-i64 ws 75))"
+               "[FAIL] core_s open scan edge 130 step 38")
+          (vec "(ptr-put-i64! ws 87 (if (= md 1) 1 0))" "(ptr-put-i64! ws 87 0)"
+               "[FAIL] core_s open scan edge 130 step 42")
+          (vec "(ptr-put-i64! ws 86 wr)" "(ptr-put-i64! ws 86 0)" "[FAIL] core_s open scan edge 130 step 41")
+          (vec "(if (= v 3) ns 0) as (if (= v 3) (+ ns 1) (+ as 1))"
+               "(if (= v 3) ns 0) as (if (= v 3) (+ ns 2) (+ as 1))"
+               "[FAIL] core_s open scan edge 133 step 39")
+          (vec "(as i64 (if (> (ptr-load-i64 ws 64) 0) (ptr-load-i64 ws 64) 1))" "(as i64 (ptr-load-i64 ws 64))"
+               "[FAIL] core_s open scan edge 134 step 38")
+          (vec "(if (and (!= (bit-and fl 8) 0) (= wr 0)) (return -8))" "" "[FAIL] core_s open scan edge 135 step 37")
+          (vec "(return (if (and (= wr 1) (= (ptr-load-i64 ws 76) 1)) 33 34))" "(return 34)"
+               "[FAIL] core_s open scan edge 136 step 39")
+          (vec "(let ((wr i64 (if (and (!= (bit-and fl 4) 0) (!= (ptr-load-i64 ws 67) 0)) 1 0)))"
+               "(let ((wr i64 (if (!= (bit-and fl 4) 0) 1 0)))"
+               "[FAIL] core_s open scan edge 138 step 39")
+          (vec "(and (!= (bit-and (ptr-load-i64 ws 1) 4) 0) (!= (ptr-load-i64 ws 67) 0))"
+               "(!= (bit-and (ptr-load-i64 ws 1) 4) 0)"
+               "[FAIL] core_s open scan edge 138 step 38")
+          (vec "(if (> mc 0) (+ mc 1) 1)" "(if (> mc 0) (+ mc 1) 0)" "[FAIL] core_s open scan edge 157 step 24")
+          (vec "(if (or (!= pg 2) (!= v 2) (< sq 1) (> sq 1152921504606846975))"
+               "(if (or (!= pg 2) (!= v 2) (> sq 1152921504606846975))"
+               "[FAIL] core_s open scan edge 140 step 36")
+          (vec "(or (> (ptr-load-i64 ws 66) 0) (= hm 1))" "(> (ptr-load-i64 ws 66) 0)"
+               "[FAIL] core_s open scan edge 144 step 39")
+          (vec "(if (and (= ph 29) (< (ptr-load-i64 ws 66) 0)) (return -1))" ""
+               "[FAIL] core_s open scan edge 146 step 39")
+          (vec "(ptr-put-i64! ws 88 (bit-or hm an))" "(ptr-put-i64! ws 88 an)"
+               "[FAIL] core_s open scan edge 144 step 42")
+          (vec "(if (!= ph 31) (ptr-put-i64! ws 88 hm))" "" "[FAIL] core_s open scan edge 158 step 38")
+          (vec "(if (or (!= pg 2) (!= v 2) (< sq 1)" "(if (or (!= v 2) (< sq 1)"
+               "[FAIL] core_s open scan edge 148 step 38")
+          (vec "(if (= p 29) (return (if (or (!= pg 3) (!= v 2)) -1" "(if (= p 29) (return (if (!= v 2) -1"
+               "[FAIL] core_s open scan edge 159 step 39")
+          (vec "(< md 0) (> md 2)) (return -1))" "(< md 0)) (return -1))" "[FAIL] core_s open scan edge 149 step 26")
+          (vec "(if (or (!= pg 2) (and (!= v 1) (!= v 3))) (return -1))" "(if (!= pg 2) (return -1))"
+               "[FAIL] core_s open scan edge 150 step 37")
+          (vec "(< v 1) (> v 3) (< hm 0) (> hm 1)) (return -1))" "(< v 1) (> v 3) (< hm 0)) (return -1))"
+               "[FAIL] core_s open scan edge 151 step 38")
+          (vec "(if (and (!= rc 0) (!= ph 27) (!= ph 30) (!= ph 32)) (return (call-leaf adm_s_os_st rc)))"
+               "(if (and (< rc 0) (!= ph 27) (!= ph 30) (!= ph 32)) (return (call-leaf adm_s_os_st rc)))"
+               "[FAIL] core_s open scan edge 125 step 23")
+          (vec "(if (= ph 23) (return 24))" "(if (= ph 23) (return 25))" "[FAIL] core_s open scan edge 121 step 25")))
+
   ;; True iff some complete (untrimmed) LF-delimited line in lines equals want exactly.
   (def- has-line-p ((lines (list str)) (want str)) -> bool
     (cond
@@ -523,8 +737,8 @@
                               "[PASS] adm_core.c ckpt persist heap wipe")))
       (if (null out) 1 (progn (print out) 0))))
 
-  ;; Run the Wave 11R load-walk (Section 7), Wave 12H ckpt-persist (Section 8), and Wave 12O rotate-walk (Section 9)
-  ;; walker checks, then the Wave 12H ckpt_persist_locked heap wipe check, in order.
+  ;; Run the Wave 11R load-walk (Section 7), Wave 12H ckpt-persist (Section 8), Wave 12O rotate-walk (Section 9), and
+  ;; Wave 12V open-scan (Section 10) walker checks, then the Wave 12H ckpt_persist_locked heap wipe check, in order.
   (def run-core-s-walk-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((r (run-core-s-walk-check root wd cc tgt
                                      (vec "load" "core_s_load" "tests/db_mobile/c_core_load_walk_suite.aln"
@@ -545,8 +759,16 @@
                                              (list (sh/path-join wd "adm_core_leaf_s.o"))
                                              "[PASS] adm_core_s rotate walk differential" "Section 9"
                                              (core-s-rotate-mutants)))
-                 r2)))
-      (if (fx= r3 0) (run-core-s-persist-wipe-check root wd cc) r3)))
+                 r2))
+           (r4 (if (fx= r3 0)
+                 (run-core-s-walk-check root wd cc tgt
+                                        (vec "open scan" "core_s_scan" "tests/db_mobile/c_core_open_scan_suite.aln"
+                                             (core-s-scan-shim-src) (list (sh/path-join wd "adm_store_leaf_s.o"))
+                                             "[PASS] adm_core_s open scan differential" "Section 10"
+                                             (append (core-s-scan-mutants-a)
+                                                     (append (core-s-scan-mutants-b) (core-s-scan-mutants-c)))))
+                 r3)))
+      (if (fx= r4 0) (run-core-s-persist-wipe-check root wd cc) r4)))
 
   ;; Compile and run the ASan/UBSan C11 differential driver for ext/db_mobile/core/adm_core_s.aln against adm_leaf_s.h.
   (def run-core-s-diff-check ((root str) (wd str) (cc str) (cshdr str)) -> i64 (!io !fs !fs-ro !exec)
