@@ -979,6 +979,21 @@
          (fx= (nth 5 rb-rmv) 536346879)
          (fx= (nth 5 rb-sv) 536346625))))
 
+;; Scalar `f32` arithmetic is native, so pin `fcvt-ds` (FCVT Dd, Sn) through an explicit `f32 -> f64` widening:
+;; instruction selection from `l.cvt.f64.f32`, plus the encoder word for d3 <- s5 (catches an Rd/Rn swap).
+(def- xa-be-a64-selftest-f32-widen-p ()
+  (let ((ir (car (xa-be-a64-compile-air-str-mir
+                   "(air-module be_a64_f32_widen
+                      (func f32_widen ((a f32)) -> (f64)
+                        (attrs (effects) (caps))
+                        (block entry ((a f32))
+                          (= (w f64) (l.cvt.f64.f32 a))
+                          (ret w))))"))))
+    (and (xa-be-a64-ir-has-exact-op-p ir (list 'fcvt-ds 0 0))
+         (fx= (xa-be-a64-ir-count-op-loop ir 'fcvt-ds 0) 1)
+         (fx= (xa-be-a64-ir-count-op-loop ir 'fcvt-sd 0) 0)
+         (= (xa-be-a64-inst-word (list 'fcvt-ds 3 5) 4194480 nil) 505594019))))
+
 ;; Check segment of `xa-be-a64-selftest`: Encoder bit-pattern spot checks
 ;; Evaluates bindings `_r16-pair` through `_e4d` in order and returns the list (lmod cmod0 fmap irs ir-arith ir-reg mfr mfn cas-ir) consumed by later checks.
 (def- xa-be-a64-selftest-encoder-bit-pattern-spot ()
@@ -1079,6 +1094,7 @@
                      (fx= (xa-be-a64-ir-count-op-loop ir-reg 'fcvt-sd 0) 0)
                      (fx>= (xa-be-a64-ir-count-op-loop ir-reg 'fadd-s 0) 1)))
          (_e3 (if ir-ok nil (error "ir-ok check failed")))
+         (_e3b (if (xa-be-a64-selftest-f32-widen-p) nil (error "f32->f64 fcvt-ds check failed")))
          ;; 4. Targeted audit regression unit checks
          (mfr (vec 'a64-frame nil nil 0 0 0 0 nil nil nil nil (put (map) 0 -32) -48 -64 -80 -96 96 (map) nil (map) nil 0 0 (map) nil (map)))
          (mfn (xa-air-mk-fn "m" nil nil nil nil nil (map) nil (map) nil))
