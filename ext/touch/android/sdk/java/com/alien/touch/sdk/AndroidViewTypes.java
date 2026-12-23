@@ -223,17 +223,13 @@ final class AndroidViewTypes {
     }
 
     static final class TextFieldState {
-        /* am_sdk_s_text_rev_op: [0] max seen rev, [1] pending rev, [2] b0 = rev staged, b1 = text staged. */
-        final long[] rev = new long[3];
+        /* am_sdk_s_text_rev_op: [0] max seen rev, [1] pending rev, [2] b0 = rev staged, b1 = text staged,
+         * [3..4] change (handler, view epoch), [5..6] submit (handler, view epoch), [7] b0 = PROP_ENABLED. */
+        final long[] rev = {0L, 0L, 0L, 0L, 1L, 0L, 1L, 1L};
         String pendingText;
         String committedText = "";
         boolean suppressCallback;
         boolean desiredFocused;
-        boolean propEnabled = true;
-        long changeHandlerId;
-        long submitHandlerId;
-        long viewEpoch = 1L;
-        long submitViewEpoch = 1L;
     }
 
     static final class ToggleState {
@@ -248,6 +244,8 @@ final class AndroidViewTypes {
         final long[] state = new long[TextMeasureCache.NODE_WORDS];
         final long[] bgClipOut = new long[5];
         final long[] xformOut = new long[6];
+        /* LONG_PRESS / SWIPE / REFRESH / DISMISS_MODAL bindings and the touch FSM (am_sdk_s_gesture_op). */
+        final long[] binds = new long[TextMeasureCache.BIND_WORDS];
         View view;
         int kind;
         long incarnation;
@@ -256,8 +254,6 @@ final class AndroidViewTypes {
         TextFieldState textField;
         ToggleState toggle;
         GradientDrawable bgDrawable;
-        long dismissHandlerId;
-        long dismissViewEpoch;
         ValueAnimator transformAnimator;
         Runnable alphaEndAction;
         String nativeKind;
@@ -272,14 +268,8 @@ final class AndroidViewTypes {
         String loadedAssetId;
         AlienImageLruCache.Key committedImageKey;
         AlienImageLruCache.Key pendingImageKey;
-        long longPressHandlerId;
-        long longPressViewEpoch;
         Runnable pendingLongPressRunnable;
         View.OnTouchListener gestureListener;
-        long swipeHandlerId;
-        long swipeViewEpoch;
-        long refreshHandlerId;
-        long refreshViewEpoch;
         ProgressBar refreshSpinner;
         String a11yLabel;
         String a11yRole;
@@ -311,6 +301,7 @@ final class AndroidViewTypes {
 
         void reset(View nextView, int nextKind) {
             TextMeasureCache.nodeReset(state, nextKind);
+            TextMeasureCache.gestureOp(binds, 0, 0L, 0L, 0L, 0L, 0L, null);
             view = nextView;
             kind = nextKind;
             incarnation = 0L;
@@ -319,8 +310,6 @@ final class AndroidViewTypes {
             textField = null;
             toggle = null;
             bgDrawable = null;
-            dismissHandlerId = 0L;
-            dismissViewEpoch = 1L;
             transformAnimator = null;
             alphaEndAction = null;
             nativeKind = null;
@@ -335,14 +324,8 @@ final class AndroidViewTypes {
             loadedAssetId = "";
             committedImageKey = null;
             pendingImageKey = null;
-            longPressHandlerId = 0L;
-            longPressViewEpoch = 1L;
             pendingLongPressRunnable = null;
             gestureListener = null;
-            swipeHandlerId = 0L;
-            swipeViewEpoch = 1L;
-            refreshHandlerId = 0L;
-            refreshViewEpoch = 1L;
             refreshSpinner = null;
             a11yLabel = "";
             a11yRole = "";

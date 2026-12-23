@@ -337,11 +337,10 @@ final class AndroidViewChromeStyle {
         if (target.equals(current)) {
             return;
         }
-        long[] scratch = new long[TextMeasureCache.NODE_WORDS];
         long[] out = new long[2];
-        int atEnd = TextMeasureCache.xformOp(
-            scratch, 1, current.length(), et.getSelectionStart(), et.getSelectionEnd(),
-            target.length(), 0, out);
+        /* planOp 3 runs the am_sdk_s_xform_op 1 selection clamp on a native scratch node (no Java node copy). */
+        int atEnd = TextMeasureCache.planOp(3, 1, current.length(), et.getSelectionStart(), et.getSelectionEnd(),
+            target.length(), 0L, 0L, 0L, 0L, out);
         final int ns = (int) out[0];
         final int ne = (int) out[1];
         final boolean prevSuppress = st.suppressCallback;
@@ -364,7 +363,7 @@ final class AndroidViewChromeStyle {
      * am_sdk_s_text_rev_op rejects a stale (<) or echo (==) rev and applies a newer one as the watermark.
      */
     static void stageTextPair(EditText et, TextFieldState st, int op, long rev) {
-        int r = TextMeasureCache.textRevOp(st.rev, op, rev);
+        int r = TextMeasureCache.textRevOp(st.rev, op, rev, 0L, 0L);
         if (r <= 0) return;
         String incomingText = st.pendingText;
         st.pendingText = null;
@@ -580,13 +579,12 @@ final class AndroidViewChromeStyle {
         }
     }
 
-    static void updateWave3GestureTouchListener(final long id, final NodeRecord rec, final GestureHost host) {
+    /** needTouch = a LONG_PRESS / SWIPE / REFRESH handler is bound; the FSM and classifier run in Typed Alien-S. */
+    static void updateWave3GestureTouchListener(final long id, final NodeRecord rec, boolean needTouch,
+                                                final GestureHost host) {
         final Handler uiHandler = host.uiHandler();
         cancelLongPress(uiHandler, rec);
         View touchTarget = AndroidViewTypes.semanticView(rec);
-        boolean needTouch = (rec.longPressHandlerId != 0L
-            || rec.swipeHandlerId != 0L
-            || rec.refreshHandlerId != 0L);
         if (!needTouch) {
             if (rec.gestureListener != null) {
                 rec.gestureListener = null;
@@ -594,8 +592,8 @@ final class AndroidViewChromeStyle {
             }
             return;
         }
-        final long[] ts = new long[]{-1L, 0L, 0L, 0L, 0L};
-        final long[] fsmOut = new long[1];
+        final long[] g = rec.binds;
+        final long[] fsmOut = new long[4];
 
         rec.gestureListener = new View.OnTouchListener() {
             @Override
@@ -604,9 +602,9 @@ final class AndroidViewChromeStyle {
                 if (rec.gestureListener != this) return false;
                 int action = ev.getActionMasked();
                 if (action == MotionEvent.ACTION_DOWN) {
-                    int act = TextMeasureCache.touchFsmOp(ts, 0, ev.getPointerId(0), ev.getEventTime(),
+                    int act = TextMeasureCache.gestureOp(g, 2, ev.getPointerId(0), ev.getEventTime(),
                         host.pxToQ4(Math.round(ev.getRawX())), host.pxToQ4(Math.round(ev.getRawY())),
-                        (rec.longPressHandlerId != 0L && rec.hasFlag(TextMeasureCache.NF_ENABLED)) ? 1 : 0, fsmOut);
+                        rec.hasFlag(TextMeasureCache.NF_ENABLED) ? 1 : 0, fsmOut);
                     if ((act & 1) != 0) cancelLongPress(uiHandler, rec);
                     if ((act & 2) != 0) {
                         final Runnable lpTask = new Runnable() {
@@ -615,9 +613,10 @@ final class AndroidViewChromeStyle {
                                 if (rec.pendingLongPressRunnable != this) return;
                                 rec.pendingLongPressRunnable = null;
                                 AlienViewBackend.LongPressListener lp = host.longPressListener();
-                                if (host.nodes().get(id) == rec && rec.longPressHandlerId != 0L && lp != null
-                                        && TextMeasureCache.touchFsmOp(ts, 3, 0, 0L, 0L, 0L, 0, fsmOut) != 0) {
-                                    lp.onLongPress(id, rec.longPressHandlerId, rec.longPressViewEpoch);
+                                if (host.nodes().get(id) == rec && lp != null
+                                        && TextMeasureCache.gestureOp(g, 5, 0L, 0L, 0L, 0L, 0L, fsmOut) != 0) {
+                                    lp.onLongPress(id, g[TextMeasureCache.B_LONG_PRESS],
+                                        g[TextMeasureCache.B_LONG_PRESS + 1]);
                                 }
                             }
                         };
@@ -627,52 +626,38 @@ final class AndroidViewChromeStyle {
                     return false;
                 }
                 if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
-                    TextMeasureCache.touchFsmOp(ts, 1, 0, 0L, 0L, 0L, 0, fsmOut);
+                    TextMeasureCache.gestureOp(g, 3, 0L, 0L, 0L, 0L, 0L, fsmOut);
                     cancelLongPress(uiHandler, rec);
                     return false;
                 }
-                if (ev.findPointerIndex((int) ts[0]) < 0) return false;
-                long curXQ4 = host.pxToQ4(Math.round(ev.getRawX()));
-                long curYQ4 = host.pxToQ4(Math.round(ev.getRawY()));
-                int act = TextMeasureCache.touchFsmOp(ts, 2, 0, ev.getEventTime(), curXQ4, curYQ4,
-                    action == MotionEvent.ACTION_UP ? 1 : 0, fsmOut);
+                if (ev.findPointerIndex((int) g[0]) < 0) return false;
+                /* b0 = UP, b1 = enabled node, b2 = vertical scroll owner, b3 = refresh outstanding. */
+                AndroidViewTypes.AlienScrollView sv = rec.scrollView;
+                int flags = (action == MotionEvent.ACTION_UP ? 1 : 0) | (sv != null ? 4 : 0)
+                    | (id != 0L && rec.hasFlag(TextMeasureCache.NF_ENABLED) ? 2 : 0)
+                    | (rec.hasFlag(TextMeasureCache.NF_REFRESHING) ? 8 : 0);
+                int act = TextMeasureCache.gestureOp(g, 4, ev.getEventTime(), host.pxToQ4(Math.round(ev.getRawX())),
+                    host.pxToQ4(Math.round(ev.getRawY())), flags,
+                    sv != null ? sv.ss[TextMeasureCache.SS_COMMITTED_Y] : 0L, fsmOut);
                 if ((act & 1) != 0) cancelLongPress(uiHandler, rec);
-                if ((act & 4) != 0) return true;
-                if ((act & 8) == 0) return false;
-                boolean enabled = rec.hasFlag(TextMeasureCache.NF_ENABLED);
-                AlienGestureClassifier.Sample s0 = new AlienGestureClassifier.Sample(
-                    0, ts[2], ts[3], ts[1], false, false);
-                AlienGestureClassifier.Sample s1 = new AlienGestureClassifier.Sample(
-                    0, curXQ4, curYQ4, ev.getEventTime(), true, false);
-                AlienGestureClassifier.Binding lpB = (rec.longPressHandlerId != 0L && fsmOut[0] == 0L)
-                    ? new AlienGestureClassifier.Binding(
-                        id, rec.longPressHandlerId, rec.longPressViewEpoch, 0L, enabled, true) : null;
-                AlienGestureClassifier.Binding swB = (rec.swipeHandlerId != 0L)
-                    ? new AlienGestureClassifier.Binding(
-                        id, rec.swipeHandlerId, rec.swipeViewEpoch, 0L, enabled, true) : null;
-                AlienGestureClassifier.Binding rfB = (rec.refreshHandlerId != 0L)
-                    ? new AlienGestureClassifier.Binding(
-                        id, rec.refreshHandlerId, rec.refreshViewEpoch, 0L, enabled, true) : null;
-                long logicalY = (rec.scrollView != null) ? rec.scrollView.ss[TextMeasureCache.SS_COMMITTED_Y] : 0L;
-                AlienGestureClassifier.NativeScrollAxis axis = (rec.scrollView != null)
-                    ? AlienGestureClassifier.NativeScrollAxis.VERTICAL : AlienGestureClassifier.NativeScrollAxis.NONE;
-                AlienGestureClassifier.Result res = AlienGestureClassifier.classify(
-                    new AlienGestureClassifier.Sample[]{s0, s1}, lpB, swB, rfB,
-                    axis, logicalY, rec.hasFlag(TextMeasureCache.NF_REFRESHING));
-                if (res.kind == AlienGestureClassifier.Kind.LONG_PRESS && host.longPressListener() != null) {
-                    host.longPressListener().onLongPress(id, rec.longPressHandlerId, rec.longPressViewEpoch);
+                /* Classified kind (act >>> 3): 1 = LONG_PRESS, 2 = SWIPE, 3 = REFRESH; fsmOut = dir, arg0, arg2, ms. */
+                int kind = act >>> 3;
+                if (kind == 1 && host.longPressListener() != null) {
+                    host.longPressListener().onLongPress(id, g[TextMeasureCache.B_LONG_PRESS],
+                        g[TextMeasureCache.B_LONG_PRESS + 1]);
                     return true;
                 }
-                if (res.kind == AlienGestureClassifier.Kind.REFRESH && host.refreshListener() != null) {
-                    host.refreshListener().onRefresh(id, rec.refreshHandlerId, (int) res.arg0, rec.refreshViewEpoch);
+                if (kind == 3 && host.refreshListener() != null) {
+                    host.refreshListener().onRefresh(id, g[TextMeasureCache.B_REFRESH], (int) fsmOut[1],
+                        g[TextMeasureCache.B_REFRESH + 1]);
                     return true;
                 }
-                if (res.kind == AlienGestureClassifier.Kind.SWIPE && host.swipeListener() != null) {
-                    host.swipeListener().onSwipe(id, rec.swipeHandlerId, res.direction,
-                        (int) res.arg0, (int) res.arg2, (int) res.elapsedMs, rec.swipeViewEpoch);
+                if (kind == 2 && host.swipeListener() != null) {
+                    host.swipeListener().onSwipe(id, g[TextMeasureCache.B_SWIPE], (int) fsmOut[0],
+                        (int) fsmOut[1], (int) fsmOut[2], (int) fsmOut[3], g[TextMeasureCache.B_SWIPE + 1]);
                     return true;
                 }
-                return false;
+                return (act & 4) != 0;
             }
         };
         touchTarget.setOnTouchListener(rec.gestureListener);

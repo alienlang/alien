@@ -51,7 +51,6 @@ final class AndroidViewModalPresenter {
 
     private final List<Dialog> activeSheetDialogs = new ArrayList<Dialog>();
     private PresentationEntry[] activePresentations = EMPTY_PRESENTATIONS;
-    private int currentModalDepth = 0;
     private AlienNavTransition.TransitionPlan pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
     private Bitmap pendingTransitionBitmap;
     private ValueAnimator activeTransitionAnimator;
@@ -70,7 +69,7 @@ final class AndroidViewModalPresenter {
     }
 
     int getCurrentModalDepth() {
-        return currentModalDepth;
+        return activePresentations.length;
     }
 
     long consumePendingFocusRootId() {
@@ -105,8 +104,8 @@ final class AndroidViewModalPresenter {
         AlienViewBackend.DismissModalListener l = host.dismissModalListener();
         if (l == null) return;
         NodeRecord rec = host.nodes().get(rootNodeId);
-        l.onDismissModal(rootNodeId, rec != null ? rec.dismissHandlerId : 0L, depth,
-            rec != null ? rec.dismissViewEpoch : 1L);
+        l.onDismissModal(rootNodeId, rec != null ? rec.binds[TextMeasureCache.B_DISMISS] : 0L, depth,
+            rec != null ? rec.binds[TextMeasureCache.B_DISMISS + 1] : 1L);
     }
 
     boolean handleBackPressed() {
@@ -135,7 +134,6 @@ final class AndroidViewModalPresenter {
         detachModalLayer();
         modalLayer.setVisibility(View.GONE);
         activePresentations = EMPTY_PRESENTATIONS;
-        currentModalDepth = 0;
         suppressNextTransition = true;
     }
 
@@ -231,12 +229,10 @@ final class AndroidViewModalPresenter {
         detachModalLayer();
         if (entries == null || entries.length == 0) {
             activePresentations = EMPTY_PRESENTATIONS;
-            currentModalDepth = 0;
             modalLayer.setVisibility(View.GONE);
             return;
         }
         activePresentations = entries.clone();
-        currentModalDepth = entries.length;
         modalLayer.setVisibility(View.VISIBLE);
         final AmProtocol.LongObjMap<NodeRecord> nodes = host.nodes();
         for (int i = 0; i < entries.length; i++) {
