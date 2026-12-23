@@ -21,6 +21,28 @@ _Static_assert(sizeof(AmIosPresentation) == 32U && offsetof(AmIosPresentation, s
 _Static_assert(AM_ANIM_CURVE_LINEAR == 0 && AM_ANIM_CURVE_EASE_IN_OUT == 1 && AM_ANIM_CURVE_SPRING_SNAPPY == 2 &&
                AM_ANIM_CURVE_SPRING_BOUNCY == 3 && AM_PRES_NAV == 1 && AM_EFF_NATIVE == 6 && AM_AMEF_HDR_SIZE == 16U,
                "am_uikit_s_* mirrored wire enums");
+/* am_uikit_s_ui_enum / am_uikit_s_text_rev / am_uikit_s_pres_layout mirror these UIKit + wire values. */
+_Static_assert(NSTextAlignmentLeft == 0 && NSTextAlignmentCenter == 1 && NSTextAlignmentRight == 2 &&
+               UIViewContentModeScaleToFill == 0 && UIViewContentModeScaleAspectFit == 1 &&
+               UIViewContentModeScaleAspectFill == 2 && UIKeyboardTypeDefault == 0 && UIKeyboardTypeNumberPad == 4 &&
+               UIKeyboardTypeEmailAddress == 7 && UIKeyboardTypeWebSearch == 10 && UIReturnKeyDefault == 0 &&
+               UIReturnKeyNext == 4 && UIReturnKeySearch == 6 && UIReturnKeySend == 7 && UIReturnKeyDone == 9 &&
+               UIGestureRecognizerStateBegan == 1 && UIGestureRecognizerStateEnded == 3 &&
+               UIGestureRecognizerStateCancelled == 4 && UIGestureRecognizerStateFailed == 5 &&
+               UISwipeGestureRecognizerDirectionLeft == 2 && UISwipeGestureRecognizerDirectionUp == 4 &&
+               UISwipeGestureRecognizerDirectionDown == 8 && UIViewAutoresizingFlexibleLeftMargin == 1 &&
+               UIViewAutoresizingFlexibleWidth == 2 && UIViewAutoresizingFlexibleRightMargin == 4 &&
+               UIViewAutoresizingFlexibleTopMargin == 8 && UIViewAutoresizingFlexibleHeight == 16 &&
+               UIViewAutoresizingFlexibleBottomMargin == 32 && AM_INPUT_EMAIL == 1 && AM_INPUT_NUMBER == 2 &&
+               AM_INPUT_SEARCH == 3 && AM_INPUT_PASSWORD == 4 && AM_RETURN_DONE == 1 && AM_RETURN_NEXT == 2 &&
+               AM_RETURN_SEARCH == 3 && AM_RETURN_SEND == 4 && AM_GEST_PHASE_BEGIN == 0 && AM_GEST_PHASE_CHANGE == 1 &&
+               AM_GEST_PHASE_END == 2 && AM_GEST_PHASE_CANCEL == 3 && AM_PRES_SHEET == 2 && AM_PRES_ALERT == 3 &&
+               AM_ROLLOVER_LIMIT == 0xFFFFFF00U && AM_EVENT_BUF_MAX_BYTES - AM_AMEV_HDR_SIZE - AM_AMEV_REC_HDR_SIZE ==
+               1048512U, "am_uikit_s_* mirrored UIKit enums");
+/* am_uikit_s_hero_geom reads AmHeroRect as float[6] {x, y, w, h, radius, opacity}. */
+#define AMH_F(f, o) (offsetof(AmHeroRect, f) == (o) && _Generic(((AmHeroRect *)0)->f, float: 1, default: 0))
+_Static_assert(sizeof(AmHeroRect) == 24U && AMH_F(x, 0U) && AMH_F(y, 4U) && AMH_F(w, 8U) && AMH_F(h, 12U) &&
+               AMH_F(radius, 16U) && AMH_F(opacity, 20U), "am_uikit_s_hero_geom AmHeroRect ABI");
 
 CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
                                            int32_t rotQ4, int32_t scaleQ8) {
@@ -42,14 +64,12 @@ static UIColor *color(int32_t rgba) {
   static int32_t cacheKeys[64];
   static BOOL cacheValid[64];
   static UIColor *cacheVals[64];
-  uint32_t u = (uint32_t)rgba;
-  uint32_t slot = (u ^ (u >> 8) ^ (u >> 16) ^ (u >> 24)) & 63U;
+  int64_t slot = am_uikit_s_rgba_unit(rgba, NULL);
   if (cacheValid[slot] && cacheKeys[slot] == rgba)
     return cacheVals[slot];
-  UIColor *c = [UIColor colorWithRed:((u >> 24) & 255) / 255.0
-                               green:((u >> 16) & 255) / 255.0
-                                blue:((u >> 8) & 255) / 255.0
-                               alpha:(u & 255) / 255.0];
+  double ch[4]; /* Typed Alien-S: unit RGBA channels on cache miss */
+  am_uikit_s_rgba_unit(rgba, ch);
+  UIColor *c = [UIColor colorWithRed:ch[0] green:ch[1] blue:ch[2] alpha:ch[3]];
   cacheKeys[slot] = rgba;
   cacheValid[slot] = YES;
   cacheVals[slot] = c;
@@ -407,11 +427,12 @@ static void applyVisualPropsWithCompletion(AMUIKitViewController *vc, AMUIKitNod
                                            void (^changes)(void), BOOL isColorOrAlpha,
                                            void (^completion)(void)) {
   BOOL skip = vc.suppressAnimations || vc.themeSwitching || am_ios_host_is_bulk_update(vc.alienHost) ||
-              am_ios_host_is_full_reset(vc.alienHost) || !n.hasAppliedInitialFrame;
-  /* Typed Alien-S plan: 0 immediate, 1 spring, 2 linear, 3 ease-in-out; ap = {dur_s, stiffness, damping}. */
+              am_ios_host_is_full_reset(vc.alienHost) || !n.hasAppliedInitialFrame || n.animDurationMs <= 0;
+  /* Typed Alien-S plan: 0 immediate, 1 spring, 2 linear, 3 ease-in-out; ap = {dur_s, stiffness, damping}.
+   * Immediate updates never query the reduce-motion accessibility setting. */
   double ap[3] = {0.0, 0.0, 0.0};
   int64_t mode = am_uikit_s_anim_plan(n.animDurationMs, n.animCurve, (skip ? 1 : 0) | (isColorOrAlpha ? 2 : 0) |
-                                      (UIAccessibilityIsReduceMotionEnabled() ? 4 : 0), ap);
+                                      (!skip && UIAccessibilityIsReduceMotionEnabled() ? 4 : 0), ap);
   if (mode <= 0) {
     changes();
     if (completion) completion();
@@ -821,13 +842,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     if (n.chromeBits & AMC_OWNS_BG)
       break;
     UIColor *bg = color(x);
-    if (vc.suppressAnimations || vc.themeSwitching ||
-        am_ios_host_is_bulk_update(vc.alienHost) ||
-        !n.hasAppliedInitialFrame || n.animDurationMs <= 0) {
-      v.backgroundColor = bg;
-    } else {
-      applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES);
-    }
+    applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES); /* applies immediately when not animating */
     break;
   }
   case AM_PROP_FG_RGBA: {
@@ -897,13 +912,8 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     n.lastOpacityQ8 = x;
     n.hasOpacityQ8 = YES;
     CGFloat alpha = (CGFloat)x / 255.0;
-    if (vc.suppressAnimations || vc.themeSwitching ||
-        am_ios_host_is_bulk_update(vc.alienHost) ||
-        !n.hasAppliedInitialFrame || n.animDurationMs <= 0) {
-      if (v.layer.animationKeys.count != 0 || v.alpha != alpha) v.alpha = alpha;
-    } else if (v.layer.animationKeys.count != 0 || v.alpha != alpha) {
+    if (v.layer.animationKeys.count != 0 || v.alpha != alpha)
       applyVisualProps(vc, n, ^{ v.alpha = alpha; }, YES);
-    }
     break;
   }
   case AM_PROP_Z_INDEX:
@@ -951,9 +961,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       ((UILabel *)v).numberOfLines = x;
     break;
   case AM_PROP_TEXT_ALIGN: {
-    NSTextAlignment a = x == 1   ? NSTextAlignmentCenter
-                        : x == 2 ? NSTextAlignmentRight
-                                 : NSTextAlignmentLeft;
+    NSTextAlignment a = (NSTextAlignment)am_uikit_s_ui_enum(0, x);
     if (n.kind == AM_VIEW_TEXT)
       ((UILabel *)v).textAlignment = a;
     else if (n.kind == AM_VIEW_TEXT_FIELD)
@@ -972,12 +980,8 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   case AM_PROP_IMAGE_FIT:
     n.imageFit = x;
     n.hasImageFit = YES;
-    if (n.kind == AM_VIEW_IMAGE && !n.isIcon) {
-      UIImageView *iv = (UIImageView *)v;
-      iv.contentMode = (x == 1) ? UIViewContentModeScaleAspectFill
-                       : (x == 2) ? UIViewContentModeScaleToFill
-                                  : UIViewContentModeScaleAspectFit;
-    }
+    if (n.kind == AM_VIEW_IMAGE && !n.isIcon)
+      ((UIImageView *)v).contentMode = (UIViewContentMode)am_uikit_s_ui_enum(1, x);
     break;
   case AM_PROP_SCALE_Q8:
     n.scaleQ8 = x;
@@ -1024,17 +1028,10 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     break;
   case AM_PROP_A11Y_TRAITS:
     n.a11yTraitsMask = (uint32_t)x;
-    {
-      UIAccessibilityTraits traits = v.accessibilityTraits;
-      if (x & 1) traits |= UIAccessibilityTraitHeader;
-      else traits &= ~UIAccessibilityTraitHeader;
-      if (x & 2) traits |= UIAccessibilityTraitSelected;
-      else traits &= ~UIAccessibilityTraitSelected;
-      v.accessibilityTraits = traits;
-      BOOL hidden = (x & 4) != 0;
-      v.accessibilityElementsHidden = hidden;
-      if (hidden) v.isAccessibilityElement = NO;
-    }
+    v.accessibilityTraits = (UIAccessibilityTraits)am_uikit_s_a11y_traits((int64_t)v.accessibilityTraits, x,
+        (int64_t)UIAccessibilityTraitHeader, (int64_t)UIAccessibilityTraitSelected, 1);
+    v.accessibilityElementsHidden = (x & 4) != 0;
+    if (x & 4) v.isAccessibilityElement = NO;
     break;
   default:
     break;
@@ -1049,25 +1046,14 @@ static NSString *S(const uint8_t *s, uint16_t n) {
                                 encoding:NSUTF8StringEncoding]
              ?: @"";
 }
-static void loadBundledPlaceholderOffMain(AMUIKitViewController *vc, AMUIKitNode *n,
-                                          UIImageView *iv, NSString *phKey) {
-  if (!phKey.length || n.isIcon) return;
-  UIImage *cached = [photoAssetCache() objectForKey:phKey];
-  if (cached) {
-    if (!iv.image) iv.image = cached;
-    return;
-  }
-  UIImage *named = [UIImage imageNamed:phKey];
-  if (named) {
-    NSUInteger cost = (NSUInteger)(named.size.width * named.size.height * named.scale * named.scale * 4.0);
-    [photoAssetCache() setObject:named forKey:phKey cost:cost > 0 ? cost : 1];
-    if (!iv.image) iv.image = named;
-    return;
-  }
-  NSString *bp = [[NSBundle mainBundle] pathForResource:phKey ofType:@"jpg"];
-  if (!bp) bp = [[NSBundle mainBundle] pathForResource:phKey ofType:@"png"];
-  if (!bp) return;
-  NSString *keyCopy = [phKey copy];
+/* Off-main bundled JPEG/PNG decode into photoAssetCache(); the main-queue apply runs only while node n still owns
+ * its current image request generation (placeholder applies fill an empty, non-icon view for the same key).
+ * Returns NO when the bundle has no such resource. */
+static BOOL decodeBundledOffMain(AMUIKitViewController *vc, AMUIKitNode *n, NSString *key, BOOL placeholder) {
+  NSString *bp = [[NSBundle mainBundle] pathForResource:key ofType:@"jpg"];
+  if (!bp) bp = [[NSBundle mainBundle] pathForResource:key ofType:@"png"];
+  if (!bp) return NO;
+  NSString *keyCopy = [key copy];
   NSString *pathCopy = [bp copy];
   uint32_t nodeId = n.nodeId;
   uint64_t reqGen = n.imageRequestGen;
@@ -1080,13 +1066,8 @@ static void loadBundledPlaceholderOffMain(AMUIKitViewController *vc, AMUIKitNode
     if (!ready) {
       UIImage *raw = [UIImage imageWithContentsOfFile:pathCopy];
       if (!raw || bn.imageRequestGen != reqGen) return;
-      ready = raw;
-      if (@available(iOS 15.0, *)) {
-        UIImage *prep = [raw imageByPreparingForDisplay];
-        if (prep) ready = prep;
-      }
-      NSUInteger cost = (NSUInteger)(ready.size.width * ready.size.height * ready.scale * ready.scale * 4.0);
-      [photoAssetCache() setObject:ready forKey:keyCopy cost:cost > 0 ? cost : 1];
+      ready = preparedForDisplay(raw);
+      cachePhoto(ready, keyCopy);
     }
     if (bn.imageRequestGen != reqGen) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1095,11 +1076,27 @@ static void loadBundledPlaceholderOffMain(AMUIKitViewController *vc, AMUIKitNode
       if (!svc || !sn || N(svc, nodeId) != sn || sn.kind != AM_VIEW_IMAGE ||
           sn.imageRequestGen != reqGen) return;
       UIImageView *siv = (UIImageView *)sn.view;
-      if (!siv.image && !sn.isIcon && [sn.imagePlaceholder isEqualToString:keyCopy]) {
+      if (!placeholder || (!siv.image && !sn.isIcon && [sn.imagePlaceholder isEqualToString:keyCopy]))
         siv.image = ready;
-      }
     });
   }];
+  return YES;
+}
+static void loadBundledPlaceholderOffMain(AMUIKitViewController *vc, AMUIKitNode *n,
+                                          UIImageView *iv, NSString *phKey) {
+  if (!phKey.length || n.isIcon) return;
+  UIImage *cached = [photoAssetCache() objectForKey:phKey];
+  if (cached) {
+    if (!iv.image) iv.image = cached;
+    return;
+  }
+  UIImage *named = [UIImage imageNamed:phKey];
+  if (named) {
+    cachePhoto(named, phKey);
+    if (!iv.image) iv.image = named;
+    return;
+  }
+  (void)decodeBundledOffMain(vc, n, phKey, YES);
 }
 static void loadBundledImageOffMain(AMUIKitViewController *vc, AMUIKitNode *n,
                                     UIImageView *iv, NSString *assetKey, BOOL tryNamed) {
@@ -1122,8 +1119,7 @@ static void loadBundledImageOffMain(AMUIKitViewController *vc, AMUIKitNode *n,
   if (tryNamed) {
     UIImage *named = [UIImage imageNamed:assetKey];
     if (named) {
-      NSUInteger cost = (NSUInteger)(named.size.width * named.size.height * named.scale * named.scale * 4.0);
-      [photoAssetCache() setObject:named forKey:assetKey cost:cost > 0 ? cost : 1];
+      cachePhoto(named, assetKey);
       iv.image = named;
       prefetchBundledPhotoSiblings(assetKey);
       return;
@@ -1132,38 +1128,7 @@ static void loadBundledImageOffMain(AMUIKitViewController *vc, AMUIKitNode *n,
   UIImage *ph = n.imagePlaceholder.length ? [photoAssetCache() objectForKey:n.imagePlaceholder] : nil;
   if (iv.image != ph) iv.image = ph;
   if (!ph && n.imagePlaceholder.length) loadBundledPlaceholderOffMain(vc, n, iv, n.imagePlaceholder);
-  NSString *bp = [[NSBundle mainBundle] pathForResource:assetKey ofType:@"jpg"];
-  if (!bp) bp = [[NSBundle mainBundle] pathForResource:assetKey ofType:@"png"];
-  if (!bp) return;
-  NSString *keyCopy = [assetKey copy];
-  NSString *pathCopy = [bp copy];
-  uint32_t nodeId = n.nodeId;
-  __weak AMUIKitViewController *wvc = vc;
-  __weak AMUIKitNode *wn = n;
-  [photoDecodeQueue() addOperationWithBlock:^{
-    AMUIKitNode *bn = wn;
-    if (!wvc || !bn || bn.imageRequestGen != reqGen) return;
-    UIImage *ready = [photoAssetCache() objectForKey:keyCopy];
-    if (!ready) {
-      UIImage *raw = [UIImage imageWithContentsOfFile:pathCopy];
-      if (!raw || bn.imageRequestGen != reqGen) return;
-      ready = raw;
-      if (@available(iOS 15.0, *)) {
-        UIImage *prep = [raw imageByPreparingForDisplay];
-        if (prep) ready = prep;
-      }
-      NSUInteger cost = (NSUInteger)(ready.size.width * ready.size.height * ready.scale * ready.scale * 4.0);
-      [photoAssetCache() setObject:ready forKey:keyCopy cost:cost > 0 ? cost : 1];
-    }
-    if (bn.imageRequestGen != reqGen) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-      AMUIKitViewController *svc = wvc;
-      AMUIKitNode *sn = wn;
-      if (!svc || !sn || N(svc, nodeId) != sn || sn.kind != AM_VIEW_IMAGE ||
-          sn.imageRequestGen != reqGen) return;
-      ((UIImageView *)sn.view).image = ready;
-    });
-  }];
+  if (!decodeBundledOffMain(vc, n, assetKey, NO)) return;
   prefetchBundledPhotoSiblings(assetKey);
 }
 static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
@@ -1217,10 +1182,8 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       iv.tintColor = chromeTint ?: (n.hasFgColor ? n.fgColor : UIColor.labelColor);
     } else {
       n.isIcon = NO;
-      UIViewContentMode cm = !n.hasImageFit     ? UIViewContentModeScaleAspectFill
-                           : (n.imageFit == 1) ? UIViewContentModeScaleAspectFill
-                           : (n.imageFit == 2) ? UIViewContentModeScaleToFill
-                                               : UIViewContentModeScaleAspectFit;
+      UIViewContentMode cm = n.hasImageFit ? (UIViewContentMode)am_uikit_s_ui_enum(1, n.imageFit)
+                                           : UIViewContentModeScaleAspectFill;
       if (iv.contentMode != cm) iv.contentMode = cm;
       if (!iv.clipsToBounds) iv.clipsToBounds = YES;
       iv.tintColor = nil;
@@ -1287,11 +1250,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
           size_t ph = CGImageGetHeight(decoded.CGImage);
           if (pw == 0 || ph == 0 || pw > 4096U || ph > 4096U ||
               (uint64_t)pw * (uint64_t)ph > 16777216ULL) return;
-          UIImage *ready = decoded;
-          if (@available(iOS 15.0, *)) {
-            UIImage *prep = [decoded imageByPreparingForDisplay];
-            if (prep) ready = prep;
-          }
+          UIImage *ready = preparedForDisplay(decoded);
           [photoAssetCache() setObject:ready forKey:x cost:(NSUInteger)(pw * ph * 4U)];
           dispatch_async(dispatch_get_main_queue(), ^{
             AMUIKitViewController *svc = wvc;
@@ -1310,17 +1269,14 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       applyChromeRole(vc, n, x);
     } else {
       clearChromeRole(vc, n);
-      UIAccessibilityTraits t = UIAccessibilityTraitNone;
-      if ([x isEqualToString:@"button"]) t = UIAccessibilityTraitButton;
-      else if ([x isEqualToString:@"image"]) t = UIAccessibilityTraitImage;
-      else if ([x isEqualToString:@"header"]) t = UIAccessibilityTraitHeader;
-      else if ([x isEqualToString:@"link"]) t = UIAccessibilityTraitLink;
-      else if ([x isEqualToString:@"text"]) t = UIAccessibilityTraitStaticText;
-      else if ([x isEqualToString:@"progress"] || [x isEqualToString:@"progressbar"])
-        t = UIAccessibilityTraitUpdatesFrequently;
-      if (n.a11yTraitsMask & 1) t |= UIAccessibilityTraitHeader;
-      if (n.a11yTraitsMask & 2) t |= UIAccessibilityTraitSelected;
-      n.view.accessibilityTraits = t;
+      const UIAccessibilityTraits rt[7] = {UIAccessibilityTraitNone, UIAccessibilityTraitButton,
+          UIAccessibilityTraitImage, UIAccessibilityTraitHeader, UIAccessibilityTraitLink,
+          UIAccessibilityTraitStaticText, UIAccessibilityTraitUpdatesFrequently};
+      /* O(1) gate before UTF-8: every recognized role is ASCII, 4..11 B (the leaf rejects anything else). */
+      NSData *rd = x.length >= 4 && x.length <= 11 ? [x dataUsingEncoding:NSUTF8StringEncoding] : nil;
+      int64_t row = am_uikit_s_a11y_role(rd.bytes, (int64_t)rd.length);
+      n.view.accessibilityTraits = (UIAccessibilityTraits)am_uikit_s_a11y_traits((int64_t)rt[row],
+          n.a11yTraitsMask, (int64_t)UIAccessibilityTraitHeader, (int64_t)UIAccessibilityTraitSelected, 0);
     }
   }
   else if (p == AM_PROP_TEST_ID)
@@ -1360,6 +1316,15 @@ static int ui_unset(void *c, uint32_t id, uint16_t p) {
   static const uint8_t e[1] = {0};
   return ui_str(c, id, p, e, 0);
 }
+/* Swap one per-event recognizer slot: detach `old`, attach `g` (nil unbinds) under the node's enabled flag. */
+static id rebindGesture(AMUIKitNode *n, UIGestureRecognizer *old, UIGestureRecognizer *g) {
+  if (old) [n.view removeGestureRecognizer:old];
+  if (g) {
+    n.view.userInteractionEnabled = n.enabled;
+    [n.view addGestureRecognizer:g];
+  }
+  return g;
+}
 static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
                    uint64_t incarnation, uint32_t gen, uint32_t jump) {
   AMUIKitViewController *vc = VC(c);
@@ -1386,73 +1351,30 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
                       action:@selector(buttonTap:)
             forControlEvents:UIControlEventTouchUpInside];
     } else if (supportsGestureTap(n.kind)) {
-      if (n.tapGesture) {
-        [n.view removeGestureRecognizer:n.tapGesture];
-        n.tapGesture = nil;
-      }
-      if (hd) {
-        n.tapGesture = [[UITapGestureRecognizer alloc]
-            initWithTarget:vc
-                    action:@selector(gestureTap:)];
-        if (n.doubleTapGesture)
-          [n.tapGesture requireGestureRecognizerToFail:n.doubleTapGesture];
-        n.view.userInteractionEnabled = n.enabled;
-        [n.view addGestureRecognizer:n.tapGesture];
-      }
+      UITapGestureRecognizer *tg =
+          hd ? [[UITapGestureRecognizer alloc] initWithTarget:vc action:@selector(gestureTap:)] : nil;
+      if (tg && n.doubleTapGesture) [tg requireGestureRecognizerToFail:n.doubleTapGesture];
+      n.tapGesture = rebindGesture(n, n.tapGesture, tg);
     }
   } else if (ev == AM_EV_DOUBLE_TAP) {
-    if (n.doubleTapGesture) {
-      [n.view removeGestureRecognizer:n.doubleTapGesture];
-      n.doubleTapGesture = nil;
-    }
-    if (hd) {
-      n.doubleTapGesture = [[UITapGestureRecognizer alloc]
-          initWithTarget:vc
-                  action:@selector(gestureDoubleTap:)];
-      n.doubleTapGesture.numberOfTapsRequired = 2;
-      if (n.tapGesture)
-        [n.tapGesture requireGestureRecognizerToFail:n.doubleTapGesture];
-      n.view.userInteractionEnabled = n.enabled;
-      [n.view addGestureRecognizer:n.doubleTapGesture];
-    }
+    UITapGestureRecognizer *dt =
+        hd ? [[UITapGestureRecognizer alloc] initWithTarget:vc action:@selector(gestureDoubleTap:)] : nil;
+    dt.numberOfTapsRequired = 2;
+    if (dt && n.tapGesture) [n.tapGesture requireGestureRecognizerToFail:dt];
+    n.doubleTapGesture = rebindGesture(n, n.doubleTapGesture, dt);
   } else if (ev == AM_EV_PINCH) {
-    if (n.pinchGesture) {
-      [n.view removeGestureRecognizer:n.pinchGesture];
-      n.pinchGesture = nil;
-    }
-    if (hd) {
-      n.pinchGesture = [[UIPinchGestureRecognizer alloc]
-          initWithTarget:vc
-                  action:@selector(gesturePinch:)];
-      n.view.userInteractionEnabled = n.enabled;
-      [n.view addGestureRecognizer:n.pinchGesture];
-    }
+    UIPinchGestureRecognizer *pg =
+        hd ? [[UIPinchGestureRecognizer alloc] initWithTarget:vc action:@selector(gesturePinch:)] : nil;
+    n.pinchGesture = rebindGesture(n, n.pinchGesture, pg);
   } else if (ev == AM_EV_PAN) {
-    if (n.panGesture) {
-      [n.view removeGestureRecognizer:n.panGesture];
-      n.panGesture = nil;
-    }
-    if (hd) {
-      n.panGesture = [[UIPanGestureRecognizer alloc]
-          initWithTarget:vc
-                  action:@selector(gesturePan:)];
-      n.view.userInteractionEnabled = n.enabled;
-      [n.view addGestureRecognizer:n.panGesture];
-    }
+    n.panGesture = rebindGesture(
+        n, n.panGesture, hd ? [[UIPanGestureRecognizer alloc] initWithTarget:vc action:@selector(gesturePan:)] : nil);
   } else if (ev == AM_EV_LONG_PRESS) {
-    if (n.longPressGesture) {
-      [n.view removeGestureRecognizer:n.longPressGesture];
-      n.longPressGesture = nil;
-    }
-    if (hd) {
-      UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
-          initWithTarget:vc action:@selector(gestureLongPress:)];
-      lp.minimumPressDuration = 0.5;
-      lp.allowableMovement = 8.0;
-      n.longPressGesture = lp;
-      n.view.userInteractionEnabled = n.enabled;
-      [n.view addGestureRecognizer:lp];
-    }
+    UILongPressGestureRecognizer *lp =
+        hd ? [[UILongPressGestureRecognizer alloc] initWithTarget:vc action:@selector(gestureLongPress:)] : nil;
+    lp.minimumPressDuration = 0.5;
+    lp.allowableMovement = 8.0;
+    n.longPressGesture = rebindGesture(n, n.longPressGesture, lp);
   } else if (ev == AM_EV_SWIPE) {
     for (UISwipeGestureRecognizer *sg in n.swipeGestures) [n.view removeGestureRecognizer:sg];
     n.swipeGestures = nil;
@@ -1562,21 +1484,19 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   if (!_allowedDeepLinkHostSet || !url.host || ![_allowedDeepLinkHostSet containsObject:url.host]) return NO;
   if (url.query != nil || url.fragment != nil || url.port != nil ||
       url.user != nil || url.password != nil) return NO;
-  /* Validate raw absoluteString directly so NSURL.path cannot percent-decode or canonicalize (sec. A.5.4). */
+  /* Validate raw absoluteString directly so NSURL.path cannot percent-decode or canonicalize (sec. A.5.4).
+   * O(1) gate before UTF-8: rawHost must equal url.host and the route is <= 2048 UTF-8 B (>= its UTF-16 units). */
   NSString *raw = url.absoluteString;
-  if (!raw || ![raw hasPrefix:@"https://"]) return NO;
-  NSString *afterScheme = [raw substringFromIndex:8];
-  if ([afterScheme rangeOfCharacterFromSet:
-          [NSCharacterSet characterSetWithCharactersInString:@"?#%@:\\"]].location != NSNotFound) {
-    return NO;
-  }
-  NSRange slash = [afterScheme rangeOfString:@"/"];
-  NSString *rawHost = (slash.location == NSNotFound) ? afterScheme : [afterScheme substringToIndex:slash.location];
-  if (![rawHost isEqualToString:url.host] || ![_allowedDeepLinkHostSet containsObject:rawHost]) return NO;
-  NSString *rawPath = (slash.location == NSNotFound) ? @"/" : [afterScheme substringFromIndex:slash.location];
-  NSData *d = [rawPath dataUsingEncoding:NSUTF8StringEncoding];
-  if (!d || d.length > UINT16_MAX || !am_ios_valid_deep_link_route(d.bytes, d.length)) return NO;
-  int rc = am_ios_host_enqueue_deep_link(_alienHost, d.bytes, (uint16_t)d.length);
+  NSData *rd = raw.length <= 8U + 2048U + url.host.length ? [raw dataUsingEncoding:NSUTF8StringEncoding] : nil;
+  const uint8_t *rb = rd.bytes;
+  int64_t sl = am_uikit_s_deep_link(rb, (int64_t)rd.length); /* Typed Alien-S: "https://", no ?#%@:\, first '/' */
+  if (sl < 0) return NO;
+  NSString *rawHost = [[NSString alloc] initWithBytes:rb + 8 length:(NSUInteger)sl - 8U encoding:NSUTF8StringEncoding];
+  if (!rawHost || ![rawHost isEqualToString:url.host] || ![_allowedDeepLinkHostSet containsObject:rawHost]) return NO;
+  const uint8_t *path = sl < (int64_t)rd.length ? rb + sl : (const uint8_t *)"/";
+  size_t pathLen = sl < (int64_t)rd.length ? rd.length - (size_t)sl : 1U;
+  if (!am_ios_valid_deep_link_route(path, pathLen)) return NO;
+  int rc = am_ios_host_enqueue_deep_link(_alienHost, path, (uint16_t)pathLen);
   if (rc != AM_OK) return NO;
   (void)am_ios_host_drain_deep_link(_alienHost, 0);
   [self dispatchCommittedEffects];
@@ -1716,16 +1636,10 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (void)gesturePinch:(UIPinchGestureRecognizer *)g {
   AMUIKitNode *n = nodeForView(self, g.view);
   if (!n || n.pinchGesture != g || !n->_handlers[AM_EV_PINCH]) return;
-  uint32_t phase = AM_GEST_PHASE_CHANGE;
-  if (g.state == UIGestureRecognizerStateBegan) {
-    phase = AM_GEST_PHASE_BEGIN;
+  uint32_t phase = (uint32_t)am_uikit_s_ui_enum(4, g.state); /* UIGestureRecognizerState -> AM_GEST_PHASE_* */
+  if (phase == AM_GEST_PHASE_BEGIN) {
     n.pinchStartScale = am_uikit_s_clamp_finite(g.scale, 0.01, 1000.0, 1.0);
     n.pinchStartTransform = n.view.transform;
-  } else if (g.state == UIGestureRecognizerStateEnded) {
-    phase = AM_GEST_PHASE_END;
-  } else if (g.state == UIGestureRecognizerStateCancelled ||
-             g.state == UIGestureRecognizerStateFailed) {
-    phase = AM_GEST_PHASE_CANCEL;
   }
   int32_t scaleQ8 = (int32_t)am_uikit_s_pinch_q8(g.scale, n.pinchStartScale, phase == AM_GEST_PHASE_BEGIN);
   CGPoint loc = [g locationInView:n.view];
@@ -1736,11 +1650,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (void)gesturePan:(UIPanGestureRecognizer *)g {
   AMUIKitNode *n = nodeForView(self, g.view);
   if (!n || n.panGesture != g || !n->_handlers[AM_EV_PAN]) return;
-  uint32_t phase = AM_GEST_PHASE_CHANGE;
-  if (g.state == UIGestureRecognizerStateBegan) phase = AM_GEST_PHASE_BEGIN;
-  else if (g.state == UIGestureRecognizerStateEnded) phase = AM_GEST_PHASE_END;
-  else if (g.state == UIGestureRecognizerStateCancelled ||
-           g.state == UIGestureRecognizerStateFailed) phase = AM_GEST_PHASE_CANCEL;
+  uint32_t phase = (uint32_t)am_uikit_s_ui_enum(4, g.state);
   UIView *parentView = n.view.superview ?: self.view;
   CGPoint tr = (phase == AM_GEST_PHASE_BEGIN) ? CGPointZero : [g translationInView:parentView];
   CGPoint vel = (phase == AM_GEST_PHASE_BEGIN || phase == AM_GEST_PHASE_CANCEL)
@@ -1879,13 +1789,10 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (void)gestureSwipe:(UISwipeGestureRecognizer *)g {
   AMUIKitNode *n = nodeForView(self, g.view);
   if (!n || !n->_handlers[AM_EV_SWIPE]) return;
-  uint32_t dir = 2;
-  int32_t dx = 1024, dy = 0;
-  if (g.direction == UISwipeGestureRecognizerDirectionLeft) { dir = 1; dx = -1024; dy = 0; }
-  else if (g.direction == UISwipeGestureRecognizerDirectionUp) { dir = 3; dx = 0; dy = -1024; }
-  else if (g.direction == UISwipeGestureRecognizerDirectionDown) { dir = 4; dx = 0; dy = 1024; }
-  (void)am_ios_host_send_swipe(_alienHost, n.nodeId, n->_handlers[AM_EV_SWIPE],
-                               am_ios_host_view_epoch(_alienHost), dx, dir, dy, 120, 0);
+  int64_t sw = am_uikit_s_ui_enum(5, (int64_t)g.direction); /* dir | (u16 dx) << 8 | (u16 dy) << 24 */
+  (void)am_ios_host_send_swipe(_alienHost, n.nodeId, n->_handlers[AM_EV_SWIPE], am_ios_host_view_epoch(_alienHost),
+                               (int16_t)(uint16_t)(sw >> 8), (uint32_t)(sw & 255), (int16_t)(uint16_t)(sw >> 24),
+                               120, 0);
   [self dispatchCommittedEffects];
 }
 - (void)refreshTriggered:(UIRefreshControl *)rc {
@@ -1921,24 +1828,22 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   UIView *view = self.viewIfLoaded;
   if (!_alienHost || !view.window || view.bounds.size.width <= 0)
     return AM_ERR_INVALID;
-  _displayScaleQ4 = MAX(AM_SCALE_Q4_MIN, q4(view.traitCollection.displayScale));
   UIEdgeInsets x = view.safeAreaInsets;
+  /* Typed Alien-S batch Q4: {width, height, top, bottom, left, right, keyboard, display scale}. */
+  const double pts[8] = {view.bounds.size.width, view.bounds.size.height, x.top, x.bottom, x.left, x.right,
+                         _keyboardBottomPt, view.traitCollection.displayScale};
+  int32_t q[8] = {0};
+  (void)am_uikit_s_q4_vec(pts, (uint32_t *)(void *)q, 8);
+  _displayScaleQ4 = MAX(AM_SCALE_Q4_MIN, q[7]);
   if (_uiProfile == AM_PROFILE_WAVE3_V1) {
-    int rc = am_ios_host_send_viewport_insets(
-        _alienHost, q4(self.view.bounds.size.width),
-        q4(self.view.bounds.size.height), q4(x.top), q4(x.bottom),
-        q4(x.left), q4(x.right), q4(_keyboardBottomPt), _displayScaleQ4,
-        reset, 0);
+    int rc = am_ios_host_send_viewport_insets(_alienHost, q[0], q[1], q[2], q[3], q[4], q[5], q[6], _displayScaleQ4,
+                                              reset, 0);
     if (rc == AM_OK) (void)am_ios_host_drain_deep_link(_alienHost, 0);
     return rc;
   }
   if (reset)
-    return am_ios_host_send_viewport_reset(
-        _alienHost, q4(self.view.bounds.size.width),
-        q4(self.view.bounds.size.height), q4(x.top), q4(x.bottom), _displayScaleQ4);
-  return am_ios_host_send_viewport(
-      _alienHost, q4(self.view.bounds.size.width), q4(self.view.bounds.size.height),
-      q4(x.top), q4(x.bottom), _displayScaleQ4);
+    return am_ios_host_send_viewport_reset(_alienHost, q[0], q[1], q[2], q[3], _displayScaleQ4);
+  return am_ios_host_send_viewport(_alienHost, q[0], q[1], q[2], q[3], _displayScaleQ4);
 }
 - (void)viewDidLayoutSubviews {
   [super viewDidLayoutSubviews];
@@ -2060,8 +1965,10 @@ static BOOL nodeHasAppTransform(AMUIKitNode *n) {
   if (!n || !n->_handlers[AM_EV_TEXT_CHANGE])
     return;
   NSData *d = [(f.text ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
-  uint32_t oldRev = n.localEditRev, base = MAX(n.textRev, oldRev);
-  if (base >= AM_ROLLOVER_LIMIT - 2U) {
+  uint32_t oldRev = n.localEditRev;
+  /* Typed Alien-S: -1 revision rollover reset, 0 oversized edit, else the next even local revision. */
+  int64_t rev = am_uikit_s_text_rev(n.textRev, oldRev, d ? (int64_t)d.length : -1);
+  if (rev < 0) {
     _suppressCallbacks = YES;
     f.text = n.committedText ?: @"";
     _suppressCallbacks = NO;
@@ -2071,13 +1978,11 @@ static BOOL nodeHasAppTransform(AMUIKitNode *n) {
     return;
   }
   int rc = AM_ERR_INVALID;
-  if (d && d.length <= UINT16_MAX &&
-      d.length <= AM_EVENT_BUF_MAX_BYTES - AM_AMEV_HDR_SIZE - AM_AMEV_REC_HDR_SIZE) {
-    uint32_t rev = (base + 2U) & ~1U;
-    n.localEditRev = rev;
-    rc = am_ios_host_send_text_change(
-        _alienHost, n.nodeId, n->_handlers[AM_EV_TEXT_CHANGE],
-        am_ios_host_view_epoch(_alienHost), rev, d.bytes, (uint16_t)d.length, 0);
+  if (rev > 0) {
+    n.localEditRev = (uint32_t)rev;
+    rc = am_ios_host_send_text_change(_alienHost, n.nodeId, n->_handlers[AM_EV_TEXT_CHANGE],
+                                      am_ios_host_view_epoch(_alienHost), (uint32_t)rev, d.bytes,
+                                      (uint16_t)d.length, 0);
   }
   if (N(self, n.nodeId) != n)
     return; /* The edit remounted the field, or Pass 2 reset the host. */
@@ -2100,20 +2005,18 @@ static BOOL nodeHasAppTransform(AMUIKitNode *n) {
   int32_t h = q4(s.bounds.size.height);
   if (n.kind == AM_VIEW_LAZY_LIST && (n.scrollParked || h <= 0))
     return;
-  uint32_t epoch = am_ios_host_view_epoch(_alienHost);
-  if (_scrollSampleEpoch != epoch) {
-    _scrollSampleEpoch = epoch;
-    _scrollSampleSeq = 0;
-  }
-  if (_scrollSampleSeq >= AM_ROLLOVER_LIMIT - 1U) {
+  /* Typed Alien-S: per-epoch sample seq (rollover -> viewport reset) and clamp(y, 0, max(0, content - h)). */
+  int64_t st[6] = {am_ios_host_view_epoch(_alienHost), _scrollSampleEpoch, _scrollSampleSeq, y, n.contentHeight, h};
+  int64_t seq = am_uikit_s_scroll_sample(st);
+  _scrollSampleEpoch = (uint32_t)st[1];
+  _scrollSampleSeq = (uint32_t)st[2];
+  if (seq < 0) {
     (void)[self sendViewportRequestReset:YES];
     return;
   }
-  y = am_clamp_i64(y, 0, MAX(INT64_C(0), n.contentHeight - h));
   /* Lazy windows still need scroll samples when there is no app handler. */
-  int rc = am_ios_host_send_scroll_provenance(
-      _alienHost, n.nodeId, n->_handlers[AM_EV_SCROLL], epoch,
-      n.bindIncarnation, n.scrollGen, n.jumpSeq, ++_scrollSampleSeq, y, h, 0, 0);
+  int rc = am_ios_host_send_scroll_provenance(_alienHost, n.nodeId, n->_handlers[AM_EV_SCROLL], (uint32_t)st[0],
+      n.bindIncarnation, n.scrollGen, n.jumpSeq, (uint32_t)seq, st[3], h, 0, 0);
   if (rc == AM_ERR_BUSY || N(self, n.nodeId) != n)
     return; /* An in-flight patch or reset already controls this view. */
   if (rc == AM_OK) {
