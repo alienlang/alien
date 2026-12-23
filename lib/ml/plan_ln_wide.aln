@@ -1,0 +1,712 @@
+;;; lib/ml/plan_ln_wide.aln -- Wide (cols > 64) multi-warp vectorized f32/bf16 LayerNorm & SwishLayerNorm GIR kernels
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). All GPU kernels are Alien-S-GPU GIR ASTs verified
+;;; through ml.gpu_fe and ml.gpu_verify and compiled via ml.ptx_emit_sm80 / ptx_emit_sm90a / ml.ptx_emit.
+;;;
+;;; Architecture (4 warps = 128 threads per row, 1 CTA per row):
+;;;   - In-warp 5-step f64 butterfly shuffle (shfl.sync.bfly.b32) + 4-f64 SMEM cross-warp combine:
+;;;     2 bar.sync total in forward (64 B SMEM), 3 bar.sync total in backward dX (128 B SMEM),
+;;;     down from 17 / 26 bar.sync in the legacy 128-thread SMEM-tree kernels.
+;;;   - Register-cached regime (64 < cols <= 512, <= 4 elements/thread): loads x (and dy/w/b in bwd)
+;;;     from global HBM ONLY ONCE into per-thread registers, using ld/st.global.v4.f32 (f32) or
+;;;     ld/st.global.v2.u32 (bf16) when aligned, with exact contiguous-chunk left-to-right scalar fallback.
+;;;   - Streaming regime (cols > 512): 128-bit ld/st.global.v4.f32 (f32) and 128-bit ld/st.global.v4.u32
+;;;     / 64-bit v2.u32 (bf16) when aligned, with 4x-unrolled coalesced stride-128 (c = tid + k*128)
+;;;     scalar fallback for full L2 warp coalescing and peak ILP on odd/unaligned views.
+;;;   - Numerical reduction contract (f64 parallel reduction):
+;;;     Both regimes accumulate mean, variance, and backward dX inner products in f64, guaranteeing tight
+;;;     finite-input accuracy (<= 1e-6 f32 / <= 1 ULP bf16) across aligned and unaligned views.
+;;;     Register-cached (cols <= 512) is additionally bit-for-bit alignment-invariant because aligned
+;;;     and unaligned paths execute the exact same per-thread 4-element contiguous-chunk reduction order.
+;;;     Streaming (cols > 512) uses contiguous vector chunks when aligned and coalesced stride-128 when
+;;;     unaligned; non-associative catastrophic cancellation (e.g. [1e20, 1.0, -1e20, 0]) follows each
+;;;     path's deterministic parallel reduction tree order (same contract as cuDNN/Triton/PyTorch).
+;;;   - Runtime pointer-alignment checks via (slice-aligned-p slice align) guarantee zero misaligned
+;;;     vector traps on arbitrary VIEW offsets while keeping CUDA Graph capture/replay 100% safe.
+
+(module ml.plan_ln_wide
+  (import ml.exec_wire :as ew)
+  (import ml.plan_swish_ln :as sln)
+  (export wide-row-p wide-rc-p
+          ln-wide-fwd-key ln-wide-fwd-ast ln-wide-fwd-args
+          ln-wide-dx-key ln-wide-dx-ast
+          swish-ln-wide-fwd-key-dt swish-ln-wide-fwd-ast-dt
+          swish-ln-wide-dx-key-dt swish-ln-wide-dx-ast-dt)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Eligibility predicates and shared wide-kernel helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when cols uses the wide multi-warp vectorized kernels (cols > 64).
+  (def wide-row-p ((cols i64)) -> bool (fx> cols 64))
+
+  ;; True when cols fits the register-cached multi-warp regime (64 < cols <= 512, <= 4 elems/thread).
+  (def wide-rc-p ((cols i64)) -> bool (and (fx> cols 64) (fx<= cols 512)))
+
+  ;; Conjoins a list of boolean GIR expressions (empty list -> true).
+  (def- and-all ((es (list any))) -> any
+    (cond ((null es) 'true)
+          ((null (cdr es)) (car es))
+          (t `(and ,(car es) ,(and-all (cdr es))))))
+
+  ;; Builds a slice-alignment predicate list for (slice . align) pairs.
+  (def- align-preds ((pairs (list any))) -> (list any)
+    (if (null pairs) nil
+      (cons `(slice-aligned-p ,(car (car pairs)) ,(cdr (car pairs))) (align-preds (cdr pairs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Multi-warp (4-warp) butterfly + 4-f64 SMEM cross-warp reduction (1 bar.sync)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reduces one f64 variable v across all 4 warps using offset off in 4-f64 SMEM array sw (1 bar.sync).
+  (def- xwarp-reduce1 ((v sym) (off i64)) -> (list any)
+    (append (sln/wr-bfly v)
+            (list `(if (= lane 0) (shared-put! sw ,(if (fx= off 0) 'warp `(+ warp ,off)) ,v))
+                  '(sync-threads)
+                  `(set! ,v (+ (+ (shared-at sw ,off) (shared-at sw ,(fx+ off 1)))
+                               (+ (shared-at sw ,(fx+ off 2)) (shared-at sw ,(fx+ off 3))))))))
+
+  ;; Reduces two f64 variables (v1, v2) across all 4 warps in ONE single bar.sync at offsets (off1, off2) in sw.
+  (def- xwarp-reduce2 ((v1 sym) (off1 i64) (v2 sym) (off2 i64)) -> (list any)
+    (append (sln/wr-bfly v1) (sln/wr-bfly v2)
+            (list `(if (= lane 0) (progn (shared-put! sw (+ warp ,off1) ,v1) (shared-put! sw (+ warp ,off2) ,v2)))
+                  '(sync-threads)
+                  `(set! ,v1 (+ (+ (shared-at sw ,off1) (shared-at sw ,(fx+ off1 1)))
+                                (+ (shared-at sw ,(fx+ off1 2)) (shared-at sw ,(fx+ off1 3)))))
+                  `(set! ,v2 (+ (+ (shared-at sw ,off2) (shared-at sw ,(fx+ off2 1)))
+                                (+ (shared-at sw ,(fx+ off2 2)) (shared-at sw ,(fx+ off2 3))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Vectorized load/store & element-math helpers (f32 v4, bf16 v2/v4, scalar)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs two f32 expressions (lo, hi) into one u32 carrying two RNE bf16 values.
+  (def- pack-bf16-u32 ((lo any) (hi any)) -> any
+    `(bit-or (f32-to-bf16-u32 ,lo) (shl (f32-to-bf16-u32 ,hi) (cast u32 16))))
+
+  ;; Loads 4 contiguous elements of dtype dt from buf at idx into f32 locals pfx0..pfx3.
+  ;; f32 uses ld.global.v4.f32 (128-bit); bf16 uses ld.global.v2.u32 (64-bit) + unpack.
+  (def- vec4-load-into ((dt sym) (buf sym) (idx any) (pfx str)) -> (list any)
+    (let ((v0 (sln/knm pfx 0)) (v1 (sln/knm pfx 1)) (v2 (sln/knm pfx 2)) (v3 (sln/knm pfx 3)))
+      (if (eq dt 'f32)
+        (list `(load-v4! ,buf ,idx ,v0 ,v1 ,v2 ,v3))
+        (list `(let ((pk0 u32 (cast u32 0)) (pk1 u32 (cast u32 0)))
+                 (load-v2! ,buf ,idx pk0 pk1)
+                 (set! ,v0 (bf16-u32-to-f32 pk0))
+                 (set! ,v1 (bf16-u32-to-f32 (shr pk0 (cast u32 16))))
+                 (set! ,v2 (bf16-u32-to-f32 pk1))
+                 (set! ,v3 (bf16-u32-to-f32 (shr pk1 (cast u32 16)))))))))
+
+  ;; Contiguous chunk column expression for strip k (vc + k), identical across vector and scalar paths.
+  (def- vc-col ((k i64)) -> any (if (fx= k 0) 'vc `(+ vc (cast i64 ,k))))
+
+  ;; Guarded scalar loads of 4 contiguous elements (vc + 0..3, ok0..ok3) from buf (+ off col) into pfx0..pfx3.
+  (def- scalar4-load-into ((dt sym) (buf sym) (off any) (pfx str)) -> (list any)
+    (list `(if ok0 (set! ,(sln/knm pfx 0) ,(sln/load-f32 dt buf (if (null off) (vc-col 0) `(+ ,off ,(vc-col 0))))))
+          `(if ok1 (set! ,(sln/knm pfx 1) ,(sln/load-f32 dt buf (if (null off) (vc-col 1) `(+ ,off ,(vc-col 1))))))
+          `(if ok2 (set! ,(sln/knm pfx 2) ,(sln/load-f32 dt buf (if (null off) (vc-col 2) `(+ ,off ,(vc-col 2))))))
+          `(if ok3 (set! ,(sln/knm pfx 3) ,(sln/load-f32 dt buf (if (null off) (vc-col 3) `(+ ,off ,(vc-col 3))))))))
+
+  ;; Zero-initialized 4-strip local bindings ((pfx0 ty 0.0) ... (pfx3 ty 0.0)).
+  (def- zero4 ((pfx str) (ty sym)) -> (list any)
+    (list (list (sln/knm pfx 0) ty 0.0) (list (sln/knm pfx 1) ty 0.0)
+          (list (sln/knm pfx 2) ty 0.0) (list (sln/knm pfx 3) ty 0.0)))
+
+  ;; Forward f32 output expression from x-value xv, weight wv, optional bias bv (swish, rnd).
+  (def- fwd-val-f32 ((swish bool) (biased bool) (rnd i64) (xv any) (wv any) (bv any) (k i64)) -> any
+    (let* ((wt `(* (* (- (cast f64 ,xv) mu) rstd) (cast f64 ,wv)))
+           (ln-a (if biased `(+ ,wt (cast f64 ,bv)) wt)))
+      (sln/fwd-out-expr swish 'f64 rnd xv ln-a k)))
+
+  ;; Stores 4 contiguous forward outputs (x0..x3, w0..w3, b0..b3) into y at off using v4.f32 or v2.u32.
+  (def- vec4-fwd-store ((dt sym) (swish bool) (biased bool) (rnd i64) (off any)) -> any
+    (let ((e0 (fwd-val-f32 swish biased rnd 'x0 'w0 'b0 0))
+          (e1 (fwd-val-f32 swish biased rnd 'x1 'w1 'b1 1))
+          (e2 (fwd-val-f32 swish biased rnd 'x2 'w2 'b2 2))
+          (e3 (fwd-val-f32 swish biased rnd 'x3 'w3 'b3 3)))
+      (if (eq dt 'f32)
+        `(store-v4! y ,off ,e0 ,e1 ,e2 ,e3)
+        `(store-v2! y ,off ,(pack-bf16-u32 e0 e1) ,(pack-bf16-u32 e2 e3)))))
+
+  ;; Stores one scalar forward output element k into y at (+ base (+ vc k)).
+  (def- scalar-fwd-store ((dt sym) (swish bool) (biased bool) (rnd i64) (k i64)) -> any
+    (let ((xv (sln/knm "x" k)) (wv (sln/knm "w" k)) (bv (sln/knm "b" k)))
+      `(if ,(sln/knm "ok" k)
+         ,(sln/store-f32 dt 'y `(+ base ,(vc-col k)) (fwd-val-f32 swish biased rnd xv wv bv (fx+ k 4))))))
+
+  ;; SwishLN backward dX final f32 value from dy*sig, f64 LN dX, and optional residual prev value.
+  (def- sln-dx-f32 ((nat bool) (has-add bool) (prev-e any) (dsx any) (dxl-a any) (k i64)) -> any
+    (let ((ds (sln/bf16r-if nat dsx))
+          (dxl (if nat (sln/acc-to-bf16-f32 'f64 dxl-a k) `(cast f32 ,dxl-a))))
+      `(+ ,dxl ,(if has-add (sln/bf16r-if nat `(+ ,prev-e ,ds)) ds))))
+
+  ;; Left-to-right 4-element accumulation ((((acc + e0) + e1) + e2) + e3).
+  (def- add4-ltr ((acc sym) (e0 any) (e1 any) (e2 any) (e3 any)) -> any
+    `(set! ,acc (+ (+ (+ (+ ,acc ,e0) ,e1) ,e2) ,e3)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Register-cached (64 < cols <= 512) multi-warp Forward & Backward dX
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds forward register-cached multi-warp kernel AST (<= 512 cols, 1 HBM read of x, 2 bar.sync).
+  (def- make-fwd-rc-ast ((kname sym) (dt sym) (wdt sym) (biased bool) (swish bool) (rnd i64)) -> any
+    (let* ((params (append `((x ,(sln/r-slice dt)) (w ,(sln/r-slice wdt)))
+                           (if biased `((b ,(sln/r-slice wdt))) nil)
+                           `((y ,(sln/w-slice dt)) (rows i32) (cols i32) (eps f64))))
+           (al-d (if (eq dt 'bf16) 8 16))
+           (al-w (if (eq wdt 'bf16) 8 16))
+           (apairs (append (list (cons 'x al-d) (cons 'y al-d) (cons 'w al-w))
+                           (if biased (list (cons 'b al-w)) nil)))
+           (vec-cond (and-all (cons '(= (bit-and width (cast i64 3)) (cast i64 0)) (align-preds apairs)))))
+      `(def-kernel ,kname ,params (:block (128 1 1) :smem ((sw f64 8)) :checked nil)
+         (let* ((tid i32 (tid-x)) (tid64 i64 (cast i64 tid))
+                (lane i32 (bit-and tid 31)) (warp i32 (shr tid 5))
+                (row i64 (cast i64 (bid-x))) (nrows i64 (cast i64 rows)) (width i64 (cast i64 cols)))
+           (if (and (< row nrows) (and (> width (cast i64 0)) (<= width (cast i64 512))))
+             (let* ((base i64 (* row width)) (d f64 (cast f64 cols))
+                    (vec_ok bool ,vec-cond)
+                    (vc i64 (shl tid64 (cast i64 2)))
+                    (ok0 bool (< vc width))
+                    (ok1 bool (< (+ vc (cast i64 1)) width))
+                    (ok2 bool (< (+ vc (cast i64 2)) width))
+                    (ok3 bool (< (+ vc (cast i64 3)) width))
+                    ,@(zero4 "x" 'f32)
+                    (sum f64 0.0) (ss f64 0.0) (mu f64 0.0) (rstd f64 0.0))
+               ;; Single HBM read of x into registers x0..x3 (identical chunk layout across vec/scalar)
+               (if vec_ok
+                 (if ok0 (progn ,@(vec4-load-into dt 'x '(+ base vc) "x")))
+                 (progn ,@(scalar4-load-into dt 'x 'base "x")))
+               ;; Pass 1 (mean) strictly left-to-right from registers + 4-warp butterfly + 1 bar.sync
+               ,(add4-ltr 'sum '(cast f64 x0) '(cast f64 x1) '(cast f64 x2) '(cast f64 x3))
+               ,@(xwarp-reduce1 'sum 0)
+               (set! mu (/ sum d))
+               ;; Pass 2 (variance) strictly left-to-right from registers + 4-warp butterfly + 1 bar.sync
+               (let ((d0 f64 (if ok0 (- (cast f64 x0) mu) 0.0))
+                     (d1 f64 (if ok1 (- (cast f64 x1) mu) 0.0))
+                     (d2 f64 (if ok2 (- (cast f64 x2) mu) 0.0))
+                     (d3 f64 (if ok3 (- (cast f64 x3) mu) 0.0)))
+                 ,(add4-ltr 'ss '(* d0 d0) '(* d1 d1) '(* d2 d2) '(* d3 d3)))
+               ,@(xwarp-reduce1 'ss 4)
+               (set! rstd (/ 1.0 (sqrt (+ (/ ss d) eps))))
+               ;; Pass 3: load w (and b) locally, normalize from cached x0..x3, store y
+               (let (,@(zero4 "w" 'f32) ,@(if biased (zero4 "b" 'f32) nil))
+                 (if vec_ok
+                   (if ok0
+                     (progn
+                       ,@(vec4-load-into wdt 'w 'vc "w")
+                       ,@(if biased (vec4-load-into wdt 'b 'vc "b") nil)
+                       ,(vec4-fwd-store dt swish biased rnd '(+ base vc))))
+                   (progn
+                     ,@(scalar4-load-into wdt 'w nil "w")
+                     ,@(if biased (scalar4-load-into wdt 'b nil "b") nil)
+                     ,(scalar-fwd-store dt swish biased rnd 0) ,(scalar-fwd-store dt swish biased rnd 1)
+                     ,(scalar-fwd-store dt swish biased rnd 2) ,(scalar-fwd-store dt swish biased rnd 3))))))))))
+
+  ;; Phase-1 dX prep for register-cached strip k: computes gv_k (and sg_k for SwishLN) and accumulates sa, sx.
+  (def- rc-dx-prep ((swish bool) (biased bool) (nat bool) (k i64)) -> any
+    (let ((xv (sln/knm "x" k)) (dyv (sln/knm "dy" k)) (wv (sln/knm "w" k)) (bv (sln/knm "b" k))
+          (gv (sln/knm "gv" k)) (sg (sln/knm "sg" k)))
+      `(if ,(sln/knm "ok" k)
+         ,(if (not swish)
+            `(let ((xh f64 (* (- (cast f64 ,xv) mu) rstd))
+                   (g f64 (* (cast f64 ,dyv) (cast f64 ,wv))))
+               (set! ,gv g) (set! sa (+ sa g)) (set! sx (+ sx (* g xh))))
+            `(let* ((xh f64 (* (- (cast f64 ,xv) mu) rstd))
+                    (wf f64 (cast f64 ,wv))
+                    (ln_a f64 ,(if biased `(+ (* xh wf) (cast f64 ,bv)) '(* xh wf)))
+                    ,@(sln/sln-dln-binds nat 'f64 'ln_a dyv xv k)
+                    (g f64 (* (cast f64 dln) wf)))
+               (set! ,sg sig) (set! ,gv g) (set! sa (+ sa g)) (set! sx (+ sx (* g xh))))))))
+
+  ;; Phase-2 dX final f32 value for register-cached strip k (recomputes xh cheaply from cached x_k, mu, rstd).
+  (def- rc-dx-val ((swish bool) (has-add bool) (nat bool) (k i64)) -> any
+    (let* ((xv (sln/knm "x" k)) (dyv (sln/knm "dy" k)) (gv (sln/knm "gv" k))
+           (sg (sln/knm "sg" k)) (pv (sln/knm "pr" k))
+           (dxl `(* rstd (- (- ,gv m1) (* (* (- (cast f64 ,xv) mu) rstd) m2)))))
+      (if (not swish)
+        `(cast f32 ,dxl)
+        (sln-dx-f32 nat has-add pv `(* ,dyv ,sg) dxl (fx+ k 10)))))
+
+  ;; Builds backward dX register-cached multi-warp kernel AST (<= 512 cols, 1 HBM read of x/dy/w/b/prev, 3 bar.sync).
+  (def- make-dx-rc-ast ((kname sym) (swish bool) (dt sym) (wdt sym) (biased bool) (has-add bool) (nat bool)) -> any
+    (let* ((out-sym (if swish 'dx 'out))
+           (sb (and swish biased)) (sa-add (and swish has-add))
+           (params (append `((dy ,(sln/r-slice dt)) (x ,(sln/r-slice dt)) (w ,(sln/r-slice wdt)))
+                           (if sb `((b ,(sln/r-slice wdt))) nil)
+                           (if sa-add `((prev ,(sln/r-slice dt))) nil)
+                           `((,out-sym ,(sln/w-slice dt)) (stats (slice f64 global mut))
+                             (rows i32) (cols i32) (eps f64))))
+           (al-d (if (eq dt 'bf16) 8 16))
+           (al-w (if (eq wdt 'bf16) 8 16))
+           (apairs (append (list (cons 'dy al-d) (cons 'x al-d) (cons out-sym al-d) (cons 'w al-w))
+                           (append (if sb (list (cons 'b al-w)) nil)
+                                   (if sa-add (list (cons 'prev al-d)) nil))))
+           (vec-cond (and-all (cons '(= (bit-and width (cast i64 3)) (cast i64 0)) (align-preds apairs))))
+           (e0 (rc-dx-val swish sa-add nat 0)) (e1 (rc-dx-val swish sa-add nat 1))
+           (e2 (rc-dx-val swish sa-add nat 2)) (e3 (rc-dx-val swish sa-add nat 3))
+           (vec-st (if (eq dt 'f32) `(store-v4! ,out-sym (+ base vc) ,e0 ,e1 ,e2 ,e3)
+                     `(store-v2! ,out-sym (+ base vc) ,(pack-bf16-u32 e0 e1) ,(pack-bf16-u32 e2 e3)))))
+      `(def-kernel ,kname ,params
+         (:block (128 1 1) :smem ((sw f64 16)) :checked nil)
+         (let* ((tid i32 (tid-x)) (tid64 i64 (cast i64 tid))
+                (lane i32 (bit-and tid 31)) (warp i32 (shr tid 5))
+                (row i64 (cast i64 (bid-x))) (nrows i64 (cast i64 rows)) (width i64 (cast i64 cols)))
+           (if (and (< row nrows) (and (> width (cast i64 0)) (<= width (cast i64 512))))
+             (let* ((base i64 (* row width)) (d f64 (cast f64 cols))
+                    (vec_ok bool ,vec-cond)
+                    (vc i64 (shl tid64 (cast i64 2)))
+                    (ok0 bool (< vc width))
+                    (ok1 bool (< (+ vc (cast i64 1)) width))
+                    (ok2 bool (< (+ vc (cast i64 2)) width))
+                    (ok3 bool (< (+ vc (cast i64 3)) width))
+                    ,@(zero4 "x" 'f32)
+                    ,@(if swish (zero4 "dy" 'f32) nil)
+                    ,@(if swish (zero4 "sg" 'f32) nil)
+                    ,@(zero4 "gv" 'f64)
+                    (sum f64 0.0) (ss f64 0.0) (mu f64 0.0) (rstd f64 0.0)
+                    (sa f64 0.0) (sx f64 0.0))
+               ;; Single HBM read of x into registers x0..x3 (identical chunk layout across vec/scalar)
+               (if vec_ok
+                 (if ok0 (progn ,@(vec4-load-into dt 'x '(+ base vc) "x")))
+                 (progn ,@(scalar4-load-into dt 'x 'base "x")))
+               ;; Pass 1 (mean) strictly left-to-right + Barrier #1
+               ,(add4-ltr 'sum '(cast f64 x0) '(cast f64 x1) '(cast f64 x2) '(cast f64 x3))
+               ,@(xwarp-reduce1 'sum 0)
+               (set! mu (/ sum d))
+               ;; Pass 2 (var) strictly left-to-right + Barrier #2
+               (let ((d0 f64 (if ok0 (- (cast f64 x0) mu) 0.0))
+                     (d1 f64 (if ok1 (- (cast f64 x1) mu) 0.0))
+                     (d2 f64 (if ok2 (- (cast f64 x2) mu) 0.0))
+                     (d3 f64 (if ok3 (- (cast f64 x3) mu) 0.0)))
+                 ,(add4-ltr 'ss '(* d0 d0) '(* d1 d1) '(* d2 d2) '(* d3 d3)))
+               ,@(xwarp-reduce1 'ss 4)
+               (set! rstd (/ 1.0 (sqrt (+ (/ ss d) eps))))
+               (if (= tid 0)
+                 (let ((slot i64 (* row (cast i64 2))))
+                   (put! stats slot mu) (put! stats (+ slot (cast i64 1)) rstd)))
+               ;; Single HBM read of dy, w, [b] in scoped locals to minimize live register footprint
+               (let (,@(if swish nil (zero4 "dy" 'f32)) ,@(zero4 "w" 'f32) ,@(if sb (zero4 "b" 'f32) nil))
+                 (if vec_ok
+                   (if ok0
+                     (progn ,@(vec4-load-into dt 'dy '(+ base vc) "dy")
+                            ,@(vec4-load-into wdt 'w 'vc "w")
+                            ,@(if sb (vec4-load-into wdt 'b 'vc "b") nil)))
+                   (progn ,@(scalar4-load-into dt 'dy 'base "dy")
+                          ,@(scalar4-load-into wdt 'w nil "w")
+                          ,@(if sb (scalar4-load-into wdt 'b nil "b") nil)))
+                 ;; Pass 3: compute gv, [sg], accumulate sa & sx strictly left-to-right
+                 ,(rc-dx-prep swish sb nat 0) ,(rc-dx-prep swish sb nat 1)
+                 ,(rc-dx-prep swish sb nat 2) ,(rc-dx-prep swish sb nat 3))
+               ,@(xwarp-reduce2 'sa 8 'sx 12)
+               ;; Pass 4: load optional prev once, compute dX from registers, store out/dx
+               (let ((m1 f64 (/ sa d)) (m2 f64 (/ sx d)) ,@(if sa-add (zero4 "pr" 'f32) nil))
+                 (if vec_ok
+                   (if ok0
+                     (progn ,@(if sa-add (vec4-load-into dt 'prev '(+ base vc) "pr") nil)
+                            ,vec-st))
+                   (progn
+                     ,@(if sa-add (scalar4-load-into dt 'prev 'base "pr") nil)
+                     (if ok0 ,(sln/store-f32 dt out-sym `(+ base ,(vc-col 0)) e0))
+                     (if ok1 ,(sln/store-f32 dt out-sym `(+ base ,(vc-col 1)) e1))
+                     (if ok2 ,(sln/store-f32 dt out-sym `(+ base ,(vc-col 2)) e2))
+                     (if ok3 ,(sln/store-f32 dt out-sym `(+ base ,(vc-col 3)) e3)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Streaming (cols > 512) 128-bit vectorized multi-warp Forward & Backward dX
+  ;; ---------------------------------------------------------------------------
+
+  ;; Coalesced 4x-unrolled + tail stride-128 scalar loop over c = tid + k*128 for full warp L2 coalescing.
+  (def- stream-coalesced-loop ((body4 any) (body1 any)) -> (list any)
+    (list '(set! c (cast u32 tid))
+          `(while (< (+ c (cast u32 384)) ucols) ,body4 (set! c (+ c (cast u32 512))))
+          `(while (< c ucols) ,body1 (set! c (+ c (cast u32 128))))))
+
+  ;; Unpacks one bf16 u32 word pk into two f32 values and adds strictly left-to-right to sum or ss.
+  (def- bf16-pair-stat ((pk sym) (var-p bool)) -> any
+    `(let ((a f64 (cast f64 (bf16-u32-to-f32 ,pk)))
+           (b f64 (cast f64 (bf16-u32-to-f32 (shr ,pk (cast u32 16))))))
+       ,(if var-p
+          '(let ((da f64 (- a mu)) (db f64 (- b mu)))
+             (set! ss (+ (+ ss (* da da)) (* db db))))
+          '(set! sum (+ (+ sum a) b)))))
+
+  ;; Builds streaming Pass-1 (mean) or Pass-2 (variance) statements (v4.f32 / v4.u32 / v2.u32 + coalesced fallback).
+  (def- stream-stat-pass ((dt sym) (v8-p bool) (var-p bool) (off i64)) -> (list any)
+    (let* ((vec-body
+             (cond
+               ((eq dt 'f32)
+                `(let ((x0 f32 0.0) (x1 f32 0.0) (x2 f32 0.0) (x3 f32 0.0))
+                   (load-v4! x (+ base (cast i64 c)) x0 x1 x2 x3)
+                   ,(if var-p
+                      `(let ((d0 f64 (- (cast f64 x0) mu)) (d1 f64 (- (cast f64 x1) mu))
+                             (d2 f64 (- (cast f64 x2) mu)) (d3 f64 (- (cast f64 x3) mu)))
+                         ,(add4-ltr 'ss '(* d0 d0) '(* d1 d1) '(* d2 d2) '(* d3 d3)))
+                      (add4-ltr 'sum '(cast f64 x0) '(cast f64 x1) '(cast f64 x2) '(cast f64 x3)))))
+               (v8-p
+                `(let ((p0 u32 (cast u32 0)) (p1 u32 (cast u32 0)) (p2 u32 (cast u32 0)) (p3 u32 (cast u32 0)))
+                   (load-v4! x (+ base (cast i64 c)) p0 p1 p2 p3)
+                   ,(bf16-pair-stat 'p0 var-p) ,(bf16-pair-stat 'p1 var-p)
+                   ,(bf16-pair-stat 'p2 var-p) ,(bf16-pair-stat 'p3 var-p)))
+               (t
+                `(let ((p0 u32 (cast u32 0)) (p1 u32 (cast u32 0)))
+                   (load-v2! x (+ base (cast i64 c)) p0 p1)
+                   ,(bf16-pair-stat 'p0 var-p) ,(bf16-pair-stat 'p1 var-p)))))
+           (vstart (if v8-p '(shl (cast u32 tid) (cast u32 3)) '(shl (cast u32 tid) (cast u32 2))))
+           (vstep (if v8-p '(cast u32 1024) '(cast u32 512)))
+           (sc4
+             `(let* ((j0 i64 (+ base (cast i64 c))) (j1 i64 (+ j0 (cast i64 128)))
+                     (j2 i64 (+ j0 (cast i64 256))) (j3 i64 (+ j0 (cast i64 384)))
+                     (x0 f64 (cast f64 ,(sln/load-f32 dt 'x 'j0))) (x1 f64 (cast f64 ,(sln/load-f32 dt 'x 'j1)))
+                     (x2 f64 (cast f64 ,(sln/load-f32 dt 'x 'j2))) (x3 f64 (cast f64 ,(sln/load-f32 dt 'x 'j3))))
+                ,(if var-p
+                   `(let ((d0 f64 (- x0 mu)) (d1 f64 (- x1 mu)) (d2 f64 (- x2 mu)) (d3 f64 (- x3 mu)))
+                      ,(add4-ltr 'ss '(* d0 d0) '(* d1 d1) '(* d2 d2) '(* d3 d3)))
+                   (add4-ltr 'sum 'x0 'x1 'x2 'x3))))
+           (sc1
+             (if var-p
+               `(let ((z f64 (- (cast f64 ,(sln/load-f32 dt 'x '(+ base (cast i64 c)))) mu))) (set! ss (+ ss (* z z))))
+               `(set! sum (+ sum (cast f64 ,(sln/load-f32 dt 'x '(+ base (cast i64 c)))))))))
+      (append
+        (list `(if vec_ok
+                 (progn (set! c ,vstart) (while (< c ucols) ,vec-body (set! c (+ c ,vstep))))
+                 (progn ,@(stream-coalesced-loop sc4 sc1))))
+        (xwarp-reduce1 (if var-p 'ss 'sum) off))))
+
+  ;; Computes one packed u32 (2 bf16 outputs) from bf16 x pair xp and weights/biases (wdt = bf16 or f32).
+  (def- bf16-pair-fwd-pack ((wdt sym) (swish bool) (biased bool) (rnd i64)
+                            (xp sym) (wlo any) (whi any) (blo any) (bhi any) (k i64)) -> any
+    `(let ((xa f32 (bf16-u32-to-f32 ,xp))
+           (xb f32 (bf16-u32-to-f32 (shr ,xp (cast u32 16)))))
+       ,(pack-bf16-u32
+          (fwd-val-f32 swish biased rnd 'xa wlo blo (fx* k 2))
+          (fwd-val-f32 swish biased rnd 'xb whi bhi (fx+ (fx* k 2) 1)))))
+
+  ;; Builds streaming forward Pass-3 vectorized body (128-bit ld/st.global.v4.f32 or v4.u32).
+  (def- stream-fwd-vec-body ((dt sym) (wdt sym) (swish bool) (biased bool) (rnd i64)) -> any
+    (cond
+      ((eq dt 'f32)
+       `(let ((c64 i64 (cast i64 c))
+              (x0 f32 0.0) (x1 f32 0.0) (x2 f32 0.0) (x3 f32 0.0)
+              (w0 f32 0.0) (w1 f32 0.0) (w2 f32 0.0) (w3 f32 0.0)
+              ,@(if biased (zero4 "b" 'f32) nil))
+          (load-v4! x (+ base c64) x0 x1 x2 x3)
+          (load-v4! w c64 w0 w1 w2 w3)
+          ,@(if biased '((load-v4! b c64 b0 b1 b2 b3)) nil)
+          ,(vec4-fwd-store 'f32 swish biased rnd '(+ base c64))))
+      ((eq wdt 'bf16)
+       `(let ((c64 i64 (cast i64 c))
+              (xp0 u32 (cast u32 0)) (xp1 u32 (cast u32 0)) (xp2 u32 (cast u32 0)) (xp3 u32 (cast u32 0))
+              (wp0 u32 (cast u32 0)) (wp1 u32 (cast u32 0)) (wp2 u32 (cast u32 0)) (wp3 u32 (cast u32 0))
+              ,@(if biased '((bp0 u32 (cast u32 0)) (bp1 u32 (cast u32 0)) (bp2 u32 (cast u32 0)) (bp3 u32 (cast u32 0))) nil))
+          (load-v4! x (+ base c64) xp0 xp1 xp2 xp3)
+          (load-v4! w c64 wp0 wp1 wp2 wp3)
+          ,@(if biased '((load-v4! b c64 bp0 bp1 bp2 bp3)) nil)
+          (let ((q0 u32 ,(bf16-pair-fwd-pack 'bf16 swish biased rnd 'xp0
+                           '(bf16-u32-to-f32 wp0) '(bf16-u32-to-f32 (shr wp0 (cast u32 16)))
+                           '(bf16-u32-to-f32 bp0) '(bf16-u32-to-f32 (shr bp0 (cast u32 16))) 0))
+                (q1 u32 ,(bf16-pair-fwd-pack 'bf16 swish biased rnd 'xp1
+                           '(bf16-u32-to-f32 wp1) '(bf16-u32-to-f32 (shr wp1 (cast u32 16)))
+                           '(bf16-u32-to-f32 bp1) '(bf16-u32-to-f32 (shr bp1 (cast u32 16))) 1))
+                (q2 u32 ,(bf16-pair-fwd-pack 'bf16 swish biased rnd 'xp2
+                           '(bf16-u32-to-f32 wp2) '(bf16-u32-to-f32 (shr wp2 (cast u32 16)))
+                           '(bf16-u32-to-f32 bp2) '(bf16-u32-to-f32 (shr bp2 (cast u32 16))) 2))
+                (q3 u32 ,(bf16-pair-fwd-pack 'bf16 swish biased rnd 'xp3
+                           '(bf16-u32-to-f32 wp3) '(bf16-u32-to-f32 (shr wp3 (cast u32 16)))
+                           '(bf16-u32-to-f32 bp3) '(bf16-u32-to-f32 (shr bp3 (cast u32 16))) 3)))
+            (store-v4! y (+ base c64) q0 q1 q2 q3))))
+      (t
+       `(let ((c64 i64 (cast i64 c))
+              (xp0 u32 (cast u32 0)) (xp1 u32 (cast u32 0)) (xp2 u32 (cast u32 0)) (xp3 u32 (cast u32 0))
+              (w0 f32 0.0) (w1 f32 0.0) (w2 f32 0.0) (w3 f32 0.0)
+              (b0 f32 0.0) (b1 f32 0.0) (b2 f32 0.0) (b3 f32 0.0)
+              (q0 u32 (cast u32 0)) (q1 u32 (cast u32 0)) (q2 u32 (cast u32 0)) (q3 u32 (cast u32 0)))
+          (load-v4! x (+ base c64) xp0 xp1 xp2 xp3)
+          (load-v4! w c64 w0 w1 w2 w3)
+          ,@(if biased '((load-v4! b c64 b0 b1 b2 b3)) nil)
+          (set! q0 ,(bf16-pair-fwd-pack 'f32 swish biased rnd 'xp0 'w0 'w1 'b0 'b1 0))
+          (set! q1 ,(bf16-pair-fwd-pack 'f32 swish biased rnd 'xp1 'w2 'w3 'b2 'b3 1))
+          (load-v4! w (+ c64 (cast i64 4)) w0 w1 w2 w3)
+          ,@(if biased '((load-v4! b (+ c64 (cast i64 4)) b0 b1 b2 b3)) nil)
+          (set! q2 ,(bf16-pair-fwd-pack 'f32 swish biased rnd 'xp2 'w0 'w1 'b0 'b1 2))
+          (set! q3 ,(bf16-pair-fwd-pack 'f32 swish biased rnd 'xp3 'w2 'w3 'b2 'b3 3))
+          (store-v4! y (+ base c64) q0 q1 q2 q3)))))
+
+  ;; Builds streaming forward multi-warp kernel AST (cols > 512, 128-bit v4 loads/stores, 2 bar.sync).
+  (def- make-fwd-stream-ast ((kname sym) (dt sym) (wdt sym) (biased bool) (swish bool) (rnd i64)) -> any
+    (let* ((params (append `((x ,(sln/r-slice dt)) (w ,(sln/r-slice wdt)))
+                           (if biased `((b ,(sln/r-slice wdt))) nil)
+                           `((y ,(sln/w-slice dt)) (rows i32) (cols i32) (eps f64))))
+           (v8-p (eq dt 'bf16))
+           (wmask (if v8-p 7 3))
+           (apairs (append '((x . 16) (y . 16) (w . 16)) (if biased '((b . 16)) nil)))
+           (vec-cond (and-all (cons `(= (bit-and cols ,wmask) 0) (align-preds apairs))))
+           (vstart (if v8-p '(shl (cast u32 tid) (cast u32 3)) '(shl (cast u32 tid) (cast u32 2))))
+           (vstep (if v8-p '(cast u32 1024) '(cast u32 512)))
+           (sc1 `(let* ((c64 i64 (cast i64 c)) (idx i64 (+ base c64))
+                        (xv f32 ,(sln/load-f32 dt 'x 'idx)) (wv f32 ,(sln/load-f32 wdt 'w 'c64))
+                        ,@(if biased `((bv f32 ,(sln/load-f32 wdt 'b 'c64))) nil))
+                   ,(sln/store-f32 dt 'y 'idx (fwd-val-f32 swish biased rnd 'xv 'wv 'bv 9))))
+           (sc4 `(let* ((col0 i64 (cast i64 c)) (col1 i64 (+ col0 (cast i64 128)))
+                        (col2 i64 (+ col0 (cast i64 256))) (col3 i64 (+ col0 (cast i64 384)))
+                        (j0 i64 (+ base col0)) (j1 i64 (+ base col1)) (j2 i64 (+ base col2)) (j3 i64 (+ base col3))
+                        (x0 f32 ,(sln/load-f32 dt 'x 'j0)) (x1 f32 ,(sln/load-f32 dt 'x 'j1))
+                        (x2 f32 ,(sln/load-f32 dt 'x 'j2)) (x3 f32 ,(sln/load-f32 dt 'x 'j3))
+                        (w0 f32 ,(sln/load-f32 wdt 'w 'col0)) (w1 f32 ,(sln/load-f32 wdt 'w 'col1))
+                        (w2 f32 ,(sln/load-f32 wdt 'w 'col2)) (w3 f32 ,(sln/load-f32 wdt 'w 'col3))
+                        ,@(if biased
+                            `((b0 f32 ,(sln/load-f32 wdt 'b 'col0)) (b1 f32 ,(sln/load-f32 wdt 'b 'col1))
+                              (b2 f32 ,(sln/load-f32 wdt 'b 'col2)) (b3 f32 ,(sln/load-f32 wdt 'b 'col3)))
+                            nil))
+                   ,(sln/store-f32 dt 'y 'j0 (fwd-val-f32 swish biased rnd 'x0 'w0 'b0 10))
+                   ,(sln/store-f32 dt 'y 'j1 (fwd-val-f32 swish biased rnd 'x1 'w1 'b1 11))
+                   ,(sln/store-f32 dt 'y 'j2 (fwd-val-f32 swish biased rnd 'x2 'w2 'b2 12))
+                   ,(sln/store-f32 dt 'y 'j3 (fwd-val-f32 swish biased rnd 'x3 'w3 'b3 13)))))
+      `(def-kernel ,kname ,params (:block (128 1 1) :smem ((sw f64 8)) :checked nil)
+         (let* ((tid i32 (tid-x)) (lane i32 (bit-and tid 31)) (warp i32 (shr tid 5))
+                (row i64 (cast i64 (bid-x))))
+           (if (and (< row (cast i64 rows)) (> cols 0))
+             (let* ((base i64 (* row (cast i64 cols))) (ucols u32 (cast u32 cols))
+                    (vec_ok bool ,vec-cond)
+                    (sum f64 0.0) (ss f64 0.0) (mu f64 0.0) (rstd f64 0.0) (c u32 (cast u32 0)))
+               ,@(stream-stat-pass dt v8-p nil 0)
+               (set! mu (/ sum (cast f64 cols)))
+               ,@(stream-stat-pass dt v8-p t 4)
+               (set! rstd (/ 1.0 (sqrt (+ (/ ss (cast f64 cols)) eps))))
+               (if vec_ok
+                 (progn (set! c ,vstart)
+                        (while (< c ucols)
+                          ,(stream-fwd-vec-body dt wdt swish biased rnd)
+                          (set! c (+ c ,vstep))))
+                 (progn ,@(stream-coalesced-loop sc4 sc1)))))))))
+
+  ;; Single-element streaming dX expression (accumulates sa/sx when store-p nil, returns f32 dX when t).
+  (def- stream-dx-elem ((swish bool) (biased bool) (has-add bool) (nat bool) (store-p bool)
+                        (dy-e any) (x-e any) (w-e any) (b-e any) (pr-e any) (k i64)) -> any
+    (if (not swish)
+      `(let ((gv f64 (* (cast f64 ,dy-e) (cast f64 ,w-e)))
+             (xh f64 (* (- (cast f64 ,x-e) mu) rstd)))
+         ,(if store-p
+            '(cast f32 (* rstd (- (- gv m1) (* xh m2))))
+            '(progn (set! sa (+ sa gv)) (set! sx (+ sx (* gv xh))))))
+      `(let* ((dyf f32 ,dy-e) (xvf f32 ,x-e) (wf f64 (cast f64 ,w-e))
+              (xh f64 (* (- (cast f64 xvf) mu) rstd))
+              (ln_a f64 ,(if biased `(+ (* xh wf) (cast f64 ,b-e)) '(* xh wf)))
+              ,@(sln/sln-dln-binds nat 'f64 'ln_a 'dyf 'xvf k)
+              (gv f64 (* (cast f64 dln) wf)))
+         ,(if store-p
+            (sln-dx-f32 nat has-add pr-e '(* dyf sig) '(* rstd (- (- gv m1) (* xh m2))) (fx+ k 16))
+            '(progn (set! sa (+ sa gv)) (set! sx (+ sx (* gv xh))))))))
+
+  ;; Processes one bf16 pair (dyp, xp, wlo/whi, blo/bhi, prp) for streaming dX (accum or return packed u32).
+  (def- bf16-pair-dx ((swish bool) (biased bool) (has-add bool) (nat bool) (store-p bool)
+                      (dyp sym) (xp sym) (wlo any) (whi any) (blo any) (bhi any) (prp sym) (k i64)) -> any
+    (let ((e-lo (stream-dx-elem swish biased has-add nat store-p
+                  'dya 'xa wlo blo (if has-add `(bf16-u32-to-f32 ,prp) 0.0) (fx* k 2)))
+          (e-hi (stream-dx-elem swish biased has-add nat store-p
+                  'dyb 'xb whi bhi (if has-add `(bf16-u32-to-f32 (shr ,prp (cast u32 16))) 0.0) (fx+ (fx* k 2) 1))))
+      `(let ((dya f32 (bf16-u32-to-f32 ,dyp)) (dyb f32 (bf16-u32-to-f32 (shr ,dyp (cast u32 16))))
+             (xa f32 (bf16-u32-to-f32 ,xp)) (xb f32 (bf16-u32-to-f32 (shr ,xp (cast u32 16)))))
+         ,(if store-p (pack-bf16-u32 e-lo e-hi) `(progn ,e-lo ,e-hi)))))
+
+  ;; Vectorized body for streaming dX (f32 v4.f32 or SwishLN bf16 v2.u32) for Pass 3 (store-p nil) or Pass 4 (t).
+  (def- stream-dx-vec-body ((swish bool) (dt sym) (wdt sym) (biased bool) (has-add bool) (nat bool)
+                            (out-sym sym) (store-p bool)) -> any
+    (let ((sb (and swish biased))
+          (sa-add (and swish has-add store-p)))
+      (cond
+        ((eq dt 'f32)
+         `(let ((c64 i64 (cast i64 c))
+                (dy0 f32 0.0) (dy1 f32 0.0) (dy2 f32 0.0) (dy3 f32 0.0)
+                (x0 f32 0.0) (x1 f32 0.0) (x2 f32 0.0) (x3 f32 0.0)
+                (w0 f32 0.0) (w1 f32 0.0) (w2 f32 0.0) (w3 f32 0.0)
+                ,@(if sb (zero4 "b" 'f32) nil)
+                ,@(if sa-add (zero4 "pr" 'f32) nil))
+            (load-v4! dy (+ base c64) dy0 dy1 dy2 dy3)
+            (load-v4! x (+ base c64) x0 x1 x2 x3)
+            (load-v4! w c64 w0 w1 w2 w3)
+            ,@(if sb '((load-v4! b c64 b0 b1 b2 b3)) nil)
+            ,@(if sa-add '((load-v4! prev (+ base c64) pr0 pr1 pr2 pr3)) nil)
+            ,(if store-p
+               `(progn
+                  (set! dy0 ,(stream-dx-elem swish sb sa-add nat t 'dy0 'x0 'w0 'b0 'pr0 0))
+                  (set! dy1 ,(stream-dx-elem swish sb sa-add nat t 'dy1 'x1 'w1 'b1 'pr1 1))
+                  (set! dy2 ,(stream-dx-elem swish sb sa-add nat t 'dy2 'x2 'w2 'b2 'pr2 2))
+                  (set! dy3 ,(stream-dx-elem swish sb sa-add nat t 'dy3 'x3 'w3 'b3 'pr3 3))
+                  (store-v4! ,out-sym (+ base c64) dy0 dy1 dy2 dy3))
+               `(progn
+                  ,(stream-dx-elem swish sb nil nat nil 'dy0 'x0 'w0 'b0 0.0 0)
+                  ,(stream-dx-elem swish sb nil nat nil 'dy1 'x1 'w1 'b1 0.0 1)
+                  ,(stream-dx-elem swish sb nil nat nil 'dy2 'x2 'w2 'b2 0.0 2)
+                  ,(stream-dx-elem swish sb nil nat nil 'dy3 'x3 'w3 'b3 0.0 3)))))
+        ((and (eq dt 'bf16) (eq wdt 'bf16))
+         `(let ((c64 i64 (cast i64 c))
+                (dyp0 u32 (cast u32 0)) (dyp1 u32 (cast u32 0))
+                (xp0 u32 (cast u32 0)) (xp1 u32 (cast u32 0))
+                (wp0 u32 (cast u32 0)) (wp1 u32 (cast u32 0))
+                ,@(if sb '((bp0 u32 (cast u32 0)) (bp1 u32 (cast u32 0))) nil)
+                ,@(if sa-add '((pp0 u32 (cast u32 0)) (pp1 u32 (cast u32 0))) nil))
+            (load-v2! dy (+ base c64) dyp0 dyp1)
+            (load-v2! x (+ base c64) xp0 xp1)
+            (load-v2! w c64 wp0 wp1)
+            ,@(if sb '((load-v2! b c64 bp0 bp1)) nil)
+            ,@(if sa-add '((load-v2! prev (+ base c64) pp0 pp1)) nil)
+            ,(let ((p0 (bf16-pair-dx swish sb sa-add nat store-p 'dyp0 'xp0
+                         '(bf16-u32-to-f32 wp0) '(bf16-u32-to-f32 (shr wp0 (cast u32 16)))
+                         '(bf16-u32-to-f32 bp0) '(bf16-u32-to-f32 (shr bp0 (cast u32 16))) 'pp0 0))
+                   (p1 (bf16-pair-dx swish sb sa-add nat store-p 'dyp1 'xp1
+                         '(bf16-u32-to-f32 wp1) '(bf16-u32-to-f32 (shr wp1 (cast u32 16)))
+                         '(bf16-u32-to-f32 bp1) '(bf16-u32-to-f32 (shr bp1 (cast u32 16))) 'pp1 1)))
+               (if store-p
+                 `(let ((q0 u32 ,p0) (q1 u32 ,p1)) (store-v2! ,out-sym (+ base c64) q0 q1))
+                 `(progn ,p0 ,p1)))))
+        ((and (eq dt 'bf16) (eq wdt 'f32))
+         `(let ((c64 i64 (cast i64 c))
+                (dyp0 u32 (cast u32 0)) (dyp1 u32 (cast u32 0))
+                (xp0 u32 (cast u32 0)) (xp1 u32 (cast u32 0))
+                (w0 f32 0.0) (w1 f32 0.0) (w2 f32 0.0) (w3 f32 0.0)
+                (b0 f32 0.0) (b1 f32 0.0) (b2 f32 0.0) (b3 f32 0.0)
+                ,@(if sa-add '((pp0 u32 (cast u32 0)) (pp1 u32 (cast u32 0))) nil))
+            (load-v2! dy (+ base c64) dyp0 dyp1)
+            (load-v2! x (+ base c64) xp0 xp1)
+            (load-v4! w c64 w0 w1 w2 w3)
+            ,@(if sb '((load-v4! b c64 b0 b1 b2 b3)) nil)
+            ,@(if sa-add '((load-v2! prev (+ base c64) pp0 pp1)) nil)
+            ,(let ((p0 (bf16-pair-dx swish sb sa-add nat store-p 'dyp0 'xp0 'w0 'w1 'b0 'b1 'pp0 0))
+                   (p1 (bf16-pair-dx swish sb sa-add nat store-p 'dyp1 'xp1 'w2 'w3 'b2 'b3 'pp1 1)))
+               (if store-p
+                 `(let ((q0 u32 ,p0) (q1 u32 ,p1)) (store-v2! ,out-sym (+ base c64) q0 q1))
+                 `(progn ,p0 ,p1)))))
+        (t (error (cat "plan_ln_wide: unsupported streaming dX dtype pair " (str dt) "/" (str wdt)))))))
+
+  ;; Coalesced stride-128 scalar fallback for streaming dX Pass 3 / Pass 4: 1x stride-128 for plain LN dX
+  ;; (keeps <= 32 regs / 100% occupancy on sm_80 & sm_90a) and 4x-unrolled 2-wide hoisted pairs for SwishLN dX.
+  (def- stream-dx-scalar-pass ((swish bool) (dt sym) (wdt sym) (biased bool) (has-add bool) (nat bool)
+                               (out-sym sym) (store-p bool)) -> (list any)
+    (let* ((sb (and swish biased)) (sa-add (and swish has-add store-p))
+           ;; Evaluates a 2-element coalesced pair at (col0+o0, col0+o1) with hoisted loads for ILP and 0 register spills.
+           (mk-pair
+             (lambda ((o0 i64) (o1 i64) (k0 i64))
+               (let* ((c0 (if (fx= o0 0) 'col0 `(+ col0 (cast i64 ,o0))))
+                      (c1 `(+ col0 (cast i64 ,o1)))
+                      (i0 (if (fx= o0 0) 'j0 `(+ j0 (cast i64 ,o0))))
+                      (i1 `(+ j0 (cast i64 ,o1)))
+                      (e0 (stream-dx-elem swish sb sa-add nat store-p 'dy0 'x0 'w0 'b0 'pr0 k0))
+                      (e1 (stream-dx-elem swish sb sa-add nat store-p 'dy1 'x1 'w1 'b1 'pr1 (fx+ k0 1))))
+                 `(let ((dy0 f32 ,(sln/load-f32 dt 'dy i0)) (dy1 f32 ,(sln/load-f32 dt 'dy i1))
+                        (x0 f32 ,(sln/load-f32 dt 'x i0)) (x1 f32 ,(sln/load-f32 dt 'x i1))
+                        (w0 f32 ,(sln/load-f32 wdt 'w c0)) (w1 f32 ,(sln/load-f32 wdt 'w c1))
+                        ,@(if sb `((b0 f32 ,(sln/load-f32 wdt 'b c0)) (b1 f32 ,(sln/load-f32 wdt 'b c1))) nil)
+                        ,@(if sa-add `((pr0 f32 ,(sln/load-f32 dt 'prev i0)) (pr1 f32 ,(sln/load-f32 dt 'prev i1))) nil))
+                    ,(if store-p
+                       `(progn ,(sln/store-f32 dt out-sym i0 e0) ,(sln/store-f32 dt out-sym i1 e1))
+                       `(progn ,e0 ,e1))))))
+           (sc4
+             `(let* ((col0 i64 (cast i64 c)) (j0 i64 (+ base col0)))
+                ,(funcall mk-pair 0 128 8)
+                ,(funcall mk-pair 256 384 10)))
+           (e1 (stream-dx-elem swish sb sa-add nat store-p
+                 (sln/load-f32 dt 'dy 'idx) (sln/load-f32 dt 'x 'idx) (sln/load-f32 wdt 'w 'c64)
+                 (if sb (sln/load-f32 wdt 'b 'c64) 0.0) (if sa-add (sln/load-f32 dt 'prev 'idx) 0.0) 12))
+           (sc1 `(let* ((c64 i64 (cast i64 c)) (idx i64 (+ base c64)))
+                   ,(if store-p (sln/store-f32 dt out-sym 'idx e1) e1))))
+      (if (not swish)
+        (list '(set! c (cast u32 tid))
+              `(while (< c ucols) ,sc1 (set! c (+ c (cast u32 128)))))
+        (stream-coalesced-loop sc4 sc1))))
+
+  ;; Builds streaming backward dX multi-warp kernel AST (cols > 512, 128-bit v4 / 64-bit v2 loads/stores, 3 bar.sync).
+  (def- make-dx-stream-ast ((kname sym) (swish bool) (dt sym) (wdt sym) (biased bool) (has-add bool) (nat bool)) -> any
+    (let* ((out-sym (if swish 'dx 'out))
+           (sb (and swish biased)) (sa-add (and swish has-add))
+           (params (append `((dy ,(sln/r-slice dt)) (x ,(sln/r-slice dt)) (w ,(sln/r-slice wdt)))
+                           (if sb `((b ,(sln/r-slice wdt))) nil)
+                           (if sa-add `((prev ,(sln/r-slice dt))) nil)
+                           `((,out-sym ,(sln/w-slice dt)) (stats (slice f64 global mut))
+                             (rows i32) (cols i32) (eps f64))))
+           (al-d (if (eq dt 'bf16) 8 16))
+           (al-w (if (eq wdt 'bf16) 8 16))
+           (apairs (append (list (cons 'dy al-d) (cons 'x al-d) (cons out-sym al-d) (cons 'w al-w))
+                           (append (if sb (list (cons 'b al-w)) nil) (if sa-add (list (cons 'prev al-d)) nil))))
+           (vec-cond (and-all (cons '(= (bit-and cols 3) 0) (align-preds apairs)))))
+      `(def-kernel ,kname ,params
+         (:block (128 1 1) :smem ((sw f64 16)) :checked nil)
+         (let* ((tid i32 (tid-x)) (lane i32 (bit-and tid 31)) (warp i32 (shr tid 5))
+                (row i64 (cast i64 (bid-x))))
+           (if (and (< row (cast i64 rows)) (> cols 0))
+             (let* ((base i64 (* row (cast i64 cols))) (ucols u32 (cast u32 cols))
+                    (vec_ok bool ,vec-cond)
+                    (sum f64 0.0) (ss f64 0.0) (mu f64 0.0) (rstd f64 0.0)
+                    (sa f64 0.0) (sx f64 0.0) (c u32 (cast u32 0)))
+               ,@(stream-stat-pass dt nil nil 0)
+               (set! mu (/ sum (cast f64 cols)))
+               ,@(stream-stat-pass dt nil t 4)
+               (set! rstd (/ 1.0 (sqrt (+ (/ ss (cast f64 cols)) eps))))
+               (if (= tid 0)
+                 (let ((slot i64 (* row (cast i64 2))))
+                   (put! stats slot mu) (put! stats (+ slot (cast i64 1)) rstd)))
+               ;; Pass 3: accumulate sa, sx + Barrier #3
+               (if vec_ok
+                 (progn (set! c (shl (cast u32 tid) (cast u32 2)))
+                        (while (< c ucols)
+                          ,(stream-dx-vec-body swish dt wdt sb nil nat out-sym nil)
+                          (set! c (+ c (cast u32 512)))))
+                 (progn ,@(stream-dx-scalar-pass swish dt wdt sb nil nat out-sym nil)))
+               ,@(xwarp-reduce2 'sa 8 'sx 12)
+               ;; Pass 4: compute & store dX
+               (let ((m1 f64 (/ sa (cast f64 cols))) (m2 f64 (/ sx (cast f64 cols))))
+                 (if vec_ok
+                   (progn (set! c (shl (cast u32 tid) (cast u32 2)))
+                          (while (< c ucols)
+                            ,(stream-dx-vec-body swish dt wdt sb sa-add nat out-sym t)
+                            (set! c (+ c (cast u32 512)))))
+                   (progn ,@(stream-dx-scalar-pass swish dt wdt sb sa-add nat out-sym t))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Exported live-routed kernel ASTs, keys, grids, blocks, and launch args
+  ;; ---------------------------------------------------------------------------
+
+  ;; Cache key of plain wide LayerNorm forward kernel (rc = register-cached <= 512, else streaming > 512).
+  (def ln-wide-fwd-key ((dt sym) (biased bool) (rc bool)) -> str
+    (cat (if rc "ln_wide_rc_fwd_" "ln_wide_fwd_") (str dt) (if biased "_bias" "")))
+
+  ;; Plain wide LayerNorm forward GIR kernel AST for dt in {f32, bf16}.
+  (def ln-wide-fwd-ast ((dt sym) (biased bool) (rc bool)) -> any
+    (let ((kn (sym (ln-wide-fwd-key dt biased rc))))
+      (if rc (make-fwd-rc-ast kn dt dt biased nil 0) (make-fwd-stream-ast kn dt dt biased nil 0))))
+
+  ;; KERNEL_LAUNCH arguments of ln-wide-fwd-ast (b-ref "" omits bias).
+  (def ln-wide-fwd-args ((dt sym) (rows i64) (cols i64) (eps f64)
+                         (x-ref str) (w-ref str) (b-ref str) (y-ref str)) -> (list str)
+    (let ((ds (str dt)))
+      (append (list (cat "r:" ds ":" x-ref) (cat "r:" ds ":" w-ref))
+              (if (equal b-ref "") nil (list (cat "r:" ds ":" b-ref)))
+              (list (cat "w:" ds ":" y-ref) (cat "s:i32:" (str rows))
+                    (cat "s:i32:" (str cols)) (cat "s:f64:" (ew/fmt-f64-hex eps))))))
+
+  ;; Cache key of plain wide f32 LayerNorm backward dX kernel.
+  (def ln-wide-dx-key ((rc bool)) -> str
+    (if rc "ln_wide_rc_dx_f32" "ln_wide_dx_f32"))
+
+  ;; Plain wide f32 LayerNorm backward dX GIR kernel AST.
+  (def ln-wide-dx-ast ((rc bool)) -> any
+    (let ((kn (sym (ln-wide-dx-key rc))))
+      (if rc (make-dx-rc-ast kn nil 'f32 'f32 nil nil nil) (make-dx-stream-ast kn nil 'f32 'f32 nil nil nil))))
+
+  ;; Cache key of wide SwishLayerNorm forward kernel (rc <= 512 vs stream > 512).
+  (def swish-ln-wide-fwd-key-dt ((dt sym) (wdt sym) (biased bool) (rnd i64) (rc bool)) -> str
+    (cat (if rc "swish_ln_wide_rc_fwd_" "swish_ln_wide_fwd_") (sln/sln-dt-tag dt wdt biased) (sln/rnd-tag rnd)))
+
+  ;; Wide SwishLayerNorm forward GIR kernel AST (supports all f32/bf16, wdt, bias, rnd modes).
+  (def swish-ln-wide-fwd-ast-dt ((dt sym) (wdt sym) (biased bool) (rnd i64) (rc bool)) -> any
+    (let ((kn (sym (swish-ln-wide-fwd-key-dt dt wdt biased rnd rc))))
+      (if rc (make-fwd-rc-ast kn dt wdt biased t rnd) (make-fwd-stream-ast kn dt wdt biased t rnd))))
+
+  ;; Cache key of wide SwishLayerNorm backward dX kernel (rc <= 512 vs stream > 512).
+  (def swish-ln-wide-dx-key-dt ((dt sym) (wdt sym) (biased bool) (has-add bool) (nat bool) (rc bool)) -> str
+    (cat (if rc "swish_ln_wide_rc_dx_" "swish_ln_wide_dx_")
+         (if has-add "add_" "") (sln/sln-dt-tag dt wdt biased) (if nat "_nat" "")))
+
+  ;; Wide SwishLayerNorm backward dX (+ optional residual add) GIR kernel AST.
+  (def swish-ln-wide-dx-ast-dt ((dt sym) (wdt sym) (biased bool) (has-add bool) (nat bool) (rc bool)) -> any
+    (let ((kn (sym (swish-ln-wide-dx-key-dt dt wdt biased has-add nat rc))))
+      (if rc (make-dx-rc-ast kn t dt wdt biased has-add nat) (make-dx-stream-ast kn t dt wdt biased has-add nat)))))

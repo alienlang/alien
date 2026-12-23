@@ -21,7 +21,7 @@
 ;;;   T9: Defensive cols == 0 guard leaves stats, outputs, and partials untouched (zero NaNs written).
 ;;;   T10: Real exec_rt mock-CUDA ALIEN_ML_PLAN_DUMP wiring for default-on (ALIEN_ML_LN_WARP_ROW unset and "") vs
 ;;;       opt-out ("0", "off", "false", "no"): plain f32 LN cols=32/33/48 keep tiny32, cols=64 uses warp-row,
-;;;       cols=65 uses 128t; f32/bf16 SwishLN F1/B1 & F2/B2 (1 <= cols <= 64) and AMP bf16 LN (cols == 64, biased
+;;;       cols=65 uses wide multi-warp (128t on opt-out); f32/bf16 SwishLN F1/B1 & F2/B2 (1 <= cols <= 64) and AMP bf16 LN (cols == 64, biased
 ;;;       and unbiased) use warp-row; negative AMP matcher cases (cols=32/65, p:0 cast plan-input, mixed f32 weight,
 ;;;       f16 source, shared LN) stay off warp-row; native F4/B4 stays 128t; wide cols=4096 one-k control.
 
@@ -1052,7 +1052,7 @@
 
 ;; ---------------------------------------------------------------------------
 ;; T10: Real exec_rt mock-CUDA plan-dump wiring (default-on unset/"" vs opt-out "0"/"off"/"false"/"no",
-;;      plain LN cols=32/33/48 tiny32 vs cols=64 warp-row vs cols=65 128t, AMP bf16 LN biased/unbiased
+;;      plain LN cols=32/33/48 tiny32 vs cols=64 warp-row vs cols=65 wide/128t, AMP bf16 LN biased/unbiased
 ;;      & negative matcher cases, F2/B2 vs F4/B4, and wide cols=4096 one-k control)
 ;; ---------------------------------------------------------------------------
 
@@ -1112,7 +1112,7 @@
 ;; AMP bf16 LN [37,64] biased & unbiased + 6 negative matcher plans (cols=32/65, p:0 cast input, mixed f32 w,
 ;; f16 source, shared LN), AMP F2/B2 & native F4/B4 bf16 SwishLN [37,33] fwd+bwd, and wide f32 LN [37,4096] bwd.
 (def- compile-plans! ((sess rt/RtSession) (dump-src str) (dump-dir str)) -> bool (!io !fs !fs-ro !net !try)
-  (let* (;; 1. Plain f32 LN across widths 32, 33, 48 (tiny32), 64 (warp-row), and 65 (128t), fwd & bwd
+  (let* (;; 1. Plain f32 LN across widths 32, 33, 48 (tiny32), 64 (warp-row), and 65 (wide default / 128t opt-out), fwd & bwd
          (_w64 (compile-ln-pair! sess dump-src dump-dir "64" 64))
          (_w32 (compile-ln-pair! sess dump-src dump-dir "32" 32))
          (_w33 (compile-ln-pair! sess dump-src dump-dir "33" 33))
@@ -1271,13 +1271,14 @@
          (mu (sln/ln-bf16-fwd-match pos-u (fz/fz-use-counts (list pos-u)) (map)))
          (_p1 (assert-true "amp-match:biased64" (and (not (null mb)) (not (null (prw/lnmatch-b mb))) (fx= (prw/lnmatch-cols mb) 64))))
          (_p2 (assert-true "amp-match:unbiased64" (and (not (null mu)) (null (prw/lnmatch-b mu)) (fx= (prw/lnmatch-cols mu) 64))))
-         ;; Negative 1: cols=32; Negative 2: cols=65
+         ;; Negative 1: cols=32 (< 64); Positive wide: cols=65 (> 64, routed to Wave 4A wide multi-warp)
          (xb32 (ten/tensor-symbolic "u_xb32" 'bf16 '(4 32))) (wb32 (ten/tensor-symbolic "u_wb32" 'bf16 '(32)))
          (n32 (ops/t-cast (ops/t-layer-norm (ops/t-cast xb32 'f32) (ops/t-cast wb32 'f32) nil 1e-5) 'bf16))
          (_n1 (assert-true "amp-neg:cols32" (null (sln/ln-bf16-fwd-match n32 (fz/fz-use-counts (list n32)) (map)))))
          (xb65 (ten/tensor-symbolic "u_xb65" 'bf16 '(4 65))) (wb65 (ten/tensor-symbolic "u_wb65" 'bf16 '(65)))
          (n65 (ops/t-cast (ops/t-layer-norm (ops/t-cast xb65 'f32) (ops/t-cast wb65 'f32) nil 1e-5) 'bf16))
-         (_n2 (assert-true "amp-neg:cols65" (null (sln/ln-bf16-fwd-match n65 (fz/fz-use-counts (list n65)) (map)))))
+         (m65 (sln/ln-bf16-fwd-match n65 (fz/fz-use-counts (list n65)) (map)))
+         (_n2 (assert-true "amp-pos:cols65-wide" (and (not (null m65)) (fx= (prw/lnmatch-cols m65) 65))))
          ;; Negative 3: declared plan input p:0 = cast(f32, x_bf16) (and p:1 = cast(f32, w_bf16), p:2 = cast(f32, b_bf16))
          (x32c (ops/t-cast xb64 'f32)) (w32c (ops/t-cast wb64 'f32)) (b32c (ops/t-cast bb64 'f32))
          (npin (ops/t-cast (ops/t-layer-norm x32c w32c b32c 1e-5) 'bf16))
@@ -1321,8 +1322,8 @@
         (assert-true (cat "flag:" tag ":no-warp") (equal (dump-kid-of df "ln_warp_fwd_f32_bias") ""))
         (assert-dump-launch (cat "flag:" tag ":128t") df "ln_fast_fwd_f32_bias" "37 1 1 128 1 1")))))
 
-;; T10: Verifies exec_rt default-on env gate (unset/"" -> warp-row; "0"/"off"/"false"/"no" -> opt-out),
-;; plain f32 LN cols=32/33/48 tiny32 vs cols=64 warp-row vs cols=65 128t, AMP bf16 LN cols=64 biased & unbiased
+;; T10: Verifies exec_rt default-on env gate (unset/"" -> warp-row/wide; "0"/"off"/"false"/"no" -> opt-out),
+;; plain f32 LN cols=32/33/48 tiny32 vs cols=64 warp-row vs cols=65 wide (128t on opt-out), AMP bf16 LN cols=64 biased & unbiased
 ;; + 6 negative matcher cases, F2/B2 vs F4/B4 (with B2/B4 S2 key parity), and wide cols=4096 one-k control.
 (def- test-exec-rt-plan-dump-wiring! () -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((_u (test-amp-matcher-and-env-flags)))
@@ -1398,10 +1399,10 @@
                       (assert-true "on:ln_fwd_48:no-warp" (equal (dump-kid-of d1-lf48 "ln_warp_fwd_f32_bias") ""))
                       (assert-dump-launch "on:ln_bwd_48:tiny32" d1-lb48 "layernorm_warp_dx_f32" "37 1 1 32 1 1")
                       (assert-true "on:ln_bwd_48:no-warp" (equal (dump-kid-of d1-lb48 "ln_warp_dx_f32") ""))
-                      ;; Plain f32 LN cols=65 (> 64) uses 128t SMEM tree (fwd & bwd)!
-                      (assert-dump-launch "on:ln_fwd_65:128t" d1-lf65 "ln_fast_fwd_f32_bias" "37 1 1 128 1 1")
+                      ;; Plain f32 LN cols=65 (> 64) uses Wave 4A wide register-cached multi-warp (stays off warp-row)!
+                      (assert-dump-launch "on:ln_fwd_65:wide-rc" d1-lf65 "ln_wide_rc_fwd_f32_bias" "37 1 1 128 1 1")
                       (assert-true "on:ln_fwd_65:no-warp" (equal (dump-kid-of d1-lf65 "ln_warp_fwd_f32_bias") ""))
-                      (assert-dump-launch "on:ln_bwd_65:128t" d1-lb65 "ln_fast_dx_f32" "37 1 1 128 1 1")
+                      (assert-dump-launch "on:ln_bwd_65:wide-rc" d1-lb65 "ln_wide_rc_dx_f32" "37 1 1 128 1 1")
                       (assert-true "on:ln_bwd_65:no-warp" (equal (dump-kid-of d1-lb65 "ln_warp_dx_f32") ""))
                       ;; f32 SwishLN [37, 33] fwd & bwd: warp-row across all 1 <= cols <= 64
                       (assert-dump-launch "on:sln_fwd" d1-sf "swish_ln_warp_fwd_f32_bias" "10 1 1 128 1 1")
@@ -1423,7 +1424,7 @@
                       (assert-true "on:neg32:no-bf16-warp" (equal (dump-kid-of d1-n32 "ln_warp_fwd_bf16_bias") ""))
                       (assert-true "on:neg32:tiny32" (fx> (len (dump-kid-of d1-n32 "layernorm_warp_f32_bias")) 0))
                       (assert-true "on:neg65:no-bf16-warp" (equal (dump-kid-of d1-n65 "ln_warp_fwd_bf16_bias") ""))
-                      (assert-true "on:neg65:128t" (fx> (len (dump-kid-of d1-n65 "ln_fast_fwd_f32_bias")) 0))
+                      (assert-true "on:neg65:wide-bf16" (fx> (len (dump-kid-of d1-n65 "ln_wide_rc_fwd_bf16_bias")) 0))
                       (assert-true "on:negpin:no-bf16-warp" (equal (dump-kid-of d1-npin "ln_warp_fwd_bf16_bias") ""))
                       (assert-true "on:negpin:reads-p0" (fx>= (string-find d1-npin "r:f32:p:0" 0) 0))
                       (assert-true "on:negwf32:no-bf16-warp" (equal (dump-kid-of d1-nwf "ln_warp_fwd_bf16_bias") ""))
@@ -1442,8 +1443,8 @@
                       (assert-true "on:bf16_b4:s2nat" (fx> (len (dump-kid-of d1-b4 "swish_ln_bwd_dwdb_s2_bf16_wbf16_bias_nat")) 0))
                       (assert-true "on:bf16_f4:no-warp-fwd" (equal (dump-kid-of d1-f4 "swish_ln_warp_fwd_bf16_bias") ""))
                       (assert-true "on:bf16_b4:no-warp-dx" (equal (dump-kid-of d1-b4 "swish_ln_warp_dx_bf16_bias") ""))
-                      ;; Wide cols=4096 one-k control (on)
-                      (assert-dump-launch "on:ln_bwd_4096:dx" d1-4k "ln_fast_dx_f32" "37 1 1 128 1 1")
+                      ;; Wide cols=4096 one-k control (on: Wave 4A wide streaming dX + 1k dW/dB)
+                      (assert-dump-launch "on:ln_bwd_4096:dx" d1-4k "ln_wide_dx_f32" "37 1 1 128 1 1")
                       (assert-dump-launch "on:ln_bwd_4096:1k" d1-4k "ln_fast_dwdb_1k_f32_bias" "128 1 1 256 1 1")
                       (assert-true "on:ln_bwd_4096:no-warp" (equal (dump-kid-of d1-4k "ln_warp_dx_f32") ""))
                       ;; --- Explicit Opt-Out (ALIEN_ML_LN_WARP_ROW=0) assertions ---
@@ -1484,7 +1485,7 @@
                       (check-flag-spelling! tmpdir launcher self "off" "off" nil)
                       (check-flag-spelling! tmpdir launcher self "false" "false" nil)
                       (check-flag-spelling! tmpdir launcher self "no" "no" nil)
-                      (print "  [PASS] T10: exec_rt mock-CUDA plan-dump wiring verified (unset/\"\" default-on vs \"0\"/\"off\"/\"false\"/\"no\" opt-out; plain LN cols=32/33/48 tiny32, cols=64 warp-row, cols=65 128t; SwishLN F1/B1 & F2/B2 warp-row 1..64; AMP bf16 LN cols=64 biased & unbiased + 6 negative matcher cases; native F4/B4 128t _nat; wide [37,4096] one-k control)\n")
+                      (print "  [PASS] T10: exec_rt mock-CUDA plan-dump wiring verified (unset/\"\" default-on vs \"0\"/\"off\"/\"false\"/\"no\" opt-out; plain LN cols=32/33/48 tiny32, cols=64 warp-row, cols=65 wide/128t; SwishLN F1/B1 & F2/B2 warp-row 1..64; AMP bf16 LN cols=64 biased & unbiased + 6 negative matcher cases; native F4/B4 128t _nat; wide [37,4096] one-k control)\n")
                       t))))
              (_rm (sh/rm-rf tmpdir)))
         (if (eq (at r 0) 'ok) t (error (str (at r 1))))))))
