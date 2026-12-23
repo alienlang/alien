@@ -15,6 +15,7 @@
 ;;;   3. Closure & purity checks: alien_browser_chrome (--caps none --strict-types, only
 ;;;      os_net_client/os_net_abi/result) and net_wasm / net_wasm_mock disjoint closures.
 
+(import net_test_helpers :only (ck section sum-at))
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
@@ -31,33 +32,6 @@
 (import os_net_wasm_port :as wp)
 (import os_net_wasm :as nw)
 (import os_net_mock :as nm)
-
-;; ---------------------------------------------------------------------------
-;; 1. Test Harness Utilities
-;; ---------------------------------------------------------------------------
-
-;; Build a named boolean check record.
-(def- ck ((name str) (okp bool)) -> (pair str bool)
-  (cons name okp))
-
-;; Count failures in cs, printing each failing check to stderr.
-(def- tally ((sect str) (cs-list (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond
-    ((null cs-list) fails)
-    ((cdr (car cs-list)) (tally sect (cdr cs-list) fails))
-    (t (progn
-         (print-err (cat "[FAIL] " sect ": " (car (car cs-list))))
-         (tally sect (cdr cs-list) (fx+ fails 1))))))
-
-;; Report one check section and return (vec total-checks failed-checks).
-(def- section ((name str) (cs-list (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs-list 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs-list)) " checks, " (str f) " failed"))
-    (vec (length cs-list) f)))
-
-;; Sum element idx across all vectors in rs.
-(def- sum-at ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
-  (if (null rs) acc (sum-at (cdr rs) idx (fx+ acc (at (car rs) idx)))))
 
 ;; True iff outcome carries NetOk.
 (def- is-ok-p ((out abi/NetOutcome)) -> bool

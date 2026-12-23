@@ -13,35 +13,16 @@
 
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
+(import touch_aot_probe :as tp)
 (import touch.dev_server :as ds)
 (import touch.proto_ids :as p)
 (import result :as res)
-
-;; Core C11 sources compiled alongside every C harness.
-(def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
-        "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
 ;; Emit one line of diagnostic output.
 (def- diag ((label str) (ok bool)) -> i64 !io
   (if ok
     (progn (print (cat "[PASS] " label)) 0)
     (progn (print (cat "[FAIL] " label)) 1)))
-
-;; Run shell cmd and surface its stdout/stderr; return exit code.
-(def- shell ((argv (list str))) -> i64 (!io !exec)
-  (let* ((r (sys-exec argv ""))
-         (rc (car r))
-         (out (car (cdr r)))
-         (err (car (cdr (cdr r)))))
-    (if (> (len out) 0) (print out) nil)
-    (if (> (len err) 0) (print-err err) nil)
-    rc))
-
-;; Write bytes to `path` returning 0 on success.
-(def- write-bin ((path str) (bs str)) -> i64 (!fs !io)
-  (progn (write-file path bs) 0))
 
 ;; Compile `src` with both bc_emit (AMBC v1) and aot_c11 (C11), writing both to
 ;; scratch. Returns 0 on success, non-zero on compile failure.
@@ -262,24 +243,10 @@
 ;; --- C compile + run drivers ---
 
 ;; Compile the aggregated harness linking all AOT C modules and the core
-;; Resolve the Alien --target triple for the current host OS and architecture.
-(def- host-alien-target () -> str !exec
-  (let ((os-name (strip-newline (car (cdr (sys-exec (list "uname" "-s") "")))))
-        (arch (strip-newline (car (cdr (sys-exec (list "uname" "-m") ""))))))
-    (cond
-      ((and (equal os-name "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
-      ((equal os-name "Darwin") (error (cat "unsupported Darwin host arch: " arch)))
-      ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
-      (t "x86-64-linux"))))
-
 ;; C11 kernels with host -O2 -Wall -Wextra -Werror; returns 0 on success.
 (def- compile-harness ((cc str) (dir str) (bin str) (release bool)) -> i64 (!exec !io)
   (let* ((rel-flag (if release (list "-DALIEN_TOUCH_RELEASE") nil))
-         ;; Trap fixtures (inftail/fib/stack/trap_abs/trap_clamp) + the
-         ;; shadowing-parity fixture link into BOTH DEV and RELEASE harnesses
-         ;; so the metered AOT fuel/stack/overflow/invalid traps and the
-         ;; mangler-collision regression are exercised in both build modes
-         ;; (Opus M-4 + M-3 + Neon L1).
+         ;; Both modes must exercise the metered traps and the mangler-collision regression.
          (trap-cs (list (cat dir "/app_inftail.c") (cat dir "/app_fib.c")
                         (cat dir "/app_stack.c")
                         (cat dir "/app_trap_abs.c") (cat dir "/app_trap_clamp.c")
@@ -294,30 +261,22 @@
          (core-o (cat bin "_core_leaf_s.o"))
          (aot-o (cat bin "_core_aot_leaf_s.o"))
          (rl-o (cat bin "_core_reload_leaf_s.o"))
-         (tgt (host-alien-target))
-         (rc0 (+ (shell (list "build/alien" "--target" tgt "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
-                              "--file" "tests/touch/test_wave2_aot_harness.aln" "--out-obj" obj))
-                 (+ (shell (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                 "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o))
-                    (+ (shell (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                    "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o))
-                       (if release 0
-                         (shell (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                      "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)))))))
+         (rc0 (tp/compile-probe-and-leaves "wave2_harness" "tests/touch/test_wave2_aot_harness.aln"
+                obj core-o aot-o rl-o (not release) t))
          (leaf-os (if release (list core-o aot-o) (list core-o aot-o rl-o)))
          (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                              "-DAM_TEST_VTABLES_WAVE2" "-Iext/touch/core"
                              obj "tests/touch/touch_test_abi.c")
                        (append aot-cs-full
                                (append rel-flag
-                                       (append (core-srcs)
+                                       (append (tp/core-srcs)
                                                (append leaf-os (list "-o" bin))))))))
-    (if (= rc0 0) (shell argv) rc0)))
+    (if (= rc0 0) (tp/shell argv) rc0)))
 
 ;; Cross-compile one AOT C module only (no linking) to verify portable code.
 (def- cross-compile ((target str) (extra-flags (list str)) (c-path str) (o-path str))
   -> i64 (!exec !io)
-  (let* ((clang-inc (clang-resource-include))
+  (let* ((clang-inc (tp/clang-resource-include))
          (base (list "clang" (cat "--target=" target)
                      "-nostdinc" "-ffreestanding"
                      "-isystem" clang-inc
@@ -325,25 +284,7 @@
                      "-DALIEN_TOUCH_RELEASE"
                      "-Iext/touch/core"))
          (argv (append base (append extra-flags (list "-c" c-path "-o" o-path)))))
-    (shell argv)))
-
-;; Discover clang's freestanding header include directory.
-(def- clang-resource-include () -> str (!exec !io)
-  (let* ((r (sys-exec (list "clang" "-print-resource-dir") ""))
-         (rc (car r))
-         (out (car (cdr r))))
-    (if (= rc 0)
-      (cat (strip-newline out) "/include")
-      "/usr/include")))
-
-;; Strip trailing newline/CR from a captured command output.
-(def- strip-newline ((s str)) -> str
-  (let* ((n (len s)))
-    (cond
-      ((= n 0) "")
-      ((= (byte s (- n 1)) 10) (strip-newline (sub s 0 (- n 1))))
-      ((= (byte s (- n 1)) 13) (strip-newline (sub s 0 (- n 1))))
-      (t s))))
+    (tp/shell argv)))
 
 ;; Run the compiled harness and assert it prints HARNESS_ALL_PASS on stdout.
 (def- run-harness ((bin str) (dir str)) -> i64 (!exec !io)
@@ -392,7 +333,7 @@
          (rc (car probe)))
     (if (not (= rc 0))
       (progn (print "[SKIP] valgrind: not found") 0)
-      (shell (list "valgrind" "--error-exitcode=1" "--leak-check=full" "-q" bin dir)))))
+      (tp/shell (list "valgrind" "--error-exitcode=1" "--leak-check=full" "-q" bin dir)))))
 
 ;; --- Orchestration ---
 
@@ -441,8 +382,8 @@
            (o (cat dir "/app_" label ".o"))
            ;; reload_v2 is named reload_v2.c, not app_reload_v2.c
            (c2 (if (equal label "reload_v2") (cat dir "/reload_v2.c") c))
-           (rc (shell (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                            "-Iext/touch/core" "-c" c2 "-o" o)))
+           (rc (tp/shell (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                               "-Iext/touch/core" "-c" c2 "-o" o)))
            (fails1 (+ fails (diag (cat "host-compile-" label) (= rc 0)))))
       (check-each-aot-compiles dir (cdr labels) fails1))))
 

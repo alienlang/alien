@@ -1,0 +1,123 @@
+;;; Shared KVM test reporting, for parsing outputs and constructing fixtures.
+
+(module os_kvm_test_helpers
+  (export report skip skip-host tally line-with field ifield u16-le u32-le u64-le
+          patch-bytes patch-all find-phdr kvm-available-p host-cpu-flag-p stale-files-p
+          parse-cli-args apply-elf-patches)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Print one test verdict line and return pass or fail.
+  (def report ((ok bool) (name str) (detail str)) -> sym !io
+    (progn
+      (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
+      (if ok 'pass 'fail)))
+
+  ;; Print one skipped check with its missing host prerequisite.
+  (def skip ((name str) (why str)) -> sym !io
+    (progn
+      (print (cat "[SKIP] " name ": " why))
+      'skip))
+
+  ;; Print one host-CPU-feature skipped check without failing --require-kvm.
+  (def skip-host ((name str) (why str)) -> sym !io
+    (progn
+      (print (cat "[SKIP] " name ": " why))
+      'skip-host))
+
+  ;; Count status symbols equal to want.
+  (def tally ((xs (list sym)) (want sym)) -> i64
+    (cond
+      ((null xs) 0)
+      ((eq (car xs) want) (fx+ 1 (tally (cdr xs) want)))
+      (t (tally (cdr xs) want))))
+
+  ;; Extract the first line containing needle, or "".
+  (def line-with ((out str) (needle str)) -> str
+    (line-with-loop (s/split-lines out) needle))
+
+  ;; Tail-recursive line search helper for line-with.
+  (def- line-with-loop ((lines (list str)) (needle str)) -> str
+    (cond
+      ((null lines) "")
+      ((s/contains (car lines) needle) (car lines))
+      (t (line-with-loop (cdr lines) needle))))
+
+  ;; Extract the whitespace-delimited value of key= from line, or "".
+  (def field ((line str) (key str)) -> str
+    (let* ((pat (cat " " key "="))
+           (padded (cat " " line))
+           (i (string-find padded pat 0)))
+      (if (fx< i 0) ""
+        (let* ((b (fx+ i (len pat)))
+               (e (string-find padded " " b)))
+          (sub padded b (if (fx< e 0) (len padded) e))))))
+
+  ;; Parse an unsigned integer field from key= in line, or -1 if missing or malformed.
+  (def ifield ((line str) (key str)) -> i64
+    (let ((v (s/parse-uint (field line key))))
+      (if (null v) -1 v)))
+
+  ;; Read an unsigned 16-bit little-endian integer from buf at off.
+  (def u16-le ((buf str) (off i64)) -> i64
+    (fx+ (byte buf off) (fxshl (byte buf (fx+ off 1)) 8)))
+
+  ;; Read an unsigned 32-bit little-endian integer from buf at off.
+  (def u32-le ((buf str) (off i64)) -> i64
+    (fx+ (byte buf off)
+         (fx+ (fxshl (byte buf (fx+ off 1)) 8)
+              (fx+ (fxshl (byte buf (fx+ off 2)) 16)
+                   (fxshl (byte buf (fx+ off 3)) 24)))))
+
+  ;; Read an unsigned 64-bit little-endian integer from buf at off.
+  (def u64-le ((buf str) (off i64)) -> int
+    (+ (u32-le buf off) (* (u32-le buf (fx+ off 4)) 4294967296)))
+
+  ;; Replace bytes in buf starting at off without changing buffer length.
+  (def patch-bytes ((buf str) (off i64) (rep str)) -> str
+    (cat (sub buf 0 off) rep (sub buf (fx+ off (len rep)) (len buf))))
+
+  ;; Apply a list of (offset . replacement-bytes) patches sequentially.
+  (def patch-all ((buf str) (ps (list pair))) -> str
+    (if (null ps) buf (patch-all (patch-bytes buf (car (car ps)) (cdr (car ps))) (cdr ps))))
+
+  ;; Locate the want-th program header with type tag, returning its byte offset or -1.
+  (def find-phdr ((buf str) (phoff i64) (i i64) (n i64) (tag i64) (want i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((off (fx+ phoff (fx* i 56))))
+        (if (fx= (u32-le buf off) tag)
+          (if (fx= want 0) off (find-phdr buf phoff (fx+ i 1) n tag (fx- want 1)))
+          (find-phdr buf phoff (fx+ i 1) n tag want)))))
+
+  ;; Check whether /dev/kvm exists and can be opened read-write on this host.
+  (def kvm-available-p () -> bool (!fs-ro !exec)
+    (and (sh/exists-p "/dev/kvm")
+         (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
+
+  ;; Check whether host /proc/cpuinfo advertises a CPU flag (such as umip).
+  (def host-cpu-flag-p ((flag str)) -> bool !fs-ro
+    (if (not (sh/file-p "/proc/cpuinfo")) nil
+      (let ((ln (line-with (read-file "/proc/cpuinfo") "flags")))
+        (and (fx> (len ln) 0) (not (null (member flag (s/split-ws ln))))))))
+
+  ;; Seed or verify removal of stale regular files in a fixture directory.
+  (def stale-files-p ((dir str) (names (list str)) (seed bool)) -> bool (!fs-ro !fs)
+    (if (null names) t
+      (let ((p (cat dir "/" (car names))))
+        (and (if seed (progn (write-file p "stale\n") t) (null (sys-lstat p)))
+             (stale-files-p dir (cdr names) seed)))))
+
+  ;; Materialize (patch-list . expected-error) pairs into (image-bytes . expected-error) pairs.
+  (def apply-elf-patches ((raw str) (ps (list pair))) -> (list pair)
+    (if (null ps) nil
+      (cons (cons (patch-all raw (car (car ps))) (cdr (car ps))) (apply-elf-patches raw (cdr ps)))))
+
+  ;; Parse optional --require-kvm and optional WORKDIR, returning #(ok require-kvm custom-dir).
+  (def parse-cli-args ((args (list str)) (req-kvm bool) (custom (? str))) -> (vec any)
+    (cond
+      ((null args) (vec t req-kvm custom))
+      ((equal (car args) "--require-kvm")
+       (if req-kvm (vec nil nil nil) (parse-cli-args (cdr args) t custom)))
+      ((s/starts-with (car args) "-") (vec nil nil nil))
+      ((not (null custom)) (vec nil nil nil))
+      (t (parse-cli-args (cdr args) req-kvm (car args))))))

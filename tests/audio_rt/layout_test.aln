@@ -4,6 +4,7 @@
 
 (import audio_rt.ir :as ir)
 (import audio_rt.layout :as lay)
+(import audio_rt_test_helpers :only (first-fail))
 
 ;; A state region of n f32 words owned by node g.
 (def- st ((name str) (n i64)) -> ir/Region (ir/make-region name (ir/EF32) n 4 (ir/KState) "g"))
@@ -143,12 +144,6 @@
        (fx= (nviol (list (ir/make-region "k" (ir/EF32) 4194305 16 (ir/KConst) ""))) 1)
        (fx= (nviol (list (ir/make-region "k" (ir/EF32) 4194304 16 (ir/KConst) ""))) 0)
        (fx= (nviol (list (ir/make-region "o" (ir/EF32) 1 16 (ir/KState) "bad owner"))) 1)))
-
-;; Return the 1-based index of the first false result, or 0 when all are true.
-(def- first-fail ((rs (list bool)) (i i64)) -> i64
-  (cond ((null rs) 0)
-        ((car rs) (first-fail (cdr rs) (fx+ i 1)))
-        (t i)))
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64

@@ -2,7 +2,7 @@
 ;;;   1. `fft960-roundtrip-program` (`fused` + `unfused`) unwindowed round-trip identity `<= 1e-6 * max(|x|)`.
 ;;;   2. Known-sinusoid `Ex` scale (1 kHz sinusoid peak in Opus/ERB band 5 + analytic energy check).
 ;;;   3. Silence (`E < 0.04f`) & silence->voiced->silence state-trace (`memid`, `vad_prob`, `features` frozen on silence).
-;;;   4. Sharp spectral drop (`follow - 1.5`), NaN/`±Inf` resilience, and `_init` reset 0-ULP repeatability.
+;;;   4. Sharp spectral drop (`follow - 1.5`), NaN/`+/-Inf` resilience, and `_init` reset 0-ULP repeatability.
 ;;;   5. Full IR + 4-backend audits (`check`, `bounds`, `guards`, `work`, `program-violations`, `emit_c11`,
 ;;;      `emit_wasm` + `wasm_audit`, `emit_a64` + `a64_audit` ELF/Mach-O, `emit_x64` + `x64_audit` ELF)
 ;;;      for `w8b-neural-ns-program` and `w10c-neural-voice-program` (`fused` + `unfused`), plus exact
@@ -31,27 +31,8 @@
 (import audio_rt.obj_macho :as om)
 (import audio_rt.emit_x64 :as ex)
 (import audio_rt.x64_audit :as xa)
-
-;; Repeat f64 `v` `n` times.
-(def- rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
-
-;; Absolute value in f64.
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; Locate `qemu-aarch64` on PATH or `$HOME/bin`.
-(def- find-qemu () -> (? str) (!fs-ro !exec)
-  (let* ((q1 (or (sh/which "qemu-aarch64") ""))
-         (home (or (sh/getenv "HOME") ""))
-         (hq (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
-    (cond ((not (equal q1 "")) q1) ((and (not (equal hq "")) (sh/file-p hq)) hq) (t nil))))
-
-;; Hex-format 32-bit unsigned integer `u` as 8 lowercase hex digits.
-(def- hex32 ((u i64)) -> str
-  (let* ((ds "0123456789abcdef")
-         (d (lambda ((sh i64)) (let ((k (fxand (fxshr u sh) 15))) (sub ds k (fx+ k 1))))))
-    (cat (funcall d 28) (funcall d 24) (funcall d 20) (funcall d 16)
-         (funcall d 12) (funcall d 8) (funcall d 4) (funcall d 0))))
+(import audio_rt_test_helpers :only (rep-f hex32 fabs))
+(import audio_rt_host_helpers :only (find-qemu))
 
 ;; Compute FNV-1a 32-bit hash over IEEE-754 f32 bits of list `xs`.
 (def- fnv-f32-list ((xs (list f64)) (h i64)) -> i64
@@ -130,7 +111,7 @@
         (run-sil-frames pt (sc/schedout-state o) z480 (fx- n 1) tr)))))
 
 ;; 2+3+4. Verify known-sinusoid `Ex` scale, silence/voiced/silence state trace, sharp spectral drop,
-;; NaN/`±Inf` resilience, and `_init` reset repeatability via `sched`.
+;; NaN/`+/-Inf` resilience, and `_init` reset repeatability via `sched`.
 (def- test-semantics-and-trace () -> i64 !io
   (let* ((pt (rnn/rnnoise-trace-program t))
          (st0 (cdr (sc/sched-init pt (sc/sched-empty pt) 48000)))
@@ -168,7 +149,7 @@
                          (f64= (nth-f tr-last 86) 0.0)
                          (f64= (nth-f tr-last 88) (nth-f tr-prev 88))
                          (slice-zero-p tr-last 22 42)))
-         ;; NaN/`±Inf` resilience on `w8b`
+         ;; NaN/`+/-Inf` resilience on `w8b`
          (pw (rnn/w8b-neural-ns-program t))
          (sw0 (cdr (sc/sched-init pw (sc/sched-empty pw) 48000)))
          (nanv (f64/ 0.0 0.0))

@@ -13,6 +13,7 @@
 (import audio_rt.wasm_audit :as wa)
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.obj_macho :as om)
+(import audio_rt_test_helpers :only (first-fail rep-f))
 
 ;; True when `pf`/`pu` pass `program-violations`, C11, Wasm + `wasm_audit`, and AArch64 ELF/Mach-O + `a64_audit`.
 (def- check-3be ((pf sc/Program) (pu sc/Program)) -> bool
@@ -22,10 +23,6 @@
        (match (ew/emit-wasm pu nil) ((res/Ok wb) (null (wa/audit-wasm pu nil wb))) (_ nil))
        (match (ea/emit-a64-elf pf) ((res/Ok _) t) (_ nil))
        (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil))))
-
-;; Repeat f64 `v` `n` times.
-(def- rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
 
 ;; Energy of a list, returning `-1.0` if any element is non-finite.
 (def- list-en ((xs (list f64)) (acc f64)) -> f64
@@ -128,10 +125,6 @@
          (nsp (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "agc_nspec")))
     (and (not (null nsp)) (all-finite-vf-p nsp 0)
          (finite-nonzero-p (nth 0 (sc/schedout-outs o3)) nil))))
-
-;; Return 0 when all groups pass, else 1-based failing group index.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64
