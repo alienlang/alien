@@ -656,12 +656,40 @@
       ((BtExpr e env dst top in-tail) (step-expr e st env dst top in-tail rest))))
 
   ;; Strictly self-tail-recursive AMBC work-stack driver (O(1) stack on Wasm32 --wasm-no-tail-call).
+  ;; Inlines hot BtWord, BtTouch, and leaf BtExpr cases directly to avoid BsNext heap allocations (~75% of steps).
   (def- bc-run-loop ((st FnEmit) (stk (list BcTask))) -> EmitRes
     (if (null stk)
       (EmOk st)
-      (match (step-ctrl (car stk) st (cdr stk))
-        ((BsErr c m) (EmErr c m))
-        ((BsNext s1 stk1) (bc-run-loop s1 stk1)))))
+      (let ((task (car stk)) (rest (cdr stk)))
+        (match task
+          ((BtWord w t0 t1)
+           (let* ((mr (fnemit-max-reg st))
+                  (r0 (if (fx> t0 mr) t0 mr))
+                  (r1 (if (fx> t1 r0) t1 r0)))
+             (bc-run-loop (make-fnemit (fnemit-pools st) (cons w (fnemit-words-rev st)) (fnemit-fixups st)
+                                       (fx+ (fnemit-pc st) 1) r1) rest)))
+          ((BtTouch reg) (bc-run-loop (touch-reg st reg) rest))
+          ((BtExpr e env dst top in-tail)
+           (match e
+             ((fe/MEVar nm)
+              (let ((r (lookup-var env nm)))
+                (cond ((fx< r 0) (EmErr (p/AM-ERR-VERIFY) (cat "unbound register var: " nm)))
+                      ((fx= r dst) (bc-run-loop (touch-reg st dst) rest))
+                      (t (bc-run-loop (push-word-reg st dst (enc-abc (p/AM-OP-MOV) dst r 0)) rest)))))
+             ((fe/MEInt v)
+              (match (emit-int st dst v) ((EmErr c m) (EmErr c m)) ((EmOk s1) (bc-run-loop s1 rest))))
+             ((fe/MEStr s)
+              (match (emit-str st dst s) ((EmErr c m) (EmErr c m)) ((EmOk s1) (bc-run-loop s1 rest))))
+             ((fe/MENil) (bc-run-loop (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-NIL) dst 0 0)) rest))
+             ((fe/MEBool v) (bc-run-loop (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-BOOL) dst (if v 1 0) 0)) rest))
+             (_
+              (match (step-expr e st env dst top in-tail rest)
+                ((BsErr c m) (EmErr c m))
+                ((BsNext s1 stk1) (bc-run-loop s1 stk1))))))
+          (_
+           (match (step-ctrl task st rest)
+             ((BsErr c m) (EmErr c m))
+             ((BsNext s1 stk1) (bc-run-loop s1 stk1))))))))
 
   ;; Emit AMBC instructions for a single MirExpr into register dst in O(1) stack.
   (def- emit-expr ((e fe/MirExpr) (st FnEmit) (env (list VarSlot))
@@ -729,20 +757,21 @@
                               (enc-words-vec v1 0 n (strbuf-new (fx* n 4)))))))
                (res/Ok (cons (make-compiledfn arity locals code n) (fnemit-pools st2))))))))))
 
-  ;; Compile in source order to maintain the established first-use pool order.
-  (def- compile-all-fns ((fns (list fe/MirFn)) (pools BcPools) (acc (pvec CompiledFn))) -> (res/Result (pair (pvec CompiledFn) BcPools) (pair i64 str))
+  ;; Compile in source order into a flat O(1) vector to maintain first-use pool order (zero pvec-ref in bc-assemble).
+  (def- compile-all-fns ((fns (list fe/MirFn)) (pools BcPools) (i i64)
+                         (out (!vec CompiledFn))) -> (res/Result (pair (vec CompiledFn) BcPools) (pair i64 str))
     (if (null fns)
-      (res/Ok (cons acc pools))
+      (res/Ok (cons out pools))
       (match (bc-compile-one-fn-fast (car fns) pools)
         ((res/Err ep) (res/Err ep))
-        ((res/Ok pr) (compile-all-fns (cdr fns) (cdr pr) (pvec-push acc (car pr)))))))
+        ((res/Ok pr) (compile-all-fns (cdr fns) (cdr pr) (fx+ i 1) (put out i (car pr)))))))
 
-  ;; Build a complete function cache and fresh pools from checked MIR.
-  (def bc-compile-functions ((m fe/MirMod)) -> (res/Result (pair (pvec CompiledFn) BcPools) (pair i64 str))
+  ;; Build a complete flat function cache and fresh pools from checked MIR.
+  (def bc-compile-functions ((m fe/MirMod)) -> (res/Result (pair (vec CompiledFn) BcPools) (pair i64 str))
     (let ((fns (fe/mirmod-fns m)))
       (if (or (null fns) (fx> (len fns) 4096))
         (res/Err (cons (p/AM-ERR-VERIFY) "function count must be in 1..4096"))
-        (compile-all-fns fns (bc-empty-pools) (pvec-empty)))))
+        (compile-all-fns fns (bc-empty-pools) 0 (vec-make (len fns) (make-compiledfn 0 0 "" 0))))))
 
   ;; Cache encoded pool sections without the string length prefix or alignment padding.
   (struct BcPoolBytes
@@ -789,24 +818,24 @@
           (strbuf-push-str! (strbuf-new (fx+ (len old-raw) (bcpools-new-raw-len pools))) old-raw)
           consts))))
 
-  ;; Sum compiled word counts across all functions before allocating or packing the output image.
-  (def- sum-code-words ((cfs (pvec CompiledFn)) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx= i n) acc (sum-code-words cfs (fx+ i 1) n (fx+ acc (compiledfn-words (pvec-ref cfs i))))))
+  ;; Sum compiled word counts across all functions before allocating or packing the output image (O(1) flat vec-ref).
+  (def- sum-code-words ((cfs (vec CompiledFn)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc (sum-code-words cfs (fx+ i 1) n (fx+ acc (compiledfn-words (vec-ref cfs i))))))
 
-  ;; Write the function table directly into `sb` without intermediate staging buffers.
-  (def- enc-fn-table! ((cfs (pvec CompiledFn)) (i i64) (n i64) (pc i64) (sb !strbuf)) -> !strbuf
+  ;; Write the function table directly into `sb` without intermediate staging buffers (O(1) flat vec-ref).
+  (def- enc-fn-table! ((cfs (vec CompiledFn)) (i i64) (n i64) (pc i64) (sb !strbuf)) -> !strbuf
     (if (fx= i n)
       sb
-      (let* ((cf (pvec-ref cfs i))
+      (let* ((cf (vec-ref cfs i))
              (end (fx+ pc (compiledfn-words cf)))
              ((s1 !strbuf) (strbuf-push-u32! sb pc))
              ((s2 !strbuf) (strbuf-push-u32! s1 end))
              ((s3 !strbuf) (strbuf-push-u16! s2 (compiledfn-arity cf))))
         (enc-fn-table! cfs (fx+ i 1) n end (strbuf-push-u16! s3 (compiledfn-locals cf))))))
 
-  ;; Append all compiled function bytecode slices directly into `sb` without intermediate copies.
-  (def- enc-code! ((cfs (pvec CompiledFn)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx= i n) sb (enc-code! cfs (fx+ i 1) n (strbuf-push-str! sb (compiledfn-code (pvec-ref cfs i))))))
+  ;; Append all compiled function bytecode slices directly into `sb` without intermediate copies (O(1) flat vec-ref).
+  (def- enc-code! ((cfs (vec CompiledFn)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx= i n) sb (enc-code! cfs (fx+ i 1) n (strbuf-push-str! sb (compiledfn-code (vec-ref cfs i))))))
 
   ;; Write the shared 48-byte AMBC header with counts derived from the encoded sections.
   (def- enc-header! ((m fe/MirMod) (bs BcPoolBytes) (nf i64) (nw i64) (total i64) (sb !strbuf)) -> !strbuf
@@ -829,9 +858,9 @@
   (def- pad-strs! ((n i64) (sb !strbuf)) -> !strbuf
     (if (fx= n 0) sb (pad-strs! (fx- n 1) (strbuf-push-byte! sb 0))))
 
-  ;; Assemble AMBC from pre-encoded pools and code, failing fast on size limits before packing bytes.
-  (def bc-assemble ((m fe/MirMod) (bs BcPoolBytes) (cfs (pvec CompiledFn))) -> BcResult
-    (let* ((nf (pvec-len cfs))
+  ;; Assemble AMBC from pre-encoded pools and flat function vector, failing fast on size limits before packing bytes.
+  (def bc-assemble ((m fe/MirMod) (bs BcPoolBytes) (cfs (vec CompiledFn))) -> BcResult
+    (let* ((nf (vec-len cfs))
            (nw (sum-code-words cfs 0 nf 0))
            (raw (bcpoolbytes-str-raw bs))
            (raw-len (len raw))
