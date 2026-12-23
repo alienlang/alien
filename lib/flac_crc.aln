@@ -203,21 +203,21 @@
   (def- md5-ks ((k i64)) -> i64
     (if (fx>= k 2147483648) (fx- k 4294967296) k))
 
-  ;; Source form of 32-bit message word j of the block at p (upper 32 bits ignored by MD5 mod-2^32 ops).
+  ;; Source form of 32-bit message word j of the block at p (upper 32 bits ignored by MD5 mod-2^32 ops; zero bare u64).
   (def- md5-word-form ((nb i64) (j i64)) -> any
     (cond
-      ((fx= nb 0) (list 'u64 (list 'bytes-u32-at 's (list 'fx+ 'p (fx* 4 j)))))
-      ((fx= nb 4) (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p j))))
+      ((fx= nb 0) (list 'u64-and (list 'bytes-u32-at 's (list 'fx+ 'p (fx* 4 j))) 4294967295))
+      ((fx= nb 4) (list 'u64-and (list 'i64-vec-ref 's (list 'fx+ 'p j)) 4294967295))
       ((fx= nb 2)
-       (list 'u64-or (list 'u64-and (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p (fx* 2 j)))) 65535)
-             (list 'u64-shl (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ (fx* 2 j) 1)))) 16)))
+       (list 'u64-or (list 'u64-and (list 'i64-vec-ref 's (list 'fx+ 'p (fx* 2 j))) 65535)
+             (list 'u64-shl (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ (fx* 2 j) 1))) 16)))
       (t
        (let ((b (fx* 4 j)))
          (list 'u64-or
-               (list 'u64-or (list 'u64-and (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p b))) 255)
-                     (list 'u64-shl (list 'u64-and (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ b 1)))) 255) 8))
-               (list 'u64-or (list 'u64-shl (list 'u64-and (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ b 2)))) 255) 16)
-                     (list 'u64-shl (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ b 3)))) 24)))))))
+               (list 'u64-or (list 'u64-and (list 'i64-vec-ref 's (list 'fx+ 'p b)) 255)
+                     (list 'u64-shl (list 'u64-and (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ b 1))) 255) 8))
+               (list 'u64-or (list 'u64-shl (list 'u64-and (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ b 2))) 255) 16)
+                     (list 'u64-shl (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ b 3))) 24)))))))
 
   ;; Unrolled let* bindings for the 64 MD5 steps in unboxed u64: loads words lazily in round 1, uses signed 32-bit
   ;; sine constants, splits Round 2 (b&d)|(c&~d) == (b&d)+(c&~d) (bit-exact disjoint bits) so (a+w+k+(c&~d)) resolves
@@ -243,19 +243,20 @@
   (def- md5-fx32 ((e any) (tmp sym)) -> any
     (list 'let (list (list tmp (list 'u64-and e 4294967295))) (list 'if (list 'fixnump tmp) tmp 0)))
 
-  ;; Generates a 7-param block loop over whole 64-byte blocks of s[p .. n), returning (stop a b c d).
+  ;; Generates a 7-param block loop keeping chaining words (a, b, c, d) as fixnum i64 at block boundary (zero Wasm32 int boxing).
   (defmacro def-md5-run (name nb)
     (let ((step (if (fx= nb 0) 64 (fx/ 64 nb))))
-      (list 'def- name (list (list 's (if (fx= nb 0) 'str '&i64-vec)) (list 'p 'i64) (list 'n 'i64) (list 'a 'i64) (list 'b 'i64)
-                             (list 'c 'i64) (list 'd 'i64))
+      (list 'def- name (list (list 's (if (fx= nb 0) 'str '&i64-vec)) (list 'p 'i64) (list 'n 'i64)
+                             (list 'a 'i64) (list 'b 'i64) (list 'c 'i64) (list 'd 'i64))
             '-> 'i64-vec
             (list 'if (list 'fx> (list 'fx+ 'p step) 'n)
                   (list 'i64-vec-from-list (list 'list 'p 'a 'b 'c 'd))
-                  (list 'let* (append '((a0 (u64 a)) (b0 (u64 b)) (c0 (u64 c)) (d0 (u64 d)))
-                                      (md5-steps nb 0 (md5-k) (md5-s) (list 'a0 'b0 'c0 'd0) nil))
+                  (list 'let* (append (list (list 'ua '(u64-and a 4294967295)) (list 'ub '(u64-and b 4294967295))
+                                            (list 'uc '(u64-and c 4294967295)) (list 'ud '(u64-and d 4294967295)))
+                                      (md5-steps nb 0 (md5-k) (md5-s) (list 'ua 'ub 'uc 'ud) nil))
                         (list name 's (list 'fx+ 'p step) 'n
-                              (md5-fx32 '(u64+ a0 v60) 'ma) (md5-fx32 '(u64+ b0 v63) 'mb)
-                              (md5-fx32 '(u64+ c0 v62) 'mc) (md5-fx32 '(u64+ d0 v61) 'md)))))))
+                              (md5-fx32 '(u64+ ua v60) 'ma) (md5-fx32 '(u64+ ub v63) 'mb)
+                              (md5-fx32 '(u64+ uc v62) 'mc) (md5-fx32 '(u64+ ud v61) 'md)))))))
 
   (def-md5-run md5-run 0)
   (def-md5-run md5-run-s2 2)

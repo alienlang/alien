@@ -614,47 +614,44 @@
     (let ((cn (cond ((fx< n 2) 2) ((fx> n 65) 65) (t n))))
       (build-axis3-go! cn (fx* cn cn) 0 (i32-vec-make 768 0))))
 
-  ;; Exact Q8 tetrahedral RGB evaluation from packed 48-bit i64-vec (v0 and v3 hoisted).
-  (def- tet-pk-eval ((pk i64-vec) (v0 i64) (v3 i64) (c1 i64) (c2 i64)
-                     (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
-    (let* ((v1 (i64-vec-ref pk c1))
-           (v2 (i64-vec-ref pk c2))
-           (r (fxshr (fx+ (fx+ (fx+ (fx* w0 (fxand v0 65535)) (fx* w1 (fxand v1 65535)))
-                               (fx+ (fx* w2 (fxand v2 65535)) (fx* w3 (fxand v3 65535))))
-                          32768) 16))
-           (g (fxshr (fx+ (fx+ (fx+ (fx* w0 (fxand (fxshr v0 16) 65535)) (fx* w1 (fxand (fxshr v1 16) 65535)))
-                               (fx+ (fx* w2 (fxand (fxshr v2 16) 65535)) (fx* w3 (fxand (fxshr v3 16) 65535))))
-                          32768) 16))
-           (b (fxshr (fx+ (fx+ (fx+ (fx* w0 (fxshr v0 32)) (fx* w1 (fxshr v1 32)))
-                               (fx+ (fx* w2 (fxshr v2 32)) (fx* w3 (fxshr v3 32))))
-                          32768) 16)))
-      (fxor r (fxor (fxshl g 8) (fxshl b 16)))))
-
-  ;; Evaluates packed 48-bit i64-vec 6-tetrahedra RGB with hoisted v0/v3 loads (100% bit-exact).
+  ;; Branchless 3-swap sorting-network Q8 tetrahedral RGB evaluation (0 branches, 9 muls, 100% bit-exact tie-breaking).
   (def- tet-eval-packed ((pk i64-vec) (c0 i64) (c3 i64) (sg i64) (sb i64)
                          (fr i64) (fg i64) (fb i64)) -> i64
-    (let* ((v0 (i64-vec-ref pk c0))
-           (v3 (i64-vec-ref pk c3)))
-      (cond
-        ((fx>= fr fg)
-         (cond
-           ((fx>= fg fb)
-            (tet-pk-eval pk v0 v3 (fx+ c0 1) (fx+ c0 (fx+ 1 sg)) (fx- 256 fr) (fx- fr fg) (fx- fg fb) fb))
-           ((fx>= fr fb)
-            (tet-pk-eval pk v0 v3 (fx+ c0 1) (fx+ c0 (fx+ 1 sb)) (fx- 256 fr) (fx- fr fb) (fx- fb fg) fg))
-           (t
-            (tet-pk-eval pk v0 v3 (fx+ c0 sb) (fx+ c0 (fx+ 1 sb)) (fx- 256 fb) (fx- fb fr) (fx- fr fg) fg))))
-        ((fx>= fr fb)
-         (tet-pk-eval pk v0 v3 (fx+ c0 sg) (fx+ c0 (fx+ 1 sg)) (fx- 256 fg) (fx- fg fr) (fx- fr fb) fb))
-        ((fx>= fg fb)
-         (tet-pk-eval pk v0 v3 (fx+ c0 sg) (fx+ c0 (fx+ sg sb)) (fx- 256 fg) (fx- fg fb) (fx- fb fr) fr))
-        (t
-         (tet-pk-eval pk v0 v3 (fx+ c0 sb) (fx+ c0 (fx+ sg sb)) (fx- 256 fb) (fx- fb fg) (fx- fg fr) fr)))))
+    (let* ((pr (fxor (fxshl fr 15) 16385))
+           (pg (fxor (fxshl fg 15) (fxor 8192 sg)))
+           (pb (fxor (fxshl fb 15) sb))
+           (d1 (fx- pr pg)) (m1 (fxand d1 (fxshr d1 60))) (a1 (fx- pr m1)) (b1 (fx+ pg m1))
+           (d2 (fx- a1 pb)) (m2 (fxand d2 (fxshr d2 60))) (hi (fx- a1 m2)) (t1 (fx+ pb m2))
+           (d3 (fx- b1 t1)) (m3 (fxand d3 (fxshr d3 60))) (mid (fx- b1 m3)) (lo (fx+ t1 m3))
+           (c1 (fx+ c0 (fxand hi 8191)))
+           (c2 (fx+ c1 (fxand mid 8191)))
+           (fhi (fxshr hi 15)) (fmid (fxshr mid 15)) (flo (fxshr lo 15))
+           (v0 (i64-vec-ref pk c0))
+           (v1 (i64-vec-ref pk c1))
+           (v2 (i64-vec-ref pk c2))
+           (v3 (i64-vec-ref pk c3))
+           (r0 (fxand v0 65535))
+           (r1 (fxand v1 65535))
+           (r2 (fxand v2 65535))
+           (r3 (fxand v3 65535))
+           (r (fxshr (fx+ (fx+ (fxshl r0 8) (fx* fhi (fx- r1 r0)))
+                          (fx+ (fx* fmid (fx- r2 r1)) (fx+ (fx* flo (fx- r3 r2)) 32768))) 16))
+           (g0 (fxand (fxshr v0 16) 65535))
+           (g1 (fxand (fxshr v1 16) 65535))
+           (g2 (fxand (fxshr v2 16) 65535))
+           (g3 (fxand (fxshr v3 16) 65535))
+           (g (fxshr (fx+ (fx+ (fxshl g0 8) (fx* fhi (fx- g1 g0)))
+                          (fx+ (fx* fmid (fx- g2 g1)) (fx+ (fx* flo (fx- g3 g2)) 32768))) 16))
+           (b0 (fxshr v0 32)) (b1v (fxshr v1 32))
+           (b2 (fxshr v2 32)) (b3 (fxshr v3 32))
+           (b (fxshr (fx+ (fx+ (fxshl b0 8) (fx* fhi (fx- b1v b0)))
+                          (fx+ (fx* fmid (fx- b2 b1v)) (fx+ (fx* flo (fx- b3 b2)) 32768))) 16)))
+      (fxor r (fxor (fxshl g 8) (fxshl b 16)))))
 
-  ;; Applies LUT across one rgb8 row (ch=3) using pre-scaled 768-entry axis table, packed i64-vec LUT, and 1-pixel cache.
-  (def- lut-row! ((packed i64-vec) (atab3 i32-vec) (n i64) (n2 i64) (d3 i64)
-                  (buf !u8-vec) (pi i64) (pend i64) (prev-k i64) (prev-rgb i64)) -> !u8-vec
-    (if (fx>= pi pend)
+  ;; Applies LUT across one rgb8 row (ch=3) with buf at param #0, packed nd = n | (n2<<7) | (d3<<20), and 1-pixel cache.
+  (def- lut-row! ((buf !u8-vec) (packed i64-vec) (atab3 i32-vec) (nd i64)
+                  (pi i64) (pend i64) (prev-k i64) (prev-rgb i64)) -> !u8-vec
+    (if (or (fx>= pi pend) (fx< (i32-vec-len atab3) 768))
       buf
       (let* ((rg (u8-vec-u16-at buf pi))
              (b (u8-vec-ref buf (fx+ pi 2)))
@@ -662,33 +659,56 @@
         (if (fx= key prev-k)
           (let* (((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxand prev-rgb 65535)))
                  ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 2) (fxshr prev-rgb 16))))
-            (lut-row! packed atab3 n n2 d3 b1 (fx+ pi 3) pend prev-k prev-rgb))
-          (let* ((er (i32-vec-ref atab3 (fxand rg 255)))
+            (lut-row! b1 packed atab3 nd (fx+ pi 3) pend prev-k prev-rgb))
+          (let* ((n (fxand nd 127))
+                 (n2 (fxand (fxshr nd 7) 8191))
+                 (d3 (fxshr nd 20))
+                 (er (i32-vec-ref atab3 (fxand rg 255)))
                  (eg (i32-vec-ref atab3 (fx+ 256 (fxshr rg 8))))
                  (eb (i32-vec-ref atab3 (fx+ 512 b)))
                  (c0 (fx+ (fxshr er 9) (fx+ (fxshr eg 9) (fxshr eb 9))))
                  (rgb (tet-eval-packed packed c0 (fx+ c0 d3) n n2 (fxand er 511) (fxand eg 511) (fxand eb 511)))
                  ((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxand rgb 65535)))
                  ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 2) (fxshr rgb 16))))
-            (lut-row! packed atab3 n n2 d3 b1 (fx+ pi 3) pend key rgb))))))
+            (lut-row! b1 packed atab3 nd (fx+ pi 3) pend key rgb))))))
 
-  ;; Applies LUT across one straight rgba8 row (ch=4) via u8-vec-u32-at + u8-vec-set-u32 and 1-pixel cache.
-  (def- lut-row4! ((packed i64-vec) (atab3 i32-vec) (n i64) (n2 i64) (d3 i64)
-                   (buf !u8-vec) (pi i64) (pend i64) (prev-px i64) (prev-out i64)) -> !u8-vec
-    (if (fx>= pi pend)
+  ;; 6-param branchless leaf straight rgba8 3D tetrahedral loop (buf #0, 0 branches, 0 TLS spills, 9-mul exact Q8).
+  (def- lut-row4! ((buf !u8-vec) (pk i64-vec) (atab3 i32-vec) (nd i64) (pi i64) (pend i64)) -> !u8-vec
+    (if (or (fx>= pi pend) (fx< (i32-vec-len atab3) 768))
       buf
-      (let ((px (u8-vec-u32-at buf pi)))
-        (if (fx= px prev-px)
-          (let (((b1 !u8-vec) (u8-vec-set-u32 buf pi prev-out)))
-            (lut-row4! packed atab3 n n2 d3 b1 (fx+ pi 4) pend prev-px prev-out))
-          (let* ((er (i32-vec-ref atab3 (fxand px 255)))
-                 (eg (i32-vec-ref atab3 (fx+ 256 (fxand (fxshr px 8) 255))))
-                 (eb (i32-vec-ref atab3 (fx+ 512 (fxand (fxshr px 16) 255))))
-                 (c0 (fx+ (fxshr er 9) (fx+ (fxshr eg 9) (fxshr eb 9))))
-                 (rgb (tet-eval-packed packed c0 (fx+ c0 d3) n n2 (fxand er 511) (fxand eg 511) (fxand eb 511)))
-                 (out (fxor rgb (fxand px -16777216)))
-                 ((b1 !u8-vec) (u8-vec-set-u32 buf pi out)))
-            (lut-row4! packed atab3 n n2 d3 b1 (fx+ pi 4) pend px out))))))
+      (let* ((sg (fxand nd 127))
+             (sb (fxand (fxshr nd 7) 8191))
+             (d3 (fxshr nd 20))
+             (px (u8-vec-u32-at buf pi))
+             (er (i32-vec-ref atab3 (fxand px 255)))
+             (eg (i32-vec-ref atab3 (fx+ 256 (fxand (fxshr px 8) 255))))
+             (eb (i32-vec-ref atab3 (fx+ 512 (fxand (fxshr px 16) 255))))
+             (c0 (fx+ (fxshr er 9) (fx+ (fxshr eg 9) (fxshr eb 9))))
+             (pr (fxor (fxshl (fxand er 511) 15) 16385))
+             (pg (fxor (fxshl (fxand eg 511) 15) (fxor 8192 sg)))
+             (pb (fxor (fxshl (fxand eb 511) 15) sb))
+             (d1 (fx- pr pg)) (m1 (fxand d1 (fxshr d1 60))) (a1 (fx- pr m1)) (b1 (fx+ pg m1))
+             (d2 (fx- a1 pb)) (m2 (fxand d2 (fxshr d2 60))) (hi (fx- a1 m2)) (t1 (fx+ pb m2))
+             (d3s (fx- b1 t1)) (m3 (fxand d3s (fxshr d3s 60))) (mid (fx- b1 m3)) (lo (fx+ t1 m3))
+             (c1 (fx+ c0 (fxand hi 8191)))
+             (c2 (fx+ c1 (fxand mid 8191)))
+             (fhi (fxshr hi 15)) (fmid (fxshr mid 15)) (flo (fxshr lo 15))
+             (v0 (i64-vec-ref pk c0))
+             (v1 (i64-vec-ref pk c1))
+             (v2 (i64-vec-ref pk c2))
+             (v3 (i64-vec-ref pk (fx+ c0 d3)))
+             (r0 (fxand v0 65535)) (r1 (fxand v1 65535)) (r2 (fxand v2 65535)) (r3 (fxand v3 65535))
+             (r (fxshr (fx+ (fx+ (fxshl r0 8) (fx* fhi (fx- r1 r0)))
+                            (fx+ (fx* fmid (fx- r2 r1)) (fx+ (fx* flo (fx- r3 r2)) 32768))) 16))
+             (g0 (fxand (fxshr v0 16) 65535)) (g1 (fxand (fxshr v1 16) 65535))
+             (g2 (fxand (fxshr v2 16) 65535)) (g3 (fxand (fxshr v3 16) 65535))
+             (g (fxshr (fx+ (fx+ (fxshl g0 8) (fx* fhi (fx- g1 g0)))
+                            (fx+ (fx* fmid (fx- g2 g1)) (fx+ (fx* flo (fx- g3 g2)) 32768))) 16))
+             (b0 (fxshr v0 32)) (b1v (fxshr v1 32)) (b2 (fxshr v2 32)) (b3 (fxshr v3 32))
+             (b (fxshr (fx+ (fx+ (fxshl b0 8) (fx* fhi (fx- b1v b0)))
+                            (fx+ (fx* fmid (fx- b2 b1v)) (fx+ (fx* flo (fx- b3 b2)) 32768))) 16))
+             (out (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxand px -16777216))))))
+        (lut-row4! (u8-vec-set-u32 buf pi out) pk atab3 nd (fx+ pi 4) pend))))
 
   ;; Applies LUT across h rows starting at off with row stride (p-nwhc = n | (ch<<7) | ((w-1)<<10) | ((h-1)<<30)).
   (def- lut-rows! ((packed i64-vec) (atab3 i32-vec) (buf !u8-vec) (off i64) (stride i64)
@@ -701,71 +721,106 @@
                (w (fx+ (fxand (fxshr p-nwhc 10) 1048575) 1))
                (n2 (fx* n n))
                (d3 (fx+ 1 (fx+ n n2)))
+               (nd (fxor n (fxor (fxshl n2 7) (fxshl d3 20))))
                (roff (mg/plane-row-offset off stride y))
                (pend (fx+ roff (fx* w ch)))
                ((b1 !u8-vec)
                 (if (fx= ch 4)
-                  (lut-row4! packed atab3 n n2 d3 buf roff pend -1 0)
-                  (lut-row! packed atab3 n n2 d3 buf roff pend -1 0))))
+                  (lut-row4! buf packed atab3 nd roff pend)
+                  (lut-row! buf packed atab3 nd roff pend -1 0))))
           (lut-rows! packed atab3 b1 off stride (fx+ y 1) p-nwhc)))))
 
-  ;; Single-exit 2-pixel (u64 store) inner loop for 1D-separable RGB tables (buf param #0, hoisted len proof -> 0 BCE).
-  (def- lut-row4-1d-go! ((buf !u8-vec) (tr u8-vec) (tg u8-vec) (tb u8-vec) (pi i64) (pend8 i64)) -> !u8-vec
-    (if (or (fx> pi pend8) (fx< (u8-vec-len tr) 256) (fx< (u8-vec-len tg) 256) (fx< (u8-vec-len tb) 256))
+  ;; Single-exit 4-pixel (2x u64 store) inner loop for 1D-separable RGB tables (buf #0, zero bare (u64 ...)).
+  (def- lut-row4-1d-go! ((buf !u8-vec) (tr u8-vec) (tg u8-vec) (tb u8-vec) (pi i64) (pend16 i64)) -> !u8-vec
+    (if (or (fx> pi pend16) (fx< (u8-vec-len tr) 256) (fx< (u8-vec-len tg) 256) (fx< (u8-vec-len tb) 256))
       buf
       (let* ((p0 (u8-vec-u32-at buf pi))
              (p1 (u8-vec-u32-at buf (fx+ pi 4)))
-             (r0 (u8-vec-ref tr (fxand p0 255)))
-             (g0 (u8-vec-ref tg (fxand (fxshr p0 8) 255)))
-             (b0 (u8-vec-ref tb (fxand (fxshr p0 16) 255)))
-             (o0 (u64-or (u64 (fxor r0 (fxor (fxshl g0 8) (fxshl b0 16)))) (u64-and (u64 p0) 4278190080)))
-             (r1 (u8-vec-ref tr (fxand p1 255)))
-             (g1 (u8-vec-ref tg (fxand (fxshr p1 8) 255)))
-             (b1 (u8-vec-ref tb (fxand (fxshr p1 16) 255)))
-             (o1 (u64-or (u64 (fxor r1 (fxor (fxshl g1 8) (fxshl b1 16)))) (u64-and (u64 p1) 4278190080))))
-        (lut-row4-1d-go! (u8-vec-set-u64 buf pi (u64-or o0 (u64-shl o1 32))) tr tg tb (fx+ pi 8) pend8))))
+             (p2 (u8-vec-u32-at buf (fx+ pi 8)))
+             (p3 (u8-vec-u32-at buf (fx+ pi 12)))
+             (o0 (u64-or (fxor (u8-vec-ref tr (fxand p0 255))
+                               (fxor (fxshl (u8-vec-ref tg (fxand (fxshr p0 8) 255)) 8)
+                                     (fxshl (u8-vec-ref tb (fxand (fxshr p0 16) 255)) 16)))
+                         (u64-and p0 4278190080)))
+             (o1 (u64-or (fxor (u8-vec-ref tr (fxand p1 255))
+                               (fxor (fxshl (u8-vec-ref tg (fxand (fxshr p1 8) 255)) 8)
+                                     (fxshl (u8-vec-ref tb (fxand (fxshr p1 16) 255)) 16)))
+                         (u64-and p1 4278190080)))
+             ((b1 !u8-vec) (u8-vec-set-u64 buf pi (u64-or o0 (u64-shl o1 32))))
+             (o2 (u64-or (fxor (u8-vec-ref tr (fxand p2 255))
+                               (fxor (fxshl (u8-vec-ref tg (fxand (fxshr p2 8) 255)) 8)
+                                     (fxshl (u8-vec-ref tb (fxand (fxshr p2 16) 255)) 16)))
+                         (u64-and p2 4278190080)))
+             (o3 (u64-or (fxor (u8-vec-ref tr (fxand p3 255))
+                               (fxor (fxshl (u8-vec-ref tg (fxand (fxshr p3 8) 255)) 8)
+                                     (fxshl (u8-vec-ref tb (fxand (fxshr p3 16) 255)) 16)))
+                         (u64-and p3 4278190080))))
+        (lut-row4-1d-go! (u8-vec-set-u64 b1 (fx+ pi 8) (u64-or o2 (u64-shl o3 32))) tr tg tb (fx+ pi 16) pend16))))
 
-  ;; Applies 1D-separable RGB tables (R<-tr[r], G<-tg[g], B<-tb[b]) across straight rgba8 span (2x, alpha untouched).
+  ;; Scalar 1D-separable RGB tail [pi, pend) (0..3 pixels).
+  (def- lut-row4-1d-tail! ((buf !u8-vec) (tr u8-vec) (tg u8-vec) (tb u8-vec) (pi i64) (pend i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((px (u8-vec-u32-at buf pi))
+             (nr (u8-vec-ref tr (fxand px 255)))
+             (ng (u8-vec-ref tg (fxand (fxshr px 8) 255)))
+             (nb (u8-vec-ref tb (fxand (fxshr px 16) 255))))
+        (lut-row4-1d-tail!
+          (u8-vec-set-u32 buf pi (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px -16777216)))))
+          tr tg tb (fx+ pi 4) pend))))
+
+  ;; Applies 1D-separable RGB tables (R<-tr[r], G<-tg[g], B<-tb[b]) across straight rgba8 span (4x, alpha untouched).
   (def- lut-row4-1d! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (buf !u8-vec) (pi i64) (pend i64)) -> !u8-vec
-    (let* ((rem (fxand (fx- pend pi) 4))
-           (pend-even (fx- pend rem))
-           ((b1 !u8-vec) (if (fx< pi pend-even) (lut-row4-1d-go! buf tr tg tb pi (fx- pend-even 8)) buf)))
-      (if (fx= rem 0)
-        b1
-        (let* ((px (u8-vec-u32-at b1 pend-even))
-               (nr (u8-vec-ref tr (fxand px 255)))
-               (ng (u8-vec-ref tg (fxand (fxshr px 8) 255)))
-               (nb (u8-vec-ref tb (fxand (fxshr px 16) 255))))
-          (u8-vec-set-u32 b1 pend-even (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px -16777216)))))))))
+    (let* ((rem (fxand (fx- pend pi) 12))
+           (pend-q (fx- pend rem))
+           ((b1 !u8-vec) (if (fx< pi pend-q) (lut-row4-1d-go! buf tr tg tb pi (fx- pend-q 16)) buf)))
+      (if (fx= rem 0) b1 (lut-row4-1d-tail! b1 tr tg tb pend-q pend))))
 
-  ;; Single-exit 2-pixel (u64 store) inner loop for (RG, GB, B) tables (buf param #0, hoisted len proofs -> 0 BCE).
-  (def- lut-row4-rg-gb-b-go! ((buf !u8-vec) (tr u8-vec) (tg u8-vec) (tb u8-vec) (pi i64) (pend8 i64)) -> !u8-vec
-    (if (or (fx> pi pend8) (fx< (u8-vec-len tr) 65536) (fx< (u8-vec-len tg) 65536) (fx< (u8-vec-len tb) 256))
+  ;; Single-exit 4-pixel (2x u64 store) inner loop for (RG, GB, B) tables (buf #0, 4x L2 lookup MLP, zero bare (u64 ...)).
+  (def- lut-row4-rg-gb-b-go! ((buf !u8-vec) (tr u8-vec) (tg u8-vec) (tb u8-vec) (pi i64) (pend16 i64)) -> !u8-vec
+    (if (or (fx> pi pend16) (fx< (u8-vec-len tr) 65536) (fx< (u8-vec-len tg) 65536) (fx< (u8-vec-len tb) 256))
       buf
       (let* ((p0 (u8-vec-u32-at buf pi))
              (p1 (u8-vec-u32-at buf (fx+ pi 4)))
-             (r0 (u8-vec-ref tr (fxand p0 65535)))
-             (g0 (u8-vec-ref tg (fxand (fxshr p0 8) 65535)))
-             (b0 (u8-vec-ref tb (fxand (fxshr p0 16) 255)))
-             (o0 (u64-or (u64 (fxor r0 (fxor (fxshl g0 8) (fxshl b0 16)))) (u64-and (u64 p0) 4278190080)))
-             (r1 (u8-vec-ref tr (fxand p1 65535)))
-             (g1 (u8-vec-ref tg (fxand (fxshr p1 8) 65535)))
-             (b1 (u8-vec-ref tb (fxand (fxshr p1 16) 255)))
-             (o1 (u64-or (u64 (fxor r1 (fxor (fxshl g1 8) (fxshl b1 16)))) (u64-and (u64 p1) 4278190080))))
-        (lut-row4-rg-gb-b-go! (u8-vec-set-u64 buf pi (u64-or o0 (u64-shl o1 32))) tr tg tb (fx+ pi 8) pend8))))
+             (p2 (u8-vec-u32-at buf (fx+ pi 8)))
+             (p3 (u8-vec-u32-at buf (fx+ pi 12)))
+             (o0 (u64-or (fxor (u8-vec-ref tr (fxand p0 65535))
+                               (fxor (fxshl (u8-vec-ref tg (fxand (fxshr p0 8) 65535)) 8)
+                                     (fxshl (u8-vec-ref tb (fxand (fxshr p0 16) 255)) 16)))
+                         (u64-and p0 4278190080)))
+             (o1 (u64-or (fxor (u8-vec-ref tr (fxand p1 65535))
+                               (fxor (fxshl (u8-vec-ref tg (fxand (fxshr p1 8) 65535)) 8)
+                                     (fxshl (u8-vec-ref tb (fxand (fxshr p1 16) 255)) 16)))
+                         (u64-and p1 4278190080)))
+             ((b1 !u8-vec) (u8-vec-set-u64 buf pi (u64-or o0 (u64-shl o1 32))))
+             (o2 (u64-or (fxor (u8-vec-ref tr (fxand p2 65535))
+                               (fxor (fxshl (u8-vec-ref tg (fxand (fxshr p2 8) 65535)) 8)
+                                     (fxshl (u8-vec-ref tb (fxand (fxshr p2 16) 255)) 16)))
+                         (u64-and p2 4278190080)))
+             (o3 (u64-or (fxor (u8-vec-ref tr (fxand p3 65535))
+                               (fxor (fxshl (u8-vec-ref tg (fxand (fxshr p3 8) 65535)) 8)
+                                     (fxshl (u8-vec-ref tb (fxand (fxshr p3 16) 255)) 16)))
+                         (u64-and p3 4278190080))))
+        (lut-row4-rg-gb-b-go! (u8-vec-set-u64 b1 (fx+ pi 8) (u64-or o2 (u64-shl o3 32))) tr tg tb (fx+ pi 16) pend16))))
 
-  ;; Applies (RG, GB, B) 2D/1D little-endian tables across straight rgba8 span (2x u64, zero muls, alpha untouched).
+  ;; Scalar (RG, GB, B) tail [pi, pend) (0..3 pixels).
+  (def- lut-row4-rg-gb-b-tail! ((buf !u8-vec) (tr u8-vec) (tg u8-vec) (tb u8-vec) (pi i64) (pend i64)) -> !u8-vec
+    (if (fx>= pi pend)
+      buf
+      (let* ((px (u8-vec-u32-at buf pi))
+             (nr (u8-vec-ref tr (fxand px 65535)))
+             (ng (u8-vec-ref tg (fxand (fxshr px 8) 65535)))
+             (nb (u8-vec-ref tb (fxand (fxshr px 16) 255))))
+        (lut-row4-rg-gb-b-tail!
+          (u8-vec-set-u32 buf pi (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px -16777216)))))
+          tr tg tb (fx+ pi 4) pend))))
+
+  ;; Applies (RG, GB, B) 2D/1D little-endian tables across straight rgba8 span (4x u64, zero muls, alpha untouched).
   (def- lut-row4-rg-gb-b! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (buf !u8-vec) (pi i64) (pend i64)) -> !u8-vec
-    (let* ((rem (fxand (fx- pend pi) 4))
-           (pend-even (fx- pend rem))
-           ((b1 !u8-vec) (if (fx< pi pend-even) (lut-row4-rg-gb-b-go! buf tr tg tb pi (fx- pend-even 8)) buf)))
-      (if (fx= rem 0)
-        b1
-        (let* ((px (u8-vec-u32-at b1 pend-even))
-               (nr (u8-vec-ref tr (fxand px 65535)))
-               (ng (u8-vec-ref tg (fxand (fxshr px 8) 65535)))
-               (nb (u8-vec-ref tb (fxand (fxshr px 16) 255))))
-          (u8-vec-set-u32 b1 pend-even (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px -16777216)))))))))
+    (let* ((rem (fxand (fx- pend pi) 12))
+           (pend-q (fx- pend rem))
+           ((b1 !u8-vec) (if (fx< pi pend-q) (lut-row4-rg-gb-b-go! buf tr tg tb pi (fx- pend-q 16)) buf)))
+      (if (fx= rem 0) b1 (lut-row4-rg-gb-b-tail! b1 tr tg tb pend-q pend))))
 
   ;; Indexes a 1D/2D little-endian channel table according to dependency mask dep in 0..6.
   (def- tab-eval-ch ((tab u8-vec) (dep i64) (r i64) (g i64) (b i64)) -> i64
@@ -930,27 +985,38 @@
             (gn# (fxand (fx+ (fx* gg# g#) 128) 65280)))
        (fxor rb# (fxor gn# (fxand p# -16777216)))))
 
-  ;; Fused mirror-symmetric (RG, GB, B) LUT + Vignette across outer [pl, pl-end) and mirror pr (buf param #0,
-  ;; hoisted tr/tg/tb length proofs -> 0 LUT bounds checks, packed rgv = r2 | (gv << 10) cuts stack pressure).
+  ;; Fused mirror-symmetric (RG, GB, B) LUT + Vignette across outer [pl, pl-end) and mirror pr using rem = num - lo-th
+  ;; (12 params vs 13) and 4-pixel (2L + 2R, 2x u64) burst whenever two adjacent pairs share identical gain ngv.
   (def- lut-vig-row4! ((buf !u8-vec) (tr u8-vec) (tg u8-vec) (tb u8-vec) (gtab i32-vec) (max-r2 i64)
-                       (pl i64) (pl-end i64) (pr i64) (num i64) (dnum i64) (lo-th i64) (rgv i64)) -> !u8-vec
+                       (pl i64) (pl-end i64) (pr i64) (rem i64) (dnum i64) (rgv i64)) -> !u8-vec
     (if (or (fx>= pl pl-end) (fx< (u8-vec-len tr) 65536) (fx< (u8-vec-len tg) 65536) (fx< (u8-vec-len tb) 256))
       buf
       (let ((r2 (fxand rgv 1023)) (gv (fxshr rgv 10)))
-        (bind ((nr2 i64) (nlo i64) (ngv i64))
-              (if (and (fx> r2 0) (fx< num lo-th))
+        (bind ((nr2 i64) (nrem i64) (ngv i64))
+              (if (and (fx> r2 0) (fx< rem 0))
                 (let ((r1 (fx- r2 1))
-                      (l1 (fx- lo-th max-r2)))
-                  (if (and (fx> r1 0) (fx< num l1))
-                    (mfilt/vig-step-r2 r1 l1 num max-r2 gtab)
-                    (values r1 l1 (i32-vec-ref gtab r1))))
-                (values r2 lo-th gv))
-          (let* ((p0 (u8-vec-u32-at buf pl))
-                 (p1 (u8-vec-u32-at buf pr))
-                 ((b0 !u8-vec) (u8-vec-set-u32 buf pl (lut-vig-px tr tg tb p0 ngv)))
-                 ((b1 !u8-vec) (u8-vec-set-u32 b0 pr (lut-vig-px tr tg tb p1 ngv))))
-            (lut-vig-row4! b1 tr tg tb gtab max-r2 (fx+ pl 4) pl-end (fx- pr 4)
-                           (fx+ num dnum) (fx+ dnum 2048) nlo (fxor nr2 (fxshl ngv 10))))))))
+                      (rm1 (fx+ rem max-r2)))
+                  (if (and (fx> r1 0) (fx< rm1 0))
+                    (bind ((rr i64) (lo1 i64) (gv1 i64)) (mfilt/vig-step-r2 r1 0 rm1 max-r2 gtab)
+                      (values rr (fx- rm1 lo1) gv1))
+                    (values r1 rm1 (i32-vec-ref gtab r1))))
+                (values r2 rem gv))
+          (let ((rem1 (fx+ nrem dnum)))
+            (if (and (fx<= (fx+ pl 8) pl-end) (or (fx>= rem1 0) (fx= nr2 0)))
+              (let* ((l0 (lut-vig-px tr tg tb (u8-vec-u32-at buf pl) ngv))
+                     (l1 (lut-vig-px tr tg tb (u8-vec-u32-at buf (fx+ pl 4)) ngv))
+                     (r0 (lut-vig-px tr tg tb (u8-vec-u32-at buf pr) ngv))
+                     (r1 (lut-vig-px tr tg tb (u8-vec-u32-at buf (fx- pr 4)) ngv))
+                     ((b0 !u8-vec) (u8-vec-set-u64 buf pl (u64-or (u64-and l0 4294967295) (u64-shl (u64-and l1 4294967295) 32))))
+                     ((b1 !u8-vec) (u8-vec-set-u64 b0 (fx- pr 4) (u64-or (u64-and r1 4294967295) (u64-shl (u64-and r0 4294967295) 32)))))
+                (lut-vig-row4! b1 tr tg tb gtab max-r2 (fx+ pl 8) pl-end (fx- pr 8)
+                               (fx+ rem1 (fx+ dnum 2048)) (fx+ dnum 4096) (fxor nr2 (fxshl ngv 10))))
+              (let* ((p0 (u8-vec-u32-at buf pl))
+                     (p1 (u8-vec-u32-at buf pr))
+                     ((b0 !u8-vec) (u8-vec-set-u32 buf pl (lut-vig-px tr tg tb p0 ngv)))
+                     ((b1 !u8-vec) (u8-vec-set-u32 b0 pr (lut-vig-px tr tg tb p1 ngv))))
+                (lut-vig-row4! b1 tr tg tb gtab max-r2 (fx+ pl 4) pl-end (fx- pr 4)
+                               rem1 (fx+ dnum 2048) (fxor nr2 (fxshl ngv 10))))))))))
 
   ;; Runs single-pass fused (RG, GB, B) LUT + Vignette across band rows [y0, y0 + rows) (11 params).
   ;; p-whr = (w-1) | ((full-h-1)<<20) | (r2-vig<<40); p-yrr = y0 | (r<<20) | ((rows-1)<<40), r <= last < 2^20.
@@ -978,8 +1044,8 @@
                      (r0 (if (fx> r0-raw 256) 256 r0-raw))
                      (gv0 (i32-vec-ref gtab r0)))
                 (lut-vig-row4! buf tr tg tb gtab max-r2 roff (fx+ roff (fxshl xi 2))
-                               (fx+ roff (fxshl (fx- w 1) 2)) num0 (fxshl (fx+ dx0 1) 10)
-                               (fx* r0 max-r2) (fxor r0 (fxshl gv0 10))))))
+                               (fx+ roff (fxshl (fx- w 1) 2)) (fx- num0 (fx* r0 max-r2))
+                               (fxshl (fx+ dx0 1) 10) (fxor r0 (fxshl gv0 10))))))
            ((b2 !u8-vec)
             (cond
               ((fx< xi half-w)
