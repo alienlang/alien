@@ -1,0 +1,29 @@
+;;; Compile-time timing harnesses for the native network benchmarks.
+
+(module os_bench_collect
+  (export def-batch-collector def-affine-batch-collector)
+
+  ;; Generate a private collector so the timed loop remains a direct, typed call.
+  ;; The caller supplies its input bindings and the full batch call (using iters).
+  (defmacro def-batch-collector (name inputs args iters batch)
+    `(def- ,name ((rem i64) (,iters i64) ,@inputs (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+       (if (fx<= rem 0)
+         (cons samples chk)
+         (let* ((t0 (sys-time-ns))
+                (c ,batch)
+                (dt (fx- (sys-time-ns) t0))
+                (ns-op (f64/ (f64 dt) (f64 ,iters))))
+           (,name (fx- rem 1) ,iters ,@args (cons ns-op samples) (fx+ chk c))))))
+
+  ;; Preserve affine scratch across batches. Setup and checksum reads stay outside the timer.
+  (defmacro def-affine-batch-collector (name inputs args iters setup buf batch checksum-offset)
+    `(def- ,name ((rem i64) (,iters i64) ,@inputs (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+       (if (fx<= rem 0)
+         (cons samples chk)
+         (let* (,@setup
+                (t0 (sys-time-ns))
+                ((,buf !u8-vec) ,batch)
+                (dt (fx- (sys-time-ns) t0))
+                (c (u8-vec-u56-at ,buf ,checksum-offset))
+                (ns-op (f64/ (f64 dt) (f64 ,iters))))
+           (,name (fx- rem 1) ,iters ,@args (cons ns-op samples) (fx+ chk c)))))))

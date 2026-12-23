@@ -3,48 +3,34 @@
 (module web_sdk_seal_plan
   (export run-seal-e2e)
   (import web_sdk_plan :as w)
+  (import web_sdk_plan_helpers :as wp)
 
   ;; Sealed persistence, ADME sync, authentication errors, and large-log trap recovery. Part 1.
   (def- run-seal-e2e-part-1 () -> (list any)
-    '(
+    `(
       (bind "mkKey" (callback ("seed") ((return (call (field (field (ref "sealedKeys") (ref "seed")) "slice"))))))
       (bind "o28" (call (ref "mkOpfs")))
-      (bind "h28"
-        (call (ref "mkHost") (ref "o28") 997 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
+      (bind "h28" ,(wp/core-host "o28" 997 1024))
       (bind "preSeal" (call (field (field (ref "h28") "_compiledModules") "has") "seal"))
       (bind "dbId" (call (ref "mkKey") 17))
       (bind "dek" (call (ref "mkKey") 65))
       (bind "dSync" (call (ref "mkKey") 129))
       (bind "cfg"
         (object (entry "dbId" (ref "dbId")) (entry "dekAtRest" (ref "dek")) (entry "groupId" (big "42")) (entry "dekSync" (ref "dSync"))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "SealedWebDb") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full") (entry "profile" "core")
-            (entry "seal" (ref "cfg"))
-            (entry "sealWasmBytes" (ref "sealWasmBytes"))
-            (entry "host" (ref "h28")))))
+      ,(wp/await-db "AlienDBMobile" "create" "SealedWebDb" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "full")
+        '(entry "profile" "core") '(entry "seal" (ref "cfg")) '(entry "sealWasmBytes" (ref "sealWasmBytes")) (wp/host-option "h28"))
       (bind "postSeal" (call (field (field (ref "h28") "_compiledModules") "has") "seal"))
       (bind "db"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "SealedWebDb") (entry "profile" "core") (entry "requireWritable" (true)) (entry "seal" (ref "cfg"))
-              (entry "host" (ref "h28"))))))
+        ,(wp/await-db "AlienDBMobile" "open" "SealedWebDb" '(entry "profile" "core") '(entry "requireWritable" (true))
+          '(entry "seal" (ref "cfg")) (wp/host-option "h28")))
       (await
         (call (field (ref "db") "write")
           (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "sealed-alpha" (big "100"))))))
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "sealed-beta" (big "200")))))))
+            ,(wp/insert-note '(big "1") "sealed-alpha" '(big "100"))
+            ,(wp/insert-note '(big "2") "sealed-beta" '(big "200")))
           (object (entry "flush" (true)))))
       (await (call (field (ref "db") "maintainCheckpoint")))
-      (await
-        (call (field (ref "db") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "3")) (entry "values" (array (big "3") "post-ckpt-gamma" (big "300")))))))
-          (object (entry "flush" (true)))))
+      (await ,(wp/write-note "db" '(big "3") "post-ckpt-gamma" '(big "300") '(object (entry "flush" (true)))))
       (bind "rq" (ref "admcRequest"))
       (bind "rs" (ref "admcResponse"))
       (bind "srq" (await (call (field (ref "db") "syncSeal") 1 (ref "rq"))))
@@ -53,10 +39,10 @@
         (and
           (call (ref "exact") (await (call (field (ref "db") "syncOpen") 1 (ref "srq"))) (ref "rq"))
           (call (ref "exact") (await (call (field (ref "db") "syncOpen") 2 (ref "srs"))) (ref "rs"))))
-      (bind "dirErr" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "db") "syncOpen") 2 (ref "srq"))))))))
+      (bind "dirErr" ,(wp/try-await '(call (field (ref "db") "syncOpen") 2 (ref "srq"))))
       (bind "tamp" (call (field (ref "srq") "slice")))
       (set (field (ref "tamp") (sub (field (ref "tamp") "length") 1)) (xor (field (ref "tamp") (sub (field (ref "tamp") "length") 1)) 255))
-      (bind "tampErr" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "db") "syncOpen") 1 (ref "tamp"))))))))
+      (bind "tampErr" ,(wp/try-await '(call (field (ref "db") "syncOpen") 1 (ref "tamp"))))
       (await (call (field (ref "db") "close")))
       (bind "snap"
         (callback ("n" (default "p" ""))
@@ -78,58 +64,23 @@
 
   ;; Sealed persistence, ADME sync, authentication errors, and large-log trap recovery. Part 2.
   (def- run-seal-e2e-part-2 () -> (list any)
-    '(
+    `(
       (bind "rejOpens"
         (array
-          (await
-            (call (ref "tryAsync")
-              (callback ()
-                (
-                  (return
-                    (call (field (ref "AlienDBMobile") "open")
-                      (object (entry "name" "SealedWebDb") (entry "profile" "core") (entry "host" (ref "h28")))))))))
-          (await
-            (call (ref "tryAsync")
-              (callback ()
-                (
-                  (return
-                    (call (field (ref "AlienDBMobile") "open")
-                      (object (entry "name" "SealedWebDb") (entry "profile" "core")
-                        (entry "seal" (object (entry "dbId" (ref "dbId")) (entry "dekAtRest" (call (ref "mkKey") 201))))
-                        (entry "host" (ref "h28")))))))))
-          (await
-            (call (ref "tryAsync")
-              (callback ()
-                (
-                  (return
-                    (call (field (ref "AlienDBMobile") "open")
-                      (object (entry "name" "SealedWebDb") (entry "profile" "core")
-                        (entry "seal" (object (entry "dbId" (ref "dbId")) (entry "dekAtRest" (new (ref "Uint8Array") 32))))
-                        (entry "host" (ref "h28")))))))))
-          (await
-            (call (ref "tryAsync")
-              (callback ()
-                (
-                  (return
-                    (call (field (ref "AlienDBMobile") "open")
-                      (object (entry "name" "SealedWebDb") (entry "profile" "core")
-                        (entry "seal" (object (spread (ref "cfg")) (entry "minGeneration" (neg (big "1")))))
-                        (entry "host" (ref "h28")))))))))
-          (await
-            (call (ref "tryAsync")
-              (callback ()
-                (
-                  (return
-                    (call (field (ref "AlienDBMobile") "open")
-                      (object (entry "name" "SealedWebDb") (entry "profile" "core")
-                        (entry "seal" (object (spread (ref "cfg")) (entry "minGeneration" (shl (big "1") (big "64")))))
-                        (entry "host" (ref "h28")))))))))))
+          ,(wp/try-db "AlienDBMobile" "open" "SealedWebDb" '(entry "profile" "core") (wp/host-option "h28"))
+          ,(wp/try-db "AlienDBMobile" "open" "SealedWebDb" '(entry "profile" "core")
+            '(entry "seal" (object (entry "dbId" (ref "dbId")) (entry "dekAtRest" (call (ref "mkKey") 201)))) (wp/host-option "h28"))
+          ,(wp/try-db "AlienDBMobile" "open" "SealedWebDb" '(entry "profile" "core")
+            '(entry "seal" (object (entry "dbId" (ref "dbId")) (entry "dekAtRest" (new (ref "Uint8Array") 32))))
+            (wp/host-option "h28"))
+          ,(wp/try-db "AlienDBMobile" "open" "SealedWebDb" '(entry "profile" "core")
+            '(entry "seal" (object (spread (ref "cfg")) (entry "minGeneration" (neg (big "1"))))) (wp/host-option "h28"))
+          ,(wp/try-db "AlienDBMobile" "open" "SealedWebDb" '(entry "profile" "core")
+            '(entry "seal" (object (spread (ref "cfg")) (entry "minGeneration" (shl (big "1") (big "64"))))) (wp/host-option "h28"))))
       (bind "snapEq" (same (call (ref "snap") (field (ref "o28") "root")) (ref "sn0")))
       (bind "db2"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "SealedWebDb") (entry "profile" "core") (entry "requireWritable" (true)) (entry "seal" (ref "cfg"))
-              (entry "host" (ref "h28"))))))
+        ,(wp/await-db "AlienDBMobile" "open" "SealedWebDb" '(entry "profile" "core") '(entry "requireWritable" (true))
+          '(entry "seal" (ref "cfg")) (wp/host-option "h28")))
       (bind "g2Ok"
         (and
           (and
@@ -137,12 +88,7 @@
               (same (optional (field (maybe-field (await (call (field (ref "db2") "get") (big "1") (big "1"))) "values") 1)) "sealed-alpha"))
             (same (optional (field (maybe-field (await (call (field (ref "db2") "get") (big "1") (big "2"))) "values") 1)) "sealed-beta"))
           (same (optional (field (maybe-field (await (call (field (ref "db2") "get") (big "1") (big "3"))) "values") 1)) "post-ckpt-gamma")))
-      (await
-        (call (field (ref "db2") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "4")) (entry "values" (array (big "4") "before-crash" (big "400")))))))
-          (object (entry "flush" (true)))))
+      (await ,(wp/write-note "db2" '(big "4") "before-crash" '(big "400") '(object (entry "flush" (true)))))
       (await
         (call (field (field (call (field (field (ref "h28") "_openDbs") "get") (field (ref "db2") "_dbId")) "session") "appendLog")
           (field (call (field (field (ref "h28") "_openDbs") "get") (field (ref "db2") "_dbId")) "activeLogName")
@@ -150,21 +96,11 @@
       (bind "gPre" (field (ref "db2") "manifestGeneration"))
       (await (call (field (ref "db2") "close")))
       (bind "rbErr"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              (
-                (return
-                  (call (field (ref "AlienDBMobile") "open")
-                    (object (entry "name" "SealedWebDb") (entry "profile" "core")
-                      (entry "seal" (object (spread (ref "cfg")) (entry "minGeneration" (add (ref "gPre") (big "10")))))
-                      (entry "host" (ref "h28"))))))))))
+        ,(wp/try-db "AlienDBMobile" "open" "SealedWebDb" '(entry "profile" "core")
+          '(entry "seal" (object (spread (ref "cfg")) (entry "minGeneration" (add (ref "gPre") (big "10"))))) (wp/host-option "h28")))
       (bind "db3"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "SealedWebDb") (entry "profile" "core") (entry "requireWritable" (true))
-              (entry "seal" (object (spread (ref "cfg")) (entry "minGeneration" (ref "gPre"))))
-              (entry "host" (ref "h28"))))))
+        ,(wp/await-db "AlienDBMobile" "open" "SealedWebDb" '(entry "profile" "core") '(entry "requireWritable" (true))
+          '(entry "seal" (object (spread (ref "cfg")) (entry "minGeneration" (ref "gPre")))) (wp/host-option "h28")))
       (bind "g3Ok"
         (and
           (and (same (optional (field (maybe-field (await (call (field (ref "db3") "get") (big "1") (big "1"))) "values") 1)) "sealed-alpha")
@@ -172,27 +108,17 @@
           (same (optional (field (maybe-field (await (call (field (ref "db3") "get") (big "1") (big "4"))) "values") 1)) "before-crash")))
       (await (call (field (ref "db3") "close")))
       (await (call (field (ref "AlienDBMobile") "destroy") "SealedWebDb" (object (entry "host" (ref "h28")))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "PlainWebDb") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full") (entry "profile" "core")
-            (entry "host" (ref "h28")))))))
+      ,(wp/await-db "AlienDBMobile" "create" "PlainWebDb" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "full")
+        '(entry "profile" "core") (wp/host-option "h28"))))
 
   ;; Sealed persistence, ADME sync, authentication errors, and large-log trap recovery. Part 3.
   (def- run-seal-e2e-part-3 () -> (list any)
-    '(
+    `(
       (bind "plainErr"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              (
-                (return
-                  (call (field (ref "AlienDBMobile") "open")
-                    (object (entry "name" "PlainWebDb") (entry "profile" "core") (entry "seal" (ref "cfg")) (entry "host" (ref "h28"))))))))))
+        ,(wp/try-db "AlienDBMobile" "open" "PlainWebDb" '(entry "profile" "core") '(entry "seal" (ref "cfg")) (wp/host-option "h28")))
       (await (call (field (ref "AlienDBMobile") "destroy") "PlainWebDb" (object (entry "host" (ref "h28")))))
       (bind "o29" (call (ref "mkOpfs")))
-      (bind "h29"
-        (call (ref "mkHost") (ref "o29") 998 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
+      (bind "h29" ,(wp/core-host "o29" 998 1024))
       (bind "sk" (call (ref "mkKey") 77))
       (bind "sA"
         (object (entry "dbId" (call (ref "mkKey") 11)) (entry "dekAtRest" (call (ref "mkKey") 22)) (entry "groupId" (big "777"))
@@ -200,54 +126,28 @@
       (bind "sB"
         (object (entry "dbId" (call (ref "mkKey") 33)) (entry "dekAtRest" (call (ref "mkKey") 44)) (entry "groupId" (big "777"))
           (entry "dekSync" (ref "sk"))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "SealedSyncA") (entry "tables" (ref "SYNC_SCHEMA")) (entry "durabilityMode" "full")
-            (entry "replicaId" (big "101"))
-            (entry "profile" "core")
-            (entry "seal" (ref "sA"))
-            (entry "sealWasmBytes" (ref "sealWasmBytes"))
-            (entry "host" (ref "h29")))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "SealedSyncB") (entry "tables" (ref "SYNC_SCHEMA")) (entry "durabilityMode" "full")
-            (entry "replicaId" (big "202"))
-            (entry "profile" "core")
-            (entry "seal" (ref "sB"))
-            (entry "host" (ref "h29")))))
+      ,(wp/await-db "AlienDBMobile" "create" "SealedSyncA" (wp/tables-option "SYNC_SCHEMA") '(entry "durabilityMode" "full")
+        '(entry "replicaId" (big "101")) '(entry "profile" "core") '(entry "seal" (ref "sA"))
+        '(entry "sealWasmBytes" (ref "sealWasmBytes")) (wp/host-option "h29"))
+      ,(wp/await-db "AlienDBMobile" "create" "SealedSyncB" (wp/tables-option "SYNC_SCHEMA") '(entry "durabilityMode" "full")
+        '(entry "replicaId" (big "202")) '(entry "profile" "core") '(entry "seal" (ref "sB")) (wp/host-option "h29"))
       (bind "dA"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "SealedSyncA") (entry "profile" "core") (entry "seal" (ref "sA")) (entry "host" (ref "h29"))))))
+        ,(wp/await-db "AlienDBMobile" "open" "SealedSyncA" '(entry "profile" "core") '(entry "seal" (ref "sA"))
+          (wp/host-option "h29")))
       (bind "dB"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "SealedSyncB") (entry "profile" "core") (entry "seal" (ref "sB")) (entry "host" (ref "h29"))))))
+        ,(wp/await-db "AlienDBMobile" "open" "SealedSyncB" '(entry "profile" "core") '(entry "seal" (ref "sB"))
+          (wp/host-option "h29")))
       (await (call (field (ref "dA") "syncCreateGroup") (big "777")))
       (await (call (field (ref "dB") "syncJoin") (big "777")))
-      (await
-        (call (field (ref "dA") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "sealed-A" (big "10")))))))
-          (object (entry "physicalTimeMs" (big "1000")))))
-      (await
-        (call (field (ref "dB") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "sealed-B" (big "20")))))))
-          (object (entry "physicalTimeMs" (big "1001")))))
+      (await ,(wp/write-note "dA" '(big "1") "sealed-A" '(big "10") '(object (entry "physicalTimeMs" (big "1000")))))
+      (await ,(wp/write-note "dB" '(big "2") "sealed-B" '(big "20") '(object (entry "physicalTimeMs" (big "1001")))))
       (bind "stA" (await (call (field (ref "dA") "syncPass") "repB" (big "1") (big "16"))))
       (bind "admeHdr" (call (field (new (ref "TextDecoder")) "decode") (call (field (field (ref "stA") "wire") "subarray") 0 4)))
       (bind "dgErr"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              (
-                (return
-                  (call (field (ref "dB") "syncStep")
-                    (object (entry "role" (big "0")) (entry "peerId" "repA") (entry "wire" (field (ref "stA") "wire"))
-                      (entry "sealed" (false))))))))))
+        ,(wp/try-await
+          '(call (field (ref "dB") "syncStep")
+            (object (entry "role" (big "0")) (entry "peerId" "repA") (entry "wire" (field (ref "stA") "wire"))
+              (entry "sealed" (false))))))
       (bind "respAdme" (true))
       (count ((bind "rt" 0)) (and (and (lt (ref "rt") 16) (same (field (ref "stA") "kind") (big "1"))) (field (ref "stA") "wire"))
         (post-increment (ref "rt"))
@@ -283,7 +183,7 @@
 
   ;; Sealed persistence, ADME sync, authentication errors, and large-log trap recovery. Part 4.
   (def- run-seal-e2e-part-4 () -> (list any)
-    '(
+    `(
       (bind "h30"
         (call (ref "mkHost") (ref "o30") 999 (object (entry "core" (ref "coreWasmMod")))
           (object (entry "reqBufBytes" (mul (mul 8 1024) 1024)) (entry "respBufBytes" (mul 1024 1024)))))
@@ -295,19 +195,12 @@
                 (object (entry "id" (big "2")) (entry "name" "payload") (entry "type" "bytes") (entry "nullable" (false))
                   (entry "maxBytes" (big "262144"))))))))
       (bind "c30" (object (entry "dbId" (call (ref "mkKey") 51)) (entry "dekAtRest" (call (ref "mkKey") 61))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "SealedBigDb") (entry "tables" (ref "BIG")) (entry "durabilityMode" "normal")
-            (entry "heapBudget" (mul (mul (big "32") (big "1024")) (big "1024")))
-            (entry "profile" "core")
-            (entry "seal" (ref "c30"))
-            (entry "sealWasmBytes" (ref "sealWasmBytes"))
-            (entry "host" (ref "h30")))))
+      ,(wp/await-db "AlienDBMobile" "create" "SealedBigDb" (wp/tables-option "BIG") '(entry "durabilityMode" "normal")
+        '(entry "heapBudget" (mul (mul (big "32") (big "1024")) (big "1024"))) '(entry "profile" "core") '(entry "seal" (ref "c30"))
+        '(entry "sealWasmBytes" (ref "sealWasmBytes")) (wp/host-option "h30"))
       (bind "d30"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "SealedBigDb") (entry "profile" "core") (entry "requireWritable" (true)) (entry "seal" (ref "c30"))
-              (entry "host" (ref "h30"))))))
+        ,(wp/await-db "AlienDBMobile" "open" "SealedBigDb" '(entry "profile" "core") '(entry "requireWritable" (true))
+          '(entry "seal" (ref "c30")) (wp/host-option "h30")))
       (bind "ch" (call (field (ref "sealedLargeRow") "slice")))
       (count ((bind "r" 1)) (le (ref "r") 45) (post-increment (ref "r"))
         ( (set (field (ref "ch") 0) (ref "r"))
@@ -323,10 +216,8 @@
           (mul (mul (big "4") (big "1024")) (big "1024"))))
       (await (call (field (ref "d30") "close")))
       (bind "d30b"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "SealedBigDb") (entry "profile" "core") (entry "requireWritable" (true)) (entry "seal" (ref "c30"))
-              (entry "host" (ref "h30"))))))
+        ,(wp/await-db "AlienDBMobile" "open" "SealedBigDb" '(entry "profile" "core") '(entry "requireWritable" (true))
+          '(entry "seal" (ref "c30")) (wp/host-option "h30")))
       (bind "r1" (await (call (field (ref "d30b") "get") (big "1") (big "1"))))
       (bind "r45" (await (call (field (ref "d30b") "get") (big "1") (big "45"))))
       (bind "rec30" (call (field (ref "h30") "getDbInternalForTest") (field (ref "d30b") "_dbId")))
@@ -336,16 +227,12 @@
         (object (spread (field (field (ref "rec30") "sealBridge") "_exports"))
           (entry "adm_seal_log_frame_seal" (callback () ((throw (new (field (ref "WebAssembly") "RuntimeError") "seal trap")))))))
       (bind "st30"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              (
-                (return
-                  (call (field (ref "d30b") "write")
-                    (array
-                      (object (entry "kind" "insert") (entry "tableId" (big "1"))
-                        (entry "row"
-                          (object (entry "pk" (big "46")) (entry "values" (array (big "46") (new (ref "Uint8Array") (array 1 2 3)))))))))))))))
+        ,(wp/try-await
+          '(call (field (ref "d30b") "write")
+            (array
+              (object (entry "kind" "insert") (entry "tableId" (big "1"))
+                (entry "row"
+                  (object (entry "pk" (big "46")) (entry "values" (array (big "46") (new (ref "Uint8Array") (array 1 2 3)))))))))))
       (await (call (field (ref "h30") "awaitDrain") (field (ref "d30b") "_dbId")))
       (bind "clean30"
         (array (same (field (ref "rec30") "sealBridge") (null)) (same (field (ref "rec30") "sealKr") (big "0"))

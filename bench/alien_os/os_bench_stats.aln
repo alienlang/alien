@@ -1,0 +1,41 @@
+;;; Shared sample ordering, percentile conventions, and decimal formatting.
+
+(module os_bench_stats
+  (import str :as s)
+  (export sort-f64 sort-batches nth-f64 pct-f64 percentile-f64 round2 fmt2)
+
+  ;; Sort timing samples in ascending order, preserving the input order on ties.
+  (def sort-f64 ((xs (list f64))) -> (list f64)
+    (s/sort-f64s xs))
+
+  ;; Return percentile (num/den, e.g. 50/100 or 99/100) from a sorted f64 list.
+  (def pct-f64 ((sorted (list f64)) (num i64) (den i64)) -> f64
+    (let* ((n (len sorted))
+           (idx (if (fx<= n 1) 0 (fx/ (fx* (fx- n 1) num) den))))
+      (nth idx sorted)))
+
+  ;; Round non-negative f64 to 2 decimal places.
+  (def round2 ((v f64)) -> f64
+    (f64/ (f64 (int (f64+ (f64* v 100.0) 0.5))) 100.0))
+
+  ;; Format non-negative f64 to exact 2 decimal places in pure ASCII.
+  (def fmt2 ((v f64)) -> str
+    (let* ((sc (int (f64+ (f64* v 100.0) 0.5)))
+           (whole (fx/ sc 100))
+           (frac (fxmod sc 100)))
+      (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+  ;; Return the element at 0-based index idx in a non-empty f64 list.
+  (def nth-f64 ((xs (list f64)) (idx i64)) -> f64
+    (if (or (fx<= idx 0) (null (cdr xs))) (car xs) (nth-f64 (cdr xs) (fx- idx 1))))
+
+  ;; Select zero-based floor(n * pct / 100), clamped to the non-empty sample range.
+  (def percentile-f64 ((sorted (list f64)) (pct i64)) -> f64
+    (let* ((n (length sorted))
+           (raw (fx/ (fx* n pct) 100))
+           (idx (cond ((fx< raw 0) 0) ((fx>= raw n) (fx- n 1)) (t raw))))
+      (nth-f64 sorted idx)))
+
+  ;; Sort batch means, keeping later input samples first on ties as the old collector did.
+  (def sort-batches ((xs (list f64))) -> (list f64)
+    (s/sort-f64s (reverse xs))))

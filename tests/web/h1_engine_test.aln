@@ -9,6 +9,7 @@
 (import web.router :as wr)
 (import web.html :as wh)
 (import web.h1 :as h1)
+(import web_unit_helpers :only (repeat-into))
 
 ;; Abort immediately with the failing assertion label.
 (def- chk ((label str) (ok bool)) -> bool
@@ -49,7 +50,7 @@
 
 ;; Build a big repeated ASCII string of n copies of s.
 (def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+  (repeat-into s n sb))
 
 ;; Build W4 100-row deferred SafeHtml table page identical to bench_web_handlers.
 (def- w4-doc ((pg i64)) -> wh/SafeHtml
@@ -274,6 +275,12 @@
          (chk (cat label " credit 0") (and (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit sr)) 0)
                                           (fx= (h1/h1credit-ctrl-used (h1/h1stepres-credit sr)) 0))))))
 
+;; Check the captured status prefix, closed bit and byte credit, in that order.
+(def- closed-status-p ((sr h1/H1StepRes) (prefix str)) -> bool
+  (and (string-eq-at (h1/h1stepres-tx-out sr) 0 prefix)
+       (h1/h1stepres-closed sr)
+       (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit sr)) 0)))
+
 ;; 3. Error & containment suite: 400/404/405/411/413/417/431/408/500, short-body EOF, idle EOF, max-resp-bytes.
 (def- test-errors-timeouts-containment ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
   (let* ((opts (h1/make-h1opts 100 5000 30000 30000 2048 1024 4096 t t))
@@ -309,10 +316,7 @@
          (csb (h1/web-h1-conn-new 0 12 12 "10.0.1.11" 1000000 opts-full))
          (rsb "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc")
          (srsb (h1/web-h1-conn-step csb (h1/h1stepres-credit sr405) opts-full rsb 0 (len rsb) t 2000000 0 handler wf))
-         (_sb (chk "short-body EOF -> 400 + close"
-                (and (string-eq-at (h1/h1stepres-tx-out srsb) 0 "HTTP/1.1 400 ")
-                     (h1/h1stepres-closed srsb)
-                     (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit srsb)) 0))))
+         (_sb (chk "short-body EOF -> 400 + close" (closed-status-p srsb "HTTP/1.1 400 ")))
          ;; Idle EOF -> silent close
          (cie (h1/web-h1-conn-new 0 13 13 "10.0.1.12" 1000000 opts-full))
          (srie (h1/web-h1-conn-step cie (h1/h1stepres-credit srsb) opts-full "" 0 0 t 2000000 0 handler wf))
@@ -321,19 +325,13 @@
          (c408 (h1/web-h1-conn-new 0 14 14 "10.0.1.13" 1000000 opts-full))
          (sr408a (h1/web-h1-conn-step c408 (h1/h1stepres-credit srie) opts-full "GET /kv/1 " 0 10 nil 2000000 0 handler wf))
          (sr408b (h1/web-h1-conn-check-timeouts (h1/h1stepres-conn sr408a) (h1/h1stepres-credit sr408a) opts-full 9000000000 wf))
-         (_408 (chk "header timeout -> 408 + close"
-                 (and (string-eq-at (h1/h1stepres-tx-out sr408b) 0 "HTTP/1.1 408 ")
-                      (h1/h1stepres-closed sr408b)
-                      (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit sr408b)) 0))))
+         (_408 (chk "header timeout -> 408 + close" (closed-status-p sr408b "HTTP/1.1 408 ")))
          ;; Body deadline expiry -> 408 + close
          (cb408 (h1/web-h1-conn-new 0 15 15 "10.0.1.14" 1000000 opts-full))
          (rb408 "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab")
          (srb1 (h1/web-h1-conn-step cb408 (h1/h1stepres-credit sr408b) opts-full rb408 0 (len rb408) nil 2000000 0 handler wf))
          (srb2 (h1/web-h1-conn-check-timeouts (h1/h1stepres-conn srb1) (h1/h1stepres-credit srb1) opts-full 40000000000 wf))
-         (_b408 (chk "body timeout -> 408 + close"
-                  (and (string-eq-at (h1/h1stepres-tx-out srb2) 0 "HTTP/1.1 408 ")
-                       (h1/h1stepres-closed srb2)
-                       (fx= (h1/h1credit-used-bytes (h1/h1stepres-credit srb2)) 0))))
+         (_b408 (chk "body timeout -> 408 + close" (closed-status-p srb2 "HTTP/1.1 408 ")))
          ;; Idle keep-alive timeout after >=1 handled request -> silent close
          (cidl (h1/web-h1-conn-new 0 16 16 "10.0.1.15" 1000000 opts-full))
          (ridl "GET /kv/1 HTTP/1.1\r\nHost: a\r\n\r\n")

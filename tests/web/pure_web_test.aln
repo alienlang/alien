@@ -29,6 +29,7 @@
 (import web.sse :as sse)
 (import web.ws :as ws)
 (import web.cache_http :as ch)
+(import web_unit_helpers :only (chk find-resp-hdr repeat-into))
 
 (rpc/defmsg DemoReq (id i64) (name str) (flag bool))
 
@@ -57,10 +58,6 @@
 
 (wv/defhtml test-bad-url ((u str))
   (:a :href u "go"))
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
 
 ;; Build string of all 256 byte values 0x00..0xff to test RFC 7541 Huffman long codewords (bl=25..30!).
 (def- make-all-bytes ((i i64) (sb !strbuf)) -> str
@@ -256,6 +253,14 @@
 (def- rep-dx-frames ((f wh/DxFrame) (k i64) (acc (list wh/DxFrame))) -> (list wh/DxFrame)
   (if (fx<= k 0) acc (rep-dx-frames f (fx- k 1) (cons f acc))))
 
+;; Build a request at the pure HTTP/1 seam without query, host or transport metadata.
+(def- fixture-req ((meth str) (path str) (hs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) meth path "" "" hs #() body "" "" 0 ""))
+
+;; Build a bodyless request for the middleware fixtures.
+(def- empty-req ((meth str) (path str) (hs (list (pair str str)))) -> wt/WebReq
+  (fixture-req meth path hs (wt/ReqEmpty)))
+
 ;; 4. Middleware: CORS, CSP+form-action, JWT pinned alg, __Host- AEAD cookies, 3-check CSRF, BREACH guard.
 (def- test-middleware () -> bool
   (let* ((env0 (wt/make-reqenv 1000 1000000 "AbCdEfGhIjKlMnOpQrStUvWx" nil "" ""))
@@ -269,7 +274,7 @@
          (bad-cors (mw/cors-cfg-build (list "*") "GET" "content-type" t 60))
          ;; Security headers include form-action 'self' & CSP nonce
          (sec-h (funcall (mw/mw-security-headers t) base-h))
-         (sec-r (funcall sec-h (wt/make-webreq (wt/ProtoH1) "GET" "/" "" "" nil #() (wt/ReqEmpty) "" "" 0 "") env0))
+         (sec-r (funcall sec-h (empty-req "GET" "/" nil) env0))
          (csp-hdr (find-resp-hdr (wt/webresp-headers sec-r) "content-security-policy"))
          ;; AEAD __Host- cookie seal + open + wrong-host AAD reject
          (k32 "0123456789abcdef0123456789abcdef")
@@ -304,22 +309,18 @@
          (mask32 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
          (csrf-tok (match (mw/csrf-make-token csrf-sec "s1" mask32) ((res/Ok tk) tk) ((res/Err _) "")))
          (csrf-h (funcall (mw/mw-csrf csrf-sec "https://app.example.com" (lambda ((r wt/WebReq)) -> (? str) "s1")) base-h))
-         (r-csrf-nohdr (funcall csrf-h (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" "" (list (cons "x-csrf-token" csrf-tok)) #() (wt/ReqEmpty) "" "" 0 "") env0))
-         (r-csrf-samesite (funcall csrf-h (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" ""
-                                           (list (cons "sec-fetch-site" "same-site")
-                                                 (cons "origin" "https://app.example.com")
-                                                 (cons "x-csrf-token" csrf-tok)) #() (wt/ReqEmpty) "" "" 0 "") env0))
-         (r-csrf-custom (funcall csrf-h (wt/make-webreq (wt/ProtoH1) "PROPFIND" "/x" "" "" nil #() (wt/ReqEmpty) "" "" 0 "") env0))
-         (r-csrf-ok (funcall csrf-h (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" ""
-                                      (list (cons "sec-fetch-site" "same-origin")
-                                            (cons "origin" "https://app.example.com")
-                                            (cons "x-csrf-token" csrf-tok)) #() (wt/ReqEmpty) "" "" 0 "") env0))
+         (r-csrf-nohdr (funcall csrf-h (empty-req "POST" "/x" (list (cons "x-csrf-token" csrf-tok))) env0))
+         (r-csrf-samesite (funcall csrf-h (empty-req "POST" "/x"
+                            (list (cons "sec-fetch-site" "same-site") (cons "origin" "https://app.example.com")
+                                  (cons "x-csrf-token" csrf-tok))) env0))
+         (r-csrf-custom (funcall csrf-h (empty-req "PROPFIND" "/x" nil) env0))
+         (r-csrf-ok (funcall csrf-h (empty-req "POST" "/x"
+                      (list (cons "sec-fetch-site" "same-origin") (cons "origin" "https://app.example.com")
+                            (cons "x-csrf-token" csrf-tok))) env0))
          ;; BREACH guard: outer gzip(auth(handler)) NEVER compresses Authorization/Cookie requests!
          (gz-h (funcall (mw/mw-gzip 1) base-h))
-         (gz-req (wt/make-webreq (wt/ProtoH1) "GET" "/" "" "" (list (cons "accept-encoding" "gzip")) #() (wt/ReqEmpty) "" "" 0 ""))
-         (gz-bearer-req (wt/make-webreq (wt/ProtoH1) "GET" "/" "" ""
-                          (list (cons "accept-encoding" "gzip") (cons "authorization" "Bearer secret"))
-                          #() (wt/ReqEmpty) "" "" 0 ""))
+         (gz-req (empty-req "GET" "/" (list (cons "accept-encoding" "gzip"))))
+         (gz-bearer-req (empty-req "GET" "/" (list (cons "accept-encoding" "gzip") (cons "authorization" "Bearer secret"))))
          (r-gz-pub (funcall gz-h gz-req env0))
          (r-gz-auth (funcall gz-h gz-req env-auth))
          (r-gz-bearer (funcall gz-h gz-bearer-req env0))
@@ -333,42 +334,27 @@
          (cors-ok-cfg (match (mw/cors-cfg-build (list "https://app.example.com") "GET, POST" "content-type" t 60)
                         ((res/Ok c) c) ((res/Err _) (error "cors-ok-cfg"))))
          (cors-h (funcall (mw/mw-cors cors-ok-cfg) base-h))
-         (r-cors-dup (funcall cors-h (wt/make-webreq (wt/ProtoH1) "GET" "/" "" ""
-                                       (list (cons "origin" "https://app.example.com")
-                                             (cons "origin" "https://evil.example.com")) #() (wt/ReqEmpty) "" "" 0 "") env0))
-         (r-cors-pre-dup (funcall cors-h (wt/make-webreq (wt/ProtoH1) "OPTIONS" "/" "" ""
-                                           (list (cons "origin" "https://app.example.com")
-                                                 (cons "origin" "https://evil.example.com")
-                                                 (cons "access-control-request-method" "POST")) #() (wt/ReqEmpty) "" "" 0 "") env0))
-         (r-csrf-dup-orig (funcall csrf-h (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" ""
-                                            (list (cons "origin" "https://app.example.com")
-                                                  (cons "origin" "https://evil.example.com")
-                                                  (cons "sec-fetch-site" "same-origin")
-                                                  (cons "x-csrf-token" csrf-tok)) #() (wt/ReqEmpty) "" "" 0 "") env0))
-         (r-csrf-dup-sfs (funcall csrf-h (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" ""
-                                           (list (cons "origin" "https://app.example.com")
-                                                 (cons "sec-fetch-site" "same-origin")
-                                                 (cons "sec-fetch-site" "cross-site")
-                                                 (cons "x-csrf-token" csrf-tok)) #() (wt/ReqEmpty) "" "" 0 "") env0))
-         (r-csrf-dup-tok (funcall csrf-h (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" ""
-                                           (list (cons "origin" "https://app.example.com")
-                                                 (cons "sec-fetch-site" "same-origin")
-                                                 (cons "x-csrf-token" csrf-tok)
-                                                 (cons "x-csrf-token" "other")) #() (wt/ReqEmpty) "" "" 0 "") env0))
+         (r-cors-dup (funcall cors-h (empty-req "GET" "/"
+                       (list (cons "origin" "https://app.example.com") (cons "origin" "https://evil.example.com"))) env0))
+         (r-cors-pre-dup (funcall cors-h (empty-req "OPTIONS" "/"
+                           (list (cons "origin" "https://app.example.com") (cons "origin" "https://evil.example.com")
+                                 (cons "access-control-request-method" "POST"))) env0))
+         (r-csrf-dup-orig (funcall csrf-h (empty-req "POST" "/x"
+                            (list (cons "origin" "https://app.example.com") (cons "origin" "https://evil.example.com")
+                                  (cons "sec-fetch-site" "same-origin") (cons "x-csrf-token" csrf-tok))) env0))
+         (r-csrf-dup-sfs (funcall csrf-h (empty-req "POST" "/x"
+                           (list (cons "origin" "https://app.example.com") (cons "sec-fetch-site" "same-origin")
+                                 (cons "sec-fetch-site" "cross-site") (cons "x-csrf-token" csrf-tok))) env0))
+         (r-csrf-dup-tok (funcall csrf-h (empty-req "POST" "/x"
+                           (list (cons "origin" "https://app.example.com") (cons "sec-fetch-site" "same-origin")
+                                 (cons "x-csrf-token" csrf-tok) (cons "x-csrf-token" "other"))) env0))
          (csrf-null-h (funcall (mw/mw-csrf csrf-sec "null" (lambda ((_r wt/WebReq)) -> (? str) "s1")) base-h))
-         (r-csrf-null (funcall csrf-null-h (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" ""
-                                             (list (cons "origin" "null")
-                                                   (cons "x-csrf-token" csrf-tok)) #() (wt/ReqEmpty) "" "" 0 "") env0))
-         (r-jwt-dup (funcall jwt-h (wt/make-webreq (wt/ProtoH1) "GET" "/" "" ""
-                                     (list (cons "authorization" (cat "Bearer " tok-ok))
-                                           (cons "authorization" "Bearer other")) #() (wt/ReqEmpty) "" "" 0 "")
+         (r-csrf-null (funcall csrf-null-h (empty-req "POST" "/x" (list (cons "origin" "null") (cons "x-csrf-token" csrf-tok))) env0))
+         (r-jwt-dup (funcall jwt-h (empty-req "GET" "/"
+                      (list (cons "authorization" (cat "Bearer " tok-ok)) (cons "authorization" "Bearer other")))
                       (wt/make-reqenv 1500 1500000 "nonce-0123456789abcdef" nil "" "")))
-         (r-gz-multi-deny (funcall gz-h (wt/make-webreq (wt/ProtoH1) "GET" "/" "" ""
-                                          (list (cons "accept-encoding" "gzip")
-                                                (cons "accept-encoding" "gzip;q=0")) #() (wt/ReqEmpty) "" "" 0 "") env0))
-         (r-gz-multi-ok (funcall gz-h (wt/make-webreq (wt/ProtoH1) "GET" "/" "" ""
-                                        (list (cons "accept-encoding" "br")
-                                              (cons "accept-encoding" "gzip")) #() (wt/ReqEmpty) "" "" 0 "") env0))
+         (r-gz-multi-deny (funcall gz-h (empty-req "GET" "/" (list (cons "accept-encoding" "gzip") (cons "accept-encoding" "gzip;q=0"))) env0))
+         (r-gz-multi-ok (funcall gz-h (empty-req "GET" "/" (list (cons "accept-encoding" "br") (cons "accept-encoding" "gzip"))) env0))
          (many-semi (rep-str "a;" 8000))
          (many-amp (rep-str "a&" 8000))
          (cookie-big-req (wt/make-webreq (wt/ProtoH1) "GET" "/" (cat many-amp "k=v") ""
@@ -392,8 +378,7 @@
          (chk "breach-outer-gzip-bearer-never-gzips" (null (find-resp-hdr (wt/webresp-headers r-gz-bearer) "content-encoding")))
          (chk "gzip-q0-skipped"
            (null (find-resp-hdr (wt/webresp-headers
-                                  (funcall gz-h (wt/make-webreq (wt/ProtoH1) "GET" "/" "" ""
-                                                  (list (cons "accept-encoding" "gzip;q=0")) #() (wt/ReqEmpty) "" "" 0 "") env0))
+                                  (funcall gz-h (empty-req "GET" "/" (list (cons "accept-encoding" "gzip;q=0"))) env0))
                    "content-encoding")))
          (chk "gzip-multi-hdr-q0-wins" (null (find-resp-hdr (wt/webresp-headers r-gz-multi-deny) "content-encoding")))
          (chk "gzip-multi-hdr-second-ok" (equal (find-resp-hdr (wt/webresp-headers r-gz-multi-ok) "content-encoding") "gzip"))
@@ -404,20 +389,9 @@
          (chk "jwt-expired-rejected" (match (mw/jwt-profile-verify prof tok-ok 2500) ((res/Err _) t) (_ nil)))
          (chk "jwt-pinned-wrong-alg-rej" (match (mw/jwt-profile-verify prof-wrong-alg tok-ok 1500) ((res/Err _) t) (_ nil))))))
 
-;; Repeat piece n times into one string for O(N) scanner regression inputs.
-(def- rep-str-loop ((piece str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-str-loop piece (fx- n 1) (strbuf-push-str! sb piece))))
-
 ;; Build a string repeating piece n times.
 (def- rep-str ((piece str) (n i64)) -> str
-  (rep-str-loop piece n (strbuf-new (fx* (len piece) n))))
-
-;; Lookup header in response header list.
-(def- find-resp-hdr ((hs (list (pair str str))) (lk str)) -> (? str)
-  (cond
-    ((null hs) nil)
-    ((equal (wt/ascii-lower (car (car hs))) lk) (cdr (car hs)))
-    (t (find-resp-hdr (cdr hs) lk))))
+  (repeat-into piece n (strbuf-new (fx* (len piece) n))))
 
 ;; 5. ALNR v1 framing, DRAINING_EARLY, ABV1 61-bit/budget/inflate-bomb, OpenAPI, JSON-RPC, gRPC, GraphQL.
 (def- test-rpc-and-alnr () -> bool
@@ -477,20 +451,18 @@
                      (lambda ((d gql/GqlDoc) (a gql/GqlAnalysis)) -> (res/Result str rpc/RpcErr) (res/Ok "{}"))))
          ;; Duplicate Content-Type / x-alien-schema-hash must fail closed (415 / 412)
          (r-jrpc-dup-ct (rpc/rpc-dispatch-json-http svc "ping"
-                          (wt/make-webreq (wt/ProtoH1) "POST" "/rpc/ping" "" ""
+                          (fixture-req "POST" "/rpc/ping"
                             (list (cons "content-type" "application/json") (cons "content-type" "text/plain"))
-                            #() (wt/ReqBytes "{}") "" "" 0 "") env0))
+                            (wt/ReqBytes "{}")) env0))
          (sh-ok (str (rpc/rpcservice-schema-hash svc)))
          (r-alnr-dup-ct (rpc/rpc-dispatch-alnr-http svc "ping"
-                          (wt/make-webreq (wt/ProtoH1) "POST" "/rpc/ping" "" ""
+                          (fixture-req "POST" "/rpc/ping"
                             (list (cons "content-type" "application/x-alien-rpc") (cons "content-type" "text/plain")
-                                  (cons "x-alien-schema-hash" sh-ok))
-                            #() (wt/ReqBytes "") "" "" 0 "") env0))
+                                  (cons "x-alien-schema-hash" sh-ok)) (wt/ReqBytes "")) env0))
          (r-alnr-dup-sh (rpc/rpc-dispatch-alnr-http svc "ping"
-                          (wt/make-webreq (wt/ProtoH1) "POST" "/rpc/ping" "" ""
+                          (fixture-req "POST" "/rpc/ping"
                             (list (cons "content-type" "application/x-alien-rpc")
-                                  (cons "x-alien-schema-hash" sh-ok) (cons "x-alien-schema-hash" "0"))
-                            #() (wt/ReqBytes "") "" "" 0 "") env0))
+                                  (cons "x-alien-schema-hash" sh-ok) (cons "x-alien-schema-hash" "0")) (wt/ReqBytes "")) env0))
          ;; defmsg roundtrip
          (dm-b (demoreq-abv-encode (make-demoreq 99 "ok" t))))
     (and (chk "alnr-draining-early-state" (match (alnr/streamtrack-state st1) ((alnr/StDrainingEarly) t) (_ nil)))
@@ -941,6 +913,17 @@
              ((res/Ok bs) (and (fx= (len bs) 128) (not (equal (sub bs 0 32) (sub bs 32 64)))))
              (_ nil))))))
 
+;; Keep the remaining row layout fixed while varying the signed ID and text length at the JSON size boundary.
+(def- pack-json-boundary ((row1 dt/DbRow) (src str) (id i64) (n i64)) -> (res/Result str str)
+  (let ((row2 (dt/make-dbrow id (vec (dt/DbInt id) (dt/DbText (sub src 0 n)) (dt/DbText "priv") (dt/DbBool nil)))))
+    (packed->rpitem-chunks-json (car (rp/rowpack-pack-rows-chunks (list row1 row2) 3840)))))
+
+;; Build the same four-column schema in either of the tested public/private orders.
+(def- rpitem-fixture-schema ((id i64) (pk str) (first-text str) (second-text str)) -> dt/TableSchema
+  (dt/make-tableschema id "RpItem" 1 pk
+    (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef first-text 'text nil "")
+          (dt/make-coldef second-text 'text nil "") (dt/make-coldef "active" 'bool nil "")) nil 'off))
+
 ;; Verify db.rowpack (defrowpack, ReadCache, chunked framing, schema validation, 64 MiB cap, and hostile inputs).
 (def- test-rowpack-codecs-and-cache () -> bool
   (let* ((r1 (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbText "Hi \"<x>\"\n\\") (dt/DbText "top-secret-1") (dt/DbBool t))))
@@ -962,16 +945,9 @@
          (qr (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbText "ok"))))
          (qjson (packed->rpquoted-chunks-json (car (rp/rowpack-pack-rows-chunks (list qr) 3840))))
          ;; Schema validation for defrowpack: exact order passes, swapped private/public columns and non-zero PK fail closed.
-         (rp-sc-ok (dt/make-tableschema 20 "RpItem" 1 "id"
-                     (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "title" 'text nil "")
-                           (dt/make-coldef "secret" 'text nil "") (dt/make-coldef "active" 'bool nil "")) nil 'off))
-         (rp-sc-swap (dt/make-tableschema 21 "RpItem" 1 "id"
-                       (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "secret" 'text nil "")
-                             (dt/make-coldef "title" 'text nil "") (dt/make-coldef "active" 'bool nil "")) nil 'off))
-         (rp-sc-badpk (dt/make-tableschema 10 "RpItem" 1 "secret"
-                        (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "title" 'text nil "")
-                              (dt/make-coldef "secret" 'text nil "") (dt/make-coldef "active" 'bool nil ""))
-                        nil 'off))
+         (rp-sc-ok (rpitem-fixture-schema 20 "id" "title" "secret"))
+         (rp-sc-swap (rpitem-fixture-schema 21 "id" "secret" "title"))
+         (rp-sc-badpk (rpitem-fixture-schema 10 "secret" "title" "secret"))
          (bnd-ok (rp/rowpack-pack-rows-chunks-bounded rows 3840 16 4096))
          (bnd-c-err (rp/rowpack-pack-rows-chunks-bounded rows 64 1 4096))
          (bnd-b-err (rp/rowpack-pack-rows-chunks-bounded rows 3840 16 20))
@@ -985,22 +961,10 @@
          ;; Static overhead = 18 + 16 + 18 + 17 + 1 = 70 => total = 33554502 + len(a2).
          ;; Exact 64 MiB (67,108,864): len(a2) = 33554362; +1 byte over: len(a2) = 33554363; +3 bytes over: 33554365.
          (rp64-row1 (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbText a32) (dt/DbText "priv") (dt/DbBool t))))
-         (rp64-exact (packed->rpitem-chunks-json
-                       (car (rp/rowpack-pack-rows-chunks
-                              (list rp64-row1 (dt/make-dbrow 2 (vec (dt/DbInt 2) (dt/DbText (sub a32 0 33554362)) (dt/DbText "priv") (dt/DbBool nil))))
-                              3840))))
-         (rp64-neg (packed->rpitem-chunks-json
-                     (car (rp/rowpack-pack-rows-chunks
-                            (list rp64-row1 (dt/make-dbrow -99 (vec (dt/DbInt -99) (dt/DbText (sub a32 0 33554360)) (dt/DbText "priv") (dt/DbBool nil))))
-                            3840))))
-         (rp64-over1 (packed->rpitem-chunks-json
-                       (car (rp/rowpack-pack-rows-chunks
-                              (list rp64-row1 (dt/make-dbrow 2 (vec (dt/DbInt 2) (dt/DbText (sub a32 0 33554363)) (dt/DbText "priv") (dt/DbBool nil))))
-                              3840))))
-         (rp64-over3 (packed->rpitem-chunks-json
-                       (car (rp/rowpack-pack-rows-chunks
-                              (list rp64-row1 (dt/make-dbrow 2 (vec (dt/DbInt 2) (dt/DbText (sub a32 0 33554365)) (dt/DbText "priv") (dt/DbBool nil))))
-                              3840)))))
+         (rp64-exact (pack-json-boundary rp64-row1 a32 2 33554362))
+         (rp64-neg (pack-json-boundary rp64-row1 a32 -99 33554360))
+         (rp64-over1 (pack-json-boundary rp64-row1 a32 2 33554363))
+         (rp64-over3 (pack-json-boundary rp64-row1 a32 2 33554365)))
     (and (chk "rowpack-defrowpack-decode-chunks"
            (match dec-r
              ((res/Ok xs) (and (fx= (len xs) 2) (equal (rpitem-title (car xs)) "Hi \"<x>\"\n\\") (rpitem-active (car xs))))
@@ -1042,6 +1006,13 @@
                 (null (rp/read-cache-get rc-forged 5 "big"))
                 (fx= (len zero-step) 1))))))
 
+;; Install fixture tables in order, returning the first creation error without creating later tables.
+(def- create-fixture-tables ((tx db/DbTxn) (schemas (list dt/TableSchema))) -> (res/Result db/DbTxn dt/DbErr)
+  (if (null schemas) (res/Ok tx)
+    (match (db/db-txn-create-table tx (car schemas))
+      ((res/Err e) (res/Err e))
+      ((res/Ok next) (create-fixture-tables next (cdr schemas))))))
+
 ;; Verify db.store bulk unindexed auto-PK staging, FK preload negative limits, JSON slice budgets, and unique form parsing.
 (def- test-db-bulk-and-json-stream () -> bool
   (let* ((sc (dt/make-tableschema 10 "Item" 1 "id"
@@ -1055,18 +1026,12 @@
                  (list (dt/make-indexdef "C_pid" "pid" t)) 'off))
          (eng0 (match (db/db-exec-txn (db/db-empty-engine "rp" 1000)
                         (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
-                          (res/result-and-then (db/db-txn-create-table tx sc)
-                            (lambda ((t1 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
-                              (res/result-and-then (db/db-txn-create-table t1 sc-c)
-                                (lambda ((t2 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
-                                  (res/result-and-then (db/db-txn-create-table t2 sc-rev)
-                                    (lambda ((t2b db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
-                                      (res/result-and-then (db/db-txn-create-table t2b sc-bad-pk)
-                                        (lambda ((t2c db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
-                                          (res/result-and-then (db/db-txn-put t2c 11 (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbInt 1))))
-                                            (lambda ((t3 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
-                                              (res/result-map (db/db-txn-put t3 11 (dt/make-dbrow 2 (vec (dt/DbInt 2) (dt/DbInt 1))))
-                                                (lambda ((t4 db/DbTxn)) -> (pair db/DbTxn bool) (cons t4 t)))))))))))))))
+                          (res/result-and-then (create-fixture-tables tx (list sc sc-c sc-rev sc-bad-pk))
+                            (lambda ((t2c db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                              (res/result-and-then (db/db-txn-put t2c 11 (dt/make-dbrow 1 (vec (dt/DbInt 1) (dt/DbInt 1))))
+                                (lambda ((t3 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                                  (res/result-map (db/db-txn-put t3 11 (dt/make-dbrow 2 (vec (dt/DbInt 2) (dt/DbInt 1))))
+                                    (lambda ((t4 db/DbTxn)) -> (pair db/DbTxn bool) (cons t4 t)))))))))
                  ((res/Ok out) (at out 0)) ((res/Err _) (db/db-empty-engine "bad" 1))))
          (bulk-r (db/db-exec-txn eng0
                    (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn (pair i64 i64)) dt/DbErr)
@@ -1155,11 +1120,7 @@
          ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! (strbuf-new end) 1) ncols) end))
          ((s1 !strbuf) (push-dup-offs s0 hdr ncols))
          ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-byte! s1 3) str-len)))
-    (strbuf-to-str (strbuf-push-str! s2 (str-repeat-k "x" str-len (strbuf-new str-len))))))
-
-;; Repeat string s k times into sb.
-(def- str-repeat-k ((s str) (k i64) (sb !strbuf)) -> str
-  (if (fx<= k 0) (strbuf-to-str sb) (str-repeat-k s (fx- k 1) (strbuf-push-str! sb s))))
+    (strbuf-to-str (strbuf-push-str! s2 (repeat-into "x" str-len (strbuf-new str-len))))))
 
 ;; Verify overlapping column offsets and trailing inner-row bytes fail closed across generic and defrowpack codecs.
 (def- test-rowpack-overlap-regress () -> bool

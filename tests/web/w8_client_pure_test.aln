@@ -9,9 +9,7 @@
 (import web.otel :as otel)
 (import web.webhook_core :as whc)
 (import web.client_core :as cc)
-
-;; Assert ok is true, otherwise fail loudly with label.
-(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+(import web_unit_helpers :only (chk))
 
 ;; Build a validated test plan allowing HTTP on ports 80/443/8080/8081 with custom sensitive headers.
 (def- test-plan ((max-red i64) (max-ret i64) (allow-http bool) (sens (list str))) -> cc/ClientPlan
@@ -41,60 +39,50 @@
 ;; 1. Config & Request Validation
 ;; ---------------------------------------------------------------------------
 
+;; Vary only the fields under test; keep every other constructor argument fixed.
+(def- invalid-client-cfg-p ((redirects i64) (retries i64) (head i64) (req i64)
+                            (ports (list i64)) (sens (list str)) (queued i64) (global i64)) -> bool
+  (res/err-p (cc/client-cfg-validate
+    (cc/make-clientcfg redirects retries 200 10000 30000 head 4194304 req ports nil nil sens
+                      5 30000 1 8 64 queued global 16 4 30000))))
+
 ;; Verify ClientCfg defaults, boundary rejections and sensitive-header override on forward allowlist.
 (def- test-cfg-validation () -> bool
   (let ((d (cc/client-cfg-default)))
     (chk "default-valid" (res/ok-p (cc/client-cfg-validate d)))
     (chk "default-max-red" (fx= (cc/clientcfg-max-redirects d) 5))
     (chk "default-max-ret" (fx= (cc/clientcfg-max-retries d) 2))
-    (chk "bad-red-6" (res/err-p (cc/client-cfg-validate
-      (cc/make-clientcfg 6 2 200 10000 30000 16384 4194304 1048576 (list 443) nil nil nil 5 30000 1 8 64 16777216 64 16 4 30000))))
-    (chk "bad-ret-6" (res/err-p (cc/client-cfg-validate
-      (cc/make-clientcfg 5 6 200 10000 30000 16384 4194304 1048576 (list 443) nil nil nil 5 30000 1 8 64 16777216 64 16 4 30000))))
-    (chk "bad-head-cap" (res/err-p (cc/client-cfg-validate
-      (cc/make-clientcfg 5 2 200 10000 30000 65537 4194304 1048576 (list 443) nil nil nil 5 30000 1 8 64 16777216 64 16 4 30000))))
-    (chk "bad-queued-lt-req" (res/err-p (cc/client-cfg-validate
-      (cc/make-clientcfg 5 2 200 10000 30000 16384 4194304 2048 (list 443) nil nil nil 5 30000 1 8 64 1024 64 16 4 30000))))
-    (chk "bad-scope-gt-global" (res/err-p (cc/client-cfg-validate
-      (cc/make-clientcfg 5 2 200 10000 30000 16384 4194304 1048576 (list 443) nil nil nil 5 30000 1 8 64 16777216 8 16 4 30000))))
-    (chk "bad-ports-empty" (res/err-p (cc/client-cfg-validate
-      (cc/make-clientcfg 5 2 200 10000 30000 16384 4194304 1048576 nil nil nil nil 5 30000 1 8 64 16777216 64 16 4 30000))))
-    (chk "bad-sens-hdr" (res/err-p (cc/client-cfg-validate
-      (cc/make-clientcfg 5 2 200 10000 30000 16384 4194304 1048576 (list 443) nil nil (list "bad hdr") 5 30000 1 8 64 16777216 64 16 4 30000))))
+    (chk "bad-red-6" (invalid-client-cfg-p 6 2 16384 1048576 (list 443) nil 16777216 64))
+    (chk "bad-ret-6" (invalid-client-cfg-p 5 6 16384 1048576 (list 443) nil 16777216 64))
+    (chk "bad-head-cap" (invalid-client-cfg-p 5 2 65537 1048576 (list 443) nil 16777216 64))
+    (chk "bad-queued-lt-req" (invalid-client-cfg-p 5 2 16384 2048 (list 443) nil 1024 64))
+    (chk "bad-scope-gt-global" (invalid-client-cfg-p 5 2 16384 1048576 (list 443) nil 16777216 8))
+    (chk "bad-ports-empty" (invalid-client-cfg-p 5 2 16384 1048576 nil nil 16777216 64))
+    (chk "bad-sens-hdr" (invalid-client-cfg-p 5 2 16384 1048576 (list 443) (list "bad hdr") 16777216 64))
     ;; Sensitive header overrides forward allowlist.
     (let ((p (test-plan 5 2 nil (list "User-Agent" "X-Custom-Secret"))))
       (chk "ua-not-forwardable" (not (member "user-agent" (cc/clientplan-forward-headers p))))
       (chk "accept-still-forwardable" (not (null (member "accept" (cc/clientplan-forward-headers p))))))
     t))
 
+;; Validate a request against the same URL and scope, requiring an exact invalid-request reason.
+(def- invalid-req-p ((p cc/ClientPlan) (m str) (hs (list (pair str str))) (body str) (why str)) -> bool
+  (match (cc/client-req-validate p (cc/make-clientreq m "https://a.example/x" hs body nil "s1" nil))
+    ((res/Err (cc/ClientErrInvalid w)) (equal w why)) (_ nil)))
+
 ;; Verify request header normalization, duplicate rejection, forbidden headers, body caps and credential detection.
 (def- test-req-validation () -> bool
   (let ((p (test-plan 5 2 nil (list "x-api-key" "x-secret"))))
     ;; Duplicate case-folded header rejected.
-    (chk "dup-header"
-      (match (cc/client-req-validate p (cc/make-clientreq "GET" "https://a.example/x"
-               (list (cons "X-Foo" "1") (cons "x-foo" "2")) "" nil "s1" nil))
-        ((res/Err (cc/ClientErrInvalid w)) (equal w "duplicate-header")) (_ nil)))
+    (chk "dup-header" (invalid-req-p p "GET" (list (cons "X-Foo" "1") (cons "x-foo" "2")) "" "duplicate-header"))
     ;; Forbidden framing/tracing headers rejected.
-    (chk "forbid-host"
-      (match (cc/client-req-validate p (cc/make-clientreq "GET" "https://a.example/x"
-               (list (cons "Host" "evil.example")) "" nil "s1" nil))
-        ((res/Err (cc/ClientErrInvalid w)) (equal w "forbidden-header")) (_ nil)))
-    (chk "forbid-proxy"
-      (match (cc/client-req-validate p (cc/make-clientreq "GET" "https://a.example/x"
-               (list (cons "Proxy-Connection" "keep-alive")) "" nil "s1" nil))
-        ((res/Err (cc/ClientErrInvalid w)) (equal w "forbidden-header")) (_ nil)))
+    (chk "forbid-host" (invalid-req-p p "GET" (list (cons "Host" "evil.example")) "" "forbidden-header"))
+    (chk "forbid-proxy" (invalid-req-p p "GET" (list (cons "Proxy-Connection" "keep-alive")) "" "forbidden-header"))
     (chk "forbid-traceparent"
-      (match (cc/client-req-validate p (cc/make-clientreq "GET" "https://a.example/x"
-               (list (cons "Traceparent" "00-00000000000000000000000000000001-0000000000000001-01")) "" nil "s1" nil))
-        ((res/Err (cc/ClientErrInvalid w)) (equal w "forbidden-header")) (_ nil)))
+      (invalid-req-p p "GET" (list (cons "Traceparent" "00-00000000000000000000000000000001-0000000000000001-01")) "" "forbidden-header"))
     ;; Bad method and body too large.
-    (chk "bad-method"
-      (match (cc/client-req-validate p (cc/make-clientreq "TRACE" "https://a.example/x" nil "" nil "s1" nil))
-        ((res/Err (cc/ClientErrInvalid w)) (equal w "method")) (_ nil)))
-    (chk "body-too-large"
-      (match (cc/client-req-validate p (cc/make-clientreq "POST" "https://a.example/x" nil (rep-str "aaaaaaaaaa" 500 nil) nil "s1" nil))
-        ((res/Err (cc/ClientErrInvalid w)) (equal w "body-too-large")) (_ nil)))
+    (chk "bad-method" (invalid-req-p p "TRACE" nil "" "method"))
+    (chk "body-too-large" (invalid-req-p p "POST" nil (rep-str "aaaaaaaaaa" 500 nil) "body-too-large"))
     ;; Plain HTTP refused when allow-http-for-test is nil.
     (chk "http-blocked"
       (match (cc/client-req-validate p (cc/make-clientreq "GET" "http://a.example/x" nil "" nil "s1" nil))
@@ -116,6 +104,12 @@
 ;; 2. Redirect State Machine & Single Cross-Origin Invariant
 ;; ---------------------------------------------------------------------------
 
+;; Require an exact redirect refusal reason, not another ClientErr variant.
+(def- redirect-refused-p ((p cc/ClientPlan) (h cc/ClientHopReq) (status i64)
+                          (hs (list (pair str str))) (why str)) -> bool
+  (match (cc/client-redirect-next p h status hs)
+    ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w why)) (_ nil)))
+
 ;; Verify redirect statuses, Location arity, hop cap, downgrade refusal and body/header stripping.
 (def- test-redirects-core () -> bool
   (let* ((p (test-plan 2 2 t (list "User-Agent" "X-Api-Key")))
@@ -129,16 +123,10 @@
     (chk "status-200-none" (match (cc/client-redirect-next p h0 200 (list (cons "Location" "/next"))) ((cc/RedirectNone) t) (_ nil)))
     ;; 302 without Location returns RedirectNone; with 2 Locations refuses.
     (chk "no-loc-none" (match (cc/client-redirect-next p h0 302 nil) ((cc/RedirectNone) t) (_ nil)))
-    (chk "multi-loc-refuse"
-      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "/a") (cons "location" "/b")))
-        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "multiple-location")) (_ nil)))
+    (chk "multi-loc-refuse" (redirect-refused-p p h0 302 (list (cons "Location" "/a") (cons "location" "/b")) "multiple-location"))
     ;; HTTPS -> HTTP downgrade refused even when allow-http-for-test is true (including with #fragment).
-    (chk "downgrade-refused"
-      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "http://a.example/plain")))
-        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "downgrade")) (_ nil)))
-    (chk "downgrade-frag-refused"
-      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "http://a.example/plain#sec")))
-        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "downgrade")) (_ nil)))
+    (chk "downgrade-refused" (redirect-refused-p p h0 302 (list (cons "Location" "http://a.example/plain")) "downgrade"))
+    (chk "downgrade-frag-refused" (redirect-refused-p p h0 302 (list (cons "Location" "http://a.example/plain#sec")) "downgrade"))
     ;; RFC 9110 10.2.2: valid #fragment in Location is stripped before target emission; malformed/userinfo fragments fail.
     (chk "frag-same-origin-stripped"
       (match (cc/client-redirect-next p h0 302 (list (cons "Location" "/after#sec")))
@@ -146,15 +134,9 @@
     (chk "frag-only-keeps-target"
       (match (cc/client-redirect-next p h0 302 (list (cons "Location" "#top")))
         ((cc/RedirectFollow hf) (equal (whc/webhookurl-target (cc/clienthopreq-url hf)) "/start")) (_ nil)))
-    (chk "frag-bad-space-refused"
-      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "/after#bad frag")))
-        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "bad-location")) (_ nil)))
-    (chk "frag-crlf-refused"
-      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "/after#a\r\nb")))
-        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "bad-location")) (_ nil)))
-    (chk "frag-userinfo-refused"
-      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "https://user@a.example/after#sec")))
-        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "bad-location")) (_ nil)))
+    (chk "frag-bad-space-refused" (redirect-refused-p p h0 302 (list (cons "Location" "/after#bad frag")) "bad-location"))
+    (chk "frag-crlf-refused" (redirect-refused-p p h0 302 (list (cons "Location" "/after#a\r\nb")) "bad-location"))
+    (chk "frag-userinfo-refused" (redirect-refused-p p h0 302 (list (cons "Location" "https://user@a.example/after#sec")) "bad-location"))
     ;; Same-origin 302 after POST rewrites to GET, drops body and all body headers, keeps auth and cred-scope.
     (match (cc/client-redirect-next p h0 302 (list (cons "Location" "/after")))
       ((cc/RedirectFollow h1)
@@ -178,9 +160,7 @@
           (chk "cross-sens-overrides-ua" (not (hdr-has (cc/clienthopreq-headers h2) "user-agent")))
           (chk "cross-uncred-part" (and (not (cc/clienthopreq-credentialed h2)) (equal (cc/client-hop-partition h2) "aw8")))
           ;; Hop cap (max-redirects = 2) reached on h2 -> hop 3 refused.
-          (chk "hop-cap"
-            (match (cc/client-redirect-next p h2 302 (list (cons "Location" "https://b.example/too-far")))
-              ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "max-redirects")) (_ nil))))
+          (chk "hop-cap" (redirect-refused-p p h2 302 (list (cons "Location" "https://b.example/too-far")) "max-redirects")))
          (_ (error "expected cross-origin follow"))))
       (_ (error "expected same-origin follow")))
     t))
@@ -191,8 +171,7 @@
          (loc (list (cons "Location" "https://other.example/dst")))
          (refuse-p (lambda ((m str) (body str) (st i64)) -> bool
                      (let ((h (must-hop p (cc/make-clientreq m "https://src.example/p" nil body nil "s1" nil))))
-                       (match (cc/client-redirect-next p h st loc)
-                         ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "unsafe-resend")) (_ nil))))))
+                       (redirect-refused-p p h st loc "unsafe-resend")))))
     ;; Bodiless and body-bearing cross-origin PUT/PATCH/DELETE on 301/302/307/308 all refused.
     (chk "del-302-bodiless" (funcall refuse-p "DELETE" "" 302))
     (chk "put-301-bodiless" (funcall refuse-p "PUT" "" 301))
@@ -225,10 +204,8 @@
     ;; max-redirects = 0 refuses any redirect immediately.
     (let* ((p0 (test-plan 0 2 nil nil))
            (h0 (must-hop p0 (cc/make-clientreq "GET" "https://src.example/r" nil "" nil "s1" nil))))
-      (chk "zero-redirects"
-        (match (cc/client-redirect-next p0 h0 302 (list (cons "Location" "/x")))
-          ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "max-redirects")) (_ nil))))
-    ;; RFC 9110 §10.2.2: a Location fragment is client-side only, so it is dropped (never sent), not refused.
+      (chk "zero-redirects" (redirect-refused-p p0 h0 302 (list (cons "Location" "/x")) "max-redirects")))
+    ;; RFC 9110 section 10.2.2: a Location fragment is client-side only, so it is dropped (never sent), not refused.
     (let ((h-fr (must-hop p (cc/make-clientreq "GET" "https://src.example/a/b?q=1" nil "" nil "s1" nil))))
       (chk "loc-fragment-same-origin"
         (match (cc/client-redirect-next p h-fr 302 (list (cons "Location" "/next#frag")))

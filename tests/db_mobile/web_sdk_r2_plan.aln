@@ -3,10 +3,11 @@
 (module web_sdk_r2_plan
   (export run-r2-phase2-part2 run-r2-sdk)
   (import web_sdk_plan :as w)
+  (import web_sdk_plan_helpers :as wp)
 
   ;; Checkpoint cancellation and streaming, OPEN_DEFS, segment format 2, and readback corruption. Part 1.
   (def- run-r2-phase2-part2-part-1 () -> (list any)
-    '(
+    `(
       (bind "stMap"
         (array (call (field (ref "C") "errorCodeFromStatus") (field (field (ref "C") "STATUS") "BUSY"))
           (call (field (ref "C") "errorCodeFromStatus") 110)
@@ -14,28 +15,15 @@
           (call (field (ref "C") "errorCodeFromStatus") (field (field (ref "C") "STATUS") "CORRUPT"))
           (field (field (ref "C") "STATUS") "CORRUPT")))
       (bind "opfs" (call (ref "mkOpfs")))
-      (bind "host"
-        (call (ref "mkHost") (ref "opfs") 1203 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "R2P2WebV2Db") (entry "durabilityMode" "full") (entry "tables" (ref "NOTES_SCHEMA")) (entry "profile" "core")
-            (entry "host" (ref "host")))))
-      (bind "db"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "R2P2WebV2Db") (entry "profile" "core") (entry "requireWritable" (true)) (entry "host" (ref "host"))))))
+      (bind "host" ,(wp/core-host "opfs" 1203 1024))
+      ,(wp/await-db "AlienDBMobile" "create" "R2P2WebV2Db" '(entry "durabilityMode" "full") (wp/tables-option "NOTES_SCHEMA")
+        '(entry "profile" "core") (wp/host-option "host"))
+      (bind "db" ,(wp/open-writable "R2P2WebV2Db" "core" "host"))
       (bind "act30"
         (array
-          (await (call (ref "tryAsync") (callback () ((return (call (field (ref "db") "maintain") (array 30 2 (shl (big "1") (big "50")))))))))
-          (await
-            (call (ref "tryAsync")
-              (callback () ((return (call (field (ref "db") "maintain") (array (big "30") (big "2") (shl (big "1") (big "50")))))))))))
-      (bind "blk"
-        (call (field (ref "db") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "row-1" (big "10")))))))))
+          ,(wp/try-await '(call (field (ref "db") "maintain") (array 30 2 (shl (big "1") (big "50")))))
+          ,(wp/try-await '(call (field (ref "db") "maintain") (array (big "30") (big "2") (shl (big "1") (big "50")))))))
+      (bind "blk" ,(wp/write-note "db" '(big "1") "row-1" '(big "10")))
       (bind "mutA" (array (big "6")))
       (bind "pM" (call (field (ref "db") "maintain") (ref "mutA")))
       (set (field (ref "mutA") 0) (big "30"))
@@ -43,20 +31,14 @@
       (await (ref "blk"))
       (await (ref "pM"))
       (await (call (field (ref "db") "close")))
-      (bind "db2"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "R2P2WebV2Db") (entry "profile" "core") (entry "requireWritable" (true)) (entry "host" (ref "host"))))))
+      (bind "db2" ,(wp/open-writable "R2P2WebV2Db" "core" "host"))
       (bind "sf2" (field (await (call (field (ref "db2") "setSegFormat") 2)) "segFormat"))
       (bind "pad" (call (field "x" "repeat") 200))
       (bind "batch" (array))
       (count ((bind "i" 2)) (le (ref "i") 350) (post-increment (ref "i"))
         (
           (call (field (ref "batch") "push")
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row"
-                (object (entry "pk" (call (ref "BigInt") (ref "i")))
-                  (entry "values" (array (call (ref "BigInt") (ref "i")) (ref "pad") (call (ref "BigInt") (mul (ref "i") 3))))))))))
+            ,(wp/insert-note '(call (ref "BigInt") (ref "i")) '(ref "pad") '(call (ref "BigInt") (mul (ref "i") 3))))))
       (await (call (field (ref "db2") "write") (ref "batch")))
       (bind "g0" (field (await (call (field (ref "db2") "stats"))) "manifestGen"))
       (bind "rbErrs" (array))
@@ -78,7 +60,7 @@
                         (call (field (field (ref "e") "handle") "write") (ref "b") (object (entry "at" (sub (ref "sz") 1)))))
                       ((call (field (field (ref "e") "handle") "write") (new (ref "Uint8Array") (array 90)) (object (entry "at" (ref "sz"))))))))
                 (call (field (field (ref "e") "handle") "flush")))))
-          (bind "r" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "db2") "maintainCheckpoint"))))))))
+          (bind "r" ,(wp/try-await '(call (field (ref "db2") "maintainCheckpoint"))))
           (set (field (ref "host") "_ckptPostFlushHook") (null))
           (call (field (ref "rbErrs") "push")
             (object (entry "r" (ref "r")) (entry "same" (same (field (await (call (field (ref "db2") "stats"))) "manifestGen") (ref "g0")))))))
@@ -86,31 +68,22 @@
       (bind "g1Ok" (same (field (await (call (field (ref "db2") "stats"))) "manifestGen") (add (ref "g0") (big "1"))))
       (await (call (field (ref "db2") "close")))
       (bind "dLw"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "R2P2WebV2Db") (entry "profile" "core") (entry "requireWritable" (true)) (entry "openVerify" "lazy-block")
-              (entry "segFormat" 2)
-              (entry "host" (ref "host"))))))
+        ,(wp/await-db "AlienDBMobile" "open" "R2P2WebV2Db" '(entry "profile" "core") '(entry "requireWritable" (true))
+          '(entry "openVerify" "lazy-block") '(entry "segFormat" 2) (wp/host-option "host")))
       (count ((bind "i" 0)) (lt (ref "i") 3) (post-increment (ref "i")) ((await (call (field (ref "dLw") "maintainCheckpoint")))))
       (bind "lwOk"
         (and (same (optional (maybe-field (await (call (field (ref "dLw") "get") (big "1") (big "1"))) "pk")) (big "1"))
           (same (optional (maybe-field (await (call (field (ref "dLw") "get") (big "1") (big "150"))) "pk")) (big "150"))))
-      (await
-        (call (field (ref "dLw") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "901")) (entry "values" (array (big "901") "post-3-ckpt" (big "9")))))))))
+      (await ,(wp/write-note "dLw" '(big "901") "post-3-ckpt" '(big "9")))
       (await (call (field (ref "dLw") "maintainCheckpoint")))
       (await (call (field (ref "dLw") "close")))
       (bind "dBd"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "R2P2WebV2Db") (entry "profile" "core") (entry "requireWritable" (true)) (entry "segFormat" 2)
-              (entry "host" (ref "host"))))))))
+        ,(wp/await-db "AlienDBMobile" "open" "R2P2WebV2Db" '(entry "profile" "core") '(entry "requireWritable" (true))
+          '(entry "segFormat" 2) (wp/host-option "host")))))
 
   ;; Checkpoint cancellation and streaming, OPEN_DEFS, segment format 2, and readback corruption. Part 2.
   (def- run-r2-phase2-part2-part-2 () -> (list any)
-    '(
+    `(
       (bind "gBd" (field (await (call (field (ref "dBd") "stats"))) "manifestGen"))
       (set (field (ref "host") "_ckptPostFlushHook")
         (async-callback ("s" "fn")
@@ -137,23 +110,14 @@
                 (call (field (field (ref "e") "handle") "write") (ref "buf") (object (entry "at" 0)))
                 (call (field (field (ref "e") "handle") "flush")))
               ()))))
-      (bind "bdR" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "dBd") "maintainCheckpoint"))))))))
+      (bind "bdR" ,(wp/try-await '(call (field (ref "dBd") "maintainCheckpoint"))))
       (set (field (ref "host") "_ckptPostFlushHook") (null))
       (bind "bdSame" (same (field (await (call (field (ref "dBd") "stats"))) "manifestGen") (ref "gBd")))
       (await (call (field (ref "dBd") "close")))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "R2P2WebAdrgDb") (entry "durabilityMode" "full") (entry "tables" (ref "SYNC_SCHEMA")) (entry "profile" "core")
-            (entry "host" (ref "host")))))
-      (bind "dRg"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "R2P2WebAdrgDb") (entry "profile" "core") (entry "requireWritable" (true)) (entry "host" (ref "host"))))))
-      (await
-        (call (field (ref "dRg") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "sync-v1" (big "1")))))))))
+      ,(wp/await-db "AlienDBMobile" "create" "R2P2WebAdrgDb" '(entry "durabilityMode" "full") (wp/tables-option "SYNC_SCHEMA")
+        '(entry "profile" "core") (wp/host-option "host"))
+      (bind "dRg" ,(wp/open-writable "R2P2WebAdrgDb" "core" "host"))
+      (await ,(wp/write-note "dRg" '(big "1") "sync-v1" '(big "1")))
       (bind "rg0" (field (await (call (field (ref "dRg") "stats"))) "manifestGen"))
       (set (field (ref "host") "_ckptPostFlushHook")
         (async-callback ("s" "fn")
@@ -164,7 +128,7 @@
             (set (field (ref "b") 0) (xor (field (ref "b") 0) 1))
             (call (field (field (ref "e") "handle") "write") (ref "b") (object (entry "at" 85)))
             (call (field (field (ref "e") "handle") "flush")))))
-      (bind "rgR" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "dRg") "maintainCheckpoint"))))))))
+      (bind "rgR" ,(wp/try-await '(call (field (ref "dRg") "maintainCheckpoint"))))
       (set (field (ref "host") "_ckptPostFlushHook") (null))
       (bind "rgSame" (same (field (await (call (field (ref "dRg") "stats"))) "manifestGen") (ref "rg0")))
       (await (call (field (ref "dRg") "maintainCheckpoint")))
@@ -175,46 +139,23 @@
       (bind "sCfg"
         (object (entry "dbId" (call (field (new (ref "Uint8Array") 32) "fill") 49))
           (entry "dekAtRest" (call (field (new (ref "Uint8Array") 32) "fill") 82))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "R2P2WebSealDb") (entry "durabilityMode" "full") (entry "tables" (ref "NOTES_SCHEMA"))
-            (entry "profile" "core")
-            (entry "seal" (ref "sCfg"))
-            (entry "sealWasmBytes" (ref "sealWasmBytes"))
-            (entry "host" (ref "host")))))
+      ,(wp/await-db "AlienDBMobile" "create" "R2P2WebSealDb" '(entry "durabilityMode" "full") (wp/tables-option "NOTES_SCHEMA")
+        '(entry "profile" "core") '(entry "seal" (ref "sCfg")) '(entry "sealWasmBytes" (ref "sealWasmBytes"))
+        (wp/host-option "host"))
       (bind "sOp2"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              (
-                (return
-                  (call (field (ref "AlienDBMobile") "open")
-                    (object (entry "name" "R2P2WebSealDb") (entry "profile" "core") (entry "requireWritable" (true))
-                      (entry "seal" (ref "sCfg"))
-                      (entry "sealWasmBytes" (ref "sealWasmBytes"))
-                      (entry "segFormat" 2)
-                      (entry "host" (ref "host"))))))))))
+        ,(wp/try-db "AlienDBMobile" "open" "R2P2WebSealDb" '(entry "profile" "core") '(entry "requireWritable" (true))
+          '(entry "seal" (ref "sCfg")) '(entry "sealWasmBytes" (ref "sealWasmBytes")) '(entry "segFormat" 2) (wp/host-option "host")))
       (bind "sdb"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "R2P2WebSealDb") (entry "profile" "core") (entry "requireWritable" (true)) (entry "seal" (ref "sCfg"))
-              (entry "sealWasmBytes" (ref "sealWasmBytes"))
-              (entry "host" (ref "host"))))))
-      (bind "sSf2" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "sdb") "setSegFormat") 2)))))))
-      (bind "sA30"
-        (await
-          (call (ref "tryAsync")
-            (callback () ((return (call (field (ref "sdb") "maintain") (array (big "30") (big "2") (shl (big "1") (big "50"))))))))))
-      (await
-        (call (field (ref "sdb") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "sealed-row" (big "42")))))))))
+        ,(wp/await-db "AlienDBMobile" "open" "R2P2WebSealDb" '(entry "profile" "core") '(entry "requireWritable" (true))
+          '(entry "seal" (ref "sCfg")) '(entry "sealWasmBytes" (ref "sealWasmBytes")) (wp/host-option "host")))
+      (bind "sSf2" ,(wp/try-await '(call (field (ref "sdb") "setSegFormat") 2)))
+      (bind "sA30" ,(wp/try-await '(call (field (ref "sdb") "maintain") (array (big "30") (big "2") (shl (big "1") (big "50"))))))
+      (await ,(wp/write-note "sdb" '(big "1") "sealed-row" '(big "42")))
       (bind "sg0" (field (await (call (field (ref "sdb") "stats"))) "manifestGen"))))
 
   ;; Checkpoint cancellation and streaming, OPEN_DEFS, segment format 2, and readback corruption. Part 3.
   (def- run-r2-phase2-part2-part-3 () -> (list any)
-    '(
+    `(
       (set (field (ref "host") "_ckptPostFlushHook")
         (async-callback ("s" "fn")
           ( (bind "e" (await (call (field (ref "s") "_acquireHandle") (ref "fn") (false)))) (bind "b" (new (ref "Uint8Array") 1))
@@ -222,45 +163,26 @@
             (set (field (ref "b") 0) (xor (field (ref "b") 0) 1))
             (call (field (field (ref "e") "handle") "write") (ref "b") (object (entry "at" 90)))
             (call (field (field (ref "e") "handle") "flush")))))
-      (bind "sTamp" (await (call (ref "tryAsync") (callback () ((return (call (field (ref "sdb") "maintainCheckpoint"))))))))
+      (bind "sTamp" ,(wp/try-await '(call (field (ref "sdb") "maintainCheckpoint"))))
       (set (field (ref "host") "_ckptPostFlushHook") (null))
       (bind "sgSame" (same (field (await (call (field (ref "sdb") "stats"))) "manifestGen") (ref "sg0")))
       (await (call (field (ref "sdb") "maintainCheckpoint")))
       (bind "sgOk" (same (field (await (call (field (ref "sdb") "stats"))) "manifestGen") (add (ref "sg0") (big "1"))))
       (await (call (field (ref "sdb") "close")))
       (await (call (field (ref "AlienDBMobile") "destroy") "R2P2WebSealDb" (object (entry "host" (ref "host")))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "R2P2WebFenceDb") (entry "durabilityMode" "full") (entry "tables" (ref "NOTES_SCHEMA"))
-            (entry "profile" "core")
-            (entry "host" (ref "host")))))
+      ,(wp/await-db "AlienDBMobile" "create" "R2P2WebFenceDb" '(entry "durabilityMode" "full") (wp/tables-option "NOTES_SCHEMA")
+        '(entry "profile" "core") (wp/host-option "host"))
       (bind "lGen" (big "1"))
       (count ((bind "i" 1)) (le (ref "i") 12) (post-increment (ref "i"))
         (
-          (bind "f"
-            (await
-              (call (field (ref "AlienDBMobile") "open")
-                (object (entry "name" "R2P2WebFenceDb") (entry "profile" "core") (entry "requireWritable" (true)) (entry "host" (ref "host"))))))
-          (await
-            (call (field (ref "f") "write")
-              (array
-                (object (entry "kind" "insert") (entry "tableId" (big "1"))
-                  (entry "row"
-                    (object (entry "pk" (call (ref "BigInt") (ref "i")))
-                      (entry "values" (array (call (ref "BigInt") (ref "i")) (interpolate "fence-" (ref "i")) (call (ref "BigInt") (ref "i"))))))))))
+          (bind "f" ,(wp/open-writable "R2P2WebFenceDb" "core" "host"))
+          (await ,(wp/write-note "f" '(call (ref "BigInt") (ref "i")) '(interpolate "fence-" (ref "i")) '(call (ref "BigInt") (ref "i"))))
           (set (ref "lGen") (field (await (call (field (ref "f") "stats"))) "manifestGen"))
           (await (call (field (ref "f") "close")))))
-      (bind "fDb"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "R2P2WebFenceDb") (entry "profile" "core") (entry "requireWritable" (true)) (entry "host" (ref "host"))))))
+      (bind "fDb" ,(wp/open-writable "R2P2WebFenceDb" "core" "host"))
       (bind "fGenOk" (same (field (await (call (field (ref "fDb") "stats"))) "manifestGen") (add (ref "lGen") (big "2"))))
       (bind "fPend" (field (await (call (field (ref "fDb") "poll"))) "rebuildFencePending"))
-      (await
-        (call (field (ref "fDb") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "13")) (entry "values" (array (big "13") "post-fence" (big "13")))))))))
+      (await ,(wp/write-note "fDb" '(big "13") "post-fence" '(big "13")))
       (bind "g13" (optional (field (maybe-field (await (call (field (ref "fDb") "get") (big "1") (big "13"))) "values") 1)))
       (await (call (field (ref "fDb") "close")))
       (await (call (field (ref "AlienDBMobile") "destroy") "R2P2WebFenceDb" (object (entry "host" (ref "host")))))
@@ -269,12 +191,9 @@
       (bind "fb" (call (field (ref "Object") "create") (field (ref "WasmSealBridge") "prototype")))
       (set (field (ref "fb") "_checkLive") (callback () ()))
       (bind "sb1"
-        (call (ref "trySync")
-          (callback ()
-            ((return (call (field (ref "fb") "sealSync") (big "1") (big "1") (new (ref "Uint8Array") 10) (new (ref "Uint8Array") 1)))))))
-      (bind "sb2"
-        (call (ref "trySync")
-          (callback () ((return (call (field (ref "fb") "openSync") (big "1") (big "1") (new (ref "Uint8Array") 3670017)))))))
+        ,(wp/try-sync
+          '(call (field (ref "fb") "sealSync") (big "1") (big "1") (new (ref "Uint8Array") 10) (new (ref "Uint8Array") 1))))
+      (bind "sb2" ,(wp/try-sync '(call (field (ref "fb") "openSync") (big "1") (big "1") (new (ref "Uint8Array") 3670017))))
       (return
         (object (entry "stMap" (ref "stMap")) (entry "act30" (ref "act30")) (entry "sf2" (ref "sf2")) (entry "rbErrs" (ref "rbErrs"))
           (entry "g1Ok" (ref "g1Ok"))
@@ -304,39 +223,21 @@
 
   ;; Checkpoint cancellation and streaming, OPEN_DEFS, segment format 2, and readback corruption. Part 1.
   (def- run-r2-sdk-part-1 () -> (list any)
-    '(
+    `(
       (bind "o31" (call (ref "mkOpfs")))
-      (bind "h31"
-        (call (ref "mkHost") (ref "o31") 977 (object (entry "core" (ref "coreWasmMod")))
-          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "R2WebCancelDb") (entry "durabilityMode" "full") (entry "tables" (ref "NOTES_SCHEMA"))
-            (entry "profile" "core")
-            (entry "host" (ref "h31")))))
-      (bind "d31"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "R2WebCancelDb") (entry "profile" "core") (entry "requireWritable" (true)) (entry "host" (ref "h31"))))))
+      (bind "h31" ,(wp/core-host "o31" 977 1024))
+      ,(wp/await-db "AlienDBMobile" "create" "R2WebCancelDb" '(entry "durabilityMode" "full") (wp/tables-option "NOTES_SCHEMA")
+        '(entry "profile" "core") (wp/host-option "h31"))
+      (bind "d31" ,(wp/open-writable "R2WebCancelDb" "core" "h31"))
       (bind "preAb" (new (ref "AbortController")))
       (call (field (ref "preAb") "abort"))
       (bind "r31" (call (field (ref "h31") "getDbInternalForTest") (field (ref "d31") "_dbId")))
       (bind "ck0" (coalesce (field (ref "r31") "nextCkptId") (big "1")))
       (bind "ab1"
-        (await
-          (call (ref "tryAsync")
-            (callback () ((return (call (field (ref "d31") "maintainCheckpoint") (object (entry "signal" (field (ref "preAb") "signal"))))))))))
+        ,(wp/try-await '(call (field (ref "d31") "maintainCheckpoint") (object (entry "signal" (field (ref "preAb") "signal"))))))
       (bind "ckSame" (same (coalesce (field (ref "r31") "nextCkptId") (big "1")) (ref "ck0")))
-      (await
-        (call (field (ref "d31") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "1")) (entry "values" (array (big "1") "r2-web-row" (big "10")))))))))
-      (bind "blk"
-        (call (field (ref "d31") "write")
-          (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "2")) (entry "values" (array (big "2") "r2-web-row-2" (big "20")))))))))
+      (await ,(wp/write-note "d31" '(big "1") "r2-web-row" '(big "10")))
+      (bind "blk" ,(wp/write-note "d31" '(big "2") "r2-web-row-2" '(big "20")))
       (bind "cs" (array))
       (bind "ps" (array))
       (count ((bind "i" 0)) (lt (ref "i") 5) (post-increment (ref "i"))
@@ -346,7 +247,7 @@
       (each "ac" (ref "cs") ((call (field (ref "ac") "abort"))))
       (await (ref "blk"))
       (bind "qAbs" (array))
-      (each "p" (ref "ps") ((call (field (ref "qAbs") "push") (await (call (ref "tryAsync") (callback () ((return (ref "p")))))))))
+      (each "p" (ref "ps") ((call (field (ref "qAbs") "push") ,(wp/try-await '(ref "p")))))
       (bind "staleF" (call (field (ref "h31") "cancelCheckpoint") (field (ref "d31") "_dbId") 999999))
       (bind "ckOk" (ge (field (await (call (field (ref "d31") "maintainCheckpoint"))) "checkpointId") (big "1")))
       (bind "edDir" (field (field (ref "r31") "session") "edDir"))
@@ -371,86 +272,54 @@
             ( (bind "d" (call (field (ref "C") "admqDecode") (call (field (ref "C") "admqEncode") (ref "op") (array (big "1")))))
               (return (and (same (field (ref "d") "code") (ref "op")) (same (field (field (ref "d") "body") 0) (big "1"))))))))
       (bind "badOps"
-        (array (call (ref "trySync") (callback () ((return (call (field (ref "C") "admqEncode") 11 (null))))))
-          (call (ref "trySync") (callback () ((return (call (field (ref "C") "admqEncode") 73 (null))))))))
+        (array ,(wp/try-sync '(call (field (ref "C") "admqEncode") 11 (null)))
+          ,(wp/try-sync '(call (field (ref "C") "admqEncode") 73 (null)))))
       (bind "odm"
         (call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "OPEN_DEFS")
           (array (array (big "1") (big "2") (array (array (big "1") 2.5) (array (big "3") 1)) (true) (big "4") (true)))))
       (bind "golden" (call (field (ref "Array") "from") (call (field (ref "odm") "slice") 16 (sub (field (ref "odm") "byteLength") 4))))
       (bind "o32" (call (ref "mkOpfs")))
-      (bind "h32"
-        (call (ref "mkHost") (ref "o32") 988 (object (entry "search" (ref "searchWasmMod")))
-          (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
-      (await
-        (call (field (ref "AlienDBMobile") "create")
-          (object (entry "name" "OpenDefsWebDb") (entry "tables" (ref "NOTES_SCHEMA")) (entry "durabilityMode" "full")
-            (entry "profile" "search")
-            (entry "host" (ref "h32")))))
-      (bind "d32"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "OpenDefsWebDb") (entry "profile" "search") (entry "requireWritable" (true)) (entry "host" (ref "h32"))))))
+      (bind "h32" ,(wp/host-with-exchange "o32" 988 '(object (entry "search" (ref "searchWasmMod"))) 1024))
+      ,(wp/await-db "AlienDBMobile" "create" "OpenDefsWebDb" (wp/tables-option "NOTES_SCHEMA") '(entry "durabilityMode" "full")
+        '(entry "profile" "search") (wp/host-option "h32"))
+      (bind "d32" ,(wp/open-writable "OpenDefsWebDb" "search" "h32"))
       (await
         (call (field (ref "d32") "maintain") (array (big "10") (big "1") (big "1") (array (array (big "1") 2)) (false) (big "0") (false))))
       (await (call (field (ref "d32") "maintainCheckpoint")))
       (await
         (call (field (ref "d32") "write")
           (array
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "10")) (entry "values" (array (big "10") "quantum physics handbook" (big "50"))))))
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "20")) (entry "values" (array (big "20") "quick brown fox recipe" (big "60"))))))
-            (object (entry "kind" "insert") (entry "tableId" (big "1"))
-              (entry "row" (object (entry "pk" (big "30")) (entry "values" (array (big "30") "quantum computing primer" (big "70")))))))))
+            ,(wp/insert-note '(big "10") "quantum physics handbook" '(big "50"))
+            ,(wp/insert-note '(big "20") "quick brown fox recipe" '(big "60"))
+            ,(wp/insert-note '(big "30") "quantum computing primer" '(big "70")))))
       (await (call (field (ref "d32") "flush")))
       (await (call (field (ref "d32") "close")))))
 
   ;; Checkpoint cancellation and streaming, OPEN_DEFS, segment format 2, and readback corruption. Part 2.
   (def- run-r2-sdk-part-2 () -> (list any)
-    '(
+    `(
       (bind "badVer"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              (
-                (return
-                  (call (field (ref "AlienDBMobile") "open")
-                    (object (entry "name" "OpenDefsWebDb") (entry "profile" "search") (entry "requireWritable" (true))
-                      (entry "searchDefs"
-                        (array
-                          (object (entry "tableId" (big "1")) (entry "defVersion" (big "2")) (entry "fields" (array (array (big "1") 2)))
-                            (entry "hasRank" (false))
-                            (entry "rankCol" (big "0"))
-                            (entry "rankDesc" (false)))))
-                      (entry "host" (ref "h32"))))))))))
-      (bind "dNoD"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "OpenDefsWebDb") (entry "profile" "search") (entry "requireWritable" (true)) (entry "host" (ref "h32"))))))
-      (bind "noDefS"
-        (await
-          (call (ref "tryAsync")
-            (callback ()
-              (
-                (return
-                  (call (field (ref "dNoD") "search")
-                    (object (entry "tableId" (big "1")) (entry "query" "quant") (entry "k" (big "5")) (entry "allPrefix" (true))))))))))
+        ,(wp/try-db "AlienDBMobile" "open" "OpenDefsWebDb" '(entry "profile" "search") '(entry "requireWritable" (true))
+          '(entry "searchDefs"
+            (array
+              (object (entry "tableId" (big "1")) (entry "defVersion" (big "2")) (entry "fields" (array (array (big "1") 2)))
+                (entry "hasRank" (false))
+                (entry "rankCol" (big "0"))
+                (entry "rankDesc" (false)))))
+          (wp/host-option "h32")))
+      (bind "dNoD" ,(wp/open-writable "OpenDefsWebDb" "search" "h32"))
+      (bind "noDefS" ,(wp/try-await (wp/prefix-search-notes "dNoD" "quant")))
       (await (call (field (ref "dNoD") "close")))
       (bind "dDef"
-        (await
-          (call (field (ref "AlienDBMobile") "open")
-            (object (entry "name" "OpenDefsWebDb") (entry "profile" "search") (entry "requireWritable" (true))
-              (entry "searchDefs"
-                (array
-                  (object (entry "tableId" (big "1")) (entry "defVersion" (big "1")) (entry "fields" (array (array (big "1") 2)))
-                    (entry "hasRank" (false))
-                    (entry "rankCol" (big "0"))
-                    (entry "rankDesc" (false)))))
-              (entry "host" (ref "h32"))))))
-      (bind "sr32"
-        (await
-          (call (field (ref "dDef") "search")
-            (object (entry "tableId" (big "1")) (entry "query" "quant") (entry "k" (big "5")) (entry "allPrefix" (true))))))
+        ,(wp/await-db "AlienDBMobile" "open" "OpenDefsWebDb" '(entry "profile" "search") '(entry "requireWritable" (true))
+          '(entry "searchDefs"
+            (array
+              (object (entry "tableId" (big "1")) (entry "defVersion" (big "1")) (entry "fields" (array (array (big "1") 2)))
+                (entry "hasRank" (false))
+                (entry "rankCol" (big "0"))
+                (entry "rankDesc" (false)))))
+          (wp/host-option "h32")))
+      (bind "sr32" (await ,(wp/prefix-search-notes "dDef" "quant")))
       (await (call (field (ref "dDef") "close")))
       (await (call (field (ref "AlienDBMobile") "destroy") "OpenDefsWebDb" (object (entry "host" (ref "h32")))))
       (return

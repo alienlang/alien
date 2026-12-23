@@ -6,27 +6,13 @@
 (import result :as res)
 (import web.types :as wt)
 (import web.static_bundle :as sb)
-
-;; Fail loudly with label if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
+(import web_unit_helpers :only (chk resp-hdr))
 
 ;; Unwrap Result StaticBundle or fail loudly.
 (def- ok-b ((r (res/Result sb/StaticBundle str))) -> sb/StaticBundle
   (match r
     ((res/Ok b) b)
     ((res/Err e) (error (cat "bundle error: " e)))))
-
-;; Lookup response header case-insensitively.
-(def- resp-hdr ((resp wt/WebResp) (key str)) -> (? str)
-  (resp-hdr-loop (wt/webresp-headers resp) (wt/ascii-lower key)))
-
-;; Scan response header list for lowercase key lk.
-(def- resp-hdr-loop ((hs (list (pair str str))) (lk str)) -> (? str)
-  (cond
-    ((null hs) nil)
-    ((equal (wt/ascii-lower (car (car hs))) lk) (cdr (car hs)))
-    (t (resp-hdr-loop (cdr hs) lk))))
 
 ;; Extract raw body string from a RespBytes WebResp.
 (def- resp-body-str ((resp wt/WebResp)) -> str
@@ -46,50 +32,41 @@
 (def- mk-env () -> wt/ReqEnv
   (wt/make-reqenv 1700000000 1700000000000 "nonce-sb-1234" nil "" ""))
 
-;; 1. Unit tests for static-parse-byte-range covering RFC 9110 single byte-range forms.
-(def- test-parse-byte-range () -> bool
-  (and
-    (chk "rng-start-end"
-      (match (sb/static-parse-byte-range "bytes=0-3" 10)
-        ((sb/RangeValid s e) (and (fx= s 0) (fx= e 3))) (_ nil)))
-    (chk "rng-open-end"
-      (match (sb/static-parse-byte-range "bytes=6-" 10)
-        ((sb/RangeValid s e) (and (fx= s 6) (fx= e 9))) (_ nil)))
-    (chk "rng-suffix"
-      (match (sb/static-parse-byte-range "bytes=-4" 10)
-        ((sb/RangeValid s e) (and (fx= s 6) (fx= e 9))) (_ nil)))
-    (chk "rng-suffix-clamp"
-      (match (sb/static-parse-byte-range "bytes=-999" 10)
-        ((sb/RangeValid s e) (and (fx= s 0) (fx= e 9))) (_ nil)))
-    (chk "rng-end-clamp"
-      (match (sb/static-parse-byte-range "bytes=5-999" 10)
-        ((sb/RangeValid s e) (and (fx= s 5) (fx= e 9))) (_ nil)))
-    (chk "rng-oob-416"
-      (match (sb/static-parse-byte-range "bytes=10-12" 10)
-        ((sb/RangeUnsatisfiable) t) (_ nil)))
-    (chk "rng-inverted-ignore"
-      (match (sb/static-parse-byte-range "bytes=5-2" 10)
-        ((sb/RangeIgnore) t) (_ nil)))
-    (chk "rng-zero-suffix-416"
-      (match (sb/static-parse-byte-range "bytes=-0" 10)
-        ((sb/RangeUnsatisfiable) t) (_ nil)))
-    (chk "rng-multi-ignore"
-      (match (sb/static-parse-byte-range "bytes=0-1, 3-4" 10)
-        ((sb/RangeIgnore) t) (_ nil)))
-    (chk "rng-non-bytes-ignore"
-      (match (sb/static-parse-byte-range "items=0-3" 10)
-        ((sb/RangeIgnore) t) (_ nil)))
-    ;; Opus-Rev1 R85: RFC 9110 14.1.2 makes a non-zero suffix-range the one satisfiable form on an empty body; no 206
-    ;; can express it, so it is ignored (full 200, as 14.2 allows), while bytes=-0 and any int-range stay 416.
-    (chk "rng-empty-suffix-ignore"
-      (match (sb/static-parse-byte-range "bytes=-5" 0)
-        ((sb/RangeIgnore) t) (_ nil)))
-    (chk "rng-empty-zero-suffix-416"
-      (match (sb/static-parse-byte-range "bytes=-0" 0)
-        ((sb/RangeUnsatisfiable) t) (_ nil)))
-    (chk "rng-empty-int-range-416"
-      (match (sb/static-parse-byte-range "bytes=0-" 0)
-        ((sb/RangeUnsatisfiable) t) (_ nil)))))
+;; Compare the parser's exact tagged result, checking start before end.
+(def- range-matches-p ((got sb/ByteRange) (want sb/ByteRange)) -> bool
+  (match want
+    ((sb/RangeValid lo hi) (match got ((sb/RangeValid s e) (and (fx= s lo) (fx= e hi))) (_ nil)))
+    ((sb/RangeUnsatisfiable) (match got ((sb/RangeUnsatisfiable) t) (_ nil)))
+    ((sb/RangeIgnore) (match got ((sb/RangeIgnore) t) (_ nil)))))
+
+;; Run one assertion at a time in fixture order, without precomputing parser results.
+(def- test-parse-byte-range ((cases (list (tuple str str i64 sb/ByteRange)))) -> bool
+  (if (null cases) t
+    (let ((c (car cases)))
+      (and (chk (at c 0) (range-matches-p (sb/static-parse-byte-range (at c 1) (at c 2)) (at c 3)))
+           (test-parse-byte-range (cdr cases))))))
+
+;; RFC 9110 single byte-range forms and their exact parser results.
+(def- byte-range-cases () -> (list (tuple str str i64 sb/ByteRange))
+  (list
+    (vec "rng-start-end" "bytes=0-3" 10 (sb/RangeValid 0 3))
+    (vec "rng-open-end" "bytes=6-" 10 (sb/RangeValid 6 9))
+    (vec "rng-suffix" "bytes=-4" 10 (sb/RangeValid 6 9))
+    (vec "rng-suffix-clamp" "bytes=-999" 10 (sb/RangeValid 0 9))
+    (vec "rng-end-clamp" "bytes=5-999" 10 (sb/RangeValid 5 9))
+    (vec "rng-oob-416" "bytes=10-12" 10 (sb/RangeUnsatisfiable))
+    (vec "rng-inverted-ignore" "bytes=5-2" 10 (sb/RangeIgnore))
+    (vec "rng-zero-suffix-416" "bytes=-0" 10 (sb/RangeUnsatisfiable))
+    (vec "rng-multi-ignore" "bytes=0-1, 3-4" 10 (sb/RangeIgnore))
+    (vec "rng-non-bytes-ignore" "items=0-3" 10 (sb/RangeIgnore))
+    ;; RFC 9110 14.1.2: the non-zero suffix on an empty body is satisfiable but cannot be returned as 206.
+    (vec "rng-empty-suffix-ignore" "bytes=-5" 0 (sb/RangeIgnore))
+    (vec "rng-empty-zero-suffix-416" "bytes=-0" 0 (sb/RangeUnsatisfiable))
+    (vec "rng-empty-int-range-416" "bytes=0-" 0 (sb/RangeUnsatisfiable))))
+
+;; Require the status before extracting and comparing the body bytes.
+(def- status-body-p ((r wt/WebResp) (status i64) (body str)) -> bool
+  (and (fx= (wt/webresp-status r) status) (equal (resp-body-str r) body)))
 
 ;; 2. Integration tests for 206 Partial Content, 416 Range Not Satisfiable, and If-Range fallback.
 (def- test-range-serving () -> bool
@@ -118,22 +95,24 @@
                                 (equal (resp-hdr r-suf "content-range") "bytes 7-9/10")))
       (chk "serve-416-status" (fx= (wt/webresp-status r-416) 416))
       (chk "serve-416-content-range" (equal (resp-hdr r-416 "content-range") "bytes */10"))
-      (chk "serve-multi-fallback-200" (and (fx= (wt/webresp-status r-multi) 200)
-                                           (equal (resp-body-str r-multi) "0123456789")))
-      (chk "serve-if-range-match-206" (and (fx= (wt/webresp-status r-ir-ok) 206)
-                                           (equal (resp-body-str r-ir-ok) "012")))
-      (chk "serve-if-range-mismatch-200" (and (fx= (wt/webresp-status r-ir-bad) 200)
-                                              (equal (resp-body-str r-ir-bad) "0123456789")))
-      (chk "serve-if-range-weak-200" (and (fx= (wt/webresp-status r-ir-weak) 200)
-                                          (equal (resp-body-str r-ir-weak) "0123456789")))
-      (chk "serve-inverted-range-200" (and (fx= (wt/webresp-status r-inv) 200)
-                                           (equal (resp-body-str r-inv) "0123456789")))
+      (chk "serve-multi-fallback-200" (status-body-p r-multi 200 "0123456789"))
+      (chk "serve-if-range-match-206" (status-body-p r-ir-ok 206 "012"))
+      (chk "serve-if-range-mismatch-200" (status-body-p r-ir-bad 200 "0123456789"))
+      (chk "serve-if-range-weak-200" (status-body-p r-ir-weak 200 "0123456789"))
+      (chk "serve-inverted-range-200" (status-body-p r-inv 200 "0123456789"))
       (chk "serve-head-ignores-range-200" (fx= (wt/webresp-status r-head-rng) 200))
       (chk "serve-empty-suffix-200" (and (fx= (wt/webresp-status r-empty-suf) 200)
                                          (equal (resp-body-str r-empty-suf) "")
                                          (null (resp-hdr r-empty-suf "content-range"))))
       (chk "serve-empty-int-range-416" (and (fx= (wt/webresp-status r-empty-int) 416)
                                             (equal (resp-hdr r-empty-int "content-range") "bytes */0"))))))
+
+;; Check the raw HTML flag only after the expected status and representation headers.
+(def- br-html-p ((r wt/WebResp) (status i64)) -> bool
+  (and (fx= (wt/webresp-status r) status)
+       (equal (resp-hdr r "content-encoding") "br")
+       (equal (resp-hdr r "content-type") "text/html; charset=utf-8")
+       (wt/webresp-raw-html-unsafe r)))
 
 ;; 3. Pre-compressed br/gzip variant registration, qvalue negotiation, Vary, and distinct ETag tests.
 (def- test-compressed-negotiation () -> bool
@@ -195,14 +174,8 @@
                                    (equal (resp-hdr r-br-206 "content-encoding") "br")
                                    (equal (resp-hdr r-br-206 "content-range") "bytes 0-1/8")
                                    (equal (resp-body-str r-br-206) "BR")))
-      (chk "enc-br-html-200-raw-flag" (and (fx= (wt/webresp-status r-html-br-200) 200)
-                                           (equal (resp-hdr r-html-br-200 "content-encoding") "br")
-                                           (equal (resp-hdr r-html-br-200 "content-type") "text/html; charset=utf-8")
-                                           (wt/webresp-raw-html-unsafe r-html-br-200)))
-      (chk "enc-br-html-206-raw-flag" (and (fx= (wt/webresp-status r-html-br-206) 206)
-                                           (equal (resp-hdr r-html-br-206 "content-encoding") "br")
-                                           (equal (resp-hdr r-html-br-206 "content-type") "text/html; charset=utf-8")
-                                           (wt/webresp-raw-html-unsafe r-html-br-206))))))
+      (chk "enc-br-html-200-raw-flag" (br-html-p r-html-br-200 200))
+      (chk "enc-br-html-206-raw-flag" (br-html-p r-html-br-206 206)))))
 
 ;; Negotiated encoding for accept-enc against both br and gzip variants ("" for identity).
 (def- neg ((accept-enc str)) -> str
@@ -304,7 +277,7 @@
 
 ;; Run all Range and compression tests for web.static_bundle.
 (def main () -> i64
-  (if (and (test-parse-byte-range) (test-range-serving) (test-compressed-negotiation)
+  (if (and (test-parse-byte-range (byte-range-cases)) (test-range-serving) (test-compressed-negotiation)
            (test-w4-negotiation) (test-w4-range-etag))
     0
     1))

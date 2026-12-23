@@ -1,0 +1,53 @@
+;;; Deterministic fixture buffers and digest encoding shared by the SIMD suites.
+
+(module media_simd_helpers
+  (export rng-next make-rand-u8-loop make-rand-u8 u8->str to-hex-loop put-i64-le! fill-m1f-qzz)
+
+  ;; Deterministic PRNG (xorshift64*) for reproducible test buffers.
+  (def rng-next ((s i64)) -> i64
+    (let* ((a (fxxor s (fxshr s 12)))
+           (b (fxxor a (fxshl (fxand a 562949953421311) 11)))
+           (c (fxxor b (fxshr b 27))))
+      (fxand (fx+ (fx* c 2685821) 1) 1152921504606846975)))
+
+  ;; Fill a u8-vec of length n with deterministic pseudo-random bytes.
+  (def make-rand-u8-loop ((i i64) (n i64) (s i64) (v !u8-vec)) -> !u8-vec
+    (if (fx>= i n) v
+      (let ((ns (rng-next s)))
+        (make-rand-u8-loop (fx+ i 1) n ns (u8-vec-set v i (fxand ns 255))))))
+
+  ;; Allocate a deterministic pseudo-random u8-vec.
+  (def make-rand-u8 ((n i64) (seed i64)) -> u8-vec
+    (make-rand-u8-loop 0 n seed (u8-vec-make n 0)))
+
+  ;; Convert u8-vec to str for sha256 digesting.
+  (def- u8->str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+  ;; Convert u8-vec to str.
+  (def u8->str ((v u8-vec)) -> str
+    (let ((n (u8-vec-len v))) (u8->str-loop v 0 n (strbuf-new n))))
+
+  ;; Encode raw bytes string as lowercase hex string.
+  (def to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((b (byte s i)) (hi (fxshr b 4)) (lo (fxand b 15))
+             (c1 (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+             (c2 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
+             ((sb1 !strbuf) (strbuf-push-byte! sb c1)))
+        (to-hex-loop s (fx+ i 1) n (strbuf-push-byte! sb1 c2)))))
+
+  ;; Writes a 64-bit little-endian integer into affine u8-vec v at byte offset o.
+  (def put-i64-le! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
+    (let* (((v1 !u8-vec) (u8-vec-set-u32 v o (fxand x 4294967295))))
+      (u8-vec-set-u32 v1 (fx+ o 4) (fxand (fxshr x 32) 4294967295))))
+
+  ;; Packs canonical JPEG zigzag-to-natural permutation into qzz[128..191] with s16 quant qv at qzz[0..127].
+  (def fill-m1f-qzz ((v !u8-vec) (i i64) (qv i64)) -> u8-vec
+    (if (fx>= i 64) v
+      (let* ((zz (list 0 1 8 16 9 2 3 10 17 24 32 25 18 11 4 5 12 19 26 33 40 48 41 34 27 20 13 6 7 14 21 28
+                       35 42 49 56 57 50 43 36 29 22 15 23 30 37 44 51 58 59 52 45 38 31 39 46 53 60 61 54 47 55 62 63))
+             ((v1 !u8-vec) (u8-vec-set-u16 v (fxshl i 1) (fxand qv 65535)))
+             ((v2 !u8-vec) (u8-vec-set v1 (fx+ 128 i) (nth i zz))))
+        (fill-m1f-qzz v2 (fx+ i 1) qv)))))
