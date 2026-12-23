@@ -403,9 +403,9 @@
 ;; Runs the negative compile-time rejection matrix for the typed Alien-S frontend.
 (def xa-sys-t-typed-s-negative () !try
   (xa-sys-t-typed-s-reject
-    '((wrong-byte-type "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"
+    '((wrong-byte-type "(slice u8|f32|f64 [mut])"
         (def f ((a (slice i64))) -> i64 (return (at a 0))))
-      (scalars-have-no-length "Alien-S: expected a (slice u8) parameter"
+      (scalars-have-no-length "Alien-S: expected a (slice u8|f32|f64) parameter"
         (def f ((a i64)) -> i64 (return (len a))))
       (at-unchecked-on-scalar "Alien-S: expected a (slice u8) parameter"
         (def f ((a i64)) -> i64 (return (at-unchecked a 0))))
@@ -481,7 +481,7 @@
         (def f () -> i64 (let ((a i64 0)))))
       (let-in-expr "Alien-S: unsupported expression or wrong operand count"
         (def f () -> i64 (return (let ((a i64 1)) a))))
-      (let-non-i64-slice "Alien-S: expected (name i64 initializer)"
+      (let-non-i64-slice "Alien-S: slice let-binding initializer must be (slice-sub ...) or (bytes ...)"
         (def f ((a (slice u8))) -> i64 (let ((b (slice u8) a)) (return 0))))
       (let-bool-init "Alien-S: expected i64, got bool"
         (def f () -> i64 (let ((a i64 (= 0 0))) (return a))))
@@ -490,9 +490,9 @@
       (let-nonlist-bindings "Alien-S: unsupported statement or wrong operand count"
         (def f () -> i64 (let 42 (return 0))))
       ;; Mutable slice & put! negative tests
-      (put-readonly-slice "Alien-S: put! requires a (slice u8 mut) parameter"
+      (put-readonly-slice "Alien-S: requires a (slice u8 mut) binding"
         (def f ((a (slice u8))) -> i64 (put! a 0 1) (return 0)))
-      (put-scalar "Alien-S: put! requires a (slice u8 mut) parameter"
+      (put-scalar "Alien-S: requires a (slice u8 mut) binding"
         (def f ((a i64)) -> i64 (put! a 0 1) (return 0)))
       (set-mut-slice "Alien-S: slice parameters cannot be assigned"
         (def f ((a (slice u8 mut))) -> i64 (set! a 0) (return 0)))
@@ -500,13 +500,13 @@
         (def f ((a (slice u8 mut))) -> i64 (return (+ a 1))))
       (mut-slice-reserved-name "Alien-S: names beginning with xa-s- are reserved"
         (def f ((xa-s-out (slice u8 mut))) -> i64 (return 0)))
-      (put-shadowed-mut-slice "Alien-S: put! requires a (slice u8 mut) parameter"
+      (put-shadowed-mut-slice "Alien-S: requires a (slice u8 mut) binding"
         (def f ((a (slice u8 mut))) -> i64 (let ((a i64 0)) (put! a 0 1)) (return 0)))
-      (bad-slice-ro "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"
+      (bad-slice-ro "(slice u8|f32|f64 [mut])"
         (def f ((a (slice u8 ro))) -> i64 (return (len a))))
-      (bad-slice-i64-mut "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"
+      (bad-slice-i64-mut "(slice u8|f32|f64 [mut])"
         (def f ((a (slice i64 mut))) -> i64 (return (len a))))
-      (bad-slice-extra "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"
+      (bad-slice-extra "(slice u8|f32|f64 [mut])"
         (def f ((a (slice u8 mut extra))) -> i64 (return (len a))))
       (put-in-expr "Alien-S: unsupported expression or wrong operand count"
         (def f ((a (slice u8 mut))) -> i64 (return (put! a 0 1))))
@@ -518,7 +518,7 @@
         (def f ((a (slice u8 mut))) -> i64 (put! a (= 0 0) 1) (return 0)))
       (put-bool-val "Alien-S: expected i64, got bool"
         (def f ((a (slice u8 mut))) -> i64 (put! a 0 (= 0 0)) (return 0)))
-      (put-f64-val "Alien-S: expected an i64 expression"
+      (put-f64-val "Alien-S: expected i64, got f64"
         (def f ((a (slice u8 mut))) -> i64 (put! a 0 1.5) (return 0)))
       (forbidden-raw-put-stmt "Alien-S: unsupported statement or wrong operand count"
         (def f () -> i64 (xa-s-byte-put 0 1 0 0) (return 0)))

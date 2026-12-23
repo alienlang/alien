@@ -32,6 +32,36 @@
 (def xav-rt-with-allow-priv-isa ((rt-tbls list)) -> list
   (append rt-tbls (list 'allow-priv-isa)))
 
+;; True only for the explicit raw syscall verifier policy installed by the CLI.
+(def xav-rt-allow-syscall-p ((rt-tbls list)) -> bool
+  (and (xav-rt-strict-unpriv-p rt-tbls) (not (null (member 'allow-syscall rt-tbls)))))
+
+;; Read the x86-64 per-function flag after CLI and raw MIR gating.
+(def xav-rt-syscall-dataflow-p (rt-tbls) -> bool
+  (not (null (xav-rt-tbl rt-tbls 29 nil))))
+
+;; Keep syscall-specific dead-read checks out of functions that do not execute raw syscalls.
+(def xav-amir-fn-has-syscall-p (insts) -> bool
+  (and (pairp insts) (or (equal (car insts) '(53)) (xav-amir-fn-has-syscall-p (cdr insts)))))
+
+;; Mark RCX and R11 dead while defining RAX with the raw Linux return value.
+(def xav-amir-syscall-clobbers ((cd i64)) -> i64
+  (fxor (fxand cd -2052) 2050))
+
+;; Reject reads of the x86-64 syscall clobbers until each register is redefined.
+(def xav-amir-syscall-dead-read-p ((ins list) (rmask i64) (cd i64)) -> bool
+  (and (not (fx= (fxand rmask (fxand (xav-cd-dead cd) 2050)) 0))
+       (not (and (member (car ins) '(24 27 163)) (equal (xav-i1 ins) (xav-i2 ins))))))
+
+;; Refuse dead registers and private frame, thread-context, or label words as kernel inputs.
+(def xav-a64-syscall-arg-err ((st vec) (fn-name str) (idx i64)) -> str
+  (let ((sa (at st 25)))
+    (cond
+      ((not (fx= (fxand (at st 33) 319) 0)) (cat fn-name "@" (str idx) ": call-clobbered input to svc"))
+      ((not (fx= (fxand 319 (fxor (xav-a64-all-ptr-mask st) (fxor (fxand sa 1073741823) (fxshr sa 30)))) 0))
+       (cat fn-name "@" (str idx) ": frame, thread-context or static address passed to svc"))
+      (t ""))))
+
 ;; Return the `(canon-triple . minos-str)` pair attached to `rt-tbls` via `xav-rt-with-a64-target`, or nil.
 (def xav-rt-a64-target ((rt-tbls any)) -> (? (pair str str))
   (if (pairp rt-tbls)

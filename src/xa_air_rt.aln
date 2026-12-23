@@ -1350,6 +1350,7 @@
             (rty (nth 2 extra))
             (ops (xa-air-wproof-term-idxs vals nil)))
        (xa-air-rt-emit1 "cr_" rty "call.ext.raw" (cons (list 'imm-sym csym) (cons (xa-air-iop nfixed) ops)) st)))
+    ((equal kind 'raw-sys-expr) (xa-air-rt-emit1 "sy_" "i64" "l.sys" (xa-air-wproof-term-idxs vals nil) st))
     ((equal kind 'sys-expr)
      (let ((ops (xa-air-wproof-term-idxs vals nil)))
        (if (xa-air-rt-target-pal-sys-p (xa-air-rt-st-target st))
@@ -2167,6 +2168,7 @@
      (xa-air-rt-eval-args 'call-ext-raw-expr
        (list (xa-air-rt-lbl-str (nth 2 form)) (nth 3 form) (xa-air-rt-parse-ty (nth 1 form)))
        (cdr (cdr (cdr (cdr form)))) nil kstk st))
+    ((equal hd "xa-s-linux-syscall") (xa-air-rt-eval-args 'raw-sys-expr nil (cdr form) nil kstk st))
     ((equal hd "sys") (xa-air-rt-eval-args 'sys-expr (xa-air-rt-lbl-str (nth 1 form)) (cdr (cdr form)) nil kstk st))
     (t (xa-air-rt-step-expr-simd hd form kstk st))))
 

@@ -1,0 +1,174 @@
+#!/usr/bin/env alien-run
+;;; Wave S3-4: verified, zero-libc Linux syscalls on native x86-64 and QEMU AArch64.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Substitute architecture-specific syscall numbers without interpreting the source.
+(def- s3-number-source ((src str) (keys (list str)) (nums (list i64))) -> str
+  (if (null keys) src
+    (s3-number-source (s/replace-all src (car keys) (str (car nums))) (cdr keys) (cdr nums))))
+
+;; Generate a self-contained ELF entry with Linux syscall numbers for the chosen ABI.
+(def- s3-source ((a64 bool)) -> str
+  (let ((nums (if a64 '(172 113 222 63 56 68 67 80 57 98 64 215 93) '(39 228 9 0 257 18 17 5 3 202 1 11 60))))
+    (s3-number-source
+      (cat "(def s3_ptr ((nr u64) (fd u64) (buf (ptr u8 mut))) -> i64 (return (linux-syscall nr fd buf 4)))\n"
+        "(def- s3_pid () -> i64 (return (linux-syscall @0)))\n"
+        "(def s3_entry () -> i64\n"
+        "  (let* ((p0 i64 (call-leaf s3_pid)) (p1 i64 (linux-syscall @0)) (p2 i64 (linux-syscall @0))\n"
+        "         (p3 i64 (linux-syscall @0)) (p4 i64 (linux-syscall @0)) (p5 i64 (linux-syscall @0))\n"
+        "         (mem i64 (linux-syscall @2 0 4096 3 34 -1 0)) (pid i64 (linux-syscall @0)))\n"
+        "    (if (or (<= pid 0) (!= p0 pid) (!= p1 pid) (!= p2 pid) (!= p3 pid) (!= p4 pid) (!= p5 pid))\n"
+        "      (return (linux-syscall @c 1)))\n"
+        "    (if (<= mem 0) (return (linux-syscall @c 2)))\n"
+        "    (if (!= (linux-syscall @1 1 (+ mem 1024)) 0) (return (linux-syscall @c 3)))\n"
+        "    (if (<= (linux-syscall @3 0 mem 511) 0) (return (linux-syscall @c 4)))\n"
+        "    (if (!= (linux-syscall @4 -100 mem 0 0) -2) (return (linux-syscall @c 5)))\n"
+        "    (let ((fd i64 (linux-syscall @4 -100 mem 194 384)))\n"
+        "      (if (< fd 0) (return (linux-syscall @c 6)))\n"
+        "      (if (!= (linux-syscall @5 fd mem 4 7) 4) (return (linux-syscall @c 7)))\n"
+        "      (if (!= (linux-syscall @6 fd (+ mem 512) 4 7) 4) (return (linux-syscall @c 8)))\n"
+        "      (if (!= (linux-syscall @7 fd (+ mem 1536)) 0) (return (linux-syscall @c 9)))\n"
+        "      (if (!= (linux-syscall @8 fd) 0) (return (linux-syscall @c 10))))\n"
+        "    (if (!= (linux-syscall @9 (+ mem 2048) 1 1) 0) (return (linux-syscall @c 11)))\n"
+        "    (if (!= (linux-syscall @a 1 (+ mem 512) 4) 4) (return (linux-syscall @c 12)))\n"
+        "    (if (!= (linux-syscall @b mem 4096) 0) (return (linux-syscall @c 13)))\n"
+        "    (return (linux-syscall @c 0))))\n")
+      '("@0" "@1" "@2" "@3" "@4" "@5" "@6" "@7" "@8" "@9" "@a" "@b" "@c") nums)))
+
+;; Assert process success and return stdout for byte-precise checks.
+(def- s3-ok ((label str) (argv (list str)) (input str)) -> str (!io !exec)
+  (let ((r (sys-exec argv input)))
+    (if (fx= (at r 0) 0)
+      (progn (print (cat "[PASS] " label)) (at r 1))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; Require the intended policy diagnostic, not an unrelated parser or I/O failure.
+(def- s3-fail ((label str) (needle str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (msg (cat (at r 1) (at r 2))))
+    (if (and (not (fx= (at r 0) 0)) (s/contains msg needle))
+      (progn (print (cat "[PASS] " label)) t)
+      (error (cat "[FAIL] " label ": expected rejection containing " needle ": " msg)))))
+
+;; Construct argv for the independent verifier, not the compiler's internal audit.
+(def- s3-irv ((mir str) (target str) (allow bool)) -> (list str)
+  (append (list "build/alien-ir-verify" "--air-file" mir "--strict-unpriv" "--target" target)
+    (if allow (list "--allow-syscall") nil)))
+
+;; Mutate one actual emitted MIR instruction or leaf attribute and verify fail-closed handling.
+(def- s3-mutant ((mir str) (target str) (tag str) (from str) (to str) (needle str)) -> bool (!fs !fs-ro !io !exec)
+  (let* ((mut (cat mir "." tag)) (orig (read-file mir)) (text (s/replace-all orig from to)))
+    (if (equal orig text) (error (cat "missing MIR mutation site: " from)) nil)
+    (write-file mut text)
+    (s3-fail tag needle (s3-irv mut target t))))
+
+;; Exercise dangerous instruction forms after first proving the unmodified dump passes.
+(def- s3-mir-negatives ((mir str) (target str) (a64 bool)) -> bool (!fs !fs-ro !io !exec)
+  (s3-ok (cat target " explicit independent opt-in") (s3-irv mir target t) "")
+  (s3-fail (cat target " plain strict rejects syscall") (if a64 "svc" "forbidden raw syscall") (s3-irv mir target nil))
+  (if a64
+    (progn
+      (s3-fail "Apple bare-metal MIR" "supported Linux" (s3-irv mir "aarch64-apple-none" t))
+      (s3-fail "Apple Darwin MIR" "supported Linux" (s3-irv mir "aarch64-apple-darwin" t))
+      (s3-fail "Apple iOS MIR" "supported Linux" (s3-irv mir "aarch64-apple-ios" t))
+      (s3-mutant mir target "svc #1" "(svc 0)" "(svc 1)" "only svc #0")
+      (s3-mutant mir target "AArch64 frame passed to svc" "(svc 0)" "(add-i 0 31 0) (svc 0)" "address passed to svc")
+      (s3-mutant mir target "x28 write with svc" "(svc 0)" "(mov-rr 28 0) (svc 0)" "no-TC")
+      (s3-mutant mir target "x18 write with svc" "(svc 0)" "(mov-rr 18 0) (svc 0)" "x18"))
+    (progn
+      (s3-fail "Wasm target MIR" "invalid --target" (s3-irv mir "wasm32-none" t))
+      (s3-fail "Win64 target MIR" "invalid --target" (s3-irv mir "x86-64-windows" t))
+      (s3-mutant mir target "live rcx across syscall" "(53)" "(53) (1 0 1)" "clobbered rcx/r11")
+      (s3-mutant mir target "live r11 across syscall" "(53)" "(53) (1 0 11)" "clobbered rcx/r11")
+      (s3-mutant mir target "x86-64 frame passed to syscall" "(53)" "(14 7 4 0) (53)" "frame-derived address passed to syscall")
+      (s3-mutant mir target "gs write with syscall" "(53)" "(71 8 0) (53)" "no-TC")))
+  (s3-mutant mir target (cat target " ISR MIR") " 0 t\n(" " 0 isr\n(" (if a64 "svc" "forbidden raw syscall")))
+
+;; Build verified object and standalone ELF, then exercise the Linux ABI without a C harness.
+(def- s3-opt ((dir str) (src str) (target str) (opt str) (runner (list str)) (live bool)) -> bool (!fs !fs-ro !io !exec)
+  (let* ((name (cat target " " opt)) (base (cat dir "/" target opt)) (obj (cat base ".o"))
+         (exe (cat base ".elf")) (mir (cat base ".mir")) (data (cat base ".file")))
+    (s3-ok (cat name " --verify-ir")
+      (list "build/alien" "--target" target "--allow-syscall" "--verify-ir" opt "--file" src
+        "--out-obj" obj "--out-elf" exe "--entry" "s3_entry" "--emit-mir" mir) "")
+    (if (not (equal (s/trim (s3-ok (cat name " nm -u") (list "nm" "-u" obj) "")) ""))
+      (error (cat name " has an undefined symbol")) nil)
+    (if live
+      (progn
+        (if (sh/chmod "+x" exe) nil (error (cat "could not make executable: " exe)))
+        (let ((out (s3-ok (cat name " Linux getpid/clock/file/mmap/futex/ENOENT") (append runner (list exe)) data)))
+          (if (equal out (sub data 0 4)) nil (error (cat name ": pread did not match pwrite"))))
+        (let ((bytes (read-file data)))
+          (if (and (fx= (len bytes) 11) (equal (sub bytes 7 11) (sub data 0 4))) nil
+            (error (cat name ": pwrite offset or file contents incorrect"))))) nil)
+    (if (equal opt "-O1") (s3-mir-negatives mir target (equal target "aarch64-none")) t)))
+
+;; Check each disallowed platform against the same valid source and explicit opt-in.
+(def- s3-reject-targets ((bare (list str)) (targets (list str))) -> bool (!io !exec)
+  (if (null targets) t
+    (let ((target (car targets)))
+      (s3-fail (cat target " denies opt-in") (if (equal target "x86-64-windows") "--alien-s is not supported" "--allow-syscall")
+        (append bare (list "--alien-s" "--allow-syscall" "--target" target)))
+      (s3-reject-targets bare (cdr targets)))))
+
+;; Pin the target, arity, number, and argument gates at source level.
+(def- s3-source-negatives ((dir str)) -> bool (!fs !io !exec)
+  (let* ((src (cat dir "/neg.aln")) (out (cat dir "/neg.o"))
+         (bare (list "build/alien" "--file" src "--out-obj" out)))
+    (write-file src "(def sys_leaf () -> i64 (return (linux-syscall 39)))\n")
+    (s3-fail "compile without opt-in" "--allow-syscall" (append bare '("--target" "x86-64-none")))
+    (s3-reject-targets bare '("aarch64-apple-none" "aarch64-apple-darwin" "wasm32-none" "x86-64-windows" "x86-64-linux-android"))
+    (s3-fail "Lean extraction rejects the raw form" "linux-syscall" (list "build/alien-lean" "--alien-s" "--file" src))
+    (let ((cmd (append bare '("--target" "x86-64-none" "--allow-syscall"))))
+      (write-file src "(def sys_leaf () -> i64 (attrs isr) (return (linux-syscall 39)))\n")
+      (s3-fail "ISR source" "isr" cmd)
+      (write-file src "(def sys_leaf () -> i64 (return (linux-syscall 39 1 2 3 4 5 6 7)))\n")
+      (s3-fail "too many arguments" "linux-syscall" cmd)
+      (write-file src "(def sys_leaf ((p (ptr u8))) -> i64 (return (linux-syscall p)))\n")
+      (s3-fail "pointer is not a syscall number" "pointer isn't a scalar" cmd)
+      (write-file src "(def sys_leaf ((s (slice u8))) -> i64 (return (linux-syscall 39 s)))\n")
+      (s3-fail "slice is not a syscall argument" "slice isn't a scalar" cmd))))
+
+;; Run the two native ABIs under the same optimization matrix.
+(def- s3-run-opts ((dir str) (xs str) (as str) (qemu (? str)) (opts (list str))) -> bool (!fs !fs-ro !io !exec)
+  (if (null opts) t
+    (progn
+      (s3-opt dir xs "x86-64-none" (car opts) nil t)
+      (s3-opt dir as "aarch64-none" (car opts) (if (stringp qemu) (list qemu) nil) (stringp qemu))
+      (s3-run-opts dir xs as qemu (cdr opts)))))
+
+;; Confirm that each hosted Linux ABI accepts and verifies the same leaf forms.
+(def- s3-hosted ((dir str) (xs str) (as str) (targets (list str))) -> bool (!io !exec)
+  (if (null targets) t
+    (let ((target (car targets)))
+      (s3-ok (cat target " hosted opt-in")
+        (list "build/alien" "--alien-s" "--target" target "--allow-syscall" "--verify-ir"
+          "--file" (if (equal target "x86-64-linux") xs as) "--out-obj" (cat dir "/hosted.o")) "")
+      (s3-hosted dir xs as (cdr targets)))))
+
+;; A privileged AIR module still needs the specific numeric-syscall capability attribute.
+(def- s3-air-gate ((dir str)) -> bool (!fs !io !exec)
+  (let ((air (cat dir "/missing-raw-cap.air")))
+    (write-file air "(air-module m (attrs privileged) (func f () -> (i64) (block entry () (= (r i64) (l.sys (i 39))) (ret r))))\n")
+    (let ((out (s3-ok "invoke privileged AIR verifier" (list "build/alien-compiler" "--call" "xa-air-verify-str-priv" "--file-arg" air) "")))
+      (if (and (s/contains out "(nil ") (s/contains out "numeric i64 requires (allow-raw-sys t)"))
+        (progn (print "[PASS] privileged AIR without raw-sys capability rejects numeric l.sys") t)
+        (error (cat "[FAIL] AIR syscall capability: " out))))))
+
+;; Run all optimization levels for each ELF64 ABI and compile the hosted allowlist.
+(def- s3-suite ((dir str) (qemu (? str))) -> i64 (!fs !fs-ro !io !exec)
+  (let ((xs (cat dir "/x86.aln")) (as (cat dir "/arm.aln")))
+    (write-file xs (s3-source nil))
+    (write-file as (s3-source t))
+    (s3-run-opts dir xs as qemu '("-O1" "-O2" "-Os"))
+    (s3-hosted dir xs as '("x86-64-linux" "aarch64-linux" "aarch64-linux-android"))
+    (s3-source-negatives dir)
+    (s3-air-gate dir)
+    0))
+
+;; Keep filesystem state isolated; QEMU absence only skips AArch64 execution.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu) (print "[SKIP] qemu-aarch64 not found; AArch64 live syscall execution") nil)
+    (sh/with-temp-dir "alien-s-s3-syscall" (lambda ((dir str)) (s3-suite dir qemu)))))

@@ -2281,10 +2281,23 @@
       (error (cat "Alien-S: reserved leaf name " nm))
       nm)))
 
+;; Require an explicit native Linux ABI target before enabling raw syscalls.
+(def xa-fs-validate-allow-syscall (allow-sys td)
+  (cond
+    ((null allow-sys) nil)
+    ((xa-air-rt-in-list-p (xa-tgt-name td) '("x86-64-linux" "x86-64-none" "aarch64-linux" "aarch64-none" "aarch64-linux-android")) t)
+    (t (error "freestanding: --allow-syscall requires a supported Linux or ELF64 *-none target"))))
+
+;; Set the compiler-generated AIR module permission; source declarations cannot set it.
+(def xa-fs-mark-allow-syscall (m allow-sys)
+  (if (null allow-sys) m
+    (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-mod-funcs m)
+      (cons '("allow-raw-sys" t) (xa-air-mod-attrs m)))))
+
 ;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, volatile wipe, or atomic synchronization.
 (def- xa-air-rt-s-io-op-p (op)
   (or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq) (eq op 'secure-wipe!)
-      (eq op 'mmio-load-u8) (eq op 'mmio-load-u16)
+      (eq op 'linux-syscall) (eq op 'mmio-load-u8) (eq op 'mmio-load-u16)
       (eq op 'mmio-load-u32) (eq op 'mmio-load-u64) (eq op 'mmio-put-u8!) (eq op 'mmio-put-u16!)
       (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!) (eq op 'atomic-load-acq-u64) (eq op 'atomic-store-rel-u64!)
       (eq op 'atomic-cas-u64!) (eq op 'atomic-xadd-u64!) (eq op 'atomic-load-acq-u32) (eq op 'atomic-store-rel-u32!)

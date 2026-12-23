@@ -358,6 +358,23 @@
 (def- xav-bopts-fpx-p (bopts) -> bool
   (or (eq bopts t) (and (fixnump bopts) (not (fx= (fxand bopts 1) 0)))))
 
+;; Analysis 1 checks of one MIR function entry: bind its entry label, verify its stack guard and operand bounds.
+(def xav-amir-fn-bounds-err (fent ll (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) (bopts i64))
+  (let ((flen (if (pairp fent) (xav-list-len fent) -1)))
+    (if (not (or (fx= flen 5) (fx= flen 6)))
+      "malformed AIR MIR function entry"
+      (let* ((fn-name (str (nth 0 fent))) (tot-bytes (nth 2 fent)) (insts (nth 4 fent))
+             (mode (nth 3 fent)) (fopts (if (eq mode t) bopts (fxand bopts -5)))
+             (req-frame (if (and (numberp tot-bytes) (not (f64p tot-bytes)) (> tot-bytes 0)) (+ tot-bytes 16) 0)))
+        (cond
+          ((or (not (pairp insts)) (not (pairp (car insts))) (not (eq (car (car insts)) 0))
+               (not (pairp (cdr (car insts))))
+               (not (equal (xav-lbl-key (xav-i1 (car insts))) (xav-lbl-key fn-name))))
+           (cat fn-name ": AIR MIR function must start with (0 fn-lbl)"))
+          ((and (null mode) (not (xav-amir-has-guard-p insts req-frame)))
+           (cat fn-name ": missing entry stack guard (gs:[504])"))
+          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p fopts (apply vec insts))))))))
+
 ;; True when x86-64 bounds-option value `bopts` enables the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv`.
 (def- xav-bopts-priv-p (bopts) -> bool
   (and (fixnump bopts) (not (fx= (fxand bopts 2) 0))))
@@ -544,7 +561,7 @@
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid xor-rr32 operands")))
           (53
-           (if strict-p
+           (if (and strict-p (fx= (fxand bopts 4) 0))
              (cat fn-name "@" (str idx) ": forbidden raw syscall under --strict-unpriv")
              (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))
           ((227 228 229 230 231 232 233 234 235 236 237)

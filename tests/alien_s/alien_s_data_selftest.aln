@@ -54,12 +54,15 @@
 (def xa-data-s-native-forms (name target)
   (let* ((rs (xa-air-rt-w1d-routines))
          (form (xa-data-s-find-routine name rs)))
-    (if (and (equal target "x86-64") (equal name "rt_w1d_eq_bytes_raw"))
-      (list form
-            (xa-data-s-find-routine "rt_w1x_eq_bytes" rs)
-            (xa-data-s-find-routine "rt_w1x_eq_bytes_avx" rs)
-            (xa-data-s-find-routine "rt_w1x_eq_bytes_avx_val" rs))
-      (list form))))
+    (cond
+      ((and (equal target "x86-64") (equal name "rt_w1d_eq_bytes_raw"))
+       (list form
+             (xa-data-s-find-routine "rt_w1x_eq_bytes" rs)
+             (xa-data-s-find-routine "rt_w1x_eq_bytes_avx" rs)
+             (xa-data-s-find-routine "rt_w1x_eq_bytes_avx_val" rs)))
+      ((and (equal target "x86-64") (equal name "rt_w1d_cmp_bytes"))
+       (list form (xa-data-s-find-routine "rt_w1x_cmp_bytes_avx" rs)))
+      (t (list form)))))
 
 ;; Map a numeric local label ID to its canonical order-of-first-appearance ID.
 (def xa-data-s-norm-lbl (id tbl next)
@@ -388,15 +391,16 @@
       (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c1) t)
       (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c2)
            (xa-data-s-in-list-p "rt_w1d_slice_eq_full" c2)
-           (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c2-full)
+           (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c2-full)
            (xa-data-s-in-list-p "rt_w1d_sb_charge" c2-full)
-           (null c2-val-a64) t)
-      (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c3)
+           (or (null c2-val-a64) (equal c2-val-a64 '("rt_val_t"))) t)
+      (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c3)
            (xa-data-s-in-list-p "rt_w1d_sb_charge" c3) t)
       (and (xa-data-s-in-list-p "rt_w1d_string_eq_at_full" c4-x64)
+           (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c4-x64)
            (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c4-a64)
            (xa-data-s-in-list-p "rt_w1d_string_eq_at_full" c4-a64)
-           (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c4-full)
+           (xa-data-s-in-list-p "rt_w1d_eq_bytes_val" c4-full)
            (xa-data-s-in-list-p "rt_w1d_sb_charge" c4-full) t)
       (and (xa-data-s-in-list-p "rt_w1d_find_byte_words" c5)
            (xa-data-s-in-list-p "rt_w1d_u8_vec_find_full" c5)
@@ -412,8 +416,9 @@
     (xa-data-s-check-leaf "rt_w1d_eq_bytes_raw" (xa-data-s-ref-eq-bytes-raw) 4 "aarch64")
     (xa-data-s-check-leaf "rt_w1d_find_byte_raw" (xa-data-s-ref-find-byte-raw) 4 "x86-64")
     (xa-data-s-check-leaf "rt_w1d_find_byte_raw" (xa-data-s-ref-find-byte-raw) 4 "aarch64")
-    (xa-data-s-check-leaf "rt_w1d_cmp_bytes" (xa-data-s-ref-cmp-bytes) 4 "x86-64")
-    (xa-data-s-check-leaf "rt_w1d_cmp_bytes" (xa-data-s-ref-cmp-bytes) 4 "aarch64")
+    ;; The scalar oracle checks the portable body; live native cases exercise the SIMD wrappers.
+    (xa-data-s-check-leaf-form (xa-air-rt-w1d-cmp-bytes-portable) "rt_w1d_cmp_bytes" (xa-data-s-ref-cmp-bytes) 4 "x86-64")
+    (xa-data-s-check-leaf-form (xa-air-rt-w1d-cmp-bytes-portable) "rt_w1d_cmp_bytes" (xa-data-s-ref-cmp-bytes) 4 "aarch64")
     (xa-data-s-check-callers)))
 
 ;; Compile a single runtime routine from `full-mod` (using `full-mod`'s effect summaries) and return its IR list.
@@ -458,6 +463,7 @@
     (list 0 "buf_b") (list 48 (bytes-concat (list (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 255))))
     (list 0 "buf_c") (list 48 (bytes-concat (list (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 127))))
     (list 50) (list 0 "rt_has_avx2_fma") (list 49 8)
+    (list 50) (list 0 "rt_has_avx512vl_dq") (list 49 8)
     (list 50) (list 0 "rt_val_t") (list 49 8)
     (list 50) (list 0 "test_tc") (list 49 512)))
 
@@ -557,6 +563,7 @@
       (list 0 "buf_xc") (list 48 (xa-data-s-bytes (xa-data-s-set-nth xa 16 214 0 nil) nil))
       (list 0 "buf_xd") (list 48 (xa-data-s-bytes (xa-data-s-set-nth xa 39 99 0 nil) nil))
       (list 50) (list 0 "rt_has_avx2_fma") (list 49 8)
+      (list 50) (list 0 "rt_has_avx512vl_dq") (list 49 8)
       (list 50) (list 0 "rt_val_t") (list 49 8)
       (list 50) (list 0 "test_tc") (list 49 512))))
 
