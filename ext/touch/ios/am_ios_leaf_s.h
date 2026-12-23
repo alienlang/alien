@@ -58,6 +58,18 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_amef_next(const uint8_t *b_base, int64_t b
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_measure_pack(double w, double h, double line_h, int64_t max_lines,
                                                     int64_t max_w);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_photo_key(const uint8_t *k_base, int64_t k_len);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_ui_enum(int64_t sel, int64_t x);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_text_rev(int64_t text_rev, int64_t local_rev, int64_t len);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_a11y_role(const uint8_t *s_base, int64_t s_len);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_a11y_traits(int64_t cur, int64_t mask, int64_t hdr, int64_t sel, int64_t mode);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_deep_link(const uint8_t *r_base, int64_t r_len);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_pres_layout(int64_t kind, double *io);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_frame(int64_t id, double *io);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_hero_geom(const float *hr, double *out);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_cost(double w, double h, double scale);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_q4_vec(const double *in, uint32_t *out, int64_t n);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_scroll_sample(int64_t *st);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_rgba_unit(int64_t rgba, double *out);
 #ifdef __cplusplus
 }
 #endif
