@@ -145,6 +145,9 @@ extern int64_t os_as_pg_info_why(int64_t fx_graph_ok, int64_t fx_os_bytes, int64
 #ifndef ALIEN_ML_HAVE_W8C_DIST_LEAVES
 #error "ext/ml/rt_dist_oneshot.h requires -DALIEN_ML_HAVE_W8C_DIST_LEAVES and rt_w8c_dist_leaves_{a,b,c}.o"
 #endif
+#ifndef ALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES
+#error "ext/ml/rt_dist_oneshot.h requires -DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES + rt_w11_dist_graph_leaves.o"
+#endif
 
 typedef struct { int64_t verb_id, pg_id, a0, a1, a2, a3; } W8cVerbCmd;
 typedef struct { int64_t ready, bytes, transport, use_chan_reason, twoshot_bytes, mc_bytes; } W8cOsPgInfo;
@@ -166,6 +169,13 @@ extern int64_t w8c_os_resolve_caps(int64_t sym_mask, int64_t env_mask);
 extern int64_t w8c_os_setup_init_chan(uint8_t *c, int64_t cn, int64_t gen, int64_t w_rank, int64_t bytes);
 extern int64_t w8c_os_setup_verdict(int64_t tr, int64_t all1, int64_t every);
 extern int64_t w8c_os_pg_info_pack(const uint8_t *c, int64_t cn, int64_t close_gen, int64_t fx_os_b, uint8_t *out, int64_t on);
+_Static_assert(RT_OS_READY == 1 && RT_MAX_DIST_GROUPS == 16, "W11 oneshot ABI");
+extern int64_t w11_dg_os_chan_ready(int64_t, int64_t, int64_t, int64_t, int64_t),
+    w11_dg_os_ready_count(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t), w11_dg_os_errname_id(int64_t),
+    w11_dg_os_mm_gran(int64_t, int64_t, int64_t, int64_t, int64_t),
+    w11_dg_os_mm_sockaddr_fill(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t), w11_dg_os_free_flags(int64_t),
+    w11_dg_os_try_verb_bounds(int64_t, int64_t, uint8_t *, int64_t), w11_dg_os_shm_name_basic_ok(const uint8_t *, int64_t),
+    w11_dg_os_p2p_pref_cache(int64_t, int64_t, int64_t, int64_t), w11_dg_os_open_host_ok(int64_t, int64_t, int64_t);
 
 typedef struct { char reserved[64]; } RtCuIpcMemHandle;
 typedef unsigned long long RtCuMemHandle;
@@ -353,13 +363,12 @@ static bool rt_os_prefer_p2p_query(RtState *st) {
            fn_p2p(&atomic, 3, d0, d1) == CUDA_SUCCESS && atomic != 0;
 }
 
-/* Cached once per device so eager all-reduces do not re-query the driver on every call. */
 static bool rt_os_prefer_p2p(RtState *st) {
-    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock || !st->cu.dl_handle) return false;
-    if (g_osg.p2p_pref != 0 && g_osg.p2p_pref_dev == st->cu.dev) return g_osg.p2p_pref == 2;
+    bool ok = st && st->is_cuda && st->cu.loaded && !st->cu.is_mock && st->cu.dl_handle;
+    int64_t c = w11_dg_os_p2p_pref_cache(ok ? 1 : 0, g_osg.p2p_pref, (int64_t)g_osg.p2p_pref_dev, st ? (int64_t)st->cu.dev : 0);
+    if (c != 2) return c == 1;
     bool r = rt_os_prefer_p2p_query(st);
-    g_osg.p2p_pref = r ? 2 : 1;
-    g_osg.p2p_pref_dev = st->cu.dev;
+    g_osg.p2p_pref = r ? 2 : 1; g_osg.p2p_pref_dev = st->cu.dev;
     return r;
 }
 
@@ -388,7 +397,7 @@ static bool rt_dist_shm_fstat_ok(int fd, size_t expected_bytes, bool check_sz) {
 }
 
 static bool rt_dist_shm_name_basic_ok(const char *name) {
-    return name && name[0] == '/' && name[1] != '\0' && strchr(name + 1, '/') == NULL;
+    return name && w11_dg_os_shm_name_basic_ok((const uint8_t *)name, (int64_t)strlen(name)) != 0;
 }
 
 /* Opens an existing POSIX SHM object without following symlinks and verifies regular file, UID, mode 0600, and size. */
@@ -608,10 +617,10 @@ static bool rt_os_load_module(RtState *st) {
 #endif
 }
 
-/* Does this rank's group-pg override still apply (it is reset when the group is re-created)? */
 static bool rt_os_override(const RtDistGroup *pg) {
     int id = pg->pg_id;
-    return id >= 0 && id < RT_MAX_DIST_GROUPS && g_os_req_gen[id] == g_dist_close_gen[id] + 1u;
+    return w11_dg_os_chan_ready(1, id, 0, (id >= 0 && id < RT_MAX_DIST_GROUPS) ? (int64_t)g_os_req_gen[id] : 0,
+                                (id >= 0 && id < RT_MAX_DIST_GROUPS) ? (int64_t)g_dist_close_gen[id] : 0) != 0;
 }
 
 /* This rank's configured threshold for pg (env / DIST_ONESHOT), without loading anything. */
@@ -660,12 +669,11 @@ static uint64_t rt_os_host(RtState *st) {
     return g_osg.enabled ? g_osg.host_id : 0;
 }
 
-/* The live, ready channel of pg (NULL otherwise). */
 static RtOsChan *rt_os_chan(const RtDistGroup *pg) {
-    if (!pg || pg->pg_id < 0 || pg->pg_id >= RT_MAX_DIST_GROUPS) return NULL;
-    RtOsChan *c = &g_os[pg->pg_id];
-    if (c->state != RT_OS_READY || c->gen != g_dist_close_gen[pg->pg_id]) return NULL;
-    return c;
+    int id = pg ? pg->pg_id : -1;
+    return (id >= 0 && id < RT_MAX_DIST_GROUPS &&
+            w11_dg_os_chan_ready(0, id, g_os[id].state, (int64_t)g_os[id].gen, (int64_t)g_dist_close_gen[id]))
+        ? &g_os[id] : NULL;
 }
 
 static volatile uint32_t *rt_os_hwords(const RtOsChan *c) {
@@ -708,10 +716,14 @@ static void rt_os_release_host_only(RtOsChan *c, bool cap_blocked) {
     if (c->hctl && cap_blocked) (void)rt_cublas_defer_stuck_handle(c->hctl);
 }
 
-/* Releases every resource of c (the caller made sure nothing can still run on it). */
+static inline int64_t rt_os_st_flags(const RtState *st) {
+    return st ? (1 | (st->is_cuda ? 2 : 0) | (st->cu.loaded ? 4 : 0) | (st->poisoned ? 8 : 0) |
+                 (st->cu.is_capturing ? 16 : 0) | (st->cu.capture_stuck ? 32 : 0)) : 0;
+}
+
 static void rt_os_free(RtState *st, RtOsChan *c) {
-    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
-    bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
+    int64_t ff = w11_dg_os_free_flags(rt_os_st_flags(st));
+    bool cap_blocked = (ff & 1) != 0, cuda_ok = (ff & 2) != 0;
     for (int q = 0; q < RT_OS_MAX_WORLD; ++q) {
         if (c->peer[q] && cuda_ok && g_osg.cuIpcCloseMemHandle) (void)g_osg.cuIpcCloseMemHandle(c->peer[q]);
         c->peer[q] = 0;
@@ -900,7 +912,7 @@ static bool rt_os_open(RtOsChan *c, uint32_t t, const RtOsRec *all, int rank) {
             c->shm_map = m;
             uint64_t tok = 0;
             memcpy(&tok, (uint8_t *)c->shm_map + c->nonce_off, sizeof(tok));
-            if (tok == 0 || tok != all[0].nonce) return false;
+            if (!w11_dg_os_open_host_ok(rank, (int64_t)tok, (int64_t)all[0].nonce)) return false;
         }
         if (!c->shm_map || g_osg.cuMemHostRegister(c->shm_map, c->shm_bytes, 0x1u | 0x2u) != CUDA_SUCCESS) return false;
         c->shm_reg = true;
@@ -967,34 +979,23 @@ static size_t rt_os_align_sz(size_t n, size_t g) {
 static socklen_t rt_os_mm_init_sockaddr(struct sockaddr_un *sa, const char *sname) {
     memset(sa, 0, sizeof(*sa));
     sa->sun_family = AF_UNIX;
-    sa->sun_path[0] = '\0'; /* abstract namespace: zero filesystem files */
-    size_t slen = strlen(sname);
-    if (slen == 0 || slen >= sizeof(sa->sun_path) - 1) return 0;
-    memcpy(sa->sun_path + 1, sname, slen);
-    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + slen);
+    return (socklen_t)w11_dg_os_mm_sockaddr_fill((const uint8_t *)sname, (int64_t)strlen(sname),
+                                                 (uint8_t *)sa->sun_path, (int64_t)sizeof(sa->sun_path),
+                                                 (int64_t)offsetof(struct sockaddr_un, sun_path));
 }
 
 static RtCuMemAllocProp rt_os_mm_alloc_prop(CUdevice dev, uint32_t ht) {
-    RtCuMemAllocProp ap = {0};
-    ap.type = 1;
-    ap.requestedHandleTypes = (int)ht;
-    ap.location.type = 1;
-    ap.location.id = (int)dev;
-    return ap;
+    return (RtCuMemAllocProp){ .type = 1, .requestedHandleTypes = (int)ht, .location = { .type = 1, .id = (int)dev } };
 }
 
 static size_t rt_os_mm_query_gran(CUdevice dev, int W, size_t bytes, uint32_t ht, size_t def_gran) {
     RtCuMulticastProp mp = { (unsigned int)W, bytes, (unsigned long long)ht, 0 };
     size_t g_min = 0, g_mem = 0;
-    /* Use CU_MULTICAST_GRANULARITY_MINIMUM (0) and CU_MEM_ALLOC_GRANULARITY_MINIMUM (0) to avoid multi-100 MiB bloat. */
-    if (g_osg.cuMulticastGetGranularity(&g_min, &mp, 0) != CUDA_SUCCESS || g_min == 0) {
-        if (def_gran == 0) return 0;
-        g_min = 0;
-    }
+    bool min_ok = g_osg.cuMulticastGetGranularity(&g_min, &mp, 0) == CUDA_SUCCESS && g_min > 0;
+    if (!min_ok && def_gran == 0) return 0;
     RtCuMemAllocProp ap = rt_os_mm_alloc_prop(dev, ht);
-    if (g_osg.cuMemGetAllocationGranularity(&g_mem, &ap, 0) != CUDA_SUCCESS || g_mem == 0) g_mem = g_min;
-    size_t gran = g_min > g_mem ? g_min : g_mem;
-    return gran > 0 ? gran : def_gran;
+    bool mem_ok = g_osg.cuMemGetAllocationGranularity(&g_mem, &ap, 0) == CUDA_SUCCESS && g_mem > 0;
+    return (size_t)w11_dg_os_mm_gran((int64_t)g_min, (int64_t)g_mem, (int64_t)def_gran, min_ok ? 1 : 0, mem_ok ? 1 : 0);
 }
 
 static bool rt_os_mm_import_add(RtState *st, RtOsChan *c, void *hptr, int ht) {
@@ -1332,45 +1333,26 @@ static bool rt_os_after_exchange(RtState *st, RtDistGroup *pg, int op_code, char
     return true;
 }
 
-/* Block count of a one-shot launch: a pure function of (bytes, transport), identical on every rank. */
-static unsigned rt_os_blocks(uint32_t transport, size_t bytes) {
-    return (unsigned)os_as_blocks((int64_t)transport, (int64_t)bytes);
-}
+static unsigned rt_os_blocks(uint32_t t, size_t bytes) { return (unsigned)os_as_blocks((int64_t)t, (int64_t)bytes); }
 
-/* True iff a captured all-reduce of (bytes, dtype, op) takes the one-shot / multimem kernel on this group.
- * Agreed inputs only (channel state, threshold, the verified record); pointer alignment is always 256 B. */
-static RtOsChan *rt_os_eligible(const RtDistGroup *pg, size_t bytes, int alien_dtype, int red_op,
-                                CUdeviceptr in, CUdeviceptr out) {
+static RtOsChan *rt_os_eligible(const RtDistGroup *pg, size_t bytes, int alien_dtype, int red_op, CUdeviceptr in, CUdeviceptr out) {
     RtOsChan *c = rt_os_chan(pg);
     RtOsEligIn q = { c ? 1 : 0, c ? (int64_t)c->transport : 0, c ? (int64_t)c->bytes : 0, (int64_t)bytes,
                      alien_dtype, red_op, (int64_t)in, (int64_t)out, c ? c->W : 0 };
     return os_as_eligible((const uint8_t *)&q, (int64_t)sizeof(q)) ? c : NULL;
 }
 
-/* Device deadline of one spin: the group timeout + 1 s (the launch-wait cap for timeout 0). */
-static int64_t rt_dg_timeout_ms(const RtDistGroup *pg); /* rt_dist_graph.h */
-static uint64_t rt_os_tmo_ns(const RtDistGroup *pg) {
-    return (uint64_t)os_as_tmo_ns(rt_dg_timeout_ms(pg), rt_nccl_launch_wait_ms());
-}
+static int64_t rt_dg_timeout_ms(const RtDistGroup *pg);
+static uint64_t rt_os_tmo_ns(const RtDistGroup *pg) { return (uint64_t)os_as_tmo_ns(rt_dg_timeout_ms(pg), rt_nccl_launch_wait_ms()); }
 
-/* Unified W5+W6: true iff a one-shot-eligible all-reduce of `bytes` takes the two-shot kernel: host transport,
- * W >= 3, a whole number of 16-byte units, at least the agreed channel crossover c->two (negotiated via RtFxHdr.os_two
- * from DIST_TWOSHOT / ALIEN_ML_DIST_TWOSHOT_BYTES / rt_ts_default_bytes). */
 static bool rt_os_twoshot(const RtDistGroup *pg, const RtOsChan *c, size_t bytes) {
     (void)pg;
-    RtOsEligIn q = {c ? 1 : 0,   c ? (int64_t)c->transport : 0, c ? (int64_t)c->bytes : 0, (int64_t)bytes, 0, 0, 0, 0,
-                    c ? c->W : 0};
+    RtOsEligIn q = { c ? 1 : 0, c ? (int64_t)c->transport : 0, c ? (int64_t)c->bytes : 0, (int64_t)bytes, 0, 0, 0, 0, c ? c->W : 0 };
     return os_as_twoshot((const uint8_t *)&q, (int64_t)sizeof(q), c ? (int64_t)c->cslot : 0,
                          (g_osg.ts_f32 && g_osg.ts_bf16) ? 1 : 0, c ? (int64_t)c->two : 0) != 0;
 }
 
-/* Wave 6 / W7 R2: block count of a two-shot launch, a pure function of bytes (and of the session's agreed ts_cap,
- * 0 = default 32): one block per 16 KiB, 1 to cap. A narrow grid keeps an all-reduce that runs concurrently with
- * GEMMs (Llama-3 mb=2 comm branch) from stalling them; the capture folds ts_cap into RtDgRec.aux, and keeping it on
- * RtState avoids cross-session data races when multiple contexts capture concurrently. */
-static unsigned rt_ts_blocks(size_t bytes, unsigned ts_cap) {
-    return (unsigned)os_as_ts_blocks((int64_t)bytes, (int64_t)ts_cap);
-}
+static unsigned rt_ts_blocks(size_t bytes, unsigned ts_cap) { return (unsigned)os_as_ts_blocks((int64_t)bytes, (int64_t)ts_cap); }
 
 /* Wave 6: enqueues one two-shot all-reduce on stream s (capture). */
 static bool rt_ts_launch(RtState *st, const RtDistGroup *pg, RtOsChan *c, CUdeviceptr in, CUdeviceptr out,
@@ -1460,7 +1442,8 @@ static bool rt_os_marks_env(void) {
 }
 
 static const char *rt_os_errname(uint32_t e) {
-    return e == 1u ? "host abort" : (e == 2u ? "device deadline" : (e == 3u ? "channel poisoned" : "error"));
+    static const char *const k_en[4] = { "error", "host abort", "device deadline", "channel poisoned" };
+    return k_en[w11_dg_os_errname_id((int64_t)e)];
 }
 
 static void rt_os_graph_reset(int gid) {
@@ -1468,11 +1451,10 @@ static void rt_os_graph_reset(int gid) {
 }
 
 static inline int rt_os_ready_groups(void) {
-    int n = 0;
-    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (g_os[i].state == RT_OS_READY && g_os[i].gen == g_dist_close_gen[i] && rt_dist_group_live(i)) n++;
-    }
-    return n;
+    int64_t lm = 0;
+    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) if (rt_dist_group_live(i)) lm |= (INT64_C(1) << i);
+    return (int)w11_dg_os_ready_count((const uint8_t *)g_os, (int64_t)sizeof(g_os),
+                                      (const uint8_t *)g_dist_close_gen, (int64_t)sizeof(g_dist_close_gen), lm);
 }
 
 /* DIST_PG_INFO fields. */
@@ -1512,10 +1494,6 @@ static bool rt_os_engine_default(RtState *st, const RtDistGroup *pg, int64_t byt
     return true;
 }
 
-/* DIST_ONESHOT <pg> <bytes|-1> [auto|host|p2p|multimem]: this rank's per-group threshold / transport override (negotiated
- * at the next verified exchange; -1 = follow ALIEN_ML_DIST_ONESHOT_BYTES). Must come before the channel is set up
- * (the first verified exchange after graph collectives are negotiated); later changes only affect the advertised
- * value. Payload: the DIST_PG_INFO one-shot fields. */
 static int rt_os_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t payload_sz,
                               char *errcode, char *errbuf, size_t errsz) {
     if (strncmp(verb, "DIST_", 5) != 0 || (verb[5] != 'O' && verb[5] != 'T')) return 0;
@@ -1537,11 +1515,10 @@ static int rt_os_try_dispatch(RtState *st, const char *verb, char **toks, int nt
         "DIST_TWOSHOT expects pg bytes|-1",
         "DIST_ONESHOT expects pg bytes|-1 [auto|host|p2p|multimem]"
     };
-    int64_t val = 0;
-    int64_t lo = (vid == 1) ? 0 : -1;
-    int64_t hi = (vid == 1) ? 32 : ((vid == 2) ? ((int64_t)RT_OS_LIMIT_BYTES + 1) : INT64_MAX);
-    const char *vtok = (vid == 1) ? toks[3] : (vid > 0 ? toks[4] : NULL);
-    if (vid < 0 || !os_as_parse_i64_bound((const uint8_t *)vtok, (int64_t)strlen(vtok), lo, hi, (uint8_t *)&val, 8)) {
+    int64_t val = 0, vb[3] = { 0 };
+    bool bok = vid > 0 && w11_dg_os_try_verb_bounds(vid, (int64_t)RT_OS_LIMIT_BYTES, (uint8_t *)vb, 24);
+    const char *vtok = bok ? toks[vb[2]] : NULL;
+    if (!bok || !os_as_parse_i64_bound((const uint8_t *)vtok, (int64_t)strlen(vtok), vb[0], vb[1], (uint8_t *)&val, 8)) {
         rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "%s", errs[(vid < 0 ? -vid : vid) - 1]);
         return -1;
     }
