@@ -1,23 +1,50 @@
-CC := clang
-CXX := clang++
-NVCC ?= nvcc
+CC ?= cc
 CUDA_ROOT ?= /usr/local/cuda
+CUDA_LIB ?= $(CUDA_ROOT)/lib64
+CUDA_STUBS ?= $(CUDA_LIB)/stubs
+CUDA_RPATH_FLAGS ?=
+PTXAS ?= $(CUDA_ROOT)/bin/ptxas
+SANITIZER ?= $(CUDA_ROOT)/bin/compute-sanitizer
 ALIEN ?= ../../../build/alien
 ALIEN_RUN ?= ../../../build/alien-run
+ALIEN_LIB_DIR ?= ../../../lib
+EXTRA_LDFLAGS ?=
 CFLAGS_C11 := -std=c11 -O2 -Wall -Wextra -Werror -pedantic -ffp-contract=off
-NVCC_FLAGS := -O3 -std=c++17 -ftz=false -prec-div=true -prec-sqrt=true -Xptxas=-v
-CUDA_SRCS := dw_engine_core.cu dw_engine_cols.cu dw_engine_ops_filter_sort.cu \
-  dw_engine_ops_join.cu dw_engine_ops_agg.cu dw_engine_ops_vec.cu \
-  dw_engine_ops_ivf.cu dw_engine_ops_graph.cu dw_engine_ffi.cu dw_engine_ffi_tx.cu
-CUDA_HDRS := $(wildcard *.h *.cuh)
-CUDA_OBJS := $(patsubst %.cu,build/%.o,$(CUDA_SRCS))
 
-.PHONY: all line-gate c11-check host-test aln-test aln-ffi-check lean-gate lib-cuda aln-ffi-build run-aln-ffi fault-test gate-z clean FORCE
+ENGINE_ALN := dw_cuda_ffi.aln dw_state.aln dw_ops_rel.aln dw_ops_vec.aln dw_ffi_reg.aln dw_engine.aln
+PTX_ALN := $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_core.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_filter.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_filter_lb.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_sort_prep.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_sort_radix.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_join.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_join_b.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_agg_a.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_agg_q6.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_q6.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_vec_score.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_vec_merge.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_ivf.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_graph.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_graph_b.aln \
+           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_all.aln
+HEADERS := alien_dw_gpu_cuda.h dw_abi_types.h dw_arena_manifest.h dw_guards.h
 
-all: line-gate c11-check host-test aln-test aln-ffi-check lean-gate
+.PHONY: all line-gate c11-check host-test aln-test aln-ffi-check spill-gate lean-gate lib-cuda aln-ffi-build run-aln-ffi live-test gate-z sanitize clean
+
+all: line-gate c11-check host-test aln-test aln-ffi-check spill-gate lean-gate
 
 line-gate:
-	@python3 -c 'import glob, sys; paths = sorted(glob.glob("*.h") + glob.glob("*.c") + glob.glob("*.cuh") + glob.glob("*.cu") + glob.glob("../../../bench/dw/gpu/*.cu") + glob.glob("../../../bench/dw/gpu/*.cuh")); bad = [(f, sum(1 for _ in open(f))) for f in paths if sum(1 for _ in open(f)) > 350]; print("[PASS] line-gate: all C/CUDA files <= 350 lines") if not bad else (print("[FAIL] line-gate:", bad), sys.exit(1))'
+	@set -e; \
+	if find . -maxdepth 1 \( -name '*.cu' -o -name '*.cuh' \) | grep -q .; then \
+	  echo "[FAIL] line-gate: unexpected CUDA files in ext/ml/dw_gpu"; exit 1; \
+	fi; \
+	for f in *.h *.c; do \
+	  [ -f "$$f" ] || continue; \
+	  n=$$(wc -l < "$$f"); \
+	  if [ "$$n" -gt 350 ]; then echo "[FAIL] line-gate: $$f has $$n > 350 lines"; exit 1; fi; \
+	done; \
+	echo "[PASS] line-gate: 0 .cu/.cuh and all C/H files <= 350 lines"
 
 c11-check:
 	@printf '#include "dw_arena_manifest.h"\nint dw_c11_abi_ok(const DwConfig *c, DwArenaPlan *p){return dw_compute_plan_inline(c,p);}\n' | $(CC) $(CFLAGS_C11) -I. -fsyntax-only -x c -
@@ -43,62 +70,123 @@ host-test:
 	fi
 
 aln-test:
-	$(ALIEN_RUN) --lib-dir ../../../lib --lib-dir . test_dw_gpu_aln.aln
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir . test_dw_gpu_aln.aln
 
 aln-ffi-check:
 	@set -e; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; \
-	$(ALIEN) --lib-dir ../../../lib --lib-dir . --file alien_dw_gpu.aln --out-obj "$$TD/alien_dw_gpu.o"; \
+	"$(ALIEN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir . --file alien_dw_gpu.aln --out-obj "$$TD/alien_dw_gpu.o"; \
 	printf '#include <stdint.h>\nstatic int32_t g_v=0;\nint64_t dw_ffi_engine_create_rel_aln(int64_t d,int64_t c,int64_t r,int64_t e){return (d==0&&c==8&&r==256&&e==8)?1:-1;}\nint64_t dw_ffi_engine_destroy_aln(int64_t h){return h==1?0:-1;}\nint64_t dw_ffi_stage_acquire_lease_aln(int64_t h){return h==1?7:-1;}\nint64_t dw_ffi_stage_abort_lease_aln(int64_t h,int64_t t){return (h==1&&t==7)?0:-1;}\nint64_t dw_ffi_stage_write_i32_aln(int64_t h,int64_t t,int64_t o,int64_t v){if(h!=1||t!=7||o!=0)return -1;g_v=(int32_t)v;return 0;}\nint64_t dw_ffi_stage_read_i32_aln(int64_t h,int64_t t,int64_t o){return (h==1&&t==7&&o==0)?(int64_t)g_v:((int64_t)INT32_MIN-1);}\nint64_t dw_ffi_stage_begin_col_aln(int64_t h,int64_t t,int64_t c,int64_t r,int64_t d,int64_t v){return (h==1&&t==7&&c==0&&r==1&&d==1&&v==0)?0:-1;}\nint64_t dw_ffi_stage_commit_chunk_aln(int64_t h,int64_t t,int64_t c,int64_t o,int64_t r,int64_t v){return (h==1&&t==7&&c==0&&o==0&&r==1&&v==0)?0:-1;}\nint64_t dw_ffi_stage_finalize_col_aln(int64_t h,int64_t t,int64_t c){return (h==1&&t==7&&c==0)?0:-1;}\n' > "$$TD/stub.c"; \
 	$(CC) -O2 "$$TD/alien_dw_gpu.o" "$$TD/stub.c" -lm -lpthread -o "$$TD/alien_dw_gpu_ffi_test"; \
 	"$$TD/alien_dw_gpu_ffi_test"; \
 	echo "[PASS] aln-ffi-check: alien_dw_gpu.aln + dw_gpu_ffi.aln compiled to native ELF, linked & executed all 9 _aln FFI symbols"
 
+spill-gate: $(PTX_ALN) emit_dw_gpu_ptx.aln
+	@set -e; \
+	if ! command -v "$(PTXAS)" >/dev/null 2>&1 && [ ! -x "$(PTXAS)" ]; then \
+	  echo "[SKIP] spill-gate: ptxas not found at $(PTXAS)"; exit 0; \
+	fi; \
+	TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; \
+	TOT=0; \
+	for arch in sm_80 sm_90a; do \
+	  for mod in mod1 mod2 mod3; do \
+	    "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" emit_dw_gpu_ptx.aln "$$mod" "$$arch" "$$TD/$${mod}_$${arch}.ptx"; \
+	    "$(PTXAS)" -O3 --verbose -arch="$$arch" "$$TD/$${mod}_$${arch}.ptx" -o "$$TD/$${mod}_$${arch}.cubin" >"$$TD/ptx.log" 2>&1 || { cat "$$TD/ptx.log"; exit 1; }; \
+	    N=$$(grep -c "Compiling entry function" "$$TD/ptx.log"); \
+	    TOT=$$((TOT + N)); \
+	    if grep -E "(^|[^0-9])[1-9][0-9]* bytes (stack frame|spill stores|spill loads)" "$$TD/ptx.log"; then \
+	      echo "[FAIL] spill-gate: non-zero stack/spill in $$mod ($$arch)"; exit 1; \
+	    fi; \
+	    if grep -Eci "ptxas warning|warning :" "$$TD/ptx.log" >/dev/null; then \
+	      echo "[FAIL] spill-gate: ptxas warning in $$mod ($$arch)"; cat "$$TD/ptx.log"; exit 1; \
+	    fi; \
+	  done; \
+	done; \
+	test "$$TOT" -eq 76 || { echo "[FAIL] spill-gate: expected 76 kernel-arch builds, got $$TOT"; exit 1; }; \
+	echo "[PASS] Spill gate: 76/76 kernel-arch builds verified (0 stack, 0 spill stores, 0 spill loads, 0 warnings across 38 Pure-Alien kernels on sm_80 & sm_90a)"
+
 lean-gate:
 	../../../bench/verify/dw_gpu/verify_lean.sh
 
-FORCE:
-
-build/.nvcc_flags: FORCE
+build/dw_engine.o: $(ENGINE_ALN) $(PTX_ALN) $(ALIEN) Makefile
 	@mkdir -p build
-	@printf '%s\n' '$(CUDA_ROOT) | $(NVCC) | $(NVCC_FLAGS) | $(NVCC_PREPEND_FLAGS) | $(NVCC_APPEND_FLAGS)' > build/.nvcc_flags.tmp
-	@cmp -s build/.nvcc_flags.tmp build/.nvcc_flags || mv build/.nvcc_flags.tmp build/.nvcc_flags
-	@rm -f build/.nvcc_flags.tmp
+	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix dw_ \
+	  --lib-dir . --lib-dir "$(ALIEN_LIB_DIR)" \
+	  --out-obj "$@" --file dw_engine.aln
 
-build/%.o: %.cu $(CUDA_HDRS) Makefile build/.nvcc_flags
+build/dw_cu_drv.o: ../hopper/h100_cu_driver.c Makefile
 	@mkdir -p build
-	$(NVCC) $(NVCC_FLAGS) -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90a,code=sm_90a -I. -c "$<" -o "$@"
+	$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+	  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o "$@"
 
-build/libalien_dw_gpu_cuda.a: $(CUDA_OBJS)
+build/dw_abi18_shim.o: dw_gate_z_preload.c $(HEADERS) Makefile
+	@mkdir -p build
+	$(CC) $(CFLAGS_C11) -fPIC -DDW_ABI18_SHIM_ONLY -I. -c dw_gate_z_preload.c -o "$@"
+
+build/libalien_dw_gpu_cuda.a: build/dw_engine.o build/dw_cu_drv.o build/dw_abi18_shim.o
 	rm -f "$@"
-	ar rcs "$@" $(CUDA_OBJS)
+	ar rcs "$@" build/dw_engine.o build/dw_cu_drv.o build/dw_abi18_shim.o
 
-lib-cuda: build/libalien_dw_gpu_cuda.a
-	@echo "[PASS] built build/libalien_dw_gpu_cuda.a"
+build/libalien_dw_gpu_cuda.so: build/dw_engine.o build/dw_cu_drv.o build/dw_abi18_shim.o dw_exports.map
+	$(CC) -shared -Wl,-z,nodelete -Wl,--no-undefined -Wl,-soname,libalien_dw_gpu_cuda.so \
+	  -Wl,--version-script=dw_exports.map \
+	  build/dw_engine.o build/dw_cu_drv.o build/dw_abi18_shim.o \
+	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -L$(CUDA_STUBS) $(CUDA_RPATH_FLAGS) -lcuda -lpthread -ldl -lm -o "$@"
 
-fault-test: $(CUDA_SRCS) $(CUDA_HDRS) test_dw_fault_inject.cu
-	@set -e; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; \
-	for f in $(CUDA_SRCS); do \
-	  $(NVCC) $(NVCC_FLAGS) -DDW_GPU_TEST_FAULT_INJECT -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90a,code=sm_90a -I. -c "$$f" -o "$$TD/$${f%.cu}.o"; \
-	done; \
-	$(NVCC) $(NVCC_FLAGS) -DDW_GPU_TEST_FAULT_INJECT -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90a,code=sm_90a -I. test_dw_fault_inject.cu "$$TD"/*.o -L$(CUDA_ROOT)/lib64 -lcudart -lcuda -lpthread -o "$$TD/test_dw_fault_inject"; \
-	"$$TD/test_dw_fault_inject"
+lib-cuda: build/libalien_dw_gpu_cuda.a build/libalien_dw_gpu_cuda.so
+	@echo "[PASS] built Pure-Alien build/libalien_dw_gpu_cuda.{a,so} (pure PTX 7.8/8.5, driver API only)"
 
 aln-ffi-build: lib-cuda
-	$(ALIEN) --lib-dir ../../../lib --lib-dir . --file alien_dw_gpu.aln --out-obj build/alien_dw_gpu.o
-	$(CXX) -O2 build/alien_dw_gpu.o build/libalien_dw_gpu_cuda.a \
-	  -L$(CUDA_ROOT)/lib64 -Wl,-rpath,$(CUDA_ROOT)/lib64 -lcudart -lcuda -lm -lpthread -o build/alien-dw-gpu
+	"$(ALIEN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir . --file alien_dw_gpu.aln --out-obj build/alien_dw_gpu.o
+	$(CC) -O2 build/alien_dw_gpu.o build/libalien_dw_gpu_cuda.a \
+	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -L$(CUDA_STUBS) $(CUDA_RPATH_FLAGS) -lcuda -lm -lpthread -ldl -o build/alien-dw-gpu
 	@echo "[PASS] linked Pure-Alien binary build/alien-dw-gpu against libalien_dw_gpu_cuda.a"
 
 run-aln-ffi: aln-ffi-build
-	./build/alien-dw-gpu
-	@echo "[PASS] executed Pure-Alien binary build/alien-dw-gpu against live CUDA engine"
+	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" ./build/alien-dw-gpu
+	@echo "[PASS] executed Pure-Alien binary build/alien-dw-gpu against live Pure-Alien GPU engine"
 
-gate-z: lib-cuda
-	$(CC) -O2 -shared -fPIC dw_gate_z_preload.c -ldl -o build/libdw_gate_z_preload.so
-	$(NVCC) $(NVCC_FLAGS) -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90a,code=sm_90a \
-	  -I. -I$(CUDA_ROOT)/include -I$(CUDA_ROOT)/extras/CUPTI/include test_dw_gate_z.cu build/libalien_dw_gpu_cuda.a \
-	  -L$(CUDA_ROOT)/lib64 -L$(CUDA_ROOT)/extras/CUPTI/lib64 -lcudart -lcuda -lcupti -ldl -lpthread -o build/test_dw_gate_z
-	LD_PRELOAD=$$(pwd)/build/libdw_gate_z_preload.so ./build/test_dw_gate_z
+build/dw_test_abi18.o: alien_dw_gpu_cuda.h
+	@mkdir -p build
+	@printf '%s\n' \
+	  '#include "alien_dw_gpu_cuda.h"' \
+	  'int32_t dw_test_ivf_load_packed(const uint64_t *a) {' \
+	  '  return dw_vec_ivfpq_load_prebuilt((DwEngine*)(uintptr_t)a[0], (uint32_t)a[1], (uint32_t)a[2], (uint32_t)a[3], (uint32_t)a[4], (uint32_t)a[5], (const float*)(uintptr_t)a[6], a[7], (const float*)(uintptr_t)a[8], a[9], (const uint32_t*)(uintptr_t)a[10], a[11], (const uint32_t*)(uintptr_t)a[12], a[13], (const uint8_t*)(uintptr_t)a[14], a[15], (const uint32_t*)(uintptr_t)a[16], a[17]);' \
+	  '}' \
+	  'int32_t dw_test_graph_load_packed(const uint64_t *a) {' \
+	  '  return dw_vec_graph_load((DwEngine*)(uintptr_t)a[0], (uint32_t)a[1], (uint32_t)a[2], (uint32_t)a[3], (uint32_t)a[4], (uint32_t)a[5], (const uint32_t*)(uintptr_t)a[6], a[7], (const uint32_t*)(uintptr_t)a[8], a[9], (const uint32_t*)(uintptr_t)a[10], a[11], (const uint32_t*)(uintptr_t)a[12], a[13], (const uint32_t*)(uintptr_t)a[14], a[15], (const uint32_t*)(uintptr_t)a[16], a[17]);' \
+	  '}' | $(CC) $(CFLAGS_C11) -I. -x c -c - -o "$@"
+
+build/test_dw_gpu_live: test_dw_gpu_live.aln build/libalien_dw_gpu_cuda.so build/dw_test_abi18.o
+	"$(ALIEN)" -O2 --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir . --file test_dw_gpu_live.aln --out-obj build/test_dw_gpu_live.o
+	$(CC) -O2 build/test_dw_gpu_live.o build/dw_test_abi18.o -Lbuild -lalien_dw_gpu_cuda $(EXTRA_LDFLAGS) \
+	  -Wl,-rpath,'$$ORIGIN' -Wl,-rpath-link,$(CUDA_LIB) -Wl,--allow-shlib-undefined $(CUDA_RPATH_FLAGS) \
+	  -ldl -lm -lpthread -o "$@"
+
+live-test: build/test_dw_gpu_live
+	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" ./build/test_dw_gpu_live
+
+build/libdw_gate_z_preload.so: dw_gate_z_preload.c
+	@mkdir -p build
+	$(CC) -O2 -shared -fPIC dw_gate_z_preload.c -ldl -o "$@"
+
+build/test_dw_gpu_gate_z: test_dw_gpu_gate_z.aln build/libalien_dw_gpu_cuda.so build/libdw_gate_z_preload.so build/dw_test_abi18.o
+	"$(ALIEN)" -O2 --lib-dir . --lib-dir "$(ALIEN_LIB_DIR)" --file test_dw_gpu_gate_z.aln --out-obj build/test_dw_gpu_gate_z.o
+	$(CC) -O2 build/test_dw_gpu_gate_z.o build/dw_test_abi18.o -Lbuild -lalien_dw_gpu_cuda -ldw_gate_z_preload $(EXTRA_LDFLAGS) \
+	  -L$(CUDA_LIB) -L$(CUDA_STUBS) -lcuda -Wl,-rpath,'$$ORIGIN' -Wl,-rpath-link,$(CUDA_LIB) \
+	  -Wl,--allow-shlib-undefined $(CUDA_RPATH_FLAGS) -ldl -lm -lpthread -o "$@"
+
+DW_GATE_Z_REQUIRE_CUPTI ?= 1
+
+gate-z: build/test_dw_gpu_gate_z
+	DW_GATE_Z_REQUIRE_CUPTI="$(DW_GATE_Z_REQUIRE_CUPTI)" \
+	  LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
+	  LD_PRELOAD=$$(pwd)/build/libdw_gate_z_preload.so ./build/test_dw_gpu_gate_z
+
+sanitize: build/test_dw_gpu_live
+	DW_SPLIT_ALLOC_MODE=1 LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(SANITIZER) --tool memcheck --error-exitcode=1 ./build/test_dw_gpu_live
+	DW_SPLIT_ALLOC_MODE=1 LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(SANITIZER) --tool racecheck --error-exitcode=1 ./build/test_dw_gpu_live
+	DW_SPLIT_ALLOC_MODE=1 LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(SANITIZER) --tool synccheck --error-exitcode=1 ./build/test_dw_gpu_live
+	DW_SPLIT_ALLOC_MODE=1 LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(SANITIZER) --tool initcheck --error-exitcode=1 ./build/test_dw_gpu_live
 
 clean:
 	rm -rf build

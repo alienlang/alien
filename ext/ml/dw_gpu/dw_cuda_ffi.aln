@@ -1,0 +1,358 @@
+;;; ext/ml/dw_gpu/dw_cuda_ffi.aln -- CUDA Driver API, libc/pthread & h100_cu_driver FFI for AlienDW-GPU.
+;;;
+;;; Reuses ext/ml/hopper/h100_cu_driver.c (-DALIEN_H100_DRV_ONLY, +0 C LOC).
+;;; Zero nvcc, zero libcudart, zero runtime allocations on hot paths.
+
+(module dw_cuda_ffi
+  (export
+    DW_GPU_ABI_VERSION DW_MAX_ROWS DW_MAX_BUILD_ROWS DW_NULL_ROW
+    DW_PLAN_MAX_CTAS DW_PLAN_MAX_GRAPH_CTAS DW_PLAN_MAX_DENSE_SMEM DW_PLAN_AGG_ENTRY_BYTES
+    DW_PLAN_Q1_CTA_BYTES DW_PLAN_Q9_CTA_BYTES DW_PLAN_FILTER_TILE DW_PLAN_SORT_TILE_MIN
+    DW_PLAN_IVF_COARSE_SPLIT_N DW_PLAN_IVF_MAX_TRAIN_N DW_PLAN_CTRL_BYTES
+    DW_TYPE_NONE DW_TYPE_I32 DW_TYPE_U32 DW_TYPE_I64 DW_TYPE_U64 DW_TYPE_F32 DW_TYPE_F64
+    DW_TYPE_F16 DW_TYPE_BF16 DW_TYPE_I8 DW_TYPE_U8 DW_TYPE_FP8_E4M3
+    DW_OK DW_ERR_INVALID_ARG DW_ERR_PLAN_INVALID DW_ERR_VRAM_BUDGET DW_ERR_BOUNDS
+    DW_ERR_UNSUPPORTED DW_ERR_OUT_CAPACITY DW_ERR_DUPLICATE_KEY DW_ERR_OVERFLOW
+    DW_ERR_BUSY DW_ERR_POISONED DW_ERR_CUDA
+    DW_FLAG_DETERMINISTIC DW_FLAG_NO_LOOKBACK DW_FLAG_ENABLE_LOOKBACK
+    DW_PRED_EQ DW_PRED_BETWEEN DW_PRED_IS_NOT_NULL DW_COMBINE_AND DW_COMBINE_OR DW_COMBINE_EXPR_TREE
+    DW_SORT_SQL_CANONICAL DW_SORT_CANONICAL_OUTPUT DW_SORT_DESCENDING DW_SORT_NULLS_FIRST
+    DW_JOIN_INNER DW_JOIN_LEFT_OUTER DW_JOIN_LEFT_SEMI DW_JOIN_LEFT_ANTI
+    DW_AGG_COUNT_STAR DW_AGG_COUNT_COL DW_AGG_SUM DW_AGG_MIN DW_AGG_MAX DW_AGG_AVG
+    DW_AGG_SQL_NAN DW_AGG_SKIP_NAN DW_QUERY_TPCH_Q6
+    DW_METRIC_L2 DW_METRIC_IP DW_METRIC_COSINE DW_IVF_DIRECT DW_IVF_RESIDUAL
+    DW_SEED_MEDOID DW_SEED_SPLITMIX64
+    DW_COL_EMPTY DW_COL_UPLOADING DW_COL_READY DW_FFI_MAX_SLOTS
+    c-calloc c-free c-memcpy c-memset
+    c-mu-init c-mu-destroy c-mu-lock c-mu-unlock c-cv-wait c-cv-broadcast
+    c-cancel-off c-cancel-on dw-reg-mu dw-reg-cv dw-reg-buf
+    dw-atomic-load-i32 dw-atomic-store-i32 dw-split-alloc-enabled c-clock-gettime
+    cu-init cu-dev-cnt cu-dev-get cu-dev-attr cu-prim-retain cu-prim-release
+    cu-ctx-push cu-ctx-pop-at cu-ctx-sync cu-mem-info-at
+    cu-alloc-at cu-free cu-alloc-host-at cu-free-host
+    cu-memset-async cu-htod-async cu-dtoh-async cu-memcpy2d-async
+    cu-stream-new-at cu-stream-del cu-stream-sync cu-stream-wait-ev
+    cu-ev-new-at cu-ev-new-timed-at cu-ev-del cu-ev-rec cu-ev-elapsed-at
+    cu-mod-load cu-mod-unload cu-mod-get-fn cu-launch-kernel cu-occ-max-blocks)
+
+  ;; ABI & Planner Manifest Constants (matching dw_abi_types.h)
+  (def DW_GPU_ABI_VERSION () -> i64 1)
+  ;; ABI/layout constant DW_MAX_ROWS.
+  (def DW_MAX_ROWS () -> i64 2147483646)
+  ;; ABI/layout constant DW_MAX_BUILD_ROWS.
+  (def DW_MAX_BUILD_ROWS () -> i64 536870911)
+  ;; ABI/layout constant DW_NULL_ROW.
+  (def DW_NULL_ROW () -> i64 4294967295)
+  ;; ABI/layout constant DW_PLAN_MAX_CTAS.
+  (def DW_PLAN_MAX_CTAS () -> i64 512)
+  ;; ABI/layout constant DW_PLAN_MAX_GRAPH_CTAS.
+  (def DW_PLAN_MAX_GRAPH_CTAS () -> i64 512)
+  ;; ABI/layout constant DW_PLAN_MAX_DENSE_SMEM.
+  (def DW_PLAN_MAX_DENSE_SMEM () -> i64 212992)
+  ;; ABI/layout constant DW_PLAN_AGG_ENTRY_BYTES.
+  (def DW_PLAN_AGG_ENTRY_BYTES () -> i64 224)
+  ;; ABI/layout constant DW_PLAN_Q1_CTA_BYTES.
+  (def DW_PLAN_Q1_CTA_BYTES () -> i64 384)
+  ;; ABI/layout constant DW_PLAN_Q9_CTA_BYTES.
+  (def DW_PLAN_Q9_CTA_BYTES () -> i64 2800)
+  ;; ABI/layout constant DW_PLAN_FILTER_TILE.
+  (def DW_PLAN_FILTER_TILE () -> i64 4096)
+  ;; ABI/layout constant DW_PLAN_SORT_TILE_MIN.
+  (def DW_PLAN_SORT_TILE_MIN () -> i64 4096)
+  ;; ABI/layout constant DW_PLAN_IVF_COARSE_SPLIT_N.
+  (def DW_PLAN_IVF_COARSE_SPLIT_N () -> i64 8)
+  ;; ABI/layout constant DW_PLAN_IVF_MAX_TRAIN_N.
+  (def DW_PLAN_IVF_MAX_TRAIN_N () -> i64 262144)
+  ;; ABI/layout constant DW_PLAN_CTRL_BYTES.
+  (def DW_PLAN_CTRL_BYTES () -> i64 2048)
+
+  ;; Dtypes
+  (def DW_TYPE_NONE () -> i64 0)
+  ;; ABI/layout constant DW_TYPE_I32.
+  (def DW_TYPE_I32 () -> i64 1)
+  ;; ABI/layout constant DW_TYPE_U32.
+  (def DW_TYPE_U32 () -> i64 2)
+  ;; ABI/layout constant DW_TYPE_I64.
+  (def DW_TYPE_I64 () -> i64 3)
+  ;; ABI/layout constant DW_TYPE_U64.
+  (def DW_TYPE_U64 () -> i64 4)
+  ;; ABI/layout constant DW_TYPE_F32.
+  (def DW_TYPE_F32 () -> i64 5)
+  ;; ABI/layout constant DW_TYPE_F64.
+  (def DW_TYPE_F64 () -> i64 6)
+  ;; ABI/layout constant DW_TYPE_F16.
+  (def DW_TYPE_F16 () -> i64 7)
+  ;; ABI/layout constant DW_TYPE_BF16.
+  (def DW_TYPE_BF16 () -> i64 8)
+  ;; ABI/layout constant DW_TYPE_I8.
+  (def DW_TYPE_I8 () -> i64 9)
+  ;; ABI/layout constant DW_TYPE_U8.
+  (def DW_TYPE_U8 () -> i64 10)
+  ;; ABI/layout constant DW_TYPE_FP8_E4M3.
+  (def DW_TYPE_FP8_E4M3 () -> i64 11)
+
+  ;; Error Codes
+  (def DW_OK () -> i64 0)
+  ;; ABI/layout constant DW_ERR_INVALID_ARG.
+  (def DW_ERR_INVALID_ARG () -> i64 1)
+  ;; ABI/layout constant DW_ERR_PLAN_INVALID.
+  (def DW_ERR_PLAN_INVALID () -> i64 2)
+  ;; ABI/layout constant DW_ERR_VRAM_BUDGET.
+  (def DW_ERR_VRAM_BUDGET () -> i64 3)
+  ;; ABI/layout constant DW_ERR_BOUNDS.
+  (def DW_ERR_BOUNDS () -> i64 4)
+  ;; ABI/layout constant DW_ERR_UNSUPPORTED.
+  (def DW_ERR_UNSUPPORTED () -> i64 5)
+  ;; ABI/layout constant DW_ERR_OUT_CAPACITY.
+  (def DW_ERR_OUT_CAPACITY () -> i64 6)
+  ;; ABI/layout constant DW_ERR_DUPLICATE_KEY.
+  (def DW_ERR_DUPLICATE_KEY () -> i64 7)
+  ;; ABI/layout constant DW_ERR_OVERFLOW.
+  (def DW_ERR_OVERFLOW () -> i64 8)
+  ;; ABI/layout constant DW_ERR_BUSY.
+  (def DW_ERR_BUSY () -> i64 9)
+  ;; ABI/layout constant DW_ERR_POISONED.
+  (def DW_ERR_POISONED () -> i64 10)
+  ;; ABI/layout constant DW_ERR_CUDA.
+  (def DW_ERR_CUDA () -> i64 11)
+
+  ;; Execution / Op Flags
+  (def DW_FLAG_DETERMINISTIC () -> i64 1)
+  ;; ABI/layout constant DW_FLAG_NO_LOOKBACK.
+  (def DW_FLAG_NO_LOOKBACK () -> i64 2)
+  ;; ABI/layout constant DW_FLAG_ENABLE_LOOKBACK.
+  (def DW_FLAG_ENABLE_LOOKBACK () -> i64 4)
+  ;; ABI/layout constant DW_PRED_EQ.
+  (def DW_PRED_EQ () -> i64 1)
+  ;; ABI/layout constant DW_PRED_BETWEEN.
+  (def DW_PRED_BETWEEN () -> i64 7)
+  ;; ABI/layout constant DW_PRED_IS_NOT_NULL.
+  (def DW_PRED_IS_NOT_NULL () -> i64 9)
+  ;; ABI/layout constant DW_COMBINE_AND.
+  (def DW_COMBINE_AND () -> i64 0)
+  ;; ABI/layout constant DW_COMBINE_OR.
+  (def DW_COMBINE_OR () -> i64 1)
+  ;; ABI/layout constant DW_COMBINE_EXPR_TREE.
+  (def DW_COMBINE_EXPR_TREE () -> i64 2)
+  ;; ABI/layout constant DW_SORT_SQL_CANONICAL.
+  (def DW_SORT_SQL_CANONICAL () -> i64 1)
+  ;; ABI/layout constant DW_SORT_CANONICAL_OUTPUT.
+  (def DW_SORT_CANONICAL_OUTPUT () -> i64 2)
+  ;; ABI/layout constant DW_SORT_DESCENDING.
+  (def DW_SORT_DESCENDING () -> i64 4)
+  ;; ABI/layout constant DW_SORT_NULLS_FIRST.
+  (def DW_SORT_NULLS_FIRST () -> i64 8)
+  ;; ABI/layout constant DW_JOIN_INNER.
+  (def DW_JOIN_INNER () -> i64 0)
+  ;; ABI/layout constant DW_JOIN_LEFT_OUTER.
+  (def DW_JOIN_LEFT_OUTER () -> i64 1)
+  ;; ABI/layout constant DW_JOIN_LEFT_SEMI.
+  (def DW_JOIN_LEFT_SEMI () -> i64 2)
+  ;; ABI/layout constant DW_JOIN_LEFT_ANTI.
+  (def DW_JOIN_LEFT_ANTI () -> i64 3)
+  ;; ABI/layout constant DW_AGG_COUNT_STAR.
+  (def DW_AGG_COUNT_STAR () -> i64 0)
+  ;; ABI/layout constant DW_AGG_COUNT_COL.
+  (def DW_AGG_COUNT_COL () -> i64 1)
+  ;; ABI/layout constant DW_AGG_SUM.
+  (def DW_AGG_SUM () -> i64 2)
+  ;; ABI/layout constant DW_AGG_MIN.
+  (def DW_AGG_MIN () -> i64 3)
+  ;; ABI/layout constant DW_AGG_MAX.
+  (def DW_AGG_MAX () -> i64 4)
+  ;; ABI/layout constant DW_AGG_AVG.
+  (def DW_AGG_AVG () -> i64 5)
+  ;; ABI/layout constant DW_AGG_SQL_NAN.
+  (def DW_AGG_SQL_NAN () -> i64 0)
+  ;; ABI/layout constant DW_AGG_SKIP_NAN.
+  (def DW_AGG_SKIP_NAN () -> i64 1)
+  ;; ABI/layout constant DW_QUERY_TPCH_Q6.
+  (def DW_QUERY_TPCH_Q6 () -> i64 1)
+  ;; ABI/layout constant DW_METRIC_L2.
+  (def DW_METRIC_L2 () -> i64 0)
+  ;; ABI/layout constant DW_METRIC_IP.
+  (def DW_METRIC_IP () -> i64 1)
+  ;; ABI/layout constant DW_METRIC_COSINE.
+  (def DW_METRIC_COSINE () -> i64 2)
+  ;; ABI/layout constant DW_IVF_DIRECT.
+  (def DW_IVF_DIRECT () -> i64 0)
+  ;; ABI/layout constant DW_IVF_RESIDUAL.
+  (def DW_IVF_RESIDUAL () -> i64 1)
+  ;; ABI/layout constant DW_SEED_MEDOID.
+  (def DW_SEED_MEDOID () -> i64 0)
+  ;; ABI/layout constant DW_SEED_SPLITMIX64.
+  (def DW_SEED_SPLITMIX64 () -> i64 1)
+  ;; ABI/layout constant DW_COL_EMPTY.
+  (def DW_COL_EMPTY () -> i64 0)
+  ;; ABI/layout constant DW_COL_UPLOADING.
+  (def DW_COL_UPLOADING () -> i64 1)
+  ;; ABI/layout constant DW_COL_READY.
+  (def DW_COL_READY () -> i64 2)
+  ;; ABI/layout constant DW_FFI_MAX_SLOTS.
+  (def DW_FFI_MAX_SLOTS () -> i64 64)
+
+  ;; POSIX libc & h100_cu_driver.c pthread helpers (+0 C LOC)
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+  (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-mu-init "pthread_mutex_init" ((mu c-ptr) (attr c-ptr)) -> i32)
+  (extern-c x-mu-destroy "pthread_mutex_destroy" ((mu c-ptr)) -> i32)
+  (extern-c x-mu-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+  (extern-c x-mu-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+  (extern-c x-cv-wait "pthread_cond_wait" ((cv c-ptr) (mu c-ptr)) -> i32)
+  (extern-c x-cv-broadcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
+  (extern-c x-cancel-off "h100_cu_cancel_off" () -> i32)
+  (extern-c x-cancel-on "h100_cu_cancel_on" ((old i32)) -> void)
+  (extern-c x-reg-mu "h100_cu_reg_mu" () -> c-ptr)
+  (extern-c x-reg-cv "h100_cu_reg_cv" () -> c-ptr)
+  (extern-c x-reg-buf "h100_cu_reg_buf" () -> c-ptr)
+  (extern-c x-atomic-load-i32 "dw_atomic_load_i32" ((p c-ptr)) -> i32)
+  (extern-c x-atomic-store-i32 "dw_atomic_store_i32" ((p c-ptr) (v i32)) -> void)
+  (extern-c x-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c x-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+
+  ;; CUDA Driver API (libcuda.so.1, ZERO libcudart)
+  (extern-c x-cu-init "cuInit" ((flags u32)) -> i32)
+  (extern-c x-cu-dev-cnt "cuDeviceGetCount" ((out c-ptr)) -> i32)
+  (extern-c x-cu-dev-get "cuDeviceGet" ((out c-ptr) (ord i32)) -> i32)
+  (extern-c x-cu-dev-attr "cuDeviceGetAttribute" ((out c-ptr) (attr i32) (dev i32)) -> i32)
+  (extern-c x-cu-prim-ret "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+  (extern-c x-cu-prim-rel "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+  (extern-c x-cu-ctx-push "cuCtxPushCurrent_v2" ((ctx c-ptr)) -> i32)
+  (extern-c x-cu-ctx-pop "cuCtxPopCurrent_v2" ((out c-ptr)) -> i32)
+  (extern-c x-cu-ctx-sync "cuCtxSynchronize" () -> i32)
+  (extern-c x-cu-mem-info "cuMemGetInfo_v2" ((fr c-ptr) (tot c-ptr)) -> i32)
+  (extern-c x-cu-alloc "cuMemAlloc_v2" ((out c-ptr) (bytes u64)) -> i32)
+  (extern-c x-cu-free "cuMemFree_v2" ((ptr u64)) -> i32)
+  (extern-c x-cu-alloc-host "cuMemAllocHost_v2" ((out c-ptr) (bytes u64)) -> i32)
+  (extern-c x-cu-free-host "cuMemFreeHost" ((ptr c-ptr)) -> i32)
+  (extern-c x-cu-memset-async "cuMemsetD8Async" ((dst u64) (val u32) (n u64) (sc c-ptr)) -> i32)
+  (extern-c x-cu-htod-async "cuMemcpyHtoDAsync_v2" ((dst u64) (src c-ptr) (n u64) (sc c-ptr)) -> i32)
+  (extern-c x-cu-dtoh-async "cuMemcpyDtoHAsync_v2" ((dst c-ptr) (src u64) (n u64) (sc c-ptr)) -> i32)
+  (extern-c x-cu-memcpy2d-async "cuMemcpy2DAsync_v2" ((p c-ptr) (sc c-ptr)) -> i32)
+  (extern-c x-cu-stream-new "cuStreamCreate" ((out c-ptr) (flags u32)) -> i32)
+  (extern-c x-cu-stream-del "cuStreamDestroy_v2" ((st c-ptr)) -> i32)
+  (extern-c x-cu-stream-sync "cuStreamSynchronize" ((st c-ptr)) -> i32)
+  (extern-c x-cu-stream-wait-ev "cuStreamWaitEvent" ((st c-ptr) (ev c-ptr) (flags u32)) -> i32)
+  (extern-c x-cu-ev-new "cuEventCreate" ((out c-ptr) (flags u32)) -> i32)
+  (extern-c x-cu-ev-del "cuEventDestroy_v2" ((ev c-ptr)) -> i32)
+  (extern-c x-cu-ev-rec "cuEventRecord" ((ev c-ptr) (st c-ptr)) -> i32)
+  (extern-c x-cu-ev-elapsed "cuEventElapsedTime" ((out c-ptr) (e0 c-ptr) (e1 c-ptr)) -> i32)
+  (extern-c x-cu-mod-load "cuModuleLoadData" ((out c-ptr) (img c-str)) -> i32)
+  (extern-c x-cu-mod-unload "cuModuleUnload" ((mod c-ptr)) -> i32)
+  (extern-c x-cu-mod-get-fn "cuModuleGetFunction" ((out c-ptr) (mod c-ptr) (name c-str)) -> i32)
+  (extern-c x-cu-launch-kernel "cuLaunchKernel"
+            ((fn c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32)
+             (smem u32) (sc c-ptr) (params c-ptr) (extra c-ptr)) -> i32)
+  (extern-c x-cu-occ-max-blocks "cuOccupancyMaxActiveBlocksPerMultiprocessor"
+            ((out c-ptr) (fn c-ptr) (bsz i32) (smem u64)) -> i32)
+
+  ;; Allocation-free wrappers (every hot-path wrapper takes caller scratch pointer, ZERO malloc/cons!)
+  (def c-calloc ((n i64) (sz i64)) -> int !ffi (x-calloc n sz))
+  ;; Thin FFI wrapper for c-free.
+  (def c-free ((p int)) -> i64 !ffi (x-free p) 0)
+  ;; Thin FFI wrapper for c-memcpy.
+  (def c-memcpy ((d int) (s int) (n int)) -> int !ffi (x-memcpy d s n))
+  ;; Thin FFI wrapper for c-memset.
+  (def c-memset ((d int) (v i64) (n int)) -> int !ffi (x-memset d v n))
+  ;; Thin FFI wrapper for c-mu-init.
+  (def c-mu-init ((mu int)) -> i64 !ffi (x-mu-init mu 0))
+  ;; Thin FFI wrapper for c-mu-destroy.
+  (def c-mu-destroy ((mu int)) -> i64 !ffi (x-mu-destroy mu))
+  ;; Thin FFI wrapper for c-mu-lock.
+  (def c-mu-lock ((mu int)) -> i64 !ffi (x-mu-lock mu))
+  ;; Thin FFI wrapper for c-mu-unlock.
+  (def c-mu-unlock ((mu int)) -> i64 !ffi (x-mu-unlock mu))
+  ;; Thin FFI wrapper for c-cv-wait.
+  (def c-cv-wait ((cv int) (mu int)) -> i64 !ffi (x-cv-wait cv mu))
+  ;; Thin FFI wrapper for c-cv-broadcast.
+  (def c-cv-broadcast ((cv int)) -> i64 !ffi (x-cv-broadcast cv))
+  ;; Thin FFI wrapper for c-cancel-off.
+  (def c-cancel-off () -> i64 !ffi (x-cancel-off))
+  ;; Thin FFI wrapper for c-cancel-on.
+  (def c-cancel-on ((old i64)) -> i64 !ffi (x-cancel-on old) 0)
+  ;; Return pointer to global FFI handle registry pthread mutex.
+  (def dw-reg-mu () -> int !ffi (x-reg-mu))
+  ;; Return pointer to global FFI handle registry condition variable.
+  (def dw-reg-cv () -> int !ffi (x-reg-cv))
+  ;; Return pointer to static 8192-byte FFI handle registry storage buffer.
+  (def dw-reg-buf () -> int !ffi (x-reg-buf))
+  ;; Acquire-load a 32-bit atomic engine health flag.
+  (def dw-atomic-load-i32 ((p int)) -> i64 !ffi (x-atomic-load-i32 p))
+  ;; Release-store a 32-bit atomic engine health flag.
+  (def dw-atomic-store-i32 ((p int) (v i64)) -> i64 !ffi (x-atomic-store-i32 p v) 0)
+  ;; Return 1 when DW_SPLIT_ALLOC_MODE=1 is set for Gate M region-boundary sanitization.
+  (def dw-split-alloc-enabled () -> i64 !ffi
+    (let ((p (x-getenv "DW_SPLIT_ALLOC_MODE")))
+      (if (and (not (= p 0)) (fx= (ffi-read-u8 p 0) 49) (fx= (ffi-read-u8 p 1) 0)) 1 0)))
+  ;; Read POSIX clock_gettime into a 16-byte timespec buffer.
+  (def c-clock-gettime ((clk i64) (ts int)) -> i64 !ffi (x-clock-gettime clk ts))
+
+  ;; Thin FFI wrapper for cu-init.
+  (def cu-init () -> i64 !ffi (x-cu-init 0))
+  ;; Thin FFI wrapper for cu-dev-cnt.
+  (def cu-dev-cnt ((out int)) -> i64 !ffi (x-cu-dev-cnt out))
+  ;; Thin FFI wrapper for cu-dev-get.
+  (def cu-dev-get ((out int) (ord i64)) -> i64 !ffi (x-cu-dev-get out ord))
+  ;; Thin FFI wrapper for cu-dev-attr.
+  (def cu-dev-attr ((out int) (attr i64) (dev i64)) -> i64 !ffi (x-cu-dev-attr out attr dev))
+  ;; Thin FFI wrapper for cu-prim-retain.
+  (def cu-prim-retain ((out int) (dev i64)) -> i64 !ffi (x-cu-prim-ret out dev))
+  ;; Thin FFI wrapper for cu-prim-release.
+  (def cu-prim-release ((dev i64)) -> i64 !ffi (x-cu-prim-rel dev))
+  ;; Thin FFI wrapper for cu-ctx-push.
+  (def cu-ctx-push ((ctx int)) -> i64 !ffi (x-cu-ctx-push ctx))
+  ;; Thin FFI wrapper for cu-ctx-pop-at.
+  (def cu-ctx-pop-at ((out int)) -> i64 !ffi (x-cu-ctx-pop out))
+  ;; Thin FFI wrapper for cu-ctx-sync.
+  (def cu-ctx-sync () -> i64 !ffi (x-cu-ctx-sync))
+  ;; Thin FFI wrapper for cu-mem-info-at.
+  (def cu-mem-info-at ((fr int) (tot int)) -> i64 !ffi (x-cu-mem-info fr tot))
+  ;; Thin FFI wrapper for cu-alloc-at.
+  (def cu-alloc-at ((out int) (bytes int)) -> i64 !ffi (x-cu-alloc out bytes))
+  ;; Thin FFI wrapper for cu-free.
+  (def cu-free ((ptr int)) -> i64 !ffi (x-cu-free ptr))
+  ;; Thin FFI wrapper for cu-alloc-host-at.
+  (def cu-alloc-host-at ((out int) (bytes int)) -> i64 !ffi (x-cu-alloc-host out bytes))
+  ;; Thin FFI wrapper for cu-free-host.
+  (def cu-free-host ((ptr int)) -> i64 !ffi (x-cu-free-host ptr))
+  ;; Thin FFI wrapper for cu-memset-async.
+  (def cu-memset-async ((dst int) (val i64) (n int) (sc int)) -> i64 !ffi (x-cu-memset-async dst val n sc))
+  ;; Thin FFI wrapper for cu-htod-async.
+  (def cu-htod-async ((dst int) (src int) (n int) (sc int)) -> i64 !ffi (x-cu-htod-async dst src n sc))
+  ;; Thin FFI wrapper for cu-dtoh-async.
+  (def cu-dtoh-async ((dst int) (src int) (n int) (sc int)) -> i64 !ffi (x-cu-dtoh-async dst src n sc))
+  ;; Thin FFI wrapper for cu-memcpy2d-async.
+  (def cu-memcpy2d-async ((p int) (sc int)) -> i64 !ffi (x-cu-memcpy2d-async p sc))
+  ;; Thin FFI wrapper for cu-stream-new-at.
+  (def cu-stream-new-at ((out int)) -> i64 !ffi (x-cu-stream-new out 1))
+  ;; Thin FFI wrapper for cu-stream-del.
+  (def cu-stream-del ((st int)) -> i64 !ffi (x-cu-stream-del st))
+  ;; Thin FFI wrapper for cu-stream-sync.
+  (def cu-stream-sync ((st int)) -> i64 !ffi (x-cu-stream-sync st))
+  ;; Thin FFI wrapper for cu-stream-wait-ev.
+  (def cu-stream-wait-ev ((st int) (ev int)) -> i64 !ffi (x-cu-stream-wait-ev st ev 0))
+  ;; Thin FFI wrapper for cu-ev-new-at.
+  (def cu-ev-new-at ((out int)) -> i64 !ffi (x-cu-ev-new out 2))
+  ;; Thin FFI wrapper for cu-ev-new-timed-at.
+  (def cu-ev-new-timed-at ((out int)) -> i64 !ffi (x-cu-ev-new out 0))
+  ;; Thin FFI wrapper for cu-ev-del.
+  (def cu-ev-del ((ev int)) -> i64 !ffi (x-cu-ev-del ev))
+  ;; Thin FFI wrapper for cu-ev-rec.
+  (def cu-ev-rec ((ev int) (st int)) -> i64 !ffi (x-cu-ev-rec ev st))
+  ;; Thin FFI wrapper for cu-ev-elapsed-at.
+  (def cu-ev-elapsed-at ((out int) (e0 int) (e1 int)) -> i64 !ffi (x-cu-ev-elapsed out e0 e1))
+  ;; Thin FFI wrapper for cu-mod-load.
+  (def cu-mod-load ((out int) (ptx str)) -> i64 !ffi (x-cu-mod-load out ptx))
+  ;; Thin FFI wrapper for cu-mod-unload.
+  (def cu-mod-unload ((mod int)) -> i64 !ffi (x-cu-mod-unload mod))
+  ;; Thin FFI wrapper for cu-mod-get-fn.
+  (def cu-mod-get-fn ((out int) (mod int) (name str)) -> i64 !ffi (x-cu-mod-get-fn out mod name))
+  ;; Thin FFI wrapper for cu-launch-kernel.
+  (def cu-launch-kernel ((fn int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64)
+                         (smem i64) (sc int) (params int)) -> i64 !ffi
+    (x-cu-launch-kernel fn gx gy gz bx by bz smem sc params 0))
+  ;; Thin FFI wrapper for cu-occ-max-blocks.
+  (def cu-occ-max-blocks ((out int) (fn int) (bsz i64) (smem i64)) -> i64 !ffi
+    (x-cu-occ-max-blocks out fn bsz smem)))
