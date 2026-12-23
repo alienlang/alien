@@ -1,11 +1,11 @@
-;;; lib/ann.aln -- Unified pure vector search & ANN API (HNSW, PQ-ADC, IVF-PQ, Exact AVX2 Top-K, Recall@k).
+;;; lib/ann/ann.aln -- Unified pure vector search & ANN API (HNSW, PQ-ADC, IVF-PQ, Exact AVX2 Top-K, Recall@k).
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero C dependencies, zero raises on invalid or hostile inputs.
-;;; Re-exports ann_hnsw and ann_pq and adds provably-exact AVX2 brute-force top-k (serial and pmap-vec
+;;; Re-exports ann.ann_hnsw and ann.ann_pq and adds provably-exact AVX2 brute-force top-k (serial and pmap-vec
 ;;; parallel batch, with automatic centering/power-of-two scaling and an exact f64 error-bound certificate)
 ;;; plus deduplicated Recall@k evaluation.
 
-(module ann
+(module ann.ann
   (export AnnMetric
           AnnLimits make-annlimits annlimits-p
           annlimits-max-vecs annlimits-max-dim annlimits-max-lanes
@@ -52,11 +52,11 @@
           ann-query-recall-at-k ann-recall-at-k)
   (import result :as res)
   (import common_util :as _cu)
-  (import ann_hnsw :as h)
-  (import ann_pq :as pq)
+  (import ann.ann_hnsw :as h)
+  (import ann.ann_pq :as pq)
 
   ;; ---------------------------------------------------------------------------
-  ;; 1. Type and function re-exports from ann_hnsw and ann_pq
+  ;; 1. Type and function re-exports from ann.ann_hnsw and ann.ann_pq
   ;; ---------------------------------------------------------------------------
 
   (type AnnMetric h/AnnMetric)

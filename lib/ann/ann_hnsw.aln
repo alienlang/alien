@@ -1,4 +1,4 @@
-;;; lib/ann_hnsw.aln -- Pure SIMD Hierarchical Navigable Small World (HNSW) vector ANN index.
+;;; lib/ann/ann_hnsw.aln -- Pure SIMD Hierarchical Navigable Small World (HNSW) vector ANN index.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Implements Malkov & Yashunin (2018) HNSW with L2-squared ('l2),
 ;;; Cosine ('cosine), and Inner-Product ('dot) metrics over a flat contiguous f32-vec augmented slab with
@@ -7,7 +7,7 @@
 ;;; visited scratch, tombstone deletion, filtered search, pmap-vec batch search, and CRC32C-verified binary
 ;;; serialization. HnswIndex is opaque (validated builders only); every public integer field/param is int + fixnump.
 
-(module ann_hnsw
+(module ann.ann_hnsw
   (export AnnMetric
           AnnLimits make-annlimits annlimits-p
           annlimits-max-vecs annlimits-max-dim annlimits-max-lanes

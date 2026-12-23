@@ -1,14 +1,14 @@
-;;; tests/stdlib/net/git_scale_test.aln -- Hostile bomb/cycle/deep-chain and scale timing gates for git*
+;;; tests/stdlib/net/git_scale_test.aln -- Hostile bomb/cycle/deep-chain and scale timing gates for git.*
 ;;; Run: build/alien -O2 --strict-types --caps io --lib-dir lib --file tests/stdlib/net/git_scale_test.aln --run main
 
 (import result :as res)
 (import deflate :as zlib)
 (import crypto_hash :as ch)
-(import git_obj :as obj)
-(import git_pack :as pk)
-(import git_index :as ix)
-(import git_rev :as rev)
-(import git :as g)
+(import git.git_obj :as obj)
+(import git.git_pack :as pk)
+(import git.git_index :as ix)
+(import git.git_rev :as rev)
+(import git.git :as g)
 
 ;; Assert condition ok, raising label on failure.
 (def- check ((ok bool) (label str)) -> bool
