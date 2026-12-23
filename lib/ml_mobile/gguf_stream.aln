@@ -97,30 +97,48 @@
 
   ;; Exact BF16 -> F32 widening; returns (t . f32-bytes) or (nil . error) when input length is odd or > 32 MiB.
   (def bf16-to-f32-bytes ((bf16 str)) -> (pair bool str)
-    (cond
-      ((not (fx= (fxand (len bf16) 1) 0)) (cons nil "bf16 byte length must be even"))
-      ((fx> (len bf16) 33554432) (cons nil "bf16 input exceeds 32 MiB output cap"))
-      (t (cons t (bf16-loop bf16 0 (len bf16) nil)))))
+    (let ((n (len bf16)))
+      (cond
+        ((not (fx= (fxand n 1) 0)) (cons nil "bf16 byte length must be even"))
+        ((fx> n 33554432) (cons nil "bf16 input exceeds 32 MiB output cap"))
+        (t (cons t (bf16-loop bf16 0 n (strbuf-new (fx* n 2))))))))
 
-  ;; Loop for bf16-to-f32-bytes.
-  (def- bf16-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  ;; Loop for bf16-to-f32-bytes writing directly into one pre-allocated strbuf (zero per-element allocs).
+  (def- bf16-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (bf16-loop s (fx+ i 2) n (cons (cat (ad/zeros 2) (sub s i (fx+ i 2))) acc))))
+      (strbuf-to-str sb)
+      (bf16-loop s (fx+ i 2) n (strbuf-push-u32! sb (fxshl (ad/u16 s i) 16)))))
 
   ;; Exact F16 -> F32 widening; returns (t . f32-bytes) or (nil . error) when input length is odd or > 32 MiB.
   (def f16-to-f32-bytes ((f16 str)) -> (pair bool str)
-    (cond
-      ((not (fx= (fxand (len f16) 1) 0)) (cons nil "f16 byte length must be even"))
-      ((fx> (len f16) 33554432) (cons nil "f16 input exceeds 32 MiB output cap"))
-      (t (cons t (f16-loop f16 0 (len f16) nil)))))
+    (let ((n (len f16)))
+      (cond
+        ((not (fx= (fxand n 1) 0)) (cons nil "f16 byte length must be even"))
+        ((fx> n 33554432) (cons nil "f16 input exceeds 32 MiB output cap"))
+        (t (cons t (f16-loop f16 0 n (strbuf-new (fx* n 2))))))))
 
-  ;; Loop for f16-to-f32-bytes.
-  (def- f16-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  ;; Normalize a non-zero F16 subnormal mantissa m (1..1023) to binary32 bits.
+  (def- f16-subnorm-bits ((sign i64) (m i64) (e i64)) -> i64
+    (if (not (fx= (fxand m 1024) 0))
+      (fxor sign (fxor (fxshl e 23) (fxshl (fxand m 1023) 13)))
+      (f16-subnorm-bits sign (fxshl m 1) (fx- e 1))))
+
+  ;; Exact pure-integer IEEE-754 F16 (u16) -> F32 (u32) bit widening (canonical qNaN 0x7FC00000).
+  (def- f16-u16->f32-bits ((h i64)) -> i64
+    (let ((sign (fxshl (fxand h 32768) 16))
+          (e (fxand (fxshr h 10) 31))
+          (m (fxand h 1023)))
+      (cond
+        ((and (fx> e 0) (fx< e 31)) (fxor sign (fxor (fxshl (fx+ e 112) 23) (fxshl m 13))))
+        ((fx= e 0) (if (fx= m 0) sign (f16-subnorm-bits sign (fxshl m 1) 112)))
+        ((fx= m 0) (fxor sign 2139095040))
+        (t 2143289344))))
+
+  ;; Loop for f16-to-f32-bytes using pure-integer bit widening into one pre-allocated strbuf (0 fallbacks).
+  (def- f16-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((bits (rn/f32-bits (rn/f16-bits-to-f32 (ad/u16 s i)))))
-        (f16-loop s (fx+ i 2) n (cons (ad/le32 bits) acc)))))
+      (strbuf-to-str sb)
+      (f16-loop s (fx+ i 2) n (strbuf-push-u32! sb (f16-u16->f32-bits (ad/u16 s i))))))
 
   ;; Read bounded u64 (< 2^48); returns -2 when truncated (need-more-bytes), -1 when >= 2^48.
   (def- read-u64-48 ((b str) (off i64)) -> i64
@@ -324,45 +342,9 @@
                               (t (read-tensors b (fx+ p2 12) (fx- rem 1)
                                                (cons (make-gguftensor nm dims dt roff nb) acc)))))))))))))))))
 
-  ;; Lexicographic byte comparison `a < b` for pure duplicate detection.
-  (def- str-lt-p ((a str) (b str)) -> bool (str-lt-loop a b 0 (len a) (len b)))
-
-  ;; Loop for str-lt-p.
-  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-    (cond
-      ((and (fx>= i na) (fx>= i nb)) nil)
-      ((fx>= i na) t)
-      ((fx>= i nb) nil)
-      ((fx< (byte a i) (byte b i)) t)
-      ((fx> (byte a i) (byte b i)) nil)
-      (t (str-lt-loop a b (fx+ i 1) na nb))))
-
-  ;; Merge-sort list of strings ascending.
+  ;; Merge-sort list of strings ascending via shared bottom-up merge sort.
   (def- sort-strs ((xs (list str))) -> (list str)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((sp (split-strs xs nil nil)))
-        (merge-strs (sort-strs (car sp)) (sort-strs (cdr sp))))))
-
-  ;; Split string list.
-  (def- split-strs ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
-    (if (null xs) (cons a b) (split-strs (cdr xs) b (cons (car xs) a))))
-
-  ;; Prepend reversed string accumulator onto tail (tail-recursive).
-  (def- rev-app-strs ((rev (list str)) (tail (list str))) -> (list str)
-    (if (null rev) tail (rev-app-strs (cdr rev) (cons (car rev) tail))))
-
-  ;; Tail-recursive merge of two sorted string lists (O(1) stack for up to 65,536 keys/tensors).
-  (def- merge-strs-acc ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null a) (rev-app-strs acc b))
-      ((null b) (rev-app-strs acc a))
-      ((str-lt-p (car b) (car a)) (merge-strs-acc a (cdr b) (cons (car b) acc)))
-      (t (merge-strs-acc (cdr a) b (cons (car a) acc)))))
-
-  ;; Merge two sorted string lists without recursion depth O(N).
-  (def- merge-strs ((a (list str)) (b (list str))) -> (list str)
-    (merge-strs-acc a b nil))
+    (ad/msort xs (lambda ((a str) (b str)) (not (ad/bytes-lt-p b a)))))
 
   ;; True when a sorted string list contains adjacent duplicates.
   (def- has-adj-dup-str ((xs (list str))) -> bool
@@ -407,34 +389,9 @@
         (tensor-ranges (cdr ts)
                        (if (fx> nb 0) (cons (cons (gguftensor-offset t0) (fx+ (gguftensor-offset t0) nb)) acc) acc)))))
 
-  ;; Sort (offset . end) pairs ascending by offset.
+  ;; Sort (offset . end) pairs ascending by offset via shared bottom-up merge sort.
   (def- sort-ranges ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((sp (split-ranges xs nil nil)))
-        (merge-ranges (sort-ranges (car sp)) (sort-ranges (cdr sp))))))
-
-  ;; Split range list.
-  (def- split-ranges ((xs (list (pair i64 i64))) (a (list (pair i64 i64))) (b (list (pair i64 i64))))
-    -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
-    (if (null xs) (cons a b) (split-ranges (cdr xs) b (cons (car xs) a))))
-
-  ;; Prepend reversed range accumulator onto tail (tail-recursive).
-  (def- rev-app-ranges ((rev (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null rev) tail (rev-app-ranges (cdr rev) (cons (car rev) tail))))
-
-  ;; Tail-recursive merge of two sorted range lists (O(1) stack for up to 65,536 tensors).
-  (def- merge-ranges-acc ((a (list (pair i64 i64))) (b (list (pair i64 i64)))
-                          (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (cond
-      ((null a) (rev-app-ranges acc b))
-      ((null b) (rev-app-ranges acc a))
-      ((fx<= (car (car a)) (car (car b))) (merge-ranges-acc (cdr a) b (cons (car a) acc)))
-      (t (merge-ranges-acc a (cdr b) (cons (car b) acc)))))
-
-  ;; Merge two sorted range lists without recursion depth O(N).
-  (def- merge-ranges ((a (list (pair i64 i64))) (b (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (merge-ranges-acc a b nil))
+    (ad/msort xs (lambda ((a (pair i64 i64)) (b (pair i64 i64))) (fx<= (car a) (car b)))))
 
   ;; True when any two sorted half-open byte ranges overlap.
   (def- ranges-overlap-p ((rs (list (pair i64 i64)))) -> bool
@@ -519,7 +476,7 @@
                   ((fx= vt 8) (enc-gstr (ggufkv-sval kv)))
                   ((and (fx= vt 9) (or (fx= (ggufkv-elem-type kv) 4) (fx= (ggufkv-elem-type kv) 5)))
                    (cat (ad/le32 (ggufkv-elem-type kv))
-                        (cat (ad/le64 (len (ggufkv-iarr kv))) (enc-i32-list (ggufkv-iarr kv) nil))))
+                        (cat (ad/le64 (len (ggufkv-iarr kv))) (ad/enc-u32s (ggufkv-iarr kv)))))
                   ((and (fx= vt 9) (fx= (ggufkv-elem-type kv) 8))
                    (cat (ad/le32 8) (cat (ad/le64 (len (ggufkv-arr kv))) (enc-str-list (ggufkv-arr kv) nil))))
                   (t (error (cat "gguf-write-v3: unsupported KV type " (str vt)))))))))
@@ -527,11 +484,6 @@
   ;; Encode list of GGUF strings.
   (def- enc-str-list ((xs (list str)) (acc (list str))) -> str
     (if (null xs) (bytes-concat (reverse acc)) (enc-str-list (cdr xs) (cons (enc-gstr (car xs)) acc))))
-
-  ;; Encode list of little-endian i32s.
-  (def- enc-i32-list ((xs (list i64)) (acc (list str))) -> str
-    (if (null xs) (bytes-concat (reverse acc))
-      (enc-i32-list (cdr xs) (cons (ad/le32 (fxand (car xs) 4294967295)) acc))))
 
   ;; Encode all KVs.
   (def- enc-kvs ((kvs (list GgufKv)) (acc (list str))) -> str

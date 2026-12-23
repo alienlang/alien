@@ -5,6 +5,7 @@
 
 (import ml_mobile.ampk_check :as ac)
 (import ml_mobile.ampk_defs :as ad)
+(import ml_mobile.ampk_format :as af)
 (import ml_mobile.gguf_pack_io :as pio)
 (import ml_mobile.gguf_stream :as gs)
 (import ml_mobile.packer_plan :as pp)
@@ -340,6 +341,95 @@
       (t (print (cat "[PASS] planner, BF16/F16 & RNE RoPE: reuse=" (cat (str (pp/placedplan-region pp0))
                      " B (< 2624 B), overflow rejected, BF16/F16 exact, cos(1)=0x3f0a5140 & rope_freqs/2=0x3f60a940")))
          0))))
+
+;; Build p aligned one-byte anchors followed by byte-aligned fillers, all live at step zero.
+(def- gap-reqs ((p i64) (al i64) (persistent bool) (n i64) (acc (list pp/BufReq))) -> (list pp/BufReq)
+  (if (fx= n 0) acc
+    (let* ((i (fx- n 1)) (anchor (fx< i p))
+           (r (pp/make-bufreq i (and anchor persistent) 1 (if anchor al 0) 0 0)))
+      (gap-reqs p al persistent i (cons r acc)))))
+
+;; Check the entire 32-byte MEMPLAN record, including flags and reserved bytes, against the layout oracle.
+(def- gap-record-p ((mp str) (i i64) (persistent bool) (off i64) (al i64)) -> bool
+  (let ((pos (fx+ 16 (fx* i 32))))
+    (and (fx= (ad/u32 mp pos) i) (fx= (ad/u32 mp (fx+ pos 4)) (if persistent 1 0))
+         (fx= (ad/u64-at mp (fx+ pos 8)) off) (fx= (ad/u64-at mp (fx+ pos 16)) 1)
+         (fx= (ad/u32 mp (fx+ pos 24)) al) (fx= (ad/u32 mp (fx+ pos 28)) 0))))
+
+;; Each stride has one anchor and stride-1 free bytes, so skip one more anchor per full gap.
+(def- gap-layout-p ((bs (list af/AmpkBuffer)) (p i64) (al i64) (persistent bool) (mp str) (i i64) (n i64)) -> bool
+  (cond
+    ((null bs) (fx= i n))
+    ((fx>= i n) nil)
+    (t (let* ((stride (fxshl 1 al)) (anchor (fx< i p)) (j (fx- i p))
+              (off (if anchor (fx* stride i) (fx+ (fx+ j 1) (fx/ j (fx- stride 1))))))
+         (and (fx= (af/ampkbuffer-offset (car bs)) off) (fx= (af/ampkbuffer-size (car bs)) 1)
+              (or (equal mp "") (gap-record-p mp i (and persistent anchor) off (if anchor al 0)))
+              (gap-layout-p (cdr bs) p al persistent mp (fx+ i 1) n))))))
+
+;; The last anchor ends at (p-1)*stride+1; the region includes its alignment padding. Pin small plans byte for byte.
+(def- gap-plan-p ((p i64) (al i64) (persistent bool)) -> bool
+  (let* ((n (fx+ p (fx+ (fx/ p 4) 1))) (region (fxshl p al))
+         (res (pp/plan-static-buffers (gap-reqs p al persistent n nil))) (plan (cdr (cdr res))))
+    (if (or (not (car res)) (null plan)) nil
+      (let* ((bs (pp/placedplan-buffers plan)) (wire (fx= p 16))
+             (mp (if wire (af/memplan-section (pp/placedplan-region plan) bs nil) "")))
+        (and (fx= (pp/placedplan-region plan) region)
+             (or (not wire) (and (fx= (len mp) (fx+ 16 (fx* n 32))) (fx= (ad/u64-at mp 0) region)
+                                 (fx= (ad/u16 mp 8) n) (fx= (ad/u16 mp 10) 0) (fx= (ad/u32 mp 12) 0)))
+             (gap-layout-p bs p al persistent mp 0 n))))))
+
+;; Build one-byte persistent requests in ID order with per-buffer alignment exponents.
+(def- split-reqs ((als (list i64)) (i i64)) -> (list pp/BufReq)
+  (if (null als) nil
+    (cons (pp/make-bufreq i t 1 (car als) 0 0) (split-reqs (cdr als) (fx+ i 1)))))
+
+;; Extract the complete offset list for the nine-buffer split pin.
+(def- split-offsets ((bs (list af/AmpkBuffer))) -> (list i64)
+  (if (null bs) nil (cons (af/ampkbuffer-offset (car bs)) (split-offsets (cdr bs)))))
+
+;; Placing at 16 splits [1,64); later placements must reuse both the head and the tail.
+(def- gap-split-p () -> bool
+  (let* ((res (pp/plan-static-buffers (split-reqs '(6 6 4 0 5 4 0 0 5) 0))) (plan (cdr (cdr res))))
+    (and (car res) (not (null plan)) (fx= (pp/placedplan-region plan) 128)
+         (equal (split-offsets (pp/placedplan-buffers plan)) '(0 64 16 1 32 48 2 3 96)))))
+
+;; Read scheduled CPU nanoseconds without raising on absent or unreadable procfs.
+(def- gap-cpu-ns () -> i64 (!fs-ro !try)
+  (let* ((fields (s/split-ws (sh/read-file-or "/proc/self/schedstat" "")))
+         (ns (if (null fields) nil (s/parse-uint (car fields)))))
+    (if ns ns 0)))
+
+;; Use one clock for both sizes; fall back to monotonic wall time if any CPU sample is unusable.
+(def- gap-scale ((persistent bool) (trial i64)) -> (pair i64 i64) (!io !fs-ro !try)
+  (let* ((label (if persistent "mixed" "all-transient"))
+         (c0 (gap-cpu-ns)) (w0 (sys-time-ns)) (small (gap-plan-p 2048 6 persistent))
+         (c1 (gap-cpu-ns)) (w1 (sys-time-ns)) (large (and small (gap-plan-p 32768 6 persistent)))
+         (c2 (gap-cpu-ns)) (w2 (sys-time-ns))
+         (cpu (and (fx> c0 0) (fx> c1 c0) (fx> c2 c1)))
+         (t2k (if cpu (fx- c1 c0) (fx- w1 w0))) (t32k (if cpu (fx- c2 c1) (fx- w2 w1)))
+         (info (cat label " gaps, trial " (str trial) ": " (str t2k) " -> " (str t32k) (if cpu " ns CPU" " ns wall"))))
+    (cond
+      ((not large) (print-err (cat "[FAIL] scaled overlap region or offsets: " label)) (cons 1 0))
+      ((and (not cpu) (or (fx<= w0 0) (fx<= t2k 0) (fx<= t32k 0)))
+       (print (cat "[SKIP] no usable planner clock: " label)) (cons 0 1))
+      ((and (fx<= t32k 1500000000) (<= t32k (* 80 (if (fx< t2k 1000000) 1000000 t2k))))
+       (print (cat "[PASS] " info)) (cons 0 0))
+      ((fx< trial 3) (print (cat "[RETRY] " info)) (gap-scale persistent (fx+ trial 1)))
+      (t (print-err (cat "[FAIL] overlap planner exceeded 1500 ms or 80x growth: " info)) (cons 1 0)))))
+
+;; Pin exact layouts and MEMPLAN bytes, then guard both overlap paths against quadratic suffix shifts.
+(def- test-planner-gaps () -> (pair i64 i64) (!io !fs-ro !try)
+  (cond
+    ((not (gap-split-p)) (print-err "[FAIL] persistent two-sided gap split") (cons 1 0))
+    ((not (gap-plan-p 16 6 t)) (print-err "[FAIL] mixed overlap layout or MEMPLAN bytes") (cons 1 0))
+    ((not (and (gap-plan-p 16 4 nil) (gap-plan-p 16 16 nil)))
+     (print-err "[FAIL] all-transient overlap layout or MEMPLAN bytes") (cons 1 0))
+    ((not (gap-plan-p 256 6 t)) (print-err "[FAIL] mixed overlap region or offsets") (cons 1 0))
+    (t (let ((mixed (gap-scale t 1)))
+         (if (fx> (car mixed) 0) mixed
+           (let ((transient (gap-scale nil 1)))
+             (cons (car transient) (fx+ (cdr mixed) (cdr transient)))))))))
 
 ;; True when string is 64 lowercase hex chars.
 (def- hex64-p ((x str) (i i64)) -> bool
@@ -1368,8 +1458,9 @@
          0))))
 
 ;; Entry point.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((f1 (test-planner-numerics))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((gaps (test-planner-gaps))
+         (f1 (fx+ (test-planner-numerics) (car gaps)))
          (f2 (test-models-json))
          (f2b (test-stream-xxh64))
          (f3 (test-gguf-negatives))
@@ -1416,7 +1507,7 @@
              (r-e2e (if (fx= f-pk 0) (test-e2e-native dir gpath p0 p1-stream p-long) (cons 0 0)))
              (r-sz (test-size-report))
              (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f2b f3)) (fx+ (fx+ (fx+ f-pk f-w2p) (fx+ f-big f-kq)) (fx+ (car r-e2e) (car r-sz)))))
-             (skips (fx+ (cdr r-e2e) (cdr r-sz))))
+             (skips (fx+ (cdr gaps) (fx+ (cdr r-e2e) (cdr r-sz)))))
         (sh/rm-rf dir)
         (cond
           ((fx> fails 0)

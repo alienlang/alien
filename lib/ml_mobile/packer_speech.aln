@@ -56,10 +56,6 @@
       (bytes-concat (reverse acc))
       (enc-f32-list (cdr xs) (cons (ad/le32 (f32-bits-canon (car xs))) acc))))
 
-  ;; Encode a list of u32 integers into little-endian bytes.
-  (def- enc-u32s ((xs (list i64)) (acc (list str))) -> str
-    (if (null xs) (bytes-concat (reverse acc)) (enc-u32s (cdr xs) (cons (ad/le32 (car xs)) acc))))
-
   ;; Exact binary64 -> binary32 RNE bit pattern with canonical quiet NaN 0x7fc00000.
   (def- f32-bits-canon ((x f64)) -> i64
     (if (f64= x x) (f64->f32-bits x) 2143289344))
@@ -165,44 +161,38 @@
 
   ;; Build Whisper META variable tail containing keys 3 and 5..16 matching ext/ml_mobile/ampk_speech_abi.h.
   (def build-whisper-meta-tail ((wm rs/WhisperMeta)) -> str
-    (let* ((e0 (list (cons 3 (ad/le32 (rs/whispermeta-eot wm)))
-                     (cons 5 (ad/le32 (rs/whispermeta-eot wm)))
-                     (cons 6 (ad/le32 (rs/whispermeta-sot wm)))
-                     (cons 7 (ad/le32 (rs/whispermeta-prev wm)))
-                     (cons 8 (ad/le32 (rs/whispermeta-nots wm)))
-                     (cons 9 (ad/le32 (rs/whispermeta-blank wm)))
+    (let* ((e0 (list (cons 3 (ad/le32 (rs/whispermeta-eot wm))) (cons 5 (ad/le32 (rs/whispermeta-eot wm)))
+                     (cons 6 (ad/le32 (rs/whispermeta-sot wm))) (cons 7 (ad/le32 (rs/whispermeta-prev wm)))
+                     (cons 8 (ad/le32 (rs/whispermeta-nots wm))) (cons 9 (ad/le32 (rs/whispermeta-blank wm)))
                      (cons 10 (ad/le32 (rs/whispermeta-first-ts wm)))))
            (supp (rs/whispermeta-suppress wm))
-           (e1 (if (null supp) e0 (append e0 (list (cons 11 (enc-u32s supp nil))))))
+           (e1 (if (null supp) e0 (append e0 (list (cons 11 (ad/enc-u32s supp))))))
            (e2 (if (rs/whispermeta-multilingual wm)
                  (append e1 (list (cons 12 (ad/le32 (rs/whispermeta-transcribe wm)))
                                   (cons 13 (ad/le32 (rs/whispermeta-translate wm)))
-                                  (cons 14 (enc-u32s (rs/whispermeta-langs wm) nil))))
+                                  (cons 14 (ad/enc-u32s (rs/whispermeta-langs wm)))))
                  e1))
-           (e3 (if (rs/whispermeta-has-solm wm)
-                 (append e2 (list (cons 15 (ad/le32 (rs/whispermeta-solm wm)))))
-                 e2))
-           (params (list (if (rs/whispermeta-suppress-blank wm) 1 0)
-                         (if (rs/whispermeta-suppress-nst wm) 1 0)
-                         (rs/whispermeta-max-init-ts-ticks wm)))
-           (es (append e3 (list (cons 16 (enc-u32s params nil))))))
-      (enc-tail-entries es (fx+ 4 (fx* 12 (len es))) nil nil)))
-
-  ;; Encode META variable-tail count, records, and payload blob.
-  (def- enc-tail-entries ((es (list (pair i64 str))) (off i64) (r-acc (list str)) (b-acc (list str))) -> str
-    (if (null es)
-      (bytes-concat (list (ad/le32 (len r-acc)) (bytes-concat (reverse r-acc)) (bytes-concat (reverse b-acc))))
-      (let* ((k (car (car es))) (p (cdr (car es))))
-        (enc-tail-entries (cdr es) (fx+ off (len p))
-                          (cons (cat (ad/le32 k) (cat (ad/le32 off) (ad/le32 (len p)))) r-acc)
-                          (cons p b-acc)))))
+           (e3 (if (rs/whispermeta-has-solm wm) (append e2 (list (cons 15 (ad/le32 (rs/whispermeta-solm wm))))) e2))
+           (params (list (if (rs/whispermeta-suppress-blank wm) 1 0) (if (rs/whispermeta-suppress-nst wm) 1 0)
+                         (rs/whispermeta-max-init-ts-ticks wm))))
+      (af/enc-meta-tail (append e3 (list (cons 16 (ad/enc-u32s params)))))))
 
   ;; ---- Whisper tensor fetching, repacking, and plan generation ----
 
-  ;; Fetch raw bytes for a required ggml tensor of expected dims; returns (ok . (err . (dtype . bytes))).
-  (def- (fetch-req-ggml !e) ((ts (list gm/GgmlTensor)) (fetch (fn (i64 i64) str !e)) (name str) (want-dims (list i64)))
+  ;; Indexed map from ggml tensor name to descriptor (built once per inventory).
+  (type GMap (map str gm/GgmlTensor))
+
+  ;; Index ggml tensors by name once in O(T) (keeping first match for exact ggml-find-tensor parity).
+  (def- index-ggml-tensors ((ts (list gm/GgmlTensor)) (m GMap)) -> GMap
+    (if (null ts)
+      m
+      (let* ((t0 (car ts)) (nm (gm/ggmltensor-name t0)))
+        (index-ggml-tensors (cdr ts) (if (null (get m nm)) (put m nm t0) m)))))
+
+  ;; Fetch raw bytes for a required ggml tensor of expected dims via O(1) map lookup.
+  (def- (fetch-req-ggml !e) ((tm GMap) (fetch (fn (i64 i64) str !e)) (name str) (want-dims (list i64)))
     -> (pair bool (pair str (pair i64 str))) !e
-    (let ((gt (gm/ggml-find-tensor ts name)))
+    (let ((gt (get tm name)))
       (cond
         ((null gt) (cons nil (cons (cat "missing required ggml tensor: " name) (cons 0 ""))))
         ((not (equal (gm/ggmltensor-dims gt) want-dims))
@@ -213,9 +203,9 @@
                (cons t (cons "" (cons (gm/ggmltensor-dtype gt) raw)))))))))
 
   ;; Build an AmpkTensor from a 1D/2D F32 vector/matrix (widening F16 -> F32 if needed).
-  (def- (fetch-f32-tensor !e) ((ts (list gm/GgmlTensor)) (fetch (fn (i64 i64) str !e)) (name str) (dims (list i64)))
+  (def- (fetch-f32-tensor !e) ((tm GMap) (fetch (fn (i64 i64) str !e)) (name str) (dims (list i64)))
     -> (pair bool (pair str (? af/AmpkTensor))) !e
-    (let ((r (fetch-req-ggml ts fetch name dims)))
+    (let ((r (fetch-req-ggml tm fetch name dims)))
       (if (not (car r))
         (cons nil (cons (car (cdr r)) nil))
         (let ((w (widen-to-f32 (cdr (cdr (cdr r))) (car (cdr (cdr r))))))
@@ -224,9 +214,9 @@
             (cons t (cons "" (af/make-ampktensor 0 0 dims 0 (cdr w) ""))))))))
 
   ;; Build a projection AmpkTensor (F32, F16, or Q8_0 with layout 0 or 1 per wmode).
-  (def- (fetch-proj-tensor !e) ((ts (list gm/GgmlTensor)) (fetch (fn (i64 i64) str !e)) (name str)
+  (def- (fetch-proj-tensor !e) ((tm GMap) (fetch (fn (i64 i64) str !e)) (name str)
                                 (d0 i64) (d1 i64) (wmode i64)) -> (pair bool (pair str (? af/AmpkTensor))) !e
-    (let ((r (fetch-req-ggml ts fetch name (list d0 d1))))
+    (let ((r (fetch-req-ggml tm fetch name (list d0 d1))))
       (if (not (car r))
         (cons nil (cons (car (cdr r)) nil))
         (let* ((dt (car (cdr (cdr r)))) (raw (cdr (cdr (cdr r))))
@@ -236,15 +226,13 @@
               (cons t (cons "" (af/make-ampktensor 8 1 (list d0 d1) 0 (car pk) (cdr pk)))))
             (cons t (cons "" (af/make-ampktensor dt 0 (list d0 d1) 0 raw ""))))))))
 
-  ;; Fetch a bias vector of n F32/F16 values stored as ggml dims (n), (1 n) or (n 1), normalized to a 1D F32
-  ;; AmpkTensor [n]: whisper.cpp's convert-pt-to-ggml.py reshapes encoder.conv{1,2}.bias to [n, 1], which it
-  ;; writes as dims (1, n).
-  (def- (fetch-bias-tensor !e) ((ts (list gm/GgmlTensor)) (fetch (fn (i64 i64) str !e)) (name str) (n i64))
+  ;; Fetch a bias vector of n F32/F16 values stored as ggml dims (n), (1 n) or (n 1), normalized to 1D F32 [n].
+  (def- (fetch-bias-tensor !e) ((tm GMap) (fetch (fn (i64 i64) str !e)) (name str) (n i64))
     -> (pair bool (pair str (? af/AmpkTensor))) !e
-    (let* ((gt (gm/ggml-find-tensor ts name))
+    (let* ((gt (get tm name))
            (ds (if (null gt) nil (gm/ggmltensor-dims gt)))
            (want (cond ((equal ds (list 1 n)) (list 1 n)) ((equal ds (list n 1)) (list n 1)) (t (list n))))
-           (r (fetch-req-ggml ts fetch name want)))
+           (r (fetch-req-ggml tm fetch name want)))
       (if (not (car r))
         (cons nil (cons (car (cdr r)) nil))
         (let ((w (widen-to-f32 (cdr (cdr (cdr r))) (car (cdr (cdr r))))))
@@ -253,9 +241,9 @@
             (cons t (cons "" (af/make-ampktensor 0 0 (list n) 0 (cdr w) ""))))))))
 
   ;; Fetch and transpose a Whisper Conv1d weight [3, c_in, c_out] to AMPK [3 * c_in, c_out] F32.
-  (def- (fetch-conv3-tensor !e) ((ts (list gm/GgmlTensor)) (fetch (fn (i64 i64) str !e)) (name str)
+  (def- (fetch-conv3-tensor !e) ((tm GMap) (fetch (fn (i64 i64) str !e)) (name str)
                                  (c-in i64) (c-out i64)) -> (pair bool (pair str (? af/AmpkTensor))) !e
-    (let ((r (fetch-req-ggml ts fetch name (list 3 c-in c-out))))
+    (let ((r (fetch-req-ggml tm fetch name (list 3 c-in c-out))))
       (if (not (car r))
         (cons nil (cons (car (cdr r)) nil))
         (let ((w (widen-to-f32 (cdr (cdr (cdr r))) (car (cdr (cdr r))))))
@@ -274,135 +262,159 @@
           (cons nil (cons (car (cdr r)) nil))
           (collect-t-results (cdr rs) (cons t0 acc))))))
 
-  ;; Collect tensors and EncSlots for all Whisper encoder layers 0..nl-1.
-  (def- (load-enc-layers !e) ((ts (list gm/GgmlTensor)) (fetch (fn (i64 i64) str !e)) (l i64) (nl i64)
+  ;; Prepend reversed items xs onto acc in O(|xs|) time.
+  (def- rev-onto-t ((xs (list af/AmpkTensor)) (acc (list af/AmpkTensor))) -> (list af/AmpkTensor)
+    (if (null xs) acc (rev-onto-t (cdr xs) (cons (car xs) acc))))
+
+  ;; Fetch the 9 attention tensors (ln + q/k/v/out) for prefix p + sub ("attn" or "cross_attn").
+  (def- (fetch-attn-items !e) ((tm GMap) (fetch (fn (i64 i64) str !e)) (p str) (sub str) (emb i64) (wmode i64))
+    -> (list (pair bool (pair str (? af/AmpkTensor)))) !e
+    (let ((q (cat p (cat sub "."))))
+      (list (fetch-f32-tensor tm fetch (cat p (cat sub "_ln.weight")) (list emb))
+            (fetch-f32-tensor tm fetch (cat p (cat sub "_ln.bias")) (list emb))
+            (fetch-proj-tensor tm fetch (cat q "query.weight") emb emb wmode)
+            (fetch-f32-tensor tm fetch (cat q "query.bias") (list emb))
+            (fetch-proj-tensor tm fetch (cat q "key.weight") emb emb wmode)
+            (fetch-proj-tensor tm fetch (cat q "value.weight") emb emb wmode)
+            (fetch-f32-tensor tm fetch (cat q "value.bias") (list emb))
+            (fetch-proj-tensor tm fetch (cat q "out.weight") emb emb wmode)
+            (fetch-f32-tensor tm fetch (cat q "out.bias") (list emb)))))
+
+  ;; Fetch the 6 MLP tensors for prefix p.
+  (def- (fetch-mlp-items !e) ((tm GMap) (fetch (fn (i64 i64) str !e)) (p str) (emb i64) (ffn i64) (wmode i64))
+    -> (list (pair bool (pair str (? af/AmpkTensor)))) !e
+    (list (fetch-f32-tensor tm fetch (cat p "mlp_ln.weight") (list emb))
+          (fetch-f32-tensor tm fetch (cat p "mlp_ln.bias") (list emb))
+          (fetch-proj-tensor tm fetch (cat p "mlp.0.weight") emb ffn wmode)
+          (fetch-f32-tensor tm fetch (cat p "mlp.0.bias") (list ffn))
+          (fetch-proj-tensor tm fetch (cat p "mlp.2.weight") ffn emb wmode)
+          (fetch-f32-tensor tm fetch (cat p "mlp.2.bias") (list emb))))
+
+  ;; Build an EncSlot from consecutive tensor IDs starting at tid (15 tensors).
+  (def- encslot-at ((tid i64)) -> EncSlot
+    (make-encslot tid (fx+ tid 1) (fx+ tid 2) (fx+ tid 3) (fx+ tid 4) (fx+ tid 5) (fx+ tid 6) (fx+ tid 7)
+                  (fx+ tid 8) (fx+ tid 9) (fx+ tid 10) (fx+ tid 11) (fx+ tid 12) (fx+ tid 13) (fx+ tid 14)))
+
+  ;; Build a DecSlot from consecutive tensor IDs starting at tid (24 tensors).
+  (def- decslot-at ((tid i64)) -> DecSlot
+    (make-decslot tid (fx+ tid 1) (fx+ tid 2) (fx+ tid 3) (fx+ tid 4) (fx+ tid 5) (fx+ tid 6) (fx+ tid 7)
+                  (fx+ tid 8) (fx+ tid 9) (fx+ tid 10) (fx+ tid 11) (fx+ tid 12) (fx+ tid 13) (fx+ tid 14)
+                  (fx+ tid 15) (fx+ tid 16) (fx+ tid 17) (fx+ tid 18) (fx+ tid 19) (fx+ tid 20) (fx+ tid 21)
+                  (fx+ tid 22) (fx+ tid 23)))
+
+  ;; Collect tensors (reversed acc) and EncSlots for all Whisper encoder layers 0..nl-1 in O(L) time.
+  (def- (load-enc-layers !e) ((tm GMap) (fetch (fn (i64 i64) str !e)) (l i64) (nl i64)
                               (emb i64) (ffn i64) (wmode i64) (tid i64)
                               (t-acc (list af/AmpkTensor)) (s-acc (list EncSlot)))
     -> (pair bool (pair str (pair (list af/AmpkTensor) (list EncSlot)))) !e
     (if (fx>= l nl)
       (cons t (cons "" (cons t-acc (reverse s-acc))))
       (let* ((p (cat "encoder.blocks." (cat (str l) ".")))
-             (items (list (fetch-f32-tensor ts fetch (cat p "attn_ln.weight") (list emb))
-                          (fetch-f32-tensor ts fetch (cat p "attn_ln.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "attn.query.weight") emb emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "attn.query.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "attn.key.weight") emb emb wmode)
-                          (fetch-proj-tensor ts fetch (cat p "attn.value.weight") emb emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "attn.value.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "attn.out.weight") emb emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "attn.out.bias") (list emb))
-                          (fetch-f32-tensor ts fetch (cat p "mlp_ln.weight") (list emb))
-                          (fetch-f32-tensor ts fetch (cat p "mlp_ln.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "mlp.0.weight") emb ffn wmode)
-                          (fetch-f32-tensor ts fetch (cat p "mlp.0.bias") (list ffn))
-                          (fetch-proj-tensor ts fetch (cat p "mlp.2.weight") ffn emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "mlp.2.bias") (list emb))))
+             (items (append (fetch-attn-items tm fetch p "attn" emb wmode) (fetch-mlp-items tm fetch p emb ffn wmode)))
              (cr (collect-t-results items nil)))
         (if (not (car cr))
           (cons nil (cons (car (cdr cr)) (cons nil nil)))
-          (let ((sl (make-encslot tid (fx+ tid 1) (fx+ tid 2) (fx+ tid 3) (fx+ tid 4) (fx+ tid 5)
-                                  (fx+ tid 6) (fx+ tid 7) (fx+ tid 8) (fx+ tid 9) (fx+ tid 10)
-                                  (fx+ tid 11) (fx+ tid 12) (fx+ tid 13) (fx+ tid 14))))
-            (load-enc-layers ts fetch (fx+ l 1) nl emb ffn wmode (fx+ tid 15)
-                             (append t-acc (cdr (cdr cr))) (cons sl s-acc)))))))
+          (load-enc-layers tm fetch (fx+ l 1) nl emb ffn wmode (fx+ tid 15)
+                           (rev-onto-t (cdr (cdr cr)) t-acc) (cons (encslot-at tid) s-acc))))))
 
-  ;; Collect tensors and DecSlots for all Whisper decoder layers 0..nl-1.
-  (def- (load-dec-layers !e) ((ts (list gm/GgmlTensor)) (fetch (fn (i64 i64) str !e)) (l i64) (nl i64)
+  ;; Collect tensors and DecSlots for all Whisper decoder layers 0..nl-1 in O(L) time (reverses t-acc at end).
+  (def- (load-dec-layers !e) ((tm GMap) (fetch (fn (i64 i64) str !e)) (l i64) (nl i64)
                               (emb i64) (ffn i64) (wmode i64) (tid i64)
                               (t-acc (list af/AmpkTensor)) (s-acc (list DecSlot)))
     -> (pair bool (pair str (pair (list af/AmpkTensor) (list DecSlot)))) !e
     (if (fx>= l nl)
-      (cons t (cons "" (cons t-acc (reverse s-acc))))
+      (cons t (cons "" (cons (reverse t-acc) (reverse s-acc))))
       (let* ((p (cat "decoder.blocks." (cat (str l) ".")))
-             (items (list (fetch-f32-tensor ts fetch (cat p "attn_ln.weight") (list emb))
-                          (fetch-f32-tensor ts fetch (cat p "attn_ln.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "attn.query.weight") emb emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "attn.query.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "attn.key.weight") emb emb wmode)
-                          (fetch-proj-tensor ts fetch (cat p "attn.value.weight") emb emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "attn.value.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "attn.out.weight") emb emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "attn.out.bias") (list emb))
-                          (fetch-f32-tensor ts fetch (cat p "cross_attn_ln.weight") (list emb))
-                          (fetch-f32-tensor ts fetch (cat p "cross_attn_ln.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "cross_attn.query.weight") emb emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "cross_attn.query.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "cross_attn.key.weight") emb emb wmode)
-                          (fetch-proj-tensor ts fetch (cat p "cross_attn.value.weight") emb emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "cross_attn.value.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "cross_attn.out.weight") emb emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "cross_attn.out.bias") (list emb))
-                          (fetch-f32-tensor ts fetch (cat p "mlp_ln.weight") (list emb))
-                          (fetch-f32-tensor ts fetch (cat p "mlp_ln.bias") (list emb))
-                          (fetch-proj-tensor ts fetch (cat p "mlp.0.weight") emb ffn wmode)
-                          (fetch-f32-tensor ts fetch (cat p "mlp.0.bias") (list ffn))
-                          (fetch-proj-tensor ts fetch (cat p "mlp.2.weight") ffn emb wmode)
-                          (fetch-f32-tensor ts fetch (cat p "mlp.2.bias") (list emb))))
+             (items (append (fetch-attn-items tm fetch p "attn" emb wmode)
+                            (append (fetch-attn-items tm fetch p "cross_attn" emb wmode)
+                                    (fetch-mlp-items tm fetch p emb ffn wmode))))
              (cr (collect-t-results items nil)))
         (if (not (car cr))
           (cons nil (cons (car (cdr cr)) (cons nil nil)))
-          (let ((sl (make-decslot tid (fx+ tid 1) (fx+ tid 2) (fx+ tid 3) (fx+ tid 4) (fx+ tid 5)
-                                  (fx+ tid 6) (fx+ tid 7) (fx+ tid 8) (fx+ tid 9) (fx+ tid 10)
-                                  (fx+ tid 11) (fx+ tid 12) (fx+ tid 13) (fx+ tid 14) (fx+ tid 15)
-                                  (fx+ tid 16) (fx+ tid 17) (fx+ tid 18) (fx+ tid 19) (fx+ tid 20)
-                                  (fx+ tid 21) (fx+ tid 22) (fx+ tid 23))))
-            (load-dec-layers ts fetch (fx+ l 1) nl emb ffn wmode (fx+ tid 24)
-                             (append t-acc (cdr (cdr cr))) (cons sl s-acc)))))))
+          (load-dec-layers tm fetch (fx+ l 1) nl emb ffn wmode (fx+ tid 24)
+                           (rev-onto-t (cdr (cdr cr)) t-acc) (cons (decslot-at tid) s-acc))))))
 
   ;; Load all Whisper tensors (globals 0..13 + encoder layers + decoder layers).
   (def- (load-whisper-tensors !e) ((m gm/GgmlWhisperModel) (fetch (fn (i64 i64) str !e)) (wmode i64))
     -> (pair bool (pair str (? WhisperTensors))) !e
     (let* ((hp (gm/ggmlwhispermodel-hparams m))
-           (ts (gm/ggmlwhispermodel-tensors m))
-           (emb (gm/ggmlwhisperhparams-n-audio-state hp))
-           (ffn (fx* 4 emb))
-           (tsrc (gm/ggmlwhisperhparams-n-audio-ctx hp))
-           (tmax (gm/ggmlwhisperhparams-n-text-ctx hp))
-           (nm (gm/ggmlwhisperhparams-n-mels hp))
-           (vocab (gm/ggmlwhisperhparams-n-vocab hp))
+           (tm (index-ggml-tensors (gm/ggmlwhispermodel-tensors m) (map)))
+           (emb (gm/ggmlwhisperhparams-n-audio-state hp)) (ffn (fx* 4 emb))
+           (tsrc (gm/ggmlwhisperhparams-n-audio-ctx hp)) (tmax (gm/ggmlwhisperhparams-n-text-ctx hp))
+           (nm (gm/ggmlwhisperhparams-n-mels hp)) (vocab (gm/ggmlwhisperhparams-n-vocab hp))
            (tw (rs/fft400-twiddles))
            (t-hann (af/make-ampktensor 0 0 (list 400 1) 0 (enc-f32-list (rs/hann400) nil) ""))
            (t-tw (af/make-ampktensor 0 0 (list 400 2) 0
                                      (cat (enc-f32-list (car tw) nil) (enc-f32-list (cdr tw) nil)) ""))
            (t-mel (af/make-ampktensor 0 0 (list 201 nm) 0 (gm/ggmlwhispermodel-mel-raw m) ""))
-           (epos-gt (gm/ggml-find-tensor ts "encoder.positional_embedding"))
-           (r-epos (if (null epos-gt)
+           (r-epos (if (null (get tm "encoder.positional_embedding"))
                      (cons t (cons "" (af/make-ampktensor 0 0 (list emb tsrc) 0 (build-sinusoids tsrc emb) "")))
-                     (fetch-f32-tensor ts fetch "encoder.positional_embedding" (list emb tsrc))))
-           (globals (list (cons t (cons "" t-hann))
-                          (cons t (cons "" t-tw))
-                          (cons t (cons "" t-mel))
-                          (fetch-conv3-tensor ts fetch "encoder.conv1.weight" nm emb)
-                          (fetch-bias-tensor ts fetch "encoder.conv1.bias" emb)
-                          (fetch-conv3-tensor ts fetch "encoder.conv2.weight" emb emb)
-                          (fetch-bias-tensor ts fetch "encoder.conv2.bias" emb)
-                          r-epos
-                          (fetch-f32-tensor ts fetch "encoder.ln_post.weight" (list emb))
-                          (fetch-f32-tensor ts fetch "encoder.ln_post.bias" (list emb))
-                          (fetch-proj-tensor ts fetch "decoder.token_embedding.weight" emb vocab 0)
-                          (fetch-f32-tensor ts fetch "decoder.positional_embedding" (list emb tmax))
-                          (fetch-f32-tensor ts fetch "decoder.ln.weight" (list emb))
-                          (fetch-f32-tensor ts fetch "decoder.ln.bias" (list emb))))
+                     (fetch-f32-tensor tm fetch "encoder.positional_embedding" (list emb tsrc))))
+           (globals (list (cons t (cons "" t-hann)) (cons t (cons "" t-tw)) (cons t (cons "" t-mel))
+                          (fetch-conv3-tensor tm fetch "encoder.conv1.weight" nm emb)
+                          (fetch-bias-tensor tm fetch "encoder.conv1.bias" emb)
+                          (fetch-conv3-tensor tm fetch "encoder.conv2.weight" emb emb)
+                          (fetch-bias-tensor tm fetch "encoder.conv2.bias" emb) r-epos
+                          (fetch-f32-tensor tm fetch "encoder.ln_post.weight" (list emb))
+                          (fetch-f32-tensor tm fetch "encoder.ln_post.bias" (list emb))
+                          (fetch-proj-tensor tm fetch "decoder.token_embedding.weight" emb vocab 0)
+                          (fetch-f32-tensor tm fetch "decoder.positional_embedding" (list emb tmax))
+                          (fetch-f32-tensor tm fetch "decoder.ln.weight" (list emb))
+                          (fetch-f32-tensor tm fetch "decoder.ln.bias" (list emb))))
            (gr (collect-t-results globals nil)))
       (if (not (car gr))
         (cons nil (cons (car (cdr gr)) nil))
-        (let ((er (load-enc-layers ts fetch 0 (gm/ggmlwhisperhparams-n-audio-layer hp)
-                                   emb ffn wmode 14 (cdr (cdr gr)) nil)))
+        (let ((er (load-enc-layers tm fetch 0 (gm/ggmlwhisperhparams-n-audio-layer hp)
+                                   emb ffn wmode 14 (reverse (cdr (cdr gr))) nil)))
           (if (not (car er))
             (cons nil (cons (car (cdr er)) nil))
             (let* ((t1 (car (cdr (cdr er))))
-                   (dr (load-dec-layers ts fetch 0 (gm/ggmlwhisperhparams-n-text-layer hp)
+                   (dr (load-dec-layers tm fetch 0 (gm/ggmlwhisperhparams-n-text-layer hp)
                                         emb ffn wmode (len t1) t1 nil)))
               (if (not (car dr))
                 (cons nil (cons (car (cdr dr)) nil))
                 (cons t (cons "" (make-whispertensors (car (cdr (cdr dr)))
                                                       (cdr (cdr (cdr er))) (cdr (cdr (cdr dr)))))))))))))
 
+  ;; Shared Whisper MLP sub-block (LayerNorm + FC1 + erf GELU + FC2 + residual) for encoder and decoder layers.
+  (def- emit-whisper-mlp ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (v-x i64)
+                          (mln-w i64) (mln-b i64) (f1w i64) (f1b i64) (f2w i64) (f2b i64)
+                          (emb i64) (ffn i64) (mode i64) (rows i64) (p-cap i64) (eps-bits i64) (new-x bool))
+    -> (pair i64 pp/PlanB)
+    (let* ((rb-e (fx* 4 emb)) (rb-f (fx* 4 ffn)) (n (if (fx= mode 1) p-cap rows))
+           (sz-e (fx* n rb-e)) (sz-f (fx* n rb-f))
+           (f1-q8 (fx= (pp/tvec-dt tv f1w) 8))
+           (rb-mln (pp/w-act-rb emb f1-q8))
+           (a-mln (pp/pb-alloc-buf pb mode rb-mln rows (fx* n rb-mln))) (v-mln (car a-mln))
+           (a-ff (pp/pb-alloc-buf (cdr (cdr a-mln)) mode rb-f rows sz-f)) (v-ff (car a-ff))
+           (a-tf (pp/pb-alloc-buf (cdr (cdr a-ff)) mode rb-e rows sz-e)) (v-tf (car a-tf))
+           (pb1 (pp/pb-ops (cdr (cdr a-tf))
+                        (list (af/make-ampkop 3 (if f1-q8 5 4) (list v-x mln-w v-mln mln-b) (list emb) eps-bits 0)
+                              (af/make-ampkop 6 4 (list f1w v-mln v-ff f1b) nil 0 0)
+                              (af/make-ampkop 11 0 (list v-ff v-ff) (list ffn 0) 0 0))))
+           (pb2 (pp/emit-q-mm pb1 tv f2w f2b v-ff v-tf ffn mode rows p-cap)))
+      (if new-x
+        (let* ((ax (pp/pb-alloc-buf pb2 mode rb-e rows sz-e)) (vx2 (car ax)))
+          (cons vx2 (pp/pb-op (cdr (cdr ax)) (af/make-ampkop 7 0 (list v-x v-tf vx2) (list emb) 0 0))))
+        (cons v-x (pp/pb-op pb2 (af/make-ampkop 7 0 (list v-x v-tf v-x) (list emb) 0 0))))))
+
+  ;; Shared Whisper QKV projections (fused Q8 or fallback emit-q-mm) for encoder and decoder self-attention.
+  (def- emit-whisper-qkv ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (all-qkv-q8 bool)
+                          (qw i64) (qb i64) (kw i64) (vw i64) (vb i64) (v-ln1 i64)
+                          (v-q i64) (v-k i64) (v-v i64) (emb i64) (mode i64) (rows i64) (p-cap i64)) -> pp/PlanB
+    (if all-qkv-q8
+      (pp/pb-ops pb (list (af/make-ampkop 6 4 (list qw v-ln1 v-q qb) nil 0 0)
+                          (af/make-ampkop 6 0 (list kw v-ln1 v-k) nil 0 0)
+                          (af/make-ampkop 6 4 (list vw v-ln1 v-v vb) nil 0 0)))
+      (pp/emit-q-mm (pp/emit-q-mm (pp/emit-q-mm pb tv qw qb v-ln1 v-q emb mode rows p-cap)
+                                  tv kw -1 v-ln1 v-k emb mode rows p-cap)
+                    tv vw vb v-ln1 v-v emb mode rows p-cap)))
+
   ;; Emit one Whisper decoder layer dl in STEP (self-attn, cross-attn, MLP); returns (v-x-out . pp/PlanB).
   (def- emit-whisper-dec-layer ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (sl DecSlot) (dl i64)
                                 (v-x i64) (emb i64) (ffn i64) (p-cap i64) (eps-bits i64) (sc-bits i64)
                                 (new-x bool)) -> (pair i64 pp/PlanB)
-    (let* ((rb-e (fx* 4 emb)) (rb-f (fx* 4 ffn)) (sz-e (fx* p-cap rb-e)) (sz-f (fx* p-cap rb-f))
+    (let* ((rb-e (fx* 4 emb)) (sz-e (fx* p-cap rb-e))
            (all-qkv-q8 (and (fx= (pp/tvec-dt tv (decslot-qw sl)) 8)
                             (fx= (pp/tvec-dt tv (decslot-kw sl)) 8)
                             (fx= (pp/tvec-dt tv (decslot-vw sl)) 8)))
@@ -415,13 +427,8 @@
            (pb1 (pp/pb-op (cdr (cdr a-ta))
                        (af/make-ampkop 3 ln1-fl (list v-x (decslot-aln-w sl) v-ln1 (decslot-aln-b sl))
                                        (list emb) eps-bits 0)))
-           (pb2 (if all-qkv-q8
-                  (pp/pb-ops pb1 (list (af/make-ampkop 6 4 (list (decslot-qw sl) v-ln1 v-q (decslot-qb sl)) nil 0 0)
-                                    (af/make-ampkop 6 0 (list (decslot-kw sl) v-ln1 v-k) nil 0 0)
-                                    (af/make-ampkop 6 4 (list (decslot-vw sl) v-ln1 v-v (decslot-vb sl)) nil 0 0)))
-                  (pp/emit-q-mm (pp/emit-q-mm (pp/emit-q-mm pb1 tv (decslot-qw sl) (decslot-qb sl) v-ln1 v-q emb 1 0 p-cap)
-                                        tv (decslot-kw sl) -1 v-ln1 v-k emb 1 0 p-cap)
-                             tv (decslot-vw sl) (decslot-vb sl) v-ln1 v-v emb 1 0 p-cap)))
+           (pb2 (emit-whisper-qkv pb1 tv all-qkv-q8 (decslot-qw sl) (decslot-qb sl) (decslot-kw sl)
+                                  (decslot-vw sl) (decslot-vb sl) v-ln1 v-q v-k v-v emb 1 0 p-cap))
            (pb3 (pp/pb-ops pb2 (list (af/make-ampkop 19 0 (list v-k v-v) (list dl) 0 0)
                                   (af/make-ampkop 20 0 (list v-q v-q) (list dl 0) sc-bits 0))))
            (pb4 (pp/pb-op (pp/emit-q-mm pb3 tv (decslot-ow sl) (decslot-ob sl) v-q v-ta emb 1 0 p-cap)
@@ -439,24 +446,9 @@
                               (af/make-ampkop 6 4 (list (decslot-cqw sl) v-cln v-cq (decslot-cqb sl)) nil 0 0)
                               (af/make-ampkop 28 0 (list v-cq v-cq) (list dl) sc-bits 0))))
            (pb6 (pp/pb-op (pp/emit-q-mm pb5 tv (decslot-cow sl) (decslot-cob sl) v-cq v-cta emb 1 0 p-cap)
-                       (af/make-ampkop 7 0 (list v-x v-cta v-x) (list emb) 0 0)))
-           ;; MLP sub-block
-           (f1-q8 (fx= (pp/tvec-dt tv (decslot-f1w sl)) 8))
-           (rb-mln (pp/w-act-rb emb f1-q8))
-           (a-mln (pp/pb-alloc-buf pb6 1 rb-mln 0 (fx* p-cap rb-mln))) (v-mln (car a-mln))
-           (a-ff (pp/pb-alloc-buf (cdr (cdr a-mln)) 1 rb-f 0 sz-f)) (v-ff (car a-ff))
-           (a-tf (pp/pb-alloc-buf (cdr (cdr a-ff)) 1 rb-e 0 sz-e)) (v-tf (car a-tf))
-           (pb7 (pp/pb-ops (cdr (cdr a-tf))
-                        (list (af/make-ampkop 3 (if f1-q8 5 4)
-                                              (list v-x (decslot-mln-w sl) v-mln (decslot-mln-b sl))
-                                              (list emb) eps-bits 0)
-                              (af/make-ampkop 6 4 (list (decslot-f1w sl) v-mln v-ff (decslot-f1b sl)) nil 0 0)
-                              (af/make-ampkop 11 0 (list v-ff v-ff) (list ffn 0) 0 0))))
-           (pb8 (pp/emit-q-mm pb7 tv (decslot-f2w sl) (decslot-f2b sl) v-ff v-tf ffn 1 0 p-cap)))
-      (if new-x
-        (let* ((ax (pp/pb-alloc-buf pb8 1 rb-e 0 sz-e)) (vx2 (car ax)))
-          (cons vx2 (pp/pb-op (cdr (cdr ax)) (af/make-ampkop 7 0 (list v-x v-tf vx2) (list emb) 0 0))))
-        (cons v-x (pp/pb-op pb8 (af/make-ampkop 7 0 (list v-x v-tf v-x) (list emb) 0 0))))))
+                       (af/make-ampkop 7 0 (list v-x v-cta v-x) (list emb) 0 0))))
+      (emit-whisper-mlp pb6 tv v-x (decslot-mln-w sl) (decslot-mln-b sl) (decslot-f1w sl) (decslot-f1b sl)
+                        (decslot-f2w sl) (decslot-f2b sl) emb ffn 1 0 p-cap eps-bits new-x)))
 
   ;; Loop emitting all Whisper decoder layers in STEP.
   (def- emit-whisper-dec-loop ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (slots (list DecSlot)) (dl i64)
@@ -472,7 +464,7 @@
   (def- emit-whisper-enc-layer ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (sl EncSlot) (v-x i64)
                                 (emb i64) (ffn i64) (tsrc i64) (eps-bits i64) (sc-bits i64) (new-x bool))
     -> (pair i64 pp/PlanB)
-    (let* ((rb-e (fx* 4 emb)) (rb-f (fx* 4 ffn)) (sz-e (fx* tsrc rb-e)) (sz-f (fx* tsrc rb-f))
+    (let* ((rb-e (fx* 4 emb)) (sz-e (fx* tsrc rb-e))
            (all-qkv-q8 (and (fx= (pp/tvec-dt tv (encslot-qw sl)) 8)
                             (fx= (pp/tvec-dt tv (encslot-kw sl)) 8)
                             (fx= (pp/tvec-dt tv (encslot-vw sl)) 8)))
@@ -486,33 +478,13 @@
            (pb1 (pp/pb-op (cdr (cdr a-ta))
                        (af/make-ampkop 3 ln1-fl (list v-x (encslot-aln-w sl) v-ln1 (encslot-aln-b sl))
                                        (list emb) eps-bits 0)))
-           (pb2 (if all-qkv-q8
-                  (pp/pb-ops pb1 (list (af/make-ampkop 6 4 (list (encslot-qw sl) v-ln1 v-q (encslot-qb sl)) nil 0 0)
-                                    (af/make-ampkop 6 0 (list (encslot-kw sl) v-ln1 v-k) nil 0 0)
-                                    (af/make-ampkop 6 4 (list (encslot-vw sl) v-ln1 v-v (encslot-vb sl)) nil 0 0)))
-                  (pp/emit-q-mm (pp/emit-q-mm (pp/emit-q-mm pb1 tv (encslot-qw sl) (encslot-qb sl) v-ln1 v-q emb 0 tsrc 1)
-                                        tv (encslot-kw sl) -1 v-ln1 v-k emb 0 tsrc 1)
-                             tv (encslot-vw sl) (encslot-vb sl) v-ln1 v-v emb 0 tsrc 1)))
+           (pb2 (emit-whisper-qkv pb1 tv all-qkv-q8 (encslot-qw sl) (encslot-qb sl) (encslot-kw sl)
+                                  (encslot-vw sl) (encslot-vb sl) v-ln1 v-q v-k v-v emb 0 tsrc 1))
            (pb3 (pp/pb-op pb2 (af/make-ampkop 20 0 (list v-q v-k v-v v-ao) (list 0 1) sc-bits 0)))
            (pb4 (pp/pb-op (pp/emit-q-mm pb3 tv (encslot-ow sl) (encslot-ob sl) v-ao v-ta emb 0 tsrc 1)
-                       (af/make-ampkop 7 0 (list v-x v-ta v-x) (list emb) 0 0)))
-           ;; MLP sub-block
-           (f1-q8 (fx= (pp/tvec-dt tv (encslot-f1w sl)) 8))
-           (rb-mln (pp/w-act-rb emb f1-q8))
-           (a-mln (pp/pb-alloc-buf pb4 0 rb-mln tsrc (fx* tsrc rb-mln))) (v-mln (car a-mln))
-           (a-ff (pp/pb-alloc-buf (cdr (cdr a-mln)) 0 rb-f tsrc sz-f)) (v-ff (car a-ff))
-           (a-tf (pp/pb-alloc-buf (cdr (cdr a-ff)) 0 rb-e tsrc sz-e)) (v-tf (car a-tf))
-           (pb5 (pp/pb-ops (cdr (cdr a-tf))
-                        (list (af/make-ampkop 3 (if f1-q8 5 4)
-                                              (list v-x (encslot-mln-w sl) v-mln (encslot-mln-b sl))
-                                              (list emb) eps-bits 0)
-                              (af/make-ampkop 6 4 (list (encslot-f1w sl) v-mln v-ff (encslot-f1b sl)) nil 0 0)
-                              (af/make-ampkop 11 0 (list v-ff v-ff) (list ffn 0) 0 0))))
-           (pb6 (pp/emit-q-mm pb5 tv (encslot-f2w sl) (encslot-f2b sl) v-ff v-tf ffn 0 tsrc 1)))
-      (if new-x
-        (let* ((ax (pp/pb-alloc-buf pb6 0 rb-e tsrc sz-e)) (vx2 (car ax)))
-          (cons vx2 (pp/pb-op (cdr (cdr ax)) (af/make-ampkop 7 0 (list v-x v-tf vx2) (list emb) 0 0))))
-        (cons v-x (pp/pb-op pb6 (af/make-ampkop 7 0 (list v-x v-tf v-x) (list emb) 0 0))))))
+                       (af/make-ampkop 7 0 (list v-x v-ta v-x) (list emb) 0 0))))
+      (emit-whisper-mlp pb4 tv v-x (encslot-mln-w sl) (encslot-mln-b sl) (encslot-f1w sl) (encslot-f1b sl)
+                        (encslot-f2w sl) (encslot-f2b sl) emb ffn 0 tsrc 1 eps-bits new-x)))
 
   ;; Loop emitting all Whisper encoder layers in AUDIO_ENCODE.
   (def- emit-whisper-enc-loop ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (slots (list EncSlot)) (el i64)
@@ -567,16 +539,12 @@
            (el (gm/ggmlwhisperhparams-n-audio-layer hp)) (dl (gm/ggmlwhisperhparams-n-text-layer hp))
            (tsrc (gm/ggmlwhisperhparams-n-audio-ctx hp)) (tmax (gm/ggmlwhisperhparams-n-text-ctx hp))
            (nm (gm/ggmlwhisperhparams-n-mels hp)) (vocab (gm/ggmlwhisperhparams-n-vocab hp))
-           (eps-bits 925353388) ;; 1e-5f
-           (sc-bits (f32-bits-canon (mp/rsqrt (f64 hd))))
-           (n-frames (fx* 2 tsrc))
-           (pad-r (whisper-pad-pair aw n-frames)))
+           (eps-bits 925353388) (sc-bits (f32-bits-canon (mp/rsqrt (f64 hd))))
+           (n-frames (fx* 2 tsrc)) (pad-r (whisper-pad-pair aw n-frames)))
       (if (not (car pad-r))
         (cons nil (cons "audio_window too small for Whisper reflect padding (needs > 200 samples)" nil))
-        (let* ((pl (car (cdr pad-r))) (pr (cdr (cdr pad-r)))
-               (ts (whispertensors-tensors wt))
-               (tv (pp/list->tvec ts (pvec-empty)))
-               (tvs (pp/build-tensor-views ts 0 nil))
+        (let* ((pl (car (cdr pad-r))) (pr (cdr (cdr pad-r))) (ts (whispertensors-tensors wt))
+               (tv (pp/list->tvec ts (pvec-empty))) (tvs (pp/build-tensor-views ts 0 nil))
                ;; Role buffers 0..6: TOKENS_IN(1), PCM_IN(2), LOGITS_OUT(4), TOKEN_HISTORY(7),
                ;; ENCODER_KV(8), SAMPLER_SCRATCH(11), LOGIT_MASK(13).
                (pb0 (pp/make-planb 7 (len tvs) (map) (reverse tvs) nil))
@@ -613,10 +581,8 @@
                (es (emit-whisper-enc-loop pb-e0 tv (whispertensors-enc wt) 0 v-ex0 emb ffn tsrc eps-bits sc-bits))
                (v-exf (car es))
                (pb-e1 (pp/pb-op (cdr es) (af/make-ampkop 3 4 (list v-exf 8 v-exf 9) (list emb) eps-bits 0)))
-               (need-ca8 (any-cross-q8-p tv (whispertensors-dec wt)))
-               (pb-e2 (if need-ca8
-                        (let* ((rb8 (pp/w-act-rb emb t))
-                               (ac (pp/pb-alloc-buf pb-e1 0 rb8 tsrc (fx* tsrc rb8)))
+               (pb-e2 (if (any-cross-q8-p tv (whispertensors-dec wt))
+                        (let* ((rb8 (pp/w-act-rb emb t)) (ac (pp/pb-alloc-buf pb-e1 0 rb8 tsrc (fx* tsrc rb8)))
                                (v8 (car ac))
                                (pba (pp/pb-op (cdr (cdr ac)) (af/make-ampkop 5 1 (list v-exf v8) (list emb) 0 0))))
                           (emit-cross-kv-loop pba tv (whispertensors-dec wt) 0 v-exf v8 emb tsrc))
@@ -628,46 +594,31 @@
                                 (n-step i64) (kv-fmt i64) (p-cap i64) (max-threads i64)
                                 (aw i64) (eps-bits i64)) -> (pair bool (pair str (? WhSections)))
     (let* ((hp (gm/ggmlwhispermodel-hparams m))
-           (emb (gm/ggmlwhisperhparams-n-audio-state hp))
-           (ffn (fx* 4 emb))
-           (heads (gm/ggmlwhisperhparams-n-audio-head hp))
-           (hd (fx/ emb heads))
-           (el (gm/ggmlwhisperhparams-n-audio-layer hp))
-           (dl (gm/ggmlwhisperhparams-n-text-layer hp))
-           (tsrc (gm/ggmlwhisperhparams-n-audio-ctx hp))
-           (tmax (gm/ggmlwhisperhparams-n-text-ctx hp))
-           (nm (gm/ggmlwhisperhparams-n-mels hp))
-           (vocab (gm/ggmlwhisperhparams-n-vocab hp))
-           (views (reverse (pp/planb-vs pb)))
-           (ops (reverse (pp/planb-ops pb)))
-           (nops (len ops))
-           (n-enc (fx- nops n-step))
-           (vmap (pp/map-view-bufs views 0 (map)))
-           (ivs (pp/derive-intervals ops vmap 0 (map) (map)))
+           (emb (gm/ggmlwhisperhparams-n-audio-state hp)) (ffn (fx* 4 emb))
+           (heads (gm/ggmlwhisperhparams-n-audio-head hp)) (hd (fx/ emb heads))
+           (el (gm/ggmlwhisperhparams-n-audio-layer hp)) (dl (gm/ggmlwhisperhparams-n-text-layer hp))
+           (tsrc (gm/ggmlwhisperhparams-n-audio-ctx hp)) (tmax (gm/ggmlwhisperhparams-n-text-ctx hp))
+           (nm (gm/ggmlwhisperhparams-n-mels hp)) (vocab (gm/ggmlwhisperhparams-n-vocab hp))
+           (views (reverse (pp/planb-vs pb))) (ops (reverse (pp/planb-ops pb)))
+           (nops (len ops)) (n-enc (fx- nops n-step))
+           (ivs (pp/derive-intervals ops (pp/map-view-bufs views 0 (map)) 0 (map) (map)))
            (kv-row (if (fx= kv-fmt 8) (fx/ (fx* 34 hd) 32) (fx* 2 hd)))
            (ekv-sz (fx* 2 (fx* dl (fx* heads (fx* tsrc kv-row)))))
-           (samp-sz (fx+ (fx* 12 vocab) (fx/ (fx+ vocab 7) 8)))
-           (mask-sz (fx/ (fx+ vocab 7) 8))
-           (r-reqs (list (pp/make-bufreq 0 t (fx* 4 p-cap) 6 0 nops)
-                         (pp/make-bufreq 1 t (fx* 4 aw) 6 0 nops)
-                         (pp/make-bufreq 2 t (fx* 4 vocab) 6 0 nops)
-                         (pp/make-bufreq 3 t (fx* 4 tmax) 6 0 nops)
-                         (pp/make-bufreq 4 t ekv-sz 6 0 nops)
-                         (pp/make-bufreq 5 t samp-sz 6 0 nops)
+           (samp-sz (fx+ (fx* 12 vocab) (fx/ (fx+ vocab 7) 8))) (mask-sz (fx/ (fx+ vocab 7) 8))
+           (r-reqs (list (pp/make-bufreq 0 t (fx* 4 p-cap) 6 0 nops) (pp/make-bufreq 1 t (fx* 4 aw) 6 0 nops)
+                         (pp/make-bufreq 2 t (fx* 4 vocab) 6 0 nops) (pp/make-bufreq 3 t (fx* 4 tmax) 6 0 nops)
+                         (pp/make-bufreq 4 t ekv-sz 6 0 nops) (pp/make-bufreq 5 t samp-sz 6 0 nops)
                          (pp/make-bufreq 6 t mask-sz 6 0 nops)))
            (np-reqs (pp/build-nonp-reqs 7 (pp/planb-nb pb) (pp/planb-bsz pb) (car ivs) (cdr ivs) nil))
-           (pr (pp/plan-static-buffers (append r-reqs np-reqs)))
-           (plp (cdr (cdr pr))))
+           (pr (pp/plan-static-buffers (append r-reqs np-reqs))) (plp (cdr (cdr pr))))
       (if (or (not (car pr)) (null plp))
         (cons nil (cons (car (cdr pr)) nil))
-        (let* ((bufs (pp/placedplan-buffers plp))
-               (reg (pp/placedplan-region plp))
+        (let* ((bufs (pp/placedplan-buffers plp)) (reg (pp/placedplan-region plp))
                (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 2 1) (af/make-ampkrole 4 2)
                             (af/make-ampkrole 7 3) (af/make-ampkrole 8 4) (af/make-ampkrole 11 5)
                             (af/make-ampkrole 13 6)))
                (progs (list (af/make-ampkprogram 1 0 n-step) (af/make-ampkprogram 2 n-step n-enc)))
-               (plan-sec (af/plan-section progs views ops))
-               (mp-sec (af/memplan-section reg bufs roles))
+               (plan-sec (af/plan-section progs views ops)) (mp-sec (af/memplan-section reg bufs roles))
                (tail (build-whisper-meta-tail (gm/ggmlwhispermodel-meta m)))
                (meta (af/meta-section
                        (list (cons 0 2) (cons 4 5) (cons 16 (len bufs)) (cons 20 (len roles))
@@ -734,41 +685,41 @@
                                (whacc-tasks a))
                          spans1 sp base en ""))))))
 
+  ;; Push a validated F32 or F16->F32 ggml tensor task onto WhAcc.
+  (def- push-f32-ggml ((a WhAcc) (gt gm/GgmlTensor) (name str) (dims (list i64))) -> WhAcc
+    (let ((dt (gm/ggmltensor-dtype gt)))
+      (cond
+        ((or (fx= dt 0) (fx= dt 1))
+         (push-wh-task a (fx+ dt 1) name dt (gm/ggmltensor-offset gt) (gm/ggmltensor-nbytes gt) 0 0 dims 0 0 ""))
+        (t (wh-fail a (cat name (cat ": expected F32/F16 tensor, got " (gm/ggml-dtype-name dt))))))))
+
   ;; Plan one F32 (or F16->F32) Whisper tensor task without reading its payload.
-  (def- plan-f32-task ((a WhAcc) (ts (list gm/GgmlTensor)) (name str) (dims (list i64))) -> WhAcc
+  (def- plan-f32-task ((a WhAcc) (tm GMap) (name str) (dims (list i64))) -> WhAcc
     (if (not (equal (whacc-err a) ""))
       a
-      (let ((gt (gm/ggml-find-tensor ts name)))
+      (let ((gt (get tm name)))
         (cond
           ((null gt) (wh-fail a (cat "missing required ggml tensor: " name)))
           ((not (equal (gm/ggmltensor-dims gt) dims)) (wh-fail a (cat "unexpected shape on ggml tensor: " name)))
-          ((fx= (gm/ggmltensor-dtype gt) 0)
-           (push-wh-task a 1 name 0 (gm/ggmltensor-offset gt) (gm/ggmltensor-nbytes gt) 0 0 dims 0 0 ""))
-          ((fx= (gm/ggmltensor-dtype gt) 1)
-           (push-wh-task a 2 name 1 (gm/ggmltensor-offset gt) (gm/ggmltensor-nbytes gt) 0 0 dims 0 0 ""))
-          (t (wh-fail a (cat name (cat ": expected F32/F16 tensor, got " (gm/ggml-dtype-name (gm/ggmltensor-dtype gt))))))))))
+          (t (push-f32-ggml a gt name dims))))))
 
   ;; Plan one Whisper bias vector normalized from dims (n), (1 n), or (n 1) to 1D F32 [n].
-  (def- plan-bias-task ((a WhAcc) (ts (list gm/GgmlTensor)) (name str) (n i64)) -> WhAcc
+  (def- plan-bias-task ((a WhAcc) (tm GMap) (name str) (n i64)) -> WhAcc
     (if (not (equal (whacc-err a) ""))
       a
-      (let* ((gt (gm/ggml-find-tensor ts name))
+      (let* ((gt (get tm name))
              (ds (if (null gt) nil (gm/ggmltensor-dims gt)))
              (ok-sh (or (equal ds (list n)) (equal ds (list 1 n)) (equal ds (list n 1)))))
         (cond
           ((null gt) (wh-fail a (cat "missing required ggml tensor: " name)))
           ((not ok-sh) (wh-fail a (cat "unexpected shape on ggml tensor: " name)))
-          ((fx= (gm/ggmltensor-dtype gt) 0)
-           (push-wh-task a 1 name 0 (gm/ggmltensor-offset gt) (gm/ggmltensor-nbytes gt) 0 0 (list n) 0 0 ""))
-          ((fx= (gm/ggmltensor-dtype gt) 1)
-           (push-wh-task a 2 name 1 (gm/ggmltensor-offset gt) (gm/ggmltensor-nbytes gt) 0 0 (list n) 0 0 ""))
-          (t (wh-fail a (cat name (cat ": expected F32/F16 tensor, got " (gm/ggml-dtype-name (gm/ggmltensor-dtype gt))))))))))
+          (t (push-f32-ggml a gt name (list n)))))))
 
   ;; Plan one Whisper projection weight (F32, F16, or Q8_0 layout 0/1) without reading its payload.
-  (def- plan-proj-task ((a WhAcc) (ts (list gm/GgmlTensor)) (name str) (d0 i64) (d1 i64) (wmode i64)) -> WhAcc
+  (def- plan-proj-task ((a WhAcc) (tm GMap) (name str) (d0 i64) (d1 i64) (wmode i64)) -> WhAcc
     (if (not (equal (whacc-err a) ""))
       a
-      (let ((gt (gm/ggml-find-tensor ts name)))
+      (let ((gt (get tm name)))
         (cond
           ((null gt) (wh-fail a (cat "missing required ggml tensor: " name)))
           ((not (equal (gm/ggmltensor-dims gt) (list d0 d1)))
@@ -780,10 +731,10 @@
                              dt lay (list d0 d1) 0 0 "")))))))
 
   ;; Plan one Whisper Conv1d weight [3, c_in, c_out] -> [3 * c_in, c_out] F32 without reading its payload.
-  (def- plan-conv3-task ((a WhAcc) (ts (list gm/GgmlTensor)) (name str) (c-in i64) (c-out i64)) -> WhAcc
+  (def- plan-conv3-task ((a WhAcc) (tm GMap) (name str) (c-in i64) (c-out i64)) -> WhAcc
     (if (not (equal (whacc-err a) ""))
       a
-      (let ((gt (gm/ggml-find-tensor ts name)))
+      (let ((gt (get tm name)))
         (cond
           ((null gt) (wh-fail a (cat "missing required ggml tensor: " name)))
           ((not (equal (gm/ggmltensor-dims gt) (list 3 c-in c-out)))
@@ -793,51 +744,46 @@
           (t (push-wh-task a 4 name (gm/ggmltensor-dtype gt) (gm/ggmltensor-offset gt) (gm/ggmltensor-nbytes gt)
                            0 0 (list (fx* 3 c-in) c-out) c-in c-out ""))))))
 
+  ;; Plan the 9 attention tasks (ln + q/k/v/out) for prefix p + sub ("attn" or "cross_attn").
+  (def- plan-attn-tasks ((a WhAcc) (tm GMap) (p str) (sub str) (emb i64) (wmode i64)) -> WhAcc
+    (let* ((q (cat p (cat sub "."))) (ln (cat p (cat sub "_ln.")))
+           (a1 (plan-f32-task (plan-f32-task a tm (cat ln "weight") (list emb)) tm (cat ln "bias") (list emb)))
+           (a2 (plan-f32-task (plan-proj-task a1 tm (cat q "query.weight") emb emb wmode)
+                              tm (cat q "query.bias") (list emb)))
+           (a3 (plan-proj-task (plan-proj-task a2 tm (cat q "key.weight") emb emb wmode)
+                               tm (cat q "value.weight") emb emb wmode))
+           (a4 (plan-proj-task (plan-f32-task a3 tm (cat q "value.bias") (list emb))
+                               tm (cat q "out.weight") emb emb wmode)))
+      (plan-f32-task a4 tm (cat q "out.bias") (list emb))))
+
+  ;; Plan the 6 MLP tasks for prefix p.
+  (def- plan-mlp-tasks ((a WhAcc) (tm GMap) (p str) (emb i64) (ffn i64) (wmode i64)) -> WhAcc
+    (let* ((a1 (plan-f32-task (plan-f32-task a tm (cat p "mlp_ln.weight") (list emb))
+                              tm (cat p "mlp_ln.bias") (list emb)))
+           (a2 (plan-f32-task (plan-proj-task a1 tm (cat p "mlp.0.weight") emb ffn wmode)
+                              tm (cat p "mlp.0.bias") (list ffn))))
+      (plan-f32-task (plan-proj-task a2 tm (cat p "mlp.2.weight") ffn emb wmode) tm (cat p "mlp.2.bias") (list emb))))
+
   ;; Plan encoder layers l..nl-1 into WhAcc and EncSlots.
-  (def- plan-enc-layers-tasks ((ts (list gm/GgmlTensor)) (l i64) (nl i64) (emb i64) (ffn i64)
+  (def- plan-enc-layers-tasks ((tm GMap) (l i64) (nl i64) (emb i64) (ffn i64)
                                (wmode i64) (tid i64) (a WhAcc) (s-acc (list EncSlot)))
     -> (pair WhAcc (list EncSlot))
     (if (or (fx>= l nl) (not (equal (whacc-err a) "")))
       (cons a (reverse s-acc))
       (let* ((p (cat "encoder.blocks." (cat (str l) ".")))
-             (a1 (plan-f32-task (plan-f32-task a ts (cat p "attn_ln.weight") (list emb)) ts (cat p "attn_ln.bias") (list emb)))
-             (a2 (plan-f32-task (plan-proj-task a1 ts (cat p "attn.query.weight") emb emb wmode) ts (cat p "attn.query.bias") (list emb)))
-             (a3 (plan-proj-task (plan-proj-task a2 ts (cat p "attn.key.weight") emb emb wmode) ts (cat p "attn.value.weight") emb emb wmode))
-             (a4 (plan-proj-task (plan-f32-task a3 ts (cat p "attn.value.bias") (list emb)) ts (cat p "attn.out.weight") emb emb wmode))
-             (a5 (plan-f32-task (plan-f32-task a4 ts (cat p "attn.out.bias") (list emb)) ts (cat p "mlp_ln.weight") (list emb)))
-             (a6 (plan-proj-task (plan-f32-task a5 ts (cat p "mlp_ln.bias") (list emb)) ts (cat p "mlp.0.weight") emb ffn wmode))
-             (a7 (plan-proj-task (plan-f32-task a6 ts (cat p "mlp.0.bias") (list ffn)) ts (cat p "mlp.2.weight") ffn emb wmode))
-             (a8 (plan-f32-task a7 ts (cat p "mlp.2.bias") (list emb)))
-             (sl (make-encslot tid (fx+ tid 1) (fx+ tid 2) (fx+ tid 3) (fx+ tid 4) (fx+ tid 5)
-                               (fx+ tid 6) (fx+ tid 7) (fx+ tid 8) (fx+ tid 9) (fx+ tid 10)
-                               (fx+ tid 11) (fx+ tid 12) (fx+ tid 13) (fx+ tid 14))))
-        (plan-enc-layers-tasks ts (fx+ l 1) nl emb ffn wmode (fx+ tid 15) a8 (cons sl s-acc)))))
+             (a1 (plan-mlp-tasks (plan-attn-tasks a tm p "attn" emb wmode) tm p emb ffn wmode)))
+        (plan-enc-layers-tasks tm (fx+ l 1) nl emb ffn wmode (fx+ tid 15) a1 (cons (encslot-at tid) s-acc)))))
 
   ;; Plan decoder layers l..nl-1 into WhAcc and DecSlots.
-  (def- plan-dec-layers-tasks ((ts (list gm/GgmlTensor)) (l i64) (nl i64) (emb i64) (ffn i64)
+  (def- plan-dec-layers-tasks ((tm GMap) (l i64) (nl i64) (emb i64) (ffn i64)
                                (wmode i64) (tid i64) (a WhAcc) (s-acc (list DecSlot)))
     -> (pair WhAcc (list DecSlot))
     (if (or (fx>= l nl) (not (equal (whacc-err a) "")))
       (cons a (reverse s-acc))
       (let* ((p (cat "decoder.blocks." (cat (str l) ".")))
-             (a1 (plan-f32-task (plan-f32-task a ts (cat p "attn_ln.weight") (list emb)) ts (cat p "attn_ln.bias") (list emb)))
-             (a2 (plan-f32-task (plan-proj-task a1 ts (cat p "attn.query.weight") emb emb wmode) ts (cat p "attn.query.bias") (list emb)))
-             (a3 (plan-proj-task (plan-proj-task a2 ts (cat p "attn.key.weight") emb emb wmode) ts (cat p "attn.value.weight") emb emb wmode))
-             (a4 (plan-proj-task (plan-f32-task a3 ts (cat p "attn.value.bias") (list emb)) ts (cat p "attn.out.weight") emb emb wmode))
-             (a5 (plan-f32-task (plan-f32-task a4 ts (cat p "attn.out.bias") (list emb)) ts (cat p "cross_attn_ln.weight") (list emb)))
-             (a6 (plan-proj-task (plan-f32-task a5 ts (cat p "cross_attn_ln.bias") (list emb)) ts (cat p "cross_attn.query.weight") emb emb wmode))
-             (a7 (plan-proj-task (plan-f32-task a6 ts (cat p "cross_attn.query.bias") (list emb)) ts (cat p "cross_attn.key.weight") emb emb wmode))
-             (a8 (plan-f32-task (plan-proj-task a7 ts (cat p "cross_attn.value.weight") emb emb wmode) ts (cat p "cross_attn.value.bias") (list emb)))
-             (a9 (plan-f32-task (plan-proj-task a8 ts (cat p "cross_attn.out.weight") emb emb wmode) ts (cat p "cross_attn.out.bias") (list emb)))
-             (a10 (plan-f32-task (plan-f32-task a9 ts (cat p "mlp_ln.weight") (list emb)) ts (cat p "mlp_ln.bias") (list emb)))
-             (a11 (plan-f32-task (plan-proj-task a10 ts (cat p "mlp.0.weight") emb ffn wmode) ts (cat p "mlp.0.bias") (list ffn)))
-             (a12 (plan-f32-task (plan-proj-task a11 ts (cat p "mlp.2.weight") ffn emb wmode) ts (cat p "mlp.2.bias") (list emb)))
-             (sl (make-decslot tid (fx+ tid 1) (fx+ tid 2) (fx+ tid 3) (fx+ tid 4) (fx+ tid 5)
-                               (fx+ tid 6) (fx+ tid 7) (fx+ tid 8) (fx+ tid 9) (fx+ tid 10)
-                               (fx+ tid 11) (fx+ tid 12) (fx+ tid 13) (fx+ tid 14) (fx+ tid 15)
-                               (fx+ tid 16) (fx+ tid 17) (fx+ tid 18) (fx+ tid 19) (fx+ tid 20)
-                               (fx+ tid 21) (fx+ tid 22) (fx+ tid 23))))
-        (plan-dec-layers-tasks ts (fx+ l 1) nl emb ffn wmode (fx+ tid 24) a12 (cons sl s-acc)))))
+             (a0 (plan-attn-tasks (plan-attn-tasks a tm p "attn" emb wmode) tm p "cross_attn" emb wmode))
+             (a1 (plan-mlp-tasks a0 tm p emb ffn wmode)))
+        (plan-dec-layers-tasks tm (fx+ l 1) nl emb ffn wmode (fx+ tid 24) a1 (cons (decslot-at tid) s-acc)))))
 
   ;; Convert WhTasks into empty-payload AmpkTensor stubs for plan generation.
   (def- wh-tasks->stubs ((ts (list WhTask)) (acc (list af/AmpkTensor))) -> (list af/AmpkTensor)
@@ -847,32 +793,15 @@
         (wh-tasks->stubs (cdr ts) (cons (af/make-ampktensor (whtask-dst-dtype t0) (whtask-layout t0)
                                                             (whtask-dims t0) (whtask-span t0) "" "") acc)))))
 
-  ;; Four little-endian u32 dims, unused dimensions padded with 1.
-  (def- wh-dims4 ((ds (list i64)) (n i64) (acc (list str))) -> str
-    (if (fx<= n 0)
-      (bytes-concat (reverse acc))
-      (wh-dims4 (if (null ds) nil (cdr ds)) (fx- n 1) (cons (ad/le32 (if (null ds) 1 (car ds))) acc))))
-
   ;; Encode 64-byte TENSORS entries for WhTasks in tensor-ID order.
   (def- wh-tensor-entries ((ts (list WhTask)) (i i64) (acc (list str))) -> str
     (if (null ts)
       (bytes-concat (reverse acc))
-      (let* ((t0 (car ts)) (ds (whtask-dims t0))
-             (e (bytes-concat (list (ad/le32 i) (ad/le16 (whtask-dst-dtype t0)) (ad/le16 (whtask-layout t0))
-                                    (ad/le32 (len ds)) (ad/le32 (whtask-span t0)) (wh-dims4 ds 4 nil)
-                                    (ad/le64 (whtask-qoff t0)) (ad/le64 (whtask-qlen t0))
-                                    (ad/le64 (whtask-soff t0)) (ad/le64 (whtask-slen t0))))))
+      (let* ((t0 (car ts))
+             (e (af/enc-tensor-entry i (whtask-dst-dtype t0) (whtask-layout t0) (whtask-dims t0)
+                                     (whtask-span t0) (whtask-qoff t0) (whtask-qlen t0)
+                                     (whtask-soff t0) (whtask-slen t0))))
         (wh-tensor-entries (cdr ts) (fx+ i 1) (cons e acc)))))
-
-  ;; Encode 16-byte span descriptors for (base . size) pairs.
-  (def- wh-span-entries ((ss (list (pair i64 i64))) (acc (list str))) -> str
-    (if (null ss)
-      (bytes-concat (reverse acc))
-      (wh-span-entries (cdr ss) (cons (cat (ad/le64 (car (car ss))) (ad/le64 (cdr (car ss)))) acc))))
-
-  ;; Encode one 32-byte section table slot.
-  (def- wh-sec-slot ((kind i64) (flags i64) (off i64) (sz i64) (al i64)) -> str
-    (bytes-concat (list (ad/le32 kind) (ad/le32 flags) (ad/le64 off) (ad/le64 sz) (ad/le32 al) (ad/le32 0))))
 
   ;; Assemble and structurally validate the AMPK prefix for a streaming Whisper layout.
   (def- build-whisper-stream-layout ((secs WhSections) (tasks (list WhTask)) (spans (list (pair i64 i64))))
@@ -881,48 +810,20 @@
            (wend (fx+ (car last-sp) (cdr last-sp)))
            (wsize (ad/align-up (if (fx= wend 0) 65536 wend) 65536))
            (ten (bytes-concat (list (ad/le32 (len tasks)) (ad/le32 (len spans)) (ad/le64 0)
-                                    (wh-tensor-entries tasks 0 nil) (wh-span-entries spans nil))))
-           (meta (whsections-meta secs)) (tok (whsections-tok secs))
-           (plan (whsections-plan secs)) (mp (whsections-memplan secs))
-           (off-meta 640)
-           (off-tok (ad/align-up (fx+ off-meta (len meta)) 64))
-           (off-ten (ad/align-up (fx+ off-tok (len tok)) 64))
-           (off-plan (ad/align-up (fx+ off-ten (len ten)) 64))
-           (off-mp (ad/align-up (fx+ off-plan (len plan)) 64))
-           (off-w (ad/align-up (fx+ off-mp (len mp)) 65536))
-           (fsize (fx+ off-w wsize)))
-      (cond
-        ((fx> off-w 67108864) (cons nil (cons "output Whisper AMPK structural prefix exceeds 64 MiB" nil)))
-        ((fx>= fsize 1099511627776) (cons nil (cons "the file reaches 2^40 bytes" nil)))
-        (t (let* ((hdr (bytes-concat (list (ad/le32 1263553857) (ad/le16 1) (ad/le16 0) (ad/le32 128) (ad/le32 6)
-                                           (ad/le64 fsize) (ad/le32 0) (ad/le32 0)
-                                           (cat "alien-speech-pack-w5" (ad/zeros 4)) (ad/le64 0) (ad/zeros 64))))
-                  (tbl (bytes-concat (list (wh-sec-slot 1 0 off-meta (len meta) 6)
-                                           (wh-sec-slot 6 0 off-tok (len tok) 6)
-                                           (wh-sec-slot 2 0 off-ten (len ten) 6)
-                                           (wh-sec-slot 4 0 off-plan (len plan) 6)
-                                           (wh-sec-slot 5 0 off-mp (len mp) 6)
-                                           (wh-sec-slot 3 0 off-w wsize 16)
-                                           (ad/zeros 320))))
-                  (body (bytes-concat (list meta (ad/zeros (fx- off-tok (fx+ off-meta (len meta))))
-                                            tok (ad/zeros (fx- off-ten (fx+ off-tok (len tok))))
-                                            ten (ad/zeros (fx- off-plan (fx+ off-ten (len ten))))
-                                            plan (ad/zeros (fx- off-mp (fx+ off-plan (len plan))))
-                                            mp (ad/zeros (fx- off-w (fx+ off-mp (len mp)))))))
-                  (pref (cat hdr (cat tbl body)))
-                  (p1152 (sub pref 0 1152))
-                  (v1 (ac/check-prefix p1152 fsize nil))
-                  (v2 (if (ac/v-ok-p v1) (ac/check-tensors ten (len ten) wsize) v1))
-                  (v3 (if (ac/v-ok-p v2) (pc/check-plan-full p1152 ten plan mp) v2)))
-             (if (not (ac/v-ok-p v3))
-               (cons nil (cons (cat "the structural checker rejects it: rule "
-                                    (cat (str (ac/verdict-check v3)) (cat " at " (str (ac/verdict-where v3))))) nil))
-               (cons t (cons "" (make-whstreamlayout pref off-w wsize fsize tasks)))))))))
+                                    (wh-tensor-entries tasks 0 nil) (af/enc-span-entries spans nil))))
+           (pr (af/build-stream-prefix "alien-speech-pack-w5" "Whisper " t (whsections-meta secs) (whsections-tok secs)
+                                       ten (whsections-plan secs) (whsections-memplan secs) wsize)))
+      (if (not (car pr))
+        (cons nil (cons (car (cdr pr)) nil))
+        (let* ((pref (car (cdr (cdr pr)))) (off-w (car (cdr (cdr (cdr pr)))))
+               (wsz (car (cdr (cdr (cdr (cdr pr)))))) (fsize (cdr (cdr (cdr (cdr (cdr pr)))))))
+          (cons t (cons "" (make-whstreamlayout pref off-w wsz fsize tasks)))))))
 
   ;; Plan all Whisper globals + encoder/decoder layers into WhTasks without reading tensor payload bytes.
   (def- plan-whisper-all-tasks ((m gm/GgmlWhisperModel) (wmode i64))
     -> (pair WhAcc (pair (list EncSlot) (list DecSlot)))
-    (let* ((hp (gm/ggmlwhispermodel-hparams m)) (ts (gm/ggmlwhispermodel-tensors m))
+    (let* ((hp (gm/ggmlwhispermodel-hparams m))
+           (tm (index-ggml-tensors (gm/ggmlwhispermodel-tensors m) (map)))
            (emb (gm/ggmlwhisperhparams-n-audio-state hp)) (ffn (fx* 4 emb))
            (tsrc (gm/ggmlwhisperhparams-n-audio-ctx hp)) (tmax (gm/ggmlwhisperhparams-n-text-ctx hp))
            (nm (gm/ggmlwhisperhparams-n-mels hp)) (vocab (gm/ggmlwhisperhparams-n-vocab hp))
@@ -932,54 +833,46 @@
            (a2 (push-wh-task a1 0 "fft400_tw" 0 0 0 0 0 (list 400 2) 0 0
                              (cat (enc-f32-list (car tw) nil) (enc-f32-list (cdr tw) nil))))
            (a3 (push-wh-task a2 0 "mel_filters" 0 0 0 0 0 (list 201 nm) 0 0 (gm/ggmlwhispermodel-mel-raw m)))
-           (a4 (plan-bias-task (plan-conv3-task a3 ts "encoder.conv1.weight" nm emb) ts "encoder.conv1.bias" emb))
-           (a5 (plan-bias-task (plan-conv3-task a4 ts "encoder.conv2.weight" emb emb) ts "encoder.conv2.bias" emb))
-           (epos-gt (gm/ggml-find-tensor ts "encoder.positional_embedding"))
-           (a6 (if (null epos-gt)
+           (a4 (plan-bias-task (plan-conv3-task a3 tm "encoder.conv1.weight" nm emb) tm "encoder.conv1.bias" emb))
+           (a5 (plan-bias-task (plan-conv3-task a4 tm "encoder.conv2.weight" emb emb) tm "encoder.conv2.bias" emb))
+           (a6 (if (null (get tm "encoder.positional_embedding"))
                  (push-wh-task a5 0 "encoder.positional_embedding" 0 0 0 0 0 (list emb tsrc) 0 0 (build-sinusoids tsrc emb))
-                 (plan-f32-task a5 ts "encoder.positional_embedding" (list emb tsrc))))
-           (a7 (plan-f32-task (plan-f32-task a6 ts "encoder.ln_post.weight" (list emb)) ts "encoder.ln_post.bias" (list emb)))
-           (a8 (plan-f32-task (plan-proj-task a7 ts "decoder.token_embedding.weight" emb vocab 0) ts "decoder.positional_embedding" (list emb tmax)))
-           (a9 (plan-f32-task (plan-f32-task a8 ts "decoder.ln.weight" (list emb)) ts "decoder.ln.bias" (list emb)))
-           (er (plan-enc-layers-tasks ts 0 (gm/ggmlwhisperhparams-n-audio-layer hp) emb ffn wmode 14 a9 nil))
-           (dr (plan-dec-layers-tasks ts 0 (gm/ggmlwhisperhparams-n-text-layer hp) emb ffn wmode
+                 (plan-f32-task a5 tm "encoder.positional_embedding" (list emb tsrc))))
+           (a7 (plan-f32-task (plan-f32-task a6 tm "encoder.ln_post.weight" (list emb))
+                              tm "encoder.ln_post.bias" (list emb)))
+           (a8 (plan-f32-task (plan-proj-task a7 tm "decoder.token_embedding.weight" emb vocab 0)
+                              tm "decoder.positional_embedding" (list emb tmax)))
+           (a9 (plan-f32-task (plan-f32-task a8 tm "decoder.ln.weight" (list emb)) tm "decoder.ln.bias" (list emb)))
+           (er (plan-enc-layers-tasks tm 0 (gm/ggmlwhisperhparams-n-audio-layer hp) emb ffn wmode 14 a9 nil))
+           (dr (plan-dec-layers-tasks tm 0 (gm/ggmlwhisperhparams-n-text-layer hp) emb ffn wmode
                                       (len (whacc-tasks (car er))) (car er) nil)))
       (cons (car dr) (cons (cdr er) (cdr dr)))))
 
-  ;; Validate a parsed Whisper ggml model and build its complete pre-validated streaming AMPK layout without
-  ;; loading any weight tensor bytes (supports arbitrary multi-100 MiB tensors and multi-GiB models).
+  ;; Return an error result for whisper-plan-stream.
+  (def- wh-plan-err ((msg str)) -> (pair bool (pair str (? WhStreamLayout))) (cons nil (cons msg nil)))
+
+  ;; Validate a parsed Whisper ggml model and build its streaming AMPK layout without loading weight tensor bytes.
   (def whisper-plan-stream ((m gm/GgmlWhisperModel) (wmode i64) (kv-fmt i64)
                             (p-cap i64) (max-threads i64) (audio-window i64))
     -> (pair bool (pair str (? WhStreamLayout)))
-    (let* ((hp (gm/ggmlwhispermodel-hparams m))
-           (emb (gm/ggmlwhisperhparams-n-audio-state hp))
-           (heads (gm/ggmlwhisperhparams-n-audio-head hp))
-           (tsrc (gm/ggmlwhisperhparams-n-audio-ctx hp))
-           (tmax (gm/ggmlwhisperhparams-n-text-ctx hp))
-           (hd (if (fx> heads 0) (fx/ emb heads) 0))
+    (let* ((hp (gm/ggmlwhispermodel-hparams m)) (emb (gm/ggmlwhisperhparams-n-audio-state hp))
+           (heads (gm/ggmlwhisperhparams-n-audio-head hp)) (tsrc (gm/ggmlwhisperhparams-n-audio-ctx hp))
+           (tmax (gm/ggmlwhisperhparams-n-text-ctx hp)) (hd (if (fx> heads 0) (fx/ emb heads) 0))
            (aw0 (if (fx> audio-window 0) audio-window (let ((d (fx* 320 tsrc))) (if (fx> d 480000) 480000 d)))))
       (cond
-        ((and (not (fx= wmode 0)) (not (fx= wmode 1)))
-         (cons nil (cons "wmode must be 0 (Layout 0) or 1 (Layout 1)" nil)))
-        ((fx< audio-window 0)
-         (cons nil (cons "audio-window out of range 0..480000" nil)))
+        ((and (not (fx= wmode 0)) (not (fx= wmode 1))) (wh-plan-err "wmode must be 0 (Layout 0) or 1 (Layout 1)"))
+        ((fx< audio-window 0) (wh-plan-err "audio-window out of range 0..480000"))
         ((fx> emb 2048)
-         (cons nil (cons "Whisper embed exceeds AMPK v1 CONV1D 2048-channel cap (supported: tiny through large-v3-turbo)" nil)))
-        ((or (not (fx= (fxmod emb heads) 0))
-             (not (ad/member-p hd (list 32 64 80 96 128 256))))
-         (cons nil (cons "Whisper head_dim must divide embed and lie in {32,64,80,96,128,256}" nil)))
-        ((and (not (fx= kv-fmt 1)) (not (fx= kv-fmt 8)))
-         (cons nil (cons "kv-fmt must be 1 (F16) or 8 (Q8_0)" nil)))
-        ((and (fx= kv-fmt 8) (not (fx= (fxmod hd 32) 0)))
-         (cons nil (cons "Q8_0 KV requires head_dim multiple of 32" nil)))
-        ((or (fx< p-cap 1) (fx> p-cap 512) (fx> p-cap tmax))
-         (cons nil (cons "p-cap out of range 1..min(512, t_max)" nil)))
-        ((or (fx< max-threads 1) (fx> max-threads 64))
-         (cons nil (cons "max-threads must be in 1..64" nil)))
-        ((or (fx< aw0 1) (fx> aw0 480000))
-         (cons nil (cons "audio-window out of range 1..480000" nil)))
+         (wh-plan-err "Whisper embed exceeds AMPK v1 CONV1D 2048-channel cap (supported: tiny through large-v3-turbo)"))
+        ((or (not (fx= (fxmod emb heads) 0)) (not (ad/member-p hd (list 32 64 80 96 128 256))))
+         (wh-plan-err "Whisper head_dim must divide embed and lie in {32,64,80,96,128,256}"))
+        ((and (not (fx= kv-fmt 1)) (not (fx= kv-fmt 8))) (wh-plan-err "kv-fmt must be 1 (F16) or 8 (Q8_0)"))
+        ((and (fx= kv-fmt 8) (not (fx= (fxmod hd 32) 0))) (wh-plan-err "Q8_0 KV requires head_dim multiple of 32"))
+        ((or (fx< p-cap 1) (fx> p-cap 512) (fx> p-cap tmax)) (wh-plan-err "p-cap out of range 1..min(512, t_max)"))
+        ((or (fx< max-threads 1) (fx> max-threads 64)) (wh-plan-err "max-threads must be in 1..64"))
+        ((or (fx< aw0 1) (fx> aw0 480000)) (wh-plan-err "audio-window out of range 1..480000"))
         ((rs/whispermeta-suppress-nst (gm/ggmlwhispermodel-meta m))
-         (cons nil (cons "Whisper non-speech suppression is unsupported in v1" nil)))
+         (wh-plan-err "Whisper non-speech suppression is unsupported in v1"))
         (t (let ((tr (build-whisper-tokenizer (gm/ggmlwhispermodel-tokens m))))
              (if (not (car tr))
                (cons nil (cons (cdr tr) nil))
@@ -997,28 +890,22 @@
                        ((fx> last-sz 1073741824) (cons nil (cons "a span holds at most 1 GiB" nil)))
                        (t (build-whisper-stream-layout sp tasks spans))))))))))))
 
-  ;; Pack a parsed Whisper ggml model (F32, F16, or Q8_0; English-only or multilingual) into a validated AMPK v1 package.
-  ;; `wmode`: 0=Layout 0, 1=Layout 1 interleaved R=4 for Q8_0 projections; `audio-window`: 0 uses default min(480000, 320*T_src).
-  ;; Fails cleanly upfront when the package exceeds Alien's 64 MiB string limit (use whisper_pack_io.pack-ggml-whisper-file).
+  ;; Pack a parsed Whisper ggml model (F32/F16/Q8_0) into a validated AMPK v1 package (<= 64 MiB; wmode 0/1).
   (def pack-ggml-whisper ((m gm/GgmlWhisperModel) (fetch (fn (i64 i64) str)) (wmode i64)
                           (kv-fmt i64) (p-cap i64) (max-threads i64) (audio-window i64)) -> (pair bool str)
-    (let* ((pr (whisper-plan-stream m wmode kv-fmt p-cap max-threads audio-window))
-           (sl (cdr (cdr pr))))
+    (let* ((pr (whisper-plan-stream m wmode kv-fmt p-cap max-threads audio-window)) (sl (cdr (cdr pr))))
       (cond
         ((or (not (car pr)) (null sl)) (cons nil (car (cdr pr))))
         ((fx> (whstreamlayout-file-size sl) 67108864)
          (cons nil "packed Whisper AMPK exceeds 64 MiB in-memory string limit; use whisper_pack_io.pack-ggml-whisper-file"))
-        (t (let* ((hp (gm/ggmlwhispermodel-hparams m))
-                  (tsrc (gm/ggmlwhisperhparams-n-audio-ctx hp))
+        (t (let* ((tsrc (gm/ggmlwhisperhparams-n-audio-ctx (gm/ggmlwhispermodel-hparams m)))
                   (aw0 (if (fx> audio-window 0) audio-window (let ((d (fx* 320 tsrc))) (if (fx> d 480000) 480000 d))))
                   (tr (build-whisper-tokenizer (gm/ggmlwhispermodel-tokens m)))
-                  (lr (load-whisper-tensors m fetch wmode))
-                  (wt (cdr (cdr lr))))
+                  (lr (load-whisper-tensors m fetch wmode)) (wt (cdr (cdr lr))))
              (cond
                ((not (car tr)) (cons nil (cdr tr)))
                ((or (not (car lr)) (null wt)) (cons nil (car (cdr lr))))
-               (t (let* ((sr (build-and-pack-whisper m wt (cdr tr) kv-fmt p-cap max-threads aw0))
-                         (secs (cdr (cdr sr))))
+               (t (let* ((sr (build-and-pack-whisper m wt (cdr tr) kv-fmt p-cap max-threads aw0)) (secs (cdr (cdr sr))))
                     (if (or (not (car sr)) (null secs))
                       (cons nil (car (cdr sr)))
                       (af/pack-ampk-full (af/make-ampkspec "alien-speech-pack-w5" (whsections-meta secs)
@@ -1027,10 +914,10 @@
 
   ;; ---- Silero VAD v5 packer (Section 9.3) ----
 
-  ;; Fetch and widen a named VAD tensor (ignoring exact shape); returns (ok . (err . (dims . f32-bytes))).
-  (def- fetch-vad-f32 ((ts (list gm/GgmlTensor)) (fetch (fn (i64 i64) str)) (name str))
+  ;; Fetch and widen a named VAD tensor (ignoring exact shape) via O(1) map lookup.
+  (def- fetch-vad-f32 ((tm GMap) (fetch (fn (i64 i64) str)) (name str))
     -> (pair bool (pair str (pair (list i64) str)))
-    (let ((gt (gm/ggml-find-tensor ts name)))
+    (let ((gt (get tm name)))
       (if (null gt)
         (cons nil (cons (cat "missing required Silero VAD tensor: " name) (cons nil "")))
         (let ((raw (funcall fetch (gm/ggmltensor-offset gt) (gm/ggmltensor-nbytes gt))))
@@ -1041,25 +928,27 @@
                 (cons nil (cons (cat name (cat ": " (cdr w))) (cons nil "")))
                 (cons t (cons "" (cons (gm/ggmltensor-dims gt) (cdr w)))))))))))
 
+  ;; Fetch a list of required VAD tensors in order, stopping on first error.
+  (def- fetch-vad-list ((tm GMap) (fetch (fn (i64 i64) str)) (names (list str))
+                        (acc (list (pair bool (pair str (pair (list i64) str))))))
+    -> (pair bool (pair str (list (pair bool (pair str (pair (list i64) str))))))
+    (if (null names)
+      (cons t (cons "" (reverse acc)))
+      (let ((r (fetch-vad-f32 tm fetch (car names))))
+        (if (not (car r)) (cons nil (cons (car (cdr r)) nil)) (fetch-vad-list tm fetch (cdr names) (cons r acc))))))
+
   ;; Load all Silero VAD v5 tensors and slice Conv1d weights for exact pad=1 execution.
   (def- load-vad-tensors ((m gm/GgmlVadModel) (fetch (fn (i64 i64) str)))
     -> (pair bool (pair str (? VadTensors)))
-    (let* ((ts (gm/ggmlvadmodel-tensors m))
-           (r-stft (fetch-vad-f32 ts fetch "_model.stft.forward_basis_buffer"))
-           (r-e0w (if (car r-stft) (fetch-vad-f32 ts fetch "_model.encoder.0.reparam_conv.weight") r-stft))
-           (r-e0b (if (car r-e0w) (fetch-vad-f32 ts fetch "_model.encoder.0.reparam_conv.bias") r-e0w))
-           (r-e1w (if (car r-e0b) (fetch-vad-f32 ts fetch "_model.encoder.1.reparam_conv.weight") r-e0b))
-           (r-e1b (if (car r-e1w) (fetch-vad-f32 ts fetch "_model.encoder.1.reparam_conv.bias") r-e1w))
-           (r-e2w (if (car r-e1b) (fetch-vad-f32 ts fetch "_model.encoder.2.reparam_conv.weight") r-e1b))
-           (r-e2b (if (car r-e2w) (fetch-vad-f32 ts fetch "_model.encoder.2.reparam_conv.bias") r-e2w))
-           (r-e3w (if (car r-e2b) (fetch-vad-f32 ts fetch "_model.encoder.3.reparam_conv.weight") r-e2b))
-           (r-e3b (if (car r-e3w) (fetch-vad-f32 ts fetch "_model.encoder.3.reparam_conv.bias") r-e3w))
-           (r-wih (if (car r-e3b) (fetch-vad-f32 ts fetch "_model.decoder.rnn.weight_ih") r-e3b))
-           (r-whh (if (car r-wih) (fetch-vad-f32 ts fetch "_model.decoder.rnn.weight_hh") r-wih))
-           (r-out (if (car r-whh) (fetch-vad-f32 ts fetch "_model.decoder.decoder.2.weight") r-whh)))
-      (if (not (car r-out))
-        (cons nil (cons (car (cdr r-out)) nil))
-        (finish-vad-tensors m fetch (list r-stft r-e0w r-e0b r-e1w r-e1b r-e2w r-e2b r-e3w r-e3b r-wih r-whh r-out)))))
+    (let* ((tm (index-ggml-tensors (gm/ggmlvadmodel-tensors m) (map)))
+           (rr (fetch-vad-list tm fetch
+                               (list "_model.stft.forward_basis_buffer" "_model.encoder.0.reparam_conv.weight"
+                                     "_model.encoder.0.reparam_conv.bias" "_model.encoder.1.reparam_conv.weight"
+                                     "_model.encoder.1.reparam_conv.bias" "_model.encoder.2.reparam_conv.weight"
+                                     "_model.encoder.2.reparam_conv.bias" "_model.encoder.3.reparam_conv.weight"
+                                     "_model.encoder.3.reparam_conv.bias" "_model.decoder.rnn.weight_ih"
+                                     "_model.decoder.rnn.weight_hh" "_model.decoder.decoder.2.weight") nil)))
+      (if (not (car rr)) (cons nil (cons (car (cdr rr)) nil)) (finish-vad-tensors m tm fetch (cdr (cdr rr))))))
 
   ;; The dims of a fetched VAD tensor result.
   (def- vr-dims ((r (pair bool (pair str (pair (list i64) str))))) -> (list i64) (car (cdr (cdr r))))
@@ -1121,24 +1010,22 @@
                               (cons (sub raw im (fx+ im 1024)) (cons (sub raw re (fx+ re 1024)) acc))))))
 
   ;; Fetch an optional VAD tensor that must hold exactly n F32 values: (ok . (err . (present . f32-bytes))).
-  (def- fetch-opt-vad ((ts (list gm/GgmlTensor)) (fetch (fn (i64 i64) str)) (name str) (n i64))
+  (def- fetch-opt-vad ((tm GMap) (fetch (fn (i64 i64) str)) (name str) (n i64))
     -> (pair bool (pair str (pair bool str)))
-    (if (null (gm/ggml-find-tensor ts name))
+    (if (null (get tm name))
       (cons t (cons "" (cons nil "")))
-      (let ((r (fetch-vad-f32 ts fetch name)))
+      (let ((r (fetch-vad-f32 tm fetch name)))
         (cond
           ((not (car r)) (cons nil (cons (car (cdr r)) (cons nil ""))))
           ((not (fx= (len (vr-bytes r)) (fx* 4 n)))
            (cons nil (cons (cat "Silero tensor has the wrong element count: " name) (cons nil ""))))
           (t (cons t (cons "" (cons t (vr-bytes r)))))))))
 
-  ;; Validate Silero VAD tensor shapes and byte lengths, combine LSTM weights/biases, interleave the STFT basis,
-  ;; and build sliced Conv1d AmpkTensors; rs holds the 12 fetched tensors in load-vad-tensors order.
-  (def- finish-vad-tensors ((m gm/GgmlVadModel) (fetch (fn (i64 i64) str))
+  ;; Validate Silero VAD tensor shapes/lengths, combine LSTM weights/biases, interleave STFT basis, and build Conv1ds.
+  (def- finish-vad-tensors ((m gm/GgmlVadModel) (tm GMap) (fetch (fn (i64 i64) str))
                             (rs (list (pair bool (pair str (pair (list i64) str))))))
     -> (pair bool (pair str (? VadTensors)))
-    (let* ((ts (gm/ggmlvadmodel-tensors m))
-           (sd (vr-dims (at rs 0))) (d0 (vr-dims (at rs 1))) (d1 (vr-dims (at rs 3)))
+    (let* ((sd (vr-dims (at rs 0))) (d0 (vr-dims (at rs 1))) (d1 (vr-dims (at rs 3)))
            (d2 (vr-dims (at rs 5))) (d3 (vr-dims (at rs 7))) (dih (vr-dims (at rs 9))) (dhh (vr-dims (at rs 10)))
            (se (vad-shape-error sd d0 d1 d2 d3 dih dhh)))
       (if (not (null se))
@@ -1146,9 +1033,11 @@
         (let* ((stft-out (at sd (fx- (len sd) 1))) (n-bins (fx/ stft-out 2)) (hid (car dhh))
                (cs (list n-bins (at d0 2) (at d1 2) (at d2 2) (at d3 2)))
                (be (vad-bytes-error rs cs hid (gm/ggmlvadmodel-hparams m)))
-               (rbih (if (null be) (fetch-opt-vad ts fetch "_model.decoder.rnn.bias_ih" (fx* 4 hid)) (cons nil (cons be (cons nil "")))))
-               (rbhh (if (car rbih) (fetch-opt-vad ts fetch "_model.decoder.rnn.bias_hh" (fx* 4 hid)) rbih))
-               (rob (if (car rbhh) (fetch-opt-vad ts fetch "_model.decoder.decoder.2.bias" 1) rbhh)))
+               (rbih (if (null be)
+                       (fetch-opt-vad tm fetch "_model.decoder.rnn.bias_ih" (fx* 4 hid))
+                       (cons nil (cons be (cons nil "")))))
+               (rbhh (if (car rbih) (fetch-opt-vad tm fetch "_model.decoder.rnn.bias_hh" (fx* 4 hid)) rbih))
+               (rob (if (car rbhh) (fetch-opt-vad tm fetch "_model.decoder.decoder.2.bias" 1) rbhh)))
           (if (not (car rob))
             (cons nil (cons (car (cdr rob)) nil))
             (build-vad-tensors rs cs hid rbih rbhh rob))))))
@@ -1274,53 +1163,40 @@
            (a-lh (pp/pb-alloc-buf (cdr r-so) 0 (fx* 4 hid) 1 (fx* 4 hid))) (v-lh (car a-lh))
            (a-lg (pp/pb-alloc-buf (cdr (cdr a-lh)) 0 4 1 4)) (v-lg (car a-lg))
            (r-pr (pp/pb-add-view (cdr (cdr a-lg)) (af/make-ampkview 1 0 0 4 4 1))) (v-prob (car r-pr))
-           (op-lstm (if (vadtensors-has-lstm-b vt)
-                      (af/make-ampkop 29 4 (list v-e3 v-st-in 12 v-lh v-st-out (vadtensors-tid-lstm-b vt))
-                                      (list c3 hid) 0 0)
-                      (af/make-ampkop 29 0 (list v-e3 v-st-in 12 v-lh v-st-out) (list c3 hid) 0 0)))
-           (op-out (if (vadtensors-has-out-b vt)
-                     (af/make-ampkop 25 4 (list v-lh (vadtensors-tid-out-w vt) v-lg (vadtensors-tid-out-b vt))
-                                     (list hid 1 1 1 1 1) 0 0)
-                     (af/make-ampkop 25 0 (list v-lh (vadtensors-tid-out-w vt) v-lg)
-                                     (list hid 1 1 1 1 1) 0 0))))
+           (op-lstm (af/make-ampkop 29 (if (vadtensors-has-lstm-b vt) 4 0)
+                                    (if (vadtensors-has-lstm-b vt)
+                                      (list v-e3 v-st-in 12 v-lh v-st-out (vadtensors-tid-lstm-b vt))
+                                      (list v-e3 v-st-in 12 v-lh v-st-out))
+                                    (list c3 hid) 0 0))
+           (op-out (af/make-ampkop 25 (if (vadtensors-has-out-b vt) 4 0)
+                                   (if (vadtensors-has-out-b vt)
+                                     (list v-lh (vadtensors-tid-out-w vt) v-lg (vadtensors-tid-out-b vt))
+                                     (list v-lh (vadtensors-tid-out-w vt) v-lg))
+                                   (list hid 1 1 1 1 1) 0 0)))
       (pp/pb-ops (cdr r-pr)
-              (list op-lstm
-                    (af/make-ampkop 12 0 (list v-lh v-lh) (list hid) 0 0)
-                    op-out
-                    (af/make-ampkop 13 0 (list v-lg v-prob) (list 1) 0 0)))))
+                 (list op-lstm (af/make-ampkop 12 0 (list v-lh v-lh) (list hid) 0 0)
+                       op-out (af/make-ampkop 13 0 (list v-lg v-prob) (list 1) 0 0)))))
 
   ;; Pack a parsed Silero VAD v5 ggml/GGUF model into a complete, validated AMPK v1 package.
   (def pack-ggml-vad ((m gm/GgmlVadModel) (fetch (fn (i64 i64) str)) (max-threads i64)) -> (pair bool str)
     (if (or (fx< max-threads 1) (fx> max-threads 64))
       (cons nil "max-threads must be in 1..64")
-      (let* ((lr (load-vad-tensors m fetch))
-             (vt (cdr (cdr lr))))
+      (let* ((lr (load-vad-tensors m fetch)) (vt (cdr (cdr lr))))
         (if (or (not (car lr)) (null vt))
           (cons nil (car (cdr lr)))
-          (let* ((ts (vadtensors-tensors vt))
-                 (tvs (pp/build-tensor-views ts 0 nil))
+          (let* ((ts (vadtensors-tensors vt)) (tvs (pp/build-tensor-views ts 0 nil))
                  (pb0 (pp/make-planb 4 (len tvs) (map) (reverse tvs) nil))
-                 (fe (emit-vad-frontend pb0 vt))
-                 (pb (emit-vad-body (cdr fe) (car fe) vt))
-                 (views (reverse (pp/planb-vs pb)))
-                 (ops (reverse (pp/planb-ops pb)))
-                 (nops (len ops))
-                 (vmap (pp/map-view-bufs views 0 (map)))
-                 (ivs (pp/derive-intervals ops vmap 0 (map) (map)))
-                 (hid (vadtensors-hid vt))
-                 (vst (fx+ (fx* 2 hid) 64))
-                 (st-b (fx* 4 vst))
-                 (r-reqs (list (pp/make-bufreq 0 t 2048 6 0 nops)
-                               (pp/make-bufreq 1 t 4 6 0 nops)
-                               (pp/make-bufreq 2 t st-b 6 0 nops)
-                               (pp/make-bufreq 3 t st-b 6 0 nops)))
+                 (fe (emit-vad-frontend pb0 vt)) (pb (emit-vad-body (cdr fe) (car fe) vt))
+                 (views (reverse (pp/planb-vs pb))) (ops (reverse (pp/planb-ops pb))) (nops (len ops))
+                 (ivs (pp/derive-intervals ops (pp/map-view-bufs views 0 (map)) 0 (map) (map)))
+                 (hid (vadtensors-hid vt)) (vst (fx+ (fx* 2 hid) 64)) (st-b (fx* 4 vst))
+                 (r-reqs (list (pp/make-bufreq 0 t 2048 6 0 nops) (pp/make-bufreq 1 t 4 6 0 nops)
+                               (pp/make-bufreq 2 t st-b 6 0 nops) (pp/make-bufreq 3 t st-b 6 0 nops)))
                  (np-reqs (pp/build-nonp-reqs 4 (pp/planb-nb pb) (pp/planb-bsz pb) (car ivs) (cdr ivs) nil))
-                 (pr (pp/plan-static-buffers (append r-reqs np-reqs)))
-                 (plp (cdr (cdr pr))))
+                 (pr (pp/plan-static-buffers (append r-reqs np-reqs))) (plp (cdr (cdr pr))))
             (if (or (not (car pr)) (null plp))
               (cons nil (car (cdr pr)))
-              (let* ((bufs (pp/placedplan-buffers plp))
-                     (reg (pp/placedplan-region plp))
+              (let* ((bufs (pp/placedplan-buffers plp)) (reg (pp/placedplan-region plp))
                      (roles (list (af/make-ampkrole 2 0) (af/make-ampkrole 6 1)
                                   (af/make-ampkrole 9 2) (af/make-ampkrole 10 3)))
                      (plan-sec (af/plan-section (list (af/make-ampkprogram 3 0 nops)) views ops))
@@ -1348,34 +1224,31 @@
   (def- synth-f32-bytes ((n i64) (seed i64) (acc (list str))) -> str
     (if (fx<= n 0)
       (bytes-concat (reverse acc))
-      (let* ((s1 (lcg-next seed))
-             (b (f32-bits-canon (f64* (f64 (fx- (fxand s1 1023) 512)) 0.00015))))
-        (synth-f32-bytes (fx- n 1) s1 (cons (ad/le32 b) acc)))))
+      (let ((s1 (lcg-next seed)))
+        (synth-f32-bytes (fx- n 1) s1
+                         (cons (ad/le32 (f32-bits-canon (f64* (f64 (fx- (fxand s1 1023) 512)) 0.00015))) acc)))))
 
   ;; Generate n deterministic small floats encoded as F16 little-endian bytes.
   (def- synth-f16-bytes ((n i64) (seed i64) (acc (list str))) -> str
     (if (fx<= n 0)
       (bytes-concat (reverse acc))
-      (let* ((s1 (lcg-next seed))
-             (v (rn/r32 (f64* (f64 (fx- (fxand s1 1023) 512)) 0.00015))))
+      (let* ((s1 (lcg-next seed)) (v (rn/r32 (f64* (f64 (fx- (fxand s1 1023) 512)) 0.00015))))
         (synth-f16-bytes (fx- n 1) s1 (cons (ad/le16 (rn/f32-to-f16-bits v)) acc)))))
 
   ;; Generate nb deterministic Q8_0 blocks (34 B each: f16 d = 0.001, 32 small signed i8s).
   (def- synth-q8-bytes ((nb i64) (seed i64) (acc (list str))) -> str
     (if (fx<= nb 0)
       (bytes-concat (reverse acc))
-      (let* ((s1 (lcg-next seed))
-             (d (ad/le16 (rn/f32-to-f16-bits 0.001)))
-             (qs (synth-q8-quants 32 s1 nil)))
-        (synth-q8-bytes (fx- nb 1) (lcg-next s1) (cons (cat d qs) acc)))))
+      (let ((s1 (lcg-next seed)))
+        (synth-q8-bytes (fx- nb 1) (lcg-next s1)
+                        (cons (cat (ad/le16 (rn/f32-to-f16-bits 0.001)) (synth-q8-quants 32 s1 nil)) acc)))))
 
   ;; Generate k deterministic signed bytes in [-16, 15] for one Q8_0 block.
   (def- synth-q8-quants ((k i64) (seed i64) (acc (list str))) -> str
     (if (fx<= k 0)
       (bytes-concat (reverse acc))
-      (let* ((s1 (lcg-next seed))
-             (q (fxand (fx- (fxand s1 31) 16) 255)))
-        (synth-q8-quants (fx- k 1) s1 (cons (bytes-byte q) acc)))))
+      (let ((s1 (lcg-next seed)))
+        (synth-q8-quants (fx- k 1) s1 (cons (bytes-byte (fxand (fx- (fxand s1 31) 16) 255)) acc)))))
 
   ;; Generate n identical F32 values (e.g. 1.0f for LayerNorm weights).
   (def- fill-f32 ((n i64) (bits i64) (acc (list str))) -> str
@@ -1400,7 +1273,7 @@
   (def- synth-vocab-loop ((id i64) (nv i64) (eot i64) (multi bool) (acc (list str))) -> (list str)
     (if (fx>= id nv)
       (reverse acc)
-      (let* ((rel (fx- id eot))
+      (let* ((rel (fx- id eot)) (crel (if multi (fx- rel 4) rel))
              (s (cond
                   ((fx= id 32) " ")
                   ((fx< id eot) (cat "t" (str id)))
@@ -1410,78 +1283,65 @@
                   ((and multi (fx= rel 3)) "<|de|>")
                   ((and multi (fx= rel 4)) "<|translate|>")
                   ((and multi (fx= rel 5)) "<|transcribe|>")
-                  ((and multi (fx= rel 6)) "<|startoflm|>")
-                  ((and multi (fx= rel 7)) "<|startofprev|>")
-                  ((and multi (fx= rel 8)) "<|nospeech|>")
-                  ((and multi (fx= rel 9)) "<|notimestamps|>")
-                  ((and (not multi) (fx= rel 2)) "<|startoflm|>")
-                  ((and (not multi) (fx= rel 3)) "<|startofprev|>")
-                  ((and (not multi) (fx= rel 4)) "<|nospeech|>")
-                  ((and (not multi) (fx= rel 5)) "<|notimestamps|>")
+                  ((fx= crel 2) "<|startoflm|>")
+                  ((fx= crel 3) "<|startofprev|>")
+                  ((fx= crel 4) "<|nospeech|>")
+                  ((fx= crel 5) "<|notimestamps|>")
                   (t (let* ((k (fx- rel (if multi 10 6)))
                             (cs (fx* k 2)) (sec (fx/ cs 100)) (rem (fxmod cs 100)))
                        (cat "<|" (cat (str sec) (cat "." (cat (if (fx< rem 10) (cat "0" (str rem)) (str rem)) "|>")))))))))
         (synth-vocab-loop (fx+ id 1) nv eot multi (cons s acc)))))
 
-  ;; Build synthetic Whisper encoder block tensors for layers l .. nl - 1.
+  ;; Prepend reversed GgmlWriteTensors onto acc in O(|xs|) time.
+  (def- rev-onto-wt ((xs (list gm/GgmlWriteTensor)) (acc (list gm/GgmlWriteTensor))) -> (list gm/GgmlWriteTensor)
+    (if (null xs) acc (rev-onto-wt (cdr xs) (cons (car xs) acc))))
+
+  ;; Build synthetic attention block (9 tensors) for prefix p + sub ("attn" or "cross_attn").
+  (def- synth-attn-block ((p str) (sub str) (emb i64) (dt i64) (sd i64) (ones str) (z-e str))
+    -> (list gm/GgmlWriteTensor)
+    (let ((q (cat p (cat sub "."))))
+      (list (gm/make-ggmlwritetensor (cat p (cat sub "_ln.weight")) (list emb) 0 ones)
+            (gm/make-ggmlwritetensor (cat p (cat sub "_ln.bias")) (list emb) 0 z-e)
+            (gm/make-ggmlwritetensor (cat q "query.weight") (list emb emb) dt (synth-weight-raw dt emb emb sd))
+            (gm/make-ggmlwritetensor (cat q "query.bias") (list emb) 0 z-e)
+            (gm/make-ggmlwritetensor (cat q "key.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 1)))
+            (gm/make-ggmlwritetensor (cat q "value.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 2)))
+            (gm/make-ggmlwritetensor (cat q "value.bias") (list emb) 0 z-e)
+            (gm/make-ggmlwritetensor (cat q "out.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 3)))
+            (gm/make-ggmlwritetensor (cat q "out.bias") (list emb) 0 z-e))))
+
+  ;; Build synthetic MLP block (6 tensors) for prefix p.
+  (def- synth-mlp-block ((p str) (emb i64) (ffn i64) (dt i64) (sd i64) (ones str) (z-e str) (z-f str))
+    -> (list gm/GgmlWriteTensor)
+    (list (gm/make-ggmlwritetensor (cat p "mlp_ln.weight") (list emb) 0 ones)
+          (gm/make-ggmlwritetensor (cat p "mlp_ln.bias") (list emb) 0 z-e)
+          (gm/make-ggmlwritetensor (cat p "mlp.0.weight") (list emb ffn) dt (synth-weight-raw dt emb ffn sd))
+          (gm/make-ggmlwritetensor (cat p "mlp.0.bias") (list ffn) 0 z-f)
+          (gm/make-ggmlwritetensor (cat p "mlp.2.weight") (list ffn emb) dt (synth-weight-raw dt ffn emb (fx+ sd 1)))
+          (gm/make-ggmlwritetensor (cat p "mlp.2.bias") (list emb) 0 z-e)))
+
+  ;; Build synthetic Whisper encoder block tensors for layers l .. nl - 1 in O(L) time (reversed acc).
   (def- synth-w-enc ((l i64) (nl i64) (emb i64) (ffn i64) (dt i64) (acc (list gm/GgmlWriteTensor)))
     -> (list gm/GgmlWriteTensor)
     (if (fx>= l nl)
       acc
       (let* ((p (cat "encoder.blocks." (cat (str l) "."))) (sd (fx+ 100 (fx* l 31)))
              (ones (fill-f32 emb 1065353216 nil)) (z-e (ad/zeros (fx* 4 emb))) (z-f (ad/zeros (fx* 4 ffn)))
-             (lt (list (gm/make-ggmlwritetensor (cat p "attn_ln.weight") (list emb) 0 ones)
-                       (gm/make-ggmlwritetensor (cat p "attn_ln.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "attn.query.weight") (list emb emb) dt (synth-weight-raw dt emb emb sd))
-                       (gm/make-ggmlwritetensor (cat p "attn.query.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "attn.key.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 1)))
-                       (gm/make-ggmlwritetensor (cat p "attn.value.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 2)))
-                       (gm/make-ggmlwritetensor (cat p "attn.value.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "attn.out.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 3)))
-                       (gm/make-ggmlwritetensor (cat p "attn.out.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "mlp_ln.weight") (list emb) 0 ones)
-                       (gm/make-ggmlwritetensor (cat p "mlp_ln.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "mlp.0.weight") (list emb ffn) dt (synth-weight-raw dt emb ffn (fx+ sd 4)))
-                       (gm/make-ggmlwritetensor (cat p "mlp.0.bias") (list ffn) 0 z-f)
-                       (gm/make-ggmlwritetensor (cat p "mlp.2.weight") (list ffn emb) dt (synth-weight-raw dt ffn emb (fx+ sd 5)))
-                       (gm/make-ggmlwritetensor (cat p "mlp.2.bias") (list emb) 0 z-e))))
-        (synth-w-enc (fx+ l 1) nl emb ffn dt (append acc lt)))))
+             (a1 (rev-onto-wt (synth-attn-block p "attn" emb dt sd ones z-e) acc)))
+        (synth-w-enc (fx+ l 1) nl emb ffn dt (rev-onto-wt (synth-mlp-block p emb ffn dt (fx+ sd 4) ones z-e z-f) a1)))))
 
-  ;; Build synthetic Whisper decoder block tensors for layers l .. nl - 1.
+  ;; Build synthetic Whisper decoder block tensors for layers l .. nl - 1 in O(L) time (reversed acc).
   (def- synth-w-dec ((l i64) (nl i64) (emb i64) (ffn i64) (dt i64) (acc (list gm/GgmlWriteTensor)))
     -> (list gm/GgmlWriteTensor)
     (if (fx>= l nl)
-      acc
+      (reverse acc)
       (let* ((p (cat "decoder.blocks." (cat (str l) "."))) (sd (fx+ 500 (fx* l 43)))
              (ones (fill-f32 emb 1065353216 nil)) (z-e (ad/zeros (fx* 4 emb))) (z-f (ad/zeros (fx* 4 ffn)))
-             (lt (list (gm/make-ggmlwritetensor (cat p "attn_ln.weight") (list emb) 0 ones)
-                       (gm/make-ggmlwritetensor (cat p "attn_ln.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "attn.query.weight") (list emb emb) dt (synth-weight-raw dt emb emb sd))
-                       (gm/make-ggmlwritetensor (cat p "attn.query.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "attn.key.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 1)))
-                       (gm/make-ggmlwritetensor (cat p "attn.value.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 2)))
-                       (gm/make-ggmlwritetensor (cat p "attn.value.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "attn.out.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 3)))
-                       (gm/make-ggmlwritetensor (cat p "attn.out.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "cross_attn_ln.weight") (list emb) 0 ones)
-                       (gm/make-ggmlwritetensor (cat p "cross_attn_ln.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "cross_attn.query.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 4)))
-                       (gm/make-ggmlwritetensor (cat p "cross_attn.query.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "cross_attn.key.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 5)))
-                       (gm/make-ggmlwritetensor (cat p "cross_attn.value.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 6)))
-                       (gm/make-ggmlwritetensor (cat p "cross_attn.value.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "cross_attn.out.weight") (list emb emb) dt (synth-weight-raw dt emb emb (fx+ sd 7)))
-                       (gm/make-ggmlwritetensor (cat p "cross_attn.out.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "mlp_ln.weight") (list emb) 0 ones)
-                       (gm/make-ggmlwritetensor (cat p "mlp_ln.bias") (list emb) 0 z-e)
-                       (gm/make-ggmlwritetensor (cat p "mlp.0.weight") (list emb ffn) dt (synth-weight-raw dt emb ffn (fx+ sd 8)))
-                       (gm/make-ggmlwritetensor (cat p "mlp.0.bias") (list ffn) 0 z-f)
-                       (gm/make-ggmlwritetensor (cat p "mlp.2.weight") (list ffn emb) dt (synth-weight-raw dt ffn emb (fx+ sd 9)))
-                       (gm/make-ggmlwritetensor (cat p "mlp.2.bias") (list emb) 0 z-e))))
-        (synth-w-dec (fx+ l 1) nl emb ffn dt (append acc lt)))))
+             (a1 (rev-onto-wt (synth-attn-block p "attn" emb dt sd ones z-e) acc))
+             (a2 (rev-onto-wt (synth-attn-block p "cross_attn" emb dt (fx+ sd 4) ones z-e) a1)))
+        (synth-w-dec (fx+ l 1) nl emb ffn dt (rev-onto-wt (synth-mlp-block p emb ffn dt (fx+ sd 8) ones z-e z-f) a2)))))
 
-  ;; Build a complete deterministic synthetic Whisper ggml binary (F32, F16, or Q8_0; en or multilingual)
-  ;; for zero-external-weight end-to-end packer and runtime integration tests.
+  ;; Build a deterministic synthetic Whisper ggml binary (F32/F16/Q8_0, en/multilingual) for end-to-end tests.
   (def build-synth-whisper-ggml ((enc-layers i64) (dec-layers i64) (emb i64) (heads i64)
                                  (t-src i64) (t-max i64) (n-mels i64) (n-vocab i64)
                                  (dtype i64) (multilingual bool)) -> str
@@ -1510,7 +1370,7 @@
                                                 (synth-f32-bytes (fx* emb t-max) 31 nil))
                        (gm/make-ggmlwritetensor "decoder.ln.weight" (list emb) 0 ones)
                        (gm/make-ggmlwritetensor "decoder.ln.bias" (list emb) 0 z-e)))
-           (t1 (synth-w-enc 0 enc-layers emb ffn dtype base))
+           (t1 (synth-w-enc 0 enc-layers emb ffn dtype (reverse base)))
            (t2 (synth-w-dec 0 dec-layers emb ffn dtype t1)))
       (gm/ggml-write-whisper hp n-mels 201 mel-raw toks t2)))
 
@@ -1541,36 +1401,36 @@
       (t (f32-bytes-as raw dtype (fx+ i 4)
                        (cons (ad/le16 (rn/f32-to-f16-bits (f32-bits->f64 (ad/u32 raw i)))) acc)))))
 
-  ;; Deterministic synthetic Silero VAD v5 ggml in the official convert-silero-vad-to-ggml.py layout (header, conv
-  ;; weights in dtype, F32 biases and LSTM, squeezed [hid] output weight, 0-dim output bias, split cos/sin STFT basis
-  ;; [256, 1, 2 * n-bins] last), with or without LSTM/output biases, for zero-external-weight tests.
+  ;; Helper selecting synthetic F16 or F32 weight bytes for build-synth-vad-ggml (avoids local closure rollback).
+  (def- synth-vad-w ((dtype i64) (n i64) (sd i64)) -> str
+    (if (fx= dtype 1) (synth-f16-bytes n sd nil) (synth-f32-bytes n sd nil)))
+
+  ;; Build one synthetic Silero VAD encoder conv weight + bias pair for layer idx.
+  (def- synth-vad-conv ((idx str) (ci i64) (co i64) (dtype i64) (sd i64)) -> (list gm/GgmlWriteTensor)
+    (let ((p (cat "_model.encoder." (cat idx ".reparam_conv."))))
+      (list (gm/make-ggmlwritetensor (cat p "weight") (list 3 ci co) dtype (synth-vad-w dtype (fx* 3 (fx* ci co)) sd))
+            (gm/make-ggmlwritetensor (cat p "bias") (list co) 0 (synth-f32-bytes co (fx+ sd 1) nil)))))
+
+  ;; Build a deterministic synthetic Silero VAD v5 ggml binary in convert-silero-vad-to-ggml.py layout for tests.
   (def build-synth-vad-ggml ((n-bins i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64) (hid i64)
                              (dtype i64) (with-bias bool)) -> str
-    (let* ((mk (lambda ((n i64) (sd i64))
-                 (if (fx= dtype 1) (synth-f16-bytes n sd nil) (synth-f32-bytes n sd nil))))
-           (f32 (lambda ((n i64) (sd i64)) (synth-f32-bytes n sd nil)))
-           (enc (list (gm/make-ggmlwritetensor "_model.encoder.0.reparam_conv.weight" (list 3 n-bins c0) dtype
-                                               (funcall mk (fx* 3 (fx* n-bins c0)) 13))
-                      (gm/make-ggmlwritetensor "_model.encoder.0.reparam_conv.bias" (list c0) 0 (funcall f32 c0 14))
-                      (gm/make-ggmlwritetensor "_model.encoder.1.reparam_conv.weight" (list 3 c0 c1) dtype
-                                               (funcall mk (fx* 3 (fx* c0 c1)) 17))
-                      (gm/make-ggmlwritetensor "_model.encoder.1.reparam_conv.bias" (list c1) 0 (funcall f32 c1 18))
-                      (gm/make-ggmlwritetensor "_model.encoder.2.reparam_conv.weight" (list 3 c1 c2) dtype
-                                               (funcall mk (fx* 3 (fx* c1 c2)) 21))
-                      (gm/make-ggmlwritetensor "_model.encoder.2.reparam_conv.bias" (list c2) 0 (funcall f32 c2 22))
-                      (gm/make-ggmlwritetensor "_model.encoder.3.reparam_conv.weight" (list 3 c2 c3) dtype
-                                               (funcall mk (fx* 3 (fx* c2 c3)) 25))
-                      (gm/make-ggmlwritetensor "_model.encoder.3.reparam_conv.bias" (list c3) 0 (funcall f32 c3 26))
-                      (gm/make-ggmlwritetensor "_model.decoder.rnn.weight_ih" (list c3 (fx* 4 hid)) 0
-                                               (funcall f32 (fx* c3 (fx* 4 hid)) 29))
+    (let* ((rnn (list (gm/make-ggmlwritetensor "_model.decoder.rnn.weight_ih" (list c3 (fx* 4 hid)) 0
+                                               (synth-f32-bytes (fx* c3 (fx* 4 hid)) 29 nil))
                       (gm/make-ggmlwritetensor "_model.decoder.rnn.weight_hh" (list hid (fx* 4 hid)) 0
-                                               (funcall f32 (fx* hid (fx* 4 hid)) 31))))
+                                               (synth-f32-bytes (fx* hid (fx* 4 hid)) 31 nil))))
+           (enc (append (synth-vad-conv "0" n-bins c0 dtype 13)
+                        (append (synth-vad-conv "1" c0 c1 dtype 17)
+                                (append (synth-vad-conv "2" c1 c2 dtype 21)
+                                        (append (synth-vad-conv "3" c2 c3 dtype 25) rnn)))))
+           (h4 (fx* 4 hid))
            (lb (if with-bias
-                 (list (gm/make-ggmlwritetensor "_model.decoder.rnn.bias_ih" (list (fx* 4 hid)) 0 (funcall f32 (fx* 4 hid) 41))
-                       (gm/make-ggmlwritetensor "_model.decoder.rnn.bias_hh" (list (fx* 4 hid)) 0 (funcall f32 (fx* 4 hid) 43)))
+                 (list (gm/make-ggmlwritetensor "_model.decoder.rnn.bias_ih" (list h4) 0 (synth-f32-bytes h4 41 nil))
+                       (gm/make-ggmlwritetensor "_model.decoder.rnn.bias_hh" (list h4) 0 (synth-f32-bytes h4 43 nil)))
                  nil))
-           (fin (append (list (gm/make-ggmlwritetensor "_model.decoder.decoder.2.weight" (list hid) dtype (funcall mk hid 37)))
-                        (if with-bias (list (gm/make-ggmlwritetensor "_model.decoder.decoder.2.bias" nil 0 (funcall f32 1 47))) nil)))
+           (dw (gm/make-ggmlwritetensor "_model.decoder.decoder.2.weight" (list hid) dtype (synth-vad-w dtype hid 37)))
+           (fin (if with-bias
+                  (list dw (gm/make-ggmlwritetensor "_model.decoder.decoder.2.bias" nil 0 (synth-f32-bytes 1 47 nil)))
+                  (list dw)))
            (stft (gm/make-ggmlwritetensor "_model.stft.forward_basis_buffer" (list 256 1 (fx* 2 n-bins)) dtype
                                           (f32-bytes-as (build-silero-dft-basis n-bins) dtype 0 nil))))
       (gm/ggml-write-vad (gm/ggml-vad-hparams-for n-bins c0 c1 c2 c3 hid)
