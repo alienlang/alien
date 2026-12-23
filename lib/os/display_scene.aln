@@ -141,33 +141,34 @@
   (def- put-surface-cfg ((d UiDisplay) (s Surface) (pcfg (map i64 (vec i64)))) -> UiDisplay
     (disp-set (put-surface d s) 1 pcfg))
 
-  ;; Tag each surface id in cs with traversal depth, prepending onto tail in order.
-  (def- tag-depth-rev ((cs (list i64)) (depth i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null cs)
-      acc
-      (tag-depth-rev (cdr cs) depth (cons (cons (car cs) depth) acc))))
+  ;; Prepend each surface id in cs tagged with depth onto work in O(|cs|) time and O(1) stack.
+  (def- push-kids ((cs (list i64)) (depth i64) (work (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null cs) work (push-kids (cdr cs) depth (cons (cons (car cs) depth) work))))
 
-  ;; Reverse-prepend tagged (sid . depth) pairs rev onto tail in O(1) stack.
-  (def- rev-prepend-pairs ((rev (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null rev) tail (rev-prepend-pairs (cdr rev) (cons (car rev) tail))))
-
-  ;; Strictly self-tail-recursive worklist loop behind bump-descendants (O(1) stack).
-  (def- bump-descendants-work ((d UiDisplay) (work (list (pair i64 i64)))) -> UiDisplay
+  ;; Strictly self-tail-recursive worklist loop behind bump-descendants (O(S) using precomputed adj).
+  (def- bump-descendants-work ((d UiDisplay) (adj (map i64 (list i64))) (work (list (pair i64 i64)))) -> UiDisplay
     (if (null work)
       d
       (let* ((item (car work)) (cid (car item)) (depth (cdr item)))
         (if (fx> depth 8)
-          (bump-descendants-work d (cdr work))
+          (bump-descendants-work d adj (cdr work))
           (let* ((c (get (uidisplay-surfaces d) cid))
                  (d1 (put-surface d (with-geom c (surface-x c) (surface-y c) (surface-w c) (surface-h c)
                                                (surface-stack-index c) (surface-mapped c) (surface-minimized c)
-                                               (surface-reserved-rects c))))
-                 (kids (tag-depth-rev (os-display-children d1 cid) (fx+ depth 1) nil)))
-            (bump-descendants-work d1 (rev-prepend-pairs kids (cdr work))))))))
+                                               (surface-reserved-rects c)))))
+            (bump-descendants-work d1 adj
+              (if (has adj cid) (push-kids (get adj cid) (fx+ depth 1) (cdr work)) (cdr work))))))))
 
-  ;; Recursively bump geom_ep on every descendant of surface sid (Section 5.2) in O(1) stack.
-  (def- bump-descendants ((d UiDisplay) (cs (list i64)) (depth i64)) -> UiDisplay
-    (bump-descendants-work d (rev-prepend-pairs (tag-depth-rev cs depth nil) nil)))
+  ;; Recursively bump geom_ep on every descendant of surface sid (Section 5.2) in O(S) and O(1) stack (zero sort).
+  (def- bump-descendants-of ((d UiDisplay) (sid i64)) -> UiDisplay
+    (let* ((sm (uidisplay-surfaces d))
+           (has-kid (map-fold (lambda ((acc bool) (_k i64) (s Surface)) -> bool
+                                (or acc (fx= (surface-parent-id s) sid)))
+                              nil sm)))
+      (if (not has-kid)
+        d
+        (let ((adj (build-destroy-adj sm)))
+          (bump-descendants-work d adj (push-kids (get adj sid) 0 nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Construction, lookup and the cap-target view
@@ -478,7 +479,7 @@
             ((fx>= k (ui/UI-MAX-ID)) (res/Err (err "ERR_LIMIT" "stack index exhausted")))
             (t (let* ((d1 (put-surface d (with-geom s (surface-x s) (surface-y s) (surface-w s) (surface-h s) k
                                                     (surface-mapped s) (surface-minimized s) (surface-reserved-rects s))))
-                      (d2 (bump-descendants d1 (os-display-children d1 sid) 0)))
+                      (d2 (bump-descendants-of d1 sid)))
                  (res/Ok (disp-set d2 3 (fx+ k 1))))))))))
 
   ;; Rebuild surface s with a new stacking index only, preserving its geom_ep untouched.
@@ -531,7 +532,7 @@
                                                     (surface-mapped s) (surface-minimized s) (surface-reserved-rects s))))
                       (d2 (put-surface d1 (with-stack-only a (fx+ k 1))))
                       (d3 (restack-higher-loop d2 higher (fx+ k 2)))
-                      (d4 (bump-descendants d3 (os-display-children d3 sid) 0)))
+                      (d4 (bump-descendants-of d3 sid)))
                  (res/Ok (disp-set d4 3 (fx+ k need))))))))))
 
   ;; Minimize (m = t) or restore (m = nil) WINDOW sid; recursively bumps descendant geom_ep (Section 5.2).
@@ -543,7 +544,7 @@
           (if (fx= (surface-kind s) (ui/KIND-WINDOW))
             (let ((d1 (put-surface d (with-geom s (surface-x s) (surface-y s) (surface-w s) (surface-h s)
                                                 (surface-stack-index s) (not m) m (surface-reserved-rects s)))))
-              (res/Ok (bump-descendants d1 (os-display-children d1 sid) 0)))
+              (res/Ok (bump-descendants-of d1 sid)))
             (res/Err (err "ERR_ARG" "only windows minimize")))))))
 
   ;; Top-level zero-closure map-fold collector gathering live Surface records without sorting map keys.
@@ -621,23 +622,29 @@
   ;; 7. Destruction and display death
   ;; ---------------------------------------------------------------------------
 
-  ;; Destroy surface sid and its subtree: each record leaves the table, its final surf_epoch + 1 is kept as the
+  ;; Build a parent-id -> child-surface-ids adjacency map in a single O(S) unordered fold.
+  (def- build-destroy-adj ((sm (map i64 Surface))) -> (map i64 (list i64))
+    (map-fold (lambda ((acc (map i64 (list i64))) (sid i64) (s Surface)) -> (map i64 (list i64))
+                (let ((pid (surface-parent-id s)))
+                  (if (fx> pid 0) (put acc pid (cons sid (if (has acc pid) (get acc pid) nil))) acc)))
+              (map) sm))
+
+  ;; Destroy surface sid and its subtree in O(S): each record leaves the table, its final surf_epoch + 1 is kept as the
   ;; dead epoch, and the count of the domain it is charged to drops.
   (def os-display-destroy ((d UiDisplay) (sid i64)) -> (res/Result UiDisplay str)
     (let ((sr (os-display-surface d sid)))
       (if (res/err-p sr)
         (res/Err (res/err-err sr))
-        (res/Ok (destroy-work d (list (cons sid 0)))))))
+        (res/Ok (destroy-work d (build-destroy-adj (uidisplay-surfaces d)) (list (cons sid 0)))))))
 
-  ;; Strictly self-tail-recursive worklist loop destroying every surface in work and its descendants (O(1) stack).
-  (def- destroy-work ((d UiDisplay) (work (list (pair i64 i64)))) -> UiDisplay
+  ;; Strictly self-tail-recursive worklist loop destroying every surface in work and its descendants in O(S) using adj.
+  (def- destroy-work ((d UiDisplay) (adj (map i64 (list i64))) (work (list (pair i64 i64)))) -> UiDisplay
     (if (null work)
       d
       (let* ((item (car work)) (sid (car item)) (depth (cdr item)))
         (if (or (fx> depth 8) (not (has (uidisplay-surfaces d) sid)))
-          (destroy-work d (cdr work))
-          (let* ((kids (tag-depth-rev (os-display-children d sid) (fx+ depth 1) nil))
-                 (s (get (uidisplay-surfaces d) sid))
+          (destroy-work d adj (cdr work))
+          (let* ((s (get (uidisplay-surfaces d) sid))
                  (dom (get-or (uidisplay-charges d) sid (surface-owner-dom s)))
                  (d1 (make-uidisplay (uidisplay-screen-w d) (uidisplay-screen-h d) (uidisplay-strip-h d)
                                      (uidisplay-display-epoch d) (uidisplay-next-surface d) (uidisplay-next-stack d)
@@ -647,11 +654,16 @@
                                      (del (uidisplay-charges d) sid) (del (uidisplay-frames d) sid)
                                      (del (uidisplay-pending-cfg d) sid) (del (uidisplay-acked d) sid)
                                      (del (uidisplay-rates d) sid))))
-            (destroy-work d1 (rev-prepend-pairs kids (cdr work))))))))
+            (destroy-work d1 adj
+              (if (has adj sid) (push-kids (get adj sid) (fx+ depth 1) (cdr work)) (cdr work))))))))
 
-  ;; Display death: display_epoch advances and every surface is destroyed.
+  ;; Display death: display_epoch advances and every surface is destroyed in O(S) (no per-surface child scans).
   (def os-display-epoch-bump ((d UiDisplay)) -> UiDisplay
-    (let ((d2 (destroy-work d (rev-prepend-pairs (tag-depth-rev (map-keys (uidisplay-surfaces d)) 0 nil) nil))))
+    (let* ((sm (uidisplay-surfaces d))
+           (work (map-fold (lambda ((acc (list (pair i64 i64))) (sid i64) (_s Surface)) -> (list (pair i64 i64))
+                             (cons (cons sid 0) acc))
+                           nil sm))
+           (d2 (destroy-work d (map) work)))
       (disp-set d2 4 (next-id (uidisplay-display-epoch d2)))))
 
   ;; Replace screen-w and screen-h on UiDisplay without duplicating the 14-field constructor.

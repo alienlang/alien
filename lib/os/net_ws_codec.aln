@@ -112,19 +112,15 @@
 
   ;; Read unsigned 16-bit big-endian integer from s at offset off.
   (def- u16-be ((s str) (off i64)) -> i64
-    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
+    (bytes-u16be-at s off))
 
   ;; Read unsigned 32-bit little-endian integer from s at offset off.
   (def- u32-le ((s str) (off i64)) -> i64
-    (fxor (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))
-          (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24))))
+    (bytes-u32-at s off))
 
   ;; Append unsigned 32-bit little-endian integer to an affine strbuf.
   (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
-    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
-           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
-      (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+    (strbuf-push-u32! sb v))
 
   ;; Initialize a clean streaming UTF-8 validator state.
   (def os-net-ws-utf8-init () -> WsUtf8State
@@ -296,18 +292,30 @@
   ;; 4. RFC 6455 Masked Client Frame Encoder
   ;; ---------------------------------------------------------------------------
 
-  ;; XOR payload bytes with 4-byte masking key and push into sb.
+  ;; 4-byte SWAR XOR payload masking loop into !strbuf with 1-byte tail.
+  (def- push-masked-u32-loop ((sb !strbuf) (payload str) (mask4 str) (m32 i64) (i i64) (n i64)) -> !strbuf
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (push-masked-u32-loop
+         (strbuf-push-u32! sb (fxxor (bytes-u32-at payload i) m32))
+         payload mask4 m32 (fx+ i 4) n))
+      ((fx< i n)
+       (push-masked-u32-loop
+         (strbuf-push-byte! sb (fxxor (byte payload i) (byte mask4 (fxand i 3))))
+         payload mask4 m32 (fx+ i 1) n))
+      (t sb)))
+
+  ;; XOR payload bytes with 4-byte masking key and push into sb (4-byte SWAR fast path).
   (def- push-masked-loop ((sb !strbuf) (payload str) (mask4 str) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let* ((mb (byte mask4 (fxand i 3)))
-             (xb (fxxor (byte payload i) mb))
-             ((s1 !strbuf) (strbuf-push-byte! sb xb)))
-        (push-masked-loop s1 payload mask4 (fx+ i 1) n))))
+      (push-masked-u32-loop sb payload mask4 (bytes-u32-at mask4 0) i n)))
 
-  ;; Fast-path UTF-8 validation for a complete string: zero-alloc loop for ASCII, falling back to streaming decoder.
+  ;; Fast-path UTF-8 validation for a complete string: 4-byte SWAR ASCII fast path with streaming fallback.
   (def- utf8-str-valid-p ((s str) (i i64) (n i64)) -> bool
     (cond
+      ((and (fx<= (fx+ i 4) n) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+       (utf8-str-valid-p s (fx+ i 4) n))
       ((fx>= i n) t)
       ((fx< (byte s i) 128) (utf8-str-valid-p s (fx+ i 1) n))
       (t

@@ -415,7 +415,7 @@
         (if (not (has fc rkey))
           (s/comm-err st "ERR_STALE: unknown or already-revoked supervised-tab handle")
           (let* ((v (get fc rkey)) (tdom (vec-ref v 0)) (tgen (vec-ref v 1)) (thand (vec-ref v 2)) (csid (vec-ref v 3))
-                 (all-sids (collect-descendants (s/uikernelstate-display st) (list csid) nil))
+                 (all-sids (collect-descendants-adj (build-children-adj (s/uikernelstate-display st)) (list csid) nil))
                  (rr (caps/os-ui-caps-revoke (s/uikernelstate-caps st) tdom tgen thand))
                  (ct1 (if (res/ok-p rr) (res/ok-val rr) (s/uikernelstate-caps st)))
                  (rd (disp/os-display-destroy (s/uikernelstate-display st) csid))
@@ -450,51 +450,88 @@
         (if (and (fx= (disp/surface-owner-dom s0) did) (fx= (disp/surface-kind s0) (ui/KIND-WINDOW)))
           t (dom-has-window-p m (cdr ks) did)))))
 
-  ;; Collect surface sid and all live descendant surface IDs recursively before display destruction.
-  (def- collect-descendants ((d disp/UiDisplay) (work (list i64)) (acc (list i64))) -> (list i64)
+  ;; Build parent->children adjacency map once over all live surfaces in O(S) without per-node map-keys sorts.
+  (def- build-children-adj ((d disp/UiDisplay)) -> (map i64 (list i64))
+    (map-fold (lambda ((acc (map i64 (list i64))) (sid i64) (sf disp/Surface)) -> (map i64 (list i64))
+                (let ((p (disp/surface-parent-id sf)))
+                  (if (fx> p 0) (put acc p (cons sid (get-or acc p nil))) acc)))
+              (map) (disp/uidisplay-surfaces d)))
+
+  ;; Prepend list xs onto ys in O(|xs|) without O(n^2) tail append.
+  (def- prepend-list ((xs (list i64)) (ys (list i64))) -> (list i64)
+    (if (null xs) ys (prepend-list (cdr xs) (cons (car xs) ys))))
+
+  ;; Collect surface sid and all live descendant surface IDs in O(S + V + E) using a single adjacency map.
+  (def- collect-descendants-adj ((adj (map i64 (list i64))) (work (list i64)) (acc (list i64))) -> (list i64)
     (if (null work) acc
-      (let ((cur (car work)))
-        (collect-descendants d (append (cdr work) (disp/os-display-children d cur)) (cons cur acc)))))
+      (let* ((cur (car work)) (kids (get-or adj cur nil)))
+        (collect-descendants-adj adj (if (null kids) (cdr work) (prepend-list kids (cdr work))) (cons cur acc)))))
 
-  ;; Drop FRAME reservations targeting any destroyed surface ID in sids.
-  (def- drop-surf-resvs ((ks (list str)) (rm (map str s/UiReservation)) (sids (list i64))) -> (map str s/UiReservation)
-    (if (null ks) rm
-      (let* ((k (car ks)) (r (get rm k))
-             (hit (and (fx= (s/uireservation-purpose r) (s/RESV-FRAME)) (not (null (member (s/uireservation-target-id r) sids))))))
-        (drop-surf-resvs (cdr ks) (if hit (del rm k) rm) sids))))
+  ;; Build O(1) membership set from a list of surface IDs.
+  (def- sids-to-set ((sids (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null sids) acc (sids-to-set (cdr sids) (put acc (car sids) t))))
 
-  ;; Drop outbound moves targeting any destroyed surface ID in sids.
-  (def- drop-surf-outbound ((ks (list i64)) (om (map i64 s/UiOutboundMove)) (sids (list i64))) -> (map i64 s/UiOutboundMove)
-    (if (null ks) om
-      (let ((k (car ks)))
-        (drop-surf-outbound (cdr ks) (if (not (null (member (s/uioutboundmove-surface-id (get om k)) sids))) (del om k) om) sids))))
+  ;; Drop FRAME reservations targeting any destroyed surface ID in sid-set (O(|rm|), zero map-keys sort).
+  (def- drop-surf-resvs ((rm (map str s/UiReservation)) (sid-set (map i64 bool))) -> (map str s/UiReservation)
+    (map-fold (lambda ((acc (map str s/UiReservation)) (k str) (r s/UiReservation)) -> (map str s/UiReservation)
+                (if (and (fx= (s/uireservation-purpose r) (s/RESV-FRAME)) (has sid-set (s/uireservation-target-id r)))
+                  (del acc k) acc))
+              rm rm))
 
-  ;; True when queue key "dom:gen:sid" ends with ":<sid>" for any sid in sids.
-  (def- qkey-in-sids-p ((k str) (sids (list i64))) -> bool
-    (if (null sids) nil
-      (let ((suf (cat ":" (str (car sids)))))
-        (if (and (fx>= (len k) (len suf)) (string-eq-at k (fx- (len k) (len suf)) suf)) t (qkey-in-sids-p k (cdr sids))))))
+  ;; Drop outbound moves targeting any destroyed surface ID in sid-set (O(|om|), zero map-keys sort).
+  (def- drop-surf-outbound ((om (map i64 s/UiOutboundMove)) (sid-set (map i64 bool))) -> (map i64 s/UiOutboundMove)
+    (map-fold (lambda ((acc (map i64 s/UiOutboundMove)) (k i64) (m s/UiOutboundMove)) -> (map i64 s/UiOutboundMove)
+                (if (has sid-set (s/uioutboundmove-surface-id m)) (del acc k) acc))
+              om om))
 
-  ;; Drop queued input events targeting any destroyed surface ID in sids.
-  (def- drop-surf-queues ((ks (list str)) (qm (map str inp/UiQueue)) (sids (list i64))) -> (map str inp/UiQueue)
-    (if (null ks) qm
-      (let ((k (car ks))) (drop-surf-queues (cdr ks) (if (qkey-in-sids-p k sids) (del qm k) qm) sids))))
+  ;; Parse decimal digits k[i..n) into (t . val) or (nil . 0) if non-digit.
+  (def- parse-qkey-sid-digits ((k str) (i i64) (n i64) (acc i64)) -> (pair bool i64)
+    (if (fx>= i n) (cons t acc)
+      (let ((d (fx- (byte k i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (parse-qkey-sid-digits k (fx+ i 1) n (fx+ (fx* acc 10) d))
+          (cons nil 0)))))
 
-  ;; Loop scrubbing publications, prepared derivations and capability targets for every surface ID in sids.
-  (def- scrub-destroyed-loop ((st s/UiKernelState) (ct caps/UiCapTable) (sids (list i64))) -> (pair s/UiKernelState caps/UiCapTable)
-    (if (null sids) (cons st ct)
-      (let ((sid (car sids)))
-        (scrub-destroyed-loop (io/os-ui-svc-derive-cancel-all (io/os-ui-svc-pub-destroy st sid) sid)
-                              (caps/os-ui-caps-reclaim-target ct sid) (cdr sids)))))
+  ;; Locate the last ':' in k[0..i) scanning backwards.
+  (def- rfind-colon ((k str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte k i) 58) i)
+      (t (rfind-colon k (fx- i 1)))))
 
-  ;; Scrub publications, derivations, caps, reservations, outbound moves, queues and focus for destroyed sids.
+  ;; True when queue key "dom:gen:sid" ends with ":<sid>" for any sid in sid-set (O(1) set lookup, zero string alloc).
+  (def- qkey-in-sid-set-p ((k str) (sid-set (map i64 bool))) -> bool
+    (let* ((n (len k)) (c (rfind-colon k (fx- n 1))) (st (fx+ c 1)))
+      (if (or (fx< c 0) (fx>= st n)) nil
+        (let* ((neg (fx= (byte k st) 45))
+               (p0 (if neg (fx+ st 1) st)))
+          (if (fx>= p0 n) nil
+            (let ((pr (parse-qkey-sid-digits k p0 n 0)))
+              (and (car pr) (has sid-set (if neg (fx- 0 (cdr pr)) (cdr pr))))))))))
+
+  ;; Drop queued input events targeting any destroyed surface ID in sid-set (O(|qm|), zero map-keys sort).
+  (def- drop-surf-queues ((qm (map str inp/UiQueue)) (sid-set (map i64 bool))) -> (map str inp/UiQueue)
+    (map-fold (lambda ((acc (map str inp/UiQueue)) (k str) (_q inp/UiQueue)) -> (map str inp/UiQueue)
+                (if (qkey-in-sid-set-p k sid-set) (del acc k) acc))
+              qm qm))
+
+  ;; Loop scrubbing publications for every destroyed surface ID in sids (O(D), zero map scans).
+  (def- scrub-destroyed-loop ((st s/UiKernelState) (sids (list i64))) -> s/UiKernelState
+    (if (null sids) st (scrub-destroyed-loop (io/os-ui-svc-pub-destroy st (car sids)) (cdr sids))))
+
+  ;; Scrub publications, derivations (single O(P) batch), caps (single O(C) batch), reservations, outbound, queues & focus.
   (def- scrub-destroyed-surfaces ((st s/UiKernelState) (ct caps/UiCapTable) (sids (list i64))) -> (pair s/UiKernelState caps/UiCapTable)
-    (let* ((sc (scrub-destroyed-loop st ct sids)) (st0 (car sc)) (ct1 (cdr sc))
-           (rm1 (drop-surf-resvs (map-keys (s/uikernelstate-reservations st0)) (s/uikernelstate-reservations st0) sids))
-           (om1 (drop-surf-outbound (map-keys (s/uikernelstate-outbound st0)) (s/uikernelstate-outbound st0) sids))
-           (qm1 (drop-surf-queues (map-keys (s/uikernelstate-queues st0)) (s/uikernelstate-queues st0) sids))
+    (let* ((sid-set (sids-to-set sids (map)))
+           (st0 (io/os-ui-svc-derive-cancel-targets (scrub-destroyed-loop st sids) sid-set))
+           (ct1 (caps/os-ui-caps-reclaim-targets ct sid-set))
+           (rm0 (s/uikernelstate-reservations st0))
+           (om0 (s/uikernelstate-outbound st0))
+           (qm0 (s/uikernelstate-queues st0))
+           (rm1 (if (fx= (len rm0) 0) rm0 (drop-surf-resvs rm0 sid-set)))
+           (om1 (if (fx= (len om0) 0) om0 (drop-surf-outbound om0 sid-set)))
+           (qm1 (if (fx= (len qm0) 0) qm0 (drop-surf-queues qm0 sid-set)))
            (foc (s/uikernelstate-focus st0))
-           (foc1 (if (not (null (member (s/kernelfocusrecord-surface foc) sids)))
+           (foc1 (if (has sid-set (s/kernelfocusrecord-surface foc))
                    (s/foc-bump foc 0 0 0 0 (s/kernelfocusrecord-accepted-evidence-gen foc) (s/kernelfocusrecord-secure-mode foc))
                    foc))
            (st2 (s/st-set-f (s/st-set-f (s/st-set-f (s/st-set-outbound (s/st-set-resvs st0 rm1) om1) 0 ct1) 5 foc1) 19 qm1)))
@@ -570,7 +607,7 @@
             (let ((rc (s/check-live-cap st did gen (vec-ref args 0) (ui/CAP-SURFACE) 0)))
               (if (res/err-p rc) (s/comm-err st (res/err-err rc))
                 (let* ((sid (caps/uicaprecord-target-id (res/ok-val rc)))
-                       (all-sids (collect-descendants (s/uikernelstate-display st) (list sid) nil))
+                       (all-sids (collect-descendants-adj (build-children-adj (s/uikernelstate-display st)) (list sid) nil))
                        (rd (disp/os-display-destroy (s/uikernelstate-display st) sid)))
                   (if (res/err-p rd) (s/comm-err st (res/err-err rd))
                     (let* ((sc (scrub-destroyed-surfaces st (s/uikernelstate-caps st) all-sids))
