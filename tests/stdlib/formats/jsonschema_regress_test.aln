@@ -5,8 +5,8 @@
 ;;; entry point (case-c1 ... case-l2, returning "OK") so one finding can be checked alone. JMESPath groups check the
 ;;; default (specification) semantics; the jmespath.py compatibility mode is covered by tests/stdlib/formats/jsonschema_test.aln.
 
-(import jsonpath :as jp)
-(import jsonpatch :as jpt)
+(import jtools.jsonpath :as jp)
+(import jtools.jsonpatch :as jpt)
 (import jsonschema :as js)
 (import jsonschema_dfa :as jdfa)
 (import json_scan :as jscan)

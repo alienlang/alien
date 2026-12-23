@@ -1,6 +1,6 @@
-;;; lib/jsonpath.aln -- Pure RFC 9535 JSONPath, RFC 6901 JSON Pointer, RFC 6902 JSON Patch and RFC 7396 Merge Patch
+;;; lib/jtools/jsonpath.aln -- Pure RFC 9535 JSONPath, RFC 6901 JSON Pointer, RFC 6902 JSON Patch and RFC 7396 Merge Patch
 ;;; Usage:
-;;;   (import jsonpath :as jp)
+;;;   (import jtools.jsonpath :as jp)
 ;;;   (jp/jpath-query "$.store.book[?@.price < 10].title" doc)  ; -> (res/Ok (list (jp/JStr "Sayings") ...))
 ;;;   (jp/jpatch-apply doc ops)                                 ; -> (res/Ok new-doc) or (res/Err "jsonpath: ...")
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
@@ -9,7 +9,7 @@
 ;;; fallible entry point returns (res/Ok v) or (res/Err "jsonpath: ..."): malformed pointers, patches and queries,
 ;;; failed tests, nesting overflows and exhausted query budgets never raise.
 
-(module jsonpath
+(module jtools.jsonpath
   (export JVal JNull JBool JInt JBig JFloat JStr JArr JObj jval-p
           jval-array jval-object jval-kind jval-equal? jval-equal-budget jval-identical?
           jval-from-json jval-to-json jval-parse jval-parse-unique jval-stringify
@@ -27,12 +27,12 @@
   (import result :as res)
   (import json :as json)
   (import json_scan :as scan)
-  (import jsonpath_lex :as lex)
-  (import jsonpath_text :as text)
-  (import jsonpath_diff :as diff)
-  (import jsonpath_ast :as ast)
-  (import jsonpath_codec :as jcodec)
-  (import jsonpath_parse :as jparse)
+  (import jtools.jsonpath_lex :as lex)
+  (import jtools.jsonpath_text :as text)
+  (import jtools.jsonpath_diff :as diff)
+  (import jtools.jsonpath_ast :as ast)
+  (import jtools.jsonpath_codec :as jcodec)
+  (import jtools.jsonpath_parse :as jparse)
 
   ;; ---- JSON value model ----
 
