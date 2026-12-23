@@ -44,6 +44,14 @@
       (list alien-bin "--alien-s" "--hidden" "--allow-fp-simd" "--target" target "--minos" "17.0" "-O2"
             "--verify-ir" "--file" (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln") "--out-obj" out))))
 
+;; Emit the integer-only am_anim.c slot-pool Typed Alien-S leaf (`am_anim_s_*`) for one Apple target.
+(def- emit-anim-leaf ((alien-bin str) (root str) (leaf-dir str) (out str) (target str)) -> i64 (!io !exec !fs-ro)
+  (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out))
+    (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
+    (run-cmd (cat "emit am_anim_leaf_s (" target ")")
+      (list alien-bin "--alien-s" "--hidden" "--target" target "--minos" "17.0" "-O2"
+            "--verify-ir" "--file" (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln") "--out-obj" out))))
+
 (def- root-contents-json () -> str "{\"info\":{\"author\":\"xcode\",\"version\":1}}")
 
 (def- imageset-contents-json ((fname str)) -> str
@@ -84,6 +92,7 @@
       (progn (write-file icon-json (icon-contents-json)) 0)
       rc)))
 
+;; Entry point for building the AlienPic iOS app bundle and generated resources.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
   (let* ((root (repo-root))
          (opts (parse-opts (cdr (sys-argv)) (make-opts nil nil nil)))
@@ -125,6 +134,8 @@
                 (aot-sim (sh/path-join leaf-dir "am_core_aot_leaf_s_sim_arm64.o"))
                 (uikit-ios (sh/path-join leaf-dir "am_uikit_leaf_s_ios_arm64.o"))
                 (uikit-sim (sh/path-join leaf-dir "am_uikit_leaf_s_sim_arm64.o"))
+                (anim-ios (sh/path-join leaf-dir "am_anim_leaf_s_ios_arm64.o"))
+                (anim-sim (sh/path-join leaf-dir "am_anim_leaf_s_sim_arm64.o"))
                 (rc1b
                   (cond
                     ((not (fx= rc1 0)) rc1)
@@ -188,8 +199,12 @@
                 (rc1h (if (not (fx= rc1g 0)) rc1g
                         (emit-uikit-leaf alien-bin root leaf-dir uikit-ios "aarch64-apple-ios")))
                 (rc1i (if (not (fx= rc1h 0)) rc1h
-                        (emit-uikit-leaf alien-bin root leaf-dir uikit-sim "aarch64-apple-ios-sim"))))
-           (if (not (fx= rc1i 0)) rc1i
+                        (emit-uikit-leaf alien-bin root leaf-dir uikit-sim "aarch64-apple-ios-sim")))
+                (rc1j (if (not (fx= rc1i 0)) rc1i
+                        (emit-anim-leaf alien-bin root leaf-dir anim-ios "aarch64-apple-ios")))
+                (rc1k (if (not (fx= rc1j 0)) rc1j
+                        (emit-anim-leaf alien-bin root leaf-dir anim-sim "aarch64-apple-ios-sim"))))
+           (if (not (fx= rc1k 0)) rc1k
              (let ((rc2 (if (opts-direct opts)
                           (progn
                             (print (cat "==> Emitting zero-clang Direct ARM64 Mach-O -> "

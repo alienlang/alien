@@ -1,0 +1,129 @@
+;;; AlienTouch animation slot-pool Typed Alien-S zero-GC leaves (`ext/touch/core/am_anim_leaf_s.aln`).
+;;; Integer-only engine bookkeeping lifted out of `am_anim.c`: slot allocation, generation handles, lookup,
+;;; retirement, AmAnimOut record emission, and hero-rect finiteness validation.
+;;; Build: `build/alien --alien-s --hidden -O2 [--verify-ir] --out-obj` on all 7 ELF64/Mach-O64 targets and
+;;; `--target wasm32-none` (no `--allow-fp-simd`: f64 stays in `am_anim.c` because wasm32-none rejects FP).
+;;; Engine views are `(uint8_t *)eng, sizeof(AmAnimEngine)` (7192 B); `am_anim.c` pins every mirrored offset.
+;;; Slot metadata is accessed as one little-endian word per slot (fewer checked accesses, smaller Wasm):
+;;; `meta = node_id | generation << 32 | kind << 48 | prop_kind << 56` at byte `24 + 112 * idx + 24`.
+
+;; AmAnimEngine header; `AmAnimSlot slots[64]` follow at byte 24.
+(struct-layout AmAnimEngS
+  (active_mask u64)
+  (total_ticks u64)
+  (next_gen u32)
+  (active_count u32))
+
+;; AmAnimSlot (112 bytes): f64 pos/vel/target bits, metadata, then the 72-byte spring/decay/hero union.
+(struct-layout AmAnimSlotS
+  (pos u64)
+  (vel u64)
+  (target u64)
+  (node_id u32)
+  (generation u16)
+  (kind u8)
+  (prop_kind u8)
+  (value_format u8)
+  (flags u8)
+  (pad u16)
+  (pad2 u32)
+  (u0 u64)
+  (u1 u64)
+  (u2 u64)
+  (u3 u64)
+  (u4 u64)
+  (u5 u64)
+  (u6 u64)
+  (u7 u64)
+  (u8 u64))
+
+;; AmAnimOut tick record (12 bytes); `value` is the two's-complement Q4/Q8 int32 bit pattern.
+(struct-layout AmAnimOutS
+  (node_id u32)
+  (prop_kind u8)
+  (value_format u8)
+  (settled u8)
+  (slot_index u8)
+  (value u32))
+
+;; Zero a caller-owned engine with 8-byte stores (no libc memset) and seed next_gen = 1; -1 on NULL/short view.
+(def am_anim_s_init ((eng (slice u8 mut))) -> i64
+  (if (or (slice-null? eng) (< (len eng) 7192)) (return -1))
+  (let ((i i64 0))
+    (while (< i 7192)
+      (put-u64! eng i 0)
+      (set! i (+ i 8)))
+    (put-u32! eng (offsetof AmAnimEngS next_gen) 1)
+    (return 0)))
+
+;; Resolve handle (slot, gen) to its live slot index, requiring kind == want unless want == 0; else -1.
+(def am_anim_s_slot_idx ((eng (slice u8)) (slot i64) (gen i64) (want i64)) -> i64
+  (if (or (slice-null? eng) (< (len eng) 7192) (< slot 0) (>= slot 64) (<= gen 0)) (return -1))
+  (if (= (bit-and (shr (load-u64 eng 0) slot) 1) 0) (return -1))
+  (let* ((meta i64 (load-u64 eng (+ 48 (* slot 112))))
+         (kind i64 (bit-and (shr meta 48) 255)))
+    (if (or (!= (bit-and (shr meta 32) 65535) gen) (= kind 0) (and (!= want 0) (!= kind want))) (return -1))
+    (return slot)))
+
+;; Retire slot idx: clear its active bit (saturating count), mark it NONE, and bump its generation (never 0).
+;; Header word 16 is `next_gen | active_count << 32`; meta keeps node_id and prop_kind, rewrites gen and kind.
+(def am_anim_s_release ((eng (slice u8 mut)) (idx i64)) -> i64
+  (if (or (slice-null? eng) (< (len eng) 7192) (< idx 0) (>= idx 64)) (return -1))
+  (let* ((bit i64 (shl 1 idx))
+         (mask i64 (load-u64 eng 0))
+         (hdr i64 (load-u64 eng 16))
+         (moff i64 (+ 48 (* idx 112)))
+         (meta i64 (load-u64 eng moff))
+         (g i64 (bit-and (+ (shr meta 32) 1) 65535)))
+    (if (!= (bit-and mask bit) 0)
+      (progn
+        (put-u64! eng 0 (bit-and mask (bit-not bit)))
+        (if (u>= hdr 0x100000000) (put-u64! eng 16 (- hdr 0x100000000)))))
+    (put-u64! eng moff (bit-or (bit-and meta 0xff000000ffffffff) (shl (if (= g 0) 1 g) 32)))
+    (return 0)))
+
+;; Claim the lowest free slot and stamp its metadata; returns the packed handle (gen << 16 | idx), or 0 if full.
+;; The u64 at meta + 8 stores value_format | flags << 8 and zeroes the always-zero pad bytes behind them.
+(def am_anim_s_alloc ((eng (slice u8 mut)) (node_id i64) (kind i64) (prop_kind i64) (fmt i64) (flags i64)) -> i64
+  (if (or (slice-null? eng) (< (len eng) 7192)) (return 0))
+  (let ((mask i64 (load-u64 eng 0)))
+    (if (= mask -1) (return 0))
+    (let* ((idx i64 (ctz (bit-not mask)))
+           (moff i64 (+ 48 (* idx 112)))
+           (g i64 (bit-and (+ (shr (load-u64 eng moff) 32) 1) 65535))
+           (gen i64 (if (= g 0) 1 g)))
+      (put-u64! eng 0 (bit-or mask (shl 1 idx)))
+      (put-u64! eng 16 (+ (load-u64 eng 16) 0x100000000))
+      (put-u64! eng moff
+                (bit-or (bit-or (bit-and node_id 0xffffffff) (shl gen 32))
+                        (bit-or (shl (bit-and kind 255) 48) (shl prop_kind 56))))
+      (put-u64! eng (+ moff 8) (bit-or (bit-and fmt 255) (shl (bit-and flags 255) 8)))
+      (return (bit-or (shl gen 16) idx)))))
+
+;; Append slot idx's AmAnimOut record while room remains (out = NULL counts only), retiring a settled slot once
+;; its record is emitted (or always when out = NULL). Returns the new written count, or -1 on bad arguments.
+(def am_anim_s_emit ((eng (slice u8 mut)) (out (slice u8 mut)) (written i64) (idx i64) (settled i64) (value i64)) -> i64
+  (if (or (slice-null? eng) (< (len eng) 7192) (< idx 0) (>= idx 64) (< written 0) (> written 0xffffffff))
+    (return -1))
+  (let ((n i64 written) (o i64 (* written 12)) (st i64 (if (= settled 0) 0 1)))
+    (if (not (slice-null? out))
+      (progn
+        (if (> (+ o 12) (len out)) (return written))
+        (let* ((moff i64 (+ 48 (* idx 112)))
+               (meta i64 (load-u64 eng moff)))
+          (put-u64! out o
+                    (bit-or (bit-or (bit-and meta 0xffffffff) (shl (shr meta 56) 32))
+                            (bit-or (shl (at eng (+ moff 8)) 40) (bit-or (shl st 48) (shl idx 56)))))
+          (put-u32! out (+ o 8) (bit-and value 0xffffffff))
+          (set! n (+ written 1)))))
+    (if (= st 1) (call-leaf am_anim_s_release eng idx))
+    (return n)))
+
+;; 1 iff the 24-byte AmHeroRect view holds 6 finite f32 fields (exponent != 0xFF); 0 on NULL/short view or Inf/NaN.
+(def am_anim_s_rect_finite ((r (slice u8))) -> i64
+  (if (or (slice-null? r) (< (len r) 24)) (return 0))
+  (let ((i i64 0))
+    (while (< i 24)
+      (if (= (bit-and (load-u32 r i) 0x7f800000) 0x7f800000) (return 0))
+      (set! i (+ i 4)))
+    (return 1)))
