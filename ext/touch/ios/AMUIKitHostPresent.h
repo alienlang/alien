@@ -331,22 +331,13 @@ static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
   if (!n || !w || n.kind != AM_VIEW_LAZY_LIST)
     return AM_ERR_INVALID;
   UIScrollView *s = (UIScrollView *)n.view;
-  int32_t viewport = q4(s.bounds.size.height);
-  BOOL parked = viewport <= 0;
-  /* Use the same scale as validation, even for detached presentation roots. */
-  int64_t surface = am_lazy_phys_surface_q4(vc.displayScaleQ4);
-  CGSize size = CGSizeMake(s.bounds.size.width,
-      pt((int32_t)MIN(surface, w->content_h_q4)));
-  /* Typed Alien-S list state: the clamped native y of w feeds the coverage check, then op 2 decides the re-anchor
-   * (parked / base / jump changed, size differs, parked ? offset != 0 : !covered) and records w in n->_ls. */
-  const int64_t *wq = (const int64_t *)(const void *)w;
-  int64_t y = am_uikit_s_list_state(n->_ls, 3, wq, q4(s.contentOffset.y), viewport, 0);
-  int64_t span = (int64_t)(w->end_idx - w->first_idx) * w->item_h_q4;
-  BOOL covered = am_lazy_is_viewport_covered(y, w->content_h_q4, viewport, w->logical_base_y_q4, surface,
-                                             w->window_origin_y_q4, span);
-  int64_t fl = (parked ? 1 : 0) | (!CGSizeEqualToSize(s.contentSize, size) ? 2 : 0) |
-               (!CGPointEqualToPoint(s.contentOffset, CGPointZero) ? 4 : 0) | (covered ? 8 : 0);
-  if (am_uikit_s_list_state(n->_ls, 2, wq, fl, 0, 0) > 0) {
+  /* Typed Alien-S window plan at validation's display scale (even for detached presentation roots): io[2..3] <- the
+   * surface-clamped content size; coverage of the Q4 native offset decides the re-anchor and w lands in n->_ls. */
+  double io[6] = {s.bounds.size.width, s.bounds.size.height, s.contentSize.width, s.contentSize.height,
+                  s.contentOffset.x, s.contentOffset.y};
+  int64_t wp = am_uikit_s_list_window(n->_ls, (const int64_t *)(const void *)w, vc.displayScaleQ4, io);
+  CGSize size = CGSizeMake(io[2], io[3]);
+  if (wp > 0 && (wp & 1)) { /* 1 re-anchor | 2 parked */
     BOOL wasSuppressed = vc.suppressCallbacks;
     vc.suppressCallbacks = YES;
     stopNativeScroll(s);
@@ -355,7 +346,7 @@ static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
     [s setContentOffset:physicalOffset(n, s, n->_ls[AML_COMMITTED]) animated:NO];
     vc.suppressCallbacks = wasSuppressed;
   }
-  if (parked)
+  if (wp & 2)
     return AM_OK;
   __weak AMUIKitViewController *weakVC = vc;
   __weak AMUIKitNode *weakNode = n;
