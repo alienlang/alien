@@ -25,7 +25,7 @@
           xs mutate pattern golden-spec golden-tensors
           pkg-fixtures full-fixtures case-fixtures check-cases check-valid write-fixtures
           validator-srcs build-hosted run-native run-ubsan run-asan run-aarch64 run-wasm run-archive
-          run-c-mutations run-hdr-mutations)
+          run-c-mutations run-hdr-mutations leaf-companions)
 
   ;; Container validation rule names and ids (ext/ml_mobile/ampk_format.h).
   (def format-rule-ids () -> (list (pair str i64))
@@ -878,6 +878,11 @@
        (let* ((o (cat dir (cat "/cmp-" (cat (sh/basename (car srcs)) ".o"))))
               (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-c" (car srcs) "-o" o) "")))
          (if (fx= (at c 0) 0) (compile-companions cc (cdr srcs) dir (cons o acc)) (cons nil c))))))
+
+  ;; Link a replacement Alien-S object with the same hosted validator used by C mutation tests.
+  (def leaf-companions ((cc str) (hosted (list str)) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (let* ((build (compile-companions cc (append (validator-srcs) hosted) dir nil)) (err (cdr build)))
+      (if (null err) (car build) (error (cat "view mutation companion build: " (at err 2))))))
 
   ;; Run C-unit mutations of file (linking precompiled companion others and hosted harness sources); returns failures.
   (def run-c-mutations ((suite str) (cc str) (file str) (others (list str)) (hosted (list str)) (ms (list (pair str str)))

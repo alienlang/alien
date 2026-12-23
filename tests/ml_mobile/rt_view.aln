@@ -9,6 +9,37 @@
 (extern-c end-at "ampk_view_end" ((off i64) (st i64) (w i64) (n i64)) -> i64)
 (extern-c hit "ampk_view_hit" ((d i64) (st i64) (w i64) (n i64) (other i64)) -> i64)
 
+;; The zeroed bitmap is borrowed scratch. Exercise its exact end with a binding at index 1023.
+(extern-c memory-check "ampk_view_memory" ((m c-ptr) (n i64) (a c-ptr) (k i64)
+                                         (bound c-ptr) (bytes i64) (tok i64)) -> i64)
+
+;; Build a maximal buffer table. Only the last buffer is persistent and it ends exactly at 4 GiB.
+(def- buffers ((i i64) (acc (list str))) -> str
+  (if (fx< i 0) (bytes-concat acc)
+    (let* ((last (fx= i 1023)) (entry (cat (ad/le32 i) (ad/le32 (if last 1 0))
+                                          (ad/le64 (if last 4294967232 0)) (ad/le64 (if last 64 0)) (ad/le64 6))))
+      (buffers (fx- i 1) (cons entry acc)))))
+
+;; Check short slices, exact bounds and first-missing-role priority without the public C preflight.
+(def- memory-limits () -> bool !ffi
+  (let* ((head (cat (ad/le64 4294967296) (ad/le16 1024) (ad/le16 1) (ad/le32 0)))
+         (mp (cat head (buffers 1023 nil) (ad/le32 1) (ad/le32 1023))) (n (len mp))
+         (meta (cat (ad/le64 1) (ad/le64 4294967296) (ad/le32 1024) (ad/le32 1)
+                    (ad/zeros 48) (ad/le32 16) (ad/zeros 72)))
+         (raw (alloc (fx+ n 277))))
+    (if (= raw 0) (error "memory oracle allocation failed") nil)
+    (let* ((a (ffi-ptr-add raw 1)) (m (ffi-ptr-add a 148)) (bits (ffi-ptr-add m n)))
+      (ffi-write-bytes a 148 meta)
+      (ffi-write-bytes m n mp)
+      (ffi-write-bytes bits 128 (ad/zeros 128))
+      (let ((ok (and (fx= (memory-check m 15 a 148 bits 128 0) 4196)
+                     (fx= (memory-check m n a 147 bits 128 0) 4196)
+                     (fx= (memory-check m n a 148 bits 127 0) 4196)
+                     (fx= (memory-check m n a 148 bits 128 0) (fx+ 110 (fx* 256 4)))
+                     (fx= (ffi-read-u8 bits 127) 128))))
+        (release raw)
+        ok))))
+
 ;; Test every pair of rows in the tiny random views, including touching endpoints.
 (def- intersect ((a i64) (b i64) (st i64) (w i64) (z i64) (i i64) (j i64) (m i64)) -> i64
   (cond
@@ -74,6 +105,7 @@
     (and (storage p one) (fx= (geometry p 63 0 0) 62)
          (storage p (entry 0 0 0 1 1 1 1 4 0)) (storage p (entry 0 0 5 1 1 1 1 4 0))
          (storage p (entry 0 0 1 1 2 1 1 8 0)) (storage p (entry 0 0 1 0 1 1 1 0 0))
+         (storage p (entry 0 0 4 1 1 0 1 0 0)) (storage p (entry 0 0 4 1 1 1 0 0 0))
          (storage p (entry 0 0 1 2147483647 1 1 1 8589934588 0))
          (storage p (entry 0 0 1 2147483648 1 1 1 8589934592 0))
          (storage p (entry 2 0 2 33 1 1 1 18 0)) (storage p (entry 16 0 1 32 1 1 1 34 0))
@@ -130,6 +162,6 @@
 
 ;; A mutant counts only when the linked executable explicitly reports a mismatch, not on a trap.
 (def xa-cli-main () -> i64 (!ffi !io)
-  (if (and (limits) (records) (fuzz 100000 13849))
+  (if (and (memory-limits) (limits) (records) (fuzz 100000 13849))
     (progn (print "view oracle passed") 0)
     (progn (print "view oracle mismatch") 1)))
