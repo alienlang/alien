@@ -1,0 +1,769 @@
+#!/usr/bin/env alien-run
+;;; C9B: certify the real distributed wrappers without a GPU, prebuilt leaves or a runtime build tree.
+;;; The binary gates inspect bytes directly, including stripped Darwin export tries on Linux.
+(import ml.runtime_build :as rb)
+(import sh :as sh)
+(import str :as s)
+(import ml_ffi_test_helpers :only (check!))
+
+;; Exact object allowlist; no undefined imports or extra globals on any target.
+(def- leaves () -> (list str)
+  (list "c9b_verb" "c9b_p2p_count" "c9b_peer" "c9b_alias" "c9b_number" "c9b_dims" "c9b_options"
+        "c9b_cache" "c9b_record" "c9b_arg_shape" "c9b_arg_slots" "c9b_window" "c9b_expert"))
+
+;; Fail with a specific reason so malformed controls cannot pass on an unrelated parser failure.
+(def- require! ((ok bool) (why str)) -> bool
+  (if ok t (error (cat "C9B audit: " why))))
+
+;; Little-endian loads below are within previously checked fixed records.
+(def- u16 ((b str) (p i64)) -> i64
+  (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+
+;; Widen two halves without sign extension.
+(def- u32 ((b str) (p i64)) -> i64
+  (fxor (u16 b p) (fxshl (u16 b (fx+ p 2)) 16)))
+
+;; Reject oversized file offsets before shifting an untrusted high word into a fixnum.
+(def- file-word ((b str) (p i64)) -> i64
+  (let ((hi (u32 b (fx+ p 4))))
+    (require! (fx<= hi (fxshr (len b) 32)) "oversize ELF word")
+    (let ((v (fxor (u32 b p) (fxshl hi 32))))
+      (require! (fx<= v (len b)) "oversize ELF word")
+      v)))
+
+;; Stop at the end of the declared string table, not a convenient zero in the next section.
+(def- nul ((b str) (p i64) (end i64)) -> i64
+  (cond ((fx>= p end) (error "unterminated name"))
+        ((fx= (byte b p) 0) p)
+        (t (nul b (fx+ p 1) end))))
+
+;; Even private and undefined entries must name bounded strings.
+(def- name-at ((b str) (base i64) (size i64) (idx i64)) -> str
+  (require! (fx< idx size) "string index")
+  (let ((start (fx+ base idx))) (sub b start (nul b start (fx+ base size)))))
+
+;; Never remove a leading underscore from ELF names.
+(def- darwin-name ((sym str)) -> str
+  (if (s/starts-with sym "_") (sub sym 1 (len sym)) sym))
+
+;; A runtime export must not contain even one private C9B definition. Dylibs also need positive API evidence.
+(def- runtime-names ((xs (list str)) (lib bool) (seen bool)) -> bool
+  (if (null xs) (require! (or (not lib) seen) "missing public API")
+    (let ((nm (car xs)))
+      (require! (not (s/starts-with nm "c9b_")) "C9B export")
+      (runtime-names (cdr xs) lib (or seen (equal nm "alien_ml_ffi_create"))))))
+
+;; Validate all file-backed sections, skipping SHT_NOBITS before even interpreting its offset or size.
+(def- sections ((b str) (p i64) (left i64) (kind i64) (hit i64)) -> i64
+  (if (fx= left 0)
+    (progn (require! (fx>= hit 0) "missing symbol table") hit)
+    (let ((ty (u32 b (fx+ p 4))))
+      (if (not (fx= ty 8))
+        (let ((off (file-word b (fx+ p 24))) (sz (file-word b (fx+ p 32))))
+          (require! (fx<= sz (fx- (len b) off)) "section span")
+          (if (or (fx= ty 2) (fx= ty 11))
+            (require! (and (fx= (file-word b (fx+ p 56)) 24) (fx> sz 0) (fx= (fxmod sz 24) 0)) "symbol stride") t)) t)
+      (require! (or (not (fx= ty kind)) (fx< hit 0)) "duplicate symbol table")
+      (sections b (fx+ p 64) (fx- left 1) kind (if (fx= ty kind) p hit)))))
+
+;; ET_REL has hidden global functions only; runtime evidence must be defined, nonlocal and DEFAULT/PROTECTED.
+(def- elf-symbols ((b str) (p i64) (end i64) (base i64) (size i64) (obj bool) (acc (list str))) -> (list str)
+  (if (fx>= p end) acc
+    (let* ((nm (name-at b base size (u32 b p))) (info (byte b (fx+ p 4))) (bind (fxshr info 4))
+           (vis (fxand (byte b (fx+ p 5)) 3)) (idx (u16 b (fx+ p 6)))
+           (external (and (fx> idx 0) (fx> bind 0) (or (fx= vis 0) (fx= vis 3)))))
+      (if obj
+        (require! (and (fx> idx 0) (or (fx= bind 0) (and (fx= info 18) (fx= vis 2)))) "ELF leaf visibility/UND")
+        (require! (not (s/starts-with nm "c9b_")) "C9B dynsym"))
+      (elf-symbols b (fx+ p 24) end base size obj (if (if obj (fx> bind 0) external) (cons nm acc) acc)))))
+
+;; ELF64 ET_EXEC, ET_DYN and the two ELF object targets share one checked section walker.
+(def- elf ((b str) (machine i64) (lib bool)) -> (list str)
+  (require! (and (fx>= (len b) 64) (fx= (u32 b 0) 1179403647) (fx= (u16 b 4) 258)) "ELF magic")
+  (let* ((ty (u16 b 16)) (obj (fx> machine 0)) (sh (file-word b 40)) (n (u16 b 60)))
+    (require! (if obj (and (fx= ty 1) (fx= (u16 b 18) machine)) (or (fx= ty 3) (and (not lib) (fx= ty 2)))) "ELF type")
+    (require! (and (fx>= sh 64) (fx= (u16 b 58) 64) (fx> n 0) (fx<= n (fx/ (fx- (len b) sh) 64))) "section headers")
+    (let* ((tab (sections b sh n (if obj 2 11) -1)) (idx (u32 b (fx+ tab 40))) (st (fx+ sh (fx* idx 64)))
+           (off (file-word b (fx+ tab 24))) (sz (file-word b (fx+ tab 32))))
+      (require! (and (fx> idx 0) (fx< idx n) (fx= (u32 b (fx+ st 4)) 3)) "linked STRTAB")
+      (let ((base (file-word b (fx+ st 24))) (size (file-word b (fx+ st 32))))
+        (require! (and (fx> size 0) (fx= (byte b base) 0)) "empty STRTAB")
+        (elf-symbols b (if obj (fx+ off 24) off) (fx+ off sz) base size obj nil)))))
+
+;; 60 payload bits maximum, including at most four in the ninth group.
+(def- uleb ((b str) (p i64) (end i64) (shift i64) (acc i64)) -> (pair i64 i64)
+  (require! (fx< p end) "truncated ULEB")
+  (let ((c (byte b p)))
+    (require! (or (fx< shift 56) (fx< c 16)) "ULEB overflow")
+    (let ((v (fxor acc (fxshl (fxand c 127) shift))))
+      (if (fx< c 128) (cons v (fx+ p 1)) (uleb b (fx+ p 1) end (fx+ shift 7) v)))))
+
+;; Decode flags, ordinal/import-name or address[/resolver] wholly within terminalSize.
+(def- terminal ((b str) (p i64) (end i64)) -> bool
+  (let* ((f (uleb b p end 0 0)) (flags (car f)) (kind (fxand flags 3))
+         (re (fx= (fxand flags 8) 8)) (stub (fx= (fxand flags 16) 16)))
+    (require! (and (fx< flags 32) (fx< kind 3) (not (and re stub))
+                   (or (fx= kind 0) (not (or re stub)))) "terminal flags")
+    (let* ((field (uleb b (cdr f) end 0 0)) (q (cdr field))
+           (next (cond (re (fx+ (nul b q end) 1)) (stub (cdr (uleb b q end 0 0))) (t q))))
+      (require! (fx= next end) "terminal trailing bytes"))))
+
+;; Path-local ancestors allow suffix sharing. Propagate a single budget across siblings to bound DAG expansion.
+(def- edges ((b str) (base i64) (end i64) (p i64) (n i64) (prefix str) (path (list i64))
+             (budget i64) (acc (list str))) -> (pair (list str) i64)
+  (if (fx= n 0) (cons acc budget)
+    (let* ((z (nul b p end)) (child (uleb b (fx+ z 1) end 0 0)))
+      (require! (and (fx> z p) (fx<= (fx- z p) (fx- 4096 (len prefix)))) "trie edge")
+      (require! (fx< (car child) (fx- end base)) "child offset")
+      (let ((res (node b base end (fx+ base (car child)) (cat prefix (sub b p z)) path budget acc)))
+        (edges b base end (cdr child) (fx- n 1) prefix path (cdr res) (car res))))))
+
+;; Validate a node and its child-count byte before following any edge.
+(def- node ((b str) (base i64) (end i64) (p i64) (prefix str) (path (list i64)) (budget i64) (acc (list str))) -> (pair (list str) i64)
+  (require! (fx> budget 0) "DAG visit cap")
+  (require! (null (member p path)) "ancestor cycle")
+  (require! (fx< (len path) 128) "trie depth")
+  (let* ((ts (uleb b p end 0 0)) (start (cdr ts)) (sz (car ts)))
+    (require! (fx< sz (fx- end start)) "terminal span")
+    (let ((q (fx+ start sz)))
+      (if (fx> sz 0) (terminal b start q) t)
+      (edges b base end (fx+ q 1) (byte b q) prefix (cons p path) (fx- budget 1)
+             (if (fx= sz 0) acc (cons (darwin-name prefix) acc))))))
+
+;; Check known command layouts before reading their fields, including segment section counts.
+(def- command-size ((b str) (p i64) (cmd i64) (sz i64)) -> bool
+  (require! (cond ((fx= cmd 2) (fx= sz 24)) ((fx= cmd 11) (fx= sz 80))
+                  ((fx= cmd 25) (and (fx>= sz 72) (fx= sz (fx+ 72 (fx* 80 (u32 b (fx+ p 64)))))))
+                  ((fx= cmd 2147483699) (fx= sz 16)) ((or (fx= cmd 34) (fx= cmd 2147483682)) (fx= sz 48))
+                  ((member cmd (list 12 13 24 27 50 2147483672 2147483679 2147483683 2147483688)) (fx>= sz 24))
+                  ((member cmd (list 14 15 26 29 30 38 41 43 46 2147483676 2147483700)) (fx>= sz 16))
+                  (t t)) "command layout"))
+
+;; Walk every load command, even after finding an export source. Return symtab command and trie range.
+(def- commands ((b str) (p i64) (end i64) (left i64) (sym i64) (tr i64) (sz i64)) -> (vec i64)
+  (if (fx= left 0)
+    (progn (require! (fx= p end) "command tail") (vec sym tr sz))
+    (progn
+      (require! (fx>= (fx- end p) 8) "truncated command")
+      (let* ((cmd (u32 b p)) (n (u32 b (fx+ p 4))) (next (fx+ p n)) (rem (fx- left 1)))
+        (require! (and (fx>= n 8) (fx= (fxand n 7) 0) (fx<= next end)) "command span")
+        (command-size b p cmd n)
+        (cond
+          ((fx= cmd 2)
+           (require! (fx< sym 0) "duplicate symtab")
+           (commands b next end rem p tr sz))
+          ((or (fx= cmd 2147483699) (fx= cmd 34) (fx= cmd 2147483682))
+           (let ((off (u32 b (fx- next 8))) (size (u32 b (fx- next 4))))
+             (if (and (not (fx= cmd 2147483699)) (fx= off 0) (fx= size 0))
+               (commands b next end rem sym tr sz)
+               (progn
+                 (require! (fx< tr 0) "duplicate trie")
+                 (require! (and (fx>= off end) (fx> size 0) (fx<= size (fx- (len b) off))) "trie span")
+                 (commands b next end rem sym off size)))))
+          (t (commands b next end rem sym tr sz)))))))
+
+;; Validate every nlist name, not only those selected by the external-definition filter.
+(def- nlists ((b str) (p i64) (left i64) (base i64) (size i64) (obj bool) (acc (list str))) -> (list str)
+  (if (fx= left 0) acc
+    (let* ((nm (darwin-name (name-at b base size (u32 b p)))) (ty (byte b (fx+ p 4)))
+           (ext (fx= (fxand ty 1) 1)) (priv (fx= (fxand ty 16) 16)) (type (fxand ty 14))
+           (pub (and ext (not priv) (fx= (fxand ty 224) 0) (not (fx= type 0)) (not (fx= type 12)))))
+      (if obj (require! (and (fx= type 14) (or (not ext) priv)) "Mach leaf visibility/UND") t)
+      (nlists b (fx+ p 16) (fx- left 1) base size obj (if (if obj ext pub) (cons nm acc) acc)))))
+
+;; Zero symbols do not excuse invalid file offsets or an out-of-range string table.
+(def- symtab ((b str) (p i64) (end i64) (obj bool)) -> (list str)
+  (let ((off (u32 b (fx+ p 8))) (n (u32 b (fx+ p 12))) (base (u32 b (fx+ p 16))) (size (u32 b (fx+ p 20))))
+    (require! (and (fx>= off end) (fx<= off (len b)) (fx<= (fx* n 16) (fx- (len b) off))
+                   (fx>= base end) (fx<= size (fx- (len b) base))) "symtab span")
+    (nlists b off n base size obj nil)))
+
+;; A stripped executable may have neither table. A dylib must prove a public API in the authoritative trie if present.
+(def- macho ((b str) (obj bool) (lib bool)) -> (list str)
+  (require! (and (fx>= (len b) 32) (fx= (u32 b 0) 4277009103)) "Mach magic")
+  (let ((ty (u32 b 12)) (n (u32 b 16)) (end (fx+ 32 (u32 b 20))))
+    (require! (if obj (and (fx= ty 1) (fx= (u32 b 4) 16777228)) (fx= ty (if lib 6 2))) "Mach type")
+    (require! (and (fx> n 0) (fx<= end (len b))) "command area")
+    (let* ((v (commands b 32 end n -1 -1 0)) (p (at v 0)) (tr (at v 1))
+           (names (if (fx>= p 0) (symtab b p end obj) nil)))
+      (require! (or (not lib) (fx>= tr 0) (fx>= p 0)) "missing export source")
+      (if (fx< tr 0) names
+        (progn
+          (runtime-names names nil nil)
+          (car (node b tr (fx+ tr (at v 2)) tr "" nil 65536 nil)))))))
+
+;; Inspect each installed product independently, including a second shared library if present.
+(def- installed! ((name str) (lib bool)) -> bool (!fs-ro !io)
+  (let ((path (cat "ext/ml/build/" name)))
+    (if (not (sh/file-p path)) (progn (print (cat "[SKIP] C9B exports: " path " absent")) t)
+      (let* ((b (read-file path)) (mach (and (fx>= (len b) 4) (fx= (u32 b 0) 4277009103))))
+        (runtime-names (if mach (macho b nil lib) (elf b 0 lib)) lib nil)
+        (print (cat "[OK] C9B private in " path))
+        t))))
+
+;; Binary fixtures use real record strides with single-field mutations.
+(def- le16 ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encode one load-command field.
+(def- le32 ((v i64)) -> str
+  (cat (le16 v) (le16 (fxshr v 16))))
+
+;; Encode one small ELF64 file word.
+(def- le64 ((v i64)) -> str
+  (cat (le32 v) (le32 0)))
+
+;; Fixed-size fixture padding.
+(def- pad ((n i64)) -> str
+  (if (fx= n 0) "" (cat (bytes-byte 0) (pad (fx- n 1)))))
+
+;; Replace exactly the specified field without shifting following data.
+(def- patch ((b str) (p i64) (val str)) -> str
+  (cat (sub b 0 p) val (sub b (fx+ p (len val)) (len b))))
+
+;; Two symbols plus two unused strides. NOBITS is intentionally larger than the entire file.
+(def- elf-fixture ((name str)) -> str
+  (let ((tab (cat (pad 1) name (pad 1))))
+    (cat (le32 1179403647) (le16 258) (pad 10) (le16 3) (pad 22) (le64 64) (pad 10) (le16 64) (le16 4) (pad 2)
+         (pad 64)
+         (pad 4) (le32 11) (pad 16) (le64 320) (le64 48) (le32 2) (pad 12) (le64 24)
+         (pad 4) (le32 3) (pad 16) (le64 416) (le64 (len tab)) (pad 24)
+         (pad 4) (le32 8) (pad 16) (le64 999999) (le64 999999) (pad 24)
+         (pad 24) (le32 1) (bytes-byte 18) (bytes-byte 0) (le16 3) (pad 16) (pad 48) tab)))
+
+;; Negative tests require the intended rejection, not merely any thrown exception.
+(def- reject! ((why str) (result any)) -> bool !io
+  (check! (cat "expected " why ", got " (str result))
+          (and (eq (at result 0) 'err) (s/contains (str (at result 1)) why))))
+
+;; Audit one synthetic runtime and require the known public symbol for a shared object.
+(def- fixture ((b str) (mach bool) (lib bool)) -> bool
+  (runtime-names (if mach (macho b nil lib) (elf b 0 lib)) lib nil))
+
+;; Run each malformed file through the production parser.
+(def- negative! ((items (list (pair str str))) (mach bool) (lib bool)) -> bool (!io !try)
+  (if (null items) t
+    (let ((x (car items)))
+      (reject! (car x) (xa-try (lambda () (fixture (cdr x) mach lib))))
+      (negative! (cdr items) mach lib))))
+
+;; Pin ELF symbol visibility, binding, definition, literal name, stride, and sh_link semantics.
+(def- elf-controls! () -> bool (!io !try)
+  (let* ((b (elf-fixture "alien_ml_ffi_create")) (miss "missing public API")
+         (dup (patch b 256 (sub b 128 192))))
+    (check! "ELF default, protected, ET_EXEC and large NOBITS"
+            (and (fixture b nil t) (fixture (patch b 349 (bytes-byte 3)) nil t) (fixture (patch b 16 (le16 2)) nil nil)))
+    (negative! (list (cons miss (elf-fixture "_alien_ml_ffi_create")) (cons miss (patch b 348 (bytes-byte 2)))
+                     (cons miss (patch b 349 (bytes-byte 2))) (cons miss (patch b 349 (bytes-byte 1)))
+                     (cons miss (patch b 350 (le16 0))) (cons "C9B dynsym" (elf-fixture "c9b_alias"))
+                     (cons "symbol stride" (patch (patch b 184 (le64 48)) 160 (le64 96)))
+                     (cons "symbol stride" (patch b 160 (le64 47))) (cons "symbol stride" (patch b 184 (le64 0)))
+                     (cons "duplicate symbol table" dup) (cons "missing symbol table" (patch b 132 (le32 1)))
+                     (cons "linked STRTAB" (patch b 196 (le32 8))) (cons "linked STRTAB" (patch b 196 (le32 1)))
+                     (cons "linked STRTAB" (patch b 168 (le32 4))) (cons "section span" (patch b 224 (le64 100)))
+                     (cons "oversize ELF word" (patch b 220 (le32 1))) (cons "section headers" (patch b 60 (le16 20)))
+                     (cons "string index" (patch b 344 (le32 42))) (cons "unterminated name" (patch b (fx- (len b) 1) "x"))) nil t)))
+
+;; Minimal MH_EXECUTE or MH_DYLIB envelope with a separately declared command area.
+(def- mach-file ((ty i64) (n i64) (cmds str) (data str)) -> str
+  (cat (le32 4277009103) (pad 8) (le32 ty) (le32 n) (le32 (len cmds)) (pad 8) cmds data))
+
+;; One edge, one leaf. All synthetic offsets here fit one ULEB group.
+(def- trie ((name str) (payload str)) -> str
+  (cat (le16 256) name (pad 1) (bytes-byte (fx+ 4 (len name))) (bytes-byte (len payload)) payload (pad 1)))
+
+;; LC_DYLD_INFO, LC_DYLD_INFO_ONLY and LC_DYLD_EXPORTS_TRIE carry the same final range pair.
+(def- trie-file ((cmd i64) (data str)) -> str
+  (let ((n (if (fx= cmd 2147483699) 16 48)))
+    (mach-file 6 1 (cat (le32 cmd) (le32 n) (pad (fx- n 16)) (le32 (fx+ n 32)) (le32 (len data))) data)))
+
+;; Nlist fallback with one API and a private final entry, so a fast early return is observable.
+(def- fallback ((ty i64)) -> str
+  (let ((names (cat (pad 1) "_alien_ml_ffi_create" (pad 1) "_c9b_peer" (pad 1))))
+    (mach-file ty 1 (cat (le32 2) (le32 24) (le32 56) (le32 2) (le32 88) (le32 (len names)))
+               (cat (le32 1) (le16 271) (pad 10) (le32 22) (le16 287) (pad 10) names))))
+
+;; Exercise both command representations and each valid and invalid terminal kind and field sequence.
+(def- terminal-controls! ((payloads (list (pair str str)))) -> bool (!io !try)
+  (if (null payloads) t
+    (let* ((r (car payloads)) (b (trie "_alien_ml_ffi_create" (cdr r))))
+      (if (equal (car r) "")
+        (check! "accepted terminal" (and (fixture (trie-file 34 b) t t) (fixture (trie-file 2147483682 b) t t)
+                                         (fixture (trie-file 2147483699 b) t t)))
+        (negative! (list (cons (car r) (trie-file 2147483699 b))) t t))
+      (terminal-controls! (cdr payloads)))))
+
+;; Build a two-way layered suffix DAG in linear space (one child offset shared by two differently named edges).
+(def- dag ((levels i64) (off i64)) -> str
+  (if (fx= levels 0) (cat (bytes-byte 2) (pad 3))
+    (let* ((next (fx+ off (if (fx< off 120) 8 10)))
+           (idx (if (fx< next 128) (bytes-byte next) (cat (bytes-byte (fxor (fxand next 127) 128)) (bytes-byte 1)))))
+      (cat (le16 512) "a" (pad 1) idx "b" (pad 1) idx (dag (fx- levels 1) next)))))
+
+;; Trie controls exercise ancestor checks separately from work caps, including shared suffixes and 60-bit ULEB limits.
+(def- trie-controls! () -> bool (!io !try)
+  (let* ((cmd 2147483699) (two (dag 1 0)) (big (dag 16 0)) (ov (bytes-byte 128))
+         (hi (cat ov ov ov ov ov ov ov ov)) (trunc "truncated ULEB") (bad "terminal flags") (tail "terminal trailing bytes"))
+    (check! "shared suffix" (equal (car (node two 0 (len two) 0 "" nil 65536 nil)) (list "b" "a")))
+    (terminal-controls! (list (cons "" (le16 0)) (cons "" (le16 1)) (cons "" (le16 2)) (cons "" (le16 4))
+                              (cons "" (cat (le16 264) "alias" (pad 1))) (cons "" (cat (le16 264) (pad 1)))
+                              (cons "" (cat (le16 16) (pad 1))) (cons "" (cat (pad 1) hi (bytes-byte 15)))
+                              (cons bad (le16 3)) (cons bad (le16 9)) (cons bad (le16 17)) (cons bad (le16 24)) (cons bad (le16 32))
+                              (cons trunc ov) (cons trunc (pad 1)) (cons trunc (bytes-byte 8)) (cons trunc (le16 16))
+                              (cons "unterminated name" (cat (le16 264) "alias")) (cons tail (pad 3))
+                              (cons tail (cat (le16 16) (pad 2))) (cons tail (cat (le16 264) (pad 2)))
+                              (cons "ULEB overflow" (cat (pad 1) hi (bytes-byte 16))) (cons "ULEB overflow" (cat hi ov))))
+    (negative! (list (cons "ancestor cycle" (trie-file cmd (patch two 4 (pad 1))))
+                     (cons "DAG visit cap" (trie-file cmd big)) (cons "child offset" (trie-file cmd (patch two 4 "x")))
+                     (cons "trie edge" (trie-file cmd (patch two 2 (pad 1)))) (cons "terminal span" (trie-file cmd (le16 2)))
+                     (cons "unterminated name" (trie-file cmd (cat (le16 256) "x"))) (cons trunc (trie-file cmd ov))
+                     (cons "C9B export" (trie-file cmd (trie "_c9b_number" (le16 0))))) t t)))
+
+;; Validate exact command consumption, late malformed commands and nlist checks even when stripped or non-public.
+(def- mach-controls! () -> bool (!io !try)
+  (let* ((exec (fallback 2)) (b (fallback 6)) (empty (patch b 44 (le32 0))) (cmd (cat (le32 123) (le32 8)))
+         (tree (trie "_alien_ml_ffi_create" (le16 0))) (tc (cat (le32 2147483699) (le32 16) (le32 64) (le32 (len tree))))
+         (st (sub b 32 56)) (tail (sub b 56 (len b))) (stub (trie-file 2147483699 tree)))
+    (check! "Mach fallback and stripped executable" (and (fixture b t t) (fixture exec t nil) (fixture (mach-file 2 1 cmd "") t nil)
+                                                       (fixture (patch stub 12 (le32 2)) t nil)))
+    (negative! (list (cons "missing export source" (mach-file 6 1 cmd "")) (cons "missing public API" empty)
+                     (cons "missing public API" (patch b 60 (bytes-byte 31))) (cons "missing public API" (patch b 60 (bytes-byte 1)))
+                     (cons "C9B export" (patch b 76 (bytes-byte 15))) (cons "duplicate symtab" (mach-file 6 2 (cat st st) tail))
+                     (cons "duplicate trie" (mach-file 6 2 (cat tc tc) tree)) (cons "trie span" (patch stub 44 (le32 0)))
+                     (cons "trie span" (patch stub 40 (le32 40))) (cons "trie span" (patch stub 44 (le32 999)))
+                     (cons "command tail" (patch b 20 (le32 32))) (cons "command area" (patch b 20 (le32 999)))
+                     (cons "truncated command" (patch b 16 (le32 2))) (cons "command span" (patch b 36 (le32 32)))
+                     (cons "command span" (patch b 36 (le32 0))) (cons "command span" (patch b 36 (le32 15)))
+                     (cons "command layout" (patch b 36 (le32 16))) (cons "command layout" (patch stub 36 (le32 8)))
+                     (cons "command layout" (patch stub 32 (le32 34))) (cons "command layout" (patch stub 32 (le32 2147483682)))
+                     (cons "command layout" (patch b 32 (le32 25))) (cons "command layout" (patch b 32 (le32 11)))
+                     (cons "command layout" (mach-file 6 2 (cat tc (le32 2) (le32 8)) (cat (pad 8) tree)))
+                     (cons "symtab span" (patch empty 40 (le32 999))) (cons "symtab span" (patch empty 48 (le32 999)))
+                     (cons "symtab span" (patch b 44 (le32 100))) (cons "symtab span" (patch b 52 (le32 100)))
+                     (cons "string index" (patch b 72 (le32 99))) (cons "unterminated name" (patch b (fx- (len b) 1) "z"))) t t)
+    (negative! (list (cons "string index" (patch exec 72 (le32 99))) (cons "unterminated name" (patch exec (fx- (len exec) 1) "z"))
+                     (cons "C9B export" (patch (trie-file 34 (trie "_c9b_record" (pad 2))) 12 (le32 2)))) t nil)))
+
+;; Check JSON cursors, numeric grammar, error messages and pipeline shapes.
+(def- hf-source () -> str
+  (string-join
+    (list
+      "#define main c9b_unused_daemon_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "#include <assert.h>"
+      ""
+      "static RtState st;"
+      "static RtLlama3Model m;"
+      "static char code[64], msg[512], payload[512];"
+      "static RtLlama3Call call = {&st, code, msg, sizeof(msg)};"
+      ""
+      "static void diagnostic(int rc, const char *want, const char *text) {"
+      "    if (rc != -1 || strcmp(code, want) || strcmp(msg, text)) {"
+      "        fprintf(stderr, \"got %d %s: %s; expected %s: %s\\n\", rc, code, msg, want, text);"
+      "        abort();"
+      "    }"
+      "    code[0] = msg[0] = 0;"
+      "}"
+      ""
+      "static void hf(void) {"
+      "    const char *inputs[] = {\"\", \"-\", \"1.\", \"1.2e+\", \"-0.5E-2!\", \"01\", \"1e999\", \"  -0\", \"0e1.1\"};"
+      "    const char *errors[] = {\"expected JSON number\", \"expected JSON number\", \"bad JSON fraction\", \"bad JSON exponent\","
+      "                            \"\", \"\", \"non-finite JSON number\", \"\", \"\"};"
+      "    int pos[] = {0, 1, 2, 5, 7, 1, 5, 4, 3};"
+      "    for (size_t i = 0; i < sizeof(pos)/sizeof(*pos); ++i) {"
+      "        const uint8_t *s = (const uint8_t *)inputs[i];"
+      "        RtStLex lx = {.p = s, .end = s + strlen(inputs[i])};"
+      "        double value;"
+      "        assert(rt_llama3_json_f64(&lx, &value) == !*errors[i]);"
+      "        assert(!strcmp(lx.err, errors[i]) && lx.p == s + pos[i]);"
+      "    }"
+      "    uint8_t longnum[65];"
+      "    memset(longnum, '1', sizeof(longnum));"
+      "    RtStLex lx = {.p = longnum, .end = longnum + sizeof(longnum)};"
+      "    double value;"
+      "    assert(!rt_llama3_json_f64(&lx, &value) && !strcmp(lx.err, \"JSON number too long\"));"
+      "    assert(c9b_number(NULL, 1) == 1 && c9b_number(longnum, -1) == 1 && c9b_number(longnum, INT64_MAX) == 1);"
+      "    for (int i = 0; i < 500; ++i) {"
+      "        char text[64];"
+      "        int n = snprintf(text, sizeof(text), \"-%d.%de+%d\", i, 2*i, i%30);"
+      "        assert(c9b_number((uint8_t *)text, n) == 4*n);"
+      "    }"
+      "    int64_t v[] = {80, 8192, 64, -1, 28672, 128256, 128};"
+      "    for (int k = -1; k < 70; ++k) {"
+      "        v[3] = k;"
+      "        assert(c9b_dims(v, sizeof(v), 20, 4, 8192, 64, 64, 28672, 128256, 128) == (k < 0 || k == 64));"
+      "    }"
+      "    assert(!c9b_dims(v, 55, 20, 4, 8192, 64, 8, 28672, 128256, 128));"
+      "    assert(!c9b_dims(NULL, 56, INT64_MAX, 2, 1, 1, 1, 1, 1, 1));"
+      "}"
+      ""
+      "") "\n"))
+
+;; Compare option state, cache sizing and exact binary32 validation with the host expressions.
+(def- turbo-source () -> str
+  (string-join
+    (list
+      "static void turbo(void) {"
+      "    int opts[7];"
+      "    assert(c9b_options(NULL, 0, 4, 4, opts, sizeof(opts)) == 0);"
+      "    assert(c9b_options(\"bi\", -1, 4, 4, opts, sizeof(opts)) == -1);"
+      "    assert(c9b_options(\"bi\", 2, 4, 4, opts, 27) == -1);"
+      "    assert(c9b_options(NULL, 1, 4, 4, opts, 28) == -1);"
+      "    char buf[140];"
+      "    for (int i = 0; i <= 66; ++i) {"
+      "        int n = snprintf(buf, sizeof(buf), \"kv=fp8,,kv=int8,bi,spec=00%d,mb=2,share,am=local,pp,\", i);"
+      "        int rc = c9b_options(buf, n, i, i, opts, sizeof(opts));"
+      "        assert(rc == (i < 2 || i > 64 ? -2 : 0));"
+      "        if (!rc) assert(!memcmp(opts, (int[]){1,i,1,1,1,2,1}, sizeof(opts)));"
+      "    }"
+      "    m.batch = 6;"
+      "    m.capacity = 5;"
+      "    assert(!rt_l3t_parse_opts(call, &m, \"spec=5\"));"
+      "    diagnostic(-1, \"ERR_INVALID_ARG\", \"Llama-3 spec=R requires batch R (the verify width)\");"
+      "    assert(!rt_l3t_parse_opts(call, &m, \"spec=6\"));"
+      "    diagnostic(-1, \"ERR_INVALID_ARG\", \"Llama-3 spec=R requires capacity >= R\");"
+      "    m.capacity = 128;"
+      "    assert(rt_l3t_parse_opts(call, &m, \"kv=bf16,spec=4,kv=fp8,spec=6,bi,pp\"));"
+      "    assert(m.kv_dtype == L3T_KV_FP8 && m.spec == 6 && m.pp_req && m.batch_inv);"
+      "    assert(!rt_l3t_parse_opts(call, &m, \"am=localx\"));"
+      "    diagnostic(-1, \"ERR_INVALID_ARG\", \"Llama-3 options: kv=bf16|int8|fp8, spec=2..64, bi, share, am=local, mb=2, pp\");"
+      "    memset(buf, ',', sizeof(buf));"
+      "    buf[128] = 0;"
+      "    assert(!rt_l3t_parse_opts(call, &m, buf));"
+      "    diagnostic(-1, \"ERR_INVALID_ARG\", \"Llama-3 options too long\");"
+      "    buf[127] = 0;"
+      "    assert(rt_l3t_parse_opts(call, &m, buf));"
+      "    int64_t p[3];"
+      "    for (int q = 0; q < 3; ++q) for (int b = 1; b <= 64; ++b) {"
+      "        int64_t scales = (8/4) * b * 37 * RT_PA_BLOCK;"
+      "        assert(c9b_cache(b,37,8,4,128,q,80,p,sizeof(p)));"
+      "        assert(p[0] == scales*128 && p[1] == scales && p[2] == (q ? p[0]*2+scales*4 : p[0]*4));"
+      "    }"
+      "    assert(!c9b_cache(-1,1,8,4,128,1,80,p,24));"
+      "    assert(!c9b_cache(1,1,8,0,128,1,80,p,24));"
+      "    assert(!c9b_cache(INT64_MAX,3,8,4,128,1,80,p,24));"
+      "    assert(!c9b_cache(1LL<<58,2,1,1,1,0,1,p,24));"
+      "    assert(!c9b_cache(1,1,1,1,1,0,INT64_MAX,p,24));"
+      "    assert(!c9b_cache(1,1,1,1,1,0,1,p,23));"
+      "    assert(!c9b_cache(1,1,1,1,1,0,1,NULL,24));"
+      "    m.shape.kv = m.shape.dh = m.shape.layers = m.world = 1;"
+      "    m.batch = m.blocks = INT_MAX;"
+      "    assert(!rt_l3t_cache(call, &m));"
+      "    diagnostic(-1, \"ERR_INVALID_ARG\", \"Llama-3 KV cache size overflow\");"
+      "    float rec[65] = {0};"
+      "    float edge[] = {-0.0f, -1, 0.5f, 1, NAN, INFINITY, 122, 123, 128255, 128256, 2147483648.0f};"
+      "    for (int j = 0; j <= 6; ++j) for (size_t i = 0; i < sizeof(edge)/sizeof(float); ++i) {"
+      "        double x = rec[j] = edge[i];"
+      "        bool ok = isfinite(x) && x >= 0 && x <= (j ? 128255 : 122) && floor(x) == x;"
+      "        assert(rt_l3t_spec_record_ok(rec, 6, 128, 128256) == ok);"
+      "        rec[j] = 0;"
+      "    }"
+      "    assert(c9b_record(rec,260,64,64,1) && !c9b_record(rec,259,64,64,1));"
+      "    assert(!c9b_record(NULL,260,64,64,1) && !c9b_record(rec,-1,64,64,1));"
+      "    assert(!c9b_record(rec,260,INT64_MAX,64,1) && !c9b_record(rec,260,-1,64,1));"
+      "}"
+      ""
+      "") "\n"))
+
+;; Enumerate topology and alias cases, then pin wire and preflight error precedence.
+(def- p2p-source () -> str
+  (string-join
+    (list
+      "static void p2p(void) {"
+      "    RtSlot *slots[] = {&st.slots[1], &st.slots[2], &st.slots[1], &st.slots[2]};"
+      "    int dirs[4];"
+      "    for (int mask = 0; mask < 16; ++mask) for (int i = 0; i < 4; ++i) {"
+      "        dirs[i] = (mask >> i) & 1;"
+      "        bool alias = false;"
+      "        for (int j = 0; j < i; ++j) alias |= slots[i] == slots[j] && (dirs[i] || dirs[j]);"
+      "        assert(c9b_alias(slots,sizeof(slots),dirs,sizeof(dirs),i) == alias);"
+      "    }"
+      "    assert(c9b_alias(slots,31,dirs,16,3) < 0 && c9b_alias(slots,32,dirs,-1,0) < 0);"
+      "    assert(c9b_alias(NULL,32,dirs,16,1) < 0 && c9b_alias(slots,32,dirs,16,INT64_MAX) < 0);"
+      "    for (int i = -2; i <= 7; ++i) for (int n = 1; n < 30; ++n)"
+      "        assert(c9b_p2p_count(i,n) == (i >= 1 && i <= 4 && n == 7+3*i));"
+      "    assert(!c9b_p2p_count(INT64_MAX,10) && !c9b_p2p_count(1,-1));"
+      "    for (int d = -1; d < 3; ++d) for (int p = -1; p <= 8; ++p)"
+      "        assert(c9b_peer(d,p,2,8) == ((d == 0 || d == 1) && p >= 0 && p < 8 && p != 2));"
+      "    char *tok[] = {0,0,0,\"0\",\"0\",\"0\",\"1\",\"s\",\"2\",\"1\"};"
+      "    const char *v = \"NCCL_P2P_ASYNC\";"
+      "    diagnostic(rt_cuda_4d_parallel_try_dispatch(&st,v,tok,9,payload,sizeof(payload),code,msg,sizeof(msg)),"
+      "               \"ERR_PARSE\", \"NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)...\");"
+      "    diagnostic(rt_cuda_4d_parallel_try_dispatch(&st,v,tok,10,payload,sizeof(payload),code,msg,sizeof(msg)),"
+      "               \"ERR_UNSUPPORTED\", \"NCCL_P2P_ASYNC requires a CUDA session\");"
+      "    tok[7] = \"send\";"
+      "    diagnostic(rt_cuda_4d_parallel_try_dispatch(&st,v,tok,10,payload,sizeof(payload),code,msg,sizeof(msg)),"
+      "               \"ERR_PARSE\", \"NCCL_P2P_ASYNC dir must be 's' or 'r'\");"
+      "    st.is_cuda = st.cu.loaded = st.cu.is_capturing = true;"
+      "    assert(!rt_nccl_p2p_async(&st,0,0,0,5,NULL,NULL,NULL,code,msg,sizeof(msg)));"
+      "    diagnostic(-1, \"ERR_CAPTURE\", \"NCCL_P2P_ASYNC is not allowed during CUDA Graph capture\");"
+      "    st.cu.is_capturing = false;"
+      "    assert(!rt_nccl_p2p_async(&st,0,0,0,5,NULL,NULL,NULL,code,msg,sizeof(msg)));"
+      "    diagnostic(-1, \"ERR_INVALID_ARG\", \"NCCL_P2P_ASYNC supports 1..4 ops\");"
+      "}"
+      ""
+      "") "\n"))
+
+;; Exercise both real argmax launch paths with a host callback and differential bounds checks.
+(def- arg-source () -> str
+  (string-join
+    (list
+      "static int launches;"
+      "static CUresult launch(CUfunction fn, unsigned x, unsigned y, unsigned z, unsigned tx, unsigned ty,"
+      "                       unsigned tz, unsigned sm, CUstream stream, void **args, void **extra) {"
+      "    assert(fn == NULL && y == 1 && z == 1 && tx == 256 && ty == 1 && tz == 1 && !sm);"
+      "    assert(!stream && !extra && *(unsigned *)args[2] == 2 && x == (launches ? 1u : 2u));"
+      "    return launches++ == 0 ? CUDA_SUCCESS : 42;"
+      "}"
+      ""
+      "static void argmax(void) {"
+      "    assert(c9b_verb(\"PREPARE\",7,1,3) == 1 && c9b_verb(\"PREPARE\",7,1,4) == 0);"
+      "    assert(c9b_verb(\"SHARD\",5,0,0) == 2 && c9b_verb(\"MERGE\",5,0,0) == 3);"
+      "    assert(!c9b_verb(NULL,17,1,15) && !c9b_verb(\"\",-1,1,3) && !c9b_verb(\"\",INT64_MAX,1,15));"
+      "    for (int shard = 0; shard < 2; ++shard) for (int v = -1; v <= 10; ++v) {"
+      "        int want = v < 1 || (!shard && v > 8) ? -1 : 0;"
+      "        assert(c9b_arg_shape(shard,5,v,0,0) == want);"
+      "        if (want) continue;"
+      "        for (int rank = 0; rank < 8; ++rank) for (int a = 0; a <= 48; ++a) for (int z = 0; z <= 48; ++z) {"
+      "            int na = shard ? 5*v : v*5*4, nz = shard ? (rank+1)*5*4 : 5;"
+      "            int rc = !a || !z || a%(shard ? 2 : 4) || z%4 ? -1 : a <= z ? (z-a < 12 ? -3 : 0) : (a-z < 8 ? -3 : 0);"
+      "            assert(c9b_arg_slots(shard,5,v,rank,a,na,12,z,nz,8) == rc);"
+      "            assert(c9b_arg_slots(shard,5,v,rank,a,na-1,12,z,nz,8) == (rc == -1 ? -1 : -2));"
+      "        }"
+      "    }"
+      "    assert(!c9b_arg_shape(1,1,1,0,16777215) && c9b_arg_shape(1,1,1,0,16777216) == -2);"
+      "    assert(c9b_arg_shape(1,INT64_MAX,1,0,0) == -1 && c9b_arg_shape(1,1,1,-1,0) == -1);"
+      "    assert(c9b_arg_slots(1,INT_MAX,1,INT_MAX,4,INT64_MAX,4,8,INT64_MAX,4) == -2);"
+      "    assert(c9b_arg_slots(1,1,1,0,4,-1,4,8,4,16) == -2);"
+      "    char h[32], k[32];"
+      "    snprintf(h,sizeof(h),\"%llu\",(unsigned long long)rt_make_handle(1,1));"
+      "    snprintf(k,sizeof(k),\"%llu\",(unsigned long long)rt_make_handle(2,1));"
+      "    char *tok[] = {0,0,0,h,k,\"2\",\"8\",\"1\",\"0\"};"
+      "    const char *s = \"L3_ARGMAX_SHARD\", *z = \"L3_ARGMAX_MERGE\";"
+      "    assert(!rt_l3am_try_dispatch(&st,\"OTHER\",NULL,0,code,msg,sizeof(msg)));"
+      "    char longverb[4096], expected[48];"
+      "    memset(longverb, 'x', sizeof(longverb));"
+      "    memcpy(longverb, \"L3_ARGMAX_\", 10);"
+      "    longverb[sizeof(longverb)-1] = 0;"
+      "    for (size_t n = 0; n <= sizeof(expected); n++) {"
+      "        for (int cuda = 0; cuda <= 1; ++cuda) {"
+      "            st.is_cuda = cuda;"
+      "            memset(expected, 'z', sizeof(expected));"
+      "            memset(msg, 'z', sizeof(expected));"
+      "            if (n) {"
+      "                const char *prefix = cuda ? \"unknown L3_ARGMAX verb: \" : \"\";"
+      "                for (size_t j = 0; j + 1 < n; ++j)"
+      "                    expected[j] = j < strlen(prefix) ? prefix[j] : longverb[j - strlen(prefix)];"
+      "                expected[n-1] = 0;"
+      "            }"
+      "            assert(rt_l3am_try_dispatch(&st,longverb,NULL,0,code,msg,n) == -1);"
+      "            assert(!memcmp(expected, msg, sizeof(expected)));"
+      "        }"
+      "    }"
+      "    diagnostic(rt_l3am_try_dispatch(&st,\"L3_ARGMAX_SHARDZ\",tok,9,code,msg,sizeof(msg)),"
+      "               \"ERR_PARSE\", \"unknown L3_ARGMAX verb: L3_ARGMAX_SHARDZ\");"
+      "    diagnostic(rt_l3am_try_dispatch(&st,s,tok,8,code,msg,sizeof(msg)),"
+      "               \"ERR_PARSE\", \"L3_ARGMAX_SHARD expects logits rec B V rank vocab_off\");"
+      "    tok[8] = \"16777216\";"
+      "    diagnostic(rt_l3am_try_dispatch(&st,s,tok,9,code,msg,sizeof(msg)),"
+      "               \"ERR_INVALID_ARG\", \"L3_ARGMAX_SHARD requires vocab_off + V <= 16777216\");"
+      "    tok[8] = \"0\";"
+      "    diagnostic(rt_l3am_try_dispatch(&st,s,tok,9,code,msg,sizeof(msg)),"
+      "               \"ERR_INVALID_ARG\", \"L3_ARGMAX_SHARD requires aligned CUDA bf16 logits and f32 rec slots\");"
+      "    RtSlot *a = &st.slots[1], *b = &st.slots[2];"
+      "    a->in_use = a->is_cuda = b->in_use = b->is_cuda = true;"
+      "    a->gen = b->gen = 1;"
+      "    a->dtype = DT_BF16;"
+      "    b->dtype = DT_F32;"
+      "    a->dev_ptr = b->dev_ptr = 64;"
+      "    a->nbytes = 32;"
+      "    b->nbytes = 64;"
+      "    diagnostic(rt_l3am_try_dispatch(&st,s,tok,9,code,msg,sizeof(msg)), \"ERR_INVALID_ARG\", \"L3_ARGMAX_SHARD slot size too small\");"
+      "    a->numel = b->numel = 16;"
+      "    diagnostic(rt_l3am_try_dispatch(&st,s,tok,9,code,msg,sizeof(msg)),"
+      "               \"ERR_INVALID_ARG\", \"L3_ARGMAX_SHARD logits and rec slots must not overlap\");"
+      "    b->dev_ptr = 96;"
+      "    st.cu.l3am_tried = true;"
+      "    diagnostic(rt_l3am_try_dispatch(&st,s,tok,9,code,msg,sizeof(msg)), \"ERR_UNSUPPORTED\", \"L3_ARGMAX kernels unavailable\");"
+      "    st.cu.l3am_mod = (CUmodule)&st;"
+      "    st.cu.cuLaunchKernel = launch;"
+      "    assert(rt_l3am_try_dispatch(&st,s,tok,9,code,msg,sizeof(msg)) == 1);"
+      "    a->dtype = DT_F32;"
+      "    b->dtype = DT_I32;"
+      "    diagnostic(rt_l3am_try_dispatch(&st,z,tok,7,code,msg,sizeof(msg)), \"ERR_INVALID_ARG\", \"L3_ARGMAX_MERGE slot size too small\");"
+      "    a->numel = 64;"
+      "    diagnostic(rt_l3am_try_dispatch(&st,z,tok,7,code,msg,sizeof(msg)), \"ERR_CUDA\", \"L3_ARGMAX_MERGE launch failed: 42\");"
+      "    assert(st.cuda_launches == 1 && launches == 2);"
+      "}"
+      ""
+      "") "\n"))
+
+;; Check fused windows against the real packer and route a mock safetensors pair through the loader.
+(def- expert-source () -> str
+  (string-join
+    (list
+      "static void expert(void) {"
+      "    uint64_t out[5], gu[] = {8,256,1024}, dn[] = {8,512,256};"
+      "    for (int i = -128; i <= 640; i += 32) for (int e = 0; e < 10; ++e) {"
+      "        bool ok = e >= 1 && e <= 256 && i >= 128 && !(i & 127);"
+      "        assert(c9b_window(e,i,256,1,128) == ok);"
+      "        ok = ok && e+1 <= 8 && i+128 <= 512;"
+      "        assert(c9b_expert(e,i,256,1,128,gu,24,dn,24,out,40) == (ok ? 512 : 0));"
+      "        if (ok) {"
+      "            assert(out[0] == rt_w4t_packed_words(2*i,256) && out[2] == rt_w4t_packed_words(256,i));"
+      "            assert(out[1] == (uint64_t)i*4 && out[3] == (uint64_t)i*2 && out[4] == (uint64_t)i*512);"
+      "        }"
+      "    }"
+      "    assert(c9b_window(256,1048576,1048576,65536,1048576));"
+      "    assert(!c9b_window(1,128,128,-1,0) && !c9b_window(1,128,128,0,INT64_MAX));"
+      "    assert(!c9b_expert(1,128,256,0,0,gu,23,dn,24,out,40));"
+      "    assert(!c9b_expert(1,128,256,0,0,gu,24,dn,-1,out,40));"
+      "    assert(!c9b_expert(1,128,256,0,0,gu,24,dn,24,out,39));"
+      "    assert(!c9b_expert(1,128,256,0,0,NULL,24,dn,24,out,40));"
+      "    assert(!c9b_expert(INT64_MAX,128,256,0,0,gu,24,dn,24,out,40));"
+      "    char *a[] = {\"1\",\"gu\",\"dn\",\"2\",\"128\",\"256\",\"1\",\"2\",\"3\",\"4\",\"1\",\"128\"};"
+      "    RtQ3VlGeom g = {0};"
+      "    char names[] = \"dn\\0gu\";"
+      "    RtStTensor ts[] = {{.name=names,.name_len=2,.dtype=7,.rank=3,.shape={8,512,256}},"
+      "                       {.name=names+3,.name_len=2,.dtype=8,.rank=3,.shape={8,256,1024}}};"
+      "    uint32_t order[] = {0,1};"
+      "    RtStShard sh = {0};"
+      "    RtStFile f = {.name_pool=names,.name_pool_len=sizeof(names),.tensors=ts,.n=2,.by_name=order,.shards=&sh,.nshards=1};"
+      "    RtSlot *dst[4];"
+      "    for (int j = 0; j < 4; ++j) {"
+      "        dst[j] = &st.slots[j+1];"
+      "        dst[j]->dtype = j%2 ? DT_F32 : DT_U32;"
+      "        dst[j]->numel = 16384;"
+      "        dst[j]->nbytes = 65536;"
+      "        dst[j]->dev_ptr = (j+1)*65536;"
+      "    }"
+      "    assert(rt_q3vl_geom(&f,a,dst,&g,code,msg,sizeof(msg)));"
+      "    assert(g.I_full == 512 && g.gu_words == 8192 && g.dn_sc == 256 && g.win == 65536);"
+      "    dst[3]->dev_ptr = dst[0]->dev_ptr;"
+      "    assert(!rt_q3vl_geom(&f,a,dst,&g,code,msg,sizeof(msg)));"
+      "    diagnostic(-1, \"ERR_INVALID_ARG\", \"Q3VL_LOAD_MOE_FUSED_W4: destination buffers too small or aliased\");"
+      "    ts[1].shape[2]++;"
+      "    assert(!rt_q3vl_geom(&f,a,dst,&g,code,msg,sizeof(msg)));"
+      "    diagnostic(-1, \"ERR_INVALID_ARG\", \"Q3VL_LOAD_MOE_FUSED_W4: need 16-bit gate_up [E_all, D, 2I_full] and down [E_all, I_full, D] covering experts [e0, e0 + E) and rows [i0, i0 + I)\");"
+      "    strcpy(st.sm_arch, \"sm_80\");"
+      "    st.cu.is_capturing = true;"
+      "    const char *v = \"Q3VL_LOAD_MOE_FUSED_W4\";"
+      "    char *args[15] = {0};"
+      "    diagnostic(rt_cuda_qwen3_vl_tp8_try_dispatch(&st,v,args,14,payload,sizeof(payload),code,msg,sizeof(msg)),"
+      "               \"ERR_PARSE\", \"unknown Q3VL verb or wrong argument count\");"
+      "    diagnostic(rt_cuda_qwen3_vl_tp8_try_dispatch(&st,v,args,15,payload,sizeof(payload),code,msg,sizeof(msg)),"
+      "               \"ERR_INVALID_ARG\", \"Q3VL_LOAD_MOE_FUSED_W4 is not allowed during CUDA Graph capture\");"
+      "}"
+      ""
+      "int main(void) {"
+      "    hf();"
+      "    turbo();"
+      "    p2p();"
+      "    argmax();"
+      "    expert();"
+      "    puts(\"C9B_ORACLE_OK\");"
+      "    return 0;"
+      "}"
+      "") "\n"))
+
+;; Run a checked command with no shell or path splitting.
+(def- run! ((tag str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (check! (cat tag ": " (at r 2) (at r 1)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; Verify both an ordinary run and deliberate signed overflow. Reject arbitrary nonzero failures and silent flag drops.
+(def- traps? ((src str) (exe str) (flags (list str))) -> bool !exec
+  (let ((cc (sh/exec-cmd (append flags (list "-std=c11" "-O1" src "-o" exe)) "")))
+    (and (fx= (at cc 0) 0) (fx= (at (sh/exec-cmd (list exe) "") 0) 0)
+         (let ((rc (at (sh/exec-cmd (list exe "ub") "") 0))) (or (fx= rc 132) (fx= rc 133))))))
+
+;; Try runtime-free trapping UBSan first and exclusively. A present but unusable toolchain is a gate failure.
+(def- sanitizer ((src str) (exe str) (names (list str)) (found bool)) -> (list str) (!io !fs-ro !exec)
+  (if (null names)
+    (if found (error "no verified runtime-free trapping UBSan compiler") nil)
+    (let ((cc (sh/which (car names))))
+      (if (null cc) (sanitizer src exe (cdr names) found)
+        (let ((a (list (str cc) "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+              (b (list (str cc) "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error")))
+          (cond ((traps? src exe a) a) ((traps? src exe b) b) (t (sanitizer src exe (cdr names) t))))))))
+
+;; Compare as sets with a count check to reject duplicate definitions as well as omissions.
+(def- exact! ((want (list str)) (got (list str))) -> bool !io
+  (if (null want) (check! "unexpected globals" (fx= (len got) (len (leaves))))
+    (progn (check! (cat "missing " (car want) ": " (str got)) (not (null (member (car want) got))))
+           (exact! (cdr want) got))))
+
+;; Use the runtime's freestanding builder and strict MIR verifier. ELF/Mach-O are audited independently here.
+(def- target! ((tmp str) (target str) (machine i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmp (str machine))) (_mkdir (sh/mkdir-p dir)) (mac (fx= machine 0))
+         (_build (run! target (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                    "--target" target "--format" (if mac "macho64" "elf64") "--visibility" "hidden"
+                                    "--batch" "c9b" "--out-dir" dir)))
+         (b (read-file (sh/path-join dir "rt_c9b_dist_leaves.o"))))
+    (exact! (leaves) (if mac (macho b t nil) (elf b machine nil)))))
+
+;; Keep one flag per line, including object paths containing spaces.
+(def- flags-of ((lines (list str))) -> (list str)
+  (cond ((null lines) nil) ((fx= (len (car lines)) 0) (flags-of (cdr lines)))
+        (t (cons (car lines) (flags-of (cdr lines))))))
+
+;; A normal full-overlay helper writes its W1C cache to ext/ml/build. Select a private cache and emitter instead.
+(def- private-build! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec)
+  (let* ((cpu (rb/cpu-leaf-link-flags-at "." (sh/path-join tmp "cpu")))
+         (_ok (check! (cat "private CPU leaf: " (str (cdr cpu))) (eq (car cpu) 'ok)))
+         (batch (run! "private runtime leaves" (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                                   "--batch-w2" "w2+w4" "--out-dir" tmp)))
+         (flags (flags-of (s/split-lines batch))))
+    (run! "private PTX" (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" tmp "--only" "ptx"))
+    (append (list "-I." (cat "-I" tmp) "-DALIEN_ML_HAVE_GENERATED_PTX") (cdr cpu) flags)))
+
+;; Force preprocessing of the real translation unit. Every file must produce its own specific error diagnostic.
+(def- no-guard! ((opts (list str)) (flags (list str)) (src str)) -> bool (!io !exec)
+  (let* ((args (append opts (rb/overlay-compile-flags flags) (list "-UALIEN_ML_HAVE_C9B_DIST_LEAVES" "-fsyntax-only" src)))
+         (r (sh/exec-cmd args "")) (err (at r 2)))
+    (check! (cat "missing fail-closed diagnostics: " err)
+            (and (not (fx= (at r 0) 0)) (s/contains err "TP4 HF requires ALIEN_ML_HAVE_C9B_DIST_LEAVES")
+                 (s/contains err "TP4 turbo requires ALIEN_ML_HAVE_C9B_DIST_LEAVES")
+                 (s/contains err "L3 argmax requires ALIEN_ML_HAVE_C9B_DIST_LEAVES")
+                 (s/contains err "Q3VL requires ALIEN_ML_HAVE_C9B_DIST_LEAVES")
+                 (s/contains err "4D P2P requires ALIEN_ML_HAVE_C9B_DIST_LEAVES")))))
+
+;; Include the production TU so these exercise the static wrappers, not a reconstructed driver.
+(def- host! ((tmp str) (cc (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp "oracle.c")) (exe (sh/path-join tmp "oracle"))
+         (_w (write-file src (cat (hf-source) (turbo-source) (p2p-source) (arg-source) (expert-source))))
+         (flags (private-build! tmp)) (opts (append cc (list "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math")))
+         (link (if (s/contains (run! "host" (list "uname" "-s")) "Darwin") (list "-Wl,-unexported_symbol,_c9b_*") (list "-pthread" "-ldl" "-lm"))))
+    (no-guard! opts flags src)
+    (run! "C9B C ABI" (append opts (list src) flags link (list "-o" exe)))
+    (check! "C9B oracle sentinel" (equal (s/trim (run! "C9B oracle" (list exe))) "C9B_ORACLE_OK"))
+    (print "[OK] C9B 5 guard probes, 13 direct leaves and real wrappers under trapping UBSan")
+    t))
+
+;; No GPU or prebuilt artifacts required. Do not silently accept a sanitizer probe that merely exits nonzero.
+(def- suite! ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((probe (sh/path-join tmp "probe.c"))
+         (_write (write-file probe (cat "#include <limits.h>\nint main(int argc, char **argv) {\n"
+                                        "    volatile int x = argc > 1 ? INT_MAX : 0;\n"
+                                        "    volatile int y = x + 1;\n    return y != 1;\n}\n")))
+         (cc (sanitizer probe (sh/path-join tmp "probe") (list "clang" "gcc" "cc") nil)))
+    (elf-controls!)
+    (mach-controls!)
+    (trie-controls!)
+    (target! tmp "x86-64-none" 62)
+    (target! tmp "aarch64-none" 183)
+    (target! tmp "aarch64-none" 0)
+    (print "[OK] C9B ELF64 x2 + Mach-O64 hidden exact exports, 0 UND, positive and negative binary controls")
+    (installed! "alien-ml-rt" nil)
+    (installed! "libalien_ml_rt.so" t)
+    (installed! "libalien_ml_rt.dylib" t)
+    (if (null cc) (progn (print "[SKIP] C9B C ABI + guard probes: clang/gcc/cc not found") t)
+      (progn (print (cat "[OK] deliberate UB trapped: " (string-join cc " "))) (host! tmp cc)))))
+
+;; The runner checks this exact marker as well as the exit status.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien_c9b_" (lambda (tmp) (suite! tmp)))
+  (print "M18_C9B_DIST_TP4_TP8_FS_OK")
+  0)

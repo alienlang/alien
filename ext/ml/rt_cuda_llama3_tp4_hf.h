@@ -5,25 +5,23 @@
  * it right before its safetensors loader): the RtStLex JSON value readers, the Llama-3.1 / 3.3 rope_scaling block and
  * the model dimensions. Moved out of rt_cuda_llama3_tp4.h unchanged (W7 R2) to keep that file under the size cap. */
 
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#ifndef ALIEN_ML_HAVE_C9B_DIST_LEAVES
+#error "TP4 HF requires ALIEN_ML_HAVE_C9B_DIST_LEAVES"
+#endif
+#endif
+extern int64_t c9b_number(const uint8_t *, int64_t);
+extern int64_t c9b_dims(const int64_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+
 static bool rt_llama3_json_f64(RtStLex *lx, double *out) {
     rt_st_ws(lx);
     const uint8_t *start = lx->p;
-    if (lx->p < lx->end && *lx->p == '-') lx->p++;
-    if (lx->p >= lx->end || *lx->p < '0' || *lx->p > '9') return rt_st_fail(lx, "expected JSON number");
-    if (*lx->p == '0') { lx->p++; }
-    else { while (lx->p < lx->end && *lx->p >= '0' && *lx->p <= '9') lx->p++; }
-    if (lx->p < lx->end && *lx->p == '.') {
-        lx->p++;
-        if (lx->p >= lx->end || *lx->p < '0' || *lx->p > '9') return rt_st_fail(lx, "bad JSON fraction");
-        while (lx->p < lx->end && *lx->p >= '0' && *lx->p <= '9') lx->p++;
-    }
-    if (lx->p < lx->end && (*lx->p == 'e' || *lx->p == 'E')) {
-        lx->p++;
-        if (lx->p < lx->end && (*lx->p == '+' || *lx->p == '-')) lx->p++;
-        if (lx->p >= lx->end || *lx->p < '0' || *lx->p > '9') return rt_st_fail(lx, "bad JSON exponent");
-        while (lx->p < lx->end && *lx->p >= '0' && *lx->p <= '9') lx->p++;
-    }
-    size_t len = (size_t)(lx->p - start);
+    int64_t scan = c9b_number(start, lx->end - start);
+    size_t len = (size_t)scan >> 2;
+    lx->p += len;
+    if ((scan & 3) == 1) return rt_st_fail(lx, "expected JSON number");
+    if ((scan & 3) == 2) return rt_st_fail(lx, "bad JSON fraction");
+    if ((scan & 3) == 3) return rt_st_fail(lx, "bad JSON exponent");
     if (len == 0 || len >= 64) return rt_st_fail(lx, "JSON number too long");
     char tmp[64];
     memcpy(tmp, start, len);
@@ -142,7 +140,8 @@ static bool rt_llama3_parse_hf_config(RtLlama3Call c, RtLlama3Model *m, const ch
         return false;
     }
 
-    int64_t layers = -1, dim = -1, heads = -1, kv = -1, ffn = -1, vocab = -1, head_dim = -1;
+    int64_t dims[] = {-1, -1, -1, -1, -1, -1, -1};
+    _Static_assert(sizeof(dims) == 56, "C9B HF dimensions");
     double theta = 500000.0, eps = 1e-5;
     bool tied = false, attn_bias = false, mlp_bias = false;
     char model_type[64] = "llama", hidden_act[64] = "silu";
@@ -160,13 +159,13 @@ static bool rt_llama3_parse_hf_config(RtLlama3Call c, RtLlama3Model *m, const ch
             uint32_t klen = 0;
             if (!rt_st_string(&lx, &k, &klen)) { ok = false; break; }
             if (!rt_st_expect(&lx, ':', "expected ':' in config.json")) { free(k); ok = false; break; }
-            if (strcmp(k, "num_hidden_layers") == 0) ok = rt_llama3_json_i64(&lx, &layers);
-            else if (strcmp(k, "hidden_size") == 0) ok = rt_llama3_json_i64(&lx, &dim);
-            else if (strcmp(k, "num_attention_heads") == 0) ok = rt_llama3_json_i64(&lx, &heads);
-            else if (strcmp(k, "num_key_value_heads") == 0) ok = rt_llama3_json_i64(&lx, &kv);
-            else if (strcmp(k, "intermediate_size") == 0) ok = rt_llama3_json_i64(&lx, &ffn);
-            else if (strcmp(k, "vocab_size") == 0) ok = rt_llama3_json_i64(&lx, &vocab);
-            else if (strcmp(k, "head_dim") == 0) ok = rt_llama3_json_i64(&lx, &head_dim);
+            if (strcmp(k, "num_hidden_layers") == 0) ok = rt_llama3_json_i64(&lx, &dims[0]);
+            else if (strcmp(k, "hidden_size") == 0) ok = rt_llama3_json_i64(&lx, &dims[1]);
+            else if (strcmp(k, "num_attention_heads") == 0) ok = rt_llama3_json_i64(&lx, &dims[2]);
+            else if (strcmp(k, "num_key_value_heads") == 0) ok = rt_llama3_json_i64(&lx, &dims[3]);
+            else if (strcmp(k, "intermediate_size") == 0) ok = rt_llama3_json_i64(&lx, &dims[4]);
+            else if (strcmp(k, "vocab_size") == 0) ok = rt_llama3_json_i64(&lx, &dims[5]);
+            else if (strcmp(k, "head_dim") == 0) ok = rt_llama3_json_i64(&lx, &dims[6]);
             else if (strcmp(k, "rope_theta") == 0) ok = rt_llama3_json_f64(&lx, &theta);
             else if (strcmp(k, "rms_norm_eps") == 0) ok = rt_llama3_json_f64(&lx, &eps);
             else if (strcmp(k, "tie_word_embeddings") == 0) ok = rt_llama3_json_bool(&lx, &tied);
@@ -202,9 +201,8 @@ static bool rt_llama3_parse_hf_config(RtLlama3Call c, RtLlama3Model *m, const ch
         snprintf(c.message, c.capacity, "HF config.json: %.200s", lx.err[0] ? lx.err : "parse error");
         return false;
     }
-    if (kv < 0) kv = heads;
-    if (layers != m->shape.layers * (m->pp ? m->pp_world : 1) || dim != m->shape.dim || heads != m->shape.heads || kv != m->shape.kv ||
-        ffn != m->shape.ffn || vocab != m->shape.vocab || (head_dim > 0 && head_dim != m->shape.dh))
+    if (!c9b_dims(dims, sizeof(dims), m->shape.layers, m->pp ? m->pp_world : 1, m->shape.dim, m->shape.heads,
+                  m->shape.kv, m->shape.ffn, m->shape.vocab, m->shape.dh))
         return rt_llama3_error(c, "ERR_INVALID_ARG", "HF config.json dimensions do not match requested Llama-3 shape");
     if (strcmp(model_type, "llama") != 0 || strcmp(hidden_act, "silu") != 0 || attn_bias || mlp_bias ||
         !(theta > 1.0) || !(eps > 0.0) || !isfinite(theta) || !isfinite(eps))

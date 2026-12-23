@@ -26,6 +26,17 @@
 
 enum { L3T_KV_BF16 = 0, L3T_KV_INT8 = 1, L3T_KV_FP8 = 2, L3T_MAX_SPEC = 64 };
 
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#ifndef ALIEN_ML_HAVE_C9B_DIST_LEAVES
+#error "TP4 turbo requires ALIEN_ML_HAVE_C9B_DIST_LEAVES"
+#endif
+#endif
+_Static_assert(L3T_KV_BF16 == 0 && L3T_KV_INT8 == 1 && L3T_KV_FP8 == 2 && L3T_MAX_SPEC == 64 &&
+               RT_PA_BLOCK == 16 && sizeof(float) == 4 && sizeof(int) == 4, "C9B turbo ABI");
+extern int64_t c9b_options(const char *, int64_t, int64_t, int64_t, int *, int64_t);
+extern int64_t c9b_cache(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t *, int64_t);
+extern int64_t c9b_record(const float *, int64_t, int64_t, int64_t, int64_t);
+
 static bool rt_llama3_reject_together(void);
 static bool rt_llama3_run_step(RtLlama3Call c, RtLlama3Model *m, int steps, uint64_t *elapsed);
 static bool rt_llama3_peak(RtLlama3Call c, RtLlama3Model *m);
@@ -53,31 +64,21 @@ static bool rt_l3t_linear_bi(RtLlama3Call c, const RtLlama3Model *m, const RtLla
 
 /* Parses LLAMA3_INIT's option list ("-" or "" = defaults) into m->kv_dtype / m->spec. */
 static bool rt_l3t_parse_opts(RtLlama3Call c, RtLlama3Model *m, const char *opts) {
-    m->kv_dtype = L3T_KV_BF16;
-    m->spec = 0;
-    m->batch_inv = false;
-    m->local_am = false;
-    m->micro = 0;
-    if (!opts || !*opts || strcmp(opts, "-") == 0) return true;
-    char buf[128];
-    if (strlen(opts) >= sizeof(buf)) return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 options too long");
-    snprintf(buf, sizeof(buf), "%s", opts);
-    for (char *save = NULL, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
-        int v = 0;
-        if (strcmp(tok, "kv=bf16") == 0) m->kv_dtype = L3T_KV_BF16;
-        else if (strcmp(tok, "kv=int8") == 0) m->kv_dtype = L3T_KV_INT8;
-        else if (strcmp(tok, "kv=fp8") == 0) m->kv_dtype = L3T_KV_FP8;
-        else if (strcmp(tok, "bi") == 0) m->batch_inv = true;
-        else if (strcmp(tok, "share") == 0) m->shared = true; /* W7: borrow the parked engine's weights + KV */
-        else if (strcmp(tok, "am=local") == 0) m->local_am = true; /* W7: sharded greedy argmax (no logits gather) */
-        else if (strcmp(tok, "mb=2") == 0) m->micro = 2; /* W7 R2: micro-batched compute / comm overlap */
-        else if (strcmp(tok, "pp") == 0) m->pp_req = true; /* W7 R2: pipeline-parallel prefill stage */
-        else if (strncmp(tok, "spec=", 5) == 0 && rt_xf_int(tok + 5, 2, L3T_MAX_SPEC, &v)) m->spec = v;
-        else return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 options: kv=bf16|int8|fp8, spec=2..64, bi, share, am=local, mb=2, pp");
-    }
-    if (m->spec && m->spec != m->batch)
+    int plan[7];
+    int64_t rc = c9b_options(opts, opts ? strnlen(opts, 128) : 0, m->batch, m->capacity, plan, sizeof(plan));
+    m->kv_dtype = plan[0];
+    m->spec = plan[1];
+    m->batch_inv = plan[2];
+    m->shared |= plan[3]; /* W7: borrow the parked engine's weights + KV */
+    m->local_am = plan[4]; /* W7: sharded greedy argmax (no logits gather) */
+    m->micro = plan[5]; /* W7 R2: micro-batched compute / comm overlap */
+    m->pp_req |= plan[6]; /* W7 R2: pipeline-parallel prefill stage */
+    if (rc == -1) return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 options too long");
+    if (rc == -2)
+        return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 options: kv=bf16|int8|fp8, spec=2..64, bi, share, am=local, mb=2, pp");
+    if (rc == -3)
         return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 spec=R requires batch R (the verify width)");
-    if (m->spec && m->capacity < m->spec)
+    if (rc == -4)
         return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 spec=R requires capacity >= R");
     return true;
 }
@@ -85,10 +86,11 @@ static bool rt_l3t_parse_opts(RtLlama3Call c, RtLlama3Model *m, const char *opts
 /* Per-layer paged KV pools: bf16 K / V, or u8 K / V plus f16 per-token per-head scales. Spec mode holds one sequence. */
 static bool rt_l3t_cache(RtLlama3Call c, RtLlama3Model *m) {
     if (m->shared) return true; /* W7 share twin: the lender's pools (rt_l3t_borrow) */
-    int64_t seqs = m->spec ? 1 : m->batch;
-    int64_t row = (int64_t)m->shape.kv / m->world * m->shape.dh;
-    int64_t tokens = seqs * m->blocks * RT_PA_BLOCK;
-    int64_t len = row * tokens, scales = (int64_t)m->shape.kv / m->world * tokens;
+    int64_t plan[3];
+    if (!c9b_cache(m->spec ? 1 : m->batch, m->blocks, m->shape.kv, m->world, m->shape.dh, m->kv_dtype,
+                   m->shape.layers, plan, sizeof(plan)))
+        return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 KV cache size overflow");
+    int64_t len = plan[0], scales = plan[1];
     for (int i = 0; i < m->shape.layers; i++) {
         RtLlama3Layer *l = &m->layer[i];
         if (m->kv_dtype == L3T_KV_BF16) {
@@ -98,7 +100,7 @@ static bool rt_l3t_cache(RtLlama3Call c, RtLlama3Model *m) {
                 !rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(l->values.dev_ptr, 0, (size_t)len, c.st->cu.stream),
                                 "KV cache zero"))
                 return false;
-            m->cache_bytes += (size_t)len * 4;
+            m->cache_bytes += (size_t)plan[2];
             continue;
         }
         if (!rt_llama3_buffer(c, &l->keys, DT_U8, len) || !rt_llama3_buffer(c, &l->values, DT_U8, len) ||
@@ -112,7 +114,7 @@ static bool rt_l3t_cache(RtLlama3Call c, RtLlama3Model *m) {
             !rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(l->vscale.dev_ptr, 0, (size_t)scales, c.st->cu.stream),
                             "KV scale zero"))
             return false;
-        m->cache_bytes += (size_t)len * 2 + (size_t)scales * 4;
+        m->cache_bytes += (size_t)plan[2];
     }
     return true;
 }
@@ -211,12 +213,7 @@ static bool rt_l3t_spec_prologue(RtLlama3Call c, RtLlama3Model *m) {
  * in [0, vocab - 1], each an exact integer (exact double compares: 2147483647.0f rounds to 2^31, so a float bound would
  * admit float-cast-overflow UB at (int)rec[j]). */
 static bool rt_l3t_spec_record_ok(const float *rec, int R, int capacity, int vocab) {
-    for (int j = 0; j <= R; j++) {
-        int lim = j == 0 ? capacity - R : vocab - 1;
-        double dval = (double)rec[j];
-        if (!isfinite(rec[j]) || dval < 0.0 || dval > (double)lim || floor(dval) != dval) return false;
-    }
-    return true;
+    return c9b_record(rec, ((int64_t)R + 1) * 4, R, capacity, vocab) != 0;
 }
 
 /* LLAMA3_SPEC p t_0 .. t_{R-1}: one verify replay. Rank 0 validates and stages its record (a local rejection joins the

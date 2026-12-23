@@ -26,8 +26,15 @@
 /* Pure-Alien PTX emitted into build-time overlay rt_cuda_qwen3_vl_tp8_ptx.h
  * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_qwen3_vl_tp8.aln). */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#ifndef ALIEN_ML_HAVE_C9B_DIST_LEAVES
+#error "Q3VL requires ALIEN_ML_HAVE_C9B_DIST_LEAVES"
+#endif
 #include "rt_cuda_qwen3_vl_tp8_ptx.h"
 #endif
+extern int64_t c9b_verb(const char *, int64_t, int64_t, int64_t);
+extern int64_t c9b_window(int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t c9b_expert(int64_t, int64_t, int64_t, int64_t, int64_t, const uint64_t *, int64_t,
+                          const uint64_t *, int64_t, uint64_t *, int64_t);
 
 typedef struct {
     CUmodule mod;
@@ -89,7 +96,7 @@ typedef struct {
     const RtStShard *gu_sh, *dn_sh;
     int gu_dt, dn_dt;              /* st_quant_w4 source codes (1 = bf16, 2 = f16) */
     uint32_t E, I, D, e0, i0, I_full;
-    uint64_t gu_words, dn_words, gu_sc, dn_sc;   /* per local expert */
+    uint64_t gu_words, dn_words, gu_sc, dn_sc, win;   /* per local expert */
 } RtQ3VlGeom;
 
 /* Resolves and checks both fused tensors and the destination slots. */
@@ -97,8 +104,7 @@ static bool rt_q3vl_geom(RtStFile *f, char **a, RtSlot *const *dst, RtQ3VlGeom *
                          size_t errsz) {
     int E = 0, I = 0, D = 0, e0 = 0, i0 = 0;
     if (!rt_parse_int(a[3], &E) || !rt_parse_int(a[4], &I) || !rt_parse_int(a[5], &D) ||
-        !rt_parse_int(a[10], &e0) || !rt_parse_int(a[11], &i0) || E < 1 || E > 256 || I < 128 || (I & 127) ||
-        I > (1 << 20) || D < 128 || (D & 127) || D > (1 << 20) || e0 < 0 || e0 > 65536 || i0 < 0 || i0 > (1 << 20)) {
+        !rt_parse_int(a[10], &e0) || !rt_parse_int(a[11], &i0) || !c9b_window(E, I, D, e0, i0)) {
         RT_Q3VL_ERR("ERR_INVALID_ARG", "Q3VL_LOAD_MOE_FUSED_W4 expects fid gu_name dn_name E(1..256) I(%%128) D(%%128) "
                     "pgu sgu pdn sdn e0 i0");
         return false;
@@ -112,28 +118,24 @@ static bool rt_q3vl_geom(RtStFile *f, char **a, RtSlot *const *dst, RtQ3VlGeom *
     int rg = rt_st_dtypes[tg->dtype].rt, rd = rt_st_dtypes[td->dtype].rt;
     g->gu_dt = (rg == DT_BF16 || rg == DT_F16) ? rt_st_float_code((RtDtype)rg) : -1;
     g->dn_dt = (rd == DT_BF16 || rd == DT_F16) ? rt_st_float_code((RtDtype)rd) : -1;
-    uint64_t ea = tg->rank == 3 ? tg->shape[0] : 0, ifull = tg->rank == 3 ? tg->shape[2] / 2u : 0;
-    if (tg->rank != 3 || td->rank != 3 || g->gu_dt < 0 || g->dn_dt < 0 || (tg->shape[2] & 1u) ||
-        tg->shape[1] != (uint64_t)D || td->shape[0] != ea || td->shape[1] != ifull || td->shape[2] != (uint64_t)D ||
-        ifull > (1u << 20) || (uint64_t)e0 + (uint64_t)E > ea || (uint64_t)i0 + (uint64_t)I > ifull) {
+    uint64_t plan[5];
+    _Static_assert(sizeof(plan) == 40 && sizeof(tg->shape[0]) == 8 && RT_ST_MAX_RANK >= 3, "C9B expert ABI");
+    if (tg->rank != 3 || td->rank != 3 || g->gu_dt < 0 || g->dn_dt < 0 ||
+        !(g->I_full = (uint32_t)c9b_expert(E, I, D, e0, i0, tg->shape, sizeof(tg->shape), td->shape,
+                                          sizeof(td->shape), plan, sizeof(plan)))) {
         RT_Q3VL_ERR("ERR_INVALID_ARG", "Q3VL_LOAD_MOE_FUSED_W4: need 16-bit gate_up [E_all, D, 2I_full] and down "
                     "[E_all, I_full, D] covering experts [e0, e0 + E) and rows [i0, i0 + I)");
         return false;
     }
     g->gu = tg, g->dn = td, g->gu_sh = &f->shards[tg->shard], g->dn_sh = &f->shards[td->shard];
     g->E = (uint32_t)E, g->I = (uint32_t)I, g->D = (uint32_t)D, g->e0 = (uint32_t)e0, g->i0 = (uint32_t)i0;
-    g->I_full = (uint32_t)ifull;
-    g->gu_words = rt_w4t_packed_words(2u * g->I, g->D);
-    g->dn_words = rt_w4t_packed_words(g->D, g->I);
-    g->gu_sc = (uint64_t)(2u * g->I) * (uint64_t)(g->D / 128u);
-    g->dn_sc = (uint64_t)g->D * (uint64_t)(g->I / 128u);
-    uint64_t need[4];
-    if (__builtin_mul_overflow((uint64_t)g->E, g->gu_words, &need[0]) ||
-        __builtin_mul_overflow((uint64_t)g->E, g->gu_sc, &need[1]) ||
-        __builtin_mul_overflow((uint64_t)g->E, g->dn_words, &need[2]) ||
-        __builtin_mul_overflow((uint64_t)g->E, g->dn_sc, &need[3]) ||
-        !rt_l3_fits(dst[0], DT_U32, need[0]) || !rt_l3_fits(dst[1], DT_F32, need[1]) ||
-        !rt_l3_fits(dst[2], DT_U32, need[2]) || !rt_l3_fits(dst[3], DT_F32, need[3]) ||
+    g->gu_words = plan[0];
+    g->gu_sc = plan[1];
+    g->dn_words = plan[2];
+    g->dn_sc = plan[3];
+    g->win = plan[4];
+    if (!rt_l3_fits(dst[0], DT_U32, g->E * g->gu_words) || !rt_l3_fits(dst[1], DT_F32, g->E * g->gu_sc) ||
+        !rt_l3_fits(dst[2], DT_U32, g->E * g->dn_words) || !rt_l3_fits(dst[3], DT_F32, g->E * g->dn_sc) ||
         rt_l3_overlap(dst[0], dst[1]) || rt_l3_overlap(dst[0], dst[2]) || rt_l3_overlap(dst[0], dst[3]) ||
         rt_l3_overlap(dst[1], dst[2]) || rt_l3_overlap(dst[1], dst[3]) || rt_l3_overlap(dst[2], dst[3])) {
         RT_Q3VL_ERR("ERR_INVALID_ARG", "Q3VL_LOAD_MOE_FUSED_W4: destination buffers too small or aliased");
@@ -227,12 +229,11 @@ static int rt_q3vl_load_moe_fused_w4(RtState *st, char **a, char *errcode, char 
     if (!rt_st_ensure_module(st, s, errcode, errbuf, errsz) || !rt_w4t_ensure_module(st, errcode, errbuf, errsz) ||
         !rt_q3vl_ensure_module(st, errcode, errbuf, errsz))
         return -1;
-    const uint64_t win = (uint64_t)g.I * g.D * 2u;                     /* bytes of one 16-bit [I, D] window */
-    const uint64_t code_words = (uint64_t)(2u * g.I) * (uint64_t)(g.D / 8u);
+    const uint64_t win = g.win; /* bytes of one 16-bit [I, D] window */
     RtQ3VlScratch w = {0, 0, 0, 0};
     size_t raw_a = 0, tr_a = 0, codes_a = 0, err_a = 0;
     bool ok = rt_cuda_alloc_dev(st, (size_t)win, &w.raw, &raw_a) && rt_cuda_alloc_dev(st, (size_t)win, &w.tr, &tr_a) &&
-              rt_cuda_alloc_dev(st, (size_t)(code_words * 4u), &w.codes, &codes_a) &&
+              rt_cuda_alloc_dev(st, (size_t)(g.gu_words * 4u), &w.codes, &codes_a) &&
               rt_cuda_alloc_dev(st, 4, &w.err, &err_a);
     if (!ok) RT_Q3VL_ERR("ERR_OOM", "Q3VL_LOAD_MOE_FUSED_W4: temporary device buffer allocation failed");
     if (ok && st->cu.cuMemsetD32Async(w.err, 0u, 1, st->cu.stream) != CUDA_SUCCESS) {
@@ -263,8 +264,9 @@ static int rt_cuda_qwen3_vl_tp8_try_dispatch(RtState *st, const char *verb, char
         RT_Q3VL_ERR("ERR_UNSUPPORTED", "Q3VL verbs require an sm_80+ NVIDIA CUDA device");
         return -1;
     }
-    if (strcmp(verb, "Q3VL_PREPARE") == 0 && ntoks == 3) return rt_q3vl_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
-    if (strcmp(verb, "Q3VL_LOAD_MOE_FUSED_W4") == 0 && ntoks == 3 + 12)
+    int64_t op = c9b_verb(verb + 5, strnlen(verb + 5, 18), 1, ntoks);
+    if (op == 1) return rt_q3vl_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+    if (op == 4)
         return rt_q3vl_load_moe_fused_w4(st, toks + 3, errcode, errbuf, errsz);
     RT_Q3VL_ERR("ERR_PARSE", "unknown Q3VL verb or wrong argument count");
     return -1;
