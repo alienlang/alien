@@ -449,14 +449,15 @@
              (r-w7a (if (eq (car r-w1b) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w7a") r-w1b))
              (r-w7c (if (eq (car r-w7a) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w7c") r-w7a))
              (r-w9b (if (eq (car r-w7c) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w9b") r-w7c))
-             (r-w6p (if (eq (car r-w9b) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w6-plan") r-w9b))
+             (r-w9a (if (eq (car r-w9b) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w9a") r-w9b))
+             (r-w6p (if (eq (car r-w9a) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w6-plan") r-w9a))
              (r-w7cf (if (eq (car r-w6p) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w7-cpufused") r-w6p))
              (r-w7co (if (eq (car r-w7cf) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w7-cuda-ops") r-w7cf))
              (r-w7rt (if (eq (car r-w7co) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w7rt") r-w7co))
              (r-w7ta (if (eq (car r-w7rt) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w7-tbe-ann") r-w7rt))
              (r-w9c (if (eq (car r-w7ta) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w9c") r-w7ta))
              (r-w4d (if (eq (car r-w9c) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w4d") r-w9c))
-             (w2-sp (if (eq (car r-w9c) 'ok) (split-defs-objs (append (cdr r-w2b1) (cdr r-w2b2) (cdr r-w5a) (cdr r-w3) (cdr r-w1b) (cdr r-w7a) (cdr r-w7c) (cdr r-w9b) (cdr r-w6p) (cdr r-w7cf) (cdr r-w7co) (cdr r-w7rt) (cdr r-w7ta) (cdr r-w9c)) nil nil) (cons nil nil)))
+             (w2-sp (if (eq (car r-w9c) 'ok) (split-defs-objs (append (cdr r-w2b1) (cdr r-w2b2) (cdr r-w5a) (cdr r-w3) (cdr r-w1b) (cdr r-w7a) (cdr r-w7c) (cdr r-w9b) (cdr r-w9a) (cdr r-w6p) (cdr r-w7cf) (cdr r-w7co) (cdr r-w7rt) (cdr r-w7ta) (cdr r-w9c)) nil nil) (cons nil nil)))
              (w4d-objs (if (eq (car r-w4d) 'ok)
                          (list (sh/path-join so-dir "rt_w4d_vlm_vit_rl_leaves.o")
                                (sh/path-join so-dir "rt_w4d_quant_fp8_leaves.o")
@@ -502,7 +503,7 @@
                                      "-Wl,-unexported_symbol,_ep8_as_*" "-Wl,-unexported_symbol,_sk_as_*"
                                      "-Wl,-unexported_symbol,_w4d_*" "-Wl,-unexported_symbol,_w4e_*"
                                      "-Wl,-unexported_symbol,_de_as_*" "-Wl,-unexported_symbol,_pq_as_*"
-                                     "-Wl,-unexported_symbol,_pqa_as_*" "-Wl,-unexported_symbol,_pr1_as_*" "-Wl,-unexported_symbol,_kv_as_*"
+                                     "-Wl,-unexported_symbol,_pqa_as_*" "-Wl,-unexported_symbol,_pr1_as_*" "-Wl,-unexported_symbol,_kv_as_*" "-Wl,-unexported_symbol,_bf16ffi_as_*"
                                      "-Wl,-unexported_symbol,_w6p_*" "-Wl,-unexported_symbol,_w6g_*"
                                      "-Wl,-unexported_symbol,_w6v_*" "-Wl,-unexported_symbol,_w6e_*"
                                      "-Wl,-unexported_symbol,_w7cf_*"
@@ -615,7 +616,8 @@
          (w7a (if (eq (car w1b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7a") w1b))
          (w7c (if (eq (car w7a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7c") w7a))
          (w9b (if (eq (car w7c) 'ok) (rb/emit-ptx-overlays-into "." tmp "w9b") w7c))
-         (w6p (if (eq (car w9b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w6-plan") w9b))
+         (w9a (if (eq (car w9b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w9a") w9b))
+         (w6p (if (eq (car w9a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w6-plan") w9a))
          (w7cf (if (eq (car w6p) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7-cpufused") w6p))
          (w7co (if (eq (car w7cf) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7-cuda-ops") w7cf))
          (w7rt (if (eq (car w7co) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7rt") w7co))
@@ -623,7 +625,7 @@
          (w9c (if (eq (car w7ta) 'ok) (rb/emit-ptx-overlays-into "." tmp "w9c") w7ta))
          (rc (if (eq (car w9c) 'ok)
                (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" csrc)
-                                    (cdr w2b1) (cdr w5a) (cdr w3) (cdr w1b) (cdr w7a) (cdr w7c) (cdr w9b) (cdr w6p) (cdr w7cf) (cdr w7co) (cdr w7rt) (cdr w7ta) (cdr w9c) (list "-o" exe "-pthread" "-ldl" "-lm")) "")
+                                    (cdr w2b1) (cdr w5a) (cdr w3) (cdr w1b) (cdr w7a) (cdr w7c) (cdr w9b) (cdr w9a) (cdr w6p) (cdr w7cf) (cdr w7co) (cdr w7rt) (cdr w7ta) (cdr w9c) (list "-o" exe "-pthread" "-ldl" "-lm")) "")
                (list 1 "" (str (cdr w9c)))))
          (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list exe) "") rc))
          (ov (rb/emit-ptx-overlays "." "metal-msl"))
