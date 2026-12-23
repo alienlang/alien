@@ -313,39 +313,6 @@
       "shared_metric_group": "awfy_storage"
     },
     {
-      "id": "slam_graph",
-      "suite": "bench/slam",
-      "metric": "",
-      "rival": "gcc 15.2.1 (-O3)",
-      "incumbent_rank": 1,
-      "sole_lead": true,
-      "pinned_margin_pct": {
-        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 92.32
-      }
-    },
-    {
-      "id": "slam_pf",
-      "suite": "bench/slam",
-      "metric": "",
-      "rival": "rustc 1.99.1 (-O)",
-      "incumbent_rank": 1,
-      "sole_lead": true,
-      "pinned_margin_pct": {
-        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 6.98
-      }
-    },
-    {
-      "id": "slam_ukf",
-      "suite": "bench/slam",
-      "metric": "",
-      "rival": "rustc 1.99.1 (-O)",
-      "incumbent_rank": 1,
-      "sole_lead": true,
-      "pinned_margin_pct": {
-        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 4.27
-      }
-    },
-    {
       "id": "rattle_awfy_richards",
       "suite": "bench/rattle",
       "metric": "runtime.awfy_richards.insns",

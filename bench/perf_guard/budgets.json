@@ -250,6 +250,54 @@
       "to": 520280,
       "reason": "re-baseline size.tools.loc to exact measured 520,280 total (501,500 .aln + 18,780 non-.aln; cap 530,029 with unchanged abs_limit_bytes=9,749, still 5,176 LOC below prior 535,205 cap) after .aln tooling additions (+738 a3fad456c4 non-.aln freeze, +635 4aecefe220 Alien-H CLI, +342 606b3d42ee perf-guard hardening, +219 ee30350781 atomics, +169 a64e46b8be check_mutations) with +0 size.tools_non_aln.loc (18,780, abs_limit_bytes=0) and -83,474 LOC simultaneous downward ratchets across tests/examples/ext",
       "approver": "maintainer"
+    },
+    {
+      "metric": "size.src.loc",
+      "old": 541894,
+      "new": 586377,
+      "to": 586377,
+      "reason": "compiler-size-policy: Ruling B re-baseline on clean parent cf3ac1ab2775 (+8.21%, all src/*.aln <= 3,000 LOC, S2==S3)",
+      "approver": "maintainer (Yariv Sadan, 2026-12-23)"
+    },
+    {
+      "metric": "size.compiler.text",
+      "old": 31600000,
+      "new": 34636101,
+      "to": 34636101,
+      "reason": "compiler-size-policy: Ruling B re-baseline on clean parent cf3ac1ab2775 (+9.61%, S2==S3)",
+      "approver": "maintainer (Yariv Sadan, 2026-12-23)"
+    },
+    {
+      "metric": "size.compiler.bytes",
+      "old": 39509776,
+      "new": 42735824,
+      "to": 42735824,
+      "reason": "compiler-size-policy: Ruling B re-baseline on clean parent cf3ac1ab2775 (+8.17%, S2==S3)",
+      "approver": "maintainer (Yariv Sadan, 2026-12-23)"
+    },
+    {
+      "metric": "size.compiler.data",
+      "old": 7599360,
+      "new": 8095952,
+      "to": 8095952,
+      "reason": "compiler-size-policy: Ruling B re-baseline on clean parent cf3ac1ab2775 (+6.53%, S2==S3)",
+      "approver": "maintainer (Yariv Sadan, 2026-12-23)"
+    },
+    {
+      "metric": "size.tools.loc",
+      "old": 520280,
+      "new": 541308,
+      "to": 541308,
+      "reason": "compiler-size-policy: maintainer-approved pure-.aln tools LOC Ruling B re-baseline on clean parent cf3ac1ab2775 (+4.04%, abs_limit_bytes.size.tools.loc=9749 unchanged, size.tools_non_aln.loc=18763 unchanged)",
+      "approver": "maintainer (Yariv Sadan, 2026-12-23)"
+    },
+    {
+      "metric": "runtime.awfy_bounce.branches",
+      "old": 21534940,
+      "new": 23347026,
+      "to": 23347026,
+      "reason": "maintainer-approved re-baseline on clean parent cf3ac1ab2775 (+8.41% on EPYC-Genoa profile) for b248a23b75 short-circuit BCE split (-7.32% cycles, -1.25% insns; runtime.dom_png.branches untouched)",
+      "approver": "maintainer (Yariv Sadan, 2026-12-23)"
     }
   ],
   "goals": {
@@ -494,11 +542,11 @@
     "size.codec_yuv_only_a64.rodata": 5624,
     "size.codec_yuv_only_a64.text": 78472,
     "size.compiler.bss": 7208496,
-    "size.compiler.bytes": 39509776,
-    "size.compiler.data": 7599360,
+    "size.compiler.bytes": 42735824,
+    "size.compiler.data": 8095952,
     "size.compiler.dirty_pages": 3700,
     "size.compiler.rodata": 0,
-    "size.compiler.text": 31600000,
+    "size.compiler.text": 34636101,
     "size.deltablue_o0_x64.bss": 544,
     "size.deltablue_o0_x64.bytes": 101992,
     "size.deltablue_o0_x64.data": 7784,
@@ -654,7 +702,7 @@
     "size.queens_o1_wasm32.data": 2340,
     "size.richards_o2_x64.bytes": 128632,
     "size.rt_templates.bytes": 1416332,
-    "size.src.loc": 541894,
+    "size.src.loc": 586377,
     "size.symbolic_lisp_o1_x64.bytes": 212416,
     "size.symbolic_lisp_o2_wasm32.bytes": 170347,
     "size.symbolic_lisp_o2_wasm32.code": 147746,
@@ -669,7 +717,7 @@
     "size.symbolic_lisp_o2_x64.text": 235396,
     "size.tests.loc": 1618374,
     "size.tests_non_aln.loc": 27913,
-    "size.tools.loc": 520280,
+    "size.tools.loc": 541308,
     "size.tools_non_aln.loc": 18763
   },
   "profiles": [
@@ -1082,7 +1130,7 @@
         "runtime.amdp_patch.insns": 79299646,
         "runtime.amdp_patch.median_us": 2289,
         "runtime.awfy_bounce.branch_misses": 9866,
-        "runtime.awfy_bounce.branches": 21534940,
+        "runtime.awfy_bounce.branches": 23347026,
         "runtime.awfy_bounce.cycles": 465293608,
         "runtime.awfy_bounce.insns": 570224219,
         "runtime.awfy_bounce.median_us": 21461,
