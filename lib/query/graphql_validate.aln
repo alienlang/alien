@@ -1,8 +1,8 @@
 ;; GraphQL validation over name sets and fragment dependencies, without AST traversal.
-(module graphql_validate
+(module query.graphql_validate
   (import result :as res)
-  (import graphql_ast :as ast)
-  (import graphql_lex :only (clip))
+  (import query.graphql_ast :as ast)
+  (import query.graphql_lex :only (clip))
   (export verr qn validate-core spreads-of op-spreads last-frags)
 
   ;; Formats a validation error tagged with its rule name.

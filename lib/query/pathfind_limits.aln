@@ -1,6 +1,6 @@
-;;; lib/pathfind_limits.aln -- Shared resource limits, validation helpers, and 4-ary min-heap for pathfind.
+;;; lib/query/pathfind_limits.aln -- Shared resource limits, validation helpers, and 4-ary min-heap for query.pathfind.
 ;;; Pure `--caps none --strict-types` core primitives shared by grid and road-network routing engines.
-(module pathfind_limits
+(module query.pathfind_limits
   (export PathLimits pathlimits-p
           pathlimits-max-cells pathlimits-max-nodes pathlimits-max-edges
           pathlimits-max-expansions pathlimits-max-ch-shortcuts

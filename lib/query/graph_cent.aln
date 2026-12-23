@@ -1,6 +1,6 @@
 ;;; Stationary distributions, hub scores and exact all-source shortest-path centrality.
-(module graph_cent
-  (import graph_comm :as g)
+(module query.graph_cent
+  (import query.graph_comm :as g)
   (import result :as r)
   (export Ranking ranking-scores ranking-residual ranking-iterations graph-pagerank graph-ppr
     Hits hits-hubs hits-authorities hits-residual hits-iterations graph-hits

@@ -3,8 +3,8 @@
 ;;; multi-goal Flow Fields vs Dijkstra on 1,440+ cells, and CH == Bidir Dijkstra/A* == Dijkstra on
 ;;; 600 queries across 12 directed weighted road networks, pinning a deterministic SHA-256 digest.
 (import result :as r)
-(import pathfind :as pf)
-(import pathfind_limits :as pl)
+(import query.pathfind :as pf)
+(import query.pathfind_limits :as pl)
 (import crypto :as cr)
 
 ;; Unwraps an Ok Result or aborts the test with context on an unexpected Err.
