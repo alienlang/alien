@@ -1914,3 +1914,30 @@
   (if (or (!= phase 3) (= op 52) (< rc 0) (> rc 1)) (return -1))
   (if (= rc 0) (return -2))
   (return (call-leaf adm_s_durable_frame op bl v)))
+
+;; Section 12: Host vector reservations.
+
+;; Return the minimum growth request, zero to reuse storage, or -11 to reject. Reserve a fallback
+;; slot even for mmap until the table fills; at 448 only a heap replacement may reuse a slot.
+(def adm_s_vec_heap_need ((rows (slice u8)) (cnt i64) (cap i64) (sid i64) (mapped i64)) -> i64
+  (if (or (< cnt 0) (> cnt cap) (> cap 448) (< (len rows) (* cap 16))
+          (and (> cap 0) (slice-null? rows)) (u> mapped 1)) (return -11))
+  (if (< cnt cap) (return 0))
+  (if (< cnt 448) (return (+ cnt 1)))
+  (if (= mapped 1) (return 0))
+  (let ((off i64 0))
+    (while (< off (* cnt 16))
+      (if (= (load-u64 rows off) sid) (return 0))
+      (set! off (+ off 16))))
+  (return -11))
+
+;; Consume a classified export reply. Only a first short buffer may resize; a repeated short
+;; maps to IO like any ABI error below -64. Keep the original reservation even on a shrink.
+(def adm_s_vec_export_next ((attempt i64) (cls i64) (need i64) (held i64) (extra (ptr i64 mut))) -> i64
+  (if (or (u> attempt 1) (ptr-null? extra) (< held 1) (> held 67108864)) (return -1))
+  (if (<= cls 0) (return cls))
+  (if (!= cls 1) (return -1))
+  (if (= attempt 1) (return -16))
+  (if (or (< need 1) (> need 67108864)) (return -11))
+  (ptr-put-i64! extra 0 (if (> need held) (- need held) 0))
+  (return need))
