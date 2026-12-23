@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,eval,a64
+;; Wave 9 regression: refinement hygiene must expand record aliases even when the
+;; definition body contains no textual `lambda` or typed `let`/`bind` binder.
+
+;; Evenness predicate referenced by alias `Even`.
+(def even-p ((x i64)) -> bool (fx= (fxand x 1) 0))
+
+(type Even (i64 e (even-p e)))
+(type Cfg (record (:port (i64 p (let (((a Even) p)) (> a 0))))))
+
+;; Local parameter `even-p` shadows the predicate expanded from record alias `Cfg`.
+(def f ((c Cfg) even-p) -> i64 (+ 1 (get c ':port)))
+
+;; Entry point exercising `f`.
+(def main () !io (print (f (map ':port 3) (lambda (x) t))))

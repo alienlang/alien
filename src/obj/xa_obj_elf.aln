@@ -199,10 +199,6 @@
     (let ((z16 (bytes-concat (list (bytes-u64 0) (bytes-u64 0)))))
       (if (fx<= n 16) (sub z16 0 n) (xa-obj-elf-zeros-rep z16 (fxshr n 4) (fxand n 15) nil)))))
 
-;; Push a byte list in forward order onto reversed byte accumulator (retained for COFF/small-buffer callers).
-(def xa-obj-elf-push-bytes-list (xs acc)
-  (if (null xs) acc (xa-obj-elf-push-bytes-list (cdr xs) (cons (fxand (car xs) 255) acc))))
-
 ;; Return the byte length of a section payload (list, string, or vec).
 (def xa-obj-elf-payload-len (p)
   (cond

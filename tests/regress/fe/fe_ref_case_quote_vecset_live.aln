@@ -1,0 +1,54 @@
+;; regress: modes=o1,noa64
+;; Wave 9 regression (C1 + R3-H1): refinement write prescan and contract-marker lowering
+;; must handle `case` clauses keyed by `quote`, `quasiquote`, or `__xa_vec_lit` for both
+;; refined container parameters and refined local `let` binders, both with and without
+;; `--check-contracts`.
+
+;; Program exercising all 6 (clause-key x param/local) combinations with valid and invalid writes.
+(def- w9c1-src () -> str
+  (string-join
+    (list
+      "(type Pos (i64 n (> n 0)))"
+      "(def fp-q ((v (vec Pos)) x n) (case x (quote (vec-set v 0 n)) (else v)))"
+      "(def fp-qq ((v (vec Pos)) x n) (case x (quasiquote (vec-set v 0 n)) (else v)))"
+      "(def fp-vl ((v (vec Pos)) x n) (case x (__xa_vec_lit (vec-set v 0 n)) (else v)))"
+      "(def fl-q (x n) (case x (quote (let (((v (vec Pos)) (vec 1))) (vec-set v 0 n))) (else (vec 9))))"
+      "(def fl-qq (x n) (case x (quasiquote (let (((v (vec Pos)) (vec 1))) (vec-set v 0 n))) (else (vec 9))))"
+      "(def fl-vl (x n) (case x (__xa_vec_lit (let (((v (vec Pos)) (vec 1))) (vec-set v 0 n))) (else (vec 9))))"
+      "(def ok-all () (list (fp-q (vec 1) 'quote 2) (fp-qq (vec 1) 'quasiquote 2) (fp-vl (vec 1) '__xa_vec_lit 2) (fl-q 'quote 2) (fl-qq 'quasiquote 2) (fl-vl '__xa_vec_lit 2)))"
+      "(def bad-pq () (fp-q (vec 1) 'quote -1))"
+      "(def bad-pqq () (fp-qq (vec 1) 'quasiquote -1))"
+      "(def bad-pvl () (fp-vl (vec 1) '__xa_vec_lit -1))"
+      "(def bad-lq () (fl-q 'quote -1))"
+      "(def bad-lqq () (fl-qq 'quasiquote -1))"
+      "(def bad-lvl () (fl-vl '__xa_vec_lit -1))")
+    "\n"))
+
+;; Compile and run entry `fn` with `-O2` and optional `--check-contracts`, returning stdout+stderr.
+(def- w9c1-run ((path str) (fn str) (cc bool)) -> str (!io !fs !exec)
+  (let* ((cmd (if cc
+                (list "./build/alien" "--file" path "-O2" "--check-contracts" "--run" fn)
+                (list "./build/alien" "--file" path "-O2" "--run" fn)))
+         (r (sys-exec cmd "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when entry `fn`'s output contains `msg`.
+(def- w9c1-has-p ((path str) (fn str) (cc bool) (msg str)) -> bool (!io !fs !exec)
+  (>= (string-find (w9c1-run path fn cc) msg 0) 0))
+
+;; Verify valid paths pass (with and without `--check-contracts`) and all 6 invalid writes trap.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((path (cat "/tmp/alien_w9c1_" (cat (str (sys-time-ns)) ".aln")))
+         (_w (write-file path (w9c1-src)))
+         (ok-s "(#(2) #(2) #(2) #(2) #(2) #(2))")
+         (err-s "vec-set element written into v")
+         (res (list (w9c1-has-p path "ok-all" nil ok-s)
+                    (w9c1-has-p path "ok-all" t ok-s)
+                    (w9c1-has-p path "bad-pq" t err-s)
+                    (w9c1-has-p path "bad-pqq" t err-s)
+                    (w9c1-has-p path "bad-pvl" t err-s)
+                    (w9c1-has-p path "bad-lq" t err-s)
+                    (w9c1-has-p path "bad-lqq" t err-s)
+                    (w9c1-has-p path "bad-lvl" t err-s)))
+         (_rm (xa-try (lambda () (sys-unlink path)))))
+    res))
