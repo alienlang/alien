@@ -4,7 +4,6 @@ package com.alien.touch;
 public final class AlienInsetsTracker {
 
     public static final int DEFAULT_MEASURE_ENV_GEN = 1;
-    private static final long MAX_SAFE_PX_MUL = Long.MAX_VALUE / 256L;
 
     public static final class Env {
         public final int scaleQ4, wQ4, hQ4, safeTopQ4, safeBottomQ4, safeLeftQ4, safeRightQ4, keyboardBottomQ4;
@@ -62,39 +61,29 @@ public final class AlienInsetsTracker {
         return (int) signed;
     }
 
-    private static long roundAwayDiv(long num, long den) {
-        long q = num / den, r = num - q * den;
-        if (num >= 0L) { if (2L * r >= den) q++; }
-        else           { if (2L * -r >= den) q--; }
-        return q;
+    /* px <-> Q4 rounding (half away from zero) and docked-IME geometry live in am_android_leaf_s.aln. */
+    private static final String[] PROJ_ERR = {"", "scaleQ4 outside [16, 128]", "input outside q4/px envelope",
+        "projected value outside its envelope"};
+    private static final String[] IME_ERR = {"", "Non-positive container dimensions", "Negative IME coordinates",
+        "IME bottom inset exceeds container height"};
+
+    private static int projectOrThrow(long v, int scaleQ4, int toPx) {
+        long r = AlienJniBridge.leaf(AlienJniBridge.LEAF_PX_Q4, v, scaleQ4, toPx, 0L, 0L, 0L, 0L);
+        if (r != (int) r) {
+            throw new IllegalArgumentException("Invalid px/q4 projection (" + PROJ_ERR[(int) (r & 3L)] + "): v=" + v
+                + " scaleQ4=" + scaleQ4);
+        }
+        return (int) r;
     }
 
-    public static int pxToQ4Android(long px, int scaleQ4) {
-        if (scaleQ4 < AmProtocol.AM_SCALE_Q4_MIN || scaleQ4 > AmProtocol.AM_SCALE_Q4_MAX) {
-            throw new IllegalArgumentException("Out-of-range scaleQ4: " + scaleQ4);
-        }
-        if (px > MAX_SAFE_PX_MUL || px < -MAX_SAFE_PX_MUL) {
-            throw new IllegalArgumentException("Pixel coordinate overflows q4 rational product: " + px);
-        }
-        long q = roundAwayDiv(px * 256L, scaleQ4);
-        if (q < AmProtocol.AM_Q4_COORD_MIN || q > AmProtocol.AM_Q4_COORD_MAX) {
-            throw new IllegalArgumentException("Pixel coordinate exceeds q4 envelope: px=" + px + " q4=" + q);
-        }
-        return (int) q;
-    }
+    public static int pxToQ4Android(long px, int scaleQ4) { return projectOrThrow(px, scaleQ4, 0); }
 
-    public static int q4ToPxAndroid(long q4, int scaleQ4) {
-        if (scaleQ4 < AmProtocol.AM_SCALE_Q4_MIN || scaleQ4 > AmProtocol.AM_SCALE_Q4_MAX) {
-            throw new IllegalArgumentException("Out-of-range scaleQ4: " + scaleQ4);
-        }
-        if (q4 < AmProtocol.AM_Q4_COORD_MIN || q4 > AmProtocol.AM_Q4_COORD_MAX) {
-            throw new IllegalArgumentException("Out-of-envelope q4 coordinate: " + q4);
-        }
-        long q = roundAwayDiv(q4 * (long) scaleQ4, 256L);
-        if (q < Integer.MIN_VALUE || q > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Projected pixel coordinate overflows int32: " + q);
-        }
-        return (int) q;
+    public static int q4ToPxAndroid(long q4, int scaleQ4) { return projectOrThrow(q4, scaleQ4, 1); }
+
+    private static int imeOrThrow(int l, int t, int r, int b, int containerWPx, int containerHPx, int mode) {
+        long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_IME, l, t, r, b, containerWPx, containerHPx, mode);
+        if (v < 0L) throw new IllegalArgumentException(IME_ERR[(int) Math.min(3L, -v)]);
+        return (int) v;
     }
 
     public static int clampScaleQ4(int scaleQ4) {
@@ -115,28 +104,17 @@ public final class AlienInsetsTracker {
         return Math.max(systemBarPx, cutoutPx);
     }
 
+    /** IME rect height when it spans the container's full width and bottom edge (floating IMEs count as 0). */
     public static int dockedImeBottomPxFromRect(int imeLeftPx, int imeTopPx, int imeRightPx, int imeBottomPx,
                                                 int containerWPx, int containerHPx) {
-        if (containerWPx <= 0 || containerHPx <= 0) throw new IllegalArgumentException("Non-positive container dimensions");
-        if (imeLeftPx < 0 || imeTopPx < 0 || imeRightPx < 0 || imeBottomPx < 0) {
-            throw new IllegalArgumentException("Negative IME rectangle coordinates");
-        }
-        if (imeBottomPx <= imeTopPx || imeRightPx <= imeLeftPx
-                || imeLeftPx != 0 || imeRightPx != containerWPx || imeBottomPx != containerHPx) {
-            return 0;
-        }
-        return imeBottomPx - imeTopPx;
+        return imeOrThrow(imeLeftPx, imeTopPx, imeRightPx, imeBottomPx, containerWPx, containerHPx, 0);
     }
 
+    /** Bottom IME edge inset when it is the only non-zero edge (floating IMEs count as 0). */
     public static int dockedImeBottomPxFromInsets(int imeLeftInsetPx, int imeTopInsetPx, int imeRightInsetPx,
                                                   int imeBottomInsetPx, int containerWPx, int containerHPx) {
-        if (containerWPx <= 0 || containerHPx <= 0) throw new IllegalArgumentException("Non-positive container dimensions");
-        if (imeLeftInsetPx < 0 || imeTopInsetPx < 0 || imeRightInsetPx < 0 || imeBottomInsetPx < 0) {
-            throw new IllegalArgumentException("Negative IME edge insets");
-        }
-        if (imeBottomInsetPx == 0) return 0;
-        if (imeBottomInsetPx > containerHPx) throw new IllegalArgumentException("IME bottom inset exceeds container height");
-        return (imeLeftInsetPx > 0 || imeRightInsetPx > 0 || imeTopInsetPx > 0) ? 0 : imeBottomInsetPx;
+        return imeOrThrow(imeLeftInsetPx, imeTopInsetPx, imeRightInsetPx, imeBottomInsetPx, containerWPx,
+            containerHPx, 1);
     }
 
     public static RootRect computeOfferedRoot(Env env) {

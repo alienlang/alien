@@ -706,14 +706,11 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     }
 
     @Override public MeasuredSize measureText(int fontId, int fontWeight, int fontSizeQ4, int maxWQ4, int maxLines, String text) {
-        int fs = (fontSizeQ4 > 0) ? fontSizeQ4 : 224;
-        int charW = Math.max(16, (fs * 3) / 5), lineH = Math.max(16, (fs * 5) / 4);
+        /* Deterministic monospace metrics (Java int32 semantics) computed by am_and_s_measure. */
         int codePoints = (text == null) ? 0 : text.codePointCount(0, text.length());
-        int rawW = codePoints * charW;
-        int w = (maxWQ4 > 0 && rawW > maxWQ4) ? maxWQ4 : rawW;
-        int lines = (maxWQ4 > 0 && rawW > maxWQ4) ? ((codePoints + Math.max(1, maxWQ4 / charW) - 1) / Math.max(1, maxWQ4 / charW)) : 1;
-        if (maxLines > 0 && lines > maxLines) lines = maxLines;
-        return new MeasuredSize(Math.min(w, AmProtocol.AM_Q4_COORD_MAX), Math.min(lines * lineH, AmProtocol.AM_Q4_COORD_MAX));
+        long wh = AlienJniBridge.leaf(AlienJniBridge.LEAF_MEASURE, fontSizeQ4, maxWQ4, maxLines, codePoints,
+            0L, 0L, 0L);
+        return new MeasuredSize((int) wh, (int) (wh >> 32));
     }
 
     public long computeTreeHash() {

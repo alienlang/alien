@@ -1,6 +1,7 @@
 package com.alien.touch;
 
-/** Low-level JNI binding to ext/touch/android/am_jni_bridge.c (libalien_touch_jni.so). */
+/** Low-level JNI binding to ext/touch/android/am_jni_bridge.c + am_android_leaf_jni.c (libalien_touch_jni.so, or
+ * libalientouch.so in an exported AAR). */
 public final class AlienJniBridge {
     public static final int META_STATUS           = 0;
     public static final int META_TOKEN            = 1;
@@ -34,6 +35,28 @@ public final class AlienJniBridge {
 
     public static synchronized void loadLibraryPath(String absolutePath) {
         if (!loaded) { System.load(absolutePath); loaded = true; }
+    }
+
+    /** Bind the leaves on first use: probe a cheap leaf (the DSO may already be bound to this ClassLoader by any
+     * load path), else load libalien_touch_jni (SDK / tests), falling back to the exported AAR's libalientouch.
+     * A failed load throws, never poisons a class. */
+    static void ensureLoaded() { if (!loaded) bindLeaves(); }
+
+    private static synchronized void bindLeaves() {
+        if (loaded) return;
+        try {
+            nativeLeafScalar(LEAF_PROP_DEFAULT, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
+            loaded = true;
+            return;
+        } catch (UnsatisfiedLinkError ignored) {
+            /* Not yet bound in this ClassLoader; fall through to the standard library lookup. */
+        }
+        try {
+            System.loadLibrary("alien_touch_jni");
+        } catch (UnsatisfiedLinkError e) {
+            try { System.loadLibrary("alientouch"); } catch (UnsatisfiedLinkError e2) { e2.addSuppressed(e); throw e2; }
+        }
+        loaded = true;
     }
 
     public static final class AsyncReceipt {
@@ -202,4 +225,52 @@ public final class AlienJniBridge {
     public static native long    nativePullStep(long state, int ev, long dragQ4);
     public static native long    nativeSheetStep(long state, int ev, long yQ4, long velQ4, long vpHQ4, long kbQ4, long peekQ4, long topQ4, boolean dismiss);
     public static native long    nativeSwipeStep(long state, int ev, long travelQ4, long rowWQ4, long actionWQ4);
+
+    /* Typed Alien-S host leaves (ext/touch/android/am_android_leaf_s.aln) behind thin JNI wrappers. Scalar op codes
+     * select am_and_s_scalar branches, array op codes am_and_s_call branches; the native wrapper derives each
+     * operand's array class and element width from its own op table and fails closed (negative) on a mismatched
+     * array type or a bad region. Natives stay private so every call goes through ensureLoaded(). */
+    static final int LEAF_PROP_OK = 0, LEAF_PROP_DEFAULT = 1, LEAF_SAT_ADD = 2, LEAF_SAT_SUB = 3;
+    static final int LEAF_LAZY_SPAN = 4, LEAF_LAZY_ROWS = 5, LEAF_LAZY_BASE = 6, LEAF_LAZY_COVERED = 7;
+    static final int LEAF_MEASURE = 8, LEAF_SWIPE_DIR = 9, LEAF_SWIPE_OK = 10, LEAF_REFRESH_OK = 11;
+    static final int LEAF_ADMIT = 12, LEAF_PX_Q4 = 13, LEAF_IME = 14;
+    static final int LEAF_UTF8 = 0, LEAF_AMEF = 1, LEAF_AMBP = 2, LEAF_GESTURE = 3, LEAF_AMMQ = 4;
+    static final int LEAF_SVC_JSON = 5, LEAF_URL = 6, LEAF_URI = 7, LEAF_AMBP_HDR = 8;
+
+    private static native long nativeLeafScalar(int op, long a, long b, long c, long d, long e, long f, long g);
+    private static native long nativeLeafCall(int op, Object a, int aOff, int aLen, Object b, Object c,
+                                              long s0, long s1, long s2, long s3, long s4, long s5);
+    private static native long nativeLeafUri(String s, int mode);
+    private static native int  nativeLeafAmev(int mode, byte[] dst, byte[] str, long viewEpoch, long lastFrameSeq,
+                                              long flags, long f3, long f4, long f5, long f6, long f7, long f8,
+                                              long f9, long f10, long f11, long f12);
+
+    static long leaf(int op, long a, long b) { return leaf(op, a, b, 0L, 0L, 0L, 0L, 0L); }
+
+    static long leaf(int op, long a, long b, long c, long d, long e, long f, long g) {
+        ensureLoaded();
+        return nativeLeafScalar(op, a, b, c, d, e, f, g);
+    }
+
+    static int leafCall(int op, Object a, int aLen, Object b, Object c, long s0, long s1, long s2, long s3) {
+        return (int) leafCall(op, a, 0, aLen, b, c, s0, s1, s2, s3, 0L, 0L);
+    }
+
+    static long leafCall(int op, Object a, int aOff, int aLen, Object b, Object c,
+                         long s0, long s1, long s2, long s3, long s4, long s5) {
+        ensureLoaded();
+        return nativeLeafCall(op, a, aOff, aLen, b, c, s0, s1, s2, s3, s4, s5);
+    }
+
+    static long leafUri(String s, int mode) {
+        ensureLoaded();
+        return nativeLeafUri(s, mode);
+    }
+
+    static int leafAmev(int mode, byte[] dst, byte[] str, long viewEpoch, long lastFrameSeq, long flags,
+                        long f3, long f4, long f5, long f6, long f7, long f8, long f9, long f10, long f11, long f12) {
+        ensureLoaded();
+        return nativeLeafAmev(mode, dst, str, viewEpoch, lastFrameSeq, flags, f3, f4, f5, f6, f7, f8, f9, f10,
+            f11, f12);
+    }
 }

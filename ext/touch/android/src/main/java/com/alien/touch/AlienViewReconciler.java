@@ -1,5 +1,6 @@
 package com.alien.touch;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -221,56 +222,58 @@ public final class AlienViewReconciler {
         return validatePatch(bytes, (bytes != null) ? bytes.length : 0, displayScaleQ4);
     }
 
-    private PatchHeader decodeAndCheckHeader(byte[] bytes, int length, int displayScaleQ4) {
+    /* Pass-1 op tape: am_and_s_ambp emits [flags, viewEpoch, frameSeq, opCount] then per op word 0 =
+     * opcode | small << 8 | primary id << 32 plus 0..8 operand words (<= 9 words per op and <= 4 bytes of tape
+     * per wire byte, so min(length / 2 + 8, 4 + 9 * opCount) words always suffice). */
+    private static final int TAPE_RETAIN_WORDS = 1 << 16;
+    private long[] tapeScratch = new long[256];
+
+    /** Alien-S wire pass: header, freshness, op shapes, stateless prop/geometry/UTF-8 checks, trailing bytes. */
+    private long[] decodeWire(byte[] bytes, int length, int displayScaleQ4) {
         if (applying) throw new PatchValidationException("Cannot validate during patch application");
-        if (displayScaleQ4 < AmProtocol.AM_SCALE_Q4_MIN || displayScaleQ4 > AmProtocol.AM_SCALE_Q4_MAX) {
-            throw new PatchValidationException("Invalid displayScaleQ4: " + displayScaleQ4);
-        }
-        if (bytes == null || length < AmProtocol.AM_AMBP_HDR_SIZE || length > bytes.length || length > AmProtocol.AM_PATCH_BUF_BYTES) {
+        if (bytes == null || length < AmProtocol.AM_AMBP_HDR_SIZE || length > bytes.length
+                || length > AmProtocol.AM_PATCH_BUF_BYTES) {
             throw new PatchValidationException("Invalid AMBP buffer length");
         }
-        int magic = AmProtocol.rdI32(bytes, 0);
-        if (magic != AmProtocol.AM_MAGIC_AMBP) throw new PatchValidationException("Bad AMBP magic: 0x" + Integer.toHexString(magic));
-        if (AmProtocol.rdU16(bytes, 4) != AmProtocol.AM_PROTO_VERSION) throw new PatchValidationException("Unsupported AMBP version");
-        int flags = AmProtocol.rdU16(bytes, 6);
-        if ((flags & ~AmProtocol.AMBP_FLAG_FULL_RESET) != 0) throw new PatchValidationException("Unsupported reserved AMBP flags");
-        long viewEpoch = AmProtocol.rdU32(bytes, 8), frameSeq = AmProtocol.rdU32(bytes, 12), opCountLong = AmProtocol.rdU32(bytes, 16);
-        if (opCountLong > AmProtocol.AM_MAX_PATCH_OPS || opCountLong > (length - AmProtocol.AM_AMBP_HDR_SIZE) / 2) {
-            throw new PatchValidationException("AMBP op_count invalid: " + opCountLong);
+        /* Header + freshness first (O(1), into the retained scratch) so a malformed or huge packet never sizes
+         * the tape; then size it tightly from the validated opCount. */
+        int rc = AlienJniBridge.leafCall(AlienJniBridge.LEAF_AMBP_HDR, bytes, length, tapeScratch, null,
+            displayScaleQ4, committedViewEpoch, committedFrameSeq, 0L);
+        int words = (rc < 0) ? 0 : Math.min((length >> 1) + 8, 4 + 9 * rc);
+        long[] tape = (tapeScratch.length >= words) ? tapeScratch : new long[words];
+        if (words <= TAPE_RETAIN_WORDS) tapeScratch = tape;
+        if (rc >= 0) {
+            rc = AlienJniBridge.leafCall(AlienJniBridge.LEAF_AMBP, bytes, length, tape, null, profile,
+                displayScaleQ4, committedViewEpoch, committedFrameSeq);
         }
-        PatchHeader hdr = new PatchHeader(flags, viewEpoch, frameSeq, (int) opCountLong);
-        /* Verify viewEpoch/frameSeq freshness before allocating or mutating any Pass-1 overlay state. */
-        if (hdr.isFullReset()) {
-            if (frameSeq != 1L || viewEpoch <= committedViewEpoch || viewEpoch >= AmProtocol.AM_ROLLOVER_LIMIT) {
-                throw new PatchValidationException("AMBP FULL_RESET freshness violation");
-            }
-        } else if (committedViewEpoch <= 0L || viewEpoch != committedViewEpoch
-                || frameSeq != committedFrameSeq + 1L || frameSeq >= AmProtocol.AM_ROLLOVER_LIMIT) {
-            throw new PatchValidationException("AMBP incremental freshness violation");
+        if (rc < 0) {
+            throw new PatchValidationException("AMBP wire validation failed (reason " + ((-rc) & 0xFF)
+                + ", op " + ((-rc) >>> 8) + ")");
         }
-        return hdr;
+        return tape;
     }
 
     /** Per-patch Pass-1 validation context eliminating repeated lazy-allocation boilerplate. */
     private final class PatchCtx {
         final byte[] bytes;
-        final int length, opCount, displayScaleQ4;
+        final long[] tape;
+        final int opCount, displayScaleQ4;
         final boolean isFullReset, isWave3;
         final AmProtocol.LongObjMap<ShadowNode> baseNodes;
         AmProtocol.LongObjMap<ShadowNode> stagedNodes;
-        long shadowRoot;
+        long shadowRoot, w0;
         List<AlienViewBackend.PresentationEntry> shadowPresent;
         AmProtocol.LongSet shadowPresentRoots;
         boolean presentChanged;
-        int incCounter, pos = AmProtocol.AM_AMBP_HDR_SIZE;
+        int incCounter, tp = 4;
         AmProtocol.LongLongMap stagedFieldIds, stagedListIds;
         AmProtocol.LongSet createdLazyListIds, createdScrollViewIds, createdNativeIds;
         AmProtocol.LongSet roleCheckIds, listWindowUpdated, listFrameHChanged, rebasedLists, destroyedIds, wave3CheckIds;
         AmProtocol.LongObjMap<AlienReconcilerSupport.ParsedOp> textOps, textRevOps;
         AmProtocol.LongObjMap<long[]> scrollToTargets;
 
-        PatchCtx(byte[] bytes, int length, PatchHeader hdr, int displayScaleQ4) {
-            this.bytes = bytes; this.length = length; this.opCount = hdr.opCount; this.displayScaleQ4 = displayScaleQ4;
+        PatchCtx(byte[] bytes, long[] tape, PatchHeader hdr, int displayScaleQ4) {
+            this.bytes = bytes; this.tape = tape; this.opCount = hdr.opCount; this.displayScaleQ4 = displayScaleQ4;
             this.isFullReset = hdr.isFullReset();
             this.isWave3 = (profile == AmProtocol.PROFILE_WAVE3_V1);
             this.baseNodes = isFullReset ? null : committedNodes;
@@ -305,9 +308,13 @@ public final class AlienViewReconciler {
             wave3CheckIds.add(id);
         }
 
+        long next()   { return tape[tp++]; }
+        long node()   { return w0 >>> 32; }
+        int small()   { return (int) ((w0 >>> 8) & 0xFFFFFFL); }
+
         void parseOp(AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 1, "opcode");
-            int opcode = AmProtocol.rdU8(bytes, pos++);
+            w0 = next();
+            int opcode = (int) (w0 & 0xFFL);
             switch (opcode) {
                 case AmProtocol.OP_CREATE:         parseCreate(op); break;
                 case AmProtocol.OP_SET_ROOT:       parseSetRoot(op); break;
@@ -329,13 +336,10 @@ public final class AlienViewReconciler {
         }
 
         private void parseCreate(AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 5, "OP_CREATE");
-            long nodeId = AmProtocol.rdU32(bytes, pos);
-            int kind = AmProtocol.rdU8(bytes, pos + 4);
-            pos += 5;
-            if (nodeId == 0L || AlienReconcilerSupport.overlayGet(baseNodes, stagedNodes, nodeId) != null
-                    || (baseNodes != null && baseNodes.containsKey(nodeId))
-                    || !AmProtocol.isProfileViewAdmitted(profile, kind)) {
+            long nodeId = node();
+            int kind = small();
+            if (AlienReconcilerSupport.overlayGet(baseNodes, stagedNodes, nodeId) != null
+                    || (baseNodes != null && baseNodes.containsKey(nodeId))) {
                 throw new PatchValidationException("OP_CREATE: invalid node/kind " + nodeId);
             }
             int inc = ++incCounter;
@@ -355,9 +359,7 @@ public final class AlienViewReconciler {
         }
 
         private void parseSetRoot(AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 4, "OP_SET_ROOT");
-            long nodeId = AmProtocol.rdU32(bytes, pos);
-            pos += 4;
+            long nodeId = node();
             if (shadowRoot != 0L && baseNodes != null && baseNodes.containsKey(shadowRoot)) markRole(shadowRoot);
             if (nodeId != 0L) {
                 ShadowNode n = nodeRo(nodeId, "OP_SET_ROOT");
@@ -373,11 +375,7 @@ public final class AlienViewReconciler {
         }
 
         private void parsePresentStack(AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 1, "OP_PRESENT_STACK depth");
-            int depth = AmProtocol.rdU8(bytes, pos++);
-            if (depth > AmProtocol.AM_MAX_PRESENT_DEPTH) {
-                throw new PatchValidationException("OP_PRESENT_STACK: depth exceeds cap");
-            }
+            int depth = small(), p = (int) node();
             if (baseNodes != null && shadowPresentRoots != null && !shadowPresentRoots.isEmpty()) {
                 for (int pi = 0, pCap = shadowPresentRoots.capacity(); pi < pCap; pi++) {
                     if (!shadowPresentRoots.isSlotOccupied(pi)) continue;
@@ -390,19 +388,11 @@ public final class AlienViewReconciler {
             AmProtocol.LongSet seenRoots = (depth > 0) ? new AmProtocol.LongSet(depth + 2) : null;
             AmProtocol.LongSet seenScreens = (depth > 0) ? new AmProtocol.LongSet(depth + 2) : null;
             for (int k = 0; k < depth; k++) {
-                AlienReconcilerSupport.requireBytes(length, pos, 11, "OP_PRESENT_STACK entry");
-                long screenId = AmProtocol.rdU32(bytes, pos), rootNodeId = AmProtocol.rdU32(bytes, pos + 4);
-                int presKind = AmProtocol.rdU8(bytes, pos + 8), titleLen = AmProtocol.rdU16(bytes, pos + 9);
-                pos += 11;
-                if (presKind < AmProtocol.PRES_NAV || presKind > AmProtocol.PRES_ALERT) {
-                    throw new PatchValidationException("OP_PRESENT_STACK: invalid pres_kind");
-                }
-                AlienReconcilerSupport.requireBytes(length, pos, titleLen, "OP_PRESENT_STACK title");
-                String title;
-                try { title = AmProtocol.decodeUtf8Strict(bytes, pos, titleLen); }
-                catch (IllegalArgumentException e) { throw new PatchValidationException("OP_PRESENT_STACK: invalid UTF-8"); }
-                pos += titleLen;
-                if (rootNodeId == 0L) throw new PatchValidationException("OP_PRESENT_STACK: root_node_id == 0");
+                /* Entry shape, pres_kind, title UTF-8 and root_node_id != 0 were checked by am_and_s_ambp. */
+                long screenId = AmProtocol.rdU32(bytes, p), rootNodeId = AmProtocol.rdU32(bytes, p + 4);
+                int presKind = AmProtocol.rdU8(bytes, p + 8), titleLen = AmProtocol.rdU16(bytes, p + 9);
+                String title = new String(bytes, p + 11, titleLen, StandardCharsets.UTF_8);
+                p += 11 + titleLen;
                 ShadowNode rootNode = nodeRo(rootNodeId, "OP_PRESENT_STACK root");
                 int prevRole = initialRoleOf(isFullReset, rootNodeId);
                 if ((prevRole >= 0 && prevRole != ROLE_PRES_ROOT) || rootNode.parentId != 0L
@@ -420,10 +410,9 @@ public final class AlienViewReconciler {
         }
 
         private void parseTreeOp(int opcode, AlienReconcilerSupport.ParsedOp op) {
+            long parentId = node(), w1 = (opcode == AmProtocol.OP_DESTROY) ? 0L : next();
+            long childId = w1 & 0xFFFFFFFFL, idxL = w1 >>> 32;
             if (opcode == AmProtocol.OP_REMOVE_CHILD) {
-                AlienReconcilerSupport.requireBytes(length, pos, 8, "OP_REMOVE_CHILD");
-                long parentId = AmProtocol.rdU32(bytes, pos), childId = AmProtocol.rdU32(bytes, pos + 4);
-                pos += 8;
                 ShadowNode parent = nodeMut(parentId, "OP_REMOVE_CHILD parent");
                 ShadowNode child = nodeMut(childId, "OP_REMOVE_CHILD child");
                 if (child.parentId != parentId || parent.childrenRaw == null || !parent.childrenRaw.removeLong(childId)) {
@@ -433,37 +422,8 @@ public final class AlienViewReconciler {
                 if (baseNodes != null && baseNodes.containsKey(childId)) markRole(childId);
                 op.reset(opcode); op.a = parentId; op.b = childId;
             } else if (opcode == AmProtocol.OP_DESTROY) {
-                AlienReconcilerSupport.requireBytes(length, pos, 4, "OP_DESTROY");
-                long nodeId = AmProtocol.rdU32(bytes, pos);
-                pos += 4;
-                ShadowNode n = nodeRo(nodeId, "OP_DESTROY");
-                if (n.parentId != 0L || !n.children.isEmpty() || nodeId == shadowRoot
-                        || (shadowPresentRoots != null && shadowPresentRoots.contains(nodeId))) {
-                    throw new PatchValidationException("OP_DESTROY: node " + nodeId + " still live/attached");
-                }
-                if (n.kind == AmProtocol.VIEW_TEXT_FIELD && n.fieldId != 0L) {
-                    if (stagedFieldIds == null) stagedFieldIds = new AmProtocol.LongLongMap(8);
-                    stagedFieldIds.put(n.fieldId, -1L);
-                } else if (n.kind == AmProtocol.VIEW_LAZY_LIST && n.listId != 0L) {
-                    if (stagedListIds == null) stagedListIds = new AmProtocol.LongLongMap(8);
-                    stagedListIds.put(n.listId, -1L);
-                }
-                ensureStaged();
-                stagedNodes.put(nodeId, DELETED_SENTINEL);
-                if (destroyedIds == null) destroyedIds = new AmProtocol.LongSet(8);
-                destroyedIds.add(nodeId);
-                /* Clear per-id Pass 1 evidence so a later OP_CREATE in a FULL_RESET starts clean. */
-                if (textOps != null) AlienReconcilerSupport.skipTextOp(textOps.remove(nodeId));
-                if (textRevOps != null) AlienReconcilerSupport.skipTextOp(textRevOps.remove(nodeId));
-                if (scrollToTargets != null) scrollToTargets.remove(nodeId);
-                if (listFrameHChanged != null) listFrameHChanged.remove(nodeId);
-                if (listWindowUpdated != null) listWindowUpdated.remove(nodeId);
-                if (rebasedLists != null) rebasedLists.remove(nodeId);
-                op.reset(opcode); op.a = nodeId;
+                parseDestroy(parentId, op);
             } else if (opcode == AmProtocol.OP_MOVE_CHILD) {
-                AlienReconcilerSupport.requireBytes(length, pos, 12, "OP_MOVE_CHILD");
-                long parentId = AmProtocol.rdU32(bytes, pos), childId = AmProtocol.rdU32(bytes, pos + 4), idxL = AmProtocol.rdU32(bytes, pos + 8);
-                pos += 12;
                 ShadowNode parent = nodeMut(parentId, "OP_MOVE_CHILD parent");
                 ShadowNode child = nodeRo(childId, "OP_MOVE_CHILD child");
                 if (child.parentId != parentId || parent.childrenRaw == null || !parent.childrenRaw.removeLong(childId)
@@ -473,9 +433,6 @@ public final class AlienViewReconciler {
                 parent.childrenRaw.addLongAt((int) idxL, childId);
                 op.reset(opcode); op.a = parentId; op.b = childId; op.i0 = (int) idxL;
             } else {
-                AlienReconcilerSupport.requireBytes(length, pos, 12, "OP_INSERT_CHILD");
-                long parentId = AmProtocol.rdU32(bytes, pos), childId = AmProtocol.rdU32(bytes, pos + 4), idxL = AmProtocol.rdU32(bytes, pos + 8);
-                pos += 12;
                 ShadowNode parent = nodeMut(parentId, "OP_INSERT_CHILD parent");
                 ShadowNode child = nodeMut(childId, "OP_INSERT_CHILD child");
                 int prevRole = initialRoleOf(isFullReset, childId);
@@ -485,21 +442,44 @@ public final class AlienViewReconciler {
                         || idxL > parent.children.size() || parent.children.size() >= AmProtocol.AM_MAX_CHILDREN) {
                     throw new PatchValidationException("OP_INSERT_CHILD: invalid insert");
                 }
-                AlienReconcilerSupport.insertChildCheckDepthAndPropagate(baseNodes, stagedNodes, parentId, childId, (int) idxL, parent, child);
+                AlienReconcilerSupport.insertChildCheckDepthAndPropagate(baseNodes, stagedNodes, parentId, childId,
+                    (int) idxL, parent, child);
                 if (prevRole >= 0) markRole(childId);
                 op.reset(opcode); op.a = parentId; op.b = childId; op.i0 = (int) idxL;
             }
         }
 
-        private void parsePropI32(AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 10, "OP_SET_PROP_I32");
-            long nodeId = AmProtocol.rdU32(bytes, pos);
-            int propId = AmProtocol.rdU16(bytes, pos + 4), val = AmProtocol.rdI32(bytes, pos + 6);
-            pos += 10;
-            ShadowNode node = nodeRo(nodeId, "OP_SET_PROP_I32");
-            if (!AmProtocol.isProfileI32Prop(profile, propId) || !AmProtocol.isValidI32PropValue(propId, val)) {
-                throw new PatchValidationException("OP_SET_PROP_I32: invalid prop/value " + propId);
+        private void parseDestroy(long nodeId, AlienReconcilerSupport.ParsedOp op) {
+            ShadowNode n = nodeRo(nodeId, "OP_DESTROY");
+            if (n.parentId != 0L || !n.children.isEmpty() || nodeId == shadowRoot
+                    || (shadowPresentRoots != null && shadowPresentRoots.contains(nodeId))) {
+                throw new PatchValidationException("OP_DESTROY: node " + nodeId + " still live/attached");
             }
+            if (n.kind == AmProtocol.VIEW_TEXT_FIELD && n.fieldId != 0L) {
+                if (stagedFieldIds == null) stagedFieldIds = new AmProtocol.LongLongMap(8);
+                stagedFieldIds.put(n.fieldId, -1L);
+            } else if (n.kind == AmProtocol.VIEW_LAZY_LIST && n.listId != 0L) {
+                if (stagedListIds == null) stagedListIds = new AmProtocol.LongLongMap(8);
+                stagedListIds.put(n.listId, -1L);
+            }
+            ensureStaged();
+            stagedNodes.put(nodeId, DELETED_SENTINEL);
+            if (destroyedIds == null) destroyedIds = new AmProtocol.LongSet(8);
+            destroyedIds.add(nodeId);
+            /* Clear per-id Pass 1 evidence so a later OP_CREATE in a FULL_RESET starts clean. */
+            if (textOps != null) AlienReconcilerSupport.skipTextOp(textOps.remove(nodeId));
+            if (textRevOps != null) AlienReconcilerSupport.skipTextOp(textRevOps.remove(nodeId));
+            if (scrollToTargets != null) scrollToTargets.remove(nodeId);
+            if (listFrameHChanged != null) listFrameHChanged.remove(nodeId);
+            if (listWindowUpdated != null) listWindowUpdated.remove(nodeId);
+            if (rebasedLists != null) rebasedLists.remove(nodeId);
+            op.reset(AmProtocol.OP_DESTROY); op.a = nodeId;
+        }
+
+        private void parsePropI32(AlienReconcilerSupport.ParsedOp op) {
+            long nodeId = node();
+            int propId = small(), val = (int) next();
+            ShadowNode node = nodeRo(nodeId, "OP_SET_PROP_I32");
             if (node.kind == AmProtocol.VIEW_TEXT_FIELD) {
                 if (propId == AmProtocol.PROP_FIELD_ID) {
                     long fid = val & 0xFFFFFFFFL;
@@ -522,7 +502,8 @@ public final class AlienViewReconciler {
                 nodeMut(nodeId, "OP_SET_PROP_I32").navTransition = val;
             }
             if (isWave3 && AlienReconcilerSupport.isWave3I32Prop(propId)) {
-                stagedNodes = AlienReconcilerSupport.stageWave3I32Prop(baseNodes, stagedNodes, opCount, node, nodeId, propId, val);
+                stagedNodes = AlienReconcilerSupport.stageWave3I32Prop(baseNodes, stagedNodes, opCount, node, nodeId,
+                    propId, val);
                 markWave3(nodeId);
             }
             op.reset(AmProtocol.OP_SET_PROP_I32); op.a = nodeId; op.i0 = propId; op.i1 = val;
@@ -533,22 +514,14 @@ public final class AlienViewReconciler {
         }
 
         private void parsePropStr(AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 8, "OP_SET_PROP_STR");
-            long nodeId = AmProtocol.rdU32(bytes, pos);
-            int propId = AmProtocol.rdU16(bytes, pos + 4), len = AmProtocol.rdU16(bytes, pos + 6);
-            pos += 8;
+            long nodeId = node(), w1 = next();
+            int propId = small();
             ShadowNode node = nodeRo(nodeId, "OP_SET_PROP_STR");
-            if (!AmProtocol.isProfileStrProp(profile, propId)) {
-                throw new PatchValidationException("OP_SET_PROP_STR: unsupported prop_id " + propId);
-            }
-            AlienReconcilerSupport.requireBytes(length, pos, len, "OP_SET_PROP_STR utf8");
-            String decoded;
-            try { decoded = AmProtocol.decodeUtf8Strict(bytes, pos, len); }
-            catch (IllegalArgumentException e) { throw new PatchValidationException("OP_SET_PROP_STR: invalid UTF-8"); }
-            pos += len;
+            String decoded = new String(bytes, (int) (w1 & 0xFFFFFFFFL), (int) (w1 >>> 32), StandardCharsets.UTF_8);
             op.reset(AmProtocol.OP_SET_PROP_STR); op.a = nodeId; op.i0 = propId; op.aux = decoded;
             if (propId == AmProtocol.PROP_NATIVE_KIND || propId == AmProtocol.PROP_NATIVE_CONFIG) {
-                stagedNodes = AlienReconcilerSupport.validateAndStageNativeStrProp(baseNodes, stagedNodes, opCount, node, nodeId, propId, decoded, len);
+                stagedNodes = AlienReconcilerSupport.validateAndStageNativeStrProp(baseNodes, stagedNodes, opCount,
+                    node, nodeId, propId, decoded);
             }
             if (node.kind == AmProtocol.VIEW_TEXT_FIELD && propId == AmProtocol.PROP_TEXT) {
                 if (textOps == null) textOps = new AmProtocol.LongObjMap<AlienReconcilerSupport.ParsedOp>(4);
@@ -556,21 +529,18 @@ public final class AlienViewReconciler {
                 nodeMut(nodeId, "OP_SET_PROP_STR").text = decoded;
             }
             if (isWave3 && AlienReconcilerSupport.isWave3StrProp(propId)) {
-                stagedNodes = AlienReconcilerSupport.stageWave3StrProp(baseNodes, stagedNodes, opCount, node, nodeId, propId, decoded);
+                stagedNodes = AlienReconcilerSupport.stageWave3StrProp(baseNodes, stagedNodes, opCount, node, nodeId,
+                    propId, decoded);
                 markWave3(nodeId);
             }
         }
 
         private void parseUnsetProp(AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 6, "OP_UNSET_PROP");
-            long nodeId = AmProtocol.rdU32(bytes, pos);
-            int propId = AmProtocol.rdU16(bytes, pos + 4);
-            pos += 6;
+            long nodeId = node();
+            int propId = small();
             ShadowNode node = nodeRo(nodeId, "OP_UNSET_PROP");
-            if ((!AmProtocol.isProfileI32Prop(profile, propId) && !AmProtocol.isProfileStrProp(profile, propId))
-                    || propId == AmProtocol.PROP_NATIVE_KIND
-                    || (node.kind == AmProtocol.VIEW_TEXT_FIELD
-                        && (propId == AmProtocol.PROP_TEXT || propId == AmProtocol.PROP_TEXT_REV || propId == AmProtocol.PROP_FIELD_ID))) {
+            if (node.kind == AmProtocol.VIEW_TEXT_FIELD && (propId == AmProtocol.PROP_TEXT
+                    || propId == AmProtocol.PROP_TEXT_REV || propId == AmProtocol.PROP_FIELD_ID)) {
                 throw new PatchValidationException("OP_UNSET_PROP: unsupported/forbidden prop_id " + propId);
             }
             if (node.kind == AmProtocol.VIEW_SCROLL_VIEW && propId == AmProtocol.PROP_SCROLL_CONTENT_H && node.scrollContentHQ4 != 0) {
@@ -589,11 +559,8 @@ public final class AlienViewReconciler {
         }
 
         private void parseBindEvent(AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 9, "OP_BIND_EVENT");
-            long nodeId = AmProtocol.rdU32(bytes, pos);
-            int evKind = AmProtocol.rdU8(bytes, pos + 4);
-            long handlerId = AmProtocol.rdU32(bytes, pos + 5);
-            pos += 9;
+            long nodeId = node(), handlerId = next();
+            int evKind = small();
             ShadowNode node = nodeMut(nodeId, "OP_BIND_EVENT");
             boolean bindOk = isWave3 ? AmProtocol.isWave3EventBindable(node.kind, evKind)
                                      : AmProtocol.isProfileEventBindable(profile, node.kind, evKind);
@@ -604,17 +571,9 @@ public final class AlienViewReconciler {
         }
 
         private void parseSetFrame(AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 20, "OP_SET_FRAME");
-            long nodeId = AmProtocol.rdU32(bytes, pos);
-            int xQ4 = AmProtocol.rdI32(bytes, pos + 4), yQ4 = AmProtocol.rdI32(bytes, pos + 8);
-            int wQ4 = AmProtocol.rdI32(bytes, pos + 12), hQ4 = AmProtocol.rdI32(bytes, pos + 16);
-            pos += 20;
+            long nodeId = node(), xy = next(), wh = next();
+            int xQ4 = (int) xy, yQ4 = (int) (xy >>> 32), wQ4 = (int) wh, hQ4 = (int) (wh >>> 32);
             ShadowNode node = nodeRo(nodeId, "OP_SET_FRAME");
-            if (xQ4 < AmProtocol.AM_Q4_COORD_MIN || xQ4 > AmProtocol.AM_Q4_COORD_MAX
-                    || yQ4 < AmProtocol.AM_Q4_COORD_MIN || yQ4 > AmProtocol.AM_Q4_COORD_MAX
-                    || wQ4 < 0 || wQ4 > AmProtocol.AM_Q4_COORD_MAX || hQ4 < 0 || hQ4 > AmProtocol.AM_Q4_COORD_MAX) {
-                throw new PatchValidationException("OP_SET_FRAME: coordinates/sizes out of q4 bounds");
-            }
             if (!node.hasFrame || node.xQ4 != xQ4 || node.yQ4 != yQ4 || node.wQ4 != wQ4 || node.hQ4 != hQ4) {
                 if (node.kind == AmProtocol.VIEW_LAZY_LIST && node.hasFrame && node.hQ4 != hQ4) {
                     if (listFrameHChanged == null) listFrameHChanged = new AmProtocol.LongSet(4);
@@ -628,26 +587,18 @@ public final class AlienViewReconciler {
         }
 
         private void parseListWindow(AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 56, "OP_LIST_WINDOW");
-            long nodeId = AmProtocol.rdU32(bytes, pos), listId = AmProtocol.rdU32(bytes, pos + 4);
-            long totalItems = AmProtocol.rdU32(bytes, pos + 8), firstIdx = AmProtocol.rdU32(bytes, pos + 12), endIdx = AmProtocol.rdU32(bytes, pos + 16);
-            int itemHQ4 = AmProtocol.rdI32(bytes, pos + 20);
-            long contentHQ4 = AmProtocol.rdI64(bytes, pos + 24), windowOriginYQ4 = AmProtocol.rdI64(bytes, pos + 32);
-            long restoreScrollYQ4 = AmProtocol.rdI64(bytes, pos + 40), scrollGen = AmProtocol.rdU32(bytes, pos + 48), jumpSeq = AmProtocol.rdU32(bytes, pos + 52);
-            pos += 56;
+            /* Window arithmetic, span cap and the logical surface base were derived by am_and_s_ambp. */
+            long nodeId = node(), idTotal = next(), firstEnd = next();
+            int itemHQ4 = (int) next();
+            long contentHQ4 = next(), windowOriginYQ4 = next(), restoreScrollYQ4 = next(), genJump = next();
+            long listId = idTotal & 0xFFFFFFFFL, totalItems = idTotal >>> 32;
+            long firstIdx = firstEnd & 0xFFFFFFFFL, endIdx = firstEnd >>> 32, logicalBaseYQ4 = next();
             ShadowNode node = nodeMut(nodeId, "OP_LIST_WINDOW");
             long existingOwner = overlayIdOwner(isFullReset, stagedListIds, committedListIdToNode, listId);
-            long windowSpanQ4 = (endIdx - firstIdx) * (long) itemHQ4;
-            if (node.kind != AmProtocol.VIEW_LAZY_LIST || listId == 0L || (node.listId != 0L && node.listId != listId)
-                    || (existingOwner > 0L && existingOwner != nodeId) || totalItems > AmProtocol.AM_MAX_LAZY_TOTAL
-                    || itemHQ4 < AmProtocol.AM_LAZY_ITEM_H_MIN || itemHQ4 > AmProtocol.AM_LAZY_ITEM_H_MAX
-                    || firstIdx > endIdx || endIdx > totalItems || (endIdx - firstIdx) > AmProtocol.AM_MAX_LAZY_ROWS
-                    || contentHQ4 != totalItems * (long) itemHQ4 || contentHQ4 < 0L
-                    || windowOriginYQ4 != firstIdx * (long) itemHQ4 || restoreScrollYQ4 < 0L
-                    || windowSpanQ4 * displayScaleQ4 > AmProtocol.AM_WINDOW_SPAN_MAX_PX * 256L) {
+            if (node.kind != AmProtocol.VIEW_LAZY_LIST || (node.listId != 0L && node.listId != listId)
+                    || (existingOwner > 0L && existingOwner != nodeId)) {
                 throw new PatchValidationException("OP_LIST_WINDOW: invalid window on node " + nodeId);
             }
-            long logicalBaseYQ4 = AmProtocol.lazyLogicalBaseQ4(windowOriginYQ4, windowSpanQ4, contentHQ4, displayScaleQ4);
             if (!node.hasWindow || node.logicalBaseYQ4 != logicalBaseYQ4 || node.windowOriginYQ4 != windowOriginYQ4) {
                 if (rebasedLists == null) rebasedLists = new AmProtocol.LongSet(4);
                 rebasedLists.add(nodeId);
@@ -656,7 +607,7 @@ public final class AlienViewReconciler {
             node.firstIdx = firstIdx; node.endIdx = endIdx; node.itemHQ4 = itemHQ4;
             node.contentHQ4 = contentHQ4; node.windowOriginYQ4 = windowOriginYQ4;
             node.restoreScrollYQ4 = restoreScrollYQ4; node.committedScrollYQ4 = restoreScrollYQ4;
-            node.logicalBaseYQ4 = logicalBaseYQ4; node.scrollGen = scrollGen; node.jumpSeq = jumpSeq;
+            node.logicalBaseYQ4 = logicalBaseYQ4; node.scrollGen = genJump & 0xFFFFFFFFL; node.jumpSeq = genJump >>> 32;
             if (stagedListIds == null) stagedListIds = new AmProtocol.LongLongMap(8);
             stagedListIds.put(listId, nodeId);
             if (listWindowUpdated == null) listWindowUpdated = new AmProtocol.LongSet(4);
@@ -664,21 +615,17 @@ public final class AlienViewReconciler {
             op.reset(AmProtocol.OP_LIST_WINDOW); op.incarnation = node.incarnation;
             op.a = nodeId; op.b = listId; op.i0 = itemHQ4;
             op.aux = new AlienReconcilerSupport.ListWindowData(totalItems, firstIdx, endIdx, logicalBaseYQ4,
-                windowOriginYQ4, scrollGen, restoreScrollYQ4, jumpSeq);
+                windowOriginYQ4, node.scrollGen, restoreScrollYQ4, node.jumpSeq);
         }
 
         private void parseScrollOp(int opcode, AlienReconcilerSupport.ParsedOp op) {
-            AlienReconcilerSupport.requireBytes(length, pos, 16, "OP_SCROLL");
-            long nodeId = AmProtocol.rdU32(bytes, pos), targetYQ4 = AmProtocol.rdI64(bytes, pos + 4), jumpSeq = AmProtocol.rdU32(bytes, pos + 12);
-            pos += 16;
-            if (opcode == AmProtocol.OP_SCROLL_RESTORE && !isFullReset) {
-                throw new PatchValidationException("OP_SCROLL_RESTORE: forbidden on non-FULL_RESET frame");
-            }
+            /* target >= 0 and SCROLL_RESTORE-only-on-FULL_RESET were checked by am_and_s_ambp. */
+            long nodeId = node(), targetYQ4 = next(), jumpSeq = next();
             ShadowNode node = nodeMut(nodeId, "OP_SCROLL");
             boolean kindOk = (opcode == AmProtocol.OP_SCROLL_RESTORE)
                 ? (node.kind == AmProtocol.VIEW_SCROLL_VIEW)
                 : (node.kind == AmProtocol.VIEW_LAZY_LIST || node.kind == AmProtocol.VIEW_SCROLL_VIEW);
-            if (!kindOk || targetYQ4 < 0L) throw new PatchValidationException("OP_SCROLL: invalid target/kind");
+            if (!kindOk) throw new PatchValidationException("OP_SCROLL: invalid target/kind");
             node.committedScrollYQ4 = targetYQ4;
             if (opcode == AmProtocol.OP_SCROLL_TO) {
                 if (scrollToTargets == null) scrollToTargets = new AmProtocol.LongObjMap<long[]>(4);
@@ -688,7 +635,6 @@ public final class AlienViewReconciler {
         }
 
         void validatePostOps() {
-            if (pos != length) throw new PatchValidationException("AMBP trailing bytes: " + pos + " != " + length);
             AlienReconcilerSupport.validateFinalTextPairs(textOps, textRevOps, baseNodes, stagedNodes);
             /* Role immutability: pre-existing nodes cannot change role across main root, presentation root, and child. */
             if (roleCheckIds != null) {
@@ -734,8 +680,9 @@ public final class AlienViewReconciler {
 
     /** Pass 1 validation over bytes[0..length) (zero-copy scratch buffer overload). */
     public ValidatedPatch validatePatch(byte[] bytes, int length, int displayScaleQ4) {
-        PatchHeader hdr = decodeAndCheckHeader(bytes, length, displayScaleQ4);
-        PatchCtx ctx = new PatchCtx(bytes, length, hdr, displayScaleQ4);
+        long[] tape = decodeWire(bytes, length, displayScaleQ4);
+        PatchHeader hdr = new PatchHeader((int) tape[0], tape[1], tape[2], (int) tape[3]);
+        PatchCtx ctx = new PatchCtx(bytes, tape, hdr, displayScaleQ4);
         final boolean usePool = !scratchInUse && hdr.opCount > 0 && hdr.opCount <= OP_POOL_MAX_RETAIN;
         AlienReconcilerSupport.ParsedOp[] ops = acquireOpArray(usePool, hdr.opCount);
         try {

@@ -1,5 +1,6 @@
 package com.alien.touch;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -54,7 +55,8 @@ public final class AlienTouchHost implements AutoCloseable {
     private final int[] animTickScratch = new int[256];
     private byte[] scratchPayload = new byte[16384];
     private byte[] scratchAmev = new byte[256];
-    private byte[] scratchAmmr = new byte[AmProtocol.AM_AMMR_HDR_SIZE + 64 * 12];
+    private final byte[] scratchAmmr = new byte[AmProtocol.AM_AMMR_HDR_SIZE + AmProtocol.AM_MAX_MEASURE_BATCH * 12];
+    private final long[] scratchMeasureRecs = new long[3 * AmProtocol.AM_MAX_MEASURE_BATCH];
 
     /* Unboxed O(1) per-node tracking tables. */
     private final AmProtocol.LongObjMap<ScrollTrack> scrollTracks = new AmProtocol.LongObjMap<ScrollTrack>(8);
@@ -237,6 +239,9 @@ public final class AlienTouchHost implements AutoCloseable {
                                          long timestampMs, long arg0,
                                          int arg1, int arg2, int arg3, int arg4,
                                          long auxSeq, String optUtf8Text) {
+        if (optUtf8Text != null && optUtf8Text.length() > AmProtocol.AM_STR_MAX_BYTES) {
+            throw new IllegalArgumentException("AMEV string payload exceeds 65535 bytes");
+        }
         byte[] strBytes = (optUtf8Text == null || optUtf8Text.isEmpty()) ? null : AmProtocol.encodeUtf8(optUtf8Text);
         int len = AmProtocol.encodeSingleEventInto(scratchAmev, viewEpoch, lastFrameSeq, flags, kind,
             targetNodeId, handlerId, timestampMs, arg0, arg1, arg2, arg3, arg4, auxSeq, strBytes);
@@ -1023,49 +1028,24 @@ public final class AlienTouchHost implements AutoCloseable {
         if (ammq == null || ammqLen < AmProtocol.AM_AMMQ_HDR_SIZE || ammqLen > ammq.length) {
             throw new IllegalArgumentException("Truncated AMMQ header");
         }
-        if (AmProtocol.rdI32(ammq, 0) != AmProtocol.AM_MAGIC_AMMQ) throw new IllegalArgumentException("Bad AMMQ magic");
-        int version = AmProtocol.rdU16(ammq, 4), round = AmProtocol.rdU16(ammq, 6);
-        long pendingToken = AmProtocol.rdI64(ammq, 8);
-        long envGen = AmProtocol.rdU32(ammq, 16), reqCountLong = AmProtocol.rdU32(ammq, 20);
-        if (version != AmProtocol.AM_PROTO_VERSION || reqCountLong > AmProtocol.AM_MAX_MEASURE_BATCH) {
-            throw new IllegalArgumentException("Invalid AMMQ header fields");
+        /* am_and_s_ammq validates the whole AMMQ (header, token/round, env gen, records, UTF-8, trailing bytes),
+         * writes the AMMR header + req ids, and unpacks each record into 3 words of scratchMeasureRecs. */
+        int n = AlienJniBridge.leafCall(AlienJniBridge.LEAF_AMMQ, ammq, ammqLen, scratchAmmr, scratchMeasureRecs,
+            expectedToken, expectedRound, expectedMeasureEnvGen, hostMeasureEnvGen);
+        if (n == -5) {
+            throw new MeasureEnvMismatchException("AMMQ measureEnvGen mismatch (want " + expectedMeasureEnvGen + ")");
         }
-        if (pendingToken != expectedToken || round != expectedRound) {
-            throw new IllegalArgumentException("AMMQ token/round mismatch");
+        if (n < 0) throw new IllegalArgumentException("Malformed AMMQ payload (reason " + (-n) + ")");
+        for (int i = 0; i < n; i++) {
+            long a = scratchMeasureRecs[3 * i], b = scratchMeasureRecs[3 * i + 1], c = scratchMeasureRecs[3 * i + 2];
+            int textOff = (int) (a >>> 32), textLen = (int) (b >>> 48);
+            AlienViewBackend.MeasuredSize sz = backend.measureText((int) (b & 0xFFFF), (int) ((b >>> 16) & 0xFFFF),
+                (int) c, (int) (c >>> 32), (int) ((b >>> 32) & 0xFFFF),
+                new String(ammq, textOff, textLen, StandardCharsets.UTF_8));
+            AmProtocol.wrI32(scratchAmmr, AmProtocol.AM_AMMR_HDR_SIZE + 12 * i + 4, Math.max(0, sz.wQ4));
+            AmProtocol.wrI32(scratchAmmr, AmProtocol.AM_AMMR_HDR_SIZE + 12 * i + 8, Math.max(0, sz.hQ4));
         }
-        if (envGen != expectedMeasureEnvGen || hostMeasureEnvGen > expectedMeasureEnvGen) {
-            throw new MeasureEnvMismatchException("AMMQ measureEnvGen mismatch: got " + envGen + " expected " + expectedMeasureEnvGen);
-        }
-        int reqCount = (int) reqCountLong;
-        int outLen = AmProtocol.AM_AMMR_HDR_SIZE + reqCount * 12;
-        if (scratchAmmr.length < outLen) scratchAmmr = new byte[Math.max(outLen, scratchAmmr.length * 2)];
-        byte[] ammr = scratchAmmr;
-        AmProtocol.wrU32(ammr, 0, AmProtocol.AM_MAGIC_AMMR & 0xFFFFFFFFL);
-        AmProtocol.wrU16(ammr, 4, AmProtocol.AM_PROTO_VERSION);
-        AmProtocol.wrU16(ammr, 6, round);
-        AmProtocol.wrI64(ammr, 8, pendingToken);
-        AmProtocol.wrU32(ammr, 16, envGen);
-        AmProtocol.wrU32(ammr, 20, reqCount);
-
-        int pos = AmProtocol.AM_AMMQ_HDR_SIZE, outPos = AmProtocol.AM_AMMR_HDR_SIZE;
-        for (int i = 0; i < reqCount; i++) {
-            if (pos > ammqLen - 20) throw new IllegalArgumentException("Truncated AMMQ record");
-            long reqId = AmProtocol.rdU32(ammq, pos);
-            int fontId = AmProtocol.rdU16(ammq, pos + 4), fontWeight = AmProtocol.rdU16(ammq, pos + 6);
-            int fontSizeQ4 = AmProtocol.rdI32(ammq, pos + 8), maxWQ4 = AmProtocol.rdI32(ammq, pos + 12);
-            int maxLines = AmProtocol.rdU16(ammq, pos + 16), textLen = AmProtocol.rdU16(ammq, pos + 18);
-            pos += 20;
-            if (pos > ammqLen - textLen) throw new IllegalArgumentException("Truncated AMMQ text bytes");
-            String text = AmProtocol.decodeUtf8Strict(ammq, pos, textLen);
-            pos += textLen;
-            AlienViewBackend.MeasuredSize sz = backend.measureText(fontId, fontWeight, fontSizeQ4, maxWQ4, maxLines, text);
-            AmProtocol.wrU32(ammr, outPos, reqId);
-            AmProtocol.wrI32(ammr, outPos + 4, Math.max(0, sz.wQ4));
-            AmProtocol.wrI32(ammr, outPos + 8, Math.max(0, sz.hQ4));
-            outPos += 12;
-        }
-        if (pos != ammqLen) throw new IllegalArgumentException("Trailing bytes in AMMQ payload");
-        return outLen;
+        return AmProtocol.AM_AMMR_HDR_SIZE + 12 * n;
     }
 
     public static byte[] encodeSingleEvent(long viewEpoch, long lastFrameSeq, int flags,

@@ -1,6 +1,6 @@
 package com.alien.touch;
 
-/** Pure Wave 3 gesture classifier for LONG_PRESS (3), SWIPE (11), and REFRESH (12). */
+/** Wave 3 gesture classifier for LONG_PRESS (3), SWIPE (11), and REFRESH (12); thresholds run in am_and_s_gesture. */
 public final class AlienGestureClassifier {
 
     public static final long LONG_PRESS_MIN_MS      = 500L;
@@ -34,6 +34,7 @@ public final class AlienGestureClassifier {
     }
 
     public enum Kind { LONG_PRESS, SWIPE, REFRESH, NONE }
+    private static final Kind[] KINDS = Kind.values();
     public enum NativeScrollAxis { NONE, VERTICAL, HORIZONTAL }
 
     public static final class Result {
@@ -59,76 +60,43 @@ public final class AlienGestureClassifier {
                                   Binding refreshBinding, NativeScrollAxis scrollAxisOwner,
                                   long logicalScrollYQ4, boolean refreshOutstanding, boolean scrollClaimed) {
         if (samples == null || samples.length == 0 || scrollClaimed || samples[0] == null) return Result.NONE;
-        Sample down = samples[0];
-        long prevTs = down.timestampMs;
+        long lp = eligibleNode(longPressBinding), sw = eligibleNode(swipeBinding), rf = eligibleNode(refreshBinding);
+        if (lp == 0L && sw == 0L && rf == 0L) return Result.NONE;
+        /* Reject a broken trace (null, cancelled, foreign pointer, early release, time going back) at its first bad
+         * sample, before any O(n) allocation; am_and_s_gesture re-checks every invariant. */
+        for (int i = 0, p = samples[0].pointerId; i < samples.length; i++) {
+            Sample s = samples[i];
+            if (s == null || s.cancelled || s.pointerId != p || (i < samples.length - 1 && s.release)
+                    || (i > 0 && s.timestampMs < samples[i - 1].timestampMs)) return Result.NONE;
+        }
+        /* Packed [x, y, ts, pointer | release << 32 | cancelled << 33] samples for am_and_s_gesture. */
+        long[] packed = new long[samples.length * 4], out = new long[6];
         for (int i = 0; i < samples.length; i++) {
             Sample s = samples[i];
-            if (s == null || s.cancelled || s.pointerId != down.pointerId
-                    || (i < samples.length - 1 && s.release) || s.timestampMs < prevTs) {
-                return Result.NONE;
-            }
-            prevTs = s.timestampMs;
+            packed[4 * i] = s.xQ4; packed[4 * i + 1] = s.yQ4; packed[4 * i + 2] = s.timestampMs;
+            packed[4 * i + 3] = (s.pointerId & 0xFFFFFFFFL) | (s.release ? 1L << 32 : 0L)
+                | (s.cancelled ? 1L << 33 : 0L);
         }
-        Sample last = samples[samples.length - 1];
-        long elapsed = last.timestampMs - down.timestampMs;
-        long dx = last.xQ4 - down.xQ4, dy = last.yQ4 - down.yQ4;
-        if (elapsed < 0L || subOverflows(last.xQ4, down.xQ4, dx) || subOverflows(last.yQ4, down.yQ4, dy)
-                || !inQ4Range(dx) || !inQ4Range(dy)) {
-            return Result.NONE;
-        }
-        long adx = Math.abs(dx), ady = Math.abs(dy), a = Math.max(adx, ady), b = Math.min(adx, ady);
-
-        if (elapsed >= LONG_PRESS_MIN_MS && longPressBinding != null && longPressBinding.isEligible()
-                && allWithinSquare(samples, down.xQ4, down.yQ4, LONG_PRESS_MAX_MOVE_Q4)) {
-            return new Result(Kind.LONG_PRESS, longPressBinding.nodeId, 0, 0L, 0L, elapsed);
-        }
-        if (!last.release) return Result.NONE;
-        if (refreshBinding != null && refreshBinding.isEligible() && !refreshOutstanding
-                && logicalScrollYQ4 == 0L && dy >= REFRESH_MIN_PX_Q4 && dy <= AmProtocol.AM_Q4_COORD_MAX && dy >= 2L * adx) {
-            return new Result(Kind.REFRESH, refreshBinding.nodeId, 0, dy, 0L, elapsed);
-        }
-        if (swipeBinding != null && swipeBinding.isEligible()
-                && elapsed >= 1L && elapsed <= SWIPE_MAX_MS && a >= SWIPE_MIN_PX_Q4 && a >= 2L * b) {
-            int dir = dominantDirection(dx, dy);
-            if ((scrollAxisOwner == NativeScrollAxis.VERTICAL && (dir == 3 || dir == 4))
-                    || (scrollAxisOwner == NativeScrollAxis.HORIZONTAL && (dir == 1 || dir == 2))) {
-                return Result.NONE;
-            }
-            return new Result(Kind.SWIPE, swipeBinding.nodeId, dir, dx, dy, elapsed);
-        }
-        return Result.NONE;
+        int k = (int) AlienJniBridge.leafCall(AlienJniBridge.LEAF_GESTURE, packed, 0, packed.length, out, null,
+            lp, sw, rf, scrollAxisOwner == null ? 0 : scrollAxisOwner.ordinal(),
+            logicalScrollYQ4, refreshOutstanding ? 1 : 0);
+        return (k < 0 || k >= 3) ? Result.NONE
+            : new Result(KINDS[k], out[1], (int) out[2], out[3], out[4], out[5]);
     }
 
-    private static boolean subOverflows(long a, long b, long diff) { return ((a ^ b) & (a ^ diff)) < 0L; }
-    private static boolean inQ4Range(long v) { return v >= AmProtocol.AM_Q4_COORD_MIN && v <= AmProtocol.AM_Q4_COORD_MAX; }
-
-    private static boolean allWithinSquare(Sample[] samples, long baseX, long baseY, int maxMoveQ4) {
-        for (Sample s : samples) {
-            long dx = s.xQ4 - baseX, dy = s.yQ4 - baseY;
-            if (subOverflows(s.xQ4, baseX, dx) || subOverflows(s.yQ4, baseY, dy)
-                    || !inQ4Range(dx) || !inQ4Range(dy) || Math.max(Math.abs(dx), Math.abs(dy)) > maxMoveQ4) {
-                return false;
-            }
-        }
-        return true;
-    }
+    private static long eligibleNode(Binding b) { return (b != null && b.isEligible()) ? b.nodeId : 0L; }
 
     public static int dominantDirection(long dx, long dy) {
-        long negAdx = dx > 0L ? -dx : dx, negAdy = dy > 0L ? -dy : dy;
-        return (negAdx < negAdy) ? (dx < 0L ? 1 : 2) : (dy < 0L ? 3 : 4);
+        return (int) AlienJniBridge.leaf(AlienJniBridge.LEAF_SWIPE_DIR, dx, dy);
     }
 
     public static boolean isSwipeRecordValid(long dxQ4, long dyQ4, int direction, long elapsedMs) {
-        if (direction < 1 || direction > 4 || elapsedMs < 1L || elapsedMs > SWIPE_MAX_MS
-                || !inQ4Range(dxQ4) || !inQ4Range(dyQ4)) {
-            return false;
-        }
-        long adx = Math.abs(dxQ4), ady = Math.abs(dyQ4), a = Math.max(adx, ady), b = Math.min(adx, ady);
-        return a >= SWIPE_MIN_PX_Q4 && a >= 2L * b && dominantDirection(dxQ4, dyQ4) == direction;
+        return AlienJniBridge.leaf(AlienJniBridge.LEAF_SWIPE_OK, dxQ4, dyQ4, direction, elapsedMs,
+            0L, 0L, 0L) != 0L;
     }
 
     public static boolean isRefreshRecordValid(long pullQ4) {
-        return pullQ4 >= REFRESH_MIN_PX_Q4 && pullQ4 <= AmProtocol.AM_Q4_COORD_MAX;
+        return AlienJniBridge.leaf(AlienJniBridge.LEAF_REFRESH_OK, pullQ4, 0L) != 0L;
     }
 
     public static Result accessibilityRefresh(Binding refreshBinding) {
