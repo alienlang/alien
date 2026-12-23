@@ -260,6 +260,32 @@
     (and (u/w3x2? w)
          (fx> (fxand (fxand (fxshr 23544 (fxand w 15)) (fxshr 23544 (fxand (fxshr w 24) 15))) 1) 0)))
 
+  ;; Caller-bound table variant of cd/fold-same-w2 (eliminates repeated table loads in 3x2B scans).
+  (defmacro fold-same-w2-with (t2 w)
+    `(let ((w# ,w))
+       (or (fx> (fxand (fxshr 4286585856 (fxand w# 31)) 1) 0)
+           (fx= (byte ,t2 (fxor (fxand (fxshr w# 3) 2016) (fxand w# 31))) 36))))
+
+  ;; Caller-bound table variant of cd/fold-same-w3 (eliminates repeated table loads in 2x3B scans).
+  (defmacro fold-same-w3-with (i3 l3 w)
+    `(let ((w# ,w))
+       (or (fx> (fxand (fxshr 23544 (fxand w# 15)) 1) 0)
+           (let ((r# (byte ,i3 (fxor (fxand (fxshr w# 4) 1008) (fxand w# 15)))))
+             (or (fx= r# 35) (fx= (byte ,l3 (fxor (fxshl (fx- r# 36) 6) (fxand (fxshr w# 16) 63))) 36))))))
+
+  ;; Caller-bound table variant of cd/upper-same-w2 (exact 4286584832 lead mask matching unicode_data_case).
+  (defmacro upper-same-w2-with (t2 w)
+    `(let ((w# ,w))
+       (or (fx> (fxand (fxshr 4286584832 (fxand w# 31)) 1) 0)
+           (fx= (byte ,t2 (fxor (fxand (fxshr w# 3) 2016) (fxand w# 31))) 36))))
+
+  ;; Caller-bound table variant of cd/upper-same-w3 (eliminates repeated table loads in 2x3B scans).
+  (defmacro upper-same-w3-with (i3 l3 w)
+    `(let ((w# ,w))
+       (or (fx> (fxand (fxshr 23544 (fxand w# 15)) 1) 0)
+           (let ((r# (byte ,i3 (fxor (fxand (fxshr w# 4) 1008) (fxand w# 15)))))
+             (or (fx= r# 35) (fx= (byte ,l3 (fxor (fxshl (fx- r# 36) 6) (fxand (fxshr w# 16) 63))) 36))))))
+
   ;; Unchanged-run scanner for full case folding (op 3) directly on raw UTF-8 via 7-byte SWAR and 6-byte word checks.
   (def- skip-fold ((s str) (n i64) (i i64)) -> i64
     (if (fx> (fx+ i 7) n)
@@ -282,34 +308,36 @@
                       (chg (ascii-lo-mask7 (fxand w (fx- (fxshr hb 7) 1)))))
                  (if (fx= chg 0) (skip-fold s n (fx+ i (fxshr (i64-ctz hi) 3))) (fx+ i (fxshr (i64-ctz chg) 3)))))))
           ((u/w2? w)
-           (if (cd/fold-same-w2 w)
-             (let ((h1 (fxshr w 16)))
-               (cond
-                 ((and (u/w2? h1) (cd/fold-same-w2 h1))
-                  (let ((h2 (fxshr w 32)))
+           (let ((t2 (cd/fold-same-t2)))
+             (if (fold-same-w2-with t2 w)
+               (let ((h1 (fxshr w 16)))
+                 (cond
+                   ((and (u/w2? h1) (fold-same-w2-with t2 h1))
+                    (let ((h2 (fxshr w 32)))
+                      (cond
+                        ((and (u/w2? h2) (fold-same-w2-with t2 h2)) (skip-fold s n (fx+ i 6)))
+                        ((fx= (fxand h2 128) 0)
+                         (if (ascii-is-upper? (fxand h2 255)) (fx+ i 4) (skip-fold s n (fx+ i 5))))
+                        (t (skip-fold s n (fx+ i 4))))))
+                   ((fx= (fxand h1 128) 0)
                     (cond
-                      ((and (u/w2? h2) (cd/fold-same-w2 h2)) (skip-fold s n (fx+ i 6)))
-                      ((fx= (fxand h2 128) 0)
-                       (if (ascii-is-upper? (fxand h2 255)) (fx+ i 4) (skip-fold s n (fx+ i 5))))
-                      (t (skip-fold s n (fx+ i 4))))))
-                 ((fx= (fxand h1 128) 0)
-                  (cond
-                    ((ascii-is-upper? (fxand h1 255)) (fx+ i 2))
-                    ((and (fx= (fxand h1 32768) 0) (not (ascii-is-upper? (fxand (fxshr h1 8) 255))))
-                     (skip-fold s n (fx+ i 4)))
-                    (t (skip-fold s n (fx+ i 3)))))
-                 (t (skip-fold s n (fx+ i 2)))))
-             i))
+                      ((ascii-is-upper? (fxand h1 255)) (fx+ i 2))
+                      ((and (fx= (fxand h1 32768) 0) (not (ascii-is-upper? (fxand (fxshr h1 8) 255))))
+                       (skip-fold s n (fx+ i 4)))
+                      (t (skip-fold s n (fx+ i 3)))))
+                   (t (skip-fold s n (fx+ i 2)))))
+               i)))
           ((u/w3? w)
-           (cond
-             ((w3x2-case-clean? w) (skip-fold s n (fx+ i 6)))
-             ((cd/fold-same-w3 w)
-              (let ((h3 (fxshr w 24)))
-                (cond
-                  ((and (u/w3? h3) (cd/fold-same-w3 h3)) (skip-fold s n (fx+ i 6)))
-                  ((and (fx= (fxand h3 128) 0) (not (ascii-is-upper? (fxand h3 255)))) (skip-fold s n (fx+ i 4)))
-                  (t (skip-fold s n (fx+ i 3))))))
-             (t i)))
+           (if (w3x2-case-clean? w)
+             (skip-fold s n (fx+ i 6))
+             (let ((i3 (cd/fold-same-i3)) (l3 (cd/fold-same-l3)))
+               (if (fold-same-w3-with i3 l3 w)
+                 (let ((h3 (fxshr w 24)))
+                   (cond
+                     ((and (u/w3? h3) (fold-same-w3-with i3 l3 h3)) (skip-fold s n (fx+ i 6)))
+                     ((and (fx= (fxand h3 128) 0) (not (ascii-is-upper? (fxand h3 255)))) (skip-fold s n (fx+ i 4)))
+                     (t (skip-fold s n (fx+ i 3)))))
+                 i))))
           ((and (u/w4? w) (cd/fold-same-w4 w)) (skip-fold s n (fx+ i 4)))
           ((same4? s n 3 i) (skip-fold s n (fx+ i 4)))
           (t i)))))
@@ -383,34 +411,36 @@
                       (chg (ascii-up-mask7 (fxand w (fx- (fxshr hb 7) 1)))))
                  (if (fx= chg 0) (skip-up s n (fx+ i (fxshr (i64-ctz hi) 3))) (fx+ i (fxshr (i64-ctz chg) 3)))))))
           ((u/w2? w)
-           (if (cd/upper-same-w2 w)
-             (let ((h1 (fxshr w 16)))
-               (cond
-                 ((and (u/w2? h1) (cd/upper-same-w2 h1))
-                  (let ((h2 (fxshr w 32)))
+           (let ((t2 (cd/upper-same-t2)))
+             (if (upper-same-w2-with t2 w)
+               (let ((h1 (fxshr w 16)))
+                 (cond
+                   ((and (u/w2? h1) (upper-same-w2-with t2 h1))
+                    (let ((h2 (fxshr w 32)))
+                      (cond
+                        ((and (u/w2? h2) (upper-same-w2-with t2 h2)) (skip-up s n (fx+ i 6)))
+                        ((fx= (fxand h2 128) 0)
+                         (if (ascii-is-lower? (fxand h2 255)) (fx+ i 4) (skip-up s n (fx+ i 5))))
+                        (t (skip-up s n (fx+ i 4))))))
+                   ((fx= (fxand h1 128) 0)
                     (cond
-                      ((and (u/w2? h2) (cd/upper-same-w2 h2)) (skip-up s n (fx+ i 6)))
-                      ((fx= (fxand h2 128) 0)
-                       (if (ascii-is-lower? (fxand h2 255)) (fx+ i 4) (skip-up s n (fx+ i 5))))
-                      (t (skip-up s n (fx+ i 4))))))
-                 ((fx= (fxand h1 128) 0)
-                  (cond
-                    ((ascii-is-lower? (fxand h1 255)) (fx+ i 2))
-                    ((and (fx= (fxand h1 32768) 0) (not (ascii-is-lower? (fxand (fxshr h1 8) 255))))
-                     (skip-up s n (fx+ i 4)))
-                    (t (skip-up s n (fx+ i 3)))))
-                 (t (skip-up s n (fx+ i 2)))))
-             i))
+                      ((ascii-is-lower? (fxand h1 255)) (fx+ i 2))
+                      ((and (fx= (fxand h1 32768) 0) (not (ascii-is-lower? (fxand (fxshr h1 8) 255))))
+                       (skip-up s n (fx+ i 4)))
+                      (t (skip-up s n (fx+ i 3)))))
+                   (t (skip-up s n (fx+ i 2)))))
+               i)))
           ((u/w3? w)
-           (cond
-             ((w3x2-case-clean? w) (skip-up s n (fx+ i 6)))
-             ((cd/upper-same-w3 w)
-              (let ((h3 (fxshr w 24)))
-                (cond
-                  ((and (u/w3? h3) (cd/upper-same-w3 h3)) (skip-up s n (fx+ i 6)))
-                  ((and (fx= (fxand h3 128) 0) (not (ascii-is-lower? (fxand h3 255)))) (skip-up s n (fx+ i 4)))
-                  (t (skip-up s n (fx+ i 3))))))
-             (t i)))
+           (if (w3x2-case-clean? w)
+             (skip-up s n (fx+ i 6))
+             (let ((i3 (cd/upper-same-i3)) (l3 (cd/upper-same-l3)))
+               (if (upper-same-w3-with i3 l3 w)
+                 (let ((h3 (fxshr w 24)))
+                   (cond
+                     ((and (u/w3? h3) (upper-same-w3-with i3 l3 h3)) (skip-up s n (fx+ i 6)))
+                     ((and (fx= (fxand h3 128) 0) (not (ascii-is-lower? (fxand h3 255)))) (skip-up s n (fx+ i 4)))
+                     (t (skip-up s n (fx+ i 3)))))
+                 i))))
           ((and (u/w4? w) (cd/upper-same-w4 w)) (skip-up s n (fx+ i 4)))
           ((same4? s n 1 i) (skip-up s n (fx+ i 4)))
           (t i)))))
@@ -454,35 +484,43 @@
        (fx- cp 8))
       (t -1)))
 
-  ;; Tight 8-byte u64 SWAR ASCII downcasing loop directly into out (1 8-byte store per 8 B instead of 3-store u56);
-  ;; returns out (exact 1:1 byte growth; cleared to length 0 on 64 MiB limit).
-  (def- ascii-map7-lo ((s str) (n i64) (j i64) (olen i64) (out !strbuf)) -> !strbuf
-    (if (fx> (fx+ j 8) n)
+  ;; Bound j + rem to n so 1:1 byte-length streaming loops enforce the 64 MiB limit with 0 per-step checks and 0 LICM spills.
+  (defmacro run-lim (n j olen)
+    `(let ((rem# (fx- (u/max-bytes) ,olen)))
+       (if (fx<= (fx- ,n ,j) rem#) ,n (fx+ ,j rem#))))
+
+  ;; Caller-bound table lookup for 2-byte upper-or-id (eliminates repeated cd/upper2 and cd/upper-same-t2 loads in up-run).
+  (defmacro upper2-or-id-with (tbl t2 w)
+    `(let* ((w# ,w)
+            (p# (fxshl (fxor (fxand (fxshr w# 3) 2016) (fxand w# 31)) 1))
+            (u# (bytes-u16-at ,tbl p#)))
+       (cond ((not (fx= (fxand u# 255) 35)) u#)
+             ((upper-same-w2-with ,t2 w#) (fxand w# 65535))
+             (t -1))))
+
+  ;; Tight 8-byte u64 SWAR ASCII downcasing loop directly into out (4 params, 0 LICM spills; caller caps lim for 64 MiB limit).
+  (def- ascii-map7-lo ((s str) (lim i64) (j i64) (out !strbuf)) -> !strbuf
+    (if (fx> (fx+ j 8) lim)
       out
       (let ((w (bytes-u64-at s j)))
         (if (u64= (u64-and w (u64-hi8)) 0)
-          (if (fx> (fx+ olen 8) (u/max-bytes))
-            (strbuf-clear! out)
-            (let ((m (ascii-lo-mask8 w)))
-              (ascii-map7-lo s n (fx+ j 8) (fx+ olen 8) (strbuf-push-u64! out (u64-xor w (u64-shr m 2))))))
+          (let ((m (ascii-lo-mask8 w)))
+            (ascii-map7-lo s lim (fx+ j 8) (strbuf-push-u64! out (u64-xor w (u64-shr m 2)))))
           out))))
 
-  ;; Tight 8-byte u64 SWAR ASCII upcasing loop directly into out (1 8-byte store per 8 B instead of 3-store u56);
-  ;; returns out (exact 1:1 byte growth; cleared to length 0 on 64 MiB limit).
-  (def- ascii-map7-up ((s str) (n i64) (j i64) (olen i64) (out !strbuf)) -> !strbuf
-    (if (fx> (fx+ j 8) n)
+  ;; Tight 8-byte u64 SWAR ASCII upcasing loop directly into out (4 params, 0 LICM spills; caller caps lim for 64 MiB limit).
+  (def- ascii-map7-up ((s str) (lim i64) (j i64) (out !strbuf)) -> !strbuf
+    (if (fx> (fx+ j 8) lim)
       out
       (let ((w (bytes-u64-at s j)))
         (if (u64= (u64-and w (u64-hi8)) 0)
-          (if (fx> (fx+ olen 8) (u/max-bytes))
-            (strbuf-clear! out)
-            (let ((m (ascii-up-mask8 w)))
-              (ascii-map7-up s n (fx+ j 8) (fx+ olen 8) (strbuf-push-u64! out (u64-xor w (u64-shr m 2))))))
+          (let ((m (ascii-up-mask8 w)))
+            (ascii-map7-up s lim (fx+ j 8) (strbuf-push-u64! out (u64-xor w (u64-shr m 2)))))
           out))))
 
-  ;; Tight loop mapping consecutive 2-byte UTF-8 pairs for full case folding using constant (cd/fold2).
-  (def- cf-run2-fold ((s str) (n i64) (j i64) (olen i64) (out !strbuf)) -> !strbuf
-    (if (fx> (fx+ j 4) n)
+  ;; Tight loop mapping consecutive 2-byte UTF-8 pairs for full case folding (4 params, 0 LICM spills; caller caps lim).
+  (def- cf-run2-fold ((s str) (lim i64) (j i64) (out !strbuf)) -> !strbuf
+    (if (fx> (fx+ j 4) lim)
       out
       (let ((w (bytes-u32-at s j)))
         (if (u/w2? w)
@@ -490,23 +528,17 @@
             (if (fx< u0 0)
               out
               (let ((h (fxshr w 16)))
-                (cond
-                  ((u/w2? h)
-                   (let ((u1 (fold2-u16 h)))
-                     (cond
-                       ((fx>= u1 0)
-                        (if (fx> (fx+ olen 4) (u/max-bytes))
-                          (strbuf-clear! out)
-                          (cf-run2-fold s n (fx+ j 4) (fx+ olen 4) (strbuf-push-u32! out (fxor u0 (fxshl u1 16))))))
-                       ((fx> (fx+ olen 2) (u/max-bytes)) (strbuf-clear! out))
-                       (t (strbuf-push-u16! out u0)))))
-                  ((fx> (fx+ olen 2) (u/max-bytes)) (strbuf-clear! out))
-                  (t (strbuf-push-u16! out u0))))))
+                (if (u/w2? h)
+                  (let ((u1 (fold2-u16 h)))
+                    (if (fx>= u1 0)
+                      (cf-run2-fold s lim (fx+ j 4) (strbuf-push-u32! out (fxor u0 (fxshl u1 16))))
+                      (strbuf-push-u16! out u0)))
+                  (strbuf-push-u16! out u0)))))
           out))))
 
-  ;; Tight loop mapping consecutive 2-byte UTF-8 pairs for full lowercasing using constant (cd/lower2).
-  (def- cf-run2-lower ((s str) (n i64) (j i64) (olen i64) (out !strbuf)) -> !strbuf
-    (if (fx> (fx+ j 4) n)
+  ;; Tight loop mapping consecutive 2-byte UTF-8 pairs for full lowercasing (4 params, 0 LICM spills; caller caps lim).
+  (def- cf-run2-lower ((s str) (lim i64) (j i64) (out !strbuf)) -> !strbuf
+    (if (fx> (fx+ j 4) lim)
       out
       (let ((w (bytes-u32-at s j)))
         (if (u/w2? w)
@@ -514,18 +546,12 @@
             (if (fx< u0 0)
               out
               (let ((h (fxshr w 16)))
-                (cond
-                  ((u/w2? h)
-                   (let ((u1 (lower2-u16 h)))
-                     (cond
-                       ((fx>= u1 0)
-                        (if (fx> (fx+ olen 4) (u/max-bytes))
-                          (strbuf-clear! out)
-                          (cf-run2-lower s n (fx+ j 4) (fx+ olen 4) (strbuf-push-u32! out (fxor u0 (fxshl u1 16))))))
-                       ((fx> (fx+ olen 2) (u/max-bytes)) (strbuf-clear! out))
-                       (t (strbuf-push-u16! out u0)))))
-                  ((fx> (fx+ olen 2) (u/max-bytes)) (strbuf-clear! out))
-                  (t (strbuf-push-u16! out u0))))))
+                (if (u/w2? h)
+                  (let ((u1 (lower2-u16 h)))
+                    (if (fx>= u1 0)
+                      (cf-run2-lower s lim (fx+ j 4) (strbuf-push-u32! out (fxor u0 (fxshl u1 16))))
+                      (strbuf-push-u16! out u0)))
+                  (strbuf-push-u16! out u0)))))
           out))))
 
   ;; Active single-pass loop for full lowercasing (op 0) and full case folding (op 3) directly on raw UTF-8
@@ -552,11 +578,9 @@
                           ((fx= gap 4) (strbuf-push-u32! out (bytes-u32-at s copied)))
                           (t (strbuf-push-slice! out s copied j)))))))
                (if is8
-                 (let* (((o2 !strbuf) (ascii-map7-lo s n j base o0)) (nlen2 (strbuf-len o2)))
-                   (if (fx= nlen2 0)
-                     (res/Err (u/limit-error))
-                     (let ((j2 (fx+ j (fx- nlen2 base))))
-                       (cf-loop s n op j2 j2 nlen2 o2))))
+                 (let* (((o2 !strbuf) (ascii-map7-lo s (run-lim n j base) j o0)) (nlen2 (strbuf-len o2))
+                        (j2 (fx+ j (fx- nlen2 base))))
+                   (cf-loop s n op j2 j2 nlen2 o2))
                  (cf-loop s n op (fx+ j 1) (fx+ j 1) (fx+ base 1) (strbuf-push-byte! o0 (fx+ (byte s j) 32))))))))
         (t
          (let* ((w (if (fx<= (fx+ j 4) n) (bytes-u32-at s j) 0))
@@ -590,12 +614,11 @@
                    (if (fx< u1 0)
                      (cf-loop s n op (fx+ j 2) (fx+ j 2) nlen (strbuf-push-u16! o0 u0))
                      (let* (((o1 !strbuf) (strbuf-push-u32! o0 (fxor u0 (fxshl u1 16))))
-                            ((o2 !strbuf) (if (fx= op 3) (cf-run2-fold s n (fx+ j 4) nlen o1) (cf-run2-lower s n (fx+ j 4) nlen o1)))
-                            (nlen2 (strbuf-len o2)))
-                       (if (fx= nlen2 0)
-                         (res/Err (u/limit-error))
-                         (let ((j2 (fx+ (fx+ j 4) (fx- nlen2 nlen))))
-                           (cf-loop s n op j2 j2 nlen2 o2))))))))
+                            (lim2 (run-lim n (fx+ j 4) nlen))
+                            ((o2 !strbuf) (if (fx= op 3) (cf-run2-fold s lim2 (fx+ j 4) o1) (cf-run2-lower s lim2 (fx+ j 4) o1)))
+                            (nlen2 (strbuf-len o2))
+                            (j2 (fx+ (fx+ j 4) (fx- nlen2 nlen))))
+                       (cf-loop s n op j2 j2 nlen2 o2))))))
              (let ((d (u/dec s j n)))
                (if (fx< d 0)
                  (res/Err (cat "unicode: invalid UTF-8 at byte " (str j)))
@@ -649,80 +672,81 @@
        (fx+ cp 8))
       (t -1)))
 
-  ;; Streaming active uppercasing loop over mixed 2-byte, ASCII, ß->SS, and 3-byte fast-up3 runs directly into out
-  ;; using constant (cd/upper2) (exact 1:1 byte growth; returns out, cleared to 0 on 64 MiB limit).
-  (def- up-run ((s str) (n i64) (j i64) (olen i64) (out !strbuf)) -> !strbuf
-    (if (fx> (fx+ j 4) n)
+  ;; 7-byte (bytes-u56-at) streaming active uppercasing loop over mixed 3x2-byte, 8/7/4-byte ASCII, ß->SS, and 3-byte
+  ;; fast-up3 runs directly into out (4 params, 0 per-step max-bytes checks; caller bounds lim for exact 64 MiB limit).
+  (def- up-run ((s str) (lim i64) (j i64) (out !strbuf)) -> !strbuf
+    (if (fx> (fx+ j 7) lim)
       out
-      (let ((w (bytes-u32-at s j)))
+      (let ((w (bytes-u56-at s j)))
         (cond
           ((u/w2? w)
-           (let ((u0 (upper2-or-id w)))
+           (let* ((tbl (cd/upper2)) (t2 (cd/upper-same-t2)) (u0 (upper2-or-id-with tbl t2 w)))
              (cond
                ((fx>= u0 0)
-                (let ((h (fxshr w 16)))
+                (let ((h1 (fxshr w 16)))
                   (cond
-                    ((u/w2? h)
-                     (let ((u1 (upper2-or-id h)))
+                    ((u/w2? h1)
+                     (let ((u1 (upper2-or-id-with tbl t2 h1)))
                        (cond
-                         ((fx< u1 0)
-                          (if (fx> (fx+ olen 2) (u/max-bytes)) (strbuf-clear! out) (up-run s n (fx+ j 2) (fx+ olen 2) (strbuf-push-u16! out u0))))
-                         ((and (fx= u0 (fxand w 65535)) (fx= u1 h)) out)
-                         ((fx> (fx+ olen 4) (u/max-bytes)) (strbuf-clear! out))
-                         (t (up-run s n (fx+ j 4) (fx+ olen 4) (strbuf-push-u32! out (fxor u0 (fxshl u1 16))))))))
-                    ((fx= (fxand h 128) 0)
-                     (let ((b2 (ascii-up-byte (fxand h 255))))
-                       (cond
-                         ((fx= (fxand h 32768) 0)
-                          (if (fx> (fx+ olen 4) (u/max-bytes))
-                            (strbuf-clear! out)
-                            (let ((b3 (ascii-up-byte (fxshr h 8))))
-                              (up-run s n (fx+ j 4) (fx+ olen 4)
-                                (strbuf-push-u32! out (fxor u0 (fxor (fxshl b2 16) (fxshl b3 24))))))))
-                         ((fx> (fx+ olen 3) (u/max-bytes))
-                          (strbuf-clear! out))
+                         ((fx< u1 0) (up-run s lim (fx+ j 2) (strbuf-push-u16! out u0)))
                          (t
-                          (up-run s n (fx+ j 3) (fx+ olen 3) (strbuf-push-byte! (strbuf-push-u16! out u0) b2))))))
-                    ((fx> (fx+ olen 2) (u/max-bytes)) (strbuf-clear! out))
-                    (t (up-run s n (fx+ j 2) (fx+ olen 2) (strbuf-push-u16! out u0))))))
-               ((fx= (fxand w 65535) 40899)
-                (if (fx> (fx+ olen 2) (u/max-bytes))
-                  (strbuf-clear! out)
-                  (up-run s n (fx+ j 2) (fx+ olen 2) (strbuf-push-u16! out 21331))))
+                          (let ((h2 (fxshr w 32)))
+                            (cond
+                              ((u/w2? h2)
+                               (let ((u2 (upper2-or-id-with tbl t2 h2)))
+                                 (cond
+                                   ((fx< u2 0)
+                                    (if (and (fx= u0 (fxand w 65535)) (fx= u1 (fxand h1 65535)))
+                                      out
+                                      (up-run s lim (fx+ j 4) (strbuf-push-u32! out (fxor u0 (fxshl u1 16))))))
+                                   ((and (fx= u0 (fxand w 65535)) (fx= u1 (fxand h1 65535)) (fx= u2 (fxand h2 65535))) out)
+                                   (t
+                                    (up-run s lim (fx+ j 6)
+                                      (strbuf-push-u16! (strbuf-push-u32! out (fxor u0 (fxshl u1 16))) u2))))))
+                              ((fx= (fxand h2 128) 0)
+                               (let ((b4 (ascii-up-byte (fxand h2 255))))
+                                 (if (fx= (fxand h2 32768) 0)
+                                   (let ((b5 (ascii-up-byte (fxand (fxshr h2 8) 255))))
+                                     (up-run s lim (fx+ j 6)
+                                       (strbuf-push-u16! (strbuf-push-u32! out (fxor u0 (fxshl u1 16))) (fxor b4 (fxshl b5 8)))))
+                                   (up-run s lim (fx+ j 5)
+                                     (strbuf-push-byte! (strbuf-push-u32! out (fxor u0 (fxshl u1 16))) b4)))))
+                              ((and (fx= u0 (fxand w 65535)) (fx= u1 (fxand h1 65535))) out)
+                              (t (up-run s lim (fx+ j 4) (strbuf-push-u32! out (fxor u0 (fxshl u1 16)))))))))))
+                    ((fx= (fxand h1 128) 0)
+                     (let ((b2 (ascii-up-byte (fxand h1 255))))
+                       (if (fx= (fxand h1 32768) 0)
+                         (let ((b3 (ascii-up-byte (fxand (fxshr h1 8) 255))))
+                           (up-run s lim (fx+ j 4)
+                             (strbuf-push-u32! out (fxor u0 (fxor (fxshl b2 16) (fxshl b3 24))))))
+                         (up-run s lim (fx+ j 3) (strbuf-push-byte! (strbuf-push-u16! out u0) b2)))))
+                    (t (up-run s lim (fx+ j 2) (strbuf-push-u16! out u0))))))
+               ((fx= (fxand w 65535) 40899) (up-run s lim (fx+ j 2) (strbuf-push-u16! out 21331)))
                (t out))))
           ((fx= (fxand w 128) 0)
            (cond
-             ((and (fx<= (fx+ j 7) n) (fx= (fxand (bytes-u56-at s j) 36170086419038336) 0))
-              (if (fx> (fx+ olen 7) (u/max-bytes))
-                (strbuf-clear! out)
-                (let* ((w7 (bytes-u56-at s j)) (m (ascii-up-mask7 w7)))
-                  (up-run s n (fx+ j 7) (fx+ olen 7) (strbuf-push-u56! out (fxxor w7 (fxshr m 2)))))))
+             ((and (fx<= (fx+ j 8) lim) (u64= (u64-and (bytes-u64-at s j) (u64-hi8)) 0))
+              (let* ((w8 (bytes-u64-at s j)) (m (ascii-up-mask8 w8)))
+                (up-run s lim (fx+ j 8) (strbuf-push-u64! out (u64-xor w8 (u64-shr m 2))))))
+             ((fx= (fxand w 36170086419038336) 0)
+              (let ((m (ascii-up-mask7 w)))
+                (up-run s lim (fx+ j 7) (strbuf-push-u56! out (fxxor w (fxshr m 2))))))
              ((fx= (fxand w 2155905152) 0)
-              (if (fx> (fx+ olen 4) (u/max-bytes))
-                (strbuf-clear! out)
-                (let ((m (ascii-up-mask4 w)))
-                  (up-run s n (fx+ j 4) (fx+ olen 4) (strbuf-push-u32! out (fxxor w (fxshr m 2)))))))
+              (let* ((w4 (fxand w 4294967295)) (m (ascii-up-mask4 w4)))
+                (up-run s lim (fx+ j 4) (strbuf-push-u32! out (fxxor w4 (fxshr m 2))))))
              (t
               (let ((b0 (ascii-up-byte (fxand w 255))))
-                (cond
-                  ((fx= (fxand w 32768) 0)
-                   (if (fx> (fx+ olen 2) (u/max-bytes))
-                     (strbuf-clear! out)
-                     (up-run s n (fx+ j 2) (fx+ olen 2)
-                       (strbuf-push-u16! out (fxor b0 (fxshl (ascii-up-byte (fxand (fxshr w 8) 255)) 8))))))
-                  ((fx> (fx+ olen 1) (u/max-bytes)) (strbuf-clear! out))
-                  (t
-                   (up-run s n (fx+ j 1) (fx+ olen 1) (strbuf-push-byte! out b0))))))))
+                (if (fx= (fxand w 32768) 0)
+                  (up-run s lim (fx+ j 2) (strbuf-push-u16! out (fxor b0 (fxshl (ascii-up-byte (fxand (fxshr w 8) 255)) 8))))
+                  (up-run s lim (fx+ j 1) (strbuf-push-byte! out b0)))))))
           ((and (u/w3? w) (not (cd/upper-same-w3 w)))
            (let* ((cp (fxor (fxor (fxshl (fxand w 15) 12) (fxand (fxshr w 2) 4032)) (fxand (fxshr w 16) 63)))
                   (m (fast-up3 cp)))
              (if (fx>= m 0)
-               (if (fx> (fx+ olen 3) (u/max-bytes))
-                 (strbuf-clear! out)
-                 (up-run s n (fx+ j 3) (fx+ olen 3)
-                   (strbuf-push-byte!
-                     (strbuf-push-u16! out (fxor (fxor 224 (fxshr m 12)) (fxshl (fxor 128 (fxand (fxshr m 6) 63)) 8)))
-                     (fxor 128 (fxand m 63)))))
+               (up-run s lim (fx+ j 3)
+                 (strbuf-push-byte!
+                   (strbuf-push-u16! out (fxor (fxor 224 (fxshr m 12)) (fxshl (fxor 128 (fxand (fxshr m 6) 63)) 8)))
+                   (fxor 128 (fxand m 63))))
                out)))
           (t out)))))
 
@@ -748,26 +772,24 @@
                           ((fx= gap 4) (strbuf-push-u32! out (bytes-u32-at s copied)))
                           (t (strbuf-push-slice! out s copied j)))))))
                (if is8
-                 (let* (((o2 !strbuf) (ascii-map7-up s n j base o0)) (nlen2 (strbuf-len o2)))
-                   (if (fx= nlen2 0)
-                     (res/Err (u/limit-error))
-                     (let ((j2 (fx+ j (fx- nlen2 base))))
-                       (up-loop s n j2 j2 nlen2 o2))))
+                 (let* (((o2 !strbuf) (ascii-map7-up s (run-lim n j base) j o0)) (nlen2 (strbuf-len o2))
+                        (j2 (fx+ j (fx- nlen2 base))))
+                   (up-loop s n j2 j2 nlen2 o2))
                  (let* ((nlen (fx+ base 1))
                         ((o1 !strbuf) (strbuf-push-byte! o0 (fx- (byte s j) 32)))
-                        ((o2 !strbuf) (up-run s n (fx+ j 1) nlen o1))
-                        (nlen2 (strbuf-len o2)))
-                   (if (fx= nlen2 0)
-                     (res/Err (u/limit-error))
-                     (let ((j2 (fx+ (fx+ j 1) (fx- nlen2 nlen))))
-                       (up-loop s n j2 j2 nlen2 o2)))))))))
+                        ((o2 !strbuf) (up-run s (run-lim n (fx+ j 1) nlen) (fx+ j 1) o1))
+                        (nlen2 (strbuf-len o2))
+                        (j2 (fx+ (fx+ j 1) (fx- nlen2 nlen))))
+                   (up-loop s n j2 j2 nlen2 o2)))))))
         ((and (fx<= (fx+ j 4) n)
               (let ((w (bytes-u32-at s j)))
                 (and (u/w2? w) (or (fx>= (upper2-u16 w) 0) (fx= (fxand w 65535) 40899)))))
          (let ((base (fx+ olen (fx- j copied))))
            (if (fx> (fx+ base 2) (u/max-bytes))
              (res/Err (u/limit-error))
-             (let* (((o0 !strbuf)
+             (let* ((w (bytes-u32-at s j))
+                    (u0 (if (fx= (fxand w 65535) 40899) 21331 (upper2-u16 w)))
+                    ((o0 !strbuf)
                      (if (fx= copied 0)
                        (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n 4))) s 0 j)
                        (let ((gap (fx- j copied)))
@@ -778,12 +800,12 @@
                            ((fx= gap 3) (strbuf-push-byte! (strbuf-push-u16! out (bytes-u16-at s copied)) (byte s (fx+ copied 2))))
                            ((fx= gap 4) (strbuf-push-u32! out (bytes-u32-at s copied)))
                            (t (strbuf-push-slice! out s copied j))))))
-                    ((o2 !strbuf) (up-run s n j base o0))
-                    (nlen2 (strbuf-len o2)))
-               (if (fx= nlen2 0)
-                 (res/Err (u/limit-error))
-                 (let ((j2 (fx+ j (fx- nlen2 base))))
-                   (up-loop s n j2 j2 nlen2 o2)))))))
+                    (nlen1 (fx+ base 2))
+                    ((o1 !strbuf) (strbuf-push-u16! o0 u0))
+                    ((o2 !strbuf) (up-run s (run-lim n (fx+ j 2) nlen1) (fx+ j 2) o1))
+                    (nlen2 (strbuf-len o2))
+                    (j2 (fx+ (fx+ j 2) (fx- nlen2 nlen1))))
+               (up-loop s n j2 j2 nlen2 o2)))))
         (t
          (let ((d (if (and (fx<= (fx+ j 4) n) (u/w3? (bytes-u32-at s j)))
                     (let* ((w (bytes-u32-at s j))
