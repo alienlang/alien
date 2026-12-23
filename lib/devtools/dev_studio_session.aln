@@ -1,18 +1,18 @@
-;;; lib/dev_studio_session.aln -- Unified Pure-Alien interactive hot-reload dev session.
+;;; lib/devtools/dev_studio_session.aln -- Unified Pure-Alien interactive hot-reload dev session.
 ;;; Orchestrates Touch UI, AlienGame 2D, and AlienBrowser modes behind all 7 agent-friendly
 ;;; verbs (start, reload, input, step, inspect, capture png/gif, snapshot save/restore + replay,
 ;;; export-test) with complete replayable history, strict JSON validation, and bounded quotas.
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 
-(module dev_studio_session
+(module devtools.dev_studio_session
   (import result :as res)
   (import sjson :as j)
   (import touch.devtools :as dt)
-  (import dev_studio_lint :as lint)
-  (import dev_studio_render :as ru)
-  (import dev_studio_touch :as trt)
-  (import dev_studio_game :as grt)
-  (import dev_studio_browser :as brt)
+  (import devtools.dev_studio_lint :as lint)
+  (import devtools.dev_studio_render :as ru)
+  (import devtools.dev_studio_touch :as trt)
+  (import devtools.dev_studio_game :as grt)
+  (import devtools.dev_studio_browser :as brt)
   (export TapeTurn make-tapeturn tapeturn-kind tapeturn-a0 tapeturn-a1 tapeturn-a2 tapeturn-a3 tapeturn-text
           DevSession devsession-p devsession-mode devsession-app devsession-vw devsession-vh
           devsession-init-vw devsession-init-vh devsession-seq devsession-clock-ms
@@ -852,8 +852,8 @@
                            " | Final viewport: " (str fvw) "x" (str fvh)
                            " | Turns: " (str nturns) "\n\n"
                            "(import result :as res)\n"
-                           "(import dev_studio_lint :as lint)\n"
-                           "(import dev_studio_session :as ds)\n\n"
+                           "(import devtools.dev_studio_lint :as lint)\n"
+                           "(import devtools.dev_studio_session :as ds)\n\n"
                            ";; Unwrap Result or exit non-zero on regression failure.\n"
                            "(def- must-ok ((r (res/Result ds/DevSession str))) -> ds/DevSession\n"
                            "  (match r ((res/Ok v) v) ((res/Err e) (error e))))\n\n"
