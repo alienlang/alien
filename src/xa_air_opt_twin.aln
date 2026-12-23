@@ -766,35 +766,46 @@
 
 ;; Prove dedicated scratch slot `[rbp + t0]` (`t0 < gc-floor`, 8B-aligned) is never upward-exposed, overlapped, or aliased.
 (def- xa-be-x64-tmp0-clean-p (xs (t0 i64) (gc-floor i64) wr-p) -> bool
-  (if (null xs) t
-    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+  (if (null xs)
+    t
+    (let* ((ins (car xs))
+           (op (car ins))
+           (r1 (cdr xs)))
       (case op
-        ((0 7 8 21 60 75) (xa-be-x64-tmp0-clean-p r1 t0 gc-floor nil))
+        ((0 7 8 21 60) (xa-be-x64-tmp0-clean-p r1 t0 gc-floor nil))
         (1 (if (or (and (fx= (nth 2 ins) 5) (not (fx= (nth 1 ins) 4)))
                    (and (fx= (nth 2 ins) 4) (not (fx= (nth 1 ins) 5))))
              nil (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p)))
+        ((23 24 29 30 279 280 288)
+         (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4) (fx= (nth 2 ins) 5)) nil
+           (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p)))
         ((3 142)
-         (if (not (fx= (nth 1 ins) 5)) (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p)
-           (let ((d (nth 2 ins)))
-             (if (not (fx= (fxand d 7) 0)) nil (xa-be-x64-tmp0-clean-p r1 t0 gc-floor (or wr-p (fx= d t0)))))))
+          (cond
+            ((and (fx= op 3) (or (fx= (nth 3 ins) 4) (fx= (nth 3 ins) 5)))
+             nil)
+            ((not (fx= (nth 1 ins) 5))
+             (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p))
+            (t
+             (let ((d (nth 2 ins)))
+               (if (not (fx= (fxand d 7) 0)) nil (xa-be-x64-tmp0-clean-p r1 t0 gc-floor (or wr-p (fx= d t0))))))))
         ((2 388)
          (if (not (fx= (nth 2 ins) 5)) (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p)
            (let ((d (nth 3 ins)))
              (if (or (not (fx= (fxand d 7) 0)) (and (fx= d t0) (not wr-p))) nil
                (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p)))))
-        ((38 81 95 97 106 111 114 121 126 127 134 135 143 171 245 261 291 294 306 309 326 339 342 344 373)
+        ((38 81 95 97 106 111 114 121 126 127 134 135 143 171 245 261 291 294 306 309 326 339 342 344 373 391)
          (if (and (fx= (nth 2 ins) 5) (or (not (numberp (nth 3 ins))) (fx< (nth 3 ins) gc-floor))) nil
            (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p)))
-        ((39 72 73 74 96 98 107 115 122 128 136 144 151 292 307 327 340)
+        ((39 72 73 74 96 98 107 115 122 128 136 144 146 147 151 292 307 327 340 390)
          (if (and (fx= (nth 1 ins) 5) (or (not (numberp (nth 2 ins))) (fx< (nth 2 ins) gc-floor))) nil
            (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p)))
         (14 (if (or (fx= (nth 2 ins) 4) (and (fx= (nth 2 ins) 5) (or (not (numberp (nth 3 ins))) (fx< (nth 3 ins) gc-floor))))
               nil (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p)))
-        ((40 42 44 120 148 187 196 197 210 246 247)
-         (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5) (fx= (nth 2 ins) 4)) nil
+        ((40 42 44 120 148 187 196 197 210 246 247 287)
+         (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5) (fx= (nth 2 ins) 4) (fx= (nth 3 ins) 4)) nil
            (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p)))
         ((41 43 45 188 190 211 248 389)
-         (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5) (fx= (nth 1 ins) 4)) nil
+         (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5) (fx= (nth 1 ins) 4) (fx= (nth 2 ins) 4)) nil
            (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p)))
         (else (xa-be-x64-tmp0-clean-p r1 t0 gc-floor wr-p))))))
 
@@ -802,7 +813,7 @@
 (def- xa-be-x64-t0-dead-after-p ((t0 i64) xs (fuel i64)) -> bool
   (cond ((null xs) t) ((fx<= fuel 0) nil)
         (t (let* ((ins (car xs)) (op (car ins)))
-             (cond ((or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (fx= op 75)) t)
+             (cond ((or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)) t)
                    ((and (or (fx= op 3) (fx= op 142)) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) t0)) t)
                    ((and (or (fx= op 2) (fx= op 388)) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) t0)) nil)
                    (t (xa-be-x64-t0-dead-after-p t0 (cdr xs) (fx- fuel 1))))))))
@@ -948,6 +959,7 @@
                          (tail (cond (direct-p (cdr arel)) (copy-p (cdr ar1)) (t nil))))
                     (if (not (and (fx>= dst 0) (fx> k2 k1) (fx<= k2 63)
                                   (or direct-p (xa-be-x64-pp-r2-dead-sr-p src tail lt-m nil 64))
+                                  (or (fx= dst 11) (xa-be-x64-pp-r2-dead-sr-p 11 tail lt-m nil 64))
                                   (xa-be-x64-pp-r2-flags-dead-lt-p tail lt-m 24))) nil
                       (let* ((t4 (cdr (cdr (cddr st))))
                              (nst (if (pairp t4) (list xop 11 (nth 2 st) src (car t4)) (list xop 11 (nth 2 st) src)))

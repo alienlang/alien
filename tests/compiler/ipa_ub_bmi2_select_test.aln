@@ -14,6 +14,20 @@
 (def- fail ((msg str)) -> i64 !io
   (progn (print-err (cat "[FAIL] ipa_ub_bmi2_select_test: " msg)) 1))
 
+;; Resolves the `alien` CLI binary (`ALIEN_CLI` override, `build/alien`, or `alien`).
+(def- resolve-alien () -> str (!fs-ro !exec)
+  (let ((e (sh/getenv-or "ALIEN_CLI" "")))
+    (cond ((and (fx> (len e) 0) (sh/safe-exe-p e)) e)
+          ((sh/file-p "build/alien") "build/alien")
+          (t "alien"))))
+
+;; Resolves the `alien-compiler` binary (`ALIEN_COMPILER` override, `build/alien-compiler`, or `alien-compiler`).
+(def- resolve-compiler () -> str (!fs-ro !exec)
+  (let ((e (sh/getenv-or "ALIEN_COMPILER" "")))
+    (cond ((and (fx> (len e) 0) (sh/safe-exe-p e)) e)
+          ((sh/file-p "build/alien-compiler") "build/alien-compiler")
+          (t "alien-compiler"))))
+
 ;; Builds the BMI2, _bo/_bm2 collision, and l.select (spilled + frameless) guest functions.
 (def- guest-bmi2-select-src () -> str
   (cat
@@ -425,7 +439,7 @@
 
 ;; Verifies --lib --freestanding -O2, reserved AIR attr rejection ((attr bmi2 t) / (attrs ipa-ub)), and --image ELF verification.
 (def- check-fs-and-image ((alien str) (irv str) (dir str) (src-path str)) -> i64 (!fs !fs-ro !exec !io)
-  (let* ((comp (if (sh/file-p "build/alien-compiler") "build/alien-compiler" "alien-compiler"))
+  (let* ((comp (resolve-compiler))
          (fs-src (cat dir "/fs_bmi2.aln"))
          (fs-obj (cat dir "/fs_bmi2.o"))
          (img-bin (cat dir "/img_o2"))
@@ -1103,7 +1117,7 @@
          (cond
            ((or (fx< u-pos 0) (fx> (w22-count-sub u-sub "(l.and " 0 0) 1))
             (fail (cat "w22-umask retained redundant l.and mask in AIR-L: " u-sub)))
-           ((null od) 0)
+           ((null od) (progn (print "[SKIP] w22-gaps x64 disasm: objdump not found") 0))
            (t
             (let* ((dr (sh/exec-cmd (list od "-d" "-M" "intel" b2) ""))
                    (dt (if (fx= (at dr 0) 0) (at dr 1) ""))
@@ -1125,20 +1139,20 @@
                  (fail "w22-start-quad.lambda retained sar 0x3e instead of shr 0x3e"))
                 (t 0))))))))))
 
-;; Locates `qemu-aarch64` on PATH or common user binary directories (`$HOME/bin`, `$HOME/.local/bin`).
+;; Locates `qemu-aarch64` via `QEMU_AARCH64`, `PATH`, or owner/mode-vetted `$HOME/bin` / `$HOME/.local/bin`.
 (def- find-qemu-aarch64 () -> (? str) (!fs-ro !exec)
-  (let ((w (sh/which "qemu-aarch64")))
-    (if (not (null w)) w
-      (let* ((hm (sh/getenv "HOME"))
-             (home (if (stringp hm) hm ""))
-             (c1 (if (fx> (len home) 0) (cat home "/bin/qemu-aarch64") ""))
-             (c2 (if (fx> (len home) 0) (cat home "/.local/bin/qemu-aarch64") ""))
-             (c3 "/home/yariv/bin/qemu-aarch64"))
-        (cond
-          ((and (fx> (len c1) 0) (sh/exec-p c1)) c1)
-          ((and (fx> (len c2) 0) (sh/exec-p c2)) c2)
-          ((sh/exec-p c3) c3)
-          (t nil))))))
+  (let ((qe (sh/getenv-or "QEMU_AARCH64" "")))
+    (if (and (fx> (len qe) 0) (sh/safe-exe-p qe)) qe
+      (let ((w (sh/which "qemu-aarch64")))
+        (if (not (null w)) w
+          (let* ((home (sh/getenv-or "HOME" ""))
+                 (ok-h (and (fx> (len home) 0) (fx= (byte home 0) 47)))
+                 (c1 (if ok-h (cat home "/bin/qemu-aarch64") ""))
+                 (c2 (if ok-h (cat home "/.local/bin/qemu-aarch64") "")))
+            (cond
+              ((and ok-h (sh/safe-exe-p c1)) c1)
+              ((and ok-h (sh/safe-exe-p c2)) c2)
+              (t (sh/which "qemu-aarch64-static")))))))))
 
 ;; Wave-22B cross-target differential & adversarial edge-case guest:
 ;;   1. Pure-.aln scalar XXH64 reference vs runtime `bytes-xxh64`/`bytes-xxh64-low` across 0..320 + 383..576 B,
@@ -1387,6 +1401,255 @@
       (sub s 1 (fx- n 1))
       s)))
 
+;; Skips horizontal ASCII whitespace (space and tab) forward from `i` up to `n`.
+(def- w22b-skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9))))
+    (w22b-skip-ws s (fx+ i 1) n)
+    i))
+
+;; Returns t when `x` equals any string in `xs`.
+(def- w22b-str-in-p ((x str) (xs (list str))) -> bool
+  (and (pairp xs) (or (equal x (car xs)) (w22b-str-in-p x (cdr xs)))))
+
+;; Returns t when `r` is a 64-bit x86-64 GPR name in Intel disassembly.
+(def- w22b-gpr64-p ((r str)) -> bool
+  (w22b-str-in-p r (list "rax" "rbx" "rcx" "rdx" "rsi" "rdi" "rbp" "rsp" "r8" "r9" "r10" "r11" "r12" "r13" "r14" "r15")))
+
+;; Returns t when `r` is a 16-bit x86-64 GPR name in Intel disassembly.
+(def- w22b-gpr16-p ((r str)) -> bool
+  (w22b-str-in-p r (list "ax" "bx" "cx" "dx" "si" "di" "bp" "sp" "r8w" "r9w" "r10w" "r11w" "r12w" "r13w" "r14w" "r15w")))
+
+;; Returns t when `mem` (inside `WORD PTR [...]`) is a genuine scale-1 SIB `base+idx*1[+/-disp]`.
+(def- w22b-sib1-mem-p ((mem str)) -> bool
+  (let* ((pl (string-find mem "+" 0))
+         (sc (if (fx> pl 0) (string-find mem "*1" (fx+ pl 1)) -1))
+         (end-sc (fx+ sc 2)))
+    (and (fx> pl 0) (fx> sc (fx+ pl 1))
+         (fx< (string-find mem "," 0) 0) (fx< (string-find mem "[" 0) 0)
+         (w22b-gpr64-p (s/trim (sub mem 0 pl)))
+         (w22b-gpr64-p (s/trim (sub mem (fx+ pl 1) sc)))
+         (or (fx= end-sc (len mem))
+             (let ((c (byte mem end-sc)))
+               (and (or (fx= c 43) (fx= c 45)) (fx> (len mem) (fx+ end-sc 1))))))))
+
+;; Returns t iff one `objdump -d -M intel` line is an actual `opcode 389` 16-bit SIB register store.
+(def- w22b-intel-sib-u16-st-line-p ((ln str)) -> bool
+  (let* ((n (len ln))
+         (m0 (string-find ln "\tmov" 0)))
+    (if (not (and (fx>= m0 0) (fx< (fx+ m0 4) n)
+                  (let ((c (byte ln (fx+ m0 4)))) (or (fx= c 32) (fx= c 9)))))
+      nil
+      (let* ((p0 (w22b-skip-ws ln (fx+ m0 4) n))
+             (wp (or (string-eq-at ln p0 "WORD PTR [") (string-eq-at ln p0 "word ptr [")))
+             (br (if wp (string-find ln "]" (fx+ p0 10)) -1)))
+        (if (fx<= br (fx+ p0 10))
+          nil
+          (let ((cpos (w22b-skip-ws ln (fx+ br 1) n)))
+            (if (not (and (fx< cpos n) (fx= (byte ln cpos) 44)))
+              nil
+              (let* ((tail0 (sub ln (fx+ cpos 1) n))
+                     (hc (string-find tail0 "#" 0))
+                     (rhs (s/trim (if (fx>= hc 0) (sub tail0 0 hc) tail0))))
+                (and (w22b-sib1-mem-p (sub ln (fx+ p0 10) br))
+                     (w22b-gpr16-p rhs))))))))))
+
+;; Scans disassembly lines for at least one verified 16-bit SIB register store.
+(def- w22b-has-sib-u16-store-lines ((lines (list str))) -> bool
+  (and (pairp lines)
+       (or (w22b-intel-sib-u16-st-line-p (car lines))
+           (w22b-has-sib-u16-store-lines (cdr lines)))))
+
+;; Returns t iff `txt` contains at least one verified 16-bit SIB register store line.
+(def- w22b-has-sib-u16-store-p ((txt str)) -> bool
+  (w22b-has-sib-u16-store-lines (s/split-lines txt)))
+
+;; Returns t when `s[i..end)` is non-empty and consists solely of ASCII decimal digits.
+(def- w22b-digits-range-p ((s str) (i i64) (end i64)) -> bool
+  (and (fx< i end)
+       (let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57)))
+       (or (fx= (fx+ i 1) end) (w22b-digits-range-p s (fx+ i 1) end))))
+
+;; Extracts all disassembly blocks belonging strictly to `<fn-name>:` or `<fn-name.lambda<digits>>:`.
+(def- w22b-extract-fn-disasm ((dt str) (fn-name str) (pos i64) (acc (list str))) -> str
+  (let* ((needle (cat "<" fn-name))
+         (hit (string-find dt needle pos)))
+    (if (fx< hit 0)
+      (string-join (reverse acc) "\n")
+      (let* ((after (fx+ hit (len needle)))
+             (nl (string-find dt "\n" hit))
+             (gt (string-find dt ">:\n" after)))
+        (if (and (fx>= nl 0) (fx= gt (fx- nl 2))
+                 (or (fx= hit 0) (fx= (byte dt (fx- hit 1)) 32))
+                 (or (fx= gt after)
+                     (and (string-eq-at dt after ".lambda") (w22b-digits-range-p dt (fx+ after 7) gt))))
+          (let* ((nx1 (string-find dt "\n\n" (fx+ nl 1)))
+                 (nx2 (string-find dt "\n0000" (fx+ nl 1)))
+                 (e1 (if (fx> nx1 hit) nx1 (len dt)))
+                 (end (if (and (fx> nx2 hit) (fx< nx2 e1)) nx2 e1)))
+            (w22b-extract-fn-disasm dt fn-name end (cons (sub dt hit end) acc)))
+          (w22b-extract-fn-disasm dt fn-name after acc))))))
+
+;; Verifies the 3 SIB store matcher negative controls (`DWORD PTR` store, `QWORD PTR` store, `WORD PTR` load)
+;; plus cross-function scoping, then checks `w22b-sib-u16-lp` in `bx2` (printing `[SKIP]` when `objdump` is absent).
+(def- check-w22b-sib-disasm ((bx2 str)) -> i64 (!fs-ro !exec !io)
+  (let ((neg-dw "  40ed9f:\t45 89 bc 1e 87 00 00 \tmov    DWORD PTR [r14+rbx*1+0x87],r15d\n")
+        (neg-qw "  40ed9f:\t4d 89 bc 1e 87 00 00 \tmov    QWORD PTR [r14+rbx*1+0x87],r15\n")
+        (neg-ld (cat "  40ed9f:\t66 45 8b bc 1e 87 00 \tmov    r15w,WORD PTR [r14+rbx*1+0x87]\n"
+                     "  40eda7:\t45 0f b7 bc 1e 87 00 \tmovzx  r15d,WORD PTR [r14+rbx*1+0x87]\n"
+                     "  40edb0:\t66 2e 0f 1f 84 00 00 \tcs nop WORD PTR [rax+rax*1+0x0]\n"))
+        (pos-ok "  40ed9f:\t66 45 89 bc 1e 87 00 \tmov    WORD PTR [r14+rbx*1+0x87],r15w\n")
+        (neg-scope (cat "000000000040e000 <other-fn>:\n"
+                        "  40e000:\t66 45 89 bc 1e 87 00 \tmov    WORD PTR [r14+rbx*1+0x87],r15w\n\n"
+                        "000000000040e100 <w22b-sib-u16-lp.lambda1>:\n"
+                        "  40e100:\t45 89 bc 1e 87 00 00 \tmov    DWORD PTR [r14+rbx*1+0x87],r15d\n"))
+        (od (sh/which "objdump")))
+    (cond
+      ((w22b-has-sib-u16-store-p neg-dw) (fail "SIB u16 store matcher falsely accepted DWORD PTR store"))
+      ((w22b-has-sib-u16-store-p neg-qw) (fail "SIB u16 store matcher falsely accepted QWORD PTR store"))
+      ((w22b-has-sib-u16-store-p neg-ld) (fail "SIB u16 store matcher falsely accepted WORD PTR load / nop"))
+      ((not (w22b-has-sib-u16-store-p pos-ok)) (fail "SIB u16 store matcher rejected canonical WORD PTR SIB store"))
+      ((w22b-has-sib-u16-store-p (w22b-extract-fn-disasm neg-scope "w22b-sib-u16-lp" 0 nil))
+       (fail "w22b-extract-fn-disasm leaked SIB store from unrelated function"))
+      ((null od)
+       (progn (print "[SKIP] w22b-xtarget SIB WORD PTR disasm: objdump not found") 0))
+      (t
+       (let* ((dr (sh/exec-cmd (list od "-d" "-M" "intel" bx2) ""))
+              (dt (if (fx= (at dr 0) 0) (at dr 1) ""))
+              (fbody (w22b-extract-fn-disasm dt "w22b-sib-u16-lp" 0 nil)))
+         (cond
+           ((not (fx= (at dr 0) 0)) (fail (cat "objdump failed on w22b_x64_o2: " (at dr 2))))
+           ((fx= (len fbody) 0) (fail "w22b-sib-u16-lp symbols missing in w22b_x64_o2 disassembly"))
+           ((not (w22b-has-sib-u16-store-p fbody))
+            (fail (cat "w22b-sib-u16-lp disassembly missing opcode-389 16-bit SIB store:\n" fbody)))
+           (t 0)))))))
+
+;; Calls `fn-nm` on `comp` with `--args` and asserts trimmed stdout equals `want`.
+(def- run-pass-eq ((comp str) (fn-nm str) (args str) (want str) (lbl str)) -> i64 (!exec !io)
+  (let ((r (run-out (list comp "--call" fn-nm "--args" args) "" lbl)))
+    (cond
+      ((not (car r)) (fail (cdr r)))
+      ((not (equal (s/trim (cdr r)) want))
+       (fail (cat lbl " mismatch: got=" (s/trim (cdr r)) " want=" want)))
+      (t 0))))
+
+;; Pass-level unit tests for `xa-be-x64-csh-post-pass` (live-`r11` direct/branch consumers, `dst=11`, `tmp0-clean-p`, and `pause`).
+(def- check-w22b-csh-units ((comp str)) -> i64 (!exec !io)
+  (let* ((fn "xa-be-x64-csh-post-pass")
+         (core "(1 11 1) (35 11 4) (3 5 -24 0) (2 0 5 -16) (389 0 2 11 11) (2 0 5 -24) ")
+         (pos0 (cat "(" core "(35 1 12) (21))"))
+         (want0 "((35 1 4) (2 11 5 -16) (389 11 2 1 11) (35 1 8) (21))")
+         (pos11 "((1 11 6) (35 11 4) (3 5 -24 0) (2 0 5 -16) (389 0 2 11 11) (2 0 5 -24) (1 11 6) (35 11 12) (1 0 11) (21))")
+         (want11 "((35 6 4) (2 11 5 -16) (389 11 2 6 11) (1 11 6) (35 11 8) (1 0 11) (21))")
+         (pos-p (cat "(" core "(35 1 12) (4 11 0) (10 1 0) (75) (21))"))
+         (want-p "((35 1 4) (2 11 5 -16) (389 11 2 1 11) (35 1 8) (4 11 0) (10 1 0) (75) (21))")
+         (neg-ret (cat "(" core "(35 1 12) (1 0 11) (21))"))
+         (want-ret "((1 11 1) (35 11 4) (2 10 5 -16) (389 10 2 11 11) (35 1 12) (1 0 11) (21))")
+         (neg-br (cat "(" core "(35 1 12) (10 2 0) (5 \"e\" \".Lu11\") (21) (0 \".Lu11\") (1 0 11) (21))"))
+         (want-br "((1 11 1) (35 11 4) (2 10 5 -16) (389 10 2 11 11) (35 1 12) (10 2 0) (5 \"e\" \".Lu11\") (21) (0 \".Lu11\") (1 0 11) (21))")
+         (neg-xadd32 (cat "((146 5 -24 2) " core "(35 1 12) (21))"))
+         (neg-cas32 (cat "((147 5 -24 2) " core "(35 1 12) (21))"))
+         (neg-add (cat "((23 6 5) " core "(35 1 12) (21))"))
+         (neg-sub (cat "((24 6 5) " core "(35 1 12) (21))"))
+         (neg-lea32 (cat "((288 6 5 -24) " core "(35 1 12) (21))"))
+         (neg-pause (cat "(" core "(35 1 12) (4 11 0) (10 1 0) (75) (2 6 5 -24) (21))")))
+    (cond
+      ((not (fx= (run-pass-eq comp fn (cat "(" pos0 ")") want0 "csh dead-r11 pos") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" pos11 ")") want11 "csh dst=11 pos") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" pos-p ")") want-p "csh pause pos") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" neg-ret ")") want-ret "csh live-r11 direct return") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" neg-br ")") want-br "csh live-r11 branch target") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" neg-xadd32 ")") neg-xadd32 "csh tmp0 lock-xadd-mr32") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" neg-cas32 ")") neg-cas32 "csh tmp0 lock-cmpxchg-mr32") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" neg-add ")") neg-add "csh tmp0 add-rr rbp") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" neg-sub ")") neg-sub "csh tmp0 sub-rr rbp") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" neg-lea32 ")") neg-lea32 "csh tmp0 lea32-rm rbp") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" neg-pause ")") neg-pause "csh t0-dead-after pause") 0)) 1)
+      (t 0))))
+
+;; Builds `n` raw-slot shift-spill triples `(1 11 3) (35 11 4) (3 5 off 11)` as a space-joined string.
+(def- mk-rss-spill-prefix ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (let ((off (fx- -16 (fx* i 8))))
+      (mk-rss-spill-prefix (fx+ i 1) n (cons (cat "(1 11 3) (35 11 4) (3 5 " (str off) " 11)") acc)))))
+
+;; Pass-level unit tests for `xa-be-x64-remat-slot-shifts` (`xadd`/`xchg`/`cmpxchg` 64+32, `call`/`call-r`, `pause` join, and `se<=16` eviction).
+(def- check-w22b-rss-units ((comp str)) -> i64 (!exec !io)
+  (let* ((fn "xa-be-x64-remat-slot-shifts")
+         (pos "((1 11 3) (35 11 4) (3 5 -24 11) (2 6 5 -24) (21))")
+         (pos-w "((1 11 3) (35 11 4) (3 5 -24 11) (1 6 3) (35 6 4) (21))")
+         (n72 "((1 11 3) (35 11 4) (3 5 -24 11) (72 7 8 2) (2 6 5 -24) (21))")
+         (n73 "((1 11 3) (35 11 4) (3 5 -24 11) (73 7 8 2) (2 6 5 -24) (21))")
+         (n74 "((1 11 0) (35 11 4) (3 5 -24 11) (74 7 8 2) (2 6 5 -24) (21))")
+         (n146 "((1 11 3) (35 11 4) (3 5 -24 11) (146 7 8 2) (2 6 5 -24) (21))")
+         (n147 "((1 11 0) (35 11 4) (3 5 -24 11) (147 7 8 2) (2 6 5 -24) (21))")
+         (ncall "((1 11 3) (35 11 4) (3 5 -24 11) (9 \"rt_alloc\") (2 6 5 -24) (21))")
+         (ncallr "((1 11 3) (35 11 4) (3 5 -24 11) (59 7) (2 6 5 -24) (21))")
+         (npause "((1 11 3) (35 11 4) (3 5 -24 11) (10 7 0) (5 \"e\" \".Lj\") (4 3 99) (75) (0 \".Lj\") (2 0 5 -24) (21))")
+         (ppause "((1 11 3) (35 11 4) (3 5 -24 11) (10 7 0) (5 \"e\" \".Lj\") (75) (0 \".Lj\") (2 0 5 -24) (21))")
+         (ppause-w "((1 11 3) (35 11 4) (3 5 -24 11) (10 7 0) (5 \"e\" \".Lj\") (75) (0 \".Lj\") (1 0 3) (35 0 4) (21))")
+         (p17 (mk-rss-spill-prefix 0 17 nil))
+         (ev17 (cat "(" p17 " (2 6 5 -16) (2 7 5 -24) (21))"))
+         (ev17-w (cat "(" p17 " (2 6 5 -16) (1 7 3) (35 7 4) (21))")))
+    (cond
+      ((not (fx= (run-pass-eq comp fn (cat "(" pos " -64 -8)") pos-w "rss clean pos") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" n72 " -64 -8)") n72 "rss lock-xadd-mr") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" n73 " -64 -8)") n73 "rss lock-xchg-mr") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" n74 " -64 -8)") n74 "rss lock-cmpxchg-mr") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" n146 " -64 -8)") n146 "rss lock-xadd-mr32") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" n147 " -64 -8)") n147 "rss lock-cmpxchg-mr32") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" ncall " -64 -8)") ncall "rss call gc-root kill") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" ncallr " -64 -8)") ncallr "rss call-r gc-root kill") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" npause " -64 -8)") npause "rss pause fallthrough join kill") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" ppause " -64 -8)") ppause-w "rss pause fallthrough join keep") 0)) 1)
+      ((not (fx= (run-pass-eq comp fn (cat "(" ev17 " -1000 -8)") ev17-w "rss se<=16 oldest eviction") 0)) 1)
+      (t 0))))
+
+;; Runs all Round-2 backend pass-level unit checks (`csh` + `rss`).
+(def- check-w22b-r2-be-units () -> i64 (!fs-ro !exec !io)
+  (let ((comp (resolve-compiler)))
+    (cond
+      ((not (sh/file-p comp))
+       (progn (print "[SKIP] w22b-r2-be-units: alien-compiler not found") 0))
+      ((not (fx= (check-w22b-csh-units comp) 0)) 1)
+      ((not (fx= (check-w22b-rss-units comp) 0)) 1)
+      (t 0))))
+
+;; Extra `rss` 4,000 / 8,000-spill linear scaling helper source appended to `w22b_src_probe.aln`.
+(def- w22b-rss-scale-tail () -> str
+  (string-join
+    (list "(def w22b-mk-rss-ir ((i i64) (n i64) acc)"
+          "  (if (fx>= i n)"
+          "    (let ((newest (fx- -16 (fx* (fx- n 1) 8))))"
+          "      (reverse (cons '(21) (cons (list 2 7 5 newest) (cons '(2 6 5 -16) acc)))))"
+          "    (let ((off (fx- -16 (fx* i 8))))"
+          "      (w22b-mk-rss-ir (fx+ i 1) n (cons (list 3 5 off 11) (cons '(35 11 4) (cons '(1 11 3) acc)))))))"
+          "(def w22b-rss-min-us (ir (k i64) (best i64)) -> i64 !io"
+          "  (if (fx<= k 0) best"
+          "    (let* ((t0 (sys-time-ns))"
+          "           (out (xa-be-x64-remat-slot-shifts ir -1000000 -8))"
+          "           (us (fx/ (fx- (sys-time-ns) t0) 1000)))"
+          "      (if (not (fx= (xa-list-len out) (fx+ (xa-list-len ir) 1))) -1"
+          "        (w22b-rss-min-us ir (fx- k 1) (if (fx< us best) us best))))))"
+          "(def w22b-run-rss-scale () -> (list i64) !io"
+          "  (let* ((ir4 (w22b-mk-rss-ir 0 4000 nil))"
+          "         (ir8 (w22b-mk-rss-ir 0 8000 nil))"
+          "         (_w (xa-be-x64-remat-slot-shifts ir4 -1000000 -8))"
+          "         (u4 (w22b-rss-min-us ir4 3 999999999))"
+          "         (u8 (w22b-rss-min-us ir8 3 999999999)))"
+          "    (list u4 u8)))\n")
+    "\n"))
+
+;; Validates `(u4000 u8000)` microsecond timings from `w22b-run-rss-scale` (`0 <= us < 25,000`, i.e. `< 25 ms`).
+(def- check-w22b-rss-scale-out ((txt str)) -> i64 !io
+  (let* ((p (parse-lisp txt))
+         (xs (if (and (pairp p) (pairp (car p))) (car p) nil))
+         (u4 (if (and (pairp xs) (numberp (car xs))) (car xs) -1))
+         (u8 (if (and (pairp xs) (pairp (cdr xs)) (numberp (cadr xs))) (cadr xs) -1)))
+    (if (and (fx>= u4 0) (fx< u4 25000) (fx>= u8 0) (fx< u8 25000))
+      0
+      (fail (cat "rss 4000/8000-spill scaling regression (want <25000 us): got " txt)))))
+
 ;; Default-on regression gate (`W22B_VERIFY_SRC_FIXES!=0`) for Wave-22B discovered `src/` soundness bugs:
 ;;   1. `xa-air-uiv2-signed-ub-go` (`src/xa_comp_traits_xu.aln:2155`) unscaled `(l.shl u 3)` recursion -> `'nn30` miscompilation.
 ;;   2. `xa-word-l-elide-umask-fn` (`src/xa_comp_word.aln:2693`) dangling SSA variable in unreachable block (`alien-ir-verify`).
@@ -1394,7 +1657,9 @@
 (def- check-w22b-src-fix-repros ((irv str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
   (if (equal (sh/getenv "W22B_VERIFY_SRC_FIXES") "0")
     0
-    (let* ((comp (if (sh/file-p "build/alien-compiler") "build/alien-compiler" "alien-compiler"))
+    (let* ((comp (resolve-compiler))
+           (ca-env (sh/getenv-or "W22B_COMPILER_ALL" ""))
+           (ca-path (if (and (fx> (len ca-env) 0) (sh/file-p ca-env)) ca-env "src/xa_compiler_all.aln"))
            (ae (if (sh/file-p "build/alien-air-eval") "build/alien-air-eval" "alien-air-eval"))
            (psrc (cat dir "/w22b_src_probe.aln"))
            (pbin (cat dir "/w22b_src_probe_bin"))
@@ -1456,7 +1721,7 @@
                         "      (ret r))))\n")
                   "\n")))
            (_ (write-file psrc
-                (cat (read-file "src/xa_compiler_all.aln")
+                (cat (read-file ca-path)
                      "\n(def w22b-run-um ((s str)) -> str\n"
                      "  (let* ((m0 (cdr (xa-air-parse-str s)))\n"
                      "         (f1 (xa-word-l-elide-umask-fn (car (xa-air-mod-funcs m0))))\n"
@@ -1475,12 +1740,14 @@
                      "         (sm1 (xa-air-ipa-ub-scan-sm1-o2 \"l.ctz\" \"tz\" 1 (list (list 'var \"w\")) vt sm0))\n"
                      "         (nm (get sm1 (cons 'nm \"tz\"))))\n"
                      "    (if (numberp nm) nm -1)))\n")))
+           (_ (write-file psrc (cat (read-file psrc) (w22b-rss-scale-tail))))
            (cb (run-out (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" psrc "--out-elf" pbin) "" "build w22b src probe"))
            (rum (if (car cb) (run-out (list pbin "--call" "w22b-run-um" "--file-arg" um-in "--raw") "" "run w22b umask") cb))
            (ruv (if (car rum) (run-out (list pbin "--call" "w22b-run-uiv2" "--file-arg" uiv-in "--raw") "" "run w22b uiv2") rum))
-           (rct (if (car ruv) (run-out (list pbin "--call" "w22b-run-sm1-ctz") "" "run w22b sm1 ctz") ruv)))
-      (if (not (car rct))
-        (fail (cdr rct))
+           (rct (if (car ruv) (run-out (list pbin "--call" "w22b-run-sm1-ctz") "" "run w22b sm1 ctz") ruv))
+           (rsc (if (car rct) (run-out (list pbin "--call" "w22b-run-rss-scale") "" "run w22b rss scale") rct)))
+      (if (not (car rsc))
+        (fail (cdr rsc))
         (let* ((_ (write-file um-out (cat (cdr rum) "\n")))
                (_ (write-file uiv-out (cat (cdr ruv) "\n")))
                (v0 (run-out (list irv "--air-file" um-in) "" "ir-verify umask in"))
@@ -1494,8 +1761,50 @@
                    (f2 (if (car v1) 0
                          (fail (cat "H1 elide-umask dangling SSA in dead block: " (cdr v1)))))
                    (f3 (if (equal (cdr rct) "64") 0
-                         (fail (cat "M1 ipa-ub-scan-sm1-o2 dropped l.ctz bound: got " (cdr rct) " (want 64)")))))
-              (if (and (fx= f1 0) (fx= f2 0) (fx= f3 0)) 0 1))))))))
+                         (fail (cat "M1 ipa-ub-scan-sm1-o2 dropped l.ctz bound: got " (cdr rct) " (want 64)"))))
+                   (f4 (check-w22b-rss-scale-out (cdr rsc))))
+              (if (and (fx= f1 0) (fx= f2 0) (fx= f3 0) (fx= f4 0)) 0 1))))))))
+
+;; Compiles `wasm-src` at `-O1`/`-O2` `--verify-ir` and runs under `node` (printing `[SKIP]` when `node` is absent).
+(def- check-w22b-wasm-parity ((alien str) (wasm-src str) (bw1 str) (bw2 str) (want str)) -> i64 (!fs-ro !exec !io)
+  (let* ((cw1 (run-out (list alien "--target" "wasm32-wasi" "-O1" "--verify-ir" "--file" wasm-src "--out-obj" bw1) "" "w22b wasm32 -O1"))
+         (cw2 (if (car cw1) (run-out (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" wasm-src "--out-obj" bw2) "" "w22b wasm32 -O2") cw1))
+         (node (sh/which "node")))
+    (cond
+      ((not (car cw2)) (fail (cdr cw2)))
+      ((null node)
+       (progn (print "[SKIP] w22b-xtarget Wasm32 parity: node not found") 0))
+      (t
+       (let* ((js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                       "(async()=>{const w=new WASI({version:'preview1',returnOnExit:true});"
+                       "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+                       "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
+                       "process.exitCode=w.start(i)||0;})().catch(e=>{console.error(String(e));process.exit(2);});"))
+              (rw1 (run-out (list node "--no-warnings" "-e" js bw1) "" "w22b run wasm32 -O1"))
+              (rw2 (if (car rw1) (run-out (list node "--no-warnings" "-e" js bw2) "" "w22b run wasm32 -O2") rw1)))
+         (cond
+           ((not (car rw2)) (fail (cdr rw2)))
+           ((not (and (equal (strip-str-quotes (cdr rw1)) want) (equal (strip-str-quotes (cdr rw2)) want)))
+            (fail (cat "w22b Wasm32 mismatch: want=" want " wO1=" (cdr rw1) " wO2=" (cdr rw2))))
+           (t 0)))))))
+
+;; Compiles `wsrc` for `aarch64-linux` `-O1`/`-O2` `--verify-ir` and runs under `qemu-aarch64` (printing `[SKIP]` if absent).
+(def- check-w22b-a64-parity ((alien str) (wsrc str) (ba1 str) (ba2 str) (want str)) -> i64 (!fs-ro !exec !io)
+  (let* ((ca1 (run-out (list alien "--target" "aarch64-linux" "-O1" "--strict-types" "--verify-ir" "--file" wsrc "--bin" ba1) "" "w22b a64 -O1"))
+         (ca2 (if (car ca1) (run-out (list alien "--target" "aarch64-linux" "-O2" "--strict-types" "--verify-ir" "--file" wsrc "--bin" ba2) "" "w22b a64 -O2") ca1))
+         (qemu (find-qemu-aarch64)))
+    (cond
+      ((not (car ca2)) (fail (cdr ca2)))
+      ((null qemu)
+       (progn (print "[SKIP] w22b-xtarget AArch64 parity: qemu-aarch64 not found") 0))
+      (t
+       (let* ((ra1 (run-out (list qemu ba1 "--call" "w22b-main" "--args" "()") "" "w22b run a64 -O1"))
+              (ra2 (if (car ra1) (run-out (list qemu ba2 "--call" "w22b-main" "--args" "()") "" "w22b run a64 -O2") ra1)))
+         (cond
+           ((not (car ra2)) (fail (cdr ra2)))
+           ((not (and (equal (strip-str-quotes (cdr ra1)) want) (equal (strip-str-quotes (cdr ra2)) want)))
+            (fail (cat "w22b AArch64 mismatch: want=" want " aO1=" (cdr ra1) " aO2=" (cdr ra2))))
+           (t 0)))))))
 
 ;; Runs the Wave-22B cross-target parity & standalone `alien-ir-verify` gate across eval, x86-64, AArch64, and Wasm32.
 (def- check-w22b-xtarget-parity ((alien str) (irv str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
@@ -1538,41 +1847,10 @@
                      (equal want ox5) (equal want oxv) (equal want oxb)))
            (fail (cat "w22b eval/x64 mismatch: eval=" want " O1=" ox1 " O2=" ox2
                       " GC64K=" oxg " NO512=" ox5 " NOAVX2=" oxv " NOBMI2=" oxb)))
-          ((let ((od (sh/which "objdump")))
-             (and (not (null od))
-                  (let* ((dr (sh/exec-cmd (list od "-d" "-M" "intel" bx2) ""))
-                         (dt (if (fx= (at dr 0) 0) (at dr 1) "")))
-                    (fx< (string-find dt "WORD PTR [r14+" 0) 0))))
-           (fail "w22b x64 -O2 disassembly missing high-reg SIB WORD PTR store"))
-          ((let ((node (sh/which "node")))
-             (and (not (null node))
-               (let* ((js (cat "const fs=require('fs'),{WASI}=require('wasi');"
-                               "(async()=>{const w=new WASI({version:'preview1',returnOnExit:true});"
-                               "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
-                               "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
-                               "process.exitCode=w.start(i)||0;})().catch(e=>{console.error(String(e));process.exit(2);});"))
-                      (cw1 (run-out (list alien "--target" "wasm32-wasi" "-O1" "--verify-ir" "--file" wasm-src "--out-obj" bw1) "" "w22b wasm32 -O1"))
-                      (cw2 (if (car cw1) (run-out (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" wasm-src "--out-obj" bw2) "" "w22b wasm32 -O2") cw1))
-                      (rw1 (if (car cw2) (run-out (list node "--no-warnings" "-e" js bw1) "" "w22b run wasm32 -O1") cw2))
-                      (rw2 (if (car rw1) (run-out (list node "--no-warnings" "-e" js bw2) "" "w22b run wasm32 -O2") rw1)))
-                 (cond
-                   ((not (car rw2)) (progn (fail (cdr rw2)) t))
-                   ((not (and (equal (strip-str-quotes (cdr rw1)) want) (equal (strip-str-quotes (cdr rw2)) want)))
-                    (progn (fail (cat "w22b Wasm32 mismatch: want=" want " wO1=" (cdr rw1) " wO2=" (cdr rw2))) t))
-                   (t nil)))))
-           1)
-          ((let ((qemu (find-qemu-aarch64)))
-             (and (not (null qemu))
-               (let* ((ca1 (run-out (list alien "--target" "aarch64-linux" "-O1" "--strict-types" "--verify-ir" "--file" wsrc "--bin" ba1) "" "w22b a64 -O1"))
-                      (ca2 (if (car ca1) (run-out (list alien "--target" "aarch64-linux" "-O2" "--strict-types" "--verify-ir" "--file" wsrc "--bin" ba2) "" "w22b a64 -O2") ca1))
-                      (ra1 (if (car ca2) (run-out (list qemu ba1 "--call" "w22b-main" "--args" "()") "" "w22b run a64 -O1") ca2))
-                      (ra2 (if (car ra1) (run-out (list qemu ba2 "--call" "w22b-main" "--args" "()") "" "w22b run a64 -O2") ra1)))
-                 (cond
-                   ((not (car ra2)) (progn (fail (cdr ra2)) t))
-                   ((not (and (equal (strip-str-quotes (cdr ra1)) want) (equal (strip-str-quotes (cdr ra2)) want)))
-                    (progn (fail (cat "w22b AArch64 mismatch: want=" want " aO1=" (cdr ra1) " aO2=" (cdr ra2))) t))
-                   (t nil)))))
-           1)
+          ((not (fx= (check-w22b-sib-disasm bx2) 0)) 1)
+          ((not (fx= (check-w22b-wasm-parity alien wasm-src bw1 bw2 want) 0)) 1)
+          ((not (fx= (check-w22b-a64-parity alien wsrc ba1 ba2 want) 0)) 1)
+          ((not (fx= (check-w22b-r2-be-units) 0)) 1)
           (t (check-w22b-src-fix-repros irv dir)))))))
 
 ;; Resolves the selftest compiler via testkit and runs all PTW IPA, shift-factoring, dom-span BCE, tag0=nil, and unit pin probes.
@@ -1588,7 +1866,7 @@
 
 ;; Compiles and executes the guest across -O1, -O2 --verify-ir, -Os, ALIEN_NO_BMI2=1, GC64K, freestanding, --image, and AArch64.
 (def- run-in-dir ((dir str)) -> i64 (!fs !fs-ro !exec !io)
-  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+  (let* ((alien (resolve-alien))
          (irv (if (sh/file-p "build/alien-ir-verify") "build/alien-ir-verify" "alien-ir-verify"))
          (src-path (cat dir "/w10_sound.aln"))
          (b-o1 (cat dir "/g_o1")) (b-o2 (cat dir "/g_o2")) (b-o2p (cat dir "/g_o2p")) (b-os (cat dir "/g_os")) (b-a64 (cat dir "/g_a64"))
