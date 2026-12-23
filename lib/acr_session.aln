@@ -472,7 +472,7 @@
           ((list 'down from reason) :when (equal from ctrl)
            (error (cat "bounded-chan-new: coordinator exited before start: " (str reason))))))))
 
-  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p).
+  ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p).
   ;; Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
     (let ((_s (self)))

@@ -437,7 +437,7 @@
                                (subs (list any)) (o1 (map str any)) (o2 (map str any)) (am (map str any))) -> any (!fs !try)
     (if (null names) (list 'ok (apply vec (reverse subs)) o1 o2 am)
       (let* ((nm (car names))
-             (p (sh/path-join root (cat "src/xa_air_rt_x64_tmpl_" nm ".aln")))
+             (p (sh/path-join root (cat "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_" nm ".aln")))
              (tr (read-shard-table-pinned p nm)))
         (if (not (eq (car tr) 'ok)) tr
           (let* ((txt (cdr tr)) (n (len txt))

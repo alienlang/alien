@@ -2,14 +2,13 @@
 # tools/scripts/git-merge-derived.sh -- git merge driver for generated/derived Alien files.
 #
 # Bound ONLY to the generated paths listed in .gitattributes (merge=alien-derived):
-# src/xa_air_rt_x64_tmpl*.aln and docs/rendered/*/**. Those files are regenerated from
-# their inputs, so a textual 3-way merge produces conflict markers that are always resolved by regenerating.
+# src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl*.aln and docs/rendered/*/**. Regenerated from
+# inputs, so a textual 3-way merge yields conflict markers resolved by regenerating.
 #
-# Two shapes of file are handled differently, so a real edit is never dropped:
-#   - fully generated file: install one whole side (theirs by default), never a mix, never a conflict marker.
-#   - file with a ";; BEGIN GENERATED ... / ;; END GENERATED ..." region (each src/xa_air_rt_x64_tmpl_*.aln shard
-#     keeps hand-written Stage-0 code around it): merge the hand-written text outside the markers with git merge-file
-#     and take the generated region from one side. A conflict outside the markers stays a real conflict.
+# Two file shapes are handled differently so real edits are never dropped:
+#   - fully generated file: install one whole side (theirs by default), no mix, no markers.
+#   - file with ";; BEGIN GENERATED ... / ;; END GENERATED ..." (template shards keep hand-written
+#     Stage-0 code outside): merge outside text with git merge-file, take generated region from one side.
 # A one line stderr notice names the regen target. Run it before building: git writes the merged bytes into the
 # worktree itself, so make may well consider the installed file up to date even though it came from one side.
 #
@@ -40,11 +39,10 @@ if [ -z "$ours" ] || [ -L "$ours" ]; then
 	exit 1
 fi
 
-# Name the regen target for the derived path, and whether the whole file is generated. A path that is only
-# partly generated (the x86-64 template shards keep hand-written text around their region, and the reader module
-# src/xa_air_rt_x64_tmpl.aln has no generated region at all) is never resolved by taking one side wholesale.
+# Name the regen target for the derived path and whether the whole file is generated (template shards
+# and reader src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln keep hand-written text).
 case "$path" in
-src/xa_air_rt_x64_tmpl*.aln) regen="make templates"; full=0 ;;
+src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl*.aln|src/xa_air_rt_x64_tmpl*.aln) regen="make templates"; full=0 ;;
 docs/rendered/README.md) regen="make all"; full=0 ;;
 docs/rendered/*/*) regen="make render-src"; full=1 ;;
 *) regen="make all"; full=0 ;;

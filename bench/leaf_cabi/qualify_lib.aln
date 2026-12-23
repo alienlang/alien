@@ -2066,7 +2066,7 @@
                (q-droots-syms-bad (cdr dsyms) d-off-m dv dn dsz))))
           (t (q-droots-syms-bad (cdr dsyms) d-off-m dv dn dsz))))))
 
-  ;; Verify no cut in `dv` splits any protected contiguous runtime range `(start, end]` (`src/xa_obj_elf.aln:1308-1325`).
+  ;; Verify no cut in `dv` splits any protected contiguous runtime range `(start, end]` (`src/obj/xa_obj_elf.aln:1308-1325`).
   (def- q-droots-prot-bad (pairs d-off-m dv dn)
     (if (null pairs)
       nil

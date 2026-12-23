@@ -316,7 +316,7 @@
       (if (and (fx> req-w 64) (fx<= req-w 256) (fx> thr 0))
         (assert-ok (cat "threads-above-64 req=" (str req-w) " actual=" (str thr)) (fx>= thr req-w))
         t)
-      ;; Exercise pmap-vec & pfold above 64 chunks (256-chunk ceiling in src/xa_acr_par.aln).
+      ;; Exercise pmap-vec & pfold above 64 chunks (256-chunk ceiling in src/acr/xa_acr_par.aln).
       (let* ((npar 4096)
              (gv (build-gen-vec 0 npar (vec-make npar 0)))
              (pm (pmap-vec (lambda ((x i64)) -> i64 (fx+ (fx* x 3) 1)) gv))

@@ -1,7 +1,7 @@
 ;;; tests/acr/t60_acr_uring_pbuf.aln -- Completion-based io_uring socket I/O (Wave 8A).
 ;;; Runs on every backend; with ALIEN_ACR_IO_URING=1 on a SINGLE_ISSUER | DEFER_TASKRUN
 ;;; kernel it exercises the multishot IORING_OP_RECV + provided buffer ring read path and
-;;; the batched IORING_OP_SEND write path (src/xa_acr_uring_pbuf.aln):
+;;; the batched IORING_OP_SEND write path (src/acr/xa_acr_uring_pbuf.aln):
 ;;;   a) 16 concurrent echo clients with 1..8 KiB payloads, chunked 13-byte and 700-byte
 ;;;      reads (partial buffer consumption) and enough traffic to cycle every buffer ring
 ;;;      more than four times

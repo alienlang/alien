@@ -1,0 +1,1526 @@
+;;; src/acr/xa_acr_compile.aln -- Full ACR M:N green-actor compiler pipeline
+;;; Assumes build/xa_compiler_all.aln + driver.aln + x64-switch.aln + acr-runtime.aln + acr-pass.aln are loaded before it.
+;;; Pure Stage-0 compliant Alien (xa-acr-* prefix, zero non-tail direct self-recursion, no stock edits).
+
+;;; ============================================================================
+;;; 1. Lowered Handwritten-ASM Call Signature Verifier
+;;; ============================================================================
+
+;; Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
+(def- xa-acr-c-check-asm-insts (is i n table roots-m)
+  (if (fx>= i n)
+    t
+    (let* ((ins (xa-air-v-inst-at is i))
+           (op (xa-air-inst-op ins)))
+      (if (and (xa-air-v-any-call-op-p op)
+               (not (xa-acr-asm-signature-ok (xa-air-inst-args ins)
+                      (xa-o2-collect-rhss (xa-air-inst-dsts ins) nil) table roots-m)))
+        (error (cat "acr-compile: ASM call signature mismatch: " (xa-air-v-callee-name (xa-air-inst-args ins))))
+        (xa-acr-c-check-asm-insts is (fx+ i 1) n table roots-m)))))
+
+;; Walk all blocks and tailcall terminators of one AIR-L function to verify ASM root signatures.
+(def- xa-acr-c-check-asm-blocks (bs i n table rets roots-m)
+  (if (fx>= i n)
+    t
+    (let* ((b (xa-air-v-blk-at bs i))
+           (is (xa-air-blk-insts b))
+           (term (xa-air-blk-term b))
+           (op (xa-air-term-op term)))
+      (xa-acr-c-check-asm-insts is 0 (xa-air-v-ninsts is) table roots-m)
+      (if (and (or (equal op "tailcall.rt") (equal op "tailcall") (equal op "tailcall.u"))
+               (not (xa-acr-asm-signature-ok (xa-air-term-args term) rets table roots-m)))
+        (error (cat "acr-compile: ASM tailcall signature mismatch: " (xa-air-v-callee-name (xa-air-term-args term))))
+        (xa-acr-c-check-asm-blocks bs (fx+ i 1) n table rets roots-m)))))
+
+;; Walk every lowered optional runtime routine against the indexed handwritten ASM root map.
+(def- xa-acr-c-check-asm-calls-m (fs roots-m)
+  (if (null fs)
+    t
+    (let* ((f (car fs))
+           (bs (xa-air-fn-blocks f)))
+      (xa-acr-c-check-asm-blocks bs 0 (xa-air-v-nblks bs) (xa-air-fn-valtbl f) (xa-air-fn-rets f) roots-m)
+      (xa-acr-c-check-asm-calls-m (cdr fs) roots-m))))
+
+;; Check every lowered optional runtime routine against declared handwritten ASM root signatures.
+(def- xa-acr-c-check-asm-calls (fs roots)
+  (xa-acr-c-check-asm-calls-m fs (xa-acr-index-asm-roots roots (map))))
+
+;;; ============================================================================
+;;; 2. User Codegen with Post-RA Preemption CFG Verification
+;;; ============================================================================
+
+;; Optimize one compiled x86-64 user function IR list, matching stock non-sandbox -O2 peephole quality.
+(def- xa-acr-c-peephole (ir-list cmod o2-p)
+  (if (or o2-p (null (xa-cmod-sandbox-p cmod)))
+    (xa-peephole-o2 ir-list)
+    (xa-peephole-for-mod ir-list cmod)))
+
+;; Verify post-RA CFG directly on the numeric peephole output with exact TC-addressing mode r15-p.
+;; True iff `x` is a `-g` zero-size DWARF debug marker label string (`xdbg_*`).
+(def- xa-acr-c-dbg-lbl-p (x)
+  (and (stringp x) (fx>= (len x) 5) (string-eq-at x 0 "xdbg_")))
+
+;; Push elements `v[i..n)` onto worklist `wl` (tail-recursive helper for `xa-acr-c-wl-dbg-refs`).
+(def- xa-acr-c-wl-push-vec (v i n wl)
+  (if (fx>= i n) wl (xa-acr-c-wl-push-vec v (fx+ i 1) n (cons (at v i) wl))))
+
+;; Tail-recursive O(N) worklist scanner collecting every `"xdbg_*"` string anywhere in `wl` (flat or nested
+;; pairs/lists/vectors) into `acc`.
+(def- xa-acr-c-wl-dbg-refs (wl acc)
+  (if (null wl)
+    acc
+    (let ((x (car wl)) (rest (cdr wl)))
+      (cond
+        ((xa-acr-c-dbg-lbl-p x) (xa-acr-c-wl-dbg-refs rest (cons x acc)))
+        ((pairp x) (xa-acr-c-wl-dbg-refs (cons (car x) (cons (cdr x) rest)) acc))
+        ((vecp x) (xa-acr-c-wl-dbg-refs (xa-acr-c-wl-push-vec x 0 (vec-len x) rest) acc))
+        (t (xa-acr-c-wl-dbg-refs rest acc))))))
+
+;; Insert every string in `xs` into set map `m`, failing closed on duplicate debug marker definitions.
+(def- xa-acr-c-put-list-set-uniq (xs m msg)
+  (cond
+    ((null xs) m)
+    ((xa-sb-has-p (car xs) m) (error (cat msg (car xs))))
+    (t (xa-acr-c-put-list-set-uniq (cdr xs) (xa-sb-put (car xs) t m) msg))))
+
+;; Fail closed if any string in `refs` is present in `dropped-m`.
+(def- xa-acr-c-check-refs-vs-dropped (refs dropped-m msg)
+  (cond
+    ((null refs) t)
+    ((xa-sb-has-p (car refs) dropped-m) (error (cat msg (car refs))))
+    (t (xa-acr-c-check-refs-vs-dropped (cdr refs) dropped-m msg))))
+
+;; Collect any `"xdbg_*"` string references from all jump-table target lists in `jtbl-map`.
+(def- xa-acr-c-collect-jtbl-dbg-refs (ks jtbl-map acc)
+  (if (null ks)
+    acc
+    (let ((ts (xa-sb-get-val (car ks) jtbl-map)))
+      (xa-acr-c-collect-jtbl-dbg-refs (cdr ks) jtbl-map
+        (if (null ts) acc (xa-acr-c-wl-dbg-refs (list ts) acc))))))
+
+;; Single-pass O(N) stripper for zero-size `-g` `(0 "xdbg_*")` markers after the function's entry label.
+;; Preserves the first `(0 ...)` unconditionally (even if named `xdbg_*`) and any duplicate of `entry-lbl`,
+;; fails closed on duplicate stripped `xdbg_*` definitions, and collects all `"xdbg_*"` non-label refs (flat/nested)
+;; plus kept `xdbg_*` entry labels in `refs` so cross-function duplicates with stripped markers also fail closed.
+(def- xa-acr-c-drop-dbg-lbls-loop (xs seen-entry entry-lbl fn-name drops dropped-m refs acc)
+  (if (null xs)
+    (list (reverse acc) drops dropped-m refs)
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins)))
+        (let ((lbl (nth 1 ins)))
+          (cond
+            ((not seen-entry)
+             (let ((refs1 (if (xa-acr-c-dbg-lbl-p lbl) (cons lbl refs) refs)))
+               (xa-acr-c-drop-dbg-lbls-loop (cdr xs) t lbl fn-name drops dropped-m refs1 (cons ins acc))))
+            ((and (xa-acr-c-dbg-lbl-p lbl) (not (equal lbl entry-lbl)))
+             (if (xa-sb-has-p lbl dropped-m)
+               (error (cat "acr-cfg-x64: duplicate debug marker label in " fn-name ": " lbl))
+               (xa-acr-c-drop-dbg-lbls-loop (cdr xs) t entry-lbl fn-name (cons lbl drops)
+                 (xa-sb-put lbl t dropped-m) refs acc)))
+            (t
+             (xa-acr-c-drop-dbg-lbls-loop (cdr xs) t entry-lbl fn-name drops dropped-m refs (cons ins acc)))))
+        (let ((refs1 (if (pairp ins) (xa-acr-c-wl-dbg-refs (list (cdr ins)) refs) refs)))
+          (xa-acr-c-drop-dbg-lbls-loop (cdr xs) seen-entry entry-lbl fn-name drops dropped-m refs1 (cons ins acc)))))))
+
+;; `-g` x86-64 IR without its zero-size `xdbg_*` statement/marker labels. Fails closed on duplicate stripped markers
+;; or any flat/nested non-label operand or jump-table target referencing a stripped marker, returning `(list clean drops refs)`.
+(def- xa-acr-c-drop-dbg-lbls (ir-list jtbl-map fn-name)
+  (if (null ir-list)
+    (list ir-list nil nil)
+    (let* ((res (xa-acr-c-drop-dbg-lbls-loop ir-list nil nil fn-name nil (map) nil nil))
+           (clean (nth 0 res)) (drops (nth 1 res)) (dropped-m (nth 2 res)) (refs0 (nth 3 res))
+           (refs (if (mapp jtbl-map) (xa-acr-c-collect-jtbl-dbg-refs (map-keys jtbl-map) jtbl-map refs0) refs0)))
+      (if (not (null drops))
+        (xa-acr-c-check-refs-vs-dropped refs dropped-m
+          (cat "acr-cfg-x64: debug marker label referenced in " fn-name ": "))
+        t)
+      (list (if (null drops) ir-list clean) drops refs))))
+
+;; Fail closed if any form in x86-64 IR/data list `xs` references a stripped `xdbg_*` label in `dropped-m`.
+(def- xa-acr-c-check-ir-no-dbg-ref (xs dropped-m check-lbl-p msg)
+  (if (null xs)
+    t
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (or check-lbl-p (not (equal (car ins) 0))))
+        (xa-acr-c-check-refs-vs-dropped (xa-acr-c-wl-dbg-refs (list (cdr ins)) nil) dropped-m msg)
+        t)
+      (xa-acr-c-check-ir-no-dbg-ref (cdr xs) dropped-m check-lbl-p msg))))
+
+;; Fail closed if any `(lbl . next-vaddr)` relocation entry in `cacc` targets a stripped `xdbg_*` label in `dropped-m`.
+(def- xa-acr-c-check-cacc-no-dbg-ref (cacc dropped-m msg)
+  (if (null cacc)
+    t
+    (let ((el (car cacc)))
+      (if (and (pairp el) (stringp (car el)) (xa-sb-has-p (car el) dropped-m))
+        (error (cat msg (car el)))
+        (xa-acr-c-check-cacc-no-dbg-ref (cdr cacc) dropped-m msg)))))
+
+;; Fail closed if any stripped `xdbg_*` label in `dropped-m` is defined more than once in `ncode`.
+(def- xa-acr-c-check-code-lbl-uniq (xs dropped-m seen msg)
+  (if (null xs)
+    t
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins)) (stringp (nth 1 ins)) (xa-sb-has-p (nth 1 ins) dropped-m))
+        (let ((nm (nth 1 ins)))
+          (if (xa-sb-has-p nm seen)
+            (error (cat msg nm))
+            (xa-acr-c-check-code-lbl-uniq (cdr xs) dropped-m (xa-sb-put nm t seen) msg)))
+        (xa-acr-c-check-code-lbl-uniq (cdr xs) dropped-m seen msg)))))
+
+;; Module-scope fail-closed check for x86-64 ELF output: rejects duplicate stripped `xdbg_*` definitions (across
+;; functions, pre-user runtime/asm `pre-tbl`, or data) and any cross-function, `cacc` relocation, or data reference.
+(def xa-acr-c-check-elf-scope-dbg (all-drops all-refs pre-tbl sstf rtdata udata)
+  (if (null all-drops)
+    t
+    (let ((dropped-m (xa-acr-c-put-list-set-uniq all-drops (map) "acr-cfg-x64: duplicate debug marker label: ")))
+      (xa-acr-c-check-refs-vs-dropped all-refs dropped-m "acr-cfg-x64: debug marker label referenced: ")
+      (if (mapp pre-tbl)
+        (xa-acr-c-check-refs-vs-dropped (xa-acr-c-wl-dbg-refs (list (map-keys pre-tbl)) nil) dropped-m
+          "acr-cfg-x64: duplicate debug marker label: ")
+        t)
+      (if (pairp sstf) (xa-acr-c-check-cacc-no-dbg-ref (nth 2 sstf) dropped-m "acr-cfg-x64: debug marker label referenced: ") t)
+      (xa-acr-c-check-ir-no-dbg-ref rtdata dropped-m t "acr-cfg-x64: debug marker label in data: ")
+      (xa-acr-c-check-ir-no-dbg-ref udata dropped-m t "acr-cfg-x64: debug marker label in data: ")
+      t)))
+
+;; Module-scope fail-closed check for x86-64 relocatable `.o` ObjBundle output.
+(def xa-acr-c-check-obj-scope-dbg (all-drops all-refs ncode ndata bss-lbls gdefs)
+  (if (null all-drops)
+    t
+    (let ((dropped-m (xa-acr-c-put-list-set-uniq all-drops (map) "acr-cfg-x64: duplicate debug marker label: ")))
+      (xa-acr-c-check-refs-vs-dropped all-refs dropped-m "acr-cfg-x64: debug marker label referenced: ")
+      (xa-acr-c-check-code-lbl-uniq ncode dropped-m (map) "acr-cfg-x64: duplicate debug marker label: ")
+      (xa-acr-c-check-ir-no-dbg-ref ncode dropped-m nil "acr-cfg-x64: debug marker label referenced: ")
+      (xa-acr-c-check-ir-no-dbg-ref ndata dropped-m t "acr-cfg-x64: debug marker label in data: ")
+      (xa-acr-c-check-refs-vs-dropped
+        (xa-acr-c-wl-dbg-refs (list (if (mapp bss-lbls) (map-keys bss-lbls) bss-lbls)) nil) dropped-m
+        "acr-cfg-x64: duplicate debug marker label: ")
+      (xa-acr-c-check-refs-vs-dropped (xa-acr-c-wl-dbg-refs (list gdefs) nil) dropped-m
+        "acr-cfg-x64: debug marker label referenced: ")
+      t)))
+
+;; Verify post-RA x86-64 preemption CFG when `preempt-p` is truthy, returning `(cons drops refs)` for module-scope checks.
+(def xa-acr-c-verify-user-ir (fname ir-list jtbl-map preempt-p r15-p dbg-p)
+  (if (null preempt-p)
+    (cons nil nil)
+    (let* ((dr (if dbg-p (xa-acr-c-drop-dbg-lbls ir-list jtbl-map fname) (list ir-list nil nil)))
+           (vr (xa-acr-verify-post-ra-cfg-norm fname (nth 0 dr) jtbl-map r15-p)))
+      (if (and (pairp vr) (car vr))
+        (cons (nth 1 dr) (nth 2 dr))
+        (error (cat "acr-compile: post-RA CFG verification failed in " fname))))))
+
+;; Conservative upper bound on the stack bytes one compiled x86-64 function claims below its entry rsp: the return
+;; address plus every push / push-i, `sub rsp, +k`, `add rsp, -k`, `lea rsp, [rsp - k]`, and 16 bytes for `and rsp`.
+;; Sizes the green-stack guard margin so no guarded entry can step a frame over the guard page (rt_acr_ensure_sched).
+(def- xa-acr-c-frame-bytes (ir-list acc)
+  (if (null ir-list)
+    acc
+    (let* ((ins (car ir-list))
+           (op (if (pairp ins) (car ins) -1))
+           (add (case op
+                  ((18 20) 8)
+                  (12 (let ((k (nth 2 ins)))
+                        (if (and (equal (nth 1 ins) 4) (numberp k) (> k 0)) k 0)))
+                  (11 (let ((k (nth 2 ins)))
+                        (if (and (equal (nth 1 ins) 4) (numberp k) (< k 0)) (- 0 k) 0)))
+                  (14 (let ((k (nth 3 ins)))
+                        (if (and (equal (nth 1 ins) 4) (equal (nth 2 ins) 4) (numberp k) (< k 0)) (- 0 k) 0)))
+                  (31 (if (equal (nth 1 ins) 4) 16 0))
+                  (else 0))))
+      (xa-acr-c-frame-bytes (cdr ir-list) (+ acc add)))))
+
+;; Larger of the running maximum frame claim `mf` and the claim of one compiled function IR list.
+(def- xa-acr-c-max-frame (mf ir-list)
+  (let ((fb (xa-acr-c-frame-bytes ir-list 8)))
+    (if (> fb mf) fb mf)))
+
+;; Compile and check one function with a pre-allocated RA target before handing IR to either assembler path.
+(def- xa-acr-c-compile-one (afn fn-lbl-map data-map cmod o2-p preempt-p target)
+  (let* ((old-data (xa-cmod-xcmdata cmod))
+         (res (xa-be-x64-compile-fn-with-tgt afn fn-lbl-map data-map cmod nil (not (null (xa-cmod-sandbox-p cmod))) target)))
+    (if (xa-air-err-p res)
+      (error (cdr res))
+      (let* ((payload (cdr res))
+             (new-cmod0 (nth 1 payload))
+             (be-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 6 (nth 2 payload)) nil))
+             (new-cmod (if (null be-ev) new-cmod0 (xa-on-cmod-add-ev new-cmod0 be-ev)))
+             (opt0 (xa-acr-c-peephole (car payload) new-cmod o2-p))
+             (opt (if preempt-p (xa-acr-inline-poll-x64 opt0 (xa-air-fn-name afn) nil) opt0))
+             (jtbl-map (if preempt-p
+                         (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
+                         nil))
+             (vdr (xa-acr-c-verify-user-ir (xa-air-fn-name afn) opt jtbl-map preempt-p nil
+                    (not (null (xa-cmod-xcmdbg new-cmod))))))
+        (list opt (xa-par-reset-code new-cmod) (car vdr) (cdr vdr))))))
+
+;; Compile checked non-top user defs sequentially: streams onto `sst` when non-nil, else collects IR lists in `irs`.
+(def- xa-acr-c-compile-user-fns-seq (funcs fn-lbl-map data-map cmod o2-p preempt-p target sst irs mf dbg-drops dbg-refs)
+  (if (null funcs)
+    (list cmod (if (null sst) (reverse irs) sst) mf dbg-drops dbg-refs)
+    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p target))
+           (ir (nth 0 r)))
+      (xa-acr-c-compile-user-fns-seq (cdr funcs) fn-lbl-map data-map (nth 1 r) o2-p preempt-p target
+        (if (null sst) nil (xa-stream-add-fn-ir-user ir 4194304 sst))
+        (if (null sst) (cons ir irs) nil)
+        (xa-acr-c-max-frame mf ir)
+        (if (null (nth 2 r)) dbg-drops (xa-rev-prepend (nth 2 r) dbg-drops))
+        (if (null (nth 3 r)) dbg-refs (xa-rev-prepend (nth 3 r) dbg-refs))))))
+
+;; Compile, verify post-RA CFG, and stream one parallel worker's chunk of ACR user functions.
+(def- xa-acr-c-par-compile-user-loop (funcs fn-lbl-map data-map mod o2-p preempt-p target sst sdefs mf dbg-drops dbg-refs)
+  (if (null funcs)
+    (list mod sst sdefs mf dbg-drops dbg-refs)
+    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map mod o2-p preempt-p target))
+           (opt (nth 0 r))
+           (nmod (nth 1 r))
+           (streamed (xa-par-stream-fn opt sst sdefs)))
+      (xa-acr-c-par-compile-user-loop (cdr funcs) fn-lbl-map data-map nmod o2-p preempt-p target
+        (car streamed) (cdr streamed) (xa-acr-c-max-frame mf opt)
+        (if (null (nth 2 r)) dbg-drops (xa-rev-prepend (nth 2 r) dbg-drops))
+        (if (null (nth 3 r)) dbg-refs (xa-rev-prepend (nth 3 r) dbg-refs))))))
+
+;; Push bytes s[0..i] in reverse order onto acc so reversing acc places the last byte first in reverse cacc order.
+(def- xa-acr-c-push-str-pk-rev (s i acc)
+  (if (fx< i 0)
+    acc
+    (xa-acr-c-push-str-pk-rev s (fx- i 1) (cons (xa-pk1 (char-code-at s i)) acc))))
+
+;; Expand raw string chunks (opcode 48 ascii) in reverse code accumulator cacc into packed xa-pk1 fixnums
+;; for xa-par-pack-cacc without modifying stock xa_comp_mod.
+(def- xa-acr-c-norm-cacc-strs (cacc acc)
+  (if (null cacc)
+    (reverse acc)
+    (let ((el (car cacc)))
+      (if (stringp el)
+        (xa-acr-c-norm-cacc-strs (cdr cacc) (xa-acr-c-push-str-pk-rev el (fx- (len el) 1) acc))
+        (xa-acr-c-norm-cacc-strs (cdr cacc) (cons el acc))))))
+
+;; Parallel x86-64 ACR user codegen worker returning a 16-byte-aligned packed chunk plus its max frame claim.
+(def- xa-acr-c-par-compile-user-chunk (task)
+  (let* ((base-id (nth 0 task))
+         (chunk-funcs (nth 1 task))
+         (mod1b (nth 2 task))
+         (fn-lbl-map (nth 3 task))
+         (data-map (nth 4 task))
+         (o2-p (nth 5 task))
+         (preempt-p (nth 6 task))
+         (m0 (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
+               :symord nil :strord nil :bigord nil :quos nil :data nil))
+         (target (xa-air-ra-target-x64))
+         (res (xa-acr-c-par-compile-user-loop chunk-funcs fn-lbl-map data-map m0 o2-p preempt-p
+                target (xa-stream-new 0 nil) nil 0 nil nil))
+         (mf-mod (nth 0 res))
+         (csst (nth 1 res))
+         (sdefs (nth 2 res))
+         (chunk-mf (nth 3 res))
+         (cpos0 (car csst))
+         (cpad (if o2-p (xa-align64-pad cpos0) (xa-align32-pad cpos0)))
+         (cpos (fx+ cpos0 cpad))
+         (cacc (xa-acr-c-norm-cacc-strs (xa-push-nops cpad (nth 2 csst)) nil))
+         (packed (xa-par-pack-cacc cacc 0 nil nil)))
+    (list cpos
+          (nth 0 packed)
+          (nth 1 packed)
+          (nth 2 packed)
+          sdefs
+          (xa-cmod-xcmcold mf-mod)
+          (xa-cmod-xcmsymord mf-mod)
+          (xa-cmod-xcmstrord mf-mod)
+          (xa-cmod-xcmbigord mf-mod)
+          (xa-cmod-xcmquos mf-mod)
+          (xa-cmod-xcmdata mf-mod)
+          chunk-mf
+          nil
+          (nth 4 res)
+          (nth 5 res))))
+
+;; Fold max frame byte claim plus stripped `-g` debug markers and `xdbg_*` refs across all parallel worker chunks.
+;; Slot 12 is reserved for `xa-par-merge-chunks-range` opt-notes payloads, so ACR `-g` drops/refs live at slots 13/14.
+(def- xa-acr-c-fold-chunk-meta (res-vec i n mf drops refs)
+  (if (fx>= i n)
+    (list mf drops refs)
+    (let* ((cr (at res-vec i)) (cmf (nth 11 cr)) (cd (nth 13 cr)) (crfs (nth 14 cr)))
+      (xa-acr-c-fold-chunk-meta res-vec (fx+ i 1) n (if (> cmf mf) cmf mf)
+        (if (null cd) drops (xa-rev-prepend cd drops))
+        (if (null crfs) refs (xa-rev-prepend crfs refs))))))
+
+;; Compile and post-RA verify non-top user functions using parallel pmap-vec workers when >= 16 functions exist.
+;; Streams/merges onto `sst` when non-nil (`(list cmod sst mf drops refs)`); when `sst` is nil, returns precompiled
+;; `(list kind payload cmod-next mf drops refs pa-mask)` for exact `_pa` trampoline discovery before Stage 2.
+(def- xa-acr-c-compile-user-fns (funcs mod-data fn-lbl-map data-map cmod o2-p preempt-p sst mf)
+  (let ((cmod (xa-pgo-cmod-with-noguard cmod funcs)) (n-fns (xa-list-len funcs)))
+    (if (and (>= n-fns 16) (null (xa-cmod-sandbox-p cmod)))
+      (let* ((cmodp (xa-air-preintern-data-loop mod-data cmod))
+             (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
+             (nworkers (if (>= n-fns 32) 8 4))
+             (id0 (xa-cmod-xcmid cmodp))
+             (tasks (xa-pgo-split-chunks-or-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map o2-p preempt-p (xa-cmod-pgo cmodp)))
+             (res-vec (pmap-vec xa-acr-c-par-compile-user-chunk tasks))
+             (meta (xa-acr-c-fold-chunk-meta res-vec 0 (vec-len res-vec) mf nil nil)))
+        (if (null sst)
+          (list 'par res-vec (xa-cmod-upd cmodp :id (+ id0 (* (+ nworkers 1) 10000000)))
+            (nth 0 meta) (nth 1 meta) (nth 2 meta) (xa-m4b-chunks-fpx-pa-mask res-vec nil))
+          (let ((merged (xa-air-par-merge-chunks res-vec cmodp sst o2-p)))
+            (list (car merged) (cdr merged) (nth 0 meta) (nth 1 meta) (nth 2 meta)))))
+      (let ((sr (xa-acr-c-compile-user-fns-seq funcs fn-lbl-map data-map cmod o2-p preempt-p
+                  (xa-air-ra-target-x64) sst nil mf nil nil)))
+        (if (null sst)
+          (list 'seq (nth 1 sr) (xa-cmod-upd (nth 0 sr) :code nil) (nth 2 sr) (nth 3 sr) (nth 4 sr)
+            (xa-be-x64-irs-fpx-pa-mask (nth 1 sr) 0))
+          sr)))))
+
+;; Compile shaken optional ACR runtime routines in parallel via pmap-vec when >= 16 routines survive.
+(def- xa-acr-c-compile-opt-fns (opt-fns opt-data merged-lbls opt-dm cmod0d sst2)
+  (let* ((orig-pgo (xa-cmod-pgo cmod0d))
+         (cmod0d (if (null orig-pgo) cmod0d (xa-cmod-without-pgo cmod0d)))
+         (n-opt (xa-list-len opt-fns))
+         (res
+    (if (and (>= n-opt 16) (null (xa-cmod-sandbox-p cmod0d)))
+      (let* ((cmodp (xa-air-preintern-data-loop opt-data cmod0d))
+             (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
+             (nworkers (if (>= n-opt 32) 8 4))
+             (id0 (xa-cmod-xcmid cmodp))
+             (tasks (xa-air-split-chunks-rr opt-fns nworkers id0 10000000 cmodw merged-lbls opt-dm nil nil))
+             (res-vec (pmap-vec xa-air-par-compile-chunk tasks))
+             (pos0 (car sst2))
+             (pad0 (if (xa-cmod-o2-p cmod0d) (xa-align64-pad pos0) (xa-align32-pad pos0)))
+             (pos0a (fx+ pos0 pad0))
+             (acc0a (xa-push-nops pad0 (nth 2 sst2))))
+        (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst2) acc0a
+          (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+          (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+          (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+          (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
+      (xa-air-compile-fns-loop opt-fns merged-lbls opt-dm cmod0d nil sst2))))
+    (if (null orig-pgo) res (cons (xa-cmod-set-pgo (car res) orig-pgo) (cdr res)))))
+
+;; Collect sequential top-init IR while retaining its contribution to the frame guard and `-g` debug markers.
+(def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p target acc mf dbg-drops dbg-refs)
+  (if (null funcs)
+    (list cmod (reverse acc) mf dbg-drops dbg-refs)
+    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p target))
+           (ir (nth 0 r)))
+      (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map (nth 1 r) o2-p preempt-p target
+        (cons ir acc) (xa-acr-c-max-frame mf ir)
+        (if (null (nth 2 r)) dbg-drops (xa-rev-prepend (nth 2 r) dbg-drops))
+        (if (null (nth 3 r)) dbg-refs (xa-rev-prepend (nth 3 r) dbg-refs))))))
+
+;; Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
+;; label or its quad is missing (the runtime would otherwise size the guard margin for a zero-byte frame).
+(def- xa-acr-c-patch-max-frame (xs mf acc)
+  (cond
+    ((null xs) (error "acr-compile: acr_max_frame missing from the ACR runtime .data"))
+    ((and (pairp (car xs)) (equal (car (car xs)) 0) (equal (nth 1 (car xs)) "acr_max_frame"))
+     (if (and (pairp (cdr xs)) (pairp (car (cdr xs))) (equal (car (car (cdr xs))) 46))
+       (xa-append-fast (reverse acc) (cons (car xs) (xa-cl2 46 mf (cdr (cdr xs)))))
+       (error "acr-compile: acr_max_frame is not followed by a quad")))
+    (t (xa-acr-c-patch-max-frame (cdr xs) mf (cons (car xs) acc)))))
+
+;;; ============================================================================
+;;; 3. Full ACR Compilation Pipeline (Trusted Bundled Manifest Only)
+;;; ============================================================================
+
+;; Return the 13-byte x86-64 prefetch sequence warming incoming stack frame and TC lines behind wrgsbase:
+;; prefetcht0 (%rsi) [0F 18 0E], prefetcht0 (%rdx) [0F 18 0A], prefetcht0 0x1e000(%rdx) [0F 18 8A 00 E0 01 00].
+(def- xa-acr-c-switch-prefetch-bytes ()
+  (bytes-concat
+    (list (bytes-byte 15) (bytes-byte 24) (bytes-byte 14)
+          (bytes-byte 15) (bytes-byte 24) (bytes-byte 10)
+          (bytes-byte 15) (bytes-byte 24) (bytes-byte 138)
+          (bytes-u32 122880))))
+
+;; Inject prefetcht0 hints right before the first (push 5) inside rt_acr_ctx_switch (post-validation, pre-wrgsbase).
+;; Matches both numeric (xa-op-id) and string opcodes; fails closed if rt_acr_ctx_switch or its prologue push is missing.
+(def- xa-acr-c-patch-switch-loop (xs in-sw done acc)
+  (cond
+    ((null xs)
+     (if done (reverse acc) (error "acr-compile: rt_acr_ctx_switch prologue missing for prefetch injection")))
+    ((and (not done)
+          (or (equal (car xs) (list (xa-op-id "label") "rt_acr_ctx_switch"))
+              (equal (car xs) (list "label" "rt_acr_ctx_switch"))))
+     (xa-acr-c-patch-switch-loop (cdr xs) t nil (cons (car xs) acc)))
+    ((and in-sw (not done)
+          (or (equal (car xs) (list (xa-op-id "push") 5))
+              (equal (car xs) (list "push" 5))))
+     (xa-acr-c-patch-switch-loop (cdr xs) nil t
+       (cons (car xs) (xa-cl2 (xa-op-id "ascii") (xa-acr-c-switch-prefetch-bytes) acc))))
+    (t (xa-acr-c-patch-switch-loop (cdr xs) in-sw done (cons (car xs) acc)))))
+
+;; Apply the x86-64 rt_acr_ctx_switch prefetch transform to an ACR handwritten ASM IR list.
+(def- xa-acr-c-patch-switch-ir (asm-ir)
+  (xa-acr-c-patch-switch-loop asm-ir nil nil nil))
+
+;; Build an Alien-S statement storing worker w's approximate stealable Split Chase-Lev deque length into out-sym
+;; (max(0, load-acq(stc+128000 [CL_SPLIT]) - load-acq(stc+127936 [CL_TOP])); 0 when stc is null).
+(def xa-acr-cl-len-set-form (w-sym out-sym)
+  `(let ((cl_ls i64 (load-acq i64 (i64->ptr ,w-sym) 48)))
+     (if (== cl_ls 0)
+       (set! ,out-sym 0)
+       (let ((cl_ld i64 (- (load-acq i64 (i64->ptr (+ cl_ls 128000)) 0)
+                           (load-acq i64 (i64->ptr (+ cl_ls 127936)) 0))))
+         (set! ,out-sym (if (> cl_ld 0) cl_ld 0))))))
+
+;; Build an Alien-S statement storing worker w's exact owner-side Split Chase-Lev depth (bottom - top) into out-sym.
+;; Owner-only: reads CL_BOT (+128064) and refreshes CL_CTOP (+128072) only when non-empty.
+(def xa-acr-cl-owner-depth-form (w-sym out-sym)
+  `(let* ((cl_ds i64 (load i64 (i64->ptr ,w-sym) 48))
+          (cl_db i64 (load i64 (i64->ptr (+ cl_ds 128064)) 0))
+          (cl_dc i64 (load i64 (i64->ptr (+ cl_ds 128072)) 0)))
+     (if (<= cl_db cl_dc)
+       (set! ,out-sym 0)
+       (let ((cl_dt i64 (load-acq i64 (i64->ptr (+ cl_ds 127936)) 0)))
+         (store i64 (i64->ptr (+ cl_ds 128072)) 0 cl_dt)
+         (set! ,out-sym (if (> cl_db cl_dt) (- cl_db cl_dt) 0))))))
+
+;; Build an Alien-S form setting empty-sym to 1 iff owner worker w's Split Chase-Lev deque is empty.
+;; Uses owner-private CL_BOT (+128064) and CL_CTOP (+128072) for a zero-atomic fast check.
+(def xa-acr-cl-owner-empty-form (w-sym empty-sym)
+  (xa-air-rt-tmpl-p
+    "(let* ((cl_es i64 (load i64 (i64->ptr $w) 48)) (cl_eb i64 (load i64 (i64->ptr (+ cl_es 128064)) 0)) (cl_ec i64 (load i64 (i64->ptr (+ cl_es 128072)) 0))) (if (<= cl_eb cl_ec) (set! $e 1) (if (> cl_eb (load i64 (i64->ptr (+ cl_es 128000)) 0)) (set! $e 0) (let ((cl_et i64 (load-acq i64 (i64->ptr (+ cl_es 127936)) 0))) (store i64 (i64->ptr (+ cl_es 128072)) 0 cl_et) (set! $e (if (<= cl_eb cl_et) 1 0))))))"
+    "$w $e" (list w-sym empty-sym)))
+
+;; Build an Alien-S owner push into worker w's 256-slot Split Chase-Lev deque (sched TC +127936 CL_TOP, +128000
+;; CL_SPLIT, +128064 CL_BOT, +128072 CL_CTOP, +128128 CL_BUF[256]). When pub-all-p is set or any peer worker is
+;; idle (acr_idle_sleepers/acr_idle_nappers != 0), publishes CL_SPLIT = CL_BOT immediately via store-rel; otherwise
+;; keeps up to 8 items private for zero-fence pops. Spills to locked FIFO rt_acr_runq_push_locked when full (256).
+(def- xa-acr-cl-push-ex-form (w-sym act-sym held-lock-p pub-all-p)
+  (let ((pub (car (xa-std-parse-lisp
+                    (if pub-all-p
+                      "(store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 cl_nb)"
+                      "(if (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0)) (store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 cl_nb) (if (>= (- cl_nb cl_sp) 16) (store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 (- cl_nb 8))))"))))
+        (ovf (xa-air-rt-tmpl-p
+               (if held-lock-p
+                 "(call-void \"rt_acr_runq_push_locked\" $w $a)"
+                 "(progn (if (!= (xchg i64 (i64->ptr $w) 0 1) 0) (call-void \"rt_spin_lock\" $w)) (call-void \"rt_acr_runq_push_locked\" $w $a) (store-rel i64 (i64->ptr $w) 0 0))")
+               "$w $a" (list w-sym act-sym))))
+    (xa-air-rt-tmpl-p
+      "(let* ((cl_ps i64 (load i64 (i64->ptr $w) 48)) (cl_pb i64 (load i64 (i64->ptr (+ cl_ps 128064)) 0)) (cl_pt i64 (load i64 (i64->ptr (+ cl_ps 128072)) 0))) (if (>= (- cl_pb cl_pt) 256) (progn (set! cl_pt (load-acq i64 (i64->ptr (+ cl_ps 127936)) 0)) (store i64 (i64->ptr (+ cl_ps 128072)) 0 cl_pt))) (if (< (- cl_pb cl_pt) 256) (let ((cl_nb i64 (+ cl_pb 1)) (cl_sp i64 (load i64 (i64->ptr (+ cl_ps 128000)) 0))) (storex i64 (i64->ptr (+ cl_ps 128128)) (and cl_pb 255) 8 0 $a) (store i64 (i64->ptr (+ cl_ps 128064)) 0 cl_nb) $p) $o))"
+      "$w $a $p $o" (list w-sym act-sym pub ovf))))
+
+;; Build an Alien-S owner push into worker w's Split Chase-Lev deque (publishes immediately when any peer is idle).
+(def xa-acr-cl-push-form (w-sym act-sym held-lock-p)
+  (xa-acr-cl-push-ex-form w-sym act-sym held-lock-p nil))
+
+;; Build an Alien-S owner push that unconditionally publishes CL_SPLIT = CL_BOT (delivery wakes & stolen remainders).
+(def xa-acr-cl-push-pub-form (w-sym act-sym held-lock-p)
+  (xa-acr-cl-push-ex-form w-sym act-sym held-lock-p t))
+
+;; Build an Alien-S Split Chase-Lev owner LIFO pop into out-sym (0 if empty).
+;; Private fast path (CL_BOT > CL_SPLIT): zero fence, zero lock, zero CAS (~2 ns), publishing any remaining private
+;; items immediately if an idle peer appeared. Split boundary (CL_BOT == CL_SPLIT): reclaims at most 1 item while
+;; any peer is idle (leaving the rest public for thieves), or up to 8 items when all workers are busy.
+(def xa-acr-cl-pop-bottom-form (w-sym out-sym)
+  (xa-air-rt-tmpl-p
+    "(let* ((cl_bs i64 (load i64 (i64->ptr $w) 48)) (cl_b0 i64 (load i64 (i64->ptr (+ cl_bs 128064)) 0)) (cl_s0 i64 (load i64 (i64->ptr (+ cl_bs 128000)) 0))) (if (> cl_b0 cl_s0) (let ((cl_b i64 (- cl_b0 1))) (store i64 (i64->ptr (+ cl_bs 128064)) 0 cl_b) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_b 255) 8 0)) (if (and (> cl_b cl_s0) (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0))) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 cl_b))) (if (> cl_s0 (load i64 (i64->ptr (+ cl_bs 128072)) 0)) (let* ((cl_av i64 (- cl_s0 (load i64 (i64->ptr (+ cl_bs 128072)) 0))) (cl_idle i64 (if (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0)) 1 0)) (cl_tk0 i64 (shr (+ cl_av 1) 1)) (cl_tk i64 (if (!= cl_idle 0) 1 (if (< cl_tk0 1) 1 (if (> cl_tk0 8) 8 cl_tk0)))) (cl_ns i64 (- cl_s0 cl_tk))) (store i64 (i64->ptr (+ cl_bs 128000)) 0 cl_ns) (fence) (let ((cl_t i64 (load-acq i64 (i64->ptr (+ cl_bs 127936)) 0))) (store i64 (i64->ptr (+ cl_bs 128072)) 0 cl_t) (if (< cl_t cl_ns) (let ((cl_p i64 (- cl_s0 1))) (store i64 (i64->ptr (+ cl_bs 128064)) 0 cl_p) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_p 255) 8 0))) (if (< cl_t (- cl_s0 1)) (let ((cl_p i64 (- cl_s0 1))) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 128064)) 0 cl_p) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_p 255) 8 0))) (if (== cl_t (- cl_s0 1)) (let ((cl_a i64 (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_t 255) 8 0))) (let-mv ((_cl_o i64) (cl_ok b1)) (cas i64 (i64->ptr (+ cl_bs 127936)) 0 cl_t (+ cl_t 1)) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 128064)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 128072)) 0 (+ cl_t 1)) (if cl_ok (progn (if (and (== (load-acq i64 (i64->ptr $w) 152) 0) (== (load-acq i64 (i64->ptr (+ cl_bs 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (set! $o cl_a))))) (progn (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 cl_t) (store i64 (i64->ptr (+ cl_bs 128064)) 0 cl_t))))))))))"
+    "$w $o" (list w-sym out-sym)))
+
+;; Build an Alien-S Split Chase-Lev owner FIFO pop from CL_TOP into out-sym (0 if empty).
+;; Publishes any private items when public is empty so FIFO fairness never stalls behind private slots.
+(def xa-acr-cl-pop-top-form (w-sym out-sym)
+  (xa-air-rt-tmpl-p
+    "(let* ((cl_ts i64 (load i64 (i64->ptr $w) 48)) (cl_tb i64 (load i64 (i64->ptr (+ cl_ts 128064)) 0))) (if (> cl_tb (load i64 (i64->ptr (+ cl_ts 128072)) 0)) (let ((cl_sp i64 (load i64 (i64->ptr (+ cl_ts 128000)) 0))) (if (and (< cl_sp cl_tb) (<= cl_sp (load-acq i64 (i64->ptr (+ cl_ts 127936)) 0))) (progn (set! cl_sp cl_tb) (store-rel i64 (i64->ptr (+ cl_ts 128000)) 0 cl_sp))) (while (== 1 1) (let ((cl_tt i64 (load-acq i64 (i64->ptr (+ cl_ts 127936)) 0))) (if (>= cl_tt cl_sp) (progn (store i64 (i64->ptr (+ cl_ts 128072)) 0 cl_tt) (if (< cl_sp cl_tb) (progn (set! cl_sp cl_tb) (store-rel i64 (i64->ptr (+ cl_ts 128000)) 0 cl_sp) (continue))) (break))) (let ((cl_ta i64 (loadx i64 (i64->ptr (+ cl_ts 128128)) (and cl_tt 255) 8 0))) (let-mv ((_cl_to i64) (cl_tok b1)) (cas i64 (i64->ptr (+ cl_ts 127936)) 0 cl_tt (+ cl_tt 1)) (if cl_tok (progn (store i64 (i64->ptr (+ cl_ts 128072)) 0 (+ cl_tt 1)) (if (and (== (+ cl_tt 1) cl_tb) (== (load-acq i64 (i64->ptr $w) 152) 0) (== (load-acq i64 (i64->ptr (+ cl_ts 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (set! $o cl_ta) (break))))))))))"
+    "$w $o" (list w-sym out-sym)))
+
+;; Build an Alien-S form flushing worker w's batched load delta (tc+127576) and Chase-Lev stolen-out count
+;; (tc+127944) into w+56 while holding w.lock.
+(def xa-acr-cl-flush-load-locked-form (w-sym tc-sym)
+  (xa-air-rt-tmpl-p
+    "(let ((cl_ld i64 (load i64 (i64->ptr (+ $t 127576)) 0)) (cl_so i64 (if (!= (load-acq i64 (i64->ptr (+ $t 127944)) 0) 0) (xchg i64 (i64->ptr (+ $t 127944)) 0 0) 0))) (if (or (!= cl_ld 0) (!= cl_so 0)) (progn (if (!= cl_ld 0) (store i64 (i64->ptr (+ $t 127576)) 0 0)) (store i64 (i64->ptr $w) 56 (+ (load i64 (i64->ptr $w) 56) (- cl_ld cl_so))))))"
+    "$w $t" (list w-sym tc-sym)))
+
+;; Build an Alien-S form (caller holds w.lock and MUST release w.lock via this form!) that pops 1 FIFO actor
+;; when servicing an I/O-woken batch (streak > 0 or cl_hd+128 != 0, keeping subsequent I/O actors in w+8 for
+;; 1-atomic strict-FIFO park_wait_io handoffs), else detaches w+8 in O(1) when w+152 <= available Split Chase-Lev
+;; room (~5 ns locked, zero actor cache misses inside w.lock) or unlinks a bounded 16-actor prefix otherwise.
+(def xa-acr-cl-drain-ovf-unlock-form (w-sym tc-sym act-sym)
+  (xa-air-rt-tmpl-p
+    "(let ((cl_hd i64 (load i64 (i64->ptr $w) 8)) (cl_ovf i64 (load i64 (i64->ptr $w) 152)) (cl_b i64 (load i64 (i64->ptr (+ $t 128064)) 0)) (cl_t i64 (load-acq i64 (i64->ptr (+ $t 127936)) 0)) (cl_batch i64 0)) (store i64 (i64->ptr (+ $t 128072)) 0 cl_t) (if (!= cl_hd 0) (if (or (> streak 0) (!= (load i64 (i64->ptr cl_hd) 128) 0)) (let ((cl_nx0 i64 (load i64 (i64->ptr cl_hd) 56))) (store i64 (i64->ptr cl_hd) 56 0) (store i64 (i64->ptr $w) 8 cl_nx0) (if (== cl_nx0 0) (store i64 (i64->ptr $w) 16 0)) (call-void \"rt_acr_runq_dec_locked\" $w 1) (store-rel i64 (i64->ptr $w) 0 0) (set! $a cl_hd) (store i64 (i64->ptr cl_hd) 16 1)) (let ((cl_room i64 (- 256 (- cl_b cl_t)))) (if (and (> cl_ovf 0) (<= cl_ovf cl_room)) (progn (set! cl_batch cl_hd) (store i64 (i64->ptr $w) 8 0) (store i64 (i64->ptr $w) 16 0) (store i64 (i64->ptr $w) 152 0) (if (and (== cl_ovf 1) (<= cl_b cl_t) (== (load-acq i64 (i64->ptr (+ $t 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (store-rel i64 (i64->ptr $w) 0 0)) (let ((cl_lim i64 (if (> cl_room 16) 16 cl_room)) (cl_cur i64 (load i64 (i64->ptr cl_hd) 56)) (cl_dr i64 0)) (store i64 (i64->ptr cl_hd) 56 0) (set! $a cl_hd) (while (and (!= cl_cur 0) (< cl_dr cl_lim)) (let ((cl_nx i64 (load i64 (i64->ptr cl_cur) 56))) (store i64 (i64->ptr cl_cur) 56 0) (storex i64 (i64->ptr (+ $t 128128)) (and (+ cl_b cl_dr) 255) 8 0 cl_cur) (set! cl_dr (+ cl_dr 1)) (set! cl_cur cl_nx))) (store i64 (i64->ptr $w) 8 cl_cur) (if (== cl_cur 0) (store i64 (i64->ptr $w) 16 0)) (let ((cl_rem i64 (- cl_ovf (+ cl_dr 1)))) (store i64 (i64->ptr $w) 152 (if (> cl_rem 0) cl_rem 0))) (store-rel i64 (i64->ptr $w) 0 0) (store i64 (i64->ptr cl_hd) 16 1) (if (> cl_dr 0) (let ((cl_nb i64 (+ cl_b cl_dr))) (store i64 (i64->ptr (+ $t 128064)) 0 cl_nb) (store-rel i64 (i64->ptr (+ $t 128000)) 0 cl_nb) (fence) (if (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (call-void \"rt_acr_wake_sleeping_peer\" $w)))))))) (store-rel i64 (i64->ptr $w) 0 0)) (if (!= cl_batch 0) (let ((cl_cur2 i64 (load i64 (i64->ptr cl_batch) 56)) (cl_dr2 i64 0)) (store i64 (i64->ptr cl_batch) 56 0) (set! $a cl_batch) (store i64 (i64->ptr cl_batch) 16 1) (while (!= cl_cur2 0) (let ((cl_nx2 i64 (load i64 (i64->ptr cl_cur2) 56))) (store i64 (i64->ptr cl_cur2) 56 0) (storex i64 (i64->ptr (+ $t 128128)) (and (+ cl_b cl_dr2) 255) 8 0 cl_cur2) (set! cl_dr2 (+ cl_dr2 1)) (set! cl_cur2 cl_nx2))) (if (> cl_dr2 0) (let ((cl_nb2 i64 (+ cl_b cl_dr2))) (store i64 (i64->ptr (+ $t 128064)) 0 cl_nb2) (store-rel i64 (i64->ptr (+ $t 128000)) 0 cl_nb2) (fence) (if (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (call-void \"rt_acr_wake_sleeping_peer\" $w)))))))"
+    "$w $t $a" (list w-sym tc-sym act-sym)))
+
+;; Build an Alien-S lock-free Split Chase-Lev steal loop from victim's public [CL_TOP .. CL_SPLIT) into thief w
+;; (zero victim.lock, zero w.lock). Steals up to clamp(v_cl / 2, 1, 16) actors via single-element cas(CL_TOP, t, t+1).
+(def xa-acr-cl-steal-victim-form (w-sym wid-sym victim-sym v-stc-sym v-cl-sym snap-sym)
+  (xa-air-rt-tmpl-p
+    "(let* ((cl_want i64 (shr $c 1)) (cl_lim i64 (if (< cl_want 1) 1 (if (> cl_want 16) 16 cl_want))) (cl_got i64 0) (cl_fail i64 0) (cl_first i64 0)) (while (and (< cl_got cl_lim) (< cl_fail 3)) (let ((cl_st i64 (load-acq i64 (i64->ptr (+ $s 127936)) 0))) (fence) (let ((cl_ss i64 (load-acq i64 (i64->ptr (+ $s 128000)) 0))) (if (>= cl_st cl_ss) (break)) (let ((cl_sa i64 (loadx i64 (i64->ptr (+ $s 128128)) (and cl_st 255) 8 0))) (let-mv ((_cl_so i64) (cl_sok b1)) (cas i64 (i64->ptr (+ $s 127936)) 0 cl_st (+ cl_st 1)) (if cl_sok (progn (set! cl_fail 0) (xadd i64 (i64->ptr (+ $s 127944)) 0 1) (store-rel i64 (i64->ptr cl_sa) 8 $i) (store i64 (i64->ptr cl_sa) 56 0) (if (== cl_first 0) (progn (store i64 (i64->ptr cl_sa) 16 1) (set! cl_first cl_sa)) (progn (store i64 (i64->ptr cl_sa) 16 0) $p)) (set! cl_got (+ cl_got 1))) (set! cl_fail (+ cl_fail 1)))))))) (if (!= cl_first 0) (progn (store i64 (i64->ptr $n) 8 0) (let ((cl_ldp i64 (+ (load i64 (i64->ptr $w) 48) 127576))) (store i64 (i64->ptr cl_ldp) 0 (+ (load i64 (i64->ptr cl_ldp) 0) cl_got))) (if (> cl_got 1) (call-void \"rt_acr_wake_sleeping_peer\" $w) (if (and (> $c cl_got) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0)) (call-void \"rt_acr_signal_sleeping_peer\" $w))) (ret cl_first))))"
+    "$w $i $s $c $n $p"
+    (list w-sym wid-sym v-stc-sym v-cl-sym snap-sym (xa-acr-cl-push-pub-form w-sym 'cl_sa nil))))
+
+;; Build the direct act -> next switch body inside rt_acr_park_wait_io (caller holds w.lock and verified
+;; next != 0, next != act, next+24 != 0, next+32 != 0, act+216 == 0). Releases w.lock on resume via w+96 = w - 64.
+(def- xa-acr-cl-park-io-switch-form ()
+  '(let ((ntc i64 (load i64 (i64->ptr next) 32)))
+     (store i64 (i64->ptr act) 16 5) (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+     (store i64 (i64->ptr act) 128 0) (store i64 (i64->ptr (+ ntc 122896)) 0 w) (store i64 (i64->ptr next) 16 1)
+     (store i64 (i64->ptr (+ ntc 122912)) 0 0) (store i64 (i64->ptr (+ ntc 122928)) 0 0)
+     (store i64 (i64->ptr (+ ntc 122880)) 0
+       (if (== (load-acq i64 (i64->ptr next) 192) 2) 0
+         (load-acq i64 (i64->ptr (sym-addr "acr_slice_budget")) 0)))
+     (store i64 (i64->ptr w) 88 next) (store i64 (i64->ptr w) 96 (- w 64))
+     (store-rel i64 (i64->ptr w) 120 (+ streak 1)) (set! handed 1)
+     (call-void "rt_acr_ctx_switch" (+ act 24) (load i64 (i64->ptr next) 24) ntc)
+     (let ((w2 i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
+       (if (!= w2 0)
+         (let ((prev i64 (load i64 (i64->ptr w2) 96)))
+           (if (!= prev 0)
+             (progn (store i64 (i64->ptr w2) 96 0) (store-rel i64 (i64->ptr prev) 64 0))))))))
+
+;; Build the direct actor -> actor I/O handoff + empty-queue inline non-blocking epoll shard poll for rt_acr_park_wait_io.
+;; Allows up to 63 consecutive direct handoffs when the worker has no active actor timers (15 when timers exist).
+;; When local queues (w+8, w+80, Split Chase-Lev) are all empty, polls the own shard with take_first=1 so the first
+;; woken actor switches directly without a push/pop round-trip on w+8 or a peer-wake fence on single-event batches.
+(def xa-acr-cl-park-io-handoff-form ()
+  `(let* ((stc i64 (load i64 (i64->ptr w) 48))
+          (th0 i64 (load-acq i64 (i64->ptr w) 24))
+          (slim i64 (if (or (!= (load i64 (i64->ptr (+ stc 126472)) 0) 0)
+                            (and (!= th0 0) (!= (load-acq i64 (i64->ptr th0) 0) 0))) 15
+                      (if (and (== (load-acq i64 (i64->ptr w) 80) 0)
+                               (== (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0)) 127 63))))
+     (if (and (== (load i64 (i64->ptr w) 184) 0) (< streak slim) (== (load i64 (i64->ptr act) 144) 0))
+       (progn
+         ;; 1. If local queues are completely empty, try ONE inline shard poll (take_first=1) to hand off directly.
+         (impl (acr-no-reactor (progn)) (portable
+           (if (and (== (load-acq i64 (i64->ptr w) 8) 0)
+                    (== (load-acq i64 (i64->ptr w) 80) 0)
+                    (== (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0)
+                    (== (load-acq i64 (i64->ptr act) 192) 0)
+                    (<= (load i64 (i64->ptr (+ stc 128064)) 0) (load i64 (i64->ptr (+ stc 128072)) 0))
+                    (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
+             (progn
+               (store i64 (i64->ptr oa_p) 0 0) (call-void "rt_acr_reactor_poll_shard" w 0 0 1 oa_p)
+               (let ((next i64 (load i64 (i64->ptr oa_p) 0)))
+                 (if (!= next 0)
+                   (let* ((ntc0 i64 (load i64 (i64->ptr next) 32))
+                          (pw0 i64 (if (!= ntc0 0) (load i64 (i64->ptr (+ ntc0 122896)) 0) 0)))
+                     (if (and (!= next act) (== (load-acq i64 (i64->ptr act) 216) 0)
+                              (!= (load i64 (i64->ptr next) 24) 0) (!= ntc0 0)
+                              (or (== pw0 w) (== pw0 0)))
+                       (progn
+                         (if (!= (xchg i64 (i64->ptr w) 0 1) 0) (call-void "rt_spin_lock" w))
+                         (if (!= (load-acq i64 (i64->ptr act) 216) 0)
+                           (progn
+                             (store i64 (i64->ptr next) 16 0) (call-void "rt_acr_runq_push_locked" w next)
+                             (store-rel i64 (i64->ptr w) 0 0)
+                             (continue)))
+                         ,(xa-acr-cl-park-io-switch-form))
+                       (progn
+                         (if (!= (xchg i64 (i64->ptr w) 0 1) 0) (call-void "rt_spin_lock" w))
+                         (store i64 (i64->ptr next) 16 0) (call-void "rt_acr_runq_push_locked" w next)
+                         (store-rel i64 (i64->ptr w) 0 0)
+                         (if (!= (load-acq i64 (i64->ptr act) 216) 0) (continue)))))
+                   (progn
+                     (if (!= (load-acq i64 (i64->ptr act) 216) 0) (continue))
+                     (if (== (load-acq i64 (i64->ptr w) 8) 0)
+                       (store i64 (i64->ptr (+ stc 128080)) 0 1)))))))))
+         ;; 2. Direct handoff from w+8 (single atomic w.lock for pop + ST_WAITING_IO commit, held across ctx_switch).
+         (if (and (== handed 0) (!= (load-acq i64 (i64->ptr w) 8) 0))
+           (progn
+             (if (!= (xchg i64 (i64->ptr w) 0 1) 0) (call-void "rt_spin_lock" w))
+             (if (!= (load-acq i64 (i64->ptr act) 216) 0)
+               (progn (store-rel i64 (i64->ptr w) 0 0) (continue)))
+             (let ((next i64 (load i64 (i64->ptr w) 8)))
+               (if (and (!= next 0) (!= next act) (!= (load i64 (i64->ptr next) 24) 0))
+                 (let* ((ntc1 i64 (load i64 (i64->ptr next) 32))
+                        (pw1 i64 (if (!= ntc1 0) (load i64 (i64->ptr (+ ntc1 122896)) 0) 0)))
+                   (if (and (!= ntc1 0) (or (== pw1 w) (== pw1 0)))
+                     (let ((nxt i64 (load i64 (i64->ptr next) 56))
+                           (ql_d i64 (- (load i64 (i64->ptr w) 152) 1)))
+                       (store i64 (i64->ptr next) 56 0) (store i64 (i64->ptr w) 8 nxt) (store i64 (i64->ptr w) 152 ql_d)
+                       (if (== ql_d 0)
+                         (if (and (<= (load-acq i64 (i64->ptr (+ stc 128064)) 0)
+                                      (load-acq i64 (i64->ptr (+ stc 127936)) 0))
+                                  (== (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0))
+                           (xadd i64 (i64->ptr w) 160 1)))
+                       (if (== nxt 0) (store i64 (i64->ptr w) 16 0))
+                       ,(xa-acr-cl-park-io-switch-form))
+                     (call-void "rt_spin_unlock" w)))
+                 (call-void "rt_spin_unlock" w)))))
+         ;; 3. Split Chase-Lev fallback only when deque is non-empty (zero cost in pure-IO workloads).
+         (if (and (== handed 0)
+                  (> (load i64 (i64->ptr (+ stc 128064)) 0) (load i64 (i64->ptr (+ stc 128072)) 0)))
+           (let ((next i64 0))
+             ,(xa-acr-cl-pop-top-form 'w 'next)
+             (if (!= next 0)
+               (let* ((ntc2 i64 (load i64 (i64->ptr next) 32))
+                      (pw2 i64 (if (!= ntc2 0) (load i64 (i64->ptr (+ ntc2 122896)) 0) 0)))
+                 (if (and (!= next act) (!= (load i64 (i64->ptr next) 24) 0) (!= ntc2 0)
+                          (or (== pw2 w) (== pw2 0)))
+                   (progn
+                     (if (!= (xchg i64 (i64->ptr w) 0 1) 0) (call-void "rt_spin_lock" w))
+                     (if (!= (load-acq i64 (i64->ptr act) 216) 0)
+                       (progn
+                         ,(xa-acr-cl-push-form 'w 'next t)
+                         (store-rel i64 (i64->ptr w) 0 0)
+                         (continue)))
+                     ,(xa-acr-cl-park-io-switch-form))
+                   ,(xa-acr-cl-push-form 'w 'next nil))))))))))
+
+;; Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
+(def- xa-acr-c-full-manifest ()
+  (xa-acr-c-full-manifest-r15 nil))
+
+;; Build the x86-64 ACR manifest; r15-p selects the tc-r15 (x86-64 Android) context switch and poll, which never
+;; touch %gs, FSGSBASE or arch_prctl, in place of the GS-based Linux ones, and the Android reactor stubs (io_uring and
+;; epoll_pwait2 return -ENOSYS without a syscall).
+(def- xa-acr-c-full-manifest-r15 (r15-p)
+  (let* ((all-forms (xa-append-fast (xa-acr-rt-forms)
+                      (xa-append-fast (xa-acr-dio-forms)
+                        (xa-append-fast (xa-acr-reactor-forms)
+                          (xa-append-fast (xa-acr-par-forms) (xa-acr-lib-forms))))))
+         (all-sigs (xa-append-fast (xa-acr-rt-expected-sigs)
+                     (xa-append-fast (xa-acr-dio-expected-sigs)
+                       (xa-append-fast (xa-acr-reactor-expected-sigs)
+                         (xa-append-fast (xa-acr-par-expected-sigs) (xa-acr-lib-expected-sigs))))))
+         (all-asm (xa-append-fast (xa-acr-c-patch-switch-ir (if r15-p (xa-acr-rt-asm-ir-r15) (xa-acr-rt-asm-ir)))
+                    (if r15-p (xa-acr-reactor-x64-asm-ir-android) (xa-acr-reactor-x64-asm-ir))))
+         (all-roots (xa-append-fast (xa-acr-rt-asm-roots) (xa-acr-reactor-asm-roots t)))
+         (all-data (xa-append-fast (xa-acr-rt-data-ir)
+                     (xa-append-fast (xa-acr-dio-data-ir)
+                       (xa-append-fast (xa-acr-reactor-data-ir)
+                         (xa-append-fast (xa-acr-par-data-ir) (xa-acr-uring-data-ir))))))
+         (all-dlbls (xa-append-fast (xa-acr-rt-data-labels)
+                      (xa-append-fast (xa-acr-dio-data-labels)
+                        (xa-append-fast (xa-acr-reactor-data-labels)
+                          (xa-append-fast (xa-acr-par-data-labels) (xa-acr-uring-data-labels))))))
+         (all-relocs (xa-append-fast (xa-acr-rt-reloc-targets)
+                       (xa-append-fast (xa-acr-dio-reloc-targets)
+                         (xa-append-fast (xa-acr-reactor-reloc-targets) (xa-acr-par-reloc-targets))))))
+    (xa-acr-mk-manifest "xa_acr_runtime_dio_reactor_par"
+      all-forms all-sigs nil all-asm all-roots all-data all-dlbls all-relocs)))
+
+;; ACR front half honoring `--caps` (caps-str, "all" when unrestricted), `--check-contracts` and `-g` (dbg: the module's
+;; `:dbg` value). Default options take `xa-acr-front` unchanged (byte-identical builds); otherwise the module is
+;; prepared with the static capability check and contract flags, flagged `:dbg`, and runs the canonical front half.
+;; ACR front options with explicit AIR target attr `tattr`, optional inline opt-notes (`on-p`), and fail-closed PGO.
+(def xa-acr-front-opts-tgt-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p tattr) (!jit !io !fs !try)
+  (let ((pgo (xa-cli-pgo-load-checked (eq o2-p t) preempt-p 'no-verify)))
+    (if (and (equal caps-str "all") (null contracts) (null dbg))
+      (xa-acr-front-pgo-tgt-on forms o2-p preempt-p jit-msg on-p pgo tattr)
+      (let* ((shk (not (xa-cli-no-shake-p)))
+             (cmod00 (xa-air-prep-cmod-opts-pgo forms caps-str shk nil t o2-p contracts nil t pgo))
+             (cmod01 (if (null dbg) cmod00 (xa-cmod-upd cmod00 :dbg dbg)))
+             (cmod0a (if preempt-p (xa-cmod-with-acr-preempt cmod01) cmod01))
+             (cmod0 (if on-p (xa-on-cmod-enable cmod0a) cmod0a))
+             (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+             (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
+             (par-p (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160)
+                         (null (xa-air-wproof-module-proposals-p cmod0)) (not (xa-pgo-active-p (xa-cmod-pgo cmod0)))))
+             (lw (xa-acr-c-front-lower cmod0 top-fn (xa-air-build-fn-lbl-map cmod0 top-fn) par-p tattr))
+             (cmod0b (nth 1 lw))
+             (lmod (nth 3 lw)))
+        (if (xa-air-rt-mod-uses-jit-p lmod)
+          (error jit-msg)
+          (let ((pr (xa-acr-audit-and-rewrite-mod lmod cmod0b (xa-air-rt-collect-bclo-refs lmod cmod0b) preempt-p)))
+            (list top-fn (nth 0 lw) cmod0b (nth 2 lw) (nth 0 pr) (nth 1 pr) (nth 2 pr))))))))
+
+;; Backward-compatible x86-64 wrapper over `xa-acr-front-opts-tgt-on`.
+(def xa-acr-front-opts-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p) (!jit !io !fs !try)
+  (xa-acr-front-opts-tgt-on forms o2-p preempt-p jit-msg caps-str contracts dbg on-p "tgt-x64-sysv"))
+
+;; Wrapper over `xa-acr-front-opts-on` with opt-notes disabled.
+(def xa-acr-front-opts (forms o2-p preempt-p jit-msg caps-str contracts dbg) (!jit !io !fs !try)
+  (xa-acr-front-opts-on forms o2-p preempt-p jit-msg caps-str contracts dbg nil))
+
+;; Lowering step of the canonical ACR front half (stamping `tattr` onto AIR functions before H/L opt).
+(def- xa-acr-c-front-lower (cmod0 top-fn fn-lbl-map0 par-p tattr)
+  (if par-p
+    (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
+      (if (xa-air-err-p sr)
+        (error (cdr sr))
+        (let* ((on-p (xa-on-cmod-on-p cmod0))
+               (defs (nth 1 (cdr sr)))
+               (n-defs (xa-list-len defs))
+               (tasks (xa-air-split-chunks-loop defs 0 8 (/ n-defs 8) (mod n-defs 8) 0 1000000 (nth 0 (cdr sr)) top-fn
+                        (xa-air-l-cmod-pure-clo-p cmod0 t) on-p tattr nil))
+               (mpr (xa-air-merge-lower-chunks-on (pmap-vec xa-air-m4b-par-vhl-chunk tasks) 0 nil nil on-p nil))
+               (lfuncs (if on-p (nth 0 mpr) (car mpr)))
+               (mdata (if on-p (nth 1 mpr) (cdr mpr)))
+               (fn-lbl-map1 (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))
+               (fn-lbl-map (if on-p (put fn-lbl-map1 '__on-p t) fn-lbl-map1))
+               (cmod0b0 (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))
+               (cmod0b (if on-p (xa-on-cmod-add-ev cmod0b0 (nth 2 mpr)) cmod0b0)))
+          (list fn-lbl-map cmod0b
+                (xa-air-build-data-map-loop mdata (map))
+                (xa-air-mk-mod "module" mdata lfuncs (list "target-independent"))))))
+    (let* ((on-p (xa-on-cmod-on-p cmod0))
+           (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
+           (hmod0 (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0))
+           (hmod (if (stringp tattr) (xa-obj-add-fn-attr-mod hmod0 tattr) hmod0))
+           (rlmod (xa-air-opt-compile-hmod-cw-on-pgo-prof nil hmod nil nil on-p (xa-cmod-pgo cmod0) (xa-cmod-rmv-opt-prof cmod0)))
+           (lmod (xa-on-v rlmod on-p))
+           (lfuncs (xa-air-mod-funcs lmod))
+           (cmod0s (xa-air-filter-shaken-funord cmod0 (xa-air-mod-funcs hmod) lfuncs))
+           (fn-lbl-map1 (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))
+           (fn-lbl-map (if on-p (put fn-lbl-map1 '__on-p t) fn-lbl-map1))
+           (cmod0b0 (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0s))
+           (cmod0b (if on-p (xa-on-cmod-add-ev cmod0b0 (xa-on-e rlmod on-p)) cmod0b0)))
+      (list fn-lbl-map cmod0b (xa-air-build-data-map-loop (xa-air-mod-data hmod) (map)) lmod))))
+
+;; Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run, and when `need-ih` is truthy
+;; (ELF binaries with `_start`), set native main's TC+123000 = 1 right before `rt_w1s_init_heap` so MADV_HUGEPAGE never
+;; splits main's nursery/old-gen VMAs at +2 MiB (which would cause linear-send mremap(MREMAP_DONTUNMAP) to fail with
+;; EFAULT before the first self/spawn). Fails closed if any required call site is missing.
+(def- xa-acr-c-gc-run-gate-x64 (ir need-ih seen-gc seen-ih acc)
+  (cond
+    ((null ir)
+     (cond
+       ((not seen-gc) (error "acr-compile: rt_gc_entry call to rt_gc_run missing"))
+       ((and need-ih (not seen-ih)) (error "acr-compile: _start call to rt_w1s_init_heap missing"))
+       (t (reverse acc))))
+    ((or (equal (car ir) (list 9 "rt_gc_run")) (equal (car ir) (list "call" "rt_gc_run")))
+     (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih t seen-ih (xa-cl2 (car (car ir)) "rt_acr_gc_run" acc)))
+    ((and need-ih (or (equal (car ir) (list 9 "rt_w1s_init_heap")) (equal (car ir) (list "call" "rt_w1s_init_heap"))))
+     ;; `xa-asm` prepends onto reversed `acc` in execution order (`mov r11d, 1` -> `mov gs:[123000], r11` -> `call`).
+     (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih seen-gc t
+       (cons (car ir) (xa-asm acc (mov-ri 11 1) (mov-gsr 123000 11)))))
+    (t (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih seen-gc seen-ih (cons (car ir) acc)))))
+
+;; Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
+;; ACR rejects JIT and sandbox modes at compile time (`TC[320]` is always 0), so `'nonjit` strips unreachable
+;; JIT evacuation (`rt_w2s_jev_*`), sandbox slow paths, and the full sandbox trampoline with zero-stub aliases.
+(def- xa-acr-c-stage2-rt (u-refs cmod0b bclo-refs0 pa-mask)
+  (let* ((bclo-tbl (xa-air-rt-bclo-table))
+         (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
+         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b nil bclo-refs0 nil bclo-tbl index nil 'nonjit))
+         (rt-data (nth 0 raw))
+         (rt-rforms (nth 1 raw))
+         (rt-fn-lbl-map (nth 3 raw))
+         (cli-main-p (xa-air-m4b-main-export-p cmod0b))
+         ;; `fxor` is Alien's bitwise OR: force gc_entry(2)|clone_thread(8)|sse41(4096)|avx2(8192)|bmi2(131072),
+         ;; and `fxand -17` explicitly clears bit 16 (`full-sb-jit`).
+         (tramp (xa-acr-c-gc-run-gate-x64
+                  (xa-air-m4b-trampoline-ir-mask
+                    (fxand (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0)
+                                 (fxor 143370 pa-mask))
+                           -17))
+                  t nil nil nil))
+         (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new (xa-elf-code-off) nil)))
+         (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
+         (sst1 (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))
+         (rpr (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) bclo-tbl
+                rt-data rt-fn-lbl-map nil cmod0b sst1 index))
+         (sst2a (nth 1 rpr))
+         (sst2 (list (car sst2a)
+                     (xa-m4b-apply-zero-stub-lbls
+                       (xa-append-fast (xa-air-rt-no-arena-slab-elf-alts) (xa-air-rt-nonjit-sb-alts))
+                       (nth 1 sst2a))
+                     (nth 2 sst2a)))
+         (bclo-refs (xa-air-m4b-merge-bclos bclo-refs0
+                      (xa-air-rt-bclo-refs-from-fn-lists (nth 2 rpr) rt-data nil bclo-tbl))))
+    (list (nth 0 rpr) sst2 bclo-refs)))
+
+;; Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
+;; Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
+;; live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
+;; merged refs, verifies every user function post-RA CFG when preempt-p is truthy, and emits extended static .data.
+;; caps-str/contracts/dbg are those of `xa-acr-front-opts`; a `:dbg` module returns the `xa-dwarf-finish-elf` capture.
+(def- xa-acr-compile-user-forms-on (forms o2-p preempt-p caps-str contracts dbg on-p) (!jit !io !fs !try)
+  (let* ((fr (xa-acr-front-opts-on forms o2-p preempt-p "acr-compile: JIT-host compilation is not supported by the ACR runtime"
+               caps-str contracts dbg on-p))
+         (top-fn (nth 0 fr))
+         (fn-lbl-map0 (nth 1 fr))
+         (cmod0b0 (nth 2 fr))
+         (data-map (nth 3 fr))
+         (lmod1 (nth 4 fr))
+         (cmod0b (if on-p (xa-on-cmod-set-fns cmod0b0 (xa-air-mod-funcs lmod1)) cmod0b0))
+         (bclo-refs1 (nth 5 fr))
+         (fn-lbl-map (xa-acr-par-bclo-fn-lbls
+                       (xa-acr-reactor-bclo-fn-lbls
+                         (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
+         (man (xa-acr-c-full-manifest))
+         (manifest (xa-acr-prepare-manifest man))
+         (stock-raw (cdr manifest))
+         (vr (car manifest)))
+    (cond
+      ((not (xa-acr-ok-p vr))
+       (error (cdr vr)))
+      ((not (null (xa-acr-man-bridge-map man)))
+       (error "acr-compile: unexpected bridge-map in bundled ACR runtime manifest"))
+      (t
+       (let* ((vv (cdr vr))
+              (opt-data (nth 0 vv))
+              (opt-rforms0 (nth 1 vv))
+              (opt-sigs (nth 2 vv))
+              (opt-lbls (nth 3 vv))
+              (asm-norm (nth 4 vv))
+              (data-norm0 (nth 5 vv))
+              (user-lfuncs (xa-air-mod-funcs lmod1))
+              (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+              (has-st-put (xa-acr-refs-has-p "rt_b_recv_stash_put" u-refs0))
+              (has-st-take (xa-acr-refs-has-p "rt_b_recv_stash_take" u-refs0))
+              (opt-user-refs0 (xa-acr-add-stash-opt-refs u-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0))))
+              (opt-user-refs1 (cons "rt_acr_gc_run" opt-user-refs0))
+              (opt-user-refs (if preempt-p (cons "rt_acr_poll_slow" opt-user-refs1) opt-user-refs1))
+              (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
+              (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map "x86-64"))
+              (opt-rforms (nth 0 shaken))
+              (data-norm (nth 1 shaken))
+              ;; Live-lower only reachable optional Alien-S v2 runtime routines (never touching x64 templates).
+              (merged-sigs0 (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
+              (merged-sigs (if (xa-cmod-otel-p cmod0b) (xa-air-rt-scan-mod-sigs (xa-air-rt-w1-otel-forms) merged-sigs0) merged-sigs0))
+              (merged-lbls0 (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
+              (merged-lbls (if (xa-cmod-otel-p cmod0b) (xa-air-rt-hdr-lbl-loop (xa-air-rt-w1-otel-forms) merged-lbls0) merged-lbls0))
+              (opt-fns0 (xa-air-rt-lower-routines opt-rforms (xa-air-rt-target-with-otel (nth 3 shaken) (xa-cmod-otel-p cmod0b)) merged-sigs))
+              (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
+              (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
+              (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
+              (ver (xa-acr-verify-mod-par opt-lmod t)))
+         (if (null (nth 0 ver))
+           (error (cat "acr-compile: optional AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
+           (let* (;; Stage 2a: untouched stock runtime shaken from merged user + shaken opt-fns + ASM refs.
+                  (u-refs1 (xa-acr-drop-stash-refs (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0) nil))
+                  (asm-refs (xa-acr-rt-stock-asm-refs))
+                  (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
+                  ;; Precompile user + top functions ONLY when `-O2` non-`-Os` has scalar soft-FMA refs; else stream directly.
+                  (f-sp0 (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
+                  (f-sp (cons (xa-pgo-order-air-fns (car f-sp0) (xa-cmod-pgo cmod0b) nil) (cdr f-sp0)))
+                  (need-pa (and (xa-be-x64-need-pa-precompile-p cmod0b nil nil) (xa-be-x64-refs-have-soft-fma-p u-refs)))
+                  (tpr-pre (if need-pa
+                             (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod0b o2-p preempt-p (xa-air-ra-target-x64) nil 0 nil nil)
+                             nil))
+                  (upre (if need-pa
+                          (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) fn-lbl-map data-map
+                            (xa-cmod-upd (nth 0 tpr-pre) :code nil) o2-p preempt-p nil (nth 2 tpr-pre))
+                          nil))
+                  (pa-mask (if need-pa (fxor (xa-be-x64-irs-fpx-pa-mask (nth 1 tpr-pre) 0) (nth 6 upre)) 0))
+                  (s2 (xa-acr-c-stage2-rt u-refs (if need-pa (nth 2 upre) cmod0b) bclo-refs1 pa-mask))
+                  (cmod0d (nth 0 s2))
+                  (sst2 (nth 1 s2))
+                  (bclo-refs (nth 2 s2))
+                  ;; Stage 2b: compile shaken optional ACR runtime routines (in parallel) and stream handwritten ASM IR.
+                  (opt-dm (xa-be-x64-build-data-map-loop opt-data (map)))
+                  (opr (xa-acr-c-compile-opt-fns opt-fns opt-data merged-lbls opt-dm cmod0d sst2))
+                  (cmod-opt (xa-cmod-upd (car opr) :code nil))
+                  (sst-opt0 (cdr opr))
+                  (st-ir0 (if has-st-put (xa-norm-insts '(("label" "rt_b_recv_stash_put") ("jmp" "rt_acr_recv_stash_put"))) nil))
+                  (st-ir (if has-st-take (xa-append-fast st-ir0 (xa-norm-insts '(("label" "rt_b_recv_stash_take") ("jmp" "rt_acr_recv_stash_take")))) st-ir0))
+                  (asm-live (xa-append-fast st-ir (xa-acr-shake-asm asm-norm 0 shaken)))
+                  (sst-opt (if (null asm-live) sst-opt0 (xa-stream-add-ir asm-live 4194304 sst-opt0)))
+                  ;; Stage 3: merge precompiled FMA user code OR stream directly (0 buffering when `_pa` is disabled/unused).
+                  (s3 (if need-pa
+                        (let* ((u-mer (if (eq (nth 0 upre) 'par)
+                                        (xa-air-par-merge-chunks (nth 1 upre) cmod-opt sst-opt o2-p)
+                                        (cons cmod-opt (xa-air-stream-irs (nth 1 upre) sst-opt))))
+                               (ipr (xa-air-m4b-compile-init-program (xa-cmod-upd (car u-mer) :code nil) top-fn (cdr u-mer))))
+                          (list (car ipr) (xa-air-stream-irs (nth 1 tpr-pre) (cdr ipr)) (nth 3 upre)
+                            (xa-append-fast (nth 4 upre) (nth 3 tpr-pre)) (xa-append-fast (nth 5 upre) (nth 4 tpr-pre))))
+                        (let* ((flm-s (put fn-lbl-map 'xa-no-pa-fpx t))
+                               (fpr (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) flm-s data-map cmod-opt o2-p preempt-p sst-opt 0))
+                               (tpr (xa-acr-c-compile-top-fns (cdr f-sp) flm-s data-map (xa-cmod-upd (nth 0 fpr) :code nil)
+                                      o2-p preempt-p (xa-air-ra-target-x64) nil (nth 2 fpr) nil nil))
+                               (ipr (xa-air-m4b-compile-init-program (nth 0 tpr) top-fn (nth 1 fpr))))
+                          (list (car ipr) (xa-air-stream-irs (nth 1 tpr) (cdr ipr)) (nth 2 tpr)
+                            (xa-append-fast (nth 3 fpr) (nth 3 tpr)) (xa-append-fast (nth 4 fpr) (nth 4 tpr))))))
+                  (modf (nth 0 s3))
+                  (sstf (nth 1 s3))
+                  (bclo-refs-f (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf)))
+                  (rtdata0 (xa-air-m4b-rt-data-opts-otel bclo-refs-f nil (xa-cmod-otel-p cmod0b)))
+                  ;; The green-stack guard margin covers the largest compiled user frame (top-init included).
+                  (mf (nth 2 s3))
+                  (data-split (xa-acr-uring-split-data data-norm))
+                  (rtdata (xa-append-fast rtdata0
+                            (cons (list (xa-op-id "align8")) (xa-acr-c-patch-max-frame (car data-split) mf nil))))
+                  (udata (xa-append-fast (xa-build-user-data modf) (cdr data-split)))
+                  (_dbg-ok (xa-acr-c-check-elf-scope-dbg (nth 3 s3) (nth 4 s3) (nth 1 sst-opt) sstf rtdata udata)))
+             (xa-dwarf-finish-elf modf sstf rtdata udata nil))))))))
+
+;;; ============================================================================
+;;; 3a. Library-Mode (--acr --lib) Joinable Threads & Clean Teardown Runtime
+;;; ============================================================================
+
+;; Return the --acr --lib joinable-thread start wrapper and never-unmapped chunk ledger routines.
+(def- xa-acr-lib-thread-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_lib_spawn_tc\"(($x7 entry arg tc out_tid))i64(impl(acr-lib($x9(lk(sym-addr
+\"acr_lib_thr_lock\")tp(sym-addr\"acr_lib_thr_tab\")np(sym-addr\"acr_lib_thr_n\"))(call-void
+\"rt_spin_lock\"lk)($x9(tab($x6 tp 0)n($x6 np 0))($x13 tab(progn(set! tab(call\"rt_pal_mmap_anon_raw\"8192
+))($x11(or(<= tab 0)(u> tab -4096))(call-void\"rt_spin_unlock\"lk)(ret -12))($x48 tp 0 tab)))($x11(>= n
+512)(call-void\"rt_spin_unlock\"lk)(ret -11))($x9(rc(call\"rt_pal_thread_spawn_tc_opts\"entry arg tc
+out_tid 1 0))($x11(< rc 0)(call-void\"rt_spin_unlock\"lk)(ret rc))($x3(i64->ptr(+ tab(shl n 4)))0($x6
+out_tid 0)8 tc)($x48 np 0(+ n 1))(call-void\"rt_spin_unlock\"lk)(ret 0)))))(portable(tailcall
+\"rt_pal_thread_spawn_tc\"entry arg tc out_tid))))(routine\"rt_acr_lib_thr_forget\"()->()(attrs noguard)(
+impl(acr-lib($x9(tc(tc-load base)lk(sym-addr\"acr_lib_thr_lock\")tab(load-acq i64(i64->ptr(sym-addr
+\"acr_lib_thr_tab\"))0)np(sym-addr\"acr_lib_thr_n\")i 0)(call-void\"rt_spin_lock\"lk)($x9(n($x6 np 0))(
+while(< i n)($x11(==($x6(+ tab(shl i 4))8)tc)($x3(i64->ptr(+ tab(shl i 4)))0($x6(+ tab(shl(- n 1)4))0)8(
+$x6(+ tab(shl(- n 1)4))8))($x48 np 0(- n 1))(break))($x23 i 1)))(call-void\"rt_spin_unlock\"lk)(
+call-ext-raw-void\"pthread_detach\"0(call-ext-raw\"pthread_self\"0))(ret)))(portable(ret))))(routine
+\"rt_acr_lib_track\"(($x7 addr len))->()(attrs noguard)(impl(acr-lib($x9(lk(sym-addr\"acr_lib_thr_lock\")
+hp(sym-addr\"acr_lib_map_tab\"))(call-void\"rt_spin_lock\"lk)($x9(pg($x6 hp 0))(if(or(== pg 0)(>=($x6 pg 8
+)255))(let((nb i64(call\"rt_pal_mmap_anon_raw\"4096)))(if(or(<= nb 0)(u> nb -4096))(progn(call-void
+\"rt_spin_unlock\"lk)(ret)))($x45 nb 0 pg)($x45 hp 0 nb)(set! pg nb)))($x9(c($x6 pg 8))($x3(i64->ptr(+ pg(
+shl c 4)))16 addr 24 len)($x45 pg 8(+ c 1))))(call-void\"rt_spin_unlock\"lk)(ret)))(portable(ret))))"))
+
+;; Return the --acr --lib wakeup and stop/join routines: kick every idle ACR thread, then stop, join and free them.
+(def- xa-acr-lib-stop-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_lib_bump_wake\"((addr i64))->()(attrs noguard no-tc)(xadd i64(i64->ptr addr)0 1)(impl(
+apple($x9(b(+(sym-addr\"rt_pal_futex_table\")(shl(and(shr addr 3)63)7)))(call-ext-raw-void
+\"pthread_mutex_lock\"0 b)(call-ext-raw-void\"pthread_cond_broadcast\"0(+ b 64))(call-ext-raw-void
+\"pthread_mutex_unlock\"0 b)))(portable(sys-void futex addr 129 2147483647 0 0 0)))(ret))(routine
+\"rt_acr_lib_wake_all\"()->()(attrs noguard no-tc)($x9(warr(load-acq i64(i64->ptr(sym-addr
+\"acr_workers_ptr\"))0)nw(load-acq i64(i64->ptr(sym-addr\"acr_nworkers\"))0)shs(load-acq i64(i64->ptr(
+sym-addr\"acr_reactor_wshards\"))0)nsh(load-acq i64(i64->ptr(sym-addr\"acr_reactor_nwshards\"))0)sbase(
+load-acq i64(i64->ptr(sym-addr\"acr_reactor_shard_base\"))0)ns(load-acq i64(i64->ptr(sym-addr
+\"acr_reactor_nshards\"))0)one(ptr->i64(alloca 32))i 0)($x45 one 0 1)(if(!= warr 0)(while(< i nw)(
+call-void\"rt_acr_lib_bump_wake\"(+(+ warr(* i 192))32))($x23 i 1)))(set! i 0)($x12 shs(while(< i nsh)($x9
+(ev($x6(+ shs(shl i 7))16))(if(>= ev 0)(sys-void write ev one 8)))($x23 i 1)))(set! i 0)($x12 sbase(while(
+< i ns)($x9(sb(+ sbase(shl i 7)))(impl(apple(let((kp ptr(i64->ptr one)))(store i64 kp 0 1)(store i16 kp 8(
+trunc i16 -10))(store i16 kp 10(trunc i16 0))(store i32 kp 12(trunc i32 16777216))($x3 kp 16 0 24 0)(
+call-ext-raw-void\"kevent\"0($x6 sb 8)one 1 0 0 0)(store i64 kp 0 1)))(portable($x9(ev($x6 sb 16))(if(>=
+ev 0)(sys-void write ev one 8))))))($x23 i 1)))(call-void\"rt_acr_lib_bump_wake\"(sym-addr
+\"acr_ctrl_q_futex\"))(call-void\"rt_acr_lib_bump_wake\"(sym-addr\"acr_dio_q_futex\"))(call-void
+\"rt_acr_lib_bump_wake\"(sym-addr\"acr_dio_fast_q_futex\"))(ret)))(routine\"rt_acr_lib_stop_threads\"()->(
+i64)(attrs noguard no-tc)(impl(acr-lib($x9(tab(load-acq i64(i64->ptr(sym-addr\"acr_lib_thr_tab\"))0)n(
+load-acq i64(i64->ptr(sym-addr\"acr_lib_thr_n\"))0)ts(ptr->i64(alloca 16))waited 0 i 0)($x14(or(== tab 0)(
+== n 0))0)($x48(sym-addr\"acr_lib_stopping\")0 1)(fence)($x3(i64->ptr ts)0 0 8 1000000)(while(== 1 1)($x9(
+live 0)(set! i 0)(while(< i n)($x13(load-acq i64(i64->ptr(+($x6(+ tab(shl i 4))8)192))0)($x23 live 1))(
+$x23 i 1))($x13 live(break))($x14(>= waited 5000)-1)($x13(and waited 15)(call-void\"rt_acr_lib_wake_all\")
+)(sys-void nanosleep ts 0)($x23 waited 1)))(set! i 0)(while(< i n)($x8(ep(+ tab(shl i 4))tc($x6 ep 8))(
+call-ext-raw-void\"pthread_join\"0($x6 ep 0)0)($x9(etc($x6(+ tc 124104)0))(call-void
+\"rt_acr_lib_drain_cap_list\"($x6(+ tc 127520)0))($x3(i64->ptr(+ tc 127520))0 0 8 0)(call-void
+\"rt_acr_lib_drain_cap_list\"($x6(+ tc 127600)0))($x3(i64->ptr(+ tc 127600))0 0 8 0)(call-void
+\"rt_acr_lib_drain_old_mags\"tc)(call-void\"rt_acr_lib_drain_nur_mags\"tc)(call-void
+\"rt_acr_lib_zero_words\"(+ tc 127616)22)(call-void\"rt_lib_tc_free\"tc)($x12 etc(call-void
+\"rt_pal_munmap_raw\"etc 131072))))($x23 i 1))($x48(sym-addr\"acr_lib_thr_n\")0 0)(impl(otel($x48(sym-addr
+\"rt_otel_bss\")496 0))(portable(progn)))(ret 0)))(portable(ret -1))))"))
+
+;; Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs.
+(def- xa-acr-lib-free-reactor-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_lib_free_shards\"(($x7 base n))->()(attrs noguard no-tc)(let((i i64 0))(if(== base 0)(
+ret))(while(< i n)($x8(sb(+ base(shl i 7))ep($x6 sb 8)ev($x6 sb 16)hp($x6 sb 96)cap($x6 sb 112))(if(>= ep
+0)(sys-void close ep))(if(>= ev 0)(sys-void close ev))(if(and(!= hp 0)(> cap 0))(call-void
+\"rt_pal_munmap_raw\"hp(shl cap 4))))($x23 i 1))(ret)))(routine\"rt_acr_lib_free_reactor\"()->()(attrs
+noguard no-tc)($x9(sbase($x6(sym-addr\"acr_reactor_shard_base\")0)shs($x6(sym-addr\"acr_reactor_wshards\")
+0)nsh($x6(sym-addr\"acr_reactor_nwshards\")0)fst($x6(sym-addr\"acr_reactor_fdst\")0)tbl($x6(sym-addr
+\"acr_tcp_fd_tbl\")0)rbufs($x6(sym-addr\"acr_tcp_rbufs\")0)pins($x6(sym-addr\"acr_tcp_fd_pins_raw\")0)i 0)
+(call-void\"rt_acr_lib_free_shards\"sbase($x6(sym-addr\"acr_reactor_nshards\")0))($x12 sbase(call-void
+\"rt_pal_munmap_raw\"sbase 4096))(call-void\"rt_acr_lib_free_shards\"shs nsh)(if(!= shs 0)(call-void
+\"rt_pal_munmap_raw\"shs(and(+(shl nsh 7)4095)-4096)))($x12 fst(call-void\"rt_pal_munmap_raw\"fst 67108864
+))($x12 rbufs(call-void\"rt_pal_munmap_raw\"rbufs 50200576))($x12 pins(call-void\"rt_pal_munmap_raw\"pins
+16384))($x9(ub(sym-addr\"acr_udp_batch_cache\")us 0)(while(< us 4)($x9(up(xchg i64(i64->ptr(+ ub(shl us 3)
+))0 0))($x12 up(call-void\"rt_pal_munmap_raw\"up 69632)))($x23 us 1)))($x12 tbl($x8(hi0(load-acq i64(
+i64->ptr(sym-addr\"acr_tcp_fd_hi\"))0)hi(if(u> hi0 1048576)1048576 hi0))(while(< i hi)($x8(slot(+ tbl(shl
+i 6))fd1(and($x6 slot 8)2097151))(call-void\"rt_acr_upb_spill_drop\"slot)(if(> fd1 0)(sys-void close(- fd1
+1))))($x23 i 1))(call-void\"rt_pal_munmap_raw\"tbl 67108864)))(call-void\"rt_acr_upb_stg_drain\")($x48(
+sym-addr\"acr_upb_stg_cap\")0 0)($x48(sym-addr\"acr_upb_stg_miss\")0 0)($x48(sym-addr
+\"acr_reactor_shard_base\")0 0)($x48(sym-addr\"acr_reactor_nshards\")0 0)($x48(sym-addr
+\"acr_reactor_wshards\")0 0)($x48(sym-addr\"acr_reactor_nwshards\")0 0)($x48(sym-addr\"acr_reactor_fdst\")
+0 0)($x48(sym-addr\"acr_tcp_fd_tbl\")0 0)($x48(sym-addr\"acr_tcp_fd_hi\")0 0)($x48(sym-addr
+\"acr_tcp_rbufs\")0 0)($x48(sym-addr\"acr_tcp_fd_pins\")0 0)($x48(sym-addr\"acr_tcp_fd_pins_raw\")0 0)(
+$x48(sym-addr\"acr_reactor_inited\")0 0)($x48(sym-addr\"acr_ctrl_inited\")0 0)($x48(sym-addr
+\"acr_dio_inited\")0 0)($x48(sym-addr\"acr_dio_nworkers\")0 0)($x48(sym-addr\"acr_dio_fast_inited\")0 0)(
+$x48(sym-addr\"acr_dio_fast_nworkers\")0 0)(ret)))"))
+
+;; Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free.
+(def- xa-acr-lib-free-sched-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_lib_zero_words\"(($x7 addr n))->()(attrs noguard no-tc)(let((i i64 0))(while(< i n)(
+$x48(+ addr(shl i 3))0 0)($x23 i 1))(ret)))(routine\"rt_acr_lib_drain_cap_list\"((hd i64))->()(attrs
+noguard no-tc)($x9(pgz(if(==(arch-id)1)16384 4096))(while(!= hd 0)(let((nx i64($x6 hd 0)))(call-void
+\"rt_pal_munmap_raw\"hd pgz)(set! hd nx)))(ret)))(routine\"rt_acr_lib_drain_old_mags\"((tc i64))->()(attrs
+noguard no-tc)(let((b i64 0))(while(< b 6)($x8(mslot(+ tc(+ 127792(shl b 4)))hd($x6 mslot 0)sz(shl 65536 b
+))($x3(i64->ptr mslot)0 0 8 0)(while(!= hd 0)(let((nx i64($x6 hd 0)))(call-void\"rt_pal_munmap_raw\"hd sz)
+(set! hd nx))))($x23 b 1))(ret)))(routine\"rt_acr_lib_drain_nur_mags\"((tc i64))->()(attrs noguard no-tc)(
+let((b i64 0))(while(< b 4)($x8(mslot(+ tc(+ 130176(shl b 4)))hd($x6 mslot 0)sz(shl 32768 b))($x3(i64->ptr
+mslot)0 0 8 0)(while(!= hd 0)(let((nx i64($x6 hd 0)))(call-void\"rt_pal_munmap_raw\"hd sz)(set! hd nx))))(
+$x23 b 1))(ret)))(routine\"rt_acr_lib_free_sched\"()->()(attrs noguard no-tc)($x9(warr($x6(sym-addr
+\"acr_workers_ptr\")0)nw($x6(sym-addr\"acr_nworkers\")0)tbl($x6(sym-addr\"acr_tbl_ptr\")0)cold($x6(
+sym-addr\"acr_slab_cold_pages\")0)pg($x6(sym-addr\"acr_lib_map_tab\")0)slab($x6(sym-addr
+\"acr_slab_enabled\")0)i 0)($x12 warr(progn(while(< i nw)($x9(h($x6(+ warr(* i 192))24))(if(!= h 0)(
+call-void\"rt_pal_munmap_raw\"h(shl(+($x6 h 8)1)4))))($x23 i 1))(call-void\"rt_pal_munmap_raw\"warr(and(+(
+* nw 192)4095)-4096))))(if(!= tbl 0)(call-void\"rt_pal_munmap_raw\"tbl 2113536))(while(!= cold 0)($x9(nx(
+$x6 cold 0))(call-void\"rt_pal_munmap_raw\"cold 4096)(set! cold nx)))(while(!= pg 0)($x9(nx($x6 pg 0)c($x6
+pg 8))(set! i 0)(while(< i c)($x9(len($x6(+ pg(shl i 4))24))(if(or(==(and len(shl 1 62))0)(!= slab 0))(
+call-void\"rt_pal_munmap_raw\"($x6(+ pg(shl i 4))16)(and len 4294967295))))($x23 i 1))(call-void
+\"rt_pal_munmap_raw\"pg 4096)(set! pg nx)))(call-void\"rt_acr_lib_drain_cap_list\"($x6(sym-addr
+\"acr_cap_free\")0))($x9(tab($x6(sym-addr\"acr_lib_thr_tab\")0))(if(!= tab 0)(call-void
+\"rt_pal_munmap_raw\"tab 8192)))(call-void\"rt_acr_msg_pool_drain\")(call-void\"rt_acr_old_pool_drain\")(
+call-void\"rt_acr_nur_pool_drain\")(tailcall\"rt_acr_lib_reset_sched\")))"))
+
+;; Return the --acr --lib lifecycle routines: allocator reset and the shutdown preconditions.
+(def- xa-acr-lib-gate-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_lib_reset_sched\"()->()(attrs noguard no-tc)(call-void\"rt_acr_lib_zero_words\"(
+sym-addr\"acr_cblk_free\")32)(call-void\"rt_acr_lib_zero_words\"(sym-addr\"acr_cblk_batches\")32)(
+call-void\"rt_acr_lib_zero_words\"(sym-addr\"acr_dimg_hints\")64)(call-void\"rt_acr_lib_zero_words\"(
+sym-addr\"acr_sleep_bits\")32)($x48(sym-addr\"acr_lib_thr_tab\")0 0)($x48(sym-addr\"acr_lib_thr_n\")0 0)(
+$x48(sym-addr\"acr_lib_map_tab\")0 0)($x48(sym-addr\"acr_workers_ptr\")0 0)($x48(sym-addr\"acr_nworkers\")
+0 0)($x48(sym-addr\"acr_allowed_cpus\")0 0)($x48(sym-addr\"acr_w_asleep\")0 0)($x48(sym-addr
+\"acr_main_spin_ns\")0 0)($x48(sym-addr\"acr_main_spin_streak\")0 0)($x48(sym-addr\"acr_mlane_bmap\")0 0)($x48(sym-addr\"acr_main_sleep\")0 0)(
+$x48(sym-addr\"acr_mlane_bulk\")0 0)($x48(sym-addr\"acr_mlane_single\")0 0)($x48(sym-addr\"acr_mlane_rr\")0
+0)($x48(sym-addr\"acr_tbl_ptr\")0 0)(
+$x48(sym-addr\"acr_desc_ptr\")0 0)($x48(sym-addr\"acr_desc_end\")0 0)($x48(sym-addr\"acr_desc_free\")0 0)(
+$x48(sym-addr\"acr_desc_batches\")0 0)($x48(sym-addr\"acr_main_act\")0 0)($x48(sym-addr\"acr_max_mbox\")0
+1000000)($x48(sym-addr\"acr_max_mbox_inited\")0 0)($x48(sym-addr\"acr_slab_free\")0
+0)($x48(sym-addr\"acr_slab_cur\")0 0)($x48(sym-addr\"acr_slab_end\")0 0)($x48(sym-addr\"acr_slab_batches\"
+)0 0)($x48(sym-addr\"acr_slab_cold_pages\")0 0)($x48(sym-addr\"acr_slab_warm_count\")0 0)($x48(sym-addr
+\"acr_slab_growing\")0 0)($x48(sym-addr\"acr_tcp_growing\")0 0)($x48(sym-addr\"acr_slab_act\")0 0)($x48(
+sym-addr\"acr_slab_trim_seen\")0 0)($x48(sym-addr\"acr_slab_trim_ns\")0 0)($x48(sym-addr\"acr_cap_act\")0
+0)($x48(sym-addr\"acr_cap_trim_seen\")0 0)($x48(sym-addr\"acr_cap_trim_ns\")0 0)($x48(sym-addr
+\"acr_sarg_free\")0 0)($x48(sym-addr\"acr_sarg_ptr\")0 0)($x48(sym-addr\"acr_sarg_end\")0 0)($x48(sym-addr
+\"acr_sarg_batches\")0 0)($x48(sym-addr\"acr_tcp_free\")0 0)($x48(sym-addr\"acr_tcp_cur\")0 0)($x48(
+sym-addr\"acr_tcp_batches\")0 0)($x48(sym-addr\"acr_tc_attached\")0 0)($x48(sym-addr\"acr_tc_eff_cap\")0
+1024)($x48(sym-addr\"acr_glane_any\")0 0)($x48(sym-addr\"acr_nur_grown\")0 0)($x48(sym-addr
+\"acr_cblk_ptr\")0 0)($x48(sym-addr\"acr_cblk_end\")0 0)($x48(sym-addr\"acr_stpl_ptr\")0 0)($x48(sym-addr
+\"acr_stpl_end\")0 0)($x48(sym-addr\"acr_stpl_bytes\")0 0)($x48(sym-addr\"acr_msg_cap\")0 0)($x48(sym-addr
+\"acr_idle_sleepers\")0 0)($x48(sym-addr\"acr_idle_nappers\")0 0)($x48(sym-addr\"acr_idle_spinner\")0 0)(
+$x48(sym-addr\"acr_cap_free\")0 0)($x48(sym-addr\"acr_cap_cnt\")0 0)($x48(sym-addr\"acr_lib_stopping\")0 0
+)($x48(sym-addr\"acr_inited\")0 0)(ret))(routine\"rt_acr_lib_precheck\"()->(i64)(attrs noguard no-tc)($x12
+(load-acq i64(i64->ptr(sym-addr\"acr_node_listen_claimed\"))0)(ret -1))($x9(bk(sym-addr\"rt_peer_buckets\"
+)ts(ptr->i64(alloca 16))b 0)(while(< b 256)($x12(load-acq i64(i64->ptr(+ bk(shl b 3)))0)(ret -1))($x23 b 1
+))($x3(i64->ptr ts)0 0 8 1000000)(set! b 0)(while(!=(load-acq i64(i64->ptr(sym-addr\"acr_live_actors\"))0)
+0)($x14(>= b 2000)-1)(sys-void nanosleep ts 0)($x23 b 1))(ret 0)))"))
+
+;; Return the --acr --lib teardown driver, liveness probe, failed-init rollback and the alien_lib_shutdown gate.
+(def- xa-acr-lib-shutdown-routines ()
+  (xa-std-parse-lisp
+"(routine\"rt_acr_lib_teardown\"()->(i64)(attrs noguard no-tc)($x12(call\"rt_acr_lib_precheck\")(ret -1)
+)($x12(call\"rt_acr_lib_stop_threads\")(ret -1))($x12(call\"rt_lib_stop_threads\")(ret -1))(call-void
+\"rt_acr_lib_free_reactor\")(call-void\"rt_acr_lib_free_sched\")(ret 0))(routine\"rt_acr_lib_live_p\"()->(
+i64)(attrs noguard no-tc)($x9(bk(sym-addr\"rt_peer_buckets\")b 0)($x12(load-acq i64(i64->ptr(sym-addr
+\"acr_lib_thr_n\"))0)(ret 1))($x12(load-acq i64(i64->ptr(sym-addr\"acr_inited\"))0)(ret 1))($x14(!=(
+load-acq i64(i64->ptr(sym-addr\"acr_reactor_inited\"))0)0)1)($x14(!=(load-acq i64(i64->ptr(sym-addr
+\"acr_ctrl_inited\"))0)0)1)($x12(load-acq i64(i64->ptr(sym-addr\"acr_dio_inited\"))0)(ret 1))($x12(
+load-acq i64(i64->ptr(sym-addr\"acr_dio_fast_inited\"))0)(ret 1))($x12(load-acq i64(i64->ptr(sym-addr
+\"acr_node_listen_claimed\"))0)(ret 1))(while(< b 256)($x12(load-acq i64(i64->ptr(+ bk(shl b 3)))0)(ret 1)
+)($x23 b 1))(ret 0)))(routine\"rt_acr_lib_init_rollback\"((itc i64))->(i64)(attrs noguard no-tc)(impl(
+acr-lib($x12(call\"rt_acr_lib_teardown\")(ret -3))(if(!= itc 0)(call-void\"rt_lib_tc_free\"itc))(call-void
+\"rt_lib_release_globals\")(ret -1))(portable(ret -1))))(routine\"rt_acr_lib_shutdown_poisoned\"()->(i64)(
+attrs noguard no-tc)($x48(sym-addr\"rt_lib_init_state\")0 4)(call-void\"rt_lib_lock_release\")($x9(rc(call
+\"rt_acr_lib_teardown\"))(call-void\"rt_lib_lock_acquire\")($x48(sym-addr\"rt_lib_init_state\")0 -3)(
+call-void\"rt_lib_lock_release\")($x14(!= rc 0)-1)(tailcall\"rt_lib_shutdown\")))(routine
+\"rt_acr_lib_shutdown\"()->(i64)(attrs noguard no-tc)(impl(acr-lib(call-void\"rt_lib_lock_acquire\")(let((
+st i64(load-acq i64(i64->ptr(sym-addr\"rt_lib_init_state\"))0)))($x16(== st -3)
+\"rt_acr_lib_shutdown_poisoned\")(if(!= st 1)($x9(live(call\"rt_acr_lib_live_p\"))(call-void
+\"rt_lib_lock_release\")($x14(!= live 0)-1)(tailcall\"rt_lib_shutdown\")))(if(!=($x6(sym-addr
+\"rt_lib_tc_count\")0)0)(progn(call-void\"rt_lib_lock_release\")(ret -1)))(call-void
+\"rt_lib_leaf_gate_upd\"-2 0)($x48(sym-addr\"rt_lib_init_state\")0 3)(call-void\"rt_lib_lock_release\"))(
+$x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(sym-addr
+\"rt_lib_init_state\")0 1)(call-void\"rt_lib_leaf_gate_upd\"-1 1)(call-void\"rt_lib_lock_release\")(ret -1
+)))($x12(call\"rt_acr_lib_teardown\")(ret -1))(call-void\"rt_lib_lock_acquire\")(if(!=($x6(sym-addr
+\"rt_lib_tc_count\")0)0)(progn(call-void\"rt_lib_lock_release\")(ret -1)))(call-void
+\"rt_lib_leaf_gate_upd\"-2 0)($x48(sym-addr\"rt_lib_init_state\")0 -2)(call-ext-raw-void
+\"pthread_key_delete\"0($x6(sym-addr\"rt_lib_tc_key\")0))(call-void\"rt_lib_release_globals\")(call-void
+\"rt_lib_lock_release\")(ret 0))(portable(tailcall\"rt_lib_shutdown\"))))"))
+
+;; Return every --acr --lib teardown routine (shaken out of non-library builds, which never reference them).
+(def xa-acr-lib-forms ()
+  (xa-air-rt-w1n-expand-list
+    (xa-append-fast (xa-acr-lib-thread-routines)
+      (xa-append-fast (xa-acr-lib-stop-routines)
+        (xa-append-fast (xa-acr-lib-free-reactor-routines)
+          (xa-append-fast (xa-acr-lib-free-sched-routines)
+            (xa-append-fast (xa-acr-lib-gate-routines) (xa-acr-lib-shutdown-routines))))))
+    nil (xa-air-rt-w1n-stmpl) nil))
+
+;; Return the exact signature allowlist matching xa-acr-lib-forms.
+(def xa-acr-lib-expected-sigs ()
+  (xa-acr-parse-sigs "rt_acr_lib_spawn_tc:iiii:i rt_acr_lib_thr_forget:: rt_acr_lib_track:ii: rt_acr_lib_bump_wake:i: rt_acr_lib_wake_all:: rt_acr_lib_stop_threads::i rt_acr_lib_free_shards:ii: rt_acr_lib_free_reactor:: rt_acr_lib_zero_words:ii: rt_acr_lib_drain_cap_list:i: rt_acr_lib_drain_old_mags:i: rt_acr_lib_drain_nur_mags:i: rt_acr_lib_free_sched:: rt_acr_lib_reset_sched:: rt_acr_lib_precheck::i rt_acr_lib_teardown::i rt_acr_lib_live_p::i rt_acr_lib_init_rollback:i:i rt_acr_lib_shutdown_poisoned::i rt_acr_lib_shutdown::i"))
+
+;; Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib".
+(def xa-acr-lib-td (td lib-p)
+  (let* ((td0 (cond
+                ((and (xa-tgt-linux-p td) (xa-tgt-x64-p td)) (xa-tgt-lookup "x86-64-linux-android"))
+                ((and lib-p (xa-tgt-linux-p td)) (xa-tgt-lookup "aarch64-linux-android"))
+                (t td)))
+         (td1 (if (xa-tgt-hidden-p td) (xa-tgt-with-hidden td0) td0)))
+    (if (not lib-p)
+      td1
+      (list (nth 0 td1) (nth 1 td1) (nth 2 td1) (nth 3 td1) (nth 4 td1) (nth 5 td1) (nth 6 td1)
+            (cons "acr-lib" (xa-tgt-impl-chain td1))))))
+
+;; Optional-routine shake roots of a library: the shutdown gate, the failed-init rollback and the joinable spawn wrapper.
+(def xa-acr-lib-user-refs (lib-p refs)
+  (if lib-p
+    (cons "rt_acr_lib_shutdown" (cons "rt_acr_lib_init_rollback" (cons "rt_acr_lib_spawn_tc" refs)))
+    refs))
+
+;; Library stock-runtime label map: adds the optional rt_acr_lib_init_rollback label from lbls so the acr-lib arm of the
+;; stock rt_lib_init_rollback reaches it (an added key, so no stock routine is renamed).
+(def xa-acr-lib-rt-lbls (lib-p lbls rt-lbls)
+  (let ((h (if lib-p (get lbls "rt_acr_lib_init_rollback") nil)))
+    (if (null h) rt-lbls (xa-sb-put "rt_acr_lib_init_rollback" h rt-lbls))))
+
+;; Add ACR GC and preemption slow-path roots to the optional runtime shake root list.
+(def xa-acr-add-core-opt-roots (preempt-p refs)
+  (cons "rt_acr_gc_run" (if preempt-p (cons "rt_acr_poll_slow" refs) refs)))
+
+;; Library ACR label map: ACR calls of rt_pal_thread_spawn_tc start recorded joinable threads via rt_acr_lib_spawn_tc.
+(def xa-acr-lib-lbls (lib-p lbls)
+  (if lib-p (xa-sb-put "rt_pal_thread_spawn_tc" (list "rt_acr_lib_spawn_tc" nil 4) lbls) lbls))
+
+;; Every ACR builtin-closure label mapping (runtime, dirty I/O, reactor, par) over fn-lbl-map.
+(def xa-acr-all-bclo-fn-lbls (fn-lbl-map)
+  (xa-acr-par-bclo-fn-lbls
+    (xa-acr-reactor-bclo-fn-lbls (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map)))))
+
+;;; ============================================================================
+;;; 3b. x86-64 Android (tc-r15) ACR Relocatable Object Pipeline
+;;; ============================================================================
+
+;; Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
+;; post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes dbg-drops dbg-refs).
+(def- xa-acr-x64-obj-compile-user (funcs fn-lbl-map data-map cmod preempt-p ra-tgt td irs mf dbg-drops dbg-refs)
+  (if (null funcs)
+    (list cmod irs mf dbg-drops dbg-refs)
+    (let* ((afn (car funcs))
+           (old-data (xa-cmod-xcmdata cmod))
+           (res (xa-be-x64-compile-fn-td afn fn-lbl-map data-map cmod nil nil ra-tgt td)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (new-cmod0 (nth 1 payload))
+               (be-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 6 (nth 2 payload)) nil))
+               (new-cmod (if (null be-ev) new-cmod0 (xa-on-cmod-add-ev new-cmod0 be-ev)))
+               (ir0 (xa-peephole-for-mod (nth 0 payload) new-cmod))
+               (ir (if preempt-p (xa-acr-inline-poll-x64 ir0 (xa-air-fn-name afn) t) ir0))
+               (jtbl-map (if preempt-p
+                           (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
+                           nil))
+               (vdr (xa-acr-c-verify-user-ir (xa-air-fn-name afn) ir jtbl-map preempt-p t
+                      (not (null (xa-cmod-xcmdbg new-cmod))))))
+          (xa-acr-x64-obj-compile-user (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-cmod :code nil)
+            preempt-p ra-tgt td (cons ir irs) (xa-acr-c-max-frame mf ir)
+            (if (null (car vdr)) dbg-drops (xa-rev-prepend (car vdr) dbg-drops))
+            (if (null (cdr vdr)) dbg-refs (xa-rev-prepend (cdr vdr) dbg-refs))))))))
+
+;; Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which
+;; stops and joins every ACR thread before the stock teardown (or fails closed with -1).
+(def- xa-acr-lib-shutdown-gate-x64 (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((equal (car ir) (list 7 "rt_lib_shutdown"))
+     (xa-acr-lib-shutdown-gate-x64 (cdr ir) (xa-cl2 7 "rt_acr_lib_shutdown" acc)))
+    (t (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (car ir) acc)))))
+
+;; Emit x86-64 CRC32C, AVX2-detect, and SHA-NI trampolines only when present in deduplicated `rt-vis` (or `crc-p`; O(1)).
+(def- xa-acr-x64-shani-tramp-ir (t2 rt-vis crc-p)
+  (let* ((t2b (if (xa-sb-has-p "rt_crc32c_hw" rt-vis) (xa-rt-crc32c-hw-onto t2) t2))
+         (t2c0 (if (or (xa-sb-has-p "rt_x64_detect_avx2_fma" rt-vis)
+                       (xa-sb-has-p "rt_x64_detect_bmi2" rt-vis)
+                       (xa-sb-has-p "rt_x64_detect_avx512vl_dq" rt-vis))
+                 (xa-rt-x64-detect-avx2-onto t2b) t2b))
+         (t2c1 (if (or (xa-sb-has-p "rt_x64_u8_copy_avx512" rt-vis)
+                       (xa-sb-has-p "rt_x64_u8_copy_fast" rt-vis)
+                       (xa-sb-has-p "rt_w1f_u8_copy_fast" rt-vis))
+                 (xa-rt-x64-u8-copy-avx512-onto t2c0) t2c0))
+         (t2c2 (if (or (xa-sb-has-p "rt_x64_detect_sse41" rt-vis)
+                       (xa-sb-has-p "rt_x64_detect_sha_ni" rt-vis))
+                 (xa-rt-x64-detect-sse41-onto t2c1) t2c1))
+         (t2c (if (or crc-p (xa-sb-has-p "rt_x64_detect_sse42" rt-vis))
+                (xa-rt-x64-detect-sse42-onto t2c2) t2c2)))
+    (if (or (xa-sb-has-p "rt_sha256_blocks_shani" rt-vis)
+            (xa-sb-has-p "rt_sha1_blocks_shani" rt-vis))
+      (xa-air-m4b-tramp-shani-only-ir t2c) t2c)))
+
+;; Append needed x86-64 SysV crypto/BMI2 HW leaves onto ACR object trampoline IR based on `rt-mod` routine names.
+(def- xa-acr-x64-append-hw-leaves (base rt-mod)
+  (let* ((rt-names (xa-air-rt-fn-names-map (xa-air-mod-funcs rt-mod) (map)))
+         (b1 (if (xa-rt-aead-needed-p rt-names) (xa-append-fast base (xa-rt-aead-x64-ir)) base))
+         (b1b (if (xa-rt-aes256-cbc-needed-p rt-names) (xa-append-fast b1 (xa-rt-aes256-cbc-x64-ir)) b1))
+         (b2 (if (xa-rt-ecc-needed-p rt-names) (xa-append-fast b1b (xa-rt-ecc-x64-ir)) b1b))
+         (b3 (if (xa-rt-modexp-needed-p rt-names)
+               (xa-append-fast b2 (xa-rt-modexp-x64-ir-for (xa-sb-has-p "rt_w1d_modexp_x2_ifma20" rt-names)))
+               b2)))
+    (if (xa-rt-ffi-bmi2-needed-p rt-names) (xa-append-fast b3 (xa-rt-ffi-bmi2-x64-ir)) b3)))
+
+;; Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts).
+(def- xa-acr-x64-obj-td (td0 lib-p)
+  (let* ((base0 (if (and (xa-tgt-linux-p td0) (xa-tgt-x64-p td0))
+                  (xa-tgt-lookup "x86-64-linux-android")
+                  td0))
+         (base (if (xa-tgt-hidden-p td0) (xa-tgt-with-hidden base0) base0)))
+    (xa-acr-lib-td base lib-p)))
+
+;; Check symbol/extern/debug-marker invariants and emit an x86-64 tc-r15 ACR ELF64 `.o` byte string.
+(def- xa-acr-x64-obj-emit-elf (ncode ndata rt-split opt-rforms0 exts exps lib-p pfx otel-p td1 u-dbg-drops u-dbg-refs)
+  (let* ((rt-bss-labels (cddr rt-split))
+         (exp-csyms (xa-obj-export-c-syms exps nil))
+         (watch (xa-obj-x64-str-set (if lib-p (xa-ffi-lifecycle-names-for-tgt pfx td1) (list "main"))
+                  (xa-obj-x64-str-set exp-csyms (map))))
+         (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
+         (def-m (->> (put (map) "xa_bss_base" t) (xa-rt-bss-bind-labels rt-bss-labels 0)
+                  (xa-obj-x64-collect-defs ncode) (xa-obj-x64-collect-defs ndata)))
+         (_xcol (xa-obj-check-extern-collisions exts def-m))
+         (ext-syms (xa-obj-x64-collect-exts ncode def-m (map) nil))
+         (acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 nil))
+         (_xchk (xa-obj-check-exts ext-syms (xa-obj-x64-str-set acr-exts (xa-obj-allowed-exts-td exts td1))))
+         (gdefs (if lib-p
+                  (let ((g0 (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)))
+                    (if otel-p (cons (xa-obj-otel-fork-sym pfx) g0) g0))
+                  (cons "main" exp-csyms)))
+         (_dbg-ok (xa-acr-c-check-obj-scope-dbg u-dbg-drops u-dbg-refs ncode ndata rt-bss-labels gdefs)))
+    (xa-obj-elf-emit (xa-obj-mark-ro-ok
+      (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms
+        (list (cons 'lib-p lib-p) (cons 'lib-pfx pfx) (cons 'rt-bss-labels rt-bss-labels)
+              (cons 'tc-r15 t) (cons 'win64 nil) (cons 'target td1)))))))
+
+;; Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
+;; TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
+;; reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
+;; Mirrors xa-acr-compile-a64-obj-td (optional routine shaking, post-RA CFG checks, acr_max_frame patch) and
+;; xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
+(def- xa-acr-compile-x64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
+  (xa-acr-compile-x64-obj-td-fpc forms td o2-p preempt-p lib-p lib-pfx nursery-bytes nil))
+
+;; `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+;; `xa-acr-compile-x64-obj-td-fpc` with optional inline opt-notes (`on-p`).
+(def- xa-acr-compile-x64-obj-td-fpc-on (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract on-p) (!jit !io !try)
+  (let* ((td0 (if (stringp td) (xa-tgt-lookup td) td))
+         (_tchk (if (null td0) (error (cat "acr-compile-x64-obj: unknown target: " (str td))) t))
+         (td1 (xa-acr-x64-obj-td td0 lib-p))
+         (_achk (if (and (xa-tgt-x64-p td1) (xa-tgt-android-p td1)) t
+                  (error (cat "acr-compile-x64-obj: not an x86-64 Linux or Android target: " (str td)))))
+         (pfx (if (stringp lib-pfx) lib-pfx ""))
+         (s1 (xa-air-m4b-stage1-user-mt-fpc-on forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p pfx nil nil nil) preempt-p fp-contract on-p))
+         (top-fn (nth 0 s1))
+         (fn-lbl-map0 (nth 1 s1))
+         (cmod0b (nth 2 s1))
+         (data-map (nth 3 s1))
+         (lmod0 (nth 4 s1))
+         (otel-p (xa-cmod-otel-p cmod0b))
+         (td1 (xa-air-rt-target-with-otel td1 otel-p))
+         (uses-jit-p (nth 5 s1))
+         (bclo-refs0 (nth 6 s1)))
+    (if uses-jit-p
+      (error "acr-compile-x64-obj: JIT-host compilation is not supported by the ACR runtime")
+      (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
+             (lmod1 (nth 0 pass-res))
+             (bclo-refs1 (nth 1 pass-res))
+             (fn-lbl-map (xa-acr-all-bclo-fn-lbls fn-lbl-map0))
+             (man (xa-acr-c-full-manifest-r15 t))
+             (manifest (xa-acr-prepare-manifest-td man td1))
+             (stock-raw (cdr manifest))
+             (vr (car manifest)))
+        (cond
+          ((not (xa-acr-ok-p vr)) (error (cdr vr)))
+          ((not (null (xa-acr-man-bridge-map man)))
+           (error "acr-compile-x64-obj: unexpected bridge-map in bundled ACR runtime manifest"))
+          (t
+           (let* ((vv (cdr vr))
+                  (opt-data (nth 0 vv))
+                  (opt-rforms0 (nth 1 vv))
+                  (opt-sigs (nth 2 vv))
+                  (opt-lbls (nth 3 vv))
+                  (asm-norm (nth 4 vv))
+                  (data-norm0 (nth 5 vv))
+                  (user-lfuncs (xa-air-mod-funcs lmod1))
+                  (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+                  (opt-user-refs (xa-acr-lib-user-refs lib-p (xa-acr-add-core-opt-roots preempt-p (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))))
+                  (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
+                  (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
+                  (opt-rforms (nth 0 shaken))
+                  (data-norm (nth 1 shaken))
+                  (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
+                  (merged-lbls (xa-acr-lib-lbls lib-p (xa-acr-merge-map opt-lbls (nth 3 stock-raw))))
+                  (opt-fns0 (xa-air-rt-lower-routines opt-rforms td1 merged-sigs))
+                  (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
+                  (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
+                  (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
+                  (ver (xa-acr-verify-mod-par opt-lmod t))
+                  (_ver (if (null (nth 0 ver))
+                          (error (cat "acr-compile-x64-obj: optional AIR verification failed: "
+                                   (xa-be-x64-join-errs (nth 1 ver))))
+                          t))
+                  (ra-tgt (xa-air-ra-target-for-x64-td td1))
+                  (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b))
+                  (ur (xa-acr-x64-obj-compile-user user-lfuncs fn-lbl-map data-map cmod0p preempt-p ra-tgt td1 nil 0 nil nil))
+                  (cmod0c (nth 0 ur))
+                  (u-irs (reverse (nth 1 ur)))
+                  (mf (nth 2 ur))
+                  (bclo-tbl (xa-air-rt-bclo-table))
+                  (bclo-refs2 (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs opt-lmod cmod0c)))
+                  (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs2 bclo-tbl nil))
+                  (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
+                  (asm-refs (xa-acr-rt-stock-asm-refs))
+                  (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
+                  ;; export-c / extern-c / ffi-callback declarations, exactly as xa-obj-finish-x64 consumes them.
+                  (ffi (xa-cmod-ffi cmod0b))
+                  (exts (if (pairp ffi) (car ffi) nil))
+                  (exps (if (pairp ffi) (cdr ffi) nil))
+                  (cbs (xa-ffi-collect-callbacks cmod0b))
+                  (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs)) (xa-ffi-cmod-ind-used-p cmod0b)))
+                  (htake-p (xa-obj-refs-use-htake-p u-refs bclo-flbls))
+                  (extra-roots (xa-append-fast (if htake-p '("rt_ffi_set_last_err_val_h") nil) (xa-append-fast (if (pairp exps) '("rt_lib_exit_maybe_trim") nil) (xa-append-fast (if lib-p (xa-ffi-eb-rt-roots) nil) (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p has-ffi bclo-flbls))))))
+                  (rt-pr (xa-air-rt-shaken-mod-lbl-vis-from-refs td1 nil extra-roots nil nil))
+                  (rt-mod (nth 0 rt-pr))
+                  (rt-lbl-map (xa-acr-lib-rt-lbls lib-p merged-lbls (nth 1 rt-pr)))
+                  (rt-vis (nth 2 rt-pr))
+                  (bclo-refs3 (xa-air-m4b-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
+                  (rt-mod-data (xa-air-mod-data rt-mod))
+                  (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
+                  (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
+                  ;; Bionic pthread_create start: the machine-level tc-r15 trampoline replaces the AIR placeholder.
+                  (pswap (xa-obj-x64-android-pthread-swap t (xa-air-mod-funcs rt-mod)))
+                  (rr (xa-obj-x64-compile-rt-td (car pswap) rt-lbl-map rt-dm cmod0r ra-tgt td1))
+                  (cmod1 (car rr))
+                  (rt-irs (cdr rr))
+                  (opt-dm (xa-air-build-data-map-loop opt-data (map)))
+                  (cmod1p (xa-air-preintern-data-loop opt-data cmod1))
+                  (or1 (xa-obj-x64-compile-fns-td opt-fns merged-lbls opt-dm cmod1p ra-tgt td1 nil))
+                  (cmod2 (car or1))
+                  (opt-irs (cdr or1))
+                  (ipr (xa-obj-x64-init-program-ir-opts cmod2 top-fn t))
+                  (modf (car ipr))
+                  (init-ir (cdr ipr))
+                  (bclo-refs (xa-air-m4b-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
+                  (t0a (xa-air-m4b-tramp-clo-ir-opts nil t))
+                  (pa-mask (if (and (xa-be-x64-need-pa-precompile-p cmod0b nil nil) (xa-be-x64-refs-have-soft-fma-p u-refs))
+                             (xa-be-x64-irs-fpx-pa-mask u-irs (xa-be-x64-irs-fpx-pa-mask opt-irs 0))
+                             0))
+                  (t0 (xa-air-m4b-tramp-fpx-pa-onto t0a pa-mask))
+                  (t1a (xa-air-m4b-tramp-try-unwind-ir-td-ext t0 t (or lib-p has-ffi) otel-p))
+                  (t1 (if (xa-sb-has-p "rt_b_unwind_protect" rt-vis)
+                        (xa-air-m4b-tramp-up-ir-td-ext t1a t (or lib-p has-ffi) otel-p)
+                        t1a))
+                  (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
+                  (exp-ir (xa-obj-x64-use-err-h htake-p (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs)))
+                  (cb-ir (xa-obj-x64-use-err-h htake-p (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map)))
+                  (crc-p (xa-obj-x64-vis-use-crc-p rt-vis))
+                  (t3 (xa-acr-x64-shani-tramp-ir t2 rt-vis crc-p))
+                  (tramp-ir (xa-acr-x64-append-hw-leaves (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil nil nil) (cdr pswap)) rt-mod))
+                  (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
+                  (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir t) nil))
+                  (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) td1 nursery-bytes)))
+                  (entry-ir0 (xa-obj-x64-use-err-h htake-p (cond (lib-p (xa-obj-x64-otel-fork-wrap pfx otel-p nil (xa-acr-lib-shutdown-gate-x64 (xa-be-x64-emit-lib-lifecycle-wrappers-td pfx td1) nil)))
+                              (sa-p (xa-obj-x64-sa-anchor-main main-ir0 t)) (t main-ir0))))
+                  (entry-ir (if lib-p (xa-obj-x64-prewarm-init-ir entry-ir0 nil nil crc-p t nil nil)
+                              (xa-obj-x64-main-prewarm-crc entry-ir0 crc-p nil)))
+                  (code-all (xa-obj-flatten-irs-rev
+                              (list entry-ir cb-enter-ir exp-ir cb-ir tramp-ir asm-norm
+                                    (xa-obj-flatten-irs-rev rt-irs nil)
+                                    (xa-obj-flatten-irs-rev opt-irs nil)
+                                    (xa-obj-flatten-irs-rev u-irs nil) init-ir)
+                              nil))
+                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs nil otel-p)
+                                               (xa-air-m4b-rt-data-pal-for td1))
+                              0 49))
+                  (rt-bss-labels (cddr rt-split))
+                  ;; Patch acr_max_frame (fails closed if missing); the guard margin covers at least one 4 KiB page.
+                  (data-split (xa-acr-uring-split-data data-norm))
+                  (acr-data (cons (list (xa-op-id "align8"))
+                              (xa-acr-c-patch-max-frame (car data-split) (if (> mf 4096) mf 4096) nil)))
+                  (udata0 (xa-build-user-data modf))
+                  (udata (xa-append-fast (if sa-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0)
+                           (cdr data-split)))
+                  (ncode (xa-norm-insts code-all))
+                  (ndata (xa-norm-insts (xa-append-fast (car rt-split) (xa-append-fast acr-data udata))))
+                  (obj-res (cons (xa-acr-x64-obj-emit-elf ncode ndata rt-split opt-rforms0 exts exps lib-p pfx otel-p td1
+                                   (nth 3 ur) (nth 4 ur)) ffi)))
+             (if on-p (list obj-res user-lfuncs (xa-on-cmod-get-ev modf)) obj-res))))))))
+
+;; Wrapper over `xa-acr-compile-x64-obj-td-fpc-on` with opt-notes disabled.
+(def- xa-acr-compile-x64-obj-td-fpc (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract) (!jit !io !try)
+  (xa-acr-compile-x64-obj-td-fpc-on forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract nil))
+
+;; CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o with inline opt-notes capture.
+(def xa-acr-compile-x64-obj-cli () (!io !fs !try !jit)
+  (let* ((_no-pgo (xa-cli-pgo-reject-if-present))
+         (av (xa-cli-sys-argv-after-dd))
+         (defaults (put (put (map) "target" "x86-64-linux-android") "lib-prefix" ""))
+         (opts (xa-obj-cli-parse av defaults))
+         (tgt (get opts "target"))
+         (out-obj (get opts "out-obj"))
+         (file-path (get opts "file"))
+         (lib-p (not (null (get opts "lib"))))
+         (lib-pfx (get opts "lib-prefix"))
+         (o2 (get opts "o2"))
+         (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
+                  (error "xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>")))
+         (_chk-elrt (if (and (get opts "hidden") (get opts "emit-lib-rt"))
+                      (error "Target error: --emit-lib-rt does not accept --hidden (runtime exports are already hidden)")
+                      t))
+         (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
+                  (error "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")))
+         (_chk3 (if (not (null (get opts "lib-tc")))
+                  (error (cat "Target error: --acr cannot be combined with --lib-tc=" (get opts "lib-tc")))
+                  t))
+         (_chk3w (if (get opts "win64-leaf-tier2") (error "Target error: --acr cannot be combined with --win64-leaf-tier2") t))
+         (forms (xa-obj-read-forms-loop (list file-path) nil))
+         (on-raw (get opts "opt-notes-raw"))
+         (on-orig (get opts "opt-notes-origins"))
+         (on-p (and (stringp on-raw) (fx> (len on-raw) 0)))
+         (fpc (let ((f (get opts "fp-contract"))) (if (stringp f) f "off")))
+         (td-arg (xa-obj-apply-hidden-td (xa-tgt-lookup tgt) opts))
+         (res0 (xa-acr-compile-x64-obj-td-fpc-on forms td-arg o2 t lib-p lib-pfx
+                 (xa-obj-main-nursery-bytes-td (get opts "gc-size") td-arg) fpc on-p))
+         (res (if on-p (nth 0 res0) res0)))
+    (xa-acr-obj-write-outputs opts out-obj res)
+    (if on-p
+      (xa-on-write-raw on-raw
+        (xa-on-finalize-wire forms nil on-orig (nth 1 res0) (nth 2 res0) (xa-on-opt-str o2) tgt "acr-x64"))
+      nil)
+    out-obj))
+
+;; Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.
+;; Supports separate logical `--emit-header`/`--emit-modulemap` and staged write `--emit-header-out`/`--emit-modulemap-out`.
+(def xa-acr-obj-write-outputs (opts out-obj res) (!io !fs !try)
+  (let* ((hdr (get opts "emit-header"))
+         (hdr-o0 (get opts "emit-header-out"))
+         (mm (get opts "emit-modulemap"))
+         (mm-o0 (get opts "emit-modulemap-out"))
+         (has-hdr (and (stringp hdr) (fx> (len hdr) 0)))
+         (has-mm (and (stringp mm) (fx> (len mm) 0)))
+         (_hochk (if (and (stringp hdr-o0) (not has-hdr)) (error "acr-compile-obj: --emit-header-out requires --emit-header") t))
+         (_mochk (if (and (stringp mm-o0) (not has-mm)) (error "acr-compile-obj: --emit-modulemap-out requires --emit-modulemap") t))
+         (hdr-out (if (stringp hdr-o0) hdr-o0 hdr))
+         (mm-out (if (stringp mm-o0) mm-o0 mm))
+         (ffi (cdr res))
+         (pfx (if (stringp (get opts "lib-prefix")) (get opts "lib-prefix") ""))
+         (_mchk (if (and has-mm (not has-hdr))
+                  (error "acr-compile-obj: --emit-modulemap requires --emit-header <path>")
+                  t))
+         (hdr-td (if (get opts "hidden") (xa-tgt-with-hidden (xa-tgt-lookup (get opts "target"))) nil))
+         (hdr-text (if has-hdr
+                     (xa-ffi-emit-header-for-tgt-opts (if (pairp ffi) (cdr ffi) nil) (if (pairp ffi) (car ffi) nil) pfx hdr-td (xa-ffi-tgt-has-eb-host-p hdr-td))
+                     nil))
+         (mm-text (if has-mm
+                    (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr)
+                      (xa-obj-modmap-hdr-ref mm hdr (xa-obj-safe-cwd)))
+                    nil)))
+    (if has-hdr (xa-obj-check-out-path-safe hdr-out "--emit-header") t)
+    (if has-mm (xa-obj-check-out-path-safe mm-out "--emit-modulemap") t)
+    (xa-obj-check-out-path-safe out-obj "--out-obj")
+    (if has-hdr (write-file hdr-out hdr-text) nil)
+    (if has-mm (write-file mm-out mm-text) nil)
+    (xa-obj-write-file out-obj (car res))
+    out-obj))
+
+;;; ============================================================================
+;;; 4. Public Compiler Entrypoints & Aggregated Self-Test
+;;; ============================================================================
+
+;; Wrapper over `xa-acr-compile-user-forms-on` with opt-notes disabled.
+(def- xa-acr-compile-user-forms (forms o2-p preempt-p caps-str contracts dbg) (!jit !io !fs !try)
+  (xa-acr-compile-user-forms-on forms o2-p preempt-p caps-str contracts dbg nil))
+
+;; Compile user Alien forms with the preemptive ACR green-actor runtime at -O1 into a packed ELF64.
+(def xa-acr-compile-elf-packed (forms) (!jit !io !fs !try)
+  (let ((on-p (xa-on-cli-raw-path)))
+    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path)
+      (xa-acr-compile-user-forms-on forms nil t "all" nil nil (not (null on-p)))
+      "O1" "x86-64-linux" "acr-x64")))
+
+;; Compile user Alien forms with the preemptive ACR green-actor runtime at -O2 into a packed ELF64.
+(def xa-acr-compile-elf-o2-packed (forms) (!jit !io !fs !try)
+  (let ((on-p (xa-on-cli-raw-path)))
+    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path)
+      (xa-acr-compile-user-forms-on forms t t "all" nil nil (not (null on-p)))
+      "O2" "x86-64-linux" "acr-x64")))
+
+;; Compile user Alien forms with the cooperative (no-preempt ablation) ACR runtime at -O1 into a packed ELF64.
+(def xa-acr-compile-elf-coop-packed (forms) (!jit !io !fs !try)
+  (let ((on-p (xa-on-cli-raw-path)))
+    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path)
+      (xa-acr-compile-user-forms-on forms nil nil "all" nil nil (not (null on-p)))
+      "O1" "x86-64-linux" "acr-x64")))
+
+;; Options entry of the x86-64 ACR ELF build with single-implementation inline opt-notes capture (including `-g` and `--acr-coop`).
+(def xa-acr-compile-elf-opts (forms o2-p preempt-p rt-qos-p caps-str contracts dbg) (!jit !io !fs !try)
+  (let* ((on-p (xa-on-cli-raw-path))
+         (f1 (if rt-qos-p (xa-acr-rt-qos-stamp-forms forms) forms))
+         (cs (if (stringp caps-str) caps-str "all"))
+         (r (xa-acr-compile-user-forms-on f1 o2-p preempt-p cs contracts (if (null dbg) nil (xa-dws-ctx (nth 1 dbg))) (not (null on-p)))))
+    (if (null dbg)
+      (xa-on-finish-elf-res on-p f1 (xa-on-cli-origins-path) r (xa-on-opt-str o2-p) "x86-64-linux" "acr-x64")
+      (xa-on-finish-dbg-cap on-p f1 (xa-on-cli-origins-path) r dbg nil (xa-on-opt-str o2-p) "x86-64-linux" "acr-x64"))))

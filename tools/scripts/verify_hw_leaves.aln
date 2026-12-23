@@ -97,8 +97,8 @@
     (make-LeafFamily
       "crypto-aead-gcm-siv" "crypto"
       (list "lib/crypto_aes_ct.aln" "lib/crypto_safe.aln"
-            "src/xa_air_rt_w1_data_aead.aln" "src/xa_air_rt_w1_data_siv.aln")
-      (list "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_simd_x64.aln" "src/xa_comp_aead_a64.aln")
+            "src/air/rt/xa_air_rt_w1_data_aead.aln" "src/air/rt/xa_air_rt_w1_data_siv.aln")
+      (list "src/xa_comp_aead_x64.aln" "src/comp/xa_comp_aead_simd_x64.aln" "src/comp/xa_comp_aead_a64.aln")
       "src/xa_comp_aead_x64.aln" "rt_aead_hw_probe"
       (list "bench/verify/crypto/AesCtExtractedProof.lean"
             "bench/verify/crypto/ChaChaGhashExtractedProof.lean"
@@ -106,22 +106,22 @@
       "tests/crypto/hw_aead_v2_test.aln" "bit-exact" "make verify-crypto")
     (make-LeafFamily
       "crypto-cbc-stream" "crypto"
-      (list "lib/crypto_stream.aln" "lib/crypto_aes_ct.aln" "src/xa_air_rt_w1_data_sha1.aln")
-      (list "src/xa_be_x64.aln" "src/xa_comp_aead_a64.aln")
+      (list "lib/crypto_stream.aln" "lib/crypto_aes_ct.aln" "src/air/rt/xa_air_rt_w1_data_sha1.aln")
+      (list "src/be/x64/xa_be_x64.aln" "src/comp/xa_comp_aead_a64.aln")
       "src/xa_comp_aead_x64.aln" "rt_aead_hw_probe"
       (list "bench/verify/crypto/AesCtExtractedProof.lean")
       "tests/crypto/crypto_stream_test.aln" "bit-exact" "make verify-crypto")
     (make-LeafFamily
       "crypto-sha256" "crypto"
-      (list "lib/crypto.aln" "src/xa_air_rt_w1_data_hmac.aln")
-      (list "src/xa_air_rt_pal.aln" "src/xa_be_a64_prog_a.aln")
-      "src/xa_air_rt_pal.aln" "rt_d_pal_no_sha_ni"
+      (list "lib/crypto.aln" "src/air/rt/xa_air_rt_w1_data_hmac.aln")
+      (list "src/air/rt/xa_air_rt_pal.aln" "src/be/a64/xa_be_a64_prog_a.aln")
+      "src/air/rt/xa_air_rt_pal.aln" "rt_d_pal_no_sha_ni"
       nil
       "tests/crypto/sha256_hw_parity_test.aln" "bit-exact" "make verify-crypto")
     (make-LeafFamily
       "crypto-sha512" "crypto"
-      (list "lib/crypto.aln" "src/xa_air_rt_w1_data_aead.aln")
-      (list "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_a64.aln")
+      (list "lib/crypto.aln" "src/air/rt/xa_air_rt_w1_data_aead.aln")
+      (list "src/xa_comp_aead_x64.aln" "src/comp/xa_comp_aead_a64.aln")
       "src/xa_comp_aead_x64.aln" "rt_sha512_hw_probe"
       nil
       "tests/crypto/sha512_hw_parity_test.aln" "bit-exact" "make verify-crypto")
@@ -129,7 +129,7 @@
       "crypto-ecc-25519-p256" "crypto"
       (list "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"
             "lib/crypto_p256.aln" "lib/crypto_xeddsa.aln")
-      (list "src/xa_comp_aead_x64.aln" "src/xa_air_rt_w1_data_aead.aln")
+      (list "src/xa_comp_aead_x64.aln" "src/air/rt/xa_air_rt_w1_data_aead.aln")
       "src/xa_comp_aead_x64.aln" "rt_ecc_hw_probe"
       (list "bench/verify/crypto/Field25519ExtractedProof.lean"
             "bench/verify/crypto/Scalar25519ExtractedProof.lean"
@@ -138,7 +138,7 @@
     (make-LeafFamily
       "crypto-pqc-ntt-keccak" "crypto"
       (list "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mldsa_ntt.aln")
-      (list "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_a64.aln")
+      (list "src/xa_comp_aead_x64.aln" "src/comp/xa_comp_aead_a64.aln")
       "src/xa_comp_aead_x64.aln" "rt_pqc_hw_probe"
       (list "bench/verify/crypto/MlKemNttExtractedProof.lean"
             "bench/verify/crypto/MlDsaNttExtractedProof.lean")
@@ -156,16 +156,16 @@
       "tests/audio_rt/x64_oracle_test.aln" "bit-exact" "make verify-audio-rt")
     (make-LeafFamily
       "media-simd-r4" "media_mobile"
-      (list "lib/media_row.aln" "lib/media_yuv.aln" "src/xa_air_rt_w1_fd.aln")
-      (list "src/xa_be_x64_leaf.aln" "src/xa_be_a64_prog_b.aln" "ext/media_mobile/core/amm_core.c")
-      "src/xa_be_x64_leaf.aln" "rt_media_hw_probe"
+      (list "lib/media_row.aln" "lib/media_yuv.aln" "src/air/rt/xa_air_rt_w1_fd.aln")
+      (list "src/be/x64/xa_be_x64_leaf.aln" "src/be/a64/xa_be_a64_prog_b.aln" "ext/media_mobile/core/amm_core.c")
+      "src/be/x64/xa_be_x64_leaf.aln" "rt_media_hw_probe"
       (list "bench/verify/media/MediaProofs.lean")
       "tests/media/r4_simd_test.aln" "bit-exact" "make verify-media")
     (make-LeafFamily
       "media-simd-r5" "media_mobile"
-      (list "lib/media_decode_core.aln" "lib/media_filter.aln" "src/xa_air_rt_w1_fd.aln")
-      (list "src/xa_be_x64_leaf.aln" "src/xa_be_a64_prog_b.aln" "ext/media_mobile/core/amm_core.c")
-      "src/xa_be_x64_leaf.aln" "rt_media_hw_probe"
+      (list "lib/media_decode_core.aln" "lib/media_filter.aln" "src/air/rt/xa_air_rt_w1_fd.aln")
+      (list "src/be/x64/xa_be_x64_leaf.aln" "src/be/a64/xa_be_a64_prog_b.aln" "ext/media_mobile/core/amm_core.c")
+      "src/be/x64/xa_be_x64_leaf.aln" "rt_media_hw_probe"
       (list "bench/verify/media/MediaProofs.lean")
       "tests/media/r5_simd_test.aln" "bit-exact" "make verify-media")
     (make-LeafFamily
@@ -190,8 +190,8 @@
     (make-LeafFamily
       "alien-s-rt-bytes" "alien_s"
       (list "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/xa_air_rt_w1_num.aln")
-      (list "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_pal.aln")
-      "src/xa_air_rt_pal.aln" "rt_d_pal_no_avx2"
+      (list "src/xa_air_rt_w1_data_hamt_a.aln" "src/air/rt/xa_air_rt_pal.aln")
+      "src/air/rt/xa_air_rt_pal.aln" "rt_d_pal_no_avx2"
       (list "bench/verify/alien_s/ExtractedRuntimeLeaves.lean"
             "bench/verify/alien_s/RuntimeLeavesProofs.lean"
             "bench/verify/alien_s/DualBodyLeafContract.lean")
@@ -1062,7 +1062,7 @@
     (join-csv-loop (cdr xs) (strbuf-push-str! (if first sb (strbuf-push-str! sb ", ")) (car xs)) nil)))
 
 ;; Determine required Media R5 hardware-dispatch tier from host `/proc/cpuinfo` flags,
-;; matching `rt_media_hw_probe` (`src/xa_be_x64_leaf.aln`, `src/xa_air_rt_w1_r5.aln`):
+;; matching `rt_media_hw_probe` (`src/be/x64/xa_be_x64_leaf.aln`, `src/air/rt/xa_air_rt_w1_r5.aln`):
 ;; - `"full"`  (AVX2 / ASIMD / NEON): all 4 R5 leaves (`FLT15_OPT`, `FLT17`, `M2D_VP8_PRED`, `M1F_JPEG`) report `hw=1`.
 ;; - `"ssse3"` (x86-64 SSSE3 without AVX2): `FLT17` and `M2D_VP8_PRED` report `hw=1`; AVX2-only leaves report `hw=0`.
 ;; - `"none"`  (SSE2-only or no SIMD flags): portable fallback (`hw=0`) on all 4 leaves.

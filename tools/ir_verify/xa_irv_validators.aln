@@ -111,7 +111,7 @@
   (or (fx= off 232) (fx= off 240) (fx= off 248) (fx= off 256)
       (and (fx>= off 512) (fx< off 8704) (fx= (fxand off 7) 0))))
 
-;; GC-safe immediate predicate matching `src/xa_be_x64_term.aln:1264`: tag-0 fixnum or `nil = 7`.
+;; GC-safe immediate predicate matching `src/be/x64/xa_be_x64_term.aln:1264`: tag-0 fixnum or `nil = 7`.
 (def- xav-alloc-safe-imm-p ((c i64)) -> bool
   (or (fx= (fxand c 7) 0) (fx= c 7)))
 

@@ -17,7 +17,7 @@
 ;;;   3. Decoder desync regressions (REX.W over `66` immediates, `66 F7 /0` test immediates, `66 E8` / `66 0F 8x`
 ;;;      rel16 branches, the `67` address-size prefix and unused EVEX `MAP5`/`MAP6` such as `vcmpph` are decoded exactly
 ;;;      or rejected) and the exhaustive encoder
-;;;      tiling self-test: every x86-64 MIR opcode `src/xa_ir_asm_enc.aln` encodes (`xa-ir-enc-tile-hex`, up to six
+;;;      tiling self-test: every x86-64 MIR opcode `src/ir/xa_ir_asm_enc.aln` encodes (`xa-ir-enc-tile-hex`, up to six
 ;;;      operand shapes each), every `align16` padding length and every opcode-46 quad shape of the x86-64 selector
 ;;;      decode as one chain that tiles the encoded bytes exactly.
 ;;;   4. XIF1 `abi-entry` vetting: a record built by the compiler (`xa-xif-abi-entry-mk`) is accepted, while upper-case

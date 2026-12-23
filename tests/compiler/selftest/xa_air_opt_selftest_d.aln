@@ -6032,7 +6032,7 @@
 
 ;;; =====================================================================
 
-;;; Lane A (src/xa_air_opt_twin.aln) White-Box Selftest Suite (A2a/A2b/A3)
+;;; Lane A (src/air/opt/xa_air_opt_twin.aln) White-Box Selftest Suite (A2a/A2b/A3)
 ;;; ============================================================================
 
 ;; True when any instruction in `iv[i..n)` is a direct `call`/`call.u` to `callee`.

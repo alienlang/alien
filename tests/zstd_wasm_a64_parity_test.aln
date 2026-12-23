@@ -297,7 +297,7 @@
       ((or (fx= sub 9) (fx= sub 11) (fx= sub 13) (fx= sub 15) (fx= sub 16) (fx= sub 17)) (wasm-skip-lebs s p1 end 1))
       (t -1))))
 
-;; Advance past a 0xFD SIMD128 instruction matching `src/xa_obj_wasm.aln:xa-obj-wasm-pp-copy-simd`, fail-closed.
+;; Advance past a 0xFD SIMD128 instruction matching `src/obj/xa_obj_wasm.aln:xa-obj-wasm-pp-copy-simd`, fail-closed.
 (def- wasm-skip-fd ((s str) (p i64) (end i64)) -> i64
   (bind ((sub i64) (p1 i64)) (wb/rd-u32 s p end)
     (cond

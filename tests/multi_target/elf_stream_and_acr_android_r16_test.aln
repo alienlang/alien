@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/elf_stream_and_acr_android_r16_test.aln -- Regression suite for ef7cdb5b audit fixes:
-;;;   1. Streaming chunked ELF64 writer (src/xa_obj_elf.aln): flat byte string output, >512 sym/reloc block
+;;;   1. Streaming chunked ELF64 writer (src/obj/xa_obj_elf.aln): flat byte string output, >512 sym/reloc block
 ;;;      flushes, list/string/vec payload parity, Stage-0 VM compliance, fixed-size 40 MiB / 60k+ sym+reloc
 ;;;      synthetic x86-64 and AArch64 ELF .o stress (validated via readelf -h -S -s -r), and real multi-MB
 ;;;      tools/xa_cli.aln .o builds on both ISAs with zero OOM.
-;;;   2. AArch64 ACR object CLI/API (src/xa_acr_compile_a64.aln): fail closed on Android targets
+;;;   2. AArch64 ACR object CLI/API (src/acr/xa_acr_compile_a64.aln): fail closed on Android targets
 ;;;      (aarch64-linux-android, arm64-android, android-arm64) so illegal msr TPIDR_EL0 / raw clone cannot emit.
 
 (import str :as s)
@@ -238,8 +238,8 @@
                 "(def xa-stream-enc-cmp-mi (_op _b _d _i acc) acc)\n"
                 "(def xa-stream-p2-ld-step (ins rest va penv acc) (list rest (fx+ va (xa-inst-size ins va)) (xa-stream-fn-enc-inst ins va (at penv 0) (at penv 1) acc)))\n"
                 "(def xa-set-has (k tbl) (and (stringp k) (fx> (len k) 0) (fx< (string-find k \" \" 0) 0) (fx>= (string-find tbl (cat \" \" k \" \") 0) 0)))\n"))
-         (base-src (cat dws-stubs (read-file "src/xa_ir_asm.aln") "\n" (read-file "src/xa_ir_asm_enc.aln") "\n"
-                        (read-file "src/xa_obj_elf.aln")))
+         (base-src (cat dws-stubs (read-file "src/ir/xa_ir_asm.aln") "\n" (read-file "src/ir/xa_ir_asm_enc.aln") "\n"
+                        (read-file "src/obj/xa_obj_elf.aln")))
          (_w (write-file unit-src
                (cat base-src "\n" (elf-unit-script-body)
                     "\n(def main () !io (print (r16-check-elf-stream)) 0)\n"

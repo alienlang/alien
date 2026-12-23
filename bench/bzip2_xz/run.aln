@@ -140,7 +140,7 @@
 (def- run ((dir str) (cpu str) (n i64) (out-json str) (pin str) (up str) (bz str) (xz str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((worker (sh/path-join dir "alien-codec")) (src (sh/path-join dir "source")) (out (sh/path-join dir "output"))
          (bzref (cat src ".bz2")) (xzref (cat src ".xz"))
-         (data (b/repeat-pattern (read-file "src/xa_air_rt_w1_data.aln") 2097152))
+         (data (b/repeat-pattern (read-file "src/air/rt/xa_air_rt_w1_data.aln") 2097152))
          (digest (sha256 data)) (py (python)))
     (if (null py) (print "[SKIP] Python benchmarks: Python with bz2 and lzma not found") nil)
     (if (not (and (setup (list pin "-c" cpu "/usr/bin/true"))

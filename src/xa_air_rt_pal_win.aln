@@ -962,7 +962,7 @@
         (m48 i64 281474976710655)) (store i64 (i64->ptr (+ tc 73800)) 0 (if (u> l1 (- m48 l2)) m48 (+ l1
         l2))) (ret))))))")
 
-    ;; Zero-libc pre-GC planner for `rt_lib_thread_trim` (templated into `src/xa_air_rt_x64_tmpl_pal.aln`).
+    ;; Zero-libc pre-GC planner for `rt_lib_thread_trim` (templated into `src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_pal.aln`).
     ;; Returns 0 (no GC), -1 (`need_alloc` GC), or `u_ten > 0` (`need_dirty` GC).
     (parse-s "rt_lib_thread_trim_plan" ((tc i64) (hp0 i64) (ct0 i64)) (i64) (attrs noguard no-tc)
       "(routine \"rt_lib_thread_trim_plan\" ((tc i64) (hp0 i64) (ct0 i64)) -> (i64) (attrs noguard no-tc)
@@ -989,7 +989,7 @@
 (def xa-air-rt-pal-lib-trim-routines ()
   (append (xa-air-rt-pal-lib-trim-core-routines)
   '(
-    ;; Zero-libc post-GC backoff & page-trim finisher for `rt_lib_thread_trim` (templated into `src/xa_air_rt_x64_tmpl_pal.aln`).
+    ;; Zero-libc post-GC backoff & page-trim finisher for `rt_lib_thread_trim` (templated into `src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_pal.aln`).
     (parse-s "rt_lib_thread_trim_finish" ((tc i64) (old_raw i64) (plan i64)) (i64) (attrs noguard no-tc)
       "(routine \"rt_lib_thread_trim_finish\" ((tc i64) (old_raw i64) (plan i64)) -> (i64) (attrs noguard
         no-tc) (impl (windows (ret 0)) (wasm32 (ret 0)) (portable (if (> plan 0) (let* ((m48 i64

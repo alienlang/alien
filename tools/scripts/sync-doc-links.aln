@@ -2544,8 +2544,8 @@
                (cons 'err (cat "[ERROR] " rel ": failed to read " kind " file"))
                (cons 'ok raw)))))))))
 
-;; Checks x86-64 opcode ceiling references across the given doc paths against live-max.
-(def- check-x64-opcode-docs-loop ((root str) (rels StrList) (live-max i64) (errs-rev StrList)) -> StrList (!fs-ro !try)
+;; Checks x86-64 opcode ceiling references across the given doc paths against live-max from src-rel.
+(def- check-x64-opcode-docs-loop ((root str) (rels StrList) (live-max i64) (src-rel str) (errs-rev StrList)) -> StrList (!fs-ro !try)
   (if (null rels)
     (reverse errs-rev)
     (let* ((rel (car rels))
@@ -2554,8 +2554,8 @@
              (cond
                ((eq (car rr) 'absent) errs-rev)
                ((eq (car rr) 'err) (cons (cdr rr) errs-rev))
-               (t (append (reverse (sde/sde-check-x64-opcode-doc rel (s/split-lines (cdr rr)) live-max)) errs-rev)))))
-      (check-x64-opcode-docs-loop root (cdr rels) live-max next-errs))))
+               (t (append (reverse (sde/sde-check-x64-opcode-doc-at rel (s/split-lines (cdr rr)) live-max src-rel)) errs-rev)))))
+      (check-x64-opcode-docs-loop root (cdr rels) live-max src-rel next-errs))))
 
 ;; Filters ordered COMPILER_MODULES paths matching `target` basename.
 (def- find-mod-by-basename-loop ((mods StrList) (target str) (hits StrList)) -> StrList
@@ -2596,7 +2596,7 @@
                (list (cat "[X64-OPCODE-MAX] " rel ": failed to parse live x86-64 opcode ceiling"))
                (check-x64-opcode-docs-loop root
                  (list "docs/internals.md" "docs/cli-and-tooling.md" "docs/verification-and-security.md")
-                 live-max nil)))))))))
+                 live-max rel nil)))))))))
 
 ;; Checks managed benchmark output totals and A100/H100 chart counts across core docs.
 (def- check-bench-output-docs-loop ((root str) (rels StrList) (live-total i64) (live-ml i64) (errs-rev StrList)) -> StrList (!fs-ro !try)
