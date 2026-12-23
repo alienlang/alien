@@ -800,7 +800,8 @@
                 (append (xa-air-opt-r3-r5-guard-pins-selftest)
                   (append (xa-air-opt-hrefine-prefix-selftest)
                     (append (xa-air-opt-ptw-fbox-prefix-selftest)
-                      (append (xa-air-opt-split-and-guards-selftest) (xa-air-opt-w4j-bitop-selftest)))))))))))))
+                      (append (xa-air-opt-split-and-guards-selftest)
+                        (append (xa-air-opt-w4j-bitop-selftest) (xa-air-opt-w4j-c2-selftest))))))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -9233,3 +9234,169 @@
       (list (xa-air-opt-licm-st-check k1-ok "w4j-bitop-k1-fix-enrich")
             (xa-air-opt-licm-st-check licm-ok "w4j-licm-strips-sar-tag0"))
       nil)))
+
+;; Unit tests for Wave-4J Commit 2 SIB displacement folding and FFI foreign-entry detection:
+;; signed disp32 folding (pos+neg) on x64, overflow guard, AArch64 [0..4095] single-use folding vs 2-use non-folding,
+;; Wasm32 skip, and `xa-ffi-has-foreign-entry-p` across plain, `export-c`, and `ffi-callback`-only modules.
+(def- xa-air-opt-w4j-c2-sib-selftest ()
+  (let* ((mk-sib
+           (lambda (tattr k1 k2 d0)
+             (cat "(air-module m_sib (attrs privileged)\n"
+                  "  (func f ((p ptr) (idx i64) (v f64)) -> (f64)\n"
+                  "    (attrs (effects read write) loop-opt" tattr ")\n"
+                  "    (block e ((p ptr) (idx i64) (v f64))\n"
+                  "      (= (i1 i64) (l.sub idx (i " (str k1) ")))\n"
+                  "      (= (i2 i64) (l.add i1 (i " (str k2) ")))\n"
+                  "      (= (x f64) (l.loadx (type f64) p i2 (i 8) (i " (str d0) ")))\n"
+                  "      (l.storex (type f64) p i2 (i 8) (i " (str d0) ") v)\n"
+                  "      (ret x))))\n")))
+         (mk-sib-1u
+           (lambda (tattr k1 k2 d0)
+             (cat "(air-module m_sib1 (attrs privileged)\n"
+                  "  (func f ((p ptr) (idx i64)) -> (f64)\n"
+                  "    (attrs (effects read) loop-opt" tattr ")\n"
+                  "    (block e ((p ptr) (idx i64))\n"
+                  "      (= (i1 i64) (l.sub idx (i " (str k1) ")))\n"
+                  "      (= (i2 i64) (l.add i1 (i " (str k2) ")))\n"
+                  "      (= (x f64) (l.loadx (type f64) p i2 (i 8) (i " (str d0) ")))\n"
+                  "      (ret x))))\n")))
+         (mk-sib-2ld
+           (lambda (tattr k d0)
+             (cat "(air-module m_sib2 (attrs privileged)\n"
+                  "  (func f ((p ptr) (q ptr) (idx i64)) -> (f64)\n"
+                  "    (attrs (effects read) loop-opt" tattr ")\n"
+                  "    (block e ((p ptr) (q ptr) (idx i64))\n"
+                  "      (= (i1 i64) (l.add idx (i " (str k) ")))\n"
+                  "      (= (x f64) (l.loadx (type f64) p i1 (i 8) (i " (str d0) ")))\n"
+                  "      (= (y f64) (l.loadx (type f64) q i1 (i 8) (i " (str d0) ")))\n"
+                  "      (= (s f64) (l.fadd x y))\n"
+                  "      (ret s))))\n")))
+         ;; x64 negative folded disp: (idx - 5 + 2)*8 + 11 = idx*8 - 13.
+         (rx-neg (xa-air-opt-hrp-run (funcall mk-sib "" 5 2 11) xa-air-opt-l-fold-sib-add-fn t))
+         (rx-iv (if (car rx-neg) (xa-air-opt-hrp-blk-iv (cdr rx-neg) "e") (vec)))
+         (sib-x64-neg (and (car rx-neg) (fx= (vec-len rx-iv) 2)
+                           (equal (nth 4 (xa-air-inst-args (vec-ref rx-iv 0))) '(imm-i -13))
+                           (equal (nth 4 (xa-air-inst-args (vec-ref rx-iv 1))) '(imm-i -13))))
+         ;; Overflow guard: (idx + 268435455)*8 + 2000000000 > 2^31-1 must NOT fold!
+         (rx-ovf (xa-air-opt-hrp-run (funcall mk-sib "" 0 268435455 2000000000) xa-air-opt-l-fold-sib-add-fn t))
+         (sib-ovf (and (car rx-ovf) (xa-air-opt-hrp-blk-has-op-p (cdr rx-ovf) "e" "l.add")))
+         ;; AArch64: single-use [0..4095] folds (e.g. 4095), > 4095 (4096) and < 0 refuse!
+         (ra-pos (xa-air-opt-hrp-run (funcall mk-sib-1u " tgt-a64" 0 511 7) xa-air-opt-l-fold-sib-add-fn t))
+         (ra-hi (xa-air-opt-hrp-run (funcall mk-sib-1u " tgt-a64" 0 511 8) xa-air-opt-l-fold-sib-add-fn t))
+         (ra-neg (xa-air-opt-hrp-run (funcall mk-sib-1u " tgt-a64" 5 2 11) xa-air-opt-l-fold-sib-add-fn t))
+         (sib-a64 (and (car ra-pos) (not (xa-air-opt-hrp-blk-has-op-p (cdr ra-pos) "e" "l.add"))
+                       (car ra-hi) (xa-air-opt-hrp-blk-has-op-p (cdr ra-hi) "e" "l.add")
+                       (car ra-neg) (xa-air-opt-hrp-blk-has-op-p (cdr ra-neg) "e" "l.add")))
+         ;; AArch64 2-use guard: shared biased index feeding two `l.loadx` ops keeps the 1 `l.add` on `tgt-a64`,
+         ;; while still folding both loads on x86-64 (zero extra insns via SIB disp32).
+         (ra-2u (xa-air-opt-hrp-run (funcall mk-sib-2ld " tgt-a64" 4 0) xa-air-opt-l-fold-sib-add-fn t))
+         (rx-2u (xa-air-opt-hrp-run (funcall mk-sib-2ld "" 4 0) xa-air-opt-l-fold-sib-add-fn t))
+         (sib-a64-2u (and (car ra-2u) (xa-air-opt-hrp-blk-has-op-p (cdr ra-2u) "e" "l.add")
+                          (car rx-2u) (not (xa-air-opt-hrp-blk-has-op-p (cdr rx-2u) "e" "l.add"))))
+         ;; Foreign-entry detection: plain module -> nil; export-c -> t; ffi-callback-only (no export-c) -> t.
+         (cm-plain (xa-scan-top-loop-pre '((def h ((x i64)) -> i64 x)) (xa-cmod-new)))
+         (cm-exp (xa-scan-top-loop-pre '((def h ((x i64)) -> i64 x) (export-c "c_h" h ((x i64)) -> i64)) (xa-cmod-new)))
+         (cm-cb (xa-scan-top-loop-pre
+                  '((extern-c c_reg "c_reg" ((cb c-ptr)) -> void)
+                    (def h ((x i64)) -> i64 x)
+                    (def cb ((x i64)) -> i64 (h x))
+                    (def m () -> i64 !ffi (progn (c_reg (ffi-callback cb ((x i64)) -> i64)) 0)))
+                  (xa-cmod-new)))
+         (ffi-cb-ok (and (not (xa-ffi-has-foreign-entry-p cm-plain))
+                         (xa-ffi-has-foreign-entry-p cm-exp)
+                         (xa-ffi-has-foreign-entry-p cm-cb)))
+         ;; Wasm32: skipped completely.
+         (rw-skp (xa-air-opt-hrp-run (funcall mk-sib " tgt-wasm" 1 3 11) xa-air-opt-l-fold-sib-add-fn t))
+         (sib-wasm (and (car rw-skp) (xa-air-opt-hrp-blk-has-op-p (cdr rw-skp) "e" "l.add"))))
+    (xa-air-opt-licm-st-fails
+      (list (xa-air-opt-licm-st-check sib-x64-neg "w4j-c2-sib-fold-x64-signed")
+            (xa-air-opt-licm-st-check sib-ovf "w4j-c2-sib-fold-i32-overflow-guard")
+            (xa-air-opt-licm-st-check sib-a64 "w4j-c2-sib-fold-a64-0-4095")
+            (xa-air-opt-licm-st-check sib-a64-2u "w4j-c2-sib-fold-a64-2use-no-fold")
+            (xa-air-opt-licm-st-check ffi-cb-ok "w4j-c2-ffi-callback-foreign-entry")
+            (xa-air-opt-licm-st-check sib-wasm "w4j-c2-sib-fold-wasm-skip"))
+      nil)))
+
+;; Unit tests for Wave-4J Commit 2 (`xa-air-opt-w4j-c2-sib-selftest` + `xa-air-opt-l-f32-quiet-copy-fn`):
+;; block-param relay narrowing + leading `h.refine` prefix preservation, negative mixed incoming edge,
+;; foreign/C-ABI/ffi-callback/cold-`call.ext*` MXCSR guards, and non-x64 skip.
+(def xa-air-opt-w4j-c2-selftest ()
+  (let* (;; f32 quiet-copy positive: entry has live leading `h.refine`, diamond block-param relay narrowed `f64 -> f32` + `l.fadd -0.0f`.
+         (mk-fq
+           (lambda (fattr cold-blk)
+             (cat "(air-module m_f32q_pos\n"
+                  "  (func f ((p val (fix)) (a f32) (b f32)) -> (f32)\n"
+                  "    (attrs loop-opt" fattr ")\n"
+                  "    (block e ((p val (fix)) (a f32) (b f32))\n"
+                  "      (= (rp val) (h.refine p (fact fix)) (facts fix))\n"
+                  "      (= (pw i64) (l.val.bits rp))\n"
+                  "      (= (c b1) (l.ne pw (i 0)))\n"
+                  "      (br c t1 t2))\n"
+                  "    (block t1 ()\n"
+                  "      (= (wa f64) (l.cvt.f64.f32 a))\n"
+                  "      (jump j wa))\n"
+                  "    (block t2 ()\n"
+                  "      (= (wb f64) (l.cvt.f64.f32 b))\n"
+                  "      (jump j wb))\n"
+                  cold-blk
+                  "    (block j ((m f64)) (attrs loop-header)\n"
+                  "      (= (r1 f32) (l.cvt.f32.f64 m))\n"
+                  "      (ret r1))))\n")))
+         (rfq-p (xa-air-opt-hrp-run (funcall mk-fq "" "") xa-air-opt-l-f32-quiet-copy-fn nil))
+         (e-iv (if (car rfq-p) (xa-air-opt-hrp-blk-iv (cdr rfq-p) "e") (vec)))
+         (j-blk (if (car rfq-p) (vec-ref (xa-air-fn-blocks (cdr rfq-p)) 3) nil))
+         (fq-pos-ok (and (car rfq-p) (fx>= (vec-len e-iv) 3)
+                         (equal (str (xa-air-inst-op (vec-ref e-iv 0))) "h.refine")
+                         (equal (str (xa-air-v-param-type (car (xa-air-blk-params j-blk)))) "f32")
+                         (xa-air-opt-hrp-blk-has-op-p (cdr rfq-p) "j" "l.fadd")
+                         (not (xa-air-opt-hrp-blk-has-op-p (cdr rfq-p) "j" "l.cvt.f32.f64"))))
+         ;; Foreign MXCSR boundary guards: `"c-abi"`, `"ffi-export"`, `"ffi-lib"`, and cold `call.ext.raw` must skip!
+         (rfq-cabi (xa-air-opt-hrp-run (funcall mk-fq " c-abi" "") xa-air-opt-l-f32-quiet-copy-fn nil))
+         (rfq-exp (xa-air-opt-hrp-run (funcall mk-fq " ffi-export" "") xa-air-opt-l-f32-quiet-copy-fn nil))
+         (rfq-flib (xa-air-opt-hrp-run (funcall mk-fq " ffi-lib" "") xa-air-opt-l-f32-quiet-copy-fn nil))
+         (rfq-cext (xa-air-opt-hrp-run
+                     (cat "(air-module m_f32q_cext (attrs privileged)\n"
+                          "  (func f ((p val (fix)) (a f32) (b f32)) -> (f32)\n"
+                          "    (attrs (effects read write alloc trap div noreturn) (caps io) loop-opt)\n"
+                          "    (block e ((p val (fix)) (a f32) (b f32))\n"
+                          "      (= (pw i64) (l.val.bits p))\n"
+                          "      (= (c b1) (l.ne pw (i 0)))\n"
+                          "      (br c t1 t2))\n"
+                          "    (block t1 () (= (wa f64) (l.cvt.f64.f32 a)) (jump j wa))\n"
+                          "    (block t2 () (= (wb f64) (l.cvt.f64.f32 b)) (br c (j wb) cld))\n"
+                          "    (block cld () (attrs cold)\n"
+                          "      (= (rv i64) (call.ext.raw (sym c_ext) (i 0)))\n"
+                          "      (trap (sym bounds)))\n"
+                          "    (block j ((m f64)) (attrs loop-header)\n"
+                          "      (= (r1 f32) (l.cvt.f32.f64 m))\n"
+                          "      (ret r1))))\n")
+                     xa-air-opt-l-f32-quiet-copy-fn t))
+         (fq-cabi-ok (and (car rfq-cabi) (not (xa-air-opt-hrp-blk-has-op-p (cdr rfq-cabi) "j" "l.fadd"))))
+         (fq-exp-ok (and (car rfq-exp) (not (xa-air-opt-hrp-blk-has-op-p (cdr rfq-exp) "j" "l.fadd"))))
+         (fq-flib-ok (and (car rfq-flib) (not (xa-air-opt-hrp-blk-has-op-p (cdr rfq-flib) "j" "l.fadd"))))
+         (fq-cext-ok (and (car rfq-cext) (not (xa-air-opt-hrp-blk-has-op-p (cdr rfq-cext) "j" "l.fadd"))))
+         ;; f32 quiet-copy negative: mixed incoming edges (`l.cvt.f64.f32` vs plain `f64` param) must NOT narrow!
+         (fq-mix-src
+           (cat "(air-module m_f32q_mix\n"
+                "  (func f ((a f32) (d f64) (c b1)) -> (f32)\n"
+                "    (attrs loop-opt)\n"
+                "    (block e ((a f32) (d f64) (c b1)) (br c t1 t2))\n"
+                "    (block t1 () (= (wa f64) (l.cvt.f64.f32 a)) (jump j wa))\n"
+                "    (block t2 () (jump j d))\n"
+                "    (block j ((m f64)) (attrs loop-header)\n"
+                "      (= (r1 f32) (l.cvt.f32.f64 m))\n"
+                "      (ret r1))))\n"))
+         (rfq-m (xa-air-opt-hrp-run fq-mix-src xa-air-opt-l-f32-quiet-copy-fn nil))
+         (jm-blk (if (car rfq-m) (vec-ref (xa-air-fn-blocks (cdr rfq-m)) 3) nil))
+         (fq-mix-ok (and (car rfq-m)
+                         (equal (str (xa-air-v-param-type (car (xa-air-blk-params jm-blk)))) "f64")
+                         (xa-air-opt-hrp-blk-has-op-p (cdr rfq-m) "j" "l.cvt.f32.f64"))))
+    (append (xa-air-opt-w4j-c2-sib-selftest)
+      (xa-air-opt-licm-st-fails
+        (list (xa-air-opt-licm-st-check fq-pos-ok "w4j-c2-f32q-relay-and-hrefine-prefix")
+              (xa-air-opt-licm-st-check fq-cabi-ok "w4j-c2-f32q-cabi")
+              (xa-air-opt-licm-st-check fq-exp-ok "w4j-c2-f32q-ffi-exp")
+              (xa-air-opt-licm-st-check fq-flib-ok "w4j-c2-f32q-ffi-lib")
+              (xa-air-opt-licm-st-check fq-cext-ok "w4j-c2-f32q-cold-cext")
+              (xa-air-opt-licm-st-check fq-mix-ok "w4j-c2-f32q-mixed-edge-no-narrow"))
+        nil))))
