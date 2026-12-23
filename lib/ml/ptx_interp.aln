@@ -36,17 +36,23 @@
   (def- pvec-fill ((n i64) (val any) (pv any)) -> any
     (if (fx<= n 0) pv (pvec-fill (fx- n 1) val (pvec-push pv val))))
 
-  ;; Returns t if s starts with prefix.
-  (def- str-starts-with ((s str) (prefix str)) -> bool
-    (let* ((ns (len s))
-           (np (len prefix)))
-      (and (fx>= ns np) (equal (sub s 0 np) prefix))))
+  ;; Zero-alloc byte comparison checking whether s[off..off+n) matches pat[0..n).
+  ;; @opt-hot
+  (def- bytes-match-at ((s str) (off i64) (pat str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (byte s (fx+ off i)) (byte pat i)) (bytes-match-at s off pat (fx+ i 1) n))
+      (t nil)))
 
-  ;; Returns t if s ends with suffix.
+  ;; Returns t if s starts with prefix without allocating a substring.
+  (def- str-starts-with ((s str) (prefix str)) -> bool
+    (let ((np (len prefix)))
+      (and (fx>= (len s) np) (bytes-match-at s 0 prefix 0 np))))
+
+  ;; Returns t if s ends with suffix without allocating a substring.
   (def- str-ends-with ((s str) (suffix str)) -> bool
-    (let* ((ns (len s))
-           (np (len suffix)))
-      (and (fx>= ns np) (equal (sub s (fx- ns np) ns) suffix))))
+    (let ((ns (len s)) (np (len suffix)))
+      (and (fx>= ns np) (bytes-match-at s (fx- ns np) suffix 0 np))))
 
   ;; Extracts base param name from "p_<name>_ptr".
   (def- strip-ptr-param-name ((name str)) -> str
@@ -742,12 +748,25 @@
 
   ;; --- Single-instruction execution ---
 
-  ;; Parses a PTX type suffix string into a symbol.
-  (def- parse-ty-suffix ((s str)) -> sym
-    (cond
-      ((equal s "f32") 'f32) ((equal s "f64") 'f64) ((equal s "s32") 's32) ((equal s "u8") 'u8) ((equal s "b8") 'b8)
-      ((equal s "u32") 'u32) ((equal s "s64") 's64) ((equal s "u64") 'u64) ((equal s "b32") 'b32)
-      ((equal s "b64") 'b64) ((equal s "b16") 'b16) ((equal s "u16") 'u16) ((equal s "pred") 'pred) (t 'invalid)))
+  ;; Zero-alloc PTX type suffix parser for s[off..len(s)) via packed ASCII byte key.
+  ;; @opt-hot
+  (def- parse-ty-suffix-at ((s str) (off i64)) -> sym
+    (let ((rem (fx- (len s) off)))
+      (cond
+        ((fx= rem 3)
+         (let ((k (fxor (byte s off) (fxor (fxshl (byte s (fx+ off 1)) 8) (fxshl (byte s (fx+ off 2)) 16)))))
+           (cond
+             ((fx= k 3289958) 'f32) ((fx= k 3421798) 'f64) ((fx= k 3289971) 's32) ((fx= k 3289973) 'u32)
+             ((fx= k 3421811) 's64) ((fx= k 3421813) 'u64) ((fx= k 3289954) 'b32) ((fx= k 3421794) 'b64)
+             ((fx= k 3551586) 'b16) ((fx= k 3551605) 'u16) (t 'invalid))))
+        ((fx= rem 2)
+         (let ((k (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))))
+           (cond ((fx= k 14453) 'u8) ((fx= k 14434) 'b8) (t 'invalid))))
+        ((and (fx= rem 4) (bytes-match-at s off "pred" 0 4)) 'pred)
+        (t 'invalid))))
+
+  ;; Parses a PTX type suffix string into its canonical symbol.
+  (def- parse-ty-suffix ((s str)) -> sym (parse-ty-suffix-at s 0))
 
   ;; Generate direct fp dispatch arms, with f32 rounding except for the already-rounded FMA.
   (defmacro float-ops (op ctx tid regs args first-arg ty fallback rows)
@@ -970,11 +989,11 @@
 
   ;; Parses optional vector width (.v2. / .v4.) and scalar element type from ld/st op starting at ty-at.
   (def- parse-vec-mem-ty ((op str) (ty-at i64)) -> (pair i64 sym)
-    (let ((rest (sub op ty-at (len op))))
+    (let ((rem (fx- (len op) ty-at)))
       (cond
-        ((str-starts-with rest "v2.") (cons 2 (parse-ty-suffix (sub rest 3 (len rest)))))
-        ((str-starts-with rest "v4.") (cons 4 (parse-ty-suffix (sub rest 3 (len rest)))))
-        (t (cons 1 (parse-ty-suffix rest))))))
+        ((and (fx>= rem 3) (bytes-match-at op ty-at "v2." 0 3)) (cons 2 (parse-ty-suffix-at op (fx+ ty-at 3))))
+        ((and (fx>= rem 3) (bytes-match-at op ty-at "v4." 0 3)) (cons 4 (parse-ty-suffix-at op (fx+ ty-at 3))))
+        (t (cons 1 (parse-ty-suffix-at op ty-at))))))
 
   ;; Checks full vector-width alignment for a shared memory byte offset (vw = vn * elem_bytes).
   (def- vec-soff-ok-p ((off i64) (vw i64)) -> bool
@@ -1056,7 +1075,7 @@
               (advance-reg ((bits (op-to-b64 ctx tid regs src)))
                 pc regs dst (b64-to-reg bits (nth 2 dst)) smem gmem)))))
         ((str-starts-with op "mov.")
-         (let ((ty (parse-ty-suffix (sub op 4 (len op)))))
+         (let ((ty (parse-ty-suffix-at op 4)))
            (if (eq ty 'invalid) (cons 'err (cat "PTX unsupported mov type: " op))
              (advance-reg ((dst (car args)) (val (eval-op ctx tid regs (cadr args) ty)))
                pc regs dst val smem gmem))))
@@ -1126,7 +1145,7 @@
         ((str-starts-with op "setp.")
          (exec-reg-result pc regs args (eval-setp op ctx tid regs (cadr args) (nth 2 args)) smem gmem))
         ((str-starts-with op "selp.")
-         (let ((ty (parse-ty-suffix (sub op 5 (len op)))))
+         (let ((ty (parse-ty-suffix-at op 5)))
            (if (eq ty 'invalid) (cons 'err (cat "PTX unsupported selp type: " op))
              (advance-reg ((dst (car args))
                            (p (eval-op ctx tid regs (nth 3 args) 'pred)) (src-op (if p (cadr args) (nth 2 args)))
@@ -1309,64 +1328,65 @@
   ;; Decodes high 16 bits of u32 word w as bf16 rounded to f32.
   (def- mma-bf16-hi ((w i64)) -> f64 (num/f32-round (bc/bits-to-bf16 (fxand (fxshr w 16) 65535))))
 
-  ;; Assembles the 16x16 BF16 A matrix (decoded to f32) from warp lane fragments a-regs.
-  (def- ptx-mma-assemble-a ((ctx any) (lanes any) (a-regs (list any)) (wstart i64) (lane i64) (mat any)) -> any
+  ;; Assembles the 16x16 BF16 A matrix (decoded to f32) into flat unboxed !f64-vec from warp lane fragments.
+  (def- ptx-mma-assemble-a ((ctx any) (lanes any) (a-regs (list any)) (wstart i64) (lane i64) (mat !f64-vec)) -> f64-vec
     (if (fx>= lane 32) mat
       (let* ((tid (fx+ wstart lane))
              (regs (lane-regs (pvec-ref lanes tid))) (g (fxshr lane 2)) (t2 (fxshl (fxand lane 3) 1))
-             (v0 (op-to-b32 ctx tid regs (nth 0 a-regs))) (v1 (op-to-b32 ctx tid regs (nth 1 a-regs)))
-             (v2 (op-to-b32 ctx tid regs (nth 2 a-regs))) (v3 (op-to-b32 ctx tid regs (nth 3 a-regs)))
+             (v0 (op-to-b32 ctx tid regs (car a-regs))) (v1 (op-to-b32 ctx tid regs (cadr a-regs)))
+             (v2 (op-to-b32 ctx tid regs (car (cddr a-regs)))) (v3 (op-to-b32 ctx tid regs (cadr (cddr a-regs))))
              (r0 (fxshl g 4)) (r1 (fxshl (fx+ g 8) 4))
-             (m1 (pvec-set (pvec-set mat (fx+ r0 t2) (mma-bf16-lo v0)) (fx+ r0 (fx+ t2 1)) (mma-bf16-hi v0)))
-             (m2 (pvec-set (pvec-set m1 (fx+ r1 t2) (mma-bf16-lo v1)) (fx+ r1 (fx+ t2 1)) (mma-bf16-hi v1)))
-             (m3 (pvec-set (pvec-set m2 (fx+ r0 (fx+ t2 8)) (mma-bf16-lo v2)) (fx+ r0 (fx+ t2 9)) (mma-bf16-hi v2)))
-             (m4 (pvec-set (pvec-set m3 (fx+ r1 (fx+ t2 8)) (mma-bf16-lo v3)) (fx+ r1 (fx+ t2 9)) (mma-bf16-hi v3))))
+             ((m1 !f64-vec) (f64-vec-set (f64-vec-set mat (fx+ r0 t2) (mma-bf16-lo v0)) (fx+ r0 (fx+ t2 1)) (mma-bf16-hi v0)))
+             ((m2 !f64-vec) (f64-vec-set (f64-vec-set m1 (fx+ r1 t2) (mma-bf16-lo v1)) (fx+ r1 (fx+ t2 1)) (mma-bf16-hi v1)))
+             ((m3 !f64-vec) (f64-vec-set (f64-vec-set m2 (fx+ r0 (fx+ t2 8)) (mma-bf16-lo v2)) (fx+ r0 (fx+ t2 9)) (mma-bf16-hi v2)))
+             ((m4 !f64-vec) (f64-vec-set (f64-vec-set m3 (fx+ r1 (fx+ t2 8)) (mma-bf16-lo v3)) (fx+ r1 (fx+ t2 9)) (mma-bf16-hi v3))))
         (ptx-mma-assemble-a ctx lanes a-regs wstart (fx+ lane 1) m4))))
 
-  ;; Assembles the 16x8 BF16 B matrix (decoded to f32, [k*8+n]) from warp lane fragments b-regs.
-  (def- ptx-mma-assemble-b ((ctx any) (lanes any) (b-regs (list any)) (wstart i64) (lane i64) (mat any)) -> any
+  ;; Assembles the 16x8 BF16 B matrix (decoded to f32, [k*8+n]) into flat unboxed !f64-vec from warp lane fragments.
+  (def- ptx-mma-assemble-b ((ctx any) (lanes any) (b-regs (list any)) (wstart i64) (lane i64) (mat !f64-vec)) -> f64-vec
     (if (fx>= lane 32) mat
       (let* ((tid (fx+ wstart lane))
              (regs (lane-regs (pvec-ref lanes tid))) (g (fxshr lane 2)) (t2 (fxshl (fxand lane 3) 1))
-             (v0 (op-to-b32 ctx tid regs (nth 0 b-regs))) (v1 (op-to-b32 ctx tid regs (nth 1 b-regs)))
-             (m1 (pvec-set (pvec-set mat (fx+ (fxshl t2 3) g) (mma-bf16-lo v0))
-                           (fx+ (fxshl (fx+ t2 1) 3) g) (mma-bf16-hi v0)))
-             (m2 (pvec-set (pvec-set m1 (fx+ (fxshl (fx+ t2 8) 3) g) (mma-bf16-lo v1))
-                           (fx+ (fxshl (fx+ t2 9) 3) g) (mma-bf16-hi v1))))
+             (v0 (op-to-b32 ctx tid regs (car b-regs))) (v1 (op-to-b32 ctx tid regs (cadr b-regs)))
+             ((m1 !f64-vec) (f64-vec-set (f64-vec-set mat (fx+ (fxshl t2 3) g) (mma-bf16-lo v0))
+                                         (fx+ (fxshl (fx+ t2 1) 3) g) (mma-bf16-hi v0)))
+             ((m2 !f64-vec) (f64-vec-set (f64-vec-set m1 (fx+ (fxshl (fx+ t2 8) 3) g) (mma-bf16-lo v1))
+                                         (fx+ (fxshl (fx+ t2 9) 3) g) (mma-bf16-hi v1))))
         (ptx-mma-assemble-b ctx lanes b-regs wstart (fx+ lane 1) m2))))
 
-  ;; Computes acc + sum_{k=0..15} A[row, k] * B[k, col] using exact f32-fma in k=0..15 order.
-  (def- ptx-mma-dot16 ((mat-a any) (mat-b any) (row i64) (col i64) (k i64) (acc f64)) -> f64
+  ;; Computes acc + sum_{k=0..15} A[row, k] * B[k, col] using exact f32-fma over flat unboxed f64-vecs.
+  ;; @opt-hot
+  (def- ptx-mma-dot16 ((mat-a f64-vec) (mat-b f64-vec) (row i64) (col i64) (k i64) (acc f64)) -> f64
     (if (fx>= k 16) acc
-      (let ((av (pvec-ref mat-a (fx+ (fxshl row 4) k)))
-            (bv (pvec-ref mat-b (fx+ (fxshl k 3) col))))
+      (let ((av (f64-vec-ref mat-a (fx+ (fxshl row 4) k)))
+            (bv (f64-vec-ref mat-b (fx+ (fxshl k 3) col))))
         (ptx-mma-dot16 mat-a mat-b row col (fx+ k 1) (bc/f32-fma av bv acc)))))
 
   ;; Writes MMA m16n8k16 outputs d0..d3 into all 32 lanes of warp wstart and advances their PCs.
-  (def- ptx-mma-scatter ((ctx any) (lanes any) (mat-a any) (mat-b any)
+  (def- ptx-mma-scatter ((ctx any) (lanes any) (mat-a f64-vec) (mat-b f64-vec)
                          (c-regs (list any)) (d-regs (list any)) (wstart i64) (lane i64)) -> any
     (if (fx>= lane 32) lanes
       (let* ((tid (fx+ wstart lane))
              (l (pvec-ref lanes tid)) (regs (lane-regs l)) (g (fxshr lane 2)) (t2 (fxshl (fxand lane 3) 1))
-             (c0 (eval-op ctx tid regs (nth 0 c-regs) 'f32)) (c1 (eval-op ctx tid regs (nth 1 c-regs) 'f32))
-             (c2 (eval-op ctx tid regs (nth 2 c-regs) 'f32)) (c3 (eval-op ctx tid regs (nth 3 c-regs) 'f32))
+             (c0 (eval-op ctx tid regs (car c-regs) 'f32)) (c1 (eval-op ctx tid regs (cadr c-regs) 'f32))
+             (c2 (eval-op ctx tid regs (car (cddr c-regs)) 'f32)) (c3 (eval-op ctx tid regs (cadr (cddr c-regs)) 'f32))
              (d0 (ptx-mma-dot16 mat-a mat-b g t2 0 c0)) (d1 (ptx-mma-dot16 mat-a mat-b g (fx+ t2 1) 0 c1))
              (d2 (ptx-mma-dot16 mat-a mat-b (fx+ g 8) t2 0 c2))
              (d3 (ptx-mma-dot16 mat-a mat-b (fx+ g 8) (fx+ t2 1) 0 c3))
-             (regs1 (pvec-set (pvec-set (pvec-set (pvec-set regs (cadr (nth 0 d-regs)) d0)
-                                                  (cadr (nth 1 d-regs)) d1)
-                                        (cadr (nth 2 d-regs)) d2)
-                              (cadr (nth 3 d-regs)) d3))
+             (regs1 (pvec-set (pvec-set (pvec-set (pvec-set regs (cadr (car d-regs)) d0)
+                                                  (cadr (cadr d-regs)) d1)
+                                        (cadr (car (cddr d-regs))) d2)
+                              (cadr (cadr (cddr d-regs))) d3))
              (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil regs1)))
         (ptx-mma-scatter ctx (pvec-set lanes tid l1) mat-a mat-b c-regs d-regs wstart (fx+ lane 1)))))
 
   ;; Applies a warp-synchronous mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 instruction.
   (def- apply-warp-mma ((ctx any) (lanes any) (inst any) (wstart i64)) -> any
     (let* ((args (pp/ptxinst-args inst))
-           (d-regs (cadr (nth 0 args))) (a-regs (cadr (nth 1 args))) (b-regs (cadr (nth 2 args)))
-           (c-regs (cadr (nth 3 args)))
-           (mat-a (ptx-mma-assemble-a ctx lanes a-regs wstart 0 (pvec-fill 256 0.0 (pvec-empty))))
-           (mat-b (ptx-mma-assemble-b ctx lanes b-regs wstart 0 (pvec-fill 128 0.0 (pvec-empty)))))
+           (d-regs (cadr (car args))) (a-regs (cadr (cadr args))) (b-regs (cadr (car (cddr args))))
+           (c-regs (cadr (cadr (cddr args))))
+           (mat-a (ptx-mma-assemble-a ctx lanes a-regs wstart 0 (f64-vec-make 256 0.0)))
+           (mat-b (ptx-mma-assemble-b ctx lanes b-regs wstart 0 (f64-vec-make 128 0.0))))
       (ptx-mma-scatter ctx lanes mat-a mat-b c-regs d-regs wstart 0)))
 
   ;; Checks and resolves any ready warp shuffles, warp votes, warp barriers, or warp MMA ops across all warps.

@@ -50,30 +50,16 @@
   ;; Maps common HTTP status codes to standard RFC 9110 reason phrases.
   (def- status-reason ((code i64)) -> str
     (cond
-      ((fx= code 200) "OK")
-      ((fx= code 201) "Created")
-      ((fx= code 204) "No Content")
-      ((fx= code 304) "Not Modified")
-      ((fx= code 400) "Bad Request")
-      ((fx= code 401) "Unauthorized")
-      ((fx= code 403) "Forbidden")
-      ((fx= code 404) "Not Found")
-      ((fx= code 405) "Method Not Allowed")
-      ((fx= code 408) "Request Timeout")
-      ((fx= code 409) "Conflict")
-      ((fx= code 413) "Payload Too Large")
-      ((fx= code 414) "URI Too Long")
-      ((fx= code 415) "Unsupported Media Type")
-      ((fx= code 417) "Expectation Failed")
-      ((fx= code 422) "Unprocessable Entity")
-      ((fx= code 429) "Too Many Requests")
-      ((fx= code 431) "Request Header Fields Too Large")
-      ((fx= code 500) "Internal Server Error")
-      ((fx= code 501) "Not Implemented")
-      ((fx= code 503) "Service Unavailable")
-      ((fx= code 504) "Gateway Timeout")
-      ((fx= code 505) "HTTP Version Not Supported")
-      (t "Status")))
+      ((fx= code 200) "OK") ((fx= code 201) "Created") ((fx= code 204) "No Content")
+      ((fx= code 304) "Not Modified") ((fx= code 400) "Bad Request") ((fx= code 401) "Unauthorized")
+      ((fx= code 403) "Forbidden") ((fx= code 404) "Not Found") ((fx= code 405) "Method Not Allowed")
+      ((fx= code 408) "Request Timeout") ((fx= code 409) "Conflict") ((fx= code 413) "Payload Too Large")
+      ((fx= code 414) "URI Too Long") ((fx= code 415) "Unsupported Media Type")
+      ((fx= code 417) "Expectation Failed") ((fx= code 422) "Unprocessable Entity")
+      ((fx= code 429) "Too Many Requests") ((fx= code 431) "Request Header Fields Too Large")
+      ((fx= code 500) "Internal Server Error") ((fx= code 501) "Not Implemented")
+      ((fx= code 503) "Service Unavailable") ((fx= code 504) "Gateway Timeout")
+      ((fx= code 505) "HTTP Version Not Supported") (t "Status")))
 
   ;; Returns t if status forbids a message body and Content-Length (1xx, 204, 304).
   (def- status-no-body-p ((code i64)) -> bool
@@ -93,6 +79,7 @@
         (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
 
   ;; Returns t iff every byte in s[i..end) is a valid RFC 9110 tchar.
+  ;; @opt-hot
   (def- valid-token-p ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx>= i end) t)
@@ -116,6 +103,7 @@
              (t nil))))))
 
   ;; Returns t iff s[i..end) contains no NUL, CR, LF, or other forbidden CTL bytes (HTAB 9 allowed).
+  ;; @opt-hot
   (def- valid-hdr-val-p ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx>= i end) t)
@@ -124,13 +112,32 @@
              (valid-hdr-val-p s (fx+ i 1) end)
              nil)))))
 
-  ;; Lowercases ASCII uppercase letters in s[i..end), returning a new string.
-  (def- ascii-lower-loop ((s str) (i i64) (end i64) (acc (list str))) -> str
+  ;; Returns index of first ASCII uppercase byte in s[i..end), or -1 if already lowercase.
+  ;; @opt-hot
+  (def- find-ascii-upper ((s str) (i i64) (end i64)) -> i64
     (if (fx>= i end)
-      (bytes-concat (reverse acc))
-      (let* ((b (byte s i))
-             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
-        (ascii-lower-loop s (fx+ i 1) end (cons (bytes-byte lb) acc)))))
+      -1
+      (let ((b (byte s i)))
+        (if (and (fx>= b 65) (fx<= b 90)) i (find-ascii-upper s (fx+ i 1) end)))))
+
+  ;; Lowercases s[pos..end) by bulk-copying lowercase runs via strbuf-push-slice! and flipping each uppercase byte.
+  (def- ascii-lower-runs ((s str) (pos i64) (end i64) (sb !strbuf)) -> str
+    (let ((u (find-ascii-upper s pos end)))
+      (if (fx< u 0)
+        (strbuf-to-str (if (fx< pos end) (strbuf-push-slice! sb s pos end) sb))
+        (let* (((sb1 !strbuf) (if (fx> u pos) (strbuf-push-slice! sb s pos u) sb))
+               ((sb2 !strbuf) (strbuf-push-byte! sb1 (fx+ (byte s u) 32))))
+          (ascii-lower-runs s (fx+ u 1) end sb2)))))
+
+  ;; Lowercases ASCII uppercase letters in s[start..end), zero-copy when whole string is already lowercase.
+  (def- ascii-lower-slice ((s str) (start i64) (end i64)) -> str
+    (let ((u (find-ascii-upper s start end)))
+      (if (fx< u 0)
+        (if (and (fx= start 0) (fx= end (len s))) s (sub s start end))
+        (let* (((sb0 !strbuf) (strbuf-new (fx- end start)))
+               ((sb1 !strbuf) (if (fx> u start) (strbuf-push-slice! sb0 s start u) sb0))
+               ((sb2 !strbuf) (strbuf-push-byte! sb1 (fx+ (byte s u) 32))))
+          (ascii-lower-runs s (fx+ u 1) end sb2)))))
 
   ;; Trims leading and trailing OWS (SP/HTAB) from s[start..end).
   (def- trim-ows ((s str) (start i64) (end i64)) -> str
@@ -139,6 +146,7 @@
       (sub s l r)))
 
   ;; Scans s[i..end) for strict CRLF: returns (ok . cr-idx), (need . 0), or (err . 400) on bare CR/LF.
+  ;; @opt-hot
   (def- find-strict-crlf ((s str) (i i64) (end i64)) -> (pair sym i64)
     (if (fx>= i end)
       (cons 'need 0)
@@ -377,7 +385,7 @@
   ;; Checks whether a comma-separated header value contains an exact ASCII case-insensitive token.
   (def- header-has-token-ci-p ((val str) (tok str)) -> bool
     (let ((n (len val)))
-      (header-token-scan val 0 n (ascii-lower-loop tok 0 (len tok) nil))))
+      (header-token-scan val 0 n (ascii-lower-slice tok 0 (len tok)))))
 
   ;; Scans comma-delimited tokens in val[i..n) for an exact match against lowercased tok.
   (def- header-token-scan ((val str) (i i64) (n i64) (tok str)) -> bool
@@ -386,7 +394,7 @@
       (let* ((c (_cu/find-char val i n 44))
              (seg-end (if (fx>= c 0) c n))
              (seg (trim-ows val i seg-end))
-             (low (ascii-lower-loop seg 0 (len seg) nil)))
+             (low (ascii-lower-slice seg 0 (len seg))))
         (cond
           ((equal low tok) t)
           ((fx>= c 0) (header-token-scan val (fx+ c 1) n tok))
@@ -417,14 +425,14 @@
         ((and (equal method "OPTIONS") (equal target "*"))
          (cons 'ok (list "*" "" "")))
         ((and (fx> tlen 7)
-              (equal (ascii-lower-loop target 0 7 nil) "http://"))
+              (equal (ascii-lower-slice target 0 7) "http://"))
          (let* ((aend (find-auth-end target 7 tlen))
                 (auth (sub target 7 aend)))
            (if (or (fx= (len auth) 0)
                    (fx>= (_cu/find-char auth 0 (len auth) 64) 0)
                    (not (valid-host-val-p auth)))
              (cons 'err 400)
-             (let* ((auth-low (ascii-lower-loop auth 0 (len auth) nil))
+             (let* ((auth-low (ascii-lower-slice auth 0 (len auth)))
                     (pq (cond
                           ((fx= aend tlen) (cons "/" ""))
                           ((fx= (byte target aend) 63) (cons "/" (sub target (fx+ aend 1) tlen)))
@@ -493,7 +501,7 @@
                  (let ((val-ok (valid-hdr-val-p buf (fx+ colon 1) line-end)))
                    (if (not val-ok)
                      (cons 'err 400)
-                     (let* ((name (ascii-lower-loop buf pos colon nil))
+                     (let* ((name (ascii-lower-slice buf pos colon))
                             (val (trim-ows buf (fx+ colon 1) line-end))
                             (next-pos (fx+ line-end 2)))
                        (cond
@@ -506,7 +514,7 @@
                                 (parse-headers-loop buf next-pos end (fx+ count 1) max-hdrs max-body
                                                     (put hdrs name val) dups t (cdr pc) seen-te seen-host)))))
                          ((equal name "transfer-encoding")
-                          (if (or seen-te seen-cl (not (equal (ascii-lower-loop val 0 (len val) nil) "chunked")))
+                          (if (or seen-te seen-cl (not (equal (ascii-lower-slice val 0 (len val)) "chunked")))
                             (cons 'err 400)
                             (parse-headers-loop buf next-pos end (fx+ count 1) max-hdrs max-body
                                                 (put hdrs name "chunked") dups seen-cl cl-val t seen-host)))
@@ -565,7 +573,7 @@
                          (seen-host (nth 5 hinfo))
                          (has-exp (has hdrs "expect"))
                          (exp-raw (if has-exp (get hdrs "expect") ""))
-                         (exp-100 (and has-exp (equal (ascii-lower-loop exp-raw 0 (len exp-raw) nil) "100-continue")))
+                         (exp-100 (and has-exp (equal (ascii-lower-slice exp-raw 0 (len exp-raw)) "100-continue")))
                          (abs-auth (nth 4 rl-info))
                          (eff-hdrs (if (fx> (len abs-auth) 0) (put hdrs "host" abs-auth) hdrs)))
                     (cond
@@ -733,7 +741,7 @@
               (and (fx> colon 0)
                    (valid-token-p line 0 colon)
                    (valid-hdr-val-p line (fx+ colon 1) n)
-                   (not (forbidden-trailer-name-p (ascii-lower-loop line 0 colon nil))))))))))
+                   (not (forbidden-trailer-name-p (ascii-lower-slice line 0 colon))))))))))
 
   ;; Consumes chunked trailer lines from buf[pos..) in O(N) without copying unread bytes per line.
   (def- read-trailers-loop! ((fd i64) (buf str) (pos i64) (count i64) (max-hdrs i64)
@@ -824,46 +832,47 @@
   ;; Response serialization & safe write
   ;; ---------------------------------------------------------------------------
 
-  ;; Strips CR and LF bytes from a response header string to prevent response splitting.
-  (def- sanitize-hdr ((s str)) -> str
-    (sanitize-hdr-loop s 0 (len s) nil))
-
-  ;; Accumulates non-CTL bytes of s[i..n) (retaining HTAB 9 and printable/obs-text bytes).
-  (def- sanitize-hdr-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  ;; Appends sanitized non-CTL bytes of s[i..n) directly into sb (retaining HTAB 9 and printable/obs-text bytes).
+  (def- push-sanitized-hdr ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
-      (bytes-concat (reverse acc))
+      sb
       (let ((b (byte s i)))
         (if (or (fx= b 127) (and (fx< b 32) (not (fx= b 9))))
-          (sanitize-hdr-loop s (fx+ i 1) n acc)
-          (sanitize-hdr-loop s (fx+ i 1) n (cons (bytes-byte b) acc))))))
+          (push-sanitized-hdr s (fx+ i 1) n sb)
+          (push-sanitized-hdr s (fx+ i 1) n (strbuf-push-byte! sb b))))))
 
   ;; Returns t if response headers map specifies Connection: close (case-insensitive).
   (def- resp-wants-close-p ((hdrs map) (ks (list str))) -> bool
     (if (null ks)
       nil
       (let* ((k (car ks))
-             (lk (ascii-lower-loop k 0 (len k) nil)))
+             (lk (ascii-lower-slice k 0 (len k))))
         (if (and (equal lk "connection") (header-has-token-ci-p (str (get hdrs k)) "close"))
           t
           (resp-wants-close-p hdrs (cdr ks))))))
 
-  ;; Formats non-framing response headers (skipping connection/content-length/transfer-encoding and non-token keys).
-  (def- format-resp-hdrs ((hdrs map) (ks (list str)) (acc (list str))) -> (list str)
+  ;; Appends non-framing response headers directly into sb (zero intermediate list/cat/reverse allocations).
+  (def- push-resp-hdrs ((hdrs map) (ks (list str)) (sb !strbuf)) -> !strbuf
     (if (null ks)
-      acc
+      sb
       (let* ((k (car ks))
              (klen (len k))
-             (lk (ascii-lower-loop k 0 klen nil)))
+             (lk (ascii-lower-slice k 0 klen)))
         (if (or (fx= klen 0) (not (valid-token-p k 0 klen))
                 (equal lk "connection") (equal lk "content-length") (equal lk "transfer-encoding"))
-          (format-resp-hdrs hdrs (cdr ks) acc)
+          (push-resp-hdrs hdrs (cdr ks) sb)
           (let ((v (get hdrs k)))
             (if (null v)
-              (format-resp-hdrs hdrs (cdr ks) acc)
-              (format-resp-hdrs hdrs (cdr ks)
-                                (cons (cat k ": " (sanitize-hdr (str v)) "\r\n") acc))))))))
+              (push-resp-hdrs hdrs (cdr ks) sb)
+              (let* ((vs (str v))
+                     (vn (len vs))
+                     ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb k) ": "))
+                     ((sb2 !strbuf) (if (valid-hdr-val-p vs 0 vn)
+                                      (strbuf-push-str! sb1 vs)
+                                      (push-sanitized-hdr vs 0 vn sb1))))
+                (push-resp-hdrs hdrs (cdr ks) (strbuf-push-str! sb2 "\r\n")))))))))
 
-  ;; Serializes an HTTP/1.1 response (suppressing body bytes for HEAD and 1xx/204/304).
+  ;; Serializes an HTTP/1.1 response into a single pre-sized !strbuf (suppressing body for HEAD and 1xx/204/304).
   (def- encode-response ((method str) (resp map) (keep-alive bool)) -> str
     (let* ((raw-st (if (and (mapp resp) (has resp ':status)) (get resp ':status) 200))
            (status (if (and (fixnump raw-st) (fx>= raw-st 100) (fx<= raw-st 999)) raw-st 200))
@@ -871,12 +880,13 @@
            (body-raw (if (and (mapp resp) (has resp ':body) (stringp (get resp ':body))) (get resp ':body) ""))
            (no-body (status-no-body-p status))
            (is-head (equal method "HEAD"))
-           (head-line (cat "HTTP/1.1 " (str status) " " (status-reason status) "\r\n"))
-           (hdr-lines (reverse (format-resp-hdrs hdrs (map-keys hdrs) nil)))
-           (cl-line (if no-body "" (cat "Content-Length: " (str (len body-raw)) "\r\n")))
-           (conn-line (if keep-alive "Connection: keep-alive\r\n" "Connection: close\r\n"))
-           (wire-body (if (or no-body is-head) "" body-raw)))
-      (bytes-concat (cons head-line (append hdr-lines (list cl-line conn-line "\r\n" wire-body))))))
+           (wire-body (if (or no-body is-head) "" body-raw))
+           ((sb0 !strbuf) (strbuf-new (fx+ 160 (len wire-body))))
+           ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb0 "HTTP/1.1 ") status) " ") (status-reason status)) "\r\n"))
+           ((sb2 !strbuf) (push-resp-hdrs hdrs (map-keys hdrs) sb1))
+           ((sb3 !strbuf) (if no-body sb2 (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb2 "Content-Length: ") (len body-raw)) "\r\n")))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 (if keep-alive "Connection: keep-alive\r\n\r\n" "Connection: close\r\n\r\n"))))
+      (strbuf-to-str (if (fx> (len wire-body) 0) (strbuf-push-str! sb4 wire-body) sb4))))
 
   ;; Discards unread client bytes until EOF, a 20 ms lull, deadline-ns, or rem-bytes exhaustion (RFC 9112 §9.6).
   (def- linger-drain-loop! ((fd i64) (deadline-ns i64) (rem-bytes i64)) -> bool !io

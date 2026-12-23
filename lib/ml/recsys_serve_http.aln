@@ -1354,7 +1354,8 @@
       ((eq (car ans) 'unavailable) (http/http1-json 503 (rs/format-error-response (nth 1 ans))))
       (t (http/http1-json 422 (rs/format-error-response (nth 1 ans))))))
 
-  ;; Constant-time byte comparison of two equal-length strings (returns 0 iff identical).
+  ;; Constant-time bytewise XOR accumulator for bearer token verification (returns 0 iff identical).
+  ;; @opt-hot
   (def- ct-xor-loop ((a str) (b str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
@@ -1543,6 +1544,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff any id in xs is >= hi.
+  ;; @opt-hot
   (def any-ge-loop ((xs (list i64)) (hi i64)) -> bool
     (and (not (null xs)) (or (fx>= (car xs) hi) (any-ge-loop (cdr xs) hi))))
 
