@@ -3,7 +3,6 @@
 ;;; 100% pure (--caps none). Lowers verified GirKernel IR to warning-free, UB-free C11
 ;;; matching the frozen Section 1 ABI with structured uniform-region work-item coalescing,
 ;;; per-lane local arrays, implicit barrier loop splitting, and exact IEEE hex literals.
-
 (module ml.cpu_emit
   (import ml.num :as num)
   (import ml.bin_codec :as bc)
@@ -56,40 +55,36 @@
         (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
 
   ;; Returns t iff every byte in s[i..n) is a valid C identifier character.
+  ;; @opt-hot
   (def- all-ident-chars-p ((s str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((ident-char-p (byte s i)) (all-ident-chars-p s (fx+ i 1) n)) (t nil)))
 
-  ;; Sanitizes characters of s from index i into reversed character chunks.
-  (def- sanitize-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n) (bytes-concat (reverse acc))
-      (let* ((c (byte s i))
-             (out (if (ident-char-p c) (sub s i (fx+ i 1)) "_")))
-        (sanitize-loop s (fx+ i 1) n (cons out acc)))))
+  ;; Copy valid runs together; punctuation is always one underscore per byte.
+  ;; @opt-hot
+  (def- sanitize-loop ((s str) (i i64) (end i64) (acc (list str))) -> str
+    (cond ((fx< i 0) (bytes-concat (cons (sub s 0 end) acc)))
+          ((ident-char-p (byte s i)) (sanitize-loop s (fx- i 1) end acc))
+          (t (sanitize-loop s (fx- i 1) i (cons "_" (cons (sub s (fx+ i 1) end) acc))))))
 
   ;; Converts an Alien-S-GPU identifier into a safe C11 identifier fragment.
   (def- sanitize-ident ((s str)) -> str
-    (let ((n (len s))) (cond ((fx= n 0) "x") ((all-ident-chars-p s 0 n) s) (t (sanitize-loop s 0 n nil)))))
+    (let ((n (len s)))
+      (cond ((fx= n 0) "x")
+            ((all-ident-chars-p s 0 n) s)
+            (t (sanitize-loop s (fx- n 1) n nil)))))
 
-  ;; Returns the static 1-char uppercase hex string for nibble d in [0, 15] with zero allocation.
-  (def- hex-nib ((d i64)) -> str
-    (cond
-      ((fx< d 8)
-       (cond
-         ((fx< d 4) (cond ((fx= d 0) "0") ((fx= d 1) "1") ((fx= d 2) "2") (t "3")))
-         (t (cond ((fx= d 4) "4") ((fx= d 5) "5") ((fx= d 6) "6") (t "7")))))
-      (t
-       (cond
-         ((fx< d 12) (cond ((fx= d 8) "8") ((fx= d 9) "9") ((fx= d 10) "A") (t "B")))
-         (t (cond ((fx= d 12) "C") ((fx= d 13) "D") ((fx= d 14) "E") (t "F")))))))
+  ;; Emit low nibbles first so the list is already in display order.
+  ;; @opt-hot
+  (def- hex8 ((u i64) (n i64) (acc (list str))) -> str
+    (if (fx= n 0) (bytes-concat acc)
+      (let ((d (fxand u 15)))
+        (hex8 (fxshr u 4) (fx- n 1) (cons (sub "0123456789ABCDEF" d (fx+ d 1)) acc)))))
 
   ;; Formats an unsigned 32-bit integer (fixnum or BigInt) as an 8-character uppercase hex string.
   (def- u32-to-hex8 ((v any)) -> str
-    (let ((u (if (and (>= v -1152921504606846976) (<= v 1152921504606846975))
-               (fxand v 4294967295) (let ((m (mod v 4294967296))) (if (< m 0) (+ m 4294967296) m)))))
-      (bytes-concat
-        (list (hex-nib (fxand (fxshr u 28) 15)) (hex-nib (fxand (fxshr u 24) 15)) (hex-nib (fxand (fxshr u 20) 15))
-              (hex-nib (fxand (fxshr u 16) 15)) (hex-nib (fxand (fxshr u 12) 15)) (hex-nib (fxand (fxshr u 8) 15))
-              (hex-nib (fxand (fxshr u 4) 15)) (hex-nib (fxand u 15))))))
+    (let ((u (if (fixnump v) (fxand v 4294967295)
+               (let ((m (mod v 4294967296))) (if (< m 0) (+ m 4294967296) m)))))
+      (hex8 u 8 nil)))
 
   ;; Normalizes a raw integer (fixnum or BigInt) or U64 limb pair into a canonical U64 limb pair.
   (def- to-u64-val ((v any)) -> (pair i64 i64)
@@ -107,7 +102,9 @@
   ;; Formats a GIR scalar literal as an exact, warning-free C11 expression.
   (def- fmt-c-lit ((ty sym) (val any)) -> str
     (cond
-      ((eq ty 'f32) (cat "alien_u32_to_f32(0x" (u32-to-hex8 (bc/f32-to-bits (to-f64-val val))) "u)"))
+      ((eq ty 'f32)
+       (let ((x (to-f64-val val)))
+         (cat "alien_u32_to_f32(0x" (u32-to-hex8 (if (f64= x x) (f64->f32-bits x) 2143289344)) "u)")))
       ((eq ty 'f64)
        (let ((bits (bc/f64-to-bits (to-f64-val val))))
          (cat "alien_u64_to_f64(0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)) "ull)")))
@@ -139,8 +136,8 @@
 
   ;; --- AST analysis: local variable collection and shuffle detection ---
 
-  ;; Returns t iff map m contains a non-nil entry for key k.
-  (def- map-has-p ((m any) (k any)) -> bool (not (null (map-get-or m k nil))))
+  ;; Returns t iff map m contains key k.
+  (def- map-has-p ((m any) (k any)) -> bool (has m k))
 
   ;; Returns t iff expression e contains any warp-shuffle subexpression.
   (def- expr-has-shfl-p ((e any)) -> bool
@@ -927,11 +924,16 @@
 
   ;; --- Prologues: unique C name assignment, parameter unpacking, SMEM and locals ---
 
-  ;; Allocates a collision-free C identifier for raw name with prefix using used-set map.
-  (def- alloc-unique-cname ((prefix str) (raw str) (used any) (idx i64)) -> (pair str any)
-    (let* ((base (cat prefix (sanitize-ident raw)))
-           (cand (if (map-has-p used base) (cat base "_" (str idx)) base)))
-      (if (map-has-p used cand) (alloc-unique-cname prefix raw used (fx+ idx 1)) (cons cand (put used cand t)))))
+  ;; Probes base_idx upward until finding a free C identifier and caches the next suffix cursor in O(1) amortized time.
+  (def- find-free-cname ((base str) (used any) (idx i64)) -> (pair str any)
+    (let ((cand (cat base "_" (str idx))))
+      (if (has used cand) (find-free-cname base used (fx+ idx 1))
+        (cons cand (put (put used base (fx+ idx 1)) cand 0)))))
+
+  ;; Each occupied name is also a potential base; its value is the first suffix not yet probed.
+  (def- alloc-unique-cname ((prefix str) (raw str) (used any)) -> (pair str any)
+    (let* ((base (cat prefix (sanitize-ident raw))) (next (get-or used base -1)))
+      (if (fx< next 0) (cons base (put used base 0)) (find-free-cname base used next))))
 
   ;; Emits parameter unpacking declarations from _args[i], populating param-cnames and slice-cnames.
   (def- emit-params-loop ((ps (list any)) (i i64) (no-aliases bool) (used any) (st CState)) -> CState
@@ -940,7 +942,7 @@
              (pname (ir/girparam-name p)) (kind (ir/girparam-kind p)) (ty (ir/girparam-elem-ty p)) (ct (c-ty ty))
              (is (str i)))
         (if (eq kind 'scalar)
-          (let* ((rc (alloc-unique-cname "_p_" pname used 0))
+          (let* ((rc (alloc-unique-cname "_p_" pname used))
                  (cname (car rc)) (used2 (cdr rc)) (fld (arg-val-field ty))
                  (decl (if (eq ty 'bool)
                          (cat "const uint8_t " cname " = (uint8_t)(_args[" is "].val.b != 0u ? 1u : 0u);")
@@ -948,7 +950,7 @@
                  (st1 (emit-line st decl)) (st2 (emit-line st1 (cat "(void)" cname ";")))
                  (st3 (cstate-with-param-cnames st2 (put (cstate-param-cnames st2) pname cname))))
             (emit-params-loop (cdr ps) (fx+ i 1) no-aliases used2 st3))
-          (let* ((rc (alloc-unique-cname "" pname used 0))
+          (let* ((rc (alloc-unique-cname "" pname used))
                  (cname (car rc)) (used2 (cdr rc)) (rqual (if no-aliases "restrict " ""))
                  (ptr-decl (if (eq kind 'slice-ro)
                              (cat "const " ct " * " rqual "const _sp_" cname " = (const " ct " *)_args[" is "].ptr;")
@@ -964,7 +966,7 @@
     (if (null ss) st
       (let* ((m (car ss))
              (mname (ir/girsmem-name m)) (ty (ir/girsmem-elem-ty m)) (cnt (ir/girsmem-count m))
-             (rc (alloc-unique-cname "_smem_" mname used 0)) (cname (car rc)) (used2 (cdr rc))
+             (rc (alloc-unique-cname "_smem_" mname used)) (cname (car rc)) (used2 (cdr rc))
              (st1 (emit-line st (cat (c-ty ty) " " cname "[" (str cnt) "];")))
              (st2 (emit-line st1 (cat "memset(" cname ", 0, sizeof(" cname "));")))
              (st3 (emit-line st2 (cat "(void)" cname ";")))
@@ -976,7 +978,7 @@
   (def- emit-locals-loop ((locs (list any)) (used any) (st CState)) -> CState
     (if (null locs) st
       (let* ((entry (car locs))
-             (lname (car entry)) (ty (cdr entry)) (rc (alloc-unique-cname "_v_" lname used 0)) (cname (car rc))
+             (lname (car entry)) (ty (cdr entry)) (rc (alloc-unique-cname "_v_" lname used)) (cname (car rc))
              (used2 (cdr rc)) (bdim-s (cat (str (cstate-bdim st)) "u"))
              (st1 (emit-line st (cat (c-ty ty) " " cname "[" bdim-s "];")))
              (st2 (emit-line st1 (cat "(void)" cname ";")))
