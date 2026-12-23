@@ -20,6 +20,11 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   `-DALIEN_TOUCH_SDK_JNI_C=/path/to/am_sdk_jni.c`, `-DALIEN_TOUCH_CORE_LEAF_OBJ=/path/to/am_core_leaf_s.o`, and
   `-DALIEN_TOUCH_CORE_AOT_LEAF_OBJ=/path/to/am_core_aot_leaf_s.o` (plus
   `-DALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ=/path/to/am_core_reload_leaf_s.o` for non-release dev builds).
+- Java host leaves (`ext/touch/android/am_android_leaf_s.aln` + `gen_android_leaf_jni.aln`): prebuilt-only
+  builds also pass `-DALIEN_TOUCH_HOST_LEAF_OBJ=/path/to/am_android_leaf_s.o` and
+  `-DALIEN_TOUCH_HOST_LEAF_JNI_C=/path/to/am_android_leaf_jni.c`; with every `-DALIEN_TOUCH_*_LEAF_OBJ`,
+  `-DALIEN_TOUCH_SDK_JNI_C`, and `-DALIEN_TOUCH_HOST_LEAF_JNI_C` set, CMake configures with neither
+  `ALIEN_COMPILER` nor `ALIEN_RUNNER` present.
 
 ## Building & Running in Android Studio
 
