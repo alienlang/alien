@@ -212,6 +212,61 @@
                     "x86-64 -O2 mv-clz-dyn & mv-clz-only-dyn: dynamic-zero clz retains `cmov` zero guard"
                     (cat "cmov=" (cat (str cmv-dn) (cat "," (str cmv-cd))))))))))
 
+;; Freestanding Typed Alien-S fixture mirroring `qd_as_quant_block -> qd_as_f32_to_f16 -> qd_as_f16_to_f32`
+;; (call-clobbering leaf followed by a proven-nonzero `clz` leaf whose `(- 63 (clz m))` triggers `mov r11, rcx`).
+(def- fs-nz-clz-src () -> str
+  (cat "(def fs-w4j-src ()\n"
+       "  '(\n"
+       "    (def fs_clobber_r11 ((x i64)) -> i64\n"
+       "      (let* ((a i64 (bit-and x 65535))\n"
+       "             (b i64 (bit-xor a 43690))\n"
+       "             (c i64 (shl b 3)))\n"
+       "        (return (bit-and (+ a (+ b c)) 65535))))\n"
+       "    (def fs_f16_to_f32 ((h_in i64)) -> i64\n"
+       "      (let* ((h i64 (bit-and h_in 65535))\n"
+       "             (sign i64 (shl (bit-and h 32768) 16))\n"
+       "             (e i64 (bit-and (shr h 10) 31))\n"
+       "             (m i64 (bit-and h 1023)))\n"
+       "        (if (= e 0)\n"
+       "          (progn\n"
+       "            (if (= m 0) (return sign))\n"
+       "            (let* ((msb i64 (- 63 (clz m)))\n"
+       "                   (e32 i64 (+ msb 103))\n"
+       "                   (m32 i64 (bit-and (shl m (- 23 msb)) 8388607)))\n"
+       "              (return (bit-or sign (bit-or (shl e32 23) m32))))))\n"
+       "        (if (= e 31)\n"
+       "          (return (bit-or sign (bit-or 2139095040 (shl m 13)))))\n"
+       "        (return (bit-or sign (bit-or (shl (+ e 112) 23) (shl m 13))))))\n"
+       "    (def fs_nz_ctz_leaf ((x i64)) -> i64\n"
+       "      (if (= x 0) (return 64))\n"
+       "      (return (- 63 (ctz x))))\n"
+       "    (def fs_caller ((x i64)) -> i64\n"
+       "      (let* ((h i64 (call-leaf fs_clobber_r11 x))\n"
+       "             (u i64 (call-leaf fs_f16_to_f32 h))\n"
+       "             (v i64 (call-leaf fs_nz_ctz_leaf (+ u 1))))\n"
+       "        (return (+ u v))))))\n"))
+
+;; Verify freestanding x86-64-none -O2 --trap-mode inline --verify-ir + --strict-unpriv on clz/ctz leaf callers.
+(def- check-fs-nz-clz ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (if (not (sh/file-p irv))
+    (progn (print "[SKIP] freestanding nz-clz verify: alien-ir-verify not found") 0)
+    (let* ((fsrc (sh/path-join dir "w4j_fs_nz_clz.aln"))
+           (_w (write-file fsrc (fs-nz-clz-src)))
+           (fobj (sh/path-join dir "w4j_fs_nz_clz.o"))
+           (fmir (sh/path-join dir "w4j_fs_nz_clz.mir"))
+           (fc (sys-exec (list alien "--target" "x86-64-none" "-O2" "--file" fsrc "--quoted-def" "fs-w4j-src"
+                               "--trap-mode" "inline" "--out-obj" fobj "--emit-mir" fmir
+                               "--verify-ir" "--ir-verify-bin" irv) ""))
+           (fv (if (fx= (nth 0 fc) 0)
+                 (sys-exec (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" fmir) "")
+                 (list 1 "" "skipped"))))
+      (fx+ (ck (fx= (nth 0 fc) 0)
+               "freestanding x86-64-none -O2 --verify-ir on call-clobbering caller of nonzero clz/ctz leaves"
+               (cat (nth 1 fc) (nth 2 fc)))
+           (ck (fx= (nth 0 fv) 0)
+               "alien-ir-verify --target x86-64-none --strict-unpriv on nonzero clz/ctz leaves"
+               (cat (nth 1 fv) (nth 2 fv)))))))
+
 ;; Run cross-target checks (AArch64 build + optional qemu-aarch64, Wasm32 build, and `alien-ir-verify`).
 (def- check-cross-targets ((alien str) (irv str) (src str) (dir str) (want str)) -> i64 (!io !fs !exec)
   (let* ((a64-b (sh/path-join dir "w4j_c1_a64"))
@@ -227,10 +282,11 @@
                 (ck (and (fx= (nth 0 a64-r) 0) (equal (s/trim (nth 1 a64-r)) want))
                     "AArch64 -O2 runtime output matches x86-64 & eval" (nth 1 a64-r)))
               (fx+ (ck (fx= (nth 0 w32-c) 0) "Wasm32 -O2 compile succeeded" (nth 2 w32-c))
-                   (if (null irv-r)
-                     (progn (print "[SKIP] alien-ir-verify: binary not found") 0)
-                     (ck (fx= (nth 0 irv-r) 0) "alien-ir-verify -O1/-O2 on Wave-4J Commit 1 fixture"
-                         (cat (nth 1 irv-r) (nth 2 irv-r)))))))))
+                   (fx+ (if (null irv-r)
+                          (progn (print "[SKIP] alien-ir-verify: binary not found") 0)
+                          (ck (fx= (nth 0 irv-r) 0) "alien-ir-verify -O1/-O2 on Wave-4J Commit 1 fixture"
+                              (cat (nth 1 irv-r) (nth 2 irv-r))))
+                        (check-fs-nz-clz alien irv dir)))))))
 
 ;; Entry point: run x86-64 -O1/-O2 vs eval parity, disassembly pins, and cross-target checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
