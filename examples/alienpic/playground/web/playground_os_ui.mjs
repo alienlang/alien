@@ -1,10 +1,9 @@
 // examples/alienpic/playground/web/playground_os_ui.mjs
-// Thin zero-innerHTML DOM renderer for AlienOS Chrome, Terminal & 5-Tab Kernel Inspector
-// backed by Pure-Alien pg_os_ui_core.aln view-models (Profile B CSP compliant).
+// Thin zero-innerHTML AlienOS Chrome, Terminal & 5-Tab Kernel Inspector over Pure-Alien pg_os_ui_core.aln (CSP).
 
 import { buildTree, pgCoreCall, pgRunScript } from "./playground_core_bridge.mjs";
 
-/** Format 8-bit AlienOS rights mask via Pure-Alien pg_os_core.aln. */
+/** Format an 8-bit AlienOS rights mask (Pure-Alien pg_os_core). */
 export function formatRightsMask(mask) { return pgCoreCall("os_format_rights", { mask: Number(mask || 0) }).text; }
 
 export function createAlienOsUi({
