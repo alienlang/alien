@@ -37,9 +37,9 @@ static void attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode *n,
 
 static BOOL nodeHasChromeNav(AMUIKitNode *n) {
   if (!n) return NO;
-  if ([n.chromeRole isEqualToString:@"chrome:nav"]) return YES;
+  if (CHROME_ID(n) == AMC_NAV) return YES;
   for (AMUIKitNode *c in n.children) {
-    if ([c.chromeRole isEqualToString:@"chrome:nav"]) return YES;
+    if (CHROME_ID(c) == AMC_NAV) return YES;
   }
   return NO;
 }
@@ -110,90 +110,71 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
   id lastModal = oldNavCount > 0 ? vc.modalViews.lastObject : nil;
   UIView *prevTop = [lastModal isKindOfClass:UIView.class] ? (UIView *)lastModal : nil;
   uint8_t prevTopTx = prevTop ? (uint8_t)prevTop.tag : 0;
-  NSArray<NSNumber *> *oldIds = [vc.modalScreenIds copy];
-  BOOL samePrefix = (depth >= oldNavCount && oldNavCount > 0);
-  if (samePrefix) {
-    for (NSUInteger i = 0; i < oldNavCount; i++) {
-      if (oldIds[i].unsignedIntValue != es[i].screen_id || es[i].pres_kind != AM_PRES_NAV) {
-        samePrefix = NO;
-        break;
-      }
-    }
-  }
+  uint32_t oldIds[AM_IOS_MAX_PRESENT_DEPTH] = {0};
+  NSUInteger oldIdCount = MIN(vc.modalScreenIds.count, (NSUInteger)AM_IOS_MAX_PRESENT_DEPTH);
+  for (NSUInteger i = 0; i < oldIdCount; i++) oldIds[i] = vc.modalScreenIds[i].unsignedIntValue;
+  /* Typed Alien-S stack diff: 1 = append-only AM_PRES_NAV push, 2 = strict AM_PRES_NAV prefix pop. */
+  int64_t navPlan = am_uikit_s_nav_plan((const uint32_t *)(const void *)es, depth, oldIds, (int64_t)oldNavCount,
+                                        (int64_t)oldIdCount, (int64_t)vc.presentedSheets.count);
   /* Fast path: identical AM_PRES_NAV stack prefix preserves existing overlays in place
    * so likes/comments/scroll never flash, and animates only newly pushed nav screens. */
-  if (samePrefix && vc.presentedSheets.count == 0) {
-    BOOL allNav = YES;
-    for (uint32_t i = 0; i < depth; i++) {
-      if (es[i].pres_kind != AM_PRES_NAV) { allNav = NO; break; }
+  if (navPlan == 1) {
+    for (uint32_t i = 0; i < (uint32_t)oldNavCount; i++) {
+      AMUIKitNode *rn = N(vc, es[i].root_node_id);
+      id mv = vc.modalViews[i];
+      if (rn && [mv isKindOfClass:UIView.class]) {
+        ((UIView *)mv).tag = effectiveNavTx(rn);
+      }
     }
-    if (allNav) {
-      for (uint32_t i = 0; i < (uint32_t)oldNavCount; i++) {
-        AMUIKitNode *rn = N(vc, es[i].root_node_id);
-        id mv = vc.modalViews[i];
-        if (rn && [mv isKindOfClass:UIView.class]) {
-          ((UIView *)mv).tag = effectiveNavTx(rn);
-        }
+    for (uint32_t i = (uint32_t)oldNavCount; i < depth; i++) {
+      AMUIKitNode *n = N(vc, es[i].root_node_id);
+      if (!n) return AM_ERR_INVALID;
+      id pushUnderObj = vc.modalViews.count > 0 ? vc.modalViews.lastObject : nil;
+      UIView *underlay = [pushUnderObj isKindOfClass:UIView.class] ? (UIView *)pushUnderObj : vc.rootNodeView;
+      UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
+      overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+      overlay.accessibilityViewIsModal = (i + 1U == depth);
+      overlay.backgroundColor = UIColor.systemBackgroundColor;
+      uint8_t tx = effectiveNavTx(n);
+      overlay.tag = tx;
+      [overlay addSubview:n.view];
+      applyFrame(vc, n);
+      if (!nodeHasChromeNav(n)) {
+        NSString *title = S(es[i].title_utf8, es[i].title_len);
+        AMUIKitDismissControl *dismiss = dismissControl(vc, &es[i], i, @"Back");
+        dismiss.viewEpoch = ep;
+        UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, overlay.bounds.size.width, 56)];
+        bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(72, 0, MAX(0, bar.bounds.size.width - 144), 56)];
+        label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        label.textAlignment = NSTextAlignmentCenter;
+        label.text = title;
+        dismiss.frame = CGRectMake(8, 8, 64, 40);
+        [bar addSubview:label];
+        [bar addSubview:dismiss];
+        [overlay addSubview:bar];
       }
-      for (uint32_t i = (uint32_t)oldNavCount; i < depth; i++) {
-        AMUIKitNode *n = N(vc, es[i].root_node_id);
-        if (!n) return AM_ERR_INVALID;
-        id pushUnderObj = vc.modalViews.count > 0 ? vc.modalViews.lastObject : nil;
-        UIView *underlay = [pushUnderObj isKindOfClass:UIView.class] ? (UIView *)pushUnderObj : vc.rootNodeView;
-        UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
-        overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        overlay.accessibilityViewIsModal = (i + 1U == depth);
-        overlay.backgroundColor = UIColor.systemBackgroundColor;
-        uint8_t tx = effectiveNavTx(n);
-        overlay.tag = tx;
-        [overlay addSubview:n.view];
-        applyFrame(vc, n);
-        if (!nodeHasChromeNav(n)) {
-          NSString *title = S(es[i].title_utf8, es[i].title_len);
-          AMUIKitDismissControl *dismiss = dismissControl(vc, &es[i], i, @"Back");
-          dismiss.viewEpoch = ep;
-          UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, overlay.bounds.size.width, 56)];
-          bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-          bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
-          UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(72, 0, MAX(0, bar.bounds.size.width - 144), 56)];
-          label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-          label.textAlignment = NSTextAlignmentCenter;
-          label.text = title;
-          dismiss.frame = CGRectMake(8, 8, 64, 40);
-          [bar addSubview:label];
-          [bar addSubview:dismiss];
-          [overlay addSubview:bar];
-        }
-        [vc.view addSubview:overlay];
-        [vc.modalViews addObject:overlay];
-        [vc.modalScreenIds addObject:@(es[i].screen_id)];
-        if (!vc.suppressAnimations &&
-            !am_ios_host_is_bulk_update(vc.alienHost) &&
-            !am_ios_host_is_full_reset(vc.alienHost)) {
-          [overlay layoutIfNeeded];
-          animateNavPush(overlay, underlay, tx, vc.view.bounds.size.width);
-        }
+      [vc.view addSubview:overlay];
+      [vc.modalViews addObject:overlay];
+      [vc.modalScreenIds addObject:@(es[i].screen_id)];
+      if (!vc.suppressAnimations &&
+          !am_ios_host_is_bulk_update(vc.alienHost) &&
+          !am_ios_host_is_full_reset(vc.alienHost)) {
+        [overlay layoutIfNeeded];
+        animateNavPush(overlay, underlay, tx, vc.view.bounds.size.width);
       }
-      for (NSUInteger i = 0; i < vc.modalViews.count; i++) {
-        id mv = vc.modalViews[i];
-        if ([mv isKindOfClass:UIView.class]) {
-          ((UIView *)mv).accessibilityViewIsModal = (i + 1U == vc.modalViews.count);
-        }
-      }
-      return AM_OK;
     }
+    for (NSUInteger i = 0; i < vc.modalViews.count; i++) {
+      id mv = vc.modalViews[i];
+      if ([mv isKindOfClass:UIView.class]) {
+        ((UIView *)mv).accessibilityViewIsModal = (i + 1U == vc.modalViews.count);
+      }
+    }
+    return AM_OK;
   }
   /* Pop path: strict prefix pop of AM_PRES_NAV stack -> snapshot & slide departing screen out! */
-  BOOL isNavPop = (oldNavCount > depth && vc.presentedSheets.count == 0);
-  if (isNavPop) {
-    for (uint32_t i = 0; i < depth; i++) {
-      if (oldIds[i].unsignedIntValue != es[i].screen_id || es[i].pres_kind != AM_PRES_NAV) {
-        isNavPop = NO;
-        break;
-      }
-    }
-  }
-  if (isNavPop && prevTop) {
+  if (navPlan == 2 && prevTop) {
     id popUnderObj = depth > 0 ? vc.modalViews[depth - 1] : nil;
     UIView *underlay = [popUnderObj isKindOfClass:UIView.class] ? (UIView *)popUnderObj : vc.rootNodeView;
     if (!vc.suppressAnimations &&
@@ -439,9 +420,8 @@ static void stopNativeScroll(UIScrollView *s) {
 }
 
 static CGPoint physicalOffset(AMUIKitNode *n, UIScrollView *s, int64_t y) {
-  CGFloat maxY = MAX(0, s.contentSize.height - s.bounds.size.height);
-  CGFloat offset = n.scrollParked ? 0 : (CGFloat)(y - n.logicalBase) / 16.0;
-  return CGPointMake(0, MIN(maxY, MAX(0, offset)));
+  return CGPointMake(0, am_uikit_s_scroll_offset(y, n.logicalBase, n.scrollParked,
+                                                 s.contentSize.height, s.bounds.size.height));
 }
 
 static BOOL windowCoversNativeOffset(UIScrollView *s, const AmIosListWindow *w,
@@ -591,37 +571,25 @@ static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs,
                       int32_t *ow, int32_t *oh) {
   AMUIKitViewController *vc = VC(c);
   NSString *x = S(s, z);
-  NSString *skey = nil;
-  if (z <= 160U) {
-    skey = [NSString stringWithFormat:@"%u:%u:%d:%d:%u:%@", fid, fw, fs, mw, ml, x];
-    NSNumber *cached = [vc.measureSizeCache objectForKey:skey];
-    if (cached) {
-      uint64_t packed = cached.unsignedLongLongValue;
-      *ow = (int32_t)(uint32_t)(packed >> 32);
-      *oh = (int32_t)(uint32_t)(packed & 0xFFFFFFFFULL);
-      return AM_OK;
-    }
+  NSString *skey = (z <= 160U) ? [NSString stringWithFormat:@"%u:%u:%d:%d:%u:%@", fid, fw, fs, mw, ml, x] : nil;
+  NSNumber *cached = skey ? [vc.measureSizeCache objectForKey:skey] : nil;
+  uint64_t packed = cached.unsignedLongLongValue;
+  if (!cached) {
+    NSDictionary<NSAttributedStringKey, id> *attrs =
+        measureAttrsFor(vc, fid, fw, fs);
+    UIFont *font = attrs[NSFontAttributeName];
+    CGRect r =
+        [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
+                        options:NSStringDrawingUsesLineFragmentOrigin |
+                                NSStringDrawingUsesFontLeading
+                     attributes:attrs
+                        context:nil];
+    /* Typed Alien-S: maxLines clamp + ceil + saturating Q4, packed as (u32 w << 32) | u32 h. */
+    packed = (uint64_t)am_uikit_s_measure_pack(r.size.width, r.size.height, font.lineHeight, ml, mw);
+    if (skey) [vc.measureSizeCache setObject:@(packed) forKey:skey];
   }
-  NSDictionary<NSAttributedStringKey, id> *attrs =
-      measureAttrsFor(vc, fid, fw, fs);
-  UIFont *font = attrs[NSFontAttributeName];
-  CGRect r =
-      [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
-                      options:NSStringDrawingUsesLineFragmentOrigin |
-                              NSStringDrawingUsesFontLeading
-                   attributes:attrs
-                      context:nil];
-  CGFloat lh = font.lineHeight;
-  if (ml && r.size.height > lh * ml)
-    r.size.height = lh * ml;
-  int32_t rw = MIN(mw, q4(ceil(r.size.width)));
-  int32_t rh = q4(ceil(r.size.height));
-  *ow = rw;
-  *oh = rh;
-  if (skey) {
-    uint64_t packed = ((uint64_t)(uint32_t)rw << 32) | (uint32_t)rh;
-    [vc.measureSizeCache setObject:@(packed) forKey:skey];
-  }
+  *ow = (int32_t)(uint32_t)(packed >> 32);
+  *oh = (int32_t)(uint32_t)(packed & 0xFFFFFFFFULL);
   return AM_OK;
 }
 

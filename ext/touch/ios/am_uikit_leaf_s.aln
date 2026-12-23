@@ -1,0 +1,263 @@
+;;; AlienTouch UIKit host Typed Alien-S zero-GC leaves (`ext/touch/ios/am_uikit_leaf_s.aln`).
+;;; Pure FP/geometry/chrome/animation/presentation kernels lifted out of `AMUIKitHost*.{m,h}`.
+;;; Build: `build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --out-obj` (ELF64 + Mach-O64).
+;;; Every FP leaf stays flat (no FP value held across `call-leaf`) so x86-64 `--verify-ir` passes on all targets.
+
+;; CGFloat points -> Q4 units with C `llround` (ties away from zero); NaN -> 0, out-of-range saturates to i32.
+(def am_uikit_s_q4 ((x f64)) -> i64
+  (let ((u f64 (f64* x 16.0)))
+    (if (= (f64-ne u u) 1) (return 0))
+    (if (= (f64-ge u 2147483647.0) 1) (return 2147483647))
+    (if (= (f64-le u -2147483648.0) 1) (return -2147483648))
+    (let* ((ti i64 (f64->i64 u)) (fr f64 (f64- u (i64->f64 ti))))
+      (if (= (f64-ge fr 0.5) 1) (return (+ ti 1)))
+      (if (= (f64-le fr -0.5) 1) (return (- ti 1)))
+      (return ti))))
+
+;; C `clampFinite`: non-finite x (NaN/+-inf) -> fb, else `x < lo ? lo : (x > hi ? hi : x)`.
+(def am_uikit_s_clamp_finite ((x f64) (lo f64) (hi f64) (fb f64)) -> f64
+  (if (= (f64-eq (f64- x x) 0.0) 0) (return fb))
+  (if (= (f64-lt x lo) 1) (return lo))
+  (if (= (f64-gt x hi) 1) (return hi))
+  (return x))
+
+;; `llround(clampFinite(x, lo, hi, fb))`; results beyond +-2^62 saturate instead of C's unspecified value.
+(def am_uikit_s_clamp_round ((x f64) (lo f64) (hi f64) (fb f64)) -> i64
+  (let ((v f64 fb))
+    (if (= (f64-eq (f64- x x) 0.0) 1)
+      (set! v
+        (cond
+          ((= (f64-lt x lo) 1) lo)
+          ((= (f64-gt x hi) 1) hi)
+          (t x))))
+    (if (= (f64-ne v v) 1) (return 0))
+    (if (= (f64-ge v 4611686018427387904.0) 1) (return 4611686018427387904))
+    (if (= (f64-le v -4611686018427387904.0) 1) (return -4611686018427387904))
+    (let* ((ti i64 (f64->i64 v)) (fr f64 (f64- v (i64->f64 ti))))
+      (if (= (f64-ge fr 0.5) 1) (return (+ ti 1)))
+      (if (= (f64-le fr -0.5) 1) (return (- ti 1)))
+      (return ti))))
+
+;; Pinch relative scale -> Q8: start/scale clamp to [0.01, 1000], begin phase pins 1.0, Q8 clamps to [16, 4096].
+(def am_uikit_s_pinch_q8 ((scale f64) (start f64) (begin i64)) -> i64
+  (let ((st f64 start) (sc f64 scale) (rel f64 1.0))
+    (if (= (f64-eq (f64- st st) 0.0) 0) (set! st 1.0))
+    (if (= (f64-lt st 0.01) 1) (set! st 0.01))
+    (if (= (f64-gt st 1000.0) 1) (set! st 1000.0))
+    (if (= (f64-eq (f64- sc sc) 0.0) 0) (set! sc st))
+    (if (= (f64-lt sc 0.01) 1) (set! sc 0.01))
+    (if (= (f64-gt sc 1000.0) 1) (set! sc 1000.0))
+    (if (= begin 0) (set! rel (f64/ sc st)))
+    (let ((q f64 (f64* rel 256.0)))
+      (if (= (f64-eq (f64- q q) 0.0) 0) (set! q 256.0))
+      (if (= (f64-lt q 16.0) 1) (set! q 16.0))
+      (if (= (f64-gt q 4096.0) 1) (set! q 4096.0))
+      (let* ((ti i64 (f64->i64 q)) (fr f64 (f64- q (i64->f64 ti))))
+        (return (if (= (f64-ge fr 0.5) 1) (+ ti 1) ti))))))
+
+;; Font weight (100..900) -> index into {Light, Regular, Medium, Semibold, Bold, Heavy}.
+(def am_uikit_s_weight_idx ((w i64)) -> i64
+  (if (>= w 800) (return 5))
+  (if (>= w 700) (return 4))
+  (if (>= w 600) (return 3))
+  (if (>= w 500) (return 2))
+  (if (<= w 300) (return 0))
+  (return 1))
+
+;; RGBA8888 luma (0.299 R + 0.587 G + 0.114 B over unit channels) < 0.28 -> 1 (dark), else 0. Intentionally strict
+;; non-contracted IEEE-754 (Typed Alien-S has no fma op): portable arm64/x86-64/Android/Web, matching -ffp-contract=off;
+;; an FMA-contracted arm64 build differs only on 13-17 of 2^24 colors (shape-dependent) within 1 ulp of 0.28.
+(def am_uikit_s_rgba_dark ((rgba i64)) -> i64
+  (let* ((r f64 (f64/ (i64->f64 (bit-and (shr rgba 24) 255)) 255.0))
+         (g f64 (f64/ (i64->f64 (bit-and (shr rgba 16) 255)) 255.0))
+         (b f64 (f64/ (i64->f64 (bit-and (shr rgba 8) 255)) 255.0))
+         (y f64 (f64+ (f64+ (f64* 0.299 r) (f64* 0.587 g)) (f64* 0.114 b))))
+    (return (f64-lt y 0.28))))
+
+;; Static JPEG (FF D8 FF) or non-APNG PNG (acTL before IDAT/IEND rejects) magic check over >= 16 bytes.
+(def am_uikit_s_img_magic_ok ((d (slice u8))) -> i64
+  (let ((n i64 (len d)) (off i64 8))
+    (if (or (slice-null? d) (< n 16)) (return 0))
+    (if (and (= (at d 0) 255) (= (at d 1) 216) (= (at d 2) 255)) (return 1))
+    (if (not (and (= (at d 0) 137) (= (at d 1) 80) (= (at d 2) 78) (= (at d 3) 71)
+                  (= (at d 4) 13) (= (at d 5) 10) (= (at d 6) 26) (= (at d 7) 10)))
+      (return 0))
+    (while (<= 12 (- n off))
+      (let* ((clen i64 (bit-or (bit-or (shl (at d off) 24) (shl (at d (+ off 1)) 16))
+                               (bit-or (shl (at d (+ off 2)) 8) (at d (+ off 3)))))
+             (ty i64 (bit-or (bit-or (shl (at d (+ off 4)) 24) (shl (at d (+ off 5)) 16))
+                             (bit-or (shl (at d (+ off 6)) 8) (at d (+ off 7))))))
+        ;; Chunk types acTL / IDAT / IEND as big-endian u32.
+        (if (= ty 1633899596) (return 0))
+        (if (or (= ty 1229209940) (= ty 1229278788)) (return 1))
+        (if (> (+ clen 12) (- n off)) (return 0))
+        (set! off (+ off (+ clen 12)))))
+    (return 0)))
+
+;; Largest UTF-8 prefix length <= max_bytes that never splits a multi-byte sequence (NULL/empty/negative -> 0).
+(def am_uikit_s_utf8_clamp ((s (slice u8)) (max_bytes i64)) -> i64
+  (let ((n i64 (len s)) (k i64 0))
+    (if (or (slice-null? s) (<= n 0) (<= max_bytes 0)) (return 0))
+    (set! k (if (< max_bytes n) max_bytes n))
+    (if (< k n)
+      (while (and (> k 0) (= (bit-and (at s k) 192) 128))
+        (set! k (- k 1))))
+    (return k)))
+
+;; CADisplayLink step in microseconds: (ts - last) * 1e6 clamped to [1000, 33333], else the 8333 us 120 Hz default.
+(def am_uikit_s_anim_dt_us ((ts f64) (last f64)) -> i64
+  (if (= (f64-eq (f64- ts ts) 0.0) 0) (return 8333))
+  (if (or (= (f64-gt last 0.0) 0) (= (f64-gt ts last) 0)) (return 8333))
+  (let ((d f64 (f64* (f64- ts last) 1000000.0)))
+    (if (= (f64-lt d 1000.0) 1) (set! d 1000.0))
+    (if (= (f64-gt d 33333.0) 1) (set! d 33333.0))
+    (return (f64->i64 d))))
+
+;; Visual-prop animation plan. flags: 1=skip, 2=color/alpha, 4=reduce motion. out[3]={dur_s, stiffness, damping}.
+;; Returns 0 apply immediately, 1 critically-shaped spring, 2 linear curve, 3 ease-in-out curve (-1 on NULL out).
+(def am_uikit_s_anim_plan ((dur_ms i64) (curve i64) (flags i64) (out (ptr f64 mut))) -> i64
+  (if (ptr-null? out) (return -1))
+  (let ((ms i64 dur_ms) (c i64 curve) (color i64 (bit-and flags 2)))
+    (if (or (!= (bit-and flags 1) 0) (<= ms 0)) (return 0))
+    (if (!= (bit-and flags 4) 0)
+      (progn (if (= color 0) (return 0)) (if (> ms 150) (set! ms 150))))
+    (let ((dur f64 (f64/ (i64->f64 ms) 1000.0)))
+      (ptr-put-f64! out 0 dur)
+      (if (and (!= color 0) (or (= c 2) (= c 3))) (set! c 1))
+      (if (or (= c 2) (= c 3))
+        (let* ((zeta f64 (if (= c 3) 0.62 0.86))
+               (omega f64 (f64/ (f64* 2.0 3.141592653589793) (f64-max 0.016 dur))))
+          (ptr-put-f64! out 1 (f64* omega omega))
+          (ptr-put-f64! out 2 (f64* (f64* 2.0 zeta) omega))
+          (return 1)))
+      (return (if (= c 0) 2 3)))))
+
+;; Docked keyboard bottom occlusion in points: max(0, view_h - kb_y) when the frame spans the width and bottom.
+(def am_uikit_s_kb_inset ((view_w f64) (view_h f64) (kb_y f64) (kb_w f64) (kb_h f64)) -> f64
+  (let ((occ f64 (f64-max 0.0 (f64- view_h kb_y)))
+        (max_y f64 (if (= (f64-lt kb_h 0.0) 1) kb_y (f64+ kb_y kb_h))))
+    (if (and (= (f64-ge kb_w (f64- view_w 2.0)) 1) (= (f64-ge max_y (f64- view_h 2.0)) 1))
+      (return occ))
+    (return 0.0)))
+
+;; LazyList physical UIScrollView y: clamp((y - base) / 16 (0 when parked), 0, max(0, content_h - bounds_h)).
+;; y - base saturates to [INT64_MIN, INT64_MAX] so extreme inputs never wrap (signed overflow is UB in C).
+(def am_uikit_s_scroll_offset ((y i64) (base i64) (parked i64) (content_h f64) (bounds_h f64)) -> f64
+  (let* ((d i64 (cond
+                  ((and (< base 0) (> y (+ 9223372036854775807 base))) 9223372036854775807)
+                  ((and (> base 0) (< y (+ (- -9223372036854775807 1) base))) (- -9223372036854775807 1))
+                  (t (- y base))))
+         (max_y f64 (f64-max 0.0 (f64- content_h bounds_h)))
+         (off f64 (if (!= parked 0) 0.0 (f64/ (i64->f64 d) 16.0))))
+    (return (f64-min max_y (f64-max 0.0 off)))))
+
+;; Presentation diff over AmIosPresentation[depth] (32 B = 8 u32 stride, pres_kind byte at +8) and old screen ids.
+;; Returns 1 = append-only AM_PRES_NAV push, 2 = strict AM_PRES_NAV prefix pop, 0 = full rebuild (also fail-closed).
+(def am_uikit_s_nav_plan ((es (ptr u32)) (depth i64) (old_ids (ptr u32)) (old_n i64) (id_n i64) (sheets i64)) -> i64
+  (if (or (< depth 0) (> depth 255) (< old_n 0) (< id_n old_n) (!= sheets 0)) (return 0))
+  (if (or (and (> depth 0) (ptr-null? es)) (and (> old_n 0) (ptr-null? old_ids))) (return 0))
+  (let ((i i64 0) (lim i64 (if (< depth old_n) depth old_n)))
+    (while (< i lim)
+      (if (or (!= (ptr-load-u32 old_ids i) (ptr-load-u32 es (shl i 3)))
+              (!= (bit-and (ptr-load-u32 es (+ (shl i 3) 2)) 255) 1))
+        (return 0))
+      (set! i (+ i 1)))
+    (if (> old_n depth) (return 2))
+    (if (= old_n 0) (return 0))
+    (while (< i depth)
+      (if (!= (bit-and (ptr-load-u32 es (+ (shl i 3) 2)) 255) 1) (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; `chrome:*` role -> id (bits 0..7: 1 root .. 11 heart_burst, 0 unknown) | traits: 0x100 owns background,
+;; 0x200 owns border, 0x400 tinted (tab/chip active), 0x800 never clips, 0x1000 tap pop.
+(def am_uikit_s_chrome_bits ((r (slice u8))) -> i64
+  (let ((n i64 (len r)) (w0 i64 0) (w1 i64 0) (i i64 7))
+    (if (or (slice-null? r) (< n 8) (> n 23)) (return 0))
+    (if (not (and (= (at r 0) 99) (= (at r 1) 104) (= (at r 2) 114) (= (at r 3) 111)
+                  (= (at r 4) 109) (= (at r 5) 101) (= (at r 6) 58)))
+      (return 0))
+    (while (< i n)
+      (if (< i 15)
+        (set! w0 (bit-or w0 (shl (at r i) (shl (- i 7) 3))))
+        (set! w1 (bit-or w1 (shl (at r i) (shl (- i 15) 3)))))
+      (set! i (+ i 1)))
+    (let ((sl i64 (- n 7)))
+      ;; Suffix words are little-endian ASCII ("root" = 0x746f6f72, ...).
+      (if (and (= sl 4) (= w0 1953460082)) (return 2049))
+      (if (and (= sl 3) (= w0 7758190)) (return 2306))
+      (if (and (= sl 6) (= w0 125762588008820)) (return 2307))
+      (if (and (= sl 10) (= w0 7597677520835669095) (= w1 27756)) (return 772))
+      (if (and (= sl 10) (= w0 7598807741144129908) (= w1 25974)) (return 5381))
+      (if (and (= sl 4) (= w0 1885956195)) (return 4870))
+      (if (and (= sl 11) (= w0 8386653993629739107) (= w1 6649449)) (return 5895))
+      (if (and (= sl 10) (= w0 7088505763294110561) (= w1 28276)) (return 4360))
+      (if (and (= sl 3) (= w0 6447462)) (return 4361))
+      (if (and (= sl 4) (= w0 1685217635)) (return 522))
+      (if (and (= sl 11) (= w0 8458428003895043432) (= w1 7631730)) (return 11))
+      (return 0))))
+
+;; AMEF record cursor: cur[5] = {in/out pos, eid, payload pos, service len, payload len}; record = u32 eid, u8 kind,
+;; u8 pad, u16 plen (LE). Returns 1 for AM_EFF_NATIVE (6) with a "svc\nbody" LF, 0 skip, -1 end/truncated.
+(def am_uikit_s_amef_next ((b (slice u8)) (cur (ptr i64 mut))) -> i64
+  (if (or (slice-null? b) (ptr-null? cur)) (return -1))
+  (let ((n i64 (len b)) (pos i64 (ptr-load-i64 cur 0)) (lf i64 0))
+    (if (or (< pos 0) (> pos n) (> 8 (- n pos))) (return -1))
+    (let* ((eid i64 (bit-or (bit-or (at b pos) (shl (at b (+ pos 1)) 8))
+                            (bit-or (shl (at b (+ pos 2)) 16) (shl (at b (+ pos 3)) 24))))
+           (kind i64 (at b (+ pos 4)))
+           (plen i64 (bit-or (at b (+ pos 6)) (shl (at b (+ pos 7)) 8)))
+           (p i64 (+ pos 8)))
+      (if (> plen (- n p)) (return -1))
+      (ptr-put-i64! cur 0 (+ p plen))
+      (ptr-put-i64! cur 1 eid)
+      (ptr-put-i64! cur 2 p)
+      (ptr-put-i64! cur 4 plen)
+      (if (!= kind 6) (return 0))
+      (while (and (< lf plen) (!= (at b (+ p lf)) 10)) (set! lf (+ lf 1)))
+      (ptr-put-i64! cur 3 lf)
+      (return (if (< lf plen) 1 0)))))
+
+;; ui_measure result: clamp h to line_h * max_lines (when max_lines != 0), then Q4(ceil(.)) with the same saturating
+;; llround as am_uikit_s_q4; width is min(max_w, .). Returns (u32 w << 32) | u32 h, the measure-cache encoding.
+(def am_uikit_s_measure_pack ((w f64) (h f64) (line_h f64) (max_lines i64) (max_w i64)) -> i64
+  (let ((cap f64 (f64* line_h (i64->f64 max_lines)))
+        (v f64 w)
+        (k i64 0)
+        (rw i64 0)
+        (rh i64 0))
+    (while (< k 2)
+      (if (= k 1) (set! v (if (and (!= max_lines 0) (= (f64-gt h cap) 1)) cap h)))
+      (let ((c f64 v)
+            (q i64 0))
+        (if (and (= (f64-eq (f64- v v) 0.0) 1) (= (f64-lt (f64-abs v) 4503599627370496.0) 1))
+          (let ((tf f64 (i64->f64 (f64->i64 v))))
+            (set! c (if (= (f64-gt v tf) 1) (f64+ tf 1.0) tf))))
+        (let ((u f64 (f64* c 16.0)))
+          (if (= (f64-ge u 2147483647.0) 1) (set! q 2147483647))
+          (if (= (f64-le u -2147483648.0) 1) (set! q -2147483648))
+          (if (and (= (f64-lt u 2147483647.0) 1) (= (f64-gt u -2147483648.0) 1))
+            (let* ((ti i64 (f64->i64 u))
+                   (fr f64 (f64- u (i64->f64 ti))))
+              (set! q
+                (cond
+                  ((= (f64-ge fr 0.5) 1) (+ ti 1))
+                  ((= (f64-le fr -0.5) 1) (- ti 1))
+                  (t ti))))))
+        (if (= k 0) (set! rw (if (< max_w q) max_w q)) (set! rh q)))
+      (set! k (+ k 1)))
+    (return (bit-or (shl (bit-and rw 4294967295) 32) (bit-and rh 4294967295)))))
+
+;; Bundled `photo_<1..9 ASCII digits>` asset key -> value | digits << 32 | zero_padded << 40, else -1.
+(def am_uikit_s_photo_key ((k (slice u8))) -> i64
+  (let ((n i64 (len k)) (v i64 0) (i i64 6))
+    (if (or (slice-null? k) (< n 7) (> n 15)) (return -1))
+    (if (not (and (= (at k 0) 112) (= (at k 1) 104) (= (at k 2) 111) (= (at k 3) 116)
+                  (= (at k 4) 111) (= (at k 5) 95)))
+      (return -1))
+    (while (< i n)
+      (let ((c i64 (at k i)))
+        (if (or (< c 48) (> c 57)) (return -1))
+        (set! v (+ (* v 10) (- c 48))))
+      (set! i (+ i 1)))
+    (return (bit-or (bit-or v (shl (- n 6) 32)) (if (and (>= n 8) (= (at k 6) 48)) 1099511627776 0)))))
