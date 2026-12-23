@@ -1325,19 +1325,32 @@
                                               (fx* ti (fx* 2 half)) 0 inv-v half n)))
         (rope-pack-tokens pos-iv out2 (fx+ ti 1) total inv-v half n))))
 
-  ;; Fills lanes [di, half) of one token row starting at base (single sincos per lane, zero RAW reloads).
+  ;; Cold single-lane Payne-Hanek fallback for rope-pack-lanes on large/near-multiple angles.
+  (def- rope-pack-lane-cold ((pos f64) (out !f32-vec) (base i64) (di i64) (inv-v f64-vec)
+                              (half i64) (n i64) (angle f64)) -> !f32-vec
+    (let* ((lo (fx+ base di)) (hi (fx+ lo half))
+           (c0 (mp/cos angle)) (s0 (mp/sin angle))
+           ((o1 !f32-vec) (put out lo c0))
+           ((o2 !f32-vec) (put o1 hi c0))
+           ((o3 !f32-vec) (put o2 (fx+ n hi) s0))
+           ((o4 !f32-vec) (put o3 (fx+ n lo) (f64* -1.0 s0))))
+      (rope-pack-lanes pos o4 base (fx+ di 1) inv-v half n)))
+
+  ;; @opt-hot
+  ;; Fills lanes [di, half) of one token row starting at base (single inline sincos per lane, zero PWF kills).
   (def- rope-pack-lanes ((pos f64) (out !f32-vec) (base i64) (di i64) (inv-v f64-vec)
                          (half i64) (n i64)) -> !f32-vec
     (if (fx>= di half) out
       (let ((angle (f64* pos (f64-vec-ref inv-v di)))
             (lo (fx+ base di)))
-        (mp/with-sincos-m c0 s0 angle
+        (mp/with-sincos-fast-m c0 s0 angle
           (let* ((hi (fx+ lo half))
                  ((o1 !f32-vec) (put out lo c0))
                  ((o2 !f32-vec) (put o1 hi c0))
                  ((o3 !f32-vec) (put o2 (fx+ n hi) s0))
                  ((o4 !f32-vec) (put o3 (fx+ n lo) (f64* -1.0 s0))))
-            (rope-pack-lanes pos o4 base (fx+ di 1) inv-v half n))))))
+            (rope-pack-lanes pos o4 base (fx+ di 1) inv-v half n))
+          (rope-pack-lane-cold pos out base di inv-v half n angle)))))
 
   ;; Builds the packed RoPE table for pos-ids over the per-lane inverse frequencies inv.
   (def rope-packed-for ((inv (list f64)) (hd i64) (pos-ids (list i64)) (total i64)) -> f32-vec
