@@ -2,9 +2,9 @@
 
 (module net_test_helpers
   (import result :as res)
-  (import hpack :as hp)
-  (import http2 :as h2)
-  (import http2_frame :as fr)
+  (import http.hpack :as hp)
+  (import http.http2 :as h2)
+  (import http.http2_frame :as fr)
   (export rep rep-str byte-string append-failure Tally make-tally tally-n tally-fails ck join-fails
           assert-true assert-false assert-equal err-contains? frames-of goaway-code goaway-in
           rst-code rst-in conn-err conn-code? conn-clean? feed-conn feed-out blk get-req hdrs srv-with srv0)

@@ -3,7 +3,7 @@
 (import query.graph :as g)
 (import uri :as u)
 (import cidr :as c)
-(import mime :as m)
+(import http.mime :as m)
 (import cron :as cron)
 
 ;; Reject a failed benchmark record instead of skipping it.

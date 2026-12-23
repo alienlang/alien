@@ -1,4 +1,4 @@
-;;; lib/http2_fields.aln -- RFC 9113 Section 8 HTTP/2 field validation for http2
+;;; lib/http/http2_fields.aln -- RFC 9113 Section 8 HTTP/2 field validation for http2
 ;;;
 ;;; Pure (`--caps none --strict-types`). Validates decoded header lists of requests, responses and trailers:
 ;;; pseudo-header fields (only the defined ones, each at most once, all before regular fields, :protocol only with
@@ -13,13 +13,13 @@
 ;;; agrees with :authority, and Content-Length (digits only, duplicates must agree). Every check returns an error
 ;;; message ("" when valid) and never raises.
 
-(module http2_fields
+(module http.http2_fields
   (export h2-field-name-valid h2-field-value-valid h2-validate-request h2-validate-response h2-validate-trailers
           h2-validate-fields)
 
-  (import hpack :as hp)
+  (import http.hpack :as hp)
   (import common_util :as _cu)
-  (import http1_lex :as h1x)
+  (import http.http1_lex :as h1x)
 
   ;; True for an RFC 9110 tchar that is not an uppercase letter, via two compact bitmasks (33..63 and 94..126).
   (def- name-byte-ok ((b i64)) -> bool

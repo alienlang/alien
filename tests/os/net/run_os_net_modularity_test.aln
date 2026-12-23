@@ -312,8 +312,8 @@
     ("os.net_l2l3" ("os.net_abi" "os.net_access" "result"))
     ("os.net_client" ("os.net_abi" "result"))
     ("os.net_flow" ("os.net_abi" "os.net_access" "os.net_core_state" "os.net_core" "os.net_url" "crypto_hash" "result"))
-    ("os.net_http1_codec" ("os.net_abi" "os.net_url" "http1" "result"))
-    ("os.net_http1" ("os.net_abi" "http1" "os.net_http1_codec" "os.net_core_state" "os.net_core" "os.net_core_pipe" "os.net_url" "os.net_access" "result"))
+    ("os.net_http1_codec" ("os.net_abi" "os.net_url" "http.http1" "result"))
+    ("os.net_http1" ("os.net_abi" "http.http1" "os.net_http1_codec" "os.net_core_state" "os.net_core" "os.net_core_pipe" "os.net_url" "os.net_access" "result"))
     ("os.net_entropy_host" ("crypto_secret" "result"))
     ("os.net_tls_host" ("os.net_abi" "acr_tls" "acr_tls_asn1" "acr_net" "crypto_hash" "pem" "os.net_entropy_host" "result"))
     ("os.net_host_state" ("os.access" "os.net_abi" "os.net_profiles" "os.net_core_state" "os.net_core_pipe" "os.net_http1" "os.net_flow" "os.net_tls_host" "os.net_quic_v1" "os.fs_store" "os.fs_core" "result"))
@@ -858,7 +858,7 @@
                             "os.net_core_state" "os.net_core_t1" "os.net_core_v2" "os.net_entropy_hal"
                             "os.net_hal_link" "os.net_l2l3" "os.net_native_core" "os.net_profiles"
                             "os.net_profiles_v5" "os.net_url" "os.sys" "result" "str"))
-         (t1-tls-base (list "http1" "http1_lex" "os.access" "os.access_profiles" "os.dev_access"
+         (t1-tls-base (list "http.http1" "http.http1_lex" "os.access" "os.access_profiles" "os.dev_access"
                             "os.fs_core" "os.fs_log" "os.fs_sim" "os.fs_store" "os.fs_wire" "os.hal_core"
                             "os.hal_types" "os.net_abi" "os.net_access" "os.net_core" "os.net_core_ifc"
                             "os.net_core_pipe" "os.net_core_route" "os.net_core_state" "os.net_core_t1"

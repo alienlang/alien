@@ -19,7 +19,7 @@ tar -xf "$ORACLE_TAR" -C "$ORACLE_DIR"
 PATH="$PWD/build:$PATH" ./bench/graphnet/run.aln 0 "$scratch" "$ORACLE_DIR/lib" 9
 ```
 
-`run.aln` is the benchmark driver. Both Alien arms use the same `-O2` compiler, strict types, source driver and runtime; only the library import root differs. The driver imports `query.graph`; for a pre-reorg flat `BASE_LIB_DIR` (with `graph.aln` but no `query/graph.aln`), `run.aln` builds the `alien-before` arm from a scratch copy of the driver whose only change is `(import graph` in place of `(import query.graph`. A `BASE_LIB_DIR` holding both layouts or neither is rejected with exit 1 before anything is built. The driver uses I/O to load fixtures and write verification bytes. The five libraries also have separate `--caps none --strict-types` package gates. Rival baselines are C (`-O3`, libc), Rust (`-O`, std), Go (Go 1.24+, std), Node (`URL`/`net.isIP` with fixture-grammar adapters), and CPython (`urllib.parse`, `ipaddress`, `email`). The Node and Python executables can be overridden with `GRAPHNET_NODE` and `GRAPHNET_PYTHON`.
+`run.aln` is the benchmark driver. Both Alien arms use the same `-O2` compiler, strict types, source driver and runtime; only the library import root differs. The driver imports `query.graph` and `http.mime`. For a `BASE_LIB_DIR` that holds either module flat (`graph.aln` before Wave 3P, `mime.aln` before Wave 3R, so a mixed tree with nested `query/graph.aln` and flat `mime.aln` is supported), `run.aln` builds the `alien-before` arm from a scratch copy of the driver whose only changes are `(import graph` in place of `(import query.graph` and `(import mime` in place of `(import http.mime`, each only for the module that is flat. A `BASE_LIB_DIR` holding both layouts or neither of either module, a `query/` or `http/` that is a symlink or not a directory, or a module entry that is a symlink or not a regular file is rejected with exit 1 before anything is built. The driver uses I/O to load fixtures and write verification bytes. The five libraries also have separate `--caps none --strict-types` package gates. Rival baselines are C (`-O3`, libc), Rust (`-O`, std), Go (Go 1.24+, std), Node (`URL`/`net.isIP` with fixture-grammar adapters), and CPython (`urllib.parse`, `ipaddress`, `email`). The Node and Python executables can be overridden with `GRAPHNET_NODE` and `GRAPHNET_PYTHON`.
 
 Each workload pins both input and complete canonical output SHA-256. An arm producing a different digest, missing a timing field, or exiting nonzero fails the run. Only after verification does the runner take at least nine serial rounds, each with a rotated arm order on the same `taskset` CPU. The measurement includes process startup, loading the common fixture, the computation, and constructing the canonical output, but not compilation, fixture generation, hashing, or writing the output file. The measured invocation checks output length and one byte; it does not replace full digest verification. The wait4 adapter records wall, user+system CPU, and maximum RSS. The separate `ALLOC_BYTES` run records cumulative Alien managed allocations, not peak memory or a comparable metric for other runtimes. All samples and uptime snapshots are written to `results.json` in the new run directory.
 
@@ -128,64 +128,78 @@ The profiles identify remaining work in boxed graph construction/GC, heap and re
 
 `diff.aln` generates 1,200 cases for each library plus 12 large, signed and tie-heavy MST cases. It compares full public results where order is observable, including parents, SCC IDs, forest edges, residual edge flows, and exact Result errors. URI cases mix non-ASCII bytes, malformed escapes and authority spellings. CIDR cases cover dotted and compressed address forms, prefix errors, lookup and deletion. MIME cases exercise byte values at different word offsets and truncated delimiters. Cron cases include both directions, calendar boundaries, invalid schedules, and RRULE `BYSETPOS`.
 
-The following uses the same `scratch` and untouched `$ORACLE_DIR/lib` from above:
+The following uses the same `scratch` and untouched `$ORACLE_DIR/lib` from above. A pre-reorg flat oracle (`graph.aln` before Wave 3P, `mime.aln` before Wave 3R) gets the same source with the flat `(import graph` or `(import mime` spelling. An oracle with both or neither layout of either module, a package directory (`query/`, `http/`) that is a symlink or not a directory, or a module entry that is a symlink or not a regular file is rejected before anything is built. `diff.aln` renders every graph and MIME result through public accessors, so its output carries no module-qualified record tag and both outputs are compared byte for byte with no rewriting. The private work directory is removed on exit:
 
 ```sh
-set -eu
-oracle="$ORACLE_DIR/lib"
-want="expected exactly one of query/graph.aln (nested) or graph.aln (flat)"
-if [ -f "$oracle/query/graph.aln" ] && [ -f "$oracle/graph.aln" ]; then
-  echo "graphnet: $oracle: $want; found both" >&2
-  exit 1
-elif [ -f "$oracle/query/graph.aln" ]; then
-  baseline_src=bench/graphnet/diff.aln
-elif [ -f "$oracle/graph.aln" ]; then
-  # Pre-reorg flat oracle: same source with the flat graph import.
-  mkdir -p "$scratch/flat-src"
-  sed 's/(import query\.graph /(import graph /' bench/graphnet/diff.aln > "$scratch/flat-src/diff.aln"
-  if cmp -s bench/graphnet/diff.aln "$scratch/flat-src/diff.aln"; then
-    echo "graphnet: flat import rewrite changed nothing in bench/graphnet/diff.aln" >&2
-    exit 1
-  fi
-  baseline_src="$scratch/flat-src/diff.aln"
-else
-  echo "graphnet: $oracle: $want; found neither" >&2
-  exit 1
-fi
-for mode in o1 o2 a64; do
-  opt=-O2; target=x86-64-linux
-  case "$mode" in o1) opt=-O1;; a64) target=aarch64-linux;; esac
-  for side in baseline candidate; do
-    lib=lib; src=bench/graphnet/diff.aln
-    if [ "$side" = baseline ]; then lib="$oracle"; src="$baseline_src"; fi
-    build/alien "$opt" --target "$target" --lib-dir "$lib" --strict-types --caps fs \
-      --file "$src" --bin "$scratch/$side-$mode"
+( set -eu
+  oracle="$ORACLE_DIR/lib"
+  d=$(mktemp -d "$scratch/diff.XXXXXXXX")
+  trap 'rm -rf -- "$d"' EXIT
+  mkdir "$d/src"
+  cp bench/graphnet/diff.aln "$d/src/diff.aln"
+  for pm in query.graph http.mime; do
+    pkg=${pm%%.*}; mod=${pm#*.}
+    want="expected exactly one of $pkg/$mod.aln (nested) or $mod.aln (flat)"
+    if [ -L "$oracle/$pkg" ] || { [ -e "$oracle/$pkg" ] && [ ! -d "$oracle/$pkg" ]; }; then
+      echo "graphnet: $oracle/$pkg: not a real directory" >&2
+      exit 1
+    fi
+    for f in "$oracle/$pkg/$mod.aln" "$oracle/$mod.aln"; do
+      if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
+        echo "graphnet: $f: not a regular file" >&2
+        exit 1
+      fi
+    done
+    if [ -f "$oracle/$pkg/$mod.aln" ] && [ -f "$oracle/$mod.aln" ]; then
+      echo "graphnet: $oracle: $want; found both" >&2
+      exit 1
+    elif [ -f "$oracle/$pkg/$mod.aln" ]; then
+      :
+    elif [ -f "$oracle/$mod.aln" ]; then
+      sed "s/(import $pkg\\.$mod /(import $mod /" "$d/src/diff.aln" > "$d/src/diff.tmp"
+      if cmp -s "$d/src/diff.aln" "$d/src/diff.tmp"; then
+        echo "graphnet: flat $mod import rewrite changed nothing in bench/graphnet/diff.aln" >&2
+        exit 1
+      fi
+      mv "$d/src/diff.tmp" "$d/src/diff.aln"
+    else
+      echo "graphnet: $oracle: $want; found neither" >&2
+      exit 1
+    fi
   done
-done
-for mode in o1 o2 gc64k a64; do
-  if [ "$mode" = a64 ] && ! command -v qemu-aarch64 >/dev/null; then
-    printf '%s\n' '[SKIP] AArch64 differential: qemu-aarch64 not found'
-    continue
-  fi
-  for side in baseline candidate; do
-    for work in graph uri cidr mime cron; do
-      bin="$scratch/$side-$mode"
-      case "$mode" in
-        gc64k) set -- "$scratch/$side-o2" --gc-size 65536;;
-        a64) set -- qemu-aarch64 "$bin";;
-        *) set -- "$bin";;
-      esac
-      "$@" --call write-cases --args "(\"$work\" \"$scratch/$side-$mode.$work\")"
-      n=1200
-      if [ "$work" = graph ]; then n=1212; fi
-      test "$(wc -l < "$scratch/$side-$mode.$work")" -eq "$n"
-      # graph moved to lib/query/, which renamed its record tags; compare under the flat tag name.
-      sed -i 's#__struct_query\.graph/#__struct_graph/#g' "$scratch/$side-$mode.$work"
+  for mode in o1 o2 a64; do
+    opt=-O2; target=x86-64-linux
+    case "$mode" in o1) opt=-O1;; a64) target=aarch64-linux;; esac
+    for side in baseline candidate; do
+      lib=lib; src=bench/graphnet/diff.aln
+      if [ "$side" = baseline ]; then lib="$oracle"; src="$d/src/diff.aln"; fi
+      build/alien "$opt" --target "$target" --lib-dir "$lib" --strict-types --caps fs \
+        --file "$src" --bin "$d/$side-$mode"
     done
   done
-  for work in graph uri cidr mime cron; do
-    cmp "$scratch/baseline-o1.$work" "$scratch/baseline-$mode.$work"
-    cmp "$scratch/baseline-$mode.$work" "$scratch/candidate-$mode.$work"
+  for mode in o1 o2 gc64k a64; do
+    if [ "$mode" = a64 ] && ! command -v qemu-aarch64 >/dev/null; then
+      printf '%s\n' '[SKIP] AArch64 differential: qemu-aarch64 not found'
+      continue
+    fi
+    for side in baseline candidate; do
+      for work in graph uri cidr mime cron; do
+        bin="$d/$side-$mode"
+        case "$mode" in
+          gc64k) set -- "$d/$side-o2" --gc-size 65536;;
+          a64) set -- qemu-aarch64 "$bin";;
+          *) set -- "$bin";;
+        esac
+        "$@" --call write-cases --args "(\"$work\" \"$d/$side-$mode.$work\")"
+        n=1200
+        if [ "$work" = graph ]; then n=1212; fi
+        test "$(wc -l < "$d/$side-$mode.$work")" -eq "$n"
+      done
+    done
+    for work in graph uri cidr mime cron; do
+      cmp "$d/baseline-o1.$work" "$d/baseline-$mode.$work"
+      cmp "$d/baseline-$mode.$work" "$d/candidate-$mode.$work"
+    done
   done
-done
+)
 ```

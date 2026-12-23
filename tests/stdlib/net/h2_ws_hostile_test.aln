@@ -19,10 +19,10 @@
 ;;;        (built binary: --call main -- [mutants [seed]]; default 100,000 mutants)
 
 (import result :as res)
-(import hpack_huff :as hf)
-(import hpack :as hp)
-(import http2 :as h2)
-(import http2_frame :as fr)
+(import http.hpack_huff :as hf)
+(import http.hpack :as hp)
+(import http.http2 :as h2)
+(import http.http2_frame :as fr)
 (import websocket :as ws)
 
 ;; ---------------------------------------------------------------------------

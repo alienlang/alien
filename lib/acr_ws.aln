@@ -19,7 +19,7 @@
   (import acr_supervisor :as sup)
   (import acr_tls :as tls)
   (import acr_ws_wire :as wire)
-  (import http1_lex :as h1x)
+  (import http.http1_lex :as h1x)
 
   ;; Configuration options for WebSocket servers, upgrades, and clients.
   (struct WsOpts (max-frame-bytes i64) (read-timeout-ms i64) (write-timeout-ms i64) (accept-poll-ms i64))

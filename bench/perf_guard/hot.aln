@@ -7,7 +7,7 @@
 ;;; changing one changes its instruction budget, so edit them only together with bench/perf_guard/budgets.json.
 
 (import json :as j)
-(import hpack :as hp)
+(import http.hpack :as hp)
 (import result :as r)
 (import str :as s)
 

@@ -10,7 +10,7 @@
 ;;;   7. F7 OpenAI n > 1 multi-choice accumulation (openai-state-choice, openai-state-choices)
 ;;;   8. A2 bounded-memory chunk streaming (4,096 x 1 KiB events) & A5 sse-flush on chunk state
 
-(import sse :as sse)
+(import http.sse :as sse)
 (import net_test_helpers :as th)
 
 ;; Assertion & byte-construction helpers
