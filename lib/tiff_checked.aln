@@ -1,0 +1,1021 @@
+;;; Pure, zero-alloc, strictly bounded linear O(n) TIFF 6.0 & EXIF IFD
+;;; Cycle-Free Hardened Checked Codec and Canonical Baseline TIFF 6.0 LE
+;;; Single-Strip Encoder (`--caps none --strict-types`, ZERO imports,
+;;; 100% tail-recursive, Wasm32 `--wasm-no-tail-call` safe).
+;;; Framing limits: BitsPerSample 1..64 (including float64 and uint64 widths),
+;;; SamplesPerPixel 1..16. The pixel cap applies to the image and each full tile.
+;;; Flag 16 also requires RGB's first three depths to be 8, a ColorMap for
+;;; palette images, and one bit per sample for CCITT 1D. No payload decoding.
+;;; Error codes (-1..-12, 0 = valid):
+;;;   -1  invalid flags, caps (<= 0), bounds, or short meta (< 139 slots -> -1)
+;;;   -2  truncated (< 8 B) or invalid TIFF byte-order/magic (not II+42 or MM+42)
+;;;   -3  invalid, word-misaligned (odd, TIFF 6.0 Sec 2), or OOB main IFD offset,
+;;;       truncated main IFD table, or odd/word-misaligned Exif SubIFD offset
+;;;   -4  IFD/entry cap exceeded (main or Exif SubIFD), empty main IFD (count == 0),
+;;;       or > 64 intervals without flag 1
+;;;   -5  IFD/Exif cycle, self-loop, global pairwise overlap, directory byte-budget
+;;;       exceeded, or non-ascending IFD (flag 1)
+;;;   -6  unsorted tag ID (flag 2) or duplicate tag ID (with flag 2 ON: 100% global
+;;;       tag uniqueness in main IFDs & Exif SubIFDs; with flag 2 OFF: rejects adjacent
+;;;       duplicates and duplicate tracked/core/tile/PlanarConfiguration/ExifVersion tags)
+;;;   -7  invalid TIFF field type (not 1..12), count == 0, size overflow, or OOB external
+;;;       value offset (in main IFDs and Exif SubIFDs)
+;;;   -8  invalid image geometry, pixel bomb (> max-pixels), bad Compression/BPS/SPP/
+;;;       Photometric/PlanarConfiguration/TileWidth/TileLength (incl. non-multiple-of-16
+;;;       tile dims), forbidden compression (flag 4), or BPS count != effective SPP
+;;;       (omitted SamplesPerPixel defaults to 1 per TIFF 6.0 Sec 8)
+;;;   -9  missing baseline tags on IFD0 (flag 16: requires ImageWidth/ImageLength/
+;;;       Photometric + either strips or tiles; omitted Compression defaults to 1),
+;;;       non-baseline Compression under flag 16 (allowlist: 1, 2, 32773),
+;;;       PlanarConfiguration=2 under flag 16, mixed strip+tile or incomplete tile tags,
+;;;       complete tile tags without ImageWidth or ImageLength (even without flag 16),
+;;;       missing ExifIFD (flag 8), or malformed ExifIFD pointer/OOB/empty/truncated/
+;;;       non-zero next_ifd (enforced even without flag 8 when tag 0x8769 is present)
+;;;  -10  strip or tile framing error (count mismatch, wrong RowsPerStrip strip count
+;;;       under flag 16, wrong Section 15 tile count, OOB span, cumulative max-strip-bytes
+;;;       budget exceeded, cumulative segment count > avail, or truncated uncompressed
+;;;       per-strip / per-tile row-padded data under flag 16)
+;;;  -11  circular Exif SubIFD (0x8769 inside sub-IFD) or invalid ExifVersion type/count
+;;;  -12  encoder destination buffer too small (leaves dst untouched)
+;;; Flags (0..31):
+;;;   1=REQUIRE-ASCENDING-IFDS, 2=REQUIRE-SORTED-TAGS, 4=FORBID-COMPRESSION,
+;;;   8=REQUIRE-EXIF-SUBIFD, 16=REQUIRE-BASELINE-IMAGE.
+;;; Meta `!i64-vec` (len 139 = 10 metadata + 64 tracked (start, end) intervals + 1 internal scratch):
+;;;   [0]=rc, [1]=endian (1=LE, 2=BE), [2]=ifd_count, [3]=total_entries, [4]=width,
+;;;   [5]=height, [6]=compression, [7]=total_segment_count, [8]=total_segment_bytes,
+;;;   [9]=has_exif_subifd, [10..138)=visited (start, end) interval pairs (cleared on every call),
+;;;   [138]=internal Exif end scratch (cleared to -1 before return).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module tiff_checked
+  (export TIFF-MAX-TRACKED-IFDS TIFF-META-LEN
+          tiff-flags-valid? tiff-has-magic?
+          tiff-meta-new tiff-meta-rc
+          tiff-validate-into tiff-validate tiff-valid?
+          tiff-encode-baseline-le-size tiff-encode-baseline-le-check tiff-encode-baseline-le-into
+          tiff-err-msg)
+
+  ;; 1. Constants, Overflow-Free Bounds, Safe Access, Endian Readers & 139-Slot Metadata
+
+  ;; Maximum number of visited (start, end) IFD/Exif intervals tracked in `meta[10..138)`.
+  (def TIFF-MAX-TRACKED-IFDS () -> i64 64)
+
+  ;; Required `!i64-vec` length for `tiff-validate-into` (`10` metadata + `64 * 2` intervals + `1` scratch).
+  (def TIFF-META-LEN () -> i64 139)
+
+  ;; True when `[pos, end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; True when `[pos, pos + k)` fits inside a buffer of length `n` without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Bounds-checked byte read from `buf[i]`, returning `0` if out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Bounds-checked byte write of `b` (`0..255`) into `out[wp]`.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Bounds-checked `i64` read from `m[i]`, returning `-1` if out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Bounds-checked `i64` write of `v` into `m[i]`.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Read an unsigned 16-bit integer at `buf[off..off+2)` in big-endian (`be`) or little-endian order.
+  (def- read-u16 ((buf &u8-vec) (off i64) (be bool)) -> i64
+    (let ((b0 (get-u8 buf off))
+          (b1 (get-u8 buf (+ off 1))))
+      (if be (+ (* b0 256) b1) (+ b0 (* b1 256)))))
+
+  ;; Read an unsigned 32-bit integer at `buf[off..off+4)` in big-endian (`be`) or little-endian order.
+  (def- read-u32 ((buf &u8-vec) (off i64) (be bool)) -> i64
+    (let ((b0 (get-u8 buf off))
+          (b1 (get-u8 buf (+ off 1)))
+          (b2 (get-u8 buf (+ off 2)))
+          (b3 (get-u8 buf (+ off 3))))
+      (if be
+        (+ (+ (+ (* b0 16777216) (* b1 65536)) (* b2 256)) b3)
+        (+ (+ (+ b0 (* b1 256)) (* b2 65536)) (* b3 16777216)))))
+
+  ;; Write the low 16 bits of `v` into `dst[p..p+2)` in little-endian order.
+  (def- put-le16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255)))
+
+  ;; Write the low 32 bits of `v` into `dst[p..p+4)` in little-endian order.
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255))
+        (+ p 2) (fxand (fxshr v 16) 255))
+      (+ p 3) (fxand (fxshr v 24) 255)))
+
+  ;; True when `flags` only sets known bits `0..4` (`0 <= flags <= 31`).
+  (def tiff-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; True when single flag bit `bit` (`1`, `2`, `4`, `8`, or `16`) is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 139-slot `!i64-vec` metadata + interval-tracking buffer.
+  (def tiff-meta-new () -> !i64-vec
+    (i64-vec-make 139 -1))
+
+  ;; Read status code from `meta[0]` without consuming `meta` (`-1` if `< 139` slots).
+  (def tiff-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 139) -1 (get-i64 meta 0)))
+
+  ;; Populate all 10 public summary metadata slots `meta[0..9]` in place.
+  (def- meta-write ((meta !i64-vec) (rc i64) (endian i64) (ifds i64) (entries i64)
+                    (w i64) (h i64) (comp i64) (segs i64) (sbytes i64) (exif i64)) -> !i64-vec
+    (put-i64
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 meta 0 rc) 1 endian) 2 ifds)
+                  3 entries)
+                4 w)
+              5 h)
+            6 comp)
+          7 segs)
+        8 sbytes)
+      9 exif))
+
+  ;; Tail-recursively overwrite `rem` consecutive slots starting at `meta[i]` with `-1`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) meta (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1))))
+
+  ;; Clear all slots of an undersized (`< 139`) metadata buffer to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (clear-short-meta-loop meta 0 n)))
+
+  ;; Clear all 64 visited-interval pairs `meta[10..138)` and private scratch `meta[138]` to `-1`.
+  (def- clear-meta-intervals ((meta !i64-vec)) -> !i64-vec
+    (clear-short-meta-loop meta 10 129))
+
+  ;; Write error code `rc` into slot `0` and clear metadata `[1..10)` and intervals `[10..139)` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (rc i64)) -> !i64-vec
+    (clear-meta-intervals (meta-write meta rc -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+
+  ;; 2. TIFF 6.0 Header, Field Types, Geometry & Global Pairwise Interval Disjointness
+
+  ;; True when `buf[pos..pos+4)` is little-endian TIFF 6.0 magic (`"II"` + version 42).
+  (def- is-tiff-le? ((buf &u8-vec) (pos i64)) -> bool
+    (and (= (get-u8 buf pos) 73)
+         (= (get-u8 buf (+ pos 1)) 73)
+         (= (read-u16 buf (+ pos 2) nil) 42)))
+
+  ;; True when `buf[pos..pos+4)` is big-endian TIFF 6.0 magic (`"MM"` + version 42).
+  (def- is-tiff-be? ((buf &u8-vec) (pos i64)) -> bool
+    (and (= (get-u8 buf pos) 77)
+         (= (get-u8 buf (+ pos 1)) 77)
+         (= (read-u16 buf (+ pos 2) t) 42)))
+
+  ;; True when `buf[pos..end)` has at least 8 bytes and starts with valid TIFF 6.0 LE or BE magic.
+  (def tiff-has-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (>= (- end pos) 8)
+         (or (is-tiff-le? buf pos) (is-tiff-be? buf pos))))
+
+  ;; Byte size for standard TIFF 6.0 field types 1..12 (0 for unknown/invalid type).
+  (def- type-byte-size ((ty i64)) -> i64
+    (case ty
+      (1 1)
+      (2 1)
+      (3 2)
+      (4 4)
+      (5 8)
+      (6 1)
+      (7 1)
+      (8 2)
+      (9 4)
+      (10 8)
+      (11 4)
+      (12 8)
+      (else 0)))
+
+  ;; True when half-open intervals `[a0, a1)` and `[b0, b1)` share at least one byte.
+  (def- ranges-overlap? ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> bool
+    (and (< a0 b1) (< b0 a1)))
+
+  ;; Check `[new-s, new-e)` against `rem` previously recorded intervals in `meta[10 + 2*i ..]`.
+  (def- intervals-disjoint-loop ((meta &i64-vec) (new-s i64) (new-e i64) (i i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      t
+      (let ((old-s (get-i64 meta (+ 10 (* i 2))))
+            (old-e (get-i64 meta (+ 11 (* i 2)))))
+        (if (ranges-overlap? new-s new-e old-s old-e)
+          nil
+          (intervals-disjoint-loop meta new-s new-e (+ i 1) (- rem 1))))))
+
+  ;; Record `[s, e)` into `meta[10 + 2*vis-cnt ..]` when `vis-cnt < 64`.
+  (def- record-interval ((meta !i64-vec) (vis-cnt i64) (s i64) (e i64)) -> !i64-vec
+    (if (and (>= vis-cnt 0) (< vis-cnt 64))
+      (put-i64 (put-i64 meta (+ 10 (* vis-cnt 2)) s) (+ 11 (* vis-cnt 2)) e)
+      meta))
+
+  ;; Verify `[new-s, new-e)` is globally disjoint from all visited main IFDs and Exif SubIFDs.
+  ;; Returns `0` on OK, `-5` on overlap or non-ascending past 64, `-4` on non-ascending > 64 cap.
+  (def- check-interval-visited ((meta &i64-vec) (flags i64) (vis-cnt i64) (max-vis-end i64)
+                                (new-s i64) (new-e i64)) -> i64
+    (cond
+      ((<= vis-cnt 0) 0)
+      ((< vis-cnt 64)
+       (if (intervals-disjoint-loop meta new-s new-e 0 vis-cnt) 0 -5))
+      ((flag-set? flags 1)
+       (if (>= new-s max-vis-end) 0 -5))
+      ((not (intervals-disjoint-loop meta new-s new-e 0 64)) -5)
+      (t -4)))
+
+  ;; Bitmask flag for core, strip, planar, tile, and ExifIFD tags tracked for uniqueness/presence.
+  (def- tracked-tag-bit ((tag i64)) -> i64
+    (case tag
+      (256 1)
+      (257 2)
+      (258 4)
+      (259 8)
+      (262 16)
+      (273 32)
+      (277 64)
+      (278 128)
+      (279 256)
+      (34665 512)
+      (284 1024)
+      (322 2048)
+      (323 4096)
+      (324 8192)
+      (325 16384)
+      (else 0)))
+
+  ;; True when `bit` is non-zero inside `mask`.
+  (def- bit-set? ((mask i64) (bit i64)) -> bool
+    (not (= (fxand mask bit) 0)))
+
+  ;; True for recognized TIFF 6.0 / common extension Compression tag values.
+  (def- compression-valid? ((c i64)) -> bool
+    (or (= c 1) (= c 2) (= c 3) (= c 4) (= c 5) (= c 6) (= c 7) (= c 8) (= c 32773) (= c 32946)))
+
+  ;; True for Baseline TIFF 6.0 Compression allowlist: Uncompressed (1), CCITT 1D (2), PackBits (32773).
+  (def- baseline-compression? ((c i64)) -> bool
+    (or (= c 1) (= c 2) (= c 32773)))
+
+  ;; True for standard TIFF 6.0 PhotometricInterpretation values (`0..10`, excluding undefined `7`).
+  (def- photometric-valid? ((pm i64)) -> bool
+    (and (>= pm 0) (<= pm 10) (not (= pm 7))))
+
+  ;; Read scalar value of a count-1 SHORT (type 3) or LONG (type 4) IFD entry at `p`.
+  (def- read-short-or-long ((buf &u8-vec) (p i64) (ty i64) (be bool)) -> i64
+    (if (= ty 3) (read-u16 buf (+ p 8) be) (read-u32 buf (+ p 8) be)))
+
+  ;; Validate all `rem` 16-bit BitsPerSample values (each in 1..64); returns sum of BPS (> 0) or `-8`.
+  (def- validate-bps-loop ((buf &u8-vec) (val-base i64) (be bool) (i i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      acc
+      (let ((bps (read-u16 buf (+ val-base (* i 2)) be)))
+        (if (or (< bps 1) (> bps 64))
+          -8
+          (validate-bps-loop buf val-base be (+ i 1) (+ acc bps) (- rem 1))))))
+
+  ;; Overflow-safe ceiling division `ceil(a / b)` for positive integers (`0` on non-positive inputs).
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (or (<= a 0) (<= b 0))
+      0
+      (+ (/ (- a 1) b) 1)))
+
+  ;; Effective RowsPerStrip clamped to `h` (omitted tag 278 defaults to `h`, i.e., 1 strip).
+  (def- eff-rows-per-strip ((h i64) (rps i64)) -> i64
+    (if (or (<= rps 0) (> rps h)) h rps))
+
+  ;; Exact TIFF 6.0 byte-aligned scanline width `ceil(w * sum-bps / 8)` overflow-safely (`-1` if invalid).
+  (def- row-bytes ((w i64) (sum-bps i64)) -> i64
+    (if (or (<= w 0) (<= sum-bps 0))
+      -1
+      (let ((q (/ w 8))
+            (r (mod w 8)))
+        (+ (* q sum-bps) (/ (+ (* r sum-bps) 7) 8)))))
+
+  ;; True when `sbytes >= rows * ceil(w * sum-bps / 8)` without intermediate multiplication overflow.
+  (def- strip-bytes-cover-rows? ((w i64) (rows i64) (sum-bps i64) (sbytes i64)) -> bool
+    (if (or (<= w 0) (<= rows 0) (<= sum-bps 0) (< sbytes 0))
+      nil
+      (let ((rb (row-bytes w sum-bps)))
+        (if (<= rb 0) nil (>= (/ sbytes rb) rows)))))
+
+  ;; True when `sbytes >= h * ceil(w * sum-bps / 8)` (exact TIFF 6.0 scanline-padded image coverage).
+  (def- strip-bytes-cover-image? ((w i64) (h i64) (sum-bps i64) (sbytes i64)) -> bool
+    (strip-bytes-cover-rows? w h sum-bps sbytes))
+
+  ;; True when `cnt == tiles-across * tiles-down * planes` without intermediate multiplication overflow.
+  (def- tile-count-matches? ((cnt i64) (tiles-across i64) (tiles-down i64) (planes i64)) -> bool
+    (if (or (<= cnt 0) (<= tiles-across 0) (<= tiles-down 0) (<= planes 0))
+      nil
+      (and (<= tiles-across cnt)
+           (= (mod cnt tiles-across) 0)
+           (let ((q1 (/ cnt tiles-across)))
+             (and (<= tiles-down q1)
+                  (= (mod q1 tiles-down) 0)
+                  (= (/ q1 tiles-down) planes))))))
+
+  ;; Validate external value offset (when count * tsize > 4) against `[8..avail)` overflow-safely.
+  (def- check-entry-value-bounds ((buf &u8-vec) (p i64) (avail i64) (be bool)
+                                  (ty i64) (cnt i64)) -> i64
+    (let ((tsize (type-byte-size ty)))
+      (cond
+        ((or (= tsize 0) (<= cnt 0)) -7)
+        ((<= cnt (/ 4 tsize)) 0)
+        ((> cnt (/ avail tsize)) -7)
+        (t
+         (let ((vbytes (* cnt tsize))
+               (voff (read-u32 buf (+ p 8) be)))
+           (if (or (< voff 8) (> voff (- avail vbytes))) -7 0))))))
+
+  ;; 3. Strip & Section 15 Tile Framing Validators (Row-Padded Coverage & Cumulative O(n) Budgets)
+
+  ;; Read element `i` of an inline or external SHORT (3) or LONG (4) IFD array entry at `pos + ep`.
+  (def- read-array-elem ((buf &u8-vec) (pos i64) (ep i64) (ty i64) (cnt i64) (be bool) (i i64)) -> i64
+    (let ((p (+ pos ep)))
+      (if (= ty 3)
+        (let ((base (if (<= cnt 2) (+ p 8) (+ pos (read-u32 buf (+ p 8) be)))))
+          (read-u16 buf (+ base (* i 2)) be))
+        (let ((base (if (= cnt 1) (+ p 8) (+ pos (read-u32 buf (+ p 8) be)))))
+          (read-u32 buf (+ base (* i 4)) be)))))
+
+  ;; Validate each strip span, cumulative byte budget, and (when `check-uncomp`) per-strip row-padded bytes.
+  (def- validate-strips-loop ((buf &u8-vec) (pos i64) (avail i64) (be bool)
+                              (so-ep i64) (so-ty i64) (sbc-ep i64) (sbc-ty i64) (cnt i64)
+                              (w i64) (sum-bps i64) (erps i64) (rem-rows i64) (check-uncomp bool)
+                              (max-strip-bytes i64) (acc-seg-bytes i64) (i i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      acc
+      (let ((soff (read-array-elem buf pos so-ep so-ty cnt be i))
+            (slen (read-array-elem buf pos sbc-ep sbc-ty cnt be i))
+            (rows-i (if (< rem-rows erps) rem-rows erps)))
+        (cond
+          ((or (< soff 8) (> soff avail) (> slen (- avail soff))) -10)
+          ((> slen (- (- max-strip-bytes acc-seg-bytes) acc)) -10)
+          ((and check-uncomp (not (strip-bytes-cover-rows? w rows-i sum-bps slen))) -10)
+          (t
+           (validate-strips-loop buf pos avail be so-ep so-ty sbc-ep sbc-ty cnt
+                                 w sum-bps erps (- rem-rows rows-i) check-uncomp
+                                 max-strip-bytes acc-seg-bytes (+ i 1) (+ acc slen) (- rem 1)))))))
+
+  ;; Validate StripOffsets/StripByteCounts cardinality, cumulative O(n) budgets, and per-strip coverage.
+  (def- validate-strips ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64) (is-ifd0 bool)
+                         (w i64) (h i64) (comp i64) (sum-bps i64) (rps i64)
+                         (so-ep i64) (sbc-ep i64)
+                         (max-strip-bytes i64) (acc-strips i64) (acc-seg-bytes i64)) -> i64
+    (let* ((so-p (+ pos so-ep))
+           (sbc-p (+ pos sbc-ep))
+           (so-ty (read-u16 buf (+ so-p 2) be))
+           (so-cnt (read-u32 buf (+ so-p 4) be))
+           (sbc-ty (read-u16 buf (+ sbc-p 2) be))
+           (sbc-cnt (read-u32 buf (+ sbc-p 4) be))
+           (check-layout (and (flag-set? flags 16) (or is-ifd0 (and (> w 0) (> h 0)))))
+           (erps (eff-rows-per-strip h rps))
+           (check-uncomp (and check-layout (= comp 1))))
+      (cond
+        ((or (not (= so-cnt sbc-cnt)) (<= so-cnt 0)) -10)
+        ((> so-cnt (- avail acc-strips)) -10)
+        ((and check-layout (not (= so-cnt (ceil-div h erps)))) -10)
+        (t
+         (validate-strips-loop buf pos avail be so-ep so-ty sbc-ep sbc-ty so-cnt
+                               w sum-bps erps h check-uncomp
+                               max-strip-bytes acc-seg-bytes 0 0 so-cnt)))))
+
+  ;; Validate each Section 15 tile span, cumulative byte budget, and (when `check-uncomp`) per-tile bytes.
+  (def- validate-tiles-loop ((buf &u8-vec) (pos i64) (avail i64) (be bool)
+                             (to-ep i64) (to-ty i64) (tbc-ep i64) (tbc-ty i64) (cnt i64)
+                             (tw i64) (tl i64) (sum-bps i64) (check-uncomp bool)
+                             (max-strip-bytes i64) (acc-seg-bytes i64) (i i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      acc
+      (let ((toff (read-array-elem buf pos to-ep to-ty cnt be i))
+            (tlen (read-array-elem buf pos tbc-ep tbc-ty cnt be i)))
+        (cond
+          ((or (< toff 8) (> toff avail) (> tlen (- avail toff))) -10)
+          ((> tlen (- (- max-strip-bytes acc-seg-bytes) acc)) -10)
+          ((and check-uncomp (not (strip-bytes-cover-rows? tw tl sum-bps tlen))) -10)
+          (t
+           (validate-tiles-loop buf pos avail be to-ep to-ty tbc-ep tbc-ty cnt
+                                tw tl sum-bps check-uncomp
+                                max-strip-bytes acc-seg-bytes (+ i 1) (+ acc tlen) (- rem 1)))))))
+
+  ;; Validate TIFF 6.0 Section 15 TileOffsets/TileByteCounts cardinality, spans, budgets, and tile coverage.
+  (def- validate-tiles ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                        (w i64) (h i64) (comp i64) (sum-bps i64) (eff-spp i64) (planar i64)
+                        (tw i64) (tl i64) (to-ep i64) (tbc-ep i64)
+                        (max-strip-bytes i64) (acc-strips i64) (acc-seg-bytes i64)) -> i64
+    (let* ((to-p (+ pos to-ep))
+           (tbc-p (+ pos tbc-ep))
+           (to-ty (read-u16 buf (+ to-p 2) be))
+           (to-cnt (read-u32 buf (+ to-p 4) be))
+           (tbc-ty (read-u16 buf (+ tbc-p 2) be))
+           (tbc-cnt (read-u32 buf (+ tbc-p 4) be))
+           (ta (ceil-div w tw))
+           (td (ceil-div h tl))
+           (planes (if (= planar 2) eff-spp 1))
+           (check-uncomp (and (flag-set? flags 16) (= comp 1))))
+      (cond
+        ((or (not (= to-cnt tbc-cnt)) (<= to-cnt 0)) -10)
+        ((> to-cnt (- avail acc-strips)) -10)
+        ((not (tile-count-matches? to-cnt ta td planes)) -10)
+        (t
+         (validate-tiles-loop buf pos avail be to-ep to-ty tbc-ep tbc-ty to-cnt
+                              tw tl sum-bps check-uncomp
+                              max-strip-bytes acc-seg-bytes 0 0 to-cnt)))))
+
+  ;; 4. Exif SubIFD (0x8769) Validator (Word-Aligned, Global Non-Overlap, Duplicate ExifVersion)
+
+  ;; Validate one Exif SubIFD entry for ordering, duplicate ExifVersion, circular 0x8769, bounds, and type/count.
+  (def- check-exif-subifd-entry ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                                  (ep i64) (prev-tag i64) (seen-ver bool)) -> i64
+    (let* ((p (+ pos ep))
+           (tag (read-u16 buf p be))
+           (ty (read-u16 buf (+ p 2) be))
+           (cnt (read-u32 buf (+ p 4) be)))
+      (cond
+        ((= tag prev-tag) -6)
+        ((and (flag-set? flags 2) (< tag prev-tag)) -6)
+        ((and (= tag 36864) seen-ver) -6)
+        ((= tag 34665) -11)
+        ((< (check-entry-value-bounds buf p avail be ty cnt) 0) -7)
+        ((and (= tag 36864) (or (not (= ty 7)) (not (= cnt 4)))) -11)
+        (t 0))))
+
+  ;; Tail-recursively validate all `rem` entries of an Exif SubIFD starting at `pos + ep`.
+  (def- scan-exif-subifd-loop ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                               (ep i64) (prev-tag i64) (seen-ver bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      0
+      (let ((rc (check-exif-subifd-entry buf pos avail be flags ep prev-tag seen-ver)))
+        (if (< rc 0)
+          rc
+          (let ((tag (read-u16 buf (+ pos ep) be)))
+            (scan-exif-subifd-loop buf pos avail be flags (+ ep 12) tag
+                                   (or seen-ver (= tag 36864)) (- rem 1)))))))
+
+  ;; Validate an Exif SubIFD at `exif-off`; returns positive entry count on OK or `-3/-4/-5/-6/-7/-9/-11`.
+  (def- validate-exif-subifd ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                              (exif-off i64) (max-entries i64) (total-entries i64)
+                              (acc-ifd-bytes i64) (vis-cnt i64) (max-vis-end i64)
+                              (meta &i64-vec)) -> i64
+    (cond
+      ((or (< exif-off 8) (> exif-off (- avail 6))) -9)
+      ((not (= (mod exif-off 2) 0)) -3)
+      (t
+       (let ((scnt (read-u16 buf (+ pos exif-off) be)))
+         (cond
+           ((<= scnt 0) -9)
+           ((> scnt (- max-entries total-entries)) -4)
+           ((> scnt (/ (- (- avail exif-off) 6) 12)) -9)
+           (t
+            (let* ((sbytes (+ 6 (* scnt 12)))
+                   (send (+ exif-off sbytes))
+                   (iv-rc (check-interval-visited meta flags vis-cnt max-vis-end exif-off send))
+                   (snext (read-u32 buf (+ pos (+ exif-off (+ 2 (* scnt 12)))) be)))
+              (cond
+                ((< iv-rc 0) iv-rc)
+                ((> sbytes (- (- avail 8) acc-ifd-bytes)) -5)
+                ((not (= snext 0)) -9)
+                (t
+                 (let ((rc (scan-exif-subifd-loop buf pos avail be flags (+ exif-off 2) -1 nil scnt)))
+                   (if (< rc 0) rc scnt)))))))))))
+
+  ;; 5. Main IFD Entry Scanner & Globally Disjoint IFD Chain Validator
+
+  ;; Validate tag-specific type, count, range, pixel-bomb, tile-dim, planar, and Exif pointer rules.
+  (def- check-tag-semantics ((buf &u8-vec) (pos i64) (p i64) (be bool) (flags i64)
+                             (tag i64) (ty i64) (cnt i64) (max-pixels i64)
+                             (cur-w i64) (cur-h i64)) -> i64
+    (case tag
+      (256
+       (if (or (not (= cnt 1)) (and (not (= ty 3)) (not (= ty 4))))
+         -8
+         (let ((w (read-short-or-long buf p ty be)))
+           (cond
+             ((<= w 0) -8)
+             ((<= cur-h 0) 0)
+             ((> w (/ max-pixels cur-h)) -8)
+             (t 0)))))
+      (257
+       (if (or (not (= cnt 1)) (and (not (= ty 3)) (not (= ty 4))))
+         -8
+         (let ((h (read-short-or-long buf p ty be)))
+           (cond
+             ((<= h 0) -8)
+             ((<= cur-w 0) 0)
+             ((> cur-w (/ max-pixels h)) -8)
+             (t 0)))))
+      (258
+       (if (or (not (= ty 3)) (< cnt 1) (> cnt 16))
+         -8
+         (let ((base (if (<= cnt 2) (+ p 8) (+ pos (read-u32 buf (+ p 8) be)))))
+           (if (< (validate-bps-loop buf base be 0 0 cnt) 0) -8 0))))
+      (259
+       (if (or (not (= ty 3)) (not (= cnt 1)))
+         -8
+         (let ((c (read-u16 buf (+ p 8) be)))
+           (cond
+             ((not (compression-valid? c)) -8)
+             ((and (flag-set? flags 4) (not (= c 1))) -8)
+             (t 0)))))
+      (262
+       (cond
+         ((or (not (= ty 3)) (not (= cnt 1))) -8)
+         ((photometric-valid? (read-u16 buf (+ p 8) be)) 0)
+         (t -8)))
+      (273 (if (or (< cnt 1) (and (not (= ty 3)) (not (= ty 4)))) -10 0))
+      (277
+       (if (or (not (= ty 3)) (not (= cnt 1)))
+         -8
+         (let ((spp (read-u16 buf (+ p 8) be)))
+           (if (or (< spp 1) (> spp 16)) -8 0))))
+      (278
+       (cond
+         ((or (not (= cnt 1)) (and (not (= ty 3)) (not (= ty 4)))) -8)
+         ((<= (read-short-or-long buf p ty be) 0) -8)
+         (t 0)))
+      (279 (if (or (< cnt 1) (and (not (= ty 3)) (not (= ty 4)))) -10 0))
+      (284
+       (if (or (not (= ty 3)) (not (= cnt 1)))
+         -8
+         (let ((pc (read-u16 buf (+ p 8) be)))
+           (if (or (= pc 1) (= pc 2)) 0 -8))))
+      (322
+       (if (or (not (= cnt 1)) (and (not (= ty 3)) (not (= ty 4))))
+         -8
+         (let ((tw (read-short-or-long buf p ty be)))
+           (if (or (<= tw 0) (not (= (mod tw 16) 0))) -8 0))))
+      (323
+       (if (or (not (= cnt 1)) (and (not (= ty 3)) (not (= ty 4))))
+         -8
+         (let ((tl (read-short-or-long buf p ty be)))
+           (if (or (<= tl 0) (not (= (mod tl 16) 0))) -8 0))))
+      (324 (if (or (< cnt 1) (not (= ty 4))) -10 0))
+      (325 (if (or (< cnt 1) (and (not (= ty 3)) (not (= ty 4)))) -10 0))
+      (34665
+       (cond
+         ((or (not (= ty 4)) (not (= cnt 1))) -9)
+         ((< (read-u32 buf (+ p 8) be) 8) -9)
+         (t 0)))
+      (else 0)))
+
+  ;; Finalize a scanned main IFD: enforce baseline policy, BPS/SPP parity, strip/tile framing, and Exif SubIFD.
+  (def- finish-main-ifd ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                         (max-strip-bytes i64) (max-entries i64) (is-ifd0 bool)
+                         (seen-tags i64) (w i64) (h i64) (comp i64)
+                         (bps-cnt i64) (bps-sum i64) (spp i64) (rps i64) (planar i64)
+                         (tw i64) (tl i64) (seg-off-ep i64) (seg-cnt-ep i64) (exif-off i64)
+                         (total-entries i64) (acc-ifd-bytes i64) (acc-strips i64) (acc-seg-bytes i64)
+                         (vis-cnt i64) (max-vis-end i64) (meta !i64-vec)) -> !i64-vec
+    (let* ((eff-spp (if (> spp 0) spp 1))
+           (eff-bps-sum (if (> bps-sum 0) bps-sum eff-spp))
+           (has-strip-any (not (= (fxand seen-tags 416) 0)))
+           (has-strip-all (= (fxand seen-tags 288) 288))
+           (has-tile-any (not (= (fxand seen-tags 30720) 0)))
+           (has-tile-all (= (fxand seen-tags 30720) 30720)))
+      (cond
+        ((and is-ifd0 (flag-set? flags 16) (not (= (fxand seen-tags 19) 19)))
+         (meta-fail meta -9))
+        ((and is-ifd0 (flag-set? flags 16) (not has-strip-all) (not has-tile-all))
+         (meta-fail meta -9))
+        ((and (flag-set? flags 16) (not (baseline-compression? comp)))
+         (meta-fail meta -9))
+        ((and (flag-set? flags 16) (= planar 2))
+         (meta-fail meta -9))
+        ((and (> bps-cnt 0) (not (= bps-cnt eff-spp)))
+         (meta-fail meta -8))
+        ((and has-strip-any has-tile-any)
+         (meta-fail meta -9))
+        ((and has-tile-any (not has-tile-all))
+         (meta-fail meta -9))
+        ((and has-tile-all (or (<= w 0) (<= h 0)))
+         (meta-fail meta -9))
+        ((and (not (= (fxand seen-tags 288) 0)) (not has-strip-all))
+         (meta-fail meta -10))
+        (t
+         (let ((sbytes (cond
+                         (has-strip-all
+                          (validate-strips buf pos avail be flags is-ifd0 w h comp eff-bps-sum rps
+                                           seg-off-ep seg-cnt-ep max-strip-bytes acc-strips acc-seg-bytes))
+                         (has-tile-all
+                          (validate-tiles buf pos avail be flags w h comp eff-bps-sum eff-spp planar
+                                          tw tl seg-off-ep seg-cnt-ep max-strip-bytes acc-strips acc-seg-bytes))
+                         (t 0)))
+               (scnt (if (or has-strip-all has-tile-all)
+                       (read-u32 buf (+ pos (+ seg-off-ep 4)) be)
+                       0)))
+           (if (< sbytes 0)
+             (meta-fail meta sbytes)
+             (let ((exif-n (if (> exif-off 0)
+                             (validate-exif-subifd buf pos avail be flags exif-off
+                                                   max-entries total-entries acc-ifd-bytes
+                                                   vis-cnt max-vis-end meta)
+                             0)))
+               (if (< exif-n 0)
+                 (meta-fail meta exif-n)
+                 (let* ((tot (+ total-entries exif-n))
+                        (tot-segs (+ acc-strips scnt))
+                        (tot-sbytes (+ acc-seg-bytes sbytes))
+                        (has-ex (if (> exif-off 0) 1 (get-i64 meta 9)))
+                        ((m-ex !i64-vec)
+                         (if (> exif-off 0)
+                           (let* ((ex-end (+ exif-off (+ 6 (* exif-n 12))))
+                                  ((m-iv !i64-vec)
+                                   (if (< vis-cnt 64)
+                                     (record-interval meta vis-cnt exif-off ex-end)
+                                     meta)))
+                             (put-i64 m-iv 138 ex-end))
+                           meta)))
+                   (if is-ifd0
+                     (meta-write m-ex 0 (if be 2 1) 1 tot w h comp tot-segs tot-sbytes has-ex)
+                     (put-i64
+                       (put-i64
+                         (put-i64 (put-i64 (put-i64 m-ex 0 0) 3 tot) 7 tot-segs)
+                         8 tot-sbytes)
+                       9 has-ex)))))))))))
+
+  ;; Validate one main IFD entry for tag ordering, duplicates, value bounds, and tag semantics.
+  (def- check-main-ifd-entry ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                              (max-pixels i64) (ep i64) (prev-tag i64) (seen-tags i64)
+                              (w i64) (h i64)) -> i64
+    (let* ((p (+ pos ep))
+           (tag (read-u16 buf p be))
+           (ty (read-u16 buf (+ p 2) be))
+           (cnt (read-u32 buf (+ p 4) be))
+           (tbit (tracked-tag-bit tag)))
+      (cond
+        ((= tag prev-tag) -6)
+        ((and (flag-set? flags 2) (< tag prev-tag)) -6)
+        ((and (> tbit 0) (bit-set? seen-tags tbit)) -6)
+        ((< (check-entry-value-bounds buf p avail be ty cnt) 0) -7)
+        (t (check-tag-semantics buf pos p be flags tag ty cnt max-pixels w h)))))
+
+  ;; Check the full decoded tile area without multiplying dimensions. Under flag 16,
+  ;; check cross-field rules only after scanning all tags. Since each depth is positive,
+  ;; sum == count means all ones, also covering omitted BPS (both counters zero).
+  (def- invalid-profile? ((flags i64) (max-pixels i64) (tw i64) (tl i64) (comp i64)
+                          (pm i64) (cmap bool) (rgb8 bool) (spp i64) (bps-cnt i64) (bps-sum i64)) -> bool
+    (cond
+      ((if (> tl 0) (> tw (/ max-pixels tl)) nil) t)
+      ((not (flag-set? flags 16)) nil)
+      ((and (= pm 2) (or (< spp 3) (not rgb8))) t)
+      ((and (= pm 3) (not cmap)) t)
+      (t (and (= comp 2) (not (= bps-sum bps-cnt))))))
+
+  ;; Tail-recursively scan all `rem` entries of a main IFD and dispatch to `finish-main-ifd`.
+  (def- scan-main-ifd-loop ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                            (max-pixels i64) (max-strip-bytes i64) (max-entries i64)
+                            (is-ifd0 bool) (ep i64) (prev-tag i64) (seen-tags i64)
+                            (w i64) (h i64) (comp i64) (bps-cnt i64) (bps-sum i64) (spp i64)
+                            (rps i64) (planar i64) (tw i64) (tl i64)
+                            (seg-off-ep i64) (seg-cnt-ep i64) (exif-off i64)
+                            (total-entries i64) (acc-ifd-bytes i64) (acc-strips i64) (acc-seg-bytes i64)
+                            (vis-cnt i64) (max-vis-end i64)
+                            (pm i64) (cmap bool) (rgb8 bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (if (invalid-profile? flags max-pixels tw tl comp pm cmap rgb8 spp bps-cnt bps-sum)
+        (meta-fail meta -8)
+        (finish-main-ifd buf pos avail be flags max-strip-bytes max-entries is-ifd0
+                         seen-tags w h comp bps-cnt bps-sum spp rps planar tw tl
+                         seg-off-ep seg-cnt-ep exif-off
+                         total-entries acc-ifd-bytes acc-strips acc-seg-bytes vis-cnt max-vis-end meta))
+      (let ((rc (check-main-ifd-entry buf pos avail be flags max-pixels ep prev-tag seen-tags w h)))
+        (if (< rc 0)
+          (meta-fail meta rc)
+          (let* ((p (+ pos ep))
+                 (tag (read-u16 buf p be))
+                 (ty (read-u16 buf (+ p 2) be))
+                 (cnt (read-u32 buf (+ p 4) be))
+                 (tbit (tracked-tag-bit tag))
+                 (nw (if (= tag 256) (read-short-or-long buf p ty be) w))
+                 (nh (if (= tag 257) (read-short-or-long buf p ty be) h))
+                 (nc (if (= tag 259) (read-u16 buf (+ p 8) be) comp))
+                 (nbps-cnt (if (= tag 258) cnt bps-cnt))
+                 (nbps-sum (if (and (= tag 258) (>= cnt 0))
+                             (let ((base (if (<= cnt 2) (+ p 8) (+ pos (read-u32 buf (+ p 8) be)))))
+                               (validate-bps-loop buf base be 0 0 cnt))
+                             bps-sum))
+                 (npm (if (= tag 262) (read-u16 buf (+ p 8) be) pm))
+                 (nmap (or cmap (= tag 320)))
+                 (nrgb8 (or rgb8
+                            (and (= tag 258) (>= cnt 3)
+                                 (let ((base (+ pos (read-u32 buf (+ p 8) be))))
+                                   (and (= (read-u16 buf base be) 8)
+                                        (= (read-u16 buf (+ base 2) be) 8)
+                                        (= (read-u16 buf (+ base 4) be) 8))))))
+                 (nspp (if (= tag 277) (read-u16 buf (+ p 8) be) spp))
+                 (nrps (if (= tag 278) (read-short-or-long buf p ty be) rps))
+                 (nplanar (if (= tag 284) (read-u16 buf (+ p 8) be) planar))
+                 (ntw (if (= tag 322) (read-short-or-long buf p ty be) tw))
+                 (ntl (if (= tag 323) (read-short-or-long buf p ty be) tl))
+                 (nso (if (or (= tag 273) (= tag 324)) ep seg-off-ep))
+                 (nsbc (if (or (= tag 279) (= tag 325)) ep seg-cnt-ep))
+                 (nex (if (= tag 34665) (read-u32 buf (+ p 8) be) exif-off)))
+            (scan-main-ifd-loop buf pos avail be flags max-pixels max-strip-bytes max-entries
+                                is-ifd0 (+ ep 12) tag (fxor seen-tags tbit)
+                                nw nh nc nbps-cnt nbps-sum nspp nrps nplanar ntw ntl nso nsbc nex
+                                total-entries acc-ifd-bytes acc-strips acc-seg-bytes vis-cnt max-vis-end
+                                npm nmap nrgb8 meta (- rem 1)))))))
+
+  ;; Validate current IFD header bounds, word alignment, & caps; returns positive entry count or error.
+  ;; The final directory-byte guard is defense in depth: in-bounds, disjoint visited
+  ;; intervals already fit in the bytes after the header on the public path.
+  (def- check-ifd-hdr ((buf &u8-vec) (pos i64) (avail i64) (be bool)
+                       (max-entries i64) (cur-ifd i64) (total-entries i64) (acc-ifd-bytes i64)) -> i64
+    (if (or (< cur-ifd 8) (not (= (mod cur-ifd 2) 0)) (> cur-ifd (- avail 6)))
+      -3
+      (let ((cnt (read-u16 buf (+ pos cur-ifd) be)))
+        (cond
+          ((<= cnt 0) -4)
+          ((> cnt (- max-entries total-entries)) -4)
+          ((> cnt (/ (- (- avail cur-ifd) 6) 12)) -3)
+          ((> (+ 6 (* cnt 12)) (- (- avail 8) acc-ifd-bytes)) -5)
+          (t cnt)))))
+
+  ;; Validate `next-ifd` transition against all visited intervals; returns `0` on end, `next-end` on OK, or error.
+  (def- check-next-ifd ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                        (max-ifds i64) (new-ifds i64) (cur-end i64)
+                        (vis-cnt i64) (max-vis-end i64) (next-ifd i64) (has-exif i64)
+                        (meta &i64-vec)) -> i64
+    (cond
+      ((= next-ifd 0) (if (and (flag-set? flags 8) (= has-exif 0)) -9 0))
+      ((< next-ifd 8) -5)
+      ((not (= (mod next-ifd 2) 0)) -3)
+      ((and (flag-set? flags 1) (< next-ifd cur-end)) -5)
+      ((> next-ifd (- avail 6)) -3)
+      (t
+       (let ((ncnt (read-u16 buf (+ pos next-ifd) be)))
+         (cond
+           ((<= ncnt 0) -4)
+           ((> ncnt (/ (- (- avail next-ifd) 6) 12)) -3)
+           (t
+            (let* ((nend (+ next-ifd (+ 6 (* ncnt 12))))
+                   (iv-rc (check-interval-visited meta flags vis-cnt max-vis-end next-ifd nend)))
+              (cond
+                ((< iv-rc 0) iv-rc)
+                ((>= new-ifds max-ifds) -4)
+                (t nend)))))))))
+
+  ;; Saturating increment of visited interval counter (capped at 64) when `sub-cnt > 0`.
+  (def- bump-vis-cnt ((vis-cnt i64) (sub-cnt i64)) -> i64
+    (if (> sub-cnt 0) (if (< vis-cnt 64) (+ vis-cnt 1) 64) vis-cnt))
+
+  ;; Add Exif SubIFD directory table bytes (`6 + 12 * sub-cnt`) to `new-acc` when `sub-cnt > 0`.
+  (def- bump-acc-sub ((new-acc i64) (sub-cnt i64)) -> i64
+    (if (> sub-cnt 0) (+ new-acc (+ 6 (* sub-cnt 12))) new-acc))
+
+  ;; Advance post-64 high-water mark using private scratch `meta[138]` when an Exif SubIFD was scanned.
+  (def- bump-max-end ((m &i64-vec) (max-end1 i64) (sub-cnt i64)) -> i64
+    (if (> sub-cnt 0)
+      (let ((ex-end (get-i64 m 138)))
+        (if (> ex-end max-end1) ex-end max-end1))
+      max-end1))
+
+  ;; Return the maximum of two `i64` values.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (> a b) a b))
+
+  ;; Record current IFD interval `[cur-ifd, cur-end)` and scan its `cnt` entries.
+  (def- scan-one-ifd ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                      (max-pixels i64) (max-strip-bytes i64) (max-entries i64)
+                      (cur-ifd i64) (cur-end i64) (cnt i64) (is-ifd0 bool)
+                      (new-entries i64) (new-acc i64) (acc-strips i64) (acc-seg-bytes i64)
+                      (vis-cnt i64) (max-vis-end i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= cnt 0))
+    (let* (((m-rec !i64-vec) (record-interval meta vis-cnt cur-ifd cur-end))
+           (vis1 (bump-vis-cnt vis-cnt 1))
+           (max-end1 (max-i64 cur-end max-vis-end)))
+      (scan-main-ifd-loop buf pos avail be flags max-pixels max-strip-bytes max-entries
+                          is-ifd0 (+ cur-ifd 2) -1 0
+                          0 0 1 0 0 0 0 1 0 0 -1 -1 0
+                          new-entries new-acc acc-strips acc-seg-bytes
+                          vis1 max-end1 -1 nil nil m-rec cnt)))
+
+  ;; Validate `next-ifd` after scanning current IFD, incorporating any newly scanned Exif SubIFD interval.
+  (def- check-next-ifd-after-scan ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                                   (max-ifds i64) (new-ifds i64) (cur-ifd i64) (cnt i64) (cur-end i64)
+                                   (new-entries i64) (vis1 i64) (max-end1 i64) (m1 &i64-vec)) -> i64
+    (let* ((sub-cnt (- (get-i64 m1 3) new-entries))
+           (vis2 (bump-vis-cnt vis1 sub-cnt))
+           (max-end2 (bump-max-end m1 max-end1 sub-cnt))
+           (next-ifd (read-u32 buf (+ pos (+ cur-ifd (+ 2 (* cnt 12)))) be)))
+      (check-next-ifd buf pos avail be flags max-ifds new-ifds cur-end vis2 max-end2 next-ifd (get-i64 m1 9) m1)))
+
+  ;; Tail-recursively validate the main IFD linked list with global pairwise interval non-overlap.
+  (def- validate-ifd-chain ((buf &u8-vec) (pos i64) (avail i64) (be bool) (flags i64)
+                            (max-ifds i64) (max-entries i64) (max-pixels i64) (max-strip-bytes i64)
+                            (cur-ifd i64) (ifd-count i64) (total-entries i64) (acc-ifd-bytes i64)
+                            (acc-strips i64) (acc-seg-bytes i64) (vis-cnt i64) (max-vis-end i64)
+                            (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (meta-fail meta -5)
+      (let ((cnt (check-ifd-hdr buf pos avail be max-entries cur-ifd total-entries acc-ifd-bytes)))
+        (if (<= cnt 0)
+          (meta-fail meta cnt)
+          (let* ((cur-bytes (+ 6 (* cnt 12)))
+                 (cur-end (+ cur-ifd cur-bytes))
+                 (new-entries (+ total-entries cnt))
+                 (new-acc (+ acc-ifd-bytes cur-bytes))
+                 ((m1 !i64-vec)
+                  (scan-one-ifd buf pos avail be flags max-pixels max-strip-bytes max-entries
+                                cur-ifd cur-end cnt (= ifd-count 0)
+                                new-entries new-acc acc-strips acc-seg-bytes vis-cnt max-vis-end meta)))
+            (if (< (get-i64 m1 0) 0)
+              m1
+              (let* ((vis1 (bump-vis-cnt vis-cnt 1))
+                     (max-end1 (max-i64 cur-end max-vis-end))
+                     (new-ifds (+ ifd-count 1))
+                     (nres (check-next-ifd-after-scan buf pos avail be flags max-ifds new-ifds
+                                                      cur-ifd cnt cur-end new-entries vis1 max-end1 m1)))
+                (cond
+                  ((< nres 0) (meta-fail m1 nres))
+                  ((= nres 0)
+                   (put-i64 (put-i64 (put-i64 (put-i64 m1 0 0) 1 (if be 2 1)) 2 new-ifds) 138 -1))
+                  (t
+                   (let* ((tot-after (get-i64 m1 3))
+                          (segs-after (get-i64 m1 7))
+                          (sbytes-after (get-i64 m1 8))
+                          (sub-cnt (- tot-after new-entries))
+                          (next-ifd (read-u32 buf (+ pos (+ cur-ifd (+ 2 (* cnt 12)))) be)))
+                     (validate-ifd-chain buf pos avail be flags max-ifds max-entries
+                                         max-pixels max-strip-bytes next-ifd new-ifds
+                                         tot-after (bump-acc-sub new-acc sub-cnt) segs-after sbytes-after
+                                         (bump-vis-cnt vis1 sub-cnt)
+                                         (bump-max-end m1 max-end1 sub-cnt)
+                                         m1 (- rem 1))))))))))))
+
+  ;; 6. Public Validator Entry Points & Diagnostics
+
+  ;; Zero-alloc TIFF 6.0 / EXIF validator writing 10 metadata slots + up to 64 visited
+  ;; interval pairs into caller-owned `meta` (`len >= 139`, stale intervals cleared every call).
+  ;; On short `meta` (< 139 slots), clears all slots `0..len-1` to `-1`.
+  (def tiff-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                           (max-ifds i64) (max-entries i64) (max-pixels i64) (max-strip-bytes i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 139) (clear-short-meta meta))
+      ((not (check-bounds (u8-vec-len buf) pos end)) (meta-fail meta -1))
+      ((not (tiff-flags-valid? flags)) (meta-fail meta -1))
+      ((<= max-ifds 0) (meta-fail meta -1))
+      ((or (<= max-entries 0) (<= max-pixels 0) (<= max-strip-bytes 0)) (meta-fail meta -1))
+      (t
+       (let ((avail (- end pos)))
+         (cond
+           ((< avail 8) (meta-fail meta -2))
+           ((and (not (is-tiff-le? buf pos)) (not (is-tiff-be? buf pos)))
+            (meta-fail meta -2))
+           (t
+            (let* ((be (is-tiff-be? buf pos))
+                   (ifd0 (read-u32 buf (+ pos 4) be))
+                   (budget (+ (/ avail 18) 2))
+                   (rem (if (> max-ifds budget) budget max-ifds))
+                   ((m0 !i64-vec)
+                    (clear-meta-intervals (meta-write meta 0 (if be 2 1) 0 0 0 0 1 0 0 0))))
+              (validate-ifd-chain buf pos avail be flags max-ifds max-entries max-pixels max-strip-bytes
+                                  ifd0 0 0 0 0 0 0 8 m0 rem))))))))
+
+  ;; Convenience TIFF 6.0 / EXIF validator returning `0` on valid or `-1..-11` on error.
+  (def tiff-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                      (max-ifds i64) (max-entries i64) (max-pixels i64) (max-strip-bytes i64)) -> i64
+    (if (or (not (check-bounds (u8-vec-len buf) pos end))
+            (not (tiff-flags-valid? flags))
+            (<= max-ifds 0)
+            (<= max-entries 0)
+            (<= max-pixels 0)
+            (<= max-strip-bytes 0))
+      -1
+      (tiff-meta-rc
+        (tiff-validate-into buf pos end flags max-ifds max-entries max-pixels max-strip-bytes
+                            (tiff-meta-new)))))
+
+  ;; Boolean convenience predicate returning true iff `buf[pos..end)` is a valid TIFF 6.0 / EXIF stream.
+  (def tiff-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                    (max-ifds i64) (max-entries i64) (max-pixels i64) (max-strip-bytes i64)) -> bool
+    (= (tiff-validate buf pos end flags max-ifds max-entries max-pixels max-strip-bytes) 0))
+
+  ;; Human-readable diagnostic string for error codes `-1..-12`.
+  (def tiff-err-msg ((rc i64)) -> str
+    (case rc
+      (-1 "tiff: invalid flags, caps, bounds, or short meta")
+      (-2 "tiff: truncated header or invalid TIFF 6.0 magic")
+      (-3 "tiff: invalid, misaligned, or out-of-bounds IFD offset or table")
+      (-4 "tiff: IFD/entry cap exceeded, empty IFD, or non-ascending > 64 interval limit")
+      (-5 "tiff: IFD/Exif cycle, self-loop, overlap, or non-ascending IFD chain")
+      (-6 "tiff: unsorted or duplicate tag ID inside IFD")
+      (-7 "tiff: invalid field type, zero/overflow count, or OOB value offset")
+      (-8 "tiff: invalid image geometry, pixel cap, tile dims, BPS/SPP mismatch, or forbidden compression")
+      (-9 "tiff: missing/non-baseline tags, mixed strip+tile tags, or missing/invalid ExifIFD sub-IFD")
+      (-10 "tiff: strip or tile framing mismatch, OOB/truncated segment, or segment budget/cap exceeded")
+      (-11 "tiff: circular Exif SubIFD or invalid Exif SubIFD entry")
+      (-12 "tiff: encoder destination buffer too small")
+      (else "tiff: malformed")))
+
+  ;; 7. Canonical Baseline TIFF 6.0 LE Single-Strip Encoder (Spec-Complete Section 8, Error Leaves `dst` Untouched)
+
+  ;; Tail-recursively copy `rem` bytes from `src[sp..)` into `dst[wp..)`.
+  (def- copy-u8-loop ((src &u8-vec) (sp i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-u8-loop src (+ sp 1) (put-u8 dst wp (get-u8 src sp)) (+ wp 1) (- rem 1))))
+
+  ;; Encode one 12-byte little-endian TIFF IFD directory entry at `dst[p..p+12)`.
+  (def- write-ifd-entry ((dst !u8-vec) (p i64) (tag i64) (ty i64) (cnt i64) (val i64)) -> !u8-vec
+    (put-le32 (put-le32 (put-le16 (put-le16 dst p tag) (+ p 2) ty) (+ p 4) cnt) (+ p 8) val))
+
+  ;; Exact encoded byte size for a canonical 8-bit Grayscale (samples=1) or RGB (samples=3)
+  ;; baseline uncompressed TIFF 6.0 Section 8 LE image (`174 + pay-len` or `180 + pay-len`, or `-1`).
+  ;; Encoder pixel caps: 16,777,216 gray or 5,592,405 RGB (at most 16 MiB of payload).
+  (def tiff-encode-baseline-le-size ((width i64) (height i64) (samples i64)) -> i64
+    (cond
+      ((or (<= width 0) (<= height 0) (and (not (= samples 1)) (not (= samples 3)))) -1)
+      (t
+       (let ((lim (if (= samples 1) 16777216 5592405)))
+         (cond
+           ((> width lim) -1)
+           ((> height (/ lim width)) -1)
+           (t (+ (if (= samples 1) 174 180) (* (* width height) samples))))))))
+
+  ;; Validate encoder parameters, payload length, and destination capacity (`total` on OK, `-1` or `-12`).
+  (def tiff-encode-baseline-le-check ((width i64) (height i64) (samples i64) (pay-len i64)
+                                      (dst-len i64) (wp i64)) -> i64
+    (let ((tot (tiff-encode-baseline-le-size width height samples)))
+      (cond
+        ((or (< tot 0) (< pay-len 0) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)
+        ((not (= pay-len (* (* width height) samples))) -1)
+        ((> tot (- dst-len wp)) -12)
+        (t tot))))
+
+  ;; Write a canonical 8-bit Grayscale/RGB uncompressed baseline TIFF 6.0 Section 8 LE image into `dst[wp..)`.
+  ;; Includes XResolution (282, 72/1), YResolution (283, 72/1), and ResolutionUnit (296, 2 = inch).
+  ;; Copies caller pixel strip `pay[pay-off..pay-off+pay-len)`. Returns `dst` untouched on error.
+  (def tiff-encode-baseline-le-into ((width i64) (height i64) (samples i64)
+                                     (pay &u8-vec) (pay-off i64) (pay-len i64)
+                                     (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (not (check-span (u8-vec-len pay) pay-off pay-len))
+            (< (tiff-encode-baseline-le-check width height samples pay-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* ((is-rgb (= samples 3))
+             (bps-val (if is-rgb 174 8))
+             (photom (if is-rgb 2 1))
+             (strip-off (if is-rgb 180 174))
+             ;; 8-byte LE TIFF header: "II", 42, IFD0 offset = 8
+             ((d0 !u8-vec) (put-le32 (put-le16 (put-u8 (put-u8 dst wp 73) (+ wp 1) 73) (+ wp 2) 42) (+ wp 4) 8))
+             ;; IFD 0 @ wp+8: 12 strictly ascending Baseline TIFF 6.0 Section 8 tags
+             ((d1 !u8-vec) (put-le16 d0 (+ wp 8) 12))
+             ((d2 !u8-vec) (write-ifd-entry d1 (+ wp 10) 256 4 1 width))
+             ((d3 !u8-vec) (write-ifd-entry d2 (+ wp 22) 257 4 1 height))
+             ((d4 !u8-vec) (write-ifd-entry d3 (+ wp 34) 258 3 samples bps-val))
+             ((d5 !u8-vec) (write-ifd-entry d4 (+ wp 46) 259 3 1 1))
+             ((d6 !u8-vec) (write-ifd-entry d5 (+ wp 58) 262 3 1 photom))
+             ((d7 !u8-vec) (write-ifd-entry d6 (+ wp 70) 273 4 1 strip-off))
+             ((d8 !u8-vec) (write-ifd-entry d7 (+ wp 82) 277 3 1 samples))
+             ((d9 !u8-vec) (write-ifd-entry d8 (+ wp 94) 278 4 1 height))
+             ((da !u8-vec) (write-ifd-entry d9 (+ wp 106) 279 4 1 pay-len))
+             ((db !u8-vec) (write-ifd-entry da (+ wp 118) 282 5 1 158))
+             ((dc !u8-vec) (write-ifd-entry db (+ wp 130) 283 5 1 166))
+             ((dd !u8-vec) (write-ifd-entry dc (+ wp 142) 296 3 1 2))
+             ((de !u8-vec) (put-le32 dd (+ wp 154) 0))
+             ;; External RATIONAL values: XResolution = 72/1 @ wp+158, YResolution = 72/1 @ wp+166
+             ((df !u8-vec) (put-le32 (put-le32 de (+ wp 158) 72) (+ wp 162) 1))
+             ((dg !u8-vec) (put-le32 (put-le32 df (+ wp 166) 72) (+ wp 170) 1))
+             ((dh !u8-vec) (if is-rgb
+                             (put-le16 (put-le16 (put-le16 dg (+ wp 174) 8) (+ wp 176) 8) (+ wp 178) 8)
+                             dg)))
+        (if (<= pay-len 0) dh (copy-u8-loop pay pay-off dh (+ wp strip-off) pay-len))))))
