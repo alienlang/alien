@@ -364,7 +364,12 @@
       (list "bench/verify/ogg_checked/OggCheckedExtracted.lean")
       (list "lib/ogg_checked.aln" "bench/verify/ogg_checked/ogg_roots.txt")
       (list "bench/verify/ogg_checked/OggCheckedProof.lean")
-      "./bench/verify/ogg_checked/check-ogg-extraction.aln --update")))
+      "./bench/verify/ogg_checked/check-ogg-extraction.aln --update")
+    (script-entry "mp4-checked" "bench/verify/mp4_checked/check-mp4-extraction.aln" (list "--check")
+      (list "bench/verify/mp4_checked/Mp4CheckedExtracted.lean")
+      (list "lib/mp4_checked.aln" "bench/verify/mp4_checked/mp4_roots.txt")
+      (list "bench/verify/mp4_checked/Mp4CheckedProof.lean")
+      "./bench/verify/mp4_checked/check-mp4-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
