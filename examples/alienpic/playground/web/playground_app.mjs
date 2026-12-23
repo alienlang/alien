@@ -198,12 +198,9 @@ function createMlManager(ctx) {
     if (!Array.isArray(r.posts)) return r.denied === true ? { denied: true, error: r.error } : null;
     return {
       posts: r.posts, scores: r.scores,
-      validateCommit: () => {
-        const g = ctx.osHost.checkMlRead("score_online_commit", callerDomain);
-        if (!g.ok) return { ok: false, denied: true, error: g.error || "ERR_CAP_DENIED" };
-        if (!ctx.mlReady || ctx.mlRpc !== scoreRpc || ctx.activeCheckpointRev !== scoreCkptRev) return { ok: false, denied: false, error: "stale scoring checkpoint" };
-        return { ok: true };
-      },
+      validateCommit: () => pgCoreCall("app_rank_commit", { // Pure-Alien: AlienOS gate first, then the fences
+        gate: ctx.osHost.checkMlRead("score_online_commit", callerDomain),
+        fresh: Boolean(ctx.mlReady && ctx.mlRpc === scoreRpc && ctx.activeCheckpointRev === scoreCkptRev) }),
     };
   }
   const uiSteps = { // shared Pure-Alien pg_app_script ML UI host steps
@@ -355,11 +352,8 @@ function createAiManager(ctx) {
         onCommit: () => onCommit(oc) }),
       wh: (preset) => settle(async () => ({ res: await ctx.whClient.queryAql(WAREHOUSE_PRESETS[preset]
         || WAREHOUSE_PRESETS.funnel, { callerDomain: "alienai" }) })),
-      db: async (preset) => {
-        const r = await ctx.engine.request({ method: "POST", path: "/api/aql", callerDomain: "alienai",
-          body: JSON.stringify({ aql: DB_PRESETS[preset] || DB_PRESETS.summary }) });
-        try { return JSON.parse(r.body); } catch { return { ok: false, error: r.body || `HTTP ${r.status}` }; }
-      },
+      db: (preset) => ctx.engine.request({ method: "POST", path: "/api/aql", callerDomain: "alienai", // parsed in Alien
+        body: JSON.stringify({ aql: DB_PRESETS[preset] || DB_PRESETS.summary }) }),
     }, () => ({ whReady: ctx.whReady }));
     if (r.scriptFailed) appendAiMsg(`AlienAI tool failed closed: ${r.error}`);
   }
@@ -471,22 +465,13 @@ export function createEditorAndTabs(ctx) {
       if ((await runAppScript("apply_tab", { tab, framed }, { // Pure-Alien pg_app_script "apply_tab"
         status: (k, m, x) => ui.setStatus(k, m, x ?? undefined), insp: switchInsp,
         push: () => ctx.host?.pushFeedToVm?.(), ui: () => applyUiSource(source, mapSnap),
-        vfs: (strict) => {
-          if (framed || !tm.vfsPath) return { ok: true };
-          const w = ctx.osHost.vfsWrite("workbench", tm.vfsPath, source);
-          return strict ? w : null;
-        },
+        vfs: (p) => (p ? ctx.osHost.vfsWrite("workbench", p, source) : { ok: true }), // "": framed / no path
         setBackend: () => ctx.engine.setBackendSrc(source), rank: (m) => { ctx.mlRankMode = m; ctx.ml.updateMlPill(); },
-        ssr: () => ctx.refreshSsr(ctx.lastSsrPostId), table: (id, parsed) => ui.renderTableInto($(id), parsed),
-        aql: async () => {
-          const body = JSON.stringify({ aql: source.trim() });
-          const r = await ctx.engine.request({ method: "POST", path: "/api/aql", body });
-          return { ms: r.ms, txId: r.txId, sse: Boolean(r.sseEvent), parsed: JSON.parse(r.body) };
-        },
-        wh: () => settle(async () => {
-          const res = await ctx.whClient.queryAql(source.trim());
-          ui.renderTableInto($("pg-wh-out"), res); return { res };
-        }),
+        ssr: () => ctx.refreshSsr(ctx.lastSsrPostId), // a throwing table render settles to {err} (never stuck busy)
+        table: (id, parsed) => settle(() => ui.renderTableInto($(id), parsed)),
+        aql: () => ctx.engine.request({ method: "POST", path: "/api/aql", // reply parsed in Pure Alien
+          body: JSON.stringify({ aql: source.trim() }) }),
+        wh: () => settle(async () => ({ res: await ctx.whClient.queryAql(source.trim()) })), // table step renders it
         gate: (k, l) => ctx.osHost.checkMlRead(l),
         mlCheck: () => ctx.mlRpc.call({ type: "CHECK_CONFIG", modelSrc: source }),
         log: (t) => { $("pg-ml-log").textContent = t; },

@@ -168,31 +168,27 @@
           (cons t (put clean "syn" sv))
           (cons nil (cat "Invalid share editor syntax: " (str sv)))))))
 
-  ;; Build an error response map.
-  (def- err-obj ((msg str)) -> (map str any)
-    (sk/err-map msg))
-
   ;; Strictly validate a decoded share snapshot map and check total encoded JSON byte cap.
   (def share-validate-snapshot ((raw any)) -> (map str any)
     (if (not (mapp raw))
-      (err-obj "Share payload must be a JSON object")
+      (sk/err-map "Share payload must be a JSON object")
       (let* ((kerr (check-keys-loop (map-keys raw)))
              (ver-ok (and (has raw "v") (integerp (get raw "v")) (= (int (get raw "v")) 1))))
         (cond
-          ((not (equal kerr "")) (err-obj kerr))
-          ((not ver-ok) (err-obj (cat "Unsupported share schema version: " (str (get-or raw "v" "undefined")))))
+          ((not (equal kerr "")) (sk/err-map kerr))
+          ((not ver-ok) (sk/err-map (cat "Unsupported share schema version: " (str (get-or raw "v" "undefined")))))
           (t
            (let ((mr (let ((m0 (validate-meta-fields raw (put (map) "v" 1))))
                        (if (car m0) (validate-syn raw (cdr m0)) m0))))
              (if (not (car mr))
-               (err-obj (str (cdr mr)))
+               (sk/err-map (str (cdr mr)))
                (let ((fr (validate-fields raw (list "ui" "backend" "aql" "wh" "ml") (cdr mr))))
                  (if (not (car fr))
-                   (err-obj (str (cdr fr)))
+                   (sk/err-map (str (cdr fr)))
                    (let* ((clean (cdr fr))
                           (encoded (j/encode clean)))
                      (if (fx> (len encoded) (SHARE-MAX-DECODED-BYTES))
-                       (err-obj (cat "Workspace snapshot exceeds " (str (SHARE-MAX-DECODED-BYTES)) " B share cap"))
+                       (sk/err-map (cat "Workspace snapshot exceeds " (str (SHARE-MAX-DECODED-BYTES)) " B share cap"))
                        (put (sk/ok1 "clean" clean) "json" encoded))))))))))))
 
   ;; Parse and cap-check a URL hash string (#pg1= or #pg1z=).
@@ -202,7 +198,7 @@
         ((not (or (s/starts-with trimmed "#pg1=") (s/starts-with trimmed "#pg1z=")))
          (sk/ok1 "present" (j/json-false)))
         ((fx> (len trimmed) (SHARE-MAX-HASH-CHARS))
-         (err-obj (cat "Share hash exceeds " (str (SHARE-MAX-HASH-CHARS)) " char cap")))
+         (sk/err-map (cat "Share hash exceeds " (str (SHARE-MAX-HASH-CHARS)) " char cap")))
         (t
          (let* ((comp (s/starts-with trimmed "#pg1z="))
                 (payload (sub trimmed (if comp 6 5) (len trimmed))))
@@ -214,5 +210,5 @@
   (def share-format-hash ((compressed bool) (b64u str)) -> (map str any)
     (let ((hash (cat (if compressed "#pg1z=" "#pg1=") b64u)))
       (if (fx> (len hash) (SHARE-MAX-HASH-CHARS))
-        (err-obj (cat "Encoded share hash exceeds " (str (SHARE-MAX-HASH-CHARS)) " char cap"))
+        (sk/err-map (cat "Encoded share hash exceeds " (str (SHARE-MAX-HASH-CHARS)) " char cap"))
         (sk/ok1 "hash" hash)))))

@@ -14,18 +14,10 @@
   (import pg_os_core :as osc)
   (import pg_view_tree :as vt)
 
-  ;; Clamp integer v into [lo, hi].
-  (def- clamp-i64 ((v i64) (lo i64) (hi i64)) -> i64
-    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
-
   ;; Simulate JS 32-bit signed bitwise truncation (v | 0).
   (def- to-i32 ((v i64)) -> i64
     (let ((u (fxand v 4294967295)))
       (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-
-  ;; Construct UTF-8 middle dot (U+00B7 = C2 B7) from pure ASCII source.
-  (def- mdot () -> str
-    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 183)))
 
   ;; Keep only [A-Za-z0-9_-] ASCII bytes for safe photo asset IDs.
   (def- clean-photo-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -71,11 +63,11 @@
            (w (fxmod (if (fx< w32 0) (fx- 0 w32) w32) 6))
            (sv (let ((v (get-or post "saved" nil)))
                  (if (or (eq v '__sjson_true) (and (integerp v) (not (= (int v) 0)))) 1 0)))
-           (cmts (clamp-i64 (to-i32 (j/jget-int post "comments" 0)) 0 63))
-           (pid (clamp-i64 (to-i32 (j/jget-int post "id" 0)) 0 2097151))
+           (cmts (sk/clamp-i (to-i32 (j/jget-int post "comments" 0)) 0 63))
+           (pid (sk/clamp-i (to-i32 (j/jget-int post "id" 0)) 0 2097151))
            (a0 (fx+ 2000000 (fx+ (fx* plen 1000) alen)))
            (a1 (fx+ (fx* pid 1024) (fx+ (fx* cmts 16) (fx+ (fx* sv 8) w))))
-           (a2 (clamp-i64 (to-i32 (j/jget-int post "likes" 0)) -2147483648 2147483647)))
+           (a2 (sk/clamp-i (to-i32 (j/jget-int post "likes" 0)) -2147483648 2147483647)))
       (put (put (put (put (map) "a0" a0) "a1" a1) "a2" a2) "str" (cat photo author caption))))
 
   ;; Pick the first candidate boundary not occurring in world, caption, or photo-bytes.
@@ -109,40 +101,8 @@
       (cons (cat "multipart/form-data; boundary=" bnd) body)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Fixed-Decimal Formatting & Declarative SVG Chart Spec Builders
+  ;; Declarative SVG Chart Spec Builders
   ;; ---------------------------------------------------------------------------
-
-  ;; Format arbitrary f64 (including negative, NaN, +/-Inf, and large magnitudes) to fixed 1..3 decimals without trapping.
-  (def- fmt-fixed ((v f64) (dp i64)) -> str
-    (if (not (f64= v v))
-      "NaN"
-      (let* ((neg (f64< v 0.0))
-             (av (if neg (f64- 0.0 v) v)))
-        (cond
-          ((not (f64= (f64- av av) 0.0)) (if neg "-Infinity" "Infinity"))
-          ((f64> av 1.0e14) (str v))
-          (t
-           (let* ((mul (cond ((fx= dp 1) 10) ((fx= dp 2) 100) (t 1000)))
-                  (sc (f64->int (f64+ (f64* av (f64 mul)) 0.5)))
-                  (whole (fx/ sc mul))
-                  (frac (fxmod sc mul))
-                  (sgn (if neg "-" ""))
-                  (fstr (cond
-                          ((fx= dp 1) (str frac))
-                          ((fx= dp 2) (if (fx< frac 10) (cat "0" (str frac)) (str frac)))
-                          (t (cond ((fx< frac 10) (cat "00" (str frac)))
-                                   ((fx< frac 100) (cat "0" (str frac)))
-                                   (t (str frac)))))))
-             (cat sgn (str whole) "." fstr)))))))
-
-  ;; Format f64 rounded to 1 decimal place safely.
-  (def- fmt-f1 ((v f64)) -> str (fmt-fixed v 1))
-
-  ;; Format f64 rounded to 2 decimal places safely.
-  (def- fmt-f2 ((v f64)) -> str (fmt-fixed v 2))
-
-  ;; Format f64 rounded to 3 decimal places safely.
-  (def- fmt-f3 ((v f64)) -> str (fmt-fixed v 3))
 
   ;; Clamp f64 into [lo, hi], mapping NaN safely to lo.
   (def- clamp-f64 ((v f64) (lo f64) (hi f64)) -> f64
@@ -153,6 +113,29 @@
     (let ((m (put (put (map) "tag" tag) "attrs" attrs)))
       (if (null text) m (put m "text" text))))
 
+  ;; Monospace SVG text element txt at (x, y) with fill and font size.
+  (def- mono-text ((x any) (y any) (fill str) (size i64) (txt str)) -> (map str any)
+    (svg-el "text"
+            (put (put (put (put (put (map) "x" x) "y" y) "fill" fill) "font-size" size) "font-family" "var(--mono)")
+            txt))
+
+  ;; Funnel bar rect of width w (1 decimal) at row offset y.
+  (def- bar-rect ((y i64) (w f64) (fill str)) -> (map str any)
+    (svg-el "rect"
+            (put (put (put (put (put (put (map) "x" 66) "y" (fx+ y 2)) "width" (sk/fmt-f1 w)) "height" 12) "rx" 2)
+                 "fill" fill)
+            nil))
+
+  ;; 1px SVG line (x1, y1) -> (x2, y2) with stroke color (dash "": solid).
+  (def- svg-line ((x1 any) (y1 any) (x2 any) (y2 any) (stroke str) (dash str)) -> (map str any)
+    (let ((a (put (put (put (put (put (put (map) "x1" x1) "y1" y1) "x2" x2) "y2" y2) "stroke" stroke)
+                  "stroke-width" 1)))
+      (svg-el "line" (if (fx= (len dash) 0) a (put a "stroke-dasharray" dash)) nil)))
+
+  ;; Unfilled SVG polyline through pts with stroke color and width.
+  (def- polyline ((stroke str) (w any) (pts str)) -> (map str any)
+    (svg-el "polyline" (put (put (put (put (map) "fill" "none") "stroke" stroke) "stroke-width" w) "points" pts) nil))
+
   ;; Compute max exposures across funnel rows (minimum 1).
   (def- max-exposures ((rows (vec any)) (i i64) (mx i64)) -> i64
     (if (fx>= i (len rows))
@@ -161,14 +144,10 @@
              (e (if (mapp r) (j/jget-int r "exposures" 0) 0)))
         (max-exposures rows (fx+ i 1) (if (fx> e mx) e mx)))))
 
-  ;; Convert reversed element list to ordered JSON vector.
-  (def- rev-elems-lp ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
-    (if (null xs) v (rev-elems-lp (cdr xs) (fx- i 1) (put v i (car xs)))))
-
   ;; Append bar-chart SVG elements for funnel rows 0..min(6, len).
   (def- funnel-rows-lp ((rows (vec any)) (idx i64) (lim i64) (max-exp f64) (acc (list any)) (cnt i64)) -> (vec any)
     (if (fx>= idx lim)
-      (rev-elems-lp acc (fx- cnt 1) (vec-make cnt nil))
+      (sk/rev-vec acc cnt)
       (let* ((row (at rows idx))
              (world (j/jget-str row "world" ""))
              (wlbl (osc/clamp-utf8 world 8))
@@ -179,12 +158,11 @@
              (exp-w (let ((w (f64* (f64/ (f64 exp-n) max-exp) 190.0))) (if (f64< w 2.0) 2.0 w)))
              (eng-w (let ((w (f64* (f64/ (f64 eng-n) max-exp) 190.0))) (if (f64< w 1.0) 1.0 w)))
              (sav-w (let ((w (f64* (f64/ (f64 sav-n) max-exp) 190.0))) (if (f64< w 1.0) 1.0 w)))
-             (e1 (svg-el "text" (put (put (put (put (put (map) "x" 6) "y" (fx+ y 11)) "fill" "#CBD5E1") "font-size" 10) "font-family" "var(--mono)") wlbl))
-             (e2 (svg-el "rect" (put (put (put (put (put (put (map) "x" 66) "y" (fx+ y 2)) "width" (fmt-f1 exp-w)) "height" 12) "rx" 2) "fill" "#334155") nil))
-             (e3 (svg-el "rect" (put (put (put (put (put (put (map) "x" 66) "y" (fx+ y 2)) "width" (fmt-f1 eng-w)) "height" 12) "rx" 2) "fill" "#0D9488") nil))
-             (e4 (svg-el "rect" (put (put (put (put (put (put (map) "x" 66) "y" (fx+ y 2)) "width" (fmt-f1 sav-w)) "height" 12) "rx" 2) "fill" "#5EEAD4") nil))
-             (e5 (svg-el "text" (put (put (put (put (put (map) "x" 262) "y" (fx+ y 11)) "fill" "#94A3B8") "font-size" 9) "font-family" "var(--mono)")
-                   (cat (str eng-n) "/" (str exp-n)))))
+             (e1 (mono-text 6 (fx+ y 11) "#CBD5E1" 10 wlbl))
+             (e2 (bar-rect y exp-w "#334155"))
+             (e3 (bar-rect y eng-w "#0D9488"))
+             (e4 (bar-rect y sav-w "#5EEAD4"))
+             (e5 (mono-text 262 (fx+ y 11) "#94A3B8" 9 (cat (str eng-n) "/" (str exp-n)))))
         (funnel-rows-lp rows (fx+ idx 1) lim max-exp (cons e5 (cons e4 (cons e3 (cons e2 (cons e1 acc))))) (fx+ cnt 5)))))
 
   ;; Build declarative SVG spec for renderFunnelChartSvg.
@@ -193,9 +171,9 @@
       (put (put (map) "empty" (j/json-true)) "emptyText" "No funnel rows yet.")
       (let* ((max-exp (f64 (max-exposures rows 0 1)))
              (lim (if (fx> (len rows) 6) 6 (len rows)))
-             (md (mdot))
-             (hdr (svg-el "text" (put (put (put (put (put (map) "x" 6) "y" 13) "fill" "#94A3B8") "font-size" 10) "font-family" "var(--mono)")
-                    (cat "World Funnel: Exposures (slate) " md " Engaged (teal) " md " Saved (bright)")))
+             (md (sk/mdot))
+             (hdr (mono-text 6 13 "#94A3B8" 10
+                             (cat "World Funnel: Exposures (slate) " md " Engaged (teal) " md " Saved (bright)")))
              (elems (funnel-rows-lp rows 0 lim max-exp (list hdr) 1))
              (attrs (put (put (put (put (map) "class" "pg-svg-chart") "viewBox" "0 0 310 152")
                               "role" "img") "aria-label" "Warehouse World Funnel")))
@@ -209,7 +187,7 @@
              (x (f64+ 30.0 (f64* (f64/ (f64 i) max-s) 264.0)))
              (v (clamp-f64 (j/jget-f64 pt key 0.0) 0.0 1.0))
              (y (f64- 132.0 (f64* v 105.0)))
-             (pair-s (cat (fmt-f1 x) "," (fmt-f1 y)))
+             (pair-s (cat (sk/fmt-f1 x) "," (sk/fmt-f1 y)))
              ((sb1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 32))))
         (curve-points-lp hist (fx+ i 1) n max-s key (strbuf-push-str! sb1 pair-s)))))
 
@@ -217,19 +195,17 @@
   (def ml-curve-spec ((hist (vec any)) (base-auc f64)) -> (map str any)
     (let* ((yb (f64- 132.0 (f64* (clamp-f64 base-auc 0.0 1.0) 105.0)))
            (yb-lbl (let ((v (f64- yb 3.0))) (if (f64< v 24.0) 24.0 v)))
-           (md (mdot))
-           (e0 (svg-el "text" (put (put (put (put (put (map) "x" 6) "y" 13) "fill" "#94A3B8") "font-size" 10) "font-family" "var(--mono)")
-                 (cat "Loss (amber) " md " Val Eng AUC (teal) " md " Baseline (dashed)")))
-           (e1 (svg-el "line" (put (put (put (put (put (put (map) "x1" 28) "y1" 22) "x2" 28) "y2" 132) "stroke" "#334155") "stroke-width" 1) nil))
-           (e2 (svg-el "line" (put (put (put (put (put (put (map) "x1" 28) "y1" 132) "x2" 298) "y2" 132) "stroke" "#334155") "stroke-width" 1) nil))
-           (e3 (svg-el "line" (put (put (put (put (put (put (put (map) "x1" 28) "y1" (fmt-f1 yb)) "x2" 298) "y2" (fmt-f1 yb)) "stroke" "#64748B") "stroke-dasharray" "4 3") "stroke-width" 1) nil))
-           (e4 (svg-el "text" (put (put (put (put (put (map) "x" 230) "y" (fmt-f1 yb-lbl)) "fill" "#94A3B8") "font-size" 9) "font-family" "var(--mono)")
-                 (cat "base " (fmt-f2 base-auc))))
+           (md (sk/mdot))
+           (e0 (mono-text 6 13 "#94A3B8" 10 (cat "Loss (amber) " md " Val Eng AUC (teal) " md " Baseline (dashed)")))
+           (e1 (svg-line 28 22 28 132 "#334155" ""))
+           (e2 (svg-line 28 132 298 132 "#334155" ""))
+           (e3 (svg-line 28 (sk/fmt-f1 yb) 298 (sk/fmt-f1 yb) "#64748B" "4 3"))
+           (e4 (mono-text 230 (sk/fmt-f1 yb-lbl) "#94A3B8" 9 (cat "base " (sk/fmt-f2 base-auc))))
            (base-acc (list e4 e3 e2 e1 e0))
            (n (len hist))
            (elems
              (if (fx< n 1)
-               (rev-elems-lp base-acc 4 (vec-make 5 nil))
+               (sk/rev-vec base-acc 5)
                (let* ((max-s (f64 (if (fx> n 1) (fx- n 1) 1)))
                       (loss-pts (curve-points-lp hist 0 n max-s "loss" (strbuf-new (fx* n 12))))
                       (auc-pts (curve-points-lp hist 0 n max-s "auc" (strbuf-new (fx* n 12))))
@@ -238,12 +214,15 @@
                       (la (j/jget-f64 last "auc" 0.0))
                       (ll (j/jget-f64 last "loss" 0.0))
                       (ly (f64- 132.0 (f64* (clamp-f64 la 0.0 1.0) 105.0)))
-                      (e5 (svg-el "polyline" (put (put (put (put (map) "fill" "none") "stroke" "#F59E0B") "stroke-width" 2) "points" loss-pts) nil))
-                      (e6 (svg-el "polyline" (put (put (put (put (map) "fill" "none") "stroke" "#2DD4BF") "stroke-width" 2.2) "points" auc-pts) nil))
-                      (e7 (svg-el "circle" (put (put (put (put (map) "cx" (fmt-f1 lx)) "cy" (fmt-f1 ly)) "r" 3.5) "fill" "#5EEAD4") nil))
-                      (e8 (svg-el "text" (put (put (put (put (put (map) "x" 34) "y" 146) "fill" "#2DD4BF") "font-size" 10) "font-family" "var(--mono)")
-                            (cat "Step " (str (j/jget-int last "step" 0)) ": loss=" (fmt-f3 ll) " " md " val_auc=" (fmt-f3 la)))))
-                 (rev-elems-lp (cons e8 (cons e7 (cons e6 (cons e5 base-acc)))) 8 (vec-make 9 nil)))))
+                      (e5 (polyline "#F59E0B" 2 loss-pts))
+                      (e6 (polyline "#2DD4BF" 2.2 auc-pts))
+                      (e7 (svg-el "circle" (put (put (put (put (map) "cx" (sk/fmt-f1 lx)) "cy" (sk/fmt-f1 ly)) "r" 3.5)
+                                                "fill" "#5EEAD4")
+                                  nil))
+                      (e8 (mono-text 34 146 "#2DD4BF" 10
+                                     (cat "Step " (str (j/jget-int last "step" 0)) ": loss=" (sk/fmt-f3 ll) " " md
+                                          " val_auc=" (sk/fmt-f3 la)))))
+                 (sk/rev-vec (cons e8 (cons e7 (cons e6 (cons e5 base-acc)))) 9))))
            (attrs (put (put (put (put (map) "class" "pg-svg-chart") "viewBox" "0 0 310 152")
                             "role" "img") "aria-label" "Alien-ML Training Curve")))
       (put (put (put (map) "empty" (j/json-false)) "attrs" attrs) "elems" elems)))
@@ -283,7 +262,7 @@
            (ftr (vec 3000000 (len posts) (to-i32 tx-id) lbl))
            (all (cons ftr (car mid)))
            (cnt (fx+ (cdr mid) 1)))
-      (sk/ok1 "events" (rev-elems-lp all (fx- cnt 1) (vec-make cnt nil)))))
+      (sk/ok1 "events" (sk/rev-vec all cnt))))
 
   ;; Build 45 deterministic nebula star descriptors [x, y, r] for Canvas 2D rendering.
   (def- nebula-stars-lp ((i i64) (wlen i64) (out (!vec any))) -> (vec any)
@@ -312,7 +291,7 @@
            (mid (star-ops-lp stars 0 (cons (vec "fillStyle" "rgba(255,255,255,0.85)") nil)))
            (sky (list (vec "fillRect" 0 0 480 360)
                       (vec "gradient" (vec 0 (at stops 0)) (vec 0.55 (at stops 1)) (vec 1 (at stops 2))))))
-      (vt/vec-of-list (reverse (append (append head mid) sky)))))
+      (sk/list-vec (reverse (append (append head mid) sky)))))
 
   ;; Build the stroked 24x24 SVG icon view tree (svg > path) for icon name (tree omitted when unknown), plus raw path d.
   (def live-icon-tree ((name str)) -> (map str any)
@@ -340,7 +319,7 @@
 
   ;; Build formatted view-model strings for the alienpic.world_card native view.
   (def live-world-card-model ((pid i64) (world str) (author str) (likes str) (saved bool)) -> (map str any)
-    (let ((md (mdot))
+    (let ((md (sk/mdot))
           (w (if (fx> (len world) 0) world "World"))
           (a (if (fx> (len author) 0) author "@nova"))
           (l (if (fx> (len likes) 0) likes "0")))
@@ -352,7 +331,7 @@
 
   ;; Build formatted status text for the alienpic.sync_bridge native view.
   (def live-sync-status-model ((tx str) (posts str) (wal-b i64)) -> (map str any)
-    (let ((md (mdot))
+    (let ((md (sk/mdot))
           (t-s (if (fx> (len tx) 0) tx "0"))
           (p-s (if (fx> (len posts) 0) posts "0")))
       (put (sk/ok1
