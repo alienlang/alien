@@ -1,9 +1,9 @@
 /*
  * ext/db_mobile/android/adm_jni.c -- Thin C11 JNI shell for AlienDB Mobile Android.
  *
- * Pure handle/generation packing, strict RFC 3629 UTF-8 & bridge-ident validation,
- * unsigned u64 durability-loss range accumulation, shell/DB slot table state machines,
- * and length/range validators live in Typed Alien-S (`lib/db_mobile/adm_jni_leaf_s.aln`).
+ * Pure handle/generation packing, strict RFC 3629 UTF-8 & bridge-ident validation, unsigned u64
+ * durability-loss range accumulation, shell/DB slot table state machines behind one slot-op entry with shell/DB
+ * pin and unpin, and length/range validators live in Typed Alien-S (`lib/db_mobile/adm_jni_leaf_s.aln`).
  * Byte-op and DB-create dispatch plans (pin, response, wipe) with out-array/sync-step/heap prechecks, open-mode
  * prechecks and variant selection with AdmOpenOpts/AdmOpenOptsV2 layout planning, sealed-key copy planning with
  * AdmSealKeyConfig layout, scalar entrypoint prechecks and result maps, and owner-id claiming live in Typed Alien-S
@@ -43,31 +43,27 @@
 #endif
 
 #define ADM_JNI_U60_MAX          ((int64_t)((1ULL << 60) - 1ULL))
-#define ADM_JNI_MAX_SHELLS       16u
-#define ADM_JNI_MAX_DBS          64u
 #define ADM_JNI_MAX_PATH_BYTES   4096u
 #define ADM_JNI_MAX_NAME_BYTES   128u
 #define ADM_JNI_MAX_BRIDGE_BYTES 64u
 #define ADM_JNI_MAX_REQ_BYTES    (16u * 1024u * 1024u)
 #define ADM_JNI_MAX_RESP_BYTES   (4u * 1024u * 1024u)
 
-enum { ADM_JNI_DUR_RECORD = 0, ADM_JNI_DUR_POLL = 1 };
+/* adm_jni_s_slot_op ops: shell ops 0..5, DB ops 8 + 0..6, shell/DB pin and unpin 16..18, durability loss 20..21. */
 enum {
-    ADM_JNI_SH_INSTALL = 0, ADM_JNI_SH_ACQUIRE = 1, ADM_JNI_SH_RELEASE = 2,
-    ADM_JNI_SH_DESTROY = 3, ADM_JNI_SH_DEC_DBS = 4, ADM_JNI_SH_ON_DB_PUB = 5
-};
-enum {
-    ADM_JNI_DB_ACQUIRE = 0, ADM_JNI_DB_RELEASE = 1, ADM_JNI_DB_SET_RESP = 2,
-    ADM_JNI_DB_CLOSE = 3, ADM_JNI_DB_PUBLISH = 4, ADM_JNI_DB_POLL_LOSS = 5, ADM_JNI_DB_CKPT_CANCEL = 6
+    ADM_JNI_SH_INSTALL = 0, ADM_JNI_SH_DESTROY = 3, ADM_JNI_SH_DEC_DBS = 4, ADM_JNI_SH_ON_DB_PUB = 5,
+    ADM_JNI_DB_SET_RESP = 10, ADM_JNI_DB_CLOSE = 11, ADM_JNI_DB_PUBLISH = 12, ADM_JNI_DB_POLL_LOSS = 13,
+    ADM_JNI_DB_CKPT_CANCEL = 14, ADM_JNI_PIN_SHELL = 16, ADM_JNI_PIN_DB = 17, ADM_JNI_UNPIN = 18,
+    ADM_JNI_DUR_RECORD = 20, ADM_JNI_DUR_POLL = 21
 };
 enum { ADM_JNI_CHK_BYTES = 0, ADM_JNI_CHK_RESP = 4, ADM_JNI_CHK_SH_CREATE = 5, ADM_JNI_CHK_JSTR = 9,
        ADM_JNI_CHK_RAND_LEN = 11 };
 
-/* Opaque, 8-byte-aligned Typed Alien-S storage: the shell slot (24B), durability-loss state (24B), and DB slot (48B)
- * field layouts live only in the adm_jni_s_shell_op / adm_jni_s_dur_loss_op / adm_jni_s_db_op docblocks. */
-typedef struct { uint64_t words[3]; } AdmJniShellSlot;
+/* Opaque, 8-byte-aligned Typed Alien-S storage: the slot tables (16 shell slots of 24B, then 64 DB slots of 48B) and
+ * durability-loss state (24B); field layouts live only in the adm_jni_s_shell_op / adm_jni_s_db_op /
+ * adm_jni_s_dur_loss_op docblocks. */
+typedef struct { uint64_t words[432]; } AdmJniTables;
 typedef struct { uint64_t words[3]; } AdmJniDurLossState;
-typedef struct { uint64_t words[6]; } AdmJniDbSlot;
 
 typedef struct {
     uint8_t          did[ADM_SEAL_DB_ID_BYTES], ar[ADM_SEAL_KEY_BYTES], sy[ADM_SEAL_KEY_BYTES];
@@ -80,13 +76,15 @@ typedef struct {
     jlong      group_id, min_gen;
 } AdmJniKeyArgs;
 
-/* Pinned DB slot fields: the io[4] words written in place by the adm_jni_s_db_op acquire op. */
+/* A shell (gen != 0) or DB slot pin: the p[5] words written in place by adm_jni_s_pin, whose unpin clears the
+ * shell/dbh word, so a dropped pin never exposes its (possibly freed) pointer. */
 typedef struct {
     int64_t             idx;
-    AdmDbHandle        *dbh;
+    union { AdmShell *shell; AdmDbHandle *dbh; };
     uint8_t            *resp;
     AdmJniDurLossState *dur;
-} AdmJniDbRef;
+    int64_t             gen;
+} AdmJniPin;
 
 /* Open-options union filled by adm_jni_s_open_plan. */
 typedef union {
@@ -114,21 +112,19 @@ enum { ADM_JNI_STR_NAME = -1, ADM_JNI_STR_STORE_ID = 0, ADM_JNI_STR_TAG = 1 };
 #define ADM_JNI_FSZ(T, f) sizeof(((const T *)0)->f)
 #define ADM_JNI_FLD(T, f, off, w) (offsetof(T, f) == (off) && ADM_JNI_FSZ(T, f) == (w))
 _Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(void *) == 8u &&
-               sizeof(bool) == 1u && sizeof(jint) == 4u && sizeof(jlong) == 8u &&
-               ADM_JNI_MAX_SHELLS == 16u && ADM_JNI_MAX_DBS == 64u && ADM_JNI_MAX_BRIDGE_BYTES == 64u &&
+               sizeof(bool) == 1u && sizeof(jint) == 4u && sizeof(jlong) == 8u && ADM_JNI_MAX_BRIDGE_BYTES == 64u &&
                ADM_JNI_MAX_RESP_BYTES == 4194304u && ADM_JNI_U60_MAX == INT64_C(1152921504606846975) &&
                ADM_SEAL_KEY_BYTES == 32u && ADM_SEAL_DB_ID_BYTES == 32u &&
                ADM_OK == 0 && ADM_ERR_BAD_ARG == -1 && ADM_ERR_LOCKED == -5 && ADM_ERR_WRONG_KEY == -19,
                "LP64/constant ABI drift");
-_Static_assert(sizeof(AdmJniShellSlot) == 24u && sizeof(AdmJniDurLossState) == 24u && sizeof(AdmJniDbSlot) == 48u &&
-               _Alignof(AdmJniShellSlot) == 8u && _Alignof(AdmJniDurLossState) == 8u && _Alignof(AdmJniDbSlot) == 8u &&
-               _Alignof(AdmJniSealKeys) == 8u, "opaque Typed Alien-S slot/state/key size or alignment drift");
-_Static_assert(ADM_JNI_DUR_RECORD == 0 && ADM_JNI_DUR_POLL == 1 &&
-               ADM_JNI_SH_INSTALL == 0 && ADM_JNI_SH_ACQUIRE == 1 && ADM_JNI_SH_RELEASE == 2 &&
-               ADM_JNI_SH_DESTROY == 3 && ADM_JNI_SH_DEC_DBS == 4 && ADM_JNI_SH_ON_DB_PUB == 5 &&
-               ADM_JNI_DB_ACQUIRE == 0 && ADM_JNI_DB_RELEASE == 1 && ADM_JNI_DB_SET_RESP == 2 &&
-               ADM_JNI_DB_CLOSE == 3 && ADM_JNI_DB_PUBLISH == 4 && ADM_JNI_DB_POLL_LOSS == 5 &&
-               ADM_JNI_DB_CKPT_CANCEL == 6 && ADM_JNI_CHK_BYTES == 0 &&
+_Static_assert(sizeof(AdmJniTables) == 3456u && sizeof(AdmJniDurLossState) == 24u && _Alignof(AdmJniTables) == 8u &&
+               _Alignof(AdmJniDurLossState) == 8u && _Alignof(AdmJniSealKeys) == 8u,
+               "opaque Typed Alien-S table/state/key size or alignment drift");
+_Static_assert(ADM_JNI_SH_INSTALL == 0 && ADM_JNI_SH_DESTROY == 3 && ADM_JNI_SH_DEC_DBS == 4 &&
+               ADM_JNI_SH_ON_DB_PUB == 5 && ADM_JNI_DB_SET_RESP == 10 && ADM_JNI_DB_CLOSE == 11 &&
+               ADM_JNI_DB_PUBLISH == 12 && ADM_JNI_DB_POLL_LOSS == 13 && ADM_JNI_DB_CKPT_CANCEL == 14 &&
+               ADM_JNI_PIN_SHELL == 16 && ADM_JNI_PIN_DB == 17 && ADM_JNI_UNPIN == 18 && ADM_JNI_DUR_RECORD == 20 &&
+               ADM_JNI_DUR_POLL == 21 && ADM_JNI_CHK_BYTES == 0 &&
                ADM_JNI_CHK_RESP == 4 && ADM_JNI_CHK_SH_CREATE == 5 && ADM_JNI_CHK_JSTR == 9 &&
                ADM_JNI_CHK_RAND_LEN == 11 && ADM_JNI_OP_CREATE_SEALED == 9 && ADM_JNI_SC_SEG_FMT == 10 &&
                ADM_JNI_PLAN_REQ == 1 && ADM_JNI_PLAN_NAME == 2 && ADM_JNI_PLAN_WIPE == 16 &&
@@ -137,10 +133,10 @@ _Static_assert(ADM_JNI_DUR_RECORD == 0 && ADM_JNI_DUR_POLL == 1 &&
                ADM_ERR_UNSUPPORTED_PLATFORM == -12 && ADM_ERR_UNSUPPORTED_PROFILE == -17 &&
                ADM_ERR_CAPACITY_EXCEEDED == -11 && ADM_ERR_UNKNOWN_OUTCOME == -14 && ADM_ERR_BAD_RECORD == -2 &&
                ADM_ERR_IO == -16, "adm_jni_s op/mode/plan selector drift");
-_Static_assert(sizeof(AdmJniDbRef) == 32u && ADM_JNI_FLD(AdmJniDbRef, idx, 0u, 8u) &&
-               ADM_JNI_FLD(AdmJniDbRef, dbh, 8u, 8u) && ADM_JNI_FLD(AdmJniDbRef, resp, 16u, 8u) &&
-               ADM_JNI_FLD(AdmJniDbRef, dur, 24u, 8u),
-               "AdmJniDbRef io[4] ABI drift");
+_Static_assert(sizeof(AdmJniPin) == 40u && ADM_JNI_FLD(AdmJniPin, idx, 0u, 8u) &&
+               ADM_JNI_FLD(AdmJniPin, shell, 8u, 8u) && ADM_JNI_FLD(AdmJniPin, dbh, 8u, 8u) &&
+               ADM_JNI_FLD(AdmJniPin, resp, 16u, 8u) && ADM_JNI_FLD(AdmJniPin, dur, 24u, 8u) &&
+               ADM_JNI_FLD(AdmJniPin, gen, 32u, 8u), "AdmJniPin p[5] ABI drift");
 _Static_assert(sizeof(AdmJniOpenOpts) == 40u && sizeof(AdmOpenOpts) == 24u && sizeof(AdmOpenOptsV2) == 40u &&
                ADM_JNI_FLD(AdmOpenOpts, require_writable, 0u, 4u) && ADM_JNI_FLD(AdmOpenOpts, mmap_override, 4u, 4u) &&
                ADM_JNI_FLD(AdmOpenOpts, open_defs_mv, 8u, 8u) && ADM_JNI_FLD(AdmOpenOpts, open_defs_mv_len, 16u, 8u) &&
@@ -164,28 +160,27 @@ _Static_assert(sizeof(AdmJniSealKeys) == 160u && ADM_JNI_FLD(AdmJniSealKeys, did
 #undef ADM_JNI_FLD
 
 static pthread_mutex_t g_adm_jni_mu = PTHREAD_MUTEX_INITIALIZER;
-static AdmJniShellSlot g_shells[ADM_JNI_MAX_SHELLS];
-static AdmJniDbSlot    g_dbs[ADM_JNI_MAX_DBS];
+static AdmJniTables    g_tab;
 static int64_t         g_next_gen = 1;
 static _Thread_local uint64_t g_thread_owner;
 static uint64_t        g_last_owner;
 
-static void adm_jni_dur_lost_cb(void *user_ctx, uint64_t from_lsn, uint64_t to_lsn) {
-    AdmJniDurLossState *st = (AdmJniDurLossState *)user_ctx;
-    if (st == NULL) return;
-    pthread_mutex_lock(&g_adm_jni_mu);
-    (void)adm_jni_s_dur_loss_op((uint8_t *)st, (int64_t)sizeof(*st), ADM_JNI_DUR_RECORD,
-                                (int64_t)from_lsn, (int64_t)to_lsn, NULL);
-    pthread_mutex_unlock(&g_adm_jni_mu);
+/* adm_jni_s_slot_op on g_tab (`dur` non-NULL for dur-loss ops); caller must hold g_adm_jni_mu. */
+static int64_t slot_op(int64_t op, AdmJniDurLossState *dur, int64_t arg0, int64_t arg1, int64_t *io) {
+    return adm_jni_s_slot_op((uint8_t *)&g_tab, (int64_t)sizeof(g_tab), (uint8_t *)dur,
+                             dur != NULL ? (int64_t)sizeof(*dur) : 0, op, arg0, arg1, io);
 }
 
-/* Run one Typed Alien-S DB (`is_db`) or shell slot-table op under the global JNI mutex. */
-static int64_t locked_op(bool is_db, int64_t op, int64_t arg0, int64_t arg1, int64_t *io) {
+/* Acquires g_adm_jni_mu (caller must not hold it) around slot_op. */
+static int64_t locked_op(int64_t op, AdmJniDurLossState *dur, int64_t arg0, int64_t arg1, int64_t *io) {
     pthread_mutex_lock(&g_adm_jni_mu);
-    int64_t r = is_db ? adm_jni_s_db_op((uint8_t *)g_dbs, (int64_t)sizeof(g_dbs), op, arg0, arg1, io)
-                      : adm_jni_s_shell_op((uint8_t *)g_shells, (int64_t)sizeof(g_shells), op, arg0, arg1, io);
+    int64_t r = slot_op(op, dur, arg0, arg1, io);
     pthread_mutex_unlock(&g_adm_jni_mu);
     return r;
+}
+
+static void adm_jni_dur_lost_cb(void *user_ctx, uint64_t from_lsn, uint64_t to_lsn) {
+    (void)locked_op(ADM_JNI_DUR_RECORD, (AdmJniDurLossState *)user_ctx, (int64_t)from_lsn, (int64_t)to_lsn, NULL);
 }
 
 /* Read a nullable array length (0 for NULL); false for a NULL env or when a JNI exception is pending or raised. */
@@ -302,52 +297,39 @@ static int32_t copy_seal_keys(JNIEnv *env, const AdmJniKeyArgs *ka, AdmJniSealKe
     return mask < 0 ? (int32_t)mask : ADM_OK;
 }
 
-/* Pin a shell (in_flight++), filling sh = { idx, gen } for release_shell; NULL for a stale handle. */
-static AdmShell *acquire_shell(jlong handle, int64_t sh[2]) {
-    return (AdmShell *)(uintptr_t)locked_op(false, ADM_JNI_SH_ACQUIRE, handle, 0, sh);
-}
-
-static void release_shell(const int64_t sh[2]) {
-    (void)locked_op(false, ADM_JNI_SH_RELEASE, sh[0], sh[1], NULL);
-}
-
-static void release_db_slot(int64_t idx) {
-    (void)locked_op(true, ADM_JNI_DB_RELEASE, idx, 0, NULL);
-}
-
-/* Pin a DB slot for the owner thread, lazily attaching its 4 MiB response buffer (OOM keeps the slot pinned). */
-static int32_t acquire_db_slot(jlong db_handle, bool want_resp, AdmJniDbRef *ref) {
-    int32_t err = (int32_t)locked_op(true, ADM_JNI_DB_ACQUIRE, db_handle, (int64_t)g_thread_owner, (int64_t *)ref);
-    if (err != ADM_OK) return err;
-    if (want_resp && ref->resp == NULL) {
-        ref->resp = (uint8_t *)malloc(ADM_JNI_MAX_RESP_BYTES);
-        if (ref->resp == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
-        (void)locked_op(true, ADM_JNI_DB_SET_RESP, ref->idx, (int64_t)(uintptr_t)ref->resp, NULL);
-    }
+/* Pin a shell (ADM_JNI_PIN_SHELL: in_flight++) or this thread's DB slot (ADM_JNI_PIN_DB) into *p; want_resp attaches a
+ * 4 MiB response buffer (private for a shell, else the slot's lazily attached one). Only a failed pin leaves nothing
+ * pinned (an OOM keeps the pin), so callers unpin exactly once. */
+static int32_t acquire_pin(int64_t op, jlong handle, bool want_resp, AdmJniPin *p) {
+    int32_t err = (int32_t)locked_op(op, NULL, handle, (int64_t)g_thread_owner, (int64_t *)p);
+    if (err != ADM_OK || !want_resp || p->resp != NULL) return err;
+    p->resp = (uint8_t *)malloc(ADM_JNI_MAX_RESP_BYTES);
+    if (p->resp == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
+    if (p->gen == 0) (void)locked_op(ADM_JNI_DB_SET_RESP, NULL, p->idx, (int64_t)(uintptr_t)p->resp, NULL);
     return ADM_OK;
+}
+
+/* Drop a live pin once (no-op if none); adm_jni_s_pin clears p->shell / p->dbh but keeps p->gen. */
+static void unpin(AdmJniPin *p) {
+    (void)locked_op(ADM_JNI_UNPIN, NULL, 0, 0, (int64_t *)p);
 }
 
 static jint close_db_impl(JNIEnv *env, jlong db_handle, jlongArray out_loss_range) {
     int64_t io[5] = { 0, 0, 0, 0, 0 };
-    int32_t err = (int32_t)locked_op(true, ADM_JNI_DB_CLOSE, db_handle, (int64_t)g_thread_owner, io);
+    int32_t err = (int32_t)locked_op(ADM_JNI_DB_CLOSE, NULL, db_handle, (int64_t)g_thread_owner, io);
     if (err != ADM_OK) return (jint)err;
     AdmJniDurLossState *dur_state = (AdmJniDurLossState *)(uintptr_t)io[1];
 
     /* Keep durability-lost callback registered across adm_db_close so final-flush failures are captured. */
     int32_t rc = adm_db_close((AdmDbHandle *)(uintptr_t)io[0]);
-    int64_t had_loss = 0, range[2] = { 0, 0 };
-    if (dur_state != NULL) {
-        pthread_mutex_lock(&g_adm_jni_mu);
-        had_loss = adm_jni_s_dur_loss_op((uint8_t *)dur_state, (int64_t)sizeof(*dur_state),
-                                         ADM_JNI_DUR_POLL, 0, 0, range);
-        pthread_mutex_unlock(&g_adm_jni_mu);
-        free(dur_state);
-    }
+    int64_t loss[3] = { 0, 0, 0 };
+    if (locked_op(ADM_JNI_DUR_POLL, dur_state, 0, 0, &loss[1]) > 0) loss[0] = 1;
+    free(dur_state);
     free((uint8_t *)(uintptr_t)io[2]);
-    (void)locked_op(false, ADM_JNI_SH_DEC_DBS, io[3], io[4], NULL);
+    (void)locked_op(ADM_JNI_SH_DEC_DBS, NULL, io[3], io[4], NULL);
 
     /* write_longs skips a NULL env (rollback path) or a null/short out_loss_range. */
-    jlong vals[3] = { had_loss > 0 ? (jlong)1 : (jlong)0, (jlong)range[0], (jlong)range[1] };
+    jlong vals[3] = { (jlong)loss[0], (jlong)loss[1], (jlong)loss[2] };
     (void)write_longs(env, out_loss_range, vals, 3);
     return (jint)rc;
 }
@@ -370,12 +352,12 @@ static jlong open_db_common(JNIEnv *env, jlong shell_handle, jstring db_name, jb
     if (st == ADM_OK && ka != NULL) st = copy_seal_keys(env, ka, &keys);
     if (st != ADM_OK) { write_int3n(env, out_flags, (jsize)width, st, 0, 0); return 0; }
 
-    int64_t sh[2] = { 0, 0 };
-    AdmShell *shell = acquire_shell(shell_handle, sh);
-    AdmJniDurLossState *dur = shell != NULL ? (AdmJniDurLossState *)calloc(1u, sizeof(*dur)) : NULL;
+    AdmJniPin pin = { 0, { NULL }, NULL, NULL, 0 };
+    st = acquire_pin(ADM_JNI_PIN_SHELL, shell_handle, false, &pin);
+    AdmJniDurLossState *dur = st == ADM_OK ? (AdmJniDurLossState *)calloc(1u, sizeof(*dur)) : NULL;
     uint8_t *defs_buf = NULL;
-    st = shell == NULL ? ADM_ERR_BAD_ARG
-        : dur == NULL ? ADM_ERR_CAPACITY_EXCEEDED : copy_jbytes_checked(env, defs_arr, defs_n, &defs_buf);
+    if (st == ADM_OK && dur == NULL) st = ADM_ERR_CAPACITY_EXCEEDED;
+    if (st == ADM_OK) st = copy_jbytes_checked(env, defs_arr, defs_n, &defs_buf);
     AdmJniOpenOpts opts;
     int32_t req_w = require_writable != JNI_FALSE ? 1 : 0;
     int64_t have = (adm_db_open_with_opts != NULL ? 1 : 0) | (adm_db_open_with_opts2 != NULL ? 2 : 0) |
@@ -389,13 +371,17 @@ static jlong open_db_common(JNIEnv *env, jlong shell_handle, jstring db_name, jb
     int32_t writable = 0, degraded = 0;
     switch (rc) {
         case ADM_JNI_OPEN_PLAIN:
-            rc = adm_db_open(shell, name_buf, req_w, &dbh, &writable, &degraded); break;
+            rc = adm_db_open(pin.shell, name_buf, req_w, &dbh, &writable, &degraded);
+            break;
         case ADM_JNI_OPEN_OPTS:
-            rc = adm_db_open_with_opts(shell, name_buf, &opts.o1, &dbh, &writable, &degraded); break;
+            rc = adm_db_open_with_opts(pin.shell, name_buf, &opts.o1, &dbh, &writable, &degraded);
+            break;
         case ADM_JNI_OPEN_OPTS2:
-            rc = adm_db_open_with_opts2(shell, name_buf, &opts.o2, &dbh, &writable, &degraded); break;
+            rc = adm_db_open_with_opts2(pin.shell, name_buf, &opts.o2, &dbh, &writable, &degraded);
+            break;
         case ADM_JNI_OPEN_SEALED:
-            rc = adm_db_open_sealed(shell, name_buf, req_w, &keys.cfg, &dbh, &writable, &degraded); break;
+            rc = adm_db_open_sealed(pin.shell, name_buf, req_w, &keys.cfg, &dbh, &writable, &degraded);
+            break;
     }
     free(defs_buf);
     if (ka != NULL) wipe_seal_keys(&keys);
@@ -406,12 +392,10 @@ static jlong open_db_common(JNIEnv *env, jlong shell_handle, jstring db_name, jb
         pthread_mutex_lock(&g_adm_jni_mu);
         int64_t tid = adm_jni_s_claim_owner(&g_thread_owner, &g_last_owner);
         int64_t io[3] = { g_next_gen, (int64_t)(uintptr_t)dbh, (int64_t)(uintptr_t)dur };
-        handle = (jlong)adm_jni_s_db_op((uint8_t *)g_dbs, (int64_t)sizeof(g_dbs), ADM_JNI_DB_PUBLISH,
-                                        tid, (sh[1] << 32) | sh[0], io);
+        handle = (jlong)slot_op(ADM_JNI_DB_PUBLISH, NULL, tid, (pin.gen << 32) | pin.idx, io);
         if (handle != 0) {
             g_next_gen = io[0];
-            (void)adm_jni_s_shell_op((uint8_t *)g_shells, (int64_t)sizeof(g_shells),
-                                     ADM_JNI_SH_ON_DB_PUB, sh[0], sh[1], NULL);
+            (void)slot_op(ADM_JNI_SH_ON_DB_PUB, NULL, pin.idx, pin.gen, NULL);
         }
         pthread_mutex_unlock(&g_adm_jni_mu);
 
@@ -424,9 +408,9 @@ static jlong open_db_common(JNIEnv *env, jlong shell_handle, jstring db_name, jb
         }
     }
     if (handle == 0) {
-        /* Unpin the shell unless its handle was stale: that leaves sh = { 0, 0 } and live gens are never 0. */
+        /* Drop the shell pin (a no-op for a stale handle, which pinned nothing). */
         free(dur);
-        if (sh[1] != 0) release_shell(sh);
+        unpin(&pin);
         write_int3n(env, out_flags, 3, rc != ADM_OK ? rc : ADM_ERR_IO, writable, degraded);
         return 0;
     }
@@ -466,13 +450,8 @@ static jbyteArray bytes_op(JNIEnv *env, jlong handle, AdmJniBytesOpKind kind, ji
     }
 
     /* Creates pin the shell and use a private response buffer; DB ops pin the slot and its reusable buffer. */
-    int64_t sh[2] = { 0, 0 };
-    AdmJniDbRef ref = { 0, NULL, NULL, NULL };
-    AdmShell *shell = (plan[0] & ADM_JNI_PLAN_SHELL) != 0 ? acquire_shell(handle, sh) : NULL;
-    if ((plan[0] & ADM_JNI_PLAN_SHELL) == 0) st = acquire_db_slot(handle, true, &ref);
-    else if (shell == NULL) st = ADM_ERR_BAD_ARG;
-    else ref.resp = (uint8_t *)malloc(ADM_JNI_MAX_RESP_BYTES);
-    if (st == ADM_OK && ref.resp == NULL) st = ADM_ERR_CAPACITY_EXCEEDED;
+    AdmJniPin pin = { 0, { NULL }, NULL, NULL, 0 };
+    st = acquire_pin((plan[0] & ADM_JNI_PLAN_SHELL) != 0 ? ADM_JNI_PIN_SHELL : ADM_JNI_PIN_DB, handle, true, &pin);
     uint8_t *req = NULL;
     if (st == ADM_OK) st = copy_jbytes_checked(env, req_bytes, req_len, &req);
 
@@ -480,87 +459,90 @@ static jbyteArray bytes_op(JNIEnv *env, jlong handle, AdmJniBytesOpKind kind, ji
     int32_t rc = st != ADM_OK ? st : ADM_ERR_UNSUPPORTED_PROFILE, aux = 0, skew = 0;
     switch (st != ADM_OK ? -1 : (int)kind) {
         case ADM_JNI_OP_EXEC_RAW:
-            rc = adm_db_exec_raw(ref.dbh, req, req_len, ref.resp, cap, &resp_len); break;
+            rc = adm_db_exec_raw(pin.dbh, req, req_len, pin.resp, cap, &resp_len);
+            break;
         case ADM_JNI_OP_WRITE_RAW:
-            rc = adm_db_write_raw(ref.dbh, req, req_len, arg_i32, ref.resp, cap, &resp_len); break;
+            rc = adm_db_write_raw(pin.dbh, req, req_len, arg_i32, pin.resp, cap, &resp_len);
+            break;
         case ADM_JNI_OP_CHECKPOINT:
-            rc = adm_db_maintain_checkpoint(ref.dbh, ref.resp, cap, &resp_len); break;
+            rc = adm_db_maintain_checkpoint(pin.dbh, pin.resp, cap, &resp_len);
+            break;
         case ADM_JNI_OP_SYNC_DURABLE:
-            rc = adm_db_sync_step_durable(ref.dbh, req, req_len, ref.resp, cap, &resp_len); break;
+            rc = adm_db_sync_step_durable(pin.dbh, req, req_len, pin.resp, cap, &resp_len);
+            break;
         case ADM_JNI_OP_SYNC_SEAL:
             if (adm_db_sync_seal != NULL)
-                rc = adm_db_sync_seal(ref.dbh, arg_i32, req, req_len, ref.resp, cap, &resp_len);
+                rc = adm_db_sync_seal(pin.dbh, arg_i32, req, req_len, pin.resp, cap, &resp_len);
             break;
         case ADM_JNI_OP_SYNC_OPEN:
             if (adm_db_sync_open != NULL)
-                rc = adm_db_sync_open(ref.dbh, arg_i32, req, req_len, ref.resp, cap, &resp_len);
+                rc = adm_db_sync_open(pin.dbh, arg_i32, req, req_len, pin.resp, cap, &resp_len);
             break;
         case ADM_JNI_OP_SYNC_PASS:
             if (adm_db_sync_pass_sealed != NULL)
-                rc = adm_db_sync_pass_sealed(ref.dbh, name_buf, (int64_t)x, (int64_t)y, ref.resp, cap, &resp_len,
+                rc = adm_db_sync_pass_sealed(pin.dbh, name_buf, (int64_t)x, (int64_t)y, pin.resp, cap, &resp_len,
                                              &aux, &skew);
             break;
         case ADM_JNI_OP_SYNC_STEP:
             if (adm_db_sync_step_sealed != NULL)
-                rc = adm_db_sync_step_sealed(ref.dbh, arg_i32, name_buf, req, req_len, (int64_t)x, (int64_t)y,
-                                             ref.resp, cap, &resp_len, &aux, &skew);
+                rc = adm_db_sync_step_sealed(pin.dbh, arg_i32, name_buf, req, req_len, (int64_t)x, (int64_t)y,
+                                             pin.resp, cap, &resp_len, &aux, &skew);
             break;
         case ADM_JNI_OP_CREATE:
-            rc = adm_db_create(shell, name_buf, arg_i32, (uint64_t)x, req, req_len, ref.resp, cap, &resp_len);
+            rc = adm_db_create(pin.shell, name_buf, arg_i32, (uint64_t)x, req, req_len, pin.resp, cap, &resp_len);
             break;
         case ADM_JNI_OP_CREATE_SEALED:
             if (adm_db_create_sealed != NULL)
-                rc = adm_db_create_sealed(shell, name_buf, arg_i32, (uint64_t)x, &keys.cfg, req, req_len, ref.resp,
+                rc = adm_db_create_sealed(pin.shell, name_buf, arg_i32, (uint64_t)x, &keys.cfg, req, req_len, pin.resp,
                                           cap, &resp_len);
             break;
     }
     if ((plan[0] & ADM_JNI_PLAN_WIPE) != 0) adm_seal_wipe_bytes(req, req_len);
     free(req);
     if (ka != NULL) wipe_seal_keys(&keys);
-    if (shell != NULL) release_shell(sh);
+    if (pin.gen != 0) unpin(&pin);
     /* Sync-open (kind 5, the only WIPE_RESP op) output is plaintext: once its weak core ran, wipe the whole buffer. */
-    jbyteArray res = finish_jbyte_resp(env, &rc, ref.resp, resp_len, (int32_t)plan[1], (int32_t)plan[2]);
+    jbyteArray res = finish_jbyte_resp(env, &rc, pin.resp, resp_len, (int32_t)plan[1], (int32_t)plan[2]);
     if ((plan[0] & ADM_JNI_PLAN_WIPE_RESP) != 0 && st == ADM_OK && adm_db_sync_open != NULL)
-        adm_seal_wipe_bytes(ref.resp, cap);
-    if (sh[1] != 0) free(ref.resp);
-    else if (ref.dbh != NULL) release_db_slot(ref.idx);
+        adm_seal_wipe_bytes(pin.resp, cap);
+    if (pin.gen != 0) free(pin.resp);
+    else unpin(&pin);
     write_int3n(env, out, out_n, rc, aux, skew);
     return res;
 }
 
 /* Core call for scalar entrypoint `kind` on its pinned shell or DB slot; any scalar result lands in *v. */
-static int32_t scalar_core(int kind, AdmShell *shell, const AdmJniDbRef *ref, const char *name, jint arg,
-                           uint64_t *v) {
+static int32_t scalar_core(int kind, const AdmJniPin *p, const char *name, jint arg, uint64_t *v) {
     int32_t cls = 0, rc = ADM_OK;
     switch (kind) {
         case ADM_JNI_SC_DESTROY_DB:
-            return adm_db_destroy(shell, name);
+            return adm_db_destroy(p->shell, name);
         case ADM_JNI_SC_PROFILE:
-            return adm_db_profile_level(shell);
+            return adm_db_profile_level(p->shell);
         case ADM_JNI_SC_DUR_CLASS:
-            rc = adm_shell_detect_class(shell, &cls);
+            rc = adm_shell_detect_class(p->shell, &cls);
             *v = (uint64_t)(int64_t)cls;
             return rc;
         case ADM_JNI_SC_FREE_SPACE:
-            return adm_shell_free_space(shell, v);
+            return adm_shell_free_space(p->shell, v);
         case ADM_JNI_SC_SET_MMAP:
-            return adm_shell_set_mmap_enabled != NULL ? adm_shell_set_mmap_enabled(shell, arg != 0)
+            return adm_shell_set_mmap_enabled != NULL ? adm_shell_set_mmap_enabled(p->shell, arg != 0)
                                                       : ADM_ERR_UNSUPPORTED_PLATFORM;
         case ADM_JNI_SC_MMAP:
-            return (adm_shell_mmap_enabled != NULL && adm_shell_mmap_enabled(shell)) ? 1 : 0;
+            return (adm_shell_mmap_enabled != NULL && adm_shell_mmap_enabled(p->shell)) ? 1 : 0;
         case ADM_JNI_SC_FLUSH:
-            return adm_db_flush(ref->dbh, v);
+            return adm_db_flush(p->dbh, v);
         case ADM_JNI_SC_DUR_CB:
-            return adm_db_set_durability_lost_cb(ref->dbh, arg != 0 ? adm_jni_dur_lost_cb : NULL,
-                                                 arg != 0 ? ref->dur : NULL);
+            return adm_db_set_durability_lost_cb(p->dbh, arg != 0 ? adm_jni_dur_lost_cb : NULL,
+                                                 arg != 0 ? p->dur : NULL);
         case ADM_JNI_SC_MANIFEST_GEN:
-            return adm_db_manifest_generation != NULL ? adm_db_manifest_generation(ref->dbh, v)
+            return adm_db_manifest_generation != NULL ? adm_db_manifest_generation(p->dbh, v)
                                                       : ADM_ERR_UNSUPPORTED_PROFILE;
         case ADM_JNI_SC_MAPPED:
-            *v = adm_db_mapped_segment_count != NULL ? adm_db_mapped_segment_count(ref->dbh) : 0u;
+            *v = adm_db_mapped_segment_count != NULL ? adm_db_mapped_segment_count(p->dbh) : 0u;
             return ADM_OK;
         default:
-            return adm_db_set_seg_format != NULL ? adm_db_set_seg_format(ref->dbh, (int32_t)arg)
+            return adm_db_set_seg_format != NULL ? adm_db_set_seg_format(p->dbh, (int32_t)arg)
                                                  : ADM_ERR_UNSUPPORTED_PLATFORM;
     }
 }
@@ -577,24 +559,19 @@ static jint scalar_call(JNIEnv *env, jlong handle, int kind, jint arg, jstring n
     if (rc == ADM_OK && kind == ADM_JNI_SC_DESTROY_DB) {
         rc = copy_jstring_utf8(env, name, name_buf, sizeof(name_buf), ADM_JNI_STR_NAME);
     }
-    bool db = io[1] != 0;
-    int64_t sh[2] = { 0, 0 };
-    AdmJniDbRef ref = { 0, NULL, NULL, NULL };
-    AdmShell *shell = rc == ADM_OK && !db ? acquire_shell(handle, sh) : NULL;
-    if (rc == ADM_OK) rc = db ? acquire_db_slot(handle, false, &ref) : shell != NULL ? ADM_OK : ADM_ERR_BAD_ARG;
+    AdmJniPin pin = { 0, { NULL }, NULL, NULL, 0 };
+    if (rc == ADM_OK) rc = acquire_pin(io[1] != 0 ? ADM_JNI_PIN_DB : ADM_JNI_PIN_SHELL, handle, false, &pin);
     uint64_t v = 0u;
     if (rc == ADM_OK) {
-        rc = scalar_core(kind, shell, &ref, name_buf, arg, &v);
-        if (db) release_db_slot(ref.idx);
-        else release_shell(sh);
+        rc = scalar_core(kind, &pin, name_buf, arg, &v);
+        unpin(&pin);
     }
     int64_t width = adm_jni_s_call_post(kind, rc, (int64_t)v, io);
     jlong val = (jlong)io[0];
     bool ok = true;
     if (width == 1) ok = write_int3n(env, (jintArray)out, 1, (int32_t)val, 0, 0);
     if (width == 2) ok = write_longs(env, (jlongArray)out, &val, 1);
-    int64_t r = ok ? io[1] : io[2];
-    return (r < INT32_MIN || r > INT32_MAX) ? ADM_ERR_BAD_ARG : (jint)r;
+    return (jint)(ok ? io[1] : io[2]);
 }
 
 JNIEXPORT jlong JNICALL Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate(
@@ -615,7 +592,7 @@ JNIEXPORT jlong JNICALL Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate(
     AdmShell *shell = NULL;
     int32_t rc = adm_shell_create(&cfg, &shell);
     if (rc == ADM_OK && shell == NULL) rc = ADM_ERR_IO;
-    jlong handle = rc == ADM_OK ? locked_op(false, ADM_JNI_SH_INSTALL, (int64_t)(uintptr_t)shell, 0, &g_next_gen) : 0;
+    jlong handle = rc == ADM_OK ? locked_op(ADM_JNI_SH_INSTALL, NULL, (int64_t)(uintptr_t)shell, 0, &g_next_gen) : 0;
     if (rc == ADM_OK && handle == 0) {
         (void)adm_shell_destroy(shell);
         rc = ADM_ERR_CAPACITY_EXCEEDED;
@@ -628,7 +605,7 @@ JNIEXPORT jint JNICALL Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy(
     JNIEnv *env, jclass clazz, jlong shell_handle) {
     (void)env; (void)clazz;
     int64_t sh_ptr = 0;
-    int32_t err = (int32_t)locked_op(false, ADM_JNI_SH_DESTROY, shell_handle, 0, &sh_ptr);
+    int32_t err = (int32_t)locked_op(ADM_JNI_SH_DESTROY, NULL, shell_handle, 0, &sh_ptr);
     return err != ADM_OK ? (jint)err : (jint)adm_shell_destroy((AdmShell *)(uintptr_t)sh_ptr);
 }
 
@@ -701,12 +678,8 @@ JNIEXPORT jint JNICALL Java_com_alien_dbmobile_AlienDBNative_nativePollDurabilit
     if (!jarray_len_ok(env, out_range, 2)) return ADM_ERR_BAD_ARG;
     int64_t ds_ptr = 0, range[2] = { 0, 0 }, had_loss = 0;
     pthread_mutex_lock(&g_adm_jni_mu);
-    int32_t err = (int32_t)adm_jni_s_db_op((uint8_t *)g_dbs, (int64_t)sizeof(g_dbs), ADM_JNI_DB_POLL_LOSS,
-                                           db_handle, (int64_t)g_thread_owner, &ds_ptr);
-    if (err == ADM_OK) {
-        had_loss = adm_jni_s_dur_loss_op((uint8_t *)(uintptr_t)ds_ptr, (int64_t)sizeof(AdmJniDurLossState),
-                                         ADM_JNI_DUR_POLL, 0, 0, range);
-    }
+    int32_t err = (int32_t)slot_op(ADM_JNI_DB_POLL_LOSS, NULL, db_handle, (int64_t)g_thread_owner, &ds_ptr);
+    if (err == ADM_OK) had_loss = slot_op(ADM_JNI_DUR_POLL, (AdmJniDurLossState *)(uintptr_t)ds_ptr, 0, 0, range);
     pthread_mutex_unlock(&g_adm_jni_mu);
     if (err != ADM_OK) return (jint)err;
     if (had_loss <= 0) return 0;
@@ -847,7 +820,7 @@ JNIEXPORT void JNICALL Java_com_alien_dbmobile_AlienDBNative_nativeRequestCheckp
     JNIEnv *env, jclass clazz, jlong db_handle) {
     (void)env; (void)clazz;
     pthread_mutex_lock(&g_adm_jni_mu);
-    int64_t dp = adm_jni_s_db_op((uint8_t *)g_dbs, (int64_t)sizeof(g_dbs), ADM_JNI_DB_CKPT_CANCEL, db_handle, 0, NULL);
+    int64_t dp = slot_op(ADM_JNI_DB_CKPT_CANCEL, NULL, db_handle, 0, NULL);
     if (dp != 0 && adm_db_request_ckpt_cancel != NULL) adm_db_request_ckpt_cancel((AdmDbHandle *)(uintptr_t)dp);
     pthread_mutex_unlock(&g_adm_jni_mu);
 }
