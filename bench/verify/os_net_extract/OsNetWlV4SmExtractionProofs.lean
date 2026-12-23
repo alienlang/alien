@@ -22,8 +22,7 @@ private theorem aIsFix_true {x : Int} (hlo : -1152921504606846976 <= x)
 
 private theorem aIn61_true {x : Int} (hlo : -1152921504606846976 <= x)
     (hhi : x <= 1152921504606846975) : aIn61 (AVal.int x) = true := by
-  simp only [aIn61, decide_eq_true_eq]
-  omega
+  simp_all
 
 private theorem aRet61_eq {x : Int} (hlo : -1152921504606846976 <= x)
     (hhi : x <= 1152921504606846975) : aRet61 (AVal.int x) = AVal.int x := by
@@ -77,8 +76,7 @@ theorem WSM4E1_extracted_constants_exact :
     fo_ifc_down_int = 2 ∧
     fo_ifc_starting_int = 3 ∧
     fo_ifc_dead_int = 4 := by
-  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-          rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  decide
 
 /-- WSM4E2: Extracted `valid_transition_p_typed` from `lib/os/net_wl_failover.aln`
     matches `specIfcTransition` identically across all 25 `(oldSt, newSt)` pairs of
