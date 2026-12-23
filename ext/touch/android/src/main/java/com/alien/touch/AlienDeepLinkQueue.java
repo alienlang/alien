@@ -1,7 +1,7 @@
 package com.alien.touch;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -23,103 +23,86 @@ public final class AlienDeepLinkQueue {
 
     public interface Diagnostic { void onDrop(String reason, String routeOrNull, long ingressIdOrZero); }
 
-    private final ArrayDeque<Entry> fifo = new ArrayDeque<Entry>(FIFO_CAPACITY);
+    /* FIFO state, epoch stamping and drop accounting live in the am_and_s_dl ledger (am_android_leaf_s.aln): words
+     * 0 count, 1 committed code epoch, 2 next ingress id, 3..6 overflow / stale-epoch / invalid-route / post-teardown
+     * counters, 7 mounted, 8 torn down, 10 / 11.. reported slots, 27.. FIFO order (slot ids), 43.. ingress id and 59..
+     * code epoch per slot. Java keeps only each slot's route. */
+    private static final int DL_ENQ = 0, DL_MOUNT = 1, DL_ADVANCE = 2, DL_PEEK = 3, DL_POP = 4, DL_TEARDOWN = 5;
+    private final long[] lg = new long[75];
+    private final String[] routes = new String[FIFO_CAPACITY];
     private final long instanceGen;
     private final Diagnostic diag;
-    private long committedCodeEpoch = UNRESOLVED_CODE_EPOCH, nextIngressId = 1L;
-    private long overflowDropCount, staleEpochDropCount, invalidRouteDropCount, postTeardownIgnoredCount;
-    private boolean firstMountCommitted, tornDown;
 
     public AlienDeepLinkQueue(long instanceGen, Diagnostic diag) {
         this.instanceGen = instanceGen;
         this.diag = (diag != null) ? diag : (reason, route, id) -> {};
+        lg[1] = UNRESOLVED_CODE_EPOCH;
+        lg[2] = 1L;
     }
+
+    private long dl(int op, long v) {
+        return AlienJniBridge.leafCall(AlienJniBridge.LEAF_DEEP_LINK, null, 0, 0, lg, null, op, v, 0L, 0L, 0L, 0L);
+    }
+
+    private Entry entry(int slot) { return new Entry(lg[43 + slot], instanceGen, lg[59 + slot], routes[slot]); }
 
     public long getInstanceGen()            { return instanceGen; }
-    public long getCommittedCodeEpoch()     { return committedCodeEpoch; }
-    public boolean isMounted()              { return firstMountCommitted; }
-    public boolean isTornDown()             { return tornDown; }
-    public int size()                       { return fifo.size(); }
-    public long overflowDropCount()         { return overflowDropCount; }
-    public long staleEpochDropCount()       { return staleEpochDropCount; }
-    public long invalidRouteDropCount()     { return invalidRouteDropCount; }
-    public long postTeardownIgnoredCount()  { return postTeardownIgnoredCount; }
+    public long getCommittedCodeEpoch()     { return lg[1]; }
+    public boolean isMounted()              { return lg[7] != 0L; }
+    public boolean isTornDown()             { return lg[8] != 0L; }
+    public int size()                       { return (int) lg[0]; }
+    public long overflowDropCount()         { return lg[3]; }
+    public long staleEpochDropCount()       { return lg[4]; }
+    public long invalidRouteDropCount()     { return lg[5]; }
+    public long postTeardownIgnoredCount()  { return lg[6]; }
 
     public long enqueueVerifiedUrl(String httpsUrl, Set<String> allowedHosts, Set<String> allowedRoutes) {
-        if (tornDown) { postTeardownIgnoredCount++; return 0L; }
-        String[] parsed = AlienImageUriValidator.parseDeepLinkUrl(httpsUrl);
-        if (parsed == null) { invalidRouteDropCount++; diag.onDrop("invalid-url", httpsUrl, 0L); return 0L; }
-        if (allowedHosts == null || !allowedHosts.contains(parsed[0])) {
-            invalidRouteDropCount++; diag.onDrop("host-denied", httpsUrl, 0L); return 0L;
-        }
-        if (allowedRoutes == null || !allowedRoutes.contains(parsed[1])) {
-            invalidRouteDropCount++; diag.onDrop("route-denied", parsed[1], 0L); return 0L;
-        }
-        return enqueue(parsed[1]);
+        String[] p = isTornDown() ? null : AlienImageUriValidator.parseDeepLinkUrl(httpsUrl);
+        String reason = (p == null) ? "invalid-url" : (allowedHosts == null || !allowedHosts.contains(p[0]))
+            ? "host-denied" : (allowedRoutes == null || !allowedRoutes.contains(p[1])) ? "route-denied" : null;
+        if (reason == null) return enqueue(p[1]);
+        if (dl(DL_ENQ, 0L) == 0L && lg[11] == 1L) diag.onDrop(reason, reason.startsWith("route") ? p[1] : httpsUrl, 0L);
+        return 0L;
     }
 
+    /** Ingress id, or 0 when dropped (ledger word 11 = reason: 0 torn down, 1 invalid route, 2 FIFO full). */
     public long enqueue(String route) {
-        if (tornDown) { postTeardownIgnoredCount++; return 0L; }
-        if (!AlienImageUriValidator.isValidDeepLinkRoute(route)) {
-            invalidRouteDropCount++; diag.onDrop("invalid-route", route, 0L); return 0L;
-        }
-        if (fifo.size() >= FIFO_CAPACITY) {
-            overflowDropCount++; diag.onDrop("overflow-drop-newest", route, 0L); return 0L;
-        }
-        long id = nextIngressId++;
-        fifo.addLast(new Entry(id, instanceGen, firstMountCommitted ? committedCodeEpoch : UNRESOLVED_CODE_EPOCH, route));
+        long id = dl(DL_ENQ, (!isTornDown() && AlienImageUriValidator.isValidDeepLinkRoute(route)) ? 1L : 0L);
+        if (id > 0L) routes[(int) lg[11]] = route;
+        else if (lg[11] != 0L) diag.onDrop((lg[11] == 2L) ? "overflow-drop-newest" : "invalid-route", route, 0L);
         return id;
     }
 
-    private void checkPositiveMonotonicEpoch(long epoch) {
-        if (epoch <= 0L) throw new IllegalArgumentException("codeEpoch must be positive: " + epoch);
-        if (committedCodeEpoch > 0L && epoch < committedCodeEpoch) {
-            throw new IllegalArgumentException("codeEpoch regressed: " + epoch + " < " + committedCodeEpoch);
+    /** MOUNT / ADVANCE: IAE on a non-positive or regressing epoch; stale entries are reported after the ledger op. */
+    private void epochOp(int op, long epoch) {
+        long r = dl(op, epoch);
+        if (r == -1L) throw new IllegalArgumentException("codeEpoch must be positive: " + epoch);
+        if (r == -2L) throw new IllegalArgumentException("codeEpoch regressed: " + epoch + " < " + lg[1]);
+        int n = (int) lg[10];
+        String[] dropped = new String[n];
+        long[] ids = new long[n];
+        for (int i = 0; i < n; i++) {
+            int s = (int) lg[11 + i];
+            dropped[i] = routes[s]; ids[i] = lg[43 + s]; routes[s] = null;
         }
+        for (int i = 0; i < n; i++) diag.onDrop("stale-epoch", dropped[i], ids[i]);
     }
 
-    public void markFirstMountCommitted(long codeEpoch) {
-        if (tornDown) return;
-        if (firstMountCommitted) { if (codeEpoch != committedCodeEpoch) onCodeEpochAdvanced(codeEpoch); return; }
-        checkPositiveMonotonicEpoch(codeEpoch);
-        firstMountCommitted = true;
-        committedCodeEpoch = codeEpoch;
-        if (fifo.isEmpty()) return;
-        ArrayList<Entry> snap = new ArrayList<Entry>(fifo);
-        fifo.clear();
-        for (Entry e : snap) {
-            fifo.addLast(new Entry(e.ingressId, e.instanceGen,
-                (e.codeEpoch == UNRESOLVED_CODE_EPOCH) ? codeEpoch : e.codeEpoch, e.route));
-        }
-    }
+    public void markFirstMountCommitted(long codeEpoch) { epochOp(DL_MOUNT, codeEpoch); }
 
-    public void onCodeEpochAdvanced(long newCodeEpoch) {
-        if (tornDown) return;
-        checkPositiveMonotonicEpoch(newCodeEpoch);
-        committedCodeEpoch = newCodeEpoch;
-        if (!firstMountCommitted || fifo.isEmpty()) return;
-        ArrayList<Entry> kept = new ArrayList<Entry>(fifo.size());
-        for (Entry e : fifo) {
-            if (e.codeEpoch == newCodeEpoch) kept.add(e);
-            else if (e.codeEpoch == UNRESOLVED_CODE_EPOCH) kept.add(new Entry(e.ingressId, e.instanceGen, newCodeEpoch, e.route));
-            else { staleEpochDropCount++; diag.onDrop("stale-epoch", e.route, e.ingressId); }
-        }
-        fifo.clear();
-        fifo.addAll(kept);
-    }
+    public void onCodeEpochAdvanced(long newCodeEpoch) { epochOp(DL_ADVANCE, newCodeEpoch); }
 
     public Entry peekDrainable() {
-        if (tornDown || !firstMountCommitted || fifo.isEmpty()) return null;
-        Entry head = fifo.peekFirst();
-        return (head.codeEpoch == committedCodeEpoch && head.codeEpoch > 0L) ? head : null;
+        int s = (int) dl(DL_PEEK, 0L);
+        return (s < 0) ? null : entry(s);
     }
 
     private boolean popExactHead(long ingressId, String dropReason) {
-        if (tornDown) return false;
-        Entry head = fifo.peekFirst();
-        if (head == null || head.ingressId != ingressId) return false;
-        fifo.pollFirst();
-        if (dropReason != null) diag.onDrop(dropReason, head.route, head.ingressId);
+        int s = (int) dl(DL_POP, ingressId);
+        if (s < 0) return false;
+        String route = routes[s];
+        routes[s] = null;
+        if (dropReason != null) diag.onDrop(dropReason, route, ingressId);
         return true;
     }
 
@@ -127,13 +110,15 @@ public final class AlienDeepLinkQueue {
     public boolean dropFaultedHead(long ingressId) { return popExactHead(ingressId, "app-trap"); }
 
     public int tearDown() {
-        if (tornDown) return 0;
-        tornDown = true;
-        int n = fifo.size();
-        fifo.clear();
-        firstMountCommitted = false;
-        return n;
+        int dropped = (int) dl(DL_TEARDOWN, 0L);
+        if (dropped >= 0) Arrays.fill(routes, null);
+        return dropped;
     }
 
-    public List<Entry> snapshot() { return Collections.unmodifiableList(new ArrayList<Entry>(fifo)); }
+    public List<Entry> snapshot() {
+        ArrayList<Entry> out = new ArrayList<Entry>(size());
+        int h = (int) ((lg[9] >>> 16) & 15L);
+        for (int i = 0, n = size(); i < n; i++) out.add(entry((int) lg[27 + ((h + i) & 15)]));
+        return Collections.unmodifiableList(out);
+    }
 }
