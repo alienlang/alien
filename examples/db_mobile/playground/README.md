@@ -18,13 +18,13 @@ run all pure playground logic in compiled Pure-Alien Wasm32 rather than JS:
   render trees) through one `pg_view_json` export.
 - **`pg_fmt.aln`:** JS-parity byte, latency, `toFixed(3)`, and locale formatters, manifest validation, and the render
   node serializers.
-- **`pg_step.aln`:** resumable controller step machines (catalog seeding, replica bootstrap and PK-lane recovery, cursor
-  scans, corpus scaling, bounded sync passes, BM25 / HNSW / hybrid RRF search with row hydration, note writes, the
-  sealed-store open, the tamper verdict, and the bench with BFPRT medians). Each `pg_step_json` call maps `{p, s, r}` to
-  exactly `{s, op}` (a state delta plus one SDK op) or exactly `{done}`; state stays `O(1)` (total bridge work `O(k)`
-  per search) because rows, sync wires, embeddings, latency samples, and raw and hydrated search hits live in the
-  bridge's per-run register. BigInt cursors, PKs, and clocks must lie in the exact signed i61 range `[-2^60, 2^60 - 1]`:
-  anything else fails closed, and an exhausted note lane is reported explicitly instead of wrapping.
+- **`pg_step.aln`:** resumable controller step machines (OPFS-first boot with in-memory fallback, catalog seeding,
+  replica bootstrap and PK-lane recovery, cursor scans, corpus scaling, bounded sync passes, BM25 / HNSW / hybrid RRF
+  search with row hydration, note writes, the sealed-store open, the tamper verdict, and the bench with BFPRT medians).
+  Each `pg_step_json` call maps `{p, s, r}` to exactly `{s, op}` (a state delta plus one SDK op) or exactly `{done}`;
+  state stays `O(1)` (bridge work `O(k)` per search): rows, sync wires, embeddings, latency samples, and search hits
+  live in the bridge's per-run register. BigInt cursors, PKs, and clocks must lie in the signed i61 range
+  `[-2^60, 2^60 - 1]` (anything else fails closed), and an exhausted note lane is reported instead of wrapping.
 - **`pg_act.aln`:** every UI action id as a token script (busy labels, controller calls, result patches, replica
   refreshes, and the online auto-sync); any failed op runs only the cleanup tokens (restoring exactly the buttons that
   action marked busy) before the bridge rethrows the original error.
@@ -38,8 +38,8 @@ bytes across a bounds-checked bridge (disjoint input/output spans, temporary spa
 as one thin SDK / DOM call (synchronous ops resume in the same turn, and any step that is not exactly `{s, op}` or
 `{done}` fails closed), and applies patches through one fail-closed `buildTree` (per-namespace HTML and SVG tag
 allowlists, per-tag attribute allowlists, no `on*`, `style`, `srcdoc`, or `javascript:` / `vbscript:` / `data:` values,
-and text never parsed as HTML). `tests/db_mobile/playground_core_suite.aln` checks the pure modules natively, including
-every step machine and action script driven with scripted op results.
+and text never parsed as HTML). `tests/db_mobile/playground_{core,ctrl}_suite.aln` check the pure modules natively,
+driving every step machine and action script with scripted op results.
 
 ## Live Panels
 
@@ -80,8 +80,8 @@ configure `frame-ancestors 'none'` on the document response and a matching restr
 # 1. Build and verify the offline CSP-clean /db-mobile/ Pages bundle
 ./build/alien-run --lib-dir lib examples/db_mobile/playground/publish_pages.aln --out-dir build/db-mobile-pages
 
-# 2. Run the full wrapper: native core suite, bundle checks, the JS-only Node E2E (faulty cores, fake-DOM UI, races,
-#    Worker fallback), and the Pure-Alien E2E scenario program (integrity, bridge, C-ABI, OPFS, live panels, reopen)
+# 2. Run the full wrapper: native core suites, bundle checks, the JS-only Node E2E (faulty cores, fake-DOM UI), and
+#    the Pure-Alien E2E scenario program (integrity, bridge, C-ABI, OPFS, live panels, reopen, races, Worker fallback)
 ./build/alien-run --lib-dir lib tests/db_mobile/playground_pages_test.aln
 
 # 3. Serve locally over HTTP (desktop or Mobile Safari on iOS Simulator)
