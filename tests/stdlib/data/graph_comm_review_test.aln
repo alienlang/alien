@@ -1,8 +1,8 @@
 ;;; Regression fixtures for spectral ordering, weighted sweeps, CSR validation and iteration budgets.
 (import result :as r)
-(import graph_comm :as g)
-(import graph_cent :as c)
-(import graph_spectral :as s)
+(import query.graph_comm :as g)
+(import query.graph_cent :as c)
+(import query.graph_spectral :as s)
 
 ;; Keeps assertion failures separate from the library's Result surface.
 (def- (ok a) ((p (r/Result a str))) -> a
@@ -87,7 +87,7 @@
 
 ;; Rejects truncated graphs independently of the policy-cap check.
 (def main-h4-shape () -> bool
-  (let* ((a (car (parse-lisp "#(__struct_graph_comm/analyticsgraph 1)")))
+  (let* ((a (car (parse-lisp "#(__struct_query.graph_comm/analyticsgraph 1)")))
          (z (i32-vec-make 0 0)) (w (f64-vec-make 0 0.0)) (p (g/graph-default-limits)))
     (and (check (reject (g/graph-triangles a)) "truncated graph accepted by triangle count")
          (check (reject (g/graph-kcore a)) "truncated graph accepted by cores")
@@ -103,17 +103,17 @@
          (check (reject (s/graph-fiedler a 1e-10 100)) "truncated graph accepted by eigensolver")
          (check (reject (s/graph-sweep-cut a 1e-10 100)) "truncated graph accepted by sweep")
          (check (reject (s/graph-spectral-cluster a 1 1e-10 100 0)) "truncated graph accepted by spectral clustering")
-         (check (reject (c/graph-pagerank (tagged-graph (vec '__struct_graph_comm/analyticsgraph
+         (check (reject (c/graph-pagerank (tagged-graph (vec '__struct_query.graph_comm/analyticsgraph
                           1 (i32-vec-from-list '(0 9)) z w nil t p z)) 0.85 1e-10 100)) "row boundary outside arc storage")
-         (check (reject (c/graph-pagerank (tagged-graph (vec '__struct_graph_comm/analyticsgraph
+         (check (reject (c/graph-pagerank (tagged-graph (vec '__struct_query.graph_comm/analyticsgraph
                           1 (i32-vec-from-list '(0 1)) (i32-vec-make 1 1) w nil t p z)) 0.85 1e-10 100)) "destination outside graph")
-         (check (reject (g/graph-triangles (tagged-graph (vec '__struct_graph_comm/analyticsgraph
+         (check (reject (g/graph-triangles (tagged-graph (vec '__struct_query.graph_comm/analyticsgraph
                           1 (i32-vec-from-list '(0 1)) (i32-vec-make 1 0) w t t p (i32-vec-make 1 0))))) "invalid reverse-arc witness"))))
 
 ;; Small malformed serialized policies must be rejected before allocation or indexing.
 (def main-h4 () -> bool
-  (let* ((p (car (parse-lisp "#(__struct_graph_comm/graphanalyticslimits 33554432 0 0)")))
-         (short (car (parse-lisp "#(__struct_graph_comm/graphanalyticslimits 1)"))) (z (i32-vec-make 0 0)))
+  (let* ((p (car (parse-lisp "#(__struct_query.graph_comm/graphanalyticslimits 33554432 0 0)")))
+         (short (car (parse-lisp "#(__struct_query.graph_comm/graphanalyticslimits 1)"))) (z (i32-vec-make 0 0)))
     (and (check (reject (g/graph-build 1 z z (f64-vec-make 0 0.0) t p)) "invalid declared cap accepted")
          (check (reject (g/graph-build 1 z z (f64-vec-make 0 0.0) t short)) "truncated policy accepted")
          (main-h4-shape))))
@@ -199,7 +199,7 @@
   (let* ((src (i32-vec-from-list (list 0 1 2 3 0 2 4 5 4 4 1 3)))
          (dst (i32-vec-from-list (list 1 2 0 4 0 2 5 3 5 4 1 3)))
          (gr (ok (g/graph-build 6 src dst (f64-vec-make 0 0.0) t (g/graph-default-limits))))
-         (forged (forged-graph (vec '__struct_graph_comm/analyticsgraph 6 (raw-field gr 2) (raw-field gr 3)
+         (forged (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 6 (raw-field gr 2) (raw-field gr 3)
                                  (raw-field gr 4) t t (raw-field gr 7) (raw-field gr 8))))
          (c1 (ok (g/graph-louvain gr 10 50 nil)))
          (c2 (ok (g/graph-louvain forged 10 50 nil))))
@@ -213,7 +213,7 @@
          (adj (i32-vec-from-list (list 0 0 999999 2 1 999999)))
          (mates (i32-vec-from-list (list 1 0 0 4 3 12345)))
          (w (f64-vec-make 0 0.0))
-         (forged (forged-graph (vec '__struct_graph_comm/analyticsgraph 3 off adj w t nil (g/graph-default-limits) mates))))
+         (forged (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 3 off adj w t nil (g/graph-default-limits) mates))))
     (and (check (not (g/graph-valid? forged)) "forged negative-bal CSR rejected by graph-valid?")
          (check (r/err-p (g/graph-louvain forged 10 50 nil)) "forged negative-bal CSR rejected by graph-louvain"))))
 
