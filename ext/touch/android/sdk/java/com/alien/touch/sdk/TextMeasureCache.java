@@ -53,6 +53,16 @@ final class TextMeasureCache {
     static final long NF_IMAGE_PINNED = 2097152L;
     static final long NF_NATIVE_MOUNTED = 4194304L;
 
+    /* AlienScrollView host state words (am_sdk_s_scroll_host_op documents the full 14-word layout). */
+    static final int SCROLL_WORDS = 14;
+    static final int SS_FLAGS = 0;
+    static final int SS_GEN = 1;
+    static final int SS_COMMITTED_Y = 6;
+    static final int SS_LAST_Y = 11;
+    static final long SF_LAZY = 1L;
+    static final long SF_LAST_TIME = 32L;
+    static final long SF_PENDING_PHYS = 64L;
+
     static {
         loadNative();
     }
@@ -104,6 +114,9 @@ final class TextMeasureCache {
                                      int measW, int measH, int boundsW, int boundsH, int flags);
 
     static native int benchStats(long[] samples, int n, long[] out);
+
+    static native int scrollHostOp(long[] ss, int op, long a0, long a1, long a2, long a3, long a4, long a5,
+                                   long a6, long a7, long a8, float density, long[] out);
 
     static long scalarPlan(int op, long a0, long a1, float density) {
         return scalarOp(6, op, a0, a1, Float.floatToRawIntBits(density), 0);
@@ -157,11 +170,6 @@ final class TextMeasureCache {
 
     static int clipPlan(long[] st, int value, int outlineDirty) {
         return stateOp(8, st, value, outlineDirty, 0, 0, 0, 0, null);
-    }
-
-    static int scrollPlanOp(int op, long a0, long a1, long a2, long a3,
-                            long a4, long a5, long a6, long a7, long[] out) {
-        return planOp(0, op, a0, a1, a2, a3, a4, a5, a6, a7, out);
     }
 
     static int layoutOp(int op, long a0, long a1, long a2, long a3,
