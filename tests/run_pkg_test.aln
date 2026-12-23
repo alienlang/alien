@@ -1158,24 +1158,6 @@
         "CHECK_MUTATIONS_PURE_PASSED"
         (all-modes)))))
 
-;; Builds tests/core/prop_test.aln for aarch64-linux at -O2 and runs it under qemu-aarch64, or prints [SKIP] when
-;; qemu-aarch64 is missing (a skip is never counted as a pass).
-(def run-prop-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64))
-        (bin (sh/path-join tmp-dir "prop_a64")))
-    (if (null qemu)
-      (progn
-        (print "[SKIP] prop --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found")
-        tally)
-      (let ((t1 (run-marker-check repo-dir "prop build aarch64-linux -O2"
-                  (list alien "-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux" "--lib-dir" "lib"
-                        "--file" "tests/core/prop_test.aln" "--bin" bin)
-                  nil nil tally)))
-        (if (sh/file-p bin)
-          (run-marker-check repo-dir "prop --strict-types --caps none aarch64-linux -O2 (qemu)"
-            (list qemu bin "--call" "main") nil "\"PROP_TESTS_PASSED " t1)
-          t1)))))
-
 ;; Section prop: prop strict pure suite in every mode and on AArch64, compile checks of prop (zero caps,
 ;; strict types) and its JSON and xa-try adapters, and the live tools/scripts/alien-prop.aln smoke test.
 (def run-prop (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
@@ -1190,7 +1172,9 @@
       nil nil)
     (run-modes repo-dir alien "prop --strict-types --caps none" "tests/core/prop_test.aln"
       (list "--strict-types" "--caps" "none") "\"PROP_TESTS_PASSED " (all-modes))
-    (run-prop-a64 repo-dir alien tmp-dir)
+    (run-a64-file repo-dir alien tmp-dir nil "[SKIP] prop --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found"
+      "prop_a64" "prop build aarch64-linux -O2" (list "-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux")
+      "tests/core/prop_test.aln" "prop --strict-types --caps none aarch64-linux -O2 (qemu)" "main" "\"PROP_TESTS_PASSED ")
     (run-marker-check repo-dir "prop_cli live tools/scripts/alien-prop.aln smoke"
       (list alien "-O1" "--lib-dir" "lib" "--file" "tests/tooling/prop_cli_test.aln" "--run" "main") nil "PROP_CLI_TESTS_PASSED ")))
 
@@ -1218,24 +1202,6 @@
     (run-peak-live-cases repo-dir alien tmp-dir "regex_mem" "tests/stdlib/text/regex_mem_test.aln"
       (list "--strict-types" "--caps" "none") (regex-mem-cases) "REGEX_MEM_OK" (mem-limits 100663296 1073741824 0)
       (list 'o1 'o2))))
-
-;; Builds tests/stdlib/codec/deflate_test.aln for aarch64-linux at -O2 and runs it under qemu-aarch64, or prints [SKIP] when
-;; qemu-aarch64 is missing (a skip is never counted as a pass).
-(def run-deflate-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64))
-        (bin (sh/path-join tmp-dir "deflate_a64")))
-    (if (null qemu)
-      (progn
-        (print "[SKIP] deflate --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found")
-        tally)
-      (let ((t1 (run-marker-check repo-dir "deflate build aarch64-linux -O2"
-                  (list alien "-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux" "--lib-dir" "lib"
-                        "--file" "tests/stdlib/codec/deflate_test.aln" "--bin" bin)
-                  nil nil tally)))
-        (if (sh/file-p bin)
-          (run-marker-check repo-dir "deflate --strict-types --caps none aarch64-linux -O2 (qemu)"
-            (list qemu bin "--call" "main") nil "ALL_TESTS_PASSED" t1)
-          t1)))))
 
 ;; Checks one real file's round trips and level 6 compression ratio through an entry of tests/stdlib/codec/deflate_test.aln.
 (def run-deflate-ratio (repo-dir alien label fn path tally) (!io !exec)
@@ -1370,12 +1336,6 @@
             t3)
           t3)))))
 
-;; Section gzip_checked: RFC 1952 Gzip + RFC 1950 Zlib anti-CVE checked codec across -O1/-O2/GC64K,
-;; --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def run-gzip-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "gzip_checked" "tests/stdlib/codec/gzip_checked_test.aln" "GZIP_CHECKED_OK ALL_TESTS_PASSED")))
-
 ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
 ;; real source, JSON and prose files, the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms, and gzip_checked.
 (def run-deflate (repo-dir alien tmp-dir tally) (!io !fs !exec)
@@ -1409,7 +1369,9 @@
     (run-deflate-ratio repo-dir alien "ratio >= 3x (Alien source)" "ratio-file" "lib/deflate.aln")
     (run-deflate-ratio repo-dir alien "ratio >= 3x (JSON)" "ratio-file" "bench/ml/results.json")
     (run-deflate-ratio repo-dir alien "ratio >= 2.5x (English prose)" "ratio-prose" "docs/language-guide.md")
-    (run-deflate-a64 repo-dir alien tmp-dir)
+    (run-a64-file repo-dir alien tmp-dir nil "[SKIP] deflate --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found"
+      "deflate_a64" "deflate build aarch64-linux -O2" (list "-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux")
+      "tests/stdlib/codec/deflate_test.aln" "deflate --strict-types --caps none aarch64-linux -O2 (qemu)" "main" "ALL_TESTS_PASSED")
     (run-modes repo-dir alien "deflate 100 MiB bomb rejected in < 5 ms" "tests/stdlib/codec/deflate_bomb_time.aln"
       (list "--strict-types" "--caps" "io") "BOMB_OK" (list 'o1 'o2))
     (run-modes-call repo-dir alien "deflate O(n) sticky-rescan in-process ratio (t8192 < 3*t8191)"
@@ -1426,7 +1388,7 @@
       (list "gzip-many") "COMPRESSION_R54_OK")
     (run-deflate-oom repo-dir alien tmp-dir)
     (run-deflate-wasm32-1024p repo-dir alien tmp-dir)
-    (run-gzip-checked repo-dir alien tmp-dir)))
+    (run-named-checked-codec repo-dir alien tmp-dir "gzip_checked")))
 
 ;; Build an AArch64 -O2 ELF binary with `extra-flags` and run `call-fn` under qemu-aarch64 when available.
 (def- run-a64-file ((repo-dir str) (alien str) (tmp-dir str) (fast-skip bool) (skip-msg str)
@@ -1467,6 +1429,33 @@
       nil nil)
     (run-pure-a64 repo-dir alien tmp-dir name file)
     (run-pure-wasm32-compact repo-dir alien tmp-dir name file)))
+
+;; Checked codec suites shared by their parent section and their own `<name>` section: (name test-file marker).
+(def- checked-codec-specs () -> (list (list str))
+  (list
+    (list "gzip_checked" "tests/stdlib/codec/gzip_checked_test.aln" "GZIP_CHECKED_OK ALL_TESTS_PASSED")
+    (list "zstd_checked" "tests/stdlib/codec/zstd_checked_test.aln" "ZSTD_CHECKED_OK ALL_TESTS_PASSED")
+    (list "lz4_checked" "tests/stdlib/codec/lz4_checked_test.aln" "LZ4_CHECKED_OK ALL_TESTS_PASSED")
+    (list "bzip2_checked" "tests/bzip2_checked_test.aln" "BZIP2_CHECKED_OK ALL_TESTS_PASSED")
+    (list "xz_checked" "tests/xz_checked_test.aln" "XZ_CHECKED_OK ALL_TESTS_PASSED")
+    (list "snappy_checked" "tests/snappy_checked_test.aln" "SNAPPY_CHECKED_OK ALL_TESTS_PASSED")
+    (list "png_checked" "tests/stdlib/media/png_checked_test.aln" "PNG_CHECKED_OK ALL_TESTS_PASSED")
+    (list "wav_checked" "tests/stdlib/media/wav_checked_test.aln" "WAV_CHECKED_OK ALL_TESTS_PASSED")
+    (list "flac_checked" "tests/stdlib/media/flac_checked_test.aln" "FLAC_CHECKED_OK ALL_TESTS_PASSED")
+    (list "gif_checked" "tests/stdlib/media/gif_checked_test.aln" "GIF_CHECKED_OK ALL_TESTS_PASSED")
+    (list "webp_checked" "tests/stdlib/media/webp_checked_test.aln" "WEBP_CHECKED_OK ALL_TESTS_PASSED")))
+
+;; The checked-codec spec named name in specs, or nil.
+(def- checked-codec-spec ((name str) (specs (list (list str)))) -> (? (list str))
+  (cond ((null specs) nil) ((equal (car (car specs)) name) (car specs)) (t (checked-codec-spec name (cdr specs)))))
+
+;; Runs the checked codec suite registered as name in checked-codec-specs (an unknown name is a counted FAIL).
+(def- run-named-checked-codec ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((sp (checked-codec-spec name (checked-codec-specs))))
+    (if (null sp)
+      (progn (print (cat "[FAIL] unknown checked codec suite " name)) (cons (car tally) (fx+ (cdr tally) 1)))
+      (run-checked-codec repo-dir alien tmp-dir name (nth 1 sp) (nth 2 sp) tally))))
 
 ;; Build a strict zero-capability -O2 edge binary and run -O2 and GC64K under GNU time VMHWM_KB peak-RSS bounds.
 (def- run-edge-rss ((repo str) (alien str) (tmp str) (bin-name str) (src str) (build-kind sym) (build-desc str)
@@ -1650,18 +1639,6 @@
       (run-compression-fixtures repo-dir (list qemu bin) (cat name " aarch64 -O2") cases tally)
       tally)))
 
-;; Section zstd_checked: RFC 8878 Zstandard frame header, window-bomb guard, skippable frames & block-chain
-;; anti-CVE checked codec across -O1/-O2/GC64K, --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def run-zstd-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "zstd_checked" "tests/stdlib/codec/zstd_checked_test.aln" "ZSTD_CHECKED_OK ALL_TESTS_PASSED")))
-
-;; Section lz4_checked: LZ4 Frame Format v1.6.4 + Skippable Frames + xxHash32 + Compressed Block Bounds
-;; anti-CVE checked codec across -O1/-O2/GC64K, --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def run-lz4-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "lz4_checked" "tests/stdlib/codec/lz4_checked_test.aln" "LZ4_CHECKED_OK ALL_TESTS_PASSED")))
-
 ;; Drives the Zstandard or LZ4 gates, including a successful scale decode, capped bomb rejection, and checked codecs.
 (def run-compression (repo-dir alien tmp-dir kind tally) (!io !fs !fs-ro !exec)
   (let* ((name kind)
@@ -1698,22 +1675,10 @@
                    (if (equal kind "zstd") (list "zstd-many") (list "lz4-many" "lz4-past-128mib")) "COMPRESSION_R54_OK"))))
     (cond
       ((equal kind "zstd")
-       (run-zstd-checked repo-dir alien tmp-dir
+       (run-named-checked-codec repo-dir alien tmp-dir "zstd_checked"
          (run-pure-wasm32-compact repo-dir alien tmp-dir name file done)))
-      ((equal kind "lz4") (run-lz4-checked repo-dir alien tmp-dir done))
+      ((equal kind "lz4") (run-named-checked-codec repo-dir alien tmp-dir "lz4_checked" done))
       (t done))))
-
-;; Section bzip2_checked: Bzip2 (`BZh1..9`) stream header, EOS trailer, CRC-32, and first-block BWT/Huffman
-;; anti-CVE checked codec across -O1/-O2/GC64K, --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def run-bzip2-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "bzip2_checked" "tests/bzip2_checked_test.aln" "BZIP2_CHECKED_OK ALL_TESTS_PASSED")))
-
-;; Section xz_checked: XZ File Format v1.0.4 anti-CVE checked codec across -O1/-O2/GC64K,
-;; -O2 --fail-on-opt-fallback, AArch64 QEMU, and Wasm32 compact.
-(def run-xz-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "xz_checked" "tests/xz_checked_test.aln" "XZ_CHECKED_OK ALL_TESTS_PASSED")))
 
 ;; Compiles the three public codec roots and exercises the strict library through native, GC, AArch64, bzip2_checked, and xz_checked.
 (def- run-bzip2xz ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -1731,8 +1696,8 @@
       (run-marker-check repo-dir "bzip2/lzma/xz live compatibility and 100 MiB expansion caps"
         (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/stdlib/codec/run_bzip2_xz_oracle.aln" alien tmp-dir)
         nil "BZIP2_XZ_LIVE_ORACLE_OK")
-      (run-bzip2-checked repo-dir alien tmp-dir)
-      (run-xz-checked repo-dir alien tmp-dir))))
+      (run-named-checked-codec repo-dir alien tmp-dir "bzip2_checked")
+      (run-named-checked-codec repo-dir alien tmp-dir "xz_checked"))))
 
 ;; Check both hardware dispatch settings without giving emulation any timing interpretation: `sha` is "sha256" (SHA-NI /
 ;; ARMv8 SHA-2 switches), "sha512" (ALIEN_NO_HW_SHA), "pqc" (ALIEN_NO_HW_PQC: AVX2 Keccak-4x and NTT leaves), "modexp"
@@ -1884,16 +1849,6 @@
         "crypto_slhdsa_hash" "crypto_slhdsa_internal" "crypto_slhdsa"
         "crypto_hpke" "webauth_jwks" "crypto_p256" "crypto_safe" "crypto_stream"
         "crypto_xeddsa" "crypto_blake3"))
-
-;; Compiles each named pure lib/ crypto module standalone at -O2 with --caps none --strict-types.
-(def- run-crypto-compiles (repo-dir alien tmp-dir mods tally) (!io !exec)
-  (if (null mods)
-    tally
-    (run-crypto-compiles repo-dir alien tmp-dir (cdr mods)
-      (run-marker-check repo-dir (cat (car mods) " compiles with --caps none --strict-types -O2")
-        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path (car mods))
-              "--bin" (sh/path-join tmp-dir (cat (car mods) "_core")))
-        nil nil tally))))
 
 ;; Pure tests/crypto/ suites (name file marker): scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, the
 ;; Wycheproof-derived classical corpus, ACVP-style PQC known-answer suites and crypto_safe (RFC 8452 GCM-SIV, AEAD
@@ -2227,7 +2182,7 @@
 ;; Run the package crypto gate: module builds, unit/linked suites and static strict-type rejects, folding (pass . fail).
 (def run-crypto (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
-    (run-crypto-compiles repo-dir alien tmp-dir (crypto-modules))
+    (run-pdf-compiles repo-dir alien tmp-dir (crypto-modules))
     (run-modes repo-dir alien "crypto --strict-types --caps none" "tests/crypto_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "crypto hex/Base64 codecs on 3 MiB grow peak RSS < 256 MiB" "tests/stdlib/net/crypto_mem_test.aln"
@@ -2357,31 +2312,15 @@
     (run-a64-file repo-dir alien tmp-dir nil "[SKIP] sat aarch64 -O2: qemu-aarch64 not found" "sat_a64" "sat build aarch64 -O2" (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/optim/sat_test.aln" "sat aarch64 -O2 (qemu-aarch64)" "main" "ALL_TESTS_PASSED")
     (run-sat-combinatorial repo-dir alien tmp-dir)))
 
-;; Builds tests/stdlib/data/sql_test.aln for aarch64-linux at -O2 and runs it under qemu-aarch64, or prints [SKIP] when
-;; qemu-aarch64 is missing (a skip is never counted as a pass).
-(def run-sql-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64))
-        (bin (sh/path-join tmp-dir "sql_a64")))
-    (if (null qemu)
-      (progn
-        (print "[SKIP] sql --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found")
-        tally)
-      (let ((t1 (run-marker-check repo-dir "sql build aarch64-linux -O2"
-                  (list alien "-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux" "--lib-dir" "lib"
-                        "--file" "tests/stdlib/data/sql_test.aln" "--bin" bin)
-                  nil nil tally)))
-        (if (sh/file-p bin)
-          (run-marker-check repo-dir "sql --strict-types --caps none aarch64-linux -O2 (qemu)"
-            (list qemu bin "--call" "main") nil "ALL_TESTS_PASSED" t1)
-          t1)))))
-
 ;; Section sql: zero-caps compile check of sql, its pure suite in every mode and on AArch64, and the DoS guard.
 (def run-sql (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "sql"))
     (run-modes repo-dir alien "sql --strict-types --caps none" "tests/stdlib/data/sql_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
-    (run-sql-a64 repo-dir alien tmp-dir)
+    (run-a64-file repo-dir alien tmp-dir nil "[SKIP] sql --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found"
+      "sql_a64" "sql build aarch64-linux -O2" (list "-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux")
+      "tests/stdlib/data/sql_test.aln" "sql --strict-types --caps none aarch64-linux -O2 (qemu)" "main" "ALL_TESTS_PASSED")
     (run-modes repo-dir alien "sql 500-term UNION, UNION ALL/UNION and UNION ALL/EXCEPT each in < 2.5 s, 16k aggregate calls rejected in < 1 s"
       "tests/stdlib/data/sql_dos_time.aln" (list "--strict-types" "--caps" "io") "SQL_DOS_OK" (list 'o1 'o2))))
 
@@ -3106,19 +3045,6 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "thrift_compact" "tests/stdlib/codec/thrift_compact_test.aln")))
 
-;; Section snappy_checked: Snappy Raw Block & Framing v1.1 anti-CVE checked codec across -O1/-O2/GC64K,
-;; --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def run-snappy-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (->> tally
-    (run-modes repo-dir alien "snappy_checked --strict-types --caps none" "tests/snappy_checked_test.aln"
-      (list "--strict-types" "--caps" "none") "SNAPPY_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
-    (run-marker-check repo-dir "snappy_checked -O2 --fail-on-opt-fallback"
-      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
-            "--file" "tests/snappy_checked_test.aln")
-      nil nil)
-    (run-pure-a64 repo-dir alien tmp-dir "snappy_checked" "tests/snappy_checked_test.aln")
-    (run-pure-wasm32-compact repo-dir alien tmp-dir "snappy_checked" "tests/snappy_checked_test.aln")))
-
 ;; Section snappy: zero-caps compile check of snappy, its suite (fixtures read with fs-ro) in every mode and
 ;; on AArch64, and snappy_checked.
 (def run-snappy ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -3127,7 +3053,7 @@
     (run-modes repo-dir alien "snappy --strict-types --caps fs-ro" "tests/stdlib/codec/snappy_test.aln"
       (list "--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "snappy" "tests/stdlib/codec/snappy_test.aln" "fs-ro")
-    (run-snappy-checked repo-dir alien tmp-dir)))
+    (run-named-checked-codec repo-dir alien tmp-dir "snappy_checked")))
 
 ;; Runs the pyarrow oracle at -O2: PASS on PARQUET_ORACLE_OK; without Python or pyarrow only its [SKIP] lines are
 ;; printed and nothing is counted; anything else is a FAIL.
@@ -3435,11 +3361,6 @@
              (if (fx> (len (at res 2)) 0) (print (s/rstrip-nl (at res 2))) nil)
              (cons (car tally) (fx+ (cdr tally) 1))))))
 
-;; Section png_checked: RFC 2083 PNG anti-CVE checked codec across -O1/-O2/GC64K, --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def run-png-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "png_checked" "tests/stdlib/media/png_checked_test.aln" "PNG_CHECKED_OK ALL_TESTS_PASSED")))
-
 ;; Section png: zero-caps strict compile of png, pure suite across all modes and AArch64, fixture/bomb/H2/M-A scale gate, and png_checked.
 (def run-png ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
@@ -3450,7 +3371,7 @@
     (run-modes repo-dir alien "image_scale PNG fixtures, 100 MiB bomb, H2 >256 MiB Adam7, M-A >64 MiB IDAT"
       "tests/stdlib/media/image_scale_test.aln"
       (list "--strict-types" "--caps" "io,fs" "--args" (cat "(\"png:" tmp-dir "\")")) "PNG_SCALE_OK" (list 'o2))
-    (run-png-checked repo-dir alien tmp-dir)))
+    (run-named-checked-codec repo-dir alien tmp-dir "png_checked")))
 
 ;; Section jpeg: zero-caps strict compile of jpeg, pure suite across all modes and AArch64, plus fixture/bomb/scale gate.
 (def run-jpeg ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -3507,27 +3428,28 @@
             nil "ALL_TESTS_PASSED" t1)
           t1)))))
 
-;; Checks a generated oracle corpus in dir with a binary built for each mode (and AArch64 under qemu).
-(def run-sqlite-oracle-checks ((repo-dir str) (alien str) (tmp-dir str) (dir str) (modes (list sym)) (tally (pair i64 i64)))
-    -> (pair i64 i64) (!io !fs-ro !exec)
-  (if (null modes)
-    (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "sqlite_oracle_a64")))
-      (if (null qemu) (progn (print "[SKIP] sqlite oracle aarch64 -O2: qemu-aarch64 not found") tally)
-        (let ((t1 (run-marker-check repo-dir "sqlite oracle build aarch64 -O2"
-                    (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/data/sqlite_oracle_test.aln"
-                          "--bin" bin) nil nil tally)))
-          (if (sh/file-p bin)
-            (run-marker-check repo-dir "sqlite C SQLite oracle aarch64 -O2 (qemu-aarch64)"
-              (list qemu bin "--call" "check" "--args" (cat "(\"" dir "\")")) nil "SQLITE_ORACLE_OK" t1)
-            t1))))
-    (let* ((mode (car modes)) (opts (mode-flags mode)) (bin (sh/path-join tmp-dir (cat "sqlite_oracle_" (str mode))))
-           (built (run-marker-check repo-dir (cat "sqlite oracle build " (mode-label mode))
-                    (list alien (car opts) "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/data/sqlite_oracle_test.aln" "--bin" bin) nil nil tally))
-           (ran (if (sh/file-p bin)
-                  (run-marker-check repo-dir (cat "sqlite C SQLite oracle (bit-exact) " (mode-label mode))
-                    (append (cons bin (cdr opts)) (list "--call" "check" "--args" (cat "(\"" dir "\")"))) nil "SQLITE_ORACLE_OK" built)
-                  built)))
-      (run-sqlite-oracle-checks repo-dir alien tmp-dir dir (cdr modes) ran))))
+;; Checks a generated oracle corpus in dir with file built for each mode, then for AArch64 -O2 under qemu-aarch64; tag
+;; names the binaries and build checks, title the bit-exact run checks.
+(def- run-corpus-oracle-checks ((repo-dir str) (alien str) (tmp-dir str) (tag str) (title str) (file str) (marker str)
+                                (dir str) (modes (list sym)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((args (list "--call" "check" "--args" (cat "(\"" dir "\")"))))
+    (if (null modes)
+      (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir (cat tag "_oracle_a64"))))
+        (if (null qemu) (progn (print (cat "[SKIP] " tag " oracle aarch64 -O2: qemu-aarch64 not found")) tally)
+          (let ((t1 (run-marker-check repo-dir (cat tag " oracle build aarch64 -O2")
+                      (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--lib-dir" "lib" "--file" file "--bin" bin)
+                      nil nil tally)))
+            (if (sh/file-p bin)
+              (run-marker-check repo-dir (cat title " aarch64 -O2 (qemu-aarch64)") (append (list qemu bin) args) nil marker t1)
+              t1))))
+      (let* ((mode (car modes)) (opts (mode-flags mode)) (bin (sh/path-join tmp-dir (cat tag "_oracle_" (str mode))))
+             (built (run-marker-check repo-dir (cat tag " oracle build " (mode-label mode))
+                      (list alien (car opts) "--strict-types" "--lib-dir" "lib" "--file" file "--bin" bin) nil nil tally))
+             (ran (if (sh/file-p bin)
+                    (run-marker-check repo-dir (cat title " (bit-exact) " (mode-label mode))
+                      (append (cons bin (cdr opts)) args) nil marker built)
+                    built)))
+        (run-corpus-oracle-checks repo-dir alien tmp-dir tag title file marker dir (cdr modes) ran)))))
 
 ;; Generates the oracle corpus once with Python's sqlite3, then checks it in every mode; [SKIP] lines pass through.
 (def run-sqlite-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -3542,7 +3464,8 @@
         (cond ((s/contains out "[SKIP]") (progn (print-skips (skip-lines out)) tally))
               ((and (fx= (at g 0) 0) (s/contains out "SQLITE_ORACLE_GEN_OK"))
                (progn (print "[PASS] sqlite oracle corpus generated with Python sqlite3")
-                      (run-sqlite-oracle-checks repo-dir alien tmp-dir dir (all-modes) (cons (fx+ (car tally) 1) (cdr tally)))))
+                      (run-corpus-oracle-checks repo-dir alien tmp-dir "sqlite" "sqlite C SQLite oracle"
+                        "tests/stdlib/data/sqlite_oracle_test.aln" "SQLITE_ORACLE_OK" dir (all-modes) (cons (fx+ (car tally) 1) (cdr tally)))))
               (t (progn (print "[FAIL] sqlite oracle corpus generation") (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))))
 
 ;; Section sqlite_checked: SQLite3 header and Page-1 B-tree anti-CVE checked codec across -O1/-O2/GC64K,
@@ -3613,12 +3536,6 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "flatbuffers" "tests/stdlib/codec/flatbuffers_test.aln")))
 
-;; Checks that one arrow_ipc module compiles with --caps none --strict-types -O2.
-(def- arrow-core-check ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
-    (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path name)
-          "--bin" (sh/path-join tmp-dir (cat name "_core"))) nil nil tally))
-
 ;; Runs the pyarrow oracle in one mode: PASS on ARROW_ORACLE_OK, FAIL otherwise.
 (def- arrow-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (run-marker-check repo-dir (cat "arrow_ipc_oracle pyarrow differential (read, projection, write) " (mode-label mode))
@@ -3647,11 +3564,8 @@
 ;; scale and bomb gates and the pyarrow oracle.
 (def run-arrow ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
-    (arrow-core-check repo-dir alien tmp-dir "arrow_ipc")
-    (arrow-core-check repo-dir alien tmp-dir "arrow_ipc_write")
-    (arrow-core-check repo-dir alien tmp-dir "arrow_ipc_dump")
-    (arrow-core-check repo-dir alien tmp-dir "arrow_ipc_lz4")
-    (arrow-core-check repo-dir alien tmp-dir "arrow_ipc_concat")
+    (run-pdf-compiles repo-dir alien tmp-dir
+      (list "arrow_ipc" "arrow_ipc_write" "arrow_ipc_dump" "arrow_ipc_lz4" "arrow_ipc_concat"))
     (run-modes repo-dir alien "arrow_ipc --strict-types --caps io,fs-ro" "tests/stdlib/formats/arrow_ipc_test.aln"
       (list "--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "arrow_ipc" "tests/stdlib/formats/arrow_ipc_test.aln" "io,fs-ro")
@@ -5050,35 +4964,31 @@
     (run-pure-wasm32-compact repo-dir alien tmp-dir "swiss_map" "tests/core/swiss_map_test.aln")
     (run-pure-wasm32-no-simd repo-dir alien tmp-dir "swiss_map" "tests/core/swiss_map_test.aln")))
 
-;; Runs tests/stdlib/codec/binfmt_oracle_test.aln in one mode, passing [SKIP] through uncounted when host binutils is absent.
-(def run-binfmt-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (let* ((argv (append (cons alien (mode-flags mode))
-                 (list "--lib-dir" "lib" "--file" "tests/stdlib/codec/binfmt_oracle_test.aln" "--run" "main")))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
-         (out (cat (at res 1) (at res 2))))
-    (if (and (fx= (at res 0) 0) (s/contains out "BINFMT_ORACLE_SKIP"))
-      (progn (print-skips (skip-lines out)) tally)
-      (run-marker-check repo-dir (cat "binfmt_oracle vs readelf/nm/addr2line " (mode-label mode)) argv nil
-        "BINFMT_ORACLE_OK" tally))))
-
-;; Runs tests/stdlib/codec/binfmt_oracle_test.aln for AArch64 -O2 under qemu-aarch64, skipping cleanly without qemu or binutils.
-(def run-binfmt-oracle-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64)))
-    (if (null qemu)
-      (progn (print "[SKIP] binfmt_oracle aarch64 -O2: qemu-aarch64 not found") tally)
-      (let* ((bin (sh/path-join tmp-dir "binfmt_oracle_a64"))
-             (t1 (run-marker-check repo-dir "binfmt_oracle build aarch64 -O2"
-                   (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
-                         "tests/stdlib/codec/binfmt_oracle_test.aln" "--bin" bin)
-                   nil nil tally)))
-        (if (not (sh/file-p bin))
-          t1
-          (let* ((res (sh/exec-in-dir repo-dir nil (list qemu bin "--call" "main") ""))
-                 (out (cat (at res 1) (at res 2))))
-            (if (and (fx= (at res 0) 0) (s/contains out "BINFMT_ORACLE_SKIP"))
-              (progn (print-skips (skip-lines out)) t1)
-              (run-marker-check repo-dir "binfmt_oracle aarch64 -O2 (qemu-aarch64)"
-                (list qemu bin "--call" "main") nil "BINFMT_ORACLE_OK" t1))))))))
+;; Runs a host-tool differential oracle's main in each of modes and then on AArch64 -O2 under qemu-aarch64, passing its
+;; [SKIP] lines through uncounted when the output carries skip-marker; name labels the AArch64 binary and checks.
+(def- run-skippable-oracle ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (desc str) (skip-marker str)
+                            (marker str) (modes (list sym)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null modes)
+    (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir (cat name "_a64"))))
+      (if (null qemu)
+        (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
+        (let ((t1 (run-marker-check repo-dir (cat name " build aarch64 -O2")
+                    (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" file "--bin" bin) nil nil tally)))
+          (if (not (sh/file-p bin))
+            t1
+            (let* ((res (sh/exec-in-dir repo-dir nil (list qemu bin "--call" "main") ""))
+                   (out (cat (at res 1) (at res 2))))
+              (if (and (fx= (at res 0) 0) (s/contains out skip-marker))
+                (progn (print-skips (skip-lines out)) t1)
+                (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil marker t1)))))))
+    (let* ((mode (car modes))
+           (argv (append (cons alien (mode-flags mode)) (list "--lib-dir" "lib" "--file" file "--run" "main")))
+           (res (sh/exec-in-dir repo-dir nil argv ""))
+           (out (cat (at res 1) (at res 2)))
+           (next (if (and (fx= (at res 0) 0) (s/contains out skip-marker))
+                   (progn (print-skips (skip-lines out)) tally)
+                   (run-marker-check repo-dir (cat desc " " (mode-label mode)) argv nil marker tally))))
+      (run-skippable-oracle repo-dir alien tmp-dir name file desc skip-marker marker (cdr modes) next))))
 
 ;; Section binfmt: zero-caps strict compiles of all 6 modules, pure conformance suite, hostile+fuzz suite, and live GNU oracle across all modes and AArch64.
 (def run-binfmt ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -5096,11 +5006,8 @@
     (run-modes repo-dir alien "binfmt R83 20,000 DWARF lookups over 100,001 nested ranges in < 1 s"
       "tests/stdlib/codec/binfmt_r83_lookup_time.aln" (list "--strict-types" "--caps" "io") "BINFMT_R83_LOOKUP_OK" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "binfmt_r83_lookup" "tests/stdlib/codec/binfmt_r83_lookup_time.aln" "io")
-    (run-binfmt-oracle-mode repo-dir alien 'o1)
-    (run-binfmt-oracle-mode repo-dir alien 'o2)
-    (run-binfmt-oracle-mode repo-dir alien 'o1gc)
-    (run-binfmt-oracle-mode repo-dir alien 'o2gc)
-    (run-binfmt-oracle-a64 repo-dir alien tmp-dir)))
+    (run-skippable-oracle repo-dir alien tmp-dir "binfmt_oracle" "tests/stdlib/codec/binfmt_oracle_test.aln"
+      "binfmt_oracle vs readelf/nm/addr2line" "BINFMT_ORACLE_SKIP" "BINFMT_ORACLE_OK" (list 'o1 'o2 'o1gc 'o2gc))))
 
 ;; Section stack_depth: zero-caps strict checks of lib/stack_depth*.aln + CLI tool, and full stack_depth suite across modes.
 (def run-stack-depth ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -5121,28 +5028,6 @@
       (run-modes-call repo-dir alien "stack_depth verifier suite" "tests/tooling/check_stack_depth_test.aln"
         nil "xa-cli-main" nil "STACK_DEPTH_TESTS_PASSED" (all-modes)))))
 
-;; Checks the generated audio oracle corpus in dir with a build per mode and an AArch64 build under qemu-aarch64.
-(def run-audio-oracle-checks ((repo-dir str) (alien str) (tmp-dir str) (dir str) (modes (list sym)) (tally (pair i64 i64)))
-    -> (pair i64 i64) (!io !fs-ro !exec)
-  (if (null modes)
-    (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "audio_oracle_a64")))
-      (if (null qemu) (progn (print "[SKIP] audio oracle aarch64 -O2: qemu-aarch64 not found") tally)
-        (let ((t1 (run-marker-check repo-dir "audio oracle build aarch64 -O2"
-                    (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/media/audio_oracle_test.aln"
-                          "--bin" bin) nil nil tally)))
-          (if (sh/file-p bin)
-            (run-marker-check repo-dir "audio libFLAC/libsndfile oracle aarch64 -O2 (qemu-aarch64)"
-              (list qemu bin "--call" "check" "--args" (cat "(\"" dir "\")")) nil "AUDIO_ORACLE_OK" t1)
-            t1))))
-    (let* ((mode (car modes)) (opts (mode-flags mode)) (bin (sh/path-join tmp-dir (cat "audio_oracle_" (str mode))))
-           (built (run-marker-check repo-dir (cat "audio oracle build " (mode-label mode))
-                    (list alien (car opts) "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/media/audio_oracle_test.aln" "--bin" bin) nil nil tally))
-           (ran (if (sh/file-p bin)
-                  (run-marker-check repo-dir (cat "audio libFLAC/libsndfile oracle (bit-exact) " (mode-label mode))
-                    (append (cons bin (cdr opts)) (list "--call" "check" "--args" (cat "(\"" dir "\")"))) nil "AUDIO_ORACLE_OK" built)
-                  built)))
-      (run-audio-oracle-checks repo-dir alien tmp-dir dir (cdr modes) ran))))
-
 ;; Generates the audio oracle corpus once with the reference tools, then checks it in every mode; [SKIP] lines pass through.
 (def run-audio-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir "audio_oracle_gen")) (dir (sh/path-join tmp-dir "audio_corpus"))
@@ -5156,21 +5041,10 @@
         (print-skips (skip-lines out))
         (cond ((and (fx= (at g 0) 0) (s/contains out "AUDIO_ORACLE_GEN_OK"))
                (progn (print "[PASS] audio oracle corpus generated with the reference tools")
-                      (run-audio-oracle-checks repo-dir alien tmp-dir dir (all-modes) (cons (fx+ (car tally) 1) (cdr tally)))))
+                      (run-corpus-oracle-checks repo-dir alien tmp-dir "audio" "audio libFLAC/libsndfile oracle"
+                        "tests/stdlib/media/audio_oracle_test.aln" "AUDIO_ORACLE_OK" dir (all-modes) (cons (fx+ (car tally) 1) (cdr tally)))))
               ((s/contains out "[SKIP]") tally)
               (t (progn (print "[FAIL] audio oracle corpus generation") (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))))
-
-;; Section wav_checked: RIFF/WAVE PCM, IEEE-Float & Extensible anti-CVE checked codec across -O1/-O2/GC64K,
-;; --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def run-wav-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "wav_checked" "tests/stdlib/media/wav_checked_test.aln" "WAV_CHECKED_OK ALL_TESTS_PASSED")))
-
-;; Section flac_checked: RFC 9639 FLAC framing, metadata block chain & CRC-8 frame-sync checked codec across
-;; -O1/-O2/GC64K, --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def run-flac-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "flac_checked" "tests/stdlib/media/flac_checked_test.aln" "FLAC_CHECKED_OK ALL_TESTS_PASSED")))
 
 ;; Section audio: zero-caps strict compile of the codec modules, the pure suite in every mode and on AArch64, the hostile
 ;; and mutation gate, the review regressions, the float WAV heap bound, the bit-exact reference oracle, wav_checked,
@@ -5196,8 +5070,8 @@
     (run-peak-live-modes repo-dir alien "audio_r57 2M-frame FLAC rejected at the limit, PEAK_LIVE <= 96 MiB"
       "tests/stdlib/media/audio_r57_mem_test.aln" (list "--strict-types" "--caps" "none") "AUDIO_R57_MEM_OK" 100663296 (list 'o1 'o2 'o2gc))
     (run-audio-oracle repo-dir alien tmp-dir)
-    (run-wav-checked repo-dir alien tmp-dir)
-    (run-flac-checked repo-dir alien tmp-dir)))
+    (run-named-checked-codec repo-dir alien tmp-dir "wav_checked")
+    (run-named-checked-codec repo-dir alien tmp-dir "flac_checked")))
 
 ;; Section vector: the db.vector pure suite and builtin trap checks in every mode, and the R57 regressions in every
 ;; mode and on AArch64.
@@ -5365,14 +5239,6 @@
             nil "ALL_TESTS_PASSED" t1)
           t1)))))
 
-;; Runs the 50,000-mutant SVG/TTF fuzz suite in one mode (-O2 or -O2 GC64K).
-(def- run-raster-fuzz50k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (run-marker-check repo-dir (cat "raster_hostile 50,000 SVG/TTF mutants: 0 raises " (mode-label mode))
-    (append (cons alien (mode-flags mode))
-            (list "--strict-types" "--caps" "io,try" "--lib-dir" "lib"
-                  "--file" "tests/stdlib/media/raster_hostile_test.aln" "--run" "fuzz50k"))
-    nil "FUZZ50K_PASSED" tally))
-
 ;; Runs bidirectional ttf_checked (flags=31) + lib/ttf.aln interop on DejaVuSans.ttf ([SKIP] if absent).
 (def- run-ttf-checked-real-font ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let ((font "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"))
@@ -5408,8 +5274,8 @@
     (run-modes repo-dir alien "raster_hostile crafted + 4k mutants --strict-types --caps io,try"
       "tests/stdlib/media/raster_hostile_test.aln" (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "raster_hostile" "tests/stdlib/media/raster_hostile_test.aln" "io,try")
-    (run-raster-fuzz50k repo-dir alien 'o2)
-    (run-raster-fuzz50k repo-dir alien 'o2gc)
+    (run-modes-call repo-dir alien "raster_hostile 50,000 SVG/TTF mutants: 0 raises" "tests/stdlib/media/raster_hostile_test.aln"
+      (list "--strict-types" "--caps" "io,try") "fuzz50k" nil "FUZZ50K_PASSED" (list 'o2 'o2gc))
     (run-ttf-checked repo-dir alien tmp-dir)))
 
 ;; Runs tests/stdlib/media/gif_oracle_test.aln in one mode, passing [SKIP] through uncounted when go is absent.
@@ -5474,17 +5340,6 @@
       built
       (webp-alloc-checks repo-dir bin (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000)) built))))
 
-;; Section gif_checked: GIF87a/GIF89a anti-CVE checked codec across -O1/-O2/GC64K, --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def run-gif-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "gif_checked" "tests/stdlib/media/gif_checked_test.aln" "GIF_CHECKED_OK ALL_TESTS_PASSED")))
-
-;; Section webp_checked: RFC 9649 WebP RIFF/VP8/VP8L/VP8X/ANIM/ANMF/ALPH anti-CVE checked codec across
-;; -O1/-O2/GC64K, --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def run-webp-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "webp_checked" "tests/stdlib/media/webp_checked_test.aln" "WEBP_CHECKED_OK ALL_TESTS_PASSED")))
-
 ;; Section gif: zero-caps strict compiles of all 13 GIF/VP8L/BMP/PNM modules, pure conformance suite,
 ;; crafted hostile bombs + 60,000-mutant fuzzer across all modes and AArch64, live Go image/gif oracle,
 ;; gif_checked, and webp_checked.
@@ -5504,8 +5359,8 @@
     (run-gif-oracle-mode repo-dir alien 'o1 "main-fast")
     (run-gif-oracle-mode repo-dir alien 'o2gc "main-fast")
     (run-gif-oracle-a64 repo-dir alien tmp-dir)
-    (run-gif-checked repo-dir alien tmp-dir)
-    (run-webp-checked repo-dir alien tmp-dir)))
+    (run-named-checked-codec repo-dir alien tmp-dir "gif_checked")
+    (run-named-checked-codec repo-dir alien tmp-dir "webp_checked")))
 
 ;; The 60,000-mutant OBJ/STL/PLY campaign of tests/stdlib/media/raytrace_hostile_test.aln in one mode (-O2 or -O2 GC64K).
 (def- run-raytrace-fuzz60k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -6767,14 +6622,6 @@
       "tests/stdlib/formats/jsonschema_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (list 'o2 'o2gc))
     (run-a64-file repo-dir alien tmp-dir nil "[SKIP] jsonschema_hostile aarch64 -O2: qemu-aarch64 not found" "jsonschema_hostile_a64" "jsonschema_hostile build aarch64 -O2" (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro") "tests/stdlib/formats/jsonschema_hostile_test.aln" "jsonschema_hostile crafted + 6,000 mutants aarch64 -O2 (qemu-aarch64)" "main-quick" "ALL_TESTS_PASSED")))
 
-;; Runs the 60,000-mutant HTML5 document and selector fuzz suite in one mode (-O2 or -O2 GC64K).
-(def- run-html5-fuzz60k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (run-marker-check repo-dir (cat "html5_hostile 60,000 document/selector mutants: 0 raises " (mode-label mode))
-    (append (cons alien (mode-flags mode))
-            (list "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib"
-                  "--file" "tests/stdlib/formats/html5_hostile_test.aln" "--run" "fuzz60k"))
-    nil "FUZZ60K_PASSED" tally))
-
 ;; The bench/html5 C baseline built with -fsanitize=address,undefined and run on all three workloads (parse, 200
 ;; queries, sanitize) over a freshly generated fixture with leak detection on; [SKIP] when no compiler links a
 ;; sanitizer build.
@@ -6868,8 +6715,9 @@
       (run-modes repo-dir alien "html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest, post-error stops, R76 DOCTYPE scans and open-tag refcounts --strict-types --caps io,try"
         "tests/stdlib/formats/html5_r72_regress_test.aln" (list "--strict-types" "--caps" "io,try") "REGRESS_R72_OK ALL_TESTS_PASSED" (all-modes))
       (run-caps-a64 repo-dir alien tmp-dir "html5_r72_regress" "tests/stdlib/formats/html5_r72_regress_test.aln" "io,try")
-      (run-html5-fuzz60k repo-dir alien 'o2)
-      (run-html5-fuzz60k repo-dir alien 'o2gc)
+      (run-modes-call repo-dir alien "html5_hostile 60,000 document/selector mutants: 0 raises"
+        "tests/stdlib/formats/html5_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "fuzz60k" nil "FUZZ60K_PASSED"
+        (list 'o2 'o2gc))
       (run-html5-c-sanitizer repo-dir alien tmp-dir))))
 
 ;; Runs the datalog hostile suite on aarch64-linux -O2 under qemu-aarch64 with 10,000 mutants.
@@ -7959,7 +7807,7 @@
          (t7 (if (or all-p (equal section "prop")) (run-prop repo-dir alien tmp-dir t6) t6))
          (t8 (if (or all-p (equal section "regex")) (run-regex repo-dir alien tmp-dir t7) t7))
          (t9 (if (or all-p (equal section "deflate")) (run-deflate repo-dir alien tmp-dir t8) t8))
-         (t9g (if (equal section "gzip_checked") (run-gzip-checked repo-dir alien tmp-dir t9) t9))
+         (t9g (if (equal section "gzip_checked") (run-named-checked-codec repo-dir alien tmp-dir "gzip_checked" t9) t9))
          (t10 (if (or all-p (equal section "crypto")) (run-crypto repo-dir alien tmp-dir t9g) t9g))
          (t11 (if (or all-p (equal section "wasm")) (run-wasm repo-dir alien tmp-dir t10) t10))
          (t12 (if (or all-p (equal section "archive")) (run-archive repo-dir alien tmp-dir t11) t11))
@@ -7993,22 +7841,22 @@
          (t37 (if (or all-p (equal section "sketch")) (run-sketch repo-dir alien tmp-dir t36q) t36q))
          (t38 (if (or all-p (equal section "mime")) (run-mime repo-dir alien tmp-dir t37) t37))
          (t39 (if (or all-p (equal section "zstd")) (run-compression repo-dir alien tmp-dir "zstd" t38) t38))
-         (t39c (if (equal section "zstd_checked") (run-zstd-checked repo-dir alien tmp-dir t39) t39))
+         (t39c (if (equal section "zstd_checked") (run-named-checked-codec repo-dir alien tmp-dir "zstd_checked" t39) t39))
          (t40 (if (or all-p (equal section "lz4")) (run-compression repo-dir alien tmp-dir "lz4" t39c) t39c))
-         (t40c (if (equal section "lz4_checked") (run-lz4-checked repo-dir alien tmp-dir t40) t40))
+         (t40c (if (equal section "lz4_checked") (run-named-checked-codec repo-dir alien tmp-dir "lz4_checked" t40) t40))
          (t40b (if (or all-p (equal section "bzip2xz")) (run-bzip2xz repo-dir alien tmp-dir t40c) t40c))
-         (t40bc (if (equal section "bzip2_checked") (run-bzip2-checked repo-dir alien tmp-dir t40b) t40b))
-         (t40x (if (equal section "xz_checked") (run-xz-checked repo-dir alien tmp-dir t40bc) t40bc))
+         (t40bc (if (equal section "bzip2_checked") (run-named-checked-codec repo-dir alien tmp-dir "bzip2_checked" t40b) t40b))
+         (t40x (if (equal section "xz_checked") (run-named-checked-codec repo-dir alien tmp-dir "xz_checked" t40bc) t40bc))
          (t41 (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t40x) t40x))
          (t42 (if (or all-p (equal section "ml")) (run-ml repo-dir alien tmp-dir t41) t41))
          (t43 (if (or all-p (equal section "unicode")) (run-unicode repo-dir alien tmp-dir t42) t42))
          (t44 (if (or all-p (equal section "thrift")) (run-thrift repo-dir alien tmp-dir t43) t43))
          (t45 (if (or all-p (equal section "snappy")) (run-snappy repo-dir alien tmp-dir t44) t44))
-         (t45c (if (equal section "snappy_checked") (run-snappy-checked repo-dir alien tmp-dir t45) t45))
+         (t45c (if (equal section "snappy_checked") (run-named-checked-codec repo-dir alien tmp-dir "snappy_checked" t45) t45))
          (t46 (if (or all-p (equal section "parquet")) (run-parquet repo-dir alien tmp-dir t45c) t45c))
          (t47 (if (or all-p (equal section "dw")) (run-dw repo-dir alien tmp-dir t46) t46))
          (t48 (if (or all-p (equal section "png")) (run-png repo-dir alien tmp-dir t47) t47))
-         (t48c (if (equal section "png_checked") (run-png-checked repo-dir alien tmp-dir t48) t48))
+         (t48c (if (equal section "png_checked") (run-named-checked-codec repo-dir alien tmp-dir "png_checked" t48) t48))
          (t49 (if (or all-p (equal section "jpeg")) (run-jpeg repo-dir alien tmp-dir t48c) t48c))
          (t49c (if (or all-p (equal section "jpeg") (equal section "jpeg_checked")) (run-checked-codec repo-dir alien tmp-dir "jpeg_checked" "tests/stdlib/media/jpeg_checked_test.aln" "JPEG_CHECKED_OK ALL_TESTS_PASSED" t49) t49))
          (t50 (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49c) t49c))
@@ -8085,8 +7933,8 @@
          (t60sd (if (or all-p (equal section "stack_depth")) (run-stack-depth repo-dir alien tmp-dir t60) t60))
          (t61 (if (or all-p (equal section "bpe")) (run-bpe repo-dir alien tmp-dir t60sd) t60sd))
          (t62 (if (or all-p (equal section "audio")) (run-audio repo-dir alien tmp-dir t61) t61))
-         (t62c (if (equal section "wav_checked") (run-wav-checked repo-dir alien tmp-dir t62) t62))
-         (t62f (if (equal section "flac_checked") (run-flac-checked repo-dir alien tmp-dir t62c) t62c))
+         (t62c (if (equal section "wav_checked") (run-named-checked-codec repo-dir alien tmp-dir "wav_checked" t62) t62))
+         (t62f (if (equal section "flac_checked") (run-named-checked-codec repo-dir alien tmp-dir "flac_checked" t62c) t62c))
          (t63 (if (or all-p (equal section "tsdb")) (run-tsdb repo-dir alien tmp-dir t62f) t62f))
          (t63ot (if (or all-p (equal section "ot")) (run-ot repo-dir alien tmp-dir t63) t63))
          (t64 (if (or all-p (equal section "search")) (run-search repo-dir alien tmp-dir t63ot) t63ot))
@@ -8096,9 +7944,9 @@
          (t67c (if (equal section "ttf_checked") (run-ttf-checked repo-dir alien tmp-dir t67) t67))
          (t68 (if (or all-p (equal section "x509")) (run-x509 repo-dir alien tmp-dir t67c) t67c))
          (t69 (if (or all-p (equal section "gif")) (run-gif repo-dir alien tmp-dir t68) t68))
-         (t69c (if (equal section "gif_checked") (run-gif-checked repo-dir alien tmp-dir t69) t69))
+         (t69c (if (equal section "gif_checked") (run-named-checked-codec repo-dir alien tmp-dir "gif_checked" t69) t69))
          (t69w (if (or (equal section "webp_checked") (equal section "webp"))
-                 (run-webp-checked repo-dir alien tmp-dir t69c) t69c))
+                 (run-named-checked-codec repo-dir alien tmp-dir "webp_checked" t69c) t69c))
          (t70 (if (or all-p (equal section "automata")) (run-automata repo-dir alien tmp-dir t69w) t69w))
          (t71 (if (or all-p (equal section "raft")) (run-raft repo-dir alien tmp-dir t70) t70))
          (t72 (if (or all-p (equal section "cryptoproto")) (run-cryptoproto repo-dir alien tmp-dir t71) t71))
@@ -8158,36 +8006,6 @@
          (bc (if (or all-p (equal section "bmp_checked")) (run-checked-codec repo-dir alien tmp-dir "bmp_checked" "tests/stdlib/media/bmp_checked_test.aln" "BMP_CHECKED_OK ALL_TESTS_PASSED" zc) zc)))
     (if (or all-p (equal section "media")) (run-media repo-dir alien tmp-dir bc) bc)))
 
-;; Runs tests/stdlib/net/x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
-(def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (let* ((argv (append (cons alien (mode-flags mode))
-                 (list "--lib-dir" "lib" "--file" "tests/stdlib/net/x509_oracle_test.aln" "--run" "main")))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
-         (out (cat (at res 1) (at res 2))))
-    (if (and (fx= (at res 0) 0) (s/contains out "X509_ORACLE_SKIP"))
-      (progn (print-skips (skip-lines out)) tally)
-      (run-marker-check repo-dir (cat "x509_oracle vs CA-bundle/OpenSSL/ssh-keygen " (mode-label mode)) argv nil
-        "X509_ORACLE_OK" tally))))
-
-;; Runs tests/stdlib/net/x509_oracle_test.aln for AArch64 -O2 under qemu-aarch64, skipping cleanly without qemu or tools.
-(def run-x509-oracle-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64)))
-    (if (null qemu)
-      (progn (print "[SKIP] x509_oracle aarch64 -O2: qemu-aarch64 not found") tally)
-      (let* ((bin (sh/path-join tmp-dir "x509_oracle_a64"))
-             (t1 (run-marker-check repo-dir "x509_oracle build aarch64 -O2"
-                   (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
-                         "tests/stdlib/net/x509_oracle_test.aln" "--bin" bin)
-                   nil nil tally)))
-        (if (not (sh/file-p bin))
-          t1
-          (let* ((res (sh/exec-in-dir repo-dir nil (list qemu bin "--call" "main") ""))
-                 (out (cat (at res 1) (at res 2))))
-            (if (and (fx= (at res 0) 0) (s/contains out "X509_ORACLE_SKIP"))
-              (progn (print-skips (skip-lines out)) t1)
-              (run-marker-check repo-dir "x509_oracle aarch64 -O2 (qemu-aarch64)"
-                (list qemu bin "--call" "main") nil "X509_ORACLE_OK" t1))))))))
-
 ;; Runs tests/stdlib/net/x509_<name>_test.aln for AArch64 -O2 under qemu-aarch64 using its main-a64 entrypoint.
 (def run-x509-a64-call ((repo-dir str) (alien str) (tmp-dir str) (name str) (marker str) (tally (pair i64 i64)))
   -> (pair i64 i64) (!io !fs-ro !exec)
@@ -8220,11 +8038,8 @@
     (run-modes repo-dir alien "x509_regress review regressions --strict-types --caps io,try"
       "tests/stdlib/net/x509_regress_test.aln" (list "--strict-types" "--caps" "io,try") "X509_REGRESS_OK" (all-modes))
     (run-x509-a64-call repo-dir alien tmp-dir "regress" "X509_REGRESS_OK")
-    (run-x509-oracle-mode repo-dir alien 'o1)
-    (run-x509-oracle-mode repo-dir alien 'o2)
-    (run-x509-oracle-mode repo-dir alien 'o1gc)
-    (run-x509-oracle-mode repo-dir alien 'o2gc)
-    (run-x509-oracle-a64 repo-dir alien tmp-dir)
+    (run-skippable-oracle repo-dir alien tmp-dir "x509_oracle" "tests/stdlib/net/x509_oracle_test.aln"
+      "x509_oracle vs CA-bundle/OpenSSL/ssh-keygen" "X509_ORACLE_SKIP" "X509_ORACLE_OK" (list 'o1 'o2 'o1gc 'o2gc))
     (run-checked-codec repo-dir alien tmp-dir "pem_checked" "tests/pem_checked_test.aln" "PEM_CHECKED_OK ALL_TESTS_PASSED")
     (run-checked-codec repo-dir alien tmp-dir "x509_checked" "tests/stdlib/net/x509_checked_test.aln" "X509_CHECKED_OK ALL_TESTS_PASSED")))
 

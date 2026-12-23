@@ -4,7 +4,8 @@ Small files used by `tests/stdlib/formats/parquet_test.aln`, `tests/stdlib/codec
 `tests/stdlib/formats/parquet_fuzz_test.aln` (as seeds). Every `.parquet` file was written by pyarrow 21.0.0 from
 deterministic synthetic data (the table builders of the reference program embedded in
 `tests/stdlib/formats/parquet_oracle_test.aln`, 48 rows, random null pattern where columns are optional). Each `.expected`
-file is the canonical dump of its `.parquet` file produced by that program's `dump` mode from pyarrow's decoding:
+file is the canonical dump produced by that program's `dump` mode from pyarrow's decoding (fixtures encoding the exact
+same table with different codecs share one canonical `.expected` file, mapped in `tests/stdlib/formats/parquet_test.aln`):
 one `G <group> L <leaf> <path> N <entries>` header per column chunk, then one `<rep> <def> <value>` line per level
 entry (the format of `parquet_dump`).
 
@@ -12,10 +13,10 @@ entry (the format of `parquet_dump`).
   - **Content:** 26 flat columns: every physical type, INTEGER widths, DECIMAL (FLBA), DATE, TIME, TIMESTAMP, FLOAT16, edge values
   - **Writer options:** PLAIN, uncompressed, V1, 30-row groups, 256-byte pages
 - **`flat_dict_snappy_v2`:**
-  - **Content:** same table
+  - **Content:** same table (shares `flat_plain_v1.expected`)
   - **Writer options:** dictionary, SNAPPY, V2
 - **`nested_snappy_v1`:**
-  - **Content:** LIST, LIST of LIST, struct, LIST of struct with a LIST, MAP, required column
+  - **Content:** LIST, LIST of LIST, struct, LIST of struct with a LIST, MAP, required column (shares `nested_v2.expected`)
   - **Writer options:** SNAPPY, V1, 128-byte pages
 - **`nested_v2`:**
   - **Content:** same table
@@ -36,7 +37,7 @@ entry (the format of `parquet_dump`).
   - **Content:** 7 flat columns
   - **Writer options:** ZSTD, V2
 - **`lz4_raw_v1`:**
-  - **Content:** 7 flat columns
+  - **Content:** 7 flat columns (shares `zstd_v2.expected`)
   - **Writer options:** LZ4_RAW, V1, no dictionary
 
 `snappy_<name>.snappy` is the raw Snappy block that pyarrow's Snappy codec (`pyarrow.compress`) produced from
