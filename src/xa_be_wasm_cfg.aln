@@ -1218,7 +1218,12 @@
            (if (not (null vc))
              (xa-be-wasm-lh-collect-ext-insts insts (fx+ ii 2) n bi iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos aux-map (cons vc ax0) is-body)
              (let ((vc1 (xa-be-wasm-lh-match-v128 ins ii bi is-body iv-nm defs hpm inv-map valtbl aff sar3 c0)))
-               (xa-be-wasm-lh-collect-ext-insts insts (fx+ ii 1) n bi iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos aux-map (cons (if (null vc1) c0 vc1) ax0) is-body)))))
+               (xa-be-wasm-lh-collect-ext-insts insts (fx+ ii 1) n bi iv-nm defs hpm inv-map
+                 valtbl aff sar3 vadd vp-pos aux-map
+                 (if (not (null vc1)) (cons vc1 ax0)
+                   (xa-be-wasm-lh-aux-v ins (fx+ (fx* bi 4294967296) ii) aux-map c0 ax0
+                     defs hpm inv-map valtbl aff sar3 is-body))
+                 is-body)))))
         ((xa-set-has op " l.load l.load.imm l.load.acq l.load.sc l.store l.store.rel l.store.sc ")
          (xa-be-wasm-lh-collect-ext-insts insts (fx+ ii 1) n bi iv-nm defs hpm inv-map valtbl aff sar3 vadd vp-pos aux-map
            (cons (xa-be-wasm-lh-match-mem ins op bi ii is-body iv-nm defs hpm inv-map valtbl aff sar3 vadd c0) ax0) is-body))
@@ -1331,7 +1336,10 @@
                       (let* ((defs (nth 1 sc)) (hpm (xa-be-wasm-lh-add-params hps (map)))
                              (edges (xa-be-wasm-lh-resolve-latch blks lh le (str (xa-air-blk-name hb)) bidx))
                              (er (if (null edges) nil (xa-be-wasm-lh-chk-edges edges iv-pi iv-nm hps aff vadd valtbl dir hpm (map) nil)))
-                             (step (if (null er) nil (nth 0 er))) (inv-map (if (null er) nil (nth 1 er))) (aux-map (if (null er) nil (nth 2 er)))
+                             (step (if (null er) nil (nth 0 er)))
+                             (inv-map (if (null er) nil (nth 1 er)))
+                             (aux-map (cond ((null er) nil) ((not o2-p) (nth 2 er))
+                                        (t (xa-be-wasm-lh-x8 defs shl3 iv-nm (nth 2 er)))))
                              (step-ok (and (not (null step)) (or (numberp step) (xa-be-wasm-lh-inv-p (str (nth 1 step)) defs hpm inv-map))))
                              (lim-norm (if (and step-ok (eq (xa-air-v-op-tag lim-op) 'var))
                                          (let* ((lnm (str (xa-air-v-op-arg1 lim-op))) (lap (get aff lnm)))
