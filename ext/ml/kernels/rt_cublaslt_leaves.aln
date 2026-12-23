@@ -90,7 +90,8 @@
 
     ;; Returns epilogue property bitmask:
     ;; bits 0..15=native_ep, bit16=takes_bias, bit17=has_silu, bit18=is_forward,
-    ;; bit19=has_bias, bit20=sym_ok, bits 24..31=sym_flags (BIAS=1, RELU=2, SILU=4).
+    ;; bit19=has_bias, bit20=sym_ok, bit21=is_bgrad, bit22=bias_len_is_m,
+    ;; bits 24..31=sym_flags (BIAS=1, RELU=2, SILU=4).
     (def lt_as_ep_info ((ep i64)) -> i64
       (let* ((nat i64 (if (= ep 65540) 4 (if (= ep 65537) 1 (bit-and ep 65535))))
              (tb i64 (if (and (!= ep 1) (!= ep 2) (!= ep 32) (!= ep 65537)) 1 0))
@@ -99,15 +100,18 @@
                              (= ep 32) (= ep 36) (= ep 65537) (= ep 65540)) 1 0))
              (hb i64 (if (or (= ep 4) (= ep 6) (= ep 36) (= ep 65540)) 1 0))
              (so i64 (if (or (= ep 1) (= ep 4) (= ep 2) (= ep 6) (= ep 65537) (= ep 65540)) 1 0))
+             (bg i64 (if (or (= ep 256) (= ep 512) (= ep 152) (= ep 208)) 1 0))
+             (bm i64 (if (= ep 512) 1 0))
              (sf i64 (if (= ep 4) 1 (if (= ep 2) 2 (if (= ep 6) 3
                        (if (= ep 65537) 4 (if (= ep 65540) 5 0)))))))
         (return (bit-or nat (bit-or (shl tb 16) (bit-or (shl hs 17) (bit-or (shl fw 18)
-                  (bit-or (shl hb 19) (bit-or (shl so 20) (shl sf 24))))))))))
+                  (bit-or (shl hb 19) (bit-or (shl so 20) (bit-or (shl bg 21)
+                    (bit-or (shl bm 22) (shl sf 24))))))))))))
 
     ;; Parses cuBLASLt epilogue name (+ optional "_tf32" suffix); returns ep | (tf32 << 24), or 0 on invalid.
     (def lt_as_parse_epilogue ((s (slice u8))) -> i64
       (let ((n i64 (len s)) (tf32 i64 0))
-        (if (<= n 0) (return 0))
+        (if (or (slice-null? s) (<= n 0)) (return 0))
         (if (and (> n 5) (= (load-u32 s (- n 5)) 862352479) (= (at s (- n 1)) 50))
           (progn
             (if (>= (- n 5) 32) (return 0))
@@ -121,7 +125,10 @@
               (if (= w 1970038130) (set! ep 2))
               (if (= w 1970038119) (set! ep 32))
               (if (= w 1970039155) (set! ep 65537))))
-          (if (and (= n 6) (= (load-u32 s 0) 1634887522) (= (load-u16 s 4) 25188)) (set! ep 256))
+          (if (and (= n 6) (= (load-u32 s 0) 1634887522))
+            (let ((w2 i64 (load-u16 s 4)))
+              (if (= w2 25188) (set! ep 256))
+              (if (= w2 24932) (set! ep 512))))
           (if (and (= n 9) (= (at s 8) 115))
             (let ((w i64 (load-u64 s 0)))
               (if (= w 7019249656365081970) (set! ep 6))
@@ -284,7 +291,7 @@
 ;; Validation, descriptor geometry, CGRAPH scratch, SiLU GEMM, and autotune math.
 (def xa-lt-plan-src ()
   '(
-    ;; Fail-closed GPU byte-range overlap check matching rt_lt_dev_overlap bit-for-bit.
+    ;; Fail-closed GPU byte-range overlap check on device pointers.
     (def lt_as_dev_overlap ((p0 i64) (n0 i64) (p1 i64) (n1 i64)) -> i64
       (if (or (= n0 0) (= n1 0)) (return 0))
       (if (or (u> n0 (- -1 p0)) (u> n1 (- -1 p1))) (return 1))
@@ -313,7 +320,8 @@
     ;; Complete rt_lt_exec_validate (slots[0..6] = a, b, c_in, d, bias, aux).
     ;; Returns 0 ok, -1 invalid args/dims/dtype, -2 slot fit/align/alias/readonly mismatch.
     (def lt_as_exec_validate ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len req) 72) (< (len slots) 288) (< (len out) 64)) (return -1))
+      (if (or (slice-null? req) (slice-null? slots) (slice-null? out)
+              (< (len req) 72) (< (len slots) 288) (< (len out) 64)) (return -1))
       (let* ((m i64 (sar (shl (field-get LtKey m req 24) 32) 32))
              (n i64 (sar (shl (field-get LtKey n req 24) 32) 32))
              (k i64 (sar (shl (field-get LtKey k req 24) 32) 32))
@@ -334,7 +342,8 @@
                (ep_tbias i64 (bit-and (shr ei 16) 1))
                (relu_aux i64 (if (or (= ep 134) (= ep 152)) 1 0))
                (gelu_aux i64 (if (or (= ep 164) (= ep 208)) 1 0))
-               (bias_out i64 (if (or (= ep 256) (= ep 152) (= ep 208)) 1 0))
+               (bias_out i64 (bit-and (shr ei 21) 1))
+               (bias_len i64 (if (!= (bit-and (shr ei 22) 1) 0) m n))
                (aux_out i64 (if (or (= ep 134) (= ep 164)) 1 0))
                (aux_ld i64 (if (!= relu_aux 0) (bit-and (+ n 127) -128)
                              (if (!= gelu_aux 0) (bit-and (+ n 7) -8) 0)))
@@ -347,7 +356,7 @@
                   (= (call-leaf lt_slot_fits_at slots 48 dt kn) 0)
                   (= (call-leaf lt_slot_fits_at slots 144 dt mn) 0)
                   (and (!= c_pres 0) (or (= ep_fwd 0) (= (call-leaf lt_slot_fits_at slots 96 dt mn) 0)))
-                  (or (and (!= ep_tbias 0) (= (call-leaf lt_slot_fits_at slots 192 dt n) 0))
+                  (or (and (!= ep_tbias 0) (= (call-leaf lt_slot_fits_at slots 192 dt bias_len) 0))
                       (and (= ep_tbias 0) (!= b_given 0)))
                   (or (and (!= aux_ld 0) (= (call-leaf lt_slot_fits_at slots 240 (if (!= relu_aux 0) 9 dt) aux_len) 0))
                       (and (= aux_ld 0) (!= a_given 0))))
@@ -358,7 +367,7 @@
                     (and (!= aux_ld 0) (!= (umulh aux_len aux_esz) 0)))
               (progn (field-put! LtExecOut err_code out 0 2) (return -2)))
             (let* ((ab i64 (* mk esz)) (bb i64 (* kn esz)) (db i64 (* mn esz))
-                   (bib i64 (* n esz)) (aub i64 (if (!= aux_ld 0) (* aux_len aux_esz) 0))
+                   (bib i64 (* bias_len esz)) (aub i64 (if (!= aux_ld 0) (* aux_len aux_esz) 0))
                    (bad_c i64 (if (and (!= c_pres 0)
                                        (!= (call-leaf lt_slot_ov slots 144 db 96 db) 0)
                                        (!= (field-get LtSlot dev_ptr slots 144) (field-get LtSlot dev_ptr slots 96))) 1 0))
@@ -392,8 +401,10 @@
               (return 0))))))
 
     ;; Computes cuBLASLt MatmulDesc & MatrixLayout geometry for key.
+    ;; transpose_first: 0 = none, 1 = stage first (B for BGRADB+tb=1, Lt BGRADA needs transa=N),
+    ;; 2 = stage second (A for BGRADA+ta=0, Lt BGRADB needs transb=T: stages col-major [K,M] -> [M,K] ld=M).
     (def lt_as_desc_geom ((key (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len key) 48) (< (len out) 128)) (return -1))
+      (if (or (slice-null? key) (slice-null? out) (< (len key) 48) (< (len out) 128)) (return -1))
       (let* ((m i64 (field-get LtKey m key 0)) (n i64 (field-get LtKey n key 0)) (k i64 (field-get LtKey k key 0))
              (ta i64 (field-get LtKey ta key 0)) (tb i64 (field-get LtKey tb key 0))
              (lda0 i64 (field-get LtKey lda key 0)) (ldb0 i64 (field-get LtKey ldb key 0)) (ldc0 i64 (field-get LtKey ldc key 0))
@@ -403,10 +414,12 @@
              (dt i64 (field-get LtKey dtype key 0)) (ep i64 (field-get LtKey ep key 0))
              (tf32 i64 (field-get LtKey tf32 key 0))
              (cu_dt i64 (if (= dt 0) 0 (if (= dt 7) 2 14)))
-             (tr_first i64 (if (and (= ep 256) (!= tb 0)) 1 0))
-             (t1 i64 (if (and (!= tb 0) (= tr_first 0)) 1 0))
-             (t2 i64 (if (!= ta 0) 1 0))
-             (nat_ep i64 (bit-and (call-leaf lt_as_ep_info ep) 65535)))
+             (ei i64 (call-leaf lt_as_ep_info ep))
+             (is_bm i64 (bit-and (shr ei 22) 1))
+             (tr_first i64 (if (and (= ep 256) (!= tb 0)) 1 (if (and (!= is_bm 0) (= ta 0)) 2 0)))
+             (t1 i64 (if (and (!= tb 0) (!= tr_first 1)) 1 0))
+             (t2 i64 (if (or (!= ta 0) (= tr_first 2)) 1 0))
+             (nat_ep i64 (bit-and ei 65535)))
         (field-put! LtDescGeom cu_dt out 0 cu_dt)
         (field-put! LtDescGeom transpose_first out 0 tr_first)
         (field-put! LtDescGeom trans_first out 0 t1)
@@ -414,10 +427,10 @@
         (field-put! LtDescGeom native_ep out 0 nat_ep)
         (field-put! LtDescGeom first_rows out 0 (if (= t1 1) k n))
         (field-put! LtDescGeom first_cols out 0 (if (= t1 1) n k))
-        (field-put! LtDescGeom first_ld out 0 (if (!= tr_first 0) n ldb))
-        (field-put! LtDescGeom second_rows out 0 (if (!= ta 0) m k))
-        (field-put! LtDescGeom second_cols out 0 (if (!= ta 0) k m))
-        (field-put! LtDescGeom second_ld out 0 lda)
+        (field-put! LtDescGeom first_ld out 0 (if (= tr_first 1) n ldb))
+        (field-put! LtDescGeom second_rows out 0 (if (= t2 1) m k))
+        (field-put! LtDescGeom second_cols out 0 (if (= t2 1) k m))
+        (field-put! LtDescGeom second_ld out 0 (if (= tr_first 2) m lda))
         (field-put! LtDescGeom out_rows out 0 n)
         (field-put! LtDescGeom out_cols out 0 m)
         (field-put! LtDescGeom out_ld out 0 ldc)
@@ -425,9 +438,41 @@
         (field-put! LtDescGeom compute out 0 (if (and (!= tf32 0) (= dt 0)) 77 68))
         (return 0)))
 
+    ;; Transpose-staging scratch bytes for key: k*n*esz for BGRADB+tb=1, m*k*esz for BGRADA+ta=0,
+    ;; 0 when no staging is needed, or -1 on invalid input / overflow / > RT_MAX_SLOT_BYTES (64 GiB).
+    (def lt_as_transpose_bytes ((key (slice u8))) -> i64
+      (if (or (slice-null? key) (< (len key) 48)) (return -1))
+      (let* ((m i64 (sar (shl (field-get LtKey m key 0) 32) 32))
+             (n i64 (sar (shl (field-get LtKey n key 0) 32) 32))
+             (k i64 (sar (shl (field-get LtKey k key 0) 32) 32))
+             (ta i64 (field-get LtKey ta key 0)) (tb i64 (field-get LtKey tb key 0))
+             (ep i64 (field-get LtKey ep key 0))
+             (esz i64 (call-leaf lt_dtype_bytes (field-get LtKey dtype key 0)))
+             (is_bm i64 (bit-and (shr (call-leaf lt_as_ep_info ep) 22) 1)))
+        (if (or (<= m 0) (<= n 0) (<= k 0) (= esz 0)) (return -1))
+        (if (and (= ep 256) (!= tb 0))
+          (let ((kn i64 (* k n)))
+            (if (or (!= (umulh k n) 0) (!= (umulh kn esz) 0) (u> (* kn esz) 68719476736)) (return -1))
+            (return (* kn esz))))
+        (if (and (!= is_bm 0) (= ta 0))
+          (let ((mk i64 (* m k)))
+            (if (or (!= (umulh m k) 0) (!= (umulh mk esz) 0) (u> (* mk esz) 68719476736)) (return -1))
+            (return (* mk esz))))
+        (return 0)))
+
+    ;; Overflow-checked 256B-aligned scratch size for n elements of dt (<= RT_MAX_SLOT_BYTES=64GiB), or -1.
+    (def lt_as_tmp_bytes_checked ((dt i64) (n i64)) -> i64
+      (if (< n 0) (return -1))
+      (let ((esz i64 (call-leaf lt_dtype_bytes dt)))
+        (if (or (= esz 0) (!= (umulh n esz) 0)) (return -1))
+        (let ((raw i64 (* n esz)))
+          (if (u> raw 68719476736) (return -1))
+          (return (bit-and (+ raw 255) -256)))))
+
     ;; Complete overflow-checked 256B-aligned CGRAPH scratch layout (A+B+bias and C_in capped at scratch_cap).
     (def lt_as_cgraph_scratch_layout ((key (slice u8)) (scratch_cap i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len key) 48) (< (len out) 64) (= scratch_cap 0) (u> scratch_cap (- -1 255))) (return 0))
+      (if (or (slice-null? key) (slice-null? out) (< (len key) 48) (< (len out) 64)
+              (= scratch_cap 0) (u> scratch_cap (- -1 255))) (return 0))
       (let* ((m i64 (sar (shl (field-get LtKey m key 0) 32) 32))
              (n i64 (sar (shl (field-get LtKey n key 0) 32) 32))
              (k i64 (sar (shl (field-get LtKey k key 0) 32) 32))
@@ -452,12 +497,14 @@
                     (if (u> c_st (- -1 n)) (return 0))
                     (set! c_el (+ c_st n)))))
               (let* ((max_el i64 (shr scratch_cap (ctz esz)))
-                     (hb i64 (bit-and (shr (call-leaf lt_as_ep_info ep) 19) 1)))
-                (if (or (u> a_el max_el) (u> b_el max_el) (u> c_el max_el) (and (!= hb 0) (u> n max_el)))
+                     (ei i64 (call-leaf lt_as_ep_info ep))
+                     (hb i64 (if (or (!= (bit-and (shr ei 19) 1) 0) (!= (bit-and (shr ei 21) 1) 0)) 1 0))
+                     (blen i64 (if (!= (bit-and (shr ei 22) 1) 0) m n)))
+                (if (or (u> a_el max_el) (u> b_el max_el) (u> c_el max_el) (and (!= hb 0) (u> blen max_el)))
                   (return 0))
                 (let* ((a_b i64 (bit-and (+ (* a_el esz) 255) -256))
                        (b_b i64 (bit-and (+ (* b_el esz) 255) -256))
-                       (bi_b i64 (if (!= hb 0) (bit-and (+ (* n esz) 255) -256) 0))
+                       (bi_b i64 (if (!= hb 0) (bit-and (+ (* blen esz) 255) -256) 0))
                        (c_b i64 (if (!= acc 0) (bit-and (+ (* c_el esz) 255) -256) 0)))
                   (if (or (u> a_b scratch_cap) (u> b_b (- scratch_cap a_b))
                           (u> bi_b (- (- scratch_cap a_b) b_b)) (u> c_b scratch_cap)

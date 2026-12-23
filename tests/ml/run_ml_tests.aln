@@ -1809,6 +1809,7 @@
       (list "m39_plan_swish_ln_test" "tests/ml/gpu/m39_plan_swish_ln_test.aln" "main" "ALL m39_plan_swish_ln_test CHECKS PASSED!")
       (list "m39_plan_ln_warp_row_test" "tests/ml/gpu/m39_plan_ln_warp_row_test.aln" "main" "ALL m39_plan_ln_warp_row_test CHECKS PASSED!")
       (list "m39_plan_ln_wide_test" "tests/ml/gpu/m39_plan_ln_wide_test.aln" "main" "ALL m39_plan_ln_wide_test CHECKS PASSED!")
+      (list "m39_plan_lt_bgrada_test" "tests/ml/gpu/m39_plan_lt_bgrada_test.aln" "xa-cli-main" "M39_PLAN_LT_BGRADA_PASS")
       (list "m39_plan_gpu_sat_test" "tests/ml/gpu/m39_plan_gpu_sat_test.aln" "xa-cli-main" "M39_PLAN_GPU_SAT_PASS")
       (list "m39_plan_emb_bwd_atom_test" "tests/ml/gpu/m39_plan_emb_bwd_atom_test.aln" "xa-cli-main" "M39_PLAN_EMB_BWD_ATOM_PASS")
       (list "m40_cuda_moe_gate_dispatch_test" "tests/ml/llm/m40_cuda_moe_gate_dispatch_test.aln" "xa-cli-main" "M40_CUDA_MOE_GATE_DISPATCH_CPU_PASS")

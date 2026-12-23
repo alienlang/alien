@@ -180,6 +180,12 @@
     ((fx= wdt 0) (f32-ld w idx))
     ((fx= wdt 1) (bf16->f32 (ffi-read-u16 w (fxshl idx 1))))
     (t (f16->f32 (ffi-read-u16 w (fxshl idx 1))))))
+;; Stores v at element idx of w with wdt (0=f32, 1=bf16, 2=f16; 16-bit rounded to nearest even).
+(def- pr-store-w ((w int) (wdt i64) (idx i64) (v f64)) -> i64 !ffi
+  (cond
+    ((fx= wdt 0) (f32-st! w idx v))
+    ((fx= wdt 1) (ffi-write-u16 w (fxshl idx 1) (f32->bf16 v)) 0)
+    (t (ffi-write-u16 w (fxshl idx 1) (f32->f16 v)) 0)))
 ;; Scales f64 value v by exact 2^k via binary exponentiation (0 u64/bits->f64 boxing).
 (def- scale-pow2-pos ((v f64) (k i64) (base f64)) -> f64
   (if (fx<= k 0)
@@ -1275,15 +1281,30 @@
                        (pr-act act v2)))))
            (f32-st! c i v))))
       (gemm-epi-loop c bias res a b n-dim act (fx+ i 1) tot))))
+;; Strided f32 sum of c[base + i * si] (dtype code sdt) for i < cnt (alien_pr_gemm_epi act 7 / 8 bias gradients).
+(def- epi-ssum ((c int) (sdt i64) (base i64) (si i64) (i i64) (cnt i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i cnt)
+    acc
+    (epi-ssum c sdt base si (fx+ i 1) cnt (f32+ acc (pr-load-w c sdt (fx+ base (fx* i si)))))))
+;; bias[o] = epi-ssum(c, o * so, si, cnt) stored as bdt for o < outs (act 7: M row sums of [M, N]; act 8: N col sums).
+(def- epi-bgrad ((c int) (bias int) (sdt i64) (bdt i64) (o i64) (outs i64) (so i64) (si i64) (cnt i64)) -> i64 !ffi
+  (if (fx>= o outs)
+    0
+    (progn
+      (pr-store-w bias bdt o (epi-ssum c sdt (fx* o so) si 0 cnt 0.0))
+      (epi-bgrad c bias sdt bdt (fx+ o 1) outs so si cnt))))
 ;; Executes alien_pr_gemm_epi (kernel 19); identity passthrough preserves exact sNaN bits.
 (def- exec-pr-gemm-epi ((p int)) -> i64 !ffi
   (let ((c (p-ptr p 0)) (bias (p-ptr p 1)) (res (p-ptr p 2))
         (m-dim (p-s64 p 3)) (n-dim (p-s64 p 4)) (act (p-s32 p 5))
         (a (p-ptr p 6)) (b (p-ptr p 7)))
-    (if (or (u64= c 0) (and (not (u64= a 0)) (u64= b 0)) (fx<= n-dim 0) (fx<= m-dim 0)
-            (and (or (fx<= act 0) (fx> act 6)) (u64= a 0) (u64= bias 0) (u64= res 0)))
-      0
-      (gemm-epi-loop c bias res a b n-dim act 0 (fx* m-dim n-dim)))))
+    (cond
+      ((or (u64= c 0) (fx<= n-dim 0) (fx<= m-dim 0) (and (fx>= act 7) (fx<= act 8) (u64= bias 0))) 0)
+      ((fx= act 7) (epi-bgrad c bias (p-s64 p 6) (p-s64 p 7) 0 m-dim n-dim 1 n-dim))
+      ((fx= act 8) (epi-bgrad c bias (p-s64 p 6) (p-s64 p 7) 0 n-dim 1 n-dim m-dim))
+      ((or (and (not (u64= a 0)) (u64= b 0))
+           (and (or (fx<= act 0) (fx> act 6)) (u64= a 0) (u64= bias 0) (u64= res 0))) 0)
+      (t (gemm-epi-loop c bias res a b n-dim act 0 (fx* m-dim n-dim))))))
 ;; Upper-bound binary search on offs[0..b-dim] for alien_pr_p2j_bsearch (full 64-bit signed compare).
 (def- pr-p2j-ub ((offs int) (o64 i64) (l i64) (lo i64) (hi i64)) -> i64 !ffi
   (if (fx>= lo hi)
@@ -1708,9 +1729,9 @@
         ((fx= kind 4) (ffi-write-u16 out (fxshl i 1) (f32-bits->f16 (fxshl (ffi-read-u16 in-p (fxshl i 1)) 16))))
         (t (ffi-write-u16 out (fxshl i 1) (f32-bits->bf16 (f16->f32-bits (ffi-read-u16 in-p (fxshl i 1)))))))
       (cr9-cast-loop in-p out kind (fx+ i 1) cnt))))
-;; Executes alien_cr9_cast_* (kernels 31..36).
-(def- exec-cr9-cast ((p int) (kind i64)) -> i64 !ffi
-  (let ((in-p (p-ptr p 0)) (out (p-ptr p 1)) (cnt (p-u64-cnt p 3)))
+;; Executes alien_cr9_cast_* (kernels 31..36, 4 args) and legacy half_ops casts (38..43, 3 args).
+(def- exec-cr9-cast ((p int) (kind i64) (n-idx i64)) -> i64 !ffi
+  (let ((in-p (p-ptr p 0)) (out (p-ptr p 1)) (cnt (p-u64-cnt p n-idx)))
     (if (or (u64= in-p 0) (u64= out 0) (fx<= cnt 0))
       0
       (cr9-cast-loop in-p out kind 0 cnt))))
@@ -1747,8 +1768,9 @@
         ((fx= kid 23) (exec-pr-hstu params gz scratch 2))
         ((fx= kid 25) (exec-topk params gx scratch))
         ((and (fx>= kid 26) (fx<= kid 30)) (exec-vec-bin params (fx- kid 26)))
-        ((and (fx>= kid 31) (fx<= kid 36)) (exec-cr9-cast params (fx- kid 31)))
+        ((and (fx>= kid 31) (fx<= kid 36)) (exec-cr9-cast params (fx- kid 31) 3))
         ((fx= kid 37) (exec-pr-tbe-adagrad params scratch t))
+        ((and (fx>= kid 38) (fx<= kid 43)) (exec-cr9-cast params (fx- kid 38) 2))
         (t 0)))))
 ;; C-ABI export: mock_cu_fs_dispatch_kernel.
 (export-c "mock_cu_fs_dispatch_kernel" mock-cu-fs-dispatch-kernel
