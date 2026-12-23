@@ -774,12 +774,15 @@
     (strbuf-to-str sb)
     (mk-slice-bytes (fx+ i 1) n (strbuf-push-byte! sb (fx+ 65 (fxmod (fx+ (fx* i 37) 13) 26))))))
 
-;; Measure GC `ALLOC_BYTES` of `argv` using `env ALIEN_GC_STATS=1`, returning -1 if `env` is unavailable.
-(def- measure-alloc-bytes ((env-bin str) (argv (list str))) -> i64 !exec
+;; Measure GC `(ALLOC_BYTES . TRUE_PEAK_LIVE)` of `argv` using `env ALIEN_GC_STATS=1`, returning `(-1 . -1)` if `env` is unavailable.
+(def- measure-gc-stats ((env-bin str) (argv (list str))) -> (pair i64 i64) !exec
   (if (equal env-bin "")
-    -1
+    (cons -1 -1)
     (let ((r (run-raw (append (list env-bin "ALIEN_GC_STATS=1") argv))))
-      (if (fx= (nth 0 r) 0) (parse-gc-field (cat (nth 1 r) "\n" (nth 2 r)) "ALLOC_BYTES") -1))))
+      (if (fx= (nth 0 r) 0)
+        (let ((txt (cat (nth 1 r) "\n" (nth 2 r))))
+          (cons (parse-gc-field txt "ALLOC_BYTES") (parse-gc-field txt "TRUE_PEAK_LIVE")))
+        (cons -1 -1)))))
 
 ;; Measure peak RSS in KiB of `argv` via `/usr/bin/time -f RSS_KB=%M`, returning -1 if unavailable.
 (def- measure-rss-kb ((argv (list str))) -> i64 (!fs-ro !exec)
@@ -958,10 +961,33 @@
     (print "  [R7 Sol M1] verified AIR-L direct & vec-make partial/nested slice backing-field parity (air-eval == native x64, 9/9 cases) PASS")
     0))
 
+;; Assert bounded `TRUE_PEAK_LIVE` (< 2 MiB) and OS peak RSS (< 16 MiB, delta <= +8 MiB over N=256) for `tag`.
+;; Fails closed when tools (`env`, `/usr/bin/time`) are present but telemetry is missing; prints `[SKIP]` only when absent.
+(def- check-m3-mem ((tag str) (has-env bool) (pl16k i64) (has-time bool) (rss256 i64) (rss16k i64)) -> i64 !io
+  (progn
+    (if has-env
+      (cond
+        ((fx<= pl16k 0) (error (cat tag " GC telemetry missing TRUE_PEAK_LIVE (got " (str pl16k) ")")))
+        ((fx>= pl16k 2097152)
+         (error (cat tag " GC live-set regression: N=16384 TRUE_PEAK_LIVE " (str pl16k) " B >= 2097152 B")))
+        (t 0))
+      (progn (print (cat "  [SKIP] " tag " GC live-heap check: env not found")) 0))
+    (if has-time
+      (cond
+        ((or (fx<= rss256 0) (fx<= rss16k 0))
+         (error (cat tag " RSS telemetry failed with /usr/bin/time present (N=256=" (str rss256) ", N=16384=" (str rss16k) ")")))
+        ((or (fx>= rss16k 16384) (fx> (fx- rss16k rss256) 8192))
+         (error (cat tag " RSS regression: N=256 " (str rss256) " KiB -> N=16384 " (str rss16k)
+                     " KiB (cap < 16384 KiB, delta <= 8192 KiB)")))
+        (t (progn (print (cat "  [" tag "] peak RSS: N=256 " (str rss256) " KiB -> N=16384 " (str rss16k) " KiB")) 0)))
+      (progn (print (cat "  [SKIP] " tag " peak RSS check: /usr/bin/time not found")) 0))
+    0))
+
 ;; Round-4/5 Sol R3 M1 & M3 scaling regressions:
 ;; - M1: 1 promoted `u64` candidate boxed across 512 vs 2048 exit blocks (linear <= 6x per 4x S, exact val vs i64 hdr).
 ;; - M3: nonzero-offset slice linear scan (`slice-ref` + `slice-u64-at`) in `alien-air-eval` (N=256..16384 parity +
-;;       linear GC ALLOC_BYTES <= 5x per 4x N, peak RSS < 4096 KiB, and linear insns <= 22x per 16x N).
+;;       linear GC ALLOC_BYTES <= 5x per 4x N, exact TRUE_PEAK_LIVE < 2 MiB, bounded OS RSS growth <= +8 MiB & < 16 MiB,
+;;       and linear insns <= 22x per 16x N).
 (def- run-r4-scaling-units ((td str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((perf0 (sh/which "perf"))
          (perf (if (stringp perf0) perf0 ""))
@@ -1046,37 +1072,41 @@
       (assert-eq "R4 M3 slice scan N=16384"
         (first-line (run-ok cmd16384 "R4 M3 air-eval 16384"))
         (first-line (run-ok (list "build/alien-eval" "--eval-file" p-m3-aln "--call" "scan-s" "--args" a16384) "R4 M3 eval 16384")))
-      (let ((ab256 (measure-alloc-bytes env-bin cmd256))
-            (ab4096 (measure-alloc-bytes env-bin cmd4096))
-            (ab16384 (measure-alloc-bytes env-bin cmd16384))
-            (rss16k (measure-rss-kb cmd16384))
-            (e256 (measure-perf-insns perf cmd256))
-            (e4096 (measure-perf-insns perf cmd4096)))
-        (if (and (fx> ab256 0) (fx> ab4096 0) (fx> ab16384 0))
+      (let* ((has-env (not (equal env-bin "")))
+             (has-time (sh/exec-p "/usr/bin/time"))
+             (gc256 (measure-gc-stats env-bin cmd256))
+             (gc4096 (measure-gc-stats env-bin cmd4096))
+             (gc16384 (measure-gc-stats env-bin cmd16384))
+             (ab256 (car gc256))
+             (ab4096 (car gc4096))
+             (ab16384 (car gc16384))
+             (pl16384 (cdr gc16384))
+             (rss256 (measure-rss-kb cmd256))
+             (rss16k (measure-rss-kb cmd16384))
+             (e256 (measure-perf-insns perf cmd256))
+             (e4096 (measure-perf-insns perf cmd4096)))
+        (if has-env
           (progn
+            (if (or (fx<= ab256 0) (fx<= ab4096 0) (fx<= ab16384 0) (fx<= (cdr gc256) 0) (fx<= (cdr gc4096) 0))
+              (error (cat "R5 M3 GC telemetry missing fields: alloc=" (str ab256) "/" (str ab4096) "/" (str ab16384)
+                          " live=" (str (cdr gc256)) "/" (str (cdr gc4096)))) 0)
             (if (or (fx> ab4096 (fx* ab256 18)) (fx> ab16384 (fx* ab4096 5)))
               (error (cat "R5 M3 GC alloc regression (O(N^2) copy): N=256 " (str ab256)
-                          " -> N=4096 " (str ab4096) " -> N=16384 " (str ab16384) " B"))
-              0)
+                          " -> N=4096 " (str ab4096) " -> N=16384 " (str ab16384) " B")) 0)
             (print (cat "  [R5 M3] air-eval slice scan GC ALLOC_BYTES: N=256 " (str ab256)
-                        " -> N=4096 " (str ab4096) " -> N=16384 " (str ab16384) " B")))
-          0)
-        (if (fx> rss16k 0)
-          (progn
-            (if (fx>= rss16k 4096)
-              (error (cat "R5 M3 RSS regression: N=16384 peak RSS " (str rss16k) " KiB >= 4096 KiB"))
-              0)
-            (print (cat "  [R5 M3] air-eval slice scan peak RSS (N=16384): " (str rss16k) " KiB")))
-          0)
+                        " -> N=4096 " (str ab4096) " -> N=16384 " (str ab16384)
+                        " B (TRUE_PEAK_LIVE=" (str pl16384) " B)")))
+          (print "  [SKIP] R5 M3 GC alloc check: env not found"))
+        (check-m3-mem "R5 M3" has-env pl16384 has-time rss256 rss16k)
         (if (and (fx> e256 0) (fx> e4096 0))
           (progn
             (if (fx> e4096 (fx* e256 22))
               (error (cat "R4 M3 scaling regression: 4096/256 insns exceeded 22x linear bound ("
-                          (str e256) " -> " (str e4096) ")"))
-              0)
+                          (str e256) " -> " (str e4096) ")")) 0)
             (print (cat "  [R4 M3] air-eval slice scan scaling: N=256 " (str e256) " -> N=4096 " (str e4096) " insns")))
           0)
-        (let ((vm4k (list "build/alien-air-eval" "--file" p-m3-airl "--call" "scan-s-vm" "--args" a4096))
+        (let ((vm256 (list "build/alien-air-eval" "--file" p-m3-airl "--call" "scan-s-vm" "--args" a256))
+              (vm4k (list "build/alien-air-eval" "--file" p-m3-airl "--call" "scan-s-vm" "--args" a4096))
               (vm16k (list "build/alien-air-eval" "--file" p-m3-airl "--call" "scan-s-vm" "--args" a16384)))
           (assert-eq "R7 M1 vec-make nested scan N=4096"
             (first-line (run-ok vm4k "R7 M1 vm air-eval 4096"))
@@ -1084,21 +1114,21 @@
           (assert-eq "R7 M1 vec-make nested scan N=16384"
             (first-line (run-ok vm16k "R7 M1 vm air-eval 16384"))
             (first-line (run-ok (list "build/alien-eval" "--eval-file" p-m3-aln "--call" "scan-s-vm" "--args" a16384) "R7 M1 vm eval 16384")))
-          (let ((vb4k (measure-alloc-bytes env-bin vm4k))
-                (vb16k (measure-alloc-bytes env-bin vm16k))
-                (vrss (measure-rss-kb vm16k)))
-            (if (and (fx> vb4k 0) (fx> vb16k 0))
+          (let* ((vgc4k (measure-gc-stats env-bin vm4k))
+                 (vgc16k (measure-gc-stats env-bin vm16k))
+                 (vb4k (car vgc4k))
+                 (vb16k (car vgc16k)))
+            (if has-env
               (progn
+                (if (or (fx<= vb4k 0) (fx<= vb16k 0) (fx<= (cdr vgc4k) 0))
+                  (error (cat "R7 M1 GC telemetry missing fields: alloc=" (str vb4k) "/" (str vb16k)
+                              " live=" (str (cdr vgc4k)))) 0)
                 (if (fx> vb16k (fx* vb4k 5))
                   (error (cat "R7 M1 vec-make scan GC alloc regression: N=4096 " (str vb4k) " -> N=16384 " (str vb16k) " B")) 0)
-                (print (cat "  [R7 M1] vec-make nested scan GC ALLOC_BYTES: N=4096 " (str vb4k) " -> N=16384 " (str vb16k) " B")))
-              0)
-            (if (fx> vrss 0)
-              (progn
-                (if (fx>= vrss 4096)
-                  (error (cat "R7 M1 vec-make scan RSS regression: N=16384 peak RSS " (str vrss) " KiB >= 4096 KiB")) 0)
-                (print (cat "  [R7 M1] vec-make nested scan peak RSS (N=16384): " (str vrss) " KiB")))
-              0)))))
+                (print (cat "  [R7 M1] vec-make nested scan GC ALLOC_BYTES: N=4096 " (str vb4k)
+                            " -> N=16384 " (str vb16k) " B (TRUE_PEAK_LIVE=" (str (cdr vgc16k)) " B)")))
+              (print "  [SKIP] R7 M1 GC alloc check: env not found"))
+            (check-m3-mem "R7 M1" has-env (cdr vgc16k) has-time (measure-rss-kb vm256) (measure-rss-kb vm16k))))))
     0))
 
 ;; Count non-overlapping occurrences of `needle` in `hay` starting at `pos`.
