@@ -148,7 +148,7 @@ All host APIs enforce the existing AlienTouch single-UI-thread confinement contr
   - `ext/touch/web/build_wasm.aln` SHA-256 `bound-sources` updated for `am_layout.c`, `am_vm.c`, and added `am_layout_v2.c` / `am_ambp_stream.c`.
   - Zero dev/hot-reload/tape symbols under `-DALIEN_TOUCH_RELEASE` and zero VM symbols under `-DALIEN_TOUCH_AOT_ONLY`.
 - **Non-core host integration tests (per `docs/design-review.md`):**
-  - **Wave 13B C11 + Alien differential parity suite (`tests/touch/test_layout_v2_e2e.{aln,c}`):** verifies 17-arg vs 18-arg `make-style`, Pass-1 width finalization for wrapped `HSTACK` with growing/shrinking children (height measurement matches final width), and explicit-height vs auto-height `VSTACK` wrap.
+  - **Wave 13B C11 + Alien differential parity suite (`tests/touch/c11/test_layout_v2_e2e.aln`):** verifies 17-arg vs 18-arg `make-style`, Pass-1 width finalization for wrapped `HSTACK` with growing/shrinking children (height measurement matches final width), and explicit-height vs auto-height `VSTACK` wrap.
     It further covers `WRAP_REVERSE` & all 6 `align-content` modes, single-pass `RTL` mirror (`x_rtl = W - p_start - w`, overflow clamp), fail-closed negative/reserved flag bits, and bit-exact `AMBP` parity between `am_layout.c` and `touch.layout`.
   - **Wave 13B Host `AMBS v2` atomicity & ordering tests (iOS `test_ios_ui_v1.c`, Android `AndroidBridgeHardening.java`, Web `slice_w_wasm_test.aln`):** verify:
     - multi-chunk apply and envelope-vs-AMBP header mismatch rejection;
