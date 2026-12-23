@@ -1,7 +1,7 @@
 ;;; tests/stdlib/data/ann_edge_test.aln -- Hostile binary fuzzing, wide-int guards & 60,000 mutated trials (0 raises, 0 hangs).
 (import result :as res)
-(import ann :as ann)
-(import ann_hnsw :as annh)
+(import ann.ann :as ann)
+(import ann.ann_hnsw :as annh)
 (import data_test_helpers :as th)
 
 ;; Asserts ok or aborts immediately.

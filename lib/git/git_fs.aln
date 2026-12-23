@@ -1,20 +1,20 @@
-;;; lib/git_fs.aln -- Thin !fs-ro !try Git repository loader adapter over pure git* parsers
+;;; lib/git/git_fs.aln -- Thin !fs-ro !try Git repository loader adapter over pure git.* parsers
 ;;;
 ;;; Capabilities: !fs-ro !try only (--caps fs-ro,try --strict-types, zero !fs-rw / !exec / !io).
 ;;; Every filesystem probe and read is wrapped in xa-try so unreadable files, ELOOP symlink loops,
 ;;; and concurrent gc races return (res/Err "git: ...") cleanly instead of raising.
 ;;; Resolves standard .git directories, bare repositories, and linked worktree/submodule gitdir +
-;;; commondir layouts; lazily loads packfiles via mmap-file and shares pure git_rev walkers.
+;;; commondir layouts; lazily loads packfiles via mmap-file and shares pure git.git_rev walkers.
 
-(module git_fs
+(module git.git_fs
   (import result :as res)
   (import common_util :as _cu)
   (import path :as ep)
-  (import git_obj :as obj)
-  (import git_pack :as pk)
-  (import git_index :as ix)
-  (import git_rev :as rev)
-  (import git :as g)
+  (import git.git_obj :as obj)
+  (import git.git_pack :as pk)
+  (import git.git_index :as ix)
+  (import git.git_rev :as rev)
+  (import git.git :as g)
   (export FsPackSlot make-fspackslot fspackslot-pack-id fspackslot-idx fspackslot-pack-path fspackslot-pack-raw
           GitFsRepo make-gitfsrepo gitfsrepo-root gitfsrepo-gitdir gitfsrepo-commondir
           gitfsrepo-packs gitfsrepo-packed-refs gitfsrepo-limits gitfsrepo-cache
@@ -643,7 +643,7 @@
         ((res/Ok raw) (ix/index-parse-with raw (gitfsrepo-limits repo))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; High-Level Repository Walkers (Delegating to Pure git_rev)
+  ;; High-Level Repository Walkers (Delegating to Pure git.git_rev)
   ;; ---------------------------------------------------------------------------
 
   ;; Read a batch of raw 20-byte OIDs, reusing lazily loaded packs and delta base cache across lookups.

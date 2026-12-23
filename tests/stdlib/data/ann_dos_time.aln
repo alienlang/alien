@@ -4,7 +4,7 @@
 ;;; neighbors each (a sealed 33 MB AHN1 v2 blob) must decode within 4x of the same-size one-edge blob plus
 ;;; 250 ms (best of 3 runs each). Run with `--strict-types --caps io`.
 (import result :as res)
-(import ann :as ann)
+(import ann.ann :as ann)
 
 ;; Pushes n f32 row values i * 1.0 for a one-dimensional index.
 (def- push-vecs! ((sb !strbuf) (i i64) (n i64)) -> !strbuf

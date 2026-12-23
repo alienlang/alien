@@ -1,14 +1,14 @@
-;;; lib/git_rev.aln -- Pure Git revwalk, topological sort, merge-base, recursive ls-tree, and tree diff
+;;; lib/git/git_rev.aln -- Pure Git revwalk, topological sort, merge-base, recursive ls-tree, and tree diff
 ;;;
 ;;; 100% pure (--caps none --strict-types). Core walkers are effect-polymorphic over a cached
-;;; object loader so pure in-memory GitStore callers run under --caps none while git_fs shares
+;;; object loader so pure in-memory GitStore callers run under --caps none while git.git_fs shares
 ;;; the exact same commit-graph, tree-walk, and diff tree-diff algorithms under !fs-ro.
 
-(module git_rev
+(module git.git_rev
   (import result :as res)
   (import text.diff :as df)
-  (import git_obj :as obj)
-  (import git_pack :as pk)
+  (import git.git_obj :as obj)
+  (import git.git_pack :as pk)
   (export GitTreePathEntry make-gittreepathentry gittreepathentry-mode gittreepathentry-mode-str
           gittreepathentry-kind gittreepathentry-oid gittreepathentry-path
           push-ls-tree-line! format-ls-tree-line format-ls-tree-all format-rev-list-all

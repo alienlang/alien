@@ -1,4 +1,4 @@
-;;; lib/text/search_limits.aln -- Shared limits, numeric guards, vector helpers, and SplitMix64 PRNG for text.bm25, hnsw, and text.search.
+;;; lib/text/search_limits.aln -- Shared limits, numeric guards, vector helpers, and SplitMix64 PRNG for text.bm25, ann.hnsw, and text.search.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Imports only `result` and `ml.bin_codec`.
 
