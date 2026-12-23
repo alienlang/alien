@@ -1,6 +1,7 @@
 ;;; The legacy Bzip2 randomization mask and first-stage run-length coding.
 (module compress.bzip2_rle
   (export decode encode encode-bounded)
+  (import internal_util :only (u64->fx))
   (import result :as res)
 
   ;; Unpacks the 512-entry legacy randomization countdown table from its compact base-32 ASCII encoding.
@@ -54,24 +55,25 @@
   (def- run-end ((s str) (p i64) (end i64) (b i64)) -> i64
     (if (or (fx= p end) (not (fx= (byte s p) b))) p (run-end s (fx+ p 1) end b)))
 
-  ;; Exact SWAR 3-run test: returns t iff no 3+ byte run starts in s[p..p+3] and s[p+3] != s[p+4] (passes "a b a" and "  "!).
-  (defmacro no-run4-word? (s p w0)
-    `(let* ((nr-w1 (bytes-u32-at ,s (fx+ ,p 1)))
-            (nr-w2 (bytes-u32-at ,s (fx+ ,p 2)))
-            (nr-d01 (fxxor ,w0 nr-w1))
-            (nr-e (fxor nr-d01 (fxxor nr-w1 nr-w2)))
-            (nr-z (fxand (fxand (fx- nr-e 16843009) (fxxor nr-e -1)) 2155905152)))
-       (and (fx= nr-z 0) (not (fx= (fxshr nr-d01 24) 0)))))
+  ;; Exact 8-byte u64 SWAR 4-run test: true iff b6 != b7 and no 4-byte run exists in b0..b6 (1 load for 7 bytes!).
+  (defmacro no-run4-u56? (w)
+    `(let* ((nr-d1 (u64-xor ,w (u64-shr ,w (u64 8))))
+            (nr-d2 (u64-or nr-d1 (u64-shr nr-d1 (u64 8))))
+            (nr-d3 (u64-or nr-d2 (u64-shr nr-d1 (u64 16))))
+            (nr-lo (u64->fx (u64-and nr-d3 (u64 4294967295))))
+            (nr-z (fxand (fxand (fx- nr-lo 16843009) (fxxor nr-lo -1)) 2155905152)))
+       (and (fx= nr-z 0) (not (fx= (fxand (u64->fx (u64-shr nr-d1 (u64 48))) 255) 0)))))
 
-  ;; Word-wide SWAR RLE1 packer: emits 4 bytes in one u32 store whenever no 3+ run begins in the 6-byte window.
+  ;; Word-wide 7-byte u64 SWAR RLE1 packer: emits 7 bytes in one u56 store whenever no 4-run touches s[p..p+6].
   (def- pack ((s str) (p i64) (end i64) (out !strbuf)) -> str
     (cond
       ((fx= p end) (strbuf-to-str out))
-      ((fx<= (fx+ p 6) end)
-       (let ((w0 (bytes-u32-at s p)))
-         (if (no-run4-word? s p w0)
-           (pack s (fx+ p 4) end (strbuf-push-u32! out w0))
-           (let* ((b0 (fxand w0 255)) (limit (if (fx< (fx+ p 255) end) (fx+ p 255) end))
+      ((fx<= (fx+ p 8) end)
+       (let ((w (bytes-u64-at s p)))
+         (if (no-run4-u56? w)
+           (pack s (fx+ p 7) end (strbuf-push-u56! out (u64->fx (u64-and w (u64 72057594037927935)))))
+           (let* ((b0 (fxand (u64->fx (u64-and w (u64 255))) 255))
+                  (limit (if (fx< (fx+ p 255) end) (fx+ p 255) end))
                   (q (run-end s (fx+ p 1) limit b0)) (n (fx- q p)))
              (cond ((fx= n 1) (pack s q end (strbuf-push-byte! out b0)))
                    ((fx= n 2) (pack s q end (strbuf-push-u16! out (fxor b0 (fxshl b0 8)))))
@@ -92,15 +94,16 @@
            (hi (cond ((fx< end lo) lo) ((fx> end n) n) (t end))))
       (if (fx>= lo hi) "" (pack s lo hi (strbuf-new (fx- hi lo))))))
 
-  ;; Word-wide SWAR RLE1 packer bounded by rle-cap output bytes, returning (rle-str . next-raw-offset).
+  ;; Word-wide 7-byte u64 SWAR RLE1 packer bounded by rle-cap output bytes, returning (rle-str . next-raw-offset).
   (def- pack-bounded ((s str) (p i64) (end i64) (olen i64) (rle-cap i64) (out !strbuf)) -> (pair str i64)
     (cond
       ((fx= p end) (cons (strbuf-to-str out) p))
-      ((and (fx<= (fx+ p 6) end) (fx<= (fx+ olen 4) rle-cap))
-       (let ((w0 (bytes-u32-at s p)))
-         (if (no-run4-word? s p w0)
-           (pack-bounded s (fx+ p 4) end (fx+ olen 4) rle-cap (strbuf-push-u32! out w0))
-           (let* ((b0 (fxand w0 255))
+      ((and (fx<= (fx+ p 8) end) (fx<= (fx+ olen 7) rle-cap))
+       (let ((w (bytes-u64-at s p)))
+         (if (no-run4-u56? w)
+           (pack-bounded s (fx+ p 7) end (fx+ olen 7) rle-cap
+                         (strbuf-push-u56! out (u64->fx (u64-and w (u64 72057594037927935)))))
+           (let* ((b0 (fxand (u64->fx (u64-and w (u64 255))) 255))
                   (limit (if (fx< (fx+ p 255) end) (fx+ p 255) end))
                   (q (run-end s (fx+ p 1) limit b0))
                   (n (fx- q p))

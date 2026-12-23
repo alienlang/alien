@@ -1,6 +1,6 @@
 ;;; The Bzip2 MSB-first wire primitives and 3-tier adaptive CRC32 (16-nibble / 256-byte / 2048 slicing-by-8).
 (module compress.bzip2_bits
-  (export read-bits crc-table crc32 crc32-u8vec make-rev-lut crc32-hw-u8vec combine block-magic eos-magic)
+  (export read-bits crc-table crc32 crc32-u8vec crc32-u8vec-nibble make-rev-lut crc32-hw-u8vec combine block-magic eos-magic)
 
   ;; Bzip2 stream magic markers are 48-bit BCD approximations of pi and sqrt(pi).
   (def block-magic () -> i64 54156738319193)
@@ -124,6 +124,11 @@
                        (fxxor (i32-vec-ref tab (fx+ 256 (fxand (fxshr w 16) 255)))
                               (i32-vec-ref tab (fxshr w 24))))))
         (crc-loop8-u8 u (fx+ p 8) end tab (fxand (fxxor a c) 4294967295)))))
+
+  ;; Lightweight nibble-table CRC32 over a borrowed u8-vec slice for tiny blocks (< 256 B) without pulling slicing-by-8.
+  (def crc32-u8vec-nibble ((u &u8-vec) (start i64) (end i64)) -> i64
+    (if (or (fx< start 0) (fx< end start) (fx> end (u8-vec-len u))) 0
+      (crc-loop4-u8 u start end (crc-table 16) 4294967295)))
 
   ;; Computes the block CRC directly over a borrowed u8-vec slice, dispatching on table tier.
   ;; Guards invalid slice bounds and undersized tables (< 16 entries) in O(1) at entry.

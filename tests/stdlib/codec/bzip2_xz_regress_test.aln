@@ -1,0 +1,245 @@
+;;; Pure codec regression suite: Bzip2 H1/EOB/limits, O(1) Wasm32 stack (64 ring wraps & 31-block XZ), golden wire digests, and mutant killers.
+(import compress.bzip2 :as bz)
+(import compress.bzip2_rle :as bzr)
+(import compress.xz :as xz)
+(import compress.lzma :as lz)
+(import compress.lzma_encode :as lze)
+(import compress.codec_limits :as lim)
+(import compress_bytes :as b)
+(import crypto :as cr)
+(import result :as res)
+
+;; Test dispatch covering Bzip2, XZ, LZMA-Alone, and raw LZMA2.
+(def- decode ((kind i64) (s str)) -> (res/Result str str)
+  (cond ((fx= kind 0) (bz/bzip2-decode s))
+        ((fx= kind 1) (xz/xz-decode s))
+        ((fx= kind 2) (lz/lzma-decode s))
+        ((fx= kind 3) (lz/lzma2-decode s 8))
+        (t (res/Err "unknown codec"))))
+
+;; Verifies encoder output round-trips bit-exact against original binary bytes.
+(def- roundtrip ((kind i64) (encoded (res/Result str str)) (plain str)) -> bool
+  (match encoded
+    ((res/Err _) nil)
+    ((res/Ok data) (match (decode kind data) ((res/Ok s) (equal s plain)) ((res/Err _) nil)))))
+
+;; Deterministic xorshift32 byte stream with dense 4-byte matches.
+(def- stress-payload ((i i64) (n i64) (x i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
+           (b0 (fxxor a (fxshr a 17)))
+           (c (fxand (fxxor b0 (fxshl b0 5)) 4294967295))
+           (tag (fxand c 3)))
+      (stress-payload (fx+ i 1) n c
+                      (if (fx= tag 0) (strbuf-push-str! out "ABCD") (strbuf-push-byte! out (fxand c 255)))))))
+
+;; Deterministic LCG byte generator for golden wire and multi-member tests.
+(def- lcg-bytes ((i i64) (n i64) (x i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let ((nx (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295)))
+      (lcg-bytes (fx+ i 1) n nx (strbuf-push-byte! out (fxand (fxshr nx 16) 255))))))
+
+;; Deterministic MTF-rank stress generator visiting ranks 1..200 across small and fast bzip2 paths.
+(def- mtf-ranks ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let ((c (fxmod (fx+ (fx* i 37) (fxshr i 3)) 200)))
+      (mtf-ranks (fx+ i 1) n (strbuf-push-byte! out c)))))
+
+;; Deterministic 3-level SA-IS tie-breaking payload hitting same-lms-vec-loop ta=1 boundary.
+(def- s4-payload ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let* ((k (fxand i 3))
+           (blk (cond ((fx= k 0) "cbaabbaabbaaccbaabbaabbaa")
+                      ((fx= k 1) "dbaabbaabbaaccbaabbaabbaa")
+                      ((fx= k 2) "cbaabbaabbaadbaabbaabbaaa")
+                      (t         "bbaabbaabbaaccbaabbaabbaa"))))
+      (s4-payload (fx+ i 1) n (strbuf-push-str! out blk)))))
+
+;; Checks that decoding a hex-encoded fixture with the chosen codec returns Err with exact expected message.
+(def- expect-err ((kind i64) (hex-wire str) (want str)) -> bool
+  (match (cr/hex-decode hex-wire)
+    ((res/Err _) nil)
+    ((res/Ok wire)
+     (match (decode kind wire)
+       ((res/Ok _) nil)
+       ((res/Err msg) (equal msg want))))))
+
+;; Checks that decoding a hex-encoded fixture with the chosen codec returns exact expected plaintext.
+(def- expect-ok ((kind i64) (hex-wire str) (want str)) -> bool
+  (match (cr/hex-decode hex-wire)
+    ((res/Err _) nil)
+    ((res/Ok wire)
+     (match (decode kind wire)
+       ((res/Ok out) (equal out want))
+       ((res/Err _) nil)))))
+
+;; Pins both 1-symbol-alphabet EOB reproducers (39 B single-block and 65 B 2-block cross-block leak) and tight multi-member limits.
+(def- check-bzip2-eob-and-limits () -> bool
+  (let* ((repro-a "425a6839314159265359ff489b8200000004002000200200000202110bb9229c28487fa44dc100")
+         (repro-b "425a683131415926535981b02d8b0000000600200000402002000002010198a0ac9329acbd443498000000020008001001000000a028d8bb9229c28483cf419138")
+         (m1 (cat (b/repeat-pattern "abcdefg" 3000) "!"))
+         (m2 (lcg-bytes 0 1024 9876543 (strbuf-new 1024)))
+         (plain (cat m1 m2)))
+    (match (bz/bzip2-encode m1)
+      ((res/Err _) nil)
+      ((res/Ok w1)
+       (match (bz/bzip2-encode m2)
+         ((res/Err _) nil)
+         ((res/Ok w2)
+          (let* ((mm (cat w1 w2))
+                 (exact-lim (lim/make-codeclimits (len plain) 900000 900000))
+                 (short-lim (lim/make-codeclimits (fx- (len plain) 1) 900000 900000)))
+            (and (expect-err 0 repro-a "bzip2: invalid BWT primary row")
+                 (expect-err 0 repro-b "bzip2: invalid BWT primary row")
+                 (match (bz/bzip2-decode-opts mm exact-lim)
+                   ((res/Ok out) (equal out plain))
+                   ((res/Err _) nil))
+                 (match (bz/bzip2-decode-opts mm short-lim)
+                   ((res/Ok _) nil)
+                   ((res/Err msg) (equal msg "bzip2: output exceeds limit")))))))))))
+
+;; Pins fast-path out-of-window match rejection (L2, incl. exact dist0==dp boundary) and non-(3,0,2) LZMA1 & XZ decode parity across 7 tuples.
+(def- check-lzma-fast-and-props () -> bool
+  (let* ((l2-lz1 "5d001000000008000000000000008017fc00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+         (l2-lz2 "e007ff00445d008017fc000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+         (l2b-lz1 "5d0010000000080000000000000020c00a868f061c1f83c0b2445d2768327eaedf456e423c0aed6b2607f4b1989b50d1f685e2dfb5d0f85b65d53649a65dd949fa2fdfd559d12639201ab28b68bcbe833d5f52d500")
+         (l2b-lz2 "e007ff00475d0020c00a868f061c1f83c0b2445d2768327eaedf456e423c0aed6b2607f4b1989b50d1f685e2dfb5d0f85b65d53649a65dd949fa2fdfd559d12639201ab28b68bcbe833d5f52d50000")
+         (p0 (lcg-bytes 0 256 777777 (strbuf-new 256)))
+         (plain (cat p0 p0 p0 p0 p0 p0 (lcg-bytes 0 64 888888 (strbuf-new 64))))
+         (xz-000 "fd377a585a000004e6d6b4460200210100000000372797d6e0063f015500002cafccba430541d830c19fb748b90e569f09bf1d40af4adbf31b37956ce3d3265683a8d16adf118e12be7cb46cb78440ef2a5c87a04be5975144284a20697d2d6b52ac07b5143a13660d48bfa96522eeea44e0b8847ad770e6f0ea61c478846a5dc839729aabeb6fe074e5e756bff8dcfefb7634c233e48f3246a5cf8eed42c9903cf9079c0d9d29cfbb46004e9fd1b408a09a1b76a41bf596b9983816830d48a44777e60b9e2fddae34dec0b9cfcb2b791392d27b7abe41d0cd80a04b90361a9024e462cb992205e6dac22710ca4ee91e6e81f36f00fd28759c8bbe6c3713b96b74c418a42c3f624d7f5d40fc3b0a2f4773bb0312cde0fef03bd90edcc93ad09f58a4fe8a1a0dbe88ef2524947ff776e870fcc0f7a57e2e31cb0123e180841969ffa7312212b3645d53ffa63233db174c7453eae3a3fda6a114bb5ef14d7964e24c07003df70256f042aa0e0dc8bc3c774f5af1000000000036f763b583de89960001f102c00c0000635a0c18b1c467fb020000000004595a")
+         (l1-000 "0000100000ffffffffffffffff002cafccba430541d830c19fb748b90e569f09bf1d40af4adbf31b37956ce3d3265683a8d16adf118e12be7cb46cb78440ef2a5c87a04be5975144284a20697d2d6b52ac07b5143a13660d48bfa96522eeea44e0b8847ad770e6f0ea61c478846a5dc839729aabeb6fe074e5e756bff8dcfefb7634c233e48f3246a5cf8eed42c9903cf9079c0d9d29cfbb46004e9fd1b408a09a1b76a41bf596b9983816830d48a44777e60b9e2fddae34dec0b9cfcb2b791392d27b7abe41d0cd80a04b90361a9024e462cb992205e6dac22710ca4ee91e6e81f36f00fd28759c8bbe6c3713b96b74c418a42c3f624d7f5d40fc3b0a2f4773bb0312cde0fef03bd90edcc93ad09f58a4fe8a1a0dbe88ef2524947ff776e870fcc0f7a57e2e31cb0123e180841969ffa7312212b3645d53ffa63233db174c7453eae3a3fda6a114bb5ef14d7964e24c07003df70256f042aa0e0dc8bc3c7750f4c79bfffffc708f40")
+         (xz-111 "fd377a585a000004e6d6b4460200210100000000372797d6e0063f015737002cadc7e1c179ce07f4adb4a992ba0e2f99d57e1627c56ea4fb4002d16de0826091c7a79529ecdb4081251d0bd05e339b2f81fc5444cb10615eedabce20123db7cfbd873cc37e2fb2a41f250690fa3572272015b88157dfc3acf274a3cae6f1fec0f3cd68ed7bfd7efa12854da0598377a03a0eb6e4c73b4e559a1e153d770f0496f4d447645e4ce7c04fba43e1656b9370bdf5a6baa51d5b1b33f955234ee0a7bc3b732432d05d1f463a1fcfb490fa511951f01870ea762dd284bd79dbd3b8a35d97c0cf4bd74211a9af39c320d4a6a4c0627fdfa497c976e4bcdf8901026ce7e86564719ed5be0e3261a177620dbabae85c327f9272de68453a5408723911072f13d7cd02662eef90cd8801c2a70a78482214d4e88794f49d796a1c2d8cba6ccea41cf302115c0d5d886e4c70beb4fafc74e1ca83ea1f7d33fb090ad602538dff753821f852c5dacec99cf54f2e72bd1c517d1425f52d000036f763b583de89960001f302c00c000068fbc455b1c467fb020000000004595a")
+         (l1-111 "3700100000ffffffffffffffff002cadc7e1c179ce07f4adb4a992ba0e2f99d57e1627c56ea4fb4002d16de0826091c7a79529ecdb4081251d0bd05e339b2f81fc5444cb10615eedabce20123db7cfbd873cc37e2fb2a41f250690fa3572272015b88157dfc3acf274a3cae6f1fec0f3cd68ed7bfd7efa12854da0598377a03a0eb6e4c73b4e559a1e153d770f0496f4d447645e4ce7c04fba43e1656b9370bdf5a6baa51d5b1b33f955234ee0a7bc3b732432d05d1f463a1fcfb490fa511951f01870ea762dd284bd79dbd3b8a35d97c0cf4bd74211a9af39c320d4a6a4c0627fdfa497c976e4bcdf8901026ce7e86564719ed5be0e3261a177620dbabae85c327f9272de68453a5408723911072f13d7cd02662eef90cd8801c2a70a78482214d4e88794f49d796a1c2d8cba6ccea41cf302115c0d5d886e4c70beb4fafc74e1ca83ea1f7d33fb090ad602538dff753821f852c5dacec99cf54f2e72bd1c517d1f0979e0ffffda38be80")
+         (xz-222 "fd377a585a000004e6d6b4460200210100000000372797d6e0063f015b6e002cadc78595f9d3e5123fe94f0b42d9eb3dffa3322d17bd8e5efd921df8375be48c40ad6d1e57f1303efa8b7df8112fb6ed0f993bbb63ad2b8eeb49f2e7b45ac2afbaa39191bb284b09513453b355af210e48c21e840ab68c9d76c94fba51950b288083a0716416abe3567216a2c5c0fd9fe488aa3906291312c94c1a5952d30120ad0b6498712eb435ced741b782be383341201de056b703fff0f7bdb04fb25952cbcde768c2d55c267080b514e9bc5665e23c35d255d9c109b27775ba97d59139083cbe6a56dca9c9d297a3ac82696f89dd3e09bdb4479e7b46c1d99fcb73f0fbc84e5bce78c9e0665cf9b13233130369222d19cd66f601cba3cc183c4205903e4e5be3640a7682696fb351a8c546b4e7339cbca692972ecc55175018ab40f1126ff47ab3ef1b2c5a6b8085a8e2acb0bc6bea5bcb9df7237e99cfef2280815a7bf3a48788b91c945a413eef3e46743e16185e1733d358bb6e8683000036f763b583de89960001f702c00c00007eb955ceb1c467fb020000000004595a")
+         (l1-222 "6e00100000ffffffffffffffff002cadc78595f9d3e5123fe94f0b42d9eb3dffa3322d17bd8e5efd921df8375be48c40ad6d1e57f1303efa8b7df8112fb6ed0f993bbb63ad2b8eeb49f2e7b45ac2afbaa39191bb284b09513453b355af210e48c21e840ab68c9d76c94fba51950b288083a0716416abe3567216a2c5c0fd9fe488aa3906291312c94c1a5952d30120ad0b6498712eb435ced741b782be383341201de056b703fff0f7bdb04fb25952cbcde768c2d55c267080b514e9bc5665e23c35d255d9c109b27775ba97d59139083cbe6a56dca9c9d297a3ac82696f89dd3e09bdb4479e7b46c1d99fcb73f0fbc84e5bce78c9e0665cf9b13233130369222d19cd66f601cba3cc183c4205903e4e5be3640a7682696fb351a8c546b4e7339cbca692972ecc55175018ab40f1126ff47ab3ef1b2c5a6b8085a8e2acb0bc6bea5bcb9df7237e99cfef2280815a7bf3a48788b91c945a413eef3e46743e16185e1733d358c08007bdffffddd07460")
+         (xz-310 "fd377a585a000004e6d6b4460200210100000000372797d6e0063f01530c002caf369d3ecf9e139364cdae964d4d78c7b84b61f8c19ac1d2e5d78cc4641273205a4366550422846aba67ff90e7b0d534bc3a5831ed4e32299cfb27d2d9ee9c54859e6b3133e384a99681a40d4a7122bf1e8722131eefbac3c426952e00e8fd2f5642d23f74223f91d8db25c7769dc54c5cd4b7a6522e694f781ec8130e26e630b937d0f0c37fa4d509f50211b7dc3b566a12761e1c14acdf555417b8b759463877469d508c504a89d8ee7fe5acec0abad5f7612e3d444b532a4c320d000c2054a048d2290a5093cea2776efa3b444f13c865b240af8e041e5743865de9b6071d1f3ab0627afd51750e6ed1adeef42026955a911977bf05d404156188dc081d849e6f347b949834d08341ded5538b929526cb0b8db0eac92f5d083ad79b8b709babd79c22c4a432dd539a5d1415d247f01d5ecf2b9ae0054ec7b53068134e31dd09224eb2b4d262a8538232f1259311914500000036f763b583de89960001ef02c00c00008839d021b1c467fb020000000004595a")
+         (l1-310 "0c00100000ffffffffffffffff002caf369d3ecf9e139364cdae964d4d78c7b84b61f8c19ac1d2e5d78cc4641273205a4366550422846aba67ff90e7b0d534bc3a5831ed4e32299cfb27d2d9ee9c54859e6b3133e384a99681a40d4a7122bf1e8722131eefbac3c426952e00e8fd2f5642d23f74223f91d8db25c7769dc54c5cd4b7a6522e694f781ec8130e26e630b937d0f0c37fa4d509f50211b7dc3b566a12761e1c14acdf555417b8b759463877469d508c504a89d8ee7fe5acec0abad5f7612e3d444b532a4c320d000c2054a048d2290a5093cea2776efa3b444f13c865b240af8e041e5743865de9b6071d1f3ab0627afd51750e6ed1adeef42026955a911977bf05d404156188dc081d849e6f347b949834d08341ded5538b929526cb0b8db0eac92f5d083ad79b8b709babd79c22c4a432dd539a5d1415d247f01d5ecf2b9ae0054ec7b53068134e31dd09224eb2b4d262a8538232f1259368e8828fffff3df02000")
+         (xz-402 "fd377a585a000004e6d6b4460200210100000000372797d6e0063f015a5e002cadc7856957482ace96898f91045231809f0696c3af913aea3cc40c39a19edb361551aa9b85e1cbf767218f8561c823f8b30c2f0043b43358319b27062b99588bdfddbdbab4430b9a0841add414a0fd9df71948572b459b673bc28abc95773534961445ef3abf1f37bb6330c3945e7490d98c98b37f57970b0c48b70692c78e9ddda36f5b90f47dff169833bf8e6bdb1f57156f8425da96016d8e1b7a5f3a24f24810b6d3e56456b4ead5d580795eea7ed3139a9c9ccdee82001e4d0b9c3b9cc05c66837c1d364905f359e743f2fdd2f3d7b8d4cc9d4aebda91c2ea58ab30eb2b5936753029ff99f14f67ceab7165189c275a8e4980d16021f54c6b5cafcdf7c8fa3cce47c76bc4b0288570b2d505f2b9cae3ffc62f40231879ed33dbcf15cd64b24b5fea15901ef6c234ee5ac6624d0fd4b3c8b12ab6aa676a5e936ea22d9fe4f9e8fb5e24b3b7cd65a577cf334c5e710f1e88360891a999dd00000036f763b583de89960001f602c00c0000db6a0905b1c467fb020000000004595a")
+         (l1-402 "5e00100000ffffffffffffffff002cadc7856957482ace96898f91045231809f0696c3af913aea3cc40c39a19edb361551aa9b85e1cbf767218f8561c823f8b30c2f0043b43358319b27062b99588bdfddbdbab4430b9a0841add414a0fd9df71948572b459b673bc28abc95773534961445ef3abf1f37bb6330c3945e7490d98c98b37f57970b0c48b70692c78e9ddda36f5b90f47dff169833bf8e6bdb1f57156f8425da96016d8e1b7a5f3a24f24810b6d3e56456b4ead5d580795eea7ed3139a9c9ccdee82001e4d0b9c3b9cc05c66837c1d364905f359e743f2fdd2f3d7b8d4cc9d4aebda91c2ea58ab30eb2b5936753029ff99f14f67ceab7165189c275a8e4980d16021f54c6b5cafcdf7c8fa3cce47c76bc4b0288570b2d505f2b9cae3ffc62f40231879ed33dbcf15cd64b24b5fea15901ef6c234ee5ac6624d0fd4b3c8b12ab6aa676a5e936ea22d9fe4f9e8fb5e24b3b7cd65a577cf334c5e710f1e88360892d5c306fffff8156900")
+         (xz-300 "fd377a585a000004e6d6b4460200210100000000372797d6e0063f015303002caf369d3ee0d87420077ddab22f4dab1759b9a6e633e50c07efe449a33b2c0658a6edc3e32508df31fb5b34b1ef4f7de8bfb2085509340331659d02ef1f47df81e7b19d11cd3f5dd65eaf7b7d2c39bc3ecbc1dbf150df8e1037934db1cb03c33653591d820cf41687f2692f0a266437e5edd838d01e9457be2643987d6f1f3e6f858101e72b25c1beb45a34b1d80907e73dd72c2c9136564eb8e408ca58741b0dcbe0791686ea93b0fa3d829be468e219903ff19e58845dea29c18346dd2cf031a7fc2788535ef89d4a958191adbef3f9bd6378a6e8a3c6e82f23f18b016017a06bd0e332951e6956b67f18722cb198e7dcac5720cc303bd29b635fa9115c244abcdba2aa7bdd85aeb6bacc0562a37328c3889ad7fdcc6be27176ad243cb5a308a2ff4e1babd7981799db9f7825d8776f265170178054586c59cddb3f10cf1f278e42c4c5686b3716c7d13d78b4415cf7fc00000036f763b583de89960001ef02c00c00008839d021b1c467fb020000000004595a")
+         (l1-300 "0300100000ffffffffffffffff002caf369d3ee0d87420077ddab22f4dab1759b9a6e633e50c07efe449a33b2c0658a6edc3e32508df31fb5b34b1ef4f7de8bfb2085509340331659d02ef1f47df81e7b19d11cd3f5dd65eaf7b7d2c39bc3ecbc1dbf150df8e1037934db1cb03c33653591d820cf41687f2692f0a266437e5edd838d01e9457be2643987d6f1f3e6f858101e72b25c1beb45a34b1d80907e73dd72c2c9136564eb8e408ca58741b0dcbe0791686ea93b0fa3d829be468e219903ff19e58845dea29c18346dd2cf031a7fc2788535ef89d4a958191adbef3f9bd6378a6e8a3c6e82f23f18b016017a06bd0e332951e6956b67f18722cb198e7dcac5720cc303bd29b635fa9115c244abcdba2aa7bdd85aeb6bacc0562a37328c3889ad7fdcc6be27176ad243cb5a308a2ff4e1babd7981799db9f7825d8776f265170178054586c59cddb3f10cf1f278e42c4c5686b3716c7d13d78b4417e3a4577ffffb61a1b00")
+         (p044 (stress-payload 0 920 777777 (strbuf-new 2048)))
+         (xz-044 "fd377a585a000004e6d6b4460200210100000000372797d6e0066a03cfd8001b978c45e74854d41920908864436bdc2a9237720e2b0ec3d70f159b178367acf4c9285932938c60f455b57fccc54327713751ae0dec946510c9427a1a6fcced7b5216fd65e5fd23efd3482551988e7fd4d7b6857ca2591333d8771ea226f19314e477e9489b2034411b449b14bddb233cbac0e02098efb8f98ecd26be20df52e44e3d14bc7f8c519a19d6343f6996c073a0ac6a0b601e99fe959c9bc5f002ac91f02b8a6ad22687ce0eefc62d962172f333e8f130d06942b365f4ea1c20965ab8d8e96cd6fbe6376fbc0b3d355d6e60e6f46583c7f38b5664cf4cdb29fae4d6a99a519d65995dd33a26bc4c7fbb71103bc0142894f3f316d7b9bb70a6d8898d59770421d06d9001b78bd1e3dcfe6b925937b63dac30989df5b938262ef492e10b0d011f7fec833283d8ce64dbd27b272934e1877ef52b4e890d3ee8877f31147d67bbf96fe494b5139fad908ad4bb703e7a6593afaf108f4b8450d895b0f3f53465f24579792ca3a38601819c80803307b20df3be1c4088b3f98a21eedf89d28befef5cf876edc67eea065466427f822f92fcf574af33396b9c480e26391bec5e482ffb94e17fd778aa0ec68906b91ef2f65382b1fd463b84e7be736dc1f25b19aed20dfc37412bb3a9db540d893ddba0e59b08650652cdaec88ed832d7a3a62acc63ad5ac8bbf60b31ed67bcb0d640062c5154b305fbb28634039aaf918999459fb7fd75e332507760a2faead249be5b787ed1df1187e557b7c471b06efa5cd02a2812e4804b3595a12c53240104eed18f15dc13829d4ed40e5b4cbeaa11c700cee7a231ff6756dc2f8c086625b9a6925932e7aac6e868ad2254ef375216f01522672f9a36426744c310d17876fb4e0028016e9deb266940e9505f443925a8542ad1aadfa38d793c95a9f1fd4362d43c06dcf1e265e43f00f04cc3d40f9bca5b13ce7809cd62a67f7deb894095663ebc2edfcdec5f9a16c835b9b0cd05bd647ecce59091fe5c06f0b49f701dc6d1079f2e6e0f083b1fa163388adbcf5d90c444f079f74cfa15b205b5c5d3decac176b501a99bc5f0e4d2c3f28466acd392b2e57d1598753a535df2f9d2da55eb86ce53792a00a807ca5141a75c6e1ff9dccb17b1f1c01321124a24ea5a5acbdce368041a3d5a4641fc4418e6cbf2ba63cda88f1dc481ec1a3a1527ebab772ee085050a08da8576a36d5a152bf08ac4934aae4caef38918ad6de7da35c0fb441461adb1c3062109014fa0c3dbd7b8a25040d36aaceaf1e48c2f443450fce5fb0bbab9d47ebd91d058c406b9bc5c5d9e9939036d7db23908ad26c52dcf026e7645ee7c0627b68cad52f1fd2f12473df69d7d176d994a8b9143c8a4ac49e6f29e00000000d1e5b20821f08b0a0001eb07eb0c0000d1dc9205b1c467fb020000000004595a")
+         (l1-044 "d800100000ffffffffffffffff001b978c45e74854d41920908864436bdc2a9237720e2b0ec3d70f159b178367acf4c9285932938c60f455b57fccc54327713751ae0dec946510c9427a1a6fcced7b5216fd65e5fd23efd3482551988e7fd4d7b6857ca2591333d8771ea226f19314e477e9489b2034411b449b14bddb233cbac0e02098efb8f98ecd26be20df52e44e3d14bc7f8c519a19d6343f6996c073a0ac6a0b601e99fe959c9bc5f002ac91f02b8a6ad22687ce0eefc62d962172f333e8f130d06942b365f4ea1c20965ab8d8e96cd6fbe6376fbc0b3d355d6e60e6f46583c7f38b5664cf4cdb29fae4d6a99a519d65995dd33a26bc4c7fbb71103bc0142894f3f316d7b9bb70a6d8898d59770421d06d9001b78bd1e3dcfe6b925937b63dac30989df5b938262ef492e10b0d011f7fec833283d8ce64dbd27b272934e1877ef52b4e890d3ee8877f31147d67bbf96fe494b5139fad908ad4bb703e7a6593afaf108f4b8450d895b0f3f53465f24579792ca3a38601819c80803307b20df3be1c4088b3f98a21eedf89d28befef5cf876edc67eea065466427f822f92fcf574af33396b9c480e26391bec5e482ffb94e17fd778aa0ec68906b91ef2f65382b1fd463b84e7be736dc1f25b19aed20dfc37412bb3a9db540d893ddba0e59b08650652cdaec88ed832d7a3a62acc63ad5ac8bbf60b31ed67bcb0d640062c5154b305fbb28634039aaf918999459fb7fd75e332507760a2faead249be5b787ed1df1187e557b7c471b06efa5cd02a2812e4804b3595a12c53240104eed18f15dc13829d4ed40e5b4cbeaa11c700cee7a231ff6756dc2f8c086625b9a6925932e7aac6e868ad2254ef375216f01522672f9a36426744c310d17876fb4e0028016e9deb266940e9505f443925a8542ad1aadfa38d793c95a9f1fd4362d43c06dcf1e265e43f00f04cc3d40f9bca5b13ce7809cd62a67f7deb894095663ebc2edfcdec5f9a16c835b9b0cd05bd647ecce59091fe5c06f0b49f701dc6d1079f2e6e0f083b1fa163388adbcf5d90c444f079f74cfa15b205b5c5d3decac176b501a99bc5f0e4d2c3f28466acd392b2e57d1598753a535df2f9d2da55eb86ce53792a00a807ca5141a75c6e1ff9dccb17b1f1c01321124a24ea5a5acbdce368041a3d5a4641fc4418e6cbf2ba63cda88f1dc481ec1a3a1527ebab772ee085050a08da8576a36d5a152bf08ac4934aae4caef38918ad6de7da35c0fb441461adb1c3062109014fa0c3dbd7b8a25040d36aaceaf1e48c2f443450fce5fb0bbab9d47ebd91d058c406b9bc5c5d9e9939036d7db23908ad26c52dcf026e7645ee7c0627b68cad52f1fd2f12473df69d7d176d994a8b9143c8a4ac49e7125ae7ffffe9d0d0ec"))
+    (and (expect-err 2 l2-lz1 "lzma: match outside dictionary history")
+         (expect-err 3 l2-lz2 "lzma: match outside dictionary history")
+         (expect-err 2 l2b-lz1 "lzma: match outside dictionary history")
+         (expect-err 3 l2b-lz2 "lzma: match outside dictionary history")
+         (expect-ok 1 xz-000 plain) (expect-ok 2 l1-000 plain)
+         (expect-ok 1 xz-111 plain) (expect-ok 2 l1-111 plain)
+         (expect-ok 1 xz-222 plain) (expect-ok 2 l1-222 plain)
+         (expect-ok 1 xz-310 plain) (expect-ok 2 l1-310 plain)
+         (expect-ok 1 xz-402 plain) (expect-ok 2 l1-402 plain)
+         (expect-ok 1 xz-300 plain) (expect-ok 2 l1-300 plain)
+         (expect-ok 1 xz-044 p044) (expect-ok 2 l1-044 p044)
+         (expect-ok 2 (cat (sub l1-044 0 10) "6b06000000000000" (sub l1-044 26 (len l1-044))) p044))))
+
+;; Checks exact golden wire SHA-256 digest and round-trip decode for an encoded result.
+(def- check-golden-wire ((kind i64) (encoded (res/Result str str)) (plain str) (want-sha str)) -> bool
+  (match encoded
+    ((res/Err _) nil)
+    ((res/Ok wire)
+     (and (equal (cr/hex-encode (sha256 wire)) want-sha)
+          (roundtrip kind (res/Ok wire) plain)))))
+
+;; Pins golden wire SHA-256 digests and exercises SA-IS, SWAR RLE1, MTF ranks 1..200, LZMA direct/rep/match, and encode-block guards.
+(def- check-golden-and-mutants () -> bool
+  (let* ((bzc (cat "abacabacbaabaaccbccbaabbaabbbbaabbaaabbbabbbabbbbaaaabaaaababaabaababababababa"
+                   (b/repeat-pattern "abacabadabacaba" 16)
+                   (b/repeat-pattern "mississippi" 32)
+                   (b/repeat-pattern "banana" 32)
+                   "A" "AA" "AAA" "AAAA" "AAAAA" "xAAAA" "xxAAAA" "xxxAAAA" "xxxxAAAA"
+                   (b/repeat-byte 90 260)
+                   (mtf-ranks 0 2400 (strbuf-new 2400))))
+         (a (lcg-bytes 0 18000 1234567 (strbuf-new 18000)))
+         (p1 "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!@")
+         (p2 (cat p1 p1 p1 p1 p1))
+         (lzc (cat p2 "XY" "XY" "ABC" "ABC" "DEFG" "DEFG" "HIJKL" "HIJKL" "MNOPQR" "MNOPQR"
+                   "STUVWXY" "STUVWXY" (sub a 0 17000) p2 (sub a 0 1024)
+                   (b/repeat-byte 65 300) (sub a 100 140) (sub a 0 64)
+                   "end12345" "end12345" "zz"))
+         (sais-deep (cat (b/repeat-pattern "abbbabbbbaaaabaa" 24) (b/repeat-pattern "ccbccbbccb" 24)))
+         (big-rle (cat (lcg-bytes 0 18000 424242 (strbuf-new 18000))
+                       "AAAA" "xBBBBB" "xxCCCCCC" "xxxDDDDDDD" (b/repeat-byte 81 260) "tail"))
+         (small-mtf (mtf-ranks 0 180 (strbuf-new 180)))
+         (s4-in (s4-payload 0 12 (strbuf-new 512)))
+         (e7-in (cat (b/repeat-byte 65 65000) (lcg-bytes 0 1020 135792468 (strbuf-new 1020)) (b/repeat-byte 66 5000)))
+         (e7-lim (lim/make-codeclimits 1180 131072 100000))
+         (e7-dec-lim (lim/make-codeclimits 100000 131072 100000)))
+    (and (check-golden-wire 0 (bz/bzip2-encode bzc) bzc
+           "994d53e6ca73541d3c74bb03028b74519d21c9a5138fb299e1dc08a271daf952")
+         (check-golden-wire 0 (bz/bzip2-encode s4-in) s4-in
+           "db0068c0c22d41cea746cec01b4402759b26dc7b8e95934e578c93c5bb3175cc")
+         (check-golden-wire 2 (lz/lzma-encode lzc) lzc
+           "bcfb96451911b933feb9eaae2e71ce3d6612d6cfdb9abc4bc62f9649754a5b05")
+         (check-golden-wire 3 (lz/lzma2-encode lzc) lzc
+           "682f59b8beeeb2af4e5133d2699a3938699a7a422033357142d323180d678b50")
+         (check-golden-wire 1 (xz/xz-encode lzc) lzc
+           "bef48f20add4743272affdc3944cfefb2b5b82c4588f0f239dcf42c50dea11c9")
+         (match (lz/lzma2-encode-opts e7-in 10 e7-lim)
+           ((res/Err _) nil)
+           ((res/Ok wire)
+            (and (equal (cr/hex-encode (sha256 wire))
+                        "fd1779b32d15be1cd118997b2b76db45bc717867d5a0a365805cb281a7263f55")
+                 (match (lz/lzma2-decode-opts wire 10 e7-dec-lim)
+                   ((res/Ok dec) (equal dec e7-in))
+                   ((res/Err _) nil)))))
+         (roundtrip 0 (bz/bzip2-encode sais-deep) sais-deep)
+         (roundtrip 0 (bz/bzip2-encode big-rle) big-rle)
+         (roundtrip 0 (bz/bzip2-encode small-mtf) small-mtf)
+         (match (bzr/decode (bzr/encode "xxAAAAyyBBBBBBzz01234567" 0 24) nil 64)
+           ((res/Ok s) (equal s "xxAAAAyyBBBBBBzz01234567"))
+           ((res/Err _) nil))
+         (res/err-p (lze/encode-block "abcd" 0 268435457 65536 65536))
+         (res/err-p (lze/encode-block "abcd" -1 4 65536 65536))
+         (res/err-p (lze/encode-block "abcd" 0 4 2048 65536))
+         (res/err-p (lze/encode-block "abcd" 0 4 65536 0)))))
+
+;; Pure --caps none >64 MiB encoder check invoked via --file-arg from run_bzip2_xz_oracle.aln (pins 28-bit pw & xz-encode).
+(def encode-over64m ((s str)) -> str
+  (if (fx<= (len s) 67108864) "ERR:too-small"
+    (match (lze/encode-block s 67108864 (len s) 65536 67108864)
+      ((res/Err e) (cat "ERR:blk:" e))
+      ((res/Ok bw)
+       (match (lz/lzma2-decode bw 8)
+         ((res/Err e) (cat "ERR:dec:" e))
+         ((res/Ok bd)
+          (if (not (equal bd (sub s 67108864 (len s)))) "ERR:mismatch"
+            (match (xz/xz-encode s)
+              ((res/Err e) (cat "ERR:xz:" e))
+              ((res/Ok xw) (cr/hex-encode xw))))))))))
+
+;; Pure --caps none exact 256 MiB boundary check invoked via --file-arg (kills >= guard & 27-bit p/min-q mask mutants).
+(def encode-at256m ((s str)) -> str
+  (if (not (fx= (len s) 268435456)) "ERR:bad-size"
+    (let ((p (fx- 268435456 65536)))
+      (match (lze/encode-block s p 268435456 4096 65536)
+        ((res/Err e) (cat "ERR:blk:" e))
+        ((res/Ok bw)
+         (match (lz/lzma2-decode bw 0)
+           ((res/Err e) (cat "ERR:dec:" e))
+           ((res/Ok bd)
+            (cond ((not (equal bd (sub s p 268435456))) "ERR:mismatch")
+                  ((fx>= (len bw) 52000) "ERR:no-matches")
+                  (t "AT256M_OK")))))))))
+
+;; Pins O(1) call-stack depth on Wasm32 --wasm-compact --wasm-no-tail-call across 64 LZMA1 ring wraps, dict-reset flat XZ, and 31-block XZ.
+(def- check-o1-stack-wraps () -> bool
+  (let* ((s (stress-payload 0 18000 305419896 (strbuf-new 32768)))
+         (ring64 (b/repeat-pattern (cat "ABCD0123456789abcdef" (b/repeat-byte 122 60) "xyz!@#") 262144))
+         (multi-blk (cat s s s s))
+         (blocks (fxshr (fx+ (len multi-blk) 4095) 12))
+         (def-lim (lim/default-limits)))
+    (and (fx>= (len ring64) 262144)
+         (fx= blocks 31)
+         (roundtrip 2 (lz/lzma-encode-opts ring64 0 def-lim) ring64)
+         (roundtrip 1 (xz/xz-encode-opts ring64 4 0 262144 def-lim) ring64)
+         (roundtrip 1 (xz/xz-encode-opts multi-blk 4 8 4096 def-lim) multi-blk))))
+
+;; Returns a stable marker when every regression and mutant-killer check passes.
+(def main () -> str
+  (if (and (check-bzip2-eob-and-limits)
+           (check-lzma-fast-and-props)
+           (check-golden-and-mutants)
+           (check-o1-stack-wraps))
+    "BZIP2_XZ_REGRESS_OK" "BZIP2_XZ_REGRESS_FAILURE"))
