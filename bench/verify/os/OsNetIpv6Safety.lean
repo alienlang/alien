@@ -44,33 +44,25 @@ private theorem aFxSubInt_of_inFix61 {a b : Int}
   unfold aFxSubInt
   rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb, aFxWrap_of_inFix61 hab]
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem w0 : aFxWrap 0 = 0 := rfl
-private theorem w1 : aFxWrap 1 = 1 := rfl
-private theorem w2 : aFxWrap 2 = 2 := rfl
-private theorem w3 : aFxWrap 3 = 3 := rfl
-private theorem w4 : aFxWrap 4 = 4 := rfl
-private theorem w6 : aFxWrap 6 = 6 := rfl
-private theorem w17 : aFxWrap 17 = 17 := rfl
-private theorem w32 : aFxWrap 32 = 32 := rfl
-private theorem w58 : aFxWrap 58 = 58 := rfl
-private theorem w60 : aFxWrap 60 = 60 := rfl
 private theorem w100 : aFxWrap 100 = 100 := rfl
-private theorem w128 : aFxWrap 128 = 128 := rfl
-private theorem w135 : aFxWrap 135 = 135 := rfl
-private theorem w136 : aFxWrap 136 = 136 := rfl
-private theorem w255 : aFxWrap 255 = 255 := rfl
-private theorem w256 : aFxWrap 256 = 256 := rfl
-private theorem w1220 : aFxWrap 1220 = 1220 := rfl
-private theorem w1280 : aFxWrap 1280 = 1280 := rfl
-private theorem w1500 : aFxWrap 1500 = 1500 := rfl
 private theorem w65280 : aFxWrap 65280 = 65280 := rfl
 private theorem w65435 : aFxWrap 65435 = 65435 := rfl
 private theorem w65535 : aFxWrap 65535 = 65535 := rfl
 
 private theorem hextet_iff {x : Int} (hx : inFix61 x) :
     os_net_ipv6_access_os_net_v6_hextet_p_typed x = true <-> (0 <= x /\ x <= 65535) := by
-  simp only [os_net_ipv6_access_os_net_v6_hextet_p_typed, aFxWrap_of_inFix61 hx, w0, w65535,
-             Bool.and_eq_true, decide_eq_true_eq]
+  simp +decide only [os_net_ipv6_access_os_net_v6_hextet_p_typed, aFxWrap_of_inFix61 hx,
+             Bool.and_eq_true, decide_eq_true_eq, wl]
 
 private theorem addrs_valid_iff {h0 h1 h2 h3 h4 h5 h6 h7 : Int}
     (f0 : inFix61 h0) (f1 : inFix61 h1) (f2 : inFix61 h2) (f3 : inFix61 h3)
@@ -119,28 +111,10 @@ theorem V6_1_hdr_rejects_ext_hdrs_and_zero_udp_csum (ver next_hdr hop_lim udp_cs
       os_net_ipv6_access_os_net_v6_hdr_ok_typed ver next_hdr hop_lim udp_csum = false) /\
     ((next_hdr = 0 \/ next_hdr = 43 \/ next_hdr = 44 \/ next_hdr = 50 \/ next_hdr = 51 \/ next_hdr = 60) ->
       os_net_ipv6_access_os_net_v6_hdr_ok_typed ver next_hdr hop_lim udp_csum = false) := by
-  have hiff :
-      os_net_ipv6_access_os_net_v6_hdr_ok_typed ver next_hdr hop_lim udp_csum = true <->
-      (ver = 6 /\ (next_hdr = 6 \/ next_hdr = 17 \/ next_hdr = 58) /\
-       1 <= hop_lim /\ hop_lim <= 255 /\ 0 <= udp_csum /\ udp_csum <= 65535 /\
-       (next_hdr = 17 -> udp_csum >= 1)) := by
-    unfold os_net_ipv6_access_os_net_v6_hdr_ok_typed
-    rw [aFxWrap_of_inFix61 hv, aFxWrap_of_inFix61 hn, aFxWrap_of_inFix61 hh, aFxWrap_of_inFix61 hu,
-        w6, w17, w58, w1, w255, w0, w65535]
-    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
-               decide_eq_true_eq, decide_eq_false_iff_not]
-    constructor <;> intro h <;> omega
-  refine ⟨hiff, ?_, ?_⟩
-  . intro h17 h0
-    cases hb : os_net_ipv6_access_os_net_v6_hdr_ok_typed ver next_hdr hop_lim udp_csum
-    . rfl
-    . have := hiff.mp hb
-      omega
-  . intro hext
-    cases hb : os_net_ipv6_access_os_net_v6_hdr_ok_typed ver next_hdr hop_lim udp_csum
-    . rfl
-    . have := hiff.mp hb
-      omega
+  simp +decide only [os_net_ipv6_access_os_net_v6_hdr_ok_typed, wl, aFxWrap_of_inFix61 hv, aFxWrap_of_inFix61 hn,
+    aFxWrap_of_inFix61 hh, aFxWrap_of_inFix61 hu, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 -- ---------------------------------------------------------------------------
 -- V6_2a: Native IPv6 Wire Parser Unconditionally Rejects ::ffff:0:0/96 & 64:ff9b::/96
@@ -264,49 +238,6 @@ def v6IfcFold (rows : List (Int × Int × Int)) (acc : Int) : Int :=
   | (u, pm, gw) :: rest =>
       v6IfcFold rest (os_net_ipv6_access_os_net_v6_ifc_step_typed u pm gw acc)
 
-private theorem ifc_step_bad_of_inFix61 {ifc_up prefix_match gw_present cur_zone : Int}
-    (hu : inFix61 ifc_up) (hp : inFix61 prefix_match)
-    (hg : inFix61 gw_present) (hc : inFix61 cur_zone) :
-    (if _h : (!(os_net_ipv6_access_os_net_v6_flag_p_typed ifc_up)) = true then true
-     else if _h : aFxWrap prefix_match < aFxWrap 0 then true
-     else if _h : aFxWrap prefix_match > aFxWrap 2 then true
-     else if _h : (!(os_net_ipv6_access_os_net_v6_flag_p_typed gw_present)) = true then true
-     else if _h : aFxWrap cur_zone < aFxWrap 0 then true
-     else decide (aFxWrap cur_zone > aFxWrap 4)) = false <->
-    ((ifc_up = 0 \/ ifc_up = 1) /\ (0 <= prefix_match /\ prefix_match <= 2) /\
-     (gw_present = 0 \/ gw_present = 1) /\ (0 <= cur_zone /\ cur_zone <= 4)) := by
-  simp only [os_net_ipv6_access_os_net_v6_flag_p_typed,
-             aFxWrap_of_inFix61 hu, aFxWrap_of_inFix61 hp,
-             aFxWrap_of_inFix61 hg, aFxWrap_of_inFix61 hc, w0, w1, w2, w4]
-  by_cases cu : ifc_up = 0 \/ ifc_up = 1
-  . have hfu : (!(decide (ifc_up = 0) || decide (ifc_up = 1))) = false := by
-      rcases cu with rfl | rfl <;> rfl
-    simp only [hfu, Bool.false_eq_true, ↓reduceDIte]
-    by_cases cp1 : prefix_match < 0
-    . simp only [cp1, ↓reduceDIte, Bool.true_eq_false, false_iff]; omega
-    . simp only [cp1, ↓reduceDIte]
-      by_cases cp2 : prefix_match > 2
-      . simp only [cp2, ↓reduceDIte, Bool.true_eq_false, false_iff]; omega
-      . simp only [cp2, ↓reduceDIte]
-        by_cases cg : gw_present = 0 \/ gw_present = 1
-        . have hfg : (!(decide (gw_present = 0) || decide (gw_present = 1))) = false := by
-            rcases cg with rfl | rfl <;> rfl
-          simp only [hfg, Bool.false_eq_true, ↓reduceDIte]
-          by_cases cc1 : cur_zone < 0
-          . simp only [cc1, ↓reduceDIte, Bool.true_eq_false, false_iff]; omega
-          . simp only [cc1, ↓reduceDIte, decide_eq_false_iff_not]
-            constructor <;> intro h <;> omega
-        . have hfg : (!(decide (gw_present = 0) || decide (gw_present = 1))) = true := by
-            simp only [Bool.not_eq_true', Bool.or_eq_false_iff, decide_eq_false_iff_not]
-            exact ⟨fun h => cg (Or.inl h), fun h => cg (Or.inr h)⟩
-          simp only [hfg, ↓reduceDIte, Bool.true_eq_false, false_iff]
-          intro h; exact cg h.2.2.1
-  . have hfu : (!(decide (ifc_up = 0) || decide (ifc_up = 1))) = true := by
-      simp only [Bool.not_eq_true', Bool.or_eq_false_iff, decide_eq_false_iff_not]
-      exact ⟨fun h => cu (Or.inl h), fun h => cu (Or.inr h)⟩
-    simp only [hfu, ↓reduceDIte, Bool.true_eq_false, false_iff]
-    intro h; exact cu h.1
-
 theorem V6_3a_ifc_step_soundness (ifc_up prefix_match gw_present cur_zone : Int)
     (hu : inFix61 ifc_up) (hp : inFix61 prefix_match)
     (hg : inFix61 gw_present) (hc : inFix61 cur_zone) :
@@ -322,58 +253,10 @@ theorem V6_3a_ifc_step_soundness (ifc_up prefix_match gw_present cur_zone : Int)
       (cur_zone = 3 /\ prefix_match = 0 /\ (ifc_up = 0 \/ gw_present = 0) -> nxt = 0) /\
       (cur_zone = 4 /\ ifc_up = 1 /\ prefix_match = 1 -> nxt = 2) /\
       (cur_zone = 4 /\ (ifc_up = 0 \/ prefix_match = 0) -> nxt = 4)) := by
-  dsimp only
-  unfold os_net_ipv6_access_os_net_v6_ifc_step_typed
-  cases hbad : (if _h : (!(os_net_ipv6_access_os_net_v6_flag_p_typed ifc_up)) = true then true
-    else if _h : aFxWrap prefix_match < aFxWrap 0 then true
-    else if _h : aFxWrap prefix_match > aFxWrap 2 then true
-    else if _h : (!(os_net_ipv6_access_os_net_v6_flag_p_typed gw_present)) = true then true
-    else if _h : aFxWrap cur_zone < aFxWrap 0 then true
-    else decide (aFxWrap cur_zone > aFxWrap 4))
-  . have hok := (ifc_step_bad_of_inFix61 hu hp hg hc).mp hbad
-    simp only [Bool.false_eq_true, ↓reduceDIte,
-               aFxWrap_of_inFix61 hu, aFxWrap_of_inFix61 hp,
-               aFxWrap_of_inFix61 hg, aFxWrap_of_inFix61 hc,
-               w0, w1, w2, w3]
-    refine ⟨?_, ?_, ?_, ?_⟩
-    . repeat (first | split | omega)
-    . intro h0; subst h0; simp only [↓reduceDIte]
-    . intro h2; subst h2; split <;> simp only [↓reduceDIte]
-    . intro hdom
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-      . intro h1; subst h1
-        have hp2 : ¬(prefix_match = 2) := by omega
-        simp only [hp2, ↓reduceDIte]; rfl
-      . intro h2; subst h2
-        have hp2 : ¬(prefix_match = 2) := by omega
-        simp only [hp2, ↓reduceDIte]; rfl
-      . rintro ⟨rfl, rfl, rfl, rfl⟩; rfl
-      . rintro ⟨rfl, rfl, hno⟩
-        rcases hno with rfl | rfl
-        . rfl
-        . rcases hok.1 with rfl | rfl <;> rfl
-      . rintro ⟨rfl, rfl, rfl⟩; rfl
-      . rintro ⟨rfl, hno⟩
-        rcases hno with rfl | rfl
-        . rcases hok.2.1 with ⟨_, _⟩
-          have hp2 : ¬(prefix_match = 2) := by omega
-          simp only [hp2, ↓reduceDIte]; rfl
-        . rcases hok.1 with rfl | rfl <;> rfl
-  . simp only [↓reduceDIte]
-    refine ⟨by omega, fun _ => trivial, fun _ => trivial, ?_⟩
-    intro hdom
-    have hnotok : ¬((ifc_up = 0 \/ ifc_up = 1) /\ (0 <= prefix_match /\ prefix_match <= 2) /\
-                    (gw_present = 0 \/ gw_present = 1) /\ (0 <= cur_zone /\ cur_zone <= 4)) := by
-      intro hok
-      have hf := (ifc_step_bad_of_inFix61 hu hp hg hc).mpr hok
-      rw [hbad] at hf
-      exact Bool.noConfusion hf
-    refine ⟨fun h1 => absurd ⟨by omega, by omega, by omega, by omega⟩ hnotok,
-            fun h2 => absurd ⟨by omega, by omega, by omega, by omega⟩ hnotok,
-            fun h3 => absurd ⟨by omega, by omega, by omega, by omega⟩ hnotok,
-            fun h3 => absurd ⟨by omega, by omega, by omega, by omega⟩ hnotok,
-            fun h4 => absurd ⟨by omega, by omega, by omega, by omega⟩ hnotok,
-            fun h4 => absurd ⟨by omega, by omega, by omega, by omega⟩ hnotok⟩
+  simp +decide only [os_net_ipv6_access_os_net_v6_ifc_step_typed, os_net_ipv6_access_os_net_v6_flag_p_typed, wl,
+    aFxWrap_of_inFix61 hu, aFxWrap_of_inFix61 hp, aFxWrap_of_inFix61 hg, aFxWrap_of_inFix61 hc, aFxAddInt, aFxSubInt,
+    dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 private theorem v6IfcFold_zero (rows : List (Int × Int × Int)) :
     v6IfcFold rows 0 = 0 := by
@@ -472,14 +355,14 @@ theorem V6_4_pmtu_and_mss_floor_and_ptb_refusal (on_link ifc_mtu ptb_mtu peer_ms
      os_net_ipv6_access_os_net_v6_mss_clamp_typed on_link ifc_mtu peer_mss <=
        os_net_ipv6_access_os_net_v6_pmtu_mss_typed on_link ifc_mtu) := by
   have hptb : os_net_ipv6_access_os_net_v6_ptb_admit_p_typed ptb_mtu = false := by
-    simp only [os_net_ipv6_access_os_net_v6_ptb_admit_p_typed, aFxWrap_of_inFix61 hp, w0]
+    simp +decide only [os_net_ipv6_access_os_net_v6_ptb_admit_p_typed, aFxWrap_of_inFix61 hp, wl]
     by_cases hlt : ptb_mtu < 0 <;> by_cases hgt : ptb_mtu > 0 <;> simp [hlt, hgt] <;> omega
   have hclamp : ∀ x : Int, inFix61 x ->
       1280 <= os_net_ipv6_access_os_net_v6_pmtu_clamp_typed on_link ifc_mtu x /\
       os_net_ipv6_access_os_net_v6_pmtu_clamp_typed on_link ifc_mtu x <= 1500 := by
     intro x hx
     unfold os_net_ipv6_access_os_net_v6_pmtu_clamp_typed
-    rw [aFxWrap_of_inFix61 ho, aFxWrap_of_inFix61 hi, aFxWrap_of_inFix61 hx, w1, w1280, w1500]
+    simp +decide only [aFxWrap_of_inFix61 ho, aFxWrap_of_inFix61 hi, aFxWrap_of_inFix61 hx, wl]
     by_cases hne : (!(decide (on_link = 1))) = true
     . simp only [hne, ↓reduceDIte]; omega
     . simp only [hne, Bool.false_eq_true, ↓reduceDIte]
@@ -487,7 +370,7 @@ theorem V6_4_pmtu_and_mss_floor_and_ptb_refusal (on_link ifc_mtu ptb_mtu peer_ms
       . simp only [hlo, ↓reduceDIte]; omega
       . simp only [hlo, ↓reduceDIte]
         by_cases hhi : ifc_mtu > 1500
-        . simp only [hhi, ↓reduceDIte, w1500]
+        . simp +decide only [hhi, reduceDIte, wl]
           split <;> rename_i hc
           · simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
           · omega
@@ -515,16 +398,16 @@ theorem V6_4_pmtu_and_mss_floor_and_ptb_refusal (on_link ifc_mtu ptb_mtu peer_ms
   . intro hne
     have hc1 : os_net_ipv6_access_os_net_v6_pmtu_clamp_typed on_link ifc_mtu ptb_mtu = 1280 := by
       unfold os_net_ipv6_access_os_net_v6_pmtu_clamp_typed
-      rw [aFxWrap_of_inFix61 ho, w1]
+      simp +decide only [aFxWrap_of_inFix61 ho, wl]
       simp [hne]
     have hc0 : os_net_ipv6_access_os_net_v6_pmtu_clamp_typed on_link ifc_mtu 0 = 1280 := by
       unfold os_net_ipv6_access_os_net_v6_pmtu_clamp_typed
-      rw [aFxWrap_of_inFix61 ho, w1]
+      simp +decide only [aFxWrap_of_inFix61 ho, wl]
       simp [hne]
     exact ⟨hc1, by rw [hmss_eq, hc0]; rfl⟩
   . unfold os_net_ipv6_access_os_net_v6_mss_clamp_typed
     dsimp only
-    rw [aFxWrap_of_inFix61 hm, aFxWrap_of_inFix61 hmss_in, w1220]
+    simp +decide only [aFxWrap_of_inFix61 hm, aFxWrap_of_inFix61 hmss_in, wl]
     repeat (first | split | omega)
 
 -- ---------------------------------------------------------------------------
@@ -540,16 +423,12 @@ theorem V6_5_ndp_pending_na_and_icmp_allowlist (hop_lim solicited tlla_eq_eth en
       (hop_lim = 255 /\ solicited = 1 /\ tlla_eq_eth = 1 /\ entry_pending = 1 /\ ifc_ep_match = 1)) /\
     ((icmp_type = 2 \/ icmp_type = 133 \/ icmp_type = 134 \/ icmp_type = 137) ->
       os_net_ipv6_access_os_net_v6_icmp_type_ok_typed icmp_type = false) := by
-  refine ⟨rfl, ?_, ?_⟩
-  . unfold os_net_ipv6_access_os_net_v6_ndp_na_ok_typed
-    rw [aFxWrap_of_inFix61 hh, aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 ht,
-        aFxWrap_of_inFix61 he, aFxWrap_of_inFix61 hi, w255, w1]
-    simp only [Bool.and_eq_true, decide_eq_true_eq]
-    constructor <;> intro h <;> omega
-  . intro hbad
-    unfold os_net_ipv6_access_os_net_v6_icmp_type_ok_typed
-    rw [aFxWrap_of_inFix61 hic, w128, w135, w136]
-    rcases hbad with rfl | rfl | rfl | rfl <;> rfl
+  simp +decide only [os_net_ipv6_access_os_net_v6_ndp_pending_ok_typed, os_net_ipv6_access_os_net_v6_ndp_na_ok_typed,
+    os_net_ipv6_access_os_net_v6_icmp_type_ok_typed, wl, aFxWrap_of_inFix61 hh, aFxWrap_of_inFix61 hs,
+    aFxWrap_of_inFix61 ht, aFxWrap_of_inFix61 he, aFxWrap_of_inFix61 hi, aFxWrap_of_inFix61 hic, aFxAddInt,
+    aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 -- ---------------------------------------------------------------------------
 -- V6_6: NDP Cache Caps (<= 256 / <= 32) & Zero TX When Quarantined or Fenced
@@ -563,16 +442,10 @@ theorem V6_6_ndp_cache_caps_and_tx_gate (cache_cnt max_entries pending_cnt max_p
       max_entries <= 256 /\ pending_cnt <= max_pending /\ max_pending <= 32) /\
     (os_net_ipv6_access_os_net_v6_ndp_tx_ok_typed cache_cnt quarantined ifc_fenced = true <->
       (0 <= cache_cnt /\ cache_cnt <= 256 /\ quarantined = 0 /\ ifc_fenced = 0)) := by
-  constructor
-  . intro h
-    unfold os_net_ipv6_access_os_net_v6_ndp_cache_ok_typed at h
-    rw [aFxWrap_of_inFix61 hc, aFxWrap_of_inFix61 hme, aFxWrap_of_inFix61 hp, aFxWrap_of_inFix61 hmp,
-        w0, w1, w32, w256] at h
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    omega
-  . unfold os_net_ipv6_access_os_net_v6_ndp_tx_ok_typed
-    rw [aFxWrap_of_inFix61 hc, aFxWrap_of_inFix61 hq, aFxWrap_of_inFix61 hf, w0, w256]
-    simp only [Bool.and_eq_true, decide_eq_true_eq]
-    constructor <;> intro h <;> omega
+  simp +decide only [os_net_ipv6_access_os_net_v6_ndp_cache_ok_typed, os_net_ipv6_access_os_net_v6_ndp_tx_ok_typed,
+    wl, aFxWrap_of_inFix61 hc, aFxWrap_of_inFix61 hme, aFxWrap_of_inFix61 hp, aFxWrap_of_inFix61 hmp,
+    aFxWrap_of_inFix61 hq, aFxWrap_of_inFix61 hf, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 end OsNetIpv6Safety

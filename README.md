@@ -1251,7 +1251,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - Blind SSH: **1.67x** faster
     - Hybrid `ML-DSA-65 + Ed25519`: **1.30x** faster
     - `ML-KEM-768` wrap: **1.16x** faster
-    - Zero-import Wasm32: **122.0 KiB** gz9 `vaultd.wasm` (**6.2 KiB** `alien_key.wasm`), **184** public (**226** total) Lean 4 proofs
+    - Zero-import Wasm32: **122.0 KiB** gz9 `vaultd.wasm` (**6.2 KiB** `alien_key.wasm`), **184** public (**229** total) Lean 4 proofs
   - **AlienFS (`os_fs`, [Design](docs/designs/os/alien-fs-hw-storage-design.md) | [`alienfs_results.json`](bench/alien_os/alienfs_results.json)):** **`10/10`** Native & **`10/10`** Wasm32 targets met:
     - `op8_snapshot_100obj`: **1.41 us** (`-43%`, **24.9x** faster than SQLite3 copy)
     - `op7_inline_put_1k`: **2.78 us** (`-34%`, **1.63x** faster than SQLite3 WAL)
@@ -1264,9 +1264,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - Decision kernels vs C11 `-O3` & Rust `-O3`: **1.02-1.65 ns** (`#1`)
     - Zero-alloc packet codecs (WPA3, 6LoWPAN, WWAN, BLE): BLE **1.83x** C / **2.65x** Rust
     - Constant-time wireless crypto vs OpenSSL `3.5.9`: **1.20x-4.14x** faster
-    - **47.6 KiB** gz9 zero-import Wasm32 wireless lab and **203** public (**294** total) Lean 4 proofs
+    - **47.6 KiB** gz9 zero-import Wasm32 wireless lab and **203** public (**238** total) Lean 4 proofs
 - **Formally verified & hardened:**
-  - **3,512 public (4,451 total)** Lean 4.36.0 AlienOS proofs (`0 sorry`, zero skipped proof steps inside Lean; combining compiler-extracted `.aln` proofs below with hand-written abstract protocol/state-machine models, plus **201** public / **387** total composed Whole-OS proofs)
+  - **3,512 public (4,282 total)** Lean 4.36.0 AlienOS proofs (`0 sorry`, zero skipped proof steps inside Lean; combining compiler-extracted `.aln` proofs below with hand-written abstract protocol/state-machine models, plus **201** public / **296** total composed Whole-OS proofs)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/os-formal.md))
   - **231** public (**262** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/designs/os/alien-os-formal-extract.md))
   - **100** public (**120** total) Capstone bridge proofs

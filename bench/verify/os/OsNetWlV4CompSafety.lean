@@ -56,32 +56,17 @@ private theorem dite_const_false_eq_true {p : Prop} [Decidable p] {e : Bool} :
     ((if _h : p then e else false) = true) <-> (p /\ e = true) := by
   by_cases hp : p <;> simp [hp]
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem w0 : aFxWrap 0 = 0 := rfl
-private theorem w1 : aFxWrap 1 = 1 := rfl
-private theorem w2 : aFxWrap 2 = 2 := rfl
-private theorem w3 : aFxWrap 3 = 3 := rfl
-private theorem w4 : aFxWrap 4 = 4 := rfl
-private theorem w5 : aFxWrap 5 = 5 := rfl
-private theorem w6 : aFxWrap 6 = 6 := rfl
-private theorem w7 : aFxWrap 7 = 7 := rfl
-private theorem w8 : aFxWrap 8 = 8 := rfl
-private theorem w9 : aFxWrap 9 = 9 := rfl
-private theorem w10 : aFxWrap 10 = 10 := rfl
-private theorem w11 : aFxWrap 11 = 11 := rfl
-private theorem w12 : aFxWrap 12 = 12 := rfl
-private theorem w16 : aFxWrap 16 = 16 := rfl
-private theorem w32 : aFxWrap 32 = 32 := rfl
-private theorem w39 : aFxWrap 39 = 39 := rfl
-private theorem w43 : aFxWrap 43 = 43 := rfl
-private theorem w45 : aFxWrap 45 = 45 := rfl
-private theorem w3839 : aFxWrap 3839 = 3839 := rfl
-private theorem w65535 : aFxWrap 65535 = 65535 := rfl
-private theorem w262144 : aFxWrap 262144 = 262144 := rfl
-private theorem w1048576 : aFxWrap 1048576 = 1048576 := rfl
-private theorem w266534903 : aFxWrap 266534903 = 266534903 := rfl
 private theorem w268435455 : aFxWrap 268435455 = 268435455 := rfl
-private theorem w4294967295 : aFxWrap 4294967295 = 4294967295 := rfl
-private theorem w4503599627370495 : aFxWrap 4503599627370495 = 4503599627370495 := rfl
 
 private theorem broker_held_ok_elim
     {hv req : Int} (hhv : inFix61 hv) (hreq : inFix61 req)
@@ -108,8 +93,8 @@ private theorem vault_unlocked_elim
   unfold os_vault_access_os_vlt_state_unlocked_ok_typed at hok
   unfold os_vault_access_os_vlt_valid_id_p_typed at hok
   simp only [dite_const_false_eq_true] at hok
-  simp only [W hboot, W hlboot, W hd, W hv, W hlep, W hllep, W hq, W hfro,
-             w0, w1, w4503599627370495, Bool.and_eq_true, decide_eq_true_eq] at hok
+  simp +decide only [W hboot, W hlboot, W hd, W hv, W hlep, W hllep, W hq, W hfro, Bool.and_eq_true,
+    decide_eq_true_eq, wl] at hok
   omega
 
 private theorem policy_v2_v4_tier_elim
@@ -120,9 +105,8 @@ private theorem policy_v2_v4_tier_elim
     (hok : os_net_wl_v4_access_os_wl_v4_policy_v2_ok_typed tier 2 0 mble bbond ftsae owev4 fo = true) :
     tier = 5 \/ tier = 8 \/ tier = 9 := by
   unfold os_net_wl_v4_access_os_wl_v4_policy_v2_ok_typed at hok
-  simp only [W htier, W hmble, W hbbond, W hftsae, W howev4, W hfo,
-             w0, w1, w2, w5, w7, w8, w9,
-             Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+  simp +decide only [W htier, W hmble, W hbbond, W hftsae, W howev4, W hfo,
+             Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hok
   omega
 
 -- ===========================================================================
@@ -152,25 +136,24 @@ theorem WL4_COMP_R1_ble_slot_sound
   unfold os_whole_wl_v4_access_os_wc_wl4_ble_slot_ok_typed at hok
   dsimp only at hok
   simp only [dite_const_false_eq_true] at hok
-  simp only [W hdom, W htier, W hrf, W hqu, W hmc,
-             os_net_wl_abi_dom_bled_typed, os_whole_access_wc_held_wl_ble_att_typed,
-             w0, w1, w5, w8, w9, w45, Bool.or_eq_true, decide_eq_true_eq] at hok
+  simp +decide only [W hdom, W htier, W hrf, W hqu, W hmc,
+             os_net_wl_abi_dom_bled_typed, os_whole_access_wc_held_wl_ble_att_typed, Bool.or_eq_true,
+               decide_eq_true_eq, wl] at hok
   rcases hok with ⟨hdomEq, hbr, htierBle, hrf0, hqu0, hpol, hslot⟩
   have htier589 : tier = 5 \/ tier = 8 \/ tier = 9 := by omega
   have hbr' := broker_held_ok_elim hhv (by unfold inFix61; omega) hbr
   unfold os_net_wl_v4_access_os_wl_v4_ble_slot_ok_typed at hslot
-  simp only [W hmc, W hsi, W hhh, W hh0, W hh1, W hh2, W hh3, W hqner, W hqh, W hrf, W hqu,
-             w0, w1, w2, w3, w4, w3839,
+  simp +decide only [W hmc, W hsi, W hhh, W hh0, W hh1, W hh2, W hh3, W hqner, W hqh, W hrf, W hqu,
              Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq,
-             decide_eq_false_iff_not] at hslot
+             decide_eq_false_iff_not, wl] at hslot
   by_cases hgt : mc > 1
-  · simp only [W hmc, w1, hgt, ↓reduceDIte] at hpol
+  . simp +decide only [W hmc, hgt, reduceDIte, wl] at hpol
     exact ⟨hdomEq, hbr'.1, hbr'.2.1, hbr'.2.2.1, hbr'.2.2.2,
            htier589, by omega, hrf0, hqu0,
            by omega, by omega, by omega, by omega, by omega, by omega,
            fun _ => ⟨by omega, htier589⟩,
            by omega, by omega, by omega, by omega, by omega⟩
-  · simp only [W hmc, w1, hgt, ↓reduceDIte] at hpol
+  . simp +decide only [W hmc, hgt, reduceDIte, wl] at hpol
     exact ⟨hdomEq, hbr'.1, hbr'.2.1, hbr'.2.2.1, hbr'.2.2.2,
            htier589, by omega, hrf0, hqu0,
            by omega, by omega, by omega, by omega, by omega, by omega,
@@ -275,13 +258,12 @@ theorem WL4_COMP_R2_ble_bond_sound
   unfold os_whole_wl_v4_access_os_wc_wl4_ble_bond_ok_typed at hok
   dsimp only at hok
   simp only [dite_const_false_eq_true] at hok
-  simp only [W hbmode, W hdom, W hck, W hopb, W hrf, W hqu,
+  simp +decide only [W hbmode, W hdom, W hck, W hopb, W hrf, W hqu,
              os_whole_wl_v4_access_wc_wl4_bond_mode_pair_typed,
              os_whole_wl_v4_access_wc_wl4_bond_mode_resume_typed,
              os_vault_ui_abi_vlt_op_create_typed, os_vault_ui_abi_vlt_op_sign_typed,
              os_net_wl_abi_dom_bled_typed, os_whole_access_wc_held_wl_ble_att_typed,
-             os_vault_ui_abi_vlt_kind_os_ble_bond_typed,
-             w0, w1, w2, w12, w32, w45] at hok
+             os_vault_ui_abi_vlt_kind_os_ble_bond_typed, wl] at hok
   rcases hok with ⟨hopOk, hdomEq, hbr, hckEq, _hrev, _hexp, _hdel, hrf0, hqu0, hpol, hvlt, hbody⟩
   have hbr' := broker_held_ok_elim hhv (by unfold inFix61; omega) hbr
   have hvlt' := vault_unlocked_elim hboot hlboot hds hvs hlep hllep hvq hfro hvlt
@@ -290,11 +272,11 @@ theorem WL4_COMP_R2_ble_bond_sound
                   (Or.inr (Or.inl rfl)) hpol
   by_cases hm1 : bmode = 1
   · subst hm1
-    simp only [w1, ↓reduceDIte, decide_eq_true_eq] at hopOk hbody
+    simp +decide only [reduceDIte, decide_eq_true_eq, wl] at hopOk hbody
     unfold os_net_wl_v4_access_os_wl_v4_ble_bond_pair_ok_typed at hbody
-    simp only [W hsc, W hmitm, W hbf, W hks, W hhciks, W hpbc, W hpxd, W hdhk, W hcok,
-               W hpeb, W hrf, W hqu, W heo, W hab, w0, w1, w16,
-               Bool.and_eq_true, decide_eq_true_eq] at hbody
+    simp +decide only [W hsc, W hmitm, W hbf, W hks, W hhciks, W hpbc, W hpxd, W hdhk, W hcok,
+               W hpeb, W hrf, W hqu, W heo, W hab,
+               Bool.and_eq_true, decide_eq_true_eq, wl] at hbody
     exact ⟨hdomEq, hckEq, Or.inl ⟨rfl, hopOk⟩, by omega, ht589,
            hvlt'.2.2.2.1, hvlt'.2.2.2.2.1, hvlt'.2.2.2.2.2.1, hvlt'.2.2.1,
            hvlt'.2.2.2.2.2.2.2.2.1, hvlt'.2.2.2.2.2.2.2.2.2.1, hvlt'.2.2.2.2.2.2.2.2.2.2,
@@ -302,11 +284,11 @@ theorem WL4_COMP_R2_ble_bond_sound
            hbr'.1, hbr'.2.1, hbr'.2.2.1, hbr'.2.2.2⟩
   · by_cases hm2 : bmode = 2
     · subst hm2
-      simp only [w2, Int.reduceEq, ↓reduceDIte, decide_eq_true_eq] at hopOk hbody
+      simp +decide only [Int.reduceEq, reduceDIte, decide_eq_true_eq, wl] at hopOk hbody
       unfold os_net_wl_v4_access_os_wl_v4_ble_bond_resume_ok_typed at hbody
-      simp only [W hba, W hbeq, W hpeq, W hgeq, W hksb, W hks, W hhciks, W hsc, W hmitm,
-                 W heo, W hrf, W hqu, w0, w1, w16,
-                 Bool.and_eq_true, decide_eq_true_eq] at hbody
+      simp +decide only [W hba, W hbeq, W hpeq, W hgeq, W hksb, W hks, W hhciks, W hsc, W hmitm,
+                 W heo, W hrf, W hqu,
+                 Bool.and_eq_true, decide_eq_true_eq, wl] at hbody
       exact ⟨hdomEq, hckEq, Or.inr ⟨rfl, hopOk⟩, by omega, ht589,
              hvlt'.2.2.2.1, hvlt'.2.2.2.2.1, hvlt'.2.2.2.2.2.1, hvlt'.2.2.1,
              hvlt'.2.2.2.2.2.2.2.2.1, hvlt'.2.2.2.2.2.2.2.2.2.1, hvlt'.2.2.2.2.2.2.2.2.2.2,
@@ -447,9 +429,9 @@ theorem WL4_COMP_R3_ble_revoke_sound
     aFxWrap (aFxAndInt hv 266534903) = 0 := by
   unfold os_whole_wl_v4_access_os_wc_wl4_ble_revoke_ok_typed at hok
   simp only [dite_const_false_eq_true] at hok
-  simp only [W hdom, W hck,
+  simp +decide only [W hdom, W hck,
              os_net_wl_abi_dom_bled_typed, os_whole_access_wc_held_wl_ble_att_typed,
-             os_vault_ui_abi_vlt_kind_os_ble_bond_typed, w12, w45] at hok
+             os_vault_ui_abi_vlt_kind_os_ble_bond_typed, wl] at hok
   rcases hok with ⟨hdomEq, hbr, hckEq, hpol, hvlt, hrev⟩
   have hbr' := broker_held_ok_elim hhv (by unfold inFix61; omega) hbr
   have hvlt' := vault_unlocked_elim hboot hlboot hds hvs hlep hllep hvq hfro hvlt
@@ -457,8 +439,8 @@ theorem WL4_COMP_R3_ble_revoke_sound
                   (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)
                   (Or.inr (Or.inl rfl)) hpol
   unfold os_net_wl_v4_access_os_wl_v4_bond_revoke_ok_typed at hrev
-  simp only [W hbid, W hrok, W hdcom, W headv, W hcw, W hsref, W hooc, W hrqc,
-             w1, w4294967295, Bool.and_eq_true, decide_eq_true_eq] at hrev
+  simp +decide only [W hbid, W hrok, W hdcom, W headv, W hcw, W hsref, W hooc, W hrqc, Bool.and_eq_true,
+    decide_eq_true_eq, wl] at hrev
   exact ⟨hdomEq, hckEq, ht589, hvlt'.2.2.2.2.1, hvlt'.2.2.2.2.2.1,
          hvlt'.2.2.2.2.2.2.2.2.1, hvlt'.2.2.2.2.2.2.2.2.2.1, hvlt'.2.2.2.2.2.2.2.2.2.2,
          by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega,
@@ -515,23 +497,21 @@ theorem WL4_COMP_R4_ft_roam_sound
     aFxWrap (aFxAndInt hv 266534903) = 0 := by
   unfold os_whole_wl_v4_access_os_wc_wl4_ft_roam_ok_typed at hok
   simp only [dite_const_false_eq_true] at hok
-  simp only [W hdom, W hrf, W hqu,
-             os_net_wl_abi_dom_wland_typed, os_whole_access_wc_held_wl_radio_typed,
-             w0, w43] at hok
+  simp +decide only [W hdom, W hrf, W hqu,
+             os_net_wl_abi_dom_wland_typed, os_whole_access_wc_held_wl_radio_typed, wl] at hok
   rcases hok with ⟨hdomEq, hbr, hrf0, hqu0, hpol, hft, hki⟩
   have hbr' := broker_held_ok_elim hhv (by unfold inFix61; omega) hbr
   have ht589 := policy_v2_v4_tier_elim htier (by unfold inFix61; omega) (by unfold inFix61; omega)
                   (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)
                   (Or.inr (Or.inr (Or.inl rfl))) hpol
   unfold os_net_wl_v4_access_os_wl_v4_ft_roam_ok_typed at hft
-  simp only [W hpakm, W hrakm, W hpw, W hgc, W hbip, W hmfpr, W hmfpc, W hmdid, W hmeq,
+  simp +decide only [W hpakm, W hrakm, W hpw, W hgc, W hbip, W hmfpr, W hmfpc, W hmdid, W hmeq,
              W hr0nz, W hr0eq, W hr1nz, W htb, W hrsn, W hfmic, W hfsn, W hfan, W hsne,
-             W hpmk, W hgtk, W higtk, W hnfr, W hftf, W hrf, W hqu,
-             w0, w1, w4, w6, w9, w65535, Bool.and_eq_true, decide_eq_true_eq] at hft
+             W hpmk, W hgtk, W higtk, W hnfr, W hftf, W hrf, W hqu, Bool.and_eq_true, decide_eq_true_eq, wl] at hft
   unfold os_net_wl_v4_access_os_wl_v4_key_install_ok_typed at hki
-  simp only [W hkk, W hkb, W hknz, W hai, W hrsc, W hrf, W hqu,
-             w0, w1, w2, w3, w16, w32, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
-             Int.reduceEq, false_and, true_and, false_or, or_false, or_true] at hki
+  simp +decide only [W hkk, W hkb, W hknz, W hai, W hrsc, W hrf, W hqu, Bool.and_eq_true, Bool.or_eq_true,
+    decide_eq_true_eq,
+             Int.reduceEq, false_and, true_and, false_or, or_false, or_true, wl] at hki
   exact ⟨hdomEq, ht589, hrf0, hqu0,
          by omega, by omega, by omega, by omega, by omega, by omega, by omega,
          by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega,
@@ -586,9 +566,9 @@ theorem WL4_COMP_R5_failover_sound
     aFxWrap (aFxAndInt hv 266534903) = 0 := by
   unfold os_whole_wl_v4_access_os_wc_wl4_failover_ok_typed at hok
   simp only [dite_const_false_eq_true] at hok
-  simp only [W hdom, W hrf, W hqu,
+  simp +decide only [W hdom, W hrf, W hqu,
              os_net_wl_abi_dom_wland_typed, os_net_wl_abi_dom_wwand_typed,
-             os_whole_access_wc_held_wl_radio_typed, w0, w39, w43] at hok
+             os_whole_access_wc_held_wl_radio_typed, wl] at hok
   rcases hok with ⟨hdomOr, hbr, hrf0, hqu0, hpol, hfo⟩
   have hdom' : dom = 43 \/ dom = 39 := by
     by_cases h43 : dom = 43
@@ -600,9 +580,9 @@ theorem WL4_COMP_R5_failover_sound
                   (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)
                   (Or.inr (Or.inr (Or.inr (Or.inr rfl)))) hpol
   unfold os_net_wl_v4_access_os_wl_v4_failover_route_ok_typed at hfo
-  simp only [W hfen, W hub, W hafu, W hez, W htm, W hteb, W hrc, W hdin, W hrteq, W hfeq,
-             W hocf, W hrf, W hqu, w0, w1, w2, w3,
-             Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hfo
+  simp +decide only [W hfen, W hub, W hafu, W hez, W htm, W hteb, W hrc, W hdin, W hrteq, W hfeq,
+             W hocf, W hrf, W hqu,
+             Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, wl] at hfo
   exact ⟨hdom', ht589, hrf0, hqu0,
          by omega, by omega, by omega, by omega, by omega, by omega,
          fun hub1 => ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩,
@@ -649,18 +629,17 @@ theorem WL4_COMP_R6_owe_v4_sound
     aFxWrap (aFxAndInt hv 266534903) = 0 := by
   unfold os_whole_wl_v4_access_os_wc_wl4_owe_v4_ok_typed at hok
   simp only [dite_const_false_eq_true] at hok
-  simp only [W hdom, W hrf, W hqu,
-             os_net_wl_abi_dom_wland_typed, os_whole_access_wc_held_wl_radio_typed,
-             w0, w43] at hok
+  simp +decide only [W hdom, W hrf, W hqu,
+             os_net_wl_abi_dom_wland_typed, os_whole_access_wc_held_wl_radio_typed, wl] at hok
   rcases hok with ⟨hdomEq, hbr, hrf0, hqu0, hpol, howe⟩
   have hbr' := broker_held_ok_elim hhv (by unfold inFix61; omega) hbr
   have ht589 := policy_v2_v4_tier_elim htier (by unfold inFix61; omega) (by unfold inFix61; omega)
                   (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)
                   (Or.inr (Or.inr (Or.inr (Or.inl rfl)))) hpol
   unfold os_net_wl_v4_access_os_wl_v4_owe_v4_ok_typed at howe
-  simp only [W houa, W hhv4, W hhv6, W hgol, W hgmp, W hsmg, W higa, W hez, W htm,
-             W hteb, W hrc, W hdin, W hrf, W hqu, w0, w1, w2, w3,
-             Bool.and_eq_true, decide_eq_true_eq] at howe
+  simp +decide only [W houa, W hhv4, W hhv6, W hgol, W hgmp, W hsmg, W higa, W hez, W htm,
+             W hteb, W hrc, W hdin, W hrf, W hqu,
+             Bool.and_eq_true, decide_eq_true_eq, wl] at howe
   exact ⟨hdomEq, ht589, hrf0, hqu0,
          by omega, by omega, by omega, by omega, by omega, by omega, by omega,
          by omega, by omega, by omega, by omega, by omega, by omega,
