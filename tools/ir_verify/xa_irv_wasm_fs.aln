@@ -1,0 +1,2201 @@
+;;; Freestanding Wasm32 independent verifier for Typed Alien-S `wasm32-none` relocatable `.o` objects and linked
+;;; `.wasm` modules (`alien-ir-verify --verify-wasm-fs <file>`, also run by `alien --target wasm32-none --verify-ir`).
+;;; The module envelope is first checked by the Lean-extracted `lib/wasm_checked.aln` framing validator; one O(N)
+;;; inner decoder then audits every Type/Import/Function/Table/Memory/Global/Export/Start/Element/Code/Data/DataCount
+;;; section plus the relocatable `linking` v2, `reloc.CODE`/`reloc.DATA`, and `target_features` custom sections.
+;;; Policy authority is the CLI alone (`--strict-unpriv` plus explicit opt-ins): module metadata never widens what is
+;;; accepted. This is a structural and policy decoder: operand-stack typing is left to the engine's own validator, and
+;;; an arity-exact abstract operand-stack pass only binds each merged `i32.const` address provenance to the memory
+;;; accesses consuming it.
+
+(import wasm_checked :as wc)
+
+;;; ============================================================================
+;;; Section 1: Fail-Closed Byte, LEB128, and Name Readers
+;;; ============================================================================
+
+;; Abort verification with a `wasm-fs:` diagnostic; caught once at the `xwf-verify-bytes` boundary.
+(def- xwf-die ((msg str)) -> any
+  (error (cat "wasm-fs: " msg)))
+
+;; Copy file bytes `s` into an affine `u8-vec` in O(N) for the Lean-extracted `wasm_checked` decoders.
+(def- xwf-to-u8 ((s str) (i i64) (n i64) (v !u8-vec)) -> !u8-vec
+  (if (fx>= i n) v (xwf-to-u8 s (fx+ i 1) n (u8-vec-set v i (at s i)))))
+
+;; Byte at `p` inside the current bounded span `[.., e)`, failing closed on truncation.
+(def- xwf-byte ((b u8-vec) (p i64) (e i64)) -> i64
+  (if (and (fx>= p 0) (fx< p e)) (u8-vec-ref b p) (xwf-die (cat "truncated input at offset " (str p)))))
+
+;; Decode a 5-byte-bounded unsigned LEB128 u32 at `p` via `wasm_checked`, returning `(val . next)`.
+(def- xwf-u32 ((b u8-vec) (p i64) (e i64)) -> (pair i64 i64)
+  (let* ((r (wc/read-u32-leb b p e)) (nx (wc/wasmlebres-next r)))
+    (if (fx< nx 0) (xwf-die (cat "malformed LEB128 u32 at offset " (str p))) (cons (wc/wasmlebres-val r) nx))))
+
+;; Decode a 5-byte-bounded signed LEB128 s32 at `p` via `wasm_checked`, returning `(val . next)`.
+(def- xwf-s32 ((b u8-vec) (p i64) (e i64)) -> (pair i64 i64)
+  (let* ((r (wc/read-s32-leb b p e)) (nx (wc/wasmlebres-next r)))
+    (if (fx< nx 0) (xwf-die (cat "malformed LEB128 s32 at offset " (str p))) (cons (wc/wasmlebres-val r) nx))))
+
+;; Skip a signed LEB128 of at most `maxb` bytes (s64 immediates), returning the next offset.
+(def- xwf-skip-leb ((b u8-vec) (p i64) (e i64) (k i64) (maxb i64)) -> i64
+  (let ((c (xwf-byte b p e)))
+    (cond
+      ((fx< c 128)
+       (if (and (fx= k (fx- maxb 1)) (not (or (fx= c 0) (fx= c 127))))
+         (xwf-die (cat "invalid final LEB128 byte at offset " (str p)))
+         (fx+ p 1)))
+      ((fx>= k (fx- maxb 1)) (xwf-die (cat "overlong LEB128 at offset " (str p))))
+      (t (xwf-skip-leb b (fx+ p 1) e (fx+ k 1) maxb)))))
+
+;; Read a length-prefixed RFC 3629 UTF-8 name from `b[p..e)` (validated by `wasm_checked`), returning `(name . next)`
+;; in the printable spelling of `xwf-safe-name`, so untrusted name bytes never reach a diagnostic raw. Names longer than
+;; 100,000 bytes are rejected before the UTF-8 scan and escaping, bounding the up-to-4x escaped copy per name.
+(def- xwf-name ((b u8-vec) (s str) (p i64) (e i64)) -> (pair str i64)
+  (let* ((r (xwf-u32 b p e)) (n (car r)) (q (cdr r)))
+    (cond
+      ((fx> n 100000) (xwf-die (cat "name at offset " (str p) " is " (str n) " bytes (cap 100000)")))
+      ((or (fx> n (fx- e q)) (not (wc/wasm-utf8-valid? b q (fx+ q n))))
+       (xwf-die (cat "invalid or truncated UTF-8 name at offset " (str p))))
+      (t (cons (xwf-safe-name b s q (fx+ q n)) (fx+ q n))))))
+
+;; Injective printable spelling of name bytes `b[q..e)`: bytes below 0x20 or at or above 0x7F, and `\` itself, become
+;; `\xNN`, so names compare exactly as their raw bytes do while a newline or ESC can never forge verifier output.
+(def- xwf-safe-name ((b u8-vec) (s str) (q i64) (e i64)) -> str
+  (if (xwf-plain-span-p b q e) (sub s q e) (xwf-esc-span b s q e nil)))
+
+;; True for a printable ASCII byte other than `\` (0x5c), which `xwf-safe-name` keeps verbatim.
+(def- xwf-plain-byte-p ((c i64)) -> bool
+  (and (fx>= c 32) (fx< c 127) (not (fx= c 92))))
+
+;; True when every byte of `b[i..e)` is kept verbatim by `xwf-safe-name`.
+(def- xwf-plain-span-p ((b u8-vec) (i i64) (e i64)) -> bool
+  (cond
+    ((fx>= i e) t)
+    ((xwf-plain-byte-p (u8-vec-ref b i)) (xwf-plain-span-p b (fx+ i 1) e))
+    (t nil)))
+
+;; Escaping accumulator for `xwf-safe-name` (pieces reversed onto `acc`, joined once).
+(def- xwf-esc-span ((b u8-vec) (s str) (i i64) (e i64) (acc list)) -> str
+  (if (fx>= i e)
+    (bytes-concat (reverse acc))
+    (let ((c (u8-vec-ref b i)))
+      (xwf-esc-span b s (fx+ i 1) e
+        (cons (if (xwf-plain-byte-p c) (sub s i (fx+ i 1)) (cat "\\x" (if (fx< c 16) "0" "") (xwf-hex c))) acc)))))
+
+;; Decode a section or subsection entry count at `p` (`(count . next)`), capped at 1,000,000 entries before any
+;; per-entry loop runs.
+(def- xwf-count ((b u8-vec) (p i64) (e i64) (what str)) -> (pair i64 i64)
+  (let ((r (xwf-u32 b p e)))
+    (if (fx> (car r) 1000000) (xwf-die (cat what " declares " (str (car r)) " entries (cap 1000000)")) r)))
+
+;; Require that a section or subsection decoder consumed exactly its declared span.
+(def- xwf-end-at ((p i64) (e i64) (what str)) -> i64
+  (if (fx= p e) p (xwf-die (cat what " has " (str (fx- e p)) " unexpected trailing bytes"))))
+
+;;; ============================================================================
+;;; Section 2: CLI-Authoritative Policy (Flags, Allowlists, Valtype Gates)
+;;; ============================================================================
+
+;; Canonical Wasm valtype spelling for byte `c`, or `?` for a non-valtype byte.
+(def- xwf-vt-name ((c i64)) -> str
+  (case c (127 "i32") (126 "i64") (125 "f32") (124 "f64") (123 "v128") (112 "funcref") (111 "externref") (else "?")))
+
+;; True for a valid Wasm 2.0 valtype byte.
+(def- xwf-vt-p ((c i64)) -> bool
+  (or (and (fx>= c 123) (fx<= c 127)) (fx= c 112) (fx= c 111)))
+
+;; Fail closed on an FP/SIMD or reference valtype the CLI policy does not permit (`where` names the site).
+(def- xwf-vt-gate ((c i64) (pol any) (where str)) -> i64
+  (cond
+    ((not (xwf-vt-p c)) (xwf-die (cat "invalid valtype 0x" (xwf-hex c) " in " where)))
+    ((and (fx<= c 125) (fx>= c 123) (not (get pol "fp")))
+     (xwf-die (cat (xwf-vt-name c) " valtype in " where " requires --allow-fp-simd")))
+    ((and (or (fx= c 112) (fx= c 111)) (not (get pol "extc")))
+     (xwf-die (cat (xwf-vt-name c) " valtype in " where " requires --allow-extern-c")))
+    (t c)))
+
+;; Lowercase hexadecimal spelling of non-negative `v` for diagnostics.
+(def- xwf-hex ((v i64)) -> str
+  (xwf-hex-acc v nil))
+
+;; Tail-recursive digit accumulator for `xwf-hex` (least significant digit first, joined once).
+(def- xwf-hex-acc ((v i64) (acc list)) -> str
+  (let* ((d (fxand v 15)) (acc2 (cons (sub "0123456789abcdef" d (fx+ d 1)) acc)) (r (fxshr v 4)))
+    (if (fx> r 0) (xwf-hex-acc r acc2) (bytes-concat acc2))))
+
+;; Comma-joined valtype names of `vs` for diagnostics only (at most 16 shown, then `,...`), joined once.
+(def- xwf-join-vts ((vs list) (k i64) (acc list)) -> str
+  (cond
+    ((null vs) (bytes-concat (reverse acc)))
+    ((fx>= k 16) (bytes-concat (reverse (cons ",..." acc))))
+    (t (xwf-join-vts (cdr vs) (fx+ k 1) (cons (xwf-vt-name (car vs)) (if (fx= k 0) acc (cons "," acc)))))))
+
+;; Human-readable `(params)->(results)` spelling of function type `ty` (`(vec params results)`), error paths only.
+(def- xwf-sig-disp ((ty vec)) -> str
+  (cat "(" (xwf-join-vts (at ty 0) 0 nil) ")->(" (xwf-join-vts (at ty 1) 0 nil) ")"))
+
+;; True when valtype byte lists `a` and `b` are identical (stops at the first difference).
+(def- xwf-vts-eq ((a list) (b list)) -> bool
+  (cond
+    ((null a) (null b))
+    ((or (null b) (not (fx= (car a) (car b)))) nil)
+    (t (xwf-vts-eq (cdr a) (cdr b)))))
+
+;; Structural equality of function types `(vec params results)`.
+(def- xwf-sig-eq ((a vec) (b vec)) -> bool
+  (and (xwf-vts-eq (at a 0) (at b 0)) (xwf-vts-eq (at a 1) (at b 1))))
+
+;; Split `s[i..)` at every byte `c`, collecting segments in order.
+(def- xwf-split ((s str) (c i64) (i i64) (start i64) (acc list)) -> list
+  (cond
+    ((fx>= i (len s)) (reverse (cons (sub s start i) acc)))
+    ((fx= (at s i) c) (xwf-split s c (fx+ i 1) (fx+ i 1) (cons (sub s start i) acc)))
+    (t (xwf-split s c (fx+ i 1) start acc))))
+
+;; Parse one signature side: ``, `()`, `vt,...`, or `(vt,...)` with scalar `vt` in `i32|i64|f32|f64` and no
+;; whitespace or stray parentheses: `(cons ok-p valtype-bytes)`.
+(def- xwf-parse-side ((s str)) -> (pair bool list)
+  (let ((n (len s)))
+    (cond
+      ((or (fx= n 0) (equal s "()")) (cons t nil))
+      ((fx= (at s 0) 40)
+       (if (and (fx> n 2) (fx= (at s (fx- n 1)) 41)) (xwf-scalar-vts (xwf-split (sub s 1 (fx- n 1)) 44 0 0 nil) nil) (cons nil nil)))
+      (t (xwf-scalar-vts (xwf-split s 44 0 0 nil) nil)))))
+
+;; Map scalar C-ABI valtype tokens to valtype bytes in order: `(cons ok-p bytes)` (any other token fails).
+(def- xwf-scalar-vts ((ts list) (acc list)) -> (pair bool list)
+  (if (null ts)
+    (cons t (reverse acc))
+    (let ((c (cond ((equal (car ts) "i32") 127) ((equal (car ts) "i64") 126) ((equal (car ts) "f32") 125)
+                   ((equal (car ts) "f64") 124) (t 0))))
+      (if (fx= c 0) (cons nil nil) (xwf-scalar-vts (cdr ts) (cons c acc))))))
+
+;; True for a symbol/module byte accepted in `--allow-extern-c` entries (`[A-Za-z0-9_$]`).
+(def- xwf-ident-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95) (fx= c 36)))
+
+;; True when `s` is a non-empty identifier of `xwf-ident-byte-p` bytes.
+(def- xwf-ident-p ((s str) (i i64)) -> bool
+  (cond
+    ((fx= (len s) 0) nil)
+    ((fx>= i (len s)) t)
+    ((xwf-ident-byte-p (at s i)) (xwf-ident-p s (fx+ i 1)))
+    (t nil)))
+
+;; Parse one `[mod.]sym:params->results` allowlist entry into `(key . (vec params results))` (valtype byte lists),
+;; or a string error. Exactly one `->`, no whitespace, and balanced optional parentheses per side.
+(def- xwf-parse-extc-entry ((ent str)) -> any
+  (let* ((ci (string-find ent ":" 0))
+         (lhs (if (fx> ci 0) (sub ent 0 ci) ""))
+         (sig (if (fx> ci 0) (sub ent (fx+ ci 1) (len ent)) ""))
+         (di (string-find lhs "." 0))
+         (md (if (fx> di 0) (sub lhs 0 di) "env"))
+         (nm (if (fx> di 0) (sub lhs (fx+ di 1) (len lhs)) lhs))
+         (ai (string-find sig "->" 0))
+         (ps (xwf-parse-side (if (fx>= ai 0) (sub sig 0 ai) "?")))
+         (rs (xwf-parse-side (if (fx>= ai 0) (sub sig (fx+ ai 2) (len sig)) "?"))))
+    (cond
+      ((or (fx<= ci 0) (not (xwf-ident-p md 0)) (not (xwf-ident-p nm 0)))
+       (cat "invalid --allow-extern-c entry (expected [mod.]sym:params->results): " ent))
+      ((or (fx< ai 0) (not (car ps)) (not (car rs)))
+       (cat "invalid --allow-extern-c signature (expected e.g. puts:i32->i32 or f:()->()): " ent))
+      (t (cons (cat md "." nm) (vec (cdr ps) (cdr rs)))))))
+
+;; Fold allowlist entries into map `acc` (key -> function type), rejecting conflicting duplicates.
+(def- xwf-extc-loop ((ents list) (acc any)) -> any
+  (if (null ents)
+    acc
+    (let ((r (xwf-parse-extc-entry (car ents))))
+      (cond
+        ((stringp r) r)
+        ((and (has acc (car r)) (not (xwf-sig-eq (get acc (car r)) (cdr r))))
+         (cat "conflicting --allow-extern-c signatures for " (car r)))
+        (t (xwf-extc-loop (cdr ents) (put acc (car r) (cdr r))))))))
+
+;; Rejoin comma segments: a segment containing `:` opens an entry, any other continues the open entry's signature
+;; (so `write:i32,i64->i64,puts:i32->i32` yields two entries). Each entry accumulates its reversed segments, joined once.
+(def- xwf-merge-segs ((segs list) (acc list)) -> list
+  (cond
+    ((null segs) (xwf-join-entries acc nil))
+    ((or (null acc) (fx>= (string-find (car segs) ":" 0) 0)) (xwf-merge-segs (cdr segs) (cons (list (car segs)) acc)))
+    (t (xwf-merge-segs (cdr segs) (cons (cons (car segs) (cons "," (car acc))) (cdr acc))))))
+
+;; Join each reversed-segment entry of reversed `acc` once, restoring entry order.
+(def- xwf-join-entries ((acc list) (out list)) -> list
+  (if (null acc) out (xwf-join-entries (cdr acc) (cons (bytes-concat (reverse (car acc))) out))))
+
+;; Parse a `--allow-extern-c` value (`none` or comma-separated entries) into an allowlist map or error string.
+(def xwf-parse-extc ((v str)) -> any
+  (cond
+    ((equal v "none") (map))
+    ((fx= (len v) 0) "empty --allow-extern-c value (pass none for an empty allowlist)")
+    (t (xwf-extc-loop (xwf-merge-segs (xwf-split v 44 0 0 nil) nil) (map)))))
+
+;; Parse a decimal integer in `[lo, hi]` (no sign, no overflow past `hi`), or -1.
+(def- xwf-parse-range ((s str) (i i64) (acc i64) (lo i64) (hi i64)) -> i64
+  (cond
+    ((fx= (len s) 0) -1)
+    ((fx>= i (len s)) (if (and (fx>= acc lo) (fx<= acc hi)) acc -1))
+    ((or (fx< (at s i) 48) (fx> (at s i) 57)) -1)
+    ((fx> acc hi) -1)
+    (t (xwf-parse-range s (fx+ i 1) (fx+ (fx* acc 10) (fx- (at s i) 48)) lo hi))))
+
+;; True for the alien-ir-verify flags owned by the Wasm32 verifier (each requires `--verify-wasm-fs`).
+(def xwf-flag-p ((a str)) -> bool
+  (or (equal a "--verify-wasm-fs") (equal a "--allow-static-mut") (equal a "--allow-wasm-grow")
+      (equal a "--allow-extern-c") (equal a "--wasm-feature") (equal a "--allow-bounded-recursion")
+      (equal a "--max-stack-bytes") (equal a "--max-recursion-depth") (equal a "--wasm-trap-import")
+      (equal a "--wasm-kind") (equal a "--wasm-fs-self-test")))
+
+;; Consume one Wasm32 verifier flag `a` (plus value) into `cfg`: `(list ok rest cfg-or-error)`.
+(def xwf-parse-flag ((a str) (rem list) (cfg any)) -> list
+  (let* ((v (if (pairp rem) (car rem) nil))
+         (r2 (if (pairp rem) (cdr rem) nil)))
+    (cond
+      ((equal a "--allow-static-mut") (list t rem (put cfg "allow-static-mut" t)))
+      ((equal a "--allow-wasm-grow") (list t rem (put cfg "allow-wasm-grow" t)))
+      ((equal a "--allow-bounded-recursion") (list t rem (put cfg "allow-bounded-recursion" t)))
+      ((equal a "--wasm-fs-self-test") (list t rem (put cfg "wasm-fs-self-test" t)))
+      ((null v) (list nil nil (cat "missing value for " a)))
+      ((has cfg (cat "wfs:" a)) (list nil nil (cat "duplicate " a " flag")))
+      (t (xwf-parse-valued a v r2 (put cfg (cat "wfs:" a) t))))))
+
+;; Validate and store one valued Wasm32 verifier flag: `(list ok rest cfg-or-error)`.
+(def- xwf-parse-valued ((a str) (v str) (r2 list) (cfg any)) -> list
+  (cond
+    ((equal a "--verify-wasm-fs") (list t r2 (put cfg "wasm-fs" v)))
+    ((equal a "--allow-extern-c")
+     (let ((m (xwf-parse-extc v))) (if (stringp m) (list nil nil m) (list t r2 (put cfg "allow-extern-c" m)))))
+    ((equal a "--wasm-feature")
+     (if (equal v "relaxed-simd") (list t r2 (put cfg "wasm-relaxed-simd" t))
+       (list nil nil (cat "unsupported --wasm-feature value (expected relaxed-simd): " v))))
+    ((equal a "--max-stack-bytes")
+     (let ((n (xwf-parse-range v 0 0 0 1073741824)))
+       (if (fx< n 0) (list nil nil (cat "invalid --max-stack-bytes value (expected 0..1073741824): " v))
+         (list t r2 (put cfg "max-stack-bytes" n)))))
+    ((equal a "--max-recursion-depth")
+     (let ((n (xwf-parse-range v 0 0 1 64)))
+       (if (fx< n 0) (list nil nil (cat "invalid --max-recursion-depth value (expected 1..64): " v))
+         (list t r2 (put cfg "max-recursion-depth" n)))))
+    ((equal a "--wasm-trap-import")
+     (if (xwf-ident-p v 0) (list t r2 (put cfg "wasm-trap-import" v))
+       (list nil nil (cat "invalid --wasm-trap-import symbol: " v))))
+    ((equal a "--wasm-kind")
+     (if (or (equal v "obj") (equal v "linked")) (list t r2 (put cfg "wasm-kind" v))
+       (list nil nil (cat "invalid --wasm-kind value (expected obj or linked): " v))))
+    (t (list nil nil (cat "unknown argument: " a)))))
+
+;; Cross-flag preconditions for the Wasm32 verifier flags, or nil when consistent.
+(def xwf-check-cfg ((cfg any)) -> any
+  (let ((wfs (get cfg "wasm-fs"))
+        (tv (get cfg "target-val")))
+    (cond
+      ((and (null wfs) (or (get cfg "allow-static-mut") (get cfg "allow-wasm-grow") (get cfg "allow-bounded-recursion")
+                           (has cfg "allow-extern-c") (get cfg "wasm-relaxed-simd") (has cfg "max-stack-bytes")
+                           (has cfg "max-recursion-depth") (has cfg "wasm-trap-import") (has cfg "wasm-kind")))
+       "Wasm32 policy flags (--allow-static-mut, --allow-wasm-grow, --allow-extern-c, --wasm-feature, --allow-bounded-recursion, --max-stack-bytes, --max-recursion-depth, --wasm-trap-import, --wasm-kind) require --verify-wasm-fs")
+      ((get cfg "allow-bounded-recursion")
+       "bounded recursion is unsupported; --allow-bounded-recursion fails closed")
+      ((has cfg "max-recursion-depth") "--max-recursion-depth is unsupported and fails closed")
+      ((and (or (get cfg "wasm-target") wfs (get cfg "wasm-fs-self-test"))
+            (or (get cfg "allow-priv-isa") (get cfg "allow-crc32")))
+       "--allow-priv-isa/--allow-crc32 are not supported on wasm32-none")
+      ((and (get cfg "wasm-target") (null wfs) (not (get cfg "wasm-fs-self-test")))
+       "--target wasm32-none requires --verify-wasm-fs <file>")
+      ((null wfs) nil)
+      ((not (get cfg "strict-unpriv")) "--verify-wasm-fs requires --strict-unpriv (the only supported Wasm32 policy tier)")
+      ((and (stringp tv) (not (equal tv "wasm32-none"))) (cat "--verify-wasm-fs conflicts with --target " tv))
+      ((not (null (xwf-mode-conflict cfg))) (cat "--verify-wasm-fs conflicts with " (xwf-mode-conflict cfg)))
+      ((and (get cfg "wasm-relaxed-simd") (not (get cfg "allow-fp-simd"))) "--wasm-feature relaxed-simd requires --allow-fp-simd")
+      (t nil))))
+
+;; First non-Wasm mode or architecture flag present alongside `--verify-wasm-fs`, or nil.
+(def- xwf-mode-conflict ((cfg any)) -> any
+  (cond
+    ((not (null (get cfg "arch-val"))) "--arch (use --target wasm32-none)")
+    ((not (null (get cfg "air-file"))) "--air-file")
+    ((not (null (get cfg "file"))) "--file")
+    ((not (null (get cfg "elf-mir"))) "--verify-elf-mir")
+    ((get cfg "self-test") "--self-test")
+    ((get cfg "wasm-fs-self-test") "--wasm-fs-self-test")
+    (t nil)))
+
+;; Build the verifier policy map from parsed CLI `cfg` (`kind` defaults to `obj` for `*.o` paths, else `linked`).
+(def xwf-cfg-policy ((cfg any)) -> any
+  (let* ((path (get cfg "wasm-fs"))
+         (k0 (get cfg "wasm-kind"))
+         (n (len path))
+         (kind (cond ((stringp k0) k0) ((and (fx>= n 2) (equal (sub path (fx- n 2) n) ".o")) "obj") (t "linked"))))
+    (->> (map)
+      (xwf-mput "fp" (not (null (get cfg "allow-fp-simd"))))
+      (xwf-mput "smut" (not (null (get cfg "allow-static-mut"))))
+      (xwf-mput "grow" (not (null (get cfg "allow-wasm-grow"))))
+      (xwf-mput "extc" (get cfg "allow-extern-c"))
+      (xwf-mput "relaxed" (not (null (get cfg "wasm-relaxed-simd"))))
+      (xwf-mput "max-stack" (if (has cfg "max-stack-bytes") (get cfg "max-stack-bytes") -1))
+      (xwf-mput "trap" (get cfg "wasm-trap-import"))
+      (xwf-mput "kind" kind))))
+
+;;; ============================================================================
+;;; Section 3: Limits, Constant Expressions, and Typed ABI Infrastructure Imports
+;;; ============================================================================
+
+;; Decode table/memory limits at `p`: `(vec flags min max next)` (max -1 when absent); rejects shared and 64-bit forms.
+(def- xwf-limits ((b u8-vec) (p i64) (e i64) (mem-p bool) (what str)) -> vec
+  (let ((fl (xwf-byte b p e)))
+    (cond
+      ((not (fx= (fxand fl 2) 0)) (xwf-die (cat "shared/atomic " what " is forbidden (no Wasm threads profile)")))
+      ((not (fx= (fxand fl 4) 0)) (xwf-die (cat "64-bit " what " is forbidden on wasm32")))
+      ((fx> fl 1) (xwf-die (cat "invalid limits flags 0x" (xwf-hex fl) " on " what)))
+      (t
+       (let* ((r1 (xwf-u32 b (fx+ p 1) e))
+              (r2 (if (fx= fl 1) (xwf-u32 b (cdr r1) e) (cons -1 (cdr r1))))
+              (mn (car r1)) (mx (car r2)))
+         (cond
+           ((and mem-p (or (fx> mn 65536) (fx> mx 65536))) (xwf-die (cat what " exceeds 65536 pages")))
+           ((and (fx>= mx 0) (fx< mx mn)) (xwf-die (cat what " maximum is below its minimum")))
+           (t (vec fl mn mx (cdr r2)))))))))
+
+;; Decode a constant expression at `p` ending in `end`: `(vec next opcode value)` under CLI valtype policy.
+(def- xwf-const-expr ((b u8-vec) (p i64) (e i64) (m any) (pol any)) -> vec
+  (let* ((op (xwf-byte b p e))
+         (r (cond
+              ((fx= op 65) (xwf-s32 b (fx+ p 1) e))
+              ((fx= op 66) (cons 0 (xwf-skip-leb b (fx+ p 1) e 0 10)))
+              ((and (fx= op 67) (get pol "fp")) (cons 0 (fx+ p 5)))
+              ((and (fx= op 68) (get pol "fp")) (cons 0 (fx+ p 9)))
+              ((fx= op 35) (xwf-u32 b (fx+ p 1) e))
+              ((and (fx= op 208) (get pol "extc")) (cons (xwf-heaptype b (fx+ p 1) e) (fx+ p 2)))
+              ((and (fx= op 210) (get pol "extc")) (xwf-u32 b (fx+ p 1) e))
+              (t (xwf-die (cat "unsupported constant-expression opcode 0x" (xwf-hex op))))))
+         (nx (cdr r)))
+    (cond
+      ((not (fx= (xwf-byte b nx e) 11)) (xwf-die "constant expression must end with end"))
+      ((and (fx= op 35) (or (fx>= (car r) (xwf-mget m "ngimp")) (cdr (xwf-global m (car r)))))
+       (xwf-die "constant global.get must read an imported immutable global"))
+      ((and (fx= op 210) (fx>= (car r) (xwf-mget m "nfuncs"))) (xwf-die "ref.func index out of range"))
+      ((and (fx= op 210) (fx= (car r) (get m "trap"))) (xwf-die "ref.func of the --wasm-trap-import handler is forbidden"))
+      (t (vec (fx+ nx 1) op (car r))))))
+
+;; Single-byte `ref.null` heap type at `p`: only `funcref` (0x70) or `externref` (0x6f); every other byte (including
+;; the first byte of a multi-byte s33 heap type) fails closed before the decoder advances.
+(def- xwf-heaptype ((b u8-vec) (p i64) (e i64)) -> i64
+  (let ((c (xwf-byte b p e)))
+    (if (or (fx= c 112) (fx= c 111)) c
+      (xwf-die (cat "ref.null heap type 0x" (xwf-hex c) " is not funcref (0x70) or externref (0x6f)")))))
+
+;; Thread-last map update `(put m k v)` for `->>` pipelines.
+(def- xwf-mput ((k str) (v any) (m any)) -> any
+  (put m k v))
+
+;; Integer context field `k` of decoder map `m` (0 when unset).
+(def- xwf-mget ((m any) (k str)) -> i64
+  (let ((v (get m k))) (if (null v) 0 v)))
+
+;; `(valtype . mutable-p)` of global `g` in the full global index space.
+(def- xwf-global ((m any) (g i64)) -> (pair i64 bool)
+  (at (get m "gv") g))
+
+;; Reject anything but a typed ABI infrastructure import or an exactly allowlisted foreign function import.
+(def- xwf-check-import ((md str) (nm str) (kind i64) (a any) (bb any) (m any) (pol any)) -> any
+  (let ((env-p (equal md "env")) (extc (get pol "extc")))
+    (cond
+      ((and env-p (fx= kind 2) (or (equal nm "__linear_memory") (and (equal nm "memory") (equal (get pol "kind") "linked"))))
+       (if (fx>= (xwf-mget m "nmem") 1) (xwf-die "at most one linear memory is permitted")
+         (put (put m "nmem" (fx+ (xwf-mget m "nmem") 1)) "nmimp" (fx+ (xwf-mget m "nmimp") 1))))
+      ((and env-p (equal nm "__stack_pointer") (fx= kind 3))
+       (cond
+         ((equal (get pol "kind") "linked")
+          (xwf-die "linked module imports env.__stack_pointer (a linked module must define its own global-0 stack pointer)"))
+         ((and (fx= a 127) bb (fx< (get m "sp") 0))
+          (put m "sp" (xwf-mget m "ngimp")))
+         (t (xwf-die "env.__stack_pointer must be a single mutable i32 global import"))))
+      ((and env-p (equal nm "__indirect_function_table") (fx= kind 1))
+       (cond ((null extc) (xwf-die "env.__indirect_function_table import requires --allow-extern-c"))
+             ((not (fx= a 112)) (xwf-die "env.__indirect_function_table must be a funcref table"))
+             ((fx>= (xwf-mget m "ntab") 1) (xwf-die "at most one table is permitted"))
+             (t (put m "ntab" (fx+ (xwf-mget m "ntab") 1)))))
+      ((and env-p (fx= kind 0) (equal nm (get pol "trap")))
+       (if (xwf-sig-eq (at (get m "types") a) (vec nil nil))
+         (put m "trap" (xwf-mget m "nfimp"))
+         (xwf-die (cat "trap import env." nm " must have type ()->()"))))
+      ((fx= kind 0) (xwf-check-foreign md nm a m extc))
+      (t (xwf-die (cat "forbidden import " md "." nm " (kind " (str kind) ")"))))))
+
+;; Validate a foreign function import by `(module, name, func kind, full signature)` against `--allow-extern-c`.
+(def- xwf-check-foreign ((md str) (nm str) (ti i64) (m any) (extc any)) -> any
+  (let* ((key (cat md "." nm))
+         (ty (at (get m "types") ti))
+         (want (if (null extc) nil (get extc key))))
+    (cond
+      ((null extc)
+       (xwf-die (cat "unallowlisted foreign import " key " (func " (xwf-sig-disp ty) "); foreign imports require --allow-extern-c "
+                     nm ":" (xwf-sig-disp ty))))
+      ((null want) (xwf-die (cat "foreign import " key " (func " (xwf-sig-disp ty) ") is not in the --allow-extern-c allowlist")))
+      ((not (xwf-sig-eq ty want))
+       (xwf-die (cat "foreign import " key " has signature " (xwf-sig-disp ty) " but --allow-extern-c allows "
+                     (xwf-sig-disp want))))
+      (t (put m "foreign" (put (get m "foreign") (xwf-mget m "nfimp") key))))))
+
+;;; ============================================================================
+;;; Section 4: Known-Section Decoders (Type .. Export, Start, Element, DataCount)
+;;; ============================================================================
+
+;; Decode `n` valtypes at `p` under policy, returning `(reversed-list . next)`.
+(def- xwf-vts ((b u8-vec) (p i64) (e i64) (n i64) (acc list) (pol any) (where str)) -> (pair list i64)
+  (if (fx<= n 0)
+    (cons (reverse acc) p)
+    (xwf-vts b (fx+ p 1) e (fx- n 1) (cons (xwf-vt-gate (xwf-byte b p e) pol where) acc) pol where)))
+
+;; Decode `n` function types (`0x60 params results`, each side capped at 1000 like V8) into a reversed list of
+;; `(vec params results nparams nresults)`, so per-body and per-call arity lookups are O(1).
+(def- xwf-types-loop ((b u8-vec) (p i64) (e i64) (n i64) (acc list) (pol any)) -> (pair list i64)
+  (cond
+    ((fx<= n 0) (cons acc p))
+    ((not (fx= (xwf-byte b p e) 96))
+     (xwf-die "type section entry is not a function type (0x60)"))
+    (t
+     (let* ((pc (xwf-u32 b (fx+ p 1) e))
+            (ps (if (fx> (car pc) 1000) (xwf-die "function type has more than 1000 parameters")
+                  (xwf-vts b (cdr pc) e (car pc) nil pol "function type")))
+            (rc (xwf-u32 b (cdr ps) e))
+            (rs (if (fx> (car rc) 1000) (xwf-die "function type has more than 1000 results")
+                  (xwf-vts b (cdr rc) e (car rc) nil pol "function type"))))
+       (xwf-types-loop b (cdr rs) e (fx- n 1) (cons (vec (car ps) (car rs) (car pc) (car rc)) acc) pol)))))
+
+;; Type section: intern every function type.
+(def- xwf-sec-type ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let* ((c (xwf-count b p e "type section")) (r (xwf-types-loop b (cdr c) e (car c) nil pol)))
+    (xwf-end-at (cdr r) e "type section")
+    (put (put m "types" (apply vec (reverse (car r)))) "ntypes" (car c))))
+
+;; Decode one import descriptor of `kind` at `p`: `(vec next a b)`.
+(def- xwf-import-desc ((b u8-vec) (p i64) (e i64) (kind i64) (m any) (pol any)) -> vec
+  (cond
+    ((fx= kind 0)
+     (let ((r (xwf-u32 b p e)))
+       (if (fx>= (car r) (xwf-mget m "ntypes")) (xwf-die "import type index out of range") (vec (cdr r) (car r) nil))))
+    ((fx= kind 1)
+     (let ((rt (xwf-byte b p e)))
+       (if (not (or (fx= rt 112) (fx= rt 111))) (xwf-die "imported table has a non-reference element type")
+         (let ((l (xwf-limits b (fx+ p 1) e nil "imported table"))) (vec (at l 3) rt l)))))
+    ((fx= kind 2) (let ((l (xwf-limits b p e t "imported memory"))) (vec (at l 3) l nil)))
+    ((fx= kind 3)
+     (let* ((vt (xwf-vt-gate (xwf-byte b p e) pol "imported global")) (mu (xwf-byte b (fx+ p 1) e)))
+       (if (fx> mu 1) (xwf-die "invalid global mutability byte") (vec (fx+ p 2) vt (fx= mu 1)))))
+    (t (xwf-die (cat "forbidden import kind " (str kind) " (tags/exceptions are not supported)")))))
+
+;; Decode `n` imports, enforcing the infrastructure/foreign split and indexing each import space.
+(def- xwf-imports-loop ((b u8-vec) (s str) (p i64) (e i64) (n i64) (m any) (pol any) (seen any)) -> any
+  (if (fx<= n 0)
+    (put m "imp-end" p)
+    (let* ((mr (xwf-name b s p e)) (nr (xwf-name b s (cdr mr) e))
+           (kind (xwf-byte b (cdr nr) e))
+           (d (xwf-import-desc b (fx+ (cdr nr) 1) e kind m pol))
+           (key (cat (car mr) "." (car nr)))
+           (m1 (if (has seen key) (xwf-die (cat "duplicate import " key))
+                 (xwf-check-import (car mr) (car nr) kind (at d 1) (at d 2) m pol)))
+           (m2 (cond
+                 ((fx= kind 0)
+                  (let ((fi (xwf-mget m1 "nfimp")))
+                    (->> m1 (xwf-mput "fty" (cons (at d 1) (get m1 "fty"))) (xwf-mput "nfimp" (fx+ fi 1))
+                      (xwf-mput "nfuncs" (fx+ fi 1)) (xwf-mput "fname" (put (get m1 "fname") fi key))
+                      (xwf-mput "inm" (put (get m1 "inm") (xwf-imp-key 0 fi) (car nr))))))
+                 ((fx= kind 1)
+                  (put (put m1 "ntimp" (fx+ (xwf-mget m1 "ntimp") 1))
+                       "inm" (put (get m1 "inm") (xwf-imp-key 1 (xwf-mget m1 "ntimp")) (car nr))))
+                 ((fx= kind 3)
+                  (->> m1 (xwf-mput "gl" (cons (cons (at d 1) (at d 2)) (get m1 "gl")))
+                    (xwf-mput "ngimp" (fx+ (xwf-mget m1 "ngimp") 1))
+                    (xwf-mput "inm" (put (get m1 "inm") (xwf-imp-key 3 (xwf-mget m1 "ngimp")) (car nr)))))
+                 (t m1))))
+      (xwf-imports-loop b s (at d 0) e (fx- n 1) m2 pol (put seen key t)))))
+
+;; O(1) key of import `idx` within the function (0), table (1), or global (3) import space for the name map `inm`.
+(def- xwf-imp-key ((kind i64) (idx i64)) -> i64
+  (fx+ (fx* kind 4294967296) idx))
+
+;; Import section.
+(def- xwf-sec-import ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let* ((c (xwf-count b p e "import section")) (m1 (xwf-imports-loop b s (cdr c) e (car c) m pol (map))))
+    (xwf-end-at (get m1 "imp-end") e "import section")
+    (xwf-index-globals m1)))
+
+;; Decode `n` function type indices onto the reversed function-type list.
+(def- xwf-funcs-loop ((b u8-vec) (p i64) (e i64) (n i64) (acc list) (nt i64)) -> (pair list i64)
+  (if (fx<= n 0)
+    (cons acc p)
+    (let ((r (xwf-u32 b p e)))
+      (if (fx>= (car r) nt) (xwf-die "function type index out of range")
+        (xwf-funcs-loop b (cdr r) e (fx- n 1) (cons (car r) acc) nt)))))
+
+;; Function section: append defined-function type indices and fix the function index space size.
+(def- xwf-sec-func ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let* ((c (xwf-count b p e "function section"))
+         (r (xwf-funcs-loop b (cdr c) e (car c) (get m "fty") (xwf-mget m "ntypes"))))
+    (xwf-end-at (cdr r) e "function section")
+    (->> m (xwf-mput "fty" (car r)) (xwf-mput "ndef" (car c)) (xwf-mput "nfuncs" (fx+ (xwf-mget m "nfimp") (car c))))))
+
+;; Decode `n` defined table types (funcref only) and count them.
+(def- xwf-tables-loop ((b u8-vec) (p i64) (e i64) (n i64)) -> i64
+  (cond
+    ((fx<= n 0) p)
+    ((not (fx= (xwf-byte b p e) 112))
+     (xwf-die "defined tables must hold funcref"))
+    (t
+     (xwf-tables-loop b (at (xwf-limits b (fx+ p 1) e nil "table") 3) e (fx- n 1)))))
+
+;; Table section: linked modules only, under `--allow-extern-c` (tables exist only for indirect calls), at most one
+;; table across imported and defined tables.
+(def- xwf-sec-table ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let* ((c (xwf-count b p e "table section")) (tot (fx+ (xwf-mget m "ntab") (car c))))
+    (cond
+      ((equal (get pol "kind") "obj")
+       (xwf-die "relocatable object must import env.__indirect_function_table, not define a table"))
+      ((null (get pol "extc")) (xwf-die "table section requires --allow-extern-c (tables exist only for indirect calls)"))
+      ((fx> tot 1) (xwf-die "at most one table is permitted"))
+      (t (progn (xwf-end-at (xwf-tables-loop b (cdr c) e (car c)) e "table section") (put m "ntab" tot))))))
+
+;; Memory section: linked modules only (objects import `env.__linear_memory`), at most one non-shared 32-bit memory.
+(def- xwf-sec-memory ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let* ((c (xwf-count b p e "memory section"))
+         (tot (fx+ (xwf-mget m "nmem") (car c))))
+    (cond
+      ((equal (get pol "kind") "obj") (xwf-die "relocatable object must import env.__linear_memory, not define a memory"))
+      ((fx> tot 1) (xwf-die "at most one linear memory is permitted"))
+      ((fx= (car c) 0) (progn (xwf-end-at (cdr c) e "memory section") m))
+      (t (progn (xwf-end-at (at (xwf-limits b (cdr c) e t "memory") 3) e "memory section") (put m "nmem" tot))))))
+
+;; Decode `n` defined globals; mutable ones need `--allow-static-mut` (except a linked module's global-0 stack pointer,
+;; which must start at a non-negative 16-byte-aligned `i32.const`). In a linked module every other mutable `i32`
+;; global requires global 0 to be the stack pointer, so no SP-shaped global escapes the frame audit.
+(def- xwf-globals-loop ((b u8-vec) (p i64) (e i64) (n i64) (m any) (pol any)) -> any
+  (if (fx<= n 0)
+    (put m "glob-end" p)
+    (let* ((vt (xwf-vt-gate (xwf-byte b p e) pol "global"))
+           (mu (xwf-byte b (fx+ p 1) e))
+           (gi (fx+ (xwf-mget m "ngimp") (xwf-mget m "ndg")))
+           (ce (xwf-const-expr b (fx+ p 2) e m pol))
+           (linked-p (equal (get pol "kind") "linked"))
+           (sp-p (and (fx= mu 1) (fx= gi 0) (fx= vt 127) linked-p)))
+      (cond
+        ((fx> mu 1) (xwf-die "invalid global mutability byte"))
+        ((and sp-p (not (and (fx= (at ce 1) 65) (fx>= (at ce 2) 0) (fx= (fxand (at ce 2) 15) 0))))
+         (xwf-die "linked stack pointer global 0 must start at a non-negative 16-byte-aligned i32.const"))
+        ((and (fx= mu 1) (fx= vt 127) (fx>= gi 1) linked-p (not (fx= (get m "sp") 0)))
+         (xwf-die (cat "mutable i32 global " (str gi) " in a linked module requires global 0 to be the env.__stack_pointer")))
+        ((and (fx= mu 1) (not sp-p) (not (get pol "smut")))
+         (xwf-die (cat "mutable global " (str gi) " requires --allow-static-mut")))
+        ((not (xwf-init-matches vt (at ce 1))) (xwf-die (cat "global " (str gi) " initializer does not match its type")))
+        (t (xwf-globals-loop b (at ce 0) e (fx- n 1)
+             (->> m (xwf-mput "gl" (cons (cons vt (fx= mu 1)) (get m "gl"))) (xwf-mput "ndg" (fx+ (xwf-mget m "ndg") 1))
+               (xwf-mput "sp" (if sp-p 0 (get m "sp"))))
+             pol))))))
+
+;; True when constant-expression opcode `op` can initialize a global of valtype `vt`.
+(def- xwf-init-matches ((vt i64) (op i64)) -> bool
+  (or (fx= op 35)
+      (and (fx= vt 127) (fx= op 65)) (and (fx= vt 126) (fx= op 66))
+      (and (fx= vt 125) (fx= op 67)) (and (fx= vt 124) (fx= op 68))
+      (and (or (fx= vt 112) (fx= vt 111)) (or (fx= op 208) (fx= op 210)))))
+
+;; Global section (imported globals are already indexed in `gv` for constant `global.get`).
+(def- xwf-sec-global ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let* ((c (xwf-count b p e "global section")) (m1 (xwf-globals-loop b (cdr c) e (car c) m pol)))
+    (xwf-end-at (get m1 "glob-end") e "global section")
+    (xwf-index-globals m1)))
+
+;; Rebuild the O(1) global index vector `gv` and `nglobals` from the reversed global list.
+(def- xwf-index-globals ((m any)) -> any
+  (put (put m "gv" (apply vec (reverse (get m "gl")))) "nglobals" (fx+ (xwf-mget m "ngimp") (xwf-mget m "ndg"))))
+
+;; Validate one export of `kind`/`idx` (no tables or tags; mutable globals need `--allow-static-mut`, and the
+;; stack-pointer global is never exported, since a host write would bypass every verified frame).
+(def- xwf-check-export ((nm str) (kind i64) (idx i64) (m any) (pol any)) -> any
+  (cond
+    ((fx= kind 0)
+     (cond
+       ((fx>= idx (xwf-mget m "nfuncs")) (xwf-die (cat "export " nm " function index out of range")))
+       ((fx= idx (get m "trap")) (xwf-die (cat "export " nm " of the --wasm-trap-import handler is forbidden")))
+       ((has (get m "fname") idx) m)
+       (t (put m "fname" (put (get m "fname") idx nm)))))
+    ((fx= kind 1) (xwf-die (cat "exported table " nm " is forbidden (hosts could mutate its slots)")))
+    ((fx= kind 2) (if (fx>= idx (xwf-mget m "nmem")) (xwf-die (cat "export " nm " memory index out of range")) m))
+    ((fx= kind 3)
+     (cond ((fx>= idx (xwf-mget m "nglobals")) (xwf-die (cat "export " nm " global index out of range")))
+           ((fx= idx (get m "sp"))
+            (xwf-die (cat "exported stack-pointer global " nm " is forbidden (even with --allow-static-mut)")))
+           ((and (cdr (xwf-global m idx)) (not (get pol "smut")))
+            (xwf-die (cat "exported mutable global " nm " requires --allow-static-mut")))
+           (t m)))
+    (t (xwf-die (cat "forbidden export kind " (str kind) " for " nm)))))
+
+;; Decode `n` exports with unique names.
+(def- xwf-exports-loop ((b u8-vec) (s str) (p i64) (e i64) (n i64) (m any) (pol any) (seen any)) -> any
+  (if (fx<= n 0)
+    (put m "exp-end" p)
+    (let* ((nr (xwf-name b s p e)) (kind (xwf-byte b (cdr nr) e)) (ir (xwf-u32 b (fx+ (cdr nr) 1) e)))
+      (if (has seen (car nr)) (xwf-die (cat "duplicate export name " (car nr)))
+        (xwf-exports-loop b s (cdr ir) e (fx- n 1) (xwf-check-export (car nr) kind (car ir) m pol) pol
+          (put seen (car nr) t))))))
+
+;; Export section (relocatable objects carry symbols, never exports).
+(def- xwf-sec-export ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (if (equal (get pol "kind") "obj")
+    (xwf-die "relocatable object must not contain an export section")
+    (let* ((c (xwf-count b p e "export section"))
+           (m1 (xwf-exports-loop b s (cdr c) e (car c) m pol (map))))
+      (xwf-end-at (get m1 "exp-end") e "export section")
+      m1)))
+
+;; Start section: a start function runs hidden code at instantiation and is always forbidden.
+(def- xwf-sec-start ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (xwf-die "start function is forbidden (instantiation must not run hidden code)"))
+
+;; Decode `n` element function indices (`expr-p`: `ref.func`/`ref.null` expressions), returning the next offset; the
+;; `--wasm-trap-import` handler never enters a table.
+(def- xwf-elem-items ((b u8-vec) (p i64) (e i64) (n i64) (expr-p bool) (m any) (pol any)) -> i64
+  (cond
+    ((fx<= n 0) p)
+    (expr-p
+     (let ((ce (xwf-const-expr b p e m pol)))
+       (if (or (fx= (at ce 1) 210) (fx= (at ce 1) 208)) (xwf-elem-items b (at ce 0) e (fx- n 1) expr-p m pol)
+         (xwf-die "element expression must be ref.func or ref.null"))))
+    (t
+     (let ((r (xwf-u32 b p e)))
+       (cond
+         ((fx>= (car r) (xwf-mget m "nfuncs")) (xwf-die "element function index out of range"))
+         ((fx= (car r) (get m "trap")) (xwf-die "element segment entry of the --wasm-trap-import handler is forbidden"))
+         (t (xwf-elem-items b (cdr r) e (fx- n 1) expr-p m pol)))))))
+
+;; Decode an active-segment table index and `i32` offset expression: next offset.
+(def- xwf-elem-active ((b u8-vec) (p i64) (e i64) (tbl-p bool) (m any) (pol any)) -> i64
+  (let* ((tr (if tbl-p (xwf-u32 b p e) (cons 0 p)))
+         (ce (xwf-const-expr b (cdr tr) e m pol)))
+    (cond
+      ((fx>= (car tr) (xwf-mget m "ntab")) (xwf-die "element segment table index out of range"))
+      ((not (or (fx= (at ce 1) 65) (fx= (at ce 1) 35))) (xwf-die "element segment offset must be an i32 constant"))
+      (t (at ce 0)))))
+
+;; Decode one element segment of flags `fl` (0..7) at `p`, returning the next offset.
+(def- xwf-elem-seg ((b u8-vec) (p i64) (e i64) (fl i64) (m any) (pol any)) -> i64
+  (let* ((p1 (cond ((or (fx= fl 0) (fx= fl 4)) (xwf-elem-active b p e nil m pol))
+                   ((or (fx= fl 2) (fx= fl 6)) (xwf-elem-active b p e t m pol))
+                   (t p)))
+         (k (if (or (fx= fl 0) (fx= fl 4)) -1 (xwf-byte b p1 e)))
+         (p2 (if (fx< k 0) p1 (fx+ p1 1))))
+    (cond
+      ((fx> fl 7) (xwf-die (cat "invalid element segment flags " (str fl))))
+      ((and (fx< fl 4) (fx>= k 0) (not (fx= k 0))) (xwf-die "element kind must be funcref (0x00)"))
+      ((and (fx>= fl 4) (fx>= k 0) (not (fx= k 112))) (xwf-die "element reftype must be funcref"))
+      (t (let ((c (xwf-u32 b p2 e))) (xwf-elem-items b (cdr c) e (car c) (fx>= fl 4) m pol))))))
+
+;; Decode `n` element segments, returning the next offset.
+(def- xwf-elems-loop ((b u8-vec) (p i64) (e i64) (n i64) (m any) (pol any)) -> i64
+  (if (fx<= n 0)
+    p
+    (let ((fr (xwf-u32 b p e)))
+      (xwf-elems-loop b (xwf-elem-seg b (cdr fr) e (car fr) m pol) e (fx- n 1) m pol))))
+
+;; Element section: internal table segments exist only for indirect calls, so they require `--allow-extern-c`.
+(def- xwf-sec-elem ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let ((c (xwf-count b p e "element section")))
+    (cond
+      ((and (fx> (car c) 0) (null (get pol "extc")))
+       (xwf-die "element segments populate tables for indirect calls and require --allow-extern-c"))
+      (t (let ((m1 (put m "nelem" (car c))))
+           (xwf-end-at (xwf-elems-loop b (cdr c) e (car c) m1 pol) e "element section")
+           m1)))))
+
+;; DataCount section.
+(def- xwf-sec-datacount ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let ((c (xwf-u32 b p e)))
+    (xwf-end-at (cdr c) e "datacount section")
+    (put m "dcount" (car c))))
+
+;;; ============================================================================
+;;; Section 5: O(N) Instruction Decoder (MVP, sign-ext, sat-trunc, bulk memory, reference types, tail calls,
+;;; SIMD128, relaxed SIMD) Producing `(vec op a b)` Records and Relocatable Immediate Sites
+;;; ============================================================================
+
+;; Register the immediate at absolute offset `p` (encoded width `w`, value `v`) as a relocation site of `kind`
+;; (0 func, 1 type, 2 table, 3 global, 4 memarg offset, 5 i32.const), keyed by CODE-payload offset in O(1).
+(def- xwf-site ((sites any) (kind i64) (p i64) (w i64) (v i64) (cx vec)) -> any
+  (xwf-site-mem sites kind p w v 0 nil cx))
+
+;; `xwf-site` recording `(vec kind w v access-bytes write-p)`; memarg sites carry the access width and write flag.
+(def- xwf-site-mem ((sites any) (kind i64) (p i64) (w i64) (v i64) (nb i64) (wr bool) (cx vec)) -> any
+  (if (and (fx>= kind 4) (not (fx= w 5))) sites (put sites (fx- p (at cx 8)) (vec kind w v nb wr))))
+
+;; Check index `v` against bound `n` for the named index space.
+(def- xwf-idx ((v i64) (n i64) (what str)) -> i64
+  (if (and (fx>= v 0) (fx< v n)) v (xwf-die (cat what " index " (str v) " out of range (" (str n) ")"))))
+
+;; Check a branch label against the current control depth `d`.
+(def- xwf-label-ok ((l i64) (d i64)) -> i64
+  (if (fx<= l d) l (xwf-die (cat "branch label " (str l) " exceeds control depth " (str d)))))
+
+;; Decode a block type (`0x40`, a valtype, or type index `t` encoded as `-1 - t`): `(vec code next sites)`. A type
+;; index is a kind-1 relocation site, so an object must cover it with a padded `R_WASM_TYPE_INDEX_LEB`.
+(def- xwf-blocktype ((b u8-vec) (q i64) (e i64) (sites any) (cx vec)) -> vec
+  (let ((c (xwf-byte b q e)))
+    (if (or (fx= c 64) (xwf-vt-p c))
+      (vec c (fx+ q 1) sites)
+      (let ((r (xwf-s32 b q e)))
+        (xwf-idx (car r) (at cx 0) "block type")
+        (vec (fx- -1 (car r)) (cdr r) (xwf-site sites 1 q (fx- (cdr r) q) (car r) cx))))))
+
+;; Natural alignment exponent of scalar load/store opcode `op` (0x28..0x3E).
+(def- xwf-natural-align ((op i64)) -> i64
+  (cond
+    ((or (fx= op 41) (fx= op 43) (fx= op 55) (fx= op 57)) 3)
+    ((or (fx= op 40) (fx= op 42) (fx= op 52) (fx= op 53) (fx= op 54) (fx= op 56) (fx= op 62)) 2)
+    ((or (fx= op 46) (fx= op 47) (fx= op 50) (fx= op 51) (fx= op 59) (fx= op 61)) 1)
+    (t 0)))
+
+;; Decode the memarg (`align`, `offset`) of memory opcode `op` whose access width is `2^nat` bytes (its natural
+;; alignment bound): `(vec next width offset sites record)`, where `record` is `(vec op width offset moff)` and
+;; `moff` is the CODE-payload offset of the memarg offset immediate.
+(def- xwf-memarg ((b u8-vec) (q i64) (e i64) (nat i64) (op i64) (sites any) (cx vec)) -> vec
+  (let* ((ar (xwf-u32 b q e)) (orr (xwf-u32 b (cdr ar) e)) (nb (fxshl 1 nat)))
+    (cond
+      ((fx= (at cx 4) 0) (xwf-die "memory access without a linear memory"))
+      ((fx>= (car ar) 64) (xwf-die "multi-memory memarg is forbidden"))
+      ((fx> (car ar) nat) (xwf-die "memarg alignment exceeds natural alignment"))
+      (t (vec (cdr orr) nb (car orr)
+              (xwf-site-mem sites 4 (cdr ar) (fx- (cdr orr) (cdr ar)) (car orr) nb (xwf-mem-write-p op) cx)
+              (vec op nb (car orr) (fx- (cdr ar) (at cx 8))))))))
+
+;; True for memory opcodes that write linear memory (scalar and SIMD stores, `memory.init/copy/fill`).
+(def- xwf-mem-write-p ((op i64)) -> bool
+  (or (and (fx>= op 54) (fx<= op 62)) (fx= op 131083) (and (fx>= op 131160) (fx<= op 131163))
+      (fx= op 65544) (fx= op 65546) (fx= op 65547)))
+
+;; Operand count of a memory opcode whose first operand is the address: 1 for loads, 2 for stores and SIMD lane
+;; accesses, 3 for `memory.init/copy/fill`, 0 for every other opcode.
+(def- xwf-mem-arity ((op i64)) -> i64
+  (cond
+    ((and (fx>= op 40) (fx<= op 53)) 1)
+    ((and (fx>= op 54) (fx<= op 62)) 2)
+    ((or (and (fx>= op 131072) (fx<= op 131082)) (fx= op 131164) (fx= op 131165)) 1)
+    ((or (fx= op 131083) (and (fx>= op 131156) (fx<= op 131163))) 2)
+    ((or (fx= op 65544) (fx= op 65546) (fx= op 65547)) 3)
+    (t 0)))
+
+;; Decode a `br_table` (labels, default): record the default label in `a`, the maximum label in `b`, and every label
+;; (default included) as a list in slot 3.
+(def- xwf-br-table ((b u8-vec) (q i64) (e i64) (d i64) (sites any)) -> vec
+  (let ((c (xwf-u32 b q e)))
+    (if (fx> (car c) 65536)
+      (xwf-die "br_table too large")
+      (xwf-br-table-loop b (cdr c) e d (car c) 0 sites nil))))
+
+;; Read `n` branch labels plus the default, tracking the maximum and collecting the labels in `ls`.
+(def- xwf-br-table-loop ((b u8-vec) (p i64) (e i64) (d i64) (n i64) (mx i64) (sites any) (ls list)) -> vec
+  (let* ((r (xwf-u32 b p e)) (l (xwf-label-ok (car r) d)) (mx2 (if (fx> l mx) l mx)))
+    (if (fx<= n 0)
+      (vec (cdr r) (vec 14 l mx2 (cons l ls)) sites)
+      (xwf-br-table-loop b (cdr r) e d (fx- n 1) mx2 sites (cons l ls)))))
+
+;; Decode a single-index immediate of site `kind` bounded by `n`: `(vec next (vec op idx 0) sites)`.
+(def- xwf-ins-index ((b u8-vec) (q i64) (e i64) (op i64) (kind i64) (n i64) (what str) (sites any) (cx vec)) -> vec
+  (let ((r (xwf-u32 b q e)))
+    (xwf-idx (car r) n what)
+    (vec (cdr r) (vec op (car r) 0) (if (fx< kind 0) sites (xwf-site sites kind q (fx- (cdr r) q) (car r) cx)))))
+
+;; Decode `call_indirect`/`return_call_indirect` (type index, table index).
+(def- xwf-ins-indirect ((b u8-vec) (q i64) (e i64) (op i64) (sites any) (cx vec)) -> vec
+  (let* ((tr (xwf-u32 b q e)) (br (xwf-u32 b (cdr tr) e)))
+    (xwf-idx (car tr) (at cx 0) "call_indirect type")
+    (xwf-idx (car br) (at cx 3) "call_indirect table")
+    (vec (cdr br) (vec op (car tr) (car br))
+         (xwf-site (xwf-site sites 1 q (fx- (cdr tr) q) (car tr) cx) 2 (cdr tr) (fx- (cdr br) (cdr tr)) (car br) cx))))
+
+;; Require a single zero memory-index byte (MVP `memory.size`/`memory.grow`/bulk memory immediates).
+(def- xwf-zero-mem ((b u8-vec) (q i64) (e i64) (cx vec)) -> i64
+  (cond
+    ((fx= (at cx 4) 0) (xwf-die "memory instruction without a linear memory"))
+    ((not (fx= (xwf-byte b q e) 0)) (xwf-die "multi-memory index is forbidden"))
+    (t (fx+ q 1))))
+
+;; Decode a `0xFC`-prefixed instruction (saturating truncation, bulk memory, table ops) as opcode `0x10000 + sub`.
+(def- xwf-ins-fc ((b u8-vec) (q i64) (e i64) (sites any) (cx vec)) -> vec
+  (let* ((sr (xwf-u32 b q e)) (sub (car sr)) (p (cdr sr)) (op (fx+ 65536 sub)))
+    (cond
+      ((fx<= sub 7) (vec p (vec op 0 0) sites))
+      ((fx= sub 8)
+       (let ((r (xwf-u32 b p e)))
+         (xwf-idx (car r) (at cx 6) "memory.init data")
+         (vec (xwf-zero-mem b (cdr r) e cx) (vec op (car r) 0) sites)))
+      ((fx= sub 9) (xwf-ins-index b p e op -1 (at cx 6) "data.drop data" sites cx))
+      ((fx= sub 10) (vec (xwf-zero-mem b (xwf-zero-mem b p e cx) e cx) (vec op 0 0) sites))
+      ((fx= sub 11) (vec (xwf-zero-mem b p e cx) (vec op 0 0) sites))
+      ((fx= sub 12)
+       (let* ((er (xwf-u32 b p e)) (tr (xwf-u32 b (cdr er) e)))
+         (xwf-idx (car er) (at cx 5) "table.init element")
+         (xwf-idx (car tr) (at cx 3) "table.init table")
+         (vec (cdr tr) (vec op (car er) (car tr)) sites)))
+      ((fx= sub 13) (xwf-ins-index b p e op -1 (at cx 5) "elem.drop element" sites cx))
+      ((fx= sub 14)
+       (let* ((t1 (xwf-u32 b p e)) (t2 (xwf-u32 b (cdr t1) e)))
+         (xwf-idx (car t1) (at cx 3) "table.copy table")
+         (xwf-idx (car t2) (at cx 3) "table.copy table")
+         (vec (cdr t2) (vec op (car t1) (car t2)) sites)))
+      ((and (fx>= sub 15) (fx<= sub 17)) (xwf-ins-index b p e op 2 (at cx 3) "table" sites cx))
+      (t (xwf-die (cat "unsupported 0xFC sub-opcode " (str sub)))))))
+
+;; Natural alignment exponent of a SIMD128 memory sub-opcode.
+(def- xwf-simd-align ((sub i64)) -> i64
+  (cond
+    ((or (fx= sub 0) (fx= sub 11)) 4)
+    ((or (fx<= sub 6) (fx= sub 10) (fx= sub 87) (fx= sub 91) (fx= sub 93)) 3)
+    ((or (fx= sub 9) (fx= sub 86) (fx= sub 90) (fx= sub 92)) 2)
+    ((or (fx= sub 8) (fx= sub 85) (fx= sub 89)) 1)
+    (t 0)))
+
+;; True for the immediate-free Wasm 2.0 SIMD128 sub-opcodes (plus relaxed SIMD 256..275); the gaps 154, 162, 165,
+;; 166, 175, 176, 178..180, 187, 194, 197, 198, 207, 208, 210..212, 226, and 238 are unassigned.
+(def- xwf-simd-plain-p ((s i64)) -> bool
+  (or (and (fx>= s 14) (fx<= s 20)) (and (fx>= s 35) (fx<= s 83)) (and (fx>= s 94) (fx<= s 161) (not (fx= s 154)))
+      (fx= s 163) (fx= s 164) (and (fx>= s 167) (fx<= s 174)) (fx= s 177)
+      (and (fx>= s 181) (fx<= s 193) (not (fx= s 187))) (fx= s 195) (fx= s 196) (and (fx>= s 199) (fx<= s 206))
+      (fx= s 209) (and (fx>= s 213) (fx<= s 255) (not (fx= s 226)) (not (fx= s 238))) (and (fx>= s 256) (fx<= s 275))))
+
+;; Lane count of SIMD extract/replace-lane sub-opcode `sub` (21..34).
+(def- xwf-lane-count ((sub i64)) -> i64
+  (cond ((fx<= sub 23) 16) ((fx<= sub 26) 8) ((fx<= sub 28) 4) ((fx<= sub 30) 2) ((fx<= sub 32) 4) (t 2)))
+
+;; Lane-index byte at `p`, failing closed unless it is below `n`.
+(def- xwf-lane ((b u8-vec) (p i64) (e i64) (n i64)) -> i64
+  (let ((l (xwf-byte b p e)))
+    (if (fx< l n) l (xwf-die (cat "SIMD lane index " (str l) " out of range (" (str n) ")")))))
+
+;; Validate the 16 `i8x16.shuffle` lane bytes at `p..p+16)` (each below 32), returning the next offset.
+(def- xwf-shuffle-lanes ((b u8-vec) (p i64) (e i64) (k i64)) -> i64
+  (if (fx>= k 16) (fx+ p 16) (progn (xwf-lane b (fx+ p k) e 32) (xwf-shuffle-lanes b p e (fx+ k 1)))))
+
+;; Decode a `0xFD`-prefixed SIMD128 / relaxed-SIMD instruction as opcode `0x20000 + sub` against the exact Wasm 2.0
+;; sub-opcode allowlist, checking every lane immediate.
+(def- xwf-ins-fd ((b u8-vec) (q i64) (e i64) (sites any) (cx vec)) -> vec
+  (let* ((sr (xwf-u32 b q e)) (sub (car sr)) (p (cdr sr)) (op (fx+ 131072 sub)))
+    (cond
+      ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93))
+       (let ((ma (xwf-memarg b p e (xwf-simd-align sub) op sites cx))) (vec (at ma 0) (at ma 4) (at ma 3))))
+      ((fx= sub 12) (vec (fx+ p 16) (vec op 0 0) (progn (xwf-byte b (fx+ p 15) e) sites)))
+      ((fx= sub 13) (vec (xwf-shuffle-lanes b p e 0) (vec op 0 0) sites))
+      ((and (fx>= sub 21) (fx<= sub 34)) (vec (fx+ p 1) (vec op (xwf-lane b p e (xwf-lane-count sub)) 0) sites))
+      ((and (fx>= sub 84) (fx<= sub 91))
+       (let* ((al (xwf-simd-align sub)) (ma (xwf-memarg b p e al op sites cx)))
+         (xwf-lane b (at ma 0) e (fxshr 16 al))
+         (vec (fx+ (at ma 0) 1) (at ma 4) (at ma 3))))
+      ((xwf-simd-plain-p sub) (vec p (vec op 0 0) sites))
+      (t (xwf-die (cat "unassigned 0xFD sub-opcode " (str sub)))))))
+
+;; True for opcodes with no immediate (control, parametric, numeric, sign-extension, `ref.is_null`).
+(def- xwf-noimm-p ((op i64)) -> bool
+  (or (fx<= op 1) (fx= op 15) (fx= op 26) (fx= op 27) (and (fx>= op 69) (fx<= op 196)) (fx= op 209)))
+
+;; Decode the immediates of one non-structured instruction `op` whose immediates start at `q`.
+(def- xwf-ins ((b u8-vec) (q i64) (e i64) (op i64) (d i64) (sites any) (cx vec)) -> vec
+  (cond
+    ((xwf-noimm-p op) (vec q (vec op 0 0) sites))
+    ((or (fx= op 12) (fx= op 13))
+     (let ((r (xwf-u32 b q e))) (vec (cdr r) (vec op (xwf-label-ok (car r) d) 0) sites)))
+    ((fx= op 14) (xwf-br-table b q e d sites))
+    ((or (fx= op 16) (fx= op 18) (fx= op 210)) (xwf-ins-index b q e op 0 (at cx 1) "function" sites cx))
+    ((or (fx= op 17) (fx= op 19)) (xwf-ins-indirect b q e op sites cx))
+    ((fx= op 28)
+     (let* ((cr (xwf-u32 b q e)) (vt (xwf-byte b (cdr cr) e)))
+       (cond
+         ((not (fx= (car cr) 1)) (xwf-die "select t arity must be 1"))
+         ((not (xwf-vt-p vt)) (xwf-die (cat "invalid select type 0x" (xwf-hex vt) " (Wasm 2.0 valtypes only)")))
+         (t (vec (fx+ (cdr cr) 1) (vec op vt 0) sites)))))
+    ((and (fx>= op 32) (fx<= op 34)) (xwf-ins-index b q e op -1 (at cx 7) "local" sites cx))
+    ((or (fx= op 35) (fx= op 36)) (xwf-ins-index b q e op 3 (at cx 2) "global" sites cx))
+    ((or (fx= op 37) (fx= op 38)) (xwf-ins-index b q e op 2 (at cx 3) "table" sites cx))
+    ((and (fx>= op 40) (fx<= op 62))
+     (let ((ma (xwf-memarg b q e (xwf-natural-align op) op sites cx))) (vec (at ma 0) (at ma 4) (at ma 3))))
+    ((or (fx= op 63) (fx= op 64)) (vec (xwf-zero-mem b q e cx) (vec op 0 0) sites))
+    ((fx= op 65)
+     (let* ((r (xwf-s32 b q e)) (w (fx- (cdr r) q)))
+       (vec (cdr r) (vec op (car r) (if (fx= w 5) (fx- q (at cx 8)) -1)) (xwf-site sites 5 q w (car r) cx))))
+    ((fx= op 66) (vec (xwf-skip-leb b q e 0 10) (vec op 0 0) sites))
+    ((fx= op 67) (progn (xwf-byte b (fx+ q 3) e) (vec (fx+ q 4) (vec op 0 0) sites)))
+    ((fx= op 68) (progn (xwf-byte b (fx+ q 7) e) (vec (fx+ q 8) (vec op 0 0) sites)))
+    ((fx= op 208) (vec (fx+ q 1) (vec op (xwf-heaptype b q e) 0) sites))
+    ((fx= op 252) (xwf-ins-fc b q e sites cx))
+    ((fx= op 253) (xwf-ins-fd b q e sites cx))
+    ((fx= op 254) (xwf-die "atomic (0xFE) opcode is forbidden (no shared-memory threads profile)"))
+    ((or (and (fx>= op 6) (fx<= op 10)) (fx= op 24) (fx= op 25) (fx= op 31))
+     (xwf-die (cat "exception-handling opcode 0x" (xwf-hex op) " is forbidden")))
+    (t (xwf-die (cat "unsupported opcode 0x" (xwf-hex op))))))
+
+;; Decode one body's instruction stream `b[p..e)` into reversed records, tracking the control stack `ctl`
+;; (`block`/`loop`/`if`/`else` opcodes, depth `d`); the final `end` must land exactly on the body end. `bud` is the
+;; remaining module-wide instruction budget, so decoding stops before the record lists outgrow it.
+(def- xwf-body-loop ((b u8-vec) (p i64) (e i64) (ctl list) (d i64) (acc list) (sites any) (cx vec) (bud i64)) -> (pair list any)
+  (let* ((op (if (fx<= bud 0) (xwf-die "module exceeds the 2000000-instruction verifier cap") (xwf-byte b p e)))
+         (q (fx+ p 1)) (bud2 (fx- bud 1)))
+    (cond
+      ((fx= op 11)
+       (cond
+         ((fx> d 0) (xwf-body-loop b q e (cdr ctl) (fx- d 1) (cons (vec 11 0 0) acc) sites cx bud2))
+         ((fx= q e) (cons (cons (vec 11 0 0) acc) sites))
+         (t (xwf-die "bytes after the final end of a function body"))))
+      ((fx= op 5)
+       (if (and (pairp ctl) (fx= (car ctl) 4))
+         (xwf-body-loop b q e (cons 5 (cdr ctl)) d (cons (vec 5 0 0) acc) sites cx bud2)
+         (xwf-die "else without a matching if")))
+      ((and (fx>= op 2) (fx<= op 4))
+       (let ((bt (xwf-blocktype b q e sites cx)))
+         (if (fx> d 1024) (xwf-die "control nesting exceeds 1024")
+           (xwf-body-loop b (at bt 1) e (cons op ctl) (fx+ d 1) (cons (vec op (at bt 0) 0) acc) (at bt 2) cx bud2))))
+      (t
+       (let ((r (xwf-ins b q e op d sites cx)))
+         (xwf-body-loop b (at r 0) e ctl d (cons (at r 1) acc) (at r 2) cx bud2))))))
+
+;; Decode `n` local declaration runs, gating valtypes and capping the total (parameters included via the initial
+;; `tot`, checked before the base case so zero runs never bypass it) at Wasm's 50,000-local engine limit.
+(def- xwf-locals ((b u8-vec) (p i64) (e i64) (n i64) (tot i64) (pol any)) -> (pair i64 i64)
+  (cond
+    ((fx> tot 50000) (xwf-die "function declares more than 50000 locals"))
+    ((fx<= n 0) (cons tot p))
+    (t
+     (let ((cr (xwf-u32 b p e)))
+       (xwf-vt-gate (xwf-byte b (cdr cr) e) pol "local")
+       (xwf-locals b (fx+ (cdr cr) 1) e (fx- n 1) (fx+ tot (car cr)) pol)))))
+
+;; Static decoding context for one body: `(vec ntypes nfuncs nglobals ntab nmem nelem dcount nlocals code-p0)`.
+(def- xwf-body-cx ((m any) (nlocals i64)) -> vec
+  (vec (xwf-mget m "ntypes") (xwf-mget m "nfuncs") (xwf-mget m "nglobals") (xwf-mget m "ntab") (xwf-mget m "nmem")
+       (xwf-mget m "nelem") (get m "dcount") nlocals (xwf-mget m "code-p0")))
+
+;; Decode `n` function bodies into `(vec fidx insts nparams nlocals)` records (reversed in `bodies`).
+(def- xwf-code-loop ((b u8-vec) (p i64) (e i64) (k i64) (n i64) (m any) (pol any)) -> any
+  (if (fx>= k n)
+    (put m "code-end" p)
+    (let* ((sr (xwf-u32 b p e)) (q (cdr sr)) (be (fx+ q (car sr))))
+      (if (fx> be e)
+        (xwf-die "function body overruns the code section")
+        (let* ((fidx (fx+ (xwf-mget m "nfimp") k))
+               (ty (at (get m "types") (at (get m "ftv") fidx)))
+               (np (at ty 2))
+               (lc (xwf-u32 b q be))
+               (lr (xwf-locals b (cdr lc) be (car lc) np pol))
+               (nl (car lr))
+               (bud (xwf-mget m "ibud"))
+               (br (xwf-body-loop b (cdr lr) be nil 0 nil (get m "sites") (xwf-body-cx m nl) bud))
+               (iv (apply vec (reverse (car br)))))
+          (xwf-code-loop b be e (fx+ k 1) n
+            (->> m (xwf-mput "sites" (cdr br)) (xwf-mput "ibud" (fx- bud (vec-len iv)))
+              (xwf-mput "bodies" (cons (vec fidx iv np nl) (get m "bodies"))))
+            pol))))))
+
+;; Code section: one body per defined function, decoded in O(N).
+(def- xwf-sec-code ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let* ((c (xwf-count b p e "code section"))
+         (m0 (->> m (xwf-mput "code-p0" p) (xwf-mput "code-idx" (get m "sec-idx"))
+               (xwf-mput "ftv" (apply vec (reverse (get m "fty")))))))
+    (if (not (fx= (car c) (xwf-mget m "ndef")))
+      (xwf-die (cat "code section has " (str (car c)) " bodies for " (str (xwf-mget m "ndef")) " defined functions"))
+      (let ((m1 (xwf-code-loop b (cdr c) e 0 (car c) m0 pol)))
+        (xwf-end-at (get m1 "code-end") e "code section")
+        (put m1 "has-code" t)))))
+
+;;; ============================================================================
+;;; Section 6: Data Section and Custom Sections (`linking` v2, `reloc.*`, `target_features`)
+;;; ============================================================================
+
+;; Decode `n` data segments into reversed `(vec flags start end)` records (DATA-payload offsets of the init bytes).
+(def- xwf-datas-loop ((b u8-vec) (p i64) (e i64) (n i64) (m any) (pol any) (acc list)) -> any
+  (if (fx<= n 0)
+    (put (put m "data-end" p) "datas" (apply vec (reverse acc)))
+    (let* ((fr (xwf-u32 b p e)) (fl (car fr))
+           (mr (if (fx= fl 2) (xwf-u32 b (cdr fr) e) (cons 0 (cdr fr))))
+           (ce (if (fx= fl 1) (vec (cdr mr) 65 0) (xwf-const-expr b (cdr mr) e m pol)))
+           (lr (xwf-u32 b (at ce 0) e))
+           (q (cdr lr)) (de (fx+ q (car lr))) (p0 (xwf-mget m "data-p0")))
+      (cond
+        ((fx> fl 2) (xwf-die (cat "invalid data segment flags " (str fl))))
+        ((not (fx= (car mr) 0)) (xwf-die "multi-memory data segment is forbidden"))
+        ((and (not (fx= fl 1)) (fx= (xwf-mget m "nmem") 0)) (xwf-die "active data segment without a linear memory"))
+        ((not (or (fx= (at ce 1) 65) (fx= (at ce 1) 35))) (xwf-die "data segment offset must be an i32 constant"))
+        ((fx> de e) (xwf-die "data segment overruns the data section"))
+        (t (xwf-datas-loop b de e (fx- n 1) m pol (cons (vec fl (fx- q p0) (fx- de p0)) acc)))))))
+
+;; Data section.
+(def- xwf-sec-data ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let* ((c (xwf-count b p e "data section"))
+         (m1 (xwf-datas-loop b (cdr c) e (car c) (put (put m "data-p0" p) "data-idx" (get m "sec-idx")) pol nil)))
+    (xwf-end-at (get m1 "data-end") e "data section")
+    (put m1 "ndata" (car c))))
+
+;; True when target feature `nm` (declared `+`/`=`) is permitted by the CLI policy.
+(def- xwf-feature-ok ((nm str) (pol any)) -> bool
+  (cond
+    ((equal nm "simd128") (get pol "fp"))
+    ((equal nm "relaxed-simd") (get pol "relaxed"))
+    (t (or (equal nm "mutable-globals") (equal nm "sign-ext") (equal nm "multivalue") (equal nm "bulk-memory")
+           (equal nm "bulk-memory-opt") (equal nm "nontrapping-fptoint") (equal nm "call-indirect-overlong")
+           (equal nm "reference-types") (equal nm "extended-const") (equal nm "tail-call")))))
+
+;; Decode `n` `target_features` entries, rejecting used features the CLI policy does not permit.
+(def- xwf-features-loop ((b u8-vec) (s str) (p i64) (e i64) (n i64) (pol any)) -> i64
+  (if (fx<= n 0)
+    p
+    (let* ((pf (xwf-byte b p e)) (nr (xwf-name b s (fx+ p 1) e)))
+      (cond
+        ((not (or (fx= pf 43) (fx= pf 45) (fx= pf 61))) (xwf-die "invalid target_features prefix"))
+        ((and (not (fx= pf 45)) (not (xwf-feature-ok (car nr) pol)))
+         (xwf-die (cat "target feature +" (car nr) " is not permitted by the CLI policy"
+                       (cond ((equal (car nr) "simd128") " (requires --allow-fp-simd)")
+                             ((equal (car nr) "relaxed-simd") " (requires --wasm-feature relaxed-simd)")
+                             (t "")))))
+        (t (xwf-features-loop b s (cdr nr) e (fx- n 1) pol))))))
+
+;; Decode `n` `WASM_SEGMENT_INFO` entries into reversed segment names; flags must be 0 (no TLS, no
+;; `WASM_SEG_FLAG_STRINGS` merging, no retain bits), so every segment keeps plain byte-addressed semantics.
+(def- xwf-seginfo-loop ((b u8-vec) (s str) (p i64) (e i64) (n i64) (acc list)) -> (pair list i64)
+  (if (fx<= n 0)
+    (cons acc p)
+    (let* ((nr (xwf-name b s p e)) (ar (xwf-u32 b (cdr nr) e)) (fr (xwf-u32 b (cdr ar) e)))
+      (cond
+        ((fx> (car ar) 31) (xwf-die "segment alignment exponent out of range"))
+        ((not (fx= (fxand (car fr) 2) 0)) (xwf-die (cat "TLS data segment " (car nr) " is forbidden on wasm32-none")))
+        ((not (fx= (car fr) 0))
+         (xwf-die (cat "data segment " (car nr) " has WASM_SEGMENT_INFO flags 0x" (xwf-hex (car fr)) " (must be 0)")))
+        (t (xwf-seginfo-loop b s (cdr fr) e (fx- n 1) (cons (car nr) acc)))))))
+
+;; Decode one `WASM_SYMBOL_TABLE` entry: `(vec kind flags name idx seg off size next)`.
+(def- xwf-sym ((b u8-vec) (s str) (p i64) (e i64)) -> vec
+  (let* ((kind (xwf-byte b p e)) (fr (xwf-u32 b (fx+ p 1) e)) (fl (car fr)) (q (cdr fr))
+         (undef (not (fx= (fxand fl 16) 0))))
+    (cond
+      ((not (fx= (fxand fl 768) 0)) (xwf-die "TLS/absolute symbols are forbidden"))
+      ((fx> fl 255) (xwf-die "unknown symbol flags"))
+      ((or (fx= kind 0) (fx= kind 2) (fx= kind 5))
+       (let* ((ir (xwf-u32 b q e))
+              (nr (if (or (not undef) (not (fx= (fxand fl 64) 0))) (xwf-name b s (cdr ir) e) (cons nil (cdr ir)))))
+         (vec kind fl (car nr) (car ir) -1 0 0 (cdr nr))))
+      ((fx= kind 1)
+       (let ((nr (xwf-name b s q e)))
+         (if undef
+           (vec kind fl (car nr) -1 -1 0 0 (cdr nr))
+           (let* ((sr (xwf-u32 b (cdr nr) e)) (orr (xwf-u32 b (cdr sr) e)) (zr (xwf-u32 b (cdr orr) e)))
+             (vec kind fl (car nr) -1 (car sr) (car orr) (car zr) (cdr zr))))))
+      ((fx= kind 3) (let ((ir (xwf-u32 b q e))) (vec kind fl nil (car ir) -1 0 0 (cdr ir))))
+      (t (xwf-die (cat "unsupported symbol kind " (str kind)))))))
+
+;; Decode `n` symbols into a reversed list.
+(def- xwf-syms-loop ((b u8-vec) (s str) (p i64) (e i64) (n i64) (acc list)) -> (pair list i64)
+  (if (fx<= n 0)
+    (cons acc p)
+    (let ((sy (xwf-sym b s p e)))
+      (xwf-syms-loop b s (at sy 7) e (fx- n 1) (cons sy acc)))))
+
+;; Decode `linking` v2 subsections; init functions and COMDATs are rejected (hidden constructors / fail closed).
+(def- xwf-linking-loop ((b u8-vec) (s str) (p i64) (e i64) (m any)) -> any
+  (if (fx>= p e)
+    m
+    (let* ((id (xwf-byte b p e)) (sr (xwf-u32 b (fx+ p 1) e)) (q (cdr sr)) (se (fx+ q (car sr))))
+      (if (fx> se e) (xwf-die "linking subsection overruns its section")
+        (let ((c (xwf-count b q se "linking subsection")))
+          (cond
+            ((and (fx= id 5) (not (null (get m "seginfo")))) (xwf-die "duplicate WASM_SEGMENT_INFO subsection"))
+            ((and (fx= id 8) (not (null (get m "syms")))) (xwf-die "duplicate WASM_SYMBOL_TABLE subsection"))
+            ((fx= id 5)
+             (let ((r (xwf-seginfo-loop b s (cdr c) se (car c) nil)))
+               (xwf-end-at (cdr r) se "WASM_SEGMENT_INFO")
+               (xwf-linking-loop b s se e (put m "seginfo" (apply vec (reverse (car r)))))))
+            ((fx= id 8)
+             (let ((r (xwf-syms-loop b s (cdr c) se (car c) nil)))
+               (xwf-end-at (cdr r) se "WASM_SYMBOL_TABLE")
+               (xwf-linking-loop b s se e (put m "syms" (apply vec (reverse (car r)))))))
+            ((fx= id 6) (xwf-die "WASM_INIT_FUNCS constructors are forbidden (hidden start functions)"))
+            (t (xwf-die (cat "unsupported linking subsection " (str id))))))))))
+
+;; Dispatch one custom section by name (`q` = payload start after the name).
+(def- xwf-sec-custom ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
+  (let* ((nr (xwf-name b s p e)) (nm (car nr)) (q (cdr nr)) (obj-p (equal (get pol "kind") "obj")))
+    (cond
+      ((equal nm "linking")
+       (let ((vr (xwf-u32 b q e)))
+         (cond
+           ((not obj-p) (xwf-die "linking section in a module verified as --wasm-kind linked"))
+           ((get m "linking") (xwf-die "duplicate linking section"))
+           ((not (fx= (car vr) 2)) (xwf-die (cat "linking metadata version " (str (car vr)) " (expected 2)")))
+           (t (put (xwf-linking-loop b s (cdr vr) e m) "linking" t)))))
+      ((or (equal nm "reloc.CODE") (equal nm "reloc.DATA"))
+       (if obj-p (put m "relocs" (cons (vec nm q e) (get m "relocs")))
+         (xwf-die (cat nm " section in a module verified as --wasm-kind linked"))))
+      ((equal nm "target_features")
+       (let ((c (xwf-count b q e "target_features")))
+         (xwf-end-at (xwf-features-loop b s (cdr c) e (car c) pol) e "target_features")
+         m))
+      ((or (xwf-str-prefix-p nm "reloc.") (xwf-str-prefix-p nm "dylink"))
+       (xwf-die (cat "unsupported custom section " nm)))
+      (t m))))
+
+;; True when `s` starts with `pfx`.
+(def- xwf-str-prefix-p ((s str) (pfx str)) -> bool
+  (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+;; Dispatch section `id` with payload `b[q..e)`.
+(def- xwf-dispatch-sec ((id i64) (b u8-vec) (s str) (q i64) (e i64) (m any) (pol any)) -> any
+  (case id
+    (0 (xwf-sec-custom b s q e m pol)) (1 (xwf-sec-type b s q e m pol)) (2 (xwf-sec-import b s q e m pol))
+    (3 (xwf-sec-func b s q e m pol)) (4 (xwf-sec-table b s q e m pol)) (5 (xwf-sec-memory b s q e m pol))
+    (6 (xwf-sec-global b s q e m pol)) (7 (xwf-sec-export b s q e m pol)) (8 (xwf-sec-start b s q e m pol))
+    (9 (xwf-sec-elem b s q e m pol)) (10 (xwf-sec-code b s q e m pol)) (11 (xwf-sec-data b s q e m pol))
+    (12 (xwf-sec-datacount b s q e m pol))
+    (else (xwf-die (cat "unsupported section id " (str id))))))
+
+;; Walk every (already envelope-validated) section frame in order, counting section indices for relocations.
+(def- xwf-secs-loop ((b u8-vec) (s str) (p i64) (n i64) (m any) (pol any)) -> any
+  (if (fx>= p n)
+    m
+    (let* ((id (u8-vec-ref b p)) (sr (xwf-u32 b (fx+ p 1) n)) (q (cdr sr)) (e (fx+ q (car sr)))
+           (m1 (xwf-dispatch-sec id b s q e m pol)))
+      (xwf-secs-loop b s e n (put m1 "sec-idx" (fx+ (xwf-mget m1 "sec-idx") 1)) pol))))
+
+;;; ============================================================================
+;;; Section 7: Post-Walk Structure, Linking v2 Symbols, and Static-Data Policy
+;;; ============================================================================
+
+;; Function name for diagnostics (symbol table, import, or export name; else `func#N`).
+(def- xwf-fname ((m any) (f i64)) -> str
+  (let ((nm (get (get m "fname") f))) (if (stringp nm) nm (cat "func#" (str f)))))
+
+;; Cross-section counts that the per-section decoders cannot check on their own.
+(def- xwf-post-structure ((m any) (pol any)) -> any
+  (let ((nd (xwf-mget m "ndef")) (dc (get m "dcount")))
+    (cond
+      ((and (fx> nd 0) (not (get m "has-code"))) (xwf-die "function section without a code section"))
+      ((and (fx>= dc 0) (not (fx= dc (xwf-mget m "ndata")))) (xwf-die "datacount does not match the data section"))
+      ((and (equal (get pol "kind") "obj") (not (get m "linking"))) (xwf-die "relocatable object lacks a linking v2 section"))
+      ((and (equal (get pol "kind") "obj") (null (get m "syms"))) (xwf-die "relocatable object lacks a WASM_SYMBOL_TABLE"))
+      ((fx> (xwf-mget m "nmem") 1) (xwf-die "at most one linear memory is permitted"))
+      ((fx> (xwf-mget m "ntab") 1) (xwf-die "at most one table is permitted"))
+      (t m))))
+
+;; Check that a function/global/table symbol's `UNDEFINED` flag agrees with whether `idx` is imported.
+(def- xwf-sym-index ((idx i64) (n i64) (nimp i64) (undef bool) (what str)) -> i64
+  (cond
+    ((or (fx< idx 0) (fx>= idx n)) (xwf-die (cat what " symbol index " (str idx) " out of range")))
+    ((not (eq undef (fx< idx nimp))) (xwf-die (cat what " symbol " (str idx) " UNDEFINED flag disagrees with its import status")))
+    (t idx)))
+
+;; An undefined function (0) / table (1) / global (3) symbol with an explicit name must name its import exactly, so
+;; the linker can never bind an allowlisted import slot to a differently named definition.
+(def- xwf-undef-name ((sy vec) (space i64) (idx i64) (m any) (what str)) -> i64
+  (let ((nm (at sy 2)) (want (get (get m "inm") (xwf-imp-key space idx))))
+    (if (or (null nm) (equal nm want)) idx
+      (xwf-die (cat "undefined " what " symbol " nm " does not name its import " (str want))))))
+
+;; No symbol may be `BINDING_WEAK` (1): a weak definition can be replaced by another object and a weak import can
+;; silently resolve to null. No symbol may be `WASM_SYM_EXPORTED` (32): exports are the linker's CLI decision. Defined
+;; data symbols must also be `BINDING_LOCAL` (2) or `VISIBILITY_HIDDEN` (4).
+(def- xwf-sym-flags ((sy vec) (undef bool)) -> i64
+  (let* ((kind (at sy 0)) (fl (at sy 1)) (nm (if (stringp (at sy 2)) (at sy 2) (cat "#" (str (at sy 3)))))
+         (what (case kind (0 "function") (1 "data") (2 "global") (3 "section") (else "table"))))
+    (cond
+      ((not (fx= (fxand fl 1) 0)) (xwf-die (cat "weak " what " symbol " nm " is forbidden (weak bindings can be replaced or resolve to null)")))
+      ((not (fx= (fxand fl 32) 0)) (xwf-die (cat "exported " what " symbol " nm " is forbidden (WASM_SYM_EXPORTED)")))
+      ((and (fx= kind 1) (not undef) (fx= (fxand fl 6) 0))
+       (xwf-die (cat "data symbol " nm " must be local (BINDING_LOCAL) or hidden (VISIBILITY_HIDDEN)")))
+      (t fl))))
+
+;; Validate one linking symbol `sy` (flags first) and fold its name facts into `m`.
+(def- xwf-check-sym ((sy vec) (m any) (pol any) (names any)) -> any
+  (let* ((kind (at sy 0)) (fl (at sy 1)) (nm (at sy 2)) (undef (not (fx= (fxand fl 16) 0)))
+         (local-p (not (fx= (fxand fl 2) 0))))
+    (xwf-sym-flags sy undef)
+    (cond
+      ((and (not undef) (not local-p) (stringp nm) (has names nm)) (xwf-die (cat "duplicate global symbol " nm)))
+      ((fx= kind 0)
+       (let ((f (xwf-sym-index (at sy 3) (xwf-mget m "nfuncs") (xwf-mget m "nfimp") undef "function")))
+         (if undef (progn (xwf-undef-name sy 0 f m "function") m) (put m "fname" (put (get m "fname") f nm)))))
+      ((fx= kind 1)
+       (cond
+         (undef
+          (xwf-die (cat "undefined data symbol " nm " is forbidden (--allow-extern-c allowlists function imports only)")))
+         ((fx>= (at sy 4) (xwf-mget m "ndata")) (xwf-die (cat "data symbol " nm " segment out of range")))
+         ((let ((sg (at (get m "datas") (at sy 4))))
+            (fx> (fx+ (at sy 5) (at sy 6)) (fx- (at sg 2) (at sg 1))))
+          (xwf-die (cat "data symbol " nm " extends past its segment")))
+         (t m)))
+      ((fx= kind 2)
+       (let ((g (xwf-sym-index (at sy 3) (xwf-mget m "nglobals") (xwf-mget m "ngimp") undef "global")))
+         (if undef (progn (xwf-undef-name sy 3 g m "global") m) m)))
+      ((fx= kind 3) (if (fx< (at sy 3) (xwf-mget m "sec-idx")) m (xwf-die "section symbol index out of range")))
+      ((null (get pol "extc")) (xwf-die "table symbols require --allow-extern-c"))
+      (t (let ((ti (xwf-sym-index (at sy 3) (xwf-mget m "ntab") (xwf-mget m "ntimp") undef "table")))
+           (if undef (progn (xwf-undef-name sy 1 ti m "table") m) m))))))
+
+;; Validate every linking symbol in O(S) with a hash-indexed global-name set.
+(def- xwf-check-syms ((sv vec) (i i64) (m any) (pol any) (names any)) -> any
+  (if (fx>= i (vec-len sv))
+    m
+    (let* ((sy (at sv i)) (fl (at sy 1)) (nm (at sy 2))
+           (glob-def (and (fx= (fxand fl 18) 0) (stringp nm))))
+      (xwf-check-syms sv (fx+ i 1) (xwf-check-sym sy m pol names) pol (if glob-def (put names nm t) names)))))
+
+;; Object data segments must be named `.rodata.*` by WASM_SEGMENT_INFO unless `--allow-static-mut` is passed.
+(def- xwf-check-data-policy ((m any) (pol any)) -> any
+  (let ((nd (xwf-mget m "ndata")) (si (get m "seginfo")))
+    (cond
+      ((or (fx= nd 0) (not (equal (get pol "kind") "obj"))) m)
+      ((or (null si) (not (fx= (vec-len si) nd))) (xwf-die "every object data segment needs a WASM_SEGMENT_INFO name"))
+      (t (xwf-data-names si 0 nd pol) m))))
+
+;; Object data segments: `.rodata.*` always; `.data.*`, `.bss.*`, `.alien.*` only under `--allow-static-mut`.
+(def- xwf-data-names ((si vec) (i i64) (n i64) (pol any)) -> i64
+  (let ((nm (if (fx< i n) (at si i) "")))
+    (cond
+      ((fx>= i n) n)
+      ((xwf-str-prefix-p nm ".rodata.") (xwf-data-names si (fx+ i 1) n pol))
+      ((not (get pol "smut")) (xwf-die (cat "mutable data segment " nm " requires --allow-static-mut")))
+      ((or (xwf-str-prefix-p nm ".data.") (xwf-str-prefix-p nm ".bss.") (xwf-str-prefix-p nm ".alien."))
+       (xwf-data-names si (fx+ i 1) n pol))
+      (t (xwf-die (cat "data segment " nm " is not a .rodata./.data./.bss./.alien. segment"))))))
+
+;; True when defined data symbol `sy` lives in a `.rodata.*` segment (read-only even under `--allow-static-mut`).
+(def- xwf-rodata-sym-p ((sy vec) (m any)) -> bool
+  (let ((si (get m "seginfo")) (sg (at sy 4)))
+    (and (vecp si) (fx>= sg 0) (fx< sg (vec-len si)) (xwf-str-prefix-p (at si sg) ".rodata."))))
+
+;;; ============================================================================
+;;; Section 8: Per-Function Policy (Opcode Gates, Direct Call Graph, Balanced `env.__stack_pointer` Frames)
+;;; ============================================================================
+
+;; True for FP opcodes (scalar f32/f64 loads, stores, constants, arithmetic, conversions), sat-trunc, all SIMD128,
+;; and hardware `i32.popcnt`/`i64.popcnt` (gated with FP/SIMD like the compiler's `(popcnt x)`).
+(def- xwf-fp-op-p ((op i64)) -> bool
+  (or (fx= op 42) (fx= op 43) (fx= op 56) (fx= op 57) (fx= op 67) (fx= op 68) (fx= op 105) (fx= op 123)
+      (and (fx>= op 91) (fx<= op 102)) (and (fx>= op 139) (fx<= op 166))
+      (and (fx>= op 168) (fx<= op 171)) (and (fx>= op 174) (fx<= op 191))
+      (and (fx>= op 65536) (fx<= op 65543)) (fx>= op 131072)))
+
+;; Spelling of a table-mutation opcode, or nil for any other opcode.
+(def- xwf-table-mut-name ((op i64)) -> any
+  (case op
+    (38 "table.set") (65548 "table.init") (65549 "elem.drop") (65550 "table.copy") (65551 "table.grow")
+    (65553 "table.fill") (else nil)))
+
+;; Fail closed on any opcode the CLI policy does not permit inside function `fnm`.
+(def- xwf-gate-op ((r vec) (pol any) (fnm str)) -> i64
+  (let* ((op (at r 0)) (extc (get pol "extc")) (tm (xwf-table-mut-name op)))
+    (cond
+      ((stringp tm) (xwf-die (cat tm " in " fnm " is forbidden (table mutation)")))
+      ((and (fx= op 17) (null extc)) (xwf-die (cat "call_indirect in " fnm " requires --allow-extern-c")))
+      ((and (fx= op 19) (null extc)) (xwf-die (cat "return_call_indirect in " fnm " requires --allow-extern-c")))
+      ((and (or (fx= op 37) (fx= op 65552) (fx= op 208) (fx= op 209) (fx= op 210)) (null extc))
+       (xwf-die (cat "reference/table instruction 0x" (xwf-hex op) " in " fnm " requires --allow-extern-c")))
+      ((and (fx= op 64) (not (get pol "grow"))) (xwf-die (cat "memory.grow in " fnm " requires --allow-wasm-grow")))
+      ((and (or (fx= op 65544) (fx= op 65545)) (equal (get pol "kind") "obj"))
+       (xwf-die (cat (if (fx= op 65544) "memory.init" "data.drop") " in " fnm " is forbidden in a relocatable object "
+                     "(wasm-ld cannot relocate its data segment index; allowed only in --wasm-kind linked modules)")))
+      ((and (fx>= op 131328) (fx<= op 131347) (not (get pol "relaxed")))
+       (xwf-die (cat "relaxed-SIMD opcode 0xfd " (str (fx- op 131072)) " in " fnm " requires --wasm-feature relaxed-simd")))
+      ((and (xwf-fp-op-p op) (not (get pol "fp")))
+       (xwf-die (cat "FP/SIMD opcode 0x" (xwf-hex op) " in " fnm " requires --allow-fp-simd")))
+      ((fx= op 28) (xwf-vt-gate (at r 1) pol fnm))
+      ((and (fx>= op 2) (fx<= op 4) (xwf-vt-p (at r 1))) (xwf-vt-gate (at r 1) pol fnm))
+      (t 0))))
+
+;; `global.set` to a non-stack-pointer global: it must be mutable and `--allow-static-mut` must be passed.
+(def- xwf-check-gset ((g i64) (m any) (pol any) (fnm str)) -> i64
+  (cond
+    ((not (cdr (xwf-global m g))) (xwf-die (cat "global.set to immutable global " (str g) " in " fnm)))
+    ((not (get pol "smut")) (xwf-die (cat "global.set to mutable global " (str g) " in " fnm " requires --allow-static-mut")))
+    (t g)))
+
+;; Record a direct call or tail call: defined callees become call-graph edges, foreign imports are opaque edges,
+;; and the non-returning `--wasm-trap-import` handler may only be called immediately before `unreachable` (inside a
+;; committed frame only after a verified restore; see `xwf-check-traps`). Its recorded `traps` sites also make the
+;; caller an opaque node of the stack-budget graph (`xwf-audit-body`), but not of the leaf-frame check: the handler
+;; never resumes the caller, while every caller still committed on the shadow stack stays live under it. A defined
+;; `()->()` callee followed by `unreachable` (a `wasm-ld`-resolved `sym:NAME` handler) is always a budgeted edge, but
+;; only other defined calls mark `live-call` (code after the call that an uncommitted leaf frame could still read).
+(def- xwf-scan-call ((sc any) (iv vec) (i i64) (f i64) (op i64) (m any) (fnm str)) -> any
+  (let ((nfi (xwf-mget m "nfimp")) (sc1 (if (fx= op 18) (put sc "rcall" t) sc)))
+    (cond
+      ((fx>= f nfi)
+       (let ((sc2 (put sc1 "edges" (cons (fx- f nfi) (get sc1 "edges")))))
+         (if (xwf-def-trap-call-p iv i m) sc2 (put sc2 "live-call" t))))
+      ((fx= f (get m "trap"))
+       (if (and (fx= op 16) (fx= (xwf-op-at iv (fx+ i 1)) 0)) (put sc1 "traps" (cons i (get sc1 "traps")))
+         (xwf-die (cat "trap import call in " fnm " must be a plain call followed by unreachable"))))
+      (t (put sc1 "opaque" t)))))
+
+;; Fold instruction `i` (at control depth `d`) into the per-function scan map `sc`.
+(def- xwf-scan-op ((sc any) (iv vec) (i i64) (d i64) (m any) (pol any) (fnm str)) -> any
+  (let* ((r (at iv i)) (op (at r 0)) (a (at r 1)) (sp (get m "sp")))
+    (cond
+      ((and (fx= op 35) (fx= a sp)) (put sc "gget" (cons i (get sc "gget"))))
+      ((fx= op 36) (if (fx= a sp) (put sc "gset" (cons i (get sc "gset"))) (progn (xwf-check-gset a m pol fnm) sc)))
+      ((fx= op 15) (put sc "rets" (cons i (get sc "rets"))))
+      ((or (fx= op 12) (fx= op 13)) (if (fx= a d) (put sc "fnbr" t) sc))
+      ((fx= op 14) (if (fx= (at r 2) d) (put sc "fnbr" t) sc))
+      ((or (fx= op 33) (fx= op 34))
+       (let ((lw (get sc "lw"))) (put sc "lw" (put lw a (fx+ 1 (xwf-cnt lw a))))))
+      ((or (fx= op 16) (fx= op 18)) (xwf-scan-call sc iv i a op m fnm))
+      ((or (fx= op 17) (fx= op 19)) (put (if (fx= op 19) (put sc "rcall" t) sc) "opaque" t))
+      ((fx= op 210) (if (fx= a (get m "trap")) (xwf-die (cat "ref.func of the --wasm-trap-import handler in " fnm " is forbidden")) sc))
+      (t sc))))
+
+;; Gate and scan every instruction of one body in O(n), tracking control depth for function-label branches.
+(def- xwf-audit-loop ((iv vec) (i i64) (n i64) (d i64) (m any) (pol any) (fnm str) (sc any)) -> any
+  (if (fx>= i n)
+    sc
+    (let* ((r (at iv i)) (op (at r 0)) (_g (xwf-gate-op r pol fnm))
+           (sc2 (xwf-scan-op sc iv i d m pol fnm)))
+      (xwf-audit-loop iv (fx+ i 1) n (cond ((and (fx>= op 2) (fx<= op 4)) (fx+ d 1)) ((fx= op 11) (fx- d 1)) (t d))
+        m pol fnm sc2))))
+
+;; Opcode of record `i` in `iv`, or -1 out of range.
+(def- xwf-op-at ((iv vec) (i i64)) -> i64
+  (if (and (fx>= i 0) (fx< i (vec-len iv))) (at (at iv i) 0) -1))
+
+;; First immediate of record `i` in `iv`, or -1 out of range.
+(def- xwf-a-at ((iv vec) (i i64)) -> i64
+  (if (and (fx>= i 0) (fx< i (vec-len iv))) (at (at iv i) 1) -1))
+
+;; True when record `i` is `call f; unreachable` for a defined `()->()` function `f`: the shape `wasm-ld` leaves when it
+;; resolves a `--trap-mode sym:NAME` handler import to a definition (`f` stays an audited, budgeted call-graph edge).
+(def- xwf-def-trap-call-p ((iv vec) (i i64) (m any)) -> bool
+  (and (fx= (xwf-op-at iv i) 16) (fx= (xwf-op-at iv (fx+ i 1)) 0) (fx>= (xwf-a-at iv i) (xwf-mget m "nfimp"))
+       (let ((ty (at (get m "types") (at (get m "ftv") (xwf-a-at iv i))))) (and (fx= (at ty 2) 0) (fx= (at ty 3) 0)))))
+
+;; Match a frame prologue starting at `global.get env.__stack_pointer` index `k` (SP global `sp`):
+;; `(vec kind F A L O len aligned-p const-positions)` or nil. kind 1 commits SP (`old - F` with `local.tee L;
+;; global.set sp`, or over-aligned `local.tee O; ...; i32.const -A; i32.and; local.tee L; global.set sp`); kind 2 is a
+;; call-free leaf frame (`local.set L`, never writing SP). `aligned-p` is structural, never inferred from `A`.
+(def- xwf-match-prologue ((iv vec) (k i64) (sp i64)) -> any
+  (let ((o1 (xwf-op-at iv (fx+ k 1))))
+    (cond
+      ((fx= o1 34)
+       (if (and (fx= (xwf-op-at iv (fx+ k 2)) 65) (fx= (xwf-op-at iv (fx+ k 3)) 107) (fx= (xwf-op-at iv (fx+ k 4)) 65)
+                (fx= (xwf-op-at iv (fx+ k 5)) 113) (fx= (xwf-op-at iv (fx+ k 6)) 34) (fx= (xwf-op-at iv (fx+ k 7)) 36)
+                (fx= (xwf-a-at iv (fx+ k 7)) sp))
+         (vec 1 (xwf-a-at iv (fx+ k 2)) (fx- 0 (xwf-a-at iv (fx+ k 4))) (xwf-a-at iv (fx+ k 6)) (xwf-a-at iv (fx+ k 1)) 8 t
+              (list (fx+ k 2) (fx+ k 4)))
+         nil))
+      ((and (fx= o1 65) (fx= (xwf-op-at iv (fx+ k 2)) 107))
+       (let ((o3 (xwf-op-at iv (fx+ k 3))) (f (xwf-a-at iv (fx+ k 1))))
+         (cond
+           ((and (fx= o3 34) (fx= (xwf-op-at iv (fx+ k 4)) 36) (fx= (xwf-a-at iv (fx+ k 4)) sp))
+            (vec 1 f 0 (xwf-a-at iv (fx+ k 3)) -1 5 nil (list (fx+ k 1))))
+           ((fx= o3 33) (vec 2 f 0 (xwf-a-at iv (fx+ k 3)) -1 4 nil (list (fx+ k 1))))
+           ((and (fx= o3 65) (fx= (xwf-op-at iv (fx+ k 4)) 113) (fx= (xwf-op-at iv (fx+ k 5)) 33))
+            (vec 2 f (fx- 0 (xwf-a-at iv (fx+ k 3))) (xwf-a-at iv (fx+ k 5)) -1 6 t (list (fx+ k 1) (fx+ k 3))))
+           (t nil))))
+      (t nil))))
+
+;; True when `iv[i..k)` is straight-line (no structured control, branch, return, call, or trap).
+(def- xwf-straight-prefix-p ((iv vec) (i i64) (k i64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((let ((op (xwf-op-at iv i))) (or (fx= op 0) (and (fx>= op 2) (fx<= op 5)) (and (fx>= op 11) (fx<= op 19))))
+     nil)
+    (t (xwf-straight-prefix-p iv (fx+ i 1) k))))
+
+;; Shadow-stack bytes charged to frame `fr`: `F` plus, for an over-aligned frame, the exact `A - 16` worst-case
+;; padding (`F` and the incoming SP are 16-byte aligned).
+(def- xwf-frame-bytes ((fr vec)) -> i64
+  (fx+ (at fr 1) (if (at fr 6) (fx- (at fr 2) 16) 0)))
+
+;; True when `global.set env.__stack_pointer` at `j` restores frame `fr` (`L + F`, or the saved over-aligned `O`).
+(def- xwf-epilogue-p ((iv vec) (j i64) (fr vec)) -> bool
+  (if (at fr 6)
+    (and (fx= (xwf-op-at iv (fx- j 1)) 32) (fx= (xwf-a-at iv (fx- j 1)) (at fr 4)))
+    (and (fx= (xwf-op-at iv (fx- j 1)) 106) (fx= (xwf-op-at iv (fx- j 2)) 65) (fx= (xwf-a-at iv (fx- j 2)) (at fr 1))
+         (fx= (xwf-op-at iv (fx- j 3)) 32) (fx= (xwf-a-at iv (fx- j 3)) (at fr 3)))))
+
+;; True for a single result push allowed between a restore and its exit (`local.get` or a scalar constant).
+(def- xwf-result-push-p ((op i64)) -> bool
+  (or (fx= op 32) (and (fx>= op 65) (fx<= op 68))))
+
+;; True when the restore at `j` immediately leaves the function: `return`, `unreachable`, the final `end`,
+;; one result push then `return|end`, or `call <trap import | defined ()->() handler>; unreachable`.
+(def- xwf-epilogue-exit-p ((iv vec) (j i64) (m any)) -> bool
+  (let ((o1 (xwf-op-at iv (fx+ j 1))) (last (fx- (vec-len iv) 1)))
+    (or (fx= o1 15) (fx= o1 0) (fx= (fx+ j 1) last)
+        (and (xwf-result-push-p o1) (or (fx= (xwf-op-at iv (fx+ j 2)) 15) (fx= (fx+ j 2) last)))
+        (and (fx= o1 16) (fx= (xwf-a-at iv (fx+ j 1)) (get m "trap")) (fx= (xwf-op-at iv (fx+ j 2)) 0))
+        (xwf-def-trap-call-p iv (fx+ j 1) m))))
+
+;; Validate every non-prologue `global.set env.__stack_pointer` as an exiting epilogue, returning the epilogue set.
+(def- xwf-check-epilogues ((iv vec) (gs list) (pg i64) (fr vec) (m any) (fnm str) (acc any)) -> any
+  (cond
+    ((null gs) acc)
+    ((fx= (car gs) pg) (xwf-check-epilogues iv (cdr gs) pg fr m fnm acc))
+    ((not (xwf-epilogue-p iv (car gs) fr))
+     (xwf-die (cat "arbitrary env.__stack_pointer mutation in " fnm " (global.set is not a verified frame epilogue)")))
+    ((not (xwf-epilogue-exit-p iv (car gs) m))
+     (xwf-die (cat "env.__stack_pointer epilogue in " fnm " does not immediately leave the function")))
+    (t (xwf-check-epilogues iv (cdr gs) pg fr m fnm (put acc (car gs) t)))))
+
+;; True when instruction `i` is directly preceded by a verified restore (optionally through one result push).
+(def- xwf-restored-before-p ((iv vec) (i i64) (epi any)) -> bool
+  (or (has epi (fx- i 1)) (and (xwf-result-push-p (xwf-op-at iv (fx- i 1))) (has epi (fx- i 2)))))
+
+;; Every `return` of a committed frame must follow a verified restore.
+(def- xwf-check-rets ((iv vec) (rets list) (epi any) (fnm str)) -> i64
+  (cond
+    ((null rets) 0)
+    ((xwf-restored-before-p iv (car rets) epi) (xwf-check-rets iv (cdr rets) epi fnm))
+    (t (xwf-die (cat "return in " fnm " leaves the committed stack frame without restoring env.__stack_pointer")))))
+
+;; Every call of the non-returning `--wasm-trap-import` handler inside a committed frame must directly follow a
+;; verified restore (`--trap-mode extern|sym:NAME` emits `restore; call <trap>; unreachable`).
+(def- xwf-check-traps ((traps list) (epi any) (fnm str)) -> i64
+  (cond
+    ((null traps) 0)
+    ((has epi (fx- (car traps) 1)) (xwf-check-traps (cdr traps) epi fnm))
+    (t (xwf-die (cat "trap import call in " fnm " leaves the committed stack frame without restoring env.__stack_pointer")))))
+
+;; Positions of the reachable `unreachable` instructions of body `iv` from record `i`, by structured reachability:
+;; code after `br`, `br_table`, `return`, a tail call, `unreachable`, or a `--wasm-trap-import` call is dead until
+;; an `else` (live when its `if` was) or an `end` that is reached by fall-through, by a live branch to that label
+;; (never for `loop`), or, for an `if` without `else`, by its implicit else arm. Frames are `(vec level kind
+;; entry-live then-live)` (kind 5 once `else` is seen) and `tg` maps a frame level to a live branch targeting it.
+(def- xwf-live-traps ((iv vec) (i i64) (n i64) (live bool) (ctl list) (tg any) (trap i64) (acc list)) -> list
+  (if (fx>= i n)
+    acc
+    (let* ((r (at iv i)) (op (at r 0)) (d (if (pairp ctl) (at (car ctl) 0) 0)) (j (fx+ i 1)))
+      (cond
+        ((fx= op 0) (xwf-live-traps iv j n nil ctl tg trap (if live (cons i acc) acc)))
+        ((and (fx>= op 2) (fx<= op 4))
+         (xwf-live-traps iv j n live (cons (vec (fx+ d 1) op live nil) ctl) (put tg (fx+ d 1) nil) trap acc))
+        ((and (fx= op 5) (pairp ctl))
+         (let ((fr (car ctl))) (xwf-live-traps iv j n (at fr 2) (cons (vec d 5 (at fr 2) live) (cdr ctl)) tg trap acc)))
+        ((and (fx= op 11) (pairp ctl))
+         (let* ((fr (car ctl)) (k (at fr 1))
+                (l2 (or live (and (not (fx= k 3)) (get tg d)) (and (fx= k 4) (at fr 2)) (and (fx= k 5) (at fr 3)))))
+           (xwf-live-traps iv j n (not (not l2)) (cdr ctl) tg trap acc)))
+        ((or (fx= op 12) (fx= op 13))
+         (xwf-live-traps iv j n (and live (fx= op 13)) ctl (if live (put tg (fx- d (at r 1)) t) tg) trap acc))
+        ((fx= op 14) (xwf-live-traps iv j n nil ctl (if live (xwf-mark-labels (at r 3) d tg) tg) trap acc))
+        ((or (fx= op 15) (fx= op 18) (fx= op 19) (and (fx= op 16) (fx= (at r 1) trap)))
+         (xwf-live-traps iv j n nil ctl tg trap acc))
+        (t (xwf-live-traps iv j n live ctl tg trap acc))))))
+
+;; Mark the frame level of every `br_table` label in `ls` (taken at depth `d`) as targeted by a live branch.
+(def- xwf-mark-labels ((ls list) (d i64) (tg any)) -> any
+  (if (null ls) tg (xwf-mark-labels (cdr ls) d (put tg (fx- d (car ls)) t))))
+
+;; Every reachable `unreachable` at positions `us` inside a committed frame must directly follow a verified restore
+;; (`--trap-mode inline` emits `restore; unreachable`), or `restore; call <defined ()->() handler>` (a linked
+;; `--trap-mode sym:NAME`), so a trap never strands a decremented stack pointer.
+(def- xwf-check-units ((iv vec) (us list) (epi any) (m any) (fnm str)) -> i64
+  (cond
+    ((null us) 0)
+    ((or (xwf-restored-before-p iv (car us) epi)
+         (and (has epi (fx- (car us) 2)) (xwf-def-trap-call-p iv (fx- (car us) 1) m)))
+     (xwf-check-units iv (cdr us) epi m fnm))
+    (t (xwf-die (cat "reachable unreachable in " fnm " traps inside the committed stack frame without restoring env.__stack_pointer")))))
+
+;; Integer count for key `k` in map `cm` (0 when absent).
+(def- xwf-cnt ((cm any) (k i64)) -> i64
+  (if (has cm k) (get cm k) 0))
+
+;; Balanced-frame checks for a committed (SP-writing) prologue `fr` at `k`, returning the epilogue set.
+(def- xwf-check-commit ((iv vec) (sc any) (fr vec) (k i64) (fnm str) (m any)) -> any
+  (let* ((pg (fx+ k (fx- (at fr 5) 1))) (lw (get sc "lw")) (n (vec-len iv)) (fin (fx- n 2))
+         (epi (xwf-check-epilogues iv (get sc "gset") pg fr m fnm (map)))
+         (fo (xwf-op-at iv fin)))
+    (cond
+      ((not (and (fx= (xwf-op-at iv pg) 36) (fx= (xwf-a-at iv pg) (get m "sp"))))
+       (xwf-die (cat "stack-pointer prologue of " fnm " does not commit env.__stack_pointer")))
+      ((not (fx= (xwf-cnt lw (at fr 3)) 1)) (xwf-die (cat "stack frame local in " fnm " is rewritten after the prologue")))
+      ((and (at fr 6) (or (fx= (at fr 3) (at fr 4)) (not (fx= (xwf-cnt lw (at fr 4)) 1))))
+       (xwf-die (cat "saved stack pointer local in " fnm " is rewritten after the prologue")))
+      ((get sc "rcall") (xwf-die (cat "tail call inside the committed stack frame of " fnm " is forbidden")))
+      ((get sc "fnbr") (xwf-die (cat "branch to the function label of " fnm " bypasses the env.__stack_pointer epilogue")))
+      ((not (or (fx= fo 0) (fx= fo 15) (xwf-restored-before-p iv (fx+ fin 1) epi)))
+       (xwf-die (cat fnm " can fall off its end without restoring env.__stack_pointer")))
+      (t (progn (xwf-check-rets iv (get sc "rets") epi fnm) (xwf-check-traps (get sc "traps") epi fnm)
+                (xwf-check-units iv (xwf-live-traps iv 0 n t nil (map) (get m "trap") nil) epi m fnm) epi)))))
+
+;; Mark the CODE-payload offsets of the relocatable `i32.const` records at positions `ps` as protected frame
+;; immediates (no relocation may rewrite `F` or `-A`).
+(def- xwf-protect ((iv vec) (ps list) (pr any)) -> any
+  (if (null ps)
+    pr
+    (let ((so (at (at iv (car ps)) 2))) (xwf-protect iv (cdr ps) (if (fx>= so 0) (put pr so t) pr)))))
+
+;; Positions of the `i32.const F` of every `L + F` epilogue in the set `epi` (empty for over-aligned frames).
+(def- xwf-epi-consts ((fr vec) (epi any)) -> list
+  (if (at fr 6) nil (map-fold (lambda (acc j v) (cons (fx- j 2) acc)) nil epi)))
+
+;; Shape checks on a matched prologue `fr`: 16-byte multiple `F` and an exact `-32`/`-64` over-alignment mask.
+(def- xwf-check-frame-shape ((fr vec) (fnm str)) -> i64
+  (cond
+    ((or (fx< (at fr 1) 1) (fx> (at fr 1) 16777216)) (xwf-die (cat "invalid stack frame size in " fnm)))
+    ((not (fx= (fxand (at fr 1) 15) 0))
+     (xwf-die (cat "stack frame size " (str (at fr 1)) " in " fnm " is not a multiple of 16 bytes")))
+    ((and (at fr 6) (not (or (fx= (at fr 2) 32) (fx= (at fr 2) 64))))
+     (xwf-die (cat "over-aligned frame mask in " fnm " must be i32.const -32 or -64")))
+    (t 0)))
+
+;; Verify the single prologue / balanced epilogues of one body: `(vec frame-bytes kind protected)` (kind 0 none,
+;; 1 commit, 2 leaf), folding protected frame-immediate offsets into `pr`.
+(def- xwf-check-frame ((iv vec) (sc any) (m any) (fnm str) (pr any)) -> vec
+  (let ((gg (get sc "gget")) (gs (get sc "gset")))
+    (cond
+      ((null gg)
+       (if (null gs) (vec 0 0 pr)
+         (xwf-die (cat "arbitrary env.__stack_pointer mutation in " fnm " (global.set without a verified prologue)"))))
+      ((pairp (cdr gg)) (xwf-die (cat "multiple env.__stack_pointer reads in " fnm " (one verified prologue allowed)")))
+      (t
+       (let* ((k (car gg)) (fr (xwf-match-prologue iv k (get m "sp"))))
+         (cond
+           ((null fr) (xwf-die (cat "unrecognized env.__stack_pointer access in " fnm " (not a verified frame prologue)")))
+           ((not (xwf-straight-prefix-p iv 0 k)) (xwf-die (cat "stack-pointer prologue of " fnm " is not in its entry straight-line region")))
+           ((and (fx= (at fr 0) 2) (pairp gs))
+            (xwf-die (cat "arbitrary env.__stack_pointer mutation in " fnm " (leaf frame must not write the stack pointer)")))
+           ((and (fx= (at fr 0) 2) (or (get sc "live-call") (get sc "opaque")))
+            (xwf-die (cat "uncommitted leaf frame in " fnm " is live across calls (callees would overwrite it)")))
+           ((fx= (at fr 0) 2)
+            (progn (xwf-check-frame-shape fr fnm) (vec (xwf-frame-bytes fr) 2 (xwf-protect iv (at fr 7) pr))))
+           (t
+            (let ((epi (progn (xwf-check-frame-shape fr fnm) (xwf-check-commit iv sc fr k fnm m))))
+              (vec (xwf-frame-bytes fr) 1 (xwf-protect iv (xwf-epi-consts fr epi) (xwf-protect iv (at fr 7) pr)))))))))))
+
+;; Audit one decoded body `(vec fidx insts nparams nlocals)` with the running stack-pass state `st` (`(vec fd kb lv
+;; acc bud)`: feed map, constant-base map, and merge budget carry across bodies) and protected-offset set `pr`:
+;; `(vec node frame-bytes edges opaque kind st protected)`, where `opaque` covers foreign-import, `call_indirect`, and
+;; imported `--wasm-trap-import` call sites (the handler's own shadow-stack use is unbounded and unknown).
+(def- xwf-audit-body ((bd vec) (m any) (pol any) (st vec) (pr any)) -> vec
+  (let* ((f (at bd 0)) (iv (at bd 1)) (fnm (xwf-fname m f))
+         (sc (xwf-audit-loop iv 0 (vec-len iv) 0 m pol fnm (xwf-mput "lw" (map) (map))))
+         (fb (xwf-check-frame iv sc m fnm pr))
+         (sk (xwf-stk-loop iv 0 nil 0 nil m (vec (at st 0) (at st 1) (map) (map) (at st 4)))))
+    (vec (fx- f (xwf-mget m "nfimp")) (at fb 0) (get sc "edges") (not (and (null (get sc "opaque")) (null (get sc "traps"))))
+         (at fb 1) sk (at fb 2))))
+
+;;; ============================================================================
+;;; Section 8b: O(N) Abstract Operand-Stack Pass Binding Merged `i32.const` Provenance to Every Memory Consumer
+;;; ============================================================================
+
+;; Larger of `a` and `b`.
+(def- xwf-max ((a i64) (b i64)) -> i64
+  (if (fx> a b) a b))
+
+;; True for binary scalar numeric opcodes (`[t t] -> [t]` compares and arithmetic) inside 0x45..0xC4.
+(def- xwf-binop-p ((op i64)) -> bool
+  (or (and (fx>= op 70) (fx<= op 79)) (and (fx>= op 81) (fx<= op 102)) (and (fx>= op 106) (fx<= op 120))
+      (and (fx>= op 124) (fx<= op 138)) (and (fx>= op 146) (fx<= op 152)) (and (fx>= op 160) (fx<= op 166))))
+
+;; Stack effect `(pops . pushes)` of a non-call, non-structured single-byte opcode (pops -1: stack-polymorphic exit).
+(def- xwf-plain-effect ((op i64)) -> (pair i64 i64)
+  (cond
+    ((or (fx= op 0) (fx= op 12) (fx= op 14) (fx= op 15) (fx= op 18) (fx= op 19)) (cons -1 0))
+    ((and (fx>= op 69) (fx<= op 196)) (if (xwf-binop-p op) (cons 2 1) (cons 1 1)))
+    ((or (fx= op 32) (fx= op 35) (fx= op 63) (and (fx>= op 65) (fx<= op 68)) (fx= op 208) (fx= op 210)) (cons 0 1))
+    ((or (fx= op 13) (fx= op 26) (fx= op 33) (fx= op 36)) (cons 1 0))
+    ((or (fx= op 34) (fx= op 37) (and (fx>= op 40) (fx<= op 53)) (fx= op 64) (fx= op 209)) (cons 1 1))
+    ((or (fx= op 38) (and (fx>= op 54) (fx<= op 62))) (cons 2 0))
+    ((or (fx= op 27) (fx= op 28)) (cons 3 1))
+    (t (cons 0 0))))
+
+;; Stack effect of `0xFC` sub-opcode `s`: sat-trunc `[x]->[i]`, `data.drop`/`elem.drop` `[]->[]`, `table.grow`
+;; `[ref i32]->[i32]`, `table.size` `[]->[i32]`, and the bulk memory/table ops `[i32 i32 i32]->[]`.
+(def- xwf-fc-effect ((s i64)) -> (pair i64 i64)
+  (cond ((fx<= s 7) (cons 1 1)) ((or (fx= s 9) (fx= s 13)) (cons 0 0)) ((fx= s 15) (cons 2 1)) ((fx= s 16) (cons 0 1))
+        (t (cons 3 0))))
+
+;; True for unary SIMD128 / relaxed-SIMD sub-opcodes (splats, `not`, `any_true`, abs/neg/rounding, `all_true`,
+;; `bitmask`, pairwise and widening extends, demote/promote, sqrt, and conversions).
+(def- xwf-simd-unary-p ((s i64)) -> bool
+  (or (and (fx>= s 15) (fx<= s 20)) (fx= s 77) (fx= s 83) (and (fx>= s 94) (fx<= s 100)) (and (fx>= s 103) (fx<= s 106))
+      (fx= s 116) (fx= s 117) (fx= s 122) (and (fx>= s 124) (fx<= s 129)) (fx= s 131) (fx= s 132)
+      (and (fx>= s 135) (fx<= s 138)) (fx= s 148) (fx= s 160) (fx= s 161) (fx= s 163) (fx= s 164)
+      (and (fx>= s 167) (fx<= s 170)) (fx= s 192) (fx= s 193) (fx= s 195) (fx= s 196) (and (fx>= s 199) (fx<= s 202))
+      (fx= s 224) (fx= s 225) (fx= s 227) (fx= s 236) (fx= s 237) (fx= s 239) (and (fx>= s 248) (fx<= s 260) (not (fx= s 256)))))
+
+;; Stack effect of `0xFD` sub-opcode `s`: loads, stores and lane stores, `v128.const`, extract/replace lane,
+;; ternary `bitselect`/relaxed `madd`/`laneselect`/`dot_add`, unary ops, and every other (binary) lane op.
+(def- xwf-simd-effect ((s i64)) -> (pair i64 i64)
+  (cond
+    ((or (fx<= s 10) (fx= s 92) (fx= s 93)) (cons 1 1))
+    ((or (fx= s 11) (and (fx>= s 88) (fx<= s 91))) (cons 2 0))
+    ((fx= s 12) (cons 0 1))
+    ((and (fx>= s 21) (fx<= s 34)) (if (or (fx= s 23) (fx= s 26) (and (fx>= s 28) (fx= (fxand s 1) 0))) (cons 2 1) (cons 1 1)))
+    ((or (fx= s 82) (and (fx>= s 261) (fx<= s 268)) (fx= s 275)) (cons 3 1))
+    ((xwf-simd-unary-p s) (cons 1 1))
+    (t (cons 2 1))))
+
+;; Stack effect `(pops . pushes)` of non-structured record `r`; calls read their callee type arity in O(1).
+(def- xwf-effect ((r vec) (m any)) -> (pair i64 i64)
+  (let ((op (at r 0)))
+    (cond
+      ((fx>= op 131072) (xwf-simd-effect (fx- op 131072)))
+      ((fx>= op 65536) (xwf-fc-effect (fx- op 65536)))
+      ((fx= op 16) (let ((ty (at (get m "types") (at (get m "ftv") (at r 1))))) (cons (at ty 2) (at ty 3))))
+      ((fx= op 17) (let ((ty (at (get m "types") (at r 1)))) (cons (fx+ (at ty 2) 1) (at ty 3))))
+      (t (xwf-plain-effect op)))))
+
+;; `(params . results)` of block type code `bt` (`0x40`, a valtype, or `-1 - typeidx`).
+(def- xwf-bt-effect ((bt i64) (m any)) -> (pair i64 i64)
+  (cond ((fx= bt 64) (cons 0 0)) ((fx>= bt 0) (cons 0 1))
+        (t (let ((ty (at (get m "types") (fx- -1 bt)))) (cons (at ty 2) (at ty 3))))))
+
+;; Provenance of one `i32.const v` at padded CODE site `s` (-1 when unpadded): `(vec sites kmin kmax nsites)`, where
+;; `sites` lists the distinct relocatable (5-byte padded) constant sites merged into a value and `kmin`/`kmax` bound
+;; every merged constant.
+(def- xwf-pv-const ((v i64) (s i64)) -> vec
+  (if (fx>= s 0) (vec (list s) v v 1) (vec nil v v 0)))
+
+;; Union of provenances `a` and `b` (nil when untracked): deduplicated sites and the joint value range.
+(def- xwf-pv-or ((a any) (b any)) -> any
+  (cond
+    ((null a) b)
+    ((null b) a)
+    (t (let ((u (xwf-sites-union (at b 0) (at a 0) (at a 3))))
+         (vec (car u) (if (fx< (at a 1) (at b 1)) (at a 1) (at b 1)) (xwf-max (at a 2) (at b 2)) (cdr u))))))
+
+;; Add the sites `xs` missing from `acc` (`n` sites): `(sites . count)`, failing closed past 16 distinct sites so
+;; every merge and every consumer check stays O(1).
+(def- xwf-sites-union ((xs list) (acc list) (n i64)) -> (pair list i64)
+  (cond
+    ((null xs) (cons acc n))
+    ((xwf-memq (car xs) acc) (xwf-sites-union (cdr xs) acc n))
+    ((fx>= n 16) (xwf-die "more than 16 relocatable i32.const addresses merge into one operand (select/block results)"))
+    (t (xwf-sites-union (cdr xs) (cons (car xs) acc) (fx+ n 1)))))
+
+;; Drop tracked entries at or above stack height `nh` (amortized O(1): each entry is dropped once), merging the
+;; provenance of those at heights `lo .. hi`: `(provenance-or-nil . rest)`.
+(def- xwf-trk-take ((trk list) (nh i64) (lo i64) (hi i64) (pv any)) -> (pair any list)
+  (if (and (pairp trk) (fx>= (at (car trk) 0) nh))
+    (let ((e (car trk)))
+      (xwf-trk-take (cdr trk) nh lo hi (if (and (fx>= (at e 0) lo) (fx<= (at e 0) hi)) (xwf-pv-or pv (at e 1)) pv)))
+    (cons pv trk)))
+
+;; Tracked entries strictly below height `nh`.
+(def- xwf-trk-below ((trk list) (nh i64)) -> list
+  (cdr (xwf-trk-take trk nh -1 -1 nil)))
+
+;; Bind the provenance `pv` of the address operand of memory record `r` (`ar` operands) into state `st`: every
+;; relocatable site folds the access `(vec width offset write-p)` into `fd` (bulk destinations `(vec 0 0 t)`), and a
+;; memarg access maps its offset site `moff` to `pv` in `kb`, so each merged origin is checked against each consumer.
+(def- xwf-bind-addr ((r vec) (ar i64) (pv vec) (st vec)) -> vec
+  (let* ((bulk-p (fx= ar 3))
+         (ac (if bulk-p (vec 0 0 t) (vec (at r 1) (at r 2) (xwf-mem-write-p (at r 0))))))
+    (vec (xwf-bind-sites (at pv 0) ac (at st 0)) (if bulk-p (at st 1) (put (at st 1) (at r 3) pv)) (at st 2) (at st 3)
+         (at st 4))))
+
+;; Fold access `ac` into the `fd` record of every site in `ss` (the worst `offset + width`, and any write).
+(def- xwf-bind-sites ((ss list) (ac vec) (fd any)) -> any
+  (if (null ss)
+    fd
+    (let* ((o (get fd (car ss)))
+           (w (if (and (vecp o) (fx>= (fx+ (at o 0) (at o 1)) (fx+ (at ac 0) (at ac 1)))) o ac)))
+      (xwf-bind-sites (cdr ss) ac (put fd (car ss) (vec (at w 0) (at w 1) (or (at ac 2) (and (vecp o) (at o 2)))))))))
+
+;; Merge every tracked value at height `>= max(lo, floor)` of `trk` (top first) into result slot `height - lo` of
+;; the branch provenance of frame level `lvl` in state `st`, charging the module-wide merge budget once per value.
+(def- xwf-carry ((trk list) (lo i64) (floor i64) (lvl i64) (st vec)) -> vec
+  (let ((fl (xwf-max lo floor)))
+    (if (and (pairp trk) (fx>= (at (car trk) 0) fl))
+      (let ((r (xwf-carry-loop trk lo fl (get (at st 3) lvl) (at st 4))))
+        (vec (at st 0) (at st 1) (at st 2) (put (at st 3) lvl (car r)) (cdr r)))
+      st)))
+
+;; Fold the tracked values of `trk` at heights `>= fl` into slot map `am` (slot -> provenance): `(am . budget)`.
+(def- xwf-carry-loop ((trk list) (lo i64) (fl i64) (am any) (bud i64)) -> (pair any i64)
+  (cond
+    ((not (and (pairp trk) (fx>= (at (car trk) 0) fl))) (cons am bud))
+    ((fx<= bud 0) (xwf-die "module exceeds the 4000000-step address-provenance merge budget"))
+    (t (let ((k (fx- (at (car trk) 0) lo)))
+         (xwf-carry-loop (cdr trk) lo fl (put am k (xwf-pv-or (get am k) (at (car trk) 1))) (fx- bud 1))))))
+
+;; Merge the values a branch to label `l` (taken at depth `d`, current frame base `base`, stack height `h`) carries
+;; into its target: a block/`if` frame accumulates its top `results` values, a loop frame with parameters fails
+;; closed on any tracked value (back-edges are not re-iterated), and the function label carries nothing.
+(def- xwf-carry-label ((l i64) (trk list) (h i64) (base i64) (d i64) (st vec)) -> vec
+  (let* ((lvl (fx- d l)) (fr (if (fx> lvl 0) (get (at st 2) lvl) nil)))
+    (cond
+      ((not (vecp fr)) st)
+      ((fx= (at fr 3) 3)
+       (if (and (fx> (at fr 1) 0) (pairp trk) (fx>= (at (car trk) 0) (xwf-max base (fx- h (at fr 1)))))
+         (xwf-die "tracked i32.const value carried into loop parameters by a back-edge (loop-carried addresses are not re-iterated)")
+         st))
+      (t (xwf-carry trk (fx- h (at fr 2)) base lvl st)))))
+
+;; Carry the values of a `br_table` to every label in `ls`.
+(def- xwf-carry-labels ((ls list) (trk list) (h i64) (base i64) (d i64) (st vec)) -> vec
+  (if (null ls) st (xwf-carry-labels (cdr ls) trk h base d (xwf-carry-label (car ls) trk h base d st))))
+
+;; Tracked result entries `(vec (base + k) provenance)` for the ascending result slots `ks` (below `nr`) of slot map
+;; `am`, pushed onto `below` so the highest slot ends on top.
+(def- xwf-trk-results ((ks list) (am any) (base i64) (nr i64) (below list)) -> list
+  (cond
+    ((null ks) below)
+    ((fx>= (car ks) nr) below)
+    (t (xwf-trk-results (cdr ks) am base nr (cons (vec (fx+ base (car ks)) (get am (car ks))) below)))))
+
+;; Stack depth (frame level) of the control stack `ctl` (0 at function level).
+(def- xwf-ctl-depth ((ctl list)) -> i64
+  (if (pairp ctl) (at (car ctl) 4) 0))
+
+;; `end` of frame `fr` (top of `ctl`) at height `h`: the fall-through results (plus, for an `if` without `else`, the
+;; parameters its implicit else arm passes through) join the provenance branches carried to it, and the merged result
+;; slots `base .. base + results - 1` replace everything above `base`.
+(def- xwf-stk-end ((iv vec) (j i64) (trk list) (h i64) (ctl list) (m any) (st vec)) -> vec
+  (let* ((fr (car ctl)) (base (at fr 0)) (nr (at fr 2)) (lvl (at fr 4))
+         (s1 (xwf-carry trk (fx- h nr) base lvl st))
+         (s2 (if (and (fx= (at fr 3) 4) (not (at fr 6))) (xwf-carry (at fr 5) base base lvl s1) s1))
+         (am (get (at s2 3) lvl)))
+    (xwf-stk-loop iv j (xwf-trk-results (map-keys am) am base nr (xwf-trk-below trk base)) (fx+ base nr) (cdr ctl) m s2)))
+
+;; `br`/`br_if`/`br_table` record `r` at height `h`: pop the `br_if`/`br_table` operand, merge the carried values into
+;; every target, then continue (`br_if`) or cut to the frame base (stack-polymorphic `br`/`br_table`).
+(def- xwf-stk-branch ((iv vec) (j i64) (r vec) (trk list) (h i64) (ctl list) (m any) (st vec)) -> vec
+  (let* ((op (at r 0)) (base (if (pairp ctl) (at (car ctl) 0) 0)) (d (xwf-ctl-depth ctl))
+         (h1 (if (fx= op 12) h (xwf-max base (fx- h 1))))
+         (trk1 (if (fx= op 12) trk (xwf-trk-below trk h1)))
+         (st2 (if (fx= op 14) (xwf-carry-labels (at r 3) trk1 h1 base d st) (xwf-carry-label (at r 1) trk1 h1 base d st))))
+    (if (fx= op 13)
+      (xwf-stk-loop iv j trk1 h1 ctl m st2)
+      (xwf-stk-loop iv j (xwf-trk-below trk1 base) base ctl m st2))))
+
+;; Open `block`/`loop`/`if` record `r` at height `h`: frame `(vec base params results op level entry-trk else-p)`
+;; (the `if` operand popped first; `entry-trk` restores the parameters for the `else` arm), indexed by level in `lv`
+;; with a fresh branch-provenance slot map in `acc`.
+(def- xwf-stk-open ((iv vec) (j i64) (r vec) (trk list) (h i64) (ctl list) (m any) (st vec)) -> vec
+  (let* ((op (at r 0)) (base (if (pairp ctl) (at (car ctl) 0) 0)) (be (xwf-bt-effect (at r 1) m))
+         (h1 (if (fx= op 4) (xwf-max base (fx- h 1)) h))
+         (trk1 (if (fx= op 4) (xwf-trk-below trk h1) trk))
+         (lvl (fx+ (xwf-ctl-depth ctl) 1))
+         (fr (vec (xwf-max base (fx- h1 (car be))) (car be) (cdr be) op lvl trk1 nil)))
+    (xwf-stk-loop iv j trk1 h1 (cons fr ctl) m
+      (vec (at st 0) (at st 1) (put (at st 2) lvl fr) (put (at st 3) lvl (map)) (at st 4)))))
+
+;; Abstract operand-stack interpretation of body `iv` from record `i`: `trk` holds the tracked values as `(vec height
+;; provenance)` (top first) over stack height `h`, `ctl` the open frames, and `st` the state `(vec fd kb lv acc bud)`.
+;; Each record pops and pushes by its exact Wasm arity (block params stay in place and reach the `else` arm,
+;; `local.tee` keeps its value, stack-polymorphic exits cut to the frame base); `select` merges its two value
+;; operands, and branch, `else`, and `end` merges carry provenance into block and `if` results, so every
+;; `i32.const` origin is bound to each memory access that pops it as operand 0. Returns the final `st` in O(n).
+(def- xwf-stk-loop ((iv vec) (i i64) (trk list) (h i64) (ctl list) (m any) (st vec)) -> vec
+  (let* ((r (at iv i)) (op (at r 0)) (base (if (pairp ctl) (at (car ctl) 0) 0)) (j (fx+ i 1)))
+    (cond
+      ((and (fx= op 11) (null ctl)) st)
+      ((fx= op 11) (xwf-stk-end iv j trk h ctl m st))
+      ((fx= op 5)
+       (let ((fr (car ctl)))
+         (xwf-stk-loop iv j (at fr 5) (fx+ base (at fr 1))
+           (cons (vec base (at fr 1) (at fr 2) 4 (at fr 4) (at fr 5) t) (cdr ctl)) m (xwf-carry trk (fx- h (at fr 2)) base (at fr 4) st))))
+      ((and (fx>= op 2) (fx<= op 4)) (xwf-stk-open iv j r trk h ctl m st))
+      ((and (fx>= op 12) (fx<= op 14)) (xwf-stk-branch iv j r trk h ctl m st))
+      ((fx= op 34) (xwf-stk-loop iv j trk (if (fx> h base) h (fx+ h 1)) ctl m st))
+      ((fx= op 65) (xwf-stk-loop iv j (cons (vec h (xwf-pv-const (at r 1) (at r 2))) trk) (fx+ h 1) ctl m st))
+      ((or (fx= op 27) (fx= op 28))
+       (let* ((p0 (fx- h 3)) (nh (xwf-max base p0)) (tk (xwf-trk-take trk nh (xwf-max p0 base) (fx+ p0 1) nil)))
+         (xwf-stk-loop iv j (if (null (car tk)) (cdr tk) (cons (vec nh (car tk)) (cdr tk))) (fx+ nh 1) ctl m st)))
+      (t
+       (let* ((ef (xwf-effect r m)) (k (car ef)))
+         (if (fx< k 0)
+           (xwf-stk-loop iv j (xwf-trk-below trk base) base ctl m st)
+           (let* ((p0 (fx- h k)) (nh (xwf-max base p0))
+                  (tk (xwf-trk-take trk nh (if (and (fx> k 0) (fx>= p0 base)) p0 -1) p0 nil))
+                  (ar (xwf-mem-arity op)))
+             (xwf-stk-loop iv j (cdr tk) (fx+ nh (cdr ef)) ctl m
+               (if (and (fx> ar 0) (vecp (car tk))) (xwf-bind-addr r ar (car tk) st) st)))))))))
+
+;;; ============================================================================
+;;; Section 9: O(V + E) Tarjan SCCs, Fail-Closed Recursion Policy, and Shadow-Stack Certificate
+;;; ============================================================================
+
+;; Lower `lo[u]` to `iw` when smaller (back edge to an on-stack node).
+(def- xwf-tj-min ((lo !i64-vec) (u i64) (iw i64)) -> !i64-vec
+  (if (fx< iw (i64-vec-ref lo u)) (i64-vec-set lo u iw) lo))
+
+;; Propagate a finished node's low-link `lo[u]` into its DFS parent (top of `work`).
+(def- xwf-tj-lift ((lo !i64-vec) (work list) (u i64)) -> !i64-vec
+  (if (null work)
+    lo
+    (let* ((p (car (car work))) (lu (i64-vec-ref lo u)))
+      (if (fx< lu (i64-vec-ref lo p)) (i64-vec-set lo p lu) lo))))
+
+;; Iterative Tarjan over adjacency `adj` (`nd` nodes): explicit DFS `work` frames `(node . pending-succs)`, node
+;; stack `stk`, in-place `ix`/`lo`/`cp` (`cp[v] < 0` while on the stack), and `pu >= 0` while popping the SCC rooted
+;; at `pu`. Returns `(vec sccs cp)` with `sccs` in reverse completion order (callers before callees).
+(def- xwf-tj ((adj vec) (nd i64) (v i64) (work list) (stk list) (ix !i64-vec) (lo !i64-vec) (cp !i64-vec)
+              (cnt i64) (nc i64) (sccs list) (pu i64) (mem list)) -> vec
+  (cond
+    ((fx>= pu 0)
+     (let* ((w (car stk)) (mem2 (cons w mem)))
+       (if (fx= w pu)
+         (xwf-tj adj nd v work (cdr stk) ix (xwf-tj-lift lo work pu) (i64-vec-set cp w nc) cnt (fx+ nc 1) (cons mem2 sccs) -1 nil)
+         (xwf-tj adj nd v work (cdr stk) ix lo (i64-vec-set cp w nc) cnt nc sccs pu mem2))))
+    ((null work)
+     (cond
+       ((fx>= v nd) (vec sccs cp))
+       ((fx>= (i64-vec-ref ix v) 0) (xwf-tj adj nd (fx+ v 1) nil stk ix lo cp cnt nc sccs -1 nil))
+       (t (xwf-tj adj nd v (list (cons v (at adj v))) (cons v stk) (i64-vec-set ix v cnt) (i64-vec-set lo v cnt) cp
+            (fx+ cnt 1) nc sccs -1 nil))))
+    (t
+     (let* ((top (car work))
+            (u (car top))
+            (rest (cdr top)))
+       (cond
+         ((pairp rest)
+          (let* ((w (car rest)) (wk (cons (cons u (cdr rest)) (cdr work))) (iw (i64-vec-ref ix w)))
+            (cond
+              ((fx< iw 0)
+               (xwf-tj adj nd v (cons (cons w (at adj w)) wk) (cons w stk) (i64-vec-set ix w cnt) (i64-vec-set lo w cnt) cp
+                 (fx+ cnt 1) nc sccs -1 nil))
+              ((fx< (i64-vec-ref cp w) 0) (xwf-tj adj nd v wk stk ix (xwf-tj-min lo u iw) cp cnt nc sccs -1 nil))
+              (t (xwf-tj adj nd v wk stk ix lo cp cnt nc sccs -1 nil)))))
+         ((fx= (i64-vec-ref lo u) (i64-vec-ref ix u))
+          (xwf-tj adj nd v (cdr work) stk ix lo cp cnt nc sccs u nil))
+         (t
+          (xwf-tj adj nd v (cdr work) stk ix (xwf-tj-lift lo (cdr work) u) cp cnt nc sccs -1 nil)))))))
+
+;; True when SCC `mem` is recursive (more than one member, or a single member calling itself).
+(def- xwf-scc-rec-p ((mem list) (adj vec)) -> bool
+  (or (pairp (cdr mem)) (xwf-memq (car mem) (at adj (car mem)))))
+
+;; True when integer `x` occurs in list `xs`.
+(def- xwf-memq ((x i64) (xs list)) -> bool
+  (cond ((null xs) nil) ((fx= (car xs) x) t) (t (xwf-memq x (cdr xs)))))
+
+;; Comma-joined member names of an SCC for diagnostics only (at most 8 shown, then `, ...`), joined once.
+(def- xwf-scc-names ((mem list) (m any) (k i64) (acc list)) -> str
+  (cond
+    ((null mem) (bytes-concat (reverse acc)))
+    ((fx>= k 8) (bytes-concat (reverse (cons ", ..." acc))))
+    (t (xwf-scc-names (cdr mem) m (fx+ k 1)
+         (cons (xwf-fname m (fx+ (car mem) (xwf-mget m "nfimp"))) (if (fx= k 0) acc (cons ", " acc)))))))
+
+;; Worst-case downstream cost over the out-of-SCC edges of members `mem` (each edge visited once).
+(def- xwf-scc-down ((mem list) (adj vec) (cp i64-vec) (c i64) (cost &i64-vec) (acc i64)) -> i64
+  (if (null mem) acc (xwf-scc-down (cdr mem) adj cp c cost (xwf-edges-max (at adj (car mem)) cp c cost acc))))
+
+;; Maximum `cost[cp[w]]` over successors `ws` outside SCC `c`.
+(def- xwf-edges-max ((ws list) (cp i64-vec) (c i64) (cost &i64-vec) (acc i64)) -> i64
+  (if (null ws)
+    acc
+    (let ((cw (i64-vec-ref cp (car ws))))
+      (xwf-edges-max (cdr ws) cp c cost (if (and (not (fx= cw c)) (fx> (i64-vec-ref cost cw) acc)) (i64-vec-ref cost cw) acc)))))
+
+;; Maximum frame bytes and opaque-edge flag over SCC members: `(maxf . opaque-p)`.
+(def- xwf-scc-frames ((mem list) (fb i64-vec) (op any) (mx i64) (o bool)) -> (pair i64 bool)
+  (if (null mem)
+    (cons mx o)
+    (xwf-scc-frames (cdr mem) fb op (if (fx> (i64-vec-ref fb (car mem)) mx) (i64-vec-ref fb (car mem)) mx)
+      (or o (has op (car mem))))))
+
+;; Process SCCs in completion order (callees first): `cost = max_frame + max_downstream`; fail closed on any recursive
+;; SCC (bounded recursion is unsupported, so no certificate ever covers unguarded recursion), budget overflow, or
+;; opaque edges inside the budget graph.
+(def- xwf-dp ((sccs list) (c i64) (adj vec) (cp i64-vec) (fb i64-vec) (op any) (cost !i64-vec) (bud i64) (mx i64)
+              (m any) (pol any)) -> i64
+  (if (null sccs)
+    mx
+    (let* ((mem (car sccs))
+           (_r (if (xwf-scc-rec-p mem adj)
+                 (xwf-die (cat "unguarded direct recursion through {" (xwf-scc-names mem m 0 nil)
+                               "} is forbidden (bounded recursion is unsupported)"))
+                 0))
+           (fo (xwf-scc-frames mem fb op 0 nil))
+           (down (xwf-scc-down mem adj cp c cost 0))
+           (cc (fx+ (car fo) down)))
+      (cond
+        ((and (fx>= bud 0) (cdr fo))
+         (xwf-die (cat "opaque call edge (foreign import, imported --wasm-trap-import handler, or call_indirect) in the "
+                       "certified stack-budget graph at {"
+                       (xwf-scc-names mem m 0 nil) "}")))
+        ((and (fx>= bud 0) (fx> cc bud))
+         (xwf-die (cat "worst-case linear shadow-stack use " (str cc) " B through {" (xwf-scc-names mem m 0 nil)
+                       "} exceeds --max-stack-bytes " (str bud))))
+        (t (xwf-dp (cdr sccs) (fx+ c 1) adj cp fb op (i64-vec-set cost c cc) bud (if (fx> cc mx) cc mx) m pol))))))
+
+;; Build per-node adjacency, frame bytes, and opaque flags from audited bodies (`(vec node fb edges opaque ...)`).
+(def- xwf-graph ((aud list) (adj !vec) (fb !i64-vec) (op any)) -> vec
+  (if (null aud)
+    (vec adj fb op)
+    (let ((a (car aud)))
+      (xwf-graph (cdr aud) (vec-set adj (at a 0) (at a 2)) (i64-vec-set fb (at a 0) (at a 1))
+        (if (at a 3) (put op (at a 0) t) op)))))
+
+;; Recursion check and shadow-stack certificate over the direct call graph: returns the worst-case bytes under
+;; `--max-stack-bytes` (or -1 when no budget applies).
+(def- xwf-stack-cert ((aud list) (m any) (pol any)) -> i64
+  (let* ((nd (xwf-mget m "ndef"))
+         (g (xwf-graph aud (vec-make nd nil) (i64-vec-make nd 0) (map)))
+         (adj (at g 0)) (fb (at g 1))
+         (tr (xwf-tj adj nd 0 nil nil (i64-vec-make nd -1) (i64-vec-make nd -1) (i64-vec-make nd -1) 0 0 nil -1 nil))
+         (order (reverse (at tr 0)))
+         (bud (get pol "max-stack"))
+         (mx (xwf-dp order 0 adj (at tr 1) fb (at g 2) (i64-vec-make (fx+ nd 1) 0) bud 0 m pol)))
+    (if (fx< bud 0) -1 mx)))
+
+;;; ============================================================================
+;;; Section 10: O(R + S) Hash-Indexed Relocation Validation (`reloc.CODE`, `reloc.DATA`)
+;;; ============================================================================
+
+;; Required site kind for CODE relocation type `ty` (-1 when `ty` is not permitted in CODE).
+(def- xwf-code-site-kind ((ty i64)) -> i64
+  (case ty (0 0) (1 5) (3 4) (4 5) (6 1) (7 3) (20 2) (else -1)))
+
+;; Required symbol kind for relocation type `ty` (-1 for type-index relocations).
+(def- xwf-reloc-sym-kind ((ty i64)) -> i64
+  (case ty ((0 1 2) 0) ((3 4 5) 1) (7 2) (20 5) (else -1)))
+
+;; Linking symbol `x` checked against the kind relocation type `ty` needs.
+(def- xwf-reloc-sym ((m any) (ty i64) (x i64)) -> vec
+  (let ((sv (get m "syms")))
+    (cond
+      ((or (fx< x 0) (fx>= x (vec-len sv))) (xwf-die (cat "relocation symbol index " (str x) " out of range")))
+      ((not (fx= (at (at sv x) 0) (xwf-reloc-sym-kind ty)))
+       (xwf-die (cat "relocation type " (str ty) " references a symbol of the wrong kind")))
+      (t (at sv x)))))
+
+;; Data-symbol addend bound: `0 <= addend` first, then a defined symbol with `addend <= size` (undefined data symbols
+;; are always rejected; `--allow-extern-c` never authorizes them).
+(def- xwf-check-addend ((sy vec) (ad i64) (pol any)) -> i64
+  (cond
+    ((fx< ad 0) (xwf-die (cat "relocation addend " (str ad) " is negative (data symbol " (at sy 2) ")")))
+    ((not (fx= (fxand (at sy 1) 16) 0)) (xwf-die (cat "relocation against undefined data symbol " (at sy 2) " is forbidden")))
+    ((fx> ad (at sy 6))
+     (xwf-die (cat "relocation addend " (str ad) " is outside data symbol " (at sy 2) " (size " (str (at sy 6)) ")")))
+    (t ad)))
+
+;; Bounds and write policy of a relocated memory access against data symbol `sy`: a defined symbol needs
+;; `0 <= addend` and `addend + offset + width <= size`, and no store or bulk write may target a `.rodata.*` symbol
+;; (`offset` is the memarg offset for a relocated `i32.const` base, or the constant base `K` for a relocated memarg).
+(def- xwf-check-access ((sy vec) (ad i64) (off i64) (nb i64) (wr bool) (m any) (pol any)) -> i64
+  (cond
+    ((not (fx= (fxand (at sy 1) 16) 0)) (xwf-check-addend sy ad pol))
+    ((fx> (fx+ (xwf-check-addend sy ad pol) (fx+ off nb)) (at sy 6))
+     (xwf-die (cat "relocated " (str nb) "-byte access at addend " (str ad) " + offset " (str off) " overruns data symbol "
+                   (at sy 2) " (size " (str (at sy 6)) ")")))
+    ((and wr (xwf-rodata-sym-p sy m))
+     (xwf-die (cat "store or bulk write through a relocated address of read-only data symbol " (at sy 2))))
+    (t ad)))
+
+;; `R_WASM_MEMORY_ADDR_LEB` memarg offset at CODE offset `off` (site `site`): when the stack pass bound its address
+;; operand to merged `i32.const` origins (`kbase` provenance `(vec sites kmin kmax n)`), any relocated origin
+;; double-relocates one access and is rejected, and otherwise every origin `K` spans `K + addend .. + width`
+;; (`kmin >= 0`, `kmax` bounded); an untracked address checks `addend + width <= size`. `rel` holds the CODE offsets
+;; relocated so far (every origin precedes its consumer, so its relocation is already in `rel`).
+(def- xwf-memarg-reloc ((sy vec) (ad i64) (site vec) (off i64) (rel any) (m any) (pol any)) -> i64
+  (let* ((kb (get (get m "kbase") off)) (ds (if (vecp kb) (xwf-first-rel (at kb 0) rel) -1)))
+    (cond
+      ((null kb) (xwf-check-access sy ad 0 (at site 3) (at site 4) m pol))
+      ((fx>= ds 0)
+       (xwf-die (cat "relocated i32.const address at CODE offset " (str ds) " and relocated memarg offset at "
+                     (str off) " double-relocate one access")))
+      ((fx< (at kb 1) 0)
+       (xwf-die (cat "negative i32.const base " (str (at kb 1)) " under the relocated memarg offset at CODE offset " (str off))))
+      (t (xwf-check-access sy ad (at kb 2) (at site 3) (at site 4) m pol)))))
+
+;; First site of `ss` already relocated (in `rel`), or -1.
+(def- xwf-first-rel ((ss list) (rel any)) -> i64
+  (cond ((null ss) -1) ((has rel (car ss)) (car ss)) (t (xwf-first-rel (cdr ss) rel))))
+
+;; Validate one CODE relocation at CODE-payload offset `off` against its decoded instruction site, returning the
+;; covered index-site count (1 for index kinds, 0 for memory/table-address kinds). Protected frame immediates and the
+;; `--wasm-trap-import` handler can never be relocated into an address or table slot.
+(def- xwf-code-reloc ((ty i64) (off i64) (x i64) (ad i64) (rel any) (m any) (pol any)) -> i64
+  (let* ((site (get (get m "sites") off)) (want (xwf-code-site-kind ty)))
+    (cond
+      ((fx< want 0)
+       (xwf-die (if (fx= ty 5) "R_WASM_MEMORY_ADDR_I32 is only valid in reloc.DATA"
+                  (cat "relocation type " (str ty) " is not permitted in reloc.CODE"))))
+      ((and (or (fx= ty 1) (fx= ty 20)) (null (get pol "extc")))
+       (xwf-die (cat "table relocation type " (str ty) " requires --allow-extern-c")))
+      ((or (null site) (not (fx= (at site 0) want)) (not (fx= (at site 1) 5)))
+       (xwf-die (cat "relocation type " (str ty) " at CODE offset " (str off) " does not bind a 5-byte padded immediate of the expected kind")))
+      ((has (get m "prot") off)
+       (xwf-die (cat "relocation at CODE offset " (str off) " rewrites a verified env.__stack_pointer frame immediate")))
+      ((fx= ty 6) (if (fx= (at site 2) x) 1 (xwf-die "R_WASM_TYPE_INDEX_LEB disagrees with the encoded type index")))
+      (t
+       (let ((sy (xwf-reloc-sym m ty x)) (fd (get (get m "feeds") off)))
+         (cond
+           ((and (or (fx= ty 0) (fx= ty 7) (fx= ty 20)) (not (fx= (at site 2) (at sy 3))))
+            (xwf-die (cat "relocation at CODE offset " (str off) " disagrees with the encoded index")))
+           ((and (fx= ty 1) (fx= (at sy 3) (get m "trap")))
+            (xwf-die "R_WASM_TABLE_INDEX_SLEB of the --wasm-trap-import handler is forbidden"))
+           ((fx= ty 1) 0)
+           ((fx= ty 3) (progn (xwf-memarg-reloc sy ad site off rel m pol) 0))
+           ((and (fx= ty 4) (vecp fd)) (progn (xwf-check-access sy ad (at fd 1) (at fd 0) (at fd 2) m pol) 0))
+           ((fx= ty 4) (progn (xwf-check-addend sy ad pol) 0))
+           (t 1)))))))
+
+;; Advance the data-segment cursor `di` past segments ending at or before `off` (O(R + S) overall).
+(def- xwf-seg-cursor ((ds vec) (di i64) (off i64)) -> i64
+  (if (and (fx< di (vec-len ds)) (fx<= (at (at ds di) 2) off)) (xwf-seg-cursor ds (fx+ di 1) off) di))
+
+;; Validate one DATA relocation: a 4-byte field fully inside one segment's init bytes.
+(def- xwf-data-reloc ((ty i64) (off i64) (x i64) (ad i64) (di i64) (m any) (pol any)) -> i64
+  (let ((ds (get m "datas")))
+    (cond
+      ((fx= ty 4) (xwf-die "R_WASM_MEMORY_ADDR_SLEB is only valid in reloc.CODE"))
+      ((not (or (fx= ty 5) (fx= ty 2))) (xwf-die (cat "relocation type " (str ty) " is not permitted in reloc.DATA")))
+      ((and (fx= ty 2) (null (get pol "extc"))) (xwf-die "R_WASM_TABLE_INDEX_I32 requires --allow-extern-c"))
+      ((or (fx>= di (vec-len ds)) (fx< off (at (at ds di) 1)) (fx> (fx+ off 4) (at (at ds di) 2)))
+       (xwf-die (cat "reloc.DATA offset " (str off) " is not inside a data segment's init bytes")))
+      (t
+       (let ((sy (xwf-reloc-sym m ty x)))
+         (cond
+           ((and (fx= ty 2) (fx= (at sy 3) (get m "trap")))
+            (xwf-die "R_WASM_TABLE_INDEX_I32 of the --wasm-trap-import handler is forbidden"))
+           ((fx= ty 2) 0)
+           (t (progn (xwf-check-addend sy ad pol) 0))))))))
+
+;; Decode and validate `n` relocation entries in strictly increasing, non-overlapping offset order, collecting the
+;; CODE offsets relocated so far in `rel`: `(vec next covered)`.
+(def- xwf-reloc-loop ((b u8-vec) (p i64) (e i64) (n i64) (code-p bool) (prev i64) (di i64) (cov i64) (rel any) (m any)
+                      (pol any)) -> vec
+  (if (fx<= n 0)
+    (vec p cov)
+    (let* ((ty (xwf-byte b p e))
+           (orr (xwf-u32 b (fx+ p 1) e))
+           (xr (xwf-u32 b (cdr orr) e))
+           (ar (if (or (fx= ty 3) (fx= ty 4) (fx= ty 5)) (xwf-s32 b (cdr xr) e) (cons 0 (cdr xr))))
+           (off (car orr))
+           (w (if (or (fx= ty 2) (fx= ty 5)) 4 5)))
+      (cond
+        ((fx< off prev)
+         (xwf-die "relocations are not in strictly increasing, non-overlapping offset order"))
+        (code-p
+         (let ((c (xwf-code-reloc ty off (car xr) (car ar) rel m pol)))
+           (xwf-reloc-loop b (cdr ar) e (fx- n 1) code-p (fx+ off w) di (fx+ cov c) (put rel off t) m pol)))
+        (t
+         (let ((d2 (xwf-seg-cursor (get m "datas") di off)))
+           (xwf-data-reloc ty off (car xr) (car ar) d2 m pol)
+           (xwf-reloc-loop b (cdr ar) e (fx- n 1) code-p (fx+ off w) d2 cov rel m pol)))))))
+
+;; Validate every stored relocation section, returning `m` with the covered index-site count in `covered`.
+(def- xwf-check-relocs ((b u8-vec) (rs list) (m any) (pol any) (seen any)) -> any
+  (if (null rs)
+    m
+    (let* ((r (car rs)) (code-p (equal (at r 0) "reloc.CODE")) (q (at r 1)) (e (at r 2))
+           (sr (xwf-u32 b q e)) (cr (xwf-count b (cdr sr) e (at r 0)))
+           (want (if code-p (get m "code-idx") (get m "data-idx"))))
+      (cond
+        ((has seen (at r 0)) (xwf-die (cat "duplicate " (at r 0) " section")))
+        ((not (fx= (car sr) want)) (xwf-die (cat (at r 0) " targets section " (str (car sr)) " (expected " (str want) ")")))
+        (t
+         (let ((lr (xwf-reloc-loop b (cdr cr) e (car cr) code-p 0 0 0 (map) m pol)))
+           (xwf-end-at (at lr 0) e (at r 0))
+           (xwf-check-relocs b (cdr rs) (put m "covered" (fx+ (xwf-mget m "covered") (at lr 1))) pol
+             (put seen (at r 0) t))))))))
+
+;; Count CODE sites of index kinds (call/ref.func, type, table, global) that a relocatable object must relocate.
+(def- xwf-need-cover ((m any)) -> i64
+  (map-fold (lambda (acc k v) (if (fx<= (at v 0) 3) (fx+ acc 1) acc)) 0 (get m "sites")))
+
+;;; ============================================================================
+;;; Section 11: Verification Entry Points and `--verify-wasm-fs` Mode
+;;; ============================================================================
+
+;; Fresh decoder context.
+(def- xwf-init-ctx () -> any
+  (->> (map)
+    (xwf-mput "sp" -1) (xwf-mput "trap" -1) (xwf-mput "dcount" -1) (xwf-mput "foreign" (map)) (xwf-mput "fname" (map))
+    (xwf-mput "inm" (map)) (xwf-mput "sites" (map)) (xwf-mput "gl" nil) (xwf-mput "gv" (vec)) (xwf-mput "fty" nil)
+    (xwf-mput "ibud" 2000000) (xwf-mput "bodies" nil) (xwf-mput "relocs" nil) (xwf-mput "datas" (vec)) (xwf-mput "types" (vec)) (xwf-mput "data-idx" -1) (xwf-mput "code-idx" -1)))
+
+;; Audit every decoded body (O(N) total): `(vec audited-bodies feeds protected kbase commits leaves)`, where `feeds`
+;; maps relocatable `i32.const` sites to the worst access they address, `protected` holds frame-immediate CODE
+;; offsets, `kbase` maps memarg offset sites to the merged `i32.const` base provenance, and the committed and leaf
+;; frame counts accumulate in the same pass.
+(def- xwf-audit-all ((bodies list) (m any) (pol any) (acc list) (st vec) (pr any) (nc i64) (nl i64)) -> vec
+  (if (null bodies)
+    (vec acc (at st 0) pr (at st 1) nc nl)
+    (let* ((a (xwf-audit-body (car bodies) m pol st pr)) (k (at a 4)))
+      (xwf-audit-all (cdr bodies) m pol (cons a acc) (at a 5) (at a 6) (if (fx= k 1) (fx+ nc 1) nc) (if (fx= k 2) (fx+ nl 1) nl)))))
+
+;; Full pipeline over decoded context `m`: symbols, data policy, bodies, relocations, recursion, and stack budget.
+(def- xwf-post ((b u8-vec) (m0 any) (pol any)) -> str
+  (let* ((obj-p (equal (get pol "kind") "obj"))
+         (m1 (xwf-post-structure m0 pol))
+         (m2 (if obj-p (xwf-check-syms (get m1 "syms") 0 m1 pol (map)) m1))
+         (m3 (xwf-check-data-policy m2 pol))
+         (av (xwf-audit-all (get m3 "bodies") m3 pol nil (vec (map) (map) nil nil 4000000) (map) 0 0))
+         (aud (at av 0))
+         (m3b (->> m3 (xwf-mput "feeds" (at av 1)) (xwf-mput "prot" (at av 2)) (xwf-mput "kbase" (at av 3))))
+         (m4 (if obj-p (xwf-check-relocs b (reverse (get m3b "relocs")) m3b pol (map)) m3b))
+         (need (if obj-p (xwf-need-cover m4) 0))
+         (_cov (if (and obj-p (not (fx= need (xwf-mget m4 "covered"))))
+                 (xwf-die (cat (str (fx- need (xwf-mget m4 "covered")))
+                               " call/global/type/table immediates in the object lack relocations"))
+                 0))
+         (stk (xwf-stack-cert aud m4 pol)))
+    (cat "wasm32-none " (get pol "kind") " verified: funcs=" (str (xwf-mget m4 "ndef"))
+         " imports=" (str (fx+ (xwf-mget m4 "nfimp") (fx+ (xwf-mget m4 "ngimp") (fx+ (xwf-mget m4 "ntimp") (xwf-mget m4 "nmimp")))))
+         " foreign=" (str (map-len (get m4 "foreign"))) " relocs=" (str (xwf-mget m4 "covered"))
+         " frames(commit/leaf)=" (str (at av 4)) "/" (str (at av 5))
+         (if (fx>= stk 0) (cat " shadow-stack<=" (str stk) "B") ""))))
+
+;; Decode and audit module bytes `s` under `pol`, aborting through `xwf-die` on the first violation. The size cap
+;; and header length are checked before any buffer is allocated.
+(def- xwf-verify-core ((s str) (pol any)) -> str
+  (let ((n (len s)))
+    (cond
+      ((fx> n 67108864) (xwf-die "module exceeds the 64 MiB verifier cap"))
+      ((fx< n 8) (xwf-die "module is shorter than the 8-byte WebAssembly header"))
+      (t (xwf-verify-buf s n (xwf-to-u8 s 0 n (u8-vec-make n 0)) pol)))))
+
+;; Envelope-check and decode the `n`-byte module copy `b` of `s`.
+(def- xwf-verify-buf ((s str) (n i64) (b u8-vec) (pol any)) -> str
+  (cond
+    ((not (wc/wasm-header-valid? b)) (xwf-die "invalid WebAssembly magic/version"))
+    ((not (wc/wasm-module-envelope-valid? b nil))
+     (xwf-die "malformed section framing (lib/wasm_checked envelope: ids, order, LEB128 sizes, custom names)"))
+    (t (xwf-post b (xwf-secs-loop b s 8 n (xwf-init-ctx) pol) pol))))
+
+;; Verify Wasm32 module bytes `s` under CLI policy `pol`: `(cons ok-p message)`.
+(def xwf-verify-bytes ((s str) (pol any)) -> (pair bool str) !try
+  (let ((r (xa-try (lambda () -> str (xwf-verify-core s pol)))))
+    (if (and (vecp r) (eq (at r 0) 'ok))
+      (cons t (at r 1))
+      (cons nil (let ((e (if (vecp r) (at r 1) r))) (if (stringp e) e (str e)))))))
+
+;; Size in bytes of regular file `path` from `sys-stat`, or -1 when it is missing or not a regular file.
+(def- xwf-file-size ((path str)) -> i64 (!fs-ro !try)
+  (let* ((sr (xa-try (lambda () (sys-stat path))))
+         (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
+    (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)) (nth 0 st) -1)))
+
+;; `--verify-wasm-fs <file>` mode: stat the module (64 MiB cap before reading), apply CLI policy, and print the verdict.
+(def xwf-run-mode ((cfg any) (t0 any)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((path (get cfg "wasm-fs")) (sz (xwf-file-size path)))
+    (cond
+      ((fx< sz 0) (xav-err (cat "Wasm32 module not found: " path)))
+      ((fx> sz 67108864) (xav-err (cat path ": wasm-fs: module exceeds the 64 MiB verifier cap")))
+      (t
+       (let ((rf (xa-try (lambda () -> str (read-file path)))))
+         (if (not (and (vecp rf) (eq (at rf 0) 'ok)))
+           (xav-err (cat "cannot read " path))
+           (let ((r (xwf-verify-bytes (at rf 1) (xwf-cfg-policy cfg))))
+             (xav-finish nil t0 (car r) (cat path ": " (cdr r))))))))))
+
+;; Print the `--verify-wasm-fs` mode and Wasm32 CLI policy flag help lines.
+(def xwf-print-help () -> i64 !io
+  (progn
+    (print "  --verify-wasm-fs <f> Audit a wasm32-none relocatable .o or linked .wasm under strict CLI policy (needs")
+    (print "                      --strict-unpriv; --target wasm32-none optional): wasm_checked framing + O(N) inner decoder")
+    (print "  --wasm-kind <obj|linked> Verify as relocatable object or linked module (default: obj for *.o, else linked)")
+    (print "  --allow-static-mut  With --verify-wasm-fs: permit mutable globals and non-.rodata data segments")
+    (print "  --allow-wasm-grow   With --verify-wasm-fs: permit memory.grow")
+    (print "  --allow-extern-c <[mod.]sym:params->results,...|none>  With --verify-wasm-fs: allowlist foreign function")
+    (print "                      imports by exact Wasm signature (i32|i64|f32|f64, no spaces; `none` for an empty list)")
+    (print "                      and permit indirect calls / one funcref table (env.__indirect_function_table)")
+    (print "  --wasm-feature relaxed-simd  With --verify-wasm-fs --allow-fp-simd: permit relaxed-SIMD opcodes")
+    (print "  --allow-bounded-recursion, --max-recursion-depth <N>  Unsupported and fail closed: all direct recursion")
+    (print "                      is rejected (no certificate ever covers unguarded recursion)")
+    (print "  --max-stack-bytes <B>  Certify the worst-case linear shadow stack of the direct call graph within B bytes")
+    (print "                      (foreign imports, call_indirect, and imported trap handlers are opaque edges: fail closed)")
+    (print "  --wasm-trap-import <sym>  Permit the non-returning --trap-mode extern/sym:NAME import env.<sym> of type ()->()")
+    (print "                      (call; unreachable only, after the frame restore; never exported or table-addressed;")
+    (print "                      an opaque call edge under --max-stack-bytes, since its shadow-stack use is unknown)")
+    (print "  --wasm-fs-self-test Run only the in-process Wasm32 verifier positive/negative unit suite")
+    0))
