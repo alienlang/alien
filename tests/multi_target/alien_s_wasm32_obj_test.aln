@@ -1093,12 +1093,12 @@
         (list alien "--target" "wasm32-none" "--file" f-isr "--out-obj" o))
       (w32-fail "4n: reject x64-rdtsc on wasm32-none" "not supported"
         (list alien "--target" "wasm32-none" "--file" f-isa "--out-obj" o))
-      (w32-fail "4o: reject unboxed f64 on wasm32-none even with --allow-fp-simd" "disallowed type"
-        (list alien "--target" "wasm32-none" "--allow-fp-simd" "--file" f-f64 "--out-obj" o))
-      (w32-fail "4p: reject (ptr f32) on wasm32-none even with --allow-fp-simd" "unsupported"
-        (list alien "--target" "wasm32-none" "--allow-fp-simd" "--file" f-pf32 "--out-obj" o))
-      (w32-fail "4q: reject v128 SIMD on wasm32-none even with --allow-fp-simd" "disallowed type"
-        (list alien "--target" "wasm32-none" "--allow-fp-simd" "--file" f-v128 "--out-obj" o))
+      (w32-fail "4o: reject unboxed f64 on wasm32-none without --allow-fp-simd" "--allow-fp-simd"
+        (list alien "--target" "wasm32-none" "--file" f-f64 "--out-obj" o))
+      (w32-fail "4p: reject (ptr f32) on wasm32-none without --allow-fp-simd" "--allow-fp-simd"
+        (list alien "--target" "wasm32-none" "--file" f-pf32 "--out-obj" o))
+      (w32-fail "4q: reject v128 SIMD on wasm32-none without --allow-fp-simd" "--allow-fp-simd"
+        (list alien "--target" "wasm32-none" "--file" f-v128 "--out-obj" o))
       (w32-fail "4r: reject --header-size-t on wasm32-none" "--header-size-t is not supported on wasm32-none"
         (list alien "--target" "wasm32-none" "--file" src-f "--out-obj" o "--emit-header" h-szt "--header-size-t")))))
 
