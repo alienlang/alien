@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/jni_leaf_s_test.aln -- 4-target ELF64 binary audit, AArch64 x18/x28 disassembly
 ;;; check, C99/C11 --emit-header parity, real shared -fPIC .so 0 JUMP_SLOT + 0 dynsym export check,
-;;; live -Xcheck:jni JVM smoke/regression test, and ASan/UBSan + Valgrind unit suite for
-;;; `lib/db_mobile/adm_jni_leaf_s.aln` (Wave 3F).
+;;; live -Xcheck:jni JVM smoke/regression test, ASan/UBSan + Valgrind unit suite, and exact-exit leaf
+;;; mutant kills for `lib/db_mobile/adm_jni_leaf_s.aln` and `adm_jni_shell_leaf_s.aln` (Waves 3F, 10O, 12G).
 
 (import result :as res)
 (import sh :as sh)
@@ -252,6 +252,15 @@
     "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k32, k32, 1L << 60, null, req1, st) == null && st[0] == -1, 27);\n"
     "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, k31, 0L, null, 0L, fl) == 0 && fl[0] == -19, 28);\n"
     "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, k32, 0L, null, 1L << 60, fl) == 0 && fl[0] == -1, 29);\n"
+    "    /* Wave 12G seal-key plan (optional sy, NULL did), bridge store ident in emit, short durability-class out */\n"
+    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k32, k32, 1L, k31, req1, st) == null\n"
+    "        && st[0] == -19, 52);\n"
+    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, null, k32, 1L, null, req1, st) == null\n"
+    "        && st[0] == -19, 53);\n"
+    "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, null, -1L, k32, 0L, fl) == 0\n"
+    "        && fl[0] == -1, 54);\n"
+    "    chk(AlienDBNative.nativeEmitLiveHint(\"notes.v1\", \"items\", 1L) == -1, 55);\n"
+    "    chk(AlienDBNative.nativeDetectDurabilityClass(sh, new int[0]) == -1, 56);\n"
     "    /* Real DB create + open + owner-thread + shell locked + closeWithLoss + reopen v2 + destroy */\n"
     "    byte[] cresp = AlienDBNative.nativeDbCreate(sh, \"live_db\", 0, 8L*1024*1024, createReq, st);\n"
     "    chk(cresp != null && st[0] == 0, 30);\n"
@@ -519,6 +528,8 @@
     "  r = test_dur_slots_and_args(); if (r) return r;\n"
     "  r = test_shell_plans(); if (r) return r;\n"
     "  r = test_shell_pre(); if (r) return r;\n"
+    "  r = test_seal_plan();\n"
+    "  if (r) return r;\n"
     "  printf(\"[OK] jni_leaf_s_test (unit + boundary + overflow + unsigned u64 + slots + header parity)\\n\");\n"
     "  return 0;\n}\n"))
 
@@ -533,11 +544,13 @@
     "  CHK(adm_jni_s_claim_owner(&tl2, &last) == 2 && tl2 == 2 && last == 2, 82);\n"
     "  tl2 = 0; last = UINT64_MAX; CHK(adm_jni_s_claim_owner(&tl2, &last) == 0 && tl2 == 0, 83);\n"
     "  CHK(adm_jni_s_claim_owner(NULL, &last) == 0 && adm_jni_s_claim_owner(&tl, NULL) == 0, 84);\n"
-    "  static const int64_t fl[8] = {1, 1, 0, 1, 25, 9, 6, 39};\n"
+    "  static const int64_t fl[8] = {1, 1, 0, 1, 25, 73, 6, 39};\n"
     "  static const int64_t oom[8] = {-11, -14, -11, -14, -11, -11, -11, -11};\n"
     "  static const int64_t ovs[8] = {-2, -2, -2, -2, -11, -11, -11, -11};\n"
     "  for (int k = 0; k < 8; k++) {\n"
-    "    CHK(adm_jni_s_bytes_plan(k, io) == 0 && io[0] == fl[k] && io[1] == oom[k] && io[2] == ovs[k], 85);\n"
+    "    int64_t pr = adm_jni_s_bytes_plan(k, io);\n"
+    "    if (pr != 0 || io[0] != fl[k]) fprintf(stderr, \"PLAN FLAGS kind=%d got=%lld\\n\", k, (long long)io[0]);\n"
+    "    CHK(pr == 0 && io[0] == fl[k] && io[1] == oom[k] && io[2] == ovs[k], 85);\n"
     "  }\n"
     "  CHK(adm_jni_s_bytes_plan(-1, io) == -1 && adm_jni_s_bytes_plan(8, io) == -1, 86);\n"
     "  CHK(adm_jni_s_bytes_plan(0, NULL) == -1, 87);\n"
@@ -653,7 +666,7 @@
     "  CHK(adm_jni_s_bytes_pre(0, 0, 0, 0, 0, io) == 0 && io[0] == 1 && io[1] == -11, 126);\n"
     "  CHK(io[2] == -2 && io[3] == 1, 126);\n"
     "  CHK(adm_jni_s_bytes_pre(4, 0, 0, 0, 0, io) == -1 && io[3] == 0, 127);\n"
-    "  CHK(adm_jni_s_bytes_pre(5, 1, 0, 0, 0, io) == 0 && io[0] == 9 && io[3] == 1, 127);\n"
+    "  CHK(adm_jni_s_bytes_pre(5, 1, 0, 0, 0, io) == 0 && io[0] == 73 && io[3] == 1, 127);\n"
     "  CHK(adm_jni_s_bytes_pre(6, 2, 0, -1, -1, io) == -1 && io[3] == 1, 128);\n"
     "  CHK(adm_jni_s_bytes_pre(6, 3, 0, -1, -1, io) == 0 && io[3] == 3, 128);\n"
     "  CHK(adm_jni_s_bytes_pre(7, 3, 2, 0, 0, io) == -1 && io[3] == 3 && io[0] == 39, 129);\n"
@@ -670,6 +683,115 @@
     "  CHK(adm_jni_s_open_pre(3, 3, 2, 2, 3, &w) == -1 && adm_jni_s_open_pre(3, 3, 2, -1, 0, &w) == -1, 135);\n"
     "  CHK(adm_jni_s_open_pre(3, 3, 2, 2, 2, &w) == 0 && adm_jni_s_open_pre(4, 3, -1, 0, 0, &w) == -1, 135);\n"
     "  return 0;\n}\n\n"))
+
+;; Unit test C source part 5: Wave 12G adm_jni_s_seal_plan vs a legacy oracle of the pre-12G copy_jkey32 +
+;; copy_seal_keys decisions (built on the independent lib leaf adm_jni_s_check_args modes 1 and 2), plus edges.
+(def- unit-c-part5 () -> str
+  (cat
+    "static int64_t ref_seal_plan(const int64_t *ln, int64_t gid, int64_t mg) {\n"
+    "  if (adm_jni_s_check_args(2, gid, mg, 0, 0) != 0) return -1;\n"
+    "  int64_t m = 0;\n"
+    "  for (int i = 0; i < 3; i++) {\n"
+    "    int64_t d = adm_jni_s_check_args(1, ln[i] < 0 ? 0 : ln[i], i == 2, ln[i] >= 0, 0);\n"
+    "    if (d < 0) return d;\n"
+    "    if (d > 0) m |= (int64_t)1 << i;\n"
+    "  }\n"
+    "  return m;\n"
+    "}\n"
+    "static int test_seal_plan(void) {\n"
+    "  struct {\n"
+    "    uint8_t did[32], ar[32], sy[32];\n"
+    "    AdmSealKeyConfig cfg;\n"
+    "  } k;\n"
+    "  uint64_t *kw = (uint64_t *)&k;\n"
+    "  static const int64_t lv[8] = {-1, 0, 1, 31, 32, 33, 64, INT32_MAX};\n"
+    "  static const int64_t iv[7] = {INT64_MIN, -1, 0, 1, (int64_t)ADM_U60_MAX, (int64_t)ADM_U60_MAX + 1, INT64_MAX};\n"
+    "  for (int a = 0; a < 512; a++)\n"
+    "    for (int b = 0; b < 49; b++) {\n"
+    "      int64_t ln[3] = {lv[a & 7], lv[(a >> 3) & 7], lv[a >> 6]}, g = iv[b % 7], m = iv[b / 7];\n"
+    "      memset(&k, 0xA5, sizeof(k));\n"
+    "      int64_t got = adm_jni_s_seal_plan(kw, 160, ln, g, m), want = ref_seal_plan(ln, g, m);\n"
+    "      if (got != want) {\n"
+    "        fprintf(stderr, \"SEAL MISMATCH lens=%lld,%lld,%lld got=%lld want=%lld\\n\", (long long)ln[0],\n"
+    "                (long long)ln[1], (long long)ln[2], (long long)got, (long long)want);\n"
+    "      }\n"
+    "      CHK(got == want, 140);\n"
+    "      if (got < 0) continue;\n"
+    "      CHK(k.cfg.db_id == k.did && k.cfg.dek_atrest == k.ar && k.cfg.group_id == (uint64_t)g, 141);\n"
+    "      CHK(k.cfg.min_generation == (uint64_t)m && k.cfg.db_id_len == 32 && k.cfg.dek_atrest_len == 32, 141);\n"
+    "      CHK((got & 4) ? (k.cfg.dek_sync == k.sy && k.cfg.dek_sync_len == 32) : k.cfg.dek_sync == NULL, 142);\n"
+    "    }\n"
+    "  /* Fail-closed edges: NULL/short struct, NULL lens, corrupt (< -1) lengths, and u60-before-key precedence. */\n"
+    "  int64_t ok3[3] = {32, 32, -1}, bad[3] = {31, 32, -1};\n"
+    "  CHK(adm_jni_s_seal_plan(NULL, 160, ok3, 0, 0) == -1 && adm_jni_s_seal_plan(kw, 159, ok3, 0, 0) == -1, 143);\n"
+    "  CHK(adm_jni_s_seal_plan(kw, 160, NULL, 0, 0) == -1, 143);\n"
+    "  int64_t neg[3][3] = {{32, 32, -2}, {-2, 32, -1}, {32, -2, -1}};\n"
+    "  for (int i = 0; i < 3; i++) {\n"
+    "    int64_t r = adm_jni_s_seal_plan(kw, 160, neg[i], 0, 0);\n"
+    "    if (r != -1) fprintf(stderr, \"SEAL NEG case=%d got=%lld\\n\", i, (long long)r);\n"
+    "    CHK(r == -1, 145);\n"
+    "  }\n"
+    "  CHK(adm_jni_s_seal_plan(kw, 160, bad, -1, 0) == -1 && adm_jni_s_seal_plan(kw, 160, bad, 0, 0) == -19, 144);\n"
+    "  CHK(adm_jni_s_seal_plan(kw, 160, ok3, 0, (int64_t)ADM_U60_MAX + 1) == -1, 144);\n"
+    "  return 0;\n}\n\n"))
+
+;; adm_jni_s_seal_plan validation blocks as source text: the u60 id/floor check (at `ind` spaces) and the key checks.
+(def- seal-u60-src ((ind str)) -> str
+  (cat ind "(if (or (< group_id 0) (> group_id 1152921504606846975) (< min_gen 0) (> min_gen 1152921504606846975))\n"
+       ind "  (return -1))\n"))
+;; adm_jni_s_seal_plan key-length checks as source text: corrupt (< -1) lengths, required did/ar, optional sy.
+(def- seal-keys-src () -> str
+  (cat "  (let ((did i64 (ptr-load-i64 lens 0)) (ar i64 (ptr-load-i64 lens 1)) (sy i64 (ptr-load-i64 lens 2)))\n"
+       "    (if (or (< did -1) (< ar -1) (< sy -1)) (return -1))\n"
+       "    (if (or (!= did 32) (!= ar 32)) (return -19))\n"
+       "    (if (and (> sy 0) (!= sy 32)) (return -19))\n"))
+
+;; Wave 12G shell-leaf mutants (find replace expected-exit diagnostic); each must die at its exact CHK id with its
+;; specific diagnostic. The u60 mutant moves the u60 check after the key checks (bad u60 + bad key gives -19).
+(def- leaf-mutants () -> (list (vec str))
+  (list (vec "(1 1 0 1 25 73 6 39)" "(1 1 0 1 25 9 6 39)" "85" "PLAN FLAGS kind=5 got=9\n")
+        (vec "(and (> sy 0) (!= sy 32))" "(and (> sy 1) (!= sy 32))" "140"
+             "SEAL MISMATCH lens=32,32,1 got=3 want=-19\n")
+        (vec "(or (!= did 32) (!= ar 32))" "(!= did 32)" "140" "SEAL MISMATCH lens=32,-1,-1 got=3 want=-19\n")
+        (vec (cat (seal-u60-src "  ") (seal-keys-src)) (cat (seal-keys-src) (seal-u60-src "    ")) "140"
+             "SEAL MISMATCH lens=-1,-1,-1 got=-19 want=-1\n")
+        (vec "(< sy -1)" "(< sy -2)" "145" "SEAL NEG case=0 got=3\n")
+        (vec "(< did -1)" "(< did -2)" "145" "SEAL NEG case=1 got=-19\n")
+        (vec "(< ar -1)" "(< ar -2)" "145" "SEAL NEG case=2 got=-19\n")))
+
+;; Compile each mutant shell leaf, relink the unit harness, and require a raw (never signal, which sys-exec
+;; reports as < 0) exit status == CHK id plus the matching `UNIT FAIL <id>` and mutant-specific diagnostic;
+;; returns 0 when every mutant is killed exactly, else -1.
+(def- run-leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (src str) (obj str) (incs (list str)) (leaf str)
+                        (ms (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null ms)
+    0
+    (let* ((m (car ms))
+           (code (at m 2))
+           (txt (read-file leaf))
+           (msrc (sh/path-join wd (cat "mutant_" (str (len ms)) ".aln")))
+           (mobj (sh/path-join wd (cat "mutant_" (str (len ms)) ".o")))
+           (mbin (sh/path-join wd (cat "mutant_" (str (len ms)))))
+           (mut (s/replace-all txt (at m 0) (at m 1)))
+           (_ (write-file msrc mut))
+           (rc (if (equal mut txt)
+                 (list 1 "" (cat "mutant pattern not found: " (at m 0)))
+                 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file" msrc
+                                    "--out-obj" mobj) "")))
+           (rl (if (fx= (at rc 0) 0)
+                 (sh/exec-cmd (append (list cc "-std=c11" "-O2") (append incs (list src obj mobj "-o" mbin))) "")
+                 rc))
+           (rr (if (fx= (at rl 0) 0) (sys-exec (list mbin) "") (list -1 "" (at rl 2)))))
+      (if (and (fx> (at rr 0) 0) (equal (str (at rr 0)) code) (s/contains (at rr 2) (cat "UNIT FAIL " code " line "))
+               (s/contains (at rr 2) (at m 3)))
+        (progn
+          (print (cat "[OK] jni_leaf_s_test mutant killed: `" (s/replace-all (at m 1) "\n" " ") "` -> exit " code))
+          (run-leaf-mutants alien cc htgt wd src obj incs leaf (cdr ms)))
+        (progn
+          (print-err (cat "[FAIL] jni_leaf_s_test mutant `" (at m 1) "` expected exit " code " + UNIT FAIL " code
+                          " + " (at m 3)
+                          ", got exit " (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
+          -1)))))
 
 ;; Run C99/C11 header parity, real .so + JVM -Xcheck:jni, and O2 + ASan/UBSan + Valgrind unit runs.
 (def- run-host-checks ((root str) (wd str) (hdr str) (hdr2 str)) -> i64 (!io !fs !fs-ro !exec)
@@ -689,7 +811,8 @@
                       c99-1))
                (r-jvm (if (fx= (at c99 0) 0) (run-real-so-and-jvm root wd cc htgt obj obj2) -1))
                (src (sh/path-join wd "adm_jni_leaf_unit.c"))
-               (_ (write-file src (cat (unit-c-part1 hdr hdr2) (unit-c-part3) (unit-c-part4) (unit-c-part2))))
+               (_ (write-file src (cat (unit-c-part1 hdr hdr2) (unit-c-part3) (unit-c-part4) (unit-c-part5)
+                                       (unit-c-part2))))
                (b-o2 (sh/path-join wd "adm_jni_leaf_unit_o2"))
                (c-o2 (if (fx>= r-jvm 0)
                        (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
@@ -718,12 +841,18 @@
                              (progn (print "[OK] jni_leaf_s_test (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
                              (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))
                          (progn (print "[SKIP] jni_leaf_s_test (Valgrind): valgrind not found") 1))
-                       -1)))
+                       -1))
+               (r-mut (if (fx>= r-vg 0)
+                        (run-leaf-mutants (sh/path-join root "build/alien") cc htgt wd src obj
+                                          (list (cat "-I" inc-core) (cat "-I" inc-and))
+                                          (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln")
+                                          (leaf-mutants))
+                        -1)))
           (cond
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
             ((fx< r-jvm 0) -1)
             ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
-            ((or (fx< r-san 0) (fx< r-vg 0)) -1)
+            ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-mut 0)) -1)
             (t (progn (print (s/trim (at e-o2 1))) (fx+ r-jvm (fx+ r-san r-vg))))))
         (progn (print "[SKIP] jni_leaf_s_test (host C11 checks): no C compiler found") 1)))))
 
