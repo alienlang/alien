@@ -148,7 +148,6 @@
     (pu/ptx-mod-for "moe-ptx-module-for" arch "7.1" "8.0" entries))
   ;; Default portable sm_80 PTX 7.1 module builder.
   (def moe-ptx-module ((entries (list (list str)))) -> str (moe-ptx-module-for "sm_80" entries))
-  ;; Declares slice (ptr + len) and u32 scalar PTX kernel parameters.
   ;; Declares slice (ptr + len) and u32 PTX kernel parameters.
   (def decl-params ((ps (list any))) -> (list str) (pu/decl-params ps nil))
   ;; Emits .visible .entry header, register declarations, and optional aligned shared memory.
@@ -177,8 +176,7 @@
   (def guard-dims ((threads i64) (chk-gy1 bool) (chk-gz1 bool) (needs (list any)) (extra (list (list str)))) -> (list str)
     (pu/cat-lines
       (list
-        (pu/il (cat "mov.u32 %r92, %ntid.x|setp.ne.u32 %p28, %r92, " (str threads) "|mov.u32 %r92, %ntid.y|setp.ne.u32 %p29, %r92, 1|"
-                   "or.pred %p28, %p28, %p29|mov.u32 %r92, %ntid.z|setp.ne.u32 %p29, %r92, 1|or.pred %p28, %p28, %p29"))
+        (pu/il (cat "mov.u32 %r92, %ntid.x|setp.ne.u32 %p28, %r92, " (str threads) "|mov.u32 %r92, %ntid.y|setp.ne.u32 %p29, %r92, 1|or.pred %p28, %p28, %p29|mov.u32 %r92, %ntid.z|setp.ne.u32 %p29, %r92, 1|or.pred %p28, %p28, %p29"))
         (if chk-gz1 (pu/il "mov.u32 %r92, %nctaid.z|setp.ne.u32 %p29, %r92, 1|or.pred %p28, %p28, %p29") nil)
         (if chk-gy1 (pu/il "mov.u32 %r92, %nctaid.y|setp.ne.u32 %p29, %r92, 1|or.pred %p28, %p28, %p29") nil)
         (pu/guard-core "%p28" "%p29" "%rd28" "%rd29" nil needs extra))))
@@ -213,10 +211,7 @@
   ;; Emits warp butterfly max-with-min-index reduction step at offset off.
   (def- bfly-topk-step ((off i64)) -> (list str)
     (let ((os (str off)))
-      (pu/il (cat "shfl.sync.bfly.b32 %f4, %f3, " os ", 31, 0xffffffff|shfl.sync.bfly.b32 %r13, %r12, " os ", 31, 0xffffffff|shfl.sync.bfly.b32 %r21, %r20, " os ", 31, 0xffffffff|setp.gt.u32 %p2, %r21, %r20|setp.eq.u32 %p3, %r21, %r20|"
-                 "setp.gt.f32 %p4, %f4, %f3|setp.eq.f32 %p5, %f4, %f3|setp.lt.u32 %p6, %r13, %r12|and.pred %p5, %p5, %p6|"
-                 "or.pred %p4, %p4, %p5|and.pred %p3, %p3, %p4|or.pred %p2, %p2, %p3|selp.f32 %f3, %f4, %f3, %p2|"
-                 "selp.u32 %r12, %r13, %r12, %p2|selp.u32 %r20, %r21, %r20, %p2"))))
+      (pu/il (cat "shfl.sync.bfly.b32 %f4, %f3, " os ", 31, 0xffffffff|shfl.sync.bfly.b32 %r13, %r12, " os ", 31, 0xffffffff|shfl.sync.bfly.b32 %r21, %r20, " os ", 31, 0xffffffff|setp.gt.u32 %p2, %r21, %r20|setp.eq.u32 %p3, %r21, %r20|setp.gt.f32 %p4, %f4, %f3|setp.eq.f32 %p5, %f4, %f3|setp.lt.u32 %p6, %r13, %r12|and.pred %p5, %p5, %p6|or.pred %p4, %p4, %p5|and.pred %p3, %p3, %p4|or.pred %p2, %p2, %p3|selp.f32 %f3, %f4, %f3, %p2|selp.u32 %r12, %r13, %r12, %p2|selp.u32 %r20, %r21, %r20, %p2"))))
   ;; Full-warp butterfly sum across 8 and 32 lanes (clobbers %f44).
   (def- shfl-sum8 ((reg str)) -> (list str) (pu/shfl-sum8 reg "%f44"))
   ;; Full-warp butterfly sum of f32 register reg across all 32 lanes (clobbers %f44).
@@ -235,42 +230,24 @@
     (let* ((ps (pu/ps "s:logits|s:topk_ids|s:topk_w|s:counts|u32:T|u32:E|u32:K"))
            ;; %rd1=logits, %rd2=topk_ids, %rd3=topk_w, %rd4=counts; %r80=T, %r81=E, %r82=K
            (needs (pu/nds "%rd20:%r80,%r81|%rd21:%r80,%r82|%rd22:%r80,%r82|%rd23:%r81"))
-           (extra (pu/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 64|"
-                               "setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 8|setp.gt.u32 %p29, %r82, %r81|"
-                               "mov.u32 %r91, %nctaid.x;mul.wide.u32 %rd30, %r91, 8;cvt.u64.u32 %rd31, %r80;setp.lt.u64 %p29, %rd30, %rd31;setp.gt.u64 %p27, %rd30, 4294967296;or.pred %p29, %p29, %p27"))))
+           (extra (pu/xchk "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 64|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 8|setp.gt.u32 %p29, %r82, %r81|mov.u32 %r91, %nctaid.x;mul.wide.u32 %rd30, %r91, 8;cvt.u64.u32 %rd31, %r80;setp.lt.u64 %p29, %rd30, %rd31;setp.gt.u64 %p27, %rd30, 4294967296;or.pred %p29, %p29, %p27")))
       (cat-lines
         (list
           (head (moe-topk-softmax-route-name) (decl-params ps) 256 768)
           (load-params ps 1 80)
           (guard-1d 256 needs extra)
-          (pu/il (cat "mov.u32 %r1, %tid.x|mov.u32 %r2, %ctaid.x|setp.lt.u32 %p0, %r1, %r81|@!%p0 bra Lrt_zdone|shl.b32 %r6, %r1, 2|"
-                     "add.u32 %r6, %r94, %r6|st.shared.u32 [%r6+512], 0|Lrt_zdone:|bar.sync 0|shr.u32 %r3, %r1, 5|and.b32 %r4, %r1, 31|"
-                     "mad.lo.u32 %r5, %r2, 8, %r3|setp.ge.u32 %p0, %r5, %r80|@%p0 bra Lrt_end|mul.lo.u32 %r6, %r5, %r81|mov.u32 %r10, %r4|"
-                     "add.u32 %r11, %r4, 32|mov.f32 %f1, 0fFF800000|mov.f32 %f2, 0fFF800000|setp.lt.u32 %p10, %r10, %r81|setp.lt.u32 %p11, %r11, %r81|"
-                     "setp.ge.u32 %p1, %r10, %r81|@%p1 bra Lrt_ld1|add.u32 %r7, %r6, %r10"))
+          (pu/il "mov.u32 %r1, %tid.x|mov.u32 %r2, %ctaid.x|setp.lt.u32 %p0, %r1, %r81|@!%p0 bra Lrt_zdone|shl.b32 %r6, %r1, 2|add.u32 %r6, %r94, %r6|st.shared.u32 [%r6+512], 0|Lrt_zdone:|bar.sync 0|shr.u32 %r3, %r1, 5|and.b32 %r4, %r1, 31|mad.lo.u32 %r5, %r2, 8, %r3|setp.ge.u32 %p0, %r5, %r80|@%p0 bra Lrt_end|mul.lo.u32 %r6, %r5, %r81|mov.u32 %r10, %r4|add.u32 %r11, %r4, 32|mov.f32 %f1, 0fFF800000|mov.f32 %f2, 0fFF800000|setp.lt.u32 %p10, %r10, %r81|setp.lt.u32 %p11, %r11, %r81|setp.ge.u32 %p1, %r10, %r81|@%p1 bra Lrt_ld1|add.u32 %r7, %r6, %r10")
           (addr "%rd32" "%rd1" "%r7" 4)
-          (pu/il (cat "ld.global.nc.f32 %f1, [%rd32]|setp.nan.f32 %p1, %f1, %f1|selp.f32 %f1, 0fFF800000, %f1, %p1|Lrt_ld1:|"
-                     "setp.ge.u32 %p1, %r11, %r81|@%p1 bra Lrt_k0|add.u32 %r7, %r6, %r11"))
+          (pu/il "ld.global.nc.f32 %f1, [%rd32]|setp.nan.f32 %p1, %f1, %f1|selp.f32 %f1, 0fFF800000, %f1, %p1|Lrt_ld1:|setp.ge.u32 %p1, %r11, %r81|@%p1 bra Lrt_k0|add.u32 %r7, %r6, %r11")
           (addr "%rd32" "%rd1" "%r7" 4)
-          (pu/il (cat "ld.global.nc.f32 %f2, [%rd32]|setp.nan.f32 %p1, %f2, %f2|selp.f32 %f2, 0fFF800000, %f2, %p1|Lrt_k0:|shl.b32 %r14, %r3, 5|"
-                     "add.u32 %r14, %r94, %r14|mov.u32 %r15, 0|Lrt_klp:|setp.ge.u32 %p1, %r15, %r82|@%p1 bra Lrt_kdone|setp.gt.f32 %p1, %f2, %f1|"
-                     "not.pred %p2, %p10|or.pred %p1, %p1, %p2|and.pred %p1, %p1, %p11|selp.f32 %f3, %f2, %f1, %p1|selp.u32 %r12, %r11, %r10, %p1|"
-                     "or.pred %p2, %p10, %p11|selp.u32 %r20, 1, 0, %p2"))
+          (pu/il "ld.global.nc.f32 %f2, [%rd32]|setp.nan.f32 %p1, %f2, %f2|selp.f32 %f2, 0fFF800000, %f2, %p1|Lrt_k0:|shl.b32 %r14, %r3, 5|add.u32 %r14, %r94, %r14|mov.u32 %r15, 0|Lrt_klp:|setp.ge.u32 %p1, %r15, %r82|@%p1 bra Lrt_kdone|setp.gt.f32 %p1, %f2, %f1|not.pred %p2, %p10|or.pred %p1, %p1, %p2|and.pred %p1, %p1, %p11|selp.f32 %f3, %f2, %f1, %p1|selp.u32 %r12, %r11, %r10, %p1|or.pred %p2, %p10, %p11|selp.u32 %r20, 1, 0, %p2")
           (bfly-topk-step 16) (bfly-topk-step 8) (bfly-topk-step 4) (bfly-topk-step 2) (bfly-topk-step 1)
-          (pu/il (cat "setp.ne.u32 %p5, %r10, %r12|and.pred %p10, %p10, %p5|setp.ne.u32 %p6, %r11, %r12|and.pred %p11, %p11, %p6|"
-                     "setp.ne.u32 %p7, %r4, 0|@%p7 bra Lrt_knext|shl.b32 %r16, %r15, 2|add.u32 %r16, %r14, %r16|st.shared.f32 [%r16], %f3|"
-                     "st.shared.u32 [%r16+256], %r12|Lrt_knext:|add.u32 %r15, %r15, 1|bra Lrt_klp|Lrt_kdone:|bar.warp.sync 0xffffffff|"
-                     "ld.shared.f32 %f5, [%r14]|mov.f32 %f6, 0f00000000|setp.ge.u32 %p8, %r4, %r82|@%p8 bra Lrt_sred|shl.b32 %r16, %r4, 2|"
-                     "add.u32 %r16, %r14, %r16|ld.shared.f32 %f7, [%r16]|ld.shared.u32 %r17, [%r16+256]|setp.eq.f32 %p9, %f7, %f5|"
-                     "sub.rn.f32 %f7, %f7, %f5|selp.f32 %f7, 0f00000000, %f7, %p9|mul.rn.f32 %f7, %f7, 0f3FB8AA3B|ex2.approx.f32 %f6, %f7|Lrt_sred:|"
-                     "mov.f32 %f8, %f6"))
+          (pu/il "setp.ne.u32 %p5, %r10, %r12|and.pred %p10, %p10, %p5|setp.ne.u32 %p6, %r11, %r12|and.pred %p11, %p11, %p6|setp.ne.u32 %p7, %r4, 0|@%p7 bra Lrt_knext|shl.b32 %r16, %r15, 2|add.u32 %r16, %r14, %r16|st.shared.f32 [%r16], %f3|st.shared.u32 [%r16+256], %r12|Lrt_knext:|add.u32 %r15, %r15, 1|bra Lrt_klp|Lrt_kdone:|bar.warp.sync 0xffffffff|ld.shared.f32 %f5, [%r14]|mov.f32 %f6, 0f00000000|setp.ge.u32 %p8, %r4, %r82|@%p8 bra Lrt_sred|shl.b32 %r16, %r4, 2|add.u32 %r16, %r14, %r16|ld.shared.f32 %f7, [%r16]|ld.shared.u32 %r17, [%r16+256]|setp.eq.f32 %p9, %f7, %f5|sub.rn.f32 %f7, %f7, %f5|selp.f32 %f7, 0f00000000, %f7, %p9|mul.rn.f32 %f7, %f7, 0f3FB8AA3B|ex2.approx.f32 %f6, %f7|Lrt_sred:|mov.f32 %f8, %f6")
           (shfl-sum8 "%f8")
           (pu/il "@%p8 bra Lrt_end|div.rn.f32 %f9, %f6, %f8|mad.lo.u32 %r18, %r5, %r82, %r4")
           (addr "%rd32" "%rd2" "%r18" 4)
           (addr "%rd33" "%rd3" "%r18" 4)
-          (pu/il (cat "st.global.u32 [%rd32], %r17|st.global.f32 [%rd33], %f9|shl.b32 %r19, %r17, 2|add.u32 %r19, %r94, %r19|"
-                     "atom.shared.add.u32 %r19, [%r19+512], 1|Lrt_end:|bar.sync 0|setp.ge.u32 %p0, %r1, %r81|@%p0 bra Lrt_ret|shl.b32 %r6, %r1, 2|"
-                     "add.u32 %r6, %r94, %r6|ld.shared.u32 %r19, [%r6+512]|setp.eq.u32 %p0, %r19, 0|@%p0 bra Lrt_ret"))
+          (pu/il "st.global.u32 [%rd32], %r17|st.global.f32 [%rd33], %f9|shl.b32 %r19, %r17, 2|add.u32 %r19, %r94, %r19|atom.shared.add.u32 %r19, [%r19+512], 1|Lrt_end:|bar.sync 0|setp.ge.u32 %p0, %r1, %r81|@%p0 bra Lrt_ret|shl.b32 %r6, %r1, 2|add.u32 %r6, %r94, %r6|ld.shared.u32 %r19, [%r6+512]|setp.eq.u32 %p0, %r19, 0|@%p0 bra Lrt_ret")
           (addr "%rd34" "%rd4" "%r1" 4)
           (pu/il "atom.global.add.u32 %r19, [%rd34], %r19|Lrt_ret:|ret|}")))))
   ;; Full PTX module for moe-topk-softmax-route targeting arch ("sm_80" or "sm_90").
@@ -293,10 +270,7 @@
     (let* ((ps (pu/ps "s:counts|s:topk_ids|s:expert_offsets|s:scatter_idx|u32:TK|u32:E|u32:cap"))
            ;; %rd1=counts, %rd2=topk_ids, %rd3=expert_offsets, %rd4=scatter_idx; %r80=TK, %r81=E, %r82=cap
            (needs (list '("%rd20" "%r81") '("%rd21" "%r80") '("%rd23" "%r80")))
-           (extra (pu/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.gt.u32 %p29, %r80, 4294967040|setp.eq.u32 %p29, %r81, 0|"
-                               "setp.gt.u32 %p29, %r81, 64|mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, 1|"
-                               "cvt.u64.u32 %rd30, %r81;add.u64 %rd30, %rd30, 1;setp.lt.u64 %p29, %rd22, %rd30|"
-                               "mul.wide.u32 %rd30, %r81, %r82;setp.gt.u64 %p29, %rd30, 4294967295"))))
+           (extra (pu/xchk "setp.eq.u32 %p29, %r80, 0|setp.gt.u32 %p29, %r80, 4294967040|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 64|mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, 1|cvt.u64.u32 %rd30, %r81;add.u64 %rd30, %rd30, 1;setp.lt.u64 %p29, %rd22, %rd30|mul.wide.u32 %rd30, %r81, %r82;setp.gt.u64 %p29, %rd30, 4294967295")))
       (cat-lines
         (list
           (head (moe-prefix-scan-slots-name) (decl-params ps) 256 2304)
@@ -304,25 +278,13 @@
           (guard-1d 256 needs extra)
           (pu/il "mov.u32 %r1, %tid.x|setp.ge.u32 %p0, %r1, %r81|@%p0 bra Lsc_scan0")
           (addr "%rd32" "%rd1" "%r1" 4)
-          (pu/il (cat "ld.global.nc.u32 %r2, [%rd32]|shl.b32 %r3, %r1, 2|add.u32 %r3, %r94, %r3|st.shared.u32 [%r3], %r2|Lsc_scan0:|bar.sync 0|"
-                     "setp.ne.u32 %p1, %r1, 0|@%p1 bra Lsc_after_scan|mov.u32 %r4, 0|mov.u32 %r5, 0|Lsc_slp:|setp.ge.u32 %p2, %r5, %r81|"
-                     "@%p2 bra Lsc_sdone|shl.b32 %r6, %r5, 2|add.u32 %r7, %r94, %r6|ld.shared.u32 %r8, [%r7]|st.shared.u32 [%r7], %r4"))
+          (pu/il "ld.global.nc.u32 %r2, [%rd32]|shl.b32 %r3, %r1, 2|add.u32 %r3, %r94, %r3|st.shared.u32 [%r3], %r2|Lsc_scan0:|bar.sync 0|setp.ne.u32 %p1, %r1, 0|@%p1 bra Lsc_after_scan|mov.u32 %r4, 0|mov.u32 %r5, 0|Lsc_slp:|setp.ge.u32 %p2, %r5, %r81|@%p2 bra Lsc_sdone|shl.b32 %r6, %r5, 2|add.u32 %r7, %r94, %r6|ld.shared.u32 %r8, [%r7]|st.shared.u32 [%r7], %r4")
           (addr "%rd33" "%rd3" "%r5" 4)
           (pu/il "st.global.u32 [%rd33], %r4|add.u32 %r4, %r4, %r8|add.u32 %r5, %r5, 1|bra Lsc_slp|Lsc_sdone:")
           (addr "%rd33" "%rd3" "%r81" 4)
-          (pu/il (cat "st.global.u32 [%rd33], %r4|Lsc_after_scan:|bar.sync 0|mov.u32 %r10, 0|mov.u32 %r11, 0|setp.ge.u32 %p3, %r1, %r81|"
-                     "@%p3 bra Lsc_tiles|setp.eq.u32 %p4, %r82, 0|@%p4 bra Lsc_base_contig|mul.lo.u32 %r10, %r1, %r82|bra Lsc_tiles|Lsc_base_contig:|"
-                     "shl.b32 %r3, %r1, 2|add.u32 %r3, %r94, %r3|ld.shared.u32 %r10, [%r3]|Lsc_tiles:|mov.u32 %r12, 0|Lsc_tlp:|"
-                     "setp.ge.u32 %p5, %r12, %r80|@%p5 bra Lsc_end|sub.u32 %r13, %r80, %r12|min.u32 %r13, %r13, 256|setp.ge.u32 %p6, %r1, %r13|"
-                     "@%p6 bra Lsc_ld_done|add.u32 %r14, %r12, %r1"))
+          (pu/il "st.global.u32 [%rd33], %r4|Lsc_after_scan:|bar.sync 0|mov.u32 %r10, 0|mov.u32 %r11, 0|setp.ge.u32 %p3, %r1, %r81|@%p3 bra Lsc_tiles|setp.eq.u32 %p4, %r82, 0|@%p4 bra Lsc_base_contig|mul.lo.u32 %r10, %r1, %r82|bra Lsc_tiles|Lsc_base_contig:|shl.b32 %r3, %r1, 2|add.u32 %r3, %r94, %r3|ld.shared.u32 %r10, [%r3]|Lsc_tiles:|mov.u32 %r12, 0|Lsc_tlp:|setp.ge.u32 %p5, %r12, %r80|@%p5 bra Lsc_end|sub.u32 %r13, %r80, %r12|min.u32 %r13, %r13, 256|setp.ge.u32 %p6, %r1, %r13|@%p6 bra Lsc_ld_done|add.u32 %r14, %r12, %r1")
           (addr "%rd32" "%rd2" "%r14" 4)
-          (pu/il (cat "ld.global.nc.u32 %r15, [%rd32]|shl.b32 %r16, %r1, 2|add.u32 %r16, %r94, %r16|st.shared.u32 [%r16+256], %r15|"
-                     "st.shared.u32 [%r16+1280], 4294967295|Lsc_ld_done:|bar.sync 0|@%p3 bra Lsc_match_done|mov.u32 %r17, 0|Lsc_mlp:|"
-                     "setp.ge.u32 %p7, %r17, %r13|@%p7 bra Lsc_match_done|shl.b32 %r18, %r17, 2|add.u32 %r18, %r94, %r18|"
-                     "ld.shared.u32 %r19, [%r18+256]|setp.ne.u32 %p8, %r19, %r1|@%p8 bra Lsc_mnext|setp.eq.u32 %p9, %r82, 0|@%p9 bra Lsc_mwrite|"
-                     "setp.ge.u32 %p10, %r11, %r82|@%p10 bra Lsc_minc|Lsc_mwrite:|add.u32 %r20, %r10, %r11|st.shared.u32 [%r18+1280], %r20|Lsc_minc:|"
-                     "add.u32 %r11, %r11, 1|Lsc_mnext:|add.u32 %r17, %r17, 1|bra Lsc_mlp|Lsc_match_done:|bar.sync 0|@%p6 bra Lsc_st_done|"
-                     "ld.shared.u32 %r21, [%r16+1280]"))
+          (pu/il "ld.global.nc.u32 %r15, [%rd32]|shl.b32 %r16, %r1, 2|add.u32 %r16, %r94, %r16|st.shared.u32 [%r16+256], %r15|st.shared.u32 [%r16+1280], 4294967295|Lsc_ld_done:|bar.sync 0|@%p3 bra Lsc_match_done|mov.u32 %r17, 0|Lsc_mlp:|setp.ge.u32 %p7, %r17, %r13|@%p7 bra Lsc_match_done|shl.b32 %r18, %r17, 2|add.u32 %r18, %r94, %r18|ld.shared.u32 %r19, [%r18+256]|setp.ne.u32 %p8, %r19, %r1|@%p8 bra Lsc_mnext|setp.eq.u32 %p9, %r82, 0|@%p9 bra Lsc_mwrite|setp.ge.u32 %p10, %r11, %r82|@%p10 bra Lsc_minc|Lsc_mwrite:|add.u32 %r20, %r10, %r11|st.shared.u32 [%r18+1280], %r20|Lsc_minc:|add.u32 %r11, %r11, 1|Lsc_mnext:|add.u32 %r17, %r17, 1|bra Lsc_mlp|Lsc_match_done:|bar.sync 0|@%p6 bra Lsc_st_done|ld.shared.u32 %r21, [%r16+1280]")
           (addr "%rd33" "%rd4" "%r14" 4)
           (pu/il "st.global.u32 [%rd33], %r21|Lsc_st_done:|bar.sync 0|add.u32 %r12, %r12, 256|bra Lsc_tlp|Lsc_end:|ret|}")))))
 
@@ -330,327 +292,186 @@
   (def moe-prefix-scan-slots-ptx-for ((arch str)) -> str (moe-ptx-module-for arch (list (scan-slots-entry))))
   ;; Portable sm_80 PTX module for moe-prefix-scan-slots.
   (def moe-prefix-scan-slots-ptx () -> str (moe-prefix-scan-slots-ptx-for "sm_80"))
+  ;; Shared vectorized grid-coverage check: nctaid.<axis> * 256 * (dim % vw == 0 ? vw : 1) >= dim and <= 2^32.
+  (def- guard-vec-grid ((axis str) (dim-r str) (vw i64)) -> (list str)
+    (list (cat "mov.u32 %r91, %nctaid." axis) "mul.wide.u32 %rd30, %r91, 256"
+          (cat "and.b32 %r90, " dim-r ", " (str (fx- vw 1))) "setp.eq.u32 %p27, %r90, 0"
+          (cat "mul.lo.u64 %rd31, %rd30, " (str vw)) "selp.u64 %rd30, %rd31, %rd30, %p27"
+          (cat "cvt.u64.u32 %rd31, " dim-r) "setp.lt.u64 %p29, %rd30, %rd31"
+          "setp.gt.u64 %p27, %rd30, 4294967296" "or.pred %p29, %p29, %p27"))
+
   ;; Entry name of moe-permute-scatter for dtype dt.
-  (def moe-permute-scatter-name ((dt sym)) -> str
-    (let ((_d (check-dt! "moe-permute-scatter-name" dt)))
-      (cat "moe_permute_scatter_" (str dt))))
+  (def moe-permute-scatter-name ((dt sym)) -> str (let ((_d (check-dt! "moe-permute-scatter-name" dt))) (cat "moe_permute_scatter_" (str dt))))
   ;; Block thread count of moe-permute-scatter.
   (def moe-permute-scatter-threads () -> i64 256)
   ;; Grid dims (gx gy 1) for moe-permute-scatter on (dt, T, D, K).
   (def moe-permute-scatter-grid ((dt sym) (t-tok i64) (d-dim i64) (top-k i64)) -> (list i64)
-    (let* ((_d (check-dt! "moe-permute-scatter-grid" dt))
-           (vw (dt-vec-w dt))
-           (gy (if (fx= (fxmod d-dim vw) 0) (ceil-div d-dim (fx* 256 vw)) (ceil-div d-dim 256))))
-      (list (fx* t-tok top-k) gy 1)))
+    (let* ((_d (check-dt! "moe-permute-scatter-grid" dt)) (vw (dt-vec-w dt)))
+      (list (fx* t-tok top-k) (if (fx= (fxmod d-dim vw) 0) (ceil-div d-dim (fx* 256 vw)) (ceil-div d-dim 256)) 1)))
 
   ;; Emits the PTX entry lines for moe-permute-scatter.
-  ;; Params: x [T,D], scatter_idx [T*K] i32, x_perm [out_rows,D], T, D, K, out_rows.
   (def- permute-entry ((dt sym)) -> (list str)
-    (let* ((esz (if (eq dt 'f32) 4 2))
-           (vw (dt-vec-w dt))
-           (vmask (fx- vw 1))
+    (let* ((esz (if (eq dt 'f32) 4 2)) (vw (dt-vec-w dt)) (vmask (fx- vw 1))
            (ps (pu/ps "s:x|s:scatter_idx|s:x_perm|u32:T|u32:D|u32:K|u32:out_rows"))
-           ;; %rd1=x, %rd2=scatter_idx, %rd3=x_perm; %r80=T, %r81=D, %r82=K, %r83=out_rows
            (needs (list '("%rd20" "%r80" "%r81") '("%rd21" "%r80" "%r82") '("%rd22" "%r83" "%r81")))
-           (extra (append (pu/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.eq.u32 %p29, %r82, 0|"
-                                       "setp.gt.u32 %p29, %r82, 8|setp.eq.u32 %p29, %r83, 0|"
-                                       "mov.u32 %r91, %nctaid.x;mul.wide.u32 %rd30, %r80, %r82;cvt.u64.u32 %rd31, %r91;setp.lt.u64 %p29, %rd31, %rd30"))
-                          (list (list "mov.u32 %r91, %nctaid.y" "mul.wide.u32 %rd30, %r91, 256"
-                              (cat "and.b32 %r90, %r81, " (str vmask))
-                              "setp.eq.u32 %p27, %r90, 0"
-                              (cat "mul.lo.u64 %rd31, %rd30, " (str vw))
-                              "selp.u64 %rd30, %rd31, %rd30, %p27"
-                              "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"
-                              "setp.gt.u64 %p27, %rd30, 4294967296" "or.pred %p29, %p29, %p27")))))
-      (cat-lines
-        (list
-          (head (moe-permute-scatter-name dt) (decl-params ps) 256 0)
-          (load-params ps 1 80)
-          (guard-2d 256 needs extra)
-          (pu/il "mov.u32 %r1, %ctaid.x|mul.lo.u32 %r2, %r80, %r82|setp.ge.u32 %p0, %r1, %r2|@%p0 bra Lpm_end")
-          (addr "%rd32" "%rd2" "%r1" 4)
-          (pu/il (cat "ld.global.nc.s32 %r3, [%rd32]|setp.lt.s32 %p1, %r3, 0|@%p1 bra Lpm_end|setp.ge.u32 %p2, %r3, %r83|@%p2 trap|"
-                     "div.u32 %r4, %r1, %r82|mul.lo.u32 %r5, %r4, %r81|mul.lo.u32 %r6, %r3, %r81|mov.u32 %r7, %ctaid.y|mov.u32 %r8, %tid.x|"
-                     "mad.lo.u32 %r9, %r7, 256, %r8|and.b32 %r10, %r81, " (str vmask) "|setp.ne.u32 %p3, %r10, 0|@%p3 bra Lpm_scalar1|"
-                     "mul.lo.u32 %r11, %r9, " (str vw) "|setp.ge.u32 %p4, %r11, %r81|@%p4 bra Lpm_end|or.b64 %rd30, %rd1, %rd3|and.b64 %rd30, %rd30, 15|"
-                     "setp.ne.u64 %p5, %rd30, 0|@%p5 bra Lpm_unaligned|add.u32 %r12, %r5, %r11|add.u32 %r13, %r6, %r11"))
-          (addr "%rd32" "%rd1" "%r12" esz)
-          (addr "%rd33" "%rd3" "%r13" esz)
-          (pu/il (cat "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]|st.global.v4.b32 [%rd33], {%r20, %r21, %r22, %r23}|"
-                     "bra Lpm_end|Lpm_unaligned:|mov.u32 %r14, 0|Lpm_ulp:|setp.ge.u32 %p6, %r14, " (str vw) "|@%p6 bra Lpm_end|"
-                     "add.u32 %r15, %r11, %r14|add.u32 %r12, %r5, %r15|add.u32 %r13, %r6, %r15"))
-          (addr "%rd32" "%rd1" "%r12" esz)
-          (addr "%rd33" "%rd3" "%r13" esz)
-          (if (eq dt 'f32)
-            (list (ins "ld.global.nc.b32 %r20, [%rd32]") (ins "st.global.b32 [%rd33], %r20"))
-            (list (ins "ld.global.nc.b16 %h0, [%rd32]") (ins "st.global.b16 [%rd33], %h0")))
-          (pu/il (cat "add.u32 %r14, %r14, 1|bra Lpm_ulp|Lpm_scalar1:|setp.ge.u32 %p4, %r9, %r81|"
-                     "@%p4 bra Lpm_end|add.u32 %r12, %r5, %r9|add.u32 %r13, %r6, %r9"))
-          (addr "%rd32" "%rd1" "%r12" esz)
-          (addr "%rd33" "%rd3" "%r13" esz)
-          (if (eq dt 'f32)
-            (list (ins "ld.global.nc.b32 %r20, [%rd32]") (ins "st.global.b32 [%rd33], %r20"))
-            (list (ins "ld.global.nc.b16 %h0, [%rd32]") (ins "st.global.b16 [%rd33], %h0")))
-          (list "Lpm_end:" (ins "ret") "}")))))
+           (extra (append (pu/xchk "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 8|setp.eq.u32 %p29, %r83, 0|mov.u32 %r91, %nctaid.x;mul.wide.u32 %rd30, %r80, %r82;cvt.u64.u32 %rd31, %r91;setp.lt.u64 %p29, %rd31, %rd30")
+                          (list (guard-vec-grid "y" "%r81" vw))))
+           (cp1 (if (eq dt 'f32) (pu/il "ld.global.nc.b32 %r20, [%rd32]|st.global.b32 [%rd33], %r20")
+                  (pu/il "ld.global.nc.b16 %h0, [%rd32]|st.global.b16 [%rd33], %h0"))))
+      (cat-lines (list
+        (head (moe-permute-scatter-name dt) (decl-params ps) 256 0) (load-params ps 1 80) (guard-2d 256 needs extra)
+        (pu/il "mov.u32 %r1, %ctaid.x|mul.lo.u32 %r2, %r80, %r82|setp.ge.u32 %p0, %r1, %r2|@%p0 bra Lpm_end") (addr "%rd32" "%rd2" "%r1" 4)
+        (pu/il (cat "ld.global.nc.s32 %r3, [%rd32]|setp.lt.s32 %p1, %r3, 0|@%p1 bra Lpm_end|setp.ge.u32 %p2, %r3, %r83|@%p2 trap|div.u32 %r4, %r1, %r82|mul.lo.u32 %r5, %r4, %r81|mul.lo.u32 %r6, %r3, %r81|mov.u32 %r7, %ctaid.y|mov.u32 %r8, %tid.x|mad.lo.u32 %r9, %r7, 256, %r8|and.b32 %r10, %r81, " (str vmask) "|setp.ne.u32 %p3, %r10, 0|@%p3 bra Lpm_scalar1|mul.lo.u32 %r11, %r9, " (str vw) "|setp.ge.u32 %p4, %r11, %r81|@%p4 bra Lpm_end|or.b64 %rd30, %rd1, %rd3|and.b64 %rd30, %rd30, 15|setp.ne.u64 %p5, %rd30, 0|@%p5 bra Lpm_unaligned|add.u32 %r12, %r5, %r11|add.u32 %r13, %r6, %r11"))
+        (addr "%rd32" "%rd1" "%r12" esz) (addr "%rd33" "%rd3" "%r13" esz)
+        (pu/il (cat "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]|st.global.v4.b32 [%rd33], {%r20, %r21, %r22, %r23}|bra Lpm_end|Lpm_unaligned:|mov.u32 %r14, 0|Lpm_ulp:|setp.ge.u32 %p6, %r14, " (str vw) "|@%p6 bra Lpm_end|add.u32 %r15, %r11, %r14|add.u32 %r12, %r5, %r15|add.u32 %r13, %r6, %r15"))
+        (addr "%rd32" "%rd1" "%r12" esz) (addr "%rd33" "%rd3" "%r13" esz) cp1
+        (pu/il "add.u32 %r14, %r14, 1|bra Lpm_ulp|Lpm_scalar1:|setp.ge.u32 %p4, %r9, %r81|@%p4 bra Lpm_end|add.u32 %r12, %r5, %r9|add.u32 %r13, %r6, %r9")
+        (addr "%rd32" "%rd1" "%r12" esz) (addr "%rd33" "%rd3" "%r13" esz) cp1 (pu/il "Lpm_end:|ret|}")))))
   ;; Full PTX module for moe-permute-scatter targeting arch ("sm_80" or "sm_90").
-  (def moe-permute-scatter-ptx-for ((arch str) (dt sym)) -> str
-    (let ((_d (check-dt! "moe-permute-scatter-ptx-for" dt)))
-      (moe-ptx-module-for arch (list (permute-entry dt)))))
+  (def moe-permute-scatter-ptx-for ((arch str) (dt sym)) -> str (let ((_d (check-dt! "moe-permute-scatter-ptx-for" dt))) (moe-ptx-module-for arch (list (permute-entry dt)))))
   ;; Portable sm_80 PTX module for moe-permute-scatter.
   (def moe-permute-scatter-ptx ((dt sym)) -> str (moe-permute-scatter-ptx-for "sm_80" dt))
   ;; Entry name of moe-swiglu-elem for dtype dt.
-  (def moe-swiglu-elem-name ((dt sym)) -> str
-    (let ((_d (check-dt! "moe-swiglu-elem-name" dt)))
-      (cat "moe_swiglu_elem_" (str dt))))
+  (def moe-swiglu-elem-name ((dt sym)) -> str (let ((_d (check-dt! "moe-swiglu-elem-name" dt))) (cat "moe_swiglu_elem_" (str dt))))
   ;; Block thread count of moe-swiglu-elem.
   (def moe-swiglu-elem-threads () -> i64 256)
   ;; Grid dims (gx gy 1) for moe-swiglu-elem on (dt, M, F).
   (def moe-swiglu-elem-grid ((dt sym) (m i64) (ff i64)) -> (list i64)
-    (let* ((_d (check-dt! "moe-swiglu-elem-grid" dt))
-           (vw (dt-vec-w dt))
-           (gy (if (fx= (fxmod ff vw) 0) (ceil-div ff (fx* 256 vw)) (ceil-div ff 256))))
-      (list m gy 1)))
+    (let* ((_d (check-dt! "moe-swiglu-elem-grid" dt)) (vw (dt-vec-w dt)))
+      (list m (if (fx= (fxmod ff vw) 0) (ceil-div ff (fx* 256 vw)) (ceil-div ff 256)) 1)))
 
   ;; Emits 128-bit vectorized SwiGLU body for one vector element group.
   (def- swiglu-vec-body ((dt sym)) -> (list str)
     (if (eq dt 'f32)
-      (cat-lines
-        (list
-          (pu/il "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32]|ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd34]")
-          (silu-mul "%f8" "%f0" "%f4") (silu-mul "%f9" "%f1" "%f5")
-          (silu-mul "%f10" "%f2" "%f6") (silu-mul "%f11" "%f3" "%f7")
-          (list (ins "st.global.v4.f32 [%rd33], {%f8, %f9, %f10, %f11}"))))
-      (cat-lines
-        (list
-          (pu/il "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]|ld.global.nc.v4.b32 {%r24, %r25, %r26, %r27}, [%rd34]")
-          (for-n 4 (lambda ((i i64))
-                     (let ((gr (rg "r" (fx+ 20 i))) (ur (rg "r" (fx+ 24 i))) (dr (rg "r" (fx+ 28 i))))
-                       (cat-lines (list (unpack2 dt "%f0" "%f1" gr) (unpack2 dt "%f2" "%f3" ur)
-                                        (silu-mul "%f4" "%f0" "%f2") (silu-mul "%f5" "%f1" "%f3")
-                                        (pack2 dt dr "%f4" "%f5"))))))
-          (list (ins "st.global.v4.b32 [%rd33], {%r28, %r29, %r30, %r31}"))))))
+      (cat-lines (list
+        (pu/il "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32]|ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd34]")
+        (silu-mul "%f8" "%f0" "%f4") (silu-mul "%f9" "%f1" "%f5") (silu-mul "%f10" "%f2" "%f6") (silu-mul "%f11" "%f3" "%f7")
+        (list (ins "st.global.v4.f32 [%rd33], {%f8, %f9, %f10, %f11}"))))
+      (cat-lines (list
+        (list (ins "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]") (ins "ld.global.nc.v4.b32 {%r24, %r25, %r26, %r27}, [%rd34]"))
+        (for-n 4 (lambda ((i i64))
+          (cat-lines (list (unpack2 dt "%f0" "%f1" (rg "r" (fx+ 20 i))) (unpack2 dt "%f2" "%f3" (rg "r" (fx+ 24 i)))
+                           (silu-mul "%f4" "%f0" "%f2") (silu-mul "%f5" "%f1" "%f3") (pack2 dt (rg "r" (fx+ 28 i)) "%f4" "%f5")))))
+        (list (ins "st.global.v4.b32 [%rd33], {%r28, %r29, %r30, %r31}"))))))
 
   ;; Emits the PTX entry lines for moe-swiglu-elem.
-  ;; Params: gate_up [M, 2*F], out [M, F], M, F.
   (def- swiglu-entry ((dt sym)) -> (list str)
-    (let* ((esz (if (eq dt 'f32) 4 2))
-           (vw (dt-vec-w dt))
-           (vmask (fx- vw 1))
-           (ps (list '(s . "gate_up") '(s . "out") '(u32 . "M") '(u32 . "F")))
-           ;; %rd1=gate_up, %rd2=out; %r80=M, %r81=F
-           (needs (list '("%rd20" "%r80" "%r81" "2") '("%rd21" "%r80" "%r81")))
+    (let* ((esz (if (eq dt 'f32) 4 2)) (vw (dt-vec-w dt)) (vmask (fx- vw 1))
+           (ps '((s . "gate_up") (s . "out") (u32 . "M") (u32 . "F")))
+           (needs '(("%rd20" "%r80" "%r81" "2") ("%rd21" "%r80" "%r81")))
            (extra (append (pu/xchk "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|mov.u32 %r91, %nctaid.x;setp.lt.u32 %p29, %r91, %r80")
-                          (list (list "mov.u32 %r91, %nctaid.y" "mul.wide.u32 %rd30, %r91, 256"
-                              (cat "and.b32 %r90, %r81, " (str vmask))
-                              "setp.eq.u32 %p27, %r90, 0"
-                              (cat "mul.lo.u64 %rd31, %rd30, " (str vw))
-                              "selp.u64 %rd30, %rd31, %rd30, %p27"
-                              "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"
-                              "setp.gt.u64 %p27, %rd30, 4294967296" "or.pred %p29, %p29, %p27")))))
-      (cat-lines
-        (list
-          (head (moe-swiglu-elem-name dt) (decl-params ps) 256 0)
-          (load-params ps 1 80)
-          (guard-2d 256 needs extra)
-          (pu/il (cat "mov.u32 %r1, %ctaid.x|setp.ge.u32 %p0, %r1, %r80|@%p0 bra Lsw_end|mov.u32 %r2, %ctaid.y|"
-                     "mov.u32 %r3, %tid.x|mad.lo.u32 %r4, %r2, 256, %r3|mul.lo.u32 %r5, %r1, %r81|shl.b32 %r6, %r5, 1|"
-                     "add.u32 %r7, %r6, %r81|and.b32 %r8, %r81, " (str vmask) "|setp.ne.u32 %p1, %r8, 0|@%p1 bra Lsw_scalar1|mul.lo.u32 %r9, %r4, " (str vw) "|setp.ge.u32 %p2, %r9, %r81|@%p2 bra Lsw_end|or.b64 %rd30, %rd1, %rd2|"
-                     "and.b64 %rd30, %rd30, 15|setp.ne.u64 %p3, %rd30, 0|@%p3 bra Lsw_unaligned|add.u32 %r10, %r6, %r9|"
-                     "add.u32 %r11, %r7, %r9|add.u32 %r12, %r5, %r9"))
-          (addr "%rd32" "%rd1" "%r10" esz)
-          (addr "%rd34" "%rd1" "%r11" esz)
-          (addr "%rd33" "%rd2" "%r12" esz)
-          (swiglu-vec-body dt)
-          (pu/il (cat "bra Lsw_end|Lsw_unaligned:|mov.u32 %r13, 0|Lsw_ulp:|setp.ge.u32 %p4, %r13, " (str vw) "|@%p4 bra Lsw_end|"
-                     "add.u32 %r14, %r9, %r13|add.u32 %r10, %r6, %r14|add.u32 %r11, %r7, %r14|add.u32 %r12, %r5, %r14"))
-          (ld-elem dt "%f0" "%rd1" "%r10") (ld-elem dt "%f1" "%rd1" "%r11")
-          (silu-mul "%f2" "%f0" "%f1") (st-elem dt "%rd2" "%r12" "%f2")
-          (pu/il (cat "add.u32 %r13, %r13, 1|bra Lsw_ulp|Lsw_scalar1:|setp.ge.u32 %p2, %r4, %r81|"
-                     "@%p2 bra Lsw_end|add.u32 %r10, %r6, %r4|add.u32 %r11, %r7, %r4|add.u32 %r12, %r5, %r4"))
-          (ld-elem dt "%f0" "%rd1" "%r10") (ld-elem dt "%f1" "%rd1" "%r11")
-          (silu-mul "%f2" "%f0" "%f1") (st-elem dt "%rd2" "%r12" "%f2")
-          (list "Lsw_end:" (ins "ret") "}")))))
+                          (list (guard-vec-grid "y" "%r81" vw)))))
+      (cat-lines (list
+        (head (moe-swiglu-elem-name dt) (decl-params ps) 256 0) (load-params ps 1 80) (guard-2d 256 needs extra)
+        (pu/il (cat "mov.u32 %r1, %ctaid.x|setp.ge.u32 %p0, %r1, %r80|@%p0 bra Lsw_end|mov.u32 %r2, %ctaid.y|mov.u32 %r3, %tid.x|mad.lo.u32 %r4, %r2, 256, %r3|mul.lo.u32 %r5, %r1, %r81|shl.b32 %r6, %r5, 1|add.u32 %r7, %r6, %r81|and.b32 %r8, %r81, " (str vmask) "|setp.ne.u32 %p1, %r8, 0|@%p1 bra Lsw_scalar1|mul.lo.u32 %r9, %r4, " (str vw) "|setp.ge.u32 %p2, %r9, %r81|@%p2 bra Lsw_end|or.b64 %rd30, %rd1, %rd2|and.b64 %rd30, %rd30, 15|setp.ne.u64 %p3, %rd30, 0|@%p3 bra Lsw_unaligned|add.u32 %r10, %r6, %r9|add.u32 %r11, %r7, %r9|add.u32 %r12, %r5, %r9"))
+        (addr "%rd32" "%rd1" "%r10" esz) (addr "%rd34" "%rd1" "%r11" esz) (addr "%rd33" "%rd2" "%r12" esz) (swiglu-vec-body dt)
+        (pu/il (cat "bra Lsw_end|Lsw_unaligned:|mov.u32 %r13, 0|Lsw_ulp:|setp.ge.u32 %p4, %r13, " (str vw) "|@%p4 bra Lsw_end|add.u32 %r14, %r9, %r13|add.u32 %r10, %r6, %r14|add.u32 %r11, %r7, %r14|add.u32 %r12, %r5, %r14"))
+        (ld-elem dt "%f0" "%rd1" "%r10") (ld-elem dt "%f1" "%rd1" "%r11") (silu-mul "%f2" "%f0" "%f1") (st-elem dt "%rd2" "%r12" "%f2")
+        (pu/il "add.u32 %r13, %r13, 1|bra Lsw_ulp|Lsw_scalar1:|setp.ge.u32 %p2, %r4, %r81|@%p2 bra Lsw_end|add.u32 %r10, %r6, %r4|add.u32 %r11, %r7, %r4|add.u32 %r12, %r5, %r4")
+        (ld-elem dt "%f0" "%rd1" "%r10") (ld-elem dt "%f1" "%rd1" "%r11") (silu-mul "%f2" "%f0" "%f1") (st-elem dt "%rd2" "%r12" "%f2")
+        (pu/il "Lsw_end:|ret|}")))))
   ;; Full PTX module for moe-swiglu-elem targeting arch ("sm_80" or "sm_90").
-  (def moe-swiglu-elem-ptx-for ((arch str) (dt sym)) -> str
-    (let ((_d (check-dt! "moe-swiglu-elem-ptx-for" dt)))
-      (moe-ptx-module-for arch (list (swiglu-entry dt)))))
+  (def moe-swiglu-elem-ptx-for ((arch str) (dt sym)) -> str (let ((_d (check-dt! "moe-swiglu-elem-ptx-for" dt))) (moe-ptx-module-for arch (list (swiglu-entry dt)))))
   ;; Portable sm_80 PTX module for moe-swiglu-elem.
   (def moe-swiglu-elem-ptx ((dt sym)) -> str (moe-swiglu-elem-ptx-for "sm_80" dt))
   ;; Entry name of moe-relu-elem for dtype dt.
-  (def moe-relu-elem-name ((dt sym)) -> str
-    (let ((_d (check-dt! "moe-relu-elem-name" dt)))
-      (cat "moe_relu_elem_" (str dt))))
+  (def moe-relu-elem-name ((dt sym)) -> str (let ((_d (check-dt! "moe-relu-elem-name" dt))) (cat "moe_relu_elem_" (str dt))))
   ;; Block thread count of moe-relu-elem.
   (def moe-relu-elem-threads () -> i64 256)
   ;; Grid dims (gx 1 1) for moe-relu-elem on (dt, N).
   (def moe-relu-elem-grid ((dt sym) (n i64)) -> (list i64)
-    (let* ((_d (check-dt! "moe-relu-elem-grid" dt))
-           (vw (dt-vec-w dt)))
+    (let* ((_d (check-dt! "moe-relu-elem-grid" dt)) (vw (dt-vec-w dt)))
       (list (if (fx= (fxmod n vw) 0) (ceil-div n (fx* 256 vw)) (ceil-div n 256)) 1 1)))
 
   ;; Emits 128-bit vectorized ReLU body.
   (def- relu-vec-body ((dt sym)) -> (list str)
     (if (eq dt 'f32)
-      (pu/il (cat "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32]|max.f32 %f0, %f0, 0f00000000|max.f32 %f1, %f1, 0f00000000|"
-                 "max.f32 %f2, %f2, 0f00000000|max.f32 %f3, %f3, 0f00000000|st.global.v4.f32 [%rd33], {%f0, %f1, %f2, %f3}"))
-      (cat-lines
-        (list
-          (list (ins "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]"))
-          (for-n 4 (lambda ((i i64))
-                     (let ((sr (rg "r" (fx+ 20 i))) (dr (rg "r" (fx+ 24 i))))
-                       (cat-lines (list (unpack2 dt "%f0" "%f1" sr)
-                                        (pu/il "max.f32 %f0, %f0, 0f00000000|max.f32 %f1, %f1, 0f00000000")
-                                        (pack2 dt dr "%f0" "%f1"))))))
-          (list (ins "st.global.v4.b32 [%rd33], {%r24, %r25, %r26, %r27}"))))))
+      (pu/il "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32]|max.f32 %f0, %f0, 0f00000000|max.f32 %f1, %f1, 0f00000000|max.f32 %f2, %f2, 0f00000000|max.f32 %f3, %f3, 0f00000000|st.global.v4.f32 [%rd33], {%f0, %f1, %f2, %f3}")
+      (cat-lines (list
+        (list (ins "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]"))
+        (for-n 4 (lambda ((i i64)) (cat-lines (list (unpack2 dt "%f0" "%f1" (rg "r" (fx+ 20 i))) (pu/il "max.f32 %f0, %f0, 0f00000000|max.f32 %f1, %f1, 0f00000000") (pack2 dt (rg "r" (fx+ 24 i)) "%f0" "%f1")))))
+        (list (ins "st.global.v4.b32 [%rd33], {%r24, %r25, %r26, %r27}"))))))
 
   ;; Emits the PTX entry lines for moe-relu-elem.
-  ;; Params: in [N], out [N], N.
   (def- relu-entry ((dt sym)) -> (list str)
-    (let* ((esz (if (eq dt 'f32) 4 2))
-           (vw (dt-vec-w dt))
-           (vmask (fx- vw 1))
-           (ps (list '(s . "in") '(s . "out") '(u32 . "N")))
-           (needs (list '("%rd20" "%r80") '("%rd21" "%r80")))
-           (extra (list '("setp.eq.u32 %p29, %r80, 0")
-                        (list "mov.u32 %r91, %nctaid.x" "mul.wide.u32 %rd30, %r91, 256"
-                              (cat "and.b32 %r90, %r80, " (str vmask))
-                              "setp.eq.u32 %p27, %r90, 0"
-                              (cat "mul.lo.u64 %rd31, %rd30, " (str vw))
-                              "selp.u64 %rd30, %rd31, %rd30, %p27"
-                              "cvt.u64.u32 %rd31, %r80" "setp.lt.u64 %p29, %rd30, %rd31"
-                              "setp.gt.u64 %p27, %rd30, 4294967296" "or.pred %p29, %p29, %p27"))))
-      (cat-lines
-        (list
-          (head (moe-relu-elem-name dt) (decl-params ps) 256 0)
-          (load-params ps 1 80)
-          (guard-1d 256 needs extra)
-          (pu/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mad.lo.u32 %r3, %r1, 256, %r2|and.b32 %r4, %r80, " (str vmask) "|setp.ne.u32 %p1, %r4, 0|@%p1 bra Lrl_scalar1|mul.lo.u32 %r5, %r3, " (str vw) "|setp.ge.u32 %p2, %r5, %r80|"
-                     "@%p2 bra Lrl_end|or.b64 %rd30, %rd1, %rd2|and.b64 %rd30, %rd30, 15|setp.ne.u64 %p3, %rd30, 0|@%p3 bra Lrl_unaligned"))
-          (addr "%rd32" "%rd1" "%r5" esz)
-          (addr "%rd33" "%rd2" "%r5" esz)
-          (relu-vec-body dt)
-          (pu/il (cat "bra Lrl_end|Lrl_unaligned:|mov.u32 %r6, 0|Lrl_ulp:|setp.ge.u32 %p4, %r6, " (str vw) "|@%p4 bra Lrl_end|add.u32 %r7, %r5, %r6"))
-          (ld-elem dt "%f0" "%rd1" "%r7") (list (ins "max.f32 %f0, %f0, 0f00000000"))
-          (st-elem dt "%rd2" "%r7" "%f0")
-          (pu/il "add.u32 %r6, %r6, 1|bra Lrl_ulp|Lrl_scalar1:|setp.ge.u32 %p2, %r3, %r80|@%p2 bra Lrl_end")
-          (ld-elem dt "%f0" "%rd1" "%r3") (list (ins "max.f32 %f0, %f0, 0f00000000"))
-          (st-elem dt "%rd2" "%r3" "%f0")
-          (list "Lrl_end:" (ins "ret") "}")))))
+    (let* ((esz (if (eq dt 'f32) 4 2)) (vw (dt-vec-w dt)) (vmask (fx- vw 1))
+           (ps '((s . "in") (s . "out") (u32 . "N"))) (needs '(("%rd20" "%r80") ("%rd21" "%r80")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0") (guard-vec-grid "x" "%r80" vw))))
+      (cat-lines (list
+        (head (moe-relu-elem-name dt) (decl-params ps) 256 0) (load-params ps 1 80) (guard-1d 256 needs extra)
+        (pu/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mad.lo.u32 %r3, %r1, 256, %r2|and.b32 %r4, %r80, " (str vmask) "|setp.ne.u32 %p1, %r4, 0|@%p1 bra Lrl_scalar1|mul.lo.u32 %r5, %r3, " (str vw) "|setp.ge.u32 %p2, %r5, %r80|@%p2 bra Lrl_end|or.b64 %rd30, %rd1, %rd2|and.b64 %rd30, %rd30, 15|setp.ne.u64 %p3, %rd30, 0|@%p3 bra Lrl_unaligned"))
+        (addr "%rd32" "%rd1" "%r5" esz) (addr "%rd33" "%rd2" "%r5" esz) (relu-vec-body dt)
+        (pu/il (cat "bra Lrl_end|Lrl_unaligned:|mov.u32 %r6, 0|Lrl_ulp:|setp.ge.u32 %p4, %r6, " (str vw) "|@%p4 bra Lrl_end|add.u32 %r7, %r5, %r6"))
+        (ld-elem dt "%f0" "%rd1" "%r7") (list (ins "max.f32 %f0, %f0, 0f00000000")) (st-elem dt "%rd2" "%r7" "%f0")
+        (pu/il "add.u32 %r6, %r6, 1|bra Lrl_ulp|Lrl_scalar1:|setp.ge.u32 %p2, %r3, %r80|@%p2 bra Lrl_end")
+        (ld-elem dt "%f0" "%rd1" "%r3") (list (ins "max.f32 %f0, %f0, 0f00000000")) (st-elem dt "%rd2" "%r3" "%f0")
+        (pu/il "Lrl_end:|ret|}")))))
   ;; Full PTX module for moe-relu-elem targeting arch ("sm_80" or "sm_90").
-  (def moe-relu-elem-ptx-for ((arch str) (dt sym)) -> str
-    (let ((_d (check-dt! "moe-relu-elem-ptx-for" dt)))
-      (moe-ptx-module-for arch (list (relu-entry dt)))))
+  (def moe-relu-elem-ptx-for ((arch str) (dt sym)) -> str (let ((_d (check-dt! "moe-relu-elem-ptx-for" dt))) (moe-ptx-module-for arch (list (relu-entry dt)))))
   ;; Portable sm_80 PTX module for moe-relu-elem.
   (def moe-relu-elem-ptx ((dt sym)) -> str (moe-relu-elem-ptx-for "sm_80" dt))
   ;; Entry name of moe-unpermute-combine for dtype dt.
-  (def moe-unpermute-combine-name ((dt sym)) -> str
-    (let ((_d (check-dt! "moe-unpermute-combine-name" dt)))
-      (cat "moe_unpermute_combine_" (str dt))))
+  (def moe-unpermute-combine-name ((dt sym)) -> str (let ((_d (check-dt! "moe-unpermute-combine-name" dt))) (cat "moe_unpermute_combine_" (str dt))))
   ;; Block thread count of moe-unpermute-combine.
   (def moe-unpermute-combine-threads () -> i64 256)
   ;; Grid dims (gx gy 1) for moe-unpermute-combine on (dt, T, D).
   (def moe-unpermute-combine-grid ((dt sym) (t-tok i64) (d-dim i64)) -> (list i64)
-    (let* ((_d (check-dt! "moe-unpermute-combine-grid" dt))
-           (vw (dt-vec-w dt))
-           (gy (if (fx= (fxmod d-dim vw) 0) (ceil-div d-dim (fx* 256 vw)) (ceil-div d-dim 256))))
-      (list t-tok gy 1)))
+    (let* ((_d (check-dt! "moe-unpermute-combine-grid" dt)) (vw (dt-vec-w dt)))
+      (list t-tok (if (fx= (fxmod d-dim vw) 0) (ceil-div d-dim (fx* 256 vw)) (ceil-div d-dim 256)) 1)))
 
   ;; Emits vectorized k-accumulation body for moe-unpermute-combine (acc in %f0..%f3 or %f0..%f7).
   (def- unperm-vec-acc ((dt sym)) -> (list str)
     (if (eq dt 'f32)
-      (pu/il (cat "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd32]|fma.rn.f32 %f0, %f12, %f16, %f0|"
-                 "fma.rn.f32 %f1, %f12, %f17, %f1|fma.rn.f32 %f2, %f12, %f18, %f2|fma.rn.f32 %f3, %f12, %f19, %f3"))
-      (cat-lines
-        (list
-          (list (ins "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]"))
-          (for-n 4 (lambda ((i i64))
-                     (let ((sr (rg "r" (fx+ 20 i)))
-                           (a0 (rg "f" (fx* 2 i))) (a1 (rg "f" (fx+ (fx* 2 i) 1))))
-                       (cat-lines (list (unpack2 dt "%f16" "%f17" sr)
-                                        (pu/il (cat "fma.rn.f32 " a0 ", %f12, %f16, " a0 "|fma.rn.f32 " a1 ", %f12, %f17, " a1)))))))))))
+      (pu/il "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd32]|fma.rn.f32 %f0, %f12, %f16, %f0|fma.rn.f32 %f1, %f12, %f17, %f1|fma.rn.f32 %f2, %f12, %f18, %f2|fma.rn.f32 %f3, %f12, %f19, %f3")
+      (cat-lines (list (list (ins "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]"))
+        (for-n 4 (lambda ((i i64)) (let ((a0 (rg "f" (fx* 2 i))) (a1 (rg "f" (fx+ (fx* 2 i) 1))))
+          (cat-lines (list (unpack2 dt "%f16" "%f17" (rg "r" (fx+ 20 i))) (pu/il (cat "fma.rn.f32 " a0 ", %f12, %f16, " a0 "|fma.rn.f32 " a1 ", %f12, %f17, " a1)))))))))))
 
   ;; Emits vectorized store for moe-unpermute-combine.
   (def- unperm-vec-st ((dt sym)) -> (list str)
-    (if (eq dt 'f32)
-      (list (ins "st.global.v4.f32 [%rd33], {%f0, %f1, %f2, %f3}"))
-      (cat-lines
-        (list
-          (for-n 4 (lambda ((i i64))
-                     (pack2 dt (rg "r" (fx+ 24 i)) (rg "f" (fx* 2 i)) (rg "f" (fx+ (fx* 2 i) 1)))))
-          (list (ins "st.global.v4.b32 [%rd33], {%r24, %r25, %r26, %r27}"))))))
+    (if (eq dt 'f32) (list (ins "st.global.v4.f32 [%rd33], {%f0, %f1, %f2, %f3}"))
+      (cat-lines (list (for-n 4 (lambda ((i i64)) (pack2 dt (rg "r" (fx+ 24 i)) (rg "f" (fx* 2 i)) (rg "f" (fx+ (fx* 2 i) 1)))))
+                       (list (ins "st.global.v4.b32 [%rd33], {%r24, %r25, %r26, %r27}"))))))
+
+  ;; Emits one scalar k-reduction + store for moe-unpermute-combine over column register col-r (label prefix pfx).
+  (def- unperm-scalar-k ((dt sym) (col-r str) (pfx str)) -> (list str)
+    (cat-lines (list
+      (pu/il (cat "mov.f32 %f0, 0f00000000|mov.u32 %r11, 0|" pfx "klp:|setp.ge.u32 %p7, %r11, %r82|@%p7 bra " pfx "kdone|shl.b32 %r12, %r11, 2|add.u32 %r12, %r94, %r12|ld.shared.s32 %r13, [%r12]|ld.shared.f32 %f12, [%r12+32]|setp.lt.s32 %p8, %r13, 0|@%p8 bra " pfx "knext|mad.lo.u32 %r14, %r13, %r81, " col-r))
+      (ld-elem dt "%f16" "%rd1" "%r14")
+      (pu/il (cat "fma.rn.f32 %f0, %f12, %f16, %f0|" pfx "knext:|add.u32 %r11, %r11, 1|bra " pfx "klp|" pfx "kdone:|add.u32 %r15, %r8, " col-r))
+      (st-elem dt "%rd4" "%r15" "%f0"))))
 
   ;; Emits the PTX entry lines for moe-unpermute-combine.
-  ;; Params: y_perm [in_rows, D], scatter_idx [T*K] i32, topk_w [T, K] f32, y_out [T, D], T, D, K, in_rows.
-  ;; Shared memory (64 B): [0..31]=slot[8] s32, [32..63]=w[8] f32.
   (def- unperm-entry ((dt sym)) -> (list str)
-    (let* ((esz (if (eq dt 'f32) 4 2))
-           (vw (dt-vec-w dt))
-           (vmask (fx- vw 1))
+    (let* ((esz (if (eq dt 'f32) 4 2)) (vw (dt-vec-w dt)) (vmask (fx- vw 1))
            (ps (pu/ps "s:y_perm|s:scatter_idx|s:topk_w|s:y_out|u32:T|u32:D|u32:K|u32:in_rows"))
-           ;; %rd1=y_perm, %rd2=scatter_idx, %rd3=topk_w, %rd4=y_out; %r80=T, %r81=D, %r82=K, %r83=in_rows
            (needs (pu/nds "%rd20:%r83,%r81|%rd21:%r80,%r82|%rd22:%r80,%r82|%rd23:%r80,%r81"))
-           (extra (append (pu/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.eq.u32 %p29, %r82, 0|"
-                                       "setp.gt.u32 %p29, %r82, 8|setp.eq.u32 %p29, %r83, 0|mov.u32 %r91, %nctaid.x;setp.lt.u32 %p29, %r91, %r80"))
-                          (list (list "mov.u32 %r91, %nctaid.y" "mul.wide.u32 %rd30, %r91, 256"
-                              (cat "and.b32 %r90, %r81, " (str vmask))
-                              "setp.eq.u32 %p27, %r90, 0"
-                              (cat "mul.lo.u64 %rd31, %rd30, " (str vw))
-                              "selp.u64 %rd30, %rd31, %rd30, %p27"
-                              "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"
-                              "setp.gt.u64 %p27, %rd30, 4294967296" "or.pred %p29, %p29, %p27")))))
-      (cat-lines
-        (list
-          (head (moe-unpermute-combine-name dt) (decl-params ps) 256 64)
-          (load-params ps 1 80)
-          (guard-2d 256 needs extra)
-          (pu/il (cat "mov.u32 %r1, %ctaid.x|setp.ge.u32 %p0, %r1, %r80|@%p0 bra Lup_end|mov.u32 %r2, %tid.x|"
-                     "setp.ge.u32 %p1, %r2, %r82|@%p1 bra Lup_sync|mad.lo.u32 %r3, %r1, %r82, %r2"))
-          (addr "%rd32" "%rd2" "%r3" 4)
-          (addr "%rd33" "%rd3" "%r3" 4)
-          (pu/il (cat "ld.global.nc.s32 %r4, [%rd32]|ld.global.nc.f32 %f10, [%rd33]|setp.ge.s32 %p2, %r4, 0|"
-                     "setp.ge.u32 %p3, %r4, %r83|and.pred %p2, %p2, %p3|@%p2 trap|shl.b32 %r5, %r2, 2|add.u32 %r5, %r94, %r5|"
-                     "st.shared.s32 [%r5], %r4|st.shared.f32 [%r5+32], %f10|Lup_sync:|bar.sync 0|mov.u32 %r6, %ctaid.y|"
-                     "mad.lo.u32 %r7, %r6, 256, %r2|mul.lo.u32 %r8, %r1, %r81|and.b32 %r9, %r81, " (str vmask) "|setp.ne.u32 %p4, %r9, 0|@%p4 bra Lup_scalar1|mul.lo.u32 %r10, %r7, " (str vw) "|setp.ge.u32 %p5, %r10, %r81|"
-                     "@%p5 bra Lup_end|or.b64 %rd30, %rd1, %rd4|and.b64 %rd30, %rd30, 15|setp.ne.u64 %p6, %rd30, 0|@%p6 bra Lup_unaligned"))
-          (for-n vw (lambda ((i i64)) (list (ins (cat "mov.f32 " (rg "f" i) ", 0f00000000")))))
-          (pu/il (cat "mov.u32 %r11, 0|Lup_vklp:|setp.ge.u32 %p7, %r11, %r82|@%p7 bra Lup_vkdone|shl.b32 %r12, %r11, 2|"
-                     "add.u32 %r12, %r94, %r12|ld.shared.s32 %r13, [%r12]|ld.shared.f32 %f12, [%r12+32]|setp.lt.s32 %p8, %r13, 0|"
-                     "@%p8 bra Lup_vknext|mad.lo.u32 %r14, %r13, %r81, %r10"))
-          (addr "%rd32" "%rd1" "%r14" esz)
-          (unperm-vec-acc dt)
-          (pu/il "Lup_vknext:|add.u32 %r11, %r11, 1|bra Lup_vklp|Lup_vkdone:|add.u32 %r15, %r8, %r10")
-          (addr "%rd33" "%rd4" "%r15" esz)
-          (unperm-vec-st dt)
-          (pu/il (cat "bra Lup_end|Lup_unaligned:|mov.u32 %r16, 0|Lup_ulp:|setp.ge.u32 %p9, %r16, " (str vw) "|@%p9 bra Lup_end|add.u32 %r17, %r10, %r16|"
-                     "mov.f32 %f0, 0f00000000|mov.u32 %r11, 0|Lup_uklp:|setp.ge.u32 %p7, %r11, %r82|@%p7 bra Lup_ukdone|shl.b32 %r12, %r11, 2|"
-                     "add.u32 %r12, %r94, %r12|ld.shared.s32 %r13, [%r12]|ld.shared.f32 %f12, [%r12+32]|setp.lt.s32 %p8, %r13, 0|@%p8 bra Lup_uknext|"
-                     "mad.lo.u32 %r14, %r13, %r81, %r17"))
-          (ld-elem dt "%f16" "%rd1" "%r14")
-          (pu/il "fma.rn.f32 %f0, %f12, %f16, %f0|Lup_uknext:|add.u32 %r11, %r11, 1|bra Lup_uklp|Lup_ukdone:|add.u32 %r15, %r8, %r17")
-          (st-elem dt "%rd4" "%r15" "%f0")
-          (pu/il (cat "add.u32 %r16, %r16, 1|bra Lup_ulp|Lup_scalar1:|setp.ge.u32 %p5, %r7, %r81|@%p5 bra Lup_end|"
-                     "mov.f32 %f0, 0f00000000|mov.u32 %r11, 0|Lup_sklp:|setp.ge.u32 %p7, %r11, %r82|@%p7 bra Lup_skdone|"
-                     "shl.b32 %r12, %r11, 2|add.u32 %r12, %r94, %r12|ld.shared.s32 %r13, [%r12]|ld.shared.f32 %f12, [%r12+32]|"
-                     "setp.lt.s32 %p8, %r13, 0|@%p8 bra Lup_sknext|mad.lo.u32 %r14, %r13, %r81, %r7"))
-          (ld-elem dt "%f16" "%rd1" "%r14")
-          (pu/il "fma.rn.f32 %f0, %f12, %f16, %f0|Lup_sknext:|add.u32 %r11, %r11, 1|bra Lup_sklp|Lup_skdone:|add.u32 %r15, %r8, %r7")
-          (st-elem dt "%rd4" "%r15" "%f0")
-          (list "Lup_end:" (ins "ret") "}")))))
+           (extra (append (pu/xchk "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 8|setp.eq.u32 %p29, %r83, 0|mov.u32 %r91, %nctaid.x;setp.lt.u32 %p29, %r91, %r80")
+                          (list (guard-vec-grid "y" "%r81" vw)))))
+      (cat-lines (list
+        (head (moe-unpermute-combine-name dt) (decl-params ps) 256 64) (load-params ps 1 80) (guard-2d 256 needs extra)
+        (pu/il "mov.u32 %r1, %ctaid.x|setp.ge.u32 %p0, %r1, %r80|@%p0 bra Lup_end|mov.u32 %r2, %tid.x|setp.ge.u32 %p1, %r2, %r82|@%p1 bra Lup_sync|mad.lo.u32 %r3, %r1, %r82, %r2")
+        (addr "%rd32" "%rd2" "%r3" 4) (addr "%rd33" "%rd3" "%r3" 4)
+        (pu/il (cat "ld.global.nc.s32 %r4, [%rd32]|ld.global.nc.f32 %f10, [%rd33]|setp.ge.s32 %p2, %r4, 0|setp.ge.u32 %p3, %r4, %r83|and.pred %p2, %p2, %p3|@%p2 trap|shl.b32 %r5, %r2, 2|add.u32 %r5, %r94, %r5|st.shared.s32 [%r5], %r4|st.shared.f32 [%r5+32], %f10|Lup_sync:|bar.sync 0|mov.u32 %r6, %ctaid.y|mad.lo.u32 %r7, %r6, 256, %r2|mul.lo.u32 %r8, %r1, %r81|and.b32 %r9, %r81, " (str vmask) "|setp.ne.u32 %p4, %r9, 0|@%p4 bra Lup_scalar1|mul.lo.u32 %r10, %r7, " (str vw) "|setp.ge.u32 %p5, %r10, %r81|@%p5 bra Lup_end|or.b64 %rd30, %rd1, %rd4|and.b64 %rd30, %rd30, 15|setp.ne.u64 %p6, %rd30, 0|@%p6 bra Lup_unaligned"))
+        (for-n vw (lambda ((i i64)) (list (ins (cat "mov.f32 " (rg "f" i) ", 0f00000000")))))
+        (pu/il "mov.u32 %r11, 0|Lup_vklp:|setp.ge.u32 %p7, %r11, %r82|@%p7 bra Lup_vkdone|shl.b32 %r12, %r11, 2|add.u32 %r12, %r94, %r12|ld.shared.s32 %r13, [%r12]|ld.shared.f32 %f12, [%r12+32]|setp.lt.s32 %p8, %r13, 0|@%p8 bra Lup_vknext|mad.lo.u32 %r14, %r13, %r81, %r10")
+        (addr "%rd32" "%rd1" "%r14" esz) (unperm-vec-acc dt)
+        (pu/il "Lup_vknext:|add.u32 %r11, %r11, 1|bra Lup_vklp|Lup_vkdone:|add.u32 %r15, %r8, %r10")
+        (addr "%rd33" "%rd4" "%r15" esz) (unperm-vec-st dt)
+        (pu/il (cat "bra Lup_end|Lup_unaligned:|mov.u32 %r16, 0|Lup_ulp:|setp.ge.u32 %p9, %r16, " (str vw) "|@%p9 bra Lup_end|add.u32 %r17, %r10, %r16"))
+        (unperm-scalar-k dt "%r17" "Lup_u")
+        (pu/il "add.u32 %r16, %r16, 1|bra Lup_ulp|Lup_scalar1:|setp.ge.u32 %p5, %r7, %r81|@%p5 bra Lup_end")
+        (unperm-scalar-k dt "%r7" "Lup_s") (pu/il "Lup_end:|ret|}")))))
   ;; Full PTX module for moe-unpermute-combine targeting arch ("sm_80" or "sm_90").
-  (def moe-unpermute-combine-ptx-for ((arch str) (dt sym)) -> str
-    (let ((_d (check-dt! "moe-unpermute-combine-ptx-for" dt)))
-      (moe-ptx-module-for arch (list (unperm-entry dt)))))
+  (def moe-unpermute-combine-ptx-for ((arch str) (dt sym)) -> str (let ((_d (check-dt! "moe-unpermute-combine-ptx-for" dt))) (moe-ptx-module-for arch (list (unperm-entry dt)))))
   ;; Portable sm_80 PTX module for moe-unpermute-combine.
   (def moe-unpermute-combine-ptx ((dt sym)) -> str (moe-unpermute-combine-ptx-for "sm_80" dt))
   ;; Entry name of moe-unpermute-bwd for dtype dt.
-  (def moe-unpermute-bwd-name ((dt sym)) -> str
-    (let ((_d (check-dt! "moe-unpermute-bwd-name" dt)))
-      (cat "moe_unpermute_bwd_" (str dt))))
+  (def moe-unpermute-bwd-name ((dt sym)) -> str (let ((_d (check-dt! "moe-unpermute-bwd-name" dt))) (cat "moe_unpermute_bwd_" (str dt))))
   ;; Block thread count of moe-unpermute-bwd.
   (def moe-unpermute-bwd-threads () -> i64 256)
   ;; Grid dims (T*K 1 1) for moe-unpermute-bwd.
-  (def moe-unpermute-bwd-grid ((t-tok i64) (top-k i64)) -> (list i64)
-    (list (fx* t-tok top-k) 1 1))
+  (def moe-unpermute-bwd-grid ((t-tok i64) (top-k i64)) -> (list i64) (list (fx* t-tok top-k) 1 1))
 
   ;; Emits the PTX entry lines for moe-unpermute-bwd.
   ;; Params: dy [T,D], y_perm [in_rows,D], scatter_idx [T*K] i32, topk_w [T,K] f32,
@@ -660,9 +481,7 @@
            ;; %rd1=dy, %rd2=y_perm, %rd3=scatter_idx, %rd4=topk_w, %rd5=dy_perm, %rd6=dw
            ;; %r80=T, %r81=D, %r82=K, %r83=in_rows
            (needs (pu/nds "%rd20:%r80,%r81|%rd21:%r83,%r81|%rd22:%r80,%r82|%rd23:%r80,%r82|%rd24:%r83,%r81|%rd25:%r80,%r82"))
-           (extra (pu/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|"
-                               "setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 8|setp.eq.u32 %p29, %r83, 0|"
-                               "mov.u32 %r91, %nctaid.x;mul.wide.u32 %rd30, %r80, %r82;cvt.u64.u32 %rd31, %r91;setp.lt.u64 %p29, %rd31, %rd30"))))
+           (extra (pu/xchk "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 8|setp.eq.u32 %p29, %r83, 0|mov.u32 %r91, %nctaid.x;mul.wide.u32 %rd30, %r80, %r82;cvt.u64.u32 %rd31, %r91;setp.lt.u64 %p29, %rd31, %rd30")))
       (cat-lines
         (list
           (head (moe-unpermute-bwd-name dt) (decl-params ps) 256 32)
@@ -671,19 +490,14 @@
           (pu/il "mov.u32 %r1, %ctaid.x|mul.lo.u32 %r2, %r80, %r82|setp.ge.u32 %p0, %r1, %r2|@%p0 bra Lub_end|mov.u32 %r3, %tid.x")
           (addr "%rd32" "%rd3" "%r1" 4)
           (addr "%rd33" "%rd4" "%r1" 4)
-          (pu/il (cat "ld.global.nc.s32 %r4, [%rd32]|ld.global.nc.f32 %f1, [%rd33]|setp.lt.s32 %p1, %r4, 0|@%p1 bra Lub_drop|setp.ge.u32 %p2, %r4, %r83|"
-                     "@%p2 trap|div.u32 %r5, %r1, %r82|mul.lo.u32 %r6, %r5, %r81|mul.lo.u32 %r7, %r4, %r81|mov.f32 %f0, 0f00000000|mov.u32 %r8, %r3|"
-                     "Lub_dlp:|setp.ge.u32 %p3, %r8, %r81|@%p3 bra Lub_ddone|add.u32 %r9, %r6, %r8|add.u32 %r10, %r7, %r8"))
+          (pu/il "ld.global.nc.s32 %r4, [%rd32]|ld.global.nc.f32 %f1, [%rd33]|setp.lt.s32 %p1, %r4, 0|@%p1 bra Lub_drop|setp.ge.u32 %p2, %r4, %r83|@%p2 trap|div.u32 %r5, %r1, %r82|mul.lo.u32 %r6, %r5, %r81|mul.lo.u32 %r7, %r4, %r81|mov.f32 %f0, 0f00000000|mov.u32 %r8, %r3|Lub_dlp:|setp.ge.u32 %p3, %r8, %r81|@%p3 bra Lub_ddone|add.u32 %r9, %r6, %r8|add.u32 %r10, %r7, %r8")
           (ld-elem dt "%f2" "%rd1" "%r9")
           (ld-elem dt "%f3" "%rd2" "%r10")
           (list (ins "mul.rn.f32 %f4, %f1, %f2") (ins "fma.rn.f32 %f0, %f2, %f3, %f0"))
           (st-elem dt "%rd5" "%r10" "%f4")
           (pu/il "add.u32 %r8, %r8, 256|bra Lub_dlp|Lub_ddone:")
           (shfl-sum32 "%f0")
-          (pu/il (cat "shr.u32 %r11, %r3, 5|and.b32 %r12, %r3, 31|setp.ne.u32 %p4, %r12, 0|@%p4 bra Lub_w0|shl.b32 %r13, %r11, 2|"
-                     "add.u32 %r13, %r94, %r13|st.shared.f32 [%r13], %f0|Lub_w0:|bar.sync 0|setp.ne.u32 %p5, %r11, 0|"
-                     "@%p5 bra Lub_end|mov.f32 %f5, 0f00000000|setp.ge.u32 %p6, %r12, 8|@%p6 bra Lub_wred|shl.b32 %r13, %r12, 2|"
-                     "add.u32 %r13, %r94, %r13|ld.shared.f32 %f5, [%r13]|Lub_wred:"))
+          (pu/il "shr.u32 %r11, %r3, 5|and.b32 %r12, %r3, 31|setp.ne.u32 %p4, %r12, 0|@%p4 bra Lub_w0|shl.b32 %r13, %r11, 2|add.u32 %r13, %r94, %r13|st.shared.f32 [%r13], %f0|Lub_w0:|bar.sync 0|setp.ne.u32 %p5, %r11, 0|@%p5 bra Lub_end|mov.f32 %f5, 0f00000000|setp.ge.u32 %p6, %r12, 8|@%p6 bra Lub_wred|shl.b32 %r13, %r12, 2|add.u32 %r13, %r94, %r13|ld.shared.f32 %f5, [%r13]|Lub_wred:")
           (shfl-sum8 "%f5")
           (list (ins "setp.ne.u32 %p7, %r12, 0") (ins "@%p7 bra Lub_end"))
           (addr "%rd33" "%rd6" "%r1" 4)
@@ -710,27 +524,21 @@
     (let* ((ps (pu/ps "s:topk_w|s:topk_ids|s:dw|s:d_logits|u32:T|u32:E|u32:K"))
            ;; %rd1=topk_w, %rd2=topk_ids, %rd3=dw, %rd4=d_logits; %r80=T, %r81=E, %r82=K
            (needs (pu/nds "%rd20:%r80,%r82|%rd21:%r80,%r82|%rd22:%r80,%r82|%rd23:%r80,%r81"))
-           (extra (pu/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 64|"
-                               "setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 8|setp.gt.u32 %p29, %r82, %r81|"
-                               "mov.u32 %r91, %nctaid.x;mul.wide.u32 %rd30, %r91, 8;cvt.u64.u32 %rd31, %r80;setp.lt.u64 %p29, %rd30, %rd31;setp.gt.u64 %p27, %rd30, 4294967296;or.pred %p29, %p29, %p27"))))
+           (extra (pu/xchk "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 64|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 8|setp.gt.u32 %p29, %r82, %r81|mov.u32 %r91, %nctaid.x;mul.wide.u32 %rd30, %r91, 8;cvt.u64.u32 %rd31, %r80;setp.lt.u64 %p29, %rd30, %rd31;setp.gt.u64 %p27, %rd30, 4294967296;or.pred %p29, %p29, %p27")))
       (cat-lines
         (list
           (head (moe-topk-softmax-bwd-name) (decl-params ps) 256 0)
           (load-params ps 1 80)
           (guard-1d 256 needs extra)
-          (pu/il (cat "mov.u32 %r1, %tid.x|mov.u32 %r2, %ctaid.x|shr.u32 %r3, %r1, 5|and.b32 %r4, %r1, 31|"
-                     "mad.lo.u32 %r5, %r2, 8, %r3|setp.ge.u32 %p0, %r5, %r80|@%p0 bra Lrb_end|mul.lo.u32 %r6, %r5, %r81|"
-                     "setp.ge.u32 %p1, %r4, %r81|@%p1 bra Lrb_z1|add.u32 %r7, %r6, %r4"))
+          (pu/il "mov.u32 %r1, %tid.x|mov.u32 %r2, %ctaid.x|shr.u32 %r3, %r1, 5|and.b32 %r4, %r1, 31|mad.lo.u32 %r5, %r2, 8, %r3|setp.ge.u32 %p0, %r5, %r80|@%p0 bra Lrb_end|mul.lo.u32 %r6, %r5, %r81|setp.ge.u32 %p1, %r4, %r81|@%p1 bra Lrb_z1|add.u32 %r7, %r6, %r4")
           (addr "%rd33" "%rd4" "%r7" 4)
           (pu/il "st.global.f32 [%rd33], 0f00000000|Lrb_z1:|add.u32 %r8, %r4, 32|setp.ge.u32 %p2, %r8, %r81|@%p2 bra Lrb_zdone|add.u32 %r7, %r6, %r8")
           (addr "%rd33" "%rd4" "%r7" 4)
-          (pu/il (cat "st.global.f32 [%rd33], 0f00000000|Lrb_zdone:|bar.warp.sync 0xffffffff|mov.f32 %f0, 0f00000000|"
-                     "setp.ge.u32 %p3, %r4, %r82|@%p3 bra Lrb_red|mad.lo.u32 %r9, %r5, %r82, %r4"))
+          (pu/il "st.global.f32 [%rd33], 0f00000000|Lrb_zdone:|bar.warp.sync 0xffffffff|mov.f32 %f0, 0f00000000|setp.ge.u32 %p3, %r4, %r82|@%p3 bra Lrb_red|mad.lo.u32 %r9, %r5, %r82, %r4")
           (addr "%rd32" "%rd1" "%r9" 4)
           (addr "%rd33" "%rd2" "%r9" 4)
           (addr "%rd34" "%rd3" "%r9" 4)
-          (pu/il (cat "ld.global.nc.f32 %f1, [%rd32]|ld.global.nc.u32 %r10, [%rd33]|ld.global.nc.f32 %f2, [%rd34]|"
-                     "setp.ge.u32 %p4, %r10, %r81|@%p4 trap|mul.rn.f32 %f0, %f1, %f2|Lrb_red:"))
+          (pu/il "ld.global.nc.f32 %f1, [%rd32]|ld.global.nc.u32 %r10, [%rd33]|ld.global.nc.f32 %f2, [%rd34]|setp.ge.u32 %p4, %r10, %r81|@%p4 trap|mul.rn.f32 %f0, %f1, %f2|Lrb_red:")
           (shfl-sum8 "%f0")
           (pu/il "@%p3 bra Lrb_end|sub.rn.f32 %f3, %f2, %f0|mul.rn.f32 %f3, %f1, %f3|add.u32 %r11, %r6, %r10")
           (addr "%rd33" "%rd4" "%r11" 4)
