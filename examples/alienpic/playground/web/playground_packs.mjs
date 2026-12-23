@@ -1,5 +1,5 @@
 // examples/alienpic/playground/web/playground_packs.mjs
-// Thin browser Fetch + Cache API + WebCrypto SHA-256 pack loader backed by Pure-Alien pg_packs_core.aln.
+// Thin browser Fetch + Cache API + WebCrypto SHA-256 pack loader over Pure-Alien pg_packs_core.aln.
 
 import { base64ToBytes, bytesToBase64 } from "./playground_wasm_rt.mjs";
 import { pgCoreCall, pgRunScript } from "./playground_core_bridge.mjs";

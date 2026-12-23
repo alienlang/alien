@@ -1,9 +1,8 @@
 // examples/alienpic/playground/web/playground_os_host.mjs
-// Thin Wasm microkernel broker backed by Pure-Alien pg_os_core.aln (manifest, snapshot, revocation planning) and
-// pg_os_script.aln step machines (gates, CAS VFS, one-shot approvals, crash/respawn, IPC, reboot, proofs, shell).
-// Drives stateful alien_os.wasm strictly via Section 10.2 ABI: os_k_boot / os_k_exec / os_k_read.
+// Thin alien_os.wasm broker (Section 10.2 ABI: os_k_boot / os_k_exec / os_k_read) over Pure-Alien pg_os_core.aln
+// plans and pg_os_script.aln step machines (gates, CAS VFS, approvals, crash/respawn, IPC, reboot, proofs, shell).
 
-import { assertDisjointRegions, assertWasmRegion, compileWasmModule, readWasmCString } from "./playground_wasm_rt.mjs";
+import { allocWasmRegion, assertWasmRegion, compileWasmModule, readWasmCString } from "./playground_wasm_rt.mjs";
 import { pgCoreCall, pgRunScript, pgRunScriptSync } from "./playground_core_bridge.mjs";
 
 const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -15,7 +14,7 @@ const makeWasmImports = () => ({
   env: { alien_js_log: () => {}, alien_js_time_ns: () => BigInt(Math.floor((typeof performance !== "undefined" ? performance.now() : Date.now()) * 1e6)) },
 });
 
-/** Build Section 10.4 AlienOS Boot Manifest via Pure-Alien pg_os_core.aln. */
+/** Section 10.4 AlienOS Boot Manifest (Pure-Alien pg_os_core). */
 export function buildPlaygroundOsManifest({ framedReadOnly = false, initialFiles = {} } = {}) {
   const r = pgCoreCall("os_manifest", { framedReadOnly: Boolean(framedReadOnly), initialFiles: initialFiles || {} }, 262144);
   if (!r?.ok || !r.manifest) throw new Error(r?.error || "ERR_OS_MANIFEST: failed to build AlienOS manifest");
@@ -31,24 +30,22 @@ function instantiateOsExports(osWasmMod) {
 }
 
 function allocOsBytes(cur, bytes, label) {
-  const n = Math.max(1, bytes.length), ptr = cur.alien_wasm_alloc(n);
-  assertWasmRegion(cur.memory, ptr, n, label);
+  const n = Math.max(1, bytes.length), ptr = allocWasmRegion(cur.memory, cur.alien_wasm_alloc, n, label);
   if (bytes.length > 0) new Uint8Array(cur.memory.buffer, ptr, bytes.length).set(bytes);
   return { ptr, len: bytes.length, allocLen: n };
 }
 
 function callOsOut(cur, label, inBuf, invoke) {
   const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = cur;
-  let cap = 16384, outPtr = alloc(cap);
-  assertWasmRegion(memory, outPtr, cap, `${label}.out`);
-  if (inBuf?.ptr) assertDisjointRegions(inBuf.ptr, inBuf.allocLen, outPtr, cap, label);
+  const reg = (n, tag) => allocWasmRegion(memory, alloc, n, `${label}.${tag}`, inBuf?.ptr, inBuf?.allocLen);
+  let cap = 16384, outPtr = reg(cap, "out");
   let rc = Number(invoke(cur, outPtr, cap));
   if (rc <= -17) {
     const nextCap = -rc - 1;
     if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > OS_MAX_RESIZE_BYTES) throw new Error(`ERR_${label.toUpperCase()}: invalid resize cap=${nextCap}`);
-    free(outPtr, cap); cap = nextCap; outPtr = alloc(cap);
-    assertWasmRegion(memory, outPtr, cap, `${label}.resize`);
-    if (inBuf?.ptr) assertDisjointRegions(inBuf.ptr, inBuf.allocLen, outPtr, cap, `${label}.resize`);
+    free(outPtr, cap);
+    cap = nextCap;
+    outPtr = reg(cap, "resize");
     rc = Number(invoke(cur, outPtr, cap));
   }
   if (!Number.isSafeInteger(rc) || rc <= 0 || rc > cap) {
@@ -89,7 +86,7 @@ function createOsKernelRuntime(st) {
         slotIndex: new Map(), cachedSnapshot: null });
       st.defaultSlotIds.clear(); st.ipcHistory.length = 0;
       return { ok: true, defer };
-    } catch (e) { return { ok: false, error: String(e?.message || e) }; }
+    } catch (e) { return { ok: false, error: errText(e) }; }
   }
   function execRaw(principalObj, op, args = []) {
     if (st.kernelFaulted || !st.exp) return { ok: false, recovered: false, faulted: true, error: "ERR_KERNEL_FAULTED: AlienOS kernel halted after failed trap recovery", effects: [] };
@@ -100,11 +97,12 @@ function createOsKernelRuntime(st) {
       const rc = Number(cur.os_k_exec(inBuf.ptr, BigInt(inBuf.len)));
       if (inBuf.ptr) cur.alien_wasm_free(inBuf.ptr, inBuf.allocLen);
       return rc < 0 ? { ok: false, preCommit: true, rc, error: `ERR_PRECOMMIT(${rc})`, effects: [] } : callOsRead(reqId);
-    } catch (err) { return st.recover(String(err?.message || err)); }
+    } catch (err) { return st.recover(errText(err)); }
   }
   const execAs = (dom, op, args = []) => {
-    if (st.kernelFaulted || !st.exp) return { ok: false, recovered: false, faulted: true, error: "ERR_KERNEL_FAULTED: AlienOS kernel halted after failed trap recovery", effects: [] };
-    const p = st.principals[dom]; return p ? execRaw(p, op, args) : { ok: false, error: `ERR_PRINCIPAL: unknown domain ${dom}`, effects: [] };
+    const p = st.principals[dom]; // halted: execRaw's faulted reply
+    if (p || st.kernelFaulted || !st.exp) return execRaw(p, op, args);
+    return { ok: false, error: `ERR_PRINCIPAL: unknown domain ${dom}`, effects: [] };
   };
   /** Refresh the kernel snapshot via the Pure-Alien "snapshot" script (rows accumulate here, normalized in Alien). */
   function refreshSnapshot({ notify = true, strict = false } = {}) {
@@ -145,7 +143,7 @@ function createOsKernelRuntime(st) {
 function createOsScripts(st, rt) {
   const snapStrict = (notify) => {
     try { return { ok: true, snap: rt.refreshSnapshot({ notify: Boolean(notify), strict: true }) }; }
-    catch (e) { return { ok: false, error: String(e?.message || e) }; }
+    catch (e) { return { ok: false, error: errText(e) }; }
   };
   const publish = (reason, b = st.bootId, f = st.kernelFaulted) => { // a reentrant reboot/fault drops a stale event
     try { st.onStateChange?.(st.cachedSnapshot); } catch {}
