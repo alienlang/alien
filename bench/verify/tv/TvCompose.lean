@@ -171,14 +171,16 @@ theorem source_to_wasm_export_refines
 /-- Combined Native MIR Semantic Refinement and ELF64 `ET_REL` `.o` Cryptographic Commitment:
     - Lean 4.36.0 proves: (1) Source AIR-H <-> Shaken AIR-L semantic equivalence (`checkStage1ModSubset`),
       (2) Shaken AIR-L <-> Physical Native MIR semantic equivalence (`checkStage2Mod` -> `MirBehavAt`), and
-      (3) exact ELF64 `ET_REL` structural, policy, section-byte, symbol, and relocation commitment (`checkElf64ObjBind`).
+      (3) exact ELF64 `ET_REL` structural, policy, section-byte, symbol, and relocation commitment (`checkElf64ObjBind`),
+      including optional ABI signature commitments and the selected ELF object profile.
     - Trust boundary: machine-code correspondence between `mirMod` and `spec.expectedTextBT`/`.data`/`.rodata`/
       export stubs is independently verified by the TCB binary binder (`tv_elf_obj_bind.aln` + `tv_elf_obj_arch.aln`
       + GNU binutils / AArch64 word verifier) prior to constructing `spec`. -/
 def MirRefinesAirH_ElfCommitted (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
     (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) : Prop :=
   checkElf64ObjBind srcMod mirMod abi bt len spec = true ∧
-  (∃ dec, decodeElf64RelObj bt len = some dec ∧ dec.eMachine = spec.eMachine) ∧
+  (∃ dec, decodeElf64RelObj bt len spec.hiddenVisibilityAllowed = some dec ∧ dec.eMachine = spec.eMachine ∧
+    (spec.profile = .freestandingLeaf → dec.FreestandingLeaf spec.allowTextRelocs)) ∧
   (∀ ast fnName args tgtObs,
     (∃ fH, findFn? srcMod fnName = some fH) →
     (∃ fM, findMirFn? mirMod fnName = some fM) →
@@ -191,7 +193,42 @@ def MirRefinesAirH_ElfCommitted (srcMod : AirMod) (mirMod : MirMod) (abi : Targe
     (∀ ast args tgtObs,
       ¬ AirBehavAt ast srcMod ce.airFn args (.fin .ub) →
       MirBehavAt ast abi mirMod ce.airFn args tgtObs →
-      ∃ srcObs, AirBehavAt ast srcMod ce.airFn args srcObs ∧ ObsRefines tgtObs srcObs))
+      ∃ srcObs, AirBehavAt ast srcMod ce.airFn args srcObs ∧ ObsRefines tgtObs srcObs)) ∧
+  ExportSigsValid spec
+
+/-- A committed ABI signature names an export whose AIR-H and MIR arities match the signature and whose
+    MIR behavior refines its AIR-H function. ABI types and sentinels remain validated metadata, not a Lean proof
+    of the machine-code calling sequence (which is checked by the TCB native binder). -/
+theorem MirRefinesAirH_ElfCommitted.export_abi
+    {srcMod : AirMod} {mirMod : MirMod} {abi : TargetAbi}
+    {bt : ByteTree} {len : Nat} {spec : Elf64ObjSpec}
+    (h : MirRefinesAirH_ElfCommitted srcMod mirMod abi bt len spec)
+    (sig : ExportAbiSig) (hSig : sig ∈ spec.exportSigs) :
+    sig.ValidFor spec.eMachine spec.profile ∧
+    ∃ ce ∈ spec.certifiedExports, ce.cSym = sig.cSym ∧
+      (∃ fH ∈ srcMod.funcs, fH.name = ce.airFn ∧ fH.params.length = sig.params.length) ∧
+      (∃ fM ∈ mirMod.funcs, fM.name = ce.airFn ∧ fM.paramRegs.length = sig.params.length) ∧
+      ∀ ast args tgtObs,
+        ¬ AirBehavAt ast srcMod ce.airFn args (.fin .ub) →
+        MirBehavAt ast abi mirMod ce.airFn args tgtObs →
+        ∃ srcObs, AirBehavAt ast srcMod ce.airFn args srcObs ∧ ObsRefines tgtObs srcObs := by
+  obtain ⟨hObj, _, _, hExports, hSigs⟩ := h
+  obtain ⟨hValid, _, _, _⟩ := hSigs.2.2 sig hSig
+  obtain ⟨ce, hCe, hName, hAirAr, hMirAr⟩ :=
+    checkElf64ObjBind_export_sig_arity srcMod mirMod abi bt len spec hObj sig hSig
+  exact ⟨hValid, ce, hCe, hName, hAirAr, hMirAr, (hExports ce hCe).2.2⟩
+
+/-- Extract the section, undefined-symbol, relocation and NX facts for a committed leaf. -/
+theorem MirRefinesAirH_ElfCommitted.freestanding_leaf
+    {srcMod : AirMod} {mirMod : MirMod} {abi : TargetAbi}
+    {bt : ByteTree} {len : Nat} {spec : Elf64ObjSpec}
+    (h : MirRefinesAirH_ElfCommitted srcMod mirMod abi bt len spec)
+    (hLeaf : spec.profile = .freestandingLeaf) :
+    ∃ dec, decodeElf64RelObj bt len spec.hiddenVisibilityAllowed = some dec ∧
+      dec.eMachine = spec.eMachine ∧ dec.FreestandingLeaf spec.allowTextRelocs := by
+  obtain ⟨dec, hDec, hMachine, hProfile⟩ := h.2.1
+  exact ⟨dec, hDec, hMachine, hProfile hLeaf⟩
+
 private theorem checkModMirRefinesFast_findMir_imp_findAir
     (optMod : AirMod) (abi : TargetAbi) (fnMapL : TvStrMap AirFn) (witMap : TvStrMap Stage2FnWitness)
     (fsL : List AirFn) (fsM : List MirFn) (nm : String)
@@ -250,7 +287,8 @@ theorem source_to_mir_elf_committed_sound (srcMod optMod : AirMod) (mirMod : Mir
       | fin o => exact (heq o).mpr hTgt
       | diverge => exact diverge_of_done_iff heq hTgt
     subst hu; exact hNotUb ((heq .ub).mpr hTgt)
-  refine ⟨hObj, checkElf64ObjBind_decoded srcMod mirMod abi bt len spec hObj, hRefFn, ?_⟩
+  obtain ⟨hSigs, hDecode⟩ := checkElf64ObjSpec_sound abi bt len spec (Bool.and_eq_true_iff.mp hObj).1
+  refine ⟨hObj, hDecode, hRefFn, ?_, hSigs⟩
   intro ce hce
   obtain ⟨hsrc, hmir⟩ := checkElf64ObjBind_export_in_mods srcMod mirMod abi bt len spec hObj ce hce
   exact ⟨hsrc, hmir, fun ast args tgtObs hNotUb hTgt => hRefFn ast ce.airFn args tgtObs hsrc hmir hNotUb hTgt⟩
@@ -258,6 +296,8 @@ theorem source_to_mir_elf_committed_sound (srcMod optMod : AirMod) (mirMod : Mir
 #print axioms source_to_mir_sound
 #print axioms source_to_wasm_sound
 #print axioms source_to_wasm_export_refines
+#print axioms MirRefinesAirH_ElfCommitted.export_abi
+#print axioms MirRefinesAirH_ElfCommitted.freestanding_leaf
 #print axioms source_to_mir_elf_committed_sound
 
 end AlienTV

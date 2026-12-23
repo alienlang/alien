@@ -1,0 +1,287 @@
+#!/usr/bin/env alien-run
+;;; tests/tv/tv_lib_obj_f64_gt6_test.aln -- Mixed-width, `f64`, and wide-arity (`> 6` args) C-ABI `.o` TCB suite
+;;; 1. Positive `--verify-compile --lib --out-obj` certification (`-O2` and `-O1`, x86-64) of the mixed
+;;;    `i32`/`u32`/`i64` pure-leaf library `tests/tv/oss_mixed_abi_lib.aln` plus `-O2` end-to-end certification
+;;;    of boxed `f64` selection `tests/tv/oss_f64_select_lib.aln` (byte parity vs `--verify-ir`, cert bundle
+;;;    with populated `ExportAbiSig` commitments, default Lean 4.36.0 `--check-obj-cert` replay, `--integrity-only`,
+;;;    live `cc` link-and-run including IEEE-754 `-0.0` and NaN bit-pattern preservation).
+;;; 2. Genuine 7..10-arg (`oss_wide_abi_lib.aln`), `f64` select, and mixed-width objects pass the full TCB binder
+;;;    and run through live `cc` callers; unmodeled `f64` arithmetic, `-O1` `f64` select, and wide-arity (`> 6` args)
+;;;    fail closed at the Lean converter with zero artifacts.
+;;; 3. 41 live matched `.o` + GAS binder exploits (`E18a..E18e`, `E18g..E18z`, `E18aa..E18ap` via `tv_abi_exploit_driver.aln`),
+;;;    3 standalone `exportSigs` certificate tamper kills (`M24c..M24e`), plus
+;;;    6 end-to-end fail-closed rejections (including `E18f` AArch64 `f64` / wide-arity rejection).
+
+(import sh :as sh)
+(import str :as s)
+(import crypto :as cr)
+
+;; Resolve repository root from CWD.
+(def- detect-root () -> str (!fs-ro !exec !try)
+  (let ((c (sh/cwd))) (if (null c) "." c)))
+
+;; Search PATH directories for an executable matching `cmd`.
+(def- find-on-path-loop ((dirs (list str)) (cmd str)) -> (? str) (!fs-ro !try)
+  (if (null dirs)
+    nil
+    (let* ((d (car dirs))
+           (cand (if (equal d "") cmd (sh/path-join d cmd)))
+           (st (sys-stat cand)))
+      (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))
+        cand
+        (find-on-path-loop (cdr dirs) cmd)))))
+
+;; Locate an executable on PATH without spawning a subshell.
+(def- find-on-path ((cmd str)) -> (? str) (!fs-ro !exec !try)
+  (let ((p (sh/getenv "PATH")))
+    (if (or (null p) (equal p "")) nil (find-on-path-loop (s/split-str p ":") cmd))))
+
+;; Fail-closed Lean 4.36.0 binary discovery (`TV_LEAN` -> `PATH` -> elan toolchain).
+(def- must-find-lean () -> str (!fs-ro !exec !try)
+  (let* ((ev (sh/getenv "TV_LEAN"))
+         (l (cond
+              ((and (not (null ev)) (not (equal ev ""))) ev)
+              ((not (null (find-on-path "lean"))) (find-on-path "lean"))
+              (t (sh/find-lean)))))
+    (if (not (null l)) l (error "Lean 4.36.0 is required for tv_lib_obj_f64_gt6_test (fail-closed)"))))
+
+;; Optional C compiler for live C-ABI link-and-run checks (`""` when absent).
+(def- find-optional-cc () -> str (!fs-ro !exec !try)
+  (let ((c1 (find-on-path "cc")))
+    (if (not (null c1)) c1 (let ((c2 (find-on-path "gcc"))) (if (not (null c2)) c2 "")))))
+
+;; Execute `argv`, raising a descriptive error on non-zero exit.
+(def- must-exec ((label str) (argv (list str))) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (progn
+        (print-err (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 2) (at r 1)))
+        (error (cat "command failed: " label))))))
+
+;; Verify `.o` exists, is a regular file, and has zero execute bits.
+(def- assert-non-exec-obj ((path str) (label str)) -> i64 (!fs-ro !try)
+  (let ((st (sys-lstat path)))
+    (cond
+      ((null st) (error (cat label ": missing .o artifact " path)))
+      ((not (fx= (fxand (nth 2 st) 61440) 32768)) (error (cat label ": .o is not a regular file")))
+      ((not (fx= (fxand (nth 2 st) 73) 0)) (error (cat label ": .o must not be executable")))
+      (t 0))))
+
+;; Full certification: `--verify-compile` + `--verify-ir` byte parity + bundle + `--check-obj-cert` (Lean replay).
+(def- certify-obj ((root str) (td str) (lean str) (name str) (src-rel str) (opt str)) -> str (!io !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien")) (alien-tv (sh/path-join root "build/alien-tv"))
+         (src (sh/path-join root src-rel)) (obj (sh/path-join td (cat name ".o")))
+         (obj-ir (sh/path-join td (cat name "_ir.o"))) (cd (sh/path-join td (cat "cert_" name)))
+         (common (list "--lib" "--caps" "none" opt "--file" src))
+         (_tv (must-exec (cat name " --verify-compile")
+                (append (list alien "--verify-compile" "--tv-lean" lean) (append common (list "--out-obj" obj "--tv-emit-cert" cd)))))
+         (_ir (must-exec (cat name " --verify-ir") (append (list alien "--verify-ir") (append common (list "--out-obj" obj-ir)))))
+         (_ne (assert-non-exec-obj obj name))
+         (sha (cr/sha256-hex (read-file obj)))
+         (_eq (if (sh/files-equal-p obj obj-ir) 0 (error (cat name ": byte parity mismatch vs --verify-ir"))))
+         (rep (read-file (sh/path-join cd "tv_report.sexp")))
+         (_rp (if (and (fx>= (s/index-of rep "X64_ELF64_OBJ_BIN_AND_LEAN_TCB") 0) (fx>= (s/index-of rep sha) 0)
+                       (sh/file-p (sh/path-join cd "TvCert.lean")) (sh/file-p (sh/path-join cd "tv_obj_manifest.sexp")))
+                0 (error (cat name ": incomplete certificate bundle"))))
+         (ck (must-exec (cat name " --check-obj-cert") (list alien-tv "--check-obj-cert" obj cd)))
+         (_ck (if (fx>= (s/index-of ck "Lean 4.36.0 proof replayed") 0) 0 (error (cat name ": no Lean replay: " ck))))
+         (_ci (must-exec (cat name " --integrity-only") (list alien-tv "--check-obj-cert" obj cd "--integrity-only"))))
+    (print (cat "[PASS] " name ": certified (sha256=" (sub sha 0 16) "..., byte parity, Lean 4.36.0 replay)"))
+    obj))
+
+;; End-to-end `--verify-compile` MUST exit 1 with `want` in its output and publish no `.o`.
+(def- expect-tv-reject ((root str) (td str) (lean str) (name str) (src-rel str) (extra (list str)) (want str)) -> i64 (!io !fs !exec !try)
+  (let* ((obj (sh/path-join td (cat name ".o")))
+         (src-p (if (and (fx> (len src-rel) 0) (fx= (byte src-rel 0) 47)) src-rel (sh/path-join root src-rel)))
+         (argv (append (list (sh/path-join root "build/alien") "--verify-compile" "--tv-lean" lean "--lib" "--caps" "none")
+                       (append extra (list "--file" src-p "--out-obj" obj))))
+         (r (sh/exec-cmd argv "")) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((not (fx= (at r 0) 1)) (error (cat name ": expected exit 1, got " (str (at r 0)) ": " out)))
+      ((fx< (s/index-of out want) 0) (error (cat name ": missing fail-closed reason '" want "': " out)))
+      ((sh/file-p obj) (error (cat name ": rejected certification leaked an artifact")))
+      (t (progn (print (cat "  [FAIL-CLOSED] " name ": exit 1, 0 artifacts (" want ")")) 0)))))
+
+;; C caller for `oss_mixed_abi_lib.aln` with in-harness reference arithmetic.
+(def- mixed-c-src () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n"
+       "extern uint32_t alien_abi_version(void);\nextern int32_t alien_lib_init(void);\nextern int32_t alien_lib_shutdown(void);\n"
+       "extern uint32_t oss_mx_sum16(uint32_t a, uint32_t b);\n"
+       "extern int64_t oss_mx_delta(int32_t d, int64_t base, uint32_t bias);\n"
+       "extern int64_t oss_mx_mix6(int32_t a, uint32_t b, int64_t c, int32_t d, uint32_t e, int64_t f);\n"
+       "extern int64_t oss_mx_clamp(int32_t v, uint32_t lo);\n"
+       "int main(void) {\n  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
+       "  uint32_t us[] = {0u, 1u, 77u, 65535u, 65536u, 4000000000u, 4294967295u};\n"
+       "  int32_t is[] = {0, 1, -1, 123, -98765, 2147483647, -2147483647 - 1};\n"
+       "  int64_t ls[] = {0, 5, -9, 1000000007LL, -1152921504606846976LL, 1152921504606846975LL, 42};\n"
+       "  for (int i = 0; i < 7; i++) for (int j = 0; j < 7; j++) {\n"
+       "    if (oss_mx_sum16(us[i], us[j]) != (uint32_t)(((uint64_t)us[i] + us[j]) & 65535u)) return 10;\n"
+       "    int64_t d = (int64_t)is[i] * 3 - ((int64_t)(ls[j] / 4) + (int64_t)us[j]);\n"
+       "    if (oss_mx_delta(is[i], ls[j] / 4, us[j]) != d) return 11;\n"
+       "    int64_t m = ((int64_t)is[i] - (int64_t)us[j]) + ((ls[i] / 8) * 2 + ((int64_t)is[j] - ((int64_t)us[i] + ls[j] / 8)));\n"
+       "    if (oss_mx_mix6(is[i], us[j], ls[i] / 8, is[j], us[i], ls[j] / 8) != m) return 12;\n"
+       "    int64_t lo = (int64_t)us[j], v = (int64_t)is[i];\n"
+       "    int64_t c = v < lo ? lo : (v > lo + 4095 ? lo + 4095 : v);\n"
+       "    if (oss_mx_clamp(is[i], us[j]) != c) return 13;\n  }\n"
+       "  if (alien_lib_shutdown() != 0) return 2;\n  printf(\"MIXED_CABI_OK\\n\");\n  return 0;\n}\n"))
+
+;; C caller for `oss_f64_select_lib.aln` (exact IEEE-754 64-bit bit-pattern preservation incl. -0.0 and NaN payloads!).
+(def- f64-c-src () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n"
+       "extern uint32_t alien_abi_version(void);\nextern int32_t alien_lib_init(void);\nextern int32_t alien_lib_shutdown(void);\n"
+       "extern double oss_f64_pick(int64_t n, double a, double b);\nextern double oss_f64_id(double x);\n"
+       "extern double oss_f64_pick3(int64_t k, double a, double b, double c);\n"
+       "extern double oss_f64_swap(double a, int64_t n, double b);\n"
+       "static uint64_t d2u(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }\n"
+       "static double u2d(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }\n"
+       "int main(void) {\n  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
+       "  uint64_t ubits[] = {0ULL, 0x8000000000000000ULL, 0x3ff0000000000000ULL, 0xbfe0000000000000ULL,\n"
+       "                      0x7ff8000000001337ULL, 0xfff80000deadbeefULL, 0x7ff0000000000000ULL, 0x0000000000000001ULL};\n"
+       "  int64_t ns[] = {-3, -1, 0, 1, 7, 8, 9000};\n"
+       "  for (int i = 0; i < 8; i++) for (int k = 0; k < 7; k++) {\n"
+       "    double a = u2d(ubits[i]), b = u2d(ubits[(i + 1) % 8]), c = u2d(ubits[(i + 2) % 8]);\n"
+       "    if (d2u(oss_f64_pick(ns[k], a, b)) != d2u(ns[k] < 0 ? a : b)) return 10;\n"
+       "    if (d2u(oss_f64_id(a)) != d2u(a)) return 11;\n"
+       "    if (d2u(oss_f64_pick3(ns[k], a, b, c)) != d2u(ns[k] < 0 ? a : (ns[k] == 0 ? b : c))) return 12;\n"
+       "    if (d2u(oss_f64_swap(a, ns[k], b)) != d2u(ns[k] > 7 ? b : a)) return 13;\n  }\n"
+       "  if (alien_lib_shutdown() != 0) return 2;\n"
+       "  if (d2u(oss_f64_id(u2d(0x3ff0000000000000ULL))) != 0ULL) return 14;\n"
+       "  printf(\"F64_CABI_OK\\n\");\n  return 0;\n}\n"))
+
+;; C caller for `oss_wide_abi_lib.aln` (7, 8, and 10 SysV args; 1..4 on the stack).
+(def- wide-c-src () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n"
+       "extern uint32_t alien_abi_version(void);\nextern int32_t alien_lib_init(void);\nextern int32_t alien_lib_shutdown(void);\n"
+       "typedef int64_t I;\nextern I oss_wide7(I a, I b, I c, I d, I e, I f, I g);\n"
+       "extern I oss_wide8(I a, I b, I c, I d, I e, I f, I g, I h);\n"
+       "extern I oss_wide10(I a, I b, I c, I d, I e, I f, I g, I h, I i, I j);\n"
+       "int main(void) {\n  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
+       "  I v[] = {1, -2, 3, 40000, -500000, 6, -7777777, 8, 99, -1000000000LL};\n"
+       "  for (int r = 0; r < 10; r++) {\n    I a[10];\n    for (int k = 0; k < 10; k++) a[k] = v[(k + r) % 10] * (k + 1);\n"
+       "    if (oss_wide7(a[0],a[1],a[2],a[3],a[4],a[5],a[6]) != a[0]+a[1]+a[2]+a[3]+a[4]+a[5]+a[6]*3) return 10;\n"
+       "    if (oss_wide8(a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7]) != (a[0]-a[1])+(a[2]-a[3])+(a[4]-a[5])+(a[6]*5-a[7])) return 11;\n"
+       "    if (oss_wide10(a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9]) !=\n"
+       "        (a[0]+a[1]+a[2]+a[3]+a[4]+a[5]+a[6]*3) - (a[7]*5 + (a[8]-a[9]))) return 12;\n  }\n"
+       "  if (alien_lib_shutdown() != 0) return 2;\n  printf(\"WIDE_CABI_OK\\n\");\n  return 0;\n}\n"))
+
+;; Compile and run a C caller against `obj`, checking the printed token (skips without a host `cc`).
+(def- run-c ((cc str) (td str) (name str) (src str) (obj str) (want str)) -> i64 (!io !fs !exec !try)
+  (if (equal cc "")
+    (progn (print (cat "  [SKIP] " name ": live C-ABI link-and-run skipped (no host cc/gcc)")) 1)
+    (let* ((cp (sh/path-join td (cat name "_h.c"))) (ep (sh/path-join td (cat name "_run")))
+           (_w (write-file cp src))
+           (_c (must-exec (cat name " cc link") (list cc "-O2" cp obj "-lpthread" "-o" ep)))
+           (out (s/trim (must-exec (cat name " C-ABI run") (list ep)))))
+      (if (equal out want) (progn (print (cat "  [PASS] " name ": live cc C-ABI link-and-run " want)) 0)
+        (error (cat name ": C-ABI output mismatch: " out))))))
+
+;; Dump an `-O2` x86-64 snapshot bundle (`out.o` + TV snapshots) for the binder exploit driver.
+(def- dump-snap ((root str) (dir str) (src-rel str)) -> str (!io !fs !exec !try)
+  (let ((_m (must-exec "mkdir snap" (list "mkdir" "-p" dir))))
+    (must-exec (cat "snapshot " src-rel)
+      (list (sh/path-join root "build/alien") "--verify-ir" "--verify-ir-tv-dir" dir "--lib" "-O2" "--caps" "none"
+            "--file" (sh/path-join root src-rel) "--out-obj" (sh/path-join dir "out.o")))
+    (sh/path-join dir "out.o")))
+
+;; Verify standalone `--check-obj-cert` rejects BOTH stripped `exportSigs := []` AND falsified scalar types (`.u32` -> `.f64`)
+;; under BOTH `--integrity-only` AND default Lean 4.36.0 replay (Panel B H3 regression kills M24c/M24d!).
+(def- verify-esig-cert-tampers ((root str) (td str) (obj str) (cert-dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((tv (sh/path-join root "build/alien-tv"))
+         (orig-txt (read-file (sh/path-join cert-dir "TvCert.lean")))
+         (d1 (sh/path-join td "m24c_strip")) (d2 (sh/path-join td "m24d_f64")) (d3 (sh/path-join td "m24e_pipe"))
+         (_m (must-exec "mkdir esig tamper dirs" (list "mkdir" "-p" d1 d2 d3)))
+         (_c1 (must-exec "cp cert d1" (list "cp" (sh/path-join cert-dir "tv_obj_manifest.sexp") (sh/path-join cert-dir "tv_report.sexp") d1)))
+         (_c2 (must-exec "cp cert d2" (list "cp" (sh/path-join cert-dir "tv_obj_manifest.sexp") (sh/path-join cert-dir "tv_report.sexp") d2)))
+         (_c3 (must-exec "cp cert d3" (list "cp" (sh/path-join cert-dir "tv_obj_manifest.sexp") (sh/path-join cert-dir "tv_report.sexp") d3)))
+         (pos-es (s/index-of orig-txt "  exportSigs := ["))
+         (rel-nl (if (fx>= pos-es 0) (s/index-of (sub orig-txt pos-es (len orig-txt)) "\n") -1))
+         (t-strip (if (and (fx>= pos-es 0) (fx> rel-nl 0))
+                    (cat (sub orig-txt 0 pos-es) "  exportSigs := []," (sub orig-txt (fx+ pos-es rel-nl) (len orig-txt)))
+                    (error "missing exportSigs line in mixed_x64_o2 TvCert.lean")))
+         (t-f64 (s/replace-all orig-txt "params := [.u32, .u32]" "params := [.f64, .f64]"))
+         (t-pipe (s/replace-all orig-txt "}\n\ntheorem tv_stage1_ok"
+                   "}\n  |> fun (s : Elf64ObjSpec) => { s with exportSigs := [], requireFullExportSigs := false }\n\ntheorem tv_stage1_ok")))
+    (if (equal t-f64 orig-txt) (error "failed to mutate .u32 exportSigs in mixed_x64_o2 TvCert.lean") nil)
+    (if (equal t-pipe orig-txt) (error "failed to mutate certObjSpec closing brace in mixed_x64_o2 TvCert.lean") nil)
+    (write-file (sh/path-join d1 "TvCert.lean") t-strip)
+    (write-file (sh/path-join d2 "TvCert.lean") t-f64)
+    (write-file (sh/path-join d3 "TvCert.lean") t-pipe)
+    (let ((r1i (sh/exec-cmd (list tv "--check-obj-cert" obj d1 "--integrity-only") ""))
+          (r1f (sh/exec-cmd (list tv "--check-obj-cert" obj d1) ""))
+          (r2i (sh/exec-cmd (list tv "--check-obj-cert" obj d2 "--integrity-only") ""))
+          (r2f (sh/exec-cmd (list tv "--check-obj-cert" obj d2) ""))
+          (r3i (sh/exec-cmd (list tv "--check-obj-cert" obj d3 "--integrity-only") ""))
+          (r3f (sh/exec-cmd (list tv "--check-obj-cert" obj d3) "")))
+      (cond
+        ((or (fx= (at r1i 0) 0) (fx= (at r1f 0) 0))
+         (error "M24c_stripped_export_sigs unexpectedly accepted by --check-obj-cert"))
+        ((or (fx= (at r2i 0) 0) (fx= (at r2f 0) 0))
+         (error "M24d_falsified_export_sigs_f64 unexpectedly accepted by --check-obj-cert"))
+        ((or (fx= (at r3i 0) 0) (fx= (at r3f 0) 0))
+         (error "M24e_suffix_pipeline_export_sigs unexpectedly accepted by --check-obj-cert"))
+        (t (progn
+             (print "  [KILL] M24c_stripped_export_sigs (--integrity-only rc=1, default --check-obj-cert rc=1)")
+             (print "  [KILL] M24d_falsified_export_sigs_f64 (--integrity-only rc=1, default --check-obj-cert rc=1)")
+             (print "  [KILL] M24e_suffix_pipeline_export_sigs (--integrity-only rc=1, default --check-obj-cert rc=1)")
+             0))))))
+
+;; Run the live binder exploit driver beside private copies of the TCB modules.
+(def- run-exploits ((root str) (td str) (sf str) (sw str) (sm str) (sp str)) -> i64 (!io !fs !exec !try)
+  (let* ((ed (sh/path-join td "exploits")) (wd (sh/path-join ed "wd"))
+         (_m (must-exec "mkdir exploits" (list "mkdir" "-p" wd)))
+         (_c (must-exec "copy TCB modules"
+               (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_bind.aln") (sh/path-join root "tools/tv/tv_elf_obj_arch.aln")
+                     (sh/path-join root "tools/tv/tv_elf_obj_abi.aln") (sh/path-join root "tools/tv/tv_native_bind.aln")
+                     (sh/path-join root "tests/tv/tv_abi_exploit_driver.aln") ed)))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                               (sh/path-join ed "tv_abi_exploit_driver.aln") root sf sw sm sp wd) "")))
+    (print (s/trim (at r 1)))
+    (if (fx= (at r 0) 0) 0 (error (cat "binder exploit driver failed:\n" (at r 2))))))
+
+;; Execute every case inside temp dir `td`; returns the number of skipped live `cc` checks.
+(def- run-all-cases ((root str) (td str) (lean str) (cc str)) -> i64 (!io !fs !exec !try)
+  (let* ((mx2 (certify-obj root td lean "mixed_x64_o2" "tests/tv/oss_mixed_abi_lib.aln" "-O2"))
+         (_mt (verify-esig-cert-tampers root td mx2 (sh/path-join td "cert_mixed_x64_o2")))
+         (k1 (run-c cc td "mixed_x64_o2" (mixed-c-src) mx2 "MIXED_CABI_OK"))
+         (mx1 (certify-obj root td lean "mixed_x64_o1" "tests/tv/oss_mixed_abi_lib.aln" "-O1"))
+         (k2 (run-c cc td "mixed_x64_o1" (mixed-c-src) mx1 "MIXED_CABI_OK"))
+         (f64-2 (certify-obj root td lean "f64_select_x64_o2" "tests/tv/oss_f64_select_lib.aln" "-O2"))
+         (k3 (run-c cc td "f64_select_x64_o2" (f64-c-src) f64-2 "F64_CABI_OK"))
+         (sf (sh/path-join td "snap_f64")) (sw (sh/path-join td "snap_wide"))
+         (sm (sh/path-join td "snap_mixed")) (sp (sh/path-join td "snap_pure"))
+         (_fo (dump-snap root sf "tests/tv/oss_f64_select_lib.aln"))
+         (wide-o (dump-snap root sw "tests/tv/oss_wide_abi_lib.aln"))
+         (_mo (dump-snap root sm "tests/tv/oss_mixed_abi_lib.aln"))
+         (_po (dump-snap root sp "tests/tv/oss_pure_leaf_lib.aln"))
+         (k4 (run-c cc td "wide_abi_x64_o2" (wide-c-src) wide-o "WIDE_CABI_OK"))
+         (_ex (run-exploits root td sf sw sm sp))
+         (fa-p (sh/path-join td "f64_arith_fail.aln"))
+         (_wfa (write-file fa-p "(def f64-sum ((a f64) (b f64)) -> f64 (+ a b))\n(export-c \"f64_sum\" f64-sum ((a f64) (b f64)) -> f64)\n"))
+         (wide-why "is not modeled by TvStage2")
+         (_r1 (expect-tv-reject root td lean "f64_arith_x64_o2" fa-p (list "-O2") "[TV REJECT]"))
+         (_r2 (expect-tv-reject root td lean "f64_select_x64_o1" "tests/tv/oss_f64_select_lib.aln" (list "-O1") "[TV REJECT]"))
+         (_r3 (expect-tv-reject root td lean "wide_abi_x64_o2" "tests/tv/oss_wide_abi_lib.aln" (list "-O2") wide-why))
+         (_r4 (expect-tv-reject root td lean "wide_abi_x64_o1" "tests/tv/oss_wide_abi_lib.aln" (list "-O1") wide-why))
+         (_f1 (expect-tv-reject root td lean "E18f_a64_f64_fail_closed" "tests/tv/oss_f64_select_lib.aln"
+                (list "-O2" "--target" "aarch64-linux") "[TV REJECT]"))
+         (_f2 (expect-tv-reject root td lean "E18f_a64_wide_fail_closed" "tests/tv/oss_wide_abi_lib.aln"
+                (list "-O2" "--target" "aarch64-linux") "[TV REJECT]")))
+    (fx+ (fx+ k1 k2) (fx+ k3 k4))))
+
+;; CLI entrypoint creating a unique temp dir and cleaning up unconditionally.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((root (detect-root)) (lean (must-find-lean)) (cc (find-optional-cc))
+         (rt (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_tv_f64_gt6_XXXXXX") "")) (td (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (equal td ""))
+      (progn (print-err "ERROR: failed to create temp directory") 1)
+      (let ((res (xa-try (lambda () (run-all-cases root td lean cc)))))
+        (sh/rm-rf td)
+        (cond
+          ((not (eq (at res 0) 'ok)) (progn (print-err (cat "ERROR: " (str (at res 1)))) 1))
+          (t (progn
+               (print (cat (if (fx> (at res 1) 0) "[PASSED-WITH-SKIPS]" "[PASS]")
+                           " tv_lib_obj_f64_gt6_test: 3/3 x86-64 certifications (mixed -O2/-O1 + f64-select -O2) + Lean 4.36.0 replay, "
+                           "4/4 genuine f64/wide/mixed/pure TCB binder accepts, 41/41 live E18 binder kills, 3/3 exportSigs cert tamper kills (M24c..M24e), 6/6 fail-closed rejections (incl. E18f AArch64), "
+                           (str (fx- 4 (at res 1))) "/4 live cc C-ABI runs"))
+               0)))))))
