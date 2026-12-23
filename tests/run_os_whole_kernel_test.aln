@@ -614,7 +614,7 @@
                     (fx+ n 1)))))
 
 ;; Print the deduplicated Appendix C inventory as "root expected arg..." lines (the shared inventory the Lean W6b,
-;; W6c and W6d statements are generated from and checked against by tests/run_os_whole_proof_test.aln).
+;; W6c and W6d statements are generated from and checked against by tests/os/run_os_whole_proof_test.aln).
 (def- print-witnesses ((ws (list (list any))) (seen (map str bool))) -> i64 !io
   (if (null ws)
     0

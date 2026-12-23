@@ -1009,6 +1009,6 @@
            (err (xa-os-il-st-case (nth 0 c) (nth 1 c) (nth 2 c))))
       (if (> (len err) 0) err (xa-os-il-st-loop (cdr cs))))))
 
-;; Entry point invoked by `tests/run_os_kvm_test.aln` to verify all post-opt type/displacement/peel guards.
+;; Entry point invoked by `tests/os/run_os_kvm_test.aln` to verify all post-opt type/displacement/peel guards.
 (def xa-os-il-post-opt-selftest ()
   (xa-os-il-st-loop (append (xa-os-il-st-alg-cases) (xa-os-il-st-mem-peel-cases))))

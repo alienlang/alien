@@ -83,7 +83,7 @@ Key trust invariants:
 
 ### 1.4 Security Guarantees (Summary)
 
-Each guarantee below is normative, specified in the section named, and pinned by a negative regression in [`tests/os_app_api_test.aln`](../tests/os_app_api_test.aln):
+Each guarantee below is normative, specified in the section named, and pinned by a negative regression in [`tests/os/os_app_api_test.aln`](../tests/os/os_app_api_test.aln):
 
 - **Borrowed authority stays borrowed (section 4.7)**: a child derived from a launcher-borrowed handle through `os-derive`, `os-subdir` or `os-derive-oneshot` (`DirCap` and `TxCap`) has `K` (64) cleared, so an app can never bump the epoch of an object it was only lent.
 - **No `G`-only stat oracle (section 4.7)**: `os-derive-oneshot` on a `DirCap` needs SDK `R` or `W` before its `fs_stat`, the same rule `os-open-at` applies.

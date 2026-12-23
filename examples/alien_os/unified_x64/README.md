@@ -1,6 +1,6 @@
 # AlienOS Unified x86-64 Kernel (`unified_x64`)
 
-One bootable microkernel that combines the Ring-3 ELF64 domains of [`boot_x64/`](../boot_x64/README.md) with the 1-4 vCPU preemptive SMP of [`smp_net_x64/`](../smp_net_x64/README.md), adds per-domain FPU/SIMD state, dynamic ELF spawning from VirtIO-Blk, IRQ-driven VirtIO-Blk and VirtIO-Net, and exposes one stable 20-call Layer-0 syscall ABI ([`unified_abi.h`](unified_abi.h)). It runs under its own rootless `/dev/kvm` VMM ([`kvm_unified.c`](kvm_unified.c)) and is verified end to end by [`tests/run_os_unified_test.aln`](../../../tests/run_os_unified_test.aln).
+One bootable microkernel that combines the Ring-3 ELF64 domains of [`boot_x64/`](../boot_x64/README.md) with the 1-4 vCPU preemptive SMP of [`smp_net_x64/`](../smp_net_x64/README.md), adds per-domain FPU/SIMD state, dynamic ELF spawning from VirtIO-Blk, IRQ-driven VirtIO-Blk and VirtIO-Net, and exposes one stable 20-call Layer-0 syscall ABI ([`unified_abi.h`](unified_abi.h)). It runs under its own rootless `/dev/kvm` VMM ([`kvm_unified.c`](kvm_unified.c)) and is verified end to end by [`tests/os/run_os_unified_test.aln`](../../../tests/os/run_os_unified_test.aln).
 
 ## Architecture
 
@@ -71,7 +71,7 @@ Errors are negative (`AOS_EPERM`, `AOS_EAGAIN`, `AOS_ENOEXEC`, `AOS_ERR_MOVED`, 
 
 ```sh
 export PATH="$PWD/build:$PATH"
-build/alien-run --lib-dir lib tests/run_os_unified_test.aln          # build + 24 live checks
+build/alien-run --lib-dir lib tests/os/run_os_unified_test.aln          # build + 24 live checks
 WORK=$(mktemp -d) && build/alien-run --lib-dir lib examples/alien_os/unified_x64/build_unified.aln "$WORK"
 "$WORK/kvm_unified" --kernel "$WORK/unified.elf" --disk "$WORK/disk.img" --cpus 4 --net-echo \
   --script-text $'smp\nprot\nsched 300 6 1000\nshoot 32\nhalt\n'
