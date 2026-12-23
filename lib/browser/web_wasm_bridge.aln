@@ -3,7 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero `lib/json` import.
 
 (module browser.web_wasm_bridge
-  (export CanvasDesc JsStateEnv jsstateenv-ok jsstateenv-st jsstateenv-logs jsstateenv-ckeys jsstateenv-dp jsstateenv-ran jsstateenv-has-v16 jsstateenv-nav-seq jsstateenv-inc jsstateenv-st-turn jsstateenv-canvases wb-parse-dec wb-parse-pipe-i64 wb-json-depth-ok? wb-parse-js-state-env-bounded wb-merge-safe-form-vals wb-v16-canvas-meta-key wb-v16-canvas-bmp-key wb-v16-reg-hdr-key wb-purge-nul-str wb-reconcile-canv-sb wb-hit-ctl-rev wb-ctl-is-password? wb-ctl-key wb-find-ctl wb-submit-json wb-blocked-json wb-hash-str wb-mask-stars wb-hover-empty wb-page-hover-info-json wb-page-hover-info-json-vp wb-page-hover-info-pf wb-hit-css-pf wb-page-select-text-json wb-build-pboxes-page wb-build-pboxes-page-dpr wb-build-pscrolls-page wb-fx-budget-can-exhaust? wb-box-click-by-uid wb-ctl-info-by-hit-id wb-has-inner-scroll? wb-apply-inner-scrolls wb-click-fvs-prepare-info wb-row-unit wb-strip-rows wb-boxes-have-shadow? wb-blit-plan wb-logs-json wb-count-hit-boxes wb-click-kind-info wb-meta-page-json wb-ok-sb wb-jki-k wb-jkq-k wb-jkb-k wb-jks-k wb-jkq wb-jdone wb-canv-meta-val wb-in-rng?)
+  (export CanvasDesc JsStateEnv wb-env-i jsstateenv-st jsstateenv-logs jsstateenv-ckeys jsstateenv-canvases wb-parse-dec wb-parse-pipe-i64 wb-json-depth-ok? wb-parse-js-state-env-bounded wb-merge-safe-form-vals wb-v16-canvas-meta-key wb-v16-canvas-bmp-key wb-v16-reg-hdr-key wb-purge-nul-str wb-reconcile-canv-sb wb-hit-ctl-rev wb-ctl-is-password? wb-ctl-key wb-find-ctl wb-submit-json wb-blocked-json wb-hash-str wb-mask-stars wb-hover-empty wb-page-hover-info-json wb-page-hover-info-json-vp wb-page-hover-info-pf wb-hit-css-pf wb-page-select-text-json wb-build-pboxes-page wb-build-pboxes-page-dpr wb-build-pscrolls-page wb-fx-budget-can-exhaust? wb-box-click-by-uid wb-ctl-info-by-hit-id wb-has-inner-scroll? wb-apply-inner-scrolls wb-click-fvs-prepare-info wb-row-unit wb-strip-rows wb-boxes-have-shadow? wb-blit-plan wb-logs-json wb-count-hit-boxes wb-click-kind-info wb-meta-page-json wb-ok-sb wb-jki-k wb-jkq-k wb-jkb-k wb-jks-k wb-jkq wb-jdone wb-canv-meta-val wb-in-rng?)
 
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
@@ -135,14 +135,8 @@
              (if (fx< sn 0) (cons nil -1) (jparse-canv-list-go s sn n (if (fx< (len acc) 8) (cons (car cp) acc) acc))))))))
   ;; Parsed JS-state envelope carried between `alien_browser_js.wasm` and `browser_wasm_web.aln` (`sc` holds `[dp ran has-v16 nav inc turn ok]`).
   (struct JsStateEnv (st (map str str)) (logs (list str)) (ckeys (list str)) (canvases (list CanvasDesc)) (sc i64-vec))
-  ;; Accessors for `JsStateEnv` scalar slots stored in `sc`.
-  (def jsstateenv-ok ((e JsStateEnv)) -> bool (fx= (lim/lim-iv-r (jsstateenv-sc e) 6) 1))
-  (def jsstateenv-dp ((e JsStateEnv)) -> bool (fx= (lim/lim-iv-r (jsstateenv-sc e) 0) 1))
-  (def jsstateenv-ran ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 1))
-  (def jsstateenv-has-v16 ((e JsStateEnv)) -> bool (fx= (lim/lim-iv-r (jsstateenv-sc e) 2) 1))
-  (def jsstateenv-nav-seq ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 3))
-  (def jsstateenv-inc ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 4))
-  (def jsstateenv-st-turn ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 5))
+  ;; Read scalar slot `k` (`0=dp, 1=ran, 2=has-v16, 3=nav-seq, 4=inc, 5=st-turn, 6=ok`) from `JsStateEnv` `e`.
+  (def wb-env-i ((e JsStateEnv) (k i64)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) k))
   ;; Empty failed `JsStateEnv` sentinel.
   (def- env-err () -> JsStateEnv (make-jsstateenv (map) nil nil nil (i64-vec-make 7 0)))
   ;; Validate delimiter after a top-level JS state envelope field and continue parsing.

@@ -86,20 +86,6 @@
       (res/Err "ERR_LIMIT: origin allowlist exceeds 16 entries")
       (resolve-origin-list-go xs final-origin pol nil)))
 
-  ;; Substring search (ASCII case-insensitive needle already lowercased) in lowercased haystack.
-  (def- contains-sub-at? ((h str) (n str) (hi i64) (ni i64) (nl i64)) -> bool
-    (cond
-      ((fx>= ni nl) t)
-      ((fx= (byte h (fx+ hi ni)) (byte n ni))
-       (contains-sub-at? h n hi (fx+ ni 1) nl))
-      (t nil)))
-
-  (def- contains-sub? ((h str) (needle str) (i i64) (hl i64) (nl i64)) -> bool
-    (cond
-      ((fx> (fx+ i nl) hl) nil)
-      ((contains-sub-at? h needle i 0 nl) t)
-      (t (contains-sub? h needle (fx+ i 1) hl nl))))
-
   ;; Strict SVG attribute/style scanner: rejects <script, <foreignobject, on* handlers, &# entity obfuscation,
   ;; url(/import in styles, and requires EVERY href/xlink:href/src value to begin with '#' (internal fragment only).
   (def- svg-skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -119,25 +105,19 @@
   (def- svg-scan-hrefs? ((lo str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       nil
-      (let* ((is-href (and (fx<= (fx+ i 4) n) (equal (sub lo i (fx+ i 4)) "href")))
-             (is-src (and (fx<= (fx+ i 3) n) (equal (sub lo i (fx+ i 3)) "src")))
-             (prev-ok (or (fx= i 0)
-                          (let ((pb (byte lo (fx- i 1))))
-                            (or (fx= pb 32) (fx= pb 9) (fx= pb 10) (fx= pb 12) (fx= pb 13) (fx= pb 58) (fx= pb 34) (fx= pb 39) (fx= pb 47))))))
+      (let ((prev-ok (or (fx= i 0)
+                         (let ((pb (byte lo (fx- i 1))))
+                           (or (fx= pb 32) (fx= pb 9) (fx= pb 10) (fx= pb 12) (fx= pb 13) (fx= pb 58) (fx= pb 34) (fx= pb 39) (fx= pb 47))))))
         (cond
-          ((and prev-ok is-href)
+          ((and prev-ok (fx<= (fx+ i 4) n) (string-eq-at lo i "href"))
            (let ((eqi (svg-skip-ws lo (fx+ i 4) n)))
              (if (and (fx< eqi n) (fx= (byte lo eqi) 61))
-               (if (svg-attr-val-is-hash-only? lo (fx+ eqi 1) n)
-                 (svg-scan-hrefs? lo (fx+ eqi 1) n)
-                 t)
+               (if (svg-attr-val-is-hash-only? lo (fx+ eqi 1) n) (svg-scan-hrefs? lo (fx+ eqi 1) n) t)
                (svg-scan-hrefs? lo (fx+ i 4) n))))
-          ((and prev-ok is-src)
+          ((and prev-ok (fx<= (fx+ i 3) n) (string-eq-at lo i "src"))
            (let ((eqi (svg-skip-ws lo (fx+ i 3) n)))
-             (if (and (fx< eqi n) (fx= (byte lo eqi) 61))
-               t
-               (svg-scan-hrefs? lo (fx+ i 3) n))))
-          ((and prev-ok (fx<= (fx+ i 3) n) (equal (sub lo i (fx+ i 2)) "on")
+             (if (and (fx< eqi n) (fx= (byte lo eqi) 61)) t (svg-scan-hrefs? lo (fx+ i 3) n))))
+          ((and prev-ok (fx<= (fx+ i 3) n) (string-eq-at lo i "on")
                 (let ((c2 (byte lo (fx+ i 2)))) (and (fx>= c2 97) (fx<= c2 122))))
            t)
           (t (svg-scan-hrefs? lo (fx+ i 1) n))))))
@@ -173,13 +153,12 @@
 
   ;; True when any `url(` in `lo` is NOT a strictly-local `#id` fragment reference.
   (def- svg-has-ext-url? ((lo str) (i i64) (hl i64)) -> bool
-    (cond
-      ((fx> (fx+ i 4) hl) nil)
-      ((contains-sub-at? lo "url(" i 0 4)
-       (if (svg-url-is-local-frag? lo (fx+ i 4) hl)
-         (svg-has-ext-url? lo (fx+ i 4) hl)
-         t))
-      (t (svg-has-ext-url? lo (fx+ i 1) hl))))
+    (let ((p (string-find lo "url(" i)))
+      (cond
+        ((fx< p 0) nil)
+        ((svg-url-is-local-frag? lo (fx+ p 4) hl)
+         (svg-has-ext-url? lo (fx+ p 4) hl))
+        (t t))))
 
   ;; Normative inline SVG external-reference & active-content detector (H2 fix).
   (def svg-has-external-ref? ((svg-bytes str)) -> bool
@@ -201,15 +180,20 @@
   (def- push-finding ((sev i64) (code str) (detail str) (fs (list lim/SecFinding))) -> (list lim/SecFinding)
     (cons (lim/make-secfinding sev code detail) fs))
 
+  ;; Audit one child embed origin allowlist against resolved parent allowlist, appending any findings to `fs`.
+  (def- audit-embed-origs ((raw (list str)) (p-orig str) (p-list (list str)) (pol u/UrlPolicy)
+                           (msg str) (fs (list lim/SecFinding))) -> (list lim/SecFinding)
+    (match (resolve-origin-list raw p-orig pol)
+      ((res/Err e) (push-finding (lim/SEV-ERROR) "ERR_URL" e fs))
+      ((res/Ok os) (if (origin-subset? os p-list) fs (push-finding (lim/SEV-CRITICAL) "ERR_CAP_ESCALATION" msg fs)))))
+
   ;; Audit all declared embed policies against resolved parent capabilities (per-class concrete subsets + quota split).
   (def- audit-embed-policies ((eps (list ast/EmbedPolicy)) (parent ResolvedPolicy) (rem-quota i64)
                               (pol u/UrlPolicy) (depth i64) (max-depth i64) (fs (list lim/SecFinding))) -> (list lim/SecFinding)
     (if (null eps)
       fs
-      (let* ((ep (car eps))
-             (pm (resolvedpolicy-cap-mask parent))
-             (cm (ast/embedpolicy-cap-mask ep))
-             (cq (ast/embedpolicy-storage-quota ep)))
+      (let* ((ep (car eps)) (pm (resolvedpolicy-cap-mask parent)) (cm (ast/embedpolicy-cap-mask ep))
+             (cq (ast/embedpolicy-storage-quota ep)) (po (resolvedpolicy-origin parent)))
         (cond
           ((not (fx= (fxand cm (fxxor pm -1)) 0))
            (audit-embed-policies (cdr eps) parent rem-quota pol depth max-depth
@@ -225,24 +209,9 @@
              (if (fx< nxt-q 0)
                (audit-embed-policies (cdr eps) parent rem-quota pol depth max-depth
                  (push-finding (lim/SEV-CRITICAL) "ERR_CAP_ESCALATION" "embed exceeds sibling quota or max_embed_depth" fs))
-               (let* ((fs1 (match (resolve-origin-list (ast/embedpolicy-net-origins ep) (resolvedpolicy-origin parent) pol)
-                             ((res/Err e) (push-finding (lim/SEV-ERROR) "ERR_URL" e fs))
-                             ((res/Ok no)
-                              (if (origin-subset? no (resolvedpolicy-net-origins parent))
-                                fs
-                                (push-finding (lim/SEV-CRITICAL) "ERR_CAP_ESCALATION" "embed net_origins exceeds parent" fs)))))
-                      (fs2 (match (resolve-origin-list (ast/embedpolicy-img-origins ep) (resolvedpolicy-origin parent) pol)
-                             ((res/Err e) (push-finding (lim/SEV-ERROR) "ERR_URL" e fs1))
-                             ((res/Ok io)
-                              (if (origin-subset? io (resolvedpolicy-img-origins parent))
-                                fs1
-                                (push-finding (lim/SEV-CRITICAL) "ERR_CAP_ESCALATION" "embed img_origins exceeds parent" fs1)))))
-                      (fs3 (match (resolve-origin-list (ast/embedpolicy-embed-origins ep) (resolvedpolicy-origin parent) pol)
-                             ((res/Err e) (push-finding (lim/SEV-ERROR) "ERR_URL" e fs2))
-                             ((res/Ok eo)
-                              (if (origin-subset? eo (resolvedpolicy-embed-origins parent))
-                                fs2
-                                (push-finding (lim/SEV-CRITICAL) "ERR_CAP_ESCALATION" "embed embed_origins exceeds parent" fs2))))))
+               (let* ((fs1 (audit-embed-origs (ast/embedpolicy-net-origins ep) po (resolvedpolicy-net-origins parent) pol "embed net_origins exceeds parent" fs))
+                      (fs2 (audit-embed-origs (ast/embedpolicy-img-origins ep) po (resolvedpolicy-img-origins parent) pol "embed img_origins exceeds parent" fs1))
+                      (fs3 (audit-embed-origs (ast/embedpolicy-embed-origins ep) po (resolvedpolicy-embed-origins parent) pol "embed embed_origins exceeds parent" fs2)))
                  (audit-embed-policies (cdr eps) parent nxt-q pol depth max-depth fs3)))))))))
 
   ;; Internal accumulator for single-node audit step.
@@ -360,6 +329,13 @@
       ((not (equal (car xs) ":same-origin")) t)
       (t (has-non-so? (cdr xs)))))
 
+  ;; Resolve one top-level origin list returning `(resolved-origins . findings)`.
+  (def- resolve-top-origs ((raw (list str)) (orig-s str) (upol u/UrlPolicy) (fs (list lim/SecFinding)))
+      -> (pair (list str) (list lim/SecFinding))
+    (match (resolve-origin-list raw orig-s upol)
+      ((res/Err e) (cons nil (push-finding (lim/SEV-ERROR) "ERR_URL" e fs)))
+      ((res/Ok xs) (cons xs fs))))
+
   ;; Run the full static security & capability audit over an AmlDoc against authenticated final_origin.
   (def aml-sec-audit ((doc ast/AmlDoc) (final-origin u/Origin) (apol AuditPolicy)) -> SecReport
     (let* ((upol (auditpolicy-url-policy apol))
@@ -391,22 +367,14 @@
            (fs1e (if (or (fx< sq 0) (fx> sq 67108864) (and (fx> sq 0) (fx= (fxand cm (lim/CAP-STORAGE)) 0)))
                    (push-finding (lim/SEV-CRITICAL) "ERR_CAP_MISMATCH" "invalid storage_quota or missing CAP_STORAGE" fs1d)
                    fs1d))
-           (net-raw (if (not (fx= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0))
-                      (cons ":same-origin" net-decl)
-                      net-decl))
-           (net-res (resolve-origin-list net-raw orig-s upol))
-           (img-res (resolve-origin-list (ast/capmanifest-img-origins caps) orig-s upol))
-           (emb-res (resolve-origin-list (ast/capmanifest-embed-origins caps) orig-s upol))
-           (fs2 (match net-res ((res/Err e) (push-finding (lim/SEV-ERROR) "ERR_URL" e fs1e)) ((res/Ok _) fs1e)))
-           (fs3 (match img-res ((res/Err e) (push-finding (lim/SEV-ERROR) "ERR_URL" e fs2)) ((res/Ok _) fs2)))
-           (fs4 (match emb-res ((res/Err e) (push-finding (lim/SEV-ERROR) "ERR_URL" e fs3)) ((res/Ok _) fs3)))
-           (net-o (match net-res ((res/Ok xs) xs) ((res/Err _) nil)))
-           (img-o (match img-res ((res/Ok xs) xs) ((res/Err _) nil)))
-           (emb-o (match emb-res ((res/Ok xs) xs) ((res/Err _) nil)))
-           (res-pol (make-resolvedpolicy orig-s cm sq net-o img-o emb-o))
+           (net-raw (if (not (fx= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0)) (cons ":same-origin" net-decl) net-decl))
+           (nr (resolve-top-origs net-raw orig-s upol fs1e))
+           (ir (resolve-top-origs (ast/capmanifest-img-origins caps) orig-s upol (cdr nr)))
+           (er (resolve-top-origs (ast/capmanifest-embed-origins caps) orig-s upol (cdr ir)))
+           (res-pol (make-resolvedpolicy orig-s cm sq (car nr) (car ir) (car er)))
            (eps (ast/capmanifest-embed-policies caps))
            (fs5 (audit-embed-policies eps res-pol (if (fx< sq 0) 0 sq) upol 0
-                                      (lim/browserlimits-max-embed-depth lims) fs4))
+                                      (lim/browserlimits-max-embed-depth lims) (cdr er)))
            (actn (ast/amldoc-actn doc))
            (has-code (if (null actn) 0 1))
            (allow-eff (not (fx= cm 0)))

@@ -31,7 +31,7 @@
       (d/append-child m2 doc n)))
 
   ;; Empty ParseSrc for implied element creation.
-  (def- empty-ps () -> d/ParseSrc (d/make-parsesrc "" (pvec-empty)))
+  (def- empty-ps () -> d/ParseSrc (d/make-parsesrc "" (make-map)))
 
   ;; Shared whitespace-prefix handler for the 6 tree-construction modes (replaces 6x macro expansion).
   (def- ws-prefix-fn ((m !i64-vec) (ps d/ParseSrc) (src i64) (a i64) (b i64) (ins? bool) (ek i64)) -> !i64-vec
@@ -309,7 +309,7 @@
   ;; Pops foreign elements until the current node ends the breakout, then reprocesses with the insertion mode rules.
   (def- breakout ((m !i64-vec)) -> !i64-vec
     (let ((cur (d/stack-top m)))
-      (if (or (fx<= (d/reg m sp) 1) (breakout-stop? (at m cur) (d/nd-tag m cur)))
+      (if (or (fx<= (d/reg m sp) 1) (breakout-stop? (d/mr m cur) (d/nd-tag m cur)))
         (let ((mode (d/reg m mode))) (d/set-use m mode))
         (breakout (d/pop-open m)))))
 
