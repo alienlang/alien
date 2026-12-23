@@ -18,6 +18,7 @@
 (import os.net_http1_codec :as h1c)
 (import os.net_entropy_hal :as ent)
 (import os.net_t1_tls_loop :as t1tls)
+(import os.net_t1_tls_ca_loop :as t1ca)
 
 ;; Record one boolean check and print diagnostic on failure.
 (def- chk ((ok bool) (name str) (acc bool)) -> bool !io
@@ -417,6 +418,24 @@
 (def- smaps-live-ro () -> i64 !fs-ro
   (t1tls/t1-tls-read-smaps-anon-gc-bytes))
 
+;; Capability pin: the T1-TLS-CA total-Rss file reader stays callable with only !fs-ro.
+(def- ca-rss-at-ro ((path str)) -> i64 !fs-ro
+  (t1ca/t1-tls-ca-read-smaps-rss-bytes-at path))
+
+;; Capability pin: the T1-TLS-CA 4-metric report stays callable with only !fs-ro.
+(def- ca-metrics-ro () -> t1ca/T1TlsCaQualMetrics !fs-ro
+  (t1ca/t1-tls-ca-measure-metrics))
+
+;; True iff, within `tries` reports, the report's process Rss equals a direct total-Rss read
+;; of /proc/self/smaps right after it (a first-run code path can fault in more text pages).
+(def- ca-rss-matches-p ((tries i64)) -> bool !fs-ro
+  (cond
+    ((fx<= tries 0) nil)
+    ((fx= (t1ca/t1tlscaqualmetrics-process-rss-bytes (ca-metrics-ro))
+          (ca-rss-at-ro "/proc/self/smaps"))
+     t)
+    (t (ca-rss-matches-p (fx- tries 1)))))
+
 ;; True iff, within `tries` back-to-back attempts, the live sampler equals the file reader on
 ;; /proc/self/smaps (a first-ever read can map arena pages that only the next read sees).
 (def- smaps-live-matches-p ((tries i64)) -> bool !fs-ro
@@ -425,11 +444,16 @@
     ((fx= (smaps-live-ro) (smaps-at-ro "/proc/self/smaps")) t)
     (t (smaps-live-matches-p (fx- tries 1)))))
 
-;; Read smaps file p, mapping a raised I/O error to -2 (a value the reader never returns).
-(def- smaps-try-at ((p str)) -> i64 (!fs-ro !try)
-  (match (res/from-try (xa-try (lambda () -> i64 (smaps-at-ro p))))
+;; Read smaps file p with the T1-TLS anon GC reader (ca nil) or the T1-TLS-CA total-Rss
+;; reader (ca t), mapping a raised I/O error to -2 (a value neither reader returns).
+(def- smaps-try-at ((ca bool) (p str)) -> i64 (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> i64 (if ca (ca-rss-at-ro p) (smaps-at-ro p)))))
     ((res/Ok v) v)
     ((res/Err _) -2)))
+
+;; One reader case: path, the expected (T1-TLS anon GC . T1-TLS-CA total Rss) results, name.
+(def- rcase ((p str) (gc i64) (ca i64) (name str)) -> (pair str (pair (pair i64 i64) str))
+  (cons p (cons (cons gc ca) name)))
 
 ;; True iff a plain read-file of p raises (false as root, which can read a mode-000 file).
 (def- read-raises-p ((p str)) -> bool (!fs-ro !try)
@@ -437,18 +461,20 @@
     ((res/Ok _) nil)
     ((res/Err _) t)))
 
-;; Check each (path . (expected . name)) smaps reader case in order (-2 = raised).
-(def- smaps-cases-loop ((cs (list (pair str (pair i64 str)))) (acc bool)) -> bool
+;; Check each rcase against both smaps readers in order (-2 = raised).
+(def- smaps-cases-loop ((cs (list (pair str (pair (pair i64 i64) str)))) (acc bool)) -> bool
   (!io !fs-ro !try)
   (if (null cs)
     acc
     (let* ((c (car cs))
-           (got (smaps-try-at (car c)))
-           (want (car (cdr c))))
+           (want (car (cdr c)))
+           (gc (smaps-try-at nil (car c)))
+           (ca (smaps-try-at t (car c))))
       (smaps-cases-loop
         (cdr cs)
-        (chk (fx= got want)
-             (cat "smaps reader: " (cdr (cdr c)) " (want " (str want) ", got " (str got) ")")
+        (chk (and (fx= gc (car want)) (fx= ca (cdr want)))
+             (cat "smaps readers: " (cdr (cdr c)) " (want " (str (car want)) "/"
+                  (str (cdr want)) ", got " (str gc) "/" (str ca) ")")
              acc)))))
 
 ;; Parse the unsigned decimal at s[pos..] (-1 when no digit is present).
@@ -460,11 +486,13 @@
       (seen acc)
       (t -1))))
 
-;; Child --reads mode: read fixture `path` n times; 0 iff every read sums exactly 65,536 B.
+;; Child --reads mode: read fixture `path` n times with both readers; 0 iff every read sums
+;; exactly 65,536 B.
 (def- run-smaps-reads ((path str) (i i64) (n i64)) -> i64 !fs-ro
   (cond
     ((fx>= i n) 0)
-    ((fx= (smaps-at-ro path) 65536) (run-smaps-reads path (fx+ i 1) n))
+    ((and (fx= (smaps-at-ro path) 65536) (fx= (ca-rss-at-ro path) 65536))
+     (run-smaps-reads path (fx+ i 1) n))
     (t 1)))
 
 ;; Run the GC64K child's --reads mode (1 or 2,049 reads) with ALIEN_GC_STATS=1 (a custom-CLI
@@ -509,6 +537,15 @@
   (let* ((smaps-start (t1tls/t1-tls-read-smaps-anon-gc-bytes))
          ;; An absent path must read -1 without touching the heap (no xa-try symbol interning).
          (miss (smaps-at-ro "/proc/self/absent-smaps"))
+         ;; Same for the T1-TLS-CA reader; that read and a whole CA report must leave the live
+         ;; sample as it was: an xa-try maps the lazy symbol table, a per-line substring scan
+         ;; grows the resident reader arena.
+         (ca-pre (smaps-live-ro))
+         (ca-miss (ca-rss-at-ro "/proc/self/absent-smaps"))
+         (ca-m (ca-metrics-ro))
+         (ca-moved (fx- (smaps-live-ro) ca-pre))
+         (ca-gc (t1ca/t1tlscaqualmetrics-host-gc-smaps-bytes ca-m))
+         (ca-rss (t1ca/t1tlscaqualmetrics-process-rss-bytes ca-m))
          (pol (build-t1-tls-pol 8192))
          (br (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
          (e2 (ent/hal-entropy-v2-test-new 11 22 1 (rep-byte 42 1024)))
@@ -537,12 +574,18 @@
          (smaps-peak (if (fx> smaps-steady (cdr (cdr churn))) smaps-steady (cdr (cdr churn))))
          (delta (fx- smaps-steady smaps-start))
          (same (smaps-live-matches-p 8))
+         (ca-same (ca-rss-matches-p 8))
          ;; Controlled residency change: a live 512 KiB object must raise the live sample.
          (big (rep-byte 122 524288))
          (grew (fx- (smaps-live-ro) smaps-steady)))
     (if (and (car churn)
              (fx= miss -1)
              same
+             (fx= ca-miss -1)
+             (fx= ca-moved 0)
+             (fx= ca-gc ca-pre)
+             (fx> ca-rss ca-gc)
+             ca-same
              (fx> smaps-steady 0)
              (fx<= smaps-peak (t1tls/T1-TLS-GC-OVERLAP-LIMIT-BYTES))
              (fx<= delta (t1tls/T1-TLS-STEADY-HEAP-LIMIT-BYTES))
@@ -552,28 +595,37 @@
       (progn
         (print (cat "[PASS] smaps-child: start=" (str smaps-start) " B touched=" (str smaps-touched)
                     " B peak=" (str smaps-peak) " B (<= 512 KiB) delta=" (str delta)
-                    " B (<= 256 KiB) plateau=0B-growth grew=" (str grew) " B (>= 256 KiB)"))
+                    " B (<= 256 KiB) plateau=0B-growth grew=" (str grew) " B (>= 256 KiB)"
+                    " ca-gc=" (str ca-gc) " B ca-rss=" (str ca-rss) " B ca-moved=0 B"))
         0)
       (progn
         (print-err (cat "[FAIL] smaps-child: ok=" (str (car churn))
                         " start=" (str smaps-start) " touched=" (str smaps-touched)
                         " peak-early=" (str peak-early) " peak=" (str smaps-peak)
                         " steady=" (str smaps-steady) " delta=" (str delta)
-                        " miss=" (str miss) " grew=" (str grew) " same=" (if same "1" "0")))
+                        " miss=" (str miss) " grew=" (str grew) " same=" (if same "1" "0")
+                        " ca-miss=" (str ca-miss) " ca-pre=" (str ca-pre)
+                        " ca-moved=" (str ca-moved) " ca-gc=" (str ca-gc)
+                        " ca-rss=" (str ca-rss) " ca-same=" (if ca-same "1" "0")))
         1))))
 
-;; Test 5a: smaps file reader contract. Distinct sums; 0 (never -1) for empty or zero-total
-;; input; -1 only when sys-stat finds no entry (missing, non-directory or overlong component,
-;; dangling link); a raise for directories and unreadable files, after which it still works.
+;; Test 5a: smaps file reader contract, for the T1-TLS anon GC reader and the T1-TLS-CA
+;; total-Rss reader alike. Distinct sums; 0 (never -1) for empty or zero-total input; -1 only
+;; when sys-stat finds no entry (missing, non-directory or overlong component, dangling link);
+;; a raise for directories, link loops and unreadable files, after which both still work.
 (def- test-smaps-reader-contract () -> bool (!io !fs-ro !fs !exec !try)
   (let* ((w (sh/mktemp-dir "alien-t1-tls-smaps"))
          (one (cat w "/one.txt"))
          (mixed (cat w "/mixed.txt"))
+         (odd (cat w "/odd.txt"))
+         (blank (cat w "/blank.txt"))
          (zero (cat w "/zero.txt"))
          (empty (cat w "/empty.txt"))
          (dead (cat w "/dangling"))
          (link (cat w "/link"))
+         (loop-a (cat w "/loop-a"))
          (locked (cat w "/locked.txt"))
+         (shut (cat w "/shut"))
          (anon64 "7f000000-7f010000 rw-p 00000000 00:00 0\nRss: 64 kB\n")
          (heap "55d0-55e0 rw-p 00000000 00:00 0 [heap]\nRss: 100 kB\n")
          (_w1 (write-file one anon64))
@@ -585,27 +637,46 @@
          (_w3 (write-file zero heap))
          (_w4 (write-file empty ""))
          (_w5 (write-file locked anon64))
+         ;; Total-Rss scanner edges: Rss at byte 0 before any header and with no space, a
+         ;; near-miss key, an indented key, a number-less Rss line, first number only, and a
+         ;; last line without a newline.
+         (_w6 (write-file odd
+                (cat "Rss:16 kB\nRssx: 9 kB\n Rss: 5 kB\n"
+                     "7f000000-7f001000 rw-p 00000000 00:00 0\n"
+                     "Rss: kB\nPss: 7 kB\nRss: 2390 kB 8\nRss: 1")))
+         ;; A leading empty line must not end the scan.
+         (_w7 (write-file blank "\nRss: 3 kB\n"))
          (_l1 (sh/exec-cmd (list "ln" "-s" (cat w "/absent") dead) ""))
          (_l2 (sh/exec-cmd (list "ln" "-s" one link) ""))
+         (_l3 (sh/exec-cmd (list "ln" "-s" (cat w "/loop-b") loop-a) ""))
+         (_l4 (sh/exec-cmd (list "ln" "-s" loop-a (cat w "/loop-b")) ""))
+         (_d (sh/exec-cmd (list "mkdir" "-m" "000" shut) ""))
          (_c (sh/chmod "000" locked))
          (ok (smaps-cases-loop
-               (list (cons one (cons 65536 "64 kB anon fixture"))
-                     (cons mixed (cons 16384 "only anon rw-p VMAs of a mixed fixture"))
-                     (cons zero (cons 0 "zero-total file reads 0"))
-                     (cons empty (cons 0 "empty file reads 0"))
-                     (cons (cat w "/absent") (cons -1 "missing path"))
-                     (cons (cat one "/x") (cons -1 "non-directory path component"))
+               (list (rcase one 65536 65536 "64 kB anon fixture")
+                     (rcase mixed 16384 630784 "mixed fixture: anon rw-p VMAs vs all Rss")
+                     (rcase odd 2448384 2464768 "scanner edges: exact Rss: key, first number")
+                     (rcase blank 0 3072 "leading empty line")
+                     (rcase zero 0 102400 "zero anon total reads 0 (its heap Rss is total)")
+                     (rcase empty 0 0 "empty file reads 0")
+                     (rcase (cat w "/absent") -1 -1 "missing path")
+                     (rcase (cat one "/x") -1 -1 "non-directory path component")
                      ;; sys-stat coalesces ENAMETOOLONG with ENOENT: also -1.
-                     (cons (cat w "/" (rep-byte 110 256)) (cons -1 "overlong path component"))
-                     (cons dead (cons -1 "dangling symlink (stat follows links)"))
-                     (cons link (cons 65536 "symlink reads its target"))
-                     (cons w (cons -2 "directory raises")))
+                     (rcase (cat w "/" (rep-byte 110 256)) -1 -1 "overlong path component")
+                     (rcase dead -1 -1 "dangling symlink (stat follows links)")
+                     (rcase link 65536 65536 "symlink reads its target")
+                     (rcase w -2 -2 "directory raises")
+                     (rcase loop-a -2 -2 "symlink loop raises (ELOOP is not absence)"))
                t))
          (ok (if (read-raises-p locked)
-               (chk (fx= (smaps-try-at locked) -2) "smaps reader: mode-000 file raises" ok)
-               (progn (print "[SKIP] smaps reader mode-000 raise: this user reads it") ok)))
-         (ok (chk (fx= (smaps-try-at one) 65536) "smaps reader: sums again after raises" ok))
+               (smaps-cases-loop
+                 (list (rcase locked -2 -2 "mode-000 file raises")
+                       (rcase (cat shut "/x") -2 -2 "search-denied directory raises"))
+                 ok)
+               (progn (print "[SKIP] smaps reader mode-000 raises: this user reads them") ok)))
+         (ok (smaps-cases-loop (list (rcase one 65536 65536 "sums again after raises")) ok))
          (ok (chk (fx> (smaps-live-ro) 0) "smaps reader: live sample is positive" ok)))
+    (sh/chmod "700" shut)
     (sh/rm-rf w)
     ok))
 
