@@ -64,12 +64,25 @@
     (let ((k (string-find s needle from)))
       (if (fx< k 0) best (last-index s needle (fx+ k 1) k))))
 
-  ;; Byte index of the last byte b in s[0..e), or -1.
+  ;; Scalar fallback scanning backwards for byte b in s[0..e).
+  (def- last-byte-scalar ((s str) (b i64) (e i64)) -> i64
+    (cond
+      ((fx<= e 0) -1)
+      ((fx= (byte s (fx- e 1)) b) (fx- e 1))
+      (t (last-byte-scalar s b (fx- e 1)))))
+
+  ;; Byte index of the last byte b in s[0..e), or -1, using 4-byte fixnum SWAR.
   (def last-byte ((s str) (b i64) (e i64)) -> i64
     (cond
       ((fx<= e 0) -1)
       ((fx= (byte s (fx- e 1)) b) (fx- e 1))
-      (t (last-byte s b (fx- e 1)))))
+      ((fx>= e 5)
+       (let* ((j (fx- e 5))
+              (x (fxxor (bytes-u32-at s j) (fx* b 16843009))))
+         (if (fx= (fxand (fxand (fx- x 16843009) (fxxor x -1)) 2155905152) 0)
+           (last-byte s b j)
+           (last-byte-scalar s b (fx- e 1)))))
+      (t (last-byte-scalar s b (fx- e 1)))))
 
   ;; Counts the bytes equal to b in s[i..n) (bytes-find-byte scans to the end of s, so hits at or past n stop the count).
   (def count-byte ((s str) (b i64) (i i64) (n i64) (acc i64)) -> i64
@@ -85,10 +98,18 @@
   (def sep1 () -> str
     (bytes-byte 1))
 
-  ;; Accumulates the decimal digits of s[i..n), returning -1 on a non-digit or 61-bit fixnum overflow (> 2^60 - 1).
+  ;; Accumulates the decimal digits of s[i..n) via 4-digit fixnum SWAR when safe, returning -1 on non-digit or > 2^60-1.
   (def uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
     (cond
       ((fx< acc 0) -1)
+      ((and (fx<= (fx+ i 4) n) (fx<= acc 115292150460683))
+       (let* ((w (bytes-u32-at s i))
+              (d (fx- w 808464432)))
+         (if (not (fx= (fxand (fxor w (fxor d (fx+ w 1179010630))) 2155905152) 0))
+           -1
+           (let* ((v1 (fxand (fxshr (fx* d 2561) 8) 16711935))
+                  (v4 (fxand (fxshr (fx* v1 6553601) 16) 65535)))
+             (uint-loop s (fx+ i 4) n (fx+ (fx* acc 10000) v4))))))
       ((fx>= i n) acc)
       ((digit-p (byte s i))
        (let ((d (fx- (byte s i) 48)))
@@ -123,13 +144,29 @@
            (n (len s)))
       (if (or (fx= n 0) (fx> n 15)) -1 (hex-loop s 0 n 0))))
 
+  ;; Builds a string of k ASCII spaces in O(1) for k <= 32, or via one !strbuf for larger widths.
+  (def- spaces-buf ((sb !strbuf) (k i64)) -> str
+    (let ((sp "                                "))
+      (cond
+        ((fx<= k 0) (strbuf-to-str sb))
+        ((fx>= k 32) (spaces-buf (strbuf-push-str! sb sp) (fx- k 32)))
+        (t (strbuf-to-str (strbuf-push-slice! sb sp 0 k))))))
+
+  ;; Returns a string of k ASCII spaces without quadratic concatenation.
+  (def- spaces ((k i64)) -> str
+    (if (fx<= k 32)
+      (sub "                                " 0 k)
+      (spaces-buf (strbuf-new k) k)))
+
   ;; Pads s on the left with spaces to at least w bytes.
   (def pad-left ((s str) (w i64)) -> str
-    (if (fx>= (len s) w) s (pad-left (cat " " s) w)))
+    (let ((need (fx- w (len s))))
+      (if (fx<= need 0) s (cat (spaces need) s))))
 
   ;; Pads s on the right with spaces to at least w bytes.
   (def pad-right ((s str) (w i64)) -> str
-    (if (fx>= (len s) w) s (pad-right (cat s " ") w)))
+    (let ((need (fx- w (len s))))
+      (if (fx<= need 0) s (cat s (spaces need)))))
 
   ;; Largest weight any counter, sum or scaled value may take (2^59): two capped values always add without
   ;; leaving the 61-bit fixnum range, so no parser or report can wrap around to a negative number.
@@ -271,10 +308,36 @@
              (esc-loop s (fx+ i step) n (fx+ i step) json (cons (utf8-enc 65533) (cons (sub s seg i) acc)))))
           (t (esc-loop s (fx+ i (if (fx< (byte s i) 128) 1 (utf8-len s i n))) n seg json acc))))))
 
-  ;; True when no byte of s[i..n) needs escaping, so the common case returns s without allocating.
+  ;; True when no byte in 4-byte word w is in {34, 38, 39, 60, 62} and all bytes are printable ASCII 32..126.
+  (def- xml-plain4-p ((w i64)) -> bool
+    (if (not (fx= (fxand (fxor w (fxor (fx- w 538976288) (fx+ w 16843009))) 2155905152) 0))
+      nil
+      (let* ((x1 (fxxor w 640034342))
+             (x2 (fxxor w 1010580540))
+             (x3 (fxxor w 1044266558))
+             (x4 (fxxor w 572662306))
+             (x5 (fxxor w 656877351))
+             (m (fxor (fxand (fx- x1 16843009) (fxxor x1 -1))
+                  (fxor (fxand (fx- x2 16843009) (fxxor x2 -1))
+                    (fxor (fxand (fx- x3 16843009) (fxxor x3 -1))
+                      (fxor (fxand (fx- x4 16843009) (fxxor x4 -1))
+                            (fxand (fx- x5 16843009) (fxxor x5 -1))))))))
+        (fx= (fxand m 2155905152) 0))))
+
+  ;; True when no byte of s[i..n) needs escaping, using 4-byte fixnum SWAR fast skips.
   (def plain-p ((s str) (i i64) (n i64) (json bool)) -> bool
     (cond
       ((fx>= i n) t)
+      ((and (fx<= (fx+ i 4) n)
+            (let ((w (bytes-u32-at s i)))
+              (if json
+                (let* ((x1 (fxxor w 572662306)) (x2 (fxxor w 1549556828))
+                       (m (fxor (fxor w (fx- w 538976288))
+                                (fxor (fxand (fx- x1 16843009) (fxxor x1 -1))
+                                      (fxand (fx- x2 16843009) (fxxor x2 -1))))))
+                  (fx= (fxand m 2155905152) 0))
+                (xml-plain4-p w))))
+       (plain-p s (fx+ i 4) n json))
       ((fx= (esc-kind s i n json) 0) (plain-p s (fx+ i (if (fx< (byte s i) 128) 1 (utf8-len s i n))) n json))
       (t nil)))
 
@@ -299,21 +362,26 @@
   (def- c1-p ((s str) (i i64)) -> bool
     (and (fx= (byte s i) 194) (fx< (byte s (fx+ i 1)) 160)))
 
-  ;; True when s holds only printable ASCII or valid UTF-8 without control characters (C0, DEL or C1).
-  (def clean-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) nil)
-      ((fx< (byte s i) 128) (clean-p s (fx+ i 1) n))
-      (t (let ((k (utf8-len s i n))) (if (or (fx= k 0) (and (fx= k 2) (c1-p s i))) nil (clean-p s (fx+ i k) n))))))
+  ;; Advances i past printable ASCII (32..126) 4 bytes at a time via fixnum SWAR + ctz while i + 4 <= lim.
+  (def- skip-clean4 ((s str) (i i64) (lim i64)) -> i64
+    (if (fx<= (fx+ i 4) lim)
+      (let* ((w (bytes-u32-at s i))
+             (m (fxand (fxor w (fxor (fx- w 538976288) (fx+ w 16843009))) 2155905152)))
+        (if (fx= m 0) (skip-clean4 s (fx+ i 4) lim) (fx+ i (fxshr (i64-ctz m) 3))))
+      i))
 
   ;; True when every character starting before lim in s[i..n) is printable ASCII or valid non-C1 UTF-8.
-  (def- clean-to-p ((s str) (i i64) (lim i64) (n i64)) -> bool
-    (cond
-      ((fx>= i lim) t)
-      ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) nil)
-      ((fx< (byte s i) 128) (clean-to-p s (fx+ i 1) lim n))
-      (t (let ((k (utf8-len s i n))) (if (or (fx= k 0) (and (fx= k 2) (c1-p s i))) nil (clean-to-p s (fx+ i k) lim n))))))
+  (def- clean-to-p ((s str) (i0 i64) (lim i64) (n i64)) -> bool
+    (let ((i (skip-clean4 s i0 lim)))
+      (cond
+        ((fx>= i lim) t)
+        ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) nil)
+        ((fx< (byte s i) 128) (clean-to-p s (fx+ i 1) lim n))
+        (t (let ((k (utf8-len s i n))) (if (or (fx= k 0) (and (fx= k 2) (c1-p s i))) nil (clean-to-p s (fx+ i k) lim n)))))))
+
+  ;; True when s holds only printable ASCII or valid UTF-8 without control characters (C0, DEL or C1).
+  (def clean-p ((s str) (i i64) (n i64)) -> bool
+    (clean-to-p s i n n))
 
   ;; Cleans s[i..n) up to at most lim output bytes on whole UTF-8 scalar boundaries, returning (i . (out . acc)).
   (def- clean-trunc-loop ((s str) (i i64) (n i64) (seg i64) (out i64) (lim i64) (acc (list str)))
