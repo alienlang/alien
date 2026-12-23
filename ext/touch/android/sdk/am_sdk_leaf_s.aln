@@ -930,7 +930,8 @@
 ;; op 1=computeInSampleSize(outW, outH, maxDimPx),
 ;; op 2=decodeBoundedPlan(srcW, srcH, targetLongSide -> out[0]=wantLong, out[1]=sample),
 ;; op 3=scaledDims(rw, rh, wantLong -> out[0]=dw, out[1]=dh),
-;; op 4=assetIdSafe(utf8, len), op 5=parseSiblingAssetIdx(utf8, len -> out[0]=digitCount, out[1]=baseIdx).
+;; op 4=assetIdSafe(utf8, len), op 5=parseSiblingAssetIdx(utf8, len -> out[0]=digitCount, out[1]=baseIdx),
+;; op 6=rgba8Admit(w, h, budgetBytes) returns 4*w*h when w, h > 0 and 4*w*h <= budget, else 0 (no overflow).
 (def am_sdk_s_img_asset_op ((data (ptr u8)) (data_len i64) (op i64) (a0 i64) (a1 i64) (a2 i64)
                             (out (ptr i64 mut))) -> i64
   (if (= op 0)
@@ -1032,6 +1033,12 @@
           (ptr-put-i64! out 0 (- (- data_len 1) under))
           (ptr-put-i64! out 1 base)
           (return 1)))))
+  (if (= op 6)
+    (progn
+      (if (or (<= a0 0) (<= a1 0) (> a0 2147483647) (> a1 2147483647) (< a2 4)) (return 0))
+      (let ((px i64 (* a0 a1)))
+        (if (> px (sdiv a2 4)) (return 0))
+        (return (* px 4)))))
   (return 0))
 
 ;; Scroll physical-offset & LazyList window transition planner:
@@ -1093,7 +1100,8 @@
 ;; AlienLayoutViewGroup pure geometry planner:
 ;; op 0=setChildFramePlan(x, y, w, h, lpX, lpY, packedLpWH, hasAlienLp) -> out[0]=cw, out[1]=ch;
 ;;      ret 0=noop, 1=sameSize, 2=sizeChanged, 3=freshAlienLp (handles negative lpW e.g. MATCH_PARENT);
-;; op 1=onMeasureChild(rawW, rawH, isAlienLp, hasLp, measW, measH, 0, 0) -> out[0]=cw, out[1]=ch;
+;; op 1=onMeasureChild(rawW, rawH, flags[b0=isAlienLp,b1=hasLp,b2=layoutRequested], 0, measW, measH, childMeasW,
+;;      childMeasH) -> out[0]=cw, out[1]=ch; ret 1=child.measure needed, 0=skip (already measured at cw x ch);
 ;; op 2=onLayoutChild(rawW, rawH, isAlienLp, lpX, lpY, measW, measH, parentWHPacked) -> out[0..3]=l,t,r,b.
 (def am_sdk_s_layout_op ((op i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
                          (a5 i64) (a6 i64) (a7 i64) (out (ptr i64 mut))) -> i64
@@ -1112,15 +1120,15 @@
   (if (= op 1)
     (let ((cw i64 0)
           (ch i64 0))
-      (if (!= a2 0)
+      (if (!= (bit-and a2 1) 0)
         (progn (set! cw (if (< a0 0) 0 a0)) (set! ch (if (< a1 0) 0 a1)))
-        (if (!= a3 0)
+        (if (!= (bit-and a2 2) 0)
           (progn
             (if (= a0 -1) (set! cw a4) (if (> a0 0) (set! cw a0)))
             (if (= a1 -1) (set! ch a5) (if (> a1 0) (set! ch a1))))))
       (ptr-put-i64! out 0 cw)
       (ptr-put-i64! out 1 ch)
-      (return 1)))
+      (return (if (and (= (bit-and a2 4) 0) (= a6 cw) (= a7 ch)) 0 1))))
   (if (= op 2)
     (let* ((x i64 0) (y i64 0) (w i64 a5) (h i64 a6)
            (pw i64 (bit-and a7 4294967295))
@@ -1137,6 +1145,24 @@
       (ptr-put-i64! out 3 (+ y h))
       (return 1)))
   (return 0))
+
+;; AlienLayoutViewGroup.setChildFrame planner; packed words hold signed int32 pairs (lo=x/w, hi=y/h) and
+;; flags b0=hasAlienLp, b1=childLayoutRequested, b2=parentIdle (parent View not yet layout-requested).
+;; Returns 0=noop, 1=offset in place, 2=update lp + child.requestLayout, 3=update lp + parent.requestLayout,
+;; 4=update lp only, 5=install fresh AlienLayoutParams (w/h clamp to >= 0; MATCH_PARENT lp width stays -1).
+(def am_sdk_s_child_frame_plan ((x i64) (y i64) (w i64) (h i64) (lp_xy i64) (lp_wh i64) (meas_wh i64)
+                                (bounds_wh i64) (flags i64)) -> i64
+  (if (= (bit-and flags 1) 0) (return 5))
+  (let* ((cw i64 (if (< w 0) 0 (bit-and w 2147483647)))
+         (ch i64 (if (< h 0) 0 (bit-and h 2147483647)))
+         (want i64 (bit-or cw (shl ch 32)))
+         (same i64 (if (= (bit-xor lp_wh want) 0) 1 0))
+         (lr i64 (bit-and flags 2))
+         (idle i64 (bit-and flags 4)))
+    (if (and (!= same 0) (= (sar (shl lp_xy 32) 32) x) (= (sar lp_xy 32) y)) (return 0))
+    (if (= same 0) (return (if (or (= lr 0) (!= idle 0)) 2 4)))
+    (if (and (= lr 0) (= meas_wh want) (= bounds_wh want)) (return 1))
+    (return (if (!= idle 0) 3 4))))
 
 ;; Modal & navigation transition geometry planner:
 ;; op 0=navOverlay(isSlide, isFade, isPush, 0) -> out[0]=shiftPct100, out[1]=enterPct100, out[2]=durMs, out[3]=fade;

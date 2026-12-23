@@ -41,7 +41,7 @@
 (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
   (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-;; Return the canonical list of all 36 expected `am_sdk_s_*` Typed Alien-S leaf symbol names.
+;; Return the canonical list of all 37 expected `am_sdk_s_*` Typed Alien-S leaf symbol names.
 (def- expected-sdk-leaf-names () -> (list str)
   (list "am_sdk_s_is_simple_ltr" "am_sdk_s_tcache_hash" "am_sdk_s_tcache_op"
         "am_sdk_s_scroll_vel_q4" "am_sdk_s_color_math_op" "am_sdk_s_match_suffix"
@@ -53,16 +53,17 @@
         "am_sdk_s_scroll_plan_op" "am_sdk_s_chrome_transition" "am_sdk_s_layout_op"
         "am_sdk_s_modal_geom" "am_sdk_s_touch_fsm_op" "am_sdk_s_f32_round" "am_sdk_s_f64_round"
         "am_sdk_s_scalar_plan" "am_sdk_s_chrome_apply_d" "am_sdk_s_f32_eq" "am_sdk_s_xform_apply"
-        "am_sdk_s_compositor_plan" "am_sdk_s_clip_plan" "am_sdk_s_px_q4_rational" "am_sdk_s_viewport_op"))
+        "am_sdk_s_compositor_plan" "am_sdk_s_clip_plan" "am_sdk_s_px_q4_rational" "am_sdk_s_viewport_op"
+        "am_sdk_s_child_frame_plan"))
 
-;; Map `nm` to its index 0..35 in `names`, or -1 if unexpected.
+;; Map `nm` to its index 0..36 in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
   (cond
     ((null names) -1)
     ((equal nm (car names)) idx)
     (t (leaf-bit nm (cdr names) (fx+ idx 1)))))
 
-;; Mark `nm` in 36-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
+;; Mark `nm` in 37-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
 (def- mark-leaf-sym ((nm str) (seen i64)) -> i64
   (let ((b (leaf-bit nm (expected-sdk-leaf-names) 0)))
     (if (fx< b 0)
@@ -70,7 +71,7 @@
       (let ((bit (fxshl 1 b)))
         (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
 
-;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 36 STB_GLOBAL+STV_HIDDEN leaves.
+;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 37 STB_GLOBAL+STV_HIDDEN leaves.
 (def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64)
                      (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
   (if (fx>= i nsyms)
@@ -92,7 +93,7 @@
                 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
             (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
 
-;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 36 hidden leaves (68719476735).
+;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 37 hidden leaves (137438953471).
 (def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
   (if (fx>= i shnum)
     -1
@@ -114,10 +115,10 @@
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
                 ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz)
-                        stroff (fx+ stroff strsz) 1 0) 68719476735) 0)
+                        stroff (fx+ stroff strsz) 1 0) 137438953471) 0)
                 (t -1)))))))))
 
-;; Verify ELF64 relocatable object magic, e_machine, 0 UND, and exact 36 hidden leaves (0=ok, 1=skip, -1=fail).
+;; Verify ELF64 relocatable object magic, e_machine, 0 UND, and exact 37 hidden leaves (0=ok, 1=skip, -1=fail).
 (def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
   (let* ((bs (read-file obj))
          (blen (len bs)))
@@ -156,7 +157,7 @@
         (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s target " tgt ":\n" (at rc 1) (at rc 2))) -1)
         (progn
           (print (cat "[OK] test_android_sdk_leaf_s target " tgt
-                      " (" (str (len (read-file obj))) " B, 0 UND, 36 hidden)"))
+                      " (" (str (len (read-file obj))) " B, 0 UND, 37 hidden)"))
           (run-target-specs alien src wd hdr nm irv (cdr xs) nil (fx+ skips vr)))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
@@ -429,6 +430,24 @@
     "  if (num >= 0) { if (2 * r >= scale) q++; } else { if (2 * -r >= scale) q--; }\n"
     "  return (q < -536870912 || q > 536870911) ? -2147483649LL : q;\n"
     "}\n"
+    "/* Original Java AlienLayoutViewGroup.setChildFrame decision (reference for am_sdk_s_child_frame_plan). */\n"
+    "static int64_t ref_child_frame(int32_t x, int32_t y, int32_t w, int32_t h, const int32_t *k, int fl) {\n"
+    "  int32_t cw = w < 0 ? 0 : w, ch = h < 0 ? 0 : h;\n"
+    "  if (!(fl & 1)) return 5;\n"
+    "  int same = k[2] == cw && k[3] == ch, lr = (fl & 2) != 0, idle = (fl & 4) != 0;\n"
+    "  if (same && k[0] == x && k[1] == y) return 0;\n"
+    "  if (!same) return (!lr || idle) ? 2 : 4;\n"
+    "  if (!lr && k[4] == cw && k[5] == ch && k[6] == cw && k[7] == ch) return 1;\n"
+    "  return idle ? 3 : 4;\n"
+    "}\n"
+    "static int64_t pk32(int32_t lo, int32_t hi) {\n"
+    "  uint64_t u = (uint64_t)(uint32_t)lo | ((uint64_t)(uint32_t)hi << 32); int64_t v; memcpy(&v, &u, 8);\n"
+    "  return v;\n"
+    "}\n"
+    "static int32_t pick_i32(const int32_t *tab, int n, int32_t snap) {\n"
+    "  uint64_t r = xs64();\n"
+    "  return (r & 1) ? snap : tab[(r >> 1) % (uint64_t)n];\n"
+    "}\n"
     "static float pick_float(void) {\n"
     "  static const float sp[10] = {0.0f, -0.0f, 1.0f, -1.0f, 0.5f, 2.0f, NAN, INFINITY, -INFINITY, 1e-40f};\n"
     "  uint64_t r = xs64();\n"
@@ -619,13 +638,62 @@
     "    assert(vm[14] == 200 && vm[15] == 0);\n"
     "    if (mode) assert(am_sdk_s_viewport_op(vm, 19, 0, 50, 50, 3, (int64_t)0x5A5A5A5A7F800000LL, qm) == -1);\n"
     "  }\n"
+    (c11-unit-src-6)
     "  printf(\"[OK] test_android_sdk_leaf_s (C11 caller ASan/UBSan + header parity\"\n"
-    "         \" + ABI boundary checks: all 36 leaves verified%s)\\n\",\n"
+    "         \" + ABI boundary checks: all 37 leaves verified%s)\\n\",\n"
     "         full ? \", exhaustive 2^32 f32_round sweep\" : \"\");\n"
     "  return 0;\n"
     "}\n"))
 
-;; Assemble full C11 unit + header-parity + ASan/UBSan test source covering all 36 SDK leaves.
+;; Emit part 6 of the C11 unit (child frame planner, onMeasure child skip, rgba8 admission vs Java logic).
+(def- c11-unit-src-6 () -> str
+  (cat
+    "  /* 11. child_frame_plan, layout_op op 1 measure skip, img_asset_op op 6 rgba8 admission */\n"
+    "  static const int32_t fv[8] = {INT32_MIN, -5, -1, 0, 3, 7, 4096, INT32_MAX};\n"
+    "  int64_t hit[6] = {0, 0, 0, 0, 0, 0};\n"
+    "  for (long i = 0; i < 2000000; i++) {\n"
+    "    int32_t x = fv[xs64() % 8], y = fv[xs64() % 8], w = fv[xs64() % 8], h = fv[xs64() % 8];\n"
+    "    int32_t cw = w < 0 ? 0 : w, ch = h < 0 ? 0 : h, k[8];\n"
+    "    int fl = (int)(xs64() & 7);\n"
+    "    k[0] = pick_i32(fv, 8, x); k[1] = pick_i32(fv, 8, y); k[2] = pick_i32(fv, 8, cw);\n"
+    "    k[3] = pick_i32(fv, 8, ch); k[4] = pick_i32(fv, 8, cw); k[5] = pick_i32(fv, 8, ch);\n"
+    "    k[6] = pick_i32(fv, 8, cw); k[7] = pick_i32(fv, 8, ch);\n"
+    "    int64_t r = am_sdk_s_child_frame_plan(x, y, w, h, pk32(k[0], k[1]), pk32(k[2], k[3]), pk32(k[4], k[5]),\n"
+    "                                          pk32(k[6], k[7]), fl);\n"
+    "    assert(r == ref_child_frame(x, y, w, h, k, fl));\n"
+    "    hit[r]++;\n"
+    "  }\n"
+    "  for (int k = 0; k < 6; k++) assert(hit[k] > 1000);\n"
+    "  for (long i = 0; i < 2000000; i++) {\n"
+    "    int32_t rw = fv[xs64() % 8], rh = fv[xs64() % 8], pw = fv[3 + xs64() % 5], ph = fv[3 + xs64() % 5];\n"
+    "    int fl = (int)(xs64() & 7), cw = 0, ch = 0;\n"
+    "    if (fl & 1) { cw = rw < 0 ? 0 : rw; ch = rh < 0 ? 0 : rh; }\n"
+    "    else if (fl & 2) { cw = rw == -1 ? pw : (rw > 0 ? rw : 0); ch = rh == -1 ? ph : (rh > 0 ? rh : 0); }\n"
+    "    int32_t mw = pick_i32(fv, 8, cw), mh = pick_i32(fv, 8, ch);\n"
+    "    int64_t lo[2] = {-9, -9};\n"
+    "    int64_t r = am_sdk_s_layout_op(1, rw, rh, fl, 0, pw, ph, mw, mh, lo);\n"
+    "    assert(lo[0] == cw && lo[1] == ch && r == ((!(fl & 4) && mw == cw && mh == ch) ? 0 : 1));\n"
+    "  }\n"
+    "  assert(am_sdk_s_layout_op(1, 5, 5, 1, 0, 0, 0, 5, 5, NULL) == 0);\n"
+    "  static const int32_t sv[10] = {INT32_MIN, -1, 0, 1, 2047, 2048, 2049, 46341, 65536, INT32_MAX};\n"
+    "  for (long i = 0; i < 2000000; i++) {\n"
+    "    int32_t a = (i < 100) ? sv[i % 10] : (int32_t)(xs64() % 4300) - 100;\n"
+    "    int32_t b = (i < 100) ? sv[i / 10] : ((i & 1) ? a : (int32_t)(xs64() % 4300) - 100);\n"
+    "    int32_t bud = (i & 2) ? 16777216 : (int32_t)(xs64() % 70000000) - 100;\n"
+    "    double e = 4.0 * (double)a * (double)b;\n"
+    "    int64_t want = (a > 0 && b > 0 && e <= (double)bud) ? (int64_t)e : 0;\n"
+    "    assert(am_sdk_s_img_asset_op(NULL, 0, 6, a, b, bud, NULL) == want);\n"
+    "  }\n"
+    "  assert(am_sdk_s_img_asset_op(NULL, 0, 6, 2048, 2048, 16777216, NULL) == 16777216);\n"
+    "  assert(am_sdk_s_img_asset_op(NULL, 0, 6, 2049, 2048, 16777216, NULL) == 0);\n"
+    "  assert(am_sdk_s_img_asset_op(NULL, 0, 6, (int64_t)INT32_MAX + 1, 1, INT64_MAX, NULL) == 0);\n"
+    "  assert(am_sdk_s_img_asset_op(NULL, 0, 6, 1, (int64_t)INT32_MAX + 1, INT64_MAX, NULL) == 0);\n"
+    "  assert(am_sdk_s_img_asset_op(NULL, 0, 6, INT32_MAX, INT32_MAX, INT64_MAX, NULL) == 0);\n"
+    "  assert(am_sdk_s_img_asset_op(NULL, 0, 6, 1073741824LL, 1, 4294967296LL, NULL) == 4294967296LL);\n"
+    "  assert(am_sdk_s_img_asset_op(NULL, 0, 6, 1073741824LL, 1, 4294967295LL, NULL) == 0);\n"
+    "  assert(am_sdk_s_img_asset_op(NULL, 0, 6, 1, 1, INT64_MIN, NULL) == 0);\n"))
+
+;; Assemble full C11 unit + header-parity + ASan/UBSan test source covering all 37 SDK leaves.
 (def- c11-unit-src () -> str
   (cat (c11-unit-src-1) (c11-unit-src-2) (c11-unit-src-3) (c11-unit-src-4) (c11-unit-src-5)))
 
@@ -645,7 +713,7 @@
               (progn (print "[SKIP] test_android_sdk_leaf_s (Valgrind): valgrind not found") 1)
               (let ((rv (sh/exec-cmd (list vg "-q" "--error-exitcode=97" "--leak-check=full" pbin) "")))
                 (if (fx= (at rv 0) 0)
-                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 36 leaves)") 0)
+                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 37 leaves)") 0)
                   (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s (Valgrind):\n" (at rv 1) (at rv 2)))
                          -1))))))))))
 
@@ -1363,15 +1431,14 @@
       "      throw new AssertionError(\"BackendReuseTest failed:\\n\" + t.finishResult.getString(\"stack\"));\n"
       "    }\n"
       "    /* 2. Direct live JNI boundary checks across scroll, modal, image, layout, touch FSM */\n"
-      "    chk(AndroidViewTypes.AlienScrollView.quantizeScrollVelocityQ4(Long.MIN_VALUE, 1L) == -512, \"MIN_VALUE "
-      "vel\");\n"
-      "    chk(AndroidViewTypes.AlienScrollView.quantizeScrollVelocityQ4(Long.MAX_VALUE, 1L) == 512, \"MAX_VALUE "
-      "vel\");\n"
-      "    chk(AndroidViewTypes.AlienScrollView.quantizeScrollVelocityQ4(18L, 10L) == 256, \"1800 px/s boundary\");\n"
-      "    chk(AndroidViewTypes.AlienScrollView.quantizeScrollVelocityQ4(17L, 10L) == 0, \"1700 px/s boundary\");\n"
-      "    chk(AndroidViewBackend.computeAssetBucketPxForLongPx(0) == 1024, \"default bucket\");\n"
-      "    chk(AndroidViewBackend.computeAssetBucketPxForLongPx(300) == 512, \"rounded bucket\");\n"
-      "    chk(AndroidViewBackend.computeInSampleSize(2048, 2048, 512) == 4, \"inSampleSize 4\");\n"
+      "    chk(velQ4(Long.MIN_VALUE, 1L) == -512, \"MIN_VALUE vel\");\n"
+      "    chk(velQ4(Long.MAX_VALUE, 1L) == 512, \"MAX_VALUE vel\");\n"
+      "    chk(velQ4(18L, 10L) == 256, \"1800 px/s boundary\");\n"
+      "    chk(velQ4(17L, 10L) == 0, \"1700 px/s boundary\");\n"
+      "    chk(TextMeasureCache.colorMathOp(3, 0, 0) == 1024, \"default bucket\");\n"
+      "    chk(TextMeasureCache.colorMathOp(3, 300, 0) == 512, \"rounded bucket\");\n"
+      "    chk(TextMeasureCache.imgAssetOp(null, 1, 2048, 2048, 512, null) == 4, \"inSampleSize 4\");\n"
+      "    runChildFrameChecks();\n"
       "    byte[] png = new byte[]{(byte)0x89,'P','N','G',13,10,26,10, 0,0,0,0,'I','H','D','R',0,0,0,0, 0,0,0,0,"
       "'I','D','A','T',0,0,0,0};\n"
       "    byte[] apng = new byte[]{(byte)0x89,'P','N','G',13,10,26,10, 0,0,0,0,'a','c','T','L',0,0,0,0, 0,0,0,"
@@ -1395,8 +1462,8 @@
       "      int uc = sn.length() - 1 - (int) sp[0];\n"
       "      chk(uc > 0 && sn.charAt(uc) == '_' && sn.substring(0, uc + 1).endsWith(\"_\"), \"sib prefix \" + sn);\n"
       "    }\n"
-      "    chk(AndroidViewTypes.argbIsDark(0xFF006084), \"#006084 exact dark\");\n"
-      "    chk(!AndroidViewTypes.argbIsDark(0xFF006085), \"#006085 exact light\");\n"
+      "    chk(TextMeasureCache.colorMathOp(1, 0xFF006084, 0) == 1L, \"#006084 exact dark\");\n"
+      "    chk(TextMeasureCache.colorMathOp(1, 0xFF006085, 0) == 0L, \"#006085 exact light\");\n"
       "    chk(!TextMeasureCache.isSimpleSingleLineLtr(null), \"null LTR false\");\n"
       "    long[] sgOut = new long[3];\n"
       "    chk(TextMeasureCache.modalGeom(1, 0, 1001, 24, 0, sgOut) == 1 && (sgOut[2] * 0.5f) == 500.5f,\n"
@@ -1637,8 +1704,7 @@
       "    long[] dys = {0L, 17L, -36L, 4000L, Long.MIN_VALUE, Long.MAX_VALUE};\n"
       "    for (long dt : dts) {\n"
       "      for (long dy : dys) {\n"
-      "        int want = dt > 0L\n"
-      "            ? AndroidViewTypes.AlienScrollView.quantizeScrollVelocityQ4(dy, Math.max(1L, dt / 1000000L)) : 0;\n"
+      "        int want = dt > 0L ? velQ4(dy, Math.max(1L, dt / 1000000L)) : 0;\n"
       "        chk(TextMeasureCache.scalarPlan(6, dy, dt, 0f) == want, \"scroll vel \" + dy + \"/\" + dt);\n"
       "      }\n"
       "    }\n"
@@ -1720,6 +1786,123 @@
       "    chk(b.refreshConfiguration(nc) && b.getDensity() == 2.0f, \"undefined dpi -> DisplayMetrics 2.0f\");\n"
       "    System.out.println(\"[OK] test_android_sdk_leaf_s (live JVM float32 leaf parity: units, viewport,\"\n"
       "        + \" transforms, clip)\");\n"
+      "  }\n"))
+
+;; Return part 7 of the live JVM test runner (setChildFrame / onMeasure / rgba8 admission vs original Java).
+(def- jvm-runner-part-7 () -> str
+  (cat
+      "  static int velQ4(long dy, long dtMs) { return (int) TextMeasureCache.scalarOp(1, dy, dtMs, 0, 0, 0); }\n"
+      "  /* Original Java AlienLayoutViewGroup.setChildFrame (reference for am_sdk_s_child_frame_plan). */\n"
+      "  private static void refChildFrame(android.view.View c, int x, int y, int w, int h) {\n"
+      "    android.view.ViewGroup.LayoutParams ex = c.getLayoutParams();\n"
+      "    int cw = Math.max(0, w), ch = Math.max(0, h);\n"
+      "    if (!(ex instanceof AlienLayoutViewGroup.AlienLayoutParams)) {\n"
+      "      c.setLayoutParams(new AlienLayoutViewGroup.AlienLayoutParams(x, y, cw, ch)); return;\n"
+      "    }\n"
+      "    AlienLayoutViewGroup.AlienLayoutParams lp = (AlienLayoutViewGroup.AlienLayoutParams) ex;\n"
+      "    boolean same = lp.width == cw && lp.height == ch;\n"
+      "    if (same && lp.xPx == x && lp.yPx == y) return;\n"
+      "    if (same && !c.isLayoutRequested() && c.getMeasuredWidth() == cw && c.getMeasuredHeight() == ch\n"
+      "        && c.getRight() - c.getLeft() == cw && c.getBottom() - c.getTop() == ch) {\n"
+      "      lp.xPx = x; lp.yPx = y;\n"
+      "      if (x - c.getLeft() != 0) c.offsetLeftAndRight(x - c.getLeft());\n"
+      "      if (y - c.getTop() != 0) c.offsetTopAndBottom(y - c.getTop());\n"
+      "      return;\n"
+      "    }\n"
+      "    lp.xPx = x; lp.yPx = y; lp.width = cw; lp.height = ch;\n"
+      "    android.view.ViewParent p = c.getParent();\n"
+      "    boolean idle = p instanceof android.view.View && !((android.view.View) p).isLayoutRequested();\n"
+      "    if (!same) { if (!c.isLayoutRequested() || idle) c.requestLayout(); }\n"
+      "    else if (idle) ((android.view.View) p).requestLayout();\n"
+      "  }\n"
+      "  private static void setupChild(android.view.ViewGroup p, android.view.View c, int[] s) {\n"
+      "    p.removeAllViews(); if (s[12] != 2) p.addView(c);\n"
+      "    p.layout(0, 0, 1000, 1000);\n"
+      "    if (s[0] == 1) {\n"
+      "      AlienLayoutViewGroup.AlienLayoutParams lp =\n"
+      "          new AlienLayoutViewGroup.AlienLayoutParams(s[1], s[2], 0, 0);\n"
+      "      lp.width = s[3]; lp.height = s[4]; c.setLayoutParams(lp);\n"
+      "    } else {\n"
+      "      c.setLayoutParams(s[0] == 2 ? new android.view.ViewGroup.LayoutParams(s[3], s[4]) : null);\n"
+      "    }\n"
+      "    int ex = android.view.View.MeasureSpec.EXACTLY;\n"
+      "    c.measure(android.view.View.MeasureSpec.makeMeasureSpec(s[5], ex),\n"
+      "        android.view.View.MeasureSpec.makeMeasureSpec(s[6], ex));\n"
+      "    c.layout(s[7], s[8], s[7] + s[9], s[8] + s[10]);\n"
+      "    if (s[11] != 0) c.requestLayout();\n"
+      "    if (s[12] == 1) p.requestLayout();\n"
+      "  }\n"
+      "  private static String frameState(android.view.ViewGroup p, android.view.View c) {\n"
+      "    android.view.ViewGroup.LayoutParams lp = c.getLayoutParams();\n"
+      "    String l = lp == null ? \"null\" : (lp instanceof AlienLayoutViewGroup.AlienLayoutParams\n"
+      "        ? \"A\" + ((AlienLayoutViewGroup.AlienLayoutParams) lp).xPx + \",\"\n"
+      "          + ((AlienLayoutViewGroup.AlienLayoutParams) lp).yPx : \"P\") + \":\" + lp.width + \"x\" + lp.height;\n"
+      "    return l + \" \" + c.getLeft() + \",\" + c.getTop() + \",\" + c.getRight() + \",\" + c.getBottom()\n"
+      "        + \" m\" + c.getMeasuredWidth() + \"x\" + c.getMeasuredHeight() + \" r\" + c.isLayoutRequested()\n"
+      "        + \"/\" + p.isLayoutRequested();\n"
+      "  }\n"
+      "  /* Randomized parity of setChildFrame / onMeasure child skip / rgba8 admission vs the replaced Java. */\n"
+      "  private static void runChildFrameChecks() {\n"
+      "    Context ctx = new Context();\n"
+      "    android.view.ViewGroup pa = new android.view.ViewGroup(ctx) {}, pb = new android.view.ViewGroup(ctx) {};\n"
+      "    android.view.View ca = new android.view.View(ctx), cb = new android.view.View(ctx);\n"
+      "    int[] xs = {0, 3, 7}, ws = {-5, 0, 3, 7}, lws = {-5, -1, 0, 3, 7}, ms = {0, 3, 7};\n"
+      "    java.util.Random r = new java.util.Random(0x10AAL);\n"
+      "    int[] hits = new int[6];\n"
+      "    for (int i = 0; i < 200000; i++) {\n"
+      "      int x = xs[r.nextInt(3)], y = xs[r.nextInt(3)], w = ws[r.nextInt(4)], h = ws[r.nextInt(4)];\n"
+      "      int cw = Math.max(0, w), ch = Math.max(0, h);\n"
+      "      boolean sXy = r.nextBoolean(), sLp = r.nextBoolean(), sM = r.nextBoolean(), sB = r.nextBoolean();\n"
+      "      int[] s = {r.nextInt(3), sXy ? x : xs[r.nextInt(3)], sXy ? y : xs[r.nextInt(3)],\n"
+      "          sLp ? cw : lws[r.nextInt(5)], sLp ? ch : lws[r.nextInt(5)], sM ? cw : ms[r.nextInt(3)],\n"
+      "          sM ? ch : ms[r.nextInt(3)], xs[r.nextInt(3)], xs[r.nextInt(3)], sB ? cw : ms[r.nextInt(3)],\n"
+      "          sB ? ch : ms[r.nextInt(3)], r.nextInt(2), r.nextInt(3)};\n"
+      "      setupChild(pa, ca, s); setupChild(pb, cb, s);\n"
+      "      chk(frameState(pa, ca).equals(frameState(pb, cb)), \"childFrame setup #\" + i);\n"
+      "      android.view.ViewParent pp = cb.getParent();\n"
+      "      int act = TextMeasureCache.childFramePlan(x, y, w, h, s[1], s[2], s[3], s[4], s[5], s[6], s[9], s[10],\n"
+      "          (s[0] == 1 ? 1 : 0) | (s[11] != 0 ? 2 : 0)\n"
+      "          | (pp instanceof android.view.View && !((android.view.View) pp).isLayoutRequested() ? 4 : 0));\n"
+      "      hits[act]++;\n"
+      "      refChildFrame(ca, x, y, w, h); AlienLayoutViewGroup.setChildFrame(cb, x, y, w, h);\n"
+      "      chk(frameState(pa, ca).equals(frameState(pb, cb)), \"childFrame parity #\" + i + \" act=\" + act\n"
+      "          + \" ref=\" + frameState(pa, ca) + \" got=\" + frameState(pb, cb));\n"
+      "    }\n"
+      "    for (int k = 0; k < 6; k++) chk(hits[k] > 1000, \"childFrame act \" + k + \" coverage \" + hits[k]);\n"
+      "    final int[] calls = new int[1];\n"
+      "    for (int i = 0; i < 50000; i++) {\n"
+      "      AlienLayoutViewGroup g = new AlienLayoutViewGroup(ctx);\n"
+      "      android.view.View c = new android.view.View(ctx) {\n"
+      "        @Override protected void onMeasure(int a, int b) { calls[0]++; super.onMeasure(a, b); }\n"
+      "      };\n"
+      "      int[] s = {r.nextInt(3), 0, 0, lws[r.nextInt(5)], lws[r.nextInt(5)], ms[r.nextInt(3)], ms[r.nextInt(3)],\n"
+      "          0, 0, 0, 0, r.nextInt(2), 2};\n"
+      "      setupChild(new android.view.ViewGroup(ctx) {}, c, s); g.addView(c);\n"
+      "      int pw = ms[r.nextInt(3)], ph = ms[r.nextInt(3)], cw = 0, ch = 0;\n"
+      "      android.view.ViewGroup.LayoutParams lp = c.getLayoutParams();\n"
+      "      if (s[0] == 1) { cw = Math.max(0, lp.width); ch = Math.max(0, lp.height); }\n"
+      "      else if (lp != null) {\n"
+      "        cw = lp.width == -1 ? pw : Math.max(0, lp.width); ch = lp.height == -1 ? ph : Math.max(0, lp.height);\n"
+      "      }\n"
+      "      boolean skip = !c.isLayoutRequested() && c.getMeasuredWidth() == cw && c.getMeasuredHeight() == ch;\n"
+      "      calls[0] = 0;\n"
+      "      int ex = android.view.View.MeasureSpec.EXACTLY;\n"
+      "      g.measure(android.view.View.MeasureSpec.makeMeasureSpec(pw, ex),\n"
+      "          android.view.View.MeasureSpec.makeMeasureSpec(ph, ex));\n"
+      "      chk(calls[0] == (skip ? 0 : 1) && c.getMeasuredWidth() == cw && c.getMeasuredHeight() == ch,\n"
+      "          \"onMeasure child skip parity #\" + i);\n"
+      "    }\n"
+      "    int budget = (int) com.alien.touch.AlienImageLruCache.MAX_DECODED_PIXEL_BUDGET_BYTES;\n"
+      "    int[] sides = {Integer.MIN_VALUE, -1, 0, 1, 2047, 2048, 2049, 46341, 65536, Integer.MAX_VALUE};\n"
+      "    for (int i = 0; i < 200000; i++) {\n"
+      "      int a = (i < 100) ? sides[i % 10] : r.nextInt(4200) - 100;\n"
+      "      int b = (i < 100) ? sides[i / 10] : ((i & 1) == 0 ? a : r.nextInt(4200) - 100);\n"
+      "      long est = com.alien.touch.AlienImageLruCache.rgba8Bytes(a, b);\n"
+      "      long want = (est > 0L && est <= budget) ? est : 0L;\n"
+      "      chk(TextMeasureCache.imgAssetOp(null, 6, a, b, budget, null) == want, \"rgba8 admit \" + a + \"x\" + b);\n"
+      "    }\n"
+      "    System.out.println(\"[OK] test_android_sdk_leaf_s (live JVM setChildFrame 200k + onMeasure skip 50k\"\n"
+      "        + \" + rgba8 admission parity vs original Java)\");\n"
       "  }\n"))
 
 ;; Return part 6 of the live JVM test runner (immediate compositor parity, 1 JNI crossing, 0 B, ns/op).
@@ -1818,7 +2001,7 @@
   (progn
     (emit-java dir "com/alien/touch/sdk/SdkLeafJvmRunner.java"
       (cat (jvm-runner-part-1) (jvm-runner-part-2) (jvm-runner-part-3) (jvm-runner-part-4) (jvm-runner-part-5)
-           (jvm-runner-part-6)))
+           (jvm-runner-part-7) (jvm-runner-part-6)))
     (emit-java dir "com/alien/touch/sdk/SdkLeafJniProbe.java"
       (cat "package com.alien.touch.sdk;\n"
            "/** Test-only JNI crossing counter exported by the instrumented test .so. */\n"
@@ -2037,7 +2220,7 @@
                   1
                   (let ((tot (fx+ s0 (fx+ s1 (fx+ s2 (fx+ s3 s4))))))
                     (if (fx= tot 0)
-                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 36 hidden, 0 UND, "
+                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 37 hidden, 0 UND, "
                                   "C11 caller ASan/UBSan, live JVM -Xcheck:jni BackendReuseTest + Wave3Loader)"))
                       (print "[PASS-WITH-SKIPS] test_android_sdk_leaf_s (verified; see [SKIP] lines above)"))
                     0))))))))))

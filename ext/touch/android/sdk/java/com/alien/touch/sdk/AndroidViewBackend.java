@@ -28,7 +28,6 @@ import android.view.ViewOutlineProvider;
 import android.view.Window;
 import android.view.WindowInsetsController;
 import android.view.accessibility.AccessibilityEvent;
-import android.text.InputType;
 import android.view.inputmethod.EditorInfo;
 import android.widget.CompoundButton;
 import android.widget.EditText;
@@ -48,7 +47,6 @@ import com.alien.touch.sdk.AndroidViewTypes.AlienScrollView;
 import com.alien.touch.sdk.AndroidViewTypes.DirtyImageCommit;
 import com.alien.touch.sdk.AndroidViewTypes.NodeRecord;
 import com.alien.touch.sdk.AndroidViewTypes.PooledButton;
-import com.alien.touch.sdk.AndroidViewTypes.PooledTextView;
 import com.alien.touch.sdk.AndroidViewTypes.TextFieldState;
 import com.alien.touch.sdk.AndroidViewTypes.ToggleState;
 
@@ -1508,10 +1506,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
-    static int computeAssetBucketPxForLongPx(int longPx) {
-        return (int) TextMeasureCache.colorMathOp(3, longPx, 0);
-    }
-
     private int computeAssetBucketPx(NodeRecord rec) {
         return (int) TextMeasureCache.scalarPlan(5, rec.state[TextMeasureCache.NS_FRAME_W],
             rec.state[TextMeasureCache.NS_FRAME_H], density);
@@ -1519,10 +1513,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     private static String assetCacheKey(String assetId, int bucketPx) {
         return assetId + "#" + bucketPx;
-    }
-
-    static int computeInSampleSize(int outW, int outH, int maxDimPx) {
-        return TextMeasureCache.imgAssetOp(null, 1, outW, outH, maxDimPx, null);
     }
 
     private Bitmap decodeAndCacheBundledAsset(String assetId, int bucketPx, NodeRecord rec, long reqGen) {
@@ -1540,7 +1530,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
                     continue;
                 }
-                sample = computeInSampleSize(bounds.outWidth, bounds.outHeight, bucketPx);
+                sample = TextMeasureCache.imgAssetOp(null, 1, bounds.outWidth, bounds.outHeight, bucketPx, null);
             } catch (FileNotFoundException ignored) {
                 continue;
             } catch (IOException ignored) {
@@ -1610,11 +1600,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (TextMeasureCache.imgAssetOp(TextMeasureCache.utf8(assetId), 5, 0, 0, 0, parsed) == 0) {
             return;
         }
-        int digitCount = (int) parsed[0];
-        int underChar = assetId.length() - 1 - digitCount;
-        if (underChar <= 0 || assetId.charAt(underChar) != '_') {
-            return;
-        }
+        /* The leaf matched "_<ASCII digits>" after >= 1 leading byte, so the UTF-16 index of '_' is > 0. */
+        int underChar = assetId.length() - 1 - (int) parsed[0];
         int baseIdx = (int) parsed[1];
         ThreadPoolExecutor exec = ensureAssetPrefetchExecutor();
         if (exec == null) {
@@ -1814,21 +1801,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.PROP_FG_RGBA: {
-                int fgArgb = AndroidViewTypes.rgbaToArgb(value);
+                int fgArgb = (int) TextMeasureCache.colorMathOp(0, value, 0);
                 rec.hasFgColor = true;
                 rec.fgColorArgb = fgArgb;
-                if (v instanceof PooledTextView) {
-                    /* PooledTextView.applyColor deduplicates against its live color (updated by tintM3Children). */
-                    ((PooledTextView) v).applyColor(fgArgb);
-                } else if (v instanceof PooledButton) {
-                    ((PooledButton) v).applyColor(fgArgb);
-                } else if (v instanceof TextView) {
-                    /* Skip only when the live list is already this single color: a stateful theme list whose
-                     * current color happens to match must still be replaced, or disabled/pressed states keep it. */
-                    ColorStateList cur = ((TextView) v).getTextColors();
-                    if (cur == null || cur.isStateful() || cur.getDefaultColor() != fgArgb) {
-                        ((TextView) v).setTextColor(fgArgb);
-                    }
+                if (v instanceof TextView) {
+                    /* Pooled views dedup against their live color (also updated by tintM3Children); a stateful
+                     * theme list whose current color happens to match is still replaced. */
+                    AndroidViewTypes.applyTypo(v, 12, fgArgb, scaledDensity);
                 } else if (v instanceof ImageView && rec.isIcon) {
                     ImageView iv = (ImageView) v;
                     boolean hadFilter = (iv.getColorFilter() != null);
@@ -1846,19 +1825,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.PROP_FONT_SIZE_Q4:
-                if (v instanceof PooledTextView) ((PooledTextView) v).applySize(value, scaledDensity);
-                else if (v instanceof PooledButton) ((PooledButton) v).applySize(value, scaledDensity);
-                else if (v instanceof TextView) {
-                    ((TextView) v).setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(value));
-                }
+                AndroidViewTypes.applyTypo(v, 11, value, scaledDensity);
                 break;
-            case AmProtocol.PROP_FONT_WEIGHT: {
-                int style = (int) TextMeasureCache.colorMathOp(7, value, 0);
-                if (v instanceof PooledTextView) ((PooledTextView) v).applyWeight(style);
-                else if (v instanceof PooledButton) ((PooledButton) v).applyWeight(style);
-                else if (v instanceof TextView) ((TextView) v).setTypeface(null, style);
+            case AmProtocol.PROP_FONT_WEIGHT:
+                AndroidViewTypes.applyTypo(v, 13, (int) TextMeasureCache.colorMathOp(7, value, 0), scaledDensity);
                 break;
-            }
             case AmProtocol.PROP_OPACITY_Q8: {
                 final float targetA = Math.max(0f, Math.min(1f, value / 255.0f));
                 if (rec.alphaEndAction == null && v.getAlpha() == targetA) {
@@ -1959,20 +1930,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     AndroidViewChromeStyle.flushPendingTextPair((EditText) v, rec.textField);
                 }
                 break;
-            case AmProtocol.PROP_MAX_LINES: {
-                int lines = (int) TextMeasureCache.colorMathOp(8, value, 0);
-                if (v instanceof PooledTextView) ((PooledTextView) v).applyMaxLines(lines);
-                else if (v instanceof PooledButton) ((PooledButton) v).applyMaxLines(lines);
-                else if (v instanceof TextView) ((TextView) v).setMaxLines(lines);
+            case AmProtocol.PROP_MAX_LINES:
+                AndroidViewTypes.applyTypo(v, 14, (int) TextMeasureCache.colorMathOp(8, value, 0), scaledDensity);
                 break;
-            }
-            case AmProtocol.PROP_TEXT_ALIGN: {
-                int g = (int) TextMeasureCache.colorMathOp(9, value, 0);
-                if (v instanceof PooledTextView) ((PooledTextView) v).applyGravity(g);
-                else if (v instanceof PooledButton) ((PooledButton) v).applyGravity(g);
-                else if (v instanceof TextView) ((TextView) v).setGravity(g);
+            case AmProtocol.PROP_TEXT_ALIGN:
+                AndroidViewTypes.applyTypo(v, 15, (int) TextMeasureCache.colorMathOp(9, value, 0), scaledDensity);
                 break;
-            }
             case AmProtocol.PROP_SCROLL_CONTENT_H: {
                 AlienScrollView sv = rec.scrollView;
                 if (sv != null && !sv.isLazyList) {
@@ -2095,17 +2058,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     } else {
                         et.setText(text);
                     }
-                } else if (v instanceof PooledTextView) {
-                    ((PooledTextView) v).applyText(text);
-                } else if (v instanceof PooledButton) {
-                    ((PooledButton) v).applyText(text);
                 } else if (v instanceof TextView) {
-                    TextView tv = (TextView) v;
-                    CharSequence cur = tv.getText();
-                    if (cur == null || (cur instanceof android.text.Spanned)
-                            || cur.length() != text.length() || !text.contentEquals(cur)) {
-                        tv.setText(text);
-                    }
+                    AndroidViewTypes.applyTextDeduplicated((TextView) v, text);
                 }
                 break;
             case AmProtocol.PROP_PLACEHOLDER:
