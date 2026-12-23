@@ -19,10 +19,17 @@
     run-decoder-prefill!
     run-decoder-single-step!
     audit-graph-recursive!
+    audit-encoder-graph-stages!
     next-mb)
 
   (def next-mb ((rem i64)) -> i64
     (cond ((fx>= rem 8) 8) ((fx>= rem 4) 4) ((fx>= rem 2) 2) (t 1)))
+
+  (def- cross-splitk-for-r ((r-phys i64)) -> i64
+    (cond
+      ((fx<= r-phys 5) 32)
+      ((fx<= r-phys 8) 16)
+      (t 8)))
 
   (def- has-mr-gemv-p ((r i64)) -> bool
     (or (fx= r 1) (fx= r 2) (fx= r 4) (fx= r 5) (fx= r 8)))
@@ -101,7 +108,7 @@
       (drv/kparam-i32! kp nr) (drv/kparam-i32! kp cols)
       (drv/kparam-i32! kp rpi) (drv/kparam-i32! kp ib) (drv/kparam-i32! kp bt)
       (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
-      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-GELU-POS)) (cdiv (fx* nr cols) 256) 1 1 256 1 1 0 st)))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-GELU-POS)) (cdiv (fx/ (fx* nr cols) 8) 256) 1 1 256 1 1 0 st)))
 
   (def- launch-ln! ((eng i64) (clamp bool) (res i64) (del i64) (db i64) (gam i64) (bet i64)
                     (out i64) (rl i64) (nr i64) (rpi i64)) -> i64 (!ffi)
@@ -113,7 +120,7 @@
       (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
       (drv/kparam-u64! kp rl) (drv/kparam-i32! kp nr) (drv/kparam-i32! kp rpi)
       (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
-      (drv/kparam-launch! kp (lay/eng-fn eng (if clamp (pmod/FN-LN-1) (pmod/FN-LN-0))) nr 1 1 256 1 1 0 st)))
+      (drv/kparam-launch! kp (lay/eng-fn eng (if clamp (pmod/FN-LN-1) (pmod/FN-LN-0))) (cdiv nr 8) 1 1 256 1 1 0 st)))
 
   (def- launch-res-add! ((eng i64) (clamp bool) (res i64) (del i64) (bias i64) (rl i64)
                          (nr i64) (rpi i64)) -> i64 (!ffi)
@@ -124,7 +131,7 @@
       (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
       (drv/kparam-u64! kp rl) (drv/kparam-i32! kp nr) (drv/kparam-i32! kp rpi)
       (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
-      (drv/kparam-launch! kp (lay/eng-fn eng (if clamp (pmod/FN-RES-1) (pmod/FN-RES-0))) nr 1 1 256 1 1 0 st)))
+      (drv/kparam-launch! kp (lay/eng-fn eng (if clamp (pmod/FN-RES-1) (pmod/FN-RES-0))) (cdiv nr 8) 1 1 256 1 1 0 st)))
 
   (def- launch-qkv-split! ((eng i64) (qkv i64) (bias i64) (q i64) (k i64) (v i64) (b i64) (s i64)) -> i64 (!ffi)
     (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
@@ -135,7 +142,7 @@
       (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
       (drv/kparam-i32! kp b) (drv/kparam-i32! kp s)
       (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
-      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-QKV-SPLIT)) (cdiv (fx* (fx* b s) 3840) 256) 1 1 256 1 1 0 st)))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-QKV-SPLIT)) (cdiv (fx* (fx* b s) 480) 256) 1 1 256 1 1 0 st)))
 
   (def- launch-q-trans! ((eng i64) (qin i64) (bias i64) (qout i64) (b i64) (s i64)) -> i64 (!ffi)
     (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
@@ -155,7 +162,7 @@
       (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
       (drv/kparam-i32! kp b) (drv/kparam-i32! kp max-b)
       (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
-      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-CROSS-KV-SCAT)) (cdiv (fx* b 3840000) 256) 1 1 256 1 1 0 st)))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-CROSS-KV-SCAT)) (cdiv (fx* b 480000) 256) 1 1 256 1 1 0 st)))
 
   (def- launch-fa2! ((eng i64) (causal bool) (q i64) (k i64) (v i64) (o i64)
                      (b i64) (sq i64) (sqr i64) (skv i64) (skvr i64) (kvbs i64) (kvhs i64)) -> i64 (!ffi)
@@ -602,7 +609,7 @@
       (drv/kparam-u64! kp (lay/eng-p eng (lay/P-STEP-PARAMS)))
       (drv/kparam-u64! kp so) (drv/kparam-u64! kp sml)
       (drv/kparam-i32! kp r-phys) (drv/kparam-i32! kp bm) (drv/kparam-i32! kp sk)
-      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-SELF-SPLITK)) sk 20 r-phys 32 1 1 0 st)))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-SELF-SPLITK)) (cdiv sk 4) 20 r-phys 128 1 1 0 st)))
 
   (def- launch-cross-splitk! ((eng i64) (qin i64) (qb i64) (kvc i64) (so i64) (sml i64)
                               (r-phys i64) (bm i64) (sk i64)) -> i64 (!ffi)
@@ -613,7 +620,7 @@
       (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
       (drv/kparam-u64! kp so) (drv/kparam-u64! kp sml)
       (drv/kparam-i32! kp r-phys) (drv/kparam-i32! kp bm) (drv/kparam-i32! kp sk)
-      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-CROSS-SPLITK)) sk 20 r-phys 32 1 1 0 st)))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-CROSS-SPLITK)) (cdiv sk 4) 20 r-phys 128 1 1 0 st)))
 
   (def- launch-splitk-merge! ((eng i64) (so i64) (sml i64) (out i64) (r-phys i64) (bm i64) (sk i64)) -> i64 (!ffi)
     (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
@@ -623,7 +630,7 @@
       (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
       (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
       (drv/kparam-i32! kp r-phys) (drv/kparam-i32! kp bm) (drv/kparam-i32! kp sk)
-      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-SPLITK-MERGE)) 20 r-phys 1 32 1 1 0 st)))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-SPLITK-MERGE)) 5 r-phys 1 128 1 1 0 st)))
 
   (def- run-dec-step-layers! ((eng i64) (l i64) (dh i64) (dnorm i64) (dqkv i64) (so i64) (sml i64)
                               (kvc-base i64) (kvc-lb i64) (kvs-base i64) (kvs-lb i64)
@@ -652,9 +659,10 @@
                         (if (not (fx= r3 0)) r3
                           (let ((r4 (launch-mr-ln! eng 0 dh ln2-w ln2-b xq-w xq-b dqkv 0 r-phys 1280 bm)))
                             (if (not (fx= r4 0)) r4
-                              (let ((r5 (launch-cross-splitk! eng dqkv 0 kvc so sml r-phys bm 32)))
+                              (let* ((csk (cross-splitk-for-r r-phys))
+                                     (r5 (launch-cross-splitk! eng dqkv 0 kvc so sml r-phys bm csk)))
                                 (if (not (fx= r5 0)) r5
-                                  (let ((r6 (launch-splitk-merge! eng so sml dnorm r-phys bm 32)))
+                                  (let ((r6 (launch-splitk-merge! eng so sml dnorm r-phys bm csk)))
                                     (if (not (fx= r6 0)) r6
                                       (let ((r7 (launch-mr-res! eng nil dnorm xo-w xo-b dh r-phys bm)))
                                         (if (not (fx= r7 0)) r7
@@ -689,11 +697,12 @@
                                   (if (fx< r5 0) r5
                                     (let ((r6 (launch-ln! eng nil dh dqkv (if (fx= r5 1) 0 so-b) ln2-w ln2-b dnorm rl r-phys bm)))
                                       (if (not (fx= r6 0)) r6
-                                        (let ((r7 (ltc/lt-run-fp16! eng dnorm xq-w xq-b dqkv r-phys 1280 1280)))
+                                        (let ((r7 (ltc/lt-run-fp16! eng dnorm xq-w xq-b dqkv r-phys 1280 1280))
+                                              (csk (cross-splitk-for-r r-phys)))
                                           (if (fx< r7 0) r7
-                                            (let ((r8 (launch-cross-splitk! eng dqkv (if (fx= r7 1) 0 xq-b) kvc so sml r-phys bm 32)))
+                                            (let ((r8 (launch-cross-splitk! eng dqkv (if (fx= r7 1) 0 xq-b) kvc so sml r-phys bm csk)))
                                               (if (not (fx= r8 0)) r8
-                                                (let ((r9 (launch-splitk-merge! eng so sml dnorm r-phys bm 32)))
+                                                (let ((r9 (launch-splitk-merge! eng so sml dnorm r-phys bm csk)))
                                                   (if (not (fx= r9 0)) r9
                                                     (let ((r10 (ltc/lt-run-fp16! eng dnorm xo-w xo-b dqkv r-phys 1280 1280)))
                                                       (if (fx< r10 0) r10
@@ -766,7 +775,7 @@
                                 (drv/kparam-u64! kp so) (drv/kparam-u64! kp dlog)
                                 (drv/kparam-i32! kp (fx* r-phys 51968))
                                 (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-F16-TO-F32))
-                                                    (cdiv (fx* r-phys 51968) 256) 1 1 256 1 1 0 st)))))))
+                                                    (cdiv (fx* r-phys 6496) 256) 1 1 256 1 1 0 st)))))))
                   (if (not (fx= r3 0)) r3
                     (launch-logit-and-step! eng dlog pv pf b-bkt bm r-phys))))))))))
 
@@ -800,7 +809,7 @@
               (progn (drv/mem-free sc) rc)
               (let ((cnt (drv/mem-u64 sc 0)))
                 (if (fx= cnt 0)
-                  (progn (drv/mem-free sc) 0)
+                  (progn (drv/mem-free sc) -1)
                   (let ((nbuf (drv/mem-alloc-zero (fx* cnt 8))))
                     (if (fx= nbuf 0)
                       (progn (drv/mem-free sc) -2)
@@ -809,4 +818,109 @@
                                     (audit-nodes-loop! nbuf 0 cnt depth sc))))
                         (drv/mem-free nbuf)
                         (drv/mem-free sc)
+                        res)))))))))))
+
+  (def- count-conv-chunks ((rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0) acc
+      (let ((mb (next-mb rem)))
+        (count-conv-chunks (fx- rem (if (fx< rem mb) rem mb)) (fx+ acc 1)))))
+
+  ;; Stage-coverage audit for captured Encoder+Cross-KV CUDA Graph BEFORE instantiation:
+  ;; Uses cuGraphKernelNodeGetParams_v2 to verify:
+  ;;   - zero child graphs (ty == 4 rejected fail-closed so no nested stage bypasses audit!)
+  ;;   - exact 32 launches of ag_cross_kv_scatter_kernel covering ALL 32 distinct layer destinations (bitmask == 0xFFFFFFFF)
+  ;;   - exact bucket Conv1 (nc1 == cchunks), Conv2 (nc2 == cchunks), GELU+Pos (ngp == 32 + 2*cchunks)
+  ;;   - exact 32 encoder attention launches (FN-FA3-ENC on sm_90a, FN-FA2-0 on sm_80)
+  (def- enc-stage-scan! ((eng i64) (nodes i64) (i i64) (n i64) (pbuf i64)
+                         (fn-c1 i64) (fn-c2 i64) (fn-gp i64) (fn-attn i64) (fn-ckv i64)
+                         (kvc-base i64) (kvc-lb i64) (b-bkt i64) (cchunks i64)
+                         (nc1 i64) (nc2 i64) (ngp i64) (natt i64) (nckv i64) (mask i64)) -> i64 (!ffi)
+    (if (fx>= i n)
+      (if (and (fx= nc1 cchunks) (fx= nc2 cchunks) (fx= ngp (fx+ 32 (fx* 2 cchunks)))
+               (fx= natt 32) (fx= nckv 32) (fx= mask 4294967295))
+        0
+        -1)
+      (let* ((nd (drv/mem-u64 nodes (fx* i 8)))
+             (rt (drv/cu-graph-node-get-type nd pbuf)))
+        (if (not (fx= rt 0)) rt
+          (let ((ty (drv/mem-i32 pbuf 0)))
+            (cond
+              ((fx= ty 4) -1) ;; reject child graphs inside encoder stage audit fail-closed!
+              ((not (fx= ty 0))
+               (enc-stage-scan! eng nodes (fx+ i 1) n pbuf fn-c1 fn-c2 fn-gp fn-attn fn-ckv
+                                kvc-base kvc-lb b-bkt cchunks nc1 nc2 ngp natt nckv mask))
+              (t
+               (let ((rp (drv/cu-graph-kernel-node-get-params nd (fx+ pbuf 16))))
+                 (if (not (fx= rp 0)) rp
+                   (let* ((fn (drv/mem-u64 pbuf 16))
+                          (kps (drv/mem-u64 pbuf 56))
+                          (nc1-1 (if (fx= fn fn-c1) (fx+ nc1 1) nc1))
+                          (nc2-1 (if (fx= fn fn-c2) (fx+ nc2 1) nc2))
+                          (ngp-1 (if (fx= fn fn-gp) (fx+ ngp 1) ngp)))
+                     (cond
+                       ;; Verify exact b-bkt on EVERY encoder attention node (kernelParams[5] for both FA2 and FA3)!
+                       ((fx= fn fn-attn)
+                        (let* ((pb-ptr (if (fx= kps 0) 0 (drv/mem-u64 kps 40)))
+                               (pb-val (if (fx= pb-ptr 0) -1 (drv/mem-i32 pb-ptr 0))))
+                          (if (not (fx= pb-val b-bkt))
+                            -1
+                            (enc-stage-scan! eng nodes (fx+ i 1) n pbuf fn-c1 fn-c2 fn-gp fn-attn fn-ckv
+                                             kvc-base kvc-lb b-bkt cchunks nc1-1 nc2-1 ngp-1 (fx+ natt 1) nckv mask))))
+                       ;; Verify exact b-bkt (kernelParams[4]), gridDimX, and 32 distinct layer dsts on Cross-KV scatter!
+                       ((fx= fn fn-ckv)
+                        (let* ((p-dst-ptr (if (fx= kps 0) 0 (drv/mem-u64 kps 16)))
+                               (dst (if (fx= p-dst-ptr 0) 0 (drv/mem-u64 p-dst-ptr 0)))
+                               (pb-ptr (if (fx= kps 0) 0 (drv/mem-u64 kps 32)))
+                               (pb-val (if (fx= pb-ptr 0) -1 (drv/mem-i32 pb-ptr 0)))
+                               (gx (drv/mem-u32 pbuf 24))
+                               (exp-gx (cdiv (fx* b-bkt 480000) 256))
+                               (delta (fx- dst kvc-base)))
+                          (if (or (not (fx= pb-val b-bkt)) (not (fx= gx exp-gx))
+                                  (fx< delta 0) (not (fx= (fxmod delta kvc-lb) 0)))
+                            -1
+                            (let ((l (fx/ delta kvc-lb)))
+                              (if (or (fx< l 0) (fx>= l 32))
+                                -1
+                                (let ((bit (fxshl 1 l)))
+                                  (if (not (fx= (fxand mask bit) 0))
+                                    -1
+                                    (enc-stage-scan! eng nodes (fx+ i 1) n pbuf fn-c1 fn-c2 fn-gp fn-attn fn-ckv
+                                                     kvc-base kvc-lb b-bkt cchunks nc1-1 nc2-1 ngp-1 natt
+                                                     (fx+ nckv 1) (fxor mask bit)))))))))
+                       (t
+                        (enc-stage-scan! eng nodes (fx+ i 1) n pbuf fn-c1 fn-c2 fn-gp fn-attn fn-ckv
+                                         kvc-base kvc-lb b-bkt cchunks nc1-1 nc2-1 ngp-1 natt nckv mask)))))))))))))
+
+  (def audit-encoder-graph-stages! ((eng i64) (g i64) (b-bkt i64)) -> i64 (!ffi)
+    (if (or (fx= g 0) (fx<= b-bkt 0))
+      -1
+      (let ((pbuf (drv/mem-alloc-zero 128)))
+        (if (fx= pbuf 0)
+          -2
+          (let ((rc (drv/cu-graph-get-nodes g 0 pbuf)))
+            (if (not (fx= rc 0))
+              (progn (drv/mem-free pbuf) rc)
+              (let ((cnt (drv/mem-u64 pbuf 0)))
+                (if (fx< cnt 100)
+                  (progn (drv/mem-free pbuf) -1)
+                  (let ((nbuf (drv/mem-alloc-zero (fx* cnt 8))))
+                    (if (fx= nbuf 0)
+                      (progn (drv/mem-free pbuf) -2)
+                      (let* ((rc2 (drv/cu-graph-get-nodes g nbuf pbuf))
+                             (slab (drv/mem-u64 eng (lay/ENG-SLAB)))
+                             (max-b (lay/eng-cfg-u32 eng 2))
+                             (kvc-base (fx+ slab (lay/eng-plan-word eng (lay/PL-KV-CROSS-OFF))))
+                             (kvc-lb (fx* max-b 7680000))
+                             (sm-arch (drv/mem-u64 eng (lay/ENG-SM-ARCH)))
+                             (fn-c1 (lay/eng-fn eng (pmod/FN-IM2COL-C1)))
+                             (fn-c2 (lay/eng-fn eng (pmod/FN-IM2COL-C2)))
+                             (fn-gp (lay/eng-fn eng (pmod/FN-GELU-POS)))
+                             (fn-attn (lay/eng-fn eng (if (fx>= sm-arch 90) (pmod/FN-FA3-ENC) (pmod/FN-FA2-0))))
+                             (fn-ckv (lay/eng-fn eng (pmod/FN-CROSS-KV-SCAT)))
+                             (cchunks (count-conv-chunks b-bkt 0))
+                             (res (if (not (fx= rc2 0)) rc2
+                                    (enc-stage-scan! eng nbuf 0 cnt pbuf fn-c1 fn-c2 fn-gp fn-attn fn-ckv
+                                                     kvc-base kvc-lb b-bkt cchunks 0 0 0 0 0 0))))
+                        (drv/mem-free nbuf)
+                        (drv/mem-free pbuf)
                         res))))))))))))

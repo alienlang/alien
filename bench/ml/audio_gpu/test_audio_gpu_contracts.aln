@@ -1,0 +1,211 @@
+;;; bench/ml/audio_gpu/test_audio_gpu_contracts.aln -- Non-Vacuous Live GPU Contract
+;;; Verification Suite for AlienAudio-GPU Pure-Alien Upgrade (every CUresult checked == 0!):
+;;;   1. Empty CUDA Graph rejection (audit-graph-recursive! returns -1)
+;;;   2. Real b=1 encoder graph positive control (audit == 0), bucket-2 mismatch negative
+;;;      control (audit == -1), AND true count-preserving duplicate-destination negative
+;;;      control (mutating ONE layer>0 Cross-KV scatter node's dst to layer 0 via
+;;;      cuGraphKernelNodeSetParams_v2 -> audit == -1)
+;;;   3. Non-vacuous -0.0h + -0.0h -> -0.0h bit-exact preservation in ag_residual_add_kernel_0
+;;;      (p_bias == NULL) paired with +1.0h + +2.0h -> +3.0h lanes so skipping launch fails!
+;;;   4. Exact non-power-of-two batch bucket engine creation & destroy (max_batch = 3, 4)
+;;;   5. Full 1024-slot AgPlanCache hash-table integrity (every slot == -1 or 0 <= slot < cnt,
+;;;      populated == cnt > 0) alongside cleared ENG-EV-START/ENG-EV-STOP == 0
+
+(import audio_drv :as drv)
+(import audio_layout :as lay)
+(import audio_ptx_mod :as pmod)
+(import audio_pipeline :as pipe)
+(import audio_engine :as engm)
+
+;; Scan full 1024-slot AgPlanCache htab: verify every slot is -1 or [0, cnt) and populated == cnt > 0!
+(def- verify-htab ((pc i64) (cnt i64) (i i64) (pop i64)) -> bool (!ffi)
+  (if (fx>= i 1024)
+    (and (fx> cnt 0) (fx= pop cnt))
+    (let ((v (drv/mem-i32 pc (fx+ 32 (fx* i 4)))))
+      (cond
+        ((fx= v -1) (verify-htab pc cnt (fx+ i 1) pop))
+        ((and (fx>= v 0) (fx< v cnt)) (verify-htab pc cnt (fx+ i 1) (fx+ pop 1)))
+        (t nil)))))
+
+;; Locate first layer>0 Cross-KV scatter node in g and mutate ONLY its dst param (kernelParams[2])
+;; to kvc-base (layer 0) via cuGraphKernelNodeSetParams_v2 (count-preserving duplicate destination!).
+;; Returns 0 on success, non-zero on failure.
+(def- mutate-one-ckv-to-layer0! ((eng i64) (g i64) (kvc-base i64)) -> i64 (!ffi)
+  (let ((pbuf (drv/mem-alloc-zero 128)))
+    (if (fx= pbuf 0) -1
+      (let ((r0 (drv/cu-graph-get-nodes g 0 pbuf)))
+        (if (not (fx= r0 0)) (progn (drv/mem-free pbuf) -2)
+          (let* ((cnt (drv/mem-u64 pbuf 0))
+                 (nbuf (drv/mem-alloc-zero (fx* cnt 8))))
+            (if (or (fx< cnt 100) (fx= nbuf 0))
+              (progn (if (not (fx= nbuf 0)) (drv/mem-free nbuf) 0) (drv/mem-free pbuf) -3)
+              (let ((r1 (drv/cu-graph-get-nodes g nbuf pbuf)))
+                (if (not (fx= r1 0))
+                  (progn (drv/mem-free nbuf) (drv/mem-free pbuf) -4)
+                  (let ((res (mutate-scan! nbuf 0 cnt pbuf (lay/eng-fn eng (pmod/FN-CROSS-KV-SCAT)) kvc-base)))
+                    (drv/mem-free nbuf)
+                    (drv/mem-free pbuf)
+                    res))))))))))
+
+(def- mutate-scan! ((nodes i64) (i i64) (n i64) (pbuf i64) (fn-ckv i64) (kvc-base i64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    -5
+    (let* ((nd (drv/mem-u64 nodes (fx* i 8)))
+           (rt (drv/cu-graph-node-get-type nd pbuf)))
+      (cond
+        ((not (fx= rt 0)) -6)
+        ((not (fx= (drv/mem-i32 pbuf 0) 0))
+         (mutate-scan! nodes (fx+ i 1) n pbuf fn-ckv kvc-base))
+        (t
+         (let ((rp (drv/cu-graph-kernel-node-get-params nd (fx+ pbuf 16))))
+           (cond
+             ((not (fx= rp 0)) -7)
+             ((not (fx= (drv/mem-u64 pbuf 16) fn-ckv))
+              (mutate-scan! nodes (fx+ i 1) n pbuf fn-ckv kvc-base))
+             (t
+              (let* ((kps (drv/mem-u64 pbuf 56))
+                     (p-dst (drv/mem-u64 kps 16))
+                     (cur-dst (drv/mem-u64 p-dst 0)))
+                (if (fx= cur-dst kvc-base)
+                  (mutate-scan! nodes (fx+ i 1) n pbuf fn-ckv kvc-base)
+                  (progn
+                    (drv/mem-w64 p-dst 0 kvc-base)
+                    (drv/cu-graph-kernel-node-set-params nd (fx+ pbuf 16)))))))))))))
+
+;; Fill 640 pairs of FP16 lanes: even word = (-0.0h, -0.0h), odd word = (+1.0h, +1.0h) in x and (+2.0h, +2.0h) in delta!
+(def- fill-mixed-f16! ((bx i64) (bd i64) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n) 0
+    (progn
+      (if (fx= (fxand i 1) 0)
+        (progn
+          (drv/mem-w32 bx (fx* i 4) -2147450880) ;; 0x80008000 (-0.0h, -0.0h)
+          (drv/mem-w32 bd (fx* i 4) -2147450880))
+        (progn
+          (drv/mem-w32 bx (fx* i 4) 1006648320) ;; 0x3c003c00 (+1.0h, +1.0h)
+          (drv/mem-w32 bd (fx* i 4) 1073758208))) ;; 0x40004000 (+2.0h, +2.0h)
+      (fill-mixed-f16! bx bd (fx+ i 1) n))))
+
+;; Verify even words == -0.0h (0x80008000) AND odd words == +3.0h (0x42004200 = 1107313152)!
+(def- check-mixed-f16 ((buf i64) (i i64) (n i64)) -> bool (!ffi)
+  (if (fx>= i n) t
+    (let* ((got (drv/mem-i32 buf (fx* i 4)))
+           (exp (if (fx= (fxand i 1) 0) -2147450880 1107313152)))
+      (if (not (fx= got exp)) nil
+        (check-mixed-f16 buf (fx+ i 1) n)))))
+
+(def- test-non-pow2-engine ((max-b i64)) -> i64 (!io !ffi)
+  (let ((cfg (drv/mem-alloc-zero 64))
+        (plan (drv/mem-alloc-zero 256))
+        (err (drv/mem-alloc-zero 160))
+        (eng-out (drv/mem-alloc-zero 8)))
+    (drv/mem-w32 cfg 0 1)
+    (drv/mem-w32 cfg 4 0)
+    (drv/mem-w32 cfg 8 max-b)
+    (drv/mem-w32 cfg 12 1)
+    (drv/mem-w32 cfg 16 224)
+    (drv/mem-w32 cfg 20 8)
+    (drv/mem-w32 cfg 24 3000)
+    (drv/mem-w32 cfg 28 1500)
+    (drv/mem-w32 cfg 32 448)
+    (drv/mem-w32 cfg 36 51866)
+    (drv/mem-w32 cfg 40 0)
+    (drv/mem-w32 cfg 44 4)
+    (let* ((rc0 (engm/ag-plan-compute cfg plan err))
+           (rc1 (if (fx= rc0 0) (engm/ag-engine-create cfg plan eng-out err) rc0)))
+      (if (not (fx= rc1 0))
+        (progn (drv/mem-free cfg) (drv/mem-free plan) (drv/mem-free err) (drv/mem-free eng-out) 1)
+        (let* ((eng (drv/mem-u64 eng-out 0))
+               (rd (engm/ag-engine-destroy eng err)))
+          (drv/mem-free cfg)
+          (drv/mem-free plan)
+          (drv/mem-free err)
+          (drv/mem-free eng-out)
+          (if (fx= rd 0) 0 1))))))
+
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((cfg (drv/mem-alloc-zero 64))
+        (plan (drv/mem-alloc-zero 256))
+        (err (drv/mem-alloc-zero 160))
+        (eng-out (drv/mem-alloc-zero 8)))
+    (drv/mem-w32 cfg 0 1)
+    (drv/mem-w32 cfg 4 0)
+    (drv/mem-w32 cfg 8 1)
+    (drv/mem-w32 cfg 12 1)
+    (drv/mem-w32 cfg 16 224)
+    (drv/mem-w32 cfg 20 8)
+    (drv/mem-w32 cfg 24 3000)
+    (drv/mem-w32 cfg 28 1500)
+    (drv/mem-w32 cfg 32 448)
+    (drv/mem-w32 cfg 36 51866)
+    (drv/mem-w32 cfg 40 0)
+    (drv/mem-w32 cfg 44 4)
+    (cond
+      ((not (fx= (engm/ag-plan-compute cfg plan err) 0)) 10)
+      ((not (fx= (engm/ag-engine-create cfg plan eng-out err) 0)) 11)
+      (t
+       (let* ((eng (drv/mem-u64 eng-out 0))
+              (pctx (drv/mem-u64 eng (lay/ENG-PRIMARY-CTX)))
+              (st (drv/mem-u64 eng (lay/ENG-STREAM)))
+              (sc (drv/mem-u64 eng (lay/ENG-SCRATCH)))
+              (hs (drv/mem-u64 eng (lay/ENG-HOST-STAGE)))
+              (slab (drv/mem-u64 eng (lay/ENG-SLAB)))
+              (kvc-base (fx+ slab (lay/eng-plan-word eng (lay/PL-KV-CROSS-OFF))))
+              (wk (fx+ slab (lay/eng-plan-word eng (lay/PL-WORK-OFF))))
+              (kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+              (pc (drv/mem-u64 eng (lay/ENG-PLAN-CACHE)))
+              (ev-clr-ok (and (fx= (drv/mem-u64 eng (lay/ENG-EV-START)) 0)
+                              (fx= (drv/mem-u64 eng (lay/ENG-EV-STOP)) 0)))
+              (ht-ok (verify-htab pc (drv/mem-u64 pc 0) 0 0))
+              (r-push (drv/cu-ctx-push pctx)))
+         (if (not (fx= r-push 0)) 12
+           ;; 1. Empty graph rejected fail-closed (-1)
+           (let* ((r-bc0 (drv/cu-stream-begin-capture st 1))
+                  (_z0 (drv/mem-w64 sc 0 0))
+                  (r-ec0 (if (fx= r-bc0 0) (drv/cu-stream-end-capture st sc) r-bc0))
+                  (g-empty (drv/mem-u64 sc 0))
+                  (ra (if (and (fx= r-ec0 0) (not (fx= g-empty 0))) (pipe/audit-graph-recursive! g-empty 0) 99))
+                  (r-de0 (if (not (fx= g-empty 0)) (drv/cu-graph-destroy g-empty) -1))
+                  ;; 2. Real b=1 encoder graph: positive control (0), bucket-2 mismatch (-1),
+                  ;;    AND count-preserving duplicate-destination mutation (-1)!
+                  (r-bc1 (drv/cu-stream-begin-capture st 1))
+                  (r-enc (if (fx= r-bc1 0) (pipe/run-encoder-and-cross-kv! eng 1 1) r-bc1))
+                  (_z1 (drv/mem-w64 sc 0 0))
+                  (r-ec1 (if (fx= r-enc 0) (drv/cu-stream-end-capture st sc) r-enc))
+                  (g-real (drv/mem-u64 sc 0))
+                  (r-pos-rec (if (and (fx= r-ec1 0) (not (fx= g-real 0))) (pipe/audit-graph-recursive! g-real 0) 99))
+                  (r-pos-b1 (if (fx= r-pos-rec 0) (pipe/audit-encoder-graph-stages! eng g-real 1) 99))
+                  (r-neg-b2 (if (fx= r-pos-b1 0) (pipe/audit-encoder-graph-stages! eng g-real 2) 99))
+                  (r-mut (if (fx= r-neg-b2 -1) (mutate-one-ckv-to-layer0! eng g-real kvc-base) 99))
+                  (r-neg-dup (if (fx= r-mut 0) (pipe/audit-encoder-graph-stages! eng g-real 1) 99))
+                  (r-de1 (if (not (fx= g-real 0)) (drv/cu-graph-destroy g-real) -1))
+                  ;; 3. Non-vacuous mixed-lane Residual-Add (-0.0h + -0.0h -> -0.0h AND +1.0h + +2.0h -> +3.0h)
+                  (_f0 (fill-mixed-f16! hs (fx+ hs 2560) 0 640))
+                  (r-h0 (drv/cu-memcpy-h2d-async wk hs 2560 st))
+                  (r-h1 (if (fx= r-h0 0) (drv/cu-memcpy-h2d-async (fx+ wk 2560) (fx+ hs 2560) 2560 st) r-h0))
+                  (_kr (drv/kparam-reset kp))
+                  (_k0 (drv/kparam-u64! kp wk))
+                  (_k1 (drv/kparam-u64! kp (fx+ wk 2560)))
+                  (_k2 (drv/kparam-u64! kp 0))
+                  (_k3 (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT))))
+                  (_k4 (drv/kparam-u64! kp 0))
+                  (_k5 (drv/kparam-i32! kp 1))
+                  (_k6 (drv/kparam-i32! kp 1))
+                  (r-ln (if (fx= r-h1 0) (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-RES-0)) 1 1 1 256 1 1 0 st) r-h1))
+                  (r-d2h (if (fx= r-ln 0) (drv/cu-memcpy-d2h-async (fx+ hs 5120) wk 2560 st) r-ln))
+                  (r-syn (if (fx= r-d2h 0) (drv/cu-stream-sync st) r-d2h))
+                  (negz-ok (and (fx= r-syn 0) (check-mixed-f16 (fx+ hs 5120) 0 640)))
+                  (r-pop (drv/cu-ctx-pop sc))
+                  (r-des (engm/ag-engine-destroy eng err))
+                  (np2-3 (test-non-pow2-engine 3))
+                  (np2-4 (test-non-pow2-engine 4)))
+             (drv/mem-free cfg)
+             (drv/mem-free plan)
+             (drv/mem-free err)
+             (drv/mem-free eng-out)
+             (if (and ev-clr-ok ht-ok
+                      (fx= r-ec0 0) (fx= r-de0 0) (fx= ra -1)
+                      (fx= r-ec1 0) (fx= r-de1 0) (fx= r-pos-rec 0) (fx= r-pos-b1 0) (fx= r-neg-b2 -1) (fx= r-mut 0) (fx= r-neg-dup -1)
+                      negz-ok (fx= r-pop 0) (fx= r-des 0)
+                      (fx= np2-3 0) (fx= np2-4 0))
+               (progn (print "AUDIO_GPU_CONTRACTS_LIVE_OK") 0)
+               (progn (print-err "FAIL: one or more live GPU contract checks failed") 1)))))))))
