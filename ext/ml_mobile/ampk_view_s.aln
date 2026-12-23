@@ -1,19 +1,19 @@
-;;; AMPK v1 tensor and PLAN geometry. Buffer rows must have 0 < width <= stride.
+;;; AMPK v1 tensor, PLAN and MEMPLAN validation. Buffer rows must have 0 < width <= stride.
 ;;; Operand checks pin one stride per buffer and validate each end before testing aliasing or initialization.
 
-;; Shared by the native archive and the freestanding Wasm32 validator.
-(def xa-mlm-view-src ()
+;; Tensor storage and view geometry share the same dtype and layout rules.
+(def xa-mlm-geometry-src ()
   '(
     ;; One block geometry for Appendix A.3 tensor records and Section 6.2 views. No tensor means a buffer;
     ;; no view means validate storage. Return the first failing format check, or zero for success.
     (def ampk_view_check ((e (slice u8)) (v (slice u8))) -> i64
-      (if (= (len e) 0)
-        (progn
-          (if (< (len v) 32) (return 87))
-          (let ((width i64 (load-u32 v 20)))
-            (if (or (= width 0) (> width (load-u32 v 16)) (u>= (load-u64 v 8) 281474976710656)) (return 87)))
-          (return 0)))
-      (if (< (len e) 64) (return 62))
+      (if (< (len e) 64)
+        (return (cond
+                  ((!= (len e) 0) 62)
+                  ((< (len v) 32) 87)
+                  ((or (= (load-u32 v 20) 0) (> (load-u32 v 20) (load-u32 v 16))
+                       (u>= (load-u64 v 8) 281474976710656)) 87)
+                  (t 0))))
       ;; Bytes per block indexed by dtype, packed in two immediates for relocation-free native objects.
       ;; 0..7: F32=4, F16=2, Q4_0=18. 8..15: Q8_0=34, Q4_K=144, Q6_K=210. Holes are invalid.
       (let* ((dt i64 (load-u16 e 4)) (layout i64 (load-u16 e 6)) (d0 i64 (load-u32 e 16))
@@ -21,7 +21,9 @@
              (bytes i64 (bit-and (shr sizes (* 8 (bit-and dt 7))) 255))
              (shift i64 (if (< dt 2) 0 (if (< dt 12) 5 8))) (nb i64 (shr d0 shift))
              (rows i64 1) (k i64 0) (scale i64 0))
-        (if (or (>= dt 16) (= bytes 0)) (return 62))
+        (if (or (>= dt 16) (= bytes 0)
+                (and (= (len v) 0) (!= layout 0)
+                     (if (= shift 5) (> layout 2) (or (!= shift 8) (!= layout 3))))) (return 62))
         ;; Views follow tensor validation. Interleaved and split layouts require the entire tensor.
         (if (!= (len v) 0)
           (progn
@@ -29,25 +31,19 @@
             (let ((total i64 (* (* (load-u32 e 20) (load-u32 e 24)) (load-u32 e 28))) (size i64 (* nb bytes))
                   (off i64 (load-u64 v 8)) (st i64 (load-u32 v 16)) (w i64 (load-u32 v 20)) (n i64 (load-u32 v 24)))
               (if (!= layout 0)
-                (progn
-                  (if (or (!= off 0) (!= st 0) (!= w 0) (!= n total)) (return 87))
-                  (return 0)))
+                (return (if (or (!= (bit-or off (bit-or st w)) 0) (!= n total)) 87 0)))
               (if (or (= size 0) (!= st size) (!= w size)) (return 87))
               (let ((first i64 (udiv off size)))
-                (if (or (!= (* first size) off) (u> first total) (u> n (- total first))) (return 87)))
-              (return 0))))
-        (if (!= layout 0)
-          (if (if (= shift 5) (> layout 2) (or (!= shift 8) (!= layout 3))) (return 62)))
+                (return (if (or (!= (* first size) off) (u> first total) (u> n (- total first))) 87 0))))))
         (let ((rank i64 (load-u32 e 8)))
-          (if (or (u>= (- rank 1) 4) (!= (shl nb shift) d0)) (return 63))
           (while (< k 4)
             (let ((dim i64 (load-u32 e (+ 16 (* 4 k)))))
-              (if (or (u>= (- dim 1) 2147483647) (and (>= k rank) (!= dim 1))) (return 63)))
-            (set! k (+ k 1))))
-        ;; Each pair of positive dimensions fits 62 bits. One division bounds the entire product.
-        (let ((d1 i64 (load-u32 e 20)) (planes i64 (* (load-u32 e 24) (load-u32 e 28))))
-          (if (> (* d0 d1) (udiv 281474976710655 planes)) (return 63))
-          (set! rows (* d1 planes)))
+              (if (or (u>= (- dim 1) 2147483647) (and (>= k rank) (!= dim 1))) (break)))
+            (set! k (+ k 1)))
+          ;; Each pair of positive dimensions fits 62 bits. Only divide after validating all four.
+          (if (or (!= k 4) (u>= (- rank 1) 4) (!= (shl nb shift) d0)
+                  (> (* d0 (load-u32 e 20)) (udiv 281474976710655 (* (load-u32 e 24) (load-u32 e 28))))) (return 63)))
+        (set! rows (* (load-u32 e 20) (* (load-u32 e 24) (load-u32 e 28))))
         ;; Split out scale bytes from the GGUF block. Only I4 and I8 pad rows to a tile boundary.
         (if (!= layout 0)
           (if (= layout 3)
@@ -75,3 +71,86 @@
       (let ((r i64 (urem d st)))
         (if (< r w) (return 1))
         (return (if (< (- st r) other) 1 0))))))
+
+;; MEMPLAN binds each required role to one buffer with an exact byte size.
+(def xa-mlm-memory-src ()
+  '(
+    ;; One 32-byte buffer descriptor; checking its last field bounds all the preceding fields.
+    (struct-layout Buffer (id_flags u64) (offset u64) (size u64) (align_reserved u64))
+
+    ;; Appendix A.6. Return the check in the low byte and its first failing location above it.
+    ;; Caller supplies validated META and a zeroed ownership bitmap. Check lengths before walking either array.
+    (def ampk_view_memory ((m (slice u8)) (a (slice u8)) (bound (slice u8 mut)) (tok i64)) -> i64
+      (if (or (< (len m) 16) (< (len a) 148) (< (len bound) 128)) (return (+ 100 (* 256 16))))
+      (let ((region i64 (load-u64 m 0)) (nb i64 (load-u16 m 8)) (nr i64 (load-u16 m 10))
+            (b i64 16) (i i64 0))
+        (let ((bad i64 (cond
+                         ((!= region (load-u64 a 8)) 0)
+                         ((or (!= nb (load-u32 a 16)) (> nb 1024)) 8)
+                         ((!= nr (load-u32 a 20)) 10)
+                         ((!= (load-u32 m 12) 0) 12)
+                         ((!= (len m) (+ 16 (+ (* 32 nb) (* 8 nr)))) 16)
+                         (t -1))))
+          (if (>= bad 0) (return (+ 100 (* 256 bad)))))
+        (while (< i nb)
+          (let* ((al i64 (field-get Buffer align_reserved m b)) (tag i64 (field-get Buffer id_flags m b))
+                 (off i64 (field-get Buffer offset m b)) (sz i64 (field-get Buffer size m b))
+                 (check i64 (cond
+                              ((!= (bit-and tag 0xffffffff) i) 101)
+                              ((or (> (shr tag 32) 1) (!= (shr al 32) 0)) 102)
+                              ((u> (- al 6) 8) 103)
+                              ((or (u> sz region) (u> off (- region sz)) (!= (bit-and off (- (shl 1 al) 1)) 0)) 104)
+                              (t 0))))
+            (if (!= check 0) (return (+ check (* 256 i)))))
+          (set! b (+ b (sizeof Buffer)))
+          (set! i (+ i 1)))
+        ;; Bit r names role r: text 1,4,7,11 (+12 with tokenizer), Whisper adds 2,8,13 to base text;
+        ;; VAD 2,6,9,10; vision 3,5. The 1024-bit set tracks buffer ownership independently of roles.
+        (let* ((kind i64 (load-u32 a 0))
+               (want i64 (if (= kind 1) (if (= tok 0) 0x892 0x1892)
+                           (if (= kind 2) 0x2996 (if (= kind 3) 0x644 0x28))))
+               (seen i64 0) (j i64 0))
+          (while (< j nr)
+            (let* ((pos i64 (* 256 j)) (pair i64 (load-u64 m b))
+                   (role i64 (bit-and pair 0xffffffff)) (buf i64 (shr pair 32))
+                   (idx i64 (shr buf 3)) (mask i64 (shl 1 (bit-and buf 7))))
+              ;; Include the reserved u16 in the role load: any set bit puts it outside 1..13.
+              (if (or (u>= (- role 1) 13) (>= buf nb)) (return (+ pos 105)))
+              (let* ((owners i64 (at bound idx))
+                     (failure i64 (cond
+                                    ((= (bit-and want (shl 1 role)) 0) (+ 110 (* 256 role)))
+                                    ((!= (bit-and seen (shl 1 role)) 0) (+ pos 106))
+                                    ((!= (bit-and owners mask) 0) (+ pos 107))
+                                    (t 0))))
+                (if (!= failure 0) (return failure))
+                (put! bound idx (bit-or owners mask)))
+              (set! seen (bit-or seen (shl 1 role)))
+              (let ((size i64 0) (vocab i64 (load-u32 a 64)) (image i64 (load-u32 a 96)))
+                (cond
+                  ((= role 3) (set! size (* 3 (* image image))))
+                  ((= role 6) (set! size 4))
+                  ;; Remaining roles below 8 use four bytes per element. Index META byte offsets by role:
+                  ;; 1 P (72), 2 audio window (92), 4 vocab (64), 5 embedding out (100), 7 T_MAX (68).
+                  ((< role 8)
+                   (let ((field i64 (bit-and (shr 0x44006440005c4800 (* 8 role)) 127)))
+                     (set! size (* 4 (load-u32 a field)))))
+                  ((= role 8)
+                   (let* ((hd i64 (load-u32 a 60)) (row i64 (if (= (load-u32 a 76) 8) (shr (* 34 hd) 5) (* 2 hd))))
+                     (set! size (* (* 2 row) (* (load-u32 a 36) (* (load-u32 a 56) (load-u32 a 88)))))))
+                  ((<= role 10) (set! size (* 4 (load-u32 a 144))))
+                  ((= role 12) (set! size 1572864))
+                  ;; Sampler scratch includes the same vocabulary bitmap as the logit mask.
+                  (t (set! size (+ (if (= role 11) (* 12 vocab) 0) (shr (+ vocab 7) 3)))))
+                (if (!= size (load-u64 m (+ 32 (* 32 buf)))) (return (+ pos 109)))))
+            (set! b (+ b 8))
+            (set! j (+ j 1)))
+          (set! i 0)
+          (while (< i nb)
+            (let ((flag i64 (bit-and (shr (at bound (shr i 3)) (bit-and i 7)) 1)))
+              (if (!= flag (at m (+ 20 (* 32 i)))) (return (+ 108 (* 256 i)))))
+            (set! i (+ i 1)))
+          (return (if (= want seen) 0 (+ 110 (* 256 (ctz (bit-xor want seen)))))))))))
+
+;; Shared by the native archive and the freestanding Wasm32 validator.
+(def xa-mlm-view-src ()
+  (append (xa-mlm-geometry-src) (xa-mlm-memory-src)))

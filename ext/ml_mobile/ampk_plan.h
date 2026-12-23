@@ -84,6 +84,7 @@ enum ampk_plan_check {
 };
 uint64_t ampk_per_thread_scratch(const ampk_prefix_info *pi);
 size_t ampk_plan_work_bytes(const ampk_prefix_info *pi);
+/* ampk_validate_plan assumes the prefix and TENSORS section have already passed validation. */
 int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len, const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi, ampk_diag *diag);
 int ampk_validate_plan_full(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len, const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi, void *work, size_t work_bytes, ampk_diag *diag);
 int ampk_validate_plan_ops(const uint8_t *plan, const uint8_t *memplan, const uint8_t *tensors, const ampk_prefix_info *pi, void *work, size_t work_bytes, ampk_diag *diag);
