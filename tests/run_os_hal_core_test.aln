@@ -23,9 +23,7 @@
 (import os.hal_types :as ht)
 (import os.hal_core :as hc)
 
-;; ---------------------------------------------------------------------------
 ;; Check helpers
-;; ---------------------------------------------------------------------------
 
 ;; One named check.
 (def- ck ((name str) (okp bool)) -> (pair str bool)
@@ -69,9 +67,7 @@
 (def- gst ((g hc/HalReg) (grp i64)) -> i64
   (hc/halgroup-state (hc/hal-group g grp)))
 
-;; ---------------------------------------------------------------------------
 ;; Fixture
-;; ---------------------------------------------------------------------------
 
 ;; One slot record with the common fields of the fixture.
 (def- slot ((sid i64) (kind i64) (parent i64) (pep i64) (depth i64) (owner i64) (gen i64) (dev i64) (class i64)
@@ -175,9 +171,7 @@
 (def- latched ((g hc/HalReg) (req i64)) -> hc/HalReg
   (if (fx= (hc/halreg-power-latch g) 0) (must (hc/hal-power-latch g req)) g))
 
-;; ---------------------------------------------------------------------------
 ;; 1. Types
-;; ---------------------------------------------------------------------------
 
 ;; BusOp width boundaries.
 (def- test-busops () -> (list (pair str bool))
@@ -266,9 +260,7 @@
         (ck "unqualified down" (not (ht/link-may-come-up-p (res/None))))
         (ck "qualified up" (ht/link-may-come-up-p (res/Some (ht/make-linkqual 0 1514 3 0))))))
 
-;; ---------------------------------------------------------------------------
 ;; 2. Outcomes
-;; ---------------------------------------------------------------------------
 
 ;; True iff o is valid both in the core and under the os.dev payload ABI.
 (def- both-valid ((o ht/DevOutcome)) -> bool
@@ -350,9 +342,7 @@
          (all-tokens-valid (cdr ts)))
         (t nil)))
 
-;; ---------------------------------------------------------------------------
 ;; 3. State machine, quarantine, staged teardown, claims and the withheld-EOI word
-;; ---------------------------------------------------------------------------
 
 ;; Group 100 of the fixture driven into state s: 0 DETACHED (a fresh group 500), 1 RUNNING, 2 DRAINING (power
 ;; request 1 latched), 3 QUARANTINING (owner 77), 4 FENCED, 5 DEAD.
@@ -620,9 +610,7 @@
 (def- has-tk ((g hc/HalReg) (grp i64) (tk i64)) -> bool
   (not (null (member tk (hc/halgroup-reservations (hc/hal-group g grp))))))
 
-;; ---------------------------------------------------------------------------
 ;; 4. Installed authority
-;; ---------------------------------------------------------------------------
 
 ;; Root refusals, stale epochs, principals, duplicates and IOVA overlap.
 (def- test-install () -> (list (pair str bool))
@@ -942,9 +930,7 @@
                 (and (refused (hc/hal-install r2 (hc/make-installreq 3 9 2 1 1 46 5 65536 8192 3 0 0 0 0 0 0 0 0 0 1073750016)) "ERR_ARG" r2)
                      (hc/halres-ok (hc/hal-install r2 (hc/make-installreq 3 9 2 1 1 46 5 73728 8192 3 0 0 0 0 0 0 0 0 0 1073750016)))))))))
 
-;; ---------------------------------------------------------------------------
 ;; 5. Interface records and the transducer driver
-;; ---------------------------------------------------------------------------
 
 ;; Start state of a read of len bytes at off.
 (def- rd-begin ((off i64) (n i64)) -> ht/DrvState (ht/make-drvstate 1 (vec off n) ""))
@@ -1069,9 +1055,7 @@
           (ck "drive outcomes valid" (and (both-valid (ht/drvstep-out s2)) (both-valid (ht/drvstep-out s3)))))))
 
 
-;; ---------------------------------------------------------------------------
 ;; 6. Trap ABI through OsDriver (Section 4.2, codex M2)
-;; ---------------------------------------------------------------------------
 
 ;; Trap of the fixture driver over a HalReg kernel state: dev_reset burns slot 1 (revocation) and latches
 ;; quarantine on group 100 (a losing detector when it is already latched), then replies through hal-trap-reply
@@ -1118,9 +1102,7 @@
           (ck "reply of a refusal keeps its registry" (let ((x (hc/hal-trap-reply (hc/hal-enter-quarantine pre 100 6 3) (ht/DevOk (ht/DvNone) 0))))
                                                         (fx= (fxand (hc/halgroup-causes (hc/hal-group (at x 0) 100)) 8) 8))))))
 
-;; ---------------------------------------------------------------------------
 ;; 7. Randomized operation fuzz
-;; ---------------------------------------------------------------------------
 
 ;; Some reservation ticket of group grp (or a stale one) chosen by seed.
 (def- fuzz-ticket ((g hc/HalReg) (grp i64) (seed i64)) -> i64

@@ -36,6 +36,24 @@
 (def- chk ((ok bool) (msg str) (p bool)) -> bool !io
   (if ok p (progn (print-err (cat "[FAIL] alienfs-ext: " msg)) nil)))
 
+;; Result r is an Err whose message starts with code (r is evaluated once; code only when r is an Err).
+(defmacro err-is? (r code)
+  `(let ((r# ,r)) (and (res/err-p r#) (s/starts-with (res/err-err r#) ,code))))
+
+;; Result r is Ok with a payload equal to want (r is evaluated once; want only when r is Ok).
+(defmacro ok-is? (r want)
+  `(let ((r# ,r)) (and (res/ok-p r#) (equal (res/ok-val r#) ,want))))
+
+;; Outcome pair o failed with an error message starting with code (o is evaluated once; code only on failure).
+(defmacro out-err? (o code)
+  `(let ((oc# (car ,o))) (and (not (os-fs-outcome-ok-p oc#)) (s/starts-with (fsoutcome-err oc#) ,code))))
+
+;; Outcome pair o failed cleanly (FS-OUTCOME-ERR-CLEAN) with an error message starting with code (o is evaluated
+;; once; code only on a clean failure).
+(defmacro clean-err? (o code)
+  `(let ((oc# (car ,o)))
+     (and (fx= (fsoutcome-kind oc#) (FS-OUTCOME-ERR-CLEAN)) (s/starts-with (fsoutcome-err oc#) ,code))))
+
 ;; Convert a nibble 0..15 to lowercase ASCII hex byte.
 (def- hex-digit ((n i64)) -> i64
   (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
@@ -91,6 +109,30 @@
 ;; Initialize a fresh T1 encrypted store on a zeroed usable-byte SimMedia (unwrapping the Ok result).
 (def- cinit ((be FsBackend) (usable i64) (su str) (bn str) (kr cs/GcmSiv256Key)) -> (pair FsStore CryptoContext)
   (res/ok-val (os-fs-crypto-init-store be (os-fs-make-sim-media usable) (FS-TIER-T1) su bn kr)))
+
+;; let* whose leading fixture spec expands to the shared ram-backend bindings eb, usable and be ((:ram blocks)), plus
+;; a formatted T1 store st0 ((:t1 blocks su-seed label)) or an encrypted T1 store su, kek-root, ri, st0 and cc0
+;; ((:enc blocks su-seed label)) with KEK root (seq-bytes 0 32). The spec arguments are evaluated first into
+;; hygienic blocks#/seed#/label# temporaries, so a caller's own eb, usable or su is never captured; the fixture
+;; names above are then bound on purpose and visible to the trailing bindings and body.
+(defmacro afs* (bnds &rest body)
+  (let* ((sp (car bnds))
+         (kind (str (car sp)))
+         (args (cond
+                 ((equal kind ":ram") `((blocks# ,(nth 1 sp))))
+                 ((or (equal kind ":enc") (equal kind ":t1"))
+                  `((blocks# ,(nth 1 sp)) (seed# ,(nth 2 sp)) (label# ,(nth 3 sp))))
+                 (t (error (cat "afs*: unknown fixture " kind)))))
+         (ram `((eb 4096) (usable (fx* blocks# eb)) (be (os-fs-make-ram-backend eb 16 usable))))
+         (fix (cond
+                ((equal kind ":enc")
+                 `((su (seq-bytes seed# 16)) (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
+                   (ri (cinit be usable su label# kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))))
+                ((equal kind ":t1")
+                 `((st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1)
+                                                                  (seq-bytes seed# 16) label#))))))
+                (t nil))))
+    `(let* ,(append args (append ram (append fix (cdr bnds)))) ,@body)))
 
 ;; T1 encrypted mount with the standard domain map and no boot provisioning.
 (def- cmnt ((be FsBackend) (media any) (boot i64) (bn str) (kr cs/GcmSiv256Key)) -> (res/Result (pair FsStore CryptoContext) str)
@@ -262,9 +304,7 @@
            (rss (find-status-line ls "VmRSS:")))
       (cat hwm " | " rss))))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 1: Appendix A.3 Cryptographic KATs & All 7 Wrap/Data AAD Digests + AOSKTBL1
-;; ---------------------------------------------------------------------------
 
 ;; Verify all Appendix A.3 RFC 8452 AES-256-GCM-SIV KATs, all 7 wrap/data AAD digests, and AOSKTBL1.
 (def- test-appendix-a3-kats () -> bool !io
@@ -341,9 +381,7 @@
                   "A.3 AOSSNP1 AAD digest" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 2: T1-Enc <= 4,224 B Max-Size Valid + Bad-Tag + Cap+1 & Empirical Peak-RAM Gate
-;; ---------------------------------------------------------------------------
 
 ;; Build a list of n distinct ObjectMeta CommitOps for max-size 2:COMMIT and 4:CKPT testing.
 (def- mk-bulk-ops ((i i64) (n i64) (zc str) (acc (list CommitOp))) -> (list CommitOp)
@@ -449,9 +487,7 @@
                   "T1-Enc 6:SNAP_OP valid/bad-tag/cap+1" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3A: os.fs_crypto Authorization, Guards, Sealed Provisioning & DeliveryGate
-;; ---------------------------------------------------------------------------
 
 ;; Test-only fixture helper: mark an already-created object as sealed=1 (and PolicyFloor ever_sealed=1) in test memory.
 (def- inject-test-sealed-entry ((st FsStore) (sid i64) (oid i64) (cls i64) (sinks i64) (lbl str)) -> FsStore
@@ -476,11 +512,7 @@
 ;; Verify supervisor-only create/fork/provision-sealed, sealed!=0 ERR_ARG, ONESHOT burn,
 ;; narrowed-cap denials, DeliveryGate exclusive blocking, and PolicyFloor overlay on read.
 (def- test-crypto-auth-and-guards () -> bool !io
-  (let* ((eb 4096) (usable (fx* 32 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (su (seq-bytes 11 16))
-         (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
-         (ri (cinit be usable su "ba1" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
+  (afs* ((:enc 32 11 "ba1")
          ;; Non-supervisor (dom 5) rejected on create-space
          (rc-non (os-fs-crypto-create-space st0 cc0 5 "nope" 5 0 65536 65536 64 4 2048 4096 (seq-bytes 31 32)))
          ;; Supervisor creates encrypted Space 1
@@ -523,17 +555,12 @@
          (rr-os1 (os-fs-crypto-read st7 cc6 ros-cap 1 117 sid1 oid1))
          (rr-os2 (os-fs-crypto-read (car rr-os1) cc6 ros-cap 1 118 sid1 oid1))
          (ok t)
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rc-non))) (s/starts-with (fsoutcome-err (car rc-non)) "ERR_RIGHTS"))
-                  "non-supervisor create-space rejected ERR_RIGHTS" ok))
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rp-s1))) (s/starts-with (fsoutcome-err (car rp-s1)) "ERR_ARG")
-                       (not (os-fs-outcome-ok-p (car rp-ro))) (s/starts-with (fsoutcome-err (car rp-ro)) "ERR_RIGHTS"))
+         (ok (chk (out-err? rc-non "ERR_RIGHTS") "non-supervisor create-space rejected ERR_RIGHTS" ok))
+         (ok (chk (and (out-err? rp-s1 "ERR_ARG") (out-err? rp-ro "ERR_RIGHTS"))
                   "crypto-put rejects sealed!=0 ERR_ARG and unauthorized cap ERR_RIGHTS" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rp-os1)) (not (os-fs-outcome-ok-p (car rp-os2))))
                   "crypto-put burns ONESHOT cap" ok))
-         (ok (chk (and (fx= (fsoutcome-kind (car rps-non)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rps-non)) "ERR_RIGHTS")
-                       (fx= (fsoutcome-kind (car rps-sup)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rps-sup)) "ERR_KIND"))
+         (ok (chk (and (clean-err? rps-non "ERR_RIGHTS") (clean-err? rps-sup "ERR_KIND"))
                   "provision-sealed rejects non-supervisor ERR_RIGHTS & online encrypted supervisor ERR_KIND" ok))
          (ok (chk (and (not (os-fs-outcome-ok-p (car rt-no))) (not (os-fs-outcome-ok-p (car rrk-no)))
                        (not (os-fs-outcome-ok-p (car rw-no))) (not (os-fs-outcome-ok-p (car rrv-no)))
@@ -542,20 +569,16 @@
          (ok (chk (and (os-fs-outcome-ok-p (car rt-ok)) (res/err-p (cdr rd-flr)))
                   "crypto-read enforces PolicyFloor overlay" ok))
          (ok (chk (res/err-p (cdr rd-blk)) "crypto-read blocked when exclusive DeliveryGate held" ok))
-         (ok (chk (and (res/ok-p (cdr rr-os1)) (equal (res/ok-val (cdr rr-os1)) "oneshot-v1")
-                       (res/err-p (cdr rr-os2)))
+         (ok (chk (and (ok-is? (cdr rr-os1) "oneshot-v1") (res/err-p (cdr rr-os2)))
                   "crypto-read burns ONESHOT cap" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3B: Mount, AOSK Torn/Tamper 0-Write, Floors & Revoked-Flag Sibling Rejection
-;; ---------------------------------------------------------------------------
 
 ;; Verify multi-chunk Merkle, immutable AAD, torn AOSK repair, tampered AOSK 0-write ERR_CORRUPT,
 ;; min_valid_space_gen neg (0-write) & pos, and revoked_flag=1 same-gen unrevoked sibling rejection.
 (def- test-crypto-mount-and-floors () -> bool !io
-  (let* ((eb 4096) (usable (fx* 32 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 32)
          (be-ro (make-ro-guard-backend be))
          (su (seq-bytes 1 16))
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
@@ -618,26 +641,21 @@
          (rm-rev-sib (cmnt be-ro (fsstore-media (fsoutcome-store (car r-rev))) (fsstore-boot-id st7) "bc7" kek-root))
          (ok t)
          (ok (chk (and (os-fs-outcome-ok-p (car rc1)) (os-fs-outcome-ok-p (car rp1))) "crypto create + multi-chunk put" ok))
-         (ok (chk (and (os-fs-outcome-ok-p (car rt1)) (res/ok-p (cdr rr1)) (equal (res/ok-val (cdr rr1)) big-pt))
+         (ok (chk (and (os-fs-outcome-ok-p (car rt1)) (ok-is? (cdr rr1) big-pt))
                   "immutable 1:BLOB AAD survives class tightening" ok))
-         (ok (chk (and (res/ok-p rm1) (fx= (superblock-key-epoch (fsstore-sb st4)) 2)
-                       (res/ok-p (cdr rr2)) (equal (res/ok-val (cdr rr2)) big-pt))
+         (ok (chk (and (res/ok-p rm1) (fx= (superblock-key-epoch (fsstore-sb st4)) 2) (ok-is? (cdr rr2) big-pt))
                   "Phase-2 mount bumps key_epoch & decrypts multi-chunk object" ok))
          (ok (chk (and (res/ok-p rm-torn) (fx= (superblock-key-epoch (fsstore-sb st5)) 3))
                   "AOSK torn Mirror B recovers & bumps key_epoch" ok))
-         (ok (chk (and (res/err-p rm-tamp) (s/starts-with (res/err-err rm-tamp) "ERR_CORRUPT"))
-                  "tampered AOSK table_tag -> exact ERR_CORRUPT + 0 writes" ok))
-         (ok (chk (and (res/err-p rm-neg) (s/starts-with (res/err-err rm-neg) "ERR_CORRUPT"))
-                  "min_valid_space_gen negative -> exact ERR_CORRUPT + 0 writes" ok))
+         (ok (chk (err-is? rm-tamp "ERR_CORRUPT") "tampered AOSK table_tag -> exact ERR_CORRUPT + 0 writes" ok))
+         (ok (chk (err-is? rm-neg "ERR_CORRUPT") "min_valid_space_gen negative -> exact ERR_CORRUPT + 0 writes" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rcmp)) (os-fs-outcome-ok-p (car rp2)) (res/ok-p rm-pos))
                   "min_valid_space_gen positive (older CKPT + suffix 2:COMMIT) mounts cleanly" ok))
-         (ok (chk (and (res/err-p rm-rev-sib) (s/starts-with (res/err-err rm-rev-sib) "ERR_CORRUPT"))
+         (ok (chk (err-is? rm-rev-sib "ERR_CORRUPT")
                   "revoked_flag=1 same-gen unrevoked sibling rejected ERR_CORRUPT + 0 writes" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3C: 3-Cut STAGED_REKEY Recovery, Snapshot Preservation & Post-Rekey Create
-;; ---------------------------------------------------------------------------
 
 ;; Unwrap an optional KeySlot in tests where the slot is guaranteed present.
 (def- must-slot ((ks (? KeySlot))) -> KeySlot
@@ -664,11 +682,7 @@
 ;; Verify 3-cut STAGED_REKEY recovery (Cut 1 before AOSB, Cut 2 1-mirror repair, Cut 3 before Step 3),
 ;; snapshot preservation across rekey, sibling untouched, and staged_slot_pending cleared for next create.
 (def- test-crypto-rekey-3cut-and-snaps () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (su (seq-bytes 12 16))
-         (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
-         (ri (cinit be usable su "rk1" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
+  (afs* ((:enc 48 12 "rk1")
          (rc1 (os-fs-crypto-create-space st0 cc0 1 "s1" 1 0 65536 65536 64 4 2048 4096 (seq-bytes 40 32)))
          (st1 (fsoutcome-store (car rc1))) (cc1 (cdr rc1)) (sid1 (fsoutcome-val (car rc1)))
          (rc2 (os-fs-crypto-create-space st1 cc1 1 "s2" 1 0 65536 65536 64 4 2048 4096 (seq-bytes 80 32)))
@@ -722,7 +736,7 @@
          ;; Subsequent create-space succeeds (proving staged_slot_pending cleared after rekey!)
          (rc3 (os-fs-crypto-create-space st6 cc6 1 "s3-post-rk" 1 0 65536 65536 64 4 2048 4096 (seq-bytes 130 32)))
          (ok t)
-         (ok (chk (and (res/ok-p rm-c1) (res/ok-p (cdr rd-c1)) (equal (res/ok-val (cdr rd-c1)) "space1-v1")
+         (ok (chk (and (res/ok-p rm-c1) (ok-is? (cdr rd-c1) "space1-v1")
                        (null (aosk/os-fs-crypto-find-slot-by-state
                                (keyslottable-slots (cryptocontext-key-table cc-c1)) sid1 (AOSK-SLOT-STAGED-REKEY))))
                   "STAGED_REKEY Cut 1 drops staged slot & keeps old data readable" ok))
@@ -738,14 +752,12 @@
          (ok (chk (and (res/ok-p rm-c3)
                        (null (aosk/os-fs-crypto-find-slot-by-state
                                (keyslottable-slots (cryptocontext-key-table cc7)) sid1 (AOSK-SLOT-STAGED-REKEY)))
-                       (res/ok-p (cdr rd-71)) (equal (res/ok-val (cdr rd-71)) "space1-v1")
-                       (res/ok-p (cdr rd-72)) (equal (res/ok-val (cdr rd-72)) "space2-sib"))
+                       (ok-is? (cdr rd-71) "space1-v1")
+                       (ok-is? (cdr rd-72) "space2-sib"))
                   "STAGED_REKEY Cut 3 retires old slot, preserves Space 1 + sibling Space 2" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3D: Mid-Wipe Mount Resume (Cuts A, B1, B2, C, Illegal Fence-Only), Sealed ERR_RO, Step-0 0-Erase
-;; ---------------------------------------------------------------------------
 
 ;; Helper to mark sid as WIPED in AOSK without running wipe-dek's fence/compaction steps.
 (def- write-wiped-slot-only ((st FsStore) (cc CryptoContext) (sid i64)) -> (pair FsOutcome CryptoContext)
@@ -761,8 +773,7 @@
 
 ;; Verify sealed==1 ERR_RO, Step-0 Mirror A fault (0 Mirror B erases), Cuts A/B1/B2/C & illegal fence-only.
 (def- test-crypto-wipe-and-resume () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 48)
          (be-ro (make-ro-guard-backend be))
          (su (seq-bytes 13 16))
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
@@ -817,8 +828,7 @@
          (st-c0 (fsoutcome-store (car rw-c))) (cc-c0 (cdr rw-c))
          (rm-cutc (cmnt be (fsstore-media st-c0) (fsstore-boot-id st-c0) "wp-cc" kek-root))
          (ok t)
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rw-ro))) (s/starts-with (fsoutcome-err (car rw-ro)) "ERR_RO"))
-                  "wipe-dek rejects sealed==1 Space with ERR_RO" ok))
+         (ok (chk (out-err? rw-ro "ERR_RO") "wipe-dek rejects sealed==1 Space with ERR_RO" ok))
          (ok (chk (and (fx= (fsoutcome-kind (car rw-s0)) (FS-OUTCOME-INDETERMINATE))
                        (fx= (simmedia-erase-count med-s0) er-before)
                        (fx= (simmedia-op-count med-s0) op-before)
@@ -832,8 +842,7 @@
                        (aosk/os-fs-crypto-i64-in-list-p sid1
                          (keyslottable-retired-ids (cryptocontext-key-table (cdr (res/ok-val rm-cutb1))))))
                   "mid-wipe Cut B1 resumes without duplicate wipe fence & retires slot" ok))
-         (ok (chk (and (res/err-p rm-ill) (s/starts-with (res/err-err rm-ill) "ERR_CORRUPT"))
-                  "illegal fence-only (ACTIVE slot) rejected ERR_CORRUPT + 0 writes" ok))
+         (ok (chk (err-is? rm-ill "ERR_CORRUPT") "illegal fence-only (ACTIVE slot) rejected ERR_CORRUPT + 0 writes" ok))
          (ok (chk (and (res/ok-p rm-cutb2)
                        (aosk/os-fs-crypto-i64-in-list-p 99
                          (keyslottable-retired-ids (cryptocontext-key-table (cdr (res/ok-val rm-cutb2))))))
@@ -844,18 +853,12 @@
                   "mid-wipe Cut C resumes & retires wiped Space cleanly" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3E: Locked-Space Compaction, Fork-Reencrypt, Revoke & Migrate-Store-Identity
-;; ---------------------------------------------------------------------------
 
 ;; Verify mixed plaintext+encrypted compaction & cold unlock after interleaved commits,
 ;; fork-space-reencrypt, revoke-space, and migrate-store-identity (same-UUID ERR_ARG & retired_ids==128).
 (def- test-crypto-compact-fork-migrate () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (su (seq-bytes 14 16))
-         (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
-         (ri (cinit be usable su "fm1" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
+  (afs* ((:enc 48 14 "fm1")
          ;; Create plaintext Space 1 + encrypted Space 2 with interleaved commits
          (rp-sp (os-fs-create-space st0 1 "plain" 1 0 nil nil 65536 65536 64 4 8192 4096))
          (mr-p (mint-root (fsoutcome-store rp-sp) (fsoutcome-val rp-sp)))
@@ -917,29 +920,21 @@
          (ok (chk (and (os-fs-outcome-ok-p (car rrv))
                        (spacestate-op-revoked (get (fsstore-spaces st10) fsid)))
                   "revoke-space marks Space revoked" ok))
-         (ok (chk (and (res/err-p rmig-same) (s/starts-with (res/err-err rmig-same) "ERR_ARG"))
-                  "migrate-store-identity rejects same store_uuid with ERR_ARG" ok))
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rc-lim)))
-                       (s/starts-with (fsoutcome-err (car rc-lim)) "ERR_LIMIT")
-                       (res/ok-p rmig)
+         (ok (chk (err-is? rmig-same "ERR_ARG") "migrate-store-identity rejects same store_uuid with ERR_ARG" ok))
+         (ok (chk (and (out-err? rc-lim "ERR_LIMIT") (res/ok-p rmig)
                        (fx= (len (keyslottable-retired-ids (cryptocontext-key-table cc-m))) 0)
                        (has (fsstore-spaces st-m) psid) (has (fsstore-spaces st-m) esid)
                        (has (spacestate-snapshots (get (fsstore-spaces st-m) esid)) 1)
-                       (spacestate-op-revoked (get (fsstore-spaces st-m) fsid))
-                       (os-fs-outcome-ok-p (car rc-ok)))
+                       (spacestate-op-revoked (get (fsstore-spaces st-m) fsid)) (os-fs-outcome-ok-p (car rc-ok)))
                   "migrate-store-identity resets retired_ids==128 & preserves plain+enc+snaps+fences" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 4: os.fs_query Authorized Projection, PolicyFloor, HWM Merge & Stale Index Fallback
-;; ---------------------------------------------------------------------------
 
 ;; Verify type_mask=0 denial, SINK-LOCAL hiding, PolicyFloor overlay, HWM merge before limit/offset,
 ;; ONESHOT burn, and stale/mismatched QueryIndex safe fallback to full Space scan.
 (def- test-os-fs-query () -> bool !io
-  (let* ((eb 4096) (usable (fx* 32 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 2 16) "bq1"))))
+  (afs* ((:t1 32 2 "bq1")
          (rc (os-fs-create-space st0 1 "docs" 1 0 nil nil 65536 65536 64 4 8192 4096))
          (mr1 (mint-root (fsoutcome-store rc) (fsoutcome-val rc)))
          (st1 (car mr1)) (sid (fsoutcome-val rc)) (cap1 (cdr mr1))
@@ -998,8 +993,7 @@
          (st8-rev (fsoutcome-store (os-fs-revoke-space st8-er cap1 1 125 sid)))
          (rq-rv-rev (os-fs-query-exec-on-view st8-rev qcap 5 126 rv0 (os-fs-query-make-spec "doc" "" 0 -1 -1 "obj_id" 10 0)))
          (ok t)
-         (ok (chk (and (res/err-p rq-tm0) (s/starts-with (res/err-err rq-tm0) "ERR_RIGHTS"))
-                  "os_fs_query denies type_mask == 0 with ERR_RIGHTS" ok))
+         (ok (chk (err-is? rq-tm0 "ERR_RIGHTS") "os_fs_query denies type_mask == 0 with ERR_RIGHTS" ok))
          (ok (chk (and (res/ok-p rq1) (fx= (len (queryresult-rows qr1)) 1) (fx= (queryresult-total-matched qr1) 2))
                   "os_fs_query hides UI-only (SINK-LOCAL) and counts 2 matched before limit=1" ok))
          (ok (chk (and (fx= (queryresult-dom-hwm qr1) 1)
@@ -1019,22 +1013,17 @@
                        (res/ok-p rq-rv) (fx= (queryresult-total-matched (cdr (res/ok-val rq-rv))) 2)
                        (res/ok-p rq-rv-flr) (fx= (queryresult-total-matched (cdr (res/ok-val rq-rv-flr))) 1)
                        (res/ok-p rq-rv-er) (fx= (queryresult-total-matched (cdr (res/ok-val rq-rv-er))) 0)
-                       (res/err-p rq-rv-rev) (s/starts-with (res/err-err rq-rv-rev) "ERR_RIGHTS")
-                       (res/err-p rv-deny) (s/starts-with (res/err-err rv-deny) "ERR_RIGHTS")
-                       (res/err-p rv-gate) (s/starts-with (res/err-err rv-gate) "ERR_STATE")
-                       (res/err-p rv-os-deny) (s/starts-with (res/err-err rv-os-deny) "ERR_RIGHTS"))
+                       (err-is? rq-rv-rev "ERR_RIGHTS") (err-is? rv-deny "ERR_RIGHTS") (err-is? rv-gate "ERR_STATE")
+                       (err-is? rv-os-deny "ERR_RIGHTS"))
                   "os_fs_query_pin_read_view + exec_on_view enforces opaque CoW isolation, live PolicyFloor, live erase & Space revoke" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 5: os.fs_sync Auth, Composite Isolation, Tombstones, ONESHOT, Merkle & Log Guards
-;; ---------------------------------------------------------------------------
 
 ;; Verify SyncTransportAuth, enable-space, sync_enabled=false, encrypted ERR_KIND, composite (peer, remote_space)
 ;; isolation, erased_cid tombstone scoping/persistence, ONESHOT, fetch-blob binding/provenance, and log ERR_KIND.
 (def- test-os-fs-sync () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 48)
          ;; Source store (peer 10) with sync-enabled Space 1
          (src0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 3 16) "bs1"))))
          (rs1 (os-fs-create-space src0 1 "sync-src" 1 0 nil t 65536 65536 64 4 8192 4096))
@@ -1094,8 +1083,7 @@
          (src-rev (res/ok-val (os-fs-cap-revoke-slot (car (res/ok-val rfet)) scap-src 1 316 scap-src)))
          (rfet-rev (os-fs-sync-fetch-blob src-rev ta10 sess 1 316 101 oid-sh cid0))
          (ok t)
-         (ok (chk (and (res/err-p ta-no) (res/err-p rexp-off) (s/starts-with (res/err-err rexp-off) "ERR_RIGHTS")
-                       (res/err-p rexp-wp) (s/starts-with (res/err-err rexp-wp) "ERR_RIGHTS"))
+         (ok (chk (and (res/err-p ta-no) (err-is? rexp-off "ERR_RIGHTS") (err-is? rexp-wp "ERR_RIGHTS"))
                   "sync rejects non-supervisor auth, sync_enabled=false & wrong peer" ok))
          (ok (chk (and (res/ok-p rexp-nar)
                        (fx= (len (syncmanifest-deletes (syncexportsession-manifest (cdr (res/ok-val rexp-nar))))) 0)
@@ -1109,15 +1097,13 @@
                        (fx= (acc/domainstate-hwm-cls (get (fsstore-domains (car (res/ok-val rfet))) 1)) 1)
                        (res/err-p rfet-rev))
                   "fetch-blob enforces obj-binding, merges HWM provenance & live-revalidates revocation" ok))
-         (ok (chk (and (res/ok-p rexp-os1) (res/err-p rexp-os2)
-                       (res/err-p rfet-os) (s/starts-with (res/err-err rfet-os) "ERR_ONESHOT"))
+         (ok (chk (and (res/ok-p rexp-os1) (res/err-p rexp-os2) (err-is? rfet-os "ERR_ONESHOT"))
                   "sync burns ONESHOT on export & rejects ONESHOT on fetch-blob with ERR_ONESHOT" ok)))
     (and ok (test-os-fs-sync-import-part (cdr (res/ok-val rfet)) mf))))
 
 ;; Second half of Suite 5: import, composite (peer, remote_space) isolation, erased_cid, Merkle/size, label & encrypted.
 (def- test-os-fs-sync-import-part ((blob-bytes str) (mf SyncManifest)) -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 48)
          (dst0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 4 16) "bd1"))))
          (rd1 (os-fs-create-space dst0 1 "sync-dst" 1 0 nil t 65536 65536 64 4 8192 4096))
          (md1 (mint-root (fsoutcome-store rd1) (fsoutcome-val rd1)))
@@ -1207,13 +1193,10 @@
          (ok (chk (and (os-fs-outcome-ok-p rimp-os1) (not (os-fs-outcome-ok-p rimp-os2))
                        (s/starts-with (fsoutcome-err rimp-os2) "ERR_ONESHOT"))
                   "sync import burns CAP-FLAG-ONESHOT on first import & returns ERR_ONESHOT on repeat" ok))
-         (ok (chk (and (res/err-p rmint-enc) (s/starts-with (res/err-err rmint-enc) "ERR_KIND"))
-                  "sync rejects encrypted Space with ERR_KIND" ok)))
+         (ok (chk (err-is? rmint-enc "ERR_KIND") "sync rejects encrypted Space with ERR_KIND" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 6: os.fs_compat Real os.sys OsDriver ABI, Narrowed Sink, ONESHOT & Latch RO
-;; ---------------------------------------------------------------------------
 
 ;; Verify real os.sys OsDriver ABI (fs_write CAS, fs_read/stat/list, dom_info, os-drain),
 ;; VolatileCompatStore read-write, narrowed sink_mask, CAP-FLAG-ONESHOT ERR_ONESHOT, RO & latch_ro.
@@ -1288,9 +1271,7 @@
                   "os_fs_compat make-state is strictly read-only on RAM & NOR stores (ERR_KIND)" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 6B (Round-2): os.fs_compat Forged-RAM Rejection, Zero-Oracle & Cross-Owner Write Guard
-;; ---------------------------------------------------------------------------
 
 ;; Verify forged-RAM rejection, zero-oracle ERR_RIGHTS on absent vs forbidden objects, and owner-scoped writes.
 (def- test-os-fs-compat-r2 () -> bool !io
@@ -1334,7 +1315,7 @@
          (rw-app-new (sys/os-trap drv cs-rw p-app "fs_write" (vec (str app-cap) "/owned.txt" "app-body" bid 0 t)))
          (rd-os-still (sys/os-trap drv (at rw-app-new 0) p-os "fs_read" (vec (str cap1) "/owned.txt")))
          (ok t)
-         (ok (chk (and (res/err-p r-adopt-bad) (s/starts-with (res/err-err r-adopt-bad) "ERR_KIND")
+         (ok (chk (and (err-is? r-adopt-bad "ERR_KIND")
                        (not (at rw-ro 1)) (equal (sys/os-err-code (at rw-ro 2)) "ERR_KIND"))
                   "compat R2: forged-RAM adopt fails ERR_KIND & make-state is strictly RO" ok))
          (ok (chk (and (not (at rd-abs 1)) (equal (sys/os-err-code (at rd-abs 2)) "ERR_RIGHTS")
@@ -1347,15 +1328,12 @@
                   "compat R2: owner-scoped fs_write rejects cross-owner overwrite & isolates owners" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 5B (Round-2): os.fs_sync SyncDelta Order, Merkle Cap, Tombstone Scoping & ONESHOT
-;; ---------------------------------------------------------------------------
 
 ;; Verify SyncDelta decode/replay ordering, oversized Merkle DAG cap, duplicate remote_obj_id,
 ;; unmapped tombstone OP-DELETE check, obj-synced-with-peer-p local vs remote ID, and ONESHOT burn order.
 (def- test-os-fs-sync-r2 () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 48)
          (zc (os-fs-zero-cid))
          ;; 1. Out-of-order and duplicate SyncDelta map_removes rejected (ERR_CORRUPT) on decode
          (sd-ooo (make-syncdelta 10 1 1 (list 5 2) nil nil))
@@ -1431,9 +1409,7 @@
          (r-ios-2nd (os-fs-sync-import (fsoutcome-store r-ios-ok)
                       (mint-tok (fsoutcome-store r-ios-ok) 10 mf-ios-2) syc-ios 1 613 101 mf-ios-2 (put (map) cid-ok "ok")))
          (ok t)
-         (ok (chk (and (res/err-p dec-ooo) (s/starts-with (res/err-err dec-ooo) "ERR_CORRUPT")
-                       (res/err-p dec-dup) (s/starts-with (res/err-err dec-dup) "ERR_CORRUPT")
-                       (res/err-p rm-ooo) (s/starts-with (res/err-err rm-ooo) "ERR_CORRUPT"))
+         (ok (chk (and (err-is? dec-ooo "ERR_CORRUPT") (err-is? dec-dup "ERR_CORRUPT") (err-is? rm-ooo "ERR_CORRUPT"))
                   "sync R2: out-of-order & duplicate SyncDelta rejected ERR_CORRUPT on decode & remount" ok))
          (ok (chk (and (not (os-fs-outcome-ok-p r-huge)) (s/starts-with (fsoutcome-err r-huge) "ERR_SIZE"))
                   "sync R2: oversized entry (> 16 MiB budget) rejected ERR_SIZE" ok))
@@ -1449,18 +1425,12 @@
                   "sync R2: ONESHOT not burned on clean error, burned on commit, fails 2nd with ERR_ONESHOT" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3F (Round-2): Encrypted Snapshots, Reclaim-Revoked-Space & Fork Bounds / Boot-IDs
-;; ---------------------------------------------------------------------------
 
 ;; Verify encrypted snapshot create/delete + remount + decrypted read, reclaim-revoked-space,
 ;; and fork-space cap-clamping, new-owner-dom check, and non-reminting of reserved boot Space IDs.
 (def- test-crypto-r2-snaps-reclaim-fork () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (su (seq-bytes 31 16))
-         (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
-         (ri (cinit be usable su "r2a" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
+  (afs* ((:enc 48 31 "r2a")
          (rc-b (os-fs-create-space st0 1 "boot-sp" 1 0 nil nil 65536 65536 64 4 2048 4096))
          (st0b (fsoutcome-store rc-b)) (bsid (fsoutcome-val rc-b))
          (rc1 (os-fs-crypto-create-space st0b cc0 1 "v1" 1 0 65536 65536 64 4 2048 4096 (seq-bytes 71 32)))
@@ -1510,39 +1480,30 @@
          (rrec-ok (os-fs-crypto-reclaim-revoked-space st8 cc8 1 711 sid1))
          (st9 (fsoutcome-store (car rrec-ok))) (cc9 (cdr rrec-ok))
          (ok t)
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rsn-no))) (s/starts-with (fsoutcome-err (car rsn-no)) "ERR_RIGHTS")
-                       (os-fs-outcome-ok-p (car rsn1)) (res/ok-p rm1) (res/ok-p sn-pt) (equal (res/ok-val sn-pt) "snap-v1"))
+         (ok (chk (and (out-err? rsn-no "ERR_RIGHTS")
+                       (os-fs-outcome-ok-p (car rsn1)) (res/ok-p rm1) (ok-is? sn-pt "snap-v1"))
                   "crypto R2: snapshot-create survives remount & decrypts snapshot payload" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rsnd)) (res/ok-p rm2)
                        (not (has (spacestate-snapshots (get (fsstore-spaces st6) sid1)) snid1)))
                   "crypto R2: snapshot-delete removes snapshot & survives remount" ok))
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rfk-bad-own))) (s/starts-with (fsoutcome-err (car rfk-bad-own)) "ERR_RIGHTS")
-                       (os-fs-outcome-ok-p (car rfk-ok)) (fx= (spacestate-root-op-mask fsp) 19)
-                       (fx= (spacestate-root-type-mask fsp) 3) (fx= (spacestate-root-sink-mask fsp) 5)
-                       (fx= (spacestate-root-max-cls fsp) 1))
+         (ok (chk (and (out-err? rfk-bad-own "ERR_RIGHTS") (os-fs-outcome-ok-p (car rfk-ok))
+                       (fx= (spacestate-root-op-mask fsp) 19) (fx= (spacestate-root-type-mask fsp) 3)
+                       (fx= (spacestate-root-sink-mask fsp) 5) (fx= (spacestate-root-max-cls fsp) 1))
                   "crypto R2: fork-space verifies new-owner-dom & clamps ceilings by caller cap" ok))
          (ok (chk (and (res/ok-p rm-boot) (fx= boot-root-slot 0) (fx> dyn-fork-slot 0))
                   "crypto R2: mount does not remint dynamic root for reserved boot Space ID" ok))
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rrec-pre))) (s/starts-with (fsoutcome-err (car rrec-pre)) "ERR_STATE")
-                       (os-fs-outcome-ok-p (car rrv))
-                       (not (os-fs-outcome-ok-p (car rrec-non))) (s/starts-with (fsoutcome-err (car rrec-non)) "ERR_RIGHTS")
+         (ok (chk (and (out-err? rrec-pre "ERR_STATE") (os-fs-outcome-ok-p (car rrv)) (out-err? rrec-non "ERR_RIGHTS")
                        (os-fs-outcome-ok-p (car rrec-ok)) (not (has (fsstore-spaces st9) sid1))
                        (aosk/os-fs-crypto-i64-in-list-p sid1 (keyslottable-retired-ids (cryptocontext-key-table cc9))))
                   "crypto R2: reclaim-revoked-space supervisor-only, requires revoked, retires slot" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3G (Round-2): Tighten-Class, Rekey CID Dedup & Floors, Wipe Evidence, AOSK MAC-First & StoreCoord
-;; ---------------------------------------------------------------------------
 
 ;; Verify tighten-class zero-oracle + monotonic policy_epoch, rekey CID dedup + PolicyFloor bump,
 ;; wipe erase-evidence-ok + CID drop, AOSK table_tag-before-version, and StoreCoordinator + 0 double quarantine.
 (def- test-crypto-r2-tighten-rekey-wipe-coord () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (su (seq-bytes 33 16))
-         (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
-         (ri (cinit be usable su "r2b" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
+  (afs* ((:enc 48 33 "r2b")
          (rc1 (os-fs-crypto-create-space st0 cc0 1 "t1" 1 0 65536 65536 64 4 2048 4096 (seq-bytes 81 32)))
          (st1 (fsoutcome-store (car rc1))) (cc1 (cdr rc1)) (sid1 (fsoutcome-val (car rc1)))
          (cap1 (cap-of st1 1 sid1))
@@ -1599,15 +1560,13 @@
          (pf-cr (aosk/os-fs-crypto-propagate-fail
                   (make-fsoutcome (FS-OUTCOME-COMMITTED-REPAIR) st-q1 0 "repair-needed") cc7))
          (ok t)
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rt-ro-abs))) (s/starts-with (fsoutcome-err (car rt-ro-abs)) "ERR_RIGHTS")
-                       (not (os-fs-outcome-ok-p (car rt-ok-abs))) (s/starts-with (fsoutcome-err (car rt-ok-abs)) "ERR_RIGHTS")
-                       (fx= ep1 (fx+ ep0 1)) (fx= ep2 (fx+ ep1 1)))
+         (ok (chk (and (out-err? rt-ro-abs "ERR_RIGHTS") (out-err? rt-ok-abs "ERR_RIGHTS") (fx= ep1 (fx+ ep0 1))
+                       (fx= ep2 (fx+ ep1 1)))
                   "crypto R2: tighten-class zero-oracle ERR_RIGHTS & monotonic policy_epoch" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rrk)) (equal live-cid snap-cid) (fx= fl-post (fx+ fl-pre 1)))
                   "crypto R2: rekey deduplicates CIDs across live & snapshot and bumps PolicyFloor" ok))
-         (ok (chk (and (res/err-p ri-noev) (s/starts-with (res/err-err ri-noev) "ERR_INVAL")
-                       (os-fs-outcome-ok-p (car rw-ok)) (os-fs-outcome-ok-p (car rcmp-w)) (res/ok-p rm-w)
-                       (not (has (cryptocontext-space-enc-cids cc7) sid1))
+         (ok (chk (and (err-is? ri-noev "ERR_INVAL") (os-fs-outcome-ok-p (car rw-ok)) (os-fs-outcome-ok-p (car rcmp-w))
+                       (res/ok-p rm-w) (not (has (cryptocontext-space-enc-cids cc7) sid1))
                        (not (has (fsstore-locked-blob-cids st7) live-cid))
                        (aosk/os-fs-crypto-i64-in-list-p sid1 (keyslottable-retired-ids (cryptocontext-key-table cc7)))
                        (aosk/os-fs-crypto-i64-in-list-p sid1 (keyslottable-retired-ids (cryptocontext-key-table (cdr (res/ok-val rm-w))))))
@@ -1615,30 +1574,24 @@
          (ok (chk (and (eq (car rv-mac) 'tampered) (res/err-p (cdr rv-mac))
                        (fx>= (s/index-of (res/err-err (cdr rv-mac)) "table_tag") 0))
                   "crypto R2: AOSK verifies table_tag BEFORE version check" ok))
-         (ok (chk (and (res/ok-p sc-en1) (res/err-p sc-en2) (s/starts-with (res/err-err sc-en2) "ERR_BUSY")
-                       (not (os-fs-outcome-ok-p (car rc-busy))) (s/starts-with (fsoutcome-err (car rc-busy)) "ERR_BUSY")
-                       (res/ok-p sc-en3) (fx= (guardstate-quarantine-calls (fsstore-guards st-q2)) 1)
+         (ok (chk (and (res/ok-p sc-en1) (err-is? sc-en2 "ERR_BUSY") (out-err? rc-busy "ERR_BUSY") (res/ok-p sc-en3)
+                       (fx= (guardstate-quarantine-calls (fsstore-guards st-q2)) 1)
                        (fx= (fsoutcome-kind (car pf-cr)) (FS-OUTCOME-COMMITTED-REPAIR)))
                   "crypto R2: StoreCoordinator lock discipline & zero double quarantine" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 5C (Round-3): os.fs_sync Zero-Leak Tombstones, Strict Delta, Channel/Session Binding & Limits
-;; ---------------------------------------------------------------------------
 
 ;; Helper to check that both os-fs-sync-validate-delta and os-fs-sync-decode-delta reject d with ERR_CORRUPT.
 (def- delta-rejected-p ((d SyncDelta) (prev-seq i64)) -> bool
   (let ((rv (os-fs-sync-validate-delta d prev-seq))
         (rd (os-fs-sync-decode-delta (os-fs-sync-encode-delta d) prev-seq)))
-    (and (res/err-p rv) (s/starts-with (res/err-err rv) "ERR_CORRUPT")
-         (res/err-p rd) (s/starts-with (res/err-err rd) "ERR_CORRUPT"))))
+    (and (err-is? rv "ERR_CORRUPT") (err-is? rd "ERR_CORRUPT"))))
 
 ;; Verify pruned-floor class-2 tombstone hiding, tightened class-2 delete denial, unmapped/future tombstones,
 ;; and strict SyncDelta validation/decoding on unsorted/duplicate arrays and sequence regressions.
 (def- test-os-fs-sync-r3-a () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 41 16) "bs3a"))))
+  (afs* ((:t1 48 41 "bs3a")
          (rc0 (os-fs-create-space st0 1 "sr3a" 1 0 nil t 65536 65536 64 4 8192 4096))
          (mr0 (mint-root (fsoutcome-store rc0) (fsoutcome-val rc0)))
          (st1a (car mr0)) (sid (fsoutcome-val rc0)) (cap1 (cdr mr0))
@@ -1697,9 +1650,7 @@
 ;; Verify channel-bound SyncTransportAuth, session-bound fetch-blob (dedup & zero-oracle),
 ;; 16 MiB byte limit, chunk_size mismatch (ERR_INVAL), and repeat ONESHOT (ERR_ONESHOT).
 (def- test-os-fs-sync-r3-b () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 42 16) "bs3b"))))
+  (afs* ((:t1 48 42 "bs3b")
          (rc0 (os-fs-create-space st0 1 "sr3b" 1 0 nil t 65536 65536 64 4 8192 4096))
          (mr0 (mint-root (fsoutcome-store rc0) (fsoutcome-val rc0)))
          (st1a (car mr0)) (sid (fsoutcome-val rc0)) (cap1 (cdr mr0))
@@ -1749,21 +1700,18 @@
          (ok (chk (and (not (os-fs-outcome-ok-p r-sub)) (s/starts-with (fsoutcome-err r-sub) "ERR_RIGHTS")
                        (not (os-fs-outcome-ok-p r-unb)) (s/starts-with (fsoutcome-err r-unb) "ERR_RIGHTS"))
                   "sync R3: channel-bound SyncTransportAuth rejects substituted manifest & unbound auth" ok))
-         (ok (chk (and (res/err-p rf-dup) (s/starts-with (res/err-err rf-dup) "ERR_RIGHTS")
-                       (res/err-p rf-abs) (res/err-p rf-sec)
+         (ok (chk (and (err-is? rf-dup "ERR_RIGHTS") (res/err-p rf-abs) (res/err-p rf-sec)
                        (equal (res/err-err rf-abs) (res/err-err rf-sec))
                        (s/starts-with (res/err-err rf-abs) "ERR_RIGHTS"))
                   "sync R3: session-bound fetch-blob blocks dedup piggyback & uniform ERR_RIGHTS" ok))
          (ok (chk (and (not (os-fs-outcome-ok-p r-16m)) (s/starts-with (fsoutcome-err r-16m) "ERR_SIZE")
                        (not (os-fs-outcome-ok-p r-cs64)) (s/starts-with (fsoutcome-err r-cs64) "ERR_INVAL"))
                   "sync R3: 16 MiB byte limit (ERR_SIZE) & chunk_size 64 vs 4096 mismatch (ERR_INVAL)" ok))
-         (ok (chk (and (res/ok-p ro1) (res/err-p ro2) (s/starts-with (res/err-err ro2) "ERR_ONESHOT"))
+         (ok (chk (and (res/ok-p ro1) (err-is? ro2 "ERR_ONESHOT"))
                   "sync R3: burned ONESHOT cap returns explicit ERR_ONESHOT on repeat export" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 6C (Round-3): os.fs_compat Non-Shadowing & dom_info + os.fs_query O(N) Top-1
-;; ---------------------------------------------------------------------------
 
 ;; Populate n objects with unsorted labels into Space sid for os.fs_query top-k selection testing.
 (def- mk-query-objs ((st FsStore) (cap i64) (sid i64) (lbls (list str)) (ts i64)) -> FsStore
@@ -1824,18 +1772,12 @@
                   "query R3: limit=1 over multi-object Space returns exact top-1 & offset=2 rows" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3H (Round-3): T1-Enc Mount Scratch <= 32 KiB, Boot SpacePolicy, Prereq & Reclaim Compaction
-;; ---------------------------------------------------------------------------
 
 ;; Verify mount-with-stats peak_scratch_bytes <= 32768, Phase-2 boot SpacePolicy mismatch (ERR_POLICY),
 ;; prereq compaction COMMITTED-REPAIR -> ERR-CLEAN preserving repair_pending, and reclaim post-wipe fail.
 (def- test-crypto-r3-mount-and-lifecycle () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (su (seq-bytes 44 16))
-         (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
-         (ri (cinit be usable su "r3a" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
+  (afs* ((:enc 48 44 "r3a")
          (rc-p (os-fs-create-space st0 1 "pln1" 1 0 nil nil 65536 65536 64 4 2048 4096))
          (st0p (fsoutcome-store rc-p)) (psid (fsoutcome-val rc-p))
          (rc1 (os-fs-crypto-create-space st0p cc0 1 "enc1" 1 0 65536 65536 64 4 2048 4096 (seq-bytes 91 32)))
@@ -1875,9 +1817,7 @@
          (ok t)
          (ok (chk (and ms-ok (fx> peak-b 0) (fx<= peak-b 32768))
                   "crypto R3: mount-with-stats peak_scratch_bytes <= 32768" ok))
-         (ok (chk (and (res/ok-p rm-bp-ok)
-                       (res/err-p rm-bp-own) (s/starts-with (res/err-err rm-bp-own) "ERR_POLICY")
-                       (res/err-p rm-bp-enc) (s/starts-with (res/err-err rm-bp-enc) "ERR_POLICY"))
+         (ok (chk (and (res/ok-p rm-bp-ok) (err-is? rm-bp-own "ERR_POLICY") (err-is? rm-bp-enc "ERR_POLICY"))
                   "crypto R3: Phase-2 SpacePolicy mismatch (owner_dom & enc_mode) fails ERR_POLICY" ok))
          (ok (chk (and (fx= (fsoutcome-kind o-pre) (FS-OUTCOME-ERR-CLEAN))
                        (equal (fsoutcome-err o-pre) "ERR_STATE: repair_pending_prereq_compaction")
@@ -1889,18 +1829,12 @@
                   "crypto R3: reclaim-revoked-space post-wipe compact fail -> COMMITTED-REPAIR & 1 quarantine" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3I (Round-3): Tighten Uniform ERR_RIGHTS, Fork Ceiling Intersection, Enc Log & Migration Readback
-;; ---------------------------------------------------------------------------
 
 ;; Verify tighten-class uniform ERR_RIGHTS on sealed obj with unauthorized cap, fork-space parent ceiling
 ;; intersection with broader cap, encrypted put rejecting non-empty log genesis, and migration AOSK readback.
 (def- test-crypto-r3-guards-and-migrate () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (su (seq-bytes 45 16))
-         (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
-         (ri (cinit be usable su "r3b" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
+  (afs* ((:enc 48 45 "r3b")
          (rc1 (os-fs-crypto-create-space st0 cc0 1 "g1" 1 0 65536 65536 64 4 2048 4096 (seq-bytes 93 32)))
          (st1 (fsoutcome-store (car rc1))) (cc1 (cdr rc1)) (sid1 (fsoutcome-val (car rc1)))
          (cap1 (cap-of st1 1 sid1))
@@ -1934,18 +1868,13 @@
          (rmig-bad (os-fs-crypto-migrate-store-identity st6 cc6 be-corrupt (os-fs-make-sim-media usable)
                      (seq-bytes 96 16) "mig-bad" kek-root (lambda ((s i64)) -> str (seq-bytes (fx+ 70 s) 32)) nil nil))
          (ok t)
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rt-unauth)))
-                       (s/starts-with (fsoutcome-err (car rt-unauth)) "ERR_RIGHTS")
-                       (not (os-fs-outcome-ok-p (car rt-auth)))
-                       (s/starts-with (fsoutcome-err (car rt-auth)) "ERR_RO"))
+         (ok (chk (and (out-err? rt-unauth "ERR_RIGHTS") (out-err? rt-auth "ERR_RO"))
                   "crypto R3: tighten-class returns uniform ERR_RIGHTS on sealed obj with wrong-type cap" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rf2))
                        (fx= (spacestate-root-op-mask csp) 19) (fx= (spacestate-root-type-mask csp) 3)
                        (fx= (spacestate-root-sink-mask csp) 5) (fx= (spacestate-root-max-cls csp) 1))
                   "crypto R3: fork-space-commit intersects with parent persisted root_* even with broader cap" ok))
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rp-log-ne)))
-                       (s/starts-with (fsoutcome-err (car rp-log-ne)) "ERR_ARG")
-                       (os-fs-outcome-ok-p (car rp-log-ok)))
+         (ok (chk (and (out-err? rp-log-ne "ERR_ARG") (os-fs-outcome-ok-p (car rp-log-ok)))
                   "crypto R3: encrypted put rejects non-empty alienfs.kind=log genesis (ERR_ARG)" ok))
          (ok (chk (and (res/err-p rmig-bad)
                        (or (s/starts-with (res/err-err rmig-bad) "ERR_IO")
@@ -1953,9 +1882,7 @@
                   "crypto R3: migration rejects corrupted destination AOSK mirror readback" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 6D (Round-4): os.fs_query Extreme Pagination & os.fs_compat Foreign ONESHOT
-;; ---------------------------------------------------------------------------
 
 ;; Extract obj_id list in order from a list of ObjectMeta rows for query pagination assertions.
 (def- row-oids-loop ((xs (list ObjectMeta)) (acc (list i64))) -> (list i64)
@@ -2035,9 +1962,7 @@
                   "compat R4: foreign caller probing ONESHOT slot gets uniform ERR_RIGHTS (owner gets ERR_ONESHOT)" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 5E (Round-4): os.fs_sync Type-Safe Tombstones, Ledger, Idempotent erm, Channel-ID & Foreign ONESHOT
-;; ---------------------------------------------------------------------------
 
 ;; Drop oid's PolicyFloor on Space sid, setting root sink mask rsink and root_max_cls rmax (other fields kept).
 (def- prune-floor-with ((st FsStore) (sid i64) (oid i64) (rsink i64) (rmax i64)) -> FsStore
@@ -2064,9 +1989,7 @@
 ;; propagates delete after PolicyFloor pruning, repeated erm tombstone is idempotent no-op, channel-bound
 ;; SyncTransportAuth rejects mismatched live-channel-id, and foreign ONESHOT fetch-blob returns ERR_RIGHTS.
 (def- test-os-fs-sync-r4 () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 47 16) "bs4"))))
+  (afs* ((:t1 48 47 "bs4")
          (rc0 (os-fs-create-space st0 1 "sr4" 1 0 nil t 65536 65536 64 4 8192 4096))
          (mr0 (mint-root (fsoutcome-store rc0) (fsoutcome-val rc0)))
          (st1a (car mr0)) (sid (fsoutcome-val rc0)) (cap1 (cdr mr0))
@@ -2134,7 +2057,7 @@
                        (res/ok-p rexp-led) (fx= (len dels-led) 0)
                        (res/ok-p rexp-nol) (fx= (len dels-nol) 0))
                   "sync R4: retained-floor delete propagates via ledger; pruned-floor tombstone is suppressed" ok))
-         (ok (chk (and (res/err-p rf-fgn) (s/starts-with (res/err-err rf-fgn) "ERR_RIGHTS"))
+         (ok (chk (err-is? rf-fgn "ERR_RIGHTS")
                   "sync R4: foreign caller on ONESHOT fetch-blob gets ERR_RIGHTS (not ERR_ONESHOT)" ok))
          (ok (chk (and (fx= (synctransportauth-channel-id tok-101) 101)
                        (not (os-fs-outcome-ok-p r-ch-bad)) (s/starts-with (fsoutcome-err r-ch-bad) "ERR_RIGHTS")
@@ -2147,9 +2070,7 @@
                   "sync R4: repeated erm tombstone idempotent no-op, never-mapped fails ERR_NOT_FOUND, peers ok" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3J (Round-4): Migration Boot-Grants, provision-sealed Type-Bit, WIPED Quota & Rekey Preflight/Step-3
-;; ---------------------------------------------------------------------------
 
 ;; Check whether any active cap for sid in cap-table carries WRITE (2) or DELETE (4) rights.
 (def- has-write-or-del-cap-p ((ks (list i64)) (ct (map i64 acc/CapRecord)) (sid i64)) -> bool
@@ -2178,11 +2099,7 @@
 ;; Verify migration READ-only boot-grant preservation, provision-sealed multi-bit type-bit rejection,
 ;; live+WIPED max_spaces enforcement with 0 burned IDs, and rekey Step-0 2x preflight + Step-3 media CID check.
 (def- test-crypto-r4-migrate-provision-quota-rekey () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (su (seq-bytes 48 16))
-         (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
-         (ri (cinit be usable su "r4a" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
+  (afs* ((:enc 48 48 "r4a")
          ;; 1. Migration with plaintext boot Space + READ-only boot-grant does NOT remint WRITE/DELETE root cap
          (rc-p (os-fs-create-space st0 1 "boot-pln" 1 0 nil nil 65536 65536 64 4 1024 4096))
          (st1 (fsoutcome-store rc-p)) (psid (fsoutcome-val rc-p))
@@ -2235,21 +2152,16 @@
                        (not (has-write-or-del-cap-p (map-keys ct-mig) ct-mig psid)))
                   "crypto R4: migrate with READ-only boot-grant does not remint WRITE/DELETE root cap" ok))
          (ok (chk (and (os-fs-valid-type-bit-p 1) (not (os-fs-valid-type-bit-p 3)) (not (os-fs-valid-type-bit-p 0))
-                       (fx= (fsoutcome-kind (car rps-bad)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rps-bad)) "ERR_KIND")
+                       (clean-err? rps-bad "ERR_KIND")
                        (fx= (spacestate-next-obj-id (get (fsstore-spaces (fsoutcome-store (car rps-bad))) esid)) 1))
                   "crypto R4: provision-sealed rejects online encrypted Space cleanly with ERR_KIND before publish" ok))
-         (ok (chk (and (os-fs-outcome-ok-p (car rwip))
-                       (fx= (fsoutcome-kind (car r-cr-lim)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car r-cr-lim)) "ERR_LIMIT")
+         (ok (chk (and (os-fs-outcome-ok-p (car rwip)) (clean-err? r-cr-lim "ERR_LIMIT")
                        (fx= (keyslottable-table-gen (cryptocontext-key-table (cdr r-cr-lim))) tgen-pre)
                        (fx= (keyslottable-alloc-hwm-space-id (cryptocontext-key-table (cdr r-cr-lim))) hwm-pre)
-                       (fx= (fsoutcome-kind (car r-fk-lim)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car r-fk-lim)) "ERR_LIMIT")
+                       (clean-err? r-fk-lim "ERR_LIMIT")
                        (fx= (keyslottable-table-gen (cryptocontext-key-table (cdr r-fk-lim))) tgen-pre))
                   "crypto R4: create & fork charge WIPED slots against max_spaces & leave table_gen/hwm untouched" ok))
-         (ok (chk (and (fx= (fsoutcome-kind (car rrk-sm)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rrk-sm)) "ERR_LIMIT")
+         (ok (chk (and (clean-err? rrk-sm "ERR_LIMIT")
                        (fx= (keyslottable-table-gen (cryptocontext-key-table (cdr rrk-sm))) tgen-sm))
                   "crypto R4: rekey Step-0 2x footprint preflight fails ERR_LIMIT cleanly before STAGED_REKEY" ok))
          (ok (chk (and (fx= (fsoutcome-kind (car rrk-cb)) (FS-OUTCOME-COMMITTED-REPAIR))
@@ -2260,18 +2172,12 @@
                   "crypto R4: rekey Step-3 catches corrupted media CID before retiring old ACTIVE DEK" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 3K (Round-4): wipe-dek Zero-Oracle & Clean Pre-Drain, Encrypted Log E2E & Multi-Commit Scratch
-;; ---------------------------------------------------------------------------
 
 ;; Verify wipe-dek uniform ERR_RIGHTS on sealed Space & pre-drain stream preservation on Step-1 not-issued,
 ;; encrypted append-only log append/flush/read-range/remount/auth, and multi-commit mount scratch accounting.
 (def- test-crypto-r4-wipe-log-and-mount-scratch () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (su (seq-bytes 51 16))
-         (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
-         (ri (cinit be usable su "r4k" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
+  (afs* ((:enc 48 51 "r4k")
          ;; 1. wipe-dek: unauthorized caller on sealed Space gets uniform ERR_RIGHTS (not ERR_RO)
          (rc1 (os-fs-crypto-create-space st0 cc0 1 "s-seal" 1 0 65536 65536 64 4 2048 4096 (seq-bytes 140 32)))
          (st1 (fsoutcome-store (car rc1))) (cc1 (cdr rc1)) (sid1 (fsoutcome-val (car rc1)))
@@ -2324,38 +2230,29 @@
          (_ (print (cat "[INFO] T1-Enc multi-commit mount peak_scratch_bytes: 1-commit=" (str pk1)
                         "B -> multi-commit=" (str pk2) "B (limit=32768B)")))
          (ok t)
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rw-unauth)))
-                       (s/starts-with (fsoutcome-err (car rw-unauth)) "ERR_RIGHTS")
-                       (not (os-fs-outcome-ok-p (car rw-auth)))
-                       (s/starts-with (fsoutcome-err (car rw-auth)) "ERR_RO"))
+         (ok (chk (and (out-err? rw-unauth "ERR_RIGHTS") (out-err? rw-auth "ERR_RO"))
                   "crypto R4: wipe-dek unauthorized on sealed Space returns uniform ERR_RIGHTS (auth gets ERR_RO)" ok))
          (ok (chk (and (fx= (fsoutcome-kind (car rw-ni)) (FS-OUTCOME-ERR-CLEAN))
                        (has (fsstore-streams st-ni-post) strm-id)
                        (has (fsstore-pinned-views st-ni-post) strm-id))
                   "crypto R4: wipe-dek Step-1 Mirror-B not-issued returns pre-drain st with live stream/view intact" ok))
-         (ok (chk (and (os-fs-outcome-ok-p (car ra1)) (os-fs-outcome-ok-p (car ra2))
-                       (os-fs-outcome-ok-p (car rfl))
-                       (res/ok-p rr-s1) (equal (res/ok-val rr-s1) exp1)
-                       (res/ok-p rr-s2) (equal (res/ok-val rr-s2) exp2)
-                       (res/ok-p rr-rem) (equal (res/ok-val rr-rem) (cat exp1 exp2))
-                       (res/err-p rr-unauth) (s/starts-with (res/err-err rr-unauth) "ERR_RIGHTS"))
+         (ok (chk (and (os-fs-outcome-ok-p (car ra1)) (os-fs-outcome-ok-p (car ra2)) (os-fs-outcome-ok-p (car rfl))
+                       (ok-is? rr-s1 exp1) (ok-is? rr-s2 exp2) (ok-is? rr-rem (cat exp1 exp2))
+                       (err-is? rr-unauth "ERR_RIGHTS"))
                   "crypto R4: encrypted log append/flush/read-range/remount & unauthorized ERR_RIGHTS" ok))
          (ok (chk (and (os-fs-outcome-ok-p (at ms1 0)) (os-fs-outcome-ok-p (at ms2 0))
                        (fx>= pk2 pk1) (fx<= pk2 32768))
                   "crypto R4: mount-with-stats accounts for multi-commit suffix & stays bounded <= 32768B" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 7 (Round-5): os.fs_compat CAS Create + os.fs_sync UI-Sink, Ledger, Class-0 & Type-Bit
-;; ---------------------------------------------------------------------------
 
 ;; Verify compat create expected_rev=7 ERR_CAS (no store mutation) and sync R5 fixes:
 ;; UI-only sink=2 blocked from export/fetch/mint, cross-Space ledger ERR_RIGHTS, empty-ledger
 ;; tombstone suppression, pruned-floor class-0 vs class-1 tombstone gating, cls=2/type-bit=3
 ;; ERR_CORRUPT, and mapped object type-bit change (TEXT -> PHOTO) ERR_INVAL.
 (def- test-os-fs-compat-sync-r5 () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 48)
          ;; 1. os.fs_compat: create=true with expected_rev=7 fails ERR_CAS without mutating store; rev=0 succeeds
          (vs0 (res/ok-val (os-fs-compat-make-volatile-store (FS-TIER-T1) eb 16 usable (seq-bytes 60 16) "r5c")))
          (cst0 (setup-domains (volatilecompatstore-store vs0)))
@@ -2427,11 +2324,11 @@
                                                                     (fsoutcome-val crc))))) 0)
                        (at rw-ok 1) (fx= (at rw-ok 2) 1))
                   "compat R5: create=true expected_rev=7 fails ERR_CAS without mutation; expected_rev=0 succeeds" ok))
-         (ok (chk (and (res/err-p rmint-ui) (s/starts-with (res/err-err rmint-ui) "ERR_RIGHTS")
+         (ok (chk (and (err-is? rmint-ui "ERR_RIGHTS")
                        (res/ok-p rexp-ui) (fx= (len (syncmanifest-entries (syncexportsession-manifest sess-ui))) 0)
-                       (res/err-p rfet-ui) (s/starts-with (res/err-err rfet-ui) "ERR_RIGHTS"))
+                       (err-is? rfet-ui "ERR_RIGHTS"))
                   "sync R5: UI-only sink=2 cannot mint export cap, export entry, or fetch raw bytes" ok))
-         (ok (chk (and (res/err-p rexp-xsp) (s/starts-with (res/err-err rexp-xsp) "ERR_RIGHTS")
+         (ok (chk (and (err-is? rexp-xsp "ERR_RIGHTS")
                        (res/ok-p rexp-empty) (fx= (len (syncmanifest-deletes (syncexportsession-manifest (cdr (res/ok-val rexp-empty))))) 0))
                   "sync R5: cross-Space ledger rejected ERR_RIGHTS & empty ledger emits 0 tombstones" ok))
          (ok (chk (and (res/ok-p rexp-c0r) (fx= (len (syncmanifest-deletes (syncexportsession-manifest (cdr (res/ok-val rexp-c0r))))) 0)
@@ -2447,10 +2344,8 @@
                   "sync R5: manifest rejects cls=2 & type-bit=3 (ERR_CORRUPT) & type-bit mutation (ERR_INVAL)" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 8 (Round-5): os.fs_crypto Log Read-Range HWM/Bounds, Auth, Counter Monotonicity,
 ;;                    Incremental Hot-Tail Append & Promoted Rightmost Subtree
-;; ---------------------------------------------------------------------------
 
 ;; Copy FsStore st replacing only its backend (be2) and nor-dirty-tail flag (tail).
 (def- store-with-be-tail ((st FsStore) (be2 FsBackend) (tail bool)) -> FsStore
@@ -2482,8 +2377,7 @@
 ;; Verify log-read-range HWM/sinks merge + ONESHOT + length<=cs/overflow, enc-log-write-auth ONESHOT/sealed,
 ;; enc_counter monotonicity across Step-0 compaction, hot-tail leaf CID preservation & 65-leaf promoted subtree.
 (def- test-crypto-r5-log-and-counter () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 62 16) "r5a" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          ;; Create 3 encrypted Spaces (s1 uses cs=64 for hot-tail & 65-leaf promoted subtree; s2, s3 for compaction)
@@ -2551,27 +2445,21 @@
                        (os-fs-outcome-ok-p (car rfk)) (fx>= ctr-post-fk (fx+ ctr-pre-fk 5)))
                   "crypto R5: enc_counter advances strictly past Step-0 compaction on create-space & fork-space" ok))
          (ok (chk (and (res/ok-p (cdr rr-hwm)) (fx= (acc/domainstate-hwm-cls dom5) 2)
-                       (fx= (acc/domainstate-sinks-ceil dom5) 5)
-                       (not (os-fs-outcome-ok-p (car rw-c0))) (s/starts-with (fsoutcome-err (car rw-c0)) "ERR_RIGHTS"))
+                       (fx= (acc/domainstate-sinks-ceil dom5) 5) (out-err? rw-c0 "ERR_RIGHTS"))
                   "crypto R5: log-read-range merges HWM/sinks & blocks subsequent conf_cls=0 write" ok))
-         (ok (chk (and (res/err-p (cdr rr-os)) (s/starts-with (res/err-err (cdr rr-os)) "ERR_ONESHOT")
-                       (res/err-p (cdr rr-gt)) (s/starts-with (res/err-err (cdr rr-gt)) "ERR_ARG")
-                       (res/err-p (cdr rr-ovf)) (s/starts-with (res/err-err (cdr rr-ovf)) "ERR_ARG"))
+         (ok (chk (and (err-is? (cdr rr-os) "ERR_ONESHOT") (err-is? (cdr rr-gt) "ERR_ARG")
+                       (err-is? (cdr rr-ovf) "ERR_ARG"))
                   "crypto R5: log-read-range rejects ONESHOT & enforces 0<=length<=cs without overflow" ok))
-         (ok (chk (and (not (os-fs-outcome-ok-p (car rwa-os))) (s/starts-with (fsoutcome-err (car rwa-os)) "ERR_ONESHOT")
-                       (not (os-fs-outcome-ok-p (car rwa-ro))) (s/starts-with (fsoutcome-err (car rwa-ro)) "ERR_RO"))
+         (ok (chk (and (out-err? rwa-os "ERR_ONESHOT") (out-err? rwa-ro "ERR_RO"))
                   "crypto R5: enc-log-write-auth returns ERR_ONESHOT for owner ONESHOT & ERR_RO for sealed log" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rht3)) (equal leaf0-pre leaf0-post) (not (equal root-ht2 root-ht3)))
                   "crypto R5: incremental hot-tail encrypted log append preserves prior full leaf CID verbatim" ok))
-         (ok (chk (and (res/ok-p rd-last) (equal (res/ok-val rd-last) "LAST-PROMOTED-LEAF!")
-                       (res/ok-p rd-strad) (equal (res/ok-val rd-strad) (sub big-pt 4090 4102)))
+         (ok (chk (and (ok-is? rd-last "LAST-PROMOTED-LEAF!") (ok-is? rd-strad (sub big-pt 4090 4102)))
                   "crypto R5: decrypt-blob-range accurately reads 65-leaf promoted rightmost subtree & straddle" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 9 (Round-5): Streaming O(1) Mount Scratch + Bad-Tag, retired_ids 127 vs 128,
 ;;                    and Rekey Step-0 Aligned Byte Footprint Rejection
-;; ---------------------------------------------------------------------------
 
 ;; Build a retired_ids list of length n starting at 100.
 (def- mk-retired-n ((n i64) (i i64) (acc (list i64))) -> (list i64)
@@ -2591,8 +2479,7 @@
 ;; Verify streaming Phase-2 global-order O(1) mount scratch (>32 KiB raw suffix, peak<=32768B) + bad-tag,
 ;; retired_ids 127 admitted vs 128 rejected, and rekey Step-0 aligned byte footprint rejection before AOSK write.
 (def- test-crypto-r5-stream-retired-rekey () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 63 16) "r5b" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          ;; 1. Streaming Phase-2 global-order replay & O(1) mount scratch over 24 mixed commits (>32 KiB suffix)
@@ -2662,13 +2549,9 @@
          (ok (chk (and (not (os-fs-outcome-ok-p (at ms-bad 0)))
                        (s/starts-with (fsoutcome-err (at ms-bad 0)) "ERR_CORRUPT"))
                   "crypto R5: streaming Phase-2 replay rejects tampered AEAD tag with ERR_CORRUPT" ok))
-         (ok (chk (and (os-fs-outcome-ok-p (car r-cr127))
-                       (fx= (fsoutcome-kind (car r-cr128)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car r-cr128)) "ERR_LIMIT"))
+         (ok (chk (and (os-fs-outcome-ok-p (car r-cr127)) (clean-err? r-cr128 "ERR_LIMIT"))
                   "crypto R5: retired_ids boundary admits 127 & rejects 128 with ERR_LIMIT" ok))
-         (ok (chk (and (not plan-ok)
-                       (fx= (fsoutcome-kind (car rrk-ovr)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rrk-ovr)) "ERR_QUOTA")
+         (ok (chk (and (not plan-ok) (clean-err? rrk-ovr "ERR_QUOTA")
                        (fx= (keyslottable-table-gen (cryptocontext-key-table (cdr rrk-ovr))) tgen-rk))
                   "crypto R5: plan-rekey-compact-ok rejects over-capacity rekey cleanly before AOSK mutation" ok)))
     ok))
@@ -2677,16 +2560,12 @@
 (def- prune-space-floor-rmax ((st FsStore) (sid i64) (oid i64) (rmax i64)) -> FsStore
   (prune-floor-with st sid oid (spacestate-root-sink-mask (get (fsstore-spaces st) sid)) rmax))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 10 (Round-6): os.fs_sync Sink-Bound Tokens, ACK Ledger, Tightening & Zero-Oracle
-;; ---------------------------------------------------------------------------
 
 ;; Verify R6 sync fixes: token sink validation, fetch-blob live-channel/HWM/LOCAL-on-NET checks,
 ;; dropped-manifest ACK ledger safety, root_max_cls=2 tightening safety, and foreign cap uniform ERR_RIGHTS.
 (def- test-os-fs-sync-r6 () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 70 16) "r6s"))))
+  (afs* ((:t1 48 70 "r6s")
          (rc0 (os-fs-create-space st0 1 "r6-sp" 1 0 nil t 65536 65536 64 4 8192 4096))
          (mr0 (mint-root (fsoutcome-store rc0) (fsoutcome-val rc0)))
          (sid (fsoutcome-val rc0)) (cap1 (cdr mr0))
@@ -2748,39 +2627,32 @@
          (st-rev (fsoutcome-store (os-fs-revoke-space st1 cap1 1 1931 sid)))
          (rfgn-rev (os-fs-sync-mint-cap st-rev ta-net cap1 5 1932 10 sid t nil 33 16))
          (ok t)
-         (ok (chk (and (res/err-p rtok-ui) (s/starts-with (res/err-err rtok-ui) "ERR_ARG")
-                       (res/err-p rtok-mb) (s/starts-with (res/err-err rtok-mb) "ERR_ARG")
-                       (res/err-p rauth-ui) (res/err-p rauth-mb))
+         (ok (chk (and (err-is? rtok-ui "ERR_ARG") (err-is? rtok-mb "ERR_ARG") (res/err-p rauth-ui) (res/err-p rauth-mb))
                   "sync R6: mint-transport-token/auth reject SINK-UI (2) & multi-bit masks" ok))
-         (ok (chk (and (res/err-p rf-ch) (s/starts-with (res/err-err rf-ch) "ERR_RIGHTS")
-                       (res/ok-p rf-ok) (fx= (acc/domainstate-hwm-cls (get (fsstore-domains st2) 1)) 0)
+         (ok (chk (and (err-is? rf-ch "ERR_RIGHTS") (res/ok-p rf-ok)
+                       (fx= (acc/domainstate-hwm-cls (get (fsstore-domains st2) 1)) 0)
                        (fx= (acc/domainstate-hwm-cls (get (fsstore-domains (car (res/ok-val rf-ok))) 1)) 1)
                        (fx= (len (syncmanifest-entries (syncexportsession-manifest sess))) 1)
-                       (res/err-p rf-loc) (s/starts-with (res/err-err rf-loc) "ERR_RIGHTS")
-                       (res/err-p rf-loc2) (s/starts-with (res/err-err rf-loc2) "ERR_STALE"))
+                       (err-is? rf-loc "ERR_RIGHTS") (err-is? rf-loc2 "ERR_STALE"))
                   "sync R6: fetch-blob rejects wrong channel, merges HWM & blocks LOCAL-only on SINK-NET" ok))
          (ok (chk (and (res/ok-p rexp-drop)
                        (fx= (len (syncmanifest-deletes (syncexportsession-manifest (cdr (res/ok-val rexp-drop))))) 0)
-                       (res/err-p rack-bad) (s/starts-with (res/err-err rack-bad) "ERR_RIGHTS")
+                       (err-is? rack-bad "ERR_RIGHTS")
                        (fx= (len dels-a2) 1) (fx= (syncdeletetombstone-remote-obj-id (car dels-a2)) oid-ack))
                   "sync R6: dropped manifest leaves ledger unchanged; ack-export advances cleanly" ok))
          (ok (chk (and (res/ok-p rexp-t2) (fx= (len dels-t2) 0))
                   "sync R6: cls=0->cls=2 tightened & pruned object in root_max_cls=2 Space leaks 0 tombstones" ok))
-         (ok (chk (and (res/err-p rfgn-enc) (s/starts-with (res/err-err rfgn-enc) "ERR_RIGHTS")
-                       (res/err-p rfgn-rev) (s/starts-with (res/err-err rfgn-rev) "ERR_RIGHTS"))
+         (ok (chk (and (err-is? rfgn-enc "ERR_RIGHTS") (err-is? rfgn-rev "ERR_RIGHTS"))
                   "sync R6: foreign cap on encrypted or revoked Space receives uniform ERR_RIGHTS" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 11 (Round-6): os.fs_crypto AEAD Auth Bypass, Mixed-Store Preservation & PolicyFloor Pruning
-;; ---------------------------------------------------------------------------
 
 ;; Verify R6 crypto fixes: unencrypted 2:COMMIT & 6:SNAP_OP targeting encrypted Space rejected ERR_CORRUPT,
 ;; mixed-store plaintext Space preserves sync_enabled/peers/ERASE_OBJ across checkpoint+remount,
 ;; and PolicyFloor pruning in Phase-2 replay matches live admission.
 (def- test-crypto-r6-aead-mixed-floor () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 73 16) "r6m" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          ;; 1. Mixed-store setup: plaintext Space 1 (sync enabled + peer mapping) + encrypted Space 2
@@ -2869,16 +2741,12 @@
          (stf-live (fsoutcome-store (car pf-ds)))
          (rm-pf (res/ok-val (cmnt be (fsstore-media stf-live) (fsstore-boot-id stf-live) "r6-pf" kek-root)))
          (ok t)
-         (ok (chk (and (res/err-p rm-u2) (s/starts-with (res/err-err rm-u2) "ERR_CORRUPT")
-                       (res/err-p rm-u6) (s/starts-with (res/err-err rm-u6) "ERR_CORRUPT"))
+         (ok (chk (and (err-is? rm-u2 "ERR_CORRUPT") (err-is? rm-u6 "ERR_CORRUPT"))
                   "crypto R6: unencrypted 2:COMMIT & 6:SNAP_OP targeting encrypted Space rejected ERR_CORRUPT" ok))
          (ok (chk (and (not (spacestate-encrypted sp1-m)) (spacestate-sync-enabled sp1-m)
                        (has (spacestate-sync-peers sp1-m) (os-fs-sync-peer-key 10 7))
-                       (fx= (os-fs-obj-erased-bit sp1-m poid1) 1)
-                       (res/ok-p rd-p2) (equal (res/ok-val rd-p2) "plain-v2")
-                       (spacestate-encrypted sp2-m)
-                       (res/ok-p rd-e1) (equal (res/ok-val rd-e1) "enc-v1")
-                       (res/ok-p rd-e2) (equal (res/ok-val rd-e2) "enc-v2"))
+                       (fx= (os-fs-obj-erased-bit sp1-m poid1) 1) (ok-is? rd-p2 "plain-v2") (spacestate-encrypted sp2-m)
+                       (ok-is? rd-e1 "enc-v1") (ok-is? rd-e2 "enc-v2"))
                   "crypto R6: mixed-store plaintext Space preserves sync/peers/ERASE_OBJ & encrypted Space across remount" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car pf-ds))
                        (not (has (spacestate-policy-floors (get (fsstore-spaces stf-live) fsid)) foid))
@@ -2886,15 +2754,12 @@
                   "crypto R6: PolicyFloor pruning in Phase-2 replay matches live admission" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 12 (Round-6): os.fs_crypto Buffered Hot-Tail Group-Commit, Attr-Only Log & Dedup Rekey
-;; ---------------------------------------------------------------------------
 
 ;; Verify R6 crypto fixes: 3 small log-appends buffer in hot-tails (readable with HWM merge) and commit
 ;; in 1 flush surviving remount, tag-only alienfs.kind=log is NOT a log, and node-level dedup rekey.
 (def- test-crypto-r6-hottail-attr-rekey () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 77 16) "r6h" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          ;; 1. Buffered hot-tail group-commit (cs=4096): 3 small appends stay buffered, 1 flush commits all 3
@@ -2947,30 +2812,22 @@
          (l0-live (first-child-cid st-post (objectmeta-cid (get (spacestate-entries sp-post) doid))))
          (l0-snap (first-child-cid st-post (objectmeta-cid (get (snapshotrecord-entries (get (spacestate-snapshots sp-post) snid2)) doid))))
          (ok t)
-         (ok (chk (and (fx= gen-buf gen0) (fx> (cryptocontext-hot-tail-bytes cc-buf) 0)
-                       (res/ok-p (cdr rr-buf)) (equal (res/ok-val (cdr rr-buf)) exp-all)
+         (ok (chk (and (fx= gen-buf gen0) (fx> (cryptocontext-hot-tail-bytes cc-buf) 0) (ok-is? (cdr rr-buf) exp-all)
                        (fx= (acc/domainstate-hwm-cls (get (fsstore-domains (car rr-buf)) 5)) 1)
                        (os-fs-outcome-ok-p (car rfl)) (fx= gen-fl (fx+ gen0 1))
-                       (fx= (cryptocontext-hot-tail-bytes cc-fl) 0)
-                       (res/ok-p rr-rm) (equal (res/ok-val rr-rm) exp-all))
+                       (fx= (cryptocontext-hot-tail-bytes cc-fl) 0) (ok-is? rr-rm exp-all))
                   "crypto R6: 3 small log-appends buffer in hot-tails, read w/ HWM merge, commit in 1 flush & survive remount" ok))
-         (ok (chk (and (not tag-is-log) attr-is-log (os-fs-outcome-ok-p (car rtag-put))
-                       (not (os-fs-outcome-ok-p (car rtag-app)))
-                       (s/starts-with (fsoutcome-err (car rtag-app)) "ERR_KIND"))
+         (ok (chk (and (not tag-is-log) attr-is-log (os-fs-outcome-ok-p (car rtag-put)) (out-err? rtag-app "ERR_KIND"))
                   "crypto R6: tag-only alienfs.kind=log is NOT treated as append-only log" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rrk)) (not (equal l0-pre l0-live)) (equal l0-live l0-snap))
                   "crypto R6: node-level dedup rekey re-encrypts shared leaf 0 ONCE across live log & snapshot" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 13 (Round-7): os.fs_sync Proposal-Bound SyncAckProof & Tombstone Sink-Tightening
-;; ---------------------------------------------------------------------------
 
 ;; Verify R7-1 (proposal-bound SyncAckProof) and R7-2 (pruned-floor sink-tightening & retained-floor provenance).
 (def- test-os-fs-sync-r7-ack-tombstone () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 81 16) "r7s1"))))
+  (afs* ((:t1 64 81 "r7s1")
          ;; Space owned by dom 5 with sync_ceiling=true so dom 1 does initial export and dom 5 does post-erase export
          (rc (os-fs-create-space st0 1 "r7-sync" 5 0 nil t 65536 65536 64 4 4096 4096))
          (sid (fsoutcome-val rc)) (mr (mint-root (fsoutcome-store rc) sid))
@@ -3035,12 +2892,10 @@
          (syc-ph (res/ok-val (os-fs-sync-mint-cap (car d-ph) ta-net (cdr d-ph) 1 3021 10 sid t nil 1 16)))
          (rexp-ph (os-fs-sync-export-manifest (car d-ph) ta-net syc-ph 1 3022 led-n1))
          (ok t)
-         (ok (chk (and (res/err-p rmint-bad-ch) (s/starts-with (res/err-err rmint-bad-ch) "ERR_RIGHTS")
-                       (res/err-p rmint-bad-dig) (s/starts-with (res/err-err rmint-bad-dig) "ERR_RIGHTS")
-                       (res/err-p rack-replay) (s/starts-with (res/err-err rack-replay) "ERR_RIGHTS")
-                       (res/err-p rack-ch) (res/err-p rack-sink)
-                       (fx= (len (map-keys (syncoutboundledger-exported-objs led0))) 0)
-                       (res/ok-p rack-ok) (has (syncoutboundledger-exported-objs led1) oid1)
+         (ok (chk (and (err-is? rmint-bad-ch "ERR_RIGHTS") (err-is? rmint-bad-dig "ERR_RIGHTS")
+                       (err-is? rack-replay "ERR_RIGHTS") (res/err-p rack-ch) (res/err-p rack-sink)
+                       (fx= (len (map-keys (syncoutboundledger-exported-objs led0))) 0) (res/ok-p rack-ok)
+                       (has (syncoutboundledger-exported-objs led1) oid1)
                        (not (has (syncoutboundledger-exported-objs led1) oid2)))
                   "sync R7-1: proposal-bound SyncAckProof blocks bad channel/digest/replay/sink & advances cleanly" ok))
          (ok (chk (and (res/ok-p rexp-d5) (fx= (len dels-d5) 1)
@@ -3055,9 +2910,7 @@
                   "sync R7-2: pruned-floor root_max_cls>1 and cap type_mask mismatch withhold tombstone" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 14 (Round-7): os.fs_sync Cap Lifecycle Before ERR_REVOKED/ERR_KIND & Sink Allowlist
-;; ---------------------------------------------------------------------------
 
 ;; Prepare 4 invalid lifecycle caps (expired, revoked-ancestor, wrong-boot-id, burned-ONESHOT) on a live Space.
 (def- prep-lifecycle-caps ((st FsStore) (root-slot i64) (sid i64)) -> (vec any)
@@ -3088,17 +2941,16 @@
          (r-anc (os-fs-sync-mint-cap st ta anc-slot 1 3106 10 sid t nil 33 sink))
          (r-bid (os-fs-sync-mint-cap st ta bad-boot-slot 1 3106 10 sid t nil 33 sink))
          (r-os (os-fs-sync-mint-cap st ta os-slot 1 3106 10 sid t nil 33 sink)))
-    (and (res/err-p r-dom) (s/starts-with (res/err-err r-dom) "ERR_RIGHTS")
-         (res/err-p r-exp) (s/starts-with (res/err-err r-exp) "ERR_RIGHTS")
-         (res/err-p r-anc) (s/starts-with (res/err-err r-anc) "ERR_RIGHTS")
-         (res/err-p r-bid) (s/starts-with (res/err-err r-bid) "ERR_RIGHTS")
+    (and (err-is? r-dom "ERR_RIGHTS")
+         (err-is? r-exp "ERR_RIGHTS")
+         (err-is? r-anc "ERR_RIGHTS")
+         (err-is? r-bid "ERR_RIGHTS")
          (res/err-p r-os) (or (s/starts-with (res/err-err r-os) "ERR_ONESHOT")
                               (s/starts-with (res/err-err r-os) "ERR_RIGHTS")))))
 
 ;; Verify R7-3 (full cap lifecycle before ERR_REVOKED/ERR_KIND) and R7-4 (sync sink allowlist).
 (def- test-os-fs-sync-r7-lifecycle-sink () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ei (cinit be usable (seq-bytes 82 16) "r7s2" kek-root))
          (st0 (setup-domains (car ei))) (cc0 (cdr ei))
@@ -3133,7 +2985,7 @@
          (r-s8 (os-fs-sync-mint-cap ste ta8 pcap 1 3110 10 psid t nil 33 8))
          (r-s16 (os-fs-sync-mint-cap ste ta16 pcap 1 3110 10 psid t nil 33 16))
          (ok t)
-         (ok (chk (and enc-life-ok (res/err-p r-enc-live) (s/starts-with (res/err-err r-enc-live) "ERR_KIND")
+         (ok (chk (and enc-life-ok (err-is? r-enc-live "ERR_KIND")
                        rev-life-ok (res/err-p r-rev-live) (not (s/starts-with (res/err-err r-rev-live) "ERR_KIND")))
                   "sync R7-3: full cap lifecycle checked before ERR_REVOKED/ERR_KIND (zero oracle)" ok))
          (ok (chk (and (res/err-p r-s2) (res/err-p r-s4) (res/err-p r-s32) (res/err-p r-s9)
@@ -3141,15 +2993,12 @@
                   "sync R7-4: os-fs-sync-mint-cap rejects sinks 2/4/32/9 and accepts only 1/8/16" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 15 (Round-7): os.fs_crypto Hot-Tail Authority, Snapshot/Rekey & CID-Pinning Isolation
-;; ---------------------------------------------------------------------------
 
 ;; Verify R7-5 (part 1): hot-tail authority revalidation (expired lease, revoked cap/ancestor, dom-gen bump,
 ;; rev advance), snapshot isolation, rekey isolation, and CID-pinned read exclusion of buffered hot tails.
 (def- test-crypto-r7-hottail-auth-isol () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 84 16) "r7c1" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          (rc (os-fs-crypto-create-space st0 cc0 1 "ht-r7" 1 0 65536 65536 64 4 2048 4096 (seq-bytes 85 32)))
@@ -3214,31 +3063,22 @@
          (rrk (os-fs-crypto-rekey-space (fsoutcome-store (car rsn)) (cdr rsn) cap1 1 3236 sid (seq-bytes 86 32)))
          (rr-rk (cdr (os-fs-crypto-log-read-range (fsoutcome-store (car rrk)) (cdr rrk) cap1 1 3237 sid loid 0 64)))
          (ok t)
-         (ok (chk (and (res/ok-p rr-live) (equal (res/ok-val rr-live) (cat (u32-le-bytes 7) "hot-exp"))
-                       (res/ok-p rr-exp) (equal (res/ok-val rr-exp) "")
-                       (not (os-fs-outcome-ok-p (car rfl-exp))) (s/starts-with (fsoutcome-err (car rfl-exp)) "ERR_RIGHTS")
-                       (res/ok-p rr-rv) (equal (res/ok-val rr-rv) "") (fx= sz-rv 0)
-                       (res/ok-p rr-anc) (equal (res/ok-val rr-anc) "")
-                       (res/ok-p rr-dg) (equal (res/ok-val rr-dg) "")
-                       (res/ok-p rr-adv) (equal (res/ok-val rr-adv) ""))
+         (ok (chk (and (ok-is? rr-live (cat (u32-le-bytes 7) "hot-exp")) (ok-is? rr-exp "")
+                       (out-err? rfl-exp "ERR_RIGHTS") (ok-is? rr-rv "") (fx= sz-rv 0) (ok-is? rr-anc "")
+                       (ok-is? rr-dg "") (ok-is? rr-adv ""))
                   "crypto R7-5a: hot tail invalidated on lease expiry, cap/ancestor revoke, dom-gen bump & rev advance" ok))
-         (ok (chk (and (os-fs-outcome-ok-p (car rsn)) (fx= sn-sz (len exp-d1))
-                       (res/ok-p rr-pin-log) (equal (res/ok-val rr-pin-log) exp-d1)
-                       (res/ok-p rr-pin-rd) (equal (res/ok-val rr-pin-rd) exp-d1)
-                       (os-fs-outcome-ok-p (car rrk)) (fx= (os-fs-crypto-space-hot-bytes (cdr rrk) sid) 0)
-                       (res/ok-p rr-rk) (equal (res/ok-val rr-rk) exp-d1))
+         (ok (chk (and (os-fs-outcome-ok-p (car rsn)) (fx= sn-sz (len exp-d1)) (ok-is? rr-pin-log exp-d1)
+                       (ok-is? rr-pin-rd exp-d1) (os-fs-outcome-ok-p (car rrk))
+                       (fx= (os-fs-crypto-space-hot-bytes (cdr rrk) sid) 0) (ok-is? rr-rk exp-d1))
                   "crypto R7-5b: snapshot, CID-pinned reads & rekey isolate durable state from buffered hot tails" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 16 (Round-7): Shared Per-Space Hot Quota, Atomic Label Swap Replay & Single Flush
-;; ---------------------------------------------------------------------------
 
 ;; Verify R7-5 (part 2: shared per-Space byte quota across 2+ logs + regular put) and
 ;; R7-6 (atomic label swap replay on mixed store + no double flush on os-fs-crypto-log-flush).
 (def- test-crypto-r7-quota-label-flush () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 87 16) "r7c2" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          ;; 1. Shared per-Space byte quota (max_bytes=256) across 2 log objects + regular encrypted put
@@ -3302,11 +3142,8 @@
          (rfl-empty (os-fs-crypto-log-flush st-f1 cc-f1 qcap-rm 1 3323 qsid loid1))
          (empty-ops (fx- (simmedia-op-count (fsstore-media (fsoutcome-store (car rfl-empty)))) ops-e0))
          (ok t)
-         (ok (chk (and (fx= htc-1 1) (fx= hb-2 104) (fx= tot-2 208) (not (os-fs-outcome-ok-p (car qa-over)))
-                       (s/starts-with (fsoutcome-err (car qa-over)) "ERR_QUOTA")
-                       (not (os-fs-outcome-ok-p (car qp-over)))
-                       (s/starts-with (fsoutcome-err (car qp-over)) "ERR_QUOTA")
-                       (os-fs-outcome-ok-p (car qp-ok)))
+         (ok (chk (and (fx= htc-1 1) (fx= hb-2 104) (fx= tot-2 208) (out-err? qa-over "ERR_QUOTA")
+                       (out-err? qp-over "ERR_QUOTA") (os-fs-outcome-ok-p (car qp-ok)))
                   "crypto R7-5c: 1-per-dom hot cap auto-flushes loid1 (htc=1, hb=104, total=208) & shared quota holds" ok))
          (ok (chk (and (os-fs-outcome-ok-p out-sw)
                        (fx= (get lbls-rm (os-fs-label-key 1 "beta")) poid1)
@@ -3317,9 +3154,7 @@
                   "crypto R7-6b: os-fs-crypto-log-flush performs single commit flush without redundant trailing flush" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 17 (Round-7): Step-0 Rekey Footprint, Orphan Encrypted BLOB & Missing Boot Space
-;; ---------------------------------------------------------------------------
 
 ;; Put n distinct encrypted blobs of payload-len bytes into space-id.
 (def- put-enc-n ((st FsStore) (cc CryptoContext) (cap i64) (sid i64) (i i64) (n i64)
@@ -3386,23 +3221,17 @@
                    (fsstore-boot-id (fsoutcome-store (car rcmp-w2))) "r7-ret" kek-root (mk-dom-map)
                    (list bp-enc2) nil nil 4096))
          (ok t)
-         (ok (chk (and (fx= (car fp1) 1) plan1-ok (os-fs-outcome-ok-p (car rrk-ok))
-                       (fx= (car fp10) 10) (not plan10-ok)
-                       (fx= (fsoutcome-kind (car rrk-full)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rrk-full)) "ERR_QUOTA")
-                       (fx= tgen-post tgen-pre) (null staged-post)
+         (ok (chk (and (fx= (car fp1) 1) plan1-ok (os-fs-outcome-ok-p (car rrk-ok)) (fx= (car fp10) 10) (not plan10-ok)
+                       (clean-err? rrk-full "ERR_QUOTA") (fx= tgen-post tgen-pre) (null staged-post)
                        (not (fsstore-staged-slot-pending (fsoutcome-store (car rrk-full)))))
                   "crypto R7-7a: Step-0 GC-filtered rekey footprint admits small & rejects full before STAGED_REKEY" ok))
-         (ok (chk (and (res/err-p rm-orp) (s/starts-with (res/err-err rm-orp) "ERR_CORRUPT"))
+         (ok (chk (err-is? rm-orp "ERR_CORRUPT")
                   "crypto R7-7b: orphan encrypted 1:BLOB in suffix log rejected ERR_CORRUPT on mount" ok))
-         (ok (chk (and (res/err-p rm-miss) (s/starts-with (res/err-err rm-miss) "ERR_POLICY")
-                       (res/ok-p rm-ret))
+         (ok (chk (and (err-is? rm-miss "ERR_POLICY") (res/ok-p rm-ret))
                   "crypto R7-7c: missing encrypted boot Space rejected ERR_POLICY; wiped/retired boot Space mounts OK" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 18 (Round-7): Streaming Remount Scratch Check, Bad-Tag Rejection & Bounded VmRSS
-;; ---------------------------------------------------------------------------
 
 ;; Parse integer kB from a /proc/self/status VmRSS line (returns -1 if unavailable).
 (def- parse-rss-kb-loop ((s str) (i i64) (n i64) (started bool) (acc i64)) -> i64
@@ -3422,8 +3251,7 @@
 ;; Verify R7-7 (part 2): os-fs-crypto-stream-mount-scratch-check on 1-commit vs 24-commit vs bad-tag suffix,
 ;; confirming locked-recs cleared, peak scratch <= 32768 B, and bounded VmRSS delta.
 (def- test-crypto-r7-stream-rss () -> bool (!io !fs-ro)
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 95 16) "r7st" kek-root))
          (rc (os-fs-crypto-create-space (setup-domains (car ri)) (cdr ri) 1 "str-r7" 1 0
@@ -3448,10 +3276,8 @@
          (rss-d1 (if (and (fx>= rss-a 0) (fx>= rss-b 0)) (fx- rss-b rss-a) 0))
          (rss-d24 (if (and (fx>= rss-b 0) (fx>= rss-c 0)) (fx- rss-c rss-b) 0))
          (ok t)
-         (ok (chk (and (res/ok-p sc-1) (fx<= (car (res/ok-val sc-1)) 32768)
-                       (res/ok-p sc-24) (fx<= (car (res/ok-val sc-24)) 32768)
-                       (res/err-p sc-bad) (s/starts-with (res/err-err sc-bad) "ERR_CORRUPT")
-                       (fx<= rss-d24 8192))
+         (ok (chk (and (res/ok-p sc-1) (fx<= (car (res/ok-val sc-1)) 32768) (res/ok-p sc-24)
+                       (fx<= (car (res/ok-val sc-24)) 32768) (err-is? sc-bad "ERR_CORRUPT") (fx<= rss-d24 8192))
                   "crypto R7-7d: streaming scratch check passes 1 & 24 commits <= 32768B, rejects bad tag & bounds RSS" ok)))
     (print (cat "[INFO] R7 streaming remount scratch: 1-commit=" (str (car (res/ok-val sc-1)))
                 "B 24-commits=" (str (car (res/ok-val sc-24))) "B (limit=32768B) | VmRSS delta: 1c="
@@ -3480,16 +3306,12 @@
     ((fx= (syncexportentry-remote-obj-id (car es)) rid) (car es))
     (t (find-sync-entry (cdr es) rid))))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 19 (Round-8): Sync Stale Metadata, Outgoing Sink/Provenance & Supervisor SyncPeerAckAuth
-;; ---------------------------------------------------------------------------
 
 ;; Verify R8-1 (stale security metadata ERR_STALE on fetch-blob), R8-2 (sender-side effective sink
 ;; restriction & outgoing provenance tuple), and R8-3 (supervisor-only SyncPeerAckAuth).
 (def- test-os-fs-sync-r8-a () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 97 16) "r8sa"))))
+  (afs* ((:t1 48 97 "r8sa")
          (rc1 (os-fs-create-space st0 1 "r8-src" 1 0 nil t 65536 65536 64 4 8192 4096))
          (mr1 (mint-root (fsoutcome-store rc1) (fsoutcome-val rc1)))
          (sid1 (fsoutcome-val rc1)) (cap1 (cdr mr1))
@@ -3549,8 +3371,7 @@
          (rack-dig (os-fs-sync-mint-ack-proof st4 pa-ok sid1 101 dig2))
          (rack-ok (os-fs-sync-mint-ack-proof st4 pa-ok sid1 101 dig1))
          (ok t)
-         (ok (chk (and (res/err-p rf-stale-cls) (s/starts-with (res/err-err rf-stale-cls) "ERR_STALE")
-                       (res/err-p rf-stale-sk) (s/starts-with (res/err-err rf-stale-sk) "ERR_STALE"))
+         (ok (chk (and (err-is? rf-stale-cls "ERR_STALE") (err-is? rf-stale-sk "ERR_STALE"))
                   "sync R8-1: fetch-blob rejects metadata-only conf_cls & allowed_sinks changes with ERR_STALE" ok))
          (ok (chk (and (not (null ent2)) (fx= (fxand (syncexportentry-allowed-sinks ent2) 16) 0)
                        (fx= (syncexportentry-allowed-sinks ent2) 9) (fx= (syncexportentry-conf-cls ent2) 1)
@@ -3558,23 +3379,18 @@
                        (fx= (fxand (objectmeta-allowed-sinks dst-om2) 16) 0)
                        (fx= (objectmeta-conf-cls dst-om2) 1) (fx> cap-imp5 0))
                   "sync R8-2: sender restricts outgoing allowed_sinks (no EXTERNAL) & propagates eff-cls=1 to dst" ok))
-         (ok (chk (and (res/err-p rpa-non) (s/starts-with (res/err-err rpa-non) "ERR_RIGHTS")
-                       (res/ok-p rpa-ok) (res/err-p rack-ch) (s/starts-with (res/err-err rack-ch) "ERR_RIGHTS")
-                       (res/err-p rack-dig) (s/starts-with (res/err-err rack-dig) "ERR_RIGHTS")
-                       (res/ok-p rack-ok) (fx= (syncackproof-ack-remote-seq (res/ok-val rack-ok)) 42))
+         (ok (chk (and (err-is? rpa-non "ERR_RIGHTS") (res/ok-p rpa-ok) (err-is? rack-ch "ERR_RIGHTS")
+                       (err-is? rack-dig "ERR_RIGHTS") (res/ok-p rack-ok)
+                       (fx= (syncackproof-ack-remote-seq (res/ok-val rack-ok)) 42))
                   "sync R8-3: SyncPeerAckAuth is supervisor-only, checks channel/digest & binds exact ack_remote_seq" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 20 (Round-8): Sync Pruned-Floor Provenance, Reboot Ledger Rebind & Compat Zero-Oracle
-;; ---------------------------------------------------------------------------
 
 ;; Verify R8-4 (pruned-floor tombstone merges conservative Space-root provenance), R8-5 (reboot-surviving
 ;; erase tombstone via os-fs-sync-rebind-ledger), and R8-6 (compat zero label-existence oracle).
 (def- test-os-fs-sync-r8-b () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 98 16) "r8sb"))))
+  (afs* ((:t1 48 98 "r8sb")
          (rc1 (os-fs-create-space st0 1 "r8-loc" 1 0 nil t 65536 65536 64 4 8192 4096))
          (mr1 (mint-root (fsoutcome-store rc1) (fsoutcome-val rc1)))
          (sid1 (fsoutcome-val rc1)) (cap1 (cdr mr1))
@@ -3659,15 +3475,12 @@
          (r-cr-free (sys/os-trap drv cs0 p-os "fs_write" (vec (str cr-slot) "/free-new.txt" "x" cboot 0 t)))
          (r-cr-occ (sys/os-trap drv cs0 p-os "fs_write" (vec (str cr-slot) "/existing.txt" "x" cboot 0 t)))
          (ok t)
-         (ok (chk (and (res/ok-p rexp-pf) (fx= (len dels-pf) 0)
-                       (res/ok-p rexp-rf) (fx= (len dels-rf) 1)
+         (ok (chk (and (res/ok-p rexp-pf) (fx= (len dels-pf) 0) (res/ok-p rexp-rf) (fx= (len dels-rf) 1)
                        (fx= (fxand (acc/domainstate-sinks-ceil dom1-post) 16) 0)
-                       (fx>= (acc/domainstate-hwm-cls dom1-post) 1)
-                       (res/err-p rexp-blk) (s/starts-with (res/err-err rexp-blk) "ERR_RIGHTS"))
+                       (fx>= (acc/domainstate-hwm-cls dom1-post) 1) (err-is? rexp-blk "ERR_RIGHTS"))
                   "sync R8-4: pruned-floor tombstone suppressed; retained-floor tombstone merges provenance & blocks NET egress" ok))
-         (ok (chk (and (res/err-p rexp-stale-led) (s/starts-with (res/err-err rexp-stale-led) "ERR_RIGHTS")
-                       (res/err-p rreb-non) (s/starts-with (res/err-err rreb-non) "ERR_RIGHTS")
-                       (res/ok-p rreb-ok) (res/ok-p rexp-reb) (fx= (len dels-reb) 1)
+         (ok (chk (and (err-is? rexp-stale-led "ERR_RIGHTS") (err-is? rreb-non "ERR_RIGHTS") (res/ok-p rreb-ok)
+                       (res/ok-p rexp-reb) (fx= (len dels-reb) 1)
                        (fx= (syncdeletetombstone-remote-obj-id (car dels-reb)) oidr))
                   "sync R8-5: reboot rejects stale B1 ledger & non-sup rebind; supervisor rebind exports pre-reboot erase" ok))
          (ok (chk (and (not (at r-upd-abs 1)) (not (at r-upd-ex 1))
@@ -3679,9 +3492,7 @@
                   "compat R8-6: zero label-existence oracle on restricted update & unauthorized create (uniform ERR_RIGHTS)" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 21 (Round-8): T1-Enc Single-Frame Streaming Mount, All Record Types, CRC-Repaired Bad-Tag & VmHWM
-;; ---------------------------------------------------------------------------
 
 ;; Return the last element of a string list (or "" if empty).
 (def- last-arg ((xs (list str))) -> str
@@ -3797,8 +3608,7 @@
 
 ;; One isolated GC64K sample exits 0 on success, 1 on hard failure, or 75 for confirmed THP interference.
 (def- run-crypto-r8-stream-mount-core () -> i64 (!io !fs-ro)
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 100 16) "r8st" kek-root))
          (rc1 (os-fs-crypto-create-space (setup-domains (car ri)) (cdr ri) 1 "r8-enc1" 1 0
@@ -3902,15 +3712,12 @@
   (chk (and (r8-check-boundaries) (r8-run-isolated 7))
        "crypto R8-7: isolated --gc-size 65536 streaming mount (1c, 24c, bad-tag, peak <= 256 KiB)" t))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 22 (Round-8): Hot-Tail Slot Caps, Pre-Flush elen Check, Durable Compact, Zero Oracle & ERR_NOT_ISSUED
-;; ---------------------------------------------------------------------------
 
 ;; Verify R8-8: per-domain<=1 & per-store<=2 hot-tail caps, elen check before cross-writer flush,
 ;; durable-only os-fs-crypto-compact, enc-log-write-auth zero oracle, and canonical ERR_NOT_ISSUED.
 (def- test-crypto-r8-hottail-aosk () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 104 16) "r8ht" kek-root))
          (st0 (os-fs-register-domain (setup-domains (car ri)) 6 "app2" nil)) (cc0 (cdr ri))
@@ -3978,15 +3785,12 @@
          (ok t)
          (ok (chk (and (fx= htc-a1 1) (fx= htc-a2 1) (fx= htc-a3 2) (fx= htc-a4 2))
                   "crypto R8-8a: Section 4.2 hot-tail slot caps enforce <=1/dom & <=2/store" ok))
-         (ok (chk (and (not (os-fs-outcome-ok-p (car re-emp))) (s/starts-with (fsoutcome-err (car re-emp)) "ERR_ARG")
-                       (not (os-fs-outcome-ok-p (car re-big))) (s/starts-with (fsoutcome-err (car re-big)) "ERR_LIMIT")
-                       (fx= ops-el1 ops-el0) (fx= ops-el2 ops-el0)
-                       (fx= (os-fs-crypto-space-hot-bytes (cdr re-emp) sid) hb-el0)
+         (ok (chk (and (out-err? re-emp "ERR_ARG") (out-err? re-big "ERR_LIMIT") (fx= ops-el1 ops-el0)
+                       (fx= ops-el2 ops-el0) (fx= (os-fs-crypto-space-hot-bytes (cdr re-emp) sid) hb-el0)
                        (fx= (os-fs-crypto-space-hot-bytes (cdr re-big) sid) hb-el0))
                   "crypto R8-8b: elen validation rejects empty/oversized before cross-writer flush (0 backend writes)" ok))
-         (ok (chk (and (os-fs-outcome-ok-p (car rcmp)) (fx= l4-disk-sz 0)
-                       (res/ok-p (cdr rr-l5)) (s/contains (res/ok-val (cdr rr-l5)) "live-tail")
-                       (res/ok-p (cdr rr-l4)) (equal (res/ok-val (cdr rr-l4)) ""))
+         (ok (chk (and (os-fs-outcome-ok-p (car rcmp)) (fx= l4-disk-sz 0) (res/ok-p (cdr rr-l5))
+                       (s/contains (res/ok-val (cdr rr-l5)) "live-tail") (ok-is? (cdr rr-l4) ""))
                   "crypto R8-8c: durable-only compact does not commit expired tail & preserves live tail" ok))
          (ok (chk (and (not (os-fs-outcome-ok-p (car ro-ex1)))
                        (equal (fsoutcome-err (car ro-ex1)) (fsoutcome-err (car ro-no1)))
@@ -4001,9 +3805,7 @@
                   "crypto R8-8e: ambiguous 'not-issued' detail is NOT clean; canonical ERR_NOT_ISSUED IS clean" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 23 (Round-9): Sync Live Effective Provenance Revalidation, Pruned-Floor Suppression & O(N) Merkle Fetch
-;; ---------------------------------------------------------------------------
 
 ;; Fetch every CID in cids via os-fs-sync-fetch-blob and verify exact leaf or interior Merkle digest match.
 (def- fetch-all-cids-loop ((cids (list str)) (st FsStore) (ta SyncTransportAuth) (sess SyncExportSession)
@@ -4020,9 +3822,7 @@
 ;; Verify R9-1 (live sender hwm-cls & sinks-ceil revalidation on fetch -> ERR_STALE) and
 ;; R9-2 (tightened-to-0 erased pruned-floor tombstone suppression & multi-node Merkle O(N) fetch).
 (def- test-os-fs-sync-r9 () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 111 16) "r9s"))))
+  (afs* ((:t1 64 111 "r9s")
          (rc (os-fs-create-space st0 1 "r9-sync" 1 0 nil t 131072 131072 64 4 8192 4096))
          (mr (mint-root (fsoutcome-store rc) (fsoutcome-val rc)))
          (sid (fsoutcome-val rc)) (cap1 (cdr mr))
@@ -4064,9 +3864,8 @@
          (rf-unadv (os-fs-sync-fetch-blob st-bexp ta-lb sess-big 1 5025 101 oid-big (os-fs-leaf-cid "unadvertised")))
          (ok t)
          (ok (chk (and (res/ok-p rexp1) (fx= (syncexportentry-conf-cls ent1) 0)
-                       (fx= (syncexportentry-allowed-sinks ent1) 25) (res/ok-p rf-ok)
-                       (res/err-p rf-hwm) (s/starts-with (res/err-err rf-hwm) "ERR_STALE")
-                       (res/err-p rf-sk9) (s/starts-with (res/err-err rf-sk9) "ERR_STALE"))
+                       (fx= (syncexportentry-allowed-sinks ent1) 25) (res/ok-p rf-ok) (err-is? rf-hwm "ERR_STALE")
+                       (err-is? rf-sk9 "ERR_STALE"))
                   "sync R9-1: live sender hwm-cls (0->1) or sinks-ceil (25->9) tightening rejects fetch with ERR_STALE" ok))
          (ok (chk (and (res/ok-p rexp-pr) (fx= (len dels-pr) 0))
                   "sync R9-2a: tightened-to-0 erased object with pruned PolicyFloor exports 0 tombstones" ok))
@@ -4078,15 +3877,12 @@
                   "sync R9-2b: 20KiB multi-node Merkle object fetches all >=6 CIDs cleanly & rejects unadvertised CID" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 24 (Round-9): Mixed T1-Enc >16KiB Cache Overflow + Inline Plaintext & Fence-Aware Merkle Remount
-;; ---------------------------------------------------------------------------
 
 ;; Verify R9-3 (>20KiB blobs overflowing 16KiB RAM cache + plaintext inline 2:COMMIT remount & readback)
 ;; and R9-4 (fenced snapshot reclaim remount succeeds; damaged child chunk in multi-node plaintext fails closed).
 (def- test-crypto-r9-mixed-merkle () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 112 16) "r9m" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          ;; Encrypted Space + Plaintext Space on same T1-Enc mixed store
@@ -4129,8 +3925,7 @@
          (m-bad-ch (os-fs-sim-corrupt-slice (fsstore-media st-mk) coff rep-cfr))
          (rm4b (cmnt be m-bad-ch (fsstore-boot-id st-mk) "r9-m4b" kek-root))
          (ok t)
-         (ok (chk (and (at p6 0) (os-fs-outcome-ok-p oinl) (res/ok-p rm3)
-                       (res/ok-p (cdr rd-inl)) (equal (res/ok-val (cdr rd-inl)) inl-pt))
+         (ok (chk (and (at p6 0) (os-fs-outcome-ok-p oinl) (res/ok-p rm3) (ok-is? (cdr rd-inl) inl-pt))
                   "crypto R9-3: >20KiB mixed T1-Enc store + plaintext inline 2:COMMIT remounts & reads back exact bytes" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rcmp)) (res/ok-p rm4a))
                   "crypto R9-4a: mixed store with erased+compacted fenced snapshot remounts cleanly" ok))
@@ -4141,9 +3936,7 @@
                   "crypto R9-4b: damaged child chunk under intact plaintext Merkle root fails closed on remount" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 25 (Round-9): Checkpoint & Plaintext Suffix Rejection + Two-Pass Pass-1-Before-Pass-2 Proof
-;; ---------------------------------------------------------------------------
 
 ;; Find the media offset and decoded LogRecord of the first frame with rec-type == target in [off..end).
 (def- find-rec-type-off ((raw str) (off i64) (end i64) (target i64)) -> (pair i64 LogRecord)
@@ -4168,8 +3961,7 @@
 ;; c: sync_enabled=1 w/ sync_ceiling=0 & non-empty sync_deltas w/ sync_enabled=0,
 ;; d: checkpoint next_space_id <= existing_space_id) and R9-7 (Pass 1 rejects bad-tag BEFORE Pass 2 runs).
 (def- test-crypto-r9-suffix-ckpt () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 114 16) "r9sf" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          ;; Space 1 (encrypted) + Space 2 (plaintext, min_cls=2, sync_ceiling=nil)
@@ -4246,36 +4038,27 @@
          (fr-ck (os-fs-encode-record (make-logrecord 4 (logrecord-flags ck-rec) (logrecord-seq ck-rec) 0 bad-ck-pl)))
          (rm-5d (cmnt be (os-fs-sim-corrupt-slice (fsstore-media st-ck) ck-off fr-ck) (fsstore-boot-id st-ck) "r9-5d" kek-root))
          (ok t)
-         (ok (chk (and (res/err-p rm-5a) (s/starts-with (res/err-err rm-5a) "ERR_CORRUPT")
-                       (s/contains (res/err-err rm-5a) "min_cls"))
+         (ok (chk (and (err-is? rm-5a "ERR_CORRUPT") (s/contains (res/err-err rm-5a) "min_cls"))
                   "crypto R9-5a: tampered plaintext 2:COMMIT downgrading min_cls (2->0) rejected ERR_CORRUPT" ok))
-         (ok (chk (and (res/err-p rm-5b1) (s/starts-with (res/err-err rm-5b1) "ERR_CORRUPT")
-                       (res/err-p rm-5b2) (s/starts-with (res/err-err rm-5b2) "ERR_CORRUPT"))
+         (ok (chk (and (err-is? rm-5b1 "ERR_CORRUPT") (err-is? rm-5b2 "ERR_CORRUPT"))
                   "crypto R9-5b: tampered plaintext 5:SPACE_CREATE (space_id<next_space_id or invalid chunk_size) rejected" ok))
-         (ok (chk (and (res/err-p rm-5c1) (s/starts-with (res/err-err rm-5c1) "ERR_CORRUPT")
-                       (res/err-p rm-5c2) (s/starts-with (res/err-err rm-5c2) "ERR_CORRUPT"))
+         (ok (chk (and (err-is? rm-5c1 "ERR_CORRUPT") (err-is? rm-5c2 "ERR_CORRUPT"))
                   "crypto R9-5c: tampered plaintext 2:COMMIT (sync_enabled=1 w/ ceiling=0 or sync_deltas w/ sync=0) rejected" ok))
-         (ok (chk (and (os-fs-outcome-ok-p (car rcmp)) (res/err-p rm-5d)
-                       (s/starts-with (res/err-err rm-5d) "ERR_CORRUPT")
+         (ok (chk (and (os-fs-outcome-ok-p (car rcmp)) (err-is? rm-5d "ERR_CORRUPT")
                        (s/contains (res/err-err rm-5d) "next_space_id"))
                   "crypto R9-5d: tampered 4:CKPT_PART with next_space_id <= existing_space_id rejected ERR_CORRUPT" ok))
-         (ok (chk (and (fx> (len efr) 0) (res/err-p rm-p1)
-                       (s/starts-with (res/err-err rm-p1) "ERR_CORRUPT")
-                       (not (s/contains (res/err-err rm-p1) "min_cls"))
+         (ok (chk (and (fx> (len efr) 0) (err-is? rm-p1 "ERR_CORRUPT") (not (s/contains (res/err-err rm-p1) "min_cls"))
                        (not (s/contains (res/err-err rm-p1) "CRC")))
                   "crypto R9-7: Pass 1 rejects later bad-tag AEAD frame BEFORE Pass 2 sees earlier plaintext min_cls violation" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 26 (Round-9): Victim Seal FsCommittedRepairPending Isolation & Unified Hot-Tail Quota Reservation
-;; ---------------------------------------------------------------------------
 
 ;; Verify R9-6: victim flush FsCommittedRepairPending maps to FsErrClean ("ERR_STATE: repair_pending_victim_sealed")
 ;; preserving victim state & dropping victim hot-tail key; os-fs-crypto-hot-reserved-bytes blocks quota overcommit;
 ;; and log-append rejects admission when quarantined, under SpaceCommitBarrier, or under StoreCoordinator.
 (def- test-crypto-r9-victim-quota () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 116 16) "r9vq" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          ;; Tight max_bytes=200 encrypted Space for unified hot-reserved-bytes quota test
@@ -4310,14 +4093,11 @@
          (om-vic (get (spacestate-entries (get (fsstore-spaces st-vic) sid)) l1))
          (vkey (aosk/os-fs-crypto-hot-key sid l1))
          (ok t)
-         (ok (chk (and (os-fs-outcome-ok-p (car ap1)) (fx= raw-hb 13) (fx= res-hb 17)
-                       (not (os-fs-outcome-ok-p (car rp-over))) (s/starts-with (fsoutcome-err (car rp-over)) "ERR_QUOTA")
+         (ok (chk (and (os-fs-outcome-ok-p (car ap1)) (fx= raw-hb 13) (fx= res-hb 17) (out-err? rp-over "ERR_QUOTA")
                        (os-fs-outcome-ok-p (car rp-fit)))
                   "crypto R9-6a: os-fs-crypto-hot-reserved-bytes reserves seal padding & blocks overcommitting put" ok))
-         (ok (chk (and (not (os-fs-outcome-ok-p (car ra-q))) (s/starts-with (fsoutcome-err (car ra-q)) "ERR_STATE")
-                       (not (os-fs-outcome-ok-p (car ra-bar))) (s/starts-with (fsoutcome-err (car ra-bar)) "ERR_STATE")
-                       (s/contains (fsoutcome-err (car ra-bar)) "SpaceCommitBarrier")
-                       (not (os-fs-outcome-ok-p (car ra-crd))) (s/starts-with (fsoutcome-err (car ra-crd)) "ERR_BUSY"))
+         (ok (chk (and (out-err? ra-q "ERR_STATE") (out-err? ra-bar "ERR_STATE")
+                       (s/contains (fsoutcome-err (car ra-bar)) "SpaceCommitBarrier") (out-err? ra-crd "ERR_BUSY"))
                   "crypto R9-6b: log-append rejects admission when quarantined, under commit barrier, or StoreCoordinator" ok))
          (ok (chk (and (fx= (fsoutcome-kind (car ra-vic)) (FS-OUTCOME-ERR-CLEAN))
                        (equal (fsoutcome-err (car ra-vic)) "ERR_STATE: repair_pending_victim_sealed")
@@ -4328,9 +4108,7 @@
                   "crypto R9-6c: victim FsCommittedRepairPending maps to FsErrClean, preserves victim commit & drops hot-tail key" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 27 (Round-10): 28 KiB Mixed T1-Enc Multi-Part Checkpoint Compact + Streaming Remount
-;; ---------------------------------------------------------------------------
 
 ;; Build n ASCII attributes of 100 bytes each to grow plaintext ObjectMeta deterministically.
 (def- mk-r10-attrs ((i i64) (n i64) (acc (map str str))) -> (map str str)
@@ -4383,8 +4161,7 @@
 ;; Verify R11-1: 24-30 KiB mixed plaintext+encrypted T1-Enc multi-part checkpoint emits <=4 KiB parts,
 ;; remounts with honest streaming scratch <= 16 KiB (0 locked_recs), and Pass-1 rejects tampered AOSCKP1 AEAD tag.
 (def- test-crypto-r10-28k-ckpt-remount () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 120 16) "r10c" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          ;; Plaintext Space (max_ckpt=28000) + Encrypted Space (max_ckpt=2048) -> 30048 + 1955 <= 32768
@@ -4425,23 +4202,18 @@
          (ok (chk (and (os-fs-outcome-ok-p (car rcmp)) (fx>= ck-parts 7)
                        (fx>= ck-bytes 24576) (fx<= ck-bytes 30720))
                   "crypto R11-1a: 24-30 KiB mixed T1-Enc compaction emits >=7 <=4KiB 4:CKPT_PART frames" ok))
-         (ok (chk (and (os-fs-outcome-ok-p (at rms 0)) (fx<= (at rms 2) 16384) (fx= (at rms 3) 0)
-                       (res/ok-p rm)
-                       (res/ok-p (cdr rd-p)) (equal (res/ok-val (cdr rd-p)) "plain-ckpt-val")
-                       (res/ok-p (cdr rd-e1)) (equal (res/ok-val (cdr rd-e1)) "enc-live-one")
-                       (res/ok-p (cdr rd-e2)) (equal (res/ok-val (cdr rd-e2)) "enc-live-two"))
+         (ok (chk (and (os-fs-outcome-ok-p (at rms 0)) (fx<= (at rms 2) 16384) (fx= (at rms 3) 0) (res/ok-p rm)
+                       (ok-is? (cdr rd-p) "plain-ckpt-val") (ok-is? (cdr rd-e1) "enc-live-one")
+                       (ok-is? (cdr rd-e2) "enc-live-two"))
                   "crypto R11-1b: true streaming remount of 28KiB checkpoint has peak_scratch<=16KiB & reads live enc+plain objects" ok))
-         (ok (chk (and (fx>= lck-off 0) (res/err-p rm-bad) (s/starts-with (res/err-err rm-bad) "ERR_CORRUPT")
-                       (not (s/contains (res/err-err rm-bad) "CRC")))
+         (ok (chk (and (fx>= lck-off 0) (err-is? rm-bad "ERR_CORRUPT") (not (s/contains (res/err-err rm-bad) "CRC")))
                   "crypto R11-1c: Pass-1 streaming checkpoint rejects CRC-repaired bad-tag AOSCKP1 slice with AEAD ERR_CORRUPT" ok)))
     (progn
       (print (cat "[INFO] R11-1 28KiB T1-Enc compact+remount: parts=" (str ck-parts)
                   " ckpt_bytes=" (str ck-bytes) " peak_scratch=" (str (at rms 2)) "B (limit=32768B)"))
       ok)))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 28 (Round-10): Sync Loopback Tombstone HWM=2, Mixed-Class/Sink Finalization & Mid-Walk 512-Blob Cap
-;; ---------------------------------------------------------------------------
 
 ;; Build n unique 64-byte leaf chunks and collect (cids-list . blobs-map).
 (def- mk-r10-leaves ((i i64) (n i64) (cids (list str)) (bm (map str str))) -> (pair (list str) (map str str))
@@ -4486,9 +4258,7 @@
 ;; Verify R11-2d: dead uncompacted blobs near T1 512 cap trigger prerequisite compaction on sync import,
 ;; whereas live blobs + incoming > 512 fails cleanly without mutating the store.
 (def- test-os-fs-sync-r11-reclaim () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 142 16) "r11sr"))))
+  (afs* ((:t1 64 142 "r11sr")
          (rc (os-fs-create-space st0 1 "r11-rec" 1 0 nil t 131072 131072 32 2 8192 64))
          (mr (mint-root (fsoutcome-store rc) (fsoutcome-val rc)))
          (sid (fsoutcome-val rc)) (cap (cdr mr))
@@ -4529,9 +4299,7 @@
 ;; Verify R10-2: loopback tombstone HWM=2 suppression, mixed-class/sink manifest finalization + immediate fetch,
 ;; and mid-walk T1 512-blob cap ERR_QUOTA without mutating store blobs.
 (def- test-os-fs-sync-r10 () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 122 16) "r10s"))))
+  (afs* ((:t1 64 122 "r10s")
          ;; R10-2a: Loopback tombstone HWM=2 suppression
          (rc1 (os-fs-create-space st0 1 "r10-tomb" 1 0 nil t 65536 65536 32 2 8192 4096))
          (mr1 (mint-root (fsoutcome-store rc1) (fsoutcome-val rc1)))
@@ -4594,12 +4362,11 @@
          (ok (chk (and (res/ok-p re-cln) (fx= (len (syncmanifest-deletes (syncexportsession-manifest (cdr (res/ok-val re-cln))))) 1)
                        (res/ok-p re-h2) (fx= (len (syncmanifest-deletes (syncexportsession-manifest (cdr (res/ok-val re-h2))))) 0))
                   "sync R10-2a: loopback tombstone exported at hwm=0 but suppressed (0 tombstones) when live sender hwm-cls==2" ok))
-         (ok (chk (and (res/ok-p re-mix) (not (null ea)) (not (null eb-ent))
-                       (fx= (syncexportentry-conf-cls ea) 1) (fx<= (syncexportentry-allowed-sinks ea) 9)
-                       (fx= (syncexportentry-conf-cls eb-ent) 1) (fx<= (syncexportentry-allowed-sinks eb-ent) 9)
-                       (res/ok-p rfa) (equal (cdr (res/ok-val rfa)) "payload-a")
-                       (res/ok-p rfb) (equal (cdr (res/ok-val rfb)) "payload-b")
-                       (res/err-p rf-stale) (s/starts-with (res/err-err rf-stale) "ERR_STALE"))
+         (ok (chk (and (res/ok-p re-mix) (not (null ea)) (not (null eb-ent)) (fx= (syncexportentry-conf-cls ea) 1)
+                       (fx<= (syncexportentry-allowed-sinks ea) 9) (fx= (syncexportentry-conf-cls eb-ent) 1)
+                       (fx<= (syncexportentry-allowed-sinks eb-ent) 9) (res/ok-p rfa)
+                       (equal (cdr (res/ok-val rfa)) "payload-a") (res/ok-p rfb)
+                       (equal (cdr (res/ok-val rfb)) "payload-b") (err-is? rf-stale "ERR_STALE"))
                   "sync R10-2b: mixed-class/mixed-sink manifest finalizes both to final-dom, immediate fetch succeeds for both, post-export tighten returns ERR_STALE" ok))
          (ok (chk (and (fx= (fsoutcome-kind rimp) (FS-OUTCOME-ERR-CLEAN))
                        (s/starts-with (fsoutcome-err rimp) "ERR_QUOTA")
@@ -4608,9 +4375,7 @@
                   "sync R10-2c: mid-walk T1 512-blob cap fails closed with ERR_QUOTA without allocating/mutating store blobs" ok)))
     (and ok (test-os-fs-sync-r11-reclaim))))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 29 (Round-10): WIPE_DEK Compaction-First & Terminal Reserve Exhaustion Emergency Quarantine
-;; ---------------------------------------------------------------------------
 
 ;; Overwrite an encrypted object n times with distinct 4000B payloads to fill a small ring with dead records.
 (def- overwrite-enc-n ((st FsStore) (cc CryptoContext) (cap i64) (sid i64) (i i64) (n i64)) -> (pair FsStore CryptoContext)
@@ -4669,8 +4434,7 @@
 ;; Verify R11-3: WIPE_DEK auto-compacts on recoverable ring shortage (Case A), runs K+K+1 on 31 retirable WIPED slots
 ;; (Case B1), and enters durable emergency quarantine on genuine retired_ids=128 + 31 unretirable exhaustion (Case B2).
 (def- test-crypto-r10-wipe-emergency () -> bool !io
-  (let* ((eb 4096) (usable (fx* 26 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 26)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          ;; Case A: recoverable shortage on 22-block (90 KiB) ring -> auto-compact + WIPE_DEK succeeds
          (ria (cinit be usable (seq-bytes 123 16) "r10wa" kek-root))
@@ -4724,7 +4488,7 @@
                               (cm (cap-of stm 1 sidb))
                               (rdm (os-fs-crypto-read stm ccm cm 1 6340 sidb oid-b1)))
                          (and (fsstore-quarantined stm) (fsstore-fallback-quarantine stm)
-                              (res/err-p (cdr rdm)) (s/starts-with (res/err-err (cdr rdm)) "ERR_STATE")))))
+                              (err-is? (cdr rdm) "ERR_STATE")))))
          (ok t)
          (ok (chk (and (os-fs-outcome-ok-p (car rwa))
                        (fx> (superblock-ckpt-seq (fsstore-sb sta3)) pre-ck)
@@ -4736,17 +4500,13 @@
                   "crypto R11-3b1: 31 retirable WIPED slots (retired_ids<128) run K+K+1 compaction & WIPE_DEK succeeds" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car pb1)) (os-fs-outcome-ok-p (car rw-kt))
                        (not (os-fs-outcome-ok-p (car rwb)))
-                       (not (fx= (fsoutcome-kind (car rwb)) (FS-OUTCOME-ERR-CLEAN)))
-                       (fsstore-quarantined st-qb)
-                       (fx= (fxand (superblock-flags (fsstore-sb st-qb)) 4) 4)
-                       (res/err-p (cdr rd-qb)) (s/starts-with (res/err-err (cdr rd-qb)) "ERR_STATE")
+                       (not (fx= (fsoutcome-kind (car rwb)) (FS-OUTCOME-ERR-CLEAN))) (fsstore-quarantined st-qb)
+                       (fx= (fxand (superblock-flags (fsstore-sb st-qb)) 4) 4) (err-is? (cdr rd-qb) "ERR_STATE")
                        rm-refused)
                   "crypto R11-3b2: genuine retired_ids=128 + 31 unretirable exhaustion enters durable emergency quarantine" ok)))
     (and ok (test-crypto-r11-nor-cuta-recovery))))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 30 (Round-10): Per-Transition Plaintext Suffix Validation, SyncDelta Watermark & Encrypted rt=5
-;; ---------------------------------------------------------------------------
 
 ;; Append one encoded LogRecord at sb.ring_tail (prog_unit-aligned via os-fs-plan-records-bytes) and advance AOSB.
 (def- append-frame-and-sb ((be FsBackend) (m any) (sb Superblock) (eb i64) (fr str)) -> (pair any Superblock)
@@ -4774,8 +4534,7 @@
 ;; Verify R10-4: per-transition plaintext PUT missing-CID before DEL, retired OID reuse, sync_delta
 ;; last_remote_seq regression (5->2), and encrypted 5:SPACE_CREATE sid < next_space_id all fail closed ERR_CORRUPT.
 (def- test-crypto-r10-suffix-validation () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 127 16) "r10sv" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          (rcp (os-fs-create-space st0 1 "r10-sv-p" 1 0 nil t 65536 65536 32 2 8192 4096))
@@ -4868,23 +4627,20 @@
          (ap-bij (append-frame-and-sb be (fsstore-media st4) sb4 eb fr-bij))
          (rm-4e (cmnt be (car ap-bij) (fsstore-boot-id st4) "r11-4e" kek-root))
          (ok t)
-         (ok (chk (and (res/err-p rm-4a) (s/starts-with (res/err-err rm-4a) "ERR_CORRUPT"))
+         (ok (chk (err-is? rm-4a "ERR_CORRUPT")
                   "crypto R10-4a: plaintext 2:COMMIT PUT with missing CID followed by DEL rejected ERR_CORRUPT per-transition" ok))
-         (ok (chk (and (res/err-p rm-4b) (s/starts-with (res/err-err rm-4b) "ERR_CORRUPT") (s/contains (res/err-err rm-4b) "retired"))
+         (ok (chk (and (err-is? rm-4b "ERR_CORRUPT") (s/contains (res/err-err rm-4b) "retired"))
                   "crypto R10-4b: plaintext 2:COMMIT PUT reusing retired oid < prev_next_obj_id rejected ERR_CORRUPT" ok))
-         (ok (chk (and (res/err-p rm-4c) (s/starts-with (res/err-err rm-4c) "ERR_CORRUPT") (s/contains (res/err-err rm-4c) "last_remote_seq"))
+         (ok (chk (and (err-is? rm-4c "ERR_CORRUPT") (s/contains (res/err-err rm-4c) "last_remote_seq"))
                   "crypto R10-4c: plaintext 2:COMMIT sync_delta regressing last_remote_seq (5->2) rejected ERR_CORRUPT" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rce3)) (res/ok-p rm-4d)
-                       (has (fsstore-spaces (car (res/ok-val rm-4d))) sid3)
-                       (res/err-p rm-4d-dup) (s/starts-with (res/err-err rm-4d-dup) "ERR_CORRUPT"))
+                       (has (fsstore-spaces (car (res/ok-val rm-4d))) sid3) (err-is? rm-4d-dup "ERR_CORRUPT"))
                   "crypto R11-4d: relocated encrypted 5:SPACE_CREATE (sid < ckpt.next_space_id) mounts once cleanly; duplicate rejected ERR_CORRUPT" ok))
-         (ok (chk (and (res/err-p rm-4e) (s/starts-with (res/err-err rm-4e) "ERR_CORRUPT"))
+         (ok (chk (err-is? rm-4e "ERR_CORRUPT")
                   "crypto R11-4e: plaintext 2:COMMIT sync_delta duplicate local_obj_id bijection violation rejected ERR_CORRUPT" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 31 (Round-10): True LRU Encrypted Hot-Tail Eviction & AOSK staged_slot_pending Latch
-;; ---------------------------------------------------------------------------
 
 ;; Wrap an FsBackend so write-key-block for bad-idx fails with err-msg.
 (def- make-fail-write-kb-err-backend ((be FsBackend) (bad-idx i64) (err-msg str)) -> FsBackend
@@ -4906,8 +4662,7 @@
 ;; Verify R11-5c/d/e: unified mixed-store T1 hot-tail caps (<=2 total across plain+enc), T2 >1/dom,
 ;; clean encrypted revoke preserves dirty hot tail, and Step-1/Step-2 staged_slot_pending latch matrix.
 (def- test-crypto-r11-mixed-hot-revoke-latch () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 147 16) "r11m" kek-root))
          (st0 (os-fs-register-domain (setup-domains (car ri)) 6 "app6" nil)) (cc0 (cdr ri))
@@ -4984,8 +4739,7 @@
 ;; Verify R10-5: true LRU hot-tail eviction (evicts B over lexicographically smaller recently-touched A),
 ;; StoreCoordinator guard release, and AOSK staged_slot_pending latch on Mirror A failure vs Step-1 ERR_NOT_ISSUED.
 (def- test-crypto-r10-lru-and-aosk-latch () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb))
-         (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 130 16) "r10l" kek-root))
          (st0 (os-fs-register-domain (setup-domains (car ri)) 6 "app6" nil)) (cc0 (cdr ri))
@@ -5039,9 +4793,7 @@
                   "crypto R10-5b: Mirror A rewrite fault latches staged_slot_pending=t; Step-1 ERR_NOT_ISSUED leaves staged_slot_pending=nil" ok)))
     (and ok (test-crypto-r11-mixed-hot-revoke-latch))))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 32 (Round-11): Isolated Max-Size Empirical AEAD Memory Gate (All 6 Record Types, Valid & Bad-Tag)
-;; ---------------------------------------------------------------------------
 
 ;; Decode a single lowercase/uppercase ASCII hex nibble (or -1 if invalid).
 (def- hex-val ((c i64)) -> i64
@@ -5363,15 +5115,13 @@
                   " 6:SNAP=" (str (at a6 1)) "/" (str (at a6 2)) "/" (str (at a6 5)) "/" (str (at a6 6))))
       ok)))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 33 (Round-12): Long Plaintext Name Streaming, Pass-2 Enc CID Reachability, WIPE 52-bit & Cut-A,
 ;; Bidirectional Mixed Hot-Tail Caps, Clean-First + Append-Time Prov, max_blobs, ONESHOT & Sync v-memo
-;; ---------------------------------------------------------------------------
 
 ;; Verify R12-1..4: 12 KiB plaintext Space name streaming across 4 KiB parts, Pass-2 per-transition encrypted
 ;; CID reachability (missing before DEL & future-blob ordering), WIPE_DEK 52-bit ceiling preflight, & clean-tail Cut-A.
 (def- test-crypto-r12-ckpt-cid-wipe () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb)) (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          ;; R12-1: 12,000-byte UTF-8 plaintext Space name in mixed T1-Enc store compacts (4KiB parts) & remounts cleanly
          (ri1 (cinit be usable (seq-bytes 160 16) "r12a" kek-root))
@@ -5430,11 +5180,9 @@
          (ok (chk (and (os-fs-outcome-ok-p (car rcmp)) (fx>= (car cki) 4) (res/ok-p rm1)
                        (equal (spacestate-name (get (fsstore-spaces (car (res/ok-val rm1))) sidp)) long-nm))
                   "crypto R12-1: 12,000B UTF-8 plaintext Space name streams cleanly across 4KiB T1-Enc parts on compact + remount" ok))
-         (ok (chk (and (res/err-p rm-miss) (s/starts-with (res/err-err rm-miss) "ERR_CORRUPT")
-                       (res/err-p rm-late) (s/starts-with (res/err-err rm-late) "ERR_CORRUPT"))
+         (ok (chk (and (err-is? rm-miss "ERR_CORRUPT") (err-is? rm-late "ERR_CORRUPT"))
                   "crypto R12-2: Pass-2 encrypted per-transition CID reachability rejects missing-before-DEL & late-BLOB ERR_CORRUPT" ok))
-         (ok (chk (and (fx= (fsoutcome-kind (car rw-max)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rw-max)) "ERR_LIMIT")
+         (ok (chk (and (clean-err? rw-max "ERR_LIMIT")
                        (not (null (aosk/os-fs-crypto-find-slot-by-state (keyslottable-slots (cryptocontext-key-table (cdr rw-max))) side (AOSK-SLOT-ACTIVE)))))
                   "crypto R12-3: WIPE_DEK with sb_seq at 52-bit ceiling fails cleanly ERR_LIMIT before destroying AOSK DEK" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rwk-ca)) (res/ok-p rm-ca)
@@ -5445,7 +5193,7 @@
 ;; Verify R12-5..6: bidirectional mixed hot-tail caps (enc-first then plain), clean-first victim, append-time provenance
 ;; on plaintext victim seal, tighten/rekey/revoke/respawn hot-tail hygiene, max_blobs pre-check, ONESHOT restore & sync v-memo.
 (def- test-crypto-r12-hot-oneshot-sync () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb)) (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 162 16) "r12b" kek-root))
          (st0 (os-fs-register-domain (setup-domains (car ri)) 6 "app6" nil)) (cc0 (cdr ri))
@@ -5522,9 +5270,7 @@
                        (res/ok-p rrev-sl)
                        (not (has (cryptocontext-hot-tails cc-cln) (aosk/os-fs-crypto-hot-key se2 oid-e2))))
                   "crypto R12-6a: tighten drops hot key; clean rekey preserves hot tail; cap-revoke-slot scrubs hot tail" ok))
-         (ok (chk (and (fx= (fsoutcome-kind (car rp-big)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rp-big)) "ERR_LIMIT")
-                       (fx= (fsoutcome-kind (car rp-os)) (FS-OUTCOME-ERR-CLEAN))
+         (ok (chk (and (clean-err? rp-big "ERR_LIMIT") (fx= (fsoutcome-kind (car rp-os)) (FS-OUTCOME-ERR-CLEAN))
                        (acc/caprecord-active (get (fsstore-cap-table (fsoutcome-store (car rp-os))) os-s1)))
                   "crypto R12-6b: max_blobs pre-check (ERR_LIMIT) & ONESHOT restored on ERR_CLEAN in os-fs-crypto-put" ok))
          (ok (chk (and (fx= (fsoutcome-kind r-sy-ni) (FS-OUTCOME-ERR-CLEAN))
@@ -5535,11 +5281,9 @@
                        " ok=" (str (fsoutcome-kind r-sy-ok)) ":" (fsoutcome-err r-sy-ok) ")") ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 34 (Round-13): Nonce Counter Preservation on Post-Compact Fail, 15KiB/10KiB UTF-8 Streaming +
 ;; run-plain-op, Sync Dedup Across Compaction + Ciphertext Refusal, NOR Dirty-Tail Cut-A Fence,
 ;; Log Rollover & Clean Partial Retention, and Rekey 52-bit / Online Sealed Preflights
-;; ---------------------------------------------------------------------------
 
 ;; Read current highest valid AOSB sb_seq on media via os-fs-scan-superblocks.
 (def- media-max-sb-seq ((be FsBackend) (m any)) -> i64
@@ -5558,7 +5302,7 @@
 ;; Verify R13-1 (nonce counter preserved & hot-tails restored on clean failed append after compaction),
 ;; R13-5 (rollover buffers 2nd entry & explicit flush retains partial leaf clean), & R13-6 (rekey 2^52-1 & sealed ERR_KIND).
 (def- test-crypto-r13-nonce-rollover-limits () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb)) (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 170 16) "r13a" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          (rc1 (os-fs-crypto-create-space st0 cc0 1 "r13-s1" 1 0 65536 65536 16 2 2048 64 (seq-bytes 171 32)))
@@ -5600,11 +5344,9 @@
          (rrk (os-fs-crypto-rekey-space st-max cc-fl cap1 1 7007 sid1 (seq-bytes 172 32)))
          (rps (os-fs-crypto-provision-sealed st-fl cc-fl 1 7008 sid1 1 0 63 "nope.bin" nil (map) "x"))
          (ok t)
-         (ok (chk (and (fx= (fsoutcome-kind (car r-fail)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car r-fail)) "ERR_NOT_ISSUED")
-                       (fx> (cryptocontext-enc-counter cc-rf) ctr-pre)
-                       (fx> (superblock-sb-seq (fsstore-sb st-rf)) sb-pre)
-                       (has ht-rf k2) (equal (aosk/enchottail-bytes (get ht-rf k2)) pre-b))
+         (ok (chk (and (clean-err? r-fail "ERR_NOT_ISSUED") (fx> (cryptocontext-enc-counter cc-rf) ctr-pre)
+                       (fx> (superblock-sb-seq (fsstore-sb st-rf)) sb-pre) (has ht-rf k2)
+                       (equal (aosk/enchottail-bytes (get ht-rf k2)) pre-b))
                   "crypto R13-1: clean failed append after compaction preserves bumped enc-counter & restores pre-append hot-tails" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car a50)) (fx= sz-a50 0)
                        (os-fs-outcome-ok-p (car a8)) (fx= sz-a8 64)
@@ -5612,21 +5354,19 @@
                        (os-fs-outcome-ok-p (car rfl)) (fx= sz-fl 76)
                        (has ht-fl k1) (not (aosk/enchottail-dirty (get ht-fl k1))) (fx= (aosk/enchottail-base-rem (get ht-fl k1)) 12))
                   "crypto R13-5: encrypted log rollover buffers 12B 2nd entry dirty & explicit flush retains partial leaf clean" ok))
-         (ok (chk (and (fx= (fsoutcome-kind (car rrk)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rrk)) "ERR_LIMIT")
+         (ok (chk (and (clean-err? rrk "ERR_LIMIT")
                        (fx= (keyslottable-table-gen (cryptocontext-key-table (cdr rrk))) tg-pre)
                        (not (fsstore-staged-slot-pending (fsoutcome-store (car rrk))))
                        (null (aosk/os-fs-crypto-find-slot-by-state (keyslottable-slots (cryptocontext-key-table (cdr rrk))) sid1 (AOSK-SLOT-STAGED-REKEY)))
                        (fx= (simmedia-op-count (fsstore-media (fsoutcome-store (car rrk)))) op-pre)
-                       (fx= (fsoutcome-kind (car rps)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rps)) "ERR_KIND"))
+                       (clean-err? rps "ERR_KIND"))
                   "crypto R13-6: rekey space_gen==2^52-1 zero-write ERR_LIMIT (no STAGED_REKEY) & online encrypted provision-sealed ERR_KIND" ok)))
     ok))
 
 ;; Verify R13-2: 15,000B multi-byte UTF-8 plaintext Space name + 10,000B multi-byte UTF-8 Snapshot name
 ;; stream across 4KiB T1-Enc parts with peak_scratch <= 10KiB, plus os-fs-crypto-run-plain-op on nor_dirty_tail=t.
 (def- test-crypto-r13-utf8-and-plain-op () -> bool !io
-  (let* ((eb 4096) (usable (fx* 64 eb)) (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 64)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (u3 (cat (bytes-byte 226) (cat (bytes-byte 130) (bytes-byte 172))))
          (nm15 (s/repeat u3 5000)) (sn10 (cat (s/repeat u3 3333) "z"))
@@ -5668,8 +5408,7 @@
                        (equal (snapshotrecord-name (get (spacestate-snapshots (get (fsstore-spaces st-r2) sidp2)) snid)) sn10))
                   "crypto R13-2b: 10,000B multi-byte UTF-8 Snapshot name compacts (4KiB parts) & remounts with peak_scratch<=10KiB" ok))
          (ok (chk (and (os-fs-outcome-ok-p (car rpop)) (not (fsstore-nor-dirty-tail st-pop))
-                       (fx> (cryptocontext-enc-counter cc-pop) ctr-pre)
-                       (res/ok-p (cdr rd-pop)) (equal (res/ok-val (cdr rd-pop)) "plain-after-t1-compact")
+                       (fx> (cryptocontext-enc-counter cc-pop) ctr-pre) (ok-is? (cdr rd-pop) "plain-after-t1-compact")
                        (res/ok-p rm-pop))
                   "crypto R13-2c: os-fs-crypto-run-plain-op compacts nor_dirty_tail via T1 4KiB parts & commits plaintext create cleanly" ok)))
     ok))
@@ -5687,7 +5426,7 @@
 ;; Verify R13-3 (authorized live same-Space dedup survives compaction + same-manifest delete & encrypted CID refused)
 ;; and R13-4 (NOR dirty-tail Cut-A mount compacts & publishes durable 3:FENCE(WIPE_DEK) on ring).
 (def- test-crypto-r13-sync-and-nor-cuta () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb)) (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 48)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          ;; R13-3a: authorized live class-0 sinks=63 object in sidp survives compaction even when same manifest deletes it
          (ri (cinit be usable (seq-bytes 177 16) "r13s" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
@@ -5745,7 +5484,7 @@
          (ok (chk (and (null diff-d) (os-fs-outcome-ok-p rimp-d)
                        (not (fsstore-nor-dirty-tail st-imp)) (null (fsstore-pending-cids st-imp))
                        (not (has (spacestate-entries (get (fsstore-spaces st-imp) sidp)) oid-old))
-                       (res/ok-p (cdr rd-imp)) (equal (res/ok-val (cdr rd-imp)) body))
+                       (ok-is? (cdr rd-imp) body))
                   "sync R13-3a: live same-Space dedup survives compaction + same-manifest delete with pending-cids clean & exact readback" ok))
          (ok (chk ok-enc-deny
                   "sync R13-3b: encrypted ciphertext CID reported missing by diff-cids & refused ERR_NOT_FOUND by sync-import" ok))
@@ -5763,15 +5502,13 @@
        (test-crypto-r13-utf8-and-plain-op)
        (test-crypto-r13-sync-and-nor-cuta)))
 
-;; ---------------------------------------------------------------------------
 ;; Suite 35 (Round-14 Final Sign-Off): Auth-Scoped Sync Dedup, Plain-Op Post-Compact Quota,
 ;; 19-Space Plain Create, Second Power Cut in Dirty-Tail Cut-A, Rollover Repair & Log-Close/Rekey Ceiling
-;; ---------------------------------------------------------------------------
 
 ;; Verify R14-1 (Codex HIGH #1): deleted dead blob, class-2 (same & other Space), other-Space class-0,
 ;; narrower-sink, same-manifest v-memo poisoning (cls=1+cls=0), and encrypted CID are all denied local reuse.
 (def- test-crypto-r14-sync-auth-dedup () -> bool !io
-  (let* ((eb 4096) (usable (fx* 48 eb)) (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 48)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 181 16) "r14s" kek-root)) (st0 (setup-domains (car ri))) (cc0 (cdr ri))
          (rcp1 (os-fs-create-space st0 1 "r14-sp1" 1 0 nil t 65536 65536 32 2 8192 4096)) (sidp (fsoutcome-val rcp1))
@@ -5825,8 +5562,7 @@
 ;; and zero-taint domain provenance dominance (blocking TYPE-TEXT re-typing of TYPE-PHOTO, write-only reuse,
 ;; and untainted hwm=0/sinks=63 probing of cls=1 or narrowed-sink CIDs).
 (def- test-crypto-r15-sync-vis-prov-dedup () -> bool !io
-  (let* ((eb 4096) (usable (fx* 32 eb)) (be (os-fs-make-ram-backend eb 16 usable))
-         (st0 (setup-domains (res/ok-val (os-fs-format be (os-fs-make-sim-media usable) (FS-TIER-T1) (seq-bytes 191 16) "r15s"))))
+  (afs* ((:t1 32 191 "r15s")
          (rc (os-fs-create-space st0 1 "r15-vis" 1 0 nil t 65536 65536 32 2 8192 4096)) (sid (fsoutcome-val rc))
          (mr (mint-root (fsoutcome-store rc) sid)) (cp (cdr mr))
          (st1 (fsoutcome-store (os-fs-sync-enable-space (car mr) cp 1 7500 sid t)))
@@ -5927,18 +5663,13 @@
          (r-ret (os-fs-crypto-create-plain-space st-w cc-w 1 "p-ret" 1 0 nil 16384 16384 16 1 1024 4096))
          (st-ret (fsoutcome-store (car r-ret))) (kt-ret (cryptocontext-key-table (cdr r-ret)))
          (ok t)
-         (ok (chk (and (fx= (len nm108) 10800) (os-fs-outcome-ok-p rseed)
-                       (fx= (fsoutcome-kind (car rpop)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rpop)) "ERR_QUOTA")
-                       (fx>= sb-delta 0) (fx<= sb-delta 1)
-                       (os-fs-outcome-ok-p (at ms1 0)) (fx<= (at ms1 2) 10000) (fx= (at ms1 3) 0)
+         (ok (chk (and (fx= (len nm108) 10800) (os-fs-outcome-ok-p rseed) (clean-err? rpop "ERR_QUOTA")
+                       (fx>= sb-delta 0) (fx<= sb-delta 1) (os-fs-outcome-ok-p (at ms1 0)) (fx<= (at ms1 2) 10000)
+                       (fx= (at ms1 3) 0)
                        (equal (spacestate-name (get (fsstore-spaces (fsoutcome-store (at ms1 0))) sidp)) nm108))
                   "crypto R14-2a: oversized run-plain-op fails ERR_QUOTA with sb_seq delta<=1 (no core 16KiB compact) & remounts <=10KiB scratch" ok))
-         (ok (chk (and (os-fs-outcome-ok-p (car rwip)) (os-fs-outcome-ok-p (car r128))
-                       (fx= (fsoutcome-kind (car r-unret)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car r-unret)) "ERR_LIMIT")
-                       (os-fs-outcome-ok-p (car r-ret))
-                       (fx= (len (map-keys (fsstore-spaces st-ret))) 19)
+         (ok (chk (and (os-fs-outcome-ok-p (car rwip)) (os-fs-outcome-ok-p (car r128)) (clean-err? r-unret "ERR_LIMIT")
+                       (os-fs-outcome-ok-p (car r-ret)) (fx= (len (map-keys (fsstore-spaces st-ret))) 19)
                        (fx= (aosk/os-fs-crypto-count-wiped-slots (keyslottable-slots kt-ret) 0) 0)
                        (aosk/os-fs-crypto-i64-in-list-p 19 (keyslottable-retired-ids kt-ret)))
                   "crypto R14-2b: create-plain-space rejects unretirable 19th WIPED (ERR_LIMIT) & retires retirable WIPED then succeeds" ok)))
@@ -5992,14 +5723,14 @@
                        (aosk/os-fs-crypto-i64-in-list-p sidw (keyslottable-retired-ids kt-r1))
                        (res/ok-p rm2))
                   "crypto R16-4: genuine Cut B2 remount directly retires WIPED->retired_ids with ZERO 3:FENCE & ZERO extra compaction (sb_seq +1)" ok))
-         (ok (chk (and (res/err-p rm-bf) (s/starts-with (res/err-err rm-bf) "ERR_CORRUPT"))
+         (ok (chk (err-is? rm-bf "ERR_CORRUPT")
                   "crypto R16-3: noncanonical cleartext 3:FENCE(WIPE_DEK) fails closed ERR_CORRUPT (zero media writes)" ok)))
     ok))
 
 ;; Verify R14-4 (Codex R13 M2): rollover COMMITTED-REPAIR maps to FS-OUTCOME-ERR-CLEAN "ERR_STATE: repair_pending_rollover_sealed"
 ;; preserving committed old leaf + repair_pending=t without accepting the incoming 2nd entry.
 (def- test-crypto-r14-rollover-repair () -> bool !io
-  (let* ((eb 4096) (usable (fx* 32 eb)) (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 32)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 188 16) "r14r" kek-root))
          (rce (os-fs-crypto-create-space (setup-domains (car ri)) (cdr ri) 1 "r14-roll" 1 0 32768 32768 16 2 2048 64 (seq-bytes 189 32)))
@@ -6035,7 +5766,7 @@
 ;; Verify R14-5 (Codex R13 M3 + Neon R13 L1): os-fs-crypto-log-close drops clean tail, preserves dirty tail,
 ;; rejects unauthorized & ONESHOT caps without burning; rekey-space at sb_seq==2^52-2 is zero-write ERR_LIMIT.
 (def- test-crypto-r14-log-close-and-rekey-sb () -> bool !io
-  (let* ((eb 4096) (usable (fx* 32 eb)) (be (os-fs-make-ram-backend eb 16 usable))
+  (afs* ((:ram 32)
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
          (ri (cinit be usable (seq-bytes 190 16) "r14c" kek-root))
          (rce (os-fs-crypto-create-space (setup-domains (car ri)) (cdr ri) 1 "r14-lc" 1 0 32768 32768 16 2 2048 64 (seq-bytes 191 32)))
@@ -6073,8 +5804,7 @@
          (kt-rk (cryptocontext-key-table (cdr rrk)))
          (ok t)
          (ok (chk (and clean-pre
-                       (fx= (fsoutcome-kind (car r-unauth)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car r-unauth)) "ERR_RIGHTS")
+                       (clean-err? r-unauth "ERR_RIGHTS")
                        (fx= (fsoutcome-kind (car r-os)) (FS-OUTCOME-ERR-CLEAN))
                        (or (s/starts-with (fsoutcome-err (car r-os)) "ERR_RIGHTS")
                            (s/starts-with (fsoutcome-err (car r-os)) "ERR_ONESHOT"))
@@ -6083,8 +5813,7 @@
                        (os-fs-outcome-ok-p (car r-cl2)) (has (cryptocontext-hot-tails (cdr r-cl2)) hk)
                        (aosk/enchottail-dirty (get (cryptocontext-hot-tails (cdr r-cl2)) hk)))
                   "crypto R14-5a: os-fs-crypto-log-close drops clean tail, preserves dirty tail, rejects unauth & ONESHOT without burning" ok))
-         (ok (chk (and (fx= (fsoutcome-kind (car rrk)) (FS-OUTCOME-ERR-CLEAN))
-                       (s/starts-with (fsoutcome-err (car rrk)) "ERR_LIMIT")
+         (ok (chk (and (clean-err? rrk "ERR_LIMIT")
                        (fx= (simmedia-op-count (fsstore-media (fsoutcome-store (car rrk)))) ops-pre)
                        (fx= (keyslottable-table-gen kt-rk) tgen-pre)
                        (null (aosk/os-fs-crypto-find-slot-by-state (keyslottable-slots kt-rk) sid (AOSK-SLOT-STAGED-REKEY))))

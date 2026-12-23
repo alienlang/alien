@@ -38,9 +38,7 @@
     passed
     (progn (print-err (cat "[FAIL] os_whole_kernel: " msg)) nil)))
 
-;; ---------------------------------------------------------------------------
 ;; 1. Module discipline (Section 7 item 1)
-;; ---------------------------------------------------------------------------
 
 ;; Index of the first line at or after i that starts a new top-level module item (two-space indent, not a
 ;; continuation), or n.
@@ -360,9 +358,7 @@
                   "lib/os/whole_ceilings.aln imports only result" ok)))
     ok))
 
-;; ---------------------------------------------------------------------------
 ;; 1b. Advisory adapters (Section 4.9, Section 7 item 1)
-;; ---------------------------------------------------------------------------
 
 ;; An unscoped Space cap of dom 3 on Space 2 with the given flags, sinks and lease.
 (def- space-cap ((flags i64) (sinks i64) (lease i64)) -> acc/CapRecord
@@ -429,9 +425,7 @@
     (chk (and adm (not (os-fs-check-egress st slot 3 20 16)))
          "FsStore: the adapter admits path 3 on the slot while os-fs-check-egress refuses sink 16 (advisory only)" t)))
 
-;; ---------------------------------------------------------------------------
 ;; 3. Appendix C witnesses
-;; ---------------------------------------------------------------------------
 
 ;; a with element i replaced by v.
 (def- lset ((a (list i64)) (i i64) (v i64)) -> (list i64)
@@ -630,9 +624,7 @@
   (let* ((r (witness-loop (append (witnesses-a) (append (witnesses-b) (witnesses-c))) t 0)))
     (if (cdr r) (progn (print (cat "[OK] os_whole_kernel: " (str (car r)) " Appendix C witness verdicts")) t) nil)))
 
-;; ---------------------------------------------------------------------------
 ;; 6. Scalar parity of Root 2 with W5b (Section 7 item 6)
-;; ---------------------------------------------------------------------------
 
 ;; Root 2 over the grid point (read cap of caller 3 on Space 2, egress cap of caller 3).
 (def- grid-root ((path i64) (cls i64) (h i64) (f i64) (fo i64) (own i64) (cs i64) (os i64) (rs i64) (es i64)) -> bool
@@ -700,9 +692,7 @@
              t)
       (chk nil (cat "scalar parity: " (str (car r)) " mismatches, " (str (cdr r)) " admitted") t))))
 
-;; ---------------------------------------------------------------------------
 ;; 2. Zero-edit set (Section 2.2)
-;; ---------------------------------------------------------------------------
 
 ;; True iff p lies in the explicit Section 2.2 zero-edit set (closure members are checked by the umbrella gate).
 (def- explicit-protected-p ((p str)) -> bool
@@ -868,9 +858,7 @@
                     1)
              (progn (print-err (cat "[FAIL] os_whole_kernel: zero-edit set touched: " (string-join bad ", "))) -1)))))))
 
-;; ---------------------------------------------------------------------------
 ;; 7. Strict compilation and the allocation-free call graph (Section 8 item 5)
-;; ---------------------------------------------------------------------------
 
 ;; Function name -> complete `(func NAME ...)` text of every `(func ...)` in an `(air-module ...)` dump.
 (def- air-funcs ((txt str)) -> (map str str) !try

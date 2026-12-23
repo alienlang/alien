@@ -13,6 +13,7 @@
 (import browser.aml_style :as st)
 (import browser.decode :as dec)
 (import browser.paint :as pt)
+(import browser_test_helpers :only (when-ok when-err ok-or pack-bytes))
 
 ;; Record a passing check or print the failing check name and poison the running tally.
 (def check ((ok bool) (name str) (passed i64)) -> i64 !io
@@ -22,21 +23,13 @@
       (print (cat "[FAIL] " name "\n"))
       -1000000)))
 
-;; Pack a list of byte integers (0..255) into a binary string.
-(def bytes-of-go ((bs (list i64)) (sb !strbuf)) -> str
-  (if (null bs)
-    (strbuf-to-str sb)
-    (bytes-of-go (cdr bs) (strbuf-push-byte! sb (car bs)))))
-
 ;; Build a binary string from a list of byte values.
 (def bytes-of ((bs (list i64))) -> str
-  (bytes-of-go bs (strbuf-new (len bs))))
+  (pack-bytes bs (strbuf-new (len bs))))
 
 ;; True when res is an Err whose message contains sub-s.
 (def (err-with? a) ((r (res/Result a str)) (sub-s str)) -> bool
-  (match r
-    ((res/Ok _) nil)
-    ((res/Err e) (fx>= (string-find e sub-s 0) 0))))
+  (when-err (e r) (fx>= (string-find e sub-s 0) 0)))
 
 ;; --- Group 1 helpers: pure-Alien transitive module import scanner ---
 
@@ -206,17 +199,15 @@
 
 ;; True when decode-image-bytes returns a 1x1 red RGBA bitmap (255, 0, 0, 255).
 (def red-1x1-ok? ((r (res/Result pt/BitmapAsset str))) -> bool
-  (match r
-    ((res/Err _) nil)
-    ((res/Ok bm)
-     (let ((px (pt/bitmapasset-rgba bm)))
-       (and (fx= (pt/bitmapasset-w bm) 1)
-            (fx= (pt/bitmapasset-h bm) 1)
-            (fx= (u8-vec-len px) 4)
-            (fx= (at px 0) 255)
-            (fx= (at px 1) 0)
-            (fx= (at px 2) 0)
-            (fx= (at px 3) 255))))))
+  (when-ok (bm r)
+    (let ((px (pt/bitmapasset-rgba bm)))
+      (and (fx= (pt/bitmapasset-w bm) 1)
+           (fx= (pt/bitmapasset-h bm) 1)
+           (fx= (u8-vec-len px) 4)
+           (fx= (at px 0) 255)
+           (fx= (at px 1) 0)
+           (fx= (at px 2) 0)
+           (fx= (at px 3) 255)))))
 
 ;; Group 2: live browser.decode/decode-image-bytes parity across all 4 switched codec imports.
 (def test-decode-codecs ((p0 i64)) -> i64 !io
@@ -530,16 +521,14 @@
          (bad-bd (list (sx/SxList (list (sx/SxAtom "style") (sx/SxAtom "s")
                                         (sx/SxList (list (sx/SxAtom "border")
                                                          (sx/SxAtom "2px")))))))
-         (p (check (and (match (st/parse-theme-form (list tok-form base-form child-form) lims)
-                          ((res/Err _) nil)
-                          ((res/Ok env1)
-                           (let* ((ms (st/styleenv-styles env1))
-                                  (ch (get-or ms "child" st0)))
-                             (and (has ms "base") (has ms "child")
-                                  (fx= (ast/computedstyle-bg-rgba ch) 287454207)
-                                  (fx= (ast/computedstyle-border-w-q4 ch) 32)
-                                  (fx= (ast/computedstyle-border-rgba ch) 2882400255)
-                                  (fx= (ast/computedstyle-fg-rgba ch) 4294967295)))))
+         (p (check (and (when-ok (env1 (st/parse-theme-form (list tok-form base-form child-form) lims))
+                          (let* ((ms (st/styleenv-styles env1))
+                                 (ch (get-or ms "child" st0)))
+                            (and (has ms "base") (has ms "child")
+                                 (fx= (ast/computedstyle-bg-rgba ch) 287454207)
+                                 (fx= (ast/computedstyle-border-w-q4 ch) 32)
+                                 (fx= (ast/computedstyle-border-rgba ch) 2882400255)
+                                 (fx= (ast/computedstyle-fg-rgba ch) 4294967295))))
                         (err-with? (st/parse-theme-form bad-theme lims) "ERR_STYLE:")
                         (err-with? (st/parse-theme-form bad-bd lims) "ERR_STYLE:"))
                    "slim-data-aml-style-theme-token-border-extends" p)))

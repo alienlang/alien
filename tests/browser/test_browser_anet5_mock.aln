@@ -22,6 +22,7 @@
 (import browser.omnibox_search :as ob)
 (import browser.storage_sync :as bsync)
 (import browser.os_browser :as osb)
+(import browser_test_helpers :only (rep-byte hdrs-has? make-pks))
 
 ;; Build a named boolean check entry.
 (def- ck ((name str) (ok bool)) -> (pair str bool)
@@ -42,12 +43,6 @@
   (let ((f (tally name xs 0)))
     (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (len xs)) " checks, " (str f) " failed"))
     (vec (len xs) f)))
-
-;; Repeat ASCII byte b n times into a string (tail-recursive).
-(def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0)
-    (strbuf-to-str sb)
-    (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
 
 ;; True iff any OmniboxHit in hs has document id == target.
 (def- hits-have-id? ((hs (list ob/OmniboxHit)) (target i64)) -> bool
@@ -124,7 +119,7 @@
          ;; Fail-closed validation checks.
          (bad-kind (ob/omnibox-index-add idx0 (ob/make-omniboxdoc 99 "invalid" "https://x.org" "x" 1)))
          (bad-id (ob/omnibox-index-add idx0 (ob/make-omniboxdoc 0 "tab" "https://x.org" "x" 1)))
-         (big-url (repeat-byte 97 2049 (strbuf-new 2050)))
+         (big-url (rep-byte 97 2049 (strbuf-new 2050)))
          (bad-url (ob/omnibox-index-add idx0 (ob/make-omniboxdoc 99 "tab" big-url "x" 1))))
     (section "browser.omnibox_search"
              (list
@@ -191,8 +186,8 @@
                            (res/ok-val (bsync/browser-sync-join-group
                                          (res/ok-val (bsync/browser-sync-new 3 nil)) gid)))))
          ;; Oversized URL and title fail closed.
-         (big-u (repeat-byte 117 2049 (strbuf-new 2050)))
-         (big-t (repeat-byte 116 513 (strbuf-new 514)))
+         (big-u (rep-byte 117 2049 (strbuf-new 2050)))
+         (big-t (rep-byte 116 513 (strbuf-new 514)))
          (err-big-url (bsync/browser-sync-upsert-bookmark a0 1 big-u "ok" "" 1000))
          (err-big-title (bsync/browser-sync-upsert-bookmark a0 1 "https://a.org" big-t "" 1000))
          ;; Peer A writes bookmarks 1, 2, 3 and history 10.
@@ -257,13 +252,6 @@
          (st2 (wp/os-net-wasm-fs-register-domain st1 3 "files" nil))
          (st3 (wp/os-net-wasm-fs-register-domain st2 5 "alien-browser" nil)))
     (wp/os-net-wasm-fs-register-domain st3 6 "alien-pic" nil)))
-
-;; True iff any pair in hs has key equal to target (case-insensitive).
-(def- hdrs-has-lc? ((hs (list (pair str str))) (want-lc str)) -> bool
-  (cond
-    ((null hs) nil)
-    ((equal (bytes-ascii-downcase (car (car hs))) want-lc) t)
-    (t (hdrs-has-lc? (cdr hs) want-lc))))
 
 ;; True iff NetOutcome carries NetOk.
 (def- net-ok-p ((out abi/NetOutcome)) -> bool
@@ -351,13 +339,13 @@
              (list
                (ck "broker-owned headers stripped (only Accept & X-App-Trace remain)"
                    (and (fx= (len clean-hdrs) 2)
-                        (hdrs-has-lc? clean-hdrs "accept")
-                        (hdrs-has-lc? clean-hdrs "x-app-trace")
-                        (not (hdrs-has-lc? clean-hdrs "host"))
-                        (not (hdrs-has-lc? clean-hdrs "proxy-authorization"))
-                        (not (hdrs-has-lc? clean-hdrs "transfer-encoding"))
-                        (not (hdrs-has-lc? clean-hdrs "idempotency-key"))
-                        (not (hdrs-has-lc? clean-hdrs "accept-encoding"))))
+                        (hdrs-has? clean-hdrs "accept")
+                        (hdrs-has? clean-hdrs "x-app-trace")
+                        (not (hdrs-has? clean-hdrs "host"))
+                        (not (hdrs-has? clean-hdrs "proxy-authorization"))
+                        (not (hdrs-has? clean-hdrs "transfer-encoding"))
+                        (not (hdrs-has? clean-hdrs "idempotency-key"))
+                        (not (hdrs-has? clean-hdrs "accept-encoding"))))
                (ck "nav-req allows GET/HEAD/POST with redirect_limit=0 to public HTTPS"
                    (and nav-get-ok nav-head-ok nav-post-ok))
                (ck "nav-req rejects redirect_limit != 0 and unsupported methods"
@@ -384,10 +372,6 @@
     (reverse acc)
     (make-tombstone-rows (fx+ i 1) n
       (cons (dbsync/SyncRowGran (rg/make-rowgranrow i (rg/make-regver 65536 1) (rg/RowRegDeleted))) acc))))
-
-;; Build a list of `n` consecutive primary keys starting at `pk`.
-(def- make-pks ((pk i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) (reverse acc) (make-pks (fx+ pk 1) (fx- n 1) (cons pk acc))))
 
 ;; Build ReqRowsFor items of up to 64 PKs each totaling `rem` fingerprint/key entries.
 (def- make-pk-items ((rem i64) (pk i64) (acc (list dbsync/SyncReqItem))) -> (list dbsync/SyncReqItem)
@@ -430,7 +414,7 @@
          ;; Hostile frames: bad magic, truncated (< 64 B), oversized (> 256 KiB), bad CRC.
          (bad-magic (cat "XXXX" (sub req-raw 4 (len req-raw))))
          (trunc-raw (sub req-raw 0 32))
-         (over-raw (cat "ADMC" (repeat-byte 65 262141 (strbuf-new 262142))))
+         (over-raw (cat "ADMC" (rep-byte 65 262141 (strbuf-new 262142))))
          (bad-crc (cat (sub req-raw 0 (fx- (len req-raw) 1))
                        (if (fx= (byte req-raw (fx- (len req-raw) 1)) 0) "A" "\0")))
          (bad-resp-crc (cat (sub resp-raw 0 (fx- (len resp-raw) 1))
@@ -471,7 +455,7 @@
          (bms-a6 (bsync/browser-sync-export-bookmarks a6))
          (bms-b4 (bsync/browser-sync-export-bookmarks b4))
          ;; Multi-step pause on 256 KiB per-exchange ceiling: 160 x ~1900 B bookmarks (> 300 KiB total).
-         (pad1850 (repeat-byte 120 1850 (strbuf-new 1850)))
+         (pad1850 (rep-byte 120 1850 (strbuf-new 1850)))
          (pa0 (seed-large-bms (res/ok-val (bsync/browser-sync-confirm-group
                                             (res/ok-val (bsync/browser-sync-create-group
                                                           (res/ok-val (bsync/browser-sync-new 111 nil)) 910))))
