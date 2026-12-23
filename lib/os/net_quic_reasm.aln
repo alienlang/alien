@@ -383,6 +383,21 @@
            ((s8 !strbuf) (push-vlq-len s7 (fx+ 4 plen))))
       (strbuf-to-str (push-be32 s8 pn))))
 
+  ;; Append n zero bytes to !strbuf in 4-byte strides.
+  (def- push-zeros-into! ((sb !strbuf) (n i64)) -> !strbuf
+    (cond
+      ((fx>= n 4) (push-zeros-into! (strbuf-push-u32! sb 0) (fx- n 4)))
+      ((fx> n 0) (push-zeros-into! (strbuf-push-byte! sb 0) (fx- n 1)))
+      (t sb)))
+
+  ;; Pad body with pad zero bytes in a single !strbuf allocation.
+  (def- pad-body-zeros ((body str) (pad i64)) -> str
+    (if (fx<= pad 0)
+      body
+      (let* (((sb !strbuf) (strbuf-new (fx+ (len body) pad)))
+             ((s1 !strbuf) (strbuf-push-str! sb body)))
+        (strbuf-to-str (push-zeros-into! s1 pad)))))
+
   ;; Pad a Client Initial plaintext so hdr || ct reaches >= min-dgram bytes (RFC 9000 §14.1), returning (hdr . pt).
   ;; Handles the edge case where a huge Retry token makes 4+len(pt)+16 < 64 (1B VLQ vs 2B probe VLQ), and clamps
   ;; min-dgram to 65535 (max UDP datagram length) so hostile callers cannot trigger an OOM allocation.
@@ -392,11 +407,11 @@
            (probe (os-net-quic-build-long-hdr 0 dcid scid tok target pn))
            (min-pt (fx- target (fx+ (len probe) 16)))
            (pad-len (if (fx> min-pt (len body)) (fx- min-pt (len body)) 0))
-           (pt0 (if (fx> pad-len 0) (cat body (os-net-quic-make-zeros pad-len)) body))
+           (pt0 (pad-body-zeros body pad-len))
            (hdr0 (os-net-quic-build-long-hdr 0 dcid scid tok (fx+ (len pt0) 16) pn))
            (short (fx- target (fx+ (len hdr0) (fx+ (len pt0) 16)))))
       (if (fx> short 0)
-        (let* ((pt1 (cat pt0 (os-net-quic-make-zeros short)))
+        (let* ((pt1 (pad-body-zeros body (fx+ pad-len short)))
                (hdr1 (os-net-quic-build-long-hdr 0 dcid scid tok (fx+ (len pt1) 16) pn)))
           (cons hdr1 pt1))
         (cons hdr0 pt0))))
@@ -412,14 +427,12 @@
                (b0-mask (if is-long 15 31))
                (b0 (fxxor (byte hdr 0) (fxand (byte m5 0) b0-mask)))
                (pn-off (fx- hlen 4))
+               (pn-masked (fxxor (bytes-u32-at hdr pn-off) (bytes-u32-at m5 1)))
                ((sb !strbuf) (strbuf-new (fx+ hlen clen)))
                ((s1 !strbuf) (strbuf-push-byte! sb b0))
-               ((s2 !strbuf) (strbuf-push-str! s1 (sub hdr 1 pn-off)))
-               ((s3 !strbuf) (strbuf-push-byte! s2 (fxxor (byte hdr pn-off) (byte m5 1))))
-               ((s4 !strbuf) (strbuf-push-byte! s3 (fxxor (byte hdr (fx+ pn-off 1)) (byte m5 2))))
-               ((s5 !strbuf) (strbuf-push-byte! s4 (fxxor (byte hdr (fx+ pn-off 2)) (byte m5 3))))
-               ((s6 !strbuf) (strbuf-push-byte! s5 (fxxor (byte hdr (fx+ pn-off 3)) (byte m5 4)))))
-          (strbuf-to-str (strbuf-push-str! s6 ct))))))
+               ((s2 !strbuf) (if (fx> pn-off 1) (strbuf-push-slice! s1 hdr 1 pn-off) s1))
+               ((s3 !strbuf) (strbuf-push-u32! s2 pn-masked)))
+          (strbuf-to-str (strbuf-push-str! s3 ct))))))
 
   ;; Append fresh stream bytes to per-stream (total-bytes . rev-chunks) map entry in O(1).
   (def os-net-quic-rx-acc-push ((acc (map i64 (pair i64 (list str)))) (sid i64)
