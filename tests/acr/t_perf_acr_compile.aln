@@ -210,9 +210,53 @@
       (assert-a64-branch-stub img code-off code-va "rt_w2s_unwind_try_jit" "rt_aot_jit_unwind")
       (assert-a64-branch-stub img code-off code-va "rt_w1s_sb_gc_entry" "rt_w1s_gc_entry_nosb")
       (assert-ok "rt_w2s_sb_runner absent" (null (elf-sym-info img "rt_w2s_sb_runner")))
+      (assert-ok "rt_acr_spawn_link_install absent on a64 t01" (null (elf-sym-info img "rt_acr_spawn_link_install")))
+      (assert-ok "rt_acr_propagate_links absent on a64 t01" (null (elf-sym-info img "rt_acr_propagate_links")))
+      (assert-ok "rt_acr_mons_reap absent on a64 t01" (null (elf-sym-info img "rt_acr_mons_reap")))
+      (assert-ok "rt_acr_decode_local_down absent on a64 t01" (null (elf-sym-info img "rt_acr_decode_local_down")))
       (assert-ok "rt_sandbox_worker_main is small exit stub"
         (let ((sw (elf-sym-info img "rt_sandbox_worker_main")))
           (and (pairp sw) (fx> (cdr sw) 0) (fx<= (cdr sw) 24)))))))
+
+;; Verify closed-binary ACR feature shaking for links, spawn-link, and monitors: plain actor programs omit all link and
+;; monitor hooks, link-only programs retain propagate_links while omitting spawn_link_install and monitor hooks, and
+;; spawn-link and first-class monitor programs retain their exact hooks and preserve runtime behavior.
+(def- check-link-mon-shaking ((wd str)) -> bool (!fs !exec)
+  (let ((t01-dbg (sh/path-join wd "shake-t01-x64-dbg"))
+        (lnk-src (sh/path-join wd "shake-link.aln"))
+        (lnk-bin (sh/path-join wd "shake-link-x64"))
+        (sl-src (sh/path-join wd "shake-slink.aln"))
+        (sl-bin (sh/path-join wd "shake-slink-x64"))
+        (mon-src (sh/path-join wd "shake-mon.aln"))
+        (mon-bin (sh/path-join wd "shake-mon-x64")))
+    (run-ok "build-t01-x64-dbg"
+      (list "build/alien" "--acr" "-g" "--file" "tests/acr/t01_basic_ping_pong.aln" "--bin" t01-dbg))
+    (let ((img0 (read-file t01-dbg)))
+      (assert-ok "t01 x64 shakes rt_acr_spawn_link_install" (null (elf-sym-info img0 "rt_acr_spawn_link_install")))
+      (assert-ok "t01 x64 shakes rt_acr_spawn_link_undo" (null (elf-sym-info img0 "rt_acr_spawn_link_undo")))
+      (assert-ok "t01 x64 shakes rt_acr_propagate_links" (null (elf-sym-info img0 "rt_acr_propagate_links")))
+      (assert-ok "t01 x64 shakes rt_acr_mons_reap" (null (elf-sym-info img0 "rt_acr_mons_reap")))
+      (assert-ok "t01 x64 shakes rt_acr_decode_local_down" (null (elf-sym-info img0 "rt_acr_decode_local_down"))))
+    (write-file lnk-src
+      "(import acr_supervisor :as sup)\n(def- die () !actors (recv) (error \"boom\"))\n(def xa-cli-main () (!io !actors !dyn) (sup/trap-exit t) (let ((f sup/link) (c (spawn die nil))) (f c) (send c 1) (let ((m (recv))) (print (cat \"LNK:\" (str (car m)))) 0)))\n")
+    (write-file sl-src
+      "(import acr_supervisor :as sup)\n(def xa-cli-main () (!io !actors !dyn) (sup/trap-exit t) (let* ((g sup/spawn-link) (_c (g (lambda () (error \"boom\")))) (m (recv))) (print (cat \"SL:\" (str (car m)))) 0))\n")
+    (write-file mon-src
+      "(def- w () !actors (recv) nil)\n(def xa-cli-main () (!io !actors !dyn) (let* ((f monitor) (c (spawn w nil)) (_r (f c)) (_go (send c 1)) (d (recv))) (print (cat \"MON:\" (str (car d)) \":\" (str (nth 2 d)))) 0))\n")
+    (run-ok "build-shake-link" (list "build/alien" "--acr" "--lib-dir" "lib" "-g" "--file" lnk-src "--bin" lnk-bin))
+    (run-ok "build-shake-slink" (list "build/alien" "--acr" "--lib-dir" "lib" "-g" "--file" sl-src "--bin" sl-bin))
+    (run-ok "build-shake-mon" (list "build/alien" "--acr" "-g" "--file" mon-src "--bin" mon-bin))
+    (let ((il (read-file lnk-bin)) (is (read-file sl-bin)) (im (read-file mon-bin)))
+      (assert-ok "link-only keeps rt_acr_propagate_links" (pairp (elf-sym-info il "rt_acr_propagate_links")))
+      (assert-ok "link-only shakes rt_acr_spawn_link_install" (null (elf-sym-info il "rt_acr_spawn_link_install")))
+      (assert-ok "link-only shakes rt_acr_mons_reap" (null (elf-sym-info il "rt_acr_mons_reap")))
+      (assert-ok "spawn-link keeps rt_acr_spawn_link_install" (pairp (elf-sym-info is "rt_acr_spawn_link_install")))
+      (assert-ok "spawn-link keeps rt_acr_propagate_links" (pairp (elf-sym-info is "rt_acr_propagate_links")))
+      (assert-ok "first-class monitor keeps rt_acr_mons_reap" (pairp (elf-sym-info im "rt_acr_mons_reap")))
+      (assert-ok "first-class monitor keeps rt_acr_decode_local_down" (pairp (elf-sym-info im "rt_acr_decode_local_down"))))
+    (and (assert-ok "link-only run" (str-has-p (run-ok "run-shake-link" (list lnk-bin)) "LNK:exit"))
+         (assert-ok "spawn-link run" (str-has-p (run-ok "run-shake-slink" (list sl-bin)) "SL:exit"))
+         (assert-ok "first-class monitor run" (str-has-p (run-ok "run-shake-mon" (list mon-bin)) "MON:down:normal")))))
 
 ;; Verify AArch64 ACR startup/trampoline modes: direct cli-args, first-class cli-args closure, generic --call,
 ;; and xa-try unwind with OTel off and on.
@@ -317,6 +361,7 @@
                (check-par-user-codegen wd qemu)
                (check-tree-shaking wd qemu)
                (check-a64-nonjit-syms wd)
+               (check-link-mon-shaking wd)
                (check-a64-cli-and-otel wd qemu)
                (check-actor-free-delegation wd)))))
     (if (fx= (len qemu) 0)

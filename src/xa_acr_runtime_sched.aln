@@ -433,10 +433,10 @@ w 48)ldp(+ stc_r 127576)lr(@l(+ stc_r 123136)0))(@s ldp 0(-(@l ldp 0)1))(if(and(
 \"acr_live_actors\"))0 -1)(call-void\"rt_acr_live_put\"stc_r 0)))($x12 ghead(call-void
 \"rt_acr_mlane_free_list\"ghead))(if(u> amsg 15)(call-void\"rt_acr_sarg_free\"amsg))($x9(cur mhead)(while(
 != cur 0)($x9(nxt(@l cur 0))($x12(and(@l cur 16)(shl 1 57))(call-void\"rt_acr_mv_drop\"cur)(call-void
-\"rt_acr_msg_free\"cur))(set! cur nxt))))($x12(@la act 176)(call-void\"rt_acr_propagate_links\"act is_err)
-)(if(or(!= imon 0)(!= mons 0))($x8(nid(@gla\"rt_node_id\")lid(and(@l
+\"rt_acr_msg_free\"cur))(set! cur nxt))))(impl(acr-no-links(progn))(portable($x12(@la act 176)(call-void\"rt_acr_propagate_links\"act is_err)
+)))(impl(acr-no-monitors(progn))(portable(if(or(!= imon 0)(!= mons 0))($x8(nid(@gla\"rt_node_id\")lid(and(@l
 act 0)4294967295)raw_pid(or(shl nid 32)lid))(call-void\"rt_acr_mons_reap\"imon mons
-raw_pid is_err)))(call-void
+raw_pid is_err)))))(call-void
 \"rt_acr_desc_release\"act)))"))
 
 ;; Emit the allocation failure path for an actor without a slab slot.
