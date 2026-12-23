@@ -6,6 +6,7 @@
 ;;;      with 0xC0 label compression pointers, plus acr-dns-resolve for "127.0.0.1", "::1", and "localhost"
 
 (import acr_net)
+(import acr_pure_helpers :only (u16-be u32-be skip-qname))
 
 ;; Assert that cond-ok is truthy, aborting with a clear diagnostic message otherwise.
 (def- assert-ok ((label str) cond-ok)
@@ -246,33 +247,10 @@
 ;; Phase 3: Pure-Alien RFC-1035 DNS Resolver & In-Process Mock DNS Server
 ;; ============================================================================
 
-;; Encode an unsigned 16-bit big-endian integer into 2 bytes.
-(def- u16-be ((v i64)) -> str
-  (bytes-concat
-    (list (bytes-byte (fxand (fxshr v 8) 255))
-          (bytes-byte (fxand v 255)))))
-
-;; Encode an unsigned 32-bit big-endian integer into 4 bytes.
-(def- u32-be ((v i64)) -> str
-  (bytes-concat
-    (list (bytes-byte (fxand (fxshr v 24) 255))
-          (bytes-byte (fxand (fxshr v 16) 255))
-          (bytes-byte (fxand (fxshr v 8) 255))
-          (bytes-byte (fxand v 255)))))
-
 ;; Read an unsigned 16-bit big-endian integer from pkt at off.
 (def- read-u16-be ((pkt str) (off i64)) -> i64
   (fxor (fxshl (char-code-at pkt off) 8)
         (char-code-at pkt (fx+ off 1))))
-
-;; Find the end of an uncompressed QNAME starting at off (returns offset after trailing 0).
-(def- skip-qname ((pkt str) (off i64) (plen i64)) -> i64
-  (if (fx>= off plen)
-    -1
-    (let ((b (char-code-at pkt off)))
-      (if (fx= b 0)
-        (fx+ off 1)
-        (skip-qname pkt (fx+ (fx+ off 1) b) plen)))))
 
 ;; Build a mock RFC-1035 response with 0xC0 compression pointers for A (1) or AAAA (28) queries.
 (def- build-mock-dns-reply ((req str)) -> str

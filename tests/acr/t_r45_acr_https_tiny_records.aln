@@ -14,20 +14,14 @@
 (import acr_net :as net)
 (import acr_tls :as tls)
 (import acr_http :as http)
+(import acr_test_helpers :only (now-ms))
+(import acr_pure_helpers :only (repeat-to))
 
 ;; Abort the fixture with a diagnostic when ok is false.
 (def- check ((label str) (ok bool)) -> bool !io
   (if ok
     (progn (print (cat "  [ok] " label)) t)
     (error (cat "t_r45_acr_https_tiny_records FAIL: " label))))
-
-;; Current monotonic time in milliseconds.
-(def- now-ms () -> i64 !io
-  (fx/ (sys-time-ns) 1000000))
-
-;; acc doubled until it holds at least n bytes, then cut to n.
-(def- fill ((acc str) (n i64)) -> str
-  (if (fx>= (len acc) n) (sub acc 0 n) (fill (cat acc acc) n)))
 
 ;; Count the occurrences of needle in s from index from.
 (def- count-of ((s str) (needle str) (from i64) (n i64)) -> i64
@@ -67,6 +61,10 @@
 (def- send-in ((port i64) (pin str) (wire str) (step i64)) -> str (!io !fs-ro)
   (exchange port pin (lambda ((c tls/TLSConnection)) -> (? tls/TLSConnection) (write-pieces c wire 0 step))))
 
+;; Send wire as TLS records of step bytes each and check (label) that the reply contains want.
+(def- check-reply ((port i64) (pin str) (wire str) (step i64) (want str) (label str)) -> bool (!io !fs-ro)
+  (check label (fx>= (string-find (send-in port pin wire step) want 0) 0)))
+
 ;; Handler: answers the path, the X-Pad length and the body so the client can check the parsed request exactly.
 (def- echo-handler ((req http/HttpReq)) -> http/HttpHandlerOut !io
   (let* ((hdrs (get req ':headers))
@@ -76,7 +74,7 @@
 
 ;; A request with an n-byte X-Pad header, the given Connection header and a Content-Length body.
 (def- pad-req ((path str) (n i64) (conn-hdr str) (body str)) -> str
-  (cat "POST " path " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: " conn-hdr "\r\nX-Pad: " (fill "p" n)
+  (cat "POST " path " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: " conn-hdr "\r\nX-Pad: " (repeat-to "p" n)
        "\r\nContent-Length: " (str (len body)) "\r\n\r\n" body))
 
 ;; The body of the reply the echo handler gives for path, pad length n and body.
@@ -95,21 +93,18 @@
 (def- test-odd-records ((port i64) (pin str) (steps (list i64))) -> bool (!io !fs-ro)
   (if (null steps)
     t
-    (let* ((step (car steps))
-           (wire (pad-req "/odd" 500 "close" "xyz"))
-           (txt (send-in port pin wire step)))
-      (check (cat "request in " (str step) "-byte records parses exactly")
-        (fx>= (string-find txt (echo-body "/odd" 500 "xyz") 0) 0))
+    (progn
+      (check-reply port pin (pad-req "/odd" 500 "close" "xyz") (car steps) (echo-body "/odd" 500 "xyz")
+        (cat "request in " (str (car steps)) "-byte records parses exactly"))
       (test-odd-records port pin (cdr steps)))))
 
 ;; A chunked body with extensions and two trailer lines, all in 1-byte records (chunk-size and trailer lines).
 (def- test-chunked-trailers ((port i64) (pin str)) -> bool (!io !fs-ro)
-  (let* ((wire (cat "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
-                    "Transfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n0\r\n"
-                    "X-T1: " (fill "t" 900) "\r\nX-T2: b\r\n\r\n"))
-         (txt (send-in port pin wire 1)))
-    (check "chunked body with extensions and trailers in 1-byte records"
-      (fx>= (string-find txt (echo-body "/chunked" 0 "hello world") 0) 0))))
+  (check-reply port pin
+    (cat "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+         "Transfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n0\r\n"
+         "X-T1: " (repeat-to "t" 900) "\r\nX-T2: b\r\n\r\n")
+    1 (echo-body "/chunked" 0 "hello world") "chunked body with extensions and trailers in 1-byte records"))
 
 ;; The first request's last header byte arrives in a record that also carries the first cut bytes of a second request,
 ;; whose rest follows as 1-byte records: both are answered, so the bytes after a delimiter found across records are
@@ -134,20 +129,15 @@
 ;; A request whose header block (start line through the last header line) is exactly n bytes.
 (def- sized-req ((n i64)) -> str
   (let ((base "GET /s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-Pad: "))
-    (cat base (fill "q" (fx- n (len base))) "\r\n\r\n")))
+    (cat base (repeat-to "q" (fx- n (len base))) "\r\n\r\n")))
 
 ;; Against :max-header-bytes 256: a 256-byte header block is served, 257 bytes get 431, and 300 bytes with no blank
 ;; line yet get 431 too, all sent as 1-byte records.
 (def- test-limits ((port i64) (pin str)) -> bool (!io !fs-ro)
-  (let* ((ok256 (sized-req 256))
-         (big257 (sized-req 257))
-         (open300 (sub (sized-req 300) 0 300))
-         (t1 (send-in port pin ok256 1))
-         (t2 (send-in port pin big257 1))
-         (t3 (send-in port pin open300 1)))
-    (check "header block of exactly :max-header-bytes is served" (fx>= (string-find t1 "HTTP/1.1 200" 0) 0))
-    (check "header block one byte over :max-header-bytes gets 431" (fx>= (string-find t2 "HTTP/1.1 431" 0) 0))
-    (check "unterminated header past :max-header-bytes gets 431" (fx>= (string-find t3 "HTTP/1.1 431" 0) 0))))
+  (check-reply port pin (sized-req 256) 1 "HTTP/1.1 200" "header block of exactly :max-header-bytes is served")
+  (check-reply port pin (sized-req 257) 1 "HTTP/1.1 431" "header block one byte over :max-header-bytes gets 431")
+  (check-reply port pin (sub (sized-req 300) 0 300) 1 "HTTP/1.1 431"
+    "unterminated header past :max-header-bytes gets 431"))
 
 ;; Accept one TLS client, read its request head, and answer with wire sent as 1-byte records.
 (def- tiny-record-server ((lfd i64) (cert str) (seed str) (wire str)) -> bool (!io !fs-ro)
@@ -161,7 +151,7 @@
 ;; The pinned HTTPS client reads a chunked response with trailers that a server sends as 1-byte records.
 (def- test-client ((pin str) (cert str) (seed str)) -> bool (!io !fs-ro !actors)
   (let* ((lp (net/acr-tcp-listen-opt 0))
-         (wire (cat "HTTP/1.1 200 OK\r\nX-Pad: " (fill "r" 2000) "\r\nTransfer-Encoding: chunked\r\n\r\n"
+         (wire (cat "HTTP/1.1 200 OK\r\nX-Pad: " (repeat-to "r" 2000) "\r\nTransfer-Encoding: chunked\r\n\r\n"
                     "4\r\nabcd\r\n3;x=y\r\nefg\r\n0\r\nX-Trailer: done\r\n\r\n")))
     (if (null lp)
       (check "client fixture listener" nil)
@@ -186,7 +176,7 @@
 ;; syscalls and AEAD work, so only the readers' own cost differs.
 (def- linear-pair ((port i64) (pin str) (n i64)) -> (pair i64 i64) (!io !fs-ro)
   (let* ((h (timed port pin (pad-req "/h" n "close" "") (echo-body "/h" n "")))
-         (b (timed port pin (pad-req "/b" 0 "close" (fill "b" n)) "HTTP/1.1 200")))
+         (b (timed port pin (pad-req "/b" 0 "close" (repeat-to "b" n)) "HTTP/1.1 200")))
     (cons h b)))
 
 ;; Whether the header cost at most 2.5x the body cost plus 250 ms.

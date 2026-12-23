@@ -41,9 +41,7 @@
   (let ((i (string-find s " ---p " pos)))
     (if (fx< i 0) acc (count-prot-none s (fx+ i 6) (fx+ acc 1)))))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 1: HTTP/1.1 Keep-Alive & RFC 9112 Security Invariants
-;; ---------------------------------------------------------------------------
 
 ;; Benchmark-style JSON route handler for single-route router specialization.
 (def- json-bench-handler ((req http/HttpReq)) -> http/HttpHandlerOut
@@ -142,9 +140,7 @@
               (assert-ok "http-stop-2" (http/acr-http-stop s2))
               t)))))))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 2: Sharded Epoll Deadline Preemption & Cancellation
-;; ---------------------------------------------------------------------------
 
 ;; Park on UDP recv with timeout and send outcome to parent.
 (def- udp-parker ((parent pid) (fd i64) (tmo i64)) -> sym (!io !actors)
@@ -173,9 +169,7 @@
         (net/acr-udp-close fd)
         t))))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 3: Churn + Inline mon0 + Multi-Monitor Overflow + Clean/Promoted Mix
-;; ---------------------------------------------------------------------------
 
 ;; Zero-alloc exec_tc churn worker returning immediate pair.
 (def- churn-clean-worker ((parent pid) (id i64)) -> sym !actors
@@ -233,9 +227,7 @@
     (assert-ok "churn-checksum" (fx= got exp))
     t))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 4: Per-Actor PROT_NONE Guard Pages, Compact Fanout RSS & Reclamation
-;; ---------------------------------------------------------------------------
 
 ;; Zero-alloc sleeper actor for guard-page and fanout RSS verification.
 (def- rss-sleeper ((parent pid)) -> sym !actors
@@ -279,9 +271,7 @@
         (assert-ok "post-burst-rss-reclaimed" (fx< after-delta (fx+ (/ peak-delta 2) 6144)))
         t))))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 5: Direct exec_tc Handoff Ring & Ping-Pong
-;; ---------------------------------------------------------------------------
 
 ;; Zero-alloc ring node forwarding token around a 200-actor ring on exec_tc.
 (def- ring-node ((next pid)) -> sym !actors
@@ -295,15 +285,15 @@
   (if (fx<= n 0) tail
     (build-ring (fx- n 1) (spawn ring-node (list tail)))))
 
-;; Pass a token through first-node for laps iterations.
-(def- run-ring-laps ((first-node pid) (laps i64) (tok i64)) -> i64 !actors
-  (if (fx<= laps 0)
+;; Send tok to dst and await the incremented reply rem times, failing with label on a 10 s timeout.
+(def- relay-rounds ((dst pid) (rem i64) (tok i64) (label str)) -> i64 !actors
+  (if (fx<= rem 0)
     tok
     (progn
-      (send first-node tok)
+      (send dst tok)
       (let ((r (recv-timeout 10000)))
-        (assert-ok "ring-lap-timeout" (not (null r)))
-        (run-ring-laps first-node (fx- laps 1) (cdr r))))))
+        (assert-ok label (not (null r)))
+        (relay-rounds dst (fx- rem 1) (cdr r) label)))))
 
 ;; Zero-alloc pong actor echoing fixnum back to sender.
 (def- pong-actor ((parent pid)) -> sym !actors
@@ -312,33 +302,21 @@
       'done
       (progn (send parent (fx+ m 1)) (pong-actor parent)))))
 
-;; Drive rounds ping-pong exchanges with a zero-alloc pong actor.
-(def- run-pingpong ((pong pid) (rem i64) (tok i64)) -> i64 !actors
-  (if (fx<= rem 0)
-    tok
-    (progn
-      (send pong tok)
-      (let ((r (recv-timeout 10000)))
-        (assert-ok "pingpong-timeout" (not (null r)))
-        (run-pingpong pong (fx- rem 1) (cdr r))))))
-
 ;; Execute Phase 5: 200-actor zero-alloc ring (20 laps = 4000 hops) and 2000-round pingpong.
 (def- phase5-handoff () -> bool !actors
   (let* ((me (self))
          (first (build-ring 200 me))
-         (rtot (run-ring-laps first 20 0)))
+         (rtot (relay-rounds first 20 0 "ring-lap-timeout")))
     (send first 'stop)
     (recv-timeout 5000)
     (assert-ok "ring-checksum" (fx= rtot 4000))
     (let* ((pong (spawn pong-actor (list me)))
-           (ptot (run-pingpong pong 2000 0)))
+           (ptot (relay-rounds pong 2000 0 "pingpong-timeout")))
       (send pong 'stop)
       (assert-ok "pingpong-checksum" (fx= ptot 2000))
       t)))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 6: Consumer Burst Mailbox Accounting (Opus HIGH-1 Regression)
-;; ---------------------------------------------------------------------------
 
 ;; Zero-alloc consumer draining n immediate messages across yields/parks and replying with checksum.
 (def- mbox-burst-consumer ((parent pid) (rem i64) (acc i64)) -> sym !actors
@@ -365,9 +343,7 @@
       (assert-ok "burst-consumer-sum" (fx= (cdr (cdr r)) (/ (fx* n (fx+ n 1)) 2)))
       t)))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 7: Fresh Socket-Pair Kill Under Reactor Wait (Opus HIGH-2 Regression)
-;; ---------------------------------------------------------------------------
 
 ;; Park on acr-tcp-read-opt of a fresh quiet peer socket until killed by parent.
 (def- tcp-read-victim ((parent pid) (fd i64)) -> sym (!io !actors)
@@ -409,9 +385,7 @@
         (net/acr-tcp-close lfd)
         ok))))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 8: Mixed Idle+Allocating Slab Reclamation (Opus MEDIUM-1 Regression)
-;; ---------------------------------------------------------------------------
 
 ;; Allocating actor that forces exec_tc promotion inside a 64-slot stack slab before exiting.
 (def- alloc-promoter ((parent pid)) -> sym !actors
@@ -443,9 +417,7 @@
       (assert-ok "mixed-slab-no-leak" (and (fx<= pn2 (fx+ pn1 16)) (fx< pn2 64)))
       t)))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 9: Eager Capturing Closure Deep-Stack & Exact 2000ms Timeout (Opus 96045b58)
-;; ---------------------------------------------------------------------------
 
 ;; Non-tail recursion touching >12 KiB of actor stack frames to test slab teardown safety.
 (def- deep-stack-sum ((d i64)) -> i64
@@ -487,9 +459,7 @@
         (assert-ok "tmo-2000-not-early" (fx>= dt 1980000000))
         t))))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 10: Seeded Simulator (ALIEN_ACR_SIM_SEED=42) Persistent TCP Round-Trip
-;; ---------------------------------------------------------------------------
 
 ;; Server actor accepting one TCP connection under ALIEN_ACR_SIM_SEED and echoing payload.
 (def- sim-tcp-srv ((parent pid) (lfd i64)) -> sym (!io !actors)
@@ -527,24 +497,23 @@
                 (print (cat "SIM-TCP-OK ms=" (str dt-ms)))
                 0))))))))
 
-;; Re-exec self with extra env binding and CLI mode flag, handling qemu-aarch64 transparently: env exits 127 when exec
-;; fails with ENOENT and 126 for a foreign-arch ELF on a host without binfmt_misc (ENOEXEC, then /bin/sh).
-(def- reexec-self ((env-kv str) (mode-flag str) (tmo-s str)) -> (list any) (!io !fs-ro !exec)
+;; Re-exec self with extra env binding and CLI mode flag, handling qemu-aarch64 transparently (env exits 127 when exec
+;; fails with ENOENT and 126 for a foreign-arch ELF on a host without binfmt_misc), and assert exit 0 with marker.
+(def- reexec-expect ((label str) (env-kv str) (mode-flag str) (tmo-s str) (marker str)) -> bool (!io !fs-ro !exec)
   (let* ((exe (nth 0 (sys-argv)))
          (r0 (sys-exec (list "/usr/bin/timeout" tmo-s "/usr/bin/env" env-kv exe "--" mode-flag) ""))
-         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (th/find-qemu) nil)))
-    (if (null q) r0 (sys-exec (list "/usr/bin/timeout" tmo-s "/usr/bin/env" env-kv q exe "--" mode-flag) ""))))
+         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (th/find-qemu) nil))
+         (r (if (null q) r0
+              (sys-exec (list "/usr/bin/timeout" tmo-s "/usr/bin/env" env-kv q exe "--" mode-flag) ""))))
+    (assert-ok (cat label " rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))
+      (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) marker 0) 0)))
+    t))
 
 ;; Execute Phase 10: re-exec self under ALIEN_ACR_SIM_SEED=42 to verify persistent TCP never hangs.
 (def- phase10-sim-seed-tcp () -> bool (!io !fs-ro !exec)
-  (let ((r (reexec-self "ALIEN_ACR_SIM_SEED=42" "--sim-tcp" "15")))
-    (assert-ok (cat "sim-seed-tcp rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))
-      (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "SIM-TCP-OK" 0) 0)))
-    t))
+  (reexec-expect "sim-seed-tcp" "ALIEN_ACR_SIM_SEED=42" "--sim-tcp" "15" "SIM-TCP-OK"))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 11: future/pmap-vec While Worker Sleeps in Epoll (Opus 26983632 H1)
-;; ---------------------------------------------------------------------------
 
 ;; Actor parked indefinitely in acr-tcp-accept-opt so its worker enters w+176 == 2 epoll sleep.
 (def- epoll-parker ((parent pid) (lfd i64)) -> sym (!io !actors)
@@ -572,9 +541,7 @@
           (assert-ok "h1-prompt" (fx< ms 200))
           t)))))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 12: Busy-Worker Shard Steal-Polling Under 450ms SHA-256 Hog (Opus M1)
-;; ---------------------------------------------------------------------------
 
 ;; Double string s n times to construct a 32 MiB SHA-256 input buffer.
 (def- double-str ((s str) (n i64)) -> str
@@ -645,10 +612,7 @@
 
 ;; Execute Phase 12: re-exec self at W=2 to verify busy-worker shard steal-polling under 450ms CPU hog.
 (def- phase12-busy-shard-steal () -> bool (!io !fs-ro !exec)
-  (let ((r (reexec-self "ALIEN_ACR_WORKERS=2" "--m1-hog" "20")))
-    (assert-ok (cat "m1-hog rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))
-      (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "M1-HOG-OK" 0) 0)))
-    t))
+  (reexec-expect "m1-hog" "ALIEN_ACR_WORKERS=2" "--m1-hog" "20" "M1-HOG-OK"))
 
 ;; Main test driver running all 12 R15 verification phases (or --sim-tcp / --m1-hog child mode).
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !dyn)

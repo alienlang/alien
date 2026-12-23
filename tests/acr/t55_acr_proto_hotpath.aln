@@ -9,6 +9,10 @@
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t55 protocol hot path: " label))))
 
+;; Unwrap a started server or connected client, failing with label when it is nil.
+(def- (must-some a) ((label str) (x (? a))) -> a
+  (if-some (v x) v (error (cat "t55 protocol hot path: " label))))
+
 ;; Print an integer rate using the same elapsed-time clock for every workload.
 (def- report ((label str) (units i64) (scale i64) (start i64)) -> bool !io
   (let* ((elapsed (fx- (sys-time-ns) start))
@@ -50,26 +54,22 @@
 
 ;; Include every byte-tail length as well as repeated full 64 KiB masked frames.
 (def- test-ws () -> bool (!io !fs-ro !actors !dyn)
-  (let ((server (ws/acr-ws-serve 0 echo-ws)))
-    (if (null server)
-      (check "WS server started" nil)
-      (let ((client (ws/acr-ws-connect "127.0.0.1" (ws/acr-ws-port server) "/bench")))
-        (if (null client)
-          (check "WS connected" nil)
-          (let ((payload (binary64k 0 nil)))
-            (ws-rounds client "" 1)
-            (ws-rounds client (sub payload 0 65535) 1)
-            (ws-rounds client (cat payload "a") 1)
-            (ws-rounds client (cat payload "ab") 1)
-            (ws-rounds client (cat payload "abc") 1)
-            (ws-rounds client (cat payload "abcd") 1)
-            (ws-rounds client (cat payload "abcde") 1)
-            (ws-rounds client (cat payload "abcdef") 1)
-            (let ((start (sys-time-ns)))
-              (ws-rounds client payload 64)
-              (report "WS masked 64 KiB round trips, payload MB/s" (fx* 64 65536) 1000 start))
-            (check "WS client closes" (ws/acr-ws-close client 1000 ""))
-            (check "WS server stops" (ws/acr-ws-stop server))))))))
+  (let* ((server (must-some "WS server started" (ws/acr-ws-serve 0 echo-ws)))
+         (client (must-some "WS connected" (ws/acr-ws-connect "127.0.0.1" (ws/acr-ws-port server) "/bench")))
+         (payload (binary64k 0 nil)))
+    (ws-rounds client "" 1)
+    (ws-rounds client (sub payload 0 65535) 1)
+    (ws-rounds client (cat payload "a") 1)
+    (ws-rounds client (cat payload "ab") 1)
+    (ws-rounds client (cat payload "abc") 1)
+    (ws-rounds client (cat payload "abcd") 1)
+    (ws-rounds client (cat payload "abcde") 1)
+    (ws-rounds client (cat payload "abcdef") 1)
+    (let ((start (sys-time-ns)))
+      (ws-rounds client payload 64)
+      (report "WS masked 64 KiB round trips, payload MB/s" (fx* 64 65536) 1000 start))
+    (check "WS client closes" (ws/acr-ws-close client 1000 ""))
+    (check "WS server stops" (ws/acr-ws-stop server))))
 
 ;; Exercise static and Huffman literals on the first block, then index the same dynamic entry.
 (def- hpack-rounds ((enc h2/HpackCtx) (dec h2/HpackCtx) (headers (list (pair str str))) (n i64)) -> bool
@@ -131,17 +131,13 @@
          (start (sys-time-ns)))
     (hpack-rounds enc dec headers 2000)
     (report "HPACK block round trips/s" 4000 1000000000 start))
-  (let ((server (h2/acr-h2-serve 0 h2-echo)))
-    (if (null server)
-      (check "H2 server started" nil)
-      (let ((client (h2/acr-h2-connect "127.0.0.1" (h2/acr-h2-port server))))
-        (if (null client)
-          (check "H2 connected" nil)
-          (let ((start (sys-time-ns)))
-            (h2-bursts client 24)
-            (report "H2 multiplexed streams/s" (fx* 24 16) 1000000000 start)
-            (check "H2 client closes" (h2/acr-h2-close client))
-            (check "H2 server stops" (h2/acr-h2-stop server))))))))
+  (let* ((server (must-some "H2 server started" (h2/acr-h2-serve 0 h2-echo)))
+         (client (must-some "H2 connected" (h2/acr-h2-connect "127.0.0.1" (h2/acr-h2-port server))))
+         (start (sys-time-ns)))
+    (h2-bursts client 24)
+    (report "H2 multiplexed streams/s" (fx* 24 16) 1000000000 start)
+    (check "H2 client closes" (h2/acr-h2-close client))
+    (check "H2 server stops" (h2/acr-h2-stop server))))
 
 ;; Distinguish completion reports from the synchronous ETS reply protocol.
 (data EtsBenchMsg (EtsBenchDone (ok bool)))

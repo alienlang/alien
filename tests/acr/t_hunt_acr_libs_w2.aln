@@ -15,6 +15,8 @@
 (import acr_tls :as tls)
 (import acr_cluster :as cluster)
 (import acr_otp :as otp)
+(import acr_actor_helpers :only (sleep-ms))
+(import acr_test_helpers :only (exec-file-p spin-until))
 
 ;; Name the failing invariant instead of reporting an anonymous failure.
 (def- check ((label str) (ok bool)) -> bool
@@ -28,18 +30,9 @@
 (def- rep ((s str) (n i64) (acc (list str))) -> str
   (if (fx<= n 0) (bytes-concat acc) (rep s (fx- n 1) (cons s acc))))
 
-;; Block the calling actor for ms milliseconds without consuming mailbox messages.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
-
-;; Check a child-launch dependency without starting a process to probe it.
-(def- executable-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
-
 ;; Resolve an explicit executable emulator override, otherwise search the host PATH.
 (def- find-qemu () -> (? str) (!io !fs-ro !exec)
-  (if (not (executable-p "/bin/sh"))
+  (if (not (exec-file-p "/bin/sh"))
     (progn (print "[SKIP] emulator discovery: /bin/sh not found") nil)
     (let* ((script (cat "q=${QEMU_AARCH64-}; "
                         "if ! { [ -f \"$q\" ] && [ -x \"$q\" ]; }; then q=$(command -v qemu-aarch64) || exit 1; fi; "
@@ -380,10 +373,6 @@
     ((otp/PsEvent _ _) (good-sub parent (fx+ count 1)))
     ((otp/PsCtrl _) (send parent (PsCountMsg count)) (good-sub parent count))))
 
-;; Busy-wait without touching the mailbox until the monotonic clock passes deadline-ns.
-(def- spin-until ((deadline-ns i64)) -> bool !io
-  (if (fx>= (sys-time-ns) deadline-ns) t (spin-until deadline-ns)))
-
 ;; Subscriber that ignores its mailbox for ms (so it overflows), then counts events by payload,
 ;; reporting p2-count * 100 + p1-count.
 (def- slow-sub ((parent (pid PsCount)) (ms i64) (p1 i64) (p2 i64)) -> sym (!io !actors)
@@ -462,7 +451,7 @@
 
 ;; Run the mailbox and actor exhaustion fixtures only with a working child launcher.
 (def- test-children ((exe str)) -> bool (!io !fs-ro !exec)
-  (if (not (executable-p "/usr/bin/env"))
+  (if (not (exec-file-p "/usr/bin/env"))
     (progn (print "[SKIP] pub-sub and TLS child checks: /usr/bin/env not found") nil)
     (let ((prefix (exec-prefix exe)))
       (if (null prefix)

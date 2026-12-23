@@ -567,21 +567,18 @@
                (fail (cat "sleeping-home trigger missed the window (us): " (str (fx- started t0))))))
             ((:after 5000) (fail "sleeping-home owner did not finish"))))))))
 
+;; Run one isolated regression test and print its PASS line naming what.
+(def- (run-only !e) ((test (fn () bool !e)) (what str)) -> i64 (!io !e)
+  (test)
+  (print (cat "PASS t49_acr_reactor_inline_timers: " what))
+  0)
+
 ;; Run isolated scheduler or syscall regressions, or exercise the full reactor suite.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !fs)
   (cond
-    ((equal (cli-args) (list "nudge-only"))
-     (test-deadline-nudge)
-     (print "PASS t49_acr_reactor_inline_timers: deadline nudge")
-     0)
-    ((equal (cli-args) (list "busy-home"))
-     (test-busy-home)
-     (print "PASS t49_acr_reactor_inline_timers: busy-home timeout")
-     0)
-    ((equal (cli-args) (list "sleeping-home"))
-     (test-sleeping-home)
-     (print "PASS t49_acr_reactor_inline_timers: sleeping-home timeout")
-     0)
+    ((equal (cli-args) (list "nudge-only")) (run-only test-deadline-nudge "deadline nudge"))
+    ((equal (cli-args) (list "busy-home")) (run-only test-busy-home "busy-home timeout"))
+    ((equal (cli-args) (list "sleeping-home")) (run-only test-sleeping-home "sleeping-home timeout"))
     (t
      (test-timer-storm)
      (test-close-during-wait)

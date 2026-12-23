@@ -9,6 +9,7 @@
 (import acr_tls_crypto :as tc)
 (import acr_net :as net)
 (import x509_crypto :as xc)
+(import acr_pure_helpers :only (hex))
 
 ;; ============================================================================
 ;; Helpers
@@ -21,24 +22,6 @@
 ;; Convert an expected success into a checked, nonnullable test value.
 (def- (need v) ((label str) (value (? v))) -> v
   (if (null value) (error (cat "t53 FAIL (nil): " label)) value))
-
-;; Convert one hexadecimal digit to a nibble.
-(def- hex-digit ((c i64)) -> i64
-  (cond
-    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-    (t 0)))
-
-;; Decode a hexadecimal fixture from right to left.
-(def- hex-loop ((s str) (i i64) (acc (list str))) -> str
-  (if (fx< i 0) (bytes-concat acc)
-    (hex-loop s (fx- i 2)
-      (cons (bytes-byte (fxor (fxshl (hex-digit (byte s i)) 4) (hex-digit (byte s (fx+ i 1))))) acc))))
-
-;; Decode an even-length hexadecimal fixture.
-(def- hex ((s str)) -> str
-  (hex-loop s (fx- (len s) 2) nil))
 
 ;; Encode bytes as lowercase hexadecimal, last byte first into the accumulator.
 (def- to-hex-loop ((s str) (i i64) (acc (list str))) -> str
@@ -185,22 +168,13 @@
     (assert-eq "hkdf-c9 sha384 prk" prk48
       (hex (cat "704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8de"
                 "c70ee9a7e1f3e293ef68eceb072a5ade")))
-    (assert-eq "hkdf-c9 sha384 len=0" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 0) "")
-    (assert-eq "hkdf-c9 sha384 len=1" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 1) (hex "63"))
-    (assert-eq "hkdf-c9 sha384 len=47" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 47)
-      (hex (cat "0f5ddf9f173288f4764e4326c32ec6e4fb5597e27f7135e4a8bd15a37348c364"
-                "e49adfb7bb98a1487415b79a8f9355")))
-    (assert-eq "hkdf-c9 sha384 len=48" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 48)
-      (hex (cat "99c2f55369ebab007319be4e686a4467472833db12fb6c7e9530aa8b75f4c7fc"
-                "02176109d5b68e6e61caf29288278d29")))
-    (assert-eq "hkdf-c9 sha384 len=49" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 49)
-      (hex (cat "c1ed0cc305b58796a12aa9199a38baab83938ce09dea484470b3eae30c34d007"
-                "7cb03f80f7d9e977a06877477656ba5633")))
-    (assert-eq "hkdf-c9 sha384 len=100" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 100)
-      (hex (cat "b56e46dc4bafd25407816f8904937ff7c5e6a1f8189b54dc9803b559e0a10e36"
-                "8242d141b45fd9227535f4e12690c22c16c267394dee511b2bb9ea8c2732048c"
-                "a9a8761bb92882fa6b0b22b424fd04018c17ff168af1ef4d9b4ff8decdf50b50"
-                "f50f28e5")))
+    (hkdf384-vec prk48 0 "")
+    (hkdf384-vec prk48 1 "63")
+    (hkdf384-vec prk48 47 "0f5ddf9f173288f4764e4326c32ec6e4fb5597e27f7135e4a8bd15a37348c364e49adfb7bb98a1487415b79a8f9355")
+    (hkdf384-vec prk48 48 "99c2f55369ebab007319be4e686a4467472833db12fb6c7e9530aa8b75f4c7fc02176109d5b68e6e61caf29288278d29")
+    (hkdf384-vec prk48 49 "c1ed0cc305b58796a12aa9199a38baab83938ce09dea484470b3eae30c34d0077cb03f80f7d9e977a06877477656ba5633")
+    (hkdf384-vec prk48 100 (cat "b56e46dc4bafd25407816f8904937ff7c5e6a1f8189b54dc9803b559e0a10e368242d141b45fd9227535f4e12690c22c"
+                                "16c267394dee511b2bb9ea8c2732048ca9a8761bb92882fa6b0b22b424fd04018c17ff168af1ef4d9b4ff8decdf50b50f50f28e5"))
     (assert-ok "hkdf-c9 255-block sha384 len" (fx= (len okm384-max) 12240))
     (assert-eq "hkdf-c9 sha384 255-block digest" (sha256 okm384-max)
       (hex "3e4905a4e2f3d2eb392569bcee77dd193bebc7f0ed82a2692b01071b6ff2e634"))
@@ -219,6 +193,10 @@
   (print "  SHA-256, HKDF, MGF1, and BigInt bit-len vectors: PASS")
   t)
 
+;; Check HKDF-Expand-Label-SHA384(prk48, "c9", "", n) against the OpenSSL-verified hex output want-hex.
+(def- hkdf384-vec ((prk48 str) (n i64) (want-hex str)) -> bool
+  (assert-eq (cat "hkdf-c9 sha384 len=" (str n)) (tc/hkdf-expand-label-h 48 prk48 "c9" "" n) (hex want-hex)))
+
 ;; Verify RFC 8017 MGF1 (SHA-256 and SHA-384) across all boundary lengths against independent Python hashlib digests.
 (def- test-mgf1-p2-cr4 () -> bool (!io !try)
   (let* ((seed "alien-p2-cr4-mgf1-seed")
@@ -226,23 +204,17 @@
          (m384-512 (tc/mgf1-h 48 seed 512))
          (lens (list 0 1 31 32 33 47 48 49 256 512)))
     (assert-eq "mgf1-sha256 len=1" (tc/mgf1-sha256 seed 1) (hex "bc"))
-    (assert-eq "mgf1-sha256 len=32" (tc/mgf1-sha256 seed 32)
-      (hex "bc3a40885537f77ca4bf4c51f2d6fea1c01a257478479cb4ae061710e28320e1"))
+    (assert-eq "mgf1-sha256 len=32" (tc/mgf1-sha256 seed 32) (hex "bc3a40885537f77ca4bf4c51f2d6fea1c01a257478479cb4ae061710e28320e1"))
     (assert-eq "mgf1-sha256 len=48" (tc/mgf1-sha256 seed 48)
       (hex "bc3a40885537f77ca4bf4c51f2d6fea1c01a257478479cb4ae061710e28320e18f3ccf9b1d36c62a3ddad8287433b5e7"))
-    (assert-eq "mgf1-sha256 digest 256" (sha256 (tc/mgf1-sha256 seed 256))
-      (hex "b2d715287f9d22fc6ec5ef281bb9d28cc91db05b6cbb68bf31fef88c0ef46522"))
-    (assert-eq "mgf1-sha256 digest 512" (sha256 m256-512)
-      (hex "884ea66452e04f857ea95c80af1ee52f0f82526522770d09c3f96042f9c6b687"))
+    (assert-eq "mgf1-sha256 digest 256" (sha256 (tc/mgf1-sha256 seed 256)) (hex "b2d715287f9d22fc6ec5ef281bb9d28cc91db05b6cbb68bf31fef88c0ef46522"))
+    (assert-eq "mgf1-sha256 digest 512" (sha256 m256-512) (hex "884ea66452e04f857ea95c80af1ee52f0f82526522770d09c3f96042f9c6b687"))
     (assert-eq "mgf1-sha384 len=1" (tc/mgf1-h 48 seed 1) (hex "da"))
-    (assert-eq "mgf1-sha384 len=32" (tc/mgf1-h 48 seed 32)
-      (hex "da9728d2091285bdc9a795bd437a98bea0d8bd6674f479fcd7923912b2ab761c"))
+    (assert-eq "mgf1-sha384 len=32" (tc/mgf1-h 48 seed 32) (hex "da9728d2091285bdc9a795bd437a98bea0d8bd6674f479fcd7923912b2ab761c"))
     (assert-eq "mgf1-sha384 len=48" (tc/mgf1-h 48 seed 48)
       (hex "da9728d2091285bdc9a795bd437a98bea0d8bd6674f479fcd7923912b2ab761c8b180b2ec6255d962221fb05e7e67180"))
-    (assert-eq "mgf1-sha384 digest 256" (sha256 (tc/mgf1-h 48 seed 256))
-      (hex "b281854b5d59c98983fd96de7aafaa45c6b8c0875517873fb6f36b71f9911bda"))
-    (assert-eq "mgf1-sha384 digest 512" (sha256 m384-512)
-      (hex "6cc6bc5e7dfda85b7d32fa84928b9cbf8f2d740dc9b7bd7efe2008d617acd967"))
+    (assert-eq "mgf1-sha384 digest 256" (sha256 (tc/mgf1-h 48 seed 256)) (hex "b281854b5d59c98983fd96de7aafaa45c6b8c0875517873fb6f36b71f9911bda"))
+    (assert-eq "mgf1-sha384 digest 512" (sha256 m384-512) (hex "6cc6bc5e7dfda85b7d32fa84928b9cbf8f2d740dc9b7bd7efe2008d617acd967"))
     (check-mgf1-prefixes 32 seed m256-512 lens)
     (check-mgf1-prefixes 48 seed m384-512 lens)
     (assert-err "mgf1 neg len" (lambda () (tc/mgf1-h 32 seed -1)))
@@ -298,6 +270,11 @@
         "22c726040ba3f4466707acf956ac2ef978cbe36c6031fde4187ff3c88038aa9a"
         "159b7d7f7d53bbf1c65c73faa1834c0b1b6e508324181723fc3afaac3876a161"))
 
+;; Both AEADs must refuse to open: ChaCha20-Poly1305 on cc and AES-128-GCM on gc (labels "<label> chacha|gcm <what>").
+(def- both-reject ((label str) (what str) (k32 str) (k16 str) (nonce str) (aad str) (cc str) (gc str)) -> bool
+  (and (assert-ok (cat label " chacha " what) (null (tls/aead-decrypt k32 nonce aad cc)))
+       (assert-ok (cat label " gcm " what) (null (tls/aes128-gcm-decrypt k16 nonce aad gc)))))
+
 ;; Round-trip, digest-check and tamper-check one length for both AEADs.
 (def- test-edge-one ((n i64) (want str)) -> bool
   (let* ((k32 (sha256 "t53-key")) (k16 (sub (sha256 "t53-key16") 0 16)) (nonce (sub (sha256 "t53-nonce") 0 12))
@@ -308,19 +285,13 @@
     (assert-eq (cat label " frozen digest") (sha256 (cat cc gc)) (hex want))
     (assert-eq (cat label " chacha open") (need "chacha open" (tls/aead-decrypt k32 nonce aad cc)) pt)
     (assert-eq (cat label " gcm open") (need "gcm open" (tls/aes128-gcm-decrypt k16 nonce aad gc)) pt)
-    (assert-ok (cat label " chacha aad flip") (null (tls/aead-decrypt k32 nonce (flip-at aad 0) cc)))
-    (assert-ok (cat label " gcm aad flip") (null (tls/aes128-gcm-decrypt k16 nonce (flip-at aad 0) gc)))
-    (assert-ok (cat label " chacha tag flip") (null (tls/aead-decrypt k32 nonce aad (flip-at cc (fx+ n 15)))))
-    (assert-ok (cat label " gcm tag flip") (null (tls/aes128-gcm-decrypt k16 nonce aad (flip-at gc (fx+ n 15)))))
-    (assert-ok (cat label " chacha first tag byte") (null (tls/aead-decrypt k32 nonce aad (flip-at cc n))))
-    (assert-ok (cat label " gcm first tag byte") (null (tls/aes128-gcm-decrypt k16 nonce aad (flip-at gc n))))
+    (both-reject label "aad flip" k32 k16 nonce (flip-at aad 0) cc gc)
+    (both-reject label "tag flip" k32 k16 nonce aad (flip-at cc (fx+ n 15)) (flip-at gc (fx+ n 15)))
+    (both-reject label "first tag byte" k32 k16 nonce aad (flip-at cc n) (flip-at gc n))
     (if (fx= n 0) t
-      (and (assert-ok (cat label " chacha ct flip") (null (tls/aead-decrypt k32 nonce aad (flip-at cc (fx- n 1)))))
-           (assert-ok (cat label " gcm ct flip") (null (tls/aes128-gcm-decrypt k16 nonce aad (flip-at gc (fx- n 1)))))
-           (assert-ok (cat label " chacha ct first") (null (tls/aead-decrypt k32 nonce aad (flip-at cc 0))))
-           (assert-ok (cat label " gcm ct first") (null (tls/aes128-gcm-decrypt k16 nonce aad (flip-at gc 0))))
-           (assert-ok (cat label " gcm truncated") (null (tls/aes128-gcm-decrypt k16 nonce aad (sub gc 1 (len gc)))))
-           (assert-ok (cat label " chacha truncated") (null (tls/aead-decrypt k32 nonce aad (sub cc 1 (len cc)))))))))
+      (and (both-reject label "ct flip" k32 k16 nonce aad (flip-at cc (fx- n 1)) (flip-at gc (fx- n 1)))
+           (both-reject label "ct first" k32 k16 nonce aad (flip-at cc 0) (flip-at gc 0))
+           (both-reject label "truncated" k32 k16 nonce aad (sub cc 1 (len cc)) (sub gc 1 (len gc)))))))
 
 ;; Walk the edge lengths beside their frozen digests.
 (def- test-edge-loop ((ns (list i64)) (ds (list str))) -> bool
@@ -345,18 +316,9 @@
 ;; (c) Throughput
 ;; ============================================================================
 
-;; Pre-rewrite baselines in tenths of MB/s: this harness under --acr -O2 W=1 on the x86-64 dev host, run against
-;; the previous lib/acr_tls.aln (other hosts and AArch64 builds print their own rates beside these).
-(def- before-chacha-enc () -> i64 133)
-(def- before-chacha-dec () -> i64 124)
-(def- before-gcm-enc () -> i64 65)
-(def- before-gcm-dec () -> i64 66)
-(def- before-sha256 () -> i64 14393)
-(def- before-tls-chacha () -> i64 117)
-(def- before-tls-gcm () -> i64 62)
-(def- before-https () -> i64 58)
-
-;; 1 MiB AEAD encrypt and decrypt for both suites plus SHA-256, in process.
+;; 1 MiB AEAD encrypt and decrypt for both suites plus SHA-256, in process. Every report in (c) passes its pre-rewrite
+;; baseline in tenths of MB/s: this harness under --acr -O2 W=1 on the x86-64 dev host, run against the previous
+;; lib/acr_tls.aln (other hosts and AArch64 builds print their own rates beside these).
 (def- bench-crypto () -> bool !io
   (print "[In-process 1 MiB throughput]")
   (let* ((n 1048576) (pt (prand "t53-bench" n))
@@ -369,11 +331,11 @@
     (assert-ok "bench chacha round trip" (equal (need "bench chacha" cp) pt))
     (assert-ok "bench gcm round trip" (equal (need "bench gcm" gp) pt))
     (assert-ok "bench sha256 length" (fx= (len h) 32))
-    (report "ChaCha20-Poly1305 encrypt" n us-ce (before-chacha-enc))
-    (report "ChaCha20-Poly1305 decrypt" n us-cd (before-chacha-dec))
-    (report "AES-128-GCM encrypt" n us-ge (before-gcm-enc))
-    (report "AES-128-GCM decrypt" n us-gd (before-gcm-dec))
-    (report "SHA-256" n us-sh (before-sha256))))
+    (report "ChaCha20-Poly1305 encrypt" n us-ce 133)
+    (report "ChaCha20-Poly1305 decrypt" n us-cd 124)
+    (report "AES-128-GCM encrypt" n us-ge 65)
+    (report "AES-128-GCM decrypt" n us-gd 66)
+    (report "SHA-256" n us-sh 14393)))
 
 ;; Read application data until at least want bytes arrived, returning the connection and the byte count.
 (def- tls-drain ((conn tls/TLSConnection) (want i64) (got i64)) -> (? (pair tls/TLSConnection i64)) !io
@@ -442,14 +404,14 @@
     (tls/acr-https-stop handle)
     (let ((tenths (fx/ 40000000 us)))
       (print (cat "  HTTPS 4 x 256 KiB GET: " (str (fx/ tenths 10)) "." (str (fxmod tenths 10)) " req/s (x86-64 before 22.0 req/s)")))
-    (report "HTTPS loopback (handshake + 256 KiB body)" got us (before-https))))
+    (report "HTTPS loopback (handshake + 256 KiB body)" got us 58)))
 
 ;; Live TLS 1.3 throughput for both suites and HTTPS.
 (def- bench-live () -> bool (!io !fs-ro !actors !dyn)
   (print "[Live TLS 1.3 / HTTPS loopback throughput]")
   (let ((payload (prand "t53-live" 1048576)))
-    (bench-tls-suite "chacha20" payload (before-tls-chacha))
-    (bench-tls-suite "aes128gcm" payload (before-tls-gcm))
+    (bench-tls-suite "chacha20" payload 117)
+    (bench-tls-suite "aes128gcm" payload 62)
     (bench-https)))
 
 ;; ============================================================================
@@ -569,21 +531,15 @@
     (assert-err "cc ctr wrap 129" (lambda () (tls/chacha20-encrypt kcc 4294967294 ncc (cat z128 "x"))))
     (assert-err "cc ctr neg" (lambda () (tls/chacha20-block kcc -1 ncc)))
     (assert-err "cc ctr 2^32" (lambda () (tls/chacha20-block kcc 4294967296 ncc)))
-    (assert-eq "poly 2^130-6" (tls/poly1305-mac pk1 (cat z48 (hex "faffffffffffffffffffffffffffffff")))
-      (hex "feffffffffffffffffffffffffffffff"))
-    (assert-eq "poly 2^130-5" (tls/poly1305-mac pk1 (cat z48 (hex "fbffffffffffffffffffffffffffffff")))
-      (hex "ffffffffffffffffffffffffffffffff"))
-    (assert-eq "poly 2^130-4" (tls/poly1305-mac pk1 (cat z48 (hex "fcffffffffffffffffffffffffffffff")))
-      (hex "00000000000000000000000000000000"))
-    (assert-eq "poly 2^130" (tls/poly1305-mac pk1 (cat (repeat-str (bytes-byte 0) 16 nil) z48))
-      (hex "04000000000000000000000000000000"))
+    (assert-eq "poly 2^130-6" (tls/poly1305-mac pk1 (cat z48 (hex "faffffffffffffffffffffffffffffff"))) (hex "feffffffffffffffffffffffffffffff"))
+    (assert-eq "poly 2^130-5" (tls/poly1305-mac pk1 (cat z48 (hex "fbffffffffffffffffffffffffffffff"))) (hex "ffffffffffffffffffffffffffffffff"))
+    (assert-eq "poly 2^130-4" (tls/poly1305-mac pk1 (cat z48 (hex "fcffffffffffffffffffffffffffffff"))) (hex "00000000000000000000000000000000"))
+    (assert-eq "poly 2^130" (tls/poly1305-mac pk1 (cat (repeat-str (bytes-byte 0) 16 nil) z48)) (hex "04000000000000000000000000000000"))
     (assert-eq "poly 2^130+1" (tls/poly1305-mac pk1 (cat (bytes-byte 1) (repeat-str (bytes-byte 0) 15 nil) z48))
       (hex "05000000000000000000000000000000"))
     (assert-eq "x25519 rfc7748 6.1" (tls/x25519-base alice) apub)
-    (assert-eq "x25519 u=2^255-1==18"
-      (tls/x25519-scalarmult alice (hex "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")) u18)
-    (assert-eq "x25519 u=2^256-1==18"
-      (tls/x25519-scalarmult alice (hex "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")) u18)
+    (assert-eq "x25519 u=2^255-1==18" (tls/x25519-scalarmult alice (hex "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")) u18)
+    (assert-eq "x25519 u=2^256-1==18" (tls/x25519-scalarmult alice (hex "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")) u18)
     (assert-eq "x25519 twist u=2"
       (tls/x25519-scalarmult alice (cat (bytes-byte 2) (repeat-str (bytes-byte 0) 31 nil)))
       (hex "e80c0be9d3a1c5d71edd6316e8c9115ca35397cd47109bd38e32864f1adecf4d"))

@@ -1,0 +1,10 @@
+;;; tests/acr/acr_actor_helpers.aln -- Shared !actors helpers for ACR fixtures
+;;; Fixtures import the names they need unqualified, e.g. `(import acr_actor_helpers :only (sleep-ms))`. Only actor
+;;; capabilities live here: no I/O, no links, no monitors, so importing it never widens a fixture's runtime footprint.
+
+(module acr_actor_helpers
+  (export sleep-ms)
+
+  ;; Block the calling actor for ms milliseconds without consuming any mailbox message.
+  (def sleep-ms ((ms i64)) -> bool !actors
+    (recv-match ((:after ms) t))))

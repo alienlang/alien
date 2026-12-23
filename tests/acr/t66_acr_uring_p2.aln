@@ -34,46 +34,17 @@
 (import acr_net :as net)
 (import acr_http :as http)
 (import acr_supervisor :as sup)
+(import acr_test_helpers :only (env-get))
+(import acr_actor_helpers :only (sleep-ms))
+(import acr_pure_helpers :only (repeat-to))
 
 ;; Abort with a t66 diagnostic unless cond-ok is truthy.
 (def- assert-ok ((label str) cond-ok)
-  (if cond-ok
-    t
-    (error (cat "t66 FAIL: " label))))
-
-;; Sleep ms milliseconds inside the current actor.
-(def- nap ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
+  (if cond-ok t (error (cat "t66 FAIL: " label))))
 
 ;; Monotonic milliseconds elapsed since t0.
 (def- elapsed-ms ((t0 i64)) -> i64 !io
   (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
-
-;; Index of the first NUL byte at or after i in s, or n when none remains.
-(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
-  (if (or (fx>= i n) (fx= (byte s i) 0))
-    i
-    (env-nul-at s (fx+ i 1) n)))
-
-;; Value of the NUL-separated KEY=VALUE record with the exact prefix pfx, or nil.
-(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
-  (if (fx>= i n)
-    nil
-    (let ((e (env-nul-at env i n)))
-      (if (string-eq-at env i pfx)
-        (sub env (fx+ i (len pfx)) e)
-        (env-scan env pfx (fx+ e 1) n)))))
-
-;; Value of environment variable name, or nil when unset or /proc is unavailable.
-(def- env-get ((name str)) -> (? str) !fs-ro
-  (if (null (sys-stat "/proc/self/environ"))
-    nil
-    (let ((env (read-file "/proc/self/environ")))
-      (env-scan env (cat name "=") 0 (len env)))))
-
-;; True when T66_REQUIRE_ACCEPT=1 is present in this process environment.
-(def- require-accept-p () -> bool !fs-ro
-  (equal (env-get "T66_REQUIRE_ACCEPT") "1"))
 
 ;; Keep a local test hook stub so the ACR pass can rewrite the counter query.
 (def- __acr_rt_tcp_write ((fd i64) (spec (vec any)) (timeout-ms i64)) -> (? i64) !io
@@ -104,7 +75,13 @@
     ((fx< base 0) (progn (print "[SKIP] t66 descriptor leak check: /proc/self/fd unavailable") t))
     ((fx<= (fd-count) base) t)
     ((fx<= tries 0) nil)
-    (t (nap 5) (await-fds base (fx- tries 1)))))
+    (t (sleep-ms 5) (await-fds base (fx- tries 1)))))
+
+;; Open an ephemeral IPv4 listener, failing with label unless it opened.
+(def- listen-ok ((label str)) -> (pair i64 i64) !io
+  (let ((lp (net/acr-tcp-listen 0)))
+    (assert-ok label (pairp lp))
+    lp))
 
 ;; A lone timeout wakes an idle shard and initializes the backend.
 (def- warm-reactor () -> bool !io
@@ -124,12 +101,6 @@
              (row (repeat-to block unit))
              (full (repeat-to row n)))
         full))))
-
-;; Repeat s until it is exactly n bytes long, doubling to keep copies logarithmic.
-(def- repeat-to ((s str) (n i64)) -> str
-  (if (fx>= (len s) n)
-    (sub s 0 n)
-    (repeat-to (cat s s) n)))
 
 ;; Read exactly want bytes from fd in reads of at most step bytes, failing on timeout or EOF.
 (def- read-exact ((fd i64) (want i64) (step i64) (tmo i64) (chunks (list str)) (got i64)) -> str !io
@@ -179,37 +150,22 @@
       (assert-ok "t66-cli-echo" (equal back payload))
       (client-rounds cfd cid (fx+ r 1) nrounds (fx+ acc size)))))
 
-;; Green-actor IPv4 TCP client: connects, echoes rounds payloads, closes, reports.
-(def- client-actor ((port i64) (cid i64) (rounds i64) (parent pid)) (!io !actors)
-  (let ((cfd (net/acr-tcp-connect "127.0.0.1" port 10000)))
-    (assert-ok (cat "t66-connect-" (str cid)) (not (null cfd)))
+;; Green-actor TCP client (to ::1 when v6, else 127.0.0.1): connects, echoes rounds payloads, closes, reports.
+(def- client-actor ((port i64) (cid i64) (rounds i64) (v6 bool) (parent pid)) (!io !actors)
+  (let ((cfd (if v6 (net/acr-tcp6-connect "::1" port 10000) (net/acr-tcp-connect "127.0.0.1" port 10000)))
+        (fam (if v6 "6-" "-")))
+    (assert-ok (cat "t66-connect" fam (str cid)) (not (null cfd)))
     (let ((nbytes (client-rounds cfd cid 0 rounds 0)))
-      (assert-ok (cat "t66-close-" (str cid)) (net/acr-tcp-close cfd))
+      (assert-ok (cat "t66-close" fam (str cid)) (net/acr-tcp-close cfd))
       (send parent (list 't66-ok cid nbytes)))))
 
-;; Green-actor IPv6 TCP client: connects to ::1, echoes rounds payloads, reports.
-(def- client6-actor ((port i64) (cid i64) (rounds i64) (parent pid)) (!io !actors)
-  (let ((cfd (net/acr-tcp6-connect "::1" port 10000)))
-    (assert-ok (cat "t66-connect6-" (str cid)) (not (null cfd)))
-    (let ((nbytes (client-rounds cfd cid 0 rounds 0)))
-      (assert-ok (cat "t66-close6-" (str cid)) (net/acr-tcp-close cfd))
-      (send parent (list 't66-ok cid nbytes)))))
-
-;; Spawn n IPv4 client actors with ids [i, n).
-(def- spawn-clients ((port i64) (i i64) (n i64) (rounds i64) (parent pid)) (!io !actors)
+;; Spawn IPv4 (or IPv6 when v6) client actors with ids [i, n).
+(def- spawn-clients ((port i64) (i i64) (n i64) (rounds i64) (v6 bool) (parent pid)) (!io !actors)
   (if (fx>= i n)
     t
     (progn
-      (spawn client-actor (list port i rounds parent))
-      (spawn-clients port (fx+ i 1) n rounds parent))))
-
-;; Spawn n IPv6 client actors with ids [i, n).
-(def- spawn-clients6 ((port i64) (i i64) (n i64) (rounds i64) (parent pid)) (!io !actors)
-  (if (fx>= i n)
-    t
-    (progn
-      (spawn client6-actor (list port i rounds parent))
-      (spawn-clients6 port (fx+ i 1) n rounds parent))))
+      (spawn client-actor (list port i rounds v6 parent))
+      (spawn-clients port (fx+ i 1) n rounds v6 parent))))
 
 ;; Collect n client reports and srv server-done reports, returning echoed bytes.
 (def- await-phase ((rem i64) (srv i64) (bytes-acc i64)) -> i64 !actors
@@ -229,8 +185,7 @@
 ;; Burst phase: 64 concurrent clients over two listeners, 3 rounds each.
 (def- run-burst () -> i64 (!io !actors !fs-ro)
   (let* ((me (self))
-         (lp (net/acr-tcp-listen 0))
-         (_l (assert-ok "burst listen v4" (pairp lp)))
+         (lp (listen-ok "burst listen v4"))
          (lp6 (net/acr-tcp6-listen 0))
          (v6-p (pairp lp6))
          (lp2 (if v6-p lp6 (net/acr-tcp-listen 0)))
@@ -240,10 +195,8 @@
       nil)
     (spawn echo-accept-loop (list (car lp) 32 me))
     (spawn echo-accept-loop (list (car lp2) 32 me))
-    (spawn-clients (cdr lp) 0 32 3 me)
-    (if v6-p
-      (spawn-clients6 (cdr lp2) 32 64 3 me)
-      (spawn-clients (cdr lp2) 32 64 3 me))
+    (spawn-clients (cdr lp) 0 32 3 nil me)
+    (spawn-clients (cdr lp2) 32 64 3 v6-p me)
     (let ((total (await-phase 64 2 0)))
       (assert-ok "burst close v4" (net/acr-tcp-close (car lp)))
       (assert-ok "burst close second" (net/acr-tcp-close (car lp2)))
@@ -252,10 +205,9 @@
 ;; Pre-queued phase: 8 clients connect and send before any accept loop runs.
 (def- run-prequeued () -> i64 (!io !actors)
   (let* ((me (self))
-         (lp (net/acr-tcp-listen 0))
-         (_l (assert-ok "prequeued listen" (pairp lp))))
-    (spawn-clients (cdr lp) 0 8 2 me)
-    (nap 50)
+         (lp (listen-ok "prequeued listen")))
+    (spawn-clients (cdr lp) 0 8 2 nil me)
+    (sleep-ms 50)
     (spawn echo-accept-loop (list (car lp) 8 me))
     (let ((total (await-phase 8 1 0)))
       (assert-ok "prequeued close" (net/acr-tcp-close (car lp)))
@@ -333,10 +285,19 @@
       (send (car pids) 'stop)
       (stop-pids (cdr pids)))))
 
+;; Serve n clients (IPv6 when v6) through accept loops on reuseport fds sharing port, then stop every loop.
+(def- serve-reuseport ((fds (list i64)) (port i64) (n i64) (rounds i64) (v6 bool)) -> i64 (!io !actors)
+  (let ((loops (spawn-rp-loops fds (self) nil)))
+    (spawn-clients port 0 n rounds v6 (self))
+    (let ((total (await-rp-phase n n 0)))
+      (stop-pids loops)
+      (close-fds fds)
+      (await-rp-loops (len fds))
+      total)))
+
 ;; Reuseport phase: 4 IPv4 listeners on one port, 32 clients, every client served.
 (def- run-reuseport () -> i64 (!io !actors)
-  (let* ((me (self))
-         (lp1 (net/acr-tcp-listen-reuseport 0))
+  (let* ((lp1 (net/acr-tcp-listen-reuseport 0))
          (_c1 (assert-ok "rp-listen-1" (pairp lp1)))
          (port (cdr lp1))
          (lp2 (net/acr-tcp-listen-reuseport port))
@@ -344,38 +305,22 @@
          (lp4 (net/acr-tcp-listen-reuseport port))
          (_c2 (assert-ok "rp-listen-all"
                 (and (pairp lp2) (pairp lp3) (pairp lp4)
-                     (fx= (cdr lp2) port) (fx= (cdr lp3) port) (fx= (cdr lp4) port))))
-         (fds (list (car lp1) (car lp2) (car lp3) (car lp4)))
-         (loops (spawn-rp-loops fds me nil)))
-    (spawn-clients port 0 32 3 me)
-    (let ((total (await-rp-phase 32 32 0)))
-      (stop-pids loops)
-      (close-fds fds)
-      (await-rp-loops 4)
-      total)))
+                     (fx= (cdr lp2) port) (fx= (cdr lp3) port) (fx= (cdr lp4) port)))))
+    (serve-reuseport (list (car lp1) (car lp2) (car lp3) (car lp4)) port 32 3 nil)))
 
 ;; IPv6 reuseport phase, or a skip when IPv6 loopback is unavailable.
 (def- run-reuseport6 () -> i64 (!io !actors !fs-ro)
   (let ((lp1 (net/acr-tcp6-listen-reuseport 0)))
     (if (null lp1)
       (progn (print "[SKIP] t66 IPv6 reuseport: ::1 listen unavailable") 0)
-      (let* ((me (self))
-             (port (cdr lp1))
-             (lp2 (net/acr-tcp6-listen-reuseport port))
-             (_c2 (assert-ok "rp6-listen-all" (and (pairp lp2) (fx= (cdr lp2) port))))
-             (fds (list (car lp1) (car lp2)))
-             (loops (spawn-rp-loops fds me nil)))
-        (spawn-clients6 port 0 16 2 me)
-        (let ((total (await-rp-phase 16 16 0)))
-          (stop-pids loops)
-          (close-fds fds)
-          (await-rp-loops 2)
-          total)))))
+      (let* ((port (cdr lp1))
+             (lp2 (net/acr-tcp6-listen-reuseport port)))
+        (assert-ok "rp6-listen-all" (and (pairp lp2) (fx= (cdr lp2) port)))
+        (serve-reuseport (list (car lp1) (car lp2)) port 16 2 t)))))
 
 ;; One churn round: listen, connect, accept, echo one payload, close everything.
 (def- churn-round ((i i64)) -> bool (!io !actors)
-  (let* ((lp (net/acr-tcp-listen 0))
-         (_l (assert-ok "churn listen" (pairp lp)))
+  (let* ((lp (listen-ok "churn listen"))
          (cfd (net/acr-tcp-connect "127.0.0.1" (cdr lp) 5000))
          (_c (assert-ok "churn connect" (not (null cfd))))
          (sfd (net/acr-tcp-accept (car lp) 5000))
@@ -394,17 +339,14 @@
     t
     (progn
       (churn-round i)
-      (let ((lp (net/acr-tcp-listen 0)))
-        (assert-ok "churn listen-only" (pairp lp))
-        (net/acr-tcp-close (car lp)))
+      (net/acr-tcp-close (car (listen-ok "churn listen-only")))
       (churn-loop (fx+ i 1) n))))
 
 ;; Churn phase: 48 connected rounds and 64 listen-only rounds, then fd check.
 (def- run-churn ((base-fds i64)) -> i64 (!io !actors !fs-ro)
   (churn-loop 0 48)
-  (let ((before (fx+ base-fds 0)))
-    (assert-ok "churn descriptor leak" (await-fds before 400))
-    48))
+  (assert-ok "churn descriptor leak" (await-fds base-fds 400))
+  48)
 
 ;; Wait for a (down pid error) monitor message within 2 s and return t when seen.
 (def- await-down-error ((victim pid)) -> bool !actors
@@ -427,16 +369,19 @@
   (net/acr-tcp-read fd 64 -1)
   'should-not-return)
 
-;; Wait for a victim-ready report from the actor just spawned.
-(def- await-victim-ready () -> bool !actors
+;; Monitor a just-spawned parked victim, kill it once it reports ready, and require an abnormal down.
+(def- kill-parked ((label str) (vic pid)) -> bool !actors
+  (monitor vic)
   (let ((rm (recv-timeout 5000)))
-    (and (pairp rm) (pairp (cdr rm)) (eq (car (cdr rm)) 'victim-ready))))
+    (assert-ok (cat label "-ready") (and (pairp rm) (pairp (cdr rm)) (eq (car (cdr rm)) 'victim-ready)))
+    (sleep-ms 30)
+    (sup/exit-actor vic 'kill)
+    (assert-ok (cat label "-down-error") (await-down-error vic))))
 
 ;; Timeout, kill-while-parked, and subsequent-accept phase.
 (def- run-timeout-kill () -> i64 (!io !actors !fs-ro)
   (let* ((me (self))
-         (lp (net/acr-tcp-listen 0))
-         (_l (assert-ok "kill listen" (pairp lp)))
+         (lp (listen-ok "kill listen"))
          (lfd (car lp))
          (port (cdr lp))
          (t0 (net/acr-monotonic-ns))
@@ -445,49 +390,38 @@
     (assert-ok "accept-timeout-nil" (null a-res))
     (assert-ok "accept-timeout-prompt" (and (fx>= acc-ms 40) (fx< acc-ms 2000)))
     ;; Kill while parked in accept, then accept on the same listener.
-    (let ((vic (spawn kill-accept-victim (list me lfd))))
-      (monitor vic)
-      (assert-ok "kill-accept-ready" (await-victim-ready))
-      (nap 30)
-      (sup/exit-actor vic 'kill)
-      (assert-ok "kill-accept-down-error" (await-down-error vic)))
+    (kill-parked "kill-accept" (spawn kill-accept-victim (list me lfd)))
     (spawn echo-accept-loop (list lfd 1 me))
-    (spawn-clients port 0 1 2 me)
+    (spawn-clients port 0 1 2 nil me)
     (assert-ok "same listener accepts after kill" (fx> (await-phase 1 1 0) 0))
     (assert-ok "kill-accept-listener-close" (net/acr-tcp-close lfd))
     ;; Kill while parked in read, then prove the same listener still accepts.
-    (let* ((lp2 (net/acr-tcp-listen 0))
-           (_l2 (assert-ok "kill-read listen" (pairp lp2)))
+    (let* ((lp2 (listen-ok "kill-read listen"))
            (lfd2 (car lp2))
            (port2 (cdr lp2))
            (cfd (net/acr-tcp-connect "127.0.0.1" port2 5000))
            (_c (assert-ok "kill-read connect" (not (null cfd))))
            (sfd (net/acr-tcp-accept lfd2 5000))
-           (_a (assert-ok "kill-read accept" (not (null sfd))))
-           (vic2 (spawn kill-read-victim (list sfd me))))
-      (monitor vic2)
-      (assert-ok "kill-read-ready" (await-victim-ready))
-      (nap 30)
-      (sup/exit-actor vic2 'kill)
-      (assert-ok "kill-read-down-error" (await-down-error vic2))
+           (_a (assert-ok "kill-read accept" (not (null sfd)))))
+      (kill-parked "kill-read" (spawn kill-read-victim (list sfd me)))
       (assert-ok "post-kill write" (equal (net/acr-tcp-write cfd "alive" 5000) 5))
       (assert-ok "post-kill read" (equal (read-exact sfd 5 4096 5000 nil 0) "alive"))
       (net/acr-tcp-close cfd)
       (net/acr-tcp-close sfd)
       ;; Subsequent accept on the same listener after the kill.
       (spawn echo-accept-loop (list lfd2 1 me))
-      (spawn-clients port2 0 1 2 me)
+      (spawn-clients port2 0 1 2 nil me)
       (assert-ok "subsequent-accept-bytes" (fx> (await-phase 1 1 0) 0))
       (assert-ok "kill-read-listener-close" (net/acr-tcp-close lfd2)))
     3))
 
 ;; Persistent client: one round, stays open while fresh clients churn, one more
-;; round, then reports. The nap keeps the connection live across the fresh phase.
+;; round, then reports. The sleep-ms keeps the connection live across the fresh phase.
 (def- persist-actor ((port i64) (cid i64) (parent pid)) (!io !actors)
   (let ((cfd (net/acr-tcp-connect "127.0.0.1" port 10000)))
     (assert-ok (cat "persist-connect-" (str cid)) (not (null cfd)))
     (let ((n1 (client-rounds cfd cid 0 1 0)))
-      (nap 300)
+      (sleep-ms 300)
       (let ((n2 (client-rounds cfd cid 1 2 n1)))
         (assert-ok (cat "persist-close-" (str cid)) (net/acr-tcp-close cfd))
         (send parent (list 't66-ok cid n2))))))
@@ -502,12 +436,11 @@
 ;; Mixed phase: 8 persistent connections interleaved with 24 fresh ones.
 (def- run-mixed () -> i64 (!io !actors)
   (let* ((me (self))
-         (lp (net/acr-tcp-listen 0))
-         (_l (assert-ok "mixed listen" (pairp lp)))
+         (lp (listen-ok "mixed listen"))
          (port (cdr lp))
          (_srv (spawn echo-accept-loop (list (car lp) 32 me)))
          (_p (spawn-persist port 0 8 me nil)))
-    (spawn-clients port 0 24 1 me)
+    (spawn-clients port 0 24 1 nil me)
     (let ((all (await-phase 32 1 0)))
       (assert-ok "mixed close" (net/acr-tcp-close (car lp)))
       all)))
@@ -516,18 +449,19 @@
 (def- big-writer ((fd i64) (payload str) (parent pid)) (!io !actors)
   (send parent (list 'big-written (net/acr-tcp-write fd payload 20000))))
 
-;; One 256 KiB transfer over a fresh pair on listener lp, verified byte for byte.
-(def- big-transfer ((lp (pair i64 i64)) (seed i64)) -> bool (!io !actors)
-  (let* ((cfd (net/acr-tcp-connect "127.0.0.1" (cdr lp) 5000))
-         (_c (assert-ok "big connect" (not (null cfd))))
+;; One 256 KiB transfer over a fresh pair on listener lp (dialing ::1 when v6), verified byte for byte.
+(def- big-transfer ((lp (pair i64 i64)) (seed i64) (v6 bool)) -> bool (!io !actors)
+  (let* ((pfx (if v6 "big6" "big"))
+         (cfd (if v6 (net/acr-tcp6-connect "::1" (cdr lp) 5000) (net/acr-tcp-connect "127.0.0.1" (cdr lp) 5000)))
+         (_c (assert-ok (cat pfx " connect") (not (null cfd))))
          (sfd (net/acr-tcp-accept (car lp) 5000))
-         (_a (assert-ok "big accept" (not (null sfd))))
+         (_a (assert-ok (cat pfx " accept") (not (null sfd))))
          (payload (make-payload 262144 seed))
          (_w (spawn big-writer (list cfd payload (self))))
          (back (read-exact sfd 262144 65536 20000 nil 0))
          (m (recv-timeout 20000)))
-    (assert-ok "big transfer bytes" (equal back payload))
-    (assert-ok "big transfer count"
+    (assert-ok (cat pfx " transfer bytes") (equal back payload))
+    (assert-ok (cat pfx " transfer count")
       (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'big-written)
            (equal (nth 1 (cdr m)) 262144)))
     (net/acr-tcp-close cfd)
@@ -535,35 +469,16 @@
 
 ;; One 256 KiB transfer over IPv6, or a second IPv4 transfer when IPv6 is down.
 (def- big-transfer6 ((seed i64)) -> bool (!io !actors !fs-ro)
-  (let ((lp (net/acr-tcp6-listen 0)))
-    (if (null lp)
-      (progn
-        (print "[SKIP] t66 IPv6 256KiB: ::1 listen unavailable, IPv4 transfer used")
-        (let ((lp4 (net/acr-tcp-listen 0)))
-          (assert-ok "big6 fallback listen" (pairp lp4))
-          (big-transfer lp4 seed)
-          (net/acr-tcp-close (car lp4))))
-      (let* ((cfd (net/acr-tcp6-connect "::1" (cdr lp) 5000))
-             (_c (assert-ok "big6 connect" (not (null cfd))))
-             (sfd (net/acr-tcp-accept (car lp) 5000))
-             (_a (assert-ok "big6 accept" (not (null sfd))))
-             (payload (make-payload 262144 seed))
-             (_w (spawn big-writer (list cfd payload (self))))
-             (back (read-exact sfd 262144 65536 20000 nil 0))
-             (m (recv-timeout 20000)))
-        (assert-ok "big6 transfer bytes" (equal back payload))
-        (assert-ok "big6 transfer count"
-          (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'big-written)
-               (equal (nth 1 (cdr m)) 262144)))
-        (net/acr-tcp-close cfd)
-        (net/acr-tcp-close sfd)
-        (net/acr-tcp-close (car lp))))))
+  (let ((lp6 (net/acr-tcp6-listen 0)))
+    (if (null lp6) (print "[SKIP] t66 IPv6 256KiB: ::1 listen unavailable, IPv4 transfer used") nil)
+    (let ((lp (if (null lp6) (listen-ok "big6 fallback listen") lp6)))
+      (big-transfer lp seed (not (null lp6)))
+      (net/acr-tcp-close (car lp)))))
 
 ;; 256 KiB phase: one IPv4 and one IPv6 (or fallback) large write.
 (def- run-large () -> i64 (!io !actors !fs-ro)
-  (let ((lp (net/acr-tcp-listen 0)))
-    (assert-ok "large listen" (pairp lp))
-    (big-transfer lp 3)
+  (let ((lp (listen-ok "large listen")))
+    (big-transfer lp 3 nil)
     (net/acr-tcp-close (car lp))
     (big-transfer6 5)
     2))
@@ -658,45 +573,24 @@
   (cond
     ((fx= (uring-stat sel) want) t)
     ((fx= tries 0) nil)
-    (t (nap 5) (await-ring-stat sel want (fx- tries 1)))))
+    (t (sleep-ms 5) (await-ring-stat sel want (fx- tries 1)))))
 
-;; Acceptor parked with a positive timeout while its ring is retired; it must
-;; survive retirement and accept the next connection through the poll fallback.
-(def- retire-acceptor ((lfd i64) (parent pid)) (!io !actors)
-  (send parent 'retire-ready)
-  (let ((cfd (net/acr-tcp-accept lfd 15000)))
-    (if (null cfd)
-      (send parent (list 'retire-accept 0))
-      (progn
-        (net/acr-tcp-close cfd)
-        (send parent (list 'retire-accept 1))))))
-
-;; Wait for the parked retire acceptor to report, returning its success flag.
-(def- await-retire-accept () -> i64 !actors
-  (let ((m (recv-timeout 15000)))
-    (assert-ok "retire accept report" (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'retire-accept)))
-    (nth 1 (cdr m))))
-
-;; Retire every ring while an acceptor is parked, then prove the parked acceptor
-;; still accepts, the listener still works afterwards, and no fd is leaked.
+;; Retire every ring while an acceptor (a multiwaiter parked with a positive timeout) is parked, then prove
+;; it survives retirement and accepts through the poll fallback, the listener still works, and no fd leaks.
 (def- run-retire ((base i64) (shards i64)) -> bool (!io !actors !fs-ro)
   (if (fx<= shards 0)
     (progn (print "[SKIP] t66 retire: no live ring to retire") t)
-    (let* ((me (self))
-           (lp (net/acr-tcp-listen 0))
-           (_l (assert-ok "retire listen" (pairp lp)))
+    (let* ((lp (listen-ok "retire listen"))
            (lfd (car lp))
-           (_acc (spawn retire-acceptor (list lfd me))))
-      (assert-ok "retire acceptor parked"
-        (let ((rm (recv-timeout 5000)))
-          (and (pairp rm) (eq (cdr rm) 'retire-ready))))
-      (nap 50)
+           (_acc (spawn mw-waiter (list 0 lfd (self)))))
+      (assert-ok "retire acceptor parked" (await-mw-ready 1))
+      (sleep-ms 50)
       (assert-ok "request retirement" (fx= (uring-stat 26) shards))
       (assert-ok "all rings retired" (await-ring-stat 0 0 200))
       (assert-ok "retired acceptor still parked" (null (recv-timeout 0)))
       (let ((cfd (net/acr-tcp-connect "127.0.0.1" (cdr lp) 5000)))
         (assert-ok "retire connect" (not (null cfd)))
-        (assert-ok "retired acceptor accepts via poll" (fx= (await-retire-accept) 1))
+        (assert-ok "retired acceptor accepts via poll" (fx= (await-mw-accept 15000) 1))
         (assert-ok "retire client close" (net/acr-tcp-close cfd)))
       (assert-ok "close retired listener" (net/acr-tcp-close lfd))
       (assert-ok "retire descriptor leak"
@@ -753,10 +647,9 @@
 ;; runs, so no connection may be lost to FIFO capacity or eager arming.
 (def- run-backlog ((base i64)) -> i64 (!io !actors !fs-ro)
   (let* ((me (self))
-         (lp (net/acr-tcp-listen 0))
-         (_l (assert-ok "backlog listen" (pairp lp))))
+         (lp (listen-ok "backlog listen")))
     (spawn-backlog-clients (cdr lp) 0 600 me)
-    (nap 1500)
+    (sleep-ms 1500)
     (spawn backlog-accept-loop (list (car lp) 600))
     (let ((ok (await-backlog 600 0)))
       (assert-ok "backlog 600 of 600" (fx= ok 600))
@@ -768,11 +661,8 @@
 (def- mw-waiter ((idx i64) (lfd i64) (parent pid)) (!io !actors)
   (send parent (list 'mw-ready idx))
   (let ((cfd (net/acr-tcp-accept lfd 15000)))
-    (if (null cfd)
-      (send parent (list 'mw-accept idx 0))
-      (progn
-        (net/acr-tcp-close cfd)
-        (send parent (list 'mw-accept idx 1))))))
+    (if (null cfd) nil (net/acr-tcp-close cfd))
+    (send parent (list 'mw-accept idx (if (null cfd) 0 1)))))
 
 ;; Wait for n multiwaiter readiness reports.
 (def- await-mw-ready ((rem i64)) -> bool !actors
@@ -800,14 +690,13 @@
 
 ;; Fail one parked acceptor with EMFILE; the survivor must accept well before its timeout.
 (def- run-multiwaiter-emfile () -> bool (!io !actors)
-  (let* ((lp (net/acr-tcp-listen 0))
-         (_l (assert-ok "EMFILE listen" (pairp lp)))
+  (let* ((lp (listen-ok "EMFILE listen"))
          (_inject (assert-ok "arm EMFILE injection" (fx> (uring-stat 39) 0)))
          (me (self)))
     (spawn mw-waiter (list 0 (car lp) me))
     (spawn mw-waiter (list 1 (car lp) me))
     (assert-ok "EMFILE waiters ready" (await-mw-ready 2))
-    (nap 50)
+    (sleep-ms 50)
     (let ((fd (net/acr-tcp-connect "127.0.0.1" (cdr lp) 5000)))
       (assert-ok "EMFILE first connect" (not (null fd)))
       (assert-ok "terminal EMFILE returns nil" (fx= (await-mw-accept 2000) 0))
@@ -824,18 +713,17 @@
     (let* ((before38 (uring-stat 38))
            (_single (uring-stat 37))
            (me (self))
-           (lp (net/acr-tcp-listen 0))
-           (_l (assert-ok "multiwaiter listen" (pairp lp)))
+           (lp (listen-ok "multiwaiter listen"))
            (lfd (car lp)))
       (spawn mw-waiter (list 0 lfd me))
       (spawn mw-waiter (list 1 lfd me))
       (spawn mw-waiter (list 2 lfd me))
       (assert-ok "multiwaiter waiters parked" (await-mw-ready 3))
-      (nap 50)
+      (sleep-ms 50)
       (assert-ok "multiwaiter round one" (mw-round (cdr lp) 10000))
-      (nap 50)
+      (sleep-ms 50)
       (assert-ok "multiwaiter round two proves waiters alive" (mw-round (cdr lp) 10000))
-      (nap 50)
+      (sleep-ms 50)
       (assert-ok "multiwaiter round three proves waiters alive" (mw-round (cdr lp) 10000))
       (assert-ok "multiwaiter terminal success counted" (fx> (uring-stat 38) before38))
       (assert-ok "multiwaiter close" (net/acr-tcp-close lfd))
@@ -851,12 +739,11 @@
 ;; Keep one accept parked on this issuer's ring while native main closes the listener.
 (def- stalled-owner ((parent pid)) (!io !actors)
   (let* ((data (make-payload 33554432 66))
-         (lp (net/acr-tcp-listen 0)))
-    (assert-ok "stall listen" (pairp lp))
+         (lp (listen-ok "stall listen")))
     (assert-ok "stall prime home" (null (net/acr-tcp-accept (car lp) 10)))
     (spawn mw-waiter (list 0 (car lp) (self)))
     (assert-ok "stalled-close waiter ready" (await-mw-ready 1))
-    (nap 30)
+    (sleep-ms 30)
     (assert-ok "stalled-close listener armed" (fx> (uring-stat 27) 0))
     (send parent (list 'stall-ready (car lp)))
     (let ((digest (hash-until data (fx+ (net/acr-monotonic-ns) 700000000))))
@@ -879,11 +766,8 @@
 ;; Acceptor for the busy-issuer test, reporting when its connection arrived.
 (def- stall-acceptor ((lfd i64) (parent pid)) (!io !actors)
   (let ((c (net/acr-tcp-accept lfd 10000)))
-    (if (null c)
-      (send parent (list 'acc (net/acr-monotonic-ns) 0))
-      (progn
-        (net/acr-tcp-close c)
-        (send parent (list 'acc (net/acr-monotonic-ns) 1))))))
+    (if (null c) nil (net/acr-tcp-close c))
+    (send parent (list 'acc (net/acr-monotonic-ns) (if (null c) 0 1)))))
 
 ;; Client for the busy-issuer test, connecting 100 ms after it is spawned.
 (def- stall-client ((port i64) (parent pid)) (!io !actors)
@@ -892,18 +776,11 @@
     (send parent (list 'con start (if (null fd) 0 1)))
     (if (null fd) nil (net/acr-tcp-close fd))))
 
-;; Latency in ms between the connect and accept reports, in either order.
-(def- stall-latency-ms ((a (list any)) (b (list any))) -> i64
-  (let ((acc (if (eq (car a) 'acc) a b))
-        (con (if (eq (car a) 'acc) b a)))
-    (fx/ (fx- (nth 1 acc) (nth 1 con)) 1000000)))
-
 ;; Busy issuer: arm the listener on this actor's worker, then run native hash
 ;; calls for 1.5 s while another actor accepts and a client connects.
 (def- stall-body ((parent pid)) (!io !actors)
   (let* ((me (self))
-         (lp (net/acr-tcp-listen 0))
-         (_l (assert-ok "stall listen" (pairp lp)))
+         (lp (listen-ok "stall listen"))
          (lfd (car lp))
          (port (cdr lp))
          (_arm (net/acr-tcp-accept lfd 10))
@@ -916,11 +793,12 @@
              (m2 (recv-timeout 15000)))
         (assert-ok "stall reports"
           (and (pairp m1) (pairp m2) (pairp (cdr m1)) (pairp (cdr m2))))
+        ;; The connect and accept reports may arrive in either order.
         (let* ((a (cdr m1))
                (b (cdr m2))
-               (lat (stall-latency-ms a b))
                (acc (if (eq (car a) 'acc) a b))
-               (con (if (eq (car a) 'acc) b a)))
+               (con (if (eq (car a) 'acc) b a))
+               (lat (fx/ (fx- (nth 1 acc) (nth 1 con)) 1000000)))
           (assert-ok "client connected during native stall" (fx< (nth 1 con) (fx- until 100000000)))
           (assert-ok "stall listener close" (net/acr-tcp-close lfd))
           (send parent (list 'stall-result lat (nth 2 acc) (nth 2 con)
@@ -947,7 +825,7 @@
 ;; Run every phase and report; a required run without a ring prints SKIP rather than PASS.
 (def- run-all () -> i64 (!io !actors !dyn !fs-ro)
   (let* ((_warm (warm-reactor))
-         (require-p (require-accept-p))
+         (require-p (equal (env-get "T66_REQUIRE_ACCEPT") "1"))
          (shards (net/acr-net-uring-shards)))
     (if (and require-p (fx= shards 0) (fx= (uring-stat 5) 0))
       (progn
@@ -956,30 +834,18 @@
       (let* ((base-fds (fd-count))
              (b27 (uring-stat 27))
              (b28 (uring-stat 28))
-             (_ph1 (print "t66 phase burst"))
-             (burst (run-burst))
-             (_ph2 (print "t66 phase prequeued"))
-             (preq (run-prequeued))
-             (_ph3 (print "t66 phase reuseport"))
-             (rp (run-reuseport))
-             (_ph4 (print "t66 phase reuseport6"))
-             (rp6 (run-reuseport6))
-             (_ph5 (print "t66 phase churn"))
-             (churn (run-churn base-fds))
-             (_ph6 (print "t66 phase timeout-kill"))
-             (kills (run-timeout-kill))
-             (_ph7 (print "t66 phase mixed"))
-             (mixed (run-mixed))
-             (_ph8 (print "t66 phase large"))
-             (large (run-large))
-             (_ph9 (print "t66 phase http"))
-             (http-n (run-http))
-             (_ph10 (print "t66 phase backlog"))
-             (backlog-n (run-backlog base-fds))
-             (_ph11 (print "t66 phase busy issuer"))
-             (stall-ms (run-stall shards))
-             (_ph12 (print "t66 phase multiwaiter"))
-             (mw-n (run-multiwaiter base-fds shards))
+             (burst (progn (print "t66 phase burst") (run-burst)))
+             (preq (progn (print "t66 phase prequeued") (run-prequeued)))
+             (rp (progn (print "t66 phase reuseport") (run-reuseport)))
+             (rp6 (progn (print "t66 phase reuseport6") (run-reuseport6)))
+             (churn (progn (print "t66 phase churn") (run-churn base-fds)))
+             (kills (progn (print "t66 phase timeout-kill") (run-timeout-kill)))
+             (mixed (progn (print "t66 phase mixed") (run-mixed)))
+             (large (progn (print "t66 phase large") (run-large)))
+             (http-n (progn (print "t66 phase http") (run-http)))
+             (backlog-n (progn (print "t66 phase backlog") (run-backlog base-fds)))
+             (stall-ms (progn (print "t66 phase busy issuer") (run-stall shards)))
+             (mw-n (progn (print "t66 phase multiwaiter") (run-multiwaiter base-fds shards)))
              (_req (check-required b27 b28 require-p)))
         (assert-ok "descriptor leak" (await-fds base-fds 500))
         (assert-ok "no live queued fds at quiescence" (fx= (uring-stat 32) 0))

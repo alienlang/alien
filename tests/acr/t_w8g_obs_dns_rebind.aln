@@ -5,6 +5,8 @@
 
 (import acr_net :as net)
 (import acr_observer :as obs)
+(import acr_net_helpers :only (read-all))
+(import acr_pure_helpers :only (has-sub))
 
 ;; Abort immediately with label unless ok holds.
 (def- check ((label str) (ok bool)) -> bool
@@ -14,17 +16,6 @@
 (def- (require-some v) ((label str) (val (? v))) -> v
   (if (null val) (error (cat "FAIL (nil): " label)) val))
 
-;; Return t iff hay contains needle.
-(def- has-sub ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
-;; Read fd until EOF, error, or timeout, accumulating newest-first chunks.
-(def- read-all ((fd i64) (acc (list str))) -> str !io
-  (let ((c (net/acr-tcp-read-opt fd 65536 3000)))
-    (if (or (null c) (fx= (len c) 0))
-      (bytes-concat (reverse acc))
-      (read-all fd (cons c acc)))))
-
 ;; Send one raw HTTP/1.1 GET for path with the given Host header value and return the full response text.
 (def- raw-get ((port i64) (path str) (host str)) -> str !io
   (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
@@ -32,7 +23,7 @@
       ""
       (progn
         (net/acr-tcp-write-opt fd (cat "GET " path " HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n") 3000)
-        (let ((r (read-all fd nil)))
+        (let ((r (read-all fd 65536 nil)))
           (net/acr-tcp-close fd)
           r)))))
 

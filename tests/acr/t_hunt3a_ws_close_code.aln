@@ -9,6 +9,7 @@
 
 (import acr_net :as net)
 (import acr_ws :as ws)
+(import acr_pure_helpers :only (u16-be xor-mask-bytes))
 
 ;; Abort with diagnostic if cond is false.
 (def- assert-ok ((label str) (cond-ok bool)) -> bool
@@ -21,18 +22,6 @@
   (if (null val)
     (error (cat "FAIL: " label " returned nil"))
     val))
-
-;; Encode one u16 big-endian.
-(def- u16-be ((v i64)) -> str
-  (cat (bytes-byte (fxand (fxshr v 8) 255))
-       (bytes-byte (fxand v 255))))
-
-;; XOR-mask payload with 4-byte key.
-(def- xor-mask-bytes ((data str) (mask str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (xor-mask-bytes data mask (fx+ i 1) n
-      (cons (bytes-byte (fxxor (byte data i) (byte mask (fxand i 3)))) acc))))
 
 ;; Build a raw masked WebSocket frame (mask key 0x41414141).
 (def- raw-masked-frame ((b0 i64) (payload str)) -> str
