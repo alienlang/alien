@@ -9,6 +9,7 @@
   (import ml.h100_b1_fp8 :as b1fp8)
   (import ml.h100_b1_qkv_rope :as b1qkv)
   (import ml.h100_b1_swiglu :as b1swi)
+  (import h100_b1_swiglu_fast :as b1swif)
   (import ml.h100_b1_kvq :as b1kvq)
   (export acquire-b1-mod
           put-u64!
@@ -37,7 +38,7 @@
   (extern-c cu-tma-2d-u8 "h100_cu_tma_encode_2d_u8"
     ((tmap c-ptr) (base u64) (rows u64) (cols u64) (brows u32) (bcols u32) (stream c-ptr)) -> i32)
 
-  ;; Pins Batch 1 PTX module mod-id (1..5) in stream's CUDA context (emitting PTX only on cold miss).
+  ;; Pins Batch 1 PTX module mod-id (1..6) in stream's CUDA context (emitting PTX only on cold miss).
   (def acquire-b1-mod ((mod-id i64) (stream int)) -> i64 !ffi
     (let ((t0 (cu-pin-mod mod-id "" stream)))
       (if (not (fx= t0 0))
@@ -47,6 +48,7 @@
                      ((fx= mod-id 2) (b1fp8/h100-b1-fp8-ptx))
                      ((fx= mod-id 3) (b1qkv/h100-b1-qkv-rope-ptx))
                      ((fx= mod-id 4) (b1swi/h100-b1-swiglu-ptx))
+                     ((fx= mod-id 6) (b1swif/h100-b1-swiglu-fast-ptx))
                      (t (b1kvq/h100-b1-kvq-ptx)))))
           (cu-pin-mod mod-id ptx stream)))))
 

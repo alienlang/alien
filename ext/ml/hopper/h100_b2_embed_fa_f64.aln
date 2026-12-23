@@ -1,5 +1,5 @@
 ;;; ext/ml/hopper/h100_b2_embed_fa_f64.aln -- Pure-Alien GIR FP64 row attention, CTA OR reduction,
-;;; degree-13 FP64 exp, and FA cu_seqlens validator shared by Batch 2 Embed kernels.
+;;; and degree-13 FP64 exp shared by Batch 1 SwiGLU and Batch 2 Embed kernels.
 ;;; 100% pure (--caps none, zero raw PTX strings, zero .local, zero bra.uni).
 
 (module h100_b2_embed_fa_f64
@@ -7,8 +7,7 @@
   (export f64-warp-sum
           cta-or-pred
           f64-exp-neg
-          exact-row-f64-stmts
-          fa-validate-stmts)
+          exact-row-f64-stmts)
 
   ;; Emits warp butterfly FP64 sum reduction on acc-var across deltas ds.
   (def f64-warp-sum ((acc-var str) (ds (list i64)) (acc (list any))) -> (list any)
@@ -183,91 +182,4 @@
                                 (cg/c-cast 's64 's32 (cg/c-var 's32 "hqv")))
                     (cg/c-lit 's64 d))) (cg/c-lit 'u64 1)))
               lane64)))
-        st-o)))
-
-  ;; Emits CTA grid check, early exit, cu_seqlens validation (dbad or inline CTA OR), and NaN fill.
-  (def fa-validate-stmts ((d i64)) -> (list any)
-    (let* ((chunks (fx/ d 32))
-           (nan-stores
-             (if (fx= chunks 4)
-               (list (cg/c-st 'global 'u16 (cg/c-var 'u64 "np0") (cg/c-lit 'u16 32704))
-                     (cg/c-st 'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "np0") (cg/c-lit 'u64 64)) (cg/c-lit 'u16 32704))
-                     (cg/c-st 'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "np0") (cg/c-lit 'u64 128)) (cg/c-lit 'u16 32704))
-                     (cg/c-st 'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "np0") (cg/c-lit 'u64 192)) (cg/c-lit 'u16 32704)))
-               (list (cg/c-st 'global 'u16 (cg/c-var 'u64 "np0") (cg/c-lit 'u16 32704))
-                     (cg/c-st 'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "np0") (cg/c-lit 'u64 64)) (cg/c-lit 'u16 32704)))))
-           (tid (cg/c-var 'u32 "tid")) (bv (cg/c-var 's32 "bv")) (hqv (cg/c-var 's32 "hqv"))
-           (qblk (cg/c-var 's32 "qblk")) (s0_64 (cg/c-var 's64 "s0_64")) (s1_64 (cg/c-var 's64 "s1_64"))
-           (sl64 (cg/c-var 's64 "sl64")) (tt64 (cg/c-var 's64 "tt64")) (ms64 (cg/c-var 's64 "ms64")))
-      (list
-        (cg/c-let "qblk" 's32 (cg/c-bitcast 's32 'u32 (cg/c-coord 'bid-x)))
-        (cg/c-let "hqv" 's32 (cg/c-bitcast 's32 'u32 (cg/c-coord 'bid-y)))
-        (cg/c-let "bv" 's32 (cg/c-bitcast 's32 'u32 (cg/c-coord 'bid-z)))
-        (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'ge 's32 bv (cg/c-var 's32 "B")) (cg/c-cmp 'ge 's32 hqv (cg/c-var 's32 "Hq")))
-          (list (cg/c-return)) nil)
-        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-        (cg/c-let "warp" 'u32 (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)))
-        (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)))
-        (cg/c-let "gr" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "lane") (cg/c-lit 'u32 2)))
-        (cg/c-let "th" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "lane") (cg/c-lit 'u32 3)))
-        (cg/c-let "qbase" 's32 (cg/c-binop 's32 'shl qblk (cg/c-lit 's32 6)))
-        (cg/c-let "cup" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "cu") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-cast 's64 's32 bv)) (cg/c-lit 'u64 2))))
-        (cg/c-let "s0" 's32 (cg/c-ld 's32 'global-nc (cg/c-var 'u64 "cup")))
-        (cg/c-let "s1" 's32 (cg/c-ld 's32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "cup") (cg/c-lit 'u64 4))))
-        (cg/c-let "s0_64" 's64 (cg/c-cast 's64 's32 (cg/c-var 's32 "s0")))
-        (cg/c-let "s1_64" 's64 (cg/c-cast 's64 's32 (cg/c-var 's32 "s1")))
-        (cg/c-let "sl64" 's64 (cg/c-binop 's64 'sub s1_64 s0_64))
-        (cg/c-let "tt64" 's64 (cg/c-cast 's64 's32 (cg/c-var 's32 "ttok")))
-        (cg/c-let "ms64" 's64 (cg/c-cast 's64 's32 (cg/c-var 's32 "msl")))
-        (cg/c-let "b0q0" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 's32 bv (cg/c-lit 's32 0)) (cg/c-cmp 'eq 's32 qblk (cg/c-lit 's32 0))))
-        (cg/c-let "skip_early" 'bool
-          (cg/c-binop 'bool 'bit-and (cg/c-unop 'bool 'not (cg/c-var 'bool "b0q0"))
-            (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 's64 s0_64 (cg/c-lit 's64 0))
-              (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 's64 sl64 (cg/c-lit 's64 0))
-                (cg/c-binop 'bool 'bit-or (cg/c-cmp 'gt 's64 s1_64 tt64)
-                  (cg/c-binop 'bool 'bit-or (cg/c-cmp 'gt 's64 sl64 ms64)
-                    (cg/c-cmp 'ge 's64 (cg/c-cast 's64 's32 (cg/c-var 's32 "qbase")) sl64)))))))
-        (cg/c-if (cg/c-var 'bool "skip_early") (list (cg/c-return)) nil)
-        (cg/c-let "pbad" 'bool (cg/c-cmp 'ne 'u32 (cg/c-lit 'u32 0) (cg/c-lit 'u32 0)))
-        (cg/c-if (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "dbad") (cg/c-lit 'u64 0))
-          (list (cg/c-set "pbad" 'bool (cg/c-cmp 'ne 's32 (cg/c-ld 's32 'global-nc (cg/c-var 'u64 "dbad")) (cg/c-lit 's32 0))))
-          (append
-            (list
-              (cg/c-let "pbl" 'bool (cg/c-cmp 'ne 'u32 (cg/c-lit 'u32 0) (cg/c-lit 'u32 0)))
-              (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
-                (list (cg/c-set "pbl" 'bool
-                        (cg/c-binop 'bool 'bit-or
-                          (cg/c-cmp 'ne 's32 (cg/c-ld 's32 'global-nc (cg/c-var 'u64 "cu")) (cg/c-lit 's32 0))
-                          (cg/c-cmp 'ne 's32
-                            (cg/c-ld 's32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "cu") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-cast 's64 's32 (cg/c-var 's32 "B"))) (cg/c-lit 'u64 2))))
-                            (cg/c-var 's32 "ttok")))))
-                nil)
-              (cg/c-for "vi" 's32 (cg/c-bitcast 's32 'u32 tid) (cg/c-var 's32 "B") (cg/c-lit 's32 128)
-                (list
-                  (cg/c-let "vp0" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "cu") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-cast 's64 's32 (cg/c-var 's32 "vi"))) (cg/c-lit 'u64 2))))
-                  (cg/c-let "c0" 's64 (cg/c-cast 's64 's32 (cg/c-ld 's32 'global-nc (cg/c-var 'u64 "vp0"))))
-                  (cg/c-let "c1" 's64 (cg/c-cast 's64 's32 (cg/c-ld 's32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "vp0") (cg/c-lit 'u64 4)))))
-                  (cg/c-set "pbl" 'bool
-                    (cg/c-binop 'bool 'bit-or (cg/c-var 'bool "pbl")
-                      (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 's64 (cg/c-var 's64 "c0") (cg/c-lit 's64 0))
-                        (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 's64 (cg/c-var 's64 "c1") (cg/c-var 's64 "c0"))
-                          (cg/c-binop 'bool 'bit-or (cg/c-cmp 'gt 's64 (cg/c-var 's64 "c1") tt64)
-                            (cg/c-cmp 'gt 's64 (cg/c-binop 's64 'sub (cg/c-var 's64 "c1") (cg/c-var 's64 "c0")) ms64)))))))))
-            (cta-or-pred "pbad" (cg/c-var 'bool "pbl"))))
-        (cg/c-if (cg/c-var 'bool "pbad")
-          (list
-            (cg/c-if (cg/c-var 'bool "b0q0")
-              (list
-                (cg/c-let "np1" 'u64
-                  (cg/c-ptr-add
-                    (cg/c-ptr-add (cg/c-var 'u64 "O") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-mul-wide 's64 's32 hqv (cg/c-lit 's32 d))) (cg/c-lit 'u64 1)))
-                    (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "lane")) (cg/c-lit 'u64 1))))
-                (cg/c-let "rst" 's64 (cg/c-mul-wide 's64 's32 (cg/c-var 's32 "Hq") (cg/c-lit 's32 (fx* d 2))))
-                (cg/c-for "ni" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "warp"))) tt64 (cg/c-lit 's64 4)
-                  (append (list (cg/c-let "np0" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "np1") (cg/c-bitcast 'u64 's64 (cg/c-binop 's64 'mul (cg/c-var 's64 "ni") (cg/c-var 's64 "rst"))))))
-                          nan-stores)))
-              nil)
-            (cg/c-return))
-          nil)
-        (cg/c-let "sl" 's32 (cg/c-cast 's32 's64 sl64))
-        (cg/c-if (cg/c-cmp 'ge 's32 (cg/c-var 's32 "qbase") (cg/c-var 's32 "sl")) (list (cg/c-return)) nil)))))
+        st-o))))
