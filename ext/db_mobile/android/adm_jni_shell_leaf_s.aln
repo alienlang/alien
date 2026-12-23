@@ -1,7 +1,7 @@
-;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-13G).
+;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-13M).
 ;;; Byte-op and DB-create dispatch plans and JNI preambles, open-variant prechecks and selection with
-;;; AdmOpenOpts/AdmOpenOptsV2 layout planning, sealed-key copy planning with AdmSealKeyConfig layout, scalar entrypoint
-;;; prechecks and result maps, and per-thread owner-id claiming for `ext/db_mobile/android/adm_jni.c`.
+;;; AdmOpenOpts/AdmOpenOptsV2 layout planning, sealed-key copy planning with AdmSealKeyConfig layout, and scalar
+;;; entrypoint prechecks and result maps for `ext/db_mobile/android/adm_jni.c`.
 ;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux and Android.
 
 ;; Byte-op flag table indexed by kind 0..9 (exec, write, ckpt, sync-durable, sync-seal, sync-open, sync-pass,
@@ -9,17 +9,6 @@
 ;; status precheck, 16=wipe request, 32=step args, 64=wipe the (decrypted plaintext) response buffer, 128=shell pin
 ;; with a private response buffer and a non-negative heap budget.
 (const-table AdmJniBytesFlags (array u8 10) (1 1 0 1 25 73 6 39 131 139))
-
-;; Claim a per-thread owner id under the JNI mutex: a zero thread slot takes ++last until last saturates at u64 max.
-(def adm_jni_s_claim_owner ((tl (ptr u64 mut)) (last (ptr u64 mut))) -> i64
-  (if (or (ptr-null? tl) (ptr-null? last)) (return 0))
-  (let ((cur i64 (ptr-load-u64 tl 0)) (prev i64 (ptr-load-u64 last 0)))
-    (if (and (= cur 0) (!= prev -1))
-      (progn
-        (set! cur (+ prev 1))
-        (ptr-put-u64! last 0 cur)
-        (ptr-put-u64! tl 0 cur)))
-    (return cur)))
 
 ;; Byte-op dispatch plan for kind 0..9: io[0]=flags, io[1]=allocation-failure rc (-14 unknown outcome for
 ;; write/sync-durable, else -11), io[2]=oversize-response rc (-11 for sealed sync ops 4..7, else -2); -1 on bad kind.

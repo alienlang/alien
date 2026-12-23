@@ -1,20 +1,13 @@
 ;;; AlienDB Mobile Android JNI Typed Alien-S zero-GC native leaf module (`lib/db_mobile/adm_jni_leaf_s.aln`).
 ;;; Compiled via `build/alien --alien-s -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux and Android ELF64.
 
-;; Advance 31-bit masked positive generation counter in gen_ptr[0]; returns allocated generation or 0 on NULL.
-(def adm_jni_s_next_gen ((gen_ptr (ptr i64 mut))) -> i64
-  (if (ptr-null? gen_ptr) (return 0))
-  (let ((g i64 (bit-and (ptr-load-i64 gen_ptr 0) 2147483647)))
-    (if (= g 0) (set! g 1))
-    (let ((nxt i64 (bit-and (+ g 1) 2147483647)))
-      (ptr-put-i64! gen_ptr 0 (if (= nxt 0) 1 nxt))
-      (return g))))
-
-;; Pack (idx, gen) into strictly positive opaque jlong handle ((mg << 32) | (idx + 1)); returns 0 on invalid idx.
-(def adm_jni_s_pack_handle ((idx i64) (gen i64)) -> i64
-  (if (or (< idx 0) (>= idx 4294967295)) (return 0))
-  (let ((mg i64 (bit-and gen 2147483647)))
-    (return (bit-or (shl (if (= mg 0) 1 mg) 32) (+ idx 1)))))
+;; AdmJniTables (4,496B): 16 shell slots, 64 DB slots from byte 384, the next generation (u64 at 4480; 0 reads as 1),
+;; and the last claimed owner id (u64 at 4488). A slot is taken iff `handle` = (gen << 7) | (idx + 1) is nonzero, with
+;; gen in 1..2^56-1, so a handle is a positive jlong that is never issued twice. A taken DB slot with a zero `ptr` is
+;; closing: only the durability-loss record and close-end ops still act on it.
+(struct-layout AdmJniShell (ptr u64) (in_flight u32) (open_dbs u32) (handle u64))
+(struct-layout AdmJniDb
+  (ptr u64) (resp u64) (owner u64) (shell u64) (from u64) (to u64) (handle u64) (busy u8) (lost u8))
 
 ;; Strict RFC 3629 UTF-8 validator rejecting NUL, Modified UTF-8 overlong 0xC0 0x80, surrogates, and > U+10FFFF:
 ;; a one-pass DFA where each lead byte fixes its continuation count and the [lo, hi] range of its first continuation
@@ -68,154 +61,188 @@
   (if (>= mode 0) (return (call-leaf adm_jni_s_valid_bridge_ident s mode)))
   (return (if (and (> (len s) 0) (!= (call-leaf adm_jni_s_valid_utf8_no_nul s) 0)) 1 0)))
 
-;; AdmJniDurLossState (24B: from@0, to@8, rec@16): mode 0=record unsigned [a,b], 1=poll&clear into out[0..1];
-;; a NULL or short `st` returns -1.
-(def adm_jni_s_dur_loss_op ((st (slice u8 mut)) (mode i64) (a i64) (b i64) (out (ptr i64 mut))) -> i64
-  (if (or (slice-null? st) (< (len st) 24)) (return -1))
-  (if (= mode 0)
-    (progn
-      (if (= (at st 16) 0) (progn (put-u64! st 0 a) (put-u64! st 8 b) (put! st 16 1))
-        (progn (if (u< a (load-u64 st 0)) (put-u64! st 0 a)) (if (u> b (load-u64 st 8)) (put-u64! st 8 b))))
-      (return 1)))
-  (if (= mode 1)
-    (progn (if (ptr-null? out) (return -1)) (if (= (at st 16) 0) (return 0))
-      (ptr-put-i64! out 0 (load-u64 st 0)) (ptr-put-i64! out 1 (load-u64 st 8))
-      (put-u64! st 0 0) (put-u64! st 8 0) (put! st 16 0) (return 1)))
-  (return -1))
+;; Take the next generation (1..2^56-1) for slot `idx`: the positive handle (gen << 7) | (idx + 1). Generations never
+;; wrap, so a stale handle never matches a later slot user; once they run out, returns 0 and keeps the counter.
+(def- adm_jni_s_new_handle ((st (slice u8 mut)) (idx i64)) -> i64
+  (if (< (len st) 4496) (return 0))
+  (let ((g i64 (load-u64 st 4480)))
+    (if (= g 0) (set! g 1))
+    (if (u> g 72057594037927935) (return 0))
+    (put-u64! st 4480 (+ g 1))
+    (return (bit-or (shl g 7) (+ idx 1)))))
 
-;; Locked g_shells[16] (24B: shell@0, gen@8, in_flight@12, open_dbs@16, in_use@20): op 0=ins,1=acq,2=rel,3=dest,4=dec,5=pub.
-(def adm_jni_s_shell_op ((shells (slice u8 mut)) (op i64) (arg0 i64) (arg1 i64) (io (ptr i64 mut))) -> i64
-  (if (< (len shells) 384) (return (if (or (= op 0) (= op 1)) 0 -1)))
-  (if (= op 0)
-    (let ((i i64 0))
-      (if (or (= arg0 0) (ptr-null? io)) (return 0))
-      (while (< i 16)
-        (let ((off i64 (* i 24)))
-          (if (= (at shells (+ off 20)) 0)
-            (let ((g i64 (call-leaf adm_jni_s_next_gen io)))
-              (put-u64! shells off arg0) (put-u32! shells (+ off 8) g) (put-u32! shells (+ off 12) 0)
-              (put-u32! shells (+ off 16) 0) (put! shells (+ off 20) 1) (return (call-leaf adm_jni_s_pack_handle i g)))))
-        (set! i (+ i 1)))
-      (return 0)))
-  (if (or (= op 2) (= op 4) (= op 5))
-    (progn (if (or (< arg0 0) (>= arg0 16)) (return 0))
-      (let* ((off i64 (* arg0 24)) (inf i64 (load-u32 shells (+ off 12))) (od i64 (load-u32 shells (+ off 16))))
-        (if (or (= (at shells (+ off 20)) 0) (!= (load-u32 shells (+ off 8)) arg1)) (return 0))
-        (if (= op 2) (if (> inf 0) (progn (put-u32! shells (+ off 12) (- inf 1)) (return 1)) (return 0)))
-        (if (= op 4) (if (> od 0) (progn (put-u32! shells (+ off 16) (- od 1)) (return 1)) (return 0)))
-        (if (< od 4294967295)
-          (progn (put-u32! shells (+ off 16) (+ od 1)) (if (> inf 0) (put-u32! shells (+ off 12) (- inf 1))) (return 1)))
-        (return 0))))
-  (if (or (and (!= op 1) (!= op 3)) (<= arg0 0)) (return (if (= op 1) 0 -1)))
-  (let ((idx1 i64 (bit-and arg0 4294967295)) (gen i64 (bit-and (shr arg0 32) 4294967295)))
-    (if (or (= idx1 0) (> idx1 16) (= gen 0) (!= (bit-and gen 2147483648) 0)) (return (if (= op 1) 0 -1)))
-    (let* ((idx i64 (- idx1 1)) (off i64 (* idx 24)) (sh i64 (load-u64 shells off))
-           (inf i64 (load-u32 shells (+ off 12))) (od i64 (load-u32 shells (+ off 16))))
-      (if (or (= (at shells (+ off 20)) 0) (!= (load-u32 shells (+ off 8)) gen)) (return (if (= op 1) 0 -1)))
-      (if (= op 1)
-        (progn (if (or (= sh 0) (>= inf 4294967295)) (return 0)) (put-u32! shells (+ off 12) (+ inf 1))
-          (if (not (ptr-null? io)) (progn (ptr-put-i64! io 0 idx) (ptr-put-i64! io 1 gen))) (return sh)))
-      (if (ptr-null? io) (return -1))
-      (if (or (> inf 0) (> od 0)) (return -5))
-      (ptr-put-i64! io 0 sh) (put-u64! shells off 0) (put-u64! shells (+ off 8) 0) (put-u64! shells (+ off 16) 0) (return 0))))
+;; Byte offset of the shell slot holding `h`, or -1 for a zero, malformed, or stale handle.
+(def- adm_jni_s_shell_at ((st (slice u8)) (h i64)) -> i64
+  (let ((i i64 (- (bit-and h 127) 1)))
+    (if (or (u>= i 16) (< (len st) 4496)) (return -1))
+    (let ((off i64 (* i 24)))
+      (return (if (= (field-get AdmJniShell handle st off) h) off -1)))))
 
-;; Locked g_dbs[64] (48B: h@0, dur@8, resp@16, tid@24, gen@32, sidx@36, sgen@40, use@44, busy@45): op 0..6.
-(def adm_jni_s_db_op ((dbs (slice u8 mut)) (op i64) (arg0 i64) (arg1 i64) (io (ptr i64 mut))) -> i64
-  (if (< (len dbs) 3072) (return (if (or (= op 4) (= op 6)) 0 -1)))
-  (if (or (= op 1) (= op 2))
-    (progn (if (or (< arg0 0) (>= arg0 64)) (return -1))
-      (let ((off i64 (* arg0 48))) (if (= op 1) (put! dbs (+ off 45) 0) (put-u64! dbs (+ off 16) arg1)) (return 0))))
-  (if (= op 4)
-    (let ((s_idx i64 (bit-and arg1 4294967295)) (s_gen i64 (bit-and (shr arg1 32) 4294967295)) (i i64 0))
-      (if (or (= arg0 0) (ptr-null? io) (>= s_idx 16) (= s_gen 0) (> s_gen 2147483647)) (return 0))
-      (let ((dbh i64 (ptr-load-i64 io 1)))
-        (if (= dbh 0) (return 0))
+;; Byte offset of the (open or closing) DB slot holding `h`, or -1 for a zero, malformed, or stale handle.
+(def- adm_jni_s_db_at ((st (slice u8)) (h i64)) -> i64
+  (let ((i i64 (- (bit-and h 127) 1)))
+    (if (or (u>= i 64) (< (len st) 4496)) (return -1))
+    (let ((off i64 (+ 384 (* i 64))))
+      (return (if (= (field-get AdmJniDb handle st off) h) off -1)))))
+
+;; Slot op 0: store shell pointer `sh` in the first free shell slot, whose counts are zero (a destroy needs both at
+;; zero); returns its handle, or 0 for a NULL shell, a full table (which takes no generation), or spent generations.
+(def- adm_jni_s_install ((st (slice u8 mut)) (sh i64)) -> i64
+  (let ((i i64 0) (off i64 0))
+    (if (or (= sh 0) (< (len st) 4496)) (return 0))
+    (while (< i 16)
+      (if (= (field-get AdmJniShell handle st off) 0)
+        (let ((h i64 (call-leaf adm_jni_s_new_handle st i)))
+          (if (= h 0) (return 0))
+          (field-put! AdmJniShell ptr st off sh)
+          (field-put! AdmJniShell handle st off h)
+          (return h)))
+      (set! i (+ i 1))
+      (set! off (+ off 24)))
+    (return 0)))
+
+;; Slot op 3: publish DB pointer io[0] for `owner` under the pinned shell handle `sh`. A zero `owner` first claims the
+;; next owner id (none left once the last id saturates at u64 max) and io[1] always returns the thread's id. Success
+;; moves one shell pin into the shell's open-DB count and returns the DB handle; a free slot is already idle with no
+;; loss (close begin and close end guarantee it). A missing owner, NULL DB, stale or unpinned shell, full table, or
+;; spent generations return 0 and leave the shell and the generation alone.
+(def- adm_jni_s_publish ((st (slice u8 mut)) (owner i64) (sh i64) (io (ptr i64 mut))) -> i64
+  (if (< (len st) 4496) (return 0))
+  (let ((last i64 (load-u64 st 4488)) (dbh i64 (ptr-load-i64 io 0)) (own i64 owner) (i i64 0) (off i64 384))
+    (if (and (= own 0) (!= last -1))
+      (progn
+        (set! own (+ last 1))
+        (put-u64! st 4488 own)))
+    (ptr-put-i64! io 1 own)
+    (let ((so i64 (call-leaf adm_jni_s_shell_at st sh)))
+      (if (or (= own 0) (= dbh 0) (u> so 360)) (return 0))
+      (let ((inf i64 (field-get AdmJniShell in_flight st so)))
+        (if (= inf 0) (return 0))
         (while (< i 64)
-          (let ((off i64 (* i 48)))
-            (if (= (at dbs (+ off 44)) 0)
-              (let ((g i64 (call-leaf adm_jni_s_next_gen io)))
-                (put-u64! dbs off dbh) (put-u64! dbs (+ off 8) (ptr-load-i64 io 2)) (put-u64! dbs (+ off 16) 0)
-                (put-u64! dbs (+ off 24) arg0) (put-u32! dbs (+ off 32) g) (put-u32! dbs (+ off 36) s_idx)
-                (put-u32! dbs (+ off 40) s_gen) (put! dbs (+ off 44) 1) (put! dbs (+ off 45) 0)
-                (return (call-leaf adm_jni_s_pack_handle i g)))))
-          (set! i (+ i 1)))
-        (return 0))))
-  (if (or (and (!= op 0) (!= op 3) (!= op 5) (!= op 6)) (<= arg0 0)) (return (if (= op 6) 0 -1)))
-  (let ((idx1 i64 (bit-and arg0 4294967295)) (gen i64 (bit-and (shr arg0 32) 4294967295)))
-    (if (or (= idx1 0) (> idx1 64) (= gen 0) (!= (bit-and gen 2147483648) 0)) (return (if (= op 6) 0 -1)))
-    (let* ((idx i64 (- idx1 1)) (off i64 (* idx 48)) (dbh i64 (load-u64 dbs off)))
-      (if (or (= (at dbs (+ off 44)) 0) (!= (load-u32 dbs (+ off 32)) gen) (= dbh 0)) (return (if (= op 6) 0 -1)))
-      (if (= op 6) (return dbh))
-      (if (ptr-null? io) (return -1))
-      (if (= op 5)
-        (let ((ds i64 (load-u64 dbs (+ off 8))))
-          (if (or (= ds 0) (= arg1 0) (!= (load-u64 dbs (+ off 24)) arg1)) (return -1))
-          (ptr-put-i64! io 0 ds) (return 0)))
-      (if (!= (at dbs (+ off 45)) 0) (return -5))
-      (if (or (= arg1 0) (!= (load-u64 dbs (+ off 24)) arg1)) (return -1))
-      (if (= op 0)
-        (progn (put! dbs (+ off 45) 1) (ptr-put-i64! io 0 idx) (ptr-put-i64! io 1 dbh)
-               (ptr-put-i64! io 2 (load-u64 dbs (+ off 16))) (ptr-put-i64! io 3 (load-u64 dbs (+ off 8))) (return 0)))
-      (ptr-put-i64! io 0 dbh) (ptr-put-i64! io 1 (load-u64 dbs (+ off 8))) (ptr-put-i64! io 2 (load-u64 dbs (+ off 16)))
-      (ptr-put-i64! io 3 (load-u32 dbs (+ off 36))) (ptr-put-i64! io 4 (load-u32 dbs (+ off 40)))
-      (put-u64! dbs off 0) (put-u64! dbs (+ off 8) 0) (put-u64! dbs (+ off 16) 0)
-      (put-u64! dbs (+ off 24) 0) (put-u64! dbs (+ off 32) 0) (put-u64! dbs (+ off 40) 0) (return 0))))
+          (if (= (field-get AdmJniDb handle st off) 0)
+            (let ((h i64 (call-leaf adm_jni_s_new_handle st i)))
+              (if (= h 0) (return 0))
+              (field-put! AdmJniDb ptr st off dbh)
+              (field-put! AdmJniDb resp st off 0)
+              (field-put! AdmJniDb owner st off own)
+              (field-put! AdmJniDb shell st off sh)
+              (field-put! AdmJniDb handle st off h)
+              (field-put! AdmJniShell in_flight st so (- inf 1))
+              (field-put! AdmJniShell open_dbs st so (+ (field-get AdmJniShell open_dbs st so) 1))
+              (return h)))
+          (set! i (+ i 1))
+          (set! off (+ off 64)))
+        (return 0)))))
 
-;; Pin (op 16: shell handle h; op 17: DB handle h for owner thread tid) or unpin (op 18) via AdmJniPin
-;; p[0..4] = { slot idx, shell or dbh, resp, dur, shell gen } in tables `st`: pins zero p, then return 0, -1 for a
-;; stale shell, or the DB acquire rc; unpin drops a live pin (p[1] != 0) exactly once, clearing p[1], and returns 0.
-;; A NULL or short `st`, a NULL `p`, or a bad op returns -1.
-(def adm_jni_s_pin ((st (slice u8 mut)) (op i64) (h i64) (tid i64) (p (ptr i64 mut))) -> i64
-  (if (or (slice-null? st) (< (len st) 3456) (ptr-null? p) (< op 16) (> op 18)) (return -1))
-  (if (= op 18)
-    (let ((idx i64 (ptr-load-i64 p 0)) (g i64 (ptr-load-i64 p 4)))
-      (if (= (ptr-load-i64 p 1) 0) (return 0))
-      (ptr-put-i64! p 1 0)
-      (if (!= g 0)
-        (let ((shells (slice u8 mut) (slice-sub st 0 384)))
-          (call-leaf adm_jni_s_shell_op shells 2 idx g p))
-        (let ((dbs (slice u8 mut) (slice-sub st 384 3072)))
-          (call-leaf adm_jni_s_db_op dbs 1 idx 0 p)))
-      (return 0)))
-  (ptr-put-i64! p 0 0)
-  (ptr-put-i64! p 1 0)
-  (ptr-put-i64! p 2 0)
-  (ptr-put-i64! p 3 0)
-  (ptr-put-i64! p 4 0)
-  (if (= op 17)
-    (let ((dbs (slice u8 mut) (slice-sub st 384 3072)))
-      (return (call-leaf adm_jni_s_db_op dbs 0 h tid p))))
-  (let ((shells (slice u8 mut) (slice-sub st 0 384)))
-    (let ((sh i64 (call-leaf adm_jni_s_shell_op shells 1 h 0 p)))
-      (if (= sh 0) (return -1))
-      (ptr-put-i64! p 4 (ptr-load-i64 p 1))
-      (ptr-put-i64! p 1 sh)
+;; Slot ops 4 (destroy: io[0] = shell pointer, slot freed; -5 while pinned or with open DBs) and 5 (pin: one more
+;; in_flight, io[0..3] = AdmJniPin) on shell handle `h`; returns 0, or -1 for a stale handle or a saturated count.
+(def- adm_jni_s_shell_op ((st (slice u8 mut)) (op i64) (h i64) (io (ptr i64 mut))) -> i64
+  (let ((off i64 (call-leaf adm_jni_s_shell_at st h)))
+    (if (or (u> off 360) (< (len st) 4496)) (return -1))
+    (let ((inf i64 (field-get AdmJniShell in_flight st off)))
+      (if (= op 4)
+        (progn
+          (if (or (!= inf 0) (!= (field-get AdmJniShell open_dbs st off) 0)) (return -5))
+          (ptr-put-i64! io 0 (field-get AdmJniShell ptr st off))
+          (field-put! AdmJniShell handle st off 0)
+          (return 0)))
+      (if (= inf 4294967295) (return -1))
+      (field-put! AdmJniShell in_flight st off (+ inf 1))
+      (ptr-put-i64! io 0 h)
+      (ptr-put-i64! io 1 (field-get AdmJniShell ptr st off))
+      (ptr-put-i64! io 2 0)
+      (ptr-put-i64! io 3 1)
       (return 0))))
 
-;; adm_jni.c slot-table entry over tables `st` (16 shell slots of 24B, then 64 DB slots of 48B; 3,456B): op 0..7 =
-;; adm_jni_s_shell_op, 8..15 = adm_jni_s_db_op (op - 8), 16..19 = adm_jni_s_pin, 20.. = adm_jni_s_dur_loss_op mode
-;; op - 20 on `dur` (20 record [a0, a1], 21 poll into io[0..1]), except that op 12 publishes a DB (db op 4) and on
-;; success moves the pin of shell a1 = (gen << 32) | idx into its open-DB count (shell op 5). That op 12 move
-;; requires the caller to hold g_adm_jni_mu and a matching live shell pin; a stale pack publishes without moving a
-;; pin, matching pre-13G behavior. A NULL or short `st` gives 0 for ops 0, 1, 12, and 14 (handles and pointers) and
-;; -1 otherwise; unknown ops fail closed in their callee.
-(def adm_jni_s_slot_op ((st (slice u8 mut)) (dur (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (io (ptr i64 mut)))
-  -> i64
-  (if (or (slice-null? st) (< (len st) 3456)) (return (if (or (= op 0) (= op 1) (= op 12) (= op 14)) 0 -1)))
-  (if (>= op 20) (return (call-leaf adm_jni_s_dur_loss_op dur (- op 20) a0 a1 io)))
-  (if (>= op 16) (return (call-leaf adm_jni_s_pin st op a0 a1 io)))
-  (if (= op 12)
-    (let ((dbs (slice u8 mut) (slice-sub st 384 3072)))
-      (let ((h i64 (call-leaf adm_jni_s_db_op dbs 4 a0 a1 io)))
-        (if (!= h 0)
-          (let ((shells (slice u8 mut) (slice-sub st 0 384)))
-            (call-leaf adm_jni_s_shell_op shells 5 (bit-and a1 4294967295) (bit-and (shr a1 32) 4294967295) io)))
-        (return h))))
-  (if (>= op 8)
-    (let ((dbs (slice u8 mut) (slice-sub st 384 3072)))
-      (return (call-leaf adm_jni_s_db_op dbs (- op 8) a0 a1 io))))
-  (let ((shells (slice u8 mut) (slice-sub st 0 384)))
-    (return (call-leaf adm_jni_s_shell_op shells op a0 a1 io))))
+;; Slot op 7: drop the AdmJniPin p[0..3] = { handle, shell or dbh, resp, is_shell } exactly once: a live pin (p[1] != 0)
+;; clears p[1] and releases its shell in_flight count or DB busy flag; a dropped pin is a no-op. Returns 0.
+(def- adm_jni_s_unpin ((st (slice u8 mut)) (p (ptr i64 mut))) -> i64
+  (let ((h i64 (ptr-load-i64 p 0)))
+    (if (or (= (ptr-load-i64 p 1) 0) (< (len st) 4496)) (return 0))
+    (ptr-put-i64! p 1 0)
+    (if (= (ptr-load-i64 p 3) 0)
+      (let ((off i64 (call-leaf adm_jni_s_db_at st h)))
+        (if (u<= off 4416) (field-put! AdmJniDb busy st off 0))
+        (return 0)))
+    (let ((so i64 (call-leaf adm_jni_s_shell_at st h)))
+      (if (u> so 360) (return 0))
+      (let ((inf i64 (field-get AdmJniShell in_flight st so)))
+        (if (!= inf 0) (field-put! AdmJniShell in_flight st so (- inf 1)))))
+    (return 0)))
+
+;; Poll and clear the durability loss of the DB slot at `off`: 1 with io[0..1] = the unsigned [from, to] range, or 0
+;; (io untouched) when nothing was lost.
+(def- adm_jni_s_take_loss ((st (slice u8 mut)) (off i64) (io (ptr i64 mut))) -> i64
+  (if (or (u> off 4416) (< (len st) 4496)) (return 0))
+  (if (= (field-get AdmJniDb lost st off) 0) (return 0))
+  (field-put! AdmJniDb lost st off 0)
+  (ptr-put-i64! io 0 (field-get AdmJniDb from st off))
+  (ptr-put-i64! io 1 (field-get AdmJniDb to st off))
+  (return 1))
+
+;; DB slot ops on handle `h`: 1 = DB pointer for any thread (0 once closing), 2 = attach response buffer a1, 6 = pin
+;; (busy, io[0..3] = AdmJniPin), 8 = close begin (io[0..1] = { dbh, resp }; the slot stays taken so the core's final
+;; flush can still record a loss), 9 = close end (free the closing slot, drop its shell's open-DB count, and return
+;; its loss as adm_jni_s_take_loss), 10 = poll loss, 11 = record the unsigned loss range io[0..1] (returns 1). Ops 6,
+;; 8, and 10 are for the owner thread a1. Failures return 0 for op 1, else -1, or -5 for a pin or close of a busy DB.
+(def- adm_jni_s_db_op ((st (slice u8 mut)) (op i64) (h i64) (a1 i64) (io (ptr i64 mut))) -> i64
+  (let ((off i64 (call-leaf adm_jni_s_db_at st h)))
+    (if (or (u> off 4416) (< (len st) 4496)) (return (if (= op 1) 0 -1)))
+    (let ((dbh i64 (field-get AdmJniDb ptr st off)))
+      (if (= op 1) (return dbh))
+      (if (= op 11)
+        (let ((a i64 (ptr-load-i64 io 0)) (b i64 (ptr-load-i64 io 1)))
+          (if (!= (field-get AdmJniDb lost st off) 0)
+            (progn
+              (if (u> a (field-get AdmJniDb from st off)) (set! a (field-get AdmJniDb from st off)))
+              (if (u< b (field-get AdmJniDb to st off)) (set! b (field-get AdmJniDb to st off)))))
+          (field-put! AdmJniDb from st off a)
+          (field-put! AdmJniDb to st off b)
+          (field-put! AdmJniDb lost st off 1)
+          (return 1)))
+      (if (= op 9)
+        (progn
+          (if (!= dbh 0) (return -1))
+          (field-put! AdmJniDb handle st off 0)
+          (let ((so i64 (call-leaf adm_jni_s_shell_at st (field-get AdmJniDb shell st off))))
+            (if (u<= so 360)
+              (field-put! AdmJniShell open_dbs st so (- (field-get AdmJniShell open_dbs st so) 1))))
+          (return (call-leaf adm_jni_s_take_loss st off io))))
+      (if (= dbh 0) (return -1))
+      (if (= op 2)
+        (progn
+          (field-put! AdmJniDb resp st off a1)
+          (return 0)))
+      (if (and (!= op 10) (!= (field-get AdmJniDb busy st off) 0)) (return -5))
+      (if (!= (field-get AdmJniDb owner st off) a1) (return -1))
+      (if (= op 10) (return (call-leaf adm_jni_s_take_loss st off io)))
+      (let ((resp i64 (field-get AdmJniDb resp st off)))
+        (if (= op 8)
+          (progn
+            (ptr-put-i64! io 0 dbh)
+            (ptr-put-i64! io 1 resp)
+            (field-put! AdmJniDb ptr st off 0)
+            (return 0)))
+        (field-put! AdmJniDb busy st off 1)
+        (ptr-put-i64! io 0 h)
+        (ptr-put-i64! io 1 dbh)
+        (ptr-put-i64! io 2 resp)
+        (ptr-put-i64! io 3 0)
+        (return 0)))))
+
+;; adm_jni.c slot-table entry over AdmJniTables `st`, called under g_adm_jni_mu: op 0 = install shell a0, 1 = DB
+;; pointer of a0, 2 = attach response a1 to DB a0, 3 = publish for owner a0 under shell a1, 4 = destroy shell a0,
+;; 5 = pin shell a0, 6 = pin DB a0 for owner a1, 7 = unpin io, 8 = begin and 9 = end closing DB a0 (8 for owner a1),
+;; 10 = poll the loss of DB a0 for owner a1, 11 = record a loss for DB a0. A NULL or short `st`, an op outside 0..11,
+;; or a NULL `io` for ops 3..11 fails closed: 0 for the handle and pointer ops 0, 1, and 3, else -1.
+(def adm_jni_s_slot_op ((st (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (io (ptr i64 mut))) -> i64
+  (if (or (slice-null? st) (< (len st) 4496) (u> op 11) (and (> op 2) (ptr-null? io)))
+    (return (if (or (= op 0) (= op 1) (= op 3)) 0 -1)))
+  (if (= op 0) (return (call-leaf adm_jni_s_install st a0)))
+  (if (= op 3) (return (call-leaf adm_jni_s_publish st a0 a1 io)))
+  (if (= op 7) (return (call-leaf adm_jni_s_unpin st io)))
+  (if (or (= op 4) (= op 5)) (return (call-leaf adm_jni_s_shell_op st op a0 io)))
+  (return (call-leaf adm_jni_s_db_op st op a0 a1 io)))
 
 ;; Pure validators: mode 0=bytes, 4=resp, 5=sh_create, 9=jstr, 11=rand; the retired modes 1..3, 6..8, and 10 (now
 ;; decided by the seal, open, byte-op, and scalar plans) and any other mode fail closed with -1.
