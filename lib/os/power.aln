@@ -315,7 +315,7 @@
              (res/Err "ERR_ARG"))
             ((and (fx= dom-id (OS-INIT-DOM)) (not critical)) (res/Err "ERR_ARG"))
             ((and (not (fx= dom-id (OS-INIT-DOM))) (has cs dom-id)) (res/Err "ERR_EXIST"))
-            ((fx>= (len (map-keys cs)) 4096) (res/Err "ERR_LIMIT"))
+            ((fx>= (len cs) 4096) (res/Err "ERR_LIMIT"))
             (t (let ((c (make-wdtclient dom-id period-ms grace-ms critical action nil nil nil 0 0 0 nil 0 0 0 0 nil nil)))
                  (res/Ok (powerbroker-with-clients pb (put cs dom-id c))))))))
 

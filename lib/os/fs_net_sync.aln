@@ -413,7 +413,7 @@
             (let* ((tid (pipe/piperesult-ticket-id pr)) (g2 (gate-check (sliceout-st g1) (pipe/piperesult-pipe pr) b dom-id precheck)))
               (if (not (sliceout-ok g2)) (so-fail (sliceout-detail g2) (sliceout-st g2) (pipe/net-s8-tx-retire (sliceout-np g2) cid tid)) (let ((cl (pipe/net-s8-htx-claim (sliceout-np g2) cid tid)))
                   (if (not (pipe/piperesult-ok cl)) (so-fail (pipe/piperesult-code cl) (sliceout-st g2) (pipe/net-s8-tx-retire (sliceout-np g2) cid tid))
-                    (let* ((np4 (pipe/piperesult-pipe cl)) (qs (pipe/netpipestate-tx-queues np4)) (tb (find-ticket-bytes (if (has qs cid) (get qs cid) nil) tid)))
+                    (let* ((np4 (pipe/piperesult-pipe cl)) (tb (find-ticket-bytes (pipe/net-pipe-tx-queue np4 cid) tid)))
                       (if (null tb) (so-fail "ERR_STATE: claimed TxTicket missing" (sliceout-st g2) (pipe/net-s8-tx-retire np4 cid tid)) (make-sliceout t "OK" "" (sliceout-st g2) np4 tid tb))))))))))))
   ;; Receiver live-authority precheck closure for one Space/slot at pinned epochs.
   (def- rx-live ((space-id i64) (slot-id i64) (dom-id i64) (oep i64) (sep i64) (now-ms i64)) -> (fn (FsStore pipe/NetPipeState) (res/Result bool str))
@@ -437,7 +437,7 @@
                 (if (res/err-p rr) (res/Err (res/err-err rr)) (revoke-dom-slots-loop (cdr ks) (res/ok-val rr) dom-id admin-slot now-ms roots)))))))))
   ;; Repeat os-fs-gc-dead-caps until CapTable size stabilizes.
   (def- gc-caps-fixpoint ((st FsStore) (now-ms i64)) -> FsStore
-    (let* ((n0 (len (map-keys (fsstore-cap-table st)))) (st1 (os-fs-gc-dead-caps st now-ms))) (if (fx< (len (map-keys (fsstore-cap-table st1))) n0) (gc-caps-fixpoint st1 now-ms) st1)))
+    (let* ((n0 (len (fsstore-cap-table st))) (st1 (os-fs-gc-dead-caps st now-ms))) (if (fx< (len (fsstore-cap-table st1)) n0) (gc-caps-fixpoint st1 now-ms) st1)))
   ;; Locate active depth-0 root slot owned by dom-id on space-id (0 if absent).
   (def- find-own-root-slot ((ks (list i64)) (ct (map i64 acc/CapRecord)) (dom-id i64) (space-id i64)) -> i64 (if (null ks) 0
       (let ((c (get ct (car ks)))) (if (and (acc/caprecord-active c) (fx= (acc/caprecord-owner-dom c) dom-id) (fx= (acc/caprecord-space-id c) space-id) (fx= (acc/caprecord-depth c) 0))
@@ -501,7 +501,7 @@
     (let* ((npr (syncspacesupervisor-needs-peer-reset sup)) (nk (pair-key new-peer space-id)) (tsp (os-fs-get-space tgt tsid))) (cond
         ((not (null (os-fs-net-sync-live-pending sup))) (res/Err "ERR_STATE: abandon held proposal first")) ((not (has npr (pair-key old-peer space-id))) (res/Err "ERR_STATE: old pairing is not retired"))
         ((or (not (vid new-peer)) (fx= new-peer old-peer) (has npr nk) (has (syncspacesupervisor-last-boot sup) nk)) (res/Err "ERR_STATE: peer reset requires a fresh sync_peer_id"))
-        ((or (null tsp) (not (null (map-keys (spacestate-entries tsp)))) (not (null (map-keys (spacestate-sync-peers tsp))))) (res/Err "ERR_STATE: peer reset requires an empty fresh target Space"))
+        ((or (null tsp) (fx> (len (spacestate-entries tsp)) 0) (fx> (len (spacestate-sync-peers tsp)) 0)) (res/Err "ERR_STATE: peer reset requires an empty fresh target Space"))
         (t (res/Ok (make-syncspacesupervisor (os-fs-sync-make-outbound-ledger st space-id new-peer) (fx+ (syncspacesupervisor-ledger-version sup) 1) nil npr (syncspacesupervisor-step0 sup)
                                              (syncspacesupervisor-last-boot sup) (syncspacesupervisor-nonces sup) (syncspacesupervisor-paired sup) (put (syncspacesupervisor-target-pair sup) nk (cons (superblock-store-uuid (fsstore-sb tgt)) tsid))
                                              (syncspacesupervisor-store-uuid sup) (syncspacesupervisor-cell-id sup) (syncspacesupervisor-cell-token sup) (fx+ (syncspacesupervisor-rev sup) 1) (syncspacesupervisor-origin sup)))))))
@@ -711,7 +711,7 @@
         ((or (not (has s0 pk)) (null da) (not (fx= (get s0 pk) (acc/domainstate-gen da)))) (pre-fail st-a st-b np-a np-b sup-a gate-b "ERR_STATE: Step 0 admission required"))
         ((or (res/err-p rp) (not pair-ok) (not tgt-ok)) (pre-fail st-a st-b np-a np-b sup-a gate-b "ERR_RIGHTS: bindings do not match supervisor-retained pairing"))
         ((or (and (has lb pk) (or (fx<= nba (car (get lb pk))) (fx<= nbb (cdr (get lb pk))))) (has (syncspacesupervisor-nonces sup-a) nonce)
-             (not (null (map-keys (pipe/netpipestate-tx-queues np-a)))) (not (null (map-keys (pipe/netpipestate-tx-queues np-b)))))
+             (not (pipe/net-pipe-tx-queues-empty-p np-a)) (not (pipe/net-pipe-tx-queues-empty-p np-b)))
          (pre-fail st-a st-b np-a np-b sup-a gate-b "ERR_STATE: reconnect requires fresh brokers on both endpoints, empty pipes, and new session_nonce"))
         ((or (fx< max-cids (AOSYNC1-MIN-CIDS-PER-ROUND)) (fx> max-cids (AOSYNC1-MAX-CIDS-PER-ROUND))) (pre-fail st-a st-b np-a np-b sup-a gate-b "ERR_ARG: max_cids_per_round outside [16, 256]"))
         (t (let* ((ea (make-syncend st-a np-a rba dom-a slot-a (if (null sp-a) 0 (spacestate-obj-epoch sp-a)) (if (has ct-a slot-a) (acc/caprecord-slot-epoch (get ct-a slot-a)) 0) 1 (os-fs-net-sync-make-rx-state nonce nil)))
