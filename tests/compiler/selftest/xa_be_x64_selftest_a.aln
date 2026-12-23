@@ -1345,6 +1345,7 @@
          (_peep-sext-check (xa-be-x64-peep-sext-selftest))
          (_peep-ctz-check (xa-be-x64-peep-ctz-selftest))
          (_nz-clz-check (xa-be-x64-nz-clz-selftest))
+         (_vsib-sc-check (xa-be-x64-vsib-scalar-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
          (_mmio-check (xa-be-x64-mmio-selftest))
          (_crf-demote-check (xa-be-x64-crf-demote-selftest))

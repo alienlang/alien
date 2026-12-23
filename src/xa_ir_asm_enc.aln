@@ -1010,7 +1010,8 @@
 (def- xa-xidx-size (ins)
   (if (and (fx>= (car ins) 210) (fx>= (nth 6 ins) 4) (fx<= (nth 6 ins) 7))
     (fx+ 5 (xa-evex-sib-tail-len (if (fx= (car ins) 211) (nth 1 ins) (nth 2 ins)) (nth 4 ins) 6))
-    (fx+ (if (or (and (fx>= (car ins) 210) (fx>= (nth 6 ins) 2)) (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8) (fx>= (nth 3 ins) 8)) 4 3)
+    (fx+ (if (or (and (fx>= (car ins) 210) (fx>= (nth 6 ins) 2) (fx<= (nth 6 ins) 8))
+                 (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8) (fx>= (nth 3 ins) 8)) 4 3)
          (xa-idx-disp-tail-len (if (fx= (car ins) 211) (nth 1 ins) (nth 2 ins)) (nth 4 ins)))))
 ;; Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
 ;; 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
@@ -1037,18 +1038,18 @@
       ((and (fx= disp 0) (not (fx= bl 5))) (cons (xa-pk2 (xa-modrm 0 rl 4) sib) acc))
       ((xa-i8-fits disp) (cons (xa-pk3 (xa-modrm 1 rl 4) sib disp) acc))
       (t (cons (xa-pk-u32 (xa-chk-i32 disp "sib-disp32")) (cons (xa-pk2 (xa-modrm 2 rl 4) sib) acc))))))
-;; Encode a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`: kind 0
-;; movupd (66 0F 10/11), 1 movdqu (F3 0F 6F/7F), 2 vmovupd ymm, 3 vmovdqu ymm, 4..7 EVEX zmm, 8 VEX.128 vmovdqu xmm.
+;; Encode SIB vector move `(210 x b i d sc k)` load / `(211 b i x d sc k)` store: 0 movupd, 1 movdqu, 2..7 AVX2/512, 8 VEX128, 9 movsd, 10 movss.
 (def- xa-enc-vsib-raw (ins acc)
   (let* ((st-p (fx= (car ins) 211))
          (x (if st-p (nth 3 ins) (nth 1 ins)))
          (b (if st-p (nth 1 ins) (nth 2 ins)))
          (i (if st-p (nth 2 ins) (nth 3 ins)))
          (k (nth 6 ins))
-         (opc (cond ((fx= k 8) (if st-p 127 111)) ((fx= (fxand k 1) 0) (if st-p 17 16)) (st-p 127) (t 111))))
+         (opc (cond ((fx>= k 9) 17) ((fx= k 8) (if st-p 127 111)) ((fx= (fxand k 1) 0) (if st-p 17 16)) (st-p 127) (t 111))))
     (cond
-      ((not (and (fx>= k 0) (fx<= k 8))) (error (cat "Invalid SIB vector move kind (0..8): " (str k))))
-      ((fx< k 2) (xa-enc-pfx-xidx-raw (if (fx= k 0) 102 243) opc x b i (nth 5 ins) (nth 4 ins) acc))
+      ((not (and (fx>= k 0) (fx<= k (if st-p 10 8)))) (error (cat "Invalid SIB vector move kind: " (str k))))
+      ((or (fx< k 2) (fx>= k 9))
+       (xa-enc-pfx-xidx-raw (cond ((fx= k 0) 102) ((fx= k 9) 242) (t 243)) opc x b i (nth 5 ins) (nth 4 ins) acc))
       ((and (fx>= k 4) (fx<= k 7))
        (let ((xc (xa-chk-reg16 x "vsib"))
              (bc (xa-chk-reg16 b "vsib"))

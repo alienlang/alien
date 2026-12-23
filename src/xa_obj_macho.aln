@@ -2801,7 +2801,7 @@
         114 115 116 117 118 119 151 152 153 154 155 168 169 170 179 181 184 185
         192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209
         218 219 221 223 224 319 320 362 363 364 411 412) t)
-      ((210 211) (let ((k (nth 6 ins))) (and (numberp k) (or (fx= k 0) (fx= k 1)))))
+      ((210 211) (let ((k (nth 6 ins))) (and (numberp k) (or (fx= k 0) (fx= k 1) (and (fx= op 211) (or (fx= k 9) (fx= k 10)))))))
       (else nil))))
 
 ;; True when AArch64 MIR opcode `op` is in the strict positive ARMv8 baseline FP/NEON `--allow-fp-simd` allowlist.

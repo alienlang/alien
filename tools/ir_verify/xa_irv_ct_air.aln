@@ -577,13 +577,13 @@
     (t 1)))
 
 ;; Object-relative offset of [base + disp (+ idx*scale)] from the base's object position: exact, (lb) when adding
-;; one proven non-negative index to an exact base position (never chaining onto a lower-bounded base), or nil.
-(def xct-objrel (base disp (idx-p bool) (idx-nn bool))
+;; one proven non-negative index to an exact base position (incorporating positive `lb-off = lb(idx)*sc`), or nil.
+(def xct-objrel (base disp (idx-p bool) (idx-nn bool) (lb-off i64))
   (let ((p (xct-po base)))
     (cond
       ((or (null p) (not (xct-fix-p disp))) nil)
       ((and idx-p (not idx-nn)) nil)
-      (idx-p (if (numberp p) (let ((s (xct-po-sum p disp))) (if (null s) nil (list s))) nil))
+      (idx-p (if (numberp p) (let* ((s0 (xct-po-sum p disp)) (s (if (null s0) nil (xct-po-sum s0 lb-off)))) (if (null s) nil (list s))) nil))
       (t (xct-po-add p disp)))))
 
 ;; Widen an exact object-relative offset of a w-byte access that straddles a header/content boundary (16 for
@@ -2200,7 +2200,7 @@
              (disp (xct-disp-of (nth 3 sh)))
              (idx-nn (and indexed (xct-scaled-idx-nn-p idx (xct-idx-nn-p c (nth 1 sh) idx) sc)))
              (ids0 (xct-base-ids base))
-             (raw-orel (xct-objrel base disp indexed idx-nn))
+             (raw-orel (xct-objrel base disp indexed idx-nn (if indexed (xct-idx-lb-off idx sc) 0)))
              (orel (xct-orel-w raw-orel w))
              (dyn-d (and (not indexed) (null disp))))
         (bind (oerr alw) (xct-alloca-access-check c2 ids0 base (or indexed dyn-d) (if dyn-d dav idx) (if dyn-d 1 sc) (if dyn-d 0 disp) raw-orel w)
@@ -2248,7 +2248,7 @@
               (disp (xct-disp-of (nth 3 sh)))
               (idx-nn (and indexed (xct-scaled-idx-nn-p idx (xct-idx-nn-p c (nth 1 sh) idx) sc)))
               (ids0 (xct-base-ids base))
-              (raw-orel (xct-objrel base disp indexed idx-nn))
+              (raw-orel (xct-objrel base disp indexed idx-nn (if indexed (xct-idx-lb-off idx sc) 0)))
               (orel (xct-orel-w raw-orel w))
               (dyn-d (and (not indexed) (null disp))))
          (bind (oerr alw) (xct-alloca-access-check c2 ids0 base (or indexed dyn-d) (if dyn-d dav idx) (if dyn-d 1 sc) (if dyn-d 0 disp) raw-orel w)

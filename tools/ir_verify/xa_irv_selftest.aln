@@ -404,6 +404,7 @@
     ;; xmm8..15 and scales 1 / 8 pass every MIR pass on a raw buffer (negatives 1021..1026)
     (xav-amir-pos "air-mir-pos-sibvec" "xfn_sibvec_pos_1" 0 t
       (list 0 "xfn_sibvec_pos_1") (list 210 0 7 6 0 0 0) (list 210 15 12 13 8 3 1) (list 211 7 6 15 0 0 0) (list 211 7 6 8 127 3 1)
+      (list 211 7 6 15 -1000 3 9) (list 211 12 13 8 0 2 10) (list 211 13 12 0 1000 0 9)
       (list 16 10 "rt_has_avx2_fma") (list 28 10 10) (list 5 "e" 9110)
       (list 210 8 13 12 -129 0 2) (list 210 9 7 1 4096 3 3) (list 211 6 7 0 -128 0 2) (list 211 6 7 9 128 3 3) (list 105)
       (list 0 9110) (list 1 0 7) (list 21))

@@ -168,6 +168,59 @@
       t
       (error "x64 selftest: Wave-4J non-zero l.clz regression"))))
 
+;; Unit tests for Wave-4J Commit 2 direct SIB scalar `movsd`/`movss` stores (`op 211`, `k=9/10`):
+;; verifies exact size/encoding on REX/rsp/r12/rbp/r13/disp32 edges, legacy-SSE classification, leaf widths,
+;; and fail-closed rejection of invalid `210 k=9/10`, `211 k=11`, and `rsp` SIB index.
+(def xa-be-x64-vsib-scalar-selftest ()
+  (let* ((cases (list '(211 7 6 0 0 3 9) '(211 7 6 0 0 2 10)
+                      '(211 5 1 7 0 0 9) '(211 13 12 15 0 3 10)
+                      '(211 4 0 8 -100000 1 9) '(211 12 13 15 100000 2 10)))
+         (sz-ok (let ((chk (lambda (ins) (fx= (xa-inst-size ins 0) (xa-enc-chunks-len (xa-enc-inst-raw ins 0 (map) nil) 0)))))
+                  (and (funcall chk (nth 0 cases)) (funcall chk (nth 1 cases))
+                       (funcall chk (nth 2 cases)) (funcall chk (nth 3 cases))
+                       (funcall chk (nth 4 cases)) (funcall chk (nth 5 cases)))))
+         (lean-ok (and (not (equal (car (xa-lean-inst-checks '(211 7 6 0 0 3 9) 0 nil nil)) ".invalidOp 211"))
+                       (not (equal (car (xa-lean-inst-checks '(211 7 6 0 0 2 10) 0 nil nil)) ".invalidOp 211"))
+                       (equal (car (xa-lean-inst-checks '(210 0 7 6 0 3 9) 0 nil nil)) ".invalidOp 210")))
+         (pos-ok (and (null (xa-be-x64-chk-one-inst (nth 0 cases) 0 nil))
+                      (null (xa-be-x64-chk-one-inst (nth 1 cases) 0 nil))
+                      (null (xa-be-x64-chk-one-inst (nth 2 cases) 0 nil))
+                      (null (xa-be-x64-chk-one-inst (nth 3 cases) 0 nil))
+                      (null (xa-be-x64-chk-one-inst (nth 4 cases) 0 nil))
+                      (null (xa-be-x64-chk-one-inst (nth 5 cases) 0 nil))))
+         (neg1 (not (null (xa-be-x64-chk-one-inst '(210 0 7 6 0 3 9) 0 nil))))
+         (neg2 (not (null (xa-be-x64-chk-one-inst '(211 7 6 0 0 3 11) 0 nil))))
+         (neg3 (not (null (xa-be-x64-chk-one-inst '(211 7 4 0 0 3 9) 0 nil))))
+         (sse-ok (and (xa-be-x64-wc-legacy-sse-p '(211 7 6 0 0 3 9))
+                      (xa-be-x64-wc-legacy-sse-p '(211 7 6 0 0 2 10))
+                      (not (xa-be-x64-wc-wide-ins-p '(211 7 6 0 0 3 9)))
+                      (not (xa-be-x64-wc-wide-ins-p '(211 7 6 0 0 2 10)))))
+         (lf-ok (and (fx= (xa-be-leaf-x64-mem-sz '(211 7 6 0 0 3 9) 211) 8)
+                     (fx= (xa-be-leaf-x64-mem-sz '(211 7 6 0 0 2 10) 211) 4)
+                     (fx= (xa-be-x64-leaf-simd-tier '(211 7 6 0 0 3 9)) 0)
+                     (fx= (xa-be-x64-leaf-simd-tier '(211 7 6 0 0 2 10)) 0)))
+         ;; Scalar XMM peephole (`xa-be-x64-xs-peep`) MUST still fire in functions containing `211 k=9/10`,
+         ;; keeping the live producer of `(nth 3 ins)` while dropping dead defs & rewriting `movsd (94) -> movdqa (152)`.
+         (fr-sc (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -32 -48 -64 -80 96 96 (map) nil (map) nil 0 0 (map) 0 0 (map)))
+         (ir-k9 (list '(0 "f") '(79 3 6) '(79 2 7) '(211 7 6 3 0 3 9) '(94 1 0) '(79 2 7) '(21)))
+         (opt-k9 (xa-be-x64-xs-peep ir-k9 fr-sc nil -32))
+         (ir-k0 (list '(0 "f") '(79 3 6) '(211 7 6 3 0 3 0) '(94 1 0) '(21)))
+         (opt-k0 (xa-be-x64-xs-peep ir-k0 fr-sc nil -32))
+         (xs-ok (and (fx= (xa-be-x64-xs-ins-class '(211 7 6 3 0 3 9)) 1)
+                     (fx= (xa-be-x64-xs-ins-class '(211 7 6 3 0 2 10)) 1)
+                     (fx= (xa-be-x64-xs-ins-class '(211 7 6 3 0 3 0)) 3)
+                     (fx= (xa-be-x64-xs-ins-class '(210 3 7 6 0 3 0)) 3)
+                     ;; `xs-peep` fired on k=9: `94 -> 152`, live `(79 3 6)` kept, dead first `(79 2 7)` dropped!
+                     (xa-be-x64-ir-has-exact-op-p opt-k9 '(152 1 0))
+                     (not (xa-be-x64-ir-has-op-p opt-k9 94))
+                     (xa-be-x64-ir-has-exact-op-p opt-k9 '(79 3 6))
+                     (fx= (xa-list-len opt-k9) 6)
+                     ;; Vector store k=0 keeps `xs-peep` disabled (`94` untouched).
+                     (xa-be-x64-ir-has-exact-op-p opt-k0 '(94 1 0)))))
+    (if (and sz-ok lean-ok pos-ok neg1 neg2 neg3 sse-ok lf-ok xs-ok)
+      t
+      (error "x64 selftest: Wave-4J SIB movsd/movss store (211 k=9/10) regression"))))
+
 ;; AIR-L module for the 64-bit rotate idiom selftests (shared shape on both backends): three rotates (or, xor, add
 ;; combines, both half orders) and seven near misses (counts not summing to 64, a half with a second use, two
 ;; sources, an arithmetic shift, 32-bit operands, and BigInt `imm-i` counts past the fixnum range in either half,
@@ -667,7 +720,9 @@
              (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 8) 0 nil))
              (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 8) 0 nil))
              (not (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 9) 0 nil)))
-             (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 9) 0 nil)))
+             (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 9) 0 nil))
+             (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 10) 0 nil))
+             (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 11) 0 nil)))
              (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 4 0) 0 nil)))
              (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") nil) '(13 12 0 0 nil))
              (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") '((imm-i -129))) '(13 12 -129 0 nil))
