@@ -2622,7 +2622,7 @@
 ;; Collect entry params `p -> expected_len_off (6 for string, 3 for pvec)` and match `(l.load i64 p off)`.
 (def- xa-air-r8hl-eparams (ps m)
   (if (null ps) m
-    (let* ((p (car ps)) (fs (xa-air-v-param-facts p))
+    (let* ((p (car ps)) (fs (xa-air-pval-facts p))
            (off (cond ((xa-air-opt-loop-kind-p fs "string") 6) ((xa-air-opt-licm-pvec-kind-p fs) 3) (t 0))))
       (xa-air-r8hl-eparams (cdr ps) (if (fx> off 0) (put m (xa-air-v-param-name p) off) m)))))
 (def- xa-air-r8hl-match-ld (ins pm)

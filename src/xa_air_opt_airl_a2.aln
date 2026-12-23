@@ -1467,7 +1467,9 @@
     ((and (equal op "l.load") (pairp args) (pairp (cdr args)) (pairp (cddr args))
           (eq (xa-air-v-op-tag (nth 0 args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 args))) "i64")
           (eq (xa-air-v-op-tag (nth 1 args)) 'var)
-          (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i) (= (xa-air-v-op-arg1 (nth 2 args)) 3))
+          (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i) (= (xa-air-v-op-arg1 (nth 2 args)) 3)
+          (xa-air-v-type-is-p
+            (xa-air-v-val-type (xa-air-v-op-arg1 (nth 1 args)) valtbl) "val"))
      (let* ((vn (xa-air-v-op-arg1 (nth 1 args)))
             (rv (let ((r (if (fx> (map-len ptr-m) 0) (get ptr-m (cat "ref:" vn)) nil))) (if (null r) vn r)))
             (fs (xa-air-v-val-facts vn valtbl))

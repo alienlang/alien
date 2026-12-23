@@ -60,13 +60,13 @@
   (or (and (equal op "l.tc.load") (pairp args) (pairp (cdr args))
            (eq (car (nth 1 args)) 'imm-sym) (equal (str (nth 1 (nth 1 args))) "sandbox"))
       (and (equal op "l.cpu.has") (xa-be-x64-cpu-has-flag-p args))))
-;; True when `l.load` reads an immutable length word: offset 3 (+8 untagged) of a `val` with proven packed-vector
-;; kind, or offset 6 (+8 under the string tag) of a `val` with proven string kind.
+;; True when `l.load` reads an immutable `val` pvec (+3) or string (+6) length word.
 (def xa-air-opt-licm-vec-len-args-p (args valtbl)
   (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))
        (eq (car (nth 0 args)) 'imm-type) (equal (str (nth 1 (nth 0 args))) "i64")
        (xa-air-opt-licm-var-p (nth 1 args)) (eq (car (nth 2 args)) 'imm-i) (numberp (nth 1 (nth 2 args)))
-       (let ((off (nth 1 (nth 2 args))) (facts (xa-air-opt-licm-facts-of (nth 1 (nth 1 args)) valtbl))) (cond
+       (let ((off (nth 1 (nth 2 args))) (facts (xa-air-val-facts (nth 1 (nth 1 args)) valtbl)))
+         (cond
            ((equal off 3) (xa-air-opt-licm-pvec-kind-p facts))
            ((equal off 6) (xa-air-opt-licm-str-kind-p facts)) (t nil)))))
 ;; True when an AIR fact list proves a string (`(kind string)` or `(tag 2)`, whose +8 length word is immutable).

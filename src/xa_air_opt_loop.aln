@@ -300,7 +300,7 @@
   (and (equal op "l.load") (fx= (xa-list-len args) 3)
        (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type) (equal (str (nth 1 (nth 0 args))) "i64")
        (xa-air-opt-licm-var-p (nth 1 args))
-       (let ((f (xa-air-opt-licm-facts-of (nth 1 (nth 1 args)) (vec-ref fx 2)))
+       (let ((f (xa-air-val-facts (nth 1 (nth 1 args)) (vec-ref fx 2)))
              (off (xa-air-opt-loop-imm (nth 2 args))))
          (or (and (equal off 3) (xa-air-opt-licm-pvec-kind-p f))
              (and (equal off 6) (xa-air-opt-loop-kind-p f "string"))))))
@@ -309,7 +309,7 @@
   (cond
     ((null facts) nil)
     ((and (pairp (car facts)) (equal (str (car (car facts))) "len-of") (pairp (cdr (car facts))))
-     (let* ((vn (nth 1 (car facts))) (vf (xa-air-opt-licm-facts-of vn (vec-ref fx 2))))
+     (let* ((vn (nth 1 (car facts))) (vf (xa-air-val-facts vn (vec-ref fx 2))))
        (if (and (or (xa-air-opt-licm-pvec-kind-p vf) (xa-air-opt-loop-kind-p vf "string"))
                 (not (null (xa-air-opt-loop-mat (xa-air-vop vn) lp fx id-am (xa-air-opt-loop-ms (map)) 0))))
          t
@@ -1816,7 +1816,7 @@
 (def xa-air-opt-loop-lenstable-p (pn lp fx)
   (let ((k (xa-air-opt-loop-param-idx (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))) pn 0)))
     (and (fx>= k 0)
-         (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of pn (vec-ref fx 2)))
+         (xa-air-opt-licm-pvec-kind-p (xa-air-val-facts pn (vec-ref fx 2)))
          (xa-air-opt-loop-leneq-p (list (nth k (vec-ref lp 6))) pn lp fx (map) 0))))
 ;; Length-stable header parameter P of loop `lp` (xa-air-opt-loop-lenstable-p), covered by the parameter map `am`,
 ;; whose length the vector V of the load `(l.load (type i64) V (i 3))` (`op`, `args`) has on every path, else nil:

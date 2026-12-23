@@ -248,9 +248,9 @@
   (cond
     ((not (xa-air-opt-gvn-key-mem-p k)) t)
     ((and (fx> (len k) 17) (string-eq-at k 0 "l.load:var:6:i64:"))
-     (xa-air-opt-licm-str-kind-p (xa-air-v-val-facts (substring k 17 (len k)) valtbl)))
+     (xa-air-opt-licm-str-kind-p (xa-air-val-facts (substring k 17 (len k)) valtbl)))
     ((and (fx> (len k) 17) (string-eq-at k 0 "l.load:var:3:i64:"))
-     (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (substring k 17 (len k)) valtbl)))
+     (xa-air-opt-licm-pvec-kind-p (xa-air-val-facts (substring k 17 (len k)) valtbl)))
     (t nil)))
 ;; True when every key of `ks` survives a plain store, letting the caller reuse `av` without allocation.
 (def- xa-air-opt-gvn-store-all-p (ks valtbl)

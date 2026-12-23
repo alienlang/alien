@@ -1239,7 +1239,8 @@
            (is-plen (and one (equal op "l.load") (fx= (xa-list-len args) 3)
                          (eq (xa-air-v-op-tag (nth 0 args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 args))) "i64")
                          (eq (xa-air-v-op-tag (nth 1 args)) 'var) (equal (nth 2 args) '(imm-i 3))
-                         (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (xa-air-v-op-arg1 (nth 1 args)) valtbl)))))
+                         (xa-air-opt-licm-pvec-kind-p
+                           (xa-air-val-facts (xa-air-v-op-arg1 (nth 1 args)) valtbl)))))
       (xa-air-r2t-prescan-is insts (fx+ i 1) n valtbl dm1 (if is-plen (put plen-m d0 t) plen-m)))))
 ;; Block loop for `xa-air-r2t-prescan-is`.
 (def- xa-air-r2t-prescan ((blocks vec) (b i64) (nb i64) valtbl def-m plen-m)
