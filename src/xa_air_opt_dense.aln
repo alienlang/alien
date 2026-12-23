@@ -903,3 +903,106 @@
             (if (eq f1 fn)
               (xa-air-opt-l-f32-quiet-copy-core fn fa blks nb)
               (xa-air-opt-l-f32-quiet-copy-fn f1))))))))
+
+;; Zero-alloc skip over leading alignment pseudo-ops (`51 191 267`), returning the remaining instruction tail.
+(def- xa-lea11-skip-pad-tail (xs)
+  (if (and (pairp xs) (let ((op (car (car xs)))) (or (fx= op 51) (fx= op 191) (fx= op 267))))
+    (xa-lea11-skip-pad-tail (cdr xs))
+    xs))
+
+;; Zero-alloc prescan: true iff `xs` contains a `(7|8 lc) [pad] (0 lb)` bottom-tested loop shape with distinct
+;; local labels `lc != lb` (avoids allocating `jcnt`/`sdef` maps on loop-free functions with >=2 `lea r11`).
+(def- xa-lea11-has-loop-shape-p (xs) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((let ((op (car (car xs)))) (or (fx= op 7) (fx= op 8)))
+     (let* ((lc (nth 1 (car xs)))
+            (tl (if (xa-be-x64-peep-local-lbl-p lc) (xa-lea11-skip-pad-tail (cdr xs)) nil)))
+       (if (and (pairp tl) (fx= (car (car tl)) 0)
+                (let ((lb (nth 1 (car tl)))) (and (xa-be-x64-peep-local-lbl-p lb) (not (equal lc lb)))))
+         t
+         (xa-lea11-has-loop-shape-p (cdr xs)))))
+    (t (xa-lea11-has-loop-shape-p (cdr xs)))))
+
+;; Count every local control-flow/label reference across MIR `xs` into `jcnt`; returns nil on indirect jump (`60`)
+;; or inline label-address data (`47`). Non-branch label refs (`9 15 16 17 180`) and duplicate label defs add +2
+;; so no EH catch handler, taken-address block, local call target, or duplicate label can ever satisfy `jcnt == 1`.
+(def- xa-lea11-jcnt (xs jcnt sdef)
+  (if (null xs) jcnt
+    (let* ((ins (car xs)) (op (car ins)))
+      (case op
+        ((60 47) nil)
+        (0
+         (let ((l0 (nth 1 ins)))
+           (if (has sdef l0)
+             (xa-lea11-jcnt (cdr xs) (put jcnt l0 (fx+ (if (has jcnt l0) (get jcnt l0) 0) 2)) sdef)
+             (xa-lea11-jcnt (cdr xs) jcnt (put sdef l0 t)))))
+        ((5 6)
+         (let ((t0 (nth 2 ins)))
+           (xa-lea11-jcnt (cdr xs) (put jcnt t0 (fx+ (if (has jcnt t0) (get jcnt t0) 0) 1)) sdef)))
+        ((7 8)
+         (let ((t0 (nth 1 ins)))
+           (xa-lea11-jcnt (cdr xs) (put jcnt t0 (fx+ (if (has jcnt t0) (get jcnt t0) 0) 1)) sdef)))
+        ((9 17)
+         (let ((t0 (nth 1 ins)))
+           (xa-lea11-jcnt (cdr xs) (put jcnt t0 (fx+ (if (has jcnt t0) (get jcnt t0) 0) 2)) sdef)))
+        ((15 16 180)
+         (let ((t0 (nth 2 ins)))
+           (xa-lea11-jcnt (cdr xs) (put jcnt t0 (fx+ (if (has jcnt t0) (get jcnt t0) 0) 2)) sdef)))
+        (else (xa-lea11-jcnt (cdr xs) jcnt sdef))))))
+
+;; Scan bottom-tested loop body `(0 lbody) ... (0 lcond) ... (5|6 cc lbody)` checking `cur` invariance;
+;; returns `(cons rev-body-without-dups rest-after-jcc)` when >= 1 duplicate `cur` was dropped, else nil.
+(def- xa-lea11-scan-loop (xs cur (b i64) (i i64) lbody lcond seen-cond hit acc)
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 0) (not seen-cond) (equal (nth 1 ins) lcond))
+         (xa-lea11-scan-loop (cdr xs) cur b i lbody lcond t hit (cons ins acc)))
+        ((and seen-cond (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) lbody))
+         (if hit (cons (cons ins acc) (cdr xs)) nil))
+        ((equal ins cur)
+         (xa-lea11-scan-loop (cdr xs) cur b i lbody lcond seen-cond t acc))
+        ((xa-be-x64-lea11-preserves-p ins op b i)
+         (xa-lea11-scan-loop (cdr xs) cur b i lbody lcond seen-cond hit (cons ins acc)))
+        (t nil)))))
+
+;; Skip leading alignment/debug pseudo-ops (`51` align16, `191` align32, `267` align64) into `(cons rev-skipped rest)`.
+(def- xa-lea11-skip-pad (xs rev)
+  (if (and (pairp xs) (let ((op (car (car xs)))) (or (fx= op 51) (fx= op 191) (fx= op 267))))
+    (xa-lea11-skip-pad (cdr xs) (cons (car xs) rev))
+    (cons rev xs)))
+
+;; Drop preheader-invariant `(148 11 b i sc d)` duplicates inside strictly single-entry bottom-tested MIR loops.
+(def- xa-lea11-inv-walk (xs cur jcnt acc chg)
+  (if (null xs) (if chg (reverse acc) nil)
+    (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs)))
+      (cond
+        ((and (fx= op 148) (fx= (xa-list-len ins) 6) (fx= (nth 1 ins) 11))
+         (let* ((b (nth 2 ins)) (i (nth 3 ins))
+                (ok (and (numberp b) (numberp i) (fx>= b 0) (fx<= b 15) (fx>= i 0) (fx<= i 15)
+                         (not (fx= b 11)) (not (fx= i 11)))))
+           (xa-lea11-inv-walk rest (if ok ins nil) jcnt (cons ins acc) chg)))
+        ((and (not (null cur)) (or (fx= op 7) (fx= op 8))
+              (let ((lc (nth 1 ins))) (and (xa-be-x64-peep-local-lbl-p lc) (equal (get jcnt lc) 1))))
+         (let* ((sp (xa-lea11-skip-pad rest nil)) (tl (cdr sp)) (lc (nth 1 ins))
+                (ok (and (pairp tl) (fx= (car (car tl)) 0)
+                         (let ((lb (nth 1 (car tl))))
+                           (and (xa-be-x64-peep-local-lbl-p lb) (not (equal lc lb)) (equal (get jcnt lb) 1)))))
+                (r (if (not ok) nil
+                     (xa-lea11-scan-loop (cdr tl) cur (nth 2 cur) (nth 3 cur) (nth 1 (car tl)) lc nil nil
+                       (cons (car tl) (xa-append-fast (car sp) (list ins)))))))
+           (if (null r)
+             (xa-lea11-inv-walk rest nil jcnt (cons ins acc) chg)
+             (xa-lea11-inv-walk (cdr r) nil jcnt (xa-append-fast (car r) acc) t))))
+        ((and (not (null cur)) (xa-be-x64-lea11-preserves-p ins op (nth 2 cur) (nth 3 cur)))
+         (xa-lea11-inv-walk rest cur jcnt (cons ins acc) chg))
+        (t (xa-lea11-inv-walk rest nil jcnt (cons ins acc) chg))))))
+
+;; Cross-preheader loop-invariant `lea r11` deduplication (zero-alloc no-op when <2 `lea r11` or no loop shape exist).
+(def xa-be-x64-dedup-lea11-inv (ir)
+  (if (not (and (pairp ir) (xa-be-x64-has-lea11-p ir nil) (xa-lea11-has-loop-shape-p ir))) ir
+    (let ((jc (xa-lea11-jcnt ir (map) (map))))
+      (if (null jc) ir
+        (let ((r (xa-lea11-inv-walk ir nil jc nil nil)))
+          (if (null r) ir r))))))
