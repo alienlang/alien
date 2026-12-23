@@ -1019,20 +1019,20 @@
                                 (pvec-push trans (at r 3))
                                 (at r 2) accept-id done-id))))))))
 
-  ;; Reverse BFS from DONE computing exact shortest-path token distance min_tokens_to_accept(s).
-  (def- rev-bfs-loop ((q-idx i64) (q (pvec i64)) (rev-adj (map i64 (list i64)))
+  ;; Reverse BFS from DONE computing exact shortest-path token distance min_tokens_to_accept(s) via flat !i64-vec queue.
+  (def- rev-bfs-loop ((q-idx i64) (q-len i64) (q !i64-vec) (rev-adj (map i64 (list i64)))
                       (preds (list i64)) (ndist i64) (dist !i64-vec)) -> i64-vec
     (cond
       ((not (null preds))
        (let ((p (car preds)))
          (if (fx= (at dist p) -1)
-           (rev-bfs-loop q-idx (pvec-push q p) rev-adj (cdr preds) ndist (put dist p ndist))
-           (rev-bfs-loop q-idx q rev-adj (cdr preds) ndist dist))))
-      ((fx>= q-idx (pvec-len q)) dist)
+           (rev-bfs-loop q-idx (fx+ q-len 1) (put q q-len p) rev-adj (cdr preds) ndist (put dist p ndist))
+           (rev-bfs-loop q-idx q-len q rev-adj (cdr preds) ndist dist))))
+      ((fx>= q-idx q-len) dist)
       (t
-       (let* ((u (pvec-ref q q-idx))
+       (let* ((u (at q q-idx))
               (du (at dist u)))
-         (rev-bfs-loop (fx+ q-idx 1) q rev-adj (map-get-or rev-adj u nil) (fx+ du 1) dist)))))
+         (rev-bfs-loop (fx+ q-idx 1) q-len q rev-adj (map-get-or rev-adj u nil) (fx+ du 1) dist)))))
 
   ;; Drop dead edges and place a shortest structural completion first for the dynamic key check.
   (def- prune-state-trans ((ts (list (pair i64 i64))) (dist i64-vec)
@@ -1106,7 +1106,8 @@
               (let* ((num-states (pvec-len id-to-key))
                      ((dist0 !i64-vec) (i64-vec-make num-states -1))
                      ((dist1 !i64-vec) (put dist0 done-id 0))
-                     (dist (rev-bfs-loop 0 (pvec-push (pvec-empty) done-id) rev-adj nil 0 dist1)))
+                     ((q0 !i64-vec) (put (i64-vec-make num-states 0) 0 done-id))
+                     (dist (rev-bfs-loop 0 1 q0 rev-adj nil 0 dist1)))
                 (if (fx< (at dist 0) 0)
                   (cons 'err "grammar unreachable for supplied vocab")
                   (let* (((mcap0 !i64-vec) (i64-vec-make (fx+ num-states 1) (at scan 2)))
