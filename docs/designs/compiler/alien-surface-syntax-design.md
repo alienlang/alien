@@ -48,7 +48,7 @@ assert equal(format-program(parse-lisp(S')), format-program(parse-lisp(S)))
 
 ### 3.1 Comments, Shebangs & Pragma-Safe Trivia Preservation
 
-- **Byte-0 shebang (`#!...`):** recognized ONLY at byte `0` of a complete file (as `src/xa_stdlib.aln:654-657`; never in `sexp("...")` fragment mode), preserved verbatim both ways.
+- **Byte-0 shebang (`#!...`):** recognized ONLY at byte `0` of a complete file (as `src/stdlib/xa_stdlib.aln:654-657`; never in `sexp("...")` fragment mode), preserved verbatim both ways.
 - **Line comments and docblocks (bijective prefix table, `.aln` <-> `.al`):** `;;;;` banner <-> `//!;`; `;;;` file/section comment <-> `//!`; `;;` docblock directly above a top-level or `module`-level definition (incl. pragmas `;; @opt-hot`, `;; lint:allow-long-fn`) <-> `///`; other `;;` lines <-> `//;`; `;` <-> `//`.
 - **Block comments (`/* ... */`):** `.al` only (nesting allowed), lowered to `;` line comments (a spelling normalization distinct from AST-lossless equality).
 - **Attachment ownership & pragma safety:**
@@ -64,7 +64,7 @@ assert equal(format-program(parse-lisp(S')), format-program(parse-lisp(S)))
 - **Qualified members (`alias::member`)** map 1:1 to `alias/member` (`str::trim` <-> `str/trim`); `from-aln` splits `sym` ONLY when it has exactly one `/`, both segments are non-empty plain non-keyword `.al` identifiers, and `alias + "/" + member` equals `sym` byte-for-byte.
 - **Backtick raw identifiers (`` `...` ``)** escape any symbol with hyphens, operator chars, spaces, keywords, or specials (`` `string-find` ``, `` `f64+` ``, `` `->` ``, `` `match` ``, `` `nil` ``, `` `NIL` ``); escapes `` \` ``, `\\`, `\n`, `\r`, `\t`, `\xHH`; raw LF/CR inside backticks is rejected.
 - **`.aln` symbol bar-escaping (superset of `xa-std-sym-needs-bar`):** (1) **ASCII-fold `A-Z` to `a-z`** on decoded `s` first (so `` `NIL` `` emits `|nil|`, not bare `NIL`).
-  - (2) Emit `|...|` (escaping `\` as `\\`, `|` as `\|`) iff folded `s` matches `src/xa_stdlib.aln:670-704` `xa-std-sym-needs-bar` (empty `""`, `"."`, `"nil"`, leading `#`, parses as a number, or contains `|`, `\`, or delimiter/whitespace bytes `9, 10, 13, 32, 34, 39, 40, 41, 44, 59, 96`) OR contains control bytes `< 32` or `127`.
+  - (2) Emit `|...|` (escaping `\` as `\\`, `|` as `\|`) iff folded `s` matches `src/stdlib/xa_stdlib.aln:670-704` `xa-std-sym-needs-bar` (empty `""`, `"."`, `"nil"`, leading `#`, parses as a number, or contains `|`, `\`, or delimiter/whitespace bytes `9, 10, 13, 32, 34, 39, 40, 41, 44, 59, 96`) OR contains control bytes `< 32` or `127`.
   - Non-ASCII UTF-8 and leading `:` (`:foo`) are NOT bar-escaped; round-trips through `parse-lisp` are value-preserving (`` `NIL` `` -> `|nil|`, `` `c\\d` `` -> `|c\\d|`).
 - **Reserved `.al` keywords:** `pub`, `fn`, `let`, `let_par`, `par_let`, `const`, `struct`, `enum`, `newtype`, `type`, `trait`, `impl`, `module`, `import`, `export`, `extern`, `on_error`, `test`, `if`, `else`, `otherwise`, `match`, `cond`, `case`, `loop`, `do`, `true`, `false`, `nil`, `where`, `as`, `dyn`, `record`, `with_arena`, `catch_return`, `if_some`, `when_some`, `if_match`, `when_match`, `values`, `sexp`.
 
@@ -111,7 +111,7 @@ Every `.aln` target type/effect/refinement form below is verified with `./build/
 
 ### 4.2 Effects & Exact Canonical Preservation
 
-- Any `!name` token (assembled from adjacent `!`, identifier, and `-` spans) is an effect: all 12 built-in capabilities of `src/xa_comp_caps.aln` (`!io`, `!fs`, `!fs-ro`, `!fs-rw`, `!net`, `!exec`, `!try`, `!trace`, `!actors`, `!jit`, `!dyn`, `!ffi`) plus effect variables (`!e`, `!e1`, ...).
+- Any `!name` token (assembled from adjacent `!`, identifier, and `-` spans) is an effect: all 12 built-in capabilities of `src/comp/xa_comp_caps.aln` (`!io`, `!fs`, `!fs-ro`, `!fs-rw`, `!net`, `!exec`, `!try`, `!trace`, `!actors`, `!jit`, `!dyn`, `!ffi`) plus effect variables (`!e`, `!e1`, ...).
 - **Pure functions vs pure callable types:** `def`/`def-` headers of pure functions **omit effects** (`alien-compiler` removes `!pure` there; `!pure` on a `fn`/`pub fn` header is rejected); callable types keep both `fn(A) !pure -> R` <-> `(fn (A) R !pure)` and `fn(A) () -> R` <-> `(fn (A) R ())` 1:1.
 - **Single vs grouped:** `!io` <-> `!io`; `(!io !fs)` <-> `(!io !fs)`; `(!fs)` <-> `(!fs)` (multi-effect headers always use parens; Alien rejects unparenthesized `!io !fs`).
 - **Fixed function header order:** `[pub] fn name<TypeLenEffParams>(params) [-> RetType] [Effects] [where TraitBounds] { body }`. Inline return refinements are ALWAYS parenthesized inside `RetType` (`-> (i64 where result >= 0)`); unparenthesized `where` after `[Effects]` is EXCLUSIVELY generic `:where` trait & associated-type bounds (`where Convert<a, b>, Elem<c> == i64`).
@@ -292,7 +292,7 @@ Raw `alien-compiler` failures (`Type error in f`, `Unbound variable`, `Arity mis
 
 Pure `--caps none` modules in **`lib/surface/`** (each `<= 1,500` LOC under the `2,000`-LOC `lib/**/*.aln` cap; `size.lib.loc` headroom `60,599`):
 
-- `lib/surface/sexpr.aln` (~550 LOC): One-Reader span/comment/raw-lexeme reader (file + fragment mode) matching `src/xa_stdlib.aln`, heap-stack `ast-exact-eq` (`f64->bits` leaves), ASCII-folded bar-escaping encoder.
+- `lib/surface/sexpr.aln` (~550 LOC): One-Reader span/comment/raw-lexeme reader (file + fragment mode) matching `src/stdlib/xa_stdlib.aln`, heap-stack `ast-exact-eq` (`f64->bits` leaves), ASCII-folded bar-escaping encoder.
 - `lib/surface/lex.aln` (~450 LOC): maximal-munch lexer with byte offsets, line/col, trivia capture, backtick decoder, 4,096-digit-bounded BigInt hex/bin parsing.
 - `lib/surface/parse.aln` (~1,200 LOC): LL(1) + 11-level Pratt parser, type/effect/refinement/pattern/datum/case-key grammars, `>>`/`>=`/`||` splitting, `sexp("...")` via `surface.sexpr`, `const` pre-pass, case-folding check, shadow-proof `true`/`cond` (`(progn ...)` slot wrapping), checked hygienic `loop` lambda-lifter.
 - `lib/surface/emit.aln` (~550 LOC): `!strbuf` `.aln` emitter (comment/docblock/pragma placement, safe `sexp("...")` boundaries: lone `|.|`, byte-0 `#!`, trailing `;` newline) recording parent-indexed positive-width `ALMAP1` intervals.

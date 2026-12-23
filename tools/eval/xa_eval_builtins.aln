@@ -1436,7 +1436,7 @@
 ;; Security: the interpreter delegates to the host runtime's node-listen / node-connect, so it speaks the identical
 ;; authenticated transport: 127.0.0.1-only bind (opt-in ALIEN_NODE_BIND), mandatory env ALIEN_NODE_COOKIE (>= 16 bytes)
 ;; and the mutual HMAC-SHA256 challenge-response handshake (the cookie never crosses the wire) before any frame
-;; (see src/xa_air_rt_w2_par.aln); sha256 / hmac-sha256 are the same host builtins.
+;; (see src/air/rt/xa_air_rt_w2_par.aln); sha256 / hmac-sha256 are the same host builtins.
 (def xae-b-node-listen (args genv) !net
   (xae-arity2 args "node-listen")
   (let ((nid (xae-expect-int (car args) "node-listen"))

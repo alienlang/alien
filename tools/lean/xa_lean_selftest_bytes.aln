@@ -2,7 +2,7 @@
 ;;;
 ;;; Extracts a program over `fxmulhi`, the word loads, `byte` / `sub` with negative indices and the `strbuf`
 ;;; builders, then kernel-checks the extracted values: the runtime word formula of `rt_b_fxmulhi`
-;;; (src/xa_air_rt_core.aln), BigInt and out-of-range rejection, invalid UTF-8 round trips, BigInt offsets,
+;;; (src/air/rt/xa_air_rt_core.aln), BigInt and out-of-range rejection, invalid UTF-8 round trips, BigInt offsets,
 ;;; negative and oversized builder values, and the fail-closed text readings of non-UTF-8 bytes.
 
 ;; Alien source of the bytes suite: one function per primitive family, typed where a `_typed` companion is expected.

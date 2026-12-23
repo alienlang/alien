@@ -2,7 +2,7 @@
 ;;; tools/scripts/render-src.aln -- Incremental native source renderer for Alien
 ;;; By default (--examples-only), renders the curated examples/*.aln and examples/tutorial/*.aln into docs/rendered/.
 ;;; Pass --all --out-dir <dir> (outside docs/rendered/) to render the legacy modular source selection
-;;; (src/xa_*.aln except xa_compiler_all.aln, tools/xa_*.aln, registered tool shards, lib/{acr_*,macros*,result*}, examples/*.aln) into
+;;; (src/**/*.aln except xa_compiler_all.aln, tools/xa_*.aln, registered tool shards, lib/{acr_*,macros*,result*}, examples/*.aln) into
 ;;; <out-dir>/<lang>/<rel>.<ext> using pure Alien SHA-256 and a bounded LPT worker pool.
 ;;; Rendered outputs are also published to a shared content-addressed derived cache keyed
 ;;; by renderer fingerprint, source content and language, so a fresh worktree, branch
@@ -771,15 +771,52 @@
         r
         (rs-ensure-subdirs-loop ldir (cdr subs))))))
 
+;; Tail-recursively process directory entries under `dir` to collect real non-symlink subdirectories under `src/` (fail-closed on symlinks/lstat errors, including hidden entries).
+(def- rs-src-subdirs-step (dir entries work acc) (!fs-ro !try)
+  (if (null entries) (rs-src-subdirs-work work acc)
+    (let ((ent (car entries)))
+      (if (or (equal ent ".") (equal ent ".."))
+        (rs-src-subdirs-step dir (cdr entries) work acc)
+        (let* ((rel (cat dir "/" ent))
+               (r (xa-try (lambda () (sys-lstat rel)))))
+          (if (not (and (eq (at r 0) 'ok) (pairp (at r 1))))
+            (error (cat "render-src: lstat failed under src/: " rel))
+            (let ((k (fxand (nth 2 (at r 1)) 61440)))
+              (cond ((fx= k 40960) (error (cat "render-src: symlink forbidden under src/: " rel)))
+                    ((fx= k 16384) (rs-src-subdirs-step dir (cdr entries) (cons rel work) (cons rel acc)))
+                    (t (rs-src-subdirs-step dir (cdr entries) work acc))))))))))
+
+;; Tail-recursively drain pending directory worklist under `src/`, failing closed on unreadable directories.
+(def- rs-src-subdirs-work (work acc) (!fs-ro !try)
+  (if (null work) (s/sort-strings acc)
+    (let* ((dir (car work))
+           (es (sys-readdir-result dir)))
+      (if (numberp es)
+        (error (cat "render-src: cannot read directory " dir " (errno " (str es) ")"))
+        (rs-src-subdirs-step dir es (cdr work) acc)))))
+
+;; Dynamically discover all subdirectories under `src/` in sorted parent-before-child order (fail-closed on symlinks/unreadable dirs; empty if `src` is absent).
+(def- rs-src-subdirs () (!fs-ro !try)
+  (let ((st (rs-lstat-safe "src")))
+    (cond ((null st) nil)
+          ((not (fx= (fxand (nth 2 st) 61440) 16384)) (error "render-src: src is not a real non-symlink directory"))
+          (t (rs-src-subdirs-work (list "src") nil)))))
+
+;; Tail-recursively builds source-discovery specs matching all `.aln` files for each discovered `src/` subdirectory.
+(def- rs-src-specs-loop (dirs acc)
+  (if (null dirs)
+    (reverse acc)
+    (rs-src-specs-loop (cdr dirs) (cons (vec (car dirs) "" nil) acc))))
+
 ;; Registered tool shard subdirectories rendered alongside tools/ (excludes tools/cli/).
 (def- rs-tool-shard-dirs ()
   (list "tools/render" "tools/air_eval" "tools/run" "tools/opt" "tools/verify" "tools/lean" "tools/fmt" "tools/ir_verify" "tools/eval" "tools/link" "tools/alien_cli" "tools/xao_linker" "tools/self_test"))
 
 ;; Returns the ordered output subdirectories created and pruned under each <out-dir>/<lang>.
-(def- rs-output-subdirs (all-p)
+(def- rs-output-subdirs (all-p) (!fs-ro !try)
   (if all-p
-    (append (list "src" "tools")
-            (append (rs-tool-shard-dirs) (list "lib" "examples" "examples/tutorial")))
+    (append (cons "src" (rs-src-subdirs))
+            (cons "tools" (append (rs-tool-shard-dirs) (list "lib" "examples" "examples/tutorial"))))
     (list "examples" "examples/tutorial")))
 
 ;; Builds source-discovery specs for each registered tool shard subdirectory.
@@ -808,7 +845,7 @@
     (let ((ent (car entries)))
       (if (and (not (equal ent "."))
                (not (equal ent ".."))
-               (not (s/starts-with ent "."))
+               (or (not (s/starts-with ent ".")) (equal dir "src") (s/starts-with dir "src/"))
                (s/starts-with ent prefix)
                (s/ends-with ent ".aln")
                (or (null exclude) (not (equal ent exclude))))
@@ -854,9 +891,8 @@
 ;; Discovers and deterministically sorts regular non-symlink Alien .aln sources (examples/*.aln by default, or legacy modular selection with --all).
 (def rs-discover-sources (all-p) (!fs-ro !try)
   (let* ((specs (if all-p
-                  (append (list (vec "src" "xa_" "xa_compiler_all.aln")
-                                (vec "tools" "xa_" nil))
-                          (append (rs-tool-shard-specs (rs-tool-shard-dirs))
+                  (append (cons (vec "src" "" "xa_compiler_all.aln") (rs-src-specs-loop (rs-src-subdirs) nil))
+                          (append (cons (vec "tools" "xa_" nil) (rs-tool-shard-specs (rs-tool-shard-dirs)))
                                   (list (vec "lib" "acr_" nil)
                                         (vec "lib" "macros" nil)
                                         (vec "lib" "result" nil)

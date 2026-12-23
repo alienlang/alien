@@ -77,7 +77,7 @@
   ;; Load
   ;; ---------------------------------------------------------------------------
 
-  ;; `rt_w1f_flags` in src/xa_air_rt_w1_fd.aln maps this bit to the target's O_NOFOLLOW and adds O_CLOEXEC.
+  ;; `rt_w1f_flags` in src/air/rt/xa_air_rt_w1_fd.aln maps this bit to the target's O_NOFOLLOW and adds O_CLOEXEC.
   (def- fd-o-nofollow () -> i64 64)
 
   ;; Ask for at most one byte over quota and close the descriptor on success or read fault.

@@ -8,7 +8,7 @@
 
 ## 1. Motivation & Baseline (`origin/main`, 2026-12-05)
 
-- 241 hand-written `.aln` files (35,341 definitions; excl. generated `src/xa_compiler_all.aln`, `src/xa_air_rt_x64_tmpl_*.aln`, `docs/rendered/**`): 98.8% of functions were <= 100 LOC, but 66 files exceeded caps (`src/` > 3k: 24, `tools/` > 3k: 18, `lib/` > 2k: 24; max `src/xa_be_a64.aln` 28,553) and 232 functions exceeded 150 LOC; giant files drive swarm merge conflicts, bloat agent context, hide dead code, and degrade `docs/rendered/`.
+- 241 hand-written `.aln` files (35,341 definitions; excl. generated `src/xa_compiler_all.aln`, `src/xa_air_rt_x64_tmpl_*.aln`, `docs/rendered/**`): 98.8% of functions were <= 100 LOC, but 66 files exceeded caps (`src/` > 3k: 24, `tools/` > 3k: 18, `lib/` > 2k: 24; max `src/be/a64/xa_be_a64.aln` 28,553) and 232 functions exceeded 150 LOC; giant files drive swarm merge conflicts, bloat agent context, hide dead code, and degrade `docs/rendered/`.
 
 ## 2. Permanent Size Policy & Phase 0 Ratchet Linter (Wave R0)
 
@@ -31,10 +31,10 @@ Enforced by `AGENTS.md` and a fast (~50 ms) pure-Alien check `xat-phase0-size-li
     (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))
     (max-waivers 0)
     (files
-      ("src/xa_be_a64.aln" 28653)
+      ("src/be/a64/xa_be_a64.aln" 28653)
       ...)
     (funcs
-      ("src/xa_air_rt_w1_data.aln" top "xa-air-rt-w1d-map-routines" 4006)
+      ("src/air/rt/xa_air_rt_w1_data.aln" top "xa-air-rt-w1d-map-routines" 4006)
       ...))
   ```
 - **Transition grace**: grandfathered R0 entries start at `current + 100 LOC` (files) / `current + 10 LOC` (functions). **All new files and new functions have zero grace.**
@@ -74,11 +74,11 @@ Generalizing `tools/render/xa_render_*.aln` -> `build/xa_render_all.aln`:
 
 Every direct file-path reader/compiler in `tests/`, `tools/`, `bench/` MUST migrate in the **same commit** as the split touching its target (never silently downgraded to `[SKIP]`):
 
-- **R0**: `tests/tooling/tooling_harness_check.aln` (`tr-build`, `tr-derived`; `*_MODULES` incl. `RENDER_MODULES`, 13 `tools/$f.aln`), `tests/air/air_m6_features_test.aln`, `tools/xa_run_tests.aln` (Stage-0 lists, `src/xa_acr_compile_a64.aln`; R2: `tools/selftest/xa_test_core.aln`), `tools/scripts/render-src.aln` (`rs-tool-shard-dirs`), `tools/scripts/sync-doc-links.aln` (`'lean`, `--move-map`).
+- **R0**: `tests/tooling/tooling_harness_check.aln` (`tr-build`, `tr-derived`; `*_MODULES` incl. `RENDER_MODULES`, 13 `tools/$f.aln`), `tests/air/air_m6_features_test.aln`, `tools/xa_run_tests.aln` (Stage-0 lists, `src/acr/xa_acr_compile_a64.aln`; R2: `tools/selftest/xa_test_core.aln`), `tools/scripts/render-src.aln` (`rs-tool-shard-dirs`), `tools/scripts/sync-doc-links.aln` (`'lean`, `--move-map`).
 - **Pre-R2/R4 gate**: `bench/mini_alien.{aln,c,erl,go,js,py,rs}` & `bench/SPEC.md` read 18 `src/xa_*.aln`/`tools/xa_*.aln` files: freeze `bench/corpus/` across all 7 languages (with `alien perf`) before splitting them.
 - **R1b-R5**: `bench/verify/run_verify.aln` & `alien_macro_proofs.lean` (`make verify`); `tools/xa_self_test.aln` (`pgdecide`/`pgsafe` shard, non-skip; Phase 19 `xa-builtin-info-a`, `xa-builtin-arity-range` over `src/xa_comp_mac*.aln`); [`macos_host_test.aln`](../../../tests/multi_target/macos_host_test.aln) (`build/xa_eval_all.aln`, `mh-eval-shards` in `EVAL_MODULES` order, `*-sh-portable-fns` prelude shards).
 - **R2/R4**: `tests/air/run_air_m4b_jit_selftest.aln` (`air-m4b-jit-selftest` prereq `build/xa_cli_all.aln`, `lib/testkit.aln` Make-free fallback), `tests/alien_s/run_alien_s_num_selftest.aln`, `tests/multi_target/elf_stream_and_acr_android_r16_test.aln` (both CLI object builds; all `src/xa_ir_asm*.aln` shards).
-- **R3a/R5**: `tests/ml/recsys/m12_recsys_perf_c3_test`, `m8_bug_swarm_r2_test`, `t2_tool_perf`, `tests/run_pkg_test.aln` (`recsys_serve.aln`, `tensor.aln`, `sql.aln` sub-modules; `!dyn`/grep checks); `tests/multi_target/win64_coff_test.aln` (`src/xa_air_rt_pal.aln` `rt_pal_madvise`), `tests/air/run_air_m5b_selftest.aln` (`src/xa_air_rt_w2_sb.aln` seccomp constants).
+- **R3a/R5**: `tests/ml/recsys/m12_recsys_perf_c3_test`, `m8_bug_swarm_r2_test`, `t2_tool_perf`, `tests/run_pkg_test.aln` (`recsys_serve.aln`, `tensor.aln`, `sql.aln` sub-modules; `!dyn`/grep checks); `tests/multi_target/win64_coff_test.aln` (`src/air/rt/xa_air_rt_pal.aln` `rt_pal_madvise`), `tests/air/run_air_m5b_selftest.aln` (`src/xa_air_rt_w2_sb.aln` seccomp constants).
 
 ## 4. Phased Execution Schedule (Pilot-First, Lowest to Highest Contention)
 

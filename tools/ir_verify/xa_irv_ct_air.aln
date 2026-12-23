@@ -1239,7 +1239,7 @@
 ;; CT summary of `strbuf-to-str`: the builder pointer and its length must be public (the length fixes the copy), and
 ;; the result string takes the builder's taints. The copying `rt_b_strbuf_to_str` returns a fresh string; the
 ;; consuming `rt_fbip_strbuf_to_str` retags the builder's block in place (its header, length and capacity words and the
-;; last content word, src/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
+;; last content word, src/air/rt/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
 ;; (dropping their field slots) and its result also points into them. Level B then retires every pointer to the
 ;; consumed block (xcb-rt-consume), whose tail the allocator may hand out again.
 (def xct-rt-sbstr ((c xai-cfg-map) (name str) a0 a2 (site str) (where str))

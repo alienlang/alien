@@ -25,7 +25,7 @@ Builds on Alien's existing `--profile`/`--profile-json` (`rdtsc` / `CNTVCT_EL0`)
 
 - **Threat model:** Class A (hostile/malformed/non-regular/symlink/FIFO/`> 4 MiB` files, mixed-version compiler mismatch) defeated by pre-staging `--raw` probe + PGO-checked compile entries + single-descriptor `(fd-open path 448 0)` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `S_IFREG`, bounded `<= 4,194,304 B` read via `sys-fd-read-bytes`, exact `total == sz`, guaranteed `fd-close` ). Class B (adversarial/inverted valid profiles)
   defeated by out-of-band isolation, saturating math, and user-only scope.
-- **Strict out-of-band isolation & slot-13 survival:** PGO never mutates `air-fn-attrs`, `air-blk-attrs`, or `mfn` attrs (`src/xa_air_fmt.aln` and `src/xa_air_verify.aln` stay `+0` LOC). The immutable `pgo` sidecar lives in `cflags` slot 13 (`xa-cmod-pgo`), preserved across all `cflags` /`xcmo2` rebuilds (`xa-cflags-keep11` etc.), and stripped via `(xa-cmod-without-pgo cmod)` on all runtime/post-user boundaries (preserving user
+- **Strict out-of-band isolation & slot-13 survival:** PGO never mutates `air-fn-attrs`, `air-blk-attrs`, or `mfn` attrs (`src/air/xa_air_fmt.aln` and `src/air/xa_air_verify.aln` stay `+0` LOC). The immutable `pgo` sidecar lives in `cflags` slot 13 (`xa-cmod-pgo`), preserved across all `cflags` /`xcmo2` rebuilds (`xa-cflags-keep11` etc.), and stripped via `(xa-cmod-without-pgo cmod)` on all runtime/post-user boundaries (preserving user
   continuation on pre-user builders, plus belt-and-suspenders `rt_` /`noguard` guard). Profile heat never synthesizes structural `"cold"` /`"handler"`/`"noguard"` attrs (`cold-call-wrap`, `[A-CSP]` unchanged). Block profiles bind once on pre-legalization post-opt AIR-L via stable `(xa-air-blk-name blk)`.
 - **Four independent verification layers:**
   - Layer 1 (`--verify-ir`): Production x86-64, AArch64, and Wasm32 in-compiler AIR/RA/CFG checks.
@@ -99,9 +99,9 @@ Builds on Alien's existing `--profile`/`--profile-json` (`rdtsc` / `CNTVCT_EL0`)
 
 ## 8. Wave Implementation Plan & Reconciled `src/` LOC Budget
 
-- **Reconciled `src/` budget (`<= 1,350` LOC ceiling; itemized `1,329` LOC; `> 2,097` LOC Perf-Guard headroom):** New Stage-0 `src/xa_air_pgo.aln` (all fns `<= 100` LOC) + surgical call-site hooks across `comp_mod*`, `ffi_abi`, `air_opt_airh`, `air_ra_{alloc,emit}`, `be_{x64,a64,wasm}*`, `obj_wasm`, `dwarf*`, `acr_*` (keeping every file `<= 2,990 / 3,000`, with `+0` net LOC in `xa_be_x64_api.aln` `2,999` and `xa_be_wasm.aln`
+- **Reconciled `src/` budget (`<= 1,350` LOC ceiling; itemized `1,329` LOC; `> 2,097` LOC Perf-Guard headroom):** New Stage-0 `src/air/xa_air_pgo.aln` (all fns `<= 100` LOC) + surgical call-site hooks across `comp_mod*`, `ffi_abi`, `air_opt_airh`, `air_ra_{alloc,emit}`, `be_{x64,a64,wasm}*`, `obj_wasm`, `dwarf*`, `acr_*` (keeping every file `<= 2,990 / 3,000`, with `+0` net LOC in `xa_be_x64_api.aln` `2,999` and `xa_be_wasm.aln`
   `3,000`, and `+0` LOC in `xa_air_{fmt,verify}.aln` ).
 - **3-wave delivery:**
-  - **Wave 1:** `src/xa_air_pgo.aln`, 6-manifest `COMPILER_MODULES` sync, loader/parser/marks/probe/checked entries, full CLI contract & hard footprint stop-check.
+  - **Wave 1:** `src/air/xa_air_pgo.aln`, 6-manifest `COMPILER_MODULES` sync, loader/parser/marks/probe/checked entries, full CLI contract & hard footprint stop-check.
   - **Wave 2:** Consumers 1-3 across x86-64/AArch64/ACR/Wasm32 + Layer 2A/2B independent verifier hooks & footprint stop-check.
   - **Wave 3:** `alien-pgo-profile.aln`, `pgo_bench_runner.aln`, `tests/pgo_profile_test.aln`, ABBA benchmarks, docs, `make check` + `make check-perf-guard`, and 3-LLM audit (`0C/0H/0M`).

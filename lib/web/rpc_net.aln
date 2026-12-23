@@ -37,17 +37,17 @@
     (schema-hash i64)
     (carry str))
 
-  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
+  ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
   (def- __acr_rt_tcp_read ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? str) !io
     (let ((_t (sys-time-ns)))
       (if (or (fx= _t 0) (fx< fd 0) (fx< max-bytes 0) (fx< timeout-ms -1)) nil "")))
 
-  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
+  ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
   (def- __acr_rt_tcp_write ((fd i64) (data str) (timeout-ms i64)) -> (? i64) !io
     (let ((_t (sys-time-ns)))
       (if (or (fx= _t 0) (fx< fd 0) (not (stringp data)) (fx< timeout-ms -1)) nil 0)))
 
-  ;; Non-inlinable clock hook rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_monotonic_ns) unused).
+  ;; Non-inlinable clock hook rewritten by src/acr/xa_acr_pass.aln to (call.rt (sym rt_acr_monotonic_ns) unused).
   (def- __acr_rt_monotonic_ns ((unused i64)) -> i64 !io
     (fx+ (sys-time-ns) unused))
 

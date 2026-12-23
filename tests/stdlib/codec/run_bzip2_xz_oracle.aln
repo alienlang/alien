@@ -200,7 +200,7 @@
 
 ;; Builds reference fixtures from independent tools and runs all cross-mode comparisons.
 (def- run ((alien str) (dir str) (bz str) (xz str) (py (? str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (read-file "src/xa_air_rt_w1_data.aln"))
+  (let* ((src (read-file "src/air/rt/xa_air_rt_w1_data.aln"))
          (sources (vec "" (bytes-byte 255) (b/repeat-byte 97 100000)
                        (b/repeat-pattern "{\"key\":[1,2,3],\"mode\":\"structured\"}\n" 320000)
                        (random-bytes 160000 12345 (strbuf-new 160000)) src)))

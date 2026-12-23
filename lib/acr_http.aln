@@ -229,12 +229,12 @@
   (def acr-http-text ((status i64) (body str)) -> HttpResp
     (acr-http-response status (map "content-type" "text/plain; charset=utf-8") body))
 
-  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
+  ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
   (def- __acr_rt_tcp_read ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? str) !io
     (let ((_t (sys-time-ns)))
       (if (or (fx= _t 0) (fx< fd 0) (fx< max-bytes 0) (fx< timeout-ms -1)) nil "")))
 
-  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
+  ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
   (def- __acr_rt_tcp_write ((fd i64) (data str) (timeout-ms i64)) -> (? i64) !io
     (let ((_t (sys-time-ns)))
       (if (or (fx= _t 0) (fx< fd 0) (not (stringp data)) (fx< timeout-ms -1)) nil 0)))
@@ -275,7 +275,7 @@
       ((record (:status status) (:headers hdrs) (:body body) &open)
        (tls-write-http-response-parts conn status hdrs body keep-alive head-p))))
 
-  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
+  ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
   ;; local pid names a live actor, with no monitor, spawn or allocation. Calls (self) so stock -O2 leaf inlining
   ;; never eliminates the direct call site.
   (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors

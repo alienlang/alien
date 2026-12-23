@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/compiler/w13b_layout_sites_test.aln -- Wave 13 Track B layout-site hygiene, selftest & negative MIR verifier gate.
-;;; 1. Asserts zero hardcoded `(fx< fidx 8)` / `(fx< fidx 6)` remain in `src/xa_be_*.aln` or `src/xa_air_ra_alloc.aln`,
+;;; 1. Asserts zero hardcoded `(fx< fidx 8)` / `(fx< fidx 6)` remain in `src/be/**/xa_be_*.aln` or `src/air/xa_air_ra_alloc.aln`,
 ;;;    and no production backend calls `xa-air-ra-bridge-build-uses-raw` / `xa-air-ra-bridge-build-defs`.
 ;;; 2. Runs compiler `xa-air-w13b-selftest` (layout engine, Win64 limits, real AIR-body B3 sink audit & placement, B4).
 ;;; 3. Verifies comprehensive negative Tier-2, raw-mv, untrusted-evidence & AIR `(abi ...)` faults on x86-64 & AArch64.
@@ -24,17 +24,17 @@
   (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
   (if ok 0 1))
 
-;; Check 1: static grep over `src/xa_be_*.aln` and `src/xa_air_ra_alloc.aln`.
+;; Check 1: static grep over `src/be/**/xa_be_*.aln` and `src/air/xa_air_ra_alloc.aln`.
 (def- check-static-sites () -> i64 (!io !exec)
   (let* ((r1 (sh/exec-cmd (list "/bin/sh" "-c"
-               "grep -n '(fx< fidx [68])' src/xa_be_*.aln src/xa_air_ra_alloc.aln || true") ""))
+               "grep -n '(fx< fidx [68])' src/be/xa_be_*.aln src/be/*/xa_be_*.aln src/air/xa_air_ra_alloc.aln || true") ""))
          (r2 (sh/exec-cmd (list "/bin/sh" "-c"
-               "grep -n 'xa-air-ra-bridge-build-\\(uses-raw\\|defs\\)' src/xa_be_*.aln || true") "")))
+               "grep -n 'xa-air-ra-bridge-build-\\(uses-raw\\|defs\\)' src/be/xa_be_*.aln src/be/*/xa_be_*.aln || true") "")))
     (fx+ (ck (fx= (len (s/trim (vec-ref r1 1))) 0)
-           "zero hardcoded (fx< fidx 8)/(fx< fidx 6) in src/xa_be_*.aln and src/xa_air_ra_alloc.aln"
+           "zero hardcoded (fx< fidx 8)/(fx< fidx 6) in src/be/**/xa_be_*.aln and src/air/xa_air_ra_alloc.aln"
            (vec-ref r1 1))
          (ck (fx= (len (s/trim (vec-ref r2 1))) 0)
-           "zero production calls to xa-air-ra-bridge-build-uses-raw/defs in src/xa_be_*.aln"
+           "zero production calls to xa-air-ra-bridge-build-uses-raw/defs in src/be/**/xa_be_*.aln"
            (vec-ref r2 1)))))
 
 ;; Run `alien-ir-verify --air-file` on a synthetic dump string and assert rejection containing `needle`.

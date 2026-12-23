@@ -1,5 +1,5 @@
 ;; regress: modes=o1,o2,gc64k,eval
-;; Packed-put writable flags (src/xa_air_opt_pwf.aln) across post-store branches: every loop below stores into a
+;; Packed-put writable flags (src/air/opt/xa_air_opt_pwf.aln) across post-store branches: every loop below stores into a
 ;; unique typed vector and then branches before its back edge (an f64 running maximum, stores in both arms of a
 ;; diamond, a store on some trips only, a `case` jump table in front of the store, an early exit, a raise), most of them
 ;; with more than six loop-carried values, where the -O2 flag needs the every-trip gate, and one allocating every 7th

@@ -1469,7 +1469,7 @@
   (let* ((p1 (string-find src (cat "\n(def- " name " ") 0))
          (p2 (if (fx>= p1 0) p1 (string-find src (cat "\n(def " name " ") 0))))
     (if (fx< p2 0)
-      (error (cat "[FAIL] B1 AIR-L pin: missing def '" name "' in src/xa_obj_macho.aln"))
+      (error (cat "[FAIL] B1 AIR-L pin: missing def '" name "' in src/obj/xa_obj_macho.aln"))
       (let* ((st (fx+ p2 1)) (en (wb-scan-sexp-end src st (len src) 0 nil nil nil)))
         (sub src st en)))))
 
@@ -1485,10 +1485,10 @@
   (let ((p (string-find hay needle pos)))
     (if (fx< p 0) acc (wb-count-substr hay needle (fx+ p (len needle)) (fx+ acc 1)))))
 
-;; Run Suite 7e: Pin `-O2 --emit-air-l` on the live Mach-O audit & flat-PIC `.rodata` closure from `src/xa_obj_macho.aln`
+;; Run Suite 7e: Pin `-O2 --emit-air-l` on the live Mach-O audit & flat-PIC `.rodata` closure from `src/obj/xa_obj_macho.aln`
 ;; so re-introducing `map-keys` or copying `i64-vec-set` is deterministically caught (`15` FBIP, `0` copy, `0` map-keys).
 (def- run-suite-macho-air-l-pin ((alien str) (d str)) -> bool (!io !fs !exec)
-  (let* ((msrc (read-file "src/xa_obj_macho.aln"))
+  (let* ((msrc (read-file "src/obj/xa_obj_macho.aln"))
          (defs (list "xa-macho-align-up" "xa-macho-u32-at" "xa-macho-sext" "xa-macho-a64-term-p"
                      "xa-fs-add-ro-lbls" "xa-fs-enc-flat-pic"
                      "xa-fs-macho-sym-at-p" "xa-fs-macho-mark-offs" "xa-fs-macho-mark-r4s"

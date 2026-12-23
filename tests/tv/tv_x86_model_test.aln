@@ -5,7 +5,7 @@
 ;;; Verifies docs/ALIEN-TV-X86-VALIDATORS-DESIGN.md Section 5.2:
 ;;;   1. Static hygiene & `run_verify.aln --scan-lean-file` on all 8 H1 Lean 4.36.0 modules.
 ;;;   2. Live `alien-ir-verify --check-encoder` + REX/ModR/M/SIB edge-case matrix parity across
-;;;      `X64Decode`, `X64Encode`, live `src/xa_ir_asm_enc.aln` compiled `.text` bytes, and
+;;;      `X64Decode`, `X64Encode`, live `src/ir/xa_ir_asm_enc.aln` compiled `.text` bytes, and
 ;;;      optional GNU `objdump` (`[SKIP]` if absent per AGENTS.md).
 ;;;   3. Unmodified real Alien ELF64 builds (`-O2`), `xa-dump-air-m4b-image-to` + `--image`
 ;;;      binding verification, `-O2` survival checks, Lean 4.36.0 `parseElf64Packed` +

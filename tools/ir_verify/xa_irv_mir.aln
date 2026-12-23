@@ -313,7 +313,7 @@
 ;; feature flags `rt_has_*`, the main thread-context saves `rt_sa_*`, the option words `rt_opt_*`, the static builtin
 ;; closures `rt_clo_*` (but the code routines rt_clo_name and rt_clo_name_in_table) and `rt_acr_clo_*`, the value
 ;; slots rt_val_t and rt_val_empty_str, and the runtime data globals. Audited by name against src/xa_air_rt*.aln,
-;; src/xa_acr_runtime.aln and src/xa_comp_mod*.aln.
+;; src/acr/xa_acr_runtime.aln and src/xa_comp_mod*.aln.
 (def- xav-amir-rt-data-lbl-p (lbl) -> bool
   (if (not (and (stringp lbl) (fx>= (len lbl) 5) (string-eq-at lbl 0 "rt_")))
     nil
@@ -1185,7 +1185,7 @@
         (if (and (pairp ins) (fx= (car ins) 0)) (put m (xav-lbl-key (nth 1 ins)) t) m)))))
 
 ;; Explicit audited allow-list of strictly non-returning pure hardware/bounds fatal traps: every routine in this list
-;; tailcalls `rt_fatal_str` (`src/xa_air_rt_core.aln` / `src/xa_air_rt_w2_sb_iso.aln`), which unconditionally calls
+;; tailcalls `rt_fatal_str` (`src/air/rt/xa_air_rt_core.aln` / `src/air/rt/xa_air_rt_w2_sb_iso.aln`), which unconditionally calls
 ;; `exit_group(1)` (uncatchable) when `tc.sandbox == 0` and `act_catch == 0` (guaranteed in closed-world `--strict-unpriv`
 ;; no-TC dumps where `xav-amir-dump-no-tc-p` holds) and never resumes any caller on Tier-A unwinds either. Compact
 ;; unframed `push r12/r13` callers are gated strictly to closed-world no-TC dumps (`closed-fatal-ok`).

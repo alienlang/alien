@@ -69,24 +69,25 @@ Co-locating distrusting services in one address space is ONLY permitted once **a
 
 S1 fulfills the [`docs/alien-s.md`](../../alien-s.md) roadmap, lowers through `AIR-L` on **both x86-64 and AArch64**, and passes `xa-air-verify-mod-opts` (`noguard`, zero `val`/GC/caps).
 
-### 3.1 Phase S1 Specification (`src/xa_air_rt_expand.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_link.aln`, `src/xa_be_a64_abi.aln`)
+<a id="31-phase-s1-specification-srcxa_air_rt_expandaln-srcxa_air_rtaln-srcxa_air_rt_linkaln-srcxa_be_a64_abialn"></a>
+### 3.1 Phase S1 Specification (`src/air/rt/xa_air_rt_expand.aln`, `src/air/rt/xa_air_rt.aln`, `src/air/rt/xa_air_rt_link.aln`, `src/be/a64/xa_be_a64_abi.aln`)
 
 #### S1.1 Total 64-bit ALU Intrinsics & Hardware Prerequisites
 
-Seven total, non-trapping `i64` ops in `xa-air-rt-s-expr-type`, on existing `AIR-L` ops (`src/xa_air_rt.aln`):
+Seven total, non-trapping `i64` ops in `xa-air-rt-s-expr-type`, on existing `AIR-L` ops (`src/air/rt/xa_air_rt.aln`):
 - **ISR-safe (no FP/SIMD, no optional CPUID bits):** existing `(ctz x)` (`64` for `0`; `bsf` + zero check / `rbit` + `clz`) and new `(clz x)` (`64` for `0`; `bsr` + `cmove 127` + `xor 63` / `clz`; no `LZCNT`/`TZCNT`); `(bswap64 x)` -> `l.bswap` i64 (`bswap` / `rev`); `(bit-not x)` -> `(xor x -1)`; `(neg x)` -> wrapping `l.neg`; `(umulh a b)` / `(mulh a b)` -> high 64 bits of the unsigned/signed 64x64->128 product (`l.umulh` / `l.mulh`: `mul`/`imul` / `umulh`/`smulh`). Pairs are x86-64 / AArch64.
-- **Normal-context only:** `(popcnt x)` (`0..64`, `l.popcnt`): x86-64 `popcnt` (`op 69`, CPUID `ECX[23]` `POPCNT`); AArch64 (`src/xa_be_a64_isel_b.aln`) needs FP/SIMD via `v31` (`fmov`/`cnt.8b`/`addv.8b`); not ISR-safe without FP/SIMD save or a Phase S2 SWAR fallback.
+- **Normal-context only:** `(popcnt x)` (`0..64`, `l.popcnt`): x86-64 `popcnt` (`op 69`, CPUID `ECX[23]` `POPCNT`); AArch64 (`src/be/a64/xa_be_a64_isel_b.aln`) needs FP/SIMD via `v31` (`fmov`/`cnt.8b`/`addv.8b`); not ISR-safe without FP/SIMD save or a Phase S2 SWAR fallback.
 
 #### S1.2 Checked Multi-Width Little-Endian Slice Loads & Stores with BCE
 
-Generalize `xa-air-rt-s-check-mode` (`src/xa_air_rt_expand.aln`), `xa-air-rt-s-idx-specs` (`src/xa_air_rt.aln`) and the shaker (`src/xa_air_rt_link.aln:735`) to `w in {1, 2, 4, 8}`:
+Generalize `xa-air-rt-s-check-mode` (`src/air/rt/xa_air_rt_expand.aln`), `xa-air-rt-s-idx-specs` (`src/air/rt/xa_air_rt.aln`) and the shaker (`src/air/rt/xa_air_rt_link.aln:735`) to `w in {1, 2, 4, 8}`:
 - **Loads** (`(slice u8)` or `(slice u8 mut)`; check `len >= w`, `0 <= i <= len - w`): `(load-u16 s i)` (`0..65535`), `(load-u32 s i)` (`0..4294967295`) zero-extended; `(load-u64 s i)` (`i64` bit pattern). As `op 143` (`movsx-rm16`) sign-extends in `xa-be-x64-load-i16-safe`, `load-u16` emits `(zext i64 (load i16 ...))` (`0xFFFF` mask / `ldrh`), tested with `0x8000` (`32768`), `0xFFFF` (`65535`), and `0x80000000` / `0xFFFFFFFF` for `load-u32`, on both targets.
 - **Stores** (`(slice u8 mut)` only; rejected on `(slice u8)`): `(put! s i v)` `w=1` `0 <= v <= 255`; `(put-u16! s i v)` `w=2` `0 <= v <= 65535`; `(put-u32! s i v)` `w=4` `0 <= v <= 4294967295` (each traps `bounds` otherwise); `(put-u64! s i v)` `w=8` takes any `i64` bit pattern.
 - **Overflow-safe index guard rule** (`"sub8"` in `xa-air-rt-s-guards-loop` generalized to `("subk" len k)`, `k >= 2`):
   1. `has-end` (`mode` in `{"both", "end"}`) and `k > 1`: trap `bounds` if `len < k` (signed); `lim = len - k` (no wrap); trap `bounds` if `idx u> lim` (unsigned, also rejecting negative `idx`).
   2. `mode == "neg"`: trap `bounds` if `idx < 0`.
   3. `mode == "none"`: no index guards (value-range guard kept for `put!`/`put-u16!`/`put-u32!`).
-- **Hooks:** `xa-air-rt-s-flow-syms` / `xa-air-rt-s-rel-pass` seed BCE for `load-u16`, `load-u32`, `put-u16!`, `put-u32!`, `put-u64!`, `field-get`, `field-put!`; `xa-air-rt-raw-scan-body` (`src/xa_air_rt_link.aln:735`) retains `rt_prim_oob` for `xa-s-load-w`, `xa-s-put-w`, `xa-s-field-load`, `xa-s-field-put` (checked-only tree-shaking test).
+- **Hooks:** `xa-air-rt-s-flow-syms` / `xa-air-rt-s-rel-pass` seed BCE for `load-u16`, `load-u32`, `put-u16!`, `put-u32!`, `put-u64!`, `field-get`, `field-put!`; `xa-air-rt-raw-scan-body` (`src/air/rt/xa_air_rt_link.aln:735`) retains `rt_prim_oob` for `xa-s-load-w`, `xa-s-put-w`, `xa-s-field-load`, `xa-s-field-put` (checked-only tree-shaking test).
 
 #### S1.3 Plain-Data Fixed-Layout Structs over Normal-Memory Slices (`struct-layout`)
 
@@ -115,7 +116,7 @@ Fixed-layout records over normal-RAM/wire/IPC byte slices in a Typed Alien-S mod
 `def` leaves of one module (`xa-air-rt-s-expand-mod forms`) call each other via `(call-leaf callee arg...)`:
 - **Expansion checks:** `callee` is a `def` in the same module; names reject prefixes `rt_`, `_`, `xa_`, `m4b_`, `acr_`, `xfn_`, `main`, `alien_` and duplicates; exact arity/type (`i64` takes `i64`; `(slice u8)` accepts `(slice u8)` or `(slice u8 mut)`; `(slice u8 mut)` only `(slice u8 mut)`); **ABI register cap** `<= 6` flattened `i64` words per `def` (register-passed under x86-64 System V and AArch64 AAPCS64).
 - **Aliasing (caller-hygiene lint):** reject the same slice variable twice in one `call-leaf` when either parameter is `mut`; distinct external `(slice u8 mut)` arguments MAY overlap and no `noalias` is assumed or emitted. **DAG check:** reject direct/mutual recursion among `noguard` leaves (DFS), bounding stack depth.
-- **Lowering & `nogc`:** slice bindings carry `base` (`(list ptr len mut base)`), passed as `(base, len)`; `call-leaf` -> AIR `call.rt` via `xa-air-rt-emit1-attrs` with `(list (list "nogc" t))`, so `src/xa_be_a64_abi.aln:1668` sets `nogc-call-p = t` (`safepoint-p = nil`) with full caller-saved clobbers and ordinary `call` unchanged. Tests assert on both targets: `safepoint-p = nil`, `noguard`, zero `val` types and GC/caps effects.
+- **Lowering & `nogc`:** slice bindings carry `base` (`(list ptr len mut base)`), passed as `(base, len)`; `call-leaf` -> AIR `call.rt` via `xa-air-rt-emit1-attrs` with `(list (list "nogc" t))`, so `src/be/a64/xa_be_a64_abi.aln:1668` sets `nogc-call-p = t` (`safepoint-p = nil`) with full caller-saved clobbers and ordinary `call` unchanged. Tests assert on both targets: `safepoint-p = nil`, `noguard`, zero `val` types and GC/caps effects.
 
 ### 3.2 Phase S2 Status & Roadmap (Bare-Metal Enablement)
 
@@ -128,7 +129,7 @@ V1 closes two soundness gaps of `alien-ir-verify` ([`docs/internals.md`](../../i
 
 ### 4.1 V1.1 Jump-Table Ordered Slot Manifest & Index-Bounds Verification (`xjtbl_*`)
 
-- **Gap** (`src/xa_comp_mod_mprelude.aln:1863`): deduplicated `.data` targets lost `span`; no `0 <= unsigned(idx) < span` check before `(44 dst base idx)` + `(60 dst)`; metadata-less dumps fell back to all `xjta_*` arms. Opcodes below follow `src/xa_ir_asm.aln`.
+- **Gap** (`src/xa_comp_mod_mprelude.aln:1863`): deduplicated `.data` targets lost `span`; no `0 <= unsigned(idx) < span` check before `(44 dst base idx)` + `(60 dst)`; metadata-less dumps fell back to all `xjta_*` arms. Opcodes below follow `src/ir/xa_ir_asm.aln`.
   1. **Slot manifest:** `xa-dump-air-mir-extract-jtbls` emits `(jtbl-lbl slot_0 slot_1 ... slot_{K-1})` with **every** `.data` `op 47` (`quad-label`) slot in order (duplicates kept); `span = len(slots)`. The serializer (`xa-dump-air-mir-fns-loop`) and ELF assembler stay in the TCB until `.data` bytes are bound.
   2. **Fail closed:** every `xjtbl_*` dispatch in `xav-amir-block-succs` MUST have `has-jtbl-meta == t`, `span >= 1`; 5-element dumps without metadata are rejected.
   3. **`ubnds` in `fpm` keys `40..55`:** exclusive `0 <= unsigned(r) < U`, `U > 0`, at `40 + r` (`r in 0..15`) in `xav-amir-mk-st`, `xav-amir-st-merge` (`max(U1, U2)` if both edges bounded, else drop) and `xav-amir-st-eq-p`. Transfers:
@@ -142,13 +143,13 @@ V1 closes two soundness gaps of `alien-ir-verify` ([`docs/internals.md`](../../i
 
 - **Gap** (`tools/ir_verify/xa_irv_mir.aln:418`): a denylist (`xav-amir-internal-unwind-p` + `xav-amir-rt-data-lbl-p`) let MIR call `rt_pal_mmap`, `rt_pal_mprotect`, `rt_pal_read`, `rt_gc_run`, `rt_old_alloc`, `rt_w1s_*`, `rt_w2s_*`, `rt_w2p_*`, `rt_acr_reactor_*`, `rt_acr_slab_*`, `rt_acr_uring_*`, `rt_perm_*`, and call arguments were unchecked.
 - **Fix (`tools/ir_verify/xa_irv_mir_policy.aln`)**, allowlists on `call` (`op 9`), `jmp` (`op 7`/`8`), tail `jcc` (`op 5`/`6`):
-  - **Tier A (default):** ONLY audited `rt_*` emitted by `src/xa_air_lower*.aln`, `src/xa_be_x64*.aln`, `src/xa_acr_pass.aln` (plus `xav-trap-label-p`); rejects `rt_pal_*`, `rt_gc_run`, `rt_old_alloc`, `rt_perm_*`, `rt_w1s_*`, `rt_w2s_*`, `rt_w2p_*`, `rt_acr_reactor_*`, `rt_acr_slab_*`, `rt_acr_uring_*`, `rt_acr_ctx_*`, `rt_lib_*`, `rt_clone_thread`, etc.
+  - **Tier A (default):** ONLY audited `rt_*` emitted by `src/xa_air_lower*.aln`, `src/xa_be_x64*.aln`, `src/acr/xa_acr_pass.aln` (plus `xav-trap-label-p`); rejects `rt_pal_*`, `rt_gc_run`, `rt_old_alloc`, `rt_perm_*`, `rt_w1s_*`, `rt_w2s_*`, `rt_w2p_*`, `rt_acr_reactor_*`, `rt_acr_slab_*`, `rt_acr_uring_*`, `rt_acr_ctx_*`, `rt_lib_*`, `rt_clone_thread`, etc.
   - **Tier B (`--strict-unpriv`):** the `caps == 0` builtin set (`src/xa_comp_caps*.aln` / `xa-builtin-info` pure entries); rejects `rt_ffi_*`, `rt_fbip_ffi_*`, `rt_b_sys_fd_*_ptr`, `rt_b_xa_jit_*`, `rt_b_write_elf_raw`, `rt_b_mmap_file` and all `!io`, `!fs`, `!net`, `!exec`, `!actors`, `!ffi`, `!jit` calls.
   - Tier B also rejects `lea-rip` / `op 47` of effectful `rt_clo_*` (e.g. `rt_clo_write_file`, `rt_clo_sys_exec`, `rt_clo_ffi_*`), closing the `rt_call_clo`/`rt_b_apply`/`rt_b_funcall` bypass; an effectful closure passed in from outside the module needs inter-procedural typing.
   - Both tiers match the runtime emission tables with 0 false rejections in a corpus sweep (`tools/`, `tests/`, `lib/`, `examples/` at `-O1`, `-O2`, `air-m4b`).
 - **Argument provenance** on `op 9`, `op 7`/`8`, `op 5`/`6`, `call-r` (`op 59`), `jmp-r` (`op 60`):
   - Checked: SysV args (`rdi=7, rsi=6, rdx=2, rcx=1, r8=8, r9=9`) per helper mask (full `rdi..r9` for variadic/indirect), `r10` on `rt_call_clo`, `rt_call_clo_vec`, `rt_tail_guard`, `call-r`, `jmp-r`, and `rax` + `r11` on `rt_tail_guard`; `gs:[512..8704)` stores are covered by `xav-amir-escape-err` / `xav-amir-tc-escape-err` / `xav-amir-llbl-escape-err`.
-  - **TC pointers (`fpm` keys `16..31`):** forbidden except `rt_arena_unwind_to` (`src/xa_be_x64_term.aln:1547`; catch record in `rsi`, saved frame in `rdi`, matched by `tools/ir_verify/xa_irv_mir_step.aln:911`). **Local code labels (`fpm` key `36`):** always forbidden (incl. `r10`, `r11`, `rax` for `rt_tail_guard`).
+  - **TC pointers (`fpm` keys `16..31`):** forbidden except `rt_arena_unwind_to` (`src/be/x64/xa_be_x64_term.aln:1547`; catch record in `rsi`, saved frame in `rdi`, matched by `tools/ir_verify/xa_irv_mir_step.aln:911`). **Local code labels (`fpm` key `36`):** always forbidden (incl. `r10`, `r11`, `rax` for `rt_tail_guard`).
   - **Rip-relative labels (`fpm` key `37`):** forbidden except `rt_alloc_clo` function entry in `rdi` (`(fn_ptr, arity, nenv, self_val)`, `src/xa_air_rt_w1_sys.aln:135`) and `rt_tail_guard` `rt_b_apply`/`rt_b_funcall` or function entry in `r11`.
   - **Frame pointers (`fpm` keys `0..15`):** forbidden except `rt_arena_unwind_to` (`rdi`) and staged-array helpers with audited `(base_reg, count_reg)` (`src/xa_air_rt*.aln`, `src/xa_comp_mod_tramp.aln`): `rt_call_clo` (`base=rdx`, `count=rsi`; `rt_call_clo_vec` takes a tagged vector in `rsi`), `rt_b_vec` / `rt_b_list` / `rt_b_cat` (`base=rsi`, `count=rdi` or verified per-helper ABI), corpus-verified variadic builtins (NOT `rt_alloc_clo`).
   - There `base_reg` MUST be `rbp + off` with `off >= -8*(nslots+1)` and `off < -8`, and for a `ubnds`-proven count `N` the footprint `[off .. off + 8*N)` MUST lie below `-8` (never `[rbp-8..+inf)`); other dynamic `N` is disclosed open in `docs/internals.md`. Provenance is intra-procedural: heap/global reloads and user `xfn_*` crossings are Phase V2.
@@ -202,7 +203,7 @@ Measured status ([`bench/alien_os/README.md`](../../../bench/alien_os/README.md#
 ### 6.1 Modular File Plan (`max-waivers 0` in `tools/size_ratchet.sexp`)
 
 - **Design & Docs:** `docs/designs/os/alien-os-design.md`, `docs/alien-s.md`, `docs/internals.md` (synced `#L` links, zero em dashes, zero Meta strings).
-- **Typed Alien-S (S1)**, cap 3,000 LOC / 150 fn: `src/xa_air_rt_expand.aln` 839 -> ~1,250; `src/xa_air_rt.aln` 2,381 -> ~2,470; `src/xa_air_rt_link.aln` and `src/xa_be_a64_abi.aln` +~5 each.
+- **Typed Alien-S (S1)**, cap 3,000 LOC / 150 fn: `src/air/rt/xa_air_rt_expand.aln` 839 -> ~1,250; `src/air/rt/xa_air_rt.aln` 2,381 -> ~2,470; `src/air/rt/xa_air_rt_link.aln` and `src/be/a64/xa_be_a64_abi.aln` +~5 each.
 - **MIR Verifier (V1)**, cap 3,000 LOC / 150 fn: NEW `tools/ir_verify/xa_irv_mir_policy.aln`, `tools/ir_verify/xa_irv_tests_policy.aln` (<= 700 LOC each); hooks in `xa_irv_mir.aln`, `xa_irv_mir_step.aln`, `xa_irv_selftest.aln`, `src/xa_comp_mod_mprelude.aln`, `Makefile` (`IR_VERIFY_MODULES`).
 - **Native Alien-S OS Tests**, cap 3,000 / 2,000 LOC: `tests/alien_s_os_selftest.aln`, `tests/alien_s/run_alien_s_os_selftest.aln`, `tests/alien_s/alien_s_typed_selftest.aln` (x86-64 AND AArch64 `qemu-aarch64`).
 - **S1 Differential Fuzz**, cap 3,000 LOC: `tests/alien_s_s1_fuzz_test.aln`, `tests/run_alien_s_s1_fuzz.aln`, `tests/alien_s_s1_fuzz_ref.c`; o0/opt/fast-RA ELFs on both targets vs `gcc -O2` + `clang` ASan/UBSan.

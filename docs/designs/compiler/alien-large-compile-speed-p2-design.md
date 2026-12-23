@@ -1,7 +1,7 @@
 # Alien Large Cold `-O2` & Self-Compile Speed Design, Phase 2
 
 **Status:** Approved final (v6; unanimous 3-way adversarial review, `0C/0H/0M`; reviewed baseline commit `9638ddcd0a`).
-**Predecessor:** [`alien-large-compile-speed-design.md`](alien-large-compile-speed-design.md) (Phase 1: cold-wrapper marking, flat dense AIR-L tables via `src/xa_air_opt_dense.aln`, `xa-stage0-p`).
+**Predecessor:** [`alien-large-compile-speed-design.md`](alien-large-compile-speed-design.md) (Phase 1: cold-wrapper marking, flat dense AIR-L tables via `src/air/opt/xa_air_opt_dense.aln`, `xa-stage0-p`).
 **Attribution:** 100% clean-room pure-Alien (`.aln`); [`anthropics/rattle`](https://github.com/anthropics/rattle) (Apache-2.0) is only a published timing reference.
 **Scope:** Six general-purpose compiler, backend, and CLI lanes (`P2-A` through `P2-F`, 18 sub-lanes) closing **Gap 1, large cold `-O2`:** `compile_awfy_all14` (`bench/rattle/results.json`, 14 standalone AWFY binaries) and **Gap 2, `-O1` self-compile:** `stage2_self` (`compile.stage2_self.insns` in [`bench/perf_guard/budgets.json`](../../../bench/perf_guard/budgets.json)).
 
@@ -23,13 +23,13 @@ Provisional targets derive from the Section 7 model; binding close-out gates equ
 Pinned 1-core `perf record -e instructions:u --call-graph fp` (`alien-compiler`, `-O1`); sample totals (`57.1B` AWFY) and `perf stat` totals (`60.27B` AWFY) are never mixed.
 
 - **AWFY 14/14 cold `-O2`:** `10.65 s`, `60.27B` insns, `13.07 GB` alloc, `401` GCs; top 5 (Havlak `17.70B`, DeltaBlue `12.06B`, Richards `10.08B`, CD `9.71B`, Json `7.36B`) = `94.4%`; AIR-L passes `86.53%` of samples (`49.42B`).
-  - Inclusive: `xa-air-opt-l-fn-core` + `-light` `27.2%-34.7%`, `l-fn-post-ro` `15.31%`, `r10-post-mod` `10.85%`, `ipa-len-range` `9.61%`, `ptw-mod-pass` `6.54%` (excluded from lane `E`), dom-prop `9.46%`, `r3wg-rounds` `8.0%-8.8%`, CFG/RPO/idom `7.19%`; self time: string-keyed HAMT `31.2%-33.1%`, out-of-line `src/xa_air.aln` accessors `6.5%-7.9%`.
-- **`stage2_self` at `-O1`:** `89.50 s`, `364.88B` insns (Perf-Guard budget `307,616,506,987` uses a separate counting method); buckets per Section 7.3, incl. RA `fast-ra-p = nil` (`src/xa_comp_mod_m4b.aln:726`), `xa-be-x64-peephole-sv-ex2` `8.17%`, `src/xa_ir_asm.aln` label tables `4.0%`, `xa-gtyp-check-mod-lim-pair` `4.47%`.
+  - Inclusive: `xa-air-opt-l-fn-core` + `-light` `27.2%-34.7%`, `l-fn-post-ro` `15.31%`, `r10-post-mod` `10.85%`, `ipa-len-range` `9.61%`, `ptw-mod-pass` `6.54%` (excluded from lane `E`), dom-prop `9.46%`, `r3wg-rounds` `8.0%-8.8%`, CFG/RPO/idom `7.19%`; self time: string-keyed HAMT `31.2%-33.1%`, out-of-line `src/air/xa_air.aln` accessors `6.5%-7.9%`.
+- **`stage2_self` at `-O1`:** `89.50 s`, `364.88B` insns (Perf-Guard budget `307,616,506,987` uses a separate counting method); buckets per Section 7.3, incl. RA `fast-ra-p = nil` (`src/xa_comp_mod_m4b.aln:726`), `xa-be-x64-peephole-sv-ex2` `8.17%`, `src/ir/xa_ir_asm.aln` label tables `4.0%`, `xa-gtyp-check-mod-lim-pair` `4.47%`.
 
 ### 1.3 Verified Structural Facts Behind the Profile (at `3a54fb835e`)
 
 - Call sites: `xa-air-opt-l-fn-core` `135` (+ `17` `-light`), `xa-air-opt-rebuild-fn*` `473`, `xa-air-opt-blks-pri*` `126`, `(pmap-vec` `78`; accessors `xa-air-fn-blocks` `1,165`, `xa-air-fn-attrs` `563`, `xa-air-inst-op` `2,748`.
-- `air-fn` is an 11-cell list (`xa-air-mk-fn`, `src/xa_air.aln:167`) tested by `(pairp air-fn)` shape predicates (`xa-air-int-fn-raw-mv-p`, `xa-air-int-fn-v2-p`); `'air-fn` appears at `18` `src/`, `28` `tests/`, `30` `tools/` sites, with list-form fixtures in `tests/compiler/selftest/`, `tools/ir_verify/`.
+- `air-fn` is an 11-cell list (`xa-air-mk-fn`, `src/air/xa_air.aln:167`) tested by `(pairp air-fn)` shape predicates (`xa-air-int-fn-raw-mv-p`, `xa-air-int-fn-v2-p`); `'air-fn` appears at `18` `src/`, `28` `tests/`, `30` `tools/` sites, with list-form fixtures in `tests/compiler/selftest/`, `tools/ir_verify/`.
 - Mixed string/symbol opcodes are read via `xa-air-inst-op` (`1,726` of `2,748` wrapped in `str`), raw slot-2 `(vec-ref <x> 2)` (`1,392`), and `valtbl` slot-5 `(nth 5 ve)` (`46`, incl. `"param"`). SSA names (`l_<id>`, `xa-air-h2l-l-name`) are string-keyed; dom-prop/`len-sub` allocate `(cat "ref:" name)` / `(cat "lbv:" name)` (`24` forms in `5` files).
 - The `-O1` leaf inliner (`xa-air-m4b-o1-leaf-cands`, `src/xa_comp_mod_m4b.aln:2247`) misses accessors since `vec-ref`/`nth` are not trap-free.
 
@@ -46,7 +46,7 @@ Pinned 1-core `perf record -e instructions:u --call-graph fp` (`alien-compiler`,
 - **P2-I7 (general purpose):** zero benchmark special cases; `STRICT_IP_HITS = 0`. **P2-I8 (cross-target parity):** target-independent AIR lanes (`A`, `B`, `D`, `E`) apply identically to x86-64, AArch64, Wasm32; `C1`/`C2`/`C3` get AArch64 parity in Wave 4b.
 - **P2-I9 (self-hosting loop closure):** `stage2_self` is measured with the compiler built by the lanes themselves. **P2-I11 (`-Os` untouched):** all Class S lanes (`A2`, `A3`, `C2`, `D3`, `E3`) are disabled under `opt-size`.
 - **P2-I10 (unconditional GC-root R1 legalization):** every x86-64 tier runs `xa-air-l-r1w-fn-ex`, `xa-be-x64-sink-spilled-cpuhas-fn`, and `xa-be-x64-r1w-post-ra-fix` (`xa-be-x64-r1w-param-ra-fn`); AArch64 runs pre-RA `xa-air-l-r1w-fn-ex ... 'a64` ([`docs/air.md`](../../air.md)).
-- **P2-I12 (`wproof` proof boundary):** `xa-air-wproof-peer-drop` (`src/xa_air_fmt.aln:1666`) stays the mandatory leading step of every `l-fn-pre` entry (`xa-air-opt-l-fn-pre-ex-on`, `xa-air-opt-l-fn-pre-tier`), stripping unresolved peer `len-of`/`len-lin`/`shape`/`cert` claims.
+- **P2-I12 (`wproof` proof boundary):** `xa-air-wproof-peer-drop` (`src/air/xa_air_fmt.aln:1666`) stays the mandatory leading step of every `l-fn-pre` entry (`xa-air-opt-l-fn-pre-ex-on`, `xa-air-opt-l-fn-pre-tier`), stripping unresolved peer `len-of`/`len-lin`/`shape`/`cert` claims.
 
 ## 3. The Six Lanes
 
@@ -70,7 +70,7 @@ Pinned 1-core `perf record -e instructions:u --call-graph fp` (`alien-compiler`,
   - Phase 0 `[AIR-FN-IMMUTABLE]` bans `vec-set`/`vec-set!` on `air-fn` outside `src/xa_air_opt_fnctx.aln`; `xa-air-fnctx-verify` checks full rebuild equality under `--verify-ir`.
 - **B3. Dense replacements (Class X, two commits after `B2`):** pure Stage-0 `xa-air-dp-key (kind name)` packs canonical `l_<dec>` names into fixnum `(n << 5) | kind` (5-bit kind; `0 = ref:`, `1 = lbv:`), else `(cat prefix name)`; all `24` `ref:`/`lbv:` sites in `5` files switch in one commit (`~80` other prefixes, `valtbl`, `blkidx` stay string-keyed).
   - `xa-air-r3wg-scan-defs`, `xa-air-r4d3-all-defs`, `xa-air-r2hb-*`, `def-m`/`use-m` read lazy dense `def-blk`/`def-idx`/`nuse` (map fallback above Stage-0 cap `256` or dense cap `32,768`).
-- **Ownership & targets:** new `src/xa_air_opt_fnctx.aln` (`650-850` LOC) on Phase 1 `src/xa_air_opt_dense.aln` + `xa-stage0-p`. Provisional: `B1/B2` `30%-50%` of CFG/RPO/idom (`4B-7B` `stage2_self`), `B3` restated by caller family in Wave 0 (`11B-18B` upper bound).
+- **Ownership & targets:** new `src/xa_air_opt_fnctx.aln` (`650-850` LOC) on Phase 1 `src/air/opt/xa_air_opt_dense.aln` + `xa-stage0-p`. Provisional: `B1/B2` `30%-50%` of CFG/RPO/idom (`4B-7B` `stage2_self`), `B3` restated by caller family in Wave 0 (`11B-18B` upper bound).
 
 ### 3.3 Lane P2-C: `-O1` x86-64 Backend Profile
 
@@ -78,7 +78,7 @@ Pinned 1-core `perf record -e instructions:u --call-graph fp` (`alien-compiler`,
 - **C2. Lean `-O1` allocation & peephole tier (Class S, `-O1` only, off under `opt-size`):** admits acyclic (`no back edge`, excluding tail-recursive loops per [`docs/air.md`](../../air.md)), low-pressure functions; skips only presplit pre-scan/clone and remat retry; 3-stage peephole (`peep-run-ex`, `liveness-opt-r3`, `post-lv-br-clean`).
   - Runs `xa-air-ra-xc-mark-exit-calls` separately (re-running `xa-air-l-r1w-fn-ex` if changed); never skips bmi2/hoist/vsib fixes, R1 legalization, `xa-be-x64-sink-spilled-cpuhas-fn`, or `xa-be-x64-r1w-post-ra-fix-v` (explicit `repaired-p`). If cpuhas sink mutates or `repaired-p` is `t`, lean output is discarded for the full driver.
   - Wave 0 gate: drop `C2` if loop-free RA share after `C1` is `< 40%`, code-quality A/B exceeds `0.5%` AWFY slowdown, or any `runtime.*.insns` regresses.
-- **C3. Dense local label tables (`src/xa_ir_asm.aln`, Class X):** per-function `ltbl` and `tbla2` become flat `!i64-vec` (`alloc_len <= 256` fallback under `xa-stage0-p`); `gtbl` stays a module-wide map; duplicate-label error text verbatim.
+- **C3. Dense local label tables (`src/ir/xa_ir_asm.aln`, Class X):** per-function `ltbl` and `tbla2` become flat `!i64-vec` (`alloc_len <= 256` fallback under `xa-stage0-p`); `gtbl` stays a module-wide map; duplicate-label error text verbatim.
 - **Cross-target & ownership:** `C1` reaches AArch64 immediately; Wave 4b mirrors `C2`/`C3` (`xa-be-a64-ra-remat-nhr-ipra-pgo`, `src/xa_be_a64_{peep,asm_a,asm_b}.aln`). New `src/xa_be_x64_o1prof.aln` (`400-550` LOC). Provisional `stage2_self`: `C1` `7B-14B`, `C2` `11B-31B`, `C3` `7B-10B`.
 
 ### 3.4 Lane P2-D: Flat AIR Records, Interned Opcodes, Guarded `-O1` Accessor Inlining
@@ -125,12 +125,12 @@ Pinned 1-core `perf record -e instructions:u --call-graph fp` (`alien-compiler`,
 
 ### 4.2 Touched Files At or Near the 3,000-Line Cap (live counts at `3a54fb835e`)
 
-- **At `3,000` (net `<= 0` only, or split first):** `src/xa_air_opt_r6.aln`, `src/xa_air_opt_ipa.aln`, `src/xa_be_x64_opts_b.aln`, `src/xa_comp_mod_obj.aln` (Wave 4b), `tools/alien_cli/xa_cli_core.aln`.
-- **`2,990-2,999`:** `src/xa_air_opt_{r3,r5,ipa_ret,pwf,licm,b,vec_alias,r7,airl_b}.aln`, `src/xa_opt_notes.aln`, `src/xa_air_ra_live.aln`, `src/xa_air_opt.aln`, `src/xa_be_x64_isel_a2.aln`, `src/xa_comp_mod_m4b_b.aln`, `src/xa_comp_{sym,rec}.aln`. **Rule:** helpers live in each lane's new module; capped-file edits are call-site replacements only.
+- **At `3,000` (net `<= 0` only, or split first):** `src/air/opt/xa_air_opt_r6.aln`, `src/air/opt/xa_air_opt_ipa.aln`, `src/be/x64/xa_be_x64_opts_b.aln`, `src/xa_comp_mod_obj.aln` (Wave 4b), `tools/alien_cli/xa_cli_core.aln`.
+- **`2,990-2,999`:** `src/xa_air_opt_{r3,r5,ipa_ret,pwf,licm,b,vec_alias,r7,airl_b}.aln`, `src/comp/xa_opt_notes.aln`, `src/air/xa_air_ra_live.aln`, `src/air/opt/xa_air_opt.aln`, `src/be/x64/xa_be_x64_isel_a2.aln`, `src/xa_comp_mod_m4b_b.aln`, `src/xa_comp_{sym,rec}.aln`. **Rule:** helpers live in each lane's new module; capped-file edits are call-site replacements only.
 
 ### 4.3 Ownership, Handoffs, and Phase 1 Dependency
 
-- Parallel from day one: `A1`, `C1`, `C3` (after Phase 1 hook), `D1`, `F2`, `F3`, `F4`. Ordered: `A` before `E` on `xa_comp_rec`/`xa_opt_notes`; `B3` key switch before `E1` on `xa_air_opt_pwf`; `D1` before `B1` (`ctx` slot) and `D3`; Phase 1 Lane B (`src/xa_air_opt_dense.aln`, `xa-stage0-p`) before `B1`/`B2`/`B3`/`C3` (no fallback substrate).
+- Parallel from day one: `A1`, `C1`, `C3` (after Phase 1 hook), `D1`, `F2`, `F3`, `F4`. Ordered: `A` before `E` on `xa_comp_rec`/`xa_opt_notes`; `B3` key switch before `E1` on `xa_air_opt_pwf`; `D1` before `B1` (`ctx` slot) and `D3`; Phase 1 Lane B (`src/air/opt/xa_air_opt_dense.aln`, `xa-stage0-p`) before `B1`/`B2`/`B3`/`C3` (no fallback substrate).
 
 ### 4.4 Perf-Guard Size Projection and ROI (`P2-I2`)
 

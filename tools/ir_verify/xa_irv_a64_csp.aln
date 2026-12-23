@@ -1,7 +1,7 @@
 ;;; tools/ir_verify/xa_irv_a64_csp.aln -- AArch64 cold-safepoint evidence checks (W13-A shard).
 ;;;
 ;;; Every entry of an `xa-air-a64-mir-dump-v2` dump carries `(ev 1 (csp-v1 N PEND (imap ...) (def ...) (use) (calls ...)
-;;; (site ...) ...) [(tier2-v1 ...)])` (producer: xa-be-a64-csp-bind-ev, src/xa_be_a64_isel_b.aln). The evidence is a
+;;; (site ...) ...) [(tier2-v1 ...)])` (producer: xa-be-a64-csp-bind-ev, src/be/a64/xa_be_a64_isel_b.aln). The evidence is a
 ;;; claim, never proof: every record is checked against the entry's machine vector and the dump's AIR-L function.
 ;;;
 ;;;   - Frame (A-CSP-4): `N` and `PEND` are re-derived from the counted prologue regions. Prologue footprint stores are

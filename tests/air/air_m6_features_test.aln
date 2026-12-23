@@ -626,14 +626,18 @@
     ((equal (car xs) (car (cdr xs))) (dup-names (cdr xs) (if (and (pairp acc) (equal (car acc) (car xs))) acc (cons (car xs) acc))))
     (t (dup-names (cdr xs) acc))))
 
-;; Read the module list from the Makefile's `COMPILER_MODULES := $(addprefix src/xa_,...)` line.
+;; Read the module list from Makefile `COMPILER_MODULES := $(addprefix src/,...)` or `$(addprefix src/xa_,...)`.
 (def- compiler-modules (repo) (!fs-ro !try)
   (let ((hit (find-modules-line (s/split-lines (sh/read-file-or (sh/path-join repo "Makefile") "")))))
     (if (null hit)
       nil
-      (let* ((st (fx+ (s/index-of hit "src/xa_,") 8))
+      (let* ((i-xa (s/index-of hit "src/xa_,"))
+             (i-s (s/index-of hit "src/,"))
              (en (s/last-index-of hit ")")))
-        (map-src-xa (s/split-ws (sub hit st en)) nil)))))
+        (cond
+          ((fx>= i-xa 0) (map-src-pfx (s/split-ws (sub hit (fx+ i-xa 8) en)) "src/xa_" nil))
+          ((fx>= i-s 0) (map-src-pfx (s/split-ws (sub hit (fx+ i-s 5) en)) "src/" nil))
+          (t nil))))))
 
 ;; Find the `COMPILER_MODULES :=` line among Makefile lines.
 (def- find-modules-line (lines)
@@ -642,9 +646,9 @@
     ((s/starts-with (car lines) "COMPILER_MODULES :=") (car lines))
     (t (find-modules-line (cdr lines)))))
 
-;; Prefix each module suffix with `src/xa_`.
-(def- map-src-xa (xs acc)
-  (if (null xs) (reverse acc) (map-src-xa (cdr xs) (cons (cat "src/xa_" (car xs)) acc))))
+;; Prefix each module entry with `pfx`.
+(def- map-src-pfx (xs pfx acc)
+  (if (null xs) (reverse acc) (map-src-pfx (cdr xs) pfx (cons (cat pfx (car xs)) acc))))
 
 ;; Run section 5 checks on the shared private cache.
 (def- section-xao (ctx fail) (!io !fs !exec !try)

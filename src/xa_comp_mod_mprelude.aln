@@ -2222,7 +2222,7 @@
 
 ;; Optimize and lower an AIR-H module to AIR-L with inlining enabled (open-world default: excludes ACR/JIT/XAO/lib).
 (def xa-air-opt-compile-hmod (fast-p hmod) (xa-air-opt-compile-hmod-cw fast-p hmod nil nil))
-;; (`xa-air-opt-verify-hmod*` live in `src/xa_air_opt_b.aln`.)
+;; (`xa-air-opt-verify-hmod*` live in `src/air/opt/xa_air_opt_b.aln`.)
 
 ;; Find the last index `<= i` in `s` whose byte equals `ch`, returning `-1` if absent.
 (def- xa-str-last-byte (s ch i)

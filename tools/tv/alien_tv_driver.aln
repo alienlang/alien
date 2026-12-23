@@ -149,7 +149,7 @@
              (if (or (equal nm "") (fx= (byte nm 0) 58) (fx>= (s/index-of nm "/") 0)) nil
                (valid-only-syms-p (cdr xs)))))))))
 
-;; Strict `(import mod [:as alias] [:only (s1 ...)])` option-tail validator matching `src/xa_comp_mac_hygiene.aln`!
+;; Strict `(import mod [:as alias] [:only (s1 ...)])` option-tail validator matching `src/comp/xa_comp_mac_hygiene.aln`!
 (def- validate-import-opts ((opts any) (has-as bool) (has-only bool)) -> any
   (cond
     ((null opts) (cons t "ok"))
@@ -345,7 +345,7 @@
               (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
         (valid-lib-pfx-loop p (fx+ i 1) n) nil))))
 
-;; True when `--lib-prefix` matches `src/xa_ffi_abi.aln`: empty OR ASCII C identifier `[A-Za-z_][A-Za-z0-9_]*`.
+;; True when `--lib-prefix` matches `src/comp/xa_ffi_abi.aln`: empty OR ASCII C identifier `[A-Za-z_][A-Za-z0-9_]*`.
 (def- valid-lib-prefix-p ((p str)) -> bool
   (let ((n (len p)))
     (cond

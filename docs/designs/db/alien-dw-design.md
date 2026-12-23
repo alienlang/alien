@@ -63,7 +63,7 @@ AlienDW (`dw`) completes the four-pillar Alien stack (`AlienWeb -> AlienDB -> Al
 ## 6. Ecosystem Integration, SQL Subset & Resource Governor
 
 - **AlienDB zero-ETL & lossless CDC (`db_bridge.aln`, `db_cdc_actor.aln` ):** Vendored CRC32C keeps standalone `dw` decoupled from `db`. Lossless transaction-framed `(tx_id, seq)` CDC buffers per `tx_id`, writes supersession tombstones on `Put`, commits rows + delete vectors + `last_complete_tx_id` atomically, and executes a subscribe-first `(source_id, stream_incarnation, stream_start_tx_id)` replacement-baseline resync state
-  machine (`max_resync_retries = 8`, terminal `Err(DwErrSourceMismatch)` ). Uses landed `src/xa_air_rt_w1_fd.aln` `fd-*` syscalls.
+  machine (`max_resync_retries = 8`, terminal `Err(DwErrSourceMismatch)` ). Uses landed `src/air/rt/xa_air_rt_w1_fd.aln` `fd-*` syscalls.
 - **Alien-ML, AlienWeb, SQL & Governor:** Pure `ml_bridge.aln` + non-ACR `!ffi` `ml_ffi_bridge.aln`; ACR `server_alnr.aln` (`ALNR` v1 + `ABV1` `CREDIT` streaming); bounded standalone `sql_parser.aln` (`max_sql_bytes=65536`, `max_tokens=8192`, `max_ast_nodes=4096`, `max_ast_depth=64`, `max_exec_steps`, `max_query_mem_bytes`, `allow_cross_join=false`, `query_timeout_ms`, explicit injected `hash_seed`).
 
 ---

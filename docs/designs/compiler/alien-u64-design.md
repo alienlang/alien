@@ -12,7 +12,7 @@ Status: draft v3, under design review.
 - AIR-L already has raw untraced `i64` registers, every needed integer op (Section 3), rotate idiom recognition (`xa-air-rotl-match` -> 1-insn `ror` / `EXTR`), and widening multiply fusion (`xa-be-x64-try-mul-mulh` -> 1-insn `mul r64`).
 - **Option A (Selected): Pure `u64` Builtins Over Exact Integers (`int`) + AIR-H to AIR-L Raw `i64` SSA Unboxing**
   - **Zero new heap kinds, zero new AIR opcodes**: GC, `equal`, `=`, `str`, `format-sexp`, `parse-lisp`, `map`, `vec`, `alien-eval`, `alien-lean` are unchanged; 64-bit literals (`11400714819323198485`, `13787848793156543929`) already type-check as `int` (`i64 <: int`, no casts).
-  - **Raw `i64` vreg propagation**: AIR-H to AIR-L keeps `u64` results, 64-bit constants, `bytes-u64-at`, `bytes-i64-at`, `i64-vec-ref`, `f64->bits`, `let`/`if` joins, and loop-carried accumulators in raw untraced `i64` SSA vregs, materializing a `val` only on escape to a polymorphic `val` context (like `f64` box elision in `src/xa_air_lower_h2l_flow.aln`).
+  - **Raw `i64` vreg propagation**: AIR-H to AIR-L keeps `u64` results, 64-bit constants, `bytes-u64-at`, `bytes-i64-at`, `i64-vec-ref`, `f64->bits`, `let`/`if` joins, and loop-carried accumulators in raw untraced `i64` SSA vregs, materializing a `val` only on escape to a polymorphic `val` context (like `f64` box elision in `src/air/xa_air_lower_h2l_flow.aln`).
   - `+0` AIR-H/AIR-L opcodes (`207 -> 207`), `+1,427` net LOC (`+0.84%`), within the `<= +20%` cumulative AIR growth budget (Section 6.3).
 - **Option B (Rejected): New Boxed Heap Kind (`u64` tag-5 subtag) and Distinct Scalar Type**: a new `xa-air-kind-info` subtag, GC/equality/format/serialization/reader support, type and trait rules across 30+ modules (10 `alien-render` targets), casts, and literal suffixes, for zero extra loop speed (same raw `i64` vregs).
 
@@ -23,7 +23,7 @@ All 25 builtins are pure (`--caps none`), reserved in the builtin namespace (zer
 - Let `u(x) = x mod 2^64` in `[0, 2^64 - 1]`. Results are canonical `int` in `[0, 2^64 - 1]` (tag-0 fixnum when `< 2^60`, else canonical 2-limb positive BigInt) unless noted. Division and remainder trap `div0` (`Division by zero`) when `(b mod 2^64) == 0` (incl. `0`, `2^64`, `-2^64`).
 - **Coercion**: `(u64 x)` = `u(x)`; `(u64->i64 x)` reinterprets `u(x)` as signed two's-complement in `[-2^63, 2^63 - 1]` (zero-box `i64-vec-set` stores of full-range words).
 - **Wrapping arithmetic**: `(u64+ a b)` = `(u(a) + u(b)) mod 2^64` (`l.add`), `(u64- a b)` = `(u(a) - u(b)) mod 2^64` (`l.sub`), `(u64* a b)` = `(u(a) * u(b)) mod 2^64` (`l.mul`); `(u64-mulhi a b)` = `floor((u(a) * u(b)) / 2^64)` (`l.umulh`; fuses with adjacent `(u64* a b)` into one x86-64 `mul r64` via `xa-be-x64-try-mul-mulh`).
-- **Division**: `(u64-div a b)` = `floor(u(a) / u(b))` (`l.udiv`; `l.umulh` magic multiply for nonzero constant divisors, `src/xa_air_opt_airl_a.aln`); `(u64-rem a b)` = `u(a) mod u(b)` (`l.urem`); both trap `div0` if `u(b) == 0`.
+- **Division**: `(u64-div a b)` = `floor(u(a) / u(b))` (`l.udiv`; `l.umulh` magic multiply for nonzero constant divisors, `src/air/opt/xa_air_opt_airl_a.aln`); `(u64-rem a b)` = `u(a) mod u(b)` (`l.urem`); both trap `div0` if `u(b) == 0`.
 - **Carry/borrow (fixnum `i64` in `{0, 1}`)**: `(u64-add-carry a b)` = `1` iff `u(a) + u(b) >= 2^64` (`l.add.c` + `l.zext`); `(u64-sub-borrow a b)` = `1` iff `u(a) < u(b)` (`l.sub.c` + `l.zext`).
 - **Bitwise**: `(u64-and a b)`, `(u64-or a b)`, `(u64-xor a b)` (`l.and`, `l.or`, `l.xor`); `(u64-not a)` = `(~u(a)) mod 2^64` (`l.not`); `(u64-bswap a)` reverses the 8 bytes of `u(a)` (`l.bswap`).
 - **Shifts (count masked mod 64)**: `(u64-shl a k)` = `(u(a) << (u(k) mod 64)) mod 2^64` (`l.shl`); `(u64-shr a k)` = logical `floor(u(a) / 2^(u(k) mod 64))` (`l.shr`); `(u64-sar a k)` = arithmetic shift of signed 64-bit `a`, returned in `[0, 2^64 - 1]` (`l.sar`).
@@ -45,22 +45,22 @@ All 25 builtins are pure (`--caps none`), reserved in the builtin namespace (zer
   - **Mod-`2^64` / `[-2^63, 2^64 - 1]` consumers** (all 25 `u64` ops, `strbuf-push-u64!`, `i64-popcnt`, `i64-ctz`, `i64-clz`) accept both via `xa-word-u64-lookup`.
   - **`bits->f64` (requires `[0, 2^64 - 1]`)** accepts ONLY `'canon` (`xa-word-u64-lookup-canon`); `xa-word-u64-scan-elide` keeps `'signed` producers feeding it boxed so negatives raise `bits->f64 expects an integer from 0 to 18446744073709551615` identically on x86-64, AArch64, Wasm32, `alien-eval`, Lean 4.
   - **`i64-vec-set` (requires `[-2^63, 2^63 - 1]`)** accepts ONLY `'signed` (`xa-word-u64-lookup-signed`), keeping exact range errors on uncast `u64 >= 2^63`.
-- **`src/xa_comp_types.aln`**: `i64-vec-set` argument 2 widens from `i64` (61-bit fixnum) to `int` so `(i64-vec-set v i (u64->i64 x))` type-checks; values outside `[-2^63, 2^63 - 1]` still fail at runtime with `i64-vec` range errors.
-- **First-class closures**: `rt_b_u64_*` Alien-S v2 fallbacks (`src/xa_air_rt_w1_data.aln`) and on-demand `rt_clo_u64_*` descriptors (`src/xa_air_rt_link.aln`) support `(apply u64+ xs)`.
+- **`src/comp/xa_comp_types.aln`**: `i64-vec-set` argument 2 widens from `i64` (61-bit fixnum) to `int` so `(i64-vec-set v i (u64->i64 x))` type-checks; values outside `[-2^63, 2^63 - 1]` still fail at runtime with `i64-vec` range errors.
+- **First-class closures**: `rt_b_u64_*` Alien-S v2 fallbacks (`src/air/rt/xa_air_rt_w1_data.aln`) and on-demand `rt_clo_u64_*` descriptors (`src/air/rt/xa_air_rt_link.aln`) support `(apply u64+ xs)`.
 
 ## 4. AIR-H to AIR-L Legalization and Unboxing Architecture
 
-Analysis and lowering live in Section 5 of `src/xa_comp_word.aln`, hooked from `src/xa_air_lower_h2l.aln`, `src/xa_air_lower_h2l_flow.aln`, `src/xa_air_lower_h2l_ops.aln`, `src/xa_air_lower_tvec.aln`, `src/xa_air_lower_mod.aln`. Functions without `u64` calls skip both passes after one allocation-free linear pre-scan.
+Analysis and lowering live in Section 5 of `src/comp/xa_comp_word.aln`, hooked from `src/air/xa_air_lower_h2l.aln`, `src/air/xa_air_lower_h2l_flow.aln`, `src/air/xa_air_lower_h2l_ops.aln`, `src/air/xa_air_lower_tvec.aln`, `src/air/xa_air_lower_mod.aln`. Functions without `u64` calls skip both passes after one allocation-free linear pre-scan.
 
 ### 4.1 Closed-World Exact-Integer Guard Elision
 
-- `src/xa_air_lower.aln` / `src/xa_air_lower_mod.aln` add `"int"` to the closed-world lattice (`fix <: int`, `bigint <: int`, `int <: number`); `xa-word-u64-cw-rt-kind` reports `"int"` for `u64` arithmetic/bitwise/shift/rotate builtins, `bytes-u64-at`, `bytes-i64-at`, `f64->bits`, `bytes-xxh64`, `i64-vec-ref`.
+- `src/air/xa_air_lower.aln` / `src/air/xa_air_lower_mod.aln` add `"int"` to the closed-world lattice (`fix <: int`, `bigint <: int`, `int <: number`); `xa-word-u64-cw-rt-kind` reports `"int"` for `u64` arithmetic/bitwise/shift/rotate builtins, `bytes-u64-at`, `bytes-i64-at`, `f64->bits`, `bytes-xxh64`, `i64-vec-ref`.
 - Private `def-` helpers typed `(h int) -> int` (incl. pass-through `int` loop parameters, `passthru-loop` in `tests/regress/codegen/u64_alu_test.aln`) elide `(h.is fix || h.is bigint)` checks on call sites and back-edges; public `def` entry guards stay.
 
 ### 4.2 Compile-Time 64-Bit Constant Materialization
 
-- `xa-air-h2l-build-data-kinds` (`src/xa_air_lower_h2l.aln`) indexes each interned `"bigint"` datum's signed 64-bit value under `"$i:<label>"` and canonical flag under `"$u:<label>"`, so unboxed 64-bit constants become direct `(imm-i C)` operands (no BigInt load or tag check).
-- `xa-air-opt-l-hoist-imm64-fn` (`src/xa_air_opt_loop_bw.aln`, extended to `l.add`/`l.sub`/`l.xor` beside `l.mul`/`l.mulh`/`l.umulh`, up to 4 constants per natural loop) hoists loop-invariant 64-bit constants to preheader registers.
+- `xa-air-h2l-build-data-kinds` (`src/air/xa_air_lower_h2l.aln`) indexes each interned `"bigint"` datum's signed 64-bit value under `"$i:<label>"` and canonical flag under `"$u:<label>"`, so unboxed 64-bit constants become direct `(imm-i C)` operands (no BigInt load or tag check).
+- `xa-air-opt-l-hoist-imm64-fn` (`src/air/opt/xa_air_opt_loop_bw.aln`, extended to `l.add`/`l.sub`/`l.xor` beside `l.mul`/`l.mulh`/`l.umulh`, up to 4 constants per natural loop) hoists loop-invariant 64-bit constants to preheader registers.
 
 ### 4.3 Pass A: Gated One-Iteration Entry Peel (`xa-word-u64-peel-entry`)
 
@@ -86,7 +86,7 @@ Mirrors `xa-air-h2l-fp-select` over cold H2L state slots `12: u64-unbox-map` and
 ### 4.5 Multi-Target Backend Support
 
 - **x86-64 (`src/xa_be_x64*.aln`)** and **AArch64 (`src/xa_be_a64*.aln`)**: zero backend changes (existing ALU/`adds`/`subs`, `xa-be-x64-try-rotate` `ror r64, imm8` op 183, `xa-be-x64-try-mul-mulh`, `xa-be-a64-try-rotate` `ror-i64` = `EXTR`).
-- **WebAssembly (`src/xa_be_wasm_vec.aln`)**: `rt_w1d_u64_to_val` / `rt_b_u64*` join `has-big` tree-shaking discovery; a 25-line `xa-be-wasm-rotl-pair` peephole in `xa-be-wasm-push-alu` lowers `(l.or|l.xor|l.add (l.shl x k) (l.shr x (64-k)))` to `i64.rotl` (`0x89`).
+- **WebAssembly (`src/be/wasm/xa_be_wasm_vec.aln`)**: `rt_w1d_u64_to_val` / `rt_b_u64*` join `has-big` tree-shaking discovery; a 25-line `xa-be-wasm-rotl-pair` peephole in `xa-be-wasm-push-alu` lowers `(l.or|l.xor|l.add (l.shl x k) (l.shr x (64-k)))` to `i64.rotl` (`0x89`).
 
 ## 5. Safety Argument, Cross-Target Parity, and Formal Proof Plan
 
@@ -136,10 +136,10 @@ Mirrors `xa-air-h2l-fp-select` over cold H2L state slots `12: u64-unbox-map` and
 
 ### 6.3 Cumulative AIR Growth and Binary Size Audit (Baseline `aaba77f8`)
 
-- Via `git diff --numstat aaba77f8` / `git show aaba77f8:<file> | wc -l`: `src/xa_air.aln` opcodes `+0 / -0` (`207 -> 207`, `+0.00%`); `src/xa_air*.aln` `168,304` -> `168,492` (`+284 / -96`, net `+188`, `+0.11%`); `src/xa_comp_word.aln` `1,184` -> `2,423` (`+1,327 / -88`, net `+1,239`).
-- Combined `169,488` -> `170,915` (net `+1,427`, `+0.84%`, within `<= +20%`). Hand-authored `src/` net `+1,463` (`+1,654 / -191`), `tools/` net `+219` (`+230 / -11`), total `+1,884 / -202` (net `+1,682`); `src/xa_air_rt_x64_tmpl_data.aln` `+2,269 B` (`1` of `7` shards, `1,257,667 B`).
+- Via `git diff --numstat aaba77f8` / `git show aaba77f8:<file> | wc -l`: `src/air/xa_air.aln` opcodes `+0 / -0` (`207 -> 207`, `+0.00%`); `src/xa_air*.aln` `168,304` -> `168,492` (`+284 / -96`, net `+188`, `+0.11%`); `src/comp/xa_comp_word.aln` `1,184` -> `2,423` (`+1,327 / -88`, net `+1,239`).
+- Combined `169,488` -> `170,915` (net `+1,427`, `+0.84%`, within `<= +20%`). Hand-authored `src/` net `+1,463` (`+1,654 / -191`), `tools/` net `+219` (`+230 / -11`), total `+1,884 / -202` (net `+1,682`); `src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_data.aln` `+2,269 B` (`1` of `7` shards, `1,257,667 B`).
 - `-O2` binary delta (`(fx+ 1 2)` vs active `u64` loop): non-`u64` `+0 B`; x86-64 `90,232 B -> 106,912 B` (`+16.3 KiB`); AArch64 `75,464 B -> 89,296 B` (`+13.5 KiB`); Wasm32 `--wasm-strip` `34,075 B -> 36,539 B` (`+2.4 KiB`).
-- Ledger: `git diff --numstat aaba77f8 -- src/ tools/ ':!src/xa_compiler_all.aln' ':!src/xa_air_rt_x64_tmpl_data.aln'`.
+- Ledger: `git diff --numstat aaba77f8 -- src/ tools/ ':!src/xa_compiler_all.aln' ':!src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_data.aln'`.
 
 ## 7. Implementation Wave Plan, Process, and Mandatory OSS IP Hygiene Gate
 
@@ -155,5 +155,5 @@ Per [`docs/design-review.md`](../../design-review.md#2-the-panel-and-the-gate), 
   - Scanner scope: `HEAD` author/committer/message, `git diff origin/main..HEAD` (incl. generated templates), untracked `bench/u64/` and `tests/regress/` files, `bench/u64/results.json` kernel format `^[0-9]+\.[0-9]+\.[0-9]+$`, `bench/u64/README.md` provenance, local/absolute user paths, private hostnames/TLDs/RFC-1918 IPs, public URL/email domain allowlist, `OSS_HYGIENE_DENYLIST`.
 - **Wave 2 (Closing the Remaining `1.09x`-`2.32x` Gaps and Loop-Invariant Seeds)**:
   - `adc` fusion (Section 3.1) for C++20 `-O3` parity on 100M `mul128`; do not re-unbox loop-invariant `val` parameters (`z`) consumed only by mod-`2^64` ops; skip redundant self-passed guards on public `def` self-tail back-edges.
-  - Extend `xa-air-l-rcc` (`src/xa_air_lower_mod.aln`) so non-inlined `def-` helpers called only with canonical `u64` arguments pass and return raw `i64` GPRs.
+  - Extend `xa-air-l-rcc` (`src/air/xa_air_lower_mod.aln`) so non-inlined `def-` helpers called only with canonical `u64` arguments pass and return raw `i64` GPRs.
   - Loops whose only allocating call is a cold exit-block `rt_w1d_u64_to_val` may borrow `r12`/`r13` (`no-heap-regs`, removes `v4` spills in 4-lane `xxHash64`); migrate pure-Alien hashers and 128-bit modules to `u64`.
