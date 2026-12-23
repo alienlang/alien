@@ -1,0 +1,568 @@
+;;; Pure, zero-alloc, bounded O(n) Ogg RFC 3533 Page Framing, MSB-First
+;;; CRC-32 (`0x04C11DB7`), BOS/EOS/Sequence/Granule/Lacing Anti-CVE Checked
+;;; Codec & Canonical Single-Page Encoder
+;;; (`--caps none --strict-types`, ZERO imports, 100% tail-recursive, Wasm32
+;;; `--wasm-no-tail-call` safe).
+;;;
+;;; Error codes (-1..-12):
+;;;   -1  invalid args/bounds/flags/caps (`off`/`len` out of range, `flags`
+;;;       not in `0..15`, `max-pages` not in `1..65536`, `max-bytes` not in
+;;;       `1..MAX_FIXNUM`) or undersized `< 10`-slot `meta` (slots
+;;;       `0..len(meta)-1` cleared to `-1`),
+;;;   -2  capture pattern `"OggS"` (`0x4F 0x67 0x67 0x53`) missing or truncated
+;;;       page header (`< 27` B),
+;;;   -3  unsupported `stream_structure_version != 0`,
+;;;   -4  invalid `header_type_flag` (reserved bits `3..7` set),
+;;;   -5  truncated segment table or page payload (`27 + nseg + body_len > avail`),
+;;;   -6  page count or total stream bytes cap exceeded (`pages > max-pages`
+;;;       or `total_bytes > max-bytes`),
+;;;   -7  Ogg MSB-first unreflected CRC-32 (`0x04C11DB7`, init 0, final XOR 0,
+;;;       checksum bytes `22..25` zeroed) mismatch,
+;;;   -8  BOS/EOS/single-stream/continued structural violation (first page
+;;;       missing BOS, BOS+CONTINUED, non-first BOS under SINGLE-STREAM,
+;;;       CONTINUED on first page or under FORBID-CONTINUED, page after EOS
+;;;       under SINGLE-STREAM, missing EOS under REQUIRE-EOS, or serial change
+;;;       under SINGLE-STREAM),
+;;;   -9  page sequence number discontinuity under SINGLE-STREAM (`seqno !=
+;;;       expected_seqno`, starting at `0` on BOS), illegal continued-packet
+;;;       lacing transition (prev open != CONTINUED on nonempty page under
+;;;       SINGLE-STREAM, zero-segment CONTINUED page `nseg == 0 && (htype & 1) != 0`),
+;;;       or unfinished packet at EOS (`(htype & 4) != 0 && last255 == 1`, zero-
+;;;       segment EOS with open packet under SINGLE-STREAM, or stream ending
+;;;       with an open packet under REQUIRE-EOS, checked before missing-EOS `-8`),
+;;;  -10  RFC 3533 section 6 violation on a nonempty packet-less page
+;;;       (`nseg > 0 && pkts_done == 0 && granule != 0xFFFFFFFFFFFFFFFF`) or
+;;;       signed 64-bit granule position regression under SINGLE-STREAM
+;;;       (`granule != 0xFFFFFFFFFFFFFFFF` decreasing below previous non-`-1`),
+;;;  -11  trailing bytes after complete single-stream EOS when
+;;;       `OGG-FLAG-ALLOW-TRAILING` is clear,
+;;;  -12  encoder capacity or invalid page combination (`payload_len < 0` or
+;;;       `> 65025`, `BOS | CONTINUED`, `payload_len == 65025` with `EOS` or
+;;;       `granule != -1`, or `dst` too small; leaves `dst` untouched).
+;;;
+;;; Multi-stream note: without `OGG-FLAG-SINGLE-STREAM` (`4`), validation
+;;; enforces RFC 3533 per-page framing, Ogg CRC-32, and aggregate
+;;; `bos_count`/`eos_count`; per-serial lifecycle, sequence continuity, and
+;;; granule monotonicity apply strictly under `OGG-FLAG-SINGLE-STREAM`.
+;;;
+;;; Flags (`0..15`):
+;;;   1=OGG-FLAG-ALLOW-TRAILING, 2=OGG-FLAG-REQUIRE-EOS,
+;;;   4=OGG-FLAG-SINGLE-STREAM, 8=OGG-FLAG-FORBID-CONTINUED.
+;;;
+;;; Meta `!i64-vec` layout (length 10; all 10 slots overwritten on ok/err, and
+;;; undersized `< 10`-slot `meta` is cleared to all `-1` on error):
+;;;   [0]=end_off (`> 0` on ok, `< 0` error code on err), [1]=pages,
+;;;   [2]=packets, [3]=total_body_bytes, [4]=first_serial_u32, [5]=last_seqno,
+;;;   [6]=bos_count, [7]=eos_count, [8]=continued_pages, [9]=flags_seen.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module ogg_checked
+  (export OGG-FLAG-ALLOW-TRAILING OGG-FLAG-REQUIRE-EOS
+          OGG-FLAG-SINGLE-STREAM OGG-FLAG-FORBID-CONTINUED
+          ogg-flags-valid? ogg-has-magic?
+          ogg-crc32-step ogg-crc32-page
+          ogg-meta-new ogg-meta-rc
+          ogg-validate-into ogg-validate ogg-valid?
+          ogg-encode-page-size ogg-encode-page-check
+          ogg-encode-page-into ogg-encode-page
+          ogg-err-msg)
+
+  ;; 1. Flag Constants, Overflow-Free Bounds, Buffer Access & 10-Slot Metadata
+
+  ;; Allow trailing bytes after a complete stream EOS.
+  (def OGG-FLAG-ALLOW-TRAILING () -> i64 1)
+
+  ;; Require at least one EOS page (and `eos_count >= bos_count`).
+  (def OGG-FLAG-REQUIRE-EOS () -> i64 2)
+
+  ;; Enforce single logical bitstream (fixed serial, 0-based seqno, granule monotonic).
+  (def OGG-FLAG-SINGLE-STREAM () -> i64 4)
+
+  ;; Reject any page with `CONTINUED` (`header_type_flag & 1`) set.
+  (def OGG-FLAG-FORBID-CONTINUED () -> i64 8)
+
+  ;; Maximum signed 61-bit Alien fixnum (`2^60 - 1`).
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; True iff span `[pos, pos + k)` fits within `[0, n)` without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Read little-endian unsigned 32-bit integer at `buf[p..p+4)`.
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  ;; Write little-endian unsigned 32-bit integer `v` at `dst[wp..wp+4)`.
+  (def- put-le32 ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst wp (fxand v 255))
+          (+ wp 1) (fxand (fxshr v 8) 255))
+        (+ wp 2) (fxand (fxshr v 16) 255))
+      (+ wp 3) (fxand (fxshr v 24) 255)))
+
+  ;; True when `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
+  (def ogg-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (not (= (fxand flags bit) 0)))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer.
+  (def ogg-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `end_off` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def ogg-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Tail-recursive helper clearing slots `i..len(meta)-1` to `-1` for undersized `< 10`-slot `meta`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every slot of an undersized `meta` (`0..len(meta)-1`) to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. Pure Zero-Alloc Branchless Ogg MSB-First CRC-32 (`poly 0x04C11DB7`, init 0, xorout 0)
+
+  ;; Branchless 1-byte Ogg CRC-32 step using the exact 8-bit GF(2) MSB-first basis for `0x04C11DB7`.
+  (def ogg-crc32-step ((c i64) (b i64)) -> i64
+    (let* ((c32 (fxand c 4294967295))
+           (x (fxand (fxxor (fxshr c32 24) b) 255))
+           (m0 (fxand (fx- 0 (fxand x 1)) 79764919))
+           (m1 (fxand (fx- 0 (fxand (fxshr x 1) 1)) 159529838))
+           (m2 (fxand (fx- 0 (fxand (fxshr x 2) 1)) 319059676))
+           (m3 (fxand (fx- 0 (fxand (fxshr x 3) 1)) 638119352))
+           (m4 (fxand (fx- 0 (fxand (fxshr x 4) 1)) 1276238704))
+           (m5 (fxand (fx- 0 (fxand (fxshr x 5) 1)) 2552477408))
+           (m6 (fxand (fx- 0 (fxand (fxshr x 6) 1)) 881225847))
+           (m7 (fxand (fx- 0 (fxshr x 7)) 1762451694))
+           (t0 (fxxor (fxxor m0 m1) (fxxor m2 m3)))
+           (t1 (fxxor (fxxor m4 m5) (fxxor m6 m7))))
+      (fxxor (fx* (fxand c32 16777215) 256) (fxxor t0 t1))))
+
+  ;; Tail-recursive zero-alloc Ogg CRC-32 loop over `buf[i..end)`.
+  (def- crc32-range-loop ((buf &u8-vec) (i i64) (end i64) (c i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) c)
+      ((<= rem 0) c)
+      (t (crc32-range-loop buf (+ i 1) end (ogg-crc32-step c (get-u8 buf i)) (- rem 1)))))
+
+  ;; Compute exact Ogg MSB-first CRC-32 over `buf[pos..pos+page-len)` with bytes `22..25` zeroed,
+  ;; or `-1` on invalid span or `page-len < 27`.
+  (def ogg-crc32-page ((buf &u8-vec) (pos i64) (page-len i64)) -> i64
+    (if (or (not (check-span (u8-vec-len buf) pos page-len)) (< page-len 27))
+      -1
+      (let* ((c1 (crc32-range-loop buf pos (+ pos 22) 0 22))
+             (c2 (ogg-crc32-step
+                   (ogg-crc32-step
+                     (ogg-crc32-step (ogg-crc32-step c1 0) 0)
+                     0)
+                   0)))
+        (crc32-range-loop buf (+ pos 26) (+ pos page-len) c2 (- page-len 26)))))
+
+  ;; 3. Capture Pattern, Segment Table & Signed 64-Bit Granule Comparison
+
+  ;; True iff `buf[p..end)` has at least 4 bytes starting with `"OggS"` (`0x4F 0x67 0x67 0x53`).
+  (def- oggs-prefix-at? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (and (>= (- end p) 4)
+         (= (get-u8 buf p) 79)
+         (= (get-u8 buf (+ p 1)) 103)
+         (= (get-u8 buf (+ p 2)) 103)
+         (= (get-u8 buf (+ p 3)) 83)))
+
+  ;; True iff `buf[off..off+len)` is a valid span of `>= 27` bytes starting with `"OggS"`.
+  (def ogg-has-magic? ((buf &u8-vec) (off i64) (len i64)) -> bool
+    (if (or (not (check-span (u8-vec-len buf) off len)) (< len 27))
+      nil
+      (oggs-prefix-at? buf off (+ off len))))
+
+  ;; Scan `rem` lacing bytes from `buf[i..)` accumulating `(body_len << 9) | (pkts_done << 1) | last_is_255`.
+  (def- scan-lacing-loop ((buf &u8-vec) (i i64) (rem i64) (body i64)
+                          (pkts i64) (last255 i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (+ (+ (* body 512) (* pkts 2)) last255)
+      (let ((lv (get-u8 buf i)))
+        (scan-lacing-loop buf (+ i 1) (- rem 1) (+ body lv)
+                          (if (< lv 255) (+ pkts 1) pkts)
+                          (if (= lv 255) 1 0)))))
+
+  ;; Convert unsigned 32-bit `hi32` into signed 32-bit `[-2147483648, 2147483647]` (overflow-free).
+  (def- signed-hi32 ((hi i64)) -> i64
+    (if (>= hi 2147483648) (- hi 4294967296) hi))
+
+  ;; True iff 64-bit granule `(hi, lo)` equals the RFC 3533 unset sentinel `-1` (`0xFFFFFFFFFFFFFFFF`).
+  (def- granule-unset? ((hi i64) (lo i64)) -> bool
+    (and (= hi 4294967295) (= lo 4294967295)))
+
+  ;; True iff signed 64-bit `(a_hi, a_lo)` is strictly less than `(b_hi, b_lo)`.
+  (def- granule-lt? ((a-hi i64) (a-lo i64) (b-hi i64) (b-lo i64)) -> bool
+    (let ((sa (signed-hi32 a-hi))
+          (sb (signed-hi32 b-hi)))
+      (or (< sa sb) (and (= sa sb) (< a-lo b-lo)))))
+
+  ;; 4. Page-Level Structural Checks & Bounded Stream Validation Loop
+
+  ;; Validate per-page structural, sequence, lacing, and granule rules; returns `0` or `-8..-10`.
+  (def- check-page-rules ((flags i64) (pages i64) (htype i64) (nseg i64)
+                          (pkts-done i64) (last255 i64) (serial i64) (seqno i64)
+                          (first-serial i64) (st-bits i64)
+                          (ghi i64) (glo i64) (p-ghi i64) (p-glo i64)) -> i64
+    (let ((is-cont (not (= (fxand htype 1) 0)))
+          (is-bos (not (= (fxand htype 2) 0)))
+          (is-eos (not (= (fxand htype 4) 0)))
+          (single (flag-set? flags 4))
+          (forbid-cont (flag-set? flags 8))
+          (prev-open (not (= (fxand st-bits 8) 0)))
+          (has-gran (not (= (fxand st-bits 16) 0))))
+      (cond
+        ((and (= pages 0) (not is-bos)) -8)
+        ((and (= pages 0) is-cont) -8)
+        ((and is-bos is-cont) -8)
+        ((and is-cont forbid-cont) -8)
+        ((and (> pages 0) single is-bos) -8)
+        ((and (> pages 0) single (not (= serial first-serial))) -8)
+        ((and single (not (= seqno pages))) -9)
+        ((and (= nseg 0) is-cont) -9)
+        ((and is-eos (= last255 1)) -9)
+        ((and is-eos (= nseg 0) (> pages 0) single prev-open) -9)
+        ((and (> pages 0) single (not prev-open) is-cont) -9)
+        ((and (> pages 0) single prev-open (> nseg 0) (not is-cont)) -9)
+        ((and (> nseg 0) (= pkts-done 0) (not (granule-unset? ghi glo))) -10)
+        ((and single has-gran (not (granule-unset? ghi glo))
+              (granule-lt? ghi glo p-ghi p-glo)) -10)
+        (t 0))))
+
+  ;; Finalize stream when no more pages are parsed at offset `p` (`<= end`).
+  (def- finish-stream ((flags i64) (p i64) (pages i64) (packets i64) (total-body i64)
+                       (first-serial i64) (last-seqno i64) (bos-cnt i64) (eos-cnt i64)
+                       (cont-cnt i64) (st-bits i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((and (flag-set? flags 2) (not (= (fxand st-bits 8) 0)))
+       (meta-fail meta -9))
+      ((and (flag-set? flags 2) (or (<= eos-cnt 0) (< eos-cnt bos-cnt)))
+       (meta-fail meta -8))
+      (t
+       (meta-write meta p pages packets total-body first-serial last-seqno
+                   bos-cnt eos-cnt cont-cnt (fxand st-bits 7)))))
+
+  ;; Validate one Ogg page at `buf[p..end)`. Returns negative error code `-2..-10` on failure,
+  ;; or packed `(page_len << 9) | (pkts_done << 1) | last_is_255` (`> 0`) on success.
+  (def- validate-one-page ((buf &u8-vec) (p i64) (end i64) (flags i64)
+                           (max-pages i64) (max-bytes i64)
+                           (pages i64) (total-bytes i64)
+                           (first-serial i64)
+                           (st-bits i64) (p-ghi i64) (p-glo i64)) -> i64
+    (let ((avail (- end p)))
+      (cond
+        ((or (< avail 27) (not (oggs-prefix-at? buf p end))) -2)
+        ((not (= (get-u8 buf (+ p 4)) 0)) -3)
+        (t
+         (let ((htype (get-u8 buf (+ p 5)))
+               (nseg (get-u8 buf (+ p 26))))
+           (cond
+             ((not (= (fxand htype 248) 0)) -4)
+             ((or (< nseg 0) (> (+ 27 nseg) avail)) -5)
+             (t
+              (let* ((linfo (scan-lacing-loop buf (+ p 27) nseg 0 0 0))
+                     (body-len (fxshr linfo 9))
+                     (pkts-done (fxand (fxshr linfo 1) 255))
+                     (last255 (fxand linfo 1))
+                     (page-len (+ (+ 27 nseg) body-len)))
+                (cond
+                  ((> page-len avail) -5)
+                  ((>= pages max-pages) -6)
+                  ((> page-len (- max-bytes total-bytes)) -6)
+                  ((not (= (ogg-crc32-page buf p page-len) (get-le32 buf (+ p 22)))) -7)
+                  (t
+                   (let* ((glo (get-le32 buf (+ p 6)))
+                          (ghi (get-le32 buf (+ p 10)))
+                          (serial (get-le32 buf (+ p 14)))
+                          (seqno (get-le32 buf (+ p 18)))
+                          (rc (check-page-rules flags pages htype nseg pkts-done last255
+                                                serial seqno first-serial st-bits
+                                                ghi glo p-ghi p-glo)))
+                     (if (< rc 0)
+                       rc
+                       (+ (+ (* page-len 512) (* pkts-done 2)) last255)))))))))))))
+
+  ;; Return `1` iff `(x & mask) == mask`, else `0`.
+  (def- bit-one ((x i64) (mask i64)) -> i64
+    (if (= (fxand x mask) mask) 1 0))
+
+  ;; Choose `a` if `c` is true, else `b`.
+  (def- pick-i64 ((c bool) (a i64) (b i64)) -> i64
+    (if c a b))
+
+  ;; Update packed loop state bits (`flags_seen | prev_open | has_gran`),
+  ;; preserving `prev_open` across zero-segment (`nseg == 0`) pages.
+  (def- next-st-bits ((st-bits i64) (htype i64) (nseg i64) (last255 i64) (unset bool)) -> i64
+    (let* ((nhas (if unset (fxand st-bits 16) 16))
+           (new-open (if (= last255 1) 8 0))
+           (nopen (if (= nseg 0) (fxand st-bits 8) new-open)))
+      (fxor (fxor (fxand st-bits 7) htype) (fxor nopen nhas))))
+
+  ;; Check loop stop condition before parsing the next page:
+  ;; returns `1` to finish cleanly, `-8`/`-11` to fail, or `0` to continue.
+  (def- loop-stop-rc ((buf &u8-vec) (p i64) (end i64) (flags i64)
+                      (pages i64) (eos-cnt i64)) -> i64
+    (cond
+      ((<= pages 0) 0)
+      ((= p end) 1)
+      ((and (flag-set? flags 4) (> eos-cnt 0))
+       (cond
+         ((flag-set? flags 1) 1)
+         ((oggs-prefix-at? buf p end) -8)
+         (t -11)))
+      ((and (flag-set? flags 1) (> eos-cnt 0) (not (oggs-prefix-at? buf p end))) 1)
+      (t 0)))
+
+  ;; Tail-recursive bounded Ogg stream page validation loop over `buf[p..end)`.
+  (def- validate-pages-loop ((buf &u8-vec) (off i64) (p i64) (end i64) (flags i64)
+                             (max-pages i64) (max-bytes i64)
+                             (pages i64) (packets i64) (total-body i64)
+                             (first-serial i64) (last-seqno i64)
+                             (bos-cnt i64) (eos-cnt i64) (cont-cnt i64)
+                             (st-bits i64) (p-ghi i64) (p-glo i64)
+                             (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((stop (loop-stop-rc buf p end flags pages eos-cnt)))
+      (cond
+        ((> stop 0)
+         (finish-stream flags p pages packets total-body first-serial last-seqno
+                        bos-cnt eos-cnt cont-cnt st-bits meta))
+        ((< stop 0) (meta-fail meta stop))
+        ((<= rem 0) (meta-fail meta -6))
+        (t
+         (let ((r (validate-one-page buf p end flags max-pages max-bytes
+                                     pages (- p off) first-serial
+                                     st-bits p-ghi p-glo)))
+           (if (< r 0)
+             (meta-fail meta r)
+             (let* ((page-len (fxshr r 9))
+                    (pkts-done (fxand (fxshr r 1) 255))
+                    (last255 (fxand r 1))
+                    (htype (get-u8 buf (+ p 5)))
+                    (nseg (get-u8 buf (+ p 26)))
+                    (body-len (- (- page-len 27) nseg))
+                    (glo (get-le32 buf (+ p 6)))
+                    (ghi (get-le32 buf (+ p 10)))
+                    (serial (get-le32 buf (+ p 14)))
+                    (seqno (get-le32 buf (+ p 18)))
+                    (unset (granule-unset? ghi glo)))
+               (validate-pages-loop
+                 buf off (+ p page-len) end flags max-pages max-bytes
+                 (+ pages 1) (+ packets pkts-done) (+ total-body body-len)
+                 (pick-i64 (= pages 0) serial first-serial) seqno
+                 (+ bos-cnt (bit-one htype 2))
+                 (+ eos-cnt (bit-one htype 4))
+                 (+ cont-cnt (bit-one htype 1))
+                 (next-st-bits st-bits htype nseg last255 unset)
+                 (pick-i64 unset p-ghi ghi)
+                 (pick-i64 unset p-glo glo)
+                 meta (- rem 1)))))))))
+
+  ;; Zero-alloc Ogg RFC 3533 stream validator writing all 10 slots of `meta`.
+  ;; Undersized `< 10`-slot `meta` has slots `0..len(meta)-1` cleared to `-1`.
+  (def ogg-validate-into ((buf &u8-vec) (off i64) (len i64) (flags i64)
+                          (max-pages i64) (max-bytes i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-span (u8-vec-len buf) off len))
+           (not (ogg-flags-valid? flags))
+           (< max-pages 1) (> max-pages 65536)
+           (< max-bytes 1) (> max-bytes (max-fixnum)))
+       (meta-fail meta -1))
+      (t
+       (validate-pages-loop buf off off (+ off len) flags max-pages max-bytes
+                            0 0 0 0 0 0 0 0 0 0 0 meta (+ max-pages 1)))))
+
+  ;; Convenience Ogg stream validator returning `end_off > 0` or exact error `-1..-11`.
+  (def ogg-validate ((buf &u8-vec) (off i64) (len i64) (flags i64)
+                     (max-pages i64) (max-bytes i64)) -> i64
+    (ogg-meta-rc
+      (ogg-validate-into buf off len flags max-pages max-bytes (ogg-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[off..off+len)` passes Ogg validation.
+  (def ogg-valid? ((buf &u8-vec) (off i64) (len i64) (flags i64)
+                   (max-pages i64) (max-bytes i64)) -> bool
+    (> (ogg-validate buf off len flags max-pages max-bytes) 0))
+
+  ;; 5. Canonical RFC 3533 Single-Page Encoder & Error Diagnostics
+
+  ;; Exact encoded byte length of a canonical single Ogg page carrying `payload-len` bytes
+  ;; (`0..65025`), or `-12` if `payload-len` is out of range.
+  (def ogg-encode-page-size ((payload-len i64)) -> i64
+    (if (or (< payload-len 0) (> payload-len 65025))
+      -12
+      (let ((nseg (if (= payload-len 65025) 255 (+ (/ payload-len 255) 1))))
+        (+ (+ 27 nseg) payload-len))))
+
+  ;; Validate encoder arguments and `dst[wp..dst-len)` capacity BEFORE writing any bytes.
+  ;; Returns `out_len > 0` on success, `-1` on invalid header/bounds args, or `-12` on invalid
+  ;; `payload-len` (`< 0` or `> 65025`), `BOS | CONTINUED`, `65025` with `EOS` or `granule != -1`,
+  ;; or undersized `dst`.
+  (def ogg-encode-page-check ((htype i64) (gran-lo i64) (gran-hi i64)
+                              (serial i64) (seqno i64)
+                              (src-len i64) (src-off i64) (payload-len i64)
+                              (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (< payload-len 0) (> payload-len 65025)) -12)
+      ((or (< htype 0) (> htype 7)
+           (< gran-lo 0) (> gran-lo 4294967295)
+           (< gran-hi 0) (> gran-hi 4294967295)
+           (< serial 0) (> serial 4294967295)
+           (< seqno 0) (> seqno 4294967295)
+           (not (check-span src-len src-off payload-len))
+           (< dst-len 0) (< wp 0) (> wp dst-len))
+       -1)
+      ((= (fxand htype 3) 3) -12)
+      ((and (= payload-len 65025)
+            (or (not (= (fxand htype 4) 0))
+                (not (granule-unset? gran-hi gran-lo))))
+       -12)
+      (t
+       (let ((sz (ogg-encode-page-size payload-len)))
+         (if (< (- dst-len wp) sz) -12 sz)))))
+
+  ;; Write `rem` full `255` lacing bytes into `dst[wp..wp+rem)`.
+  (def- write-lace255-loop ((dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (write-lace255-loop (put-u8 dst wp 255) (+ wp 1) (- rem 1))))
+
+  ;; Copy `rem` payload bytes from `src[sp..sp+rem)` into `dst[wp..wp+rem)`.
+  (def- copy-payload-loop ((src &u8-vec) (sp i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-payload-loop src (+ sp 1) (put-u8 dst wp (get-u8 src sp)) (+ wp 1) (- rem 1))))
+
+  ;; Zero-alloc canonical RFC 3533 single-page encoder writing into `dst[wp..wp+out_len)`.
+  ;; Leaves `dst` completely untouched on `-1` or `-12`.
+  (def ogg-encode-page-into ((htype i64) (gran-lo i64) (gran-hi i64)
+                             (serial i64) (seqno i64)
+                             (payload &u8-vec) (src-off i64) (payload-len i64)
+                             (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((out-len (ogg-encode-page-check htype gran-lo gran-hi serial seqno
+                                          (u8-vec-len payload) src-off payload-len
+                                          (u8-vec-len dst) wp)))
+      (if (or (< out-len 0) (< payload-len 0) (> payload-len 65025))
+        dst
+        (let* ((full (/ payload-len 255))
+               (nseg (if (= payload-len 65025) 255 (+ full 1)))
+               ((d0 !u8-vec)
+                (put-u8
+                  (put-u8
+                    (put-u8
+                      (put-u8 (put-u8 (put-u8 dst wp 79) (+ wp 1) 103) (+ wp 2) 103)
+                      (+ wp 3) 83)
+                    (+ wp 4) 0)
+                  (+ wp 5) htype))
+               ((d1 !u8-vec)
+                (put-u8
+                  (put-le32
+                    (put-le32
+                      (put-le32
+                        (put-le32 (put-le32 d0 (+ wp 6) gran-lo) (+ wp 10) gran-hi)
+                        (+ wp 14) serial)
+                      (+ wp 18) seqno)
+                    (+ wp 22) 0)
+                  (+ wp 26) nseg))
+               ((d2 !u8-vec) (write-lace255-loop d1 (+ wp 27) full))
+               ((d3 !u8-vec)
+                (if (= payload-len 65025)
+                  d2
+                  (put-u8 d2 (+ (+ wp 27) full) (mod payload-len 255))))
+               ((d4 !u8-vec)
+                (copy-payload-loop payload src-off d3 (+ (+ wp 27) nseg) payload-len))
+               (crc (ogg-crc32-page d4 wp out-len)))
+          (put-le32 d4 (+ wp 22) crc)))))
+
+  ;; Allocating convenience wrapper encoding a full `payload` into a fresh canonical Ogg page
+  ;; (returns an empty `u8-vec` on invalid args or `len(payload) > 65025`).
+  (def ogg-encode-page ((htype i64) (gran-lo i64) (gran-hi i64)
+                        (serial i64) (seqno i64) (payload &u8-vec)) -> u8-vec
+    (let* ((plen (u8-vec-len payload))
+           (sz (ogg-encode-page-check htype gran-lo gran-hi serial seqno
+                                      plen 0 plen (ogg-encode-page-size plen) 0)))
+      (if (or (< sz 0) (> sz 65307))
+        (u8-vec-make 0 0)
+        (ogg-encode-page-into htype gran-lo gran-hi serial seqno
+                              payload 0 plen (u8-vec-make sz 0) 0))))
+
+  ;; Human-readable diagnostic message for Ogg checked-codec error codes `-1..-12`.
+  (def ogg-err-msg ((r i64)) -> str
+    (case r
+      (-1 "ogg: bad args, bounds, flags, caps, or undersized meta")
+      (-2 "ogg: missing OggS capture pattern or truncated page header (< 27 B)")
+      (-3 "ogg: unsupported stream_structure_version != 0")
+      (-4 "ogg: invalid header_type_flag (reserved bits 3..7 set)")
+      (-5 "ogg: truncated segment table or page payload")
+      (-6 "ogg: page count or total stream bytes cap exceeded")
+      (-7 "ogg: Ogg MSB-first CRC-32 checksum mismatch")
+      (-8 "ogg: BOS/EOS/single-stream/continued structural violation")
+      (-9 "ogg: sequence discontinuity, illegal lacing/continuation, or open packet at EOS")
+      (-10 "ogg: granule position regression or nonempty packet-less non-(-1) granule")
+      (-11 "ogg: trailing bytes after complete single-stream EOS")
+      (-12 "ogg: invalid encoder payload/flags/granule combination or destination buffer too small")
+      (else "ogg: malformed"))))
