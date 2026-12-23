@@ -1,0 +1,1041 @@
+;;; ext/ml/kernels/rt_daemon_leaves_wire.aln -- Freestanding Typed Alien-S leaves for ext/ml/alien_ml_rt.c:
+;;;   Wire framing, control-byte sanitization, whitespace tokenization, V1 header parsing, CSV i64 parsing,
+;;;   hex codecs, 36-bucket host pool sizing, recv-buffer line scanning, CLI flags, and compact reply formatters.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared fixed-width flat struct layouts (pinned with _Static_assert in ext/ml/alien_ml_rt.c).
+(def xa-w7w-layout-src ()
+  '(
+    ;; Parsed V1 protocol 3-token header summary (56 bytes).
+    ;; flags: bit0=is_v1, bit1=req_id_ok, bit2=hybrid_tbe_keep, bit3=is_shm, bit4=is_shutdown, bit5=is_dl.
+    (struct-layout W7Header3
+      (t0_off   i64)
+      (t1_off   i64)
+      (t2_off   i64)
+      (t2_len   i64)
+      (rest_off i64)
+      (req_id   u64)
+      (flags    i64))
+
+    ;; Output of w7rt_scan_recv_line (16 bytes).
+    ;; status: 0=need_more, 1=clean, 2=has_nul, 3=has_cr.
+    (struct-layout W7ScanLineOut
+      (nl_pos i64)
+      (status i64))))
+
+;; Shared internal (def-) slice guards, integer formatters, and ASCII helpers.
+(def xa-w7w-util-src ()
+  '(
+    ;; Returns 1 iff slice has negative length or non-empty NULL base pointer.
+    (def- w7w_bad_sl ((s (slice u8))) -> i64
+      (if (or (< (len s) 0) (and (> (len s) 0) (slice-null? s))) (return 1))
+      (return 0))
+
+    ;; Appends n (0..8) low little-endian ASCII bytes from w into dst[pos..); returns new pos or -1 on overflow.
+    (def- w7w_put_bytes ((dst (slice u8 mut)) (pos i64) (w i64) (n i64)) -> i64
+      (if (or (< pos 0) (< n 0) (> n 8) (> (+ pos n) (len dst))) (return -1))
+      (let ((i i64 0) (cur i64 w))
+        (while (< i n)
+          (put! dst (+ pos i) (bit-and cur 255))
+          (set! cur (shr cur 8))
+          (set! i (+ i 1))))
+      (return (+ pos n)))
+
+    ;; Formats unsigned 64-bit v in decimal at dst[pos..); requires >= 20 bytes remaining. Returns new pos or -1.
+    (def- w7w_fmt_u64_at ((dst (slice u8 mut)) (pos i64) (v i64)) -> i64
+      (if (or (< pos 0) (> (+ pos 20) (len dst))) (return -1))
+      (let ((cur i64 v) (cnt i64 0))
+        (while (= 1 1)
+          (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
+                 (r i64 (- cur (* q 10))))
+            (put! dst (+ pos cnt) (+ 48 r))
+            (set! cnt (+ cnt 1))
+            (set! cur q)
+            (if (= cur 0) (break))))
+        (let ((lo i64 0) (hi i64 (- cnt 1)))
+          (while (< lo hi)
+            (let ((a i64 (at dst (+ pos lo))) (b i64 (at dst (+ pos hi))))
+              (put! dst (+ pos lo) b)
+              (put! dst (+ pos hi) a))
+            (set! lo (+ lo 1))
+            (set! hi (- hi 1))))
+        (return (+ pos cnt))))
+
+    ;; Formats signed 64-bit v in decimal at dst[pos..); handles INT64_MIN safely. Returns new pos or -1.
+    (def- w7w_fmt_i64_at ((dst (slice u8 mut)) (pos i64) (v i64)) -> i64
+      (if (or (< pos 0) (> (+ pos 21) (len dst))) (return -1))
+      (if (< v 0)
+        (progn
+          (put! dst pos 45)
+          (return (call-leaf w7w_fmt_u64_at dst (+ pos 1) (- 0 v)))))
+      (return (call-leaf w7w_fmt_u64_at dst pos v)))
+
+    ;; Appends sanitized bytes from src[0..len(src)) into dst[pos..cap), mapping <0x20 or 0x7f to '?'.
+    (def- w7w_append_clean_cap ((dst (slice u8 mut)) (pos i64) (cap i64) (src (slice u8))) -> i64
+      (let ((i i64 0) (n i64 (len src)) (p i64 pos))
+        (while (and (< i n) (< (+ p 1) cap))
+          (let ((c i64 (at src i)))
+            (if (= c 0) (break))
+            (put! dst p (if (or (< c 32) (= c 127)) 63 c))
+            (set! p (+ p 1)))
+          (set! i (+ i 1)))
+        (return p)))
+
+    ;; Parses strict unsigned 64-bit decimal in s[off..off+n) into out[out_off..out_off+8); returns 1 ok / 0 fail.
+    (def- w7w_parse_u64_span ((s (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (out_off i64)) -> i64
+      (if (or (< off 0) (<= n 0) (> (+ off n) (len s)) (< out_off 0) (> (+ out_off 8) (len out))) (return 0))
+      (let ((i i64 0) (v i64 0))
+        (while (< i n)
+          (let ((d i64 (- (at s (+ off i)) 48)))
+            (if (or (< d 0) (> d 9)) (return 0))
+            (if (or (u> v 1844674407370955161)
+                    (and (= v 1844674407370955161) (> d 5)))
+              (return 0))
+            (set! v (+ (* v 10) d)))
+          (set! i (+ i 1)))
+        (put-u64! out out_off v)
+        (return 1)))
+
+    ;; Appends RtDtype name ("f32".."u8", else "unknown") at dst[pos..); returns new pos or -1.
+    (def- w7w_put_dtype ((dst (slice u8 mut)) (pos i64) (dt i64)) -> i64
+      (if (= dt 0) (return (call-leaf w7w_put_bytes dst pos 3289958 3)))
+      (if (= dt 1) (return (call-leaf w7w_put_bytes dst pos 3421798 3)))
+      (if (= dt 2) (return (call-leaf w7w_put_bytes dst pos 3289961 3)))
+      (if (= dt 3) (return (call-leaf w7w_put_bytes dst pos 3289973 3)))
+      (if (= dt 4) (return (call-leaf w7w_put_bytes dst pos 3421801 3)))
+      (if (= dt 5) (return (call-leaf w7w_put_bytes dst pos 3421813 3)))
+      (if (= dt 6) (return (call-leaf w7w_put_bytes dst pos 1819242338 4)))
+      (if (= dt 7) (return (call-leaf w7w_put_bytes dst pos 3551590 3)))
+      (if (= dt 8) (return (call-leaf w7w_put_bytes dst pos 909207138 4)))
+      (if (= dt 9) (return (call-leaf w7w_put_bytes dst pos 14453 2)))
+      (return (call-leaf w7w_put_bytes dst pos 31093567915781749 7)))))
+
+;; Wire sanitization and OK / ERR line formatters.
+(def xa-w7w-wire-src ()
+  '(
+    ;; Copies src into dst[0..cap-1), mapping control bytes (<0x20 or 0x7f) to '?', without writing NUL.
+    ;; Returns bytes written or -1 on hostile input.
+    (def w7rt_wire_clean ((dst (slice u8 mut)) (src (slice u8))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl src) 0)) (return -1))
+      (let ((cap i64 (len dst)))
+        (if (<= cap 0) (return 0))
+        (return (call-leaf w7w_append_clean_cap dst 0 cap src))))
+
+    ;; Returns 1 iff src[0..len(src)) has no control bytes (<0x20 or 0x7f), 0 if dirty, -1 on hostile slice.
+    (def- w7rt_wire_is_clean ((src (slice u8))) -> i64
+      (if (!= (call-leaf w7w_bad_sl src) 0) (return -1))
+      (let ((i i64 0) (n i64 (len src)))
+        (while (< i n)
+          (let ((c i64 (at src i)))
+            (if (or (< c 32) (= c 127)) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Formats "OK <req_id> <val>\n" into dst (requires len(dst) >= 64); returns byte length or -1.
+    (def w7rt_fmt_ok_u64 ((dst (slice u8 mut)) (req_id i64) (val i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (< (len dst) 64)) (return -1))
+      (let ((p i64 (call-leaf w7w_put_bytes dst 0 2116431 3)))
+        (set! p (call-leaf w7w_fmt_u64_at dst p req_id))
+        (if (< p 0) (return -1))
+        (put! dst p 32)
+        (set! p (call-leaf w7w_fmt_u64_at dst (+ p 1) val))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 10)
+        (return (+ p 1))))
+
+    ;; Formats "OK <req_id>[ <payload>]\n" into dst (requires len(dst) >= 64).
+    ;; Returns >0 (full message len) when completely formatted in dst;
+    ;; returns -(hdr_len) when payload is clean but exceeds dst;
+    ;; returns -(hdr_len + 1024) when payload contains control bytes (caller streams cleaned payload).
+    (def w7rt_fmt_ok_hdr ((dst (slice u8 mut)) (req_id i64) (payload (slice u8)) (has_payload i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl payload) 0) (< (len dst) 64)) (return -1))
+      (let ((p i64 (call-leaf w7w_put_bytes dst 0 2116431 3)))
+        (set! p (call-leaf w7w_fmt_u64_at dst p req_id))
+        (if (< p 0) (return -1))
+        (if (or (= has_payload 0) (= (len payload) 0))
+          (progn
+            (put! dst p 10)
+            (return (+ p 1))))
+        (put! dst p 32)
+        (let* ((hdr_len i64 (+ p 1))
+               (plen i64 (len payload))
+               (clean i64 (call-leaf w7rt_wire_is_clean payload)))
+          (if (= clean 0) (return (- 0 (+ hdr_len 1024))))
+          (if (> (+ (+ hdr_len plen) 1) (len dst)) (return (- 0 hdr_len)))
+          (let ((i i64 0))
+            (while (< i plen)
+              (put! dst (+ hdr_len i) (at payload i))
+              (set! i (+ i 1))))
+          (put! dst (+ hdr_len plen) 10)
+          (return (+ (+ hdr_len plen) 1)))))
+
+    ;; Formats "ERR <req_id> <op_idx> <clean_code> <clean_msg>[ (CUDA Graph capture aborted)]\n" into dst.
+    ;; Reserves final byte for '\n' so truncation preserves framing. Uses 9 flattened ABI parameter words.
+    (def w7rt_fmt_err ((dst (slice u8 mut)) (req_id i64) (op_idx i64) (code (slice u8)) (msg (slice u8)) (cap_aborted i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl code) 0)
+              (!= (call-leaf w7w_bad_sl msg) 0) (< (len dst) 64))
+        (return -1))
+      (let* ((cap i64 (- (len dst) 1))
+             (p i64 (call-leaf w7w_put_bytes dst 0 542265925 4)))
+        (set! p (call-leaf w7w_fmt_u64_at dst p req_id))
+        (if (< p 0) (return -1))
+        (put! dst p 32)
+        (set! p (call-leaf w7w_fmt_i64_at dst (+ p 1) op_idx))
+        (if (or (< p 0) (>= (+ p 1) cap)) (return -1))
+        (put! dst p 32)
+        (set! p (+ p 1))
+        (set! p (call-leaf w7w_append_clean_cap dst p cap code))
+        (if (< (+ p 1) cap)
+          (progn
+            (put! dst p 32)
+            (set! p (+ p 1))))
+        (set! p (call-leaf w7w_append_clean_cap dst p cap msg))
+        (if (!= cap_aborted 0)
+          (let ((sbuf i64 0))
+            (set! sbuf (- cap p))
+            (if (> sbuf 1)
+              (let ((rem i64 (- sbuf 1)))
+                (let ((n0 i64 (if (< rem 8) rem 8)))
+                  (set! p (call-leaf w7w_put_bytes dst p 5125168137691670560 n0))
+                  (set! rem (- rem n0)))
+                (if (> rem 0)
+                  (let ((n1 i64 (if (< rem 8) rem 8)))
+                    (set! p (call-leaf w7w_put_bytes dst p 8097862595831161202 n1))
+                    (set! rem (- rem n1))))
+                (if (> rem 0)
+                  (let ((n2 i64 (if (< rem 8) rem 8)))
+                    (set! p (call-leaf w7w_put_bytes dst p 8026084277696492916 n2))
+                    (set! rem (- rem n2))))
+                (if (> rem 0)
+                  (let ((n3 i64 (if (< rem 5) rem 5)))
+                    (set! p (call-leaf w7w_put_bytes dst p 177778029682 n3))))))))
+        (put! dst p 10)
+        (return (+ p 1))))))
+
+;; Whitespace tokenizer, V1 header parser, i64 CSV parser, hex codecs, and recv-line framing.
+(def xa-w7w-parse-src ()
+  '(
+    ;; Splits buf in-place on ' ' and '\t' (up to NUL or len(buf)), writing NUL terminators and u32 token offsets
+    ;; into offs[0..max_toks*4). Returns token count (0..max_toks), or -1 on overflow / hostile input.
+    (def w7rt_split_ws ((buf (slice u8 mut)) (offs (slice u8 mut)) (max_toks i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl buf) 0) (!= (call-leaf w7w_bad_sl offs) 0)
+              (< max_toks 0) (> max_toks 1073741823) (< (len offs) (shl max_toks 2)))
+        (return -1))
+      (let ((blen i64 (len buf)) (i i64 0) (n i64 0))
+        (while (< i blen)
+          (while (and (< i blen) (or (= (at buf i) 32) (= (at buf i) 9))) (set! i (+ i 1)))
+          (if (or (>= i blen) (= (at buf i) 0)) (break))
+          (if (= n max_toks) (return -1))
+          (put-u32! offs (shl n 2) (bit-and i 4294967295))
+          (set! n (+ n 1))
+          (while (< i blen)
+            (let ((c i64 (at buf i)))
+              (if (or (= c 0) (= c 32) (= c 9)) (break)))
+            (set! i (+ i 1)))
+          (if (< i blen)
+            (let ((c i64 (at buf i)))
+              (if (= c 0) (break))
+              (put! buf i 0)
+              (set! i (+ i 1)))))
+        (return n)))
+
+    ;; Classifies protocol header flags for t2 = line[t2s..t2e).
+    (def- w7w_hdr_verb_flags ((line (slice u8)) (t2s i64) (t2n i64)) -> i64
+      (let ((fl i64 0))
+        (if (and (= t2n 16) (= (load-u64 line t2s) 6079653103676840264)
+                 (= (load-u64 line (+ t2s 8)) 4995422471090816322))
+          (set! fl (bit-or fl 4)))
+        (if (and (= t2n 19) (= (load-u64 line t2s) 6079653103676840264)
+                 (= (load-u64 line (+ t2s 8)) 4991753456824829250)
+                 (= (load-u16 line (+ t2s 16)) 17236) (= (at line (+ t2s 18)) 72))
+          (set! fl (bit-or fl 4)))
+        (if (and (>= t2n 4) (= (load-u32 line t2s) 1598900307))
+          (set! fl (bit-or fl 8)))
+        (if (and (= t2n 8) (= (load-u64 line t2s) 5645067812823451731))
+          (set! fl (bit-or fl 16)))
+        (if (and (= t2n 8) (= (load-u64 line t2s) 4918299457215745860))
+          (set! fl (bit-or fl 32)))
+        (if (and (= t2n 15) (= (load-u64 line t2s) 4918299457215745860)
+                 (= (load-u32 line (+ t2s 8)) 1280199007) (= (load-u16 line (+ t2s 12)) 20041)
+                 (= (at line (+ t2s 14)) 69))
+          (set! fl (bit-or fl 32)))
+        (return fl)))
+
+    ;; Parses 3-token V1 line header in-place (NUL-terminating t0/t1/t2, skipping ws before rest) into W7Header3.
+    ;; Returns 1 if 3 tokens parsed, 0 if fewer than 3 tokens, -1 on hostile slice.
+    (def w7rt_parse_header3 ((line (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl line) 0) (!= (call-leaf w7w_bad_sl out) 0)
+              (< (len out) (sizeof W7Header3)))
+        (return -1))
+      (let ((n i64 (len line)) (i i64 0))
+        (while (and (< i n) (or (= (at line i) 32) (= (at line i) 9))) (set! i (+ i 1)))
+        (if (or (>= i n) (= (at line i) 0)) (return 0))
+        (let ((t0s i64 i))
+          (while (and (< i n) (!= (at line i) 0) (!= (at line i) 32) (!= (at line i) 9)) (set! i (+ i 1)))
+          (let ((t0n i64 (- i t0s)))
+            (if (or (>= i n) (= (at line i) 0)) (return 0))
+            (put! line i 0)
+            (set! i (+ i 1))
+            (while (and (< i n) (or (= (at line i) 32) (= (at line i) 9))) (set! i (+ i 1)))
+            (if (or (>= i n) (= (at line i) 0)) (return 0))
+            (let ((t1s i64 i))
+              (while (and (< i n) (!= (at line i) 0) (!= (at line i) 32) (!= (at line i) 9)) (set! i (+ i 1)))
+              (let ((t1n i64 (- i t1s)))
+                (if (or (>= i n) (= (at line i) 0)) (return 0))
+                (put! line i 0)
+                (set! i (+ i 1))
+                (while (and (< i n) (or (= (at line i) 32) (= (at line i) 9))) (set! i (+ i 1)))
+                (if (or (>= i n) (= (at line i) 0)) (return 0))
+                (let ((t2s i64 i))
+                  (while (and (< i n) (!= (at line i) 0) (!= (at line i) 32) (!= (at line i) 9)) (set! i (+ i 1)))
+                  (let ((t2n i64 (- i t2s)))
+                    (if (and (< i n) (!= (at line i) 0))
+                      (progn
+                        (put! line i 0)
+                        (set! i (+ i 1))
+                        (while (and (< i n) (or (= (at line i) 32) (= (at line i) 9))) (set! i (+ i 1)))))
+                    (field-put! W7Header3 req_id out 0 0)
+                    (let* ((is_v1 i64 (if (and (= t0n 2) (= (at line t0s) 86) (= (at line (+ t0s 1)) 49)) 1 0))
+                           (rid_ok i64 (call-leaf w7w_parse_u64_span line t1s t1n out (offsetof W7Header3 req_id)))
+                           (vfl i64 (call-leaf w7w_hdr_verb_flags line t2s t2n)))
+                      (field-put! W7Header3 t0_off out 0 t0s)
+                      (field-put! W7Header3 t1_off out 0 t1s)
+                      (field-put! W7Header3 t2_off out 0 t2s)
+                      (field-put! W7Header3 t2_len out 0 t2n)
+                      (field-put! W7Header3 rest_off out 0 i)
+                      (field-put! W7Header3 flags out 0 (bit-or is_v1 (bit-or (shl rid_ok 1) vfl)))
+                      (return 1))))))))))))
+
+;; Hex codecs, inline download formatter, and recv-buffer line scanner.
+(def xa-w7w-parse2-src ()
+  '(
+    ;; Decodes one ASCII hex digit ('0'-'9', 'a'-'f', 'A'-'F') to 0..15, or -1.
+    (def w7rt_hex_nibble ((c i64)) -> i64
+      (if (and (>= c 48) (<= c 57)) (return (- c 48)))
+      (if (and (>= c 97) (<= c 102)) (return (- c 87)))
+      (if (and (>= c 65) (<= c 70)) (return (- c 55)))
+      (return -1))
+
+    ;; Decodes 2*expected_bytes hex characters from hex into dst[0..expected_bytes).
+    ;; Returns 1 ok, 0 length mismatch, -1 invalid hex byte or hostile slice.
+    (def w7rt_hex_decode ((hex (slice u8)) (dst (slice u8 mut)) (expected_bytes i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl hex) 0) (!= (call-leaf w7w_bad_sl dst) 0)
+              (< expected_bytes 0) (> expected_bytes 4611686018427387903)
+              (< (len dst) expected_bytes))
+        (return -1))
+      (if (!= (len hex) (shl expected_bytes 1)) (return 0))
+      (let ((i i64 0))
+        (while (< i expected_bytes)
+          (let* ((hi i64 (call-leaf w7rt_hex_nibble (at hex (shl i 1))))
+                 (lo i64 (call-leaf w7rt_hex_nibble (at hex (+ (shl i 1) 1)))))
+            (if (or (< hi 0) (< lo 0)) (return -1))
+            (put! dst i (bit-or (shl hi 4) lo)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Formats "INLINE <nbytes>[ <lowercase_hex>]" (NUL-terminated) into dst; returns written len (excl NUL) or -1.
+    (def w7rt_fmt_download_inline ((src (slice u8)) (nbytes i64) (dst (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl src) 0) (!= (call-leaf w7w_bad_sl dst) 0)
+              (< nbytes 0) (> nbytes (len src)) (> nbytes 4096))
+        (return -1))
+      (let ((p i64 (call-leaf w7w_put_bytes dst 0 9083401794244169 7)))
+        (if (< p 0) (return -1))
+        (set! p (call-leaf w7w_fmt_u64_at dst p nbytes))
+        (if (< p 0) (return -1))
+        (if (> nbytes 0)
+          (progn
+            (if (> (+ (+ p 1) (+ (shl nbytes 1) 1)) (len dst)) (return -1))
+            (put! dst p 32)
+            (set! p (+ p 1))
+            (let ((i i64 0))
+              (while (< i nbytes)
+                (let* ((b i64 (at src i))
+                       (hi i64 (shr b 4))
+                       (lo i64 (bit-and b 15)))
+                  (put! dst p (if (< hi 10) (+ 48 hi) (+ 87 hi)))
+                  (put! dst (+ p 1) (if (< lo 10) (+ 48 lo) (+ 87 lo)))
+                  (set! p (+ p 2)))
+                (set! i (+ i 1))))))
+        (if (>= p (len dst)) (return -1))
+        (put! dst p 0)
+        (return p)))
+
+    ;; Scans buf[start..used) for '\n', flagging embedded NUL (status=2) or CR (status=3) before '\n'.
+    ;; When no '\n' is found, returns 0 (need_more) with nl_pos=-1 and status=pending bad byte (0=clean, 2=nul, 3=cr)
+    ;; so incremental recv() callers advance scan_off in O(N) total time without rescanning earlier bytes.
+    (def w7rt_scan_recv_line ((buf (slice u8)) (start i64) (used i64) (out (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl buf) 0) (!= (call-leaf w7w_bad_sl out) 0)
+              (< (len out) (sizeof W7ScanLineOut)) (< start 0) (< used start) (> used (len buf)))
+        (return -1))
+      (let ((i i64 start) (has_nul i64 0) (has_cr i64 0))
+        (while (< i used)
+          (let ((c i64 (at buf i)))
+            (if (= c 10)
+              (let ((st i64 (if (!= has_nul 0) 2 (if (!= has_cr 0) 3 1))))
+                (field-put! W7ScanLineOut nl_pos out 0 i)
+                (field-put! W7ScanLineOut status out 0 st)
+                (return st)))
+            (if (= c 0) (set! has_nul 1))
+            (if (= c 13) (set! has_cr 1)))
+          (set! i (+ i 1)))
+        (field-put! W7ScanLineOut nl_pos out 0 -1)
+        (field-put! W7ScanLineOut status out 0 (if (!= has_nul 0) 2 (if (!= has_cr 0) 3 0)))
+        (return 0)))))
+
+;; Host-pool bucketing, CLI argument classifiers, device-name sanitizer, and compact reply formatters.
+(def xa-w7w-misc-src ()
+  '(
+    ;; O(1) 36-bucket host pool size-class selector (64, 128, then pairs (1.5*2^k, 2*2^k) for k=7..23, max 16 MiB).
+    ;; Writes 64B-aligned class_sz into out_class[0..8). Returns bucket 0..35, -1 if > 16 MiB, or -2 on invalid/overflow.
+    (def w7rt_host_bucket_for ((req i64) (out_class (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl out_class) 0) (< (len out_class) 8)) (return -2))
+      (if (u<= req 64) (progn (put-u64! out_class 0 64) (return 0)))
+      (if (u<= req 128) (progn (put-u64! out_class 0 128) (return 1)))
+      (if (u> req 16777216)
+        (progn
+          (if (u> req -64) (return -2))
+          (put-u64! out_class 0 (bit-and (+ req 63) -64))
+          (return -1)))
+      (let* ((msb i64 (- 63 (clz (- req 1))))
+             (mid i64 (shl 3 (- msb 1))))
+        (if (u<= req mid)
+          (progn (put-u64! out_class 0 mid) (return (+ (shl (- msb 7) 1) 2))))
+        (put-u64! out_class 0 (shl 1 (+ msb 1)))
+        (return (+ (shl (- msb 7) 1) 3))))
+
+    ;; Sanitizes device name in-place up to NUL, replacing bytes <= ' ', > '~', or '=' with '_'.
+    (def w7rt_sanitize_dev_name ((buf (slice u8 mut))) -> i64
+      (if (!= (call-leaf w7w_bad_sl buf) 0) (return -1))
+      (let ((i i64 0) (n i64 (len buf)))
+        (while (< i n)
+          (let ((c i64 (at buf i)))
+            (if (= c 0) (break))
+            (if (or (<= c 32) (> c 126) (= c 61)) (put! buf i 95)))
+          (set! i (+ i 1)))
+        (return i)))
+
+    ;; Classifies --backend string: auto=0, cpu=1, cuda=2, metal=3, vulkan=4, else -1.
+    (def- w7rt_parse_cli_backend ((s (slice u8))) -> i64
+      (if (!= (call-leaf w7w_bad_sl s) 0) (return -1))
+      (let ((n i64 (len s)))
+        (if (and (= n 4) (= (load-u32 s 0) 1869903201)) (return 0))
+        (if (and (= n 3) (= (load-u16 s 0) 28771) (= (at s 2) 117)) (return 1))
+        (if (and (= n 4) (= (load-u32 s 0) 1633973603)) (return 2))
+        (if (and (= n 5) (= (load-u32 s 0) 1635018093) (= (at s 4) 108)) (return 3))
+        (if (and (= n 6) (= (load-u32 s 0) 1802270070) (= (load-u16 s 4) 28257)) (return 4))
+        (return -1)))
+
+    ;; Classifies daemon CLI flag: --serve=1, --backend=2, --device=3, else 0.
+    (def- w7rt_parse_cli_flag ((s (slice u8))) -> i64
+      (if (!= (call-leaf w7w_bad_sl s) 0) (return -1))
+      (let ((n i64 (len s)))
+        (if (and (= n 7) (= (load-u32 s 0) 1702047021) (= (load-u16 s 4) 30322) (= (at s 6) 101)) (return 1))
+        (if (and (= n 9) (= (load-u64 s 0) 7954882391399607597) (= (at s 8) 100)) (return 2))
+        (if (and (= n 8) (= (load-u64 s 0) 7305798977753197869)) (return 3))
+        (return 0)))))
+
+;; Telemetry and compact list formatters (CU pool, SLOT_INFO, KERNEL_LIST, u64 handle lists).
+(def xa-w7w-fmt-src ()
+  '(
+    ;; Appends one " cu_pool_<suffix>=<val>" or " cg_patch_<suffix>=<val>" field into dst[pos..).
+    (def- w7w_kv_u64 ((dst (slice u8 mut)) (pos i64) (w0 i64) (n0 i64) (w1 i64) (n1 i64) (w2 i64) (n2 i64) (v i64)) -> i64
+      (let ((p i64 (call-leaf w7w_put_bytes dst pos w0 n0)))
+        (if (< p 0) (return -1))
+        (if (> n1 0) (progn (set! p (call-leaf w7w_put_bytes dst p w1 n1)) (if (< p 0) (return -1))))
+        (if (> n2 0) (progn (set! p (call-leaf w7w_put_bytes dst p w2 n2)) (if (< p 0) (return -1))))
+        (return (call-leaf w7w_fmt_u64_at dst p v))))
+
+    ;; Formats either CU_POOL_STATS/TRIM/CAP reply (with_freed=1: 8 u64 vals starting with freed)
+    ;; or rt_info_append_cg_pool suffix (with_freed=0: 13 u64 vals, space-led) into NUL-terminated dst.
+    (def w7rt_fmt_cu_pool_kv ((dst (slice u8 mut)) (vals (slice u8)) (with_freed i64)) -> i64
+      (let ((need i64 (if (!= with_freed 0) 64 104)))
+        (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl vals) 0)
+                (< (len vals) need) (< (len dst) 64))
+          (return -1))
+        (let ((p i64 0) (base i64 0))
+          (if (!= with_freed 0)
+            (progn
+              (set! p (call-leaf w7w_kv_u64 dst 0 8746658311109440102 8 1030972788 4 0 0 (load-u64 vals 0)))
+              (set! base 8)))
+          (set! p (call-leaf w7w_kv_u64 dst p 7813586406939648800 8 17296853162353247 7 0 0 (load-u64 vals base)))
+          (set! p (call-leaf w7w_kv_u64 dst p 7813586406939648800 8 8392847542628475743 8 4027237 3 (load-u64 vals (+ base 8))))
+          (set! p (call-leaf w7w_kv_u64 dst p 7813586406939648800 8 8315168227310069087 8 61 1 (load-u64 vals (+ base 16))))
+          (set! p (call-leaf w7w_kv_u64 dst p 7813586406939648800 8 17296887337088095 7 0 0 (load-u64 vals (+ base 24))))
+          (set! p (call-leaf w7w_kv_u64 dst p 7813586406939648800 8 7234308693128541279 8 17296853162353247 7 (load-u64 vals (+ base 32))))
+          (set! p (call-leaf w7w_kv_u64 dst p 7813586406939648800 8 8028075781084570975 8 4027246 3 (load-u64 vals (+ base 40))))
+          (set! p (call-leaf w7w_kv_u64 dst p 7813586406939648800 8 8461250359966265183 8 263929030771 5 (load-u64 vals (+ base 48))))
+          (if (= with_freed 0)
+            (progn
+              (set! p (call-leaf w7w_kv_u64 dst p 7166460042318144288 8 17296917401198440 7 0 0 (load-u64 vals 56)))
+              (set! p (call-leaf w7w_kv_u64 dst p 7166460042318144288 8 7017290382143020904 8 1030974307 4 (load-u64 vals 64)))
+              (set! p (call-leaf w7w_kv_u64 dst p 6873674337952949024 8 7022061193228745058 8 1029989750 4 (load-u64 vals 72)))
+              (set! p (call-leaf w7w_kv_u64 dst p 7166460042318144288 8 8313474919189864296 8 1030976613 4 (load-u64 vals 80)))
+              (set! p (call-leaf w7w_kv_u64 dst p 7166460042318144288 8 4428004223345516392 8 0 0 (load-u64 vals 88)))
+              (set! p (call-leaf w7w_kv_u64 dst p 7166460042318144288 8 8386658438736928616 8 15731 2 (load-u64 vals 96)))))
+          (if (or (< p 0) (>= p (len dst))) (return -1))
+          (put! dst p 0)
+          (return p))))
+
+    ;; Formats space-separated "<dtype>:<numel>" pairs for SLOT_INFO (1..16 handles), NUL-terminated.
+    ;; Uses 7 flattened ABI words. Returns byte len (excl NUL) or -1 on overflow / hostile input.
+    (def w7rt_fmt_slot_info ((dst (slice u8 mut)) (dtypes (slice u8)) (numels (slice u8)) (count i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl dtypes) 0)
+              (!= (call-leaf w7w_bad_sl numels) 0) (<= count 0) (> count 16)
+              (< (len dtypes) (shl count 2)) (< (len numels) (shl count 3)) (< (len dst) 1))
+        (return -1))
+      (let ((p i64 0) (i i64 0))
+        (while (< i count)
+          (if (> i 0)
+            (progn
+              (if (>= p (len dst)) (return -1))
+              (put! dst p 32)
+              (set! p (+ p 1))))
+          (set! p (call-leaf w7w_put_dtype dst p (load-u32 dtypes (shl i 2))))
+          (if (or (< p 0) (>= p (len dst))) (return -1))
+          (put! dst p 58)
+          (set! p (call-leaf w7w_fmt_i64_at dst (+ p 1) (load-u64 numels (shl i 3))))
+          (if (< p 0) (return -1))
+          (set! i (+ i 1)))
+        (if (>= p (len dst)) (return -1))
+        (put! dst p 0)
+        (return p)))
+
+    ;; Copies slice src[0..n) into dst[pos..); returns new pos or -1 on overflow.
+    (def- w7w_copy_sl ((dst (slice u8 mut)) (pos i64) (src (slice u8))) -> i64
+      (let ((n i64 (len src)))
+        (if (or (< pos 0) (> (+ pos n) (len dst))) (return -1))
+        (let ((i i64 0))
+          (while (< i n)
+            (put! dst (+ pos i) (at src i))
+            (set! i (+ i 1))))
+        (return (+ pos n))))
+
+    ;; Formats one KERNEL_LIST entry: "[ ]<name>=<kid> @<kid>:<nparams>:<bx>:<by>:<bz>:<smem>:<al>:<sha>:<name>".
+    ;; Uses 16 flattened ABI words (4 slices + 8 scalars). Returns written bytes (excl NUL) or -1 on overflow.
+    (def w7rt_fmt_kernel_list_entry ((dst (slice u8 mut)) (name (slice u8)) (sha (slice u8)) (aliases (slice u8))
+                                     (kid i64) (nparams i64) (bx i64) (by i64)
+                                     (bz i64) (smem i64) (naliases i64) (need_space i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl name) 0)
+              (!= (call-leaf w7w_bad_sl sha) 0) (!= (call-leaf w7w_bad_sl aliases) 0)
+              (< naliases 0) (> naliases 32) (< (len aliases) (shl naliases 3)) (< (len dst) 1))
+        (return -1))
+      (let ((p i64 0))
+        (if (!= need_space 0) (progn (put! dst 0 32) (set! p 1)))
+        (set! p (call-leaf w7w_copy_sl dst p name))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 61)
+        (set! p (call-leaf w7w_fmt_i64_at dst (+ p 1) kid))
+        (set! p (call-leaf w7w_put_bytes dst p 16416 2))
+        (set! p (call-leaf w7w_fmt_i64_at dst p kid))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 58)
+        (set! p (call-leaf w7w_fmt_i64_at dst (+ p 1) nparams))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 58)
+        (set! p (call-leaf w7w_fmt_u64_at dst (+ p 1) (bit-and bx 4294967295)))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 58)
+        (set! p (call-leaf w7w_fmt_u64_at dst (+ p 1) (bit-and by 4294967295)))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 58)
+        (set! p (call-leaf w7w_fmt_u64_at dst (+ p 1) (bit-and bz 4294967295)))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 58)
+        (set! p (call-leaf w7w_fmt_u64_at dst (+ p 1) (bit-and smem 4294967295)))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 58)
+        (set! p (call-leaf w7w_fmt_i64_at dst (+ p 1) naliases))
+        (let ((a i64 0))
+          (while (< a naliases)
+            (if (or (< p 0) (>= p (len dst))) (return -1))
+            (put! dst p 44)
+            (let* ((ro i64 (load-u32 aliases (shl a 3)))
+                   (mu i64 (load-u32 aliases (+ (shl a 3) 4)))
+                   (ros i64 (sar (shl ro 32) 32))
+                   (mus i64 (sar (shl mu 32) 32)))
+              (set! p (call-leaf w7w_fmt_i64_at dst (+ p 1) ros))
+              (if (or (< p 0) (>= p (len dst))) (return -1))
+              (put! dst p 46)
+              (set! p (call-leaf w7w_fmt_i64_at dst (+ p 1) mus)))
+            (set! a (+ a 1))))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 58)
+        (set! p (call-leaf w7w_copy_sl dst (+ p 1) sha))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 58)
+        (set! p (call-leaf w7w_copy_sl dst (+ p 1) name))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 0)
+        (return p)))
+
+    ;; Formats count u64 handles from vals[0..count*8) space-separated into NUL-terminated dst.
+    ;; Returns written len (excl NUL), or -1 on hostile slice / insufficient dst capacity (never silently truncates).
+    (def w7rt_fmt_u64_list ((dst (slice u8 mut)) (vals (slice u8)) (count i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl vals) 0)
+              (< count 0) (> count 4096) (< (len vals) (shl count 3)) (< (len dst) 1))
+        (return -1))
+      (local-buf tmp 20)
+      (let ((p i64 0) (i i64 0) (cap i64 (len dst)))
+        (while (< i count)
+          (if (> i 0)
+            (progn
+              (if (>= (+ p 1) cap) (return -1))
+              (put! dst p 32)
+              (set! p (+ p 1))))
+          (let ((dlen i64 (call-leaf w7w_fmt_u64_at tmp 0 (load-u64 vals (shl i 3)))))
+            (if (or (< dlen 0) (>= (+ p dlen) cap)) (return -1))
+            (let ((j i64 0))
+              (while (< j dlen)
+                (put! dst (+ p j) (at tmp j))
+                (set! j (+ j 1))))
+            (set! p (+ p dlen)))
+          (set! i (+ i 1)))
+        (put! dst p 0)
+        (return p)))))
+
+;; INFO payload telemetry formatter (93 integer counters + 18 string/float fields) and PLAN_PROFILE formatter.
+(def xa-w7w-info-util-src ()
+  '(
+    ;; Appends string entry idx from (sf, sm) into dst[p..); returns new p or -1 on overflow.
+    (def- w7w_put_str_meta ((dst (slice u8 mut)) (p i64) (sf (slice u8)) (sm (slice u8)) (idx i64)) -> i64
+      (if (< p 0) (return -1))
+      (let* ((mw i64 (load-u64 sm (shl idx 3)))
+             (so i64 (shr mw 32))
+             (sn i64 (bit-and mw 4294967295)))
+        (if (or (< so 0) (> (+ so sn) (len sf)) (> (+ p sn) (len dst))) (return -1))
+        (let ((i i64 0))
+          (while (< i sn)
+            (put! dst (+ p i) (at sf (+ so i)))
+            (set! i (+ i 1))))
+        (return (+ p sn))))
+
+    ;; Appends up to 32-byte key prefix + u64 decimal into dst[p..).
+    (def- w7w_kv4_u64 ((dst (slice u8 mut)) (p i64) (w0 i64) (n0 i64) (w1 i64) (n1 i64)
+                       (w2 i64) (n2 i64) (w3 i64) (n3 i64) (v i64)) -> i64
+      (set! p (call-leaf w7w_put_bytes dst p w0 n0))
+      (if (> n1 0) (set! p (call-leaf w7w_put_bytes dst p w1 n1)))
+      (if (> n2 0) (set! p (call-leaf w7w_put_bytes dst p w2 n2)))
+      (if (> n3 0) (set! p (call-leaf w7w_put_bytes dst p w3 n3)))
+      (return (call-leaf w7w_fmt_u64_at dst p v)))
+
+    ;; Appends up to 32-byte key prefix + i64 decimal into dst[p..).
+    (def- w7w_kv4_i64 ((dst (slice u8 mut)) (p i64) (w0 i64) (n0 i64) (w1 i64) (n1 i64)
+                       (w2 i64) (n2 i64) (w3 i64) (n3 i64) (v i64)) -> i64
+      (set! p (call-leaf w7w_put_bytes dst p w0 n0))
+      (if (> n1 0) (set! p (call-leaf w7w_put_bytes dst p w1 n1)))
+      (if (> n2 0) (set! p (call-leaf w7w_put_bytes dst p w2 n2)))
+      (if (> n3 0) (set! p (call-leaf w7w_put_bytes dst p w3 n3)))
+      (return (call-leaf w7w_fmt_i64_at dst p v)))
+
+    ;; Appends up to 32-byte key prefix + string entry idx from (sf, sm) into dst[p..).
+    (def- w7w_kv4_str ((dst (slice u8 mut)) (p i64) (w0 i64) (n0 i64) (w1 i64) (n1 i64)
+                       (w2 i64) (n2 i64) (w3 i64) (n3 i64) (sf (slice u8)) (sm (slice u8)) (idx i64)) -> i64
+      (set! p (call-leaf w7w_put_bytes dst p w0 n0))
+      (if (> n1 0) (set! p (call-leaf w7w_put_bytes dst p w1 n1)))
+      (if (> n2 0) (set! p (call-leaf w7w_put_bytes dst p w2 n2)))
+      (if (> n3 0) (set! p (call-leaf w7w_put_bytes dst p w3 n3)))
+      (return (call-leaf w7w_put_str_meta dst p sf sm idx)))
+
+    ;; Formats non-negative millisecond thousandths (ms * 1000) as "<int>.<3 digits>" into dst[p..).
+    (def- w7w_fmt_ms3 ((dst (slice u8 mut)) (p i64) (thous i64)) -> i64
+      (if (or (< p 0) (< thous 0) (> (+ p 24) (len dst))) (return -1))
+      (let* ((whole i64 (udiv thous 1000))
+             (frac i64 (- thous (* whole 1000)))
+             (d2 i64 (udiv frac 100))
+             (rem i64 (- frac (* d2 100)))
+             (d1 i64 (udiv rem 10))
+             (d0 i64 (- rem (* d1 10))))
+        (set! p (call-leaf w7w_fmt_u64_at dst p whole))
+        (if (or (< p 0) (> (+ p 4) (len dst))) (return -1))
+        (put! dst p 46)
+        (put! dst (+ p 1) (+ 48 d2))
+        (put! dst (+ p 2) (+ 48 d1))
+        (put! dst (+ p 3) (+ 48 d0))
+        (return (+ p 4))))))
+
+;; INFO telemetry field batch 0.
+(def xa-w7w-info-p0-src ()
+  '(
+    (def- w7w_info_p0 ((dst (slice u8 mut)) (p i64) (iv (slice u8)) (sf (slice u8)) (sm (slice u8))) -> i64
+      (set! p (call-leaf w7w_kv4_str dst p 4423782115857097058 8 0 0 0 0 0 0 sf sm 0))
+      (set! p (call-leaf w7w_kv4_i64 dst p 6874009710860002336 8 4023401 3 0 0 0 0 (load-u64 iv 0)))
+      (set! p (call-leaf w7w_kv4_str dst p 6874009710860002336 8 263694672238 5 0 0 0 0 sf sm 1))
+      (set! p (call-leaf w7w_kv4_str dst p 7521981565177262880 8 61 1 0 0 0 0 sf sm 2))
+      (set! p (call-leaf w7w_kv4_i64 dst p 4427989976771552032 8 0 0 0 0 0 0 (load-u64 iv 8)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 6877948174061101856 8 4429401694051067239 8 0 0 0 0 (load-u64 iv 16)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 6874030601547243808 8 4427994374851158376 8 0 0 0 0 (load-u64 iv 24)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 6874030601547243808 8 7809911856259037540 8 4027237 3 0 0 (load-u64 iv 32)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 6874030601547243808 8 67565782002786 6 0 0 0 0 (load-u64 iv 40)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 7232614302860993824 8 263745466469 5 0 0 0 0 (load-u64 iv 48)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 6874030601547243808 8 67565832665442 6 0 0 0 0 (load-u64 iv 56)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7092436448728146976 8 17296853162353247 7 0 0 0 0 (load-u64 iv 64)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8746658341107101728 8 1030972788 4 0 0 0 0 (load-u64 iv 72)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8746658345637605408 8 1030972788 4 0 0 0 0 (load-u64 iv 80)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7809628100739031840 8 263928901484 5 0 0 0 0 (load-u64 iv 88)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7310010017077617440 8 263929033589 5 0 0 0 0 (load-u64 iv 96)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7020090791065641760 8 17296852959587957 7 0 0 0 0 (load-u64 iv 104)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8751443372812886816 8 1030972270 4 0 0 0 0 (load-u64 iv 112)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 6877948174061101856 8 67565949575523 6 0 0 0 0 (load-u64 iv 120)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7308908387947015200 8 7521983764518630239 8 4427992188846891359 8 0 0 (load-u64 iv 128)))
+      (set! p (call-leaf w7w_kv4_str dst p 7017276123153263648 8 17296887168656244 7 0 0 0 0 sf sm 3))
+      (set! p (call-leaf w7w_kv4_str dst p 7306933574214641184 8 4025709 3 0 0 0 0 sf sm 4))
+      (set! p (call-leaf w7w_kv4_i64 dst p 7018141347553044000 8 4028772 3 0 0 0 0 (load-u64 iv 136)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8458160731334993440 8 67565831873390 6 0 0 0 0 (load-u64 iv 144)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7239367485108086304 8 7020090605525426783 8 17296852959587957 7 0 0 (load-u64 iv 152)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7239367485108086304 8 8458160731403085407 8 67565831873390 6 0 0 (load-u64 iv 160)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7239363087061575200 8 7020090605525426783 8 17296852959587957 7 0 0 (load-u64 iv 168)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7239367485108086304 8 7020090605589127775 8 17296852959587957 7 0 0 (load-u64 iv 176)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7239367485108086304 8 8458160731301831519 8 67565831873390 6 0 0 (load-u64 iv 184)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7239367485108086304 8 3631980885117527647 8 7307199721475501151 8 15731 2 (load-u64 iv 192)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7018401949979732000 8 7809019864682749747 8 4427994357654517089 8 0 0 (load-u64 iv 200)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7018401949979732000 8 7020090615172325171 8 17296852959587957 7 0 0 (load-u64 iv 208)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7451028989184010272 8 7307199721475501151 8 15731 2 0 0 (load-u64 iv 216)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7886470778155395104 8 7521977253063581555 8 4027237 3 0 0 (load-u64 iv 224)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 6879639175782820896 8 3905014924596961638 8 7307199721475501151 8 15731 2 (load-u64 iv 232)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 6879639175782820896 8 6861357617285128550 8 8315167063273726316 8 61 1 (load-u64 iv 240)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 6879639175782820896 8 7809067401615468391 8 4427994357654517089 8 0 0 (load-u64 iv 248)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 6879639175782820896 8 7020090795392722791 8 17296852959587957 7 0 0 (load-u64 iv 256)))
+      (return p))))
+
+;; INFO telemetry field batch 1.
+(def xa-w7w-info-p1-src ()
+  '(
+    (def- w7w_info_p1 ((dst (slice u8 mut)) (p i64) (iv (slice u8)) (sf (slice u8)) (sm (slice u8))) -> i64
+      (set! p (call-leaf w7w_kv4_u64 dst p 8385480616903272224 8 7521977253063581539 8 4027237 3 0 0 (load-u64 iv 264)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 7088499183269471776 8 7310009815514702967 8 1031365729 4 0 0 (load-u64 iv 272)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7088499183269471776 8 7020090589502727287 8 17296852959587957 7 0 0 (load-u64 iv 280)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7232614371345327648 8 7809070742798038117 8 4427994357654517089 8 0 0 (load-u64 iv 288)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7232619864842991648 8 7234296598432281701 8 7307199721475501151 8 15731 2 (load-u64 iv 296)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 7451618395867018016 8 7811882189718517100 8 61 1 0 0 (load-u64 iv 304)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 7451618395867018016 8 7016381940926215532 8 263811850614 5 0 0 (load-u64 iv 312)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 7451618395867018016 8 4069064051557102956 8 4426028401117191984 8 0 0 (load-u64 iv 320)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7451618395867018016 8 7520785099191711084 8 1030976617 4 0 0 (load-u64 iv 328)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 6859601697219244832 8 6874009676333215337 8 263930014056 5 0 0 (load-u64 iv 336)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 6859601697219244832 8 6874009676333215337 8 7813872207300616556 8 1030452329 4 (load-u64 iv 344)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8097879393297525792 8 7162256536687304552 8 67501407626105 6 0 0 (load-u64 iv 352)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8243381091339236896 8 4023653 3 0 0 0 0 (load-u64 iv 360)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8031148958899402272 8 1030513012 4 0 0 0 0 (load-u64 iv 368)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 17279243443528480 7 0 0 0 0 0 0 (load-u64 iv 376)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7453562302426738208 8 67531706559839 6 0 0 0 0 (load-u64 iv 384)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 7598264664289534752 8 4024174 3 0 0 0 0 (load-u64 iv 392)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 8243662532307938336 8 263929229409 5 0 0 0 0 (load-u64 iv 400)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 7596853926513959968 8 17279278155786606 7 0 0 0 0 (load-u64 iv 408)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 6877948174061101856 8 7161128523522010999 8 4027237 3 0 0 (load-u64 iv 416)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8026363914661487648 8 1030974572 4 0 0 0 0 (load-u64 iv 424)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8026363914661487648 8 67565982280812 6 0 0 0 0 (load-u64 iv 432)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8675726685932971040 8 4424063608031177055 8 0 0 0 0 (load-u64 iv 440)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8675726685932971040 8 263912187999 5 0 0 0 0 (load-u64 iv 448)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8675726685932971040 8 7234316415681066079 8 61 1 0 0 (load-u64 iv 456)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8675726685932971040 8 7953203462965387615 8 263929033839 5 0 0 (load-u64 iv 464)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8675726685932971040 8 8458146464426716255 8 263930014052 5 0 0 (load-u64 iv 472)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8243662596682114080 8 7812741926174093409 8 15731 2 0 0 (load-u64 iv 480)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8243662596682114080 8 7813856895389167713 8 1030977889 4 0 0 (load-u64 iv 488)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8243662596682114080 8 7813856895389167713 8 8317141837510834529 8 61 1 (load-u64 iv 496)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8243662596682114080 8 17296891463626849 7 0 0 0 0 (load-u64 iv 504)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7957684020344087584 8 8026363914594317157 8 1030974572 4 0 0 (load-u64 iv 512)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7957684020344087584 8 7310010098865697637 8 7813573140220570736 8 4027244 3 (load-u64 iv 520)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 7957684020344087584 8 7310010098865697637 8 8462108013161440353 8 4027248 3 (load-u64 iv 528)))
+      (set! p (call-leaf w7w_kv4_str dst p 7957684020344087584 8 8247321771312182117 8 4428290156565589601 8 0 0 sf sm 5))
+      (set! p (call-leaf w7w_kv4_str dst p 7957684020344087584 8 7310010098865697637 8 263845802849 5 0 0 sf sm 6))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7957684020344087584 8 8243099646661522277 8 263929884530 5 0 0 (load-u64 iv 536)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7957684020344087584 8 8242818171684811621 8 17296921528789345 7 0 0 (load-u64 iv 544)))
+      (return p))))
+
+;; INFO telemetry field batch 2.
+(def xa-w7w-info-p2-src ()
+  '(
+    (def- w7w_info_p2 ((dst (slice u8 mut)) (p i64) (iv (slice u8)) (sf (slice u8)) (sm (slice u8))) -> i64
+      (set! p (call-leaf w7w_kv4_i64 dst p 7957684020344087584 8 7021216772760564581 8 263677373298 5 0 0 (load-u64 iv 552)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8607609741568992288 8 8026363914594317167 8 1030974572 4 0 0 (load-u64 iv 560)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7957684020344087584 8 8607609741501821797 8 8026363914594317167 8 1030974572 4 (load-u64 iv 568)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7957684020344087584 8 8607609741501821797 8 8746658379996885871 8 1030972788 4 (load-u64 iv 576)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8027771289545040928 8 8026363845707723891 8 1030974572 4 0 0 (load-u64 iv 584)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8027771289545040928 8 8746658311110292595 8 1030972788 4 0 0 (load-u64 iv 592)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8027771289545040928 8 7521960687442228339 8 263929425525 5 0 0 (load-u64 iv 600)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8027771289545040928 8 7018401954106864755 8 4428000933215104108 8 0 0 (load-u64 iv 608)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8027771289545040928 8 7596833031247262835 8 4427994409562431342 8 0 0 (load-u64 iv 616)))
+      (set! p (call-leaf w7w_kv4_str dst p 6859933779829222432 8 263694085997 5 0 0 0 0 sf sm 7))
+      (set! p (call-leaf w7w_kv4_str dst p 6859933779829222432 8 7018141348375326573 8 1030647667 4 0 0 sf sm 8))
+      (set! p (call-leaf w7w_kv4_u64 dst p 6859933779829222432 8 8099005259128861811 8 263930339692 5 0 0 (load-u64 iv 624)))
+      (set! p (call-leaf w7w_kv4_str dst p 6859933779829222432 8 6875993268458254179 8 4027253 3 0 0 sf sm 9))
+      (set! p (call-leaf w7w_kv4_i64 dst p 6859933779829222432 8 6878245025304899183 8 67565832665442 6 0 0 (load-u64 iv 632)))
+      (set! p (call-leaf w7w_kv4_str dst p 6859933779829222432 8 6878245025304899183 8 17291398535538034 7 0 0 sf sm 10))
+      (set! p (call-leaf w7w_kv4_str dst p 6859933779829222432 8 263828890983 5 0 0 0 0 sf sm 11))
+      (set! p (call-leaf w7w_kv4_str dst p 6859933779829222432 8 4428003115108757356 8 0 0 0 0 sf sm 12))
+      (set! p (call-leaf w7w_kv4_str dst p 6859933779829222432 8 7017579497934319474 8 263728294252 5 0 0 sf sm 13))
+      (set! p (call-leaf w7w_kv4_str dst p 6859933779829222432 8 7309475736029460075 8 61 1 0 0 sf sm 14))
+      (set! p (call-leaf w7w_kv4_i64 dst p 6859933779829222432 8 263660597363 5 0 0 0 0 (load-u64 iv 640)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7809628182594676768 8 263928901484 5 0 0 0 0 (load-u64 iv 648)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8313470563925516576 8 8319667428539002732 8 4027237 3 0 0 (load-u64 iv 656)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 7088491465280741664 8 263929033849 5 0 0 0 0 (load-u64 iv 664)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8030023089359120416 8 8315180351699774575 8 61 1 0 0 (load-u64 iv 672)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 8319668446815085344 8 4023397 3 0 0 0 0 (load-u64 iv 680)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 8680232394423296800 8 1026699573 4 0 0 0 0 (load-u64 iv 688)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 8680232394423296800 8 3905014924596883765 8 61 1 0 0 (load-u64 iv 696)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8391157623036342560 8 67566083598431 6 0 0 0 0 (load-u64 iv 704)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 8243967071242707744 8 263928963429 5 0 0 0 0 (load-u64 iv 712)))
+      (set! p (call-leaf w7w_kv4_i64 dst p 7526745796573622304 8 67565814637938 6 0 0 0 0 (load-u64 iv 720)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8242558596578178080 8 8392847542494393441 8 4027237 3 0 0 (load-u64 iv 728)))
+      (set! p (call-leaf w7w_kv4_u64 dst p 8313483753769365792 8 7088499114868044387 8 263929033849 5 0 0 (load-u64 iv 736)))
+      (set! p (call-leaf w7w_put_str_meta dst p sf sm 15))
+      (set! p (call-leaf w7w_kv4_str dst p 7957695011165139744 8 263912514655 5 0 0 0 0 sf sm 16))
+      (set! p (call-leaf w7w_kv4_str dst p 7232611025598636832 8 4026985 3 0 0 0 0 sf sm 17))
+      (return p))))
+
+;; INFO payload and PLAN_PROFILE entry points.
+(def xa-w7w-info-entry-src ()
+  '(
+    ;; Formats complete NUL-terminated INFO payload (93 ints in iv[0..744), 18 strs in sf/sm[0..144)).
+    ;; Returns written length (excl NUL) or -1 on hostile slice / overflow.
+    (def w7rt_fmt_info_payload ((dst (slice u8 mut)) (iv (slice u8)) (sf (slice u8)) (sm (slice u8))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl iv) 0)
+              (!= (call-leaf w7w_bad_sl sf) 0) (!= (call-leaf w7w_bad_sl sm) 0)
+              (< (len dst) 64) (< (len iv) 744) (< (len sm) 144))
+        (return -1))
+      (let ((p i64 0))
+        (set! p (call-leaf w7w_info_p0 dst p iv sf sm))
+        (set! p (call-leaf w7w_info_p1 dst p iv sf sm))
+        (set! p (call-leaf w7w_info_p2 dst p iv sf sm))
+        (if (or (< p 0) (>= p (len dst))) (return -1))
+        (put! dst p 0)
+        (return p)))
+
+    ;; Formats PLAN_PROFILE summary: "total_ms=X.YYY n_ops=N by_kind=... [other_kinds=...] top_ops=...".
+    ;; hdr[0..56]: i64 total_thous, nops, ncat, ntop, nextra, oc, om.
+    ;; cat_st[i*16]: u64 cnt@0, i64 ms_thous@8; op_st[i*16]: i64 idx@0, i64 ms_thous@8.
+    ;; Uses 16 flattened ABI parameter words (8 slices).
+    (def w7rt_fmt_plan_profile ((dst (slice u8 mut)) (hdr (slice u8))
+                                (cat_sf (slice u8)) (cat_sm (slice u8)) (cat_st (slice u8))
+                                (op_sf (slice u8)) (op_sm (slice u8)) (op_st (slice u8))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl hdr) 0)
+              (!= (call-leaf w7w_bad_sl cat_sf) 0) (!= (call-leaf w7w_bad_sl cat_sm) 0)
+              (!= (call-leaf w7w_bad_sl cat_st) 0) (!= (call-leaf w7w_bad_sl op_sf) 0)
+              (!= (call-leaf w7w_bad_sl op_sm) 0) (!= (call-leaf w7w_bad_sl op_st) 0)
+              (< (len dst) 128) (< (len hdr) 56))
+        (return -1))
+      (let* ((total_thous i64 (load-u64 hdr 0))
+             (nops i64 (load-u64 hdr 8))
+             (ncat i64 (load-u64 hdr 16))
+             (ntop i64 (load-u64 hdr 24))
+             (nextra i64 (load-u64 hdr 32))
+             (oc i64 (load-u64 hdr 40))
+             (om i64 (load-u64 hdr 48))
+             (cap i64 (len dst)))
+        (if (or (< ncat 0) (> ncat 16) (< ntop 0) (> ntop 10)
+                (< (len cat_sm) (shl ncat 3)) (< (len cat_st) (shl ncat 4))
+                (< (len op_sm) (shl ntop 3)) (< (len op_st) (shl ntop 4)))
+          (return -1))
+        (let ((p i64 (call-leaf w7w_put_bytes dst 0 8317409005919301492 8)))
+          (set! p (call-leaf w7w_put_bytes dst p 61 1))
+          (set! p (call-leaf w7w_fmt_ms3 dst p total_thous))
+          (set! p (call-leaf w7w_put_bytes dst p 17296900321406496 7))
+          (set! p (call-leaf w7w_fmt_i64_at dst p nops))
+          (set! p (call-leaf w7w_put_bytes dst p 7236837561115173408 8))
+          (set! p (call-leaf w7w_put_bytes dst p 61 1))
+          (if (< p 0) (return -1))
+          (let ((i i64 0) (written i64 0))
+            (while (< i ncat)
+              (let* ((mw i64 (load-u64 cat_sm (shl i 3)))
+                     (so i64 (shr mw 32))
+                     (sn i64 (bit-and mw 4294967295))
+                     (cms i64 (load-u64 cat_st (+ (shl i 4) 8)))
+                     (need i64 (+ (+ (+ (+ 1 sn) 1) 20) (+ 1 24))))
+                (if (or (< so 0) (> (+ so sn) (len cat_sf)) (< cms 0)) (return -1))
+                (if (< (+ p need) cap)
+                  (progn
+                    (if (> written 0) (progn (put! dst p 44) (set! p (+ p 1))))
+                    (set! p (call-leaf w7w_put_str_meta dst p cat_sf cat_sm i))
+                    (if (or (< p 0) (>= p cap)) (return -1))
+                    (put! dst p 58)
+                    (set! p (call-leaf w7w_fmt_u64_at dst (+ p 1) (load-u64 cat_st (shl i 4))))
+                    (if (or (< p 0) (>= p cap)) (return -1))
+                    (put! dst p 58)
+                    (set! p (call-leaf w7w_fmt_ms3 dst (+ p 1) cms))
+                    (if (< p 0) (return -1))
+                    (set! written (+ written 1)))
+                  (progn
+                    (set! oc (+ oc (load-u64 cat_st (shl i 4))))
+                    (set! om (+ om cms))
+                    (set! nextra (+ nextra 1)))))
+              (set! i (+ i 1))))
+          (if (< p 0) (return -1))
+          (if (and (> nextra 0) (< (+ p 80) cap))
+            (progn
+              (set! p (call-leaf w7w_put_bytes dst p 7737028464715525920 8))
+              (set! p (call-leaf w7w_put_bytes dst p 263928966761 5))
+              (set! p (call-leaf w7w_fmt_i64_at dst p nextra))
+              (if (or (< p 0) (>= p cap)) (return -1))
+              (put! dst p 58)
+              (set! p (call-leaf w7w_fmt_u64_at dst (+ p 1) oc))
+              (if (or (< p 0) (>= p cap)) (return -1))
+              (put! dst p 58)
+              (set! p (call-leaf w7w_fmt_ms3 dst (+ p 1) om))
+              (if (< p 0) (return -1))))
+          (if (and (>= p 0) (< (+ p 32) cap))
+            (progn
+              (set! p (call-leaf w7w_put_bytes dst p 8318270967452234784 8))
+              (set! p (call-leaf w7w_put_bytes dst p 61 1))
+              (let ((i i64 0))
+                (while (< i ntop)
+                  (let* ((mw i64 (load-u64 op_sm (shl i 3)))
+                         (so i64 (shr mw 32))
+                         (sn i64 (bit-and mw 4294967295))
+                         (oms i64 (load-u64 op_st (+ (shl i 4) 8)))
+                         (oneed i64 (+ (+ (+ (+ 2 21) 1) sn) (+ 1 24))))
+                    (if (or (< so 0) (> (+ so sn) (len op_sf)) (< oms 0)) (return -1))
+                    (if (>= (+ p oneed) cap) (break))
+                    (if (> i 0) (progn (put! dst p 44) (set! p (+ p 1))))
+                    (put! dst p 35)
+                    (set! p (call-leaf w7w_fmt_i64_at dst (+ p 1) (load-u64 op_st (shl i 4))))
+                    (if (or (< p 0) (>= p cap)) (return -1))
+                    (put! dst p 58)
+                    (set! p (call-leaf w7w_put_str_meta dst (+ p 1) op_sf op_sm i))
+                    (if (or (< p 0) (>= p cap)) (return -1))
+                    (put! dst p 58)
+                    (set! p (call-leaf w7w_fmt_ms3 dst (+ p 1) oms))
+                    (if (< p 0) (return -1)))
+                  (set! i (+ i 1))))))
+          (if (or (< p 0) (>= p cap)) (return -1))
+          (put! dst p 0)
+          (return p))))))
+
+;; Blob and session directory path formatters.
+(def xa-w7w-path-src ()
+  '(
+    ;; Formats lowercase hex of u64 v (minimal digits, no leading zeros) at dst[pos..); returns new pos or -1.
+    (def- w7w_fmt_hex_u64 ((dst (slice u8 mut)) (pos i64) (v i64)) -> i64
+      (if (or (< pos 0) (> (+ pos 16) (len dst))) (return -1))
+      (let ((cur i64 v) (cnt i64 0))
+        (while (= 1 1)
+          (let ((d i64 (bit-and cur 15)))
+            (put! dst (+ pos cnt) (if (< d 10) (+ 48 d) (+ 87 d)))
+            (set! cnt (+ cnt 1))
+            (set! cur (shr cur 4))
+            (if (= cur 0) (break))))
+        (let ((lo i64 0) (hi i64 (- cnt 1)))
+          (while (< lo hi)
+            (let ((a i64 (at dst (+ pos lo))) (b i64 (at dst (+ pos hi))))
+              (put! dst (+ pos lo) b)
+              (put! dst (+ pos hi) a))
+            (set! lo (+ lo 1))
+            (set! hi (- hi 1))))
+        (return (+ pos cnt))))
+
+    ;; Formats blob filename "b_<id>.bin" into bname and "<sdir>/b_<id>.bin" into path (both NUL-terminated).
+    ;; Returns 1 ok, 0 path overflow, -1 hostile slice.
+    (def w7rt_fmt_blob_paths ((bname (slice u8 mut)) (path (slice u8 mut)) (sdir (slice u8)) (id i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl bname) 0) (!= (call-leaf w7w_bad_sl path) 0)
+              (!= (call-leaf w7w_bad_sl sdir) 0) (< (len bname) 32) (< (len path) 32))
+        (return -1))
+      (let ((p i64 (call-leaf w7w_put_bytes bname 0 24418 2)))
+        (set! p (call-leaf w7w_fmt_u64_at bname p id))
+        (set! p (call-leaf w7w_put_bytes bname p 1852400174 4))
+        (if (or (< p 0) (>= p (len bname))) (return 0))
+        (put! bname p 0)
+        (let ((q i64 (call-leaf w7w_copy_sl path 0 sdir)))
+          (if (or (< q 0) (>= q (len path))) (return 0))
+          (put! path q 47)
+          (let ((bsl (slice u8) (slice-sub bname 0 p)))
+            (set! q (call-leaf w7w_copy_sl path (+ q 1) bsl)))
+          (if (or (< q 0) (>= q (len path))) (return 0))
+          (put! path q 0)
+          (return 1))))
+
+    ;; Formats session template "<base>/.alien-ml-init-<uid>-XXXXXX", final "<base>/alien-ml-<uid>-<pid>-<hex>",
+    ;; and socket "<final>/rt.sock" (all NUL-terminated). Returns 1 ok, 0 overflow, -1 hostile slice. Uses 11 ABI words.
+    (def w7rt_fmt_session_paths ((tmpl (slice u8 mut)) (fdir (slice u8 mut)) (sock (slice u8 mut))
+                                 (base (slice u8)) (uid i64) (pid i64) (nonce i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl tmpl) 0) (!= (call-leaf w7w_bad_sl fdir) 0)
+              (!= (call-leaf w7w_bad_sl sock) 0) (!= (call-leaf w7w_bad_sl base) 0)
+              (< (len tmpl) 64) (< (len fdir) 64) (< (len sock) 64))
+        (return -1))
+      (let ((p i64 (call-leaf w7w_copy_sl tmpl 0 base)))
+        (set! p (call-leaf w7w_put_bytes tmpl p 3273665482609208879 8))
+        (set! p (call-leaf w7w_put_bytes tmpl p 3275358751937096813 8))
+        (set! p (call-leaf w7w_fmt_u64_at tmpl p (bit-and uid 4294967295)))
+        (set! p (call-leaf w7w_put_bytes tmpl p 24866934413088813 7))
+        (if (or (< p 0) (>= p (len tmpl))) (return 0))
+        (put! tmpl p 0))
+      (let ((q i64 (call-leaf w7w_copy_sl fdir 0 base)))
+        (set! q (call-leaf w7w_put_bytes fdir q 7867065505925587247 8))
+        (set! q (call-leaf w7w_put_bytes fdir q 11628 2))
+        (set! q (call-leaf w7w_fmt_u64_at fdir q (bit-and uid 4294967295)))
+        (if (or (< q 0) (>= q (len fdir))) (return 0))
+        (put! fdir q 45)
+        (set! q (call-leaf w7w_fmt_u64_at fdir (+ q 1) (bit-and pid 4294967295)))
+        (if (or (< q 0) (>= q (len fdir))) (return 0))
+        (put! fdir q 45)
+        (set! q (call-leaf w7w_fmt_hex_u64 fdir (+ q 1) nonce))
+        (if (or (< q 0) (>= q (len fdir))) (return 0))
+        (put! fdir q 0)
+        (let ((fsl (slice u8) (slice-sub fdir 0 q)))
+          (let ((r i64 (call-leaf w7w_copy_sl sock 0 fsl)))
+            (set! r (call-leaf w7w_put_bytes sock r 7738151125243949615 8))
+            (if (or (< r 0) (>= r (len sock))) (return 0))
+            (put! sock r 0)
+            (return 1)))))))
+
+;; Daemon CLI argument and ALIEN_ML_DEVICE_ID environment parser.
+(def xa-w7w-cli-src ()
+  '(
+    ;; Scans argv[1..argc-1] packed into (flat, meta[0..nargs)) for --serve / --backend / --device token indices.
+    ;; out[0..40]: reserved@0 (0), be_tok@8 (-1 none), dev_tok@16 (-1 none), err_tok@24 (-1 none), reserved@32 (0).
+    ;; Returns: 1 ok, 2 missing --backend value, 3 missing/duplicate --device, 4 unknown arg, -1 hostile.
+    ;; Note: if dev_tok >= 0, caller checks rt_parse_device_name(argv[1+dev_tok]) or u64 ordinal, then finalizes via w7rt_cli_finalize.
+    (def w7rt_parse_cli_scan ((flat (slice u8)) (meta (slice u8)) (nargs i64) (out (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl flat) 0) (!= (call-leaf w7w_bad_sl meta) 0)
+              (!= (call-leaf w7w_bad_sl out) 0) (< (len out) 40)
+              (< nargs 0) (> nargs 256) (< (len meta) (shl nargs 3)))
+        (return -1))
+      (put-u64! out 0 0)
+      (put-u64! out 8 -1)
+      (put-u64! out 16 -1)
+      (put-u64! out 24 -1)
+      (put-u64! out 32 0)
+      (let ((i i64 0) (dev_seen i64 0))
+        (while (< i nargs)
+          (let* ((mw i64 (load-u64 meta (shl i 3)))
+                 (ao i64 (shr mw 32))
+                 (an i64 (bit-and mw 4294967295)))
+            (if (or (< ao 0) (> (+ ao an) (len flat))) (return -1))
+            (let ((asl (slice u8) (slice-sub flat ao an)))
+              (let ((fl i64 (call-leaf w7rt_parse_cli_flag asl)))
+                (if (= fl 1)
+                  (set! i (+ i 1))
+                  (if (= fl 2)
+                    (progn
+                      (if (>= (+ i 1) nargs) (return 2))
+                      (put-u64! out 8 (+ i 1))
+                      (set! i (+ i 2)))
+                    (if (= fl 3)
+                      (progn
+                        (if (or (>= (+ i 1) nargs) (!= dev_seen 0)) (return 3))
+                        (put-u64! out 16 (+ i 1))
+                        (set! dev_seen 1)
+                        (set! i (+ i 2)))
+                      (progn
+                        (put-u64! out 24 i)
+                        (return 4)))))))))
+        (return 1)))
+
+    ;; Validates final backend string, optional ALIEN_ML_DEVICE_ID env string, and vulkan:0 constraint.
+    ;; out[0..24]: be_id@0, device_id@8, device_set@16. Returns: 1 ok, 5 bad backend, 6 vulkan dev!=0, 7 bad env_dev, -1 hostile.
+    (def w7rt_cli_finalize ((be (slice u8)) (dev_id i64) (dev_set i64) (env_dev (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl be) 0) (!= (call-leaf w7w_bad_sl env_dev) 0)
+              (!= (call-leaf w7w_bad_sl out) 0) (< (len out) 24))
+        (return -1))
+      (let ((bid i64 (call-leaf w7rt_parse_cli_backend be)))
+        (if (< bid 0) (return 5))
+        (if (and (= bid 4) (!= dev_id 0)) (return 6))
+        (let ((did i64 dev_id) (dset i64 dev_set))
+          (if (and (= dset 0) (!= bid 1) (!= bid 3) (!= bid 4) (> (len env_dev) 0))
+            (progn
+              (if (= (call-leaf w7w_parse_u64_span env_dev 0 (len env_dev) out 8) 0) (return 7))
+              (let ((ev i64 (load-u64 out 8)))
+                (if (u> ev 2147483647) (return 7))
+                (set! did ev)
+                (set! dset 1))))
+          (put-u64! out 0 bid)
+          (put-u64! out 8 did)
+          (put-u64! out 16 dset)
+          (return 1))))))
