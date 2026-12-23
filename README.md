@@ -718,7 +718,7 @@ It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zer
   - **1.57 ms** p50 (`2.92 ms` max, **10.6x** under one **16.67 ms** 60 Hz frame) headless Node live `.aln` compile-to-frame-generation hot-reload via a **29.0 KiB** gz9 zero-import compiler
   - Unified WebGL2 16-bit Z-buffer + dynamic point-light + HDR-bloom renderer (`11.3 KiB` gz9) and off-thread 64-voice `AudioWorklet` synth (`3.7 KiB` gz9)
   - Native `arm64` Apple Metal Z32 HDR iOS `.app` and Android `GLES3`/`AudioTrack` JNI hosts, Gamepad API, offline PWA, and bit-exact cross-ISA rollback P2P netcode
-  - **140** public (**148** total) machine-checked Lean 4 proofs over 21 extracted guard kernels (`G-P1..G-P20`; [proofs](bench/verify/game/GameProofs.lean))
+  - **140** public (**145** total) machine-checked Lean 4 proofs over 21 extracted guard kernels (`G-P1..G-P20`; [proofs](bench/verify/game/GameProofs.lean))
   - **20,000-case** reactive fuzzer and **2,000-program** Wasm 1.0 differential oracle
 
 ![AlienGames: Live 60 Hz Zero-Import Wasm32 2D & 3D Showcase](docs/assets/alien-games-showcase.gif)
