@@ -1,7 +1,8 @@
 ;;; AlienTouch Android host Typed Alien-S zero-GC leaf module (`ext/touch/android/am_android_leaf_s.aln`).
 ;;; Owns the pure wire codecs, Q4/LazyList geometry, prop admission, AMBP Pass-1 wire decode, gesture
-;;; classification, UTF-16 byte counting, Wave 3 prop / viewport / receipt policies, the LongTable rehash kernel and
-;;; the host event admission / AMEV argument routing formerly duplicated in the Android Java host. Compiled via
+;;; classification, UTF-16 byte counting, Wave 3 prop / viewport / receipt policies, the LongTable rehash kernel, the
+;;; host event admission / AMEV argument routing and the host turn (measure round / patch gate) and commit epoch
+;;; verdicts formerly duplicated in the Android Java host. Compiled via
 ;;; `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` for x86-64/AArch64 Linux & Android ELF64 and
 ;;; reached only through the thin JNI wrappers in `am_android_leaf_jni.c`, which is generated (never checked in) by
 ;;; `ext/touch/android/gen_android_leaf_jni.aln`.
@@ -284,6 +285,48 @@
   (if (or (> (+ c (+ tr sa)) 1024) (and (>= rlen 0) (> (+ (shl (+ c tr) 1) (* sa 3)) rlen))) (return 2))
   (return 0))
 
+;; Non-proceed turn verdict: flag bits f (1 stop, 2 abort the pending token, 4 throw) at bit 32 over status s as a
+;; Java int (its low 32 bits; Java's (int) cast sign-extends them back).
+(def am_and_s_tv ((f i64) (s i64)) -> i64
+  (return (bit-or (shl f 32) (bit-and s 0xffffffff))))
+
+;; Host turn state machine (AlienTouchHost.drainMeasureRounds / finishTransactionScratch / recoverFromSnapshotInternal)
+;; for phase ph over META_STATUS st (read as a Java int), META_MEASURE_ENV_GEN mg, the turn's expected gen want, the
+;; host gen hg, operand x and closeRequested cr. Returns 0 to proceed, else an am_and_s_tv verdict: the status to
+;; leave in META_STATUS, abort = drop the pending token, throw = malformed AMMQ (reason -status, token aborted first).
+;; Phase 0 measure round x: st != MEASURE_PENDING (1) stops as is, then mg != want or hg > want aborts MEASURE_ENV
+;; (-15), then x outside [0, 16) aborts INVALID (-1). Phase 1 AMMQ leaf result x: -5 aborts MEASURE_ENV, any other
+;; result outside [0, 512] aborts and throws. Phase 2 measured: cr aborts OK (0), then hg > want aborts MEASURE_ENV.
+;; Phase 3 replied: st < 0 aborts as is. Phase 4 patch: st != PATCH_PENDING (2) stops as is, then an env gen mismatch
+;; aborts MEASURE_ENV. Any other phase stops INVALID.
+(def am_and_s_turn ((ph i64) (st0 i64) (mg i64) (want i64) (hg i64) (x i64) (cr i64)) -> i64
+  (let ((st i64 (call-leaf am_and_s_w32 st0)) (env i64 (if (or (!= mg want) (> hg want)) 1 0)))
+    (if (= ph 0)
+      (return (cond ((!= st 1) (call-leaf am_and_s_tv 1 st))
+                    ((= env 1) (call-leaf am_and_s_tv 3 -15))
+                    ((or (< x 0) (>= x 16)) (call-leaf am_and_s_tv 3 -1))
+                    (t 0))))
+    (if (= ph 1)
+      (return (cond ((= x -5) (call-leaf am_and_s_tv 3 -15))
+                    ((< x 0) (call-leaf am_and_s_tv 7 x))
+                    ((> x 512) (call-leaf am_and_s_tv 7 -1))
+                    (t 0))))
+    (if (= ph 2)
+      (return (cond ((!= cr 0) (call-leaf am_and_s_tv 3 0)) ((> hg want) (call-leaf am_and_s_tv 3 -15)) (t 0))))
+    (if (= ph 3) (return (if (< st 0) (call-leaf am_and_s_tv 3 st) 0)))
+    (if (= ph 4)
+      (return (cond ((!= st 2) (call-leaf am_and_s_tv 1 st)) ((= env 1) (call-leaf am_and_s_tv 3 -15)) (t 0))))
+    (return (call-leaf am_and_s_tv 1 -1))))
+
+;; Commit code-epoch transition (AlienTouchHost.finishTransactionScratch) to code epoch ce from the active epoch prev,
+;; given the deep-link FIFO mounted bit and the committed view epoch ve: 1 = first mounted commit (ce > 0, not yet
+;; mounted, ve > 0), 2 = code epoch advance (otherwise ce > 0 and ce > prev), else 0.
+(def am_and_s_epoch ((ce i64) (prev i64) (mounted i64) (ve i64)) -> i64
+  (cond ((<= ce 0) (return 0))
+        ((and (= mounted 0) (> ve 0)) (return 1))
+        ((> ce prev) (return 2))
+        (t (return 0))))
+
 ;; Scalar dispatcher behind the single `nativeLeafScalar` JNI entry point (op codes in AlienJniBridge.LEAF_*).
 (def am_and_s_scalar ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= op 0) (return (call-leaf am_and_s_prop_ok a b)))
@@ -316,6 +359,8 @@
   (if (= op 21) (return (call-leaf am_and_s_w3_prop a b c d)))
   (if (= op 22) (return (call-leaf am_and_s_vp a b c d e f)))
   (if (= op 23) (return (call-leaf am_and_s_rcpt a b c d)))
+  (if (= op 24) (return (call-leaf am_and_s_turn a b c d e f g)))
+  (if (= op 25) (return (call-leaf am_and_s_epoch a b c d)))
   (return 0))
 
 ;; 1 iff slice s is a well-formed C-ABI region: length >= 0 and a NULL base only when empty. Every slice
@@ -697,7 +742,12 @@
 ;; [req_id | text_off << 32, font_id | weight << 16 | max_lines << 32 | text_len << 48, font_q4 | max_w << 32].
 ;; Returns the request count or -1 header length, -2 magic, -3 version/count, -4 token/round, -5 env gen,
 ;; -6 r too small, -7 recs too small, -8 truncated record, -9 truncated text, -10 UTF-8, -11 trailing bytes.
-;; The header round and env gen are read before the first r write, so a direct caller's r may alias or overlap q.
+;; Every header field is read before the first r write, and every field and the text of record i before its r / recs
+;; words; with r <= q, record i's r word starts at or below its first byte (24 + 12i <= 24 + 20i), so a direct C
+;; caller's r may alias q exactly or start before it and gets the disjoint-buffer result and outputs. The leaf cannot
+;; compare slice bases, so r starting inside q (q < r < q + len(q): the header write lands on unread record bytes, so
+;; only header-decided rejects and the AMMR header are guaranteed) and recs overlapping q or r (24 bytes written per
+;; >= 20-byte record) are unsupported; every write stays within len(r) / len(recs). JNI rejects aliased arrays first.
 (def am_and_s_ammq ((q (slice u8)) (r (slice u8 mut)) (recs (slice u8 mut)) (token i64) (round i64)
                     (want_gen i64) (host_gen i64)) -> i64
   (if (or (= (call-leaf am_and_s_ok q) 0) (= (call-leaf am_and_s_ok r) 0) (= (call-leaf am_and_s_ok recs) 0))
@@ -714,15 +764,16 @@
       (put-u32! r 20 cnt)
       (while (< i cnt)
         (if (> pos (- n 20)) (return -8))
-        (let ((rid i64 (load-u32 q pos)) (tl i64 (load-u16 q (+ pos 18))) (ro i64 (* i 24)))
+        (let ((rid i64 (load-u32 q pos)) (fw i64 (load-u32 q (+ pos 4))) (fq i64 (load-u64 q (+ pos 8)))
+              (ml i64 (load-u16 q (+ pos 16))) (tl i64 (load-u16 q (+ pos 18))) (ro i64 (* i 24)))
           (set! pos (+ pos 20))
           (if (> pos (- n tl)) (return -9))
           (slice-sub txt q pos tl)
           (if (= (call-leaf am_and_s_utf8_ok txt) 0) (return -10))
           (put-u32! r (+ 24 (* i 12)) rid)
           (put-u64! recs ro (bit-or rid (shl pos 32)))
-          (put-u64! recs (+ ro 8) (bit-or (load-u32 q (- pos 16)) (bit-or (shl (load-u16 q (- pos 4)) 32) (shl tl 48))))
-          (put-u64! recs (+ ro 16) (load-u64 q (- pos 12)))
+          (put-u64! recs (+ ro 8) (bit-or fw (bit-or (shl ml 32) (shl tl 48))))
+          (put-u64! recs (+ ro 16) fq)
           (set! pos (+ pos tl)))
         (set! i (+ i 1)))
       (if (!= pos n) (return -11))

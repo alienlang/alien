@@ -1,6 +1,7 @@
 package com.alien.touch;
 
-import java.nio.charset.StandardCharsets;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -54,7 +55,7 @@ public final class AlienTouchHost implements AutoCloseable {
     private final int[] scratchEffectLen = new int[1];
     private final int[] animTickScratch = new int[256];
     private byte[] scratchPayload = new byte[16384];
-    private byte[] scratchAmev = new byte[256];
+    private byte[] scratchAmev = new byte[256]; /* only ever grows: always fits the 108-byte viewport + insets AMEV */
     private final byte[] scratchAmmr = new byte[AmProtocol.AM_AMMR_HDR_SIZE + AmProtocol.AM_MAX_MEASURE_BATCH * 12];
     private final long[] scratchMeasureRecs = new long[3 * AmProtocol.AM_MAX_MEASURE_BATCH];
 
@@ -238,9 +239,7 @@ public final class AlienTouchHost implements AutoCloseable {
                                          long timestampMs, long arg0,
                                          int arg1, int arg2, int arg3, int arg4,
                                          long auxSeq, String optUtf8Text) {
-        if (optUtf8Text != null && optUtf8Text.length() > AmProtocol.AM_STR_MAX_BYTES) {
-            throw new IllegalArgumentException("AMEV string payload exceeds 65535 bytes");
-        }
+        /* Admitted text already passed the AMEV byte cap; the leaf encoder rejects any other over-cap payload. */
         byte[] strBytes = (optUtf8Text == null || optUtf8Text.isEmpty()) ? null : AmProtocol.encodeUtf8(optUtf8Text);
         int len = AmProtocol.encodeSingleEventInto(scratchAmev, viewEpoch, lastFrameSeq, flags, kind,
             targetNodeId, handlerId, timestampMs, arg0, arg1, arg2, arg3, arg4, auxSeq, strBytes);
@@ -293,8 +292,6 @@ public final class AlienTouchHost implements AutoCloseable {
         if (insetsTracker.isEnvGenFaulted(activeCodeEpoch, gen)) return AmProtocol.AM_ERR_INVALID;
         long vp = viewportPlan(displayScaleQ4, gen, 0L);
         int flags = (vp >= 0L) ? (int) (vp & 1L) : 0;
-        int need = AmProtocol.AM_AMEV_HDR_SIZE + 2 * AmProtocol.AM_AMEV_REC_HDR_SIZE;
-        if (scratchAmev.length < need) scratchAmev = new byte[Math.max(need, scratchAmev.length * 2)];
         int amevLen = AmProtocol.encodeViewportAndInsetsInto(scratchAmev, reconciler.getCommittedViewEpoch(),
             reconciler.getCommittedFrameSeq(), flags, 0L, displayScaleQ4, widthQ4, heightQ4,
             safeTopQ4, safeBotQ4, safeLeftQ4, safeRightQ4, keyboardBotQ4, gen);
@@ -647,52 +644,49 @@ public final class AlienTouchHost implements AutoCloseable {
         return overflow;
     }
 
-    private byte[] drainMeasureRounds(byte[] payloadBuf, int payloadLen, long expectedMeasureEnvGen) {
-        int rounds = 0;
-        /* Every MEASURE_PENDING round must validate measureEnvGen before replying to AMMQ. */
-        while ((int) scratchMeta[AlienJniBridge.META_STATUS] == AmProtocol.AM_STATUS_MEASURE_PENDING) {
-            long pendingToken = scratchMeta[AlienJniBridge.META_TOKEN];
-            long measureEnvGen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
-            int round = (int) scratchMeta[AlienJniBridge.META_ROUND];
-            /* Validate measureEnvGen BEFORE replying to AMMQ. */
-            if (measureEnvGen != expectedMeasureEnvGen || hostMeasureEnvGen > expectedMeasureEnvGen) {
-                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
-                scratchMeta[AlienJniBridge.META_STATUS] = AmProtocol.AM_ERR_MEASURE_ENV;
-                return null;
-            }
-            if (++rounds > 16) {
-                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
-                scratchMeta[AlienJniBridge.META_STATUS] = AmProtocol.AM_ERR_INVALID;
-                return null;
-            }
-            int ammrLen;
+    /** am_and_s_turn verdict of turn phase ph (0 measure round, 1 AMMQ leaf result, 2 measured, 3 replied, 4 patch)
+     *  over META_STATUS, META_MEASURE_ENV_GEN, the expected and host measure-env gens, aux and closeRequested: true to
+     *  proceed, else token is aborted when the leaf says so, a malformed AMMQ throws, and the leaf's status is left in
+     *  META_STATUS. */
+    private boolean turn(int ph, long aux, long expectedGen, long token) {
+        long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_TURN, ph, scratchMeta[AlienJniBridge.META_STATUS],
+            scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN], expectedGen, hostMeasureEnvGen, aux,
+            closeRequested ? 1L : 0L);
+        if (v == 0L) return true;
+        if ((v & (1L << 33)) != 0L) AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);
+        if ((v & (1L << 34)) != 0L) {
+            throw new IllegalArgumentException("Malformed AMMQ payload (reason " + -(int) v + ")");
+        }
+        scratchMeta[AlienJniBridge.META_STATUS] = (int) v;
+        return false;
+    }
+
+    /** Answer every MEASURE_PENDING round (am_and_s_ammq unpacks the AMMQ, am_and_s_turn gates each step); returns
+     *  the payload buffer the final META_STATUS refers to. */
+    private byte[] drainMeasureRounds(byte[] payloadBuf, int payloadLen, long expectedGen) {
+        for (int rounds = 0; turn(0, rounds, expectedGen, scratchMeta[AlienJniBridge.META_TOKEN]); rounds++) {
+            long token = scratchMeta[AlienJniBridge.META_TOKEN];
+            int n;
             try {
-                ammrLen = fulfillMeasuresScratch(payloadBuf, payloadLen, pendingToken, round, expectedMeasureEnvGen);
-            } catch (MeasureEnvMismatchException e) {
-                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
-                scratchMeta[AlienJniBridge.META_STATUS] = AmProtocol.AM_ERR_MEASURE_ENV;
-                return null;
+                n = AlienJniBridge.leafCall(AlienJniBridge.LEAF_AMMQ, payloadBuf, payloadLen, scratchAmmr,
+                    scratchMeasureRecs, token, (int) scratchMeta[AlienJniBridge.META_ROUND], expectedGen,
+                    hostMeasureEnvGen);
             } catch (RuntimeException | Error e) {
-                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+                AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);
                 throw e;
             }
-            if (closeRequested || hostMeasureEnvGen > expectedMeasureEnvGen) {
-                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
-                scratchMeta[AlienJniBridge.META_STATUS] = closeRequested ? AmProtocol.AM_OK : AmProtocol.AM_ERR_MEASURE_ENV;
-                return null;
-            }
+            if (!turn(1, n, expectedGen, token)) return payloadBuf;
+            measureRecords(payloadBuf, n, token);
+            if (!turn(2, 0L, expectedGen, token)) return payloadBuf;
             byte[] overflow;
             try {
-                overflow = AlienJniBridge.nativeProvideMeasuresInto(
-                    handle, pendingToken, scratchAmmr, ammrLen, scratchMeta, scratchReceipts, scratchPayload);
+                overflow = AlienJniBridge.nativeProvideMeasuresInto(handle, token, scratchAmmr,
+                    AmProtocol.AM_AMMR_HDR_SIZE + 12 * n, scratchMeta, scratchReceipts, scratchPayload);
             } catch (RuntimeException | Error e) {
-                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+                AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);
                 throw e;
             }
-            if ((int) scratchMeta[AlienJniBridge.META_STATUS] < 0) {
-                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
-                return null;
-            }
+            if (!turn(3, 0L, expectedGen, token)) return payloadBuf;
             payloadBuf = adoptPayloadBuffer(overflow);
             payloadLen = (int) scratchMeta[AlienJniBridge.META_PAYLOAD_LEN];
         }
@@ -727,17 +721,13 @@ public final class AlienTouchHost implements AutoCloseable {
     private int finishTransactionScratch(byte[] payloadBuf, int payloadLen,
                                          int targetScaleQ4, long expectedMeasureEnvGen) {
         payloadBuf = drainMeasureRounds(payloadBuf, payloadLen, expectedMeasureEnvGen);
-        int status = (int) scratchMeta[AlienJniBridge.META_STATUS];
-        if (status != AmProtocol.AM_STATUS_PATCH_PENDING) return status;
-
+        if (!turn(4, 0L, expectedMeasureEnvGen, scratchMeta[AlienJniBridge.META_TOKEN])) {
+            return (int) scratchMeta[AlienJniBridge.META_STATUS];
+        }
         payloadLen = (int) scratchMeta[AlienJniBridge.META_PAYLOAD_LEN];
         long pendingToken = scratchMeta[AlienJniBridge.META_TOKEN];
         long codeEpoch = scratchMeta[AlienJniBridge.META_CODE_EPOCH];
         long measureEnvGen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
-        if (measureEnvGen != expectedMeasureEnvGen || hostMeasureEnvGen > expectedMeasureEnvGen) {
-            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
-            return AmProtocol.AM_ERR_MEASURE_ENV;
-        }
         AlienViewReconciler.ValidatedPatch validated;
         try {
             validated = reconciler.validatePatch(payloadBuf, payloadLen, targetScaleQ4);
@@ -765,20 +755,21 @@ public final class AlienTouchHost implements AutoCloseable {
             }
             return commitRes;
         }
-        long prevCodeEpoch = activeCodeEpoch;
+        /* am_and_s_epoch: 1 = first commit once a view is committed, 2 = code epoch advance, else 0. */
+        long ep = AlienJniBridge.leaf(AlienJniBridge.LEAF_EPOCH, codeEpoch, activeCodeEpoch,
+            deepLinkQueue.isMounted() ? 1L : 0L, reconciler.getCommittedViewEpoch(), 0L, 0L, 0L);
         activeCodeEpoch = codeEpoch;
-        if (codeEpoch > 0L) {
-            if (!deepLinkQueue.isMounted() && reconciler.getCommittedViewEpoch() > 0L) {
-                deepLinkQueue.markFirstMountCommitted(codeEpoch);
-            } else if (codeEpoch > prevCodeEpoch) {
-                deepLinkQueue.onCodeEpochAdvanced(codeEpoch);
-                insetsTracker.clearFaultedEnv();
-            }
-        }
+        if (ep == 1L) deepLinkQueue.markFirstMountCommitted(codeEpoch);
+        if (ep == 2L) deepLinkQueue.onCodeEpochAdvanced(codeEpoch);
+        if (ep == 2L) insetsTracker.clearFaultedEnv();
+        publishCommit(measureEnvGen, validated);
+        return (commitRes > 0) ? deliverEffectsIfPending() : AmProtocol.AM_OK;
+    }
+
+    private void publishCommit(long measureEnvGen, AlienViewReconciler.ValidatedPatch validated) {
         committedMeasureEnvGen = measureEnvGen;
         syncCommittedStateAfterCommitScratch(validated);
         backend.onCommitPublished(activeCodeEpoch, reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq());
-        return (commitRes > 0) ? deliverEffectsIfPending() : AmProtocol.AM_OK;
     }
 
     private int deliverEffectsIfPending() {
@@ -819,14 +810,9 @@ public final class AlienTouchHost implements AutoCloseable {
 
     private int recoverFromSnapshotInternal() {
         byte[] payload = AlienJniBridge.nativeEmitRecoveryReset(handle, scratchMeta, scratchReceipts);
-        int status = (int) scratchMeta[AlienJniBridge.META_STATUS];
         long pendingToken = scratchMeta[AlienJniBridge.META_TOKEN];
         long measureEnvGen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
-        if (status != AmProtocol.AM_STATUS_PATCH_PENDING) return status;
-        if (measureEnvGen != hostMeasureEnvGen) {
-            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
-            return AmProtocol.AM_ERR_MEASURE_ENV;
-        }
+        if (!turn(4, 0L, hostMeasureEnvGen, pendingToken)) return (int) scratchMeta[AlienJniBridge.META_STATUS];
         AlienViewReconciler.ValidatedPatch validated;
         try {
             validated = reconciler.validatePatch(payload, (payload != null) ? payload.length : 0, committedScaleQ4);
@@ -844,9 +830,7 @@ public final class AlienTouchHost implements AutoCloseable {
         }
         if (closeRequested) return AmProtocol.AM_OK;
         if (commitRc >= 0) {
-            committedMeasureEnvGen = measureEnvGen;
-            syncCommittedStateAfterCommitScratch(validated);
-            backend.onCommitPublished(activeCodeEpoch, reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq());
+            publishCommit(measureEnvGen, validated);
             return AmProtocol.AM_OK;
         }
         backend.onCandidateAborted();
@@ -980,34 +964,22 @@ public final class AlienTouchHost implements AutoCloseable {
         return (n != null) ? n.textRev : 0L;
     }
 
-    private static final class MeasureEnvMismatchException extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-        MeasureEnvMismatchException(String msg) { super(msg); }
-    }
-
-    private int fulfillMeasuresScratch(byte[] ammq, int ammqLen, long expectedToken, int expectedRound,
-                                       long expectedMeasureEnvGen) {
-        if (ammq == null || ammqLen < AmProtocol.AM_AMMQ_HDR_SIZE || ammqLen > ammq.length) {
-            throw new IllegalArgumentException("Truncated AMMQ header");
+    /** Measure the n records am_and_s_ammq validated and unpacked into scratchMeasureRecs (the AMMR header and req ids
+     *  are already in scratchAmmr); a throwing measureText aborts token first. */
+    private void measureRecords(byte[] ammq, int n, long token) {
+        try {
+            for (int i = 0; i < n; i++) {
+                long b = scratchMeasureRecs[3 * i + 1], c = scratchMeasureRecs[3 * i + 2];
+                AlienViewBackend.MeasuredSize sz = backend.measureText((int) (b & 0xFFFF), (int) ((b >>> 16) & 0xFFFF),
+                    (int) c, (int) (c >>> 32), (int) ((b >>> 32) & 0xFFFF),
+                    new String(ammq, (int) (scratchMeasureRecs[3 * i] >>> 32), (int) (b >>> 48), UTF_8));
+                AmProtocol.wrI32(scratchAmmr, AmProtocol.AM_AMMR_HDR_SIZE + 12 * i + 4, Math.max(0, sz.wQ4));
+                AmProtocol.wrI32(scratchAmmr, AmProtocol.AM_AMMR_HDR_SIZE + 12 * i + 8, Math.max(0, sz.hQ4));
+            }
+        } catch (RuntimeException | Error e) {
+            AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);
+            throw e;
         }
-        /* am_and_s_ammq validates the whole AMMQ (header, token/round, env gen, records, UTF-8, trailing bytes),
-         * writes the AMMR header + req ids, and unpacks each record into 3 words of scratchMeasureRecs. */
-        int n = AlienJniBridge.leafCall(AlienJniBridge.LEAF_AMMQ, ammq, ammqLen, scratchAmmr, scratchMeasureRecs,
-            expectedToken, expectedRound, expectedMeasureEnvGen, hostMeasureEnvGen);
-        if (n == -5) {
-            throw new MeasureEnvMismatchException("AMMQ measureEnvGen mismatch (want " + expectedMeasureEnvGen + ")");
-        }
-        if (n < 0) throw new IllegalArgumentException("Malformed AMMQ payload (reason " + (-n) + ")");
-        for (int i = 0; i < n; i++) {
-            long a = scratchMeasureRecs[3 * i], b = scratchMeasureRecs[3 * i + 1], c = scratchMeasureRecs[3 * i + 2];
-            int textOff = (int) (a >>> 32), textLen = (int) (b >>> 48);
-            AlienViewBackend.MeasuredSize sz = backend.measureText((int) (b & 0xFFFF), (int) ((b >>> 16) & 0xFFFF),
-                (int) c, (int) (c >>> 32), (int) ((b >>> 32) & 0xFFFF),
-                new String(ammq, textOff, textLen, StandardCharsets.UTF_8));
-            AmProtocol.wrI32(scratchAmmr, AmProtocol.AM_AMMR_HDR_SIZE + 12 * i + 4, Math.max(0, sz.wQ4));
-            AmProtocol.wrI32(scratchAmmr, AmProtocol.AM_AMMR_HDR_SIZE + 12 * i + 8, Math.max(0, sz.hQ4));
-        }
-        return AmProtocol.AM_AMMR_HDR_SIZE + 12 * n;
     }
 
     public static byte[] encodeSingleEvent(long viewEpoch, long lastFrameSeq, int flags,
