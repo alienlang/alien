@@ -213,7 +213,7 @@
        (xa-be-x64-emit (list 19 5))))))
 
 ;; Build a fast lookup set of vreg ids whose RA live interval has a valid start position.
-(def xa-be-x64-live-vids-map (ivs m)
+(def xa-be-x64-live-vids-map (ivs (m !map)) -> !map
   (if (null ivs)
     m
     (let* ((iv (car ivs)) (s (xa-air-ra-iv-start iv)))
@@ -904,7 +904,7 @@
       nil)))
 
 ;; Count how many kept offset entries in `fm` reference each `l.shl` candidate in `sm`.
-(def- xa-be-x64-vsf-shl-cnt (ks fm sm acc)
+(def- xa-be-x64-vsf-shl-cnt (ks fm sm (acc !map)) -> !map
   (if (null ks) acc
     (let* ((e (get fm (car ks))) (x (car e)))
       (xa-be-x64-vsf-shl-cnt (cdr ks) fm sm
@@ -922,7 +922,7 @@
           (cons (xa-be-x64-vsf-shl-apply (map-keys fm1) fm1 sm ok-s fm1) (xa-be-x64-vsf-mrg (map-keys ok-s) ok-a)))))))
 
 ;; Keep `l.shl` defs in `ks` whose total uses in `ucm` are all consumed by kept offsets `scnt` + direct vector offsets `km`.
-(def- xa-be-x64-vsf-shl-ok (ks scnt km ucm acc)
+(def- xa-be-x64-vsf-shl-ok (ks scnt km ucm (acc !map)) -> !map
   (if (null ks) acc
     (let* ((s (car ks))
            (cu (if (has scnt s) (get scnt s) 0))
