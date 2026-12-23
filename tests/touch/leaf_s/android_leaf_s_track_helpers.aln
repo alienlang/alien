@@ -5,12 +5,58 @@
   (import android_leaf_s_helpers :as alh)
   (export unit-c-track unit-c-main track-leaf-mutants track-probe-java check-track)
 
+  ;; Preserve Java widening and wraparound in the independent oracle, including hostile signed inputs.
+  (def- unit-c-scroll () -> str
+    (cat
+      "#define SC(k,c,h,t,s,j,r) am_and_s_scalar(29,k,c,h,t,s,j,r)\n"
+      "static int test_scroll_ok(void) {\n"
+      "  CHK(SC(0,0,0,0,0,0,0) == 1024, 572);\n"
+      "  CHK(SC(8,67108864,16,0,0,0,0) == 1025, 573);\n"
+      "  CHK(SC(8,67108865,16,0,0,0,0) == 1024, 574);\n"
+      "  CHK(SC(8,536870911,128,0,0,0,0) == 1024, 575);\n"
+      "  CHK(SC(9,71,16,INT64_MAX,7,7,55) == 1025, 576);\n"
+      "  CHK(SC(9,71,16,55,7,8,55) == 1024, 577);\n"
+      "  CHK(SC(9,71,16,54,7,7,55) == 1024, 578);\n"
+      "  CHK(SC(9,16,20,5,0,0,0) == 1025, 579);\n"
+      "  CHK(SC(9,71,16,INT64_MIN,0,0,0) == 1025, 580);\n"
+      "  CHK(SC(9,INT64_MIN,1,22,0,0,22) == 1025, 581);\n"
+      "  CHK(SC(9,1LL<<40,16,1LL<<35,0,0,1LL<<35) == 1025, 582);\n"
+      "  for (int i = 0; i < 1000000; i++) {\n"
+      "    int64_t k = i % 7 ? 8 + (i & 1) : turn_pick();\n"
+      "    int64_t c = k == 8 ? (int32_t)nx() : turn_pick();\n"
+      "    int64_t h = (int32_t)nx(), t = turn_pick(), s = turn_pick(), j = i % 3 ? s : turn_pick();\n"
+      "    int64_t hi = (int64_t)((uint64_t)c - (uint64_t)h);\n"
+      "    if (hi < 0) hi = 0;\n"
+      "    int64_t y = t < 0 ? 0 : t > hi ? hi : t;\n"
+      "    int64_t r = i % 5 ? y : turn_pick();\n"
+      "    int ok = k == 8 ? c * h <= 4194304LL * 256 : k == 9 && s == j && y == r;\n"
+      "    CHK(SC(k,c,h,t,s,j,r) == 1024 + ok && am_and_s_scroll_ok(k,c,h,t,s,j,r) == 1024 + ok, 583);\n"
+      "  }\n"
+      "  return 0;\n}\n"))
+
+  ;; Exact exits distinguish op dispatch, cap width and inclusivity, sequence, clamp and offset failures.
+  (def- scroll-leaf-mutants () -> (list (vec str))
+    (list (vec "scroll dispatch missing" "(= op 29)" "(= op 31)" "572" ", 572);")
+          (vec "scroll exclusive cap" "(<= (* content extent)" "(< (* content extent)" "573" ", 573);")
+          (vec "scroll over cap" "(* content extent) 1073741824" "(* content extent) 1073741840" "574" ", 574);")
+          (vec "scroll product narrowed" "(* content extent)" "(call-leaf am_and_s_w32 (* content extent))"
+               "575" ", 575);")
+          (vec "lazy ignores frame" "(- content extent)" "content" "576" ", 576);")
+          (vec "lazy ignores jump" "(= seq jump)" "(= seq seq)" "577" ", 577);")
+          (vec "lazy ignores restore" "(= y restore)" "(= y y)" "578" ", 578);")
+          (vec "lazy negative max" "(if (> limit 0) limit 0)" "limit" "579" ", 579);")
+          (vec "lazy negative target" "am_and_s_clamp target 0" "am_and_s_clamp target -1" "580" ", 580);")
+          (vec "lazy saturating limit" "(- content extent)" "(call-leaf am_and_s_sat_sub content extent)"
+               "581" ", 581);")
+          (vec "lazy narrow offset" "(= y restore)" "(= (call-leaf am_and_s_w32 y) restore)" "582" ", 582);")))
+
   ;; Direct leaf and scalar JNI dispatch must agree with the old publishCommit and consumeCoreReceipts predicates.
   (def unit-c-track () -> str
     (cat
+      (unit-c-scroll)
       "#define TRACK(k,f,x,y) am_and_s_scalar(28,k,f,x,y,0,0,0)\n"
       "static int test_track(void) {\n"
-      "  CHK(TRACK(0,0,0,0) == 1024 && am_and_s_scalar(29,9,1,2,3,0,0,0) == 0, 560);\n"
+      "  CHK(TRACK(0,0,0,0) == 1024 && am_and_s_scalar(30,9,1,2,3,0,0,0) == 0, 560);\n"
       "  CHK(TRACK(9,0,7,7) == 1024, 561);\n"
       "  CHK(TRACK(9,0,7,8) == 1025, 562);\n"
       "  CHK(TRACK(9,1,7,7) == 1026, 563);\n"
@@ -36,7 +82,7 @@
       "  return 0;\n}\n"))
 
   ;; Each production mutation must die on its named CHK line, not a later differential or arbitrary nonzero exit.
-  (def track-leaf-mutants () -> (list (vec str))
+  (def- tracking-mutants () -> (list (vec str))
     (list (vec "track validity" "(return 1024))" "(return 0))" "560" ", 560);")
           (vec "track equal generation" "(!= live prior)" "(= live prior)" "561" ", 561);")
           (vec "track decreasing generation" "(!= live prior)" "(> live prior)" "562" ", 562);")
@@ -49,6 +95,10 @@
           (vec "track wide receipt" "(> live prior)" "(> (call-leaf am_and_s_w32 live) prior)" "569" ", 569);")
           (vec "track mixed receipt flags" "(= kind 6) (= flags 4)" "(= kind 6) (>= flags 4)" "570" ", 570);")))
 
+  ;; Keep the leaf gate's earlier verdicts ahead of the new scroll checks.
+  (def track-leaf-mutants () -> (list (vec str))
+    (append (tracking-mutants) (scroll-leaf-mutants)))
+
   ;; Run every differential in order, or only the verdict suites for the exact-exit mutation gate.
   (def unit-c-main () -> str
     (cat
@@ -59,7 +109,8 @@
       "    if (!e) e = test_turn();\n"
       "    if (!e) e = test_commit();\n"
       "    if (!e) e = test_settle();\n"
-      "    return e ? e : test_track();\n"
+      "    if (!e) e = test_track();\n"
+      "    return e ? e : test_scroll_ok();\n"
       "  }\n"
       "  int r = test_scalar();\n"
       "  if (r) return r;\n"
@@ -115,13 +166,15 @@
       "  if (r) return r;\n"
       "  r = test_track();\n"
       "  if (r) return r;\n"
+      "  r = test_scroll_ok();\n"
+      "  if (r) return r;\n"
       "  printf(\"[OK] test_android_leaf_s (unit vectors + NULL/negative-length C-ABI rejects + 20,000-case wire "
       "fuzz + 200,000-op image ledger fuzz + 400,000-op insets / deep-link model fuzz + 1,000,000-case IEEE Q4 "
       "rounding diff + 200,000-case chunked UTF-16 count diff + Wave 3 prop / viewport / receipt policy diffs + "
       "20,000-table LongTable rehash layout diff + 1,000,000-event host admission diff + staging plan vectors + "
       "100,000-case plan-vs-leaf extent / reject diff + direct C-ABI AMBP / AMMQ overlap + 20,000-packet AMMQ r <= q "
       "overlap diff + 1,000,000-case host turn / commit epoch diff + 1,000,000-case patch commit outcome diff + "
-      "1,000,000-case event settle diff + 1,000,000-case commit tracking diff)\\n\");\n"
+      "1,000,000-case event settle diff + 1,000,000-case commit tracking diff + 1,000,000-case scroll diff)\\n\");\n"
       "  return 0;\n}\n"))
 
   ;; Real patches, controlled bind callbacks and a differential of the op 28 JNI path.
@@ -202,6 +255,7 @@
       "        }\n"
       "    }\n"
       "\n"
+      "    /** Compare tracking and scroll dispatch with the previous Java predicates. */\n"
       "    static void parity() {\n"
       "        Random rnd = new Random(3217);\n"
       "        for (int i = 0; i < 200000; ++i) {\n"
@@ -216,14 +270,115 @@
       "            if (k == 6 && (flags == 0 && x >= y || flags == 4 && x > y)) want |= 4;\n"
       "            check(AlienJniBridge.leaf(28, k, flags, x, y, 0, 0, 0) == want, \"JNI parity\");\n"
       "        }\n"
-      "        check(AlienJniBridge.leaf(29, 9, 1) == 0, \"unknown op\");\n"
+      "        check(AlienJniBridge.leaf(30, 9, 1) == 0, \"unknown op\");\n"
+      "        for (int i = 0; i < 200000; ++i) {\n"
+      "            int k = i % 7 == 0 ? rnd.nextInt() : 8 + (i & 1);\n"
+      "            long c = k == 8 ? rnd.nextInt() : rnd.nextLong();\n"
+      "            int h = rnd.nextInt();\n"
+      "            long t = rnd.nextLong(), s = rnd.nextLong(), j = i % 3 == 0 ? rnd.nextLong() : s;\n"
+      "            long y = AmProtocol.clampLong(t, 0, Math.max(0L, c - h));\n"
+      "            long r = i % 5 == 0 ? rnd.nextLong() : y;\n"
+      "            boolean ok = k == 8 ? c * h <= AmProtocol.AM_PHYS_SCROLL_MAX_PX * 256L\n"
+      "                : k == 9 && s == j && y == r;\n"
+      "            check(AlienJniBridge.leaf(29, k, c, h, t, s, j, r) == (ok ? 1025 : 1024), \"scroll JNI\");\n"
+      "        }\n"
       "    }\n"
       "\n"
       "    // Host scenarios use production validation and apply.\n"))
 
+  ;; A real single-row window at the end of a two-row list, plus a scroll view at the live scale limit.
+  (def- scroll-probe () -> str
+    (cat
+      "    /** Build a list with row 1 visible and a jump to the bottom. */\n"
+      "    static ByteBuffer surface(int height, long target, int seq, int rowY) {\n"
+      "        ByteBuffer b = packet(1, 9);\n"
+      "        b.put((byte) 1).putInt(1).put((byte) 9);\n"
+      "        b.put((byte) 1).putInt(2).put((byte) 0);\n"
+      "        b.put((byte) 1).putInt(3).put((byte) 8);\n"
+      "        b.put((byte) 8).putInt(3).putShort((short) 17).putInt(height);\n"
+      "        b.put((byte) 12).putInt(1).putLong(0).putInt(16).putInt(16);\n"
+      "        b.put((byte) 12).putInt(2).putInt(0).putInt(rowY).putInt(16).putInt(16);\n"
+      "        b.put((byte) 7).putInt(1).putInt(2).putInt(0);\n"
+      "        b.put((byte) 13).putInt(1).putInt(99).putInt(2).putInt(1).putInt(2).putInt(16)\n"
+      "            .putLong(32).putLong(16).putLong(16).putInt(7).putInt(-1);\n"
+      "        return b.put((byte) 14).putInt(1).putLong(target).putInt(seq);\n"
+      "    }\n"
+      "\n"
+      "    /** Check exact Pass-1 failure precedence without applying a rejected candidate. */\n"
+      "    static void reject(AlienViewReconciler rec, ByteBuffer b, int scale, String why, String label) {\n"
+      "        try {\n"
+      "            rec.validatePatch(b.array(), b.position(), scale);\n"
+      "            check(false, label);\n"
+      "        } catch (AlienViewReconciler.PatchValidationException e) {\n"
+      "            check(why.equals(e.getMessage()), label);\n"
+      "        }\n"
+      "    }\n"
+      "\n"
+      "    /** Force a new logical base at double scale, then fail after the copy-on-write rebase. */\n"
+      "    void rebaseChecks() {\n"
+      "        int first = 1 << 23;\n"
+      "        long origin = first * 16L;\n"
+      "        ByteBuffer wide = packet(2, 2).put((byte) 5).putInt(3);\n"
+      "        wide.put((byte) 13).putInt(1).putInt(99).putInt(first * 2).putInt(first).putInt(first + 1)\n"
+      "            .putInt(16).putLong(origin * 2).putLong(origin).putLong(origin).putInt(8).putInt(3);\n"
+      "        apply(wide);\n"
+      "        ShadowNode old = r.getCommittedNode(1);\n"
+      "        long prior = origin - (1L << 25) + 8;\n"
+      "        ByteBuffer row = packet(3, 1).put((byte) 12).putInt(2).putInt(0).putInt(1).putInt(16).putInt(16);\n"
+      "        reject(r, row, 32, \"LAZY_LIST 1 row slot 0 frame mismatch\", \"row after rebase\");\n"
+      "        check(r.getCommittedNode(1) == old && old.logicalBaseYQ4 == prior, \"rebase leaked\");\n"
+      "        ValidatedPatch p = r.validatePatch(packet(3, 0).array(), 20, 32);\n"
+      "        check(p.getFinalNode(1) != old && p.getFinalNode(1).logicalBaseYQ4 == prior + (1L << 24)\n"
+      "            && p.rebasedLists != null && p.rebasedLists.contains(1), \"rebase skipped\");\n"
+      "        r.applyValidated(p, backend);\n"
+      "    }\n\n"
+      "    /** Both dispatch failures and invalid patches must leave the committed tree intact. */\n"
+      "    void scrollChecks() {\n"
+      "        int cap = 1 << 26;\n"
+      "        String high = \"SCROLL_VIEW 3 content_h exceeds 4,194,304 px at live scale\";\n"
+      "        String bad = \"LAZY_LIST 1 OP_SCROLL_TO validation mismatch\";\n"
+      "        reject(r, surface(cap + 1, 0, 1, 1), 16, high, \"new scroll first\");\n"
+      "        reject(r, surface(cap, 0, 1, 1), 16, \"LAZY_LIST 1 row slot 0 frame mismatch\", \"row first\");\n"
+      "        reject(r, surface(cap, 16, 1, 0), 16, bad, \"jump sequence\");\n"
+      "        reject(r, surface(cap, 15, -1, 0), 16, bad, \"jump offset\");\n"
+      "        check(r.getCommittedNodeCount() == 0, \"rejected reset\");\n"
+      "        apply(surface(cap, Long.MAX_VALUE, -1, 0));\n"
+      "        reject(r, packet(2, 0), 17, high, \"live scale\");\n"
+      "        ByteBuffer jump = packet(2, 1).put((byte) 14).putInt(1).putLong(16).putInt(-1);\n"
+      "        reject(r, jump, 16, bad, \"jump without window\");\n"
+      "        ByteBuffer frame = packet(2, 1).put((byte) 12).putInt(1).putLong(0).putInt(16).putInt(15);\n"
+      "        reject(r, frame, 16, \"LAZY_LIST 1 changed frame height without OP_LIST_WINDOW\", \"height\");\n"
+      "        for (int reply : new int[]{0, 1}) {\n"
+      "            AlienJniBridge.nativeTapeStart(11L << 56 | (reply + 1));\n"
+      "            try {\n"
+      "                r.validatePatch(packet(2, 0).array(), 20, 16);\n"
+      "                check(false, \"stale scroll\");\n"
+      "            } catch (IllegalStateException e) {\n"
+      "                check(\"Stale am_android_leaf_s: no LEAF_SCROLL_OK (op 29)\".equals(e.getMessage()),\n"
+      "                    \"stale scroll\");\n"
+      "            } finally {\n"
+      "                AlienJniBridge.nativeTapeStart(11L << 56);\n"
+      "            }\n"
+      "        }\n"
+      "        check(r.getCommittedFrameSeq() == 1 && r.getCommittedNode(1).hQ4 == 16, \"rejected delta\");\n"
+      "        rebaseChecks();\n"
+      "        AlienViewReconciler ui = new AlienViewReconciler(AmProtocol.PROFILE_UI_V1);\n"
+      "        ByteBuffer nativeView = packet(1, 1).put((byte) 1).putInt(4).put((byte) 12);\n"
+      "        reject(ui, nativeView, 16, \"VIEW_NATIVE 4 missing required PROP_NATIVE_KIND\", \"native kind\");\n"
+      "        ByteBuffer replace = packet(1, 3).putInt(8, 2).put((byte) 1).putInt(4).put((byte) 9);\n"
+      "        replace.put((byte) 5).putInt(4).put((byte) 1).putInt(4).put((byte) 0);\n"
+      "        try {\n"
+      "            apply(replace);\n"
+      "        } catch (AlienViewReconciler.PatchValidationException e) {\n"
+      "            check(false, \"recreated id rejected\");\n"
+      "        }\n"
+      "        check(r.getCommittedNode(4).kind == 0, \"recreated id\");\n"
+      "        host.close();\n"
+      "    }\n\n"))
+
   ;; Apply the patches and assert every transition, including stale dispatch and throwing callbacks.
   (def track-probe-java () -> str
-    (cat (track-probe-prefix)
+    (cat (track-probe-prefix) (scroll-probe)
       "    void run() throws Throwable {\n"
       "        ByteBuffer b = packet(1, 8);\n"
       "        int[] kinds = {9, 8, 6, 10, 0};\n"
@@ -335,10 +490,12 @@
       "            \"deferred close\");\n"
       "    }\n"
       "\n"
+      "    /** Exercise both host publication and Pass-1 validation over the same fake runtime. */\n"
       "    public static void main(String[] args) throws Throwable {\n"
       "        AlienJniBridge.ensureLoaded();\n"
       "        parity();\n"
       "        new TrackProbe().run();\n"
+      "        new TrackProbe().scrollChecks();\n"
       "        System.out.println(\"[OK] TrackProbe\");\n"
       "    }\n"
       "}\n"))
@@ -377,6 +534,28 @@
                "TRACKED_KINDS = {AmProtocol.VIEW_SCROLL_VIEW, AmProtocol.VIEW_LAZY_LIST," "publish order"
                "AlienViewReconciler.java")))
 
+  ;; Mutate the real reconciler, not its oracle. Every wrong verdict must fail at the named check.
+  (def- scroll-host-mutants () -> (list (vec str))
+    (let ((f "AlienViewReconciler.java"))
+      (list (vec "scroll stale bit" "(v & 1024L) == 0L" "v == 0L" "stale scroll" f)
+            (vec "scroll skips new" "validateSet(AmProtocol.VIEW_SCROLL_VIEW, createdScrollViewIds);" ""
+                 "new scroll first" f)
+            (vec "scroll skips live" "validateSet(AmProtocol.VIEW_SCROLL_VIEW, scroll);" "validateSet(8, null);"
+                 "live scale" f)
+            (vec "scroll frozen scale" "n.scrollContentHQ4, displayScaleQ4" "n.scrollContentHQ4, 16" "live scale" f)
+            (vec "lazy skips new" "validateSet(AmProtocol.VIEW_LAZY_LIST, createdLazyListIds);" "" "row first" f)
+            (vec "lazy skips row position" "row.yQ4 != k * n.itemHQ4" "false" "row first" f)
+            (vec "lazy wrong sequence" "st[1], n.jumpSeq" "st[1], st[1]" "jump sequence" f)
+            (vec "lazy wrong target" "n.hQ4, st[0]" "n.hQ4, n.restoreScrollYQ4" "jump offset" f)
+            (vec "lazy window not required" "listWindowUpdated == null || !listWindowUpdated.contains(id) || !match"
+                 "!match" "jump without window" f)
+            (vec "lazy no height gate" "listFrameHChanged != null && listFrameHChanged.contains(id)" "false"
+                 "height" f)
+            (vec "lazy mutates committed node" "n = nodeMut(id, \"LAZY_LIST rebase\");" "" "rebase leaked" f)
+            (vec "lazy skips rebase" "base >= 0L && base != n.logicalBaseYQ4" "false" "rebase skipped" f)
+            (vec "recreated kind not filtered" "n == null || n.kind != kind" "n == null" "recreated id rejected" f)
+            (vec "native index skipped" "validateSet(AmProtocol.VIEW_NATIVE, createdNativeIds);" "" "native kind" f))))
+
   ;; Run a fresh JVM against the same generated JNI and fake runtime as CommitProbe, then verify all host kills.
   (def check-track ((javac str) (java str) (srcs (list str)) (probe str) (wd str) (cls str)) -> i64
                    (!io !fs !fs-ro !exec)
@@ -386,7 +565,9 @@
            (out (cat (at r 1) (at r 2))))
       (if (and (= (at r 0) 0) (s/contains out "[OK] TrackProbe") (alh/jni-clean (s/split-lines out)))
         (let ((pc (vec "TrackProbe" "jvm-commit")))
-          (print "[OK] TrackProbe (200,000 JNI comparisons, real patches, receipts, bind failures and stale op 28)")
-          (if (= (alh/host-mutant-runs javac java srcs probe wd pc (host-mutants) 0) 0) 0 -1))
+          (print "[OK] TrackProbe (400,000 JNI comparisons, scrolls, receipts, bind failures and stale ops 28/29)")
+          (if (= (alh/host-mutant-runs javac java srcs probe wd pc (append (host-mutants) (scroll-host-mutants)) 0) 0)
+            0
+            -1))
         (progn (print-err (cat "[FAIL] TrackProbe: " out)) -1))))
 )
