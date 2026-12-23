@@ -1233,7 +1233,9 @@
                                                                     "-DAMPK_NOLIBC_ALIEN_MAIN" "-nostdlib" "-static" (cat "--ld-path=" lld))
                                                           (append (a64-c-units)
                                                                   (list (input-of "a64-bridge") (input-of "nolibc")
-                                                                        alno mobj m3obj dp i8 fenv "-o" bin))))) "")
+                                                                        alno mobj m3obj
+                                                                        (tc/view-obj "aarch64-linux" dir)
+                                                                        dp i8 fenv "-o" bin))))) "")
                     c2e)))
          (if (not (fx= (at c3 0) 0))
            (progn (print-err (cat "[FAIL] runtime AArch64 build: " (at c3 2))) 1)

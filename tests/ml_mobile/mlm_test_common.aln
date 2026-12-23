@@ -12,7 +12,7 @@
           host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod host-i8mm native-tiers
           opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs build-open-native-pair
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
-          audit-freestanding-targets
+          audit-freestanding-targets obj-symtab-hidden-ok-p find-llvm-bin view-obj
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
           check-header-constants wasm-mem-grow-count)
@@ -158,9 +158,15 @@
   (def opt-list ((p (? str))) -> (list str)
     (if (null p) nil (list p)))
 
+  ;; LLD selects its driver by argv[0]. Recover a canonicalized symlink only for the same trusted executable.
+  (def- linker ((key str) (name str)) -> (? str) (!fs-ro !exec)
+    (let* ((env (sh/getenv key)) (path (if (and (stringp env) (sh/exec-p env)) env (sh/which name))))
+      (if (or (null path) (not (equal (sh/basename path) "lld"))) path
+        (let ((driver (sh/path-join (sh/dirname path) name)))
+          (if (and (sh/safe-exe-p driver) (equal (sh/realpath driver) path)) driver path)))))
+
   ;; The linker for freestanding AArch64 builds: $LLD, else ld.lld on PATH.
-  (def find-lld () -> (? str) (!fs-ro !exec)
-    (let ((env (sh/getenv "LLD"))) (if (and (stringp env) (sh/exec-p env)) env (sh/which "ld.lld"))))
+  (def find-lld () -> (? str) (!fs-ro !exec) (linker "LLD" "ld.lld"))
 
   ;; A clang that targets wasm32: $WASM_CC, else clang on PATH, else the system clang, each proven by compiling an
   ;; empty unit for wasm32-unknown-unknown; nil when none does.
@@ -180,9 +186,7 @@
       (t (first-wasm-clang (cdr cands) probe obj))))
 
   ;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
-  (def find-wasm-ld () -> (? str) (!fs-ro !exec)
-    (let ((env (sh/getenv "WASM_LD")))
-      (if (and (stringp env) (sh/exec-p env)) env (sh/which "wasm-ld"))))
+  (def find-wasm-ld () -> (? str) (!fs-ro !exec) (linker "WASM_LD" "wasm-ld"))
 
   ;; Compile each C source for wasm32-unknown-unknown into dir using prefix for object names; returns
   ;; (objects . first failing result or nil).
@@ -451,10 +455,19 @@
                            "--platform" (nth 2 sp) "--minos" (nth 3 sp)
                            "--out" out) ""))))
 
-  ;; Return the five built freestanding native object paths (open + metal + Wave E3 host/metal) in dir.
+  ;; Standalone validator links need only PLAN geometry. Wasm emits a relocatable object without native MIR.
+  (def view-obj ((tgt str) (dir str)) -> str !exec
+    (let* ((obj (cat dir "/ampk_view_s-" tgt ".o"))
+           (flags (if (equal tgt "wasm32-none") nil (list "--verify-ir")))
+           (r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-O2" "--target" tgt
+                                         "--file" "ext/ml_mobile/ampk_view_s.aln" "--quoted-def" "xa-mlm-view-src"
+                                         "--out-obj" obj) flags) "")))
+      (if (fx= (at r 0) 0) obj (error (cat "PLAN geometry " tgt ": " (at r 1) (at r 2))))))
+
+  ;; Return the built freestanding native object paths in archive order.
   (def open-native-objs ((dir str)) -> (list str)
     (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")
-          (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o")))
+          (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_view_s.o")))
 
   ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
   (def build-metal-native-obj ((src str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
@@ -466,19 +479,22 @@
   (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (build-open-leaf-one "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" tgt out))
 
-  ;; Compile all five portable freestanding Typed Alien-S native objects into dir for target tgt.
+  ;; Compile all portable freestanding Typed Alien-S native objects into dir for target tgt.
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((r1 (build-open-leaf-one src "xa-mlm-open-fits-src" tgt (cat dir "/open_native_fits.o")))
            (r2 (if (fx= (at r1 0) 0)
                  (build-open-leaf-one src "xa-mlm-open-proc-src" tgt (cat dir "/open_native_proc.o")) r1))
            (r3 (if (fx= (at r2 0) 0) (build-metal-native-obj msrc tgt (cat dir "/metal_meta_native.o")) r2))
-           (r4 (if (fx= (at r3 0) 0) (build-metal-e3-obj tgt (cat dir "/metal_e3_native.o")) r3)))
-      (if (fx= (at r4 0) 0)
-        (build-open-leaf-one "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" tgt (cat dir "/host_e3_native.o"))
-        r4)))
+           (r4 (if (fx= (at r3 0) 0) (build-metal-e3-obj tgt (cat dir "/metal_e3_native.o")) r3))
+           (r5 (if (fx= (at r4 0) 0)
+                 (build-open-leaf-one "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
+                   tgt (cat dir "/host_e3_native.o")) r4)))
+      (if (fx= (at r5 0) 0)
+        (build-open-leaf-one "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" tgt (cat dir "/ampk_view_s.o"))
+        r5)))
 
   ;; Locate an LLVM binutil via env-var override, PATH, system PATH, or /opt/llvm/bin; returns path or nil.
-  (def- find-llvm-bin ((env-name str) (name str)) -> (? str) (!fs-ro !exec)
+  (def find-llvm-bin ((env-name str) (name str)) -> (? str) (!fs-ro !exec)
     (let ((ev (if (fx> (len env-name) 0) (sh/getenv-or env-name "") ""))
           (pw (sh/which name))
           (sw (sh/sys-which name))
@@ -883,7 +899,7 @@
             (if (fx> tsz 0) tsz -1))))))
 
   ;; Verify binary symbol visibility and target arch directly from ELF64 Elf64_Sym / Mach-O 64 nlist_64 records.
-  (def- obj-symtab-hidden-ok-p ((b str) (is-apple bool) (is-x64 bool)) -> bool
+  (def obj-symtab-hidden-ok-p ((b str) (is-apple bool) (is-x64 bool)) -> bool
     (if is-apple (macho64-symtab-hidden-ok-p b is-x64) (elf64-obj-hidden-ok-p b is-x64)))
 
   ;; Patch bytes in file at exact offset (used only to construct real binary negative canary objects).

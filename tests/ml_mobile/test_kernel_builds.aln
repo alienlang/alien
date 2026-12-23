@@ -671,10 +671,10 @@
         (nonblank (cdr ls))
         (cons t1 (nonblank (cdr ls)))))))
 
-;; The object names the archive must hold, one per C unit plus freestanding Typed Alien-S open/metal leaves, sorted.
+;; The object names the archive must hold, one per C unit plus freestanding Typed Alien-S leaves, sorted.
 (def- expected-members () -> (list str)
   (s/sort-strings (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
-                                "metal_e3_native.o" "host_e3_native.o")
+                                "metal_e3_native.o" "host_e3_native.o" "ampk_view_s.o")
                           (member-names (units)))))
 
 ;; Each unit's object name (ampk_x.c -> ampk_x.o).
@@ -1320,16 +1320,15 @@
     (if (null cl)
       (skip "wasm32 build: no clang that targets wasm32 (set WASM_CC)")
       (let* ((flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c")))
-             (objs (wasm-objs (units) dir))
-             (sobjs (wasm-objs-tag (units) dir "s"))
-             (robjs (wasm-objs-tag (units) dir "r"))
+             (objs (wasm-objs (units) dir)) (view (tc/view-obj "wasm32-none" dir))
+             (sobjs (wasm-objs-tag (units) dir "s")) (robjs (wasm-objs-tag (units) dir "r"))
              (c0 (wasm-compile-var cl flags nil nil (units) objs))
              (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") nil (units) sobjs) c0))
              (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl flags (list "-msimd128") t (units) robjs) c1)))
         (if (not (fx= (at c2 0) 0))
           (progn (print-err (cat "[FAIL] wasm32 compile: " (at c2 2))) 1)
           (progn (print "[PASS] wasm32 freestanding compile of every unit (scalar, SIMD128, Relaxed-SIMD)")
-                 (wasm-link-run cl dir objs sobjs robjs)))))))
+                 (wasm-link-run cl dir (cons view objs) (cons view sobjs) (cons view robjs))))))))
 
 ;; The wasm-ld exports of the text kernels' entry points: scalar + dispatch + text ops (+ SIMD/relaxed when present).
 (def- wasm-kernel-exports () -> (list str)
@@ -1667,8 +1666,7 @@
              1))))
 
 ;; Compile freestanding AArch64 units (-fPIC), link 5 stripped shared libraries with ld.lld, and gate sizes.
-;; All 5 portable freestanding Alien-S leaves (open_native_{fits,proc} + metal_{meta,e3}_native + host_e3_native)
-;; are charged strictly to core (never kso).
+;; Charge all portable Alien-S objects (open, metal, host and PLAN geometry) strictly to core.
 (def- footprint-a64 ((cl str) (lld str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((fdir (cat dir "/fp_fs"))
          (_mk (sh/mkdir-p fdir))
@@ -1906,7 +1904,7 @@
   (let* ((ws (cat dir (cat "/ampk-" (cat tag "-stripped.wasm")))) (tws (cat dir (cat "/ampk-" (cat tag "-text-stripped.wasm"))))
          (sws (cat dir (cat "/ampk-" (cat tag "-speech-stripped.wasm")))) (kws (cat dir (cat "/ampk-" (cat tag "-kernels-stripped.wasm"))))
          (vws (cat dir (cat "/ampk-" (cat tag "-vision-stripped.wasm"))))
-         (wbase (list wld "--no-entry" "--strip-all" "--compress-relocations" "-O2"))
+         (wbase (list wld "--no-entry" "--strip-all" "--compress-relocations" "-O2" (tc/view-obj "wasm32-none" dir)))
          (vls (sh/exec-cmd (append (append wbase (append (wasm-vision-exports) tier-exps)) (cons "-o" (cons vws (wasm-objs-tag (vision-units (units)) dir tag)))) ""))
          (ls (sh/exec-cmd (append (append wbase (append (wasm-exports) tier-exps)) (cons "-o" (cons ws (wasm-objs-tag (units) dir tag)))) ""))
          (tls (sh/exec-cmd (append (append wbase (append (wasm-text-exports) tier-exps)) (cons "-o" (cons tws (wasm-objs-tag (text-units (units)) dir tag)))) ""))

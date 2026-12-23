@@ -283,21 +283,23 @@
                          (af/make-ampkop 16 0 (list 4 6) (list 1 0 0) 0 0)
                          (af/make-ampkop 13 0 (list 7 8) (list 1) 0 0)
                          (af/make-ampkop 12 0 (list 7 7) (list 1) 0 0))))
-           ;; (c): non-overlapping equal-stride COPY (off=0 -> off=12, st=8, rb=4, rows=3) inside a 32-byte initialized buf 4
-           (f-c (custom-plan v 4736
+           ;; (c): vary the phase of a COPY in a fully initialized four-row buffer.
+           (copy (lambda ((st i64) (width i64) (rows i64) (off i64)) -> fx/Fixture
+                 (custom-plan v 4736
                   (list (af/make-ampkbuffer t 0 2048 6) (af/make-ampkbuffer t 2048 4 6)
                         (af/make-ampkbuffer t 2112 1280 6) (af/make-ampkbuffer t 3392 1280 6)
                         (af/make-ampkbuffer nil 4672 64 6))
                   (list (af/make-ampkrole 2 0) (af/make-ampkrole 6 1) (af/make-ampkrole 9 2) (af/make-ampkrole 10 3))
                   (list (af/make-ampkprogram 3 0 4))
-                  (list (af/make-ampkview 0 0 0 8 8 4) (af/make-ampkview 4 0 0 8 8 4)
-                        (af/make-ampkview 4 0 0 8 4 3) (af/make-ampkview 4 0 12 8 4 3)
+                  (list (af/make-ampkview 0 0 0 st st 4) (af/make-ampkview 4 0 0 st st 4)
+                        (af/make-ampkview 4 0 0 st width rows) (af/make-ampkview 4 0 off st width rows)
                         (af/make-ampkview 2 0 0 1280 640 1) (af/make-ampkview 2 0 640 1280 640 1)
-                        (af/make-ampkview 3 0 0 1280 1280 1) (af/make-ampkview 4 0 0 8 4 1) (af/make-ampkview 1 0 0 4 4 1))
-                  (list (af/make-ampkop 16 0 (list 0 1) (list 2 0 0) 0 0)
-                        (af/make-ampkop 14 0 (list 2 3) (list 4) 0 0)
+                        (af/make-ampkview 3 0 0 1280 1280 1) (af/make-ampkview 4 0 0 st 4 1)
+                        (af/make-ampkview 1 0 0 4 4 1))
+                  (list (af/make-ampkop 16 0 (list 0 1) (list (fx/ st 4) 0 0) 0 0)
+                        (af/make-ampkop 14 0 (list 2 3) (list width) 0 0)
                         (af/make-ampkop 15 0 (list 4 5 6) (list 640 640) 0 0)
-                        (af/make-ampkop 13 0 (list 7 8) (list 1) 0 0))))
+                        (af/make-ampkop 13 0 (list 7 8) (list 1) 0 0)))))
            ;; (d): layout-0 F32 weight row slice in MATMUL (tensor 0 = F32 [64, 128], slice of 64 rows at row 32)
            (b-f32 (fx/package (fx/text-fields nil) (list (fx/tensor 0 0 (list 64 128) 0)) "" nil))
            (b6 (append (text-role-bufs) (list (af/make-ampkbuffer nil 4288 1024 6) (af/make-ampkbuffer nil 5312 1024 6))))
@@ -307,7 +309,12 @@
                   (list (car (std-ops)) (af/make-ampkop 6 0 (list 5 2 6) nil 0 0)
                         (cadr (std-ops)) (at (std-ops) 2) (af/make-ampkop 21 0 (list 6 0) nil 0 0)))))
       (list (fx/fc f-ab "OK" "partial final row canonical [0,20) and complementary strided VAD_STAGE writes")
-            (fx/fc f-c "OK" "non-overlapping equal-stride COPY across different starting rows (off 0 -> 12)")
+            (fx/fc (copy 8 4 3 12) "OK"
+              "non-overlapping equal-stride COPY across different starting rows (off 0 -> 12)")
+            (fx/fcw (copy 16 12 2 12) "OP_ALIAS" 1 "COPY crosses into the second source row only by wrap phase")
+            (fx/fcw (copy 16 12 2 28) "CANONICAL" 4
+              "COPY at the exclusive end passes aliasing but crosses the canonical stride")
+            (fx/fc (copy 16 12 2 32) "OK" "COPY has the same phase but starts beyond the final source row")
             (fx/fc f-d "OK" "layout-0 F32 weight row slice permitted in MATMUL"))))
 
   ;; All positive Track 3b plans.

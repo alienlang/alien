@@ -1,0 +1,49 @@
+;;; Independent PLAN row oracle. Never use the production stride remainder test to compute expectations.
+
+(extern-c end-at "ampk_view_end" ((off i64) (st i64) (w i64) (n i64)) -> i64)
+(extern-c hit "ampk_view_hit" ((d i64) (st i64) (w i64) (n i64) (other i64)) -> i64)
+
+;; Test every pair of rows in the tiny random views, including touching endpoints.
+(def- intersect ((a i64) (b i64) (st i64) (w i64) (z i64) (i i64) (j i64) (m i64)) -> i64
+  (cond
+    ((fx= i 0) 0)
+    ((fx= j 0) (intersect (fx+ a st) 0 st w z (fx- i 1) m m))
+    ((and (fx< a (fx+ b z)) (fx< b (fx+ a w))) 1)
+    (t (intersect a (fx+ b st) st w z i (fx- j 1) m))))
+
+;; Park-Miller fits a fixnum; use successive draws rather than low bits of one power-of-two LCG.
+(def- next-seed ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
+
+;; Compare both the intersection and the exclusive end of a view near the format's 48-bit ceiling.
+(def- fuzz ((left i64) (seed i64)) -> bool !ffi
+  (if (fx= left 0) t
+    (let* ((a (next-seed seed)) (b (next-seed a)) (c (next-seed b)) (e (next-seed c))
+           (f (next-seed e)) (g (next-seed f)) (h (next-seed g))
+           (st (fx+ 1 (fxmod a 64))) (w (fx+ 1 (fxmod b st))) (z (fx+ 1 (fxmod c st)))
+           (n (fx+ 1 (fxmod e 8))) (m (fx+ 1 (fxmod f 8))) (d (fxmod g (fx* st (fx+ n 1))))
+           (off (fx- 281474976710655 (fxmod h 256))) (end (fx+ (fx+ off w) (fx* st (fx- n 1)))))
+      (and (fx= (hit d st w n z) (intersect (fx- 0 d) 0 st w z n m m))
+           (fx= (end-at off st w n) (if (fx>= end 281474976710656) -1 end))
+           (fuzz (fx- left 1) h)))))
+
+;; Exercise bit 63, a full 32-bit stride, the last legal byte, and wrap into a nonexistent next row.
+(def- limits () -> bool !ffi
+  (and (fx= (end-at 0 4294967295 4294967295 4294967295) -1)
+       (fx= (end-at 281474976710654 1 1 1) 281474976710655)
+       (fx= (end-at 281474976710655 1 1 1) -1)
+       (fx= (end-at 0 4294967295 65535 65537) 281474976710655)
+       (fx= (end-at 0 4294967295 65536 65537) -1)
+       (fx= (hit 4294967295 4294967295 1 4294967295 1) 1)
+       (fx= (hit 4294967294 4294967295 1 2 2) 1)
+       (fx= (hit 4294967294 4294967295 1 1 2) 0)
+       (fx= (hit 0 1 1 1 1) 1)
+       (fx= (hit 3 8 3 2 5) 0)
+       (fx= (hit 3 8 3 2 6) 1)
+       (fx= (hit 16 8 3 2 1) 0)
+       (fx= (hit 11 8 3 2 6) 0)))
+
+;; A mutant counts only when the linked executable explicitly reports a mismatch, not on a trap.
+(def xa-cli-main () -> i64 (!ffi !io)
+  (if (and (limits) (fuzz 100000 13849))
+    (progn (print "view oracle passed") 0)
+    (progn (print "view oracle mismatch") 1)))
