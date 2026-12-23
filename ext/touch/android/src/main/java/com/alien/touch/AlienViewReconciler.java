@@ -658,16 +658,15 @@ public final class AlienViewReconciler {
             if (createdScrollViewIds != null) {
                 AlienReconcilerSupport.validateScrollViewsInSet(createdScrollViewIds, baseNodes, stagedNodes, displayScaleQ4);
             }
-            long sPhys = AmProtocol.lazyPhysSurfaceQ4(displayScaleQ4);
             if (!isFullReset && !committedLazyListIds.isEmpty()) {
                 if (stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(4);
                 rebasedLists = AlienReconcilerSupport.validateLazyListsInSet(committedLazyListIds, baseNodes, stagedNodes,
-                    displayScaleQ4, sPhys, listFrameHChanged, listWindowUpdated, scrollToTargets, rebasedLists);
+                    displayScaleQ4, listFrameHChanged, listWindowUpdated, scrollToTargets, rebasedLists);
             }
             if (createdLazyListIds != null) {
                 if (stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(4);
                 rebasedLists = AlienReconcilerSupport.validateLazyListsInSet(createdLazyListIds, baseNodes, stagedNodes,
-                    displayScaleQ4, sPhys, listFrameHChanged, listWindowUpdated, scrollToTargets, rebasedLists);
+                    displayScaleQ4, listFrameHChanged, listWindowUpdated, scrollToTargets, rebasedLists);
             }
             if (createdNativeIds != null) {
                 AlienReconcilerSupport.validateCreatedNativeNodes(createdNativeIds, baseNodes, stagedNodes);
