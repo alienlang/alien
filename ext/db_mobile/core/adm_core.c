@@ -1404,10 +1404,6 @@ uint32_t adm_shell_reserved_slots(const AdmShell *shell) {
  * ADME v1 seal helpers (opt-in via AdmSealOps / -DADM_HAS_SEAL)
  * -------------------------------------------------------------------------- */
 
-static int64_t seal_seg_kind_from_adms(const uint8_t *raw, size_t len) {
-    return (raw != NULL) ? adm_s_admn_seg_meta_and_seal(2, raw, (int64_t)len, NULL, 0, NULL) : 0;
-}
-
 _Static_assert(sizeof(AdmSealSegEntry) == 80u && offsetof(AdmSealSegEntry, name) == 0u &&
                offsetof(AdmSealSegEntry, kind) == 64u && offsetof(AdmSealSegEntry, expected_len) == 72u &&
                sizeof(void *) == 8u && sizeof(long) == 8u &&
@@ -1424,7 +1420,7 @@ _Static_assert(sizeof(AdmSealSegEntry) == 80u && offsetof(AdmSealSegEntry, name)
                "AdmSealSegEntry/Wave 4A layout, LP64 & signedness");
 _Static_assert(sizeof(off_t) >= 8u, "64-bit off_t required");
 _Static_assert(ADM_QUAR_CAP == 64u && ADM_EARLY_FLUSH_CAP == 448u && ADM_MAX_LOGS == 16u &&
-               ADM_MAX_SEG_META == 448u && ADM_ADMN_SLOT_BYTES == 65536u &&
+               ADM_MAX_SEG_META == 448u && ADM_ADMN_SLOT_BYTES == 65536u && ADM_LOAD_CHUNK_BYTES == 1048576u &&
                ADM_ADME_LOG_HEADER_BYTES == 100u && ADM_ADMS_MAX_FILE_BYTES == 67108948u &&
                ADM_ADMS_V2_MAX_FILE_BYTES == 67113060u && ADM_MMAP_FLAG_V2_CAP == 0x0100 &&
                ADM_U60_MAX == UINT64_C(1152921504606846975), "adm_core_leaf_s constants");
@@ -1494,8 +1490,10 @@ void adm_db_request_ckpt_cancel(AdmDbHandle *h) { if (h != NULL) (void)adm_s_ckp
 uint32_t adm_db_mapped_segment_count(const AdmDbHandle *h) { return (h != NULL) ? atomic_load_explicit(&h->mapped_seg_count, memory_order_acquire) : 0u; }
 static int32_t map_seal_err(int64_t rc) { return (int32_t)adm_s_map_status(3, rc); }
 
-static int32_t seal_validate_key_cfg(const AdmSealKeyConfig *cfg) {
-    if (cfg == NULL) return ADM_ERR_BAD_ARG;
+/* Create/open seal admission: OK without a seal config, UNSUPPORTED_PROFILE without seal ops, else the key checks. */
+static int32_t seal_validate_key_cfg(const AdmShell *sh, const AdmSealKeyConfig *cfg) {
+    if (cfg == NULL) return ADM_OK;
+    if (!sh->has_seal_ops) return ADM_ERR_UNSUPPORTED_PROFILE;
     int64_t kv[8] = { cfg->db_id != NULL, (int64_t)cfg->db_id_len, cfg->dek_atrest != NULL, (int64_t)cfg->dek_atrest_len,
                       (int64_t)cfg->group_id, cfg->dek_sync != NULL, (int64_t)cfg->dek_sync_len, (int64_t)cfg->min_generation };
     return (int32_t)adm_s_seal_key_cfg_check(kv);
@@ -1675,7 +1673,7 @@ static int32_t seal_create_artifacts(AdmShell *shell, const AdmSealKeyConfig *se
     uint8_t log1_salt[ADM_SEAL_SALT_BYTES];
     st = seal_random_nonzero_salt(log1_salt);
     if (st == ADM_OK) {
-        int64_t gkind = seal_seg_kind_from_adms(gen_p, gen_n);
+        int64_t gkind = adm_s_admn_seg_meta_and_seal(2, gen_p, (int64_t)gen_n, NULL, 0, NULL);
         if (gkind == 0) gkind = ADM_SEG_KIND_GENESIS;
         st = seal_segment_alloc(shell, kr, gkind, "genesis.adms", gen_p, gen_n, out_gen, out_gen_len);
     }
@@ -1713,11 +1711,8 @@ static int32_t adm_db_create_impl(AdmShell *shell, const char *db_name, int32_t 
     *out_resp_len = 0u;
     if (!shell_check_direct_owner(shell)) return ADM_ERR_LOCKED;
     if (!shell->thread_started) return ADM_ERR_UNSUPPORTED_PLATFORM;
-    if (seal_cfg != NULL) {
-        if (!shell->has_seal_ops) return ADM_ERR_UNSUPPORTED_PROFILE;
-        int32_t kst = seal_validate_key_cfg(seal_cfg);
-        if (kst != ADM_OK) return kst;
-    }
+    int32_t kst = seal_validate_key_cfg(shell, seal_cfg);
+    if (kst != ADM_OK) return kst;
 
     int64_t ch_in[4] = { (int64_t)heap_budget, (int64_t)shell->default_heap_budget,
                          (int64_t)shell->runtime_overhead_bytes, (int64_t)shell->bootstrap_allowance_bytes };
@@ -2012,8 +2007,11 @@ static int32_t open_select_sealed(AdmOpenCtx *oc, const AdmSealKeyConfig *seal_c
     return st;
 }
 
-static bool admn_slot_hdr_looks_sealed(const uint8_t *s, size_t n) {
-    return adm_s_admn_seg_meta_and_seal(3, s, (int64_t)n, NULL, 0, NULL) != 0;
+/* Plaintext-open sealed-manifest probe: 0 unless slot s looks sealed, else the CRC32C-checked mode 1 verdict. */
+static int64_t admn_slot_sealed_probe(const uint8_t *s, size_t n) {
+    if (adm_s_admn_seg_meta_and_seal(3, s, (int64_t)n, NULL, 0, NULL) == 0) return 0;
+    int64_t c = (int64_t)adm_crc32c(s, ADM_ADMN_SLOT_BYTES - 4u);
+    return adm_s_admn_seg_meta_and_seal(1, s, (int64_t)n, NULL, 0, &c);
 }
 
 static int32_t open_phase_select(AdmOpenCtx *oc, const AdmSealKeyConfig *seal_cfg) {
@@ -2032,17 +2030,8 @@ static int32_t open_phase_select(AdmOpenCtx *oc, const AdmSealKeyConfig *seal_cf
         if (st != ADM_OK) goto rel_slots;
     }
     uint8_t *s0 = s0a ? (s0a + ADM_SLOT_FRAME_HEAD) : NULL, *s1 = s1a ? (s1a + ADM_SLOT_FRAME_HEAD) : NULL;
-    int64_t sr0 = 0, sr1 = 0;
-    if (seal_cfg == NULL) {
-        if (admn_slot_hdr_looks_sealed(s0, n0)) {
-            int64_t c0 = (int64_t)adm_crc32c(s0, ADM_ADMN_SLOT_BYTES - 4u);
-            sr0 = adm_s_admn_seg_meta_and_seal(1, s0, (int64_t)n0, NULL, 0, &c0);
-        }
-        if (sr0 == 0 && admn_slot_hdr_looks_sealed(s1, n1)) {
-            int64_t c1 = (int64_t)adm_crc32c(s1, ADM_ADMN_SLOT_BYTES - 4u);
-            sr1 = adm_s_admn_seg_meta_and_seal(1, s1, (int64_t)n1, NULL, 0, &c1);
-        }
-    }
+    int64_t sr0 = (seal_cfg == NULL) ? admn_slot_sealed_probe(s0, n0) : 0;
+    int64_t sr1 = (seal_cfg == NULL && sr0 == 0) ? admn_slot_sealed_probe(s1, n1) : 0;
     int64_t sp1[7] = { s0 != NULL, (int64_t)n0, s1 != NULL, (int64_t)n1, seal_cfg != NULL, sr0, sr1 };
     int64_t pre_st = adm_s_core_op_guard(1, sp1, NULL);
     if (pre_st < 0) { st = (int32_t)pre_st; goto rel_slots; }
@@ -2096,6 +2085,29 @@ rel_slots:
     return st;
 }
 
+/* ADME log_unseal (kind 7) of ct (always freed) via lv = {seq, cut, frontier}; log_cnt -1 = suspect header probe. */
+static int32_t open_unseal_log_buf(AdmOpenCtx *oc, const int64_t *lv, int64_t log_cnt, uint8_t *ct, size_t ct_len,
+                                   size_t lout_cap, uint8_t **out_pt, size_t *out_len) {
+    size_t lreq_len = 72u + ct_len;
+    uint8_t *lreq = NULL, *lout = NULL;
+    if (!seal_alloc_pair(lreq_len, lout_cap, &lreq, &lout)) { free(ct); return ADM_ERR_CAPACITY_EXCEEDED; }
+    if (adm_s_seal_pack_unseal_log_req((const uint8_t *)oc->db->seal_logs, (int64_t)sizeof(oc->db->seal_logs),
+                                       log_cnt, lv, lreq, (int64_t)lreq_len) == 0) {
+        free(lreq); free(lout); free(ct); return ADM_ERR_CORRUPT;
+    }
+    if (ct_len > 0u) memcpy(lreq + 72u, ct, ct_len);
+    int64_t lurc = 0;
+    int32_t st = seal_call_buf(oc->shell, 7, oc->db->seal_kr, 0, 0, lreq, (int64_t)lreq_len, lout, (int64_t)lout_cap,
+                               &lurc);
+    adm_seal_wipe_bytes(lreq, lreq_len); free(lreq); free(ct);
+    if (st != ADM_OK) { adm_seal_wipe_bytes(lout, lout_cap); free(lout); return st; }
+    if ((size_t)lurc > ADM_ADMQ_MAX_BYTES) {
+        adm_seal_wipe_bytes(lout, (size_t)lurc); free(lout); return ADM_ERR_CORRUPT;
+    }
+    *out_pt = lout; *out_len = (size_t)lurc;
+    return ADM_OK;
+}
+
 static int32_t open_inspect_suspect_batch(AdmOpenCtx *oc, char susp_names[][64], uint32_t take,
                                           size_t inspect_dir_cnt, uint8_t **resp, size_t *rlen, AdmMvCur *cur) {
     uint64_t susp_sizes[32], batch_bytes = 256u;
@@ -2126,19 +2138,12 @@ static int32_t open_inspect_suspect_batch(AdmOpenCtx *oc, char susp_names[][64],
         if (st != ADM_OK) { free(sbuf); err = st; break; }
         uint64_t exp_seq = (uint64_t)eng_name(2, susp_names[i]);
         if (oc->db->sealed) {
-            size_t lreq_len = 72u + got;
-            uint8_t *lreq = (uint8_t *)malloc(lreq_len), *lout = (uint8_t *)malloc(64u);
-            if (lreq == NULL || lout == NULL) { free(lreq); free(lout); free(sbuf); err = ADM_ERR_CAPACITY_EXCEEDED; break; }
             int64_t sv[3] = { (int64_t)exp_seq, 0, 0 };
-            (void)adm_s_seal_pack_unseal_log_req(NULL, 0, -1, sv, lreq, 72);
-            if (got > 0u) memcpy(lreq + 72u, sbuf, got);
-            int64_t lurc = 0;
-            st = seal_call_buf(oc->shell, 7, oc->db->seal_kr, 0, 0, lreq, (int64_t)lreq_len, lout, 64, &lurc);
-            adm_seal_wipe_bytes(lreq, lreq_len); free(lreq); free(sbuf);
-            if (st != ADM_OK || lurc != (int64_t)ADM_ADML_HEADER_BYTES) {
-                adm_seal_wipe_bytes(lout, 64u); free(lout); err = (st != ADM_OK) ? st : ADM_ERR_CORRUPT; break;
+            st = open_unseal_log_buf(oc, sv, -1, sbuf, got, 64u, &sbuf, &got);
+            if (st == ADM_OK && got != (size_t)ADM_ADML_HEADER_BYTES) {
+                adm_seal_wipe_bytes(sbuf, 64u); free(sbuf); st = ADM_ERR_CORRUPT;
             }
-            sbuf = lout; got = (size_t)lurc;
+            if (st != ADM_OK) { err = st; break; }
         } else if (got > (size_t)ADM_ADMQ_MAX_BYTES - 1024u) {
             bool hdr_ok = false;
             if (!verify_plaintext_suspect_log_clean(sbuf, got, &hdr_ok)) { free(sbuf); err = ADM_ERR_CORRUPT; break; }
@@ -2245,54 +2250,32 @@ static int32_t open_phase_inspect(AdmOpenCtx *oc) {
     return ADM_ERR_CORRUPT;
 }
 
-static int32_t open_stream_chunks(AdmOpenCtx *oc, const char *fname, const uint8_t *buf, uint64_t tot) {
-    size_t flen = strlen(fname), mcap = ADM_LOAD_CHUNK_BYTES + flen + 64u;
-    uint8_t *msg = (uint8_t *)malloc(mcap);
-    if (msg == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
-    int32_t st = ADM_OK;
-    for (uint64_t off = 0u; off < tot; ) {
-        size_t want = (size_t)((tot - off > ADM_LOAD_CHUNK_BYTES) ? ADM_LOAD_CHUNK_BYTES : (tot - off)), got = want;
-        int64_t lv[4] = { (int64_t)off, (int64_t)tot, (int64_t)want, 0 };
-        int64_t pre = adm_s_admq_blob_frame(msg, (int64_t)mcap, 1, lv, (const uint8_t *)fname, (int64_t)flen);
-        if (pre < 17) { st = ADM_ERR_CAPACITY_EXCEEDED; break; }
-        if (buf != NULL) {
-            memcpy(msg + (size_t)lv[3], buf + off, want);
-        } else {
-            st = (int32_t)adm_store_handle_read_file(oc->h, fname, off, msg + (size_t)lv[3], want, &got);
-            if (st != ADM_OK || got == 0u) { st = (st != ADM_OK) ? st : ADM_ERR_CORRUPT; break; }
-            if (got != want) {
-                lv[2] = (int64_t)got;
-                pre = adm_s_admq_blob_frame(msg, (int64_t)mcap, 1, lv, (const uint8_t *)fname, (int64_t)flen);
-            }
+/* Send one adm_s_load_walk OP-LOAD-CHUNK request rq = {3, off, n, src, tot} (walker-validated: 1 <= n <= 1 MiB,
+ * off + n <= tot, src 2 only over the tot-byte buf): n bytes of buf at off, or read from the file (src 1, short reads
+ * re-framed). *msg (1 MiB + name scratch) is allocated on first use; *sent gets the framed byte count. */
+static int32_t open_send_load_chunk(AdmOpenCtx *oc, const char *fname, const int64_t *rq, const uint8_t *buf,
+                                    uint8_t **msg, size_t *sent) {
+    size_t flen = strlen(fname), mcap = ADM_LOAD_CHUNK_BYTES + flen + 64u, want = (size_t)rq[2];
+    int64_t lv[4] = { rq[1], rq[4], rq[2], 0 };
+    if (*msg == NULL && (*msg = (uint8_t *)malloc(mcap)) == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
+    int64_t pre = adm_s_admq_blob_frame(*msg, (int64_t)mcap, 1, lv, (const uint8_t *)fname, (int64_t)flen);
+    if (pre < 17) return ADM_ERR_CAPACITY_EXCEEDED;
+    *sent = want;
+    if (rq[3] == 2) {
+        memcpy(*msg + (size_t)lv[3], buf + (size_t)rq[1], want);
+    } else {
+        int32_t st = (int32_t)adm_store_handle_read_file(oc->h, fname, (uint64_t)rq[1], *msg + (size_t)lv[3], want,
+                                                         sent);
+        if (st != ADM_OK || *sent == 0u) return (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
+        if (*sent != want) {
+            lv[2] = (int64_t)*sent;
+            pre = adm_s_admq_blob_frame(*msg, (int64_t)mcap, 1, lv, (const uint8_t *)fname, (int64_t)flen);
         }
-        uint8_t *resp = NULL; size_t rlen = 0u; AdmMvCur cur;
-        st = engine_send_admq_crc(oc->shell, oc->eh, msg, pre, oc->db->sealed, &resp, &rlen, &cur);
-        if (st != ADM_OK) break;
-        free(resp);
-        off += (uint64_t)got;
     }
-    free(msg);
+    uint8_t *resp = NULL; size_t rlen = 0u; AdmMvCur cur;
+    int32_t st = engine_send_admq_crc(oc->shell, oc->eh, *msg, pre, oc->db->sealed, &resp, &rlen, &cur);
+    if (st == ADM_OK) free(resp);
     return st;
-}
-
-static int32_t open_unseal_log_buf(AdmOpenCtx *oc, const char *fname, uint8_t *ct, size_t ct_len,
-                                   uint8_t **out_pt, size_t *out_len) {
-    size_t lreq_len = 72u + ct_len, lout_cap = ct_len + 4096u;
-    uint8_t *lreq = NULL, *lout = NULL;
-    if (!seal_alloc_pair(lreq_len, lout_cap, &lreq, &lout)) { free(ct); return ADM_ERR_CAPACITY_EXCEEDED; }
-    int64_t lv[3] = { eng_name(2, fname), (int64_t)oc->seal_cut_lsn, (int64_t)oc->seal_durable_frontier };
-    if (adm_s_seal_pack_unseal_log_req((const uint8_t *)oc->db->seal_logs, (int64_t)sizeof(oc->db->seal_logs),
-                                       (int64_t)oc->db->seal_log_count, lv, lreq, (int64_t)lreq_len) == 0) {
-        free(lreq); free(lout); free(ct); return ADM_ERR_CORRUPT;
-    }
-    if (ct_len > 0u) memcpy(lreq + 72u, ct, ct_len);
-    int64_t lurc = 0;
-    int32_t st = seal_call_buf(oc->shell, 7, oc->db->seal_kr, 0, 0, lreq, (int64_t)lreq_len, lout, (int64_t)lout_cap, &lurc);
-    adm_seal_wipe_bytes(lreq, lreq_len); free(lreq); free(ct);
-    if (st != ADM_OK) { free(lout); return st; }
-    if ((size_t)lurc > ADM_ADMQ_MAX_BYTES) { adm_seal_wipe_bytes(lout, (size_t)lurc); free(lout); return ADM_ERR_CORRUPT; }
-    *out_pt = lout; *out_len = (size_t)lurc;
-    return ADM_OK;
 }
 
 /* Shared host mmap attach + mapped_segs recording + unpin/revoke-on-OOM helper for open and checkpoint. */
@@ -2319,26 +2302,9 @@ static int32_t db_attach_mapped_seg_locked(AdmShell *sh, AdmDbHandle *db, AdmSto
     return ADM_OK;
 }
 
-static int32_t open_try_mmap_seg(AdmOpenCtx *oc, const char *fname, int64_t skind, bool v2_rows_cap,
-                                 uint64_t exp_len, uint64_t max_raw, uint64_t *out_fsz, bool *have_fsz,
-                                 bool *did_mmap) {
-    *did_mmap = false;
-    uint64_t map_len = exp_len;
-    if (map_len == 0u) {
-        int32_t st = (int32_t)adm_store_handle_file_size(oc->h, fname, out_fsz);
-        if (st != ADM_OK || *out_fsz > max_raw) return (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
-        *have_fsz = true; map_len = *out_fsz;
-    }
-    if (map_len < ADM_ADMS_MIN_BYTES || map_len > max_raw) return ADM_OK;
-    bool want_random = false;
-#ifdef ADM_ENABLE_TEST_HOOKS
-    const char *env = getenv("ADM_BENCH_MADV_RANDOM");
-    want_random = (skind == ADM_SEG_KIND_ROWS && env != NULL && env[0] == '1');
-#endif
-    int sk = (int)skind | (v2_rows_cap ? ADM_MMAP_FLAG_V2_CAP : 0) | (want_random ? ADM_MMAP_FLAG_RANDOM : 0);
-    return db_attach_mapped_seg_locked(oc->shell, oc->db, oc->h, oc->eh, fname, map_len, sk, false, did_mmap);
-}
-
+/* Load one engine file: adm_s_load_walk (adm_core_s.aln) owns the host mmap / 4 KiB small-read / size / chunk-stream /
+ * sealed-open / read / unseal plan and re-validates every request; C performs each store, seal, or engine call.
+ * k == 2 means host-mapped or fully streamed; k == 0 frames the buffered bytes as one inline OP-LOAD. */
 static int32_t open_phase_load_one(AdmOpenCtx *oc, const char *fname, bool do_fin, bool *any_non_inline) {
     AdmDbHandle *db = oc->db;
     int64_t fk = (strncmp(fname, "log-", 4u) == 0) ? 1 : 0, skind = 0;
@@ -2346,50 +2312,52 @@ static int32_t open_phase_load_one(AdmOpenCtx *oc, const char *fname, bool do_fi
     if (fk == 0) seal_lookup_seg_meta(oc, fname, &skind, &exp_len);
     int64_t lp_in[4] = { db->sealed ? 1 : 0, fk, skind, (int64_t)db->manifest_feat_flags }, lp_out[2] = {0};
     (void)adm_s_core_policy(4, lp_in, lp_out);
-    uint64_t max_raw = (uint64_t)lp_out[1];
-    bool have_fsz = false, fbuf_stack = false;
-    int32_t st = ADM_OK;
     int64_t om[5] = { fk, db->mmap_active, db->sealed,
                       (int64_t)atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed), skind };
-    if (adm_s_core_op_guard(3, om, NULL) != 0) {
-        bool did_mmap = false;
-        st = open_try_mmap_seg(oc, fname, skind, lp_out[0] != 0, exp_len, max_raw, &fsz, &have_fsz, &did_mmap);
-        if (st != ADM_OK || did_mmap) { if (did_mmap) *any_non_inline = true; return st; }
+    bool want_random = false, did_mmap = false;
+#ifdef ADM_ENABLE_TEST_HOOKS
+    const char *env = getenv("ADM_BENCH_MADV_RANDOM");
+    want_random = (skind == ADM_SEG_KIND_ROWS && env != NULL && env[0] == '1');
+#endif
+    int sk = (int)skind | ((lp_out[0] != 0) ? ADM_MMAP_FLAG_V2_CAP : 0) | (want_random ? ADM_MMAP_FLAG_RANDOM : 0);
+    int64_t ws[14] = { 0, fk | (db->sealed ? 2 : 0) | ((adm_s_core_op_guard(3, om, NULL) != 0) ? 4 : 0),
+                       (int64_t)exp_len, lp_out[1], skind }, rq[5] = { 0 }, rc = 0, k = 0;
+    uint8_t small_buf[4096], *fbuf = NULL, *cmsg = NULL, smsg[4224], *resp = NULL;
+    size_t got = 0u, rlen = 0u, sent = 0u;
+    while ((k = adm_s_load_walk(ws, rc, rq)) == 1) {
+        if (rq[0] == 0) {
+            rc = (int64_t)adm_store_handle_file_size(oc->h, fname, &fsz);
+        } else if (rq[0] == 1) {
+            rc = db_attach_mapped_seg_locked(oc->shell, db, oc->h, oc->eh, fname, (uint64_t)rq[1], sk, false,
+                                             &did_mmap);
+            if (rc == ADM_OK && did_mmap) rc = 1;
+        } else if (rq[0] == 2) {
+            rc = (int64_t)adm_store_handle_read_small_ro(oc->h, fname, (uint64_t)lp_out[1], small_buf,
+                                                         sizeof(small_buf), &fsz, &got);
+            if (rc == ADM_OK) fbuf = small_buf;
+        } else if (rq[0] == 3) {
+            rc = open_send_load_chunk(oc, fname, rq, fbuf, &cmsg, &sent);
+            ws[12] = (int64_t)sent;
+        } else if (rq[0] == 4) {
+            rc = seal_open_segment_from_file(oc->shell, oc->h, db->seal_kr, skind, fname, fsz, false, &fbuf, &got);
+            if (rc == ADM_OK && adm_s_admq_check_op(fbuf, (int64_t)got, 2, 0, 0) == 0) rc = ADM_ERR_CORRUPT;
+        } else if (rq[0] == 5) {
+            fbuf = (rq[1] == 1) ? small_buf : (uint8_t *)malloc((size_t)(fsz > 0u ? fsz : 1u));
+            rc = (fbuf == NULL) ? ADM_ERR_CAPACITY_EXCEEDED
+                                : (int64_t)adm_store_handle_read_file(oc->h, fname, 0u, fbuf, (size_t)fsz, &got);
+        } else { /* op 6: open_unseal_log_buf always consumes (frees) the heap ciphertext. */
+            int64_t lv[3] = { eng_name(2, fname), (int64_t)oc->seal_cut_lsn, (int64_t)oc->seal_durable_frontier };
+            uint8_t *ct = fbuf;
+            fbuf = NULL;
+            rc = open_unseal_log_buf(oc, lv, (int64_t)db->seal_log_count, ct, got, got + 4096u, &fbuf, &got);
+        }
+        ws[5] = (int64_t)fsz; ws[6] = (int64_t)got;
     }
-    uint8_t small_buf[4096], *fbuf = NULL, smsg[4224], *resp = NULL;
-    size_t got = 0u, rlen = 0u;
-    if (!db->sealed && !have_fsz) {
-        AdmStatus sst = adm_store_handle_read_small_ro(oc->h, fname, max_raw, small_buf, sizeof(small_buf), &fsz, &got);
-        if (sst == ADM_OK) { have_fsz = true; fbuf = small_buf; fbuf_stack = true; }
-        else if (sst == ADM_ERR_CAPACITY_EXCEEDED) have_fsz = true;
-        else if (sst != ADM_ERR_BUSY) return (int32_t)sst;
-    }
-    if (!have_fsz && ((st = (int32_t)adm_store_handle_file_size(oc->h, fname, &fsz)) != ADM_OK || fsz > max_raw))
-        return (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
-    if (!db->sealed && fbuf == NULL && fsz > ADM_LOAD_CHUNK_BYTES) {
-        if ((st = open_stream_chunks(oc, fname, NULL, fsz)) == ADM_OK) *any_non_inline = true;
-        return st;
-    }
-    if (fbuf == NULL && db->sealed && fk == 0) {
-        if (skind == 0) return ADM_ERR_CORRUPT;
-        if ((st = seal_open_segment_from_file(oc->shell, oc->h, db->seal_kr, skind, fname, fsz, false, &fbuf, &got)) != ADM_OK) return st;
-        if (adm_s_admq_check_op(fbuf, (int64_t)got, 2, 0, 0) == 0) { adm_seal_wipe_bytes(fbuf, got); free(fbuf); return ADM_ERR_CORRUPT; }
-    } else if (fbuf == NULL) {
-        if (!db->sealed && fsz <= sizeof(small_buf)) { fbuf = small_buf; fbuf_stack = true; }
-        else if ((fbuf = (uint8_t *)malloc((size_t)(fsz > 0u ? fsz : 1u))) == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
-        if ((st = (int32_t)adm_store_handle_read_file(oc->h, fname, 0u, fbuf, (size_t)fsz, &got)) != ADM_OK) { if (!fbuf_stack) free(fbuf); return st; }
-        if (db->sealed && (st = open_unseal_log_buf(oc, fname, fbuf, got, &fbuf, &got)) != ADM_OK) return st;
-    }
-    if (got > ADM_LOAD_CHUNK_BYTES) {
-        st = open_stream_chunks(oc, fname, fbuf, (uint64_t)got);
-        if (db->sealed) adm_seal_wipe_bytes(fbuf, got);
-        if (!fbuf_stack) free(fbuf);
-        if (st == ADM_OK) *any_non_inline = true;
-        return st;
-    }
-    if (fk == 1 && eng_name(2, fname) == oc->active_log_seq) oc->loaded_active_log_size = (uint64_t)got;
+    int32_t st = (k < 0) ? (int32_t)k : ADM_OK;
+    if (k == 2) *any_non_inline = true;
+    if (k == 0 && fk == 1 && eng_name(2, fname) == oc->active_log_seq) oc->loaded_active_log_size = (uint64_t)got;
     size_t flen = strlen(fname), mcap = 45u + flen + got;
-    uint8_t *msg = (mcap <= sizeof(smsg)) ? smsg : (uint8_t *)malloc(mcap);
+    uint8_t *msg = (k != 0) ? NULL : (mcap <= sizeof(smsg)) ? smsg : (uint8_t *)malloc(mcap);
     if (msg != NULL) {
         int64_t lv[4] = { fk, (int64_t)got, do_fin ? 1 : 0, 0 };
         int64_t pre = adm_s_admq_blob_frame(msg, (int64_t)mcap, 2, lv, (const uint8_t *)fname, (int64_t)flen);
@@ -2404,9 +2372,10 @@ static int32_t open_phase_load_one(AdmOpenCtx *oc, const char *fname, bool do_fi
             }
             free(resp);
         }
-    } else st = ADM_ERR_CAPACITY_EXCEEDED;
-    if (db->sealed) adm_seal_wipe_bytes(fbuf, got);
-    if (!fbuf_stack) free(fbuf);
+    } else if (k == 0) st = ADM_ERR_CAPACITY_EXCEEDED;
+    free(cmsg);
+    if (db->sealed && fbuf != NULL) adm_seal_wipe_bytes(fbuf, got);
+    if (fbuf != small_buf) free(fbuf);
     return st;
 }
 
@@ -2576,11 +2545,8 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     if (out_dur_degraded != NULL) *out_dur_degraded = 0;
     if (!shell_check_direct_owner(shell)) return ADM_ERR_LOCKED;
     if (!shell->thread_started) return ADM_ERR_UNSUPPORTED_PLATFORM;
-    if (seal_cfg != NULL) {
-        if (!shell->has_seal_ops) return ADM_ERR_UNSUPPORTED_PROFILE;
-        int32_t kst = seal_validate_key_cfg(seal_cfg);
-        if (kst != ADM_OK) return kst;
-    }
+    int32_t kst = seal_validate_key_cfg(shell, seal_cfg);
+    if (kst != ADM_OK) return kst;
     if (pol_r != 0) return (int32_t)pol_r;
     uint64_t stage1 = (uint64_t)op_out[0];
     int32_t st = admit_reserve(shell, 1u, stage1, stage1, true);
@@ -3010,22 +2976,18 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
     uint8_t *pub_resp = NULL; size_t pub_len = 0u; uint32_t admr_st = 999u; AdmMvCur cur;
     st = send_op_small_scratch(h, ADM_OP_PERSISTED, 1, lsn, 0, &pub_resp, &pub_len, &admr_st, &cur);
     if (st != ADM_OK) return st;
-    if (admr_st != ADM_ADMR_STATUS_OK) {
-        if (out_pub_resp != NULL && out_pub_len != NULL) { *out_pub_resp = pub_resp; *out_pub_len = pub_len; return ADM_OK; }
-        return map_admr_status(admr_st);
-    }
     int64_t dv0[7] = { 0, h->dur_mode, flush_before_publish, explicit_flush, lsn, (int64_t)h->flushed_lsn, 0 };
-    if (adm_s_core_lifecycle_plan(1, dv0, NULL) != 0) {
+    if (admr_st == ADM_ADMR_STATUS_OK && adm_s_core_lifecycle_plan(1, dv0, NULL) != 0) {
         int64_t nfl = 0;
         if ((st = db_flush_active_log(h, lsn, true, &nfl)) != ADM_OK) return st;
         st = send_op_small_scratch(h, ADM_OP_FLUSHED, 1, lsn, 0, &pub_resp, &pub_len, &admr_st, &cur);
         if (st != ADM_OK) return st;
-        if (admr_st != ADM_ADMR_STATUS_OK) {
-            if (out_pub_resp != NULL && out_pub_len != NULL) { *out_pub_resp = pub_resp; *out_pub_len = pub_len; return ADM_OK; }
-            return map_admr_status(admr_st);
-        }
-        h->flushed_lsn = (uint64_t)nfl;
+        if (admr_st == ADM_ADMR_STATUS_OK) h->flushed_lsn = (uint64_t)nfl;
     }
+    if (admr_st != ADM_ADMR_STATUS_OK && out_pub_resp != NULL && out_pub_len != NULL) { /* PERSISTED/FLUSHED refusal */
+        *out_pub_resp = pub_resp; *out_pub_len = pub_len; return ADM_OK;
+    }
+    if (admr_st != ADM_ADMR_STATUS_OK) return map_admr_status(admr_st);
     if (out_pub_resp != NULL) *out_pub_resp = pub_resp;
     if (out_pub_len != NULL) *out_pub_len = pub_len;
     return ADM_OK;
@@ -3431,13 +3393,6 @@ static int32_t verify_unsealed_ckpt_readback(AdmStoreHandle *sh, const char *seg
     return res;
 }
 
-static bool verify_sealed_inner_v1(const uint8_t *pt, size_t pt_len, int32_t exp_kind,
-                                   uint64_t exp_len, uint32_t exp_crc) {
-    if (pt == NULL || pt_len < ADM_ADMS_MIN_BYTES || pt_len > ADM_ADMS_MAX_FILE_BYTES) return false;
-    int64_t v[4] = { (int64_t)exp_kind, (int64_t)exp_len, (int64_t)exp_crc, (int64_t)adm_crc32c(pt, pt_len - 4u) };
-    return adm_s_verify_sealed_inner_v1(pt, (int64_t)pt_len, v) == 1;
-}
-
 /* Atomic runtime seg-format setter (spec §3.3): checks atomic ckpt_in_flight BEFORE direct-owner & op_mu (-> BUSY),
  * blocks sealed handles from switching to v2, samples trusted free_bytes, and sends OP-MAINTAIN [30, fmt, free_b]. */
 int32_t adm_db_set_seg_format(AdmDbHandle *h, int32_t seg_format) {
@@ -3474,9 +3429,10 @@ static int32_t ckpt_write_verify_sealed_seg(AdmDbHandle *h, const char *name,
         st = stream_ckpt_seg(h, name, &plain, &stream_n);
         src = plain; src_len = (size_t)stream_n;
     }
-    if (st == ADM_OK && !verify_sealed_inner_v1(src, src_len, exp_kind, exp_len, exp_crc)) st = ADM_ERR_CORRUPT;
+    if (st == ADM_OK && adm_hc_verify_sealed_inner_v1(src, src_len, exp_kind, exp_len, exp_crc) != 1)
+        st = ADM_ERR_CORRUPT;
     if (st == ADM_OK) {
-        int64_t det = seal_seg_kind_from_adms(src, src_len);
+        int64_t det = adm_s_admn_seg_meta_and_seal(2, src, (int64_t)src_len, NULL, 0, NULL);
         if (det != 0) skind = det;
         st = seal_segment_alloc(h->shell, h->seal_kr, skind, name, src, src_len, &s_seg, &s_len);
         if (st == ADM_OK) {
@@ -3496,7 +3452,8 @@ static int32_t ckpt_write_verify_sealed_seg(AdmDbHandle *h, const char *name,
     if (st == ADM_OK) st = (int32_t)adm_s_core_op_guard(6, sv, NULL);
     if (st == ADM_OK) {
         st = seal_open_segment_from_file(h->shell, &h->store_h, h->seal_kr, skind, name, disk_sz, true, &pt_rb, &pt_rb_len);
-        if (st == ADM_OK && !verify_sealed_inner_v1(pt_rb, pt_rb_len, exp_kind, exp_len, exp_crc)) st = ADM_ERR_CORRUPT;
+        if (st == ADM_OK && adm_hc_verify_sealed_inner_v1(pt_rb, pt_rb_len, exp_kind, exp_len, exp_crc) != 1)
+            st = ADM_ERR_CORRUPT;
         if (pt_rb != NULL) adm_seal_wipe_bytes(pt_rb, pt_rb_len);
         free(pt_rb);
     }
