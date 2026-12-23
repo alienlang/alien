@@ -1,0 +1,97 @@
+;;; tests/browser/browser_test_helpers.aln -- Shared check counter, Result-match macros and small fixture helpers
+;;; for the AlienBrowser test suites (imported by name; the suites compile from tests/browser/, so the compiler finds
+;;; this module next to them).
+
+(module browser_test_helpers
+  (import result :as res)
+  (export check is-err? is-ok? when-ok when-ok* when-err ok-or rep-str rep-byte pack-bytes u2 u3 lcg-next make-pks
+          u8vec-eq-loop u8-buf-eq? buf-has-non-bg? hdrs-has?)
+
+  ;; Counts a passing check, or prints the case name and poisons the count.
+  (def check ((ok bool) (name str) (passed i64)) -> i64 !io
+    (if ok
+      (+ passed 1)
+      (progn
+        (print (cat "[FAIL] " name "\n"))
+        -1000000)))
+
+  ;; True when r is an Err.
+  (def (is-err? a) ((r (res/Result a str))) -> bool
+    (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+  ;; True when r is Ok.
+  (def (is-ok? a) ((r (res/Result a str))) -> bool
+    (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; (when-ok (v r) body) is body with v bound to the Ok payload of r, or nil when r is an Err.
+  (defmacro when-ok (bnd body)
+    `(match ,(car (cdr bnd)) ((res/Ok ,(car bnd)) ,body) ((res/Err _) nil)))
+
+  ;; (when-ok* (v r) body) is when-ok with a wildcard (_ nil) fallback arm: nil for any non-Ok value, not only an Err.
+  (defmacro when-ok* (bnd body)
+    `(match ,(car (cdr bnd)) ((res/Ok ,(car bnd)) ,body) (_ nil)))
+
+  ;; (when-err (e r) body) is body with e bound to the Err payload of r, or nil when r is Ok.
+  (defmacro when-err (bnd body)
+    `(match ,(car (cdr bnd)) ((res/Err ,(car bnd)) ,body) ((res/Ok _) nil)))
+
+  ;; (ok-or (v r) body dflt) is body with v bound to the Ok payload of r, or dflt when r is an Err.
+  (defmacro ok-or (bnd body dflt)
+    `(match ,(car (cdr bnd)) ((res/Ok ,(car bnd)) ,body) ((res/Err _) ,dflt)))
+
+  ;; Repeats s n times into sb in O(n * len(s)); an empty s returns sb's contents at once in O(1).
+  (def rep-str ((s str) (n i64) (sb !strbuf)) -> str
+    (if (or (<= n 0) (fx= (len s) 0)) (strbuf-to-str sb) (rep-str s (- n 1) (strbuf-push-str! sb s))))
+
+  ;; Repeats byte b n times into sb (tail-recursive).
+  (def rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (<= n 0) (strbuf-to-str sb) (rep-byte b (- n 1) (strbuf-push-byte! sb b))))
+
+  ;; Packs a byte list into a binary string (Wasm applet and wire fixtures).
+  (def pack-bytes ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (pack-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; Two-byte string b0 b1 (UTF-8 sequence fixtures).
+  (def u2 ((b0 i64) (b1 i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) b0) b1)))
+
+  ;; Three-byte string b0 b1 b2 (UTF-8 sequence fixtures).
+  (def u3 ((b0 i64) (b1 i64) (b2 i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) b0) b1) b2)))
+
+  ;; Fast deterministic 31-bit fixnum-safe LCG PRNG (zero BigInt promotion).
+  (def lcg-next ((st i64)) -> i64
+    (mod (+ (* st 1103515245) 12345) 2147483647))
+
+  ;; Builds n consecutive PKs starting at pk.
+  (def make-pks ((pk i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) (reverse acc) (make-pks (fx+ pk 1) (fx- n 1) (cons pk acc))))
+
+  ;; Byte-for-byte equality of u8-vecs a and b over [i, n).
+  (def u8vec-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+      (t (u8vec-eq-loop a b (fx+ i 1) n))))
+
+  ;; Exact byte-for-byte equality of u8-vec buffers a and b over [i, n).
+  (def u8-buf-eq? ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+    (cond ((>= i n) t)
+          ((not (= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+          (t (u8-buf-eq? a b (+ i 1) n))))
+
+  ;; True when any RGBA pixel of buf in [i, n) differs from background (rr, gg, bb).
+  (def buf-has-non-bg? ((buf u8-vec) (i i64) (n i64) (rr i64) (gg i64) (bb i64)) -> bool
+    (cond ((>= i n) nil)
+          ((or (not (= (u8-vec-ref buf i) rr))
+               (not (= (u8-vec-ref buf (+ i 1)) gg))
+               (not (= (u8-vec-ref buf (+ i 2)) bb))) t)
+          (t (buf-has-non-bg? buf (+ i 4) n rr gg bb))))
+
+  ;; True when header list hs carries a header named lc-name (case-insensitive).
+  (def hdrs-has? ((hs (list (pair str str))) (lc-name str)) -> bool
+    (cond
+      ((null hs) nil)
+      ((equal (bytes-ascii-downcase (car (car hs))) lc-name) t)
+      (t (hdrs-has? (cdr hs) lc-name))))
+)

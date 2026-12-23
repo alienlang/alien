@@ -80,9 +80,7 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; ---------------------------------------------------------------------------
 ;; 1. Pure-Alien Wasm32 Resolution & Zero-Import Verification
-;; ---------------------------------------------------------------------------
 
 ;; Read unsigned LEB128 from raw Wasm binary string b starting at p; returns (val . next-p).
 (def- read-uleb ((b str) (p i64) (sh i64) (acc i64)) -> (pair i64 i64)
@@ -127,9 +125,7 @@
         (chk (fx= (at r 0) 0) (cat "failed to build " out-name ": " (at r 2)))
         out))))
 
-;; ---------------------------------------------------------------------------
 ;; 2. Pure-Alien Assertions for All 17 Test Suites
-;; ---------------------------------------------------------------------------
 
 ;; Verify Tests 1..10 (proxy race, bounded stream, overlay/aml guards, field reset, boot validation, Wasm recovery).
 (def- verify-tests-1-to-10 ((sg (map str any))) -> bool !io
