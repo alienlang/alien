@@ -1,9 +1,9 @@
 ;;; Greedy bounded hash-chain LZMA encoder with 6-param register-carried range coding and hardware ctz/clz.
-(module lzma_encode
+(module compress.lzma_encode
   (export lzma-encode lzma-encode-opts lzma2-encode lzma2-encode-opts encode-block)
-  (import lzma_model :as m)
-  (import lzma_chunks :as ch)
-  (import codec_limits :as lim)
+  (import compress.lzma_model :as m)
+  (import compress.lzma_chunks :as ch)
+  (import compress.codec_limits :as lim)
   (import compress_bytes :as b)
   (import result :as res)
 

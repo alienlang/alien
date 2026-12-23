@@ -1,12 +1,12 @@
 ;;; Bzip2 block encoding with RLE1-bounded 900K blocks, fused SA->MTF, and a 56-bit MSB-first stream writer.
-(module bzip2_encode
+(module compress.bzip2_encode
   (export encode)
-  (import bzip2_bits :as bits)
-  (import bzip2_sort :as sort)
-  (import bzip2_huffman :as h)
-  (import bzip2_rle :as rle)
+  (import compress.bzip2_bits :as bits)
+  (import compress.bzip2_sort :as sort)
+  (import compress.bzip2_huffman :as h)
+  (import compress.bzip2_rle :as rle)
   (import compress_bytes :as b)
-  (import codec_limits :as lim)
+  (import compress.codec_limits :as lim)
   (import result :as res)
 
   ;; Byte-swaps a 32-bit unsigned word for big-endian strbuf-push-u32! emission.
