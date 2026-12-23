@@ -32,9 +32,9 @@ static UIScrollView *attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode 
 /* chrome:nav on a nav root n (never nil) or one of its children, which replaces the default nav bar. */
 static BOOL nodeHasChromeNav(AMUIKitNode *n) {
   if (CHROME_ID(n) == AMC_NAV) return YES;
-  for (AMUIKitNode *c in n.children) {
-    if (CHROME_ID(c) == AMC_NAV) return YES;
-  }
+  for (AMUIKitNode *c in n.children)
+    if (CHROME_ID(c) == AMC_NAV)
+      return YES;
   return NO;
 }
 
@@ -126,8 +126,7 @@ static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKit
 /* Push one AM_PRES_NAV overlay for root n (a default title + Back bar unless n carries chrome:nav). */
 static void pushNavOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPresentation *e, uint32_t i,
                            BOOL animate) {
-  id underObj = vc.modalViews.lastObject;
-  UIView *underlay = [underObj isKindOfClass:UIView.class] ? (UIView *)underObj : vc.rootNodeView;
+  UIView *underlay = asView(vc.modalViews.lastObject) ?: vc.rootNodeView;
   UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
   overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   overlay.backgroundColor = UIColor.systemBackgroundColor;
@@ -216,8 +215,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth, uint3
   AMUIKitViewController *vc = VC(c);
   BOOL anim = !vc.suppressAnimations && !am_ios_host_is_bulk_update(vc.alienHost) &&
               !am_ios_host_is_full_reset(vc.alienHost);
-  id last = vc.modalViews.lastObject;
-  UIView *top = [last isKindOfClass:UIView.class] ? (UIView *)last : nil;
+  UIView *top = asView(vc.modalViews.lastObject);
   uint8_t route[AM_IOS_MAX_PRESENT_DEPTH];
   int64_t f = (anim ? 1 : 0) | (vc.uiProfile == AM_PROFILE_UI_V1 && vc.viewIfLoaded.window ? 2 : 0) |
               (vc.presentedSheets.count ? 4 : 0); /* 1 animate, 2 native sheets eligible, 4 native sheets shown */
@@ -227,17 +225,16 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth, uint3
     return AM_ERR_INVALID;
   NSUInteger keep = (NSUInteger)(pl & 255);
   if (pl & 0x200) {
-    id under = keep ? vc.modalViews[keep - 1] : nil;
-    animateNav(vc.view, top, [under isKindOfClass:UIView.class] ? (UIView *)under : vc.rootNodeView, (uint8_t)top.tag,
-               vc.view.bounds.size.width, anim ? 1 : 3);
+    UIView *under = keep ? asView(vc.modalViews[keep - 1]) : nil;
+    animateNav(vc.view, top, under ?: vc.rootNodeView, (uint8_t)top.tag, vc.view.bounds.size.width, anim ? 1 : 3);
   }
   dropModals(vc, keep);
   if (pl & 0x400)
     vc.rootNodeView.transform = CGAffineTransformIdentity;
   for (NSUInteger i = 0; (pl & 0x100) && i < keep; i++) {
     AMUIKitNode *rn = N(vc, es[i].root_node_id);
-    if (rn && [vc.modalViews[i] isKindOfClass:UIView.class])
-      ((UIView *)vc.modalViews[i]).tag = (uint8_t)PS_VAL(rn, AM_PROP_NAV_TRANSITION);
+    if (rn)
+      asView(vc.modalViews[i]).tag = (uint8_t)PS_VAL(rn, AM_PROP_NAV_TRANSITION);
   }
   for (uint32_t i = (uint32_t)keep; i < depth; i++) {
     AMUIKitNode *n = N(vc, es[i].root_node_id);
@@ -250,11 +247,8 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth, uint3
     else if (r == 3 || !presentNativeSheet(vc, n, i, ep))
       pushCardOverlay(vc, n, &es[i], i, (route[i] & 4) && !UIAccessibilityIsReduceMotionEnabled());
   }
-  for (NSUInteger i = 0; i < vc.modalViews.count; i++) {
-    id mv = vc.modalViews[i];
-    if ([mv isKindOfClass:UIView.class])
-      ((UIView *)mv).accessibilityViewIsModal = i + 1U == vc.modalViews.count;
-  }
+  for (NSUInteger i = 0; i < vc.modalViews.count; i++)
+    asView(vc.modalViews[i]).accessibilityViewIsModal = i + 1U == vc.modalViews.count;
   return AM_OK;
 }
 /* Only discontinuities may stop native motion. Cancel while delegate
@@ -272,9 +266,17 @@ static void stopNativeScroll(UIScrollView *s) {
   }
 }
 
-static CGPoint physicalOffset(AMUIKitNode *n, UIScrollView *s, int64_t y) {
-  return CGPointMake(0, am_uikit_s_scroll_offset(y, n->_ls[AML_BASE], n->_ls[AML_PARKED],
-                                                 s.contentSize.height, s.bounds.size.height));
+/* Callbacks suppressed: stop native motion, resize to *size (non-NULL), project logical y onto the offset. */
+static void snapScroll(AMUIKitViewController *vc, AMUIKitNode *n, UIScrollView *s, int64_t y, const CGSize *size) {
+  BOOL wasSuppressed = vc.suppressCallbacks;
+  vc.suppressCallbacks = YES;
+  stopNativeScroll(s);
+  if (size && !CGSizeEqualToSize(s.contentSize, *size))
+    s.contentSize = *size;
+  double py = am_uikit_s_scroll_offset(y, n->_ls[AML_BASE], n->_ls[AML_PARKED], s.contentSize.height,
+                                       s.bounds.size.height);
+  [s setContentOffset:CGPointMake(0, py) animated:NO];
+  vc.suppressCallbacks = wasSuppressed;
 }
 
 static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
@@ -289,15 +291,8 @@ static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
                   s.contentOffset.x, s.contentOffset.y};
   int64_t wp = am_uikit_s_list_window(n->_ls, (const int64_t *)(const void *)w, vc.displayScaleQ4, io);
   CGSize size = CGSizeMake(io[2], io[3]);
-  if (wp > 0 && (wp & 1)) { /* 1 re-anchor | 2 parked */
-    BOOL wasSuppressed = vc.suppressCallbacks;
-    vc.suppressCallbacks = YES;
-    stopNativeScroll(s);
-    if (!CGSizeEqualToSize(s.contentSize, size))
-      s.contentSize = size;
-    [s setContentOffset:physicalOffset(n, s, n->_ls[AML_COMMITTED]) animated:NO];
-    vc.suppressCallbacks = wasSuppressed;
-  }
+  if (wp > 0 && (wp & 1)) /* 1 re-anchor | 2 parked */
+    snapScroll(vc, n, s, n->_ls[AML_COMMITTED], &size);
   if (wp & 2)
     return AM_OK;
   __weak AMUIKitViewController *weakVC = vc;
@@ -314,13 +309,9 @@ static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq, uint64_t inc
   if (!n || ![n.view isKindOfClass:UIScrollView.class])
     return AM_ERR_INVALID;
   UIScrollView *s = (UIScrollView *)n.view;
-  BOOL wasSuppressed = vc.suppressCallbacks;
-  vc.suppressCallbacks = YES;
   BOOL park = n.kind == AM_VIEW_LAZY_LIST && q4(s.bounds.size.height) <= 0;
   (void)am_uikit_s_list_state(n->_ls, 4, NULL, y, seq | ((int64_t)park << 32), (int64_t)incarnation);
-  stopNativeScroll(s);
-  [s setContentOffset:physicalOffset(n, s, y) animated:NO];
-  vc.suppressCallbacks = wasSuppressed;
+  snapScroll(vc, n, s, y, NULL);
   return AM_OK;
 }
 static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw, uint16_t ml, const uint8_t *s,
