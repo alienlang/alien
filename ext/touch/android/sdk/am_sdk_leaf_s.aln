@@ -1960,6 +1960,36 @@
       (ptr-put-i64! out 3 0)
       (return 0))))
 
+;; Bind a gesture or plan a host binding. Raw mode keeps op 1's ABI. Plan v1 takes scroll/field/default-clickable
+;; bits 0/1/2; b8 validates even an inert event. Only touch bindings retire a gesture in progress.
+(def am_sdk_s_bind_op ((g (ptr i64 mut)) (g_len i64) (kind i64) (handler i64) (epoch i64)
+                       (flags i64) (version i64)) -> i64
+  (if (or (ptr-null? g) (< g_len 13)) (return -1))
+  (if (and (!= version 0) (or (!= version 1) (< flags 0) (> flags 7))) (return -1))
+  (let ((slot i64 (cond ((= kind 3) 5) ((= kind 11) 7) ((= kind 12) 9) ((= kind 7) 11) (t -1))))
+    (if (< slot 0)
+      (progn
+        (if (= version 0) (return -1))
+        ;; 3 scroll, 4 change, 5/6 toggle off/on, 7/8 clear tap (clean/dirty), 9 bind tap.
+        (let ((action i64 (cond
+                           ((= kind 2) (if (!= handler 0) 9 (if (!= (bit-and flags 4) 0) 8 7)))
+                           ((= kind 5) (if (!= handler 0) 6 5))
+                           ((and (= kind 6) (!= (bit-and flags 1) 0)) 3)
+                           ((and (= kind 4) (!= (bit-and flags 2) 0)) 4)
+                           (t 0))))
+          (return (bit-or 256 action)))))
+    (ptr-put-i64! g slot handler)
+    (ptr-put-i64! g (+ slot 1) (if (and (= slot 11) (= handler 0)) 1 epoch))
+    (if (= slot 11) (return (if (= version 0) 2 256)))
+    (ptr-put-i64! g 0 -1)
+    (ptr-put-i64! g 1 0)
+    (ptr-put-i64! g 2 0)
+    (ptr-put-i64! g 3 0)
+    (ptr-put-i64! g 4 0)
+    ;; 1 remove touch listener, 2 install or replace it.
+    (let ((bound i64 (if (or (!= (ptr-load-i64 g 5) 0) (!= (ptr-load-i64 g 7) 0) (!= (ptr-load-i64 g 9) 0)) 1 0)))
+      (return (if (= version 0) bound (+ 257 bound))))))
+
 ;; Wave 3 gesture bindings + touch FSM over NodeRecord.binds g[0..12]: g[0..4] = am_sdk_s_touch_fsm_op state, then
 ;; (handler, view epoch) pairs for LONG_PRESS g[5..6], SWIPE g[7..8], REFRESH g[9..10], DISMISS_MODAL g[11..12].
 ;; op 0=reset (idle FSM, no handlers, epochs 1); op 1=bind(a0 event kind 3/11/12/7, a1 handler, a2 epoch; a cleared
@@ -1968,30 +1998,22 @@
 ;; press only when one is bound; op 3=POINTER_DOWN/CANCEL; op 4=MOVE/UP(a0 ms, a1 x q4, a2 y q4, a3 b0=up, b1=enabled
 ;; with a nonzero node id, b2=vertical scroll owner, b3=refresh outstanding, a4 logical scroll y q4); op 5=long-press
 ;; timer (0 when unbound). Returns the FSM bits b0..b2 (op 4 adds the am_sdk_s_gesture_classify kind << 3 and its
-;; out[0..3]); -1 on bad arguments.
+;; out[0..3]); op 6=bind plan (kind, handler, epoch, flags, version 1); -1 on bad arguments.
 (def am_sdk_s_gesture_op ((g (ptr i64 mut)) (g_len i64) (op i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
                           (out (ptr i64 mut))) -> i64
-  (if (or (ptr-null? g) (< g_len 13) (ptr-null? out) (< op 0) (> op 5)) (return -1))
-  (let ((s i64 (cond ((= a0 3) 5) ((= a0 11) 7) ((= a0 12) 9) ((= a0 7) 11) (t -1))))
-    (if (= op 0)
-      (let ((i i64 0))
-        (while (< i 13)
-          (ptr-put-i64! g i (if (and (> i 5) (= (bit-and i 1) 0)) 1 0))
-          (set! i (+ i 1)))
-        (ptr-put-i64! g 0 -1)
-        (return 0)))
-    (if (= op 1)
-      (progn
-        (if (< s 0) (return -1))
-        (ptr-put-i64! g s a1)
-        (ptr-put-i64! g (+ s 1) (if (and (= s 11) (= a1 0)) 1 a2))
-        (if (= s 11) (return 2))
-        (ptr-put-i64! g 0 -1)
-        (ptr-put-i64! g 1 0)
-        (ptr-put-i64! g 2 0)
-        (ptr-put-i64! g 3 0)
-        (ptr-put-i64! g 4 0)
-        (return (if (or (!= (ptr-load-i64 g 5) 0) (!= (ptr-load-i64 g 7) 0) (!= (ptr-load-i64 g 9) 0)) 1 0)))))
+  (if (or (ptr-null? g) (< g_len 13) (ptr-null? out) (< op 0) (> op 6)) (return -1))
+  (if (= op 0)
+    (let ((i i64 0))
+      (while (< i 13)
+        (ptr-put-i64! g i (if (and (> i 5) (= (bit-and i 1) 0)) 1 0))
+        (set! i (+ i 1)))
+      (ptr-put-i64! g 0 -1)
+      (return 0)))
+  (if (= op 1) (return (call-leaf am_sdk_s_bind_op g g_len a0 a1 a2 0 0)))
+  (if (= op 6)
+    (progn
+      (if (!= a4 1) (return -1))
+      (return (call-leaf am_sdk_s_bind_op g g_len a0 a1 a2 a3 a4))))
   (if (= op 2)
     (return (call-leaf am_sdk_s_touch_fsm_op g g_len 0 a0 a1 a2 a3
               (if (and (!= a4 0) (!= (ptr-load-i64 g 5) 0)) 1 0) out)))
