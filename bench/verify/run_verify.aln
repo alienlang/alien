@@ -11539,7 +11539,7 @@
          (t (cons 'ok nil)))))
     ((equal label "WavCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "WavCheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "WavCheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict wav_checked Init-only allowlist")))
@@ -11548,7 +11548,7 @@
          (t (cons 'ok nil)))))
     ((equal label "BmpCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "BmpCheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "BmpCheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict bmp_checked Init-only allowlist")))
@@ -11557,7 +11557,7 @@
          (t (cons 'ok nil)))))
     ((equal label "WebpCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "WebpCheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "WebpCheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict webp_checked Init-only allowlist")))
@@ -11566,7 +11566,7 @@
          (t (cons 'ok nil)))))
     ((equal label "ZstdCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "ZstdCheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "ZstdCheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict zstd_checked Init-only allowlist")))
@@ -11575,7 +11575,7 @@
          (t (cons 'ok nil)))))
     ((equal label "Lz4CheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "Lz4CheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "Lz4CheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict lz4_checked Init-only allowlist")))
@@ -11584,7 +11584,7 @@
          (t (cons 'ok nil)))))
     ((equal label "FlacCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "FlacCheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "FlacCheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict flac_checked Init-only allowlist")))
@@ -11593,7 +11593,7 @@
          (t (cons 'ok nil)))))
     ((equal label "JpegCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "JpegCheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "JpegCheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict jpeg_checked Init-only allowlist")))
@@ -11602,7 +11602,7 @@
          (t (cons 'ok nil)))))
     ((equal label "Bzip2CheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "Bzip2CheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "Bzip2CheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict bzip2_checked Init-only allowlist")))
@@ -11611,7 +11611,7 @@
          (t (cons 'ok nil)))))
     ((equal label "XzCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "XzCheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "XzCheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict xz_checked Init-only allowlist")))
@@ -11620,7 +11620,7 @@
          (t (cons 'ok nil)))))
     ((equal label "TtfCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "TtfCheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "TtfCheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict ttf_checked Init-only allowlist")))
@@ -11629,7 +11629,7 @@
          (t (cons 'ok nil)))))
     ((equal label "PeCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "PeCheckedExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "PeCheckedExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict pe_checked Init-only allowlist")))
