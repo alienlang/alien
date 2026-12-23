@@ -5,18 +5,28 @@
 (import sh)
 (import str)
 
-;; Return the proof files for the selected scope ("all", "os", or "alienfs").
+;; Return the proof files for the selected scope ("all", "os", "alienfs", "boot", or "net").
 (def- scope-proof-files ((scope str)) -> (list str)
   (cond
     ((equal scope "os")
      (list "bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean"
-           "bench/verify/os/typed_extract/OsSpecTypedProofs.lean"))
+           "bench/verify/os/typed_extract/OsSpecTypedProofs.lean"
+           "bench/verify/os/typed_extract/OsIpcCapTypedProofs.lean"))
     ((equal scope "alienfs")
-     (list "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean"))
+     (list "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean"
+           "bench/verify/os/typed_extract/OsFsWireTypedProofs.lean"))
+    ((equal scope "boot")
+     (list "bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean"))
+    ((equal scope "net")
+     (list "bench/verify/os/typed_extract/OsNetHardeningTypedProofs.lean"))
     ((equal scope "all")
      (list "bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean"
            "bench/verify/os/typed_extract/OsSpecTypedProofs.lean"
-           "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean"))
+           "bench/verify/os/typed_extract/OsIpcCapTypedProofs.lean"
+           "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean"
+           "bench/verify/os/typed_extract/OsFsWireTypedProofs.lean"
+           "bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean"
+           "bench/verify/os/typed_extract/OsNetHardeningTypedProofs.lean"))
     (t nil)))
 
 ;; True iff stdout line 1 carries the exact Lean 4.36.0 release header (rejecting prereleases like 4.36.0-rc1).
@@ -205,8 +215,8 @@
 ;; Entry point: pin exact Lean 4.36.0 compiler binary once and verify selected AlienOS --typed proof suites in parallel.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((specs (list
-                  (list "only" 'str nil "all" "Scope to verify: all, os, or alienfs")
-                  (list "jobs" 'pos-int "j" 3 "Parallel worker count")
+                  (list "only" 'str nil "all" "Scope to verify: all, os, alienfs, boot, or net")
+                  (list "jobs" 'pos-int "j" 4 "Parallel worker count")
                   (list "lean" 'str nil "" "Explicit Lean 4.36.0 executable path")
                   (list "self-test" 'flag nil nil "Run negative import, module-owner, and Lean-pin self-tests")))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
@@ -226,7 +236,7 @@
               (do-st (get opts "self-test"))
               (paths (scope-proof-files scope)))
          (if (null paths)
-           (progn (print-err (cat "ERROR: unknown --only scope: " scope " (expected all, os, or alienfs)")) 2)
+           (progn (print-err (cat "ERROR: unknown --only scope: " scope " (expected all, os, alienfs, boot, or net)")) 2)
            (let ((lp (resolve-pinned-lean lean-opt)))
              (if (not (eq (car lp) 'ok))
                (progn (print-err (cat "ERROR: " (cdr lp))) 1)
