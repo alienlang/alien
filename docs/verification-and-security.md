@@ -948,7 +948,65 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 2
   - **Public Theorems:** 38
   - **Total Theorems:** 71
-  - **Make Target / Notes:** `make verify-x509-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 125 production roots from [`lib/x509_checked.aln`](../lib/x509_checked.aln) via [`check-x509-extraction.aln`](../bench/verify/x509_checked/check-x509-extraction.aln), Init-only Lean 4.36.0 proofs (22 public / 55 total in `X509CheckedProof.lean` plus 16 extracted `*_spec` theorems in `X509CheckedExtracted.lean`). **Universal theorems:** metadata init/clearing, `flags` `0..7` bounds, DER length, universal-tag (forbidding X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`, and primitive `0x10`/`0x11`), and schema-less DER primitive content non-malleability (BOOLEAN `0x00`/`0xFF`, minimal INTEGER & ENUMERATED `0x0A`, BIT STRING, NULL, OID, RELATIVE-OID `0x0D`, RFC 3629 non-NUL UTF8String, NumericString `0x12`, X.680 PrintableString, ITU-T T.61 TeletexString `0x14` repertoire with diacritic+base pairing rejecting unassigned `0x23`/NUL/DEL/C1/`0xFF`, IA5/Visible strings, BMPString `0x1E` non-NUL/non-surrogate UTF-16BE scalars, and UniversalString `0x1C` non-NUL/non-surrogate UCS-4 scalars `<= U+10FFFF`; schema-dependent open-type `SET OF` order inside opaque `0x31` and fractional time syntax require schema knowledge and are outside schema-less checking), undersized-meta rejection, reused-metadata overwrite independence, explicit v1 `[0] 0` & `FLAG-REQUIRE-V3` rejection `-6`, byte-exact `tbs.signature == outer.signatureAlgorithm` algorithm-substitution impossibility `-7`, structural `O(n)` DER `Name` RDN `SET OF` X.690 Section 11.6 non-decreasing byte ordering + strict RFC 3629 UTF-8 / character-repertoire & scalar validity + Subject NUL rejection (UTF8/Numeric/Printable/Teletex/IA5/Visible/BMP/Universal strings) + non-empty `issuer` + empty-`subject` critical-SAN + `AlgorithmIdentifier` parameter validation `-5`, v1/v2 extension & unique-ID version gating `-8`, strict positive `<= 20`-octet DER serial numbers `-9`, RFC 5280 `Validity` calendar/leap-year & `notBefore <= notAfter` chronological enforcement `-10`, `BasicConstraints` DER default & `pathLen` coherence `-12`, canonical X.690 Section 11.2.2 `KeyUsage` NamedBitList bits `0..8` & `keyCertSign`/`pathLen` coherence `-13`, fail-closed critical extensions recognizing and validating only `{BasicConstraints, KeyUsage, SAN, EKU}` `-14`, deep DER `GeneralName` checks (rejecting constructed `0xA2`/`0xA7`, validating `directoryName` via `validate-name`, `otherName` OID+`[0]` with schema-less primitive checks, `ediPartyName` optional `[0]`+mandatory `[1]`, bounded-depth `x400Address` incl. depth-first empty constructed rejection, printable ASCII `rfc822Name`/`URI`, CVE-2009-2408 SAN `dNSName` NUL-byte impossibility & `{4, 16}` `iPAddress` lengths) `-15`, 61-bit fixnum range safety, cap monotonicity, and wrapper propagation (`x509_meta_new_exact`, `x509_meta_fail_clears_all_spans`, `x509_flags_bounds_exact`, `x509_der_read_len_nonmalleable_universal`, `x509_validate_into_undersized_meta_universal`, `x509_validate_into_reused_overwrite_universal`, `x509_version_explicit_v1_and_reqv3_universal`, `x509_alg_substitution_impossibility_universal`, `x509_name_and_alg_id_strict_universal`, `x509_v1_v2_version_gated_fields_universal`, `x509_serial_strict_universal`, `x509_validity_inverted_and_calendar_universal`, `x509_basic_constraints_rules_universal`, `x509_key_cert_sign_without_ca_universal`, `x509_unknown_critical_ext_universal`, `x509_san_nul_cve_2009_2408_and_ip_universal`, `x509_61bit_range_safety_universal`, `x509_cap_monotonicity_universal`, `x509_wrapper_propagation_universal`). **Concrete end-to-end / witness theorems:** all 15 exact error codes `-1..-15` incl. duplicate extension OID `-11`, valid v1/v3 CA & leaf certificates across all 16 metadata slots, and checked DER builder round-trips + error-unchanged destination safety (`x509_all_15_error_codes_pinned`, `x509_end_to_end_valid_certs_witnesses`, `x509_encoders_roundtrip_and_untouched_witnesses`); 100% `#print axioms`-audited, plus 102/102 target-pinned strictly non-equivalent real-production semantic mutant kills via [`test-x509-mutants.aln`](../bench/verify/x509_checked/test-x509-mutants.aln); clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-x509-checked` (also run by `make verify` and
+    `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all
+    129 production roots from [`lib/x509_checked.aln`](../lib/x509_checked.aln) via
+    [`check-x509-extraction.aln`](../bench/verify/x509_checked/check-x509-extraction.aln),
+    Init-only Lean 4.36.0 proofs (22 public / 55 total in `X509CheckedProof.lean` plus 16
+    extracted `*_spec` theorems in `X509CheckedExtracted.lean`). **Universal theorems:**
+    metadata init/clearing, `flags` `0..7` bounds, DER length, universal-tag (forbidding
+    X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`, and primitive
+    `0x08`/`0x0B`/`0x10`/`0x11`/`0x1D`), and schema-less DER primitive content
+    non-malleability (BOOLEAN `0x00`/`0xFF`, minimal INTEGER & ENUMERATED `0x0A`, BIT
+    STRING, NULL, OID, RELATIVE-OID `0x0D`, RFC 3629 non-NUL UTF8String, NumericString
+    `0x12`, X.680 PrintableString, ITU-T T.61 TeletexString `0x14` repertoire with
+    diacritic+base pairing rejecting unassigned `0x23`/NUL/DEL/C1/`0xFF`, IA5/Visible/legacy
+    non-NUL strings, canonical UTCTime `0x17` & GeneralizedTime `0x18` incl. fractional
+    seconds, BMPString `0x1E` non-NUL/non-surrogate UTF-16BE scalars, and UniversalString
+    `0x1C` non-NUL/non-surrogate UCS-4 scalars `<= U+10FFFF`; schema-dependent open-type
+    `SET OF` order inside opaque `0x31` requires schema knowledge and is outside schema-less
+    checking), undersized-meta rejection, reused-metadata overwrite independence, explicit v1
+    `[0] 0` & `FLAG-REQUIRE-V3` rejection `-6`, byte-exact
+    `tbs.signature == outer.signatureAlgorithm` algorithm-substitution impossibility `-7`,
+    structural `O(n)` DER `Name` RDN `SET OF` X.690 Section 11.6 non-decreasing byte ordering
+    + strict RFC 3629 UTF-8 / character-repertoire & scalar validity + Subject NUL rejection
+    (UTF8/Numeric/Printable/Teletex/IA5/Visible/legacy/BMP/Universal strings) + non-empty
+    `issuer` + empty-`subject` critical-SAN + `AlgorithmIdentifier` parameter validation
+    `-5`, v1/v2 extension & unique-ID version gating `-8`, strict positive `<= 20`-octet DER
+    serial numbers `-9`, RFC 5280 `Validity` calendar/leap-year & `notBefore <= notAfter`
+    chronological enforcement `-10`, `BasicConstraints` DER default & `pathLen` coherence
+    `-12`, canonical X.690 Section 11.2.2 `KeyUsage` NamedBitList bits `0..8` &
+    `keyCertSign`/`pathLen`/critical-`BasicConstraints` coherence `-13`, fail-closed critical
+    extensions recognizing and validating only `{BasicConstraints, KeyUsage, SAN, EKU}` `-14`
+    & non-critical unknown extension canonical DER TLV framing (short or bounded 1..4-octet
+    high-tag identifiers; preserving `-2` on truncated headers/lengths and `-3` on
+    non-canonical lengths, with `-12` on empty/invalid/overlong tags, trailing bytes, or bad
+    primitive values), deep DER `GeneralName` checks (rejecting constructed `0xA2`/`0xA7`,
+    validating `directoryName` via `validate-name`, `otherName` OID+`[0]` with schema-less
+    primitive checks, `ediPartyName` optional `[0]`+mandatory `[1]`, bounded-depth
+    `x400Address` incl. depth-first empty constructed rejection, printable ASCII
+    `rfc822Name`/`URI`, CVE-2009-2408 SAN `dNSName` NUL-byte impossibility & `{4, 16}`
+    `iPAddress` lengths) `-15`, 61-bit fixnum range safety, cap monotonicity, and wrapper
+    propagation (`x509_meta_new_exact`, `x509_meta_fail_clears_all_spans`,
+    `x509_flags_bounds_exact`, `x509_der_read_len_nonmalleable_universal`,
+    `x509_validate_into_undersized_meta_universal`,
+    `x509_validate_into_reused_overwrite_universal`,
+    `x509_version_explicit_v1_and_reqv3_universal`,
+    `x509_alg_substitution_impossibility_universal`,
+    `x509_name_and_alg_id_strict_universal`, `x509_v1_v2_version_gated_fields_universal`,
+    `x509_serial_strict_universal`, `x509_validity_inverted_and_calendar_universal`,
+    `x509_basic_constraints_rules_universal`, `x509_key_cert_sign_without_ca_universal`,
+    `x509_unknown_critical_ext_universal`, `x509_san_nul_cve_2009_2408_and_ip_universal`,
+    `x509_61bit_range_safety_universal`, `x509_cap_monotonicity_universal`,
+    `x509_wrapper_propagation_universal`). **Concrete end-to-end / witness theorems:** all 15
+    exact error codes `-1..-15` incl. duplicate extension OID `-11`, valid v1/v3 CA & leaf
+    certificates across all 16 metadata slots, and checked DER builder round-trips +
+    error-unchanged destination safety (`x509_all_15_error_codes_pinned`,
+    `x509_end_to_end_valid_certs_witnesses`,
+    `x509_encoders_roundtrip_and_untouched_witnesses`); 100% `#print axioms`-audited, plus
+    137/137 target-pinned strictly non-equivalent real-production semantic mutant kills via
+    [`test-x509-mutants.aln`](../bench/verify/x509_checked/test-x509-mutants.aln);
+    clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9052 / RFC 9053 / RFC 8392 COSE_Sign1, COSE_Mac0 & CWT Claims Anti-CVE Codec (`bench/verify/cose_checked/`):**
   - **Directory / Files:** [`bench/verify/cose_checked/`](../bench/verify/cose_checked/) (`CoseCheckedExtracted`, `CoseCheckedProof`)
   - **Files:** 2
