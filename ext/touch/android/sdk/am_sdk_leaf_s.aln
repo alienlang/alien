@@ -408,8 +408,8 @@
 ;; Returns action bitmask: b0=markBgDirty, b1=syncRootTheme(out[1]=dark), b2=applyTransform,
 ;; b3=applyA11y, b4=updateZDirty, b5=resetZDefault(out[1]=clearElev), b6=updateRefresh.
 ;; out[0]=decoded value (ARGB / scaleType / inputType / ime / gravity / maxLines).
-(def am_sdk_s_prop_int_op ((st (ptr i64 mut)) (st_len i64) (prop_id i64) (val i64)
-                           (extra i64) (out (ptr i64 mut))) -> i64
+(def am_sdk_s_prop_int_raw ((st (ptr i64 mut)) (st_len i64) (prop_id i64) (val i64)
+                            (extra i64) (out (ptr i64 mut))) -> i64
   (if (or (ptr-null? st) (< st_len 36) (ptr-null? out)) (return 0))
   (ptr-put-i64! out 0 0)
   (ptr-put-i64! out 1 0)
@@ -1312,6 +1312,23 @@
       (let ((v f32 (f32* (f32* (i64->f32 (if (< dq 0) 0 dq)) 0.0625) (bits->f32 db))))
         (return (call-leaf am_sdk_s_f32_round (f32->bits v))))))
   (return 0))
+
+;; stateOp 4: extra's high word 1 selects style dispatch with raw density bits below. Untagged signed int extras
+;; retain the raw ABI. b8 = valid style plan (even on dedup), b7 = apply image fit, b0..6 = raw actions.
+(def am_sdk_s_prop_int_op ((st (ptr i64 mut)) (st_len i64) (prop_id i64) (val i64)
+                           (extra i64) (out (ptr i64 mut))) -> i64
+  (if (!= (shr extra 32) 1)
+    (return (call-leaf am_sdk_s_prop_int_raw st st_len prop_id val extra out)))
+  (if (or (ptr-null? st) (< st_len 36) (ptr-null? out)) (return 0))
+  (if (not (or (= prop_id 1) (and (>= prop_id 5) (<= prop_id 7)) (= prop_id 9)
+               (and (>= prop_id 18) (<= prop_id 29)))) (return 0))
+  (let ((px i64 0))
+    (if (or (= prop_id 5) (= prop_id 6))
+      (progn
+        (set! px (call-leaf am_sdk_s_scalar_plan 0 val 0 (bit-and extra 4294967295)))
+        (if (= prop_id 5) (set! px (bit-and (f32->bits (i64->f32 px)) 4294967295)))))
+    (let ((act i64 (call-leaf am_sdk_s_prop_int_raw st st_len prop_id val px out)))
+      (return (bit-or act (if (= prop_id 18) 384 256))))))
 
 ;; Density-driven Material 3 chrome apply: derives 8dp/16dp radius bits and 1dp/0.75dp (>= 1 px) border widths
 ;; exactly as Java float/double math, then delegates to am_sdk_s_chrome_apply (same out/return contract).
