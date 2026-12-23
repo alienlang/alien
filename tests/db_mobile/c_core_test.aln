@@ -2228,6 +2228,173 @@
           (progn (print-err (cat "[FAIL] core_s_diff_drv run rc=" (str (at rr 0)) ": " (cat (at rr 1) (at rr 2))))
                  1))))))
 
+;; Build part 1 of the Wave 11G C11 engine-name differential: biased name generator plus C-string and span parity
+;; of adm_s_eng_name against the GC host codec (adm_engine_file_name_valid, adm_hc_parse_seq_name) and adm_s_copy_cstr.
+(def- core-s-name-src-a () -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n"
+       "#include <stdbool.h>\n"
+       "#include <stdint.h>\n"
+       "#include <stdio.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <string.h>\n"
+       "#include \"adm_leaf_s.h\"\n"
+       "extern bool adm_engine_file_name_valid(const char *fname);\n"
+       "extern uint64_t adm_hc_parse_seq_name(int32_t mode, const char *fname);\n"
+       "static uint64_t g_rs = 0x9E3779B97F4A7C15ull;\n"
+       "static long g_ok[7];\n"
+       "static uint64_t rnd(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^= g_rs << 17; return g_rs; }\n"
+       "static size_t put_s(char *b, size_t p, const char *s) {\n"
+       "  size_t n = strlen(s); memcpy(b + p, s, n); return p + n;\n"
+       "}\n"
+       "static size_t put_dec(char *b, size_t p) {\n"
+       "  static const char *edge[] = { \"0\", \"00\", \"1\", \"007\", \"1152921504606846975\",\n"
+       "    \"1152921504606846976\", \"9999999999999999999\", \"11529215046068469750\",\n"
+       "    \"0000000000000000000005\" };\n"
+       "  if (rnd() % 4u == 0u) return put_s(b, p, edge[rnd() % 9u]);\n"
+       "  size_t n = (size_t)(rnd() % 22u);\n"
+       "  for (size_t i = 0; i < n; i++) b[p++] = (char)('0' + (rnd() % 10u));\n"
+       "  return p;\n"
+       "}\n"
+       "static size_t gen(char *b) {\n"
+       "  static const char *alpha = \"logsegmanifst.-0123456789adm\";\n"
+       "  static const char *sfx[] = { \".adml\", \".adms\", \".adm\", \"\", \".admlx\" };\n"
+       "  size_t p = 0, n = 0; memset(b, 0, 128);\n"
+       "  switch (rnd() % 6u) {\n"
+       "    case 0: p = put_s(b, 0, \"manifest.\"); b[p++] = \"0123x\"[rnd() % 5u]; break;\n"
+       "    case 1: p = put_s(b, 0, \"genesis.adms\"); break;\n"
+       "    case 2: p = put_s(b, 0, \"log-\"); p = put_dec(b, p); p = put_s(b, p, sfx[rnd() % 5u]); break;\n"
+       "    case 3: p = put_s(b, 0, \"seg-\"); p = put_dec(b, p); if (rnd() % 8u) b[p++] = '-';\n"
+       "      if (rnd() % 9u == 0u) b[p++] = '-';\n"
+       "      p = put_dec(b, p); p = put_s(b, p, sfx[rnd() % 5u]); break;\n"
+       "    default: n = (size_t)(rnd() % 71u);\n"
+       "      for (size_t i = 0; i < n; i++) b[p++] = alpha[rnd() % 28u]; }\n"
+       "  if (p > 80u) p = 80u;\n"
+       "  if (rnd() % 7u == 0u && p > 0u) b[rnd() % p] ^= (char)(1u << (rnd() % 7u));\n"
+       "  if (rnd() % 11u == 0u && p > 0u) b[rnd() % p] = 0;\n"
+       "  if (rnd() % 13u == 0u && p > 0u) p = (size_t)(rnd() % p);\n"
+       "  b[p] = 0; return p;\n"
+       "}\n"
+       "static int names(void) {\n"
+       "  char b[128], d[64], r[64];\n"
+       "  for (int it = 0; it < 400000; it++) {\n"
+       "    size_t p = gen(b), sl = strnlen(b, 65);\n"
+       "    int64_t v = adm_s_eng_name(0, (const uint8_t *)b, (int64_t)sl, NULL, 0);\n"
+       "    int64_t s = adm_s_eng_name(2, (const uint8_t *)b, (int64_t)sl, NULL, 0);\n"
+       "    if (v != (adm_engine_file_name_valid(b) ? 1 : 0) || (uint64_t)s != adm_hc_parse_seq_name(0, b)) {\n"
+       "      printf(\"[FAIL] core_s eng_name C string '%s' (%ld %ld)\\n\", b, (long)v, (long)s); return 1; }\n"
+       "    g_ok[0] += v; g_ok[1] += (s > 0); g_ok[6] += (v == 1 && b[0] == 's');\n"
+       "    int64_t n = (int64_t)(p > 63u ? 63u : p) - (int64_t)(rnd() % 3u);\n"
+       "    if (n < 0) n = 0;\n"
+       "    memset(d, 0x5a, sizeof(d)); memset(r, 0, sizeof(r));\n"
+       "    (void)adm_s_copy_cstr((uint8_t *)r, 64, 0, 63, (const uint8_t *)b, n);\n"
+       "    int64_t rv = adm_engine_file_name_valid(r) ? 1 : 0, rs = (int64_t)adm_hc_parse_seq_name(0, r);\n"
+       "    int64_t m = (int64_t)(rnd() % 2u), g = adm_s_eng_name(m, (const uint8_t *)b, n, (uint8_t *)d, 64);\n"
+       "    if (g != (m == 0 ? rv : ((rv && rs > 0) ? rs : 0)) || strcmp(d, r) != 0) {\n"
+       "      printf(\"[FAIL] core_s eng_name span mode %ld '%s' (%ld)\\n\", (long)m, r, (long)g); return 2; }\n"
+       "    g_ok[2] += (m == 1 && g > 0); }\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Build part 2: adm_s_ckpt_names vs the pre-Wave-11G adm_s_copy_cstr + host-codec checkpoint name path, fail-closed
+;; edges for both leaves (bad modes, short or null buffers, out-of-body spans leave outputs untouched), and main.
+(def- core-s-name-src-b () -> str
+  (cat "static int ckpt(void) {\n"
+       "  uint8_t body[640], hdr[36], rh[64]; char nm[3][64], rn[3][64], b[128];\n"
+       "  static const int ix[3] = { 0, 8, 12 };\n"
+       "  static const int64_t hl[5] = { 36, 36, 0, 35, 64 };\n"
+       "  for (int it = 0; it < 60000; it++) {\n"
+       "    int64_t cv[16] = { 0 };\n"
+       "    for (size_t i = 0; i < sizeof(body); i++) body[i] = (uint8_t)rnd();\n"
+       "    for (int k = 0; k < 3; k++) { size_t p = gen(b); int64_t n = (int64_t)(p > 63u ? 63u : p);\n"
+       "      if (k > 0 && rnd() % 3u == 0u) n = 0;\n"
+       "      int64_t o = (int64_t)(k * 140 + (int)(rnd() % 60u)); memcpy(body + o, b, (size_t)n);\n"
+       "      cv[ix[k]] = o; cv[ix[k] + 1] = n; }\n"
+       "    cv[14] = 500 + (int64_t)(rnd() % 70u); cv[15] = hl[rnd() % 5u];\n"
+       "    memset(rn, 0, sizeof(rn));\n"
+       "    (void)adm_s_copy_cstr((uint8_t *)rn[0], 64, 0, 63, body + cv[0], cv[1]);\n"
+       "    if (cv[9] > 0) (void)adm_s_copy_cstr((uint8_t *)rn[1], 64, 0, 63, body + cv[8], cv[9]);\n"
+       "    if (cv[13] > 0) { (void)adm_s_copy_cstr((uint8_t *)rn[2], 64, 0, 63, body + cv[12], cv[13]);\n"
+       "      if (cv[15] > 0) memcpy(rh, body + cv[14], (size_t)cv[15]); }\n"
+       "    int64_t want = (!adm_engine_file_name_valid(rn[0]) ||\n"
+       "                    (cv[9] > 0 && !adm_engine_file_name_valid(rn[1])) ||\n"
+       "                    (cv[13] > 0 && (!adm_engine_file_name_valid(rn[2]) || cv[15] != 36))) ? 0 : 1;\n"
+       "    int64_t got = adm_s_ckpt_names(body, (int64_t)sizeof(body), cv, (uint8_t *)nm, 192, hdr, 36);\n"
+       "    if (got != want || strcmp(nm[0], rn[0]) || strcmp(nm[1], rn[1]) || strcmp(nm[2], rn[2]) ||\n"
+       "        (got == 1 && cv[13] > 0 && memcmp(hdr, rh, 36))) {\n"
+       "      printf(\"[FAIL] core_s ckpt_names it=%d (%ld vs %ld)\\n\", it, (long)got, (long)want); return 3; }\n"
+       "    g_ok[3] += got; g_ok[4] += (got == 1 && cv[13] > 0); g_ok[5] += (got == 0); }\n"
+       "  return 0;\n"
+       "}\n"
+       "static int64_t cn(const uint8_t *b, int64_t bl, const int64_t *cv, uint8_t *nm, int64_t nl,\n"
+       "                  uint8_t *h, int64_t hl) {\n"
+       "  return adm_s_ckpt_names(b, bl, cv, nm, nl, h, hl);\n"
+       "}\n"
+       "static int edges(void) {\n"
+       "  uint8_t g[200], hdr[40], nm[200]; int64_t cv[16] = { 0, 10 };\n"
+       "  int64_t bad[6][2] = { { -1, 10 }, { 0, -1 }, { 0, 64 }, { 195, 10 }, { INT64_MAX, 10 },\n"
+       "                        { 10, INT64_MAX } };\n"
+       "  memcpy(g, \"log-1.adml\", 10); memset(nm, 0xa5, sizeof(nm)); memset(hdr, 0xa5, sizeof(hdr));\n"
+       "  if (adm_s_eng_name(-1, g, 10, NULL, 0) != -1 || adm_s_eng_name(3, g, 10, NULL, 0) != -1) return 10;\n"
+       "  if (adm_s_eng_name(0, g, -1, NULL, 0) != -1 || adm_s_eng_name(1, g, 10, nm, 63) != -1 ||\n"
+       "      adm_s_eng_name(0, g, 10, nm, -5) != -1 || nm[0] != 0xa5) return 11;\n"
+       "  if (adm_s_eng_name(0, NULL, 10, NULL, 0) != 0 || adm_s_eng_name(2, NULL, 0, NULL, 0) != 0) return 12;\n"
+       "  if (adm_s_eng_name(1, g, 10, nm, 64) != 1 || nm[10] != 0) return 13;\n"
+       "  memset(nm, 0xa5, sizeof(nm));\n"
+       "  if (cn(NULL, 200, cv, nm, 192, hdr, 36) != -1 || cn(g, 200, NULL, nm, 192, hdr, 36) != -1 ||\n"
+       "      cn(g, 200, cv, NULL, 192, hdr, 36) != -1 || cn(g, 200, cv, nm, 191, hdr, 36) != -1 ||\n"
+       "      cn(g, 200, cv, nm, 192, NULL, 36) != -1 || cn(g, 200, cv, nm, 192, hdr, 35) != -1 ||\n"
+       "      cn(g, -1, cv, nm, 192, hdr, 36) != -1) return 14;\n"
+       "  const int slots[4] = { 0, 8, 12, 14 };\n"
+       "  for (int i = 0; i < 6; i++) for (int k = 0; k < 4; k++) {\n"
+       "    int64_t c2[16] = { 0 }; c2[slots[k]] = bad[i][0];\n"
+       "    c2[slots[k] + 1] = (k == 3 && i == 2) ? 65 : bad[i][1];\n"
+       "    if (cn(g, 200, c2, nm, 192, hdr, 36) != -1) return 15 + k; }\n"
+       "  for (size_t i = 0; i < sizeof(nm); i++) if (nm[i] != 0xa5) return 19;\n"
+       "  for (size_t i = 0; i < sizeof(hdr); i++) if (hdr[i] != 0xa5) return 20;\n"
+       "  { uint8_t eb[64]; memcpy(eb, \"seg-1-0.adms\\0xyz\", 16); uint8_t en[192] = {0};\n"
+       "    int64_t ec[16] = { 0, 12, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0 };\n"
+       "    if (cn(eb, 64, ec, en, 192, hdr, 36) != 1 || strlen((char *)(en + 64)) != 12u) return 21;\n"
+       "    for (size_t j = 12; j < 64; j++) if (en[64 + j] != 0) return 22; }\n"
+       "  return 0;\n"
+       "}\n"
+       "int main(void) {\n"
+       "  int r = names(); if (r == 0) r = ckpt(); if (r == 0) r = edges();\n"
+       "  if (r != 0) { printf(\"[FAIL] core_s name check %d\\n\", r); return r; }\n"
+       "  printf(\"[PASS] adm_core_s engine-name differential (400000 names: %ld valid, %ld log-seq, \"\n"
+       "         \"%ld canonical logs, %ld segs; 60000 ckpt name sets: %ld valid, %ld with new log, \"\n"
+       "         \"%ld rejects; fail-closed edges)\\n\", g_ok[0], g_ok[1], g_ok[2], g_ok[6], g_ok[3], g_ok[4],\n"
+       "         g_ok[5]);\n"
+       "  for (int i = 0; i < 7; i++) if (g_ok[i] < (i == 4 ? 100 : 1000)) return 20;\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Compile and run the Wave 11G ASan/UBSan C11 engine-name differential for adm_core_s.aln (links the host codec).
+(def- run-core-s-name-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((drv-c (sh/path-join wd "core_s_name_drv.c"))
+         (drv-exe (sh/path-join wd "core_s_name_drv"))
+         (_w (write-file drv-c (cat (core-s-name-src-a) (core-s-name-src-b))))
+         (asan-fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (p-asan (sp/probe-sanitizer-flags asan-fl nil))
+         (_sk (if (not (eq (car p-asan) 'ok)) (print "[SKIP] core_s_name_drv: ASan/UBSan runtime unavailable") nil))
+         (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
+         (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
+         (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                            (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                      (append san-fl (list drv-c hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+                                           (sh/path-join wd "adm_core_s.o") "-lpthread" "-lm" "-o" drv-exe))))
+         (rc (sh/exec-cmd cmd "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] core_s_name_drv build: " (at rc 2))) 1)
+      (let* ((env (if (eq (car p-asan) 'ok)
+                    (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+                          (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+                    nil))
+             (rr (sh/exec-env env (list drv-exe) nil)))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] adm_core_s engine-name differential"))
+          (progn (print (s/rstrip-nl (at rr 1))) 0)
+          (progn (print-err (cat "[FAIL] core_s_name_drv run rc=" (str (at rr 0)) ": " (cat (at rr 1) (at rr 2))))
+                 1))))))
+
 ;; Compile c_hostile_fuzz_suite.aln as --lib, link -DADM_FUZZ_LIBFUZZER driver, verify normal/>1MiB==0 and errors SIGABRT.
 (def- run-libfuzzer-smoke ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
@@ -2308,7 +2475,8 @@
                  (r3 (if (null hc-obj)
                        1
                        (let* ((r-s6 (run-leaf-s-6target-check root wd cc))
-                              (r0 (if (fx= r-s6 0) (run-hc-adrs-step-check root wd cc hc-obj) r-s6))
+                              (r-nm (if (fx= r-s6 0) (run-core-s-name-check root wd cc hc-obj) r-s6))
+                              (r0 (if (fx= r-nm 0) (run-hc-adrs-step-check root wd cc hc-obj) r-nm))
                               (r0a (if (fx= r0 0) (run-hc-crc32c-check root wd cc hc-obj) r0))
                               (r0b (if (fx= r0a 0) (run-wave5a-store-check root wd cc hc-obj) r0a))
                               (r1 (if (fx= r0b 0)
