@@ -51,6 +51,23 @@
       ((let ((x (f64-vec-ref v i))) (f64= (f64- x x) 0.0)) (finite-from? v (fx+ i 1) n))
       (t nil)))
 
+  ;; 4-lane parallel deterministic reduction over v[0..lim) (bit-exact across all ISAs: x86-64, AArch64, Wasm32).
+  (def- sum4-main ((v &f64-vec) (i i64) (lim i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (if (fx< i lim)
+      (sum4-main v (fx+ i 4) lim
+        (f64+ s0 (f64-vec-ref v i)) (f64+ s1 (f64-vec-ref v (fx+ i 1)))
+        (f64+ s2 (f64-vec-ref v (fx+ i 2))) (f64+ s3 (f64-vec-ref v (fx+ i 3))))
+      (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+
+  ;; Tail sum over remaining < 4 lanes [i, n).
+  (def- sum4-tail ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx< i n) (sum4-tail v (fx+ i 1) n (f64+ acc (f64-vec-ref v i))) acc))
+
+  ;; Deterministic bit-exact sum over v[0..n).
+  (def- sum4 ((v &f64-vec) (n i64)) -> f64
+    (let ((lim (fxand n -4)))
+      (sum4-tail v lim n (sum4-main v 0 lim 0.0 0.0 0.0 0.0))))
+
   ;; Every lane is finite: short vectors scan directly, longer ones fast-path via one SIMD sum.
   (def- vec-finite? ((v &f64-vec)) -> bool
     (let ((n (f64-vec-len v)))
@@ -72,24 +89,6 @@
              (q (f64/ (f64-vec-ref e (fx+ off i)) s)))
         (sq-ratios-same-sm e off y rtol atol (fx+ i 1) n (f64+ acc (f64* q q))))))
 
-  ;; Negates src[0..n) into dst[0..n) (8-wide AVX-512 auto-vectorized).
-  (def- v-neg! ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx< i n) (v-neg! (f64-vec-set dst i (f64- 0.0 (f64-vec-ref src i))) src (fx+ i 1) n) dst))
-
-  ;; Elementwise max(src[i], dst[i]) into dst[i] (8-wide AVX-512 vmaxpd).
-  (def- v-max-into! ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx< i n)
-      (let ((a (f64-vec-ref src i)) (b (f64-vec-ref dst i)))
-        (v-max-into! (f64-vec-set dst i (if (f64> a b) a b)) src (fx+ i 1) n))
-      dst))
-
-  ;; Computes dst[i] = max(a[i], b[i]) into disjoint dst[0..n) (8-wide AVX-512 vmaxpd).
-  (def- v-max2! ((dst !f64-vec) (a &f64-vec) (b &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx< i n)
-      (let ((u (f64-vec-ref a i)) (w (f64-vec-ref b i)))
-        (v-max2! (f64-vec-set dst i (if (f64> u w) u w)) a b (fx+ i 1) n))
-      dst))
-
   ;; Computes dst[i] = (e[off+i] / (atol + rtol * ay[i]))^2 (8-wide AVX-512 vdivpd).
   (def- v-sq-div! ((dst !f64-vec) (e &f64-vec) (off i64) (ay &f64-vec) (rtol f64) (atol f64) (i i64) (n i64)) -> !f64-vec
     (if (fx< i n)
@@ -97,29 +96,28 @@
         (v-sq-div! (f64-vec-set dst i (f64* q q)) e off ay rtol atol (fx+ i 1) n))
       dst))
 
-  ;; Computes dst[i] = (e[i] / (atol + rtol * dst[i]))^2 in place (8-wide AVX-512 vdivpd).
-  (def- v-sq-div-self! ((dst !f64-vec) (e &f64-vec) (rtol f64) (atol f64) (i i64) (n i64)) -> !f64-vec
+  ;; Single-pass 8-wide AVX-512 squared ratio dst[i] = (e[off+i] / (atol + rtol * |y[i]|))^2.
+  (def- v-sq-div-abs! ((dst !f64-vec) (e &f64-vec) (off i64) (y f64-vec) (rtol f64) (atol f64) (i i64) (n i64)) -> !f64-vec
     (if (fx< i n)
-      (let ((q (f64/ (f64-vec-ref e i) (f64+ atol (f64* rtol (f64-vec-ref dst i))))))
-        (v-sq-div-self! (f64-vec-set dst i (f64* q q)) e rtol atol (fx+ i 1) n))
+      (let* ((u (f64-vec-ref y i)) (nu (f64- 0.0 u)) (au (if (f64> u nu) u nu))
+             (q (f64/ (f64-vec-ref e (fx+ off i)) (f64+ atol (f64* rtol au)))))
+        (v-sq-div-abs! (f64-vec-set dst i (f64* q q)) e off y rtol atol (fx+ i 1) n))
       dst))
 
-  ;; Single-latch BCE-friendly 4-way unrolled scalar sum over v[0..lim), bit-exact across all ISAs.
-  (def- sum4-main ((v &f64-vec) (i i64) (lim i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
-    (if (fx< i lim)
-      (sum4-main v (fx+ i 4) lim
-        (f64+ s0 (f64-vec-ref v i)) (f64+ s1 (f64-vec-ref v (fx+ i 1)))
-        (f64+ s2 (f64-vec-ref v (fx+ i 2))) (f64+ s3 (f64-vec-ref v (fx+ i 3))))
-      (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+  ;; Single-pass 8-wide AVX-512 |src| fill into dst[0..n).
+  (def- v-abs! ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx< i n)
+      (let* ((u (f64-vec-ref src i)) (nu (f64- 0.0 u)))
+        (v-abs! (f64-vec-set dst i (if (f64> u nu) u nu)) src (fx+ i 1) n))
+      dst))
 
-  ;; Tail sum over remaining < 4 lanes [i, n).
-  (def- sum4-tail ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx< i n) (sum4-tail v (fx+ i 1) n (f64+ acc (f64-vec-ref v i))) acc))
-
-  ;; Deterministic bit-exact sum over v[0..n).
-  (def- sum4 ((v &f64-vec) (n i64)) -> f64
-    (let ((lim (fxand n -4)))
-      (sum4-tail v lim n (sum4-main v 0 lim 0.0 0.0 0.0 0.0))))
+  ;; Single-pass 8-wide AVX-512 squared ratio (d1[i] / (atol + rtol * max(ay[i], ay1[i])))^2 into tc[0..n).
+  (def- v-sq-div-max! ((tc !f64-vec) (ay &f64-vec) (ay1 &f64-vec) (d1 &f64-vec) (rtol f64) (atol f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx< i n)
+      (let* ((a0 (f64-vec-ref ay i)) (a1 (f64-vec-ref ay1 i)) (mx (if (f64> a0 a1) a0 a1))
+             (q (f64/ (f64-vec-ref d1 i) (f64+ atol (f64* rtol mx)))))
+        (v-sq-div-max! (f64-vec-set tc i (f64* q q)) ay ay1 d1 rtol atol (fx+ i 1) n))
+      tc))
 
   ;; Copies cnt contiguous lanes from src[ps..ps+cnt) into dst[pd..pd+cnt) in place.
   (def- copy-slice ((src &f64-vec) (dst !f64-vec) (ps i64) (pd i64) (i i64) (cnt i64)) -> !f64-vec
@@ -229,13 +227,27 @@
         (axpy-slice hist (fx* (fx- old 1) n) (transform-weight factor new old 1 0.0) rhist doff 0 n)
         factor new (fx+ old 1) k doff n)))
 
+  ;; 1-pass 8-wide AVX-512 order-5 history rescale into rhist[0..5n) using lc5! (5 passes instead of 15!).
+  (def- rescale-k5-into ((hist &f64-vec) (rhist !f64-vec) (factor f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx> i 5) rhist
+      (rescale-k5-into hist
+        (lc5! rhist (fx* (fx- i 1) n) hist n
+          (transform-weight factor i 1 1 0.0) (transform-weight factor i 2 1 0.0)
+          (transform-weight factor i 3 1 0.0) (transform-weight factor i 4 1 0.0)
+          (transform-weight factor i 5 1 0.0) 0)
+        factor (fx+ i 1) n)))
+
   ;; Rebuilds D'[1..k] into the reusable rhist buffer while leaving hist untouched for rejected trials.
   (def- rescale-into ((hist &f64-vec) (rhist !f64-vec) (factor f64) (i i64) (k i64) (n i64)) -> !f64-vec
-    (if (fx> i k) rhist
-      (let ((doff (fx* (fx- i 1) n)))
-        (rescale-into hist
-          (rescale-row hist (scale-slice-0 hist 0 (transform-weight factor i 1 1 0.0) rhist doff 0 n) factor i 2 k doff n)
-          factor (fx+ i 1) k n))))
+    (cond
+      ((and (fx= k 5) (fx= i 1) (fx> n 16))
+       (rescale-k5-into hist rhist factor 1 n))
+      ((fx> i k) rhist)
+      (t
+       (let ((doff (fx* (fx- i 1) n)))
+         (rescale-into hist
+           (rescale-row hist (scale-slice-0 hist 0 (transform-weight factor i 1 1 0.0) rhist doff 0 n) factor i 2 k doff n)
+           factor (fx+ i 1) k n)))))
 
   ;; Computes hist[off2+t] = delta[t] - hist[off1+t] in place inside hist.
   (def- diff-last ((hist !f64-vec) (delta &f64-vec) (off1 i64) (off2 i64) (t i64) (n i64)) -> !f64-vec
@@ -281,6 +293,12 @@
   (def- unpack-piv-f64! ((src &f64-vec) (off i64) (dst !i32-vec) (i i64)) -> !i32-vec
     (if (fx< i 0) dst
       (unpack-piv-f64! src off (i32-vec-set dst i (f64->int (f64-vec-ref src (fx+ off i)))) (fx- i 1))))
+
+  ;; Forms b[i] = c*f[i] - psi[i] on Newton iter 1 (when d == 0; skips zero-range and d read!).
+  (def- residual1 ((f f64-vec) (psi &f64-vec) (c f64) (v !f64-vec) (i i64)) -> !f64-vec
+    (if (fx< i (f64-vec-len v))
+      (residual1 f psi c (f64-vec-set v i (f64- (f64* c (f64-vec-ref f i)) (f64-vec-ref psi i))) (fx+ i 1))
+      v))
 
   ;; Forms b[i] = c*f[i] - psi[i] - d[i] into the reusable affine b buffer without dividing by h.
   (def- residual ((f f64-vec) (psi &f64-vec) (d &f64-vec) (c f64) (v !f64-vec) (i i64)) -> !f64-vec
@@ -666,19 +684,24 @@
           (back-band-u4 a y1 0 (fx- n 4) i0 d0 wf x1 x2 x3 x4))
         (back-gen a y n1 0 n1 dlast wf uw))))
 
-  ;; Converts an LTE estimate into the asymptotic change in admissible step length.
+  ;; Converts an LTE estimate into the asymptotic change in admissible step length (exact sqrt for k in {1, 3}).
   (def- proposal ((e f64) (k i64)) -> f64
-    (if (fin? e) (m/pow (maxf e 1.0e-16) (f64/ -1.0 (f64 (fx+ k 1)))) 0.0))
+    (if (fin? e)
+      (let ((em (maxf e 1.0e-16)))
+        (cond ((fx= k 1) (f64/ 1.0 (f64sqrt em)))
+              ((fx= k 3) (f64/ 1.0 (f64sqrt (f64sqrt em))))
+              (t (m/pow em (f64/ -1.0 (f64 (fx+ k 1)))))))
+      0.0))
 
-  ;; Inline affine 8-wide SIMD squared ratio sum e[off..off+n) against y (SIMD on band?, compact scalar on dense).
+  ;; Inline affine 8-wide SIMD squared ratio sum e[off..off+n) against y (1-pass v-sq-div-abs! + SIMD sum on band?).
   (defmacro with-sq-same (band? e off y rtol atol n tb tc ss-v tb-out tc-out body)
     (if band?
       `(if (fx<= ,n 16)
          (let ((,ss-v (sq-ratios-same-sm ,e ,off ,y ,rtol ,atol 0 ,n 0.0))
                ((,tb-out !f64-vec) ,tb) ((,tc-out !f64-vec) ,tc))
            ,body)
-         (let* (((,tb-out !f64-vec) (v-max-into! (v-neg! ,tb ,y 0 ,n) ,y 0 ,n))
-                ((,tc-out !f64-vec) (v-sq-div! ,tc ,e ,off ,tb-out ,rtol ,atol 0 ,n))
+         (let* (((,tb-out !f64-vec) ,tb)
+                ((,tc-out !f64-vec) (v-sq-div-abs! ,tc ,e ,off ,y ,rtol ,atol 0 ,n))
                 (,ss-v (sum4 ,tc-out ,n)))
            ,body))
       `(let ((,ss-v (sq-ratios-same-sm ,e ,off ,y ,rtol ,atol 0 ,n 0.0))
@@ -724,7 +747,7 @@
   (defmacro bdf-phase1 (fn-name band?)
     `(let* ((rhs (at p 0)) (f (rhs t1 cur-y)))
        (if (not (and (fx= (f64-vec-len f) n) (vec-finite? f))) (r/Err "stiff: invalid RHS output")
-         (let* (((b1 !f64-vec) (residual f psi d fac-c0 b 0))
+         (let* (((b1 !f64-vec) (if (fx= iters 1) (residual1 f psi fac-c0 b 0) (residual f psi d fac-c0 b 0)))
                 ((dy !f64-vec)
                  ,(if band?
                     `(if (fx= fac-st0 2) (blk-solve! lu-a0 blk0 b1 (at p 13) n)
@@ -732,7 +755,7 @@
                     `(solve-dense lu-a0 lu-p0 b1 n)))
                 (sqn (raw (at p 11))) (rtol (raw (at o 0))) (atol (raw (at o 1))) (tol (raw (at p 12)))
                 (y1 (f64-vec-add cur-y dy))
-                ((d1 !f64-vec) (add-vec-into d dy 0)))
+                ((d1 !f64-vec) (if (fx= iters 1) (copy-slice dy d 0 0 0 n) (add-vec-into d dy 0))))
            (with-sq-same ,band? dy 0 cur-y rtol atol n tb tc ss tb1 tc1
              (let* ((q (if (rms-direct? ss) (f64/ (f64sqrt ss) sqn)
                          (oc/err-norm (copy-slice dy (f64-vec-make n 0.0) 0 0 0 n) cur-y cur-y rtol atol)))
@@ -744,8 +767,8 @@
                     (,fn-name p 0 t0 0.0 0.0 y old-h k 0 (f64* (absf h) 0.5) j0 age0 0 0.0 t y 0.0 1 0 nil (bump-ct ct0 1)
                       lu-a0 lu-p0 blk0 hist rhist dy d1 psi ay tb1 tc1)))
                  ((or (f64= q 0.0) (and (fx> iters 1) (f64< rate 1.0) (f64-le (f64* rate q) (f64* tol (f64- 1.0 rate)))))
-                  (let* (((ay1 !f64-vec) ,(if band? `(if (fx<= n 16) tb1 (v-max-into! (v-neg! tb1 y1 0 n) y1 0 n)) `tb1))
-                         ((tc2 !f64-vec) ,(if band? `(if (fx<= n 16) tc1 (v-sq-div-self! (v-max2! tc1 ay ay1 0 n) d1 rtol atol 0 n)) `tc1))
+                  (let* (((ay1 !f64-vec) ,(if band? `(if (fx<= n 16) tb1 (v-abs! tb1 y1 0 n)) `tb1))
+                         ((tc2 !f64-vec) ,(if band? `(if (fx<= n 16) tc1 (v-sq-div-max! tc1 ay ay1 d1 rtol atol 0 n)) `tc1))
                          (sse ,(if band? `(if (fx<= n 16) (sq-ratios-sm d1 y y1 rtol atol 0 n 0.0) (sum4 tc2 n))
                                  `(sq-ratios-sm d1 y y1 rtol atol 0 n 0.0)))
                          (en (if (rms-direct? sse) (f64/ (f64sqrt sse) sqn)
@@ -831,7 +854,7 @@
                                ((ct2 !i32-vec) (if reuse ct1 (bump-ct ct1 3))))
                           (if reuse
                             (,fn-name p 1 t0 nt1 nh y old-h k eqs0 h0 j age fac-st c rejected pred 0.0 1 eqs rescaled
-                              ct2 lu-a0 lu-p0 blk0 hist rhist1 b (zero-range d 0 n) psi1 ay tb tc)
+                              ct2 lu-a0 lu-p0 blk0 hist rhist1 b d psi1 ay tb tc)
                             ,(if band?
                                `(let ((lo (at p 4)) (hi (at p 5)) (nb (at p 13)))
                                   (if (and (fx= lo 2) (fx= hi 2))
@@ -936,7 +959,7 @@
                           (nb (if (and (fx= lo 2) (fx= hi 2) (fx>= n 8) (fx<= (fx* 10 n) cap)) (fxshr n 2) 0))
                           ((pb Problem) (vec f jf exact te lo hi wf o cap steps n (f64sqrt (f64 n)) (s/newton-tolerance (raw (at o 0))) nb))
                           ((hist !f64-vec) (copy-slice (f64-vec-scale f0 h) (f64-vec-make (fx* 7 n) 0.0) 0 0 0 n))
-                          ((ay0 !f64-vec) (if (fx> n 16) (v-max-into! (v-neg! (f64-vec-make n 0.0) y 0 n) y 0 n) (f64-vec-make 0 0.0)))
+                          ((ay0 !f64-vec) (if (fx> n 16) (v-abs! (f64-vec-make n 0.0) y 0 n) (f64-vec-make 0 0.0)))
                           (empty-f (f64-vec-make 0 0.0)))
                      (bdf-loop-band pb 0 t0 0.0 0.0 y h 1 0 abs-h empty-f -1 0 0.0 nil y 0.0 1 0 nil
                        (i32-vec-make 4 0) (f64-vec-make (fx+ (fx* n wf) (fx+ n 1)) 0.0) (i32-vec-make n 0)
