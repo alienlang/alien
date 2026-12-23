@@ -3,7 +3,7 @@
 ;;; check, C99/C11 --emit-header parity, real shared -fPIC .so 0 JUMP_SLOT + 0 dynsym export check,
 ;;; live -Xcheck:jni JVM smoke/regression test, ASan/UBSan + Valgrind unit suite, and exact-exit leaf
 ;;; mutant kills for `lib/db_mobile/adm_jni_leaf_s.aln` and `adm_jni_shell_leaf_s.aln` (Waves 3F, 10O, 12G, 12N, 12P,
-;;; 12X, 13G, 13M, 13O).
+;;; 12X, 13G, 13M, 13O, 13V).
 
 (import result :as res)
 (import sh :as sh)
@@ -1042,8 +1042,8 @@
     "  }\n"
     "  /* Wave 13O open options: a NULL struct fails closed with a zero width. */\n"
     "  g_null_case = 5;\n"
-    "  int64_t w = 9;\n"
-    "  CHK(adm_jni_s_open_pre(NULL, 40, 1, 3, 1, 0, 0, 0, &w) == -1 && w == 0, 188);\n"
+    "  int64_t w[2] = {9, 9};\n"
+    "  CHK(adm_jni_s_open_pre(NULL, 40, 1, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0 && w[1] == 9, 188);\n"
     "  signal(SIGSEGV, SIG_DFL);\n"
     "  signal(SIGBUS, SIG_DFL);\n"
     "  return 0;\n"
@@ -1262,9 +1262,31 @@
 ;; Unit test C source part 2: pure argument validators, retired modes, and the ordered suite runner.
 (def- unit-c-part2 () -> str
   (cat
+    "/* The pre-Wave-13V check_jbytes_len rule: a length in [min, max], or a NULL array (length 0) when min is 0. */\n"
+    "static int64_t ref_req_len(int64_t n, int64_t plan) {\n"
+    "  int64_t min = (plan & 1) != 0 ? 1 : 0, max = 16777216 - ((plan & 1) != 0 ? 0 : 20);\n"
+    "  return n < min || n > max ? -1 : 0;\n"
+    "}\n"
+    "/* Wave 13V mode 0: every length edge under every call plan that copies a request or search defs. */\n"
+    "static int test_req_len(void) {\n"
+    "  static const int64_t nv[13] = {INT64_MIN, -1, 0, 1, 2, 4096, 16777195, 16777196, 16777197, 16777215, 16777216,\n"
+    "                                 16777217, INT32_MAX};\n"
+    "  static const int64_t pv[10] = {513, 537, 585, 551, 643, 907, 1154, 1410, 1, 1024};\n"
+    "  for (int i = 0; i < 130; i++) {\n"
+    "    int64_t n = nv[i % 13], plan = pv[i / 13];\n"
+    "    int64_t got = adm_jni_s_check_args(0, n, plan, 0, 0), want = ref_req_len(n, plan);\n"
+    "    if (got != want) {\n"
+    "      fprintf(stderr, \"REQ LEN n=%lld plan=%lld got=%lld want=%lld\\n\", (long long)n, (long long)plan,\n"
+    "              (long long)got, (long long)want);\n"
+    "    }\n"
+    "    CHK(got == want, 57);\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
     "static int test_args(void) {\n"
     "  /* Pure arg validators & clamps (modes 0..11 + invalid) */\n"
-    "  CHK(adm_jni_s_check_args(0, 0, 0, 10, 0) == 0 && adm_jni_s_check_args(0, 0, 1, 10, 0) == -1 && adm_jni_s_check_args(0, 11, 1, 10, 1) == -1, 57);\n"
+    "  int r = test_req_len();\n"
+    "  if (r) return r;\n"
     "  CHK(legacy_chk(1, 32, 0, 1, 0) == 1 && legacy_chk(1, 31, 0, 1, 0) == ADM_ERR_WRONG_KEY, 58);\n"
     "  CHK(legacy_chk(1, 0, 1, 0, 0) == 0, 58);\n"
     "  CHK(legacy_chk(2, (int64_t)ADM_U60_MAX, 0, 0, 0) == 0, 59);\n"
@@ -1325,7 +1347,7 @@
     "#include \"adm_core.h\"\n"
     "static int test_shell_plans(void) {\n"
     "  int64_t io[3] = {0, 0, 0};\n"
-    "  static const int64_t fl[10] = {1, 1, 0, 1, 25, 73, 6, 39, 131, 139};\n"
+    "  static const int64_t fl[10] = {513, 513, 512, 513, 537, 585, 518, 551, 643, 907};\n"
     "  static const int64_t oom[10] = {-11, -14, -11, -14, -11, -11, -11, -11, -11, -11};\n"
     "  static const int64_t ovs[10] = {-2, -2, -2, -2, -11, -11, -11, -11, -2, -2};\n"
     "  for (int k = 0; k < 10; k++) {\n"
@@ -1340,19 +1362,19 @@
     "  CHK(adm_jni_s_bytes_plan(0, NULL) == -1, 87);\n"
     "  AdmOpenOptsV2 u;\n"
     "  uint8_t *ub = (uint8_t *)&u;\n"
-    "  int64_t us = (int64_t)sizeof(u), w = 9;\n"
+    "  int64_t us = (int64_t)sizeof(u), w[2] = {9, 9};\n"
     "  memset(&u, 0xA5, sizeof(u));\n"
-    "  CHK(adm_jni_s_open_pre(ub, us, 2, 3, 1, 2, 1, 2, &w) == 0 && w == 3, 88);\n"
+    "  CHK(adm_jni_s_open_pre(ub, us, 2, 3, 1, 2, 1, 2, w) == 0 && w[0] == 3 && w[1] == 1154, 88);\n"
     "  CHK(u.struct_size == sizeof(AdmOpenOptsV2) && u.abi_version == ADM_OPEN_OPTS_V2_VERSION, 89);\n"
     "  CHK(u.require_writable == 1 && u.mmap_override == 2 && u.open_verify == 1 && u.seg_format_override == 2, 90);\n"
     "  CHK(u.open_defs_mv == NULL && u.open_defs_mv_len == 0, 91);\n"
     "  /* Any nonzero jboolean is writable, and a plain or sealed open gets all-default options. */\n"
-    "  CHK(adm_jni_s_open_pre(ub, us, 1, 0, 255, 0, 0, 0, &w) == 0 && u.require_writable == 1, 92);\n"
-    "  CHK(adm_jni_s_open_pre(ub, us, 3, 3, 0, 0, 0, 0, &w) == 0 && u.require_writable == 0, 93);\n"
+    "  CHK(adm_jni_s_open_pre(ub, us, 1, 0, 255, 0, 0, 0, w) == 0 && u.require_writable == 1, 92);\n"
+    "  CHK(adm_jni_s_open_pre(ub, us, 3, 3, 0, 0, 0, 0, w) == 0 && u.require_writable == 0, 93);\n"
     "  CHK(u.mmap_override == 0 && u.open_verify == 0 && u.seg_format_override == 0, 93);\n"
     "  /* A short option struct fails closed with a zero width (part 7d covers a NULL one). */\n"
-    "  w = 9;\n"
-    "  CHK(adm_jni_s_open_pre(ub, 39, 1, 3, 1, 0, 0, 0, &w) == -1 && w == 0, 113);\n"
+    "  w[0] = 9;\n"
+    "  CHK(adm_jni_s_open_pre(ub, 39, 1, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0, 113);\n"
     "  struct { uint8_t did[32], ar[32], sy[32]; AdmSealKeyConfig cfg; } k; memset(&k, 0, sizeof(k));\n"
     "  CHK(sizeof(k) == 160, 104);\n"
     "  uint64_t *kw = (uint64_t *)&k;\n"
@@ -1416,20 +1438,26 @@
     "  return 1;\n"
     "}\n"
     "/* The result, the width, and all 40 option bytes (0xA5 when refused) match the model; the writable flag is\n"
-    "   ol & 5. */\n"
+    "   ol & 5. The Wave 13V call plan names what the pre-13V open path took: a name, optional search defs, a shell\n"
+    "   pin, and the seal keys for a sealed open (untouched when refused). */\n"
     "static int chk_open_pre(int64_t m, int64_t ol, int64_t mm, int64_t ve, int64_t fm) {\n"
-    "  int64_t w = -7, rw = -7, wr = ol & 5;\n"
+    "  int64_t w[2] = {-7, -7}, rw = -7, wr = ol & 5;\n"
     "  AdmOpenOptsV2 u, ru;\n"
     "  memset(&u, 0xA5, sizeof(u));\n"
     "  memset(&ru, 0xA5, sizeof(ru));\n"
-    "  int64_t got = adm_jni_s_open_pre((uint8_t *)&u, 40, m, ol, wr, mm, ve, fm, &w);\n"
+    "  int64_t got = adm_jni_s_open_pre((uint8_t *)&u, 40, m, ol, wr, mm, ve, fm, w);\n"
     "  int64_t want = ref_open_pre(m, ol, mm, ve, fm, &rw);\n"
     "  if (want == 0) ru = (AdmOpenOptsV2){ 40u, 2u, wr != 0, (int32_t)mm, NULL, 0u, (int32_t)ve, (int32_t)fm };\n"
     "  int same = memcmp(&u, &ru, sizeof(u)) == 0;\n"
-    "  if (got == want && w == rw && same) return 0;\n"
+    "  int64_t plan = want != 0 ? -7 : (2 | 128 | 1024 | (m == 3 ? 256 : 0));\n"
+    "  if (got == want && w[0] == rw && same && w[1] == plan) return 0;\n"
+    "  if (got == want && w[0] == rw && same) {\n"
+    "    fprintf(stderr, \"OPEN PLAN m=%lld got=%lld want=%lld\\n\", (long long)m, (long long)w[1], (long long)plan);\n"
+    "    return 1;\n"
+    "  }\n"
     "  fprintf(stderr, \"OPEN PRE m=%lld ol=%lld mm=%lld ve=%lld fm=%lld got=%lld,%lld want=%lld,%lld same=%d\\n\",\n"
     "          (long long)m, (long long)ol, (long long)mm, (long long)ve, (long long)fm, (long long)got,\n"
-    "          (long long)w, (long long)want, (long long)rw, same);\n"
+    "          (long long)w[0], (long long)want, (long long)rw, same);\n"
     "  return 1;\n"
     "}\n\n"))
 
@@ -1456,38 +1484,38 @@
     "    CHK(chk_open_pre((k & 3) + 1, ol, a & 3, b & 3, c & 3) == 0, 123);\n"
     "  }\n"
     "  /* Fail-closed edges: NULL io, bad kind/mode, short arrays, and exact width/plan values. */\n"
-    "  int64_t io[4] = {9, 9, 9, 9}, w = 9;\n"
+    "  int64_t io[4] = {9, 9, 9, 9}, w[2] = {9, 9};\n"
     "  AdmOpenOptsV2 u;\n"
     "  uint8_t *ub = (uint8_t *)&u;\n"
     "  CHK(adm_jni_s_bytes_pre(0, 3, 0, 0, 0, NULL) == -1, 124);\n"
     "  CHK(adm_jni_s_open_pre(ub, 40, 1, 3, 1, 0, 0, 0, NULL) == -1, 124);\n"
     "  CHK(adm_jni_s_bytes_pre(10, 3, 0, 0, 0, io) == -1 && io[0] == 9 && io[3] == 0, 125);\n"
     "  CHK(adm_jni_s_bytes_pre(-1, 3, 0, 0, 0, io) == -1 && io[3] == 0, 125);\n"
-    "  CHK(adm_jni_s_bytes_pre(0, 0, 0, 0, 0, io) == 0 && io[0] == 1 && io[1] == -11, 126);\n"
+    "  CHK(adm_jni_s_bytes_pre(0, 0, 0, 0, 0, io) == 0 && io[0] == 513 && io[1] == -11, 126);\n"
     "  CHK(io[2] == -2 && io[3] == 1, 126);\n"
     "  CHK(adm_jni_s_bytes_pre(4, 0, 0, 0, 0, io) == -1 && io[3] == 0, 127);\n"
-    "  CHK(adm_jni_s_bytes_pre(5, 1, 0, 0, 0, io) == 0 && io[0] == 73 && io[3] == 1, 127);\n"
+    "  CHK(adm_jni_s_bytes_pre(5, 1, 0, 0, 0, io) == 0 && io[0] == 585 && io[3] == 1, 127);\n"
     "  CHK(adm_jni_s_bytes_pre(6, 2, 0, -1, -1, io) == -1 && io[3] == 1, 128);\n"
     "  CHK(adm_jni_s_bytes_pre(6, 3, 0, -1, -1, io) == 0 && io[3] == 3, 128);\n"
-    "  CHK(adm_jni_s_bytes_pre(7, 3, 2, 0, 0, io) == -1 && io[3] == 3 && io[0] == 39, 129);\n"
+    "  CHK(adm_jni_s_bytes_pre(7, 3, 2, 0, 0, io) == -1 && io[3] == 3 && io[0] == 551, 129);\n"
     "  CHK(adm_jni_s_bytes_pre(7, 3, -1, 0, 0, io) == -1 && adm_jni_s_bytes_pre(7, 3, 1, 0, -1, io) == -1, 129);\n"
     "  CHK(adm_jni_s_bytes_pre(7, 3, 1, INT64_MAX, INT64_MAX, io) == 0 && io[3] == 3, 129);\n"
     "  /* Wave 12P creates: shell pin, name + request, -11/-2 maps, heap >= 0, sealed int[1] status precheck. */\n"
-    "  CHK(adm_jni_s_bytes_pre(8, 0, 7, 0, -1, io) == 0 && io[0] == 131 && io[1] == -11 && io[2] == -2, 136);\n"
+    "  CHK(adm_jni_s_bytes_pre(8, 0, 7, 0, -1, io) == 0 && io[0] == 643 && io[1] == -11 && io[2] == -2, 136);\n"
     "  CHK(io[3] == 1 && adm_jni_s_bytes_pre(8, 0, 7, -1, 0, io) == -1 && io[3] == 1, 136);\n"
     "  CHK(adm_jni_s_bytes_pre(9, 0, 0, 0, 0, io) == -1 && io[3] == 0, 137);\n"
     "  CHK(adm_jni_s_bytes_pre(9, 0, 0, -1, 0, io) == -1 && io[3] == 0, 137);\n"
-    "  CHK(adm_jni_s_bytes_pre(9, 1, -5, INT64_MAX, -9, io) == 0 && io[0] == 139 && io[3] == 1, 137);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 0, 3, 1, 0, 0, 0, &w) == -1 && w == 0, 130);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 4, 3, 1, 0, 0, 0, &w) == -1 && w == 0, 130);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 1, 0, 1, 0, 0, 0, &w) == 0 && w == 3, 131);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 1, 0, 1, 3, 0, 0, &w) == -1 && w == 3, 131);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 2, 2, 1, 0, 0, 0, &w) == -1 && w == 0, 132);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 3, 2, 1, 0, 0, 0, &w) == -1 && w == 1, 133);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 1, 2, 2, 2, &w) == 0 && w == 3, 134);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 1, 2, 2, 3, &w) == -1 && w == 3, 135);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 1, 2, -1, 0, &w) == -1, 135);\n"
-    "  CHK(adm_jni_s_open_pre(ub, 40, 3, 3, 1, -1, 0, 0, &w) == -1, 135);\n"
+    "  CHK(adm_jni_s_bytes_pre(9, 1, -5, INT64_MAX, -9, io) == 0 && io[0] == 907 && io[3] == 1, 137);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 0, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0, 130);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 4, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0, 130);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 1, 0, 1, 0, 0, 0, w) == 0 && w[0] == 3, 131);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 1, 0, 1, 3, 0, 0, w) == -1 && w[0] == 3, 131);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 2, 2, 1, 0, 0, 0, w) == -1 && w[0] == 0, 132);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 3, 2, 1, 0, 0, 0, w) == -1 && w[0] == 1, 133);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 1, 2, 2, 2, w) == 0 && w[0] == 3, 134);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 1, 2, 2, 3, w) == -1 && w[0] == 3, 135);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 1, 2, -1, 0, w) == -1, 135);\n"
+    "  CHK(adm_jni_s_open_pre(ub, 40, 3, 3, 1, -1, 0, 0, w) == -1, 135);\n"
     "  return 0;\n}\n\n"))
 
 ;; Unit test C source part 5: Wave 12G adm_jni_s_seal_plan vs a legacy oracle of the pre-12G copy_jkey32 +
@@ -1635,16 +1663,15 @@
     "  int64_t io[3] = {-7, -7, -7}, db = -7, w = -7;\n"
     "  int64_t got = adm_jni_s_call_pre(k, env, live, ol, arg, io);\n"
     "  int64_t want = ref_call_pre(k, env, live, ol, arg, &db, &w);\n"
-    "  /* Wave 13G: io[2] flags the DB-name copy (destroy-db only, pre-13G `kind == ADM_JNI_SC_DESTROY_DB`). */\n"
-    "  if (io[2] != (k == 0 ? 1 : 0)) {\n"
-    "    fprintf(stderr, \"CALL NAME k=%lld got=%lld\\n\", (long long)k, (long long)io[2]);\n"
-    "    return 1;\n"
-    "  }\n"
-    "  if (got == want && io[0] == w && io[1] == db) return 0;\n"
+    "  /* Wave 13V: io[1] is the call plan: a DB pin (0) or shell pin (128), plus the DB-name copy (2) for destroy-db\n"
+    "     alone; io[2] belongs to adm_jni_s_call_post. */\n"
+    "  int64_t plan = k < 0 || k > 10 || db != 0 ? 0 : 128;\n"
+    "  if (k == 0) plan |= 2;\n"
+    "  if (got == want && io[0] == w && io[1] == plan && io[2] == -7) return 0;\n"
     "  fprintf(stderr, \"CALL PRE k=%lld env=%lld live=%lld ol=%lld arg=%lld \"\n"
     "          \"got=%lld,%lld,%lld want=%lld,%lld,%lld\\n\",\n"
     "          (long long)k, (long long)env, (long long)live, (long long)ol, (long long)arg, (long long)got,\n"
-    "          (long long)io[0], (long long)io[1], (long long)want, (long long)w, (long long)db);\n"
+    "          (long long)io[0], (long long)io[1], (long long)want, (long long)w, (long long)plan);\n"
     "  return 1;\n"
     "}\n"
     "static int chk_call_post(int64_t k, int64_t rc, int64_t v, int64_t w) {\n"
@@ -1691,12 +1718,13 @@
     "  CHK(adm_jni_s_call_pre(1, 1, 1, 1, 0, NULL) == -1 && adm_jni_s_call_post(1, 0, 0, NULL) == 0, 154);\n"
     "  CHK(adm_jni_s_call_pre(11, 1, 1, 1, 0, io) == -1 && io[0] == 0 && io[1] == 0, 155);\n"
     "  CHK(adm_jni_s_call_pre(-1, 1, 1, 1, 0, io) == -1 && io[0] == 0 && io[1] == 0, 155);\n"
+    "  CHK(adm_jni_s_call_pre(0, 1, 1, 0, 0, io) == 0 && io[0] == 0 && io[1] == 130, 157);\n"
     "  io[0] = 2;\n"
     "  CHK(adm_jni_s_call_post(11, 0, 5, io) == 0 && io[0] == 2 && io[1] == -1 && io[2] == -1, 156);\n"
     "  CHK(adm_jni_s_call_post(-1, 0, 5, io) == 0 && io[0] == 2 && io[1] == -1 && io[2] == -1, 156);\n"
-    "  CHK(adm_jni_s_call_pre(10, 0, 0, 0, 2, io) == 0 && io[0] == 0 && io[1] == 1, 157);\n"
-    "  CHK(adm_jni_s_call_pre(6, 1, 1, 1, 0, io) == 0 && io[0] == 2 && io[1] == 1, 157);\n"
-    "  CHK(adm_jni_s_call_pre(2, 1, 1, 5, 0, io) == 0 && io[0] == 1 && io[1] == 0, 157);\n"
+    "  CHK(adm_jni_s_call_pre(10, 0, 0, 0, 2, io) == 0 && io[0] == 0 && io[1] == 0, 157);\n"
+    "  CHK(adm_jni_s_call_pre(6, 1, 1, 1, 0, io) == 0 && io[0] == 2 && io[1] == 0, 157);\n"
+    "  CHK(adm_jni_s_call_pre(2, 1, 1, 5, 0, io) == 0 && io[0] == 1 && io[1] == 128, 157);\n"
     "  CHK(adm_jni_s_call_post(3, 0, -1, io) == 1 && io[0] == INT64_MAX && io[1] == 0 && io[2] == -16, 158);\n"
     "  CHK(adm_jni_s_call_post(9, 0, 0x1FFFFFFFFLL, io) == 0 && io[1] == INT32_MAX, 158);\n"
     "  CHK(adm_jni_s_call_post(9, -1, 3, io) == 0 && io[1] == -1, 158);\n"
@@ -1722,12 +1750,19 @@
 ;; Wave 12G/12N/12P shell-leaf mutants (find replace expected-exit diagnostic); each must die at its exact CHK id with
 ;; its diagnostic as one complete stderr line. The u60 mutant moves the u60 check after the key checks (bad u60 + bad
 ;; key gives -19); the Wave 12P mutants drop the create shell-pin bit, widen the sealed-op oversize map to creates,
-;; and loosen the create heap-budget check; the Wave 13G mutants misroute or drop the scalar name-copy flag.
+;; and loosen the create heap-budget check; the Wave 13V mutants drop the seal-key and response-buffer steps and
+;; misroute the scalar name copy and pin kind.
 (def- leaf-mutants () -> (list (vec str))
-  (list (vec "(1 1 0 1 25 73 6 39 131 139)" "(1 1 0 1 25 9 6 39 131 139)" "85" "PLAN kind=5 got=9,-11,-11")
-        (vec "(1 1 0 1 25 73 6 39 131 139)" "(1 1 0 1 25 73 6 39 3 139)" "85" "PLAN kind=8 got=3,-11,-2")
+  (list (vec "(513 513 512 513 537 585 518 551 643 907)" "(513 513 512 513 537 521 518 551 643 907)" "85"
+             "PLAN kind=5 got=521,-11,-11")
+        (vec "(513 513 512 513 537 585 518 551 643 907)" "(513 513 512 513 537 585 518 551 515 907)" "85"
+             "PLAN kind=8 got=515,-11,-2")
+        (vec "(513 513 512 513 537 585 518 551 643 907)" "(513 513 512 513 537 585 518 551 643 651)" "85"
+             "PLAN kind=9 got=651,-11,-2")
+        (vec "(513 513 512 513 537 585 518 551 643 907)" "(1 513 512 513 537 585 518 551 643 907)" "85"
+             "PLAN kind=0 got=1,-11,-2")
         (vec "(if (and (>= kind 4) (<= kind 7)) -11 -2)" "(if (>= kind 4) -11 -2)" "85"
-             "PLAN kind=8 got=131,-11,-11")
+             "PLAN kind=8 got=643,-11,-11")
         (vec "(and (!= (bit-and fl 128) 0) (< x 0))" "(and (!= (bit-and fl 128) 0) (< x -1))" "120"
              "BYTES PRE k=8 ol=-1 ro=-9223372036854775808 x=-1 y=-9223372036854775808 got=0,1 want=-1,1")
         (vec "(and (> sy 0) (!= sy 32))" "(and (> sy 1) (!= sy 32))" "140"
@@ -1738,15 +1773,16 @@
         (vec "(< sy -1)" "(< sy -2)" "145" "SEAL NEG case=0 got=3")
         (vec "(< did -1)" "(< did -2)" "145" "SEAL NEG case=1 got=-19")
         (vec "(< ar -1)" "(< ar -2)" "145" "SEAL NEG case=2 got=-19")
-        (vec "(6 0 46 118 4 4 83 1 183 5 5)" "(6 0 46 54 4 4 83 1 183 5 5)" "151"
+        (vec "32886" "32822" "151"
              (cat "CALL POST k=3 rc=-17 v=-9223372036854775808 w=0 got=0,9223372036854775807,-17,-17 "
                   "want=0,9223372036854775807,-17,-16"))
-        (vec "(6 0 46 118 4 4 83 1 183 5 5)" "(6 0 46 118 4 4 83 0 183 5 5)" "150"
-             "CALL PRE k=7 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=0,0,0 want=0,0,1")
+        (vec "(array u16 11) (33286 32768 32814 32886 32772 32772 82 0"
+             "(array u16 11) (33286 32768 32814 32886 32772 32772 82 32768" "150"
+             "CALL PRE k=7 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=0,0,128 want=0,0,0")
         (vec "(or (< arg 1) (> arg 2))" "(or (< arg 1) (> arg 3))" "150"
-             "CALL PRE k=10 env=0 live=0 ol=-9223372036854775808 arg=3 got=0,0,1 want=-1,0,1")
+             "CALL PRE k=10 env=0 live=0 ol=-9223372036854775808 arg=3 got=0,0,0 want=-1,0,0")
         (vec "(!= has_env 0) (= live 0)" "(= live 0)" "150"
-             "CALL PRE k=4 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,0 want=0,0,0")
+             "CALL PRE k=4 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,128 want=0,0,128")
         (vec "(and (= kind 3) (< v 0))" "(and (= kind 3) (< v -1))" "151"
              "CALL POST k=3 rc=-17 v=-1 w=0 got=0,-1,-17,-16 want=0,9223372036854775807,-17,-16")
         (vec "((> cnt 2147483647) 2147483647)" "((> cnt 2147483648) 2147483647)" "151"
@@ -1758,12 +1794,19 @@
         (vec "(or (!= rc 0) (u> w 2))" "(u> w 2)" "151"
              (cat "CALL POST k=0 rc=-17 v=-9223372036854775808 w=1 got=1,-9223372036854775808,-17,-17 "
                   "want=0,-9223372036854775808,-17,-17"))
-        (vec "(ptr-put-i64! io 2 (if (= kind 0) 1 0))" "(ptr-put-i64! io 2 (if (= kind 1) 1 0))" "150"
-             "CALL NAME k=0 got=0")
-        (vec "  (ptr-put-i64! io 2 0)\n" "" "150" "CALL NAME k=-2 got=-7")))
+        (vec "33286" "32774" "150"
+             "CALL PRE k=0 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,128 want=-1,0,130")
+        (vec "33286" "518" "150"
+             "CALL PRE k=0 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,2 want=-1,0,130")
+        (vec "(33286 32768" "(33286 0" "150"
+             "CALL PRE k=1 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=0,0,0 want=0,0,128")
+        (vec "82 0 182 4 5)" "82 0 182 4 4)" "150"
+             "CALL PRE k=10 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=0,0,0 want=-1,0,0")
+        (vec "  (ptr-put-i64! io 1 0)\n  (if (or (< kind 0)" "  (if (or (< kind 0)" "150"
+             "CALL PRE k=-2 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,-7 want=-1,0,0")))
 
 ;; Wave 13O adm_jni_s_open_pre mutants (same row shape as leaf-mutants; "" where the CHK id has no extra diagnostic):
-;; every option field, range check, status width, and struct guard.
+;; every option field, range check, status width, struct guard, and call-plan step.
 (def- open-leaf-mutants () -> (list (vec str))
   (list (vec "size u 0 40)" "size u 0 24)" "89" "")
         (vec "abi u 0 2)" "abi u 0 1)" "89" "")
@@ -1792,12 +1835,16 @@
              (cat "OPEN PRE m=0 ol=3 mm=-9223372036854775808 ve=-9223372036854775808 "
                   "fm=-9223372036854775808 got=-1,3 want=-1,0 same=1"))
         (vec "(or (slice-null? u) (< (len u) 40)" "(or (< (len u) 40)" "185" "NULL SLICE TRAP case=5")
-        (vec "(< (len u) 40)" "(< (len u) 41)" "88" "")))
+        (vec "(< (len u) 40)" "(< (len u) 41)" "88" "")
+        (vec "(if (= mode 3) 1410 1154)" "(if (= mode 2) 1410 1154)" "88" "")
+        (vec "(if (= mode 3) 1410 1154)" "1154" "121" "OPEN PLAN m=3 got=1154 want=1410")
+        (vec "(if (= mode 3) 1410 1154)" "(if (= mode 3) 1410 1152)" "88" "")
+        (vec "(if (= mode 3) 1410 1154)" "(if (= mode 3) 386 1154)" "121" "OPEN PLAN m=3 got=386 want=1410")))
 
 ;; Wave 12X/13G lib-leaf mutants (find replace expected-exit diagnostic "lib"): the DFA UTF-8 validator's lead-byte
 ;; classes, first-continuation ranges, range reset, continuation count, and truncation; the retired
-;; adm_jni_s_check_args modes; the UTF-8 and jstring slice-null? guards; and the adm_jni_s_valid_jstr mode range,
-;; dispatch, empty-name, and UTF-8 rules.
+;; adm_jni_s_check_args modes; the UTF-8 and jstring slice-null? guards; the adm_jni_s_valid_jstr mode range,
+;; dispatch, empty-name, and UTF-8 rules; and the Wave 13V request and search-defs length bounds.
 (def- lib-leaf-mutants () -> (list (vec str))
   (list (vec "((< c 194) (return 0))" "((< c 192) (return 0))" "160" "UTF8 n=2 b=c0,80,00,00 got=1 want=0" "lib")
         (vec "(set! hi 159)" "(set! hi 160)" "161" "UTF8 n=3 b=ed,a0,80,00 got=1 want=0" "lib")
@@ -1823,7 +1870,14 @@
         (vec "(and (> (len s) 0) (!= (call-leaf" "(and (>= (len s) 0) (!= (call-leaf" "165"
              "JSTR mode=-1 n=0 b=00,00 got=1 want=0 ident=0,0" "lib")
         (vec "(call-leaf adm_jni_s_valid_utf8_no_nul s) 0))" "(call-leaf adm_jni_s_valid_utf8_no_nul s) 2))" "165"
-             "JSTR mode=-1 n=1 b=00,00 got=1 want=0 ident=0,0" "lib")))
+             "JSTR mode=-1 n=1 b=00,00 got=1 want=0 ident=0,0" "lib")
+        (vec "(req i64 (bit-and b 1))" "(req i64 0)" "57" "REQ LEN n=0 plan=513 got=0 want=-1" "lib")
+        (vec "(req i64 (bit-and b 1))" "(req i64 1)" "57" "REQ LEN n=0 plan=1154 got=-1 want=0" "lib")
+        (vec "(or (< a req)" "(or (<= a req)" "57" "REQ LEN n=1 plan=513 got=-1 want=0" "lib")
+        (vec "16777216 16777196" "16777217 16777196" "57" "REQ LEN n=16777217 plan=513 got=0 want=-1" "lib")
+        (vec "16777216 16777196" "16777215 16777196" "57" "REQ LEN n=16777216 plan=513 got=-1 want=0" "lib")
+        (vec "16777216 16777196" "16777216 16777216" "57" "REQ LEN n=16777197 plan=1154 got=0 want=-1" "lib")
+        (vec "16777216 16777196" "16777216 16777195" "57" "REQ LEN n=16777196 plan=1154 got=-1 want=0" "lib")))
 
 ;; Wave 13M handle-table mutants, first half (same row shape as lib-leaf-mutants): generation exhaustion and packing,
 ;; handle lookup bounds and staleness, shell install, owner claims, publish guards and pin move, destroy, pin, unpin.
