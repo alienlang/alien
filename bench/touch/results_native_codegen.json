@@ -3,96 +3,12 @@
   "host": "linux-x86_64",
   "note": "Same-host separated compile stages and parity-verified 21-turn process wall time (5 warmup + 20 timed runs, reporting conventional even-count median, p95, and IQR; includes process/JVM startup). Every TAP workload asserts committed AMST state mutation on turn 1 (including AlienPic Dark/Light button wireId=6, handlerId=1); W3 drives AM_EV_SCROLL on root lazy-list wireId=1 (listId=42, handlerId=10, scrollGen=0) with 20 sampled rows (0..19 on mount, sliding window t..t+19 on scroll turn t=1..20 covering 19 visible rows plus 1 overscan row in the 12,016 Q4 viewport) and W4 samples 20 rows (0..19 on listId=77). Target mobile SDK release sizes below are a separate recorded snapshot (excluding demo assets).",
   "workloads": [
-    {
-      "workload": "w1_flex500",
-      "event_driver": "AM_EV_TAP",
-      "target_wire_id": 2, "handler_id": 1, "active_state_or_scroll_verified": true,
-      "turns": 21,
-      "atob_payload_bytes_verified_4_engines": 1556772,
-      "generated_swift_bytes": 177767,
-      "emit_us": {"ambc": 426, "c11": 451, "swift": 358, "kotlin": 403},
-      "downstream_compile_us": {"c11_cc_o2": 5072622, "swiftc_o": 16525410, "kotlinc": 12131906},
-      "matched_atob_process_wall_us": {"warmup": 5, "runs": 20, "includes_process_startup": true,
-        "ambc_vm": {"median_us": 18013, "p95_us": 19101, "iqr_us": 408},
-        "c11_aot": {"median_us": 11468, "p95_us": 12090, "iqr_us": 373},
-        "swift_o": {"median_us": 51855, "p95_us": 57895, "iqr_us": 1122},
-        "kotlin_jvm21": {"median_us": 243380, "p95_us": 271905, "iqr_us": 10348}}
-    },
-    {
-      "workload": "w2_diff1k",
-      "event_driver": "AM_EV_TAP",
-      "target_wire_id": 2, "handler_id": 1, "active_state_or_scroll_verified": true,
-      "turns": 21,
-      "atob_payload_bytes_verified_4_engines": 1565172,
-      "generated_swift_bytes": 172629,
-      "emit_us": {"ambc": 336, "c11": 435, "swift": 619, "kotlin": 504},
-      "downstream_compile_us": {"c11_cc_o2": 5182261, "swiftc_o": 16321837, "kotlinc": 10811858},
-      "matched_atob_process_wall_us": {"warmup": 5, "runs": 20, "includes_process_startup": true,
-        "ambc_vm": {"median_us": 17764, "p95_us": 18793, "iqr_us": 1070},
-        "c11_aot": {"median_us": 12245, "p95_us": 12898, "iqr_us": 561},
-        "swift_o": {"median_us": 75394, "p95_us": 90666, "iqr_us": 12076},
-        "kotlin_jvm21": {"median_us": 246907, "p95_us": 262658, "iqr_us": 14437}}
-    },
-    {
-      "workload": "w3_lazy10k",
-      "event_driver": "AM_EV_SCROLL+20_sampled_rows",
-      "target_wire_id": 1, "handler_id": 10, "active_state_or_scroll_verified": true,
-      "turns": 21,
-      "atob_payload_bytes_verified_4_engines": 73298,
-      "generated_swift_bytes": 165058,
-      "emit_us": {"ambc": 220, "c11": 189, "swift": 368, "kotlin": 263},
-      "downstream_compile_us": {"c11_cc_o2": 5090534, "swiftc_o": 16864360, "kotlinc": 11860781},
-      "matched_atob_process_wall_us": {"warmup": 5, "runs": 20, "includes_process_startup": true,
-        "ambc_vm": {"median_us": 4889, "p95_us": 5732, "iqr_us": 814},
-        "c11_aot": {"median_us": 4332, "p95_us": 5052, "iqr_us": 851},
-        "swift_o": {"median_us": 18397, "p95_us": 19552, "iqr_us": 1347},
-        "kotlin_jvm21": {"median_us": 143744, "p95_us": 158611, "iqr_us": 11610}}
-    },
-    {
-      "workload": "w4_bump10k",
-      "event_driver": "AM_EV_TAP+20_sampled_rows",
-      "target_wire_id": 2, "handler_id": 1, "active_state_or_scroll_verified": true,
-      "turns": 21,
-      "atob_payload_bytes_verified_4_engines": 78845,
-      "generated_swift_bytes": 170159,
-      "emit_us": {"ambc": 221, "c11": 256, "swift": 462, "kotlin": 369},
-      "downstream_compile_us": {"c11_cc_o2": 5152845, "swiftc_o": 16472294, "kotlinc": 12697457},
-      "matched_atob_process_wall_us": {"warmup": 5, "runs": 20, "includes_process_startup": true,
-        "ambc_vm": {"median_us": 3445, "p95_us": 3641, "iqr_us": 247},
-        "c11_aot": {"median_us": 3331, "p95_us": 3793, "iqr_us": 422},
-        "swift_o": {"median_us": 17405, "p95_us": 19561, "iqr_us": 1795},
-        "kotlin_jvm21": {"median_us": 147066, "p95_us": 160078, "iqr_us": 8577}}
-    },
-    {
-      "workload": "w5_chat60",
-      "event_driver": "AM_EV_TAP",
-      "target_wire_id": 2, "handler_id": 1, "active_state_or_scroll_verified": true,
-      "turns": 21,
-      "atob_payload_bytes_verified_4_engines": 45846,
-      "generated_swift_bytes": 172460,
-      "emit_us": {"ambc": 315, "c11": 395, "swift": 609, "kotlin": 458},
-      "downstream_compile_us": {"c11_cc_o2": 5475219, "swiftc_o": 17970450, "kotlinc": 13001710},
-      "matched_atob_process_wall_us": {"warmup": 5, "runs": 20, "includes_process_startup": true,
-        "ambc_vm": {"median_us": 2994, "p95_us": 3580, "iqr_us": 448},
-        "c11_aot": {"median_us": 3008, "p95_us": 3353, "iqr_us": 250},
-        "swift_o": {"median_us": 8501, "p95_us": 9252, "iqr_us": 1286},
-        "kotlin_jvm21": {"median_us": 130943, "p95_us": 134985, "iqr_us": 3833}}
-    },
-    {
-      "workload": "alienpic",
-      "event_driver": "AM_EV_TAP",
-      "target_wire_id": 6, "handler_id": 1, "active_state_or_scroll_verified": true,
-      "turns": 21,
-      "atob_payload_bytes_verified_4_engines": 114027,
-      "generated_swift_bytes": 441513,
-      "emit_us": {"ambc": 7278, "c11": 8880, "swift": 5663, "kotlin": 5082},
-      "downstream_compile_us": {"c11_cc_o2": 8696789, "swiftc_o": 68595067, "kotlinc": 15084810},
-      "matched_atob_process_wall_us": {"warmup": 5, "runs": 20, "includes_process_startup": true,
-        "ambc_vm": {"median_us": 5473, "p95_us": 6405, "iqr_us": 513},
-        "c11_aot": {"median_us": 4923, "p95_us": 6412, "iqr_us": 885},
-        "swift_o": {"median_us": 16372, "p95_us": 17693, "iqr_us": 383},
-        "kotlin_jvm21": {"median_us": 200306, "p95_us": 219265, "iqr_us": 30102}}
-    }
+    {"workload":"w1_flex500","event_driver":"AM_EV_TAP","target_wire_id":2,"handler_id":1,"active_state_or_scroll_verified":true,"turns":21,"atob_payload_bytes_verified_4_engines":1556772,"generated_swift_bytes":177767,"emit_us":{"ambc":426,"c11":451,"swift":358,"kotlin":403},"downstream_compile_us":{"c11_cc_o2":5072622,"swiftc_o":16525410,"kotlinc":12131906},"matched_atob_process_wall_us":{"warmup":5,"runs":20,"includes_process_startup":true,"ambc_vm":{"median_us":18013,"p95_us":19101,"iqr_us":408},"c11_aot":{"median_us":11468,"p95_us":12090,"iqr_us":373},"swift_o":{"median_us":51855,"p95_us":57895,"iqr_us":1122},"kotlin_jvm21":{"median_us":243380,"p95_us":271905,"iqr_us":10348}}},
+    {"workload":"w2_diff1k","event_driver":"AM_EV_TAP","target_wire_id":2,"handler_id":1,"active_state_or_scroll_verified":true,"turns":21,"atob_payload_bytes_verified_4_engines":1565172,"generated_swift_bytes":172629,"emit_us":{"ambc":336,"c11":435,"swift":619,"kotlin":504},"downstream_compile_us":{"c11_cc_o2":5182261,"swiftc_o":16321837,"kotlinc":10811858},"matched_atob_process_wall_us":{"warmup":5,"runs":20,"includes_process_startup":true,"ambc_vm":{"median_us":17764,"p95_us":18793,"iqr_us":1070},"c11_aot":{"median_us":12245,"p95_us":12898,"iqr_us":561},"swift_o":{"median_us":75394,"p95_us":90666,"iqr_us":12076},"kotlin_jvm21":{"median_us":246907,"p95_us":262658,"iqr_us":14437}}},
+    {"workload":"w3_lazy10k","event_driver":"AM_EV_SCROLL+20_sampled_rows","target_wire_id":1,"handler_id":10,"active_state_or_scroll_verified":true,"turns":21,"atob_payload_bytes_verified_4_engines":73298,"generated_swift_bytes":165058,"emit_us":{"ambc":220,"c11":189,"swift":368,"kotlin":263},"downstream_compile_us":{"c11_cc_o2":5090534,"swiftc_o":16864360,"kotlinc":11860781},"matched_atob_process_wall_us":{"warmup":5,"runs":20,"includes_process_startup":true,"ambc_vm":{"median_us":4889,"p95_us":5732,"iqr_us":814},"c11_aot":{"median_us":4332,"p95_us":5052,"iqr_us":851},"swift_o":{"median_us":18397,"p95_us":19552,"iqr_us":1347},"kotlin_jvm21":{"median_us":143744,"p95_us":158611,"iqr_us":11610}}},
+    {"workload":"w4_bump10k","event_driver":"AM_EV_TAP+20_sampled_rows","target_wire_id":2,"handler_id":1,"active_state_or_scroll_verified":true,"turns":21,"atob_payload_bytes_verified_4_engines":78845,"generated_swift_bytes":170159,"emit_us":{"ambc":221,"c11":256,"swift":462,"kotlin":369},"downstream_compile_us":{"c11_cc_o2":5152845,"swiftc_o":16472294,"kotlinc":12697457},"matched_atob_process_wall_us":{"warmup":5,"runs":20,"includes_process_startup":true,"ambc_vm":{"median_us":3445,"p95_us":3641,"iqr_us":247},"c11_aot":{"median_us":3331,"p95_us":3793,"iqr_us":422},"swift_o":{"median_us":17405,"p95_us":19561,"iqr_us":1795},"kotlin_jvm21":{"median_us":147066,"p95_us":160078,"iqr_us":8577}}},
+    {"workload":"w5_chat60","event_driver":"AM_EV_TAP","target_wire_id":2,"handler_id":1,"active_state_or_scroll_verified":true,"turns":21,"atob_payload_bytes_verified_4_engines":45846,"generated_swift_bytes":172460,"emit_us":{"ambc":315,"c11":395,"swift":609,"kotlin":458},"downstream_compile_us":{"c11_cc_o2":5475219,"swiftc_o":17970450,"kotlinc":13001710},"matched_atob_process_wall_us":{"warmup":5,"runs":20,"includes_process_startup":true,"ambc_vm":{"median_us":2994,"p95_us":3580,"iqr_us":448},"c11_aot":{"median_us":3008,"p95_us":3353,"iqr_us":250},"swift_o":{"median_us":8501,"p95_us":9252,"iqr_us":1286},"kotlin_jvm21":{"median_us":130943,"p95_us":134985,"iqr_us":3833}}},
+    {"workload":"alienpic","event_driver":"AM_EV_TAP","target_wire_id":6,"handler_id":1,"active_state_or_scroll_verified":true,"turns":21,"atob_payload_bytes_verified_4_engines":114027,"generated_swift_bytes":441513,"emit_us":{"ambc":7278,"c11":8880,"swift":5663,"kotlin":5082},"downstream_compile_us":{"c11_cc_o2":8696789,"swiftc_o":68595067,"kotlinc":15084810},"matched_atob_process_wall_us":{"warmup":5,"runs":20,"includes_process_startup":true,"ambc_vm":{"median_us":5473,"p95_us":6405,"iqr_us":513},"c11_aot":{"median_us":4923,"p95_us":6412,"iqr_us":885},"swift_o":{"median_us":16372,"p95_us":17693,"iqr_us":383},"kotlin_jvm21":{"median_us":200306,"p95_us":219265,"iqr_us":30102}}}
   ],
   "recorded_target_sdk_release_sizes_no_demo_assets": {
     "separate_target_sdk_snapshot": true,
@@ -101,33 +17,8 @@
     "ios_pulse_feed_cmd": "./build/alien-run --lib-dir lib examples/touch/emit_swift.aln examples/touch/pulse_feed.aln --app-name PulseFeed --mode eject --release --out /tmp/PulseFeedSwift && cd /tmp/PulseFeedSwift && xcrun --sdk iphoneos swiftc -swift-version 6 -strict-concurrency=complete -target arm64-apple-ios17.0 -Osize Sources/PulseFeed/PulseFeedGenerated.swift Sources/PulseFeed/PulseFeedApp.swift -o PulseFeed_macho && strip -x PulseFeed_macho && stat -f%z PulseFeed_macho && xcrun size -m PulseFeed_macho && gzip -9 -n -c PulseFeed_macho > PulseFeed_macho.gz && stat -f%z PulseFeed_macho.gz",
     "android_build_cmd": "JAVA_HOME=<jdk21> PATH=\"$JAVA_HOME/bin:$PATH\" ./build/alien-run --lib-dir lib examples/touch/emit_kotlin.aln examples/alienpic/alienpic.aln --app-name AlienPic --package com.alien.alienpic.gen --mode eject --release --out /tmp/AlienPicCompose && cd /tmp/AlienPicCompose && gradle --no-daemon --no-build-cache --no-configuration-cache -Pkotlin.compiler.execution.strategy=in-process -Pkotlin.incremental=false :app:assembleRelease && stat -c%s app/build/outputs/apk/release/app-release-unsigned.apk && unzip -p app/build/outputs/apk/release/app-release-unsigned.apk classes.dex > classes.dex && stat -c%s classes.dex",
     "android_pulse_feed_cmd": "JAVA_HOME=<jdk21> PATH=\"$JAVA_HOME/bin:$PATH\" ./build/alien-run --lib-dir lib examples/touch/emit_kotlin.aln examples/touch/pulse_feed.aln --app-name PulseFeed --package com.alien.pulsefeed.gen --mode eject --release --out /tmp/PulseFeedCompose && cd /tmp/PulseFeedCompose && gradle --no-daemon --no-build-cache --no-configuration-cache -Pkotlin.compiler.execution.strategy=in-process -Pkotlin.incremental=false :app:assembleRelease && stat -c%s app/build/outputs/apk/release/app-release-unsigned.apk && unzip -p app/build/outputs/apk/release/app-release-unsigned.apk classes.dex > classes.dex && stat -c%s classes.dex",
-    "ios_stripped_iphoneos_arm64_macho": {
-      "toolchain": "Xcode 27.1 (27A9275), iphoneos SDK, swiftc -swift-version 6 -strict-concurrency=complete -target arm64-apple-ios17.0 -Osize, strip -x",
-      "artifact_kind": "stripped iphoneos arm64 Mach-O executable (not an Xcode .app bundle)",
-      "pulse_feed_alien_direct_arm64_aot_only": {"raw_bytes": 353440, "text_bytes": 196036, "gz9_bytes": 145924, "app": "examples/touch/pulse_feed.aln", "status": "Active WIP", "note": "-Os -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (archived snapshot; exact-artifact pre-strip nm audit not verified on this binary); statically bundles cross-platform C11 layout/reconciler/anim engine + UIKit host; 3.19x larger raw than handwritten SwiftUI (Active WIP)"},
-      "pulse_feed_generated_swiftui": {"raw_bytes": 905792, "text_bytes": 423428, "gz9_bytes": 362183, "app": "examples/touch/pulse_feed.aln", "status": "Active WIP"},
-      "pulse_feed_handwritten_swiftui": {"raw_bytes": 110848, "text_bytes": 19700, "gz9_bytes": 23793, "app": "bench/touch/comparators/ios-swiftui/PulseFeedApp.swift"},
-      "alienpic_alien_direct_arm64_aot_only": {"raw_bytes": 419472, "text_bytes": 256988, "gz9_bytes": 173097, "app": "examples/alienpic/alienpic.aln", "note": "-Os -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (archived snapshot; exact-artifact pre-strip nm audit not verified on this binary); 2.79x smaller raw / 2.57x smaller .text / 2.93x smaller gz9 than generated SwiftUI"},
-      "alienpic_generated_swiftui": {"raw_bytes": 1169392, "text_bytes": 661008, "gz9_bytes": 507411, "app": "examples/alienpic/alienpic.aln", "note": "Full 49-fn multi-screen app (not directly matched to minimal PulseFeed comparator); Active WIP size optimization"}
-    },
-    "android_sdk35_compose_r8": {
-      "toolchain": "Android SDK 35, Gradle 8.11.1, AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, Java 21, R8",
-      "pulse_feed_generated_compose": {"apk_bytes": 772299, "dex_bytes": 1255764, "dex_gz9_bytes": 608131, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "examples/touch/pulse_feed.aln", "note": "Direct-native MIR-Mob -> Compose lowering (aot_direct_native.aln: Compose Foundation BasicText matching AlienTouch canonical typography without Material3 bodyLarge overrides, constant lazy-list count folding, direct Constraints construction, unified single-layout viewport guard, row-root modifier elision) + native SDK 35 platform WindowInsets + AM_MAX_VIEWPORT_ROWS guard + root LTR + lazy Kernel pool preserving full StateHolder/Kernel/Runtime APIs; vs checked-in idiomatic handwritten Material3 Compose (PulseFeedComposeActivity.kt, 772,303 B APK / 1,262,380 B DEX / 611,426 B gz9): #1 on classes.dex (-6,616 B, 0.995x) and dex_gz9 (-3,295 B, 0.995x), essentially tied on APK (-4 B, 1.000x); vs bare handwritten Foundation BasicText control (PulseFeedBasicTextActivity.kt, 772,295 B APK / 1,252,916 B DEX / 607,177 B gz9): +2,848 B (+0.23%) DEX / +954 B gz9, of which +2,752 B (96.6%; +2,744 B fixed-class-name ablation: +1,328 B SDK 35 WindowInsets, +136 B root LTR, +1,280 B AM_MAX_VIEWPORT_ROWS clamp + propagateMinConstraints) is dexdump-proven platform-safety/parity guards; vs 1-file guard-matched handwritten Foundation BasicText control (PulseFeedBasicTextGuardedActivity.kt, 772,299 B APK / 1,255,668 B DEX / 608,180 B gz9): exact 0 B tie on APK, #1 on dex_gz9 (-49 B), and +96 B (+0.008%) raw DEX solely from the 2-file vs 1-file layout artifact (MainActivity.kt + PulseFeedUi.kt emitting one extra ComposableSingletons$PulseFeedUiKt class, 1,663 vs 1,662 classes; splitting the guarded control across 2 files matching Activity+Screen yields 1,255,784 B DEX / 608,173 B gz9, making generated -20 B smaller on raw DEX and -42 B smaller on dex_gz9)"},
-      "pulse_feed_handwritten_compose": {"apk_bytes": 772303, "dex_bytes": 1262380, "dex_gz9_bytes": 611426, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "bench/touch/comparators/android-compose/PulseFeedComposeActivity.kt", "note": "Checked-in idiomatic handwritten Material3 Compose comparator (uses material3.Text inside MaterialTheme; identical AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, R8)"},
-      "pulse_feed_handwritten_compose_basic_text": {"apk_bytes": 772295, "dex_bytes": 1252916, "dex_gz9_bytes": 607177, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "bench/touch/comparators/android-compose/PulseFeedBasicTextActivity.kt", "note": "Checked-in bare handwritten Compose Foundation BasicText control (BasicText + explicit TextStyle(Color(0,0,0,255), 14.sp) inside MaterialTheme, identical AGP 8.7.3 / BOM 2025.02.00 / minSdk 26 / R8; omits SDK 35 WindowInsets, root LTR, AM_MAX_VIEWPORT_ROWS clamp, and propagateMinConstraints)"},
-      "pulse_feed_handwritten_compose_basic_text_guarded": {"apk_bytes": 772299, "dex_bytes": 1255668, "dex_gz9_bytes": 608180, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "bench/touch/comparators/android-compose/PulseFeedBasicTextGuardedActivity.kt", "note": "Checked-in guard-matched handwritten Compose Foundation BasicText control (adds identical SDK 35 platform WindowInsets, root physical LTR CompositionLocalProvider, AM_MAX_VIEWPORT_ROWS .layout clamp, and propagateMinConstraints = true to PulseFeedBasicTextActivity.kt under identical AGP 8.7.3 / BOM 2025.02.00 / minSdk 26 / R8; single-file 1,662 classes vs generated two-file 1,663 classes)"},
-      "alienpic_generated_compose": {"apk_bytes": 1248127, "dex_bytes": 2118024, "dex_gz9_bytes": 1030481, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "examples/alienpic/alienpic.aln", "note": "Full 49-fn multi-screen app (unified BasicText lowering in aot_kotlin_compose.aln); Active WIP DEX size due to bundled deterministic runtime"},
-      "alienpic_handwritten_compose": {"apk_bytes": 805059, "dex_bytes": 1317752, "dex_gz9_bytes": 638851, "min_sdk": 26, "compose_bom": "2025.02.00", "app": "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt", "note": "Compact single-screen 128-line (114 nonblank/noncomment) Compose feed comparator under identical Gradle/BOM/minSdk 26/R8"}
-    },
-    "existing_compiled_backends": {
-      "ext_touch_core_source_diff_bytes": 0,
-      "gzip_note": "Archived ios_arm64_o_gz9_bytes (27291) used macOS BSD gzip; fresh Linux android_arm64_o_gz9_bytes (27480) uses gzip -9 -n (matching bench_clean_aot_compile.aln).",
-      "alienpic_ios_arm64_o_bytes": 65817,
-      "alienpic_ios_arm64_o_text_bytes": 58832,
-      "alienpic_ios_arm64_o_gz9_bytes": 27291,
-      "alienpic_android_arm64_o_bytes": 67232,
-      "alienpic_android_arm64_o_text_bytes": 58832,
-      "alienpic_android_arm64_o_gz9_bytes": 27480
-    }
+    "ios_stripped_iphoneos_arm64_macho": {"toolchain":"Xcode 27.1 (27A9275), iphoneos SDK, swiftc -swift-version 6 -strict-concurrency=complete -target arm64-apple-ios17.0 -Osize, strip -x","artifact_kind":"stripped iphoneos arm64 Mach-O executable (not an Xcode .app bundle)","pulse_feed_alien_direct_arm64_aot_only":{"raw_bytes":353440,"text_bytes":196036,"gz9_bytes":145924,"app":"examples/touch/pulse_feed.aln","status":"Active WIP","note":"-Os -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (archived snapshot; exact-artifact pre-strip nm audit not verified on this binary); statically bundles cross-platform C11 layout/reconciler/anim engine + UIKit host; 3.19x larger raw than handwritten SwiftUI (Active WIP)"},"pulse_feed_generated_swiftui":{"raw_bytes":905792,"text_bytes":423428,"gz9_bytes":362183,"app":"examples/touch/pulse_feed.aln","status":"Active WIP"},"pulse_feed_handwritten_swiftui":{"raw_bytes":110848,"text_bytes":19700,"gz9_bytes":23793,"app":"bench/touch/comparators/ios-swiftui/PulseFeedApp.swift"},"alienpic_alien_direct_arm64_aot_only":{"raw_bytes":419472,"text_bytes":256988,"gz9_bytes":173097,"app":"examples/alienpic/alienpic.aln","note":"-Os -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (archived snapshot; exact-artifact pre-strip nm audit not verified on this binary); 2.79x smaller raw / 2.57x smaller .text / 2.93x smaller gz9 than generated SwiftUI"},"alienpic_generated_swiftui":{"raw_bytes":1169392,"text_bytes":661008,"gz9_bytes":507411,"app":"examples/alienpic/alienpic.aln","note":"Full 49-fn multi-screen app (not directly matched to minimal PulseFeed comparator); Active WIP size optimization"}},
+    "android_sdk35_compose_r8": {"toolchain":"Android SDK 35, Gradle 8.11.1, AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, Java 21, R8","pulse_feed_generated_compose":{"apk_bytes":772299,"dex_bytes":1255764,"dex_gz9_bytes":608131,"min_sdk":26,"compose_bom":"2025.02.00","app":"examples/touch/pulse_feed.aln","note":"Direct-native MIR-Mob -> Compose lowering (aot_direct_native.aln: Compose Foundation BasicText matching AlienTouch canonical typography without Material3 bodyLarge overrides, constant lazy-list count folding, direct Constraints construction, unified single-layout viewport guard, row-root modifier elision) + native SDK 35 platform WindowInsets + AM_MAX_VIEWPORT_ROWS guard + root LTR + lazy Kernel pool preserving full StateHolder/Kernel/Runtime APIs; vs checked-in idiomatic handwritten Material3 Compose (PulseFeedComposeActivity.kt, 772,303 B APK / 1,262,380 B DEX / 611,426 B gz9): #1 on classes.dex (-6,616 B, 0.995x) and dex_gz9 (-3,295 B, 0.995x), essentially tied on APK (-4 B, 1.000x); vs bare handwritten Foundation BasicText control (PulseFeedBasicTextActivity.kt, 772,295 B APK / 1,252,916 B DEX / 607,177 B gz9): +2,848 B (+0.23%) DEX / +954 B gz9, of which +2,752 B (96.6%; +2,744 B fixed-class-name ablation: +1,328 B SDK 35 WindowInsets, +136 B root LTR, +1,280 B AM_MAX_VIEWPORT_ROWS clamp + propagateMinConstraints) is dexdump-proven platform-safety/parity guards; vs 1-file guard-matched handwritten Foundation BasicText control (PulseFeedBasicTextGuardedActivity.kt, 772,299 B APK / 1,255,668 B DEX / 608,180 B gz9): exact 0 B tie on APK, #1 on dex_gz9 (-49 B), and +96 B (+0.008%) raw DEX solely from the 2-file vs 1-file layout artifact (MainActivity.kt + PulseFeedUi.kt emitting one extra ComposableSingletons$PulseFeedUiKt class, 1,663 vs 1,662 classes; splitting the guarded control across 2 files matching Activity+Screen yields 1,255,784 B DEX / 608,173 B gz9, making generated -20 B smaller on raw DEX and -42 B smaller on dex_gz9)"},"pulse_feed_handwritten_compose":{"apk_bytes":772303,"dex_bytes":1262380,"dex_gz9_bytes":611426,"min_sdk":26,"compose_bom":"2025.02.00","app":"bench/touch/comparators/android-compose/PulseFeedComposeActivity.kt","note":"Checked-in idiomatic handwritten Material3 Compose comparator (uses material3.Text inside MaterialTheme; identical AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, R8)"},"pulse_feed_handwritten_compose_basic_text":{"apk_bytes":772295,"dex_bytes":1252916,"dex_gz9_bytes":607177,"min_sdk":26,"compose_bom":"2025.02.00","app":"bench/touch/comparators/android-compose/PulseFeedBasicTextActivity.kt","note":"Checked-in bare handwritten Compose Foundation BasicText control (BasicText + explicit TextStyle(Color(0,0,0,255), 14.sp) inside MaterialTheme, identical AGP 8.7.3 / BOM 2025.02.00 / minSdk 26 / R8; omits SDK 35 WindowInsets, root LTR, AM_MAX_VIEWPORT_ROWS clamp, and propagateMinConstraints)"},"pulse_feed_handwritten_compose_basic_text_guarded":{"apk_bytes":772299,"dex_bytes":1255668,"dex_gz9_bytes":608180,"min_sdk":26,"compose_bom":"2025.02.00","app":"bench/touch/comparators/android-compose/PulseFeedBasicTextGuardedActivity.kt","note":"Checked-in guard-matched handwritten Compose Foundation BasicText control (adds identical SDK 35 platform WindowInsets, root physical LTR CompositionLocalProvider, AM_MAX_VIEWPORT_ROWS .layout clamp, and propagateMinConstraints = true to PulseFeedBasicTextActivity.kt under identical AGP 8.7.3 / BOM 2025.02.00 / minSdk 26 / R8; single-file 1,662 classes vs generated two-file 1,663 classes)"},"alienpic_generated_compose":{"apk_bytes":1248127,"dex_bytes":2118024,"dex_gz9_bytes":1030481,"min_sdk":26,"compose_bom":"2025.02.00","app":"examples/alienpic/alienpic.aln","note":"Full 49-fn multi-screen app (unified BasicText lowering in aot_kotlin_compose.aln); Active WIP DEX size due to bundled deterministic runtime"},"alienpic_handwritten_compose":{"apk_bytes":805059,"dex_bytes":1317752,"dex_gz9_bytes":638851,"min_sdk":26,"compose_bom":"2025.02.00","app":"bench/touch/comparators/android-compose/AlienPicComposeActivity.kt","note":"Compact single-screen 128-line (114 nonblank/noncomment) Compose feed comparator under identical Gradle/BOM/minSdk 26/R8"}},
+    "existing_compiled_backends": {"ext_touch_core_source_diff_bytes":0,"gzip_note":"Archived ios_arm64_o_gz9_bytes (27291) used macOS BSD gzip; fresh Linux android_arm64_o_gz9_bytes (27480) uses gzip -9 -n (matching bench_clean_aot_compile.aln).","alienpic_ios_arm64_o_bytes":65817,"alienpic_ios_arm64_o_text_bytes":58832,"alienpic_ios_arm64_o_gz9_bytes":27291,"alienpic_android_arm64_o_bytes":67232,"alienpic_android_arm64_o_text_bytes":58832,"alienpic_android_arm64_o_gz9_bytes":27480}
   }
 }
