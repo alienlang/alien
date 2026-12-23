@@ -166,7 +166,9 @@
                       (let* ((is-darwin (darwin-host?))
                              (sh-flags (if is-darwin
                                          (list "-dynamiclib" "-Wl,-install_name,@loader_path/libalien_ml_rt.so"
-                                               "-Wl,-unexported_symbol,_dlp_as_*" "-Wl,-unexported_symbol,_dw_fs_*")
+                                               "-Wl,-unexported_symbol,_dlp_as_*" "-Wl,-unexported_symbol,_dw_fs_*"
+                                               "-Wl,-unexported_symbol,_w7dl_*" "-Wl,-unexported_symbol,_w7fp_*"
+                                               "-Wl,-unexported_symbol,_w7in_*")
                                          (list "-shared")))
                              (eff-cf (if (null cf) (list "-O2") cf))
                              (vg-cf (if (and want-vg (x86-64-host?)) (list "-mno-avx512f") nil))

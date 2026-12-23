@@ -148,7 +148,6 @@ extern W7I w7rt_fmt_ok_hdr(W7W, W7I, W7R, W7I);
 extern W7I w7rt_fmt_err(W7W, W7I, W7I, W7R, W7R, W7I);
 extern W7I w7rt_split_ws(W7W, W7W, W7I);
 extern W7I w7rt_parse_header3(W7W, W7W);
-extern W7I w7rt_hex_nibble(W7I);
 extern W7I w7rt_hex_decode(W7R, W7W, W7I);
 extern W7I w7rt_fmt_download_inline(W7R, W7I, W7W);
 extern W7I w7rt_scan_recv_line(W7R, W7I, W7I, W7W);
@@ -2576,10 +2575,6 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
         return;
     }
     handle_batch_run_buf(st, fd, req_id, (char *)raw, raw_len, true, false);
-}
-
-static inline int rt_hex_nibble(char c) {
-    return (int)w7rt_hex_nibble((int64_t)(unsigned char)c);
 }
 
 #include "rt_plan.h"
