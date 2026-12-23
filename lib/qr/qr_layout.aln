@@ -1,5 +1,5 @@
 ;;; Shared QR Model 2 layout, interleave geometry and protected metadata.
-(module qr_layout
+(module qr.qr_layout
   (export QrLimits qr-limits qr-default-limits qrlimits-modules qrlimits-pixels qrlimits-bytes
           QrLayout qrlayout-size qrlayout-bits qrlayout-total qrlayout-data qrlayout-blocks qrlayout-ecc
           qrlayout-short qrlayout-small qr-layout qr-block-data qr-data-slot qr-ecc-slot

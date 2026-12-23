@@ -18,10 +18,10 @@
 
 (import result :as res)
 (import image :as img)
-(import vision :as vis)
-(import vision_core :as vc0)
-(import vision_conv :as vc)
-(import vision_geom :as vg)
+(import vision.vision :as vis)
+(import vision.vision_core :as vc0)
+(import vision.vision_conv :as vc)
+(import vision.vision_geom :as vg)
 (import media_stdlib_helpers :only (f64v-eq? is-err? lcg))
 
 ;; Raises immediately if ok is false.
@@ -291,7 +291,7 @@
     (assert! (strips-cover? r2 0 0 1152921504606846975) "61-bit strip-ranges MAX_FIXNUM exact cover")
     t))
 
-;; Verifies exact large-hue modulo in hsv-to-rgb-px and bounds-guarded strip concatenation in vision_core.
+;; Verifies exact large-hue modulo in hsv-to-rgb-px and bounds-guarded strip concatenation in vision.vision_core.
 (def- test-hsv-large-hue-and-strip-bounds () -> bool
   (bind ((r1 i64) (g1 i64) (b1 i64)) (vg/hsv-to-rgb-px 1152921504606846976.0 0.5 1.0)
     (bind ((r2 i64) (g2 i64) (b2 i64)) (vg/hsv-to-rgb-px 2305843009213693952.0 0.5 1.0)

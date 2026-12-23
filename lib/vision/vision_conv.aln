@@ -1,6 +1,6 @@
-;;; lib/vision_conv.aln -- Pure separable convolutions, Gaussian/box blur, Sobel/Scharr, Canny, bilateral, and median filters
+;;; lib/vision/vision_conv.aln -- Pure separable convolutions, Gaussian/box blur, Sobel/Scharr, Canny, bilateral, and median filters
 ;;; Usage:
-;;;   (import vision_conv :as vc)
+;;;   (import vision.vision_conv :as vc)
 ;;;   (vc/vision-gaussian-blur-par img 3.0 'clamp)
 ;;;   (vc/vision-canny-par img 1.4 30.0 90.0)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
@@ -10,7 +10,7 @@
 ;;; parity, O(1)-per-pixel sliding-sum box blur, O(1)-stack iterative hysteresis Canny, LUT bilateral, and
 ;;; optimal 3x3 sorting-network / Huang sliding-histogram median filtering with zero raises on hostile inputs.
 
-(module vision_conv
+(module vision.vision_conv
   (export VisionLimits GrayImg RgbaImg BorderMode
           vision-default-limits vision-limits
           vision-gray-new vision-gray-zeros vision-gray-at vision-gray-equal?
@@ -37,9 +37,9 @@
 
   (import result :as res)
   (import image :as img)
-  (import vision_core :as c)
+  (import vision.vision_core :as c)
 
-  ;; Re-exported core types for callers importing vision_conv directly.
+  ;; Re-exported core types for callers importing vision.vision_conv directly.
   (type VisionLimits c/VisionLimits)
   (type GrayImg c/GrayImg)
   (type RgbaImg c/RgbaImg)
@@ -144,7 +144,7 @@
                    (res/Err "vision: degenerate gaussian kernel")
                    (res/Ok (scale-f64-loop raw (f64-vec-make (fx+ r 1) 0.0) 0 (fx+ r 1) (f64/ 1.0 tot)))))))))))
 
-  ;; Internal helper exposing validated normalized Gaussian half-kernel kh[0..r] to vision_feat.
+  ;; Internal helper exposing validated normalized Gaussian half-kernel kh[0..r] to vision.vision_feat.
   (def vision-gauss-half-opts ((sigma f64) (lim VisionLimits)) -> (res/Result f64-vec str)
     (build-gauss-half sigma 0 lim))
 
