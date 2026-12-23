@@ -287,17 +287,17 @@
         (put-u32! out 4 (load-u32 tmp 4))
         (return 0)))
 
-    ;; Exact unbiased stochastic rounding from binary32 bits to bfloat16 bits (internal helper).
+    ;; Stochastic rounding from binary32 bits to bfloat16 bits (any NaN canonicalizes to 0x7FC0).
     (def- w7ta_f32_to_bf16_sr ((f_bits i64) (rand_bits i64)) -> i64
       (let* ((u i64 (bit-and f_bits 4294967295))
              (abs_u i64 (bit-and u 2147483647)))
         (if (>= abs_u 2139095040)
           (if (> abs_u 2139095040)
-            (return (bit-or (shr u 16) 64))
+            (return 32704)
             (return (shr u 16))))
         (return (bit-and (shr (+ u (bit-and rand_bits 65535)) 16) 65535))))
 
-    ;; Exact unbiased stochastic rounding from binary32 bits to IEEE-754 binary16 bits (normals & subnormals).
+    ;; Stochastic rounding from binary32 bits to IEEE-754 binary16 bits (any NaN canonicalizes to 0x7E00).
     (def w7_tbe_f32_to_f16_sr ((f_bits i64) (rand_bits i64)) -> i64
       (let* ((u i64 (bit-and f_bits 4294967295))
              (sign16 i64 (bit-and (shr u 16) 32768))
@@ -305,7 +305,7 @@
         (if (>= abs_u 2139095040)
           (if (= abs_u 2139095040)
             (return (bit-or sign16 31744))
-            (return (bit-or (bit-or sign16 32256) (shr (bit-and u 8388607) 13)))))
+            (return 32256)))
         (if (= abs_u 0) (return sign16))
         (if (>= abs_u 1199570944) (return (bit-or sign16 31744)))
         (if (>= abs_u 947912704)

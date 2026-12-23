@@ -93,6 +93,7 @@
              ((and (c4= p 13 97 115 115 105) (cz2 p 17 103 110)) 14)
              ((and (c4= p 13 97 99 99 117) (cb= p 17 109) (cb= p 18 0)) 15)
              ((and (c4= p 13 97 100 97 103) (cz3 p 17 114 97 100)) 16)
+             ((and (c4= p 13 97 100 97 103) (c4= p 17 114 97 100 95) (cz2 p 21 115 114)) 37)
              (t 0))
            0))
         ((fx= c0 105)
@@ -202,6 +203,7 @@
       ((and (fx>= kid 21) (fx<= kid 24)) (fxor (fxshl 23 24) 511))
       ((fx= kid 25) (fxor (fxshl 6 24) 7))
       ((and (fx>= kid 26) (fx<= kid 36)) (fxor (fxshl 4 24) 15))
+      ((fx= kid 37) (fxor (fxshl 15 24) 255))
       (t 0)))
 
   ;; Populates out_sizes[0..min(n,max_sizes)-1] with parameter byte widths (4 or 8) for kernel name.

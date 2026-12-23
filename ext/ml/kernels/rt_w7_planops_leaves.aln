@@ -455,7 +455,7 @@
                 (= (call-leaf w7p_f64_pos_fltmax epsb) 0)
                 (= (call-leaf w7p_f64_nn_fltmax wdb) 0))
           (return -1))
-        (if (!= sr 0) (return -2))
+        (if (and (!= sr 0) (!= sr 1)) (return -2))
         (if (or (= (call-leaf w7p_f32_nn (bit-and le32 4294967295)) 0)
                 (= (call-leaf w7p_f32_pos (shr le32 32)) 0)
                 (= (call-leaf w7p_f32_nn wd32) 0))
