@@ -3122,10 +3122,10 @@ verify-ssh-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/ssh_checked/SshCheckedProof.lean; \
 	./bench/verify/ssh_checked/test-ssh-mutants.aln --lean "$$LEAN_BIN" --jobs $(SSH_MUTANT_JOBS)
 
-# Checked System V gABI ELF64 anti-CVE loader codec Lean 4.36.0 files (59-root mechanical alien-lean extraction + ELF64 proofs; referenced by verify-elf-checked).
+# Checked System V gABI ELF64 anti-CVE loader codec Lean 4.36.0 files (82-root mechanical alien-lean extraction + ELF64 and kernel-image profile proofs; referenced by verify-elf-checked).
 ELF_CHECKED_LEAN_FILES := bench/verify/elf_checked/ElfCheckedExtracted.lean bench/verify/elf_checked/ElfCheckedProof.lean
 
-# Verify lib/elf_checked Lean 4.36.0 proofs (zero-drift 59-root extraction + universal u64 fixnum-61 safety/pow2/flags/W^X PT_LOAD & page-W^X & GNU_STACK & GNU_RELRO/pairwise-disjoint ascending PT_LOAD/PT_INTERP/PT_TLS/SHT/error-unchanged encoders theorems + concrete witnesses + 103/103 real-production mutants).
+# Verify lib/elf_checked Lean 4.36.0 proofs (zero-drift 82-root extraction + universal u64 fixnum-61 safety/pow2/flags/W^X PT_LOAD & page-W^X & GNU_STACK & GNU_RELRO/pairwise-disjoint ascending PT_LOAD/PT_INTERP/PT_TLS/SHT/error-unchanged encoders theorems + 32-bit (hi, lo) limb kernel-image profile soundness (canonical high-half VA, no-wrap page spans, low PA, gABI p_offset/p_align and p_paddr/p_vaddr page-offset congruence, W^X, VA/PA page disjointness, file-backed PF_R|PF_X entry, 61-bit limb intermediates, boxed AVal root correspondence) + concrete witnesses + 45-image runtime kernel corpus + 167/167 real-production mutants).
 ELF_MUTANT_JOBS ?= 16
 verify-elf-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
