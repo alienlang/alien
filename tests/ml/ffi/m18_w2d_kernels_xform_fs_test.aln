@@ -523,9 +523,10 @@
              (w9d-r (rtbuild/emit-ptx-overlays-into "." tmp "dist-llm"))
              (w8f-r (rtbuild/emit-ptx-overlays-into "." tmp "w8f"))
              (w8e-r (rtbuild/emit-ptx-overlays-into "." tmp "w8e-io-ckpt"))
-             (_wg (chk! (cat "build W2G/W2B1/W5A/W3/W1B/W7A/W7C/W9B/W9A/W6-Plan/W7CF/W7CO/W7RT/W7TBEANN/W9C/W8B/W8A/W8C/W9D/W8F/W8E leaves for UBSan host: " (str (cdr w2g-r)))
-                        (and (eq (car w2g-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok) (eq (car w1b-r) 'ok) (eq (car w7a-r) 'ok) (eq (car w7c-r) 'ok) (eq (car w9b-r) 'ok) (eq (car w9a-r) 'ok) (eq (car w6p-r) 'ok) (eq (car w7cf-r) 'ok) (eq (car w7co-r) 'ok) (eq (car w7rt-r) 'ok) (eq (car w7ta-r) 'ok) (eq (car w9c-r) 'ok) (eq (car w8b-r) 'ok) (eq (car w8a-r) 'ok) (eq (car w8c-r) 'ok) (eq (car w9d-r) 'ok) (eq (car w8f-r) 'ok) (eq (car w8e-r) 'ok))))
-             (w2g-flags (append (cdr w2g-r) (append (cdr w2b1-r) (append (cdr w5a-r) (append (cdr w3-r) (append (cdr w1b-r) (append (cdr w7a-r) (append (cdr w7c-r) (append (cdr w9b-r) (append (cdr w9a-r) (append (cdr w6p-r) (append (cdr w7cf-r) (append (cdr w7co-r) (append (cdr w7rt-r) (append (cdr w7ta-r) (append (cdr w9c-r) (append (cdr w8b-r) (append (cdr w8a-r) (append (cdr w8c-r) (append (cdr w9d-r) (append (cdr w8f-r) (cdr w8e-r))))))))))))))))))))))
+             (w7dl-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-dlpack-feat"))
+             (_wg (chk! (cat "build W2G/W2B1/W5A/W3/W1B/W7A/W7C/W9B/W9A/W6-Plan/W7CF/W7CO/W7RT/W7TBEANN/W9C/W8B/W8A/W8C/W9D/W8F/W8E/W7DL leaves for UBSan host: " (str (cdr w2g-r)))
+                        (and (eq (car w2g-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok) (eq (car w1b-r) 'ok) (eq (car w7a-r) 'ok) (eq (car w7c-r) 'ok) (eq (car w9b-r) 'ok) (eq (car w9a-r) 'ok) (eq (car w6p-r) 'ok) (eq (car w7cf-r) 'ok) (eq (car w7co-r) 'ok) (eq (car w7rt-r) 'ok) (eq (car w7ta-r) 'ok) (eq (car w9c-r) 'ok) (eq (car w8b-r) 'ok) (eq (car w8a-r) 'ok) (eq (car w8c-r) 'ok) (eq (car w9d-r) 'ok) (eq (car w8f-r) 'ok) (eq (car w8e-r) 'ok) (eq (car w7dl-r) 'ok))))
+             (w2g-flags (append (cdr w2g-r) (append (cdr w2b1-r) (append (cdr w5a-r) (append (cdr w3-r) (append (cdr w1b-r) (append (cdr w7a-r) (append (cdr w7c-r) (append (cdr w9b-r) (append (cdr w9a-r) (append (cdr w6p-r) (append (cdr w7cf-r) (append (cdr w7co-r) (append (cdr w7rt-r) (append (cdr w7ta-r) (append (cdr w9c-r) (append (cdr w8b-r) (append (cdr w8a-r) (append (cdr w8c-r) (append (cdr w9d-r) (append (cdr w8f-r) (append (cdr w8e-r) (cdr w7dl-r)))))))))))))))))))))))
              (csrc (sh/path-join tmp "w2d_ubsan.c"))
              (exe (sh/path-join tmp "w2d_ubsan"))
              (_w (write-file csrc (ubsan-harness-src)))
@@ -580,16 +581,17 @@
          (w8c (rtbuild/emit-ptx-overlays-into "." tmp "w8c-dist"))
          (w9d (rtbuild/emit-ptx-overlays-into "." tmp "dist-llm"))
          (w8f (rtbuild/emit-ptx-overlays-into "." tmp "w8f"))
-         (w8e (rtbuild/emit-ptx-overlays-into "." tmp "w8e-io-ckpt")))
-    (chk! "space-dir returned 91 leaf .o paths (6 W1B + 18 W2 + 3 W5A + 14 W3 + 5 W4 + 3 W7A + 2 W7C + 1 W9B + 1 W9A + 1 C7C + 5 W6-Plan + 4 W7CF + 3 W7CO + 4 W7RT + 4 W7TBEANN + 1 W9C + 3 W8B + 3 W8A + 3 W8C + 1 W9D + 3 W8F + 3 W8E)" (fx= (len objs) 91))
+         (w8e (rtbuild/emit-ptx-overlays-into "." tmp "w8e-io-ckpt"))
+         (w7dl (rtbuild/emit-ptx-overlays-into "." tmp "w7-dlpack-feat")))
+    (chk! "space-dir returned 94 leaf .o paths (6 W1B + 18 W2 + 3 W5A + 14 W3 + 5 W4 + 3 W7A + 2 W7C + 1 W9B + 1 W9A + 1 C7C + 5 W6-Plan + 4 W7CF + 3 W7CO + 4 W7RT + 4 W7TBEANN + 1 W9C + 3 W8B + 3 W8A + 3 W8C + 1 W9D + 3 W8F + 3 W8E + 3 W7DL)" (fx= (len objs) 94))
     (chk! "space-dir paths preserved intact on disk" (all-objs-exist-with objs "space dir"))
-    (chk! "w2b1+w5a+w3+w1b+w7a+w7c+w9b+w9a+w6-plan+w7-cpufused+w7-cuda-ops+w7rt+w7-tbe-ann+w9c+w8b+w8a+w8c+w9d+w8f+w8e leaves for standalone cpu daemon"
-          (and (eq (car w2b1) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7c) 'ok) (eq (car w9b) 'ok) (eq (car w9a) 'ok) (eq (car w6p) 'ok) (eq (car w7cf) 'ok) (eq (car w7co) 'ok) (eq (car w7rt) 'ok) (eq (car w7ta) 'ok) (eq (car w9c) 'ok) (eq (car w8b) 'ok) (eq (car w8a) 'ok) (eq (car w8c) 'ok) (eq (car w9d) 'ok) (eq (car w8f) 'ok) (eq (car w8e) 'ok)))
+    (chk! "w2b1+w5a+w3+w1b+w7a+w7c+w9b+w9a+w6-plan+w7-cpufused+w7-cuda-ops+w7rt+w7-tbe-ann+w9c+w8b+w8a+w8c+w9d+w8f+w8e+w7dl leaves for standalone cpu daemon"
+          (and (eq (car w2b1) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7c) 'ok) (eq (car w9b) 'ok) (eq (car w9a) 'ok) (eq (car w6p) 'ok) (eq (car w7cf) 'ok) (eq (car w7co) 'ok) (eq (car w7rt) 'ok) (eq (car w7ta) 'ok) (eq (car w9c) 'ok) (eq (car w8b) 'ok) (eq (car w8a) 'ok) (eq (car w8c) 'ok) (eq (car w9d) 'ok) (eq (car w8f) 'ok) (eq (car w8e) 'ok) (eq (car w7dl) 'ok)))
     (let* ((cpu-exe (sh/path-join tmp "alien_ml_rt_plain_cpu"))
            (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                           "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
                                     (append (cdr w2b1)
-                                            (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (append (cdr w7c) (append (cdr w9b) (append (cdr w9a) (append (cdr w6p) (append (cdr w7cf) (append (cdr w7co) (append (cdr w7rt) (append (cdr w7ta) (append (cdr w9c) (append (cdr w8b) (append (cdr w8a) (append (cdr w8c) (append (cdr w9d) (append (cdr w8f) (append (cdr w8e) (list "-o" cpu-exe "-pthread" "-ldl" "-lm")))))))))))))))))))))) ""))
+                                            (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (append (cdr w7c) (append (cdr w9b) (append (cdr w9a) (append (cdr w6p) (append (cdr w7cf) (append (cdr w7co) (append (cdr w7rt) (append (cdr w7ta) (append (cdr w9c) (append (cdr w8b) (append (cdr w8a) (append (cdr w8c) (append (cdr w9d) (append (cdr w8f) (append (cdr w8e) (append (cdr w7dl) (list "-o" cpu-exe "-pthread" "-ldl" "-lm"))))))))))))))))))))))) ""))
            (_c (chk! (cat "plain-C standalone alien_ml_rt.c build failed: " (at cr 2)) (fx= (at cr 0) 0)))
            (probe (sh/exec-cmd
                     (list "/bin/sh" "-c"
