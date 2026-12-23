@@ -98,21 +98,21 @@
           (argmin-lanes (fxshr acc 10) (fx+ t-idx 1) g t-idx c)
           (argmin-lanes (fxshr acc 10) (fx+ t-idx 1) g best score)))))
 
-  ;; Rebuilds the frequency counts of every selected table independently (4x unrolled).
+  ;; Rebuilds the frequency counts of every selected table independently (4x unrolled, 0 i32 range traps).
   (def- tally ((syms &i32-vec) (p i64) (end i64) (base i64) (freq !i32-vec)) -> !i32-vec
     (cond
       ((fx<= (fx+ p 4) end)
        (let* ((j0 (fx+ base (i32-vec-ref syms p)))
-              ((f1 !i32-vec) (i32-vec-set freq j0 (fx+ (i32-vec-ref freq j0) 1)))
+              ((f1 !i32-vec) (i32-vec-set freq j0 (fxand (fx+ (i32-vec-ref freq j0) 1) 16777215)))
               (j1 (fx+ base (i32-vec-ref syms (fx+ p 1))))
-              ((f2 !i32-vec) (i32-vec-set f1 j1 (fx+ (i32-vec-ref f1 j1) 1)))
+              ((f2 !i32-vec) (i32-vec-set f1 j1 (fxand (fx+ (i32-vec-ref f1 j1) 1) 16777215)))
               (j2 (fx+ base (i32-vec-ref syms (fx+ p 2))))
-              ((f3 !i32-vec) (i32-vec-set f2 j2 (fx+ (i32-vec-ref f2 j2) 1)))
+              ((f3 !i32-vec) (i32-vec-set f2 j2 (fxand (fx+ (i32-vec-ref f2 j2) 1) 16777215)))
               (j3 (fx+ base (i32-vec-ref syms (fx+ p 3)))))
-         (tally syms (fx+ p 4) end base (i32-vec-set f3 j3 (fx+ (i32-vec-ref f3 j3) 1)))))
+         (tally syms (fx+ p 4) end base (i32-vec-set f3 j3 (fxand (fx+ (i32-vec-ref f3 j3) 1) 16777215)))))
       ((fx= p end) freq)
       (t (let ((j (fx+ base (i32-vec-ref syms p))))
-           (tally syms (fx+ p 1) end base (i32-vec-set freq j (fx+ (i32-vec-ref freq j) 1)))))))
+           (tally syms (fx+ p 1) end base (i32-vec-set freq j (fxand (fx+ (i32-vec-ref freq j) 1) 16777215)))))))
 
   ;; Assigns each 50-symbol window to its cheapest table via one SWAR cost pass and records frequencies.
   (def- assign ((syms &i32-vec) (p i64) (end i64) (packed i64-vec) (alpha i64) (g i64)

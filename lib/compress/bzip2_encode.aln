@@ -249,13 +249,10 @@
         (with-bits bb bc olen cap dst code w b1 c1 o1 d1
           (write-hdr-seq bp syms hdr (fx+ i 1) n eos b1 c1 o1 cap d1)))))
 
-  ;; Prepares and writes one Bzip2 block from pre-RLE1 string using caller's reusable sa and syms buffers.
-  (def- write-rle-block ((rle-data str) (raw-len i64) (check i64) (sa &i32-vec) (syms &i32-vec)
+  ;; Prepares and writes one Bzip2 block from pre-RLE1 string using caller's already-extracted used bitmap and syms.
+  (def- write-rle-block ((dlen i64) (raw-len i64) (check i64) (used i32-vec) (letters i64) (syms &i32-vec)
                          (bb i64) (bc i64) (olen i64) (cap i64)) -> (res/Result BlockOut str)
-    (let* ((dlen (len rle-data))
-           (used (copy-used sa (fx+ dlen 1) 0 (i32-vec-make 17 0)))
-           (letters (count-used used 1 0))
-           (alpha (fx+ letters 2))
+    (let* ((alpha (fx+ letters 2))
            (n (i32-vec-ref syms 0))
            (orig (i32-vec-ref syms (fx+ dlen 2)))
            (model (h/fit syms n alpha))
@@ -322,7 +319,7 @@
                (if (fx<= dlen 1048575)
                  (mtf-from-packed-sa sa1 0 dlen 1 0 (fx+ letters 1) mtf syms0)
                  (mtf-from-sa rle-data sa1 0 dlen 1 0 0 (fx+ letters 1) mtf syms0))))
-         (match (write-rle-block rle-data (fx- end p) check sa1 syms1 bb bc olen cap)
+         (match (write-rle-block dlen (fx- end p) check used letters syms1 bb bc olen cap)
            ((res/Err e) (res/Err e))
            ((res/Ok bo)
             (let ((chunk (blockout-bytes bo)))

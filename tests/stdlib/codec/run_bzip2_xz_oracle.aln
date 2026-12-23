@@ -198,6 +198,62 @@
          (p (cond ((and (stringp e) (sh/exec-p e)) e) ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3") (t (sh/which "python3")))))
     (if (and (stringp p) (fx= (at (sh/exec-timeout 15 nil (list p "-c" "import bz2,lzma") "") 0) 0)) p nil)))
 
+;; Exercises exact 256 MiB (268435456 B) encode-block boundary using a sparse file (kills >= guard and 27-bit p/min-q mutants).
+(def- at256m-oracle ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path (sh/path-join dir "at256m.raw"))
+         (tail-path (sh/path-join dir "at256m.tail"))
+         (u1 (random-bytes 1024 54321 (strbuf-new 1024)))
+         (u2 (random-bytes 1024 98765 (strbuf-new 1024)))
+         (u3 (random-bytes 1024 11111 (strbuf-new 1024)))
+         (blk (cat u1 u2 u1 u1 u3 u1 u2 u1))
+         (tail (cat blk blk blk blk blk blk blk blk))
+         (_wt (bytes-write-file tail tail-path 384))
+         (mk (sh/exec-timeout 30 nil (list "/bin/sh" "-c"
+               "dd if=/dev/zero of=\"$1\" bs=1 count=0 seek=268369920 2>/dev/null && cat \"$2\" >> \"$1\"" "sh" path tail-path) "")))
+    (if (not (fx= (at mk 0) 0))
+      (progn (print (cat "[FAIL] xz 256 MiB fixture setup: " (at mk 2))) nil)
+      (let* ((r (sh/exec-timeout 60 nil (list bin "--call" "encode-at256m" "--file-arg" path) ""))
+             (_rm (sh/exec-timeout 15 nil (list "/bin/sh" "-c" "rm -f \"$1\" \"$2\"" "sh" path tail-path) "")))
+        (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "\"AT256M_OK\""))
+          (progn (print "[PASS] xz exact 256 MiB encode-block boundary (268435456 B, 28-bit p/min-q)") t)
+          (progn (print (cat "[FAIL] xz exact 256 MiB boundary: " (at r 1) (at r 2))) nil))))))
+
+;; Exercises >64 MiB (65 MiB) xz-encode + encode-block with p >= 64 MiB, checking xz -dc exit code independently, plus 256 MiB boundary.
+(def- over64m-oracle ((xz str) (alien str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path (sh/path-join dir "over64m.raw"))
+         (tail-path (sh/path-join dir "over64m.tail"))
+         (tail (b/repeat-pattern "ABCD0123456789xyz!@#" 1048576))
+         (_wt (bytes-write-file tail tail-path 384))
+         (mk (sh/exec-timeout 30 nil (list "/bin/sh" "-c"
+               "head -c 67108864 /dev/zero > \"$1\" && cat \"$2\" >> \"$1\"" "sh" path tail-path) "")))
+    (if (not (fx= (at mk 0) 0))
+      (progn (print (cat "[FAIL] xz >64 MiB fixture setup: " (at mk 2))) nil)
+      (let* ((want (sh/exec-timeout 30 nil (list "/bin/sh" "-c" "sha256sum \"$1\"" "sh" path) ""))
+             (bin (sh/path-join dir "over64m-bin"))
+             (bld (sh/exec-timeout 60 nil (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                                                "--file" "tests/stdlib/codec/bzip2_xz_regress_test.aln" "--bin" bin) ""))
+             (r (if (fx= (at bld 0) 0)
+                  (sh/exec-timeout 60 nil (list bin "--call" "encode-over64m" "--file-arg" path) "")
+                  bld)))
+        (if (or (not (fx= (at want 0) 0)) (not (fx= (at r 0) 0)))
+          (progn (print (cat "[FAIL] xz >64 MiB encode: " (at r 1) (at r 2))) nil)
+          (match (parse-hex-display (at r 1))
+            ((res/Err e) (progn (print (cat "[FAIL] xz >64 MiB encode result: " e)) nil))
+            ((res/Ok coded)
+             (let* ((xz-path (sh/path-join dir "over64m.xz"))
+                    (dec-path (sh/path-join dir "over64m.dec"))
+                    (_wx (bytes-write-file coded xz-path 384))
+                    (dec (sh/exec-timeout 30 nil (list "/bin/sh" "-c" "\"$1\" -dc \"$2\" > \"$3\"" "sh" xz xz-path dec-path) ""))
+                    (got (if (fx= (at dec 0) 0)
+                           (sh/exec-timeout 30 nil (list "/bin/sh" "-c" "sha256sum \"$1\" && rm -f \"$1\"" "sh" dec-path) "")
+                           dec)))
+               (if (and (fx= (at dec 0) 0) (fx= (at got 0) 0) (fx>= (len (at want 1)) 64) (fx>= (len (at got 1)) 64)
+                        (equal (sub (at want 1) 0 64) (sub (at got 1) 0 64)))
+                 (progn
+                   (print (cat "[PASS] xz >64 MiB encode + xz -dc oracle (68157440 B -> " (str (len coded)) " compressed bytes)"))
+                   (at256m-oracle bin dir))
+                 (progn (print (cat "[FAIL] xz >64 MiB xz -dc failed (rc=" (str (at dec 0)) "): " (at got 1) (at got 2))) nil))))))))))
+
 ;; Builds reference fixtures from independent tools and runs all cross-mode comparisons.
 (def- run ((alien str) (dir str) (bz str) (xz str) (py (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (read-file "src/air/rt/xa_air_rt_w1_data.aln"))
@@ -210,7 +266,8 @@
        (if (and (bytes-write-file (car corpus) (sh/path-join dir "decode-batch") 384)
                 (modes alien dir (cdr corpus) (pack-cases sources 0 nil) bz xz py)
                 (if (null (sh/which "head")) (progn (print "[SKIP] expansion oracle: head not found") t)
-                  (and (bomb bz "bzip2" alien dir) (bomb xz "xz" alien dir))))
+                  (and (bomb bz "bzip2" alien dir) (bomb xz "xz" alien dir)
+                       (if (null (sh/which "sha256sum")) t (over64m-oracle xz alien dir)))))
          (progn (print "BZIP2_XZ_LIVE_ORACLE_OK") 0) 1)))))
 
 ;; Accepts an explicit compiler and scratch directory from the library suite runner.
