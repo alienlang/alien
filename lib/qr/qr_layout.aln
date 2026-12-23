@@ -25,27 +25,36 @@
   (def qr-level-index ((level sym)) -> i64
     (case level ((L) 0) ((M) 1) ((Q) 2) ((H) 3) (else -1)))
 
-  ;; ISO/IEC 18004 Model 2 parity bytes per block, indexed by version then L/M/Q/H.
-  (def- parity-table () -> (vec i64)
-    (vec 7 10 13 17  10 16 22 28  15 26 18 22  20 18 26 16  26 24 18 22
-         18 16 24 28  20 18 18 26  24 22 22 26  30 22 20 24  18 26 24 28
-         20 30 28 24  24 22 26 28  26 22 24 22  30 24 20 24  22 24 30 24
-         24 28 24 30  28 28 28 28  30 26 28 28  28 26 26 26  28 26 30 28
-         28 26 28 30  28 28 30 24  30 28 30 30  30 28 30 30  26 28 30 30
-         28 28 28 30  30 28 30 30  30 28 30 30  30 28 30 30  30 28 30 30
-         30 28 30 30  30 28 30 30  30 28 30 30  30 28 30 30  30 28 30 30
-         30 28 30 30  30 28 30 30  30 28 30 30  30 28 30 30  30 28 30 30))
+  ;; Packs a compile-time byte list into a constant zero-alloc .rodata string.
+  (defmacro qr-byte-tab (xs)
+    (let ((go (lambda (self ys acc)
+                (if (null ys) (bytes-concat (reverse acc))
+                  (self self (cdr ys) (cons (bytes-byte (car ys)) acc))))))
+      (go go xs nil)))
 
-  ;; ISO/IEC 18004 Model 2 block counts (combined short and long groups).
-  (def- block-table () -> (vec i64)
-    (vec 1 1 1 1  1 1 1 1  1 1 2 2  1 2 2 4  1 2 4 4
-         2 4 4 4  2 4 6 5  2 4 6 6  2 5 8 8  4 5 8 8
-         4 5 8 11  4 8 10 11  4 9 12 16  4 9 16 16  6 10 12 18
-         6 10 17 16  6 11 16 19  6 13 18 21  7 14 21 25  8 16 20 25
-         8 17 23 25  9 17 23 34  9 18 25 30  10 20 27 32  12 21 29 35
-         12 23 34 37  12 25 34 40  13 26 35 42  14 28 38 45  15 29 40 48
-         16 31 43 51  17 33 45 54  18 35 48 57  19 37 51 60  19 38 53 63
-         20 40 56 66  21 43 59 70  22 45 62 74  24 47 65 77  25 49 68 81))
+  ;; ISO/IEC 18004 Model 2 parity bytes per block (160B .rodata), indexed by version then L/M/Q/H.
+  (def- parity-at ((i i64)) -> i64
+    (byte (qr-byte-tab
+            (7 10 13 17  10 16 22 28  15 26 18 22  20 18 26 16  26 24 18 22
+             18 16 24 28  20 18 18 26  24 22 22 26  30 22 20 24  18 26 24 28
+             20 30 28 24  24 22 26 28  26 22 24 22  30 24 20 24  22 24 30 24
+             24 28 24 30  28 28 28 28  30 26 28 28  28 26 26 26  28 26 30 28
+             28 26 28 30  28 28 30 24  30 28 30 30  30 28 30 30  26 28 30 30
+             28 28 28 30  30 28 30 30  30 28 30 30  30 28 30 30  30 28 30 30
+             30 28 30 30  30 28 30 30  30 28 30 30  30 28 30 30  30 28 30 30
+             30 28 30 30  30 28 30 30  30 28 30 30  30 28 30 30  30 28 30 30)) i))
+
+  ;; ISO/IEC 18004 Model 2 block counts (160B .rodata, combined short and long groups).
+  (def- block-at ((i i64)) -> i64
+    (byte (qr-byte-tab
+            (1 1 1 1  1 1 1 1  1 1 2 2  1 2 2 4  1 2 4 4
+             2 4 4 4  2 4 6 5  2 4 6 6  2 5 8 8  4 5 8 8
+             4 5 8 11  4 8 10 11  4 9 12 16  4 9 16 16  6 10 12 18
+             6 10 17 16  6 11 16 19  6 13 18 21  7 14 21 25  8 16 20 25
+             8 17 23 25  9 17 23 34  9 18 25 30  10 20 27 32  12 21 29 35
+             12 23 34 37  12 25 34 40  13 26 35 42  14 28 38 45  15 29 40 48
+             16 31 43 51  17 33 45 54  18 35 48 57  19 37 51 60  19 38 53 63
+             20 40 56 66  21 43 59 70  22 45 62 74  24 47 65 77  25 49 68 81)) i))
 
   ;; Holds codeword counts; short is the data size of a short block, small is the number of short blocks.
   (struct QrLayout (size i64) (bits i64) (total i64) (data i64) (blocks i64) (ecc i64) (short i64) (small i64))
@@ -59,9 +68,9 @@
   (def qr-layout ((v i64) (level i64)) -> QrLayout
     (if (or (fx< v 1) (fx> v 40) (fx< level 0) (fx> level 3))
       (make-qrlayout 0 0 0 0 0 0 0 0)
-      (let* ((i (fx+ (fx* (fx- v 1) 4) level)) (b (at (block-table) i)) (e (at (parity-table) i))
+      (let* ((i (fx+ (fxshl (fx- v 1) 2) level)) (b (block-at i)) (e (parity-at i))
              (bits (raw-bits v)) (n (fxshr bits 3)))
-        (make-qrlayout (fx+ (fx* v 4) 17) bits n (fx- n (fx* b e)) b e (fx- (fx/ n b) e) (fx- b (fxmod n b))))))
+        (make-qrlayout (fx+ (fxshl v 2) 17) bits n (fx- n (fx* b e)) b e (fx- (fx/ n b) e) (fx- b (fxmod n b))))))
 
   ;; Long blocks follow short blocks and carry exactly one additional data byte.
   (def qr-block-data ((q QrLayout) (b i64)) -> i64
@@ -91,11 +100,27 @@
     (if (fx< i low) w
       (bch (if (fx= (qr-bit w i) 0) w (fxxor w (fxshl g (fx- i low)))) g (fx- i 1) low)))
 
-  ;; Appends the ten format check bits and applies the fixed XOR mask.
+  ;; Precomputes all 32 ISO/IEC 18004 BCH(15,5) masked format words as a 64B .rodata table.
+  (defmacro qr-format-tab32 ()
+    (let* ((bch15 (lambda (self w i)
+                    (if (< i 10) w
+                      (self self (if (= (fxand (fxshr w i) 1) 0) w (fxxor w (fxshl 1335 (- i 10)))) (- i 1)))))
+           (go (lambda (self idx acc)
+                 (if (= idx 32) (bytes-concat (reverse acc))
+                   (let* ((lv (fxshr idx 3)) (mk (fxand idx 7))
+                          (ec (cond ((= lv 0) 1) ((= lv 1) 0) ((= lv 2) 3) (t 2)))
+                          (w0 (fxshl (+ (fxshl ec 3) mk) 10))
+                          (fw (fxxor 21522 (fxxor w0 (bch15 bch15 w0 14)))))
+                     (self self (+ idx 1) (cons (bytes-byte (fxshr fw 8)) (cons (bytes-byte (fxand fw 255)) acc))))))))
+      (go go 0 nil)))
+
+  ;; Appends the ten format check bits and applies the fixed XOR mask (O(1) .rodata lookup for valid level/mask).
   (def qr-format-word ((level i64) (mask i64)) -> i64
-    (let* ((ec (case level ((0) 1) ((1) 0) ((2) 3) (else 2)))
-           (w (fxshl (fx+ (fxshl ec 3) mask) 10)))
-      (fxxor 21522 (fxxor w (bch w 1335 14 10)))))
+    (if (and (fx>= level 0) (fx<= level 3) (fx>= mask 0) (fx<= mask 7))
+      (bytes-u16-at (qr-format-tab32) (fxshl (fxor (fxshl level 3) mask) 1))
+      (let* ((ec (case level ((0) 1) ((1) 0) ((2) 3) (else 2)))
+             (w (fxshl (fx+ (fxshl ec 3) mask) 10)))
+        (fxxor 21522 (fxxor w (bch w 1335 14 10))))))
 
   ;; Appends the twelve version check bits using the Model 2 (18,6) generator.
   (def qr-version-word ((v i64)) -> i64
@@ -115,11 +140,15 @@
     (let ((x (fx+ (fx- n 11) (fxmod i 3))) (y (fx/ i 3)))
       (if (fx= copy 0) (fx+ (fx* y n) x) (fx+ (fx* x n) y))))
 
+  ;; Places the alternating horizontal and vertical light/dark timing lanes with zero per-step multiply.
+  (def- timing-go ((out !u8-vec) (n i64) (hp i64) (vp i64) (end i64) (c i64)) -> !u8-vec
+    (if (fx>= hp end) out
+      (timing-go (u8-vec-set (u8-vec-set out hp c) vp c) n (fx+ hp 1) (fx+ vp n) end (fxxor c 1))))
+
   ;; Places the alternating horizontal and vertical light/dark timing lanes (out param 0 for PWF).
   (def- timing ((out !u8-vec) (n i64) (i i64)) -> !u8-vec
-    (if (fx= i n) out
-      (let* ((c (fx- 3 (fxand i 1))) ((o !u8-vec) (u8-vec-set out (fx+ (fx* 6 n) i) c)))
-        (timing (u8-vec-set o (fx+ (fx* i n) 6) c) n (fx+ i 1)))))
+    (let ((h0 (fx* 6 n)))
+      (timing-go out n (fx+ h0 i) (fx+ (fx* i n) 6) (fx+ h0 n) (fx- 3 (fxand i 1)))))
 
   ;; Computes the Chebyshev-radius rings shared by square finder and alignment footprints.
   (def- stamp-color ((x i64) (y i64) (r i64)) -> i64
@@ -136,6 +165,16 @@
                     (u8-vec-set out (fx+ (fx* b n) a) (stamp-color x y r)) out)
              n cx cy r (fx+ x 1) y)))))
 
+  ;; Stamps an interior 5x5 alignment square in 10 stores (5 u32 + 5 u8) with zero inner loop or clipping.
+  (def- stamp-align5! ((out !u8-vec) (n i64) (cx i64) (cy i64)) -> !u8-vec
+    (let* ((r0 (fx+ (fx* (fx- cy 2) n) (fx- cx 2))) (r1 (fx+ r0 n))
+           (r2 (fx+ r1 n)) (r3 (fx+ r2 n)) (r4 (fx+ r3 n))
+           ((o1 !u8-vec) (u8-vec-set (u8-vec-set-u32 out r0 50529027) (fx+ r0 4) 3))
+           ((o2 !u8-vec) (u8-vec-set (u8-vec-set-u32 o1 r1 33686019) (fx+ r1 4) 3))
+           ((o3 !u8-vec) (u8-vec-set (u8-vec-set-u32 o2 r2 33751555) (fx+ r2 4) 3))
+           ((o4 !u8-vec) (u8-vec-set (u8-vec-set-u32 o3 r3 33686019) (fx+ r3 4) 3)))
+      (u8-vec-set (u8-vec-set-u32 o4 r4 50529027) (fx+ r4 4) 3)))
+
   ;; Alignment centers are spaced back from the last center; the first center is fixed at six.
   (def- center ((n i64) (count i64) (step i64) (i i64)) -> i64
     (if (fx= i 0) 6 (fx- (fx- n 7) (fx* (fx- (fx- count 1) i) step))))
@@ -147,7 +186,7 @@
       ((fx= x a) (align out n a step 0 (fx+ y 1)))
       ((or (and (fx= x 0) (or (fx= y 0) (fx= y (fx- a 1)))) (and (fx= x (fx- a 1)) (fx= y 0)))
        (align out n a step (fx+ x 1) y))
-      (t (align (stamp out n (center n a step x) (center n a step y) 2 -2 -2) n a step (fx+ x 1) y))))
+      (t (align (stamp-align5! out n (center n a step x) (center n a step y)) n a step (fx+ x 1) y))))
 
   ;; Reserves format modules and stamps both copies of the version information (out param 0 for PWF).
   (def- metadata ((out !u8-vec) (n i64) (v i64) (version i64) (i i64)) -> u8-vec
