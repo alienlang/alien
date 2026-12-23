@@ -7,63 +7,89 @@
 
   (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
   (extern-c x-put-dec "hx_put_dec" ((fd i32) (v u64)) -> void)
-  (extern-c x-init-bufs "fh_init_bufs" () -> i32)
-  (extern-c x-load-fix "fh_load_fixtures" ((path c-str) (need-copy i32)) -> i64)
-  (extern-c x-load-exp "fh_load_expected" ((path c-str)) -> i64)
-  (extern-c x-buf "fh_buf" ((id i32)) -> c-ptr)
-  (extern-c x-have-guards "fh_have_guards" () -> i32)
-  (extern-c x-prefix "fh_prefix" ((lead i32) (obs u64) (w32 i32) (pre c-ptr) (plen u32)) -> i32)
-  (extern-c x-tensors "fh_tensors" ((lead i32) (ten c-ptr) (tlen u32)) -> i32)
-  (extern-c x-plan "fh_plan" ((lead i32) (tlen u32) (plan c-ptr) (pllen u32) (mem c-ptr) (mlen u32)) -> i32)
-  (extern-c x-dcheck "fh_diag_check" ((lead i32)) -> u32)
-  (extern-c x-dwhere "fh_diag_where" ((lead i32)) -> u64)
+  (extern-c x-alloc "fh_alloc" ((n u32) (lead i32)) -> c-ptr)
+  (extern-c x-load "fh_load" ((path c-str)) -> i64)
+  (extern-c x-file "fh_file" () -> c-ptr)
+  (extern-c x-pi "fh_pi" ((lead i32)) -> c-ptr)
+  (extern-c x-diag "fh_diag" ((lead i32)) -> c-ptr)
+  (extern-c x-prefix "ampk_validate_prefix" ((p c-ptr) (obs u64) (w32 i32) (pi c-ptr) (diag c-ptr)) -> i32)
+  (extern-c x-tensors "ampk_validate_tensors" ((p c-ptr) (n u64) (pi c-ptr) (diag c-ptr)) -> i32)
+  (extern-c x-plan "fh_plan" ((lead i32) (ten c-ptr) (tlen u32) (plan c-ptr) (pllen u32)
+                              (mem c-ptr) (mlen u32) (work c-ptr) (bytes u32)) -> i32)
   (extern-c x-cap "fh_cap" ((id i32)) -> u32)
   (extern-c x-canary "fh_canary" ((lead i32)) -> i32)
 
+  ;; Native placements abut opposite guard pages. Wasm has one placement in fresh linear memory.
+  (def- buffers ((lead i64)) -> (vec int) !ffi
+    (vec (x-alloc (x-cap 0) lead) (x-alloc (x-cap 1) lead) (x-alloc (x-cap 2) lead) (x-alloc (x-cap 3) lead)))
+
+  ;; Never attempt a partial replay after an allocation failure.
+  (def- ready ((b (vec int))) -> bool
+    (not (or (= (at b 0) 0) (= (at b 1) 0) (= (at b 2) 0) (= (at b 3) 0))))
+
+  ;; Copy each variable-size part against the requested page, including empty and truncated sections.
+  (def- place ((b (vec int)) (lead i64) (id i64) (src int) (n i64)) -> int !ffi
+    (let ((p (ffi-ptr-add (at b id) (if (fx= lead 0) (fx- (x-cap id) n) 0))))
+      (if (fx> n 0) (ffi-memcpy p src n) nil)
+      p))
+
+  ;; Independent Region-1 allowance from the validated META prefix, not the implementation's work estimate.
+  (def- allowance ((p int)) -> i64 !ffi
+    (let ((nb (ffi-read-u32 p 656)) (np (ffi-read-u32 p 664)) (nv (ffi-read-u32 p 672)))
+      (fx+ (fx* nb (fx+ 256 (fx* 8 np))) (fx* 32 nv))))
+
   ;; Print verdict "rc check where" on fd.
-  (def- put-verdict ((fd i64) (rc i64) (chk i64) (wh i64)) -> i64 !ffi
+  (def- put-verdict ((fd i64) (rc i64) (chk i64) (wh int)) -> i64 !ffi
     (x-put-dec fd rc) (x-puts fd " ") (x-put-dec fd chk) (x-puts fd " ") (x-put-dec fd wh) 0)
 
   ;; Parse decimal digits from exp[i..n); returns new pos if value == want, else -1.
-  (def- take-dec-digits ((exp int) (n i64) (i i64) (acc i64) (want i64)) -> i64 !ffi
+  (def- take-dec-digits ((exp int) (n i64) (i i64) (acc i64) (want int)) -> i64 !ffi
     (cond
       ((and (fx< i n) (let ((c (ffi-read-u8 exp i))) (and (fx>= c 48) (fx<= c 57))))
        (take-dec-digits exp n (fx+ i 1) (fx+ (fx* acc 10) (fx- (ffi-read-u8 exp i) 48)) want))
-      ((not (fx= acc want)) -1)
+      ((not (= acc want)) -1)
       ((and (fx< i n) (let ((c (ffi-read-u8 exp i))) (or (fx= c 32) (fx= c 10))))
        (fx+ i 1))
       (t i)))
 
   ;; Match one decimal field at exp[pos..n) against want; returns next pos or -1.
-  (def- take-dec ((exp int) (n i64) (pos i64) (want i64)) -> i64 !ffi
+  (def- take-dec ((exp int) (n i64) (pos i64) (want int)) -> i64 !ffi
     (if (or (fx>= pos n) (let ((c (ffi-read-u8 exp pos))) (or (fx< c 48) (fx> c 57))))
       -1
       (take-dec-digits exp n pos 0 want)))
 
   ;; Validator sequencing for one placement (lead 1 = after a leading guard, 0 = before a trailing guard): prefix,
   ;; then tensors unless mode 1, then plan + memory plan unless mode 0; stops at the first rejection.
-  (def- run-parts ((lead i64) (mode i64) (w32 i64) (obs int) (pre int) (plen i64) (ten int) (tlen i64)
-                   (plan int) (pllen i64) (mem int) (mlen i64)) -> i64 !ffi
-    (let ((rc (x-prefix lead obs w32 pre plen)))
-      (if (or (not (fx= rc 0)) (fx= mode 1))
-        rc
-        (let ((rc2 (x-tensors lead ten tlen)))
-          (if (or (not (fx= rc2 0)) (fx= mode 0))
-            rc2
-            (x-plan lead tlen plan pllen mem mlen))))))
+  (def- run-parts ((b (vec int)) (work int) (lead i64) (mode i64) (w32 i64) (obs int) (pre int) (plen i64)
+                   (ten int) (tlen i64) (plan int) (pllen i64) (mem int) (mlen i64)) -> i64 !ffi
+    (let ((p (at b 0)) (pi (x-pi lead)) (diag (x-diag lead)))
+      (if (fx> plen 0) (ffi-memcpy p pre plen) nil)
+      (if (fx< plen (x-cap 0)) (ffi-memset (ffi-ptr-add p plen) 0 (fx- (x-cap 0) plen)) nil)
+      (let ((rc (x-prefix p obs w32 pi diag)))
+        (if (or (not (fx= rc 0)) (fx= mode 1)) rc
+          (let* ((tp (place b lead 1 ten tlen)) (rc2 (x-tensors tp tlen pi diag)))
+            (cond
+              ((or (not (fx= rc2 0)) (fx= mode 0)) rc2)
+              ((fx>= (allowance p) 4194304) -1)
+              (t (x-plan lead tp tlen (place b lead 2 plan pllen) pllen (place b lead 3 mem mlen) mlen
+                         (ffi-ptr-add work 1) (allowance p)))))))))
 
   ;; Run the trailing-guard placement, then (when guard pages exist) the leading-guard placement; the verdict
-  ;; (rc, check, where) must not depend on placement, else -1.
-  (def- run-record ((mode i64) (w32 i64) (obs int) (pre int) (plen i64) (ten int) (tlen i64)
-                    (plan int) (pllen i64) (mem int) (mlen i64)) -> i64 !ffi
-    (let ((rc (run-parts 0 mode w32 obs pre plen ten tlen plan pllen mem mlen)))
-      (if (fx= (x-have-guards) 0)
-        rc
-        (let ((rc2 (run-parts 1 mode w32 obs pre plen ten tlen plan pllen mem mlen)))
-          (if (and (fx= rc2 rc) (fx= (x-dcheck 1) (x-dcheck 0)) (= (x-dwhere 1) (x-dwhere 0))) rc -1)))))
+  ;; (rc, check, where) must not depend on placement (-2). Reserve -1 for excessive work allowance.
+  (def- run-record ((trail (vec int)) (lead (vec int)) (work int) (mode i64) (w32 i64) (obs int) (pre int)
+                    (plen i64) (ten int) (tlen i64) (plan int) (pllen i64) (mem int) (mlen i64)) -> i64 !ffi
+    (let ((rc (run-parts trail work 0 mode w32 obs pre plen ten tlen plan pllen mem mlen)))
+      (if (or (fx< rc 0) (fx= (len lead) 0)) rc
+        (let ((rc2 (run-parts lead work 1 mode w32 obs pre plen ten tlen plan pllen mem mlen)))
+          (cond
+            ((fx< rc2 0) rc2)
+            ((and (fx= rc2 rc) (fx= (ffi-read-u32 (x-diag 1) 0) (ffi-read-u32 (x-diag 0) 0))
+                  (= (ffi-read-u64 (x-diag 1) 8) (ffi-read-u64 (x-diag 0) 8))) rc)
+            (t -2))))))
 
   ;; Replay all fixture records in fix[0..size), printing or checking against exp[0..elen).
-  (def- replay-loop ((fix int) (size i64) (pos i64) (idx i64) (has-exp bool) (exp int) (elen i64) (epos i64)) -> i64 !ffi
+  (def- replay-loop ((trail (vec int)) (lead (vec int)) (work int) (fix int) (size i64) (pos i64) (idx i64)
+                     (has-exp bool) (exp int) (elen i64) (epos i64)) -> i64 !ffi
     (cond
       ((fx>= pos size)
        (cond
@@ -92,14 +118,15 @@
                   (ten (ffi-ptr-add pre plen))
                   (plan (ffi-ptr-add ten tlen))
                   (mem (ffi-ptr-add plan pllen))
-                  (rc (run-record mode w32 obs pre plen ten tlen plan pllen mem mlen)))
+                  (rc (run-record trail lead work mode w32 obs pre plen ten tlen plan pllen mem mlen)))
              (if (fx< rc 0)
-               (progn (x-puts 2 "[FAIL] format harness: the verdict depends on where the parts lie, record ")
+               (progn (x-puts 2 (if (fx= rc -1) "[FAIL] format harness: work allowance >= 4 MiB, record "
+                                  "[FAIL] format harness: the verdict depends on where the parts lie, record "))
                       (x-put-dec 2 idx) (x-puts 2 "\n") 2)
-               (let ((chk (x-dcheck 0)) (wh (x-dwhere 0)))
+               (let ((chk (ffi-read-u32 (x-diag 0) 0)) (wh (ffi-read-u64 (x-diag 0) 8)))
                  (if (not has-exp)
                    (progn (x-put-dec 1 idx) (x-puts 1 " ") (put-verdict 1 rc chk wh) (x-puts 1 "\n")
-                          (replay-loop fix size (fx+ p1 tot) (fx+ idx 1) nil 0 0 0))
+                          (replay-loop trail lead work fix size (fx+ p1 tot) (fx+ idx 1) nil 0 0 0))
                    (let* ((e1 (take-dec exp elen epos rc))
                           (e2 (if (fx>= e1 0) (take-dec exp elen e1 chk) -1))
                           (e3 (if (fx>= e2 0) (take-dec exp elen e2 wh) -1)))
@@ -107,13 +134,18 @@
                        (progn (x-puts 2 "[FAIL] format harness: record ") (x-put-dec 2 idx)
                               (x-puts 2 " gave ") (put-verdict 2 rc chk wh)
                               (x-puts 2 ", unlike the expected verdict\n") 1)
-                       (replay-loop fix size (fx+ p1 tot) (fx+ idx 1) t exp elen e3))))))))))))
+                       (replay-loop trail lead work fix size (fx+ p1 tot) (fx+ idx 1) t exp elen e3))))))))))))
+
+  ;; Allocate once per process. The work pointer deliberately starts one byte past the aligned base.
+  (def- replay ((fix int) (flen i64) (native bool) (has-exp bool) (exp int) (elen i64)) -> i64 !ffi
+    (let ((trail (buffers 0)) (lead (if native (buffers 1) (vec))) (work (x-alloc 4194304 0)))
+      (if (or (= work 0) (not (ready trail)) (and native (not (ready lead))))
+        (progn (x-puts 2 "[FAIL] format harness: guard pages unavailable\n") 2)
+        (replay-loop trail lead work fix flen 0 0 has-exp exp elen 0))))
 
   ;; Run directly over an in-memory fixture buffer (used by Wasm32 entry).
   (def format-run-buf ((fix int) (flen i64)) -> i64 !ffi
-    (if (not (fx= (x-init-bufs) 1))
-      (progn (x-puts 2 "[FAIL] format harness: guard pages unavailable\n") 2)
-      (replay-loop fix flen 0 0 nil 0 0 0)))
+    (replay fix flen nil nil 0 0))
 
   ;; Native / freestanding CLI entry: FIXTURES [EXPECTED] | --canary lead|trail.
   (def format-run-cli ((argc i64) (a1 str) (a2 str)) -> i64 !ffi
@@ -126,15 +158,14 @@
       ((or (fx< argc 2) (fx> argc 3))
        (x-puts 2 "usage: format_harness FIXTURES [EXPECTED] | format_harness --canary lead|trail\n") 2)
       (t
-       (let* ((has-exp (fx= argc 3))
-              (flen (x-load-fix a1 (if has-exp 1 0))))
+       (let* ((flen (x-load a1)) (fix (if (fx< flen 0) 0 (x-alloc flen 0))))
          (cond
-           ((fx= flen -1) (x-puts 2 "[FAIL] cannot read the fixture file\n") 2)
-           ((or (fx= flen -2) (not (fx= (x-init-bufs) 1)))
-            (x-puts 2 "[FAIL] format harness: guard pages unavailable\n") 2)
-           (has-exp
-            (let ((elen (x-load-exp a2)))
-              (if (fx< elen 0)
-                (progn (x-puts 2 "[FAIL] cannot read the expected verdicts\n") 2)
-                (replay-loop (x-buf 0) flen 0 0 t (x-buf 1) elen 0))))
-           (t (replay-loop (x-buf 0) flen 0 0 nil 0 0 0))))))))
+           ((fx< flen 0) (x-puts 2 "[FAIL] cannot read the fixture file\n") 2)
+           ((= fix 0) (x-puts 2 "[FAIL] format harness: guard pages unavailable\n") 2)
+           (t
+            (if (fx> flen 0) (ffi-memcpy fix (x-file) flen) nil)
+            (if (fx= argc 2) (replay fix flen t nil 0 0)
+              (let ((elen (x-load a2)))
+                (if (fx< elen 0)
+                  (progn (x-puts 2 "[FAIL] cannot read the expected verdicts\n") 2)
+                  (replay fix flen t t (x-file) elen)))))))))))
