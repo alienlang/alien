@@ -1,5 +1,5 @@
 ;;; Hard budgets shared by the Bzip2 and LZMA/XZ codecs.
-(module codec_limits
+(module compress.codec_limits
   (export CodecLimits make-codeclimits codeclimits-max-output-bytes codeclimits-max-dict-bytes
           codeclimits-max-block-bytes default-limits valid-limits?)
 

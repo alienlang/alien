@@ -11,7 +11,7 @@
   (import data.parquet_pages :as p)
   (import data.parquet_values :as v)
   (import data.parquet_bytes :as by)
-  (import snappy :as snappy)
+  (import compress.snappy :as snappy)
   (import zstd :as zstd)
   (import data.arrow_ipc_lz4 :as z4)
   (export File Leaf Node Chunk Stats Limits make-limits default-limits limits-footer limits-nodes limits-bytes limits-pages limits-values

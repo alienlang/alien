@@ -10,7 +10,7 @@
 (import data.parquet_write :as pw)
 (import data.parquet_dump :as pd)
 (import data.thrift_compact :as tc)
-(import snappy :as sn)
+(import compress.snappy :as sn)
 (import lz4 :as lz4)
 (import result :as r)
 

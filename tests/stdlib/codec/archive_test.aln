@@ -1,4 +1,4 @@
-;;; tests/stdlib/codec/archive_test.aln -- Pure regression and security suite for lib/archive.aln
+;;; tests/stdlib/codec/archive_test.aln -- Pure regression and security suite for lib/compress/archive.aln
 ;;;
 ;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K, and aarch64-linux (qemu-aarch64).
 ;;; Covers archive-safe-path? Zip-Slip defenses, POSIX USTAR/PAX tar and tar.gz round trips,
@@ -9,7 +9,7 @@
 ;;; duplicate-path enforcement, resource caps, and 100 MiB tar.gz & zip bombs.
 
 (import codec_test_helpers :as th)
-(import archive :as arc)
+(import compress.archive :as arc)
 (import deflate :as z)
 (import result :as res)
 
