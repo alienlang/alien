@@ -503,17 +503,24 @@
       (t (let* ((c (get-or v "chk" nil)) (d (r-get c "data")))
            (end-status v (st3 "ok" (cat "model.aln valid (arch=" (js-str d "arch") ", lr=" (js-str d "lr") ")") (ms1 c)))))))
 
-  ;; Apply one editor tab (ui / backend / aql / wh / ml) after the host's rev + framed read-only gating.
+  ;; Apply one editor tab (ui / backend / aql / wh / ml) after the host's rev gating: a framed read-only preview
+  ;; refuses code tabs (ui / backend / ml) before anything is saved; otherwise the host saves the source into the tab
+  ;; ("save") and the tab flow starts at its pc 0.
   (def- sc-apply-tab ((pc i64) (v (map str any)) (res any) (live (map str any))) -> (map str any)
     (let* ((tab (j/jget-str v "tab" ""))
-           (tm (wac/app-tab-meta tab (j/jget-bool v "framed" nil))))
+           (tm (wac/app-tab-meta tab (j/jget-bool v "framed" nil)))
+           (p (if (fx= pc 98) 0 pc)))
       (cond
         ((fx= pc 99) (done-ended v))
-        ((equal tab "ui") (tab-ui pc v res tm))
-        ((equal tab "backend") (tab-backend pc v res live tm))
-        ((equal tab "aql") (tab-aql pc v res tm))
-        ((equal tab "wh") (tab-wh pc v res live tm))
-        ((equal tab "ml") (tab-ml pc v res live tm))
+        ((and (fx= pc 0) (j/jget-bool tm "roBlocked" nil))
+         (k-step 99 v (st2 "err" (cat "Framed read-only preview: code edits and live reloads are disabled "
+                                      "inside an iframe."))))
+        ((fx= pc 0) (k-step 98 v (vec "save")))
+        ((equal tab "ui") (tab-ui p v res tm))
+        ((equal tab "backend") (tab-backend p v res live tm))
+        ((equal tab "aql") (tab-aql p v res tm))
+        ((equal tab "wh") (tab-wh p v res live tm))
+        ((equal tab "ml") (tab-ml p v res live tm))
         (t (done-ok0)))))
 
   ;; Confirmed mutating AlienAI tool: session check, one-shot capability execution, feed refresh / composer prefill.
@@ -646,10 +653,13 @@
   ;; Feed push not applied (superseded, stale, or failed).
   (def- feed-skip () -> (map str any) (feed-done (put (map) "applied" (j/json-false))))
 
+  ;; Feed push not applied, reported as HTTP code with body.
+  (def- feed-fail ((code i64) (body str)) -> (map str any)
+    (feed-done (put (put (put (map) "status" code) "body" body) "applied" (j/json-false))))
+
   ;; Feed push refused 403 with err (or ERR_CAP_DENIED).
   (def- feed-403 ((err any)) -> (map str any)
-    (feed-done (put (put (put (map) "status" 403) "body" (if (and (stringp err) (fx> (len err) 0)) err "ERR_CAP_DENIED"))
-                    "applied" (j/json-false))))
+    (feed-fail 403 (if (and (stringp err) (fx> (len err) 0)) err "ERR_CAP_DENIED")))
 
   ;; Commit the (possibly ML-ranked) posts: emit the VM sync events, then record the query and run onCommit.
   (def- feed-emit ((v (map str any))) -> (map str any)
@@ -666,24 +676,24 @@
       (cond
         ((fx= pc 0) (k-step 1 v (vec "req")))
         ((fx= pc 1) (if (or (not (equal (r-get res "status") 200)) stale) (feed-skip) (k-step 2 v (vec "parse"))))
+        ;; an HTTP 200 body that is not a JSON object with a posts array (or invalid JSON: null) never syncs
+        ((and (fx= pc 2) (not (vecp (r-get res "posts")))) (feed-fail 502 "Malformed feed reply"))
         ((fx= pc 2)
-         (let ((v2 (put (put (put v "data" res) "base" (j/jget-vec res "posts" (vec))) "posts" (j/jget-vec res "posts" (vec)))))
+         (let ((v2 (put (put (put v "data" res) "base" (r-get res "posts")) "posts" (r-get res "posts"))))
            (if (j/jget-bool v "hasRank" nil) (k-step 3 v2 (vec "rank")) (feed-dbchk v2 stale))))
         ((fx= pc 3)
          (cond
            ((j/jget-bool res "denied" nil) (if rank-explicit (feed-403 (r-get res "error")) (feed-dbchk v stale)))
-           ((vecp (r-get res "posts"))
-            (let ((v2 (put (put (put (put v "posts" (r-get res "posts")) "scores" (j/jget-map res "scores" (map)))
-                                "hasScores" (j/json-bool (mapp (r-get res "scores")))) "hasVal" (j/json-bool (j/jget-bool res "hasVal" nil)))))
-              (cond
-                (stale (feed-skip))
-                ((and (j/jget-bool v2 "hasScores" nil) (j/jget-bool v2 "hasVal" nil)) (k-step 4 v2 (vec "validate")))
-                (t (feed-dbchk v2 stale)))))
+           ;; ranked posts commit only after a passing validateCommit; without one the feed stays unranked
+           ((and (vecp (r-get res "posts")) (j/jget-bool res "hasVal" nil))
+            (let ((v2 (put (put (put v "posts" (r-get res "posts")) "scores" (j/jget-map res "scores" (map)))
+                           "hasScores" (j/json-bool (mapp (r-get res "scores"))))))
+              (if stale (feed-skip) (k-step 4 v2 (vec "validate")))))
            (t (feed-dbchk v stale))))
         ((fx= pc 4)
          (cond
-           ((r-ok res) (feed-dbchk v stale))
            ((and rank-explicit (j/jget-bool res "denied" nil)) (feed-403 (r-get res "error")))
+           ((and (r-ok res) (not (j/jget-bool res "denied" nil))) (feed-dbchk v stale))
            (t (feed-dbchk (put (put (put v "posts" (get-or v "base" (vec))) "scores" (map)) "hasScores" (j/json-false)) stale))))
         ((fx= pc 5) (if (refused-p res) (feed-403 (r-get res "error")) (k-step 6 v (vec "pre"))))
         ((fx= pc 6) (cond ((refused-p res) (feed-403 (r-get res "error"))) (stale (feed-skip)) (t (feed-emit v))))

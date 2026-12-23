@@ -1,5 +1,5 @@
 // examples/alienpic/playground/web/playground_editor.mjs
-// Thin DOM code-editor shim backed by Pure-Alien pg_editor_core.aln (zero innerHTML).
+// Thin DOM code-editor shim over Pure-Alien pg_editor_core.aln (zero innerHTML).
 
 import { buildTree, loadWasm, pgB64uDecode, pgCoreCall } from "./playground_core_bridge.mjs";
 
@@ -13,7 +13,7 @@ const staticPresets = pgCoreCall("presets_static");
 export const WAREHOUSE_PRESETS = staticPresets.wh;
 export const DB_PRESETS = staticPresets.db;
 
-/** Tokenize Alien (.aln), Alien-H (.al), or AlienQL into safe DOM nodes via Pure-Alien Wasm; returns gutter text. */
+/** Tokenize .aln, Alien-H (.al) or AlienQL into safe DOM nodes via Pure-Alien Wasm; returns gutter text. */
 export function highlightInto(doc, codeEl, text, lang = "aln") {
   const s = String(text ?? "");
   const r = pgCoreCall("tokenize", { text: s, lang, tree: true }, Math.max(65536, s.length * 8));
@@ -21,7 +21,7 @@ export function highlightInto(doc, codeEl, text, lang = "aln") {
   return r.gutter || "";
 }
 
-/** Build all interactive presets showcasing Web, DB (AQL), Warehouse (AQL), and ML live editing. */
+/** Interactive presets: Web, DB (AQL), Warehouse (AQL) and ML live editing. */
 export function buildPresets(defaultUiSrc, defaultBackendSrc, defaultModelSrc = "") {
   return pgCoreCall("build_presets", { ui: defaultUiSrc, backend: defaultBackendSrc, ml: defaultModelSrc }, 262144).presets;
 }
@@ -36,7 +36,7 @@ export function alienH(fn, bytes) {
   } catch (e) { return { ok: false, error: String(e?.message || e) }; }
 }
 
-/** Wire up the code editor, highlight overlay, gutter, hotkeys, and lossless S-expr (.aln) / Alien-H (.al) toggle. */
+/** Wire the code editor, highlight overlay, gutter, hotkeys and lossless .aln / Alien-H (.al) toggle. */
 export function createCodeEditor({
   doc, textarea, highlightEl, highlightCodeEl, gutterEl, readOnly = false, getContext = null,
   onInput = null, onRun, onChange, onStatus = null,
