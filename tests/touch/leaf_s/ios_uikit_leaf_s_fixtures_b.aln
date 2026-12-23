@@ -6,12 +6,20 @@
 ;;; clearChromeRole tint tail) with their differential + fail-closed checks against am_uikit_leaf_s.aln.
 ;;; Wave 13J adds the removed node map growth / full-table walk and deep-link host compare, the deferred
 ;;; isKindOfClass: walk, the text / pool class casts and the NULL host contracts the trimmed ObjC wrappers rely on.
+;;; Wave 13N adds the AMEV args of am_uikit_s_gesture_fire_v2 and the bytes am_ios_host_send_gesture sends vs the
+;;; removed touchFired switch, the glass pill blur radius, the AML_* / AMG_* slot enums and the off-owner empty input
+;;; codes; it also takes the AMUIKitMockRuntime parity program, the mutant spec tables and the mutant-kill matcher from
+;;; test_ios_leaf_s.aln.
 
 (module ios_uikit_leaf_s_fixtures_b
+  (import sh :as sh)
+  (import str :as s)
   (export uikit-drv-ref-1 uikit-drv-ref-2 uikit-drv-ref-19 uikit-drv-ref-20 uikit-drv-chk-16 uikit-drv-chk-17
           uikit-drv-ref-21 uikit-drv-ref-22 uikit-drv-ref-23 uikit-drv-ref-24 uikit-drv-chk-18 uikit-w13e-pins
           uikit-drv-ref-25 uikit-drv-chk-19 uikit-w13j-pins uikit-w13j-mutants uikit-w13j-host-mutants
-          mock-null-host-c)
+          mock-c-src uikit-wire-args-c uikit-drv-ref-26 uikit-drv-chk-20 uikit-w13n-pins uikit-w13n-mutants
+          uikit-w13n-host-mutants uikit-mutant-specs uikit-host-mutant-specs mutant-run-raw mutant-killed-p
+          mutant-matcher-selftest mutant-fail-lines gesture-wire-check)
 
   ;; am_uikit_s_* parity driver C source (Wave 13E removed / new node map mirrors and reserve, part 21).
   (def uikit-drv-ref-21 () -> str
@@ -817,9 +825,27 @@
           (vec "deep link path offset" "305" "sl ? rb + sl : (const uint8_t *)\"/\";\n  size_t pathLen"
                "sl ? rb + 8 : (const uint8_t *)\"/\";\n  size_t pathLen")))
 
-  ;; AMUIKitMockRuntime parity program part: NULL host / empty input contracts of the am_ios_host_* API.
+  ;; AMUIKitMockRuntime parity program part: NULL host / empty input / off-owner contracts of the am_ios_host_* API.
   (def mock-null-host-c () -> str
     (cat
+      "/* The same calls from a second thread: the owner check precedes the empty input check, a NULL host both. */\n"
+      "static void *off_owner(void *p) {\n"
+      "  AmIosHost *h = (AmIosHost *)p;\n"
+      "  const uint8_t b[4] = {0, 0, 0, 0};\n"
+      "  const int32_t a[4] = {0, 0, 0, 0};\n"
+      "  int ok = am_ios_host_load_bytecode(h, NULL, 0) == AM_ERR_THREAD && BAD(am_ios_host_load_bytecode(NULL, NULL, "
+      "0)) &&\n"
+      "           am_ios_host_load_bytecode(h, b, 0) == AM_ERR_THREAD && am_ios_host_load_bytecode(h, b, 4) == "
+      "AM_ERR_THREAD &&\n"
+      "           am_ios_host_apply_ambs_chunk(h, NULL, 0, NULL) == AM_ERR_THREAD &&\n"
+      "           am_ios_host_apply_ambs_chunk(h, b, 0, NULL) == AM_ERR_THREAD &&\n"
+      "           BAD(am_ios_host_apply_ambs_chunk(NULL, NULL, 0, NULL)) &&\n"
+      "           am_ios_host_send_gesture(h, AM_EV_TAP, 1, 1, 0, a, 0) == AM_ERR_THREAD &&\n"
+      "           am_ios_host_send_gesture(h, AM_EV_TAP, 1, 1, 0, NULL, 0) == AM_ERR_THREAD &&\n"
+      "           am_ios_host_send_gesture(h, AM_EV_SCROLL, 1, 1, 0, a, 0) == AM_ERR_THREAD &&\n"
+      "           BAD(am_ios_host_send_gesture(NULL, AM_EV_SCROLL, 1, 1, 0, NULL, 0));\n"
+      "  return ok ? p : NULL;\n"
+      "}\n"
       "/* Contracts the trimmed AMUIKitHost wrappers rely on: a NULL host is AM_ERR_INVALID / 0 / a no-op with every\n"
       " * out-parameter untouched, empty input is AM_ERR_INVALID, and the reset flag / live report are optional. */\n"
       "static int null_host(AmMockUIKit *m, const AMUIKitOps *o) {\n"
@@ -844,6 +870,9 @@
       "  MCHK(BAD(am_ios_host_load_bytecode(h, NULL, 0)) && BAD(am_ios_host_load_bytecode(h, b, 0)), 48);\n"
       "  MCHK(BAD(am_ios_host_register_aot(h, NULL)) && BAD(am_ios_host_apply_ambs_chunk(h, NULL, 0, NULL)), 49);\n"
       "  MCHK(BAD(am_ios_host_apply_ambs_chunk(h, b, 0, NULL)), 50);\n"
+      "  pthread_t th;\n"
+      "  void *seen = NULL;\n"
+      "  MCHK(pthread_create(&th, NULL, off_owner, h) == 0 && pthread_join(th, &seen) == 0 && seen == h, 53);\n"
       "  bool reset = true;\n"
       "  int rc = am_ios_host_apply_ambs_chunk(h, b, 4, &reset);\n"
       "  MCHK(rc != AM_OK && !reset && am_ios_host_apply_ambs_chunk(h, b, 4, NULL) == rc, 51);\n"
@@ -1590,4 +1619,624 @@
       "  }\n"
       "  return 0;\n"
       "}\n"))
+
+  ;; AMEV record args {a0, a1, a2, a4} of one recognizer event from the arguments of its removed am_ios_host_send_*
+  ;; call, compiled by the parity driver (leaf output) and by the gesture wire program (sent bytes).
+  (def uikit-wire-args-c () -> str
+    (cat
+      "static void wire_args(int64_t ev, int32_t a, int32_t b, int32_t c, int16_t vx, int16_t vy, uint32_t ph,\n"
+      "                      int32_t o[4]) {\n"
+      "  uint32_t v = ph == 0U || ph == 3U ? 0U : ((uint32_t)(uint16_t)vx << 16) | (uint16_t)vy;\n"
+      "  o[0] = ev == 2 || ev == 3 ? 0 : ev == 15 ? c : a;\n"
+      "  o[1] = ev == 15 ? a : ev == 16 ? (int32_t)v : ev == 11 ? c : 0;\n"
+      "  o[2] = ev == 15 || ev == 16 || ev == 11 || ev == 17 ? b : 0;\n"
+      "  o[3] = ev == 15 || ev == 16 ? (int32_t)ph : ev == 11 ? 120 : 0;\n"
+      "}\n"))
+
+  ;; am_uikit_s_* parity driver C source (Wave 13N slot enums, removed / new chrome blur writes, part 26).
+  (def uikit-drv-ref-26 () -> str
+    (cat
+      "/* Wave 13N: the AMUIKitHost.m slot enums (pinned lines verbatim) index the leaf state as the leaves write it,\n"
+      " * and the removed syncChromeLayout blur writes (glass pill radius from the host view) vs the merged ones. */\n"
+      "static int t_w13n(int64_t iters);\n"
+      "enum { AMG_SLOTS = 9, AMG_BUTTON = 9, AMG_REFRESH = 10 };\n"
+      "enum { AML_PARKED, AML_BASE, AML_CONTENT_H, AML_LIST_ID, AML_INC, AML_GEN, AML_JUMP, AML_WIN_JUMP, "
+      "AML_COMMITTED,\n"
+      "       AML_N };\n"
+      "typedef struct {\n"
+      "  double radius, border, frame[4];\n"
+      "  int64_t curve, clip, color;\n"
+      "} W13nBlur;\n"
+      "static void w13n_ref_blur(int64_t id, const double b[7], W13nBlur *o) {\n"
+      "  double rad = 0.0;\n"
+      "  memcpy(o->frame, b, sizeof(o->frame));\n"
+      "  if (ref_chrome_frame(id, o->frame, b[4], b[5], &rad) == 3) {\n"
+      "    o->radius = rad;\n"
+      "    o->border = 0.5;\n"
+      "    o->curve = o->clip = o->color = 1;\n"
+      "  }\n"
+      "  if (id == 4) {\n"
+      "    o->radius = b[6];\n"
+      "    o->clip = 1;\n"
+      "  }\n"
+      "}\n"
+      "static void w13n_new_blur(int64_t id, const double b[7], W13nBlur *o) {\n"
+      "  double io[7];\n"
+      "  memcpy(io, b, sizeof(io));\n"
+      "  int64_t cf = am_uikit_s_chrome_frame_v2(id, io);\n"
+      "  if (cf == 3) {\n"
+      "    o->border = 0.5;\n"
+      "    o->curve = o->color = 1;\n"
+      "  }\n"
+      "  if (cf >= 3) {\n"
+      "    o->radius = io[4];\n"
+      "    o->clip = 1;\n"
+      "  }\n"
+      "  memcpy(o->frame, io, sizeof(o->frame));\n"
+      "}\n"))
+
+  ;; am_uikit_s_* parity driver C source (Wave 13N t_w13n checks 311..314, part 20).
+  (def uikit-drv-chk-20 () -> str
+    (cat
+      "static int t_w13n(int64_t iters) {\n"
+      "  for (int64_t it = 0; it < iters; it++) {\n"
+      "    double b[7];\n"
+      "    for (int k = 0; k < 7; k++)\n"
+      "      b[k] = (double)(int64_t)(rnd() % 9000U) / 8.0;\n"
+      "    b[3] = (it & 1) ? b[3] : (double)(rnd() % 90U);\n"
+      "    for (int64_t id = 0; id <= 12; id++) {\n"
+      "      W13nBlur o, w;\n"
+      "      memset(&o, 0x5A, sizeof(o)); /* a reused blur view keeps whatever a pass leaves alone */\n"
+      "      w = o;\n"
+      "      w13n_ref_blur(id, b, &o);\n"
+      "      w13n_new_blur(id, b, &w);\n"
+      "      CHK(memcmp(&o, &w, sizeof(o)) == 0, 311);\n"
+      "    }\n"
+      "  }\n"
+      "  int64_t st[AML_N];\n"
+      "  MirrorWin w;\n"
+      "  memset(&w, 0, sizeof(w));\n"
+      "  w.list_id = 11U;\n"
+      "  w.content_h_q4 = 12;\n"
+      "  w.logical_base_y_q4 = 13;\n"
+      "  w.restore_scroll_y_q4 = 14;\n"
+      "  w.scroll_gen = 15U;\n"
+      "  w.jump_seq = 16U;\n"
+      "  w.bind_incarnation = 17U;\n"
+      "  CHK(am_uikit_s_list_state(st, 0, NULL, 1, 0, 0) == 0 && st[AML_PARKED] == 1 && st[AML_N - 1] == 0, 312);\n"
+      "  CHK(am_uikit_s_list_state(st, 2, (const int64_t *)(const void *)&w, 0, 0, 0) == 1, 312);\n"
+      "  CHK(st[AML_PARKED] == 0 && st[AML_LIST_ID] == 11 && st[AML_CONTENT_H] == 12 && st[AML_BASE] == 13, 312);\n"
+      "  CHK(st[AML_COMMITTED] == 14 && st[AML_GEN] == 15 && st[AML_WIN_JUMP] == 16 && st[AML_INC] == 17, 312);\n"
+      "  CHK(am_uikit_s_list_state(st, 1, NULL, 27, 25, 26) == 0 && st[AML_INC] == 27 && st[AML_GEN] == 25, 312);\n"
+      "  CHK(st[AML_JUMP] == 26 && st[AML_WIN_JUMP] == 16, 312);\n"
+      "  uint32_t seen = 0U;\n"
+      "  for (int64_t ev = 0; ev <= 18; ev++) {\n"
+      "    double g[7];\n"
+      "    int64_t gb = am_uikit_s_gesture_bind(ev, 0, g);\n"
+      "    for (int64_t k = 0; gb > 0 && k < ((gb >> 4) & 15); k++)\n"
+      "      seen |= 1U << ((gb & 15) + k);\n"
+      "  }\n"
+      "  CHK(seen == (1U << AMG_SLOTS) - 1U, 313);\n"
+      "  double gv[8] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0, 1.0};\n"
+      "  int32_t q[6] = {9, 9, 9, 9, 77, 78}; /* q[4..5]: the leaf writes 4 words only */\n"
+      "  CHK(am_uikit_s_gesture_fire_v2(AMG_BUTTON, 3, gv, (uint32_t *)(void *)q) == 2 && (q[0] | q[3]) == 0, 313);\n"
+      "  CHK(am_uikit_s_gesture_fire_v2(AMG_REFRESH, 0, gv, (uint32_t *)(void *)q) == 12 && q[0] == 1024, 313);\n"
+      "  for (int64_t k = 0; k <= AMG_REFRESH; k++)\n"
+      "    CHK(am_uikit_s_gesture_fire_v2(k, 2, gv, (uint32_t *)(void *)q) >= 0 && q[4] == 77 && q[5] == 78, 314);\n"
+      "  q[0] = q[3] = 5;\n"
+      "  CHK(am_uikit_s_gesture_fire_v2(AMG_REFRESH + 1, 3, gv, (uint32_t *)(void *)q) == -1 &&\n"
+      "          q[0] == 5 && q[3] == 5,\n"
+      "      314);\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; (file, block) pins of the Wave 13N AMUIKitHost.m slot enums compiled verbatim by uikit-drv-ref-26.
+  (def uikit-w13n-pins () -> (list (vec str))
+    (list (vec "AMUIKitHost.m" "enum { AMG_SLOTS = 9, AMG_BUTTON = 9, AMG_REFRESH = 10 };\n")
+          (vec "AMUIKitHost.m"
+               (cat "enum { AML_PARKED, AML_BASE, AML_CONTENT_H, AML_LIST_ID, AML_INC, AML_GEN, AML_JUMP, AML_WIN_JUMP,"
+                    " AML_COMMITTED,\n       AML_N };\n"))))
+
+  ;; Wave 13N leaf mutants (label, killing check id, old, new), appended to uikit-mutant-specs.
+  (def uikit-w13n-mutants () -> (list (vec str))
+    (list (vec "gesture_fire double tap args" "5" "am_uikit_args4 q x 0 y 0)" "am_uikit_args4 q x y 0 0)")
+          (vec "gesture_fire pinch args" "163" "am_uikit_args4 q sc x y ph)" "am_uikit_args4 q sc y x ph)")
+          (vec "gesture_fire pinch begin" "3" "(call-leaf am_uikit_pinch_at gv (if (= ph 0) 1 0))"
+               "(call-leaf am_uikit_pinch_at gv (if (= ph 1) 1 0))")
+          (vec "pan args begin translation x" "4" "(dx i64 (if (= ph 0) 0 (ptr-load-u32 q 2)))"
+               "(dx i64 (ptr-load-u32 q 2))")
+          (vec "pan args begin translation y" "4" "(dy i64 (if (= ph 0) 0 (ptr-load-u32 q 3)))"
+               "(dy i64 (ptr-load-u32 q 3))")
+          (vec "pan args velocity order" "4" "(bit-or (shl vx 16) vy)" "(bit-or (shl vy 16) vx)")
+          (vec "pan args phase" "4" "(bit-or (shl vx 16) vy) dy ph)" "(bit-or (shl vx 16) vy) dy 0)")
+          (vec "vel_at u16 velocity" "4" "(return (bit-and r 65535))" "(return r)")
+          (vec "swipe args elapsed ms" "163" "(if (>= dy 32768) (- dy 65536) dy) 120)"
+               "(if (>= dy 32768) (- dy 65536) dy) 121)")
+          (vec "swipe args direction" "163" "(if (>= dx 32768) (- dx 65536) dx) (bit-and sw 255)"
+               "(if (>= dx 32768) (- dx 65536) dx) (bit-and sw 3)")
+          (vec "swipe args signed dx" "163" "(if (>= dx 32768) (- dx 65536) dx)" "dx")
+          (vec "swipe args signed dy" "163" "(if (>= dy 32768) (- dy 65536) dy)" "dy")
+          (vec "gesture_fire tap pop" "163" "((= slot 0) (return 65538))" "((= slot 0) (return 2))")
+          (vec "gesture_fire button tap" "163" "((= slot 9) (return 2))" "((= slot 9) (return 65538))")
+          (vec "gesture_fire slot bound" "162" "(< slot 0) (> slot 10)" "(< slot 0) (> slot 11)")
+          (vec "args4 fourth word" "2" "(ptr-put-u32! q 3 (bit-and a4 4294967295))"
+               "(ptr-put-u32! q 3 (bit-and a2 4294967295))")
+          (vec "chrome_frame glass pill radius" "88" "(ptr-put-f64! io 4 (ptr-load-f64 io 6))"
+               "(ptr-put-f64! io 4 (ptr-load-f64 io 5))")
+          (vec "chrome_frame glass pill role" "88" "      ((= id 4)\n       (ptr-put-f64! io 4"
+               "      ((= id 5)\n       (ptr-put-f64! io 4")
+          (vec "chrome_frame glass pill code" "88" "(ptr-load-f64 io 6))\n       (return 4))"
+               "(ptr-load-f64 io 6))\n       (return 3))")
+          (vec "chrome_frame capsule radius cap" "88" "(if (= (f64-lt 26.0 r) 1) 26.0 r)" "r")))
+
+  ;; Wave 13N host-model mutants of the parity driver source, appended to uikit-host-mutant-specs.
+  (def uikit-w13n-host-mutants () -> (list (vec str))
+    (list (vec "blur rounds the glass pill" "311" "  if (cf >= 3) {\n" "  if (cf == 3) {\n")
+          (vec "blur keeps the glass pill border" "311" "  if (cf == 3) {\n    o->border"
+               "  if (cf >= 3) {\n    o->border")
+          (vec "blur capsule radius" "311" "    o->radius = io[4];\n" "    o->radius = io[6];\n")
+          (vec "blur frame after the leaf" "311" "  memcpy(o->frame, io, sizeof(o->frame));\n"
+               "  memcpy(o->frame, b, sizeof(o->frame));\n")
+          (vec "AML_* list state order" "312" "AML_INC, AML_GEN, AML_JUMP, AML_WIN_JUMP"
+               "AML_INC, AML_GEN, AML_WIN_JUMP, AML_JUMP")
+          (vec "AML_* parked slot" "312" "enum { AML_PARKED, AML_BASE," "enum { AML_BASE, AML_PARKED,")
+          (vec "AMG_* recognizer slot count" "313" "AMG_SLOTS = 9" "AMG_SLOTS = 8")
+          (vec "AMG_* button slot" "313" "AMG_BUTTON = 9" "AMG_BUTTON = 8")
+          (vec "AMG_* refresh slot" "313" "AMG_REFRESH = 10" "AMG_REFRESH = 9")))
+
+  ;; C11 gesture wire program over the real am_ios_reconciler.c (am_app_step replaced by a byte recorder): for every
+  ;; recognizer event, am_ios_host_send_gesture with wire_args must send exactly the AMEV bytes and return code of the
+  ;; removed touchFired switch, and refuse any other event kind, NULL args, stale epochs / handlers and a NULL host.
+  (def gesture-wire-c () -> str
+    (cat
+      "#define am_app_step wire_step\n"
+      "#include \"am_ios_reconciler.c\"\n"
+      "#undef am_app_step\n"
+      "#include \"AMUIKitMockRuntime.h\"\n"
+      "#include <stdio.h>\n#include <string.h>\n"
+      "#define WCHK(c, k) \\\n"
+      "  do { \\\n"
+      "    if (!(c)) { \\\n"
+      "      printf(\"UIKIT PARITY FAIL %d\\n\", (k)); \\\n"
+      "      return (k) & 255; \\\n"
+      "    } \\\n"
+      "  } while (0)\n"
+      (uikit-wire-args-c)
+      "static uint8_t g_ev[128];\n"
+      "static size_t g_len;\n"
+      "int wire_step(AmApp *app, const uint8_t *b, size_t n, AmPatchEnvelope *p, AmMeasureEnvelope *m) {\n"
+      "  (void)app;\n  (void)p;\n  (void)m;\n"
+      "  g_len = n <= sizeof(g_ev) ? n : 0U;\n"
+      "  memcpy(g_ev, b, g_len);\n"
+      "  return AM_ERR_STALE;\n"
+      "}\n"
+      "typedef struct {\n  int32_t a, b, c;\n  int16_t vx, vy;\n  uint32_t ph;\n} WireIn;\n"
+      "/* The removed touchFired switch over the old leaf payload. */\n"
+      "static int old_send(AmIosHost *h, uint32_t ev, uint32_t id, uint32_t hd, uint32_t ep, const WireIn *w) {\n"
+      "  switch (ev) {\n"
+      "  case AM_EV_TAP: return am_ios_host_send_tap(h, id, hd, ep, 0);\n"
+      "  case AM_EV_DOUBLE_TAP: return am_ios_host_send_double_tap(h, id, hd, ep, w->a, w->b, 0);\n"
+      "  case AM_EV_PINCH: return am_ios_host_send_pinch(h, id, hd, ep, w->c, w->a, w->b, w->ph, 0);\n"
+      "  case AM_EV_PAN: return am_ios_host_send_pan(h, id, hd, ep, w->a, w->b, w->vx, w->vy, w->ph, 0);\n"
+      "  case AM_EV_LONG_PRESS: return am_ios_host_send_long_press(h, id, hd, ep, 0);\n"
+      "  case AM_EV_SWIPE: return am_ios_host_send_swipe(h, id, hd, ep, w->a, (uint32_t)w->c, w->b, 120, 0);\n"
+      "  case AM_EV_REFRESH: return am_ios_host_send_refresh(h, id, hd, ep, w->a, 0);\n"
+      "  default: return AM_ERR_INVALID;\n"
+      "  }\n"
+      "}\n"
+      "static uint32_t wrnd(void) {\n"
+      "  static uint64_t s = UINT64_C(0x9E3779B97F4A7C15);\n"
+      "  s ^= s << 13;\n  s ^= s >> 7;\n  s ^= s << 17;\n"
+      "  return (uint32_t)(s >> 16);\n"
+      "}\n"
+      "static int wire_run(AmIosHost *h) {\n"
+      "  int64_t sent = 0;\n"
+      "  for (int it = 0; it < 60000; it++) {\n"
+      "    uint32_t ev = (uint32_t)it % 21U, id = 1U + wrnd() % 4U, hd = 100U + ev, ep = 7U;\n"
+      "    WireIn w = {(int32_t)wrnd(), (int32_t)wrnd(), (int32_t)wrnd(), (int16_t)wrnd(), (int16_t)wrnd(), wrnd() % "
+      "4U};\n"
+      "    int32_t a[4];\n"
+      "    uint8_t want[128];\n"
+      "    hd += wrnd() % 16U == 0U;\n"
+      "    ep += wrnd() % 16U == 0U;\n"
+      "    wire_args((int64_t)ev, w.a, w.b, w.c, w.vx, w.vy, w.ph, a);\n"
+      "    g_len = 0U;\n"
+      "    int r = old_send(h, ev, id, hd, ep, &w);\n"
+      "    size_t n = g_len;\n"
+      "    memcpy(want, g_ev, n);\n"
+      "    g_len = 0U;\n"
+      "    WCHK(am_ios_host_send_gesture(h, (uint8_t)ev, id, hd, ep, a, 0) == r, 320);\n"
+      "    WCHK(g_len == n && memcmp(g_ev, want, n) == 0, 321);\n"
+      "    sent += n != 0U;\n"
+      "  }\n"
+      "  WCHK(sent > 10000, 322);\n"
+      "  g_len = 0U;\n"
+      "  const int32_t z[4] = {2, 0, 0, 0};\n"
+      "  WCHK(am_ios_host_send_gesture(h, AM_EV_TAP, 1, 102, 7, NULL, 0) == AM_ERR_INVALID, 323);\n"
+      "  WCHK(am_ios_host_send_gesture(NULL, AM_EV_TAP, 1, 102, 7, z, 0) == AM_ERR_INVALID, 323);\n"
+      "  for (uint32_t ev = 19; ev < 256U; ev++)\n"
+      "    WCHK(am_ios_host_send_gesture(h, (uint8_t)ev, 1, 0, 7, z, 0) == AM_ERR_INVALID, 324);\n"
+      "  WCHK(am_ios_host_send_gesture(h, AM_EV_SCROLL, 2, 106, 7, z, 0) == AM_ERR_INVALID && g_len == 0U, 325);\n"
+      "  return 0;\n"
+      "}\n"
+      "int main(void) {\n"
+      "  AmMockUIKit *m = (AmMockUIKit *)calloc(1, sizeof(*m));\n"
+      "  WCHK(m != NULL, 326);\n"
+      "  am_mock_uikit_init(m);\n"
+      "  AMUIKitOps o = am_mock_uikit_ops();\n"
+      "  AmIosHost *h = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, 0U, &o, m, &AM_SLAB_COMPACT);\n"
+      "  WCHK(h != NULL, 326);\n"
+      "  const uint8_t kind[4] = {AM_VIEW_BUTTON, AM_VIEW_SCROLL_VIEW, AM_VIEW_LAZY_LIST, AM_VIEW_IMAGE};\n"
+      "  for (uint32_t id = 1; id <= 4; id++) {\n"
+      "    WCHK(tree_create(&h->live, id, kind[id - 1U], id) == AM_OK, 326);\n"
+      "    for (uint32_t ev = 0; ev < IOS_EVENT_SLOTS; ev++)\n"
+      "      node_local(&h->live, id)->handlers[ev] = 100U + ev;\n"
+      "  }\n"
+      "  h->committed_view_epoch = 7U;\n"
+      "  h->committed_frame_seq = 3U;\n"
+      "  int r = wire_run(h);\n"
+      "  am_ios_host_destroy(h);\n"
+      "  free(m);\n"
+      "  if (r == 0)\n"
+      "    printf(\"[PASS] gesture wire parity\\n\");\n"
+      "  return r;\n"
+      "}\n"))
+
+  ;; am_ios_reconciler_events.h mutants of am_ios_host_send_gesture (label, killing check id, old, new).
+  (def gesture-wire-mutants () -> (list (vec str))
+    (list (vec "send_gesture a1 / a2 order" "321" "a[0], a[1], a[2], a[3]);" "a[0], a[2], a[1], a[3]);")
+          (vec "send_gesture a4" "321" "a[0], a[1], a[2], a[3]);" "a[0], a[1], a[2], 0);")
+          (vec "send_gesture refresh admitted" "320" "1U << AM_EV_REFRESH |" "0U |")
+          (vec "send_gesture double tap admitted" "320" " | 1U << AM_EV_DOUBLE_TAP;" ";")
+          (vec "send_gesture scroll refused" "320" "const uint32_t evs = 1U << AM_EV_TAP |"
+               "const uint32_t evs = 1U << AM_EV_SCROLL | 1U << AM_EV_TAP |")
+          (vec "send_gesture event bound" "324" "ev > AM_EV_KIND_MAX_UI || !((evs >> ev) & 1U)"
+               "!((evs >> (ev & 31)) & 1U)")))
+
+  ;; Compile the gesture wire program against the reconciler sources in `ios-inc` and run it raw.
+  (def gesture-wire-run ((cc str) (wd str) (tag str) (flags (list str)) (ios-inc (list str)) (objs (list str)))
+                        -> (list any) (!fs !exec)
+    (let* ((exe (sh/path-join wd (cat "gesture_wire_" tag)))
+           (cr (sh/exec-cmd (cons cc (append flags (append ios-inc
+                                                           (cons (sh/path-join wd "gesture_wire.c")
+                                                                 (append objs (list "-lpthread" "-lm" "-o" exe))))))
+                            "")))
+      (if (= (at cr 0) 0) (mutant-run-raw (list exe)) (list 0 "" (at cr 2)))))
+
+  ;; Run each gesture-wire-mutants rewrite of events.h `ev` (beside a copy of am_ios_reconciler.c, which includes it
+  ;; from its own directory); returns the number of surviving, unbuildable or misattributed mutants.
+  (def gesture-wire-mutant-loop ((cc str) (wd str) (inc (list str)) (objs (list str)) (rec str) (ev str)
+                                 (xs (list (vec str))) (i i64) (bad i64)) -> i64 (!io !fs !exec)
+    (if (null xs) bad
+      (let* ((sp (car xs))
+             (old (at sp 2))
+             (dir (sh/path-join wd (cat "gesture_wire_mut_" (str i))))
+             (id (or (s/parse-pos-int (at sp 1)) -1))
+             (a (s/index-of ev old))
+             (once (and (>= a 0) (= a (s/last-index-of ev old))))
+             (_d (sh/mkdir-p dir))
+             (_r (write-file (sh/path-join dir "am_ios_reconciler.c") rec))
+             (_e (write-file (sh/path-join dir "am_ios_reconciler_events.h") (s/replace-all ev old (at sp 3))))
+             (rr (gesture-wire-run cc wd (cat "m" (str i)) (list "-std=c11" "-O1" "-w") (cons (cat "-I" dir) inc) objs))
+             (ok (and once (mutant-killed-p (at rr 0) (at rr 1) (at rr 2) id))))
+        (if ok
+          (print (cat "[OK] test_ios_leaf_s gesture wire mutant killed: " (at sp 0) " (UIKIT PARITY FAIL "
+                      (str id) ")"))
+          (print-err (cat "[FAIL] gesture wire mutant survived, failed to build or missed " (str id) ": " (at sp 0)
+                          " (exit " (str (at rr 0)) ", stdout " (at rr 1) ")\n" (at rr 2))))
+        (gesture-wire-mutant-loop cc wd inc objs rec ev (cdr xs) (+ i 1) (if ok bad (+ bad 1))))))
+
+  ;; Gesture wire parity: build the core + mock objects once (`cc -r`), run the program (under ASan/UBSan when `san`),
+  ;; then its am_ios_host_send_gesture mutants; 0 ok, -1 fail.
+  (def gesture-wire-check ((cc str) (root str) (wd str) (srcs (list str)) (leaves (list str)) (san bool))
+                          -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ios (sh/path-join root "ext/touch/ios"))
+           (inc (list (cat "-I" ios) (cat "-I" (sh/path-join root "ext/touch/core"))))
+           (core (sh/path-join wd "gesture_wire_core.o"))
+           (cr (sh/exec-cmd (cons cc (append (list "-std=c11" "-O2" "-r" "-nostdlib")
+                                             (append inc (append srcs (list "-o" core))))) ""))
+           (objs (cons core leaves))
+           (_w (write-file (sh/path-join wd "gesture_wire.c") (gesture-wire-c)))
+           (fl (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror")
+                       (if san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") nil)))
+           (rr (if (= (at cr 0) 0) (gesture-wire-run cc wd "ok" fl inc objs) (list 1 "" (at cr 2)))))
+      (cond
+        ((not (and (= (at rr 0) 0) (equal (at rr 1) "[PASS] gesture wire parity\n")))
+         (progn (print-err (cat "[FAIL] gesture wire parity (exit " (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) -1))
+        ((not (= 0 (gesture-wire-mutant-loop cc wd inc objs (read-file (sh/path-join ios "am_ios_reconciler.c"))
+                                             (read-file (sh/path-join ios "am_ios_reconciler_events.h"))
+                                             (gesture-wire-mutants) 0 0)))
+         -1)
+        (t (progn (print (cat "[OK] test_ios_leaf_s gesture wire parity: am_ios_host_send_gesture == the removed"
+                              " touchFired sends (7 events)" (if san " [ASan+UBSan]" "")))
+                  0)))))
+
+  ;; C11 source for AMUIKitMockRuntime parity on the shared `am_ios_s_index_*` / `am_ios_s_children_op` leaves.
+  (def mock-c-src () -> str
+    (cat
+      "#include <pthread.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include \"AMUIKitMockRuntime.h\"\n"
+      "#define MCHK(c, k) do { if (!(c)) { fprintf(stderr, \"MOCK FAIL %d\\n\", (k)); return (k); } } while (0)\n"
+      "#define OK_(x) ((x) == AM_OK)\n#define BAD(x) ((x) == AM_ERR_INVALID)\n"
+      "#define F(id) am_mock_uikit_find(m, (id))\n"
+      "static int kids(const AmMockUIKit *m, uint32_t p, uint32_t n, uint32_t a, uint32_t b, uint32_t c) {\n"
+      "  const AmMockView *v = F(p); uint32_t w[3] = {a, b, c};\n"
+      "  if (!v || v->child_count != n) return 0;\n"
+      "  for (uint32_t i = 0; i < n; ++i) if (v->children[i] != w[i] || F(w[i])->parent_id != p) return 0;\n"
+      "  return 1;\n}\n"
+      (mock-null-host-c)
+      "int main(void) {\n"
+      "  AmMockUIKit *m = (AmMockUIKit *)calloc(1, sizeof(*m)); MCHK(m != NULL, 1); am_mock_uikit_init(m);\n"
+      "  AMUIKitOps o = am_mock_uikit_ops();\n"
+      "  int nh = null_host(m, &o);\n"
+      "  MCHK(nh == 0, nh);\n"
+      "  for (uint32_t id = 1; id <= 4; ++id) MCHK(OK_(o.create_view(m, id, id == 1 ? AM_VIEW_VSTACK : AM_VIEW_TEXT)), "
+      "2);\n"
+      "  MCHK(BAD(o.create_view(m, 3, AM_VIEW_TEXT)) && BAD(o.create_view(m, 0, AM_VIEW_TEXT)), 3);\n"
+      "  MCHK(OK_(o.insert_child(m, 1, 2, 0)) && OK_(o.insert_child(m, 1, 3, 1)) && OK_(o.insert_child(m, 1, 4, 0)), "
+      "4);\n"
+      "  MCHK(kids(m, 1, 3, 4, 2, 3), 5);\n"
+      "  MCHK(BAD(o.insert_child(m, 1, 4, 0)) && BAD(o.insert_child(m, 9, 4, 0)), 6);\n"
+      "  MCHK(OK_(o.create_view(m, 5, AM_VIEW_TEXT)) && BAD(o.insert_child(m, 1, 5, 4)), 7);\n"
+      "  MCHK(BAD(o.insert_child(m, 1, 5, UINT32_MAX)) && F(5)->parent_id == 0, 8);\n"
+      "  MCHK(OK_(o.move_child(m, 1, 4, 2)) && kids(m, 1, 3, 2, 3, 4), 9);\n"
+      "  MCHK(OK_(o.move_child(m, 1, 4, 0)) && kids(m, 1, 3, 4, 2, 3), 10);\n"
+      "  MCHK(OK_(o.move_child(m, 1, 2, 1)) && kids(m, 1, 3, 4, 2, 3), 11);\n"
+      "  MCHK(BAD(o.move_child(m, 1, 4, 3)) && BAD(o.move_child(m, 1, 5, 0)), 12);\n"
+      "  MCHK(OK_(o.remove_child(m, 1, 2)) && kids(m, 1, 2, 4, 3, 0) && F(2)->parent_id == 0, 13);\n"
+      "  MCHK(BAD(o.remove_child(m, 1, 2)) && BAD(o.remove_child(m, 1, 5)), 14);\n"
+      "  MCHK(BAD(o.destroy_view(m, 4)) && OK_(o.destroy_view(m, 2)) && !F(2), 15);\n"
+      "  MCHK(OK_(o.create_view(m, 2, AM_VIEW_TEXT)) && F(2) != NULL, 16);\n"
+      "  /* AM_MOCK_MAX_CHILDREN cap, then index churn across all AM_MOCK_MAX_VIEWS slots (backward-shift erase). */\n"
+      "  for (uint32_t k = 0; k < AM_MOCK_MAX_CHILDREN - 2U; ++k) {\n"
+      "    MCHK(OK_(o.create_view(m, 100U + k, AM_VIEW_TEXT)), 17);\n"
+      "    MCHK(OK_(o.insert_child(m, 1, 100U + k, 2U + k)), 17);\n"
+      "  }\n"
+      "  MCHK(F(1)->child_count == AM_MOCK_MAX_CHILDREN && BAD(o.insert_child(m, 1, 5, 0)), 18);\n"
+      "  MCHK(F(1)->children[AM_MOCK_MAX_CHILDREN - 1U] == 100U + AM_MOCK_MAX_CHILDREN - 3U, 19);\n"
+      "  uint32_t next = 5000U;\n"
+      "  while (m->live_count < AM_MOCK_MAX_VIEWS) MCHK(OK_(o.create_view(m, next++, AM_VIEW_TEXT)), 20);\n"
+      "  MCHK(o.create_view(m, next, AM_VIEW_TEXT) == AM_ERR_OOM, 21);\n"
+      "  for (uint32_t id = 5000U; id < next; id += 2U) MCHK(OK_(o.destroy_view(m, id)), 22);\n"
+      "  for (uint32_t id = 5001U; id < next; id += 2U) MCHK(F(id) && F(id)->node_id == id, 23);\n"
+      "  for (uint32_t id = 5000U; id < next; id += 2U) MCHK(!F(id), 24);\n"
+      "  for (uint32_t k = 0; k < AM_MOCK_MAX_CHILDREN - 2U; ++k) MCHK(F(100U + k)->parent_id == 1U, 25);\n"
+      "  MCHK(OK_(o.reset_all(m)) && !F(1) && !F(5001) && m->live_count == 0, 26);\n"
+      "  MCHK(OK_(o.create_view(m, 7, AM_VIEW_TEXT)) && F(7)->node_id == 7, 27);\n"
+      "  free(m); printf(\"[OK] test_ios_leaf_s (AMUIKitMockRuntime index + child-array leaf parity)\\n\");\n"
+      "  return 0;\n}\n"))
+
+  ;; Wave 11Q / 12A / 12M / 12Q / 12R / 12T / 13A / 13E mutants (one rewrite per migrated decision of
+  ;; am_uikit_leaf_s.aln): label, the exact parity check id that must kill it, old and new source text. Each must still
+  ;; compile yet fail parity with exactly that id.
+  (def uikit-mutant-specs () -> (list (vec str))
+    (list (vec "gesture_bind long-press movement" "160" "(ptr-put-f64! out 2 8.0)" "(ptr-put-f64! out 2 9.0)")
+          (vec "gesture_fire pan cancel velocity" "4"
+               "(or (= ph 0) (= ph 3))" "(or (= ph 0) (= ph 2))")
+          (vec "gesture_fire long-press Began gate" "163" "(return (if (= state 1) 3 0))"
+               "(return (if (= state 2) 3 0))")
+          (vec "gesture_fire refresh pull" "163" "(if (= slot 10) 1024 0)" "(if (= slot 10) 1023 0)")
+          (vec "list_state window jump" "184" "(!= (ptr-load-i64 st 7) jump)" "(!= (ptr-load-i64 st 6) jump)")
+          (vec "z_place before tie" "193" "(>= z (ptr-load-i64 zp 1))" "(> z (ptr-load-i64 zp 1))")
+          (vec "text_state local edit order" "168" "(> pend (ptr-load-u32 ts 0))" "(>= pend (ptr-load-u32 ts 0))")
+          (vec "photo_next key prefix" "172" "(put! out 5 95)" "(put! out 5 45)")
+          (vec "sf_symbol '=' row separator" "202" "(= (at AM_SF_TAB (+ i n)) 61)" "(!= (at AM_SF_TAB (+ i n)) 10)")
+          (vec "sf_symbol burst size" "200" "(pt i64 (if (= burst 1) 68 20))" "(pt i64 (if (= burst 1) 68 21))")
+          (vec "sf_symbol .fill Semibold" "200" "(wt i64 (+ 5 fill))" "(wt i64 (+ 5 0))")
+          (vec "sf_symbol 247 B symbol cap" "206" "(> sl 247)" "(> sl 248)")
+          (vec "nav_anim parallax" "211" "(f64* (f64-neg width) 0.24)" "(f64* (f64-neg width) 0.25)")
+          (vec "nav_anim tx 2 pop pre-shift" "211" "(if (= tx 2) 16 0)" "(if (= tx 3) 16 0)")
+          (vec "nav_anim pop damping" "211" "((= pop 1) 0.94)" "((= pop 1) 0.93)")
+          (vec "pres_layout nav bar centered title" "81" "(bit-or (shl 2 8) (shl 1 24))"
+               "(bit-or (shl 2 8) (shl 0 24))")
+          (vec "pres_layout nav bar zeroed spec" "81" "(ptr-put-f64! io k 0.0)" "(ptr-put-f64! io k 1.0)")
+          (vec "prop_state nav transition default" "141" "((= i 21) 2)" "((= i 21) 0)")
+          (vec "list_window phys surface" "222" "(* 2 (/ 536870912 scale))" "(* 2 (/ 536870911 scale))")
+          (vec "list_window covered window end" "226" "(<= ne we)" "(< ne we)")
+          (vec "list_window parked bit" "221" "(shl (bit-and fl 1) 1)" "(shl (bit-and fl 1) 2)")
+          (vec "list_window i32 item height" "221" "(* n (if (>= ih 2147483648) (- ih 4294967296) ih))" "(* n ih)")
+          (vec "frame_geom presented Q4 shift" "231" "(f64/ (i64->f64 top) 16.0)" "(f64/ (i64->f64 top) 8.0)")
+          (vec "frame_geom standardized max" "231" "(if (= (f64-lt w 0.0) 1) x (f64+ x w))" "(f64+ x w)")
+          (vec "xform degrees to radians" "236" "(f64/ 3.141592653589793 180.0)" "(f64/ 3.141592653589793 181.0)")
+          (vec "prop_state op 4 hero drops both" "241" "((= p 4) 144)" "((= p 4) 128)")
+          (vec "anim_dt_us last timestamp" "7" "(ptr-put-f64! last 0 ts)" "(ptr-put-f64! last 0 l)")
+          (vec "scroll_sample u32 epoch" "114" "(e i64 (bit-and ep 4294967295))" "(e i64 ep)")
+          (vec "view_slot tint non-icon image" "251" "((= mode 2) 5)" "((= mode 1) 5)")
+          (vec "view_slot button title" "250" "((= k 5) (return 1))" "((= k 5) (return 2))")
+          (vec "view_slot text field font" "253" "(if (or (= mode 0) (= mode 3)) 3 0)" "(if (= mode 0) 3 0)")
+          (vec "view_slot bad mode" "254" "(> mode 3)" "(> mode 4)")
+          (vec "amef_next record count" "38" "(ptr-put-i64! cur 5 (- (ptr-load-i64 cur 5) 1))"
+               "(ptr-put-i64! cur 5 (- (ptr-load-i64 cur 5) 0))")
+          (vec "amef_next header epoch" "37" "(call-leaf am_uikit_rd_u32 b 8)" "(call-leaf am_uikit_rd_u32 b 4)")
+          (vec "pres_plan rebuild animates the last entry" "260" "(and (= i (- depth 1)) (> depth old_n))"
+               "(> depth old_n)")
+          (vec "pres_plan rebuild animates deeper stacks" "260" "(> depth old_n)" "(>= depth old_n)")
+          (vec "pres_plan native sheet route" "260" "(if (= (bit-and flags 2) 0) 3 2)"
+               "(if (= (bit-and flags 2) 0) 2 2)")
+          (vec "pres_plan alert card route" "260" "((= k 3) 3)" "((= k 3) 2)")
+          (vec "pres_plan pop keeps the prefix" "260" "((= np 2) depth)" "((= np 2) 0)")
+          (vec "pres_plan push animates every entry" "260" "(or (= np 1) (and" "(or (= np 3) (and")
+          (vec "pres_plan native sheets force a rebuild" "260" "old_n 8) (bit-and flags 4))"
+               "old_n 8) (bit-and flags 0))")
+          (vec "pres_plan rebuild resets the root" "260" "(t 1024)" "(t 0)")
+          (vec "pres_plan routes only keep..depth" "261" "(i i64 keep))" "(i i64 0))")
+          (vec "pres_plan depth cap" "262" "(> depth 8)" "(> depth 9)")
+          (vec "pres_plan 8 tracked screen ids" "263" "(if (< old_n 8) old_n 8)" "(if (< old_n 9) old_n 9)")
+          (vec "img_src keeps only an icon's empty URI" "270" "(if (= (bit-and flags 2) 0) 4 0)"
+               "(if (= (bit-and flags 2) 0) 0 0)")
+          (vec "img_src invalid URI placeholder" "270" "((= (bit-and flags 4) 0) 4)" "((= (bit-and flags 4) 0) 5)")
+          (vec "img_src bundle key offset" "270" "(bit-or 3 (shl 9 8))" "(bit-or 3 (shl 8 8))")
+          (vec "img_src empty bundle key placeholder" "273" "(if (> n 9) (bit-or" "(if (> n 8) (bit-or")
+          (vec "img_src bundle:// slash" "270" "(= (at s 8) 47)" "(= (at s 8) 46)")
+          (vec "img_src https:// prefix" "270" "s 3400000511170344040 8)" "s 3400000511170344041 8)")
+          (vec "img_src icon: prefix length" "270" "s 250960896873 5)" "s 250960896873 4)")
+          (vec "img_src icon aspect fit" "270" "(bit-or (shl 1 4) (shl 5 8))" "(bit-or (shl 2 4) (shl 5 8))")
+          (vec "img_src photo aspect fill default" "270" "(if (= (bit-and flags 8) 0) 2 (call-leaf"
+               "(if (= (bit-and flags 8) 0) 1 (call-leaf")
+          (vec "img_src empty asset id placeholder" "270" "(if (= n 0) 12 10)" "(if (= n 0) 10 10)")
+          (vec "img_src committed fit mapping" "270" "(call-leaf am_uikit_s_ui_enum 1 fit)"
+               "(call-leaf am_uikit_s_ui_enum 0 fit)")
+          (vec "img_src flags bound" "272" "(> flags 15)" "(> flags 16)")
+          (vec "img_src length bound" "272" "(> n 65535)" "(> n 65536)")
+          (vec "img_src NULL guard" "272" "(and (> n 0) (slice-null? s))" "(and (> n 1) (slice-null? s))")
+          (vec "pfx little-endian packing" "270" "(bit-or v (shl (at s i) (shl i 3)))"
+               "(bit-or v (shl (at s i) (shl i 2)))")
+          (vec "pfx short string" "270" "(if (< (len s) k) (return 0))" "(if (< (len s) k) (return 1))")
+          (vec "prop_route bg owned by the role" "280" "(return (if (= (bit-and cb 256) 0) 1 0))" "(return 1)")
+          (vec "prop_route chrome:root dark luma" "280" "(bit-or 513 (shl dk 8))" "(bit-or 513 (shl dk 9))")
+          (vec "prop_route radius off chrome:tab_active" "280" "(if (= rid 5) 1 257)" "(if (= rid 6) 1 257)")
+          (vec "prop_route radius chrome sync" "280" "(= (bit-and fl 128) 0)) 512 0)" "(= (bit-and fl 128) 1)) 512 0)")
+          (vec "prop_route border owned by the role" "280" "(if (= (bit-and cb 512) 0) 1 0)"
+               "(if (= (bit-and cb 1024) 0) 1 0)")
+          (vec "prop_route checked suppresses callbacks" "280" "(bit-or 1025 b)" "(bit-or 1 b)")
+          (vec "prop_route field enabled needs its handler" "280" "(if (= (bit-and fl 64) 0) 0 b)" "b")
+          (vec "prop_route UIControl kinds" "280" "(or (= kind 5) (= kind 10))" "(= kind 5)")
+          (vec "prop_route clip AMC_NO_CLIP" "280" "(if (= (bit-and cb 2048) 0) b 0)" "b")
+          (vec "prop_route max lines label only" "280" "((= p 14) (return (if (= kind 4) 1 0)))"
+               "((= p 14) (return (if (= kind 5) 1 0)))")
+          (vec "prop_route align text field variant" "280" "(if (= kind 6) 513 1)" "(if (= kind 6) 1 1)")
+          (vec "prop_route align enum" "280" "(call-leaf am_uikit_s_ui_enum 0 x)" "(call-leaf am_uikit_s_ui_enum 1 x)")
+          (vec "prop_route content height suppresses callbacks" "280" "(if (= kind 8) 1025 0)" "(if (= kind 8) 1 0)")
+          (vec "prop_route icon keeps its fit" "280" "(= (bit-and fl 32) 0)" "(= (bit-and fl 32) 32)")
+          (vec "prop_route repeat gate" "280" "(and (= ps 2) (= (bit-and fl 16) 0))"
+               "(and (= ps 3) (= (bit-and fl 16) 0))")
+          (vec "prop_route refreshing value" "280" "((= p 20) (return (bit-or 1 b)))" "((= p 20) (return 1))")
+          (vec "prop_route form props text field only" "280" "(and (<= p 32) (= kind 6))" "(<= p 32)")
+          (vec "prop_route fl bound" "282" "(> fl 511)" "(> fl 512)")
+          (vec "prop_route props without a UIKit target" "282" "(and (>= p 27) (<= p 29))" "(and (>= p 28) (<= p 29))")
+          (vec "tf_route focused value" "286" "(if (!= x 0) 257 1)" "(if (!= x 0) 1 1)")
+          (vec "tf_route input type secure / no auto bits" "280" "(bit-and e 768)" "(bit-and e 256)")
+          (vec "tf_route return key enum" "280" "(return (bit-or 1 (shl e 16)))" "(return (bit-or 1 (shl e 17)))")
+          (vec "tf_route enum selector" "280" "(call-leaf am_uikit_s_ui_enum (- p 28) x)"
+               "(call-leaf am_uikit_s_ui_enum (- p 27) x)")
+          (vec "node_index hash multiplier" "290" "(* k1 2146121005)" "(* k1 2146121004)")
+          (vec "node_index hash fold" "290" "(bit-xor k2 (shr k2 15))" "(bit-xor k2 (shr k2 14))")
+          (vec "node_index probe stops at an empty bucket" "290" "(if (or (= k 0) (= k key)) (return i))"
+               "(if (= k key) (return i))")
+          (vec "node_index shift home test" "290" "(< (bit-and (- hole h) mask) (bit-and (- i h) mask))"
+               "(> (bit-and (- hole h) mask) (bit-and (- i h) mask))")
+          (vec "node_index chain end clears the hole" "290" "(ptr-put-u32! e (shl hole 2) 0)"
+               "(ptr-put-u32! e (shl hole 2) 1)")
+          (vec "node_index shift moves the key" "290" "(ptr-put-u32! e (shl hole 2) k)"
+               "(ptr-put-u32! e (shl hole 2) 0)")
+          (vec "node_index probe op" "290" "(and (= op 0) (>= a 1)" "(and (= op 2) (>= a 1)")
+          (vec "node_index power-of-2 cap" "291" "(< cap 1) (> cap 2147483648) (!= (bit-and cap (- cap 1)) 0)"
+               "(< cap 1) (> cap 2147483648)")
+          (vec "node_index key range" "291" "(<= a 4294967295)" "(<= a 4294967296)")
+          (vec "node_index hole range" "291" "(< a cap)" "(<= a cap)")
+          (vec "tint_step tinted node keeps its colors" "293" "((= (bit-and nf 3) 3) (return 8))"
+               "((= (bit-and nf 3) 3) (return 0))")
+          (vec "tint_step restore stops at a button kind" "293" "(bit-or 4 (bit-and nf 8))" "(bit-or 4 0)")
+          (vec "tint_step button title stops" "293" "((= cls 1) (return 9))" "((= cls 1) (return 1))")
+          (vec "tint_step non-icon image keeps its tint" "293" "(!= (bit-and nf 4) 0))) (return 2))"
+               "(= (bit-and nf 4) 0))) (return 2))")
+          (vec "tint_step label text" "293" "((= cls 3) (return 3))" "((= cls 3) (return 2))")
+          (vec "tint_step class bound" "293" "(> cls 3)" "(> cls 4)")
+          (vec "tint_step node bit required" "293" "(and (> nf 0) (= (bit-and nf 1) 0))"
+               "(and (> nf 0) (= (bit-and nf 1) 2))")
+          (vec "delta_cap doubles the delta" "294" "(* delta 2)" "(* delta 3)")
+          (vec "delta_cap patch room" "294" "(+ (+ base (* delta 2)) 4096)" "(+ (+ base (* delta 2)) 4095)")
+          (vec "delta_cap caps at mx" "294" "(if (> c mx) mx c)" "(if (> c mx) c c)")
+          (vec "delta_cap empty base" "294" "(< base 1)" "(< base 0)")
+          (vec "delta_cap delta bound" "294" "(> delta mx)" "(> delta (+ mx 1))")
+          (vec "delta_cap mx bound" "294" "(> mx 1099511627776)" "(> mx 1099511627777)")))
+
+  ;; Wave 12T AMUIKitHost.m ui_str (b, bl) mutants: rewrites of the uikit-img-bytes-c lines, which the parity driver
+  ;; compiles verbatim (sf-header-scan pins them in AMUIKitHost.m), then Wave 13A rewrites of the driver's focus model
+  ;; and t_w13a coverage draws, then Wave 13E rewrites of the pinned node map / delta cap lines and the walker, guard,
+  ;; scroll snap, refresh bind and clear tint models: label, killing check id, old and new text.
+  (def uikit-host-mutant-specs () -> (list (vec str))
+    (list (vec "ui_str skips the leading BOM" "270" "const uint8_t *b = bom ? s + 3 : s;" "const uint8_t *b = s;")
+          (vec "ui_str BOM byte" "270" "s[2] == 0xBF ? 3 : 0;" "s[2] == 0xBE ? 3 : 0;")
+          (vec "ui_str length after the BOM" "270" "(uint16_t)(z - bom) : 0;" "(uint16_t)z : 0;")
+          (vec "ui_str invalid UTF-8 routes as @\"\"" "270" "uint16_t bl = x.length ? (uint16_t)(z - bom) : 0;"
+               "uint16_t bl = (uint16_t)(z - bom);")
+          (vec "focusIfDesired re-checks the window after become" "286" "  } else if (direct) {\n"
+               "  }\n  if (direct && m->desired && !m->window) {\n")
+          (vec "focusIfDesired resigns only on the direct call" "281" "    if (direct && m->first)\n"
+               "    if (m->first)\n")
+          (vec "become callback detaches the window" "286" "  if (op == 32 && m->detach)\n" "  if (op == 32 && !m)\n")
+          (vec "check 281 draws unfocused retries" "281" "a->desired = b->desired = (int)((e >> 3) & 1U);"
+               "a->desired = b->desired = (int)((e >> 3) & 1U) | a->desired;")
+          (vec "role generator inserts at scalar boundaries" "284" "    while (at < n && (s[at] & 0xC0U) == 0x80U)"
+               "    while (at < 0 && (s[at] & 0xC0U) == 0x80U)")
+          (vec "node map get reads bucket 0" "290" "  return i >= 0 ? map->entries[i].value : NULL;\n"
+               "  return i > 0 ? map->entries[i].value : NULL;\n")
+          (vec "node map erase checks the hole key" "290" "  if (hole < 0 || !map->entries[hole].key)\n"
+               "  if (hole < 0)\n")
+          (vec "node map erase pulls the value" "290" "    map->entries[hole].value = map->entries[i].value;\n"
+               "    map->entries[i].value = map->entries[hole].value;\n")
+          (vec "node map erase clears the last hole value" "290" "  map->entries[hole].value = NULL;\n  --map->count;\n"
+               "  --map->count;\n")
+          (vec "walker skips |8 subtrees" "292" "    if (!(st & 8))\n      w13_walk(t, sub, restore);\n"
+               "    if (!(st & 0))\n      w13_walk(t, sub, restore);\n")
+          (vec "walker button kind flag" "292" "(t->kind[sub] == 5 ? 8 : 0)" "(t->kind[sub] == 4 ? 8 : 0)")
+          (vec "walker restore mode" "292" "am_uikit_s_tint_step(cls, nf, restore ? 1 : 0)"
+               "am_uikit_s_tint_step(cls, nf, 0)")
+          (vec "delta cap reads both lengths" "294" "(int64_t)amdp.length, AM_BC_MAX_BYTES)"
+               "(int64_t)baseAmbc.length, AM_BC_MAX_BYTES)")
+          (vec "delta cap checks the host" "294" "  if (!host || cap < 0)\n" "  if (cap < 0)\n")
+          (vec "recognizer guard swipe class" "295" "((gb >> 8) & 15) <= 5" "((gb >> 8) & 15) <= 4")
+          (vec "snapScroll stops before resizing" "296"
+               (cat "  w13_slog(m, 1, 0.0, 0.0);\n  if (size && !(m->cw == size[0] && m->ch == size[1]))\n"
+                    "    w13_size(m, size[0], size[1]);\n")
+               (cat "  if (size && !(m->cw == size[0] && m->ch == size[1]))\n    w13_size(m, size[0], size[1]);\n"
+                    "  w13_slog(m, 1, 0.0, 0.0);\n"))
+          (vec "snapScroll restores the suppression" "296" "  w13_offset(m, y);\n  m->sup = was;\n"
+               "  w13_offset(m, y);\n  m->sup = 0;\n")
+          (vec "ui_window snaps the committed offset" "296" "w13_snap(m, route == 1 ? y : m->ls[8]"
+               "w13_snap(m, route == 2 ? y : m->ls[8]")
+          (vec "refresh unbind needs no handler" "297" "  } else if (!hd && has) {\n" "  } else if (has) {\n")
+          (vec "clear tint restores only a tinted role" "298" "  else if (tinted)\n    return q | 2;\n"
+               "  else\n    return q | 2;\n")))
+
+  ;; Runs a mutant parity child via raw sys-exec (never sh/exec-cmd, whose norm-rc folds signal deaths into 128 + sig):
+  ;; returns (raw-status stdout stderr) with normal exit >= 0 and signal death -sig < 0.
+  (def mutant-run-raw ((argv (list str))) -> (list any) !exec
+    (let ((ex (sys-exec argv ""))) (list (car ex) (cadr ex) (nth 2 ex))))
+
+  ;; Mutant-kill predicate over the RAW sys-exec status `raw` (normal exit >= 0, signal death -sig < 0): exit status
+  ;; exactly id & 255 (any signal death is rejected even when 128 + sig == id & 255, e.g. SIGPIPE vs 141), exactly one
+  ;; untrimmed "UIKIT PARITY FAIL <id>" stdout line and no "[PASS]" anywhere in stdout/stderr.
+  (def mutant-killed-p ((raw i64) (out str) (err str) (id i64)) -> bool
+    (let ((fails (mutant-fail-lines (s/split-char out "\n") nil)))
+      (and (fx>= raw 0) (fx> id 0) (fx= raw (fxand id 255)) (fx= (len fails) 1)
+           (equal (car fails) (cat "UIKIT PARITY FAIL " (str id)))
+           (not (s/contains out "[PASS]")) (not (s/contains err "[PASS]")))))
+
+  ;; Matcher regression: a child printing "UIKIT PARITY FAIL 141" then dying from SIGPIPE (which sh/exec-cmd folds
+  ;; to 128 + 13 = 141) must be rejected, while a genuine exit(141) is accepted. Pure raw-status table first, then
+  ;; live sh children through mutant-run-raw (the helper uikit-mutant-one uses); returns 0, 1 when the live SIGPIPE
+  ;; arm is skipped (SIGPIPE ignored on entry), -1 on failure.
+  (def mutant-matcher-selftest () -> i64 (!io !exec)
+    (let* ((line "UIKIT PARITY FAIL 141\n")
+           (pure (and (fx= (sh/norm-rc -13) 141) (mutant-killed-p 141 line "" 141)
+                      (not (mutant-killed-p -13 line "" 141))
+                      (not (mutant-killed-p -9 "UIKIT PARITY FAIL 137\n" "" 137))
+                      (not (mutant-killed-p 141 (cat line line) "" 141))
+                      (not (mutant-killed-p 141 line "[PASS] uikit_leaf_s parity" 141))))
+           (sg (mutant-run-raw (list "sh" "-c" "echo 'UIKIT PARITY FAIL 141'; kill -PIPE $$")))
+           (ok (mutant-run-raw (list "sh" "-c" "echo 'UIKIT PARITY FAIL 141'; exit 141")))
+           (sg-raw (at sg 0))
+           (sg-rej (not (mutant-killed-p sg-raw (at sg 1) (at sg 2) 141)))
+           (ok-acc (and (fx= (at ok 0) 141) (mutant-killed-p (at ok 0) (at ok 1) (at ok 2) 141))))
+      (cond
+        ((not (and pure sg-rej ok-acc))
+         (progn (print-err (cat "[FAIL] uikit mutant matcher self-test (pure " (if pure "ok" "bad") ", SIGPIPE raw "
+                                (str sg-raw) (if sg-rej " rejected" " ACCEPTED") ", exit 141 raw " (str (at ok 0))
+                                (if ok-acc " accepted" " rejected") ")"))
+                -1))
+        ((not (fx= sg-raw -13))
+         (progn (print (cat "[SKIP] test_ios_leaf_s uikit mutant matcher live SIGPIPE arm: sh exited " (str sg-raw)
+                            " (SIGPIPE ignored on entry); pure raw-status table and exit(141) arm passed"))
+                1))
+        (t (progn (print (cat "[OK] test_ios_leaf_s uikit mutant matcher: SIGPIPE (raw -13 ~ 141) rejected,"
+                             " exit 141 accepted"))
+                  0)))))
+
+  ;; Untrimmed stdout lines of the mutant driver `ls` mentioning "UIKIT PARITY FAIL", in order (exact match later).
+  (def mutant-fail-lines ((ls (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ls) (reverse acc))
+      ((s/contains (car ls) "UIKIT PARITY FAIL") (mutant-fail-lines (cdr ls) (cons (car ls) acc)))
+      (t (mutant-fail-lines (cdr ls) acc))))
 )

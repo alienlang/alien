@@ -76,10 +76,7 @@ static void animateNav(UIView *host, UIView *v, UIView *underlay, uint8_t tx, CG
     [UIView animateWithDuration:o[6] delay:0 options:UIViewAnimationOptionCurveEaseOut animations:go completion:nil];
     return;
   }
-  UISpringTimingParameters *tp = [[UISpringTimingParameters alloc] initWithDampingRatio:o[7]
-                                                                        initialVelocity:CGVectorMake(0, 0)];
-  UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:o[6] timingParameters:tp];
-  [anim addAnimations:go];
+  UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:o[6] dampingRatio:o[7] animations:go];
   [anim addCompletion:^(UIViewAnimatingPosition pos) {
     (void)pos;
     if (flags & 1) [m removeFromSuperview];
@@ -158,14 +155,10 @@ static void pushCardOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmI
     [overlay layoutIfNeeded];
     overlay.alpha = 0.0;
     card.transform = CGAffineTransformMake(L[8], 0, 0, L[8], 0, L[9]); /* sheet: slide up by H; alert: 1.08x */
-    UISpringTimingParameters *tp = [[UISpringTimingParameters alloc] initWithDampingRatio:L[6]
-                                                                          initialVelocity:CGVectorMake(0, 0)];
-    UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:L[7] timingParameters:tp];
-    [anim addAnimations:^{
+    [[[UIViewPropertyAnimator alloc] initWithDuration:L[7] dampingRatio:L[6] animations:^{
       overlay.alpha = 1.0;
       card.transform = CGAffineTransformIdentity;
-    }];
-    [anim startAnimation];
+    }] startAnimation];
   }
 }
 
@@ -182,21 +175,19 @@ static BOOL presentNativeSheet(AMUIKitViewController *vc, AMUIKitNode *n, uint32
     sc.view.backgroundColor = UIColor.systemBackgroundColor;
     attachPresentedBody(vc, n, sc.view, sc.view.bounds).scrollsToTop = YES; /* unlike overlay cards' bodies */
     UISheetPresentationController *sp = sc.sheetPresentationController;
-    if (sp) {
-      sp.delegate = sc;
-      CGFloat largeH = MAX(120.0, n.layoutFrame.size.height);
-      UISheetPresentationControllerDetent *largeDetent = [UISheetPresentationControllerDetent
-          customDetentWithIdentifier:@"alien.sheet.large"
-                            resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
-                              return MIN(largeH, ctx.maximumDetentValue);
-                            }];
-      UISheetPresentationControllerDetent *medDetent = [UISheetPresentationControllerDetent mediumDetent];
-      int64_t dm = am_uikit_s_ui_enum(6, PS_VAL(n, AM_PROP_SHEET_DETENT)); /* 1 medium | 2 large | 4 select medium */
-      sp.detents = dm == 1 ? @[medDetent] : dm == 2 ? @[largeDetent] : @[medDetent, largeDetent];
-      if (dm & 4)
-        sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
-      sp.prefersGrabberVisible = YES;
-    }
+    sp.delegate = sc;
+    CGFloat largeH = MAX(120.0, n.layoutFrame.size.height);
+    UISheetPresentationControllerDetent *largeDetent = [UISheetPresentationControllerDetent
+        customDetentWithIdentifier:@"alien.sheet.large"
+                          resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
+                            return MIN(largeH, ctx.maximumDetentValue);
+                          }];
+    UISheetPresentationControllerDetent *medDetent = [UISheetPresentationControllerDetent mediumDetent];
+    int64_t dm = am_uikit_s_ui_enum(6, PS_VAL(n, AM_PROP_SHEET_DETENT)); /* 1 medium | 2 large | 4 select medium */
+    sp.detents = dm == 1 ? @[medDetent] : dm == 2 ? @[largeDetent] : @[medDetent, largeDetent];
+    if (dm & 4)
+      sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
+    sp.prefersGrabberVisible = YES;
     UIViewController *presenter = vc;
     while (presenter.presentedViewController)
       presenter = presenter.presentedViewController;
@@ -338,8 +329,7 @@ static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw
 }
 
 AMUIKitOps am_uikit_host_ops(void) {
-  AMUIKitOps o;
-  am_memset(&o, 0, sizeof(o));
+  AMUIKitOps o = {0};
   o.reset_all = ui_reset;
   o.create_view = ui_create;
   o.destroy_view = ui_destroy;
