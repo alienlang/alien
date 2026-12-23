@@ -1,15 +1,15 @@
-;;; tests/db_mobile/posix_leaf_s_fixtures.aln -- Wave 12L/12S/12Z table and C bridge fixtures imported by
+;;; tests/db_mobile/posix_leaf_s_fixtures.aln -- Wave 12L/12S/12Z/13C table and C bridge fixtures imported by
 ;;; posix_leaf_s_test.aln: Alien models of the pre-W12L errno ladders and path walker, the generated errno_status and
 ;;; comp_next case tables, and the C bridge that runs them against the leaf and the pre-W12L legacy oracle leaves;
-;;; W12S boot_ok / intent_active and W12Z intent_name tables whose expectations come from the real GC
+;;; W12S boot_ok / intent_active, W12Z intent_name, and W13C boot_take tables whose expectations come from the real GC
 ;;; lib/db_mobile/store.aln functions, the whitebox C that checks the leaves against the retired GC host-codec FFI
-;;; and the reworked adm_store_posix.c paths, and the W12Z leaf and C adapter mutant lists.
+;;; and the reworked adm_store_posix.c paths, and the W12Z/W13C leaf and C adapter mutant lists.
 (module posix_leaf_s_fixtures
   (import str :as s)
   (import db_mobile.store :as st)
   (import result :as res)
   (export l-tables l-bridge-a l-bridge-b s-tables s-bridge s-wb z-tables z-bridge z-guard z-wb z-main z-leaf-mutants
-          z-c-mutants)
+          z-c-mutants q-tables q-bridge q-guard q-wb q-leaf-mutants q-c-mutants)
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 12L: errno-policy and path-component tables (expected values from Alien models of the pre-W12L C ladders and
@@ -611,8 +611,7 @@
          "  char d[700];\n"
          "  snprintf(d, sizeof(d), \"%s/w12sd\", tree);\n"
          "  AdmStoreHandle h;\n"
-         "  handle_init_fds(&h);\n"
-         "  h.store = st;\n"
+         "  handle_init(&h, st);\n"
          "  h.ed_fd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
          "  if (h.ed_fd < 0) return 203;\n"
          "  int fd = -1;\n"
@@ -713,8 +712,7 @@
          "  int nfd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
          "  if (nfd < 0) return 188;\n"
          "  AdmStoreHandle h;\n"
-         "  handle_init_fds(&h);\n"
-         "  h.store = st;\n"
+         "  handle_init(&h, st);\n"
          "  int fds0 = wb_nfds();\n"
          "  int rc = wb_sel_cases(&h, nfd);\n"
          "  if (rc == 0 && (fds0 < 0 || wb_nfds() != fds0)) rc = 196;\n"
@@ -755,8 +753,7 @@
          "  }\n"
          "  if (efd >= 0) close(efd);\n"
          "  AdmStoreHandle h;\n"
-         "  handle_init_fds(&h);\n"
-         "  h.store = st;\n"
+         "  handle_init(&h, st);\n"
          "  if (rc == 0) rc = wb_w12s_classify(st, nfd, &h);\n"
          "  adm_store_handle_close(&h);\n"
          "  close(nfd);\n"
@@ -941,8 +938,7 @@
          "  closedir(d);\n"
          "  return n;\n}\n"
          "static void z_handle(AdmStoreHandle *h, AdmStore *st, int efd, uint8_t dm) {\n"
-         "  handle_init_fds(h);\n"
-         "  h->store = st;\n"
+         "  handle_init(h, st);\n"
          "  h->writable = true;\n"
          "  h->dur_mode = dm;\n"
          "  h->ed_fd = dup(efd);\n}\n"
@@ -1070,8 +1066,7 @@
          "  if (efd < 0 || mk(o) != 0) return 330;\n"
          "  int rc = (mkdirat(efd, \"vec_staging\", 0700) == 0 && mkdirat(efd, \"sub\", 0700) == 0) ? 0 : 330;\n"
          "  AdmStoreHandle h;\n"
-         "  handle_init_fds(&h);\n"
-         "  h.store = st;\n"
+         "  handle_init(&h, st);\n"
          "  h.ed_fd = efd;\n"
          "  int fds0 = z_nfds();\n"
          "  if (rc == 0) rc = z_vec_pass(&h, e, o); /* identity probed by fstat(ed_fd) */\n"
@@ -1218,8 +1213,9 @@
          "  if (rc == 0) rc = wb_w12z_log(st, tree);\n"
          "  return rc;\n}\n"))
 
-  ;; Slim W12Z whitebox main (after the whitebox prelude and z-wb) that the C adapter mutant gate rebuilds against
-  ;; each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z; prints one [PASS] or [FAIL] line.
+  ;; Slim W12Z/W13C whitebox main (after the whitebox prelude, z-wb, and q-wb) that the C adapter mutant gate rebuilds
+  ;; against each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z and wb_w13c; prints one [PASS]
+  ;; or [FAIL] line.
   (def z-main () -> str
     (cat "int main(int argc, char **argv) {\n"
          "  if (argc < 2) return 2;\n"
@@ -1228,40 +1224,41 @@
          "  AdmStore st;\n"
          "  if (mk(argv[1]) != 0 || mk(root) != 0 || adm_store_init(&st, root, argv[1]) != ADM_OK) return 4;\n"
          "  int rc = wb_w12z(&st, argv[1]);\n"
+         "  if (rc == 0) rc = wb_w13c(&st, argv[1]);\n"
          "  adm_store_destroy(&st);\n"
          "  if (rc != 0) {\n"
-         "    printf(\"[FAIL] posix_leaf_s w12z check %d\\n\", rc);\n"
+         "    printf(\"[FAIL] posix_leaf_s w12z+w13c check %d\\n\", rc);\n"
          "    return 1;\n"
          "  }\n"
-         "  printf(\"[PASS] posix_leaf_s w12z whitebox\\n\");\n"
+         "  printf(\"[PASS] posix_leaf_s w12z+w13c whitebox\\n\");\n"
          "  return 0;\n}\n"))
 
   ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
   ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
   (def z-leaf-mutants () -> (list (vec any))
-    (list (vec "unknown sentinel misspelt" "(put-u64! st 0 31093567915781749)" "(put-u64! st 0 31093567915781748)"
+    (list (vec "unknown sentinel misspelt" "(put-u64! out 15 31093567915781749)" "(put-u64! out 15 31093567915781748)"
                "w12z intent_name bytes case 390 got 0 want 1")
           (vec "invalid boot id named" "(if (= (call-leaf adm_sp_s_boot_ok b) 0) (return -1))"
                "(if (< (call-leaf adm_sp_s_boot_ok b) 0) (return -1))"
                "w12z overlap intent_name case 132 got 23 want -1")
-          (vec "unknown boot rejected" "(put-u64! st 0 31093567915781749)" "(return -1)"
+          (vec "unknown boot rejected" "(put-u64! out 15 31093567915781749)" "(return -1)"
                "w12z intent_name case 390 got -1 want 22")
           (vec "prefix tail word" "(put-u64! out 7 3270850745676686893)" "(put-u64! out 7 3270850745676686892)"
                "w12z overlap intent_name bytes case 0 got 0 want 1")
           (vec "name length off by one" "(return (+ 15 k))" "(return (+ 16 k))"
                "w12z overlap intent_name case 0 got 17 want 16")
-          (vec "boot copied one byte late" "(put! out (+ 15 i) (at st i))" "(put! out (+ 16 i) (at st i))"
+          (vec "boot copied one byte late" "(put! out (+ off i) (at st i))" "(put! out (+ (+ off i) 1) (at st i))"
                "w12z overlap intent_name bytes case 0 got 0 want 1")
           (vec "boot read in place (no stack staging)" "(at st i)" "(at b i)"
                "w12z overlap intent_name bytes case 33 got 0 want 1")
-          (vec "prefix stored before the boot is read" "(local-buf st 128)"
-               "(local-buf st 128)\n  (put-u64! out 0 3275364211029338414)"
-               "w12z overlap intent_name case 0 got -1 want 16")
+          (vec "prefix stored before the boot is read" "    (if (slice-null? b)\n      (put-u64! out 15"
+               "    (put-u64! out 0 3275364211029338414)\n    (if (slice-null? b)\n      (put-u64! out 15"
+               "w12z overlap intent_name bytes case 0 got 0 want 1")
           (vec "bad errno table read as untabled" "(if (= k -2) (return -1))" "(if (= k -3) (return -1))"
                "w12l errno_status case 8556 got -7 want -1")))
 
   ;; Wave 12Z C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
-  ;; exact first "[FAIL] posix_leaf_s w12z check <n>" line the slim whitebox driver must print for it).
+  ;; exact first "[FAIL] posix_leaf_s w12z+w13c check <n>" line the slim whitebox driver must print for it).
   (def z-c-mutants () -> (list (vec any))
     (list (vec "unknown boot keeps its pointer" "*out = ok ? (const uint8_t *)src : NULL;"
                "*out = (const uint8_t *)src;" "304")
@@ -1296,4 +1293,547 @@
           (vec "mode NONE flush keeps the early entry" "bool early = early_flush_consume(h, fname);"
                "bool early = h->dur_mode != ADM_DUR_MODE_NONE && early_flush_consume(h, fname);" "360")
           (vec "active log ledger skips fstat" "if (lg == NULL && is_active && fstat(fd, &lst) == 0)"
-               "if (lg == NULL && !is_active && fstat(fd, &lst) == 0)" "372"))))
+               "if (lg == NULL && !is_active && fstat(fd, &lst) == 0)" "372")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave 13C: the /proc boot id intake table (each expectation from an Alien model of the legacy trailing LF / CR /
+  ;; space trim plus the real GC lib/db_mobile/store.aln boot-id-valid-p), its overlapping-buffer rows, the bridge
+  ;; (also against the retired adm_s_boot_id_op trim + adm_sp_s_boot_ok + memcpy composition) and guard pages, the
+  ;; adm_store_posix.c whitebox for the reworked adapter paths, and both W13C mutant lists.
+  ;; ---------------------------------------------------------------------------
+
+  ;; raw[0..n) without its trailing LF / CR / space bytes (the legacy adm_s_boot_id_op mode 0 trim).
+  (def- q-trim ((raw str) (n i64)) -> str
+    (if (and (fx> n 0) (let ((c (char-code-at raw (fx- n 1)))) (or (fx= c 10) (fx= c 13) (fx= c 32))))
+      (q-trim raw (fx- n 1))
+      (sub raw 0 n)))
+
+  ;; Intake verdict for raw (nil = NULL) of rl bytes into an out of capacity cap (onull = NULL out): the trimmed boot
+  ;; id when the real GC boot-id-valid-p accepts it and it fits cap with its NUL, else nil.
+  (def- q-want ((raw (? str)) (rl i64) (cap i64) (onull bool)) -> (? str)
+    (if (or onull (null raw) (fx< rl 0))
+      nil
+      (let ((b (q-trim raw rl)))
+        (if (and (st/boot-id-valid-p b) (fx< (len b) cap)) b nil))))
+
+  ;; Trailing byte runs the intake must trim (LF, CR LF, space, mixed) or keep (tab, inner LF, NUL), plus none.
+  (def- q-sfx () -> (vec any)
+    (let ((lf (s-byte 10)) (cr (s-byte 13)))
+      (vec "" lf (cat cr lf) " " (cat " " cr lf " ") (cat lf lf lf) cr (cat (s-byte 9) lf) (cat lf " x")
+           (cat (s-byte 0) lf) (s/repeat " " 9))))
+
+  ;; One QTake row { raw, rl, cap, onull, want, wname }: wname is the exact expected NUL-terminated boot id, or NULL.
+  (def- q-line ((raw (? str)) (rl i64) (c (vec any)) (onull bool)) -> str
+    (let ((w (q-want raw rl (at c 1) onull)))
+      (cat "  { " (s-cstr raw) ", " (str rl) ", " (at c 0) ", " (if onull "1" "0") ", "
+           (if (null w) "-1" (str (len w))) ", " (if (null w) "NULL" (s-cstr w)) " },\n")))
+
+  ;; Capacity edge for raw: the trimmed length the exact-fit / one-short capacities straddle.
+  (def- q-nl ((raw str)) -> i64 (len (q-trim raw (len raw))))
+
+  ;; Fixed rows: every W12S boot template with every suffix at the exact, one-short, and 160-byte capacities, a
+  ;; leading space, every capacity edge for one boot id, then NULL-out, NULL-raw, and negative-length rows.
+  (def- q-fixed ((bv (vec any)) (sv (vec any)) (i i64) (acc (list str))) -> (list str)
+    (let ((n (fx* 3 (fx* (len bv) (len sv)))) (lf (s-byte 10)))
+      (if (fx>= i n)
+        (append (list (q-line (cat " bootA" lf) 7 (z-cap 2 0) nil) (q-line (cat "bootA" lf) 6 (z-cap 2 0) t)
+                      (q-line nil 0 (z-cap 2 0) nil) (q-line nil 5 (z-cap 2 0) nil)
+                      (q-line (cat "bootA" lf) -1 (z-cap 2 0) nil) (q-line (cat lf lf) 2 (z-cap 2 0) nil))
+                (q-caps (cat "bootA" lf) 2 acc))
+        (let* ((j (fx/ i 3)) (raw (cat (at bv (fx/ j (len sv))) (at sv (fxmod j (len sv))))))
+          (q-fixed bv sv (fx+ i 1) (cons (q-line raw (len raw) (z-cap (fxmod i 3) (q-nl raw)) nil) acc))))))
+
+  ;; raw at every z-cap capacity edge k..9.
+  (def- q-caps ((raw str) (k i64) (acc (list str))) -> (list str)
+    (if (fx> k 9) acc (q-caps raw (fx+ k 1) (cons (q-line raw (len raw) (z-cap k (q-nl raw)) nil) acc))))
+
+  ;; 4,000 LCG rows: a drawn (mutated) boot id with a drawn suffix at a drawn capacity.
+  (def- q-loop ((bv (vec any)) (sv (vec any)) (i i64) (x i64) (acc (list str))) -> (list str)
+    (if (fx>= i 4000)
+      acc
+      (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (x3 (w-lcg x2))
+             (raw (cat (s-boot-draw bv x1) (at sv (fxmod (fx/ x2 8) (len sv))))))
+        (q-loop bv sv (fx+ i 1) x3 (cons (q-line raw (len raw) (z-cap (fxmod (fx/ x3 8) 10) (q-nl raw)) nil) acc)))))
+
+  ;; One QOv overlap row { raw, rl, d, cap, want, wname }: raw sits at out + d inside the same buffer as out.
+  (def- q-ov-line ((raw str) (d i64) (c i64)) -> str
+    (let ((w (q-want raw (len raw) c nil)))
+      (cat "  { " (s-cstr raw) ", " (str (len raw)) ", " (str d) ", " (str c) ", " (if (null w) "-1" (str (len w)))
+           ", " (if (null w) "NULL" (s-cstr w)) " },\n")))
+
+  ;; Overlap rows: 5 raws (1, 20, 36, and 128 valid bytes with trailing LF / CR / space, then an invalid one) x 9
+  ;; offsets of raw from out (same buffer, out == raw, raw after out, out after raw) x 3 capacities (160, exact
+  ;; boot id + NUL, one short).
+  (def- q-ov-rows ((i i64) (acc (list str))) -> (list str)
+    (if (fx>= i 135)
+      acc
+      (let* ((lf (s-byte 10))
+             (raw (at (vec (cat "x" lf) (cat "0123456789abcdefghij" (s-byte 13) lf)
+                           (cat "6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b" lf) (cat (s/repeat "q" 128) " " lf)
+                           (cat "bad/boot" lf))
+                      (fx/ i 27)))
+             (d (at (vec 0 1 4 15 16 -1 -4 -15 -16) (fxmod (fx/ i 3) 9)))
+             (n (q-nl raw)))
+        (q-ov-rows (fx+ i 1) (cons (q-ov-line raw d (at (vec 160 (fx+ n 1) n) (fxmod i 3))) acc)))))
+
+  ;; The Wave 13C boot id intake table and its overlapping-buffer table as C source.
+  (def q-tables () -> str
+    (let ((bv (s-boots)) (sv (q-sfx)))
+      (cat "typedef struct QTake { const char *raw; int64_t rl, cap, onull, want; const char *wn; } QTake;\n"
+           (w-join (cons "static const QTake k_qtake[] = {\n"
+                         (append (reverse (q-fixed bv sv 0 nil))
+                                 (append (reverse (q-loop bv sv 0 1313 nil)) (list "};\n"))))
+                   (strbuf-new 2097152))
+           "typedef struct QOv { const char *raw; int64_t rl, d, cap, want; const char *wn; } QOv;\n"
+           (w-join (cons "static const QOv k_qov[] = {\n" (reverse (cons "};\n" (q-ov-rows 0 nil))))
+                   (strbuf-new 65536)))))
+
+
+  ;; W13C C bridge: the overlapping-buffer rows first (the whole 512-byte buffer must hold the placed raw plus
+  ;; exactly the boot id + NUL at out, or stay untouched), then every table row with byte-exact output and, where
+  ;; the retired 136-byte read buffer could hold raw, the same verdict and bytes as the legacy composition.
+  (def q-bridge () -> str
+    (cat "static uint8_t g_qo[320], g_qe[320], g_ql[320], g_qv[512], g_qw[512];\n"
+         "/* Retired read_linux_boot_id tail: adm_s_boot_id_op trim (136-byte buffer), boot_ok, cap, memcpy. */\n"
+         "static int64_t q_ref(uint8_t *out, int64_t cap, const char *raw, int64_t rl) {\n"
+         "  uint8_t buf[136];\n"
+         "  w_copy(buf, (const uint8_t *)raw, rl);\n"
+         "  int64_t tlen = adm_s_boot_id_op(buf, 136, NULL, 0, 0, rl);\n"
+         "  if (tlen <= 0 || adm_sp_s_boot_ok(buf, tlen) == 0 || tlen + 1 > cap) return -1;\n"
+         "  w_copy(out, buf, tlen + 1);\n"
+         "  return tlen;\n}\n"
+         "static int q_ovl(void) {\n"
+         "  for (int64_t i = 0; i < W_N(k_qov); i++) {\n"
+         "    const QOv *c = &k_qov[i];\n"
+         "    uint8_t *out = g_qv + 192;\n"
+         "    uint8_t *raw = out + c->d;\n"
+         "    w_fill(g_qv, 512);\n"
+         "    w_copy(raw, (const uint8_t *)c->raw, c->rl);\n"
+         "    w_copy(g_qw, g_qv, 512);\n"
+         "    int64_t got = adm_sp_s_boot_take(out, c->cap, raw, c->rl);\n"
+         "    W_EQ(\"w13c overlap boot_take\", i, got, c->want);\n"
+         "    if (c->wn != NULL) w_copy(g_qw + 192, (const uint8_t *)c->wn, c->want + 1);\n"
+         "    W_EQ(\"w13c overlap boot_take bytes\", i, w_same(g_qv, g_qw, 512), 1);\n"
+         "  }\n"
+         "  return 0;\n}\n"
+         "static int q_run(void) {\n"
+         "  int rc = q_ovl();\n"
+         "  if (rc != 0) return rc;\n"
+         "  for (int64_t i = 0; i < W_N(k_qtake); i++) {\n"
+         "    const QTake *c = &k_qtake[i];\n"
+         "    w_fill(g_qo, 320);\n"
+         "    w_fill(g_qe, 320);\n"
+         "    int64_t got = adm_sp_s_boot_take(c->onull ? NULL : g_qo, c->cap, (const uint8_t *)c->raw, c->rl);\n"
+         "    W_EQ(\"w13c boot_take\", i, got, c->want);\n"
+         "    if (c->wn != NULL) w_copy(g_qe, (const uint8_t *)c->wn, c->want + 1);\n"
+         "    W_EQ(\"w13c boot_take bytes\", i, w_same(g_qo, g_qe, 320), 1);\n"
+         "    if (!c->onull && c->raw != NULL && c->rl >= 0 && c->rl <= 135 && c->cap >= 0 && c->cap <= 320) {\n"
+         "      w_fill(g_ql, 320);\n"
+         "      W_EQ(\"w13c boot_take legacy\", i, got, q_ref(g_ql, c->cap, c->raw, c->rl));\n"
+         "      W_EQ(\"w13c boot_take legacy bytes\", i, w_same(g_qo, g_ql, 320), 1);\n"
+         "    }\n"
+         "  }\n"
+         "  return 0;\n}\n"))
+
+  ;; W13C hosted guard: each raw read ends flush against a PROT_NONE page and each boot id + NUL lands flush
+  ;; against another; one byte less capacity is rejected with the buffer untouched.
+  (def q-guard () -> str
+    (cat "static int q_guard(uint8_t *m, size_t pg, uint8_t *o) {\n"
+         "  static const char *const rw[3] = { \"bootA\\n\", \"x\", \"6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b\\r\\n\" };\n"
+         "  static const int64_t tn[3] = { 5, 1, 36 };\n"
+         "  for (int k = 0; k < 3; k++) {\n"
+         "    int64_t rl = l_len(rw[k]);\n"
+         "    uint8_t *raw = m + pg - (size_t)rl;\n"
+         "    w_copy(raw, (const uint8_t *)rw[k], rl);\n"
+         "    int64_t n = tn[k];\n"
+         "    uint8_t *out = o + pg - (size_t)(n + 1);\n"
+         "    int64_t got = adm_sp_s_boot_take(out, n + 1, raw, rl);\n"
+         "    if (got != n || out[n] != 0 || !w_same(out, raw, n)) return w_bad(\"w13c guard boot_take\", k, got, n);\n"
+         "    got = adm_sp_s_boot_take(out + 1, n, raw, rl);\n"
+         "    int64_t kept = out[n] == 0 && w_same(out, raw, n);\n"
+         "    if (got != -1 || !kept) return w_bad(\"w13c guard boot_take short\", k, got, -1);\n"
+         "  }\n"
+         "  return 0;\n}\n"))
+
+  ;; W13C whitebox part 1: read_linux_boot_id against the retired composition at 5 capacities.
+  (def- q-wb-boot () -> str
+    (cat "/* The retired read_linux_boot_id: adm_s_boot_id_op trim + adm_sp_s_boot_ok + capacity check + memcpy. */\n"
+         "static bool q_legacy_boot(char *out, size_t cap) {\n"
+         "  int fd = open(\"/proc/sys/kernel/random/boot_id\", O_RDONLY | O_CLOEXEC);\n"
+         "  if (fd < 0) return false;\n"
+         "  char buf[ADM_MAX_BOOT_BYTES + 8];\n"
+         "  size_t len = 0u;\n"
+         "  int rc = read_fd_into(fd, (uint8_t *)buf, sizeof(buf) - 1u, false, &len);\n"
+         "  close(fd);\n"
+         "  if (rc < 0) return false;\n"
+         "  int64_t tlen = adm_s_boot_id_op((uint8_t *)buf, (int64_t)sizeof(buf), NULL, 0, 0, (int64_t)len);\n"
+         "  bool ok = tlen > 0 && adm_sp_s_boot_ok((const uint8_t *)buf, tlen) != 0 && (size_t)tlen + 1u <= cap;\n"
+         "  if (ok) memcpy(out, buf, (size_t)tlen + 1u);\n"
+         "  return ok;\n}\n"
+         "/* Host-agnostic: the same host file through both paths (no boot id file: both refuse). */\n"
+         "static int q_boot(void) {\n"
+         "  static const size_t caps[5] = { ADM_MAX_BOOT_BYTES + 1u, 37u, 36u, 3u, 1u };\n"
+         "  for (int i = 0; i < 5; i++) {\n"
+         "    char a[ADM_MAX_BOOT_BYTES + 1];\n"
+         "    char b[ADM_MAX_BOOT_BYTES + 1];\n"
+         "    memset(a, 0xA5, sizeof(a));\n"
+         "    memset(b, 0xA5, sizeof(b));\n"
+         "    bool got = read_linux_boot_id(a, caps[i]);\n"
+         "    if (got != q_legacy_boot(b, caps[i]) || memcmp(a, b, sizeof(a)) != 0) return 401;\n"
+         "  }\n"
+         "  return 0;\n}\n"))
+
+  ;; W13C whitebox part 2: cache_get_fd swaps a read-only hit to O_RDWR without an fd leak, a created miss
+  ;; dirties the dir, and the LRU victim is the least recently used slot.
+  (def- q-wb-cache () -> str
+    (cat "static bool q_slot(const AdmStoreHandle *h, const char *n, bool wr) {\n"
+         "  for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {\n"
+         "    if (h->cache[i].used && strcmp(h->cache[i].name, n) == 0) return h->cache[i].writable == wr;\n"
+         "  }\n"
+         "  return false;\n}\n"
+         "static int q_hits(AdmStoreHandle *h, int fds0) {\n"
+         "  uint8_t b[4];\n"
+         "  size_t got = 0u;\n"
+         "  if (z_put(h->ed_fd, \"seg-1-0.adms\", 4u) != 0) return 410;\n"
+         "  AdmStatus s = adm_store_handle_read_file(h, z_seg(1), 0u, b, 4u, &got);\n"
+         "  if (s != ADM_OK || got != 4u || !q_slot(h, z_seg(1), false)) return 411;\n"
+         "  if (z_nfds() != fds0 + 1) return 412; /* one cached read-only fd */\n"
+         "  s = adm_store_handle_write_file(h, z_seg(1), 0u, (const uint8_t *)\"w\", 1u, false);\n"
+         "  if (s != ADM_OK || h->poisoned) return 413; /* the read-only hit reopens O_RDWR */\n"
+         "  if (z_nfds() != fds0 + 1) return 414; /* its read-only fd was swapped out, not leaked */\n"
+         "  if (!q_slot(h, z_seg(1), true) || h->dir_dirty) return 415;\n"
+         "  if (z_wr(h, 2) != ADM_OK || !h->dir_dirty) return 417; /* a created entry dirties the dir */\n"
+         "  return 0;\n}\n"
+         "static int q_lru(AdmStoreHandle *h) {\n"
+         "  for (int i = 3; i <= 16; i++) {\n"
+         "    if (z_wr(h, i) != ADM_OK) return 418;\n"
+         "  }\n"
+         "  uint8_t b[1];\n"
+         "  size_t got = 0u;\n"
+         "  AdmStatus s = adm_store_handle_read_file(h, z_seg(1), 0u, b, 1u, &got);\n"
+         "  if (s != ADM_OK || z_wr(h, 17) != ADM_OK) return 418;\n"
+         "  /* seg-1 was touched last before seg-17 arrived, so the least recent seg-2 is the victim */\n"
+         "  bool kept = q_slot(h, z_seg(1), true);\n"
+         "  bool gone = !q_slot(h, z_seg(2), false) && !q_slot(h, z_seg(2), true);\n"
+         "  return (kept && gone) ? 0 : 419;\n}\n"
+         "static int wb_w13c_cache(AdmStore *st, const char *tree) {\n"
+         "  int efd = z_dir(tree, \"w13qc\");\n"
+         "  if (efd < 0) return 410;\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
+         "  int fds0 = z_nfds();\n"
+         "  int rc = (fds0 < 0) ? 412 : q_hits(&h, fds0);\n"
+         "  if (rc == 0) rc = q_lru(&h);\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W13C whitebox part 3: S4 create and S9 destroy release their handle-scoped root/name fds and name lock
+  ;; on success and refusal, and destroy plans again with the probed durability class.
+  (def- q-wb-scope () -> str
+    (cat "static uint8_t g_qm0[65536];\n"
+         "static AdmStatus q_create(AdmStore *st) {\n"
+         "  static const uint8_t g[8] = { 'g', 'e', 'n', 'e', 's', 'i', 's', 0 };\n"
+         "  AdmCreateFiles f = { g, 8u, g, 8u, g_qm0, sizeof(g_qm0) };\n"
+         "  char eid[ADM_EDITION_ID_BYTES + 1];\n"
+         "  uint8_t m = ADM_DUR_MODE_NORMAL;\n"
+         "  return adm_store_create_edition(st, \"w13q\", m, ADM_DUR_CLASS_TERM, 1u, &f, eid, sizeof(eid));\n}\n"
+         "static int wb_w13c_scope(AdmStore *st) {\n"
+         "  adm_store_reset_faults(st);\n"
+         "  st->faults.override_class = ADM_DUR_CLASS_TERM; /* a deterministic class probe */\n"
+         "  int fds0 = z_nfds();\n"
+         "  AdmStatus s = q_create(st);\n"
+         "  int rc = (fds0 < 0 || s != ADM_OK) ? 421 : 0;\n"
+         "  if (rc == 0 && z_nfds() != fds0) rc = 422; /* create released its root and name fds */\n"
+         "  s = (rc == 0) ? q_create(st) : ADM_OK; /* a live edition already exists: refused, but not LOCKED */\n"
+         "  if (rc == 0 && (s == ADM_OK || s == ADM_ERR_LOCKED || z_nfds() != fds0)) rc = 423;\n"
+         "  if (rc == 0 && adm_store_destroy_name(st, \"w13q\") != ADM_OK) rc = 425; /* plans again with the class */\n"
+         "  if (rc == 0 && z_nfds() != fds0) rc = 426;\n"
+         "  if (rc == 0 && adm_store_destroy_name(st, \"w13q\") != ADM_OK) rc = 427; /* the name lock was released */\n"
+         "  adm_store_reset_faults(st);\n"
+         "  return rc;\n}\n"))
+
+  ;; W13C whitebox part 3b: on a bounded 72 KiB pthread stack (16 KiB guard) S4 create and S9 destroy refuse bad
+  ;; arguments with BAD_ARG instead of overflowing their frames, without an fd leak. Uninstrumented builds also trim the
+  ;; thread to a fixed 65 KiB budget, so the check holds the parent-sized frames independent of TLS and glibc overhead
+  ;; (a 4,736-byte AdmStoreHandle back on either frame faults); a forked child makes a SIGSEGV observable.
+  (def- q-wb-stack () -> str
+    (cat "#include <sys/wait.h>\n"
+         "#if defined(__SANITIZE_ADDRESS__)\n"
+         "#define Q_STK_ASAN 1\n"
+         "#elif defined(__has_feature)\n"
+         "#if __has_feature(address_sanitizer)\n"
+         "#define Q_STK_ASAN 1\n"
+         "#endif\n"
+         "#endif\n"
+         "#ifndef Q_STK_ASAN\n"
+         "#define Q_STK_ASAN 0 /* ASan redzones grow frames: keep the plain 72 KiB stack only */\n"
+         "#endif\n"
+         "typedef struct QStk { AdmStore *st; AdmStatus c, d; } QStk;\n"
+         "static void q_stk_calls(QStk *q) {\n"
+         "  uint8_t m = ADM_DUR_MODE_NORMAL;\n"
+         "  q->c = adm_store_create_edition(q->st, \"w13s\", m, ADM_DUR_CLASS_TERM, 1u, NULL, NULL, 0u);\n"
+         "  q->d = adm_store_destroy_name(q->st, NULL);\n}\n"
+         "/* Bytes to skip so that 65 KiB of this thread's stack stays below the call (0 under ASan or if short). */\n"
+         "static size_t q_stk_pad(const char *here) {\n"
+         "  pthread_attr_t a;\n"
+         "  void *lo = NULL;\n"
+         "  size_t sz = 0u;\n"
+         "  if (Q_STK_ASAN || pthread_getattr_np(pthread_self(), &a) != 0) return 0u;\n"
+         "  int rc = pthread_attr_getstack(&a, &lo, &sz);\n"
+         "  (void)pthread_attr_destroy(&a);\n"
+         "  size_t avail = (rc == 0) ? (size_t)((uintptr_t)here - (uintptr_t)lo) : 0u;\n"
+         "  return (avail > 65u * 1024u) ? avail - 65u * 1024u : 0u;\n}\n"
+         "static void *q_stk_run(void *p) {\n"
+         "  char here = 0;\n"
+         "  size_t pad = q_stk_pad(&here);\n"
+         "  volatile char gap[pad + 1u];\n"
+         "  gap[0] = here;\n"
+         "  q_stk_calls((QStk *)p);\n"
+         "  return (void *)(uintptr_t)gap[pad];\n}\n"
+         "static int q_stk_child(AdmStore *st, int fds0) {\n"
+         "  pthread_attr_t a;\n"
+         "  pthread_t t;\n"
+         "  QStk q = { st, ADM_OK, ADM_OK };\n"
+         "  if (pthread_attr_init(&a) != 0 || pthread_attr_setstacksize(&a, 72 * 1024) != 0) return 3;\n"
+         "  if (pthread_attr_setguardsize(&a, 16 * 1024) != 0) return 3;\n"
+         "  if (pthread_create(&t, &a, q_stk_run, &q) != 0 || pthread_join(t, NULL) != 0) return 4;\n"
+         "  (void)pthread_attr_destroy(&a);\n"
+         "  if (q.c != ADM_ERR_BAD_ARG || q.d != ADM_ERR_BAD_ARG) return 5;\n"
+         "  return (z_nfds() == fds0) ? 0 : 6;\n}\n"
+         "static int wb_w13c_stack(AdmStore *st) {\n"
+         "  int fds0 = z_nfds();\n"
+         "  fflush(stdout);\n"
+         "  pid_t pid = (fds0 < 0) ? -1 : fork();\n"
+         "  if (pid == 0) _exit(q_stk_child(st, fds0));\n"
+         "  int ws = 0;\n"
+         "  if (pid < 0 || waitpid(pid, &ws, 0) != pid) return 482;\n"
+         "  if (WIFSIGNALED(ws)) return 483; /* the bounded thread stack overflowed */\n"
+         "  if (!WIFEXITED(ws) || WEXITSTATUS(ws) != 0) return 484;\n"
+         "  return (z_nfds() == fds0) ? 0 : 485;\n}\n"))
+
+  ;; W13C whitebox part 4: walk_components_nofollow maps a missing component to NOT_FOUND, creates nested
+  ;; components, and maps ENOTDIR on a creating walk to CORRUPT.
+  (def- q-wb-walk () -> str
+    (cat "static int wb_w13c_walk(const char *tree) {\n"
+         "  int dfd = z_dir(tree, \"w13qw\");\n"
+         "  if (dfd < 0) return 430;\n"
+         "  int out = -1;\n"
+         "  AdmStatus s = walk_components_nofollow(dup(dfd), \"qa/qb\", false, &out); /* consumes the dup */\n"
+         "  int rc = (s != ADM_ERR_NOT_FOUND || out != -1) ? 431 : 0;\n"
+         "  s = (rc == 0) ? walk_components_nofollow(dup(dfd), \"qa/qb\", true, &out) : ADM_OK;\n"
+         "  if (rc == 0 && (s != ADM_OK || out < 0 || faccessat(dfd, \"qa/qb\", F_OK, 0) != 0)) rc = 432;\n"
+         "  if (out >= 0) close(out);\n"
+         "  out = -1;\n"
+         "  if (rc == 0 && touch_at(dfd, \"qf\") != 0) rc = 433;\n"
+         "  s = (rc == 0) ? walk_components_nofollow(dup(dfd), \"qf/x\", true, &out) : ADM_ERR_CORRUPT;\n"
+         "  if (rc == 0 && (s != ADM_ERR_CORRUPT || out != -1)) rc = 434; /* ENOTDIR on a creating walk */\n"
+         "  close(dfd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W13C whitebox part 5: list_engine_files hands out the cached listing once, then rescans, and rescans when
+  ;; the cached rows do not fit the destination.
+  (def- q-wb-list () -> str
+    (cat "static int q_list(AdmStoreHandle *h, size_t cap, size_t want, const char *first) {\n"
+         "  char names[4][64];\n"
+         "  size_t n = 99u;\n"
+         "  AdmStatus s = adm_store_handle_list_engine_files(h, names, cap, &n);\n"
+         "  return s == ADM_OK && n == want && strcmp(names[want - 1u], first) == 0 && !h->cached_eng_valid;\n}\n"
+         "static int wb_w13c_list(AdmStore *st, const char *tree) {\n"
+         "  int efd = z_dir(tree, \"w13ql\");\n"
+         "  if (efd < 0 || z_put(efd, \"log-2.adml\", 1u) != 0) return 440;\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
+         "  static const char *const cn[3] = { \"manifest.0\", \"manifest.1\", \"log-9.adml\" };\n"
+         "  for (int i = 0; i < 3; i++) snprintf(h.cached_eng_files[i], 64u, \"%s\", cn[i]);\n"
+         "  h.cached_eng_cnt = 3u;\n"
+         "  h.cached_eng_valid = true;\n"
+         "  int rc = q_list(&h, 4u, 3u, \"log-9.adml\") ? 0 : 441; /* the one-shot cached copy */\n"
+         "  if (rc == 0 && !q_list(&h, 4u, 1u, \"log-2.adml\")) rc = 442; /* then a directory rescan */\n"
+         "  h.cached_eng_valid = true;\n"
+         "  if (rc == 0 && !q_list(&h, 2u, 1u, \"log-2.adml\")) rc = 444; /* 3 cached rows do not fit 2: rescan */\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W13C whitebox part 6: ed_prefetch_manifest_and_seg opens exactly the manifests its scan bits name, each
+  ;; into its own EdManPref slot.
+  (def- q-wb-pref () -> str
+    (cat "static int q_pref_one(int dfd, uint32_t sm, int *f) {\n"
+         "  AdmStoreHandle h;\n"
+         "  handle_init(&h, NULL);\n"
+         "  EdManPref p = { .fd = { -1, -1 }, .e = { ENOENT, ENOENT }, .idx_sfd = -1 };\n"
+         "  ed_prefetch_manifest_and_seg(dfd, sm, true, false, \"\", &h, &p);\n"
+         "  f[0] = p.fd[0];\n"
+         "  f[1] = p.fd[1];\n"
+         "  bool ok = p.active && p.idx_sfd == -1 && (f[0] >= 0) == ((sm & 32u) != 0u);\n"
+         "  ok = ok && (f[1] >= 0) == ((sm & 64u) != 0u);\n"
+         "  for (int k = 0; k < 2; k++) {\n"
+         "    if (f[k] >= 0) ok = ok && p.rw[k] && p.st_ok[k] && p.e[k] == 0;\n"
+         "  }\n"
+         "  return ok;\n}\n"
+         "static int wb_w13c_pref(const char *tree) {\n"
+         "  int dfd = z_dir(tree, \"w13qp\");\n"
+         "  if (dfd < 0 || z_put(dfd, \"manifest.0\", 4u) != 0 || z_put(dfd, \"manifest.1\", 8u) != 0) return 450;\n"
+         "  static const uint32_t sm[4] = { 32u, 64u, 96u, 0u };\n"
+         "  int rc = 0;\n"
+         "  for (int i = 0; i < 4 && rc == 0; i++) {\n"
+         "    int f[2] = { -1, -1 };\n"
+         "    if (!q_pref_one(dfd, sm[i], f)) rc = 451 + i;\n"
+         "    struct stat a;\n"
+         "    if (rc == 0 && f[0] >= 0 && (fstat(f[0], &a) != 0 || a.st_size != 4)) rc = 455; /* manifest.0 itself */\n"
+         "    if (rc == 0 && f[1] >= 0 && (fstat(f[1], &a) != 0 || a.st_size != 8)) rc = 456; /* manifest.1 itself */\n"
+         "    for (int k = 0; k < 2; k++) {\n"
+         "      if (f[k] >= 0) close(f[k]);\n"
+         "    }\n"
+         "  }\n"
+         "  close(dfd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W13C whitebox part 7: adm_store_vec_split_and_check_parent opens the cwd, a nested dir, and "/" as the
+  ;; parent of a bare, nested, and top-level leaf, with no fd leak.
+  (def- q-wb-vec () -> str
+    (cat "static int q_par(const AdmStoreHandle *h, const char *path, const char *dir, const char *want_leaf) {\n"
+         "  int pfd = -1;\n"
+         "  char leaf[64];\n"
+         "  struct stat a;\n"
+         "  struct stat b;\n"
+         "  AdmStatus s = adm_store_vec_split_and_check_parent(h, path, false, 0u, &pfd, leaf, sizeof(leaf));\n"
+         "  bool ok = s == ADM_OK && pfd >= 0 && fstat(pfd, &a) == 0 && stat(dir, &b) == 0;\n"
+         "  ok = ok && a.st_dev == b.st_dev && a.st_ino == b.st_ino && strcmp(leaf, want_leaf) == 0;\n"
+         "  if (pfd >= 0) close(pfd);\n"
+         "  return ok;\n}\n"
+         "static int q_vec_pass(const AdmStoreHandle *h, const char *o, const char *p) {\n"
+         "  int cwd = open(\".\", O_RDONLY | O_DIRECTORY | O_CLOEXEC);\n"
+         "  if (cwd < 0 || chdir(o) != 0) {\n"
+         "    if (cwd >= 0) close(cwd);\n"
+         "    return 460;\n"
+         "  }\n"
+         "  int rc = q_par(h, \"qleaf\", o, \"qleaf\") ? 0 : 461; /* no dir part: the cwd (here o, never \"/\") */\n"
+         "  if (fchdir(cwd) != 0 && rc == 0) rc = 460;\n"
+         "  close(cwd);\n"
+         "  if (rc == 0 && !q_par(h, p, o, \"qleaf\")) rc = 462;\n"
+         "  if (rc == 0 && !q_par(h, \"/qleaf\", \"/\", \"qleaf\")) rc = 463;\n"
+         "  return rc;\n}\n"
+         "static int wb_w13c_vec(AdmStore *st, const char *tree) {\n"
+         "  char o[700];\n"
+         "  char p[800];\n"
+         "  snprintf(o, sizeof(o), \"%s/w13qo\", tree);\n"
+         "  snprintf(p, sizeof(p), \"%s/qleaf\", o);\n"
+         "  int efd = z_dir(tree, \"w13qv\");\n"
+         "  if (efd < 0 || mk(o) != 0) return 460;\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
+         "  int fds0 = z_nfds();\n"
+         "  int rc = q_vec_pass(&h, o, p);\n"
+         "  if (rc == 0 && (fds0 < 0 || z_nfds() != fds0)) rc = 464;\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W13C whitebox part 8: an active log without a ledger appends at its fstat size, and read_small_ro reports size
+  ;; 0 for a non-regular entry.
+  (def- q-wb-log () -> str
+    (cat "static int wb_w13c_log(AdmStore *st, const char *tree) {\n"
+         "  int efd = z_dir(tree, \"w13qg\");\n"
+         "  if (efd < 0 || z_put(efd, \"log-6.adml\", 9u) != 0) return 470;\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
+         "  h.active_log_fd = openat(efd, \"log-6.adml\", O_RDWR | O_CLOEXEC);\n"
+         "  h.active_log_seq = 6u;\n"
+         "  AdmStatus s = adm_store_handle_append_log(&h, 6u, 1u, (const uint8_t *)\"abc\", 3u);\n"
+         "  int rc = (s != ADM_OK) ? 471 : (z_lend(&h, 6u) != 12u) ? 472 : 0; /* the ledger starts at 9 */\n"
+         "  struct stat a;\n"
+         "  if (rc == 0 && (fstat(h.active_log_fd, &a) != 0 || a.st_size != 12)) rc = 473;\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"
+         "static int wb_w13c_small(AdmStore *st, const char *tree) {\n"
+         "  int efd = z_dir(tree, \"w13qs\");\n"
+         "  int dfd = (efd >= 0 && mkdirat(efd, \"log-7.adml\", 0700) == 0) ? open_dir_at(efd, \"log-7.adml\") : -1;\n"
+         "  int bad = dfd < 0 || z_put(dfd, \"x\", 1u) != 0; /* an entry: a non-zero dir size on every fs */\n"
+         "  if (dfd >= 0) close(dfd);\n"
+         "  if (bad) return 480;\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
+         "  uint8_t b[16];\n"
+         "  uint64_t sz = 77u;\n"
+         "  size_t rd = 5u;\n"
+         "  AdmStatus s = adm_store_handle_read_small_ro(&h, \"log-7.adml\", 4096u, b, sizeof(b), &sz, &rd);\n"
+         "  int rc = (s != ADM_ERR_CORRUPT || sz != 0u || rd != 0u) ? 481 : 0; /* a non-regular entry: size 0 */\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"))
+
+  ;; All W13C whitebox C (after the whitebox prelude and z-wb) and its wb_w13c runner.
+  (def q-wb () -> str
+    (cat (q-wb-boot) (q-wb-cache) (q-wb-scope) (q-wb-stack) (q-wb-walk) (q-wb-list) (q-wb-pref) (q-wb-vec) (q-wb-log)
+         "static int wb_w13c(AdmStore *st, const char *tree) {\n"
+         "  int rc = q_boot();\n"
+         "  if (rc == 0) rc = wb_w13c_cache(st, tree);\n"
+         "  if (rc == 0) rc = wb_w13c_scope(st);\n"
+         "  if (rc == 0) rc = wb_w13c_stack(st);\n"
+         "  if (rc == 0) rc = wb_w13c_walk(tree);\n"
+         "  if (rc == 0) rc = wb_w13c_list(st, tree);\n"
+         "  if (rc == 0) rc = wb_w13c_pref(tree);\n"
+         "  if (rc == 0) rc = wb_w13c_vec(st, tree);\n"
+         "  if (rc == 0) rc = wb_w13c_log(st, tree);\n"
+         "  if (rc == 0) rc = wb_w13c_small(st, tree);\n"
+         "  return rc;\n}\n"))
+
+  ;; Wave 13C leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
+  ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
+  (def q-leaf-mutants () -> (list (vec any))
+    (list (vec "LF left on the boot id" "(!= c 10)" "(!= c 11)" "w13c overlap boot_take case 0 got -1 want 1")
+          (vec "CR left on the boot id" "(!= c 13)" "(!= c 14)" "w13c overlap boot_take case 27 got -1 want 20")
+          (vec "tab trimmed instead of space" "(!= c 32)" "(!= c 9)" "w13c overlap boot_take case 81 got -1 want 128")
+          (vec "trimmed boot id unvalidated" "(or (= (call-leaf adm_sp_s_boot_ok b) 0) (>= n (len out)))"
+               "(or (< (call-leaf adm_sp_s_boot_ok b) 0) (>= n (len out)))"
+               "w13c overlap boot_take case 108 got 8 want -1")
+          (vec "exact-fit out rejected" "(>= n (len out))) (return -1))" "(>= (+ n 1) (len out))) (return -1))"
+               "w13c overlap boot_take case 1 got -1 want 1")
+          (vec "boot id stored one byte late" "(call-leaf adm_sp_s_put_staged out 0 b n)"
+               "(call-leaf adm_sp_s_put_staged out 1 b n)" "w13c overlap boot_take case 0 got 2 want 1")
+          (vec "staged copy NUL dropped" "(put! out (+ off k) 0)" "(put! out (+ off k) 1)"
+               "w12z overlap intent_name bytes case 0 got 0 want 1")
+          (vec "untrimmed id validated" "(slice-sub raw 0 n)" "(slice-sub raw 0 (len raw))"
+               "w13c overlap boot_take case 0 got -1 want 1")))
+
+  ;; Mutant prefix that puts a full 4,736-byte AdmStoreHandle back on an S4 create or S9 destroy frame.
+  (def- q-big () -> str "    AdmStoreHandle big;\n    handle_init(&big, store);\n")
+
+  ;; The S9 destroy name-dir scope open (mode 2), unique in adm_store_posix.c.
+  (def- q-dscope () -> str "    AdmStatus st = store_open_locked_name_dir(&nd, raw_name, 2")
+
+  ;; Wave 13C C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
+  ;; exact first "[FAIL] posix_leaf_s w12z+w13c check <n>" code the slim whitebox driver must print for it).
+  (def q-c-mutants () -> (list (vec any))
+    (list (vec "write on a read-only hit keeps its fd" "reopen = miss || (for_write && !sl->writable);" "reopen = miss;"
+               "413")
+          (vec "a reopened hit leaks its read-only fd" "if (!miss && reopen) close(sl->fd);"
+               "if (!miss && reopen) (void)sl;" "414")
+          (vec "a created cache entry leaves the dir clean" "miss ? &h->dir_dirty : NULL" "NULL" "417")
+          (vec "a reopened hit stays read-only" "sl->writable = for_write;" "sl->writable = false;" "415")
+          (vec "the LRU clock never advances" "sl->lru_tick = ++h->lru_clock;" "sl->lru_tick = h->lru_clock;" "355")
+          (vec "create keeps its name-dir scope" "fail_unlock:\n    name_dir_scope_close(&nd);"
+               "fail_unlock:\n    (void)nd;" "422")
+          (vec "destroy keeps its name-dir scope" "out:\n    name_dir_scope_close(&nd);" "out:\n    (void)nd;" "426")
+          (vec "create holds a 4,736-byte handle on its frame" "    AdmStatus st = adm_encode_name(raw_name, enc_name"
+               (cat (q-big) "    AdmStatus st = adm_encode_name(raw_name, enc_name") "483")
+          (vec "destroy holds a 4,736-byte handle on its frame" (q-dscope) (cat (q-big) (q-dscope)) "483")
+          (vec "destroy never plans with the probed class" "pass < 2 && dplan == 1" "pass < 1 && dplan == 1" "425")
+          (vec "a missing component maps through the write policy" "(next_fd == -2) ?" "(next_fd < 0) ?" "431")
+          (vec "a missing component is never created" "(mkdirat(cur_fd, comp, 0700) == 0 || errno == EEXIST)"
+               "(errno == EEXIST)" "432")
+          (vec "the listing cache stays valid" "    h->cached_eng_valid = false;\n    ListRowsCtx" "    ListRowsCtx"
+               "441")
+          (vec "a cached listing reports no rows" "(cr > 0) ? cr : 0, 12 };" "0, 12 };" "441")
+          (vec "a short destination keeps the cache copy" "(cr >= 0) ? 0 : walk_dir_entries"
+               "(cr >= -3) ? 0 : walk_dir_entries" "442")
+          (vec "manifest.1 prefetched from manifest.0" "k ? \"manifest.1\" : \"manifest.0\";" "\"manifest.0\";" "456")
+          (vec "prefetch ignores the manifest.1 scan bit" "(sm & (32u << k))" "(sm & 32u)" "451")
+          (vec "a bare vec leaf opens /" "(pv[0] == 0) ? \".\" : \"/\"" "\"/\"" "461")
+          (vec "a nested vec parent opens the whole path" "strndup(path, (size_t)pv[1])" "strdup(path)" "462")
+          (vec "an active log ledger starts at 0" "(lst.st_size > 0) ? (uint64_t)lst.st_size : 0u)" "0u)" "472")
+          (vec "a CORRUPT read reports the file size" "(gst != ADM_ERR_CORRUPT) ? (uint64_t)st.st_size : 0u"
+               "(uint64_t)st.st_size" "481"))))
