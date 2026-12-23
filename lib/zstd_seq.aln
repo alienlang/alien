@@ -10,7 +10,7 @@
           direct-exec-seqs exec-seqs-borrow exec-seqs-borrow-0 build-htab2-borrow decode-lits-borrow
           emit-u8-parse-fse fill-table-1280-wksp fill-lane-scratch-wksp sequence-count
           choose-lbase ensure-u8-room u8-copy-str-loop dict-len-of
-          mf-open-wksp! direct-u8-err-msg
+          mf-open-wksp! ent-wksp-init direct-u8-err-msg
           expand-budget expand-stream-budget
           prepare-table pack-fse-1280 pad-dict-range validate-block-header)
   (import compress_bytes :as b)
@@ -1103,29 +1103,31 @@
     `(let ((ec0# (b/min-size ,bcap (b/min-size (fx- ,u 256) (fx- ,lp 256)))))
        (if (and (fx= ,base 0) (fx> ,dn 0) (fx<= ,o ,wlim) (fx> ec0# ,wlim)) ,wlim ec0#)))
 
-  ;; Writes one non-final sequence (promoting `FCS < 0` literals once when `prom?` holds).
-  (def- write-seq-u8-prom ((out !u8-vec) (bcap i64) (fbase i64) (dict str) (du8 u8-vec)
-                           (lend i64) (lp i64) (l i64) (dist i64) (m i64) (pos i64) (prom? bool)) -> !u8-vec
-    (let* (((oa !u8-vec) (if prom? (promote-seq-space out bcap pos lp lend) out))
-           (lpa (if prom? (fx+ bcap 256) lp))
-           (lenda (if prom? (fx+ lpa (fx- lend lp)) lend)))
-      (u8-write-seq-u8-at oa fbase dict du8 lenda lpa l dist m pos)))
+  ;; Writes one non-final sequence (promoting `FCS < 0` literals when needed) and tags `[u2 - 4]` with `prom?`.
+  (def- write-seq-u8-prom ((out !u8-vec) (fbase i64) (cap i64) (dict str) (du8 u8-vec)
+                           (lend i64) (lp i64) (l i64) (dist i64) (m i64) (pos i64)) -> !u8-vec
+    (let* ((bcap (fx+ fbase cap)) (no1 (fx+ (fx+ pos l) m))
+           (prom? (seq-space-prom? (u8-vec-len out) no1 lp lend))
+           ((oa !u8-vec) (if prom? (promote-seq-space out bcap pos lp lend) out))
+           (lpa (if prom? (fx+ bcap 256) lp)) (lenda (if prom? (fx+ lpa (fx- lend lp)) lend))
+           ((o2 !u8-vec) (u8-write-seq-u8-at oa fbase dict du8 lenda lpa l dist m pos)))
+      (u8-vec-set o2 (fx- (u8-vec-len o2) 4) (if prom? 1 0))))
+
+  ;; Computes post-sequence `(values lenda lp2 ecap no1)` from `u2` and `pflag` (`1` when `write-seq-u8-prom` promoted).
+  (def- step-seq-after ((u2 i64) (pflag i64) (fbase i64) (cap i64) (dn i64) (wlim i64)
+                        (lend i64) (lp i64) (l i64) (m i64) (pos i64)) -> (values i64 i64 i64 i64)
+    (let* ((bcap (fx+ fbase cap)) (no1 (fx+ (fx+ pos l) m)) (lpa (if (fx= pflag 1) (fx+ bcap 256) lp))
+           (lenda (if (fx= pflag 1) (fx+ lpa (fx- lend lp)) lend)) (lp2 (fx+ lpa l)))
+      (values lenda lp2 (block-ecap bcap u2 lp2 fbase dn no1 wlim) no1)))
 
   ;; Direct self-tail-recursive step macro for `run-u8-seq-0` / `run-u8-seq-at` so even `--wasm-no-tail-call` compiles as O(1) loop.
   (defmacro step-seq-u8 (rec-fn has-base s dict du8 dn tab end floor lend cap wlim base nq ncnt lp nst l dist m rc rd pos out)
-    `(let* ((bcap# (fx+ ,base ,cap))
-            (no1# (fx+ (fx+ ,pos ,l) ,m))
-            (u0# (u8-vec-len ,out))
-            (prom?# (seq-space-prom? u0# no1# ,lp ,lend))
-            (lpa# (if prom?# (fx+ bcap# 256) ,lp))
-            (lenda# (if prom?# (fx+ lpa# (fx- ,lend ,lp)) ,lend))
-            ((o2# !u8-vec) (write-seq-u8-prom ,out bcap# ,base ,dict ,du8 ,lend ,lp ,l ,dist ,m ,pos prom?#))
-            (u2# (u8-vec-len o2#))
-            (lp2# (fx+ lpa# ,l))
-            (ecap# (block-ecap bcap# u2# lp2# ,base ,dn no1# ,wlim)))
-       ,(if has-base
-          `(,rec-fn ,s ,dict ,du8 ,dn ,tab ,end ,floor lenda# ,cap ecap# ,wlim ,base ,nq ,ncnt lp2# ,nst ,dist ,rc ,rd no1# o2#)
-          `(,rec-fn ,s ,dict ,du8 ,dn ,tab ,end ,floor lenda# ,cap ecap# ,wlim ,nq ,ncnt lp2# ,nst ,dist ,rc ,rd no1# o2#))))
+    `(let* (((o2# !u8-vec) (write-seq-u8-prom ,out ,base ,cap ,dict ,du8 ,lend ,lp ,l ,dist ,m ,pos)) (u2# (u8-vec-len o2#)))
+       (bind ((lenda# i64) (lp2# i64) (ecap# i64) (no1# i64))
+             (step-seq-after u2# (u8-vec-ref o2# (fx- u2# 4)) ,base ,cap ,dn ,wlim ,lend ,lp ,l ,m ,pos)
+         ,(if has-base
+            `(,rec-fn ,s ,dict ,du8 ,dn ,tab ,end ,floor lenda# ,cap ecap# ,wlim ,base ,nq ,ncnt lp2# ,nst ,dist ,rc ,rd no1# o2#)
+            `(,rec-fn ,s ,dict ,du8 ,dn ,tab ,end ,floor lenda# ,cap ecap# ,wlim ,nq ,ncnt lp2# ,nst ,dist ,rc ,rd no1# o2#)))))
 
   ;; Shared cold scalar sequence step (`final?` true for `count == 1`, false for `count > 1`).
   (defmacro slow-seq-step (rec-fn has-base final? s dict du8 dn tab end floor lend cap wlim base bit cnt lp st a c d pos out)
@@ -1236,14 +1238,10 @@
                      (cntt (u8-vec-u32-at ot (fx- ut 28))))
                 (if (fx= cntt 0)
                   ot
-                  (let ((bt (u8-vec-u56-at ot (fx- ut 40)))
-                        (errt (u8-vec-u32-at ot (fx- ut 32)))
-                        (lpt (u8-vec-u32-at ot (fx- ut 24)))
-                        (stt (u8-vec-u32-at ot (fx- ut 20)))
-                        (at1 (u8-vec-u32-at ot (fx- ut 16)))
-                        (ct1 (u8-vec-u32-at ot (fx- ut 12)))
-                        (dt1 (u8-vec-u32-at ot (fx- ut 8)))
-                        (post (u8-vec-u32-at ot (fx- ut 4))))
+                  (let ((bt (u8-vec-u56-at ot (fx- ut 40))) (errt (u8-vec-u32-at ot (fx- ut 32)))
+                        (lpt (u8-vec-u32-at ot (fx- ut 24))) (stt (u8-vec-u32-at ot (fx- ut 20)))
+                        (at1 (u8-vec-u32-at ot (fx- ut 16))) (ct1 (u8-vec-u32-at ot (fx- ut 12)))
+                        (dt1 (u8-vec-u32-at ot (fx- ut 8))) (post (u8-vec-u32-at ot (fx- ut 4))))
                     (if (fx= errt 0)
                       (slow-seq-step ,rec-fn ,has-base t ,s ,dict ,du8 ,dn ,tab ,end ,floor ,lend ,cap ,wlim ,base bt cntt lpt stt at1 ct1 dt1 post ot)
                       (slow-seq-step ,rec-fn ,has-base nil ,s ,dict ,du8 ,dn ,tab ,end ,floor ,lend ,cap ,wlim ,base bt cntt lpt stt at1 ct1 dt1 post ot)))))))))))
@@ -1851,17 +1849,19 @@
                                            ftab fs1 ht1 ht2 out2))))))))))))))
 
   ;; Extracts `(values bf hs0 flogs0 r1 r2 r3)` initial workspace state from optional dictionary `Entropy` and `extra-bf`.
-  (defmacro ent-wksp-init (ent extra-bf)
-    `(if (null ,ent)
-       (values ,extra-bf 0 0 1 4 8)
-       (let* ((flogs0# (entropy-flogs ,ent)) (dtree# (entropy-huff ,ent)) (ddepth# (h/huff-depth dtree#))
-              (b0# (if (and (fx> ddepth# 0) (not (null (h/huff-tab dtree#)))) 1 0))
-              (b1# (if (and (fx= b0# 1) (not (null (h/huff-tab2 dtree#)))) 2 0))
-              (ep# (entropy-packed ,ent)) (b2# (if (not (null ep#)) 4 0))
-              (b10# (if (and (null ep#) (fx> flogs0# 0)) 1024 0)))
-         (values (fxor ,extra-bf (fxor b0# (fxor b1# (fxor b2# b10#))))
-                 (if (fx= b0# 1) (fxor ddepth# (if (fx= b1# 2) 16 0)) 0)
-                 flogs0# (entropy-r1 ,ent) (entropy-r2 ,ent) (entropy-r3 ,ent)))))
+  (def ent-wksp-init ((ent (? Entropy)) (extra-bf i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (if (null ent)
+      (values extra-bf 0 0 1 4 8)
+      (let* ((flogs0 (entropy-flogs ent)) (dtree (entropy-huff ent)) (ddepth (h/huff-depth dtree))
+             (ht1 (h/huff-tab dtree)) (ht2 (h/huff-tab2 dtree)) (ep (entropy-packed ent))
+             (r1 (entropy-r1 ent)) (r2 (entropy-r2 ent)) (r3 (entropy-r3 ent))
+             (b0 (if (and (fx> ddepth 0) (not (null ht1))) 1 0))
+             (b1 (if (and (fx= b0 1) (not (null ht2))) 2 0))
+             (b2 (if (not (null ep)) 4 0))
+             (b10 (if (and (null ep) (fx> flogs0 0)) 1024 0)))
+        (values (fxor extra-bf (fxor b0 (fxor b1 (fxor b2 b10))))
+                (if (fx= b0 1) (fxor ddepth (if (fx= b1 2) 16 0)) 0)
+                flogs0 r1 r2 r3))))
 
   ;; Opens one frame at `p0` and runs `mf-blocks-wksp!` reusing `(ftab, fscr, htab, htab2)` across frames.
   (def mf-open-wksp! ((dst !u8-vec) (o0 i64) (s str) (p0 i64) (send i64)
