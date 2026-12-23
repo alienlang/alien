@@ -1,17 +1,26 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/posix_leaf_s_test.aln -- Typed Alien-S adm_store_posix_leaf_s.aln cross-target gate (Waves 10F,
-;;; 11D). Checks, all fail-closed with explicit [SKIP] lines for missing optional tools:
-;;; (1) --emit-header prototypes match ext/db_mobile/core/adm_leaf_s.h 1:1 (verbatim lines + strict C11 redeclaration).
+;;; 11D, 12F). Checks, all fail-closed with explicit [SKIP] lines for missing optional tools:
+;;; (1) Every --emit-header prototype is verbatim in-tree (the 5 pre-W12F ones in adm_leaf_s.h, the 4 Wave 12F ones in
+;;;     adm_store_posix.c's hidden-visibility block) and all 9 redeclare cleanly under strict C11.
 ;;; (2) C11 unit + parity (pre-Wave-10F/11D C reference oracles) + NULL/bounds/overflow + guard-page driver on x86-64
 ;;;     under ASan/UBSan and under Valgrind.
 ;;; (3) The same driver built freestanding for AArch64 (clang + ld.lld, no libc) and run under qemu-aarch64.
 ;;; (4) Whitebox integration: adm_store_posix.c ancestry_flush, delete_edition_contents_except_depth, the edition-dir
 ;;;     and engine-file listings, LRU name copy, log-ledger retire on delete, and adm_store_destroy_name driven
 ;;;     through the leaf on a real directory tree under ASan/UBSan.
+;;; (5) Wave 12F: Alien-generated tables (name_dir_plan, pinned_fd, rows_copy, name_class; expectations from Alien
+;;;     models and the retired GC validators) run through a minimal C bridge with pre-W12F legacy oracles on x86-64
+;;;     (ASan/UBSan, Valgrind) and AArch64 (qemu), whitebox W12F paths (name-dir plan, pinned fds, cache handoff and
+;;;     corrupt-count rescan at capacity 40, vec copy, marker persistence incl. a short-write-then-EIO marker still
+;;;     flushed before close, manifest fallback), an unmutated plain-build baseline (exit 0 + [PASS]), and a leaf
+;;;     mutant-kill gate requiring exit 3 plus each mutant's exact [MISMATCH] check/case line and no [PASS].
 
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
+(import db_mobile.store :as st)
+(import db_mobile.segment :as sg)
 
 ;; Locate the Alien checkout root containing ext/db_mobile/core/adm_types.h.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -492,6 +501,328 @@
 (def- drv-src ((prelude str) (extra str)) -> str
   (cat prelude (drv-core-a) (drv-core-b) (drv-core-c) (drv-core-e) (drv-core-f) (drv-core-g) extra (drv-core-d)))
 
+;; ---------------------------------------------------------------------------
+;; Wave 12F: Alien-generated case tables (expected values from Alien models and the retired GC validators) and the
+;; minimal C ABI bridge (sanitizer harness + pre-W12F legacy oracles) for the four W12F leaves.
+;; ---------------------------------------------------------------------------
+
+;; DB_U60_MAX (2^60 - 1), the largest canonical engine sequence number.
+(def- w-u60 () -> i64 1152921504606846975)
+
+;; One step of a 31-bit LCG so every generated table is deterministic.
+(def- w-lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Concatenate xs in order through a single strbuf (O(total bytes)).
+(def- w-join ((xs (list str)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (w-join (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+;; C literal for a generated name (the alphabets exclude quote and backslash), or NULL for nil.
+(def- w-cstr ((s (? str))) -> str (if (null s) "NULL" (cat "\"" s "\"")))
+
+;; Byte length of a generated name (0 for nil).
+(def- w-len ((s (? str))) -> i64 (if (null s) 0 (len s)))
+
+;; Operand domain for name_dir_plan: (C literal, Alien proxy); the proxies preserve every range comparison.
+(def- w-ndp-vals () -> (vec any)
+  (vec (vec "-2" -2) (vec "-1" -1) (vec "0" 0) (vec "1" 1) (vec "2" 2) (vec "3" 3) (vec "4" 4) (vec "5" 5)
+       (vec "INT64_MIN" -99) (vec "INT64_MAX" 99)))
+
+;; Pre-W12F store_open_locked_name_dir model: 1 open, 2 mkdir + open, 0 done, else a negative AdmStatus.
+(def- w-ndp-model ((m i64) (s i64) (k i64)) -> i64
+  (cond
+    ((or (fx< m 0) (fx> m 2) (fx< k 0) (fx< s 0) (fx> s 1)) -1)
+    ((fx= s 1) (cond ((or (fx= m 0) (fx> k 1)) -1) ((fx= k 1) -7) ((fx= m 1) -4) (t -6)))
+    ((fx= m 0) (if (fx= k 0) 1 -1))
+    ((fx= k 0) 1)
+    ((fx= k 1) (if (fx= m 1) -4 -6))
+    ((fx= k 2) (if (fx= m 1) 2 0))
+    ((fx= k 3) -7)
+    (t -1)))
+
+;; True iff (m, s, k) is a cell the pre-W12F C branches could reach (compared against the C legacy oracle).
+(def- w-ndp-dom ((m i64) (s i64) (k i64)) -> bool
+  (or (and (fx= m 0) (fx= s 0) (fx= k 0))
+      (and (or (fx= m 1) (fx= m 2)) (fx= s 0) (fx>= k 0) (fx<= k 3))
+      (and (or (fx= m 1) (fx= m 2)) (fx= s 1) (fx>= k 0) (fx<= k 1))))
+
+;; All 1,000 (mode, step, k) cells as C rows { mode, step, k, want, in-domain }.
+(def- w-ndp-loop ((i i64) (acc (list str))) -> (list str)
+  (if (fx>= i 1000)
+    acc
+    (let* ((vs (w-ndp-vals))
+           (a (at vs (fx/ i 100)))
+           (b (at vs (fxmod (fx/ i 10) 10)))
+           (c (at vs (fxmod i 10)))
+           (m (at a 1)) (s (at b 1)) (k (at c 1)))
+      (w-ndp-loop (fx+ i 1)
+                  (cons (cat "  { " (at a 0) ", " (at b 0) ", " (at c 0) ", " (str (w-ndp-model m s k)) ", "
+                             (if (w-ndp-dom m s k) "1" "0") " },\n")
+                        acc)))))
+
+;; Names for the pinned-fd table: manifests, canonical/non-canonical/oversized logs, other engine names, nil.
+(def- w-pin-names () -> (vec any)
+  (vec "manifest.0" "manifest.1" "manifest.2" "manifest00" "manifest.10" "log-5.adml" "log-6.adml" "log-05.adml"
+       "log-1.adml" "log-1152921504606846975.adml" "log-1152921504606846976.adml" "log-18446744073709551615.adml"
+       "log-5.admlx" "log-5.adm" "seg-5-0.adms" "genesis.adms" "" "log-.adml" "LOG-5.adml" nil))
+
+;; Active-log sequences: (C literal, Alien proxy, legacy-comparable); proxies <= 0 stand for 0 / negative / > U60.
+(def- w-pin-seqs () -> (vec any)
+  (vec (vec "0" 0 t) (vec "-1" -1 nil) (vec "5" 5 t) (vec "6" 6 t) (vec "1" 1 t) (vec "1152921504606846975LL" (w-u60) t)
+       (vec "1152921504606846976LL" -2 nil) (vec "INT64_MIN" -3 nil)))
+
+;; W12F pinned routing model (the canonical log check is the retired GC segment validator).
+(def- w-pin-model ((nm (? str)) (m0 i64) (m1 i64) (lfd i64) (lseq i64)) -> i64
+  (cond
+    ((null nm) -1)
+    ((equal nm "manifest.0") (if (fx>= m0 0) m0 -1))
+    ((equal nm "manifest.1") (if (fx>= m1 0) m1 -1))
+    ((or (fx< lfd 0) (fx<= lseq 0)) -1)
+    ((sg/log-filename-valid-p lseq nm) lfd)
+    (t -1)))
+
+;; All 1,920 pinned cases (20 names x m0 {-1,3} x m1 {-1,4} x lfd {-1,0,7} x 8 seqs) as C WPin rows.
+(def- w-pin-loop ((i i64) (acc (list str))) -> (list str)
+  (if (fx>= i 1920)
+    acc
+    (let* ((nm (at (w-pin-names) (fxmod i 20)))
+           (r (fx/ i 20))
+           (m0 (if (fx= (fxmod r 2) 0) -1 3))
+           (m1 (if (fx= (fxmod (fx/ r 2) 2) 0) -1 4))
+           (lfd (at (vec -1 0 7) (fxmod (fx/ r 4) 3)))
+           (sq (at (w-pin-seqs) (fx/ r 12)))
+           (cmp (and (not (null nm)) (at sq 2))))
+      (w-pin-loop (fx+ i 1)
+                  (cons (cat "  { " (w-cstr nm) ", " (str (w-len nm)) ", " (str m0) ", " (str m1) ", " (str lfd) ", "
+                             (at sq 0) ", " (str (w-pin-model nm m0 m1 lfd (at sq 1))) ", " (if cmp "1" "0") " },\n")
+                        acc)))))
+
+;; rows_copy operand domains: (C literal, Alien proxy); INT64 extremes use far-out-of-range proxies.
+(def- w-row-dl () -> (vec any)
+  (vec (vec "0" 0) (vec "63" 63) (vec "64" 64) (vec "127" 127) (vec "128" 128) (vec "2048" 2048) (vec "4096" 4096)
+       (vec "8192" 8192) (vec "-1" -1) (vec "INT64_MIN" -1099511627776) (vec "INT64_MAX" 1099511627776)))
+
+;; Source lengths (<= the 4 KiB driver backing) plus negatives.
+(def- w-row-sl () -> (vec any)
+  (vec (vec "2048" 2048) (vec "0" 0) (vec "64" 64) (vec "2047" 2047) (vec "1" 1) (vec "-1" -1)
+       (vec "INT64_MIN" -1099511627776)))
+
+;; Row counts around the 32-row engine cache and the INT64 extremes.
+(def- w-row-cnt () -> (vec any)
+  (vec (vec "0" 0) (vec "1" 1) (vec "2" 2) (vec "31" 31) (vec "32" 32) (vec "33" 33) (vec "64" 64) (vec "-1" -1)
+       (vec "INT64_MAX" 1099511627776) (vec "INT64_MIN" -1099511627776)))
+
+;; Strides: the 64-byte engine row, small/large legal strides, and illegal ones.
+(def- w-row-stride () -> (vec any)
+  (vec (vec "64" 64) (vec "1" 1) (vec "0" 0) (vec "-1" -1) (vec "32" 32) (vec "2048" 2048) (vec "4096" 4096)
+       (vec "INT64_MIN" -1099511627776)))
+
+;; W12F rows_copy model: cnt, -3 when dst holds fewer rows, -2 on NULL/negative/oversized arguments.
+(def- w-row-model ((dl i64) (sl i64) (cnt i64) (stride i64) (dnull bool) (snull bool)) -> i64
+  (cond
+    ((or snull (fx< dl 0) (fx< sl 0) (and dnull (not (fx= dl 0)))) -2)
+    ((or (fx< stride 1) (fx< cnt 0) (fx> cnt (fx/ sl stride))) -2)
+    ((fx> cnt (fx/ dl stride)) -3)
+    (t cnt)))
+
+;; One rows_copy C WRow line; the legacy oracle applies to the real engine-cache shape (64-byte rows, 32-row source).
+(def- w-row-line ((dl (vec any)) (sl (vec any)) (cn (vec any)) (sd (vec any)) (dnull bool) (snull bool)) -> str
+  (let* ((cmp (and (fx= (at sd 1) 64) (fx= (at sl 1) 2048) (not dnull) (not snull) (fx>= (at dl 1) 0)
+                   (fx>= (at cn 1) 0) (fx<= (at cn 1) 32))))
+    (cat "  { " (at dl 0) ", " (at sl 0) ", " (at cn 0) ", " (at sd 0) ", " (if dnull "1" "0") ", " (if snull "1" "0")
+         ", " (str (w-row-model (at dl 1) (at sl 1) (at cn 1) (at sd 1) dnull snull)) ", " (if cmp "1" "0") " },\n")))
+
+;; 3,000 LCG-drawn rows_copy cases (1 in 8 with a NULL dst or src).
+(def- w-row-loop ((i i64) (x i64) (acc (list str))) -> (list str)
+  (if (fx>= i 3000)
+    acc
+    (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (x3 (w-lcg x2)) (x4 (w-lcg x3)) (x5 (w-lcg x4)))
+      (w-row-loop (fx+ i 1) x5
+                  (cons (w-row-line (at (w-row-dl) (fxmod (fx/ x1 8) 11)) (at (w-row-sl) (fxmod (fx/ x2 8) 7))
+                                    (at (w-row-cnt) (fxmod (fx/ x3 8) 10)) (at (w-row-stride) (fxmod (fx/ x4 8) 8))
+                                    (fx= (fxmod (fx/ x5 8) 8) 0) (fx= (fxmod (fx/ x5 64) 8) 1))
+                        acc)))))
+
+;; Fixed rows_copy boundary cases: capacity and source-row edges at exactly one row beyond.
+(def- w-row-fixed () -> (list str)
+  (list (w-row-line (vec "63" 63) (vec "2048" 2048) (vec "1" 1) (vec "64" 64) nil nil)
+        (w-row-line (vec "4096" 4096) (vec "2047" 2047) (vec "32" 32) (vec "64" 64) nil nil)
+        (w-row-line (vec "64" 64) (vec "0" 0) (vec "1" 1) (vec "64" 64) nil nil)
+        (w-row-line (vec "2048" 2048) (vec "2048" 2048) (vec "32" 32) (vec "64" 64) nil nil)
+        (w-row-line (vec "0" 0) (vec "2048" 2048) (vec "0" 0) (vec "64" 64) t nil)
+        (w-row-line (vec "0" 0) (vec "2048" 2048) (vec "1" 1) (vec "64" 64) t nil)))
+
+;; Retired GC answer for a name: 1 edition dir, 2 S4-created engine file, 3 later engine file, 0 anything else.
+(def- w-cls-model ((nm (? str))) -> i64
+  (cond
+    ((null nm) 0)
+    ((st/edition-dir-valid-p nm) 1)
+    ((not (and (fx<= (len nm) 32) (st/engine-file-name-p nm))) 0)
+    ((or (equal nm "manifest.0") (equal nm "manifest.1") (equal nm "genesis.adms") (equal nm "log-1.adml")) 2)
+    (t 3)))
+
+;; Valid and boundary name templates the name-class fuzz mutates.
+(def- w-cls-templates () -> (vec any)
+  (vec "ed-0123456789abcdef" "ed-fedcba9876543210" "log-42.adml" "log-1.adml" "log-1152921504606846975.adml"
+       "seg-7-0.adms" "seg-12-34.adms" "seg-1-1152921504606846975.adms" "manifest.0" "manifest.1" "genesis.adms"
+       "log-1152921504606846976.adml" "seg-1152921504606846976-0.adms" "seg-01-0.adms" "seg-1-00.adms" "log-01.adml"
+       "seg-1152921504606846975-123.adms" "seg-1152921504606846975-1234.adms" "ed-0123456789abcdeg"
+       "ed-0123456789ABCDEF"))
+
+;; Mutate template t by LCG state x: keep, replace, delete, insert, or truncate one position.
+(def- w-mutate ((t0 str) (x i64)) -> str
+  (let* ((n (len t0)) (al "ed-0123456789abcfgls.mnitxL") (op (fxmod (fx/ x 8) 6))
+         (p (fxmod (fx/ x 64) (fx+ n 1))) (q (fx/ x 4096)) (j (fxmod q (len al))) (ch (sub al j (fx+ j 1))))
+    (cond
+      ((or (fx= op 0) (fx= n 0)) t0)
+      ((and (fx= op 1) (fx< p n)) (cat (sub t0 0 p) ch (sub t0 (fx+ p 1) n)))
+      ((and (fx= op 2) (fx< p n)) (cat (sub t0 0 p) (sub t0 (fx+ p 1) n)))
+      ((fx= op 3) (cat (sub t0 0 p) ch (sub t0 p n)))
+      ((fx= op 4) (sub t0 0 p))
+      (t (cat t0 ch)))))
+
+;; One C WCls line for name nm.
+(def- w-cls-line ((nm (? str))) -> str
+  (cat "  { " (w-cstr nm) ", " (str (w-len nm)) ", " (str (w-cls-model nm)) " },\n"))
+
+;; 6,000 LCG-mutated names (single and double mutations) plus every template and a NULL row.
+(def- w-cls-loop ((i i64) (x i64) (acc (list str))) -> (list str)
+  (if (fx>= i 6000)
+    acc
+    (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (x3 (w-lcg x2))
+           (tp (at (w-cls-templates) (fxmod (fx/ x1 8) 20)))
+           (m1 (w-mutate tp x2))
+           (nm (if (fx= (fxmod (fx/ x3 8) 3) 0) (w-mutate m1 x3) m1)))
+      (w-cls-loop (fx+ i 1) x3 (cons (w-cls-line nm) acc)))))
+
+;; Template rows (unmutated) followed by the NULL row.
+(def- w-cls-fixed ((i i64) (acc (list str))) -> (list str)
+  (if (fx>= i 20)
+    (reverse (cons (w-cls-line nil) acc))
+    (w-cls-fixed (fx+ i 1) (cons (w-cls-line (at (w-cls-templates) i)) acc))))
+
+;; The WCls typedef and name-class table (shared by the W12F driver and the whitebox GC-oracle check).
+(def- w-cls-table () -> str
+  (w-join (append (list "typedef struct WCls { const char *s; int64_t n, want; } WCls;\n"
+                        "static const WCls k_cls[] = {\n")
+                  (append (w-cls-fixed 0 nil) (append (reverse (w-cls-loop 0 12345 nil)) (list "};\n"))))
+          (strbuf-new 262144)))
+
+;; All four Alien-generated W12F tables as C source.
+(def- w-tables () -> str
+  (cat (w-join (append (list "static const int64_t k_ndp[][5] = {\n")
+                       (append (reverse (w-ndp-loop 0 nil)) (list "};\n")))
+               (strbuf-new 65536))
+       "typedef struct WPin { const char *s; int64_t n, m0, m1, lfd, lseq, want, cmp; } WPin;\n"
+       (w-join (append (list "static const WPin k_pin[] = {\n") (append (reverse (w-pin-loop 0 nil)) (list "};\n")))
+               (strbuf-new 262144))
+       "typedef struct WRow { int64_t dl, sl, cnt, stride, dnull, snull, want, cmp; } WRow;\n"
+       (w-join (append (list "static const WRow k_rows[] = {\n")
+                       (append (w-row-fixed) (append (reverse (w-row-loop 0 777 nil)) (list "};\n"))))
+               (strbuf-new 262144))
+       (w-cls-table)))
+
+;; W12F C bridge part 1: [MISMATCH] reporter (exit status 3) and the pre-W12F legacy oracles.
+(def- w-bridge-a () -> str
+  (cat "#define W_MISMATCH 3\n"
+       "static int64_t g_wchecks = 0;\n"
+       "static int w_bad(const char *leaf, int64_t i, int64_t got, int64_t want) {\n"
+       "  out_s(\"[MISMATCH] posix_leaf_s w12f \"); out_s(leaf); out_s(\" case \"); out_i(i);\n"
+       "  out_s(\" got \"); out_i(got); out_s(\" want \"); out_i(want); out_s(\"\\n\");\n"
+       "  return W_MISMATCH;\n}\n"
+       "#define W_EQ(leaf, i, got, want) do { g_wchecks++; if ((got) != (want)) return w_bad(leaf, i, got, want); } "
+       "while (0)\n"
+       "/* Pre-W12F store_open_locked_name_dir outcome per reachable (mode, step, k): 1 open, 2 mkdir+open, 0 done */\n"
+       "static int64_t ref_ndp(int64_t mode, int64_t step, int64_t k) {\n"
+       "  if (step == 1) return (k == 0) ? ((mode == 1) ? -4 : -6) : -7;\n"
+       "  if (mode == 1) return (k == 0) ? 1 : (k == 1) ? -4 : (k == 2) ? 2 : -7;\n"
+       "  if (mode == 2) return (k == 0) ? 1 : (k == 1) ? -6 : (k == 2) ? 0 : -7;\n"
+       "  return 1;\n}\n"
+       "/* Pre-W12F cache_get_fd pinned routing: the real adm_core_leaf_s name classifier + canonical log matcher. */\n"
+       "static int64_t ref_pin(const char *s, int64_t n, int64_t m0, int64_t m1, int64_t lfd, int64_t lseq) {\n"
+       "  int64_t fk = adm_s_ed_scan_classify_name((const uint8_t *)s, n);\n"
+       "  if (fk == 6 && m0 >= 0) return m0;\n"
+       "  if (fk == 7 && m1 >= 0) return m1;\n"
+       "  if (lfd >= 0 && (uint64_t)lseq > 0u && adm_s_log_name_eq((const uint8_t *)s, n, lseq) != 0) return lfd;\n"
+       "  return -1;\n}\n"
+       "static uint8_t g_wdst[8192], g_wleg[8192], g_wexp[8192], g_wsrc[4096];\n"
+       "static void w_copy(uint8_t *d, const uint8_t *s, int64_t n) { for (int64_t i = 0; i < n; i++) d[i] = s[i]; }\n"
+       "static void w_fill(uint8_t *p, int64_t n) { volatile uint8_t *q = p; for (int64_t i = 0; i < n; i++) "
+       "q[i] = 0xA5; }\n"
+       "static int64_t w_same(const uint8_t *a, const uint8_t *b) { for (int i = 0; i < 8192; i++) if (a[i] != b[i]) "
+       "return 0; return 1; }\n"
+       "/* Pre-W12F list_engine_files cache handoff: cnt <= cap 64-byte rows are copied, else rescan (-3). */\n"
+       "static int64_t ref_rows(int64_t dl, int64_t cnt) {\n"
+       "  if ((uint64_t)cnt > (uint64_t)dl / 64u) return -3;\n"
+       "  w_copy(g_wleg, g_wsrc, cnt * 64);\n"
+       "  return cnt;\n}\n"))
+
+;; W12F C bridge part 2: table walk; every row checks the Alien expectation, then the legacy oracle where reachable.
+(def- w-bridge-b () -> str
+  (cat "#define W_N(t) ((int64_t)(sizeof(t) / sizeof((t)[0])))\n"
+       "static int w_run(void) {\n"
+       "  for (int64_t i = 0; i < W_N(k_ndp); i++) {\n"
+       "    const int64_t *c = k_ndp[i];\n"
+       "    int64_t got = adm_sp_s_name_dir_plan(c[0], c[1], c[2]);\n"
+       "    W_EQ(\"name_dir_plan\", i, got, c[3]);\n"
+       "    if (c[4]) W_EQ(\"name_dir_plan legacy\", i, got, ref_ndp(c[0], c[1], c[2]));\n"
+       "  }\n"
+       "  for (int64_t i = 0; i < W_N(k_pin); i++) {\n"
+       "    const WPin *c = &k_pin[i];\n"
+       "    int64_t got = adm_sp_s_pinned_fd((const uint8_t *)c->s, c->n, c->m0, c->m1, c->lfd, c->lseq);\n"
+       "    W_EQ(\"pinned_fd\", i, got, c->want);\n"
+       "    if (c->cmp) W_EQ(\"pinned_fd legacy\", i, got, ref_pin(c->s, c->n, c->m0, c->m1, c->lfd, c->lseq));\n"
+       "  }\n"
+       "  for (int i = 0; i < 4096; i++) g_wsrc[i] = (uint8_t)(i * 7 + 1);\n"
+       "  for (int64_t i = 0; i < W_N(k_rows); i++) {\n"
+       "    const WRow *c = &k_rows[i];\n"
+       "    w_fill(g_wdst, 8192); w_fill(g_wleg, 8192); w_fill(g_wexp, 8192);\n"
+       "    int64_t got = adm_sp_s_rows_copy(c->dnull ? NULL : g_wdst, c->dl, c->snull ? NULL : g_wsrc, c->sl, c->cnt, "
+       "c->stride);\n"
+       "    W_EQ(\"rows_copy\", i, got, c->want);\n"
+       "    if (c->want > 0) w_copy(g_wexp, g_wsrc, c->want * c->stride);\n"
+       "    W_EQ(\"rows_copy bytes\", i, w_same(g_wdst, g_wexp), 1);\n"
+       "    if (c->cmp) {\n"
+       "      W_EQ(\"rows_copy legacy\", i, (got < 0) ? -3 : got, ref_rows(c->dl, c->cnt));\n"
+       "      W_EQ(\"rows_copy legacy bytes\", i, w_same(g_wdst, g_wleg), 1);\n"
+       "    }\n"
+       "  }\n"
+       "  for (int64_t i = 0; i < W_N(k_cls); i++)\n"
+       "    W_EQ(\"name_class\", i, adm_sp_s_name_class((const uint8_t *)k_cls[i].s, k_cls[i].n), k_cls[i].want);\n"
+       "  return 0;\n}\n"
+       "int main(void) {\n"
+       "  int rc = w_run();\n"
+       "  if (rc == 0) rc = extra_tests();\n"
+       "  if (rc != 0) return rc;\n"
+       "  out_s(\"[PASS] posix_leaf_s w12f (\"); out_i(g_wchecks);\n"
+       "  out_s(\" checks vs Alien-generated expectations + pre-W12F oracles)\\n\");\n"
+       "  return 0;\n}\n"))
+
+;; W12F hosted extra: every borrowed name/source slice ends flush against a PROT_NONE page (over-read faults).
+(def- w-bridge-guard () -> str
+  (cat "static int extra_tests(void) {\n"
+       "  long psz = sysconf(_SC_PAGESIZE); size_t pg = (psz > 0) ? (size_t)psz : 4096u;\n"
+       "  uint8_t *m = (uint8_t *)mmap(NULL, pg * 2u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+       "  if (m == MAP_FAILED || mprotect(m + pg, pg, PROT_NONE) != 0) return 120;\n"
+       "  static const char *const nm[4] = { \"log-5.adml\", \"seg-1-0.adms\", \"ed-0123456789abcdef\",\n"
+       "                                     \"manifest.1\" };\n"
+       "  static const int64_t wc[4] = { 3, 3, 1, 2 }, wp[4] = { 9, -1, -1, 4 };\n"
+       "  int rc = 0;\n"
+       "  for (int k = 0; k < 4 && rc == 0; k++) {\n"
+       "    int64_t n = 0; while (nm[k][n] != 0) n++;\n"
+       "    uint8_t *p = m + pg - (size_t)n; w_copy(p, (const uint8_t *)nm[k], n);\n"
+       "    if (adm_sp_s_name_class(p, n) != wc[k]) rc = w_bad(\"guard name_class\", k, -2, wc[k]);\n"
+       "    else if (adm_sp_s_pinned_fd(p, n, 3, 4, 9, 5) != wp[k]) rc = w_bad(\"guard pinned_fd\", k, -2, wp[k]);\n"
+       "  }\n"
+       "  uint8_t dst[128];\n"
+       "  if (rc == 0 && adm_sp_s_rows_copy(dst, 128, m + pg - 128u, 128, 2, 64) != 2)\n"
+       "    rc = w_bad(\"guard rows_copy\", 0, -2, 2);\n"
+       "  munmap(m, pg * 2u);\n"
+       "  return rc;\n}\n"))
+
+;; Full W12F driver source for one prelude (the hosted guard-page extra, or "" with the freestanding prelude).
+(def- w-drv-src ((prelude str) (extra str)) -> str
+  (cat prelude (w-tables) (w-bridge-a) extra (w-bridge-b)))
+
 ;; Compile the leaf for target into wd/<name>.o with --emit-header wd/<name>.h; returns the exec result.
 (def- compile-leaf ((root str) (wd str) (tgt str) (name str)) -> (tuple i64 str str) !exec
   (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
@@ -499,6 +830,17 @@
                      "--file" (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
                      "--out-obj" (sh/path-join wd (cat name ".o")))
                ""))
+
+;; Compile Typed Alien-S src for tgt into obj (no header); used for leaf mutants and the pre-W12F oracle leaf.
+(def- compile-s-obj ((root str) (src str) (tgt str) (obj str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                     "--file" src "--out-obj" obj)
+               ""))
+
+;; Compile lib/db_mobile/adm_core_leaf_s.aln (pre-W12F classify/log-match oracle) for tgt into wd/w12f_cleaf_<tag>.o.
+(def- compile-w12f-cleaf ((root str) (wd str) (tgt str) (tag str)) -> (tuple i64 str str) !exec
+  (compile-s-obj root (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln") tgt
+                 (sh/path-join wd (cat "w12f_cleaf_" tag ".o"))))
 
 ;; Every adm_sp_s_* prototype line in the emitted header, in order.
 (def- sp-proto-lines ((xs (list str)) (acc (list str))) -> (list str)
@@ -511,36 +853,60 @@
 (def- missing-protos ((xs (list str)) (hdr-text str) (n i64)) -> i64
   (if (null xs) n (missing-protos (cdr xs) hdr-text (if (s/contains hdr-text (car xs)) n (fx+ n 1)))))
 
-;; Check (1): emitted header prototypes appear verbatim in adm_leaf_s.h and redeclare cleanly under strict C11.
+;; First n elements of xs (the pre-W12F prototypes lead the emitted header in definition order).
+(def- take-n ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; xs without its first n elements.
+(def- drop-n ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Strict C11 TU redeclaring all 9 leaves (emitted header around adm_leaf_s.h) plus typed function-pointer bindings.
+(def- header-tu ((hdr str)) -> str
+  (cat "#include \"" hdr "\"\n#include \"adm_leaf_s.h\"\n#include \"" hdr "\"\n"
+       "int64_t (*const g_p0)(uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
+       " const uint8_t *, int64_t) = adm_sp_s_ancestry_step;\n"
+       "int64_t (*const g_p1)(uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
+       " const uint8_t *, int64_t) = adm_sp_s_batch_push;\n"
+       "int64_t (*const g_p2)(uint8_t *, int64_t, int64_t, int64_t, const uint8_t *,"
+       " int64_t) = adm_sp_s_row_push;\n"
+       "int64_t (*const g_p3)(int64_t, const uint8_t *, int64_t) = adm_sp_s_seq_name;\n"
+       "int64_t (*const g_p4)(const uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
+       " uint8_t *, int64_t) = adm_sp_s_destroy_actions;\n"
+       "int64_t (*const g_p5)(int64_t, int64_t, int64_t) = adm_sp_s_name_dir_plan;\n"
+       "int64_t (*const g_p6)(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_pinned_fd;\n"
+       "int64_t (*const g_p7)(uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t) = adm_sp_s_rows_copy;\n"
+       "int64_t (*const g_p8)(const uint8_t *, int64_t) = adm_sp_s_name_class;\n"))
+
+;; Check (1): the 5 pre-W12F emitted prototypes are verbatim in adm_leaf_s.h, the 4 Wave 12F ones are verbatim in
+;; adm_store_posix.c (no new non-.aln header under the Pure-Alien freeze), and all 9 redeclare under strict C11.
 (def- check-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
          (hdr (sh/path-join wd "pleaf_host.h"))
          (protos (sp-proto-lines (s/split-lines (read-file hdr)) nil))
-         (miss (missing-protos protos (read-file (sh/path-join core-dir "adm_leaf_s.h")) 0))
+         (miss (missing-protos (take-n protos 5 nil) (read-file (sh/path-join core-dir "adm_leaf_s.h")) 0))
+         (miss2 (missing-protos (drop-n protos 5) (read-file (sh/path-join core-dir "adm_store_posix.c")) 0))
          (tu (sh/path-join wd "pleaf_hdr_tu.c"))
-         (_w (write-file tu (cat "#include \"" hdr "\"\n#include \"adm_leaf_s.h\"\n#include \"" hdr "\"\n"
-                                 "int64_t (*const g_p0)(uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
-                                 " const uint8_t *, int64_t) = adm_sp_s_ancestry_step;\n"
-                                 "int64_t (*const g_p1)(uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
-                                 " const uint8_t *, int64_t) = adm_sp_s_batch_push;\n"
-                                 "int64_t (*const g_p2)(uint8_t *, int64_t, int64_t, int64_t, const uint8_t *,"
-                                 " int64_t) = adm_sp_s_row_push;\n"
-                                 "int64_t (*const g_p3)(int64_t, const uint8_t *, int64_t) = adm_sp_s_seq_name;\n"
-                                 "int64_t (*const g_p4)(const uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
-                                 " uint8_t *, int64_t) = adm_sp_s_destroy_actions;\n")))
+         (_w (write-file tu (header-tu hdr)))
          (rc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)
                                 "-fsyntax-only" tu) "")))
     (cond
-      ((not (fx= (len protos) 5))
-       (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 5 adm_sp_s_* prototypes, got "
+      ((not (fx= (len protos) 9))
+       (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 9 adm_sp_s_* prototypes, got "
                               (str (len protos))))
               1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] posix_leaf_s header: " (str miss)
-                              " prototype(s) not verbatim in adm_leaf_s.h"))
+                              " pre-W12F prototype(s) not verbatim in adm_leaf_s.h"))
+              1))
+      ((not (fx= miss2 0))
+       (progn (print-err (cat "[FAIL] posix_leaf_s header: " (str miss2)
+                              " W12F prototype(s) not verbatim in adm_store_posix.c"))
               1))
       ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s header C11 redeclaration: " (at rc 2))) 1))
-      (t (progn (print "[PASS] posix_leaf_s --emit-header == adm_leaf_s.h (5 prototypes, strict C11)") 0)))))
+      (t (progn (print (cat "[PASS] posix_leaf_s --emit-header verbatim (5 in adm_leaf_s.h + 4 in adm_store_posix.c; "
+                            "strict C11 redeclaration of all 9)"))
+                0)))))
 
 ;; Build drv.c + leaf object with flags into exe and run it (optionally under a runner prefix); 0 on [PASS].
 (def- build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
@@ -552,31 +918,44 @@
           (progn (print (cat "[PASS] " label ": " (s/trim (at rr 1)))) 0)
           (progn (print-err (cat "[FAIL] " label " run rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))) 1))))))
 
-;; Check (2): hosted x86-64 driver under ASan/UBSan, then a plain -O1 -g build under Valgrind (memcheck, leak-check).
-(def- check-hosted ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+;; Build srcs (driver .c + objects) under ASan/UBSan and then plain -O1 -g under Valgrind; tag names the binaries.
+(def- hosted-pair ((wd str) (tag str) (srcs (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((base (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic") srcs))
+         (san-cc (sp/san-cc-or-skip! 'asan-ubsan nil (cat "posix_leaf_s " tag " ASan/UBSan driver")))
+         (asan (sh/path-join wd (cat "pleaf_" tag "_asan")))
+         (r1 (if (null san-cc)
+               0
+               (build-run (cat "posix_leaf_s " tag " x86-64 ASan/UBSan")
+                          (append (list san-cc "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
+                                  (append base (list "-o" asan)))
+                          (list asan))))
+         (vg (sh/sys-which "valgrind"))
+         (cc (or (sh/sys-which "cc") (sh/sys-which "gcc") (sh/sys-which "clang")))
+         (vexe (sh/path-join wd (cat "pleaf_" tag "_vg")))
+         (r2 (cond
+               ((null vg) (progn (print (cat "[SKIP] posix_leaf_s " tag " Valgrind: valgrind not found")) 0))
+               ((null cc) (progn (print (cat "[SKIP] posix_leaf_s " tag " Valgrind: C compiler not found")) 0))
+               (t (build-run (cat "posix_leaf_s " tag " x86-64 Valgrind")
+                             (append (list cc "-O1" "-g") (append base (list "-o" vexe)))
+                             (list vg "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all"
+                                   vexe))))))
+    (fx+ r1 r2)))
+
+;; Check (2): the pre-W12F unit/parity driver and the W12F table bridge (+ pre-W12F oracle leaf) under ASan/UBSan
+;; and Valgrind on x86-64; also leaves wd/pleaf_w12f.c and wd/w12f_cleaf_host.o for the mutant-kill gate.
+(def- check-hosted ((root str) (wd str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
          (drv (sh/path-join wd "pleaf_drv.c"))
+         (wdrv (sh/path-join wd "pleaf_w12f.c"))
          (obj (sh/path-join wd "pleaf_host.o"))
          (prelude (drv-hosted-prelude (sh/path-join wd "pleaf_host.h") core-dir))
          (_w (write-file drv (drv-src prelude (drv-hosted-extra))))
-         (base (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" drv obj))
-         (san-cc (sp/san-cc-or-skip! 'asan-ubsan nil "posix_leaf_s ASan/UBSan driver"))
-         (r1 (if (null san-cc)
-               0
-               (build-run "posix_leaf_s x86-64 ASan/UBSan"
-                          (append (list san-cc "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
-                                  (append base (list "-o" (sh/path-join wd "pleaf_asan"))))
-                          (list (sh/path-join wd "pleaf_asan")))))
-         (vg (sh/sys-which "valgrind"))
-         (cc (or (sh/sys-which "cc") (sh/sys-which "gcc") (sh/sys-which "clang")))
-         (r2 (cond
-               ((null vg) (progn (print "[SKIP] posix_leaf_s Valgrind: valgrind not found") 0))
-               ((null cc) (progn (print "[SKIP] posix_leaf_s Valgrind: C compiler not found") 0))
-               (t (build-run "posix_leaf_s x86-64 Valgrind"
-                             (append (list cc "-O1" "-g") (append base (list "-o" (sh/path-join wd "pleaf_vg"))))
-                             (list vg "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all"
-                                   (sh/path-join wd "pleaf_vg")))))))
-    (fx+ r1 r2)))
+         (_w2 (write-file wdrv (w-drv-src prelude (w-bridge-guard))))
+         (rc (compile-w12f-cleaf root wd tgt "host"))
+         (r1 (hosted-pair wd "unit" (list drv obj))))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] posix_leaf_s W12F oracle leaf compile: " (at rc 2))) (fx+ r1 1))
+      (fx+ r1 (hosted-pair wd "w12f" (list wdrv obj (sh/path-join wd "w12f_cleaf_host.o")))))))
 
 ;; Check (3): freestanding AArch64 driver (clang --target=aarch64-linux-gnu + ld.lld, no libc) run under qemu-aarch64.
 (def- check-a64 ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
@@ -589,18 +968,29 @@
       ((null qemu) (progn (print "[SKIP] posix_leaf_s AArch64 qemu run: qemu-aarch64 not found") 0))
       (t
        (let* ((rc (compile-leaf root wd "aarch64-linux" "pleaf_a64"))
+              (rc2 (compile-w12f-cleaf root wd "aarch64-linux" "a64"))
               (drv (sh/path-join wd "pleaf_drv_a64.c"))
-              (exe (sh/path-join wd "pleaf_a64"))
-              (_w (write-file drv (drv-src (drv-free-prelude (sh/path-join wd "pleaf_a64.h")
-                                                             (sh/path-join root "ext/db_mobile/core"))
-                                           ""))))
-         (if (not (fx= (at rc 0) 0))
-           (progn (print-err (cat "[FAIL] posix_leaf_s aarch64-linux leaf compile: " (at rc 2))) 1)
-           (build-run "posix_leaf_s AArch64 freestanding (qemu-aarch64)"
-                      (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                            "-ffreestanding" "-fno-builtin" "-fno-stack-protector" "-nostdlib" "-static"
-                            "-fuse-ld=lld" "-Wl,-e,_start" drv (sh/path-join wd "pleaf_a64.o") "-o" exe)
-                      (list qemu exe))))))))
+              (wdrv (sh/path-join wd "pleaf_w12f_a64.c"))
+              (prelude (drv-free-prelude (sh/path-join wd "pleaf_a64.h") (sh/path-join root "ext/db_mobile/core")))
+              (_w (write-file drv (drv-src prelude "")))
+              (_w2 (write-file wdrv (w-drv-src prelude "")))
+              (flags (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                           "-ffreestanding" "-fno-builtin" "-fno-stack-protector" "-nostdlib" "-static"
+                           "-fuse-ld=lld" "-Wl,-e,_start")))
+         (cond
+           ((not (fx= (at rc 0) 0))
+            (progn (print-err (cat "[FAIL] posix_leaf_s aarch64-linux leaf compile: " (at rc 2))) 1))
+           ((not (fx= (at rc2 0) 0))
+            (progn (print-err (cat "[FAIL] posix_leaf_s aarch64 oracle compile: " (at rc2 2))) 1))
+           (t (fx+ (build-run "posix_leaf_s AArch64 freestanding (qemu-aarch64)"
+                              (append flags (list drv (sh/path-join wd "pleaf_a64.o") "-o"
+                                                  (sh/path-join wd "pleaf_a64")))
+                              (list qemu (sh/path-join wd "pleaf_a64")))
+                   (build-run "posix_leaf_s w12f AArch64 freestanding (qemu-aarch64)"
+                              (append flags (list wdrv (sh/path-join wd "pleaf_a64.o")
+                                                  (sh/path-join wd "w12f_cleaf_a64.o") "-o"
+                                                  (sh/path-join wd "pleaf_w12f_a64")))
+                              (list qemu (sh/path-join wd "pleaf_w12f_a64")))))))))))
 
 ;; Whitebox integration driver: includes adm_store_posix.c and exercises ancestry_flush + delete batches on disk.
 (def- whitebox-src () -> str
@@ -664,6 +1054,36 @@
        "  for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) if (h.cache[i].used && strcmp(h.cache[i].name, "
        "\"seg-3-0.adms\") == 0) hit++;\n"
        "  if (hit != 1) return 63;\n"
+       "  int pfd = -1; /* W12F: pinned manifest / active-log fds bypass the LRU cache */\n"
+       "  h.m0_fd = openat(efd, \"manifest.0\", O_RDONLY | O_CLOEXEC);\n"
+       "  h.active_log_fd = openat(efd, \"log-5.adml\", O_RDONLY | O_CLOEXEC); h.active_log_seq = 5u;\n"
+       "  if (cache_get_fd(&h, \"manifest.0\", false, false, &pfd, NULL) != ADM_OK || pfd != h.m0_fd) return 93;\n"
+       "  if (cache_get_fd(&h, \"log-5.adml\", false, false, &pfd, NULL) != ADM_OK || pfd != h.active_log_fd)\n"
+       "    return 94;\n"
+       "  if (cache_get_fd(&h, \"genesis.adms\", false, false, &pfd, NULL) != ADM_OK || pfd == h.m0_fd ||\n"
+       "      pfd == h.active_log_fd) return 108;\n"
+       "  adm_store_handle_set_active_log(&h, 9u); /* rotation closes the pinned log fd */\n"
+       "  if (h.active_log_fd != -1 || h.active_log_seq != 9u) return 112;\n"
+       "  h.cached_eng_valid = true; h.cached_eng_cnt = 2u;\n"
+       "  strcpy(h.cached_eng_files[0], \"x0\"); strcpy(h.cached_eng_files[1], \"x1\");\n"
+       "  if (adm_store_handle_list_engine_files(&h, names, 8u, &ec) != ADM_OK || ec != 2u ||\n"
+       "      strcmp(names[1], \"x1\") != 0 || h.cached_eng_valid) return 109;\n"
+       "  h.cached_eng_valid = true; /* cap 1 < 2 cached rows: rescan the 4 real engine files */\n"
+       "  if (adm_store_handle_list_engine_files(&h, names, 1u, &ec) != ADM_ERR_CAPACITY_EXCEEDED || ec != 1u)\n"
+       "    return 110;\n"
+       "  /* Corrupt count 33 > the 32 cached rows at capacity 40 >= 33: rows_copy rejects untouched, C rescans. */\n"
+       "  static char big[40][64];\n"
+       "  memset(big, 0x5A, sizeof(big));\n"
+       "  memset(h.cached_eng_files, 'x', sizeof(h.cached_eng_files));\n"
+       "  if (adm_sp_s_rows_copy((uint8_t *)big, (int64_t)sizeof(big), (const uint8_t *)h.cached_eng_files,\n"
+       "                         (int64_t)sizeof(h.cached_eng_files), 33, 64) != -2) return 111;\n"
+       "  for (size_t i = 0; i < sizeof(big); i++) if (((uint8_t *)big)[i] != 0x5A) return 113;\n"
+       "  h.cached_eng_valid = true;\n"
+       "  h.cached_eng_cnt = 33u;\n"
+       "  if (adm_store_handle_list_engine_files(&h, big, 40u, &ec) != ADM_OK || ec != 4u || h.cached_eng_valid)\n"
+       "    return 114;\n"
+       "  for (int i = 0; i < 4; i++) if (!wb_has(big, ec, eng[i])) return 115;\n"
+       "  for (size_t i = 4u * 64u; i < sizeof(big); i++) if (((uint8_t *)big)[i] != 0x5A) return 116;\n"
        "  h.logs[0] = (AdmLogLedger){ .active = true, .log_seq = 5u }; h.logs[1] = (AdmLogLedger){ .active = true, "
        ".log_seq = 7u };\n"
        "  /* Validator rejects noncanonical leading-zero log name before the leaf parser runs. */\n"
@@ -695,6 +1115,147 @@
        "  int left = count_entries(nfd); close(nfd);\n"
        "  if (ds != ADM_OK || left != 0) { printf(\"wb_destroy: st=%d left=%d\\n\", (int)ds, left); return 77; }\n"
        "  return 0;\n}\n"))
+
+;; Whitebox Wave 12F part 1: name_class against the retired GC validators, and store_open_locked_name_dir over
+;; dir / file / symlink / absent names for open, create, destroy, and an out-of-range mode.
+(def- whitebox-w12f-a () -> str
+  (cat "static int wb_w12f_names(AdmStore *st) {\n"
+       "  for (size_t i = 0; i < sizeof(k_cls) / sizeof(k_cls[0]); i++) {\n"
+       "    const char *s = k_cls[i].s;\n"
+       "    int64_t want = (s == NULL) ? 0 : adm_edition_dir_valid(s) ? 1 : !adm_engine_file_name_valid(s) ? 0\n"
+       "                 : adm_post_create_engine_file(s) ? 3 : 2;\n"
+       "    if (name_class(s) != want || want != k_cls[i].want) {\n"
+       "      printf(\"[MISMATCH] posix_leaf_s whitebox name_class vs GC validators case %zu\\n\", i); return 90;\n"
+       "    }\n"
+       "  }\n"
+       "  int rfd = open(st->root_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);\n"
+       "  if (rfd < 0 || mkdirat(rfd, \"wbd\", 0700) != 0 || touch_at(rfd, \"wbf\") ||\n"
+       "      symlinkat(\"wbd\", rfd, \"wbl\") != 0) return 91;\n"
+       "  static const struct { const char *n; int mode; int want; int fd; } nc[] = {\n"
+       "    { \"wbd\", 0, ADM_OK, 1 }, { \"wbd\", 1, ADM_OK, 1 }, { \"wbd\", 2, ADM_OK, 1 },\n"
+       "    { \"wbf\", 1, ADM_ERR_EXISTS, 0 }, { \"wbl\", 1, ADM_ERR_EXISTS, 0 },\n"
+       "    { \"wbf\", 2, ADM_ERR_CORRUPT, 0 }, { \"wbl\", 2, ADM_ERR_CORRUPT, 0 },\n"
+       "    { \"wbn2\", 2, ADM_OK, 0 }, { \"wbn1\", 1, ADM_OK, 1 }, { \"wbd\", 7, ADM_ERR_BAD_ARG, 0 },\n"
+       "    { \"wbf\", 0, -100, 0 }, { \"wbl\", 0, -100, 0 }, { \"wbn0\", 0, -100, 0 } };\n"
+       "  for (size_t i = 0; i < sizeof(nc) / sizeof(nc[0]); i++) {\n"
+       "    int pf = open_dir_nf(rfd, nc[i].n), pe = errno; /* mode 0 failures keep the pre-W12F errno mapping */\n"
+       "    if (pf >= 0) close(pf);\n"
+       "    AdmStatus want = (nc[i].want == -100) ? errno_status(0, pe) : (AdmStatus)nc[i].want;\n"
+       "    char enc[ADM_MAX_ENC_NAME_BYTES + 1]; int r = -1, n = -1; bool lk = false;\n"
+       "    AdmStatus s = store_open_locked_name_dir(st, nc[i].n, nc[i].mode, enc, &r, &n, &lk);\n"
+       "    int ok = (s == want && (n >= 0) == (nc[i].fd != 0) && lk);\n"
+       "    if (n >= 0) close(n);\n"
+       "    if (r >= 0) close(r);\n"
+       "    if (lk) (void)inproc_lock_op(st, enc, 1);\n"
+       "    if (!ok) { printf(\"wb_w12f name-dir case %zu: st=%d fd=%d\\n\", i, (int)s, n); close(rfd); return 92; }\n"
+       "  }\n"
+       "  close(rfd);\n"
+       "  return 0;\n}\n"))
+
+;; Whitebox Wave 12F part 2: vec staging copy (exact / short / long source), read_file_bounded EOF probe and
+;; over-cap length, best-effort .write-failed persistence, and the manifest O_RDWR -> O_RDONLY fallback.
+(def- whitebox-w12f-b () -> str
+  (cat "static uint8_t g_big[70000], g_back[70000];\n"
+       "static int wb_w12f_io(AdmStore *st, const char *tree) {\n"
+       "  char d[700]; snprintf(d, sizeof(d), \"%s/w12f\", tree);\n"
+       "  int dfd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1; if (dfd < 0) return 95;\n"
+       "  for (size_t i = 0; i < sizeof(g_big); i++) g_big[i] = (uint8_t)(i * 13u + 5u);\n"
+       "  int fd = openat(dfd, \"src\", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);\n"
+       "  if (fd < 0 || write(fd, g_big, sizeof(g_big)) != (ssize_t)sizeof(g_big)) return 96;\n"
+       "  close(fd);\n"
+       "  uint8_t *cb = (uint8_t *)malloc(65536u); if (cb == NULL) return 97;\n"
+       "  static const uint64_t csz[3] = { 70000u, 69999u, 70001u };\n"
+       "  for (int i = 0; i < 3; i++) {\n"
+       "    char dn[16]; snprintf(dn, sizeof(dn), \"dst%d\", i);\n"
+       "    int sfd = openat(dfd, \"src\", O_RDONLY | O_CLOEXEC), tfd = openat(dfd, dn, O_CREAT | O_EXCL | O_WRONLY | "
+       "O_CLOEXEC, 0600);\n"
+       "    bool ok = (sfd >= 0 && tfd >= 0) && vec_copy_fd_exact(sfd, tfd, csz[i], cb);\n"
+       "    if (sfd >= 0) close(sfd);\n"
+       "    if (tfd >= 0) close(tfd);\n"
+       "    if (ok != (i == 0)) { free(cb); return 98; }\n"
+       "  }\n"
+       "  free(cb);\n"
+       "  size_t rl = 0u;\n"
+       "  if (read_file_bounded(st, dfd, \"dst0\", g_back, 70000u, &rl) != READ_OK || rl != 70000u ||\n"
+       "      memcmp(g_back, g_big, 70000u) != 0) return 99;\n"
+       "  if (read_file_bounded(st, dfd, \"dst0\", g_back, 69999u, &rl) != READ_OK || rl != 70000u) return 100;\n"
+       "  if (mkdirat(dfd, \"ed\", 0700) != 0) return 101;\n"
+       "  int efd = openat(dfd, \"ed\", O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (efd < 0) return 101;\n"
+       "  record_data_quarantine(st, efd, \"wbq\", \"0123456789abcdef\");\n"
+       "  bool diff = true, q = check_disk_write_failed(st, efd, \"wbq\", \"0123456789abcdef\", &diff);\n"
+       "  struct stat wst; int wf = fstatat(efd, \".write-failed\", &wst, AT_SYMLINK_NOFOLLOW);\n"
+       "  close(efd);\n"
+       "  if (wf != 0 || !S_ISREG(wst.st_mode) || wst.st_size == 0 || (st->boot_known && (!q || diff))) return 102;\n"
+       "  bool rw = false, sok = false; struct stat ms; int e = -1;\n"
+       "  if (touch_at(dfd, \"m0\")) return 103;\n"
+       "  int f = open_manifest_pref_fd(dfd, \"m0\", false, &rw, &ms, &sok, &e);\n"
+       "  if (f < 0 || rw || !sok || e != 0) return 104;\n"
+       "  close(f); rw = sok = false;\n"
+       "  f = open_manifest_pref_fd(dfd, \"m0\", true, &rw, &ms, &sok, &e);\n"
+       "  if (f < 0 || !rw || !sok || e != 0) return 105;\n"
+       "  close(f); rw = sok = false;\n"
+       "  f = open_manifest_pref_fd(dfd, \"nope\", true, &rw, &ms, &sok, &e);\n"
+       "  if (f >= 0 || rw || sok || e != ENOENT) return 106;\n"
+       "  if (geteuid() != 0 && fchmodat(dfd, \"m0\", 0400, 0) == 0) { /* EACCES on O_RDWR falls back to O_RDONLY */\n"
+       "    f = open_manifest_pref_fd(dfd, \"m0\", true, &rw, &ms, &sok, &e);\n"
+       "    if (f < 0 || rw || !sok) return 107;\n"
+       "    close(f);\n"
+       "  }\n"
+       "  close(dfd);\n"
+       "  return 0;\n}\n"))
+
+;; Whitebox Wave 12F part 3: a short-write-then-EIO .write-failed marker (pwrite hook) is still fdatasync'd on its
+;; open O_WRONLY fd before close, then the edition dir is fsync'd, and the torn 5-byte marker reads as quarantined.
+(def- whitebox-w12f-c () -> str
+  (cat "static int g_wb_track = 0, g_wb_wr = 0, g_wb_nsync = 0, g_wb_mode = -1;\n"
+       "static char g_wb_seq[8];\n"
+       "static struct stat g_wb_fst;\n"
+       "static void wb_note(int fd, char kind) {\n"
+       "  if (!g_wb_track || g_wb_nsync >= 7) return;\n"
+       "  g_wb_seq[g_wb_nsync++] = kind;\n"
+       "  if (kind == 'f') g_wb_mode = (fstat(fd, &g_wb_fst) == 0) ? (fcntl(fd, F_GETFL) & O_ACCMODE) : -2;\n"
+       "}\n"
+       "extern int __real_fdatasync(int fd);\n"
+       "extern int __real_fsync(int fd);\n"
+       "int __wrap_fdatasync(int fd) {\n"
+       "  wb_note(fd, 'f');\n"
+       "  return __real_fdatasync(fd);\n"
+       "}\n"
+       "int __wrap_fsync(int fd) {\n"
+       "  wb_note(fd, 's');\n"
+       "  return __real_fsync(fd);\n"
+       "}\n"
+       "static ssize_t wb_short_pwrite(int fd, const char *name, const uint8_t *buf, size_t len, uint64_t off,\n"
+       "                               int *out_errno) {\n"
+       "  if (strcmp(name, \".write-failed\") != 0) return pwrite(fd, buf, len, (off_t)off);\n"
+       "  if (g_wb_wr++ > 0) {\n"
+       "    *out_errno = EIO;\n"
+       "    return -1;\n"
+       "  }\n"
+       "  return pwrite(fd, buf, (len < 5u) ? len : 5u, (off_t)off);\n"
+       "}\n"
+       "static int wb_w12f_marker(AdmStore *st, const char *tree) {\n"
+       "  char d[700];\n"
+       "  snprintf(d, sizeof(d), \"%s/w12fq\", tree);\n"
+       "  int qfd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
+       "  if (qfd < 0) return 117;\n"
+       "  g_adm_test_pwrite_hook = wb_short_pwrite;\n"
+       "  g_wb_track = 1;\n"
+       "  record_data_quarantine(st, qfd, \"wbq\", \"0123456789abcdef\");\n"
+       "  g_wb_track = 0;\n"
+       "  g_adm_test_pwrite_hook = NULL;\n"
+       "  struct stat ws;\n"
+       "  bool diff = true;\n"
+       "  bool q = check_disk_write_failed(st, qfd, \"wbq\", \"0123456789abcdef\", &diff);\n"
+       "  int wf = fstatat(qfd, \".write-failed\", &ws, AT_SYMLINK_NOFOLLOW);\n"
+       "  close(qfd);\n"
+       "  if (g_wb_wr != 2 || wf != 0 || !S_ISREG(ws.st_mode) || ws.st_size != 5) return 118;\n"
+       "  if (g_wb_nsync != 2 || memcmp(g_wb_seq, \"fs\", 2) != 0 || g_wb_mode != O_WRONLY) {\n"
+       "    printf(\"wb_w12f_marker: nsync=%d seq=%.2s mode=%d\\n\", g_wb_nsync, g_wb_seq, g_wb_mode);\n"
+       "    return 119;\n"
+       "  }\n"
+       "  if (g_wb_fst.st_ino != ws.st_ino || g_wb_fst.st_dev != ws.st_dev || g_wb_fst.st_size != 5) return 120;\n"
+       "  return (q && !diff) ? 0 : 121;\n}\n"))
 
 ;; Whitebox integration driver main: ancestry flush counts/caching/failure and multi-batch delete semantics.
 (def- whitebox-main () -> str
@@ -743,10 +1304,15 @@
        "  int nfd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (nfd < 0) return 46;\n"
        "  rc = wb_lists(&st, nfd); close(nfd);\n"
        "  if (rc == 0) rc = wb_destroy(&st, root);\n"
+       "  if (rc == 0) rc = wb_w12f_names(&st);\n"
+       "  if (rc == 0) rc = wb_w12f_io(&st, argv[1]);\n"
+       "  if (rc == 0) rc = wb_w12f_marker(&st, argv[1]);\n"
        "  adm_store_destroy(&st);\n"
-       "  if (rc != 0) { printf(\"[FAIL] posix_leaf_s whitebox W11D check %d\\n\", rc); return rc; }\n"
+       "  if (rc != 0) { printf(\"[FAIL] posix_leaf_s whitebox W11D/W12F check %d\\n\", rc); return rc; }\n"
        "  printf(\"[PASS] posix_leaf_s whitebox (ancestry_flush 3/1/0/fail/cache + 2-batch delete, CORRUPT, "
-       "PERSIST_FAILED; W11D listings/capacity, cache name, log retire, S9 destroy plan)\\n\");\n"
+       "PERSIST_FAILED; W11D listings/capacity, cache name, log retire, S9 destroy plan; W12F name_class == GC "
+       "validators, name-dir plan, pinned fds, cache handoff + corrupt-count rescan, vec copy, EOF probe, "
+       ".write-failed, short-write marker flush, manifest fallback)\\n\");\n"
        "  return 0;\n}\n"))
 
 ;; Compile host_codec_native.o and the two lib/db_mobile leaves the whitebox driver links; nil on success.
@@ -786,14 +1352,15 @@
                  (exe (sh/path-join wd "pleaf_wb"))
                  (tree (sh/path-join wd "tree"))
                  (_m (sh/mkdir-p tree))
-                 (_w (write-file drv (cat (whitebox-src) (whitebox-w11d-a) (whitebox-w11d-b) (whitebox-main))))
+                 (_w (write-file drv (cat (whitebox-src) (w-cls-table) (whitebox-w11d-a) (whitebox-w11d-b)
+                                          (whitebox-w12f-a) (whitebox-w12f-b) (whitebox-w12f-c) (whitebox-main))))
                  (rc (sh/exec-cmd (list san-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                         "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
-                                        "-DADM_NO_NATIVE_ENGINE" (cat "-I" core-dir) drv
+                                        "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" (cat "-I" core-dir) drv
                                         (sh/path-join core-dir "adm_core.c") (sh/path-join wd "hc.o")
                                         (sh/path-join wd "cleaf.o") (sh/path-join wd "sleaf.o")
                                         (sh/path-join wd "pleaf_host.o") (sh/path-join wd "core_s.o")
-                                        "-lpthread" "-lm" "-o" exe) "")))
+                                        "-Wl,--wrap=fdatasync" "-Wl,--wrap=fsync" "-lpthread" "-lm" "-o" exe) "")))
             (if (not (fx= (at rc 0) 0))
               (progn (print-err (cat "[FAIL] posix_leaf_s whitebox build: " (at rc 1) (at rc 2))) 1)
               (let ((rr (sh/exec-cmd (list exe tree) "")))
@@ -802,7 +1369,83 @@
                   (progn (print-err (cat "[FAIL] posix_leaf_s whitebox rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2)))
                          1))))))))))
 
-;; Run all four checks inside wd; returns the failure count.
+;; Wave 12F leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
+;; check/case/got/want tail of the first "[MISMATCH] posix_leaf_s w12f " line the bridge must print for it).
+(def- w-mutants () -> (list (vec any))
+  (list (vec "destroy of an absent name opens" "((= k 2) (return (if (= mode 1) 2 0)))"
+             "((= k 2) (return (if (= mode 1) 2 1)))" "name_dir_plan case 424 got 1 want 0")
+        (vec "open failure ENOTDIR maps to PERSIST" "(if (= k 1) (return -7))" "(if (= k 0) (return -7))"
+             "name_dir_plan case 332 got -7 want -4")
+        (vec "manifest.1 resolves to m0" "(if (and (= d 49) (>= m1 0)) (return m1))"
+             "(if (and (= d 49) (>= m1 0)) (return m0))" "pinned_fd case 41 got -1 want 4")
+        (vec "active log with lseq 0" "(if (or (< lfd 0) (<= lseq 0)) (return -1))"
+             "(if (or (< lfd 0) (< lseq 0)) (return -1))" "pinned_fd case 83 got 0 want -1")
+        (vec "short dst reads as bad args" "(if (> n (/ dl w)) (return -3))" "(if (> n (/ dl w)) (return -2))"
+             "rows_copy case 0 got -2 want -3")
+        (vec "negative row count admitted" "(< w 1) (< n 0)" "(< w 1) (< n -1)" "rows_copy case 38 got -1 want -2")
+        (vec "hex accepts g" "(or (< c 97) (> c 102))" "(or (< c 97) (> c 103))" "name_class case 18 got 1 want 0")
+        (vec "log-1 classed post-create" "(= (at nm 4) 49)) 2 3)" "(= (at nm 4) 49)) 3 3)"
+             "name_class case 3 got 3 want 2")
+        (vec "seg lone 0 rejected" "(if (and (= z 1) (= n 1) (= (at s i) 48)) (return 1))"
+             "(if (and (= z 1) (= n 1) (= (at s i) 48)) (return 0))" "name_class case 5 got 0 want 3")
+        (vec "u60 overflow accepted" "(>= (call-leaf adm_sp_s_dec_u60 s i end) 0) 1 0)"
+             "(>= (call-leaf adm_sp_s_dec_u60 s i end) -1) 1 0)" "name_class case 11 got 3 want 0")))
+
+;; Plain -O1 build (no sanitizer or Valgrind dependency) of the hosted W12F bridge against leaf object obj, then run;
+;; returns the build result when the build fails, else the run result.
+(def- w12f-plain-run ((wd str) (cc str) (obj str) (exe str)) -> (tuple i64 str str) !exec
+  (let ((rb (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                               (sh/path-join wd "pleaf_w12f.c") obj (sh/path-join wd "w12f_cleaf_host.o") "-o" exe)
+                         "")))
+    (if (fx= (at rb 0) 0) (sh/exec-cmd (list exe) "") rb)))
+
+;; Kill status of one mutant: 0 when the plain bridge exits exactly 3, prints the mutant's exact [MISMATCH] line, and
+;; prints no [PASS]; else 1 (a non-unique fragment, a compile/link failure, survival, a different first failing
+;; check or case, or any other exit status such as a crash).
+(def- run-mutant ((root str) (wd str) (cc str) (tgt str) (src str) (i i64) (m (vec any))) -> i64 (!io !fs !exec)
+  (let* ((old (at m 1)) (hit (s/index-of src old)) (tag (cat "w12f_mut" (str i))))
+    (if (or (fx< hit 0) (not (fx= hit (s/last-index-of src old))))
+      (progn (print-err (cat "[FAIL] posix_leaf_s W12F mutant " (str i) " (" (at m 0) "): fragment not unique")) 1)
+      (let* ((msrc (sh/path-join wd (cat tag ".aln")))
+             (mobj (sh/path-join wd (cat tag ".o")))
+             (_w (write-file msrc (cat (sub src 0 hit) (at m 2) (sub src (fx+ hit (len old)) (len src)))))
+             (rc (compile-s-obj root msrc tgt mobj))
+             (rr (if (fx= (at rc 0) 0) (w12f-plain-run wd cc mobj (sh/path-join wd tag)) rc))
+             (out (at rr 1))
+             (want (cat "[MISMATCH] posix_leaf_s w12f " (at m 3))))
+        (if (and (fx= (at rc 0) 0) (fx= (at rr 0) 3) (s/contains out (cat want "\n"))
+                 (not (s/contains out "[PASS]")))
+          0
+          (progn (print-err (cat "[FAIL] posix_leaf_s W12F mutant " (str i) " (" (at m 0) ") not killed as expected"
+                                 " (want exit 3 + \"" want "\"): rc=" (str (at rr 0)) " " out (at rr 2)))
+                 1))))))
+
+;; Run every mutant in order; returns the number not killed.
+(def- run-mutants ((root str) (wd str) (cc str) (tgt str) (src str) (xs (list (vec any))) (i i64) (bad i64)) -> i64
+      (!io !fs !exec)
+  (if (null xs)
+    bad
+    (run-mutants root wd cc tgt src (cdr xs) (fx+ i 1) (fx+ bad (run-mutant root wd cc tgt src i (car xs))))))
+
+;; Check (5): W12F mutant-kill gate over the leaf source (needs check (2)'s wd/pleaf_w12f.c and oracle object). The
+;; unmutated leaf goes through the same plain build first and must exit 0 with [PASS], so a broken baseline can never
+;; pass as a kill even when ASan/UBSan and Valgrind are absent.
+(def- check-mutants ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((base (w12f-plain-run wd cc (sh/path-join wd "pleaf_host.o") (sh/path-join wd "w12f_base"))))
+    (if (not (and (fx= (at base 0) 0) (s/contains (at base 1) "[PASS] posix_leaf_s w12f")))
+      (progn (print-err (cat "[FAIL] posix_leaf_s W12F unmutated plain baseline rc=" (str (at base 0)) ": "
+                             (at base 1) (at base 2)))
+             1)
+      (let* ((src (read-file (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")))
+             (ms (w-mutants))
+             (bad (run-mutants root wd cc tgt src ms 0 0)))
+        (if (fx= bad 0)
+          (progn (print (cat "[PASS] posix_leaf_s W12F mutants: unmutated plain baseline exit 0 + [PASS]; "
+                             (str (len ms)) "/" (str (len ms)) " killed (exit 3 + exact per-mutant [MISMATCH] line)"))
+                 0)
+          1)))))
+
+;; Run all five checks inside wd; returns the failure count.
 (def- run-all ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((tgt (host-alien-target))
          (cc (or (sh/sys-which "cc") (sh/sys-which "gcc") (sh/sys-which "clang")))
@@ -811,10 +1454,11 @@
       ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s host leaf compile: " (at rc 2))) 1))
       ((null cc) (progn (print "[SKIP] posix_leaf_s C11 checks: C compiler not found") 0))
       (t (let* ((r1 (check-header-parity root wd cc))
-                (r2 (check-hosted root wd))
+                (r2 (check-hosted root wd tgt))
                 (r3 (check-a64 root wd))
-                (r4 (check-whitebox root wd tgt)))
-           (fx+ (fx+ r1 r2) (fx+ r3 r4)))))))
+                (r4 (check-whitebox root wd tgt))
+                (r5 (if (fx= r2 0) (check-mutants root wd cc tgt) 1)))
+           (fx+ (fx+ r1 r2) (fx+ (fx+ r3 r4) r5)))))))
 
 ;; Overall gate result: 0 on pass (also on a non-Linux [SKIP]), 1 on any failure.
 (def- gate-rc () -> i64 (!io !fs !fs-ro !exec !try)
