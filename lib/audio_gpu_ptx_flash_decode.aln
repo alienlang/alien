@@ -1,6 +1,6 @@
 ;;; lib/audio_gpu_ptx_flash_decode.aln -- Pure-Alien Programmatic PTX Emitters for Zero-Barrier
-;;; Single-Warp half2 Split-K Flash-Decode (Self-Attention, Cross-Attention, Merge)
-;;; and Self-KV Append (sm_80 + sm_90a, 0 spills, exact -Inf/NaN/Inf fault propagation).
+;;; Single-Warp half2 Split-K Flash-Decode (4x-Batched Block-of-4 Softmax Pipeline with Bounds-Safe
+;;; Scalar Tail, Warp-Coalesced v2.f32 Split-K Merge, and Self-KV Append; sm_80 + sm_90a, 0 spills).
 
 (module audio_gpu_ptx_flash_decode
   (import ml.cuda_ptx_util :as pu)
@@ -14,6 +14,46 @@
                 (let ((off (fxshr 16 i)))
                   (list (pu/ins (cat "shfl.sync.bfly.b32 " t ", " v ", " (str off) ", 31, 0xffffffff"))
                         (pu/ins (cat "add.f32 " v ", " v ", " t)))))))))
+
+  ;; Helper: emit butterfly warp max reduction across 32 lanes.
+  (def- warp-xor-max32 ((v str) (t str)) -> (list str)
+    (pu/cat-lines
+      (list (pu/for-n 5
+              (lambda ((i i64))
+                (let ((off (fxshr 16 i)))
+                  (list (pu/ins (cat "shfl.sync.bfly.b32 " t ", " v ", " (str off) ", 31, 0xffffffff"))
+                        (pu/ins (cat "max.f32 " v ", " v ", " t)))))))))
+
+  ;; Helper: emit 1-step dot + bad check on packed %uk -> %sc, clobbering %h0,%h1,%f8,%f9,%f13,%u4,%p6.
+  (def- emit-dot-score ((uk str) (sc str) (bad-reg str)) -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          (pu/ins (cat "mov.b32 {%h0, %h1}, " uk "; cvt.f32.f16 %f8, %h0; cvt.f32.f16 %f9, %h1"))
+          (pu/ins (cat "mul.f32 " sc ", %f1, %f9; fma.rn.f32 " sc ", %f0, %f8, " sc)))
+        (warp-xor-sum32 sc "%f13")
+        (list
+          (pu/ins (cat "mov.b32 %u4, " sc "; and.b32 %u4, %u4, 0x7f800000; setp.eq.u32 %p6, %u4, 0x7f800000"))
+          (pu/ins (cat "selp.s32 " bad-reg ", 1, " bad-reg ", %p6"))))))
+
+  ;; Helper: emit 4-step online softmax + V accumulation after %sc0..3 and %uv0..3 are ready.
+  ;; Rescales (o0=%f6, o1=%f7, l=%f5, m=%f4) ONLY ONCE for all 4 timesteps!
+  (def- emit-block4-softmax-v () -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          "  max.f32 %f14, %sc0, %sc1; max.f32 %f15, %sc2, %sc3; max.f32 %f14, %f14, %f15; max.f32 %f14, %f4, %f14;"
+          "  sub.f32 %f15, %f4, %f14; mul.f32 %f15, %f15, 0f3fb8aa3b; ex2.approx.ftz.f32 %f15, %f15;"
+          "  setp.gt.f32 %p7, %f4, 0fef509d54; selp.f32 %f15, %f15, 0f00000000, %p7;"
+          "  mul.f32 %f6, %f6, %f15; mul.f32 %f7, %f7, %f15; mul.f32 %f5, %f5, %f15; mov.f32 %f4, %f14;")
+        (pu/for-n 4
+                  (lambda ((k i64))
+                    (let ((sc (cat "%sc" (str k)))
+                          (uv (cat "%uv" (str k))))
+                      (list
+                        (pu/ins (cat "sub.f32 %f16, " sc ", %f14; mul.f32 %f16, %f16, 0f3fb8aa3b; ex2.approx.ftz.f32 %f16, %f16"))
+                        (pu/ins (cat "mov.b32 {%h2, %h3}, " uv "; cvt.f32.f16 %f10, %h2; cvt.f32.f16 %f11, %h3"))
+                        (pu/ins "fma.rn.f32 %f6, %f16, %f10, %f6; fma.rn.f32 %f7, %f16, %f11, %f7; add.f32 %f5, %f5, %f16"))))))))
 
   ;; 1. ag_dec_self_kv_append_kernel(qkv, bias, kv_self_layer, item_fault, row_live, d_pos, R_phys, beam_size)
   (def- emit-self-kv-append () -> (list str)
@@ -36,15 +76,15 @@
       "  mul.wide.s32 %rl0, %r2, %r3; cvt.s64.s32 %rl1, %r4; add.s64 %rl0, %rl0, %rl1;"
       "  mul.wide.s32 %rl2, %r0, 2560; setp.ge.s64 %p0, %rl0, %rl2; @%p0 bra L_ka_ret;"
       "  rem.s64 %rl3, %rl0, 2560; div.s64 %rl4, %rl0, 2560;"
-      "  cvt.s32.s64 %r5, %rl3; cvt.s32.s64 %r6, %rl4;" ;; c, r
+      "  cvt.s32.s64 %r5, %rl3; cvt.s32.s64 %r6, %rl4;"
       "  mul.wide.s32 %rd6, %r6, 4; add.u64 %rd6, %rd4, %rd6; ld.global.s32 %r7, [%rd6];"
       "  setp.eq.s32 %p1, %r7, 0; @%p1 bra L_ka_ret;"
-      "  ld.global.s32 %r8, [%rd5];" ;; pos
+      "  ld.global.s32 %r8, [%rd5];"
       "  setp.lt.s32 %p1, %r8, 0; setp.ge.s32 %p2, %r8, 448; or.pred %p1, %p1, %p2; @%p1 bra L_ka_ret;"
       "  setp.ge.s32 %p3, %r5, 1280; selp.s32 %r9, 1, 0, %p3;"
       "  sub.s32 %r10, %r5, 1280; selp.s32 %r10, %r10, %r5, %p3;"
-      "  shr.s32 %r11, %r10, 6; and.b32 %r12, %r10, 63;" ;; h, d
-      "  add.s32 %r13, %r5, 1280;" ;; qkv_c
+      "  shr.s32 %r11, %r10, 6; and.b32 %r12, %r10, 63;"
+      "  add.s32 %r13, %r5, 1280;"
       "  mul.wide.s32 %rd7, %r6, 3840; cvt.s64.s32 %rd8, %r13; add.u64 %rd7, %rd7, %rd8; shl.b64 %rd7, %rd7, 1;"
       "  add.u64 %rd7, %rd0, %rd7; ld.global.b16 %h0, [%rd7];"
       "  setp.eq.u64 %p4, %rd1, 0; @%p4 bra L_ka_nb;"
@@ -63,7 +103,7 @@
       "  ret;"
       "}"))
 
-  ;; 2. ag_dec_self_attn_splitk_kernel (1 warp = 32 lanes, 1 half2/lane = Dh 64, 0 barriers!)
+  ;; 2. ag_dec_self_attn_splitk_kernel (1 warp = 32 lanes, 4x-batched fast path when beam==1, exact beam>1 ancestry!)
   (def- emit-self-attn-splitk () -> (list str)
     (pu/cat-lines
       (list
@@ -77,65 +117,80 @@
           "{"
           "  .reg .pred %p<10>;"
           "  .reg .b16 %h<4>;"
-          "  .reg .s32 %r<22>;"
-          "  .reg .u32 %u<6>;"
+          "  .reg .s32 %r<24>;"
+          "  .reg .u32 %u<6>, %uk<4>, %uv<4>;"
           "  .reg .u64 %rd<18>;"
-          "  .reg .f32 %f<18>;"
+          "  .reg .f32 %f<18>, %sc<4>;"
           "  ld.param.u64 %rd0, [p_qkv]; ld.param.u64 %rd1, [p_qb]; ld.param.u64 %rd2, [p_kv];"
           "  ld.param.u64 %rd3, [p_anc0]; ld.param.u64 %rd4, [p_anc1]; ld.param.u64 %rd5, [p_bi];"
           "  ld.param.u64 %rd6, [p_rl]; ld.param.u64 %rd7, [p_dpos]; ld.param.u64 %rd8, [p_sp];"
           "  ld.param.u64 %rd9, [p_so]; ld.param.u64 %rd10, [p_sml];"
           "  ld.param.s32 %r0, [p_R]; ld.param.s32 %r1, [p_bm]; ld.param.s32 %r2, [p_sk];"
-          "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ctaid.z; mov.u32 %r6, %tid.x;" ;; sp, h, r, lane
+          "  mov.u32 %r14, %tid.x; shr.s32 %r3, %r14, 5; and.b32 %r6, %r14, 31;" ;; warp, lane
+          "  mov.u32 %r14, %ctaid.x; shl.b32 %r14, %r14, 2; add.s32 %r3, %r14, %r3;" ;; sp = ctaid.x*4 + warp
+          "  mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ctaid.z;"
+          "  setp.ge.s32 %p0, %r3, %r2; @%p0 bra L_sa_ret;"
           "  setp.ge.s32 %p0, %r5, %r0; @%p0 bra L_sa_ret;"
           "  mul.wide.s32 %rd11, %r5, 4; add.u64 %rd11, %rd6, %rd11; ld.global.s32 %r7, [%rd11];"
           "  setp.eq.s32 %p0, %r7, 0; @%p0 bra L_sa_ret;"
-          "  ld.global.s32 %r8, [%rd7];"       ;; pos
-          "  ld.global.s32 %r9, [%rd8 + 4];"   ;; S_pfx
-          "  add.s32 %r10, %r8, 1; min.s32 %r10, %r10, 448;" ;; total_len
-          "  add.s32 %r11, %r10, %r2; sub.s32 %r11, %r11, 1; div.s32 %r11, %r11, %r2;" ;; chunk
-          "  mul.lo.s32 %r12, %r3, %r11;"      ;; t0
-          "  add.s32 %r13, %r12, %r11; min.s32 %r13, %r13, %r10;" ;; t1
-          ;; ml_off = ((r*20 + h)*sk + sp)*8, o_off = ((r*20 + h)*sk + sp)*256 + lane*8
+          "  ld.global.s32 %r8, [%rd7];"
+          "  ld.global.s32 %r9, [%rd8 + 4];"
+          "  add.s32 %r10, %r8, 1; min.s32 %r10, %r10, 448;"
+          "  add.s32 %r11, %r10, %r2; sub.s32 %r11, %r11, 1; div.s32 %r11, %r11, %r2;"
+          "  mul.lo.s32 %r12, %r3, %r11;"
+          "  add.s32 %r13, %r12, %r11; min.s32 %r13, %r13, %r10;"
           "  mul.lo.s32 %r14, %r5, 20; add.s32 %r14, %r14, %r4;"
           "  mul.wide.s32 %rd12, %r14, %r2; cvt.s64.s32 %rd13, %r3; add.u64 %rd12, %rd12, %rd13;"
-          "  shl.b64 %rd14, %rd12, 3; add.u64 %rd14, %rd10, %rd14;" ;; &split_ml[ml_off]
+          "  shl.b64 %rd14, %rd12, 3; add.u64 %rd14, %rd10, %rd14;"
           "  shl.b64 %rd15, %rd12, 8; shl.b32 %u0, %r6, 3; cvt.u64.u32 %rd13, %u0;"
-          "  add.u64 %rd15, %rd15, %rd13; add.u64 %rd15, %rd9, %rd15;" ;; &split_o[o_off]
+          "  add.u64 %rd15, %rd15, %rd13; add.u64 %rd15, %rd9, %rd15;"
           "  setp.ge.s32 %p0, %r12, %r13; @!%p0 bra L_sa_go;"
           "  setp.eq.s32 %p1, %r6, 0;"
-          "  @%p1 st.global.f32 [%rd14 + 0], 0ff149f2ca;"
-          "  @%p1 st.global.f32 [%rd14 + 4], 0f00000000;"
-          "  st.global.f32 [%rd15 + 0], 0f00000000; st.global.f32 [%rd15 + 4], 0f00000000; ret;"
+          "  mov.f32 %f4, 0ff149f2ca; mov.f32 %f5, 0f00000000;"
+          "  @%p1 st.global.v2.f32 [%rd14], {%f4, %f5};"
+          "  st.global.v2.f32 [%rd15], {%f5, %f5}; ret;"
           "L_sa_go:"
-          ;; Load q[r, h, 2*lane..2*lane+1] (+ optional q_bias) * 0.125f
           "  mul.wide.s32 %rd11, %r5, 7680; shl.b32 %r15, %r4, 7; cvt.u64.u32 %rd13, %r15;"
           "  add.u64 %rd11, %rd11, %rd13; shl.b32 %u0, %r6, 2; cvt.u64.u32 %rd13, %u0;"
           "  add.u64 %rd11, %rd0, %rd11; add.u64 %rd11, %rd11, %rd13;"
           "  ld.global.u32 %u1, [%rd11]; mov.b32 {%h0, %h1}, %u1;"
-          "  cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1;" ;; qv.x, qv.y
+          "  cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1;"
           "  setp.eq.u64 %p1, %rd1, 0; @%p1 bra L_sa_nqb;"
           "  cvt.u64.u32 %rd13, %r15; add.u64 %rd11, %rd1, %rd13; cvt.u64.u32 %rd13, %u0; add.u64 %rd11, %rd11, %rd13;"
           "  ld.global.u32 %u1, [%rd11]; mov.b32 {%h0, %h1}, %u1;"
           "  cvt.f32.f16 %f2, %h0; cvt.f32.f16 %f3, %h1; add.f32 %f0, %f0, %f2; add.f32 %f1, %f1, %f3;"
           "L_sa_nqb:"
-          "  mul.f32 %f0, %f0, 0f3e000000; mul.f32 %f1, %f1, 0f3e000000;" ;; * 0.125f
-          "  div.s32 %r16, %r5, %r1; mul.lo.s32 %r16, %r16, %r1;" ;; lane0 = (r / beam) * beam
-          "  ld.global.s32 %r17, [%rd5]; setp.eq.s32 %p2, %r17, 0; selp.u64 %rd16, %rd3, %rd4, %p2;" ;; anc
-          "  mul.wide.s32 %rd17, %r5, 1792; add.u64 %rd16, %rd16, %rd17;" ;; &anc[r * 448]
-          ;; Check !isfinite(qv.x) || !isfinite(qv.y) across warp
+          "  mul.f32 %f0, %f0, 0f3e000000; mul.f32 %f1, %f1, 0f3e000000;"
+          "  div.s32 %r16, %r5, %r1; mul.lo.s32 %r16, %r16, %r1;"
+          "  ld.global.s32 %r17, [%rd5]; setp.eq.s32 %p2, %r17, 0; selp.u64 %rd16, %rd3, %rd4, %p2;"
+          "  mul.wide.s32 %rd17, %r5, 1792; add.u64 %rd16, %rd16, %rd17;"
           "  mov.b32 %u2, %f0; and.b32 %u2, %u2, 0x7f800000; setp.eq.u32 %p3, %u2, 0x7f800000;"
           "  mov.b32 %u3, %f1; and.b32 %u3, %u3, 0x7f800000; setp.eq.u32 %p4, %u3, 0x7f800000;"
-          "  or.pred %p3, %p3, %p4;"
-          "  vote.sync.any.pred %p5, %p3, 0xffffffff;"
-          "  selp.s32 %r18, 1, 0, %p5;" ;; bad
-          "  mov.f32 %f4, 0ff149f2ca;"  ;; m_cur = -1e30f
-          "  mov.f32 %f5, 0f00000000;"  ;; l_cur = 0
-          "  mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;" ;; o0, o1
-          "  mov.s32 %r19, %r12;" ;; t = t0
+          "  or.pred %p3, %p3, %p4; vote.sync.any.pred %p5, %p3, 0xffffffff; selp.s32 %r18, 1, 0, %p5;"
+          "  mov.f32 %f4, 0ff149f2ca; mov.f32 %f5, 0f00000000; mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;"
+          "  mov.s32 %r19, %r12;"
+          ;; Fast contiguous 4x-batched path strictly when beam == 1 (src_lane == r == lane0 always!)
+          "  setp.ne.s32 %p6, %r1, 1; @%p6 bra L_sa_lp;"
+          "  mul.lo.s32 %r21, %r5, 40; add.s32 %r21, %r21, %r4;"
+          "  mul.wide.s32 %rd11, %r21, 448; cvt.s64.s32 %rd13, %r19; add.u64 %rd11, %rd11, %rd13;"
+          "  shl.b64 %rd11, %rd11, 7; cvt.u64.u32 %rd13, %u0; add.u64 %rd11, %rd11, %rd13; add.u64 %rd11, %rd2, %rd11;"
+          "  sub.s32 %r22, %r13, 3;"
+          "L_sa_b4:"
+          "  setp.ge.s32 %p6, %r19, %r22; @%p6 bra L_sa_lp;"
+          "  ld.global.u32 %uk0, [%rd11 + 0]; ld.global.u32 %uv0, [%rd11 + 1146880];"
+          "  ld.global.u32 %uk1, [%rd11 + 128]; ld.global.u32 %uv1, [%rd11 + 1147008];"
+          "  ld.global.u32 %uk2, [%rd11 + 256]; ld.global.u32 %uv2, [%rd11 + 1147136];"
+          "  ld.global.u32 %uk3, [%rd11 + 384]; ld.global.u32 %uv3, [%rd11 + 1147264];")
+        (emit-dot-score "%uk0" "%sc0" "%r18")
+        (emit-dot-score "%uk1" "%sc1" "%r18")
+        (emit-dot-score "%uk2" "%sc2" "%r18")
+        (emit-dot-score "%uk3" "%sc3" "%r18")
+        (emit-block4-softmax-v)
+        (list
+          "  add.u64 %rd11, %rd11, 512; add.s32 %r19, %r19, 4; bra L_sa_b4;"
+          ;; Exact scalar tail (beam==1 remainder 0..3) and full beam>1 path with exact anc[] lookup!
           "L_sa_lp:"
           "  setp.ge.s32 %p6, %r19, %r13; @%p6 bra L_sa_done;"
-          ;; src_lane selection
           "  mov.s32 %r20, %r5;"
           "  setp.lt.s32 %p7, %r19, %r9; selp.s32 %r20, %r16, %r20, %p7;"
           "  setp.gt.s32 %p8, %r1, 1; setp.ge.s32 %p9, %r19, %r9; and.pred %p8, %p8, %p9;"
@@ -143,22 +198,21 @@
           "  mul.wide.s32 %rd11, %r19, 4; add.u64 %rd11, %rd16, %rd11; ld.global.s32 %r21, [%rd11];"
           "  add.s32 %r20, %r16, %r21;"
           "L_sa_gotl:"
-          ;; k_byte = ((((src_lane*2)*20 + h)*448 + t)*32 + lane)*4; v_byte = k_byte + 1146880
           "  mul.lo.s32 %r21, %r20, 40; add.s32 %r21, %r21, %r4;"
           "  mul.wide.s32 %rd11, %r21, 448; cvt.s64.s32 %rd13, %r19; add.u64 %rd11, %rd11, %rd13;"
           "  shl.b64 %rd11, %rd11, 7; cvt.u64.u32 %rd13, %u0; add.u64 %rd11, %rd11, %rd13; add.u64 %rd11, %rd2, %rd11;"
-          "  ld.global.u32 %u2, [%rd11]; mov.b32 {%h0, %h1}, %u2; cvt.f32.f16 %f8, %h0; cvt.f32.f16 %f9, %h1;"
-          "  ld.global.u32 %u3, [%rd11 + 1146880]; mov.b32 {%h2, %h3}, %u3; cvt.f32.f16 %f10, %h2; cvt.f32.f16 %f11, %h3;"
+          "  ld.global.u32 %u2, [%rd11]; ld.global.u32 %u3, [%rd11 + 1146880];"
+          "  mov.b32 {%h0, %h1}, %u2; cvt.f32.f16 %f8, %h0; cvt.f32.f16 %f9, %h1;"
+          "  mov.b32 {%h2, %h3}, %u3; cvt.f32.f16 %f10, %h2; cvt.f32.f16 %f11, %h3;"
           "  mul.f32 %f12, %f1, %f9; fma.rn.f32 %f12, %f0, %f8, %f12;")
         (warp-xor-sum32 "%f12" "%f13")
         (list
-          ;; bad |= !isfinite(score)
           "  mov.b32 %u4, %f12; and.b32 %u4, %u4, 0x7f800000; setp.eq.u32 %p7, %u4, 0x7f800000;"
           "  selp.s32 %r18, 1, %r18, %p7;"
-          "  max.f32 %f14, %f4, %f12;" ;; m_new
+          "  max.f32 %f14, %f4, %f12;"
           "  sub.f32 %f15, %f4, %f14; mul.f32 %f15, %f15, 0f3fb8aa3b; ex2.approx.ftz.f32 %f15, %f15;"
-          "  setp.gt.f32 %p8, %f4, 0fef509d54; selp.f32 %f15, %f15, 0f00000000, %p8;" ;; alpha
-          "  sub.f32 %f16, %f12, %f14; mul.f32 %f16, %f16, 0f3fb8aa3b; ex2.approx.ftz.f32 %f16, %f16;" ;; p
+          "  setp.gt.f32 %p8, %f4, 0fef509d54; selp.f32 %f15, %f15, 0f00000000, %p8;"
+          "  sub.f32 %f16, %f12, %f14; mul.f32 %f16, %f16, 0f3fb8aa3b; ex2.approx.ftz.f32 %f16, %f16;"
           "  mul.f32 %f17, %f16, %f10; fma.rn.f32 %f6, %f6, %f15, %f17;"
           "  mul.f32 %f17, %f16, %f11; fma.rn.f32 %f7, %f7, %f15, %f17;"
           "  fma.rn.f32 %f5, %f5, %f15, %f16; mov.f32 %f4, %f14;"
@@ -166,14 +220,14 @@
           "L_sa_done:"
           "  setp.ne.s32 %p9, %r18, 0;"
           "  selp.f32 %f4, 0f7fc00000, %f4, %p9; selp.f32 %f5, 0f7fc00000, %f5, %p9;"
-          "  st.global.f32 [%rd15 + 0], %f6; st.global.f32 [%rd15 + 4], %f7;"
+          "  st.global.v2.f32 [%rd15], {%f6, %f7};"
           "  setp.eq.s32 %p1, %r6, 0;"
-          "  @%p1 st.global.f32 [%rd14 + 0], %f4; @%p1 st.global.f32 [%rd14 + 4], %f5;"
+          "  @%p1 st.global.v2.f32 [%rd14], {%f4, %f5};"
           "L_sa_ret:"
           "  ret;"
           "}"))))
 
-  ;; 3. ag_dec_cross_attn_splitk_kernel (S_kv=1500, 1 warp = 32 lanes, 0 barriers!)
+  ;; 3. ag_dec_cross_attn_splitk_kernel (S_kv=1500, 4x-batched block-of-4 pipeline + bounds-safe tail, .ca L2-friendly!)
   (def- emit-cross-attn-splitk () -> (list str)
     (pu/cat-lines
       (list
@@ -185,28 +239,32 @@
           "{"
           "  .reg .pred %p<8>;"
           "  .reg .b16 %h<4>;"
-          "  .reg .s32 %r<16>;"
-          "  .reg .u32 %u<6>;"
+          "  .reg .s32 %r<18>;"
+          "  .reg .u32 %u<6>, %uk<4>, %uv<4>;"
           "  .reg .u64 %rd<16>;"
-          "  .reg .f32 %f<18>;"
+          "  .reg .f32 %f<18>, %sc<4>;"
           "  ld.param.u64 %rd0, [p_qin]; ld.param.u64 %rd1, [p_qb]; ld.param.u64 %rd2, [p_kv];"
           "  ld.param.u64 %rd3, [p_rl]; ld.param.u64 %rd4, [p_so]; ld.param.u64 %rd5, [p_sml];"
           "  ld.param.s32 %r0, [p_R]; ld.param.s32 %r1, [p_bm]; ld.param.s32 %r2, [p_sk];"
-          "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ctaid.z; mov.u32 %r6, %tid.x;"
+          "  mov.u32 %r11, %tid.x; shr.s32 %r3, %r11, 5; and.b32 %r6, %r11, 31;" ;; warp, lane
+          "  mov.u32 %r11, %ctaid.x; shl.b32 %r11, %r11, 2; add.s32 %r3, %r11, %r3;" ;; sp = ctaid.x*4 + warp
+          "  mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ctaid.z;"
+          "  setp.ge.s32 %p0, %r3, %r2; @%p0 bra L_ca_ret;"
           "  setp.ge.s32 %p0, %r5, %r0; @%p0 bra L_ca_ret;"
           "  mul.wide.s32 %rd6, %r5, 4; add.u64 %rd6, %rd3, %rd6; ld.global.s32 %r7, [%rd6];"
           "  setp.eq.s32 %p0, %r7, 0; @%p0 bra L_ca_ret;"
-          "  add.s32 %r8, %r2, 1499; div.s32 %r8, %r8, %r2;" ;; chunk
-          "  mul.lo.s32 %r9, %r3, %r8; add.s32 %r10, %r9, %r8; min.s32 %r10, %r10, 1500;" ;; t0, t1
+          "  add.s32 %r8, %r2, 1499; div.s32 %r8, %r8, %r2;"
+          "  mul.lo.s32 %r9, %r3, %r8; add.s32 %r10, %r9, %r8; min.s32 %r10, %r10, 1500;"
           "  mul.lo.s32 %r11, %r5, 20; add.s32 %r11, %r11, %r4;"
           "  mul.wide.s32 %rd7, %r11, %r2; cvt.s64.s32 %rd8, %r3; add.u64 %rd7, %rd7, %rd8;"
-          "  shl.b64 %rd9, %rd7, 3; add.u64 %rd9, %rd5, %rd9;" ;; &split_ml
+          "  shl.b64 %rd9, %rd7, 3; add.u64 %rd9, %rd5, %rd9;"
           "  shl.b64 %rd10, %rd7, 8; shl.b32 %u0, %r6, 3; cvt.u64.u32 %rd8, %u0;"
-          "  add.u64 %rd10, %rd10, %rd8; add.u64 %rd10, %rd4, %rd10;" ;; &split_o
+          "  add.u64 %rd10, %rd10, %rd8; add.u64 %rd10, %rd4, %rd10;"
           "  setp.ge.s32 %p0, %r9, %r10; @!%p0 bra L_ca_go;"
           "  setp.eq.s32 %p1, %r6, 0;"
-          "  @%p1 st.global.f32 [%rd9 + 0], 0ff149f2ca; @%p1 st.global.f32 [%rd9 + 4], 0f00000000;"
-          "  st.global.f32 [%rd10 + 0], 0f00000000; st.global.f32 [%rd10 + 4], 0f00000000; ret;"
+          "  mov.f32 %f4, 0ff149f2ca; mov.f32 %f5, 0f00000000;"
+          "  @%p1 st.global.v2.f32 [%rd9], {%f4, %f5};"
+          "  st.global.v2.f32 [%rd10], {%f5, %f5}; ret;"
           "L_ca_go:"
           "  mul.wide.s32 %rd6, %r5, 2560; shl.b32 %r12, %r4, 7; cvt.u64.u32 %rd8, %r12;"
           "  add.u64 %rd6, %rd0, %rd6; add.u64 %rd6, %rd6, %rd8;"
@@ -218,19 +276,36 @@
           "  add.f32 %f0, %f0, %f2; add.f32 %f1, %f1, %f3;"
           "L_ca_nqb:"
           "  mul.f32 %f0, %f0, 0f3e000000; mul.f32 %f1, %f1, 0f3e000000;"
-          "  div.s32 %r13, %r5, %r1;" ;; b
-          "  mul.lo.s32 %r14, %r13, 40; add.s32 %r14, %r14, %r4;" ;; (b*2 + 0)*20 + h
+          "  div.s32 %r13, %r5, %r1;"
+          "  mul.lo.s32 %r14, %r13, 40; add.s32 %r14, %r14, %r4;"
           "  mul.wide.s32 %rd11, %r14, 1500; cvt.s64.s32 %rd8, %r9; add.u64 %rd11, %rd11, %rd8;"
-          "  shl.b64 %rd11, %rd11, 7; cvt.u64.u32 %rd8, %u1; add.u64 %rd11, %rd11, %rd8; add.u64 %rd11, %rd2, %rd11;" ;; k_ptr
-          "  add.u64 %rd12, %rd11, 3840000;" ;; v_ptr = k_ptr + 20*1500*64*2 (3,840,000 B)
+          "  shl.b64 %rd11, %rd11, 7; cvt.u64.u32 %rd8, %u1; add.u64 %rd11, %rd11, %rd8; add.u64 %rd11, %rd2, %rd11;"
+          "  add.u64 %rd12, %rd11, 3840000;"
           "  mov.b32 %u2, %f0; and.b32 %u2, %u2, 0x7f800000; setp.eq.u32 %p2, %u2, 0x7f800000;"
           "  mov.b32 %u3, %f1; and.b32 %u3, %u3, 0x7f800000; setp.eq.u32 %p3, %u3, 0x7f800000;"
           "  or.pred %p2, %p2, %p3; vote.sync.any.pred %p4, %p2, 0xffffffff; selp.s32 %r15, 1, 0, %p4;"
           "  mov.f32 %f4, 0ff149f2ca; mov.f32 %f5, 0f00000000; mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;"
+          ;; Bounds-safe 4x-batched block-of-4 loop (strictly while t + 4 <= t1 -> zero OOB reads!)
+          "  sub.s32 %r16, %r10, 3;"
+          "L_ca_b4:"
+          "  setp.ge.s32 %p5, %r9, %r16; @%p5 bra L_ca_lp;"
+          "  ld.global.u32 %uk0, [%rd11 + 0]; ld.global.u32 %uv0, [%rd12 + 0];"
+          "  ld.global.u32 %uk1, [%rd11 + 128]; ld.global.u32 %uv1, [%rd12 + 128];"
+          "  ld.global.u32 %uk2, [%rd11 + 256]; ld.global.u32 %uv2, [%rd12 + 256];"
+          "  ld.global.u32 %uk3, [%rd11 + 384]; ld.global.u32 %uv3, [%rd12 + 384];")
+        (emit-dot-score "%uk0" "%sc0" "%r15")
+        (emit-dot-score "%uk1" "%sc1" "%r15")
+        (emit-dot-score "%uk2" "%sc2" "%r15")
+        (emit-dot-score "%uk3" "%sc3" "%r15")
+        (emit-block4-softmax-v)
+        (list
+          "  add.u64 %rd11, %rd11, 512; add.u64 %rd12, %rd12, 512; add.s32 %r9, %r9, 4; bra L_ca_b4;"
+          ;; Clean scalar tail for remaining 0..3 timesteps (handles t1-t0 < 4 and t=1499 safely!)
           "L_ca_lp:"
           "  setp.ge.s32 %p5, %r9, %r10; @%p5 bra L_ca_done;"
-          "  ld.global.u32 %u2, [%rd11]; mov.b32 {%h0, %h1}, %u2; cvt.f32.f16 %f8, %h0; cvt.f32.f16 %f9, %h1;"
-          "  ld.global.u32 %u3, [%rd12]; mov.b32 {%h2, %h3}, %u3; cvt.f32.f16 %f10, %h2; cvt.f32.f16 %f11, %h3;"
+          "  ld.global.u32 %u2, [%rd11]; ld.global.u32 %u3, [%rd12];"
+          "  mov.b32 {%h0, %h1}, %u2; cvt.f32.f16 %f8, %h0; cvt.f32.f16 %f9, %h1;"
+          "  mov.b32 {%h2, %h3}, %u3; cvt.f32.f16 %f10, %h2; cvt.f32.f16 %f11, %h3;"
           "  mul.f32 %f12, %f1, %f9; fma.rn.f32 %f12, %f0, %f8, %f12;")
         (warp-xor-sum32 "%f12" "%f13")
         (list
@@ -247,84 +322,103 @@
           "L_ca_done:"
           "  setp.ne.s32 %p6, %r15, 0;"
           "  selp.f32 %f4, 0f7fc00000, %f4, %p6; selp.f32 %f5, 0f7fc00000, %f5, %p6;"
-          "  st.global.f32 [%rd10 + 0], %f6; st.global.f32 [%rd10 + 4], %f7;"
+          "  st.global.v2.f32 [%rd10], {%f6, %f7};"
           "  setp.eq.s32 %p1, %r6, 0;"
-          "  @%p1 st.global.f32 [%rd9 + 0], %f4; @%p1 st.global.f32 [%rd9 + 4], %f5;"
+          "  @%p1 st.global.v2.f32 [%rd9], {%f4, %f5};"
           "L_ca_ret:"
           "  ret;"
           "}"))))
 
-  ;; 4. ag_dec_splitk_merge_kernel(split_o, split_ml, out_f16, item_fault, row_live, R_phys, beam_size, split_k)
+  ;; 4. Warp-Coalesced v2.f32 Split-K Merge (1 coalesced load of split_ml across warp + butterfly max/sum!)
   (def- emit-splitk-merge () -> (list str)
-    (list
-      ".visible .entry ag_dec_splitk_merge_kernel("
-      "  .param .u64 p_so, .param .u64 p_sml, .param .u64 p_out,"
-      "  .param .u64 p_flt, .param .u64 p_rl, .param .s32 p_R, .param .s32 p_bm, .param .s32 p_sk)"
-      "{"
-      "  .reg .pred %p<7>;"
-      "  .reg .b16 %h<4>;"
-      "  .reg .s32 %r<12>;"
-      "  .reg .u32 %u<6>;"
-      "  .reg .u64 %rd<14>;"
-      "  .reg .f32 %f<12>;"
-      "  ld.param.u64 %rd0, [p_so]; ld.param.u64 %rd1, [p_sml]; ld.param.u64 %rd2, [p_out];"
-      "  ld.param.u64 %rd3, [p_flt]; ld.param.u64 %rd4, [p_rl];"
-      "  ld.param.s32 %r0, [p_R]; ld.param.s32 %r1, [p_bm]; ld.param.s32 %r2, [p_sk];"
-      "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %ctaid.y; mov.u32 %r5, %tid.x;" ;; h, r, lane
-      "  setp.ge.s32 %p0, %r4, %r0; @%p0 bra L_sm_ret;"
-      "  mul.wide.s32 %rd5, %r4, 4; add.u64 %rd5, %rd4, %rd5; ld.global.s32 %r6, [%rd5];"
-      "  setp.eq.s32 %p0, %r6, 0; @%p0 bra L_sm_ret;"
-      "  mul.lo.s32 %r7, %r4, 20; add.s32 %r7, %r7, %r3; mul.wide.s32 %rd6, %r7, %r2;"
-      "  shl.b64 %rd7, %rd6, 3; add.u64 %rd7, %rd1, %rd7;" ;; ml_base
-      "  shl.b64 %rd8, %rd6, 8; shl.b32 %u0, %r5, 3; cvt.u64.u32 %rd9, %u0; add.u64 %rd8, %rd8, %rd9; add.u64 %rd8, %rd0, %rd8;" ;; o_base + lane*8
-      "  mov.s32 %r8, 0; mov.f32 %f0, 0ff149f2ca; mov.s32 %r9, 0;" ;; bad=0, m_all=-1e30, sp=0
-      "L_sm_p1:"
-      "  setp.ge.s32 %p1, %r9, %r2; @%p1 bra L_sm_p1d;"
-      "  shl.b32 %u1, %r9, 3; cvt.u64.u32 %rd10, %u1; add.u64 %rd10, %rd7, %rd10;"
-      "  ld.global.f32 %f1, [%rd10 + 0]; ld.global.f32 %f2, [%rd10 + 4];"
-      "  mov.b32 %u2, %f1; and.b32 %u2, %u2, 0x7f800000; setp.eq.u32 %p2, %u2, 0x7f800000;"
-      "  mov.b32 %u3, %f2; and.b32 %u3, %u3, 0x7f800000; setp.eq.u32 %p3, %u3, 0x7f800000;"
-      "  or.pred %p2, %p2, %p3; selp.s32 %r8, 1, %r8, %p2;"
-      "  max.f32 %f3, %f0, %f1; selp.f32 %f0, %f0, %f3, %p2;"
-      "  add.s32 %r9, %r9, 1; bra L_sm_p1;"
-      "L_sm_p1d:"
-      "  mov.f32 %f4, 0f00000000; mov.f32 %f5, 0f00000000; mov.f32 %f6, 0f00000000;" ;; l_all, o0, o1
-      "  setp.ne.s32 %p1, %r8, 0; @%p1 bra L_sm_chk;"
-      "  mov.s32 %r9, 0;"
-      "L_sm_p2:"
-      "  setp.ge.s32 %p1, %r9, %r2; @%p1 bra L_sm_chk;"
-      "  shl.b32 %u1, %r9, 3; cvt.u64.u32 %rd10, %u1; add.u64 %rd10, %rd7, %rd10;"
-      "  ld.global.f32 %f1, [%rd10 + 0]; ld.global.f32 %f2, [%rd10 + 4];"
-      "  setp.gt.f32 %p2, %f2, 0f00000000; @!%p2 bra L_sm_p2n;"
-      "  sub.f32 %f7, %f1, %f0; mul.f32 %f7, %f7, 0f3fb8aa3b; ex2.approx.ftz.f32 %f7, %f7;" ;; w
-      "  fma.rn.f32 %f4, %f2, %f7, %f4;"
-      "  shl.b32 %u2, %r9, 8; cvt.u64.u32 %rd11, %u2; add.u64 %rd11, %rd8, %rd11;"
-      "  ld.global.f32 %f8, [%rd11 + 0]; ld.global.f32 %f9, [%rd11 + 4];"
-      "  fma.rn.f32 %f5, %f8, %f7, %f5; fma.rn.f32 %f6, %f9, %f7, %f6;"
-      "L_sm_p2n:"
-      "  add.s32 %r9, %r9, 1; bra L_sm_p2;"
-      "L_sm_chk:"
-      ;; out ptr = out_f16 + (r*1280 + h*64 + lane*2)*2
-      "  mul.wide.s32 %rd12, %r4, 2560; shl.b32 %r10, %r3, 7; cvt.u64.u32 %rd10, %r10;"
-      "  add.u64 %rd12, %rd2, %rd12; add.u64 %rd12, %rd12, %rd10; shl.b32 %u3, %r5, 2; cvt.u64.u32 %rd10, %u3; add.u64 %rd12, %rd12, %rd10;"
-      "  mov.b32 %u4, %f4; and.b32 %u4, %u4, 0x7f800000; setp.eq.u32 %p3, %u4, 0x7f800000;"
-      "  setp.le.f32 %p4, %f4, 0f00000000; setp.ne.s32 %p5, %r8, 0;"
-      "  or.pred %p3, %p3, %p4; or.pred %p3, %p3, %p5; @!%p3 bra L_sm_ok;"
-      "  div.s32 %r11, %r4, %r1; mul.wide.s32 %rd13, %r11, 4; add.u64 %rd13, %rd3, %rd13;"
-      "  atom.global.exch.b32 %u5, [%rd13], 1; st.global.u32 [%rd12], 0; ret;"
-      "L_sm_ok:"
-      "  rcp.rn.f32 %f10, %f4; mul.f32 %f5, %f5, %f10; mul.f32 %f6, %f6, %f10;"
-      "  cvt.rn.f16.f32 %h0, %f5; cvt.rn.f16.f32 %h1, %f6;"
-      "  and.b16 %h2, %h0, 0x7c00; setp.eq.u16 %p5, %h2, 0x7c00;"
-      "  and.b16 %h3, %h1, 0x7c00; setp.eq.u16 %p6, %h3, 0x7c00;"
-      "  or.pred %p5, %p5, %p6; @!%p5 bra L_sm_wr;"
-      "  div.s32 %r11, %r4, %r1; mul.wide.s32 %rd13, %r11, 4; add.u64 %rd13, %rd3, %rd13;"
-      "  atom.global.exch.b32 %u5, [%rd13], 1; mov.b16 %h0, 0; mov.b16 %h1, 0;"
-      "L_sm_wr:"
-      "  mov.b32 %u5, {%h0, %h1}; st.global.u32 [%rd12], %u5;"
-      "L_sm_ret:"
-      "  ret;"
-      "}"))
+    (pu/cat-lines
+      (list
+        (list
+          ".visible .entry ag_dec_splitk_merge_kernel("
+          "  .param .u64 p_so, .param .u64 p_sml, .param .u64 p_out,"
+          "  .param .u64 p_flt, .param .u64 p_rl, .param .s32 p_R, .param .s32 p_bm, .param .s32 p_sk)"
+          "{"
+          "  .reg .pred %p<7>;"
+          "  .reg .b16 %h<4>;"
+          "  .reg .s32 %r<12>;"
+          "  .reg .u32 %u<6>;"
+          "  .reg .u64 %rd<14>;"
+          "  .reg .f32 %f<18>, %w<4>;"
+          "  ld.param.u64 %rd0, [p_so]; ld.param.u64 %rd1, [p_sml]; ld.param.u64 %rd2, [p_out];"
+          "  ld.param.u64 %rd3, [p_flt]; ld.param.u64 %rd4, [p_rl];"
+          "  ld.param.s32 %r0, [p_R]; ld.param.s32 %r1, [p_bm]; ld.param.s32 %r2, [p_sk];"
+          "  mov.u32 %r7, %tid.x; shr.s32 %r3, %r7, 5; and.b32 %r5, %r7, 31;" ;; warp, lane
+          "  mov.u32 %r7, %ctaid.x; shl.b32 %r7, %r7, 2; add.s32 %r3, %r7, %r3;" ;; h = ctaid.x*4 + warp
+          "  mov.u32 %r4, %ctaid.y;"
+          "  setp.ge.s32 %p0, %r3, 20; @%p0 bra L_sm_ret;"
+          "  setp.ge.s32 %p0, %r4, %r0; @%p0 bra L_sm_ret;"
+          "  mul.wide.s32 %rd5, %r4, 4; add.u64 %rd5, %rd4, %rd5; ld.global.s32 %r6, [%rd5];"
+          "  setp.eq.s32 %p0, %r6, 0; @%p0 bra L_sm_ret;"
+          "  mul.lo.s32 %r7, %r4, 20; add.s32 %r7, %r7, %r3; mul.wide.s32 %rd6, %r7, %r2;"
+          "  shl.b64 %rd7, %rd6, 3; add.u64 %rd7, %rd1, %rd7;"
+          "  shl.b64 %rd8, %rd6, 8; shl.b32 %u0, %r5, 3; cvt.u64.u32 %rd9, %u0; add.u64 %rd8, %rd8, %rd9; add.u64 %rd8, %rd0, %rd8;"
+          ;; Single coalesced load of split_ml[0..sk-1] across lanes 0..sk-1 (sk <= 32 always)!
+          "  mov.f32 %f1, 0ff149f2ca; mov.f32 %f2, 0f00000000; setp.lt.s32 %p1, %r5, %r2;"
+          "  @!%p1 bra L_sm_ml_done;"
+          "  shl.b32 %u1, %r5, 3; cvt.u64.u32 %rd10, %u1; add.u64 %rd10, %rd7, %rd10;"
+          "  ld.global.v2.f32 {%f1, %f2}, [%rd10];"
+          "L_sm_ml_done:"
+          "  mov.b32 %u2, %f1; and.b32 %u2, %u2, 0x7f800000; setp.eq.u32 %p2, %u2, 0x7f800000;"
+          "  mov.b32 %u3, %f2; and.b32 %u3, %u3, 0x7f800000; setp.eq.u32 %p3, %u3, 0x7f800000;"
+          "  or.pred %p2, %p2, %p3; and.pred %p2, %p2, %p1;"
+          "  vote.sync.any.pred %p4, %p2, 0xffffffff; selp.s32 %r8, 1, 0, %p4;"
+          "  selp.f32 %f0, 0ff149f2ca, %f1, %p2;")
+        (warp-xor-max32 "%f0" "%f3")
+        (list
+          ;; Each lane computes weight w_lane for its own split sp == lane, plus l_contrib!
+          "  setp.gt.f32 %p2, %f2, 0f00000000; and.pred %p2, %p2, %p1;"
+          "  sub.f32 %f7, %f1, %f0; mul.f32 %f7, %f7, 0f3fb8aa3b; ex2.approx.ftz.f32 %f7, %f7;"
+          "  selp.f32 %f7, %f7, 0f00000000, %p2;" ;; w_lane
+          "  mul.f32 %f4, %f2, %f7;") ;; l_lane -> warp sum = l_all!
+        (warp-xor-sum32 "%f4" "%f3")
+        (list
+          "  mov.f32 %f5, 0f00000000; mov.f32 %f6, 0f00000000;"
+          "  setp.ne.s32 %p1, %r8, 0; @%p1 bra L_sm_chk;"
+          ;; Unrolled 4x-batched load loop over split_o (sk is always 4, 8, 16, or 32 -> 4x MLP, zero branches!)
+          "  mov.s32 %r9, 0;"
+          "L_sm_p2:"
+          "  setp.ge.s32 %p1, %r9, %r2; @%p1 bra L_sm_chk;"
+          "  add.s32 %r10, %r9, 1; add.s32 %r11, %r9, 2; add.s32 %r6, %r9, 3;"
+          "  shfl.sync.idx.b32 %w0, %f7, %r9, 31, 0xffffffff;"
+          "  shfl.sync.idx.b32 %w1, %f7, %r10, 31, 0xffffffff;"
+          "  shfl.sync.idx.b32 %w2, %f7, %r11, 31, 0xffffffff;"
+          "  shfl.sync.idx.b32 %w3, %f7, %r6, 31, 0xffffffff;"
+          "  shl.b32 %u2, %r9, 8; cvt.u64.u32 %rd11, %u2; add.u64 %rd11, %rd8, %rd11;"
+          "  ld.global.v2.f32 {%f8, %f9}, [%rd11 + 0];"
+          "  ld.global.v2.f32 {%f11, %f12}, [%rd11 + 256];"
+          "  ld.global.v2.f32 {%f13, %f14}, [%rd11 + 512];"
+          "  ld.global.v2.f32 {%f15, %f16}, [%rd11 + 768];"
+          "  fma.rn.f32 %f5, %f8, %w0, %f5; fma.rn.f32 %f6, %f9, %w0, %f6;"
+          "  fma.rn.f32 %f5, %f11, %w1, %f5; fma.rn.f32 %f6, %f12, %w1, %f6;"
+          "  fma.rn.f32 %f5, %f13, %w2, %f5; fma.rn.f32 %f6, %f14, %w2, %f6;"
+          "  fma.rn.f32 %f5, %f15, %w3, %f5; fma.rn.f32 %f6, %f16, %w3, %f6;"
+          "  add.s32 %r9, %r9, 4; bra L_sm_p2;"
+          "L_sm_chk:"
+          "  mul.wide.s32 %rd12, %r4, 2560; shl.b32 %r10, %r3, 7; cvt.u64.u32 %rd10, %r10;"
+          "  add.u64 %rd12, %rd2, %rd12; add.u64 %rd12, %rd12, %rd10; shl.b32 %u3, %r5, 2; cvt.u64.u32 %rd10, %u3; add.u64 %rd12, %rd12, %rd10;"
+          "  mov.b32 %u4, %f4; and.b32 %u4, %u4, 0x7f800000; setp.eq.u32 %p3, %u4, 0x7f800000;"
+          "  setp.le.f32 %p4, %f4, 0f00000000; setp.ne.s32 %p5, %r8, 0;"
+          "  or.pred %p3, %p3, %p4; or.pred %p3, %p3, %p5; @!%p3 bra L_sm_ok;"
+          "  div.s32 %r11, %r4, %r1; mul.wide.s32 %rd13, %r11, 4; add.u64 %rd13, %rd3, %rd13;"
+          "  atom.global.exch.b32 %u5, [%rd13], 1; st.global.u32 [%rd12], 0; ret;"
+          "L_sm_ok:"
+          "  rcp.rn.f32 %f10, %f4; mul.f32 %f5, %f5, %f10; mul.f32 %f6, %f6, %f10;"
+          "  cvt.rn.f16.f32 %h0, %f5; cvt.rn.f16.f32 %h1, %f6;"
+          "  and.b16 %h2, %h0, 0x7c00; setp.eq.u16 %p5, %h2, 0x7c00;"
+          "  and.b16 %h3, %h1, 0x7c00; setp.eq.u16 %p6, %h3, 0x7c00;"
+          "  or.pred %p5, %p5, %p6; @!%p5 bra L_sm_wr;"
+          "  div.s32 %r11, %r4, %r1; mul.wide.s32 %rd13, %r11, 4; add.u64 %rd13, %rd3, %rd13;"
+          "  atom.global.exch.b32 %u5, [%rd13], 1; st.global.u32 [%rd12], 0; ret;"
+          "L_sm_wr:"
+          "  mov.b32 %u5, {%h0, %h1}; st.global.u32 [%rd12], %u5;"
+          "L_sm_ret:"
+          "  ret;"
+          "}"))))
 
   (def emit-flash-decode-kernels () -> (list str)
     (pu/cat-lines

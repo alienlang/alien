@@ -17,6 +17,7 @@
     ;;   +1536..+1983: Graphs[14] (each 32 B: +0 B_bkt, +4 beam, +8 valid, +16 graph, +24 exec)
     ;;   +2048..+2103: FA3 TMA bucket table b_bkt[7] (7 x u64 = 56 B)
     ;;   +2112..+4799: FA3 TMA TensorMaps[7] (each 384 B = 3x128 B tq/tk/tv, 64B-aligned!)
+    ;;   +4800..+5023: EncGraphs[7] (each 32 B: +0 B_bkt, +4 rsv, +8 valid, +16 graph, +24 exec)
     ;;   +5120..+13399: Weight pointers w_ptrs (1,035 x u64 = 8,280 B)
     ENG-SIZE
     ENG-GSTATE ENG-CU-DEV ENG-PRIMARY-CTX ENG-SLAB ENG-HOST-STAGE ENG-STREAM
@@ -24,9 +25,10 @@
     ENG-SM-ARCH ENG-SM-COUNT ENG-EFF-BURST ENG-RESERVED-BYTES ENG-RES-HELD
     ENG-PCTX-RETAINED ENG-DMA-STATE ENG-BUSY ENG-POISONED ENG-LOADED
     ENG-C-VERIFIED ENG-MODEL-GEN ENG-NUM-GRAPHS ENG-NUM-TMAPS
+    ENG-NUM-ENC-GRAPHS ENG-EV-START ENG-EV-STOP
     ENG-CALL-MU ENG-CALL-MU-INIT
     ENG-PLAN-OFF ENG-CFG-OFF ENG-PERSIST-OFF ENG-FNS-OFF ENG-GRAPHS-OFF
-    ENG-TMAP-BKT-OFF ENG-TMAPS-OFF ENG-WEIGHTS-OFF
+    ENG-TMAP-BKT-OFF ENG-TMAPS-OFF ENG-ENC-GRAPHS-OFF ENG-WEIGHTS-OFF
     ;; Exact AudioArenaPlan 32-word indices (matching audio_planner.aln w28)
     PL-WEIGHTS-OFF PL-WEIGHTS-BYTES PL-PERSIST-OFF PL-KV-CROSS-OFF PL-KV-SELF-OFF
     PL-WORK-OFF PL-WORK-BYTES PL-H0-OFF PL-H0-BYTES PL-H1-OFF PL-H1-BYTES
@@ -71,6 +73,9 @@
   (def ENG-MODEL-GEN () -> i64 176)
   (def ENG-NUM-GRAPHS () -> i64 184)
   (def ENG-NUM-TMAPS () -> i64 192)
+  (def ENG-NUM-ENC-GRAPHS () -> i64 200)
+  (def ENG-EV-START () -> i64 208)
+  (def ENG-EV-STOP () -> i64 216)
 
   (def ENG-PLAN-OFF () -> i64 256)
   (def ENG-CFG-OFF () -> i64 512)
@@ -81,6 +86,7 @@
   (def ENG-GRAPHS-OFF () -> i64 1536)
   (def ENG-TMAP-BKT-OFF () -> i64 2048)
   (def ENG-TMAPS-OFF () -> i64 2112)
+  (def ENG-ENC-GRAPHS-OFF () -> i64 4800)
   (def ENG-WEIGHTS-OFF () -> i64 5120)
 
   (def PL-WEIGHTS-OFF () -> i64 6)

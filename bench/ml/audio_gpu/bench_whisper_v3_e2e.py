@@ -1,37 +1,10 @@
 #!/usr/bin/env python3
-"""
-bench_whisper_v3_e2e.py -- Live End-to-End 1.55B Whisper-large-v3 Qualification & Benchmark Suite.
-Runs on exclusive A100 (sm_80) and H100 (sm_90a) GPUs:
-  1. Seeded 1.55B parity checks vs HuggingFace transformers WhisperForConditionalGeneration:
-     - Exact 64/64 Greedy token match on precomputed mel features and raw 16 kHz PCM
-     - Realized 64-token zero-EOT Beam=5 trace validation with HF cumulative-score diagnostic
-  2. Gate B counterbalanced A-B-B-A paired benchmarks with block-paired bootstrap
-     10,000 resamples, 95% CIs, practical-margin null H0: R <= 1.02, and Holm-Bonferroni
-     (alpha = 0.05) across W1 (B=1 beam=1), W2 (B=1 beam=5), W3 (B=8 beam=1),
-     and W4 (B=32 beam=1 on >= 60 GiB GPUs) against:
-       - PyTorch Eager (HF WhisperForConditionalGeneration FP16 SDPA)
-       - CTranslate2 (faster-whisper backend, FP16)
-(Post-READY zero-allocation Gate Z is verified separately by the dedicated Gate Z binary.)
-"""
-import ctypes
-import json
-import math
-import os
-import random
-import shutil
-import signal
-import statistics
-import subprocess
-import sys
-import tempfile
-import threading
-import time
+"""E2E 1.55B Whisper-large-v3 Qualification & ABBA Suite."""
+import ctypes, json, math, os, signal, sys, tempfile, threading, time
 
-# Loaded inside run_suite()'s try/finally reporting boundary so even missing dependencies emit structured JSON!
 np = None
 torch = None
 
-# --- Exact C11 ABI ctypes mirror ---
 class AgBufSpan(ctypes.Structure):
     _fields_ = [("ptr", ctypes.c_void_p), ("bytes", ctypes.c_uint64)]
 
@@ -114,11 +87,6 @@ def paired_bootstrap_ratio(t_base, t_alien, n_boot=10000, seed=42):
     tb = np.asarray(t_base, dtype=np.float64)
     ta = np.asarray(t_alien, dtype=np.float64)
     n = len(tb)
-    # Unified estimand: median of paired block ratios r_i = base_i / alien_i (ABBA block pairs).
-    # - Point estimate: median(r_i)
-    # - 95% CI: 10,000-resample block-paired bootstrap of median(r_i)
-    # - Calibrated distribution-free exact one-sided paired sign test for H0: median(r_i) <= 1.02
-    #   (zero symmetry assumption: P(Binomial(n, 0.5) >= k) where k = #{i : r_i > 1.02}).
     pair_ratios = tb / ta
     idx = rng.integers(0, n, size=(n_boot, n))
     boot_med_ratios = np.median(pair_ratios[idx], axis=1)
@@ -156,7 +124,6 @@ def make_synthetic_speech_pcm(n_samples, seed=0):
 
 
 def build_whisper_v3_checkpoint(tmp_dir):
-    """Build an exact 1.55B Whisper-large-v3 FP16 model + safetensors file shared across all engines."""
     from transformers import WhisperConfig, WhisperForConditionalGeneration
     from safetensors.torch import save_file
 
@@ -194,23 +161,18 @@ def build_whisper_v3_checkpoint(tmp_dir):
 class AlienAudioEngine:
     def __init__(self, so_path, max_batch, max_beams, max_new=64, burst_k=4):
         self.lib = ctypes.CDLL(so_path)
-        self.lib.ag_plan_compute.argtypes = [ctypes.POINTER(AgConfig), ctypes.POINTER(AudioArenaPlan), ctypes.POINTER(AgError)]
-        self.lib.ag_plan_compute.restype = ctypes.c_int32
-        self.lib.ag_engine_create.argtypes = [ctypes.POINTER(AgConfig), ctypes.POINTER(AudioArenaPlan), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(AgError)]
-        self.lib.ag_engine_create.restype = ctypes.c_int32
-        self.lib.ag_engine_destroy.argtypes = [ctypes.c_void_p, ctypes.POINTER(AgError)]
-        self.lib.ag_engine_destroy.restype = ctypes.c_int32
-        self.lib.ag_engine_load_model.argtypes = [ctypes.c_void_p, ctypes.POINTER(AgModelLoadReq), ctypes.POINTER(AgError)]
-        self.lib.ag_engine_load_model.restype = ctypes.c_int32
-        self.lib.ag_engine_transcribe.argtypes = [ctypes.c_void_p, ctypes.POINTER(AgTranscribeReq), ctypes.POINTER(AgTranscribeOut), ctypes.POINTER(AgError)]
-        self.lib.ag_engine_transcribe.restype = ctypes.c_int32
-        self.lib.ag_engine_transcribe_features_bench.argtypes = [ctypes.c_void_p, ctypes.POINTER(AgFeatureBenchReq), ctypes.POINTER(AgTranscribeOut), ctypes.POINTER(AgError)]
-        self.lib.ag_engine_transcribe_features_bench.restype = ctypes.c_int32
-
+        P, V = ctypes.POINTER, ctypes.c_void_p
+        for fn, args in [
+            ("ag_plan_compute", [P(AgConfig), P(AudioArenaPlan), P(AgError)]),
+            ("ag_engine_create", [P(AgConfig), P(AudioArenaPlan), P(V), P(AgError)]),
+            ("ag_engine_destroy", [V, P(AgError)]),
+            ("ag_engine_load_model", [V, P(AgModelLoadReq), P(AgError)]),
+            ("ag_engine_transcribe", [V, P(AgTranscribeReq), P(AgTranscribeOut), P(AgError)]),
+            ("ag_engine_transcribe_features_bench", [V, P(AgFeatureBenchReq), P(AgTranscribeOut), P(AgError)]),
+        ]:
+            f = getattr(self.lib, fn); f.argtypes, f.restype = args, ctypes.c_int32
         self.cfg = AgConfig(1, 0, max_batch, max_beams, 224, max_new, 3000, 1500, 448, 51866, 0, burst_k, 0, 0)
-        self.plan = AudioArenaPlan()
-        self.err = AgError()
-        self.eng = ctypes.c_void_p(0)
+        self.plan, self.err, self.eng, self.last_scores = AudioArenaPlan(), AgError(), V(0), []
 
     def open(self):
         # Called AFTER the caller stores this AlienAudioEngine in eng / eng32 so even an interrupt
@@ -234,121 +196,81 @@ class AlienAudioEngine:
         if rc != 0:
             raise RuntimeError(f"load failed: {rc} {self.err.message}")
 
-    def transcribe_pcm(self, pcm_list, prompt_ids, max_new, beam=1, dec_flags=2):
-        B = len(pcm_list)
-        packed = np.ascontiguousarray(np.concatenate(pcm_list), dtype=np.float32)
-        lens = np.asarray([len(x) for x in pcm_list], dtype=np.uint32)
-        prm = np.ascontiguousarray(np.tile(np.asarray(prompt_ids, dtype=np.int32), (B, 1)), dtype=np.int32)
+    def _prep_out(self, B, max_new):
         toks = np.zeros((B, max_new), dtype=np.int32)
         tlens = np.zeros(B, dtype=np.uint32)
         rstat = np.zeros(B, dtype=np.int32)
         scores = np.zeros(B, dtype=np.float32)
-        req = AgTranscribeReq()
-        req.abi_version = 1
-        req.batch_size = B
-        req.pcm_f32 = AgBufSpan(packed.ctypes.data, packed.nbytes)
-        req.pcm_sample_lens_u32 = AgBufSpan(lens.ctypes.data, lens.nbytes)
-        req.prompt_tokens_i32 = AgBufSpan(prm.ctypes.data, prm.nbytes)
-        req.prompt_len = len(prompt_ids)
-        req.max_new_tokens = max_new
-        req.beam_size = beam
-        req.decode_flags = dec_flags
-        req.early_stopping_mode = 0
-        req.max_initial_timestamp_index = 50
-        req.length_penalty = 1.0
         out = AgTranscribeOut()
         out.abi_version = 1
         out.token_ids_i32 = AgBufSpan(toks.ctypes.data, toks.nbytes)
         out.token_lens_u32 = AgBufSpan(tlens.ctypes.data, tlens.nbytes)
         out.row_status_i32 = AgBufSpan(rstat.ctypes.data, rstat.nbytes)
         out.seq_scores_f32 = AgBufSpan(scores.ctypes.data, scores.nbytes)
+        return toks, tlens, rstat, scores, out
+
+    def transcribe_pcm(self, pcm_list, prompt_ids, max_new, beam=1, dec_flags=2):
+        B = len(pcm_list)
+        packed = np.ascontiguousarray(np.concatenate(pcm_list), dtype=np.float32)
+        lens = np.asarray([len(x) for x in pcm_list], dtype=np.uint32)
+        prm = np.ascontiguousarray(np.tile(np.asarray(prompt_ids, dtype=np.int32), (B, 1)), dtype=np.int32)
+        toks, tlens, rstat, scores, out = self._prep_out(B, max_new)
+        req = AgTranscribeReq()
+        req.abi_version, req.batch_size = 1, B
+        req.pcm_f32 = AgBufSpan(packed.ctypes.data, packed.nbytes)
+        req.pcm_sample_lens_u32 = AgBufSpan(lens.ctypes.data, lens.nbytes)
+        req.prompt_tokens_i32 = AgBufSpan(prm.ctypes.data, prm.nbytes)
+        req.prompt_len, req.max_new_tokens, req.beam_size, req.decode_flags = len(prompt_ids), max_new, beam, dec_flags
+        req.early_stopping_mode, req.max_initial_timestamp_index, req.length_penalty = 0, 50, 1.0
         rc = self.lib.ag_engine_transcribe(self.eng, ctypes.byref(req), ctypes.byref(out), ctypes.byref(self.err))
         if rc != 0 or any(int(s) != 0 for s in rstat):
             raise RuntimeError(f"transcribe failed: rc={rc} rstat={rstat.tolist()} {self.err.message}")
+        self.last_scores = [float(scores[b]) for b in range(B)]
         return [toks[b, :tlens[b]].tolist() for b in range(B)]
 
     def transcribe_features(self, feat_f16_np, prompt_ids, max_new, beam=1, dec_flags=2):
         B = feat_f16_np.shape[0]
         feat_c = np.ascontiguousarray(feat_f16_np, dtype=np.float16)
         prm = np.ascontiguousarray(np.tile(np.asarray(prompt_ids, dtype=np.int32), (B, 1)), dtype=np.int32)
-        toks = np.zeros((B, max_new), dtype=np.int32)
-        tlens = np.zeros(B, dtype=np.uint32)
-        rstat = np.zeros(B, dtype=np.int32)
-        scores = np.zeros(B, dtype=np.float32)
+        toks, tlens, rstat, scores, out = self._prep_out(B, max_new)
         req = AgFeatureBenchReq()
-        req.abi_version = 1
-        req.batch_size = B
+        req.abi_version, req.batch_size = 1, B
         req.features_f16 = AgBufSpan(feat_c.ctypes.data, feat_c.nbytes)
         req.prompt_tokens_i32 = AgBufSpan(prm.ctypes.data, prm.nbytes)
-        req.prompt_len = len(prompt_ids)
-        req.max_new_tokens = max_new
-        req.beam_size = beam
-        req.decode_flags = dec_flags
-        req.early_stopping_mode = 0
-        req.max_initial_timestamp_index = 50
-        req.length_penalty = 1.0
-        out = AgTranscribeOut()
-        out.abi_version = 1
-        out.token_ids_i32 = AgBufSpan(toks.ctypes.data, toks.nbytes)
-        out.token_lens_u32 = AgBufSpan(tlens.ctypes.data, tlens.nbytes)
-        out.row_status_i32 = AgBufSpan(rstat.ctypes.data, rstat.nbytes)
-        out.seq_scores_f32 = AgBufSpan(scores.ctypes.data, scores.nbytes)
+        req.prompt_len, req.max_new_tokens, req.beam_size, req.decode_flags = len(prompt_ids), max_new, beam, dec_flags
+        req.early_stopping_mode, req.max_initial_timestamp_index, req.length_penalty = 0, 50, 1.0
         rc = self.lib.ag_engine_transcribe_features_bench(self.eng, ctypes.byref(req), ctypes.byref(out), ctypes.byref(self.err))
         if rc != 0 or any(int(s) != 0 for s in rstat):
             raise RuntimeError(f"feature bench failed: rc={rc} rstat={rstat.tolist()} {self.err.message}")
+        self.last_scores = [float(scores[b]) for b in range(B)]
         return [toks[b, :tlens[b]].tolist() for b in range(B)]
 
     def close(self):
-        # Atomically transfer ownership of self.eng and invoke native ag_engine_destroy with SIGINT
-        # deferred on the main thread so a KeyboardInterrupt can NEVER strand the handle between
-        # clearing self.eng and calling native destroy (nor cause double-destroy in finally:)!
         if not (self.eng and self.eng.value):
             return
         in_main = (threading.current_thread() is threading.main_thread())
-        got_sig = [False]
-        old_sig = None
+        got_sig, old_sig, rc = [False], None, 0
         if in_main:
-            def _defer_sigint(signum, frame):
-                got_sig[0] = True
+            def _defer_sigint(signum, frame): got_sig[0] = True
             old_sig = signal.signal(signal.SIGINT, _defer_sigint)
-        rc = 0
         try:
             h = self.eng
             if h and h.value:
                 self.eng = ctypes.c_void_p(0)
                 rc = self.lib.ag_engine_destroy(h, ctypes.byref(self.err))
         finally:
-            if in_main and old_sig is not None:
-                signal.signal(signal.SIGINT, old_sig)
+            if in_main and old_sig is not None: signal.signal(signal.SIGINT, old_sig)
         if got_sig[0]:
-            if rc != 0:
-                err = RuntimeError(f"ag_engine_destroy failed: rc={rc} {self.err.message}")
-                try:
-                    print(f"[ENGINE_ERR] {err} (during SIGINT)", file=sys.stderr, flush=True)
-                except Exception:
-                    pass
-                raise KeyboardInterrupt("SIGINT received during ag_engine_destroy") from err
-            raise KeyboardInterrupt("SIGINT received during ag_engine_destroy")
-        if rc != 0:
-            raise RuntimeError(f"ag_engine_destroy failed: rc={rc} {self.err.message}")
+            if rc != 0: raise KeyboardInterrupt("SIGINT during ag_engine_destroy") from RuntimeError(f"destroy rc={rc} {self.err.message}")
+            raise KeyboardInterrupt("SIGINT during ag_engine_destroy")
+        if rc != 0: raise RuntimeError(f"ag_engine_destroy failed: rc={rc} {self.err.message}")
 
 
 def run_suite(so_path):
     global np, torch
-    # Initialize the structured JSON report BEFORE ANY arg check, dependency import, CUDA query, or tempdir setup
-    # so EVERY failure path unconditionally emits JSON_RESULTS_BEGIN ... JSON_RESULTS_END!
     results = {
-        "gpu": None,
-        "sm": None,
-        "fa3_sm90a_active": False,
-        "sm_count": None,
-        "vram_gib": None,
-        "versions": {
-            "torch": None,
-            "cuda": None,
-            "transformers": None,
-            "ctranslate2": None,
-        },
+        "gpu": None, "sm": None, "fa3_sm90a_active": False, "sm_count": None, "vram_gib": None,
+        "versions": {"torch": None, "cuda": None, "transformers": None, "ctranslate2": None},
         "parity": {"suite_kind": "seeded_1.55B_regression_not_formal_heldout_gate_a_b"},
         "workloads": {},
         "protocol": {
@@ -450,6 +372,7 @@ def run_suite(so_path):
         al_feat_g64 = eng.transcribe_features(hf_feat.cpu().numpy(), prompt, 64, beam=1, dec_flags=2 | 4)[0]
         al_pcm_g64 = eng.transcribe_pcm([pcm_30s], prompt, 64, beam=1, dec_flags=2 | 4)[0]
         al_feat_b5 = eng.transcribe_features(hf_feat.cpu().numpy(), prompt, 64, beam=5, dec_flags=2 | 4)[0]
+        al_b5_native_score = float(eng.last_scores[0])
 
         g_feat_match = (
             sum(1 for a, b in zip(hf_g64, al_feat_g64) if a == b)
@@ -479,34 +402,21 @@ def run_suite(so_path):
         try:
             import ctranslate2
             print(f"CTranslate2 version={ctranslate2.__version__} available! Converting shared 1.55B model...", flush=True)
-            hf_dir = os.path.join(td, "hf_model")
-            ct2_dir = os.path.join(td, "ct2_model")
+            hf_dir, ct2_dir = os.path.join(td, "hf_model"), os.path.join(td, "ct2_model")
             os.makedirs(hf_dir, exist_ok=True)
             hf_model.save_pretrained(hf_dir, safe_serialization=True)
-            # Minimal tokenizer/config files for CT2 WhisperConverter
-            with open(os.path.join(hf_dir, "vocab.json"), "w") as vf:
-                json.dump({f"t{i}": i for i in range(50257)}, vf)
-            with open(os.path.join(hf_dir, "added_tokens.json"), "w") as af:
-                added = {
-                    "<|endoftext|>": 50257, "<|startoftranscript|>": 50258,
-                    "<|en|>": 50259, "<|transcribe|>": 50360,
-                    "<|nospeech|>": 50363, "<|notimestamps|>": 50364,
-                }
-                for ti in range(1501):
-                    added[f"<|{ti * 0.02:.2f}|>"] = 50365 + ti
-                json.dump(added, af)
-            with open(os.path.join(hf_dir, "merges.txt"), "w") as mf:
-                mf.write("#version: 0.2\n")
-            with open(os.path.join(hf_dir, "tokenizer_config.json"), "w") as tf:
-                json.dump({"tokenizer_class": "WhisperTokenizer", "bos_token": "<|endoftext|>",
-                           "eos_token": "<|endoftext|>", "unk_token": "<|endoftext|>",
-                           "pad_token": "<|endoftext|>"}, tf)
-            with open(os.path.join(hf_dir, "special_tokens_map.json"), "w") as sf:
-                json.dump({"bos_token": "<|endoftext|>", "eos_token": "<|endoftext|>",
-                           "unk_token": "<|endoftext|>", "pad_token": "<|endoftext|>"}, sf)
-            with open(os.path.join(hf_dir, "preprocessor_config.json"), "w") as pf:
-                json.dump({"feature_size": 128, "sampling_rate": 16000, "hop_length": 160,
-                           "chunk_length": 30, "n_fft": 400}, pf)
+            added = {"<|endoftext|>": 50257, "<|startoftranscript|>": 50258, "<|en|>": 50259,
+                     "<|transcribe|>": 50360, "<|nospeech|>": 50363, "<|notimestamps|>": 50364}
+            for ti in range(1501): added[f"<|{ti * 0.02:.2f}|>"] = 50365 + ti
+            tok_meta = {"bos_token": "<|endoftext|>", "eos_token": "<|endoftext|>", "unk_token": "<|endoftext|>", "pad_token": "<|endoftext|>"}
+            for fn, obj in [
+                ("vocab.json", {f"t{i}": i for i in range(50257)}), ("added_tokens.json", added),
+                ("tokenizer_config.json", {"tokenizer_class": "WhisperTokenizer", **tok_meta}),
+                ("special_tokens_map.json", tok_meta),
+                ("preprocessor_config.json", {"feature_size": 128, "sampling_rate": 16000, "hop_length": 160, "chunk_length": 30, "n_fft": 400}),
+            ]:
+                with open(os.path.join(hf_dir, fn), "w") as f: json.dump(obj, f)
+            with open(os.path.join(hf_dir, "merges.txt"), "w") as mf: mf.write("#version: 0.2\n")
             conv = ctranslate2.converters.TransformersConverter(hf_dir, load_as_float16=True)
             conv.convert(ct2_dir, quantization="float16", force=True)
             ct2_fa = True
@@ -529,28 +439,19 @@ def run_suite(so_path):
         def assert_len64(label, out_obj, expected_rows, kind):
             if kind == "hf":
                 if out_obj.ndim != 2 or out_obj.shape[0] != expected_rows or out_obj.shape[1] not in (64, len(prompt) + 64):
-                    raise RuntimeError(
-                        f"{label} HF realized shape {tuple(out_obj.shape)} not in [({expected_rows}, 64), ({expected_rows}, {len(prompt) + 64})]"
-                    )
-                gen = out_obj[:, -64:]
-                if bool((gen == 50257).any().item()):
-                    raise RuntimeError(f"{label} HF emitted EOT 50257 inside 64-token fixed trace")
+                    raise RuntimeError(f"{label} HF shape {tuple(out_obj.shape)}")
+                if bool((out_obj[:, -64:] == 50257).any().item()): raise RuntimeError(f"{label} HF EOT")
             elif kind == "ct2":
                 lens = [len(r.sequences_ids[0]) for r in out_obj]
-                if len(out_obj) != expected_rows or any(l != 64 for l in lens):
-                    raise RuntimeError(f"{label} CT2 realized lengths {lens} != [64]*{expected_rows}")
-                if any(50257 in r.sequences_ids[0] for r in out_obj):
-                    raise RuntimeError(f"{label} CT2 emitted EOT 50257 inside 64-token fixed trace")
+                if len(out_obj) != expected_rows or any(l != 64 for l in lens): raise RuntimeError(f"{label} CT2 lens {lens}")
+                if any(50257 in r.sequences_ids[0] for r in out_obj): raise RuntimeError(f"{label} CT2 EOT")
             elif kind == "alien":
                 lens = [len(row) for row in out_obj]
-                if len(out_obj) != expected_rows or any(l != 64 for l in lens):
-                    raise RuntimeError(f"{label} Alien realized lengths {lens} != [64]*{expected_rows}")
-                if any(50257 in row for row in out_obj):
-                    raise RuntimeError(f"{label} Alien emitted EOT 50257 inside 64-token fixed trace")
+                if len(out_obj) != expected_rows or any(l != 64 for l in lens): raise RuntimeError(f"{label} Alien lens {lens}")
+                if any(50257 in row for row in out_obj): raise RuntimeError(f"{label} Alien EOT")
 
         def bench_abba(name, fn_base, fn_alien, n_blocks=20, warmup=4,
                        expected_rows=1, base_kind="hf", alien_kind="alien"):
-            # True 4-call counterbalanced ABBA blocks (A-B-B-A or B-A-A-B); EVERY timed output is validated OUTSIDE the timer!
             for _ in range(warmup):
                 assert_len64(name, fn_base(), expected_rows, base_kind); torch.cuda.synchronize()
                 assert_len64(name, fn_alien(), expected_rows, alien_kind); torch.cuda.synchronize()
@@ -564,7 +465,6 @@ def run_suite(so_path):
                     out_obj = fn_base() if who == "B" else fn_alien()
                     torch.cuda.synchronize()
                     dt = (time.perf_counter() - t_s) * 1000.0
-                    # Validate realized 64-token & zero-EOT trace on EVERY measured call outside the timer!
                     assert_len64(name, out_obj, expected_rows, base_kind if who == "B" else alien_kind)
                     if who == "B": b_pair.append(dt)
                     else: a_pair.append(dt)
@@ -625,10 +525,15 @@ def run_suite(so_path):
             n_blocks=20,
         )
 
-        # W3: 30s B=8 beam=1 fixed_tokens=64 (feature-matched boundary across HF, CT2, and Alien)
+        # W3 all-row live parity on exact timed eng instance (8 x 64)
         hf_f8 = hf_feat.repeat(8, 1, 1).contiguous()
         hf_p8 = dec_inp.repeat(8, 1).contiguous()
         al_f8 = hf_f8.cpu().numpy()
+        al_w3_rows = eng.transcribe_features(al_f8, prompt, 64, beam=1, dec_flags=2 | 4)
+        w3_row_matches = [sum(1 for a, b in zip(hf_g64, row) if a == b) for row in al_w3_rows]
+        results["parity"]["w3_all8_exact_64"] = bool(len(w3_row_matches) == 8 and all(m == 64 for m in w3_row_matches))
+        if not results["parity"]["w3_all8_exact_64"]:
+            parity_failures.append(f"W3 all-row parity failed: {w3_row_matches}")
         run_wk_safe(
             "W3_B8_beam1_64tok_vs_HF_eager",
             lambda: hf_model.generate(hf_f8, decoder_input_ids=hf_p8, max_new_tokens=64, num_beams=1, do_sample=False, suppress_tokens=sup_fixed64, begin_suppress_tokens=[220, 50257], use_cache=True),
@@ -637,64 +542,61 @@ def run_suite(so_path):
             expected_rows=8,
         )
 
-        # Optional torch.compile static-cache baseline (declared up front via AG_BENCH_TORCH_COMPILE=1)
+        # torch.compile static-cache baselines (warmup=5, zero-recompile + CUDA Graph replay verification)
+        hf_c = None
         if use_torch_compile:
             try:
                 hf_c = torch.compile(hf_model, mode="reduce-overhead")
-                run_wk_safe(
-                    "W1_B1_beam1_64tok_vs_torch_compile",
-                    lambda: hf_c.generate(hf_f1, decoder_input_ids=hf_p1, max_new_tokens=64, num_beams=1, do_sample=False, suppress_tokens=sup_fixed64, begin_suppress_tokens=[220, 50257], use_cache=True, cache_implementation="static"),
-                    lambda: eng.transcribe_features(al_f1, prompt, 64, beam=1, dec_flags=2 | 4),
-                    n_blocks=16,
-                    warmup=2,
-                )
+                def _run_tc(wk, fb, pb, af, bm, nblk, rows, eobj):
+                    kw = dict(decoder_input_ids=pb, max_new_tokens=64, num_beams=bm, do_sample=False,
+                              suppress_tokens=sup_fixed64, begin_suppress_tokens=[220, 50257], use_cache=True)
+                    orig_df = hf_model.model.decoder.forward
+                    try:
+                        if bm > 1:
+                            kw["early_stopping"] = False
+                            hf_model.model.decoder.forward = torch.compile(orig_df, mode="default", dynamic=True)
+                            fn = lambda: hf_model.generate(fb, **kw)
+                        else:
+                            kw["cache_implementation"] = "static"
+                            fn = lambda: hf_c.generate(fb, **kw)
+                        for _ in range(5): assert_len64(wk, fn(), rows, "hf"); torch.cuda.synchronize()
+                        c0 = torch._dynamo.utils.counters["frames"]["total"]
+                        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA, torch.profiler.ProfilerActivity.CPU]) as pr:
+                            assert_len64(wk, fn(), rows, "hf"); torch.cuda.synchronize()
+                        evs = pr.key_averages()
+                        gl = int(sum(e.count for e in evs if "GraphLaunch" in e.key))
+                        tk = int(sum(e.count for e in evs if "triton_" in e.key and e.device_type == torch.autograd.DeviceType.CUDA))
+                        if tk <= 0: raise RuntimeError(f"{wk} 0 CUDA triton kernels")
+                        if bm == 1 and gl <= 0: raise RuntimeError(f"{wk} 0 CUDA graph launches")
+                        run_wk_safe(wk, fn, lambda: eobj.transcribe_features(af, prompt, 64, beam=bm, dec_flags=2 | 4),
+                                    n_blocks=nblk, warmup=1, expected_rows=rows)
+                        c2 = torch._dynamo.utils.counters["frames"]["total"]
+                        rec = int(c2 - c0)
+                        mode = "cuda_graph_replayed" if gl > 0 else "compiled_eager_beam5"
+                        results.setdefault("torch_compile_audit", {})[wk] = {"recompiles": rec, "cuda_graph_launches": gl, "triton_kernels": tk, "mode": mode}
+                        if rec != 0: raise RuntimeError(f"{wk} recompiled ({rec})")
+                    finally:
+                        hf_model.model.decoder.forward = orig_df
+                _run_tc("W1_B1_beam1_64tok_vs_torch_compile", hf_f1, hf_p1, al_f1, 1, 16, 1, eng)
+                _run_tc("W2_B1_beam5_64tok_vs_torch_compile", hf_f1, hf_p1, al_f1, 5, 10, 1, eng)
+                _run_tc("W3_B8_beam1_64tok_vs_torch_compile", hf_f8, hf_p8, al_f8, 1, 12, 8, eng)
             except Exception as e:
-                print(f"[GATE_B_ERR] torch.compile baseline: {e}", flush=True)
-                stage_errors.append(f"torch.compile baseline failed: {e}")
-                if "W1_B1_beam1_64tok_vs_torch_compile" not in results["workloads"]:
-                    results["workloads"]["W1_B1_beam1_64tok_vs_torch_compile"] = {
-                        "gate_b_pass": False,
-                        "error": f"torch.compile failed: {e}",
-                        "p_val_vs_102": 1.0,
-                    }
+                print(f"[GATE_B_ERR] tc: {e}", flush=True); stage_errors.append(f"tc failed: {e}")
 
-        # CTranslate2 (faster-whisper backend) head-to-head on identical features (max_length = max(128, start_step+64) = 128!)
         if ct2_model is not None:
             import ctranslate2
             sv1 = ctranslate2.StorageView.from_array(np.ascontiguousarray(al_f1, dtype=np.float32))
             sv8 = ctranslate2.StorageView.from_array(np.ascontiguousarray(al_f8, dtype=np.float32))
-            # Verify CT2 emits exact 64 non-EOT tokens (R7-01)!
             ct2_probe = ct2_model.generate(sv1, [prompt], beam_size=1, max_length=128, suppress_blank=True, suppress_tokens=sup_fixed64)
             ct2_len = len(ct2_probe[0].sequences_ids[0])
             ct2_match = sum(1 for a, b in zip(hf_g64, ct2_probe[0].sequences_ids[0]) if a == b)
-            print(f"[GATE_A] CT2 fixed64 len={ct2_len}, match_vs_HF={ct2_match}/64", flush=True)
+            print(f"[GATE_A] CT2 len={ct2_len} match={ct2_match}/64", flush=True)
             results["parity"]["ct2_fixed64_len"] = ct2_len
             results["parity"]["ct2_greedy_match_64"] = ct2_match
             if ct2_len == 64:
-                run_wk_safe(
-                    "W1_B1_beam1_64tok_vs_CT2",
-                    lambda: ct2_model.generate(sv1, [prompt], beam_size=1, max_length=128, suppress_blank=True, suppress_tokens=sup_fixed64),
-                    lambda: eng.transcribe_features(al_f1, prompt, 64, beam=1, dec_flags=2 | 4),
-                    n_blocks=24,
-                    expected_rows=1,
-                    base_kind="ct2",
-                )
-                run_wk_safe(
-                    "W2_B1_beam5_64tok_vs_CT2",
-                    lambda: ct2_model.generate(sv1, [prompt], beam_size=5, max_length=128, suppress_blank=True, suppress_tokens=sup_fixed64),
-                    lambda: eng.transcribe_features(al_f1, prompt, 64, beam=5, dec_flags=2 | 4),
-                    n_blocks=20,
-                    expected_rows=1,
-                    base_kind="ct2",
-                )
-                run_wk_safe(
-                    "W3_B8_beam1_64tok_vs_CT2",
-                    lambda: ct2_model.generate(sv8, [prompt] * 8, beam_size=1, max_length=128, suppress_blank=True, suppress_tokens=sup_fixed64),
-                    lambda: eng.transcribe_features(al_f8, prompt, 64, beam=1, dec_flags=2 | 4),
-                    n_blocks=20,
-                    expected_rows=8,
-                    base_kind="ct2",
-                )
+                run_wk_safe("W1_B1_beam1_64tok_vs_CT2", lambda: ct2_model.generate(sv1, [prompt], beam_size=1, max_length=128, suppress_blank=True, suppress_tokens=sup_fixed64), lambda: eng.transcribe_features(al_f1, prompt, 64, beam=1, dec_flags=2 | 4), n_blocks=24, expected_rows=1, base_kind="ct2")
+                run_wk_safe("W2_B1_beam5_64tok_vs_CT2", lambda: ct2_model.generate(sv1, [prompt], beam_size=5, max_length=128, suppress_blank=True, suppress_tokens=sup_fixed64), lambda: eng.transcribe_features(al_f1, prompt, 64, beam=5, dec_flags=2 | 4), n_blocks=20, expected_rows=1, base_kind="ct2")
+                run_wk_safe("W3_B8_beam1_64tok_vs_CT2", lambda: ct2_model.generate(sv8, [prompt] * 8, beam_size=1, max_length=128, suppress_blank=True, suppress_tokens=sup_fixed64), lambda: eng.transcribe_features(al_f8, prompt, 64, beam=1, dec_flags=2 | 4), n_blocks=20, expected_rows=8, base_kind="ct2")
 
         # Also check W4 (B=32, beam=1, 64 tokens) when GPU has >= 60 GiB VRAM (e.g. 80-95 GB H100/A100-80G)
         eng.close()
@@ -707,36 +609,47 @@ def run_suite(so_path):
             hf_f32 = hf_feat.repeat(32, 1, 1).contiguous()
             hf_p32 = dec_inp.repeat(32, 1).contiguous()
             al_f32 = hf_f32.cpu().numpy()
-            run_wk_safe(
-                "W4_B32_beam1_64tok_vs_HF_eager",
-                lambda: hf_model.generate(hf_f32, decoder_input_ids=hf_p32, max_new_tokens=64, num_beams=1, do_sample=False, suppress_tokens=sup_fixed64, begin_suppress_tokens=[220, 50257], use_cache=True),
-                lambda: eng32.transcribe_features(al_f32, prompt, 64, beam=1, dec_flags=2 | 4),
-                n_blocks=10,
-                warmup=2,
-                expected_rows=32,
-            )
+            al_w4_rows = eng32.transcribe_features(al_f32, prompt, 64, beam=1, dec_flags=2 | 4)
+            w4_row_matches = [sum(1 for a, b in zip(hf_g64, row) if a == b) for row in al_w4_rows]
+            results["parity"]["w4_all32_exact_64"] = bool(len(w4_row_matches) == 32 and all(m == 64 for m in w4_row_matches))
+            if not results["parity"]["w4_all32_exact_64"]:
+                parity_failures.append(f"W4 all-row parity failed: min={min(w4_row_matches)}/64")
+            eg_ids, dg_ids, egl_tot, dgl_tot, e_ec1, e_dca_max = [], [], 0, 0, 0, 0
+            for ci in range(2):
+                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA, torch.profiler.ProfilerActivity.CPU]) as pr_al:
+                    assert_len64("W4_prof", eng32.transcribe_features(al_f32, prompt, 64, beam=1, dec_flags=2 | 4), 32, "alien")
+                    torch.cuda.synchronize()
+                tf = f"/tmp/_ag_w4_tr_{os.getpid()}_{ci}.json"
+                pr_al.export_chrome_trace(tf)
+                ks = [e for e in json.load(open(tf))["traceEvents"] if e.get("cat") == "kernel"]
+                os.remove(tf)
+                ek_all = [e for e in ks if "ag_im2col_conv1_kernel" in e.get("name", "")]
+                dk_all = [e for e in ks if "ag_dec_cross_attn_splitk_kernel" in e.get("name", "")]
+                ek = [e for e in ek_all if e.get("args", {}).get("graph id", 0) > 0]
+                dk = [e for e in dk_all if e.get("args", {}).get("graph id", 0) > 0]
+                e_ec1 += len(ek_all) - len(ek); e_dca = len(dk_all) - len(dk); e_dca_max = max(e_dca_max, e_dca)
+                eg = sorted({e["args"]["graph id"] for e in ek}); dg = sorted({e["args"]["graph id"] for e in dk})
+                egl = len({(e["args"]["graph id"], e["args"]["correlation"]) for e in ek})
+                dgl = len({(e["args"]["graph id"], e["args"]["correlation"]) for e in dk})
+                if len(eg) != 1 or egl != 1 or len(ek) < 4 or len(ek_all) != len(ek) or len(dg) != 1 or dgl < 14 or e_dca > 96:
+                    raise RuntimeError(f"W4 graph c{ci}: eg={eg}/{egl} dg={dg}/{dgl} ee={len(ek_all)-len(ek)} ed={e_dca}")
+                eg_ids.append(eg[0]); dg_ids.append(dg[0]); egl_tot += egl; dgl_tot += dgl
+            if eg_ids[0] != eg_ids[1] or dg_ids[0] != dg_ids[1]: raise RuntimeError(f"W4 graph id drift: {eg_ids} {dg_ids}")
+            results["alien_w4_graph_audit"] = {"enc_graph_id": eg_ids[0], "enc_graph_launches": egl_tot, "same_enc_graph_id": True, "eager_enc_conv1": e_ec1, "dec_graph_id": dg_ids[0], "dec_graph_launches": dgl_tot, "same_dec_graph_id": True, "eager_dec_cross_attn_max": e_dca_max}
+            run_wk_safe("W4_B32_beam1_64tok_vs_HF_eager", lambda: hf_model.generate(hf_f32, decoder_input_ids=hf_p32, max_new_tokens=64, num_beams=1, do_sample=False, suppress_tokens=sup_fixed64, begin_suppress_tokens=[220, 50257], use_cache=True), lambda: eng32.transcribe_features(al_f32, prompt, 64, beam=1, dec_flags=2 | 4), n_blocks=10, warmup=2, expected_rows=32)
+            if use_torch_compile and hf_c is not None: _run_tc("W4_B32_beam1_64tok_vs_torch_compile", hf_f32, hf_p32, al_f32, 1, 8, 32, eng32)
             if ct2_model is not None:
                 import ctranslate2
                 sv32 = ctranslate2.StorageView.from_array(np.ascontiguousarray(al_f32, dtype=np.float32))
-                run_wk_safe(
-                    "W4_B32_beam1_64tok_vs_CT2",
-                    lambda: ct2_model.generate(sv32, [prompt] * 32, beam_size=1, max_length=128, suppress_blank=True, suppress_tokens=sup_fixed64),
-                    lambda: eng32.transcribe_features(al_f32, prompt, 64, beam=1, dec_flags=2 | 4),
-                    n_blocks=10,
-                    warmup=2,
-                    expected_rows=32,
-                    base_kind="ct2",
-                )
-            eng32.close()
-            eng32 = None
+                run_wk_safe("W4_B32_beam1_64tok_vs_CT2", lambda: ct2_model.generate(sv32, [prompt] * 32, beam_size=1, max_length=128, suppress_blank=True, suppress_tokens=sup_fixed64), lambda: eng32.transcribe_features(al_f32, prompt, 64, beam=1, dec_flags=2 | 4), n_blocks=10, warmup=2, expected_rows=32, base_kind="ct2")
+            eng32.close(); eng32 = None
           except Exception as e:
             print(f"[GATE_B_ERR] W4_B32: {e}", flush=True)
             stage_errors.append(f"W4_B32 error: {e}")
             for w4k in ("W4_B32_beam1_64tok_vs_HF_eager", "W4_B32_beam1_64tok_vs_CT2"):
-                if w4k not in results["workloads"]:
-                    results["workloads"][w4k] = {"gate_b_pass": False, "error": f"W4 failed: {e}", "p_val_vs_102": 1.0}
+                results["workloads"].setdefault(w4k, {"gate_b_pass": False, "error": f"W4 failed: {e}", "p_val_vs_102": 1.0})
         else:
-            print(f"W4_B32 skipped on {total_vram_gib:.1f} GiB GPU (needs >= 60 GiB to host HF + CT2 + Alien B=32 concurrently)", flush=True)
+            print(f"W4_B32 skipped on {total_vram_gib:.1f} GiB GPU", flush=True)
 
         first_b5_diff = (
             next((i for i, (a, b) in enumerate(zip(hf_b5, al_feat_b5)) if a != b), 64)
@@ -744,48 +657,40 @@ def run_suite(so_path):
             else min(len(hf_b5), len(al_feat_b5))
         )
         results["parity"]["beam5_first_diff_step"] = first_b5_diff
-        b5_margin = 0.0
-        b5_cum_score_gap = 0.0
-        if b5_match < 64 and len(hf_b5) == 64 and len(al_feat_b5) == 64:
-            # Design Section 7.1: compare exact HF cumulative 64-token beam scores AND divergence-step margin
-            # using the exact HuggingFace LogitsProcessorList applied by hf_model.generate.
-            from transformers.generation.logits_process import (
-                LogitsProcessorList,
-                SuppressTokensAtBeginLogitsProcessor,
-                SuppressTokensLogitsProcessor,
-            )
-            hf_b5_procs = LogitsProcessorList([
-                SuppressTokensLogitsProcessor(sup_fixed64, device="cuda"),
-                SuppressTokensAtBeginLogitsProcessor([220, 50257], begin_index=len(prompt), device="cuda"),
-            ])
-
-            def hf_seq_cum_score(seq_toks):
-                full_ids = torch.tensor([prompt + seq_toks[:-1]], dtype=torch.long, device="cuda")
-                with torch.no_grad():
-                    logits = hf_model(hf_feat, decoder_input_ids=full_ids).logits[0, len(prompt) - 1 :].float()
-                    step_lps = []
-                    lp_at_diff = None
-                    for step_i, tok in enumerate(seq_toks):
-                        pfx_ids = full_ids[:, : len(prompt) + step_i]
-                        # HF GenerationMixin._beam_search normalizes FIRST via log_softmax,
-                        # THEN applies logits_processor without renormalization.
-                        lp_raw = torch.log_softmax(logits[step_i : step_i + 1], dim=-1)
-                        lp_i = hf_b5_procs(pfx_ids, lp_raw)[0]
-                        if step_i == first_b5_diff:
-                            lp_at_diff = lp_i
-                        step_lps.append(float(lp_i[tok].item()))
-                    return float(sum(step_lps)), lp_at_diff
-
-            sc_hf, lp_diff = hf_seq_cum_score(hf_b5)
-            sc_al, _ = hf_seq_cum_score(al_feat_b5)
-            b5_cum_score_delta = sc_al - sc_hf
-            b5_cum_score_gap = abs(b5_cum_score_delta)
-            b5_margin = float(abs(lp_diff[hf_b5[first_b5_diff]].item() - lp_diff[al_feat_b5[first_b5_diff]].item()))
-            print(f"[SEEDED_PARITY] Beam5 step-{first_b5_diff} HF cumulative-score diagnostic: "
-                  f"sc_hf={sc_hf:.6f} sc_al={sc_al:.6f} delta(al-hf)={b5_cum_score_delta:+.6f} "
-                  f"step_margin={b5_margin:.6f} (hf={hf_b5[first_b5_diff]} al={al_feat_b5[first_b5_diff]})", flush=True)
-        else:
-            b5_cum_score_delta = 0.0
+        # Native Beam-5 length-normalized seq_scores_f32 oracle + negative control (always run!)
+        from transformers.generation.logits_process import (
+            LogitsProcessorList, SuppressTokensAtBeginLogitsProcessor, SuppressTokensLogitsProcessor,
+        )
+        hf_b5_procs = LogitsProcessorList([
+            SuppressTokensLogitsProcessor(sup_fixed64, device="cuda"),
+            SuppressTokensAtBeginLogitsProcessor([220, 50257], begin_index=len(prompt), device="cuda"),
+        ])
+        def hf_seq_cum_score(seq_toks):
+            full_ids = torch.tensor([prompt + seq_toks[:-1]], dtype=torch.long, device="cuda")
+            with torch.no_grad():
+                logits = hf_model(hf_feat, decoder_input_ids=full_ids).logits[0, len(prompt) - 1 :].float()
+                step_lps, lp_at_diff = [], None
+                for step_i, tok in enumerate(seq_toks):
+                    lp_raw = torch.log_softmax(logits[step_i : step_i + 1], dim=-1)
+                    lp_i = hf_b5_procs(full_ids[:, : len(prompt) + step_i], lp_raw)[0]
+                    if step_i == first_b5_diff: lp_at_diff = lp_i
+                    step_lps.append(float(lp_i[tok].item()))
+                return float(sum(step_lps)), lp_at_diff
+        sc_hf, lp_diff = hf_seq_cum_score(hf_b5)
+        sc_al, _ = hf_seq_cum_score(al_feat_b5)
+        b5_cum_score_delta = sc_al - sc_hf
+        b5_cum_score_gap = abs(b5_cum_score_delta)
+        b5_margin = float(abs(lp_diff[hf_b5[first_b5_diff]].item() - lp_diff[al_feat_b5[first_b5_diff]].item())) if lp_diff is not None and first_b5_diff < 64 else 0.0
+        hf_al_norm = sc_al / 64.0
+        def _score_ok(al_s, hf_s): return math.isfinite(al_s) and math.isfinite(hf_s) and abs(al_s - hf_s) <= 5e-3
+        neg_ctrl_ok = (not _score_ok(al_b5_native_score + 0.1, hf_al_norm)) and (not _score_ok(float("nan"), hf_al_norm))
+        b5_native_ok = _score_ok(al_b5_native_score, hf_al_norm) and neg_ctrl_ok
+        results["parity"]["beam5_native_seq_score"] = round(al_b5_native_score, 6)
+        results["parity"]["beam5_hf_oracle_norm_score"] = round(hf_al_norm, 6)
+        results["parity"]["beam5_native_score_err"] = round(abs(al_b5_native_score - hf_al_norm), 6)
+        results["parity"]["beam5_score_neg_ctrl_pass"] = bool(neg_ctrl_ok)
+        if not b5_native_ok:
+            parity_failures.append(f"Beam5 native score oracle failed: al={al_b5_native_score} hf={hf_al_norm} neg={neg_ctrl_ok}")
         results["parity"]["beam5_cum_score_delta_al_minus_hf"] = round(b5_cum_score_delta, 6)
         results["parity"]["beam5_cum_score_gap"] = round(b5_cum_score_gap, 6)
         results["parity"]["beam5_diff_step_margin"] = round(b5_margin, 6)
@@ -835,12 +740,19 @@ def run_suite(so_path):
             "W3_B8_beam1_64tok_vs_CT2",
         ]
         if use_torch_compile:
-            required_workloads.append("W1_B1_beam1_64tok_vs_torch_compile")
+            required_workloads += [
+                "W1_B1_beam1_64tok_vs_torch_compile",
+                "W2_B1_beam5_64tok_vs_torch_compile",
+                "W3_B8_beam1_64tok_vs_torch_compile",
+            ]
         if total_vram_gib >= 60.0:
             required_workloads += [
                 "W4_B32_beam1_64tok_vs_HF_eager",
                 "W4_B32_beam1_64tok_vs_CT2",
             ]
+            if use_torch_compile:
+                required_workloads.append("W4_B32_beam1_64tok_vs_torch_compile")
+        results["active_handles"] = (1 if (eng is not None and eng.eng.value) else 0) + (1 if (eng32 is not None and eng32.eng.value) else 0)
         # Compute Holm-Bonferroni adjusted p-values over the FULL declared family (treating any
         # missing mandatory workloads as p = 1.0 so partial reports never under-adjust p_adj!).
         wk_items = sorted(results["workloads"].items(), key=lambda kv: kv[1].get("p_val_vs_102", 1.0))

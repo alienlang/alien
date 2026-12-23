@@ -85,9 +85,27 @@
     (pu/cat-lines
       (list
         ;; 2. Online softmax + NaN check across 16 c8 groups
+        ;; Interior fast path strictly for FA3 tiles t < 11 (cols 0..1407 < 1500), keeping all 64 !isfinite checks active!
         (list
-          "  shl.b32 %r19, %r18, 7; and.b32 %r20, %r6, 3; shl.b32 %r20, %r20, 1; add.s32 %r19, %r19, %r20;" ;; col_base + (lane&3)*2
-          "  mov.f32 %f4, 0ff149f2ca; mov.f32 %f5, 0ff149f2ca;")
+          "  mov.f32 %f4, 0ff149f2ca; mov.f32 %f5, 0ff149f2ca;"
+          "  setp.lt.s32 %p4, %r18, 11; @!%p4 bra L_fa3_tail;")
+        (pu/for-n 16
+          (lambda ((c8 i64))
+            (let ((s0 (cat "%s" (str (fx* c8 4))))
+                  (s1 (cat "%s" (str (fx+ (fx* c8 4) 1))))
+                  (s2 (cat "%s" (str (fx+ (fx* c8 4) 2))))
+                  (s3 (cat "%s" (str (fx+ (fx* c8 4) 3)))))
+              (list
+                (pu/ins (cat "mul.f32 " s0 ", " s0 ", 0f3e000000; mul.f32 " s1 ", " s1 ", 0f3e000000; mul.f32 " s2 ", " s2 ", 0f3e000000; mul.f32 " s3 ", " s3 ", 0f3e000000"))
+                (pu/ins (cat "mov.b32 %u_tmp, " s0 "; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p6, %u_tmp, 0x7f800000; selp.s32 %r16, 1, %r16, %p6"))
+                (pu/ins (cat "mov.b32 %u_tmp, " s1 "; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p6, %u_tmp, 0x7f800000; selp.s32 %r16, 1, %r16, %p6"))
+                (pu/ins (cat "mov.b32 %u_tmp, " s2 "; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p6, %u_tmp, 0x7f800000; selp.s32 %r17, 1, %r17, %p6"))
+                (pu/ins (cat "mov.b32 %u_tmp, " s3 "; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p6, %u_tmp, 0x7f800000; selp.s32 %r17, 1, %r17, %p6"))
+                (pu/ins (cat "max.f32 %f4, %f4, " s0 "; max.f32 %f4, %f4, " s1 "; max.f32 %f5, %f5, " s2 "; max.f32 %f5, %f5, " s3))))))
+        (list
+          "  bra L_fa3_red;"
+          "L_fa3_tail:"
+          "  shl.b32 %r19, %r18, 7; and.b32 %r20, %r6, 3; shl.b32 %r20, %r20, 1; add.s32 %r19, %r19, %r20;")
         (pu/for-n 16
           (lambda ((c8 i64))
             (let ((s0 (cat "%s" (str (fx* c8 4))))
@@ -107,6 +125,7 @@
                 (pu/ins (cat "mov.b32 %u_tmp, " s3 "; and.b32 %u_tmp, %u_tmp, 0x7f800000; setp.eq.u32 %p6, %u_tmp, 0x7f800000; and.pred %p6, %p6, %p5; selp.s32 %r17, 1, %r17, %p6"))
                 (pu/ins (cat "max.f32 %f4, %f4, " s0 "; max.f32 %f4, %f4, " s1 "; max.f32 %f5, %f5, " s2 "; max.f32 %f5, %f5, " s3))))))
         (list
+          "L_fa3_red:"
           "  shfl.sync.bfly.b32 %r21, %r16, 1, 31, 0xffffffff; or.b32 %r16, %r16, %r21;"
           "  shfl.sync.bfly.b32 %r21, %r16, 2, 31, 0xffffffff; or.b32 %r16, %r16, %r21;"
           "  shfl.sync.bfly.b32 %r21, %r17, 1, 31, 0xffffffff; or.b32 %r17, %r17, %r21;"
@@ -118,13 +137,14 @@
           "  max.f32 %f6, %f0, %f4; sub.f32 %f8, %f0, %f6; mul.f32 %f8, %f8, 0f3fb8aa3b; ex2.approx.ftz.f32 %f8, %f8;"
           "  setp.gt.f32 %p4, %f0, 0fef509d54; selp.f32 %f8, %f8, 0f00000000, %p4; mov.f32 %f0, %f6; mul.f32 %f2, %f2, %f8;"
           "  max.f32 %f7, %f1, %f5; sub.f32 %f9, %f1, %f7; mul.f32 %f9, %f9, 0f3fb8aa3b; ex2.approx.ftz.f32 %f9, %f9;"
-          "  setp.gt.f32 %p4, %f1, 0fef509d54; selp.f32 %f9, %f9, 0f00000000, %p4; mov.f32 %f1, %f7; mul.f32 %f3, %f3, %f9;")
+          "  setp.gt.f32 %p4, %f1, 0fef509d54; selp.f32 %f9, %f9, 0f00000000, %p4; mov.f32 %f1, %f7; mul.f32 %f3, %f3, %f9;"
+          "  setp.eq.s32 %p4, %r18, 0; @%p4 bra L_fa3_skip_o;")
         (pu/for-n 8
           (lambda ((j i64))
             (list
               (pu/ins (cat "mul.f32 %o" (str (fx* j 4)) ", %o" (str (fx* j 4)) ", %f8; mul.f32 %o" (str (fx+ (fx* j 4) 1)) ", %o" (str (fx+ (fx* j 4) 1)) ", %f8"))
               (pu/ins (cat "mul.f32 %o" (str (fx+ (fx* j 4) 2)) ", %o" (str (fx+ (fx* j 4) 2)) ", %f9; mul.f32 %o" (str (fx+ (fx* j 4) 3)) ", %o" (str (fx+ (fx* j 4) 3)) ", %f9")))))
-        (list "  mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;")
+        (list "L_fa3_skip_o:" "  mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;")
         (pu/for-n 16
           (lambda ((c8 i64))
             (let ((s0 (cat "%s" (str (fx* c8 4))))

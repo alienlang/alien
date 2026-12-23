@@ -1,0 +1,179 @@
+;;; bench/ml/audio_gpu/certify_audio_provenance.aln -- Pure-Alien Parsed-JSON Provenance
+;;; & Scorecard Integrity Verifier for AlienAudio-GPU Dual-Arch Scorecards.
+;;;
+;;; Parses certified_a100_sm80.json and certified_h100_sm90a.json via lib/json.aln (zero
+;;; substring matching!) and verifies:
+;;;   - per-scorecard architecture (sm_80 / fa3_sm90a_active=false vs sm_90a / fa3_sm90a_active=true)
+;;;   - gate_b_status.pass == true, gate_b_status.suite_completed == true, active_handles == 0
+;;;   - all 12 workloads exist and each has workloads.<wk>.gate_b_pass == true
+;;;   - torch_compile_audit has recompiles == 0, CUDA-device triton_kernels > 0 on all 4, and
+;;;     cuda_graph_launches > 0 on W1, W3, W4
+;;;   - per-call alien_w4_graph_audit (enc_graph_launches == 2, eager_enc_conv1 == 0,
+;;;     dec_graph_launches >= 28, 0 <= eager_dec_cross_attn_max <= 96)
+;;;   - pinned historical .cu reference SHA-256 (AG_REF_CU_SPEC, default ../ref_cu_spec/certified_h100_sm90a.json)
+;;;   - provenance.source_sha256 matches live disk SHA-256 across all 18 source files
+;;;   - provenance.ptx_sm80_sha256 and ptx_sm90a_sha256 match freshly emitted dual-arch PTX
+;;;   - provenance.libalien_audio_gpu_so_sha256 is a valid 64-hex digest and matches live
+;;;     sha256sum(AG_SO_PATH) whenever AG_SO_PATH is provided
+
+(import json :as j)
+(import sh :as sh)
+(import audio_gpu_ptx_bundle :as pbdl)
+
+(def- sha256-file ((p str)) -> str (!exec)
+  (let ((r (sh/exec-cmd (list "sha256sum" p) "")))
+    (if (not (fx= (at r 0) 0)) ""
+      (let* ((out (at r 1))
+             (sp (string-find out " " 0)))
+        (if (fx> sp 0) (substring out 0 sp) "")))))
+
+(def- hex-char-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 97) (fx<= b 102))))
+
+(def- is-sha256-hex-p ((s str) (i i64)) -> bool
+  (cond
+    ((not (fx= (len s) 64)) nil)
+    ((fx>= i 64) t)
+    ((hex-char-p (byte s i)) (is-sha256-hex-p s (fx+ i 1)))
+    (t nil)))
+
+(def- verify-source-hashes ((src-map any) (files (list str)) (fails i64)) -> i64 (!io !exec)
+  (if (null files) fails
+    (let* ((p (car files))
+           (disk (sha256-file p))
+           (got (j/get-str src-map p ""))
+           (bad (if (and (is-sha256-hex-p disk 0) (equal disk got)) 0
+                  (progn (print-err (cat "FAIL: source_sha256 mismatch for " p " (disk=" disk ", json=" got ")")) 1))))
+      (verify-source-hashes src-map (cdr files) (fx+ fails bad)))))
+
+(def- verify-workloads ((wmap any) (wks (list str)) (fails i64)) -> i64 (!io)
+  (if (null wks) fails
+    (let* ((wk (car wks))
+           (wobj (if (mapp wmap) (get wmap wk) nil))
+           (ok (and (mapp wobj) (j/get-bool wobj "gate_b_pass" nil)))
+           (bad (if ok 0 (progn (print-err (cat "FAIL: workload missing or gate_b_pass != true: " wk)) 1))))
+      (verify-workloads wmap (cdr wks) (fx+ fails bad)))))
+
+(def- verify-tc-audit ((tcmap any) (wks (list str)) (req-gl bool) (fails i64)) -> i64 (!io)
+  (if (null wks) fails
+    (let* ((wk (car wks))
+           (obj (if (mapp tcmap) (get tcmap wk) nil))
+           (rec (j/get-int obj "recompiles" -1))
+           (tk (j/get-int obj "triton_kernels" 0))
+           (gl (j/get-int obj "cuda_graph_launches" -1))
+           (ok (and (mapp obj) (fx= rec 0) (fx> tk 0) (or (not req-gl) (fx> gl 0))))
+           (bad (if ok 0 (progn (print-err (cat "FAIL: torch_compile_audit invalid for " wk)) 1))))
+      (verify-tc-audit tcmap (cdr wks) req-gl (fx+ fails bad)))))
+
+(def- verify-scorecard ((jpath str) (exp-sm str) (exp-fa3 bool) (files (list str)) (h80 str) (h90 str) (so-path str) (so-disk str)) -> i64 (!io !fs-ro !exec)
+  (let* ((txt (read-file jpath))
+         (pr (j/parse-unique txt)))
+    (if (not (car pr))
+      (progn (print-err (cat "FAIL: invalid JSON in " jpath)) 1)
+      (let* ((root (cdr pr))
+             (gbs (if (mapp root) (get root "gate_b_status") nil))
+             (w4g (if (mapp root) (get root "alien_w4_graph_audit") nil))
+             (wmap (if (mapp root) (get root "workloads") nil))
+             (tcmap (if (mapp root) (get root "torch_compile_audit") nil))
+             (prov (if (mapp root) (get root "provenance") nil))
+             (smap (if (mapp prov) (get prov "source_sha256") nil))
+             (got-sm (j/get-str root "sm" ""))
+             (got-fa3 (j/get-bool root "fa3_sm90a_active" (not exp-fa3)))
+             (f-arch (if (and (equal got-sm exp-sm) (equal got-fa3 exp-fa3)) 0
+                       (progn (print-err (cat "FAIL: arch/fa3 mismatch in " jpath " (expected " exp-sm ", got " got-sm ")")) 1)))
+             (f-gbs (if (and (j/get-bool gbs "pass" nil) (j/get-bool gbs "suite_completed" nil)) 0
+                      (progn (print-err (cat "FAIL: gate_b_status.pass/suite_completed != true in " jpath)) 1)))
+             (f-w4g (if (and (mapp w4g)
+                             (j/get-bool w4g "same_enc_graph_id" nil)
+                             (j/get-bool w4g "same_dec_graph_id" nil)
+                             (fx> (j/get-int w4g "enc_graph_id" 0) 0)
+                             (fx> (j/get-int w4g "dec_graph_id" 0) 0)
+                             (fx= (j/get-int w4g "enc_graph_launches" 0) 2)
+                             (fx>= (j/get-int w4g "dec_graph_launches" 0) 28)
+                             (fx= (j/get-int w4g "eager_enc_conv1" -1) 0)
+                             (fx>= (j/get-int w4g "eager_dec_cross_attn_max" -1) 0)
+                             (fx<= (j/get-int w4g "eager_dec_cross_attn_max" 999) 96))
+                      0
+                      (progn (print-err (cat "FAIL: alien_w4_graph_audit invalid in " jpath)) 1)))
+             (f-ah (if (fx= (j/get-int root "active_handles" -1) 0) 0
+                     (progn (print-err (cat "FAIL: active_handles != 0 in " jpath)) 1)))
+             (wks
+               (list
+                 "W1_B1_beam1_64tok_vs_HF_eager"
+                 "W2_B1_beam5_64tok_vs_HF_eager"
+                 "W3_B8_beam1_64tok_vs_HF_eager"
+                 "W4_B32_beam1_64tok_vs_HF_eager"
+                 "W1_B1_beam1_64tok_vs_torch_compile"
+                 "W2_B1_beam5_64tok_vs_torch_compile"
+                 "W3_B8_beam1_64tok_vs_torch_compile"
+                 "W4_B32_beam1_64tok_vs_torch_compile"
+                 "W1_B1_beam1_64tok_vs_CT2"
+                 "W2_B1_beam5_64tok_vs_CT2"
+                 "W3_B8_beam1_64tok_vs_CT2"
+                 "W4_B32_beam1_64tok_vs_CT2"))
+             (f-wks (verify-workloads wmap wks 0))
+             (f-tc1 (verify-tc-audit tcmap
+                      (list "W1_B1_beam1_64tok_vs_torch_compile"
+                            "W3_B8_beam1_64tok_vs_torch_compile"
+                            "W4_B32_beam1_64tok_vs_torch_compile") t 0))
+             (f-tc2 (verify-tc-audit tcmap (list "W2_B1_beam5_64tok_vs_torch_compile") nil 0))
+             (f-src (verify-source-hashes smap files 0))
+             (f-p80 (if (equal (j/get-str prov "ptx_sm80_sha256" "") h80) 0
+                      (progn (print-err (cat "FAIL: ptx_sm80_sha256 mismatch in " jpath)) 1)))
+             (f-p90 (if (equal (j/get-str prov "ptx_sm90a_sha256" "") h90) 0
+                      (progn (print-err (cat "FAIL: ptx_sm90a_sha256 mismatch in " jpath)) 1)))
+             (so-json (j/get-str prov "libalien_audio_gpu_so_sha256" ""))
+             (f-so
+               (cond
+                 ((not (is-sha256-hex-p so-json 0))
+                  (progn (print-err (cat "FAIL: invalid libalien_audio_gpu_so_sha256 in " jpath)) 1))
+                 ((and (fx> (len so-path) 0) (not (equal so-json so-disk)))
+                  (progn (print-err (cat "FAIL: libalien_audio_gpu_so_sha256 mismatch vs " so-path " in " jpath)) 1))
+                 (t 0)))
+             (tot (fx+ f-arch (fx+ f-w4g (fx+ f-gbs (fx+ f-ah (fx+ f-wks (fx+ f-tc1 (fx+ f-tc2 (fx+ f-src (fx+ f-p80 (fx+ f-p90 f-so))))))))))))
+        (if (fx= tot 0)
+          (progn (print (cat "[OK] Provenance verified: " jpath " (" exp-sm " + 18 sources + dual-arch PTX + 12/12 gate_b_pass + tc_audit + w4_graph_audit + active_handles=0)")) 0)
+          1)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((td (sh/mktemp-dir "ag_prov_"))
+         (p80 (cat td "/sm80.ptx"))
+         (p90 (cat td "/sm90a.ptx"))
+         (_w0 (write-file p80 (pbdl/emit-full-ptx-for-arch 80)))
+         (_w1 (write-file p90 (pbdl/emit-full-ptx-for-arch 90)))
+         (h80 (sha256-file p80))
+         (h90 (sha256-file p90))
+         (_rm (sh/rm-rf td))
+         (so-path (sh/getenv-or "AG_SO_PATH" ""))
+         (so-disk (if (fx> (len so-path) 0) (sha256-file so-path) ""))
+         (files
+           (list
+             "bench/ml/audio_gpu/bench_whisper_v3_e2e.py"
+             "bench/ml/audio_gpu/run_gate_c.aln"
+             "ext/ml/audio_gpu/alien_audio_gpu.aln"
+             "ext/ml/audio_gpu/audio_c_abi.aln"
+             "ext/ml/audio_gpu/audio_drv.aln"
+             "ext/ml/audio_gpu/audio_engine.aln"
+             "ext/ml/audio_gpu/audio_layout.aln"
+             "ext/ml/audio_gpu/audio_lt_cache.aln"
+             "ext/ml/audio_gpu/audio_pipeline.aln"
+             "ext/ml/audio_gpu/audio_planner.aln"
+             "ext/ml/audio_gpu/audio_ptx_mod.aln"
+             "lib/audio_gpu_ptx_bundle.aln"
+             "lib/audio_gpu_ptx_decode_gemv.aln"
+             "lib/audio_gpu_ptx_fa2_sm80.aln"
+             "lib/audio_gpu_ptx_fa3_sm90a.aln"
+             "lib/audio_gpu_ptx_flash_decode.aln"
+             "lib/audio_gpu_ptx_logits_beam.aln"
+             "lib/audio_gpu_ptx_mel_conv.aln"))
+         (ref-path (sh/getenv-or "AG_REF_CU_SPEC" "../ref_cu_spec/certified_h100_sm90a.json"))
+         (ref-want "ae4d439ad797d3ef1a0710d0a077819b1423dff4b21aea467a73ad80b6abf21b")
+         (ref-got (sha256-file ref-path))
+         (r-ref (if (equal ref-got ref-want) 0
+                  (progn (print-err (cat "FAIL: historical .cu ref SHA-256 mismatch for " ref-path " (got=" ref-got ")")) 1)))
+         (r0 (verify-scorecard "bench/ml/audio_gpu/certified_a100_sm80.json" "sm_80" nil files h80 h90 so-path so-disk))
+         (r1 (verify-scorecard "bench/ml/audio_gpu/certified_h100_sm90a.json" "sm_90a" t files h80 h90 so-path so-disk)))
+    (if (and (fx= r-ref 0) (fx= r0 0) (fx= r1 0))
+      (progn (print "CERTIFY_AUDIO_PROVENANCE_OK") 0)
+      1)))

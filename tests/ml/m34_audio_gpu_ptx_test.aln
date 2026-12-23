@@ -63,8 +63,14 @@
                          (s/contains p90 "cp.async.bulk.tensor.3d")
                          (s/contains p90 "wgmma.mma_async")
                          (s/contains p90 "setmaxnreg.dec.sync.aligned.u32 40;")
-                         (s/contains p90 "setmaxnreg.inc.sync.aligned.u32 232;"))
-                    "sm_90a FA3 TMA + WGMMA + setmaxnreg 40/232"))
+                         (s/contains p90 "setmaxnreg.inc.sync.aligned.u32 232;")
+                         (not (s/contains p90 ".maxnreg"))
+                         (s/contains p90 "L_fa3_tail:")
+                         (s/contains p80 "L_fa2_tail:")
+                         (s/contains p80 "ld.global.cs.v4.u32")
+                         (s/contains p80 "st.global.v2.f32")
+                         (s/contains p80 "ld.global.v2.f32"))
+                    "sm_90a FA3 TMA + WGMMA + setmaxnreg 40/232 (no .maxnreg) + interior fast-paths + vectorized PTX"))
          (f10 (check-caps-none-list
                 (list "lib/audio_gpu_ptx_bundle.aln"
                       "lib/audio_gpu_ptx_mel_conv.aln"
