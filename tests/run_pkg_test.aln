@@ -4403,7 +4403,11 @@
       (rat run-caps-a64 "peg_r74" "tests/stdlib/text/peg_r74_regress_test.aln" "try")
       (ra run-modes "peg_r76 UTF-8-safe quote clipping, missing-arrow quote, literal step overrun --strict-types --caps try"
         "tests/stdlib/text/peg_r76_regress_test.aln" ("--strict-types" "--caps" "try") "PEG_R76_OK ALL_TESTS_PASSED" all)
-      (rat run-caps-a64 "peg_r76" "tests/stdlib/text/peg_r76_regress_test.aln" "try")))
+      (rat run-caps-a64 "peg_r76" "tests/stdlib/text/peg_r76_regress_test.aln" "try")
+      (ra run-modes "peg_lr_linear O(N) LR inner-call cache --strict-types --caps none"
+        "tests/stdlib/text/peg_lr_linear_test.aln" strict
+        "PEG_LR_LINEAR_OK ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "peg_lr_linear" "tests/stdlib/text/peg_lr_linear_test.aln")))
     ;; Section scicomp: zero-caps strict compiles of num.sparse, num.ode and num.interp and their submodules, the pure
     ;; suite in every mode and on AArch64, the hostile fuzz, the cross-build digest parity and the live SciPy oracle.
     (sec "scicomp" '((rat scicomp-compiles
