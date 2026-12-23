@@ -6,16 +6,14 @@
 
 (import sh :as sh)
 (import str :as s)
+(import compiler_test_util :only (join-lines))
+(import compiler_test_io :only (skip-chk))
 
 ;; Print one PASS/FAIL line and return updated failure count.
 (def- chk ((ok bool) (name str) (detail str) (fail i64)) -> i64 !io
   (if ok
     (progn (print (cat "  [PASS] " name)) fail)
     (progn (print-err (cat "  [FAIL] " name (if (equal detail "") "" (cat ": " (s/trunc detail 300 "..."))))) (fx+ fail 1))))
-
-;; Print an explicit SKIP line for an optional host tool and return unchanged fail count.
-(def- skip-chk ((name str) (tool str) (fail i64)) -> i64 !io
-  (progn (print (cat "  [SKIP] " name ": " tool " not found")) fail))
 
 ;; Unsigned little-endian integer of `n` bytes at `off` in `b`.
 (def- rd-u ((b str) (off i64) (n i64)) -> i64
@@ -38,10 +36,6 @@
 (def- find-tool ((name str)) -> any (!fs-ro !exec !try)
   (or (sh/sys-which name)
       (let ((p (cat "/opt/llvm/bin/" name))) (if (sh/exec-p p) p nil))))
-
-;; Join lines with newlines.
-(def- join-lines ((xs (list str))) -> str
-  (if (null xs) "" (cat (car xs) (cat "\n" (join-lines (cdr xs))))))
 
 ;; Build a rich --lib Alien source exercising xstr_*, xsymn_*, xbign_*, xen_*, CRC32C/SHA256/Ryu LUTs,
 ;; mutable HW-probe cells, static f64 boxes, closures, empty map, BTBL2 -> xen_* relocs, and GC stress.
@@ -436,27 +430,30 @@
           (if (not (and (fx= (fxand nty 224) 0) (fx= (fxand nty 14) 14))) nil
             (macho-data-rel-map b da-b da-sz reloff (fx+ i 1) nrel symoff nsyms (put m ra (cons nsect nval)))))))))
 
-;; Walk 16-byte `(xen_name_ptr, code_ptr)` records of the `BTBL2` (`"CATB\0\0\0\0"`) runtime backtrace table in
-;; `__DATA,__data`, verifying every name pointer relocates to a NUL-terminated string in `__TEXT,__const` (`n_sect == 2`)
-;; and every code pointer relocates to an aligned `__TEXT,__text` (`n_sect == 1`) address. Returns `(entries . map)`
-;; where `entries` is the exact ordered list of `(name . pc)` pairs and `map` poisons duplicate names with `-1`, or `nil`.
+;; Walks `BTBL2` `(name_ptr, code_ptr)` records in `__data`, checking relocations (`__const` names, aligned `__text`
+;; code); returns `(entries . map)` (ordered `(name . pc)`, duplicate names poisoned -1), or nil on any bad record.
 (def- macho-btbl-walk ((da-b str) (da-sz i64) (co-b str) (co-addr i64) (co-sz i64)
                        (tx-sz i64) (rmap any) (cur i64) (ents any) (m any)) -> any
-  (if (fx> (fx+ cur 16) da-sz) nil
-    (let ((w0 (rd-u da-b cur 8)) (w1 (rd-u da-b (fx+ cur 8) 8))
-          (r0 (get rmap cur)) (r1 (get rmap (fx+ cur 8))))
-      (if (and (fx= w0 0) (fx= w1 0) (null r0) (null r1))
-        (cons (reverse ents) m)
-        (if (not (and (pairp r0) (pairp r1) (fx= (car r0) 2) (fx= (car r1) 1)))
-          nil
-          (let* ((ro-off (fx- (cdr r0) co-addr))
-                 (pc (cdr r1))
-                 (nul (if (and (fx>= ro-off 0) (fx< ro-off co-sz)) (bytes-find-byte co-b ro-off 0) -1)))
-            (if (not (and (fx>= ro-off 0) (fx< ro-off co-sz) (fx>= nul ro-off) (fx= (fxand pc 3) 0) (fx>= pc 0) (fx< pc tx-sz)))
-              nil
-              (let ((nm (sub co-b ro-off nul)))
-                (macho-btbl-walk da-b da-sz co-b co-addr co-sz tx-sz rmap (fx+ cur 16)
-                  (cons (cons nm pc) ents) (put m nm (if (has m nm) -1 pc)))))))))))
+  (if (fx> (fx+ cur 16) da-sz)
+    nil
+    (let ((w0 (rd-u da-b cur 8))
+          (w1 (rd-u da-b (fx+ cur 8) 8))
+          (r0 (get rmap cur))
+          (r1 (get rmap (fx+ cur 8))))
+      (cond
+        ((and (fx= w0 0) (fx= w1 0) (null r0) (null r1))
+         (cons (reverse ents) m))
+        ((not (and (pairp r0) (pairp r1) (fx= (car r0) 2) (fx= (car r1) 1)))
+         nil)
+        (t
+         (let* ((ro-off (fx- (cdr r0) co-addr))
+                (pc (cdr r1))
+                (nul (if (and (fx>= ro-off 0) (fx< ro-off co-sz)) (bytes-find-byte co-b ro-off 0) -1)))
+           (if (not (and (fx>= ro-off 0) (fx< ro-off co-sz) (fx>= nul ro-off) (fx= (fxand pc 3) 0) (fx>= pc 0) (fx< pc tx-sz)))
+             nil
+             (let ((nm (sub co-b ro-off nul)))
+               (macho-btbl-walk da-b da-sz co-b co-addr co-sz tx-sz rmap (fx+ cur 16)
+                 (cons (cons nm pc) ents) (put m nm (if (has m nm) -1 pc)))))))))))
 
 ;; Extract exact ground-truth `(entries . name->pc-map)` from the unique `BTBL2` (`"CATB\0\0\0\0"`) table in Mach-O `b`,
 ;; verifying symbol/reloc table bounds and requiring all name pointers to resolve strictly into `__TEXT,__const` (`n_sect == 2`).

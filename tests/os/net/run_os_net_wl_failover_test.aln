@@ -22,19 +22,11 @@
 (import os.net_l2l3 :as l2)
 (import os.net_profiles :as nprof)
 (import os.net_native_dualstack :as ds)
+(import net_test_util :only (ip4 mac6))
 
 ;; Assert okp is true; print failure label otherwise.
 (def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
   (if okp acc (progn (print-err (cat "[FAIL] os_net_wl_failover: " msg)) nil)))
-
-;; Build 4-byte IPv4 string.
-(def- ip4 ((a i64) (b i64) (c i64) (d i64)) -> str
-  (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c) (bytes-byte d)))))
-
-;; Build 6-byte MAC string.
-(def- mac6 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> str
-  (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c)
-       (cat (bytes-byte d) (cat (bytes-byte e) (bytes-byte f)))))))
 
 ;; Test 1: Case A (fencing, symmetric failback, sticky DEAD, B->P->B held RX drop) & Case B1.
 (def- test-case-a-and-b1 () -> bool !io

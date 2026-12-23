@@ -23,21 +23,10 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import air_fixture_text :only (func-text))
+(import compiler_test_util :only (expected-sum join-path))
+(import compiler_test_io :only (env-or report))
+(import compiler_test_check :only (check-irv))
 
 ;; Cross-module library (an in-file module, imported below) with exported struct helpers.
 (def- geo-src () -> str
@@ -158,10 +147,6 @@
     "            (fx+ (h-tag 0 n 0) (fx+ (h-tup 0 n 0) (h-clamp 0 n 0))))))\n"
     "(export-c \"p9_run_all\" run-all ((n i64)) -> i64)\n"))
 
-;; Sum of the first `k` expected lines (the 11 hot loop results), the wasm32 checksum at 1000 iterations.
-(def- expected-sum ((xs (list str)) (k i64) (acc i64)) -> i64
-  (if (or (null xs) (fx<= k 0)) acc (expected-sum (cdr xs) (fx- k 1) (fx+ acc (int (car xs))))))
-
 ;; Compiles `src` with `alien` (flags first) into `out`, returning `#(rc stdout stderr)`.
 (def- build ((alien str) (flags (list str)) (src str) (out str)) !exec
   (sh/exec-cmd (append (cons alien flags) (list "--file" src "--bin" out)) ""))
@@ -248,14 +233,6 @@
              (xa (if (fx= (at ca 0) 0) (allocating-hots (list qemu) ba (hot-names) nil) (list "compile failed"))))
         (fx+ fx (report (null xa) "heap: -O2 aarch64 hot loops allocate 0 B/iteration" (format-sexp xa)))))))
 
-;; Text of the AIR-L function `name` (from its header to the next function header), or "".
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0)
-      ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
-
 ;; True when an AIR-L function text allocates a record (raw allocation, pair or vector) or calls a function.
 (def- allocs-or-calls ((ft str)) -> bool
   (or (s/contains ft "(l.alloc ") (s/contains ft "(h.cons ") (s/contains ft "(h.vec.new ") (s/contains ft "(call (sym ")))
@@ -291,15 +268,6 @@
                     (report (and (fx> (len ft) 0) (not (s/contains ft "(l.alloc (i 40)")) (not (s/contains ft "(call (sym ")))
                             "ir: -O2 raw f64 struct record removed from h-f64" (s/trunc ft 600 "..."))))
              (check-irv irv comp out src))))))
-
-;; alien-ir-verify on the AIR-L dump and on the corpus source (-O1 and -O2), or [SKIP] when it is missing.
-(def- check-irv ((irv str) (comp str) (dump str) (src str)) -> i64 (!io !fs-ro !exec)
-  (if (not (sh/exec-p irv))
-    (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0)
-    (let ((r1 (sh/exec-cmd (list irv "--air-file" dump) ""))
-          (r2 (sh/exec-cmd (list irv "--file" src "--compiler" comp) "")))
-      (fx+ (report (fx= (at r1 0) 0) "alien-ir-verify --air-file (-O2 AIR-L)" (s/trunc (cat (at r1 1) (at r1 2)) 600 "..."))
-           (report (fx= (at r2 0) 0) "alien-ir-verify --file (-O1/-O2 AIR + MIR)" (s/trunc (cat (at r2 1) (at r2 2)) 600 "..."))))))
 
 ;; Builds the wasm32 library at one tier and runs `p9_run_all(1000)` under node; returns the printed result or an error.
 (def- wasm-run ((alien str) (node str) (opt str) (src str) (work str)) -> str (!fs !exec)

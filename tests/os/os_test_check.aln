@@ -1,0 +1,114 @@
+;;; Shared process and Lean-toolchain helpers for AlienOS suites that already import lib/str (typed signatures).
+(module os_test_check
+  (export check-rc77-loop find-lean-bin lean-extract-into lean-mutations-loop lean-zero-drift make-blank-r3-disk
+          run-bad-cli)
+  (import str :as s)
+  (import sh :as sh)
+  (import os_test_io :only (chk))
+  (import os_test_text :only (error-in-span-p infra-failure-p once-p theorem-line-span))
+
+  ;; Tail-recursive check verifying each argv returns exit code 77.
+  (def check-rc77-loop ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
+    (if (null cases) ""
+      (let ((r (sh/exec-timeout 15 nil (cons exe (car cases)) nil)))
+        (if (fx= (at r 0) 77) (check-rc77-loop exe (cdr cases) (fx+ idx 1))
+          (cat "case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
+
+  ;; Vetted lean lookup: sh/which, then an absolute-$HOME .local/bin/lean passing sh/safe-exe-p; "" if absent.
+  (def find-lean-bin () -> str (!fs-ro !exec)
+    (let ((w (sh/which "lean")))
+      (if (not (null w))
+        w
+        (let* ((home (sh/getenv "HOME"))
+               (cand (if (and (not (null home)) (s/starts-with home "/")) (sh/path-join home ".local/bin/lean") "")))
+          (if (sh/safe-exe-p cand) cand "")))))
+
+  ;; Copy src-img to dst-img with the R3 region (from block 1026 of 4 KiB) zeroed; always true.
+  (def make-blank-r3-disk ((src-img str) (dst-img str)) -> bool !fs
+    (let* ((raw (read-file src-img))
+           (r3-off (fx* 1026 4096))
+           (r3-len (fx- (len raw) r3-off)))
+      (progn (write-file dst-img (cat (sub raw 0 r3-off) (s/repeat (bytes-byte 0) r3-len))) t)))
+
+  ;; Check every bad CLI vector exits 2 with "Usage:" on stderr; returns "" or first mismatch.
+  (def run-bad-cli ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
+    (if (null cases) ""
+      (let* ((argv (cons exe (car cases)))
+             (r (sh/exec-timeout 15 nil argv nil))
+             (ok (and (fx= (at r 0) 2) (s/contains (at r 2) "Usage:"))))
+        (if ok (run-bad-cli exe (cdr cases) (fx+ idx 1))
+          (cat "cli case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
+
+  ;; Expand Alien source `src` (written as dir/<base>.aln) and extract `roots` into dir/<ext-mod>.lean; t on success.
+  (def lean-extract-into ((root str) (src str) (base str) (roots str) (ext-mod str) (dir str)) -> bool
+    (!io !fs !exec !try)
+    (let* ((mod (sh/path-join dir (cat base ".aln")))
+           (expanded (sh/path-join dir (cat base ".expanded.aln")))
+           (out (sh/path-join dir (cat ext-mod ".lean")))
+           (_ (write-file mod src))
+           (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod
+                                  "--lib-dir" (sh/path-join root "lib") "--out" expanded) ""))
+           (r2 (if (fx= (at r1 0) 0)
+                 (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expanded "--roots" roots
+                                    "--module" ext-mod "--import-prelude" "--out" out) "")
+                 r1)))
+      (if (fx= (at r2 0) 0)
+        t
+        (progn (print-err (cat "[FAIL] alien-lean extraction failed: " (at r2 1) (at r2 2))) nil))))
+
+  ;; Gate 2: re-extract `lib-rel` into tdir/drift and assert byte parity with bench/verify/os/<ext-mod>.lean.
+  (def lean-zero-drift ((root str) (tdir str) (lib-rel str) (base str) (roots str) (ext-mod str)) -> bool
+    (!io !fs !exec !try)
+    (let* ((src (read-file (sh/path-join root lib-rel)))
+           (checked (read-file (sh/path-join root (cat "bench/verify/os/" ext-mod ".lean"))))
+           (ed (sh/path-join tdir "drift"))
+           (_ (sh/mkdir-p ed))
+           (ok-ext (lean-extract-into root src base roots ext-mod ed)))
+      (if (not ok-ext)
+        nil
+        (let* ((fresh (read-file (sh/path-join ed (cat ext-mod ".lean"))))
+               (ok (chk (equal fresh checked)
+                        (cat ext-mod ".lean matches live build/alien-lean output byte-for-byte") t)))
+          (if ok (print "[PASS] Gate 2: zero-drift build/alien-lean re-extraction matches byte-for-byte") nil)
+          ok))))
+
+  ;; Gate 4: each mutation (name old new theorem) must fail its targeted theorem span; `names` is
+  ;; (base roots ext-mod saf-mod) naming the extracted kernel and its Lean safety module.
+  (def lean-mutations-loop ((root str) (src str) (saf-lines (list str)) (muts (list (list str))) (idx i64)
+                            (base-lp str) (lean-bin str) (tdir str) (ok bool) (names (list str))) -> bool
+    (!io !fs !exec !try)
+    (if (null muts)
+      ok
+      (let* ((base (nth 0 names)) (roots (nth 1 names)) (ext-mod (nth 2 names)) (saf-mod (nth 3 names))
+             (m (car muts)) (name (car m)) (old (car (cdr m))) (new (car (cdr (cdr m))))
+             (target-thm (car (cdr (cdr (cdr m)))))
+             (span (theorem-line-span saf-lines target-thm 1 0 saf-mod))
+             (lo (car span)) (hi (cdr span))
+             (mdir (sh/path-join tdir (cat "mut-" (str idx))))
+             (_ (sh/mkdir-p mdir))
+             (matched (and (fx> lo 0) (fx> hi lo) (once-p src old)))
+             (msrc (s/replace-all src old new))
+             (ext-ok (if matched (lean-extract-into root msrc base roots ext-mod mdir) nil))
+             (lp (cat mdir ":" base-lp))
+             (r-ext (if ext-ok
+                      (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin (cat "--root=" mdir)
+                                         "-o" (sh/path-join mdir (cat ext-mod ".olean"))
+                                         (sh/path-join mdir (cat ext-mod ".lean"))) "")
+                      (vec 1 "" "extract failed")))
+             (r-saf (if (fx= (at r-ext 0) 0)
+                      (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin
+                                         (sh/path-join root (cat "bench/verify/os/" saf-mod ".lean"))) "")
+                      (vec 0 "" "")))
+             (out (cat (at r-saf 1) (at r-saf 2)))
+             (rejected (and matched ext-ok (fx= (at r-ext 0) 0)
+                            (not (fx= (at r-saf 0) 0))
+                            (not (infra-failure-p out))
+                            (error-in-span-p (s/split-lines out) (cat saf-mod ".lean") lo hi)))
+             (ok1 (chk rejected
+                    (cat "mutation " (str idx) " (" name ") rejected at targeted theorem " target-thm
+                         " (L" (str lo) "..L" (str hi) ")") ok)))
+        (if rejected
+          (print (cat "[PASS] Gate 4." (str idx) " mutation rejected at " target-thm
+                      " (L" (str lo) "..L" (str hi) "): " name))
+          nil)
+        (lean-mutations-loop root src saf-lines (cdr muts) (fx+ idx 1) base-lp lean-bin tdir ok1 names)))))

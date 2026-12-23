@@ -50,6 +50,7 @@
 (import x509 :as x509)
 (import x509_ext :as xext)
 (import sh :as sh)
+(import os_test_util :only (u32-be))
 
 (def- chk ((b (pair i64 i64)) (ok bool) (lbl str)) -> (pair i64 i64) !io
   (if ok (cons (fx+ (car b) 1) (cdr b))
@@ -324,10 +325,6 @@
          (t1 (chk t0 (and (res/ok-p r1) (fx> w1 100) (res/err-p r2))
                   "PREREQ-NET: live host-broker debits exact wire_bytes and blocks 2nd send exceeding quota")))
     t1))
-
-(def- u32-be ((v i64)) -> str
-  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
-       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
 
 ;; 6. Track E: Live Bare-Metal /dev/kvm TPM 2.0 CRB NV (AOSTPMA1) Hardware Anti-Rollback + AOSVLT2 Binding!
 (def- run-kvm-tpm-bridge-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)

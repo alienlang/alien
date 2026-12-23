@@ -11,44 +11,16 @@
 
 (import str :as s)
 (import sh :as sh)
+(import compiler_test_util :only (has-sub first-line))
+(import compiler_test_io :only (file-sha report))
 
-;; Print one test result line and return 1 on failure, 0 on pass.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Convert nibble 0..15 to lowercase ASCII hex byte.
-(def- hex-nib ((v i64)) -> i64
-  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
-;; Tail-recursive byte-to-hex encoder for SHA-256 digests.
-(def- bytes-to-hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (let ((b (at bs i)))
-      (bytes-to-hex-loop bs (fx+ i 1) n
-        (cons (bytes-byte (hex-nib (fxand b 15)))
-          (cons (bytes-byte (hex-nib (fxand (fxshr b 4) 15))) acc))))))
-
-;; SHA-256 hex digest of file bytes at `path`, or "" on failure.
-(def- file-sha ((path str)) -> str (!fs-ro !try)
-  (let ((r (xa-try (lambda () (read-file path)))))
-    (if (eq (vec-ref r 0) 'ok)
-      (bytes-to-hex-loop (sha256 (vec-ref r 1)) 0 32 nil)
-      "")))
-
-;; Locate `/opt/llvm/bin/<name>` or `<name>` in PATH, returning "" when absent.
+;; Locate a `/opt/llvm/bin/<name>` passing sh/safe-exe-p, else a vetted `sh/which` hit, returning "" when absent.
 (def- find-llvm-tool ((name str)) -> str (!fs-ro !exec)
   (let ((opt-p (cat "/opt/llvm/bin/" name)))
-    (if (sys-stat opt-p)
+    (if (sh/safe-exe-p opt-p)
       opt-p
-      (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
-        (s/trim-right (cadr r))))))
-
-;; True when `hay` contains `needle`.
-(def- has-sub ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
+      (let ((w (sh/which name)))
+        (if (null w) "" w)))))
 
 ;; Write a small executable shell script at `path` with mode 0700.
 (def- write-exec-sh ((path str) (body str)) -> bool (!fs !exec)
@@ -138,11 +110,6 @@
                               (not (has-sub (at r-pl2 1) "--> ")))
                          "diag: ALIEN_DIAG_PLAIN=1 suppresses snippet" (at r-pl2 1)))))
       f7)))
-
-;; Extract the first line (before '\n') of `s` for comparing error headlines across `-O1` / `-O2`.
-(def- first-line ((s str)) -> str
-  (let ((nl (string-find s "\n" 0)))
-    (if (fx< nl 0) s (sub s 0 nl))))
 
 ;; Verify M1 & M2 regression cases: imports/macros keep original user path/line, -O1==-O2 parity under
 ;; plain/--json (LSP compatibility), and short-name false-positive suppression (`pt` must not suggest `at`).

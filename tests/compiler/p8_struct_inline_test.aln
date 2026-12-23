@@ -14,15 +14,8 @@
 (import str :as s)
 (import sh :as sh)
 (import air_fixture_text :only (func-text))
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
+(import compiler_test_util :only (join-path))
+(import compiler_test_io :only (env-or report))
 
 ;; Cross-module library: an exported 9-field struct mixing i64, str, f64 and bool fields.
 (def- geo-src () -> str
@@ -104,12 +97,6 @@
         (i64e "#(err \"Type error: expected i64, got string\\n\")"))
     (list "3000000" "18000000" "9000000" "250.0" "700000" "5" "41" "abcd" "2.5" "t" "9" "11"
           rte rte i64e i64e rte rte rte rte rte rte "#(err \"Index out of bounds\\n\")")))
-
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
 
 ;; Compiles the corpus with `alien` (extra flags first) and returns `#(rc stdout stderr)`.
 (def- build ((alien str) (flags (list str)) (work str) (out str)) !exec

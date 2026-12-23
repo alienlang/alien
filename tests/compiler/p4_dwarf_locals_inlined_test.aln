@@ -6,12 +6,8 @@
 ;;; 0-byte `.text`/`.rodata`/`.data` drift checks.
 
 (import sh)
-
-;; Print PASS/FAIL line and return 0 on pass, 1 on fail.
-(def- chk ((name str) (ok bool) (detail str)) -> i64 (!io)
-  (if ok
-    (progn (print (cat "[PASS] " name)) 0)
-    (progn (print (cat "[FAIL] " (if (fx> (len detail) 0) (cat name (cat ": " detail)) name))) 1)))
+(import compiler_test_util :only (cstr-at has-sub))
+(import compiler_test_io :only (chk elf-loaded-eq-p))
 
 ;; Run command list and return `(exit-code . combined-output)`.
 (def- run-cmd ((cmd any)) -> any (!exec !try)
@@ -32,15 +28,11 @@
     ((sh/exec-p (car extras)) (car extras))
     (t (find-tool-extras (cdr extras)))))
 
-;; True when substring `needle` occurs inside `hay`.
-(def- has-sub-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
 ;; True when every needle in `needles` occurs inside `hay`.
 (def- has-all-p ((hay str) (needles any)) -> bool
   (cond
     ((null needles) t)
-    ((not (has-sub-p hay (car needles))) nil)
+    ((not (has-sub hay (car needles))) nil)
     (t (has-all-p hay (cdr needles)))))
 
 ;; Count non-overlapping occurrences of substring `needle` in `hay`.
@@ -73,21 +65,6 @@
 ;; Accumulate little-endian bytes from high byte down.
 (def- rd-le-loop ((b str) (off i64) (k i64) (acc i64)) -> i64
   (if (fx< k 0) acc (rd-le-loop b off (fx- k 1) (fx+ (fx* acc 256) (char-code-at b (fx+ off k))))))
-
-;; Extract NUL-terminated string starting at `off` in `b`.
-(def- cstr-at ((b str) (off i64)) -> str
-  (let ((e (string-find b (bytes-byte 0) off)))
-    (sub b off (if (fx< e 0) (len b) e))))
-
-;; True when two static ELF images have 0-byte loaded drift (identical bytes except e_shoff/shnum/shstrndx in 40..64).
-(def- elf-loaded-eq-p ((plain-path str) (dbg-path str)) -> bool (!fs-ro !try)
-  (let* ((pb (read-file plain-path))
-         (db (read-file dbg-path))
-         (pn (len pb)))
-    (and (fx>= pn 64)
-         (fx>= (len db) pn)
-         (equal (sub pb 0 40) (sub db 0 40))
-         (equal (sub pb 64 pn) (sub db 64 pn)))))
 
 ;; Extract named ELF64 section bytes from object file `path` (or "" if absent).
 (def- elf-sec-bytes ((b str) (want str)) -> str
@@ -472,7 +449,7 @@
                                 (has-all-p o1 (list "p1 = <optimized out>" "p2 = <optimized out>" "q1 = 101" "q2 = 102")))
                            o1)
                       (chk "live gdb shadowed let: p x prints inner 50 (not outer 5)"
-                           (and (fx= (car gr2) 0) (has-sub-p o2 "$1 = 50"))
+                           (and (fx= (car gr2) 0) (has-sub o2 "$1 = 50"))
                            o2)))))
          (f3 (chk "parallel 68-def module -O2 -g: 0-byte loaded drift & byte-identical determinism"
                   (and (fx= (car rp0) 0) (fx= (car rp1) 0) (fx= (car rp2) 0)
@@ -492,7 +469,7 @@
       nil
       (let* ((e0 (string-find dump "\n\n" i))
              (e (if (fx< e0 0) (len dump) e0)))
-        (if (has-sub-p (sub dump i e) needle)
+        (if (has-sub (sub dump i e) needle)
           t
           (tag-block-has-loop dump tag needle (fx+ i (len tag))))))))
 
@@ -918,7 +895,7 @@
                (t
                 (let* ((va (run-cmd (list dd "--verify" ba)))
                        (da (run-cmd (list dd "--debug-info" ba)))
-                       (no-xjtb (not (has-sub-p (cdr da) "\"xjtb_")))
+                       (no-xjtb (not (has-sub (cdr da) "\"xjtb_")))
                        (blk (extract-subprogram-block (cdr da) "regex/bt-step"))
                        (lo-fn (parse-attr-hex blk "DW_AT_low_pc\t(0x"))
                        (hi-fn (parse-attr-hex blk "DW_AT_high_pc\t(0x"))
@@ -964,8 +941,8 @@
                        (out (cdr gr))
                        (ok-exact (and (fx= (car gr) 0)
                                       (has-all-p out (list "n = 16\n" "steps = 257\n"))
-                                      (not (has-sub-p out "n = <optimized out>"))
-                                      (not (has-sub-p out "steps = <optimized out>")))))
+                                      (not (has-sub out "n = <optimized out>"))
+                                      (not (has-sub out "steps = <optimized out>")))))
                   (chk "N4 live gdb consol-1d: exact n = 16 and steps = 257 (no optimized out or tagged value)"
                        ok-exact out))))))
     (fx+ f0 (fx+ f1 f2))))
@@ -1000,7 +977,7 @@
       (let* ((nxt (string-find dump "DW_TAG_subprogram" (fx+ pos (len needle))))
              (blk (sub dump pos (if (fx< nxt 0) (len dump) nxt))))
         (cond
-          ((has-sub-p blk "DW_AT_low_pc") blk)
+          ((has-sub blk "DW_AT_low_pc") blk)
           ((fx< nxt 0) "")
           (t (extract-concrete-subp-loop dump needle nxt)))))))
 
@@ -1012,9 +989,9 @@
       (cons tot one)
       (let* ((nxt (string-find dump "DW_TAG_" p))
              (blk (sub dump p (if (fx< nxt 0) (len dump) nxt)))
-             (ab (has-sub-p blk "DW_INL_inlined")))
+             (ab (has-sub blk "DW_INL_inlined")))
         (count-xat-abstract dump (fx+ p 6) (if ab (fx+ tot 1) tot)
-          (if (and ab (has-sub-p blk "DW_AT_decl_line\t(1)")) (fx+ one 1) one))))))
+          (if (and ab (has-sub blk "DW_AT_decl_line\t(1)")) (fx+ one 1) one))))))
 
 ;; Verify N5: disjoint sibling-branch locals preserved, tail-inline closes before cold stack guard, and AArch64 `cidr`
 ;; emits 0 uninitialized pre-store `'mem` ranges on `stp`-paired call spills.

@@ -6,16 +6,9 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Print one test result line and return 1 on failure, 0 on pass.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Trim trailing CR/LF from command output.
-(def- trim-nl ((txt str)) -> str
-  (s/trim-right txt))
+(import compiler_test_util :only (bytes-to-hex-loop))
+(import compiler_test_io :only (report))
+(import compiler_test_text :only (trim-nl))
 
 ;; SHA-256 hex digest of file bytes at `path`, or "" on failure.
 (def- file-sha ((path str)) -> str (!fs-ro !try)
@@ -23,19 +16,6 @@
     (if (eq (vec-ref r 0) 'ok)
       (bytes-to-hex (sha256 (vec-ref r 1)))
       "")))
-
-;; Convert nibble 0..15 to lowercase ASCII hex byte.
-(def- hex-nib ((v i64)) -> i64
-  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
-;; Tail-recursive byte-to-hex encoder for SHA-256 digests.
-(def- bytes-to-hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (let ((b (at bs i)))
-      (bytes-to-hex-loop bs (fx+ i 1) n
-        (cons (bytes-byte (hex-nib (fxand b 15)))
-          (cons (bytes-byte (hex-nib (fxand (fxshr b 4) 15))) acc))))))
 
 ;; Encode raw bytes `bs` as a lowercase hex string.
 (def- bytes-to-hex ((bs str)) -> str
@@ -48,10 +28,10 @@
          (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
     (vec (car r) (cadr r) (nth 2 r) ms)))
 
-;; Locate `/opt/llvm/bin/<name>` or `<name>` in PATH, returning "" when absent.
+;; Locate a `/opt/llvm/bin/<name>` passing sh/safe-exe-p, else a vetted `sh/which` hit, returning "" when absent.
 (def- find-llvm-tool ((name str)) -> str (!fs-ro !exec)
   (let ((opt-p (cat "/opt/llvm/bin/" name)))
-    (if (sys-stat opt-p)
+    (if (sh/safe-exe-p opt-p)
       opt-p
       (let ((w (sh/which name)))
         (if (and (stringp w) (fx> (len w) 0)) w "")))))

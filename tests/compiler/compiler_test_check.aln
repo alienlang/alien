@@ -1,0 +1,105 @@
+;;; Shared PASS/FAIL check and run helpers for tests/compiler suites that already import lib/str (typed signatures).
+(module compiler_test_check
+  (export alloc-delta allocating-hots check-call check-corpus-wasm check-errors check-irv check-irv-files chk ck
+          ck-line find-tool)
+  (import str :as s)
+  (import sh :as sh)
+  (import compiler_test_io :only (build-run report skip))
+  (import compiler_test_util :only (first-line join-path parse-alloc wasi-js))
+
+  ;; `ALLOC_BYTES` of one run of hot loop `w` at `n` iterations, or -1.
+  (def- alloc-bytes ((pre (list str)) (bin str) (w str) (n i64)) -> i64 !exec
+    (let ((r (sh/exec-cmd (append pre (list bin "--gc-stats" "--" w (str n))) "")))
+      (if (fx= (at r 0) 0) (parse-alloc (cat (at r 1) (at r 2))) -1)))
+
+  ;; Heap bytes hot loop `w` allocates for 100000 extra iterations (-1 on a failed run).
+  (def alloc-delta ((pre (list str)) (bin str) (w str)) -> i64 !exec
+    (let ((a (alloc-bytes pre bin w 1000))
+          (b (alloc-bytes pre bin w 101000)))
+      (if (or (fx< a 0) (fx< b 0)) -1 (fx- b a))))
+
+  ;; Hot loops among `ws` whose 100000 extra iterations allocate (or fail). Up to 1 KiB of slack covers the longer printed
+  ;; result; any per-iteration record or closure would add at least 2.4 MB.
+  (def allocating-hots ((pre (list str)) (bin str) (ws (list str)) (acc (list str))) -> (list str) !exec
+    (if (null ws)
+      (reverse acc)
+      (let ((d (alloc-delta pre bin (car ws))))
+        (allocating-hots pre bin (cdr ws) (if (and (fx>= d 0) (fx< d 1024)) acc (cons (car ws) acc))))))
+
+  ;; Runs a compiler `--call` self-test and checks that its printed result starts with `(t `.
+  (def check-call ((comp str) (fn-name str)) -> i64 (!io !exec)
+    (let* ((r (sh/exec-cmd (list comp "--call" fn-name) ""))
+           (out (s/rstrip-nl (at r 1))))
+      (report (and (fx= (at r 0) 0) (s/starts-with out "(t ")) fn-name (s/trunc out 400 "..."))))
+
+  ;; wasm32-wasi -O1 and -O2 runs of the corpus under node (its main printed at top level), or [SKIP].
+  (def check-corpus-wasm ((alien str) (node (? str)) (src str) (want str) (work str)) -> i64 (!io !fs !exec)
+    (if (null node)
+      (skip "corpus wasm32-wasi" "node")
+      (let* ((wsrc (join-path work "corpus_wasm.aln"))
+             (_w (write-file wsrc (cat (read-file src) "\n(print (main))\n")))
+             (pre (list node "-e" (wasi-js))))
+        (fx+ (ck-line "corpus wasm32-wasi -O1 (node)"
+                      (build-run alien (list "--target" "wasm32-wasi" "-O1" "--out-obj") wsrc (join-path work "c1.wasm") pre nil)
+                      want)
+             (ck-line "corpus wasm32-wasi -O2 (node)"
+                      (build-run alien (list "--target" "wasm32-wasi" "-O2" "--out-obj") wsrc (join-path work "c2.wasm") pre nil)
+                      want)))))
+
+  ;; The error corpus parity matrix of check 2 (xa-try is not a wasm32 capability, so wasm runs uncaught traps instead).
+  (def check-errors ((alien str) (ev str) (qemu (? str)) (src str) (want str) (work str)) -> i64 (!io !fs !exec)
+    (let* ((b (join-path work "errs"))
+           (f1 (ck-line "errors x86-64 -O1" (build-run alien (list "-O1" "--out-elf") src (cat b "_o1") nil (list "--call" "main"))
+                        want))
+           (f2 (ck-line "errors x86-64 -O2 --verify-ir"
+                        (build-run alien (list "-O2" "--verify-ir" "--out-elf") src (cat b "_o2") nil (list "--call" "main")) want))
+           (f3 (ck-line "errors x86-64 -O2 GC64K"
+                        (build-run alien (list "-O2" "--out-elf") src (cat b "_g") nil (list "--gc-size" "65536" "--call" "main"))
+                        want))
+           (f4 (if (null qemu)
+                 (skip "errors aarch64 -O2" "qemu-aarch64")
+                 (ck-line "errors aarch64 -O2 (qemu-aarch64)"
+                          (build-run alien (list "--target" "aarch64-linux" "-O2" "--out-elf") src (cat b "_a64") (list qemu)
+                                     (list "--call" "main"))
+                          want)))
+           (er (sh/exec-cmd (list ev "--eval-file" src "--call" "main") ""))
+           (f5 (ck (and (fx= (at er 0) 0) (equal (first-line (at er 1)) want)) "errors alien-eval" (cat (at er 1) (at er 2)))))
+      (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5))))
+
+  ;; alien-ir-verify on the AIR-L dump and on the corpus source (-O1 and -O2 MIR), or [SKIP] when it is missing.
+  (def check-irv ((irv str) (comp str) (dump str) (src str)) -> i64 (!io !fs-ro !exec)
+    (if (not (sh/exec-p irv))
+      (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0)
+      (let ((r1 (sh/exec-cmd (list irv "--air-file" dump) ""))
+            (r2 (sh/exec-cmd (list irv "--file" src "--compiler" comp) "")))
+        (fx+ (report (fx= (at r1 0) 0) "alien-ir-verify --air-file (-O2 AIR-L)" (s/trunc (cat (at r1 1) (at r1 2)) 600 "..."))
+             (report (fx= (at r2 0) 0) "alien-ir-verify --file (-O1/-O2 AIR + MIR)" (s/trunc (cat (at r2 1) (at r2 2)) 600 "..."))))))
+
+  ;; alien-ir-verify --file on each corpus.
+  (def check-irv-files ((irv str) (srcs (list str)) (fails i64)) -> i64 (!io !exec)
+    (if (null srcs)
+      fails
+      (let ((r (sh/exec-cmd (list "timeout" "900" irv "--file" (car srcs)) "")))
+        (check-irv-files irv (cdr srcs)
+          (fx+ fails (ck (fx= (at r 0) 0) (cat "alien-ir-verify --file " (car srcs)) (cat (at r 1) (at r 2))))))))
+
+  ;; Print one `[PASS]`/`[FAIL]` diagnostic and return updated failure count.
+  (def chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+    (if ok
+      (progn (print (cat "  [PASS] " msg)) fail)
+      (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 300 "..."))) (fx+ fail 1))))
+
+  ;; Prints one PASS/FAIL line (with a short detail on failure) and returns its failure count.
+  (def ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+    (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+    (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
+    (if ok 0 1))
+
+  ;; Checks that a run printed `want` as its first line.
+  (def ck-line ((lbl str) (res (pair bool str)) (want str)) -> i64 !io
+    (ck (and (car res) (equal (first-line (cdr res)) want)) lbl (cdr res)))
+
+  ;; Find an optional host binary with the vetted `sh/which` resolver, returning its path or "".
+  (def find-tool ((name str)) -> str (!fs-ro !exec)
+    (let ((p (sh/which name)))
+      (if (null p) "" p))))

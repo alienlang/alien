@@ -4,50 +4,8 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Parses a 32-bit little-endian unsigned integer from bytes b at offset off.
-(def- rd-u32 ((b str) (off i64)) -> i64
-  (fxor (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8))
-        (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24))))
-
-;; Parses a 64-bit little-endian signed integer from bytes b at offset off.
-(def- rd-i64 ((b str) (off i64)) -> i64
-  (fxor (rd-u32 b off) (fxshl (rd-u32 b (fx+ off 4)) 32)))
-
-;; Parses a 16-bit little-endian unsigned integer from bytes b at offset off.
-(def- rd-u16 ((b str) (off i64)) -> i64
-  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
-
-;; Converts raw bytes to lowercase hex string.
-(def- to-hex ((b str)) -> str
-  (to-hex-loop b 0 (len b) ""))
-
-;; Tail-recursive lowercase hex encoder.
-(def- to-hex-loop ((b str) (i i64) (n i64) (acc str)) -> str
-  (if (fx>= i n) acc
-    (let* ((v (byte b i))
-           (h (fxshr v 4))
-           (l (fxand v 15))
-           (hs (sub "0123456789abcdef" h (fx+ h 1)))
-           (ls (sub "0123456789abcdef" l (fx+ l 1))))
-      (to-hex-loop b (fx+ i 1) n (cat acc hs ls)))))
-
-;; Reads a NUL-terminated ASCII string from byte buffer b starting at off.
-(def- rd-cstr ((b str) (off i64)) -> str
-  (rd-cstr-loop b off off (len b)))
-
-;; Tail-recursive NUL scan for ELF .strtab / .shstrtab strings.
-(def- rd-cstr-loop ((b str) (start i64) (cur i64) (n i64)) -> str
-  (if (or (fx>= cur n) (fx= (byte b cur) 0))
-    (sub b start cur)
-    (rd-cstr-loop b start (fx+ cur 1) n)))
-
-;; Finds the SHT_SYMTAB (type 2) section header index in an ELF64 object, or -1 if absent.
-(def- elf-find-symtab ((b str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
-  (if (fx>= i shnum) -1
-    (let ((off (fx+ shoff (fx* i shent))))
-      (if (fx= (rd-u32 b (fx+ off 4)) 2) i
-        (elf-find-symtab b shoff shent shnum (fx+ i 1))))))
+(import os_test_util :only (elf-find-symtab has-flag rd-cstr rd-i64 rd-u16 rd-u32 to-hex))
+(import os_test_io :only (find-qemu-user))
 
 ;; Finds the `.text` section in an ELF64 object; returns `(shndx sh_addr sh_offset sh_size)` or `(-1 0 0 0)`.
 (def- elf-find-text-sec ((b str)) -> (list i64)
@@ -104,21 +62,21 @@
         (elf-sym-loop b (fx+ cur ent) end ent strtab acc)
         (elf-sym-loop b (fx+ cur ent) end ent strtab (put acc nm (list bind stype st-shndx st-val st-sz)))))))
 
-;; Finds an AArch64-capable ELF linker via ld.lld (PATH or $HOME/.local/bin), aarch64-linux-gnu-ld, or clang.
+;; A vetted AArch64 ELF linker: ld.lld (sh/which or absolute $HOME), aarch64-linux-gnu-ld, or clang's ld.lld.
 (def- find-a64-linker ((clang str)) -> (list str) (!fs-ro !exec)
   (let* ((lld (sh/which "ld.lld"))
          (home (sh/getenv "HOME"))
-         (hlld (if (or (null home) (equal home "")) "" (cat home "/.local/bin/ld.lld"))))
+         (hlld (if (and (not (null home)) (s/starts-with home "/")) (cat home "/.local/bin/ld.lld") "")))
     (cond
       ((not (null lld)) (list lld))
-      ((and (not (equal hlld "")) (sh/exists-p hlld)) (list hlld))
+      ((sh/safe-exe-p hlld) (list hlld))
       (t
        (let ((gld (sh/which "aarch64-linux-gnu-ld")))
          (if (not (null gld))
            (list gld)
            (let* ((pr (sh/exec-timeout 15 nil (list clang "--print-prog-name=ld.lld") ""))
                   (cand (s/trim (at pr 1))))
-             (if (and (fx= (at pr 0) 0) (s/starts-with cand "/") (sh/exists-p cand))
+             (if (and (fx= (at pr 0) 0) (sh/safe-exe-p cand))
                (list cand)
                nil))))))))
 
@@ -276,17 +234,6 @@
     (if (not (fx= (len obs) cnt))
       1
       (verify-rows-join obs exp))))
-
-;; Finds qemu-aarch64 via PATH or $HOME/.local/bin/qemu-aarch64.
-(def- find-qemu-user () -> (list str) (!fs-ro !exec)
-  (let ((q (sh/which "qemu-aarch64")))
-    (if (not (null q))
-      (list q)
-      (let* ((home (sh/getenv "HOME"))
-             (cand (if (or (null home) (equal home "")) "" (cat home "/.local/bin/qemu-aarch64"))))
-        (if (and (not (equal cand "")) (sh/exists-p cand))
-          (list cand)
-          nil)))))
 
 ;; Checks if a string contains a NUL-delimited symbol name inside an ELF object's .strtab.
 (def- elf-has-sym-str-p ((b str) (name str)) -> bool
@@ -1159,6 +1106,7 @@
         1))))
 
 ;; Finds an AArch64-capable disassembler (llvm-objdump, aarch64-linux-gnu-objdump, /usr/local/bin/objdump, or objdump).
+;; The plain objdump fallback is vetted too, so a path sh/safe-exe-p rejects is never returned through it.
 (def- find-a64-objdump () -> (list str) (!fs-ro !exec)
   (let ((lo (sh/which "llvm-objdump"))
         (ao (sh/which "aarch64-linux-gnu-objdump"))
@@ -1166,8 +1114,8 @@
     (cond
       ((not (null lo)) (list lo))
       ((not (null ao)) (list ao))
-      ((sh/exists-p "/usr/local/bin/objdump") (list "/usr/local/bin/objdump"))
-      ((not (null bo)) (list bo))
+      ((sh/safe-exe-p "/usr/local/bin/objdump") (list "/usr/local/bin/objdump"))
+      ((and (not (null bo)) (sh/safe-exe-p bo)) (list bo))
       (t nil))))
 
 ;; Optional AArch64 objdump/llvm-objdump disassembly cross-check (falls back cleanly if host objdump lacks AArch64 target).
@@ -1209,13 +1157,6 @@
              (progn (print-err (cat "FAIL A64-T2a " f " contains " (str fp-cnt) " forbidden FP/SIMD/SVE instruction(s)")) 1))
             ((not (fx= (check-objdump-disasm obj f) 0)) 1)
             (t (check-tier2-loop clang work (cdr files)))))))))
-
-;; Checks if flag is present in argv list.
-(def- has-flag ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag (cdr args) flag))))
 
 ;; Checks A64-T8 honest gating for --require-a64-qemu and --require-a64-kvm.
 (def- check-a64-t8-gating ((req-qemu bool) (req-kvm bool)) -> i64 (!fs-ro !io !exec)

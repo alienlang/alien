@@ -22,6 +22,9 @@
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
+(import os_test_util :only (drop-n take-n))
+(import os_test_io :only (slurp))
+(import os_test_text :only (last-seg q))
 
 ;; Assert ok; print [FAIL] with msg and return nil on failure, else passed.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -104,10 +107,6 @@
       ((not (eq (at tr 0) 'ok)) (list (cat "bundling " path " failed: " (str (at tr 1))) (map) nil))
       ((not (fx= (at lr 0) 0)) (list (cat "landed resolver failed on " path ": " (s/trim (at lr 2))) (map) nil))
       (t (list "" (mark-all (bundle-mods (at tr 1) nil) (mark-all (car pf) (map))) (cdr pf))))))
-
-;; The last /-separated segment of a path.
-(def- last-seg ((p str)) -> str
-  (car (reverse (s/split-char p 47))))
 
 ;; Mark every name of xs.
 (def- mark-all ((xs (list str)) (m (map str bool))) -> (map str bool)
@@ -276,10 +275,6 @@
 ;; 3. Linked bytes (Section 8 item 3)
 ;; ---------------------------------------------------------------------------
 
-;; A POSIX shell single-quoted word.
-(def- q ((x str)) -> str
-  (cat "'" (s/replace-all x "'" "'\\''") "'"))
-
 ;; The build job lines of one entry against library dir lib with tag; artifacts land in tdir/<entry>_<tag>.*.
 (def- build-jobs ((root str) (tdir str) (e (pair str str)) (lib str) (tag str) (linux bool)) -> (list str)
   (let* ((src (sh/path-join root (cat "examples/alien_os/embedded/" (car e) ".aln")))
@@ -300,10 +295,6 @@
     (all-jobs root tdir (cdr es) minus linux
               (append acc (build-jobs root tdir (car es) (sh/path-join root "lib") "lib" linux)
                       (build-jobs root tdir (car es) minus "minus" linux)))))
-
-;; The bytes of path, or "" when unreadable.
-(def- slurp ((path str)) -> str (!fs-ro !try)
-  (let ((r (xa-try (lambda () (read-file path))))) (if (eq (at r 0) 'ok) (at r 1) "")))
 
 ;; Little-endian unsigned integer of n bytes at off.
 (def- le ((b str) (off i64) (n i64)) -> i64
@@ -382,14 +373,6 @@
 ;; Two files exist and are byte-identical.
 (def- same ((a str) (b str)) -> bool (!fs-ro !try)
   (let ((x (slurp a)) (y (slurp b))) (and (not (equal x "")) (equal x y))))
-
-;; Take at most n leading elements of xs.
-(def- take-n ((xs (list str)) (n i64)) -> (list str)
-  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
-
-;; Drop at most n leading elements of xs.
-(def- drop-n ((xs (list str)) (n i64)) -> (list str)
-  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
 
 ;; Run build shell jobs in bounded batches of 4 so host RAM/CPU stay predictable.
 (def- run-batches ((f str) (jobs (list str))) -> bool (!fs !exec !try)

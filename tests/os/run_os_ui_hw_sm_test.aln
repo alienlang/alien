@@ -23,12 +23,9 @@
 (import os.ui_profiles :as prof)
 (import os.consent :as con)
 (import os.ui_svc :as uisvc)
-
-;; Record one boolean check result and print a failure message on nil.
-(def- chk ((cond bool) (msg str) (ok bool)) -> bool !io
-  (if cond
-    ok
-    (progn (print-err (cat "[FAIL] " msg)) nil)))
+(import os_test_io :only (chk))
+(import os_test_text :only (exact-lean-4360-p first-bad-import only-std-axioms-p))
+(import os_test_check :only (find-lean-bin lean-mutations-loop lean-zero-drift))
 
 ;; Ingest a list of InputRecord items sequentially into a live UiHwInputBridge.
 (def- ingest-all ((b hw/UiHwInputBridge) (recs (list inpd/InputRecord)) (now-us i64)) -> hw/UiHwInputBridge
@@ -558,65 +555,9 @@
        "os.ui_hw_sm/os-ui-sm-lf-sub-revoke-next-gen,"
        "os.ui_hw_sm/os-ui-sm-lf-can-derive-sub"))
 
-;; Expand and extract Alien source text src into dir/OsUiHwSmExtracted.lean; returns t on success.
-(def- extract-sm-into ((root str) (src str) (dir str)) -> bool (!io !fs !exec !try)
-  (let* ((mod (sh/path-join dir "os_ui_hw_sm.aln"))
-         (expanded (sh/path-join dir "os_ui_hw_sm.expanded.aln"))
-         (out (sh/path-join dir "OsUiHwSmExtracted.lean"))
-         (_ (write-file mod src))
-         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod
-                                "--lib-dir" (sh/path-join root "lib") "--out" expanded) ""))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expanded "--roots" (sm-roots)
-                                  "--module" "OsUiHwSmExtracted" "--import-prelude" "--out" out) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      t
-      (progn (print-err (cat "[FAIL] alien-lean extraction failed: " (at r2 1) (at r2 2))) nil))))
-
-;; Gate 2: re-extract lib/os/ui_hw_sm.aln into a temp dir and assert byte-for-byte parity.
-(def- test-zero-drift ((root str) (tdir str)) -> bool (!io !fs !exec !try)
-  (let* ((src (read-file (sh/path-join root "lib/os/ui_hw_sm.aln")))
-         (checked (read-file (sh/path-join root "bench/verify/os/OsUiHwSmExtracted.lean")))
-         (ed (sh/path-join tdir "drift"))
-         (_ (sh/mkdir-p ed))
-         (ok-ext (extract-sm-into root src ed)))
-    (if (not ok-ext)
-      nil
-      (let* ((fresh (read-file (sh/path-join ed "OsUiHwSmExtracted.lean")))
-             (ok (chk (equal fresh checked)
-                      "OsUiHwSmExtracted.lean matches live build/alien-lean output byte-for-byte" t)))
-        (if ok (print "[PASS] Gate 2: zero-drift build/alien-lean re-extraction matches byte-for-byte") nil)
-        ok))))
-
 ;; ---------------------------------------------------------------------------
 ;; Gate 3 & 4: Lean 4.36.0 Verification, Axiom Audit & 8 Targeted Mutations
 ;; ---------------------------------------------------------------------------
-
-;; Probe PATH and $HOME/.local/bin for a lean executable; returns "" if absent.
-(def- find-lean-bin () -> str (!io !exec !try)
-  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v lean 2>/dev/null || true") "")))
-    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
-      (s/trim (at r 1))
-      (let ((r2 (sh/exec-cmd (list "sh" "-c" "test -x \"$HOME/.local/bin/lean\" && printf '%s' \"$HOME/.local/bin/lean\" || true") "")))
-        (if (and (fx= (at r2 0) 0) (fx> (len (s/trim (at r2 1))) 0)) (s/trim (at r2 1)) "")))))
-
-;; True iff lean --version declares exact Lean 4.36.0.
-(def- exact-lean-4360-p ((out str)) -> bool
-  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ")
-      (s/contains out "version 4.36.0\n") (s/ends-with (s/trim out) "version 4.36.0")))
-
-;; Return the first disallowed `import <mod>` found in Lean file text, or "" if all allowed.
-(def- first-bad-import ((lines (list str)) (allowed (list str))) -> str
-  (if (null lines)
-    ""
-    (let ((l (s/trim (car lines))))
-      (if (s/starts-with l "import ")
-        (let* ((rest (s/trim (sub l 7 (len l))))
-               (sp (s/index-of rest " "))
-               (mod (if (fx< sp 0) rest (sub rest 0 sp))))
-          (if (null (member mod allowed)) mod (first-bad-import (cdr lines) allowed)))
-        (first-bad-import (cdr lines) allowed)))))
 
 ;; True iff Lean source lines contain no proof-escape tokens outside line/block comments.
 (def- no-escape-tokens-p ((lines (list str)) (in-blk bool)) -> bool
@@ -673,79 +614,12 @@
         "p3_trace_exhausted_retries_never_reenters_recovering"
         "p3_trace_post_fault_never_completes_lock_without_fresh_latch"))
 
-;; True iff every comma-separated axiom token inside a `#print axioms` bracket list is standard Lean.
-(def- axiom-tokens-ok-p ((toks (list str))) -> bool
-  (if (null toks)
-    t
-    (let ((tk (s/trim (car toks))))
-      (and (or (equal tk "") (equal tk "propext") (equal tk "Classical.choice") (equal tk "Quot.sound"))
-           (axiom-tokens-ok-p (cdr toks))))))
-
-;; True iff every `[...]` axiom block in Lean's `#print axioms` output uses only standard Lean axioms.
-(def- only-std-axioms-p ((txt str)) -> bool
-  (let ((i (s/index-of txt "[")))
-    (if (fx< i 0)
-      t
-      (let* ((rest (sub txt (fx+ i 1) (len txt)))
-             (j (s/index-of rest "]")))
-        (if (fx< j 0)
-          nil
-          (and (axiom-tokens-ok-p (s/split-str (sub rest 0 j) ","))
-               (only-std-axioms-p (sub rest (fx+ j 1) (len rest)))))))))
-
 ;; True iff every required theorem appears in Lean #print axioms output.
 (def- all-theorems-printed-p ((out str) (names (list str))) -> bool
   (if (null names)
     t
     (and (s/contains out (cat "'OsUiHwSmSafety." (car names) "' depends on axioms:"))
          (all-theorems-printed-p out (cdr names)))))
-
-;; True iff Lean output reports an infrastructure failure rather than a real proof rejection.
-(def- infra-failure-p ((out str)) -> bool
-  (or (s/contains out "unknown module prefix") (s/contains out "object file")
-      (s/contains out "No such file") (s/contains out "does not exist")
-      (s/contains out "unknown package")))
-
-;; Parse leading decimal digits from string str0 starting at index i, or -1 if none.
-(def- parse-leading-nat ((str0 str) (i i64) (acc i64)) -> i64
-  (if (fx>= i (len str0))
-    (if (fx> i 0) acc -1)
-    (let ((b (byte str0 i)))
-      (cond
-        ((and (fx>= b 48) (fx<= b 57))
-         (parse-leading-nat str0 (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48))))
-        ((fx> i 0) acc)
-        (t -1)))))
-
-;; Find 1-indexed [start, end) line span of `theorem <thm-name>` inside OsUiHwSmSafety.lean lines.
-(def- theorem-line-span ((lines (list str)) (thm-name str) (ln i64) (start i64)) -> (pair i64 i64)
-  (if (null lines)
-    (cons start (if (fx> start 0) ln 0))
-    (let ((l (s/trim (car lines))))
-      (cond
-        ((fx= start 0)
-         (if (or (s/starts-with l (cat "theorem " thm-name " "))
-                 (s/starts-with l (cat "theorem " thm-name "("))
-                 (equal l (cat "theorem " thm-name)))
-           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) ln)
-           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) 0)))
-        ((or (s/starts-with l "theorem ") (s/starts-with l "private theorem ")
-             (s/starts-with l "end OsUiHwSmSafety"))
-         (cons start ln))
-        (t (theorem-line-span (cdr lines) thm-name (fx+ ln 1) start))))))
-
-;; True iff Lean output contains an `: error` diagnostic on OsUiHwSmSafety.lean within [lo, hi).
-(def- error-in-span-p ((lines (list str)) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let* ((l (car lines))
-           (idx (s/index-of l "OsUiHwSmSafety.lean:"))
-           (hit (if (and (fx>= idx 0) (s/contains l ": error"))
-                  (let* ((after (sub l (fx+ idx 20) (len l)))
-                         (err-ln (parse-leading-nat after 0 0)))
-                    (and (fx>= err-ln lo) (fx< err-ln hi)))
-                  nil)))
-      (if hit t (error-in-span-p (cdr lines) lo hi)))))
 
 ;; Targeted negative semantic mutations (8 mutations covering all 4 R1+R2 families).
 ;; Each entry is (list name old-snippet new-snippet targeted-theorem-name).
@@ -808,49 +682,6 @@
           "(fx= net-recv-ok 0)\n                    t)"
           "lf_derive_sub_requires_parent_binding_and_zero_input")))
 
-;; True when needle occurs exactly once in hay.
-(def- once-p ((hay str) (needle str)) -> bool
-  (let ((i (s/index-of hay needle)))
-    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
-
-;; Run all negative semantic mutations: each must trigger a Lean error inside its targeted theorem span.
-(def- run-mutations-loop ((root str) (src str) (saf-lines (list str)) (muts (list (list str))) (idx i64)
-                          (base-lp str) (lean-bin str) (tdir str) (ok bool)) -> bool (!io !fs !exec !try)
-  (if (null muts)
-    ok
-    (let* ((m (car muts)) (name (car m)) (old (car (cdr m))) (new (car (cdr (cdr m))))
-           (target-thm (car (cdr (cdr (cdr m)))))
-           (span (theorem-line-span saf-lines target-thm 1 0))
-           (lo (car span)) (hi (cdr span))
-           (mdir (sh/path-join tdir (cat "mut-" (str idx))))
-           (_ (sh/mkdir-p mdir))
-           (matched (and (fx> lo 0) (fx> hi lo) (once-p src old)))
-           (msrc (s/replace-all src old new))
-           (ext-ok (if matched (extract-sm-into root msrc mdir) nil))
-           (lp (cat mdir ":" base-lp))
-           (r-ext (if ext-ok
-                    (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin (cat "--root=" mdir)
-                                       "-o" (sh/path-join mdir "OsUiHwSmExtracted.olean")
-                                       (sh/path-join mdir "OsUiHwSmExtracted.lean")) "")
-                    (vec 1 "" "extract failed")))
-           (r-saf (if (fx= (at r-ext 0) 0)
-                    (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin
-                                       (sh/path-join root "bench/verify/os/OsUiHwSmSafety.lean")) "")
-                    (vec 0 "" "")))
-           (out (cat (at r-saf 1) (at r-saf 2)))
-           (rejected (and matched ext-ok (fx= (at r-ext 0) 0)
-                          (not (fx= (at r-saf 0) 0))
-                          (not (infra-failure-p out))
-                          (error-in-span-p (s/split-lines out) lo hi)))
-           (ok1 (chk rejected
-                  (cat "mutation " (str idx) " (" name ") rejected at targeted theorem " target-thm
-                       " (L" (str lo) "..L" (str hi) ")") ok)))
-      (if rejected
-        (print (cat "[PASS] Gate 4." (str idx) " mutation rejected at " target-thm
-                    " (L" (str lo) "..L" (str hi) "): " name))
-        nil)
-      (run-mutations-loop root src saf-lines (cdr muts) (fx+ idx 1) base-lp lean-bin tdir ok1))))
-
 ;; Run Gate 3 (Lean 4.36.0 proof + allowlist + axioms) and Gate 4 (8 targeted semantic mutations).
 ;; Returns 1 on pass, 0 on optional SKIP, -1 on failure.
 (def- test-lean-gates ((root str) (tdir str) (req-lean bool)) -> i64 (!io !fs !exec !try)
@@ -899,7 +730,8 @@
           (progn
             (print "[PASS] Gate 3: Lean 4.36.0 verified 55 public theorems (0 sorry, 0 sorryAx, strict imports)")
             (let* ((src (read-file (sh/path-join root "lib/os/ui_hw_sm.aln")))
-                   (mok (run-mutations-loop root src saf-lines (sm-mutations) 1 odir lean-bin tdir t)))
+                   (mok (lean-mutations-loop root src saf-lines (sm-mutations) 1 odir lean-bin tdir t
+                          (list "os_ui_hw_sm" (sm-roots) "OsUiHwSmExtracted" "OsUiHwSmSafety"))))
               (if mok 1 -1)))
           -1)))))
 
@@ -915,7 +747,7 @@
          (ok3 (test-parity-p6))
          (ok4 (test-parity-lf))
          (ok4b (test-parity-hardening))
-         (ok5 (test-zero-drift root tdir))
+         (ok5 (lean-zero-drift root tdir "lib/os/ui_hw_sm.aln" "os_ui_hw_sm" (sm-roots) "OsUiHwSmExtracted"))
          (lg (test-lean-gates root tdir req-lean))
          (_ (sh/rm-rf tdir)))
     (if (and ok1 ok2 ok3 ok4 ok4b ok5 (fx>= lg 0))

@@ -21,14 +21,11 @@
 (import os.net_ble_hci :as hci)
 (import os.net_ble_lesc :as lesc)
 (import os.net_ble_v4 :as bv4)
+(import net_test_util :only (rep-bytes))
 
 ;; Assert okp is true; print failure label otherwise.
 (def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
   (if okp acc (progn (print-err (cat "[FAIL] os_net_ble_v4: " msg)) nil)))
-
-;; Build repeating n-byte string of byte b.
-(def- rep-bytes ((n i64) (b i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
 
 ;; Build 4-byte L2CAP header (u16_le len || u16_le cid) + payload.
 (def- l2cap-frame ((cid i64) (pay str)) -> str
