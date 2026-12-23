@@ -1,6 +1,7 @@
 ;;; AlienTouch Android host Typed Alien-S zero-GC leaf module (`ext/touch/android/am_android_leaf_s.aln`).
-;;; Owns the pure wire codecs, Q4/LazyList geometry, prop admission, AMBP Pass-1 wire decode, and gesture
-;;; classification formerly duplicated in the Android Java host. Compiled via
+;;; Owns the pure wire codecs, Q4/LazyList geometry, prop admission, AMBP Pass-1 wire decode, gesture
+;;; classification, UTF-16 byte counting and Wave 3 prop / viewport / receipt policies formerly duplicated in the
+;;; Android Java host. Compiled via
 ;;; `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` for x86-64/AArch64 Linux & Android ELF64 and
 ;;; reached only through the thin JNI wrappers in `am_android_leaf_jni.c`, which is generated (never checked in) by
 ;;; `ext/touch/android/gen_android_leaf_jni.aln`.
@@ -251,6 +252,38 @@
       (return 9))
     (return 0)))
 
+;; Wave 3 Pass-1 prop staging policy (AlienViewReconciler.PatchCtx.stageWave3) for mode 0 SET_PROP_I32 of value val,
+;; 1 SET_PROP_STR or 2 UNSET_PROP of prop on a node of view kind: 0 when prop is not a Wave 3 prop of that op, 1 << 40 |
+;; reason when the kind cannot take it (1 IMAGE prop on a non-IMAGE node, 2 PROP_REFRESHING on a non-scroll node),
+;; else 1 << 32 | the i32 to stage (val, the prop default when unsetting, 0 for a string prop).
+(def am_and_s_w3_prop ((mode i64) (prop i64) (kind i64) (val i64)) -> i64
+  (let ((i32 i64 (if (or (= prop 11) (and (>= prop 18) (<= prop 22))) 1 0))
+        (s i64 (if (or (= prop 102) (= prop 103) (= prop 104) (= prop 106) (= prop 107)) 1 0))
+        (img i64 (if (or (= prop 18) (= prop 19) (= prop 102) (= prop 106) (= prop 107)) 1 0)))
+    (if (or (< mode 0) (> mode 2) (and (= mode 0) (= i32 0)) (and (= mode 1) (= s 0)) (= (+ i32 s) 0)) (return 0))
+    (if (and (< mode 2) (= img 1) (!= kind 7)) (return (bit-or (shl 1 40) 1)))
+    (if (and (= mode 0) (= prop 20) (!= kind 8) (!= kind 9)) (return (bit-or (shl 1 40) 2)))
+    (let ((v i64 (if (= mode 0) val (if (= i32 1) (call-leaf am_and_s_prop_default prop) 0))))
+      (return (bit-or (shl 1 32) (bit-and v 0xffffffff))))))
+
+;; Viewport turn plan (AlienTouchHost.sendViewport / sendViewportAndInsets): with a committed view (epoch > 0) a scale
+;; change (cscale != scale) or a new measure-env gen (gen != cgen) requests a reset (bit 0); bump 1 also moves a stale
+;; gen (<= cgen) past cgen on a scale change. Returns gen' << 1 | reset, or -1 when gen' is outside [0, 0xFFFFFF00).
+(def am_and_s_vp ((epoch i64) (cscale i64) (scale i64) (gen i64) (cgen i64) (bump i64)) -> i64
+  (let* ((live i64 (if (> epoch 0) 1 0))
+         (sc i64 (if (and (= live 1) (!= cscale scale)) 1 0))
+         (g i64 (if (and (= bump 1) (= sc 1) (<= gen cgen)) (+ gen 1) gen)))
+    (if (or (< g 0) (>= g 4294967040)) (return -1))
+    (return (bit-or (shl g 1) (if (and (= live 1) (or (= sc 1) (!= gen cgen))) 1 0)))))
+
+;; StepResponse receipt-count gate: consumed c, text-rev tr and scroll-ack sa counts (each in [0, 1,024], sum <= 1,024)
+;; must fit an int[] receipt buffer of rlen words (2c + 2tr + 3sa; rlen < 0 = no buffer). Returns 0, or 1 bad count,
+;; 2 bad sum or truncated buffer.
+(def am_and_s_rcpt ((c i64) (tr i64) (sa i64) (rlen i64)) -> i64
+  (if (or (< c 0) (> c 1024) (< tr 0) (> tr 1024) (< sa 0) (> sa 1024)) (return 1))
+  (if (or (> (+ c (+ tr sa)) 1024) (and (>= rlen 0) (> (+ (shl (+ c tr) 1) (* sa 3)) rlen))) (return 2))
+  (return 0))
+
 ;; Scalar dispatcher behind the single `nativeLeafScalar` JNI entry point (op codes in AlienJniBridge.LEAF_*).
 (def am_and_s_scalar ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= op 0) (return (call-leaf am_and_s_prop_ok a b)))
@@ -280,6 +313,9 @@
   (if (= op 18) (return (call-leaf am_and_s_a11y a b c)))
   (if (= op 19) (return (call-leaf am_and_s_w3_node a b c d)))
   (if (= op 20) (return (call-leaf am_and_s_pt_q4 a b)))
+  (if (= op 21) (return (call-leaf am_and_s_w3_prop a b c d)))
+  (if (= op 22) (return (call-leaf am_and_s_vp a b c d e f)))
+  (if (= op 23) (return (call-leaf am_and_s_rcpt a b c d)))
   (return 0))
 
 ;; 1 iff slice s is a well-formed C-ABI region: length >= 0 and a NULL base only when empty. Every slice
@@ -1564,6 +1600,26 @@
     (put-u64! lg 64 1) (put-u64! lg 0 0) (put-u64! lg 72 0) (put-u64! lg 56 0) (put-u64! lg 80 0)
     (return n)))
 
+;; Bounded UTF-8 byte count of the UTF-16LE units in s as StandardCharsets.UTF_8 encodes them (an unpaired surrogate is
+;; 1 byte '?'), continuing state st = bytes (< 2^61) | pending high surrogate << 62 and stopping right after the unit
+;; that takes the count past lim (AmProtocol.countUtf8Seg). Returns the new state, or -1 on bad operands.
+(def am_and_s_u16 ((s (slice u8)) (st i64) (lim0 i64)) -> i64
+  (if (or (= (call-leaf am_and_s_ok s) 0) (!= (bit-and (len s) 1) 0) (< st 0) (< lim0 0)
+          (> (bit-and st 0x3fffffffffffffff) 0x1fffffffffffffff)) (return -1))
+  (let ((n i64 (shr (len s) 1)) (i i64 0) (pend i64 (shr st 62)) (b i64 (bit-and st 0x3fffffffffffffff))
+        (lim i64 (if (> lim0 0x1fffffffffffffff) 0x1fffffffffffffff lim0)))
+    (while (< i n)
+      (let* ((c i64 (bit-or (at s (shl i 1)) (shl (at s (+ (shl i 1) 1)) 8))) (sur i64 (bit-and c 0xfc00)))
+        (set! i (+ i 1))
+        (if (and (= pend 1) (= sur 0xdc00))
+          (progn (set! pend 0) (set! b (+ b 4)))
+          (progn
+            (if (= pend 1) (progn (set! b (+ b 1)) (if (> b lim) (return b))))
+            (set! pend (if (= sur 0xd800) 1 0))
+            (set! b (+ b (cond ((< c 128) 1) ((< c 2048) 2) ((= sur 0xd800) 0) ((= sur 0xdc00) 1) (t 3)))))))
+      (if (> b lim) (return (bit-or b (shl pend 62)))))
+    (return (bit-or b (shl pend 62)))))
+
 ;; Array-leaf dispatcher behind the single `nativeLeafCall` JNI entry point: a = read-only input region,
 ;; b / c = output arrays, s0..s5 = scalars (op codes and operand roles in AlienJniBridge.LEAF_*).
 (def am_and_s_call ((op i64) (a (slice u8)) (b (slice u8 mut)) (c (slice u8 mut))
@@ -1585,4 +1641,5 @@
   (if (= op 12) (return (call-leaf am_and_s_ins a b s0 s1)))
   (if (= op 13) (return (if (= s0 0) (call-leaf am_and_s_env_ok a 0) (call-leaf am_and_s_root a b))))
   (if (= op 14) (return (call-leaf am_and_s_dl b s0 s1)))
+  (if (= op 15) (return (call-leaf am_and_s_u16 a s0 s1)))
   (return -1))
