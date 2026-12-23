@@ -22,7 +22,7 @@
           rt-dist-init rt-dist-allreduce rt-dist-allreduce-into rt-dist-allgather rt-dist-allgather-into
           rt-dist-reducescatter rt-dist-broadcast rt-dist-broadcast-into
           rt-dist-all-to-all rt-dist-all-to-all-v rt-dist-all-to-all-v-quant rt-dist-barrier rt-dist-destroy
-          with-ml-epoch rt-upload-f16 rt-download-f16 rt-upload-bf16 rt-download-bf16 rt-upload-f32 rt-download-f32
+          with-ml-epoch rt-upload-f16 rt-download-f16 rt-upload-bf16 rt-download-bf16 rt-unpack-half-bytes rt-upload-f32 rt-download-f32
           rt-upload-f64 rt-download-f64 rt-upload-i32 rt-download-i32 rt-upload-i64 rt-download-i64
           rt-upload-bytes rt-download-bytes
           rt-kernel-load rt-kernel-load-arch rt-kernel-load-ptx rt-kernel-load-ptx-smem rt-kernel-list rt-kernel-list-payload rt-kernel-launch rt-kernel-launch-smem rt-batch-run
@@ -188,13 +188,15 @@
           (let* ((bits (if is-bf16 (bc/bf16-to-bits fv) (bc/f16-to-bits fv)))
                  ((out1 !u8-vec) (put-u16-le out (fx* i 2) bits)))
             (pack-half-list-loop (cdr xs) out1 (fx+ i 1) is-bf16))))))
-  ;; Unpacks little-endian 16-bit f16 or bf16 elements from raw into affine !f32-vec out.
-  (def- unpack-half-to-f32-loop ((raw str) (out !f32-vec) (i i64) (n i64) (is-bf16 bool)) -> !f32-vec
+  ;; Unpacks little-endian 16-bit bf16 elements from raw into affine !f32-vec out via hardware widening.
+  ;; @opt-hot
+  (def- unpack-bf16-to-f32-loop ((raw str) (out !f32-vec) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n) out (unpack-bf16-to-f32-loop raw (put out i (bc/bits-to-bf16 (bytes-u16-at raw (fxshl i 1)))) (fx+ i 1) n)))
+  ;; Unpacks little-endian 16-bit f16 elements from raw into affine !f32-vec out via hardware f16->f32.
+  (def- unpack-f16-to-f32-loop ((raw str) (out !f32-vec) (i i64) (n i64)) -> !f32-vec
     (if (fx>= i n) out
-      (let* ((off (fx* i 2))
-             (lo (byte raw off)) (hi (byte raw (fx+ off 1))) (u16 (fxor lo (fxshl hi 8)))
-             (fv (if is-bf16 (bc/bits-to-bf16 u16) (bc/bits-to-f16 u16))) ((out1 !f32-vec) (put out i fv)))
-        (unpack-half-to-f32-loop raw out1 (fx+ i 1) n is-bf16))))
+      (let ((v (f16-bits->f32 (bytes-u16-at raw (fxshl i 1)))))
+        (unpack-f16-to-f32-loop raw (put out i (if (f64= v v) v (f64/ 0.0 0.0))) (fx+ i 1) n))))
   ;; Packs i32-vec elements [i, n) as little-endian 4-byte chunks into a byte string.
   (def- pack-i32-loop ((iv i32-vec) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n) (bytes-concat (reverse acc))
@@ -583,14 +585,19 @@
               ((buf !u8-vec) (u8-vec-make (fx* n 2) 0)) (rp (pack-half-list-loop vals buf 0 is-bf16)))
          (if (eq (car rp) 'err) rp (rt-upload-bytes sess dt n (cdr rp)))))
       (t (cons 'err (cat "rt-upload-" dt ": expected f32-vec, f64-vec, or list")))))
+  ;; Decodes raw little-endian f16 or bf16 bytes into a lossless f32-vec (rejects odd byte lengths).
+  (def rt-unpack-half-bytes ((raw str) (is-bf16 bool)) -> f32-vec
+    (if (not (fx= (fxand (len raw) 1) 0)) (error "rt-unpack-half-bytes: odd byte length")
+      (let ((n (fxshr (len raw) 1)))
+        (if is-bf16 (unpack-bf16-to-f32-loop raw (f32-vec-make n 0.0) 0 n)
+          (unpack-f16-to-f32-loop raw (f32-vec-make n 0.0) 0 n)))))
   ;; Downloads an f16 or bf16 buffer handle into a lossless f32-vec.
   (def- rt-download-half ((sess RtSession) (h i64) (is-bf16 bool) (ctx str)) -> (pair sym any) (!io !fs-ro !net !try)
     (let ((rb (rt-download-bytes sess h)))
       (if (eq (car rb) 'err) rb
         (let ((raw (cdr rb)))
           (if (not (fx= (fxmod (len raw) 2) 0)) (cons 'err (cat ctx ": byte length not divisible by 2"))
-            (let* ((n (fx/ (len raw) 2)) ((out !f32-vec) (f32-vec-make n 0.0)))
-              (cons 'ok (unpack-half-to-f32-loop raw out 0 n is-bf16))))))))
+            (cons 'ok (rt-unpack-half-bytes raw is-bf16)))))))
   ;; Uploads an f32-vec, f64-vec, or numeric list in little-endian IEEE-754 f16 layout and returns (ok . handle).
   (def rt-upload-f16 ((sess RtSession) (vals any)) -> (pair sym any) (!io !fs !net !try)
     (rt-upload-half sess vals "f16" nil))

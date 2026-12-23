@@ -115,11 +115,17 @@
       (print (cat "[SKIP] " label ": whole-suite skip declared without a [SKIP] reason"))
       (tally-skip tally))))
 
+;; Returns (prev . last) of the final two non-blank raw lines in xs, or (nil . nil).
+(def- last-two-nonempty ((xs (list str)) (a (? str)) (b (? str))) -> (pair (? str) (? str))
+  (if (null xs) (cons a b)
+    (let ((raw (car xs)))
+      (if (fx= (len (s/trim raw)) 0) (last-two-nonempty (cdr xs) a b) (last-two-nonempty (cdr xs) b raw)))))
+
 ;; Run one test command, requiring its success marker on stdout and reporting elapsed wall time. Exit 0 without the
 ;; marker fails closed (child output shown) unless stdout declares a whole-suite skip with the tk/skip-suite! sentinel
 ;; and no failure line ([FAIL], ERROR, a *_FAILED banner: tk/fail-lines) appears; any other [SKIP] never excuses it.
-;; Report one completed marker-check result, preserving child [SKIP]/[SKIP-SUITE] lines and tally.
-(def- report-marker-result ((desc str) (marker (? str)) (rc i64) (stdout str) (stderr str) (ms-i i64) (tally (list i64)))
+;; When marker is #(strict-tail line1 line2), forbids [SKIP-SUITE] on stdout/stderr and checks exact final two lines.
+(def- report-marker-result ((desc str) (marker any) (rc i64) (stdout str) (stderr str) (ms-i i64) (tally (list i64)))
     -> (list i64) !io
   (let* ((label (cat desc " (" (str ms-i) " ms)"))
          (out (cat stdout "\n" stderr))
@@ -129,6 +135,17 @@
        (print (cat "[FAIL] " label ": exited non-zero (" (str rc) ")"))
        (if (fx> (len out) 1) (print (s/rstrip-nl out)) nil)
        (tally-skips lines (tally-fail tally) nil))
+      ((and (vecp marker) (eq (at marker 0) 'strict-tail))
+       (let* ((p2 (last-two-nonempty (s/split-str stdout "\n") nil nil))
+              (ok (and (not (tk/has-skip-suite stdout)) (not (tk/has-skip-suite stderr))
+                       (null (tk/fail-lines out))
+                       (equal (car p2) (at marker 1)) (equal (cdr p2) (at marker 2)))))
+         (if ok
+           (progn (print (cat "[PASS] " label)) (tally-skips lines (tally-pass tally) t))
+           (progn
+             (print (cat "[FAIL] " label ": expected final lines [" (at marker 1) ", " (at marker 2) "] without [SKIP-SUITE]"))
+             (if (fx> (len out) 1) (print (s/rstrip-nl out)) nil)
+             (tally-skips lines (tally-fail tally) nil)))))
       ((and (stringp marker) (not (s/contains stdout marker)) (tk/has-skip-suite stdout) (null (tk/fail-lines out)))
        (tally-suite-skip label lines tally))
       ((and (stringp marker) (not (s/contains stdout marker)))
@@ -238,6 +255,13 @@
         "tests/ml/ml_num_cast_test.aln"
         (list "--strict-types" "--caps" "io")
         "ML_NUM_CAST_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m44_cpu_opt_hot_test"
+        "tests/ml/m44_cpu_opt_hot_test.aln"
+        nil
+        (vec 'strict-tail "M44_CPU_OPT_HOT_OK" "0")
         (ml-modes)))))
 
 ;; Build a pure --caps none probe source importing all 5 M1a modules.
