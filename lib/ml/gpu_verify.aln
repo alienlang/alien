@@ -28,7 +28,8 @@
     (smap any)
     (aliased-ro any)
     (aliased-mut any)
-    (alias-comp any))
+    (alias-comp any)
+    (checked bool))
 
   (struct VerifyState
     (var-types any)
@@ -192,6 +193,8 @@
            (put acc (nth 1 s) t))
           ((and (eq tag 's-mma-m16n8k16) (fx= n 5) (proper-list-p (nth 4 s)))
            (set-add-keys acc (nth 4 s)))
+          ((and (eq tag 's-load-global-vec) (fx= n 6) (proper-list-p (nth 5 s)))
+           (set-add-keys acc (nth 5 s)))
           ((and (eq tag 's-if) (fx= n 5))
            (let ((acc1 (if (proper-list-p (nth 2 s)) (collect-written-vars (nth 2 s) acc) acc)))
              (if (proper-list-p (nth 3 s)) (collect-written-vars (nth 3 s) acc1) acc1)))
@@ -204,7 +207,7 @@
     (let ((tag (ir/expr-tag e)))
       (cond
         ((eq tag 'e-var) (has vset (nth 2 e)))
-        ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len)) nil)
+        ((or (eq tag 'e-lit) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) nil)
         ((or (eq tag 'e-unop) (eq tag 'e-cast) (eq tag 'e-load-global) (eq tag 'e-load-shared))
          (expr-uses-any-var-p (nth 3 e) vset))
         ((eq tag 'e-binop)
@@ -833,6 +836,17 @@
                   (err (cat "e-slice-len target is not a slice parameter: " sname)))
                  (t
                   (ok (list 'i64 t st)))))))
+          ((eq tag 'e-slice-aligned)
+           (verify-arity n 4 "e-slice-aligned"
+             (let ((ty (nth 1 e)) (sname (nth 2 e)) (align (nth 3 e)) (pmap (verifyctx-pmap ctx)))
+               (cond
+                 ((not (eq ty 'bool)) (err (cat "e-slice-aligned must have type bool, got " (str ty))))
+                 ((not (stringp sname)) (err "e-slice-aligned slice name must be a string"))
+                 ((not (has pmap sname)) (err (cat "e-slice-aligned unknown slice parameter: " sname)))
+                 ((not (slice-param-p (get pmap sname)))
+                  (err (cat "e-slice-aligned target is not a slice parameter: " sname)))
+                 ((not (ir/vec-align-ok-p align)) (err "e-slice-aligned align must be 4, 8, or 16"))
+                 (t (ok (list 'bool t st)))))))
           ((eq tag 'e-unop) (verify-expr-unop ctx st n e))
           ((eq tag 'e-binop) (verify-expr-binop ctx st n e))
           ((eq tag 'e-fma) (verify-expr-fma ctx st n e))
@@ -1228,6 +1242,93 @@
                                    in-lp in-lc (verifystate-cp-async-gsrc st1))))
                        (ok (cons s st2)))))))))))))
 
+  ;; Validates that every destination variable in dvars is a distinct mutable local of type ty.
+  (def- check-vec-dvars ((st VerifyState) (dvars (list any)) (ty sym) (seen any)) -> (pair sym any)
+    (if (null dvars) (ok t)
+      (let ((v (car dvars)))
+        (cond
+          ((not (stringp v)) (err "s-load-global-vec destination must be a string"))
+          ((has seen v) (err (cat "s-load-global-vec duplicate destination variable: " v)))
+          ((not (has (verifystate-local-vars st) v)) (err (cat "s-load-global-vec destination is not a local variable: " v)))
+          ((not (eq (get (verifystate-var-types st) v) ty))
+           (err (cat "s-load-global-vec destination type mismatch for " v ": expected " (str ty))))
+          (t (check-vec-dvars st (cdr dvars) ty (put seen v t)))))))
+
+  ;; Verifies an s-load-global-vec statement (width in {2, 4} 32-bit words into distinct mutable locals).
+  (def- verify-stmt-load-global-vec ((ctx VerifyCtx) (st VerifyState) (n i64) (s any)) -> (pair sym any)
+    (verify-arity n 6 "s-load-global-vec"
+      (let ((sname (nth 1 s)) (ty (nth 2 s)) (w (nth 3 s)) (idx-e (nth 4 s)) (dvars (nth 5 s))
+            (pmap (verifyctx-pmap ctx)) (smap (verifyctx-smap ctx)))
+        (cond
+          ((verifyctx-checked ctx) (err "s-load-global-vec is not supported in :checked kernels"))
+          ((not (stringp sname)) (err "s-load-global-vec slice name must be a string"))
+          ((has smap sname) (err (cat "address-space mismatch: cannot vector-load shared memory " sname)))
+          ((not (has pmap sname)) (err (cat "s-load-global-vec unknown global slice: " sname)))
+          ((or (has (verifyctx-aliased-ro ctx) sname) (has (verifyctx-aliased-mut ctx) sname))
+           (err (cat "s-load-global-vec cannot access aliased slice: " sname)))
+          ((not (ir/vec-width-ok-p w)) (err "s-load-global-vec width must be 2 or 4"))
+          ((or (not (proper-list-p dvars)) (not (fx= (length dvars) w)))
+           (err "s-load-global-vec destination list length must match width"))
+          (t
+           (let ((p (get pmap sname)))
+             (cond
+               ((not (slice-param-p p)) (err (cat "s-load-global-vec target is not a slice: " sname)))
+               ((not (ir/vec-slice-ty-ok-p (ir/girparam-elem-ty p) ty))
+                (err (cat "s-load-global-vec incompatible type " (str ty) " for slice " sname)))
+               (t
+                (let-ok _rd (check-vec-dvars st dvars ty (map))
+                  (let-expr ti ui st1 ctx st idx-e
+                    (if (not (eq ti 'i64))
+                      (err (cat "s-load-global-vec index on " sname " must be i64, got " (str ti)))
+                      (let* ((bv (bump-vars-ver-loop dvars (verifystate-var-ver st1) (verifystate-ver-cnt st1)))
+                             ;; Aliased slices are already rejected above; only slice-ro loads remain uniform.
+                             (d-unif (and (eq (ir/girparam-kind p) 'slice-ro)
+                                          ui (not (verifystate-in-div-ctrl st1))
+                                          (not (verifystate-saw-div-return st1))))
+                             (dv2 (if d-unif (verifystate-div-vars st1) (set-add-keys (verifystate-div-vars st1) dvars)))
+                             (lmut2 (if (or (verifystate-in-lmut-ctrl st1) (verifystate-in-loop st1))
+                                      (set-add-keys (verifystate-loop-mut-vars st1) dvars)
+                                      (verifystate-loop-mut-vars st1))))
+                        (ok (cons s (make-verifystate
+                                      (verifystate-var-types st1) (verifystate-local-vars st1) dv2
+                                      (verifystate-dirty-smem st1) (verifystate-in-div-ctrl st1)
+                                      (verifystate-saw-div-return st1) (car bv) (verifystate-alias-idxs st1)
+                                      (cdr bv) lmut2 (verifystate-cp-async-pending st1)
+                                      (verifystate-cp-async-uncommitted st1) (verifystate-cp-async-smem st1)
+                                      (verifystate-in-loop st1) (verifystate-in-lmut-ctrl st1)
+                                      (verifystate-cp-async-gsrc st1))))))))))))))))
+
+  ;; Verifies an s-store-global-vec statement (width in {2, 4} 32-bit words into a mutable global slice).
+  (def- verify-stmt-store-global-vec ((ctx VerifyCtx) (st VerifyState) (n i64) (s any)) -> (pair sym any)
+    (verify-arity n 6 "s-store-global-vec"
+      (let ((sname (nth 1 s)) (ty (nth 2 s)) (w (nth 3 s)) (idx-e (nth 4 s)) (val-es (nth 5 s))
+            (pmap (verifyctx-pmap ctx)) (smap (verifyctx-smap ctx)))
+        (cond
+          ((verifyctx-checked ctx) (err "s-store-global-vec is not supported in :checked kernels"))
+          ((not (stringp sname)) (err "s-store-global-vec slice name must be a string"))
+          ((has smap sname) (err (cat "address-space mismatch: cannot vector-store shared memory " sname)))
+          ((not (has pmap sname)) (err (cat "s-store-global-vec unknown global slice: " sname)))
+          ((or (has (verifyctx-aliased-ro ctx) sname) (has (verifyctx-aliased-mut ctx) sname))
+           (err (cat "s-store-global-vec cannot access aliased slice: " sname)))
+          ((not (ir/vec-width-ok-p w)) (err "s-store-global-vec width must be 2 or 4"))
+          ((or (not (proper-list-p val-es)) (not (fx= (length val-es) w)))
+           (err "s-store-global-vec value list length must match width"))
+          (t
+           (let ((p (get pmap sname)))
+             (cond
+               ((not (eq (ir/girparam-kind p) 'slice-mut))
+                (err (cat "cannot vector-store to immutable/non-mut slice: " sname)))
+               ((not (ir/vec-slice-ty-ok-p (ir/girparam-elem-ty p) ty))
+                (err (cat "s-store-global-vec incompatible type " (str ty) " for slice " sname)))
+               ((cp-async-src-races-p ctx st sname)
+                (check-cp-async-src-write ctx st sname "store-vec"))
+               (t
+                (let-expr ti _ui st1 ctx st idx-e
+                  (if (not (eq ti 'i64))
+                    (err (cat "s-store-global-vec index on " sname " must be i64, got " (str ti)))
+                    (let-ok st2 (verify-expr-list-ty ctx st1 val-es ty "s-store-global-vec value")
+                      (ok (cons s st2)))))))))))))
+
   ;; Verifies a single IR statement and returns (ok (cons verified-stmt next-state)) or (err msg).
   (def- verify-stmt ((ctx VerifyCtx) (st VerifyState) (s any)) -> (pair sym any)
     (if (or (not (proper-list-p s)) (null s) (not (symbolp (car s))))
@@ -1237,6 +1338,8 @@
           ((eq tag 's-let) (verify-stmt-let ctx st n s))
           ((eq tag 's-set) (verify-stmt-set ctx st n s))
           ((eq tag 's-store-global) (verify-stmt-store-global ctx st n s))
+          ((eq tag 's-load-global-vec) (verify-stmt-load-global-vec ctx st n s))
+          ((eq tag 's-store-global-vec) (verify-stmt-store-global-vec ctx st n s))
           ((eq tag 's-store-shared) (verify-stmt-store-shared ctx st n s))
           ((eq tag 's-atomic-add-void) (verify-stmt-atomic-add-void ctx st n s))
           ((eq tag 's-cp-async) (verify-stmt-cp-async ctx st n s))
@@ -1325,7 +1428,8 @@
               (let-ok ra (check-aliases-loop aliases pmap (map) (map))
                 (if (not (proper-list-p body))
                   (err "kernel body must be a proper list of statements")
-                  (let ((ctx (make-verifyctx bsz pmap smap (car ra) (cdr ra) (build-alias-comp aliases)))
+                  (let ((ctx (make-verifyctx bsz pmap smap (car ra) (cdr ra) (build-alias-comp aliases)
+                                             (ir/girkernel-checked k)))
                         (st0 (make-verifystate vtypes (map) (map) (map) nil nil vver (map) 0 (map) nil nil (map) nil nil (map))))
                     (let-ok rv (verify-stmts ctx st0 body nil)
                       (let ((vbody (car rv)) (st-end (cdr rv)))

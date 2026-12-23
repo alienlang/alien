@@ -147,7 +147,7 @@
     (let ((tag (ir/expr-tag e)))
       (cond
         ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor)) t)
-        ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-tmp)) nil)
+        ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned) (eq tag 'e-tmp)) nil)
         ((or (eq tag 'e-unop) (eq tag 'e-cast) (eq tag 'e-load-global) (eq tag 'e-load-shared))
          (expr-has-shfl-p (nth 3 e)))
         ((eq tag 'e-binop) (or (expr-has-shfl-p (nth 3 e)) (expr-has-shfl-p (nth 4 e))))
@@ -162,7 +162,13 @@
         ((or (eq tag 's-let) (eq tag 's-set)) (expr-has-shfl-p (nth 3 s)))
         ((or (eq tag 's-store-global) (eq tag 's-store-shared) (eq tag 's-atomic-add-void))
          (or (expr-has-shfl-p (nth 3 s)) (expr-has-shfl-p (nth 4 s))))
-        ((eq tag 's-cp-async) (or (expr-has-shfl-p (nth 3 s)) (expr-has-shfl-p (nth 5 s)))) (t nil))))
+        ((eq tag 's-cp-async) (or (expr-has-shfl-p (nth 3 s)) (expr-has-shfl-p (nth 5 s))))
+        ((eq tag 's-load-global-vec) (expr-has-shfl-p (nth 4 s)))
+        ((eq tag 's-store-global-vec) (or (expr-has-shfl-p (nth 4 s)) (exprs-have-shfl-p (nth 5 s)))) (t nil))))
+
+  ;; Returns t iff any expression in es contains a warp shuffle.
+  (def- exprs-have-shfl-p ((es (list any))) -> bool
+    (cond ((null es) nil) ((expr-has-shfl-p (car es)) t) (t (exprs-have-shfl-p (cdr es)))))
 
   ;; Collects unique (name . ty) pairs from all s-let statements, rejecting param shadowing or duplicates.
   (def- collect-locals-stmt ((s any) (param-names any) (seen any) (acc (list any))) -> (pair sym any)
@@ -196,7 +202,7 @@
   (struct CState
     (bx i64) (by i64) (bz i64) (bdim i64) (n-tmp i64) (n-lbl i64) (in-loop bool) (loop-lbl str) (loop-ret-used bool)
     (indent i64) (param-cnames (map str str)) (slice-cnames (map str str)) (smem-cnames (map str str))
-    (smem-counts (map str i64)) (local-cnames (map str str)) (lines (list str)))
+    (smem-counts (map str i64)) (local-cnames (map str str)) (lines (list str)) (checked bool))
 
   ;; Builds an indentation string of n spaces with zero allocation for common depths 0..16.
   (def- make-indent ((n i64) (acc str)) -> str
@@ -230,7 +236,7 @@
                          (fx+ n 1) (cstate-n-lbl st) (cstate-in-loop st) (cstate-loop-lbl st)
                          (cstate-loop-ret-used st) ind (cstate-param-cnames st)
                          (cstate-slice-cnames st) (cstate-smem-cnames st) (cstate-smem-counts st)
-                         (cstate-local-cnames st) (cons line ls1)))))
+                         (cstate-local-cnames st) (cons line ls1) (cstate-checked st)))))
 
   ;; Increases current indentation by 2 spaces.
   (def- push-indent ((st CState)) -> CState (cstate-with-indent st (fx+ (cstate-indent st) 2)))
@@ -492,6 +498,13 @@
                 (sc (map-get-or (cstate-slice-cnames st) sname "")))
            (if (fx> (len sc) 0) (cons 'ok (cons (cat "_sl_" sc) st))
              (cons 'err (cat "emit-c11: unknown slice: " sname)))))
+        ((eq tag 'e-slice-aligned)
+         (let* ((sname (nth 2 e))
+                (sc (map-get-or (cstate-slice-cnames st) sname "")))
+           (if (fx> (len sc) 0)
+             (cons 'ok (emit-tmp-assign st "_t" "uint8_t"
+                         (cat "(uint8_t)((((uintptr_t)_sp_" sc ") & (uintptr_t)" (str (fx- (nth 3 e) 1)) "u) == 0u)")))
+             (cons 'err (cat "emit-c11: unknown slice: " sname)))))
         ((eq tag 'e-unop)
          (with-ok-st ((va st1 (emit-expr st (nth 3 e))))
            (cons 'ok (emit-tmp-assign st1 "_t" (c-ty ty) (emit-unop-rhs ty (nth 2 e) va)))))
@@ -618,6 +631,19 @@
                       p0 "}\n")))
       (emit-raw st frag)))
 
+  ;; Emits C11 local writes for each destination in s-load-global-vec from buffer tmp.
+  (def- emit-vec-load-assigns ((st CState) (dvars (list str)) (tmp str) (k i64)) -> (pair sym any)
+    (if (null dvars) (cons 'ok st)
+      (let ((cn (map-get-or (cstate-local-cnames st) (car dvars) "")))
+        (if (fx= (len cn) 0) (cons 'err (cat "emit-c11: unknown local variable in load-global-vec: " (car dvars)))
+          (emit-vec-load-assigns (emit-line st (cat cn "[_tid] = " tmp "[" (str k) "];")) (cdr dvars) tmp (fx+ k 1))))))
+
+  ;; Evaluates expressions for s-store-global-vec and writes them into C11 buffer tmp.
+  (def- emit-vec-store-fill ((st CState) (es (list any)) (tmp str) (k i64)) -> (pair sym any)
+    (if (null es) (cons 'ok st)
+      (with-ok-st ((vv st1 (emit-expr st (car es))))
+        (emit-vec-store-fill (emit-line st1 (cat tmp "[" (str k) "] = " vv ";")) (cdr es) tmp (fx+ k 1)))))
+
   ;; Emits a single shuffle-free simple statement inside an active _tid loop.
   (def- emit-simple-in-loop ((st CState) (s any)) -> (pair sym any)
     (let ((tag (ir/stmt-tag s)))
@@ -634,6 +660,41 @@
            (if (fx= (len cname) 0) (cons 'err (cat "emit-c11: unknown global slice: " sname))
              (with-ok-st ((vi st0 (emit-expr st (nth 3 s))) (vv st1 (emit-expr st0 (nth 4 s))))
                (cons 'ok (emit-checked-store st1 vi vv (cat "_sl_" cname) (cat "_sp_" cname)))))))
+        ((eq tag 's-load-global-vec)
+         (if (cstate-checked st)
+           (cons 'err "emit-c11: s-load-global-vec is not supported in :checked kernels")
+           (let* ((sname (nth 1 s)) (ty (nth 2 s)) (w (nth 3 s)) (dvars (nth 5 s))
+                  (cname (map-get-or (cstate-slice-cnames st) sname "")))
+             (if (fx= (len cname) 0) (cons 'err (cat "emit-c11: unknown global slice: " sname))
+               (with-ok-st ((vi st0 (emit-expr st (nth 4 s))))
+                 (let* ((rt (alloc-tmp st0 "_vl")) (tmp (car rt)) (nbytes (fx* w 4))
+                        (nb (str nbytes)) (amask (str (fx- nbytes 1))) (sp (cat "_span_" tmp))
+                        (st1 (emit-lines* (cdr rt)
+                               ((cat (c-ty ty) " " tmp "[" (str w) "] = {0};")
+                                (cat "int64_t " sp " = (int64_t)(" nb "u / sizeof(_sp_" cname "[0]));")
+                                (cat "if (" vi " < 0 || _sl_" cname " < " sp " || " vi " > _sl_" cname " - " sp
+                                     " || ((((uintptr_t)(_sp_" cname " + " vi ")) & (uintptr_t)" amask "u) != 0u)) {")
+                                :push "_local_err |= 1u;" :pop "} else {"
+                                :push (cat "memcpy(" tmp ", &_sp_" cname "[" vi "], " nb "u);") :pop "}"))))
+                   (emit-vec-load-assigns st1 dvars tmp 0)))))))
+        ((eq tag 's-store-global-vec)
+         (if (cstate-checked st)
+           (cons 'err "emit-c11: s-store-global-vec is not supported in :checked kernels")
+           (let* ((sname (nth 1 s)) (ty (nth 2 s)) (w (nth 3 s)) (es (nth 5 s))
+                  (cname (map-get-or (cstate-slice-cnames st) sname "")))
+             (if (fx= (len cname) 0) (cons 'err (cat "emit-c11: unknown global slice: " sname))
+               (with-ok-st ((vi st0 (emit-expr st (nth 4 s))))
+                 (let* ((rt (alloc-tmp st0 "_vs")) (tmp (car rt)) (nbytes (fx* w 4))
+                        (nb (str nbytes)) (amask (str (fx- nbytes 1))) (sp (cat "_span_" tmp))
+                        (st1 (emit-line (cdr rt) (cat (c-ty ty) " " tmp "[" (str w) "];"))))
+                   (with-ok ((st2 (emit-vec-store-fill st1 es tmp 0)))
+                     (cons 'ok
+                           (emit-lines* st2
+                             ((cat "int64_t " sp " = (int64_t)(" nb "u / sizeof(_sp_" cname "[0]));")
+                              (cat "if (" vi " < 0 || _sl_" cname " < " sp " || " vi " > _sl_" cname " - " sp
+                                   " || ((((uintptr_t)(_sp_" cname " + " vi ")) & (uintptr_t)" amask "u) != 0u)) {")
+                              :push "_local_err |= 1u;" :pop "} else {"
+                              :push (cat "memcpy(&_sp_" cname "[" vi "], " tmp ", " nb "u);") :pop "}"))))))))))
         ((eq tag 's-store-shared)
          (let* ((aname (nth 1 s))
                 (cname (map-get-or (cstate-smem-cnames st) aname "")))
@@ -712,6 +773,12 @@
            (cons 'err "emit-c11: warp shuffle is not permitted inside divergent control flow")
            (emit-simple-in-loop st s))))))
 
+  ;; Hoists warp shuffles from every expression in es, returning (ok (hoisted-es . st1)).
+  (def- hoist-shfl-exprs ((st CState) (es (list any)) (acc (list any))) -> (pair sym any)
+    (if (null es) (cons 'ok (cons (reverse acc) st))
+      (with-ok-st ((e2 st1 (hoist-shfl-expr st (car es))))
+        (hoist-shfl-exprs st1 (cdr es) (cons e2 acc)))))
+
   ;; Hoists warp shuffles from a simple statement at uniform level, then emits it in a _tid loop.
   (def- emit-simple-uniform ((st CState) (s any)) -> (pair sym any)
     (if (not (simple-stmt-has-shfl-p s)) (emit-simple-in-loop (ensure-loop-open st) s)
@@ -729,6 +796,15 @@
                          ((eq tag 's-store-shared) (ir/s-store-shared (nth 1 s) (nth 2 s) i2 v2))
                          (t (ir/s-atomic-add-void (nth 1 s) (nth 2 s) i2 v2)))))
                (emit-simple-in-loop (ensure-loop-open st1) s2))))
+          ((eq tag 's-load-global-vec)
+           (with-ok-st ((i2 st0 (hoist-shfl-expr st (nth 4 s))))
+             (emit-simple-in-loop (ensure-loop-open st0)
+               (ir/s-load-global-vec (nth 1 s) (nth 2 s) (nth 3 s) i2 (nth 5 s)))))
+          ((eq tag 's-store-global-vec)
+           (with-ok-st ((i2 st0 (hoist-shfl-expr st (nth 4 s)))
+                        (vs2 st1 (hoist-shfl-exprs st0 (nth 5 s) nil)))
+             (emit-simple-in-loop (ensure-loop-open st1)
+               (ir/s-store-global-vec (nth 1 s) (nth 2 s) (nth 3 s) i2 vs2))))
           ((eq tag 's-cp-async)
            (with-ok-st ((i2 st0 (hoist-shfl-expr st (nth 3 s))) (g2 st1 (hoist-shfl-expr st0 (nth 5 s))))
              (emit-simple-in-loop (ensure-loop-open st1) (ir/s-cp-async (nth 1 s) (nth 2 s) i2 (nth 4 s) g2))))
@@ -1228,7 +1304,8 @@
                   (locs-r (collect-locals-stmts (ir/girkernel-body k) param-names (map) nil)))
              (if (eq (car locs-r) 'err) locs-r
                (let* ((locs (reverse (cdr (cdr locs-r))))
-                      (st0 (make-cstate bx by bz bdim 0 0 nil "" nil 0 (map) (map) (map) (map) (map) nil))
+                      (st0 (make-cstate bx by bz bdim 0 0 nil "" nil 0 (map) (map) (map) (map) (map) nil
+                                        (ir/girkernel-checked k)))
                       (sig "void alien_kernel_block(uint32_t _bid_x, uint32_t _bid_y, uint32_t _bid_z, uint32_t _gdim_x, uint32_t _gdim_y, uint32_t _gdim_z, const AlienArg *_args, int32_t _nargs, _Atomic uint32_t *_err_flag) {")
                       (st1 (push-indent (emit-line st0 sig)))
                       (st2 (emit-line st1 "(void)_bid_x; (void)_bid_y; (void)_bid_z;"))

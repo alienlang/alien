@@ -762,7 +762,7 @@
 
   ;; Exact node shape (tag length required-slots optional-slots) of every GIR v1/v2 expression tag.
   (def- gir-expr-shapes () -> (list any)
-    '((e-lit 3 () ()) (e-var 3 () ()) (e-coord 3 () ()) (e-slice-len 3 () ())
+    '((e-lit 3 () ()) (e-var 3 () ()) (e-coord 3 () ()) (e-slice-len 3 () ()) (e-slice-aligned 4 () ())
       (e-unop 4 (3) ()) (e-cast 4 (3) ()) (e-load-global 4 (3) ()) (e-load-shared 4 (3) ())
       (e-reg-array-get 4 (3) ()) (e-binop 5 (3 4) ()) (e-atomic-add 5 (3 4) ())
       (e-fma 5 (2 3 4) ()) (e-select 5 (2 3 4) ()) (e-shfl-down 4 (2 3) ()) (e-shfl-xor 4 (2 3) ())
@@ -880,6 +880,7 @@
                      ((eq tag 's-mma-m16n8k16) (count-writes (nth 4 s) acc))
                      ((eq tag 's-mma-sync) (count-writes (nth 9 s) acc))
                      ((eq tag 's-ldmatrix) (count-writes (nth 5 s) acc))
+                     ((eq tag 's-load-global-vec) (count-writes (nth 5 s) acc))
                      ((eq tag 's-e2m1-decode4) (count-writes (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)) acc))
                      ((eq tag 's-if)
                       (collect-mutated (nth 3 s) (collect-mutated (nth 2 s) acc)))
@@ -1088,6 +1089,9 @@
         ((and (or (eq tag 's-let) (eq tag 's-set)) (fx= n 4)) (expr-has-load-shared-p (nth 3 s)))
         ((and (or (eq tag 's-store-global) (eq tag 's-atomic-add-void)) (fx= n 5))
          (or (expr-has-load-shared-p (nth 3 s)) (expr-has-load-shared-p (nth 4 s))))
+        ((and (eq tag 's-load-global-vec) (fx= n 6)) (expr-has-load-shared-p (nth 4 s)))
+        ((and (eq tag 's-store-global-vec) (fx= n 6))
+         (or (expr-has-load-shared-p (nth 4 s)) (exprs-has-load-shared-p (nth 5 s))))
         ((and (eq tag 's-cp-async) (fx= n 6))
          (or (expr-has-load-shared-p (nth 3 s)) (expr-has-load-shared-p (nth 5 s))))
         ((and (eq tag 's-cp-async-v2) (fx= n 7))
@@ -1363,6 +1367,13 @@
         ((and (eq tag 's-reg-array-set) (fx= (length s) 5))
          (scan-expr (scan-expr st (reg-array-idx-expr (nth 3 s))) (nth 4 s)))
         ((or (eq tag 's-reg-array) (eq tag 's-extern-smem) (eq tag 's-fence-mem)) st)
+        ((and (eq tag 's-load-global-vec) (fx= (length s) 6))
+         (let ((st1 (scan-expr st (nth 4 s))))
+           (bank-thread st1
+             (bankstate-with-intervals (forget-locals (bankstate-intervals st1) (nth 5 s)))
+             (bankstate-with-lanes (forget-locals (bankstate-lanes st1) (nth 5 s))))))
+        ((and (eq tag 's-store-global-vec) (fx= (length s) 6))
+         (scan-exprs (scan-expr st (nth 4 s)) (nth 5 s)))
         ((and (eq tag 's-e2m1-decode4) (fx= (length s) 6))
          (let ((st1 (scan-expr st (nth 5 s))) (ds (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s))))
            (bank-thread st1
@@ -1469,7 +1480,7 @@
         (cons vs t)
         (let ((tag (car e)))
           (cond
-            ((or (eq tag 'e-lit) (eq tag 'e-slice-len)) acc)
+            ((or (eq tag 'e-lit) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) acc)
             ((eq tag 'e-coord) (if (unif-coord-p (nth 2 e)) acc (cons vs t)))
             ((eq tag 'e-var)
              (let ((id (get-or env (nth 2 e) nil)))
@@ -1517,6 +1528,8 @@
           ((and (eq tag 's-mma-sync) (fx= n 12) (plist-p (nth 9 s)))
            (unif-walk (cdr ss) env ctx (unif-taint-names g (nth 9 s) env)))
           ((and (eq tag 's-ldmatrix) (fx= n 6) (plist-p (nth 5 s)))
+           (unif-walk (cdr ss) env ctx (unif-taint-names g (nth 5 s) env)))
+          ((and (eq tag 's-load-global-vec) (fx= n 6) (plist-p (nth 5 s)))
            (unif-walk (cdr ss) env ctx (unif-taint-names g (nth 5 s) env)))
           ((and (eq tag 's-e2m1-decode4) (fx= n 6))
            (unif-walk (cdr ss) env ctx (unif-taint-names g (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)) env)))
@@ -1661,7 +1674,7 @@
   (def- expr-affine-p ((e any)) -> bool
     (if (eq (gir-expr-kids e) 'unknown) nil
       (let ((tag (car e)))
-        (cond ((member tag '(e-lit e-var e-slice-len)) t)
+        (cond ((member tag '(e-lit e-var e-slice-len e-slice-aligned)) t)
               ((eq tag 'e-coord) (not (member (nth 2 e) '(lane-id warp-id))))
               ((eq tag 'e-unop) (and (eq (nth 2 e) 'neg) (expr-affine-p (nth 3 e))))
               ((eq tag 'e-cast) (and (ir/int-ty-p (nth 1 e)) (ir/int-ty-p (nth 2 e)) (expr-affine-p (nth 3 e))))
@@ -1727,6 +1740,8 @@
                    ((and (eq tag 's-cp-async-v2) (fx= n 7)) (cls-access g (nth 4 s) (list (nth 4 s) (nth 6 s)) ctx))
                    ((and (eq tag 's-st-mem) (fx= n 7)) (cls-access g nil (list (nth 5 s) (nth 6 s)) ctx))
                    ((and (member tag '(s-store-global s-atomic-add-void)) (fx= n 5)) (cls-access g nil (list (nth 3 s) (nth 4 s)) ctx))
+                   ((and (eq tag 's-load-global-vec) (fx= n 6)) (cls-assign g (nth 5 s) (list (nth 4 s)) ctx t))
+                   ((and (eq tag 's-store-global-vec) (fx= n 6)) (cls-access g nil (cons (nth 4 s) (nth 5 s)) ctx))
                    ((and (eq tag 's-if) (fx= n 5))
                     (let ((cg (cls-cond g (nth 1 s) ctx nil))) (cls-walk (nth 3 s) (car cg) (cls-walk (nth 2 s) (car cg) (cdr cg)))))
                    ((and (eq tag 's-while) (fx= n 4)) (let ((cg (cls-cond g (nth 1 s) ctx t))) (cls-walk (nth 2 s) (car cg) (cdr cg))))
