@@ -340,6 +340,13 @@
          (cons '("rt_w2p_sym_drain_find" . "rt_lib_stop_threads_nopar") a3e))))
     (t a3e)))
 
+;; Prepend compact `-O0` minor/major/sbin GC scanner aliases onto standalone ELF alias list `alts` so `-O0` builds avoid
+;; linking the large unrolled Cheney scanners while `-O1`, `-Os`, and `-O2` retain full GC throughput.
+(def xa-air-rt-o0-gc-diet-alts (alts)
+  (cons '("rt_w1s_gc_scan_minor_loop" . "rt_w1s_gc_scan_minor_loop_diet")
+    (cons '("rt_w1s_gc_scan_major_loop" . "rt_w1s_gc_scan_major_loop_diet")
+      (cons '("rt_w1s_gc_scan_major_loop_sbin" . "rt_w1s_gc_scan_major_loop_sbin_diet") alts))))
+
 ;; Build the compact standalone ELF alias list with full module/export/profile context (`u-all` = user+bclo+init refs).
 (def xa-air-rt-compact-elf-alts-ext (u-refs u-all extra-roots daemon-p cmod cli-main-p all-zero-p has-repl-p)
   (let* ((u-both (xa-append-fast u-refs u-all))
@@ -363,7 +370,12 @@
                       (cons '("rt_w1n_fmt_u64_d8" . "rt_w1n_fmt_u64_long_diet")
                         (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") a0b)))))))
          (a1 (if par-p
-               a0
+               (let* ((a1a (if (or (xa-air-rt-refs-use-acr-p u-both) (xa-air-rt-refs-use-acr-p extra-roots))
+                             a0
+                             (cons '("rt_w1s_acr_arena_unspill" . "rt_lib_stop_threads_nopar") a0))))
+                 (if (or (xa-air-rt-refs-use-wire-p u-both) (xa-air-rt-refs-use-wire-p extra-roots))
+                   a1a
+                   (cons '("rt_w2p_msg_free_sbins" . "rt_lib_stop_threads_nopar") a1a)))
                (xa-append-fast
                  '(("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar")
                    ("rt_w1s_acr_arena_unspill" . "rt_lib_stop_threads_nopar")
@@ -738,6 +750,30 @@
     ((null refs) nil)
     ((xa-air-rt-ref-uses-par-p (car refs)) t)
     (t (xa-air-rt-refs-use-par-p (cdr refs)))))
+
+;; True when any symbol in `refs` references the ACR green-actor runtime (`rt_acr_*`, the sole writer of `TC+122880`).
+(def- xa-air-rt-refs-use-acr-p (refs)
+  (cond
+    ((null refs) nil)
+    ((and (stringp (car refs)) (string-eq-at (car refs) 0 "rt_acr_")) t)
+    (t (xa-air-rt-refs-use-acr-p (cdr refs)))))
+
+;; True when a runtime symbol can encode wire messages (setting `msg+16` bit 60, the sole guard for `rt_w2p_msg_free_sbins`).
+(def- xa-air-rt-ref-uses-wire-p (nm)
+  (and (stringp nm)
+       (or (string-eq-at nm 0 "rt_b_spawn") (string-eq-at nm 0 "rt_b_send") (string-eq-at nm 0 "rt_b_recv")
+           (string-eq-at nm 0 "rt_b_monitor") (string-eq-at nm 0 "rt_b_node_") (string-eq-at nm 0 "rt_b_xheap")
+           (string-eq-at nm 0 "rt_clo_spawn") (string-eq-at nm 0 "rt_clo_send") (string-eq-at nm 0 "rt_clo_recv")
+           (string-eq-at nm 0 "rt_clo_monitor") (string-eq-at nm 0 "rt_clo_node_") (string-eq-at nm 0 "rt_clo_xheap")
+           (string-eq-at nm 0 "rt_wire_") (string-eq-at nm 0 "rt_w2p_encode") (string-eq-at nm 0 "rt_xheap_")
+           (string-eq-at nm 0 "rt_acr_"))))
+
+;; True when any symbol in `refs` can produce a wire-encoded message (`msg+16` bit 60).
+(def- xa-air-rt-refs-use-wire-p (refs)
+  (cond
+    ((null refs) nil)
+    ((xa-air-rt-ref-uses-wire-p (car refs)) t)
+    (t (xa-air-rt-refs-use-wire-p (cdr refs)))))
 
 ;; True when any `(orig . alt)` edge in `alts` targets routine `tgt`.
 (def xa-air-rt-alts-has-target-p (alts tgt)
