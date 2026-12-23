@@ -21,6 +21,26 @@
 ;;;       not covered by any PT_LOAD with matching vaddr & memsz), PT_DYNAMIC (dup), or duplicate PT_GNU_STACK
 ;;;  -13  malformed SHDR (shdr[0] non-zero type/flags/offset/size, non-SHT_NOBITS OOB, non-pow2 addralign > 1,
 ;;;       sh_addr % sh_addralign != 0, or u64 >= 2^60)
+;;; Kernel-image profile `elf64-validate-kernel-image` (separate root; all u64 fields as 32-bit (hi, lo) limbs,
+;;; little-endian ET_EXEC x86-64/AArch64, returns n on success; like real kernel and stage-1 loaders it checks
+;;; only PT_LOAD headers and ignores every other p_type such as PT_NOTE or PT_GNU_STACK):
+;;;   -1  bad args / OOB span            -2  truncated or invalid LE ELF64 ident
+;;;   -3  e_type != ET_EXEC, e_machine not {62,183}, or e_version != 1
+;;;   -4  e_ehsize != 64, e_phentsize != 56, or e_phnum not in [1..64]
+;;;   -5  PHDR table OOB (e_phoff >= 2^32, < 64, or e_phoff + e_phnum*56 > n)
+;;;   -6  PT_LOAD p_memsz == 0 or p_filesz > p_memsz
+;;;   -7  PT_LOAD file range [p_offset, p_offset + p_filesz) outside the n-byte image
+;;;   -8  PT_LOAD p_align not a power of 2 in [2^12..2^31], p_offset % p_align != p_vaddr % p_align,
+;;;       or p_paddr % 4096 != p_vaddr % 4096
+;;;   -9  PT_LOAD PF_W|PF_X or p_flags > 7
+;;;  -10  PT_LOAD page-rounded VA span wraps past 2^64
+;;;  -11  PT_LOAD VA span outside one canonical 48-bit half ([4096, low-max] or [high-min, 2^64))
+;;;  -12  PT_LOAD page-rounded PA span wraps past 2^64
+;;;  -13  PT_LOAD PA span outside the low physical range [4096, low-max]
+;;;  -14  two PT_LOAD segments share a 4 KiB virtual page
+;;;  -15  two PT_LOAD segments share a 4 KiB physical (p_paddr) page
+;;;  -16  e_entry not inside [p_vaddr, p_vaddr + p_filesz) of a PF_R|PF_X PT_LOAD (p_flags == 5)
+;;;   (low-max = 2^47 - 1, high-min = 0xffff800000000000 on x86-64; 2^48 - 1 and 0xffff000000000000 on AArch64.)
 ;;; Flags (strictly 0..31):
 ;;;   1=FLAG-ALLOW-WX, 2=FLAG-ALLOW-ET-REL, 4=FLAG-USER-VA, 8=FLAG-BIG-ENDIAN, 16=FLAG-REQUIRE-GNU-STACK.
 ;;; Meta `!i64-vec` layout (length 14):
@@ -38,7 +58,7 @@
           elf64-encode-ehdr-check elf64-encode-ehdr-into
           elf64-encode-phdr-check elf64-encode-phdr-into
           elf64-encode-minimal-exec-size elf64-encode-minimal-exec-check
-          elf64-encode-minimal-exec-into)
+          elf64-encode-minimal-exec-into elf64-validate-kernel-image)
 
   ;; ==========================================================================
   ;; 1. Overflow-Free Span, Safe Access, Flags, Bitmask & 14-Slot Metadata
@@ -796,4 +816,200 @@
                                                      total total 4096 flags d0 (+ dst-off 64)))
                ((d2 !u8-vec) (elf64-encode-phdr-into 1685382481 6 0 0 0
                                                      0 0 16 flags d1 (+ dst-off 120))))
-          (copy-u8 code code-pos d2 (+ dst-off 176) code-len))))))
+          (copy-u8 code code-pos d2 (+ dst-off 176) code-len)))))
+
+  ;; ==========================================================================
+  ;; 6. Kernel Image Profile on 32-Bit (hi, lo) Limbs (`elf64-validate-kernel-image`)
+  ;; ==========================================================================
+
+  ;; Little-endian u32 at byte `fo` of program header `i` in the PHDR table at `base`.
+  (def- kimg-u32 ((buf &u8-vec) (base i64) (i i64) (fo i64)) -> i64
+    (read-u32 buf (+ (+ base (* i 56)) fo) nil))
+
+  ;; 4 KiB page index `floor((hi * 2^32 + lo) / 4096)` of a limb pair (below `2^52`, fixnum-safe).
+  (def- kimg-page ((hi i64) (lo i64)) -> i64
+    (+ (* hi 1048576) (/ lo 4096)))
+
+  ;; Last 4 KiB page index `floor((a + m - 1) / 4096)` of span `[a, a + m)` on limb pairs (below `2^54`).
+  (def- kimg-last-page ((ahi i64) (alo i64) (mhi i64) (mlo i64)) -> i64
+    (- (+ (* (+ ahi mhi) 1048576) (/ (+ (+ alo mlo) 4095) 4096)) 1))
+
+  ;; Limb-pair order `a <= b` (lexicographic on `(hi, lo)`).
+  (def- kimg-le? ((ahi i64) (alo i64) (bhi i64) (blo i64)) -> bool
+    (or (< ahi bhi) (and (= ahi bhi) (<= alo blo))))
+
+  ;; File range `[o, o + f)` lies inside the `n`-byte image; the low-limb carry is folded into `shi` first,
+  ;; so `shi * 2^32 + slo mod 2^32` is formed only when it is below `2^60` (every intermediate is a fixnum).
+  (def- kimg-file-in? ((n i64) (ohi i64) (olo i64) (fhi i64) (flo i64)) -> bool
+    (let* ((slo (+ olo flo))
+           (shi (+ (+ ohi fhi) (/ slo 4294967296))))
+      (and (< shi 268435456) (<= (+ (* shi 4294967296) (mod slo 4294967296)) n))))
+
+  ;; `v <= e < v + f` on limb pairs via the borrow-normalized difference `e - v` compared with `f`.
+  (def- kimg-in-span? ((ehi i64) (elo i64) (vhi i64) (vlo i64) (fhi i64) (flo i64)) -> bool
+    (let* ((dlo (- elo vlo))
+           (dhi (if (< dlo 0) (- (- ehi vhi) 1) (- ehi vhi)))
+           (nlo (if (< dlo 0) (+ dlo 4294967296) dlo)))
+      (and (>= dhi 0) (or (< dhi fhi) (and (= dhi fhi) (< nlo flo))))))
+
+  ;; Last page of the canonical low VA half and low PA range (x86-64 `2^47 - 1`, AArch64 TTBR0 `2^48 - 1`).
+  (def- kimg-low-max-page ((mach i64)) -> i64
+    (if (= mach 62) 34359738367 68719476735))
+
+  ;; First page of the canonical high VA half (x86-64 `0xffff800000000000`, AArch64 TTBR1 `0xffff000000000000`).
+  (def- kimg-high-min-page ((mach i64)) -> i64
+    (if (= mach 62) 4503565267632128 4503530907893760))
+
+  ;; Last 4 KiB page of the 64-bit address space (`2^52 - 1`); a larger last page wraps past `2^64`.
+  (def- kimg-max-page () -> i64 4503599627370495)
+
+  ;; Kernel profile machines: x86-64 (`EM_X86_64 = 62`) or AArch64 (`EM_AARCH64 = 183`).
+  (def- kimg-machine-ok? ((mach i64)) -> bool
+    (or (= mach 62) (= mach 183)))
+
+  ;; PT_LOAD sizes, file range, alignment, and W^X flags (`0`, or exact `-6..-9`). `p_align = 2^k` with
+  ;; `12 <= k <= 31` divides `2^32`, so the low limbs decide `p_offset % p_align == p_vaddr % p_align` (which
+  ;; implies the 4 KiB congruence), and `p_paddr % 4096 == p_vaddr % 4096` keeps VA and PA page offsets equal.
+  (def- kimg-load-file-rc ((n i64) (pf i64) (ohi i64) (olo i64) (vlo i64) (plo i64) (fhi i64) (flo i64)
+                           (mhi i64) (mlo i64) (ahi i64) (alo i64)) -> i64
+    (cond
+      ((or (and (= mhi 0) (= mlo 0)) (not (kimg-le? fhi flo mhi mlo))) -6)
+      ((not (kimg-file-in? n ohi olo fhi flo)) -7)
+      ((or (not (= ahi 0)) (< alo 4096) (not (elf64-pow2? alo))
+           (not (= (mod olo alo) (mod vlo alo)))
+           (not (= (mod plo 4096) (mod vlo 4096))))
+       -8)
+      ((or (> pf 7) (and (bit-set? pf 2) (bit-set? pf 1))) -9)
+      (t 0)))
+
+  ;; PT_LOAD page-rounded VA/PA spans: no 64-bit wrap, one canonical VA half, low PA range (`0`, or `-10..-13`).
+  (def- kimg-load-span-rc ((mach i64) (vs i64) (vl i64) (ps i64) (pl i64)) -> i64
+    (cond
+      ((> vl (kimg-max-page)) -10)
+      ((not (or (and (>= vs 1) (<= vl (kimg-low-max-page mach))) (>= vs (kimg-high-min-page mach)))) -11)
+      ((> pl (kimg-max-page)) -12)
+      ((or (< ps 1) (> pl (kimg-low-max-page mach))) -13)
+      (t 0)))
+
+  ;; Pairwise PT_LOAD page check: shared VA page `-14`, shared PA page `-15`, else `0`.
+  (def- kimg-pair-rc ((vs1 i64) (vl1 i64) (ps1 i64) (pl1 i64)
+                      (vs2 i64) (vl2 i64) (ps2 i64) (pl2 i64)) -> i64
+    (cond
+      ((and (<= vs1 vl2) (<= vs2 vl1)) -14)
+      ((and (<= ps1 pl2) (<= ps2 pl1)) -15)
+      (t 0)))
+
+  ;; First virtual page of PHDR `i`.
+  (def- kimg-seg-vs ((buf &u8-vec) (base i64) (i i64)) -> i64
+    (kimg-page (kimg-u32 buf base i 20) (kimg-u32 buf base i 16)))
+
+  ;; Last virtual page of PHDR `i` (`[p_vaddr, p_vaddr + p_memsz)`).
+  (def- kimg-seg-vl ((buf &u8-vec) (base i64) (i i64)) -> i64
+    (kimg-last-page (kimg-u32 buf base i 20) (kimg-u32 buf base i 16)
+                    (kimg-u32 buf base i 44) (kimg-u32 buf base i 40)))
+
+  ;; First physical page of PHDR `i`.
+  (def- kimg-seg-ps ((buf &u8-vec) (base i64) (i i64)) -> i64
+    (kimg-page (kimg-u32 buf base i 28) (kimg-u32 buf base i 24)))
+
+  ;; Last physical page of PHDR `i` (`[p_paddr, p_paddr + p_memsz)`).
+  (def- kimg-seg-pl ((buf &u8-vec) (base i64) (i i64)) -> i64
+    (kimg-last-page (kimg-u32 buf base i 28) (kimg-u32 buf base i 24)
+                    (kimg-u32 buf base i 44) (kimg-u32 buf base i 40)))
+
+  ;; Compare pages `(vs, vl, ps, pl)` against every PT_LOAD among PHDRs `j..j+rem-1` (O(rem), zero-alloc;
+  ;; the whole-image O(P^2) pair check is exempt under the Big-O rule because `P <= 64`).
+  (def- kimg-pair-scan ((buf &u8-vec) (base i64) (j i64) (vs i64) (vl i64) (ps i64) (pl i64)
+                        (rem i64)) -> i64
+    ;; `rem >= 0` always holds at every call; the contract only hands Lean its termination measure.
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) 0)
+      ((not (= (kimg-u32 buf base j 0) 1)) (kimg-pair-scan buf base (+ j 1) vs vl ps pl (- rem 1)))
+      (t
+       (let ((rc (kimg-pair-rc (kimg-seg-vs buf base j) (kimg-seg-vl buf base j)
+                               (kimg-seg-ps buf base j) (kimg-seg-pl buf base j) vs vl ps pl)))
+         (if (< rc 0) rc (kimg-pair-scan buf base (+ j 1) vs vl ps pl (- rem 1)))))))
+
+  ;; Validate PHDR `i` (`0` unless PT_LOAD), then its page disjointness against PHDRs `0..i-1`.
+  (def- kimg-phdr-rc ((buf &u8-vec) (base i64) (n i64) (mach i64) (i i64)) -> i64
+    (if (not (= (kimg-u32 buf base i 0) 1))
+      0
+      (let ((frc (kimg-load-file-rc n (kimg-u32 buf base i 4) (kimg-u32 buf base i 12)
+                                    (kimg-u32 buf base i 8) (kimg-u32 buf base i 16) (kimg-u32 buf base i 24)
+                                    (kimg-u32 buf base i 36) (kimg-u32 buf base i 32)
+                                    (kimg-u32 buf base i 44) (kimg-u32 buf base i 40)
+                                    (kimg-u32 buf base i 52) (kimg-u32 buf base i 48))))
+        (if (< frc 0)
+          frc
+          (let ((src (kimg-load-span-rc mach (kimg-seg-vs buf base i) (kimg-seg-vl buf base i)
+                                        (kimg-seg-ps buf base i) (kimg-seg-pl buf base i))))
+            (cond
+              ((< src 0) src)
+              ((> i 0)
+               (kimg-pair-scan buf base 0 (kimg-seg-vs buf base i) (kimg-seg-vl buf base i)
+                               (kimg-seg-ps buf base i) (kimg-seg-pl buf base i) i))
+              (t 0)))))))
+
+  ;; True iff PHDR `i` is a `PF_R|PF_X` PT_LOAD whose file-backed `[p_vaddr, p_vaddr + p_filesz)` holds `e`
+  ;; (with the W^X check this pins `p_flags == 5`; execute-only `PF_X` text is rejected).
+  (def- kimg-entry-in? ((buf &u8-vec) (base i64) (i i64) (ehi i64) (elo i64)) -> bool
+    (and (= (kimg-u32 buf base i 0) 1)
+         (bit-set? (kimg-u32 buf base i 4) 4)
+         (bit-set? (kimg-u32 buf base i 4) 1)
+         (kimg-in-span? ehi elo (kimg-u32 buf base i 20) (kimg-u32 buf base i 16)
+                        (kimg-u32 buf base i 36) (kimg-u32 buf base i 32))))
+
+  ;; O(P^2) PHDR loop (`P <= 64`): every PT_LOAD valid and pairwise page-disjoint, entry file-backed (`0` or `<0`).
+  (def- kimg-scan ((buf &u8-vec) (base i64) (n i64) (mach i64) (phnum i64) (i i64)
+                   (ehi i64) (elo i64) (eok bool) (rem i64)) -> i64
+    ;; `rem >= 0` always holds at every call; the contract only hands Lean its termination measure.
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i phnum) (if eok 0 -16))
+      ((<= rem 0) -1)
+      (t
+       (let ((rc (kimg-phdr-rc buf base n mach i)))
+         (if (< rc 0)
+           rc
+           (kimg-scan buf base n mach phnum (+ i 1) ehi elo
+                      (or eok (kimg-entry-in? buf base i ehi elo)) (- rem 1)))))))
+
+  ;; Kernel Elf64_Ehdr: LE ident, ET_EXEC, x86-64/AArch64, version 1, 1..64 in-bounds PHDRs (`0`, or `-2..-5`).
+  ;; `e_phnum` and `e_phoff` are read only after `n >= 64`, so no read leaves `buf[pos..pos+n)`.
+  (def- kimg-ehdr-rc ((buf &u8-vec) (pos i64) (n i64)) -> i64
+    (if (or (< n 64) (not (ident-ok? buf pos nil)))
+      -2
+      (let ((phnum (read-u16 buf (+ pos 56) nil))
+            (phoff (read-u32 buf (+ pos 32) nil)))
+        (cond
+          ((or (not (= (read-u16 buf (+ pos 16) nil) 2))
+               (not (kimg-machine-ok? (read-u16 buf (+ pos 18) nil)))
+               (not (= (read-u32 buf (+ pos 20) nil) 1)))
+           -3)
+          ((or (not (= (read-u16 buf (+ pos 52) nil) 64)) (not (= (read-u16 buf (+ pos 54) nil) 56))
+               (< phnum 1) (> phnum 64))
+           -4)
+          ((or (not (= (read-u32 buf (+ pos 36) nil) 0)) (< phoff 64) (> phoff n)
+               (> (* phnum 56) (- n phoff)))
+           -5)
+          (t 0)))))
+
+  ;; Lean-verified kernel ELF64 image profile over `buf[pos..pos+n)` with full u64 addresses as 32-bit
+  ;; (hi, lo) limbs (high-half VAs such as `0xffffffff80000000`); returns `n`, or exact `-1..-16`.
+  (def elf64-validate-kernel-image ((buf &u8-vec) (pos i64) (n i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) pos n))
+      -1
+      (let ((hrc (kimg-ehdr-rc buf pos n)))
+        (if (< hrc 0)
+          hrc
+          (let ((phnum (read-u16 buf (+ pos 56) nil)))
+            ;; `phnum >= 1` already holds after `kimg-ehdr-rc`; the guard hands Lean the `rem >= 0` contract.
+            (if (< phnum 1)
+              -4
+              (let ((rc (kimg-scan buf (+ pos (read-u32 buf (+ pos 32) nil)) n (read-u16 buf (+ pos 18) nil)
+                                   phnum 0 (read-u32 buf (+ pos 28) nil) (read-u32 buf (+ pos 24) nil)
+                                   nil phnum)))
+                (if (< rc 0) rc n)))))))))
