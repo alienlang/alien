@@ -80,7 +80,7 @@ private theorem meta_write_len (mt : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s1
 private theorem meta_fail_len (mt : List Int) (err : Int) :
     aI64VecLenTyped (jpeg_checked_meta_fail_typed mt err) = aI64VecLenTyped mt := by
   unfold jpeg_checked_meta_fail_typed
-  exact meta_write_len mt err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+  exact meta_write_len mt _ _ _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_write_ref (mt : List Int) (hm : 12 ≤ aI64VecLenTyped mt)
     (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 : Int) (i : Int) (hi0 : 0 ≤ i) (hi1 : i < 12) :
@@ -112,7 +112,7 @@ private theorem meta_write_rc (mt : List Int) (hm : 12 ≤ aI64VecLenTyped mt)
 private theorem meta_fail_rc (mt : List Int) (hm : 12 ≤ aI64VecLenTyped mt) (err : Int) :
     jpeg_checked_jpeg_meta_rc_typed (jpeg_checked_meta_fail_typed mt err) = err := by
   unfold jpeg_checked_meta_fail_typed
-  exact meta_write_rc mt hm err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+  exact meta_write_rc mt hm _ _ _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_fail_slots (mt : List Int) (hm : 12 ≤ aI64VecLenTyped mt) (err : Int)
     (i : Int) (hi0 : 1 ≤ i) (hi1 : i < 12) :
@@ -890,7 +890,7 @@ private theorem step_one_marker_post (buf : List Int) (pos end_v flags max_dim m
                     · intro _
                       apply dite_eq_or (Q := Q)
                       · intro _; exact hfail (-6) (by omega) (by omega)
-                      · intro _; exact hfail (-13) (by omega) (by omega)
+                      . intro _; exact hfail _ (by omega) (by omega)
 
 private theorem parse_markers_loop_post (buf : List Int) (pos end_v flags max_dim max_pixels max_dec max_scans max_meta : Int)
     (mt : List Int) (rem : Int) (hrem : rem ≥ 0) (hm : 12 ≤ aI64VecLenTyped mt) (hpos : 0 ≤ pos)
@@ -1002,9 +1002,9 @@ theorem jpeg_meta_cleared_on_every_error_universal
                      else if _h : (!(decide (jpeg_checked_get_u8_typed buf pos = 255))) then true
                      else !(decide (jpeg_checked_get_u8_typed buf (pos + 1) = 216))) = true
     · simp only [hsoi, ↓reduceDIte]
-      refine ⟨meta_fail_len mt (-2), Or.inr ⟨?_, ?_, fun i h1 h2 => meta_fail_slots mt hm (-2) i h1 h2⟩⟩
-      · rw [meta_fail_rc mt hm (-2)]; omega
-      · rw [meta_fail_rc mt hm (-2)]; omega
+      exact And.intro (meta_fail_len mt _)
+        (Or.inr (And.intro (by rw [meta_fail_rc mt hm _]; omega)
+          (And.intro (by rw [meta_fail_rc mt hm _]; omega) (fun i h1 h2 => meta_fail_slots mt hm _ i h1 h2))))
     · simp only [hsoi, Bool.false_eq_true, ↓reduceDIte]
       have hpos_nn : 0 ≤ pos := by
         by_cases hlt : 0 ≤ pos
@@ -1210,11 +1210,11 @@ theorem jpeg_soi_mismatch_and_short_input_rejection_universal
           · simp only [h1, h2, decide_true, decide_false, Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceDIte]
           · simp only [h1, decide_false, Bool.not_false, ↓reduceDIte]
     simp only [hcond, ↓reduceDIte]
-    exact meta_fail_rc mt hm (-2)
+    rw [dite_eq_right Bool.false_ne_true, meta_fail_rc mt hm _]
   · intro hle
     unfold jpeg_checked_jpeg_validate_into_typed
     simp only [show ¬ (aI64VecLenTyped mt < 12) by omega, hpre, ↓reduceDIte, hle]
-    exact meta_fail_rc mt hm (-2)
+    rw [dite_eq_right Bool.false_ne_true, meta_fail_rc mt hm _]
   · intro hlt4
     unfold jpeg_checked_jpeg_validate_into_typed
     simp only [show ¬ (aI64VecLenTyped mt < 12) by omega, hpre, ↓reduceDIte]
@@ -1222,7 +1222,7 @@ theorem jpeg_soi_mismatch_and_short_input_rejection_universal
                      else if _h : (!(decide (jpeg_checked_get_u8_typed buf pos = 255))) then true
                      else !(decide (jpeg_checked_get_u8_typed buf (pos + 1) = 216))) = true
     · simp only [hsoi, ↓reduceDIte]
-      left; exact meta_fail_rc mt hm (-2)
+      left; rw [dite_eq_right Bool.false_ne_true, meta_fail_rc mt hm _]
     · simp only [hsoi, ↓reduceDIte]
       have hlen3 : end_v - (pos + 2) = 1 := by
         by_cases h3 : end_v - (pos + 2) = 1
