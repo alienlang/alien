@@ -81,6 +81,9 @@
                  (sp (find-space-before s pos cut0)) (cut (if (fx> sp pos) sp cut0))
                  (nxt (if (and (fx< cut n) (fx= (byte s cut) 32)) (fx+ cut 1) cut)))
             (wrap-ttf-loop s nxt n avail-w-q4 font-sz-q4 font (cons (sub s pos cut) acc) (fx+ cnt 1) (fx- guard 1)))))))
+  ;; Fast exact Q4 line-height (`fs + fs/3`) avoiding `idiv` for all standard semantic font sizes.
+  (def- line-h-q4 ((fs i64)) -> i64
+    (case fs ((256) 341) ((320) 426) ((384) 512) ((512) 682) ((288) 384) ((224) 298) (else (qadd fs (fx/ fs 3)))))
   ;; Dispatch word-wrapping to fast monospace or TrueType path returning (values lines line-count).
   (def- wrap-text-lines-n ((s str) (avail-w-q4 i64) (font-sz-q4 i64) (font (? ttf/TtfFont))) -> (values (list str) i64)
     (let ((n (len s)))
@@ -88,7 +91,11 @@
                 (cw (if (fx= sz 256) 153 (fx/ (fx* sz 6) 10))))
            (if (or (fx<= avail-w-q4 0) (fx<= (fx* n cw) avail-w-q4)) (values (list s) 1)
              (let* ((char-w (if (fx> cw 16) cw 16))
-                    (est (qmax 1 (fx/ avail-w-q4 char-w)))) (wrap-mono-fast s n est)))))
+                    (q (if (and (fx= char-w 153) (fx<= avail-w-q4 863225))
+                         (fxshr (fx* avail-w-q4 7186358833) 40)
+                         (fx/ avail-w-q4 char-w)))
+                    (est (if (fx> q 1) q 1)))
+               (wrap-mono-fast s n est)))))
         (t (wrap-ttf-loop s 0 n avail-w-q4 font-sz-q4 font nil 0 256)))))
   ;; Dispatch word-wrapping to fast monospace or TrueType path.
   (def- wrap-text-lines ((s str) (avail-w-q4 i64) (font-sz-q4 i64) (font (? ttf/TtfFont))) -> (list str)
@@ -280,7 +287,7 @@
   (def- layout-flow-step ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (bx i64) (by i64) (box-w i64)
                           (cx i64) (cy i64) (cw i64) (pt i64) (pb i64) (mb i64) (nid i64)) -> LayStep
     (let* ((cs (ast/amlnode-children nd)) (fs (effective-font-size-q4 k st))
-           (line-h (if (fx= fs 256) 341 (qadd fs (fx/ fs 3)))) (txt (ast/amlnode-text nd))
+           (line-h (line-h-q4 fs)) (txt (ast/amlnode-text nd))
            (link-url (if (fx= k (ast/NK-LINK)) txt "")) (aid (ast/amlnode-action-id nd)) (h0 (ast/computedstyle-h-q4 st)))
       (if (null cs) (let* ((auto-h (qadd pt pb)) (final-h (if (fx>= h0 0) h0 (qmax line-h auto-h))))
           (LayLeaf (make-layoutbox nid k (make-rectq4 bx by box-w final-h) st txt nil aid link-url nil (qadd final-h mb))
@@ -305,7 +312,7 @@
   (def- text-leaf-box ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (font (? ttf/TtfFont))
                        (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> LayoutBox
     (let* ((fs (let ((f (ast/computedstyle-font-size-q4 st))) (if (fx<= f 0) 256 f)))
-           (line-h (if (fx= fs 256) 341 (qadd fs (fx/ fs 3)))) (disp (ast/amlnode-text nd)))
+           (line-h (line-h-q4 fs)) (disp (ast/amlnode-text nd)))
       (bind (lines nl) (wrap-text-lines-n disp avail-w fs font)
         (let ((final-h (if (fx<= nl 1) line-h (fx* nl line-h))))
           (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st disp lines (ast/amlnode-action-id nd) "" nil final-h)))))
@@ -322,7 +329,7 @@
                           (not (fx= (fxand (lctx-pmask lc) (fxshl 1 csid)) 0))
                           (fx= (fxand (ast/amlnode-flags c) (ast/NFLAG-MEDIA-COND)) 0)) (let* ((ss (lctx-styles lc))
                           (st (vec-ref ss sid))
-                          (fs (effective-font-size-q4 k st)) (line-h (if (fx= fs 256) 341 (qadd fs (fx/ fs 3))))
+                          (fs (effective-font-size-q4 k st)) (line-h (line-h-q4 fs))
                           (cst (vec-ref ss csid))
                           (cfs (let ((f (ast/computedstyle-font-size-q4 cst))) (if (fx<= f 0) 256 f)))
                           (disp (ast/amlnode-text c)) (dn (len disp)) (font (lctx-font lc)))
@@ -332,7 +339,7 @@
                               (txt (ast/amlnode-text nd)))
                          (values (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st txt nil
                                    (ast/amlnode-action-id nd) (if (fx= k (ast/NK-LINK)) txt "") (list b1) final-h) (fx+ nid 2)))
-                       (let ((cline-h (if (fx= cfs 256) 341 (qadd cfs (fx/ cfs 3)))))
+                       (let ((cline-h (line-h-q4 cfs)))
                          (bind (lines nl) (wrap-text-lines-n disp avail-w cfs font)
                            (let* ((bh (if (fx<= nl 1) cline-h (fx* nl cline-h)))
                                   (b1 (make-layoutbox (fx+ nid 1) (ast/NK-TEXT) (make-rectq4 x0 y0 avail-w bh) cst disp lines
@@ -363,7 +370,7 @@
         (let* ((st (vec-ref (lctx-styles lc) sid)) (cs (ast/amlnode-children nd))
                (pl (ast/computedstyle-pad-l-q4 st)) (pr (ast/computedstyle-pad-r-q4 st))
                (pt (ast/computedstyle-pad-t-q4 st)) (pb (ast/computedstyle-pad-b-q4 st)) (fs (effective-font-size-q4 k st))
-               (line-h (if (fx= fs 256) 341 (qadd fs (fx/ fs 3)))) (txt (ast/amlnode-text nd))
+               (line-h (line-h-q4 fs)) (txt (ast/amlnode-text nd))
                (aid (ast/amlnode-action-id nd))) (cond
             ((null cs)
              (let* ((h0 (ast/computedstyle-h-q4 st)) (fh (if (fx>= h0 0) h0 (qmax line-h (qadd pt pb)))))
@@ -410,7 +417,7 @@
   (def- layout-plain-container-step ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (lc LCtx)
                                      (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> LayStep
     (let* ((c (car (ast/amlnode-children nd))) (csid (ast/amlnode-style-id c)) (fs (effective-font-size-q4 k st))
-           (line-h (if (fx= fs 256) 341 (qadd fs (fx/ fs 3)))) (txt (ast/amlnode-text nd))
+           (line-h (line-h-q4 fs)) (txt (ast/amlnode-text nd))
            (aid (ast/amlnode-action-id nd)) (link-url (if (fx= k (ast/NK-LINK)) txt "")))
       (if (and (fx= (ast/amlnode-kind c) (ast/NK-TEXT)) (fx>= csid 0) (fx< csid 60)
                (not (fx= (fxand (lctx-pmask lc) (fxshl 1 csid)) 0))
@@ -443,7 +450,7 @@
                (pb (ast/computedstyle-pad-b-q4 st)) (cs (ast/amlnode-children nd))) (if (null cs)
              (layout-flow-step nd k st x0 y0 avail-w (qadd x0 pl) (qadd y0 pt)
                (qmax 0 (qsub avail-w (qadd pl pr))) pt pb 0 nid) (let* ((fs (effective-font-size-q4 k st))
-                    (line-h (if (fx= fs 256) 341 (qadd fs (fx/ fs 3)))) (txt (ast/amlnode-text nd)))
+                    (line-h (line-h-q4 fs)) (txt (ast/amlnode-text nd)))
                (zmask-flow-fast cs nid k st lc x0 y0 avail-w (qadd x0 pl) (qadd y0 pt)
                  (qmax 0 (qsub avail-w (qadd pl pr))) (ast/computedstyle-gap-q4 st) pb line-h txt
                  (ast/amlnode-action-id nd) (if (fx= k (ast/NK-LINK)) txt "") nil (fx+ nid 1))))))

@@ -64,17 +64,25 @@
           (or (fx< (distance (fxxor expected (metadata m n rot 0 17 t 0)) 0) 4)
               (fx< (distance (fxxor expected (metadata m n rot 1 17 t 0)) 0) 4)))))
 
-  ;; Gathers one complete systematic block using the encoder's shared column map (out param 0 for PWF).
-  (def- gather ((out !u8-vec) (lay q/QrLayout) (s str) (b i64) (d i64) (n i64) (i i64)) -> str
-    (if (fx= i n) (bytes-from-tvec out 0 n)
-      (let ((p (if (fx< i d) (q/qr-data-slot lay b i) (q/qr-ecc-slot lay b (fx- i d)))))
-        (gather (u8-vec-set out i (byte s p)) lay s b d n (fx+ i 1)))))
+  ;; Strided zero-multiply byte copy from interleaved wire stream s[slot + k*step] into out[i .. end).
+  (def- gather-stride ((out !u8-vec) (s str) (slot i64) (step i64) (i i64) (end i64)) -> !u8-vec
+    (if (fx>= i end) out
+      (gather-stride (u8-vec-set out i (byte s slot)) s (fx+ slot step) step (fx+ i 1) end)))
+
+  ;; Gathers one complete systematic block using zero-multiply strided loops (out param 0 for PWF).
+  (def- gather ((out !u8-vec) (lay q/QrLayout) (s str) (b i64) (d i64) (n i64)) -> str
+    (let* ((nb (q/qrlayout-blocks lay)) (sh (q/qrlayout-short lay))
+           ((o1 !u8-vec) (gather-stride out s b nb 0 sh))
+           ((o2 !u8-vec) (if (fx> d sh)
+                           (u8-vec-set o1 sh (byte s (fx+ (fx* sh nb) (fx- b (q/qrlayout-small lay))))) o1))
+           ((o3 !u8-vec) (gather-stride o2 s (fx+ (q/qrlayout-data lay) b) nb d n)))
+      (bytes-from-tvec o3 0 n)))
 
   ;; Decodes each block and concatenates its corrected data in original order.
   (def- blocks ((lay q/QrLayout) (codec rs/RsCodec) (s str) (b i64) (o !strbuf) (erasures i64-vec)) -> (res/Result str str)
     (if (fx= b (q/qrlayout-blocks lay)) (res/Ok (strbuf-to-str o))
       (let* ((d (q/qr-block-data lay b)) (n (fx+ d (q/qrlayout-ecc lay)))
-             (w (gather (u8-vec-make n 0) lay s b d n 0)))
+             (w (gather (u8-vec-make n 0) lay s b d n)))
         (match (rs/rs-decode-with codec w erasures)
           ((res/Err e) (res/Err e))
           ((res/Ok data) (blocks lay codec s (fx+ b 1) (strbuf-push-str! o data) erasures))))))
@@ -116,21 +124,22 @@
            ((res/Ok value) (res/Ok value))
            ((res/Err e) (orientations m n (fx+ r 1) v budget e))))))
 
-  ;; Validates all caller-owned module bytes (4-byte unrolled OR check) before applying arithmetic to them.
-  (def- binary? ((m u8-vec) (p i64)) -> bool
-    (let ((n (len m)))
-      (cond
-        ((fx<= (fx+ p 4) n)
-         (let ((u (fxor (fxor (u8-vec-ref m p) (u8-vec-ref m (fx+ p 1)))
-                        (fxor (u8-vec-ref m (fx+ p 2)) (u8-vec-ref m (fx+ p 3))))))
-           (and (fx<= u 1) (binary? m (fx+ p 4)))))
-        ((fx= p n) t)
-        (t (and (fx<= (u8-vec-ref m p) 1) (binary? m (fx+ p 1)))))))
+  ;; Validates all caller-owned module bytes (16B/4B SWAR u32 word check) before applying arithmetic to them.
+  (def- binary? ((m u8-vec) (p i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ p 16) n)
+       (let ((u (fxor (fxor (u8-vec-u32-at m p) (u8-vec-u32-at m (fx+ p 4)))
+                      (fxor (u8-vec-u32-at m (fx+ p 8)) (u8-vec-u32-at m (fx+ p 12))))))
+         (and (fx= (fxand u 4278124286) 0) (binary? m (fx+ p 16) n))))
+      ((fx<= (fx+ p 4) n)
+       (and (fx= (fxand (u8-vec-u32-at m p) 4278124286) 0) (binary? m (fx+ p 4) n)))
+      ((fx= p n) t)
+      (t (and (fx<= (u8-vec-ref m p) 1) (binary? m (fx+ p 1) n)))))
 
   ;; Decodes exact payload bytes from one of four rotations of a bounded square binary matrix.
   (def qr-decode-matrix-opts ((n int) (m u8-vec) (lim q/QrLimits)) -> (res/Result str str)
     (if (and (fixnump n) (fx>= n 21) (fx<= n 177) (fx= (fxand n 3) 1) (fx= (fx* n n) (len m))
-             (fx<= (len m) (q/qrlimits-modules lim)) (binary? m 0))
+             (fx<= (len m) (q/qrlimits-modules lim)) (binary? m 0 (len m)))
       (orientations m n 0 (fxshr (fx- n 17) 2) (q/qrlimits-bytes lim) "qr: finder patterns not detected")
       (res/Err "qr: invalid matrix dimensions, limit, or module value")))
 
