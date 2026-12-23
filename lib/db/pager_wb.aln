@@ -158,12 +158,18 @@
          (fx= (bytes-u32-at s 56) (page-crc s))
          (= (bytes-i64-at s 8) pid)))
 
-  ;; True when the n words of s from byte o are all 61-bit fixnums: checked on a replayed WAL record before any of its
-  ;; words is used, since bytes-i64-at returns any other word as a BigInt every fx operator rejects.
+  ;; True when the n words of s from byte o are all 61-bit fixnums: 4-word batch bitwise range check (zero BigInt
+  ;; boxing, 4x fewer loop iterations during WAL replay and pager-mmap-attach sweeps).
   (def words-fix-p ((s str) (o i64) (n i64)) -> bool
     (cond
+      ((fx>= n 4)
+       (let* ((u0 (bytes-u64-at s o)) (u1 (bytes-u64-at s (fx+ o 8)))
+              (u2 (bytes-u64-at s (fx+ o 16))) (u3 (bytes-u64-at s (fx+ o 24)))
+              (a0 (u64-or (u64+ u0 1152921504606846976) (u64+ u1 1152921504606846976)))
+              (a1 (u64-or (u64+ u2 1152921504606846976) (u64+ u3 1152921504606846976))))
+         (if (u64= (u64-shr (u64-or a0 a1) 61) 0) (words-fix-p s (fx+ o 32) (fx- n 4)) nil)))
       ((fx<= n 0) t)
-      ((fixnump (bytes-i64-at s o)) (words-fix-p s (fx+ o 8) (fx- n 1)))
+      ((u64= (u64-shr (u64+ (bytes-u64-at s o) 1152921504606846976) 61) 0) (words-fix-p s (fx+ o 8) (fx- n 1)))
       (t nil)))
 
   ;; A 4096-byte meta page image for slot pid with per-file generation gen (word 10, bytes 80..87): one zeroed u8-vec
@@ -567,29 +573,32 @@
   ;; Sealed page images of db.pager frames
   ;; ---------------------------------------------------------------------------
 
-  ;; Copy live entry words [i, hi) from frame base b into pre-zeroed 512-word scratch tmp (2-arm 4-word unrolled counted
-  ;; loop keeps -O2 BCE/PWF hoisting active with zero macro code bloat).
-  (def- copy-live-loop ((tmp !i64-vec) (st &i64-vec) (b i64) (i i64) (hi i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ i 4) hi)
-       (let ((bi (fx+ b i)))
-         (copy-live-loop
-           (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set tmp i (i64-vec-ref st bi))
-                                                 (fx+ i 1) (i64-vec-ref st (fx+ bi 1)))
-                                     (fx+ i 2) (i64-vec-ref st (fx+ bi 2)))
-                        (fx+ i 3) (i64-vec-ref st (fx+ bi 3)))
-           st b (fx+ i 4) hi)))
-      ((fx< i hi) (copy-live-loop (i64-vec-set tmp i (i64-vec-ref st (fx+ b i))) st b (fx+ i 1) hi))
-      (t tmp)))
+  ;; Copy live entry words [i, hi) from frame base b into pre-zeroed 512-word scratch tmp (single-latch 4-word loop + tail).
+  (def- copy-live-4 ((tmp !i64-vec) (st &i64-vec) (b i64) (i i64) (lim i64)) -> !i64-vec
+    (if (fx<= i lim)
+      (let ((bi (fx+ b i)))
+        (copy-live-4
+          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set tmp i (i64-vec-ref st bi))
+                                                (fx+ i 1) (i64-vec-ref st (fx+ bi 1)))
+                                    (fx+ i 2) (i64-vec-ref st (fx+ bi 2)))
+                       (fx+ i 3) (i64-vec-ref st (fx+ bi 3)))
+          st b (fx+ i 4) lim))
+      tmp))
+
+  ;; Copy 0..3 trailing live words [i, hi) from frame base b into tmp.
+  (def- copy-live-1 ((tmp !i64-vec) (st &i64-vec) (b i64) (i i64) (hi i64)) -> !i64-vec
+    (if (fx< i hi) (copy-live-1 (i64-vec-set tmp i (i64-vec-ref st (fx+ b i))) st b (fx+ i 1) hi) tmp))
 
   ;; Serialize the frame page whose words start at state index b as a sealed APG1 image with free slots zeroed (header
-  ;; word 3 = key count, word 4 bits 32.. = first slot). Compact 4-word inline copy (eliminates 133 KiB I-cache bloat).
+  ;; word 3 = key count, word 4 bits 32.. = first slot).
   (def page-image ((st &i64-vec) (b i64)) -> str
     (let* ((lo (fx+ 8 (fxshl (fxand (fxshr (rd-fx st (fx+ b 4)) 32) 65535) 1)))
            (hi (fx+ lo (fxshl (rd-fx st (fx+ b 3)) 1)))
+           (mid (fx- hi (fxand (fx- hi lo) 3)))
            ((t0 !i64-vec) (i64-vec-make 512 0))
            ((t1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set t0
                             0 (rd-fx st b)) 1 (rd-fx st (fx+ b 1))) 2 (rd-fx st (fx+ b 2))) 3 (rd-fx st (fx+ b 3)))
                             4 (rd-fx st (fx+ b 4))) 5 (rd-fx st (fx+ b 5))) 6 (rd-fx st (fx+ b 6))))
-           ((t2 !i64-vec) (copy-live-loop t1 st b lo hi)))
-      (page-seal (bytes-from-tvec t2 0 512)))))
+           ((t2 !i64-vec) (copy-live-4 t1 st b lo (fx- mid 4)))
+           ((t3 !i64-vec) (if (fx< mid hi) (copy-live-1 t2 st b mid hi) t2)))
+      (page-seal (bytes-from-tvec t3 0 512)))))
