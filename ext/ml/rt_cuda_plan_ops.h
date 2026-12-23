@@ -995,8 +995,11 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
     struct RtCublasLt *lt = st->cublaslt;
     if (lt && lt->reap_pending) rt_cublaslt_reap_retired(st);
     key = rt_lt_packed_defaults(key);
-    int sym = rt_lt_sym_route(st, key, false, (RtSlot *)a, (RtSlot *)b, out, (RtSlot *)bias, NULL, CP_E);
-    if (sym != 0) return sym;
+    RtSymMode sm = rt_sym_gemm_mode(); bool ns = rt_sym_gemm_no_stall_cache(st);
+    if (__builtin_expect(sm != RT_SYM_MODE_OFF || ns, 0)) {
+        int sym = rt_lt_sym_route(st, sm, ns, key, false, (RtSlot *)a, (RtSlot *)b, out, (RtSlot *)bias, NULL, CP_E);
+        if (sym != 0) return sym;
+    }
     char bufs_eb[256] = { 0 };
     RtLtStreamBufs *bufs = rt_lt_stream_bufs(st, bufs_eb, sizeof(bufs_eb));
     if (!bufs) return 0;
